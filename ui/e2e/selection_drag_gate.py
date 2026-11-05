@@ -232,6 +232,23 @@ def case_wheel(pg, sc):
     return a, b
 
 
+JS_VIEWPORT_TOP = "() => { const v = document.querySelector('.xterm-viewport'); return v ? Math.round(v.scrollTop) : null; }"
+
+
+def case_lost_up_scroll(pg, sc):
+    """G(TICKET=cysr-1112-mouse · 박사님 영상 11-03 12:57 「포인터만 움직였는데 중간 페인이 스크롤」):
+    뗌 유실 뒤 커서를 터미널 **위쪽 바깥**으로 옮겨 두면, 수리 전에는 xterm 의 끌기 스크롤 타이머가 계속 돌아 화면이
+    위로 굴러간다(영상 = 포인터가 메뉴 막대·Dock 쪽으로 갈 때 페인이 굴러감). 스크롤백이 있어야 보이므로 출력을 한 번 더 채운다."""
+    pg.evaluate("() => window.__fill()")
+    pg.wait_for_timeout(250)
+    drag(pg, sc, lose_up=True)
+    a = pg.evaluate(JS_VIEWPORT_TOP)
+    pg.mouse.move(sc["x"] + sc["w"] / 2, sc["y"] - 15, steps=8)
+    pg.wait_for_timeout(600)  # 타이머(50ms 주기)가 돌 시간
+    b = pg.evaluate(JS_VIEWPORT_TOP)
+    return a, b
+
+
 def regress(pg, sc, kind):
     """일반 기능: 끌기 선택 텍스트 · 더블클릭 단어 선택. 텍스트는 대조군만 공개 API 로 읽는다(앱은 사각형 판정)."""
     drag(pg, sc)
@@ -292,6 +309,16 @@ def run(browser, label, kind, port, expect_bug):
         check(ok_word, f"{label}/{kind} F 더블클릭 단어 선택(1행)" + (f" · {wtxt!r}" if wtxt is not None else ""))
         if kind == "control":
             check(wtxt == "alpha", f"{label}/{kind} F 더블클릭 단어 = 'alpha' ({wtxt!r})")
+        if kind == "app":
+            # G 는 앱만 — 대조군은 터미널이 창 맨 위에 붙어 있어 「위쪽 바깥」 자리가 창 안에 없다. 스크롤백을 늘리므로 마지막 칸.
+            check(sc["y"] - 15 > 0, f"{label}/{kind} G 사전: 터미널 위쪽 바깥 자리가 창 안에 있음(y={sc['y']:.0f})")
+            a, b = case_lost_up_scroll(pg, sc)
+            if expect_bug:
+                check(a is not None and b is not None and b < a,
+                      f"{label}/{kind} G 뗌 유실 후 커서를 위쪽 바깥에 → 수리 전 앱 = 화면이 저절로 굴러감(영상 증상 재현) (scrollTop {a} → {b})")
+            else:
+                check(a is not None and a > 0 and b == a,
+                      f"{label}/{kind} G 뗌 유실 후 커서를 위쪽 바깥에 → 수리된 앱은 화면 불변 (scrollTop {a} → {b})")
         check(not errs, f"{label}/{kind} pageerror 0건 ({errs[:2]})")
     finally:
         ctx.close()

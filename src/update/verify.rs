@@ -2,7 +2,9 @@
 //!
 //! - B0 는 **S5b**(정비 장벽 안 · drain·재검사 뒤 · 데몬 정지 전)에 찍는다 — S2~S5 사이 사용자 변경이 V3/V5 실패로 오인되지 않는다.
 //! - 판정은 순수 함수([`judge`]) — 사실 수집(데몬 RPC·`cys doctor`·파일 해시)은 러너의 실행층이 한다.
-//! - V1~V7·V9 하나라도 실패 = 롤백(§3-10) · V8 = 기록만.
+//! - V1~V3·V5~V7·V9 하나라도 실패 = 롤백(§3-10) · V4·V8 = 기록만(★1.1.21 V4 · TICKET=cysr-1121-v4 — 처음 살아나는 검사라 기준선(러너 사본 ·
+//!   번들 밖 = 봉인 검사 SKIP)과 사후(정식 자리 번들)의 비대칭이 이미 있던 FAIL 을 「새 FAIL」 로 만든다 · 실기기 관측 뒤 막는 판정 재결정 ·
+//!   새 FAIL 은 `realops` 가 갱신 폴더 `doctor-v4.json` 에 남긴다).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,6 +49,10 @@ pub struct PackId {
 pub struct Baseline {
     pub seats: BTreeSet<SeatKey>,
     pub doctor_fail: BTreeSet<String>,
+    /// ★1.1.21 V4 기록만: 기준선 doctor 항목 이름 → 상태(대문자) — `None` = 판독 불가 또는 이 칸 이전 판의 기록 · `Some(빈)` = 읽었고 항목 0.
+    /// 기록(`doctor-v4.json` 의 `before`) 전용 — 꼴이 어긋나도 오류 대신 `None`(기준선 판독 실패 = V0 되돌리기 경로에 기록 칸이 실리지 않게).
+    #[serde(default, deserialize_with = "lenient_status", skip_serializing_if = "Option::is_none")]
+    pub doctor_status: Option<BTreeMap<String, String>>,
     pub user: UserTree,
     pub features: BTreeSet<String>,
     pub hold_seq: u64,
@@ -54,6 +60,12 @@ pub struct Baseline {
     /// ★2판(codex 1R C9): 옛 판 기판 표지 실측(맥 CDHash · 윈 설치 cys.exe sha256) — 롤백 V1 의 기대값.
     #[serde(default)]
     pub platform_mark: String,
+}
+
+/// [`Baseline::doctor_status`] 관대한 판독 — 문자열 → 문자열 지도가 아니면 `None`(오류 없음).
+fn lenient_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// 갱신(또는 롤백) 뒤 사실.
@@ -246,8 +258,11 @@ pub fn judge(b0: &Baseline, post: &Post, exp: &Expect, rollback: bool) -> Vec<Ch
             Err(format!("좌석 누락 {missing:?} 추가 {extra:?} restore rc {} · 보류 사라짐 {}", post.restore_rc, post.hold_lost))
         },
     );
+    // ★1.1.21(TICKET=cysr-1121-v4): V4 = 기록만 — V8 처럼 늘 통과하고 새 FAIL 은 detail 로만 남긴다(`passed()` 에서 빼는 방식이면
+    //   호출자가 첫 실패 id 를 V4 로 집어 V5·V7 영구 판정이 틀어진다). 뮤턴트 U2-V4BLOCK = 옛 막는 판정.
     let new_fail: Vec<_> = post.doctor_fail.difference(&b0.doctor_fail).cloned().collect();
-    push("V4", if new_fail.is_empty() { Ok(()) } else { Err(format!("새 FAIL {new_fail:?}")) });
+    let v4_detail = if new_fail.is_empty() { String::new() } else { format!("새 FAIL {}건(기록만): {}", new_fail.len(), new_fail.join(", ")) };
+    push("V4", if new_fail.is_empty() || !super::mutant("U2-V4BLOCK") { Ok(()) } else { Err(v4_detail.clone()) });
     push("V5", v5(&b0.user, &post.user));
     push("V6", if post.forbidden_jobs.is_empty() { Ok(()) } else { Err(format!("금지 잡 {:?}", post.forbidden_jobs)) });
     let lost: Vec<_> = b0.features.difference(&post.features).cloned().collect();
@@ -259,6 +274,9 @@ pub fn judge(b0: &Baseline, post: &Post, exp: &Expect, rollback: bool) -> Vec<Ch
         post.pack == exp.bundled_pack || exp.newer_independent_pack.as_ref() == Some(&post.pack)
     };
     out.push(Check { id: "V9", ok: pack_ok, detail: if pack_ok { String::new() } else { format!("팩 {:?}", post.pack) } });
+    if let Some(c) = out.iter_mut().find(|c| c.id == "V4") {
+        c.detail = v4_detail;
+    }
     out
 }
 
@@ -514,6 +532,56 @@ mod tests {
         assert_eq!(seat_match(&many, &[at("", "claude|s2"), at("", "claude|s3")].into()), SeatMatch::Differ);
     }
 
+    /// ★1.1.21 T2(TICKET=cysr-1121-v4): 새 FAIL 이 있어도 V4 는 통과(정방향·롤백 재검사 둘 다) · detail 에 이름 · 없으면 빈 detail.
+    /// 뮤턴트 U2-V4BLOCK(옛 막는 판정) = 적색.
+    #[test]
+    fn v4_new_fail_is_record_only_forward_and_rollback() {
+        let (b, p, e) = fixture();
+        for rollback in [false, true] {
+            let mut q = p.clone();
+            if rollback {
+                q.pack = b.pack.clone();
+            }
+            let c = judge(&b, &q, &e, rollback);
+            assert!(passed(&c), "{rollback}: {c:?}");
+            assert!(c.iter().find(|c| c.id == "V4").unwrap().detail.is_empty(), "새 FAIL 0 = 빈 detail");
+            q.doctor_fail.insert("app-seal".into());
+            q.doctor_fail.insert("rc-account".into());
+            let c = judge(&b, &q, &e, rollback);
+            assert!(passed(&c), "{rollback}: 새 FAIL 이 되돌리기를 부르면 안 됨 {c:?}");
+            let v4 = c.iter().find(|c| c.id == "V4").unwrap();
+            assert!(v4.ok && v4.detail.contains("2건") && v4.detail.contains("app-seal") && v4.detail.contains("rc-account"), "{v4:?}");
+        }
+    }
+
+    /// ★1.1.21 T6(TICKET=cysr-1121-v4): 기준선 `doctor_status` — 칸 없음(1.1.20 이전 attempt.json) = None · 꼴 어긋남 = None(오류 아님 ·
+    /// V0 되돌리기 0) · 빈 지도 = Some(빈) · 왕복 보존.
+    #[test]
+    fn baseline_doctor_status_is_lenient_and_backward_compatible() {
+        let base = serde_json::to_value(Baseline::default()).unwrap();
+        assert!(base.get("doctor_status").is_none(), "None = 칸 생략(옛 꼴과 같음)");
+        let with = |k: &str, v: Value| {
+            let mut x = base.clone();
+            x[k] = v;
+            x
+        };
+        let old: Baseline = serde_json::from_value(with("doctor_fail", json!(["doctor_unavailable"]))).unwrap();
+        assert_eq!(old.doctor_status, None);
+        assert_eq!(old.doctor_fail.iter().collect::<Vec<_>>(), vec!["doctor_unavailable"]);
+        for bad in [json!(5), json!(["x"]), json!({"a": 1}), Value::Null] {
+            let b: Baseline = serde_json::from_value(with("doctor_status", bad.clone())).unwrap();
+            assert_eq!(b.doctor_status, None, "{bad}");
+        }
+        let mut b = Baseline::default();
+        b.doctor_status = Some(BTreeMap::new());
+        let rt: Baseline = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(rt.doctor_status, Some(BTreeMap::new()), "읽었는데 항목 0 ≠ 칸 없음");
+        b.doctor_status = Some([("runtime-seal".to_string(), "SKIP".to_string())].into());
+        let rt: Baseline = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(rt, b);
+        assert!(serde_json::to_value(&Baseline::default()).unwrap().get("doctor_status").is_none(), "None = 칸 생략");
+    }
+
     /// §7-1 사후 검증 시험 행(V3 같은 수·다른 좌석 · V5 job 소실 · cmd 변경 · local 1바이트 · V7 누락 · V9 더 새 독립 팩).
     #[test]
     fn each_violation_fails_its_row() {
@@ -538,7 +606,7 @@ mod tests {
         assert_eq!(failed(&judge(&b, &q, &e, false)), vec!["V7"]);
         let mut q = p.clone();
         q.doctor_fail.insert("new-fail".into());
-        assert_eq!(failed(&judge(&b, &q, &e, false)), vec!["V4"]);
+        assert!(failed(&judge(&b, &q, &e, false)).is_empty(), "★1.1.21 V4 = 기록만 — 새 FAIL 은 실패가 아니다");
         let mut q = p.clone();
         q.forbidden_jobs = vec!["formation-ensure-10min".into()];
         assert_eq!(failed(&judge(&b, &q, &e, false)), vec!["V6"]);

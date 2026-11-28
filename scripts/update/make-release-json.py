@@ -215,6 +215,15 @@ def build(args):
             raise uc.PublishError("행 %s max_unpacked 0" % t)
         assets[t] = row
 
+    # ★1.1.21 발행 실측(11-28): 한 발행 안의 cysr 행 build_id 는 **하나**다(release.yml「Stamp CYSR_BUILD_ID」= 커밋 12자 + 커밋 시각 ·
+    #   맥 zip 은 로컬 빌드라 CYSR_BUILD_ID 를 같은 산식으로 넘겨야 한다). 맥만 빌드 시각으로 구우면 업데이터의 「판번 같으면 build_id 비교」 가
+    #   latest.json 과 어긋나는데, 이 대조가 없어 생성기·본문 게이트가 rc 0 으로 통과시켰다.
+    if args.component == "cysr":
+        ids = {t: r["build_id"] for t, r in assets.items()}
+        if len(set(ids.values())) != 1:
+            raise uc.PublishError("cysr 행 build_id 불일치 — 한 발행은 build_id 하나(release.yml Stamp CYSR_BUILD_ID 산식): %s"
+                                  % ", ".join("%s=%s" % kv for kv in sorted(ids.items())))
+
     return {
         "kind": uc.RELEASE_KIND,
         "component": args.component,

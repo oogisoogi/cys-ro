@@ -269,6 +269,23 @@ class TestGenerator(Base):
         json.dump(bi, open(self.fx.bi["windows-x64"], "w"))
         self._refused(self.fx.gen_args(os.path.join(self.tmp, "x.json")), "-dirty")
 
+    def test_mut_build_id_mismatch_across_rows(self):
+        # ★1.1.21 발행(11-28 실측): 맥 zip 을 빌드 시각 build_id(…0549Z)로 굽고 윈·latest.json 은 커밋 시각(…0152Z)이었는데
+        #   생성기·본문 게이트가 rc 0 으로 통과시켰다 — 한 발행 안의 cysr 행 build_id 는 하나여야 한다(release.yml Stamp CYSR_BUILD_ID).
+        bi = json.load(open(self.fx.bi["macos-arm64"]))
+        bi["build_id"] = "abc123def456.20261006T0159Z"
+        json.dump(bi, open(self.fx.bi["macos-arm64"], "w"))
+        self._refused(self.fx.gen_args(os.path.join(self.tmp, "x.json")), "build_id 불일치")
+
+    def test_gate_body_build_id_mismatch_across_rows(self):
+        b = json.load(open(self.fx.body()))
+        b["assets"]["macos-arm64"]["build_id"] = "abc123def456.20261006T0159Z"
+        p = os.path.join(self.tmp, "mixed.json")
+        json.dump(b, open(p, "w"))
+        r = py("release-gate.py", "body", "--body", p)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("build_id 불일치", r.stdout + r.stderr)
+
 
 class TestEnvelope(Base):
     now = NOW

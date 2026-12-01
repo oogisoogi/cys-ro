@@ -448,6 +448,15 @@ body.no-depts #ws-dept-row:has(> #ws-expert[hidden]) { display: none; } /* 안�
 .ws-board-acct-row.stale .ws-board-limit-text, .ws-board-limit.stale .ws-board-limit-text { opacity: .6; }
 .ws-board-limit.stale .cc-tbar-track { opacity: .5; }
 .ws-board-limit.stale .cc-tbar-fill { background: #8b949e; } /* (J · 화면 실측) 오래된 값 막대 = 회색(기본 초록이 「안전」으로 읽히지 않게) */
+/* (TICKET=cysr-usage-fable-bar-1201 A) 계정마다 2줄 — 둘째 줄 = 가는 7d 막대 + 모델 게이지 글(「Fable 15%」) · 글은 줄이지 않고 막대가 줄어든다 */
+.ws-board-acct-item { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ws-board-acct-item + .ws-board-acct-item { margin-top: 2px; }
+.ws-board-acct-sub { display: flex; align-items: center; gap: .5em; min-width: 0; }
+.ws-board-acct-sub .cc-tbar-track { flex: 1 1 auto; min-width: 1.5em; height: 4px; }
+.ws-board-scoped-text { flex: none; white-space: nowrap; }
+.ws-board-acct-sub.stale .cc-tbar-track { opacity: .5; }
+.ws-board-acct-sub.stale .cc-tbar-fill { background: #8b949e; }
+.ws-board-scoped-text.stale { opacity: .6; }
 .ws-board-more[hidden] { display: none; }
 .ws-board-more #ws-usage { border-top: none; padding: 4px 0 0; max-height: none; }
 [data-seat-host="board"].bottom { flex: none; margin: 0; border-radius: 0; border-top: 1px solid var(--hairline); }

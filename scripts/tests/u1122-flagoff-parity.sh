@@ -7,6 +7,9 @@
 #   (`--lib update::`)만 돌려 tests/ 끝-끝 시험이 한 번도 안 돌았다(808 · 2026-12-03).
 # 사용: scripts/tests/u1122-flagoff-parity.sh <v1.1.21 작업트리> · exit 0 = 같음 · 1 = 다름 · 3 = 판정 불가(기준 판 아님·시험 0개·빌드 실패)
 set -u
+# ★master#cfeb642a: 좌석 env(CYS_*·CMUX_*)가 시험에 물리면 CI 와 달라진다 — 이 스크립트 프로세스 안에서만 전부 걷는다(CI 러너와 같게).
+for v in $(env | grep -oE '^(CYS_|CMUX_)[A-Za-z0-9_]*'); do unset "$v"; done
+[ "$(env | grep -cE '^(CYS_|CMUX_)')" -eq 0 ] || { echo "좌석 env 걷기 실패" >&2; exit 3; }
 BASE=${1:-}
 HEAD_WT=$(git rev-parse --show-toplevel) || exit 3
 [ -n "$BASE" ] && [ -d "$BASE" ] || { echo "u1122-flagoff-parity: 기준 작업트리를 인자로 (예: git worktree add --detach <자리> v1.1.21)" >&2; exit 3; }
@@ -30,7 +33,7 @@ run_tree() { # tree tag
     [ -n "$names" ] || { echo "u1122-flagoff-parity: $tag $t 시험 0개" >&2; return 3; }
     echo "$t $(printf '%s\n' "$names" | wc -l | tr -d ' ')" >> "$OUT/$tag.count"
     for n in $names; do
-      (cd "$tree" && env -u CYS_SURFACE_ID -u CYS_ROLE nice -n 10 cargo test -q --test "$t" -- --exact "$n" --test-threads=1 > "$OUT/$tag.$t.$n.log" 2>&1); rc=$?
+      (cd "$tree" && nice -n 10 cargo test -q --test "$t" -- --exact "$n" --test-threads=1 > "$OUT/$tag.$t.$n.log" 2>&1); rc=$?
       # 실제로 1건이 돌았나(--exact 필터 불일치 = 0건 통과를 막음)
       grep -qE 'test result: [A-Za-z]+\. (1 passed; 0 failed|0 passed; 1 failed)' "$OUT/$tag.$t.$n.log" || { echo "u1122-flagoff-parity: $tag $t::$n 이 1건으로 돌지 않음(rc=$rc)" >&2; return 3; }
       if [ $rc -eq 0 ]; then echo "$t::$n ok" >> "$OUT/$tag.txt"; else echo "$t::$n FAILED" >> "$OUT/$tag.txt"; fi

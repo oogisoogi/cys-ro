@@ -1457,6 +1457,8 @@ pub fn spawn_scheduler(daemon: Arc<Daemon>) {
 /// scheduler 루프의 동기 틱 본문 — 패닉 격리 경계 안에서 호출된다.
 fn scheduler_tick(daemon: &Arc<Daemon>) {
     // ★1.1.22 깃발(master#e5661ee2): 꺼짐에서 이 틱이 닿는 새 코드 = 깃발 읽기 하나 · 켬 = 원장 열기(처음 한 번) · 쓰기 재시도.
+    //   (830 nit: 이 읽기는 아래 paused(kill-switch) 검사 **앞** = 일시정지 중에도 틱마다 config.json 1회 · 기능 차이 0 · 켬 데몬은 첫 틱 전까지
+    //   status 새 칸이 없다 = 켬 러너 S5 「모름」 보류(안전 쪽 · 830 m4).)
     let on = relax_flag();
     run_ledger().set_on(on);
     if on {

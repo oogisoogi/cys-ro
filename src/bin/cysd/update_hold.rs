@@ -467,6 +467,14 @@ mod tests {
             assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": 1})).unwrap_err().0, "quiesce_lost", "정비 모드 없음(데몬 재시작 꼴)");
             let gen = rpc(&daemon, "update.quiesce", &json!({"txn": t, "ttl_secs": 60})).unwrap()["gen"].as_u64().unwrap();
             assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": gen + 1})).unwrap_err().0, "quiesce_lost", "세대 다름");
+            // ★830 m3(변이 N8): `renew_gen` 키가 있으면 값이 정수가 아니어도(null·문자열) 갱신 분기 = bad_params — 옛 분기(새 정비 세션)로
+            //   새지 않는다(세대·세션 파일 그대로). v1.1.21 은 이 키를 무시하고 새 세션을 열었다 = 키를 싣는 클라이언트 = 1.1.22 러너 하나.
+            for bad in [Value::Null, json!("1"), json!(-1), json!(1.5)] {
+                let before = (QUIESCE.lock().unwrap().as_ref().map(|q| q.gen), std::fs::read(dir.join(quiesce::SESSION_FILE)).ok());
+                assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": bad})).unwrap_err().0, "bad_params", "renew_gen={bad}");
+                let after = (QUIESCE.lock().unwrap().as_ref().map(|q| q.gen), std::fs::read(dir.join(quiesce::SESSION_FILE)).ok());
+                assert_eq!(before, after, "renew_gen={bad}: 새 정비 세션을 열면 안 됨");
+            }
             QUIESCE.lock().unwrap().as_mut().unwrap().until = Instant::now() + Duration::from_secs(5);
             assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": gen, "ttl_secs": 600})).unwrap()["renewed"], true);
             let left = QUIESCE.lock().unwrap().as_ref().unwrap().until.saturating_duration_since(Instant::now());

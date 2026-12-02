@@ -471,6 +471,9 @@ mod tests {
         let body = &body[..body.find("\n}\n").unwrap()];
         let (a, b, c) = (body.find("let mut ops = RealOps::new(").unwrap(), body.find("ops.n4_relax = relax_of(&report);").expect("배선"), body.find("Runner::new(&dir").unwrap());
         assert!(a < b && b < c, "RealOps::new → 깃발 → Runner::new 순서");
+        // ★830 m2(변이 N2): 러너 깃발 = S0 판정 스냅샷 **하나뿐** — 판정 뒤 config.json 을 다시 읽어 덮어쓰는 줄이 생기면 붉음.
+        assert_eq!(body.matches("n4_relax").count(), 1, "run_inner 안 n4_relax 대입 = relax_of(&report) 한 곳");
+        assert!(!body.contains("relax_flag("), "run_inner 가 깃발 파일을 다시 읽지 않음(판정과 같은 스냅샷)");
     }
 
     /// ★후속 3판 ②: 러너 S0 — 윈 + 첫 보류 N7 = 보관소 받기 1회 → 성공 = 다시 판정 · 실패 = 같은 보류 + 사유 · 맥·다른 게이트 보류 = 받기 0.

@@ -5,6 +5,9 @@
 # 사용: scripts/tests/u1122-gates-local-gate.sh [<v1.1.21 작업트리>] — 주면 끝에 꺼짐 = 1.1.21 대조(u1122-flagoff-parity.sh)까지.
 #   exit 0 = 전부 통과 · 1 = 실패 있음(단계별 줄 참고). 무거우니 한 번에 하나(nice 10).
 set -u
+# ★master#cfeb642a: 좌석 env(CYS_*·CMUX_*)가 시험에 물리면 CI 와 달라진다 — 이 스크립트 프로세스 안에서만 전부 걷는다(CI 러너와 같게).
+for v in $(env | grep -oE '^(CYS_|CMUX_)[A-Za-z0-9_]*'); do unset "$v"; done
+[ "$(env | grep -cE '^(CYS_|CMUX_)')" -eq 0 ] || { echo "좌석 env 걷기 실패" >&2; exit 3; }
 ROOT=$(git rev-parse --show-toplevel) || exit 1
 cd "$ROOT" || exit 1
 export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
@@ -20,7 +23,7 @@ step() { # 이름 명령…
   printf '%-4s rc=%-3s %4ss  %s  %s\n' "$([ $rc -eq 0 ] && echo OK || echo FAIL)" "$rc" "$((SECONDS - t0))" "$name" "$(echo "$out" | grep -E 'test result:|PARITY|pass$| pass| fail' | tail -2 | tr '\n' ' ')"
   [ $rc -eq 0 ] || fail=1
 }
-E="env -u CYS_SURFACE_ID -u CYS_ROLE nice -n 10"
+E="nice -n 10"
 step "lib update::"                 $E cargo test -q --lib update::
 step "cysd schedule::"              $E cargo test -q --bin cysd schedule::
 step "cysd update_hold::"           $E cargo test -q --bin cysd update_hold::

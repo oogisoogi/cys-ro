@@ -68,7 +68,7 @@ greenb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 't
 redb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 'test result: FAILED'; }
 while IFS='#' read -r id test from to; do
   [ -z "$id" ] && continue
-  full=schedule::tests::$test
+  full=schedule::h2_schedule_hold_tests::$test
   from=$(printf '%b' "$from"); to=$(printf '%b' "$to")
   grep -qF -- "$(printf '%s' "$from" | head -1)" "$S" || { echo "BAD  $id 패치 자리 없음"; fail=1; continue; }
   if greenb "$full"; then g=0; else g=1; fi

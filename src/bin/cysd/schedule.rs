@@ -6732,10 +6732,23 @@ mod h2_schedule_hold_tests {
     }
 
     /// ★1.1.22 A: 데몬 묶음 목록 — 같은 묶음 자식(`Attached` 와 같은 꼴 · 셸이 `&` 로 뗀 손자 포함) = 있음 · 새 묶음(setsid 꼴) = 없음 · 자기 = 없음.
+    /// ★cysr-1122-gates-s5-1203(808 대조군 · 순서 의존 제거): 시험 바이너리는 cargo 와 한 묶음이라 **다른 시험이 남긴 좀비**가 섞인다 —
+    /// 맥 좀비 = `proc_pidinfo` ESRCH 인데 `kill(0)` 은 살아 있음 → R3-1(살아 있는데 못 읽음 = 목록 전체 모름) = None. 그래서 판정은
+    /// **새 프로세스 묶음의 자식(이 시험 바이너리 · 이 시험 하나)** 에서 한다(부모 = 결과만 봄). 좀비가 섞인 묶음 = 모름은 아래 `…_zombie_…` 가 고정.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn group_members_lists_same_group_only_1122() {
         use std::os::unix::process::CommandExt;
+        if std::env::var_os("CYS_1122_GM_CHILD").is_none() {
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "schedule::h2_schedule_hold_tests::group_members_lists_same_group_only_1122", "--test-threads=1", "--nocapture"])
+                .env("CYS_1122_GM_CHILD", "1")
+                .process_group(0)
+                .status()
+                .unwrap();
+            assert!(st.success(), "새 묶음 자식의 판정 실패: {st:?}");
+            return;
+        }
         let mut same = std::process::Command::new("/bin/sh").arg("-c").arg("sleep 7 >/dev/null 2>&1 & echo $!").stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut out = String::new();
         std::io::Read::read_to_string(same.stdout.as_mut().unwrap(), &mut out).unwrap();
@@ -6754,6 +6767,30 @@ mod h2_schedule_hold_tests {
         unsafe {
             libc::kill(grand as libc::pid_t, libc::SIGKILL);
         }
+    }
+
+    /// ★cysr-1122-gates-s5-1203: 알려진 한계 고정(깃발 켬 길 · 1.1.23 조건) — 묶음에 **거두지 않은 좀비**가 있으면 맥 목록 = 모름(None =
+    /// 보류 · 안전 쪽). 운영 데몬은 자식을 거둔다(우리 맥 1.1.21 데몬 묶음 좀비 0 · 12-03 실측) → 틈은 종료~거둠 사이 순간뿐. 새 묶음 자식에서 잰다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn group_members_zombie_in_group_is_unknown_1122() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("CYS_1122_GM_CHILD").is_none() {
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "schedule::h2_schedule_hold_tests::group_members_zombie_in_group_is_unknown_1122", "--test-threads=1", "--nocapture"])
+                .env("CYS_1122_GM_CHILD", "1")
+                .process_group(0)
+                .status()
+                .unwrap();
+            assert!(st.success(), "새 묶음 자식의 판정 실패: {st:?}");
+            return;
+        }
+        assert!(group_members(now_epoch() as i64).is_some(), "깨끗한 새 묶음 = 판독");
+        let mut z = std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // 끝났으나 안 거둠 = 좀비
+        assert_eq!(group_members(now_epoch() as i64), None, "좀비 = 살아 있는데 못 읽음 = 모름(R3-1)");
+        let _ = z.wait();
+        assert!(group_members(now_epoch() as i64).is_some(), "거둔 뒤 = 판독");
     }
 
     /// ★1.1.22 시험 도우미 — 임시 폴더에 연 원장.

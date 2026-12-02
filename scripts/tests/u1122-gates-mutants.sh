@@ -3,6 +3,7 @@
 #   가드마다 「가드 있음 = 녹 · 가드 끔 = 적」. 두 갈래:
 #   ⑴ env 스위치(`update::mutant("<번호>")` · 시험 빌드에서만 · env `CYS_U1_MUTANT` 공용) = sched.rs 의 새 판정(G1~G4) ·
 #     「실행 중 일정 명령 모름 = 통과」 로 뒤집기(G8 = N4 · G9 = S5 재확인).
+#     ★§13-9: G30·G31 = 러너 S5·S6 새 확인이 깃발을 무시(꺼짐에서도 돎 = 808 결함 꼴) · G32 = S0 깃발을 러너에 안 넘김(늘 꺼짐).
 #   ⑵ 원본 패치(sed 로 한 줄 바꿔 시험 → 반드시 되돌림) = gates.rs N1·N2·N3(G5~G7) — 제품 본문에 스위치를 심지 않기 위해서.
 # 사용: scripts/tests/u1122-gates-mutants.sh · exit 0 = 전건 OK · 1 = BAD 있음 · 2 = 판정 불가(src/ 더러움·빌드 실패)
 set -u
@@ -41,6 +42,9 @@ G20 update::gates::tests::n4_flag_off_holds_regardless_of_facts_1122
 G21 update::realops::tests::lease_renew_at_s6_end_1122
 G25 update::check::tests::flag_off_gathers_like_1121_1122
 G26 update::check::tests::flag_forms_parse_like_1121_1122
+G30 update::realops::tests::flag_off_runner_rpcs_like_1121_1122
+G31 update::realops::tests::flag_off_runner_rpcs_like_1121_1122
+G32 update::auto::tests::relax_of_reads_s0_flag_and_wires_runner_1122
 LIST
 # ⑵ 원본 패치 — gates.rs 한 줄을 바꿔 변이 표 시험이 붉어지는지. trap 으로 반드시 되돌린다.
 G=src/update/gates.rs

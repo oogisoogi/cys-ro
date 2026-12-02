@@ -203,6 +203,10 @@ pub struct RealOps {
     recon_new: bool,
     /// ★4판(Fable 3R n1): 팩 단독 갱신의 새 팩 판(dry-run 판독) — 결과 기록 `to_version`.
     pack_to: Option<String>,
+    /// ★1.1.22 깃발(cysr-1122-gates-s5-1203 · 설계 §13-9): 이 러너가 S5 「일정 명령 0」 재확인·S6 끝 임대 갱신을 하는가 — 기본 false =
+    /// 1.1.21 길(S5 = 토큰 비교만 · S6 = 갱신 RPC 없음). 자동 러너가 S0 판정에 쓴 깃발([`super::auto::relax_of`])을 넣는다 — 판정과 같은
+    /// 스냅샷(실행 중 깃발을 꺼도 이 러너는 켬으로 끝까지 · 데몬이 칸을 안 실으면 S5 「모름」 = 보류). 복구기·팩 단독 = false(S5·S6 미도달).
+    pub n4_relax: bool,
     /// 시험 전용: 재구성의 정식 자리 판정(맥 codesign·윈 서명 본문)을 대신한다 — true = 옛 판. 그 밖 경로(시도 판정·대조·정지·복원·
     /// 재기동)는 실물 그대로.
     #[cfg(test)]
@@ -239,6 +243,7 @@ impl RealOps {
             recon_exe: None,
             recon_new: false,
             pack_to: None,
+            n4_relax: false,
             #[cfg(test)]
             judge_is_old: None,
             #[cfg(test)]
@@ -772,7 +777,10 @@ impl Ops for RealOps {
         if why.is_empty() {
             // ★1.1.22(TICKET=cysr-1122-gates-1202 · 안 A · master#b508beae): S3 정비 모드로 스케줄러가 언 **뒤** 지금 도는 일정 명령 0 확인 —
             //   관문(run_check)~S3 사이에 뜬 명령도 여기서 잡는다. S8b 는 데몬이 S7 에서 이미 멈춰 물을 수 없다. 모름 = 실패(일시 · 백오프).
-            s5_schedule_idle((self.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
+            // ★깃발 꺼짐 = 묻지 않음(1.1.21 S5 = 토큰 비교만 · 꺼짐 데몬·옛 데몬은 칸이 없어 늘 「모름」 이었다 · 설계 §13-9). 뮤턴트 G30 = 깃발 무시.
+            if self.n4_relax || super::mutant("G30") {
+                s5_schedule_idle((self.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
+            }
             self.q1 = Some(t2);
             Ok(())
         } else {
@@ -1404,7 +1412,11 @@ impl Ops for RealOps {
 
 impl RealOps {
     /// R3-4 임대 갱신(S6 끝). 세대 = S5 가 남긴 토큰(`q1`) — 없음 = 실패.
+    /// ★깃발 꺼짐 = RPC 없이 통과(1.1.21 S6 끝 = 갱신 없음 · 옛 데몬은 `renew_gen` 을 몰라 「새 정비 모드」 로 읽는다 · 설계 §13-9). 뮤턴트 G31 = 깃발 무시.
     fn lease_renew(&mut self) -> Step {
+        if !(self.n4_relax || super::mutant("G31")) {
+            return Ok(());
+        }
         let gen = self.q1.as_ref().map(|t| t.gen).ok_or_else(|| fail(ErrCode::RotateFailed, "S6", "S5 토큰 없음 — 임대 갱신 불가"))?;
         if super::mutant("G21") {
             return Ok(());
@@ -2268,6 +2280,7 @@ mod tests {
                 other => Err(format!("rpc {other}")),
             });
             ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            ops.n4_relax = true; // ★§13-9: 이 새 확인은 깃발 켬 러너에만(꺼짐 = flag_off_runner_rpcs_like_1121_1122)
             let r = ops.recheck(&super::super::journal::Journal::new("0123456789abcdef0123456789abcdef", 1));
             assert_eq!(r.is_ok(), ok, "running_commands={running}: {r:?}");
             if let Err(f) = r {
@@ -2297,6 +2310,7 @@ mod tests {
                 if reply_ok { Ok(json!({"renewed": true})) } else { Err("quiesce_lost".into()) }
             });
             ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            ops.n4_relax = true; // ★§13-9: 갱신은 깃발 켬 러너에만
             let r = ops.lease_renew();
             assert_eq!(r.is_ok(), ok, "{r:?}");
             if let Err(f) = &r {
@@ -2313,6 +2327,71 @@ mod tests {
         let c = &src[src.find("    fn confirm(&mut self, j: &Journal) -> Step {").unwrap()..];
         let c = &c[..c.find("\n    }\n").unwrap()];
         assert!(c.trim_end().ends_with("self.lease_renew()"), "S6 끝 = 임대 갱신(S7 직전)");
+    }
+
+    /// ★1.1.22 §13-9(cysr-1122-gates-s5-1203 · 808 발견): 깃발 꺼짐 러너(기본 · `RealOps::new`)의 S5·S6 = 1.1.21 과 **같은 입력에 같은 결과·같은 RPC 열** —
+    /// S5 = `update.seat_token` 만(토큰 같음 = 통과 · 다름 = 그 사유) · 데몬이 `schedule.status` 에 칸을 안 싣든(꺼짐 데몬·1.1.21 데몬) RPC 가
+    /// 실패하든 결과 무관 · S6 끝 = 갱신 RPC 0(S5 토큰 없어도 통과 = 1.1.21 confirm 끝 `Ok(())`). 켬 = 새 확인(모름 = 실패 = G9 보호 유지).
+    /// 뮤턴트 G30(S5 깃발 무시) · G31(S6 깃발 무시) = 붉음.
+    #[cfg(unix)]
+    #[test]
+    fn flag_off_runner_rpcs_like_1121_1122() {
+        let tok = json!({"txn_id": "t", "gen": 3, "hold_seq": 0, "seats": []});
+        let other = json!({"txn_id": "t", "gen": 3, "hold_seq": 1, "seats": []});
+        let j = super::super::journal::Journal::new("0123456789abcdef0123456789abcdef", 1);
+        // schedule.status 응답 꼴: 꺼짐 데몬·1.1.21 데몬(칸 없음) · RPC 실패 · 켬 데몬 0 · 켬 데몬 실행 중 1
+        let shapes: [Result<Value, String>; 4] = [
+            Ok(json!({"jobs": []})),
+            Err("rpc 실패".into()),
+            Ok(json!({"jobs": [], "running_commands": 0, "self_job_pids": [], "group_members": []})),
+            Ok(json!({"jobs": [], "running_commands": 1, "self_job_pids": [], "group_members": []})),
+        ];
+        for (relax, same_tok) in [(false, true), (false, false), (true, true), (true, false)] {
+            for (i, st) in shapes.iter().enumerate() {
+                let (d, _upd, _root, mut ops) = recon_rig("s5off");
+                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let (s2, t2, st2) = (seen.clone(), if same_tok { tok.clone() } else { other.clone() }, st.clone());
+                ops.env.rpc = Box::new(move |m, _| {
+                    s2.lock().unwrap().push(m.to_string());
+                    match m {
+                        "update.seat_token" => Ok(t2.clone()),
+                        "schedule.status" => st2.clone(),
+                        _ => Ok(json!({"renewed": true})),
+                    }
+                });
+                ops.n4_relax = relax;
+                ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+                let r = ops.recheck(&j);
+                let calls = seen.lock().unwrap().clone();
+                if !relax {
+                    // 1.1.21: 토큰 같음 = 통과 · 다름 = 실패(S5) — schedule.status 꼴과 무관 · RPC = seat_token 하나
+                    assert_eq!(r.is_ok(), same_tok, "꺼짐 · 꼴 {i} · 토큰 같음={same_tok}: {r:?}");
+                    assert_eq!(calls, vec!["update.seat_token".to_string()], "꺼짐 = 1.1.21 RPC 열(꼴 {i})");
+                } else if same_tok {
+                    assert_eq!(r.is_ok(), i == 2, "켬 · 꼴 {i}: 0 만 통과 · 칸 없음·실패·실행 중 = 실패: {r:?}");
+                    assert_eq!(calls, vec!["update.seat_token".to_string(), "schedule.status".to_string()], "켬 = 새 확인");
+                } else {
+                    assert!(r.is_err(), "켬 · 토큰 다름 = 실패");
+                }
+                // S6 끝 임대 갱신: 꺼짐 = RPC 0 · S5 토큰 없어도 통과(1.1.21) / 켬 = update.quiesce{renew_gen}
+                seen.lock().unwrap().clear();
+                ops.q1 = None;
+                let r6 = ops.lease_renew();
+                let calls6 = seen.lock().unwrap().clone();
+                if relax {
+                    assert!(r6.is_err(), "켬 + 토큰 없음 = 실패");
+                    ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+                    assert!(ops.lease_renew().is_ok());
+                    assert_eq!(seen.lock().unwrap().clone(), vec!["update.quiesce".to_string()], "켬 = 갱신 RPC");
+                } else {
+                    assert!(r6.is_ok() && calls6.is_empty(), "꺼짐 = 갱신 RPC 0 · 통과: {r6:?} {calls6:?}");
+                }
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        let (d, _upd, _root, ops) = recon_rig("s5new");
+        assert!(!RealOps::new(ops.env, String::new(), ops.cand, String::new()).n4_relax, "기본 = 꺼짐(1.1.21 길 · 복구기·팩 단독·시험 틀)");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 재구성 종단 시험 틀: 격리 갱신 폴더·`~/.cys`·가짜 `cys`(인자를 기록하고 rc 0) · 상담소 = 격리. ★5판: 본부 데몬 = `<d>/daemon.up`

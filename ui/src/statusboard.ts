@@ -63,14 +63,20 @@ export function nextSeat(xs: readonly SeatRef[], prev: number): { seat: SeatRef;
 
 /** (TICKET=cysr-1121-ui J) old = 오래된 값(관측 30분 넘음 · 부트 예열 스냅샷) · dead = 데몬이 판정한 죽은 창(초기화 지남 · 24시간 무관측) ·
  *  ageSecs = 관측 나이(툴팁). 셋 다 생략 가능 — 생략 = 신선(종전 호출 꼴 그대로). */
-type RateRow = { label: string; usedPct: number; resetsAt: number | null; old?: boolean; dead?: boolean; ageSecs?: number };
+type RateRow = { label: string; usedPct: number; resetsAt: number | null; old?: boolean; dead?: boolean; ageSecs?: number; noSource?: boolean };
+/** (TICKET=cysr-1122-ui-board-1202 D⑥ · master#23378bed) 「이 기기에 사용량 원천 없음」 약속 코드 — ⑤ win 좌석(cysd accounts)이 claude 행에 단다. */
+export const NO_SOURCE_CODE = "oauth_no_source";
+/** (D⑥) 툴팁 까닭 한 줄(속말 = 여기만 · 줄 글은 「원천 없음」). */
+const NO_SOURCE_NOTE = "이 컴퓨터에서는 사용량을 읽어 올 곳이 없어요(사용량 숫자는 맥 키체인에서만 읽습니다)";
+/** (D⑥) 「원천 없음」으로 그릴 행 — 코드가 있고 숫자가 없을 때만(죽은 창). 숫자가 보이는 행은 값이 이긴다. */
+const noSrc = (r: RateRow): boolean => r.noSource === true && r.dead === true;
 /** (J · 11-26 윈 제보 「claude 86% · 금 06:00」 = 51시간 전 값이 표시 없이 붉게) 상황판·대화 머리 한도 줄의 「오래됨」 판정 —
  *  펼침 사용량 칸(usagebar freshness)과 **같은 30분 선**(wsusage 의 120초 stale 를 쓰면 가끔만 보고하는 계정이 수 분마다 깜빡인다) +
  *  스냅샷 · 데몬 죽은 창 표지(windowStale). 상황판이 같은 계정을 펼침 칸과 다르게 말하지 않게 하는 것이 목적이다. */
 export function railRateRow(r: WsRateRow): RateRow {
   const dead = r.windowStale === true;
   const old = dead || r.source === "snapshot" || r.ageSecs >= RAIL_STALE_SECS;
-  return { label: r.label, usedPct: r.usedPct, resetsAt: r.resetsAt, old, dead, ageSecs: r.ageSecs };
+  return { label: r.label, usedPct: r.usedPct, resetsAt: r.resetsAt, old, dead, ageSecs: r.ageSecs, ...(r.sourceError === NO_SOURCE_CODE ? { noSource: true } : {}) };
 }
 /** 7d 창 중 가장 높은 값 — 신선한 값이 하나라도 있으면 신선한 것들 중에서(오래된 86% 가 신선한 40% 를 가리지 않게) · 없으면 오래된 것들 중에서. */
 const top7d = (rows: readonly RateRow[]): RateRow | null => {
@@ -89,6 +95,7 @@ const railPct = (r: RateRow): string => (r.dead ? "—" : `${Math.round(r.usedPc
 /** 툴팁 꼬리 — 오래된 값이면 왜 믿으면 안 되는지 한 줄. */
 function staleNote(r: RateRow): string {
   if (!r.old) return "";
+  if (noSrc(r)) return ` · ${NO_SOURCE_NOTE}`; // (D⑥)
   const age = r.ageSecs != null && Number.isFinite(r.ageSecs) ? `${railAge(r.ageSecs)} 관측` : "지난 기록";
   return r.dead ? ` · 오래됨(${age} · 지난 창이라 지금 값이 아닙니다)` : ` · 오래됨(${age} · 지금 값과 다를 수 있습니다)`;
 }
@@ -104,7 +111,7 @@ export function limitLine(rows: readonly RateRow[], _nowSecs: number): string | 
   const top = top7d(rows);
   if (!top) return null;
   // (J) 오래된 값 = 초기화 시각 대신 「오래됨」(시각·나이 = 툴팁) — 216px 에 같은 너비로 든다.
-  if (top.old) return `${railPct(top)} · 오래됨`;
+  if (top.old) return noSrc(top) ? "원천 없음" : `${railPct(top)} · 오래됨`; // (D⑥) 원천 없음 = 숫자 없는 까닭이 「오래됨」이 아니다
   const pct = `${Math.round(top.usedPct)}%`;
   if (top.resetsAt == null || !Number.isFinite(top.resetsAt)) return pct;
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화`;
@@ -181,7 +188,7 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     seen.set(base, n);
     const name = n === 1 ? base : `${base} ${n}`;
     const pct = Math.round(r.usedPct);
-    const line = r.old ? `${railPct(r)} · 오래됨` : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
+    const line = r.old ? (noSrc(r) ? "원천 없음" : `${railPct(r)} · 오래됨`) : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
     const sg = scopedBest.get(key);
     const scoped = sg
       ? {

@@ -35,6 +35,10 @@ pub struct Config {
     pub auto: bool,
     #[serde(default = "default_channel")]
     pub channel: String,
+    /// ★1.1.22(cysr-1122-gates · master#fd24a1fe): N4 완화(잡 꼴 창 · 실행 중 일정 명령 사실)를 켠다 — **기본 꺼짐**. 꺼짐 = 1.1.21 과 같은
+    /// 판정(N4 상시 보류). 키 없음 = 꺼짐 · 값이 bool 아님 = 파일 손상(N9 판정 불가 · 이 칸도 꺼짐). 켜는 조건 = 설계 §13.
+    #[serde(default)]
+    pub n4_relax: bool,
 }
 
 fn default_true() -> bool {
@@ -46,7 +50,7 @@ fn default_channel() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { auto: true, channel: default_channel() }
+        Config { auto: true, channel: default_channel(), n4_relax: false }
     }
 }
 
@@ -517,6 +521,7 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
     });
     Facts {
         auto_enabled: cfg.as_ref().ok().map(|c| c.auto),
+        n4_relax: cfg.as_ref().map(|c| c.n4_relax).unwrap_or(false),
         envelope_halt: outcome.map(|o| o.halt).unwrap_or(false),
         other_txn,
         since_last_update_secs: since_last,
@@ -672,7 +677,11 @@ mod tests {
         let d = tmp("rec");
         assert_eq!(read_config(&d).unwrap(), Config::default());
         std::fs::write(d.join("config.json"), br#"{"auto": false}"#).unwrap();
-        assert_eq!(read_config(&d).unwrap(), Config { auto: false, channel: "stable".into() });
+        assert_eq!(read_config(&d).unwrap(), Config { auto: false, channel: "stable".into(), n4_relax: false });
+        std::fs::write(d.join("config.json"), br#"{"auto": true, "n4_relax": true}"#).unwrap();
+        assert!(read_config(&d).unwrap().n4_relax);
+        std::fs::write(d.join("config.json"), br#"{"n4_relax": "yes"}"#).unwrap();
+        assert!(read_config(&d).is_err(), "깨진 값 = 손상(→ 깃발 꺼짐)");
         std::fs::write(d.join("config.json"), b"{").unwrap();
         assert!(read_config(&d).is_err());
         assert_eq!(holds_active(&d, 100), Some(false));

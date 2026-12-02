@@ -87,6 +87,8 @@ pub struct Power {
 pub struct Facts {
     /// N9 — `update.auto` 설정(기본 ON) · 봉투 `halt`.
     pub auto_enabled: Option<bool>,
+    /// ★1.1.22 깃발(`config.json` `n4_relax` · 기본 꺼짐 · 읽기 실패 = 꺼짐) — 꺼짐 = N4 상시 보류(1.1.21 과 같은 판정 · 사실은 그대로 싣는다).
+    pub n4_relax: bool,
     pub envelope_halt: bool,
     /// N10 — 다른 트랜잭션·미완 복원(부서 rotate · `.pending-restore` · 갱신 저널 비종결 · 팩 저널 잔여).
     pub other_txn: Option<bool>,
@@ -231,6 +233,12 @@ fn eval_one(id: &str, f: &Facts) -> Check {
             }),
             _ => None,
         }),
+        // ★1.1.22 깃발 꺼짐 = 사실 값과 무관하게 보류(1.1.21 판정) · 사유에 지금 사실을 함께(관측). 뮤턴트 G20 = 깃발 검사 빼기.
+        "N4" if !f.n4_relax && !super::mutant("G20") => chk("N4", Some(Err(format!(
+            "N4 완화 꺼짐(1.1.21 판정 · config.json n4_relax) — 사실: 일정 명령 실행 중 {}{}",
+            f.schedule_running.map(|n| format!("{n}개")).unwrap_or_else(|| "모름".into()),
+            f.schedule_running_note
+        )))),
         "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m, schedule_running_fact(f)) {
             (Some(_), Some(_), Some(r)) if r > 0 => Some(Err(format!("일정 명령 실행 중 {r}개{}", f.schedule_running_note))),
             (Some(b), Some(n), Some(_)) => Some(if b {
@@ -303,6 +311,7 @@ fn evaluate_ids(f: &Facts, ids: &[&str]) -> Report {
 pub(crate) fn all_pass_facts() -> Facts {
     Facts {
         auto_enabled: Some(true),
+        n4_relax: true,
         envelope_halt: false,
         other_txn: Some(false),
         since_last_update_secs: Some(u64::MAX),
@@ -375,6 +384,7 @@ mod tests {
             ("N4", |f| f.bulk_within_48h = Some(true)),
             ("N4", |f| f.nonbulk_within_60m = Some(true)),
             ("N4", |f| f.schedule_running = Some(1)),
+            ("N4", |f| f.n4_relax = false),
             ("N3", |f| f.hold_log_undelivered = Some(1)),
             ("N3", |f| f.seats.as_mut().unwrap()[0].queue_depth = 2),
             ("N1", |f| f.seats.as_mut().unwrap()[0].idle = false),
@@ -407,6 +417,32 @@ mod tests {
     }
 
     /// unknown = 보류(fail-closed) — 사실 칸 하나씩 None.
+    /// ★1.1.22 깃발 꺼짐(기본) = 1.1.21 판정: 사실 값이 무엇이든 N4 보류(전부 통과 사실 · 모름 · 실행 중 1 · 묶음 설명) · 켬 = 사실로 판정.
+    /// 뮤턴트 G20(깃발 검사 빼기) = 붉음.
+    #[test]
+    fn n4_flag_off_holds_regardless_of_facts_1122() {
+        type Mut = fn(&mut Facts);
+        let variants: Vec<Mut> = vec![
+            |_| {},
+            |f| f.schedule_running = None,
+            |f| f.schedule_running = Some(1),
+            |f| f.bulk_within_48h = None,
+            |f| f.nonbulk_within_60m = Some(true),
+            |f| f.schedule_running_note = " · 데몬 묶음 안 프로세스 1개(7 sleep)".into(),
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            let mut f = all_pass_facts();
+            f.n4_relax = false;
+            v(&mut f);
+            let r = evaluate_ids(&f, &["N4"]);
+            assert!(!r.pass && r.first_hold.as_ref().unwrap().reason.starts_with("N4 완화 꺼짐"), "변형 {i}: {:?}", r.first_hold);
+        }
+        let mut f = all_pass_facts();
+        f.n4_relax = true;
+        assert!(evaluate_ids(&f, &["N4"]).pass, "켬 + 전부 통과 사실 = 통과");
+        assert!(!super::super::check::Config::default().n4_relax, "기본 = 꺼짐");
+    }
+
     #[test]
     fn unknown_fact_holds_each_gate() {
         type Mut = fn(&mut Facts);

@@ -3301,6 +3301,15 @@ pub(crate) struct RunningEntry {
     pub started_at: i64,
 }
 
+/// ★R3-3: 파일 꼴 — 「모름」 기한을 함께 영속(재시작이 승계 · 손상 격리 뒤에도 남음).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunFile {
+    #[serde(default)]
+    unknown_until: i64,
+    #[serde(default)]
+    entries: Vec<RunningEntry>,
+}
+
 #[derive(Default)]
 struct RunMem {
     /// 기록 파일 자리 — None = 영속 안 함(시험·스케줄러 밖).
@@ -3308,8 +3317,13 @@ struct RunMem {
     /// 스케줄러가 뜰 때 옛 고아를 들였는가 — 아니면 셈 = 모름.
     opened: bool,
     live: Vec<RunningEntry>,
+    /// ★⑪: live 의 나이 = 단조 시계(벽시계 뜀에 안 흔들림) — pid 별 시작 순간.
+    live_mono: Vec<(u32, std::time::Instant)>,
     orphans: Vec<RunningEntry>,
-    pending: Vec<(u64, i64)>,
+    /// ★R3-5: 시간 컷 없음 — 가드가 풀릴 때까지 셈(fire 가 멈추면 보류 쪽).
+    pending: Vec<u64>,
+    /// ★R3-2: 데몬이 띄운 내장 갱신 점검 잡 셸 pid(셈에서 빠지는 유일한 잡) — 부른 쪽이 이 셸의 자손만 묶음 셈에서 뺀다.
+    self_job: Vec<u32>,
     next_pending: u64,
     /// 마지막 영속 쓰기가 실패했다(메모리는 맞음 · 틱이 다시 씀).
     dirty: bool,
@@ -3340,8 +3354,11 @@ impl RunLedger {
             why.push(format!("쓰다 만 흔적 {}", tmp.display()));
         }
         match std::fs::read(&path) {
-            Ok(b) => match serde_json::from_slice::<Vec<RunningEntry>>(&b) {
-                Ok(v) => m.orphans = v.into_iter().filter(|e| run_fresh(e, now, alive)).collect(),
+            Ok(b) => match serde_json::from_slice::<RunFile>(&b) {
+                Ok(f) => {
+                    m.orphans = f.entries.into_iter().filter(|e| run_fresh(e, now, alive)).collect();
+                    m.unknown_until = m.unknown_until.max(f.unknown_until); // 승계(조기 해제 0)
+                }
                 Err(_) => {
                     let q = path.with_extension(format!("json.corrupt-{now}"));
                     let moved = std::fs::rename(&path, &q).is_ok();
@@ -3353,10 +3370,12 @@ impl RunLedger {
         }
         m.path = Some(path);
         m.opened = true;
+        if !why.is_empty() {
+            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);
+        }
+        // 기한을 먼저 세운 뒤 쓴다(격리·흔적 걷기 뒤 곧바로 재시작해도 기한이 파일에 남음 · R3-3).
         if !Self::persist(&mut m, now, alive) {
             why.push("다시 쓰기 실패".into());
-        }
-        if !why.is_empty() {
             m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);
         }
         why
@@ -3366,9 +3385,9 @@ impl RunLedger {
     fn persist(m: &mut RunMem, now: i64, alive: &dyn Fn(u32) -> bool) -> bool {
         let Some(path) = m.path.clone() else { return true };
         m.orphans.retain(|e| run_fresh(e, now, alive));
-        let all: Vec<&RunningEntry> = m.orphans.iter().chain(m.live.iter()).collect();
+        let f = RunFile { unknown_until: m.unknown_until, entries: m.orphans.iter().chain(m.live.iter()).cloned().collect() };
         let ok = (|| -> std::io::Result<()> {
-            let b = serde_json::to_vec(&all).map_err(std::io::Error::other)?;
+            let b = serde_json::to_vec(&f).map_err(std::io::Error::other)?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -3392,6 +3411,7 @@ impl RunLedger {
     pub(crate) fn register(&self, pid: u32, job_id: &str, now: i64, alive: &dyn Fn(u32) -> bool) {
         let mut m = self.lock();
         m.live.push(RunningEntry { pid, job_id: job_id.to_string(), started_at: now });
+        m.live_mono.push((pid, std::time::Instant::now()));
         Self::persist(&mut m, now, alive);
     }
 
@@ -3401,20 +3421,36 @@ impl RunLedger {
             return; // 취소·패닉·대기 오류 — 살아 있는 자식은 남겨 셈(죽으면 셈에서 저절로 빠짐 · 재시작 뒤엔 고아로 넘어감)
         }
         let mut m = self.lock();
+        m.self_job.retain(|p| *p != pid);
+        if !m.live.iter().any(|e| e.pid == pid) {
+            return;
+        }
         m.live.retain(|e| e.pid != pid);
+        m.live_mono.retain(|(p, _)| *p != pid);
         Self::persist(&mut m, now, alive);
     }
 
-    fn pending_begin(&self, now: i64) -> u64 {
+    fn pending_begin(&self, _now: i64) -> u64 {
         let mut m = self.lock();
         m.next_pending += 1;
         let id = m.next_pending;
-        m.pending.push((id, now));
+        m.pending.push(id);
         id
     }
 
     fn pending_end(&self, id: u64) {
-        self.lock().pending.retain(|(i, _)| *i != id);
+        self.lock().pending.retain(|i| *i != id);
+    }
+
+    /// 셈에서 빠지는 내장 갱신 점검 잡 셸(R3-2 · 영속 안 함 — 데몬이 죽으면 그 묶음도 launchd 가 거둠).
+    fn self_job_add(&self, pid: u32) {
+        self.lock().self_job.push(pid);
+    }
+
+    pub(crate) fn self_job_pids(&self, alive: &dyn Fn(u32) -> bool) -> Vec<u32> {
+        let mut m = self.lock();
+        m.self_job.retain(|p| alive(*p));
+        m.self_job.clone()
     }
 
     /// 지금 도는 일정 명령 수 = pending + 살아 있는 live + 살아 있는 옛 고아 · 모름 = None.
@@ -3423,9 +3459,11 @@ impl RunLedger {
         if !m.opened || now < m.unknown_until {
             return None;
         }
-        let p = m.pending.iter().filter(|(_, t)| now - *t < RUNNING_STALE_SECS).count();
-        let l = m.live.iter().chain(m.orphans.iter()).filter(|e| run_fresh(e, now, alive)).count();
-        Some((p + l) as u64)
+        let p = m.pending.len();
+        let mono_ok = |pid: u32| m.live_mono.iter().find(|(p, _)| *p == pid).is_none_or(|(_, t)| t.elapsed().as_secs() < RUNNING_STALE_SECS as u64);
+        let l = m.live.iter().filter(|e| mono_ok(e.pid) && alive(e.pid)).count();
+        let o = m.orphans.iter().filter(|e| run_fresh(e, now, alive)).count();
+        Some((p + l + o) as u64)
     }
 }
 
@@ -3512,7 +3550,11 @@ async fn spawn_tracked_at(
             l.register(pid, job_id, now_epoch() as i64, &crate::state::pid_alive);
             Some(RunningGuard { l, pid, reaped: false })
         }
-        _ => None,
+        Some(pid) => {
+            l.self_job_add(pid); // 셈에서 빼되 신원은 남김(묶음 셈의 자기 가지 = 이 셸의 자손만)
+            Some(RunningGuard { l, pid, reaped: false })
+        }
+        None => None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -3548,7 +3590,10 @@ fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
         let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut bi as *mut libc::proc_bsdinfo).cast(), sz) } != sz {
-            continue; // 그 사이 끝남
+            if crate::state::pid_alive(pid as u32) {
+                return None; // ★R3-1: 살아 있는데 못 읽음 = 목록 전체 모름(건너뛰면 거짓 0)
+            }
+            continue; // 그 사이 끝남(확인됨)
         }
         if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {
             let name = unsafe { std::ffi::CStr::from_ptr(bi.pbi_comm.as_ptr()) }.to_string_lossy().into_owned();
@@ -3563,9 +3608,15 @@ fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
     let btime: i64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())?;
     let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
     let mut out = Vec::new();
-    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+    for e in std::fs::read_dir("/proc").ok()? {
+        let e = e.ok()?; // ★R3-1: 열거 항목 오류 = 모름
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else {
+            if e.path().exists() {
+                return None; // ★R3-1: 살아 있는데 못 읽음 = 모름
+            }
+            continue;
+        };
         let (Some(a), Some(b)) = (s.find('('), s.rfind(')')) else { return None };
         let f: Vec<&str> = s[b + 1..].split_whitespace().collect();
         let (Some(ppid), Some(pgrp), Some(st)) = (f.get(1).and_then(|x| x.parse().ok()), f.get(2).and_then(|x| x.parse::<i64>().ok()), f.get(19).and_then(|x| x.parse::<i64>().ok())) else { return None };
@@ -3672,6 +3723,8 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
         "text_command_notes": text_command_notes_at(&schedule_path()),
         // ★1.1.22(cysr-1122-gates · 안 A): 지금 도는 일정 명령 수(데몬 메모리 정본 · pending 포함) — 가산 칸(옛 러너는 안 읽음 = 안 깨짐) · 모름 = null.
         "running_commands": running_count(),
+        // ★R3-2: 묶음 셈에서 빼도 되는 가지의 뿌리(데몬이 띄운 내장 갱신 점검 잡 셸 pid) — 부른 쪽 `schedule_busy` 가 그 자손만 뺀다.
+        "self_job_pids": run_ledger().self_job_pids(&crate::state::pid_alive),
         // ★1.1.22 A: 데몬 프로세스 묶음 안 다른 프로세스(교체 때 launchd 가 함께 죽이는 집합) — 가산 칸 · 모름 = null · 윈 = [].
         "group_members": group_members(now_epoch() as i64).map(|v| v.into_iter().map(|(pid, ppid, name)| json!({"pid": pid, "ppid": ppid, "name": name})).collect::<Vec<_>>()),
     })
@@ -6681,6 +6734,7 @@ mod h2_schedule_hold_tests {
         c.arg("-c").arg("sleep 1");
         let _ = spawn_tracked_at(Arc::clone(&l), c, SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD, Duration::from_millis(50)).await;
         assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(0), "갱신기 자신 = 제외");
+        assert_eq!(l.self_job_pids(&crate::state::pid_alive).len(), 1, "R3-2: 제외한 셸의 신원은 남김(묶음 셈의 자기 가지 뿌리)");
         let mut c = tokio::process::Command::new("/bin/sh");
         c.arg("-c").arg("sleep 1");
         let _ = spawn_tracked_at(Arc::clone(&l), c, SELF_UPDATE_JOB_ID, "sleep 1", Duration::from_millis(50)).await;
@@ -6689,7 +6743,7 @@ mod h2_schedule_hold_tests {
     }
 
     fn running_file_pids(p: &std::path::Path) -> Vec<u32> {
-        serde_json::from_slice::<Vec<RunningEntry>>(&std::fs::read(p).unwrap()).unwrap().into_iter().map(|e| e.pid).collect()
+        serde_json::from_slice::<RunFile>(&std::fs::read(p).unwrap()).unwrap().entries.into_iter().map(|e| e.pid).collect()
     }
 
     /// ★1.1.22: 원장 판정표 — 열기 전 = 모름 · 없음 = 0 · 죽은 pid·24시간 넘은 기록 = 안 셈 · 재시작 = 살아 있는 옛 고아를 셈 · 자기 잡 제외 표.
@@ -6702,12 +6756,12 @@ mod h2_schedule_hold_tests {
         assert_eq!(l.count(now, &|_| true), Some(0), "기록 없음 = 0");
         l.register(7, "a", now, &|_| true);
         l.register(8, "b", now - RUNNING_STALE_SECS, &|_| true);
-        assert_eq!(l.count(now, &|_| true), Some(1), "24시간 된 기록 = 안 셈");
-        assert_eq!(l.count(now, &|pid| pid != 7), Some(0), "죽은 pid = 안 셈");
+        assert_eq!(l.count(now, &|_| true), Some(2), "★⑪ 이 인스턴스(live)의 나이 = 단조 시계 — 벽시계 기록 시각이 24시간 전이어도 셈(시계 뜀에 안 풀림)");
+        assert_eq!(l.count(now, &|pid| pid != 7), Some(1), "죽은 pid = 안 셈");
         // 재시작: 새 인스턴스가 같은 파일을 연다 — 살아 있는 옛 고아(7)를 센다 · 죽으면 저절로 빠진다.
         let l2 = Arc::new(RunLedger::default());
         assert!(l2.open(p.clone(), now + 1, &|_| true).is_empty());
-        assert_eq!(l2.count(now + 1, &|_| true), Some(1), "재시작 뒤 살아 있는 옛 고아 = 셈");
+        assert_eq!(l2.count(now + 1, &|_| true), Some(1), "재시작 뒤 살아 있는 옛 고아 = 셈 · 벽시계 24시간 넘은 옛 고아(8) = 안 셈");
         assert_eq!(l2.count(now + 1, &|pid| pid != 7), Some(0), "옛 고아가 죽으면 빠짐");
         assert!(running_excluded(SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD));
         assert!(!running_excluded(SELF_UPDATE_JOB_ID, "cys self-update --auto --spawn"), "명령 한 글자라도 다르면 셈");
@@ -6739,6 +6793,7 @@ mod h2_schedule_hold_tests {
         assert_eq!(l2.count(now + 5, &|_| true), None, "쓰기 실패 뒤 재시작 = 모름");
         assert_eq!(l2.count(now + 5 + RUNNING_UNKNOWN_SECS - 1, &|_| true), None, "유계 시간 안 = 모름");
         assert_eq!(l2.count(now + 5 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "유계 시간 끝 = 다시 셈");
+        // R8(정책 수용 · 설계 §12-5): 못 쓴 채 죽고 재시작 전에 디스크가 회복되면 새 인스턴스는 옛 파일을 믿는다 — 이 시험은 그 꼴을 문서대로 고정한다.
         // 디스크가 낫고 옛 인스턴스가 살아 있으면 다음 틱이 다시 쓴다 → 그 뒤 재시작은 옛 고아를 셈.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         l.retry_persist(now + 60, &|_| true);
@@ -6769,6 +6824,11 @@ mod h2_schedule_hold_tests {
         assert!(p.with_extension(format!("json.corrupt-{}", now + 400)).exists(), "손상 파일 격리");
         assert_eq!(l2.count(now + 400, &|_| true), None, "손상 = 모름");
         assert_eq!(l2.count(now + 400 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "유계 시간 끝 = 다시 셈");
+        // ★R3-3: 격리 뒤 곧바로 두 번째 재시작 — 파일은 깨끗하지만 기한이 승계돼 아직 모름 · 기한은 연장되지 않음.
+        let l2b = Arc::new(RunLedger::default());
+        assert!(l2b.open(p.clone(), now + 401, &|_| true).is_empty(), "깨끗한 파일 = 새 사유 없음");
+        assert_eq!(l2b.count(now + 401, &|_| true), None, "두 번째 재시작 = 기한 승계(모름)");
+        assert_eq!(l2b.count(now + 400 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "승계한 기한 그대로(매번 24시간 연장 아님)");
         // 쓰다 만 흔적.
         std::fs::write(p.with_extension("json.tmp"), b"[]").unwrap();
         let l3 = Arc::new(RunLedger::default());
@@ -6815,6 +6875,7 @@ mod h2_schedule_hold_tests {
         let (l, p, _) = ledger_at("admit", now, &|_| true);
         let g = admit_fire(&l, now, || false).expect("안 얼었음 = 쏨");
         assert_eq!(l.count(now, &|_| true), Some(1), "쏘기로 한 발화 = 셈(아직 기록 전)");
+        assert_eq!(l.count(now + RUNNING_STALE_SECS + 1, &|_| true), Some(1), "★R3-5: 아직 안 돈 fire 는 24시간이 지나도 셈(가드가 풀릴 때까지)");
         drop(g);
         assert_eq!(l.count(now, &|_| true), Some(0));
         assert!(admit_fire(&l, now, || true).is_none(), "얼었음 = 안 쏨");

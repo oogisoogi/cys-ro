@@ -9406,7 +9406,7 @@ impl Daemon {
                 // (find는 is_match와 같은 1-pass — `for line × for rule` 핫패스 비용 동등.)
                 // ★1.1.22 D④: 내장 rate_limited 가 맨 숫자 429 로만 맞고 그 곁에 오류 낱말이 없으면 매치가 아니다(기록·재방송 열쇠도 0).
                 //   (codex 2R) 첫 매치만 보지 않는다 — 관문에 걸린 맨 숫자 뒤에 같은 줄의 진짜 오류가 있으면 그 매치로 판정한다.
-                if let Some(m) = rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end(), &mut ctx429)) {
+                if let Some(m) = health_rule_match(rule, line, &mut ctx429) {
                     // ⓑ 수신 격리 — "경보를 논하는 라인"은 경보가 아니다(자기증폭 차단).
                     // 룰 이름 표식은 `rules`를 직접 훑는다(핫패스 할당 0 — 매칭 시에만 실행).
                     // ★(obs3 고침 2 · 정적 2R BLOCK) 담화·출처 창 판정을 GUI 거름보다 **먼저** 구한다 — 담화 줄이 GUI 거름을 타면 판정 기록을 이어받아
@@ -10395,6 +10395,13 @@ fn health_verdict_key(rule: &HealthRule) -> std::borrow::Cow<'_, str> {
 /// 로그인 묶음 열쇠(not_logged_in · login_required · [`health_verdict_key`]).
 const HEALTH_LOGIN_FAMILY_KEY: &str = "login-family";
 
+/// ★1.1.22 D④ — 운영 판정 한 자리: 룰 식의 매치 중 [`bare_429_without_context`] 관문을 지나는 첫 매치.
+/// `run_health_rules` 와 표 시험이 **같은 함수**를 부른다(독립 검증 mi-4 · 표가 운영 줄의 복제가 되지 않게).
+/// `ctx` = 줄마다 한 번 구하는 문맥 낱말 자리(호출자가 줄마다 새로 둔다).
+fn health_rule_match<'l>(rule: &HealthRule, line: &'l str, ctx: &mut Option<Vec<(usize, usize)>>) -> Option<regex::Match<'l>> {
+    rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end(), ctx))
+}
+
 /// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 문맥 관문.
 /// 내장 `rate_limited` 식의 `\b429\b` 갈래는 숫자만 보므로 Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가
 /// 토큰 수 429 를 지나는 순간 거짓 한도 경보가 났다(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄).
@@ -10440,9 +10447,12 @@ fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: us
 
 /// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치에서 끝 구분자만 뺀 것(`code":` 의 `code` · `too many` 전체).
 fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
+    // (독립 검증 MJ-1) `error`·`status` 앞에 낱말 경계를 두지 않는다 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있고(차등 렌더 ·
+    //   말뭉치 실물 `===APIError:429`), CamelCase 예외 이름(`HTTPError`)·snake/camel 키(`http_status`·`httpStatusCode`)도 같은 꼴.
+    //   (mi-1) 구분자 없는 `code 429` 갈래. 다른 낱말은 `\b` 유지(codex 1R·2R 반례 `HTTPX`·`éHTTP` 를 다시 열지 않음).
     static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let ctx = CTX.get_or_init(|| {
-        Regex::new(r"(?i)\berror|\bstatus|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
+        Regex::new(r"(?i)error|status|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|\bcode\s+429\b|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
             .expect("429 문맥 식")
     });
     ctx.find_iter(line)
@@ -12672,10 +12682,8 @@ mod tests {
         let rules = default_health_rules();
         let rule = rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited");
         // 판정 자리와 같은 두 단: 식 매치 → 맨 숫자 429 문맥 관문(`run_health_rules`).
-        let fires = |s: &str| {
-            let mut ctx = None;
-            rule.regex.find_iter(s).any(|m| !bare_429_without_context(rule, s, m.start(), m.end(), &mut ctx))
-        };
+        // 운영 판정 함수를 그대로 부른다(독립 검증 mi-4 · 복제 금지).
+        let fires = |s: &str| health_rule_match(rule, s, &mut None).is_some();
         let real: &[&str] = &[
             r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
             "  ⎿  API Error: 429",
@@ -12728,6 +12736,21 @@ mod tests {
             format!("✻ Working… (5s · ↓ 429 tokens){fill} rate limit exceeded"),
             format!("✻ Working… (5s · ↓ 429 tokens){fill} API Error: 429"),
             format!("API Error:{}429", " ".repeat(300)),
+            // 독립 검증 MJ-1 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있다(차등 렌더 · 말뭉치 실물 `===APIError:429`) ·
+            //   CamelCase 예외 이름 · snake/camel 키. Claude Code 2.1.334 실제 429 문면 = `API Error: Request rejected (429) · …`.
+            "  ⎿  API Error: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿ APIError: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿APIError:Requestrejected(429)·thismaybeatemporarycapacityissue.".to_string(),
+            "===APIError:429".to_string(),
+            "⎿APIError:429".to_string(),
+            "HTTPError: 429".to_string(),
+            "ResponseError: 429".to_string(),
+            "http_status=429".to_string(),
+            "httpStatusCode: 429".to_string(),
+            r#"{"httpStatusCode":429}"#.to_string(),
+            // 독립 검증 mi-1 — 구분자 없는 `code 429`.
+            "error code 429".to_string(),
+            "code 429".to_string(),
             // codex 4R — 몸통을 앞 낱말만으로 자르면 놓치던 꼴(`many` 가 창 안).
             format!("too many outstanding requests{} 429", "·".repeat(57)),
         ];
@@ -12744,6 +12767,8 @@ mod tests {
             format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "①".repeat(100)),
         ];
         // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
+        //   (독립 검증 mi-3) 이 핀은 **ASCII 입력 기준**이다 — 비ASCII 진행 표시 꼴은 같은 매치 수에서 10~20배 느리다(선형은 같음).
+        //   운영 줄은 완결 줄 상한 8192바이트(`ingest_output` 의 `partial.len() < 8192`)라 최대 꼴도 디버그 수십 ms(검증 실측 70ms).
         let many = "429 ".repeat(20_000);
         let t = Instant::now();
         assert!(!fires(&many), "문맥 없는 맨 숫자 줄이 경보");
@@ -12793,6 +12818,11 @@ mod tests {
         assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "따옴표 안 진짜 오류 로그가 담화로 빠졌다: {fired:?}");
         // codex 2R major ①: 같은 줄에서 관문에 걸린 맨 숫자 뒤의 진짜 오류도 실제 배수 경로로 경보 1.
         let _ = s2.child.lock().unwrap().kill();
+        // 독립 검증 MJ-1·mi-4 — 공백 빠진 Claude Code 2.1.334 실제 429 문면도 배수 경로로 경보 1.
+        let (daemon4, s4) = health_probe_daemon("d4-spaceless-429");
+        let fired = feed_lines_collect_alerts(&daemon4, &s4, &["⎿ APIError: Request rejected (429) · this may be a temporary capacity issue."]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "공백 빠진 실제 429 문면을 놓쳤다: {fired:?}");
+        let _ = s4.child.lock().unwrap().kill();
         let (daemon3, s3) = health_probe_daemon("d4-late-real-429");
         let fired = feed_lines_collect_alerts(&daemon3, &s3, &[&format!("✻ Working… (5s · ↓ 429 tokens){fill}  ⎿  API Error: 429")]);
         assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진행 표시 뒤 같은 줄의 진짜 오류를 놓쳤다: {fired:?}");

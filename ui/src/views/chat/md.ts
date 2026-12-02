@@ -32,10 +32,29 @@ function inline(parent: HTMLElement, c: Inline[]): void {
   }
 }
 
-function pre(v: string): HTMLPreElement {
+/** (TICKET=cysr-1122-ui-board-1202 E#11) 복사 단추 → 울타리 원문(파서가 준 v 그대로 — 보이는 글이 아니다 · 공백·탭·끝 빈 줄 보존).
+ *  속성을 쓰지 않으려고(data-* 0) 표에 둔다 · 대화 화면(chat/index.ts)이 눌림을 받아 꺼내 복사한다(단추 = 원문 표의 열쇠일 뿐). */
+export const COPY_RAW = new WeakMap<object, string>();
+
+/** 울타리 info 의 첫 낱말 = 언어 이름 — 글자·숫자·`+#.-_` 20자까지만(믿지 못할 글 · 그 밖 = 이름 없음). 글꼴 동봉 없음. */
+export function codeLang(info: string): string {
+  const w = (info ?? "").trim().split(/\s+/)[0] ?? "";
+  return /^[A-Za-z0-9+#._-]{1,20}$/.test(w) ? w : "";
+}
+
+function pre(v: string, info: string): HTMLElement {
   const pre = el("pre");
   pre.append(el("code", undefined, v));
-  return pre;
+  // (E#11) 머리 줄 = 언어 이름(있을 때) + 「복사」 단추(이름 = CSS 생성 글 → 대화 글·드래그 복사에 안 섞임 · 속성 0 = type 도 안 씀)
+  const wrap = el("div", "cv-md-code");
+  const head = el("div", "cv-md-codehead");
+  const lang = codeLang(info);
+  if (lang) head.append(el("span", "cv-md-lang", lang));
+  const copy = el("button", "cv-md-copy");
+  COPY_RAW.set(copy, v);
+  head.append(copy);
+  wrap.append(head, pre);
+  return wrap;
 }
 
 /** 마스터 답 글 → `div.cv-md`(블록 나무 그대로 · 64KB 넘는 뒤쪽 = `div.cv-md-raw` 원문). */
@@ -51,7 +70,7 @@ export function renderMd(text: string): HTMLDivElement {
       inline(p, b.c);
       root.append(p);
     } else if (b.k === "pre") {
-      root.append(pre(b.v));
+      root.append(pre(b.v, b.info));
     } else if (b.k === "list") {
       const list = el(b.ordered ? "ol" : "ul");
       for (const it of b.items) {
@@ -59,7 +78,7 @@ export function renderMd(text: string): HTMLDivElement {
         if (it.num !== null) li.append(el("span", "cv-md-n", `${it.num} `)); // 적힌 번호 그대로(글 · 복사해도 남음)
         inline(li, it.c);
         for (const m of it.more) { // (fix H5 · M1) 항목 안 울타리·뒤 글 = 그 항목 안 블록
-          if (m.k === "pre") li.append(pre(m.v));
+          if (m.k === "pre") li.append(pre(m.v, m.info));
           else {
             const p = el("p");
             inline(p, m.c);

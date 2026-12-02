@@ -36,11 +36,14 @@ export type BoardCounts = Record<BoardState, SeatRef[]>;
 
 export function boardCounts(models: readonly { wsId: number; model: SeatRowsModel }[]): BoardCounts {
   const out: BoardCounts = { working: [], idle: [], blocked: [], unknown: [] };
+  const seen: SeatRef[] = []; // 대기 중 「확인」 꼬리표
   for (const { wsId, model } of models)
     for (const r of [...model.fixed, ...model.groups.flatMap((g) => g.rows)]) {
       if (r.named || r.state === "exited") continue;
-      out[r.state].push({ wsId, sid: r.sid });
+      (r.state === "idle" && r.tag === "확인" ? seen : out[r.state]).push({ wsId, sid: r.sid });
     }
+  // (TICKET=cysr-1122-ui-board-1202 E#5 · UXBENCH-1201 #5) 「대기」 차례 = 「확인」(끝났는데 아직 안 본) 좌석 먼저 — 차례만 바꾼다(수는 그대로).
+  out.idle = [...seen, ...out.idle];
   return out;
 }
 

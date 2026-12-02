@@ -6,11 +6,9 @@
   ② CYS_ROLE → source 표 · 끄기 규칙 표(config.json 7행) · 2MB 넘으면 버림 · CRLF 0 · 한 줄 = 정렬 키 압축 JSON
   ③ 잠금 — 남이 쥐고 있으면 상한(기본 5초 · 1.1.10 ⑥ 2→5) 뒤 버리고 exit 0(훅을 오래 붙잡지 않는다) · 버린 횟수 = 다음 쓰기의 신호 1줄
   ④ facts — 가짜 cys(PATH 대역)·가짜 상태 파일로 칸별 산출 · 못 잰 칸은 뺀다(null 0)
-  ⑤ ensure-client — 올바른 sha = 설치+.pin · 틀린 sha = 거부 · zip-slip = 거부 · 판정 = 트리 지문(같음 = 무동작 ·
-     알려진 옛 판 = 교체 · 고친/모르는 트리 = 불가침) · 설치 잠금(대기/포기) · 남의 lib 위로 rename 0
-  ⑥ tick — 가짜 `lib/bin/agora` 가 받은 인자(`--facts-nonce` = 그 판 nonce · 파일 nonce 와 결박)·AGORA_SIGNING_KEY ·
-     한 판 상한 540초(agora 몫 ≤500 + 끝내기 몫 40 · 시작 → 반환 벽시계 · 시간 초과 = 프로세스 그룹째 끝냄)
-  ⑧ 팩 쓰기(`signal` 다중 프로세스) ↔ 동봉 아고라 `collector.move_sent` 교차 잠금 경합 — 줄 유실·중복 0 · LF
+  ⑤⑥ (1.1.22 cysr-1122-agora-path-1202) 동봉 클라이언트 설치·아고라 실행 시험은 길과 함께 뺐다 — 대신 Path1122(가입했던 기기도 help ·
+     아고라 실행 0 · 얼어붙은 state.json 무시) · Housekeeping1122 · PortedFromClient1122(옛 클라이언트와 바이트 대조)
+  ⑧ 팩 쓰기(`signal` 다중 프로세스) ↔ 팩 정리(`prune_signals` · 별 프로세스 반복) 교차 잠금 경합 — 줄 유실·중복 0 · LF
   ⑦ preflight 신호 블록(C 번호 FAIL/WARN → 한 실행 안 중복 0) · cys-dept EXIT trap(rc 보존 + 신호 1줄)
 
 실행: python3 test_javis_counsel.py   (unittest · 저장소 관례)
@@ -301,14 +299,13 @@ class Signal(Base):
         th.join()
         self.assertEqual(self.sig_lines(), [])
 
-    def test_off_by_real_agora_set_auto(self):
-        """동봉 아고라의 진짜 `collector.set_auto(on=False)`(별 프로세스)가 끼어들어도 0줄."""
-        client = bundled_client(os.path.join(self.tmp, "client"))
+    def test_off_by_set_auto_in_other_process(self):
+        """팩의 진짜 `set_auto(off)`(별 프로세스 · 1.1.22 = 옛 `agora counsel off` 자리)가 끼어들어도 0줄."""
         code = ("import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]);"
-                "from agora import collector; collector.set_auto(sys.argv[2], on=False)")
+                "import javis_counsel as jc; jc.set_auto(sys.argv[2], False)")
 
         def actor():
-            r = subprocess.run([sys.executable, "-c", code, client, self.cfg], capture_output=True, timeout=60)
+            r = subprocess.run([sys.executable, "-c", code, BIN, self.cfg], capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace")[-600:])
         self.assertEqual(self._off_race(actor), 0)
         self.assertFalse(jc.auto_enabled(self.cfg))
@@ -364,7 +361,7 @@ class Facts(FakeCys):
         now = time.time()
         os.makedirs(os.path.join(self.cfg, "counsel"))
         since = now - 3600
-        with open(os.path.join(self.cfg, "counsel", "state.json"), "w") as f:
+        with open(os.path.join(self.cfg, "counsel", "state.json"), "w") as f:   # (1.1.22) 얼어붙은 아고라 표식 — 읽지 않는다
             json.dump({"daily_ok_at": jc.ms_iso(since)}, f)
         loc = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
         utc = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
@@ -397,8 +394,9 @@ class Facts(FakeCys):
         self.assertNotIn(b"worker-3", raw, "원 역할 이름이 실렸다")
         self.assertEqual(facts["doctor"], {"ok": 12, "warn": 2, "fail": 1, "skip": 2,
                                            "warn_ids": ["dept-awakening-seed", "hook"], "fail_ids": ["socket"]})
-        self.assertEqual(facts["errors"], {"tick_errors": 2, "hook_rc_nonzero": 2})
-        self.assertEqual(facts["since"], jc.ms_iso(since), "since = state.json daily_ok_at 그대로")
+        self.assertEqual(facts["errors"], {"tick_errors": 3, "hook_rc_nonzero": 3}, "창 = 지난 24h(아고라 daily_ok_at 무시)")
+        self.assertEqual(jc.TS_RE.match(facts["since"]) is not None, True)
+        self.assertLess(facts["since"], jc.ms_iso(since - 3600), "since 가 얼어붙은 아고라 daily_ok_at 을 따랐다")
         self.assertTrue(jc.TS_RE.match(facts["cutoff"]) and facts["since"] < facts["cutoff"], facts)
         self.assertEqual(facts["depts"], {"active": 2, "tombstones": 3})
         self.assertEqual(facts["uptime"]["last_boot"], jc.ms_iso(started))
@@ -457,8 +455,6 @@ class Facts(FakeCys):
         os.makedirs(st)
         os.makedirs(req)
         os.makedirs(os.path.join(self.cfg, "counsel"))
-        with open(os.path.join(self.cfg, "counsel", "state.json"), "w") as f:
-            json.dump({"daily_ok_at": jc.ms_iso(S)}, f)
         loc = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
         utc = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
         with open(os.path.join(req, "tick-errors.log"), "w", encoding="utf-8") as f:
@@ -470,809 +466,39 @@ class Facts(FakeCys):
         empty = os.path.join(self.tmp, "emptybin")
         os.makedirs(empty)
         with envset(PATH=empty, CYS_CYS_BIN=None, CYS_STATE_DIR=st, CYS_DEPT_REQUESTS=req):
-            facts = jc.collect_facts(self.cfg, now=C + 0.0004)        # cutoff = 밀리초로 자른 C
-            self.assertEqual((facts["since"], facts["cutoff"]), (jc.ms_iso(S), jc.ms_iso(C)))
-            self.assertEqual(facts["errors"], {"tick_errors": 3, "hook_rc_nonzero": 2},
+            self.assertEqual(jc.probe_errors(S, C), {"tick_errors": 3, "hook_rc_nonzero": 2},
                              "S+1·C−1·C 만 · S 정각·C 뒤 = 0")
             self.assertEqual(jc.probe_errors(S, C - 1), {"tick_errors": 2, "hook_rc_nonzero": 1})
-            os.remove(os.path.join(self.cfg, "counsel", "state.json"))   # daily_ok_at 없음 = cutoff − 24h
-            facts = jc.collect_facts(self.cfg, now=C)
+            facts = jc.collect_facts(self.cfg, now=C + 0.0004)        # cutoff = 밀리초로 자른 C · since = cutoff − 24h
             self.assertEqual(facts["since"], jc.ms_iso(C - 86400))
             self.assertEqual(facts["errors"], {"tick_errors": 5, "hook_rc_nonzero": 3})
 
     def test_since_default_24h(self):
+        """(1.1.22) 아고라 state.json 의 daily_ok_at 이 있어도(얼어붙은 값) 창 = 지난 24h — 변이 「state.json 다시 읽기」 = 붉음."""
         self.assertEqual(jc.since_epoch(self.cfg, NOW), NOW - 86400)
         os.makedirs(os.path.join(self.cfg, "counsel"))
         with open(os.path.join(self.cfg, "counsel", "state.json"), "w") as f:
             json.dump({"daily_ok_at": "2026-10-05T00:00:00.500Z"}, f)
-        self.assertEqual(jc.since_epoch(self.cfg, NOW), 1791158400.5)
-
-
-def _zip(entries):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        for name, data in entries:
-            zf.writestr(name, data)
-    return buf.getvalue()
-
-
-class EnsureClient(Base):
-    AGORA = ("#!/usr/bin/env python3\nimport json, os, sys\n"
-             "out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'called.json')\n"
-             "json.dump({'argv': sys.argv[1:], 'key': os.environ.get('AGORA_SIGNING_KEY')}, open(out, 'w'))\n")
-
-    def put(self, data, *, sha=None, size=None, ver="0.1.14"):
-        d = os.path.join(self.pack, "install")
-        os.makedirs(d, exist_ok=True)
-        line = "%s %s %d" % (ver, sha or hashlib.sha256(data).hexdigest(), len(data) if size is None else size)
-        with open(os.path.join(d, "agora-client.pin"), "w") as f:
-            f.write(line + "\n")
-        with open(os.path.join(d, "agora-client-%s.zip.b64" % ver), "w", newline="\n") as f:
-            f.write(base64.encodebytes(data).decode("ascii"))
-        return line
-
-    def joined(self):
-        """가입 기기(participant.json) — 아래 tick·일일 시험의 주제는 아고라 쪽 흐름이다. ★F9(cysr-1110-counsel-off) 뒤로
-        가입 없는 기기는 갱신기 id 가 없으면 재지 않는다 — 그 갈래는 HelpReport 가 잰다."""
-        os.makedirs(self.cfg, exist_ok=True)
-        with open(os.path.join(self.cfg, "participant.json"), "w") as f:
-            f.write("{}")
-
-    def lib(self, *p):
-        return os.path.join(self.cfg, "lib", *p)
-
-    def test_no_pin_noop(self):
-        self.assertEqual(jc.ensure_client(), "no-pin")
-        self.assertFalse(os.path.exists(self.cfg))
-
-    def test_install_and_same(self):
-        data = _zip([("bin/agora", self.AGORA), ("agora/__init__.py", "")])
-        line = self.put(data)
-        self.assertTrue(all(len(x) <= 76 for x in rd(os.path.join(self.pack, "install",
-                                                                    "agora-client-0.1.14.zip.b64")).split("\n")))
-        self.assertEqual(jc.ensure_client(), "installed")
-        self.assertEqual(rd(self.lib(".pin")).strip(), "%s %s" % (line, jc.zip_fingerprint(data)),
-                         "3칸 핀 = 지문을 zip 에서 재어 넷째 칸으로")
-        self.assertEqual(rd(self.lib("bin", "agora")), self.AGORA)
-        self.assertTrue(os.path.isfile(self.lib("agora", "__init__.py")))
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith("lib.tmp-")], [])
-        m = os.path.getmtime(self.lib(".pin"))
-        self.assertEqual(jc.ensure_client(), "same")
-        self.assertEqual(os.path.getmtime(self.lib(".pin")), m)
-
-    def test_wrong_sha_and_size_refused(self):
-        data = _zip([("bin/agora", "x")])
-        self.put(data, sha="0" * 64)
-        self.assertEqual(jc.ensure_client(), "refused")
-        self.assertFalse(os.path.exists(self.lib()))
-        self.put(data, size=len(data) + 1)
-        self.assertEqual(jc.ensure_client(), "refused")
-        self.assertFalse(os.path.exists(self.lib()))
-        log = rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()
-        self.assertTrue(all(json.loads(x)["result"] == "refused" for x in log), log)
-
-    def test_foreign_lib_untouched(self):
-        os.makedirs(self.lib("bin"))
-        with open(self.lib("bin", "agora"), "w") as f:
-            f.write("mine")
-        self.put(_zip([("bin/agora", "theirs")]))
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(rd(self.lib("bin", "agora")), "mine")
-        self.assertFalse(os.path.exists(self.lib(".pin")))
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual(ev[-1]["why"], "modified or unknown client")
-
-    def test_zip_slip_refused(self):
-        for bad in ("../evil.txt", "/abs.txt", "a/../../evil.txt", "C:/win.txt", "..\\evil.txt"):
-            shutil.rmtree(self.cfg, ignore_errors=True)
-            self.put(_zip([("bin/agora", "x"), (bad, "boom")]))
-            self.assertEqual(jc.ensure_client(), "refused", bad)
-            self.assertFalse(os.path.exists(self.lib()), bad)
-            self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil.txt")), bad)
-            self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith("lib.tmp-")], [], bad)
-
-    def test_tick_runs_agora_with_args_and_key(self):
-        self.put(_zip([("bin/agora", self.AGORA)]))
-        self.joined()
-        os.makedirs(self.cfg, exist_ok=True)
-        key = os.path.join(self.cfg, "id_ed25519")
-        with open(key, "w") as f:
-            f.write("k")
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        env = dict(os.environ, PATH=empty)
-        env.pop("AGORA_SIGNING_KEY", None)
-        env.pop("CYS_CYS_BIN", None)
-        r = subprocess.run([sys.executable, SCRIPT, "tick"], capture_output=True, env=env, timeout=120)
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
-        called = json.loads(rd(self.lib("called.json")))
-        self.assertEqual(called["argv"][:5], ["counsel", "auto", "--facts",
-                                              os.path.join(self.cfg, "counsel", "facts.json"), "--facts-nonce"])
-        self.assertEqual(len(called["argv"]), 6)
-        nonce1 = called["argv"][5]
-        self.assertRegex(nonce1, r"^[0-9a-f]{32}\Z")
-        self.assertEqual(called["key"], key)
-        self.assertTrue(os.path.isfile(os.path.join(self.cfg, "counsel", "facts.json")))
-        # ★리뷰 3R ② 4판(b) — 성공 판: 파일 nonce == argv nonce
-        self.assertEqual(json.loads(rd(os.path.join(self.cfg, "counsel", "facts.json")))["nonce"], nonce1)
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual([(e["event"], e["result"]) for e in ev], [("ensure-client", "installed"), ("tick", "ran")])
-        self.assertEqual(ev[-1]["rc"], 0)
-        # 이미 정한 키는 덮지 않는다
-        env["AGORA_SIGNING_KEY"] = "/elsewhere"
-        subprocess.run([sys.executable, SCRIPT, "tick"], capture_output=True, env=env, timeout=120)
-        called = json.loads(rd(self.lib("called.json")))
-        self.assertEqual(called["key"], "/elsewhere")
-        self.assertNotEqual(called["argv"][5], nonce1, "nonce 가 판마다 새로 나지 않았다")
-
-    def test_daily_due_skips_facts_when_off_or_done(self):
-        """꺼짐 = doctor·좌석 조회 0 · 그날(06:00 KST) 일일이 끝났고 pending 없음 = 0 · pending 남음 = 다시 모은다."""
-        import datetime as _dt
-        now = _dt.datetime(2026, 10, 6, 0, 30, tzinfo=_dt.timezone.utc)     # = 09:30 KST → 2026-10-06
-        self.joined()
-        self.assertTrue(jc._daily_due(self.cfg, now))
-        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
-        st = os.path.join(self.cfg, "counsel", "state.json")
-        with open(st, "w") as f:
-            json.dump({"daily_day": "2026-10-06"}, f)
-        self.assertFalse(jc._daily_due(self.cfg, now))
-        self.assertTrue(jc._daily_due(self.cfg, _dt.datetime(2026, 10, 6, 21, 1, tzinfo=_dt.timezone.utc)))  # 06:01 KST 다음 날
-        self.assertFalse(jc._daily_due(self.cfg, _dt.datetime(2026, 10, 6, 20, 59, tzinfo=_dt.timezone.utc)))  # 05:59 KST = 아직 그날
-        with open(st, "w") as f:
-            json.dump({"daily_day": "2026-10-06", "daily_pending": {"doc": {}}}, f)
-        self.assertTrue(jc._daily_due(self.cfg, now))
-        with open(os.path.join(self.cfg, "config.json"), "w") as f:
-            json.dump({"counsel": {"auto": False}}, f)
-        self.assertFalse(jc._daily_due(self.cfg, now))
-
-    def test_tick_facts_failure_still_runs_agora(self):
-        """★리뷰 3R ③ — facts 쓰기 실패 = 로그 + agora 는 그대로 돈다 · 팩은 daily 완료 표식(state.json)을 쓰지 않는다."""
-        self.put(_zip([("bin/agora", self.AGORA)]))
-        self.joined()
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        real = jc.collect_facts
-
-        def boom(cfg, now=None, nonce=None):
-            raise RuntimeError("disk")
-        jc.collect_facts = boom
-        try:
-            with envset(PATH=empty, CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):
-                self.assertEqual(jc.tick(), "ran")
-        finally:
-            jc.collect_facts = real
-        self.assertTrue(os.path.isfile(self.lib("called.json")), "facts 실패에 agora 를 건너뛰었다")
-        self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", "facts.json")))
-        self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", "state.json")), "팩이 state 를 썼다")
-        ev = [(e["event"], e["result"]) for e in map(json.loads, rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines())]
-        self.assertIn(("facts", "error"), ev)
-        self.assertIn(("tick", "facts-failed"), ev)
-        self.assertEqual(ev[-1], ("tick", "ran"))
-
-    def _tick_with_failing_facts(self):
-        real = jc.collect_facts
-
-        def boom(cfg, now=None, nonce=None):
-            raise RuntimeError("disk")
-        jc.collect_facts = boom
-        try:
-            with envset(PATH=os.path.join(self.tmp, "emptybin"), CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):
-                return jc.tick()
-        finally:
-            jc.collect_facts = real
-
-    def test_tick_facts_failure_keeps_old_fresh_facts_unbound(self):
-        """★리뷰 3R ② 4판(a) — 디스크에 지난 판의 **신선한** facts.json(cutoff = 지금 · 옛 nonce)이 있는데 이번 판 쓰기가 실패해도
-        agora 에 넘기는 nonce 는 그 파일의 nonce 와 다르다(아고라 = 사실 없음 → 일일 no_fresh_facts) · 옛 파일은 그대로."""
-        self.put(_zip([("bin/agora", self.AGORA)]))
-        os.makedirs(os.path.join(self.tmp, "emptybin"))
-        os.makedirs(os.path.join(self.cfg, "counsel"))
-        old_nonce = "a" * 32
-        with open(os.path.join(self.cfg, "participant.json"), "w") as f:
-            f.write("{}")   # ★1.1.10 help ⑤: 가입 기기만 그 판 새 사실을 다시 잰다(가입 없는 기기는 그날 facts 재사용 — HelpReport 시험)
-        facts = os.path.join(self.cfg, "counsel", "facts.json")
-        now = jc.decide_cutoff()
-        doc = {"cutoff": jc.ms_iso(now), "since": jc.ms_iso(now - 86400), "nonce": old_nonce}
-        with open(facts, "w") as f:
-            json.dump(doc, f)
-        self.assertEqual(self._tick_with_failing_facts(), "ran")
-        argv = json.loads(rd(self.lib("called.json")))["argv"]
-        self.assertEqual(argv[2:5], ["--facts", facts, "--facts-nonce"])
-        self.assertRegex(argv[5], r"^[0-9a-f]{32}\Z")
-        self.assertEqual(json.loads(rd(facts)), doc, "옛 facts.json 이 바뀌었다(실패 판이 썼다)")
-        self.assertEqual(json.loads(rd(facts))["nonce"], old_nonce)
-        self.assertNotEqual(argv[5], old_nonce, "실패 판이 옛 facts 의 nonce 를 넘겼다 — 아고라가 옛 사실을 받는다")
-        ev = [(e["event"], e["result"]) for e in map(json.loads, rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines())]
-        self.assertIn(("tick", "facts-failed"), ev)
-
-    def test_tick_not_due_still_passes_nonce(self):
-        """★리뷰 3R ② 4판(c) — 일일이 필요 없는 판(꺼짐 · 그날 끝남)도 `--facts-nonce` 를 넘긴다 · facts 는 안 쓴다."""
-        self.put(_zip([("bin/agora", self.AGORA)]))
-        os.makedirs(os.path.join(self.tmp, "emptybin"))
-        os.makedirs(os.path.join(self.cfg, "counsel"))
-        import datetime as _dt
-        today = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=3)).date().isoformat()   # = jc._daily_due 의 KST 06:00 선
-        cases = (("done", "state.json", {"daily_day": today}), ("off", "config.json", {"counsel": {"auto": False}}))
-        for name, fname, doc in cases:
-            with self.subTest(name):
-                where = os.path.join(self.cfg, "counsel" if fname == "state.json" else "", fname)
-                with open(where, "w") as f:
-                    json.dump(doc, f)
-                self.assertFalse(jc._daily_due(self.cfg), name)
-                with envset(PATH=os.path.join(self.tmp, "emptybin"), CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):
-                    self.assertEqual(jc.tick(), "ran")
-                argv = json.loads(rd(self.lib("called.json")))["argv"]
-                self.assertEqual(argv[4], "--facts-nonce", name)
-                self.assertRegex(argv[5], r"^[0-9a-f]{32}\Z")
-                self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", "facts.json")), name)
-                os.remove(where)
-
-    def test_tick_without_client_logs_and_stops(self):
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        with envset(PATH=empty, CYS_CYS_BIN=None):   # 진짜 cys 를 부르지 않는다(데몬 자동 기동 0)
-            self.assertEqual(jc.tick(), "no-client")
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["event"], ev[-1]["result"]), ("tick", "no-client"))
-
-
-class Fingerprint(Base):
-    """⑦ 같은 판 판정 = 설치된 트리 지문(`.pin` 글자 아님) · zip 지문 = 푼 트리 지문."""
-
-    OLD = [("bin/agora", "#!/usr/bin/env python3\nprint('old')\n"), ("agora/__init__.py", "v=13\n"),
-           ("agora/cli.py", "x = 1\n"), ("README.md", "old\n")]
-    NEW = [("bin/agora", "#!/usr/bin/env python3\nprint('new')\n"), ("agora/__init__.py", "v=14\n"),
-           ("agora/collector.py", "y = 2\n")]
-
-    put = EnsureClient.put
-    lib = EnsureClient.lib
-
-    def known(self, *rows):
-        d = os.path.join(self.pack, "install")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, jc.KNOWN_FILE), "w", newline="\n") as f:
-            f.write("# 시험 표\n" + "".join("%s %s\n" % r for r in rows))
-
-    def unpack_like_invite(self, data):
-        """사람·옛 안내문 설치(INVITE 3) = 그 zip 을 lib 에 통째로 푼다(.pin 없음)."""
-        os.makedirs(self.lib())
-        jc._extract(data, self.lib())
-
-    def test_zip_fp_equals_unpacked_tree_fp(self):
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")            # zipfile 「Duplicate name」 — 일부러 넣은 겹이름
-            data = _zip(self.OLD + [("agora/__pycache__/cli.cpython-312.pyc", b"\x00pyc"), ("x.pyc", b"p"),
-                                    (".pin", "stale"), ("dir/", ""), ("agora/cli.py", "x = 2\n")])   # 같은 이름 = 뒤가 이긴다
-        d = os.path.join(self.tmp, "unz")
-        os.makedirs(d)
-        jc._extract(data, d)
-        self.assertEqual(jc.zip_fingerprint(data), jc.tree_fingerprint(d))
-        rows = ["f\t%s\t%s\n" % (n, hashlib.sha256(b.encode()).hexdigest())
-                for n, b in [("bin/agora", self.OLD[0][1]), ("agora/__init__.py", "v=13\n"),
-                             ("agora/cli.py", "x = 2\n"), ("README.md", "old\n")]]
-        rows += ["d\tagora\t-\n", "d\tbin\t-\n", "d\tdir\t-\n"]      # 파일 경로에서 나온 폴더 + 명시 빈 폴더
-        self.assertEqual(jc.tree_fingerprint(d), hashlib.sha256("".join(sorted(rows)).encode("utf-8")).hexdigest(),
-                         "지문 산식 v2(문자 그대로)")
-        self.assertEqual(jc.FP_FORMULA, "v2")
-        self.assertEqual(jc.tree_scan(d)[1], ["dir/"], "빈 폴더 = 이상 목록")
-
-    def test_bundled_blob_fp_equals_unpacked_and_pin_parses(self):
-        real = os.path.join(os.path.dirname(BIN), "install")
-        pin = jc._read_pin(os.path.dirname(BIN))
-        self.assertIsNotNone(pin, "팩 핀 판독 실패")
-        data = jc._blob_bytes(os.path.join(real, "agora-client-%s.zip.b64" % pin["ver"]), pin)
-        self.assertIsNotNone(data, "동봉 b64 가 핀 sha·바이트와 다르다")
-        d = os.path.join(self.tmp, "real")
-        os.makedirs(d)
-        jc._extract(data, d)
-        fp = jc.zip_fingerprint(data)
-        self.assertEqual(jc.tree_scan(d), (fp, []), "동봉 zip 을 푼 트리 = 같은 지문 · 링크·빈 폴더 0")
-        # ★핀 넷째 칸 값 자체는 대조하지 않는다 — 0.1.14 재빌드 때 부모가 다시 쓴다(아래 RealBundlePin 이 실행 때 잰 값으로 본다).
-
-    def test_known_file_rows(self):
-        known = jc._read_known(os.path.dirname(BIN))
-        # ★D-mac-3(1.1.9): 공식 발행판 0.1.0~0.1.11 도 표에 있어야 한다(빠지면 그 판 PC 가 영원히 foreign).
-        self.assertEqual(sorted(known.values(), key=lambda v: tuple(int(x) for x in v.split("."))),
-                         ["0.1.%d" % i for i in range(0, 15)])
-        # ★known 의 동봉 판 줄 = 핀 넷째 칸(다음 판 동봉 때 이 판 PC 가 「모르는 트리」로 남지 않게 · 3판 ⑨)
-        pin = rd(os.path.join(os.path.dirname(BIN), "install", "agora-client.pin"), encoding="utf-8").split()
-        self.assertEqual({v: f for f, v in known.items()}.get(pin[0]), pin[3], "known 의 동봉 판 지문 ≠ 핀 넷째 칸")
-        # ★2판 ⑨(codex 1R): CI 몫 = manifest 정합 — 원문 줄로 잰다(_read_known 은 지문 키라 중복을 조용히 접는다).
-        #   진위(zip sha·지문 재계산) = test_agora_known_authentic.py(제작 맥 · 게시 zip 없으면 FAIL).
-        text = rd(os.path.join(os.path.dirname(BIN), "install", jc.KNOWN_FILE), encoding="utf-8")
-        rows, shas = [], {}
-        for line in text.splitlines():
-            m = re.match(r"^#\s*(\d+\.\d+\.\d+)\s*=.*?sha256\s+(\S+)", line)
-            if m:
-                self.assertNotIn(m.group(1), shas, "zip sha 주석 중복 %s" % m.group(1))
-                shas[m.group(1)] = m.group(2)
-            p = line.split()
-            if p and not p[0].startswith("#"):
-                self.assertEqual(len(p), 2, "형식 밖 줄: %r" % line)
-                rows.append(tuple(p))
-        vers = [v for v, _ in rows]
-        self.assertEqual(sorted(vers, key=lambda v: tuple(int(x) for x in v.split("."))),
-                         ["0.1.%d" % i for i in range(0, 15)], "판본 전건·중복 0")
-        fps = [f for _, f in rows]
-        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", f) for f in fps), "지문 = 소문자 64-hex")
-        self.assertEqual(len(set(fps)), len(fps), "지문 중복")
-        self.assertEqual(sorted(shas), sorted(vers), "판마다 zip sha 주석 하나")
-        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", s) for s in shas.values()), "zip sha = 소문자 64-hex")
-        self.assertEqual(len(set(shas.values())), len(shas), "zip sha 중복")
-        self.assertTrue(set(shas.values()).isdisjoint(fps), "zip sha 를 지문 칸에 옮겨 적었다")
-
-    def test_pin_four_fields(self):
-        data = _zip(self.NEW)
-        fp = jc.zip_fingerprint(data)
-        line = self.put(data)
-        d = os.path.join(self.pack, "install")
-        with open(os.path.join(d, "agora-client.pin"), "w") as f:
-            f.write("%s %s\n" % (line, "0" * 64))
-        self.assertEqual(jc.ensure_client(), "refused", "넷째 칸이 zip 지문과 다르면 거부")
-        self.assertFalse(os.path.exists(self.lib()))
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["why"], ev[-1]["formula"]), ("pin_fingerprint_mismatch", "v2"))
-        with open(os.path.join(d, "agora-client.pin"), "w") as f:
-            f.write("%s %s\n" % (line, fp))
-        self.assertEqual(jc.ensure_client(), "installed")
-        self.assertEqual(rd(self.lib(".pin")).strip(), "%s %s" % (line, fp))
-        for bad in ("%s %s" % (line, "xyz"), "%s %s extra" % (line, fp), "0.1.14 abc 12"):
-            with open(os.path.join(d, "agora-client.pin"), "w") as f:
-                f.write(bad + "\n")
-            self.assertIsNone(jc._read_pin(self.pack), bad)
-
-    def test_same_ignores_pycache_and_pin_text(self):
-        data = _zip(self.NEW)
-        self.put(data)
-        self.assertEqual(jc.ensure_client(), "installed")
-        os.makedirs(self.lib("agora", "__pycache__"))
-        with open(self.lib("agora", "__pycache__", "collector.cpython-312.pyc"), "wb") as f:
-            f.write(b"\x00")
-        with open(self.lib("stray.pyc"), "wb") as f:
-            f.write(b"\x00")
-        with open(self.lib(".pin"), "w") as f:
-            f.write("whatever\n")                       # .pin 글자는 판정에 안 쓴다
-        self.assertEqual(jc.ensure_client(), "same")
-        self.assertEqual(rd(self.lib(".pin")), "whatever\n", "같음 = 무동작")
-
-    def test_known_old_tree_replaced(self):
-        old = _zip(self.OLD)
-        self.unpack_like_invite(old)
-        os.makedirs(self.lib("agora", "__pycache__"))     # 돌려 본 옛 판(.pyc 생김)도 그 판이다
-        with open(self.lib("agora", "__pycache__", "cli.cpython-312.pyc"), "wb") as f:
-            f.write(b"\x00")
-        self.known(("0.1.12", "a" * 64), ("0.1.13", jc.zip_fingerprint(old)))
-        new = _zip(self.NEW)
-        self.put(new)
-        self.assertEqual(jc.ensure_client(), "replaced")
-        self.assertEqual(jc.tree_fingerprint(self.lib()), jc.zip_fingerprint(new))
-        self.assertFalse(os.path.exists(self.lib("agora", "cli.py")), "옛 판 파일이 남았다(덮어쓰기 아님 · 통째 교체)")
-        self.assertEqual(rd(self.lib(".pin")).split()[3], jc.zip_fingerprint(new))
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith(("lib.tmp-", "lib.old-"))], [])
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["result"], ev[-1]["was"]), ("replaced", "0.1.13"))
-        self.assertEqual(jc.ensure_client(), "same")
-
-    def test_modified_known_tree_untouched(self):
-        old = _zip(self.OLD)
-        self.unpack_like_invite(old)
-        self.known(("0.1.13", jc.zip_fingerprint(old)))
-        with open(self.lib("agora", "cli.py"), "a") as f:
-            f.write("# 내가 고침\n")
-        snap = jc.tree_fingerprint(self.lib())
-        self.put(_zip(self.NEW))
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(jc.tree_fingerprint(self.lib()), snap, "고친 트리를 건드렸다")
-        self.assertFalse(os.path.exists(self.lib(".pin")))
-        # 파일 하나 더한 트리도 모르는 트리다
-        shutil.rmtree(self.lib())
-        self.unpack_like_invite(old)
-        with open(self.lib("mine.txt"), "w") as f:
-            f.write("x")
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertTrue(os.path.exists(self.lib("mine.txt")))
-
-    def _odd_tree_untouched(self, make_odd, why="symlink, special file or empty dir"):
-        """알려진 옛 판 트리에 이상 항목 하나 = 교체 0 · 같음 0 · 불가침 + 로그."""
-        old = _zip(self.OLD)
-        self.unpack_like_invite(old)
-        self.known(("0.1.13", jc.zip_fingerprint(old)))
-        make_odd()
-        snap = sorted(os.listdir(self.lib()))
-        self.put(_zip(self.NEW))
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(sorted(os.listdir(self.lib())), snap)
-        self.assertFalse(os.path.exists(self.lib(".pin")))
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["result"], ev[-1]["why"]), ("foreign", why))
-        return ev[-1]
-
-    def test_empty_dir_in_tree_is_foreign(self):
-        """★v1 은 빈 폴더가 지문에 안 보여 알려진 옛 판으로 보고 교체했다 — v2 = 지문도 다르고 이상 항목으로 불가침."""
-        ev = self._odd_tree_untouched(lambda: os.makedirs(self.lib("agora", "empty")))
-        self.assertEqual(ev["odd"], ["agora/empty/"])
-        self.assertTrue(os.path.isdir(self.lib("agora", "empty")))
-        shutil.rmtree(self.lib("agora", "empty"))
-        self.assertEqual(jc.ensure_client(), "replaced", "빈 폴더를 치우면 다시 알려진 옛 판")
-
-    def test_empty_pycache_is_not_odd(self):
-        old = _zip(self.OLD)
-        self.unpack_like_invite(old)
-        os.makedirs(self.lib("agora", "__pycache__"))
-        self.assertEqual(jc.tree_scan(self.lib()), (jc.zip_fingerprint(old), []))
-
-    @unittest.skipIf(os.name == "nt", "심볼릭 링크 만들기 = 윈 개발자 모드·관리자 권한(POSIX 전용 검체)")
-    def test_symlink_in_tree_is_foreign(self):
-        ev = self._odd_tree_untouched(lambda: os.symlink("cli.py", self.lib("agora", "link.py")))
-        self.assertEqual(ev["odd"], ["agora/link.py"])
-        self.assertTrue(os.path.islink(self.lib("agora", "link.py")))
-        # 폴더 링크도(따라가지 않는다)
-        os.remove(self.lib("agora", "link.py"))
-        target = os.path.join(self.tmp, "outside")
-        os.makedirs(target)
-        os.symlink(target, self.lib("agora", "dirlink"))
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(jc.tree_scan(self.lib())[1], ["agora/dirlink"])
-        # 종류 칸 = l(문자 그대로 · o 로 뭉개지 않는다)
-        d = os.path.join(self.tmp, "kinds")
-        os.makedirs(d)
-        with open(os.path.join(d, "a"), "wb") as f:
-            f.write(b"A")
-        os.symlink("a", os.path.join(d, "b"))
-        rows = "f\ta\t%s\nl\tb\t-\n" % hashlib.sha256(b"A").hexdigest()
-        self.assertEqual(jc.tree_scan(d), (hashlib.sha256(rows.encode()).hexdigest(), ["b"]))
-
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO = POSIX 전용")
-    def test_fifo_in_tree_is_foreign(self):
-        ev = self._odd_tree_untouched(lambda: os.mkfifo(self.lib("bin", "pipe")))
-        self.assertEqual(ev["odd"], ["bin/pipe"])
-
-    def test_bundled_zip_with_empty_dir_refused(self):
-        self.put(_zip(self.NEW + [("empty/", "")]))
-        self.assertEqual(jc.ensure_client(), "refused")
-        self.assertFalse(os.path.exists(self.lib()))
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual(ev[-1]["why"], "bundled zip makes irregular tree")
-
-    def test_real_bundle_pin_fingerprint_checked_at_runtime(self):
-        """실 동봉 zip — 넷째 칸 = 실행 때 잰 v2 지문이면 설치 · v1 산식 값(옛 핀 꼴)이면 pin_fingerprint_mismatch 로 거부."""
-        real = os.path.join(os.path.dirname(BIN), "install")
-        pin = jc._read_pin(os.path.dirname(BIN))
-        blob = "agora-client-%s.zip.b64" % pin["ver"]
-        data = jc._blob_bytes(os.path.join(real, blob), pin)
-        os.makedirs(os.path.join(self.pack, "install"))
-        shutil.copy(os.path.join(real, blob), os.path.join(self.pack, "install", blob))
-        v1_rows = {}
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            for info in zf.infolist():
-                if not info.is_dir():
-                    v1_rows[info.filename] = hashlib.sha256(zf.read(info)).hexdigest()
-        v1 = hashlib.sha256("".join(sorted("%s\t%s\n" % kv for kv in v1_rows.items())).encode()).hexdigest()
-        head = "%s %s %d" % (pin["ver"], pin["sha"], pin["size"])
-        pin_path = os.path.join(self.pack, "install", "agora-client.pin")
-        with open(pin_path, "w", newline="\n") as f:
-            f.write("%s %s\n" % (head, v1))
-        self.assertNotEqual(v1, jc.zip_fingerprint(data))
-        self.assertEqual(jc.ensure_client(), "refused")
-        self.assertFalse(os.path.exists(self.lib()))
-        with open(pin_path, "w", newline="\n") as f:
-            f.write("%s %s\n" % (head, jc.zip_fingerprint(data)))
-        self.assertEqual(jc.ensure_client(), "installed")
-        self.assertEqual(jc.ensure_client(), "same")
-
-    def test_lib_not_directory_untouched(self):
-        self.put(_zip(self.NEW))
-        os.makedirs(self.cfg)
-        with open(self.lib(), "w") as f:
-            f.write("file")
-        self.assertEqual(jc.ensure_client(), "foreign")
-        os.remove(self.lib())
-        if os.name == "nt":
-            return                                      # 심볼릭 링크 = 윈 권한 필요(아래 반쪽은 POSIX 만)
-        target = os.path.join(self.tmp, "elsewhere")
-        os.makedirs(target)
-        os.symlink(target, self.lib())
-        self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(os.listdir(target), [])
-
-    def test_install_lock_waits_then_declines(self):
-        self.put(_zip(self.NEW))
-        os.makedirs(self.cfg)
-        holder = jc._acquire(os.path.join(self.cfg, jc.INSTALL_LOCK), 0)
-        self.assertIsNotNone(holder)
-        try:
-            t0 = time.monotonic()
-            self.assertEqual(jc.ensure_client(wait_s=0.4), "busy")
-            self.assertGreaterEqual(time.monotonic() - t0, 0.35)
-            self.assertFalse(os.path.exists(self.lib()))
-            ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-            self.assertEqual(ev[-1]["result"], "busy")
-        finally:
-            def later():
-                time.sleep(0.5)
-                jc._unlock(holder)
-                holder.close()
-            th = threading.Thread(target=later)
-            th.start()
-        t0 = time.monotonic()
-        self.assertEqual(jc.ensure_client(wait_s=10), "installed", "놓이면 기다렸다가 깐다")
-        self.assertGreaterEqual(time.monotonic() - t0, 0.4)
-        th.join()
-
-    def test_rename_noreplace_never_over_existing(self):
-        src = os.path.join(self.tmp, "src")
-        os.makedirs(os.path.join(src, "a"))
-        for dst_kind in ("empty-dir", "full-dir", "file"):
-            dst = os.path.join(self.tmp, "dst-" + dst_kind)
-            if dst_kind == "file":
-                with open(dst, "w") as f:
-                    f.write("x")
-            else:
-                os.makedirs(dst)
-                if dst_kind == "full-dir":
-                    open(os.path.join(dst, "k"), "w").close()
-            with self.assertRaises(FileExistsError, msg=dst_kind):
-                jc._rename_noreplace(src, dst)
-            self.assertTrue(os.path.isdir(os.path.join(src, "a")), dst_kind)
-        jc._rename_noreplace(src, os.path.join(self.tmp, "fresh"))
-        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "fresh", "a")))
-
-    def test_lib_appears_meanwhile_temp_discarded(self):
-        self.put(_zip(self.NEW))
-        real = jc._extract
-
-        def racing(data, dest):
-            real(data, dest)
-            os.makedirs(self.lib())                     # 사람·다른 설치기가 그 사이 빈 lib 를 만들었다
-        jc._extract = racing
-        try:
-            self.assertEqual(jc.ensure_client(), "raced")
-        finally:
-            jc._extract = real
-        self.assertEqual(os.listdir(self.lib()), [], "남의 lib(빈 폴더)를 덮었다")
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith("lib.tmp-")], [])
-
-    def test_crash_between_aside_and_publish_recovers(self):
-        """옛 판을 옆으로 치운 뒤 끊김 = lib 없음 + 찌꺼기 → 다음 판이 새로 깐다 · lib.tmp-* 는 치우고 ★lib.old-* 는 남긴다(3R ④)."""
-        new = _zip(self.NEW)
-        self.put(new)
-        os.makedirs(os.path.join(self.cfg, "lib.old-dead", "agora"))
-        os.makedirs(os.path.join(self.cfg, "lib.tmp-dead", "bin"))
-        self.assertEqual(jc.ensure_client(), "installed")
-        self.assertEqual(jc.tree_fingerprint(self.lib()), jc.zip_fingerprint(new))
-        self.assertEqual(sorted(n for n in os.listdir(self.cfg) if n.startswith("lib")),
-                         ["lib", "lib.install.lock", "lib.old-dead"])
-        self.assertTrue(os.path.isdir(os.path.join(self.cfg, "lib.old-dead", "agora")), "옆으로 치운 옛 판을 지웠다")
-
-    def test_replace_race_keeps_moved_aside_old(self):
-        """★3R ④ — 옛 판을 옆으로 옮긴 직후 남이 lib 를 만들었다 = raced · 옮긴 옛 판(lib.old-*)은 지우지 않고 로그."""
-        old = _zip(self.OLD)
-        self.unpack_like_invite(old)
-        self.known(("0.1.13", jc.zip_fingerprint(old)))
-        self.put(_zip(self.NEW))
-        real = jc._rename_noreplace
-        calls = []
-
-        def racing(src, dst):
-            real(src, dst)
-            calls.append(os.path.basename(dst))
-            if len(calls) == 1:
-                os.makedirs(self.lib())                 # lib → lib.old-* 직후 남이 빈 lib 를 만든다
-        jc._rename_noreplace = racing
-        try:
-            self.assertEqual(jc.ensure_client(), "raced")
-        finally:
-            jc._rename_noreplace = real
-        olds = [n for n in os.listdir(self.cfg) if n.startswith("lib.old-")]
-        self.assertEqual(len(olds), 1, "옮긴 옛 판을 지웠다")
-        self.assertEqual(jc.tree_fingerprint(os.path.join(self.cfg, olds[0])), jc.zip_fingerprint(old))
-        self.assertEqual(os.listdir(self.lib()), [], "남의 lib 를 건드렸다")
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith("lib.tmp-")], [])
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["result"], ev[-1]["kept_old"]), ("raced", olds[0]))
-        self.assertEqual(jc.ensure_client(), "foreign")      # 다음 판도 옛 판을 치우지 않는다
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith("lib.old-")], olds)
-
-    @unittest.skipIf(os.name == "nt", "윈 = os.rename 이 원래 「있으면 실패」(수단 판정 대상 아님)")
-    def test_no_atomic_noreplace_fails_closed(self):
-        """★3R ④ — 원자 「있으면 실패」 수단 없음 = 풀지도 옮기지도 않는다 · 옛 lexists 대체 길 0."""
-        real_fn, real_extract = jc._noreplace_fn, jc._extract
-        extracted = []
-        jc._noreplace_fn = lambda: None
-        jc._extract = lambda data, dest: (extracted.append(dest), real_extract(data, dest))
-        try:
-            with self.assertRaises(jc.NoAtomicNoReplace):
-                jc._rename_noreplace(os.path.join(self.tmp, "nope-src"), os.path.join(self.tmp, "nope-dst"))
-            self.put(_zip(self.NEW))
-            self.assertEqual(jc.ensure_client(), "refused")
-            self.assertFalse(os.path.exists(self.lib()))
-            old = _zip(self.OLD)
-            self.unpack_like_invite(old)
-            self.known(("0.1.13", jc.zip_fingerprint(old)))
-            self.assertEqual(jc.ensure_client(), "refused")
-            self.assertEqual(jc.tree_fingerprint(self.lib()), jc.zip_fingerprint(old), "옛 판을 건드렸다")
-        finally:
-            jc._noreplace_fn, jc._extract = real_fn, real_extract
-        self.assertEqual([d for d in extracted if "lib.tmp-" in d], [], "수단이 없는데 풀었다")
-        self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith(("lib.tmp-", "lib.old-"))], [])
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual([e["why"] for e in ev[-2:]], ["no_atomic_noreplace"] * 2)
-
-    @unittest.skipIf(os.name == "nt", "POSIX libc 경로")
-    def test_noreplace_unsupported_fs_fails_closed(self):
-        """수단은 있는데 그 파일 시스템이 거절(ENOSYS·EINVAL·ENOTSUP) = NoAtomicNoReplace · lib 무접촉."""
-        import ctypes
-        import errno as _errno
-        real_fn = jc._noreplace_fn
-        for err in (_errno.ENOSYS, _errno.EINVAL, getattr(_errno, "ENOTSUP", _errno.EINVAL)):
-            def fake(a, b, err=err):
-                ctypes.set_errno(err)
-                return -1
-            jc._noreplace_fn = lambda: fake
-            try:
-                shutil.rmtree(self.cfg, ignore_errors=True)
-                shutil.rmtree(os.path.join(self.pack, "install"), ignore_errors=True)
-                old = _zip(self.OLD)
-                self.unpack_like_invite(old)
-                self.known(("0.1.13", jc.zip_fingerprint(old)))
-                self.put(_zip(self.NEW))
-                self.assertEqual(jc.ensure_client(), "refused", err)
-            finally:
-                jc._noreplace_fn = real_fn
-            self.assertEqual(jc.tree_fingerprint(self.lib()), jc.zip_fingerprint(old), err)
-            self.assertEqual([n for n in os.listdir(self.cfg) if n.startswith(("lib.tmp-", "lib.old-"))], [], err)
-            ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-            self.assertEqual(ev[-1]["why"], "no_atomic_noreplace", err)
-
-
-class TickCap(Base):
-    """⑨ 한 판 상한 540초 — agora 몫 = 540 − 끝내기 몫 40(taskkill 30 + 회수 10) − 경과(Popen 직전에 잰다) · 남은 몫 < 30 =
-    안 띄움(no_time) · 넘으면 프로세스 그룹째 끝내고 로그. ★리뷰 3R ④ 4판 = 시작 → 반환 벽시계 ≤ 540(끝내기 포함)."""
-
-    put = EnsureClient.put
-    lib = EnsureClient.lib
-
-    def _patch(self, **kv):
-        old = {k: getattr(jc, k) for k in kv}
-        for k, v in kv.items():
-            setattr(jc, k, v)
-        self.addCleanup(lambda: [setattr(jc, k, v) for k, v in old.items()])
-
-    def test_timeout_budget(self):
-        self.assertEqual((jc.TICK_CAP_S, jc.TASKKILL_TIMEOUT_S, jc.REAP_TIMEOUT_S, jc.KILL_BUDGET_S), (540, 30, 10, 40))
-        table = {0: 500, 0.4: 499, 100: 400, 469: 31, 470: 30, 470.5: None, 471: None, 500: None, 539: None,
-                 540: None, 590: None, 900: None}
-        self.assertEqual({e: jc.agora_timeout(e) for e in table}, table)
-        for e in [x / 100 for x in range(0, 60001, 7)]:
-            t = jc.agora_timeout(e)
-            if t is None:
-                self.assertGreater(e, jc.TICK_CAP_S - jc.KILL_BUDGET_S - jc.AGORA_MIN_TIMEOUT_S, e)   # 몫 < 30 일 때만 None
-                continue
-            self.assertLessEqual(e + t + jc.KILL_BUDGET_S, jc.TICK_CAP_S, e)   # ★경과 + 몫 + 끝내기 ≤ 540
-            self.assertLessEqual(e + t, 500, e)
-            self.assertGreaterEqual(t, jc.AGORA_MIN_TIMEOUT_S, e)
-
-    def test_wall_clock_scaled_cap_includes_spawn_and_kill(self):
-        """★리뷰 3R ④ 4판 — 상수를 줄인 축척판(상한 8 · 끝내기 몫 4 → agora 몫 = int(4 − 경과)): 띄우는 데 2초 걸리고(Popen
-        대역이 늦춤) 끝나지 않는 agora 여도 tick 시작 → 반환 ≤ 상한(계약 · 끝내기 포함).
-        ★publish-docs-118 ⑥(10-07 windows-health 37507309556 @33ca7b68 간헐 적색 4.66s): 옛 판별 단언 = 「전체 벽시계 < 몫 상한
-        + 1초」 는 경과(ensure_client 등)·끝내기(taskkill) 실소요가 러너 부하로 늘면 같이 늘어 정답 구현도 붉혔다 → 판별은
-        **띄우기 시작 → 끝내기 시작** 구간만 잰다(경과·끝내기 실소요가 빠진다). 정답 = 그 구간 ≈ max(띄우기 2, 몫) ·
-        띄우는 시간을 몫 밖에서 셌다면(옛 꼴 = Popen 뒤 communicate(timeout=몫)) ≈ 띄우기 2 + 몫 → min(2, 몫) ≥ 2 라 1초 여유로 적색.
-        ★1.1.10 ③(TODO T3 · 해소 판정 = 윈 10런 연속 초록): 맥 실측(무부하·yes×16 부하 각 3회) = 정답 3.00초 · 문턱 4.0 · 뮤턴트
-        5.07초 = 양쪽 여유 1초뿐 → 축척을 키우고(상한 12 · 띄우기 4 → 몫 7) 문턱 = 정답(max)과 뮤턴트(띄우기 + 몫)의 **한가운데**로.
-        여유 = min(띄우기, 몫)/2 = 2초(양쪽 대칭 · 종전 2배) — 러너 부하로 늘어나는 Popen 실소요·타이머 지연을 흡수."""
-        hang = "#!/usr/bin/env python3\nimport time\ntime.sleep(10000)\n"
-        self.put(_zip([("bin/agora", hang)]))
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        self._patch(TICK_CAP_S=12, TASKKILL_TIMEOUT_S=3, REAP_TIMEOUT_S=1, KILL_BUDGET_S=4, AGORA_MIN_TIMEOUT_S=1)
-        spawn_s = 4.0
-        real_popen = jc.subprocess.Popen
-        real_kill = jc._kill_group
-        at = {}
-
-        def slow_popen(argv, *a, **kw):
-            if "counsel" in argv:
-                at["spawn"] = time.monotonic()           # ≈ tick 의 spawn_at(Popen 직전)
-                time.sleep(spawn_s)
-            return real_popen(argv, *a, **kw)
-
-        def timed_kill(proc):
-            at.setdefault("kill", time.monotonic())      # 몫이 끝나 끝내기를 시작한 순간
-            return real_kill(proc)
-        jc.subprocess.Popen = slow_popen
-        jc._kill_group = timed_kill
-        try:
-            with envset(PATH=empty, CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):
-                t0 = time.monotonic()
-                self.assertEqual(jc.tick(), "timeout")
-                took = time.monotonic() - t0
-        finally:
-            jc.subprocess.Popen = real_popen
-            jc._kill_group = real_kill
-        self.assertLessEqual(took, jc.TICK_CAP_S, took)  # ★계약 — 시작 → 반환(띄우기·끝내기 포함) ≤ 상한
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        share = ev[-1]["timeout_s"]
-        self.assertGreaterEqual(share, spawn_s, "축척판 전제 깨짐(경과 ≥ 1초) — 몫 %s · 판별 여유가 줄었다" % share)
-        window = at["kill"] - at["spawn"]
-        self.assertLess(window, (max(spawn_s, share) + spawn_s + share) / 2,   # 정답과 뮤턴트의 한가운데 · 여유 2초
-                        "띄우는 시간이 agora 몫 밖에서 셌다: 띄우기→끝내기 %.2f초 (몫 %s · 띄우기 %.1f)" % (window, share, spawn_s))
-
-    def test_no_time_skips_agora(self):
-        """남은 몫 < 30초 = agora 를 띄우지 않는다 · tick.log `no_time`."""
-        self.put(_zip([("bin/agora", EnsureClient.AGORA)]))
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        self._patch(TICK_CAP_S=jc.KILL_BUDGET_S + 29)              # 경과 ≈ 0 → 남은 몫 29 = 471초 경과와 같은 자리
-        with envset(PATH=empty, CYS_CYS_BIN=None):
-            self.assertEqual(jc.tick(), "no_time")
-        self.assertFalse(os.path.exists(self.lib("called.json")), "남은 몫이 없는데 agora 를 띄웠다")
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["event"], ev[-1]["result"]), ("tick", "no_time"))
-
-    @unittest.skipIf(os.name == "nt", "POSIX 프로세스 그룹(윈은 taskkill /T 실기)")
-    def test_timeout_kills_group(self):
-        hang = ("#!/usr/bin/env python3\nimport os, subprocess, sys, time\n"
-                "root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
-                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
-                "open(os.path.join(root, 'pids'), 'w').write('%d %d' % (os.getpid(), g.pid))\n"
-                "time.sleep(300)\n")
-        self.put(_zip([("bin/agora", hang)]))
-        empty = os.path.join(self.tmp, "emptybin")
-        os.makedirs(empty)
-        self._patch(TICK_CAP_S=3 + jc.KILL_BUDGET_S, AGORA_MIN_TIMEOUT_S=1)   # agora 몫 3
-        with envset(PATH=empty, CYS_CYS_BIN=None):
-            t0 = time.monotonic()
-            self.assertEqual(jc.tick(), "timeout")
-            self.assertLess(time.monotonic() - t0, 30)
-        child, grand = map(int, rd(self.lib("pids")).split())
-
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
-        deadline = time.monotonic() + 10
-        while alive(grand) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(alive(grand), "손자(같은 그룹)가 살아 있다 — 그룹째 끝내지 않았다")
-        self.assertFalse(alive(child))
-        ev = [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-        self.assertEqual((ev[-1]["event"], ev[-1]["result"], ev[-1]["killed"]), ("tick", "timeout", "killpg"))
-        self.assertIn(ev[-1]["timeout_s"], (1, 2, 3))
+        self.assertEqual(jc.since_epoch(self.cfg, NOW), NOW - 86400)
 
 
 RACE_MOVER = r'''
 import os, sys, time
 sys.dont_write_bytecode = True
-client, cfg, stop = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, client)
-from agora import collector
-assert os.path.dirname(os.path.dirname(os.path.abspath(collector.__file__))) == os.path.abspath(client), collector.__file__
-path = os.path.join(cfg, "counsel", "signals.jsonl")
-rounds = moved = 0
+sys.path.insert(0, sys.argv[1])
+import javis_counsel as jc
+cfg, stop = sys.argv[2], sys.argv[3]
+rounds = pruned = 0
 while True:
     done = os.path.exists(stop)
-    lines = collector._signal_lines(path)      # 잠금 밖에서 읽고(실제 판처럼) → 잠금 안에서 옮긴다
-    if lines:
-        moved += collector.move_sent(cfg, lines)
+    n = jc.prune_signals(cfg, wait_s=60)           # 잠금 안에서 읽고 통째로 다시 쓴다(지금 줄은 전부 남는다 — 다시 쓰기 경합만 잰다)
+    pruned += n or 0
     rounds += 1
     if done:
         break
     time.sleep(0.002)
-print(rounds, moved)
+print(rounds, pruned)
 '''
-
-
-def bundled_client(dest):
-    """이 팩에 실린 아고라 클라이언트(`install/agora-client-*.zip.b64`)를 dest 에 푼다 → 푼 폴더."""
-    pin = jc._read_pin(os.path.dirname(BIN))
-    data = jc._blob_bytes(os.path.join(os.path.dirname(BIN), "install", "agora-client-%s.zip.b64" % pin["ver"]), pin)
-    jc._extract(data, dest)
-    return dest
 
 
 RACE_WRITER = r'''
@@ -1286,8 +512,9 @@ sys.exit(0 if jc.write_signals("worker", [(sys.argv[2], "race.e1")], wait_s=floa
 
 
 class CrossLockRace(Base):
-    """⑩ 팩 쓰기(`write_signals` 동시 다발 · 별 프로세스) ↔ 동봉 아고라 `collector.move_sent` 반복 — 같은 옆 잠금
-    (`signals.lock` 0번 바이트)으로 막히는가. 모든 줄이 signals.jsonl ∪ signals-sent.jsonl 에 정확히 한 번 · LF.
+    """⑩ 팩 쓰기(`write_signals` 동시 다발 · 별 프로세스) ↔ 팩 정리 `prune_signals` 반복(별 프로세스 · 1.1.22 = 옛 아고라
+    `collector.move_sent`·`_prune` 자리) — 같은 옆 잠금(`signals.lock` 0번 바이트)으로 막히는가. 통째 다시 쓰기 사이에 쓴 줄이
+    사라지지 않는다 — 모든 줄이 signals.jsonl 에 정확히 한 번 · LF.
 
     ★상한(TICKET=cysr-118-counsel-race · 2026-10-07): 쓰는 쪽은 넉넉한 상한(RACE_WAIT_S)으로 부르고 **각자 썼는지**를 종료 코드로 단언한다.
       종전은 CLI(`signal` · 기본 상한 2초 · 넘으면 설계상 버리고 exit 0)로 불러 「버린 쓰기」와 「쓴 뒤 사라진 줄」을 가르지 못했다 —
@@ -1300,14 +527,13 @@ class CrossLockRace(Base):
     RACE_WAIT_S = 60.0
 
     def test_writers_vs_mover(self):
-        client = bundled_client(os.path.join(self.tmp, "client"))
         mover_py = os.path.join(self.tmp, "mover.py")
         with open(mover_py, "w") as f:
             f.write(RACE_MOVER)
         stop = os.path.join(self.tmp, "stop")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         os.makedirs(os.path.join(self.cfg, "counsel"))
-        mover = subprocess.Popen([sys.executable, mover_py, client, self.cfg, stop], stdout=subprocess.PIPE,
+        mover = subprocess.Popen([sys.executable, mover_py, BIN, self.cfg, stop], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, env=env)
         writer_py = os.path.join(self.tmp, "writer.py")
         with open(writer_py, "w") as f:
@@ -1326,74 +552,75 @@ class CrossLockRace(Base):
             open(stop, "w").close()
             out, err = mover.communicate(timeout=60)
         self.assertEqual(mover.returncode, 0, err.decode("utf-8", "replace")[-800:])
-        rounds, moved = map(int, out.split())
+        rounds, pruned = map(int, out.split())
         c = os.path.join(self.cfg, "counsel")
-        raw_left = rd(os.path.join(c, "signals.jsonl"), "rb")
-        raw_sent = rd(os.path.join(c, "signals-sent.jsonl"), "rb")
-        for raw in (raw_left, raw_sent):
-            self.assertNotIn(b"\r", raw)
-            self.assertTrue(raw == b"" or raw.endswith(b"\n"))
-        lines = [x for x in (raw_left + raw_sent).decode("utf-8").split("\n") if x]
-        got = sorted(json.loads(x)["op"] for x in lines)
-        self.assertEqual(got, sorted(ops), "줄 유실 또는 중복")
-        self.assertEqual(raw_left, b"", "마지막 판이 다 옮겼어야 한다")
-        self.assertEqual(moved, self.N)
+        raw = rd(os.path.join(c, "signals.jsonl"), "rb")
+        self.assertNotIn(b"\r", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        got = sorted(json.loads(x)["op"] for x in raw.decode("utf-8").split("\n") if x)
+        self.assertEqual(got, sorted(ops), "줄 유실 또는 중복(정리가 그사이 쓴 줄을 덮었다)")
+        self.assertEqual(pruned, 0, "지금 줄을 정리가 버렸다")
         self.assertGreater(rounds, 1)
         self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [])
 
 
-AGORA_HOLD = r'''
+OTHER_HOLD = r'''
 import sys, time
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
-from agora import collector
-with collector._file_lock(sys.argv[2], wait=(sys.argv[3] == "wait")) as held:
-    print("held" if held else "busy", flush=True)
-    if held:
-        sys.stdin.readline()                     # 부모가 stdin 을 닫을 때까지 쥔다
+import javis_counsel as jc
+fh = jc._acquire(sys.argv[2], 60 if sys.argv[3] == "wait" else 0)
+print("held" if fh is not None else "busy", flush=True)
+if fh is not None:
+    sys.stdin.readline()                         # 부모가 stdin 을 닫을 때까지 쥔다
+    jc._unlock(fh)
+    fh.close()
 '''
 
 
 class ByteZeroLock(Base):
-    """팩 `_acquire`(0번 바이트 · 윈 msvcrt / POSIX flock) ↔ 동봉 아고라 `collector._file_lock` — 서로를 막는다(양방향)."""
+    """팩 `_acquire`(0번 바이트 · 윈 msvcrt / POSIX flock) — **다른 프로세스**와 서로를 막는다(양방향).
+    (1.1.22) 상대 = 옛 아고라 `collector._file_lock` 에서 팩의 다른 프로세스(정리·끄기·훅 쓰기)로 바뀌었다 — 윈 실기 필수 검체."""
 
     def setUp(self):
         super().setUp()
-        self.client = bundled_client(os.path.join(self.tmp, "client"))
         self.hold_py = os.path.join(self.tmp, "hold.py")
         with open(self.hold_py, "w", encoding="utf-8") as f:
-            f.write(AGORA_HOLD)
+            f.write(OTHER_HOLD)
         os.makedirs(os.path.join(self.cfg, "counsel"))
         self.lock = os.path.join(self.cfg, "counsel", "signals.lock")
 
-    def agora(self, mode):
-        return subprocess.Popen([sys.executable, self.hold_py, self.client, self.lock, mode], stdin=subprocess.PIPE,
+    def other(self, mode):
+        return subprocess.Popen([sys.executable, self.hold_py, BIN, self.lock, mode], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
 
-    def test_agora_holds_pack_drops(self):
-        p = self.agora("wait")
+    def test_other_process_holds_pack_drops(self):
+        self.assertEqual(jc.write_signals("pack", [("a", "b")]), 1)   # 정리할 파일이 있어야 정리가 잠금을 찾는다
+        p = self.other("wait")
         try:
             self.assertEqual(p.stdout.readline().strip(), b"held", p.stderr.read()[-400:] if p.poll() is not None else "")
-            self.assertEqual(jc.write_signals("pack", [("a", "b")], wait_s=0.4), 0, "아고라가 쥔 잠금을 팩이 뚫었다")
+            self.assertEqual(jc.write_signals("pack", [("a", "b")], wait_s=0.4), 0, "남이 쥔 잠금을 팩이 뚫었다")
+            self.assertIsNone(jc.prune_signals(self.cfg, wait_s=0.4), "남이 쥔 잠금을 정리가 뚫었다")
         finally:
             p.stdin.close()
             p.wait(timeout=30)
             p.stdout.close()
             p.stderr.close()
         self.assertEqual(jc.write_signals("pack", [("a", "b")], wait_s=2), 1, "놓은 뒤에는 써야 한다")
+        self.assertEqual(jc.prune_signals(self.cfg, wait_s=2), 0, "놓은 뒤에는 정리해야 한다")
         self.assertEqual(os.path.getsize(self.lock), 0, "잠금 파일에 내용이 쓰였다")
 
-    def test_pack_holds_agora_busy(self):
+    def test_pack_holds_other_process_busy(self):
         fh = jc._acquire(self.lock, 0)
         self.assertIsNotNone(fh)
         try:
-            p = self.agora("nowait")
+            p = self.other("nowait")
             out, err = p.communicate(input=b"", timeout=30)
             self.assertEqual(out.strip(), b"busy", err[-400:])
         finally:
             jc._unlock(fh)
             fh.close()
-        p = self.agora("nowait")
+        p = self.other("nowait")
         out, err = p.communicate(input=b"", timeout=30)
         self.assertEqual(out.strip(), b"held", err[-400:])
 
@@ -1602,106 +829,6 @@ class DeptTrap(Base):
         self.assertEqual(self.sig_lines(), [])
 
 
-class DMac3OfficialOldClient(Base):
-    """★D-mac-3(1.1.9 · TICKET=cysr-119-defects) — 공식 옛 판(0.1.4)이 「모르는 트리」로 영원히 멈추던 결함.
-
-    재현(맥 실측 10-08): `<설정>/lib` = 공식 0.1.4(손대지 않음) · tick.log = foreign ×3 · 교체 0 · 신호 0.
-    수리: known 표에 0.1.4~0.1.11 · 고친 사본은 여전히 불가침 · foreign 3연속 = 신호 1줄(counsel.client_foreign)."""
-
-    # ★2판 ⑨: 공식 0.1.4 실트리 시험 2건(교체 · 고친 사본 불가침)은 test_agora_known_authentic.py 로 옮겼다
-    #   (게시 zip 없으면 skip 이 아니라 FAIL · 제작 맥 전용 · CI 밖 사유 = lane-parity UNREGISTERED_OK).
-
-    def lib(self, *p):
-        return os.path.join(self.cfg, "lib", *p)
-
-    def events(self):
-        return [json.loads(x) for x in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
-
-    def _foreign_lib(self):
-        os.makedirs(self.lib("bin"), exist_ok=True)
-        with open(self.lib("bin", "agora"), "w") as f:
-            f.write("mine")
-        EnsureClient.put(self, _zip([("bin/agora", "theirs")]))
-
-    def foreign_signals(self):
-        return [json.loads(x) for x in self.sig_lines()
-                if json.loads(x)["error_code"] == "counsel.client_foreign"]
-
-    def test_three_foreign_in_a_row_signals_once(self):
-        self._foreign_lib()
-        got = []
-        for _ in range(6):
-            self.assertEqual(jc.ensure_client(), "foreign")
-            got.append(len(self.foreign_signals()))
-        self.assertEqual(got, [0, 0, 1, 1, 1, 1], "3번째에 정확히 1줄 · 그 뒤 같은 구간은 더 안 쓴다")
-        row = self.foreign_signals()[0]
-        self.assertEqual((row["source"], row["op"]), ("pack", "ensure-client"))
-        notes = [e for e in self.events() if e["event"] == "client-foreign-signal"]
-        self.assertEqual([(n["streak"], n["sent"]) for n in notes], [(3, True)])
-
-    def test_streak_broken_by_other_result_signals_again(self):
-        self._foreign_lib()
-        for _ in range(3):
-            jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 1)
-        shutil.rmtree(self.lib())                 # 사람이 치웠다 → 새로 깐다(installed) = 구간 끊김
-        self.assertEqual(jc.ensure_client(), "installed")
-        with open(self.lib("bin", "agora"), "w") as f:
-            f.write("mine again")                 # 다시 고침 → foreign 구간 새로 시작
-        for _ in range(3):
-            self.assertEqual(jc.ensure_client(), "foreign")
-        self.assertEqual(len(self.foreign_signals()), 2, "끊긴 뒤 새 구간 3번째에 다시 1줄")
-
-    def test_other_events_do_not_break_streak_and_rotated_log_does_not_matter(self):
-        self._foreign_lib()
-        jc.ensure_client()
-        jc.log_event(self.cfg, "facts", result="ok")      # 다른 event 줄은 건너뛴다
-        log = os.path.join(self.cfg, "counsel", "tick.log")
-        os.replace(log, log + ".1")                         # 로그가 막 돌았다 — .1 끝도 이어 본다
-        jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 0)
-        jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 1)
-
-    def test_signal_off_switch_still_leaves_trace(self):
-        self.config('{"counsel": {"auto": false}}')
-        self._foreign_lib()
-        for _ in range(3):
-            jc.ensure_client()
-        self.assertEqual(self.sig_lines(), [])
-        notes = [e for e in self.events() if e["event"] == "client-foreign-signal"]
-        self.assertEqual([(n["streak"], n["sent"]) for n in notes], [(3, False)], "못 쓴 것도 흔적은 남긴다")
-        # ★codex 1R ⑤: 못 쓴 신호는 다음 foreign 판에 다시 시도한다(4·5… 누락 0) — 켜면 그 판에 1줄.
-        self.config('{"counsel": {"auto": true}}')
-        jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 1, "끔 뒤 켰는데 4번째 판에 신호가 없다")
-        jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 1, "같은 구간에서 두 번 썼다")
-
-    def test_118_log_streak_is_seeded_once(self):
-        # ★codex 1R ⑤: 1.1.8 이 이미 foreign 3줄을 남긴 설치 — 상태 파일이 없으면 로그 꼬리로 1회 이관 → 첫 판(연속 4)에 신호.
-        self._foreign_lib()
-        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
-        for _ in range(3):
-            jc.log_event(self.cfg, "ensure-client", result="foreign", why="modified or unknown client")
-        jc.ensure_client()
-        self.assertEqual(len(self.foreign_signals()), 1, "이미 쌓인 연속을 버렸다")
-        st = jc._read_foreign_state(self.cfg)
-        self.assertEqual((st["streak"], st["signaled"]), (4, True))
-
-    def test_big_other_log_lines_do_not_reset_or_duplicate(self):
-        # ★codex 1R ⑥: 상태 파일이 정본 — 큰 다른 행이 로그 꼬리를 밀어내도 구간·신호 여부는 그대로.
-        self._foreign_lib()
-        for _ in range(3):
-            jc.ensure_client()
-            jc.log_event(self.cfg, "facts", blob="x" * (jc.FOREIGN_SCAN_BYTES + 10))
-        self.assertEqual(len(self.foreign_signals()), 1)
-        for _ in range(3):
-            jc.ensure_client()
-            jc.log_event(self.cfg, "facts", blob="x" * (jc.FOREIGN_SCAN_BYTES + 10))
-        self.assertEqual(len(self.foreign_signals()), 1, "같은 구간에서 두 번째 신호")
-
-
 class HelpReport(Base):
     """⑨ help(1.1.10 · TICKET=help-report-pack) — 가입 없는 기기가 설치 도움 서버 `POST /api/report` 로 하루 신호 1 + 일일 1.
     가짜 서버 = 127.0.0.1 의 http.server(받은 본문을 적고 정해 둔 상태 코드로 답한다) · 실 서버 접촉 0."""
@@ -1878,16 +1005,6 @@ class HelpReport(Base):
                     f.write(text)
                 self.assertEqual(self.run_help(), "notice-pending")
         self.assertEqual(self.got, [])
-
-    def test_registered_machine_left_to_agora(self):
-        self.put_id()
-        self.put_facts()
-        self.put_signals(self.row("2026-10-22T00:10:00.000Z"))
-        with open(os.path.join(self.cfg, "participant.json"), "w") as f:
-            f.write("{}")
-        self.assertEqual(self.run_help(), "agora")
-        self.assertEqual(self.got, [])
-        self.assertEqual(self.help_state(), {})
 
     def test_no_updater_id_sends_nothing(self):
         self.put_facts()
@@ -2213,12 +1330,12 @@ class HelpReport(Base):
 
     # ── _daily_due 수리 · tick 자리 ──
     def test_daily_due_unregistered_without_updater_id_measures_nothing(self):
-        """fleet-report F9 — 가입 없는 기기의 사실 소비자는 help 하나뿐 · help 는 갱신기 id 가 없으면 보내지 않는다(no-id) →
-        보내지 않는 기기는 재지도 않는다(종전: 하루 1회 doctor ≤60초를 돌고 버렸다)."""
+        """fleet-report F9 — 사실의 소비자는 help 하나뿐 · help 는 갱신기 id 가 없으면 보내지 않는다(no-id) →
+        보내지 않는 기기는 재지도 않는다(종전: 하루 1회 doctor ≤60초를 돌고 버렸다) · (1.1.22) 가입 기기도 같다."""
         self.assertFalse(jc._daily_due(self.cfg, self.now))
         with open(os.path.join(self.cfg, "participant.json"), "w") as f:
             f.write("{}")
-        self.assertTrue(jc._daily_due(self.cfg, self.now), "가입 기기는 id 와 무관(아고라가 보낸다)")
+        self.assertFalse(jc._daily_due(self.cfg, self.now), "(1.1.22) 가입 기기도 id 가 없으면 재지 않는다")
         os.remove(os.path.join(self.cfg, "participant.json"))
         self.put_id()
         self.assertTrue(jc._daily_due(self.cfg, self.now))
@@ -2230,21 +1347,25 @@ class HelpReport(Base):
         self.assertFalse(jc._daily_due(self.cfg, self.now), "가입 없는 기기가 같은 날 사실을 다시 잰다(30분마다 doctor)")
         with open(os.path.join(self.cfg, "participant.json"), "w") as f:
             f.write("{}")
-        self.assertTrue(jc._daily_due(self.cfg, self.now), "가입 기기 = 아고라가 그 판 nonce 의 새 사실을 원한다")
+        self.assertFalse(jc._daily_due(self.cfg, self.now), "(1.1.22) 가입 기기가 같은 날 사실을 다시 잰다 — 변이 「가입 갈래 되살림」")
         os.remove(os.path.join(self.cfg, "participant.json"))
         os.remove(os.path.join(self.cfg, "counsel", "facts.json"))
         jc._write_help_state(self.cfg, {"daily_day": "2026-10-22"})
         self.assertFalse(jc._daily_due(self.cfg, self.now), "help 일일 완료인데 다시 잰다")
 
-    def test_tick_reports_before_client_check(self):
+    def test_tick_reports_without_any_client(self):
+        """(1.1.22) 클라이언트 없는 기기 = 이제 모든 기기 — tick 이 help 로 보내고 한 줄(`tick ran · help=ran`)로 끝난다."""
         self.put_id()
         self.put_signals(self.row(jc.ms_iso(time.time() - 60)))
         os.makedirs(os.path.join(self.tmp, "emptybin"))
         with envset(PATH=os.path.join(self.tmp, "emptybin"), CYS_CYS_BIN=None):
-            self.assertEqual(jc.tick(), "no-client")
+            self.assertEqual(jc.tick(), "ran")
         self.assertEqual(self.kinds(), ["signal", "daily"], "클라이언트 없는 기기가 보내지 않았다")
-        ev = [(e["event"], e.get("result")) for e in map(json.loads, rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines())]
-        self.assertLess(ev.index(("help", "ran")), ev.index(("tick", "no-client")))
+        ev = [e for e in map(json.loads, rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines())]
+        ev = [e for e in ev if e["event"] in ("help", "tick")]            # help-notice(첫 전송 한 줄)는 사이에 낄 수 있다
+        self.assertEqual([(e["event"], e.get("result")) for e in ev][-2:], [("help", "ran"), ("tick", "ran")])
+        self.assertEqual(ev[-1]["help"], "ran")
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "lib")), "클라이언트를 깔았다")
 
     # ── 계약 대조 ──
     def test_help_base_matches_app_feedback_constant(self):
@@ -2255,15 +1376,12 @@ class HelpReport(Base):
         self.assertEqual(m.group(1), jc.HELP_BASE_DEFAULT)
         self.assertIn('std::env::var("%s")' % jc.HELP_BASE_ENV, rd(rs, encoding="utf-8"))
 
-    def test_signature_matches_bundled_agora_client(self):
-        inst = os.path.join(os.path.dirname(BIN), "install")
-        pin = os.path.join(inst, "agora-client.pin")
-        if not os.path.isfile(pin):
-            self.skipTest("동봉 클라이언트 없음")
-        ver = rd(pin, encoding="utf-8").split()[0]
-        data = base64.b64decode("".join(rd(os.path.join(inst, "agora-client-%s.zip.b64" % ver), encoding="ascii").split()))
-        out = os.path.join(self.tmp, "client")
-        zipfile.ZipFile(io.BytesIO(data)).extractall(out)
+    def test_signature_matches_old_agora_client(self):
+        """신호 서명 = 옛 아고라 `mail.signal_signature` 와 같은 값 — 판 이동 앞뒤로 같은 오류가 같은 서명(받는 곳 묶음 연속).
+        (1.1.22) 동봉본을 뺐으므로 v1.1.21 동봉 zip 의 git 개체로 잰다."""
+        out = old_client(os.path.join(self.tmp, "client"))
+        if out is None:
+            self.skipTest("옛 클라이언트 git 개체 없음(얕은 checkout·설치 팩)")
         cases = [("worker", "hook.session-start", "hook.rc1", "1.1.10-RC.1"), ("pack", "a", "b", "V9")]
         code = ("import json,sys; sys.path.insert(0, sys.argv[1]); from agora import mail; "
                 "print(json.dumps([mail.signal_signature(source=s, op=o, error_code=e, version=v) "
@@ -2274,8 +1392,8 @@ class HelpReport(Base):
 
 
 class AutoSwitch(Base):
-    """앱 「상담소 끄기/켜기」 단추·첫 안내(TICKET=cysr-1110-counsel-off) — 앱은 아고라 설정을 직접 쓰지 않고 이 동사들만 부른다.
-    끄기 = `agora counsel off` 와 같은 상태(클라이언트가 있으면 그 명령 그대로 · 없으면 같은 두 칸 `auto=false`·`purge_due`)."""
+    """앱 「자동 보고 끄기/켜기」·첫 안내(TICKET=cysr-1110-counsel-off) — 앱은 설정을 직접 쓰지 않고 이 동사들만 부른다.
+    (1.1.22) 끄기·켜기 = 팩이 직접(옛 `agora counsel off|on` 과 같은 칸·순서 — 대조 = PortedFromClient1122)."""
 
     def cfg_doc(self):
         return json.loads(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"))
@@ -2287,7 +1405,7 @@ class AutoSwitch(Base):
         os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
         with open(os.path.join(self.cfg, "participant.json"), "w") as f:
             f.write("{}")
-        self.assertFalse(jc.auto_status(self.cfg)["needs_notice"], "가입 기기 = 아고라 몫(help 가 안 보낸다)")
+        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "(1.1.22) 가입 기기도 help 로 보낸다 — 안내 창이 떠야 한다")
         os.remove(os.path.join(self.cfg, "participant.json"))
         self.config(json.dumps({"counsel": {"auto": False}}))
         self.assertEqual(jc.auto_status(self.cfg), {"auto": False, "notice_seen": False, "needs_notice": False})
@@ -2322,7 +1440,7 @@ class AutoSwitch(Base):
 
     def test_notice_v3_1119_reshows_once_for_v2_viewers(self):
         """(cysr-1119-s10b AG5n) 안내문 끝 문장이 바뀌어 판 3 — 판 2 를 본 미가입 기기 = 한 번 더(needs_notice) · 본 뒤 = 더 묻지 않음 ·
-        가입 기기 = 1.1.18 그대로 안내 없음(needs_notice 식 무변경)."""
+        (1.1.22) 가입 기기도 같다(가입 조건 삭제 — 안 지우면 그 기기는 영영 안 보낸다)."""
         self.assertEqual(jc.NOTICE_VERSION, 3)
         os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
         with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
@@ -2330,7 +1448,7 @@ class AutoSwitch(Base):
         self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": True, "needs_notice": True})
         with open(os.path.join(self.cfg, "participant.json"), "w", encoding="utf-8") as f:
             f.write("{}")
-        self.assertFalse(jc.auto_status(self.cfg)["needs_notice"], "가입 기기 = 1.1.18 처럼 안내 없음")
+        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "(1.1.22) 가입 기기도 고친 안내를 본다")
         os.remove(os.path.join(self.cfg, "participant.json"))
         self.assertTrue(jc.mark_notice_seen(self.cfg))
         self.assertEqual(jc.auto_status(self.cfg)["needs_notice"], False)
@@ -2340,7 +1458,7 @@ class AutoSwitch(Base):
         self.assertTrue(jc.HELP_NOTICE.endswith(NOTICE_TAIL_1119))
         self.assertIn(NOTICE_TAIL_1119, jc.__doc__ or "", "모듈 설명에 정본 끝 문장이 바이트 그대로 없다")
 
-    def test_off_without_client_writes_agora_fields_and_stops_everything(self):
+    def test_off_writes_same_fields_and_stops_everything(self):
         self.config(json.dumps({"keep": 1, "counsel": {"other": "x"}}))
         self.assertTrue(jc.mark_notice_seen(self.cfg))
         res = jc.set_auto(self.cfg, False)
@@ -2348,7 +1466,7 @@ class AutoSwitch(Base):
         doc = self.cfg_doc()
         self.assertEqual((doc["keep"], doc["counsel"]["other"]), (1, "x"), "다른 칸을 건드렸다")
         self.assertIs(doc["counsel"]["auto"], False)
-        self.assertRegex(doc["counsel"]["purge_due"], r"^[0-9a-f]{16}$", "지우기 표식 없음 — 클라이언트가 생긴 뒤 옛 줄을 보낸다")
+        self.assertNotIn("purge_due", doc["counsel"], "(1.1.22) 팩이 지우기를 끝냈는데 표식이 남았다")
         self.assertEqual(jc.help_report(self.cfg), "off")
         self.assertEqual(jc.write_signals("worker", [("hook.session-start", "hook.rc1")], cfg=self.cfg), 0)
         self.assertEqual(self.sig_lines(), [])
@@ -2359,24 +1477,12 @@ class AutoSwitch(Base):
         self.assertFalse(jc.set_auto(self.cfg, False)["auto"])
         self.assertEqual(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"), "{broken")
 
-    def test_on_without_client_stays_off(self):
+    def test_on_without_client_turns_on(self):
+        """(1.1.22) 클라이언트 없이 켠다 — 남은 지우기 표식은 먼저 끝낸다(종전 = no-client 로 못 켰다)."""
         self.config(json.dumps({"counsel": {"auto": False, "purge_due": "ab" * 8}}))
         res = jc.set_auto(self.cfg, True)
-        self.assertEqual((res["auto"], res.get("error")), (False, "no-client"))
-        self.assertIs(self.cfg_doc()["counsel"]["auto"], False)
-
-    def test_with_bundled_client_off_and_on_are_agora_counsel_off_on(self):
-        bundled_client(os.path.join(self.cfg, "lib"))
-        self.assertEqual(jc.write_signals("worker", [("hook.session-start", "hook.rc1")], cfg=self.cfg), 1)
-        res = jc.set_auto(self.cfg, False)
-        self.assertFalse(res["auto"])
-        sec = self.cfg_doc()["counsel"]
-        self.assertIs(sec["auto"], False)
-        self.assertNotIn("purge_due", sec, "아고라가 지우기를 끝내고 표식을 뺐어야 한다")
-        self.assertEqual(self.sig_lines(), [], "대기열(신호 줄)이 남았다")
-        res = jc.set_auto(self.cfg, True)
-        self.assertTrue(res["auto"])
-        self.assertIs(self.cfg_doc()["counsel"]["auto"], True)
+        self.assertEqual((res["auto"], res.get("error")), (True, None))
+        self.assertEqual(self.cfg_doc()["counsel"], {"auto": True})
 
     def test_cli_verbs_print_one_json_line_and_exit_0(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -2464,6 +1570,364 @@ class HelpReportRealServer(Base):
         self.assertEqual((last["daily"], last["daily_error"]), (400, "invalid_install_id"))
         self.assertEqual(self.help_state()["daily_day"], jc.counsel_day(), "400 뒤 그날 재시도 금지가 아니다")
 
+
+
+# ── 1.1.22 아고라 길 제거(TICKET=cysr-1122-agora-path-1202) ─────────────────────────────────────────────
+# 사건열 표 = ~/axdev/workers/cysr-1122-agora-path-1202/EVENTS.md(칸 번호를 시험 설명에 적는다).
+# 옛 아고라 클라이언트 = v1.1.21 동봉 zip(0.1.14)의 git 개체 — 저장소 밖·얕은 checkout 이면 대조 시험만 사유 붙여 건너뛴다.
+OLD_CLIENT_BLOB = "0611686d0357166c2549b8d67bb91e23c4748179"   # v1.1.21:cysjavis-pack/install/agora-client-0.1.14.zip.b64
+OLD_CLIENT_SHA = "276b64f55e9de9c6ea92141c000a22e31551acdfe4ef1b006631fc492c892bf6"   # v1.1.21 agora-client.pin 둘째 칸(zip sha256)
+FAKE_AGORA = ("#!/usr/bin/env python3\nimport os\n"
+              "open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'agora-ran'), 'a').write('x')\n")
+
+
+def old_client(dest):
+    """옛 클라이언트를 dest 에 푼다 → 폴더 · 개체가 없으면 None(얕은 checkout · 설치 팩)."""
+    repo = os.environ.get("CYS_OLD_CLIENT_REPO") or os.path.dirname(os.path.dirname(BIN))   # 변이 시험 사본 = 원 저장소를 가리킴
+    try:
+        r = subprocess.run(["git", "-C", repo, "cat-file", "-p", OLD_CLIENT_BLOB], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    data = base64.b64decode(b"".join(r.stdout.split()))
+    if hashlib.sha256(data).hexdigest() != OLD_CLIENT_SHA:
+        raise AssertionError("옛 클라이언트 개체의 zip sha 가 v1.1.21 핀과 다르다")
+    zipfile.ZipFile(io.BytesIO(data)).extractall(dest)
+    return dest
+
+
+class Path1122(HelpReport):
+    """가입했던 기기(participant.json)도 help 로 하루 1통 · 아고라 실행 0 · 얼어붙은 아고라 state.json 무시(EVENTS.md 칸 1~7)."""
+
+    def joined(self, text="{}"):
+        os.makedirs(self.cfg, exist_ok=True)
+        with open(os.path.join(self.cfg, "participant.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def fake_client(self):
+        """1.1.21 이 깔아 둔 클라이언트 자리(<설정>/lib/bin/agora) — 실행되면 <설정>/agora-ran 이 생긴다."""
+        d = os.path.join(self.cfg, "lib", "bin")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "agora"), "w", encoding="utf-8") as f:
+            f.write(FAKE_AGORA)
+        return os.path.join(self.cfg, "agora-ran")
+
+    def frozen_agora_state(self, **kw):
+        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
+        with open(os.path.join(self.cfg, "counsel", "state.json"), "w", encoding="utf-8") as f:
+            json.dump(kw, f)
+
+    def tick_isolated(self):
+        empty = os.path.join(self.tmp, "emptybin")
+        os.makedirs(empty, exist_ok=True)
+        with envset(PATH=empty, CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):   # 진짜 cys·데몬 0
+            return jc.tick()
+
+    def test_joined_machine_tick_reports_by_help_once_and_runs_no_agora(self):
+        """칸 1·3 · 변이 「A1 만」(아고라 실행을 남김) = agora-ran 붉음 · 「A2 만」(가입 건너뛰기를 남김) = 0통 붉음."""
+        self.joined()
+        ran = self.fake_client()
+        self.put_id()
+        self.put_signals(self.row(jc.ms_iso(time.time() - 60)))
+        self.tick_isolated()
+        self.assertEqual(self.kinds(), ["signal", "daily"], "가입 기기의 하루 1통이 help 로 가지 않았다(유실)")
+        self.assertFalse(os.path.exists(ran), "아고라 클라이언트가 실행됐다(릴레이 + help = 두 길)")
+        self.tick_isolated()
+        self.assertEqual(self.kinds(), ["signal", "daily"], "같은 날 두 번째 판이 또 보냈다")
+        self.assertFalse(os.path.exists(ran))
+
+    def test_transition_day_after_relay_already_sent_clock_injected(self):
+        """칸 2 — 판 이동 당일 아침(06:05 KST)에 릴레이가 일일·신호를 이미 보냄(아고라 state.json 그날 표식) → 1.1.22 판:
+        재측정 0 · help 일일 1 + 신호 1(아고라가 옮기지 않은 줄만) · 같은 날 다시 0 · 다음 날 1 · 오류 창 = 지난 24h(얼어붙은 daily_ok_at 무시)."""
+        import datetime as _dt
+        self.joined()
+        self.put_id()
+        self.frozen_agora_state(daily_day="2026-10-22", signal_day="2026-10-22", daily_ok_at="2026-10-21T21:05:40.618Z")
+        facts = self.put_facts(at=self.now - _dt.timedelta(hours=3, minutes=55))   # 06:05 KST 에 아고라 판이 잰 사실
+        self.put_signals(self.row("2026-10-22T00:40:00.000Z"))                      # 아고라 판 뒤에 생긴 줄(릴레이에 안 감)
+        self.assertFalse(jc._daily_due(self.cfg, self.now), "그날 잰 사실이 있는데 다시 잰다")
+        self.assertEqual(self.run_help(), "ran")
+        self.assertEqual(self.kinds(), ["signal", "daily"])
+        self.assertEqual(self.got[1][1]["payload"]["seats"], facts["seats"])
+        self.assertEqual(self.got[1][1]["day"], "2026-10-22")
+        self.assertEqual(self.run_help(self.now + _dt.timedelta(hours=5)), "done")
+        self.assertEqual(len(self.got), 2, "같은 날 또 보냈다")
+        nxt = self.now + _dt.timedelta(days=1)
+        self.assertTrue(jc._daily_due(self.cfg, nxt), "다음 날 사실을 재지 않는다")
+        t = nxt.timestamp()
+        self.assertEqual(jc.since_epoch(self.cfg, t), t - 86400, "얼어붙은 아고라 daily_ok_at 으로 창을 늘렸다")
+
+    def test_transition_day_relay_not_yet_sent_measures_then_reports(self):
+        """칸 3·4 — 그날 릴레이가 아직 안 보냄(어제 표식 · pending 남음) → 그 판에서 잰 사실로 help 1통(「둘 다 안 감」 0)."""
+        self.joined()
+        self.put_id()
+        self.frozen_agora_state(daily_day="2026-10-21", daily_pending={"doc": {}}, daily_ok_at="2026-10-20T21:00:00.000Z")
+        self.assertTrue(jc._daily_due(self.cfg, self.now))
+        self.put_facts()                                                            # 그 판의 측정
+        self.assertFalse(jc._daily_due(self.cfg, self.now), "가입 기기가 30분마다 다시 잰다")
+        self.assertEqual(self.run_help(), "ran")
+        self.assertEqual(self.kinds(), ["daily"])
+
+    def test_joined_machine_waits_for_notice_then_reports(self):
+        """칸 1 ⚠1 — 가입 기기도 안내 관문 그대로: 안내 전 = 0 · needs_notice = true(안 그러면 안내 창이 영영 안 뜬다) · 본 뒤 = 1통."""
+        os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
+        self.joined()
+        self.put_id()
+        self.put_facts()
+        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "가입 기기에 안내 창이 뜨지 않는다 — 영영 안 보냄")
+        self.assertEqual(self.run_help(), "notice-pending")
+        self.assertEqual(self.got, [])
+        self.assertTrue(jc.mark_notice_seen(self.cfg))
+        self.assertFalse(jc.auto_status(self.cfg)["needs_notice"])
+        self.assertEqual(self.run_help(), "ran")
+        self.assertEqual(self.kinds(), ["daily"])
+
+    def test_broken_participant_file_does_not_matter(self):
+        """칸 7 — 깨진 participant.json(1.1.21 = help 건너뜀 + 아고라 not_ready = 숨은 유실) → 1통."""
+        for text in ("{", "", "[]"):
+            with self.subTest(text=text):
+                self.joined(text)
+                self.put_id()
+                self.put_facts()
+                self.got.clear()
+                if os.path.exists(os.path.join(self.cfg, "counsel", jc.HELP_STATE)):
+                    os.remove(os.path.join(self.cfg, "counsel", jc.HELP_STATE))
+                self.assertEqual(self.run_help(), "ran")
+                self.assertEqual(self.kinds(), ["daily"])
+
+    def test_participant_file_is_left_untouched(self):
+        self.joined('{"id": "keep"}')
+        self.put_id()
+        self.tick_isolated()
+        self.assertEqual(rd(os.path.join(self.cfg, "participant.json"), encoding="utf-8"), '{"id": "keep"}')
+
+    def test_no_agora_path_left_in_pack(self):
+        """A2·A3 — 실행 길과 동봉 3파일이 없다(주석·이력 문서 제외 = 원문 grep 표는 HANDOFF)."""
+        src = rd(SCRIPT, encoding="utf-8")
+        for needle in ('"counsel", "auto"', '"lib", "bin", "agora"', "def ensure_client", "--facts-nonce"):
+            self.assertNotIn(needle, src, needle)
+
+
+class Housekeeping1122(Base):
+    """옛 클라이언트가 판 맨 앞에서 하던 신호 줄 정리·미룬 지우기 + 켜기/끄기를 팩이 같은 규칙으로(EVENTS.md 칸 13·14·20)."""
+
+    def put_lines(self, *raw):
+        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
+        with open(self.sig_path(), "ab") as f:
+            for r in raw:
+                f.write(r.encode("utf-8") + b"\n")
+
+    def line(self, t, op="hook.h"):
+        return jc.serialize(jc.make_row("worker", op, "hook.rc1", now=t, version="1.1.21")).rstrip("\n")
+
+    def cfg_doc(self):
+        return json.loads(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"))
+
+    def tick_isolated(self):
+        empty = os.path.join(self.tmp, "emptybin")
+        os.makedirs(empty, exist_ok=True)
+        with envset(PATH=empty, CYS_CYS_BIN=None):
+            return jc.tick()
+
+    def test_tick_prunes_old_future_and_malformed_lines(self):
+        """칸 20 · 변이 「tick 정리 빼기」 = 붉음 — 클라이언트 없는 기기에서도 7일 지난 줄이 정리된다(2MB 막힘 0)."""
+        now = time.time()
+        keep = self.line(now - 60)
+        self.put_lines(self.line(now - 8 * 86400), keep, "{bad", self.line(now + 3600))
+        self.tick_isolated()
+        self.assertEqual(self.sig_lines(), [keep])
+
+    def test_tick_consumes_purge_due_left_by_old_off(self):
+        """칸 13 — 1.1.21 에서 끄기가 미룬 지우기(표식만 남김) → 1.1.22 tick 이 줄을 지우고 표식을 뺀다(꺼짐 유지)."""
+        self.put_lines(self.line(time.time() - 60))
+        self.config(json.dumps({"counsel": {"auto": False, "purge_due": "ab" * 8}, "keep": 1}))
+        self.tick_isolated()
+        self.assertEqual(self.sig_lines(), [])
+        self.assertEqual(self.cfg_doc(), {"counsel": {"auto": False}, "keep": 1})
+
+    def test_new_machine_without_client_off_then_on_again(self):
+        """칸 14 — 클라이언트가 없는 새 기기(1.1.22 설치)에서 끄고 다시 켜진다 · 끄면 모은 줄 0 · 켠 뒤 다시 쓴다."""
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "lib")))
+        self.assertEqual(jc.write_signals("worker", [("hook.h", "hook.rc1")], cfg=self.cfg), 1)
+        res = jc.set_auto(self.cfg, False)
+        self.assertEqual((res["auto"], res.get("error")), (False, None))
+        self.assertEqual(self.sig_lines(), [], "끈 뒤에도 모은 줄이 남았다(다시 켜면 몰아 보낸다)")
+        self.assertNotIn("purge_due", self.cfg_doc()["counsel"], "지우기를 끝냈는데 표식이 남았다")
+        self.assertEqual(jc.write_signals("worker", [("hook.h", "hook.rc1")], cfg=self.cfg), 0)
+        res = jc.set_auto(self.cfg, True)
+        self.assertEqual((res["auto"], res.get("error")), (True, None), "클라이언트가 없으면 다시 못 켠다")
+        self.assertEqual(jc.write_signals("worker", [("hook.h", "hook.rc1")], cfg=self.cfg), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "lib")), "클라이언트를 깔았다")
+
+    def test_on_finishes_left_purge_before_turning_on(self):
+        self.put_lines(self.line(time.time() - 60))
+        self.config(json.dumps({"counsel": {"auto": False, "purge_due": "cd" * 8}}))
+        self.assertTrue(jc.set_auto(self.cfg, True)["auto"])
+        self.assertEqual(self.sig_lines(), [], "옛 줄을 지우지 않고 켰다")
+        self.assertEqual(self.cfg_doc(), {"counsel": {"auto": True}})
+
+    def test_old_settings_carry_over_joined_machine_shape(self):
+        """승계 — 가입 기기의 옛 설정 꼴(우리 맥 실측 키: counsel 칸 없음 · human_approval·relay·transport) = 켬 · 끄고 켜도 다른 칸 그대로."""
+        doc = {"human_approval": True, "relay": {"url": "https://x"}, "transport": "relay"}
+        self.config(json.dumps(doc))
+        self.assertTrue(jc.auto_status(self.cfg)["auto"])
+        jc.set_auto(self.cfg, False)
+        self.assertEqual({k: v for k, v in self.cfg_doc().items() if k != "counsel"}, doc)
+        self.assertTrue(jc.set_auto(self.cfg, True)["auto"])
+        self.assertEqual(self.cfg_doc(), dict(doc, counsel={"auto": True}))
+
+    def test_unreadable_config_never_overwritten_and_not_on(self):
+        self.config("{broken")
+        self.assertFalse(jc.set_auto(self.cfg, False)["auto"])
+        res = jc.set_auto(self.cfg, True)
+        self.assertEqual((res["auto"], res.get("error")), (False, "config"))
+        self.assertEqual(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"), "{broken")
+
+
+OLD_RUN = r'''
+import datetime, json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from agora import collector
+cfg, what = sys.argv[2], sys.argv[3]
+if what == "prune":
+    now = datetime.datetime.fromtimestamp(float(sys.argv[4]), datetime.timezone.utc)
+    print(collector._prune(cfg, now))
+elif what in ("off", "on"):
+    print(json.dumps(collector.set_auto(cfg, on=(what == "on")), ensure_ascii=False))
+elif what == "run":
+    print(json.dumps(collector.run(directory=cfg), ensure_ascii=False))
+'''
+
+
+class PortedFromClient1122(Base):
+    """master 조건 ①: 팩으로 옮긴 정리·지우기·켜기/끄기 = 옛 클라이언트(0.1.14)와 **같은 결과**(규칙을 새로 정하지 않았다) —
+    같은 재료를 두 폴더에 깔고 한쪽은 옛 클라이언트, 한쪽은 팩으로 돌려 signals.jsonl·config.json 바이트를 대조한다."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = old_client(os.path.join(self.tmp, "client"))
+        if self.client is None:
+            self.skipTest("옛 클라이언트 git 개체 없음(얕은 checkout·설치 팩) — 저장소 전체 이력에서만")
+        self.old = os.path.join(self.tmp, "old")
+        self.run_py = os.path.join(self.tmp, "oldrun.py")
+        with open(self.run_py, "w", encoding="utf-8") as f:
+            f.write(OLD_RUN)
+
+    def old_run(self, *argv):
+        r = subprocess.run([sys.executable, "-I", self.run_py, self.client, self.old, *argv], capture_output=True, timeout=120,
+                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", AGORA_CONFIG_DIR=self.old))
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace")[-800:])
+        return r.stdout.decode("utf-8").strip()
+
+    def both(self, signals=None, config=None, legacy=False):
+        for d in (self.cfg, self.old):
+            os.makedirs(os.path.join(d, "counsel"), exist_ok=True)
+            if signals is not None:
+                with open(os.path.join(d, "counsel", "signals.jsonl"), "wb") as f:
+                    f.write(signals)
+            if config is not None:
+                with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+                    f.write(config)
+            if legacy:
+                open(os.path.join(d, "counsel", "purge.due"), "w").close()
+
+    def same(self, *names):
+        for n in names:
+            a, b = os.path.join(self.cfg, n), os.path.join(self.old, n)
+            self.assertEqual(os.path.exists(a), os.path.exists(b), n)
+            if os.path.exists(a):
+                self.assertEqual(rd(a, "rb"), rd(b, "rb"), n)
+
+    def fixture_lines(self, now):
+        keep_s, fut_s = 7 * 86400 - 3600, 300
+        row = lambda t, **kw: jc.serialize(dict({"ts": jc.ms_iso(t), "source": "worker", "op": "hook.h", "error_code": "hook.rc1",
+                                                  "version": "1.1.21", "os": "macos-26.1"}, **kw)).rstrip("\n")
+        # 덩어리(상한 5,000줄을 넘김)를 먼저, 경계 줄을 뒤에 — 앞에 두면 상한이 경계 줄을 먼저 잘라 규칙 차이를 못 본다(변이 M9 실측)
+        bulk = [row(now - 10 - i * 0.001, op="w%d" % (i % 7)) for i in range(SIGNAL_CAP_FIXTURE)]
+        lines = bulk + [row(now - 8 * 86400), row(now - keep_s), row(now - keep_s - 0.001), row(now - 7 * 86400 + 1800),
+                 row(now + fut_s), row(now + fut_s + 0.001),
+                 "{bad json", "", "   ", row(now - 5, source="nobody"), row(now - 5, op="Bad Op"),
+                 '{"ts":"2026-02-30T00:00:00.000Z","source":"pack","op":"a","error_code":"b","version":"1","os":"macos"}',
+                 '{"ts":"0000-01-01T00:00:00.000Z","source":"pack","op":"a","error_code":"b","version":"1","os":"macos"}',
+                 row(now - 7) + "\r"]
+        return ("﻿" + "\n".join(lines) + "\n").encode("utf-8")
+
+    def test_prune_same_bytes_as_old_client(self):
+        now = 1796200000.0                                     # 고정 시각(밀리초 0)
+        self.both(signals=self.fixture_lines(now))
+        dropped_old = int(self.old_run("prune", repr(now)))
+        dropped_new = jc.prune_signals(self.cfg, now=now)
+        self.same("counsel/signals.jsonl")
+        self.assertEqual(dropped_new, dropped_old)
+        self.assertEqual(len(self.sig_lines()), jc.SIGNAL_KEEP_LINES)
+        self.assertEqual(jc.prune_signals(self.cfg, now=now), 0, "두 번째 정리가 또 버렸다")
+
+    def test_constants_match_old_client(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from agora import collector as c;"
+                "print(c.SIGNAL_KEEP.total_seconds(), c.SIGNAL_KEEP_LINES, c.SIGNAL_FUTURE.total_seconds(), c.PURGE_DUE_KEY,"
+                " c.PURGE_DUE, c.LEGACY_DUE, c.SIGNALS_LOCK)")
+        r = subprocess.run([sys.executable, "-I", "-c", code, self.client], capture_output=True, timeout=60)
+        self.assertEqual(r.stdout.decode().split(), [str(float(jc.SIGNAL_KEEP_S)), str(jc.SIGNAL_KEEP_LINES), str(float(jc.SIGNAL_FUTURE_S)),
+                                                     jc.PURGE_DUE_KEY, jc.LEGACY_PURGE_FILE, jc.LEGACY_DUE, jc.SIGNALS_LOCK])
+
+    def test_off_same_as_old_client(self):
+        body = (jc.serialize(jc.make_row("worker", "a", "b", now=time.time(), version="1.1.21"))).encode("utf-8")
+        for cfg_text in (None, json.dumps({"keep": 1, "counsel": {"other": "x"}}), json.dumps({"counsel": {"auto": True}})):
+            with self.subTest(cfg=cfg_text):
+                for d in (self.cfg, self.old):
+                    shutil.rmtree(d, ignore_errors=True)
+                self.both(signals=body, config=cfg_text)
+                self.old_run("off")
+                jc.set_auto(self.cfg, False)
+                self.same("counsel/signals.jsonl", "config.json")
+
+    def test_on_same_as_old_client(self):
+        body = (jc.serialize(jc.make_row("worker", "a", "b", now=time.time(), version="1.1.21"))).encode("utf-8")
+        cases = ((json.dumps({"counsel": {"auto": False, "purge_due": "ab" * 8}, "k": [1]}), False),
+                 (json.dumps({"counsel": {"auto": False}}), True),
+                 (None, True), (json.dumps({"x": 1}), False))
+        for cfg_text, legacy in cases:
+            with self.subTest(cfg=cfg_text, legacy=legacy):
+                for d in (self.cfg, self.old):
+                    shutil.rmtree(d, ignore_errors=True)
+                self.both(signals=body, config=cfg_text, legacy=legacy)
+                self.old_run("on")
+                jc.set_auto(self.cfg, True)
+                self.same("counsel/signals.jsonl", "config.json", "counsel/purge.due")
+
+    def test_tick_due_and_off_same_as_old_run(self):
+        """옛 `agora counsel auto` 한 판(미가입 기기 = 끔이면 지우고 멈춤) ↔ 팩 tick — 줄·설정·옛 표식 파일이 같다."""
+        body = (jc.serialize(jc.make_row("worker", "a", "b", now=time.time(), version="1.1.21"))).encode("utf-8")
+        cases = ((json.dumps({"counsel": {"auto": False, "purge_due": "ef" * 8}}), False),
+                 (json.dumps({"counsel": {"auto": False}}), False),
+                 (json.dumps({"counsel": {"auto": False}}), True),
+                 (json.dumps({"counsel": {"auto": True, "purge_due": "12" * 8}}), False))
+        empty = os.path.join(self.tmp, "emptybin")
+        os.makedirs(empty, exist_ok=True)
+        for cfg_text, legacy in cases:
+            with self.subTest(cfg=cfg_text, legacy=legacy):
+                for d in (self.cfg, self.old):
+                    shutil.rmtree(d, ignore_errors=True)
+                self.both(signals=body, config=cfg_text, legacy=legacy)
+                self.old_run("run")
+                with envset(PATH=empty, CYS_CYS_BIN=None):
+                    jc.tick()
+                self.same("counsel/signals.jsonl", "config.json", "counsel/purge.due")
+
+    def test_settings_written_by_old_client_are_honored(self):
+        """승계 — 옛 클라이언트가 끈 설정(auto=false)을 팩이 꺼짐으로 읽고, 팩이 다시 켠다."""
+        self.both(config=json.dumps({"human_approval": True, "transport": "relay"}))
+        self.old_run("off")
+        shutil.rmtree(self.cfg)
+        shutil.copytree(self.old, self.cfg)
+        self.assertFalse(jc.auto_enabled(self.cfg))
+        self.assertEqual(jc.help_report(self.cfg), "off")
+        self.assertTrue(jc.set_auto(self.cfg, True)["auto"])
+
+
+SIGNAL_CAP_FIXTURE = 5003
 
 def secrets_hex():
     import secrets

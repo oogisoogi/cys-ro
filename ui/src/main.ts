@@ -332,7 +332,7 @@ import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
 import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
-import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
+import { accountLimitRows, accountNeedsAction, approveBadge, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
   interface Window {
@@ -5742,10 +5742,14 @@ function buildTab(ws: Workspace): HTMLElement {
     tab.setAttribute("aria-busy", "true");
   }
   // 승인 대기 배지(B3): 중복 표시 방지 위해 활성 ws 행에만 1개 노출.
-  if (pendingApprovals > 0 && workspaces.indexOf(ws) === activeWs && !alertsQuiet("sidebarBadge")) {
+  // (1122 E#7) 상황판이 켜져 있으면 점 하나 · 수 = 툴팁(상황판과 다른 숫자가 한 막대에 두 번 나오지 않게) — 판정 = statusboard.approveBadge.
+  const ab = approveBadge(pendingApprovals, boardVariant(localStorage.getItem(BOARD_KEY)));
+  if (ab && workspaces.indexOf(ws) === activeWs && !alertsQuiet("sidebarBadge")) {
     const badge = document.createElement("span");
-    badge.className = "ws-approve-badge";
-    badge.textContent = `⚠${pendingApprovals}`;
+    badge.className = `ws-approve-badge${ab.dot ? " dot" : ""}`;
+    badge.textContent = ab.text;
+    badge.title = ab.title;
+    badge.setAttribute("aria-label", ab.title);
     titleRow.append(badge);
   }
   // 서브라인: pane 수 + 대표 pane 제목 (항목 가독성)

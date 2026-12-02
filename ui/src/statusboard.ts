@@ -25,6 +25,13 @@ export type BoardVariant = "off" | "a" | "b";
 export function boardVariant(raw: string | null): BoardVariant {
   return raw === "0" ? "off" : raw === "2" ? "b" : "a";
 }
+/** (TICKET=cysr-1122-ui-board-1202 E#7 · UXBENCH-1201 #7) 부서 탭 승인 배지 — 상황판이 켜져 있으면 점 하나(수 = 툴팁 · 상황판과 다른 숫자가
+ *  한 막대에 두 번 나오지 않게) · 꺼져 있으면 종전 「⚠N」(수를 볼 곳이 탭뿐). 0 = 없음. */
+export function approveBadge(n: number, variant: BoardVariant): { dot: boolean; text: string; title: string } | null {
+  if (!(n > 0)) return null;
+  const title = `승인 대기 ${n}건`;
+  return variant === "off" ? { dot: false, text: `⚠${n}`, title } : { dot: true, text: "", title: `${title} — 상황판의 ◆ 막힘·「승인 요청」에서 볼 수 있어요` };
+}
 
 export type BoardState = Exclude<SeatState, "exited">;
 export const BOARD_STATES: readonly BoardState[] = ["working", "idle", "blocked", "unknown"];

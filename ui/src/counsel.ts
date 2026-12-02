@@ -23,6 +23,8 @@ export const AUTO_COPY = {
   unknown: "자동 보고 상태를 확인하지 못했어요.",
   busy: "바꾸는 중이에요…",
   notTurnedOn: "지금은 켜지 못했어요. 잠시 뒤 다시 눌러 주세요.",
+  // (1.1.22 cysr-1122-agora-path-1202 · master#acef42a6) 끄기가 실패하면 조용히 넘기지 않고 보인다 — 다시 누르면 된다는 안내 1줄.
+  notTurnedOff: "지금은 끄지 못했어요. 잠시 뒤 다시 한 번 눌러 주세요.",
   offNotice: "지금은 보내지 않습니다. 다시 켜려면 화면 설정 → ‘자동 보고’를 켜세요.",
 } as const;
 

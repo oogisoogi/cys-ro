@@ -117,12 +117,13 @@ def main():
         fails.append("맥·리눅스 상한이 바뀜: %r" % jc.doctor_timeout_s())
     if not jc.DOCTOR_TIMEOUT_NT_S > 70:
         fails.append("윈 상한 %r ≤ 70초 — 60초에서 잘리던 기기(중앙 63.2초)를 못 덮는다" % jc.DOCTOR_TIMEOUT_NT_S)
-    # 틱 예산: 한 판 agora 몫(500 = TICK_CAP_S − KILL_BUDGET_S) 안에서 facts 최악 합 + agora 최소가 넘치면 안 된다.
-    worst_facts = (jc.INSTALL_LOCK_WAIT_S + 2 * jc.CLI_TIMEOUT_S + jc.DOCTOR_TIMEOUT_NT_S + jc.KILL_BUDGET_S
+    # 틱 예산: 한 판(TICK_CAP_S 540 = cysd command 잡 600초 안쪽) 안에서 최악 합이 넘치면 안 된다.
+    #   (1.1.22 cysr-1122-agora-path-1202) 아고라 길(ensure_client 잠금 60 · agora 몫 ≥30)이 빠지고 신호 줄 잠금 2번(미룬 지우기 · 정리)이 들어왔다.
+    worst_facts = (2 * jc.LOCK_WAIT_S + 2 * jc.CLI_TIMEOUT_S + jc.DOCTOR_TIMEOUT_NT_S + jc.KILL_BUDGET_S
                    + 2 * jc.HELP_TIMEOUT_S)
-    room = jc.TICK_CAP_S - jc.KILL_BUDGET_S
-    if worst_facts + jc.AGORA_MIN_TIMEOUT_S > room:
-        fails.append("틱 예산 초과: facts 최악 %.0f + agora 최소 %d > %d" % (worst_facts, jc.AGORA_MIN_TIMEOUT_S, room))
+    room = jc.TICK_CAP_S
+    if worst_facts > room:
+        fails.append("틱 예산 초과: 최악 %.0f > %d" % (worst_facts, room))
 
     tmp = tempfile.mkdtemp(prefix="counsel-doctor-")
 
@@ -169,8 +170,8 @@ def main():
     if fails:
         print("FAIL: " + " | ".join(fails))
         return 1
-    print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f+%d ≤ %d"
-          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, jc.AGORA_MIN_TIMEOUT_S, room))
+    print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f ≤ %d"
+          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room))
     return 0
 
 

@@ -838,9 +838,9 @@ jobs:
           echo "$out" | grep -E '^OK( \(skipped=[0-9]+\))?$' || { echo "::error::상담소 팩 시험 결과가 OK 가 아니다"; exit 1; }
           echo "건너뛴 검체(사유):"; echo "$out" | grep -E "skipped '" || true
           # ② 필수 범위 = 자기 실행(-k 5개 · 설명 끔 → 결과가 검체 이름 줄 끝에 붙는다) · skipped 0 · 정확히 5건
-          req="$(counsel_py -c "import unittest; unittest.main(module=None, testRunner=unittest.TextTestRunner(verbosity=2, descriptions=False))" -k CrossLockRace -k agora_holds_pack_drops -k pack_holds_agora_busy -k lock_held_drops_after_timeout -k off_by_real_agora_set_auto test_javis_counsel)" || { echo "$req"; exit 1; }
+          req="$(counsel_py -c "import unittest; unittest.main(module=None, testRunner=unittest.TextTestRunner(verbosity=2, descriptions=False))" -k CrossLockRace -k other_process_holds_pack_drops -k pack_holds_other_process_busy -k lock_held_drops_after_timeout -k off_by_set_auto_in_other_process test_javis_counsel)" || { echo "$req"; exit 1; }
           echo "$req"
-          for k in 'CrossLockRace\.' 'ByteZeroLock\.[a-z_]*agora_holds' 'ByteZeroLock\.[a-z_]*pack_holds' 'Signal\.[a-z_]*lock_held' 'Signal\.[a-z_]*real_agora_set_auto'; do
+          for k in 'CrossLockRace\.' 'ByteZeroLock\.[a-z_]*other_process_holds' 'ByteZeroLock\.[a-z_]*pack_holds_other' 'Signal\.[a-z_]*lock_held' 'Signal\.[a-z_]*set_auto_in_other_process'; do
             echo "$req" | K="$k" awk "$REQ_OK_AWK" || { echo "::error::상담소 필수 검체가 윈에서 같은 줄 ok 로 실행되지 않았다(skip·부재·결과 밀림): $k"; exit 1; }
           done
           echo "$req" | grep -qE '^Ran 5 tests in ' || { echo "::error::상담소 필수 검체가 5건 실행되지 않았다(-k 0매치·이름 변경)"; exit 1; }

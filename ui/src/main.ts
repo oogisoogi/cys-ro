@@ -12346,6 +12346,7 @@ async function loadReportAutoRow(row: HTMLElement, state: HTMLElement, btn: HTML
   state.textContent = autoLine(st.auto);
   row.title = autoNotice(st.auto);
   if (next === true && st.auto !== true) state.textContent += " " + AUTO_COPY.notTurnedOn;
+  if (next === false && st.auto !== false) state.textContent += " " + AUTO_COPY.notTurnedOff; // (1.1.22) 끄기 실패도 보인다
   const t = autoToggle(st.auto);
   btn.textContent = t.label;
   btn.disabled = false;

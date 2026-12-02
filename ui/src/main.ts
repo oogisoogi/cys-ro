@@ -306,6 +306,7 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
+import { seatShortcutBlocked } from "./viewkeys"; // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -12343,6 +12344,8 @@ window.addEventListener("keydown", (e) => {
   if (document.querySelector(".modal-overlay")) return;
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
+  // (TICKET=cysr-1122-ui-main · E#1) 대화 화면이 떠 있는 동안 ⌘W·⌘T·⌘D·⌘⇧D 는 보이지 않는 작업 좌석을 닫거나 만들지 않는다(VM 실측 · viewkeys.ts)
+  if (seatShortcutBlocked(e.key, workRuntimeWanted())) return void e.preventDefault();
   // (ChatGPT F4) 좌석 이름 편집 중 — 아래가 처리하는 단축키면 편집을 먼저 확정한다(blur → 확정 처리기 → 밀린 render 1회) · 그래야 단축키가 바꾼 화면이
   //   이름 편집에 묶여 옛 화면으로 남지 않는다(focus_gate ⑮ ⌘T). 편집 칸의 글자 단축키(⌘A·⌘C·⌘V·⌘Z 등)는 건드리지 않는다.
   if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) endPaneTitleEdit();

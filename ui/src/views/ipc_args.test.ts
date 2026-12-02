@@ -231,9 +231,17 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · handlers.rs = `"surface.list" => {` 갈래(7872~) 목록 줄에 형제 키 `exit` 1칸 — `"surface.send_text" => {`(8042~) 갈래 본문 무접촉.
   //   · state.rs = Surface 구조체 칸 `exit_status` · create_surface_core 의 초기화 1줄 · 같은 함수 읽기 스레드 끝 EOF 회수 자리
   //     (`reap_after_eof` 돌려준 끝 상태를 적기) — 사람 쓰기 길(writer·send_text)은 함수 단위로 무접촉.
+  //   ★옮긴 근거 4(TICKET=cysr-1122-win · [master#238fc8e0] · fix/1122-win v1.1.21..ba7a45e1d · handlers.rs 그대로):
+  //   · state.rs 운영 코드 변경 = run_health_rules 안 2곳(줄마다 맨 숫자 429 문맥 캐시 `ctx429` 1줄 · 매치 자리를 `health_rule_match(rule, line, &mut ctx429)` 로 1줄)
+  //     + default_health_rules 앞 새 자유 함수 묶음(health_rule_match · bare_429_without_context · rate_429_context_spans · 상수 RATE_429_CONTEXT_CHARS)
+  //     + default_health_rules 주석 1줄(식 바이트는 v1.1.21 그대로) · 나머지 = 시험 모듈.
+  //   · 바뀐 줄 중 send·write·inject·submit 낱말 0 · handlers.rs diff 0 → 사람 쓰기 길(surface.send_text 처리기·writer) 함수 단위 무접촉.
+  //   · 통합(TICKET=cysr-1122-integ-1202 · fix/1122-integ = exitcode·win·agora-path·gates 합침): state e4b2a9d9… → f62c7584…(exitcode 근거 3 + win 근거 4 합친 바이트 ·
+  //     gates·agora-path 는 두 파일 미접촉) · handlers ade7a72f… 그대로 · v1.1.21 → 통합 머리 대조 = 바뀐 함수 dispatch_method(surface.list 갈래)·create_surface_core(근거 3)
+  //     · run_health_rules·default_health_rules·시험 2(근거 4) · 새 자유 함수 4 · `"surface.send_text" => {` 갈래 55,492자 = 838f24421 바이트 동일.
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "ade7a72fd86e07825e100a187622dfeacb1ad93ae5c866b7e3317927ada2e384",
-    "src/bin/cysd/state.rs": "e4b2a9d9f3c3563d7568fca197f7059ead6636f0c650f1f2908a5212dbaceadb",
+    "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

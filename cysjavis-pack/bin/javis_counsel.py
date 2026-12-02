@@ -728,9 +728,16 @@ def _write_help_state(cfg, doc):
         _mkcounsel(cfg)
         path = _counsel(cfg, HELP_STATE)
         tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(doc, sort_keys=True) + "\n")
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(doc, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)                 # 교체 실패 = 임시 파일을 남기지 않는다(박은 본문이 들었을 수 있음 · 코드 1R ④)
+            except OSError:
+                pass
+            raise
         return True
     except OSError:
         return False
@@ -907,19 +914,34 @@ HELP_PENDING = "signal_pending"         # ★1.1.22(cysr-help-retry-pin-1202 · 
 def _read_help_state_checked(cfg):
     """(장부, 읽힘) — 없음 = ({}, True) · 깨진 내용(JSON 아님·객체 아님) = ({}, True)(1.1.21 과 같이 처음부터) ·
     ★읽기 실패(OSError) = (None, False) — 「없음」 과 가른다(codex 4R ⑴: {} 로 읽으면 박아 둔 본문을 잊고 넓은 본문을 보냈다)."""
-    path = _counsel(cfg, HELP_STATE)
-    if not os.path.exists(path):
-        return {}, True
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(_counsel(cfg, HELP_STATE), "rb") as f:     # ★exists() 를 먼저 보지 않는다 — stat 일시 실패가 「없음」 으로 읽히던 자리(codex 코드 1R ①)
+            data = f.read()
+    except FileNotFoundError:
+        return {}, True
     except OSError:
         return None, False
     try:
-        doc = json.loads(text)
-    except ValueError:
+        doc = json.loads(data.decode("utf-8"))
+    except ValueError:                                         # UnicodeDecodeError 도 여기(ValueError 의 갈래 · 코드 1R ③)
         return {}, True
     return (doc if type(doc) is dict else {}), True
+
+
+def _signal_lines_checked(path):
+    """재전송 전 `last` 지킴용 원문 줄(_raw_signal_lines 와 같은 다듬기) — 없음 = [] · ★그 밖 OSError = None(stat 일시 실패를
+    「지워졌다」 로 읽어 보낸 적 없는 박음을 끝내던 자리 · 코드 1R ②)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n") if ln.strip()]
 
 
 def _cursor_of(st):
@@ -958,6 +980,12 @@ def _drop_pending_when_off(cfg):
     if ok and st.get(HELP_PENDING) is not None:
         pend = _pending_of(st)
         _write_help_state(cfg, _consume(st, pend) if pend is not None else _without_pending(st))
+    import glob
+    for tmp in glob.glob(glob.escape(_counsel(cfg, HELP_STATE)) + ".tmp-*"):
+        try:
+            os.remove(tmp)                     # 교체 전에 죽었거나 교체가 실패한 임시 장부(박은 본문이 들었을 수 있음 · 코드 1R ④)
+        except OSError:
+            pass
 
 
 def _signal_step(cfg, st, base, today, now, injected):
@@ -983,7 +1011,7 @@ def _signal_step(cfg, st, base, today, now, injected):
             def check():
                 if not _still_on(cfg):
                     return "off"
-                lines = _raw_signal_lines(path)
+                lines = _signal_lines_checked(path)
                 if lines is None:
                     return "read-failed"
                 if pend["last"] not in set(ln.strip() for ln in lines):

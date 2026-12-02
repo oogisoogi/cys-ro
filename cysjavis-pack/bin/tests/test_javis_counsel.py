@@ -2395,12 +2395,12 @@ class RetryPin1122(HelpFixture):
     def test_w6_read_failure_defers(self):
         """W6 — `last` 를 보려는 S 읽기가 실패 = 그 판 중단(보내지 않음 · 박음 그대로)."""
         self.lose_first_answer()
-        real = jc._raw_signal_lines
-        jc._raw_signal_lines = lambda path: None
+        real = jc._signal_lines_checked
+        jc._signal_lines_checked = lambda path: None
         try:
             self.run_help()
         finally:
-            jc._raw_signal_lines = real
+            jc._signal_lines_checked = real
         self.assertEqual(self.signal_bodies(), [])
         self.assertIsNotNone(self.pending())
 
@@ -2453,6 +2453,88 @@ class RetryPin1122(HelpFixture):
         bodies = self.signal_bodies()
         self.assertEqual(bodies[0], first)
         self.assertEqual((bodies[1]["day"], [it["op"] for it in bodies[1]["payload"]["items"]]), ("2026-10-23", ["hook.today"]))
+
+    # ── codex 코드 1R 1회 고침 ──
+    def _exists_false_for(self, name):
+        real = jc.os.path.exists
+        target = os.path.join(self.cfg, "counsel", name)
+        jc.os.path.exists = lambda p: False if os.path.abspath(p) == os.path.abspath(target) else real(p)
+        return real
+
+    def test_c1_state_stat_failure_is_not_absence(self):
+        """코드 1R ① — help-state 의 stat 일시 실패(exists → False)를 「없음」 으로 읽어 박음을 덮으면 안 된다."""
+        first = self.lose_first_answer()
+        self.put_signals(self.row(self.B, op="hook.later"))
+        real = self._exists_false_for(jc.HELP_STATE)
+        try:
+            self.codes[:] = [200]
+            self.run_help()
+        finally:
+            jc.os.path.exists = real
+        self.assertEqual(self.signal_bodies(), [first], "stat 실패를 없음으로 읽고 넓은 본문을 보냈다")
+
+    def test_c2_signals_stat_failure_is_not_wiped(self):
+        """코드 1R ② — 재전송 전 지킴에서 signals.jsonl stat 일시 실패를 「지워짐」 으로 읽어 보낸 적 없는 박음을 끝내면 안 된다."""
+        first = self.lose_first_answer()
+        real = self._exists_false_for(jc.SIGNALS_FILE)
+        try:
+            self.codes[:] = [200]
+            self.run_help()
+        finally:
+            jc.os.path.exists = real
+        self.assertEqual(self.signal_bodies(), [first])
+        d = os.path.join(self.tmp, "a-dir")
+        os.mkdir(d)
+        self.assertIsNone(jc._signal_lines_checked(d), "읽기 실패(폴더)를 빈 것으로 읽었다")
+        self.assertEqual(jc._signal_lines_checked(os.path.join(self.tmp, "absent")), [])
+
+    def test_c3_invalid_utf8_state_is_corrupt_not_error(self):
+        """코드 1R ③ — 장부에 0xff = 깨짐 = {}(1.1.21) · 판 전체가 error 로 멈추면 안 된다."""
+        with open(os.path.join(self.cfg, "counsel", jc.HELP_STATE), "wb") as f:
+            f.write(b"\xff\xfe{")
+        self.assertEqual(jc._read_help_state_checked(self.cfg), ({}, True))
+        self.assertEqual(self.run_help(), "ran")
+        self.assertEqual(self.kinds(), ["signal", "daily"])
+
+    def test_c4_failed_replace_leaves_no_body_and_off_sweeps_strays(self):
+        """코드 1R ④ — 교체 실패 = 임시 파일(박은 본문) 안 남김 · 꺼진 판은 남은 임시 장부도 지운다."""
+        real = jc.os.replace
+        def boom(a, b):
+            raise PermissionError(13, "sharing violation")
+        jc.os.replace = boom
+        try:
+            self.assertFalse(jc._write_help_state(self.cfg, {"x": 1}))
+        finally:
+            jc.os.replace = real
+        c = os.path.join(self.cfg, "counsel")
+        self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [])
+        with open(os.path.join(c, jc.HELP_STATE + ".tmp-1-dead"), "w") as f:
+            f.write('{"signal_pending": {"body": "x"}}')
+        jc._write_auto(self.cfg, False)
+        self.assertEqual(self.run_help(), "off")
+        self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [], "죽은 판의 임시 장부(본문)가 끈 뒤에도 남았다")
+
+    def test_c5_w9_range_end_is_lock_time_minus_1ms(self):
+        """코드 1R ⑤ · W9 — 운영 갈래(시각 주입 없음): 범위 끝 = signals.lock 을 잡은 **뒤** 시각 − 1ms."""
+        os.remove(self.sig_path())
+        x = float(int(time.time()))
+        clock = [x - 10.0]
+        self.put_signals(self.row(jc.ms_iso(x - 5.0), op="hook.in"), self.row(jc.ms_iso(x), op="hook.edge"))
+        real_time, real_acq = jc.time.time, jc._acquire
+        def acq(path, wait_s):
+            fh = real_acq(path, wait_s)
+            if path.endswith(jc.SIGNALS_LOCK):
+                clock[0] = x                       # 잠금을 잡는 사이에 시계가 감
+            return fh
+        jc.time.time = lambda: clock[0]
+        jc._acquire = acq
+        try:
+            jc.help_report(self.cfg)
+        finally:
+            jc.time.time, jc._acquire = real_time, real_acq
+        ops = [it["op"] for it in self.signal_bodies()[0]["payload"]["items"]]
+        self.assertEqual(ops, ["hook.in"], "범위 끝이 잠금 앞 시각이거나 −1ms 가 빠졌다")
+
 
     def test_w11_off_round_deletes_pending_body(self):
         """W11 — 꺼진 판 = 박아 둔 본문(모은 내용)을 디스크에서 지움 · 그날 끝."""

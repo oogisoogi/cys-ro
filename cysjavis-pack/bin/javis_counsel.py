@@ -1025,7 +1025,13 @@ def _unreadable_bound(cfg, ok, now):
     try:
         with open(side, "rb") as f:
             first = float(f.read().decode("ascii").strip())
-    except (OSError, ValueError):
+    except OSError as e:
+        if not isinstance(e, FileNotFoundError):
+            return True                        # 곁 파일도 못 읽음 = 상한을 잴 수 없다 → 1.1.21 꼴(덮어써서 시계를 되돌리지 않음 · codex r6 ③)
+        first = None
+    except ValueError:
+        first = None                           # 깨진 곁 파일 = 한 번 새로 적음
+    if first is None:
         try:
             with open(side, "w", encoding="ascii") as f:
                 f.write("%.3f\n" % t)
@@ -1035,16 +1041,31 @@ def _unreadable_bound(cfg, ok, now):
     return not (0 <= t - first < HELP_UNREADABLE_MAX_S)
 
 
-def _config_unreadable(cfg):
-    """config.json 이 있는데 열리지 않는다(OSError · 일시 실패 포함) — auto_enabled 는 이것을 「꺼짐」 으로 읽는다(보내지 않는 쪽 · 1.1.21 규칙).
-    help 는 이 판을 「꺼짐」 으로 정리하지 않고 건너뛴다(823 새 발견 · 박음을 지우거나 정산하지 않음). 깨진 내용(JSON 아님)은 여기서 False(= 꺼짐 규칙 그대로)."""
+def _help_gate(cfg):
+    """help 판 머리의 켬·지우기 표식 판정을 **설정 한 번 읽기**로 — "on" · "off" · "purge" · "unreadable".
+    config.json 이 있는데 안 열리면(OSError · 일시 실패 포함) "unreadable" = 꺼짐이 아니다 → 그 판 건너뜀(823 M4 · codex r6 ②: 따로 두 번 읽으면
+    첫 읽기는 되고 둘째가 실패해 「꺼짐」 으로 박음을 지웠다). 깨진 내용 = auto_enabled·due_token 규칙 그대로(꺼짐 · 지우기 표식)."""
     try:
-        with open(os.path.join(cfg, "config.json"), "rb"):
-            return False
+        with open(os.path.join(cfg, "config.json"), "rb") as f:
+            data = f.read()
     except FileNotFoundError:
-        return False
+        doc = {}
     except OSError:
-        return True
+        return "unreadable"
+    else:
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except ValueError:
+            doc = None
+    if type(doc) is not dict:
+        return "off"                           # auto_enabled: 못 읽는 내용·객체 아님 = 끔
+    sec = doc.get("counsel", {}) if "counsel" in doc else {}
+    if type(sec) is not dict or sec.get("auto", True) is not True:
+        return "off"
+    tok = sec.get(PURGE_DUE_KEY)
+    if (type(tok) is str and tok) or os.path.exists(_counsel(cfg, LEGACY_PURGE_FILE)):
+        return "purge"
+    return "on"
 
 
 def _drop_pending_when_off(cfg):
@@ -1184,12 +1205,13 @@ def _help_report_locked(cfg, now=None):
     ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0).
     ★1.1.22(cysr-help-retry-pin-1202): 신호 = _signal_step(보낸 문서 박기) · 장부 읽기 실패 = 신호 단계 건너뜀 + 이 판 장부 쓰기 0."""
     try:
-        if _config_unreadable(cfg):
+        gate = _help_gate(cfg)
+        if gate == "unreadable":
             return "config-unreadable"         # 읽기 실패 ≠ 꺼짐 — 그 판 건너뜀(박음·장부 그대로 · 보내기 0)
-        if not auto_enabled(cfg):
+        if gate == "off":
             _drop_pending_when_off(cfg)
             return "off"
-        if due_token(cfg) is not None:
+        if gate == "purge":
             _drop_pending_when_off(cfg)
             return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
         if not notice_seen(cfg):

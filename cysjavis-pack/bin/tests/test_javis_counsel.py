@@ -2608,22 +2608,39 @@ class RetryPin1122(HelpFixture):
         self.lose_first_answer()
         path = os.path.join(self.cfg, "config.json")
         jc._write_auto(self.cfg, True)
-        real = jc._config_unreadable
-        jc._config_unreadable = lambda cfg: True
+        real = jc._help_gate
+        jc._help_gate = lambda cfg: "unreadable"
         try:
             self.assertEqual(self.run_help(), "config-unreadable")
         finally:
-            jc._config_unreadable = real
+            jc._help_gate = real
         self.assertEqual(self.signal_bodies(), [])
         self.assertIsNotNone(self.pending(), "설정 읽기 실패를 꺼짐으로 읽고 박음을 지웠다")
         self.assertTrue(os.path.exists(path))
         if os.name != "nt" and os.geteuid() != 0:
             os.chmod(path, 0)
             try:
-                self.assertTrue(jc._config_unreadable(self.cfg))
+                self.assertEqual(jc._help_gate(self.cfg), "unreadable")
             finally:
                 os.chmod(path, 0o600)
-        self.assertFalse(jc._config_unreadable(self.cfg))
+        self.assertEqual(jc._help_gate(self.cfg), "on")
+
+    def test_g7_second_config_read_failure_cannot_drop_pending(self):
+        """codex r6 ② — 판 머리의 켬·지우기 판정은 설정 한 번 읽기: 그 뒤 다른 읽기(auto_enabled·due_token)가 실패해도 박음을 지우지 않는다."""
+        self.lose_first_answer()
+        jc._write_auto(self.cfg, True)
+        real_a, real_d = jc.auto_enabled, jc.due_token
+        calls = {"n": 0}
+        def flaky_auto(cfg):
+            calls["n"] += 1
+            return False if calls["n"] == 1 else real_a(cfg)
+        jc.auto_enabled = flaky_auto
+        jc.due_token = lambda cfg: "legacy" if calls["n"] <= 1 else real_d(cfg)
+        try:
+            self.run_help()
+        finally:
+            jc.auto_enabled, jc.due_token = real_a, real_d
+        self.assertIsNotNone(self.pending(), "둘째 설정 읽기 실패로 박음을 지웠다")
 
     def test_m5_unreadable_state_falls_back_after_a_day(self):
         """823 M5 — 장부가 계속 못 읽히면 하루까지만 신호 건너뜀 · 넘으면 1.1.21 꼴({} 로 보냄)로 스스로 낫는다(영영 멈춤 0)."""
@@ -2643,6 +2660,27 @@ class RetryPin1122(HelpFixture):
             jc._read_help_state_checked = real
         self.run_help(self.now + _dt.timedelta(hours=26))
         self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)), "읽힌 뒤 곁 파일이 남았다")
+
+    def test_m5b_unreadable_side_file_does_not_reset_the_bound(self):
+        """codex r6 ③ — 곁 파일이 있는데 못 읽음(쓰기는 됨) = 시계를 덮어 되돌리지 않고 바로 1.1.21 꼴(영영 멈춤 0)."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        import datetime as _dt
+        if os.name != "nt" and os.geteuid() != 0:
+            with open(side, "w") as f:
+                f.write("%.3f\n" % self.now.timestamp())
+            os.chmod(side, 0o200)                  # 쓰기만 되고 읽기는 안 됨 = codex r6 ③ 꼴
+            try:
+                self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "못 읽는 곁 파일을 덮어써 상한을 되돌렸다")
+            finally:
+                os.chmod(side, 0o600)
+            os.remove(side)
+        os.mkdir(side)                             # 있는데 못 읽음(폴더 · 윈 포함)
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now))
+        os.rmdir(side)
+        with open(side, "w") as f:
+            f.write("garbage")
+        self.assertFalse(jc._unreadable_bound(self.cfg, False, self.now), "깨진 곁 파일은 한 번 새로 적는다")
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now + _dt.timedelta(days=2)))
 
     def test_n2_base_mismatch_on_signal_day_only(self):
         """823 N2 — 옛 판이 signal_day 만 바꾼 꼴(옛 판 cap)도 base 불일치 → 옛 박음 버림(새 박음의 base 에 그 값)."""

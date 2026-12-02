@@ -3,13 +3,14 @@
 // 진짜 크롬 판정(스크립트 실행 0 · 바깥 요청 0 · 18px)은 e2e ui/e2e/md_gate.py.
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { MD_RENDER, mdKeeper, renderMd } from "./chat/md";
+import { codeLang, COPY_RAW, MD_RENDER, mdKeeper, renderMd } from "./chat/md";
 import { parseMd, type Block, type Inline } from "./judge/md";
 
 const SAMPLES = JSON.parse(readFileSync(new URL("./md_samples.json", import.meta.url), "utf8")) as Array<[string, string]>;
 
 /** 허용 태그 — 이 밖의 태그(script·img·a·iframe·svg·style·link·object·embed …)는 만들어지지 않아야 한다. */
-const ALLOWED = new Set(["div", "p", "h1", "h2", "h3", "strong", "em", "code", "pre", "ul", "ol", "li", "span", "table", "thead", "tbody", "tr", "th", "td"]);
+// (1122 E#11) + button = 코드 블록 「복사」(글 0 · 이름 = CSS 생성 글 · 원문 = COPY_RAW · 속성 0).
+const ALLOWED = new Set(["div", "p", "h1", "h2", "h3", "strong", "em", "code", "pre", "ul", "ol", "li", "span", "table", "thead", "tbody", "tr", "th", "td", "button"]);
 /** 허용 쓰기 = 고정 className · textContent 뿐(믿지 못할 글이 속성 값으로 들어가는 길 0). */
 const ALLOWED_PROPS = new Set(["className", "textContent"]);
 
@@ -75,8 +76,9 @@ const visible = (bs: Block[]): string =>
   bs
     .map((b) =>
       b.k === "h" || b.k === "p" ? vInl(b.c)
-      : b.k === "pre" || b.k === "raw" ? b.v
-      : b.k === "list" ? b.items.map((it) => (it.num === null ? "" : `${it.num} `) + vInl(it.c) + it.more.map((m) => (m.k === "pre" ? m.v : vInl(m.c))).join("")).join("")
+      : b.k === "pre" ? codeLang(b.info) + b.v // (1122 E#11) 울타리 머리 = 언어 이름(있을 때) · 「복사」 글은 CSS 생성 글이라 0
+      : b.k === "raw" ? b.v
+      : b.k === "list" ? b.items.map((it) => (it.num === null ? "" : `${it.num} `) + vInl(it.c) + it.more.map((m) => (m.k === "pre" ? codeLang(m.info) + m.v : vInl(m.c))).join("")).join("")
       : [b.head, ...b.rows].map((r) => r.map(vInl).join("")).join(""),
     )
     .join("");
@@ -168,14 +170,15 @@ describe("V1 — 마크다운 그리기(createElement + textContent 만)", () =>
     expect(tagged(s15, "span").filter((x) => x.startsWith("cv-md-url"))[0]).toBe("cv-md-url: (javascript:window.__pwn=1)"); // R10
   });
 
-  it("항목 안 울타리 = li 안 pre(코드 들여쓰기 보존 · 언어 이름 0 · 뒤 답을 삼키지 않음)", () => {
+  // (1122 E#11 · master 판정 「언어 표시는 넣되」) 종전 「언어 이름 0」 → 울타리 머리 줄(cv-md-codehead)에 언어 이름 · pre 는 cv-md-code 감싸개 안.
+  it("항목 안 울타리 = li 안 pre(코드 들여쓰기 보존 · 언어 이름 = 머리 줄 · 뒤 답을 삼키지 않음)", () => {
     withDoc(() => {
       const F = "```";
       const root = (renderMd(`1. 첫째\n   - 안쪽:\n     ${F}python\n     def f():\n         return 1\n     ${F}\n2. 둘째\n\n끝 **굵게**`) as unknown as { node: Node }).node;
       expect(tagged(root, "pre")).toEqual([":def f():\n    return 1"]);
       const li = nodes(root).filter((n) => n.tag === "li");
-      expect(li.map((n) => n.kids.some((k) => k.tag === "pre"))).toEqual([false, true, false]);
-      expect(textOf(root).includes("python")).toBe(false);
+      expect(li.map((n) => n.kids.some((k) => k.className === "cv-md-code" && k.kids.some((x) => x.tag === "pre")))).toEqual([false, true, false]);
+      expect(tagged(root, "span").filter((x) => x.startsWith("cv-md-lang:"))).toEqual(["cv-md-lang:python"]);
       expect(tagged(root, "strong")).toEqual([":굵게"]);
     });
   });
@@ -202,5 +205,58 @@ describe("V1 — 마크다운 그리기(createElement + textContent 만)", () =>
       const d2 = k.node("s:같은 글", "같은 글");
       expect(d2).not.toBe(d1); // 한 그리기에 같은 열쇠 둘 = 마디를 옮기지 않음
     });
+  });
+});
+
+// (TICKET=cysr-1122-ui-board-1202 E#11 · UXBENCH-1201 #11 = wmux v4.18.0 #3507) 대화 화면 코드 블록 「복사」 단추 + 언어 이름.
+//   복사 = 보이는 글이 아니라 파서가 준 울타리 원문(공백·탭·끝 빈 줄 그대로 · judge/md.ts 「복사 = 원문과 같다」).
+describe("1122 E#11 코드 블록 복사", () => {
+  /** withDoc 안에서 만든 button 들(대역 객체) — COPY_RAW 열쇠. */
+  const render = (src: string) =>
+    withDoc((rec) => {
+      const d = (globalThis as { document: { createElement: (t: string) => unknown } }).document;
+      const orig = d.createElement;
+      const btns: unknown[] = [];
+      d.createElement = (t: string) => {
+        const e = orig(t);
+        if (t === "button") btns.push(e);
+        return e;
+      };
+      const root = (renderMd(src) as unknown as { node: Node }).node;
+      return { root, rec, raws: btns.map((b) => COPY_RAW.get(b as object)) };
+    });
+  it("여러 줄 = 원문 그대로 · 단추 글 0 · 언어 이름 글 · 머리 = cv-md-codehead", () => {
+    const r = render("```sh\necho 1\necho 2\n```");
+    expect(r.raws).toEqual(["echo 1\necho 2"]);
+    expect(tagged(r.root, "button")).toEqual(["cv-md-copy:"]);
+    expect(tagged(r.root, "span")).toEqual(["cv-md-lang:sh"]);
+    expect(tagged(r.root, "div").some((x) => x.startsWith("cv-md-codehead:"))).toBe(true);
+    expect(r.rec.danger).toEqual([]);
+  });
+  it("끝 빈 줄·앞뒤 공백·탭 = 원문 그대로(잘라 내지 않음) · 언어 = info 첫 낱말", () => {
+    expect(render("```\nx\n\n```").raws).toEqual(["x\n"]);
+    const t = render("~~~ bash extra\n  a\tb  \n~~~");
+    expect(t.raws).toEqual(["  a\tb  "]);
+    expect(tagged(t.root, "span")).toEqual(["cv-md-lang:bash"]);
+  });
+  it("언어 없음 = 이름 칸 0 · 목록 안 울타리도 단추 · 닫히지 않은 울타리도 단추", () => {
+    expect(tagged(render("```\nls\n```").root, "span")).toEqual([]);
+    expect(render("- 항목\n  ```js\n  let a=1\n  ```").raws).toEqual(["let a=1"]);
+    expect(render("```\n열린 채\n끝").raws.length).toBe(1);
+  });
+  it("언어 이름 거르기 — 글자·숫자·+#.-_ 20자까지만 · 그 밖 = 이름 0(믿지 못할 글)", () => {
+    expect(codeLang("python3")).toBe("python3");
+    expect(codeLang("c++ {x}")).toBe("c++");
+    expect(codeLang("<img src=x>")).toBe("");
+    expect(codeLang("a".repeat(21))).toBe("");
+    expect(codeLang("")).toBe("");
+  });
+  it("배선 — 대화 화면이 눌림을 받아 COPY_RAW 원문을 복사 · 단추 이름 = CSS 생성 글", () => {
+    const idx = readFileSync(new URL("./chat/index.ts", import.meta.url), "utf8");
+    expect(idx.includes("COPY_RAW.get(")).toBe(true);
+    expect(idx.includes('log.addEventListener("click", onCopy)')).toBe(true);
+    expect(idx.includes('log.removeEventListener("click", onCopy)')).toBe(true);
+    const css = readFileSync(new URL("./views.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.cv-md-copy::after\s*\{[^}]*content:\s*"복사"/);
   });
 });

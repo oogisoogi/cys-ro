@@ -112,11 +112,16 @@ def main() -> int:
             const bad = 'script,img,a,iframe,frame,svg,math,style,link,meta,base,object,embed,video,audio,source,picture,form,input,button,textarea,select';
             const inMd = [...document.querySelectorAll('.cv-md, .cv-md *')];
             const attrs = new Set(); for (const e of inMd) for (const a of e.attributes) attrs.add(a.name);
-            return { n: mds.length, keys: mds.map((m) => m.dataset.uuid), bad: [...document.querySelectorAll('.cv-log ' + bad.split(',').join(', .cv-log '))].map((e) => e.tagName),
+            // (1122 E#11) 그리는 쪽이 만든 코드 블록 「복사」 단추(button.cv-md-copy)만 뺀다 — 아래 copy 칸으로 따로 조인다(속성 class 만 · 글 0 · 울타리마다 1).
+            const copies = [...document.querySelectorAll('.cv-md button.cv-md-copy')];
+            const copyOk = copies.every((b) => [...b.attributes].map((a) => a.name).join() === 'class' && b.className === 'cv-md-copy' && b.textContent === '' && b.closest('.cv-md-code')?.querySelector(':scope > pre') !== null);
+            return { n: mds.length, keys: mds.map((m) => m.dataset.uuid), bad: [...document.querySelectorAll('.cv-log ' + bad.split(',').join(', .cv-log '))].filter((e) => !copies.includes(e)).map((e) => e.tagName),
+              copy: { n: copies.length, pre: document.querySelectorAll('.cv-md pre').length, ok: copyOk },
               attrs: [...attrs], onAny: inMd.filter((e) => [...e.attributes].some((a) => /^on/i.test(a.name))).length, pwn: typeof window.__pwn,
               texts: mds.map((m) => m.querySelector('.cv-md')?.textContent ?? null) }; }""")
         check(st["n"] == 20 and st["keys"] == [f"md{i:02d}" for i in range(20)], f"견본 20종 = 마스터 답 20 · 풍선 없는 본문 표지 cv-mdmsg ({st['n']})")
         check(st["bad"] == [], f"대화 칸 안 script·img·a·iframe·svg·style·object·form … 0 ({st['bad']})")
+        check(st["copy"]["ok"] and st["copy"]["n"] == st["copy"]["pre"] and st["copy"]["n"] > 0, f"(1122 E#11) 복사 단추 = 울타리마다 1 · 속성 class 만 · 글 0(이름 = CSS) ({st['copy']})")
         check(st["attrs"] == ["class"] and st["onAny"] == 0, f".cv-md 안 속성 = class 만 · on* 0 ({st['attrs']} · on {st['onAny']})")
         check(st["pwn"] == "undefined" and errs == [], f"스크립트 실행 0(window.__pwn {st['pwn']}) · 쪽 오류 0 {errs}")
         after = reqs[n0:]

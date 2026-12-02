@@ -20,7 +20,7 @@ import { sevClassFor } from "./wsusage";
  *  (cysr-1119-s7 BA5 · C-20) 경과는 **글(분 단위)** 로만 넣는다 — 초가 흘러도 같은 분이면 다시 그리지 않고, 분이 바뀌면 글이 굳지 않는다. */
 export function seatRowsSignature(m: SeatRowsModel): string {
   const row = (r: SeatRow) =>
-    [r.sid, r.no, r.name, r.state, r.tag ?? "", r.ctxPct == null ? "" : Math.round(r.ctxPct), r.ctxSrc, r.named ? 1 : 0, r.ageText ?? ""].join("\u0001");
+    [r.sid, r.no, r.name, r.state, r.tag ?? "", r.ctxPct == null ? "" : Math.round(r.ctxPct), r.ctxSrc, r.named ? 1 : 0, r.ageText ?? "", r.ask ?? ""].join("\u0001"); // (1122 E#3) 묻는 것이 바뀌면 툴팁도 다시
   return JSON.stringify([
     m.fixed.map(row),
     m.groups.map((g) => [g.key, g.label, g.rows.map(row)]),
@@ -41,7 +41,7 @@ export function seatRowTitle(r: SeatRow): string {
   const tip = r.ageText ? seatAgeTip(r.ageSecs ?? null) : ""; // (cysr-1119-s7 BA5) 접근 이름에 「N분째」
   // (1.1.20 F4) 이름 보고자는 이름이 곧 번호 칸 글이라 이름 칸이 비어 있다 — 「(이름 없음)」 대신 who 만.
   const name = r.name ? ` · ${r.name}` : r.named ? "" : " · (이름 없음)";
-  return `${who}${name}\n상태: ${SEAT_STATE_LABEL[r.state]}${tag}${tip ? ` · ${tip}` : ""}\n${ctx}`;
+  return `${who}${name}\n상태: ${SEAT_STATE_LABEL[r.state]}${tag}${tip ? ` · ${tip}` : ""}${r.ask ? `\n${r.ask}` : ""}\n${ctx}`; // (1122 E#3) 막힘 좌석 = 묻는 것
 }
 
 export interface SeatRowsDomOpts {

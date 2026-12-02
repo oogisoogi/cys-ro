@@ -61,7 +61,7 @@ describe("v116-exited-banner 배너 문자열", () => {
 });
 
 describe("v116-exited-banner 대체 화면(스크롤백 없음 — 줄바꿈 = 윗줄 영구 손실)", () => {
-  const T = "\x1b[31m[surface exited]\x1b[0m";
+  const T = "\x1b[0;2m[surface exited]\x1b[0m";
   it("가득(마지막 행에 내용) → 마지막 행으로 가서 앞 줄바꿈 1번만(손실 1줄 · opus 1R MINOR-1) · 배너 1회", () => {
     const s = exitedBannerSeq({ ...view(["a", "b", "c", "d"], 1), alt: true });
     expect(s).toBe(`\x1b[r\x1b[4;1H${EXITED_BANNER_ALT_LAST}`);
@@ -143,5 +143,16 @@ describe("v116-exited-banner 배선(main.ts)", () => {
     const body = main.slice(i, main.indexOf("});", i));
     expect(body.includes("writeExitedBanner(term, trackFilter, snapToBottom)")).toBe(true);
     expect(main.includes('"\\r\\n\\x1b[31m[surface exited]')).toBe(false);
+  });
+});
+
+// (TICKET=cysr-1122-ui-board-1202 E#2 · UXBENCH-1201 #2 = 오르카 v1.4.278 #48684) 일부러 닫은 좌석도 빨간 오류처럼 보였다 →
+//   흐린 회색(SGR 2 = 글자색 절반 — 어두운·밝은 테마 둘 다 회색 · 대비 5.15:1 / 3.95:1). 앞 앱이 남긴 색·굵기가 섞이지 않게 0 으로 먼저 푼다.
+describe("1122 E#2 종료 배너 색 = 흐린 회색", () => {
+  it("빨강(31) 0 · 리셋 뒤 흐림(0;2) · 끝에서 속성 풀기", () => {
+    for (const b of [EXITED_BANNER, EXITED_BANNER_ALT_LAST]) {
+      expect(b.includes("\x1b[31m")).toBe(false);
+      expect(b.includes("\x1b[0;2m[surface exited]\x1b[0m")).toBe(true);
+    }
   });
 });

@@ -8,13 +8,13 @@ import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, las
 import { absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
-import { jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
+import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
 import { createBand } from "./band";
 import { applyExample, createEmpty } from "./empty";
 import { createResults } from "./results"; // (s79 조각 7) 결과 받기 칸·카드
 import { createReviveBand } from "./reviveband";
 import { createRail, guideCard, isWindowsUa, quickReplies } from "./rail";
-import { MD_RENDER, mdKeeper } from "./md"; // (TICKET=cysr-1119-s6 · V1) 마스터 답 = 안전한 마크다운(createElement+textContent · innerHTML 0)
+import { COPY_RAW, MD_RENDER, mdKeeper } from "./md"; // (TICKET=cysr-1119-s6 · V1) 마스터 답 = 안전한 마크다운(createElement+textContent · innerHTML 0)
 import { createPeekPanel } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 칸
 import { chipName } from "../judge/dropfiles"; // (TICKET=cysr-1119-s11 · TC3) 끌어 놓은 파일 칩
 
@@ -180,9 +180,9 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     let unread = 0;
     let forceBottom = false;
     const paintJump = () => {
-      const t = jumpLabel(unread);
-      jump.hidden = t === null;
-      jump.textContent = t ?? "";
+      const t = jumpLabel(unread, farFromBottom(log)); // (1122 E#10) 새 답 없어도 한 화면 넘게 위면 「맨 아래로」
+      if (jump.hidden !== (t === null)) jump.hidden = t === null;
+      if (jump.textContent !== (t ?? "")) jump.textContent = t ?? "";
     };
     const toBottom = () => {
       log.scrollTop = log.scrollHeight;
@@ -191,12 +191,41 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     };
     jump.addEventListener("click", toBottom);
     const onScroll = () => {
-      if (unread > 0 && stickToBottom(log)) {
-        unread = 0;
-        paintJump();
-      }
+      if (unread > 0 && stickToBottom(log)) unread = 0;
+      paintJump(); // (1122 E#10) 스크롤마다 멂을 다시 본다(값이 같으면 DOM 그대로)
     };
     log.addEventListener("scroll", onScroll);
+    // (TICKET=cysr-1122-ui-board-1202 E#11 · UXBENCH-1201 #11) 코드 블록 「복사」 — 원문 = md.ts COPY_RAW(파서가 준 울타리 글 그대로 · 보이는 글 아님).
+    //   웹뷰에서 navigator.clipboard 가 거부될 수 있어 main.ts copyPath 와 같은 execCommand 폴백 · 결과 = 단추 이름(CSS)만 1.5초 바뀜.
+    const copyText = async (s: string): Promise<boolean> => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(s);
+          return true;
+        }
+      } catch {
+        /* 아래 폴백 */
+      }
+      const ta = document.createElement("textarea");
+      ta.value = s;
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    };
+    const onCopy = (e: MouseEvent) => {
+      const b = (e.target as Element | null)?.closest?.(".cv-md-copy");
+      const raw = b ? COPY_RAW.get(b) : undefined;
+      if (!b || raw === undefined) return;
+      e.preventDefault();
+      void copyText(raw).then((ok) => {
+        b.classList.remove("cv-md-copied", "cv-md-copyfail");
+        b.classList.add(ok ? "cv-md-copied" : "cv-md-copyfail");
+        setTimeout(() => b.classList.remove("cv-md-copied", "cv-md-copyfail"), 1500);
+      });
+    };
+    log.addEventListener("click", onCopy);
 
     const submit = () => {
       const text = input.value;
@@ -466,6 +495,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
         input.removeEventListener("keydown", onKey);
         form.removeEventListener("submit", onSubmit);
         log.removeEventListener("scroll", onScroll);
+        log.removeEventListener("click", onCopy);
         root.removeEventListener("click", onRootClick);
         wrap.removeEventListener("keydown", onWrapKey);
         narrowMq?.removeEventListener("change", placeLimits);

@@ -61,7 +61,7 @@ import {
 import { appVersionLabel, appVersionTitle, daemonInfoLabel, daemonInfoTitle, holdReasonText } from "./headerlabels";
 import { exitedSweepTargets, armSweep, sweepScopeFor, settleSweep, type SweepArm } from "./exitedsweep";
 import { eventSock } from "./evsock";
-import { writeExitedBanner } from "./exitbanner";
+import { writeExitedBanner, exitFromRow, EXIT_ROW_WAIT_MS, type ExitInfo } from "./exitbanner";
 import { CLOSE_CONFIRM_POLICY, CLOSE_CONFIRM_TEXT, needsCloseConfirm, closeConfirmBody } from "./closeguard";
 import { hqWorkspaceId, wsDisplayName, renamedName } from "./wsname";
 // ★1.1.8 휴면 · 우리 dept-by-chat · master#36f48cf7 — 원작자 U16 팀 제안 순수부(휴면 함수 runTeamProposalFlow 만 쓴다 · 배선 0).
@@ -2968,6 +2968,17 @@ function bumpPaneGen(key: string): void {
   paneGen.set(key, (paneGen.get(key) ?? 0) + 1);
 }
 
+// (TICKET=cysr-1122-exitcode) 끝난 좌석의 끝 상태 — EXIT_ROW_WAIT_MS 뒤 목록 1회 · 그 좌석 줄이 끝났다고 할 때만(exitFromRow) · 실패 = null(모름).
+async function exitOfSeat(sid: number, socket?: string): Promise<ExitInfo | null> {
+  await new Promise((r) => setTimeout(r, EXIT_ROW_WAIT_MS));
+  try {
+    const r = (await rpcT(invoke("list_surfaces", { socket }), T_LIST)) as { surfaces?: { surface_id?: unknown }[] } | null;
+    return exitFromRow(r?.surfaces?.find((x) => x.surface_id === sid));
+  } catch {
+    return null;
+  }
+}
+
 async function makePane(sid: number, title: string, socket?: string, opts?: MakePaneOpts): Promise<PaneRuntime> {
   // 멱등 보장 — 같은 (소켓,surface)에 pane 런타임·리스너가 이중 생성되지 않게
   const existing = panes.get(paneKey(sid, socket));
@@ -3661,7 +3672,15 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     // ②정합기 reset — 장부 소거 + 8종 상수 DECRST 를 **필터 우회 term.write 직접** 기록
     //   (feed 재진입 금지 — 자기 스트리핑. 트래킹 소등·선택 복원, 1049l 미포함) ③종료 배너 — 커서 자리가
     //   아니라 화면 **내용 맨 아래**(v116-exited-banner · 순서·위치 = exitbanner.ts).
-    writeExitedBanner(term, trackFilter, snapToBottom);
+    // (TICKET=cysr-1122-exitcode) ④ 끝 코드 = 데몬 좌석 목록 줄 `exit`(이 사건 자체는 연결 끊김에도 나므로 재료가 아니다 · 위 1791 주석) —
+    //   EOF 회수보다 먼저 오므로 잠깐 뒤 목록을 한 번 새로 읽고, 비정상일 때만 다른 배너 · 못 읽음·모름 = 종전 회색 그대로.
+    void exitOfSeat(sid, socket).then((exit) => {
+      try {
+        writeExitedBanner(term, trackFilter, snapToBottom, exit);
+      } catch {
+        /* 기다린 사이 창이 사라짐 — 쓸 곳 없음 */
+      }
+    });
   });
   undo.push(un2);
   // listen 등록을 마친 뒤에 스트림을 시작해야 초기 화면 snapshot(프롬프트)이 유실되지 않는다

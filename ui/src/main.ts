@@ -325,7 +325,7 @@ import {
 import { armDeferredPaneFocus, modalLayerOpen } from "./modalguard";
 import { activityExpiryMs, applyDotPaint, HIDDEN_DOT, projectActivity, RoleActivityStore } from "./roleactivity"; // ★F-01 역할 점 활동 표시(순수 판정·바뀐 것만 칠하기)
 import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-01 끝점별 소유 원 호출 · 응답별 독립 투영
-import { approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
+import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
 import { paintSeatRows, pruneSeatHosts, seatHost, setSeatSelection } from "./seatrowsdom"; // (tabs-sidebar 조각1) 좌석 줄 그리기
 import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
 import { buildTabBar } from "./tabbar";
@@ -1818,6 +1818,7 @@ function saveSeatGroups(next: SeatGroups): void {
 }
 const seatSelf = new Map<string, { state: string | null; task: string | null }>();
 let approvalSeats = new Set<string>();
+let approvalAskMap = new Map<string, string>(); // (1122 E#3) 승인 창 좌석 툴팁 「묻는 것」(같은 feed_list_all 응답 · 가림 끝)
 let approvalFeedAll: unknown = null; // (master#ec9c8b30 ③) 마지막 feed_list_all 응답 — 상황판 「승인 요청」 = 전체 − 좌석에 걸린 요청
 // ★0.14.45 좌석별 계정 캐시 — org.status 좌석 행의 `account` 가산 키(같은 10초 틱 · 새 RPC·타이머 0). 키는 nodeSig 와 같다. 표시 전용.
 const seatAccts = new Map<string, SeatAcctSig>();
@@ -5309,6 +5310,7 @@ async function refreshSidebarStatus() {
 async function refreshApprovalSeats(): Promise<void> {
   if (pendingApprovals === 0) {
     approvalSeats = new Set();
+    approvalAskMap = new Map();
     approvalFeedAll = null;
     return;
   }
@@ -5318,6 +5320,7 @@ async function refreshApprovalSeats(): Promise<void> {
     releaseFlightWhenSettled("seat-approvals", call);
     const all = await rpcT(call, T_LIST);
     approvalSeats = approvalSeatKeys(all);
+    approvalAskMap = approvalAsks(all);
     approvalFeedAll = all;
   } catch {
     /* 직전 값 유지 */
@@ -5344,7 +5347,7 @@ function refreshSeatRows(): void {
       const p = projectActivity(roleActivity.get(paneKey(sid, sock)), nowMs, T_ACTIVITY);
       const self = seatSelf.get(`${sock}#${sid}`);
       const dotView = seatDot(p.view, surfaceWorking(sid, sock), approvalSeats.has(`${sock}#${sid}`));
-      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS);
+      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null);
       inp.ageSecs = stateAgeSecs(roleActivity.get(paneKey(sid, sock)), nowMs, dotView); // (cysr-1119-s7 BA5) 이 상태가 된 지
       // (cysr-1119-s7 W5) 막힌 창 머리줄 알약 — 좌석 줄 「막힘」·역할 점 ◆ 와 같은 판정(seatDot = input) · 같은 나이
       const prt = panes.get(paneKey(sid, sock));

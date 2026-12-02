@@ -14,6 +14,8 @@ import type { ActivityRecord, DotView } from "./roleactivity";
 import { pickCtx, type CtxSource } from "./ctxpick";
 import { agoText } from "./views/judge/rail"; // (cysr-1119-s7 BA5) 대화 화면 카드와 같은 경과 말(함수 공유 · 호출 시점에만 쓰므로 서로 가져오기 안전)
 import { LIMIT_LOGIN_BANDS, resetClock, usageLimit } from "./views/judge/revive";
+import { parseApprovalBody } from "./views/judge/confirms"; // (1122 E#3) 승인 본문 → 명령 원문(대화 화면 승인 띠와 같은 쪼개기)
+import { redactThenClip } from "./redact";
 
 export type SeatState = "working" | "idle" | "blocked" | "unknown" | "exited";
 /** (BA1 · 1.1.19) + 「로그인 필요」 · 「한도 · HH:MM」(리셋 모름 = 「한도」) — 멈춘 까닭(대화 화면 띠와 같은 판정). */
@@ -73,6 +75,8 @@ export interface SeatInput {
   ageSecs?: number | null;
   /** (BA1) 멈춘 까닭 — 한도(좌석 행 usage · judge usageLimit) · 로그인(그 좌석 로그인 룰 사건 300초 안 · main.ts 가 넘김). */
   stall?: { limit: string | null; login: boolean };
+  /** (TICKET=cysr-1122-ui-board-1202 E#3) 승인 창이 묻는 것(approvalAsks 값 · 가림 끝) — 막힘 좌석 툴팁에만 쓴다. */
+  ask?: string | null;
 }
 
 export interface SeatRow {
@@ -92,6 +96,8 @@ export interface SeatRow {
   ageText?: string;
   /** 경과 초(툴팁 「N분째」용). */
   ageSecs?: number | null;
+  /** (E#3) 막힘(승인 창) 좌석의 「묻는 것」 툴팁 줄 — 그 밖 상태 = 없음. */
+  ask?: string;
 }
 
 export interface SeatGroup {
@@ -216,6 +222,7 @@ function toRow(i: SeatInput): SeatRow {
     cwd: i.cwd,
     ageText: i.label ? "" : seatAgeText(state, ageSecs),
     ageSecs,
+    ...(state === "blocked" && i.ask ? { ask: i.ask } : {}),
   };
 }
 
@@ -270,6 +277,36 @@ export function approvalSeatKeys(all: unknown): Set<string> {
   return out;
 }
 
+/** (TICKET=cysr-1122-ui-board-1202 E#3 · UXBENCH-1201 #3) feed_list_all(status=pending) 응답 → 좌석 열쇠별 「묻는 것」 툴팁 줄.
+ *  값 = 「묻는 것: <명령 원문 — 가림 먼저 → 한 줄 80자>」 + 데몬 기계 추정 한 줄. 같은 좌석 여럿 = 가장 늦게 온 것 · 명령 원문 꼴이 없으면 건너뜀.
+ *  열쇠 모양 = approvalSeatKeys(새 조회 0 — 같은 응답을 쓴다). */
+export function approvalAsks(all: unknown): Map<string, string> {
+  const best = new Map<string, { at: number; text: string }>();
+  const socks = (all as { sockets?: unknown } | null)?.sockets;
+  if (!Array.isArray(socks)) return new Map();
+  for (const x of socks) {
+    if (!x || typeof x !== "object") continue;
+    const o = x as { socket?: unknown; dept?: unknown; items?: unknown };
+    if (!Array.isArray(o.items)) continue;
+    const sock = o.dept === null ? undefined : typeof o.socket === "string" ? o.socket : null;
+    if (sock === null) continue;
+    for (const it of o.items) {
+      const f = it as { kind?: unknown; status?: unknown; surface_id?: unknown; created_at?: unknown; body?: unknown } | null;
+      if (!f || f.kind !== "approval" || f.status !== "pending") continue;
+      if (typeof f.surface_id !== "number" || !Number.isSafeInteger(f.surface_id) || typeof f.body !== "string") continue;
+      const p = parseApprovalBody(f.body);
+      const cmd = redactThenClip(p.command, 80);
+      if (!cmd) continue;
+      const at = typeof f.created_at === "number" && Number.isFinite(f.created_at) ? f.created_at : 0;
+      const key = `${sock}#${f.surface_id}`;
+      const cur = best.get(key);
+      if (cur && cur.at > at) continue;
+      best.set(key, { at, text: `묻는 것: ${cmd}${p.readonly ? `\n기계 추정(근거 아님): ${p.readonly}` : ""}` });
+    }
+  }
+  return new Map([...best].map(([k, v]) => [k, v.text]));
+}
+
 /** feed_list_all 응답 중 **지금 좌석 줄에 있는 좌석**에 걸린 대기 승인 요청 수(항목 단위) — 상황판 「승인 요청」은 전체에서 이것을 뺀다
  *  (그 좌석은 이미 ◆ 막힘으로 세어진다 · master#ec9c8b30 ③ 겹쳐 세기 제거). 열쇠 모양 = approvalSeatKeys. */
 export function seatApprovalItems(all: unknown, shown: ReadonlySet<string>): number {
@@ -301,6 +338,7 @@ export function seatInputOf(
   self: { state: string | null; task: string | null } | undefined,
   approvalPending: boolean,
   loginRecent = false,
+  ask: string | null = null,
 ): SeatInput {
   const ctx = pickCtx({ exited: s?.exited, agent_alive: s?.agent_alive, usage: s?.usage });
   // (BA1) 한도 = 이 행 usage 의 데몬 시각(rate_observed_at + rate_age_secs)으로 판정 — 화면 시계·새 조회 0
@@ -322,6 +360,7 @@ export function seatInputOf(
     ctxPct: ctx.pct,
     ctxSrc: ctx.src,
     ...(limit || (LIMIT_LOGIN_BANDS && loginRecent) ? { stall: { limit, login: LIMIT_LOGIN_BANDS && loginRecent } } : {}),
+    ...(ask ? { ask } : {}),
   };
 }
 

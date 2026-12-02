@@ -299,6 +299,10 @@ const BUILTIN_COMMAND_MIGRATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// ★1.1.22(TICKET=cysr-1122-gates-1202 · 118 §3-4 「내장 잡은 코드에 두 칸을 명시(전부 false)」 미이행분): 모든 기본 잡에 `bulk:false`·
+/// `publish:false` — 스냅샷·자기 점검·학습 감사·집계·틱·심박·승격·요청 틱·경보 점검·갱신 점검 = 대량도 외부 발행도 아니다.
+/// `BUILTIN_JOBS_VERSION` 은 올리지 않는다(올리면 기존 기기의 기본 잡을 코드 정의로 통째 덮어 운영자 편집이 사라진다) → 새 설치·새 id 에만
+/// 실린다. 자동 갱신 N4·N5 판정은 이 칸에 기대지 않는다(주기 잡은 칸이 없어도 안 셈 · `cys::update::sched` 1.1.22 머리 주석).
 fn builtin_jobs() -> Vec<serde_json::Value> {
     vec![
         // ★v113(893 ⓑ) phoenix 2종 = command 레인: 할 일 없는 기계 산문(`[heartbeat] …`)을 6h·주간마다 master
@@ -310,6 +314,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_state_snapshot.py\" snapshot 2>&1",
             "_builtin": "phoenix",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         json!({
@@ -318,6 +324,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_state_snapshot.py\" self-test 2>&1",
             "_builtin": "phoenix",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // (learn gaps C12③) RSI 학습 루프 정기 잡 — G1 audit 구동자(일 1회)·G5 fleet digest(주 1회).
@@ -331,6 +339,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "if_absent": "skip",
             "text_command": "printf '[heartbeat] RSI 학습 TTL 감사(일 1회·G1) — 만기 tombstone·재검 wakeup·lapse 강등·refs 대조의 결정론 산출이다. hard-fail 항목은 능동 조치하라.\\n'; CYS_ROUND_DIR=\"${CYS_ROUND_DIR:-$HOME/.cys/state}\" JAVIS_ROOT=\"${JAVIS_ROOT:-$HOME/.cys/state}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_learn.py\" audit --json",
             "_builtin": "learn",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         json!({
@@ -341,6 +351,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "if_absent": "skip",
             "text_command": "printf '[heartbeat] 주간 fleet digest(G5) — 채택 학습물·사후 효과(ROI)·게이트 지출의 결정론 read-only 집계다. 수치 불변으로 보고하라. 추천 0건 지속=게이트 비용 재조정 검토 트리거.\\n'; CYS_ROUND_DIR=\"${CYS_ROUND_DIR:-$HOME/.cys/state}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_fleet_report.py\" --days 7 2>&1 | tail -40",
             "_builtin": "learn",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── (R6 W0-4) cycle 전자동 틱 — javis_cycle_autopilot.py tick 매분 구동 ──────────
@@ -364,6 +376,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "CYS_PROJECT_ROOT=\"${CYS_PROJECT_ROOT:-$HOME}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_cycle_autopilot.py\" tick",
             "_builtin": "cycle",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── (R6 W0-5) 검증자 워치독 — bootstrap-verifier --ensure 10분 주기 ────────────
@@ -376,6 +390,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "CYS_PROJECT_ROOT=\"${CYS_PROJECT_ROOT:-$HOME}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_cycle_autopilot.py\" bootstrap-verifier --ensure",
             "_builtin": "cycle",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★T9(P3-1 ⓑ) 상비편성 심박 — 10분 틱으로 전 부서 formation ensure ────────────
@@ -428,6 +444,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             //   CYS_STATE_DIR 무접촉(편성 싱글플라이트 락 불변식). 기존 설치본은 아래 이관표(U10 항목)로 닿는다.
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -x \"$pk/bin/cys-dept\" ] || exit 0; [ -f \"$pk/bin/javis_formation.py\" ] || exit 0; rc=0; for d in $(\"$pk/bin/cys-dept\" list 2>/dev/null); do s=\"$(\"$pk/bin/cys-dept\" sock \"$d\" 2>/dev/null)\" || continue; [ -n \"$s\" ] || continue; c=\"$(\"$pk/bin/cys-dept\" cwd \"$d\" 2>/dev/null)\" || c=\"\"; lp=\"$HOME/.cys/pack-dept-$d\"; { [ -f \"$lp/bin/javis_boot_node.py\" ] && [ ! -e \"$pk/AUTOPILOT_PAUSED\" ]; } || lp=\"$pk\"; CYS_PACK_DIR=\"$lp\" python3 \"$pk/bin/javis_formation.py\" ensure --socket \"$s\" ${c:+--cwd \"$c\"} --json || { rc=1; echo \"formation-heartbeat: ensure failed dept=$d\" >&2; }; done; exit $rc",
             "_builtin": "formation",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★T10(P3-2) 대기형 CEO 승격 집행 틱 — 신호(부트 ⑦ request-only)/집행 분리의 집행 레인 ──
@@ -450,6 +468,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "base_only": true,
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -x \"$pk/bin/cys-dept\" ] || exit 0; env -u CYS_ROLE -u CYS_SURFACE_ID -u CYS_SURFACE_REF -u CYS_SEAT_TOKEN -u CYS_DEPT_ROTATE \"$pk/bin/cys-dept\" promote-if-pending",
             "_builtin": "promote",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★A1-2(dept-by-conversation) 대화로 부서 만들기 집행 틱 — 1분 · base_only · CSO 신원 고정 ──
@@ -475,6 +495,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "base_only": true,
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -f \"$pk/bin/javis_dept_request.py\" ] || exit 0; env CYS_ROLE=cso python3 \"$pk/bin/javis_dept_request.py\" tick",
             "_builtin": "deptreq",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★1.1.8 U2(AUTO-UPDATE-118 §3-1) 데몬 자동 갱신 틱(6시간) ────────────────────────────
@@ -521,6 +543,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "via_queue": true,
             "text": "데몬 alert inbox 정기 점검(60분). 큐에 쌓인 [alert] 항목을 순서대로 읽고 좌석 건강·자원 게이트·컨텍스트 사이클 범위에서만 판단하라. 경보는 데몬이 밀어 넣는다 — 직접 구독(Monitor)·크론 재등록은 하지 마라. 이상이 없으면 아무것도 기록하지 마라(무이상 무기록).",
             "_builtin": "alert",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
     ]
@@ -6262,6 +6286,17 @@ mod h2_schedule_hold_tests {
         assert_eq!(fire.matches("SCHEDULE_RESTORE_DEFER_ERR").count(), 1, "95 보류가 기록 블록 밖(되돌림 등)에서도 쓰인다");
         assert!(fire.contains("if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
                 "동결 되돌림 조건이 바뀌었다(단순안은 동결만 되돌린다)");
+    }
+
+    /// ★1.1.22(cysr-1122-gates): 기본 잡 전부 두 칸이 bool(U1 적재 게이트 통과) · 전부 false(대량·발행 아님).
+    #[test]
+    fn builtin_jobs_declare_bulk_publish_false_1122() {
+        let jobs = builtin_jobs();
+        assert!(!jobs.is_empty());
+        for j in &jobs {
+            assert_eq!(cys::update::sched::validate_job(j), Ok(()), "{}", j["id"]);
+            assert_eq!((j["bulk"].clone(), j["publish"].clone()), (json!(false), json!(false)), "{}", j["id"]);
+        }
     }
 
     /// ★(T3 리뷰 3R ⑥) 동결 원샷 되돌리기(재직렬화)가 U1 필수 칸 `bulk`·`publish` 를 보존한다 → 되돌린 잡이 U1

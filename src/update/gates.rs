@@ -108,7 +108,7 @@ pub struct Facts {
     pub holds_active: Option<bool>,
     pub pending_approvals: Option<u64>,
     pub publish_within_48h: Option<bool>,
-    /// N4 — `bulk` 잡 48시간 안 · 비대량 잡 60분 안.
+    /// N4 — `bulk` 잡 48시간 안 · 시각·원샷 잡 회차 보호(★1.1.22 뜻 = `sched::ScheduleFacts` 주석 · 칸 이름은 그대로).
     pub bulk_within_48h: Option<bool>,
     pub nonbulk_within_60m: Option<bool>,
     /// N3 — 보류 로그 미배달 수(좌석 큐는 `seats[].queue_depth`).
@@ -230,7 +230,7 @@ fn eval_one(id: &str, f: &Facts) -> Check {
             (Some(b), Some(n)) => Some(if b {
                 Err("bulk 잡 48시간 안".into())
             } else if n {
-                Err("비대량 잡 60분 안".into())
+                Err("시각 잡 앞 60분·뒤 20분(회차 보호)".into())
             } else {
                 Ok(())
             }),

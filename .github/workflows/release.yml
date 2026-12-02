@@ -466,6 +466,17 @@ jobs:
           #   --skip hwmon:: 선례 패턴으로 격리하라(테스트 삭제 금지).
           CYS_PACK_DIR="$(mktemp -d "$CYS_TMP/p.XXXXXX")" cargo test --bin cys -- --test-threads=1
 
+      # ★1.1.22(TICKET=cysr-1122-gates-s5-1203 · master#7db1e951 ③ · A10 승격 = 통합 때 master#1d50caa7 결정): 자동 갱신 끝-끝을 릴리스 레인에도.
+      #   1.1.22 gates 의 「깃발 꺼짐 = 1.1.21」 위반(S5 재확인이 꺼짐 길에서 늘 「모름」 = 0/4)을 이 시험만 잡았다 — 좌석 게이트(모듈 필터)엔
+      #   tests/ 끝-끝이 없었고 이 레인엔 단계가 없었다(ci-branch 1843 줄의 같은 단계는 1.1.11 부터 「1사이클 green 뒤 승격」 대기). 맥 전용.
+      - name: cargo test --test update_drainhold_e2e (자동 갱신 끝-끝 · release native macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cargo test --test update_drainhold_e2e -- --test-threads=1 --nocapture
+
       - name: C8 UNMEASURED marker gate (release native macOS)
         if: always() && matrix.target == 'aarch64-apple-darwin'
         shell: bash

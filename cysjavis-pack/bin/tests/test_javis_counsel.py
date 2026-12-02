@@ -921,6 +921,10 @@ class HelpFixture(Base):
     def help_state(self):
         return jc._read_help_state(self.cfg)
 
+    def marks(self):
+        """장부의 표식 칸만(박음 칸 `signal_pending` 은 표식이 아니다 · ★1.1.22 cysr-help-retry-pin-1202)."""
+        return {k: v for k, v in self.help_state().items() if k != jc.HELP_PENDING}
+
     def kinds(self):
         return [b["kind"] for _p, b in self.got if b != "GET"]
 
@@ -1061,10 +1065,14 @@ class HelpReport(HelpFixture):
                 self.assertEqual(self.run_help(), "ran")
                 self.assertEqual(self.kinds(), ["signal", "daily"])
                 self.assertNotIn("GET", [b for _p, b in self.got], "넘겨주기를 따라갔다")
-                self.assertEqual(self.help_state(), {}, "실패에 표식")
+                self.assertEqual(self.marks(), {}, "실패에 표식")
+                unsent = codes[0] == 404 or codes[0] == rl
+                self.assertEqual((self.help_state().get(jc.HELP_PENDING) or {}).get("body"), None if unsent else self.got[0][1],
+                                 "★1.1.22(help-retry-pin r6): 저장될 수 없던 실패(404·429 rate_limited) = 박음 0 · 그 밖 = 보낸 본문 그대로 박음")
+                jc._write_help_state(self.cfg, {})
         with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:9"):          # 닫힌 포트 = 네트워크 실패
             self.assertEqual(self.run_help(), "ran")
-        self.assertEqual(self.help_state(), {})
+        self.assertEqual(self.marks(), {})
         self.got.clear()
         self.codes[:] = [201, 404]                                    # 신호만 성공 → 신호 표식만
         self.run_help()
@@ -2232,6 +2240,798 @@ class Verify1122(HelpFixture):
 def secrets_hex():
     import secrets
     return secrets.token_hex(16)
+
+
+class RetryPin1122(HelpFixture):
+    """★1.1.22 help 신호 「보낸 문서 박기」(TICKET=cysr-help-retry-pin-1202 · 설계 r5 = workers/cysr-help-retry-pin-1202/DESIGN-help-retry-pin.md).
+    칸 이름 = 설계 §5 사건열 · W = §7 지킴줄. 가짜 받는 곳은 HelpFixture(상태 코드를 정해 둠 · 서버의 「첫 행 고정」 은 시험이 코드로 흉내)."""
+
+    A = "2026-10-22T00:10:00.000Z"
+    B = "2026-10-22T00:30:00.000Z"
+
+    def setUp(self):
+        super().setUp()
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row(self.A))
+
+    def signal_bodies(self):
+        return [b for _p, b in self.got if b != "GET" and b["kind"] == "signal"]
+
+    def pending(self):
+        return self.help_state().get(jc.HELP_PENDING)
+
+    def lose_first_answer(self):
+        """첫 신호 = 서버가 받았는데 답을 잃음(5xx 로 흉내 · 클라이언트에겐 같은 「그대로」) → 박음이 남는다."""
+        self.codes[:] = [500, 201]
+        self.run_help()
+        self.assertIsNotNone(self.pending(), "답을 잃었는데 박음이 없다")
+        first = self.signal_bodies()[0]
+        self.got.clear()
+        return first
+
+    def test_e2_same_day_retry_resends_exact_body_and_new_row_goes_next_day(self):
+        """E2(칸 27 결함) · W2 — 답 잃음 → 새 줄 B → 같은 날 재시도 = 첫 본문 그대로(B 없음) → 200 → 끝 · B 는 다음 날."""
+        import datetime as _dt
+        first = self.lose_first_answer()
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [200]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        self.assertEqual(self.signal_bodies(), [first], "재시도 본문이 첫 본문과 다르다(그사이 줄을 실었다)")
+        st = self.help_state()
+        self.assertIsNone(st.get(jc.HELP_PENDING))
+        self.assertEqual((st["signal_day"], st["signal_cursor_ts"]), ("2026-10-22", self.A),
+                         "확정 답 정산 = signal_day=P.day · cursor=max(cursor, P.upto)(발견 6 · 재시도 시각으로 적으면 B 를 넘는다)")
+        self.got.clear()
+        nxt = self.now + _dt.timedelta(days=1)
+        self.put_facts(at=nxt)
+        self.run_help(nxt)
+        items = self.signal_bodies()[0]["payload"]["items"]
+        self.assertEqual([it["op"] for it in items], ["hook.later"], "다음 날 B 만 가야 한다(A 재전송 0)")
+
+    def test_w1_pending_written_before_request_survives_death(self):
+        """E20 · W1 — 박은 뒤 보내기 전에 죽음(KeyboardInterrupt = 예외 막이 밖) → 다음 판 같은 본문."""
+        real = jc._help_post
+        def die(body):
+            raise KeyboardInterrupt
+        jc._help_post = die
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_help()
+        finally:
+            jc._help_post = real
+        p = self.pending()
+        self.assertIsNotNone(p, "요청 전에 박음을 적지 않았다")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.run_help()
+        self.assertEqual(self.signal_bodies(), [p["body"]])
+
+    def test_w3_only_definite_answers_clear_pending(self):
+        """W3 — 그 밖(404·5xx·3xx·429 rate_limited·네트워크) = 박음 그대로 · 표식 0 · 매 판 같은 본문."""
+        first = self.lose_first_answer()
+        for code in (404, 503, 302, (429, "rate_limited")):
+            self.codes[:] = [code, 201]
+            self.run_help()
+            self.assertEqual(self.signal_bodies(), [first], code)
+            self.assertIsNotNone(self.pending(), code)
+            self.assertIsNone(self.help_state().get("signal_day"), code)
+            self.got.clear()
+
+    def test_w3_refused_consumes_like_sent(self):
+        """REJECT(400·401·403·413) = 끝(1.1.21 규칙 · 같은 요청 = 같은 답)."""
+        self.lose_first_answer()
+        self.codes[:] = [403, 201]
+        self.run_help()
+        st = self.help_state()
+        self.assertEqual((st.get(jc.HELP_PENDING), st["signal_day"], st["signal_cursor_ts"]), (None, "2026-10-22", self.A))
+
+    def test_w4_cap_and_invalid_day_release_without_consuming(self):
+        """W4 — daily_cap·invalid_day = 풀기: 박음 빼기 · 그날 쉼 · 커서 그대로 → 다음 날 A 를 그날 날짜로 다시(1.1.21 cap 과 같음)."""
+        import datetime as _dt
+        for code in ((429, "daily_cap"), (400, "invalid_day")):
+            with self.subTest(code):
+                hs = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+                if os.path.exists(hs):
+                    os.remove(hs)
+                self.put_facts()
+                self.got.clear()
+                self.lose_first_answer()
+                self.codes[:] = [code, 201]
+                self.run_help()
+                st = self.help_state()
+                self.assertEqual((st.get(jc.HELP_PENDING), st["signal_day"], st.get("signal_cursor_ts")), (None, "2026-10-22", None))
+                self.got.clear()
+                nxt = self.now + _dt.timedelta(days=1)
+                self.put_facts(at=nxt)
+                self.run_help(nxt)
+                b = self.signal_bodies()[0]
+                self.assertEqual((b["day"], b["payload"]["items"][0]["first_seen"]), ("2026-10-23", self.A))
+
+    def test_w5_off_between_check_and_replay_sends_nothing(self):
+        """E6 · W5 — 판 머리 확인 뒤 · 재전송 직전에 꺼짐 → 잠금 안 확인이 막음 · 박음 그대로."""
+        self.lose_first_answer()
+        real = jc._read_help_state_checked
+        def read_then_off(cfg):
+            out = real(cfg)
+            jc._write_auto(cfg, False)
+            return out
+        jc._read_help_state_checked = read_then_off
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.signal_bodies(), [], "꺼진 뒤 박아 둔 본문을 보냈다")
+
+    def test_w5b_off_right_after_fresh_pin_sends_nothing_and_drops_it(self):
+        """E19b · W5 — 새 박음을 적은 직후 꺼짐(끄기가 signals.lock 을 못 기다리고 성공한 꼴) → 요청 0 · 그 박음 빼기."""
+        real = jc._write_help_state
+        def write_then_off(cfg, doc):
+            ok = real(cfg, doc)
+            if doc.get(jc.HELP_PENDING) is not None:
+                jc._write_auto(cfg, False)
+            return ok
+        jc._write_help_state = write_then_off
+        try:
+            self.run_help()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(self.signal_bodies(), [])
+        self.assertIsNone(self.pending(), "보낸 적 없는 박음이 남았다")
+
+    def test_w6_off_and_on_between_rounds_never_sends_pre_off_body(self):
+        """E5 · W6 — 박음이 살아 있는 채 두 판 사이에 끄고 켬(꺼진 판을 help 가 못 봄) → 끄기가 줄을 비워 `last` 가 없다 →
+        옛 본문은 보내지 않음 · ★r6: 정산 0 → 켠 뒤 줄은 같은 판에 그날 날짜로."""
+        import datetime as _dt
+        self.lose_first_answer()
+        self.assertIsNone(jc.set_auto(self.cfg, False).get("error"))
+        self.assertIsNone(jc.set_auto(self.cfg, True).get("error"))
+        self.put_signals(self.row(self.B, op="hook.after-on"))
+        self.codes[:] = [201, 201]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        self.assertEqual([[it["op"] for it in b["payload"]["items"]] for b in self.signal_bodies()], [["hook.after-on"]],
+                         "끄기 전 본문을 보냈다(또는 켠 뒤 줄을 그날 못 보냄 · r6)")
+        st = self.help_state()
+        self.assertEqual((st.get(jc.HELP_PENDING), st["signal_day"], st["signal_cursor_ts"]), (None, "2026-10-22", self.B))
+
+    def test_w6_read_failure_defers(self):
+        """W6 — `last` 를 보려는 S 읽기가 실패 = 그 판 중단(보내지 않음 · 박음 그대로)."""
+        self.lose_first_answer()
+        real = jc._signal_lines_checked
+        jc._signal_lines_checked = lambda path: None
+        try:
+            self.run_help()
+        finally:
+            jc._signal_lines_checked = real
+        self.assertEqual(self.signal_bodies(), [])
+        self.assertIsNotNone(self.pending())
+
+    def test_w7_other_version_moved_state_drops_pending(self):
+        """E18 · W7 — 박음이 살아 있는데 장부의 커서·signal_day 가 바뀌었다(옛 판이 그사이 보냄) → 다시 보내지 않고 박음만 뺀다."""
+        self.lose_first_answer()
+        st = self.help_state()
+        st.update(signal_day="2026-10-22", signal_cursor_ts=self.A)
+        self.assertTrue(jc._write_help_state(self.cfg, st))
+        self.run_help()
+        self.assertEqual(self.signal_bodies(), [])
+        self.assertIsNone(self.pending())
+
+    def test_w8_unreadable_state_skips_signal_and_keeps_file(self):
+        """E8 · W8 — 장부 읽기 실패(OSError) = 신호 단계 건너뜀 · 일일은 보냄 · 장부 쓰기 0(codex 4R ⑴: {} 로 읽고 박음을 잊던 자리)."""
+        self.lose_first_answer()
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.kinds(), ["daily"])
+        self.assertIsNotNone(self.pending(), "읽기 실패 판이 장부를 덮었다")
+
+    def test_w8_unreadable_state_file_is_oserror_not_empty(self):
+        """W8 — 실제 OSError(장부 자리가 폴더) = (None, False) · 없음 = ({}, True) · 깨짐 = ({}, True)."""
+        path = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertEqual(jc._read_help_state_checked(self.cfg), ({}, True))
+        with open(path, "w") as f:
+            f.write("{broken")
+        self.assertEqual(jc._read_help_state_checked(self.cfg), ({}, True))
+        os.remove(path)
+        os.mkdir(path)
+        self.assertEqual(jc._read_help_state_checked(self.cfg), (None, False))
+
+    def test_w10_day_rollover_finishes_yesterday_first_then_today(self):
+        """E2′·E10 · W10 — 어제 박음이 남은 채 날짜 넘김 → 어제 날짜·같은 본문 먼저 → 끝나면 같은 판에서 오늘 범위."""
+        import datetime as _dt
+        first = self.lose_first_answer()
+        nxt = self.now + _dt.timedelta(days=1)
+        self.put_signals(self.row("2026-10-23T00:10:00.000Z", op="hook.today"))
+        self.put_facts(at=nxt)
+        self.codes[:] = [500]
+        self.run_help(nxt)
+        self.assertEqual(self.signal_bodies(), [first], "어제 박음이 끝나기 전에 오늘 범위를 보냈다")
+        self.got.clear()
+        self.codes[:] = [200, 201, 201]
+        self.run_help(nxt)
+        bodies = self.signal_bodies()
+        self.assertEqual(len(bodies), 2, "묵은 박음을 끝낸 판에서 오늘 요청이 정확히 1회가 아니다(발견 7)")
+        self.assertEqual(bodies[0], first)
+        self.assertEqual((bodies[1]["day"], [it["op"] for it in bodies[1]["payload"]["items"]]), ("2026-10-23", ["hook.today"]))
+
+    # ── ChatGPT 웹 r1 반례(master#15df547b) — 1.1.21 이라면 그 판에 보냈을 것을 r5 가 막는가 ──
+    def test_g1_old_pending_invalid_day_still_sends_today_same_round(self):
+        """발견 1 — 창 밖 묵은 박음이 invalid_day → 박음만 풀고 같은 판에서 오늘 범위(1.1.21 은 오늘 날짜로 보냄)."""
+        import datetime as _dt
+        self.lose_first_answer()
+        d3 = self.now + _dt.timedelta(days=3)
+        self.put_facts(at=d3)
+        self.put_signals(self.row("2026-10-25T00:10:00.000Z", op="hook.d3"))
+        self.codes[:] = [(400, "invalid_day"), 201, 201]
+        self.run_help(d3)
+        days = [b["day"] for b in self.signal_bodies()]
+        self.assertEqual(days, ["2026-10-22", "2026-10-25"], "옛 날짜 invalid_day 가 오늘 전송을 막았다")
+        ops = sorted(it["op"] for it in self.signal_bodies()[1]["payload"]["items"])
+        self.assertEqual(ops, ["hook.d3", "hook.session-start"], "오늘 범위에 풀린 A 가 안 실렸다(커서 그대로여야)")
+
+    def test_g2_unsent_connection_failure_regathers_next_round(self):
+        """발견 2 — 첫 요청이 연결 단계에서 실패(바이트 0 = 저장 불가) → 박음을 유지하지 않고 다음 판에 A+B 를 다시 모은다."""
+        with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:9"):
+            self.run_help()
+        self.assertIsNone(self.pending(), "바이트 하나 안 나간 실패에 박음을 남겼다")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.got.clear()
+        self.run_help()
+        ops = sorted(it["op"] for it in self.signal_bodies()[0]["payload"]["items"])
+        self.assertEqual(ops, ["hook.later", "hook.session-start"])
+
+    def test_g3_off_on_drops_old_pending_but_sends_new_rows_same_day(self):
+        """발견 3 — 끄고 켠 뒤 `last` 없음 = 옛 본문 재전송 금지로만 · 켠 뒤 새 줄 B 는 그 판에 보냄(1.1.21 과 같음)."""
+        import datetime as _dt
+        self.lose_first_answer()
+        jc.set_auto(self.cfg, False)
+        jc.set_auto(self.cfg, True)
+        self.put_signals(self.row(self.B, op="hook.after-on"))
+        self.codes[:] = [201, 201]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        bodies = self.signal_bodies()
+        self.assertEqual([[it["op"] for it in b["payload"]["items"]] for b in bodies], [["hook.after-on"]],
+                         "끄기 전 본문을 보냈거나 켠 뒤 줄을 그날 못 보냈다")
+
+    def test_g4_missing_last_does_not_skip_other_unsent_rows(self):
+        """발견 4 — `last` 만 없고 다른 미전송 줄(A)은 남음 → 커서를 upto 로 넘기지 않고 지금 S 로 다시 모아 A 를 보냄."""
+        L = "2026-10-22T00:20:00.000Z"
+        self.put_signals(self.row(L, op="hook.last"))
+        self.lose_first_answer()
+        path = self.sig_path()
+        lines = open(path, encoding="utf-8").read().splitlines()
+        lines[-1] = json.dumps(json.loads(lines[-1]), sort_keys=False, separators=(", ", ": "))   # 같은 뜻 · 다른 바이트
+        open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual(len(self.signal_bodies()), 1)
+        ops = sorted(it["op"] for it in self.signal_bodies()[0]["payload"]["items"])
+        self.assertIn("hook.session-start", ops, "남은 미전송 줄 A 를 커서로 건너뛰었다")
+
+    def test_g5_base_mismatch_keeps_cursor_and_day(self):
+        """발견 5 — base 불일치 = 장부 변경 감지일 뿐 · pending 만 빼고 cursor·signal_day 는 그대로(새 박음의 base 가 그 값을 그대로 담음)."""
+        self.lose_first_answer()
+        st = self.help_state()
+        st.update(signal_day="2026-10-21", signal_cursor_ts="2026-10-21T23:00:00.000Z")
+        jc._write_help_state(self.cfg, st)
+        self.codes[:] = [503, 201]                 # 오늘 범위 새 박음은 그대로 남게
+        self.run_help()
+        after = self.help_state()
+        self.assertEqual((after["signal_day"], after["signal_cursor_ts"]), ("2026-10-21", "2026-10-21T23:00:00.000Z"))
+        self.assertEqual(after[jc.HELP_PENDING]["base"], {"cursor": "2026-10-21T23:00:00.000Z", "signal_day": "2026-10-21"})
+
+    # ── codex 코드 1R 1회 고침 ──
+    def _exists_false_for(self, name):
+        real = jc.os.path.exists
+        target = os.path.join(self.cfg, "counsel", name)
+        jc.os.path.exists = lambda p: False if os.path.abspath(p) == os.path.abspath(target) else real(p)
+        return real
+
+    def test_c1_state_stat_failure_is_not_absence(self):
+        """코드 1R ① — help-state 의 stat 일시 실패(exists → False)를 「없음」 으로 읽어 박음을 덮으면 안 된다."""
+        first = self.lose_first_answer()
+        self.put_signals(self.row(self.B, op="hook.later"))
+        real = self._exists_false_for(jc.HELP_STATE)
+        try:
+            self.codes[:] = [200]
+            self.run_help()
+        finally:
+            jc.os.path.exists = real
+        self.assertEqual(self.signal_bodies(), [first], "stat 실패를 없음으로 읽고 넓은 본문을 보냈다")
+
+    def test_c2_signals_stat_failure_is_not_wiped(self):
+        """코드 1R ② — 재전송 전 지킴에서 signals.jsonl stat 일시 실패를 「지워짐」 으로 읽어 보낸 적 없는 박음을 끝내면 안 된다."""
+        first = self.lose_first_answer()
+        real = self._exists_false_for(jc.SIGNALS_FILE)
+        try:
+            self.codes[:] = [200]
+            self.run_help()
+        finally:
+            jc.os.path.exists = real
+        self.assertEqual(self.signal_bodies(), [first])
+        d = os.path.join(self.tmp, "a-dir")
+        os.mkdir(d)
+        self.assertIsNone(jc._signal_lines_checked(d), "읽기 실패(폴더)를 빈 것으로 읽었다")
+        self.assertEqual(jc._signal_lines_checked(os.path.join(self.tmp, "absent")), [])
+
+    def test_c3_invalid_utf8_state_is_corrupt_not_error(self):
+        """코드 1R ③ — 장부에 0xff = 깨짐 = {}(1.1.21) · 판 전체가 error 로 멈추면 안 된다."""
+        with open(os.path.join(self.cfg, "counsel", jc.HELP_STATE), "wb") as f:
+            f.write(b"\xff\xfe{")
+        self.assertEqual(jc._read_help_state_checked(self.cfg), ({}, True))
+        self.assertEqual(self.run_help(), "ran")
+        self.assertEqual(self.kinds(), ["signal", "daily"])
+
+    def test_c4_failed_replace_leaves_no_body_and_off_sweeps_strays(self):
+        """코드 1R ④ — 교체 실패 = 임시 파일(박은 본문) 안 남김 · 꺼진 판은 남은 임시 장부도 지운다."""
+        real = jc.os.replace
+        def boom(a, b):
+            raise PermissionError(13, "sharing violation")
+        jc.os.replace = boom
+        try:
+            self.assertFalse(jc._write_help_state(self.cfg, {"x": 1}))
+        finally:
+            jc.os.replace = real
+        c = os.path.join(self.cfg, "counsel")
+        self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [])
+        with open(os.path.join(c, jc.HELP_STATE + ".tmp-1-dead"), "w") as f:
+            f.write('{"signal_pending": {"body": "x"}}')
+        jc._write_auto(self.cfg, False)
+        self.assertEqual(self.run_help(), "off")
+        self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [], "죽은 판의 임시 장부(본문)가 끈 뒤에도 남았다")
+
+    def test_c5_w9_range_end_is_lock_time_minus_1ms(self):
+        """코드 1R ⑤ · W9 — 운영 갈래(시각 주입 없음): 범위 끝 = signals.lock 을 잡은 **뒤** 시각 − 1ms."""
+        os.remove(self.sig_path())
+        x = float(int(time.time()))
+        clock = [x - 10.0]
+        self.put_signals(self.row(jc.ms_iso(x - 5.0), op="hook.in"), self.row(jc.ms_iso(x), op="hook.edge"))
+        real_time, real_acq = jc.time.time, jc._acquire
+        def acq(path, wait_s):
+            fh = real_acq(path, wait_s)
+            if path.endswith(jc.SIGNALS_LOCK):
+                clock[0] = x                       # 잠금을 잡는 사이에 시계가 감
+            return fh
+        jc.time.time = lambda: clock[0]
+        jc._acquire = acq
+        try:
+            jc.help_report(self.cfg)
+        finally:
+            jc.time.time, jc._acquire = real_time, real_acq
+        ops = [it["op"] for it in self.signal_bodies()[0]["payload"]["items"]]
+        self.assertEqual(ops, ["hook.in"], "범위 끝이 잠금 앞 시각이거나 −1ms 가 빠졌다")
+
+
+    def test_g6_config_read_failure_is_not_off(self):
+        """823 새 발견 — help 판 동안 config.json 읽기가 일시 실패(OSError) = 꺼짐이 아니다 → 그 판 신호 단계 건너뜀 · 박음 그대로(정산·지움 0)."""
+        self.lose_first_answer()
+        path = os.path.join(self.cfg, "config.json")
+        jc._write_auto(self.cfg, True)
+        real = jc._help_gate
+        jc._help_gate = lambda cfg: "unreadable"
+        try:
+            self.assertEqual(self.run_help(), "config-unreadable")
+        finally:
+            jc._help_gate = real
+        self.assertEqual(self.signal_bodies(), [])
+        self.assertIsNotNone(self.pending(), "설정 읽기 실패를 꺼짐으로 읽고 박음을 지웠다")
+        self.assertTrue(os.path.exists(path))
+        if os.name != "nt" and os.geteuid() != 0:
+            os.chmod(path, 0)
+            try:
+                self.assertEqual(jc._help_gate(self.cfg), "unreadable")
+            finally:
+                os.chmod(path, 0o600)
+        self.assertEqual(jc._help_gate(self.cfg), "on")
+
+    def test_g7_second_config_read_failure_cannot_drop_pending(self):
+        """codex r6 ② — 판 머리의 켬·지우기 판정은 설정 한 번 읽기: 그 뒤 다른 읽기(auto_enabled·due_token)가 실패해도 박음을 지우지 않는다."""
+        self.lose_first_answer()
+        jc._write_auto(self.cfg, True)
+        real_a, real_d = jc.auto_enabled, jc.due_token
+        calls = {"n": 0}
+        def flaky_auto(cfg):
+            calls["n"] += 1
+            return False if calls["n"] == 1 else real_a(cfg)
+        jc.auto_enabled = flaky_auto
+        jc.due_token = lambda cfg: "legacy" if calls["n"] <= 1 else real_d(cfg)
+        try:
+            self.run_help()
+        finally:
+            jc.auto_enabled, jc.due_token = real_a, real_d
+        self.assertIsNotNone(self.pending(), "둘째 설정 읽기 실패로 박음을 지웠다")
+
+    def test_m5_unreadable_state_falls_back_after_a_day(self):
+        """823 M5 — 장부가 계속 못 읽히면 하루까지만 신호 건너뜀 · 넘으면 1.1.21 꼴({} 로 보냄)로 스스로 낫는다(영영 멈춤 0)."""
+        import datetime as _dt
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+            self.assertEqual(self.kinds(), ["daily"])
+            self.got.clear()
+            self.run_help(self.now + _dt.timedelta(hours=23))
+            self.assertNotIn("signal", self.kinds(), "하루 안에 장부 없이 보냈다")
+            self.got.clear()
+            self.run_help(self.now + _dt.timedelta(hours=25))
+            self.assertIn("signal", self.kinds(), "하루 넘게 못 읽는데도 신호가 멈춰 있다(영영 멈춤)")
+        finally:
+            jc._read_help_state_checked = real
+        self.run_help(self.now + _dt.timedelta(hours=26))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)), "읽힌 뒤 곁 파일이 남았다")
+
+    def test_m5b_unreadable_side_file_does_not_reset_the_bound(self):
+        """codex r6 ③ — 곁 파일이 있는데 못 읽음(쓰기는 됨) = 시계를 덮어 되돌리지 않고 바로 1.1.21 꼴(영영 멈춤 0)."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        import datetime as _dt
+        if os.name != "nt" and os.geteuid() != 0:
+            with open(side, "w") as f:
+                f.write("%.3f\n" % self.now.timestamp())
+            os.chmod(side, 0o200)                  # 쓰기만 되고 읽기는 안 됨 = codex r6 ③ 꼴
+            try:
+                self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "못 읽는 곁 파일을 덮어써 상한을 되돌렸다")
+            finally:
+                os.chmod(side, 0o600)
+            os.remove(side)
+        os.mkdir(side)                             # 있는데 못 읽음(폴더 · 윈 포함)
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now))
+        os.rmdir(side)
+        with open(side, "w") as f:
+            f.write("garbage")
+        self.assertFalse(jc._unreadable_bound(self.cfg, False, self.now), "깨진 곁 파일은 한 번 새로 적는다")
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now + _dt.timedelta(days=2)))
+
+    def test_n2_base_mismatch_on_signal_day_only(self):
+        """823 N2 — 옛 판이 signal_day 만 바꾼 꼴(옛 판 cap)도 base 불일치 → 옛 박음 버림(새 박음의 base 에 그 값)."""
+        self.lose_first_answer()
+        st = self.help_state()
+        st["signal_day"] = "2026-10-21"
+        jc._write_help_state(self.cfg, st)
+        self.codes[:] = [503, 201]
+        self.run_help()
+        self.assertEqual(self.pending()["base"], {"cursor": None, "signal_day": "2026-10-21"})
+
+    def test_n3_last_is_compared_by_bytes_not_time(self):
+        """823 N3 — 끄고 켠 뒤 `last` 와 **같은 밀리초 · 다른 신호** 줄 → 바이트가 달라 옛 본문을 보내지 않음(R10 을 「같은 신호」 까지로 묶는 근거)."""
+        self.lose_first_answer()
+        jc.set_auto(self.cfg, False)
+        jc.set_auto(self.cfg, True)
+        self.put_signals(self.row(self.A, op="hook.other"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([[it["op"] for it in b["payload"]["items"]] for b in self.signal_bodies()], [["hook.other"]])
+
+    def test_n4_purge_due_between_check_and_replay_sends_nothing(self):
+        """823 N4 — 판 머리 뒤 · 재전송 직전에 지우기 표식이 섬(켬은 그대로) → 잠금 안 확인이 막음."""
+        self.lose_first_answer()
+        real = jc._read_help_state_checked
+        def read_then_due(cfg):
+            out = real(cfg)
+            jc._write_auto(cfg, None, due="tok")
+            return out
+        jc._read_help_state_checked = read_then_due
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.signal_bodies(), [])
+
+    def test_n6_purge_pending_round_deletes_pending_body(self):
+        """823 N6 — 지우기 표식 판(purge-pending)도 박음 본문을 지운다(정산 0)."""
+        self.lose_first_answer()
+        jc._write_auto(self.cfg, None, due="tok")
+        self.assertEqual(self.run_help(), "purge-pending")
+        self.assertIsNone(self.pending())
+
+    def test_w11_off_round_deletes_pending_body(self):
+        """W11 — 꺼진 판 = 박아 둔 본문(모은 내용)을 디스크에서 지움 · 그날 끝."""
+        self.lose_first_answer()
+        jc._write_auto(self.cfg, False)
+        self.assertEqual(self.run_help(), "off")
+        st = self.help_state()
+        self.assertEqual((st.get(jc.HELP_PENDING), st.get("signal_day"), st.get("signal_cursor_ts")), (None, None, None),
+                         "꺼진 판은 본문만 지운다(정산 0 · r6)")
+
+
+    # ── r7(823 r2-M2 · TICKET=cysr-help-retry-pin-r7-1203): 바이트 깃발(원래 결함 E2 를 막는 단 하나의 갈래)을 실제 소켓으로 지난다 ──
+    # 받는 곳 = 127.0.0.1 임시 포트(운영체제가 고름) 원시 소켓 · 바깥 망 0 · 시험 끝에 닫음 · 시간 초과는 짧은 상한 주입(윈도우에서도 도는 꼴).
+    def raw_listener(self, behave):
+        """→ (포트, 받은 것 목록) · behave(c, got) 가 연결 하나를 다룬다(연결마다 차례로)."""
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        s.settimeout(0.1)
+        got, stop = [], threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    c, _ = s.accept()
+                except OSError:                    # socket.timeout 도 여기(OSError 의 갈래)
+                    continue
+                try:
+                    c.settimeout(5)
+                    behave(c, got)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+
+        def close():
+            stop.set()
+            th.join(10)
+            s.close()
+        self.addCleanup(close)
+        return s.getsockname()[1], got
+
+    @staticmethod
+    def read_request(c):
+        """요청 머리 + content-length 만큼 본문을 다 받는다 → 본문 바이트(못 다 받으면 None)."""
+        data = b""
+        while True:
+            head, sep, rest = data.partition(b"\r\n\r\n")
+            if sep:
+                n = [int(ln.split(b":", 1)[1]) for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length:")]
+                if n and len(rest) >= n[0]:
+                    return rest[:n[0]]
+            ch = c.recv(65536)
+            if not ch:
+                return None
+            data += ch
+
+    def socket_round(self, behave, base="http://127.0.0.1:{port}/", **env):
+        """help 한 판을 원시 소켓 받는 곳으로 — 프록시 환경 변수는 비우고(no_proxy=* · 기기 프록시 설정을 타지 않게) env 로 덮는다."""
+        port, got = self.raw_listener(behave)
+        kv = dict(CYS_FEEDBACK_BASE=base.format(port=port), http_proxy=None, HTTP_PROXY=None, https_proxy=None,
+                  HTTPS_PROXY=None, all_proxy=None, ALL_PROXY=None, no_proxy="*", NO_PROXY="*")
+        kv.update(env)
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3                    # 시간 초과 꼴이 3초씩 기다리지 않게
+        try:
+            with envset(**kv):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        return port, got
+
+    def stored_then(self, after):
+        """ⓐ 받는 곳이 요청을 **다 받은 뒤**(서버라면 저장했을 수 있음) after(c) 하고 답 없이 끝냄 → 박음 유지 · 다음 판 같은 본문."""
+        def behave(c, got):
+            got.append(self.read_request(c))
+            after(c)
+        _port, got = self.socket_round(behave)
+        p = self.pending()
+        self.assertIsNotNone(p, "요청 바이트가 받는 곳에 다 닿았는데 「안 나감」 으로 읽어 박음을 뺐다(바이트 깃발 · 원래 결함 E2 되살림)")
+        self.assertEqual(json.loads(got[0].decode("utf-8")), p["body"], "받는 곳이 받은 첫 요청 = 박은 본문")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [200, 201]
+        self.run_help()
+        self.assertEqual(self.signal_bodies(), [p["body"]], "다음 판은 박은 본문 그대로(B 를 싣지 않음)")
+
+    def test_r7_socket_stored_then_closed_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 답 없이 닫음."""
+        self.stored_then(lambda c: None)
+
+    def test_r7_socket_stored_then_reset_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 RST(SO_LINGER 0)."""
+        import socket
+        import struct
+        self.stored_then(lambda c: c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                struct.pack("HH" if os.name == "nt" else "ii", 1, 0)))
+
+    def test_r7_socket_stored_then_silent_times_out_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 답하지 않음(보내는 쪽 시간 초과)."""
+        self.stored_then(lambda c: time.sleep(1.5))
+
+    def unsent_leaves_no_pin(self, why):
+        """ⓑ 요청 바이트가 원 서버에 하나도 안 닿은 실패 → 이번 판 박음을 남기지 않음 · 정산 0 → 다음 판이 그사이 줄까지 새로 모음."""
+        st = self.help_state()
+        self.assertIsNone(st.get(jc.HELP_PENDING), why + " — 요청이 안 나갔는데 박음을 남겼다(r6 ③ G2 꺼짐 · M1 이 바이트 0 실패에서 되살아남)")
+        self.assertEqual((st.get("signal_day"), st.get("signal_cursor_ts")), (None, None), why + " — 안 나간 실패에서 정산했다")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()],
+                         [["hook.later", "hook.session-start"]], why + " — 다음 판은 A·B 를 새로 모아야 한다")
+
+    def test_r7_socket_refused_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — 연결 거부(닫은 포트)."""
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                                  # 듣지 않는 포트 = 거부
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3
+        try:
+            with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:%d/" % port, no_proxy="*", NO_PROXY="*",
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        self.unsent_leaves_no_pin("연결 거부")
+
+    def test_r7_socket_tls_handshake_failure_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — https 악수 중 닫음(받는 곳은 ClientHello 만 받음 · 요청 바이트 0)."""
+        _port, got = self.socket_round(lambda c, got: got.append(c.recv(4096)), base="https://127.0.0.1:{port}/")
+        self.assertTrue(got and got[0][:1] == b"\x16", "전제 — 받는 곳이 TLS 악수 첫 기록을 받아야 한다")
+        self.unsent_leaves_no_pin("TLS 악수 실패")
+
+    def test_r7_name_resolution_failure_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — 이름 풀이 실패(getaddrinfo 를 실패로 바꿈 · 바깥 망 0)."""
+        import socket
+        from unittest import mock
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no such host")):
+            with envset(CYS_FEEDBACK_BASE="http://help.invalid/", no_proxy="*", NO_PROXY="*",
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        self.unsent_leaves_no_pin("이름 풀이 실패")
+
+    def test_r7_proxy_connect_refused_leaves_no_pin(self):
+        """823 r2-M2 ⓑ(변이 D2) — https 프록시가 CONNECT 에 407 · 원 서버에는 한 바이트도 안 감(CONNECT 줄의 send 는 연결 단계 = 깃발 안 섬)."""
+        def proxy(c, got):
+            data = b""
+            while b"\r\n\r\n" not in data:
+                ch = c.recv(4096)
+                if not ch:
+                    break
+                data += ch
+            got.append(data)
+            c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        port, got = self.raw_listener(proxy)
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3
+        try:
+            px = "http://127.0.0.1:%d" % port
+            with envset(CYS_FEEDBACK_BASE="https://127.0.0.1:9/", https_proxy=px, HTTPS_PROXY=px, no_proxy=None, NO_PROXY=None,
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        self.assertTrue(got and got[0].startswith(b"CONNECT 127.0.0.1:9 "), "전제 — 요청이 프록시 CONNECT 로 가야 한다")
+        self.unsent_leaves_no_pin("프록시 CONNECT 407")
+
+    # ── r7(823 r2-M1): 박음 적기 실패가 이어져도 신호가 멈추지 않는다 ──
+    def test_r7_pin_write_failure_sends_like_1121(self):
+        """823 r2-M1 — 장부 쓰기 불가가 사흘 이어짐(디스크 가득·읽기 전용) → 그 판들은 1.1.21 꼴: 박음 없이 같은 범위를 보내고
+        결과 처리도 1.1.21 꼴(장부를 못 쓰니 다음 판은 더 넓은 본문 = 1.1.21 의 중복 · 유실 0). r6 까지 = 안 보냄 → 사흘 신호 0."""
+        import datetime as _dt
+        real = jc._write_help_state
+        jc._write_help_state = lambda cfg, doc: False
+        try:
+            days = []
+            for d, op in ((0, None), (1, "hook.n1"), (2, "hook.n2")):
+                at = self.now + _dt.timedelta(days=d)
+                if op:
+                    self.put_signals(self.row(jc.ms_iso(at.timestamp() - 60), op=op))
+                self.put_facts(at=at)
+                self.codes[:] = [201, 201]
+                self.run_help(at)
+                days.append([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()])
+                self.got.clear()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(days, [[["hook.session-start"]],
+                                [["hook.n1", "hook.session-start"]],
+                                [["hook.n1", "hook.n2", "hook.session-start"]]],
+                         "박음을 못 적는 날마다 1.1.21 과 같은 요청 1통(커서를 못 적어 범위가 넓어짐)이 가야 한다")
+        self.assertEqual(self.help_state(), {}, "장부를 쓴 적이 없어야 한다(전제)")
+
+    def test_r7_pin_write_failure_retry_leaves_nothing_like_1121(self):
+        """823 r2-M1 — 박음 적기 실패 판에서 답 잃음(5xx) = 1.1.21 꼴 「그대로」(박음 없음 → 다음 판 넓힌 본문 · 정산 0)."""
+        real = jc._write_help_state
+        fail = [True]
+        jc._write_help_state = lambda cfg, doc: False if fail[0] else real(cfg, doc)
+        try:
+            self.codes[:] = [503, 201]
+            self.run_help()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(len(self.signal_bodies()), 1, "박음을 못 적었어도 그 판에 한 통은 가야 한다")
+        self.assertIsNone(self.pending())
+        log = [json.loads(ln) for ln in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
+        self.assertEqual([e.get("signal_pin") for e in log if e["event"] == "help"][-1], "failed", "박음 없이 보낸 판은 로그에 남긴다(실기 판별)")
+        self.got.clear()
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()],
+                         [["hook.later", "hook.session-start"]])
+
+    # ── r7 minor(823 r2-m4 · r2-m2): 곁 파일 시각 ──
+    def test_r7_side_file_from_the_future_does_not_wait(self):
+        """823 r2-m4(변이 D10) — 곁 파일 시각이 지금보다 뒤(시계 역행) = 상한을 잴 수 없다 → 기다리지 않고 1.1.21 꼴(계속 건너뜀 0)."""
+        import datetime as _dt
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        with open(side, "w") as f:
+            f.write("%.3f\n" % (self.now + _dt.timedelta(hours=1)).timestamp())
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "미래 시각 곁 파일을 「아직 하루 안」 으로 읽었다")
+
+    def test_r7_side_file_wiped_every_round_still_falls_back(self):
+        """823 r2-m2 — 곁 파일이 매 판 지워져도(바깥 청소) 장부가 하루 넘게 안 바뀌었으면 1.1.21 꼴(영영 건너뜀 0) ·
+        장부가 하루 안에 바뀌었으면 지금처럼 그 판 건너뜀(박음 지킴)."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+            self.assertNotIn("signal", self.kinds(), "대조 — 장부가 방금 바뀐 기기의 첫 못 읽음은 그 판 건너뜀")
+            self.got.clear()
+            os.remove(side)                        # 바깥 청소
+            old = time.time() - 2 * 86400
+            os.utime(state, (old, old))            # 장부가 이틀째 안 바뀜(못 읽으니 못 씀)
+            self.run_help()
+            self.assertIn("signal", self.kinds(), "곁 파일이 지워질 때마다 상한이 처음부터 — 신호가 영영 건너뜀")
+            self.got.clear()
+            if os.path.exists(side):
+                os.remove(side)
+            fut = time.time() + 3600
+            os.utime(state, (fut, fut))            # 장부 시각이 지금보다 뒤(시계 역행) = 나이를 잴 수 없다 → 기다리지 않음(D10 과 같은 규칙)
+            self.run_help()
+            self.assertIn("signal", self.kinds(), "미래 시각 장부를 「하루 안」 으로 읽었다")
+        finally:
+            jc._read_help_state_checked = real
+        from unittest import mock
+        if os.path.exists(side):
+            os.remove(side)
+        with mock.patch.object(jc.os, "stat", side_effect=PermissionError(13, "denied")):
+            self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "장부 나이를 못 재는데 기다렸다(잴 수 없으면 1.1.21 꼴)")
+
+
+    # ── r8(823 r3 델타 · TICKET=cysr-help-retry-pin-r7-1203 · master#b942d3bd) ──
+    def test_r8_pin_write_failure_then_off_sends_nothing(self):
+        """823 r3-M1 — 박음 적기 실패 판에서 범위를 읽는 사이 끄기가 끝남(끄기는 설정 잠금만으로 「꺼짐」 을 적음) → 요청 0
+        (1.1.21 도 줄을 읽은 뒤 켬을 봐서 안 보냄 · 박음 적힌 판은 W5b). r7 은 W5b 앞에서 돌아가 끄기 전 줄을 끈 뒤 보냈다."""
+        real = jc._write_help_state
+
+        def off_then_fail(cfg, doc):
+            if doc.get(jc.HELP_PENDING) is not None:
+                jc._write_auto(cfg, False)         # 박음을 적으려는 순간 끄기가 끝남
+                return False                       # 그리고 장부는 못 씀
+            return real(cfg, doc)
+        jc._write_help_state = off_then_fail
+        try:
+            self.run_help()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(self.signal_bodies(), [], "끈 뒤에 끄기 전 줄을 보냈다(박음 적기 실패 갈래가 켬 재확인을 건너뜀)")
+        self.assertIsNone(self.pending())
+
+    def test_r8_young_unreadable_ledger_still_waits(self):
+        """823 r3-m1(변이 U4) — 장부가 하루 안에 바뀌었는데(1시간 전) 못 읽음 · 곁 파일 없음 = 그 판 건너뜀(박음 지킴 · M5·W8)."""
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        hour_ago = time.time() - 3600
+        os.utime(state, (hour_ago, hour_ago))
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.kinds(), ["daily"], "한 시간 묵은 장부의 첫 못 읽음을 「하루 넘음」 으로 읽었다")
+
+    def test_r8_readable_ledger_ignores_side_file_and_age(self):
+        """823 r3-m2(변이 U6) — 장부가 읽히면 곁 파일(남은 것)·장부 나이와 무관하게 박음 길 그대로 · 곁 파일은 지움."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        old = time.time() - 2 * 86400
+        os.utime(state, (old, old))                # 오래 꺼 둔 기기의 장부
+        with open(side, "w") as f:
+            f.write("%.3f\n" % (self.now.timestamp() - 3600))   # 앞서 못 읽었던 흔적(아직 하루 안)
+        self.codes[:] = [503, 201]
+        self.run_help()
+        self.assertEqual(len(self.signal_bodies()), 1, "읽히는 장부인데 신호를 건너뜀")
+        self.assertIsNotNone(self.pending(), "읽히는 판인데 박음 길을 안 탔다")
+        self.assertFalse(os.path.exists(side), "읽힌 뒤 곁 파일이 남았다")
 
 
 if __name__ == "__main__":

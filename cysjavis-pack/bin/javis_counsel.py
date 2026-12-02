@@ -728,9 +728,16 @@ def _write_help_state(cfg, doc):
         _mkcounsel(cfg)
         path = _counsel(cfg, HELP_STATE)
         tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(doc, sort_keys=True) + "\n")
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(doc, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)                 # 교체 실패 = 임시 파일을 남기지 않는다(박은 본문이 들었을 수 있음 · 코드 1R ④)
+            except OSError:
+                pass
+            raise
         return True
     except OSError:
         return False
@@ -757,7 +764,7 @@ def signal_signature(source, op, error_code, version):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _signal_rows(cfg, after, upto):
+def _signal_rows(cfg, after, upto, raw=False):
     """signals.jsonl 에서 `after < ts <= upto` 인 형식 안 줄(dict) — 파일은 읽기만(잠금·지우기 0 · CRLF 걷음).
     파일 없음 = [] · ★읽기 실패(권한·잠김 등 OSError) = None — 빈 것과 가른다(codex 3R ⑴: 일시 실패를 「범위가 비었다」로 읽으면
     소진 표시·커서 전진으로 디스크에 남은 줄을 영영 건너뛰었다)."""
@@ -782,7 +789,7 @@ def _signal_rows(cfg, after, upto):
                 and ERROR_CODE_RE.match(row["error_code"]) and VERSION_RE.match(row["version"]) and OS_RE.match(row["os"])):
             continue
         if (after is None or row["ts"] > after) and row["ts"] <= upto:   # 고정폭 ISO 글자 비교 = 시각 비교
-            rows.append(row)
+            rows.append((row, line.strip()) if raw else row)   # raw = (줄, 원문) — 박음의 「마지막 줄」 지킴용(cysr-help-retry-pin-1202)
     return rows
 
 
@@ -831,11 +838,40 @@ def _help_post(body):
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **kw):
             return None
+    sent = []                                  # ★요청 바이트 깃발(cysr-help-retry-pin-1202 r6) — 연결(이름 풀이·TCP·TLS 악수·프록시 CONNECT) 밖의
+                                               #   첫 send 직전에 선다 · 안 섰으면 이 요청은 서버에 닿을 수 없다(evidence/p0_sendphase*.log)
+
+    def _flagged(cls):
+        class C(cls):
+            _cys_connecting = False
+
+            def connect(self):
+                self._cys_connecting = True
+                try:
+                    return super().connect()
+                finally:
+                    self._cys_connecting = False
+
+            def send(self, data):
+                if self.sock is None and self.auto_open:
+                    self.connect()
+                if not self._cys_connecting:
+                    sent.append(True)
+                return super().send(data)
+        return C
+
+    class _H(urllib.request.HTTPHandler):
+        def do_open(self, http_class, req, **kw):
+            return super().do_open(_flagged(http_class), req, **kw)
+
+    class _HS(urllib.request.HTTPSHandler):
+        def do_open(self, http_class, req, **kw):
+            return super().do_open(_flagged(http_class), req, **kw)
     data = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(help_url(), data=data, method="POST",
                                  headers={"content-type": "application/json", "user-agent": "cysr-pack-counsel"})
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=HELP_TIMEOUT_S) as r:
+        with urllib.request.build_opener(_NoRedirect, _H, _HS).open(req, timeout=HELP_TIMEOUT_S) as r:
             return r.status, None
     except urllib.error.HTTPError as e:
         try:
@@ -847,7 +883,10 @@ def _help_post(body):
             e.close()                      # 응답 본문 손잡이(안 닫으면 ResourceWarning)
         return e.code, err if type(err) is str and HELP_ERROR_RE.match(err) else None
     except Exception:
-        return None, None
+        return None, (None if sent else HELP_UNSENT)
+
+
+HELP_UNSENT = "net_unsent"             # 바이트 하나 안 나간 실패(서버 오류 이름에 없는 글자 · HELP_ERROR_RE 안)
 
 
 def help_outcome(code, err):
@@ -901,52 +940,316 @@ def help_report(cfg, now=None):
         fh.close()
 
 
+HELP_PENDING = "signal_pending"         # ★1.1.22(cysr-help-retry-pin-1202 · 설계 r5) 보낸 문서 박기 — 아래 _signal_step
+
+
+def _read_help_state_checked(cfg):
+    """(장부, 읽힘) — 없음 = ({}, True) · 깨진 내용(JSON 아님·객체 아님) = ({}, True)(1.1.21 과 같이 처음부터) ·
+    ★읽기 실패(OSError) = (None, False) — 「없음」 과 가른다(codex 4R ⑴: {} 로 읽으면 박아 둔 본문을 잊고 넓은 본문을 보냈다)."""
+    try:
+        with open(_counsel(cfg, HELP_STATE), "rb") as f:     # ★exists() 를 먼저 보지 않는다 — stat 일시 실패가 「없음」 으로 읽히던 자리(codex 코드 1R ①)
+            data = f.read()
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return None, False
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except ValueError:                                         # UnicodeDecodeError 도 여기(ValueError 의 갈래 · 코드 1R ③)
+        return {}, True
+    return (doc if type(doc) is dict else {}), True
+
+
+def _signal_lines_checked(path):
+    """재전송 전 `last` 지킴용 원문 줄(_raw_signal_lines 와 같은 다듬기) — 없음 = [] · ★그 밖 OSError = None(stat 일시 실패를
+    「지워졌다」 로 읽어 보낸 적 없는 박음을 끝내던 자리 · 코드 1R ②)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n") if ln.strip()]
+
+
+def _cursor_of(st):
+    v = st.get("signal_cursor_ts")
+    return v if type(v) is str and TS_RE.match(v) else None
+
+
+def _pending_of(st):
+    """장부의 박음(꼴 안이면 dict · 없거나 꼴 밖 = None)."""
+    p = st.get(HELP_PENDING)
+    if type(p) is not dict:
+        return None
+    ok = (type(p.get("day")) is str and type(p.get("upto")) is str and TS_RE.match(p["upto"])
+          and type(p.get("last")) is str and p["last"]
+          and type(p.get("body")) is dict and p["body"].get("kind") == "signal" and p["body"].get("day") == p["day"]
+          and type(p.get("base")) is dict)
+    return p if ok else None
+
+
+def _without_pending(st):
+    return {k: v for k, v in st.items() if k != HELP_PENDING}
+
+
+def _consume(st, pend):
+    """그 박음의 날을 끝으로 적는다 — signal_day = 박은 날 · 커서 = max(커서, 박음 끝) · 박음 빼기(한 번 쓰기에 함께)."""
+    out = _without_pending(st)
+    cur = _cursor_of(st)
+    out["signal_day"] = pend["day"]
+    out["signal_cursor_ts"] = pend["upto"] if cur is None or pend["upto"] > cur else cur
+    return out
+
+
+HELP_UNREADABLE = "help-state.unreadable"   # 장부를 처음 못 읽은 시각(epoch 초 한 줄) — 상한을 재는 곁 파일(새 잠금 0)
+HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: 하루 넘게 계속 못 읽으면 1.1.21 꼴({} 로 보내고 장부를 새로 씀 = 스스로 나음)
+                                               #   — 신호 줄은 7일 남으므로 하루 늦어도 유실 0 · 영영 멈춤 0
+
+
+def _unreadable_bound(cfg, ok, now):
+    """장부 읽기 결과 ok 에 상한을 씌운다 — 읽혔으면 곁 파일을 지우고 True · 못 읽음이 처음이면 시각을 적고 False(그 판 신호 건너뜀) ·
+    하루를 넘겼거나 곁 파일을 못 쓰면(1.1.21 도 그 폴더엔 못 씀) · 곁 파일이 없는데 장부가 하루 넘게 안 바뀌었으면(r7) True(= {} 로 진행 · 1.1.21 꼴)."""
+    side = _counsel(cfg, HELP_UNREADABLE)
+    t = now.timestamp()
+    if ok:
+        try:
+            os.remove(side)
+        except OSError:
+            pass
+        return True
+    try:
+        with open(side, "rb") as f:
+            first = float(f.read().decode("ascii").strip())
+    except OSError as e:
+        if not isinstance(e, FileNotFoundError):
+            return True                        # 곁 파일도 못 읽음 = 상한을 잴 수 없다 → 1.1.21 꼴(덮어써서 시계를 되돌리지 않음 · codex r6 ③)
+        first = None
+    except ValueError:
+        first = None                           # 깨진 곁 파일 = 한 번 새로 적음
+    if first is None:
+        try:
+            age = time.time() - os.stat(_counsel(cfg, HELP_STATE)).st_mtime   # 파일 시각 = 벽시계 → 벽시계로 잰다
+        except FileNotFoundError:
+            age = 0.0                          # 그사이 없어짐 = 다음 판은 「없음」({})으로 읽힌다
+        except OSError:
+            return True                        # 장부 나이도 못 잼 = 상한을 잴 수 없다 → 1.1.21 꼴(codex r6 ③ 과 같은 규칙)
+        if not (0 <= age < HELP_UNREADABLE_MAX_S):
+            return True                        # ★r7(823 r2-m2): 곁 파일이 없는데(처음 · 또는 바깥 청소가 매 판 지움) 장부가 하루 넘게 안 바뀜(못 읽으니 못 씀) = 1.1.21 꼴
+        try:
+            with open(side, "w", encoding="ascii") as f:
+                f.write("%.3f\n" % t)
+            return False
+        except OSError:
+            return True
+    return not (0 <= t - first < HELP_UNREADABLE_MAX_S)
+
+
+def _help_gate(cfg):
+    """help 판 머리의 켬·지우기 표식 판정을 **설정 한 번 읽기**로 — "on" · "off" · "purge" · "unreadable".
+    config.json 이 있는데 안 열리면(OSError · 일시 실패 포함) "unreadable" = 꺼짐이 아니다 → 그 판 건너뜀(823 M4 · codex r6 ②: 따로 두 번 읽으면
+    첫 읽기는 되고 둘째가 실패해 「꺼짐」 으로 박음을 지웠다). 깨진 내용 = auto_enabled·due_token 규칙 그대로(꺼짐 · 지우기 표식)."""
+    try:
+        with open(os.path.join(cfg, "config.json"), "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        doc = {}
+    except OSError:
+        return "unreadable"
+    else:
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except ValueError:
+            doc = None
+    if type(doc) is not dict:
+        return "off"                           # auto_enabled: 못 읽는 내용·객체 아님 = 끔
+    sec = doc.get("counsel", {}) if "counsel" in doc else {}
+    if type(sec) is not dict or sec.get("auto", True) is not True:
+        return "off"
+    tok = sec.get(PURGE_DUE_KEY)
+    if (type(tok) is str and tok) or os.path.exists(_counsel(cfg, LEGACY_PURGE_FILE)):
+        return "purge"
+    return "on"
+
+
+def _drop_pending_when_off(cfg):
+    """꺼진 판(또는 지우기 표식 판) — 박아 둔 본문(= 모은 내용)을 디스크에 남기지 않는다: 박음만 뺀다(설계 r6 W11 · 정산 0)."""
+    st, ok = _read_help_state_checked(cfg)
+    if ok and st.get(HELP_PENDING) is not None:
+        _write_help_state(cfg, _without_pending(st))   # ★r6: 본문만 지움 · 정산 0(켠 뒤 그날 새 줄을 막지 않게 · 발견 3)
+    import glob
+    for tmp in glob.glob(glob.escape(_counsel(cfg, HELP_STATE)) + ".tmp-*"):
+        try:
+            os.remove(tmp)                     # 교체 전에 죽었거나 교체가 실패한 임시 장부(박은 본문이 들었을 수 있음 · 코드 1R ④)
+        except OSError:
+            pass
+
+
+def _signal_step(cfg, st, base, today, now, injected):
+    """신호 하루 1통 — ★1.1.22(cysr-help-retry-pin-1202 · 설계 r5 · DESIGN-help-retry-pin.md):
+    보내기 **전에** 본문 그대로를 장부 `signal_pending` 에 적고, 그 칸이 있는 동안에는 **같은 본문만** 다시 보낸다(응답을 잃은 뒤
+    그사이 생긴 줄을 실어 보내면 서버가 200(이미 받음)으로 답하고 커서가 그 줄 너머로 가 영영 안 갔다 · 1.1.10~ 35대 공통).
+    칸을 빼는 것은 확실한 답뿐: 200·201·400·401·403·413 = 끝(그날) · 429 daily_cap·400 invalid_day = 풀기(1.1.21 cap 과 같음) ·
+    그 밖(답 잃음·5xx·연결 실패·404·429 rate_limited) = 그대로. → (장부, 보낸 서명, 결과 칸)."""
+    results, sent = {}, []
+    path = _counsel(cfg, SIGNALS_FILE)
+    if st.get(HELP_PENDING) is not None and _pending_of(st) is None:
+        st = _without_pending(st)                  # 꼴 밖 박음 = 깨진 장부와 같이(1.1.21 꼴로 처음부터)
+        _write_help_state(cfg, st)
+    pend = _pending_of(st)
+    resolved = None
+    if pend is not None:
+        if pend["base"] != {"cursor": _cursor_of(st), "signal_day": st.get("signal_day")}:
+            st = _without_pending(st)              # 다른 판(옛 판)이 그사이 보내고 장부를 고쳤다 — 다시 보내지 않는다(설계 E18)
+            _write_help_state(cfg, st)
+            results["signal_pending"] = "foreign"
+            pend = None
+        else:
+            def check():
+                if not _still_on(cfg):
+                    return "off"
+                lines = _signal_lines_checked(path)
+                if lines is None:
+                    return "read-failed"
+                if pend["last"] not in set(ln.strip() for ln in lines):
+                    return "wiped"                 # 그 본문의 마지막 줄이 없다 = 끄기(이 판·옛 판)·정리가 지웠다 → 끄기 전 본문을 보내지 않는다
+                return "go"
+            r = _under_signals_lock(cfg, check)
+            if r in (None, "off", "read-failed"):
+                results["signal"] = r or "busy"
+                return st, sent, results           # 박음 그대로 · 오늘 범위 시작 0(차례 유지)
+            if r == "wiped":
+                st = _without_pending(st)          # ★r6: 「그 본문 재전송 금지」 로만 — 커서·signal_day 정산 0(발견 3·4) → 같은 판에서 지금 S 로 오늘 범위
+                _write_help_state(cfg, st)
+                results["signal"] = "wiped"
+                resolved = pend
+            else:
+                code, err = _help_post(pend["body"])
+                results.update(signal=code, **({"signal_error": err} if err else {}))
+                st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, False)
+                if kept:
+                    return st, sent, results       # 그대로 — 다음 판 같은 본문
+                if help_outcome(code, err) == "sent" and pend["day"] == today:
+                    sent = [it["signature"] for it in pend["body"]["payload"]["items"]]
+                resolved = pend
+    if st.get("signal_day") == today:
+        return st, sent, results
+    if resolved is not None:
+        results = {"signal_carry_" + k: v for k, v in results.items()}   # 박음을 끝냈거나 풀었다 — 오늘이 아직이면 같은 판에서 오늘 범위로(정확히 1회)
+    cursor = _cursor_of(st)
+
+    def pin():
+        if not _still_on(cfg):
+            return ("off",)
+        t = now.timestamp() if injected else time.time() - 0.001   # ★잠금 안 시각 − 1ms(쓰는 쪽은 잠금 안에서 시각을 찍는다)
+        got = _signal_rows(cfg, cursor, ms_iso(t), raw=True)
+        if got is None:
+            return ("read-failed",)
+        rows = [r for r, _ in got]
+        items = signal_items(rows)
+        body = dict(base, kind="signal", payload={"items": items})
+        while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
+            items.pop()                            # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
+        if not items:
+            return ("nothing",)
+        top = max(r["ts"] for r in rows)
+        last = [raw for r, raw in got if r["ts"] == top][-1]
+        p = {"day": today, "upto": top, "last": last, "body": body,
+             "base": {"cursor": cursor, "signal_day": st.get("signal_day")}}
+        st2 = dict(st, **{HELP_PENDING: p})
+        if not _write_help_state(cfg, st2):
+            if not _still_on(cfg):
+                return ("off",)                    # ★r8(823 r3-M1): 박음 적힌 판(아래 W5b)·1.1.21 과 같이 범위를 읽은 뒤 켬 재확인 — 끈 뒤 끄기 전 줄 전송 0
+            return ("unpinned", st, p)             # ★r7(823 r2-M1): 먼저 적기 실패(쓰기 불가가 이어지는 기기) = 그 판은 1.1.21 꼴 — 박음 없이 같은 범위를 보내고
+                                                   #   결과도 1.1.21 꼴(안 보내면 신호가 영영 0 · 1.1.21 은 매일 보냄 · 원래 결함 창은 그 판에서만 = 1.1.21 과 같음)
+        if not _still_on(cfg):
+            _write_help_state(cfg, st)             # 적은 뒤 꺼졌다(끄기가 잠금을 못 기다리고 성공) — 보낸 적 없는 박음을 빼고 멈춘다
+            return ("off",)
+        return ("go", st2, p)
+    got = _under_signals_lock(cfg, pin)
+    if got is None or got[0] not in ("go", "unpinned"):
+        results["signal"] = "busy" if got is None else got[0]   # nothing = 표식 0(그날 늦게 쌓인 줄도 그날 보낸다)
+        return st, sent, results
+    st, pend = got[1], got[2]
+    code, err = _help_post(pend["body"])
+    results.update(signal=code, **({"signal_error": err} if err else {}))
+    if got[0] == "unpinned":
+        results["signal_pin"] = "failed"
+    st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, got[0] == "go")   # 박음 없는 판 = fresh 아님 → 그대로 갈래는 장부 쓰기 0(1.1.21 retry)
+    if not kept and help_outcome(code, err) == "sent":
+        sent = [it["signature"] for it in pend["body"]["payload"]["items"]]
+    return st, sent, results
+
+
+def _unsent(code, err):
+    """이 요청은 서버에 저장될 수 없었다 — 바이트 0(연결 단계 실패) · 404(길 없음 · index.ts app.all/notFound) · 429 rate_limited(본문을 읽기 전 ·
+    fleet.ts submitFleet 맨 앞). 앞선 요청이 있었는지는 말해 주지 않는다(묵은 박음엔 정보 없음)."""
+    return err == HELP_UNSENT or code == 404 or (code == 429 and err == "rate_limited")
+
+
+def _apply_signal_outcome(cfg, st, pend, code, err, today, fresh):
+    """요청 결과 → 장부(한 번 쓰기) · (장부, 박음을 그대로 두었나).
+    ★r6(ChatGPT 웹 r1 · master#15df547b): ① daily_cap·invalid_day 가 **오늘 아닌** 박음에서 오면 박음만 푼다(signal_day·커서 그대로 → 같은 판에서
+    오늘 범위 · 1.1.21 은 그 판에 오늘 날짜로 보냈다) · 오늘 박음이면 1.1.21 cap 그대로(그날 쉼) ② 이번에 만든 박음(fresh)이 「저장될 수 없었던」
+    실패면 박음을 남기지 않는다(다음 판에 그사이 줄까지 다시 모음 = 1.1.21 신선도 · 늦게 붙은 줄이 정리로 사라지기 전에 감)."""
+    out = help_outcome(code, err)
+    if out in ("sent", "refused"):
+        st = _consume(st, pend)
+    elif out == "cap":
+        st = _without_pending(st)
+        if pend["day"] == today:
+            st["signal_day"] = today           # 풀기: 커서 그대로 = 그 줄은 다음 날 범위(1.1.21 cap 과 같음)
+    elif fresh and _unsent(code, err):
+        st = _without_pending(st)              # 표식 0 · 커서 그대로 — 다음 판이 새로 모은다
+    else:
+        return st, True
+    _write_help_state(cfg, st)
+    return st, False
+
+
 def _help_report_locked(cfg, now=None):
     """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
     (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
     off(끔) · notice-pending(안내 전) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
-    ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0)."""
+    ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0).
+    ★1.1.22(cysr-help-retry-pin-1202): 신호 = _signal_step(보낸 문서 박기) · 장부 읽기 실패 = 신호 단계 건너뜀 + 이 판 장부 쓰기 0."""
     try:
-        if not auto_enabled(cfg):
+        gate = _help_gate(cfg)
+        if gate == "unreadable":
+            return "config-unreadable"         # 읽기 실패 ≠ 꺼짐 — 그 판 건너뜀(박음·장부 그대로 · 보내기 0)
+        if gate == "off":
+            _drop_pending_when_off(cfg)
             return "off"
-        if due_token(cfg) is not None:
+        if gate == "purge":
+            _drop_pending_when_off(cfg)
             return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
         if not notice_seen(cfg):
             return "notice-pending"            # 안내문이 아직 이 기기 화면에 안 떴다(앱 첫 안내 창 · cysr-1110-counsel-off) — 로그 0
         iid = read_install_id()
         if iid is None:
             return "no-id"                     # 로그 0 — 30분마다 같은 줄이 쌓일 뿐이다
+        injected = now is not None
         now = now or datetime.datetime.now(datetime.timezone.utc)
         today = counsel_day(now)
-        st = _read_help_state(cfg)
+        st, st_ok = _read_help_state_checked(cfg)
+        st_ok = _unreadable_bound(cfg, st_ok, now)
+        if st is None:
+            st = {}                            # 못 읽음(그 판 건너뜀) 또는 상한 넘김(1.1.21 꼴 = {} 로 진행)
         first = not (st.get("daily_day") or st.get("signal_day"))
-        if st.get("daily_day") == today and st.get("signal_day") == today:
+        if (st_ok and st.get("daily_day") == today and st.get("signal_day") == today
+                and st.get(HELP_PENDING) is None):
             return "done"
         facts = _facts_of_day(cfg, today)
         base = {"install_id": iid, "day": today, "installer_version": _host_version(facts), "os": _help_os()}
         sent_sigs, results = [], {}
-        if st.get("signal_day") != today:
-            cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
-            rows = _signal_rows(cfg, cursor, ms_iso(now.timestamp())) or []   # 읽기 실패(None) = 이 판은 신호 없음(표식 0 · 다음 판)
-            items = signal_items(rows)
-            body = dict(base, kind="signal", payload={"items": items})
-            while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
-                items.pop()                    # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
-            if not items:
-                results["signal"] = "nothing"  # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
-            elif not _still_on(cfg):
-                results["signal"] = "off"      # 보내기 직전에 꺼졌다(또는 지우기 표식) — 보내지 않는다 · 표식 0
-            else:
-                code, err = _help_post(body)
-                results.update(signal=code, **({"signal_error": err} if err else {}))
-                out = help_outcome(code, err)
-                if out != "retry":
-                    st = dict(st, signal_day=today)
-                    if out != "cap":
-                        st["signal_cursor_ts"] = max(r["ts"] for r in rows)
-                    if out == "sent":
-                        sent_sigs = [it["signature"] for it in items]
-                    _write_help_state(cfg, st)
+        if st_ok:
+            st, sent_sigs, results = _signal_step(cfg, st, base, today, now, injected)
+        else:
+            results["signal"] = "state-unreadable"   # 박음을 모르는 채 보내지 않는다 — 일일은 보내되 장부는 쓰지 않는다
         if st.get("daily_day") != today:
             if facts is None:
                 results["daily"] = "no-facts"
@@ -955,7 +1258,7 @@ def _help_report_locked(cfg, now=None):
             else:
                 code, err = _help_post(dict(base, kind="daily", payload=daily_body(facts, sent_sigs)))
                 results.update(daily=code, **({"daily_error": err} if err else {}))
-                if help_outcome(code, err) != "retry":
+                if help_outcome(code, err) != "retry" and st_ok:
                     st = dict(st, daily_day=today)
                     _write_help_state(cfg, st)
         sent = [k for k, v in results.items() if v in (200, 201)]

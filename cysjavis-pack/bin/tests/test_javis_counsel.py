@@ -489,9 +489,16 @@ sys.path.insert(0, sys.argv[1])
 import javis_counsel as jc
 cfg, stop = sys.argv[2], sys.argv[3]
 rounds = pruned = 0
+path = os.path.join(cfg, "counsel", "signals.jsonl")
 while True:
     done = os.path.exists(stop)
-    n = jc.prune_signals(cfg, wait_s=60)           # 잠금 안에서 읽고 통째로 다시 쓴다(지금 줄은 전부 남는다 — 다시 쓰기 경합만 잰다)
+    # ★codex 1R ⑤ — 매 판 형식 밖 줄 1개를 잠금 안에서 덧붙여, 정리가 **반드시 통째로 다시 쓰게** 한다(같은 바이트면 안 쓰므로
+    #   덧붙이지 않으면 _replace_text 를 한 번도 안 지나 「다시 쓰기 사이에 쓴 줄 유실」을 못 잰다).
+    def junk():
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write("{junk\n")
+    assert jc._under_signals_lock(cfg, junk, 60) is None or True
+    n = jc.prune_signals(cfg, wait_s=60)           # 잠금 안에서 읽고 통째로 다시 쓴다(쓴 줄은 전부 남고 junk 1줄만 빠져야 한다)
     pruned += n or 0
     rounds += 1
     if done:
@@ -559,7 +566,8 @@ class CrossLockRace(Base):
         self.assertTrue(raw.endswith(b"\n"))
         got = sorted(json.loads(x)["op"] for x in raw.decode("utf-8").split("\n") if x)
         self.assertEqual(got, sorted(ops), "줄 유실 또는 중복(정리가 그사이 쓴 줄을 덮었다)")
-        self.assertEqual(pruned, 0, "지금 줄을 정리가 버렸다")
+        self.assertEqual(pruned, rounds, "판마다 junk 1줄만 버려야 한다(정리가 다시 쓰지 않았거나 쓴 줄을 버렸다)")
+        self.assertNotIn(b"{junk", raw)
         self.assertGreater(rounds, 1)
         self.assertEqual([n for n in os.listdir(c) if ".tmp-" in n], [])
 
@@ -1779,6 +1787,52 @@ class Housekeeping1122(Base):
         self.assertEqual({k: v for k, v in self.cfg_doc().items() if k != "counsel"}, doc)
         self.assertTrue(jc.set_auto(self.cfg, True)["auto"])
         self.assertEqual(self.cfg_doc(), dict(doc, counsel={"auto": True}))
+
+    def test_stale_token_never_purges_lines_written_after_on(self):
+        """codex 1R ① — 판이 표식 A 를 읽은 뒤 켜기가 A 를 끝내고 새 줄이 붙었다 → 그 판의 늦은 지우기(A)는 아무것도 안 한다."""
+        self.config(json.dumps({"counsel": {"auto": False, "purge_due": "aa" * 8}}))
+        tok = jc.due_token(self.cfg)
+        self.assertTrue(jc.set_auto(self.cfg, True)["auto"])
+        self.assertEqual(jc.write_signals("worker", [("hook.h", "hook.rc1")], cfg=self.cfg), 1)
+        self.assertFalse(jc._finish_due(self.cfg, tok))
+        self.assertEqual(len(self.sig_lines()), 1, "옛 표식으로 켠 뒤 새 줄을 지웠다")
+        self.assertFalse(jc.purge_signals_if_off(self.cfg), "켜진 뒤인데 꺼짐 지우기가 줄을 지웠다")
+        self.assertEqual(len(self.sig_lines()), 1)
+
+    def test_on_never_overrides_a_newer_off(self):
+        """codex 1R ③ — 켜기가 본 표식(A)과 지금 표식(B · 새 끄기)이 다르면 켜지 않고 줄도 안 지운다."""
+        self.config(json.dumps({"counsel": {"auto": False, "purge_due": "bb" * 8}}))
+        self.put_lines(self.line(time.time() - 60))
+        self.assertFalse(jc._settle_due_locked(self.cfg, "aa" * 8, on=True))
+        self.assertEqual(self.cfg_doc(), {"counsel": {"auto": False, "purge_due": "bb" * 8}})
+        self.assertEqual(len(self.sig_lines()), 1)
+
+    def test_pending_purge_blocks_help_until_done(self):
+        """codex 1R ② — 켬 + 미룬 지우기 표식(지우기를 못 끝낸 판) = help 는 보내지 않는다(지울 줄을 내보내지 않는다)."""
+        self.config(json.dumps({"counsel": {"auto": True, "purge_due": "cc" * 8}}))
+        self.assertEqual(jc.help_report(self.cfg), "purge-pending")
+        self.assertFalse(jc._still_on(self.cfg))
+        self.assertTrue(jc._finish_due(self.cfg, "cc" * 8))
+        self.assertTrue(jc._still_on(self.cfg))
+        self.assertNotEqual(jc.help_report(self.cfg), "purge-pending")
+        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
+        open(os.path.join(self.cfg, "counsel", "purge.due"), "w").close()   # 옛 표식 파일도 같은 관문
+        self.assertEqual(jc.help_report(self.cfg), "purge-pending")
+
+    def test_housekeeping_error_is_logged_and_help_still_runs(self):
+        """codex 1R ⑥ — 정리가 예외를 내도 tick 은 tick.log 에 남기고 help 까지 간다."""
+        real = jc.prune_signals
+
+        def boom(*a, **k):
+            raise PermissionError("locked")
+        jc.prune_signals = boom
+        try:
+            self.assertEqual(self.tick_isolated(), "ran")
+        finally:
+            jc.prune_signals = real
+        ev = [(e["event"], e.get("result"), e.get("why")) for e in map(json.loads, rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines())]
+        self.assertIn(("tick", "housekeeping-error", "PermissionError"), ev)
+        self.assertEqual(ev[-1][:2], ("tick", "ran"))
 
     def test_unreadable_config_never_overwritten_and_not_on(self):
         self.config("{broken")

@@ -864,6 +864,11 @@ def _host_version(facts):
     return host if type(host) is str and VERSION_RE.match(host) and host[:1].isalnum() else None
 
 
+def _still_on(cfg):
+    """보내기 직전 재확인(collector._still_on 과 같은 뜻) — 켬 ∧ 미룬 지우기 표식 없음."""
+    return auto_enabled(cfg) and due_token(cfg) is None
+
+
 def help_report(cfg, now=None):
     """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
     (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
@@ -872,6 +877,8 @@ def help_report(cfg, now=None):
     try:
         if not auto_enabled(cfg):
             return "off"
+        if due_token(cfg) is not None:
+            return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
         if not notice_seen(cfg):
             return "notice-pending"            # 안내문이 아직 이 기기 화면에 안 떴다(앱 첫 안내 창 · cysr-1110-counsel-off) — 로그 0
         iid = read_install_id()
@@ -895,6 +902,8 @@ def help_report(cfg, now=None):
                 items.pop()                    # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
             if not items:
                 results["signal"] = "nothing"  # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
+            elif not _still_on(cfg):
+                results["signal"] = "off"      # 보내기 직전에 꺼졌다(또는 지우기 표식) — 보내지 않는다 · 표식 0
             else:
                 code, err = _help_post(body)
                 results.update(signal=code, **({"signal_error": err} if err else {}))
@@ -909,6 +918,8 @@ def help_report(cfg, now=None):
         if st.get("daily_day") != today:
             if facts is None:
                 results["daily"] = "no-facts"
+            elif not _still_on(cfg):
+                results["daily"] = "off"
             else:
                 code, err = _help_post(dict(base, kind="daily", payload=daily_body(facts, sent_sigs)))
                 results.update(daily=code, **({"daily_error": err} if err else {}))
@@ -1066,23 +1077,40 @@ def prune_signals(cfg, now=None, wait_s=LOCK_WAIT_S):
         fh.close()
 
 
-def purge_signals(cfg, wait_s=LOCK_WAIT_S):
-    """꺼진 동안 모은 줄을 버린다(collector._purge 의 신호 줄 몫 — 몰아 보내기 0). 잠금 안 · 지웠으면(또는 지울 것 없음) True ·
-    잠금을 못 잡으면 False(표식을 남겨 다음 판이 한다)."""
+def _truncate_signals(cfg):
+    """모은 줄 비우기 — ★부르는 쪽이 signals.lock 을 쥔 채."""
     path = _counsel(cfg, SIGNALS_FILE)
-    if not os.path.exists(path):
-        return True
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, "w", encoding="utf-8", newline="\n"):
+            pass
+
+
+def _under_signals_lock(cfg, fn, wait_s=LOCK_WAIT_S):
+    """signals.lock(0번 바이트)을 쥔 채 fn() — 못 잡으면 None. 쓰는 쪽(write_signals)·정리·지우기·켜기/끄기가 이 한 잠금으로 줄 선다
+    (옛 클라이언트는 run.lock 으로 지우기·켜기를 줄 세웠다 — 팩에는 오래 도는 판이 없어 신호 잠금 하나로 같은 순서를 지킨다 · codex 1R ①③)."""
+    _mkcounsel(cfg)
     fh = _acquire(_counsel(cfg, SIGNALS_LOCK), wait_s)
     if fh is None:
-        return False
+        return None
     try:
-        if os.path.exists(path) and os.path.getsize(path):
-            with open(path, "w", encoding="utf-8", newline="\n"):
-                pass
-        return True
+        return fn()
     finally:
         _unlock(fh)
         fh.close()
+
+
+def purge_signals_if_off(cfg, wait_s=LOCK_WAIT_S):
+    """꺼진 동안 모은 줄을 버린다(collector.run 의 꺼짐 갈래 — 몰아 보내기 0). ★잠금 안에서 꺼짐을 **다시** 본다 — 판이 꺼짐을 본 뒤
+    그새 켜기가 끝나고 새 줄이 붙었으면 지우지 않는다(codex 1R ① 같은 꼴). 지웠으면 True · 켜져 있었으면 False · 잠금 실패 None."""
+    if not os.path.exists(_counsel(cfg, SIGNALS_FILE)):
+        return True
+
+    def go():
+        if auto_enabled(cfg):
+            return False
+        _truncate_signals(cfg)
+        return True
+    return _under_signals_lock(cfg, go, wait_s)
 
 
 def _read_config(cfg):
@@ -1141,20 +1169,25 @@ def _write_auto(cfg, on, due=None, expect_due=None):
     return path
 
 
-def _finish_due(cfg, tok):
-    """미룬 지우기를 끝낸다 — 줄을 지운 **뒤에만** 표식을 뺀다(collector 와 같은 순서). 끝냈으면 True."""
-    if not purge_signals(cfg):
+def _settle_due_locked(cfg, tok, on=None):
+    """★signals.lock 을 쥔 채 — 표식이 **아직 tok 일 때만** 줄을 비우고 표식을 뺀다(on True = 같은 쓰기에서 켬 · collector
+    `_write_auto(on=True, expect_due=tok)` 와 같은 한 번 쓰기). 표식이 그새 바뀌었으면(다른 켜기가 끝냄·새 끄기) 아무것도 안 하고 False —
+    옛 표식으로 새 줄을 지우지 않는다(codex 1R ①) · 새 끄기 위로 켜지 않는다(codex 1R ③)."""
+    if due_token(cfg) != tok:
         return False
-    if tok == LEGACY_DUE:                      # collector._clear_due — 옛 표식은 파일만 없앤다(설정은 안 쓴다)
+    _truncate_signals(cfg)
+    if tok == LEGACY_DUE and on is None:       # collector._clear_due — 옛 표식은 파일만 없앤다(설정은 안 쓴다)
         try:
             os.remove(_counsel(cfg, LEGACY_PURGE_FILE))
         except OSError:
             pass
         return True
-    try:
-        return _write_auto(cfg, None, expect_due=tok) is not None
-    except OSError:
-        return False
+    return _write_auto(cfg, on, expect_due=tok) is not None
+
+
+def _finish_due(cfg, tok, wait_s=LOCK_WAIT_S):
+    """미룬 지우기를 끝낸다 — 줄을 지운 **뒤에만** 표식을 뺀다(collector 와 같은 순서). 끝냈으면 True."""
+    return bool(_under_signals_lock(cfg, lambda: _settle_due_locked(cfg, tok), wait_s))
 
 
 def set_auto(cfg, on):
@@ -1165,15 +1198,28 @@ def set_auto(cfg, on):
     err = None
     try:
         if on:
-            tok = due_token(cfg)
-            if tok is not None and not _finish_due(cfg, tok):
-                err = "purge-pending"          # 지우기를 못 끝냈다 — 켜지 않는다(옛 줄 몰아 보내기 0)
-            elif _write_auto(cfg, True) is None:
-                err = "config"                 # 못 읽는 설정 — 고치지 않았다
+            def turn_on():
+                if not _read_config(cfg)[1]:
+                    _truncate_signals(cfg)         # collector: 못 읽는 설정 = 표식 있음 → 지우기는 하고 켜지 않는다(설정은 안 고친다)
+                    return "config"
+                tok = due_token(cfg)
+                if tok is None:
+                    return _write_auto(cfg, True) is not None or "config"   # 못 읽는 설정 — 고치지 않았다
+                return _settle_due_locked(cfg, tok, on=True) or "purge-pending"
+            r = _under_signals_lock(cfg, turn_on)
+            if r is None:
+                err = "purge-pending"          # 잠금을 못 잡았다 — 켜지 않는다(옛 줄 몰아 보내기 0)
+            elif r is not True:
+                err = r
         else:
             tok = secrets.token_hex(8)
-            if _write_auto(cfg, False, due=tok) is not None:
-                _finish_due(cfg, tok)          # 못 끝내면 꺼진 채 표식이 남고 다음 tick 이 지운다
+
+            def turn_off():
+                if _write_auto(cfg, False, due=tok) is None:
+                    return False
+                return _settle_due_locked(cfg, tok)
+            if _under_signals_lock(cfg, turn_off) is None:
+                _write_auto(cfg, False, due=tok)   # 잠금을 못 잡아도 끄기는 언제나 끈다 — 표식이 남아 다음 tick 이 지운다
     except OSError:
         err = err or "io"
     res = auto_status(cfg)
@@ -1211,17 +1257,17 @@ def tick(cfg=None):
       그 판 nonce 0. 순서 = ① 미룬 지우기(purge_due) ② 꺼짐이면 모은 줄 지우기 · 켬이면 정리(①②③ = 1.1.21 까지 아고라 클라이언트가
       판 맨 앞에서 하던 것 · 같은 규칙) ③ 일일 사실이 필요하면 측정 ④ help(모든 기기의 하루 1통). 결과 = tick.log 한 줄."""
     cfg = cfg or config_dir()
-    tok = due_token(cfg)
-    if tok is not None:
-        _finish_due(cfg, tok)                        # 지운 뒤에만 표식을 뺀다 · 잠금을 못 잡으면 다음 판
     pruned = None
-    if not auto_enabled(cfg):
-        purge_signals(cfg)                           # collector.run — 꺼짐이면 모은 줄을 지운다(다시 켤 때 몰아 보내기 0)
-    else:
-        try:
+    try:
+        tok = due_token(cfg)
+        if tok is not None:
+            _finish_due(cfg, tok)                    # 지운 뒤에만 표식을 뺀다 · 잠금을 못 잡으면 다음 판(그동안 help 는 보내지 않는다)
+        if not auto_enabled(cfg):
+            purge_signals_if_off(cfg)                # collector.run — 꺼짐이면 모은 줄을 지운다(다시 켤 때 몰아 보내기 0)
+        else:
             pruned = prune_signals(cfg)
-        except Exception as e:
-            log_event(cfg, "tick", result="prune-error", why=type(e).__name__)
+    except Exception as e:                           # codex 1R ⑥ — 정리 실패도 tick.log 에 남기고 help 는 그대로 간다
+        log_event(cfg, "tick", result="housekeeping-error", why=type(e).__name__)
     if _daily_due(cfg):
         try:
             ok = write_facts(cfg) is not None and os.path.isfile(_counsel(cfg, FACTS_FILE))

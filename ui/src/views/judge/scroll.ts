@@ -38,7 +38,12 @@ export function placeAfterPaint(stuck: boolean, prevTop: number, after: ScrollGe
   return bottom;
 }
 
-/** 단추 글(새 문구 · master 확인 대상). n ≤ 0 = 단추 숨김(null). */
-export function jumpLabel(n: number): string | null {
-  return n > 0 ? `↓ 새 답 ${n} · 맨 아래로` : null;
+/** (TICKET=cysr-1122-ui-board-1202 E#10) 바닥에서 한 화면 넘게 올라가 있나 — 새 답이 없어도 「맨 아래로」를 보일 문턱. */
+export function farFromBottom(g: ScrollGeom): boolean {
+  return g.scrollHeight - (g.scrollTop + g.clientHeight) > g.clientHeight;
+}
+
+/** 단추 글(새 문구 · master 확인 대상). 새 답 n > 0 = 「새 답 N」 · 없으면 far(바닥에서 멂)일 때만 「맨 아래로」(E#10) · 그 밖 = 숨김(null). */
+export function jumpLabel(n: number, far = false): string | null {
+  return n > 0 ? `↓ 새 답 ${n} · 맨 아래로` : far ? "↓ 맨 아래로" : null;
 }

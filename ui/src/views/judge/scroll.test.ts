@@ -1,6 +1,7 @@
 // (TICKET=cysr-1119-s5 · V6) 스크롤 판정 시험 3 — 위 200px · 1.5배 답 · 48px 안(DESIGN §6 V6 합격 칸).
 import { describe, expect, it } from "bun:test";
-import { jumpLabel, newKeys, placeAfterPaint, STICK_PX, stickToBottom } from "./scroll";
+import { readFileSync } from "node:fs";
+import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, STICK_PX, stickToBottom } from "./scroll";
 
 describe("V6 — 새 답 단추 · 바닥 붙음", () => {
   it("문턱 = 48px(1.1.18 4px 아님)", () => {
@@ -39,5 +40,26 @@ describe("V6 — 새 답 단추 · 바닥 붙음", () => {
     expect(placeAfterPaint(true, 0, { scrollTop: 0, clientHeight: 400, scrollHeight: 900 }, null)).toBe(500);
     expect(placeAfterPaint(false, 9999, { scrollTop: 0, clientHeight: 400, scrollHeight: 900 }, null)).toBe(500);
     expect(placeAfterPaint(true, 0, { scrollTop: 0, clientHeight: 400, scrollHeight: 300 }, null)).toBe(0);
+  });
+});
+
+// (TICKET=cysr-1122-ui-board-1202 E#10 · UXBENCH-1201 #10 = wmux v4.18.0 #3507) 긴 답을 거슬러 읽은 뒤 돌아오기 — 새 답이 없어도
+//   바닥에서 한 화면 넘게 올라가 있으면 「↓ 맨 아래로」(문구 = master 확인 대상). 새 답이 있으면 종전 문구가 이긴다.
+describe("1122 E#10 새 답 없어도 멀면 맨 아래로", () => {
+  it("한 화면 넘게 위 = 멂 · 한 화면 안 = 가까움", () => {
+    expect(farFromBottom({ scrollTop: 0, clientHeight: 500, scrollHeight: 2000 })).toBe(true);
+    expect(farFromBottom({ scrollTop: 1000, clientHeight: 500, scrollHeight: 2000 })).toBe(false); // 바닥까지 500 = 한 화면
+    expect(farFromBottom({ scrollTop: 999, clientHeight: 500, scrollHeight: 2000 })).toBe(true);
+    expect(farFromBottom({ scrollTop: 0, clientHeight: 500, scrollHeight: 400 })).toBe(false); // 넘칠 것 없음
+  });
+  it("문구 — 새 답 우선 · 없으면 멀 때만", () => {
+    expect(jumpLabel(2, true)).toBe("↓ 새 답 2 · 맨 아래로");
+    expect(jumpLabel(0, true)).toBe("↓ 맨 아래로");
+    expect(jumpLabel(0, false)).toBeNull();
+    expect(jumpLabel(0)).toBeNull(); // 종전 호출 꼴 = 종전 동작
+  });
+  it("배선 — 처리기가 스크롤마다 멂을 다시 본다", () => {
+    const src = readFileSync(new URL("../chat/index.ts", import.meta.url), "utf8") as string;
+    expect(src.includes("jumpLabel(unread, farFromBottom(log))")).toBe(true);
   });
 });

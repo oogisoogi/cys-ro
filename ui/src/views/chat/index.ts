@@ -8,7 +8,7 @@ import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, las
 import { absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
-import { jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
+import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
 import { createBand } from "./band";
 import { applyExample, createEmpty } from "./empty";
 import { createResults } from "./results"; // (s79 조각 7) 결과 받기 칸·카드
@@ -180,9 +180,9 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     let unread = 0;
     let forceBottom = false;
     const paintJump = () => {
-      const t = jumpLabel(unread);
-      jump.hidden = t === null;
-      jump.textContent = t ?? "";
+      const t = jumpLabel(unread, farFromBottom(log)); // (1122 E#10) 새 답 없어도 한 화면 넘게 위면 「맨 아래로」
+      if (jump.hidden !== (t === null)) jump.hidden = t === null;
+      if (jump.textContent !== (t ?? "")) jump.textContent = t ?? "";
     };
     const toBottom = () => {
       log.scrollTop = log.scrollHeight;
@@ -191,10 +191,8 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     };
     jump.addEventListener("click", toBottom);
     const onScroll = () => {
-      if (unread > 0 && stickToBottom(log)) {
-        unread = 0;
-        paintJump();
-      }
+      if (unread > 0 && stickToBottom(log)) unread = 0;
+      paintJump(); // (1122 E#10) 스크롤마다 멂을 다시 본다(값이 같으면 DOM 그대로)
     };
     log.addEventListener("scroll", onScroll);
 

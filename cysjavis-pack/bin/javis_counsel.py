@@ -257,10 +257,15 @@ def write_signals(source, pairs, *, now=None, cfg=None, wait_s=LOCK_WAIT_S):
             #   여기서 멈춘다(안 그러면 지운 뒤에 새 줄이 생겨 다시 켤 때 몰아 보낸다).
             if not auto_enabled(cfg):
                 return 0
+            if now is None:
+                # ★1.1.22(codex 2R ①): 시각은 **잠금을 잡은 뒤** 찍는다 — help 가 같은 잠금 안에서 범위 끝(그때 시각 − 1ms)을 박으므로,
+                #   박은 뒤 붙는 줄의 ts 는 언제나 범위 끝보다 크다(범위가 박힌 뒤 자라지 않는다 · 시간 여유값이 아니라 잠금으로 닫음).
+                stamp = time.time()
+                rows = [r for r in (make_row(source, op, code, now=stamp, version=version) for op, code in pairs) if r]
             path = _counsel(cfg, SIGNALS_FILE)
             dropped = _take_drops(cfg)
-            extra = [make_row("pack", DROP_OP, "counsel.dropped_writes.%d" % min(dropped, DROP_N_MAX), now=now,
-                              version=version)] if dropped else []
+            extra = [make_row("pack", DROP_OP, "counsel.dropped_writes.%d" % min(dropped, DROP_N_MAX),
+                              now=now if now is not None else stamp, version=version)] if dropped else []
             wrote = 0
             with open(path, "a", encoding="utf-8", newline="\n") as out:
                 for i, row in enumerate(rows + [r for r in extra if r]):
@@ -883,28 +888,46 @@ def _signal_pending(st):
 
 
 def _signal_round(cfg, st, base, day, end, fixed):
-    """신호 1통 = 커서 뒤 ~ end 까지의 줄. ★1.1.22 재시도 범위 고정(codex 1R ④ · master#7ecea2ba):
-    첫 시도 **전에** 범위 끝(end)을 help-state 에 박고(signals.lock 줄 안 · 지우기·켜기·끄기와 같은 줄), 확인(sent·refused·cap)
-    전까지는 같은 범위만 다시 보낸다 — 응답을 잃은 뒤 그사이 생긴 줄을 실어 보내면 서버가 200(이미 받음)으로 답하고 커서가 그 줄
-    너머로 가 영영 안 갔다. 늦게 생긴 줄은 다음 날 범위 몫. → (st, 결과 칸, 보낸 서명, 재시도로 막힘)."""
+    """신호 1통 = 커서 뒤 ~ end 까지의 줄. ★1.1.22 재시도 범위 고정(codex 1R ④ · master#7ecea2ba A):
+    첫 시도 **전에** 범위 끝(end)을 help-state 에 박고, 확인(sent·refused·cap) 전까지는 같은 범위만 다시 보낸다 — 응답을 잃은 뒤
+    그사이 생긴 줄을 실어 보내면 서버가 200(이미 받음)으로 답하고 커서가 그 줄 너머로 가 영영 안 갔다. 늦게 생긴 줄은 다음 날 범위 몫.
+    ★codex 2R: ① 첫 시도의 줄 읽기·켬 확인·범위 박기 = signals.lock 한 줄 안 · 범위 끝 = 잠금 안에서 잰 시각 − 1ms(첫 시도의 end 인자는
+      epoch 초 · 그보다 늦지 않게). 쓰는 쪽(write_signals)은 ts 를 **잠금 안에서** 찍으므로 박은 뒤 붙는 줄의 ts > 범위 끝 → 범위가 자라지 않는다
+      (잠금으로 닫음 · 남는 가정 = 벽시계가 거꾸로 가지 않음)
+      ② 박아 둔 범위가 비면(정리·끄기가 줄을 지움) 그날을 **소진**으로 적는다 — 서버가 그날 줄을 이미 받았을 수 있어 같은 날짜로 다른 줄을
+      보내면 200(이미 받음)에 묻힌다 · 그 뒤 줄은 다음 날 범위 몫.
+    → (st, 결과 칸, 보낸 서명, 재시도로 막힘)."""
     cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
-    rows = _signal_rows(cfg, cursor, end)
+    if fixed:
+        rows = _signal_rows(cfg, cursor, end)      # 박은 범위 = 박을 때 이미 다 붙은 줄(위 ①) · 정리·끄기로 줄 수만 줄 수 있다
+    else:
+        def pin():
+            if not _still_on(cfg):
+                return None
+            e = ms_iso(min(end, time.time()) - 0.001)
+            rs = _signal_rows(cfg, cursor, e)
+            if rs and not _write_help_state(cfg, dict(st, **{HELP_PENDING: {"day": day, "upto": e}})):
+                return None
+            return rs, e
+        got = _under_signals_lock(cfg, pin)
+        if got is None:
+            return st, {"signal": "pin-failed" if _still_on(cfg) else "off"}, [], True   # 이 판은 보내지 않는다(다음 판)
+        rows, end = got
+        if rows:
+            st = dict(st, **{HELP_PENDING: {"day": day, "upto": end}})
     items = signal_items(rows)
     body = dict(base, kind="signal", payload={"items": items})
     while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
         items.pop()                            # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
     if not items:
-        if fixed:                              # 박아 둔 범위의 줄이 사라졌다(정리·끄기) — 범위를 뺀다
+        if fixed:                              # 박아 둔 범위의 줄이 사라졌다 — 그날 소진(위 ②) · 커서 = 범위 끝
             st = {k: v for k, v in st.items() if k != HELP_PENDING}
+            st.update(signal_day=day, signal_cursor_ts=max(end, cursor or end))
             _write_help_state(cfg, st)
+            return st, {"signal": "range-emptied"}, [], False
         return st, {"signal": "nothing"}, [], False    # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
     if not _still_on(cfg):
-        return st, {"signal": "off"}, [], True     # 보내기 직전에 꺼졌다(또는 지우기 표식) — 보내지 않는다 · 표식 0
-    if not fixed:
-        want = dict(st, **{HELP_PENDING: {"day": day, "upto": end}})
-        if not _under_signals_lock(cfg, lambda: _write_help_state(cfg, want)):
-            return st, {"signal": "pin-failed"}, [], True   # 범위를 못 박았다 — 이 판은 보내지 않는다(다음 판)
-        st = want
+        return st, {"signal": "off"}, [], True     # 보내기 직전 재확인(잠금 대기 뒤 포함 · codex 2R) — 보내지 않는다 · 범위는 남김
     code, err = _help_post(body)
     res = dict(signal=code, **({"signal_error": err} if err else {}))
     out = help_outcome(code, err)
@@ -951,7 +974,7 @@ def help_report(cfg, now=None):
             pend = None
         if not blocked and st.get("signal_day") != today:
             if pend is None:
-                st, r, sent_sigs, _b = _signal_round(cfg, st, base, today, ms_iso(now.timestamp()), False)
+                st, r, sent_sigs, _b = _signal_round(cfg, st, base, today, now.timestamp(), False)
             else:
                 st, r, sent_sigs, _b = _signal_round(cfg, st, base, today, pend["upto"], True)
             results.update(r)
@@ -1209,10 +1232,26 @@ def _write_auto(cfg, on, due=None, expect_due=None):
     return path
 
 
-def _settle_due_locked(cfg, tok, on=None):
-    """★signals.lock 을 쥔 채 — 표식이 **아직 tok 일 때만** 줄을 비우고 표식을 뺀다(on True = 같은 쓰기에서 켬 · collector
+CONFIG_LOCK = "config.lock"            # <설정>/counsel/ 아래 · 설정 문서(config.json) 읽기-확인-쓰기를 한 줄로(codex 2R ③ — 끄기의 잠금 밖 쓰기 제거)
+CONFIG_LOCK_WAIT_S = 60.0              # 쥐는 쪽은 설정 한 장 읽고 쓰는 동안만 쥔다(밀리초) — 넉넉히 기다린다
+
+
+def _under_config_lock(cfg, fn, wait_s=CONFIG_LOCK_WAIT_S):
+    _mkcounsel(cfg)
+    fh = _acquire(_counsel(cfg, CONFIG_LOCK), wait_s)
+    if fh is None:
+        return None
+    try:
+        return fn()
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+def _settle_body(cfg, tok, on=None):
+    """★signals.lock · config.lock 을 둘 다 쥔 채 — 표식이 **아직 tok 일 때만** 줄을 비우고 표식을 뺀다(on True = 같은 쓰기에서 켬 · collector
     `_write_auto(on=True, expect_due=tok)` 와 같은 한 번 쓰기). 표식이 그새 바뀌었으면(다른 켜기가 끝냄·새 끄기) 아무것도 안 하고 False —
-    옛 표식으로 새 줄을 지우지 않는다(codex 1R ①) · 새 끄기 위로 켜지 않는다(codex 1R ③)."""
+    옛 표식으로 새 줄을 지우지 않는다(codex 1R ①) · 새 끄기 위로 켜지 않는다(codex 1R ③ · 2R ③)."""
     if due_token(cfg) != tok:
         return False
     _truncate_signals(cfg)
@@ -1223,6 +1262,11 @@ def _settle_due_locked(cfg, tok, on=None):
             pass
         return True
     return _write_auto(cfg, on, expect_due=tok) is not None
+
+
+def _settle_due_locked(cfg, tok, on=None):
+    """signals.lock 을 쥔 쪽이 부른다 — config.lock 을 더 쥐고 _settle_body. 잠금 순서 = 언제나 signals → config(거꾸로 쥐는 곳 0)."""
+    return bool(_under_config_lock(cfg, lambda: _settle_body(cfg, tok, on)))
 
 
 def _finish_due(cfg, tok, wait_s=LOCK_WAIT_S):
@@ -1238,14 +1282,18 @@ def set_auto(cfg, on):
     err = None
     try:
         if on:
-            def turn_on():
+            def body():                        # signals.lock + config.lock 안 — 확인과 쓰기 사이에 끄기가 끼지 못한다
                 if not _read_config(cfg)[1]:
                     _truncate_signals(cfg)         # collector: 못 읽는 설정 = 표식 있음 → 지우기는 하고 켜지 않는다(설정은 안 고친다)
                     return "config"
                 tok = due_token(cfg)
                 if tok is None:
-                    return _write_auto(cfg, True) is not None or "config"   # 못 읽는 설정 — 고치지 않았다
-                return _settle_due_locked(cfg, tok, on=True) or "purge-pending"
+                    return _write_auto(cfg, True) is not None or "config"
+                return _settle_body(cfg, tok, on=True) or "purge-pending"
+
+            def turn_on():
+                r = _under_config_lock(cfg, body)
+                return "purge-pending" if r is None else r
             r = _under_signals_lock(cfg, turn_on)
             if r is None:
                 err = "purge-pending"          # 잠금을 못 잡았다 — 켜지 않는다(옛 줄 몰아 보내기 0)
@@ -1254,12 +1302,11 @@ def set_auto(cfg, on):
         else:
             tok = secrets.token_hex(8)
 
-            def turn_off():
-                if _write_auto(cfg, False, due=tok) is None:
-                    return False
-                return _settle_due_locked(cfg, tok)
-            if _under_signals_lock(cfg, turn_off) is None:
-                _write_auto(cfg, False, due=tok)   # 잠금을 못 잡아도 끄기는 언제나 끈다 — 표식이 남아 다음 tick 이 지운다
+            # ① 끔 + 표식을 config.lock 안 한 번 쓰기(끄기는 언제나 끈다 — 신호 잠금을 기다리지 않는다) ② 줄 지우기·표식 빼기는
+            #   signals.lock → config.lock 순서로(못 잡으면 표식이 남아 다음 tick 이 지우고 · 그동안 help 는 안 보낸다).
+            if _under_config_lock(cfg, lambda: _write_auto(cfg, False, due=tok)) is None:
+                _write_auto(cfg, False, due=tok)   # 설정 잠금 60초 실패(사실상 없음) — 마지막 수단으로 그대로 끈다
+            _finish_due(cfg, tok)
     except OSError:
         err = err or "io"
     res = auto_status(cfg)

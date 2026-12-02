@@ -1062,7 +1062,7 @@ class HelpReport(HelpFixture):
                 self.assertEqual(self.kinds(), ["signal", "daily"])
                 self.assertNotIn("GET", [b for _p, b in self.got], "넘겨주기를 따라갔다")
                 # (1.1.22 재시도 범위 고정) 실패 뒤 남는 것 = 박아 둔 범위 하나뿐(그날 표식·커서 0)
-                self.assertEqual(self.help_state(), {"signal_pending": {"day": "2026-10-22", "upto": jc.ms_iso(self.now.timestamp())}},
+                self.assertEqual(self.help_state(), {"signal_pending": {"day": "2026-10-22", "upto": jc.ms_iso(self.now.timestamp() - 0.001)}},
                                  "실패에 표식")
         with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:9"):          # 닫힌 포트 = 네트워크 실패
             self.assertEqual(self.run_help(), "ran")
@@ -1840,6 +1840,29 @@ class Housekeeping1122(Base):
         self.assertIn(("tick", "housekeeping-error", "PermissionError"), ev)
         self.assertEqual(ev[-1][:2], ("tick", "ran"))
 
+    def test_off_during_a_paused_on_wins(self):
+        """2R ③ — 켜기가 설정을 읽고 쓰기 직전에 멈춘 사이 끄기가 와도, 설정 잠금이 둘을 줄 세워 마지막은 끔(새 끄기가 이긴다)."""
+        self.config(json.dumps({"counsel": {"auto": False}}))
+        real = jc._read_config
+        paused = threading.Event()
+
+        def slow_read(cfg):
+            out = real(cfg)
+            if threading.current_thread().name == "on" and not paused.is_set():
+                paused.set()
+                time.sleep(1.0)                    # 켜기가 읽은 뒤 멈춤
+            return out
+        jc._read_config = slow_read
+        try:
+            th = threading.Thread(target=jc.set_auto, args=(self.cfg, True), name="on")
+            th.start()
+            self.assertTrue(paused.wait(5))
+            jc.set_auto(self.cfg, False)
+            th.join(10)
+        finally:
+            jc._read_config = real
+        self.assertFalse(jc.auto_enabled(self.cfg), "멈췄던 켜기가 새 끄기를 덮었다")
+
     def test_unreadable_config_never_overwritten_and_not_on(self):
         self.config("{broken")
         self.assertFalse(jc.set_auto(self.cfg, False)["auto"])
@@ -2077,7 +2100,7 @@ class RetryRange1122(HelpFixture):
         self.put_signals(self.row("2026-10-22T20:30:00.000Z", op="op.a"))
         self.codes[:] = [500]
         self.run_help(t1)
-        self.assertEqual(self.help_state()["signal_pending"], {"day": "2026-10-22", "upto": jc.ms_iso(t1.timestamp())})
+        self.assertEqual(self.help_state()["signal_pending"], {"day": "2026-10-22", "upto": jc.ms_iso(t1.timestamp() - 0.001)})
         self.put_signals(self.row("2026-10-22T21:00:00.000Z", op="op.b"))
         self.got.clear()
         self.codes[:] = [200, 201]
@@ -2103,6 +2126,67 @@ class RetryRange1122(HelpFixture):
         self.run_help(t2)
         self.assertEqual([b["day"] for _p, b in self.got if b["kind"] == "signal"], ["2026-10-22"])
         self.assertEqual(self.help_state()["signal_pending"]["day"], "2026-10-22")
+
+    # ── codex 2R ──
+    def test_g_writer_waiting_on_lock_lands_after_the_pinned_end(self):
+        """2R ① — 쓰는 쪽이 잠금을 기다리는 사이 help 가 범위를 박아도, 그 줄의 ts 는 잠금 안에서 찍혀 범위 끝보다 크다 → 재시도 본문 불변."""
+        self.put_id()
+        self.put_signals(self.row(jc.ms_iso(time.time() - 120), op="op.a"))
+        self.codes[:] = [500]
+
+        def help_pins_first():
+            jc._BEFORE_SIGNALS_LOCK = None
+            self.run_help(_now())
+        import datetime as _dt
+        _now = lambda: _dt.datetime.now(_dt.timezone.utc)
+        jc._BEFORE_SIGNALS_LOCK = help_pins_first     # 쓰는 쪽이 잠금을 잡기 직전에 help 가 먼저 박는다
+        try:
+            self.assertEqual(jc.write_signals("worker", [("op.late", "e1")], cfg=self.cfg), 1)
+        finally:
+            jc._BEFORE_SIGNALS_LOCK = None
+        upto = self.help_state()["signal_pending"]["upto"]
+        late = [json.loads(x) for x in self.sig_lines() if "op.late" in x][0]
+        self.assertGreater(late["ts"], upto, "박은 뒤 붙은 줄의 ts 가 범위 안 — 재시도 본문이 자란다")
+        self.codes[:] = [200]
+        self.run_help(_now())
+        self.assertEqual(self.got[1][1], self.got[0][1])
+
+    def test_h_emptied_pinned_range_consumes_the_day(self):
+        """2R ② — 박은 범위의 줄이 끄기·정리로 사라지면 그날 소진(서버가 이미 받았을 수 있다) · 그날 새 줄은 다음 날 범위로."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        open(self.sig_path(), "w").close()                            # 끄기·켜기가 줄을 지웠다
+        self.put_signals(self.row("2026-10-22T01:20:00.000Z", op="op.b"))
+        self.got.clear()
+        self.codes[:] = []
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        self.assertNotIn("signal", self.kinds(), "소진된 날짜로 다른 줄을 보냈다(서버 200 에 묻힘)")
+        self.assertEqual(self.help_state()["signal_day"], "2026-10-22")
+        self.run_help(self.now + _dt.timedelta(days=1))
+        sig = [b for _p, b in self.got if b["kind"] == "signal"]
+        self.assertEqual([(b["day"], [i["op"] for i in b["payload"]["items"]]) for b in sig], [("2026-10-23", ["op.b"])])
+
+    def test_i_off_during_lock_wait_stops_the_pin(self):
+        """2R ④ — help 가 signals.lock 을 기다리는 사이 끄기가 끝났으면, 잠금을 잡은 뒤 다시 보고 박지도 보내지도 않는다."""
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        real = jc._acquire
+
+        def acquire_then_off(path, wait_s):
+            fh = real(path, wait_s)
+            if path.endswith("signals.lock"):
+                self.config(json.dumps({"counsel": {"auto": False, "purge_due": "dd" * 8}}))
+            return fh
+        jc._acquire = acquire_then_off
+        try:
+            self.run_help()
+        finally:
+            jc._acquire = real
+        self.assertNotIn("signal", self.kinds())
+        self.assertNotIn("signal_pending", self.help_state())
 
     def test_f_pin_is_written_inside_the_signals_lock(self):
         """조건 1 — 범위를 박는 쓰기도 signals.lock 줄 안: 남이 잠금을 쥐고 있으면 박지도 보내지도 않는다(다음 판)."""

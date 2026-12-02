@@ -2985,5 +2985,54 @@ class RetryPin1122(HelpFixture):
             self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "장부 나이를 못 재는데 기다렸다(잴 수 없으면 1.1.21 꼴)")
 
 
+    # ── r8(823 r3 델타 · TICKET=cysr-help-retry-pin-r7-1203 · master#b942d3bd) ──
+    def test_r8_pin_write_failure_then_off_sends_nothing(self):
+        """823 r3-M1 — 박음 적기 실패 판에서 범위를 읽는 사이 끄기가 끝남(끄기는 설정 잠금만으로 「꺼짐」 을 적음) → 요청 0
+        (1.1.21 도 줄을 읽은 뒤 켬을 봐서 안 보냄 · 박음 적힌 판은 W5b). r7 은 W5b 앞에서 돌아가 끄기 전 줄을 끈 뒤 보냈다."""
+        real = jc._write_help_state
+
+        def off_then_fail(cfg, doc):
+            if doc.get(jc.HELP_PENDING) is not None:
+                jc._write_auto(cfg, False)         # 박음을 적으려는 순간 끄기가 끝남
+                return False                       # 그리고 장부는 못 씀
+            return real(cfg, doc)
+        jc._write_help_state = off_then_fail
+        try:
+            self.run_help()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(self.signal_bodies(), [], "끈 뒤에 끄기 전 줄을 보냈다(박음 적기 실패 갈래가 켬 재확인을 건너뜀)")
+        self.assertIsNone(self.pending())
+
+    def test_r8_young_unreadable_ledger_still_waits(self):
+        """823 r3-m1(변이 U4) — 장부가 하루 안에 바뀌었는데(1시간 전) 못 읽음 · 곁 파일 없음 = 그 판 건너뜀(박음 지킴 · M5·W8)."""
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        hour_ago = time.time() - 3600
+        os.utime(state, (hour_ago, hour_ago))
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.kinds(), ["daily"], "한 시간 묵은 장부의 첫 못 읽음을 「하루 넘음」 으로 읽었다")
+
+    def test_r8_readable_ledger_ignores_side_file_and_age(self):
+        """823 r3-m2(변이 U6) — 장부가 읽히면 곁 파일(남은 것)·장부 나이와 무관하게 박음 길 그대로 · 곁 파일은 지움."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        old = time.time() - 2 * 86400
+        os.utime(state, (old, old))                # 오래 꺼 둔 기기의 장부
+        with open(side, "w") as f:
+            f.write("%.3f\n" % (self.now.timestamp() - 3600))   # 앞서 못 읽었던 흔적(아직 하루 안)
+        self.codes[:] = [503, 201]
+        self.run_help()
+        self.assertEqual(len(self.signal_bodies()), 1, "읽히는 장부인데 신호를 건너뜀")
+        self.assertIsNotNone(self.pending(), "읽히는 판인데 박음 길을 안 탔다")
+        self.assertFalse(os.path.exists(side), "읽힌 뒤 곁 파일이 남았다")
+
+
 if __name__ == "__main__":
     unittest.main()

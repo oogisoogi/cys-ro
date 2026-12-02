@@ -1162,6 +1162,8 @@ def _signal_step(cfg, st, base, today, now, injected):
              "base": {"cursor": cursor, "signal_day": st.get("signal_day")}}
         st2 = dict(st, **{HELP_PENDING: p})
         if not _write_help_state(cfg, st2):
+            if not _still_on(cfg):
+                return ("off",)                    # ★r8(823 r3-M1): 박음 적힌 판(아래 W5b)·1.1.21 과 같이 범위를 읽은 뒤 켬 재확인 — 끈 뒤 끄기 전 줄 전송 0
             return ("unpinned", st, p)             # ★r7(823 r2-M1): 먼저 적기 실패(쓰기 불가가 이어지는 기기) = 그 판은 1.1.21 꼴 — 박음 없이 같은 범위를 보내고
                                                    #   결과도 1.1.21 꼴(안 보내면 신호가 영영 0 · 1.1.21 은 매일 보냄 · 원래 결함 창은 그 판에서만 = 1.1.21 과 같음)
         if not _still_on(cfg):

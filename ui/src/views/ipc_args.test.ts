@@ -226,9 +226,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     배선 앞 우리 root 걷기 · spawn 직전 재선두 주입 · 입양 갈래 제외) · 새 함수 = BuilderSeatEnv 의 get·set·remove · scrub_mac_seat_path_before_wire ·
   //     apply_mac_seat_path · 시험 2 · 사라진 함수 0 · 이름에 send·write·inject·submit 든 함수 중 본문 바뀐 것 0(write_operator_token 본문 바이트 동일).
   //   · 사람 쓰기 길(handlers.rs `"surface.send_text" => {` 처리기 · writer) = handlers.rs sha256 그대로라 무접촉.
+  //   ★옮긴 근거 3(TICKET=cysr-1122-exitcode · [master#e3bfe2d8] · handlers 3a458847… → ade7a72f… · state bdd98c0f… → e4b2a9d9…):
+  //   · e6f699bbd..(이 가지) diff = 추가만(handlers +2 · state +3·+1·+3/-1) · 바뀐 줄 중 send·write·inject·submit 낱말 0.
+  //   · handlers.rs = `"surface.list" => {` 갈래(7872~) 목록 줄에 형제 키 `exit` 1칸 — `"surface.send_text" => {`(8042~) 갈래 본문 무접촉.
+  //   · state.rs = Surface 구조체 칸 `exit_status` · create_surface_core 의 초기화 1줄 · 같은 함수 읽기 스레드 끝 EOF 회수 자리
+  //     (`reap_after_eof` 돌려준 끝 상태를 적기) — 사람 쓰기 길(writer·send_text)은 함수 단위로 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "3a458847466a77abf1a5b534aad71e232acca6eca1c7b42f01ce19d3b8d03328",
-    "src/bin/cysd/state.rs": "bdd98c0fe190930506f76c65bf050687f412ff922b546703ac8bf4f410e03cd4",
+    "src/bin/cysd/handlers.rs": "ade7a72fd86e07825e100a187622dfeacb1ad93ae5c866b7e3317927ada2e384",
+    "src/bin/cysd/state.rs": "e4b2a9d9f3c3563d7568fca197f7059ead6636f0c650f1f2908a5212dbaceadb",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

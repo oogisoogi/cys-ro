@@ -7941,6 +7941,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "live_cwd": live_cwd,
                         "pid": s.pid,
                         "exited": s.exited.load(Ordering::Relaxed),
+                        // (TICKET=cysr-1122-exitcode) 스스로 끝난 좌석의 끝 상태 — null | {code, signal} · 형제 키 추가만(옛 앱 = 무시 · src/wire.rs 계약).
+                        "exit": crate::seat_proc::exit_json(&s.exit_status.lock().unwrap_or_else(|e| e.into_inner())),
                         "created_at": s.created_at,
                         "pending_input_bytes": s.pending_input_bytes.load(Ordering::Relaxed),
                         "pending_input_human_bytes": pending_input_human_bytes,

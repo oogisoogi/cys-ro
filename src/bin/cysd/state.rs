@@ -2440,6 +2440,9 @@ pub struct Surface {
     pub exited: AtomicBool,
     /// 자력종료(셸 EOF) 시각 — watchdog reap의 grace 측정 기준 (exited와 함께 stamp)
     pub exited_at: Mutex<Option<Instant>>,
+    /// (TICKET=cysr-1122-exitcode) 스스로 끝났을 때의 끝 상태(끝 코드, 신호) — EOF 회수(`seat_proc::reap_after_eof`)가 적는다.
+    /// None = 모름(아직 안 끝남 · 사람이 닫음 · seatkeep 끊김 · 회수 못 함) — 목록 `exit` 칸(handlers.rs)이 그대로 싣는다.
+    pub exit_status: Mutex<Option<(u32, Option<String>)>>,
     /// Serializes close preparation through removal for this incarnation only.
     /// Acquire before daemon/queue locks; EOF queue cleanup does not take this gate.
     pub close_operation: Mutex<()>,
@@ -8613,6 +8616,7 @@ impl Daemon {
             seat_token,
             exited: AtomicBool::new(false),
             exited_at: Mutex::new(None),
+            exit_status: Mutex::new(None),
             close_operation: Mutex::new(()),
             close_decided: AtomicBool::new(false),
             write_tx,
@@ -9081,7 +9085,9 @@ impl Daemon {
             reader_writer_stop.store(true, Ordering::Relaxed);
             // 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
             // EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
-            crate::seat_proc::reap_after_eof(&surf.child);
+            // (TICKET=cysr-1122-exitcode) 회수한 끝 상태를 목록 `exit` 칸 재료로 남긴다(종전 = 버림).
+            let exit = crate::seat_proc::reap_after_eof(&surf.child).as_ref().and_then(crate::seat_proc::exit_wire);
+            *surf.exit_status.lock().unwrap_or_else(|e| e.into_inner()) = exit;
             // ★1.1.8 병합(판정 갈림 S1 · 잠정 = 우리 D7⑵): 원작자 Q7 은 같은 자리에서 역할 좌석의 활성 큐를 데몬 보존소
             //   (`restored_queue` · `governance::park_active_to_restored`)로 옮긴다. 잠정으로 우리 역할 주차(`parked_queues` →
             //   claim_role 상속)를 유지하고, 원작자의 인계 중 항목 보존(`drain_active_except_inflight`)·원장 묘비·만료 큐 처분은 받는다.

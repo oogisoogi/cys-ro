@@ -573,3 +573,58 @@ fn welcome_without_tokens_strips_only_the_token() {
     assert_eq!(r["pid"], 9);
     assert_eq!(w["seats"][0]["seat_token"], "g-1.0123456789abcdef0123456789abcdef", "원본은 건드리지 않는다");
 }
+
+// ── (TICKET=cysr-1122-exitcode) 끝 상태를 목록까지 — exit_wire · exit_json · reap_after_eof 가 상태를 돌려줌 ──
+
+#[test]
+fn exitcode_wire_normal_nonzero_signal_and_seatkeep_disconnected() {
+    use portable_pty::ExitStatus;
+    assert_eq!(exit_wire(&ExitStatus::with_exit_code(0)), Some((0, None)));
+    assert_eq!(exit_wire(&ExitStatus::with_exit_code(3)), Some((3, None)));
+    let sig = exit_wire(&ExitStatus::with_signal("SIGKILL")).expect("신호 끝 = 아는 끝");
+    assert_eq!(sig.1.as_deref(), Some("SIGKILL"));
+    // seatkeep 이 사라져 접은 끝 = 좌석 프로그램의 끝 코드가 아니다 → 모름
+    assert_eq!(exit_wire(&ExitStatus::with_signal("seatkeep_disconnected")), None);
+}
+
+#[test]
+fn exitcode_json_null_or_code_signal() {
+    assert_eq!(exit_json(&None), serde_json::Value::Null);
+    assert_eq!(exit_json(&Some((3, None))), serde_json::json!({"code": 3, "signal": null}));
+    assert_eq!(exit_json(&Some((1, Some("SIGTERM".into())))), serde_json::json!({"code": 1, "signal": "SIGTERM"}));
+}
+
+/// 실제 PTY 자식: `exit 0` · `exit 3` · 자기 자신에게 SIGKILL — 스스로 끝난 뒤 EOF 회수가 돌려주는 상태.
+#[cfg(unix)]
+#[test]
+fn exitcode_reap_after_eof_returns_real_status() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let run = |script: &str| {
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).expect("openpty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let child = pair.slave.spawn_command(cmd).expect("spawn");
+        drop(pair.slave);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let child = std::sync::Mutex::new(child);
+        let st = reap_after_eof(&child).expect("끝난 자식은 상태가 있다");
+        drop(pair.master);
+        exit_wire(&st)
+    };
+    assert_eq!(run("exit 0"), Some((0, None)));
+    assert_eq!(run("exit 3"), Some((3, None)));
+    let k = run("kill -9 $$").expect("신호 끝");
+    assert!(k.1.is_some(), "SIGKILL 끝은 신호 이름을 싣는다: {k:?}");
+}
+
+/// 사람 닫기(kill_and_reap)는 끝 상태를 적지 않는다 — 적는 곳은 EOF 회수 한 곳뿐(state.rs 읽기 스레드 끝).
+#[test]
+fn exitcode_written_only_at_eof_reap() {
+    let src = include_str!("state.rs");
+    assert_eq!(src.matches("*surf.exit_status.lock()").count(), 1);
+    assert!(src.contains("let exit = crate::seat_proc::reap_after_eof(&surf.child).as_ref().and_then(crate::seat_proc::exit_wire);"));
+    let gov = include_str!("governance.rs");
+    assert!(!gov.contains("exit_status"), "닫기 길(governance close_surface)은 끝 상태를 적지 않는다");
+    let h = include_str!("handlers.rs");
+    assert!(h.contains("\"exit\": crate::seat_proc::exit_json(&s.exit_status.lock()"));
+}

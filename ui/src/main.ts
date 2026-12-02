@@ -308,7 +308,7 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
-import { seatShortcutBlocked } from "./viewkeys";
+import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
 import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
 import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
@@ -7231,6 +7231,7 @@ function settleWsDelete(ws: Workspace): void {
 }
 
 async function actionNew() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 좌석을 만들지 않는다(viewkeys.ts)
   // ★P1-3: 리셋 진행/완료(래치) 중에는 새 pane 을 만들지 않는다. 종전엔 완료 후 '나중에'를
   // 고른 사용자가 + New·Split 를 눌러도 **토스트 하나 없이 무반응**이라 앱이 죽은 것처럼 보였다.
   if (daemonActionBlocked()) return;
@@ -7251,6 +7252,7 @@ async function actionNew() {
 // (v116-equalize-v2 · 박사님 결정 09-25 14:1x) 방향을 배치에 넘긴다 — "row" = 대상 창이 든 기둥 바로 오른쪽 새 기둥 ·
 //   "col" = 대상 창 바로 아래(같은 기둥 · 기둥 폭 불변). 사람이 만든 위아래 나눔은 그 뒤 열기·닫기에도 그대로 남는다.
 async function actionSplit(dir: "row" | "col") {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석 옆에 만들지 않는다
   if (daemonActionBlocked()) return; // ★P1-3: 리셋 진행/완료 중 분할 차단(무반응 금지)
   const ws = current();
   // stale focusedSid 검증 — 트리에 없는 대상을 분할하면 replaceNode가 무음 no-op 되어
@@ -7281,6 +7283,7 @@ const closingPaneKeys = new Set<string>();
 
 // 상단 「Close」·⌘W·팔레트 「패널 닫기」 세 입구가 모두 이 함수다(창 머리 × 는 따로 · 두 번 눌러 닫기 · 무변경).
 async function actionClose() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석을 닫지 않는다
   const ws = current();
   if (focusedSid == null || !ws.tree) return;
   const sid = focusedSid;
@@ -9230,7 +9233,9 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
       //   같은 일을 하는 이 경로가 조용히 남는다(B22 의 구조). daemonActionBlocked 도 launchDept 가 건다.
       { id: "act:dept", title: "부서 워크스페이스 추가 (독립 부서장·전용 데몬)", keywords: "dept workspace 부서 부서장 master", action: () => { void launchDept(); } },
     );
-  return items;
+  // (TICKET=cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 포커스 좌석을 만들거나 닫는 항목(새 탭·분할·패널 닫기)을 내지 않는다(viewkeys.ts 전수 표)
+  const workVisible = workRuntimeWanted();
+  return items.filter((it) => !seatPaletteHidden(it.id, workVisible));
 }
 
 let paletteOpen = false;

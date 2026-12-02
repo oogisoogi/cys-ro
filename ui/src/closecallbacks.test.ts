@@ -120,6 +120,9 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     stickyToast: (...args: unknown[]) => { toasts.push(args.join(" | ")); },
     dismissToast: (_id: string) => {},
     daemonActionBlocked: () => false,
+    // (cysr-1122-ui-main · 덧일 1) actionClose 머리 가드 — 이 시험은 작업 화면(보임) 장면
+    seatActionBlocked: (workVisible: boolean) => !workVisible,
+    workRuntimeWanted: () => true,
     confirmModal: async () => true,
     purgeConfirmModal: async () => true,
     rpcT: (promise: Promise<unknown>, _ms: number) => promise,

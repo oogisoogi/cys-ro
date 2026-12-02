@@ -24,3 +24,24 @@ export function seatShortcutBlocked(key: string, workVisible: boolean): boolean 
   if (workVisible) return false;
   return SEAT_SHORTCUT_KEYS.includes(key);
 }
+
+// ★(TICKET=cysr-1122-ui-main · 덧일 1 · master#3c7eeabd) 같은 결함의 다른 입구 — 팔레트(⌘K 는 대화 화면에서도 열린다)의
+//   「새 탭 · 가로 분할 · 세로 분할 · 패널 닫기」 4항목이 키와 같은 함수(actionNew·actionSplit·actionClose)를 부른다.
+//   팔레트 전 항목 훑기(main.ts paletteItems): 이 4개만 보이지 않는 포커스 좌석에 닿아 좌석을 만들거나 닫는다 —
+//   좌석 이동(node:·act:cycle-60)은 포커스만 옮기고, 재기동(act:restart-*)·부서 추가(act:dept)는 이름으로 고른 대상 + 확인 창,
+//   균등화(act:equalize)는 배치만 바꾼다(좌석 수 불변).
+/** 작업 화면이 안 보일 때 팔레트에서 빼는 항목 id — 좌석을 만들거나 닫는 것. */
+export const SEAT_PALETTE_IDS: readonly string[] = ["act:new-tab", "act:split-row", "act:split-col", "act:close"];
+
+/** 팔레트 항목을 이 화면에서 뺄 것인가(작업 화면 = 늘 거짓 = 종전 그대로). */
+export function seatPaletteHidden(id: string, workVisible: boolean): boolean {
+  return !workVisible && SEAT_PALETTE_IDS.includes(id);
+}
+
+/**
+ * 좌석 만들기·닫기 함수(actionNew·actionSplit·actionClose) 머리의 마지막 막음 — 작업 화면이 안 보이면 아무 일도 하지 않는다.
+ * 입구(키·팔레트·상단 단추·「창 만들기」 메뉴)가 늘어도 이 한 판정을 지난다.
+ */
+export function seatActionBlocked(workVisible: boolean): boolean {
+  return !workVisible;
+}

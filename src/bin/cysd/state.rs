@@ -10449,7 +10449,8 @@ fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
         .map(|c| {
             // (codex 4R) 몸통 = 매치 안에서 끝의 구분자만 깎은 것(`code":` → `code` · `too many` 는 그대로) — 매치 밖으로 늘리지 않는다
             //   (늘리면 `exhaust` 반복 줄이 O(N²) · `error` 뒤 긴 글자가 창 밖 문맥을 끌어들임).
-            let body = c.as_str().trim_end_matches(|ch: char| !ch.is_alphanumeric());
+            //   (codex 5R) 깎는 기준 = ASCII 영숫자 — 문맥 낱말은 전부 ASCII 이고, `²`·`①` 은 식의 \W 인데 is_alphanumeric 은 참이라 남았다.
+            let body = c.as_str().trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric());
             (c.start(), c.start() + body.len())
         })
         .collect()
@@ -12738,6 +12739,9 @@ mod tests {
             format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "·".repeat(100)),
             // codex 4R — 매치 뒤 긴 글자로 창 밖 문맥이 늘어나던 꼴.
             format!("error{} ✻ Working… (5s · ↓ 429 tokens)", "x".repeat(100)),
+            // codex 5R — 유니코드 구분자(² ①)로 늘어난 code 몸통.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "²".repeat(100)),
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "①".repeat(100)),
         ];
         // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
         let many = "429 ".repeat(20_000);

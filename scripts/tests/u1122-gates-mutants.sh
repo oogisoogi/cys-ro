@@ -33,6 +33,7 @@ G3 user_time_job_with_bulk_true_holds_n4_again
 G4 agora_counsel_vendor_recognition_is_exact
 G8 update::gates::tests::unknown_fact_holds_each_gate
 G9 update::realops::tests::s5_recheck_requires_no_running_schedule_commands_1122
+G18 schedule_busy_group_members_and_self_branch_1122
 LIST
 # ⑵ 원본 패치 — gates.rs 한 줄을 바꿔 변이 표 시험이 붉어지는지. trap 으로 반드시 되돌린다.
 G=src/update/gates.rs
@@ -88,6 +89,7 @@ G14#running_ledger_write_failure_is_not_zero_1122#        m.live.push(RunningEnt
 G15#running_ledger_corrupt_keeps_live_and_quarantines_1122#        if tmp.exists() {#        if false {
 G16#running_ledger_write_failure_is_not_zero_1122#            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);#            m.unknown_until = m.unknown_until.max(now);
 G17#running_ledger_corrupt_keeps_live_and_quarantines_1122#let moved = std::fs::rename(&path, &q).is_ok();#let moved = false;
+G19#group_members_lists_same_group_only_1122#        if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {#        if false {
 LIST
 [ -z "$(git status --porcelain -- src)" ] || { echo "u1122-gates-mutants: 되돌림 실패 — src/ 가 더럽다" >&2; exit 2; }
 exit $fail

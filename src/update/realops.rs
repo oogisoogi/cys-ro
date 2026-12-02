@@ -1492,10 +1492,11 @@ impl RealOps {
 
 /// ★1.1.22(cysr-1122-gates · 안 A): S5 의 「지금 도는 일정 명령 0」 판정(순수) — 데몬 `schedule.status` 의 `running_commands`.
 /// 0 = 통과 · >0 = 실패 · RPC 실패·칸 없음(옛 데몬)·null(기록 판독 불가) = 실패(모름 = 안 바꿈). 뮤턴트 G9 = 「모름 = 통과」.
+/// ★A(master#d9291f78): 데몬 묶음 안 다른 프로세스도 같은 판정(`sched::schedule_busy` · 이 러너 가지 제외). 실패 = 보류(실패 횟수 안 셈 · notify.rs:117).
 pub(crate) fn s5_schedule_idle(v: Result<Value, String>) -> Result<(), String> {
-    match v.ok().and_then(|v| v.get("running_commands").and_then(|x| x.as_u64())) {
-        Some(0) => Ok(()),
-        Some(n) => Err(format!("일정 명령 실행 중 {n}개")),
+    match v.ok().and_then(|v| super::sched::schedule_busy(&v, std::process::id(), super::sched::my_parent_pid())) {
+        Some((0, _)) => Ok(()),
+        Some((n, note)) => Err(format!("일정 명령 실행 중 {n}개{note}")),
         None if super::mutant("G9") => Ok(()),
         None => Err("일정 명령 실행 수 모름".into()),
     }
@@ -2227,25 +2228,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 재구성 종단 시험 틀: 격리 갱신 폴더·`~/.cys`·가짜 `cys`(인자를 기록하고 rc 0) · 상담소 = 격리. ★5판: 본부 데몬 = `<d>/daemon.up`
-    /// 파일(있음 = 살아 있음 · 처음엔 있음) — 가짜 `cys rotate --stop-only` 가 지우고 `rotate`(재기동)가 만든다 · `system.identify` 가 그것을 본다.
-    #[cfg(unix)]
     /// ★1.1.22(cysr-1122-gates · 안 A): S5 「지금 도는 일정 명령 0」 — 표 + RealOps 재확인 길(토큰 같음 · 명령 1 = S5 실패 · 0 = 통과 · 모름 = 실패).
     /// 실패 뒤 되감김(정비 모드 해제·스테이지 삭제·옛 데몬) = 기존 `runner::tests::early_failure_defers_and_s7_failure_restarts_old_daemon`.
+    #[cfg(unix)]
     #[test]
     fn s5_recheck_requires_no_running_schedule_commands_1122() {
-        assert_eq!(s5_schedule_idle(Ok(json!({"jobs": [], "running_commands": 0}))), Ok(()));
-        assert_eq!(s5_schedule_idle(Ok(json!({"running_commands": 2}))), Err("일정 명령 실행 중 2개".into()));
-        for v in [Ok(json!({"jobs": []})), Ok(json!({"running_commands": null})), Ok(json!({"running_commands": "0"})), Err("데몬 없음".to_string())] {
+        let g = |rc: Value, gm: Value| json!({"jobs": [], "running_commands": rc, "group_members": gm});
+        assert_eq!(s5_schedule_idle(Ok(g(json!(0), json!([])))), Ok(()));
+        assert_eq!(s5_schedule_idle(Ok(g(json!(2), json!([])))), Err("일정 명령 실행 중 2개".into()));
+        // ★A: 묶음 안 떼어 낸 손자(기록 0) = 실패 · pid·이름이 사유(장부)에 남음.
+        let r = s5_schedule_idle(Ok(g(json!(0), json!([{"pid": 4242, "ppid": 1, "name": "sleep"}]))));
+        assert_eq!(r, Err("일정 명령 실행 중 1개 · 데몬 묶음 안 프로세스 1개(4242 sleep)".into()));
+        for v in [Ok(json!({"jobs": []})), Ok(g(Value::Null, json!([]))), Ok(g(json!("0"), json!([]))), Ok(json!({"running_commands": 0})),
+                  Ok(g(json!(0), Value::Null)), Ok(g(json!(0), json!([{"pid": 1}]))), Err("데몬 없음".to_string())] {
             assert!(s5_schedule_idle(v.clone()).is_err(), "모름 = 실패: {v:?}");
         }
         let tok = json!({"txn_id": "t", "gen": 1, "hold_seq": 0, "seats": []});
         for (running, ok) in [(json!(0), true), (json!(1), false), (serde_json::Value::Null, false)] {
-            let (d, _upd, _root, mut ops) = recon_rig("s5run");
+            let (d, upd, _root, mut ops) = recon_rig("s5run");
             let (tok2, r2) = (tok.clone(), running.clone());
             ops.env.rpc = Box::new(move |m, _| match m {
                 "update.seat_token" => Ok(tok2.clone()),
-                "schedule.status" => Ok(json!({"jobs": [], "running_commands": r2.clone()})),
+                "schedule.status" => Ok(json!({"jobs": [], "running_commands": r2.clone(), "group_members": []})),
                 other => Err(format!("rpc {other}")),
             });
             ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
@@ -2253,11 +2257,19 @@ mod tests {
             assert_eq!(r.is_ok(), ok, "running_commands={running}: {r:?}");
             if let Err(f) = r {
                 assert_eq!(f.step, "S5");
+                // ★검증 804 m1: 러너는 S5 실패를 보류(Deferred)로 기록 — 백오프·4회 포기 칸(failures)을 만들지 않는다(notify.rs:117).
+                ops.record(None, Kind::Deferred, Some(&f));
+                let st: Value = serde_json::from_slice(&std::fs::read(upd.join(super::super::notify::STATE_FILE)).unwrap()).unwrap();
+                assert!(st["last_defer"]["detail"].as_str().unwrap_or("").contains("일정 명령"), "{st}");
+                assert!(st.get("failures").map_or(true, |f| f.as_object().is_some_and(|o| o.is_empty())), "보류가 실패로 셈: {st}");
             }
             let _ = std::fs::remove_dir_all(&d);
         }
     }
 
+    /// 재구성 종단 시험 틀: 격리 갱신 폴더·`~/.cys`·가짜 `cys`(인자를 기록하고 rc 0) · 상담소 = 격리. ★5판: 본부 데몬 = `<d>/daemon.up`
+    /// 파일(있음 = 살아 있음 · 처음엔 있음) — 가짜 `cys rotate --stop-only` 가 지우고 `rotate`(재기동)가 만든다 · `system.identify` 가 그것을 본다.
+    #[cfg(unix)]
     pub(crate) fn recon_rig(tag: &str) -> (PathBuf, PathBuf, PathBuf, RealOps) {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("cys-u2-{tag}-{}", std::process::id()));

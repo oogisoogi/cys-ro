@@ -3530,6 +3530,60 @@ async fn spawn_tracked_at(
     }
 }
 
+// ── ★1.1.22 A(master#d9291f78): 데몬 프로세스 묶음 안 다른 프로세스 ──────────
+// 본부 데몬 launchd plist 에 AbandonProcessGroup 이 없다(src/launchd.rs) → 데몬이 죽을 때(S7) launchd 가 같은 묶음(pgid)의 남은 프로세스를
+// 모두 죽인다. 일정 명령은 `Attached`(분리 금지)라 셸과 그 `&`·`nohup` 손자가 이 묶음에 남는다 = 교체가 끊는 집합 그 자체.
+// 셈만 한다(묶음 동작 변경 0 · 죽이지 않음). 데몬 자신 제외 · 시작 24시간 넘은 것은 안 셈(기록 만료와 같은 정책) · 모름 = None.
+// 윈 = 빈 목록(셸 pid 만 셈 · 설계 §12-4). 부른 쪽 가지(자기·조상·자손) 제외는 부른 쪽이 한다(`update::sched::schedule_busy`).
+#[cfg(target_os = "macos")]
+fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
+    let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() });
+    let mut buf = vec![0 as libc::pid_t; 4096];
+    let n = unsafe { libc::proc_listpgrppids(pg, buf.as_mut_ptr().cast(), (buf.len() * 4) as libc::c_int) };
+    if n < 0 || n as usize >= buf.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &pid in buf[..n as usize].iter().filter(|p| **p > 0 && **p as u32 != me) {
+        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut bi as *mut libc::proc_bsdinfo).cast(), sz) } != sz {
+            continue; // 그 사이 끝남
+        }
+        if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {
+            let name = unsafe { std::ffi::CStr::from_ptr(bi.pbi_comm.as_ptr()) }.to_string_lossy().into_owned();
+            out.push((pid as u32, bi.pbi_ppid, name));
+        }
+    }
+    Some(out)
+}
+#[cfg(target_os = "linux")]
+fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
+    let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() } as i64);
+    let btime: i64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())?;
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let (Some(a), Some(b)) = (s.find('('), s.rfind(')')) else { return None };
+        let f: Vec<&str> = s[b + 1..].split_whitespace().collect();
+        let (Some(ppid), Some(pgrp), Some(st)) = (f.get(1).and_then(|x| x.parse().ok()), f.get(2).and_then(|x| x.parse::<i64>().ok()), f.get(19).and_then(|x| x.parse::<i64>().ok())) else { return None };
+        if pgrp == pg && pid != me && now - (btime + st / tck) < RUNNING_STALE_SECS {
+            out.push((pid, ppid, s[a + 1..b].to_string()));
+        }
+    }
+    Some(out)
+}
+#[cfg(windows)]
+fn group_members(_now: i64) -> Option<Vec<(u32, u32, String)>> {
+    Some(Vec::new())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn group_members(_now: i64) -> Option<Vec<(u32, u32, String)>> {
+    None
+}
+
 async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
     let command = job
         .command
@@ -3618,6 +3672,8 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
         "text_command_notes": text_command_notes_at(&schedule_path()),
         // ★1.1.22(cysr-1122-gates · 안 A): 지금 도는 일정 명령 수(데몬 메모리 정본 · pending 포함) — 가산 칸(옛 러너는 안 읽음 = 안 깨짐) · 모름 = null.
         "running_commands": running_count(),
+        // ★1.1.22 A: 데몬 프로세스 묶음 안 다른 프로세스(교체 때 launchd 가 함께 죽이는 집합) — 가산 칸 · 모름 = null · 윈 = [].
+        "group_members": group_members(now_epoch() as i64).map(|v| v.into_iter().map(|(pid, ppid, name)| json!({"pid": pid, "ppid": ppid, "name": name})).collect::<Vec<_>>()),
     })
 }
 
@@ -6563,6 +6619,31 @@ mod h2_schedule_hold_tests {
         assert_eq!(fire.matches("SCHEDULE_RESTORE_DEFER_ERR").count(), 1, "95 보류가 기록 블록 밖(되돌림 등)에서도 쓰인다");
         assert!(fire.contains("if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
                 "동결 되돌림 조건이 바뀌었다(단순안은 동결만 되돌린다)");
+    }
+
+    /// ★1.1.22 A: 데몬 묶음 목록 — 같은 묶음 자식(`Attached` 와 같은 꼴 · 셸이 `&` 로 뗀 손자 포함) = 있음 · 새 묶음(setsid 꼴) = 없음 · 자기 = 없음.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn group_members_lists_same_group_only_1122() {
+        use std::os::unix::process::CommandExt;
+        let mut same = std::process::Command::new("/bin/sh").arg("-c").arg("sleep 7 >/dev/null 2>&1 & echo $!").stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(same.stdout.as_mut().unwrap(), &mut out).unwrap();
+        let _ = same.wait(); // 셸은 끝남 — 떼어 낸 손자만 남는다
+        let grand: u32 = out.trim().parse().unwrap();
+        let mut other = std::process::Command::new("/bin/sleep").arg("7").process_group(0).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let v = group_members(now_epoch() as i64).expect("목록 판독");
+        let pids: Vec<u32> = v.iter().map(|m| m.0).collect();
+        assert!(pids.contains(&grand), "셸이 뗀 손자(같은 묶음) = 있음: {v:?}");
+        assert!(v.iter().any(|m| m.0 == grand && m.2.contains("sleep")), "이름 = sleep: {v:?}");
+        assert!(!pids.contains(&other.id()), "새 묶음 = 없음(교체 때 안 죽음)");
+        assert!(!pids.contains(&std::process::id()), "자기 = 없음");
+        let _ = other.kill();
+        let _ = other.wait();
+        unsafe {
+            libc::kill(grand as libc::pid_t, libc::SIGKILL);
+        }
     }
 
     /// ★1.1.22 시험 도우미 — 임시 폴더에 연 원장.

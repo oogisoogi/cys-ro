@@ -22,8 +22,8 @@ use std::path::Path;
 pub struct Hooks<'a> {
     pub seats: &'a dyn Fn() -> Option<Vec<SeatFact>>,
     pub pending_approvals: &'a dyn Fn() -> Option<u64>,
-    /// ★1.1.22(cysr-1122-gates · 안 A): 데몬의 「지금 도는 일정 명령 수」(`schedule.status` `running_commands`) · 모름 = None(N4 보류).
-    pub schedule_running: &'a dyn Fn() -> Option<u64>,
+    /// ★1.1.22(cysr-1122-gates · 안 A): 데몬의 「지금 도는 일정 명령」(`sched::schedule_busy` = 셈 · 설명) · 모름 = None(N4 보류).
+    pub schedule_running: &'a dyn Fn() -> Option<(u64, String)>,
 }
 
 // ── 상태 폴더 안 작은 기록들(읽기 전용) ─────────────────────────────────────────────────────
@@ -505,6 +505,7 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
         (Err(_), _) => None,
     };
     let sched = super::sched::schedule_facts(&super::sched::schedule_files(pack_dir), chrono::Local::now());
+    let schedule_running = (hooks.schedule_running)();
     // 보류 로그 미배달 = 마지막 hold_seq − 배달 커서(커서 없음 = 0 = 전부 미배달 · 보수). 읽기 전용(꼬리 자르기 0).
     let hold_undelivered = super::hold::last_seq_readonly(dir).map(|last| {
         let delivered = std::fs::read(dir.join(super::quiesce::INGESTED_FILE))
@@ -532,7 +533,8 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
         publish_within_48h: sched.map(|s| s.publish_within_48h),
         bulk_within_48h: sched.map(|s| s.bulk_within_48h),
         nonbulk_within_60m: sched.map(|s| s.nonbulk_within_60m),
-        schedule_running: (hooks.schedule_running)(),
+        schedule_running: schedule_running.as_ref().map(|x| x.0),
+        schedule_running_note: schedule_running.map(|x| x.1).unwrap_or_default(),
         hold_log_undelivered: hold_undelivered,
         seats: (hooks.seats)(),
         os_idle_secs: os_idle_secs(),
@@ -716,7 +718,7 @@ mod tests {
         let d = tmp("facts");
         let pack = d.join("pack");
         std::fs::create_dir_all(&pack).unwrap();
-        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some(0) };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some((0, String::new())) };
         let _ = &hooks;
         let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
         assert_eq!(f.recover_agent_ok, Some(false), "★U2: 격리 폴더 = 복구기 미등록(N14 보류)");
@@ -799,7 +801,7 @@ mod tests {
     fn m5_corrupt_install_id_is_undetermined() {
         let d = tmp("m5");
         std::fs::write(buildinfo::install_id_path(&d), b"not-an-id").unwrap();
-        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some(0) };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some((0, String::new())) };
         let (v, rc) = run_check(&d, &d.join("pack"), &hooks);
         assert_eq!((v["decision"].as_str(), v["step"].as_str(), rc), (Some("undetermined"), Some("install_id"), 3));
         let _ = std::fs::remove_dir_all(&d);

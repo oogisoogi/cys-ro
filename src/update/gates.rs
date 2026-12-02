@@ -114,6 +114,8 @@ pub struct Facts {
     /// N4 — ★1.1.22(cysr-1122-gates · 안 A): 데몬이 아는 「지금 도는 일정 명령 수」(cysd `schedule.status` `running_commands` ·
     /// 시한을 넘겨도 끝날 때까지 셈 · 옛 데몬·RPC 실패 = None = 보류).
     pub schedule_running: Option<u64>,
+    /// N4 보류 설명 — 데몬 묶음 안 프로세스 pid·이름(★1.1.22 A · 장부에 남아 사용자가 봄).
+    pub schedule_running_note: String,
     /// N3 — 보류 로그 미배달 수(좌석 큐는 `seats[].queue_depth`).
     pub hold_log_undelivered: Option<u64>,
     /// N1·N2·N3 — 좌석 사실(데몬 관측 · 판독 불가 = None).
@@ -230,7 +232,7 @@ fn eval_one(id: &str, f: &Facts) -> Check {
             _ => None,
         }),
         "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m, schedule_running_fact(f)) {
-            (Some(_), Some(_), Some(r)) if r > 0 => Some(Err(format!("일정 명령 실행 중 {r}개"))),
+            (Some(_), Some(_), Some(r)) if r > 0 => Some(Err(format!("일정 명령 실행 중 {r}개{}", f.schedule_running_note))),
             (Some(b), Some(n), Some(_)) => Some(if b {
                 Err("bulk 잡 48시간 안".into())
             } else if n {
@@ -317,6 +319,7 @@ pub(crate) fn all_pass_facts() -> Facts {
         bulk_within_48h: Some(false),
         nonbulk_within_60m: Some(false),
         schedule_running: Some(0),
+        schedule_running_note: String::new(),
         hold_log_undelivered: Some(0),
         seats: Some(vec![SeatFact {
             surface_id: 1,

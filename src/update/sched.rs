@@ -256,13 +256,17 @@ fn decl_of(job: &Value, k: &str) -> Decl {
 }
 
 /// 우리 잡 인식 — 판정에 쓰는 칸(id · 주기 · 동작 · 명령)이 **모두** 팩 정의와 같을 때만 (No, No). 한 칸이라도 다르면 None
-/// (= 디스크 칸 그대로 · 사용자 잡의 선언 존중). `bulk`·`publish` 칸 값은 보지 않는다(설치된 기기는 옛 `publish:true` 를 들고 있다).
+/// (= 디스크 칸 그대로 · 사용자 잡의 선언 존중). `bulk`·`publish` 칸은 우리가 깐 꼴인지만 본다(설치된 기기는 옛 `publish:true` 를 들고 있다 · 사용자 `bulk:true` = 디스크).
 fn vendor_decl(job: &Value) -> Option<(Decl, Decl)> {
     let id_ok = job.get("id").and_then(|v| v.as_str()) == Some(AGORA_COUNSEL_ID);
     if super::mutant("G4") {
         return id_ok.then_some((Decl::No, Decl::No));
     }
+    // ★검증 804 r1 m1(master#fd0a1779): 덮는 것은 우리가 깐 칸 꼴(1.1.21 = bulk false · publish true / 1.1.22 = 둘 다 false)일 때만 —
+    //   사용자가 `bulk: true` 를 쓰는 등 다른 꼴이면 디스크 칸을 따른다(사용자 명시 true 는 어디서든 이김).
+    let shipped = decl_of(job, "bulk") == Decl::No && matches!(decl_of(job, "publish"), Decl::Yes | Decl::No);
     let same = id_ok
+        && shipped
         && job.get("every_minutes").and_then(|v| v.as_u64()) == Some(AGORA_COUNSEL_EVERY)
         && job.get("action").and_then(|v| v.as_str()) == Some("command")
         && job.get("command").and_then(|v| v.as_str()) == Some(AGORA_COUNSEL_CMD);
@@ -320,6 +324,43 @@ pub struct ScheduleFacts {
     pub publish_within_48h: bool,
     /// 칸 없는 잡 수(이행 대상 · daily 칸).
     pub unflagged_jobs: usize,
+}
+
+/// ★1.1.22 A(master#d9291f78): `schedule.status` → N4·S5 의 「바쁨」 사실(순수). 보류 = `running_commands` > 0 **또는** 데몬 묶음 안 다른
+/// 프로세스 > 0 — 더하지 않는다(같은 셸이 두 칸에 다 있음) · 셈 = 둘 중 큰 값 · 설명 = 묶음 쪽 pid·이름(최대 5).
+/// 묶음에서 부른 쪽 가지(`me`·`my_parent` 와 그 조상 · `me` 의 자손)는 뺀다 — 갱신 점검 잡이 자기 셸 때문에 영영 보류되지 않게(뮤턴트 G18).
+/// 모름(칸 없음 = 옛 데몬 · null · 꼴 깨짐) = None = 보류.
+pub fn schedule_busy(v: &Value, me: u32, my_parent: u32) -> Option<(u64, String)> {
+    let rc = v.get("running_commands")?.as_u64()?;
+    let mut ms: Vec<(u32, u32, &str)> = Vec::new();
+    for m in v.get("group_members")?.as_array()? {
+        ms.push((m.get("pid")?.as_u64()? as u32, m.get("ppid")?.as_u64()? as u32, m.get("name")?.as_str()?));
+    }
+    let up = |mut p: u32| {
+        let mut c = vec![p];
+        while let Some(q) = ms.iter().find(|m| m.0 == p).map(|m| m.1).filter(|q| !c.contains(q) && c.len() < 64) {
+            c.push(q);
+            p = q;
+        }
+        c
+    };
+    let mine: Vec<u32> = if super::mutant("G18") { Vec::new() } else { up(me).into_iter().chain(up(my_parent)).collect() };
+    let others: Vec<String> = ms
+        .iter()
+        .filter(|m| !mine.contains(&m.0) && (super::mutant("G18") || !up(m.0).contains(&me)))
+        .map(|m| format!("{} {}", m.0, m.2))
+        .collect();
+    let n = others.len() as u64;
+    let note = if n == 0 { String::new() } else { format!(" · 데몬 묶음 안 프로세스 {n}개({})", others.iter().take(5).cloned().collect::<Vec<_>>().join(", ")) };
+    Some((rc.max(n), note))
+}
+
+/// 부른 프로세스의 부모 pid(유닉스 · 윈 = 0 — 윈은 묶음 목록이 비어 쓰이지 않는다).
+pub fn my_parent_pid() -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    0
 }
 
 pub fn schedule_facts(files: &[PathBuf], now_local: chrono::DateTime<chrono::Local>) -> Option<ScheduleFacts> {
@@ -697,6 +738,40 @@ mod gates1122_tests {
         let mut id = a.clone();
         id["id"] = json!("agora-counsel-2");
         assert_eq!(bnp(facts_of(json!([id]), now, "ag3")), (false, false, true), "id 가 다르면 사용자 잡");
+        // ★검증 804 r1 m1: 팩 정의 그대로라도 사용자가 `bulk: true` 를 쓰면 디스크를 따른다(명시 true 는 어디서든 이김).
+        let mut bulk = a.clone();
+        bulk["bulk"] = json!(true);
+        assert_eq!(bnp(facts_of(json!([bulk.clone()]), now, "ag4")), (true, false, true), "사용자 bulk:true = N4 보류");
+        bulk["publish"] = json!(false);
+        assert_eq!(bnp(facts_of(json!([bulk]), now, "ag5")), (true, false, false), "bulk:true · publish:false");
+    }
+
+    /// ★1.1.22 A(master#d9291f78): `schedule.status` → 바쁨 판정 — 두 값을 더하지 않음 · 부른 쪽 가지(자기·조상·자손) 제외(G18) · 모름 = None.
+    #[test]
+    fn schedule_busy_group_members_and_self_branch_1122() {
+        let st = |rc: u64, gm: Value| json!({"running_commands": rc, "group_members": gm});
+        let m = |pid: u32, ppid: u32, name: &str| json!({"pid": pid, "ppid": ppid, "name": name});
+        // 데몬 = 100 · 갱신 점검 잡 셸 200(ppid 100) → cys 300(나 · ppid 200) → 자식 400(ppid 300).
+        let selfjob = json!([m(200, 100, "sh"), m(300, 200, "cys"), m(400, 300, "cys")]);
+        assert_eq!(schedule_busy(&st(0, selfjob.clone()), 300, 200), Some((0, String::new())), "자기 가지만 있음 = 0(자기 때문에 영영 보류 안 함)");
+        // 러너(새 세션 · 묶음 밖 900)의 부모가 아직 묶음 안 `cys --auto --spawn`(300) 이면 그 가지도 자기.
+        assert_eq!(schedule_busy(&st(0, json!([m(200, 100, "sh"), m(300, 200, "cys")])), 900, 300), Some((0, String::new())));
+        // 부모의 다른 자식(400 · 러너의 형제)은 러너 가지가 아니다 = 셈(보수 · 영영 아님 — 그 셸이 끝나면 빠짐).
+        assert_eq!(schedule_busy(&st(0, selfjob.clone()), 900, 300).map(|x| x.0), Some(1));
+        // 다른 잡의 떼어 낸 손자(ppid 1) = 셈 · 설명에 pid·이름.
+        let mut with = selfjob.as_array().unwrap().clone();
+        with.push(m(555, 1, "sleep"));
+        assert_eq!(schedule_busy(&st(0, Value::Array(with.clone())), 300, 200), Some((1, " · 데몬 묶음 안 프로세스 1개(555 sleep)".into())));
+        // 같은 셸이 두 칸에 다 있음 = 더하지 않음(큰 값).
+        let two = json!([m(610, 100, "sh"), m(611, 610, "sleep")]);
+        assert_eq!(schedule_busy(&st(1, two), 300, 200).map(|x| x.0), Some(2), "기록 1 · 묶음 2 → 2(3 아님)");
+        assert_eq!(schedule_busy(&st(3, json!([])), 300, 200).map(|x| x.0), Some(3));
+        // 고리(ppid 가 서로를 가리킴)에도 끝남.
+        assert_eq!(schedule_busy(&st(0, json!([m(7, 8, "a"), m(8, 7, "b")])), 300, 200).map(|x| x.0), Some(2));
+        for v in [json!({"running_commands": 0}), json!({"group_members": []}), st(0, Value::Null), json!({"running_commands": 0, "group_members": [{"pid": 1}]}),
+                  json!({"running_commands": null, "group_members": []})] {
+            assert_eq!(schedule_busy(&v, 300, 200), None, "모름 = None(보류): {v}");
+        }
     }
 
     /// 브리프 고정 시험: 사용자가 `time` 잡에 `bulk: true` 를 쓰면 N4 가 다시 건다(fail-closed 유지).

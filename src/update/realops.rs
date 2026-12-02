@@ -1421,9 +1421,15 @@ impl RealOps {
         if super::mutant("G21") {
             return Ok(());
         }
-        (self.env.rpc)("update.quiesce", json!({"txn": self.token, "renew_gen": gen, "ttl_secs": super::quiesce::DEFAULT_TTL_SECS}))
-            .map(|_| ())
-            .map_err(|e| fail(ErrCode::RotateFailed, "S6", format!("정비 모드 임대 갱신 실패 — {e}")))
+        // ★codex s5-1R Q2: 응답이 `renewed: true` 일 때만 갱신 — S5 뒤 데몬이 1.1.21 판으로 바뀌면 `renew_gen` 을 모르는 그 데몬은
+        //   「새 정비 세션」 토큰으로 답한다(성공처럼 보임 · v1.1.21 update_hold.rs:115) → 갱신 아님 = S6 실패(보류). 뮤턴트 G34 = 아무 성공이나 갱신.
+        let v = (self.env.rpc)("update.quiesce", json!({"txn": self.token, "renew_gen": gen, "ttl_secs": super::quiesce::DEFAULT_TTL_SECS}))
+            .map_err(|e| fail(ErrCode::RotateFailed, "S6", format!("정비 모드 임대 갱신 실패 — {e}")))?;
+        if v["renewed"] == Value::Bool(true) || super::mutant("G34") {
+            Ok(())
+        } else {
+            Err(fail(ErrCode::RotateFailed, "S6", "정비 모드 임대 갱신 실패 — 데몬이 갱신을 모름(옛 판 데몬 · 새 정비 세션으로 답함)"))
+        }
     }
 
     /// S2 A2 서명 받기(4 KiB 상한 · 자산 1홉 규칙) — 시험은 `asset_get` 주입(⑫ 롤백 자산 받기와 같은 이음매 · cysr-118-a2-sigformat).
@@ -2321,6 +2327,17 @@ mod tests {
             assert_eq!((calls[0]["m"].as_str(), calls[0]["p"]["renew_gen"].as_u64()), (Some("update.quiesce"), Some(7)), "S5 세대로 갱신");
             ops.q1 = None;
             assert!(ops.lease_renew().is_err(), "토큰 없음 = 실패");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // ★codex s5-1R Q2: S5 뒤 데몬이 1.1.21 판으로 바뀐 꼴 — `renew_gen` 을 모르는 데몬은 새 정비 세션 토큰으로 「성공」 응답 = 갱신 아님 = S6 실패.
+        for reply in [json!({"txn_id": "t", "gen": 8, "hold_seq": 0, "seats": []}), json!({}), json!({"renewed": "true"}), Value::Null] {
+            let (d, _upd, _root, mut ops) = recon_rig("lease-old");
+            let r2 = reply.clone();
+            ops.env.rpc = Box::new(move |_, _| Ok(r2.clone()));
+            ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            ops.n4_relax = true;
+            let r = ops.lease_renew();
+            assert!(r.as_ref().is_err_and(|f| f.step == "S6"), "갱신 모르는 응답 {reply} = S6 실패: {r:?}");
             let _ = std::fs::remove_dir_all(&d);
         }
         let src = include_str!("realops.rs");

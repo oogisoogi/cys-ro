@@ -20,11 +20,19 @@ TARGETS="update_drainhold_e2e rotate_autorestore_hold"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/u1122-parity.XXXXXX")
 run_tree() { # tree tag
   local tree=$1 tag=$2 t n rc
-  : > "$OUT/$tag.txt"
+  : > "$OUT/$tag.txt"; : > "$OUT/$tag.count"
   for t in $TARGETS; do
     (cd "$tree" && nice -n 10 cargo test -q --test "$t" --no-run >/dev/null 2>&1) || { echo "u1122-flagoff-parity: $tag $t 빌드 실패" >&2; return 3; }
-    for n in $(cd "$tree" && cargo test -q --test "$t" -- --list 2>/dev/null | sed -n 's/: test$//p'); do
+    # ★codex s5-1R: 목록 수집 실패·대상별 0건 = 판정 불가(대상 하나가 통째로 빠져도 초록이 되던 구멍)
+    local names
+    names=$(cd "$tree" && cargo test -q --test "$t" -- --list 2>/dev/null) || { echo "u1122-flagoff-parity: $tag $t 목록 수집 실패" >&2; return 3; }
+    names=$(printf '%s\n' "$names" | sed -n 's/: test$//p')
+    [ -n "$names" ] || { echo "u1122-flagoff-parity: $tag $t 시험 0개" >&2; return 3; }
+    echo "$t $(printf '%s\n' "$names" | wc -l | tr -d ' ')" >> "$OUT/$tag.count"
+    for n in $names; do
       (cd "$tree" && env -u CYS_SURFACE_ID -u CYS_ROLE nice -n 10 cargo test -q --test "$t" -- --exact "$n" --test-threads=1 > "$OUT/$tag.$t.$n.log" 2>&1); rc=$?
+      # 실제로 1건이 돌았나(--exact 필터 불일치 = 0건 통과를 막음)
+      grep -qE 'test result: [A-Za-z]+\. (1 passed; 0 failed|0 passed; 1 failed)' "$OUT/$tag.$t.$n.log" || { echo "u1122-flagoff-parity: $tag $t::$n 이 1건으로 돌지 않음(rc=$rc)" >&2; return 3; }
       if [ $rc -eq 0 ]; then echo "$t::$n ok" >> "$OUT/$tag.txt"; else echo "$t::$n FAILED" >> "$OUT/$tag.txt"; fi
     done
   done
@@ -34,6 +42,8 @@ run_tree "$BASE" base || exit 3
 run_tree "$HEAD_WT" head || exit 3
 nb=$(wc -l < "$OUT/base.txt" | tr -d ' ')
 [ "$nb" -gt 0 ] || { echo "u1122-flagoff-parity: 잰 시험 0개 — 판정 불가" >&2; exit 3; }
+[ "$(wc -l < "$OUT/base.count" | tr -d ' ')" -eq "$(echo $TARGETS | wc -w | tr -d ' ')" ] || { echo "u1122-flagoff-parity: 대상 수 불일치" >&2; exit 3; }
+diff -q "$OUT/base.count" "$OUT/head.count" >/dev/null || { echo "u1122-flagoff-parity: 대상별 시험 수가 두 판에서 다름" >&2; cat "$OUT/base.count" "$OUT/head.count" >&2; exit 3; }
 echo "기준 v1.1.21($BASE) · 머리 $(git -C "$HEAD_WT" rev-parse --short=9 HEAD) · 시험 $nb개 · 로그 $OUT"
 paste -d' ' "$OUT/base.txt" "$OUT/head.txt" | awk '{printf "%-8s 1.1.21=%-6s 머리=%-6s %s\n", ($2==$4 && $1==$3) ? "같음" : "다름", $2, $4, $1}'
 if diff -q "$OUT/base.txt" "$OUT/head.txt" >/dev/null; then echo "PARITY 같음(꺼짐 = 1.1.21)"; exit 0; fi

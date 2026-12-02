@@ -13,6 +13,10 @@ step() { # 이름 명령…
   local name=$1; shift
   local t0=$SECONDS out rc
   out=$("$@" 2>&1); rc=$?
+  # ★codex s5-1R: cargo 시험 단계 = 실제로 돈 시험이 1건 이상이어야(필터 불일치 0건 = 실패)
+  case "$*" in *"cargo test"*)
+    echo "$out" | grep -qE 'test result: [A-Za-z]+\. ([1-9][0-9]* passed|[0-9]+ passed; [1-9][0-9]* failed)' || { [ $rc -eq 0 ] && rc=97; } ;;
+  esac
   printf '%-4s rc=%-3s %4ss  %s  %s\n' "$([ $rc -eq 0 ] && echo OK || echo FAIL)" "$rc" "$((SECONDS - t0))" "$name" "$(echo "$out" | grep -E 'test result:|PARITY|pass$| pass| fail' | tail -2 | tr '\n' ' ')"
   [ $rc -eq 0 ] || fail=1
 }

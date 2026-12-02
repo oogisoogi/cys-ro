@@ -45,6 +45,7 @@ G26 update::check::tests::flag_forms_parse_like_1121_1122
 G30 update::realops::tests::flag_off_runner_rpcs_like_1121_1122
 G31 update::realops::tests::flag_off_runner_rpcs_like_1121_1122
 G32 update::auto::tests::relax_of_reads_s0_flag_and_wires_runner_1122
+G34 update::realops::tests::lease_renew_at_s6_end_1122
 LIST
 # ⑵ 원본 패치 — gates.rs 한 줄을 바꿔 변이 표 시험이 붉어지는지. trap 으로 반드시 되돌린다.
 G=src/update/gates.rs

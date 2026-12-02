@@ -3,6 +3,8 @@
 // 함수 본문을 main.ts 에서 **그대로** 떼어 실행한다(deptprogresswiring.test.ts 의 load 와 같은 방식) — 소스 모양이 아니라 행동을 잰다.
 import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
+import { restartConfirmBody } from "./restartimpact"; // (cysr-1122-ui-main · E#6)
+import { pillStart } from "./restartpill"; // (cysr-1122-ui-main · E#9)
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 
@@ -22,7 +24,7 @@ function constText(name: string): string {
 
 type Call = { fn: string; args: unknown[] };
 
-function setup(answer: boolean | "never", opts: { blockedAfterModal?: boolean } = {}) {
+function setup(answer: boolean | "never", opts: { blockedAfterModal?: boolean; working?: { no: string; name: string }[] } = {}) {
   const calls: Call[] = [];
   const rec = (fn: string, ret?: unknown) => (...args: unknown[]) => {
     calls.push({ fn, args });
@@ -61,9 +63,16 @@ function setup(answer: boolean | "never", opts: { blockedAfterModal?: boolean } 
     restartResultToast: rec("restartResultToast"),
     drainVerifyNotice: () => null,
     restartContinuityToast: rec("restartContinuityToast"),
+    // (cysr-1122-ui-main · E#6) 작업 중 좌석 재료 — 기본 0 자리(= 종전 문구 그대로) · 본문 조립은 실제 순수 함수
+    restartWorkingSeats: () => opts.working ?? [],
+    restartConfirmBody,
+    // (cysr-1122-ui-main · E#9) 재시작 알림 한 장 — 장 시작은 실제 순수 함수 · 줄 넣기·끝 표시는 기록만
+    pillStart,
+    restartNote: rec("restartNote"),
+    restartPillDone: rec("restartPillDone"),
   };
   const keys = Object.keys(deps);
-  const code = `${tr.transformSync(constText("RESTART_CONFIRM_TEXT"))}\nlet rotatingDaemon = false;\n${tr.transformSync(fnText("manualRestartAllDaemons"))}\nreturn { manualRestartAllDaemons, rotating: () => rotatingDaemon };`;
+  const code = `${tr.transformSync(constText("RESTART_CONFIRM_TEXT"))}\nlet rotatingDaemon = false;\nlet restartPill = null;\n${tr.transformSync(fnText("manualRestartAllDaemons"))}\nreturn { manualRestartAllDaemons, rotating: () => rotatingDaemon };`;
   const fns = new Function(...keys, code)(...keys.map((k) => deps[k])) as { manualRestartAllDaemons: () => Promise<void>; rotating: () => boolean };
   return { fns, calls, isModalOpen: () => modalOpen };
 }
@@ -103,6 +112,18 @@ describe("↻ 재시작 단추 — 진입 확인 1회", () => {
     expect(modal).toContain('(ov.querySelector(".modal-no") as HTMLElement).focus();');
     expect(modal).toContain('if (e.key !== "Escape") return;');
     expect(modal).toContain("if (e.target === ov) done(false);");
+  });
+
+  it("(E#6) 작업 중 좌석이 있으면 박사님 문장 아래 「지금 작업 중 N자리(…)가 잠깐 멈춥니다」 1줄 · 단추·순서는 그대로", async () => {
+    const { fns, calls } = setup(false, { working: [{ no: "57", name: "master" }, { no: "58", name: "worker1" }] });
+    await fns.manualRestartAllDaemons();
+    expect(calls[0].args).toEqual([
+      "데몬을 다시 시작할까요?",
+      "일하던 자리들이 잠깐 멈췄다가 대화 기억과 함께 다시 켜집니다.\n지금 작업 중 2자리(57 master · 58 worker1)가 잠깐 멈춥니다.",
+      "다시 시작",
+      "취소",
+    ]);
+    expect(calls.map((c) => c.fn)).toEqual(["confirmModal"]); // 취소 = 여전히 아무 호출 0
   });
 
   it("답이 오기 전(모달이 떠 있는 동안)에는 아무것도 시작하지 않는다 · 교대 표지도 안 잡아 다른 길을 막지 않는다", async () => {

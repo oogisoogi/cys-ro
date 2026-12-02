@@ -292,6 +292,8 @@ import {
 import {
   toastTtl,
   toastTimerPlan,
+  toastHoverLeft,
+  toastHoverResume,
   needsExpiryBanner,
   expiryBannerText,
   pushAlarm,
@@ -306,6 +308,9 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
+import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
+import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
+import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -331,7 +336,7 @@ import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, 
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
-import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
+import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, PEEK_SCALE, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
 import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
@@ -4442,7 +4447,11 @@ function peekFit(st: PeekOpen, tries: number): void {
   const h = screen?.offsetHeight ?? 0;
   const inner = st.box.parentElement?.clientWidth ?? 0;
   const fs = Number(st.rt.term.options.fontSize);
-  const r = peekScale(inner, w, fs);
+  // (D①) 키우기 높이 상한 = 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 맨 아래 최신 출력이 칸 밖으로 밀리지 않게(peek.ts peekScale)
+  const bodyEl = st.box.parentElement?.parentElement ?? null;
+  const pad = bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingTop) + parseFloat(getComputedStyle(bodyEl).paddingBottom) : NaN;
+  const innerH = bodyEl ? bodyEl.clientHeight - (Number.isFinite(pad) ? pad : 0) : NaN;
+  const r = peekScale(inner, w, fs, PEEK_SCALE, innerH, h);
   if (!r.ok) {
     st.scale.style.transform = "";
     st.box.classList.add("peek-scroll");
@@ -7222,6 +7231,7 @@ function settleWsDelete(ws: Workspace): void {
 }
 
 async function actionNew() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 좌석을 만들지 않는다(viewkeys.ts)
   // ★P1-3: 리셋 진행/완료(래치) 중에는 새 pane 을 만들지 않는다. 종전엔 완료 후 '나중에'를
   // 고른 사용자가 + New·Split 를 눌러도 **토스트 하나 없이 무반응**이라 앱이 죽은 것처럼 보였다.
   if (daemonActionBlocked()) return;
@@ -7242,6 +7252,7 @@ async function actionNew() {
 // (v116-equalize-v2 · 박사님 결정 09-25 14:1x) 방향을 배치에 넘긴다 — "row" = 대상 창이 든 기둥 바로 오른쪽 새 기둥 ·
 //   "col" = 대상 창 바로 아래(같은 기둥 · 기둥 폭 불변). 사람이 만든 위아래 나눔은 그 뒤 열기·닫기에도 그대로 남는다.
 async function actionSplit(dir: "row" | "col") {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석 옆에 만들지 않는다
   if (daemonActionBlocked()) return; // ★P1-3: 리셋 진행/완료 중 분할 차단(무반응 금지)
   const ws = current();
   // stale focusedSid 검증 — 트리에 없는 대상을 분할하면 replaceNode가 무음 no-op 되어
@@ -7272,6 +7283,7 @@ const closingPaneKeys = new Set<string>();
 
 // 상단 「Close」·⌘W·팔레트 「패널 닫기」 세 입구가 모두 이 함수다(창 머리 × 는 따로 · 두 번 눌러 닫기 · 무변경).
 async function actionClose() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석을 닫지 않는다
   const ws = current();
   if (focusedSid == null || !ws.tree) return;
   const sid = focusedSid;
@@ -8626,27 +8638,49 @@ async function restartAllDaemons(
   return { failedDepts, deptRestoreFailed, restoreNotes };
 }
 
+// ★(TICKET=cysr-1122-ui-main · E#9 · 오르카 v1.4.284 unified pill) ↻ 재시작 알림 한 장 — 재시작 창(5분) 동안 결과를 sticky 한 장(restart-daemon)의 줄로 모은다.
+//   창 밖·다른 복원 회차·다른 재시작의 늦은 결과 = 종전 낱장 알림(빠지는 알림 0) · 판정 = restartpill.ts(순수 · 시험).
+let restartPill: RestartPill | null = null;
+let restartPillEndClock: ToastClock | undefined;
+function showRestartPill(raw?: string): void {
+  if (!restartPill) return;
+  const v = pillView(restartPill);
+  stickyToast(RESTART_PILL_ID, v.category, v.name, v.detail, undefined, raw);
+  stopToastClock(restartPillEndClock);
+  restartPillEndClock = undefined;
+  // 실패 없이 늦은 결과까지 다 왔으면 종전 「✅ 데몬 재시작 완료」 낱장과 같은 8초 뒤 걷는다(성공 장이 3분 남지 않게) · 실패 줄이 있으면 sticky 수명 그대로.
+  if (pillEnded(restartPill) && !pillFailed(restartPill)) restartPillEndClock = armToastClock(toastTtl("volatile").ttlMs, () => dismissToast(RESTART_PILL_ID));
+}
+/** 재시작 결과 한 줄 — 창 안이면 장에 넣고(같은 열쇠는 덮어씀), 아니면 종전 낱장. `at` = 이 결과를 낸 재시작의 장(다른 재시작의 늦은 결과는 낱장). */
+function restartNote(key: PillKey, category: string, name: string, detail: string, raw?: string, at?: number): void {
+  if (pillOpen(restartPill, Date.now()) && (at === undefined || restartPill.startedAt === at)) {
+    restartPill = pillSet(restartPill, key, category, pillText(name, detail));
+    showRestartPill(raw);
+  } else toast(category, name, detail, undefined, raw);
+}
+function restartPillDone(w: PillWait, at?: number): void {
+  if (!pillOpen(restartPill, Date.now()) || (at !== undefined && restartPill.startedAt !== at)) return;
+  restartPill = pillDone(restartPill, w);
+  showRestartPill();
+}
+
 function restartResultToast(failedDepts: string[], deptRestoreFailed: boolean, restoreNotes: string[] = []) {
-  if (failedDepts.length)
-    toast("health", "⚠ 일부 부서 재시작 실패", `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.`);
-  else if (deptRestoreFailed)
-    toast(
-      "health",
-      "⚠ 재시작 후 부서 복원 실패",
-      restoreNotes.length ? restoreNotes.join(" ") : "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.",
-    );
-  else toast("watchdog", "✅ 데몬 재시작 완료", "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다.");
+  const r = restartResultText(failedDepts, deptRestoreFailed, restoreNotes); // (E#9) 문구·등급 = 종전 그대로(restartpill.ts) · 장에 한 줄
+  restartNote("restart", r.category, r.name, r.detail);
 }
 
 // ★v115r5-t1 T1③: 재시작 뒤 대화 이어짐을 **실측**(phoenix 이번 회차 대조)해 새 대화로 시작한 자리만 알린다.
 // 기다리는 동안 흐름을 막지 않는다(await 하지 않고 띄운다) · 측정 불가면 말하지 않는다.
 async function restartContinuityToast(since: number) {
+  const at = restartPill?.startedAt; // (E#9) 이 결과가 속한 재시작의 장 — 그사이 새 ↻ 가 장을 바꿨으면 낱장으로
   try {
     const r = (await invoke("restart_continuity", { since, waitSecs: 120 })) as ContinuityReport;
     const n = continuityNotice(r);
-    if (n) toast("watchdog", n.title, n.body);
+    if (n) restartNote("continuity", "watchdog", n.title, n.body, undefined, at);
   } catch {
     /* 측정 불가 — 이어짐·새 대화 어느 쪽도 말하지 않는다 */
+  } finally {
+    restartPillDone("continuity", at); // 늦은 결과 하나가 왔다(없음·측정 불가 포함) — 다 오면 장 제목이 「끝」
   }
 }
 
@@ -8666,6 +8700,11 @@ const RESTART_CONFIRM_TEXT = {
   no: "취소",
 } as const;
 
+// (E#6) 지금 작업 중 좌석 — 상황판(paintStatusBoard)과 같은 재료: 준비 중이 아닌 작업공간의 좌석 줄 모델(3초 고리가 갱신).
+function restartWorkingSeats(): WorkingSeat[] {
+  return workingSeatsOf(workspaces.filter((w) => !w.pending).map((w) => seatModels.get(w.id) ?? { fixed: [], groups: [] }));
+}
+
 async function manualRestartAllDaemons() {
   // ★[F3]+A6: purge·완전 초기화 진행 중이거나 **초기화 완료 래치**가 걸렸으면 재시작을 막는다
   // (완료 후 재시작은 pack 없는 유령 데몬을 세워 "설치 직후" 계약을 무음 침식한다).
@@ -8675,15 +8714,17 @@ async function manualRestartAllDaemons() {
   //   되돌렸다. 묻는 곳은 여기 한 번뿐이다 — 드레인 뒤 부분 실패·저장 미확인 확인 창은 되살리지 않는다(V111-F4 유지).
   //   confirmModal 은 기본 초점 = 취소 · Esc·바깥 클릭 = 취소 라 무심코 친 Enter 도 재시작하지 않는다.
   //   취소면 아무 호출도 하지 않는다(rotatingDaemon 도 건드리지 않는다 — 모달이 떠 있는 동안 다른 길이 막히지 않게).
-  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, RESTART_CONFIRM_TEXT.body, RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
+  //   (TICKET=cysr-1122-ui-main · E#6) 본문 아래 「지금 작업 중 N자리(…)가 잠깐 멈춥니다」 1줄 — 상황판과 같은 좌석 줄 모델 · 0 이면 종전 문구 그대로(restartimpact.ts).
+  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, restartConfirmBody(RESTART_CONFIRM_TEXT.body, restartWorkingSeats()), RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
   // 모달이 떠 있던 사이 다른 교대·purge·초기화가 시작됐을 수 있다 — 집행 직전에 한 번 더 본다(purge 모달과 같은 TOCTOU 방어).
   if (daemonActionBlocked()) return;
   rotatingDaemon = true;
   // ★v115r5-t1 T1③: 이번 회차 대조만 읽기 위한 기준 시각(phoenix 원장 verify 단계 ts 와 같은 초 단위).
   const restartStartedAt = Date.now() / 1000;
+  restartPill = pillStart(Date.now()); // (E#9) 이번 ↻ 의 알림 한 장
   try {
     // 1) 저장 검증(drain --verify) — feature-detect. 미지원/실패 시 plain drain 폴백.
-    stickyToast("restart-daemon", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
+    restartNote("save", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
     let verify: DrainVerifyReport | null = null;
     // [F5] 폴백 사유 분기: "unsupported"(구버전 미지원) vs "verify_failed"(크래시/하드캡). 둘 다 plain
     // drain 폴백(skipDrain=false)이나 UI 문구는 정직하게 다르게 표기한다("무손실" 표현 없음).
@@ -8695,12 +8736,10 @@ async function manualRestartAllDaemons() {
       if (!fallback) throw e; // 알 수 없는 에러는 상위 catch로
     }
     if (fallback) {
-      dismissToast("restart-daemon");
       const t = drainVerifyFallbackToast(fallback);
-      toast("health", t.title, t.body);
-      stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
+      restartNote("save", "health", t.title, t.body); // (E#9) 저장 줄을 폴백 경고로 덮는다(등급 health 그대로)
+      restartNote("restart", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
       const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(false);
-      dismissToast("restart-daemon");
       restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
       void restartContinuityToast(restartStartedAt);
       return;
@@ -8710,7 +8749,7 @@ async function manualRestartAllDaemons() {
     //   재시도에서도 남으면 종전대로 재시작 뒤 알림 1줄이 정직하게 알린다.
     const retryKeys = verify ? restoringRetryKeys(verify.nodes) : [];
     if (verify && retryKeys.length) {
-      stickyToast("restart-daemon", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
+      restartNote("save", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
       await new Promise((r) => setTimeout(r, DRAIN_RESTORING_RETRY_MS));
       try {
         const again = (await invoke("drain_verify", { timeout: 20, only: retryKeys })) as DrainVerifyReport;
@@ -8724,21 +8763,21 @@ async function manualRestartAllDaemons() {
     //    저장이 되는 것도 아니다). 결과는 재시작 **뒤** 알림 한 줄로만 알린다(오너 최상위 원칙 2026-09-21:
     //    한 번 눌러 재시작까지 한 번에 · 중간에 묻는 단계 0).
     // 3) verified 재시작 — 사전 검증했으므로 rotate는 이중 drain 생략(skipDrain=true).
-    stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
+    restartNote("save", "feed", "↻ 저장 검증", "끝났습니다."); // (E#9) 진행 줄 → 결과 줄
+    restartNote("restart", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
     const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(true);
-    dismissToast("restart-daemon");
     // 재시작 창 큐 보존[A3-F3]: 인메모리 미배달 push는 재시작에 유실된다 — 정직하게 고지(무음 유실 금지).
     const pendingLost = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
     if (pendingLost > 0)
-      toast("health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
+      restartNote("lost", "health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
     restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
     // ★[V111-F4] 저장 미확인 자리는 재시작 뒤 알림 1줄로만(확인 창 폐기 · 전원 확인이면 조용히 지나간다).
     const notice = verify ? drainVerifyNotice(verify) : null;
-    if (notice) toast("health", notice.title, notice.body);
+    if (notice) restartNote("verify", "health", notice.title, notice.body);
     void restartContinuityToast(restartStartedAt);
   } catch (e) {
-    dismissToast("restart-daemon");
-    toast("health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", undefined, String(e));
+    restartNote("restart", "health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", String(e));
+    restartPillDone("continuity"); // 이어짐 실측은 부르지 않았다 — 기다리지 않는다
   } finally {
     rotatingDaemon = false;
   }
@@ -9194,7 +9233,9 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
       //   같은 일을 하는 이 경로가 조용히 남는다(B22 의 구조). daemonActionBlocked 도 launchDept 가 건다.
       { id: "act:dept", title: "부서 워크스페이스 추가 (독립 부서장·전용 데몬)", keywords: "dept workspace 부서 부서장 master", action: () => { void launchDept(); } },
     );
-  return items;
+  // (TICKET=cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 포커스 좌석을 만들거나 닫는 항목(새 탭·분할·패널 닫기)을 내지 않는다(viewkeys.ts 전수 표)
+  const workVisible = workRuntimeWanted();
+  return items.filter((it) => !seatPaletteHidden(it.id, workVisible));
 }
 
 let paletteOpen = false;
@@ -10002,13 +10043,71 @@ function toast(category: string, name: string, detail: string, onClick?: () => v
   }
   addToastCloseButton(el);
   box.appendChild(el);
-  setTimeout(() => el.remove(), toastTtl("volatile").ttlMs);
+  armToastClock(toastTtl("volatile").ttlMs, () => el.remove()); // (E#4) 마우스가 토스트 칸 위에 있으면 멈춤
+}
+
+// ★(TICKET=cysr-1122-ui-main · E#4 · 오르카 #51229) 토스트 칸(#toasts) 위에 마우스가 있는 동안 **모든** 토스트의 사라짐 타이머를 멈추고,
+//   떠나면 남은 시간(최소 HOVER_RESUME_MIN_MS · toastttl.ts)으로 다시 건다. 한 장만 멈추면 다른 장이 사라지며 목록이 밀려 읽던 장이
+//   마우스 밑에서 빠진다 → 칸 전체를 멈춘다. 크기·배치·클래스는 바꾸지 않는다(오르카 #51229 = 마우스 고정과 배치 변화가 겹친 흔들림 사고).
+//   지속형 만료 OS 배너(needsExpiryBanner)도 이 타이머 끝에서만 나가므로 마우스가 있는 동안엔 나가지 않는다.
+type ToastClock = { fire: () => void; deadline: number; left: number | null; timer: ReturnType<typeof setTimeout> | null };
+const toastClocks = new Set<ToastClock>();
+let toastsHovered = false;
+let toastHoverWired = false;
+function pauseToastClocks(): void {
+  toastsHovered = true;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.timer === null) continue;
+    clearTimeout(c.timer);
+    c.timer = null;
+    c.left = toastHoverLeft(c.deadline, now);
+  }
+}
+function resumeToastClocks(): void {
+  toastsHovered = false;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.left === null) continue;
+    const ms = toastHoverResume(c.left);
+    c.left = null;
+    c.deadline = now + ms;
+    c.timer = setTimeout(c.fire, ms);
+  }
+}
+function armToastClock(ms: number, fire: () => void): ToastClock {
+  const box = document.getElementById("toasts");
+  if (box && !toastHoverWired) {
+    toastHoverWired = true;
+    // 키보드만 쓰는 사람도 같은 동작(WCAG 2.2.1): 칸 안 단추(× 등)에 초점이 있는 동안도 멈춘다 — 마우스·초점 둘 다 떠나야 다시 줄어든다.
+    box.addEventListener("mouseenter", pauseToastClocks);
+    box.addEventListener("mouseleave", () => {
+      if (!box.contains(document.activeElement)) resumeToastClocks();
+    });
+    box.addEventListener("focusin", pauseToastClocks);
+    box.addEventListener("focusout", (e) => {
+      if (!box.contains((e as FocusEvent).relatedTarget as HTMLElement | null) && !box.matches(":hover")) resumeToastClocks();
+    });
+  }
+  // 칸 위에 있다고 기억하는데 실제로는 마우스도 초점도 없으면(마지막 장이 × 로 닫혀 칸이 사라진 뒤 등 — 떠남 사건이 안 올 수 있다) 먼저 풀어 준다:
+  //   멈춘 채 영영 안 사라지는 토스트 0(오너 요구 「종류 불문 소멸」).
+  if (toastsHovered && !(box?.matches(":hover") || box?.contains(document.activeElement))) resumeToastClocks();
+  const c: ToastClock = { fire: () => { toastClocks.delete(c); fire(); }, deadline: Date.now() + ms, left: null, timer: null };
+  if (toastsHovered) c.left = ms;
+  else c.timer = setTimeout(c.fire, ms);
+  toastClocks.add(c);
+  return c;
+}
+function stopToastClock(c: ToastClock | undefined): void {
+  if (!c) return;
+  if (c.timer !== null) clearTimeout(c.timer);
+  toastClocks.delete(c);
 }
 
 // 지속형(sticky) 토스트 — id로 갱신/제거하고, 갱신마다 TTL 타이머가 리셋된다(debounce).
 // 완료·실패 때 dismissToast로 내리는 기존 계약은 그대로 유지되고, 페어가 유실돼도
 // TTL이 최후 방어선으로 화면을 정리한다(구 구현은 타이머가 없어 영구 잔존했다).
-const stickyToasts = new Map<string, { el: HTMLElement; timer: ReturnType<typeof setTimeout> }>();
+const stickyToasts = new Map<string, { el: HTMLElement; clock: ToastClock }>(); // (E#4) 타이머 = 마우스가 칸 위에 있으면 멈추는 시계
 const starvedLastKey = new Map<string, string>();
 const starvedLastPopAt = new Map<string, { wall: number; mono: number }>();
 
@@ -10019,7 +10118,7 @@ function stickyToast(id: string, category: string, name: string, detail: string,
   const box = document.getElementById("toasts")!;
   const prev = stickyToasts.get(id);
   const plan = toastTimerPlan("sticky", id, !!prev);
-  if (prev && plan.clearPrevious) clearTimeout(prev.timer);
+  if (prev && plan.clearPrevious) stopToastClock(prev.clock);
   let el = prev?.el;
   if (!el) {
     el = document.createElement("div");
@@ -10041,15 +10140,15 @@ function stickyToast(id: string, category: string, name: string, detail: string,
         onClick();
       }
     : null;
-  const timer = setTimeout(() => {
+  const clock = armToastClock(plan.ttlMs, () => {
     dismissToast(id);
     // 고위험 실패(purge-fail-* 등)는 조용히 사라지지 않는다 — OS 배너로 1회 보강(D2b 계승).
     if (needsExpiryBanner(id)) {
       const b = expiryBannerText(name, detail);
       osBanner(b.title, b.body);
     }
-  }, plan.ttlMs);
-  stickyToasts.set(id, { el, timer });
+  });
+  stickyToasts.set(id, { el, clock });
 }
 
 /// ★(0.14.41 · U14) 시스템 설정의 해당 화면 열기 — target 은 고정 목록(Rust 쪽 고정 URL 표와 짝).
@@ -10061,7 +10160,7 @@ function openPrivacySettings(target: PrivacyTarget): void {
 function dismissToast(id: string) {
   const t = stickyToasts.get(id);
   if (t) {
-    clearTimeout(t.timer); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
+    stopToastClock(t.clock); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
     t.el.remove();
     stickyToasts.delete(id);
   }
@@ -10970,13 +11069,22 @@ async function start() {
       briefGate.restoreFinished = true;
       maybeShowRestoreBrief(); // ★v115-restore(B5): 드레인 저장·복원이 끝난 뒤의 작업기록으로 카드를 짓는다
     }
+    // (E#9) ↻ 재시작 창 안의 같은 회차 복원이면 재시작 알림 장에 줄로 모은다(아니면 종전 낱장 그대로 · restartpill.ts pillTakesRestore).
+    const pillTk = pillTakesRestore(restartPill, Date.now(), p.round);
+    if (pillTk.take) restartPill = pillTk.pill;
     if (p.phase === "start") {
-      stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      if (pillTk.take && restartPill) {
+        restartPill = pillWait(restartPill, "restore");
+        restartNote("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      } else stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
     } else if (p.phase === "done") {
       dismissToast("restore");
       // ★seatkeep-t1(codex 3R ④): 알림 한 장 고르기 = restoredone.ts(순수 · 시험) — 부서 확인 못 함(pending)이면 「완료」 대신 「진행 중」.
       const done = restoreDoneToast(p);
-      toast(done.category, done.name, done.detail);
+      if (pillTk.take) {
+        restartNote("restore", done.category, done.name, done.detail);
+        restartPillDone("restore");
+      } else toast(done.category, done.name, done.detail);
       // ★(v112-restore ①) 카드는 앱 시작 직후 뜨고 복원 주입은 그 뒤 끝난다 — 미제출 실측 자리는
       //   복원이 끝난 이 시점에 알림 1줄로 정직하게 알린다(묻지 않는다 · 자동 조치는 이미 1회 했다).
       void (async () => {
@@ -10985,12 +11093,11 @@ async function start() {
             surfaces: { surface_id: number; role: string | null; exited: boolean }[];
           };
           const roles = await readUnsubmittedRoles(r.surfaces, String(await invoke("home_dir_path")));
-          if (roles.length)
-            toast(
-              "health",
-              "⚠ 안내가 전달되지 않은 창",
-              `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`,
-            );
+          if (roles.length) {
+            const body = `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`;
+            if (pillTk.take) restartNote("unsubmitted", "health", "⚠ 안내가 전달되지 않은 창", body); // (E#9) 창이 닫혔으면 restartNote 가 낱장으로 낸다
+            else toast("health", "⚠ 안내가 전달되지 않은 창", body);
+          }
         } catch {
           /* 조회 실패 — 카드 쪽 표기가 남는다 */
         }
@@ -11007,9 +11114,16 @@ async function start() {
       void refreshPaneTitles();
     } else if (p.phase === "error") {
       dismissToast("restore");
-      toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
-      // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
-      if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      if (pillTk.take) {
+        // (E#9) 같은 두 줄을 재시작 알림 장에 — 등급 health 그대로(장 제목이 「확인할 것이 있어요」)
+        restartNote("restore", "health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        if (p.depts_unreadable) restartNote("restoreDepts", "health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+        restartPillDone("restore");
+      } else {
+        toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
+        if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      }
     } else if (p.phase === "skip" && p.detail && !p.dept) {
       // ★D5-b(2026-09-17 4라운드): 전건 보류(부서 레지스트리 판독 실패 · 삭제 기록 미조회)는 부서별 skip(dept 필드 有 ·
       //   done 집계로 충분)과 달리 사용자가 알아야 한다 — 종전엔 Rust 가 emit 해도 여기서 버려 무음이었다. 복원 1회당 최대 2건.
@@ -12343,6 +12457,8 @@ window.addEventListener("keydown", (e) => {
   if (document.querySelector(".modal-overlay")) return;
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
+  // (TICKET=cysr-1122-ui-main · E#1) 대화 화면이 떠 있는 동안 ⌘W·⌘T·⌘D·⌘⇧D 는 보이지 않는 작업 좌석을 닫거나 만들지 않는다(VM 실측 · viewkeys.ts)
+  if (seatShortcutBlocked(e.key, workRuntimeWanted())) return void e.preventDefault();
   // (ChatGPT F4) 좌석 이름 편집 중 — 아래가 처리하는 단축키면 편집을 먼저 확정한다(blur → 확정 처리기 → 밀린 render 1회) · 그래야 단축키가 바꾼 화면이
   //   이름 편집에 묶여 옛 화면으로 남지 않는다(focus_gate ⑮ ⌘T). 편집 칸의 글자 단축키(⌘A·⌘C·⌘V·⌘Z 등)는 건드리지 않는다.
   if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) endPaneTitleEdit();

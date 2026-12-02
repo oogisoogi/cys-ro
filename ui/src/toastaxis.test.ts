@@ -758,8 +758,8 @@ const KEPT_SITES: KeptSite[] = [
 // ★v0.14.51 편입: 우리 main.ts 로 재기준선(같은 bodyPrint) — toast/stickyToast/recordAlarm 은 우리 D4 #14 `raw` 인자(원문은 「자세히」 안쪽 · setToastRaw · RAW_DETAIL_LABEL)
 //   와 stickyToast 클릭 핸들러 표기 차이로 원작자 값(0112c5af32addf86 · 08c33dfc6cb3ae9f · fbca511a1e48fe1a)과 다르다. 가드·조기 반환 추가는 아니다(아래 「통짜 가드 없음」 시험이 따로 본다). osBanner 는 원작자 값 그대로.
 const SINK_BODY_PINS: Record<string, string> = {
-  toast: "314fce42c639cfb4",
-  stickyToast: "3f5673c93dd930dc",
+  toast: "888ad197fabff492", // (cysr-1122-ui-main · E#4) 수명 타이머 = 마우스 칸 위 멈춤 시계(armToastClock)
+  stickyToast: "a6231413ed36cea6", // (cysr-1122-ui-main · E#4) 같은 시계(armToastClock·stopToastClock)
   osBanner: "0c60fbe8ba648c4a",
   recordAlarm: "0a201d6f47a90188",
 };

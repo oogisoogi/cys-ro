@@ -770,6 +770,9 @@ impl Ops for RealOps {
         let t1 = self.q1.clone().ok_or_else(|| fail(ErrCode::RotateFailed, "S5", "S3 토큰 없음"))?;
         let why = super::quiesce::recheck_diff(&t1, &t2);
         if why.is_empty() {
+            // ★1.1.22(TICKET=cysr-1122-gates-1202 · 안 A · master#b508beae): S3 정비 모드로 스케줄러가 언 **뒤** 지금 도는 일정 명령 0 확인 —
+            //   관문(run_check)~S3 사이에 뜬 명령도 여기서 잡는다. S8b 는 데몬이 S7 에서 이미 멈춰 물을 수 없다. 모름 = 실패(일시 · 백오프).
+            s5_schedule_idle((self.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
             self.q1 = Some(t2);
             Ok(())
         } else {
@@ -1484,6 +1487,17 @@ impl RealOps {
         load_installer_manifest(&self.installers_dir(j.from_release_seq))
             .map(|m| super::payload::verify_install(&self.env.install_dir, &m, None).ok())
             .unwrap_or(false)
+    }
+}
+
+/// ★1.1.22(cysr-1122-gates · 안 A): S5 의 「지금 도는 일정 명령 0」 판정(순수) — 데몬 `schedule.status` 의 `running_commands`.
+/// 0 = 통과 · >0 = 실패 · RPC 실패·칸 없음(옛 데몬)·null(기록 판독 불가) = 실패(모름 = 안 바꿈). 뮤턴트 G9 = 「모름 = 통과」.
+pub(crate) fn s5_schedule_idle(v: Result<Value, String>) -> Result<(), String> {
+    match v.ok().and_then(|v| v.get("running_commands").and_then(|x| x.as_u64())) {
+        Some(0) => Ok(()),
+        Some(n) => Err(format!("일정 명령 실행 중 {n}개")),
+        None if super::mutant("G9") => Ok(()),
+        None => Err("일정 명령 실행 수 모름".into()),
     }
 }
 
@@ -2216,6 +2230,34 @@ mod tests {
     /// 재구성 종단 시험 틀: 격리 갱신 폴더·`~/.cys`·가짜 `cys`(인자를 기록하고 rc 0) · 상담소 = 격리. ★5판: 본부 데몬 = `<d>/daemon.up`
     /// 파일(있음 = 살아 있음 · 처음엔 있음) — 가짜 `cys rotate --stop-only` 가 지우고 `rotate`(재기동)가 만든다 · `system.identify` 가 그것을 본다.
     #[cfg(unix)]
+    /// ★1.1.22(cysr-1122-gates · 안 A): S5 「지금 도는 일정 명령 0」 — 표 + RealOps 재확인 길(토큰 같음 · 명령 1 = S5 실패 · 0 = 통과 · 모름 = 실패).
+    /// 실패 뒤 되감김(정비 모드 해제·스테이지 삭제·옛 데몬) = 기존 `runner::tests::early_failure_defers_and_s7_failure_restarts_old_daemon`.
+    #[test]
+    fn s5_recheck_requires_no_running_schedule_commands_1122() {
+        assert_eq!(s5_schedule_idle(Ok(json!({"jobs": [], "running_commands": 0}))), Ok(()));
+        assert_eq!(s5_schedule_idle(Ok(json!({"running_commands": 2}))), Err("일정 명령 실행 중 2개".into()));
+        for v in [Ok(json!({"jobs": []})), Ok(json!({"running_commands": null})), Ok(json!({"running_commands": "0"})), Err("데몬 없음".to_string())] {
+            assert!(s5_schedule_idle(v.clone()).is_err(), "모름 = 실패: {v:?}");
+        }
+        let tok = json!({"txn_id": "t", "gen": 1, "hold_seq": 0, "seats": []});
+        for (running, ok) in [(json!(0), true), (json!(1), false), (serde_json::Value::Null, false)] {
+            let (d, _upd, _root, mut ops) = recon_rig("s5run");
+            let (tok2, r2) = (tok.clone(), running.clone());
+            ops.env.rpc = Box::new(move |m, _| match m {
+                "update.seat_token" => Ok(tok2.clone()),
+                "schedule.status" => Ok(json!({"jobs": [], "running_commands": r2.clone()})),
+                other => Err(format!("rpc {other}")),
+            });
+            ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            let r = ops.recheck(&super::super::journal::Journal::new("0123456789abcdef0123456789abcdef", 1));
+            assert_eq!(r.is_ok(), ok, "running_commands={running}: {r:?}");
+            if let Err(f) = r {
+                assert_eq!(f.step, "S5");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     pub(crate) fn recon_rig(tag: &str) -> (PathBuf, PathBuf, PathBuf, RealOps) {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("cys-u2-{tag}-{}", std::process::id()));

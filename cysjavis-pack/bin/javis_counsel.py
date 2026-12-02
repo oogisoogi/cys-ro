@@ -1087,6 +1087,8 @@ def prune_signals(cfg, now=None, wait_s=LOCK_WAIT_S):
         lines = _raw_signal_lines(path)
         if lines is None:
             return None                        # 읽기 실패 — 아무것도 안 고친다(다음 판)
+        if not lines:
+            return 0                           # 빈 것으로 읽힘(잠금 안 exists 일시 False 등) = 쓰지 않는다(815 J2 · 덮어 지움 0)
         kept = []
         for raw in lines:
             try:

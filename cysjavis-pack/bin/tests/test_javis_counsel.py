@@ -2108,6 +2108,126 @@ class LockOrder1122(HelpFixture):
         self.assertEqual(sorted(set(calls)), ["CONFIG_LOCK", "HELP_LOCK", "SIGNALS_LOCK"], calls)
         self.assertEqual(jc.LOCK_RANK, {jc.HELP_LOCK: 0, jc.SIGNALS_LOCK: 1, jc.CONFIG_LOCK: 2})
 
+
+class Verify1122(HelpFixture):
+    """독립 적대 검증 r1(815 · VERIFY-agora-path-r1.md) J1~J4 — 끈 뒤 전송 0 · 정리 읽기 실패 문 · help.lock 행동."""
+
+    def turn_off_now(self):
+        jc._write_auto(self.cfg, False, due="ff" * 8)               # 사용자가 「자동 보고 끄기」를 누른 순간(설정 문서 한 번 쓰기)
+
+    def test_j1a_off_before_signal_send_sends_nothing(self):
+        """J1(신호) — help 머리 확인을 지난 뒤 신호를 보내기 직전에 끄기 → 신호 0 · 일일 0(변이 N1·N1b·N15 붉음)."""
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row("2026-10-22T00:10:00.000Z"))
+        real = jc._signal_rows
+
+        def rows_then_off(*a, **k):
+            out = real(*a, **k)
+            self.turn_off_now()
+            return out
+        jc._signal_rows = rows_then_off
+        try:
+            self.run_help()
+        finally:
+            jc._signal_rows = real
+        self.assertEqual(self.got, [], "끈 뒤에 보냈다")
+        self.assertEqual(self.help_state(), {})
+
+    def test_j1b_off_during_signal_send_stops_the_daily(self):
+        """J1(일일) — 신호를 보내는 도중(서버가 받는 사이) 끄기 → 이미 나간 신호 1통뿐 · 일일 0(변이 N1b·N15 붉음)."""
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row("2026-10-22T00:10:00.000Z"))
+        real = jc._help_post
+
+        def post_then_off(body):
+            out = real(body)
+            if body.get("kind") == "signal":
+                self.turn_off_now()
+            return out
+        jc._help_post = post_then_off
+        try:
+            self.run_help()
+        finally:
+            jc._help_post = real
+        self.assertEqual(self.kinds(), ["signal"], "끈 뒤에 일일을 보냈다")
+        self.assertNotIn("daily_day", self.help_state())
+
+    def put_line(self):
+        line = jc.serialize(jc.make_row("worker", "hook.h", "hook.rc1", now=time.time() - 60, version="1.1.21")).rstrip("\n")
+        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
+        with open(self.sig_path(), "w", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+        return line
+
+    def test_j2_exists_flicker_inside_lock_never_empties_the_file(self):
+        """J2 — 잠금 안에서 exists() 가 잠깐 False(→ 빈 목록) 여도 파일을 빈 내용으로 덮지 않는다."""
+        line = self.put_line()
+        real = os.path.exists
+        calls = {"n": 0}
+
+        def flicker(path):
+            if str(path).endswith("signals.jsonl"):
+                calls["n"] += 1
+                if calls["n"] == 2:                                   # 1 = 잠금 앞 확인 · 2 = 잠금 안 읽기
+                    return False
+            return real(path)
+        jc.os.path.exists = flicker
+        try:
+            self.assertEqual(jc.prune_signals(self.cfg), 0)
+        finally:
+            jc.os.path.exists = real
+        self.assertGreaterEqual(calls["n"], 2, "주입이 대상을 안 지났다")
+        self.assertEqual(self.sig_lines(), [line], "빈 것으로 읽고 실제 줄을 덮어 지웠다")
+
+    def test_j3_first_read_fails_second_succeeds_keeps_lines_any_os(self):
+        """J3 — codex 4R 꼴 그대로: 정리의 첫 읽기만 실패(윈 공유 위반 꼴)·비교 읽기는 성공 → 줄 보존 · None(플랫폼 무관 · chmod 0 아님)."""
+        line = self.put_line()
+        import builtins
+        real = builtins.open
+        calls = {"n": 0}
+
+        def flaky(path, mode="r", *a, **k):
+            if str(path).endswith("signals.jsonl") and "b" in mode and "r" in mode:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError(13, "sharing violation")
+            return real(path, mode, *a, **k)
+        jc.open = flaky                                               # 모듈 이름 공간에서만 가로챈다
+        try:
+            self.assertIsNone(jc.prune_signals(self.cfg))
+        finally:
+            del jc.open
+        self.assertEqual(calls["n"], 1, "첫 읽기 실패 뒤 다시 쓰려고 비교 읽기를 했다")
+        self.assertEqual(self.sig_lines(), [line])
+
+    def test_j4_help_lock_held_elsewhere_skips_at_once(self):
+        """J4 — 다른 판이 help.lock 을 쥐고 있으면 기다리지 않고 곧장 busy · 요청 0(변이 N5 = 600초 기다림 붉음)."""
+        self.put_id()
+        self.put_facts()
+        lock = os.path.join(self.cfg, "counsel", "help.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        p = subprocess.Popen([sys.executable, "-c",
+                              "import sys; sys.dont_write_bytecode=True; sys.path.insert(0, sys.argv[1]); import javis_counsel as jc;"
+                              "fh = jc._acquire(sys.argv[2], 10); print('held', flush=True); sys.stdin.readline()", BIN, lock],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        out = {}
+        try:
+            self.assertEqual(p.stdout.readline().strip(), b"held")
+            th = threading.Thread(target=lambda: out.setdefault("r", self.run_help()), daemon=True)
+            t0 = time.monotonic()
+            th.start()
+            th.join(5)
+            took = time.monotonic() - t0
+        finally:
+            p.stdin.close()
+            p.wait(timeout=30)
+            p.stdout.close()
+        self.assertEqual(out.get("r"), "busy", "쥔 판을 기다렸다(%.1f초)" % took)
+        self.assertLess(took, 5)
+        self.assertEqual(self.got, [])
+
 def secrets_hex():
     import secrets
     return secrets.token_hex(16)

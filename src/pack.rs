@@ -15775,7 +15775,8 @@ mod tests {
 
     /// ★T3(agora-t3-pack-collector · 리뷰 ⑧): 팩 schedule.json 의 `agora-counsel` 잡 — U1 적재 게이트(`update::sched::validate_job`)
     /// 를 통과하고, 갱신 두 레인(MergeUser = 사용자 수정본 항목 병합 · RefreshUser = 미수정 갱신)이 파일을 **다시 직렬화해 써도**
-    /// `bulk:false`·`publish:true` 가 남는다(+ U1 이행 `migrate_schedule_file` 이 그 잡을 건드리지 않는다).
+    /// `bulk:false`·`publish:false` 가 남는다(+ U1 이행 `migrate_schedule_file` 이 그 잡을 건드리지 않는다).
+    /// ★1.1.22(TICKET=cysr-1122-gates-1202 · master#16c5c37a ⑤): `publish` 뜻 재정의 — 기기 상태 우편은 외부 발행이 아니다(true → false).
     #[test]
     fn t3_agora_counsel_job_flags_survive_merge_and_refresh() {
         use crate::update::sched::{job_flags, migrate_schedule_file, validate_job, JobFlags};
@@ -15787,7 +15788,7 @@ mod tests {
             v["jobs"].as_array().expect("jobs 배열").iter()
                 .find(|j| j["id"] == "agora-counsel").cloned().expect("agora-counsel 잡 부재")
         };
-        let want = JobFlags { bulk: false, publish: true };
+        let want = JobFlags { bulk: false, publish: false };
         // (a) 임베드 그대로 — U1 적재 게이트 통과 · 판정값.
         let job = ours(embed);
         validate_job(&job).expect("U1 validate_job 이 agora-counsel 을 거부했다");
@@ -15826,7 +15827,7 @@ mod tests {
             }
             let job = ours(&disk);
             assert_eq!((job["bulk"].clone(), job["publish"].clone()),
-                       (serde_json::json!(false), serde_json::json!(true)), "{lane}: 칸이 파일 왕복에서 사라졌다");
+                       (serde_json::json!(false), serde_json::json!(false)), "{lane}: 칸이 파일 왕복에서 사라졌다");
             validate_job(&job).unwrap_or_else(|e| panic!("{lane}: {e}"));
             // U1 이행(1.1.8 첫 기동) — 이미 bool 인 칸은 건드리지 않는다.
             let rep = migrate_schedule_file(&path).unwrap();

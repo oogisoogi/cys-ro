@@ -44,7 +44,7 @@ nb=$(wc -l < "$OUT/base.txt" | tr -d ' ')
 [ "$nb" -gt 0 ] || { echo "u1122-flagoff-parity: 잰 시험 0개 — 판정 불가" >&2; exit 3; }
 [ "$(wc -l < "$OUT/base.count" | tr -d ' ')" -eq "$(echo $TARGETS | wc -w | tr -d ' ')" ] || { echo "u1122-flagoff-parity: 대상 수 불일치" >&2; exit 3; }
 diff -q "$OUT/base.count" "$OUT/head.count" >/dev/null || { echo "u1122-flagoff-parity: 대상별 시험 수가 두 판에서 다름" >&2; cat "$OUT/base.count" "$OUT/head.count" >&2; exit 3; }
-echo "기준 v1.1.21($BASE) · 머리 $(git -C "$HEAD_WT" rev-parse --short=9 HEAD) · 시험 $nb개 · 로그 $OUT"
+echo "기준 v1.1.21($BASE) · 머리 $(git -C "$HEAD_WT" rev-parse --short=9 HEAD) · 시험 ${nb}개 · 로그 $OUT"
 paste -d' ' "$OUT/base.txt" "$OUT/head.txt" | awk '{printf "%-8s 1.1.21=%-6s 머리=%-6s %s\n", ($2==$4 && $1==$3) ? "같음" : "다름", $2, $4, $1}'
 if diff -q "$OUT/base.txt" "$OUT/head.txt" >/dev/null; then echo "PARITY 같음(꺼짐 = 1.1.21)"; exit 0; fi
 echo "PARITY 다름 — 위 「다름」 줄 · 로그 $OUT"; exit 1

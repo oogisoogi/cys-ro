@@ -10074,12 +10074,19 @@ function armToastClock(ms: number, fire: () => void): ToastClock {
   const box = document.getElementById("toasts");
   if (box && !toastHoverWired) {
     toastHoverWired = true;
+    // 키보드만 쓰는 사람도 같은 동작(WCAG 2.2.1): 칸 안 단추(× 등)에 초점이 있는 동안도 멈춘다 — 마우스·초점 둘 다 떠나야 다시 줄어든다.
     box.addEventListener("mouseenter", pauseToastClocks);
-    box.addEventListener("mouseleave", resumeToastClocks);
+    box.addEventListener("mouseleave", () => {
+      if (!box.contains(document.activeElement)) resumeToastClocks();
+    });
+    box.addEventListener("focusin", pauseToastClocks);
+    box.addEventListener("focusout", (e) => {
+      if (!box.contains((e as FocusEvent).relatedTarget as HTMLElement | null) && !box.matches(":hover")) resumeToastClocks();
+    });
   }
-  // 마우스가 칸 위에 있다고 기억하는데 실제로는 아니면(마지막 장이 × 로 닫혀 칸이 사라진 뒤 등 — 떠남 사건이 안 올 수 있다) 먼저 풀어 준다:
+  // 칸 위에 있다고 기억하는데 실제로는 마우스도 초점도 없으면(마지막 장이 × 로 닫혀 칸이 사라진 뒤 등 — 떠남 사건이 안 올 수 있다) 먼저 풀어 준다:
   //   멈춘 채 영영 안 사라지는 토스트 0(오너 요구 「종류 불문 소멸」).
-  if (toastsHovered && !box?.matches(":hover")) resumeToastClocks();
+  if (toastsHovered && !(box?.matches(":hover") || box?.contains(document.activeElement))) resumeToastClocks();
   const c: ToastClock = { fire: () => { toastClocks.delete(c); fire(); }, deadline: Date.now() + ms, left: null, timer: null };
   if (toastsHovered) c.left = ms;
   else c.timer = setTimeout(c.fire, ms);

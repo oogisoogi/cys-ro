@@ -28,14 +28,19 @@ function fnText(name: string): string {
 function setup() {
   const clock = { now: 1_000_000 };
   const timers: { fn: () => void; ms: number; cleared: boolean; at: number }[] = [];
+  const doc = { activeElement: null as unknown, getElementById: (id: string) => (id === "toasts" ? box : null) };
+  const BTN = { tag: "toast-x" }; // 칸 안의 × 단추(초점 대상)
   const box = {
     hovered: false,
-    listeners: {} as Record<string, (() => void)[]>,
-    addEventListener(t: string, f: () => void) {
+    listeners: {} as Record<string, ((e?: unknown) => void)[]>,
+    addEventListener(t: string, f: (e?: unknown) => void) {
       (this.listeners[t] ??= []).push(f);
     },
     matches(sel: string) {
       return sel === ":hover" && this.hovered;
+    },
+    contains(n: unknown) {
+      return n === BTN;
     },
     enter() {
       this.hovered = true;
@@ -45,9 +50,17 @@ function setup() {
       this.hovered = false;
       for (const f of this.listeners.mouseleave ?? []) f();
     },
+    focusIn() {
+      doc.activeElement = BTN;
+      for (const f of this.listeners.focusin ?? []) f({ relatedTarget: null });
+    },
+    focusOut() {
+      doc.activeElement = null;
+      for (const f of this.listeners.focusout ?? []) f({ relatedTarget: null });
+    },
   };
   const deps: Record<string, unknown> = {
-    document: { getElementById: (id: string) => (id === "toasts" ? box : null) },
+    document: doc,
     setTimeout: (fn: () => void, ms: number) => (timers.push({ fn, ms, cleared: false, at: clock.now }), timers.length - 1),
     clearTimeout: (h: number) => {
       if (timers[h]) timers[h].cleared = true;
@@ -118,6 +131,19 @@ describe("main.ts 실제 본문 — 토스트 칸 마우스 멈춤", () => {
     box.hovered = false; // 떠남 사건 없이 마우스가 칸 밖(마지막 장이 × 로 닫혀 칸이 접힘)
     fns.armToastClock(8_000, () => undefined);
     expect(live().length).toBe(2);
+  });
+
+  test("(키보드) 칸 안 × 단추에 초점이 있는 동안도 멈춤 · 초점이 떠나면 재개 · 마우스와 초점이 겹치면 둘 다 떠나야 재개", () => {
+    const { fns, clock, box, live } = setup();
+    fns.armToastClock(8_000, () => undefined);
+    clock.now += 1_000;
+    box.focusIn();
+    expect(live()).toEqual([]);
+    box.enter();
+    box.leave(); // 마우스는 떠났지만 초점이 남음 → 그대로 멈춤
+    expect(live()).toEqual([]);
+    box.focusOut();
+    expect(live().map((t) => t.ms)).toEqual([7_000]);
   });
 
   test("멈춘 시계를 stopToastClock 으로 걷으면(× 닫기·같은 id 갱신) 떠날 때 다시 걸리지 않는다", () => {

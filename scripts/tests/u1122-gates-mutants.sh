@@ -57,5 +57,37 @@ G5#s.quiet_secs >= N1_QUIET_SECS#s.quiet_secs < N1_QUIET_SECS
 G6#Some(if os < N2_HUMAN_IDLE_SECS {#Some(if os < 0 {
 G7#Some(if q > 0 || h > 0 {#Some(if h > 0 {
 LIST
+# ⑶ 원본 패치 — cysd 실행 중 원장(codex 2R 사건열 ①②③⑤ 고침) · 옛 결함을 되살리면 실패 주입·상태 전이 시험이 붉어지는지.
+S=src/bin/cysd/schedule.rs
+restore_s() { git checkout -- "$S"; }
+trap 'restore; restore_s' EXIT
+greenb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 'test result: ok. 1 passed'; }
+redb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 'test result: FAILED'; }
+while IFS='#' read -r id test from to; do
+  [ -z "$id" ] && continue
+  full=schedule::tests::$test
+  from=$(printf '%b' "$from"); to=$(printf '%b' "$to")
+  grep -qF -- "$(printf '%s' "$from" | head -1)" "$S" || { echo "BAD  $id 패치 자리 없음"; fail=1; continue; }
+  if greenb "$full"; then g=0; else g=1; fi
+  python3 - "$S" "$from" "$to" <<'PY'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p, encoding="utf-8").read()
+assert s.count(a) == 1, a
+open(p, "w", encoding="utf-8").write(s.replace(a, b))
+PY
+  if redb "$full"; then r=1; else r=0; fi
+  restore_s
+  verdict "$id" "$test (schedule.rs 패치)" "$g" "$r"
+done <<'LIST'
+G10#admit_fire_pending_before_freeze_check_1122#let p = m.pending.iter().filter(|(_, t)| now - *t < RUNNING_STALE_SECS).count();#let p = 0usize;
+G11#admit_fire_pending_before_freeze_check_1122#    let g = PendingGuard::new(l, now);\n    if frozen() {#    if frozen() {\n        return None;\n    }\n    let g = PendingGuard::new(l, now);\n    if false {
+G12#running_ledger_task_cancel_keeps_live_child_1122#if !reaped && alive(pid) {#if false {
+G13#running_ledger_corrupt_keeps_live_and_quarantines_1122#        let mut m = self.lock();\n        m.live.push(#        let mut m = self.lock();\n        if m.path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Vec<RunningEntry>>(&b).ok()).is_none() { m.live.clear(); }\n        m.live.push(
+G14#running_ledger_write_failure_is_not_zero_1122#        m.live.push(RunningEntry { pid, job_id: job_id.to_string(), started_at: now });\n        Self::persist(&mut m, now, alive);#        m.live.push(RunningEntry { pid, job_id: job_id.to_string(), started_at: now });\n        if !Self::persist(&mut m, now, alive) { m.live.pop(); }
+G15#running_ledger_corrupt_keeps_live_and_quarantines_1122#        if tmp.exists() {#        if false {
+G16#running_ledger_write_failure_is_not_zero_1122#            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);#            m.unknown_until = m.unknown_until.max(now);
+G17#running_ledger_corrupt_keeps_live_and_quarantines_1122#let moved = std::fs::rename(&path, &q).is_ok();#let moved = false;
+LIST
 [ -z "$(git status --porcelain -- src)" ] || { echo "u1122-gates-mutants: 되돌림 실패 — src/ 가 더럽다" >&2; exit 2; }
 exit $fail

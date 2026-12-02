@@ -111,6 +111,9 @@ pub struct Facts {
     /// N4 — `bulk` 잡 48시간 안 · 시각·원샷 잡 회차 보호(★1.1.22 뜻 = `sched::ScheduleFacts` 주석 · 칸 이름은 그대로).
     pub bulk_within_48h: Option<bool>,
     pub nonbulk_within_60m: Option<bool>,
+    /// N4 — ★1.1.22(cysr-1122-gates · 안 A): 데몬이 아는 「지금 도는 일정 명령 수」(cysd `schedule.status` `running_commands` ·
+    /// 시한을 넘겨도 끝날 때까지 셈 · 옛 데몬·RPC 실패 = None = 보류).
+    pub schedule_running: Option<u64>,
     /// N3 — 보류 로그 미배달 수(좌석 큐는 `seats[].queue_depth`).
     pub hold_log_undelivered: Option<u64>,
     /// N1·N2·N3 — 좌석 사실(데몬 관측 · 판독 불가 = None).
@@ -226,8 +229,9 @@ fn eval_one(id: &str, f: &Facts) -> Check {
             }),
             _ => None,
         }),
-        "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m) {
-            (Some(b), Some(n)) => Some(if b {
+        "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m, schedule_running_fact(f)) {
+            (Some(_), Some(_), Some(r)) if r > 0 => Some(Err(format!("일정 명령 실행 중 {r}개"))),
+            (Some(b), Some(n), Some(_)) => Some(if b {
                 Err("bulk 잡 48시간 안".into())
             } else if n {
                 Err("시각 잡 앞 60분·뒤 20분(회차 보호)".into())
@@ -264,6 +268,14 @@ fn eval_one(id: &str, f: &Facts) -> Check {
         }),
         "N7" => chk("N7", f.rollback_assets_ok.map(|ok| if ok { Ok(()) } else { Err("롤백 자산 미확보(공간·설치판)".into()) })),
         other => Check { id: "?", hold: true, unknown: true, reason: format!("미지 게이트 {other}"), signal: None },
+    }
+}
+
+/// N4 의 실행 중 사실 — 모름(None) = 보류. 뮤턴트 G8 = 「모름 = 통과」 로 뒤집기(시험이 잡아야 함).
+fn schedule_running_fact(f: &Facts) -> Option<u64> {
+    match f.schedule_running {
+        None if super::mutant("G8") => Some(0),
+        v => v,
     }
 }
 
@@ -304,6 +316,7 @@ pub(crate) fn all_pass_facts() -> Facts {
         publish_within_48h: Some(false),
         bulk_within_48h: Some(false),
         nonbulk_within_60m: Some(false),
+        schedule_running: Some(0),
         hold_log_undelivered: Some(0),
         seats: Some(vec![SeatFact {
             surface_id: 1,
@@ -358,6 +371,7 @@ mod tests {
             ("N5", |f| f.publish_within_48h = Some(true)),
             ("N4", |f| f.bulk_within_48h = Some(true)),
             ("N4", |f| f.nonbulk_within_60m = Some(true)),
+            ("N4", |f| f.schedule_running = Some(1)),
             ("N3", |f| f.hold_log_undelivered = Some(1)),
             ("N3", |f| f.seats.as_mut().unwrap()[0].queue_depth = 2),
             ("N1", |f| f.seats.as_mut().unwrap()[0].idle = false),
@@ -405,6 +419,7 @@ mod tests {
             ("N12", |f| f.sac_state = None),
             ("N5", |f| f.pending_approvals = None),
             ("N4", |f| f.nonbulk_within_60m = None),
+            ("N4", |f| f.schedule_running = None),
             ("N3", |f| f.hold_log_undelivered = None),
             ("N3", |f| f.seats = None), // 좌석 사실이 없으면 그것을 읽는 첫 칸(N3)부터 걸린다
             ("N2", |f| f.os_idle_secs = None),

@@ -1425,6 +1425,8 @@ fn schedule_for(job: &Job, date: chrono::NaiveDate) -> Option<i64> {
 }
 
 pub fn spawn_scheduler(daemon: Arc<Daemon>) {
+    // ★1.1.22: 실행 중 일정 명령 기록 자리(이 데몬의 상태 폴더 · `status()` 가 읽는 곳과 같다).
+    let _ = running_path_cell().set(state_dir(&daemon.socket_path).join(RUNNING_FILE));
     tokio::spawn(async move {
         if let Some(jobs) = read_schedule_jobs_raw(&schedule_path()) {
             for (id, kind) in text_command_notes(&jobs) {
@@ -2035,8 +2037,8 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     let mut c = tokio::process::Command::new(sh);
     c.arg(flag).arg(cmd).hide_console();
     apply_spawn_env(&mut c); // 동봉 runtime PATH·HOME — 데몬 PATH 로는 python3/printf 미발견
-    let fut = c.output();
-    let out = match tokio::time::timeout(Duration::from_secs(30), fut).await {
+    // ★1.1.22: 실행 중 기록(자동 갱신 N4·S5) — 시한·오류 겉동작 그대로. 잡 id 는 이 함수가 모름 → 기록엔 "text_command".
+    let out = match spawn_tracked(c, "text_command", cmd, Duration::from_secs(30)).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(format!("text_command spawn 실패: {e}")),
         Err(_) => return Err("text_command 30초 타임아웃".into()),
@@ -3256,6 +3258,132 @@ pub fn gate_signals_from_stdout(stdout: &str) -> Vec<String> {
     out
 }
 
+// ── ★1.1.22 실행 중 일정 명령 기록(TICKET=cysr-1122-gates-1202 · 설계 DESIGN-1122-gates §11 · master#e6a1903d 안 A) ──────────
+//
+// 자동 갱신 N4(·S5 재확인)가 「지금 도는 일정 명령」을 알게 한다. 일정 파일로는 알 수 없다 — 원샷은 쏘자마자 파일에서 지워지고,
+// 시한(600초·30초)은 자식을 죽이지 않아 명령이 시한을 넘겨 계속 돈다. 그래서 자식 pid 를 상태 폴더의 작은 기록에 남기고, 끝나면 지운다.
+//   · 셈 = 기록 중 **살아 있는** pid 수(`state::pid_alive`) — 데몬이 재시작해도 기록이 남아 옛 자식(고아)을 계속 세고, 죽은 pid 는 저절로 빠진다.
+//   · 24시간 넘은 기록은 버린다(pid 재사용으로 남의 프로세스를 영영 세는 길 차단 · 24시간 넘게 도는 일정 명령은 없다고 본다 = 남은 위험).
+//   · 기록 판독 불가 = 「모름」(None · RPC 칸 null · 관문은 보류) · 다음 기록 쓰기가 새로 시작해 스스로 낫는다(주기 잡이 1분마다 돈다).
+//   · 시한·오류 동작은 그대로다(시한 = 오류 보고 · 자식은 끝까지 돎 · 죽이지 않음) — 바뀐 것은 「끝날 때까지 센다」 하나.
+//   · 갱신기 자신(내장 `self-update-check` · 명령 정확 일치)은 세지 않는다 — 셈에 들면 스스로를 막는다.
+pub(crate) const RUNNING_FILE: &str = "schedule_running.json";
+pub(crate) const RUNNING_STALE_SECS: i64 = 24 * 3600;
+const SELF_UPDATE_JOB_ID: &str = "self-update-check";
+const SELF_UPDATE_JOB_CMD: &str = "cys self-update --auto --spawn --json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RunningEntry {
+    pub pid: u32,
+    pub job_id: String,
+    pub started_at: i64,
+}
+
+/// 기록 파일 자리(스케줄러가 뜰 때 한 번 정함 · 시험 빌드·스케줄러 밖 = None = 기록 안 함).
+fn running_path_cell() -> &'static std::sync::OnceLock<PathBuf> {
+    static P: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    &P
+}
+fn running_lock() -> &'static std::sync::Mutex<()> {
+    static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// 기록 읽기 — 없음 = 빈 목록 · 판독 불가 = None.
+pub(crate) fn running_read(path: &std::path::Path) -> Option<Vec<RunningEntry>> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice::<Vec<RunningEntry>>(&b).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// 기록 고치기(추가·삭제) — 판독 불가였으면 빈 목록에서 새로 시작(스스로 낫기) · 죽은 pid·24시간 넘은 것은 이때 걷는다.
+pub(crate) fn running_update(path: &std::path::Path, now: i64, alive: &dyn Fn(u32) -> bool, f: impl FnOnce(&mut Vec<RunningEntry>)) {
+    let _g = running_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = running_read(path).unwrap_or_default();
+    v.retain(|e| now - e.started_at < RUNNING_STALE_SECS && alive(e.pid));
+    f(&mut v);
+    if let Ok(b) = serde_json::to_vec(&v) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &b).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// 지금 도는 일정 명령 수(살아 있는 pid · 24시간 안) — 판독 불가 = None(모름).
+pub(crate) fn running_count(path: &std::path::Path, now: i64, alive: &dyn Fn(u32) -> bool) -> Option<u64> {
+    let v = running_read(path)?;
+    Some(v.iter().filter(|e| now - e.started_at < RUNNING_STALE_SECS && alive(e.pid)).count() as u64)
+}
+
+/// 이 잡을 셈에서 빼는가 — 내장 갱신 점검 잡(id + 명령 정확 일치)만. 같은 id 에 다른 명령 = 사용자 잡 = 센다.
+pub(crate) fn running_excluded(job_id: &str, command: &str) -> bool {
+    job_id == SELF_UPDATE_JOB_ID && command == SELF_UPDATE_JOB_CMD
+}
+
+/// 기록에서 내 pid 를 지우는 가드 — 기다리는 태스크가 끝나거나 패닉으로 풀려도 지운다.
+struct RunningGuard {
+    path: PathBuf,
+    pid: u32,
+}
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let pid = self.pid;
+        running_update(&self.path, now_epoch() as i64, &crate::state::pid_alive, |v| v.retain(|e| e.pid != pid));
+    }
+}
+
+/// 자식을 끝까지 기다리며 기록에 남긴다 — `limit` 이 지나면 Err(시한) 를 돌려주되 자식은 죽이지 않고 기다리는 태스크가 계속 쥔다
+/// (종전 `timeout(limit, c.output())` 과 같은 겉동작: 시한 = 오류 · 자식 완주).
+async fn spawn_tracked(
+    c: tokio::process::Command,
+    job_id: &str,
+    command: &str,
+    limit: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    spawn_tracked_at(running_path_cell().get().cloned(), c, job_id, command, limit).await
+}
+
+/// [`spawn_tracked`] 몸체 — 기록 자리를 인자로(시험이 임시 폴더로 잰다).
+async fn spawn_tracked_at(
+    path: Option<PathBuf>,
+    mut c: tokio::process::Command,
+    job_id: &str,
+    command: &str,
+    limit: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Ok(Err(e)),
+    };
+    let guard = match (path, child.id()) {
+        (Some(path), Some(pid)) if !running_excluded(job_id, command) => {
+            let id = job_id.to_string();
+            let now = now_epoch() as i64;
+            running_update(&path, now, &crate::state::pid_alive, |v| v.push(RunningEntry { pid, job_id: id, started_at: now }));
+            Some(RunningGuard { path, pid })
+        }
+        _ => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let r = child.wait_with_output().await;
+        let _ = tx.send(r);
+    });
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(_)) => Ok(Err(std::io::Error::other("일정 명령 기다리는 태스크가 끝남(결과 없음)"))),
+        Err(e) => Err(e),
+    }
+}
+
 async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
     let command = job
         .command
@@ -3277,7 +3405,8 @@ async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String>
     let mut c = tokio::process::Command::new(shell);
     c.arg(flag).arg(command).hide_console();
     apply_spawn_env(&mut c); // run_text_command 와 동일 — 동봉 runtime PATH·HOME 주입
-    let out = tokio::time::timeout(Duration::from_secs(600), c.output())
+    // ★1.1.22: 실행 중 기록(자동 갱신 N4·S5) — 시한·오류 겉동작은 종전 `timeout(600, c.output())` 그대로.
+    let out = spawn_tracked(c, &job.id, command, Duration::from_secs(600))
         .await
         .map_err(|_| "command timed out (600s)".to_string())?
         .map_err(|e| e.to_string())?;
@@ -3341,6 +3470,8 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
         // 수리 세대 노출(가산 필드) — 릴리스 게이트 마커의 live 참조 지점(링커 제거 불가 보장)
         "fix_generation": FIX_GENERATION,
         "text_command_notes": text_command_notes_at(&schedule_path()),
+        // ★1.1.22(cysr-1122-gates · 안 A): 지금 도는 일정 명령 수 — 가산 칸(옛 러너는 안 읽음 = 안 깨짐) · 판독 불가 = null(모름).
+        "running_commands": running_count(&state_dir(&daemon.socket_path).join(RUNNING_FILE), now_epoch() as i64, &crate::state::pid_alive),
     })
 }
 
@@ -6286,6 +6417,66 @@ mod h2_schedule_hold_tests {
         assert_eq!(fire.matches("SCHEDULE_RESTORE_DEFER_ERR").count(), 1, "95 보류가 기록 블록 밖(되돌림 등)에서도 쓰인다");
         assert!(fire.contains("if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
                 "동결 되돌림 조건이 바뀌었다(단순안은 동결만 되돌린다)");
+    }
+
+    /// ★1.1.22(cysr-1122-gates · 안 A): 실행 중 일정 명령 기록 — 시한을 넘긴 자식은 죽지 않고 끝날 때까지 세지고, 끝나면 빠진다.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_ledger_counts_child_past_timeout_until_exit_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let path = d.join(RUNNING_FILE);
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 2");
+        let r = spawn_tracked_at(Some(path.clone()), c, "nightly", "sleep 2", Duration::from_millis(200)).await;
+        assert!(r.is_err(), "시한 = 오류(종전 겉동작)");
+        let now = now_epoch() as i64;
+        assert_eq!(running_count(&path, now, &crate::state::pid_alive), Some(1), "시한을 넘긴 자식 = 아직 셈");
+        for _ in 0..60 {
+            if running_count(&path, now_epoch() as i64, &crate::state::pid_alive) == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(running_count(&path, now_epoch() as i64, &crate::state::pid_alive), Some(0), "끝나면 빠짐");
+        // 자기 잡(내장 갱신 점검 · id + 명령 정확 일치)은 안 셈 · 같은 id 다른 명령 = 셈.
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 1");
+        let _ = spawn_tracked_at(Some(path.clone()), c, SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD, Duration::from_millis(50)).await;
+        assert_eq!(running_count(&path, now_epoch() as i64, &crate::state::pid_alive), Some(0), "갱신기 자신 = 제외");
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 1");
+        let _ = spawn_tracked_at(Some(path.clone()), c, SELF_UPDATE_JOB_ID, "sleep 1", Duration::from_millis(50)).await;
+        assert_eq!(running_count(&path, now_epoch() as i64, &crate::state::pid_alive), Some(1), "같은 id · 다른 명령 = 사용자 잡 = 셈");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22: 기록 판정표 — 없음 = 0 · 판독 불가 = 모름 · 죽은 pid·24시간 넘은 기록 = 안 셈 · 판독 불가 뒤 쓰기 = 새로 시작(스스로 낫기).
+    #[test]
+    fn running_ledger_table_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-runtbl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(RUNNING_FILE);
+        let now = 1_900_000_000i64;
+        assert_eq!(running_count(&p, now, &|_| true), Some(0), "기록 없음 = 0");
+        std::fs::write(&p, b"{broken").unwrap();
+        assert_eq!(running_count(&p, now, &|_| true), None, "판독 불가 = 모름");
+        running_update(&p, now, &|_| true, |v| v.push(RunningEntry { pid: 7, job_id: "a".into(), started_at: now }));
+        assert_eq!(running_count(&p, now, &|_| true), Some(1), "판독 불가 뒤 쓰기 = 새로 시작");
+        running_update(&p, now, &|_| true, |v| v.push(RunningEntry { pid: 8, job_id: "b".into(), started_at: now - RUNNING_STALE_SECS }));
+        assert_eq!(running_count(&p, now, &|_| true), Some(1), "24시간 된 기록 = 안 셈");
+        assert_eq!(running_count(&p, now, &|pid| pid != 7), Some(0), "죽은 pid = 안 셈(데몬 재시작 뒤 고아도 살아 있을 때만 셈)");
+        assert!(running_excluded(SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD));
+        assert!(!running_excluded(SELF_UPDATE_JOB_ID, "cys self-update --auto --spawn"), "명령 한 글자라도 다르면 셈");
+        assert!(!running_excluded("my-update", SELF_UPDATE_JOB_CMD), "id 다르면 셈");
+        // 제외 대상 내장 잡 = 정확히 하나(갱신 점검)이고, 코드 정의와 글자가 같다.
+        let selfupd: Vec<_> = builtin_jobs()
+            .into_iter()
+            .filter(|j| running_excluded(j["id"].as_str().unwrap_or(""), j["command"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(selfupd.len(), 1, "제외되는 내장 잡은 갱신 점검 하나뿐");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// ★1.1.22(cysr-1122-gates): 기본 잡 전부 두 칸이 bool(U1 적재 게이트 통과) · 전부 false(대량·발행 아님).

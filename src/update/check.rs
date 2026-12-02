@@ -36,9 +36,18 @@ pub struct Config {
     #[serde(default = "default_channel")]
     pub channel: String,
     /// ★1.1.22(cysr-1122-gates · master#fd24a1fe): N4 완화(잡 꼴 창 · 실행 중 일정 명령 사실)를 켠다 — **기본 꺼짐**. 꺼짐 = 1.1.21 과 같은
-    /// 판정(N4 상시 보류). 키 없음 = 꺼짐 · 값이 bool 아님 = 파일 손상(N9 판정 불가 · 이 칸도 꺼짐). 켜는 조건 = 설계 §13.
-    #[serde(default)]
+    /// 판정(N4 상시 보류). ★독립 검증 3 M1: 이 칸만 **느슨히** 읽는다 — 정확히 JSON `true` 일 때만 켬 · 그 밖(문자열·수·null·배열·없음) = 꺼짐 ·
+    /// 파일을 손상으로 만들지 않는다(1.1.21 은 모르는 키라 무시 → `auto:false`·`channel` 이 그대로 지켜져야 함). 켜는 조건 = 설계 §13.
+    #[serde(default, deserialize_with = "lenient_true")]
     pub n4_relax: bool,
+}
+
+/// JSON `true` 만 참 — 그 밖 어떤 값도 거짓(오류 아님). 뮤턴트 G26 = 엄격 bool 로 되돌림(문자열 등 = 파일 손상).
+fn lenient_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if super::mutant("G26") {
+        return <bool as serde::Deserialize>::deserialize(d);
+    }
+    Ok(matches!(<Value as serde::Deserialize>::deserialize(d)?, Value::Bool(true)))
 }
 
 fn default_true() -> bool {
@@ -682,8 +691,9 @@ mod tests {
         assert_eq!(read_config(&d).unwrap(), Config { auto: false, channel: "stable".into(), n4_relax: false });
         std::fs::write(d.join("config.json"), br#"{"auto": true, "n4_relax": true}"#).unwrap();
         assert!(read_config(&d).unwrap().n4_relax);
+        // ★독립 검증 3 M1: bool 아닌 값 = 이 칸만 꺼짐 · 파일 손상 아님 · auto·channel 보존(시험 = flag_value_forms_lenient_1122).
         std::fs::write(d.join("config.json"), br#"{"n4_relax": "yes"}"#).unwrap();
-        assert!(read_config(&d).is_err(), "깨진 값 = 손상(→ 깃발 꺼짐)");
+        assert!(!read_config(&d).unwrap().n4_relax, "문자열 = 꺼짐(손상 아님)");
         std::fs::write(d.join("config.json"), b"{").unwrap();
         assert!(read_config(&d).is_err());
         assert_eq!(holds_active(&d, 100), Some(false));
@@ -754,7 +764,7 @@ mod tests {
             Some((0u64, String::new()))
         };
         let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &sr };
-        for cfg in [None, Some(&br#"{"auto": true}"#[..]), Some(&br#"{"n4_relax": "yes"}"#[..])] {
+        for cfg in [None, Some(&br#"{"auto": true}"#[..]), Some(&br#"{"n4_relax": "yes"}"#[..]), Some(&br#"{"#[..])] {
             match cfg {
                 Some(b) => std::fs::write(d.join("config.json"), b).unwrap(),
                 None => {
@@ -771,6 +781,29 @@ mod tests {
         assert!(f.n4_relax && f.schedule_running == Some(0));
         assert_eq!((f.bulk_within_48h, f.publish_within_48h), (Some(false), Some(false)), "켬 = 새 길(칸 없는 주기 잡 = 창 밖)");
         assert_eq!(calls.get(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★독립 검증 3 M1: `n4_relax` 값 꼴 6(문자열 "true"·"TRUE" · 1 · null · 배열 · 칸 없음) = 전부 꺼짐 · 파일 손상 아님 ·
+    /// `auto:false` 지켜짐(N9 보류 = 러너 0) · `channel` 보존 · JSON true 만 켬. 뮤턴트 G26(엄격 bool) = 붉음.
+    #[test]
+    fn flag_value_forms_lenient_1122() {
+        let d = tmp("flagforms");
+        let pack = d.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| None };
+        for v in [r#""true""#, r#""TRUE""#, "1", "null", "[true]", ""] {
+            let body = if v.is_empty() { r#"{"auto": false, "channel": "next"}"#.to_string() } else { format!(r#"{{"auto": false, "channel": "next", "n4_relax": {v}}}"#) };
+            std::fs::write(d.join("config.json"), &body).unwrap();
+            let c = read_config(&d).unwrap_or_else(|e| panic!("{v}: 파일 손상이 되면 안 됨 — {e}"));
+            assert_eq!((c.n4_relax, c.auto, c.channel.as_str()), (false, false, "next"), "{v}");
+            let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+            assert_eq!((f.n4_relax, f.auto_enabled), (false, Some(false)), "{v}: 꺼짐 · auto:false 지켜짐");
+            let r = gates::evaluate(&f);
+            assert_eq!(r.first_hold.as_ref().map(|c| c.id), Some("N9"), "{v}: auto:false = N9 보류(러너 0)");
+        }
+        std::fs::write(d.join("config.json"), br#"{"n4_relax": true}"#).unwrap();
+        assert!(read_config(&d).unwrap().n4_relax, "JSON true 만 켬");
         let _ = std::fs::remove_dir_all(&d);
     }
 

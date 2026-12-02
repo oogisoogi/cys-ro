@@ -40,6 +40,7 @@ G18 schedule_busy_group_members_and_self_branch_1122
 G20 update::gates::tests::n4_flag_off_holds_regardless_of_facts_1122
 G21 update::realops::tests::lease_renew_at_s6_end_1122
 G25 update::check::tests::flag_off_gathers_like_1121_1122
+G26 update::check::tests::flag_value_forms_lenient_1122
 LIST
 # ⑵ 원본 패치 — gates.rs 한 줄을 바꿔 변이 표 시험이 붉어지는지. trap 으로 반드시 되돌린다.
 G=src/update/gates.rs
@@ -99,6 +100,8 @@ G17#running_ledger_corrupt_keeps_live_and_quarantines_1122#let moved = std::fs::
 G19#group_members_lists_same_group_only_1122#        if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {#        if false {
 G22#running_ledger_corrupt_keeps_live_and_quarantines_1122#                    m.unknown_until = m.unknown_until.max(f.unknown_until); // 승계(조기 해제 0)#                    let _ = f.unknown_until;
 G24#flag_off_records_nothing_1122#        self.enabled.load(std::sync::atomic::Ordering::SeqCst)#        true
+G27#relax_flag_at_table_1122#.map(|c| c.n4_relax).unwrap_or(false)#.map(|c| c.n4_relax).unwrap_or(true)
+G28#flag_off_exec_path_closes_pipes_at_timeout_1122#    if !l.on() {\n        return tokio::time::timeout#    if false {\n        return tokio::time::timeout
 LIST
 [ -z "$(git status --porcelain -- src)" ] || { echo "u1122-gates-mutants: 되돌림 실패 — src/ 가 더럽다" >&2; exit 2; }
 exit $fail

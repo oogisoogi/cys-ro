@@ -3610,12 +3610,14 @@ async fn spawn_tracked_at(
 // 모두 죽인다. 일정 명령은 `Attached`(분리 금지)라 셸과 그 `&`·`nohup` 손자가 이 묶음에 남는다 = 교체가 끊는 집합 그 자체.
 // 셈만 한다(묶음 동작 변경 0 · 죽이지 않음). 데몬 자신 제외 · 시작 24시간 넘은 것은 안 셈(기록 만료와 같은 정책) · 모름 = None.
 // 윈 = 빈 목록(셸 pid 만 셈 · 설계 §12-4). 부른 쪽 가지(자기·조상·자손) 제외는 부른 쪽이 한다(`update::sched::schedule_busy`).
-/// 묶음 열거 호출 수(시험 = 깃발 꺼짐이면 0 · master#e5661ee2 ㉠).
-static GROUP_ENUM_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// 묶음 열거 호출 수(시험 = 깃발 꺼짐이면 0 · master#e5661ee2 ㉠) — 스레드별(병렬 시험의 다른 호출이 섞이지 않게 · 독립 검증 3 nit).
+thread_local! {
+    static GROUP_ENUM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(target_os = "macos")]
 fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
-    GROUP_ENUM_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    GROUP_ENUM_CALLS.with(|c| c.set(c.get() + 1));
     let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() });
     let mut buf = vec![0 as libc::pid_t; 4096];
     let n = unsafe { libc::proc_listpgrppids(pg, buf.as_mut_ptr().cast(), (buf.len() * 4) as libc::c_int) };
@@ -3641,7 +3643,7 @@ fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
 }
 #[cfg(target_os = "linux")]
 fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
-    GROUP_ENUM_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    GROUP_ENUM_CALLS.with(|c| c.set(c.get() + 1));
     let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() } as i64);
     let btime: i64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())?;
     let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
@@ -3777,7 +3779,12 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
 
 /// 깃발 읽기(`~/.cys/update/config.json` `n4_relax` · 없음·손상·읽기 실패 = 꺼짐) — 데몬이 닿는 유일한 새 길(꺼짐일 때).
 fn relax_flag() -> bool {
-    crate::update_hold::update_dir().and_then(|d| cys::update::check::read_config(&d).ok()).map(|c| c.n4_relax).unwrap_or(false)
+    relax_flag_at(crate::update_hold::update_dir().as_deref())
+}
+
+/// [`relax_flag`] 몸체(순수 · 시험 = `relax_flag_at_table_1122`) — 상태 폴더 없음·파일 없음·손상·JSON true 아님 = 꺼짐.
+fn relax_flag_at(dir: Option<&std::path::Path>) -> bool {
+    dir.and_then(|d| cys::update::check::read_config(d).ok()).map(|c| c.n4_relax).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -6761,6 +6768,42 @@ mod h2_schedule_hold_tests {
         (l, p, why)
     }
 
+    /// ★독립 검증 3 m5(XD): 데몬 쪽 깃발 읽기 표 — 상태 폴더 없음·파일 없음·손상·bool 아닌 값 = 꺼짐 · JSON true 만 켬. 뮤턴트 G27(실패 = 켬) = 붉음.
+    #[test]
+    fn relax_flag_at_table_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!relax_flag_at(None), "상태 폴더 없음 = 꺼짐");
+        assert!(!relax_flag_at(Some(&d)), "파일 없음 = 꺼짐");
+        for body in [r#"{"#, r#"{"auto": false}"#, r#"{"n4_relax": "true"}"#, r#"{"n4_relax": "TRUE"}"#, r#"{"n4_relax": 1}"#, r#"{"n4_relax": null}"#, r#"{"n4_relax": [true]}"#, r#"{"n4_relax": false}"#] {
+            std::fs::write(d.join("config.json"), body).unwrap();
+            assert!(!relax_flag_at(Some(&d)), "{body} = 꺼짐");
+        }
+        std::fs::write(d.join("config.json"), r#"{"n4_relax": true}"#).unwrap();
+        assert!(relax_flag_at(Some(&d)), "JSON true = 켬");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★독립 검증 3 m5(XG): 깃발 꺼짐 실행 길 = 1.1.21 `timeout(c.output())` — 시한에 퓨처를 버려 **출력 파이프가 닫힌다**(종전 겉동작) →
+    /// 시한 뒤에 쓰는 셸은 SIGPIPE 로 끝나 뒤 줄(표지 파일)을 못 쓴다. 새 길(자식을 쥐고 끝까지 읽음)이면 표지가 생긴다. 뮤턴트 G28 = 꺼짐에서도 새 길.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flag_off_exec_path_closes_pipes_at_timeout_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-xg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mark = d.join("mark");
+        let l = Arc::new(RunLedger::default()); // 꺼짐
+        let cmd = format!("sleep 0.6; echo x; echo y; touch '{}'", mark.display());
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(&cmd);
+        assert!(spawn_tracked_at(Arc::clone(&l), c, "nightly", &cmd, Duration::from_millis(100)).await.is_err(), "시한 = 오류");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!mark.exists(), "꺼짐 = 1.1.21 길: 시한에 파이프가 닫혀 셸이 SIGPIPE 로 끝남(표지 없음)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// ★1.1.22 깃발 꺼짐(기본 · master#e5661ee2 ㉠): 원장은 아무것도 기록하지 않는다 — pending 0 · live 0 · 자기 잡 0 · 파일 0 ·
     /// 명령은 1.1.21 길(시한 = 오류 · 결과 그대로) · `schedule.status` 새 칸 없음 · 묶음 열거 호출 0. 뮤턴트 G24(늘 켬) = 붉음.
     #[cfg(unix)]
@@ -6789,12 +6832,12 @@ mod h2_schedule_hold_tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "꺼짐 = 원장 파일 0");
         // 데몬 원장(전역)은 틱이 깃발을 읽기 전 = 꺼짐 → status 새 칸 없음 · 열거 호출 0.
         if !run_ledger().on() {
-            let before = GROUP_ENUM_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let before = GROUP_ENUM_CALLS.with(|c| c.get());
             let st = status(&super::tests::test_daemon());
             for k in ["running_commands", "self_job_pids", "group_members"] {
                 assert!(st.get(k).is_none(), "꺼짐 = 칸 없음(1.1.21 응답 꼴): {k}");
             }
-            assert_eq!(GROUP_ENUM_CALLS.load(std::sync::atomic::Ordering::SeqCst), before, "꺼짐 = 묶음 열거 호출 0");
+            assert_eq!(GROUP_ENUM_CALLS.with(|c| c.get()), before, "꺼짐 = 묶음 열거 호출 0");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

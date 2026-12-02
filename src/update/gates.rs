@@ -87,7 +87,8 @@ pub struct Power {
 pub struct Facts {
     /// N9 — `update.auto` 설정(기본 ON) · 봉투 `halt`.
     pub auto_enabled: Option<bool>,
-    /// ★1.1.22 깃발(`config.json` `n4_relax` · 기본 꺼짐 · 읽기 실패 = 꺼짐) — 꺼짐 = N4 상시 보류(1.1.21 과 같은 판정 · 사실은 그대로 싣는다).
+    /// ★1.1.22 깃발(`config.json` `n4_relax` · 기본 꺼짐 · JSON true 만 켬) — 꺼짐 = N4 늘 보류(자동 갱신 결정은 1.1.21 과 같음 — 1.1.21 은 일정
+    /// 파일 없음·빈 배열·시각 잡만일 때 N4 통과였으나 그 기기엔 자동 갱신 잡도 없어 자동 길이 돌지 않음 · 차이는 손 `--check` 에만 보임 · 설계 §13-8).
     pub n4_relax: bool,
     pub envelope_halt: bool,
     /// N10 — 다른 트랜잭션·미완 복원(부서 rotate · `.pending-restore` · 갱신 저널 비종결 · 팩 저널 잔여).
@@ -235,7 +236,7 @@ fn eval_one(id: &str, f: &Facts) -> Check {
         }),
         // ★1.1.22 깃발 꺼짐 = 사실 값과 무관하게 보류(1.1.21 판정) · 사유에 지금 사실을 함께(관측). 뮤턴트 G20 = 깃발 검사 빼기.
         "N4" if !f.n4_relax && !super::mutant("G20") => chk("N4", Some(Err(format!(
-            "N4 완화 꺼짐(1.1.21 판정 · config.json n4_relax) — 사실: 일정 명령 실행 중 {}{}",
+            "N4 완화 꺼짐(늘 보류 · 자동 갱신 결정은 1.1.21 과 같음 · config.json n4_relax) — 사실: 일정 명령 실행 중 {}{}",
             f.schedule_running.map(|n| format!("{n}개")).unwrap_or_else(|| "모름".into()),
             f.schedule_running_note
         )))),

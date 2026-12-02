@@ -758,13 +758,18 @@ def signal_signature(source, op, error_code, version):
 
 
 def _signal_rows(cfg, after, upto):
-    """signals.jsonl 에서 `after < ts <= upto` 인 형식 안 줄(dict) — 파일은 읽기만(잠금·지우기 0 · CRLF 걷음)."""
+    """signals.jsonl 에서 `after < ts <= upto` 인 형식 안 줄(dict) — 파일은 읽기만(잠금·지우기 0 · CRLF 걷음).
+    파일 없음 = [] · ★읽기 실패(권한·잠김 등 OSError) = None — 빈 것과 가른다(codex 3R ⑴: 일시 실패를 「범위가 비었다」로 읽으면
+    소진 표시·커서 전진으로 디스크에 남은 줄을 영영 건너뛰었다)."""
     rows = []
+    path = _counsel(cfg, SIGNALS_FILE)
+    if not os.path.exists(path):
+        return rows
     try:
-        with open(_counsel(cfg, SIGNALS_FILE), "rb") as f:
+        with open(path, "rb") as f:
             text = f.read().decode("utf-8", errors="replace")
     except OSError:
-        return rows
+        return None
     for line in text.split("\n"):
         try:
             row = json.loads(line.strip())
@@ -900,18 +905,22 @@ def _signal_round(cfg, st, base, day, end, fixed):
     cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
     if fixed:
         rows = _signal_rows(cfg, cursor, end)      # 박은 범위 = 박을 때 이미 다 붙은 줄(위 ①) · 정리·끄기로 줄 수만 줄 수 있다
+        if rows is None:
+            return st, {"signal": "read-failed"}, [], True   # 읽기 실패 = 이 판은 아무것도 안 바꾼다(소진·커서 0 · 다음 판)
     else:
         def pin():
             if not _still_on(cfg):
                 return None
             e = ms_iso(min(end, time.time()) - 0.001)
             rs = _signal_rows(cfg, cursor, e)
+            if rs is None:
+                return None                    # 읽기 실패 — 박지 않는다
             if rs and not _write_help_state(cfg, dict(st, **{HELP_PENDING: {"day": day, "upto": e}})):
                 return None
             return rs, e
         got = _under_signals_lock(cfg, pin)
         if got is None:
-            return st, {"signal": "pin-failed" if _still_on(cfg) else "off"}, [], True   # 이 판은 보내지 않는다(다음 판)
+            return st, {"signal": "pin-failed" if _still_on(cfg) else "off"}, [], True   # 이 판은 보내지 않는다(다음 판 · 읽기 실패 포함)
         rows, end = got
         if rows:
             st = dict(st, **{HELP_PENDING: {"day": day, "upto": end}})
@@ -941,7 +950,29 @@ def _signal_round(cfg, st, base, day, end, fixed):
     return st, res, ([it["signature"] for it in items] if out == "sent" else []), False
 
 
+HELP_LOCK = "help.lock"                # <설정>/counsel/ 아래 · help 한 판 전체를 한 줄로(codex 3R ⑵ — 겹친 두 판이 잠금 밖에서 읽은 옛 상태로
+                                       #   각자 범위를 박아 덮던 자리) · 안 기다림: 쥐었으면 그 판은 건너뛴다 · OS 잠금이라 쥔 프로세스가 죽으면 풀린다
+# ★잠금 차례(한 방향 · 거꾸로 쥐는 자리 0) = help.lock → signals.lock → config.lock — 시험 LockOrder1122 가 쥐는 순서를 기록해 대조한다.
+LOCK_RANK = {HELP_LOCK: 0, SIGNALS_LOCK: 1, "config.lock": 2}
+
+
 def help_report(cfg, now=None):
+    """help 한 판(help.lock 을 안 기다리고 쥔 채) — 쥐었으면 "busy"(그 판 건너뜀 · 로그 0)."""
+    try:
+        _mkcounsel(cfg)
+        fh = _acquire(_counsel(cfg, HELP_LOCK), 0)
+    except Exception:
+        fh = None
+    if fh is None:
+        return "busy"
+    try:
+        return _help_report_locked(cfg, now)
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+def _help_report_locked(cfg, now=None):
     """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
     (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
     off(끔) · notice-pending(안내 전) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
@@ -1304,14 +1335,19 @@ def set_auto(cfg, on):
 
             # ① 끔 + 표식을 config.lock 안 한 번 쓰기(끄기는 언제나 끈다 — 신호 잠금을 기다리지 않는다) ② 줄 지우기·표식 빼기는
             #   signals.lock → config.lock 순서로(못 잡으면 표식이 남아 다음 tick 이 지우고 · 그동안 help 는 안 보낸다).
+            # ★codex 3R ⑶ · master#acef42a6: 설정 잠금을 못 잡으면 **끄지 못한 것으로 실패**한다(잠금 없이 쓰는 마지막 수단 삭제 —
+            #   멈춰 있던 옛 켜기가 그 위를 조용히 덮을 수 있었다). 화면 = 「지금은 끄지 못했어요」 + 다시 누르라는 안내.
             if _under_config_lock(cfg, lambda: _write_auto(cfg, False, due=tok)) is None:
-                _write_auto(cfg, False, due=tok)   # 설정 잠금 60초 실패(사실상 없음) — 마지막 수단으로 그대로 끈다
-            _finish_due(cfg, tok)
+                err = "busy"
+            else:
+                _finish_due(cfg, tok)
     except OSError:
         err = err or "io"
     res = auto_status(cfg)
     if on and not res["auto"]:
         res["error"] = err or "config"
+    elif not on and res["auto"]:
+        res["error"] = err or "busy"           # 끄지 못했다(설정 잠금 실패 등) — 앱이 「지금은 끄지 못했어요」를 보인다
     log_event(cfg, "auto-set", want="on" if on else "off", auto=res["auto"])
     return res
 

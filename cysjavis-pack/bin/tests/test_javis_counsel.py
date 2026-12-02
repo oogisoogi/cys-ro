@@ -1863,6 +1863,29 @@ class Housekeeping1122(Base):
             jc._read_config = real
         self.assertFalse(jc.auto_enabled(self.cfg), "멈췄던 켜기가 새 끄기를 덮었다")
 
+    def test_off_fails_visibly_when_config_lock_is_held(self):
+        """3R ⑶ · master#acef42a6 — 설정 잠금을 못 잡으면 끄지 못한 것으로 실패(auto=true · error busy) · 설정 그대로 · 잠금 없이 쓰기 0."""
+        self.config(json.dumps({"counsel": {"auto": True}}))
+        lock = os.path.join(self.cfg, "counsel", "config.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        p = subprocess.Popen([sys.executable, "-c",
+                              "import sys; sys.dont_write_bytecode=True; sys.path.insert(0, sys.argv[1]); import javis_counsel as jc;"
+                              "fh = jc._acquire(sys.argv[2], 10); print('held', flush=True); sys.stdin.readline()", BIN, lock],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        old = jc._under_config_lock.__defaults__
+        try:
+            self.assertEqual(p.stdout.readline().strip(), b"held")
+            jc._under_config_lock.__defaults__ = (0.3,)
+            res = jc.set_auto(self.cfg, False)
+        finally:
+            jc._under_config_lock.__defaults__ = old
+            p.stdin.close()
+            p.wait(timeout=30)
+            p.stdout.close()
+        self.assertEqual((res["auto"], res.get("error")), (True, "busy"))
+        self.assertEqual(self.cfg_doc(), {"counsel": {"auto": True}}, "잠금 없이 설정을 썼다")
+        self.assertFalse(jc.set_auto(self.cfg, False)["auto"], "잠금이 풀린 뒤 다시 누르면 꺼져야 한다")
+
     def test_unreadable_config_never_overwritten_and_not_on(self):
         self.config("{broken")
         self.assertFalse(jc.set_auto(self.cfg, False)["auto"])
@@ -2188,6 +2211,62 @@ class RetryRange1122(HelpFixture):
         self.assertNotIn("signal", self.kinds())
         self.assertNotIn("signal_pending", self.help_state())
 
+    # ── codex 3R ──
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "권한 0 파일로 읽기 실패를 만든다(POSIX · 비루트)")
+    def test_j_read_failure_on_retry_changes_nothing(self):
+        """3R ⑴ — 박은 범위 재시도에서 읽기 실패(OSError) = 그 판은 아무것도 안 바꾼다(소진·커서 0) · 읽기가 돌아오면 같은 범위를 보낸다."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        before = self.help_state()
+        os.chmod(self.sig_path(), 0)
+        try:
+            self.run_help(self.now + _dt.timedelta(minutes=30))
+        finally:
+            os.chmod(self.sig_path(), 0o600)
+        self.assertEqual(self.help_state(), before, "읽기 실패를 빈 범위로 읽어 상태를 바꿨다")
+        self.assertEqual(len([1 for _p, b in self.got if b["kind"] == "signal"]), 1)
+        self.codes[:] = [200]
+        self.run_help(self.now + _dt.timedelta(minutes=60))
+        self.assertEqual(self.sig_ops(1), ["op.a"])
+        self.assertEqual(self.help_state()["signal_cursor_ts"], self.A)
+
+    def _hold(self, name):
+        lock = os.path.join(self.cfg, "counsel", name)
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        p = subprocess.Popen([sys.executable, "-c",
+                              "import sys; sys.dont_write_bytecode=True; sys.path.insert(0, sys.argv[1]); import javis_counsel as jc;"
+                              "fh = jc._acquire(sys.argv[2], 10); print('held' if fh else 'no', flush=True); sys.stdin.readline()",
+                              BIN, lock], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline().strip(), b"held")
+        return p
+
+    def test_k_overlapping_help_round_is_skipped_and_dead_holder_frees(self):
+        """3R ⑵ — 다른 판이 help.lock 을 쥐고 있으면 이 판은 건너뛴다(범위 덮어쓰기 0 · 보냄 0) · 쥔 판이 죽으면(잠금 쥔 채 kill -9)
+        다음 판이 다시 돈다(낡은 잠금 0 — OS 잠금이 프로세스와 함께 풀린다)."""
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        before = self.help_state()
+        self.put_signals(self.row(self.B, op="op.b"))
+        p = self._hold("help.lock")
+        try:
+            import datetime as _dt
+            self.assertEqual(self.run_help(self.now + _dt.timedelta(hours=1)), "busy")
+            self.assertEqual(self.help_state(), before, "겹친 판이 범위를 덮었다")
+            self.assertEqual(len(self.got), 1)
+        finally:
+            p.kill()                                  # 잠금 쥔 채 죽음
+            p.wait(timeout=30)
+            p.stdin.close()
+            p.stdout.close()
+        self.codes[:] = [200]
+        self.assertEqual(self.run_help(self.now + _dt.timedelta(hours=1)), "ran")
+        self.assertEqual(self.sig_ops(1), ["op.a"])
+
     def test_f_pin_is_written_inside_the_signals_lock(self):
         """조건 1 — 범위를 박는 쓰기도 signals.lock 줄 안: 남이 잠금을 쥐고 있으면 박지도 보내지도 않는다(다음 판)."""
         self.put_id()
@@ -2206,6 +2285,65 @@ class RetryRange1122(HelpFixture):
             hold.stdout.close()
         self.assertNotIn("signal", self.kinds(), "잠금 밖에서 범위를 박고 보냈다")
         self.assertNotIn("signal_pending", self.help_state())
+
+
+class LockOrder1122(HelpFixture):
+    """잠금 차례 계약(master#acef42a6 조건 1) — help.lock → signals.lock → config.lock 한 방향. 모든 _acquire 를 가로채 쥔 순서를 기록하고,
+    더 낮은 차례의 잠금을 쥔 채 같거나 앞 차례를 잡으려 하면 위반으로 센다. tick·help·켜기/끄기·쓰기를 다 지나게 한다."""
+
+    def test_every_path_takes_locks_in_one_direction(self):
+        import datetime as _dt
+        real_acq, real_unl = jc._acquire, jc._unlock
+        held, bad, seen = {}, [], set()
+        tl = threading.local()
+
+        def acq(path, wait_s):
+            name = os.path.basename(path)
+            rank = jc.LOCK_RANK.get(name)
+            if rank is None:
+                bad.append("모르는 잠금 %s" % name)
+            stack = getattr(tl, "stack", [])
+            if any(r >= rank for _f, r, _n in stack):
+                bad.append("%s 를 쥔 채 %s" % ([n for _f, _r, n in stack], name))
+            fh = real_acq(path, wait_s)
+            if fh is not None:
+                tl.stack = stack + [(fh, rank, name)]
+                seen.add(name)
+            return fh
+
+        def unl(fh):
+            tl.stack = [x for x in getattr(tl, "stack", []) if x[0] is not fh]
+            return real_unl(fh)
+        jc._acquire, jc._unlock = acq, unl
+        try:
+            self.put_id()
+            self.put_facts()
+            self.put_signals(self.row(jc.ms_iso(time.time() - 60), op="op.a"))
+            jc.write_signals("worker", [("op.w", "e1")], cfg=self.cfg)
+            self.codes[:] = [500]
+            self.run_help(_dt.datetime.now(_dt.timezone.utc))                  # 범위 박기(help → signals)
+            jc.set_auto(self.cfg, False)                                      # config → (signals → config)
+            empty = os.path.join(self.tmp, "emptybin")
+            os.makedirs(empty, exist_ok=True)
+            with envset(PATH=empty, CYS_CYS_BIN=None):
+                jc.tick()                                                     # 꺼짐 지우기
+            self.config(json.dumps({"counsel": {"auto": False, "purge_due": "ee" * 8}}))
+            with envset(PATH=empty, CYS_CYS_BIN=None):
+                jc.tick()                                                     # 미룬 지우기(signals → config)
+            jc.set_auto(self.cfg, True)                                       # signals → config
+            with envset(PATH=empty, CYS_CYS_BIN=None):
+                jc.tick()                                                     # 정리 + help
+        finally:
+            jc._acquire, jc._unlock = real_acq, real_unl
+        self.assertEqual(bad, [])
+        self.assertEqual(seen, {"help.lock", "signals.lock", "config.lock"}, "세 잠금을 다 지나지 않았다(초록이 대상을 안 만남)")
+
+    def test_source_takes_only_the_three_named_locks(self):
+        """grep 계약 — 팩 코드가 _acquire 로 쥐는 잠금 = 차례표의 세 이름뿐(새 잠금이 차례표 밖에서 생기면 붉음)."""
+        src = rd(SCRIPT, encoding="utf-8")
+        calls = re.findall(r"_acquire\((?:_counsel\(cfg, |os\.path\.join\(cfg, )?([A-Z_]+|\"[^\"]+\")", src)
+        self.assertEqual(sorted(set(calls)), ["CONFIG_LOCK", "HELP_LOCK", "SIGNALS_LOCK"], calls)
+        self.assertEqual(jc.LOCK_RANK, {jc.HELP_LOCK: 0, jc.SIGNALS_LOCK: 1, jc.CONFIG_LOCK: 2})
 
 def secrets_hex():
     import secrets

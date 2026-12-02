@@ -292,6 +292,8 @@ import {
 import {
   toastTtl,
   toastTimerPlan,
+  toastHoverLeft,
+  toastHoverResume,
   needsExpiryBanner,
   expiryBannerText,
   pushAlarm,
@@ -10003,13 +10005,64 @@ function toast(category: string, name: string, detail: string, onClick?: () => v
   }
   addToastCloseButton(el);
   box.appendChild(el);
-  setTimeout(() => el.remove(), toastTtl("volatile").ttlMs);
+  armToastClock(toastTtl("volatile").ttlMs, () => el.remove()); // (E#4) 마우스가 토스트 칸 위에 있으면 멈춤
+}
+
+// ★(TICKET=cysr-1122-ui-main · E#4 · 오르카 #51229) 토스트 칸(#toasts) 위에 마우스가 있는 동안 **모든** 토스트의 사라짐 타이머를 멈추고,
+//   떠나면 남은 시간(최소 HOVER_RESUME_MIN_MS · toastttl.ts)으로 다시 건다. 한 장만 멈추면 다른 장이 사라지며 목록이 밀려 읽던 장이
+//   마우스 밑에서 빠진다 → 칸 전체를 멈춘다. 크기·배치·클래스는 바꾸지 않는다(오르카 #51229 = 마우스 고정과 배치 변화가 겹친 흔들림 사고).
+//   지속형 만료 OS 배너(needsExpiryBanner)도 이 타이머 끝에서만 나가므로 마우스가 있는 동안엔 나가지 않는다.
+type ToastClock = { fire: () => void; deadline: number; left: number | null; timer: ReturnType<typeof setTimeout> | null };
+const toastClocks = new Set<ToastClock>();
+let toastsHovered = false;
+let toastHoverWired = false;
+function pauseToastClocks(): void {
+  toastsHovered = true;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.timer === null) continue;
+    clearTimeout(c.timer);
+    c.timer = null;
+    c.left = toastHoverLeft(c.deadline, now);
+  }
+}
+function resumeToastClocks(): void {
+  toastsHovered = false;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.left === null) continue;
+    const ms = toastHoverResume(c.left);
+    c.left = null;
+    c.deadline = now + ms;
+    c.timer = setTimeout(c.fire, ms);
+  }
+}
+function armToastClock(ms: number, fire: () => void): ToastClock {
+  const box = document.getElementById("toasts");
+  if (box && !toastHoverWired) {
+    toastHoverWired = true;
+    box.addEventListener("mouseenter", pauseToastClocks);
+    box.addEventListener("mouseleave", resumeToastClocks);
+  }
+  // 마우스가 칸 위에 있다고 기억하는데 실제로는 아니면(마지막 장이 × 로 닫혀 칸이 사라진 뒤 등 — 떠남 사건이 안 올 수 있다) 먼저 풀어 준다:
+  //   멈춘 채 영영 안 사라지는 토스트 0(오너 요구 「종류 불문 소멸」).
+  if (toastsHovered && !box?.matches(":hover")) resumeToastClocks();
+  const c: ToastClock = { fire: () => { toastClocks.delete(c); fire(); }, deadline: Date.now() + ms, left: null, timer: null };
+  if (toastsHovered) c.left = ms;
+  else c.timer = setTimeout(c.fire, ms);
+  toastClocks.add(c);
+  return c;
+}
+function stopToastClock(c: ToastClock | undefined): void {
+  if (!c) return;
+  if (c.timer !== null) clearTimeout(c.timer);
+  toastClocks.delete(c);
 }
 
 // 지속형(sticky) 토스트 — id로 갱신/제거하고, 갱신마다 TTL 타이머가 리셋된다(debounce).
 // 완료·실패 때 dismissToast로 내리는 기존 계약은 그대로 유지되고, 페어가 유실돼도
 // TTL이 최후 방어선으로 화면을 정리한다(구 구현은 타이머가 없어 영구 잔존했다).
-const stickyToasts = new Map<string, { el: HTMLElement; timer: ReturnType<typeof setTimeout> }>();
+const stickyToasts = new Map<string, { el: HTMLElement; clock: ToastClock }>(); // (E#4) 타이머 = 마우스가 칸 위에 있으면 멈추는 시계
 const starvedLastKey = new Map<string, string>();
 const starvedLastPopAt = new Map<string, { wall: number; mono: number }>();
 
@@ -10020,7 +10073,7 @@ function stickyToast(id: string, category: string, name: string, detail: string,
   const box = document.getElementById("toasts")!;
   const prev = stickyToasts.get(id);
   const plan = toastTimerPlan("sticky", id, !!prev);
-  if (prev && plan.clearPrevious) clearTimeout(prev.timer);
+  if (prev && plan.clearPrevious) stopToastClock(prev.clock);
   let el = prev?.el;
   if (!el) {
     el = document.createElement("div");
@@ -10042,15 +10095,15 @@ function stickyToast(id: string, category: string, name: string, detail: string,
         onClick();
       }
     : null;
-  const timer = setTimeout(() => {
+  const clock = armToastClock(plan.ttlMs, () => {
     dismissToast(id);
     // 고위험 실패(purge-fail-* 등)는 조용히 사라지지 않는다 — OS 배너로 1회 보강(D2b 계승).
     if (needsExpiryBanner(id)) {
       const b = expiryBannerText(name, detail);
       osBanner(b.title, b.body);
     }
-  }, plan.ttlMs);
-  stickyToasts.set(id, { el, timer });
+  });
+  stickyToasts.set(id, { el, clock });
 }
 
 /// ★(0.14.41 · U14) 시스템 설정의 해당 화면 열기 — target 은 고정 목록(Rust 쪽 고정 URL 표와 짝).
@@ -10062,7 +10115,7 @@ function openPrivacySettings(target: PrivacyTarget): void {
 function dismissToast(id: string) {
   const t = stickyToasts.get(id);
   if (t) {
-    clearTimeout(t.timer); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
+    stopToastClock(t.clock); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
     t.el.remove();
     stickyToasts.delete(id);
   }

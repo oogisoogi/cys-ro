@@ -837,7 +837,7 @@ class DeptTrap(Base):
         self.assertEqual(self.sig_lines(), [])
 
 
-class HelpReport(Base):
+class HelpFixture(Base):
     """⑨ help(1.1.10 · TICKET=help-report-pack) — 가입 없는 기기가 설치 도움 서버 `POST /api/report` 로 하루 신호 1 + 일일 1.
     가짜 서버 = 127.0.0.1 의 http.server(받은 본문을 적고 정해 둔 상태 코드로 답한다) · 실 서버 접촉 0."""
 
@@ -926,6 +926,10 @@ class HelpReport(Base):
 
     def run_help(self, now=None):
         return jc.help_report(self.cfg, now=now or self.now)
+
+
+class HelpReport(HelpFixture):
+    """⑨ help 시험 본체(고정 장치 = HelpFixture · 1.1.22 새 반들은 고정 장치만 물려받아 이 시험들을 두 번 돌리지 않는다)."""
 
     # ── 기기 id · 경로 의미론 ──
     def test_update_state_dir_paths_mac_and_win(self):
@@ -1057,10 +1061,12 @@ class HelpReport(Base):
                 self.assertEqual(self.run_help(), "ran")
                 self.assertEqual(self.kinds(), ["signal", "daily"])
                 self.assertNotIn("GET", [b for _p, b in self.got], "넘겨주기를 따라갔다")
-                self.assertEqual(self.help_state(), {}, "실패에 표식")
+                # (1.1.22 재시도 범위 고정) 실패 뒤 남는 것 = 박아 둔 범위 하나뿐(그날 표식·커서 0)
+                self.assertEqual(self.help_state(), {"signal_pending": {"day": "2026-10-22", "upto": jc.ms_iso(self.now.timestamp())}},
+                                 "실패에 표식")
         with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:9"):          # 닫힌 포트 = 네트워크 실패
             self.assertEqual(self.run_help(), "ran")
-        self.assertEqual(self.help_state(), {})
+        self.assertEqual(set(self.help_state()), {"signal_pending"})
         self.got.clear()
         self.codes[:] = [201, 404]                                    # 신호만 성공 → 신호 표식만
         self.run_help()
@@ -1605,7 +1611,7 @@ def old_client(dest):
     return dest
 
 
-class Path1122(HelpReport):
+class Path1122(HelpFixture):
     """가입했던 기기(participant.json)도 help 로 하루 1통 · 아고라 실행 0 · 얼어붙은 아고라 state.json 무시(EVENTS.md 칸 1~7)."""
 
     def joined(self, text="{}"):
@@ -1985,6 +1991,137 @@ class PortedFromClient1122(Base):
 
 
 SIGNAL_CAP_FIXTURE = 5003
+
+
+class RetryRange1122(HelpFixture):
+    """help 재시도 범위 고정(codex 1R ④ · master#7ecea2ba A) — 첫 시도 전에 범위 끝을 박고 확인 전까지 같은 범위만 다시 보낸다.
+    가짜 서버의 500 = 「서버는 받았는데 응답을 잃음」 꼴(팩이 보기엔 같은 retry) · 이어지는 200 = 서버 UNIQUE 의 「이미 받음」."""
+
+    A, B = "2026-10-22T00:10:00.000Z", "2026-10-22T01:10:00.000Z"   # A = 첫 시도 범위 안 · B = 범위 끝(01:00) 뒤에 생긴 줄
+
+    def sig_ops(self, i):
+        return sorted(it["op"] for it in self.got[i][1]["payload"]["items"])
+
+    def test_a_lost_response_retry_resends_same_range_only(self):
+        """㉠ 응답 유실 뒤 같은 날 재시도 = 같은 범위만(늦게 생긴 B 미포함)."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        self.assertEqual(self.sig_ops(0), ["op.a"])
+        self.put_signals(self.row(self.B, op="op.b"))
+        self.codes[:] = [200]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        self.assertEqual(self.sig_ops(1), ["op.a"], "재시도에 범위 뒤 줄(B)을 실었다 — 서버 200 뒤 B 유실")
+        self.assertEqual(self.got[1][1], self.got[0][1], "재시도 본문이 첫 시도와 다르다")
+
+    def test_c_after_200_cursor_stops_at_pinned_end(self):
+        """㉢ 서버 200(이미 받음) 뒤 커서 = 박아 둔 범위 안의 마지막 줄까지만 · 범위 칸은 빠진다."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        self.put_signals(self.row(self.B, op="op.b"))
+        self.codes[:] = [200]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        st = self.help_state()
+        self.assertEqual((st.get("signal_day"), st.get("signal_cursor_ts")), ("2026-10-22", self.A))
+        self.assertNotIn("signal_pending", st)
+
+    def test_b_late_line_goes_out_next_day(self):
+        """㉡ 늦게 생긴 B 는 다음 날 판에 실린다(유실 0) · A 는 다시 안 간다(중복 0)."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        self.codes[:] = [500]
+        self.run_help()
+        self.put_signals(self.row(self.B, op="op.b"))
+        self.codes[:] = [200]
+        self.run_help(self.now + _dt.timedelta(minutes=30))
+        self.got.clear()
+        self.codes[:] = []                                           # 다음 날 = 201
+        nxt = self.now + _dt.timedelta(days=1)
+        self.run_help(nxt)
+        self.assertEqual(self.kinds()[:1], ["signal"])
+        self.assertEqual(self.sig_ops(0), ["op.b"])
+        self.assertEqual(self.got[0][1]["day"], "2026-10-23")
+        self.assertEqual(self.help_state()["signal_cursor_ts"], self.B)
+
+    def test_d_old_help_state_without_range_starts_like_before(self):
+        """㉣ 옛 help-state(범위 칸 없음 · 1.1.21 이하) · 꼴 밖 범위 칸 = 오류 없이 옛 동작(첫 시도)으로 시작."""
+        import datetime as _dt
+        self.put_id()
+        self.put_signals(self.row("2026-10-21T00:10:00.000Z", op="op.old"), self.row(self.A, op="op.a"))
+        for junk in (None, "x", {"day": 1}, {"day": "2026-10-22", "upto": "bad"}, [1]):
+            with self.subTest(junk=junk):
+                self.got.clear()
+                st = {"signal_day": "2026-10-21", "daily_day": "2026-10-21", "signal_cursor_ts": "2026-10-21T00:10:00.000Z"}
+                if junk is not None:
+                    st["signal_pending"] = junk
+                jc._write_help_state(self.cfg, st)
+                self.codes[:] = [201, 201]
+                self.assertEqual(self.run_help(), "ran")
+                self.assertEqual(self.sig_ops(0), ["op.a"])
+                self.assertEqual(self.help_state()["signal_cursor_ts"], self.A)
+                self.assertNotIn("signal_pending", self.help_state())
+
+    def test_e_day_boundary_carries_the_old_range_then_starts_the_new_day(self):
+        """날짜 선(KST 06:00) — 05:59 첫 시도 실패(그날 = 10-22) → 06:01 재시도: 박아 둔 10-22 범위를 그 날짜 그대로 먼저 보내고,
+        이어서 10-23 범위(그 뒤 줄)를 따로 보낸다 · 두 통의 줄 겹침 0 · 유실 0."""
+        import datetime as _dt
+        t1 = _dt.datetime(2026, 10, 22, 20, 59, tzinfo=_dt.timezone.utc)     # 05:59 KST 10-23 = 그날 10-22
+        t2 = _dt.datetime(2026, 10, 22, 21, 1, tzinfo=_dt.timezone.utc)      # 06:01 KST = 10-23
+        self.put_id()
+        self.put_signals(self.row("2026-10-22T20:30:00.000Z", op="op.a"))
+        self.codes[:] = [500]
+        self.run_help(t1)
+        self.assertEqual(self.help_state()["signal_pending"], {"day": "2026-10-22", "upto": jc.ms_iso(t1.timestamp())})
+        self.put_signals(self.row("2026-10-22T21:00:00.000Z", op="op.b"))
+        self.got.clear()
+        self.codes[:] = [200, 201]
+        self.run_help(t2)
+        sig = [b for _p, b in self.got if b["kind"] == "signal"]
+        self.assertEqual([(b["day"], sorted(i["op"] for i in b["payload"]["items"])) for b in sig],
+                         [("2026-10-22", ["op.a"]), ("2026-10-23", ["op.b"])])
+        st = self.help_state()
+        self.assertEqual((st["signal_day"], st["signal_cursor_ts"]), ("2026-10-23", "2026-10-22T21:00:00.000Z"))
+        self.assertNotIn("signal_pending", st)
+
+    def test_e2_boundary_carry_still_failing_blocks_new_range(self):
+        """경계 재시도가 또 실패하면 새 날 범위는 그 판에 시작하지 않는다(순서 유지 · 범위 그대로)."""
+        import datetime as _dt
+        t1 = _dt.datetime(2026, 10, 22, 20, 59, tzinfo=_dt.timezone.utc)
+        t2 = _dt.datetime(2026, 10, 22, 21, 1, tzinfo=_dt.timezone.utc)
+        self.put_id()
+        self.put_signals(self.row("2026-10-22T20:30:00.000Z", op="op.a"))
+        self.codes[:] = [500]
+        self.run_help(t1)
+        self.got.clear()
+        self.codes[:] = [503]
+        self.run_help(t2)
+        self.assertEqual([b["day"] for _p, b in self.got if b["kind"] == "signal"], ["2026-10-22"])
+        self.assertEqual(self.help_state()["signal_pending"]["day"], "2026-10-22")
+
+    def test_f_pin_is_written_inside_the_signals_lock(self):
+        """조건 1 — 범위를 박는 쓰기도 signals.lock 줄 안: 남이 잠금을 쥐고 있으면 박지도 보내지도 않는다(다음 판)."""
+        self.put_id()
+        self.put_signals(self.row(self.A, op="op.a"))
+        lock = os.path.join(self.cfg, "counsel", "signals.lock")
+        hold = subprocess.Popen([sys.executable, "-c",
+                                 "import sys; sys.dont_write_bytecode=True; sys.path.insert(0, sys.argv[1]); import javis_counsel as jc;"
+                                 "fh = jc._acquire(sys.argv[2], 10); print('held', flush=True); sys.stdin.readline()", BIN, lock],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(hold.stdout.readline().strip(), b"held")
+            self.run_help()
+        finally:
+            hold.stdin.close()
+            hold.wait(timeout=30)
+            hold.stdout.close()
+        self.assertNotIn("signal", self.kinds(), "잠금 밖에서 범위를 박고 보냈다")
+        self.assertNotIn("signal_pending", self.help_state())
 
 def secrets_hex():
     import secrets

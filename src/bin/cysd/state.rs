@@ -9399,12 +9399,14 @@ impl Daemon {
         let mut gui_replay: Vec<(std::borrow::Cow<'_, str>, bool)> = Vec::new();
         for (li, line) in lines.iter().enumerate() {
             let line_no = batch_start + li as u64;
+            // ★1.1.22 D④(codex 3R): 맨 숫자 429 문맥 낱말 자리는 줄마다 한 번만 구한다(429 가 많은 줄의 O(N²) 차단).
+            let mut ctx429: Option<Vec<(usize, usize)>> = None;
             for rule in rules.iter() {
                 // ★T2: is_match → find. 매칭 **구간**을 알아야 ⓐ 마스킹·ⓑ 인용/서술 판정이 가능하다.
                 // (find는 is_match와 같은 1-pass — `for line × for rule` 핫패스 비용 동등.)
                 // ★1.1.22 D④: 내장 rate_limited 가 맨 숫자 429 로만 맞고 그 곁에 오류 낱말이 없으면 매치가 아니다(기록·재방송 열쇠도 0).
                 //   (codex 2R) 첫 매치만 보지 않는다 — 관문에 걸린 맨 숫자 뒤에 같은 줄의 진짜 오류가 있으면 그 매치로 판정한다.
-                if let Some(m) = rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end())) {
+                if let Some(m) = rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end(), &mut ctx429)) {
                     // ⓑ 수신 격리 — "경보를 논하는 라인"은 경보가 아니다(자기증폭 차단).
                     // 룰 이름 표식은 `rules`를 직접 훑는다(핫패스 할당 0 — 매칭 시에만 실행).
                     // ★(obs3 고침 2 · 정적 2R BLOCK) 담화·출처 창 판정을 GUI 거름보다 **먼저** 구한다 — 담화 줄이 GUI 거름을 타면 판정 기록을 이어받아
@@ -10401,15 +10403,10 @@ const HEALTH_LOGIN_FAMILY_KEY: &str = "login-family";
 /// = quoted-mention)·마스킹 절단·출처 창·파이썬 수확기(H-AUTH-SELFLOOP)의 뜻이 함께 바뀌고, 공백·JSON 구분자 길이에 따라 진짜 오류를 놓쳤다.
 /// 식·구간을 v1.1.21 그대로 두면 그 소비자들은 손대지 않은 것과 같고, 이 관문은 경보 판정 한 자리에만 선다.
 /// 낱말 갈래(rate limit · too many requests · usage limit reached)가 같은 줄에 있으면 그 낱말 자체가 문맥이라 이 관문을 지난다.
-fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: usize) -> bool {
+fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: usize, ctx: &mut Option<Vec<(usize, usize)>>) -> bool {
     if !rule.builtin || rule.name != "rate_limited" || &line[start..end] != "429" {
         return false;
     }
-    static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let ctx = CTX.get_or_init(|| {
-        Regex::new(r"(?i)\berror|\bstatus|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
-            .expect("429 문맥 식")
-    });
     // (codex 2R) 창 폭은 **공백 아닌 글자**로 센다 — `API Error:` 뒤 공백·JSON 구분자 길이로 문맥이 창 밖으로 밀리지 않게.
     let mut a = start;
     let mut seen = 0;
@@ -10434,8 +10431,26 @@ fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: us
         }
     }
     // (codex 2R) 문맥 식은 **줄 전체**에 돌리고 창과 겹치는 매치만 센다 — 잘라 낸 조각에 돌리면 원문에 없는 낱말 경계가 생긴다
-    //   (`éHTTP…` 의 앞 글자가 잘려 `HTTP` 가 낱말이 되는 꼴).
-    !ctx.find_iter(line).any(|c| c.start() < b && c.end() > a)
+    //   (`éHTTP…` 의 앞 글자가 잘려 `HTTP` 가 낱말이 되는 꼴). (codex 3R) 겹침은 낱말 **몸통**으로만 잰다 — `code` 뒤 긴 구분자만
+    //   창에 닿는 꼴(`code····…: ✻ Working… ↓ 429 tokens`)은 문맥이 아니다. 자리는 줄마다 한 번 구해 이분 탐색(정렬 · 서로 안 겹침).
+    let spans = ctx.get_or_insert_with(|| rate_429_context_spans(line));
+    let i = spans.partition_point(|&(_, body_end)| body_end <= a);
+    !(i < spans.len() && spans[i].0 < b)
+}
+
+/// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치 시작부터 이어지는 글자·숫자(`code":` 의 `code`).
+fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
+    static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let ctx = CTX.get_or_init(|| {
+        Regex::new(r"(?i)\berror|\bstatus|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
+            .expect("429 문맥 식")
+    });
+    ctx.find_iter(line)
+        .map(|c| {
+            let body = line[c.start()..].find(|ch: char| !ch.is_alphanumeric()).map_or(line.len(), |n| c.start() + n);
+            (c.start(), body)
+        })
+        .collect()
 }
 
 /// 맨 숫자 429 의 문맥을 찾는 앞뒤 폭(공백 아닌 글자 수). 80 = 회상 말뭉치 실측 — 진짜 오류 꼴은 전부 40자 안에 오류 낱말이 있고(`API Error:` 뒤 공백 40칸 포함),
@@ -12654,7 +12669,10 @@ mod tests {
         let rules = default_health_rules();
         let rule = rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited");
         // 판정 자리와 같은 두 단: 식 매치 → 맨 숫자 429 문맥 관문(`run_health_rules`).
-        let fires = |s: &str| rule.regex.find_iter(s).any(|m| !bare_429_without_context(rule, s, m.start(), m.end()));
+        let fires = |s: &str| {
+            let mut ctx = None;
+            rule.regex.find_iter(s).any(|m| !bare_429_without_context(rule, s, m.start(), m.end(), &mut ctx))
+        };
         let real: &[&str] = &[
             r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
             "  ⎿  API Error: 429",
@@ -12712,7 +12730,14 @@ mod tests {
             format!("xHTTP{}429", " ".repeat(76)),
             format!("éHTTP{}429", " ".repeat(76)),
             format!("429{}HTTPX", " ".repeat(76)),
+            // codex 3R — 창 밖 `code` 의 긴 구분자만 창에 닿는 꼴.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "·".repeat(100)),
         ];
+        // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
+        let many = "429 ".repeat(20_000);
+        let t = Instant::now();
+        assert!(!fires(&many), "문맥 없는 맨 숫자 줄이 경보");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "맨 숫자 429 2만 개 줄이 느리다: {:?}", t.elapsed());
         let benign: &[&str] = &[
             "✻ Combobulating… (12s · ↓ 429 tokens)",
             "Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)",

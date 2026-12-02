@@ -4,6 +4,7 @@
 import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { restartConfirmBody } from "./restartimpact"; // (cysr-1122-ui-main · E#6)
+import { pillStart } from "./restartpill"; // (cysr-1122-ui-main · E#9)
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 
@@ -65,9 +66,13 @@ function setup(answer: boolean | "never", opts: { blockedAfterModal?: boolean; w
     // (cysr-1122-ui-main · E#6) 작업 중 좌석 재료 — 기본 0 자리(= 종전 문구 그대로) · 본문 조립은 실제 순수 함수
     restartWorkingSeats: () => opts.working ?? [],
     restartConfirmBody,
+    // (cysr-1122-ui-main · E#9) 재시작 알림 한 장 — 장 시작은 실제 순수 함수 · 줄 넣기·끝 표시는 기록만
+    pillStart,
+    restartNote: rec("restartNote"),
+    restartPillDone: rec("restartPillDone"),
   };
   const keys = Object.keys(deps);
-  const code = `${tr.transformSync(constText("RESTART_CONFIRM_TEXT"))}\nlet rotatingDaemon = false;\n${tr.transformSync(fnText("manualRestartAllDaemons"))}\nreturn { manualRestartAllDaemons, rotating: () => rotatingDaemon };`;
+  const code = `${tr.transformSync(constText("RESTART_CONFIRM_TEXT"))}\nlet rotatingDaemon = false;\nlet restartPill = null;\n${tr.transformSync(fnText("manualRestartAllDaemons"))}\nreturn { manualRestartAllDaemons, rotating: () => rotatingDaemon };`;
   const fns = new Function(...keys, code)(...keys.map((k) => deps[k])) as { manualRestartAllDaemons: () => Promise<void>; rotating: () => boolean };
   return { fns, calls, isModalOpen: () => modalOpen };
 }

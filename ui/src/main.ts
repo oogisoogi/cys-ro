@@ -309,7 +309,8 @@ import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
 import { seatShortcutBlocked } from "./viewkeys";
-import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact"; // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
+import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
+import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -8630,27 +8631,49 @@ async function restartAllDaemons(
   return { failedDepts, deptRestoreFailed, restoreNotes };
 }
 
+// ★(TICKET=cysr-1122-ui-main · E#9 · 오르카 v1.4.284 unified pill) ↻ 재시작 알림 한 장 — 재시작 창(5분) 동안 결과를 sticky 한 장(restart-daemon)의 줄로 모은다.
+//   창 밖·다른 복원 회차·다른 재시작의 늦은 결과 = 종전 낱장 알림(빠지는 알림 0) · 판정 = restartpill.ts(순수 · 시험).
+let restartPill: RestartPill | null = null;
+let restartPillEndClock: ToastClock | undefined;
+function showRestartPill(raw?: string): void {
+  if (!restartPill) return;
+  const v = pillView(restartPill);
+  stickyToast(RESTART_PILL_ID, v.category, v.name, v.detail, undefined, raw);
+  stopToastClock(restartPillEndClock);
+  restartPillEndClock = undefined;
+  // 실패 없이 늦은 결과까지 다 왔으면 종전 「✅ 데몬 재시작 완료」 낱장과 같은 8초 뒤 걷는다(성공 장이 3분 남지 않게) · 실패 줄이 있으면 sticky 수명 그대로.
+  if (pillEnded(restartPill) && !pillFailed(restartPill)) restartPillEndClock = armToastClock(toastTtl("volatile").ttlMs, () => dismissToast(RESTART_PILL_ID));
+}
+/** 재시작 결과 한 줄 — 창 안이면 장에 넣고(같은 열쇠는 덮어씀), 아니면 종전 낱장. `at` = 이 결과를 낸 재시작의 장(다른 재시작의 늦은 결과는 낱장). */
+function restartNote(key: PillKey, category: string, name: string, detail: string, raw?: string, at?: number): void {
+  if (pillOpen(restartPill, Date.now()) && (at === undefined || restartPill.startedAt === at)) {
+    restartPill = pillSet(restartPill, key, category, pillText(name, detail));
+    showRestartPill(raw);
+  } else toast(category, name, detail, undefined, raw);
+}
+function restartPillDone(w: PillWait, at?: number): void {
+  if (!pillOpen(restartPill, Date.now()) || (at !== undefined && restartPill.startedAt !== at)) return;
+  restartPill = pillDone(restartPill, w);
+  showRestartPill();
+}
+
 function restartResultToast(failedDepts: string[], deptRestoreFailed: boolean, restoreNotes: string[] = []) {
-  if (failedDepts.length)
-    toast("health", "⚠ 일부 부서 재시작 실패", `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.`);
-  else if (deptRestoreFailed)
-    toast(
-      "health",
-      "⚠ 재시작 후 부서 복원 실패",
-      restoreNotes.length ? restoreNotes.join(" ") : "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.",
-    );
-  else toast("watchdog", "✅ 데몬 재시작 완료", "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다.");
+  const r = restartResultText(failedDepts, deptRestoreFailed, restoreNotes); // (E#9) 문구·등급 = 종전 그대로(restartpill.ts) · 장에 한 줄
+  restartNote("restart", r.category, r.name, r.detail);
 }
 
 // ★v115r5-t1 T1③: 재시작 뒤 대화 이어짐을 **실측**(phoenix 이번 회차 대조)해 새 대화로 시작한 자리만 알린다.
 // 기다리는 동안 흐름을 막지 않는다(await 하지 않고 띄운다) · 측정 불가면 말하지 않는다.
 async function restartContinuityToast(since: number) {
+  const at = restartPill?.startedAt; // (E#9) 이 결과가 속한 재시작의 장 — 그사이 새 ↻ 가 장을 바꿨으면 낱장으로
   try {
     const r = (await invoke("restart_continuity", { since, waitSecs: 120 })) as ContinuityReport;
     const n = continuityNotice(r);
-    if (n) toast("watchdog", n.title, n.body);
+    if (n) restartNote("continuity", "watchdog", n.title, n.body, undefined, at);
   } catch {
     /* 측정 불가 — 이어짐·새 대화 어느 쪽도 말하지 않는다 */
+  } finally {
+    restartPillDone("continuity", at); // 늦은 결과 하나가 왔다(없음·측정 불가 포함) — 다 오면 장 제목이 「끝」
   }
 }
 
@@ -8691,9 +8714,10 @@ async function manualRestartAllDaemons() {
   rotatingDaemon = true;
   // ★v115r5-t1 T1③: 이번 회차 대조만 읽기 위한 기준 시각(phoenix 원장 verify 단계 ts 와 같은 초 단위).
   const restartStartedAt = Date.now() / 1000;
+  restartPill = pillStart(Date.now()); // (E#9) 이번 ↻ 의 알림 한 장
   try {
     // 1) 저장 검증(drain --verify) — feature-detect. 미지원/실패 시 plain drain 폴백.
-    stickyToast("restart-daemon", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
+    restartNote("save", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
     let verify: DrainVerifyReport | null = null;
     // [F5] 폴백 사유 분기: "unsupported"(구버전 미지원) vs "verify_failed"(크래시/하드캡). 둘 다 plain
     // drain 폴백(skipDrain=false)이나 UI 문구는 정직하게 다르게 표기한다("무손실" 표현 없음).
@@ -8705,12 +8729,10 @@ async function manualRestartAllDaemons() {
       if (!fallback) throw e; // 알 수 없는 에러는 상위 catch로
     }
     if (fallback) {
-      dismissToast("restart-daemon");
       const t = drainVerifyFallbackToast(fallback);
-      toast("health", t.title, t.body);
-      stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
+      restartNote("save", "health", t.title, t.body); // (E#9) 저장 줄을 폴백 경고로 덮는다(등급 health 그대로)
+      restartNote("restart", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
       const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(false);
-      dismissToast("restart-daemon");
       restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
       void restartContinuityToast(restartStartedAt);
       return;
@@ -8720,7 +8742,7 @@ async function manualRestartAllDaemons() {
     //   재시도에서도 남으면 종전대로 재시작 뒤 알림 1줄이 정직하게 알린다.
     const retryKeys = verify ? restoringRetryKeys(verify.nodes) : [];
     if (verify && retryKeys.length) {
-      stickyToast("restart-daemon", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
+      restartNote("save", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
       await new Promise((r) => setTimeout(r, DRAIN_RESTORING_RETRY_MS));
       try {
         const again = (await invoke("drain_verify", { timeout: 20, only: retryKeys })) as DrainVerifyReport;
@@ -8734,21 +8756,21 @@ async function manualRestartAllDaemons() {
     //    저장이 되는 것도 아니다). 결과는 재시작 **뒤** 알림 한 줄로만 알린다(오너 최상위 원칙 2026-09-21:
     //    한 번 눌러 재시작까지 한 번에 · 중간에 묻는 단계 0).
     // 3) verified 재시작 — 사전 검증했으므로 rotate는 이중 drain 생략(skipDrain=true).
-    stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
+    restartNote("save", "feed", "↻ 저장 검증", "끝났습니다."); // (E#9) 진행 줄 → 결과 줄
+    restartNote("restart", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
     const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(true);
-    dismissToast("restart-daemon");
     // 재시작 창 큐 보존[A3-F3]: 인메모리 미배달 push는 재시작에 유실된다 — 정직하게 고지(무음 유실 금지).
     const pendingLost = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
     if (pendingLost > 0)
-      toast("health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
+      restartNote("lost", "health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
     restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
     // ★[V111-F4] 저장 미확인 자리는 재시작 뒤 알림 1줄로만(확인 창 폐기 · 전원 확인이면 조용히 지나간다).
     const notice = verify ? drainVerifyNotice(verify) : null;
-    if (notice) toast("health", notice.title, notice.body);
+    if (notice) restartNote("verify", "health", notice.title, notice.body);
     void restartContinuityToast(restartStartedAt);
   } catch (e) {
-    dismissToast("restart-daemon");
-    toast("health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", undefined, String(e));
+    restartNote("restart", "health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", String(e));
+    restartPillDone("continuity"); // 이어짐 실측은 부르지 않았다 — 기다리지 않는다
   } finally {
     rotatingDaemon = false;
   }
@@ -11031,13 +11053,22 @@ async function start() {
       briefGate.restoreFinished = true;
       maybeShowRestoreBrief(); // ★v115-restore(B5): 드레인 저장·복원이 끝난 뒤의 작업기록으로 카드를 짓는다
     }
+    // (E#9) ↻ 재시작 창 안의 같은 회차 복원이면 재시작 알림 장에 줄로 모은다(아니면 종전 낱장 그대로 · restartpill.ts pillTakesRestore).
+    const pillTk = pillTakesRestore(restartPill, Date.now(), p.round);
+    if (pillTk.take) restartPill = pillTk.pill;
     if (p.phase === "start") {
-      stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      if (pillTk.take && restartPill) {
+        restartPill = pillWait(restartPill, "restore");
+        restartNote("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      } else stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
     } else if (p.phase === "done") {
       dismissToast("restore");
       // ★seatkeep-t1(codex 3R ④): 알림 한 장 고르기 = restoredone.ts(순수 · 시험) — 부서 확인 못 함(pending)이면 「완료」 대신 「진행 중」.
       const done = restoreDoneToast(p);
-      toast(done.category, done.name, done.detail);
+      if (pillTk.take) {
+        restartNote("restore", done.category, done.name, done.detail);
+        restartPillDone("restore");
+      } else toast(done.category, done.name, done.detail);
       // ★(v112-restore ①) 카드는 앱 시작 직후 뜨고 복원 주입은 그 뒤 끝난다 — 미제출 실측 자리는
       //   복원이 끝난 이 시점에 알림 1줄로 정직하게 알린다(묻지 않는다 · 자동 조치는 이미 1회 했다).
       void (async () => {
@@ -11046,12 +11077,11 @@ async function start() {
             surfaces: { surface_id: number; role: string | null; exited: boolean }[];
           };
           const roles = await readUnsubmittedRoles(r.surfaces, String(await invoke("home_dir_path")));
-          if (roles.length)
-            toast(
-              "health",
-              "⚠ 안내가 전달되지 않은 창",
-              `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`,
-            );
+          if (roles.length) {
+            const body = `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`;
+            if (pillTk.take) restartNote("unsubmitted", "health", "⚠ 안내가 전달되지 않은 창", body); // (E#9) 창이 닫혔으면 restartNote 가 낱장으로 낸다
+            else toast("health", "⚠ 안내가 전달되지 않은 창", body);
+          }
         } catch {
           /* 조회 실패 — 카드 쪽 표기가 남는다 */
         }
@@ -11068,9 +11098,16 @@ async function start() {
       void refreshPaneTitles();
     } else if (p.phase === "error") {
       dismissToast("restore");
-      toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
-      // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
-      if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      if (pillTk.take) {
+        // (E#9) 같은 두 줄을 재시작 알림 장에 — 등급 health 그대로(장 제목이 「확인할 것이 있어요」)
+        restartNote("restore", "health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        if (p.depts_unreadable) restartNote("restoreDepts", "health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+        restartPillDone("restore");
+      } else {
+        toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
+        if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      }
     } else if (p.phase === "skip" && p.detail && !p.dept) {
       // ★D5-b(2026-09-17 4라운드): 전건 보류(부서 레지스트리 판독 실패 · 삭제 기록 미조회)는 부서별 skip(dept 필드 有 ·
       //   done 집계로 충분)과 달리 사용자가 알아야 한다 — 종전엔 Rust 가 emit 해도 여기서 버려 무음이었다. 복원 1회당 최대 2건.

@@ -169,7 +169,10 @@ describe("manualRestartAllDaemons — 진입 확인 모달은 정확히 1회(11-
     expect(head.match(/confirmModal\(/g)?.length).toBe(1);
     expect(head.indexOf("confirmModal(")).toBeLessThan(head.indexOf("rotatingDaemon = true"));
     // 진행 상황을 알리는 sticky 토스트도 그대로 있어야 한다(조용하지 않다).
-    expect(head).toContain("stickyToast");
+    // (cysr-1122-ui-main · E#9) 진행 알림은 이제 재시작 알림 한 장(restartNote → showRestartPill → stickyToast restart-daemon)의 저장 줄이다.
+    expect(head).toContain('restartNote("save"');
+    const sh = src.slice(src.indexOf("function showRestartPill("));
+    expect(sh.slice(0, sh.indexOf("\n}\n"))).toContain("stickyToast(RESTART_PILL_ID");
   });
 });
 

@@ -336,7 +336,7 @@ import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, 
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
-import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
+import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, PEEK_SCALE, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
 import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
@@ -4447,7 +4447,11 @@ function peekFit(st: PeekOpen, tries: number): void {
   const h = screen?.offsetHeight ?? 0;
   const inner = st.box.parentElement?.clientWidth ?? 0;
   const fs = Number(st.rt.term.options.fontSize);
-  const r = peekScale(inner, w, fs);
+  // (D①) 키우기 높이 상한 = 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 맨 아래 최신 출력이 칸 밖으로 밀리지 않게(peek.ts peekScale)
+  const bodyEl = st.box.parentElement?.parentElement ?? null;
+  const pad = bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingTop) + parseFloat(getComputedStyle(bodyEl).paddingBottom) : NaN;
+  const innerH = bodyEl ? bodyEl.clientHeight - (Number.isFinite(pad) ? pad : 0) : NaN;
+  const r = peekScale(inner, w, fs, PEEK_SCALE, innerH, h);
   if (!r.ok) {
     st.scale.style.transform = "";
     st.box.classList.add("peek-scroll");

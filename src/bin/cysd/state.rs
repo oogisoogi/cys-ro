@@ -10438,7 +10438,7 @@ fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: us
     !(i < spans.len() && spans[i].0 < b)
 }
 
-/// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치 시작부터 이어지는 글자·숫자(`code":` 의 `code`).
+/// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치에서 끝 구분자만 뺀 것(`code":` 의 `code` · `too many` 전체).
 fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
     static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let ctx = CTX.get_or_init(|| {
@@ -10447,8 +10447,10 @@ fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
     });
     ctx.find_iter(line)
         .map(|c| {
-            let body = line[c.start()..].find(|ch: char| !ch.is_alphanumeric()).map_or(line.len(), |n| c.start() + n);
-            (c.start(), body)
+            // (codex 4R) 몸통 = 매치 안에서 끝의 구분자만 깎은 것(`code":` → `code` · `too many` 는 그대로) — 매치 밖으로 늘리지 않는다
+            //   (늘리면 `exhaust` 반복 줄이 O(N²) · `error` 뒤 긴 글자가 창 밖 문맥을 끌어들임).
+            let body = c.as_str().trim_end_matches(|ch: char| !ch.is_alphanumeric());
+            (c.start(), c.start() + body.len())
         })
         .collect()
 }
@@ -12725,6 +12727,8 @@ mod tests {
             format!("✻ Working… (5s · ↓ 429 tokens){fill} rate limit exceeded"),
             format!("✻ Working… (5s · ↓ 429 tokens){fill} API Error: 429"),
             format!("API Error:{}429", " ".repeat(300)),
+            // codex 4R — 몸통을 앞 낱말만으로 자르면 놓치던 꼴(`many` 가 창 안).
+            format!("too many outstanding requests{} 429", "·".repeat(57)),
         ];
         let more_benign = [
             format!("xHTTP{}429", " ".repeat(76)),
@@ -12732,12 +12736,19 @@ mod tests {
             format!("429{}HTTPX", " ".repeat(76)),
             // codex 3R — 창 밖 `code` 의 긴 구분자만 창에 닿는 꼴.
             format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "·".repeat(100)),
+            // codex 4R — 매치 뒤 긴 글자로 창 밖 문맥이 늘어나던 꼴.
+            format!("error{} ✻ Working… (5s · ↓ 429 tokens)", "x".repeat(100)),
         ];
         // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
         let many = "429 ".repeat(20_000);
         let t = Instant::now();
         assert!(!fires(&many), "문맥 없는 맨 숫자 줄이 경보");
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "맨 숫자 429 2만 개 줄이 느리다: {:?}", t.elapsed());
+        // codex 4R — 경계 없는 문맥 갈래(exhaust)가 2만 번 이어진 줄도 같은 상한.
+        let many = format!("{} 429", "exhaust".repeat(20_000));
+        let t = Instant::now();
+        assert!(fires(&many), "곁의 exhaust 문맥을 못 봤다");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "exhaust 2만 번 줄이 느리다: {:?}", t.elapsed());
         let benign: &[&str] = &[
             "✻ Combobulating… (12s · ↓ 429 tokens)",
             "Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)",

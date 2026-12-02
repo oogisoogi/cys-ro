@@ -770,6 +770,9 @@ impl Ops for RealOps {
         let t1 = self.q1.clone().ok_or_else(|| fail(ErrCode::RotateFailed, "S5", "S3 토큰 없음"))?;
         let why = super::quiesce::recheck_diff(&t1, &t2);
         if why.is_empty() {
+            // ★1.1.22(TICKET=cysr-1122-gates-1202 · 안 A · master#b508beae): S3 정비 모드로 스케줄러가 언 **뒤** 지금 도는 일정 명령 0 확인 —
+            //   관문(run_check)~S3 사이에 뜬 명령도 여기서 잡는다. S8b 는 데몬이 S7 에서 이미 멈춰 물을 수 없다. 모름 = 실패(일시 · 백오프).
+            s5_schedule_idle((self.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
             self.q1 = Some(t2);
             Ok(())
         } else {
@@ -801,8 +804,12 @@ impl Ops for RealOps {
             //   (독립 검증 skt6 주요 2). 입양 노브 끔 데몬 = 점검 없음(종전).
             self.seat_adopt_precheck(j)?;
         }
-        Ok(())
+        // ★1.1.22 R3-4(master#fd24a1fe): S7 직전 정비 모드 임대 갱신 — S3 의 임대(TTL 900초)가 S5 뒤 기준선·재확인 동안 끝나 스스로 풀렸으면
+        //   틱이 다시 쐈을 수 있다(S5 의 「0」 이 낡음). 같은 세대로 아직 쥐고 있을 때만 기한을 다시 잡고 넘어간다 · 잃음 = S6 실패 = 보류
+        //   (아무것도 안 바꾼 단계 · 데몬 무접촉). 갱신 뒤 S7 까지 = 저널 기록뿐(ms).
+        self.lease_renew()
     }
+
 
     fn stop(&mut self, _j: &Journal) -> Step {
         if self.env.os == Os::Win {
@@ -1396,6 +1403,17 @@ impl Ops for RealOps {
 }
 
 impl RealOps {
+    /// R3-4 임대 갱신(S6 끝). 세대 = S5 가 남긴 토큰(`q1`) — 없음 = 실패.
+    fn lease_renew(&mut self) -> Step {
+        let gen = self.q1.as_ref().map(|t| t.gen).ok_or_else(|| fail(ErrCode::RotateFailed, "S6", "S5 토큰 없음 — 임대 갱신 불가"))?;
+        if super::mutant("G21") {
+            return Ok(());
+        }
+        (self.env.rpc)("update.quiesce", json!({"txn": self.token, "renew_gen": gen, "ttl_secs": super::quiesce::DEFAULT_TTL_SECS}))
+            .map(|_| ())
+            .map_err(|e| fail(ErrCode::RotateFailed, "S6", format!("정비 모드 임대 갱신 실패 — {e}")))
+    }
+
     /// S2 A2 서명 받기(4 KiB 상한 · 자산 1홉 규칙) — 시험은 `asset_get` 주입(⑫ 롤백 자산 받기와 같은 이음매 · cysr-118-a2-sigformat).
     fn fetch_a2_sig(&self, url: &str) -> Result<Vec<u8>, String> {
         #[cfg(test)]
@@ -1484,6 +1502,18 @@ impl RealOps {
         load_installer_manifest(&self.installers_dir(j.from_release_seq))
             .map(|m| super::payload::verify_install(&self.env.install_dir, &m, None).ok())
             .unwrap_or(false)
+    }
+}
+
+/// ★1.1.22(cysr-1122-gates · 안 A): S5 의 「지금 도는 일정 명령 0」 판정(순수) — 데몬 `schedule.status` 의 `running_commands`.
+/// 0 = 통과 · >0 = 실패 · RPC 실패·칸 없음(옛 데몬)·null(기록 판독 불가) = 실패(모름 = 안 바꿈). 뮤턴트 G9 = 「모름 = 통과」.
+/// ★A(master#d9291f78): 데몬 묶음 안 다른 프로세스도 같은 판정(`sched::schedule_busy` · 내장 갱신 잡 셸 가지만 제외). 실패 = 보류(실패 횟수 안 셈 · notify.rs:117).
+pub(crate) fn s5_schedule_idle(v: Result<Value, String>) -> Result<(), String> {
+    match v.ok().and_then(|v| super::sched::schedule_busy(&v)) {
+        Some((0, _)) => Ok(()),
+        Some((n, note)) => Err(format!("일정 명령 실행 중 {n}개{note}")),
+        None if super::mutant("G9") => Ok(()),
+        None => Err("일정 명령 실행 수 모름".into()),
     }
 }
 
@@ -2211,6 +2241,78 @@ mod tests {
             assert_eq!(ops.last_rotate_rc, if stop_only { None } else { Some(rc) });
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22(cysr-1122-gates · 안 A): S5 「지금 도는 일정 명령 0」 — 표 + RealOps 재확인 길(토큰 같음 · 명령 1 = S5 실패 · 0 = 통과 · 모름 = 실패).
+    /// 실패 뒤 되감김(정비 모드 해제·스테이지 삭제·옛 데몬) = 기존 `runner::tests::early_failure_defers_and_s7_failure_restarts_old_daemon`.
+    #[cfg(unix)]
+    #[test]
+    fn s5_recheck_requires_no_running_schedule_commands_1122() {
+        let g = |rc: Value, gm: Value| json!({"jobs": [], "running_commands": rc, "self_job_pids": [], "group_members": gm});
+        assert_eq!(s5_schedule_idle(Ok(g(json!(0), json!([])))), Ok(()));
+        assert_eq!(s5_schedule_idle(Ok(g(json!(2), json!([])))), Err("일정 명령 실행 중 2개".into()));
+        // ★A: 묶음 안 떼어 낸 손자(기록 0) = 실패 · pid·이름이 사유(장부)에 남음.
+        let r = s5_schedule_idle(Ok(g(json!(0), json!([{"pid": 4242, "ppid": 1, "name": "sleep"}]))));
+        assert_eq!(r, Err("일정 명령 실행 중 1개 · 데몬 묶음 안 프로세스 1개(4242 sleep)".into()));
+        for v in [Ok(json!({"jobs": []})), Ok(g(Value::Null, json!([]))), Ok(g(json!("0"), json!([]))), Ok(json!({"running_commands": 0})),
+                  Ok(g(json!(0), Value::Null)), Ok(g(json!(0), json!([{"pid": 1}]))), Err("데몬 없음".to_string())] {
+            assert!(s5_schedule_idle(v.clone()).is_err(), "모름 = 실패: {v:?}");
+        }
+        let tok = json!({"txn_id": "t", "gen": 1, "hold_seq": 0, "seats": []});
+        for (running, ok) in [(json!(0), true), (json!(1), false), (serde_json::Value::Null, false)] {
+            let (d, upd, _root, mut ops) = recon_rig("s5run");
+            let (tok2, r2) = (tok.clone(), running.clone());
+            ops.env.rpc = Box::new(move |m, _| match m {
+                "update.seat_token" => Ok(tok2.clone()),
+                "schedule.status" => Ok(json!({"jobs": [], "running_commands": r2.clone(), "self_job_pids": [], "group_members": []})),
+                other => Err(format!("rpc {other}")),
+            });
+            ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            let r = ops.recheck(&super::super::journal::Journal::new("0123456789abcdef0123456789abcdef", 1));
+            assert_eq!(r.is_ok(), ok, "running_commands={running}: {r:?}");
+            if let Err(f) = r {
+                assert_eq!(f.step, "S5");
+                // ★검증 804 m1: 러너는 S5 실패를 보류(Deferred)로 기록 — 백오프·4회 포기 칸(failures)을 만들지 않는다(notify.rs:117).
+                ops.record(None, Kind::Deferred, Some(&f));
+                let st: Value = serde_json::from_slice(&std::fs::read(upd.join(super::super::notify::STATE_FILE)).unwrap()).unwrap();
+                assert!(st["last_defer"]["detail"].as_str().unwrap_or("").contains("일정 명령"), "{st}");
+                assert!(st.get("failures").map_or(true, |f| f.as_object().is_some_and(|o| o.is_empty())), "보류가 실패로 셈: {st}");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// ★1.1.22 R3-4: S6 끝 임대 갱신 — S5 토큰 세대로 `update.quiesce{renew_gen}` · 잃음(RPC 오류) = S6 실패(보류 · 실패 횟수 안 셈) · 토큰 없음 = 실패 ·
+    /// confirm 의 마지막 줄이 갱신(배선 핀). 뮤턴트 G21 = 갱신 건너뜀.
+    #[cfg(unix)]
+    #[test]
+    fn lease_renew_at_s6_end_1122() {
+        let tok = json!({"txn_id": "t", "gen": 7, "hold_seq": 0, "seats": []});
+        for (reply_ok, ok) in [(true, true), (false, false)] {
+            let (d, _upd, _root, mut ops) = recon_rig("lease");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let s2 = seen.clone();
+            ops.env.rpc = Box::new(move |m, p| {
+                s2.lock().unwrap().push(json!({"m": m, "p": p}));
+                if reply_ok { Ok(json!({"renewed": true})) } else { Err("quiesce_lost".into()) }
+            });
+            ops.q1 = Some(serde_json::from_value(tok.clone()).unwrap());
+            let r = ops.lease_renew();
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+            if let Err(f) = &r {
+                assert_eq!(f.step, "S6");
+            }
+            let calls = seen.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1);
+            assert_eq!((calls[0]["m"].as_str(), calls[0]["p"]["renew_gen"].as_u64()), (Some("update.quiesce"), Some(7)), "S5 세대로 갱신");
+            ops.q1 = None;
+            assert!(ops.lease_renew().is_err(), "토큰 없음 = 실패");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let src = include_str!("realops.rs");
+        let c = &src[src.find("    fn confirm(&mut self, j: &Journal) -> Step {").unwrap()..];
+        let c = &c[..c.find("\n    }\n").unwrap()];
+        assert!(c.trim_end().ends_with("self.lease_renew()"), "S6 끝 = 임대 갱신(S7 직전)");
     }
 
     /// 재구성 종단 시험 틀: 격리 갱신 폴더·`~/.cys`·가짜 `cys`(인자를 기록하고 rc 0) · 상담소 = 격리. ★5판: 본부 데몬 = `<d>/daemon.up`

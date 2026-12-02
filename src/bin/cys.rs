@@ -3692,7 +3692,7 @@ fn main() {
             AUTOSTART.store(false, std::sync::atomic::Ordering::Relaxed);
             // ★1.1.8 U2: 러너·복구기의 데몬 RPC(정비 모드·좌석 토큰·org.status) — 자동 기동 없이(위 AUTOSTART false).
             cys::update::auto::set_rpc(|m, p| request(m, p).map_err(|e| e.to_string()));
-            let hooks = cys::update::check::Hooks { seats: &update_seat_facts, pending_approvals: &update_pending_approvals };
+            let hooks = cys::update::check::Hooks { seats: &update_seat_facts, pending_approvals: &update_pending_approvals, schedule_running: &update_schedule_running };
             if let Some(rc) = cys::update::cli::dispatch(&args, &hooks) {
                 std::process::exit(rc);
             }
@@ -29173,6 +29173,14 @@ fn update_seat_facts() -> Option<Vec<cys::update::gates::SeatFact>> {
 }
 
 /// ★1.1.8 U1(§3-4 N5 ⓑ · 📌16): 응답 대기 승인 요청 수(외부 발행 예정의 대리 신호). 데몬 없음 = None(보류).
+/// ★1.1.22(TICKET=cysr-1122-gates-1202 · 안 A · N4): 데몬이 아는 「지금 도는 일정 명령 수」 — `schedule.status` 의 가산 칸
+/// `running_commands` + ★A 데몬 묶음 안 다른 프로세스(`group_members` · 내장 갱신 잡 셸 가지 제외 = `sched::schedule_busy`).
+/// 데몬 없음·RPC 실패·칸 없음(옛 데몬)·null = None = 모름 = 보류.
+fn update_schedule_running() -> Option<(u64, String)> {
+    let v = request("schedule.status", json!({})).ok()?;
+    cys::update::sched::schedule_busy(&v)
+}
+
 fn update_pending_approvals() -> Option<u64> {
     let r = request("feed.list", json!({"status": "pending"})).ok()?;
     Some(r["items"].as_array()?.len() as u64)

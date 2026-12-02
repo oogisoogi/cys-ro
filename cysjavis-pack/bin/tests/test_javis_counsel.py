@@ -1906,6 +1906,7 @@ class Housekeeping1122(Base):
 
 OLD_RUN = r'''
 import datetime, json, sys
+sys.stdout.reconfigure(encoding="utf-8")   # 윈 파이프 표준 출력 = cp1252 → 한글 print 가 UnicodeEncodeError · -I 라 PYTHONUTF8·PYTHONIOENCODING 도 안 먹음(CI 46923016750)
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 from agora import collector

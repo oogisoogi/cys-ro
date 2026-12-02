@@ -358,6 +358,12 @@ pub fn schedule_busy(v: &Value) -> Option<(u64, String)> {
 }
 
 pub fn schedule_facts(files: &[PathBuf], now_local: chrono::DateTime<chrono::Local>) -> Option<ScheduleFacts> {
+    schedule_facts_for(files, now_local, true)
+}
+
+/// ★1.1.22 깃발(master#e5661ee2): `relax` = `config.json n4_relax`. 꺼짐 = **1.1.21 사실 길 그대로**(`job_flags` + `may_fire_within` ·
+/// 칸 없음 = bulk·publish 참) — N4·N5 의 사실까지 1.1.21 과 같다. 켬 = 잡 꼴로 창을 고르는 새 길(`job_window_facts`).
+pub fn schedule_facts_for(files: &[PathBuf], now_local: chrono::DateTime<chrono::Local>, relax: bool) -> Option<ScheduleFacts> {
     let mut f = ScheduleFacts::default();
     for p in files {
         let raw = match std::fs::read(p) {
@@ -371,6 +377,13 @@ pub fn schedule_facts(files: &[PathBuf], now_local: chrono::DateTime<chrono::Loc
         for job in jobs {
             if validate_job(job).is_err() {
                 f.unflagged_jobs += 1;
+            }
+            if !relax && !super::mutant("G25") {
+                let flags = job_flags(job);
+                f.bulk_within_48h |= flags.bulk && may_fire_within(job, now_local, 48 * 3600);
+                f.nonbulk_within_60m |= !flags.bulk && may_fire_within(job, now_local, 3600);
+                f.publish_within_48h |= flags.publish && may_fire_within(job, now_local, 48 * 3600);
+                continue;
             }
             let (b, p) = job_window_facts(job, now_local);
             f.bulk_within_48h |= b.bulk_48h;

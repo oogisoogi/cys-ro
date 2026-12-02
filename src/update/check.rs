@@ -508,8 +508,10 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
         (Ok(_), None) => Some(false),
         (Err(_), _) => None,
     };
-    let sched = super::sched::schedule_facts(&super::sched::schedule_files(pack_dir), chrono::Local::now());
-    let schedule_running = (hooks.schedule_running)();
+    // ★1.1.22 깃발(master#e5661ee2): 꺼짐 = 1.1.21 사실 길 · 데몬에 실행 중 사실을 묻지도 않음(새 길 = 깃발 읽기뿐).
+    let relax = cfg.as_ref().map(|c| c.n4_relax).unwrap_or(false);
+    let sched = super::sched::schedule_facts_for(&super::sched::schedule_files(pack_dir), chrono::Local::now(), relax);
+    let schedule_running = if relax { (hooks.schedule_running)() } else { None };
     // 보류 로그 미배달 = 마지막 hold_seq − 배달 커서(커서 없음 = 0 = 전부 미배달 · 보수). 읽기 전용(꼬리 자르기 0).
     let hold_undelivered = super::hold::last_seq_readonly(dir).map(|last| {
         let delivered = std::fs::read(dir.join(super::quiesce::INGESTED_FILE))
@@ -521,7 +523,7 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
     });
     Facts {
         auto_enabled: cfg.as_ref().ok().map(|c| c.auto),
-        n4_relax: cfg.as_ref().map(|c| c.n4_relax).unwrap_or(false),
+        n4_relax: relax,
         envelope_halt: outcome.map(|o| o.halt).unwrap_or(false),
         other_txn,
         since_last_update_secs: since_last,
@@ -735,6 +737,40 @@ mod tests {
         assert_eq!(f.other_txn, Some(false));
         assert_eq!(f.hold_log_undelivered, Some(0));
         assert!(!gates::evaluate(&f).pass);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22 깃발(master#e5661ee2 ㉠): 꺼짐(config 없음·키 없음·깨짐) = 데몬에 실행 중 사실을 묻지 않음(훅 호출 0) · N4 사유 = 깃발 꺼짐 ·
+    /// 일정 사실 = 1.1.21 길(칸 없는 주기 잡 = bulk·publish 창 안) · 켬 = 훅 1회 · 새 길. 뮤턴트 G25 = 사실 길의 깃발 검사 빼기.
+    #[test]
+    fn flag_off_gathers_like_1121_1122() {
+        let d = tmp("flagoff");
+        let pack = d.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("schedule.json"), br#"{"jobs": [{"id": "hb", "every_minutes": 5, "action": "push", "text": "x"}]}"#).unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        let sr = || {
+            calls.set(calls.get() + 1);
+            Some((0u64, String::new()))
+        };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &sr };
+        for cfg in [None, Some(&br#"{"auto": true}"#[..]), Some(&br#"{"n4_relax": "yes"}"#[..])] {
+            match cfg {
+                Some(b) => std::fs::write(d.join("config.json"), b).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(d.join("config.json"));
+                }
+            }
+            let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+            assert!(!f.n4_relax && f.schedule_running.is_none(), "꺼짐 = 묻지 않음");
+            assert_eq!((f.bulk_within_48h, f.publish_within_48h), (Some(true), Some(true)), "꺼짐 = 1.1.21 사실(칸 없는 주기 잡 = 창 안)");
+        }
+        assert_eq!(calls.get(), 0, "꺼짐 = 데몬 사실 훅 호출 0");
+        std::fs::write(d.join("config.json"), br#"{"n4_relax": true}"#).unwrap();
+        let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+        assert!(f.n4_relax && f.schedule_running == Some(0));
+        assert_eq!((f.bulk_within_48h, f.publish_within_48h), (Some(false), Some(false)), "켬 = 새 길(칸 없는 주기 잡 = 창 밖)");
+        assert_eq!(calls.get(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

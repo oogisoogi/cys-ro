@@ -13,11 +13,14 @@ nice -n 10 cargo test -q --lib --no-run >/dev/null 2>&1 || { echo "u1122-gates-m
 fail=0
 T=update::sched::gates1122_tests
 # 적 = 「test result: FAILED」 가 실제로 찍힘(컴파일 실패를 적으로 세지 않는다 — U1 3R F11 교훈)
-red_env() { env CYS_U1_MUTANT="$1" nice -n 10 cargo test -q --lib "$2" -- --exact 2>&1 | grep -q 'test result: FAILED'; }
-green() { nice -n 10 cargo test -q --lib "$1" -- --exact 2>&1 | grep -q 'test result: ok. 1 passed'; }
+# ★master#e5661ee2 2번: 변이마다 실제로 돈 시험 수를 남긴다(0개 통과 = 무효) — GN = 녹 실행의 「test result」 줄 · RN = 적 실행의 줄.
+GN=""; RN=""
+res() { grep -o 'test result: [A-Za-z]*\. [0-9]* passed; [0-9]* failed' | tail -1; }
+red_env() { RN=$(env CYS_U1_MUTANT="$1" nice -n 10 cargo test -q --lib "$2" -- --exact 2>&1 | res); case "$RN" in *FAILED*) ! echo "$RN" | grep -q ' 0 failed' ;; *) false ;; esac; }
+green() { GN=$(nice -n 10 cargo test -q --lib "$1" -- --exact 2>&1 | res); [ "$GN" = "test result: ok. 1 passed; 0 failed" ]; }
 verdict() { # id test g r
   if [ "$3" -eq 0 ] && [ "$4" -eq 1 ]; then v=OK; else v=BAD; fail=1; fi
-  printf '%-4s %-4s 녹=%s 적=%s  %s\n' "$v" "$1" "$3" "$4" "$2"
+  printf '%-4s %-4s 녹=%s 적=%s  %s  [녹: %s · 적: %s]\n' "$v" "$1" "$3" "$4" "$2" "${GN:-없음}" "${RN:-없음}"
 }
 while read -r id test; do
   [ -z "$id" ] && continue
@@ -36,6 +39,7 @@ G9 update::realops::tests::s5_recheck_requires_no_running_schedule_commands_1122
 G18 schedule_busy_group_members_and_self_branch_1122
 G20 update::gates::tests::n4_flag_off_holds_regardless_of_facts_1122
 G21 update::realops::tests::lease_renew_at_s6_end_1122
+G25 update::check::tests::flag_off_gathers_like_1121_1122
 LIST
 # ⑵ 원본 패치 — gates.rs 한 줄을 바꿔 변이 표 시험이 붉어지는지. trap 으로 반드시 되돌린다.
 G=src/update/gates.rs
@@ -52,7 +56,8 @@ s = open(p, encoding="utf-8").read()
 assert s.count(a) == 1, a
 open(p, "w", encoding="utf-8").write(s.replace(a, b))
 PY
-  if nice -n 10 cargo test -q --lib "$T::loosened_n4_n5_still_blocked_by_n1_n2_n3" -- --exact 2>&1 | grep -q 'test result: FAILED'; then r=1; else r=0; fi
+  RN=$(nice -n 10 cargo test -q --lib "$T::loosened_n4_n5_still_blocked_by_n1_n2_n3" -- --exact 2>&1 | res)
+  if echo "$RN" | grep -q 'FAILED' && ! echo "$RN" | grep -q ' 0 failed'; then r=1; else r=0; fi
   restore
   verdict "$id" "loosened_n4_n5_still_blocked_by_n1_n2_n3 (gates.rs 패치)" "$g" "$r"
 done <<'LIST'
@@ -64,8 +69,8 @@ LIST
 S=src/bin/cysd/schedule.rs
 restore_s() { git checkout -- "$S"; }
 trap 'restore; restore_s' EXIT
-greenb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 'test result: ok. 1 passed'; }
-redb() { nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | grep -q 'test result: FAILED'; }
+greenb() { GN=$(nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | res); [ "$GN" = "test result: ok. 1 passed; 0 failed" ]; }
+redb() { RN=$(nice -n 10 cargo test -q --bin cysd "$1" -- --exact 2>&1 | res); echo "$RN" | grep -q 'FAILED' && ! echo "$RN" | grep -q ' 0 failed'; }
 while IFS='#' read -r id test from to; do
   [ -z "$id" ] && continue
   full=schedule::h2_schedule_hold_tests::$test
@@ -86,13 +91,14 @@ done <<'LIST'
 G10#admit_fire_pending_before_freeze_check_1122#        let p = m.pending.len();#        let p = 0usize;
 G11#admit_fire_pending_before_freeze_check_1122#    let g = PendingGuard::new(l, now);\n    if frozen() {#    if frozen() {\n        return None;\n    }\n    let g = PendingGuard::new(l, now);\n    if false {
 G12#running_ledger_task_cancel_keeps_live_child_1122#if !reaped && alive(pid) {#if false {
-G13#running_ledger_corrupt_keeps_live_and_quarantines_1122#        let mut m = self.lock();\n        m.live.push(#        let mut m = self.lock();\n        if m.path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Vec<RunningEntry>>(&b).ok()).is_none() { m.live.clear(); }\n        m.live.push(
+G13#running_ledger_corrupt_keeps_live_and_quarantines_1122#        let mut m = self.lock();\n        m.live.push(#        let mut m = self.lock();\n        if m.path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<RunFile>(&b).ok()).is_none() { m.live.clear(); }\n        m.live.push(
 G14#running_ledger_write_failure_is_not_zero_1122#        m.live_mono.push((pid, std::time::Instant::now()));\n        Self::persist(&mut m, now, alive);#        m.live_mono.push((pid, std::time::Instant::now()));\n        if !Self::persist(&mut m, now, alive) { m.live.pop(); }
 G15#running_ledger_corrupt_keeps_live_and_quarantines_1122#        if tmp.exists() {#        if false {
 G16#running_ledger_write_failure_is_not_zero_1122#            why.push("다시 쓰기 실패".into());\n            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);#            why.push("다시 쓰기 실패".into());
 G17#running_ledger_corrupt_keeps_live_and_quarantines_1122#let moved = std::fs::rename(&path, &q).is_ok();#let moved = false;
 G19#group_members_lists_same_group_only_1122#        if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {#        if false {
 G22#running_ledger_corrupt_keeps_live_and_quarantines_1122#                    m.unknown_until = m.unknown_until.max(f.unknown_until); // 승계(조기 해제 0)#                    let _ = f.unknown_until;
+G24#flag_off_records_nothing_1122#        self.enabled.load(std::sync::atomic::Ordering::SeqCst)#        true
 LIST
 [ -z "$(git status --porcelain -- src)" ] || { echo "u1122-gates-mutants: 되돌림 실패 — src/ 가 더럽다" >&2; exit 2; }
 exit $fail

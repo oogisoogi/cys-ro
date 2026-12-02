@@ -17172,6 +17172,7 @@ fn launch_create_env_pairs(spec: &Value, agent: &str) -> Vec<(String, String)> {
     cys::inject_claude_alt_screen_default(&mut pairs, bin);
     // ★v116-integ B: 제안 글 끄기 env — D5 와 같은 자리 · 같은 규약(Windows 에서 pane 에 닿는 유일한 경로).
     cys::inject_claude_prompt_suggestion_default(&mut pairs, bin);
+    cys::inject_claude_feedback_survey_default(&mut pairs, bin); // ★1.1.22 E#12 설문 끄기(키 부재 시에만)
     cys::inject_claude_effort_env(&mut pairs, agent, bin);
     pairs
 }
@@ -18080,6 +18081,7 @@ fn boot_agent_on_surface(
     cys::inject_claude_alt_screen_default(&mut env_pairs, extract_bin(&cmd, agent));
     // ★v116-integ B: 제안 글 끄기 env — 키 부재 시에만(사용자 agents.json 을 고친 기계 포함 · lib 헬퍼 doc).
     cys::inject_claude_prompt_suggestion_default(&mut env_pairs, extract_bin(&cmd, agent));
+    cys::inject_claude_feedback_survey_default(&mut env_pairs, extract_bin(&cmd, agent)); // ★1.1.22 E#12 설문 끄기(키 부재 시에만)
     // ★v116-seat N-4: Claude 좌석 effort = env(키 부재 시에만 high) — lib `inject_claude_effort_env` doc.
     cys::inject_claude_effort_env(&mut env_pairs, agent, extract_bin(&cmd, agent));
     // ★chrome-preset: 크롬 도구는 master 좌석만 — lib `chrome_allowed_for` doc(Windows 재기동은 아래 --settings 가 닿는다).
@@ -40180,6 +40182,9 @@ mod tests {
                 .find("cys::inject_claude_prompt_suggestion_default(")
                 .unwrap_or_else(|| panic!("{name}: 제안 글 끄기 주입 호출 부재"));
             assert!(d5 < b, "{name}: B 주입은 D5 뒤");
+            // ★1.1.22 E#12: 설문 끄기 주입도 같은 조립 구간(B 뒤 · render_launch 앞)에 있어야 한다.
+            let e12 = body.find("cys::inject_claude_feedback_survey_default(").unwrap_or_else(|| panic!("{name}: 설문 끄기 주입 호출 부재"));
+            assert!(b < e12 && (!needs_render || body[e12..].contains("render_launch(")), "{name}: 설문 끄기 주입 자리가 조립 구간 밖");
             if needs_render {
                 assert!(body[b..].contains("render_launch("), "{name}: B 주입 뒤에 render_launch 가 와야 한다");
             }
@@ -40195,6 +40200,20 @@ mod tests {
         let mine = launch_create_env_pairs(&json!({"cmd": "claude --x", "env": {k: "true"}}), "claude");
         assert_eq!(mine.iter().filter(|(kk, _)| kk == k).count(), 1, "사용자 값 불가침: {mine:?}");
         assert!(!launch_create_env_pairs(&json!({"cmd": "codex --x"}), "codex").iter().any(|(kk, _)| kk == k));
+        // ★1.1.22 E#12 — 조립 결과 실측(함수 단위 아님): launch-agent surface.create env 맵 · 사용자 값(0·1 무엇이든) 불가침 · claude 밖 0 ·
+        //   unix 기동 줄(render_launch = boot_agent_on_surface 가 보내는 글)에 인라인으로 실림.
+        let s12 = cys::ENV_CLAUDE_FEEDBACK_SURVEY_OFF;
+        let got = launch_create_env_pairs(&json!({"cmd": "claude --x"}), "claude");
+        assert_eq!(got.iter().filter(|(kk, v)| kk == s12 && v == "1").count(), 1, "launch 조립에 설문 끄기 없음: {got:?}");
+        for user_val in ["0", "1"] {
+            let mine = launch_create_env_pairs(&json!({"cmd": "claude --x", "env": {s12: user_val}}), "claude");
+            assert_eq!(mine.iter().filter(|(kk, _)| kk == s12).map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec![user_val], "사용자 값 {user_val} 불가침: {mine:?}");
+        }
+        assert!(!launch_create_env_pairs(&json!({"cmd": "codex --x"}), "codex").iter().any(|(kk, _)| kk == s12));
+        if cfg!(unix) {
+            let (line, _) = render_launch("claude --x", &got);
+            assert!(line.contains(&format!("{s12}=")), "기동 줄에 설문 끄기 env 가 안 실림: {line}");
+        }
     }
 
     #[test]

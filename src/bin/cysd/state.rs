@@ -9405,10 +9405,14 @@ impl Daemon {
         let mut gui_replay: Vec<(std::borrow::Cow<'_, str>, bool)> = Vec::new();
         for (li, line) in lines.iter().enumerate() {
             let line_no = batch_start + li as u64;
+            // ★1.1.22 D④(codex 3R): 맨 숫자 429 문맥 낱말 자리는 줄마다 한 번만 구한다(429 가 많은 줄의 O(N²) 차단).
+            let mut ctx429: Option<Vec<(usize, usize)>> = None;
             for rule in rules.iter() {
                 // ★T2: is_match → find. 매칭 **구간**을 알아야 ⓐ 마스킹·ⓑ 인용/서술 판정이 가능하다.
                 // (find는 is_match와 같은 1-pass — `for line × for rule` 핫패스 비용 동등.)
-                if let Some(m) = rule.regex.find(line) {
+                // ★1.1.22 D④: 내장 rate_limited 가 맨 숫자 429 로만 맞고 그 곁에 오류 낱말이 없으면 매치가 아니다(기록·재방송 열쇠도 0).
+                //   (codex 2R) 첫 매치만 보지 않는다 — 관문에 걸린 맨 숫자 뒤에 같은 줄의 진짜 오류가 있으면 그 매치로 판정한다.
+                if let Some(m) = health_rule_match(rule, line, &mut ctx429) {
                     // ⓑ 수신 격리 — "경보를 논하는 라인"은 경보가 아니다(자기증폭 차단).
                     // 룰 이름 표식은 `rules`를 직접 훑는다(핫패스 할당 0 — 매칭 시에만 실행).
                     // ★(obs3 고침 2 · 정적 2R BLOCK) 담화·출처 창 판정을 GUI 거름보다 **먼저** 구한다 — 담화 줄이 GUI 거름을 타면 판정 기록을 이어받아
@@ -10397,6 +10401,81 @@ fn health_verdict_key(rule: &HealthRule) -> std::borrow::Cow<'_, str> {
 /// 로그인 묶음 열쇠(not_logged_in · login_required · [`health_verdict_key`]).
 const HEALTH_LOGIN_FAMILY_KEY: &str = "login-family";
 
+/// ★1.1.22 D④ — 운영 판정 한 자리: 룰 식의 매치 중 [`bare_429_without_context`] 관문을 지나는 첫 매치.
+/// `run_health_rules` 와 표 시험이 **같은 함수**를 부른다(독립 검증 mi-4 · 표가 운영 줄의 복제가 되지 않게).
+/// `ctx` = 줄마다 한 번 구하는 문맥 낱말 자리(호출자가 줄마다 새로 둔다).
+fn health_rule_match<'l>(rule: &HealthRule, line: &'l str, ctx: &mut Option<Vec<(usize, usize)>>) -> Option<regex::Match<'l>> {
+    rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end(), ctx))
+}
+
+/// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 문맥 관문.
+/// 내장 `rate_limited` 식의 `\b429\b` 갈래는 숫자만 보므로 Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가
+/// 토큰 수 429 를 지나는 순간 거짓 한도 경보가 났다(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄).
+/// 그래서 **매치 글이 맨 숫자 `429` 뿐이고 그 앞뒤 [`RATE_429_CONTEXT_CHARS`] 글자(공백 빼고 셈) 안에 오류 낱말이 하나도 없으면** 매치로 치지 않는다.
+/// 왜 식을 좁히지 않고 여기서 거르나(codex 1R REVISE · 2026-12-02): 식에 문맥을 넣으면 매치 **구간**이 넓어져 담화 판정(따옴표 안 `'HTTP 429'`
+/// = quoted-mention)·마스킹 절단·출처 창·파이썬 수확기(H-AUTH-SELFLOOP)의 뜻이 함께 바뀌고, 공백·JSON 구분자 길이에 따라 진짜 오류를 놓쳤다.
+/// 식·구간을 v1.1.21 그대로 두면 그 소비자들은 손대지 않은 것과 같고, 이 관문은 경보 판정 한 자리에만 선다.
+/// 낱말 갈래(rate limit · too many requests · usage limit reached)가 같은 줄에 있으면 그 낱말 자체가 문맥이라 이 관문을 지난다.
+fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: usize, ctx: &mut Option<Vec<(usize, usize)>>) -> bool {
+    if !rule.builtin || rule.name != "rate_limited" || &line[start..end] != "429" {
+        return false;
+    }
+    // (codex 2R) 창 폭은 **공백 아닌 글자**로 센다 — `API Error:` 뒤 공백·JSON 구분자 길이로 문맥이 창 밖으로 밀리지 않게.
+    let mut a = start;
+    let mut seen = 0;
+    for (i, c) in line[..start].char_indices().rev() {
+        if seen == RATE_429_CONTEXT_CHARS {
+            break;
+        }
+        a = i;
+        if !c.is_whitespace() {
+            seen += 1;
+        }
+    }
+    let mut b = end;
+    seen = 0;
+    for (i, c) in line[end..].char_indices() {
+        if seen == RATE_429_CONTEXT_CHARS {
+            break;
+        }
+        b = end + i + c.len_utf8();
+        if !c.is_whitespace() {
+            seen += 1;
+        }
+    }
+    // (codex 2R) 문맥 식은 **줄 전체**에 돌리고 창과 겹치는 매치만 센다 — 잘라 낸 조각에 돌리면 원문에 없는 낱말 경계가 생긴다
+    //   (`éHTTP…` 의 앞 글자가 잘려 `HTTP` 가 낱말이 되는 꼴). (codex 3R) 겹침은 낱말 **몸통**으로만 잰다 — `code` 뒤 긴 구분자만
+    //   창에 닿는 꼴(`code····…: ✻ Working… ↓ 429 tokens`)은 문맥이 아니다. 자리는 줄마다 한 번 구해 이분 탐색(정렬 · 서로 안 겹침).
+    let spans = ctx.get_or_insert_with(|| rate_429_context_spans(line));
+    let i = spans.partition_point(|&(_, body_end)| body_end <= a);
+    !(i < spans.len() && spans[i].0 < b)
+}
+
+/// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치에서 끝 구분자만 뺀 것(`code":` 의 `code` · `too many` 전체).
+fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
+    // (독립 검증 MJ-1) `error`·`status` 앞에 낱말 경계를 두지 않는다 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있고(차등 렌더 ·
+    //   말뭉치 실물 `===APIError:429`), CamelCase 예외 이름(`HTTPError`)·snake/camel 키(`http_status`·`httpStatusCode`)도 같은 꼴.
+    //   (mi-1) 구분자 없는 `code 429` 갈래. 다른 낱말은 `\b` 유지(codex 1R·2R 반례 `HTTPX`·`éHTTP` 를 다시 열지 않음).
+    static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let ctx = CTX.get_or_init(|| {
+        Regex::new(r"(?i)error|status|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|\bcode\s+429\b|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
+            .expect("429 문맥 식")
+    });
+    ctx.find_iter(line)
+        .map(|c| {
+            // (codex 4R) 몸통 = 매치 안에서 끝의 구분자만 깎은 것(`code":` → `code` · `too many` 는 그대로) — 매치 밖으로 늘리지 않는다
+            //   (늘리면 `exhaust` 반복 줄이 O(N²) · `error` 뒤 긴 글자가 창 밖 문맥을 끌어들임).
+            //   (codex 5R) 깎는 기준 = ASCII 영숫자 — 문맥 낱말은 전부 ASCII 이고, `²`·`①` 은 식의 \W 인데 is_alphanumeric 은 참이라 남았다.
+            let body = c.as_str().trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric());
+            (c.start(), c.start() + body.len())
+        })
+        .collect()
+}
+
+/// 맨 숫자 429 의 문맥을 찾는 앞뒤 폭(공백 아닌 글자 수). 80 = 회상 말뭉치 실측 — 진짜 오류 꼴은 전부 40자 안에 오류 낱말이 있고(`API Error:` 뒤 공백 40칸 포함),
+/// 진행 표시 줄은 화면 긁기로 수천 자가 이어 붙어도 80자 안에 오류 낱말이 없었다(40·60·80 = 같은 결과 · 200 = 진행 표시 1줄 새어 듦).
+const RATE_429_CONTEXT_CHARS: usize = 80;
+
 fn default_health_rules() -> Vec<HealthRule> {
     let defaults: &[(&str, &str)] = &[
         ("not_logged_in", r"(?i)not logged in"),
@@ -10415,6 +10494,7 @@ fn default_health_rules() -> Vec<HealthRule> {
         // ★1.1.9 2판 ⑩(codex 1R): 탐지는 **넓게** 둔다(1판의 공급사 서식 한정은 `rate limit exceeded`·`Too Many Requests (429)`
         //   같은 진짜 오류를 놓쳤다). 경보 재진술 되먹임은 내용이 아니라 **출처**로 막는다 — `QUOTE_WINDOW_RULES` 참조.
         //   1.1.8 넓은 식 + 1판이 더한 공급사 문구 `usage limit reached`(합집합 · 좁히지 않는다) · 출처 창이 이 식을 그대로 쓴다.
+        // ★1.1.22 D④: 식은 그대로 둔다 — 맨 숫자 `429` 의 문맥 관문은 판정 자리(`run_health_rules`)의 [`bare_429_without_context`] 가 맡는다.
         (
             "rate_limited",
             r"(?i)rate.?limit(ed)?|too many requests|\b429\b|usage limit reached",
@@ -12599,6 +12679,163 @@ mod tests {
         }
     }
 
+    /// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 는 **오류 낱말 바로 옆**일 때만 한도 오류다.
+    /// 거짓 묶음 = 우리 맥 회상 말뭉치(`transcripts.db` · 건강 룰과 같은 완결 줄)의 실제 줄 꼴: Claude Code 진행 표시가
+    /// 「↓ 429 tokens」 를 지나는 순간(29건 · 11-28~12-02) · diff 줄 번호 · PR 번호 · 경과 초. 윈 1.1.21 실기 거짓 경보 1 과 같은 꼴.
+    /// 참 묶음 = 공급사·CLI 의 실제 한도 오류 꼴(이 하나라도 놓치면 진짜 한도에서 안 멈춘다 — 표에 더할 때는 참 쪽부터).
+    #[test]
+    fn rate_limited_bare_429_needs_error_context_table() {
+        let rules = default_health_rules();
+        let rule = rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited");
+        // 판정 자리와 같은 두 단: 식 매치 → 맨 숫자 429 문맥 관문(`run_health_rules`).
+        // 운영 판정 함수를 그대로 부른다(독립 검증 mi-4 · 복제 금지).
+        let fires = |s: &str| health_rule_match(rule, s, &mut None).is_some();
+        let real: &[&str] = &[
+            r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
+            "  ⎿  API Error: 429",
+            r#"API Error: 429 {"type":"error","error":{"type":"overloaded"#,
+            "HTTP 429 Too Many Requests",
+            "HTTP/1.1 429 Too Many Requests",
+            "Too Many Requests (429)",
+            "Error: rate limit exceeded",
+            "rate limited",
+            "ratelimit",
+            "rate-limited",
+            "Claude AI usage limit reached|1760000000",
+            "⏺Usage limit reached · continuing automatically at 6am · esc to cancel",
+            "429 status code (no body)",
+            "Error: 429 status code (no body)",
+            "Request failed with status code 429",
+            "status_code=429",
+            "statusCode: 429",
+            r#""code":429,"#,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+            "[429] Retry after 30s",
+            "429 RESOURCE_EXHAUSTED",
+            "Error code: 429 - {'error': {'message': 'Rate limit reached'}}",
+            "stream error: exceeded retry limit, last status: 429 Too Many Requests",
+            "HTTP Error 429: Too Many Requests",
+            "429 Client Error: Too Many Requests for url",
+            "error 429",
+            "Error 429",
+            "status 429",
+            "429 quota exceeded",
+            // codex 1R(REVISE) 반례 — 공백·JSON 구분자 길이와 무관하게 잡아야 한다.
+            "API Error:     429",
+            r#"429 {"type":  "error"}"#,
+            "429: You have exceeded your quota.",
+            "429 TooManyRequests",
+            r#"{"error":{"code":    429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}"#,
+            r#"[ERROR] "HTTP 429""#,
+            "Request failed: 'HTTP 429'",
+            r#"{"code": 429}"#,
+            "API Error:                                        429",
+        ];
+        // codex 2R 반례 — 공백 길이와 무관 · 관문에 걸린 맨 숫자 뒤의 같은 줄 진짜 오류.
+        let pad = " ".repeat(81);
+        let fill = "·".repeat(90); // 공백 아닌 글자 90개 — 문맥 창(80) 밖으로 밀어 「첫 매치만 보는」 판정을 잡는다
+        let more_real = [
+            format!("API Error:{pad}429"),
+            format!(r#"{{"code":{pad}429}}"#),
+            format!("429 tokens{pad}rate limit exceeded"),
+            format!("429 tokens{pad}API Error: 429"),
+            format!("✻ Working… (5s · ↓ 429 tokens){fill} rate limit exceeded"),
+            format!("✻ Working… (5s · ↓ 429 tokens){fill} API Error: 429"),
+            format!("API Error:{}429", " ".repeat(300)),
+            // 독립 검증 MJ-1 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있다(차등 렌더 · 말뭉치 실물 `===APIError:429`) ·
+            //   CamelCase 예외 이름 · snake/camel 키. Claude Code 2.1.334 실제 429 문면 = `API Error: Request rejected (429) · …`.
+            "  ⎿  API Error: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿ APIError: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿APIError:Requestrejected(429)·thismaybeatemporarycapacityissue.".to_string(),
+            "===APIError:429".to_string(),
+            "⎿APIError:429".to_string(),
+            "HTTPError: 429".to_string(),
+            "ResponseError: 429".to_string(),
+            "http_status=429".to_string(),
+            "httpStatusCode: 429".to_string(),
+            r#"{"httpStatusCode":429}"#.to_string(),
+            // 독립 검증 mi-1 — 구분자 없는 `code 429`.
+            "error code 429".to_string(),
+            "code 429".to_string(),
+            // codex 4R — 몸통을 앞 낱말만으로 자르면 놓치던 꼴(`many` 가 창 안).
+            format!("too many outstanding requests{} 429", "·".repeat(57)),
+        ];
+        let more_benign = [
+            format!("xHTTP{}429", " ".repeat(76)),
+            format!("éHTTP{}429", " ".repeat(76)),
+            format!("429{}HTTPX", " ".repeat(76)),
+            // codex 3R — 창 밖 `code` 의 긴 구분자만 창에 닿는 꼴.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "·".repeat(100)),
+            // codex 4R — 매치 뒤 긴 글자로 창 밖 문맥이 늘어나던 꼴.
+            format!("error{} ✻ Working… (5s · ↓ 429 tokens)", "x".repeat(100)),
+            // codex 5R — 유니코드 구분자(² ①)로 늘어난 code 몸통.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "²".repeat(100)),
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "①".repeat(100)),
+        ];
+        // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
+        //   (독립 검증 mi-3) 이 핀은 **ASCII 입력 기준**이다 — 비ASCII 진행 표시 꼴은 같은 매치 수에서 10~20배 느리다(선형은 같음).
+        //   운영 줄은 완결 줄 상한 8192바이트(`ingest_output` 의 `partial.len() < 8192`)라 최대 꼴도 디버그 수십 ms(검증 실측 70ms).
+        let many = "429 ".repeat(20_000);
+        let t = Instant::now();
+        assert!(!fires(&many), "문맥 없는 맨 숫자 줄이 경보");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "맨 숫자 429 2만 개 줄이 느리다: {:?}", t.elapsed());
+        // codex 4R — 경계 없는 문맥 갈래(exhaust)가 2만 번 이어진 줄도 같은 상한.
+        let many = format!("{} 429", "exhaust".repeat(20_000));
+        let t = Instant::now();
+        assert!(fires(&many), "곁의 exhaust 문맥을 못 봤다");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "exhaust 2만 번 줄이 느리다: {:?}", t.elapsed());
+        let benign: &[&str] = &[
+            "✻ Combobulating… (12s · ↓ 429 tokens)",
+            "Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)",
+            "✢Sprouting… (6s ·↓ 429 tokens)  ⎿  Tip: Run /install-slack-app",
+            "Runn7s · ↓ 429 tken · thought for3)",
+            "running PosToolUsehoks… 0/2 · 5s · ↓429 tokens · thought for 1s)",
+            "Moonwalking… (9s · ↓429 tokens · thinking with high effort)",
+            "      427   428   429 +# ── worker",
+            "Merged PR #429 into main",
+            "  429 │ fn main() {",
+            "↑ 429 tokens",
+            "(429s · ↓ 1.2k tokens)",
+            "4290 errors",
+            // codex 1R 반례(식을 좁히던 판이 새로 잡던 식별자) — 식이 v1.1.21 그대로라 애초에 안 맞는다(회귀 핀).
+            "let code429 = 0;",
+            "status_1429",
+            // 화면 긁기로 진행 표시 뒤에 팁이 이어 붙은 줄(「Claude Code」·https 는 문맥 낱말이 아니다).
+            "✶ Doodling… (10s · ↓ 429 tokens)  ⎿  Tip: Use Claude Code on the web at https://claude.ai/code",
+        ];
+        let missed: Vec<String> = real.iter().map(|s| s.to_string()).chain(more_real.iter().cloned()).filter(|s| !fires(s)).collect();
+        assert!(missed.is_empty(), "진짜 한도 오류 꼴을 놓쳤다(거짓 음성 = 운영 사고): {missed:?}");
+        let false_hits: Vec<String> = benign.iter().map(|s| s.to_string()).chain(more_benign.iter().cloned()).filter(|s| fires(s)).collect();
+        // 남는 한계(정직 고정 · 지금 식과 같음): 429 곁에 문맥 낱말이 있는 무관한 줄은 그대로 경보다.
+        for residual in ["✻ Waiting (429 retries remaining)", "error_count = 429"] {
+            assert!(fires(residual), "남는 한계가 바뀌었다 — 설계서 §5 와 함께 고쳐라: {residual}");
+        }
+        assert!(false_hits.is_empty(), "한도와 무관한 줄이 경보 식에 맞았다(거짓 경보 → 헛 멈춤·헛 계정 전환): {false_hits:?}");
+
+        // 실제 배수 경로(ingest_output → run_health_rules)로도 진행 표시 줄은 경보 0 · 진짜 한 줄은 경보 1.
+        let (daemon, s) = health_probe_daemon("d4-spinner-429");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["✻ Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 0, "진행 표시 토큰 수에 한도 경보: {fired:?}");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["  ⎿  API Error: 429"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진짜 한도 오류 줄을 놓쳤다: {fired:?}");
+        // codex 1R major ③: 따옴표 안 오류 로그의 매치 구간은 여전히 `429` 숫자뿐 → quoted-mention 아님 → 경보(다른 좌석 = 디바운스 무관).
+        let (daemon2, s2) = health_probe_daemon("d4-quoted-429");
+        let fired = feed_lines_collect_alerts(&daemon2, &s2, &[r#"[ERROR] "HTTP 429""#]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "따옴표 안 진짜 오류 로그가 담화로 빠졌다: {fired:?}");
+        // codex 2R major ①: 같은 줄에서 관문에 걸린 맨 숫자 뒤의 진짜 오류도 실제 배수 경로로 경보 1.
+        let _ = s2.child.lock().unwrap().kill();
+        // 독립 검증 MJ-1·mi-4 — 공백 빠진 Claude Code 2.1.334 실제 429 문면도 배수 경로로 경보 1.
+        let (daemon4, s4) = health_probe_daemon("d4-spaceless-429");
+        let fired = feed_lines_collect_alerts(&daemon4, &s4, &["⎿ APIError: Request rejected (429) · this may be a temporary capacity issue."]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "공백 빠진 실제 429 문면을 놓쳤다: {fired:?}");
+        let _ = s4.child.lock().unwrap().kill();
+        let (daemon3, s3) = health_probe_daemon("d4-late-real-429");
+        let fired = feed_lines_collect_alerts(&daemon3, &s3, &[&format!("✻ Working… (5s · ↓ 429 tokens){fill}  ⎿  API Error: 429")]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진행 표시 뒤 같은 줄의 진짜 오류를 놓쳤다: {fired:?}");
+        let _ = s3.child.lock().unwrap().kill();
+        let _ = s.child.lock().unwrap().kill();
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // ★T2 자기증폭 루프 실증(2026-08-01 윈도우 실사고) — 임시 재현 테스트.
     // 노드가 "경보를 논의하는 산문"을 화면에 출력하면 그 산문이 다시 health.alert를
@@ -13091,8 +13328,9 @@ mod tests {
     #[test]
     fn obs3_v1b_unrelated_429_verdict_hides_real_rate_limit_known_limit() {
         let (daemon, s) = health_probe_daemon("obs3-v1b");
-        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["Merged PR #429 into main"]);
-        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 #429 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
+        // ★1.1.22 D④: 맨 숫자 429 문맥 관문으로 `Merged PR #429 into main` 은 더는 경보를 안 낸다 → 전제 글만 낱말 갈래의 무관한 글로 바꾼다(시험의 뜻 불변).
+        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["rate limiter tuning notes merged"]);
+        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 rate limiter 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
         daemon.health_debounce.lock().unwrap().clear();
         crate::repaint::apply_resize(&s, 24, 100).expect("GUI 크기 변경");
         let fired = feed_lines_collect_alerts(&daemon, &s, &["Error: rate limit exceeded"]);

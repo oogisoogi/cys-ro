@@ -308,7 +308,8 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
-import { seatShortcutBlocked } from "./viewkeys"; // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
+import { seatShortcutBlocked } from "./viewkeys";
+import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact"; // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -8669,6 +8670,11 @@ const RESTART_CONFIRM_TEXT = {
   no: "취소",
 } as const;
 
+// (E#6) 지금 작업 중 좌석 — 상황판(paintStatusBoard)과 같은 재료: 준비 중이 아닌 작업공간의 좌석 줄 모델(3초 고리가 갱신).
+function restartWorkingSeats(): WorkingSeat[] {
+  return workingSeatsOf(workspaces.filter((w) => !w.pending).map((w) => seatModels.get(w.id) ?? { fixed: [], groups: [] }));
+}
+
 async function manualRestartAllDaemons() {
   // ★[F3]+A6: purge·완전 초기화 진행 중이거나 **초기화 완료 래치**가 걸렸으면 재시작을 막는다
   // (완료 후 재시작은 pack 없는 유령 데몬을 세워 "설치 직후" 계약을 무음 침식한다).
@@ -8678,7 +8684,8 @@ async function manualRestartAllDaemons() {
   //   되돌렸다. 묻는 곳은 여기 한 번뿐이다 — 드레인 뒤 부분 실패·저장 미확인 확인 창은 되살리지 않는다(V111-F4 유지).
   //   confirmModal 은 기본 초점 = 취소 · Esc·바깥 클릭 = 취소 라 무심코 친 Enter 도 재시작하지 않는다.
   //   취소면 아무 호출도 하지 않는다(rotatingDaemon 도 건드리지 않는다 — 모달이 떠 있는 동안 다른 길이 막히지 않게).
-  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, RESTART_CONFIRM_TEXT.body, RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
+  //   (TICKET=cysr-1122-ui-main · E#6) 본문 아래 「지금 작업 중 N자리(…)가 잠깐 멈춥니다」 1줄 — 상황판과 같은 좌석 줄 모델 · 0 이면 종전 문구 그대로(restartimpact.ts).
+  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, restartConfirmBody(RESTART_CONFIRM_TEXT.body, restartWorkingSeats()), RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
   // 모달이 떠 있던 사이 다른 교대·purge·초기화가 시작됐을 수 있다 — 집행 직전에 한 번 더 본다(purge 모달과 같은 TOCTOU 방어).
   if (daemonActionBlocked()) return;
   rotatingDaemon = true;

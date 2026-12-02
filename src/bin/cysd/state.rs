@@ -10409,9 +10409,16 @@ fn default_health_rules() -> Vec<HealthRule> {
         // ★1.1.9 2판 ⑩(codex 1R): 탐지는 **넓게** 둔다(1판의 공급사 서식 한정은 `rate limit exceeded`·`Too Many Requests (429)`
         //   같은 진짜 오류를 놓쳤다). 경보 재진술 되먹임은 내용이 아니라 **출처**로 막는다 — `QUOTE_WINDOW_RULES` 참조.
         //   1.1.8 넓은 식 + 1판이 더한 공급사 문구 `usage limit reached`(합집합 · 좁히지 않는다) · 출처 창이 이 식을 그대로 쓴다.
+        // ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202): 낱말 갈래는 그대로 두고 **맨 숫자 `429` 갈래만** 좁힌다 —
+        //   429 는 오류 낱말 바로 옆일 때만 맞는다(앞: `HTTP`·`HTTP/1.1`·`status…`·`error…`·`code` + 문장부호·공백 4자 이내 ·
+        //   뒤: 사이 낱말 1개까지 + too many·rate·limit·quota·retr·resource·exceed·throttl·error·status).
+        //   왜: Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가 토큰 수 429 를 지나는 순간 `\b429\b` 에 맞아
+        //   거짓 한도 경보(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄). 같은 말뭉치에서 맨 숫자 429 로만 걸리던 254줄 →
+        //   9줄(`"code":429` JSON 등) · 진짜 한도 오류 꼴 29개 전부 유지(`rate_limited_bare_429_needs_error_context_table`).
+        //   ⚠식은 큰따옴표 없는 r"…" 리터럴 한 줄로 둔다 — boot-health H-AUTH-SELFLOOP 이 수확해 파이썬 re 로 컴파일한다.
         (
             "rate_limited",
-            r"(?i)rate.?limit(ed)?|too many requests|\b429\b|usage limit reached",
+            r"(?i)rate.?limit(ed)?|too many requests|usage limit reached|\b(?:http(?:/[0-9.]+)?|status\w*|error\w*|code)\W{0,4}429\b|\b429\b\W{0,4}(?:\w+\W{1,4})?(?:too many|rate|limit|quota|retr|resource|exceed|throttl|error|status)",
         ),
     ];
     defaults
@@ -12593,6 +12600,73 @@ mod tests {
         }
     }
 
+    /// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 는 **오류 낱말 바로 옆**일 때만 한도 오류다.
+    /// 거짓 묶음 = 우리 맥 회상 말뭉치(`transcripts.db` · 건강 룰과 같은 완결 줄)의 실제 줄 꼴: Claude Code 진행 표시가
+    /// 「↓ 429 tokens」 를 지나는 순간(29건 · 11-28~12-02) · diff 줄 번호 · PR 번호 · 경과 초. 윈 1.1.21 실기 거짓 경보 1 과 같은 꼴.
+    /// 참 묶음 = 공급사·CLI 의 실제 한도 오류 꼴(이 하나라도 놓치면 진짜 한도에서 안 멈춘다 — 표에 더할 때는 참 쪽부터).
+    #[test]
+    fn rate_limited_bare_429_needs_error_context_table() {
+        let rules = default_health_rules();
+        let re = &rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited").regex;
+        let real: &[&str] = &[
+            r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
+            "  ⎿  API Error: 429",
+            r#"API Error: 429 {"type":"error","error":{"type":"overloaded"#,
+            "HTTP 429 Too Many Requests",
+            "HTTP/1.1 429 Too Many Requests",
+            "Too Many Requests (429)",
+            "Error: rate limit exceeded",
+            "rate limited",
+            "ratelimit",
+            "rate-limited",
+            "Claude AI usage limit reached|1760000000",
+            "⏺Usage limit reached · continuing automatically at 6am · esc to cancel",
+            "429 status code (no body)",
+            "Error: 429 status code (no body)",
+            "Request failed with status code 429",
+            "status_code=429",
+            "statusCode: 429",
+            r#""code":429,"#,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+            "[429] Retry after 30s",
+            "429 RESOURCE_EXHAUSTED",
+            "Error code: 429 - {'error': {'message': 'Rate limit reached'}}",
+            "stream error: exceeded retry limit, last status: 429 Too Many Requests",
+            "HTTP Error 429: Too Many Requests",
+            "429 Client Error: Too Many Requests for url",
+            "error 429",
+            "Error 429",
+            "status 429",
+            "429 quota exceeded",
+        ];
+        let benign: &[&str] = &[
+            "✻ Combobulating… (12s · ↓ 429 tokens)",
+            "Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)",
+            "✢Sprouting… (6s ·↓ 429 tokens)  ⎿  Tip: Run /install-slack-app",
+            "Runn7s · ↓ 429 tken · thought for3)",
+            "running PosToolUsehoks… 0/2 · 5s · ↓429 tokens · thought for 1s)",
+            "Moonwalking… (9s · ↓429 tokens · thinking with high effort)",
+            "      427   428   429 +# ── worker",
+            "Merged PR #429 into main",
+            "  429 │ fn main() {",
+            "↑ 429 tokens",
+            "(429s · ↓ 1.2k tokens)",
+            "4290 errors",
+        ];
+        let missed: Vec<_> = real.iter().filter(|s| !re.is_match(s)).collect();
+        assert!(missed.is_empty(), "진짜 한도 오류 꼴을 놓쳤다(거짓 음성 = 운영 사고): {missed:?}");
+        let false_hits: Vec<_> = benign.iter().filter(|s| re.is_match(s)).collect();
+        assert!(false_hits.is_empty(), "한도와 무관한 줄이 경보 식에 맞았다(거짓 경보 → 헛 멈춤·헛 계정 전환): {false_hits:?}");
+
+        // 실제 배수 경로(ingest_output → run_health_rules)로도 진행 표시 줄은 경보 0 · 진짜 한 줄은 경보 1.
+        let (daemon, s) = health_probe_daemon("d4-spinner-429");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["✻ Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 0, "진행 표시 토큰 수에 한도 경보: {fired:?}");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["  ⎿  API Error: 429"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진짜 한도 오류 줄을 놓쳤다: {fired:?}");
+        let _ = s.child.lock().unwrap().kill();
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // ★T2 자기증폭 루프 실증(2026-08-01 윈도우 실사고) — 임시 재현 테스트.
     // 노드가 "경보를 논의하는 산문"을 화면에 출력하면 그 산문이 다시 health.alert를
@@ -12722,7 +12796,8 @@ mod tests {
         // ★3판 ⑤(codex 2R BLOCK): 일반 좌석(b · worker)이 보낸 「PR #429 확인」 = 경보 중계 아님 → 창 0 →
         //   받은 좌석 a 의 진짜 오류는 경보가 난다(반복 전송으로 남의 경보를 억제하던 구멍).
         for _ in 0..3 {
-            crate::delivery::record_audited(&daemon, a.id, "PR #429 확인", crate::delivery::Origin::Send, Some(b.id));
+            // ★1.1.22 D④: 「PR #429」 는 좁힌 식에 안 맞아 발신자 갈림을 못 잰다 → 식에 맞는 「HTTP 429」 로(시험의 뜻 불변).
+            crate::delivery::record_audited(&daemon, a.id, "HTTP 429 확인", crate::delivery::Origin::Send, Some(b.id));
             crate::delivery::record_audited(&daemon, a.id, "health.alert rate_limited 다시 봐 줘 · PR #429",
                                             crate::delivery::Origin::Schedule, None);
         }
@@ -13085,8 +13160,9 @@ mod tests {
     #[test]
     fn obs3_v1b_unrelated_429_verdict_hides_real_rate_limit_known_limit() {
         let (daemon, s) = health_probe_daemon("obs3-v1b");
-        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["Merged PR #429 into main"]);
-        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 #429 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
+        // ★1.1.22 D④: 맨 숫자 429 갈래를 좁혀 `Merged PR #429 into main` 은 더는 경보를 안 낸다 → 전제 글만 낱말 갈래의 무관한 글로 바꾼다(시험의 뜻 불변).
+        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["rate limiter tuning notes merged"]);
+        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 rate limiter 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
         daemon.health_debounce.lock().unwrap().clear();
         crate::repaint::apply_resize(&s, 24, 100).expect("GUI 크기 변경");
         let fired = feed_lines_collect_alerts(&daemon, &s, &["Error: rate limit exceeded"]);

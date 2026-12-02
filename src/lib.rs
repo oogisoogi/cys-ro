@@ -2864,6 +2864,24 @@ pub fn inject_claude_prompt_suggestion_default(env_pairs: &mut Vec<(String, Stri
     env_pairs.push((ENV_CLAUDE_PROMPT_SUGGESTION.to_string(), "false".to_string()));
 }
 
+/// ★1.1.22 E#12(TICKET=cysr-1122-win-1202 · UXBENCH #12): claude 세션 품질 설문(「How is Claude doing this session? 1: Bad 2: Fine …」)을
+/// 끄는 env 이름(1지점). 설문이 떠 있는 동안 좌석에 들어간 숫자로 시작하는 말(「1. 먼저 …」)이 설문 답으로 먹힌다.
+/// 근거(2026-12-02 확인): code.claude.com/docs/en/env-vars 「Set to `1` to disable the "How is Claude doing?" session quality surveys」.
+/// 모르는 env 는 구판 Claude Code 가 무시한다(되돌림 = 사용자가 agents.json env 에 이 키를 "0" 등으로 두면 손대지 않음).
+pub const ENV_CLAUDE_FEEDBACK_SURVEY_OFF: &str = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY";
+
+/// E#12 헬퍼 — [`inject_claude_prompt_suggestion_default`] 와 같은 **불가침 3계약**(키 부재 시에만 끝에 append · 사용자 값 불가침 ·
+/// 재정렬 금지) · 대상 = `bin == "claude"` 만 · OS 게이트 없음(기능 끄기뿐).
+pub fn inject_claude_feedback_survey_default(env_pairs: &mut Vec<(String, String)>, bin: &str) {
+    if bin != "claude" {
+        return;
+    }
+    if env_pairs.iter().any(|(k, _)| k == ENV_CLAUDE_FEEDBACK_SURVEY_OFF) {
+        return; // 사용자 값 절대 불가침 — 부재 시에만 기본값.
+    }
+    env_pairs.push((ENV_CLAUDE_FEEDBACK_SURVEY_OFF.to_string(), "1".to_string()));
+}
+
 /// 에이전트 이름이 claude 계열인가 — `claude` 와 agents.json 의 claude 파생 에이전트(`claude-fable`·`claude-sonnet`
 /// 등 · 같은 claude 바이너리). 데몬의 계정 귀속(`cysd/accounts.rs`)과 statusline rate 생산자 판정(`cysd/handlers.rs`)이
 /// 이 술어 하나를 쓴다(v116-usage D6-2). ⚠프로필 **폴더** 이름 규칙(`profile_gate`)과는 다른 뜻이다 — accounts.rs 에
@@ -7218,6 +7236,35 @@ mod tests {
             inject_claude_prompt_suggestion_default(&mut other, bin);
             assert_eq!(other, vec![cfg.clone()], "bin {bin:?} 은 비대상");
         }
+    }
+
+    /// ★1.1.22 E#12: 설문 끄기 env 주입의 불가침 3계약 + 대상 한정 + 기본 팩 agents.json 이 같은 값을 싣는다.
+    #[test]
+    fn claude_feedback_survey_env_injection_contracts() {
+        let k = ENV_CLAUDE_FEEDBACK_SURVEY_OFF;
+        let cfg = ("CLAUDE_CONFIG_DIR".to_string(), "${CYS_ACCOUNT_DIR:-$HOME/.cys/claude}".to_string());
+        let mut absent = vec![cfg.clone()];
+        inject_claude_feedback_survey_default(&mut absent, "claude");
+        assert_eq!(absent, vec![cfg.clone(), (k.to_string(), "1".to_string())], "키 부재면 끝에 1 한 쌍");
+        for user_val in ["0", "", "false", "1"] {
+            let mut mine = vec![(k.to_string(), user_val.to_string()), cfg.clone()];
+            let before = mine.clone();
+            inject_claude_feedback_survey_default(&mut mine, "claude");
+            assert_eq!(mine, before, "사용자 값 {user_val:?} 이 있으면 손대지 않는다");
+        }
+        let mut twice = vec![cfg.clone()];
+        inject_claude_feedback_survey_default(&mut twice, "claude");
+        inject_claude_feedback_survey_default(&mut twice, "claude");
+        assert_eq!(twice.iter().filter(|(kk, _)| kk == k).count(), 1, "중복 주입 0");
+        for bin in ["codex", "gemini", "", "claude-code"] {
+            let mut other = vec![cfg.clone()];
+            inject_claude_feedback_survey_default(&mut other, bin);
+            assert_eq!(other, vec![cfg.clone()], "bin {bin:?} 은 비대상");
+        }
+        // 기본 팩(새 설치) = 조립 자리 주입과 같은 값 — 둘이 어긋나면 새 설치와 고친 agents.json 기기의 좌석이 갈린다.
+        let embed_raw = crate::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+        let embed: serde_json::Value = serde_json::from_str(embed_raw).expect("agents.json JSON");
+        assert_eq!(embed["claude"]["env"][k], "1", "기본 팩 claude env 에 설문 끄기 1 이 없다");
     }
 }
 

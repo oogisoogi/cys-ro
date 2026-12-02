@@ -1826,6 +1826,29 @@ fn current_targets(_daemon: &Arc<Daemon>) -> Result<Vec<ProbeTarget>, String> {
     Ok(probe_targets(&mut AccountsState::default(), &home, &dirs))
 }
 
+/// ★1.1.22 D⑥(TICKET=cysr-1122-win-1202): Claude Code OAuth 토큰을 꺼내는 원천(키체인 · `security`)은 **맥에만** 있다.
+/// 윈도우 1.1.16~1.1.21 은 이 가드가 없어 주기마다 `security` 를 띄우려다 「program not found」 로 원천 소실을 찍었다
+/// (윈 1.1.21 실기 cysd.log 2줄 · 사용량 띠 「claude — · 오래됨」). 맥 밖에서는 프로브를 아예 돌리지 않고,
+/// 값이 없는 claude 행에 [`OAUTH_NO_SOURCE`] 를 단다(agy 행의 `source_error` 와 같은 꼴 · 표시 문구는 화면 몫).
+/// 윈 자격 파일(`.credentials.json`)을 읽어 숫자를 살리는 길은 이 파일의 원칙(자격증명 파일은 읽지 않는다)대로 열지 않는다.
+pub(crate) const OAUTH_KEYCHAIN_SOURCE: bool = cfg!(target_os = "macos");
+/// 「이 기기에는 claude 사용량 원천이 없다」 — 맥 밖 ∧ 그 행에 다른 원천(상태줄 등)의 값이 없을 때만.
+pub(crate) const OAUTH_NO_SOURCE: &str = "oauth_no_source";
+
+/// 행에 실을 `source_error` — 저장된 고장 표기가 있으면 그대로, 없으면 맥 밖의 값 없는 claude 행만 [`OAUTH_NO_SOURCE`].
+/// 읽는 때 판정(상태에 쓰지 않음) — 상태줄 값이 들어오는 순간 저절로 사라진다(값이 이긴다).
+fn row_source_error(provider: &str, stored: Option<&str>, has_value: bool, keychain_source: bool) -> Option<String> {
+    if let Some(s) = stored {
+        return Some(s.to_string());
+    }
+    (provider == "claude" && !keychain_source && !has_value).then(|| OAUTH_NO_SOURCE.to_string())
+}
+
+/// 맥 밖에서 프로브를 건너뛸 때 기동 1회 찍는 줄(되풀이 소음 0).
+fn oauth_no_source_line() -> String {
+    format!("[cysd] oauth-usage: 이 기기({})에는 키체인 원천이 없어 조회하지 않는다 — claude 사용량은 상태줄 원천만", std::env::consts::OS)
+}
+
 /// 키체인에서 Claude Code OAuth 액세스 토큰. **반환값을 로그에 찍지 마라.**
 /// 서비스명은 [`keychain_service_for`]가 정한다(프로필마다 항목이 따로 있다).
 async fn keychain_token(service: &str) -> Result<String, String> {
@@ -1889,6 +1912,10 @@ fn oauth_lost_line(e: &str) -> String {
 /// ⛔출력에는 값(%·리셋 시각)만 싣는다. 토큰은 어떤 경로로도 나가지 않는다.
 /// 반환 = 프로세스 종료코드(0 = 모든 계정 정상 · 1 = 한 계정이라도 원천 소실 또는 대상 0).
 pub async fn oauth_probe_report() -> i32 {
+    if !OAUTH_KEYCHAIN_SOURCE {
+        eprintln!("{}", oauth_no_source_line());
+        return 1;
+    }
     let now = crate::state::now_epoch();
     let targets = match dirs::home_dir() {
         Some(home) => {
@@ -1946,6 +1973,10 @@ pub async fn oauth_probe_report() -> i32 {
 /// 그대로 살아 있고, 프로브 유래 행은 나이가 자라 자연히 stale로 강등된다. 시끄럽게 굴 이유가 없다.
 /// ★대상은 매 바퀴 다시 연다 — 부트 뒤 새 프로필이 생기거나 로그인이 바뀌어도 따라간다.
 pub fn spawn_claude_oauth_probe(daemon: Arc<Daemon>) {
+    if !OAUTH_KEYCHAIN_SOURCE {
+        eprintln!("{}", oauth_no_source_line());
+        return;
+    }
     tokio::spawn(async move {
         let mut backoff: ProbeBackoff = HashMap::new();
         let mut lost_targets = false;
@@ -1987,6 +2018,12 @@ const PREDICT_FRESH_SECS: f64 = 600.0;
 /// 로그아웃·신원 파일 없음(신원 없음 **확정**)은 읽지 못한 것이 아니다 — '이 계정의 폴더가 아니다'로 세어 그 계정의 다른 폴더가 없으면 `[]` 이다(보정).
 /// 좌석 신원 표·알려진 프로필 폴더 신원 표·별명 표 갱신(전부 파일 IO)은 **accounts 락을 잡기 전에** 만든다.
 pub fn local_json(daemon: &Arc<Daemon>, now: f64) -> Value {
+    local_json_with(daemon, now, OAUTH_KEYCHAIN_SOURCE)
+}
+
+/// [`local_json`] 본체 — `keychain_source` = 이 기기에 claude OAuth 키체인 원천이 있는가(운영 = [`OAUTH_KEYCHAIN_SOURCE`] ·
+/// 시험은 맥에서도 맥 밖 꼴을 재려고 넘긴다).
+fn local_json_with(daemon: &Arc<Daemon>, now: f64, keychain_source: bool) -> Value {
     let view = seat_identity_view_at(daemon, now);
     let stale_secs = account_alert_stale_secs();
     let home = account_home();
@@ -2053,7 +2090,8 @@ pub fn local_json(daemon: &Arc<Daemon>, now: f64) -> Value {
                         "stale_reason": rate_window_stale_reason(g.resets_at, g.updated_at, now),
                     })).collect::<Vec<_>>(),
                     // null = 경로 고장 없음(관측 전이거나 정상). 값 = 그 경로가 지금 고장(예: agy_http_403).
-                    "source_error": v.source_error,
+                    // ★1.1.22 D⑥: 맥 밖의 값 없는 claude 행 = `oauth_no_source`(읽는 때 판정 · [`row_source_error`]).
+                    "source_error": row_source_error(&v.key.provider, v.source_error.as_deref(), !v.rate.is_empty() || !v.scoped.is_empty(), keychain_source),
                     // ★0.14.43(B3) 가산 키 — true/false/null(판정 불가) · 경보 입력의 관측 시각(없으면 null).
                     "in_use": in_use,
                     "rate_observed_at": input.map_or(Value::Null, |i| json!(i.at)),
@@ -3784,6 +3822,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// ★1.1.22 D⑥(TICKET=cysr-1122-win-1202 · master#a1d30f37 약속) — 맥 밖(키체인 원천 없음)에서는 **값 없는 claude 행에만**
+    /// `source_error = "oauth_no_source"` · 다른 원천(상태줄)의 값이 든 행 = 없음(값이 이김) · claude 밖 행 = 없음 ·
+    /// 맥 = 지금 그대로(필드 값 null). `cys usage-accounts --json` 꼴 변화 = 그 행의 `source_error` 하나뿐(스냅샷 대조).
+    #[test]
+    fn oauth_no_source_marks_only_valueless_claude_rows_off_mac() {
+        let dir = tmp("daemon-nosrc");
+        let d = crate::state::Daemon::new(dir.join("cysd.sock"));
+        let view = |provider: &str, id: &str, rate: Vec<RateWindow>, source: &str| AccountView {
+            key: AccountKey { provider: provider.into(), account_id: id.into() },
+            label: format!("{id}@example.invalid"),
+            plan: None,
+            profiles: BTreeSet::new(),
+            updated_at: if rate.is_empty() { 0.0 } else { crate::state::now_epoch() },
+            rate,
+            source: source.into(),
+            adapter: true,
+            scoped: Vec::new(),
+            source_error: None,
+        };
+        {
+            let mut st = d.accounts.lock().unwrap();
+            for v in [
+                view("claude", "nosrc-empty", Vec::new(), ""),
+                view("claude", "nosrc-status", vec![RateWindow { label: "5h".into(), used_pct: 12.0, resets_at: None }], "statusline"),
+                view("codex", "nosrc-codex", Vec::new(), ""),
+            ] {
+                st.views.insert(v.key.clone(), v);
+            }
+        }
+        let now = crate::state::now_epoch();
+        let pick = |rows: &Value, id: &str| {
+            rows.as_array().unwrap().iter().find(|r| r["account_id"] == id).cloned().unwrap_or_else(|| panic!("행 {id} 없음: {rows}"))
+        };
+        let mac = local_json_with(&d, now, true);
+        let off = local_json_with(&d, now, false);
+        for id in ["nosrc-empty", "nosrc-status", "nosrc-codex"] {
+            assert!(pick(&mac, id)["source_error"].is_null(), "맥(키체인 원천 있음)은 지금 그대로여야: {}", pick(&mac, id));
+        }
+        assert_eq!(pick(&off, "nosrc-empty")["source_error"], OAUTH_NO_SOURCE, "맥 밖 값 없는 claude 행에 원천 없음 표기가 없다");
+        assert!(pick(&off, "nosrc-status")["source_error"].is_null(), "상태줄 값이 든 행에 원천 없음 표기(값이 이겨야)");
+        assert!(pick(&off, "nosrc-codex")["source_error"].is_null(), "claude 밖 행에 표기");
+        // 스냅샷: 맥 꼴에 그 한 칸만 바꾸면 맥 밖 꼴과 같아야 한다(다른 키·값 변화 0).
+        let mut expect = mac.clone();
+        for r in expect.as_array_mut().unwrap() {
+            if r["account_id"] == "nosrc-empty" {
+                r["source_error"] = json!(OAUTH_NO_SOURCE);
+            }
+        }
+        assert_eq!(expect, off, "맥 밖 출력 꼴이 source_error 한 칸 밖에서도 달라졌다");
+        // 저장된 고장 표기(예: agy 꼴)는 그대로 이긴다.
+        assert_eq!(row_source_error("claude", Some("x_err"), false, false).as_deref(), Some("x_err"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn agy_rows(d: &Arc<Daemon>) -> Vec<Value> {
         let now = crate::state::now_epoch();
         local_json(d, now)
@@ -5274,7 +5366,7 @@ mod tests {
                 let body = src.split(head).nth(1).unwrap_or_else(|| panic!("{head} 소실"));
                 body[..body.find("\n}\n").unwrap_or_else(|| panic!("{head} 끝"))].to_string()
             };
-            let lj = func("pub fn local_json(");
+            let lj = func("fn local_json_with("); // ★1.1.22 D⑥: 본체가 local_json_with 로 옮겨 감(local_json = 얇은 감쌈)
             let view = lj.find("seat_identity_view_at(").expect("local_json 이 신원 표를 만들지 않는다");
             let lock = lj.find("daemon.accounts.lock()").expect("local_json 의 accounts 락");
             assert!(view < lock, "local_json 이 accounts 락을 잡은 **뒤에** 신원 표를 만든다(파일 IO 가 락 안)");
@@ -5878,7 +5970,7 @@ mod tests {
                 let body = src.split(head).nth(1).unwrap_or_else(|| panic!("{head} 소실"));
                 body[..body.find("\n}\n").unwrap_or_else(|| panic!("{head} 끝"))].to_string()
             };
-            let lj = func("pub fn local_json(");
+            let lj = func("fn local_json_with("); // ★1.1.22 D⑥: 본체가 local_json_with 로 옮겨 감(local_json = 얇은 감쌈)
             let lock = lj.find("daemon.accounts.lock()").expect("local_json 의 accounts 락");
             for pre in ["seat_identity_view_at(", "known_profile_identities(", "refresh_aliases("] {
                 let at = lj.find(pre).unwrap_or_else(|| panic!("local_json 이 {pre} 를 부르지 않는다"));

@@ -630,7 +630,7 @@ def _daily_due(cfg, now=None):
 #   여기로 보낸다(종전 = 건너뛰고 아고라 릴레이로만 → 릴레이를 닫으면 유실) · participant.json 은 지우지 않고 읽지도 않는다.
 # 기기 id = cysr 갱신기 id 만(새 id 를 만들지 않는다 — 없으면 보내지 않는다). 성공(200·201)에만 표식 · 그 밖(404·5xx·
 # 네트워크)은 표식 0 → 다음 30분 판이 다시 시도. 신호는 signals.jsonl 을 지우지 않고 커서(ts)로만 읽는다(줄 정리 = tick 의 prune_signals).
-HELP_STATE = "help-state.json"          # {daily_day, signal_day, signal_cursor_ts, signal_pending} — 아고라 state.json 과 분리(한 파일 한 소유자)
+HELP_STATE = "help-state.json"          # {daily_day, signal_day, signal_cursor_ts} — 아고라 state.json 과 분리(한 파일 한 소유자)
 HELP_PATH = "/api/report"
 HELP_TIMEOUT_S = 3                      # 요청 하나의 상한(설치기 관례 — bootstrap.ps1 「요청 하나의 상한」 3초)
 HELP_MAX_BYTES = 32 * 1024              # 서버 FLEET_REQUEST_MAX_BYTES · 아고라 mail.DAILY_MAX_BYTES 와 같은 값
@@ -879,79 +879,8 @@ def _still_on(cfg):
     return auto_enabled(cfg) and due_token(cfg) is None
 
 
-HELP_PENDING = "signal_pending"         # help-state 칸 {day, upto} — 그 날짜 신호 1통이 실을 줄 범위의 끝(첫 시도 때 박는다 · 확인되면 뺀다)
-DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z", re.ASCII)
-
-
-def _signal_pending(st):
-    """박아 둔 범위 — 꼴 밖·없음 = None(옛 help-state = 1.1.21 이하에서 올라온 기기 = 옛 동작으로 시작)."""
-    p = st.get(HELP_PENDING)
-    if type(p) is dict and type(p.get("day")) is str and DAY_RE.match(p["day"]) \
-            and type(p.get("upto")) is str and TS_RE.match(p["upto"]):
-        return {"day": p["day"], "upto": p["upto"]}
-    return None
-
-
-def _signal_round(cfg, st, base, day, end, fixed):
-    """신호 1통 = 커서 뒤 ~ end 까지의 줄. ★1.1.22 재시도 범위 고정(codex 1R ④ · master#7ecea2ba A):
-    첫 시도 **전에** 범위 끝(end)을 help-state 에 박고, 확인(sent·refused·cap) 전까지는 같은 범위만 다시 보낸다 — 응답을 잃은 뒤
-    그사이 생긴 줄을 실어 보내면 서버가 200(이미 받음)으로 답하고 커서가 그 줄 너머로 가 영영 안 갔다. 늦게 생긴 줄은 다음 날 범위 몫.
-    ★codex 2R: ① 첫 시도의 줄 읽기·켬 확인·범위 박기 = signals.lock 한 줄 안 · 범위 끝 = 잠금 안에서 잰 시각 − 1ms(첫 시도의 end 인자는
-      epoch 초 · 그보다 늦지 않게). 쓰는 쪽(write_signals)은 ts 를 **잠금 안에서** 찍으므로 박은 뒤 붙는 줄의 ts > 범위 끝 → 범위가 자라지 않는다
-      (잠금으로 닫음 · 남는 가정 = 벽시계가 거꾸로 가지 않음)
-      ② 박아 둔 범위가 비면(정리·끄기가 줄을 지움) 그날을 **소진**으로 적는다 — 서버가 그날 줄을 이미 받았을 수 있어 같은 날짜로 다른 줄을
-      보내면 200(이미 받음)에 묻힌다 · 그 뒤 줄은 다음 날 범위 몫.
-    → (st, 결과 칸, 보낸 서명, 재시도로 막힘)."""
-    cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
-    if fixed:
-        rows = _signal_rows(cfg, cursor, end)      # 박은 범위 = 박을 때 이미 다 붙은 줄(위 ①) · 정리·끄기로 줄 수만 줄 수 있다
-        if rows is None:
-            return st, {"signal": "read-failed"}, [], True   # 읽기 실패 = 이 판은 아무것도 안 바꾼다(소진·커서 0 · 다음 판)
-    else:
-        def pin():
-            if not _still_on(cfg):
-                return None
-            e = ms_iso(min(end, time.time()) - 0.001)
-            rs = _signal_rows(cfg, cursor, e)
-            if rs is None:
-                return None                    # 읽기 실패 — 박지 않는다
-            if rs and not _write_help_state(cfg, dict(st, **{HELP_PENDING: {"day": day, "upto": e}})):
-                return None
-            return rs, e
-        got = _under_signals_lock(cfg, pin)
-        if got is None:
-            return st, {"signal": "pin-failed" if _still_on(cfg) else "off"}, [], True   # 이 판은 보내지 않는다(다음 판 · 읽기 실패 포함)
-        rows, end = got
-        if rows:
-            st = dict(st, **{HELP_PENDING: {"day": day, "upto": end}})
-    items = signal_items(rows)
-    body = dict(base, kind="signal", payload={"items": items})
-    while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
-        items.pop()                            # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
-    if not items:
-        if fixed:                              # 박아 둔 범위의 줄이 사라졌다 — 그날 소진(위 ②) · 커서 = 범위 끝
-            st = {k: v for k, v in st.items() if k != HELP_PENDING}
-            st.update(signal_day=day, signal_cursor_ts=max(end, cursor or end))
-            _write_help_state(cfg, st)
-            return st, {"signal": "range-emptied"}, [], False
-        return st, {"signal": "nothing"}, [], False    # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
-    if not _still_on(cfg):
-        return st, {"signal": "off"}, [], True     # 보내기 직전 재확인(잠금 대기 뒤 포함 · codex 2R) — 보내지 않는다 · 범위는 남김
-    code, err = _help_post(body)
-    res = dict(signal=code, **({"signal_error": err} if err else {}))
-    out = help_outcome(code, err)
-    if out == "retry":
-        return st, res, [], True
-    st = {k: v for k, v in st.items() if k != HELP_PENDING}
-    st["signal_day"] = day
-    if out != "cap":
-        st["signal_cursor_ts"] = max(r["ts"] for r in rows)
-    _write_help_state(cfg, st)
-    return st, res, ([it["signature"] for it in items] if out == "sent" else []), False
-
-
-HELP_LOCK = "help.lock"                # <설정>/counsel/ 아래 · help 한 판 전체를 한 줄로(codex 3R ⑵ — 겹친 두 판이 잠금 밖에서 읽은 옛 상태로
-                                       #   각자 범위를 박아 덮던 자리) · 안 기다림: 쥐었으면 그 판은 건너뛴다 · OS 잠금이라 쥔 프로세스가 죽으면 풀린다
+HELP_LOCK = "help.lock"                # <설정>/counsel/ 아래 · help 한 판 전체를 한 줄로(겹친 두 판이 같은 통을 두 번 보내지 않게 · codex 3R ⑵)
+                                       #   · 안 기다림: 쥐었으면 그 판은 건너뛴다 · OS 잠금이라 쥔 프로세스가 죽으면 풀린다
 # ★잠금 차례(한 방향 · 거꾸로 쥐는 자리 0) = help.lock → signals.lock → config.lock — 시험 LockOrder1122 가 쥐는 순서를 기록해 대조한다.
 LOCK_RANK = {HELP_LOCK: 0, SIGNALS_LOCK: 1, "config.lock": 2}
 
@@ -996,19 +925,28 @@ def _help_report_locked(cfg, now=None):
         facts = _facts_of_day(cfg, today)
         base = {"install_id": iid, "day": today, "installer_version": _host_version(facts), "os": _help_os()}
         sent_sigs, results = [], {}
-        pend = _signal_pending(st)
-        blocked = False
-        if pend is not None and pend["day"] != today:
-            # 날짜 선(KST 06:00)을 넘긴 미확인 범위 — 그 날짜·그 범위 그대로 먼저 끝낸다(새 날 범위에 섞지 않는다 · 겹침·유실 0).
-            st, r, _sigs, blocked = _signal_round(cfg, st, dict(base, day=pend["day"]), pend["day"], pend["upto"], True)
-            results.update({"signal_carry_" + k: v for k, v in r.items()})
-            pend = None
-        if not blocked and st.get("signal_day") != today:
-            if pend is None:
-                st, r, sent_sigs, _b = _signal_round(cfg, st, base, today, now.timestamp(), False)
+        if st.get("signal_day") != today:
+            cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
+            rows = _signal_rows(cfg, cursor, ms_iso(now.timestamp())) or []   # 읽기 실패(None) = 이 판은 신호 없음(표식 0 · 다음 판)
+            items = signal_items(rows)
+            body = dict(base, kind="signal", payload={"items": items})
+            while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
+                items.pop()                    # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
+            if not items:
+                results["signal"] = "nothing"  # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
+            elif not _still_on(cfg):
+                results["signal"] = "off"      # 보내기 직전에 꺼졌다(또는 지우기 표식) — 보내지 않는다 · 표식 0
             else:
-                st, r, sent_sigs, _b = _signal_round(cfg, st, base, today, pend["upto"], True)
-            results.update(r)
+                code, err = _help_post(body)
+                results.update(signal=code, **({"signal_error": err} if err else {}))
+                out = help_outcome(code, err)
+                if out != "retry":
+                    st = dict(st, signal_day=today)
+                    if out != "cap":
+                        st["signal_cursor_ts"] = max(r["ts"] for r in rows)
+                    if out == "sent":
+                        sent_sigs = [it["signature"] for it in items]
+                    _write_help_state(cfg, st)
         if st.get("daily_day") != today:
             if facts is None:
                 results["daily"] = "no-facts"
@@ -1113,12 +1051,15 @@ def _signal_row_ok(row):
 
 
 def _raw_signal_lines(path):
-    """collector._signal_lines 와 같은 원문 줄 — BOM 떼고 · 줄끝 CR 떼고 · 빈 줄 버림."""
+    """collector._signal_lines 와 같은 원문 줄 — BOM 떼고 · 줄끝 CR 떼고 · 빈 줄 버림 · 파일 없음 = [] · ★읽기 실패 = None(옛 클라이언트는 []
+    였다 — 그러면 정리가 「빈 파일」로 읽고 실제 줄을 덮어 지웠다 · codex 4R · 규칙(7일·5,000줄)이 아니라 실패 처리만 다름)."""
+    if not os.path.exists(path):
+        return []
     try:
         with open(path, "rb") as f:
             data = f.read()
     except OSError:
-        return []
+        return None                            # ★codex 4R: 읽기 실패 = None(빈 것과 가름) — 정리가 빈 것으로 읽고 파일을 비우던 자리
     text = data.decode("utf-8", errors="replace")
     if text.startswith("\ufeff"):
         text = text[1:]
@@ -1144,6 +1085,8 @@ def prune_signals(cfg, now=None, wait_s=LOCK_WAIT_S):
         return None
     try:
         lines = _raw_signal_lines(path)
+        if lines is None:
+            return None                        # 읽기 실패 — 아무것도 안 고친다(다음 판)
         kept = []
         for raw in lines:
             try:

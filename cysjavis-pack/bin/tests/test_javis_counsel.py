@@ -2625,6 +2625,67 @@ class RetryPin1122(HelpFixture):
                 os.chmod(path, 0o600)
         self.assertFalse(jc._config_unreadable(self.cfg))
 
+    def test_m5_unreadable_state_falls_back_after_a_day(self):
+        """823 M5 — 장부가 계속 못 읽히면 하루까지만 신호 건너뜀 · 넘으면 1.1.21 꼴({} 로 보냄)로 스스로 낫는다(영영 멈춤 0)."""
+        import datetime as _dt
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+            self.assertEqual(self.kinds(), ["daily"])
+            self.got.clear()
+            self.run_help(self.now + _dt.timedelta(hours=23))
+            self.assertNotIn("signal", self.kinds(), "하루 안에 장부 없이 보냈다")
+            self.got.clear()
+            self.run_help(self.now + _dt.timedelta(hours=25))
+            self.assertIn("signal", self.kinds(), "하루 넘게 못 읽는데도 신호가 멈춰 있다(영영 멈춤)")
+        finally:
+            jc._read_help_state_checked = real
+        self.run_help(self.now + _dt.timedelta(hours=26))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)), "읽힌 뒤 곁 파일이 남았다")
+
+    def test_n2_base_mismatch_on_signal_day_only(self):
+        """823 N2 — 옛 판이 signal_day 만 바꾼 꼴(옛 판 cap)도 base 불일치 → 옛 박음 버림(새 박음의 base 에 그 값)."""
+        self.lose_first_answer()
+        st = self.help_state()
+        st["signal_day"] = "2026-10-21"
+        jc._write_help_state(self.cfg, st)
+        self.codes[:] = [503, 201]
+        self.run_help()
+        self.assertEqual(self.pending()["base"], {"cursor": None, "signal_day": "2026-10-21"})
+
+    def test_n3_last_is_compared_by_bytes_not_time(self):
+        """823 N3 — 끄고 켠 뒤 `last` 와 **같은 밀리초 · 다른 신호** 줄 → 바이트가 달라 옛 본문을 보내지 않음(R10 을 「같은 신호」 까지로 묶는 근거)."""
+        self.lose_first_answer()
+        jc.set_auto(self.cfg, False)
+        jc.set_auto(self.cfg, True)
+        self.put_signals(self.row(self.A, op="hook.other"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([[it["op"] for it in b["payload"]["items"]] for b in self.signal_bodies()], [["hook.other"]])
+
+    def test_n4_purge_due_between_check_and_replay_sends_nothing(self):
+        """823 N4 — 판 머리 뒤 · 재전송 직전에 지우기 표식이 섬(켬은 그대로) → 잠금 안 확인이 막음."""
+        self.lose_first_answer()
+        real = jc._read_help_state_checked
+        def read_then_due(cfg):
+            out = real(cfg)
+            jc._write_auto(cfg, None, due="tok")
+            return out
+        jc._read_help_state_checked = read_then_due
+        try:
+            self.run_help()
+        finally:
+            jc._read_help_state_checked = real
+        self.assertEqual(self.signal_bodies(), [])
+
+    def test_n6_purge_pending_round_deletes_pending_body(self):
+        """823 N6 — 지우기 표식 판(purge-pending)도 박음 본문을 지운다(정산 0)."""
+        self.lose_first_answer()
+        jc._write_auto(self.cfg, None, due="tok")
+        self.assertEqual(self.run_help(), "purge-pending")
+        self.assertIsNone(self.pending())
+
     def test_w11_off_round_deletes_pending_body(self):
         """W11 — 꺼진 판 = 박아 둔 본문(모은 내용)을 디스크에서 지움 · 그날 끝."""
         self.lose_first_answer()

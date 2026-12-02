@@ -1006,6 +1006,35 @@ def _consume(st, pend):
     return out
 
 
+HELP_UNREADABLE = "help-state.unreadable"   # 장부를 처음 못 읽은 시각(epoch 초 한 줄) — 상한을 재는 곁 파일(새 잠금 0)
+HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: 하루 넘게 계속 못 읽으면 1.1.21 꼴({} 로 보내고 장부를 새로 씀 = 스스로 나음)
+                                               #   — 신호 줄은 7일 남으므로 하루 늦어도 유실 0 · 영영 멈춤 0
+
+
+def _unreadable_bound(cfg, ok, now):
+    """장부 읽기 결과 ok 에 상한을 씌운다 — 읽혔으면 곁 파일을 지우고 True · 못 읽음이 처음이면 시각을 적고 False(그 판 신호 건너뜀) ·
+    하루를 넘겼거나 곁 파일을 못 쓰면(1.1.21 도 그 폴더엔 못 씀) True(= {} 로 진행 · 1.1.21 꼴)."""
+    side = _counsel(cfg, HELP_UNREADABLE)
+    t = now.timestamp()
+    if ok:
+        try:
+            os.remove(side)
+        except OSError:
+            pass
+        return True
+    try:
+        with open(side, "rb") as f:
+            first = float(f.read().decode("ascii").strip())
+    except (OSError, ValueError):
+        try:
+            with open(side, "w", encoding="ascii") as f:
+                f.write("%.3f\n" % t)
+            return False
+        except OSError:
+            return True
+    return not (0 <= t - first < HELP_UNREADABLE_MAX_S)
+
+
 def _config_unreadable(cfg):
     """config.json 이 있는데 열리지 않는다(OSError · 일시 실패 포함) — auto_enabled 는 이것을 「꺼짐」 으로 읽는다(보내지 않는 쪽 · 1.1.21 규칙).
     help 는 이 판을 「꺼짐」 으로 정리하지 않고 건너뛴다(823 새 발견 · 박음을 지우거나 정산하지 않음). 깨진 내용(JSON 아님)은 여기서 False(= 꺼짐 규칙 그대로)."""
@@ -1172,8 +1201,9 @@ def _help_report_locked(cfg, now=None):
         now = now or datetime.datetime.now(datetime.timezone.utc)
         today = counsel_day(now)
         st, st_ok = _read_help_state_checked(cfg)
-        if not st_ok:
-            st = {}
+        st_ok = _unreadable_bound(cfg, st_ok, now)
+        if st is None:
+            st = {}                            # 못 읽음(그 판 건너뜀) 또는 상한 넘김(1.1.21 꼴 = {} 로 진행)
         first = not (st.get("daily_day") or st.get("signal_day"))
         if (st_ok and st.get("daily_day") == today and st.get("signal_day") == today
                 and st.get(HELP_PENDING) is None):

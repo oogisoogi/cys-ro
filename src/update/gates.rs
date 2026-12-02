@@ -441,7 +441,7 @@ mod tests {
         let mut f = all_pass_facts();
         f.n4_relax = true;
         assert!(evaluate_ids(&f, &["N4"]).pass, "켬 + 전부 통과 사실 = 통과");
-        assert!(!super::super::check::Config::default().n4_relax, "기본 = 꺼짐");
+        assert!(!super::super::check::relax_flag(&std::env::temp_dir().join("cys-1122-no-such-state-dir")), "기본(설정 파일 없음) = 꺼짐");
     }
 
     #[test]

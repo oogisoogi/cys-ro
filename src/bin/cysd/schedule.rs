@@ -3784,7 +3784,7 @@ fn relax_flag() -> bool {
 
 /// [`relax_flag`] 몸체(순수 · 시험 = `relax_flag_at_table_1122`) — 상태 폴더 없음·파일 없음·손상·JSON true 아님 = 꺼짐.
 fn relax_flag_at(dir: Option<&std::path::Path>) -> bool {
-    dir.and_then(|d| cys::update::check::read_config(d).ok()).map(|c| c.n4_relax).unwrap_or(false)
+    dir.map(cys::update::check::relax_flag).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -6768,7 +6768,8 @@ mod h2_schedule_hold_tests {
         (l, p, why)
     }
 
-    /// ★독립 검증 3 m5(XD): 데몬 쪽 깃발 읽기 표 — 상태 폴더 없음·파일 없음·손상·bool 아닌 값 = 꺼짐 · JSON true 만 켬. 뮤턴트 G27(실패 = 켬) = 붉음.
+    /// ★독립 검증 3 m5(XD)·r4 M1r: 데몬 쪽 깃발 읽기 표 — 러너와 같은 함수(`check::relax_flag`) · 상태 폴더 없음·파일 없음·손상·범위 밖 실수 `1e400`·
+    /// bool 아닌 값 = 꺼짐 · JSON true 만 켬 · 중복 키 = 마지막 값(true 뒤 "x" = 꺼짐 · "x" 뒤 true = 켬). 뮤턴트 G27(상태 폴더 없음 = 켬) = 붉음.
     #[test]
     fn relax_flag_at_table_1122() {
         let d = std::env::temp_dir().join(format!("cys-1122-flag-{}", std::process::id()));
@@ -6776,30 +6777,56 @@ mod h2_schedule_hold_tests {
         std::fs::create_dir_all(&d).unwrap();
         assert!(!relax_flag_at(None), "상태 폴더 없음 = 꺼짐");
         assert!(!relax_flag_at(Some(&d)), "파일 없음 = 꺼짐");
-        for body in [r#"{"#, r#"{"auto": false}"#, r#"{"n4_relax": "true"}"#, r#"{"n4_relax": "TRUE"}"#, r#"{"n4_relax": 1}"#, r#"{"n4_relax": null}"#, r#"{"n4_relax": [true]}"#, r#"{"n4_relax": false}"#] {
+        for body in [r#"{"#, r#"{"auto": false}"#, r#"{"n4_relax": "true"}"#, r#"{"n4_relax": "TRUE"}"#, r#"{"n4_relax": 1}"#, r#"{"n4_relax": null}"#, r#"{"n4_relax": [true]}"#, r#"{"n4_relax": false}"#, r#"{"n4_relax": 1e400}"#, r#"{"n4_relax": true, "n4_relax": "x"}"#] {
             std::fs::write(d.join("config.json"), body).unwrap();
             assert!(!relax_flag_at(Some(&d)), "{body} = 꺼짐");
         }
-        std::fs::write(d.join("config.json"), r#"{"n4_relax": true}"#).unwrap();
-        assert!(relax_flag_at(Some(&d)), "JSON true = 켬");
+        for body in [r#"{"n4_relax": true}"#, r#"{"n4_relax": "x", "n4_relax": true}"#] {
+            std::fs::write(d.join("config.json"), body).unwrap();
+            assert!(relax_flag_at(Some(&d)), "{body} = 켬(마지막 값 JSON true)");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// ★독립 검증 3 m5(XG): 깃발 꺼짐 실행 길 = 1.1.21 `timeout(c.output())` — 시한에 퓨처를 버려 **출력 파이프가 닫힌다**(종전 겉동작) →
     /// 시한 뒤에 쓰는 셸은 SIGPIPE 로 끝나 뒤 줄(표지 파일)을 못 쓴다. 새 길(자식을 쥐고 끝까지 읽음)이면 표지가 생긴다. 뮤턴트 G28 = 꺼짐에서도 새 길.
+    /// ★r4 nit: 시각 대신 사건 순서 — 셸은 `go` 파일이 생길 때까지 쓰지 않고 기다린다(= 시한이 늘 먼저) · 시험은 시한 오류를 받은 **뒤에** `go` 를 만들고
+    /// 셸이 끝날 때까지(ps 에 없음·좀비) 기다린 다음 표지를 본다. 상한 30초는 멈춤 방지일 뿐 판정 경계가 아니다.
     #[cfg(unix)]
     #[tokio::test]
     async fn flag_off_exec_path_closes_pipes_at_timeout_1122() {
         let d = std::env::temp_dir().join(format!("cys-1122-xg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mark = d.join("mark");
+        let (mark, go, pidf) = (d.join("mark"), d.join("go"), d.join("pid"));
         let l = Arc::new(RunLedger::default()); // 꺼짐
-        let cmd = format!("sleep 0.6; echo x; echo y; touch '{}'", mark.display());
+        let cmd = format!(
+            "echo $$ > '{p}.t' && mv '{p}.t' '{p}'; while [ ! -e '{g}' ]; do sleep 0.02; done; echo x; echo y; touch '{m}'",
+            p = pidf.display(),
+            g = go.display(),
+            m = mark.display()
+        );
         let mut c = tokio::process::Command::new("/bin/sh");
         c.arg("-c").arg(&cmd);
-        assert!(spawn_tracked_at(Arc::clone(&l), c, "nightly", &cmd, Duration::from_millis(100)).await.is_err(), "시한 = 오류");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(spawn_tracked_at(Arc::clone(&l), c, "nightly", &cmd, Duration::from_millis(100)).await.is_err(), "시한 = 오류(셸은 go 전까지 끝날 수 없음)");
+        let gone = |pid: &str| {
+            let o = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+            let st = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            st.is_empty() || st.starts_with('Z')
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&pidf).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "셸이 30초 안에 시작하지 않음");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        std::fs::write(&go, b"").unwrap(); // 시한 오류를 받은 뒤에야 셸이 쓰기 시작한다
+        while !gone(&pid) {
+            assert!(std::time::Instant::now() < deadline, "셸이 30초 안에 끝나지 않음");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!mark.exists(), "꺼짐 = 1.1.21 길: 시한에 파이프가 닫혀 셸이 SIGPIPE 로 끝남(표지 없음)");
         let _ = std::fs::remove_dir_all(&d);
     }

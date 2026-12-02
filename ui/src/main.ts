@@ -326,13 +326,14 @@ import { armDeferredPaneFocus, modalLayerOpen } from "./modalguard";
 import { activityExpiryMs, applyDotPaint, HIDDEN_DOT, projectActivity, RoleActivityStore } from "./roleactivity"; // ★F-01 역할 점 활동 표시(순수 판정·바뀐 것만 칠하기)
 import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-01 끝점별 소유 원 호출 · 응답별 독립 투영
 import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
+import { approveBadge } from "./statusboard"; // (1122 E#7) 부서 탭 승인 배지 — 따로 한 줄(③ ui-main 의 peek import 줄과 겹치지 않게)
 import { paintSeatRows, pruneSeatHosts, seatHost, setSeatSelection } from "./seatrowsdom"; // (tabs-sidebar 조각1) 좌석 줄 그리기
 import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
 import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
-import { accountLimitRows, accountNeedsAction, approveBadge, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
+import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
   interface Window {

@@ -1707,6 +1707,9 @@ class Path1122(HelpReport):
         src = rd(SCRIPT, encoding="utf-8")
         for needle in ('"counsel", "auto"', '"lib", "bin", "agora"', "def ensure_client", "--facts-nonce"):
             self.assertNotIn(needle, src, needle)
+        inst = os.path.join(os.path.dirname(BIN), "install")
+        left = sorted(n for n in (os.listdir(inst) if os.path.isdir(inst) else []) if n.startswith("agora-client"))
+        self.assertEqual(left, [], "동봉 클라이언트가 남았다(A3)")
 
 
 class Housekeeping1122(Base):

@@ -1013,7 +1013,7 @@ HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: �
 
 def _unreadable_bound(cfg, ok, now):
     """장부 읽기 결과 ok 에 상한을 씌운다 — 읽혔으면 곁 파일을 지우고 True · 못 읽음이 처음이면 시각을 적고 False(그 판 신호 건너뜀) ·
-    하루를 넘겼거나 곁 파일을 못 쓰면(1.1.21 도 그 폴더엔 못 씀) True(= {} 로 진행 · 1.1.21 꼴)."""
+    하루를 넘겼거나 곁 파일을 못 쓰면(1.1.21 도 그 폴더엔 못 씀) · 곁 파일이 없는데 장부가 하루 넘게 안 바뀌었으면(r7) True(= {} 로 진행 · 1.1.21 꼴)."""
     side = _counsel(cfg, HELP_UNREADABLE)
     t = now.timestamp()
     if ok:
@@ -1032,6 +1032,14 @@ def _unreadable_bound(cfg, ok, now):
     except ValueError:
         first = None                           # 깨진 곁 파일 = 한 번 새로 적음
     if first is None:
+        try:
+            age = time.time() - os.stat(_counsel(cfg, HELP_STATE)).st_mtime   # 파일 시각 = 벽시계 → 벽시계로 잰다
+        except FileNotFoundError:
+            age = 0.0                          # 그사이 없어짐 = 다음 판은 「없음」({})으로 읽힌다
+        except OSError:
+            return True                        # 장부 나이도 못 잼 = 상한을 잴 수 없다 → 1.1.21 꼴(codex r6 ③ 과 같은 규칙)
+        if not (0 <= age < HELP_UNREADABLE_MAX_S):
+            return True                        # ★r7(823 r2-m2): 곁 파일이 없는데(처음 · 또는 바깥 청소가 매 판 지움) 장부가 하루 넘게 안 바뀜(못 읽으니 못 씀) = 1.1.21 꼴
         try:
             with open(side, "w", encoding="ascii") as f:
                 f.write("%.3f\n" % t)
@@ -1154,19 +1162,22 @@ def _signal_step(cfg, st, base, today, now, injected):
              "base": {"cursor": cursor, "signal_day": st.get("signal_day")}}
         st2 = dict(st, **{HELP_PENDING: p})
         if not _write_help_state(cfg, st2):
-            return ("pin-failed",)                 # 적지 못했으면 보내지 않는다(먼저 적기)
+            return ("unpinned", st, p)             # ★r7(823 r2-M1): 먼저 적기 실패(쓰기 불가가 이어지는 기기) = 그 판은 1.1.21 꼴 — 박음 없이 같은 범위를 보내고
+                                                   #   결과도 1.1.21 꼴(안 보내면 신호가 영영 0 · 1.1.21 은 매일 보냄 · 원래 결함 창은 그 판에서만 = 1.1.21 과 같음)
         if not _still_on(cfg):
             _write_help_state(cfg, st)             # 적은 뒤 꺼졌다(끄기가 잠금을 못 기다리고 성공) — 보낸 적 없는 박음을 빼고 멈춘다
             return ("off",)
         return ("go", st2, p)
     got = _under_signals_lock(cfg, pin)
-    if got is None or got[0] != "go":
+    if got is None or got[0] not in ("go", "unpinned"):
         results["signal"] = "busy" if got is None else got[0]   # nothing = 표식 0(그날 늦게 쌓인 줄도 그날 보낸다)
         return st, sent, results
     st, pend = got[1], got[2]
     code, err = _help_post(pend["body"])
     results.update(signal=code, **({"signal_error": err} if err else {}))
-    st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, True)
+    if got[0] == "unpinned":
+        results["signal_pin"] = "failed"
+    st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, got[0] == "go")   # 박음 없는 판 = fresh 아님 → 그대로 갈래는 장부 쓰기 0(1.1.21 retry)
     if not kept and help_outcome(code, err) == "sent":
         sent = [it["signature"] for it in pend["body"]["payload"]["items"]]
     return st, sent, results

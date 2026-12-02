@@ -2735,5 +2735,255 @@ class RetryPin1122(HelpFixture):
                          "꺼진 판은 본문만 지운다(정산 0 · r6)")
 
 
+    # ── r7(823 r2-M2 · TICKET=cysr-help-retry-pin-r7-1203): 바이트 깃발(원래 결함 E2 를 막는 단 하나의 갈래)을 실제 소켓으로 지난다 ──
+    # 받는 곳 = 127.0.0.1 임시 포트(운영체제가 고름) 원시 소켓 · 바깥 망 0 · 시험 끝에 닫음 · 시간 초과는 짧은 상한 주입(윈도우에서도 도는 꼴).
+    def raw_listener(self, behave):
+        """→ (포트, 받은 것 목록) · behave(c, got) 가 연결 하나를 다룬다(연결마다 차례로)."""
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        s.settimeout(0.1)
+        got, stop = [], threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    c, _ = s.accept()
+                except OSError:                    # socket.timeout 도 여기(OSError 의 갈래)
+                    continue
+                try:
+                    c.settimeout(5)
+                    behave(c, got)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+
+        def close():
+            stop.set()
+            th.join(10)
+            s.close()
+        self.addCleanup(close)
+        return s.getsockname()[1], got
+
+    @staticmethod
+    def read_request(c):
+        """요청 머리 + content-length 만큼 본문을 다 받는다 → 본문 바이트(못 다 받으면 None)."""
+        data = b""
+        while True:
+            head, sep, rest = data.partition(b"\r\n\r\n")
+            if sep:
+                n = [int(ln.split(b":", 1)[1]) for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length:")]
+                if n and len(rest) >= n[0]:
+                    return rest[:n[0]]
+            ch = c.recv(65536)
+            if not ch:
+                return None
+            data += ch
+
+    def socket_round(self, behave, base="http://127.0.0.1:{port}/", **env):
+        """help 한 판을 원시 소켓 받는 곳으로 — 프록시 환경 변수는 비우고(no_proxy=* · 기기 프록시 설정을 타지 않게) env 로 덮는다."""
+        port, got = self.raw_listener(behave)
+        kv = dict(CYS_FEEDBACK_BASE=base.format(port=port), http_proxy=None, HTTP_PROXY=None, https_proxy=None,
+                  HTTPS_PROXY=None, all_proxy=None, ALL_PROXY=None, no_proxy="*", NO_PROXY="*")
+        kv.update(env)
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3                    # 시간 초과 꼴이 3초씩 기다리지 않게
+        try:
+            with envset(**kv):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        return port, got
+
+    def stored_then(self, after):
+        """ⓐ 받는 곳이 요청을 **다 받은 뒤**(서버라면 저장했을 수 있음) after(c) 하고 답 없이 끝냄 → 박음 유지 · 다음 판 같은 본문."""
+        def behave(c, got):
+            got.append(self.read_request(c))
+            after(c)
+        _port, got = self.socket_round(behave)
+        p = self.pending()
+        self.assertIsNotNone(p, "요청 바이트가 받는 곳에 다 닿았는데 「안 나감」 으로 읽어 박음을 뺐다(바이트 깃발 · 원래 결함 E2 되살림)")
+        self.assertEqual(json.loads(got[0].decode("utf-8")), p["body"], "받는 곳이 받은 첫 요청 = 박은 본문")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [200, 201]
+        self.run_help()
+        self.assertEqual(self.signal_bodies(), [p["body"]], "다음 판은 박은 본문 그대로(B 를 싣지 않음)")
+
+    def test_r7_socket_stored_then_closed_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 답 없이 닫음."""
+        self.stored_then(lambda c: None)
+
+    def test_r7_socket_stored_then_reset_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 RST(SO_LINGER 0)."""
+        import socket
+        import struct
+        self.stored_then(lambda c: c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                struct.pack("HH" if os.name == "nt" else "ii", 1, 0)))
+
+    def test_r7_socket_stored_then_silent_times_out_keeps_pin(self):
+        """823 r2-M2 ⓐ(변이 D1) — 다 받고 답하지 않음(보내는 쪽 시간 초과)."""
+        self.stored_then(lambda c: time.sleep(1.5))
+
+    def unsent_leaves_no_pin(self, why):
+        """ⓑ 요청 바이트가 원 서버에 하나도 안 닿은 실패 → 이번 판 박음을 남기지 않음 · 정산 0 → 다음 판이 그사이 줄까지 새로 모음."""
+        st = self.help_state()
+        self.assertIsNone(st.get(jc.HELP_PENDING), why + " — 요청이 안 나갔는데 박음을 남겼다(r6 ③ G2 꺼짐 · M1 이 바이트 0 실패에서 되살아남)")
+        self.assertEqual((st.get("signal_day"), st.get("signal_cursor_ts")), (None, None), why + " — 안 나간 실패에서 정산했다")
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()],
+                         [["hook.later", "hook.session-start"]], why + " — 다음 판은 A·B 를 새로 모아야 한다")
+
+    def test_r7_socket_refused_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — 연결 거부(닫은 포트)."""
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                                  # 듣지 않는 포트 = 거부
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3
+        try:
+            with envset(CYS_FEEDBACK_BASE="http://127.0.0.1:%d/" % port, no_proxy="*", NO_PROXY="*",
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        self.unsent_leaves_no_pin("연결 거부")
+
+    def test_r7_socket_tls_handshake_failure_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — https 악수 중 닫음(받는 곳은 ClientHello 만 받음 · 요청 바이트 0)."""
+        _port, got = self.socket_round(lambda c, got: got.append(c.recv(4096)), base="https://127.0.0.1:{port}/")
+        self.assertTrue(got and got[0][:1] == b"\x16", "전제 — 받는 곳이 TLS 악수 첫 기록을 받아야 한다")
+        self.unsent_leaves_no_pin("TLS 악수 실패")
+
+    def test_r7_name_resolution_failure_leaves_no_pin(self):
+        """823 r2-M2 ⓑ — 이름 풀이 실패(getaddrinfo 를 실패로 바꿈 · 바깥 망 0)."""
+        import socket
+        from unittest import mock
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no such host")):
+            with envset(CYS_FEEDBACK_BASE="http://help.invalid/", no_proxy="*", NO_PROXY="*",
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        self.unsent_leaves_no_pin("이름 풀이 실패")
+
+    def test_r7_proxy_connect_refused_leaves_no_pin(self):
+        """823 r2-M2 ⓑ(변이 D2) — https 프록시가 CONNECT 에 407 · 원 서버에는 한 바이트도 안 감(CONNECT 줄의 send 는 연결 단계 = 깃발 안 섬)."""
+        def proxy(c, got):
+            data = b""
+            while b"\r\n\r\n" not in data:
+                ch = c.recv(4096)
+                if not ch:
+                    break
+                data += ch
+            got.append(data)
+            c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        port, got = self.raw_listener(proxy)
+        real_t = jc.HELP_TIMEOUT_S
+        jc.HELP_TIMEOUT_S = 0.3
+        try:
+            px = "http://127.0.0.1:%d" % port
+            with envset(CYS_FEEDBACK_BASE="https://127.0.0.1:9/", https_proxy=px, HTTPS_PROXY=px, no_proxy=None, NO_PROXY=None,
+                        http_proxy=None, HTTP_PROXY=None, all_proxy=None, ALL_PROXY=None):
+                self.run_help()
+        finally:
+            jc.HELP_TIMEOUT_S = real_t
+        self.assertTrue(got and got[0].startswith(b"CONNECT 127.0.0.1:9 "), "전제 — 요청이 프록시 CONNECT 로 가야 한다")
+        self.unsent_leaves_no_pin("프록시 CONNECT 407")
+
+    # ── r7(823 r2-M1): 박음 적기 실패가 이어져도 신호가 멈추지 않는다 ──
+    def test_r7_pin_write_failure_sends_like_1121(self):
+        """823 r2-M1 — 장부 쓰기 불가가 사흘 이어짐(디스크 가득·읽기 전용) → 그 판들은 1.1.21 꼴: 박음 없이 같은 범위를 보내고
+        결과 처리도 1.1.21 꼴(장부를 못 쓰니 다음 판은 더 넓은 본문 = 1.1.21 의 중복 · 유실 0). r6 까지 = 안 보냄 → 사흘 신호 0."""
+        import datetime as _dt
+        real = jc._write_help_state
+        jc._write_help_state = lambda cfg, doc: False
+        try:
+            days = []
+            for d, op in ((0, None), (1, "hook.n1"), (2, "hook.n2")):
+                at = self.now + _dt.timedelta(days=d)
+                if op:
+                    self.put_signals(self.row(jc.ms_iso(at.timestamp() - 60), op=op))
+                self.put_facts(at=at)
+                self.codes[:] = [201, 201]
+                self.run_help(at)
+                days.append([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()])
+                self.got.clear()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(days, [[["hook.session-start"]],
+                                [["hook.n1", "hook.session-start"]],
+                                [["hook.n1", "hook.n2", "hook.session-start"]]],
+                         "박음을 못 적는 날마다 1.1.21 과 같은 요청 1통(커서를 못 적어 범위가 넓어짐)이 가야 한다")
+        self.assertEqual(self.help_state(), {}, "장부를 쓴 적이 없어야 한다(전제)")
+
+    def test_r7_pin_write_failure_retry_leaves_nothing_like_1121(self):
+        """823 r2-M1 — 박음 적기 실패 판에서 답 잃음(5xx) = 1.1.21 꼴 「그대로」(박음 없음 → 다음 판 넓힌 본문 · 정산 0)."""
+        real = jc._write_help_state
+        fail = [True]
+        jc._write_help_state = lambda cfg, doc: False if fail[0] else real(cfg, doc)
+        try:
+            self.codes[:] = [503, 201]
+            self.run_help()
+        finally:
+            jc._write_help_state = real
+        self.assertEqual(len(self.signal_bodies()), 1, "박음을 못 적었어도 그 판에 한 통은 가야 한다")
+        self.assertIsNone(self.pending())
+        log = [json.loads(ln) for ln in rd(os.path.join(self.cfg, "counsel", "tick.log")).splitlines()]
+        self.assertEqual([e.get("signal_pin") for e in log if e["event"] == "help"][-1], "failed", "박음 없이 보낸 판은 로그에 남긴다(실기 판별)")
+        self.got.clear()
+        self.put_signals(self.row(self.B, op="hook.later"))
+        self.codes[:] = [201, 201]
+        self.run_help()
+        self.assertEqual([sorted(it["op"] for it in b["payload"]["items"]) for b in self.signal_bodies()],
+                         [["hook.later", "hook.session-start"]])
+
+    # ── r7 minor(823 r2-m4 · r2-m2): 곁 파일 시각 ──
+    def test_r7_side_file_from_the_future_does_not_wait(self):
+        """823 r2-m4(변이 D10) — 곁 파일 시각이 지금보다 뒤(시계 역행) = 상한을 잴 수 없다 → 기다리지 않고 1.1.21 꼴(계속 건너뜀 0)."""
+        import datetime as _dt
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        with open(side, "w") as f:
+            f.write("%.3f\n" % (self.now + _dt.timedelta(hours=1)).timestamp())
+        self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "미래 시각 곁 파일을 「아직 하루 안」 으로 읽었다")
+
+    def test_r7_side_file_wiped_every_round_still_falls_back(self):
+        """823 r2-m2 — 곁 파일이 매 판 지워져도(바깥 청소) 장부가 하루 넘게 안 바뀌었으면 1.1.21 꼴(영영 건너뜀 0) ·
+        장부가 하루 안에 바뀌었으면 지금처럼 그 판 건너뜀(박음 지킴)."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        real = jc._read_help_state_checked
+        jc._read_help_state_checked = lambda cfg: (None, False)
+        try:
+            self.run_help()
+            self.assertNotIn("signal", self.kinds(), "대조 — 장부가 방금 바뀐 기기의 첫 못 읽음은 그 판 건너뜀")
+            self.got.clear()
+            os.remove(side)                        # 바깥 청소
+            old = time.time() - 2 * 86400
+            os.utime(state, (old, old))            # 장부가 이틀째 안 바뀜(못 읽으니 못 씀)
+            self.run_help()
+            self.assertIn("signal", self.kinds(), "곁 파일이 지워질 때마다 상한이 처음부터 — 신호가 영영 건너뜀")
+            self.got.clear()
+            if os.path.exists(side):
+                os.remove(side)
+            fut = time.time() + 3600
+            os.utime(state, (fut, fut))            # 장부 시각이 지금보다 뒤(시계 역행) = 나이를 잴 수 없다 → 기다리지 않음(D10 과 같은 규칙)
+            self.run_help()
+            self.assertIn("signal", self.kinds(), "미래 시각 장부를 「하루 안」 으로 읽었다")
+        finally:
+            jc._read_help_state_checked = real
+        from unittest import mock
+        if os.path.exists(side):
+            os.remove(side)
+        with mock.patch.object(jc.os, "stat", side_effect=PermissionError(13, "denied")):
+            self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "장부 나이를 못 재는데 기다렸다(잴 수 없으면 1.1.21 꼴)")
+
+
 if __name__ == "__main__":
     unittest.main()

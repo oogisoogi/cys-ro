@@ -26624,8 +26624,7 @@ mod tests {
         let peer = mk("worker-9");
         let idle = ["  이전 출력", "", RULE, "❯ ", RULE, STATUS1, STATUS2];
         let deliver_from = |from: u64| {
-            // ★1.1.22 D④: 맨 숫자 429 갈래를 좁혀 「PR #429」 는 더는 룰 식에 안 맞는다 → 식에 맞는 상신 본문으로(시험의 뜻 = 발신자 갈림 불변).
-            let e = daemon.next_queue_entry("HTTP 429 확인".into(), Some(cys::surface_ref(from)), "send");
+            let e = daemon.next_queue_entry("PR #429 확인".into(), Some(cys::surface_ref(from)), "send");
             s.pending_queue.lock().unwrap().push_back(e);
             s.set_pending_input(0);
             *s.last_queue_delivery_at.lock().unwrap() = None;
@@ -26642,7 +26641,7 @@ mod tests {
         };
         let window = || daemon.health_quote_until.lock().unwrap().contains_key(&(s.id, "rate_limited"));
         assert!(deliver_from(peer.id), "전제: worker 발신 배달");
-        assert!(!window(), "일반 worker 의 --queued 「HTTP 429」 가 출처 창을 열었다");
+        assert!(!window(), "일반 worker 의 --queued 「PR #429」 가 출처 창을 열었다");
         assert!(deliver_from(cso.id), "전제: CSO 발신 배달");
         assert!(window(), "CSO --queued 상신이 출처 창을 열지 않았다(거짓 경보 되먹임)");
         for c in [&cso, &peer] {

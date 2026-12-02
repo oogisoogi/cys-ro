@@ -9402,7 +9402,8 @@ impl Daemon {
             for rule in rules.iter() {
                 // ★T2: is_match → find. 매칭 **구간**을 알아야 ⓐ 마스킹·ⓑ 인용/서술 판정이 가능하다.
                 // (find는 is_match와 같은 1-pass — `for line × for rule` 핫패스 비용 동등.)
-                if let Some(m) = rule.regex.find(line) {
+                // ★1.1.22 D④: 내장 rate_limited 가 맨 숫자 429 로만 맞고 그 곁에 오류 낱말이 없으면 매치가 아니다(기록·재방송 열쇠도 0).
+                if let Some(m) = rule.regex.find(line).filter(|m| !bare_429_without_context(rule, line, m.start(), m.end())) {
                     // ⓑ 수신 격리 — "경보를 논하는 라인"은 경보가 아니다(자기증폭 차단).
                     // 룰 이름 표식은 `rules`를 직접 훑는다(핫패스 할당 0 — 매칭 시에만 실행).
                     // ★(obs3 고침 2 · 정적 2R BLOCK) 담화·출처 창 판정을 GUI 거름보다 **먼저** 구한다 — 담화 줄이 GUI 거름을 타면 판정 기록을 이어받아
@@ -10391,6 +10392,32 @@ fn health_verdict_key(rule: &HealthRule) -> std::borrow::Cow<'_, str> {
 /// 로그인 묶음 열쇠(not_logged_in · login_required · [`health_verdict_key`]).
 const HEALTH_LOGIN_FAMILY_KEY: &str = "login-family";
 
+/// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 문맥 관문.
+/// 내장 `rate_limited` 식의 `\b429\b` 갈래는 숫자만 보므로 Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가
+/// 토큰 수 429 를 지나는 순간 거짓 한도 경보가 났다(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄).
+/// 그래서 **매치 글이 맨 숫자 `429` 뿐이고 그 앞뒤 [`RATE_429_CONTEXT_CHARS`] 글자 안에 오류 낱말이 하나도 없으면** 매치로 치지 않는다.
+/// 왜 식을 좁히지 않고 여기서 거르나(codex 1R REVISE · 2026-12-02): 식에 문맥을 넣으면 매치 **구간**이 넓어져 담화 판정(따옴표 안 `'HTTP 429'`
+/// = quoted-mention)·마스킹 절단·출처 창·파이썬 수확기(H-AUTH-SELFLOOP)의 뜻이 함께 바뀌고, 공백·JSON 구분자 길이에 따라 진짜 오류를 놓쳤다.
+/// 식·구간을 v1.1.21 그대로 두면 그 소비자들은 손대지 않은 것과 같고, 이 관문은 경보 판정 한 자리에만 선다.
+/// 낱말 갈래(rate limit · too many requests · usage limit reached)가 같은 줄에 있으면 그 낱말 자체가 문맥이라 이 관문을 지난다.
+fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: usize) -> bool {
+    if !rule.builtin || rule.name != "rate_limited" || &line[start..end] != "429" {
+        return false;
+    }
+    static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let ctx = CTX.get_or_init(|| {
+        Regex::new(r"(?i)\berror|\bstatus|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
+            .expect("429 문맥 식")
+    });
+    let a = line[..start].char_indices().rev().nth(RATE_429_CONTEXT_CHARS - 1).map_or(0, |(i, _)| i);
+    let b = line[end..].char_indices().nth(RATE_429_CONTEXT_CHARS).map_or(line.len(), |(i, _)| end + i);
+    !ctx.is_match(&line[a..b])
+}
+
+/// 맨 숫자 429 의 문맥을 찾는 앞뒤 폭(글자). 80 = 회상 말뭉치 실측 — 진짜 오류 꼴은 전부 40자 안에 오류 낱말이 있고(`API Error:` 뒤 공백 40칸 포함),
+/// 진행 표시 줄은 화면 긁기로 수천 자가 이어 붙어도 80자 안에 오류 낱말이 없었다(40·60·80 = 같은 결과 · 200 = 진행 표시 1줄 새어 듦).
+const RATE_429_CONTEXT_CHARS: usize = 80;
+
 fn default_health_rules() -> Vec<HealthRule> {
     let defaults: &[(&str, &str)] = &[
         ("not_logged_in", r"(?i)not logged in"),
@@ -10409,16 +10436,10 @@ fn default_health_rules() -> Vec<HealthRule> {
         // ★1.1.9 2판 ⑩(codex 1R): 탐지는 **넓게** 둔다(1판의 공급사 서식 한정은 `rate limit exceeded`·`Too Many Requests (429)`
         //   같은 진짜 오류를 놓쳤다). 경보 재진술 되먹임은 내용이 아니라 **출처**로 막는다 — `QUOTE_WINDOW_RULES` 참조.
         //   1.1.8 넓은 식 + 1판이 더한 공급사 문구 `usage limit reached`(합집합 · 좁히지 않는다) · 출처 창이 이 식을 그대로 쓴다.
-        // ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202): 낱말 갈래는 그대로 두고 **맨 숫자 `429` 갈래만** 좁힌다 —
-        //   429 는 오류 낱말 바로 옆일 때만 맞는다(앞: `HTTP`·`HTTP/1.1`·`status…`·`error…`·`code` + 문장부호·공백 4자 이내 ·
-        //   뒤: 사이 낱말 1개까지 + too many·rate·limit·quota·retr·resource·exceed·throttl·error·status).
-        //   왜: Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가 토큰 수 429 를 지나는 순간 `\b429\b` 에 맞아
-        //   거짓 한도 경보(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄). 같은 말뭉치에서 맨 숫자 429 로만 걸리던 254줄 →
-        //   9줄(`"code":429` JSON 등) · 진짜 한도 오류 꼴 29개 전부 유지(`rate_limited_bare_429_needs_error_context_table`).
-        //   ⚠식은 큰따옴표 없는 r"…" 리터럴 한 줄로 둔다 — boot-health H-AUTH-SELFLOOP 이 수확해 파이썬 re 로 컴파일한다.
+        // ★1.1.22 D④: 식은 그대로 둔다 — 맨 숫자 `429` 의 문맥 관문은 판정 자리(`run_health_rules`)의 [`bare_429_without_context`] 가 맡는다.
         (
             "rate_limited",
-            r"(?i)rate.?limit(ed)?|too many requests|usage limit reached|\b(?:http(?:/[0-9.]+)?|status\w*|error\w*|code)\W{0,4}429\b|\b429\b\W{0,4}(?:\w+\W{1,4})?(?:too many|rate|limit|quota|retr|resource|exceed|throttl|error|status)",
+            r"(?i)rate.?limit(ed)?|too many requests|\b429\b|usage limit reached",
         ),
     ];
     defaults
@@ -12607,7 +12628,9 @@ mod tests {
     #[test]
     fn rate_limited_bare_429_needs_error_context_table() {
         let rules = default_health_rules();
-        let re = &rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited").regex;
+        let rule = rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited");
+        // 판정 자리와 같은 두 단: 식 매치 → 맨 숫자 429 문맥 관문(`run_health_rules`).
+        let fires = |s: &str| rule.regex.find(s).is_some_and(|m| !bare_429_without_context(rule, s, m.start(), m.end()));
         let real: &[&str] = &[
             r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
             "  ⎿  API Error: 429",
@@ -12638,6 +12661,16 @@ mod tests {
             "Error 429",
             "status 429",
             "429 quota exceeded",
+            // codex 1R(REVISE) 반례 — 공백·JSON 구분자 길이와 무관하게 잡아야 한다.
+            "API Error:     429",
+            r#"429 {"type":  "error"}"#,
+            "429: You have exceeded your quota.",
+            "429 TooManyRequests",
+            r#"{"error":{"code":    429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}"#,
+            r#"[ERROR] "HTTP 429""#,
+            "Request failed: 'HTTP 429'",
+            r#"{"code": 429}"#,
+            "API Error:                                        429",
         ];
         let benign: &[&str] = &[
             "✻ Combobulating… (12s · ↓ 429 tokens)",
@@ -12652,10 +12685,19 @@ mod tests {
             "↑ 429 tokens",
             "(429s · ↓ 1.2k tokens)",
             "4290 errors",
+            // codex 1R 반례(식을 좁히던 판이 새로 잡던 식별자) — 식이 v1.1.21 그대로라 애초에 안 맞는다(회귀 핀).
+            "let code429 = 0;",
+            "status_1429",
+            // 화면 긁기로 진행 표시 뒤에 팁이 이어 붙은 줄(「Claude Code」·https 는 문맥 낱말이 아니다).
+            "✶ Doodling… (10s · ↓ 429 tokens)  ⎿  Tip: Use Claude Code on the web at https://claude.ai/code",
         ];
-        let missed: Vec<_> = real.iter().filter(|s| !re.is_match(s)).collect();
+        let missed: Vec<_> = real.iter().filter(|s| !fires(s)).collect();
         assert!(missed.is_empty(), "진짜 한도 오류 꼴을 놓쳤다(거짓 음성 = 운영 사고): {missed:?}");
-        let false_hits: Vec<_> = benign.iter().filter(|s| re.is_match(s)).collect();
+        let false_hits: Vec<_> = benign.iter().filter(|s| fires(s)).collect();
+        // 남는 한계(정직 고정 · 지금 식과 같음): 429 곁에 문맥 낱말이 있는 무관한 줄은 그대로 경보다.
+        for residual in ["✻ Waiting (429 retries remaining)", "error_count = 429"] {
+            assert!(fires(residual), "남는 한계가 바뀌었다 — 설계서 §5 와 함께 고쳐라: {residual}");
+        }
         assert!(false_hits.is_empty(), "한도와 무관한 줄이 경보 식에 맞았다(거짓 경보 → 헛 멈춤·헛 계정 전환): {false_hits:?}");
 
         // 실제 배수 경로(ingest_output → run_health_rules)로도 진행 표시 줄은 경보 0 · 진짜 한 줄은 경보 1.
@@ -12664,6 +12706,11 @@ mod tests {
         assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 0, "진행 표시 토큰 수에 한도 경보: {fired:?}");
         let fired = feed_lines_collect_alerts(&daemon, &s, &["  ⎿  API Error: 429"]);
         assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진짜 한도 오류 줄을 놓쳤다: {fired:?}");
+        // codex 1R major ③: 따옴표 안 오류 로그의 매치 구간은 여전히 `429` 숫자뿐 → quoted-mention 아님 → 경보(다른 좌석 = 디바운스 무관).
+        let (daemon2, s2) = health_probe_daemon("d4-quoted-429");
+        let fired = feed_lines_collect_alerts(&daemon2, &s2, &[r#"[ERROR] "HTTP 429""#]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "따옴표 안 진짜 오류 로그가 담화로 빠졌다: {fired:?}");
+        let _ = s2.child.lock().unwrap().kill();
         let _ = s.child.lock().unwrap().kill();
     }
 
@@ -12796,8 +12843,7 @@ mod tests {
         // ★3판 ⑤(codex 2R BLOCK): 일반 좌석(b · worker)이 보낸 「PR #429 확인」 = 경보 중계 아님 → 창 0 →
         //   받은 좌석 a 의 진짜 오류는 경보가 난다(반복 전송으로 남의 경보를 억제하던 구멍).
         for _ in 0..3 {
-            // ★1.1.22 D④: 「PR #429」 는 좁힌 식에 안 맞아 발신자 갈림을 못 잰다 → 식에 맞는 「HTTP 429」 로(시험의 뜻 불변).
-            crate::delivery::record_audited(&daemon, a.id, "HTTP 429 확인", crate::delivery::Origin::Send, Some(b.id));
+            crate::delivery::record_audited(&daemon, a.id, "PR #429 확인", crate::delivery::Origin::Send, Some(b.id));
             crate::delivery::record_audited(&daemon, a.id, "health.alert rate_limited 다시 봐 줘 · PR #429",
                                             crate::delivery::Origin::Schedule, None);
         }
@@ -13160,7 +13206,7 @@ mod tests {
     #[test]
     fn obs3_v1b_unrelated_429_verdict_hides_real_rate_limit_known_limit() {
         let (daemon, s) = health_probe_daemon("obs3-v1b");
-        // ★1.1.22 D④: 맨 숫자 429 갈래를 좁혀 `Merged PR #429 into main` 은 더는 경보를 안 낸다 → 전제 글만 낱말 갈래의 무관한 글로 바꾼다(시험의 뜻 불변).
+        // ★1.1.22 D④: 맨 숫자 429 문맥 관문으로 `Merged PR #429 into main` 은 더는 경보를 안 낸다 → 전제 글만 낱말 갈래의 무관한 글로 바꾼다(시험의 뜻 불변).
         let fired0 = feed_lines_collect_alerts(&daemon, &s, &["rate limiter tuning notes merged"]);
         assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 rate limiter 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
         daemon.health_debounce.lock().unwrap().clear();

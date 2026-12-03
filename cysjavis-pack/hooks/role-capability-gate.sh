@@ -2146,81 +2146,7 @@ def _eval_script(tokens, i):
     return " ".join(parts), j
 
 
-# 본문 밖 글에 이것이 있으면 here-doc 본문이 스크립트로 쓰일 수 있다(869 R-2 나눠 판정의 예외 · 낱말 경계 · `.sh` 꼬리 제외).
-_HEREDOC_BODY_MAY_RUN = re.compile(
-    r"(?:^|[^A-Za-z0-9_.-])(?:%s|eval|source|exec|xargs|busybox|env|command|builtin|nohup|timeout|sudo|su|osascript)"
-    r"(?:[^A-Za-z0-9_-]|$)|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)"
-    # 869 r3: 변수로 부른 셸(`$0`·`$SHELL`·`$BASH`·`${…}`)이 같은 줄에서 here-doc 으로 만든 파일을 실행하는 꼴
-    r"|\$\{?(?:0|SHELL|BASH|ZSH_NAME)(?![A-Za-z0-9_])" % "|".join(sorted(SHELL_EXECUTORS)))
-
-
-# ★검증 r2 고침(codex 코드 2R 막음 1 · master#8c4aac9d): here-doc 본문을 **자료**로 보는 것은 받는 명령이 「본문을
-#   실행하지 않는다고 알려진 소비자」 일 때만(허용 목록 · 종전 = 실행할 수 있는 소비자 열거라 `ssh`·`expect`·인터프리터 등
-#   목록 밖 소비자로 새 우회). 관문 역할 60일 here-doc 소비자 실측(2,516): python3 990 · cat 744 · inbox-append.sh 210 ·
-#   master-send.sh 112 … — 인터프리터(python3 등)는 표준 입력을 프로그램으로 읽으므로 자료가 아니다(종전처럼 코드로 판정).
-# ★검증 r3 고침(869 r3 R-α · master#d6d3f0c6): 이름·경로 꼬리만 보면 `./.claude/channels/inbox-append.sh`·`./bin/cat`·
-#   `PATH=./bin:$PATH cat` 같은 남의 실행 파일이 본문을 실행한다(abdba 거부 → eec2 허용 · 실제 실행). 그래서
-#   cat·tee = 맨 이름(PATH 바꿈 없는 명령) 또는 정확 경로 · 보고 통로 = `~`·`$HOME` 을 이 좌석 HOME 으로 펼친 **절대 경로 정확 일치**.
-#   60일 실측: 보고 통로 694 전부 `~/.claude/channels/…` 꼴 · cat/tee 752 전부 맨 이름.
-HEREDOC_DATA_CONSUMERS = frozenset({"cat", "tee", "/bin/cat", "/usr/bin/cat", "/usr/bin/tee"})
-HEREDOC_DATA_TOOLS = (".claude/channels/inbox-append.sh", ".claude/channels/master-send.sh",
-                      ".claude/channels/sot-write.py")
-
-
-def _heredoc_data_tool(head):
-    """보고 통로 3개 중 하나의 **펼친 절대 경로와 정확히 같은가**(`~/`·`$HOME/`·`${HOME}/` 만 펼침 · 상대 경로 불인정)."""
-    home = os.environ.get("HOME", "")
-    if not home.startswith("/"):
-        return False
-    for pre in ("~/", "$HOME/", "${HOME}/"):
-        if head.startswith(pre):
-            head = home.rstrip("/") + "/" + head[len(pre):]
-            break
-    return any(head == home.rstrip("/") + "/" + t for t in HEREDOC_DATA_TOOLS)
-
-
-def _heredoc_consumers_all_data(blank):
-    """본문을 지운 글에서 here-doc 을 받는 명령이 **전부** 자료 소비자이고 그 출력이 파이프로 이어지지 않는가.
-    판정 불능(토큰화 실패 · 소비자 없음) = False(나누지 않음 = 종전처럼 본문도 코드로 판정)."""
-    if re.search(r"(?:^|[^A-Za-z0-9_])PATH=", blank):
-        return False                          # 실행 파일 찾는 길을 바꾸는 명령이 있으면 맨 이름을 믿지 않는다(R-α)
-    prepared, perr = cso_prepare(blank)
-    if perr:
-        return False
-    toks = _tokenize(prepared)
-    if not toks:
-        return False
-    seen = False
-    head = None
-    i, n = 0, len(toks)
-    while i < n:
-        t = _txt(toks[i])
-        if is_separator(toks[i]):
-            head = None
-            i += 1
-            continue
-        if head is None:
-            if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", t):
-                i += 1
-                continue
-            head = t
-        if t in ("<<", "<<-"):
-            seen = True
-            if head is None or head in ("<<", "<<-"):
-                return False                  # 받는 명령을 못 정함 = 판정 불능 → 나누지 않음
-            ok = head in HEREDOC_DATA_CONSUMERS or _heredoc_data_tool(head)
-            if not ok:
-                return False
-            j = i + 1                         # 이 세그먼트의 출력이 파이프로 가면(`cat <<E | sh`) 자료가 아니다
-            while j < n and not is_separator(toks[j]):
-                j += 1
-            if j < n and _txt(toks[j]) in ("|", "|&"):
-                return False
-        i += 1
-    return seen
-
-
-def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
+def bash_write_reason(command, _depth=0):
     """(write: bool, why|None) — `bash_has_write` 의 **사유를 잃지 않는** 판(R2 minor).
 
     ★왜 사유가 필요한가(claude 리뷰어): reviewer 경로의 deny 문면은 "producer 산출물 수정 금지"
@@ -2280,25 +2206,8 @@ def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
         # 따옴표 불일치·영폭 문자 등 — fail-closed(변형으로 간주)
         return True, ("토큰화 실패(따옴표 짝·비가시 문자) — 판정기가 보는 명령과 셸이 실행하는 "
                       "명령이 갈릴 수 있으면 거부다")
-    # ★검증 r1 고침(869 R-2): 이 가지가 더한 토큰 규칙(예약어 뒤 명령 자리 · zsh 전용 낱말 · 셸 표준 입력)이 here-doc
-    #   **본문**(셸이 실행하지 않는 데이터 — 보고 통로 `inbox-append.sh … <<'EOF'`)의 `(sh)`·`noglob`·`then …` 에 걸려
-    #   기준판이 통과시키던 보고를 막았다. 두 번 판정한다: ⓐ원문 = 종전 규칙만(본문 줄을 명령으로 읽는 종전의 보수 판정
-    #   그대로) ⓑ본문을 지운 글 = 새 규칙 포함 전부. 셸에 넘기는 본문은 ⓑ의 표준 입력 판정이 원문의 본문을 재판정한다.
-    #   지우개가 본문을 못 찾으면(종결 줄 없음) 두 글이 같아 한 번(새 규칙 포함)만 판정 = 직전 판 그대로.
-    #   ★(검증 r2 · 막음 1) 나누는 것은 here-doc 을 받는 명령이 전부 자료 소비자일 때만(_heredoc_consumers_all_data) —
-    #   아래 실행 길 열거(_HEREDOC_BODY_MAY_RUN)는 그 위에 겹친 보조 방어로만 남는다(`$(`·백틱은 뺌 — 869 r2: 보고 앞의
-    #   `echo "$(…)"` 때문에 60일 실제 보고가 계속 거부됐다 · `$(cat)` 류 소비는 받는 명령이 허용 목록 밖이라 이미 안 나뉜다).
-    #   ★단 본문이 **다른 길로 스크립트가 될 수 있으면**(본문 밖 글에 셸 실행기·eval·source·`.`·exec·xargs·치환·백틱 —
-    #   `bash -c "$(cat)" <<'EOF'` · `eval "$(cat)"` · `. /dev/stdin` 실측: 나눠 판정하면 본문의 `if …; then touch` 가 통과)
-    #   나누지 않는다 = 본문 줄에도 새 규칙(직전 판 그대로 · 보수).
-    if _new_rules:
-        _blank = heredoc_blank(command)[0]
-        if (_blank != command and not _HEREDOC_BODY_MAY_RUN.search(_blank)
-                and _heredoc_consumers_all_data(_blank)):
-            _w1, _why1 = bash_write_reason(command, _depth, _new_rules=False)
-            if _w1:
-                return True, _why1
-            return bash_write_reason(_blank, _depth, _new_rules=True, _doc_src=command)
+    # (검증 r4 · master#a6bc01d9: here-doc 본문을 「자료」로 따로 판정하던 기능(869 R-2 고침 계열)은 뺐다 — 허용 문법을
+    #   넓게 잡고 구멍을 메우는 길이 수렴하지 않았다(codex 2R·3R·4R · 869 r2·r3). 본문도 늘 판독 = abdba 시점 계약.)
 
     cmd_pos = True
     last_sep = ""
@@ -2323,16 +2232,16 @@ def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
             continue
         if cmd_pos:
             _rw = _txt(tok)
-            if _new_rules and _rw in RESERVED_KEEP_CMD_POS:          # ★합침: 예약어 뒤는 다시 명령 자리
+            if _rw in RESERVED_KEEP_CMD_POS:          # ★합침: 예약어 뒤는 다시 명령 자리
                 i += 1
                 if _rw == "time":
                     while i < n and _txt(tokens[i]) in ("-p", "--"):
                         i += 1
                 continue
-            if _new_rules and _rw == "function":      # `function 이름 {` — 이름을 건너뛰고 명령 자리 유지
+            if _rw == "function":                     # `function 이름 {` — 이름을 건너뛰고 명령 자리 유지
                 i += 2
                 continue
-            if _new_rules and _txt(tok) in ZSH_ONLY_PREFIXES:
+            if _txt(tok) in ZSH_ONLY_PREFIXES:
                 # ★F2(v0152-gate): zsh 전용 낱말은 뒤 낱말·문자열을 실행하거나 셸이 읽는 법을 바꾼다(bash 엔 없음).
                 return True, ("zsh 전용 낱말 `%s` 는 뒤 낱말을 실행하거나 셸이 읽는 법을 바꾼다 — 판정기가 "
                               "따라갈 수 없어 거부한다" % _txt(tok))
@@ -2416,8 +2325,7 @@ def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
                     i = nxt
                     cmd_pos = False
                     continue
-                _stdin_why = (_shell_stdin_verdict(tokens, i, nxt, last_sep, _depth, _doc_src or command)
-                              if _new_rules else None)   # ★합침: 표준 입력 스크립트(869 R-2: 본문을 지운 글에서만)
+                _stdin_why = _shell_stdin_verdict(tokens, i, nxt, last_sep, _depth, command)   # ★합침: 표준 입력 스크립트
                 if _stdin_why:
                     return True, _stdin_why
                 cmd_pos = False

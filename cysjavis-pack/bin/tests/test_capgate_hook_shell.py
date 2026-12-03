@@ -1789,13 +1789,15 @@ class HeredocBodyDataR1(ShellDivergenceF2):
         ("cat | sh 본문 if/then", "cat <<'EOF' | sh\nif true; then touch {T}; fi\nEOF"),
         ("sh 표준 입력 본문 if/then", "sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
     ]
-    KEEP = [(b, _REPORT_TPL % b) for b in ("x (sh) y", "(bash)", "a(zsh)b", "noglob 언급", "결과 (sh) noglob",
-                                      "then touch 는 안 함", "if 조건 then 결과 do 반복 ! 부정")]
+    # 검증 r4(master#a6bc01d9): 본문 「자료」 판정을 뺐다 → 아래 보고 본문 꼴은 이제 **거부**(869 R-2 마찰이 남음 · 처리표).
+    NOW_DENIED = [(b, _REPORT_TPL % b) for b in ("x (sh) y", "(bash)", "a(zsh)b", "noglob 언급", "결과 (sh) noglob",
+                                      "then touch 는 안 함")]   # (「if 조건 then 결과…」 는 쓰기 낱말이 없어 abdba 때도 통과 = 뺌)
+    KEEP = []
     test_cso_divergent_forms_denied = None
 
-    def test_keep_exit_zero(self):
-        """통과는 판정기가 **끝까지 돈 통과**(rc 0)여야 한다 — 판정기 예외(rc 1)는 하네스에서 통과처럼 보인다."""
-        bad = [(n, r.rc, r.err[-120:]) for n, c in self.KEEP for r in [self._run(c)] if r.rc != 0 or r.denied]
+    def test_now_denied_rc0(self):
+        """자료 판정을 뺀 뒤: 보고 본문의 예약어·`(sh)`·`noglob` 꼴도 본문을 코드로 판독해 거부(rc 0 · 판정기 예외 아님)."""
+        bad = [(n, r.rc) for n, c in self.NOW_DENIED for r in [self._run(c)] if not r.denied or r.rc != 0]
         self.assertEqual(bad, [])
 
 
@@ -1851,7 +1853,8 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         ("869 r3 cat > 파일 뒤 같은 줄 $0 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; $0 /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
         ("같은 줄 \"$SHELL\" 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; \"$SHELL\" /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
     ]
-    KEEP = [
+    # 검증 r4(master#a6bc01d9): 본문 「자료」 판정을 뺐다 → 아래 보고 본문 꼴은 이제 **거부**(869 R-2 마찰이 남음 · 처리표).
+    NOW_DENIED = [
         ("보고 통로 inbox-append", _REPORT_TPL % "x (sh) noglob then touch"),
         ("master-send", "cd ~/axdev && ~/.claude/channels/master-send.sh surface:1 - <<'EOF'\n(bash) noglob\nEOF"),
         ("cat > 파일", "cat <<'EOF' > /tmp/n.md\nnoglob (sh)\nEOF"),
@@ -1861,23 +1864,15 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         ("R-α \\cat 은 맨 cat", "\\cat <<'EOF'\nnoglob (sh)\nEOF"),
         ("R-α $HOME 보고 통로", "$HOME/.claude/channels/master-send.sh s - <<'EOF'\n(bash) noglob\nEOF"),
     ]
+    KEEP = []
     test_cso_divergent_forms_denied = None
+
+    def test_now_denied_rc0(self):
+        """자료 판정을 뺀 뒤: 보고 본문의 예약어·`(sh)`·`noglob` 꼴도 본문을 코드로 판독해 거부(rc 0 · 판정기 예외 아님)."""
+        bad = [(n, r.rc) for n, c in self.NOW_DENIED for r in [self._run(c)] if not r.denied or r.rc != 0]
+        self.assertEqual(bad, [])
     test_property_gate_pass_implies_no_shell_effect = None
 
-    def test_consumer_unit(self):
-        f = _gate_ns()["_heredoc_consumers_all_data"]
-        self.assertTrue(f("cat <<'EOF' > /tmp/a\n\n"))
-        self.assertTrue(f("~/.claude/channels/inbox-append.sh 'w' <<'EOF'\n\n"))
-        self.assertFalse(f("cat <<'EOF' | sh\n\n"))
-        self.assertFalse(f("ssh h <<'EOF'\n\n"))
-        self.assertFalse(f("cat <<'A' >/dev/null; python3 - <<'B'\n\n"))
-        self.assertFalse(f("echo hi"))                       # here-doc 없음 = 나눌 것 없음
-        t = _gate_ns()["_heredoc_data_tool"]
-        home = os.environ.get("HOME", "/h")
-        self.assertTrue(t("~/.claude/channels/inbox-append.sh"))
-        self.assertTrue(t(home.rstrip("/") + "/.claude/channels/sot-write.py"))
-        for bad in ("./.claude/channels/inbox-append.sh", "/tmp/x/.claude/channels/inbox-append.sh", ".claude/channels/master-send.sh"):
-            self.assertFalse(t(bad), bad)
 
 
 class SubstNestBoundaryR2(unittest.TestCase):

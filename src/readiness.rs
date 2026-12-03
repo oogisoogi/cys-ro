@@ -2025,34 +2025,7 @@ fn marker_row_is_composer_row(lines: &[&str], li: usize, marker: &str, box_width
     }
     // ⓑ 화면 머리에 닿음: 아래 테두리(괘선)를 본 상자인데 윗선을 화면 안에서 못 찾았다 = 잘린 상자(긴 초안) → 상자 행 아님.
     //   아래 테두리가 없는 레이아웃(2.1.241·gemini/agy — 꼬리 첫 줄이 상태줄 · 윗선 자체가 없다)은 종전대로 참이다(그 좌석의 유휴 판정 보존).
-    // ★r4(866 r3 REVISE-L): 화면 머리까지 마커를 하나도 못 만났고 고른 행 **바로 위**가 이름표 윗선 모양인데 원작자 판정이 폭을 못 세서(이모지)
-    //   또는 이름표 안 괘선 글자 때문에 거절한 것이면 그 줄을 윗선으로 본다(c4·c5 빈 입력 = 기준·r1 의 「빔」 으로 복귀). 걸음 중 마커를 만난 꼴
-    //   (원작자 F1b H2 · 에코가 있는 c4·c5)은 위 `return false` 로 이미 끝났다 = 그대로 보류.
-    box_width.is_none() || (li > 0 && box_width.is_some_and(|w| is_unmeasured_labelled_top_border(lines[li - 1], marker, w)))
-}
-
-/// ★1.1.22 v0152-core r4(866 r3 REVISE-L) — [`is_labelled_top_border`] 가 거절하는 두 이름표(폭을 못 세는 글자 · 이름표 안 괘선 글자)를 가진
-/// 윗선 모양: col 0 에서 괘선 [`PROMPT_TRAILER_RULE_MIN_RUN`] 자 이상 · 공백 · 이름표 · 공백 · 괘선 글자로 끝남 · 이름표에 `❯`·어댑터 마커 없음 ·
-/// 표시 폭이 `width`(아래 테두리) 와 **어긋날 수 없음**(아는 글자는 1·2칸, 모르는 글자는 1~2칸으로 잡은 범위 안). 원작자 판정이 받는 줄은 여기서도
-/// 받는다(그 판정을 대신하지 않고 [`marker_row_is_composer_row`] 의 화면 머리 갈래에서만 쓴다).
-fn is_unmeasured_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
-    let line = line.trim_end();
-    let is_box = |c: char| ('\u{2500}'..='\u{259F}').contains(&c);
-    let lead_end = line.find(|c: char| !is_box(c)).unwrap_or(line.len());
-    if line[..lead_end].chars().nth(PROMPT_TRAILER_RULE_MIN_RUN - 1).is_none() || !line.ends_with(is_box) {
-        return false; // col 0 괘선 런 · 끝 괘선
-    }
-    let Some(label) = line[lead_end..].strip_prefix(' ').map(|m| m.trim_end_matches(is_box)).and_then(|m| m.strip_suffix(' ')) else {
-        return false;
-    };
-    if label.trim().is_empty() || label.contains('❯') || (!marker.is_empty() && label.contains(marker)) {
-        return false;
-    }
-    let (lo, hi) = line.chars().fold((0usize, 0usize), |(lo, hi), c| match cell_width(c.encode_utf8(&mut [0u8; 4])) {
-        Some(n) => (lo + n, hi + n),
-        None => (lo + 1, hi + 2),
-    });
-    lo <= width && width <= hi
+    box_width.is_none()
 }
 
 /// ★(0.14.31 · 성찰 R2 · blocking) **변이 B 차단** — 마커 줄 아래가 '입력 상자를 **닫은** 뒤의
@@ -6208,9 +6181,10 @@ mod tests {
                 let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
                 lines[li - 1].to_string()
             };
-            // ★r4(866 r3 REVISE-L): r2 의 ⓑ 가 이 빈 입력을 보류로 바꿨던 것을 되돌린다 — 마커를 못 만나고 머리에 닿았는데 바로 위가 이름표 윗선
-            //   모양(폭 범위 일치)이면 윗선(`is_unmeasured_labelled_top_border`) = 기준·r1 과 같은 「빔」.
-            assert!(composer_edit_region_empty(scr, "❯", None), "{name}: an idle composer under an emoji/box-char label, no echo - EMPTY again (r4)");
+            // ★r2(codex 1R 항목 1): 아래 테두리가 있는 상자인데 윗선(이모지·괘선 이름표)을 못 알아보면 에코가 없어도 보류(초안 쪽 · 종전엔 빔).
+            assert!(!composer_edit_region_empty(scr, "❯", None), "{name}: unrecognised top border, no echo - held since r2");
+            // ★r5(codex 4R · master#c04a50e1): r4 가 이 둘을 「빔」 으로 되돌렸으나 같은 글자의 사람 초안(이음 행을 col 0 에 그리는 판본 · 첫 행이 밀림)도
+            //   「빔」 이 됐다 — 화면 글자만으로는 못 가른다 → 보류(한계)로 복귀. 다시 여는 조건 = 렌더러와 같은 칸 폭 계산 + 판본 신호.
             let with_echo = mac_c1_with_top(&top);
             assert!(!composer_edit_region_empty(&with_echo, "❯", None), "{name} + echo: the known limit holds (fails toward Draft)");
         }
@@ -6573,29 +6547,22 @@ mod tests {
         assert!(wrong.is_empty(), "866 r3 Z specimens: {wrong:#?}");
     }
 
-    /// ★r4(866 r3 REVISE-L) [`is_unmeasured_labelled_top_border`] 꼴 핀 — 실화면 c4(이모지)·c5(이름표 안 괘선) 윗선 = 받음 · 원작자 판정이 받는 c1 도 받음 ·
-    /// 폭이 범위 밖 · col 0 아님 · 이름표에 `❯` · 앞 괘선 런 짧음 · 끝 괘선 없음 = 안 받음. 그리고 마커를 만난 걸음은 이 갈래에 오지 않는다(원작자 F1b
-    /// `a_border_lookalike_in_a_draft_keeps_the_draft` 그대로 · 에코 있는 c4·c5 = 보류 · 이 시험의 마지막 단언). 뮤턴트 M-unmeasured(갈래 끔)가 c4·c5 를 붉힌다.
+    /// ★r5(codex 4R BLOCK · master#c04a50e1) 되돌림 핀 — 이음 행을 col 0 에 그리는 판본에서 긴 초안 첫 행이 화면 밖으로 밀리고, 빈 `❯` 바로 위의
+    /// **사람 초안 글**이 이모지·괘선 이름표 윗선과 같은 꼴이면(아래 테두리 폭과 표시 폭이 맞음) 화면 글자로는 진짜 윗선과 못 가른다 → 보류(초안).
+    /// r4(881f54c21)의 머리 도달 완화 갈래는 이 화면을 「빔」(사람 글 위에 배달)으로 읽었다 — 그 갈래를 다시 넣으면 붉다(뮤턴트 M-relax).
+    /// 같은 꼴의 c4·c5 빈 입력 보류는 이번 판 한계(`v0152_mac2135_emoji_or_box_char_label_keeps_the_base_reading`).
     #[test]
-    fn v0152r4_unmeasured_label_top_border_shape() {
-        for (name, scr, want) in [("c4 emoji", MAC_C4, true), ("c5 box char in label", MAC_C5, true), ("c1 ASCII", MAC_C1, true)] {
-            let lines: Vec<&str> = scr.lines().collect();
-            let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
-            let w = lines[li + 1].trim_end().chars().fold(0usize, |n, _| n + 1);
-            let top = lines[li - 1];
-            assert_eq!(is_unmeasured_labelled_top_border(top, "❯", w), want, "{name}: {top:?}");
-            assert!(!is_unmeasured_labelled_top_border(top, "❯", w + 3), "{name}: width out of range");
-            assert!(!is_unmeasured_labelled_top_border(&format!("  {top}"), "❯", w + 2), "{name}: not at column 0");
-        }
-        let run = "\u{2500}".repeat(20);
-        assert!(!is_unmeasured_labelled_top_border(&format!("{run} a ❯ b \u{2500}"), "❯", 28), "the glyph inside the label");
-        assert!(!is_unmeasured_labelled_top_border(&format!("\u{2500}\u{2500} 🚀 {run}"), "❯", 26), "leading run shorter than a rule");
-        assert!(!is_unmeasured_labelled_top_border(&format!("{run} 🚀 x"), "❯", 25), "no closing box character");
-        assert!(!is_unmeasured_labelled_top_border(&"\u{2500}".repeat(30), "❯", 30), "a plain rule has no label");
-        for (name, scr) in [("c4", MAC_C4), ("c5", MAC_C5)] {
-            let lines: Vec<&str> = scr.lines().collect();
-            let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
-            assert!(!composer_edit_region_empty(&mac_c1_with_top(lines[li - 1]), "❯", None), "{name} + echo: still held (the walk met a marker)");
+    fn v0152r5_label_lookalike_draft_row_over_an_empty_glyph_is_held() {
+        let status = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        for (name, label, extra) in [("emoji label look-alike", " deploy 🚀 check ", 1usize), ("box char label look-alike", " a ─ b ", 0)] {
+            let row = format!("{}{label}\u{2500}", "\u{2500}".repeat(20));
+            let width = row.chars().fold(0usize, |n, _| n + 1) + extra; // 이모지 = 2칸으로 그려졌다고 친 아래 테두리 폭
+            let bottom = "\u{2500}".repeat(width);
+            for above in ["an earlier draft row drawn at column 0", "  an earlier draft row drawn two columns in"] {
+                let s = format!("{above}\n{row}\n❯\u{a0}\n{bottom}\n{status}");
+                assert!(!composer_edit_region_empty(&s, "❯", None), "{name} / {above:?}: a human draft read EMPTY");
+                assert!(!composer_layout_static_ok(&s, "❯", None, Some(true)), "{name}: layout evidence");
+            }
         }
     }
 }

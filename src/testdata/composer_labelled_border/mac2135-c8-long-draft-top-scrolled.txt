@@ -1,7 +1,7 @@
 
  ▐▛███▛█   Claude Code v2.1.335
 ▝▜██████▀  Opus 5.5 with high effort · Claude Ultra
- ▝▝   ▝▝   ~/axdev/workers/cysr-1122-v0152-core
+ ▝▝   ▝▝   ~/work/projects/sample-checkout-0001
 
 
 

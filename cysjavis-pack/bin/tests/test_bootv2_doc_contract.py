@@ -372,6 +372,24 @@ def split_rule_missing(master_text, worker_text):
             + ["WORKER: " + t for t in SPLIT_TOKENS_WORKER if t not in worker_text])
 
 
+# ─────────── ⑩ 카드 10(원작자 CORE 3.8 (1)(2)(3)(6)) — 출력 규율 ───────────
+OUT_TOKENS = ("`2>/dev/null`", "종료코드부터", "파일을 열어 읽고", "코드로 거르고")
+
+
+def master_12(text):
+    m = re.search(r"^## 12\..*?(?=^## 13\. )", text, flags=re.S | re.M)
+    return m.group(0) if m else ""
+
+
+def output_rule_missing(master_text, worker_text, cores):
+    """MASTER §12 · WORKER §4 · 두 CORE 요지의 출력 규율 부재 목록(빈 목록 = 통과)."""
+    w4 = re.search(r"^## 4\. .*?(?=^## 4-A\.)", worker_text, flags=re.S | re.M)
+    w4 = w4.group(0) if w4 else ""
+    return (["MASTER §12: " + t for t in OUT_TOKENS if t not in master_12(master_text)]
+            + ["WORKER §4: " + t for t in OUT_TOKENS if t not in w4]
+            + [n + ": 출력은 버리지 않는다" for n, t in cores if "출력은 버리지 않는다" not in t])
+
+
 def start_gate_missing(text, header):
     """U13 착수 게이트 정본 절 — 부재 목록(빈 목록 = 통과).
     header = 그 문서의 절 헤더 리터럴. 헤더가 없으면(MU10 재현) 이하 토큰 검사는 생략하고
@@ -519,6 +537,12 @@ try:
     check("9a MASTER §1-A·WORKER 에 이어진 일·합칠 좌석·내용 판정·빠진 것 보고 실재", not _sp_miss,
           "부재: %s" % _sp_miss)
 
+    # ─────────── ⑩ 카드 10 — 출력 규율 ───────────
+    _cores = [(n, read(os.path.join(DIRECTIVES, n))) for n in ("MASTER_CORE.md", "CEO_CORE.md")]
+    _out_miss = output_rule_missing(master, worker, _cores)
+    check("10a 출력 규율(버리지 않기·종료코드 먼저·파일 읽고 판정·코드로 거르기)이 MASTER §12·WORKER §4·두 CORE 에 실재",
+          not _out_miss, "부재: %s" % _out_miss)
+
     # ─────────── ⑥ ★음성 대조(계측 타당성) ───────────
     # 각 축을 무력화한 변조 사본이 **같은 판정 함수**에서 실패해야 한다.
     m_rev = re.sub(r"## 1-1\..*?(?=## 2\. 엄격 제약)", "", reviewer, flags=re.S)
@@ -621,6 +645,11 @@ try:
     _m_sp = master.replace(_sec1a, re.sub(r"합칠 좌석을 이름으로", "합칠 좌석을", _sec1a), 1) if _sec1a else master
     check("6u 변조⑭ §1-A 에서 「합칠 좌석을 이름으로」 를 지우면 9a 가 잡는다",
           _m_sp != master and bool(split_rule_missing(_m_sp, worker)), "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑮ — ⑩ 축: MASTER §12 에서 출력 규율 한 조각을 빼면 잡는다.
+    _m_out = master.replace("종료코드부터", "종료코드를", 1)
+    check("6v 변조⑮ MASTER 출력 규율에서 종료코드 먼저를 빼면 10a 가 잡는다",
+          _m_out != master and bool(output_rule_missing(_m_out, worker, _cores)), "변조본이 통과했다(계측 무효)")
 
     m_cso_leak = cso + "\n## 99. 착수 게이트 (변조 유입)\n" if cso else ""
     if m_cso_leak:

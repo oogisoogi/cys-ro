@@ -328,6 +328,70 @@ START_GATE_EXCEPTION_TOKENS = [
 RESTORE_PRIORITY_RE = re.compile(r"\[RESTORE\][^\n]{0,100}우선")
 
 
+# ─────────── ⑧ 카드 8(원작자 0.15.2 노트 5절) — 0 아닌 종료코드가 답인 명령은 숫자로 찍는다 ───────────
+RC_FORM = '; echo "rc=$?"'
+RC_RULE = '`명령; echo "rc=$?"`'
+# 원작자가 꼴을 붙인 MASTER 6줄의 명령(우리 줄 번호 192·198·401·622·643·711 · 8bb196923 대조).
+RC_MASTER_CMDS = (
+    'javis_orchestra.py" check',
+    'javis_orchestra.py" next-action',
+    'javis_resource_gate.py" check',
+    'cys cycle-agent --role <역할> --fire <경보의 fire=> --detach',
+    'cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>',
+    'javis_orchestra.py" gate-status --task "<T>"',
+)
+
+
+def rc_form_missing(text, cmds):
+    """꼴이 안 붙은 명령 목록(빈 목록 = 통과) — 새 꼴 부재 또는 옛 꼴(명령 바로 뒤 백틱) 잔존."""
+    return [c for c in cmds if (c + RC_FORM + "`") not in text or (c + "`") in text]
+
+
+def cso_rc_unsafe(cso_text, gate_text):
+    """CSO 지침이 rc 꼴을 시키는데 CSO 능력 관문이 그 꼴을 모르면 참 — 관문이 `rc=$?` 를 값 모를 변수로
+    보고 거부해 CSO 의 순환 명령이 막힌다(2026-12-03 실측 128쌍 중 cso 8쌍 deny). 원작자는 관문에
+    print_rc_core 를 짝으로 넣었다(v0.15.2 role-capability-gate.sh:3043)."""
+    return (RC_FORM + "`") in cso_text and "def print_rc_core" not in gate_text
+
+
+# ─────────── ⑨ 카드 9(원작자 절대규칙 8절) — 이어진 일은 한 좌석 · 합칠 좌석 지명 · 완료는 내용으로 · 빠진 것 보고 ───────────
+SPLIT_TOKENS_MASTER = ("한 좌석이 끝까지 맡는다", "합칠 좌석을 이름으로", "형식(파일 있음·개수·해시)",
+                       "판정 기준을 결과에 맞춰 바꾸지 않는다", "빠진 것·못 한 것")
+# WORKER 의 빠진 것 보고는 기존 §5 「마무리 1~2줄」 을 넓혀 한 곳에만 둔다(독립 검토 R1 · 같은 규칙 두 벌 금지).
+SPLIT_TOKENS_WORKER = ("네가 끝까지 맡는다", "합치는 책임", "형식이 아니라", "판정 기준을 결과에 맞춰 바꾸지 않는다",
+                       "건너뛴 것 · 못 한 것 · 확인 안 한 것")
+
+
+def master_1a(text):
+    m = re.search(r"^## 1-A\..*?(?=^## 2\. )", text, flags=re.S | re.M)
+    return m.group(0) if m else ""
+
+
+def split_rule_missing(master_text, worker_text):
+    """MASTER §1-A(위임 절 · task-prompt 사건 때 원문 주입) 와 WORKER 지침의 카드 9 토큰 부재 목록."""
+    sec = master_1a(master_text)
+    return (["MASTER §1-A: " + t for t in SPLIT_TOKENS_MASTER if t not in sec]
+            + ["WORKER: " + t for t in SPLIT_TOKENS_WORKER if t not in worker_text])
+
+
+# ─────────── ⑩ 카드 10(원작자 CORE 3.8 (1)(2)(3)(6)) — 출력 규율 ───────────
+OUT_TOKENS = ("`2>/dev/null`", "종료코드부터", "파일을 열어 읽고", "코드로 거르고")
+
+
+def master_12(text):
+    m = re.search(r"^## 12\..*?(?=^## 13\. )", text, flags=re.S | re.M)
+    return m.group(0) if m else ""
+
+
+def output_rule_missing(master_text, worker_text, cores):
+    """MASTER §12 · WORKER §4 · 두 CORE 요지의 출력 규율 부재 목록(빈 목록 = 통과)."""
+    w4 = re.search(r"^## 4\. .*?(?=^## 4-A\.)", worker_text, flags=re.S | re.M)
+    w4 = w4.group(0) if w4 else ""
+    return (["MASTER §12: " + t for t in OUT_TOKENS if t not in master_12(master_text)]
+            + ["WORKER §4: " + t for t in OUT_TOKENS if t not in w4]
+            + [n + ": 출력은 버리지 않는다" for n, t in cores if "출력은 버리지 않는다" not in t])
+
+
 def start_gate_missing(text, header):
     """U13 착수 게이트 정본 절 — 부재 목록(빈 목록 = 통과).
     header = 그 문서의 절 헤더 리터럴. 헤더가 없으면(MU10 재현) 이하 토큰 검사는 생략하고
@@ -457,6 +521,30 @@ try:
           and "상태는 ① 이 이름 대는 자기 TODO 에 쓴다." in worker
           and "round/SESSION_STATE.md` 에 쓴다" not in worker, "드레인 절 저장 자리")
 
+    # ─────────── ⑧ 카드 8 — 종료코드를 숫자로 찍는 꼴(TICKET=cysr-1122-v0152-pack-1203) ───────────
+    gate_src = read(os.path.join(HOOKS, "role-capability-gate.sh"))
+    _rc_miss = rc_form_missing(master, RC_MASTER_CMDS)
+    check("8a MASTER 6줄 명령 끝에 `; echo \"rc=$?\"` (옛 꼴 잔존 0)", not _rc_miss, "부재: %s" % _rc_miss)
+    _rc_rule_miss = [n for n, t in (("MASTER", master), ("WORKER", worker),
+                                    ("MASTER_CORE", read(os.path.join(DIRECTIVES, "MASTER_CORE.md"))),
+                                    ("CEO_CORE", read(os.path.join(DIRECTIVES, "CEO_CORE.md"))))
+                     if RC_RULE not in t]
+    check("8b 일반 규칙(`명령; echo \"rc=$?\"`)이 MASTER·WORKER 지침과 두 CORE 요지에 실재", not _rc_rule_miss,
+          "부재: %s" % _rc_rule_miss)
+    check("8c CSO 지침의 rc 꼴은 CSO 관문이 그 꼴을 받아들일 때만(print_rc_core 실재)",
+          not cso_rc_unsafe(cso, gate_src), "CSO 지침이 관문이 막는 꼴을 시킨다")
+
+    # ─────────── ⑨ 카드 9 — 나누는 기준·합칠 좌석·완료 판정·빠진 것 보고 ───────────
+    _sp_miss = split_rule_missing(master, worker)
+    check("9a MASTER §1-A·WORKER 에 이어진 일·합칠 좌석·내용 판정·빠진 것 보고 실재", not _sp_miss,
+          "부재: %s" % _sp_miss)
+
+    # ─────────── ⑩ 카드 10 — 출력 규율 ───────────
+    _cores = [(n, read(os.path.join(DIRECTIVES, n))) for n in ("MASTER_CORE.md", "CEO_CORE.md")]
+    _out_miss = output_rule_missing(master, worker, _cores)
+    check("10a 출력 규율(버리지 않기·종료코드 먼저·파일 읽고 판정·코드로 거르기)이 MASTER §12·WORKER §4·두 CORE 에 실재",
+          not _out_miss, "부재: %s" % _out_miss)
+
     # ─────────── ⑥ ★음성 대조(계측 타당성) ───────────
     # 각 축을 무력화한 변조 사본이 **같은 판정 함수**에서 실패해야 한다.
     m_rev = re.sub(r"## 1-1\..*?(?=## 2\. 엄격 제약)", "", reviewer, flags=re.S)
@@ -543,6 +631,35 @@ try:
         check("6r 변조⑪ 머리글을 남긴 **절반 잘림**본은 ⑤b 의 길이·해시 arm 에서 죽는다",
               bool(_tv) and all("머리글 부재" not in v for v in _tv),
               "판별 arm 이 하중을 지지 않는다: %s" % _tv)
+
+    # ★변조⑫⑬ — ⑧ 축의 계측 타당성(카드 8).
+    _m_rc = master.replace(RC_MASTER_CMDS[1] + RC_FORM + "`", RC_MASTER_CMDS[1] + "`", 1)
+    check("6s 변조⑫ MASTER next-action 줄을 옛 꼴로 되돌리면 8a 가 잡는다",
+          _m_rc != master and rc_form_missing(_m_rc, RC_MASTER_CMDS) == [RC_MASTER_CMDS[1]],
+          "변조본이 통과했다(계측 무효)")
+    _m_cso = cso.replace('javis_orchestra.py" check`', 'javis_orchestra.py" check' + RC_FORM + "`", 1)
+    check("6t 변조⑬ 관문 짝 없이 CSO 줄에 rc 꼴을 넣으면 8c 가 잡는다",
+          _m_cso != cso and cso_rc_unsafe(_m_cso, gate_src.replace("def print_rc_core", "def _x", 1)),
+          "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑭ — ⑨ 축: 규칙이 §1-A 밖(예: §12)으로 옮겨 가면 task-prompt 사건 주입에 안 실린다 → 잡아야 한다.
+    _sec1a = master_1a(master)
+    _m_sp = master.replace(_sec1a, re.sub(r"합칠 좌석을 이름으로", "합칠 좌석을", _sec1a), 1) if _sec1a else master
+    check("6u 변조⑭ §1-A 에서 「합칠 좌석을 이름으로」 를 지우면 9a 가 잡는다",
+          _m_sp != master and bool(split_rule_missing(_m_sp, worker)), "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑮ — ⑩ 축: MASTER §12 에서 출력 규율 한 조각을 빼면 잡는다.
+    _m_out = master.replace("종료코드부터", "종료코드를", 1)
+    check("6v 변조⑮ MASTER 출력 규율에서 종료코드 먼저를 빼면 10a 가 잡는다",
+          _m_out != master and bool(output_rule_missing(_m_out, worker, _cores)), "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑯ — ⑨ 축이 카드 9 의 이름이 된 핵심(이어진 일은 한 좌석이 끝까지)을 붙드는가(독립 검토 R2).
+    _m_w9 = worker.replace("네가 끝까지 맡는다", "네가 맡는다", 1)
+    check("6w 변조⑯ WORKER 에서 「네가 끝까지 맡는다」 를 지우면 9a 가 잡는다",
+          _m_w9 != worker and bool(split_rule_missing(master, _m_w9)), "변조본이 통과했다(계측 무효)")
+    _m_m9 = master.replace("한 좌석이 끝까지 맡는다", "한 좌석이 맡는다", 1)
+    check("6x 변조⑰ MASTER §1-A 에서 「한 좌석이 끝까지 맡는다」 를 지우면 9a 가 잡는다",
+          _m_m9 != master and bool(split_rule_missing(_m_m9, worker)), "변조본이 통과했다(계측 무효)")
 
     m_cso_leak = cso + "\n## 99. 착수 게이트 (변조 유입)\n" if cso else ""
     if m_cso_leak:

@@ -35256,6 +35256,7 @@ mod tests {
             ("Y1: indented draft rows up to the screen head", None),
             ("Y6: 2.1.335 cut input top border", Some(cut_top.as_str())),
             ("r4: the cut top border itself cut after the count", Some("\u{2500}\u{2500}\u{2500} \u{2191} 26 mo")),
+            ("r4 v2: 2.1.335 at 8 columns draws it indented (866 r3)", Some(" \u{2191} 26 mo")),
         ]
             .into_iter()
             .enumerate()

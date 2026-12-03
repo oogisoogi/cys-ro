@@ -1911,11 +1911,16 @@ fn marker_row_inside_draft(lines: &[&str], li: usize, marker: &str) -> bool {
         if crate::agent_markers::leading_marker_index(marker, l).is_some() || l.contains('❯') {
             return true;
         }
+        // ⓓ(1.1.22 v0152-core r3 · r4: Claude marker only · any column) a walked row that is Claude's cut input-box top
+        //   `─── ↑ N more ─…` (866 r3 실측 2.1.335: 14열 이하에선 앞 괘선이 줄거나 들여써진 ` ↑ 26 more`·` ↑ 26 mo`) says rows of
+        //   this box are hidden above, so the picked row is inside a draft.
+        if marker == "❯" && is_scrolled_input_top_border(l) {
+            return true;
+        }
         if !l.starts_with(char::is_whitespace) {
-            // ⓓ(1.1.22 v0152-core r3 · r4: Claude marker only) the first col-0 row is Claude's cut input-box top `─── ↑ N more ─…` - it says rows of
-            //   this box are hidden above, so the indented rows under it are a draft. A plain rule, a status row or
-            //   transcript text still ends the walk with false (the codex idle shape of `s1_queueblock_fix1_empty_composers_stay_empty`).
-            return marker == "❯" && is_scrolled_input_top_border(l);
+            // A plain rule, a status row or transcript text still ends the walk with false (the codex idle shape of
+            // `s1_queueblock_fix1_empty_composers_stay_empty`).
+            return false;
         }
     }
     // ⓒ(1.1.22 v0152-core r3 · verify 866 r2 Y1·Y4·Y5·Y7) only blank and indented rows up to the screen head: the draft's first
@@ -1925,30 +1930,30 @@ fn marker_row_inside_draft(lines: &[&str], li: usize, marker: &str) -> bool {
 
 /// ★1.1.22 v0152-core r3 ⓓ — Claude Code 2.1.335 이 긴 초안의 입력창 높이를 자르고 윗선 자리에 그리는 줄(`─── ↑ 30 more ─…─ <이름표> ─` ·
 /// 실화면 mac2135-c8 · 866 R1·Y6). 이 줄 자체가 「이 상자 위에 숨은 행이 있다」 는 표시라 그 아래 들여쓴 행은 초안이다. Claude 마커(`❯`)
-/// 좌석에서 올라온 걸음에서만 묻는다(호출부 · r4).
-/// ★r4(codex 3R 1·2번 · master#fe266a0b): 꼴 = ⑴ col 0 에서 괘선 글자 **3자 이상**(실측 머리 = 3자) ⑵ ` ↑ ` ⑶ 숫자 1자 이상 ⑷ 그 뒤:
-///   · ` more` 의 **접두**(빈 것 = 줄 끝 포함 · ` m` · ` mo` …) = 좁은 폭·줄바꿈으로 잘린 윗선 → 참(보류 쪽으로 접음 · 잘리면 「빔」 이 되던 구멍)
-///   · 완전한 ` more` 면 그 뒤는 줄 끝 또는 `공백 + 괘선 글자`(이름표는 그 괘선 뒤라 보지 않음) — `─── ↑ 1 more transcript` 같은 전사 글은 아님.
-/// 숫자가 서기 전에 잘린 꼴(`─── ↑`)은 받지 않는다(숫자까지가 이 줄의 확정 표지). 실패 방향: 받으면 보류(초안), 안 받으면 종전(빔 가능).
+/// 좌석의 걸음에서만 묻는다(호출부 · r4).
+/// ★r4(codex 3R · master#fe266a0b·#9c119a18 · 866 r3 실측 Z 17종 = 2.1.335 폭 8~80열): 꼴 = `[괘선]* ↑ <숫자> <" more" 의 접두> …` —
+///   · 앞: 공백(들여쓰기)·괘선 글자 몇 개든(0 포함 · 실측 15열 이상 `─── ↑` · 14열 `── ↑` · 12·10·8열 ` ↑`) 뒤에 `↑ ` 와 숫자 1자 이상.
+///   · 숫자 뒤가 ` more` 의 **접두**(빈 것·` m`·` mo`·` mor`·` more`) = 그 자리에서 끝났거나 잘림(실측 8열 ` ↑ 26 mo`) → 참(보류 쪽).
+///   · 완전한 ` more` 뒤에 더 있으면 공백으로 시작하고 맨 끝(뒤 공백 뗀)이 괘선 글자여야 한다(이름표 꼴 `more ─ v0152fixture ─` · 20열
+///     `more  v0… ─`) — `─ ↑ 1 more transcript`·`moreover` 는 아님.
+/// 숫자가 서기 전에 잘린 꼴(`─── ↑`)은 받지 않는다. 이름표만 남은 꼴(14열 이하 이름표 세션 ` v0152fi… ─`)은 ↑ 가 화면에 없어 못 가린다(남은 위험).
+/// 실패 방향: 받으면 보류(초안) · 들여쓴 이 꼴이 사람 초안 이음 행이어도 결과는 같은 초안이라 해 없음(유휴 composer 행은 실측 전부 col 0).
 fn is_scrolled_input_top_border(line: &str) -> bool {
-    let line = line.trim_end();
     let is_box = |c: char| ('\u{2500}'..='\u{259F}').contains(&c);
-    let lead_end = line.find(|c: char| !is_box(c)).unwrap_or(line.len()); // H-PRED-8: 계수 어휘 없이 경계로 잰다
-    if line[..lead_end].chars().nth(2).is_none() {
-        return false; // ⑴ col 0 괘선 3자 미만(들여쓴 줄 = 0자도 여기)
-    }
-    let Some(r) = line[lead_end..].strip_prefix(" ↑ ") else {
-        return false; // ⑵
+    let head = line.trim().trim_start_matches(is_box).trim_start_matches(' ');
+    let Some(r) = head.strip_prefix("↑ ") else {
+        return false;
     };
-    let digits = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+    let digits = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()); // H-PRED-8: 계수 어휘 없이 경계로 잰다
     if digits == 0 {
-        return false; // ⑶
+        return false; // 숫자 전에서 잘림·숫자 없음
     }
     let tail = &r[digits..];
     if " more".starts_with(tail) {
-        return true; // ⑷ 잘린 윗선(빈 것·` m`·` mo`·` mor`) 또는 줄 끝에서 끝난 완전 꼴(` more`)
+        return true; // 끝났거나 잘린 윗선
     }
-    tail.strip_prefix(" more ").is_some_and(|after| after.starts_with(is_box)) // ⑷ 완전 꼴 뒤 = 공백 + 괘선
+    tail.strip_prefix(" more")
+        .is_some_and(|after| after.starts_with(' ') && after.trim_end().ends_with(is_box)) // 완전 꼴 + 이름표·괘선 꼬리
 }
 
 /// ★(0.14.31 · 성찰 R2 · blocking) **변이 A 차단** — [`scan_composer`] 가 `rposition` 으로 고른
@@ -2020,7 +2025,34 @@ fn marker_row_is_composer_row(lines: &[&str], li: usize, marker: &str, box_width
     }
     // ⓑ 화면 머리에 닿음: 아래 테두리(괘선)를 본 상자인데 윗선을 화면 안에서 못 찾았다 = 잘린 상자(긴 초안) → 상자 행 아님.
     //   아래 테두리가 없는 레이아웃(2.1.241·gemini/agy — 꼬리 첫 줄이 상태줄 · 윗선 자체가 없다)은 종전대로 참이다(그 좌석의 유휴 판정 보존).
-    box_width.is_none()
+    // ★r4(866 r3 REVISE-L): 화면 머리까지 마커를 하나도 못 만났고 고른 행 **바로 위**가 이름표 윗선 모양인데 원작자 판정이 폭을 못 세서(이모지)
+    //   또는 이름표 안 괘선 글자 때문에 거절한 것이면 그 줄을 윗선으로 본다(c4·c5 빈 입력 = 기준·r1 의 「빔」 으로 복귀). 걸음 중 마커를 만난 꼴
+    //   (원작자 F1b H2 · 에코가 있는 c4·c5)은 위 `return false` 로 이미 끝났다 = 그대로 보류.
+    box_width.is_none() || (li > 0 && box_width.is_some_and(|w| is_unmeasured_labelled_top_border(lines[li - 1], marker, w)))
+}
+
+/// ★1.1.22 v0152-core r4(866 r3 REVISE-L) — [`is_labelled_top_border`] 가 거절하는 두 이름표(폭을 못 세는 글자 · 이름표 안 괘선 글자)를 가진
+/// 윗선 모양: col 0 에서 괘선 [`PROMPT_TRAILER_RULE_MIN_RUN`] 자 이상 · 공백 · 이름표 · 공백 · 괘선 글자로 끝남 · 이름표에 `❯`·어댑터 마커 없음 ·
+/// 표시 폭이 `width`(아래 테두리) 와 **어긋날 수 없음**(아는 글자는 1·2칸, 모르는 글자는 1~2칸으로 잡은 범위 안). 원작자 판정이 받는 줄은 여기서도
+/// 받는다(그 판정을 대신하지 않고 [`marker_row_is_composer_row`] 의 화면 머리 갈래에서만 쓴다).
+fn is_unmeasured_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
+    let line = line.trim_end();
+    let is_box = |c: char| ('\u{2500}'..='\u{259F}').contains(&c);
+    let lead_end = line.find(|c: char| !is_box(c)).unwrap_or(line.len());
+    if line[..lead_end].chars().nth(PROMPT_TRAILER_RULE_MIN_RUN - 1).is_none() || !line.ends_with(is_box) {
+        return false; // col 0 괘선 런 · 끝 괘선
+    }
+    let Some(label) = line[lead_end..].strip_prefix(' ').map(|m| m.trim_end_matches(is_box)).and_then(|m| m.strip_suffix(' ')) else {
+        return false;
+    };
+    if label.trim().is_empty() || label.contains('❯') || (!marker.is_empty() && label.contains(marker)) {
+        return false;
+    }
+    let (lo, hi) = line.chars().fold((0usize, 0usize), |(lo, hi), c| match cell_width(c.encode_utf8(&mut [0u8; 4])) {
+        Some(n) => (lo + n, hi + n),
+        None => (lo + 1, hi + 2),
+    });
+    lo <= width && width <= hi
 }
 
 /// ★(0.14.31 · 성찰 R2 · blocking) **변이 B 차단** — 마커 줄 아래가 '입력 상자를 **닫은** 뒤의
@@ -6176,8 +6208,9 @@ mod tests {
                 let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
                 lines[li - 1].to_string()
             };
-            // ★r2(codex 1R 항목 1): 아래 테두리가 있는 상자인데 윗선(이모지·괘선 이름표)을 못 알아보면 에코가 없어도 보류(초안 쪽 · 종전엔 빔).
-            assert!(!composer_edit_region_empty(scr, "❯", None), "{name}: unrecognised top border, no echo - held since r2");
+            // ★r4(866 r3 REVISE-L): r2 의 ⓑ 가 이 빈 입력을 보류로 바꿨던 것을 되돌린다 — 마커를 못 만나고 머리에 닿았는데 바로 위가 이름표 윗선
+            //   모양(폭 범위 일치)이면 윗선(`is_unmeasured_labelled_top_border`) = 기준·r1 과 같은 「빔」.
+            assert!(composer_edit_region_empty(scr, "❯", None), "{name}: an idle composer under an emoji/box-char label, no echo - EMPTY again (r4)");
             let with_echo = mac_c1_with_top(&top);
             assert!(!composer_edit_region_empty(&with_echo, "❯", None), "{name} + echo: the known limit holds (fails toward Draft)");
         }
@@ -6434,11 +6467,13 @@ mod tests {
         }
         let rule = "─".repeat(60);
         assert!(composer_edit_region_empty(&format!("prior output\n{rule}\n  ❯ "), "❯", None), "control: col-0 plain rule");
+        // r4 v2(866 r3 실측): 들여쓴 꼴·앞 괘선 없는 ` ↑ 26 more` 도 윗선이다(12·10·8열) — 아래 목록에서 빼고 여기서 받음을 핀.
+        for top in [format!("  ─── ↑ 26 more {}", "─".repeat(10)), "↑ 26 more".to_string()] {
+            assert!(is_scrolled_input_top_border(&top), "{top:?}: r4 v2 accepts it");
+        }
         for not_top in [
-            format!("  ─── ↑ 26 more {}", "─".repeat(10)),
             format!("─── ↑ more {}", "─".repeat(10)),
             format!("─── 26 more {}", "─".repeat(10)),
-            "↑ 26 more".to_string(),
             rule.clone(),
         ] {
             assert!(!is_scrolled_input_top_border(&not_top), "{not_top:?} is not a cut input top border");
@@ -6450,7 +6485,10 @@ mod tests {
     /// (= 카드 2 가 사람 초안 보호 계수를 지움). 뮤턴트 M-prefix(접두 허용 끔)가 붉힌다. 숫자 전에서 잘린 `─── ↑` 는 받지 않는다(종전값).
     #[test]
     fn v0152r4_truncated_cut_input_top_border_is_still_a_draft() {
-        let tops = ["─── ↑ 26", "─── ↑ 26 m", "─── ↑ 26 mo", "─── ↑ 26 mor", "─── ↑ 26 more", "─── ↑ 26 mo   "];
+        // r4 v2(866 r3 실측 2.1.335 폭별): 15열+ `─── ↑ 26 more ─` · 14열 `── ↑ 26 more ─` · 12열 ` ↑ 26 more ─` · 10열 ` ↑ 26 more` · 8열 ` ↑ 26 mo` ·
+        //   20열 이름표 `─── ↑ 26 more  v0… ─`(들여쓴 꼴은 걸음이 지나는 행에서 잡는다)
+        let tops = ["─── ↑ 26", "─── ↑ 26 m", "─── ↑ 26 mo", "─── ↑ 26 mor", "─── ↑ 26 more", "─── ↑ 26 mo   ", "── ↑ 26 more ─", " ↑ 26 more ─",
+                    " ↑ 26 more", " ↑ 26 mo", "─── ↑ 26 more  v0… ─", "─ ↑ 1 more ──────"];
         for top in tops {
             assert!(is_scrolled_input_top_border(top), "{top:?}: a cut input top border");
             let s = format!("prior output\n{top}\n  draft line 27\n  ❯");
@@ -6461,15 +6499,15 @@ mod tests {
     }
 
     /// ★r4(codex 3R 2번 · ㉯㉰) ⓓ 오탐 줄이기 — 셋 다 「윗선 아님」 이라 그 아래 들여쓴 빈 마커는 종전대로 빔:
-    /// ⑴ 앞 괘선 3자 미만(`─ ↑ 1 more ──…` · 뮤턴트 M-lead) ⑵ 완전한 ` more` 뒤가 공백+괘선이 아닌 전사 글(`─── ↑ 1 more transcript` · 뮤턴트 M-tail)
+    /// ⑴ 숫자 없음 ⑵ 완전한 ` more` 뒤가 괘선으로 끝나지 않는 전사 글(`─── ↑ 1 more transcript` · `moreover` · 뮤턴트 M-tail)
+    /// (r4 v2: 「앞 괘선 3자 이상」 은 866 실측 14열 `── ↑` 로 버림 — 앞 괘선 수는 보지 않는다)
     /// ⑶ Claude 마커가 아닌 좌석(codex `›`)에서 올라온 걸음(완전한 윗선 꼴이어도 · 뮤턴트 M-marker). 대조: 같은 줄을 `❯` 좌석에서 = 초안.
     #[test]
     fn v0152r4_cut_input_top_border_lookalikes_are_not_the_sign() {
         let full = format!("─── ↑ 26 more {} v0152fixture ─", "─".repeat(30));
-        let short_lead = format!("─ ↑ 1 more {}", "─".repeat(30));
         for (name, top) in [
-            ("one box char before the arrow", short_lead.as_str()),
-            ("two box chars before the arrow", "── ↑ 1 more ──────────"),
+            ("no count", "─── ↑ more ──────"),
+            ("not a count", "─── ↑ x more ─"),
             ("transcript text after a full `more`", "─ ↑ 1 more transcript"),
             ("transcript text after a full `more`, three box chars", "─── ↑ 1 more transcript"),
             ("`more` glued to text", "─── ↑ 1 moreover"),
@@ -6494,6 +6532,70 @@ mod tests {
         }
         for (s, m) in [("\n\n\n❯ ", "❯"), ("\n\n› ", "›")] {
             assert!(composer_edit_region_empty(s, m, None), "{s:?}: control col-0 composer row = empty");
+        }
+    }
+
+    /// ★r4 v2(master#9c119a18 · 866 r3 실측) 2.1.335 실화면에서 아래 테두리·상태줄을 잘라낸 Z 17종(폭 8~80 · 이름표 있음/없음 · 긴 초안 35줄 +
+    /// `  ❯`) 기대값 표 = 초안 14 · 한계 3. 한계 = 이름표 있는 세션 ∧ 14·11·10열: 윗선이 ` v0152fi… ─`(↑ more 가 화면에 없음)이고 그 위 첫 col 0 행이
+    /// 로고라 걸음이 「빔」 으로 끝난다 — 가릴 표지가 화면에 없다(남은 위험). 실화면(아래 테두리 남음)은 꼬리 있는 갈래라 모든 폭에서 초안(866 r3).
+    /// r3 머리(c943c20da)에서 「빔」 = 이름표 14·11·10 + 이름표 없음 10·8 (866 r3 표) → 이름표 없음 10·8 이 이번 고침의 붉음→초록.
+    #[test]
+    fn v0152r4_verify866_z_cut_bottom_specimens() {
+        let specimens: [(&str, &str, bool); 17] = [
+            ("Z-claude2135-cutbottom-10x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-10x30.txt"), true),
+            ("Z-claude2135-cutbottom-11x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-11x30.txt"), true),
+            ("Z-claude2135-cutbottom-12x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-12x30.txt"), false),
+            ("Z-claude2135-cutbottom-13x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-13x30.txt"), false),
+            ("Z-claude2135-cutbottom-14x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-14x30.txt"), true),
+            ("Z-claude2135-cutbottom-15x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-15x30.txt"), false),
+            ("Z-claude2135-cutbottom-20x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-20x30.txt"), false),
+            ("Z-claude2135-cutbottom-30x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-30x30.txt"), false),
+            ("Z-claude2135-cutbottom-40x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-40x30.txt"), false),
+            ("Z-claude2135-cutbottom-80x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-cutbottom-80x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-8x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-8x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-10x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-10x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-12x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-12x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-14x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-14x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-15x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-15x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-20x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-20x30.txt"), false),
+            ("Z-claude2135-nolabel-cutbottom-80x30", include_str!("testdata/composer_labelled_border/verify866/Z-claude2135-nolabel-cutbottom-80x30.txt"), false),
+        ];
+        let mut wrong = Vec::new();
+        for (name, raw, known_limit_empty) in specimens {
+            let s = raw.strip_suffix('\n').unwrap_or(raw);
+            if composer_edit_region_empty(s, "❯", None) != known_limit_empty {
+                wrong.push(format!("{name}: composer_edit_region_empty want {known_limit_empty}"));
+            }
+            if composer_layout_static_ok(s, "❯", None, Some(true)) {
+                wrong.push(format!("{name}: composer_layout_static_ok = true"));
+            }
+        }
+        assert!(wrong.is_empty(), "866 r3 Z specimens: {wrong:#?}");
+    }
+
+    /// ★r4(866 r3 REVISE-L) [`is_unmeasured_labelled_top_border`] 꼴 핀 — 실화면 c4(이모지)·c5(이름표 안 괘선) 윗선 = 받음 · 원작자 판정이 받는 c1 도 받음 ·
+    /// 폭이 범위 밖 · col 0 아님 · 이름표에 `❯` · 앞 괘선 런 짧음 · 끝 괘선 없음 = 안 받음. 그리고 마커를 만난 걸음은 이 갈래에 오지 않는다(원작자 F1b
+    /// `a_border_lookalike_in_a_draft_keeps_the_draft` 그대로 · 에코 있는 c4·c5 = 보류 · 이 시험의 마지막 단언). 뮤턴트 M-unmeasured(갈래 끔)가 c4·c5 를 붉힌다.
+    #[test]
+    fn v0152r4_unmeasured_label_top_border_shape() {
+        for (name, scr, want) in [("c4 emoji", MAC_C4, true), ("c5 box char in label", MAC_C5, true), ("c1 ASCII", MAC_C1, true)] {
+            let lines: Vec<&str> = scr.lines().collect();
+            let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
+            let w = lines[li + 1].trim_end().chars().fold(0usize, |n, _| n + 1);
+            let top = lines[li - 1];
+            assert_eq!(is_unmeasured_labelled_top_border(top, "❯", w), want, "{name}: {top:?}");
+            assert!(!is_unmeasured_labelled_top_border(top, "❯", w + 3), "{name}: width out of range");
+            assert!(!is_unmeasured_labelled_top_border(&format!("  {top}"), "❯", w + 2), "{name}: not at column 0");
+        }
+        let run = "\u{2500}".repeat(20);
+        assert!(!is_unmeasured_labelled_top_border(&format!("{run} a ❯ b \u{2500}"), "❯", 28), "the glyph inside the label");
+        assert!(!is_unmeasured_labelled_top_border(&format!("\u{2500}\u{2500} 🚀 {run}"), "❯", 26), "leading run shorter than a rule");
+        assert!(!is_unmeasured_labelled_top_border(&format!("{run} 🚀 x"), "❯", 25), "no closing box character");
+        assert!(!is_unmeasured_labelled_top_border(&"\u{2500}".repeat(30), "❯", 30), "a plain rule has no label");
+        for (name, scr) in [("c4", MAC_C4), ("c5", MAC_C5)] {
+            let lines: Vec<&str> = scr.lines().collect();
+            let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
+            assert!(!composer_edit_region_empty(&mac_c1_with_top(lines[li - 1]), "❯", None), "{name} + echo: still held (the walk met a marker)");
         }
     }
 }

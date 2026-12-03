@@ -1325,9 +1325,55 @@ pub fn merge_desired_hooks(
         settings_path,
         hooks,
         &|script| desired.get(script).cloned().unwrap_or_default(),
-        &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
+        &|root, event, script| {
+            let mut v = windows_launcher_variant_env(root, event, pack_dir, script);
+            if !cfg!(windows) {
+                let want = desired.get(script).cloned().unwrap_or_default();
+                v.extend(live_hand_edited_variants_in(root, event, &pack_dir.join("hooks").join(script), &want));
+            }
+            v
+        },
         &stale,
     )
+}
+
+/// ★검증 r1 고침(869 R-4 · master#bca8f8e2 규칙 · 파이썬 `_hook_cmd_accepts` 와 짝): 소망 글자와 다르지만 **지금 팩의 그
+/// 스크립트**(실재 · 같은 실경로)를 셸 낱말 하나로 가리키는 사용자 손 고침 줄(예 `sh "…"` · env 접두 · 꼬리)은 소망 대신
+/// 인정한다 — 종전 병합기는 그 옆에 소망 줄을 하나 더 붙여 같은 훅이 두 번 돌았다(869 실측 c4a 산 줄 1 → 2).
+/// 지우지 않는다(사용자 것) · 죽은 줄(스크립트 없음 · 다른 실경로)은 인정하지 않는다. unix 전용(윈도는 런처 변형 판정).
+fn live_hand_edited_variants_in(
+    root: &serde_json::Value,
+    event: &str,
+    script_path: &Path,
+    desired: &str,
+) -> Vec<String> {
+    let Ok(me) = std::fs::canonicalize(script_path) else {
+        return Vec::new();
+    };
+    let tail = format!(
+        "/hooks/{}",
+        script_path.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+    );
+    let mut out = Vec::new();
+    let arr = root.get("hooks").and_then(|h| h.get(event)).and_then(|a| a.as_array());
+    for entry in arr.into_iter().flatten() {
+        let hooks = entry.get("hooks").and_then(|x| x.as_array());
+        for h in hooks.into_iter().flatten() {
+            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if cmd == desired {
+                continue;
+            }
+            let hit = crate::first_run_gates::split_shell_words(cmd)
+                .iter()
+                .any(|w| w.ends_with(&tail) && std::fs::canonicalize(w).map(|p| p == me).unwrap_or(false));
+            if hit {
+                out.push(cmd.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// ★카드 4(v0152-gate · codex 1R B-3·R-7 · 2R-5): 옛 writer 가 낸 **정확한 글자** `sh <원경로>`(따옴표 없음)가
@@ -16485,6 +16531,66 @@ mod hook_quote_tests {
             assert_eq!(word == path.to_str().unwrap(), alive, "other={other} word={word}");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// 검증 r1 고침(869 R-4 · 견본 c4a): 사용자가 큰따옴표로 손 고친 **산 줄**이 있으면 소망 줄을 더 붙이지 않는다
+    /// (우리 산 줄 ≤ 1 불변식 · 실제 `/bin/sh -c` 로 센다) · 죽은 손 고침 줄 옆에는 소망 줄을 붙인다.
+    #[test]
+    fn hand_edited_live_line_not_duplicated() {
+        for (name, alive) in [("plain", true), ("My Disk", true), ("gone", false)] {
+            let root = tmp(&format!("c4a-{}", name.replace(' ', "_")));
+            let pack = root.join(name).join("pack");
+            std::fs::create_dir_all(pack.join("hooks")).unwrap();
+            let h = &AWAKENING_HOOKS[0];
+            let script = pack.join("hooks").join(h.script);
+            let mark = root.join("ran.log");
+            if alive {
+                std::fs::write(&script, format!("echo x >> '{}'\n", mark.display())).unwrap();
+            }
+            let user = format!("sh \"{}\"", script.display());
+            let settings = root.join("settings.json");
+            let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+            merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            let cmds: Vec<String> = after["hooks"][h.event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+                .filter_map(|x| x["command"].as_str().map(String::from))
+                .collect();
+            assert!(cmds.contains(&user), "{name}: 사용자 손 고침 줄이 사라졌다: {cmds:?}");
+            if alive {
+                assert_eq!(cmds.len(), 1, "{name}: 산 손 고침 줄 옆에 새 줄이 붙었다: {cmds:?}");
+                for c in &cmds {
+                    let _ = std::process::Command::new("/bin/sh").arg("-c").arg(c).status();
+                }
+                let n = std::fs::read_to_string(&mark).unwrap_or_default().lines().count();
+                assert_eq!(n, 1, "{name}: 우리 훅이 {n}번 돌았다");
+            } else {
+                assert_eq!(cmds.len(), 2, "{name}: 죽은 손 고침 줄 옆에 소망 줄이 없다: {cmds:?}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // 다른 팩(본부)의 같은 이름 스크립트를 가리키는 손 고침 산 줄 = 지금 팩 훅이 아니다 → 인정 안 함(소망 줄 붙음).
+        let root = tmp("c4a-other-pack");
+        let pack = root.join("dept/pack");
+        let hq = root.join("hq/pack");
+        let h = &AWAKENING_HOOKS[0];
+        for p in [&pack, &hq] {
+            std::fs::create_dir_all(p.join("hooks")).unwrap();
+            std::fs::write(p.join("hooks").join(h.script), "true\n").unwrap();
+        }
+        let user = format!("sh \"{}\"", hq.join("hooks").join(h.script).display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "다른 팩 손 고침 줄을 지금 팩 훅으로 인정했다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 검증 r1 고침(codex 코드 1R 7): 정리 + 등록 = 호출당 쓰기 한 번 → `.bak-cys` 는 이 호출 직전 **원본**(종전엔 정리의

@@ -148,6 +148,7 @@
 | `asset:motion-graphics-prompt/source-*` | 원문 | 본부 자산 | 바깥 영상 자막·노션 덩어리·카탈로그 | — | 전용 | — | 바깥 재배포 불가 |
 | `asset:motion-graphics-prompt/examples` | 견본 | 본부 자산 | 우리 제작(sample-seek.html) | — | 전용 | — | 스킬 팩 판에 견본 별도 동봉(11-06) · 본부 원본은 이력 |
 | `asset:motion-graphics-prompt/skill-draft-script-to-motion` | 스킬 초안 | 본부 자산 | narrated-motion 원본·이력 | — | 전용 | — | 설치본 skill:narrated-motion 이 정본 — 초안은 이력 |
+| `asset:motion-graphics-prompt/effects-50` | 카탈로그+낱장 | 본부 자산 | 우리 제작 카탈로그 · 바깥 영상에서 온 낱장(frames)·원자료(raw) 포함(15MB) | — | 전용 | — | 바깥 재배포 근거 없음 · 팩 스킬 SKILL.md 가 가리키지 않음 · catalog.md 글만 뽑아 넣을지는 다음 판 카드 |
 | `asset:ppt-design-system/tools` | 도구 | 본부 자산 | 우리 제작(pptx_design_extract.py) | — | 넣음 | 중 | ppt-design-system 스킬 동봉분(11-06 수용) |
 | `asset:ppt-design-system/SOURCE-heidi-guideline.md` | 원문 | 본부 자산 | 헤이디 지침 — 원문 미동봉 · 우리 말 요약(⑶) | — | 넣음-자료 | — | 원문 대신 우리 말 요약을 ppt-design-system/references/heidi-guideline.md 로 동봉(11-20 공개 후보 D2 · THIRD_PARTY 고지 · 출처 = 지은이·제목·공개 영상) |
 | `asset:ppt-design-system/decks` | 덱 | 본부 자산 | 교회·당회 내부 덱 | — | 전용 | — | 교회 내부 자료 |
@@ -160,6 +161,7 @@
 | `asset:design-default-slots` | 지침 초안+도구 | 본부 자산 | 우리 제작(11-18) · 코드깎는노인 영상 근거 | — | 전용 | 중 | README 스스로 「초안·적용 전 · 도구는 필수 아님」 — 확신도 상 미달 · 적용 확정 뒤 넣음 후보 |
 | `asset:ui-terms-24` | 용어 사전 | 본부 자산 | 우리 표(⑶ 재작성) · 영상 화면·원본 = 재배포 금지 | — | 넣음-자료 | 상 | 왕초보의 UI 용어 장벽을 바로 낮춤 · README 표만(캡처·영상·교인 줄 0) → appbuild-screen-spec/references/ui-terms-24.md 로 동봉(master#fda41d2f D1) |
 | `asset:video-knowledge` | 지식 카드 60+INDEX | 본부 자산 | 바깥 영상 파생(⑶) · 일부 개인 언급 | — | 전용 | 하 | master 영상 검토 지식 — 재배포 근거 없음 · 말로 시키면 되는 지식 |
+| `asset:tool-ab-trial-template.md` | 양식 | 본부 자산 | 우리 제작(11-26 · 도구 채택 A/B 시험 서식) | — | 전용 | 하 | 본부 운영 서식(도구 채택 판정) — 초보 유익 낮음 |
 | `asset:video-production/tools` | 도구 6+README | 본부 자산 | 우리 제작(11-14 · 1회 실행) | — | 전용 | 하 | 확신도 상 미달 — screening_master 기본값이 납품 기준과 다름·screening_qc 검은 화면 미판정(SR:132 미해소) · 옮길 자리 미정(SR B7) · 결함 고친 뒤 넣음 후보 |
 | `asset:video-production/quality-standard` | 기준+측정기 | 본부 자산 | 우리 제작(11-15) · 바깥 출처 S1~S21 인용 원문 | — | 전용 | 하 | 11-20 개정 진행 중(STANDARD.md.bak-20261120) · sources 바깥 원문 · .venv 104MB |
 | `asset:video-production/kinds` | 문서 | 본부 자산 | 교회 영상 종류 | — | 전용 | — | 교회 내부 |

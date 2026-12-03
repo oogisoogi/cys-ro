@@ -1325,144 +1325,27 @@ pub fn merge_desired_hooks(
         settings_path,
         hooks,
         &|script| desired.get(script).cloned().unwrap_or_default(),
-        &|root, event, script| {
-            let mut v = windows_launcher_variant_env(root, event, pack_dir, script);
-            if !cfg!(windows) {
-                let want = desired.get(script).cloned().unwrap_or_default();
-                v.extend(live_hand_edited_variants_in(root, event, &pack_dir.join("hooks").join(script), &want));
-            }
-            v
-        },
+        &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
         &stale,
     )
 }
 
-/// 엄격 낱말 분리(파이썬 `_hook_exec_words` 와 같은 규칙 · 검증 r3 고침 · codex 코드 3R ⓓⓖ): 공백·탭 구분 · 따옴표 밖 = 안전 ASCII
-/// (`A-Za-z0-9_./:@%+=,-`)·비ASCII 만 · `'…'` 그대로 · `"…"` 안에 `$`·백틱·역슬래시 없음 · 그 밖 글자·닫히지 않은 따옴표 = None.
-fn hook_exec_words(cmd: &str) -> Option<Vec<String>> {
-    const SAFE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-";
-    let cs: Vec<char> = cmd.chars().collect();
-    let (mut words, mut cur, mut i) = (Vec::new(), None::<String>, 0usize);
-    while i < cs.len() {
-        let c = cs[i];
-        if c == ' ' || c == '\t' {
-            if let Some(w) = cur.take() {
-                words.push(w);
-            }
-            i += 1;
-        } else if c == '\'' || c == '"' {
-            let j = cs[i + 1..].iter().position(|&x| x == c)? + i + 1;
-            let seg: String = cs[i + 1..j].iter().collect();
-            if c == '"' && seg.chars().any(|x| "$`\\".contains(x)) {
-                return None;
-            }
-            cur.get_or_insert_with(String::new).push_str(&seg);
-            i = j + 1;
-        } else if SAFE.contains(c) || !c.is_ascii() {
-            cur.get_or_insert_with(String::new).push(c);
-            i += 1;
-        } else {
-            return None;
-        }
-    }
-    if let Some(w) = cur {
-        words.push(w);
-    }
-    Some(words)
-}
-
-/// 산 손 고침 줄의 실행 대상(파이썬 `_hook_cmd_exec_target` 과 같은 문법 · 같은 golden 표 `hook-exec-target-vectors.json` ·
-/// 검증 r3 고침 · codex 코드 3R · master#e8eb0b1f): `[이름=값…] [env [이름=값…]] <sh|bash|dash|zsh>(맨 이름·/bin/·/usr/bin/)
-/// [옵션…] <절대 리터럴 경로> [인자…]` · 옵션 = e·u·x 묶음 · `-o|+o errexit|nounset|pipefail|xtrace` · `--` 만 · env 옵션 없음 ·
-/// 경로 = `/` 시작 · 셸 메타 글자 없음. 그 밖 = None(불인정 → 손대지 않고 소망 줄을 붙인다).
-fn hook_cmd_exec_target(cmd: &str) -> Option<String> {
-    let w = hook_exec_words(cmd)?;
-    let is_assign = |x: &str| {
-        x.split_once('=').is_some_and(|(n, _)| {
-            let mut cs = n.chars();
-            cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let mut i = 0;
-    while i < w.len() && is_assign(&w[i]) {
-        i += 1;
-    }
-    if i < w.len() && (w[i] == "env" || w[i] == "/usr/bin/env") {
-        i += 1;
-        while i < w.len() && is_assign(&w[i]) {
-            i += 1;
-        }
-    }
-    let shell_ok = |x: &str| {
-        ["sh", "bash", "dash", "zsh"].iter().any(|s| x == *s || x == format!("/bin/{s}") || x == format!("/usr/bin/{s}"))
-    };
-    if i >= w.len() || !shell_ok(&w[i]) {
-        return None;
-    }
-    i += 1;
-    while i < w.len() && (w[i].starts_with('-') || w[i].starts_with('+')) {
-        let o = w[i].as_str();
-        if o == "--" {
-            i += 1;
-            break;
-        }
-        if o == "-o" || o == "+o" {
-            if !w.get(i + 1).is_some_and(|v| ["errexit", "nounset", "pipefail", "xtrace"].contains(&v.as_str())) {
-                return None;
-            }
-            i += 2;
-            continue;
-        }
-        if o.chars().count() < 2 || o.chars().skip(1).any(|c| !"eux".contains(c)) {
-            return None;
-        }
-        i += 1;
-    }
-    let t = w.get(i)?;
-    if !t.starts_with('/') || t.chars().any(|c| "*?[]{}()<>|&;$`\\~'\"".contains(c) || (c as u32) < 0x20) {
-        return None;
-    }
-    Some(t.clone())
-}
-
-/// ★검증 r1 고침(869 R-4 · master#bca8f8e2 규칙 · 파이썬 `_hook_cmd_accepts` 와 짝): 소망 글자와 다르지만 **지금 팩의 그
-/// 스크립트**(실재 · 같은 실경로)를 셸 낱말 하나로 가리키는 사용자 손 고침 줄(예 `sh "…"` · env 접두 · 꼬리)은 소망 대신
-/// 인정한다 — 종전 병합기는 그 옆에 소망 줄을 하나 더 붙여 같은 훅이 두 번 돌았다(869 실측 c4a 산 줄 1 → 2).
-/// 지우지 않는다(사용자 것) · 죽은 줄(스크립트 없음 · 다른 실경로)은 인정하지 않는다. unix 전용(윈도는 런처 변형 판정).
-fn live_hand_edited_variants_in(
-    root: &serde_json::Value,
-    event: &str,
-    script_path: &Path,
-    desired: &str,
-) -> Vec<String> {
-    let Ok(me) = std::fs::canonicalize(script_path) else {
-        return Vec::new();
-    };
-    let tail = format!(
-        "/hooks/{}",
-        script_path.file_name().and_then(|n| n.to_str()).unwrap_or_default()
-    );
-    let mut out = Vec::new();
-    let arr = root.get("hooks").and_then(|h| h.get(event)).and_then(|a| a.as_array());
-    for entry in arr.into_iter().flatten() {
-        let hooks = entry.get("hooks").and_then(|x| x.as_array());
-        for h in hooks.into_iter().flatten() {
-            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
-                continue;
-            };
-            if cmd == desired {
-                continue;
-            }
-            // 검증 r2(codex 코드 2R 막음 2): 경로 **언급**(`cat <경로>`)이 아니라 그 줄이 **실행하는** 스크립트로 판정.
-            let hit = hook_cmd_exec_target(cmd)
-                .is_some_and(|w| w.ends_with(&tail) && std::fs::canonicalize(&w).map(|p| p == me).unwrap_or(false));
-            if hit {
-                out.push(cmd.to_string());
-            }
+/// 지금 팩 훅 폴더의 script 를 우리 writer(지금·옛)가 **실제로 내는 글자** 전부 — 「우리 줄」 = 이것과 `==` 인 줄뿐
+/// (검증 r4 · master#a6bc01d9 B · 파이썬 `_hook_our_candidates` 와 짝 · golden 표 `hook-ours-vectors.json`).
+fn hook_our_candidates(pack_dir: &Path, script: &str) -> Vec<String> {
+    let path = pack_dir.join("hooks").join(script).display().to_string();
+    let mut out = vec![format!("sh {path}"), format!("sh '{}'", path.replace('\'', "'\"'\"'"))];
+    if let Ok(d) = hook_command_for(pack_dir, script) {
+        if !out.contains(&d) {
+            out.push(d);
         }
     }
     out
+}
+
+#[cfg(test)]
+fn hook_cmd_is_ours(cmd: &str, pack_dir: &Path, script: &str) -> bool {
+    hook_our_candidates(pack_dir, script).iter().any(|c| c == cmd)
 }
 
 /// ★카드 4(v0152-gate · codex 1R B-3·R-7 · 2R-5): 옛 writer 가 낸 **정확한 글자** `sh <원경로>`(따옴표 없음)가
@@ -1476,16 +1359,37 @@ fn dead_legacy_hook_commands<'a>(
     if cfg!(windows) {
         return vec![];
     }
-    hooks
-        .iter()
-        .filter_map(|h| {
-            let legacy = format!("sh {}", pack_dir.join("hooks").join(h.script).display());
-            match desired.get(h.script) {
-                Some(d) if *d != legacy => Some((h.event, legacy)),
-                _ => None,
+    // ★검증 r4(master#a6bc01d9 C · 파이썬 `_hook_ours_is_dead` 와 같은 결론): 지움 = 우리 정확 꼴 중 소망과 다르고 ① 경로가
+    //   어휘 정규형(절대 · `.`·`..`·빈 구성요소·끝 `/` 없음) ② 훅 폴더 실재 · 실경로 = 지금 팩 훅 폴더 ③ 파일 없음 ∨ 옛 미따옴표
+    //   꼴인데 소망이 따옴표를 골랐다(그 글자는 셸에서 깨진다 · 카드 4 선택 근거).
+    let hooks_dir = pack_dir.join("hooks");
+    let mut out = Vec::new();
+    for h in hooks {
+        let path = hooks_dir.join(h.script);
+        let ps = path.display().to_string();
+        let normal = path.is_absolute()
+            && !ps.contains("//")
+            && !ps.ends_with('/')
+            && path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+        // 실경로가 그 팩 훅 폴더 안: 훅 폴더가 심링크로 팩 밖 · 스크립트가 심링크(폴더 밖으로 나갈 수 있음)면 지우지 않는다
+        let real_ok = hooks_dir.is_dir()
+            && std::fs::canonicalize(&hooks_dir).ok() == std::fs::canonicalize(pack_dir).ok().map(|p| p.join("hooks"))
+            && !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let Some(d) = desired.get(h.script) else { continue };
+        if !normal || !real_ok {
+            continue;
+        }
+        let legacy = format!("sh {ps}");
+        for c in hook_our_candidates(pack_dir, h.script) {
+            if c == *d {
+                continue;
             }
-        })
-        .collect()
+            if !path.exists() || c == legacy {
+                out.push((h.event, c));
+            }
+        }
+    }
+    out
 }
 
 /// `root` 안에서 (이벤트, 정확한 옛 글자) hook **객체만** 지운다 — 형제 hook · matcher · 모르는 필드는 보존 ·
@@ -16567,7 +16471,7 @@ mod hook_quote_tests {
         let settings = root.join("settings.json");
         let h = &AWAKENING_HOOKS[0];
         let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
-        let user = serde_json::json!({"type": "command", "command": "sh /Users/me/my-hook.sh"});
+        let user = serde_json::json!({"type": "command", "command": "sh /home/me/my-hook.sh"});
         let body = serde_json::json!({"hooks": {h.event: [
             {"matcher": "x", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user.clone()]}
         ]}});
@@ -16581,7 +16485,7 @@ mod hook_quote_tests {
             .filter_map(|x| x["command"].as_str())
             .collect();
         assert!(!cmds.contains(&legacy.as_str()), "죽은 옛 줄이 남았다: {cmds:?}");
-        assert!(cmds.contains(&"sh /Users/me/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
+        assert!(cmds.contains(&"sh /home/me/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
         assert_eq!(arr[0]["matcher"], "x");
         assert_eq!(arr[0]["extra"], 1);
         let want = hook_command_for(&pack, h.script).unwrap();
@@ -16594,7 +16498,7 @@ mod hook_quote_tests {
 
     #[test]
     fn live_legacy_path_bytes_unchanged() {
-        for p in ["/Users/a/.cys/pack", "/Users/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
+        for p in ["/home/a/.cys/pack", "/home/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
             let pack = Path::new(p);
             assert_eq!(
                 hook_command_for(pack, "x.sh").unwrap(),
@@ -16622,8 +16526,8 @@ mod hook_quote_tests {
         }
     }
 
-    /// 검증 r1 고침(869 R-4 · 견본 c4a): 사용자가 큰따옴표로 손 고친 **산 줄**이 있으면 소망 줄을 더 붙이지 않는다
-    /// (우리 산 줄 ≤ 1 불변식 · 실제 `/bin/sh -c` 로 센다) · 죽은 손 고침 줄 옆에는 소망 줄을 붙인다.
+    /// 869 R-4 견본 c4a — 검증 r4(master#a6bc01d9 D) 새 계약: 손 고친 줄은 「우리 줄」 이 아니다 → 보존 + 소망 줄 1
+    /// (산 줄이면 실제 `/bin/sh -c` 로 2회 발화 = 남은 위험 · 죽은 줄도 보존 + 소망). 이름은 이력 그대로 둔다.
     #[test]
     fn hand_edited_live_line_not_duplicated() {
         for (name, alive) in [("plain", true), ("My Disk", true), ("gone", false)] {
@@ -16651,12 +16555,13 @@ mod hook_quote_tests {
                 .collect();
             assert!(cmds.contains(&user), "{name}: 사용자 손 고침 줄이 사라졌다: {cmds:?}");
             if alive {
-                assert_eq!(cmds.len(), 1, "{name}: 산 손 고침 줄 옆에 새 줄이 붙었다: {cmds:?}");
+                // 검증 r4(master#a6bc01d9 D · 새 계약): 손 고친 산 줄 보존 + 소망 줄 1 = 2회 발화(869 R-4 = 남은 위험)
+                assert_eq!(cmds.len(), 2, "{name}: 손 고친 줄 보존 + 소망 줄이어야 한다: {cmds:?}");
                 for c in &cmds {
                     let _ = std::process::Command::new("/bin/sh").arg("-c").arg(c).status();
                 }
                 let n = std::fs::read_to_string(&mark).unwrap_or_default().lines().count();
-                assert_eq!(n, 1, "{name}: 우리 훅이 {n}번 돌았다");
+                assert_eq!(n, 2, "{name}: 새 계약 = 2회(조용한 0회보다 나음) · 실제 {n}회");
             } else {
                 assert_eq!(cmds.len(), 2, "{name}: 죽은 손 고침 줄 옆에 소망 줄이 없다: {cmds:?}");
             }
@@ -16686,14 +16591,14 @@ mod hook_quote_tests {
     /// 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다) · 실제 실행 꼴(env 접두·옵션·꼬리)은 인정. 파이썬과 같은 표.
     #[test]
     fn exec_target_not_mention() {
-        // 검증 r3: 파이썬과 같은 golden 표 한 벌(꼴 → 인정 경로/불인정)
+        // 검증 r4(master#a6bc01d9 B): 파이썬과 같은 golden 표 — 「우리 줄」 = 정확 후보와 == 뿐
         let doc: serde_json::Value =
-            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-exec-target-vectors.json")).unwrap();
+            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-ours-vectors.json")).unwrap();
         let vec = doc["vectors"].as_array().unwrap();
-        assert!(vec.len() >= 40);
+        assert!(vec.len() >= 50);
         for v in vec {
             let c = v["cmd"].as_str().unwrap().replace("{P}", "/p/hooks/x.sh");
-            assert_eq!(hook_cmd_exec_target(&c).as_deref(), v["target"].as_str(), "{}: {c}", v["name"]);
+            assert_eq!(hook_cmd_is_ours(&c, Path::new("/p"), "x.sh"), v["ours"].as_bool().unwrap(), "{}: {c}", v["name"]);
         }
         let root = tmp("mention");
         let pack = root.join("plain/pack");

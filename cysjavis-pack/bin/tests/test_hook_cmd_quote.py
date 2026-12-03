@@ -122,7 +122,7 @@ class PruneByHookObject(_PackEnv):
         legacy = "sh " + os.path.join(pack, "hooks", "x.sh")
         desired = PF._cys_hook_cmd("x.sh")
         self.assertNotEqual(legacy, desired)
-        user = {"type": "command", "command": "sh /Users/me/my-hook.sh"}
+        user = {"type": "command", "command": "sh /home/me/my-hook.sh"}
         arr = [{"matcher": "Bash", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user]}]
         kept, have = PF._prune_stale_hook_entries(arr, "x.sh", desired)
         self.assertFalse(have)
@@ -214,11 +214,12 @@ class RegistrarSamplesR1(_PackEnv):
         user_live = "env MODE=1 sh " + me
         rows = [
             ("① 정상", [desired], [desired], True),
-            ("③ 둘 공존(다른 팩 정확 꼴 + 소망)", ["sh " + hq, desired], [desired], True),
-            ("④ 손 고침 산 줄 = 소망 대신 인정", [user_live], [user_live], True),
-            ("④ 손 고침 산 줄 + 사용자 남의 훅", [user_live, "sh /u/mine.sh"], [user_live, "sh /u/mine.sh"], True),
-            ("④ 손 고침 죽은 줄 = 지우고 소망", ["env MODE=1 sh " + gone], [desired], True),
-            ("⑤ 다른 팩 경로 정확 꼴(부서 포크) = 바꿔 끼움", ["sh " + hq], [desired], True),
+            ("③ 둘 공존(다른 팩 정확 꼴 + 소망) — r4: 다른 팩 = 우리 줄 아님 → 보존", ["sh " + hq, desired], ["sh " + hq, desired], True),
+            ("④ 손 고침 산 줄 = 보존 + 소망(r4 · 2회 발화 = 남은 위험)", [user_live], [user_live, desired], True),
+            ("④ 손 고침 산 줄 + 사용자 남의 훅", [user_live, "sh /u/mine.sh"], [user_live, "sh /u/mine.sh", desired], True),
+            ("④ 손 고침 죽은 줄 = 우리 정확 꼴 아님 → 보존 + 소망", ["env MODE=1 sh " + gone], ["env MODE=1 sh " + gone, desired], True),
+            ("⑤ 다른 팩 경로 정확 꼴 = 보존 + 소망(r4 · Rust 와 같은 결론)", ["sh " + hq], ["sh " + hq, desired], True),
+            ("⑥ 지금 팩 옛 미따옴표 꼴(산 = 소망) = 그대로", ["sh " + me], [desired] if desired == "sh " + me else ["sh " + me, desired], True),
             ("⑤ 다른 팩 경로 손 고침 산 줄 = 보존 + 소망", ["env A=1 sh " + hq], ["env A=1 sh " + hq, desired], True),
         ]
         bad = []
@@ -229,19 +230,30 @@ class RegistrarSamplesR1(_PackEnv):
         self.assertEqual(bad, [])
 
     def test_dept_fork_other_pack_writer_form_replaced(self):
-        """부서 포크 프로필: 본부 팩 정확 꼴 줄(살아 있음)은 종전대로 바꿔 끼운다 — 본부·부서 훅 이중 실행 방지(D11)."""
+        """r4(master#a6bc01d9 B): 다른 팩 정확 꼴 줄은 「우리 줄」 이 아니다 → 보존 + 소망(Rust 와 같은 결론 · cys 좌석은 레인 가드로
+        본문 1회 · 팩 env 없는 세션은 2회 = N-3 예외와 같은 꼴 · 처리표 남은 위험). 이름은 이력 그대로 둔다."""
         hq = self.other_pack("hq")
         self.make_pack("dept")
         got, ok = self.run_reg(["sh " + hq])
-        self.assertEqual(got, [PF._cys_hook_cmd("x.sh")])
+        self.assertEqual(got, ["sh " + hq, PF._cys_hook_cmd("x.sh")])
         self.assertTrue(ok)
 
-    def test_hand_edited_live_line_survives_no_duplicate(self):
+    def test_hand_edited_live_line_kept_plus_desired_runs_twice(self):
+        """r4(master#a6bc01d9 D · 새 계약): 손 고친 산 줄은 보존 + 소망 줄 1 = **2회 발화**(869 R-4 가 남은 위험으로 돌아감) —
+        실제 `/bin/sh -c` 로 센다. 조용히 0회보다 나은 쪽(출력이 두 번 보인다)."""
         pack = self.make_pack("plain")
-        user = "A=1 sh -e %s" % os.path.join(pack, "hooks", "x.sh")   # r3: 리다이렉트 꼬리는 인정 문법 밖이라 인정 꼴로 바꿈
+        script = os.path.join(pack, "hooks", "x.sh")
+        mark = os.path.join(self.root, "ran.log")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("echo x >> '%s'\n" % mark)
+        user = "A=1 sh -e %s" % script
         got, ok = self.run_reg([user])
-        self.assertEqual(got, [user], "산 손 고침 줄이 지워졌거나 소망이 덧붙어 두 번 돈다")
-        self.assertTrue(ok, "손 고침 산 줄을 점검이 미등록으로 본다(영영 재등록 시도)")
+        self.assertEqual(got, [user, PF._cys_hook_cmd("x.sh")])
+        self.assertTrue(ok)
+        for c in got:
+            subprocess.run(["/bin/sh", "-c", c], capture_output=True, timeout=10)
+        with open(mark, encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
 
     def test_old_form_space_path_replaced(self):
         """② 옛 꼴(빈칸 경로 = 죽은 줄) → 따옴표 소망으로 바꿔 끼움 · 9-12 선례(C28 이 등록 훅을 지움) 회귀 핀: 소망은 남는다."""
@@ -254,15 +266,37 @@ class RegistrarSamplesR1(_PackEnv):
         self.assertEqual(again, got)
         self.assertTrue(ok2)
 
-    def test_writer_form_is_exact_only(self):
-        """「정확 꼴」 판정이 넓어져 손 고침 줄을 우리 줄로 읽지 않는다."""
-        P = "/a/.cys/pack/hooks/x.sh"
-        for good in ("sh " + P, "sh '" + P + "'", 'bash "' + P + '"', '"C:/Program Files/Git/bin/bash.exe" "' + P + '"'):
-            self.assertEqual(PF._hook_writer_form_path(good, "x.sh"), P, good)
-        for user in ("env MODE=1 sh " + P, "sh " + P + " --flag", "sh  " + P, " sh " + P, "sh " + P + " ",
-                     "bash " + P, 'sh "' + P + '"', "sh " + P + "; echo hi", "sh " + P + " 2>/dev/null",
-                     "MODE=1 sh " + P, "sh -x " + P, "sh '" + P + "' x", "dash " + P):
-            self.assertIsNone(PF._hook_writer_form_path(user, "x.sh"), user)
+    def test_dead_proof_needs_normal_path_and_real_dir(self):
+        """r4 C: 죽은 줄 지움 = 정규형 경로 ∧ 실경로가 그 팩 훅 폴더 안일 때만 — `..` 든 팩 경로 · 팩 밖으로 나간 훅 폴더 심링크면 보존."""
+        real = self.make_pack("My Disk")                      # 빈칸 = 옛 미따옴표 꼴은 죽음(소망 = 따옴표)
+        legacy = "sh " + os.path.join(real, "hooks", "x.sh")
+        got, _ok = self.run_reg([legacy])
+        self.assertEqual(got, [PF._cys_hook_cmd("x.sh")], "정상 경로의 죽은 옛 줄은 지워져야 한다")
+        dotted = os.path.join(self.root, "My Disk", ".cys", "x", "..", "pack")
+        os.makedirs(os.path.join(self.root, "My Disk", ".cys", "x"), exist_ok=True)   # `..` 가 실제로 풀리게(정규형 검사만이 막게)
+        os.environ["CYS_PACK_DIR"] = dotted
+        legacy2 = "sh " + os.path.join(dotted, "hooks", "x.sh")
+        got, _ok = self.run_reg([legacy2])
+        self.assertIn(legacy2, got, "`..` 든 경로의 줄을 죽었다고 지웠다")
+        out = os.path.join(self.root, "outside", "pack")
+        os.makedirs(os.path.join(out, "realhooks"))
+        os.symlink(os.path.join(out, "realhooks"), os.path.join(out, "hooks"))
+        os.environ["CYS_PACK_DIR"] = os.path.join(self.root, "My Disk 2")
+        os.makedirs(os.environ["CYS_PACK_DIR"])
+        os.symlink(os.path.join(out, "realhooks"), os.path.join(os.environ["CYS_PACK_DIR"], "hooks"))
+        legacy3 = "sh " + os.path.join(os.environ["CYS_PACK_DIR"], "hooks", "x.sh")
+        got, _ok = self.run_reg([legacy3])
+        self.assertIn(legacy3, got, "팩 밖으로 나간 훅 폴더 심링크의 줄을 지웠다")
+
+    def test_ours_is_exact_candidates_only(self):
+        """r4 B: 우리 줄 = 지금 팩 × 스크립트 × writer 글자와 `==` 뿐(뮤턴트 = startswith 로 넓힘이 여기서 붉다)."""
+        pack = self.make_pack("plain")
+        P = os.path.join(pack, "hooks", "x.sh")
+        for good in ("sh " + P, "sh '" + P + "'"):
+            self.assertTrue(PF._hook_cmd_is_ours(good, "x.sh"), good)
+        for user in ("sh " + P + " ", "sh " + P + " 2>/dev/null", "env MODE=1 sh " + P, 'sh "' + P + '"', "/bin/sh " + P,
+                     "sh " + P.replace("/hooks/", "/hooks/../hooks/"), "sh " + P.replace("/hooks/", "//hooks/")):
+            self.assertFalse(PF._hook_cmd_is_ours(user, "x.sh"), user)
 
     def test_statusline_preserve_by_exact_form(self):
         """⑥ 빈칸 경로 + statusLine: 보존 판정 = 정확 꼴(부분 문자열 아님)."""
@@ -317,7 +351,7 @@ class ExecTargetNotMentionR2(RegistrarSamplesR1):
         for user in ("env MODE=1 sh " + me, "A=1 bash -e " + me + " --x",
                      "sh -o pipefail " + me, 'sh "' + me + '"'):
             got, ok = self.run_reg([user])
-            self.assertEqual(got, [user], user)
+            self.assertEqual(got, [user, PF._cys_hook_cmd("x.sh")], user)   # r4: 인정 문법 폐지 → 보존 + 소망
             self.assertTrue(ok, user)
 
     def test_statusline_foreign_same_name_preserved(self):
@@ -339,11 +373,13 @@ class ExecTargetGoldenR3(ExecTargetNotMentionR2):
     test_mention_is_not_execution = test_real_execution_forms_accepted = test_statusline_foreign_same_name_preserved = None
 
     def test_golden_table(self):
-        with open(os.path.join(SELF, "fixtures", "hook-exec-target-vectors.json"), encoding="utf-8") as f:
+        """r4 B: 파이썬·Rust 공용 golden 표 — {P} = 지금 팩 훅 경로 · ours = 「우리 줄」(정확 후보) 여부."""
+        os.environ["CYS_PACK_DIR"] = "/p"
+        with open(os.path.join(SELF, "fixtures", "hook-ours-vectors.json"), encoding="utf-8") as f:
             vec = json.load(f)["vectors"]
         bad = [(v["name"], v["cmd"]) for v in vec
-               if PF._hook_cmd_exec_target(v["cmd"].replace("{P}", "/p/hooks/x.sh")) != v["target"]]
-        self.assertGreaterEqual(len(vec), 40)
+               if PF._hook_cmd_is_ours(v["cmd"].replace("{P}", "/p/hooks/x.sh"), "x.sh") != v["ours"]]
+        self.assertGreaterEqual(len(vec), 50)
         self.assertEqual(bad, [])
 
     def test_tilde_and_home_live_line_not_deleted(self):

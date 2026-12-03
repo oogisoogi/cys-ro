@@ -15788,6 +15788,10 @@ fn deliver_queued(
         if s.queue_completion_pending.swap(false, Ordering::AcqRel) {
             starve_alerted.remove(&s.id); // terminal submission, never a mere handoff
         }
+        // ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 재구현 · TICKET=cysr-1122-v0152-core-1203): 큐는 비었는데
+        //   「쓰다 만 글」 계수가 남은 좌석 — 아래 빈 큐 `continue` 때문에 stale 리셋(`maybe_reset_stale_pending_input`)에 닿지 못해
+        //   대화창 키(/config·/login 을 닫은 뒤 등)가 남긴 계수가 사람이 Ctrl-U 를 칠 때까지 남았다(직접 send 거부 · 순환이 초안으로 읽음).
+        reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs);
         // ★G1(W2-D): 머리 스냅샷 — 빈 큐는 어느 분기에서도 할 일이 없다(depth 경보는
         // depth≥임계≥1, 기아 경보는 머리 존재가 전제 — 관측 동등·무회귀). 락은 순간 보유.
         // 스냅샷과 실제 배달(deliver_head_locked) 사이 머리가 바뀌는 창은 clear(drain·
@@ -16082,6 +16086,41 @@ fn deliver_queued(
 /// 실행 흐름은 하나다(태스크 1개). 이것이 깨지면 두 흐름이 커서를 서로 덮어써 특정 좌석이
 /// 영구히 배달을 잃는다(관측상 dead pane).
 static QUEUE_SEAT_CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 재구현 · TICKET=cysr-1122-v0152-core-1203) — **큐가 빈** 좌석의
+/// [`maybe_reset_stale_pending_input`]. 큐 순회는 빈 큐 좌석에서 그 함수에 닿기 전에 `continue` 한다. 조건·quiet 창은 그 함수
+/// 그대로(같은 세대 · 화면 빈 입력 · 정적 · 모달 없음)이고 거절이 셋 더 있다: 살아 있는 에이전트 좌석만 · 순환의 quiescing 창
+/// 안에서는 안 함(순환이 치는 중) · 열린 붙여넣기가 있으면 안 함. 창에 쓰는 것 0 — 바꾸는 것은 계수뿐(`queue.input_pending_reset`).
+/// 비용: 계수 0 좌석은 원자 읽기 1회로 끝난다(평시 0) · 화면 관측은 계수 > 0 ∧ 큐 빔 ∧ 에이전트 좌석에서만.
+/// 실패 방향: 거절은 전부 「계수를 그대로 둠」 = 종전 거동(보류) — 사람 글을 지우는 쪽으로 넓히지 않는다(I-1).
+fn reset_stale_count_on_idle_seat(
+    daemon: &Arc<Daemon>,
+    s: &Arc<crate::state::Surface>,
+    quiet: u64,
+    quiesce_hold: u64,
+    tick_defs: &dyn Fn() -> Arc<(serde_json::Value, serde_json::Value)>,
+) {
+    if s.pending_input_bytes.load(Ordering::Relaxed) == 0
+        || !s.pending_queue.lock().unwrap().is_empty()
+        || !crate::alert_route::seat_is_agent_backed(s)
+    {
+        return;
+    }
+    if quiescing_since_and_age(daemon, s).is_some_and(|(_, age)| quiesce_hold_active(Some(age), quiesce_hold)) {
+        return;
+    }
+    {
+        let st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_paste && st.paste_opened_at.is_some_and(|t| t.elapsed().as_secs() < PASTE_OPEN_TTL_SECS) {
+            return;
+        }
+    }
+    let Some((markers, placeholder)) = surface_prompt_marker(s, &tick_defs()) else {
+        return;
+    };
+    let obs = observe_prompt(s, &markers);
+    maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
+}
 
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
@@ -34973,6 +35012,161 @@ mod tests {
             "alt 좌석의 안내문 화면이 배달됐다 — 이 판은 큐 막힘의 판정을 바꾸지 않는다:\n{}",
             table.join("\n")
         );
+    }
+
+    // ─────────── ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 시험의 우리 판 · TICKET=cysr-1122-v0152-core-1203) ───────────
+    // 큐가 빈 좌석에서도 빈 입력줄 위의 stale 계수가 지워진다. 종전에는 stale 리셋이 큐 순회 안에서만 돌아, 대화창 키가 남긴 계수가
+    // 사람이 Ctrl-U 를 칠 때까지 남았다(직접 send 거부 · cycle-agent 가 사람 초안(`human_bytes > 0`)으로 읽음).
+    // 원작자 4 시험 중 흐린 제안 글(dim) 1건은 우리에 없는 0.14.56 D1 판독을 전제로 해 옮기지 않았다(그 꼴은 우리 종전대로 보류).
+
+    /// claude 좌석 · **빈 큐** · 대화창 키(아래 화살표 · 스페이스 · 닫는 Esc)가 남긴 계수.
+    fn emptydraft_seat(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        let (daemon, s) = marker_seat(tag);
+        s.pending_queue.lock().unwrap().clear();
+        for chunk in [&b"\x1b[B"[..], b" ", b"\x1b"] {
+            s.apply_pending_input(chunk, InputOrigin::Human);
+        }
+        assert!(s.pending_input_bytes.load(AtomicOrdering::Relaxed) > 0, "premise: dialog keys leave a count");
+        (daemon, s)
+    }
+
+    /// stale 창을 잠 없이 건넌 두 틱: 첫 틱이 스탬프 · 스탬프를 되감음 · 둘째 틱이 판정.
+    fn emptydraft_two_ticks(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> u64 {
+        quiet_since(s, 10);
+        tick(daemon);
+        if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+            stamp.2 -= std::time::Duration::from_secs(10);
+        }
+        quiet_since(s, 10);
+        tick(daemon);
+        s.pending_input_bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    fn emptydraft_resets(daemon: &Arc<Daemon>) -> usize {
+        daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
+    }
+
+    /// 빈 입력줄을 그리고 PTY 출력이 없는 창 안에서 두 틱 — (계수, 사람 몫, 리셋 사건 수). `after_paint` 는 출력을 끼워 넣는 자리.
+    fn emptydraft_on_screen(
+        daemon: &Arc<Daemon>,
+        s: &Arc<crate::state::Surface>,
+        mut paint: impl FnMut(),
+    ) -> (u64, u64, usize) {
+        crate::state::test_until_no_pty_output(s, "v0152 카드 2 empty composer", || {
+            paint();
+            let count = emptydraft_two_ticks(daemon, s);
+            (count, s.pending_input.lock().unwrap().human, emptydraft_resets(daemon))
+        })
+    }
+
+    #[test]
+    fn v0152_emptydraft_idle_seat_stale_count_resets_on_an_empty_composer() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-empty");
+        assert_eq!(
+            emptydraft_on_screen(&daemon, &s, || paint_prompt(&s, "", "")),
+            (0, 0, 1),
+            "빈 입력줄 + 정적: 빈 큐에서도 stale 계수와 그 사람 몫(cycle-agent 가 읽음)이 지워지고 리셋 사건 1 · agent_backed={} screen={:?}",
+            crate::alert_route::seat_is_agent_backed(&s),
+            s.parser.lock().unwrap().screen().contents().trim_end()
+        );
+    }
+
+    /// 처음 그린 프롬프트 위에 기동 출력이 찍히는 꼴(윈도 모양) — 그 창은 무효가 되고 다음 창에서 지운다.
+    #[test]
+    fn v0152_emptydraft_idle_reset_waits_out_output_printed_over_the_prompt() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-late");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-late");
+        let mut paints = 0;
+        let got = emptydraft_on_screen(&daemon, &s, || {
+            paint_prompt(&s, "", "");
+            paints += 1;
+            if paints == 1 {
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                s.parser.lock().unwrap().process(b"\x1b[2J\x1b[H");
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        });
+        assert!(paints >= 2, "the forced output must void the first window");
+        assert_eq!(got, (0, 0, 1));
+    }
+
+    /// 사람 글 보호(I-1): 지우지 않는 6종 — 글자 1 · Home 뒤 글 · 대화창 열림(입력줄 없음) · 순환 quiescing 창 · 에이전트 종료 · 열린 붙여넣기.
+    #[test]
+    fn v0152_emptydraft_idle_reset_keeps_every_real_draft_and_closed_windows() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        type Setup = fn(&Arc<crate::state::Surface>);
+        let cases: [(&str, Setup); 6] = [
+            ("one typed character", |s| paint_prompt(s, "4", "")),
+            ("plain text after a Home-moved cursor", |s| paint_prompt(s, "", "4")),
+            ("no composer row (a dialog is open)", |s| {
+                s.parser.lock().unwrap_or_else(|e| e.into_inner()).process(b"\x1b[2J\x1b[H  Settings   Status   Config\r\n");
+            }),
+            ("quiescing window (a cycle is typing)", |s| {
+                *s.agent_status.lock().unwrap() = Some(crate::state::AgentStatus {
+                    state: "quiescing".into(),
+                    context_pct: None,
+                    task: None,
+                    updated_at: now_epoch(),
+                });
+                paint_prompt(s, "", "");
+            }),
+            ("the agent has exited", |s| {
+                s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
+                paint_prompt(s, "", "");
+            }),
+            ("a paste is still open", |s| {
+                s.apply_pending_input(b"\x1b[200~abc", InputOrigin::Human);
+                paint_prompt(s, "", "");
+            }),
+        ];
+        for (i, (why, setup)) in cases.into_iter().enumerate() {
+            let (daemon, s) = emptydraft_seat(&format!("v0152-ed-keep-{i}"));
+            setup(&s);
+            let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+            assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "{why}: the count must stay");
+            assert_eq!(emptydraft_resets(&daemon), 0, "{why}: no reset event");
+        }
+    }
+
+    /// 카드 1·2 교차(우리 추가): Claude Code 2.1.335 처럼 **이름표가 그려진 윗선** + 위에 지난 프롬프트 에코가 있는 상자.
+    /// 빈 입력줄이면 빈 큐 좌석의 stale 계수가 지워지고(고치기 전엔 카드 1 오독으로도 막혔다), 같은 상자에 Home 으로 커서를 올린
+    /// 두 줄 초안이면(커서 행은 비어 보인다) 계수를 지우지 않는다 = 사람이 쓰던 글을 비었다고 읽어 덮어쓰지 않는다.
+    fn paint_labelled_box(s: &Arc<crate::state::Surface>, second_row: Option<&str>) {
+        let top = format!("{} v0152fixture \u{2500}", "\u{2500}".repeat(80 - 15));
+        let bottom = "\u{2500}".repeat(80);
+        let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+        p.process(b"\x1b[2J\x1b[H");
+        p.process("❯ reply with the single word ok\r\n\r\n⏺ ok\r\n\r\n".as_bytes());
+        p.process(format!("{top}\r\n").as_bytes());
+        let (row, _) = p.screen().cursor_position();
+        p.process("❯\u{a0}".as_bytes());
+        if let Some(r) = second_row {
+            p.process(format!("\r\n{r}").as_bytes());
+        }
+        p.process(format!("\r\n{bottom}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)").as_bytes());
+        p.process(format!("\x1b[{};3H", row + 1).as_bytes());
+    }
+
+    #[test]
+    fn v0152_emptydraft_labelled_box_resets_empty_and_keeps_a_home_moved_draft() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-label");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-label");
+        let got = emptydraft_on_screen(&daemon, &s, || paint_labelled_box(&s, None));
+        assert_eq!(got, (0, 0, 1), "labelled box, empty: screen={:?}", s.parser.lock().unwrap().screen().contents());
+        let (daemon, s) = emptydraft_seat("v0152-ed-label-draft");
+        paint_labelled_box(&s, Some("  second row of a human draft"));
+        let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+        assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "a Home-moved draft under a labelled border must keep its count");
+        assert_eq!(emptydraft_resets(&daemon), 0);
     }
 }
 

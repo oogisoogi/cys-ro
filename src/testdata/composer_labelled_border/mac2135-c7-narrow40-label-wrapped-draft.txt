@@ -1,0 +1,30 @@
+
+           Claude Code v2.1.335
+ ▐▛███▛█   Opus 5.5 with high effort
+▝▜██████▀  Claude Ultra
+ ▝▝   ▝▝   ~/…/cysr-1122-v0152-core
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────── login ─
+❯ abcdefghij klmnopqrst uvwxyz0123
+  4567890abc defghijklm ──────────── x
+  ─
+────────────────────────────────────────
+  ⚠ Transcript saving is off — inheri…
+  ⏵⏵ auto mode on (shift+tab to cycle)

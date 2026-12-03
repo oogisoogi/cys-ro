@@ -1,5 +1,5 @@
 {
- "_doc": "검증 r4(master#a6bc01d9 B): 「우리 줄」 = 지금 팩 훅 폴더 × 스크립트 × writer 가 내는 글자와 == 인 줄뿐. {P} = /p/hooks/x.sh (CYS_PACK_DIR=/p). 파이썬 _hook_cmd_is_ours · Rust hook_cmd_is_ours 가 같은 표를 읽는다. /Users/ 꼴 경로 없음(H-SECRET-1).",
+ "_doc": "검증 r4(master#a6bc01d9 B): 「우리 줄」 = 지금 팩 훅 폴더 × 스크립트 × writer 가 내는 글자와 == 인 줄뿐. {P} = /p/hooks/x.sh (CYS_PACK_DIR=/p). 파이썬 _hook_cmd_is_ours · Rust hook_cmd_is_ours 가 같은 표를 읽는다. 맥 홈 꼴 경로 없음(H-SECRET-1).",
  "vectors": [
   {
    "name": "인정 0",

@@ -637,9 +637,13 @@ try:
     check("6s 변조⑫ MASTER next-action 줄을 옛 꼴로 되돌리면 8a 가 잡는다",
           _m_rc != master and rc_form_missing(_m_rc, RC_MASTER_CMDS) == [RC_MASTER_CMDS[1]],
           "변조본이 통과했다(계측 무효)")
-    _m_cso = cso.replace('javis_orchestra.py" check`', 'javis_orchestra.py" check' + RC_FORM + "`", 1)
-    check("6t 변조⑬ 관문 짝 없이 CSO 줄에 rc 꼴을 넣으면 8c 가 잡는다",
-          _m_cso != cso and cso_rc_unsafe(_m_cso, gate_src.replace("def print_rc_core", "def _x", 1)),
+    # 1.1.22 통합: CSO 글은 이미 rc 꼴(pack-cso) → CSO 는 그대로 두고 관문 쪽 짝(print_rc_core)만 지워 8c 가 잡는지 본다.
+    _m_gate = gate_src.replace("def print_rc_core", "def _x", 1)
+    check("6t-0 변조⑬ 전제 — CSO 글에 rc 꼴이 있고 관문 변조가 실제로 일어났다(치환 0건 = 계측 무효를 붉게 알림)",
+          (RC_FORM + "`") in cso and _m_gate != gate_src,
+          "CSO rc 꼴=%s · 관문 치환=%s" % ((RC_FORM + "`") in cso, _m_gate != gate_src))
+    check("6t 변조⑬ 관문 짝(print_rc_core)을 지우면 CSO 줄의 rc 꼴을 8c 가 잡는다",
+          cso_rc_unsafe(cso, _m_gate),
           "변조본이 통과했다(계측 무효)")
 
     # ★변조⑭ — ⑨ 축: 규칙이 §1-A 밖(예: §12)으로 옮겨 가면 task-prompt 사건 주입에 안 실린다 → 잡아야 한다.

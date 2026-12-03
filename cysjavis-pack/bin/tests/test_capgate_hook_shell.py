@@ -1787,5 +1787,28 @@ class HeredocBodyDataR1(ShellDivergenceF2):
         self.assertEqual(bad, [])
 
 
+
+class DeepNestingR1(ShellDivergenceF2):
+    """검증 r1 고침(master#892a26e4 조사 중 실측): 치환 찾기 재귀 겹 상한. 상한이 없으면 실제 입력 `"$(`·`$((` 1200겹에서
+    RecursionError → 판정기 rc 1 → 하네스는 그 호출을 막지 않는다(기준판은 `"$(` 1200겹을 거부 = 이 가지의 회귀)."""
+
+    def test_deep_nesting_denied_rc0(self):
+        bad = []
+        for name, c in (("큰따옴표 $( 1200겹 + 쓰기", "echo " + '"$(' * 1200 + "touch %s" % RISKY + ')"' * 1200),
+                        ("$(( 1200겹", "echo " + "$((" * 1200 + "1" + "))" * 1200)):
+            r = self._run(c)
+            if not r.denied or r.rc != 0:
+                bad.append((name, r.rc, r.err[-120:]))
+        self.assertEqual(bad, [], "깊은 겹을 판정 불능 거부(rc 0)로 접지 못했다")
+
+    def test_shallow_arith_still_allowed(self):
+        r = self._run("echo $(( $(( $((1)) )) ))")
+        self.assertFalse(r.denied or r.rc != 0, (r.rc, r.reason, r.err[-120:]))
+
+    BYPASS = []
+    KEEP = []
+    test_cso_divergent_forms_denied = None
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1747,12 +1747,20 @@ def shell_divergence_hazard(command):
     return None
 
 
-def _subst_close(s, i, closer):
+# ★검증 r1 고침(master#892a26e4 조사 중 실측): 치환 찾기의 재귀 겹 상한. 상한이 없으면 큰따옴표 안 `"$(` 1200겹·`$((`
+#   1200겹 같은 **실제 입력**에서 파이썬 RecursionError → 판정기 rc 1 → 하네스는 그 호출을 막지 않는다(기준판은 `"$(`
+#   1200겹을 거부했다 = 이 가지가 만든 회귀). 넘으면 판정 불능 = 거부(err).
+SUBST_SCAN_MAX_NEST = 64
+
+
+def _subst_close(s, i, closer, _nest=0):
     """(end_index|None, err|None) — `s[i:]` 를 새 인용 문맥으로 훑어 짝 `closer`(`)`)의 위치를 찾는다.
 
     본문 안 here-doc 연산자는 본문 속 `)` 를 데이터로 건너뛰어야 하는데 그 경계를 셸과 같게 재는 대신
     **판정 불능 거부**로 접는다(관문 역할 명령 중 0.25% 상한 · DESIGN r3 §7-2). `case` 도 같은 이유
     (`x)` 가 닫는 괄호처럼 보인다)."""
+    if _nest > SUBST_SCAN_MAX_NEST:
+        return None, "치환이 %d겹을 넘게 겹쳐 있다 — 판정기가 끝까지 따라갈 수 없으면 거부다" % SUBST_SCAN_MAX_NEST
     n = len(s)
     depth = 1
     quote = None
@@ -1775,7 +1783,7 @@ def _subst_close(s, i, closer):
                 j += 1
                 continue
             if ch == "`" or s.startswith("$(", j):
-                k, err = (_backtick_close(s, j + 1) if ch == "`" else _subst_close(s, j + 2, ")"))
+                k, err = (_backtick_close(s, j + 1) if ch == "`" else _subst_close(s, j + 2, ")", _nest + 1))
                 if err or k is None:
                     return None, err or "짝이 맞지 않는 치환"
                 j = k + 1
@@ -1861,7 +1869,7 @@ def _backtick_body(raw):
     return "".join(out)
 
 
-def substitution_bodies(command, hd=False):
+def substitution_bodies(command, hd=False, _nest=0):
     """(bodies, err) — 셸이 **명령으로 실행하는** 치환 본문: `$(…)`(따옴표 밖·큰따옴표 안) · 백틱(같음) ·
     `<(…)`·`>(…)`(따옴표 밖). 작은따옴표 안은 치환이 없다. `$((…))` 산술은 명령이 아니므로 본문이 아니고,
     그 안의 치환만 따로 찾는다. 짝 불일치·치환 안 here-doc·`case` = err(호출측이 거부).
@@ -1902,7 +1910,9 @@ def substitution_bodies(command, hd=False):
             k = _arith_close(s, j + 3)               # 산술은 명령이 아니다 — 안의 치환만 재귀로 찾는다
             if k is None:
                 return None, "짝이 맞지 않는 산술 `$((`"
-            inner, ierr = substitution_bodies(s[j + 3:k - 1])
+            if _nest + 1 > SUBST_SCAN_MAX_NEST:
+                return None, "산술 `$((` 이 %d겹을 넘게 겹쳐 있다 — 판정기가 끝까지 따라갈 수 없으면 거부다" % SUBST_SCAN_MAX_NEST
+            inner, ierr = substitution_bodies(s[j + 3:k - 1], _nest=_nest + 1)
             if ierr:
                 return None, ierr
             bodies.extend(inner)

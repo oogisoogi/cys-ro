@@ -108,6 +108,11 @@ command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 # 소켓 신원은 **원문 그대로** 실려 정확 비교된다 — 슬러그가 충돌해도 남의 레코드를 읽지 않는다.
 CAPGATE_CACHE_TTL=15         # 초 · 승계 반영 지연의 상한(명시적 수용 · 노브 없음 §3-4)
 CAPGATE_QUERY_BACKOFF=5      # 초 · 조회 실패 후 재조회 유예(폭주 차단 · 노브 없음)
+# ★조회 실패 유예(v0152-gate · codex 2R-3 · master#af2f6f65): 데몬이 답을 못 할 때만 데몬 답 캐시를 이만큼 더
+#   인정한다. 데몬 재기동·잠깐 멈춤은 덮고, 역할 승계(데몬을 거쳐서만 일어남)가 낡게 보일 수 있는 창은 5분으로
+#   묶는다. 위 15초(정상 때 승계 반영 지연 상한)와 다른 축이다.
+CAPGATE_LOOKUP_GRACE=300     # 초
+CAPGATE_INPUT_ENV_MAX=30000  # 바이트 · 임시 파일 없을 때 env 로 싣는 상한(모든 OS 의 env 낱개 한도 아래 · 원작자 값)
 
 # 캐시 파일 basename 접두 — 파이썬 판정기의 `GATE_STATE_FILE_PREFIX` 와 **같은 문자열**이어야
 # 게이트 자기상태 보호(`_is_gate_state_path`)가 이 파일을 덮는다(공용 디렉터리 규칙과 이중).
@@ -117,6 +122,18 @@ capgate_record_write() {   # $1=경로 $2=ts $3=역할|- · 공용 원자 교체
   [ -n "${1:-}" ] || return 0
   cys_role_cache_write "$1" "$2 $3 ${CAPGATE_EPOCH:--} ${CAPGATE_SOCKID:-}"
   return 0
+}
+
+# 입력 크기는 **바이트**로 잰다 — env 한도는 바이트(리눅스)·UTF-16 단위(윈)로 걸린다(글자 수 아님 · 한글 1자 = 3B).
+capgate_input_bytes() {
+  local LC_ALL=C
+  _cg_inlen=${#CAPGATE_INPUT}
+}
+
+capgate_hold() {   # $1=사유 — 한 번의 거부(deny JSON · exit 0) · 좌석 사망이 아니다
+  echo "role-capability-gate: $1 — 보류" >&2
+  printf '%s\n' "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"[능력 게이트] $1 — 판정 불능은 통과가 아니다\"}}"
+  exit 0
 }
 
 capgate_gated_role() {   # 게이트 대상 역할인가(캐시 권위 경계 · 파이썬 판정과 같은 접두 규칙)
@@ -221,6 +238,9 @@ capgate_resolve_role() {
   #   물을 수 없다. 그때 Rust 는 rc 0 + 빈 줄을 낼 수 있는데 그것을 '권위 있는 무역할'로 채택하면
   #   **주소가 없다는 사실이 역할이 없다는 판정으로 승격**된다(정상 위임 경로가 죽는다).
   [ -n "$_cg_sid" ] || _cg_skip_query=1
+  # ★주소 있는 surface 인데 데몬 답을 못 얻었는가(v0152-gate · codex 1R R-1): 백오프 중이거나 조회 실패.
+  _cg_lookup_failed=0
+  [ -n "$_cg_sid" ] && [ "$_cg_skip_query" = "1" ] && _cg_lookup_failed=1
   if [ "$_cg_skip_query" = "0" ] && command -v cys >/dev/null 2>&1; then
     # ★`CYS_NO_AUTOSTART=1`(0.14.31 성찰 G5): 소켓이 없으면 `cys` 는 autostart 경로를 타고
     #   `connect()` 가 형제 `cysd` 를 detached 로 **스폰한 뒤** 폴링한다 — 밖의
@@ -253,6 +273,9 @@ capgate_resolve_role() {
     fi
     # 조회 실패 — 백오프 표시(같은 창의 다음 호출은 곧장 폴백으로 간다)
     capgate_record_write "$_cg_failmark" "$_cg_now" "-"
+    _cg_lookup_failed=1
+  elif [ "$_cg_skip_query" = "0" ] && [ -n "$_cg_sid" ]; then
+    _cg_lookup_failed=1          # `cys` 가 PATH 에 없다 — 물을 수 없었다
   fi
   # ③조회 실패 — 후보가 **갈리면 둘 다** 적용한다(정책 교집합 · codex R1).
   #   "게이트 대상을 먼저" 는 틀린 규칙이다: reviewer 와 CSO 의 허용 집합은 포함 관계가 아니라
@@ -275,6 +298,24 @@ capgate_resolve_role() {
     CYS_SURFACE_ROLE_RESOLVED="$CYS_ROLE"; CAPGATE_ROLE_SOURCE="env-cys-role"
     return 0
   fi
+  # ④조회 실패 + 후보 없음(v0152-gate · codex 2R-3): 데몬 답으로만 쓰인 같은 레코드(세대·소켓 신원 정확 일치)를
+  #   유예 창 안에서 인정한다 — 그 역할 규칙으로 판정. 그것도 없으면 `lookup-failed`(진짜 무역할 `none`·
+  #   `daemon-none` 과 다르다) → 변이 가능 요청만 보류(파이썬 main · 끄는 스위치 CAPGATE_LOOKUP_FAIL_OPEN=1).
+  if [ "$_cg_lookup_failed" = "1" ]; then
+    CYS_ROLE_REC_TS=""; CYS_ROLE_REC_VAL=""
+    if [ -n "$CAPGATE_CACHE" ] && [ "$_cg_now" -gt 0 ] \
+       && cys_role_record "$CAPGATE_CACHE" "$CAPGATE_SOCKID" "$CAPGATE_EPOCH" \
+       && [ "$CYS_ROLE_REC_TS" -le "$_cg_now" ] \
+       && [ $(( _cg_now - CYS_ROLE_REC_TS )) -lt "$CAPGATE_LOOKUP_GRACE" ]; then
+      if [ "$CYS_ROLE_REC_VAL" = "-" ]; then
+        CYS_SURFACE_ROLE_RESOLVED=""; CAPGATE_ROLE_SOURCE="cache-grace-none"
+      else
+        CYS_SURFACE_ROLE_RESOLVED="$CYS_ROLE_REC_VAL"; CAPGATE_ROLE_SOURCE="cache-grace"
+      fi
+      return 0
+    fi
+    CAPGATE_ROLE_SOURCE="lookup-failed"
+  fi
   return 0
 }
 
@@ -290,7 +331,8 @@ else
   #   인터프리터 기동 실패)에서 본문 파일이 남는다. trap 으로 어느 출구에서도 지운다.
   [ -n "$CAPGATE_TMP_IN" ] && trap 'rm -f "$CAPGATE_TMP_IN" 2>/dev/null' EXIT INT TERM HUP
   if [ -n "$CAPGATE_TMP_IN" ]; then
-    cat > "$CAPGATE_TMP_IN" || { echo "role-capability-gate: cannot read stdin" >&2; exit 0; }
+    _cg_stdin_fail=0
+    cat > "$CAPGATE_TMP_IN" || _cg_stdin_fail=1
     # ★인계 실패의 **폴백**(R2 major · claude 리뷰어): `cygpath` 가 없거나(Git Bash 최소 설치)
     #   변환이 어긋나 네이티브 python 이 이 파일을 열지 못하면, 종전에는 입력이 빈 문자열로
     #   강등되어 reviewer/planner 가 **매 도구 호출마다** exit 2 로 벽돌이 됐다(§3-3 위반 —
@@ -315,8 +357,12 @@ else
     CAPGATE_INPUT_TMP="$CAPGATE_TMP_IN"
     export CAPGATE_INPUT_TMP
   else
-    CAPGATE_INPUT="$(cat)" || { echo "role-capability-gate: cannot read stdin" >&2; exit 0; }
-    export CAPGATE_INPUT
+    # ★임시 파일 없음(v0152-gate · 원작자 0.15.2 큰 입력 수정): 입력을 **역할 확인 전에** export 하면 큰 입력이
+    #   역할 조회 자식(`cys`·python)의 기동을 env 한도로 막아 역할이 사라지고 통과됐다. 확인 뒤에만 내보낸다
+    #   (물려받은 export 를 지우려고 unset 먼저).
+    unset CAPGATE_INPUT
+    _cg_stdin_fail=0
+    CAPGATE_INPUT="$(cat)" || _cg_stdin_fail=1
   fi
   # ★역할 해소는 **인터프리터 판정보다 먼저** 한다 — python 부재 분기가 역할을 알아야
   #   reviewer(fail-closed exit 2)와 CSO(fail-open 강등)를 가를 수 있다.
@@ -333,19 +379,42 @@ else
   #   못 한다(큰 쓰기를 막는 검사가 큰 쓰기 때문에 시작하지 못하는 구조 — 종전 결함의 재발).
   #   그 상태는 '판정 불능'이므로 게이트 대상 역할에서는 **보류(deny)** 로 접는다(좌석 사망이
   #   아니라 한 번의 거부 + 사유다). 비대상 역할은 종전대로 통과한다.
-  _cg_inlen=0
-  [ -n "${CAPGATE_INPUT:-}" ] && _cg_inlen=${#CAPGATE_INPUT}
-  if [ -z "${CAPGATE_TMP_IN:-}" ] && [ "$_cg_inlen" -gt 262144 ]; then
-    case "${CYS_SURFACE_ROLE:-}" in
-      reviewer*|planner|planner-*)
-        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능(fail-closed)" >&2
-        exit 2 ;;
-      cso*)
-        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능이라 보류한다" >&2
-        printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[CSO 능력 게이트] 훅 입력이 너무 커서(>256KB) 임시 파일 없이는 판정할 수 없다 — 판정 불능은 통과가 아니다. 본문을 나눠 저장하거나 TMPDIR 쓰기 권한을 복구하라"}}'
-        exit 0 ;;
+  # ★stdin 을 못 읽음(v0152-gate · codex 1R R-1): 종전엔 역할 확인 **전에** exit 0(통과)이었다. 이제 역할을 본 뒤
+  #   게이트 대상(1·2순위)·조회 실패면 보류, 그 밖은 종전대로 통과.
+  if [ "${_cg_stdin_fail:-0}" = "1" ]; then
+    case "${CYS_SURFACE_ROLE:-}|${CAPGATE_ROLE_ALT:-}" in
+      reviewer*|planner|planner-*|*"|reviewer"*|*"|planner"*)
+        echo "role-capability-gate: cannot read stdin — failing closed (reviewer/planner)" >&2; exit 2 ;;
+      cso*|*"|cso"*) capgate_hold "훅 입력(stdin)을 읽지 못했다" ;;
     esac
+    [ "${CAPGATE_ROLE_SOURCE:-}" = "lookup-failed" ] && [ "${CAPGATE_LOOKUP_FAIL_OPEN:-}" != "1" ] \
+      && capgate_hold "훅 입력(stdin)을 읽지 못했고 역할 조회도 실패했다"
+    echo "role-capability-gate: cannot read stdin" >&2
+    exit 0
   fi
+  # ★mktemp 실패 + **대용량 입력**: env 로 싣는 순간 판정기가 기동조차 못 할 수 있다 → 판정 불능 = 보류.
+  #   크기는 **바이트**(capgate_input_bytes) · 상한 CAPGATE_INPUT_ENV_MAX. 1순위 **또는** 2순위 후보가 게이트
+  #   대상이면 보류(후보 하나만 걸려도 한도 밖에선 판정기가 입력을 못 본다) · 조회 실패도 보류.
+  _cg_inlen=0
+  [ -n "${CAPGATE_INPUT:-}" ] && capgate_input_bytes
+  if [ -z "${CAPGATE_TMP_IN:-}" ] && [ "$_cg_inlen" -gt "$CAPGATE_INPUT_ENV_MAX" ]; then
+    for _cg_r in "${CYS_SURFACE_ROLE:-}" "${CAPGATE_ROLE_ALT:-}"; do
+      case "$_cg_r" in
+        reviewer*|planner|planner-*)
+          echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 판정 불능(fail-closed)" >&2
+          exit 2 ;;
+      esac
+    done
+    for _cg_r in "${CYS_SURFACE_ROLE:-}" "${CAPGATE_ROLE_ALT:-}"; do
+      case "$_cg_r" in
+        cso*) capgate_hold "임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 본문을 나눠 저장하거나 TMPDIR 쓰기 권한을 복구하라" ;;
+      esac
+    done
+    [ "${CAPGATE_ROLE_SOURCE:-}" = "lookup-failed" ] && [ "${CAPGATE_LOOKUP_FAIL_OPEN:-}" != "1" ] \
+      && capgate_hold "역할 조회 실패 + 임시 파일 생성 불가 + 대용량 입력"
+  fi
+  # 임시 파일이 없을 때 입력은 **여기서만** env 로 나간다(게이트 대상 + 큰 입력은 위에서 이미 떠났다).
+  [ -n "${CAPGATE_TMP_IN:-}" ] || export CAPGATE_INPUT
   if [ -z "${CYS_PY:-}" ]; then
     [ -n "${CAPGATE_TMP_IN:-}" ] && rm -f "$CAPGATE_TMP_IN" 2>/dev/null
     case "${CYS_SURFACE_ROLE:-}" in
@@ -356,8 +425,11 @@ else
         # ★비대칭(위 머리말 참조): CSO 는 강등(fail-open)이다 — 전 도구 차단은 좌석 사망이다.
         echo "role-capability-gate: python 부재 — CSO 능력 게이트 강등(집행 0 · CSO_DIRECTIVE §1-1 규율만 남는다)" >&2
         exit 0 ;;
-      *) exit 0 ;;
     esac
+    # 조회 실패 + python 부재 = 도구를 가를 수 없다 → 보류(v0152-gate · 끄는 스위치 CAPGATE_LOOKUP_FAIL_OPEN=1)
+    [ "${CAPGATE_ROLE_SOURCE:-}" = "lookup-failed" ] && [ "${CAPGATE_LOOKUP_FAIL_OPEN:-}" != "1" ] \
+      && capgate_hold "역할 조회 실패 + python 부재"
+    exit 0
   fi
 fi
 
@@ -1211,7 +1283,11 @@ def scan_shell(command):
             continue
         out.append(ch)
         mask.append("u")
-        at_word_start = ch.isspace() or ch in ";&|()<>"
+        # ★F2(v0152-gate · DESIGN r3 §2-2): `#` 는 bash **와** zsh 가 함께 주석으로 읽는 자리(줄 머리 ·
+        #   공백·탭·`;&|` 뒤)에서만 주석이다. 종전 `ch.isspace()` 는 전각 공백(U+3000)·NBSP 뒤 `#` 까지
+        #   주석으로 지워, 두 셸이 실제로 실행하는 뒤 명령이 판정에서 사라졌다(실측). 좁히면 관문이 보는
+        #   글자가 늘 뿐이다(거부만 늘 수 있다 — 닫히는 방향).
+        at_word_start = ch in " \t;&|"
         i += 1
     return "".join(out), "".join(mask)
 
@@ -1448,6 +1524,375 @@ def has_invisible(command):
     return any(z in (command or "") for z in DIVERGENT_CHARS)
 
 
+# ── F2 · 셸 해석 갈림(v0152-gate · TICKET=cysr-1122-v0152-gate-1203 · DESIGN r3 §2-3·§2-4·§2-7·§7-1·§7-2) ──
+#   좌석의 Bash 도구 셸은 zsh 이고(macOS 로그인 셸) 관문은 bash 규칙으로 읽는다. 둘이 다르게 읽는 철자는
+#   판정이 아니다 → 거부(사유 = 「따옴표로 감싸라」). 원작자 0.15.2 F2 의 「따옴표 밖 괄호 전부 거절」은
+#   우리 좌석 명령의 38.6% 를 막아(30일 실측) 좁혀 다시 썼다 — 글롭 꼬리표 자리 `(` 만 거부한다.
+# zsh 의 명령 앞 낱말·예약어·내장 중 bash 에 없는 것(원작자 목록 그대로) — 뒤 낱말을 실행하거나 읽는 법을 바꾼다.
+ZSH_ONLY_PREFIXES = ("noglob", "nocorrect", "repeat", "foreach", "coproc", "emulate", "zmodload", "setopt", "unsetopt",
+                     "autoload")
+_HEREDOC_DELIM = re.compile(r"'([^'\n]*)'|\"([^\"\n$`\\]*)\"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)")
+_HEREDOC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# 배열 대입 머리(`이름=(`) — 명령 머리(앞이 시작·구분자)에서, 대입·declare 류만 앞서 있을 때.
+_ARRAY_ASSIGN_HEAD = re.compile(r"(?:^|[;&|({]|(?<![A-Za-z0-9_])(?:then|do|else|elif|!)(?=\s))\s*(?:(?:declare|typeset|local|export|readonly)(?:\s+-[A-Za-z]+)*\s+)?"
+                                r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
+_PAREN_OK_BEFORE = set(" \t\n;&|(<>$`")
+
+
+def heredoc_blank(command):
+    """(text, unquoted_bodies) — here-doc 본문을 지운 사본(줄 수 보존)과 **비인용 구분자** 본문 목록.
+
+    셸 해석 갈림 판정(`shell_divergence_hazard`)에서만 쓴다 — 본문은 두 셸 모두 글롭·주석·낱말 해석을 하지
+    않는 데이터다. 기존 쓰기 판정은 이 함수를 쓰지 않는다(지우개가 틀려도 기존 방어는 그대로).
+    닫히는 쪽: ① 주석은 `scan_shell` 과 같은 규칙으로 먼저 건너뛴다(주석 속 `<<EOF` 는 선언이 아니다)
+    ② `<<<` 는 세 글자를 통째로 건너뛴다(가장 긴 연산자 먼저 — 그 안의 `<<` 재탐색 없음)
+    ③ `((`·`$((` 산술 안의 `<<` 는 시프트 ④ 구분자 = 이름 꼴만 · 바로 뒤가 공백·구분자가 아니면 불인정
+    ⑤ 종결 줄을 하나라도 못 찾으면 **아무것도 지우지 않는다**(전부 셸 글로 판정)."""
+    s = command or ""
+    n = len(s)
+    i = 0
+    quote = None
+    esc = False
+    at_ws = True
+    arith = 0
+    pending = []
+    out = []
+    last = 0
+    bodies = []
+    while i < n:
+        ch = s[i]
+        if esc:
+            esc = False
+            at_ws = False
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            at_ws = False
+            i += 1
+            continue
+        if ch == "#" and at_ws:
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if s.startswith("((", i):
+            arith += 1
+            at_ws = False
+            i += 2
+            continue
+        if arith and s.startswith("))", i):
+            arith -= 1
+            i += 2
+            continue
+        if s.startswith("<<<", i):
+            at_ws = False
+            i += 3
+            continue
+        if s.startswith("<<", i):
+            j = i + 2
+            strip = False
+            if j < n and s[j] == "-":
+                strip = True
+                j += 1
+            while j < n and s[j] in " \t":
+                j += 1
+            m = _HEREDOC_DELIM.match(s, j)
+            if m and arith == 0:
+                d = next(g for g in m.groups() if g is not None)
+                end = m.end()
+                if _HEREDOC_NAME.match(d or "") and (end >= n or s[end] in " \t\n;&|<>"):
+                    pending.append((d, strip, m.group(4) is not None))
+                    at_ws = False
+                    i = end
+                    continue
+            at_ws = False
+            i += 2
+            continue
+        if ch == "\n" and pending:
+            k = i + 1
+            spans = []
+            for d, strip, unquoted in pending:
+                found = False
+                bs = k
+                while k <= n:
+                    e = s.find("\n", k)
+                    e = n if e < 0 else e
+                    line = s[k:e]
+                    if (line.lstrip("\t") if strip else line) == d:
+                        spans.append((bs, e, unquoted))
+                        k = e + 1
+                        found = True
+                        break
+                    if e >= n:
+                        break
+                    k = e + 1
+                if not found:
+                    return command, []
+            pending = []
+            for a, b, unquoted in spans:
+                out.append(s[last:a])
+                out.append("\n" * s.count("\n", a, b))
+                last = b
+                if unquoted:
+                    bodies.append(s[a:b])
+            i = k
+            at_ws = True
+            continue
+        at_ws = ch in " \t;&|\n"
+        i += 1
+    if pending:
+        return command, []
+    out.append(s[last:])
+    return "".join(out), bodies
+
+
+def shell_divergence_hazard(command):
+    """(why|None) — bash 와 zsh 가 다르게 읽어 판정한 명령과 실행되는 명령이 갈릴 수 있는 철자.
+
+    따옴표 밖: 글롭 꼬리표 자리의 `(`(낱말 바로 뒤 · zsh 는 `(e:…:)`·`(+fn)` 꼬리표로 코드를 실행한다 —
+    빈 괄호·배열 대입 머리는 제외) · `=이름`(zsh 는 그 프로그램 경로로 바꾼다) · `>!`·`&!` · zsh 익명 함수
+    즉시 실행 `(){ … }`. 따옴표 밖·큰따옴표 안: `${(`(zsh 매개변수 플래그 — `(e)` 는 값을 다시 펼쳐 실행).
+    인용 here-doc 본문은 데이터라 제외 · 비인용 본문은 `${(` 만 본다. zsh 를 흉내 내지 않는다 — 모르면 거부."""
+    text, ubodies = heredoc_blank(command)
+    for b in ubodies:
+        if "${(" in b:
+            return ("here-doc 본문의 zsh 매개변수 플래그 `${(…)` — zsh 는 본문에서도 그 값을 다시 펼쳐 실행할 수 "
+                    "있다 — 거부한다")
+    cleaned, mask = scan_shell(text)
+    n = len(cleaned)
+    for i, ch in enumerate(cleaned):
+        if ch == "$" and mask[i] in ("u", "d") and cleaned[i + 1:i + 3] == "{(":
+            return ("zsh 매개변수 플래그 `${(…)` — zsh 는 큰따옴표 안에서도 그 값을 다시 펼쳐 실행할 수 있다"
+                    "(bash 는 오류) — 거부한다")
+        if mask[i] != "u":
+            continue
+        prev = cleaned[i - 1] if i else ""
+        pmask = mask[i - 1] if i else ""
+        nxt = cleaned[i + 1] if i + 1 < n else ""
+        what = None
+        if ch == "(":
+            head = cleaned[:i].rstrip(" \t")
+            if (cleaned[i + 1:].lstrip(" \t").startswith(")")
+                    and (head == "" or head[-1] in ";&|(\n")
+                    and cleaned[i + 1:].lstrip(" \t")[1:].lstrip(" \t").startswith("{")):
+                what = "zsh 익명 함수 즉시 실행 `() { … }`"
+            elif (i and nxt != ")" and not (pmask == "u" and prev in _PAREN_OK_BEFORE)
+                    and not _ARRAY_ASSIGN_HEAD.search(cleaned[:i])):
+                what = "낱말 바로 뒤의 따옴표 밖 `(`(zsh 는 글롭 꼬리표로 읽어 코드를 실행할 수 있다)"
+        elif ch == "=" and (i == 0 or (pmask == "u" and prev in " \t;&|<>")) and nxt and nxt not in "=~ \t;&|<>()":
+            what = "`=이름`(zsh 는 그 이름의 프로그램 경로로 바꾼다)"
+        elif ch == "!" and pmask == "u" and prev in ">&":
+            what = "`%s!`(zsh 전용 연산자 · `&!` 는 bash 에서도 뒤 명령을 실행한다)" % prev
+        if what:
+            return "%s — bash 와 zsh 가 다르게 읽을 수 있어 거부한다(글자 그대로 쓰려면 따옴표로 감싸라)" % what
+    return None
+
+
+def _subst_close(s, i, closer):
+    """(end_index|None, err|None) — `s[i:]` 를 새 인용 문맥으로 훑어 짝 `closer`(`)`)의 위치를 찾는다.
+
+    본문 안 here-doc 연산자는 본문 속 `)` 를 데이터로 건너뛰어야 하는데 그 경계를 셸과 같게 재는 대신
+    **판정 불능 거부**로 접는다(관문 역할 명령 중 0.25% 상한 · DESIGN r3 §7-2). `case` 도 같은 이유
+    (`x)` 가 닫는 괄호처럼 보인다)."""
+    n = len(s)
+    depth = 1
+    quote = None
+    at_ws = True
+    j = i
+    while j < n:
+        ch = s[j]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            j += 1
+            continue
+        if ch == "\\":
+            j += 2
+            at_ws = False
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+                j += 1
+                continue
+            if ch == "`" or s.startswith("$(", j):
+                k, err = (_backtick_close(s, j + 1) if ch == "`" else _subst_close(s, j + 2, ")"))
+                if err or k is None:
+                    return None, err or "짝이 맞지 않는 치환"
+                j = k + 1
+                continue
+            j += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            at_ws = False
+            j += 1
+            continue
+        if ch == "#" and at_ws:
+            while j < n and s[j] != "\n":
+                j += 1
+            continue
+        if ch == "`":
+            k, err = _backtick_close(s, j + 1)
+            if err or k is None:
+                return None, err or "짝이 맞지 않는 백틱"
+            j = k + 1
+            at_ws = False
+            continue
+        if s.startswith("<<", j) and not s.startswith("<<<", j):
+            return None, ("치환 안의 here-doc — 본문 속 괄호와 치환의 끝을 판정기가 셸과 같게 가를 수 없다"
+                          "(here-doc 을 치환 밖으로 빼라)")
+        if s.startswith("<<<", j):
+            j += 3
+            at_ws = False
+            continue
+        if at_ws and re.match(r"case(?=[ \t\n;])", s[j:]):
+            return None, "치환 안의 `case` — `x)` 를 치환의 끝과 가를 수 없다(치환 밖으로 빼라)"
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return j, None
+        at_ws = ch in " \t;&|\n("
+        j += 1
+    return None, "짝이 맞지 않는 치환 `$(`·`<(`·`>(`"
+
+
+def _arith_close(s, i):
+    """`$((` 다음 자리 i 부터 산술의 닫는 `))` 의 **둘째** `)` 위치(괄호 깊이만 센다 · `<<` 는 시프트)."""
+    depth = 2
+    j = i
+    while j < len(s):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j if s[j - 1] == ")" else None
+        j += 1
+    return None
+
+
+def _backtick_close(s, i):
+    """(end_index|None, err|None) — 백틱 본문의 닫는 백틱(이스케이프되지 않은 것)."""
+    n = len(s)
+    j = i
+    while j < n:
+        if s[j] == "\\":
+            j += 2
+            continue
+        if s[j] == "`":
+            return j, None
+        j += 1
+    return None, "짝이 맞지 않는 백틱"
+
+
+def _backtick_body(raw):
+    """백틱 본문의 bash 규칙 벗기기 — `\\$` `\\\\` `\\`` 만 앞 백슬래시를 지운다(그 밖은 그대로)."""
+    out = []
+    j = 0
+    while j < len(raw):
+        if raw[j] == "\\" and j + 1 < len(raw) and raw[j + 1] in "$`\\":
+            out.append(raw[j + 1])
+            j += 2
+            continue
+        out.append(raw[j])
+        j += 1
+    return "".join(out)
+
+
+def substitution_bodies(command, hd=False):
+    """(bodies, err) — 셸이 **명령으로 실행하는** 치환 본문: `$(…)`(따옴표 밖·큰따옴표 안) · 백틱(같음) ·
+    `<(…)`·`>(…)`(따옴표 밖). 작은따옴표 안은 치환이 없다. `$((…))` 산술은 명령이 아니므로 본문이 아니고,
+    그 안의 치환만 따로 찾는다. 짝 불일치·치환 안 here-doc·`case` = err(호출측이 거부).
+    `hd=True` = **비인용 here-doc 본문**: 따옴표는 글자일 뿐이고 `$(`·백틱만 산다(큰따옴표 안과 같은 규칙)."""
+    s = command or ""
+    n = len(s)
+    bodies = []
+    quote = '"' if hd else None
+    at_ws = True
+    j = 0
+    while j < n:
+        ch = s[j]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            j += 1
+            continue
+        if ch == "\\":
+            j += 2
+            at_ws = False
+            continue
+        if ch == '"':
+            if not hd:
+                quote = None if quote == '"' else '"'
+            at_ws = False
+            j += 1
+            continue
+        if quote is None and ch == "'":
+            quote = "'"
+            at_ws = False
+            j += 1
+            continue
+        if quote is None and ch == "#" and at_ws:
+            while j < n and s[j] != "\n":
+                j += 1
+            continue
+        if s.startswith("$((", j):
+            k = _arith_close(s, j + 3)               # 산술은 명령이 아니다 — 안의 치환만 재귀로 찾는다
+            if k is None:
+                return None, "짝이 맞지 않는 산술 `$((`"
+            inner, ierr = substitution_bodies(s[j + 3:k - 1])
+            if ierr:
+                return None, ierr
+            bodies.extend(inner)
+            j = k + 1
+            continue
+        opener = None
+        if s.startswith("$(", j):
+            opener = 2
+        elif quote is None and (s.startswith("<(", j) or s.startswith(">(", j)):
+            opener = 2
+        if opener:
+            k, err = _subst_close(s, j + opener, ")")
+            if err or k is None:
+                return None, err or "짝이 맞지 않는 치환"
+            bodies.append(s[j + opener:k])
+            j = k + 1
+            at_ws = False
+            continue
+        if ch == "`":
+            k, err = _backtick_close(s, j + 1)
+            if err or k is None:
+                return None, err or "짝이 맞지 않는 백틱"
+            bodies.append(_backtick_body(s[j + 1:k]))
+            j = k + 1
+            at_ws = False
+            continue
+        at_ws = quote is None and ch in " \t;&|\n"
+        j += 1
+    if quote == "'":
+        return None, "짝이 맞지 않는 작은따옴표"
+    return bodies, None
+
+
 def _tokenize(command):
     """셸 토큰 목록. 파싱 실패는 None(호출측이 fail-closed 로 읽는다).
 
@@ -1600,6 +2045,32 @@ def bash_write_reason(command, _depth=0):
     _az = ansi_c_quote_hazard(command)
     if _az:
         return True, _az
+    # ★F2(v0152-gate): bash 와 zsh(좌석 Bash 도구 셸)가 다르게 읽는 철자는 판정이 아니다.
+    _dz = shell_divergence_hazard(command)
+    if _dz:
+        return True, _dz
+    # ★치환 본문 재귀(v0152-gate · codex 1R B-1): `<(…)`·`>(…)`·백틱·큰따옴표 안 `$(…)` 의 본문은 셸이
+    #   **명령으로 실행**하는데 종전 토큰 판정은 그 안을 보지 않았다(실측: reviewer 통과 + bash·zsh 실행).
+    #   본문마다 같은 판정기를 새 셸 문맥으로 다시 돌린다(`-c` 재귀와 같은 깊이 상한). 기존 판정은
+    #   그대로 두고 덧붙인다 — 결과는 엄해질 뿐이다.
+    # here-doc 본문: 인용 구분자 본문은 데이터(치환 없음) → 지우고, 비인용 본문은 치환만 찾는다(지우개가 종결 줄을
+    # 못 찾으면 아무것도 지우지 않는다 = 전부 셸 글로 본다 · 닫히는 쪽).
+    _hd_text, _hd_bodies = heredoc_blank(command)
+    _sb, _serr = substitution_bodies(_hd_text)
+    for _hb in _hd_bodies:
+        if _serr:
+            break
+        _more, _serr = substitution_bodies(_hb, hd=True)
+        _sb = (_sb or []) + (_more or [])
+    if _serr:
+        return True, "치환 판정 불능: %s" % _serr
+    for _body in _sb:
+        if _depth + 1 > NESTED_SHELL_MAX_DEPTH:
+            return True, ("치환이 %d겹을 넘는다 — 판정기가 끝까지 따라갈 수 없으면 거부다"
+                          % NESTED_SHELL_MAX_DEPTH)
+        _w, _why = bash_write_reason(_body, _depth + 1)
+        if _w:
+            return True, "치환 안의 명령이 쓰기다 — %s" % (_why or _body.strip()[:80])
     # ★triage T5: 인용된 리다이렉트 문자를 연산자로 읽어 **다음 토큰을 삼키던** 갈래도 여기서
     #   닫는다 — `cso_prepare` 가 인용 출처를 토큰까지 들고 간다(구두점 센티널).
     prepared, _perr = cso_prepare(command)
@@ -1631,6 +2102,10 @@ def bash_write_reason(command, _depth=0):
             i += 1
             continue
         if cmd_pos:
+            if _txt(tok) in ZSH_ONLY_PREFIXES:
+                # ★F2(v0152-gate): zsh 전용 낱말은 뒤 낱말·문자열을 실행하거나 셸이 읽는 법을 바꾼다(bash 엔 없음).
+                return True, ("zsh 전용 낱말 `%s` 는 뒤 낱말을 실행하거나 셸이 읽는 법을 바꾼다 — 판정기가 "
+                              "따라갈 수 없어 거부한다" % _txt(tok))
             name = tok.split("=", 1)[0]
             if "=" in tok and name and name.replace("_", "").isalnum():
                 # ★R2 minor(claude 리뷰어 실증): 선행 할당은 **도구가 보는 문맥**을 바꾼다.
@@ -2038,6 +2513,9 @@ def cso_split(command, ctx=None):
     _hz = cso_expansion_hazard(command)
     if _hz:
         return None, None, _hz
+    _dz = shell_divergence_hazard(command)      # ★F2(v0152-gate)
+    if _dz:
+        return None, None, _dz
     prepared, _perr = cso_prepare(command)
     if _perr:
         return None, None, _perr
@@ -2957,6 +3435,15 @@ def main():
     roles = [r for r in (role, alt) if r]
     if alt and alt == role:
         roles = [role]
+    # ★조회 실패 + 후보 없음(v0152-gate · codex 2R-3 · master#af2f6f65): 주소 있는 surface 인데 역할을 모른다.
+    #   읽기 전용 도구는 통과 · 변이 가능 요청(Bash · 편집 도구)만 보류한다(데몬이 죽어도 좌석 전부가 멈추지
+    #   않게 — 가용성과 안전의 균형). 끄는 스위치 = CAPGATE_LOOKUP_FAIL_OPEN=1(종전 = 무역할 통과).
+    if (not roles and os.environ.get("CAPGATE_ROLE_SOURCE", "") == "lookup-failed"
+            and os.environ.get("CAPGATE_LOOKUP_FAIL_OPEN", "") != "1"
+            and (tool == "Bash" or tool in MUTATION_TOOLS)):
+        emit_deny("[능력 게이트] 역할 조회 실패 — 이 좌석의 역할을 데몬에게 확인하지 못해 변이 가능한 도구(%s)를 "
+                  "보류한다. 판정 불능은 통과가 아니다 — 데몬 상태를 확인하라(`cys status`)" % tool)
+        return
     ctx = None
     warn_msg = None
     pending_warn = None

@@ -1761,5 +1761,31 @@ class StdinHeredocScriptR1(ShellDivergenceF2):
         self.assertIsNone(ns["heredoc_docs"]("sh <<'EOF'\nls"))       # 종결 줄 없음
 
 
+
+_REPORT_TPL = "~/.claude/channels/inbox-append.sh 'worker-4@surface:1' <<'EOF'\n%s\nEOF"
+
+
+class HeredocBodyDataR1(ShellDivergenceF2):
+    """검증 r1 고침(869 R-2): 이 가지가 더한 토큰 규칙(예약어 · zsh 전용 낱말 · 셸 표준 입력)은 here-doc **본문**(데이터)에
+    걸지 않는다 — 보고 통로 `inbox-append.sh … <<'EOF'` 의 `(sh)`·`noglob`·`then …` 은 기준판처럼 통과.
+    단 본문 밖 글에 셸 실행기·eval·`.`·치환 등이 있으면(본문이 다른 길로 스크립트가 됨) 나누지 않는다(직전 판 그대로)."""
+
+    BYPASS = [
+        ("bash -c \"$(cat)\" 본문 if/then", "bash -c \"$(cat)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("eval \"$(cat)\" 본문 if/then", "eval \"$(cat)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        (". /dev/stdin 본문 if/then", ". /dev/stdin <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("cat | sh 본문 if/then", "cat <<'EOF' | sh\nif true; then touch {T}; fi\nEOF"),
+        ("sh 표준 입력 본문 if/then", "sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+    ]
+    KEEP = [(b, _REPORT_TPL % b) for b in ("x (sh) y", "(bash)", "a(zsh)b", "noglob 언급", "결과 (sh) noglob",
+                                      "then touch 는 안 함", "if 조건 then 결과 do 반복 ! 부정")]
+    test_cso_divergent_forms_denied = None
+
+    def test_keep_exit_zero(self):
+        """통과는 판정기가 **끝까지 돈 통과**(rc 0)여야 한다 — 판정기 예외(rc 1)는 하네스에서 통과처럼 보인다."""
+        bad = [(n, r.rc, r.err[-120:]) for n, c in self.KEEP for r in [self._run(c)] if r.rc != 0 or r.denied]
+        self.assertEqual(bad, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

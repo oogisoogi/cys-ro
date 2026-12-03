@@ -2129,7 +2129,13 @@ def _eval_script(tokens, i):
     return " ".join(parts), j
 
 
-def bash_write_reason(command, _depth=0):
+# 본문 밖 글에 이것이 있으면 here-doc 본문이 스크립트로 쓰일 수 있다(869 R-2 나눠 판정의 예외 · 낱말 경계 · `.sh` 꼬리 제외).
+_HEREDOC_BODY_MAY_RUN = re.compile(
+    r"(?:^|[^A-Za-z0-9_.-])(?:%s|eval|source|exec|xargs|busybox|env|command|builtin|nohup|timeout|sudo|su|osascript)"
+    r"(?:[^A-Za-z0-9_-]|$)|\$\(|`|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)" % "|".join(sorted(SHELL_EXECUTORS)))
+
+
+def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
     """(write: bool, why|None) — `bash_has_write` 의 **사유를 잃지 않는** 판(R2 minor).
 
     ★왜 사유가 필요한가(claude 리뷰어): reviewer 경로의 deny 문면은 "producer 산출물 수정 금지"
@@ -2189,6 +2195,21 @@ def bash_write_reason(command, _depth=0):
         # 따옴표 불일치·영폭 문자 등 — fail-closed(변형으로 간주)
         return True, ("토큰화 실패(따옴표 짝·비가시 문자) — 판정기가 보는 명령과 셸이 실행하는 "
                       "명령이 갈릴 수 있으면 거부다")
+    # ★검증 r1 고침(869 R-2): 이 가지가 더한 토큰 규칙(예약어 뒤 명령 자리 · zsh 전용 낱말 · 셸 표준 입력)이 here-doc
+    #   **본문**(셸이 실행하지 않는 데이터 — 보고 통로 `inbox-append.sh … <<'EOF'`)의 `(sh)`·`noglob`·`then …` 에 걸려
+    #   기준판이 통과시키던 보고를 막았다. 두 번 판정한다: ⓐ원문 = 종전 규칙만(본문 줄을 명령으로 읽는 종전의 보수 판정
+    #   그대로) ⓑ본문을 지운 글 = 새 규칙 포함 전부. 셸에 넘기는 본문은 ⓑ의 표준 입력 판정이 원문의 본문을 재판정한다.
+    #   지우개가 본문을 못 찾으면(종결 줄 없음) 두 글이 같아 한 번(새 규칙 포함)만 판정 = 직전 판 그대로.
+    #   ★단 본문이 **다른 길로 스크립트가 될 수 있으면**(본문 밖 글에 셸 실행기·eval·source·`.`·exec·xargs·치환·백틱 —
+    #   `bash -c "$(cat)" <<'EOF'` · `eval "$(cat)"` · `. /dev/stdin` 실측: 나눠 판정하면 본문의 `if …; then touch` 가 통과)
+    #   나누지 않는다 = 본문 줄에도 새 규칙(직전 판 그대로 · 보수).
+    if _new_rules:
+        _blank = heredoc_blank(command)[0]
+        if _blank != command and not _HEREDOC_BODY_MAY_RUN.search(_blank):
+            _w1, _why1 = bash_write_reason(command, _depth, _new_rules=False)
+            if _w1:
+                return True, _why1
+            return bash_write_reason(_blank, _depth, _new_rules=True, _doc_src=command)
 
     cmd_pos = True
     last_sep = ""
@@ -2213,16 +2234,16 @@ def bash_write_reason(command, _depth=0):
             continue
         if cmd_pos:
             _rw = _txt(tok)
-            if _rw in RESERVED_KEEP_CMD_POS:          # ★합침: 예약어 뒤는 다시 명령 자리
+            if _new_rules and _rw in RESERVED_KEEP_CMD_POS:          # ★합침: 예약어 뒤는 다시 명령 자리
                 i += 1
                 if _rw == "time":
                     while i < n and _txt(tokens[i]) in ("-p", "--"):
                         i += 1
                 continue
-            if _rw == "function":                     # `function 이름 {` — 이름을 건너뛰고 명령 자리 유지
+            if _new_rules and _rw == "function":      # `function 이름 {` — 이름을 건너뛰고 명령 자리 유지
                 i += 2
                 continue
-            if _txt(tok) in ZSH_ONLY_PREFIXES:
+            if _new_rules and _txt(tok) in ZSH_ONLY_PREFIXES:
                 # ★F2(v0152-gate): zsh 전용 낱말은 뒤 낱말·문자열을 실행하거나 셸이 읽는 법을 바꾼다(bash 엔 없음).
                 return True, ("zsh 전용 낱말 `%s` 는 뒤 낱말을 실행하거나 셸이 읽는 법을 바꾼다 — 판정기가 "
                               "따라갈 수 없어 거부한다" % _txt(tok))
@@ -2306,7 +2327,8 @@ def bash_write_reason(command, _depth=0):
                     i = nxt
                     cmd_pos = False
                     continue
-                _stdin_why = _shell_stdin_verdict(tokens, i, nxt, last_sep, _depth, command)   # ★합침: 표준 입력 스크립트
+                _stdin_why = (_shell_stdin_verdict(tokens, i, nxt, last_sep, _depth, _doc_src or command)
+                              if _new_rules else None)   # ★합침: 표준 입력 스크립트(869 R-2: 본문을 지운 글에서만)
                 if _stdin_why:
                     return True, _stdin_why
                 cmd_pos = False

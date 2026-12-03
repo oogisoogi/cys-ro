@@ -2149,7 +2149,7 @@ def _eval_script(tokens, i):
 # 본문 밖 글에 이것이 있으면 here-doc 본문이 스크립트로 쓰일 수 있다(869 R-2 나눠 판정의 예외 · 낱말 경계 · `.sh` 꼬리 제외).
 _HEREDOC_BODY_MAY_RUN = re.compile(
     r"(?:^|[^A-Za-z0-9_.-])(?:%s|eval|source|exec|xargs|busybox|env|command|builtin|nohup|timeout|sudo|su|osascript)"
-    r"(?:[^A-Za-z0-9_-]|$)|\$\(|`|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)" % "|".join(sorted(SHELL_EXECUTORS)))
+    r"(?:[^A-Za-z0-9_-]|$)|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)" % "|".join(sorted(SHELL_EXECUTORS)))
 
 
 # ★검증 r2 고침(codex 코드 2R 막음 1 · master#8c4aac9d): here-doc 본문을 **자료**로 보는 것은 받는 명령이 「본문을
@@ -2186,6 +2186,8 @@ def _heredoc_consumers_all_data(blank):
             head = t
         if t in ("<<", "<<-"):
             seen = True
+            if head is None or head in ("<<", "<<-"):
+                return False                  # 받는 명령을 못 정함 = 판정 불능 → 나누지 않음
             ok = (os.path.basename(head) in HEREDOC_DATA_CONSUMERS
                   or any(head.endswith(x) for x in HEREDOC_DATA_TOOL_TAILS))
             if not ok:
@@ -2265,7 +2267,8 @@ def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
     #   그대로) ⓑ본문을 지운 글 = 새 규칙 포함 전부. 셸에 넘기는 본문은 ⓑ의 표준 입력 판정이 원문의 본문을 재판정한다.
     #   지우개가 본문을 못 찾으면(종결 줄 없음) 두 글이 같아 한 번(새 규칙 포함)만 판정 = 직전 판 그대로.
     #   ★(검증 r2 · 막음 1) 나누는 것은 here-doc 을 받는 명령이 전부 자료 소비자일 때만(_heredoc_consumers_all_data) —
-    #   아래 실행 길 열거(_HEREDOC_BODY_MAY_RUN)는 그 위에 겹친 보조 방어로만 남는다.
+    #   아래 실행 길 열거(_HEREDOC_BODY_MAY_RUN)는 그 위에 겹친 보조 방어로만 남는다(`$(`·백틱은 뺌 — 869 r2: 보고 앞의
+    #   `echo "$(…)"` 때문에 60일 실제 보고가 계속 거부됐다 · `$(cat)` 류 소비는 받는 명령이 허용 목록 밖이라 이미 안 나뉜다).
     #   ★단 본문이 **다른 길로 스크립트가 될 수 있으면**(본문 밖 글에 셸 실행기·eval·source·`.`·exec·xargs·치환·백틱 —
     #   `bash -c "$(cat)" <<'EOF'` · `eval "$(cat)"` · `. /dev/stdin` 실측: 나눠 판정하면 본문의 `if …; then touch` 가 통과)
     #   나누지 않는다 = 본문 줄에도 새 규칙(직전 판 그대로 · 보수).

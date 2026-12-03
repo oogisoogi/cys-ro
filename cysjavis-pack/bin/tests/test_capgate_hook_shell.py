@@ -1835,12 +1835,23 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         ("sqlite3 본문 if/then", "sqlite3 db <<'EOF'\nif true; then touch {T}; fi\nEOF"),
         ("cat 을 파이프로 넘김", "cat <<'EOF' | node\nif true; then touch {T}; fi\nEOF"),
         ("보고 통로 이름만 같은 남의 파일", "/tmp/inbox-append.sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $0", "$0 <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $SHELL", "$SHELL <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $BASH", "$BASH <<'EOF'\n{ touch {T}; }\nEOF"),
+        ("869 N-1 \"$0\" !", "\"$0\" <<'EOF'\n! touch {T}\nEOF"),
+        ("869 N-1 ${SHELL} for", "${SHELL} <<'EOF'\nfor x in 1; do touch {T}; done\nEOF"),
+        ("869 N-1 \"$0\" -s", "\"$0\" -s <<'EOF'\nfor x in 1; do touch {T}; done\nEOF"),
+        ("869 N-1 $0 -s noglob", "$0 -s <<'EOF'\nnoglob touch {T}\nEOF"),
+        ("$(cat) 를 인자로 쓰는 보고 통로", "~/.claude/channels/inbox-append.sh \"$(sh)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("받는 명령 없는 here-doc", "<<'EOF' sh\nif true; then touch {T}; fi\nEOF"),
     ]
     KEEP = [
         ("보고 통로 inbox-append", _REPORT_TPL % "x (sh) noglob then touch"),
         ("master-send", "cd ~/axdev && ~/.claude/channels/master-send.sh surface:1 - <<'EOF'\n(bash) noglob\nEOF"),
         ("cat > 파일", "cat <<'EOF' > /tmp/n.md\nnoglob (sh)\nEOF"),
         ("cat 화면으로", "cat <<'EOF'\nthen (zsh) noglob\nEOF"),
+        ("869 r2 60일 실제 꼴(앞에 echo \"$(…)\")", "S=1; echo \"n: $(ls | wc -l)\"\n" + _REPORT_TPL % "결과 (sh) 끝"),
+        ("보낸 뒤 도착 확인 꼴", _REPORT_TPL % "결과 (sh) noglob" + "\necho \"$(tail -1 ~/.cys/cmux-inbox.md)\""),
     ]
     test_cso_divergent_forms_denied = None
     test_property_gate_pass_implies_no_shell_effect = None

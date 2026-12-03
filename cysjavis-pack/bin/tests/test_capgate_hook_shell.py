@@ -1701,5 +1701,33 @@ class CommentStartOneDefinitionR1(ShellDivergenceF2):
         self.assertEqual(k, len(s) - 1)
 
 
+
+class StdinHeredocScriptR1(ShellDivergenceF2):
+    """검증 r1 고침(codex 코드 1R 1): 셸(`sh`·`bash -s`…)의 표준 입력 here-doc 본문 = 새 스크립트 → 같은 판정기로 재판정.
+    비인용 본문의 `$`·백틱·역슬래시 = 바깥 셸이 먼저 펼친다 → 셸이 받을 글자를 확정할 수 없어 거부."""
+
+    BYPASS = [
+        ("sh 인용 본문 큰따옴표 안 $()", "sh <<'EOF'\necho \"$(touch {T})\"\nEOF"),
+        ("bash -s 인용 본문 백틱", "bash -s <<'EOF'\necho `touch {T}`\nEOF"),
+        ("zsh 인용 본문 <()", "zsh <<'EOF'\ncat <(touch {T})\nEOF"),
+        ("sh <<- 탭 인용 본문", "sh <<-'EOF'\n\techo \"$(touch {T})\"\n\tEOF"),
+        ("sh 비인용 본문 \\$( 펼침", "sh <<EOF\necho \"\\$(touch {T})\"\nEOF"),
+        ("sh 비인용 본문 변수", "X='touch {T}'; sh <<EOF\n$X\nEOF"),
+        ("앞 here-doc 은 cat · 뒤 것이 sh", "cat <<'A' >/dev/null\nx\nA\nsh <<'B'\necho \"$(touch {T})\"\nB"),        ("종결 줄 없는 here-doc(셸은 파일 끝까지 실행)", "sh <<'EOF'\necho \"$(touch {T})\""),
+    ]
+    KEEP = [
+        ("sh 인용 본문 읽기 치환", "sh <<'EOF'\necho \"$(date)\"\nEOF"),
+        ("sh 인용 본문 읽기", "sh <<'EOF'\nls\nEOF"),
+        ("bash 비인용 본문 글자뿐", "bash <<EOF\nls -la\nEOF"),
+        ("cat 인용 본문 치환 글자(데이터)", "cat <<'EOF'\necho \"$(touch /x/a.py)\"\nEOF"),
+    ]
+    test_cso_divergent_forms_denied = None
+
+    def test_heredoc_docs_order_and_quote(self):
+        ns = _gate_ns()
+        self.assertEqual(ns["heredoc_docs"]("cat <<'A' <<B\na\nA\nb $x\nB"), [("a", False), ("b $x", True)])
+        self.assertIsNone(ns["heredoc_docs"]("sh <<'EOF'\nls"))       # 종결 줄 없음
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

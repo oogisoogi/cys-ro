@@ -1556,7 +1556,19 @@ _PAREN_OK_BEFORE = set(" \t\n;&|(<>$`")
 
 
 def heredoc_blank(command):
-    """(text, unquoted_bodies) — here-doc 본문을 지운 사본(줄 수 보존)과 **비인용 구분자** 본문 목록.
+    """`_heredoc_scan` 의 (text, unquoted_bodies)."""
+    return _heredoc_scan(command)[:2]
+
+
+def heredoc_docs(command):
+    """[(본문, 비인용?)…] 선언 차례 · 종결 줄을 하나라도 못 찾으면 None(검증 r1 고침 · codex 코드 1R 1 —
+    셸 표준 입력으로 들어가는 here-doc 본문을 새 스크립트로 판정할 때 쓴다)."""
+    _t, _u, docs, ok = _heredoc_scan(command)
+    return docs if ok else None
+
+
+def _heredoc_scan(command):
+    """(text, unquoted_bodies, docs, ok) — here-doc 본문을 지운 사본(줄 수 보존)과 **비인용 구분자** 본문 목록.
 
     셸 해석 갈림 판정(`shell_divergence_hazard`)에서만 쓴다 — 본문은 두 셸 모두 글롭·주석·낱말 해석을 하지
     않는 데이터다. 기존 쓰기 판정은 이 함수를 쓰지 않는다(지우개가 틀려도 기존 방어는 그대로).
@@ -1575,6 +1587,7 @@ def heredoc_blank(command):
     out = []
     last = 0
     bodies = []
+    docs = []
     while i < n:
         ch = s[i]
         if esc:
@@ -1651,7 +1664,7 @@ def heredoc_blank(command):
                     e = n if e < 0 else e
                     line = s[k:e]
                     if (line.lstrip("\t") if strip else line) == d:
-                        spans.append((bs, e, unquoted))
+                        spans.append((bs, e, unquoted, k))     # k = 종결 줄 머리
                         k = e + 1
                         found = True
                         break
@@ -1659,12 +1672,13 @@ def heredoc_blank(command):
                         break
                     k = e + 1
                 if not found:
-                    return command, []
+                    return command, [], [], False
             pending = []
-            for a, b, unquoted in spans:
+            for a, b, unquoted, t in spans:
                 out.append(s[last:a])
                 out.append("\n" * s.count("\n", a, b))
                 last = b
+                docs.append((s[a:max(a, t - 1)], unquoted))   # 본문만(종결 줄·그 앞 개행 제외)
                 if unquoted:
                     bodies.append(s[a:b])
             i = k
@@ -1673,9 +1687,9 @@ def heredoc_blank(command):
         at_ws = ch in WORD_START_AFTER
         i += 1
     if pending:
-        return command, []
+        return command, [], [], False
     out.append(s[last:])
-    return "".join(out), bodies
+    return "".join(out), bodies, docs, True
 
 
 def shell_divergence_hazard(command):
@@ -2036,7 +2050,7 @@ def _nested_shell_script(tokens, i):
 RESERVED_KEEP_CMD_POS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
 
 
-def _shell_stdin_verdict(tokens, i, j, last_sep, _depth):
+def _shell_stdin_verdict(tokens, i, j, last_sep, _depth, command=None):
     """(deny_reason|None) — 셸 실행기(`sh`·`bash`…)가 `-c` 없이 **표준 입력에서 스크립트를 읽는** 세그먼트.
 
     ★범위 밖 합침(codex 1R R-8 계약): `<<<` 다음 **글자 그대로의 낱말**은 같은 판정기로 재귀(`printf ok` 통과 ·
@@ -2069,7 +2083,23 @@ def _shell_stdin_verdict(tokens, i, j, last_sep, _depth):
             k += 2
             continue
         if op in ("<<", "<<-"):
-            saw_input = True                  # 본문 줄은 종전 판정이 명령으로 본다
+            saw_input = True                  # 본문 줄은 종전 판정이 명령으로도 본다(그대로)
+            # ★검증 r1 고침(codex 코드 1R 1): 바깥 셸에게 인용 본문은 데이터지만 **이 셸에게는 새 스크립트**다 —
+            #   본문 속 `"$(…)"`·백틱·`<(…)` 이 실행된다(실측: 기준판·직전 판 통과 + bash·zsh 실행). 그래서 이 명령의
+            #   here-doc 본문을 **전부** 같은 판정기로 다시 돈다(어느 본문이 이 셸의 것인지 가리지 않는다 = 엄해질 뿐).
+            #   비인용 본문의 `$`·백틱·`\` 는 바깥 셸이 먼저 바꿔 넣어 셸이 받을 글자를 확정할 수 없다 → 거부.
+            docs = heredoc_docs(command) if command is not None else None
+            if not docs:
+                return "셸의 표준 입력 here-doc 본문을 판정기가 찾지 못했다 — 실행될 스크립트를 볼 수 없으면 거부다"
+            if _depth + 1 > NESTED_SHELL_MAX_DEPTH:
+                return "중첩 셸 깊이 상한(%d) 초과 — 판정기가 끝까지 볼 수 없으면 거부다" % NESTED_SHELL_MAX_DEPTH
+            for _body, _unq in docs:
+                if _unq and any(c in _body for c in "$`\\"):
+                    return ("셸에 넘기는 비인용 here-doc 본문에 `$`·백틱·`\\` 가 있다 — 바깥 셸이 먼저 펼쳐 셸이 받을 "
+                            "스크립트를 확정할 수 없다(구분자를 'EOF' 로 인용하라)")
+                _w, _why = bash_write_reason(_body, _depth + 1)
+                if _w:
+                    return "셸에 here-doc 으로 넘기는 스크립트가 변형이다: %s" % _why
             k += 2
             continue
         if op == "<" or op == "<>":
@@ -2268,7 +2298,7 @@ def bash_write_reason(command, _depth=0):
                     i = nxt
                     cmd_pos = False
                     continue
-                _stdin_why = _shell_stdin_verdict(tokens, i, nxt, last_sep, _depth)   # ★합침: 표준 입력 스크립트
+                _stdin_why = _shell_stdin_verdict(tokens, i, nxt, last_sep, _depth, command)   # ★합침: 표준 입력 스크립트
                 if _stdin_why:
                     return True, _stdin_why
                 cmd_pos = False

@@ -328,6 +328,32 @@ START_GATE_EXCEPTION_TOKENS = [
 RESTORE_PRIORITY_RE = re.compile(r"\[RESTORE\][^\n]{0,100}우선")
 
 
+# ─────────── ⑧ 카드 8(원작자 0.15.2 노트 5절) — 0 아닌 종료코드가 답인 명령은 숫자로 찍는다 ───────────
+RC_FORM = '; echo "rc=$?"'
+RC_RULE = '`명령; echo "rc=$?"`'
+# 원작자가 꼴을 붙인 MASTER 6줄의 명령(우리 줄 번호 192·198·401·622·643·711 · 8bb196923 대조).
+RC_MASTER_CMDS = (
+    'javis_orchestra.py" check',
+    'javis_orchestra.py" next-action',
+    'javis_resource_gate.py" check',
+    'cys cycle-agent --role <역할> --fire <경보의 fire=> --detach',
+    'cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>',
+    'javis_orchestra.py" gate-status --task "<T>"',
+)
+
+
+def rc_form_missing(text, cmds):
+    """꼴이 안 붙은 명령 목록(빈 목록 = 통과) — 새 꼴 부재 또는 옛 꼴(명령 바로 뒤 백틱) 잔존."""
+    return [c for c in cmds if (c + RC_FORM + "`") not in text or (c + "`") in text]
+
+
+def cso_rc_unsafe(cso_text, gate_text):
+    """CSO 지침이 rc 꼴을 시키는데 CSO 능력 관문이 그 꼴을 모르면 참 — 관문이 `rc=$?` 를 값 모를 변수로
+    보고 거부해 CSO 의 순환 명령이 막힌다(2026-12-03 실측 128쌍 중 cso 8쌍 deny). 원작자는 관문에
+    print_rc_core 를 짝으로 넣었다(v0.15.2 role-capability-gate.sh:3043)."""
+    return (RC_FORM + "`") in cso_text and "def print_rc_core" not in gate_text
+
+
 def start_gate_missing(text, header):
     """U13 착수 게이트 정본 절 — 부재 목록(빈 목록 = 통과).
     header = 그 문서의 절 헤더 리터럴. 헤더가 없으면(MU10 재현) 이하 토큰 검사는 생략하고
@@ -457,6 +483,19 @@ try:
           and "상태는 ① 이 이름 대는 자기 TODO 에 쓴다." in worker
           and "round/SESSION_STATE.md` 에 쓴다" not in worker, "드레인 절 저장 자리")
 
+    # ─────────── ⑧ 카드 8 — 종료코드를 숫자로 찍는 꼴(TICKET=cysr-1122-v0152-pack-1203) ───────────
+    gate_src = read(os.path.join(HOOKS, "role-capability-gate.sh"))
+    _rc_miss = rc_form_missing(master, RC_MASTER_CMDS)
+    check("8a MASTER 6줄 명령 끝에 `; echo \"rc=$?\"` (옛 꼴 잔존 0)", not _rc_miss, "부재: %s" % _rc_miss)
+    _rc_rule_miss = [n for n, t in (("MASTER", master), ("WORKER", worker),
+                                    ("MASTER_CORE", read(os.path.join(DIRECTIVES, "MASTER_CORE.md"))),
+                                    ("CEO_CORE", read(os.path.join(DIRECTIVES, "CEO_CORE.md"))))
+                     if RC_RULE not in t]
+    check("8b 일반 규칙(`명령; echo \"rc=$?\"`)이 MASTER·WORKER 지침과 두 CORE 요지에 실재", not _rc_rule_miss,
+          "부재: %s" % _rc_rule_miss)
+    check("8c CSO 지침의 rc 꼴은 CSO 관문이 그 꼴을 받아들일 때만(print_rc_core 실재)",
+          not cso_rc_unsafe(cso, gate_src), "CSO 지침이 관문이 막는 꼴을 시킨다")
+
     # ─────────── ⑥ ★음성 대조(계측 타당성) ───────────
     # 각 축을 무력화한 변조 사본이 **같은 판정 함수**에서 실패해야 한다.
     m_rev = re.sub(r"## 1-1\..*?(?=## 2\. 엄격 제약)", "", reviewer, flags=re.S)
@@ -543,6 +582,16 @@ try:
         check("6r 변조⑪ 머리글을 남긴 **절반 잘림**본은 ⑤b 의 길이·해시 arm 에서 죽는다",
               bool(_tv) and all("머리글 부재" not in v for v in _tv),
               "판별 arm 이 하중을 지지 않는다: %s" % _tv)
+
+    # ★변조⑫⑬ — ⑧ 축의 계측 타당성(카드 8).
+    _m_rc = master.replace(RC_MASTER_CMDS[1] + RC_FORM + "`", RC_MASTER_CMDS[1] + "`", 1)
+    check("6s 변조⑫ MASTER next-action 줄을 옛 꼴로 되돌리면 8a 가 잡는다",
+          _m_rc != master and rc_form_missing(_m_rc, RC_MASTER_CMDS) == [RC_MASTER_CMDS[1]],
+          "변조본이 통과했다(계측 무효)")
+    _m_cso = cso.replace('javis_orchestra.py" check`', 'javis_orchestra.py" check' + RC_FORM + "`", 1)
+    check("6t 변조⑬ 관문 짝 없이 CSO 줄에 rc 꼴을 넣으면 8c 가 잡는다",
+          _m_cso != cso and cso_rc_unsafe(_m_cso, gate_src.replace("def print_rc_core", "def _x", 1)),
+          "변조본이 통과했다(계측 무효)")
 
     m_cso_leak = cso + "\n## 99. 착수 게이트 (변조 유입)\n" if cso else ""
     if m_cso_leak:

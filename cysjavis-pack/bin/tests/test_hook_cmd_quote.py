@@ -399,7 +399,8 @@ class ExecTargetGoldenR3(ExecTargetNotMentionR2):
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class LegacyRootDeadR5(_PackEnv):
     """r5 · 2(master 추가): 기준판이 지우던 옛 루트(_CYS_LEGACY_HOOK_ROOTS) 죽은 우리 줄 = 지금 판도 지움(writer 정확 꼴 ∧ 어휘
-    정규형 ∧ 파일 없음) · 옛 루트 산 줄 = 보존. Rust `hook_quote_tests::legacy_root_dead_*` 와 같은 golden 표."""
+    정규형 ∧ 파일 없음) · 옛 루트 산 줄 = 보존. r6 ①(master#7c13ef70): 옛 루트 정리 = 파이썬만(기준판과 같은 분담 ·
+    Rust 는 지우지 않음 = rs `rust_keeps_old_root_lines`) · golden legacy_root_vectors 는 파이썬 전용."""
 
     settings = RegistrarSamplesR1.settings
     ss = RegistrarSamplesR1.ss
@@ -429,6 +430,16 @@ class LegacyRootDeadR5(_PackEnv):
         self.assertTrue(ok)
         again, _ok = self.run_reg(got)                              # 멱등
         self.assertEqual(again, got)
+
+    def test_desired_none_same_as_baseline(self):
+        """r6 · ③(master#7c13ef70 · codex 5R 1): desired=None(Windows bash 없음 강등) 길 = 기준판 G10 술어 그대로 — 옛 루트 밖 빈칸 팩의
+        옛 정확 꼴 `sh <경로>` 는 기준판처럼 보존(카드 4 가 더했던 `or cmd == legacy` 가 기준판보다 넓게 지우던 것)."""
+        pack = os.path.join(self.root, "My Pack")
+        os.makedirs(os.path.join(pack, "hooks"))
+        os.environ["CYS_PACK_DIR"] = pack
+        line = "sh " + os.path.join(pack, "hooks", "x.sh")
+        kept, _have = PF._prune_stale_hook_entries([{"hooks": [{"type": "command", "command": line}]}], "x.sh", None)
+        self.assertEqual([h["command"] for e in kept for h in e["hooks"]], [line])
 
     def test_old_win_backslash_form_replaced_lookalikes_kept(self):
         """r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(기준판 G10 과 같은

@@ -3139,7 +3139,7 @@ def _rust_strip_comments_strings(src):
 #   병합기는 소망 글자를 먼저 확정한 뒤 정리 목록과 함께 `merge_desired_hooks_core_with` 로 위임(codex 코드 1R 7 · 한 락·한 원자 쓰기).
 _RUST_WRAPPER_ARGS_EXACT = frozenset({
     "settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
-    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),&stale,Some(pack_dir)",
+    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),&stale",
     "settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
     "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
 })
@@ -11191,6 +11191,10 @@ def h_seed_u21():
     vbody = _rust_fn_body_following_core(pk, vi, "verify_desired_hooks_registered_core", need)
     need("hook_registered_with_timeout_in(" in vbody,
          "⊇ 게이트가 집행 축과 다른 판정을 쓴다(스큐가 남은 디스크를 '충족'으로 보고한다)")
+    # r6 · ②(master#7c13ef70 · codex 5R 3): 위임 인자가 `unwrap_or_default()`(거부 = 빈 글자)이므로 core 의 빈 소망 거름이 곧
+    #   거짓 「등록됨」 방지다 — 거름을 지운 사본은 여기서 적색(단위 시험 verify_refused_pack_path_is_missing_not_registered 와 짝).
+    need(re.search(r"if\s+desired\s*\.\s*is_empty\s*\(\s*\)\s*\{\s*return\s+true\s*;", vbody) is not None,
+         "⊇ 게이트 core 에 빈 소망 글자 거름이 없다(경로 거부 = 빈 글자가 `\"command\": \"\"` 와 같아 거짓 「등록됨」)")
     notes.append("Rust 2축 판정 + 교체 경로 + ⊇ 게이트 동축")
 
     # ── ⓓ 롤백은 **마스터 한 손잡이**로 닫힌다 ───────────────────────────────

@@ -474,5 +474,5 @@
    "dead": false
   }
  ],
- "_doc_legacy_root": "r5 · 2(master 추가): 기준판 옛 루트(/.cys/ · /.config/cysjavis/ · /.aiterm/ · /cysjavis-pack/) × writer 정확 꼴(sh P · sh 'P') ∧ P 어휘 정규형 ∧ 파일 없음 = 죽은 줄(dead). 지금 팩 = /p/.cys/pack(그 경로는 C 판정이 맡아 여기선 false). 파이썬 _legacy_root_dead_cmd · Rust legacy_root_dead_cmd 가 같은 표를 읽는다."
+ "_doc_legacy_root": "r5 · 2(master 추가): 기준판 옛 루트(/.cys/ · /.config/cysjavis/ · /.aiterm/ · /cysjavis-pack/) × writer 정확 꼴(sh P · sh 'P') ∧ P 어휘 정규형 ∧ 파일 없음 = 죽은 줄(dead). 지금 팩 = /p/.cys/pack(그 경로는 C 판정이 맡아 여기선 false). 파이썬 전용(_legacy_root_dead_cmd) — r6 ①(master#7c13ef70): Rust 는 옛 루트 줄을 지우지 않는다(기준판 Rust = 추가만)."
 }

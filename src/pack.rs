@@ -1178,12 +1178,12 @@ pub fn awakening_hooks_missing_with_in(
     AWAKENING_HOOKS
         .iter()
         .filter(|h| {
-            !hook_registered_normalized_in(
-                root,
-                h.event,
-                &hook_command_for(lane_pack, h.script).unwrap_or_default(),   // 거부 = 빈 글자 = 미등록(닫히는 쪽)
-                windows_rules,
-            ) && !(windows_rules
+            // r6 · ②(master#7c13ef70 · codex 5R 3): 경로 거부 = 곧바로 누락 — 빈 글자를 정규화 비교에 넘기면 `"command": ""` 하나로
+            //   경고가 숨는다(이번 가지가 hook_command_for 를 Result 로 바꾸며 생긴 입구 · 기준판엔 없었음).
+            let Ok(want) = hook_command_for(lane_pack, h.script) else {
+                return true;
+            };
+            !hook_registered_normalized_in(root, h.event, &want, windows_rules) && !(windows_rules
                 && hook_registered_any_windows_launcher_in(
                     root,
                     h.event,
@@ -1327,7 +1327,6 @@ pub fn merge_desired_hooks(
         &|script| desired.get(script).cloned().unwrap_or_default(),
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
         &stale,
-        Some(pack_dir),
     )
 }
 
@@ -1433,65 +1432,6 @@ fn prune_legacy_hook_objects_in(root: &mut serde_json::Value, stale: &[(&str, St
     changed
 }
 
-/// r5 · 2(master 추가 · TICKET=cysr-1122-v0152-gate-1203): 기준판(8bb196923) 파이썬 `_CYS_LEGACY_HOOK_ROOTS` 그대로 —
-/// 그 옛 루트 아래 우리 훅 줄을 기준판은 지웠다(죽은 줄이 남으면 좌석을 띄울 때마다 훅 오류가 보인다).
-const LEGACY_HOOK_ROOTS: [&str; 4] = ["/.cys/", "/.config/cysjavis/", "/.aiterm/", "/cysjavis-pack/"];
-const LEGACY_ROOT_BAD_CHARS: &str = ";&|<>$`\"'\\(){}*?[]!#~";
-
-/// 옛 루트 죽은 줄인가 = writer 정확 꼴(`sh P` · `sh 'P'`) ∧ P 어휘 정규형(절대 · 빈·`.`·`..` 구성요소 없음) ∧ P 꼬리
-/// `/hooks/<script>` ∧ P 가 옛 루트 아래 ∧ 지금 팩 훅 폴더 밖(그쪽은 [`dead_legacy_hook_commands`] 의 C 가 맡음) ∧ P 없음
-/// (NotFound 만). 파이썬 `_legacy_root_dead_cmd` 와 같은 결론 · golden 표 `hook-ours-vectors.json` legacy_root_vectors.
-fn legacy_root_dead_cmd(cmd: &str, script: &str, pack_dir: &Path) -> bool {
-    let Some(rest) = cmd.strip_prefix("sh ") else { return false };
-    let p = if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') { &rest[1..rest.len() - 1] } else { rest };
-    if p.chars().any(|c| LEGACY_ROOT_BAD_CHARS.contains(c) || (c as u32) < 0x20 || c as u32 == 0x7f) {
-        return false;
-    }
-    if !p.starts_with('/') || p.starts_with("//") || p[1..].split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-        return false;
-    }
-    if !p.ends_with(&format!("/hooks/{script}")) || !LEGACY_HOOK_ROOTS.iter().any(|r| p.contains(r)) {
-        return false;
-    }
-    if p.starts_with(&format!("{}/", pack_dir.join("hooks").display())) {
-        return false;
-    }
-    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// `root` 의 각 소망 훅 이벤트에서 옛 루트 죽은 줄([`legacy_root_dead_cmd`]) hook **객체만** 지운다 — 이 정리로 hook 이
-/// 0개가 된 엔트리만 엔트리째 뺀다(파이썬 `_prune_stale_hook_entries` 와 같은 단위). 반환 = 바뀌었나. Windows = 무동작.
-fn prune_old_root_dead_in(root: &mut serde_json::Value, hooks: &[DesiredHook], pack_dir: &Path) -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    let mut changed = false;
-    for h in hooks {
-        let Some(arr) = root.get_mut("hooks").and_then(|x| x.get_mut(h.event)).and_then(|a| a.as_array_mut()) else {
-            continue;
-        };
-        let mut emptied = vec![false; arr.len()];
-        for (i, entry) in arr.iter_mut().enumerate() {
-            if let Some(hs) = entry.get_mut("hooks").and_then(|x| x.as_array_mut()) {
-                let before = hs.len();
-                hs.retain(|x| {
-                    !x.get("command").and_then(|c| c.as_str()).is_some_and(|c| legacy_root_dead_cmd(c, h.script, pack_dir))
-                });
-                if hs.len() != before {
-                    changed = true;
-                    emptied[i] = hs.is_empty();
-                }
-            }
-        }
-        let mut i = 0;
-        arr.retain(|_| {
-            i += 1;
-            !emptied[i - 1]
-        });
-    }
-    changed
-}
-
 /// 소망 훅 command 를 내는 함수(`script` → command).
 type DesiredCommandFn<'a> = &'a dyn Fn(&str) -> String;
 /// 같은 스크립트가 **인정 런처**로 이미 등록된 command 원문 전부(`root`·`event`·`script` → 원문들 · 설정 순서). unix = 늘 빈 목록.
@@ -1504,7 +1444,7 @@ fn merge_desired_hooks_core(
     desired_for: DesiredCommandFn<'_>,
     variant: LauncherVariantFn<'_>,
 ) -> Result<Vec<String>, String> {
-    merge_desired_hooks_core_with(settings_path, hooks, desired_for, variant, &[], None)
+    merge_desired_hooks_core_with(settings_path, hooks, desired_for, variant, &[])
 }
 
 /// [`merge_desired_hooks_core`] + 같은 읽고-쓰기 안의 옛 줄 정리(`stale` · 검증 r1 고침 · codex 코드 1R 7).
@@ -1514,7 +1454,6 @@ fn merge_desired_hooks_core_with(
     desired_for: DesiredCommandFn<'_>,
     variant: LauncherVariantFn<'_>,
     stale: &[(&str, String)],
-    old_root_pack: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     if std::fs::symlink_metadata(settings_path)
         .map(|m| m.file_type().is_symlink())
@@ -1542,10 +1481,7 @@ fn merge_desired_hooks_core_with(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
-    let mut pruned = prune_legacy_hook_objects_in(&mut root, stale);
-    if let Some(pack_dir) = old_root_pack {
-        pruned |= prune_old_root_dead_in(&mut root, hooks, pack_dir);
-    }
+    let pruned = prune_legacy_hook_objects_in(&mut root, stale);
     let mut added: Vec<String> = Vec::new();
     for h in hooks {
         let desired = desired_for(h.script);
@@ -16669,6 +16605,26 @@ mod hook_quote_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// r6 · ②(master#7c13ef70 · codex 5R 3): 각성 훅 기동 경고 판정도 경로 거부 = 누락 — `"command": ""` 로 경고가 숨지 않는다.
+    #[test]
+    fn awakening_refused_pack_path_is_missing() {
+        let pack = Path::new("/bad\u{1}pack");
+        let ev: Vec<serde_json::Value> = AWAKENING_HOOKS
+            .iter()
+            .map(|h| serde_json::json!([h.event, [{"hooks": [{"type": "command", "command": "", "timeout": 100000}]}]]))
+            .collect();
+        let mut hooks = serde_json::Map::new();
+        for e in &ev {
+            hooks.insert(e[0].as_str().unwrap().to_string(), e[1].clone());
+        }
+        let root = serde_json::json!({"hooks": hooks});
+        for win in [false, true] {
+            let missing = awakening_hooks_missing_with_in(&root, pack, win, &[], |_| false);
+            let want: Vec<&str> = AWAKENING_HOOKS.iter().map(|h| h.script).collect();
+            assert_eq!(missing, want, "windows_rules={win}: 빈 글자로 각성 훅 경고가 숨었다");
+        }
+    }
+
     /// r5 · H-SEED-U21: `hook_command_for` 가 실패하는 팩 경로(제어 글자)에서 ⊇ 게이트가 빈 소망 글자로 `"command": ""` 인
     /// hook 객체를 「등록됨」 으로 읽으면 거짓 초록 — 결손으로 보고해야 한다(뮤턴트 = 빈 글자 거름 삭제가 여기서 붉다).
     #[test]
@@ -16685,63 +16641,23 @@ mod hook_quote_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// r5 · 2(master 추가): 기준판 옛 루트 죽은 줄 판정 = 파이썬 `_legacy_root_dead_cmd` 와 같은 golden 표.
+    /// r6 · ①(master#7c13ef70 · codex 5R 4): 옛 루트 죽은 줄 정리 = 파이썬만(기준판과 같은 분담) — Rust 병합기는 옛 루트(`/.aiterm/`
+    /// 등) 아래 우리 꼴 줄을 파일이 없어도 **지우지 않는다**(마운트 안 된 볼륨 · 남의 프로젝트 `.cys` 경로 보호) · 소망 줄만 더함.
     #[test]
-    fn legacy_root_dead_golden() {
-        assert!(std::fs::symlink_metadata("/q").is_err(), "시험 전제: /q 가 없어야 한다");
-        let doc: serde_json::Value =
-            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-ours-vectors.json")).unwrap();
-        let vec = doc["legacy_root_vectors"].as_array().unwrap();
-        assert!(vec.len() >= 25);
-        let bad: Vec<String> = vec
-            .iter()
-            .filter(|v| {
-                legacy_root_dead_cmd(v["cmd"].as_str().unwrap(), "x.sh", Path::new("/p/.cys/pack"))
-                    != v["dead"].as_bool().unwrap()
-            })
-            .map(|v| format!("{}: {}", v["name"], v["cmd"]))
-            .collect();
-        assert!(bad.is_empty(), "{bad:?}");
-    }
-
-    /// r5 · 2: 실제 병합 — 옛 루트 죽은 줄(미따옴표·따옴표 꼴) = 지움 · 옛 루트 산 줄 · 사용자 줄 = 보존 · 멱등.
-    /// 파이썬 `LegacyRootDeadR5.test_old_root_dead_removed_live_kept` 와 같은 꼴.
-    #[test]
-    fn legacy_root_dead_removed_live_kept() {
-        let root = tmp("oldroot");
+    fn rust_keeps_old_root_lines() {
+        let root = tmp("oldroot-keep");
         let pack = root.join("plain/.cys/pack");
         std::fs::create_dir_all(pack.join("hooks")).unwrap();
         let h = &AWAKENING_HOOKS[0];
-        let dead = format!("sh {}", root.join("old/.aiterm/pack/hooks").join(h.script).display());
-        let dead_q = format!("sh '{}'", root.join("old q/.config/cysjavis/pack/hooks").join(h.script).display());
-        let live_dir = root.join("live/.aiterm/pack/hooks");
-        std::fs::create_dir_all(&live_dir).unwrap();
-        std::fs::write(live_dir.join(h.script), "echo LIVE\n").unwrap();
-        let live = format!("sh {}", live_dir.join(h.script).display());
+        let gone = format!("sh {}", root.join("old/.aiterm/pack/hooks").join(h.script).display());
         let settings = root.join("settings.json");
-        let cmds_of = |v: &serde_json::Value| -> Vec<String> {
-            v["hooks"][h.event]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
-                .filter_map(|x| x["command"].as_str().map(str::to_string))
-                .collect()
-        };
-        let body = serde_json::json!({"hooks": {h.event: [
-            {"hooks": [{"type": "command", "command": dead}]},
-            {"matcher": "m", "hooks": [{"type": "command", "command": live}, {"type": "command", "command": dead_q}]},
-            {"hooks": [{"type": "command", "command": "sh /u/mine.sh"}]}
-        ]}});
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": gone}]}]}});
         std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
         merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
-        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(after.contains(&serde_json::to_string(&gone).unwrap()), "Rust 가 옛 루트 줄을 지웠다: {after}");
         let want = hook_command_for(&pack, h.script).unwrap();
-        assert_eq!(cmds_of(&after), vec![live.clone(), "sh /u/mine.sh".to_string(), want], "{after}");
-        assert_eq!(after["hooks"][h.event][0]["matcher"], "m", "형제 hook 이 남은 엔트리의 matcher 가 사라졌다");
-        let snap = std::fs::read_to_string(&settings).unwrap();
-        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), snap, "두 번째 병합이 바꿨다(멱등 아님)");
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "소망 줄이 없다: {after}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

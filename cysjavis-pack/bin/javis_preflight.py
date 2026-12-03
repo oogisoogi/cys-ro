@@ -1422,8 +1422,8 @@ def _hook_ours_is_dead(cmd, script_name, desired):
 # r5 · 2(master 추가 · TICKET=cysr-1122-v0152-gate-1203): 기준판(8bb196923)은 옛 루트(_CYS_LEGACY_HOOK_ROOTS) 아래의 우리 훅
 #   줄을 소망과 다르면 지웠다(죽은 줄이 남으면 좌석을 띄울 때마다 훅 오류가 화면에 보인다). r4 B 뒤엔 지금 팩 정확 꼴만 지워
 #   그 회수가 빠졌으므로 좁게 되살린다 = 옛 루트 목록(기준판 그대로) × writer 정확 꼴(`sh P` · `sh 'P'`) ∧ P 어휘 정규형 ∧
-#   P 파일 없음. 지금 팩 경로는 C(_hook_ours_is_dead)가 맡는다. Rust `legacy_root_dead_cmd` 와 같은 결론 · golden 표
-#   hook-ours-vectors.json legacy_root_vectors.
+#   P 파일 없음. 지금 팩 경로는 C(_hook_ours_is_dead)가 맡는다. golden 표 hook-ours-vectors.json legacy_root_vectors(파이썬 전용) ·
+#   r6 ①(master#7c13ef70 · codex 5R 4): 옛 루트 정리 = 파이썬만(기준판과 같은 분담 · Rust 병합기는 추가만 = 기준판 그대로).
 _LEGACY_ROOT_BAD_CHARS = frozenset(";&|<>$`\"'\\(){}*?[]!#~")
 
 
@@ -1495,7 +1495,6 @@ def _prune_stale_hook_entries(arr, script_name, desired):
     사용자 줄은 구별할 수 없어 지운다 — 그 줄은 desired 와 다를 때만 지워지고, 그때 옛 꼴은 이미 깨져 있다
     (따옴표가 필요한 경로 = 옛 꼴이 죽는 경로 · DESIGN r3 §7-5)."""
     prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
-    legacy = "sh " + os.path.join(pack_dir(), "hooks", script_name)
     kept, have = [], False
     for entry in arr:
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
@@ -1516,7 +1515,9 @@ def _prune_stale_hook_entries(arr, script_name, desired):
             #   (다른 팩 경로·손 고친 줄·env·옵션·리다이렉트가 붙은 줄 = 우리 줄 아님 → 손대지 않고 소망 줄을 붙인다) ·
             #   지우는 것 = 그 정확 꼴 중 죽었다고 증명된 것(_hook_ours_is_dead). desired=None(Windows bash 없음 걷기)은 종전 G10 그대로.
             if desired is None:
-                if _hook_entry_is_ours(cmd, script_name, prefix) or cmd == legacy:
+                # r6 · ③(master#7c13ef70 · codex 5R 1): 기준판(8bb196923 :1218~1263) G10 술어 그대로 — 카드 4 가 더했던 `or cmd == legacy`
+                #   (옛 루트 밖 빈칸 팩의 옛 정확 꼴을 더 지움 = 기준판보다 넓음)를 뺌. 실행 대조 = 기준판과 지우는 줄 같음.
+                if _hook_entry_is_ours(cmd, script_name, prefix):
                     changed = True
                     continue
             elif (_hook_cmd_is_ours(cmd, script_name)

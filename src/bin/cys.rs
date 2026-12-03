@@ -25918,12 +25918,16 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
 /// 이 좌석의 settings.json 에 cys SessionStart 훅이 등록돼 있는가.
 /// Some(true)=등록 · Some(false)=읽었으나 미등록 · None=읽기·파싱 실패로 판정 불능.
 fn session_start_hook_registered(settings_root: Option<&Value>) -> Option<bool> {
+    session_start_hook_registered_for(settings_root, &cys::pack::pack_dir())
+}
+
+/// [`session_start_hook_registered`] 의 팩 주입판. r6 · ②(master#7c13ef70 · codex 5R 3 짝): 팩 경로 거부 = 정확 일치 없음 —
+/// 빈 글자를 비교에 넘기면 `"command": ""` 하나로 「등록」 거짓 참(CLI 주입이 빠져 지침 0회).
+fn session_start_hook_registered_for(settings_root: Option<&Value>, pack: &std::path::Path) -> Option<bool> {
     let root = settings_root?;
-    let exact = cys::pack::hook_registered_in(
-        root,
-        "SessionStart",
-        &cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap_or_default(),
-    );
+    let exact = cys::pack::session_start_hook_command(pack)
+        .map(|c| cys::pack::hook_registered_in(root, "SessionStart", &c))
+        .unwrap_or(false);
     // 부서 pane 은 다른 팩의 훅을 등록한다. 이 팩과 정확 일치만 재면 실행 중인 훅을
     // 미등록으로 강등해 훅 1회 + CLI 1회 이중 주입한다. OS 경로 구분자·닫는 인용부호를
     // 정규화한 스크립트 접미사도 인정해 그 반대편 사고를 막는다.
@@ -50228,6 +50232,13 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
     }
 
     /// 성찰2 major ③: 선언만 믿으면 좌석별 설정 누락에서 디렉티브가 0회 주입된다.
+    /// r6 · ②(master#7c13ef70 · codex 5R 3 짝): 팩 경로 거부 = 정확 일치 없음 — `"command": ""` 하나로 「등록」 거짓 참이 나지 않는다.
+    #[test]
+    fn r6_session_start_refused_pack_not_registered() {
+        let root = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": ""}]}]}});
+        assert_eq!(super::session_start_hook_registered_for(Some(&root), std::path::Path::new("/bad\u{1}pack")), Some(false));
+    }
+
     #[test]
     fn r1_session_start_hook_registered_truth_table() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

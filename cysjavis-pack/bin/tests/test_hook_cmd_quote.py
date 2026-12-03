@@ -175,6 +175,119 @@ class StatusLineGrammar(_PackEnv):
 
 
 
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class RegistrarSamplesR1(_PackEnv):
+    """검증 r1 고침(codex 코드 1R 4 · master#bca8f8e2): 견본 settings.json 으로 실제 등록기(_register_event_hook ·
+    _register_statusline)를 돌려 전후 줄을 잰다. 지우는 것 = 우리 writer 정확 꼴(다른 팩 포함 = 바꿔 끼움) · 죽은 손 고침뿐."""
+
+    def settings(self, doc):
+        p = os.path.join(self.root, "settings-%d.json" % len(os.listdir(self.root)))
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        return p
+
+    def ss(self, cmds):
+        return {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": c} for c in cmds]}]}}
+
+    def run_reg(self, cmds):
+        p = self.settings(self.ss(cmds))
+        self.assertIsNone(PF.Preflight._register_event_hook(None, p, "SessionStart", "x.sh"))
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        out = [h["command"] for e in doc["hooks"]["SessionStart"] for h in e["hooks"]]
+        return out, PF.Preflight._event_hook_registered(p, "SessionStart", "x.sh")
+
+    def other_pack(self, name):
+        hp = os.path.join(self.root, name, ".cys", "pack", "hooks")
+        os.makedirs(hp, exist_ok=True)
+        with open(os.path.join(hp, "x.sh"), "w") as f:
+            f.write("echo OTHER\n")
+        return os.path.join(hp, "x.sh")
+
+    def test_sample_table(self):
+        hq = self.other_pack("hq")                                  # 다른 팩(본부) — 실재 · 산 줄
+        pack = self.make_pack("plain")
+        desired = PF._cys_hook_cmd("x.sh")
+        me = os.path.join(pack, "hooks", "x.sh")
+        gone = os.path.join(self.root, "gone", ".cys", "pack", "hooks", "x.sh")
+        user_live = "env MODE=1 sh " + me
+        rows = [
+            ("① 정상", [desired], [desired], True),
+            ("③ 둘 공존(다른 팩 정확 꼴 + 소망)", ["sh " + hq, desired], [desired], True),
+            ("④ 손 고침 산 줄 = 소망 대신 인정", [user_live], [user_live], True),
+            ("④ 손 고침 산 줄 + 사용자 남의 훅", [user_live, "sh /u/mine.sh"], [user_live, "sh /u/mine.sh"], True),
+            ("④ 손 고침 죽은 줄 = 지우고 소망", ["env MODE=1 sh " + gone], [desired], True),
+            ("⑤ 다른 팩 경로 정확 꼴(부서 포크) = 바꿔 끼움", ["sh " + hq], [desired], True),
+            ("⑤ 다른 팩 경로 손 고침 산 줄 = 보존 + 소망", ["env A=1 sh " + hq], ["env A=1 sh " + hq, desired], True),
+        ]
+        bad = []
+        for name, before, want, reg in rows:
+            got, ok = self.run_reg(before)
+            if got != want or ok != reg:
+                bad.append((name, got, ok))
+        self.assertEqual(bad, [])
+
+    def test_dept_fork_other_pack_writer_form_replaced(self):
+        """부서 포크 프로필: 본부 팩 정확 꼴 줄(살아 있음)은 종전대로 바꿔 끼운다 — 본부·부서 훅 이중 실행 방지(D11)."""
+        hq = self.other_pack("hq")
+        self.make_pack("dept")
+        got, ok = self.run_reg(["sh " + hq])
+        self.assertEqual(got, [PF._cys_hook_cmd("x.sh")])
+        self.assertTrue(ok)
+
+    def test_hand_edited_live_line_survives_no_duplicate(self):
+        pack = self.make_pack("plain")
+        user = "sh %s 2>/dev/null" % os.path.join(pack, "hooks", "x.sh")
+        got, ok = self.run_reg([user])
+        self.assertEqual(got, [user], "산 손 고침 줄이 지워졌거나 소망이 덧붙어 두 번 돈다")
+        self.assertTrue(ok, "손 고침 산 줄을 점검이 미등록으로 본다(영영 재등록 시도)")
+
+    def test_old_form_space_path_replaced(self):
+        """② 옛 꼴(빈칸 경로 = 죽은 줄) → 따옴표 소망으로 바꿔 끼움 · 9-12 선례(C28 이 등록 훅을 지움) 회귀 핀: 소망은 남는다."""
+        pack = self.make_pack("My Disk")
+        legacy = "sh " + os.path.join(pack, "hooks", "x.sh")
+        got, ok = self.run_reg([legacy])
+        self.assertEqual(got, [PF._cys_hook_cmd("x.sh")])
+        self.assertTrue(ok)
+        again, ok2 = self.run_reg(got)                              # 재실행 멱등 — 등록 훅을 지우지 않는다
+        self.assertEqual(again, got)
+        self.assertTrue(ok2)
+
+    def test_writer_form_is_exact_only(self):
+        """「정확 꼴」 판정이 넓어져 손 고침 줄을 우리 줄로 읽지 않는다."""
+        P = "/a/.cys/pack/hooks/x.sh"
+        for good in ("sh " + P, "sh '" + P + "'", 'bash "' + P + '"', '"C:/Program Files/Git/bin/bash.exe" "' + P + '"'):
+            self.assertEqual(PF._hook_writer_form_path(good, "x.sh"), P, good)
+        for user in ("env MODE=1 sh " + P, "sh " + P + " --flag", "sh  " + P, " sh " + P, "sh " + P + " ",
+                     "bash " + P, 'sh "' + P + '"', "sh " + P + "; echo hi", "sh " + P + " 2>/dev/null",
+                     "MODE=1 sh " + P, "sh -x " + P, "sh '" + P + "' x", "dash " + P):
+            self.assertIsNone(PF._hook_writer_form_path(user, "x.sh"), user)
+
+    def test_statusline_preserve_by_exact_form(self):
+        """⑥ 빈칸 경로 + statusLine: 보존 판정 = 정확 꼴(부분 문자열 아님)."""
+        pack = self.make_pack("h ome")
+        base = PF._cys_hook_cmd("cys-statusline.sh")
+        legacy = "sh " + os.path.join(pack, "hooks", "cys-statusline.sh")
+        cases = [
+            ("남의 줄에 이름만 든 것 = 보존", "printf '%s\\n' cys-statusline.sh",
+             "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote("printf '%s\\n' cys-statusline.sh"), base)),
+            ("옛 writer 정확 꼴(죽은 빈칸 줄) = 바꿔 끼움", legacy, base),
+            ("옛 꼴을 감싼 사람 줄 = 넘겨받음", "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote("echo hi"), legacy),
+             "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote("echo hi"), base)),
+            ("주석 위장 = 보존", "x; exit 0 # " + base, "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote("x; exit 0 # " + base), base)),
+        ]
+        bad = []
+        for name, prev, want in cases:
+            p = self.settings({"statusLine": {"type": "command", "command": prev}})
+            self.assertIsNone(PF.Preflight._register_statusline(None, p))
+            with open(p, encoding="utf-8") as f:
+                got = json.load(f)["statusLine"]["command"]
+            if got != want:
+                bad.append((name, got))
+        self.assertEqual(bad, [])
+
+
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class InterpretCheck(_PackEnv):
     """C08b 해석 점검: 글자 일치(C08)가 PASS 여도 셸이 못 푸는 등록을 잡는다 · 관문 smoke 는 실제 실행."""

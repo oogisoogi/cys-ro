@@ -1352,6 +1352,93 @@ def _statusline_cmd_is_ours(cmd):
     return len(parts) == 1 and shlex.quote(parts[0]) == word
 
 
+def _hook_writer_form_path(cmd, script_name):
+    """우리 writer 가 내는 **정확한 꼴**이면 그 경로, 아니면 None(검증 r1 고침 · codex 코드 1R 4).
+
+    정확 꼴 = 낱말 2개뿐: ⓐ `sh <경로>`(옛 미따옴표) · `sh '<경로>'`(카드 4 따옴표 · 안의 `'` = `'"'"'`)
+    ⓑ Windows `<bash 런처> "<경로>"`(런처에 빈칸이 있으면 `"<런처>"`). 경로 꼬리 = `/hooks/<script_name>`.
+    그 밖(env 접두 · 인자 · 리다이렉트 · `;` · 큰따옴표 sh · 겹 빈칸 …) = 사용자 손 고침 — 우리 줄로 읽지 않는다."""
+    if not isinstance(cmd, str):
+        return None
+    try:
+        toks = shlex.split(cmd, posix=True)
+    except ValueError:
+        return None
+    if len(toks) != 2:
+        return None
+    head, path = toks
+    if not path.replace("\\", "/").endswith("/hooks/" + script_name):
+        return None
+    if head == "sh":
+        forms = ("sh " + path, "sh '" + path.replace("'", "'\"'\"'") + "'")
+    elif os.path.basename(head.replace("\\", "/")).lower() in ("bash", "bash.exe") and '"' not in path:
+        h = '"%s"' % head if " " in head else head
+        forms = ('%s "%s"' % (h, path),)
+    else:
+        return None
+    return path if cmd in forms else None
+
+
+def _hook_user_variant_live(cmd, script_name, pack_hooks_prefix):
+    """(살았나, 현재 팩의 그 스크립트인가) — 우리 스크립트를 가리키는 **사용자 손 고침 줄**(정확 꼴 아님).
+    살았다 = 가리키는 `/hooks/<script>` 경로 중 하나가 실제 파일(남의 글자를 실행하지 않는 정적 판정)."""
+    tail = "/hooks/" + script_name
+    me = os.path.realpath(os.path.join(pack_dir(), "hooks", script_name))
+    live = same = False
+    for path in _hook_cmd_paths(cmd):
+        if path.endswith(tail) and os.path.isfile(path):
+            live = True
+            if os.path.realpath(path) == me:
+                same = True
+    return live, same
+
+
+def _hook_cmd_accepts(cmd, script_name, desired):
+    """이 hook 명령이 소망을 채우는가: 소망과 바이트 동일 · 또는 현재 팩의 그 스크립트를 실행하는 산 손 고침 줄
+    (master#bca8f8e2 — 사용자 손 고침은 살아 있으면 지우지 않고 소망 대신 인정 = 중복 0)."""
+    if not isinstance(cmd, str):
+        return False
+    if desired is not None and cmd == desired:
+        return True
+    prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
+    if _hook_writer_form_path(cmd, script_name) is not None or not _hook_entry_is_ours(cmd, script_name, prefix):
+        return False
+    live, same = _hook_user_variant_live(cmd, script_name, prefix)
+    return live and same
+
+
+def _statusline_prev_of_ours(cmd):
+    """우리 statusLine 줄이면 감싼 사람 줄(없으면 None) · 우리 줄이 아니면 False(검증 r1 고침 · codex 코드 1R 4-B).
+    우리 줄 = `_statusline_cmd_is_ours`(지금 꼴) · 옛 writer 정확 꼴 `sh <…/hooks/cys-statusline.sh>` · 둘 중 하나를
+    `CYS_PREV_STATUSLINE=<한 낱말> ` 로 감싼 것."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    head = "CYS_PREV_STATUSLINE="
+    wrapped = None
+    core = cmd
+    if cmd.startswith(head):
+        body = cmd[len(head):]
+        for k in range(len(body)):
+            if body[k] != " ":
+                continue
+            word = body[:k]
+            try:
+                parts = shlex.split(word)
+            except ValueError:
+                continue
+            if len(parts) == 1 and shlex.quote(parts[0]) == word:
+                wrapped, core = parts[0], body[k + 1:]
+                break
+        else:
+            return False
+    legacy = "sh " + os.path.join(pack_dir(), "hooks", "cys-statusline.sh")   # 옛 writer 의 정확한 글자(빈칸 경로면 낱말이 쪼개진다)
+    is_ours = (core == legacy or _statusline_cmd_is_ours(core)
+               or _hook_writer_form_path(core, "cys-statusline.sh") is not None)
+    if not is_ours:
+        return False
+    return wrapped
+
+
 def _prune_stale_hook_entries(arr, script_name, desired):
     """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired 와 다른(구·파손) **hook 객체**를 지운다.
     return (정리된 리스트, desired 존재 여부).
@@ -1380,9 +1467,20 @@ def _prune_stale_hook_entries(arr, script_name, desired):
                 hooks_kept.append(h)
                 have = True
                 continue
-            if _hook_entry_is_ours(cmd, script_name, prefix) or cmd == legacy:
-                changed = True              # 우리 hook 인데 desired 와 다름(구·파손) → 이 객체만 제거
+            # ★검증 r1 고침(codex 코드 1R 4 · master#bca8f8e2): 지우는 것 = ⓐ우리 writer **정확 꼴** 줄(다른 팩 경로 포함 ·
+            #   종전대로 바꿔 끼움 — 부서 포크 프로필의 본부·부서 이중 실행 방지 · D11) ⓑ죽었다고 증명된 손 고침 줄뿐.
+            #   살아 있는 손 고침 줄은 지우지 않는다 · 현재 팩의 그 스크립트를 실행하면 소망 대신 인정(have · 중복 0).
+            if cmd == legacy or (_hook_writer_form_path(cmd, script_name) is not None
+                                 and _hook_entry_is_ours(cmd, script_name, prefix)):
+                changed = True
                 continue
+            if _hook_entry_is_ours(cmd, script_name, prefix):
+                live, same = _hook_user_variant_live(cmd, script_name, prefix)
+                if not live:
+                    changed = True          # 죽은 손 고침 줄(가리키는 스크립트가 없다) → 이 객체만 제거
+                    continue
+                if same:
+                    have = True
             hooks_kept.append(h)
         if not changed:
             kept.append(entry)
@@ -2715,7 +2813,7 @@ class Preflight:
             return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("SessionStart", []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired:
+                if _hook_cmd_accepts(h.get("command", ""), "session-start.sh", desired):   # 검증 r1 고침: 산 손 고침 줄 인정
                     return True
         return False
 
@@ -2837,8 +2935,16 @@ class Preflight:
             # 기존 statusLine(우리 것이 아니면) → CYS_PREV_STATUSLINE로 보존 체인(사람용 줄 위임).
             prev = data.get("statusLine")
             prev_cmd = prev.get("command", "") if isinstance(prev, dict) else ""
-            if prev_cmd and "cys-statusline.sh" not in prev_cmd:
+            # ★검증 r1 고침(codex 코드 1R 4-B): 보존 판정 = 부분 문자열(`cys-statusline.sh` 가 들었나)이 아니라 정확 꼴.
+            #   우리 줄(지금 꼴 · 옛 writer 정확 꼴 `sh <…/hooks/cys-statusline.sh>` · 그 둘의 CYS_PREV_STATUSLINE 감쌈)만
+            #   바꿔 끼우고(감싼 사람 줄은 넘겨받는다) · 그 밖 모든 줄은 CYS_PREV_STATUSLINE 으로 보존한다.
+            inner = _statusline_prev_of_ours(prev_cmd)
+            if not prev_cmd:
+                cmd = base
+            elif inner is False:
                 cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(prev_cmd), base)
+            elif inner:
+                cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(inner), base)
             else:
                 cmd = base
             data["statusLine"] = {"type": "command", "command": cmd}
@@ -4889,7 +4995,7 @@ class Preflight:
             return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("PreToolUse", []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired:
+                if _hook_cmd_accepts(h.get("command", ""), APPBUILD_HOOK, desired):   # 검증 r1 고침: 산 손 고침 줄 인정
                     return True
         return False
 
@@ -4930,7 +5036,7 @@ class Preflight:
 
         for entry in data.get("hooks", {}).get(event, []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired and hook_timeout_satisfied(
+                if _hook_cmd_accepts(h.get("command", ""), script_name, desired) and hook_timeout_satisfied(
                         h.get("timeout"), declared_timeout):
                     return True
         return False
@@ -5012,7 +5118,7 @@ class Preflight:
                     if not isinstance(entry, dict):
                         continue
                     for h in entry.get("hooks", []):
-                        if not isinstance(h, dict) or h.get("command", "") != cmd:
+                        if not isinstance(h, dict) or not _hook_cmd_accepts(h.get("command", ""), script_name, cmd):
                             continue
                         cur = h.get("timeout")
                         if not isinstance(cur, (int, float)) or isinstance(cur, bool):

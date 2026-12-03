@@ -457,7 +457,8 @@ SAFETY_CLAUSES = {
         #   #10 백그라운드 없는 CLI 의 600000 전경 예외. 종전 핀은 #1~#3·#6·#7(백그라운드 실행 문구)·#8(`전경 대기 금지`)만 잡았다 — #4·#5·#9·#10 과
         #   #7 의 구 데몬 조건(`--detach` 를 모르면(rc 1))은 어떤 핀도 없었다(가산 · 돌연변이 실측: 그 구절을 지워도 종전 검체는 초록이었다).
         #   내력: GR2-1(detach 기본 · 백그라운드 = 구 데몬 폴백) = #1·#6·#7 · GRR1-1(우선 칸) = #3 — 위 주석과 검체 이름이 내력을 잇는다.
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        # ★(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · 카드 8 · 의식적 재핀) 원작자 0.15.2 와 같이 명령 끝에 `; echo "rc=$?"` — rc 89 를 붉은 줄 대신 숫자로 찍는다(뜻 불변).
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -483,7 +484,8 @@ SAFETY_CLAUSES = {
     # CEO_TEMPLATE 은 MASTER 전문을 바이트 연접한 생성물이다(gen_ceo_template.py) — 배포본에도 같은 문면이 있어야 한다.
     "CEO_TEMPLATE.md": (
         # ★(0.14.43 · H1) 문단 축소 — 뜻 불변 · 의식적 재핀 (MASTER 와 같은 7항 — 생성물이라 문면이 같다 · 대응표는 위 MASTER 주석)
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        # ★(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · 카드 8 · 의식적 재핀) 원작자 0.15.2 와 같이 명령 끝에 `; echo "rc=$?"` — rc 89 를 붉은 줄 대신 숫자로 찍는다(뜻 불변).
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -2471,8 +2473,11 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     MASTER 88,134 → 88,129 · CEO 103,620 → 103,615(gen_ceo_template --check GREEN · 103615 bytes)
         #   ⑨ 2026-11-27 내림(1.1.21 · TICKET=cysr-1121-ui L ㉠ · master 「같은 절 안에서 상쇄가 기본」): MASTER 88,129 → 88,127 · CEO 103,615 → 103,613
         #     (−2 B 씩 = 「★ 대화 화면 표식」 절 ⟪확인 요청⟫ 줄을 사용자만 정할 세 가지로 좁힘 + 같은 절 낱말 다듬기로 상쇄 · 래칫 = 줄었으니 상한도 내림).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 88127, "MASTER_DIRECTIVE.md 바이트 예산(88,127) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 103613, "CEO_TEMPLATE.md 바이트 예산(103,613) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑩ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#9c77b8a2 결정 A 「줄이기 먼저 · 안 되면 상향」): MASTER 88,127 → 89,315 · CEO 103,613 → 104,801
+        #     (+1,188 B 씩 = 원작자 0.15.2 편입 카드 8·9·10 — rc 꼴 6줄 · §12 「종료코드·출력」 1항목 · §1-A 「나누기·합치기·완료」 1항목 ·
+        #     처음 +1,580 B 를 두 항목 합치기·§1-A 겹침 빼기로 +1,188 B 로 줄인 뒤 남는 몫 · 더 줄이려면 다른 절 뜻을 건드림 · 시작 주입은 +65자뿐).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 89315, "MASTER_DIRECTIVE.md 바이트 예산(89,315) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 104801, "CEO_TEMPLATE.md 바이트 예산(104,801) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

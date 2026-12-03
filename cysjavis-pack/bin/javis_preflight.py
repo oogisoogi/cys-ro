@@ -1141,11 +1141,23 @@ HOOK_PATH_ALWAYS_BROKEN = frozenset(" \t'\"$`;&|()<>\\")
 HOOK_PATH_SHELL_VARIES = frozenset("*?[]{}")
 
 
+# 옛 꼴 생존 시험의 셸 글·제한 시간 — Rust `pack::LEGACY_PROBE_*` 와 같은 값(검증 r1 고침 · codex 코드 1R 6).
+LEGACY_PROBE_TAIL = '; [ "$1" = "$P" ]'
+LEGACY_PROBE_TIMEOUT_SECS = 5
+
+
 def _legacy_hook_path_alive(path):
-    """옛 미따옴표 꼴이 `/bin/sh` 에서 경로 하나로 풀리는가(펼침 = 글롭·중괄호뿐 · 이 함수는 위험 글자 없는 경로에만 불린다)."""
+    """옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
+    펼침 = 글롭·중괄호뿐 · 명령 실행 없음).
+
+    ★검증 r1 고침(codex 코드 1R 3): 종전 `"$#" -eq 1` 은 펼침이 여러 낱말이면 죽었다고 봤지만 `sh 첫 낱말 나머지…` 는 첫
+    낱말을 스크립트로 **실행한다**(나머지는 인자) — 첫 낱말이 우리 경로면 산 줄이다(죽었다고 읽으면 따옴표 줄을 하나 더
+    붙여 같은 훅이 두 번 돈다). ★(codex 6) 두 언어 같은 셸 글·같은 env(P·PATH 뿐)·표준 입력 없음·같은 제한 시간
+    (넘으면 죽음 = 따옴표)."""
     try:
-        r = subprocess.run(["/bin/sh", "-c", 'set -- ' + path + '; [ "$#" -eq 1 ] && [ "$1" = "$P" ]'],
-                           env={"P": path, "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=5)
+        r = subprocess.run(["/bin/sh", "-c", "set -- " + path + LEGACY_PROBE_TAIL],
+                           env={"P": path, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=LEGACY_PROBE_TIMEOUT_SECS)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1291,7 +1303,15 @@ def _hook_cmd_interpret_error(cmd):
     `/bin/sh` 와, 로그인 셸이 bash·zsh·dash·ksh 면 그 셸로도(rc 파일을 읽지 않게) 한 번 더 푼다."""
     if not cmd.startswith("sh "):
         return None
-    probe = 'set -- ' + cmd[3:] + '; [ "$#" -eq 1 ] && [ -f "$1" ] && [ -r "$1" ] && exec /bin/sh -n "$1"'
+    # ★검증 r1 고침(codex 코드 1R 3 짝 · 869 R-3): 「낱말 1개」 가 아니라 **첫 낱말 = 의도한 경로**(등록기의 생존 판정과
+    #   같은 규칙 · 글롭이 나중에 형제 경로로 풀리면 그것을 잡는다). 의도한 경로 = 그 글자를 셸 낱말로 읽은 값(펼침 없이).
+    try:
+        words = shlex.split(cmd[3:])
+    except ValueError:
+        return "등록 글자를 셸 낱말로 읽을 수 없다"
+    if len(words) != 1:
+        return "등록 글자가 낱말 %d개다(스크립트 경로 1개여야 한다)" % len(words)
+    probe = 'set -- ' + cmd[3:] + '; [ "$1" = "$P" ] && [ -f "$1" ] && [ -r "$1" ] && exec /bin/sh -n "$1"'
     shells = [["/bin/sh"]]
     login = os.environ.get("SHELL", "")
     opts = {"bash": ["--norc", "--noprofile"], "zsh": ["-f"], "dash": [], "ksh": []}.get(os.path.basename(login))
@@ -1299,7 +1319,8 @@ def _hook_cmd_interpret_error(cmd):
         shells.append([login] + opts)
     for sh in shells:
         try:
-            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10,
+                               env={"PATH": "/usr/bin:/bin", "P": words[0]})
         except (OSError, subprocess.SubprocessError) as e:
             return "%s 실행 불가(%s)" % (sh[0], type(e).__name__)
         if r.returncode != 0:

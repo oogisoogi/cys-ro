@@ -289,6 +289,52 @@ class RegistrarSamplesR1(_PackEnv):
 
 
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class LegacyProbeFirstWordR1(_PackEnv):
+    """검증 r1 고침(codex 코드 1R 3): 옛 꼴 생존 = 첫 낱말이 우리 경로인가(`$#==1` 아님)."""
+
+    def test_glob_multi_match_first_is_ours_alive(self):
+        for d in ("0*", "0a"):
+            os.makedirs(os.path.join(self.root, d, "pack", "hooks"))
+            open(os.path.join(self.root, d, "pack", "hooks", "x.sh"), "w").close()
+        path = os.path.join(self.root, "0*", "pack", "hooks", "x.sh")
+        self.assertTrue(PF._legacy_hook_path_alive(path), "첫 낱말이 우리 경로인데 죽었다고 봤다(따옴표 줄 하나 더 = 이중 실행)")
+        self.assertEqual(PF.hook_path_word(path), path)
+
+    def test_glob_multi_match_first_is_other_dead(self):
+        for d in ("0*", "0!"):
+            os.makedirs(os.path.join(self.root, d, "pack", "hooks"))
+            open(os.path.join(self.root, d, "pack", "hooks", "x.sh"), "w").close()
+        path = os.path.join(self.root, "0*", "pack", "hooks", "x.sh")
+        self.assertFalse(PF._legacy_hook_path_alive(path))
+        self.assertEqual(shlex.split(PF.hook_path_word(path)), [path])
+
+    def test_c08b_catches_glob_now_resolving_elsewhere(self):
+        """869 R-3: 옛 꼴로 둔 글롭 경로가 나중에 형제 폴더로 풀리면 C08b 가 잡는다(첫 낱말 = 의도한 경로)."""
+        hp = os.path.join(self.root, "a*b", "pack", "hooks")       # zsh 도 펼침이 맞으면 산다(`[b]` 무매치 = zsh 죽음)
+        os.makedirs(hp)
+        open(os.path.join(hp, "x.sh"), "w").close()
+        cmd = "sh " + os.path.join(hp, "x.sh")
+        self.assertIsNone(PF._hook_cmd_interpret_error(cmd))
+        sib = os.path.join(self.root, "a!b", "pack", "hooks")       # 정렬상 앞 = 첫 낱말이 형제
+        os.makedirs(sib)
+        open(os.path.join(sib, "x.sh"), "w").close()
+        self.assertIsNotNone(PF._hook_cmd_interpret_error(cmd), "형제 스크립트로 풀리는데 점검이 통과했다")
+
+    def test_c08b_agrees_with_registrar_on_multi_match(self):
+        for d in ("0*", "0a"):
+            os.makedirs(os.path.join(self.root, d, "pack", "hooks"))
+            open(os.path.join(self.root, d, "pack", "hooks", "x.sh"), "w").close()
+        path = os.path.join(self.root, "0*", "pack", "hooks", "x.sh")
+        self.assertIsNone(PF._hook_cmd_interpret_error("sh " + PF.hook_path_word(path)))
+
+    def test_probe_constants_shared_with_rust(self):
+        rs = open(os.path.join(BIN, "..", "..", "src", "pack.rs"), encoding="utf-8").read()
+        self.assertTrue('pub const LEGACY_PROBE_TAIL: &str = r#"%s"#;' % PF.LEGACY_PROBE_TAIL in rs, "Rust 셸 글이 다르다")
+        self.assertTrue("pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = %d;" % PF.LEGACY_PROBE_TIMEOUT_SECS in rs,
+                        "Rust 제한 시간이 다르다")
+
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class InterpretCheck(_PackEnv):
     """C08b 해석 점검: 글자 일치(C08)가 PASS 여도 셸이 못 푸는 등록을 잡는다 · 관문 smoke 는 실제 실행."""
 

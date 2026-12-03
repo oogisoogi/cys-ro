@@ -638,20 +638,42 @@ pub const HOOK_PATH_ALWAYS_BROKEN: &str = " \t'\"$`;&|()<>\\";
 /// 셸마다 갈리는 글자 — 쓰는 순간 `/bin/sh`(Claude Code 훅 실행 셸 = `sh -c`)로 옛 꼴이 사는지 시험해 고른다.
 pub const HOOK_PATH_SHELL_VARIES: &str = "*?[]{}";
 
-/// 옛 미따옴표 꼴이 `/bin/sh` 에서 경로 하나로 풀리는가(위험 글자 없는 경로에만 불린다 → 펼침은 글롭·중괄호뿐).
+/// 옛 꼴 생존 시험의 셸 글 꼬리·제한 시간 — 파이썬 `LEGACY_PROBE_TAIL`·`LEGACY_PROBE_TIMEOUT_SECS` 와 같은 값
+/// (검증 r1 고침 · codex 코드 1R 6 · 파이썬 시험 `test_probe_constants_shared_with_rust` 가 두 줄을 글자로 대조).
+pub const LEGACY_PROBE_TAIL: &str = r#"; [ "$1" = "$P" ]"#;
+pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// 옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
+/// 펼침은 글롭·중괄호뿐). ★검증 r1 고침(codex 코드 1R 3): `$#==1` 이 아니라 첫 낱말 — `sh 첫 나머지…` 는 첫 낱말을 실행한다.
+/// ★(codex 6) 파이썬과 같은 셸 글·env(P·PATH 뿐)·표준 입력 없음·제한 시간(넘으면 죽이고 「죽음」 = 따옴표).
 fn legacy_hook_path_alive(path: &str) -> bool {
-    std::process::Command::new("/bin/sh")
+    let child = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("set -- {path}; [ \"$#\" -eq 1 ] && [ \"$1\" = \"$P\" ]"))
+        .arg(format!("set -- {path}{LEGACY_PROBE_TAIL}"))
         .env_clear()
         .env("P", path)
         .env("PATH", "/usr/bin:/bin")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map(|st| st.success())
-        .unwrap_or(false)
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(LEGACY_PROBE_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// 훅 명령에 넣을 경로 낱말 — 파이썬 `javis_preflight.hook_path_word` 와 **바이트 동일**(golden vector 공유).
@@ -16449,4 +16471,22 @@ mod hook_quote_tests {
             );
         }
     }
+    /// 검증 r1 고침(codex 코드 1R 3): 글롭이 여러 낱말로 펼쳐져도 **첫 낱말이 우리 경로면** 옛 줄은 산다(따옴표 줄을
+    /// 더 붙이면 같은 훅이 두 번 돈다) · 첫 낱말이 남의 경로면 죽음. 파이썬 `LegacyProbeFirstWordR1` 과 같은 꼴.
+    #[test]
+    fn legacy_probe_first_word_not_word_count() {
+        for (other, alive) in [("0a", true), ("0!", false)] {
+            let root = tmp(if alive { "glob-alive" } else { "glob-dead" });
+            for d in ["0*", other] {
+                std::fs::create_dir_all(root.join(d).join("pack/hooks")).unwrap();
+                std::fs::write(root.join(d).join("pack/hooks/x.sh"), "").unwrap();
+            }
+            let path = root.join("0*/pack/hooks/x.sh");
+            assert_eq!(legacy_hook_path_alive(path.to_str().unwrap()), alive, "other={other}");
+            let word = hook_path_word(&path).unwrap();
+            assert_eq!(word == path.to_str().unwrap(), alive, "other={other} word={word}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
 }

@@ -1,0 +1,6 @@
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+  draft line 0
+  draft line 1
+  draft line 2
+  draft line 3
+  ❯

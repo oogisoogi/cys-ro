@@ -496,6 +496,40 @@ pub fn generic_block_free_text(text: &str) -> (String, usize) {
     (collapse_ws(&s), removed)
 }
 
+/// ★1.1.22 v0152-core 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT 재구현 · TICKET=cysr-1122-v0152-core-1203): Claude Code 클라이언트가
+/// 사용 한도가 풀릴 때 **스스로** 넣는 「이어서 하라」 프롬프트 — 원장 행·라벨·마커 태그 없이 클라이언트 안에서 만들어진 기계 글이다.
+/// 실측(2026-12-03): 이 맥 Claude Code 2.1.335 바이너리 안 문구 2종(`F`·`ae`) · 실제 발생 1건 = CSO 좌석
+/// 2026-11-13 06:15 KST(2.1.321 · 첫 문구 · `isMeta` · origin `auto-continuation`). 고치기 전 우리 판정 = 두 문구 모두
+/// `harness_origin` 통과 → `extract_mission` 「오너 임무로 인정」(잡힘). 표 = 원작자와 같은 첫 문구 1종(r2 · 아래).
+/// 서버가 내려주는 다른 문구(모델별 재개 문구)는 바이너리에 없어 여기 없다(남은 위험). 파이썬 거울 = `javis_mission.CLIENT_AUTOCONT_EXACT`
+/// (코퍼스 `mission-origin-corpus.json` 층0·mission_extract 항목이 두 구현을 같은 표로 잰다). 바이트 그대로 비교한다(절 분할·결합 꼴 아님).
+/// ★r2(codex 1R 항목 4 · 좁힘): 훅 입력에 출처 신호(isMeta·origin)가 오지 않는다(실측 = logs/optional-r2-hook-origin-signal.txt) → 출처와
+/// 결합할 수 없어 **실제 유입이 관측된 첫 문구만** 둔다. 둘째 문구(한도 전 재개 · 바이너리 존재만 확인 · 유입 미실측)는 뺐다 — 사람 글 삼킴이
+/// 가장 비싼 실패라 근거 없이 넓히지 않는다. 계약(시험 이름으로 드러냄): 사람이 이 문구 **전문만** 친 경우 = 「새 임무 아님」(문구 뜻 =
+/// 하던 일을 이어서 하라 = 새 임무 지정이 아니다) · 첫 줄이 이 문구이고 뒤에 사람 지시가 오면 그 지시가 임무로 남는다.
+pub const CLIENT_AUTOCONT_EXACT: [&str; 1] = [
+    "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; \
+     do not repeat work that is already complete.",
+];
+
+/// [`CLIENT_AUTOCONT_EXACT`] 의 층0 사유(파이썬 `CLIENT_AUTOCONT_REASON` 과 같은 뜻).
+pub const CLIENT_AUTOCONT_REASON: &str =
+    "Claude Code 클라이언트 자신의 사용 한도 풀림 「이어서」 프롬프트(전문 일치) — 기계 글이지 오너 임무가 아니다";
+
+/// 첫 줄이 클라이언트 「이어서」 프롬프트와 **정확히** 같으면 그 줄을 떼어 그 뒤 오너 줄로 임무를 정한다(파이썬 `drop_client_autocont_line`).
+/// 전문 또는 첫 줄 전체만 — 오너 줄 안에 인용된 같은 글은 오너 것으로 남는다.
+pub fn drop_client_autocont_line(prompt: &str) -> &str {
+    let p = prompt.trim_start_matches(is_py_space);
+    for t in CLIENT_AUTOCONT_EXACT.iter() {
+        if let Some(rest) = p.strip_prefix(t) {
+            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
+                return rest;
+            }
+        }
+    }
+    prompt
+}
+
 /// 층0 판정 — 이 프롬프트가 harness·도구가 **프로세스 내부에서** 합성한 알림인가.
 ///
 /// 반환 `Some(사유)` 면 기계, `None` 이면 통과. 부작용 0(대장·원장 무접촉).
@@ -517,6 +551,9 @@ pub fn generic_block_free_text(text: &str) -> (String, usize) {
 pub fn harness_origin(prompt: &str) -> Option<String> {
     if prompt.trim().is_empty() {
         return None;
+    }
+    if CLIENT_AUTOCONT_EXACT.contains(&prompt.trim_matches(is_py_space)) {
+        return Some(CLIENT_AUTOCONT_REASON.to_string()); // ★1.1.22 v0152 선택: 전문이 클라이언트 「이어서」 글
     }
     let chars: Vec<char> = prompt.chars().collect();
     let mut note = String::new();
@@ -1837,7 +1874,7 @@ pub struct MissionExtract {
 pub fn extract_mission(prompt: &str) -> MissionExtract {
     let mut kept: Vec<String> = Vec::new();
     let mut dropped: Vec<&'static str> = Vec::new();
-    for c in split_clauses(prompt) {
+    for c in split_clauses(drop_client_autocont_line(prompt)) { // ★1.1.22 v0152 선택: 첫 줄 클라이언트 「이어서」 글은 뗀다
         if crate::declaration::is_declaration_clause(&c) {
             dropped.push("선언절");
             continue;
@@ -3350,4 +3387,62 @@ mod tests {
         }
     }
 
+
+    /// ★1.1.22 v0152-core 선택(원작자 0.15.2 `mission_extract_matches_python_corpus` 의 우리 판): 코퍼스 `mission_extract` 절은
+    /// 파이썬 self-test 만 읽었다 — 실제 임무 writer 는 이 모듈(`cys hook user-prompt-submit`)이다. 모든 항목을 Rust
+    /// [`extract_mission`] 으로도 잰다(클라이언트 「이어서」 글 항목 포함 · `{"repeat": …}` 기대값은 본문처럼 편다).
+    #[test]
+    fn v0152_mission_extract_matches_python_corpus() {
+        let c = corpus();
+        let items = c["mission_extract"].as_array().expect("mission_extract 배열 부재");
+        assert!(items.len() >= 13, "mission_extract 코퍼스가 줄었다: {}", items.len());
+        let mut fails: Vec<String> = Vec::new();
+        for it in items {
+            let name = it["name"].as_str().unwrap_or("?");
+            let want = match &it["expect"]["mission"] {
+                serde_json::Value::Null => None,
+                v => Some(gen_text(v)),
+            };
+            let got = extract_mission(&item_text(it)).mission;
+            if got != want {
+                fails.push(format!("{name}: mission 기대 {want:?} / 실측 {got:?}"));
+            }
+        }
+        assert!(fails.is_empty(), "mission_extract 파리티 이탈 {}건:\n  - {}", fails.len(), fails.join("\n  - "));
+    }
+
+    /// 선택 항목 단위 핀: 두 문구 = 층0 기계 · 앞뒤 공백 허용 · 오너 줄 인용·접두는 오너 · 첫 줄만 뗌.
+    #[test]
+    fn v0152_client_autocont_is_machine_text_only_as_a_whole_or_first_line() {
+        for t in CLIENT_AUTOCONT_EXACT {
+            assert!(harness_origin(t).is_some(), "{t}");
+            assert!(harness_origin(&format!("\n  {t}  \n")).is_some(), "surrounding whitespace");
+            assert!(harness_origin(&format!("이 글을 고쳐라: {t}")).is_none(), "quoted inside an owner line");
+            assert_eq!(drop_client_autocont_line(&format!("{t}\n배포 점검")), "\n배포 점검");
+            assert_eq!(drop_client_autocont_line(&format!("{t} 그리고 배포 점검")), format!("{t} 그리고 배포 점검"), "not a whole line");
+            assert_eq!(extract_mission(t).mission, None);
+        }
+        assert!(CLIENT_AUTOCONT_EXACT[0].contains("limit was reached; do not repeat"), "line continuation kept one space");
+    }
+
+    /// ★r2 계약(codex 1R 항목 4): 사람이 클라이언트 재개 문구 **전문만** 친 경우 = 「새 임무 아님」 — 그 문구의 뜻(하던 일을 이어서 하라)이
+    /// 새 임무 지정이 아니므로 대장의 진행 중 임무를 바꾸지 않는 것이 뜻에 맞다(출처 신호가 훅 입력에 없어 사람·클라이언트를 가를 수 없다).
+    #[test]
+    fn v0152r2_human_typed_exact_autocont_text_is_not_a_new_mission() {
+        let t = CLIENT_AUTOCONT_EXACT[0];
+        assert!(harness_origin(t).is_some());
+        assert_eq!(extract_mission(t).mission, None);
+    }
+
+    /// ★r2 계약: 첫 줄이 재개 문구이고 뒤에 사람 지시가 오면 그 지시가 임무로 남는다 — 「윗문장을 번역하라」 처럼 첫 줄을 가리키는 지시는
+    /// 대상을 잃는다(지시 자체는 남는다 · 남은 한계). 같은 줄 안 인용·둘째 문구는 오너 글 그대로.
+    #[test]
+    fn v0152r2_first_line_autocont_then_human_instruction_keeps_the_instruction() {
+        let t = CLIENT_AUTOCONT_EXACT[0];
+        assert_eq!(extract_mission(&format!("{t}\n배포 점검을 끝내라.")).mission.as_deref(), Some("배포 점검을 끝내라."));
+        assert_eq!(extract_mission(&format!("{t}\n윗문장을 번역하라.")).mission.as_deref(), Some("윗문장을 번역하라."));
+        let second = "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
+        assert!(harness_origin(second).is_none(), "r2: the second phrase is not in the table (no observed inflow)");
+        assert!(extract_mission(second).mission.is_some());
+    }
 }

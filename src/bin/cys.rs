@@ -17189,9 +17189,81 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
         for (k, v) in env {
             s.push_str(&format!("{k}=\"{v}\" "));
         }
-        s.push_str(cmd);
+        let (line, skipped) = with_codex_seat_tool_vars_from(cmd, |n| std::env::var(n).ok());
+        for (n, why) in &skipped {
+            eprintln!("[launch-agent] codex 좌석 변수 {n} 는 싣지 않음 — 값 꼴 위험({why}) · 그 변수는 codex 설정 정책대로");
+        }
+        s.push_str(&line);
         (s, Vec::new())
     }
+}
+
+/// ★1.1.22 v0152-core 카드 5(원작자 0.15.2 `ba55158dd` 재구현 · TICKET=cysr-1122-v0152-core-1203) codex 좌석이 **우리** 좌석의
+/// 도구 변수를 잃지 않게 하는 변수들. codex 설정이 `[shell_environment_policy] inherit = "core"` 면 codex 가 띄우는 명령 셸에는
+/// HOME LOGNAME PATH SHELL USER USERNAME TMPDIR TEMP TMP 만 간다(원작자 실측 codex-cli 0.171.0). 우리 맥 좌석 길(1.1.21
+/// `macos_devtools::seat_path`)은 로그인 셸의 path_helper 가 `PATH_HELPER_ROOT` 를 읽어 앱 python3·git 을 앞에 두는 방식이라
+/// codex 의 `-lc` 셸에서 그 변수가 지워지면 개발 도구 없는 맥의 `/usr/bin/python3`·`git`(애플 껍데기)가 설치 창을 띄운다.
+/// 원작자 목록(`DEVELOPER_DIR` …)이 아니라 **우리가 좌석에 싣는 쌍**이다: `PATH_HELPER_ROOT`·`CYS_PATH_HELPER_ROOT`(seat_path.rs) ·
+/// `CYS_PY`·`CYS_PY_ORIGIN`(macos_devtools.rs) · `PYTHONDONTWRITEBYTECODE`·`PYTHONUTF8`(lib.rs). `DEVELOPER_DIR` 는 우리가 싣지 않는다.
+const CODEX_SEAT_TOOL_VARS: [&str; 6] = [
+    cys::macos_devtools::ENV_PATH_HELPER_ROOT,
+    cys::macos_devtools::ENV_CYS_PATH_HELPER_ROOT,
+    cys::macos_devtools::ENV_CYS_PY,
+    cys::macos_devtools::ENV_CYS_PY_ORIGIN,
+    cys::ENV_PY_NO_BYTECODE,
+    cys::ENV_PY_UTF8,
+];
+
+/// ★r2(codex 1R 항목 3 · 닫히는 쪽) TOML 다중 리터럴 `'''…'''` 에 그대로 넣으면 값이 바뀌거나 깨질 수 있는 꼴 — 이유(진단용) 또는 None.
+/// 작은따옴표 셋 포함(리터럴이 닫힘) · 맨 앞 줄바꿈(TOML 이 첫 줄바꿈을 지움 — codex-cli 0.167.0 실측 = 값이 달라짐) · 제어 문자(줄바꿈·탭 등 —
+/// 0.167.0 은 그대로 나르지만 판본 차이에 기대지 않는다 · 실측표 logs/card5-r2-value-table-codex-0.167.txt). 값 범위 근거: 우리 여섯 값의
+/// 생산자는 이 꼴을 만들지 않는다 — PATH_HELPER_ROOT·CYS_PATH_HELPER_ROOT = `seat_path` 가 `UNSAFE_PATH_CHARS`(작은따옴표·줄바꿈·CR·탭 포함)가
+/// 든 경로면 아예 싣지 않음 · CYS_PY = 앱 번들 python 경로 · CYS_PY_ORIGIN = 고정 문자열 · PYTHON* = `1`. 이 가드는 사용자가 미리 넣은 값·이상한 설치 경로용이다.
+fn codex_toml_literal_hazard(v: &str) -> Option<&'static str> {
+    if v.contains("'''") {
+        Some("작은따옴표 셋")
+    } else if v.starts_with('\n') || v.starts_with('\r') {
+        Some("맨 앞 줄바꿈")
+    } else if v.chars().any(char::is_control) {
+        Some("제어 문자")
+    } else {
+        None
+    }
+}
+
+/// 실행할 바이너리가 codex 인 unix 실행 줄에, 바이너리 **바로 뒤**(하위 명령 `resume --last` 앞 · 최상위 플래그 자리)에
+/// 변수마다 `${N:+-c} ${N:+"shell_environment_policy.set.N='''$N'''"}` 를 끼운다. 값은 좌석 셸이 **자기 변수**를 전개해 채운다
+/// (데몬이 그 좌석에 실은 값 그대로) — 변수가 없거나 비었으면 두 단어가 모두 사라진다(개발 도구가 있는 맥에는 PATH_HELPER_ROOT
+/// 플래그가 없다). TOML `'''…'''` 은 공백·작은따옴표·역슬래시·큰따옴표를 그대로 나른다 — 따옴표 없는 `1` 은 codex 를 세우지 못한다
+/// (원작자 실측: 정수 → 형식 오류). 사용자 codex 설정은 건드리지 않는다. 판별 = env 대입 다음 첫 낱말의 마지막 경로 성분이 정확히
+/// `codex`(감싼 실행기·`codex-x` 는 대상 아님 = 바이트 그대로). 한계: 사람이 pane 에 직접 친 codex 에는 플래그가 없다 · POSIX 셸 전개에
+/// 기댄다(같은 줄의 claude 환경값도 이미 `${…:-…}` 에 기댄다).
+///
+/// ★r2: `lookup` = 실행 줄을 만드는 쪽에서 보이는 변수 값(launch-agent · 좌석 값과 같은 생산자 · 같은 앱·같은 사용자).
+/// 값이 보이고 위험 꼴이면 그 변수의 두 단어를 **싣지 않는다**(그 변수만 기준 줄과 같게) · 돌려주는 목록 = (변수, 이유) 진단.
+/// 값이 안 보이면 종전대로 좌석 셸 전개에 맡긴다(좌석 값만 따로 위험하면 codex 가 설정 오류로 서지 않거나 맨 앞 줄바꿈이 빠진다 · 남은 위험).
+fn with_codex_seat_tool_vars_from(
+    cmd: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<(&'static str, &'static str)>) {
+    let Some(bin) = cmd.split_whitespace().find(|t| !is_env_assignment(t)) else {
+        return (cmd.to_string(), Vec::new());
+    };
+    if bin.rsplit('/').next() != Some("codex") {
+        return (cmd.to_string(), Vec::new());
+    }
+    let end = bin.as_ptr() as usize - cmd.as_ptr() as usize + bin.len();
+    let mut s = String::from(&cmd[..end]);
+    let mut skipped = Vec::new();
+    for n in CODEX_SEAT_TOOL_VARS {
+        if let Some(why) = lookup(n).as_deref().and_then(codex_toml_literal_hazard) {
+            skipped.push((n, why));
+            continue;
+        }
+        s.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+    }
+    s.push_str(&cmd[end..]);
+    (s, skipped)
 }
 
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
@@ -40036,10 +40108,152 @@ mod tests {
 
     #[test]
     fn render_launch_no_env_agent_unchanged() {
-        // env 없는 에이전트(gemini/codex·레거시): 양 OS 모두 cmd 그대로, 주입 없음.
+        // env 없는 에이전트(gemini·레거시): 양 OS 모두 cmd 그대로, 주입 없음. (codex 의 unix 줄은 카드 5 시험 아래.)
         let (send, inject) = render_launch("~/.local/bin/agy --dangerously-skip-permissions", &[]);
         assert_eq!(send, "~/.local/bin/agy --dangerously-skip-permissions");
         assert!(inject.is_empty());
+    }
+
+    /// ★1.1.22 v0152-core 카드 5(원작자 0.15.2 `45675637a` 시험의 우리 판 · TICKET=cysr-1122-v0152-core-1203): codex 좌석의 실행 줄이
+    /// **우리** 좌석 도구 변수 6개를 `-c shell_environment_policy.set.…` 로 싣는다. 값은 좌석 셸이 전개하고, 비었거나 없으면 플래그가 없다.
+    const V0152_CODEX_VARS: [&str; 6] = [
+        "PATH_HELPER_ROOT",
+        "CYS_PATH_HELPER_ROOT",
+        "CYS_PY",
+        "CYS_PY_ORIGIN",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONUTF8",
+    ];
+
+    #[test]
+    fn v0152_codex_launch_line_carries_our_seat_tool_variables() {
+        assert_eq!(CODEX_SEAT_TOOL_VARS, V0152_CODEX_VARS, "우리 좌석이 싣는 변수 이름(상수 출처 = seat_path.rs · macos_devtools.rs · lib.rs)");
+        let cmd = "codex --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last";
+        let (send, inject) = render_launch(cmd, &[]);
+        #[cfg(not(windows))]
+        {
+            let mut want = String::from("codex");
+            for n in V0152_CODEX_VARS {
+                want.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+            }
+            want.push_str(" --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last");
+            assert_eq!(send, want, "codex 실행 줄: 바이너리 바로 뒤(하위 명령 resume 앞)에 변수마다 두 단어");
+            assert!(inject.is_empty());
+            // codex 가 아닌 줄은 바이트 그대로(우리 어댑터 cmd 전부 + 이름만 비슷한 것 + 빈 cmd).
+            for other in ["claude --dangerously-skip-permissions", "~/.local/bin/agy --dangerously-skip-permissions", "grok", "",
+                          "codex-wrapper --x", "/opt/x/codexx", "mycodex"] {
+                assert_eq!(render_launch(other, &[]).0, other, "codex 가 아닌 줄은 바이트 그대로");
+            }
+            // 경로로 적은 codex · env 접두(어댑터 env 쌍과 cmd 안 대입) 도 같은 규칙 — 플래그는 바이너리 바로 뒤.
+            let (p, _) = render_launch("/opt/homebrew/bin/codex --no-daemon", &[]);
+            assert!(p.starts_with("/opt/homebrew/bin/codex ${PATH_HELPER_ROOT:+-c} "), "{p}");
+            let env = vec![("CODEX_HOME".to_string(), "/x".to_string())];
+            let (e, _) = render_launch("A=1 codex --no-daemon", &env);
+            assert!(e.starts_with("CODEX_HOME=\"/x\" A=1 codex ${PATH_HELPER_ROOT:+-c} "), "{e}");
+            assert!(e.ends_with("'''$PYTHONUTF8'''\"} --no-daemon"), "{e}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(send, cmd, "Windows 는 순수 cmd 그대로");
+            assert!(inject.is_empty());
+        }
+    }
+
+    /// ★r2(codex 1R 항목 3 · 닫히는 쪽): 실행 줄을 만드는 쪽에서 보이는 값이 TOML 다중 리터럴에 위험한 꼴이면 **그 변수만** 싣지 않는다.
+    /// 값 표 = 실측표(logs/card5-r2-value-table-codex-0.167.txt)의 꼴 — 안전(그대로 실음): `$`·백틱·`$( )`·공백·큰따옴표·작은따옴표 1~2개·
+    /// 끝/앞 작은따옴표·역슬래시 · 위험(뺌): 작은따옴표 셋 · 맨 앞 줄바꿈(0.167 실측 = 값이 달라짐) · 안쪽 줄바꿈·탭·CR(제어 문자).
+    #[test]
+    fn v0152r2_codex_value_hazards_skip_only_that_variable() {
+        let all_flags = with_codex_seat_tool_vars_from("codex --no-daemon", |_| None).0;
+        let safe = ["/a/$HOME/x", "/a/`id`/x", "/a/$(id)/x", "/a b/c", "/a/\"q\"/x", "/a/b'c", "/a/b''c", "/a/b'", "'/a/b", "/a\\b", ""];
+        for v in safe {
+            let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon", |n| (n == "CYS_PY").then(|| v.to_string()));
+            assert_eq!(line, all_flags, "safe value {v:?} keeps every flag");
+            assert!(skipped.is_empty(), "{v:?}");
+        }
+        let hazards = [("/a/b'''c", "작은따옴표 셋"), ("\n/a/b", "맨 앞 줄바꿈"), ("\r/a/b", "맨 앞 줄바꿈"), ("/a\n/b", "제어 문자"),
+                       ("/a\t/b", "제어 문자"), ("/a\u{1b}[0m", "제어 문자")];
+        for (v, why) in hazards {
+            let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon", |n| (n == "CYS_PY").then(|| v.to_string()));
+            assert_eq!(skipped, vec![("CYS_PY", why)], "{v:?}");
+            assert!(!line.contains("set.CYS_PY="), "{v:?}: the hazardous variable is not carried: {line}");
+            assert!(line.contains("set.CYS_PY_ORIGIN=") && line.contains("set.PATH_HELPER_ROOT="), "{v:?}: the others stay");
+        }
+        // 여섯 다 위험하면 실행 줄 = 기준(8bb196923)과 바이트 동일.
+        let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon resume --last", |_| Some("x'''y".to_string()));
+        assert_eq!(line, "codex --no-daemon resume --last");
+        assert_eq!(skipped.len(), 6);
+        // codex 가 아닌 줄은 값과 무관하게 그대로.
+        assert_eq!(with_codex_seat_tool_vars_from("claude --x", |_| Some("\nbad".into())).0, "claude --x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v0152_codex_launch_line_expands_in_real_shells_to_the_flags_codex_reads() {
+        // 렌더된 줄을 **실제 셸**(/bin/zsh · /bin/bash)이 전개한 뒤 codex 가 받는 argv 를 잰다 — 가짜 `codex` 가 argv 를 한 줄씩 적는다.
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("cys-v0152-codex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let argv_file = base.join("argv.txt");
+        let stub = bin.join("codex");
+        fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", argv_file.display())).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let (line, _) = render_launch("codex --no-daemon --dangerously-bypass-approvals-and-sandbox", &[]);
+        // ★r4(H-SECRET-1): 더미 경로는 /Users 밖 — 시험이 붙드는 것(공백·작은따옴표가 든 경로)은 그대로.
+        let phr = "/tmp/a b/.cys/path-helper-root/h'1";
+        let py = "/Applications/App With Spaces.app/Contents/Resources/runtime/python/bin/python3";
+        let tail = ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox"];
+        let flag = |n: &str, v: &str| vec!["-c".to_string(), format!("shell_environment_policy.set.{n}='''{v}'''")];
+        // 개발 도구 없는 맥(우리 seat_path 적용 + 동봉 python 명시): 여섯 변수 모두.
+        let all: Vec<(&str, &str)> = vec![
+            ("PATH_HELPER_ROOT", phr),
+            ("CYS_PATH_HELPER_ROOT", phr),
+            ("CYS_PY", py),
+            ("CYS_PY_ORIGIN", "bundled-clt-absent"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+            ("PYTHONUTF8", "1"),
+        ];
+        let mut want_all: Vec<String> = all.iter().flat_map(|(n, v)| flag(n, v)).collect();
+        want_all.extend(tail.iter().map(|s| s.to_string()));
+        // 개발 도구가 있는 맥: 판정 not_needed = PATH_HELPER_ROOT 없음 · CYS_PY 없음 · 두 python 변수만. 빈 값도 플래그 0.
+        let with_tools: Vec<(&str, &str)> = vec![("PATH_HELPER_ROOT", ""), ("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONUTF8", "1")];
+        let mut want_tools: Vec<String> = flag("PYTHONDONTWRITEBYTECODE", "1");
+        want_tools.extend(flag("PYTHONUTF8", "1"));
+        want_tools.extend(tail.iter().map(|s| s.to_string()));
+        let want_none: Vec<String> = tail.iter().map(|s| s.to_string()).collect();
+        let mut bad: Vec<String> = Vec::new();
+        let mut ran = 0;
+        for (shell, opts) in [("/bin/zsh", vec!["-f", "-c"]), ("/bin/bash", vec!["--noprofile", "--norc", "-c"])] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            for (case, vars, want) in [
+                ("tool-less mac", &all, &want_all),
+                ("mac with developer tools", &with_tools, &want_tools),
+                ("no seat variables", &vec![], &want_none),
+            ] {
+                let _ = fs::remove_file(&argv_file);
+                let mut c = std::process::Command::new(shell);
+                c.args(&opts).arg(&line).env_clear().env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+                c.env("HOME", &base);
+                for (n, v) in vars.iter() {
+                    c.env(n, v);
+                }
+                let st = c.status().expect("shell");
+                ran += 1;
+                let got: Vec<String> =
+                    fs::read_to_string(&argv_file).unwrap_or_default().lines().map(String::from).collect();
+                if !st.success() || &got != want {
+                    bad.push(format!("{shell} [{case}] rc={st:?}\n  got  {got:?}\n  want {want:?}"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+        assert!(ran > 0, "no POSIX shell found");
+        assert!(bad.is_empty(), "v0152 카드 5 위반 (line = {line}):\n{}", bad.join("\n"));
     }
 
     #[test]

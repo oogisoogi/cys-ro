@@ -1172,6 +1172,29 @@ def strip_harness_blocks(text):
     return _harness_strip(text)
 
 
+# ★1.1.22 v0152-core 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT 의 우리 판 · Rust `mission_gate::CLIENT_AUTOCONT_EXACT` 와 같은 표):
+#   Claude Code 클라이언트가 사용 한도가 풀릴 때 스스로 넣는 「이어서 하라」 프롬프트 — 원장·라벨·마커 없는 클라이언트 내부 기계 글.
+#   실측 = 실제 발생 1건(CSO 좌석 2026-11-13 06:15 KST · 첫 문구). 바이트 그대로 비교(절 분할·결합 꼴 아님).
+#   ★r2(codex 1R 항목 4 · 좁힘): 훅 입력에 출처 신호가 없다(실측) → 유입이 관측된 첫 문구만 · 둘째 문구(유입 미실측)는 뺐다(Rust 와 같음).
+CLIENT_AUTOCONT_EXACT = (
+    "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+    "do not repeat work that is already complete.",
+)
+CLIENT_AUTOCONT_REASON = ("Claude Code 클라이언트 자신의 사용 한도 풀림 「이어서」 프롬프트(전문 일치) — "
+                          "기계 글이지 오너 임무가 아니다")
+
+
+def drop_client_autocont_line(prompt):
+    """첫 줄이 클라이언트 「이어서」 프롬프트와 정확히 같으면 그 줄을 뗀다(전문 또는 첫 줄 전체만 · Rust 와 같은 규칙)."""
+    p = (prompt or "").lstrip()
+    for t in CLIENT_AUTOCONT_EXACT:
+        if p.startswith(t):
+            rest = p[len(t):]
+            if rest == "" or rest[0] in "\r\n":
+                return rest
+    return prompt
+
+
 def harness_origin(prompt):
     """(bool, 사유) — 이 프롬프트가 harness·도구가 **프로세스 내부에서** 합성한 알림인가.
 
@@ -1191,6 +1214,8 @@ def harness_origin(prompt):
     p = prompt or ""
     if not p.strip():
         return False, ""
+    if p.strip() in CLIENT_AUTOCONT_EXACT:       # ★1.1.22 v0152 선택: 전문이 클라이언트 「이어서」 글
+        return True, CLIENT_AUTOCONT_REASON
     # ⓪ 비용 상한(적대검증 ⑤ · 치명3 재설계): 초판은 상한 초과를 **무조건 오너 통과**시켜
     #   "길게 만들면 뚫린다"는 무제한 통과 게이트였다(실측: 정형 알림 2,000회 = 308,000자 →
     #   게이트 개방). 이제 상한은 5MB 이고, 넘더라도 **통과시키지 않고 앞부분으로 판정한다**.
@@ -1684,7 +1709,7 @@ def extract_mission(prompt, detect):
       ③ ack 단독절 제외                        — "응"·"ok"
       ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
     """
-    clauses = split_clauses(prompt, detect)
+    clauses = split_clauses(drop_client_autocont_line(prompt), detect)  # ★1.1.22 v0152 선택
     kept, dropped = [], []
     for c in clauses:
         if detect.DECL_KO.search(c) or detect.DECL_EN.search(c):

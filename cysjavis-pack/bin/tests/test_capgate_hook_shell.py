@@ -1537,5 +1537,59 @@ class LargeInputAndLookupFailure(_HookEnv):
                         "stdin 을 못 읽었는데 reviewer 가 통과했다: rc=%d %r" % (r.returncode, r.stderr))
 
 
+
+class ReservedWordsAndStdinShell(_HookEnv):
+    """범위 밖 합침(master 17:3x · codex 1R B-2·R-8): 제어문 예약어 뒤 명령 · `!` · 셸 표준 입력 스크립트."""
+
+    BYPASS = [
+        ("if/then", "if true; then touch {T}; fi"),
+        ("else", "if false; then :; else touch {T}; fi"),
+        ("elif", "if false; then :; elif true; then touch {T}; fi"),
+        ("for/do", "for x in 1; do touch {T}; done"),
+        ("while/do", "while true; do touch {T}; break; done"),
+        ("until/do", "until false; do touch {T}; break; done"),
+        ("{ 묶음 }", "{ touch {T}; }"),
+        ("함수 본문", "f() { touch {T}; }; f"),
+        ("function 본문", "function f { touch {T}; }; f"),
+        ("! 명령", "! touch {T}"),
+        ("; ! 명령", "echo A; ! touch {T}"),
+        ("! ! 명령", "! ! touch {T}"),
+        ("time -p", "time -p touch {T}"),
+        ("sh -s <<< 쓰기", 'sh -s <<<"touch {T}"'),
+        ("bash <<< 쓰기", "bash <<<'touch {T}'"),
+        ("sh 인용 here-doc 쓰기", "sh <<'EOF'\ntouch {T}\nEOF"),
+        ("sh <<< 확장", 'x=1; sh -s <<<"$x"'),
+        ("파이프 → sh", "echo ls | sh"),
+        ("파일 → sh", "sh < /tmp/x.sh"),
+        ("bash 표준 입력 기본", "bash"),
+    ]
+    KEEP = [
+        ("! grep", "! grep -q zzz /dev/null"),
+        ("sh -s <<< printf", 'sh -s <<<"printf ok"'),
+        ("sh 인용 here-doc 읽기", "sh <<'EOF'\necho ok\nEOF"),
+        ("for 읽기 반복", "for f in a b; do echo $f; done"),
+        ("until 읽기 대기", "until true; do sleep 1; done"),
+        ("if 읽기", "if [ -f x ]; then cat x; fi"),
+        ("{ } 읽기", "{ echo a; echo b; }"),
+        ("sh -c 읽기", "sh -c 'echo ok'"),
+        ("sh 스크립트 파일", "sh /tmp/x.sh"),
+    ]
+
+    def _run(self, cmd):
+        return self.run_hook("Bash", {"command": cmd}, CYS_ROLE="reviewer-codex")
+
+    def test_bypass_denied(self):
+        bad = [n for n, t in self.BYPASS if not ((lambda r: r.denied or r.rc == 2)(self._run(t.replace("{T}", RISKY))))]
+        self.assertEqual(bad, [], "reviewer 가 통과시킨 예약어·표준 입력 셸 우회: %s" % bad)
+
+    def test_keep_allowed(self):
+        bad = []
+        for n, c in self.KEEP:
+            r = self._run(c)
+            if r.denied or r.rc == 2:
+                bad.append((n, (r.reason or r.err)[-140:]))
+        self.assertEqual(bad, [], "정상 명령이 새로 거절됐다: %s" % bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2010,6 +2010,57 @@ def _nested_shell_script(tokens, i):
     return _txt(tokens[j]), j + 1, None
 
 
+# ★범위 밖 합침(v0152-gate · master 17:3x · codex 1R B-2): 셸 예약어 뒤는 **다시 명령 자리**다. 종전 상태기계는
+#   `then`·`do`·`!` 같은 예약어를 명령 이름으로 소비해 그 뒤 실제 명령을 인자로 밀었다(실측: `if true; then touch …`
+#   reviewer 통과 + bash·zsh 실행). 예약어 자신은 쓰기가 아니므로 명령 자리를 유지한 채 건너뛴다 — 보는 자리가
+#   늘 뿐이다(닫히는 방향). 관문 역할 60일 명령 실측: 이 안(㉮) 신규 거절 ≈ 0.06% · 제어문 통째 거부(㉯) 6.66%.
+RESERVED_KEEP_CMD_POS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+
+
+def _shell_stdin_verdict(tokens, i, j, last_sep, _depth):
+    """(deny_reason|None) — 셸 실행기(`sh`·`bash`…)가 `-c` 없이 **표준 입력에서 스크립트를 읽는** 세그먼트.
+
+    ★범위 밖 합침(codex 1R R-8 계약): `<<<` 다음 **글자 그대로의 낱말**은 같은 판정기로 재귀(`printf ok` 통과 ·
+    쓰기 거부) · here-doc 은 종전처럼 본문 줄이 명령으로 판정된다(통과 · 그 판정에 맡김) · 그 밖(파이프에서 들어옴 ·
+    `< 파일` · 확장 든 `<<<` · 아무 입력 지정 없음) = 판정기가 스크립트를 볼 수 없다 → 거부.
+    스크립트 파일 피연산자가 있고 `-s` 가 없으면 None(종전 · 파일 내용은 정적 판정 대상이 아니다)."""
+    n = len(tokens)
+    opts = [_txt(t) for t in tokens[i + 1:j]]
+    stdin_flag = any(o.startswith("-") and not o.startswith("--") and "s" in o[1:] for o in opts)
+    has_operand = j < n and not is_separator(tokens[j]) and not _is_redirect_op(tokens[j]) \
+        and _txt(tokens[j]) not in ("<<<", "<<", "<<-", "<")
+    if has_operand and not stdin_flag:
+        return None
+    if last_sep == "|":
+        return "파이프에서 셸로 들어가는 스크립트 — 판정기가 실행될 명령을 볼 수 없다(`sh -c '…'` 로 적어라)"
+    k = i + 1
+    saw_input = False
+    while k < n and not is_separator(tokens[k]):
+        op = _txt(tokens[k])
+        if op == "<<<":
+            saw_input = True
+            word = tokens[k + 1] if k + 1 < n else ""
+            if not word or "$" in word or "`" in word:
+                return "셸에 넘기는 `<<<` 문자열에 확장이 있다 — 판정기가 실행될 스크립트를 볼 수 없다"
+            if _depth + 1 > NESTED_SHELL_MAX_DEPTH:
+                return "중첩 셸 깊이 상한(%d) 초과 — 판정기가 끝까지 볼 수 없으면 거부다" % NESTED_SHELL_MAX_DEPTH
+            _w, _why = bash_write_reason(_txt(word), _depth + 1)
+            if _w:
+                return "셸에 `<<<` 로 넘기는 스크립트가 변형이다: %s" % _why
+            k += 2
+            continue
+        if op in ("<<", "<<-"):
+            saw_input = True                  # 본문 줄은 종전 판정이 명령으로 본다
+            k += 2
+            continue
+        if op == "<" or op == "<>":
+            return "파일을 셸의 표준 입력으로 넘긴다 — 판정기가 실행될 스크립트를 볼 수 없다(`sh 파일` 로 적어라)"
+        k += 1
+    if not saw_input:
+        return "셸이 표준 입력에서 스크립트를 읽는다 — 판정기가 실행될 명령을 볼 수 없다(`sh -c '…'` 로 적어라)"
+    return None
+
+
 def _eval_script(tokens, i):
     """(script, next_index) — `eval` 의 인자 전부를 공백으로 이어 붙인 문자열(POSIX 규정)."""
     parts = []
@@ -2083,6 +2134,7 @@ def bash_write_reason(command, _depth=0):
                       "명령이 갈릴 수 있으면 거부다")
 
     cmd_pos = True
+    last_sep = ""
     i = 0
     n = len(tokens)
     while i < n:
@@ -2099,9 +2151,20 @@ def bash_write_reason(command, _depth=0):
             continue
         if is_separator(tok):
             cmd_pos = True
+            last_sep = _txt(tok)
             i += 1
             continue
         if cmd_pos:
+            _rw = _txt(tok)
+            if _rw in RESERVED_KEEP_CMD_POS:          # ★합침: 예약어 뒤는 다시 명령 자리
+                i += 1
+                if _rw == "time":
+                    while i < n and _txt(tokens[i]) in ("-p", "--"):
+                        i += 1
+                continue
+            if _rw == "function":                     # `function 이름 {` — 이름을 건너뛰고 명령 자리 유지
+                i += 2
+                continue
             if _txt(tok) in ZSH_ONLY_PREFIXES:
                 # ★F2(v0152-gate): zsh 전용 낱말은 뒤 낱말·문자열을 실행하거나 셸이 읽는 법을 바꾼다(bash 엔 없음).
                 return True, ("zsh 전용 낱말 `%s` 는 뒤 낱말을 실행하거나 셸이 읽는 법을 바꾼다 — 판정기가 "
@@ -2186,6 +2249,9 @@ def bash_write_reason(command, _depth=0):
                     i = nxt
                     cmd_pos = False
                     continue
+                _stdin_why = _shell_stdin_verdict(tokens, i, nxt, last_sep, _depth)   # ★합침: 표준 입력 스크립트
+                if _stdin_why:
+                    return True, _stdin_why
                 cmd_pos = False
                 i += 1
                 continue

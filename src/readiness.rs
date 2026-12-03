@@ -6306,4 +6306,15 @@ mod tests {
         }
         assert!(wrong.is_empty(), "866 specimens read in the wrong direction: {wrong:#?}");
     }
+
+    /// ⓐ 핀(뮤턴트 M-a): 아래 테두리가 **없는**(꼬리 첫 줄 = 상태줄 · ⓑ 가 닿지 않는) 레이아웃에서 첫 마커 행이 화면 밖으로 밀린 초안 —
+    /// 들여쓴 `❯` 는 상자 행이 아니다. 대조: 같은 레이아웃의 col 0 빈 마커 행은 종전대로 빔.
+    #[test]
+    fn v0152r2_indented_glyph_row_over_a_status_row_is_a_draft() {
+        let status = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        let draft = format!("  draft continuation row\n  ❯\n{status}");
+        assert!(!composer_edit_region_empty(&draft, "❯", None), "indented glyph row, no border anywhere");
+        assert!(!waiting_prompt_with_harmless_trailer(&draft, "❯"));
+        assert!(composer_edit_region_empty(&format!("  prev output\n❯ \n{status}"), "❯", None), "control: col-0 composer row");
+    }
 }

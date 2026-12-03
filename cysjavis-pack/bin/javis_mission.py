@@ -1174,12 +1174,11 @@ def strip_harness_blocks(text):
 
 # ★1.1.22 v0152-core 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT 의 우리 판 · Rust `mission_gate::CLIENT_AUTOCONT_EXACT` 와 같은 표):
 #   Claude Code 클라이언트가 사용 한도가 풀릴 때 스스로 넣는 「이어서 하라」 프롬프트 — 원장·라벨·마커 없는 클라이언트 내부 기계 글.
-#   실측 = 2.1.335 바이너리 안 문구 2종 · 실제 발생 1건(CSO 좌석 2026-11-13 06:15 KST). 바이트 그대로 비교(절 분할·결합 꼴 아님).
+#   실측 = 실제 발생 1건(CSO 좌석 2026-11-13 06:15 KST · 첫 문구). 바이트 그대로 비교(절 분할·결합 꼴 아님).
+#   ★r2(codex 1R 항목 4 · 좁힘): 훅 입력에 출처 신호가 없다(실측) → 유입이 관측된 첫 문구만 · 둘째 문구(유입 미실측)는 뺐다(Rust 와 같음).
 CLIENT_AUTOCONT_EXACT = (
     "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
     "do not repeat work that is already complete.",
-    "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when "
-    "the limit was reached; do not repeat work that is already complete.",
 )
 CLIENT_AUTOCONT_REASON = ("Claude Code 클라이언트 자신의 사용 한도 풀림 「이어서」 프롬프트(전문 일치) — "
                           "기계 글이지 오너 임무가 아니다")

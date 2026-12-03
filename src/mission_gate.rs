@@ -498,16 +498,18 @@ pub fn generic_block_free_text(text: &str) -> (String, usize) {
 
 /// ★1.1.22 v0152-core 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT 재구현 · TICKET=cysr-1122-v0152-core-1203): Claude Code 클라이언트가
 /// 사용 한도가 풀릴 때 **스스로** 넣는 「이어서 하라」 프롬프트 — 원장 행·라벨·마커 태그 없이 클라이언트 안에서 만들어진 기계 글이다.
-/// 실측(2026-12-03): 이 맥 Claude Code 2.1.335 바이너리 안 문구 2종(아래 순서 = 바이너리의 `F`·`ae`) · 실제 발생 1건 = CSO 좌석
+/// 실측(2026-12-03): 이 맥 Claude Code 2.1.335 바이너리 안 문구 2종(`F`·`ae`) · 실제 발생 1건 = CSO 좌석
 /// 2026-11-13 06:15 KST(2.1.321 · 첫 문구 · `isMeta` · origin `auto-continuation`). 고치기 전 우리 판정 = 두 문구 모두
-/// `harness_origin` 통과 → `extract_mission` 「오너 임무로 인정」(잡힘). 원작자 표는 첫 문구 1종뿐이라 둘째를 더했다.
+/// `harness_origin` 통과 → `extract_mission` 「오너 임무로 인정」(잡힘). 표 = 원작자와 같은 첫 문구 1종(r2 · 아래).
 /// 서버가 내려주는 다른 문구(모델별 재개 문구)는 바이너리에 없어 여기 없다(남은 위험). 파이썬 거울 = `javis_mission.CLIENT_AUTOCONT_EXACT`
 /// (코퍼스 `mission-origin-corpus.json` 층0·mission_extract 항목이 두 구현을 같은 표로 잰다). 바이트 그대로 비교한다(절 분할·결합 꼴 아님).
-pub const CLIENT_AUTOCONT_EXACT: [&str; 2] = [
+/// ★r2(codex 1R 항목 4 · 좁힘): 훅 입력에 출처 신호(isMeta·origin)가 오지 않는다(실측 = logs/optional-r2-hook-origin-signal.txt) → 출처와
+/// 결합할 수 없어 **실제 유입이 관측된 첫 문구만** 둔다. 둘째 문구(한도 전 재개 · 바이너리 존재만 확인 · 유입 미실측)는 뺐다 — 사람 글 삼킴이
+/// 가장 비싼 실패라 근거 없이 넓히지 않는다. 계약(시험 이름으로 드러냄): 사람이 이 문구 **전문만** 친 경우 = 「새 임무 아님」(문구 뜻 =
+/// 하던 일을 이어서 하라 = 새 임무 지정이 아니다) · 첫 줄이 이 문구이고 뒤에 사람 지시가 오면 그 지시가 임무로 남는다.
+pub const CLIENT_AUTOCONT_EXACT: [&str; 1] = [
     "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; \
      do not repeat work that is already complete.",
-    "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when \
-     the limit was reached; do not repeat work that is already complete.",
 ];
 
 /// [`CLIENT_AUTOCONT_EXACT`] 의 층0 사유(파이썬 `CLIENT_AUTOCONT_REASON` 과 같은 뜻).
@@ -3421,6 +3423,26 @@ mod tests {
             assert_eq!(extract_mission(t).mission, None);
         }
         assert!(CLIENT_AUTOCONT_EXACT[0].contains("limit was reached; do not repeat"), "line continuation kept one space");
-        assert!(CLIENT_AUTOCONT_EXACT[1].contains("working on when the limit"), "line continuation kept one space");
+    }
+
+    /// ★r2 계약(codex 1R 항목 4): 사람이 클라이언트 재개 문구 **전문만** 친 경우 = 「새 임무 아님」 — 그 문구의 뜻(하던 일을 이어서 하라)이
+    /// 새 임무 지정이 아니므로 대장의 진행 중 임무를 바꾸지 않는 것이 뜻에 맞다(출처 신호가 훅 입력에 없어 사람·클라이언트를 가를 수 없다).
+    #[test]
+    fn v0152r2_human_typed_exact_autocont_text_is_not_a_new_mission() {
+        let t = CLIENT_AUTOCONT_EXACT[0];
+        assert!(harness_origin(t).is_some());
+        assert_eq!(extract_mission(t).mission, None);
+    }
+
+    /// ★r2 계약: 첫 줄이 재개 문구이고 뒤에 사람 지시가 오면 그 지시가 임무로 남는다 — 「윗문장을 번역하라」 처럼 첫 줄을 가리키는 지시는
+    /// 대상을 잃는다(지시 자체는 남는다 · 남은 한계). 같은 줄 안 인용·둘째 문구는 오너 글 그대로.
+    #[test]
+    fn v0152r2_first_line_autocont_then_human_instruction_keeps_the_instruction() {
+        let t = CLIENT_AUTOCONT_EXACT[0];
+        assert_eq!(extract_mission(&format!("{t}\n배포 점검을 끝내라.")).mission.as_deref(), Some("배포 점검을 끝내라."));
+        assert_eq!(extract_mission(&format!("{t}\n윗문장을 번역하라.")).mission.as_deref(), Some("윗문장을 번역하라."));
+        let second = "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
+        assert!(harness_origin(second).is_none(), "r2: the second phrase is not in the table (no observed inflow)");
+        assert!(extract_mission(second).mission.is_some());
     }
 }

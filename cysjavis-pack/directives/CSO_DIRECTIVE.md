@@ -108,7 +108,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
   `--queued` push 와 inbox `[alert]` 도 만료 대상이다(만료 시간은 데몬 노브 — 감으로 재정의 금지).
 - **사전 자원 게이트(계약 §5-1)**: 사후 경보 대응만이 아니라 **사전 판정**도 네 소관이다 — 자원
   점유 착수(팀 기동·노드 증설·서버 기동)의 판정자는
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check`다
+  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check; echo "rc=$?"`다
   (exit 0=allow · 1=soft 경고 · 2=hard 착수 거부). 판정은 exit code가 사실이며, hard block을
   자연어 재량으로 뒤집지 마라.
 
@@ -124,7 +124,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
 | `watchdog.proc_count_high` | 한 surface의 자식 폭증 | 해당 노드 점검·경고, 필요 시 `close-surface`(자식 트리 전멸) 건의 |
 | `health.alert` (not_logged_in·token_expired 등) | 노드 인증·로그인 이상 | 해당 노드 작업 중단 안내 → master에 재로그인 필요 보고 |
 | `pane.idle` | 노드 장기 무출력 | read-screen으로 상태 확인 → hang이면 회생 조치(키 입력/재기동 건의)는 **§1-1 승인 안**에서만 — 대상이 master 자신이면 §1-2(오너 채널) |
-| `context.threshold` | 노드 컨텍스트 60% 도달(데몬 결정론 발화 · clear 뒤에는 잰 수준 위로 자란 뒤에만 — 예외: 사이클 뒤 10분 안 또는 그 창 뒤 첫 보고로 가장자리(200K 85%) 이상에 닿으면(같은 세션이 두 번 연달아 닿아도 — 가장자리 보고는 잰 수준에 들지 않는다) 그 보고로 곧바로(자동 압축이 꺼진 좌석의 차단점 보호) · 압축 뒤 잰 수준이 88% 이상이면 최소 간격마다 · 이 가장자리·C 띠 복귀는 `context.edge_return` 으로 고리 회차 1·2·4·8…번째 오너 feed(24시간 공백 뒤 새로 셈 · 좌석당 24시간 ≤ 8건 — 데몬 세대 안의 수 · 가드 기록은 재기동 뒤 0부터) · `redelivery` 는 같은 통보의 재배달) | 핸드오프 집행 준비 — `cys cycle-agent --role <역할> --fire <id> --detach`(경보의 `fire=` · 저장→검증→clear→복원 — 데몬이 띄워 끝까지 붙들고 이 1콜은 곧바로 rc 89 접수로 돌아온다 · 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 · 여러 경보면 master·CEO 먼저 → 차단점까지 여유 작은 좌석 먼저 · §1-2 ⑦) 집행(§2) · exit 87 = 그 통보 뒤 사이클이 이미 끝남(재집행 금지 — `--detach` 에서는 네가 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝난 경우도) · exit 88 = 다른 집행자의 사이클이 진행 중(이미 처리됨이 아니다 — 턴을 끝낸다 · 그 사이클이 clear 전에 끝나면 오는 재배달에 같은 `--fire`). **master 본인 60%면 네가 개시 주체로 시점 판단·통보 → ack·검증 후 "주인 대신" `/clear` 집행**(self-clear는 코드+규칙 이중 차단·무응답 시 독립검증 후 조건부 집행 — §2) |
+| `context.threshold` | 노드 컨텍스트 60% 도달(데몬 결정론 발화 · clear 뒤에는 잰 수준 위로 자란 뒤에만 — 예외: 사이클 뒤 10분 안 또는 그 창 뒤 첫 보고로 가장자리(200K 85%) 이상에 닿으면(같은 세션이 두 번 연달아 닿아도 — 가장자리 보고는 잰 수준에 들지 않는다) 그 보고로 곧바로(자동 압축이 꺼진 좌석의 차단점 보호) · 압축 뒤 잰 수준이 88% 이상이면 최소 간격마다 · 이 가장자리·C 띠 복귀는 `context.edge_return` 으로 고리 회차 1·2·4·8…번째 오너 feed(24시간 공백 뒤 새로 셈 · 좌석당 24시간 ≤ 8건 — 데몬 세대 안의 수 · 가드 기록은 재기동 뒤 0부터) · `redelivery` 는 같은 통보의 재배달) | 핸드오프 집행 준비 — `cys cycle-agent --role <역할> --fire <id> --detach; echo "rc=$?"`(경보의 `fire=` · 저장→검증→clear→복원 — 데몬이 띄워 끝까지 붙들고 이 1콜은 곧바로 rc 89 접수로 돌아온다 · 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 · 여러 경보면 master·CEO 먼저 → 차단점까지 여유 작은 좌석 먼저 · §1-2 ⑦) 집행(§2) · exit 87 = 그 통보 뒤 사이클이 이미 끝남(재집행 금지 — `--detach` 에서는 네가 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝난 경우도) · exit 88 = 다른 집행자의 사이클이 진행 중(이미 처리됨이 아니다 — 턴을 끝낸다 · 그 사이클이 clear 전에 끝나면 오는 재배달에 같은 `--fire`). **master 본인 60%면 네가 개시 주체로 시점 판단·통보 → ack·검증 후 "주인 대신" `/clear` 집행**(self-clear는 코드+규칙 이중 차단·무응답 시 독립검증 후 조건부 집행 — §2) |
 | `queue.depth_high` | 한 노드행 queued 배달이 막힌 채 적체(기본 depth 5+ · blocked_by에 사유) | read-screen으로 대상 노드 점검 → 막힘 원인(연속 출력·사람 입력·queue pause) 해소 또는 master 보고 |
 | `queue.starved` | 큐 **머리**가 임계 이상 배달이 막힌 채 장기 대기(기아 · `CYS_QUEUE_STARVE_ALERT_SECS` 기본 600초(0=끔) · depth_high와 **별도 축** · blocked_by에 사유) | 요약의 `remedy=<코드>`(처방 코드 · 없으면 `blocked_by`)는 master·오너(사람)에게 그대로 전달. **★LLM 에이전트(CSO·master 포함)는 자동 조치(강제 배달 `cys queue deliver`·드레인·키 주입·동결 해제·항목 삭제) 금지 — 사람 운영자 전용(depth_high 와 겹쳐도)** |
 | `master.idle` | master **생존 확정 + 장기 침묵**(category=info · 사망 축 `master.deadman`과 분리 — idle은 alert가 아니다) | 정보층은 조치 불요(리포트 게이트 대장이 회수·기록). 게이트가 3×임계에서 critical push로 너를 깨우면 read-screen으로 master 상태 확인 → hang이면 **§1-2** 를 따른다(승인 주체가 고장 대상이므로 오너 채널 · 무승인 키 입력 금지) |
@@ -255,7 +255,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
   **전부** 충족되면 master 가 ack 를 보내지 못해도 §2 대로 집행한다 — ①데몬이 발화한
   `context.threshold`(60%) 수신 ②안전지점 확인(master 가 게이트·커밋 중간이 아님 · 오너 실시간 입력
   중 아님 · AUTOPILOT_PAUSED 아님) ③저장 상태의 **독립 검증**(checksum 대조·최신 mtime — master 의
-  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach` **1콜**
+  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo "rc=$?"` **1콜**
   ★검증자에 ★너 자신(cso)을 지정하지 마라 — 두 가지 이유로 구조적으로 불가능하다. ①호출자==검증자는 동기 호출 중
   블록돼 자기 inbox 의 handshake 에 응답할 시점이 없다(2026-09-17 1회차 교착). 도구가 exit 82
   verifier-collision 으로 거부한다. ②CSO 는 role-capability-gate 의 feed 허용 동사에 reply 가 없어 판정을 낼
@@ -296,7 +296,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
 - 죽은 노드(`surface.exited`)는 master와 협의해 재기동한다: `cys launch-agent --role <역할> --agent <cli>`.
 - 기본 함대 의무 노드의 좌석 생존 등급 판정의 실재 명령은 `javis_orchestra.py check`다
   (리뷰어는 의무 아님 — 연 좌석만 판정·ACK 대상)
-  (`python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check` — READY까지 재기동) —
+  (`python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check; echo "rc=$?"` — READY까지 재기동) —
   재기동 전후 이 출력으로 확인하고, 눈대중·기억으로 생존을 단정하지 마라.
 - 노드 재기동 시 지침 재주입이 자동으로 됐는지 확인한다(첫 응답에서 역할 인지 확인).
 - **★부서장 좌석 회수 = 부팅 유예 뒤 · 근거 로그 필수(v1.1.5)**: 부서장(master) 좌석은 **부서 편성이 띄운다**
@@ -313,7 +313,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
   (master가 게이트/커밋 중간 아님·오너 실시간 입력 중 아님) 확인 후 master에 "[CSO·주인 대신]
   clear 시점 — 세션 재개 준비하라" 통보 ③master가 SESSION_STATE(현재위치+다음액션큐)·TODO 갱신·
   로컬커밋·checksum 후 "준비 완료(SAVED+checksum)" ack ④**네가 재독·검증**(checksum 대조·최신
-  mtime — master 자연어 신뢰 금지·결정론) 후 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`로 주인
+  mtime — master 자연어 신뢰 금지·결정론) 후 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo "rc=$?"`로 주인
   ★검증자에 ★너 자신(cso)을 지정하지 마라 — 두 가지 이유로 구조적으로 불가능하다. ①호출자==검증자는 동기 호출 중
   블록돼 자기 inbox 의 handshake 에 응답할 시점이 없다(2026-09-17 1회차 교착). 도구가 exit 82
   verifier-collision 으로 거부한다. ②CSO 는 role-capability-gate 의 feed 허용 동사에 reply 가 없어 판정을 낼

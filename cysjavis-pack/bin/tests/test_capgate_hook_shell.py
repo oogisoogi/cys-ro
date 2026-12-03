@@ -1844,6 +1844,12 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         ("869 N-1 $0 -s noglob", "$0 -s <<'EOF'\nnoglob touch {T}\nEOF"),
         ("$(cat) 를 인자로 쓰는 보고 통로", "~/.claude/channels/inbox-append.sh \"$(sh)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
         ("받는 명령 없는 here-doc", "<<'EOF' sh\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α 꼬리 같은 남의 보고 통로", "./.claude/channels/inbox-append.sh x <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α ./bin/cat", "./bin/cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α PATH= cat", "PATH=./bin:$PATH cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("R-α export PATH 뒤 cat", "export PATH=./bin:$PATH; cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 cat > 파일 뒤 같은 줄 $0 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; $0 /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
+        ("같은 줄 \"$SHELL\" 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; \"$SHELL\" /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
     ]
     KEEP = [
         ("보고 통로 inbox-append", _REPORT_TPL % "x (sh) noglob then touch"),
@@ -1852,6 +1858,8 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         ("cat 화면으로", "cat <<'EOF'\nthen (zsh) noglob\nEOF"),
         ("869 r2 60일 실제 꼴(앞에 echo \"$(…)\")", "S=1; echo \"n: $(ls | wc -l)\"\n" + _REPORT_TPL % "결과 (sh) 끝"),
         ("보낸 뒤 도착 확인 꼴", _REPORT_TPL % "결과 (sh) noglob" + "\necho \"$(tail -1 ~/.cys/cmux-inbox.md)\""),
+        ("R-α \\cat 은 맨 cat", "\\cat <<'EOF'\nnoglob (sh)\nEOF"),
+        ("R-α $HOME 보고 통로", "$HOME/.claude/channels/master-send.sh s - <<'EOF'\n(bash) noglob\nEOF"),
     ]
     test_cso_divergent_forms_denied = None
     test_property_gate_pass_implies_no_shell_effect = None
@@ -1864,6 +1872,12 @@ class HeredocConsumerAllowlistR2(ShellDivergenceF2):
         self.assertFalse(f("ssh h <<'EOF'\n\n"))
         self.assertFalse(f("cat <<'A' >/dev/null; python3 - <<'B'\n\n"))
         self.assertFalse(f("echo hi"))                       # here-doc 없음 = 나눌 것 없음
+        t = _gate_ns()["_heredoc_data_tool"]
+        home = os.environ.get("HOME", "/h")
+        self.assertTrue(t("~/.claude/channels/inbox-append.sh"))
+        self.assertTrue(t(home.rstrip("/") + "/.claude/channels/sot-write.py"))
+        for bad in ("./.claude/channels/inbox-append.sh", "/tmp/x/.claude/channels/inbox-append.sh", ".claude/channels/master-send.sh"):
+            self.assertFalse(t(bad), bad)
 
 
 class SubstNestBoundaryR2(unittest.TestCase):

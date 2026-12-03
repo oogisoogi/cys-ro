@@ -2149,21 +2149,41 @@ def _eval_script(tokens, i):
 # 본문 밖 글에 이것이 있으면 here-doc 본문이 스크립트로 쓰일 수 있다(869 R-2 나눠 판정의 예외 · 낱말 경계 · `.sh` 꼬리 제외).
 _HEREDOC_BODY_MAY_RUN = re.compile(
     r"(?:^|[^A-Za-z0-9_.-])(?:%s|eval|source|exec|xargs|busybox|env|command|builtin|nohup|timeout|sudo|su|osascript)"
-    r"(?:[^A-Za-z0-9_-]|$)|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)" % "|".join(sorted(SHELL_EXECUTORS)))
+    r"(?:[^A-Za-z0-9_-]|$)|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)"
+    # 869 r3: 변수로 부른 셸(`$0`·`$SHELL`·`$BASH`·`${…}`)이 같은 줄에서 here-doc 으로 만든 파일을 실행하는 꼴
+    r"|\$\{?(?:0|SHELL|BASH|ZSH_NAME)(?![A-Za-z0-9_])" % "|".join(sorted(SHELL_EXECUTORS)))
 
 
 # ★검증 r2 고침(codex 코드 2R 막음 1 · master#8c4aac9d): here-doc 본문을 **자료**로 보는 것은 받는 명령이 「본문을
 #   실행하지 않는다고 알려진 소비자」 일 때만(허용 목록 · 종전 = 실행할 수 있는 소비자 열거라 `ssh`·`expect`·인터프리터 등
 #   목록 밖 소비자로 새 우회). 관문 역할 60일 here-doc 소비자 실측(2,516): python3 990 · cat 744 · inbox-append.sh 210 ·
 #   master-send.sh 112 … — 인터프리터(python3 등)는 표준 입력을 프로그램으로 읽으므로 자료가 아니다(종전처럼 코드로 판정).
-HEREDOC_DATA_CONSUMERS = frozenset({"cat", "tee"})
-HEREDOC_DATA_TOOL_TAILS = ("/.claude/channels/inbox-append.sh", "/.claude/channels/master-send.sh",
-                           "/.claude/channels/sot-write.py")
+# ★검증 r3 고침(869 r3 R-α · master#d6d3f0c6): 이름·경로 꼬리만 보면 `./.claude/channels/inbox-append.sh`·`./bin/cat`·
+#   `PATH=./bin:$PATH cat` 같은 남의 실행 파일이 본문을 실행한다(abdba 거부 → eec2 허용 · 실제 실행). 그래서
+#   cat·tee = 맨 이름(PATH 바꿈 없는 명령) 또는 정확 경로 · 보고 통로 = `~`·`$HOME` 을 이 좌석 HOME 으로 펼친 **절대 경로 정확 일치**.
+#   60일 실측: 보고 통로 694 전부 `~/.claude/channels/…` 꼴 · cat/tee 752 전부 맨 이름.
+HEREDOC_DATA_CONSUMERS = frozenset({"cat", "tee", "/bin/cat", "/usr/bin/cat", "/usr/bin/tee"})
+HEREDOC_DATA_TOOLS = (".claude/channels/inbox-append.sh", ".claude/channels/master-send.sh",
+                      ".claude/channels/sot-write.py")
+
+
+def _heredoc_data_tool(head):
+    """보고 통로 3개 중 하나의 **펼친 절대 경로와 정확히 같은가**(`~/`·`$HOME/`·`${HOME}/` 만 펼침 · 상대 경로 불인정)."""
+    home = os.environ.get("HOME", "")
+    if not home.startswith("/"):
+        return False
+    for pre in ("~/", "$HOME/", "${HOME}/"):
+        if head.startswith(pre):
+            head = home.rstrip("/") + "/" + head[len(pre):]
+            break
+    return any(head == home.rstrip("/") + "/" + t for t in HEREDOC_DATA_TOOLS)
 
 
 def _heredoc_consumers_all_data(blank):
     """본문을 지운 글에서 here-doc 을 받는 명령이 **전부** 자료 소비자이고 그 출력이 파이프로 이어지지 않는가.
     판정 불능(토큰화 실패 · 소비자 없음) = False(나누지 않음 = 종전처럼 본문도 코드로 판정)."""
+    if re.search(r"(?:^|[^A-Za-z0-9_])PATH=", blank):
+        return False                          # 실행 파일 찾는 길을 바꾸는 명령이 있으면 맨 이름을 믿지 않는다(R-α)
     prepared, perr = cso_prepare(blank)
     if perr:
         return False
@@ -2188,8 +2208,7 @@ def _heredoc_consumers_all_data(blank):
             seen = True
             if head is None or head in ("<<", "<<-"):
                 return False                  # 받는 명령을 못 정함 = 판정 불능 → 나누지 않음
-            ok = (os.path.basename(head) in HEREDOC_DATA_CONSUMERS
-                  or any(head.endswith(x) for x in HEREDOC_DATA_TOOL_TAILS))
+            ok = head in HEREDOC_DATA_CONSUMERS or _heredoc_data_tool(head)
             if not ok:
                 return False
             j = i + 1                         # 이 세그먼트의 출력이 파이프로 가면(`cat <<E | sh`) 자료가 아니다

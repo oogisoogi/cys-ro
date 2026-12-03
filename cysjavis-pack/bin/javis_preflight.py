@@ -1157,7 +1157,7 @@ def _legacy_hook_path_alive(path):
     try:
         r = subprocess.run(["/bin/sh", "-c", "set -- " + path + LEGACY_PROBE_TAIL],
                            env={"P": path, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=LEGACY_PROBE_TIMEOUT_SECS)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=LEGACY_PROBE_TIMEOUT_SECS, **NOWIN)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1341,7 +1341,7 @@ def _hook_cmd_interpret_error(cmd):
         shells.append([login] + opts)
     for sh in shells:
         try:
-            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10,
+            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, **NOWIN,
                                env={"PATH": "/usr/bin:/bin", "P": words[0]})
         except (OSError, subprocess.SubprocessError) as e:
             return "%s 실행 불가(%s)" % (sh[0], type(e).__name__)
@@ -1359,7 +1359,7 @@ def _capgate_smoke(cmd):
             env["CYS_PY"] = os.environ["CYS_PY"]
         t0 = time.time()
         r = subprocess.run(["/bin/sh", "-c", cmd + " --self-test"], capture_output=True, timeout=60, env=env,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, **NOWIN)
         took = time.time() - t0
         if r.returncode != 0:
             return False, "rc=%d (%s)" % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-120:])

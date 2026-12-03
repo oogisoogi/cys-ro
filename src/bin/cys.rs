@@ -9443,7 +9443,7 @@ fn hook_missing_evidence(root: &Value, pack: &std::path::Path, missing: &[&str])
                 "{}[{}] 기대 `{}` · 등록됨 {}",
                 h.script,
                 h.event,
-                cys::pack::hook_command_for(pack, h.script),
+                cys::pack::hook_command_for(pack, h.script).unwrap_or_else(|e| e.to_string()),
                 if found.is_empty() { "없음".to_string() } else { found.join(" ") }
             )
         })
@@ -25895,7 +25895,14 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
     {
         return None;
     }
-    let script = rest[..end].trim_start_matches(['"', '\'']);
+    let mut script = rest[..end].trim_start_matches(['"', '\'']).to_string();
+    // ★카드 4(v0152-gate · codex 1R R-5): 우리 writer 가 낸 작은따옴표 낱말(`'/a/it'"'"'s/…'`)은 풀어서 본다.
+    if rest.starts_with('\'') && after.starts_with('\'') {
+        if let Some(p) = cys::pack::posix_unquote_ours(&format!("{}'", &rest[..end])) {
+            script = p;
+        }
+    }
+    let script = script.as_str();
     // ③ 전개되지 않은 셸 변수가 **경로 토큰에** 있으면 검증 불가 = 미인정(강등 = CLI 1회 주입 = 무해 쪽).
     if script.contains('$') {
         return None;
@@ -25915,7 +25922,7 @@ fn session_start_hook_registered(settings_root: Option<&Value>) -> Option<bool> 
     let exact = cys::pack::hook_registered_in(
         root,
         "SessionStart",
-        &cys::pack::session_start_hook_command(&cys::pack::pack_dir()),
+        &cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap_or_default(),
     );
     // 부서 pane 은 다른 팩의 훅을 등록한다. 이 팩과 정확 일치만 재면 실행 중인 훅을
     // 미등록으로 강등해 훅 1회 + CLI 1회 이중 주입한다. OS 경로 구분자·닫는 인용부호를
@@ -39811,7 +39818,7 @@ mod tests {
         // 회귀 가드: 바닐라 Windows 셸은 `.sh`를 인터프리터 없이 실행 못 하고 "open with"
         // 대화상자를 띄운다(claude-code #21847·#24097) → /clear 후 자동 재주입(autopilot 축2)
         // 무력화. Unix는 기존 `sh` 동작을 그대로 보존(제로 회귀).
-        let cmd = cys::pack::session_start_hook_command(std::path::Path::new("/pack"));
+        let cmd = cys::pack::session_start_hook_command(std::path::Path::new("/pack")).unwrap();
         // 어느 OS든 항상 동봉된 session-start.sh를 가리킨다
         assert!(
             cmd.contains("hooks/session-start.sh") || cmd.contains("hooks\\session-start.sh"),
@@ -44004,7 +44011,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let ev = hook_missing_evidence(&root, pack, &["session-start.sh", "role-bootstrap.sh"]);
         assert_eq!(ev.len(), 2, "{ev:?}");
         assert!(ev[0].starts_with("session-start.sh[SessionStart] 기대 `"), "{}", ev[0]);
-        assert!(ev[0].contains(&cys::pack::hook_command_for(pack, "session-start.sh")), "{}", ev[0]);
+        assert!(ev[0].contains(&cys::pack::hook_command_for(pack, "session-start.sh").unwrap()), "{}", ev[0]);
         assert!(ev[0].contains("session-start.sh`") && !ev[0].ends_with("없음"), "등록된 다른 형태를 못 보였다: {}", ev[0]);
         assert!(ev[1].starts_with("role-bootstrap.sh[UserPromptSubmit]") && ev[1].ends_with("등록됨 없음"), "{}", ev[1]);
         assert!(hook_missing_evidence(&root, pack, &[]).is_empty());
@@ -50233,7 +50240,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let script = hooks.join("session-start.sh");
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
-        let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir());
+        let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap();
         for command in [
             exact,
             format!("sh {}", script.display()),
@@ -51871,7 +51878,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             std::fs::write(dir.join("pack/directives/RSI_LEARNING_DIRECTIVE.md"), "R").unwrap();
             // 실설정 검증 도입 후에도 기존 훅 성공 시나리오의 전제를 실제 등록으로 보존한다.
             std::fs::create_dir_all(dir.join("config")).unwrap();
-            let hook = cys::pack::session_start_hook_command(&dir.join("pack"));
+            let hook = cys::pack::session_start_hook_command(&dir.join("pack")).unwrap();
             std::fs::write(dir.join("config/settings.json"), json!({
                 "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": hook}]}]}
             }).to_string()).unwrap();
@@ -55311,9 +55318,9 @@ mod u10_notice_lane {
             json!({
                 "hooks": {
                     "SessionStart": [{"hooks": [{"type": "command",
-                        "command": cys::pack::hook_command_for(registered, "session-start.sh")}]}],
+                        "command": cys::pack::hook_command_for(registered, "session-start.sh").unwrap()}]}],
                     "UserPromptSubmit": [{"hooks": [{"type": "command",
-                        "command": cys::pack::hook_command_for(registered, "role-bootstrap.sh")}]}]
+                        "command": cys::pack::hook_command_for(registered, "role-bootstrap.sh").unwrap()}]}]
                 }
             })
         };

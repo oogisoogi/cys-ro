@@ -1129,6 +1129,48 @@ def usable_git():
     return None
 
 
+class HookPathRefused(ValueError):
+    """팩 경로를 훅 명령으로 만들 수 없다(제어 글자 · 비UTF-8) — 호출부가 건너뛸 수 없게 예외로 낸다(v0152-gate)."""
+
+
+# ★카드 4(v0152-gate · DESIGN r3 §7-4·§7-5): 옛 미따옴표 꼴 `sh <경로>` 가 sh·bash·zsh·dash 모두에서 **늘 깨지는**
+#   ASCII 글자(실측 legacy/probe.py). 이 글자가 있으면 따옴표를 붙인다(옛 줄은 이미 죽어 있었다 → 살아 있는 중복 불가).
+HOOK_PATH_ALWAYS_BROKEN = frozenset(" \t'\"$`;&|()<>\\")
+# 셸마다 갈리는 글자(`{b,c}` = dash 만 삶 · `[b]` = zsh 만 죽음 · `*?` = 자기 자신에 맞으면 삶) — 쓰는 순간 `/bin/sh`
+#   (Claude Code 훅 실행 셸 = `sh -c` · 공식 문서)로 옛 꼴이 도는지 시험해 고른다. 비ASCII 는 4셸 모두 글자 그대로(실측).
+HOOK_PATH_SHELL_VARIES = frozenset("*?[]{}")
+
+
+def _legacy_hook_path_alive(path):
+    """옛 미따옴표 꼴이 `/bin/sh` 에서 경로 하나로 풀리는가(펼침 = 글롭·중괄호뿐 · 이 함수는 위험 글자 없는 경로에만 불린다)."""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", 'set -- ' + path + '; [ "$#" -eq 1 ] && [ "$1" = "$P" ]'],
+                           env={"P": path, "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=5)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def hook_path_word(path):
+    """훅 명령에 넣을 경로 낱말(Rust `pack::hook_path_word` 와 바이트 동일 · golden vector 공유).
+
+    ① C0 제어 글자·DEL·비UTF-8(surrogateescape 흔적) = `HookPathRefused`(JSON 에 담을 수 없고 두 writer 의 바이트
+    동일을 보장할 수 없다) ② 늘 깨지는 글자 → `'…'`(안의 `'` = `'"'"'`) ③ 셸마다 갈리는 글자 → `/bin/sh` 시험:
+    옛 꼴이 살면 그대로 · 죽으면 따옴표 ④ 그 밖(비ASCII 포함) = 그대로 — 지금 도는 설치의 글자는 바뀌지 않는다."""
+    for ch in path:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            raise HookPathRefused("팩 경로에 제어 글자(U+%04X)가 있다 — 훅을 등록하지 않는다" % o)
+        if 0xDC80 <= o <= 0xDCFF:
+            raise HookPathRefused("팩 경로가 UTF-8 이 아니다 — 훅을 등록하지 않는다")
+    quote = any(ch in HOOK_PATH_ALWAYS_BROKEN for ch in path)
+    if not quote and any(ch in HOOK_PATH_SHELL_VARIES for ch in path):
+        quote = not _legacy_hook_path_alive(path)
+    if not quote:
+        return path
+    return "'" + path.replace("'", "'\"'\"'") + "'"
+
+
 def _cys_hook_cmd(script_name):
     """Claude settings.json hook 명령 문자열(단일 진실 — 모든 등록부 공용).
     Windows: git-bash `bash`로 명시 호출 + **정슬래시 + 따옴표**. 미따옴표 역슬래시 경로는 bash가
@@ -1139,7 +1181,7 @@ def _cys_hook_cmd(script_name):
     if os.name == "nt":
         # 런처가 없으면 종전 문자열을 낸다 — **등록 여부는 `shell_hooks_supported()` 가 가른다**.
         return '%s "%s"' % (_win_hook_launcher() or "bash", script.replace("\\", "/"))
-    return "sh " + script
+    return "sh " + hook_path_word(script)      # ★카드 4: 필요할 때만 따옴표 · 거부는 HookPathRefused
 
 
 # ★win-hooks-no-bash(2026-09-16 · 샌드박스 실증: 깨끗한 Windows 에 git-bash 없음 → 매 턴 훅마다
@@ -1221,7 +1263,11 @@ def _hook_cmd_paths(cmd):
     env 접두(VAR=x sh …) 등 배포된 형태를 모두 커버 — 토큰 단위로 훑고 따옴표만 벗긴다."""
     norm = (cmd or "").replace("\\", "/")
     out = []
-    for tok in norm.replace('"', " ").replace("'", " ").split():
+    try:
+        toks = shlex.split(norm)                   # ★카드 4: 따옴표 경로(빈칸 포함)를 한 토큰으로
+    except ValueError:
+        toks = norm.replace('"', " ").replace("'", " ").split()
+    for tok in toks:
         if "/" in tok:
             out.append(tok)
     return out
@@ -1240,24 +1286,111 @@ def _hook_entry_is_ours(cmd, script_name, pack_hooks_prefix):
     return False
 
 
+def _hook_cmd_interpret_error(cmd):
+    """등록 문자열 해석 점검(C08b) — 실패 사유 또는 None. 우리 소망 글자(`sh <낱말>`)만 받는다(남의 글자를 실행하지 않음).
+    `/bin/sh` 와, 로그인 셸이 bash·zsh·dash·ksh 면 그 셸로도(rc 파일을 읽지 않게) 한 번 더 푼다."""
+    if not cmd.startswith("sh "):
+        return None
+    probe = 'set -- ' + cmd[3:] + '; [ "$#" -eq 1 ] && [ -f "$1" ] && [ -r "$1" ] && exec /bin/sh -n "$1"'
+    shells = [["/bin/sh"]]
+    login = os.environ.get("SHELL", "")
+    opts = {"bash": ["--norc", "--noprofile"], "zsh": ["-f"], "dash": [], "ksh": []}.get(os.path.basename(login))
+    if opts is not None and os.path.isabs(login) and os.access(login, os.X_OK) and login != "/bin/sh":
+        shells.append([login] + opts)
+    for sh in shells:
+        try:
+            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+        except (OSError, subprocess.SubprocessError) as e:
+            return "%s 실행 불가(%s)" % (sh[0], type(e).__name__)
+        if r.returncode != 0:
+            return "%s 가 풀면 rc=%d" % (os.path.basename(sh[0]), r.returncode)
+    return None
+
+
+def _capgate_smoke(cmd):
+    """(ok, 요약) — 등록 문자열 그대로 + ` --self-test` 를 격리 HOME·TMPDIR 로 실행(관문 판정기만 돈다 · 부작용 0 실측)."""
+    root = tempfile.mkdtemp(prefix="cys-capgate-smoke-")
+    try:
+        env = {"HOME": root, "TMPDIR": root, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if os.environ.get("CYS_PY"):
+            env["CYS_PY"] = os.environ["CYS_PY"]
+        t0 = time.time()
+        r = subprocess.run(["/bin/sh", "-c", cmd + " --self-test"], capture_output=True, timeout=60, env=env,
+                           stdin=subprocess.DEVNULL)
+        took = time.time() - t0
+        if r.returncode != 0:
+            return False, "rc=%d (%s)" % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-120:])
+        return True, "관문 smoke rc 0 · %.1f초" % took
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "실행 불가(%s)" % type(e).__name__
+    finally:
+        shutil.rmtree(root, True)
+
+
+def _statusline_cmd_is_ours(cmd):
+    """statusLine 명령이 `_register_statusline` 이 내는 **정확한 두 꼴** 중 하나인가(codex 1R R-6).
+
+    ⓐ 소망 문자열 그대로 ⓑ `CYS_PREV_STATUSLINE=<낱말> <소망>` 이고 <낱말> 이 `shlex.quote` 가 낸 한 낱말.
+    종전 = 「`cys-statusline.sh` 가 들어 있으면 등록됨」(부분 문자열) → `x; exit 0 # sh '…/cys-statusline.sh'` 같은
+    주석 위장도, 빈칸 경로의 깨진 옛 줄도 영영 「등록됨」 이었다."""
+    try:
+        base = _cys_hook_cmd("cys-statusline.sh")
+    except HookPathRefused:
+        return False
+    if not isinstance(cmd, str):
+        return False
+    if cmd == base:
+        return True
+    head = "CYS_PREV_STATUSLINE="
+    if not (cmd.startswith(head) and cmd.endswith(" " + base)):
+        return False
+    word = cmd[len(head):len(cmd) - len(base) - 1]
+    try:
+        parts = shlex.split(word)
+    except ValueError:
+        return False
+    return len(parts) == 1 and shlex.quote(parts[0]) == word
+
+
 def _prune_stale_hook_entries(arr, script_name, desired):
-    """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired와 다른(구·파손)
-    엔트리를 제거한다. return (정리된 리스트, desired 존재 여부). 비-cys 엔트리·사용자 동명 훅·
-    타 스크립트·정상 엔트리는 보존 → in-place 업그레이드 시 파손 항목만 교체."""
+    """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired 와 다른(구·파손) **hook 객체**를 지운다.
+    return (정리된 리스트, desired 존재 여부).
+
+    ★카드 4(v0152-gate · codex 1R B-3): 지우는 단위 = 개별 hook 객체. 같은 엔트리의 형제 hook(사용자 것) ·
+    `matcher` · 모르는 필드는 보존하고, hook 이 0개가 된 엔트리만 엔트리째 뺀다(종전 = 엔트리 통째 삭제 → 같은
+    엔트리의 사용자 훅까지 지웠다). 소유 판정 = G10 술어 + **옛 writer 가 낸 정확한 글자** `"sh " + 원경로`
+    (사용자 지정 `CYS_PACK_DIR` 처럼 cys 관리 루트 밖이어도 그 글자면 우리 것이다). 손으로 똑같은 글자를 넣은
+    사용자 줄은 구별할 수 없어 지운다 — 그 줄은 desired 와 다를 때만 지워지고, 그때 옛 꼴은 이미 깨져 있다
+    (따옴표가 필요한 경로 = 옛 꼴이 죽는 경로 · DESIGN r3 §7-5)."""
     prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
+    legacy = "sh " + os.path.join(pack_dir(), "hooks", script_name)
     kept, have = [], False
     for entry in arr:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
             kept.append(entry)
             continue
-        cmds = [h.get("command", "") for h in entry.get("hooks", []) if isinstance(h, dict)]
-        ours = any(_hook_entry_is_ours(c, script_name, prefix) for c in cmds)
-        if not ours:
+        hooks_kept = []
+        changed = False
+        for h in entry["hooks"]:
+            cmd = h.get("command", "") if isinstance(h, dict) else None
+            if cmd is None:
+                hooks_kept.append(h)
+                continue
+            if cmd == desired:
+                hooks_kept.append(h)
+                have = True
+                continue
+            if _hook_entry_is_ours(cmd, script_name, prefix) or cmd == legacy:
+                changed = True              # 우리 hook 인데 desired 와 다름(구·파손) → 이 객체만 제거
+                continue
+            hooks_kept.append(h)
+        if not changed:
             kept.append(entry)
-        elif desired in cmds:
-            kept.append(entry)
-            have = True
-        # else: 우리 hook이나 desired와 불일치(구·파손 역슬래시·미따옴표) → 제거(교체 유도)
+        elif hooks_kept:
+            e2 = dict(entry)
+            e2["hooks"] = hooks_kept
+            kept.append(e2)
+        # else: hook 이 0개가 된 엔트리 → 엔트리째 제거
     return kept, have
 
 
@@ -2576,7 +2709,10 @@ class Preflight:
             return False
         # 정확히 desired 형태(정슬래시+따옴표)만 '등록됨'으로 인정 — 구·파손(역슬래시·미따옴표)
         # 엔트리는 미등록으로 보아 _register_hook 이 교체하게 한다(멱등: 재실행 시 True).
-        desired = _cys_hook_cmd("session-start.sh")
+        try:
+            desired = _cys_hook_cmd("session-start.sh")
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("SessionStart", []):
             for h in entry.get("hooks", []):
                 if h.get("command", "") == desired:
@@ -2589,7 +2725,10 @@ class Preflight:
         안전장치는 `_settings_rmw`(G16 단일 소유자) 계약에 위임한다 — symlink 거부·파싱 실패
         거부(빈 dict 대체 금지)·최초 1회 백업·**파일별 락 + mkstemp 원자 교체**.
         """
-        cmd = _cys_hook_cmd("session-start.sh")
+        try:
+            cmd = _cys_hook_cmd("session-start.sh")
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault("SessionStart", [])
@@ -2600,6 +2739,42 @@ class Preflight:
             arr[:] = kept
 
         return _settings_rmw(settings_path, _mutate)
+
+    def c08b_hook_command_interprets(self):
+        """C08b 「훅 명령 해석 점검」(카드 4 · v0152-gate · codex 1R R-2): 등록 글자가 맞아도 셸이 그 글자를 풀 수
+        없으면 훅은 전부 죽는다(빈칸 경로 = 17개 rc 127 인데 C08 은 글자 일치로 PASS 였다).
+        약속하는 것 = 따옴표·낱말 수(스크립트 1개)·파일 존재·읽기·셸 문법(`sh -n`) · 관문 하나는 `--self-test` 로
+        실제 실행(부작용 0 실측). 약속하지 않는 것 = 실행 때 없는 명령·없는 `.` 소스·PATH 결손(나머지 훅은 상태를
+        쓰는 것이 섞여 실제 실행을 증명할 수 없다)."""
+        cid = "C08b.hook-command-interprets"
+        if os.name == "nt":
+            self.add(cid, SKIP, "Windows 훅 꼴(런처 + 큰따옴표)은 이 점검 밖")
+            return
+        scripts = ["session-start.sh", "role-bootstrap.sh"] + [sc for sc, _ in SELFCORR_HOOKS]
+        if os.path.isfile(os.path.join(pack_dir(), "hooks", CAPGATE_HOOK[0])):
+            scripts.append(CAPGATE_HOOK[0])
+        errs, n = [], 0
+        for sc in dict.fromkeys(scripts):
+            if not os.path.isfile(os.path.join(pack_dir(), "hooks", sc)):
+                continue
+            try:
+                cmd = _cys_hook_cmd(sc)
+            except HookPathRefused as e:
+                self.add(cid, FAIL, "훅 경로 거부 — %s (훅이 하나도 등록되지 않는다 = 역할 관문 없음)" % e)
+                return
+            why = _hook_cmd_interpret_error(cmd)
+            n += 1
+            if why:
+                errs.append("%s: %s" % (sc, why))
+        smoke = ""
+        if CAPGATE_HOOK[0] in scripts and not errs:
+            ok, smoke = _capgate_smoke(_cys_hook_cmd(CAPGATE_HOOK[0]))
+            if not ok:
+                errs.append("역할 관문 smoke: %s" % smoke)
+        if errs:
+            self.add(cid, FAIL, "등록 문자열을 셸이 풀지 못한다(훅이 실행되지 않음): " + "; ".join(errs))
+        else:
+            self.add(cid, PASS, "훅 명령 %d개 해석 OK(따옴표·낱말 수·파일·읽기·문법)%s" % (n, (" · " + smoke) if smoke else ""))
 
     def c08_hook_registered(self):
         cid = "C08.hook-registered"
@@ -2645,16 +2820,18 @@ class Preflight:
         except (OSError, ValueError):
             return False
         sl = data.get("statusLine")
-        if not (isinstance(sl, dict) and "cys-statusline.sh" in sl.get("command", "")):
+        if not isinstance(sl, dict):
             return False
-        # Windows 구 파손 형태(역슬래시 경로)는 미등록으로 보아 재등록(statusLine은 단일 overwrite라 중복 없음).
-        return not (os.name == "nt" and "\\" in sl.get("command", ""))
+        return _statusline_cmd_is_ours(sl.get("command", ""))
 
     def _register_statusline(self, settings_path):
         """statusLine 등록. 성공=None, 실패=사유 문자열. 기존 statusLine은 CYS_PREV_STATUSLINE로
         래핑해 체인 보존(덮어쓰기 금지) — _register_hook과 동일한 symlink 거부·파싱 거부·최초
         백업·원자적 쓰기 철학."""
-        base = _cys_hook_cmd("cys-statusline.sh")   # 정슬래시+따옴표(Windows) / sh <abs>(unix)
+        try:
+            base = _cys_hook_cmd("cys-statusline.sh")   # 정슬래시+따옴표(Windows) / sh <abs>(unix)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             # 기존 statusLine(우리 것이 아니면) → CYS_PREV_STATUSLINE로 보존 체인(사람용 줄 위임).
@@ -4706,7 +4883,10 @@ class Preflight:
             return False
         if not isinstance(data, dict):
             return False
-        desired = _cys_hook_cmd(APPBUILD_HOOK)
+        try:
+            desired = _cys_hook_cmd(APPBUILD_HOOK)
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("PreToolUse", []):
             for h in entry.get("hooks", []):
                 if h.get("command", "") == desired:
@@ -4715,7 +4895,10 @@ class Preflight:
 
     def _register_appbuild_hook(self, settings_path):
         """PreToolUse(Edit|Write|NotebookEdit)로 게이트 hook 등록. 성공=None, 실패=사유."""
-        cmd = _cys_hook_cmd(APPBUILD_HOOK)
+        try:
+            cmd = _cys_hook_cmd(APPBUILD_HOOK)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
@@ -4740,7 +4923,10 @@ class Preflight:
         data = _read_json_tolerant(settings_path)
         if not isinstance(data, dict):
             return False
-        desired = _cys_hook_cmd(script_name)
+        try:
+            desired = _cys_hook_cmd(script_name)
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
 
         for entry in data.get("hooks", {}).get(event, []):
             for h in entry.get("hooks", []):
@@ -4812,7 +4998,10 @@ class Preflight:
         아니라 그 hook 객체의 `timeout` 하나만 올린다. append 로 처리하면 같은 명령이 두 번 실려
         **매 프롬프트마다 훅이 2회 발화**한다(큐 폭주 방향). 그리고 `max(기존, 선언)` 이라
         사용자가 더 크게 잡아둔 값은 **내리지 않는다**(오살 금지 — 한 방향으로만 여는 축)."""
-        cmd = _cys_hook_cmd(script_name)
+        try:
+            cmd = _cys_hook_cmd(script_name)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault(event, [])
@@ -7694,7 +7883,7 @@ class Preflight:
         checks = [
             self.c01_pack_dir, self.c02_directives, self.c03_content_pins,
             self.c04_soul, self.c05_agents, self.c06_json_files,
-            self.c07_hook_script, self.c08_hook_registered, self.c09_round_core,
+            self.c07_hook_script, self.c08_hook_registered, self.c08b_hook_command_interprets, self.c09_round_core,
             self.c10_todo_files, self.c11_cys_binary, self.c11b_cys_dept_path,
             self.c12_daemon, self.c13_claude_md, self.c14_self,
             self.c15_report_tool, self.c16_report_schedule, self.c17_route_engine,

@@ -2372,6 +2372,15 @@ enum StripBackup<'a> {
 /// 역으로 오삭제 표면이라 전 OS 폴딩은 금지 — Windows 부서 churn 표면이 생기는 릴리스에서
 /// cfg(windows) 케이스 폴딩으로 승격한다(cys.rs acquire_settings_lock 의 감수 범위와 같은 트랙).
 pub(crate) fn command_points_into_pack_root(command: &str, pack_root: &Path) -> bool {
+    // ★카드 4(v0152-gate · codex 1R R-5): 우리 writer 가 따옴표를 붙인 꼴(`sh '/a/it'"'"'s/…'`)은 글자 그대로는
+    //   팩 루트가 안 보인다 → 그 낱말을 풀어 **후보를 더한다**(기존 일치는 그대로 · 찾는 범위만 넓어짐).
+    if let Some(word) = command.strip_prefix("sh ") {
+        if let Some(path) = crate::pack::posix_unquote_ours(word) {
+            if path != word && command_points_into_pack_root(&path, pack_root) {
+                return true;
+            }
+        }
+    }
     let cmd = command.replace('\\', "/");
     let raw = pack_root.to_string_lossy().replace('\\', "/");
     let resolved = crate::pack::resolve_for_compare(pack_root)

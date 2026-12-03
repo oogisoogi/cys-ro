@@ -360,7 +360,7 @@ SAFETY_CLAUSES = {
         ("사이클 경계 조건", "**전부** 충족되면 master 가 ack 를 보내지 못해도 §2 대로 집행한다 — ①데몬이 발화한\n"
                       "  `context.threshold`(60%) 수신 ②안전지점 확인(master 가 게이트·커밋 중간이 아님 · 오너 실시간 입력\n"
                       "  중 아님 · AUTOPILOT_PAUSED 아님) ③저장 상태의 **독립 검증**(checksum 대조·최신 mtime — master 의\n"
-                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach` **1콜**\n"
+                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"` **1콜**\n"
                       "  ★검증자에 ★너 자신(cso)을 지정하지 마라 — 두 가지 이유로 구조적으로 불가능하다. ①호출자==검증자는 동기 호출 중\n"
                       "  블록돼 자기 inbox 의 handshake 에 응답할 시점이 없다(2026-09-17 1회차 교착). 도구가 exit 82\n"
                       "  verifier-collision 으로 거부한다. ②CSO 는 role-capability-gate 의 feed 허용 동사에 reply 가 없어 판정을 낼\n"
@@ -2462,7 +2462,9 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (+1,185 B 씩 = 「★ 대화 화면 표식」 절 안 표식 꼴 1줄(⟪부서 제안⟫·⟪부서로 올리는 중⟫ — 화면 judge/rail.ts 와 글자 그대로) + 팀 만들기·D7 먼저 제안·promote-check·닫은 뒤 1회 질문 1문단
         #     · P2-DESIGN §5-4·§16-3·§16-4 가 「지침 문장」으로 정한 것 · 새 절 0 · 옛 조항을 줄여 맞추는 것은 이 티켓 밖).
         size = lambda name: os.path.getsize(os.path.join(REAL_DIRECTIVES_DIR, name))   # 실제 파일(전체 검체 재실행이 DIRECTIVES_DIR 을 임시 사본으로 바꿔도 영향 없다)
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57687, "CSO_DIRECTIVE.md 바이트 예산(57,687) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        #   ⑩′ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#54fd45a2 승인 +75 B 안): CSO 57,687 → 57,757(+70 B =
+        #     원작자 0.15.2 카드 8 — CSO 5줄(111·127·258·299·316) 명령 끝 `; echo "rc=$?"` · 짝 = 관문 print_rc_core(f484b05ea) 뒤에만).
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57757, "CSO_DIRECTIVE.md 바이트 예산(57,757) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         #   ⑥ 2026-11-20 상향(1.1.16 · TICKET=cysr-1116-borrow23-1119 · 차용 ③ 가벼운 시작 손잡이 1줄): ④ 문단을 433 → 501 B 로 줄여 쓴 뒤 남는 +68 B — MASTER 86,625 → 86,693 · CEO 102,111 → 102,179
         #   ⑥ 2026-11-20 상향(같은 티켓 · 독립 검증 V-3 · master#afc55645): light 일 때 빠지는 것 4가지 + CSO 여는 명령 + 진실원 = 데몬 — ④ 줄 수 유지(§2 줄 번호 핀) · MASTER 86,949 · CEO 102,435
         #   ⑧ 2026-11-20 통합(TICKET=cysr-1116-integ-1120): b23 ⑥(86,949 / 102,435) + s6 「★ 대화 화면 표식」 +1,185 B(s6 갈래 86,625 → 87,810 · 103,296) —
@@ -3318,8 +3320,8 @@ class ClearGuardFireWiring(unittest.TestCase):
     def test_negative_control_catches_a_dropped_fire(self):
         """음성 대조 — 호출 예 하나에서 --fire 를 지우면 위 검사가 잡는다(검사기가 공허하지 않다)."""
         mutated = self.raw["CSO_DIRECTIVE.md"].replace(
-            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`로 주인",
-            "`cys cycle-agent --role master --verifier worker --detach`로 주인", 1)
+            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"`로 주인",
+            "`cys cycle-agent --role master --verifier worker --detach; echo \"rc=$?\"`로 주인", 1)
         self.assertNotEqual(mutated, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         calls = [c for c in self.CALL_RE.findall(mutated) if "--role" in c or "--verifier" in c]
         self.assertTrue(any("--fire" not in c for c in calls))

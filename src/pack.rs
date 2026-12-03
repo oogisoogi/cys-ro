@@ -610,15 +610,119 @@ pub fn declared_timeout_for(h: &DesiredHook) -> Option<u64> {
 /// hook 등록 명령 문자열(단일 OS 규약) — `session_start_hook_command`·
 /// `role_bootstrap_hook_command`의 일반화. `javis_preflight._cys_hook_cmd(script)`와
 /// **byte-identical**이어야 한다(두 writer가 같은 문자열을 내야 중복 append 0·matcher 일치).
-pub fn hook_command_for(pack_dir: &Path, script: &str) -> String {
+pub fn hook_command_for(pack_dir: &Path, script: &str) -> Result<String, HookPathRefused> {
     let path = pack_dir.join("hooks").join(script);
     if cfg!(windows) {
         // 런처가 없으면 종전 문자열 — **등록 여부는 [`shell_hooks_supported`] 가 가른다**.
         let launcher = windows_hook_launcher().unwrap_or_else(|| "bash".to_string());
-        windows_hook_command(&launcher, &path)
+        Ok(windows_hook_command(&launcher, &path))
     } else {
-        format!("sh {}", path.display())
+        Ok(format!("sh {}", hook_path_word(&path)?))
     }
+}
+
+/// 팩 경로를 훅 명령으로 만들 수 없다(제어 글자 · 비UTF-8) — 반환형으로 내서 호출부가 건너뛸 수 없게 한다
+/// (카드 4 · v0152-gate · codex 2R-4). 파이썬 `javis_preflight.HookPathRefused` 와 짝.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookPathRefused(pub String);
+
+impl std::fmt::Display for HookPathRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// 옛 미따옴표 꼴 `sh <경로>` 가 sh·bash·zsh·dash 모두에서 **늘 깨지는** ASCII 글자(실측 · DESIGN r3 §7-5).
+/// 파이썬 `HOOK_PATH_ALWAYS_BROKEN` 과 같은 집합 — golden vector 파일이 둘 다를 고정한다.
+pub const HOOK_PATH_ALWAYS_BROKEN: &str = " \t'\"$`;&|()<>\\";
+/// 셸마다 갈리는 글자 — 쓰는 순간 `/bin/sh`(Claude Code 훅 실행 셸 = `sh -c`)로 옛 꼴이 사는지 시험해 고른다.
+pub const HOOK_PATH_SHELL_VARIES: &str = "*?[]{}";
+
+/// 옛 꼴 생존 시험의 셸 글 꼬리·제한 시간 — 파이썬 `LEGACY_PROBE_TAIL`·`LEGACY_PROBE_TIMEOUT_SECS` 와 같은 값
+/// (검증 r1 고침 · codex 코드 1R 6 · 파이썬 시험 `test_probe_constants_shared_with_rust` 가 두 줄을 글자로 대조).
+pub const LEGACY_PROBE_TAIL: &str = r#"; [ "$1" = "$P" ]"#;
+pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// 옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
+/// 펼침은 글롭·중괄호뿐). ★검증 r1 고침(codex 코드 1R 3): `$#==1` 이 아니라 첫 낱말 — `sh 첫 나머지…` 는 첫 낱말을 실행한다.
+/// ★(codex 6) 파이썬과 같은 셸 글·env(P·PATH 뿐)·표준 입력 없음·제한 시간(넘으면 죽이고 「죽음」 = 따옴표).
+fn legacy_hook_path_alive(path: &str) -> bool {
+    let child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("set -- {path}{LEGACY_PROBE_TAIL}"))
+        .env_clear()
+        .env("P", path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(LEGACY_PROBE_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// 훅 명령에 넣을 경로 낱말 — 파이썬 `javis_preflight.hook_path_word` 와 **바이트 동일**(golden vector 공유).
+/// ① C0 제어 글자·DEL·비UTF-8 = 거부 ② 늘 깨지는 글자 → `'…'`(안의 `'` = `'"'"'`) ③ 셸마다 갈리는 글자 →
+/// `/bin/sh` 시험(옛 꼴이 살면 그대로) ④ 그 밖(비ASCII 포함) 그대로 — 지금 도는 설치의 글자는 바뀌지 않는다.
+pub fn hook_path_word(path: &Path) -> Result<String, HookPathRefused> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| HookPathRefused("팩 경로가 UTF-8 이 아니다 — 훅을 등록하지 않는다".to_string()))?;
+    if let Some(c) = s.chars().find(|c| (*c as u32) < 0x20 || *c as u32 == 0x7F) {
+        return Err(HookPathRefused(format!(
+            "팩 경로에 제어 글자(U+{:04X})가 있다 — 훅을 등록하지 않는다",
+            c as u32
+        )));
+    }
+    let mut quote = s.chars().any(|c| HOOK_PATH_ALWAYS_BROKEN.contains(c));
+    if !quote && s.chars().any(|c| HOOK_PATH_SHELL_VARIES.contains(c)) {
+        quote = !legacy_hook_path_alive(s);
+    }
+    if !quote {
+        return Ok(s.to_string());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\"'\"'")))
+}
+
+/// 우리가 만든 한 셸 낱말을 푼다(글자 그대로 조각 · `'…'` · `"'"` 의 이어붙임만) — 읽는 쪽(세션시작 훅 인정 ·
+/// hooks-prune 소유 판정)이 작은따옴표 경로를 알아보게(codex 1R R-5). 그 밖 꼴 = None.
+pub fn posix_unquote_ours(word: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut it = word.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' => loop {
+                match it.next()? {
+                    '\'' => break,
+                    x => out.push(x),
+                }
+            },
+            '"' => {
+                if it.next()? != '\'' || it.next()? != '"' {
+                    return None;
+                }
+                out.push('\'');
+            }
+            '\\' | '$' | '`' => return None,
+            x => out.push(x),
+        }
+    }
+    Some(out)
 }
 
 /// Windows 훅 명령 꼴 한 곳(`hook_command_for` 와 doctor 런처 변형 판정이 같은 글자를 내게).
@@ -1037,7 +1141,7 @@ pub fn doctor_hook_registered_in(
     pack_dir: &Path,
     script: &str,
 ) -> bool {
-    hook_registered_in(root, event, &hook_command_for(pack_dir, script))
+    hook_command_for(pack_dir, script).map(|c| hook_registered_in(root, event, &c)).unwrap_or(false)
         || !windows_launcher_variant_env(root, event, pack_dir, script).is_empty()
 }
 
@@ -1074,12 +1178,12 @@ pub fn awakening_hooks_missing_with_in(
     AWAKENING_HOOKS
         .iter()
         .filter(|h| {
-            !hook_registered_normalized_in(
-                root,
-                h.event,
-                &hook_command_for(lane_pack, h.script),
-                windows_rules,
-            ) && !(windows_rules
+            // r6 · ②(master#7c13ef70 · codex 5R 3): 경로 거부 = 곧바로 누락 — 빈 글자를 정규화 비교에 넘기면 `"command": ""` 하나로
+            //   경고가 숨는다(이번 가지가 hook_command_for 를 Result 로 바꾸며 생긴 입구 · 기준판엔 없었음).
+            let Ok(want) = hook_command_for(lane_pack, h.script) else {
+                return true;
+            };
+            !hook_registered_normalized_in(root, h.event, &want, windows_rules) && !(windows_rules
                 && hook_registered_any_windows_launcher_in(
                     root,
                     h.event,
@@ -1208,12 +1312,124 @@ pub fn merge_desired_hooks(
         eprintln!("[pack] {}", shell_hooks_degraded_note(hooks.len()));
         return Ok(vec![]);
     }
-    merge_desired_hooks_core(
+    // ★카드 4: 경로 거부는 병합 전에 사유로 돌려준다(건너뛸 수 없다) · 그 뒤엔 소망 글자가 확정이다.
+    let mut desired = std::collections::BTreeMap::new();
+    for h in hooks {
+        desired.insert(h.script, hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?);
+    }
+    // ★검증 r1 고침(codex 코드 1R 7): 옛 줄 정리와 등록을 **한 락·한 JSON·한 원자 쓰기**로 — 종전엔 정리가 따로
+    //   락/쓰기 후 병합기가 다시 읽어, 그 사이 옛 writer 가 줄을 되붙일 수 있었고 병합의 백업이 정리 직후 상태로
+    //   원본 백업을 덮었다. 이제 쓰기는 호출당 한 번 → `.bak-cys` = 이 호출 직전 원본.
+    let stale = dead_legacy_hook_commands(pack_dir, hooks, &desired);
+    merge_desired_hooks_core_with(
         settings_path,
         hooks,
-        &|script| hook_command_for(pack_dir, script),
+        &|script| desired.get(script).cloned().unwrap_or_default(),
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
+        &stale,
     )
+}
+
+/// 지금 팩 훅 폴더의 script 를 우리 writer(지금·옛)가 **실제로 내는 글자** 전부 — 「우리 줄」 = 이것과 `==` 인 줄뿐
+/// (검증 r4 · master#a6bc01d9 B · 파이썬 `_hook_our_candidates` 와 짝 · golden 표 `hook-ours-vectors.json`).
+fn hook_our_candidates(pack_dir: &Path, script: &str) -> Vec<String> {
+    let path = pack_dir.join("hooks").join(script).display().to_string();
+    let mut out = vec![
+        format!("sh {path}"),
+        format!("sh '{}'", path.replace('\'', "'\"'\"'")),
+        old_win_bs_hook_command(pack_dir, script),
+    ];
+    if let Ok(d) = hook_command_for(pack_dir, script) {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// r5 · H-SEED-5(master#9a70e052): 정슬래시로 고치기 전 Windows writer 의 정확 글자 `bash "<지금 팩 훅 경로 역슬래시판>"` —
+/// 기준판 파이썬 G10 정규화가 존재 여부와 무관하게 바꿔 끼우던 줄(파이썬 `_hook_old_win_bs_cmd` 와 같은 글자).
+fn old_win_bs_hook_command(pack_dir: &Path, script: &str) -> String {
+    format!("bash \"{}\"", pack_dir.join("hooks").join(script).display().to_string().replace('/', "\\"))
+}
+
+#[cfg(test)]
+fn hook_cmd_is_ours(cmd: &str, pack_dir: &Path, script: &str) -> bool {
+    hook_our_candidates(pack_dir, script).iter().any(|c| c == cmd)
+}
+
+/// ★카드 4(v0152-gate · codex 1R B-3·R-7 · 2R-5): 옛 writer 가 낸 **정확한 글자** `sh <원경로>`(따옴표 없음)가
+/// 새 소망과 다르면 — 즉 그 경로의 옛 꼴이 죽어 있으면(따옴표가 필요한 경로) — 지울 (이벤트, 글자) 목록.
+/// 지우기 자체는 [`prune_legacy_hook_objects_in`] 이 병합과 같은 읽고-쓰기 안에서 한다(검증 r1 고침 · codex 코드 1R 7).
+fn dead_legacy_hook_commands<'a>(
+    pack_dir: &Path,
+    hooks: &'a [DesiredHook],
+    desired: &std::collections::BTreeMap<&str, String>,
+) -> Vec<(&'a str, String)> {
+    // r5 · H-SEED-5: 옛 Windows writer 정확 꼴 = 존재 무관 바꿔 끼움(기준판 G10 과 같은 결과 · Windows 에선 역슬래시 경로도
+    //   같은 파일로 열려 「없음」 증명이 안 되므로 증명 조건을 걸지 않는다 · 모든 플랫폼).
+    let mut out = Vec::new();
+    for h in hooks {
+        let Some(d) = desired.get(h.script) else { continue };
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
+        if bs != *d {
+            out.push((h.event, bs));
+        }
+    }
+    if cfg!(windows) {
+        return out;
+    }
+    // ★검증 r4(master#a6bc01d9 C · 파이썬 `_hook_ours_is_dead` 와 같은 결론): 지움 = 우리 정확 꼴 중 소망과 다르고 ① 경로가
+    //   어휘 정규형(절대 · `.`·`..`·빈 구성요소·끝 `/` 없음) ② 훅 폴더 실재 · 실경로 = 지금 팩 훅 폴더 ③ 파일 없음 ∨ 옛 미따옴표
+    //   꼴인데 소망이 따옴표를 골랐다(그 글자는 셸에서 깨진다 · 카드 4 선택 근거).
+    let hooks_dir = pack_dir.join("hooks");
+    for h in hooks {
+        let path = hooks_dir.join(h.script);
+        let ps = path.display().to_string();
+        let normal = path.is_absolute()
+            && !ps.contains("//")
+            && !ps.ends_with('/')
+            && path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+        // 실경로가 그 팩 훅 폴더 안: 훅 폴더가 심링크로 팩 밖 · 스크립트가 심링크(폴더 밖으로 나갈 수 있음)면 지우지 않는다
+        let real_ok = hooks_dir.is_dir()
+            && std::fs::canonicalize(&hooks_dir).ok() == std::fs::canonicalize(pack_dir).ok().map(|p| p.join("hooks"))
+            && !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let Some(d) = desired.get(h.script) else { continue };
+        if !normal || !real_ok {
+            continue;
+        }
+        let legacy = format!("sh {ps}");
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
+        for c in hook_our_candidates(pack_dir, h.script) {
+            if c == *d || c == bs {
+                continue;
+            }
+            if !path.exists() || c == legacy {
+                out.push((h.event, c));
+            }
+        }
+    }
+    out
+}
+
+/// `root` 안에서 (이벤트, 정확한 옛 글자) hook **객체만** 지운다 — 형제 hook · matcher · 모르는 필드는 보존 ·
+/// hook 이 0개가 된 엔트리만 엔트리째 뺀다. 반환 = 바뀌었나.
+fn prune_legacy_hook_objects_in(root: &mut serde_json::Value, stale: &[(&str, String)]) -> bool {
+    let mut changed = false;
+    for (event, legacy) in stale {
+        let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut(*event)).and_then(|a| a.as_array_mut()) else {
+            continue;
+        };
+        for entry in arr.iter_mut() {
+            if let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                let before = hs.len();
+                hs.retain(|h| h.get("command").and_then(|c| c.as_str()) != Some(legacy.as_str()));
+                changed |= hs.len() != before;
+            }
+        }
+        arr.retain(|e| e.get("hooks").and_then(|h| h.as_array()).map(|a| !a.is_empty()).unwrap_or(true));
+    }
+    changed
 }
 
 /// 소망 훅 command 를 내는 함수(`script` → command).
@@ -1227,6 +1443,17 @@ fn merge_desired_hooks_core(
     hooks: &[DesiredHook],
     desired_for: DesiredCommandFn<'_>,
     variant: LauncherVariantFn<'_>,
+) -> Result<Vec<String>, String> {
+    merge_desired_hooks_core_with(settings_path, hooks, desired_for, variant, &[])
+}
+
+/// [`merge_desired_hooks_core`] + 같은 읽고-쓰기 안의 옛 줄 정리(`stale` · 검증 r1 고침 · codex 코드 1R 7).
+fn merge_desired_hooks_core_with(
+    settings_path: &Path,
+    hooks: &[DesiredHook],
+    desired_for: DesiredCommandFn<'_>,
+    variant: LauncherVariantFn<'_>,
+    stale: &[(&str, String)],
 ) -> Result<Vec<String>, String> {
     if std::fs::symlink_metadata(settings_path)
         .map(|m| m.file_type().is_symlink())
@@ -1254,6 +1481,7 @@ fn merge_desired_hooks_core(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
+    let pruned = prune_legacy_hook_objects_in(&mut root, stale);
     let mut added: Vec<String> = Vec::new();
     for h in hooks {
         let desired = desired_for(h.script);
@@ -1314,10 +1542,10 @@ fn merge_desired_hooks_core(
         arr.push(entry);
         added.push(format!("{}←{}", h.event, h.script));
     }
-    if added.is_empty() {
+    if added.is_empty() && !pruned {
         return Ok(added);
     }
-    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게).
+    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게). 호출당 쓰기 한 번 = 이 호출 직전 원본.
     if existed {
         let backup = format!("{}.bak-cys", settings_path.display());
         std::fs::copy(settings_path, &backup).map_err(|e| e.to_string())?;
@@ -1406,7 +1634,7 @@ pub fn retune_registered_hook_timeouts(
         let Some(want) = declared_timeout_for(h) else {
             continue;
         };
-        let desired = hook_command_for(pack_dir, h.script);
+        let desired = hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?;
         if raise_hook_timeout_in(&mut root, h.event, &desired, want) {
             raised.push(format!("{}←{} (timeout={want}s 재조정)", h.event, h.script));
         }
@@ -1438,7 +1666,7 @@ pub fn verify_desired_hooks_registered(
     verify_desired_hooks_registered_core(
         settings_path,
         hooks,
-        &|script| hook_command_for(pack_dir, script),
+        &|script| hook_command_for(pack_dir, script).unwrap_or_default(),   // 거부 = 빈 글자 = 결손으로 보고
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
     )
 }
@@ -1462,7 +1690,13 @@ fn verify_desired_hooks_registered_core(
             // ★U-21: ⊇ 게이트는 **집행 축과 같은 판정**을 써야 한다. 병합기가 timeout 을 보고
             //   ⊇ 검증이 안 보면, timeout 스큐가 남은 디스크를 "충족"으로 보고하게 된다.
             let declared = declared_timeout_for(h);
-            let exact = hook_registered_with_timeout_in(&root, h.event, &desired_for(h.script), declared);
+            // r5 · H-SEED-U21: 소망 글자가 비면(경로 거부 = `hook_command_for` 실패) **결손**이다 — 빈 글자를 비교에 넣으면
+            //   `"command": ""` 인 남의 hook 객체 하나로 「등록됨」 거짓 초록이 난다(인정 변형도 보지 않는다 · 병합기도 이 경로를 거부).
+            let desired = desired_for(h.script);
+            if desired.is_empty() {
+                return true;
+            }
+            let exact = hook_registered_with_timeout_in(&root, h.event, &desired, declared);
             !(exact
                 || variant(&root, h.event, h.script)
                     .iter()
@@ -1676,7 +1910,7 @@ fn reconcile_agy_statusline_now() {
 /// 이 함수를 써서 두 경로의 인터프리터가 일치한다(구: 격리 경로만 `sh` 하드코딩 → Windows 불일치).
 /// ★W3(A9): 구현은 `hook_command_for` 단일 규약에 위임한다 — 종전엔 이 함수와
 /// `role_bootstrap_hook_command` 가 같은 OS 분기를 **두 벌** 갖고 있었다(RC1 사본).
-pub fn session_start_hook_command(pack_dir: &Path) -> String {
+pub fn session_start_hook_command(pack_dir: &Path) -> Result<String, HookPathRefused> {
     // RC-2 잔여(T2.1·codex CONFIRMED): 공백 포함 경로(C:\Users\x y\.cys\pack\...) 대응 — Windows만
     // quote로 감싼다. unix는 **무변경**(기존 install에 등록된 미quote 문자열과 already-매칭 유지 —
     // quote 추가 시 불일치→매 기동 중복 append 회귀). 역슬래시→정슬래시 정규화(RC-3)도 그 함수 소관.
@@ -1687,7 +1921,7 @@ pub fn session_start_hook_command(pack_dir: &Path) -> String {
 /// (unix `sh <abs>` / win `bash "<정슬래시>"`). ★javis_preflight._cys_hook_cmd("role-bootstrap.sh")
 /// 와 **byte-identical** 이어야 한다 — 격리 config 초기 시드(이 함수)와 preflight C28 재등록이 같은
 /// 문자열을 방출해야 중복 append 0(_prune_stale_hook_entries·_event_hook_registered matcher 일치·RC1).
-pub fn role_bootstrap_hook_command(pack_dir: &Path) -> String {
+pub fn role_bootstrap_hook_command(pack_dir: &Path) -> Result<String, HookPathRefused> {
     hook_command_for(pack_dir, "role-bootstrap.sh")
 }
 
@@ -7484,8 +7718,8 @@ mod tests {
     fn u10_awakening_missing_dept_lane_registered_is_clean() {
         let dept = Path::new("/h/.cys/pack-dept-a");
         let s = u10_settings(&[
-            ("SessionStart", &hook_command_for(dept, "session-start.sh")),
-            ("UserPromptSubmit", &hook_command_for(dept, "role-bootstrap.sh")),
+            ("SessionStart", &hook_command_for(dept, "session-start.sh").unwrap()),
+            ("UserPromptSubmit", &hook_command_for(dept, "role-bootstrap.sh").unwrap()),
         ]);
         assert!(awakening_hooks_missing_in(&s, dept, cfg!(windows)).is_empty());
     }
@@ -7496,8 +7730,8 @@ mod tests {
         let hq = Path::new("/h/.cys/pack");
         let dept = Path::new("/h/.cys/pack-dept-a");
         let s = u10_settings(&[
-            ("SessionStart", &hook_command_for(hq, "session-start.sh")),
-            ("UserPromptSubmit", &hook_command_for(hq, "role-bootstrap.sh")),
+            ("SessionStart", &hook_command_for(hq, "session-start.sh").unwrap()),
+            ("UserPromptSubmit", &hook_command_for(hq, "role-bootstrap.sh").unwrap()),
         ]);
         assert_eq!(
             awakening_hooks_missing_in(&s, dept, cfg!(windows)),
@@ -7865,7 +8099,7 @@ mod tests {
         let after2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         for h in AWAKENING_HOOKS.iter() {
-            let want = hook_command_for(&pack, h.script);
+            let want = hook_command_for(&pack, h.script).unwrap();
             let n = after2["hooks"][h.event]
                 .as_array()
                 .map(|a| {
@@ -7961,7 +8195,7 @@ mod tests {
             .iter()
             .find(|h| h.event == "UserPromptSubmit")
             .unwrap();
-        let ours = hook_command_for(&pack, ups.script);
+        let ours = hook_command_for(&pack, ups.script).unwrap();
 
         // 기존 디스크 상태 = 우리 훅이 **timeout 없이** 실려 있고, 옆에 사용자 훅이 있다.
         std::fs::write(
@@ -8059,7 +8293,7 @@ mod tests {
             .iter()
             .find(|h| h.event == "UserPromptSubmit")
             .unwrap();
-        let ours = hook_command_for(&pack, ups.script);
+        let ours = hook_command_for(&pack, ups.script).unwrap();
         let want = ups.timeout.unwrap();
 
         // ① 파일 부재 = 무동작·무생성.
@@ -8252,7 +8486,7 @@ mod tests {
     #[test]
     fn session_start_hook_command_is_os_aware_shared() {
         // RC-2 회귀 핀: 격리 config dir·init-pack 두 경로가 공유하는 공용 함수.
-        let cmd = session_start_hook_command(Path::new("/pack"));
+        let cmd = session_start_hook_command(Path::new("/pack")).unwrap();
         assert!(
             cmd.contains("hooks/session-start.sh") || cmd.contains("hooks\\session-start.sh"),
             "must target bundled hook: {cmd:?}"
@@ -8270,12 +8504,14 @@ mod tests {
 
     #[test]
     fn session_start_hook_command_quotes_windows_space_path() {
-        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지), unix는 무변경
-        // (기존 등록 문자열과 already 매칭 유지 → 중복 등록 방지).
-        let cmd = session_start_hook_command(Path::new("/pack dir/x"));
+        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지).
+        // ★카드 4(v0152-gate): unix 도 이제 따옴표 — 종전 「unix 무변경(quote 없음)」은 빈칸 경로의 훅 17개가 전부
+        //   rc 127 로 죽는 꼴을 고정하고 있었다(격리 재현). 빈칸 경로의 옛 줄은 이미 죽어 있어 따옴표로 바꿔도 살아
+        //   있는 중복이 생기지 않는다(DESIGN r3 §7-5).
+        let cmd = session_start_hook_command(Path::new("/pack dir/x")).unwrap();
         assert!(cmd.contains("session-start.sh"), "hook 스크립트 대상: {cmd:?}");
         #[cfg(not(windows))]
-        assert_eq!(cmd, "sh /pack dir/x/hooks/session-start.sh", "unix 무변경(quote 없음)");
+        assert_eq!(cmd, "sh '/pack dir/x/hooks/session-start.sh'", "unix 빈칸 경로 = 작은따옴표");
         #[cfg(windows)]
         {
             assert!(cmd.starts_with("bash \""), "windows 공백경로 quote 시작: {cmd:?}");
@@ -8549,7 +8785,7 @@ mod tests {
     #[test]
     fn win_doctor_hook_unix_stays_byte_equal() {
         let pack = Path::new("/Users/user/.cys/pack");
-        let mac = hook_command_for(pack, "session-start.sh");
+        let mac = hook_command_for(pack, "session-start.sh").unwrap();
         assert_eq!(mac, "sh /Users/user/.cys/pack/hooks/session-start.sh");
         let reg = |c: &str| {
             doctor_hook_registered_in(&win_doctor_root("SessionStart", &[c]), "SessionStart", pack, "session-start.sh")
@@ -8693,7 +8929,7 @@ mod tests {
     fn role_bootstrap_hook_command_is_os_aware_shared() {
         // R2-LOW-B 회귀 핀(session_start 동형): 격리 config 시드와 preflight C28(_cys_hook_cmd)이
         // 공유하는 문자열 — byte-identical이 깨지면 매 기동 중복 append(RC1 matcher 불일치)가 재발한다.
-        let cmd = role_bootstrap_hook_command(Path::new("/pack"));
+        let cmd = role_bootstrap_hook_command(Path::new("/pack")).unwrap();
         assert!(
             cmd.contains("hooks/role-bootstrap.sh") || cmd.contains("hooks\\role-bootstrap.sh"),
             "must target bundled hook: {cmd:?}"
@@ -16146,4 +16382,427 @@ mod tests {
         let _ = std::fs::remove_dir_all(outside);
     }
 
+}
+
+/// 카드 4(v0152-gate · TICKET=cysr-1122-v0152-gate-1203 · DESIGN r3 §3·§7-4·§7-5) — 훅 명령 따옴표 · 바이트 동일 ·
+/// 옛 죽은 줄 정리. 파이썬 `test_hook_cmd_quote.py` 와 같은 golden vector 를 읽는다.
+#[cfg(all(test, unix))]
+mod hook_quote_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    const VECTORS: &str = include_str!("../cysjavis-pack/bin/tests/fixtures/hook-command-quote-vectors.json");
+
+    fn doc() -> serde_json::Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cys-hookq-{tag}-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn constants_match_vector_file() {
+        let d = doc();
+        let mut a: Vec<char> = d["always_broken"].as_str().unwrap().chars().collect();
+        let mut b: Vec<char> = HOOK_PATH_ALWAYS_BROKEN.chars().collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(d["shell_varies"].as_str().unwrap(), HOOK_PATH_SHELL_VARIES);
+    }
+
+    #[test]
+    fn golden_vectors() {
+        for v in doc()["vectors"].as_array().unwrap() {
+            let path: PathBuf = if let Some(hex) = v.get("path_bytes_hex").and_then(|h| h.as_str()) {
+                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+            } else {
+                PathBuf::from(v["path"].as_str().unwrap())
+            };
+            let got = hook_path_word(&path);
+            if v.get("refuse").is_some() {
+                assert!(got.is_err(), "거부 안 됨: {path:?} → {got:?}");
+                continue;
+            }
+            let got = got.unwrap();
+            if v.get("probe").and_then(|p| p.as_bool()).unwrap_or(false) {
+                let p = path.to_str().unwrap();
+                assert!(got == p || posix_unquote_ours(&got).as_deref() == Some(p), "{p:?} → {got:?}");
+                continue;
+            }
+            assert_eq!(got, v["word"].as_str().unwrap(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn python_and_rust_emit_identical_bytes() {
+        let pf = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_preflight.py");
+        let root = tmp("xlang");
+        let mut ran = 0;
+        for name in ["plain", "h ome", "홈한글", "it's", "a#b", "a{b,c}", "a{b}", "nomatch[b]", "a$b"] {
+            let pack = root.join(name).join(".cys/pack");
+            let prog = "import importlib.util,sys\nspec=importlib.util.spec_from_file_location('pf',sys.argv[1])\n\
+                        m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\nsys.stdout.write(m._cys_hook_cmd('x.sh'))";
+            let out = std::process::Command::new("python3")
+                .args(["-c", prog])
+                .arg(&pf)
+                .env("CYS_PACK_DIR", &pack)
+                .output();
+            let Ok(out) = out else {
+                eprintln!("python3 없음 — 직접 비교 생략(명시)");
+                return;
+            };
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            let py = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(py, hook_command_for(&pack, "x.sh").unwrap(), "파이썬·Rust 바이트 불일치: {name}");
+            ran += 1;
+        }
+        assert_eq!(ran, 9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quoted_command_really_runs_under_sh() {
+        let root = tmp("run");
+        for name in ["h ome", "홈한글", "it's", "plain"] {
+            let hooks = root.join(name).join(".cys/pack/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("x.sh"), "echo HOOK_RAN\n").unwrap();
+            let cmd = hook_command_for(&root.join(name).join(".cys/pack"), "x.sh").unwrap();
+            let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "HOOK_RAN", "{name}: {cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unquote_roundtrip() {
+        for p in ["/a/b", "/a b/c", "/a/it's/c", "/'/'"] {
+            let w = hook_path_word(Path::new(p)).unwrap();
+            assert_eq!(posix_unquote_ours(&w).as_deref(), Some(p), "{w}");
+        }
+        assert_eq!(posix_unquote_ours("/a/$x"), None);
+    }
+
+    #[test]
+    fn merge_removes_only_dead_legacy_hook_object() {
+        let root = tmp("merge");
+        let pack = root.join("My Disk/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let settings = root.join("settings.json");
+        let h = &AWAKENING_HOOKS[0];
+        let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
+        let user = serde_json::json!({"type": "command", "command": "sh /home/me/my-hook.sh"});
+        let body = serde_json::json!({"hooks": {h.event: [
+            {"matcher": "x", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user.clone()]}
+        ]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let arr = after["hooks"][h.event].as_array().unwrap();
+        let cmds: Vec<&str> = arr
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+            .filter_map(|x| x["command"].as_str())
+            .collect();
+        assert!(!cmds.contains(&legacy.as_str()), "죽은 옛 줄이 남았다: {cmds:?}");
+        assert!(cmds.contains(&"sh /home/me/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
+        assert_eq!(arr[0]["matcher"], "x");
+        assert_eq!(arr[0]["extra"], 1);
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert_eq!(cmds.iter().filter(|c| **c == want).count(), 1, "새 줄은 정확히 1개: {cmds:?}");
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let again = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(again.matches(want.as_str()).count(), 1, "두 번째 병합에서 중복");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 · 1(파이썬 `test_dead_proof_needs_normal_path_and_real_dir` 와 같은 꼴): 죽은 줄 지움 = 정규형 경로 ∧ 실경로가 그 팩
+    /// 훅 폴더 안일 때만 — `..` 든 팩 경로 · 팩 밖으로 나간 훅 폴더 심링크면 보존(뮤턴트 = 정규형 끔 · 실경로 끔 이 여기서 붉다).
+    #[test]
+    fn dead_proof_needs_normal_path_and_real_dir() {
+        let root = tmp("deadproof");
+        let h = &AWAKENING_HOOKS[0];
+        let run = |pack: &Path, legacy: &str| -> Vec<String> {
+            let settings = root.join("settings.json");
+            let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": legacy}]}]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+            merge_desired_hooks(&settings, pack, std::slice::from_ref(h)).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            after["hooks"][h.event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+                .filter_map(|x| x["command"].as_str().map(str::to_string))
+                .collect()
+        };
+        // 대조군: 정규형 · 실경로 = 팩 훅 폴더 · 빈칸(옛 미따옴표 꼴 = 죽음) → 지움
+        let real = root.join("My Disk/.cys/pack");
+        std::fs::create_dir_all(real.join("hooks")).unwrap();
+        let legacy = format!("sh {}", real.join("hooks").join(h.script).display());
+        let got = run(&real, &legacy);
+        assert!(!got.contains(&legacy), "정상 경로의 죽은 옛 줄은 지워져야 한다: {got:?}");
+        // `..` 든 팩 경로(실제로 풀리게 x 폴더를 만든다 = 정규형 검사만이 막는다) → 보존
+        std::fs::create_dir_all(root.join("My Disk/.cys/x")).unwrap();
+        let dotted = root.join("My Disk/.cys/x/../pack");
+        let legacy2 = format!("sh {}", dotted.join("hooks").join(h.script).display());
+        assert!(legacy2.contains("/../"), "시험 전제: 경로에 .. 가 남아야 한다: {legacy2}");
+        let got = run(&dotted, &legacy2);
+        assert!(got.contains(&legacy2), "`..` 든 경로의 줄을 죽었다고 지웠다: {got:?}");
+        // 훅 폴더가 팩 밖을 가리키는 심링크 → 보존
+        let out = root.join("outside/pack/realhooks");
+        std::fs::create_dir_all(&out).unwrap();
+        let pack3 = root.join("My Disk 2");
+        std::fs::create_dir_all(&pack3).unwrap();
+        std::os::unix::fs::symlink(&out, pack3.join("hooks")).unwrap();
+        let legacy3 = format!("sh {}", pack3.join("hooks").join(h.script).display());
+        let got = run(&pack3, &legacy3);
+        assert!(got.contains(&legacy3), "팩 밖으로 나간 훅 폴더 심링크의 줄을 지웠다: {got:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(존재 무관 ·
+    /// 기준판 G10 과 같은 결과) · 닮았지만 글자 다른 줄(섞인 슬래시 · 작은따옴표) = 보존 + 소망. 파이썬
+    /// `LegacyRootDeadR5.test_old_win_backslash_form_replaced_lookalikes_kept` 와 같은 꼴.
+    #[test]
+    fn old_win_backslash_form_replaced_lookalikes_kept() {
+        let root = tmp("oldwin");
+        let pack = root.join("plain/.cys/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        std::fs::write(pack.join("hooks").join(h.script), "true\n").unwrap();
+        let bs = pack.join("hooks").join(h.script).display().to_string().replace('/', "\\");
+        let old = format!("bash \"{bs}\"");
+        let tail = format!("\\{}", h.script);
+        let mixed = format!("bash \"{}/{}\"", &bs[..bs.len() - tail.len()], h.script);
+        let single = format!("bash '{bs}'");
+        assert_eq!(old, old_win_bs_hook_command(&pack, h.script));
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [
+            {"type": "command", "command": old}, {"type": "command", "command": mixed}, {"type": "command", "command": single}
+        ]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let cmds: Vec<String> = after["hooks"][h.event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+            .filter_map(|x| x["command"].as_str().map(str::to_string))
+            .collect();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert_eq!(cmds, vec![mixed, single, want], "{after}");
+        let snap = std::fs::read_to_string(&settings).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), snap, "두 번째 병합이 바꿨다(멱등 아님)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r6 · ②(master#7c13ef70 · codex 5R 3): 각성 훅 기동 경고 판정도 경로 거부 = 누락 — `"command": ""` 로 경고가 숨지 않는다.
+    #[test]
+    fn awakening_refused_pack_path_is_missing() {
+        let pack = Path::new("/bad\u{1}pack");
+        let ev: Vec<serde_json::Value> = AWAKENING_HOOKS
+            .iter()
+            .map(|h| serde_json::json!([h.event, [{"hooks": [{"type": "command", "command": "", "timeout": 100000}]}]]))
+            .collect();
+        let mut hooks = serde_json::Map::new();
+        for e in &ev {
+            hooks.insert(e[0].as_str().unwrap().to_string(), e[1].clone());
+        }
+        let root = serde_json::json!({"hooks": hooks});
+        for win in [false, true] {
+            let missing = awakening_hooks_missing_with_in(&root, pack, win, &[], |_| false);
+            let want: Vec<&str> = AWAKENING_HOOKS.iter().map(|h| h.script).collect();
+            assert_eq!(missing, want, "windows_rules={win}: 빈 글자로 각성 훅 경고가 숨었다");
+        }
+    }
+
+    /// r5 · H-SEED-U21: `hook_command_for` 가 실패하는 팩 경로(제어 글자)에서 ⊇ 게이트가 빈 소망 글자로 `"command": ""` 인
+    /// hook 객체를 「등록됨」 으로 읽으면 거짓 초록 — 결손으로 보고해야 한다(뮤턴트 = 빈 글자 거름 삭제가 여기서 붉다).
+    #[test]
+    fn verify_refused_pack_path_is_missing_not_registered() {
+        let root = tmp("verify-refused");
+        let pack = root.join("bad\u{1}pack");
+        let h = &AWAKENING_HOOKS[0];
+        assert!(hook_command_for(&pack, h.script).is_err(), "시험 전제: 제어 글자 경로는 거부돼야 한다");
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": "", "timeout": 100000}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        let missing = verify_desired_hooks_registered(&settings, &pack, std::slice::from_ref(h));
+        assert_eq!(missing, vec![format!("{}←{}", h.event, h.script)], "빈 소망 글자를 「등록됨」 으로 읽었다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r6 · ①(master#7c13ef70 · codex 5R 4): 옛 루트 죽은 줄 정리 = 파이썬만(기준판과 같은 분담) — Rust 병합기는 옛 루트(`/.aiterm/`
+    /// 등) 아래 우리 꼴 줄을 파일이 없어도 **지우지 않는다**(마운트 안 된 볼륨 · 남의 프로젝트 `.cys` 경로 보호) · 소망 줄만 더함.
+    #[test]
+    fn rust_keeps_old_root_lines() {
+        let root = tmp("oldroot-keep");
+        let pack = root.join("plain/.cys/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        let gone = format!("sh {}", root.join("old/.aiterm/pack/hooks").join(h.script).display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": gone}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(after.contains(&serde_json::to_string(&gone).unwrap()), "Rust 가 옛 루트 줄을 지웠다: {after}");
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "소망 줄이 없다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_legacy_path_bytes_unchanged() {
+        for p in ["/home/a/.cys/pack", "/home/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
+            let pack = Path::new(p);
+            assert_eq!(
+                hook_command_for(pack, "x.sh").unwrap(),
+                format!("sh {}", pack.join("hooks/x.sh").display()),
+                "옛 꼴이 사는 경로의 글자가 바뀌었다: {p}"
+            );
+        }
+    }
+
+    /// 검증 r1 고침(codex 코드 1R 3): 글롭이 여러 낱말로 펼쳐져도 **첫 낱말이 우리 경로면** 옛 줄은 산다(따옴표 줄을
+    /// 더 붙이면 같은 훅이 두 번 돈다) · 첫 낱말이 남의 경로면 죽음. 파이썬 `LegacyProbeFirstWordR1` 과 같은 꼴.
+    #[test]
+    fn legacy_probe_first_word_not_word_count() {
+        for (other, alive) in [("0a", true), ("0!", false)] {
+            let root = tmp(if alive { "glob-alive" } else { "glob-dead" });
+            for d in ["0*", other] {
+                std::fs::create_dir_all(root.join(d).join("pack/hooks")).unwrap();
+                std::fs::write(root.join(d).join("pack/hooks/x.sh"), "").unwrap();
+            }
+            let path = root.join("0*/pack/hooks/x.sh");
+            assert_eq!(legacy_hook_path_alive(path.to_str().unwrap()), alive, "other={other}");
+            let word = hook_path_word(&path).unwrap();
+            assert_eq!(word == path.to_str().unwrap(), alive, "other={other} word={word}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// 869 R-4 견본 c4a — 검증 r4(master#a6bc01d9 D) 새 계약: 손 고친 줄은 「우리 줄」 이 아니다 → 보존 + 소망 줄 1
+    /// (산 줄이면 실제 `/bin/sh -c` 로 2회 발화 = 남은 위험 · 죽은 줄도 보존 + 소망). 이름은 이력 그대로 둔다.
+    #[test]
+    fn hand_edited_live_line_not_duplicated() {
+        for (name, alive) in [("plain", true), ("My Disk", true), ("gone", false)] {
+            let root = tmp(&format!("c4a-{}", name.replace(' ', "_")));
+            let pack = root.join(name).join("pack");
+            std::fs::create_dir_all(pack.join("hooks")).unwrap();
+            let h = &AWAKENING_HOOKS[0];
+            let script = pack.join("hooks").join(h.script);
+            let mark = root.join("ran.log");
+            if alive {
+                std::fs::write(&script, format!("echo x >> '{}'\n", mark.display())).unwrap();
+            }
+            let user = format!("sh \"{}\"", script.display());
+            let settings = root.join("settings.json");
+            let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+            merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            let cmds: Vec<String> = after["hooks"][h.event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+                .filter_map(|x| x["command"].as_str().map(String::from))
+                .collect();
+            assert!(cmds.contains(&user), "{name}: 사용자 손 고침 줄이 사라졌다: {cmds:?}");
+            if alive {
+                // 검증 r4(master#a6bc01d9 D · 새 계약): 손 고친 산 줄 보존 + 소망 줄 1 = 2회 발화(869 R-4 = 남은 위험)
+                assert_eq!(cmds.len(), 2, "{name}: 손 고친 줄 보존 + 소망 줄이어야 한다: {cmds:?}");
+                for c in &cmds {
+                    let _ = std::process::Command::new("/bin/sh").arg("-c").arg(c).status();
+                }
+                let n = std::fs::read_to_string(&mark).unwrap_or_default().lines().count();
+                assert_eq!(n, 2, "{name}: 새 계약 = 2회(조용한 0회보다 나음) · 실제 {n}회");
+            } else {
+                assert_eq!(cmds.len(), 2, "{name}: 죽은 손 고침 줄 옆에 소망 줄이 없다: {cmds:?}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // 다른 팩(본부)의 같은 이름 스크립트를 가리키는 손 고침 산 줄 = 지금 팩 훅이 아니다 → 인정 안 함(소망 줄 붙음).
+        let root = tmp("c4a-other-pack");
+        let pack = root.join("dept/pack");
+        let hq = root.join("hq/pack");
+        let h = &AWAKENING_HOOKS[0];
+        for p in [&pack, &hq] {
+            std::fs::create_dir_all(p.join("hooks")).unwrap();
+            std::fs::write(p.join("hooks").join(h.script), "true\n").unwrap();
+        }
+        let user = format!("sh \"{}\"", hq.join("hooks").join(h.script).display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "다른 팩 손 고침 줄을 지금 팩 훅으로 인정했다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검증 r2 고침(codex 코드 2R 막음 2): 경로를 **언급**만 하는 줄(`cat`·`echo`·`-c` 문자열·앞 명령 뒤)은 산 훅으로 인정하지
+    /// 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다) · 실제 실행 꼴(env 접두·옵션·꼬리)은 인정. 파이썬과 같은 표.
+    #[test]
+    fn exec_target_not_mention() {
+        // 검증 r4(master#a6bc01d9 B): 파이썬과 같은 golden 표 — 「우리 줄」 = 정확 후보와 == 뿐
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-ours-vectors.json")).unwrap();
+        let vec = doc["vectors"].as_array().unwrap();
+        assert!(vec.len() >= 50);
+        for v in vec {
+            let c = v["cmd"].as_str().unwrap().replace("{P}", "/p/hooks/x.sh");
+            assert_eq!(hook_cmd_is_ours(&c, Path::new("/p"), "x.sh"), v["ours"].as_bool().unwrap(), "{}: {c}", v["name"]);
+        }
+        let root = tmp("mention");
+        let pack = root.join("plain/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        let script = pack.join("hooks").join(h.script);
+        std::fs::write(&script, "true\n").unwrap();
+        let user = format!("cat {}", script.display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "경로 언급 줄을 산 훅으로 인정했다: {after}");
+        assert!(after.contains(&serde_json::to_string(&user).unwrap()), "사용자 줄이 사라졌다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검증 r1 고침(codex 코드 1R 7): 정리 + 등록 = 호출당 쓰기 한 번 → `.bak-cys` 는 이 호출 직전 **원본**(종전엔 정리의
+    /// 첫 백업을 병합이 정리 직후 상태로 덮었다).
+    #[test]
+    fn prune_and_merge_single_write_backup_is_original() {
+        let root = tmp("single-rmw");
+        let pack = root.join("My Disk/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let settings = root.join("settings.json");
+        let h = &AWAKENING_HOOKS[0];
+        let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
+        let original = serde_json::to_string_pretty(&serde_json::json!({"hooks": {h.event: [
+            {"hooks": [{"type": "command", "command": legacy}]}
+        ]}}))
+        .unwrap();
+        std::fs::write(&settings, &original).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let backup = std::fs::read_to_string(format!("{}.bak-cys", settings.display())).unwrap();
+        assert_eq!(backup, original, "백업이 원본이 아니다(정리 직후 상태로 덮임)");
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(!after.contains(&format!("\"{}\"", legacy)), "죽은 옛 줄이 남았다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

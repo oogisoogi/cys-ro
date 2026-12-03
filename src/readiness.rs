@@ -1949,7 +1949,17 @@ fn marker_row_inside_draft(lines: &[&str], li: usize, marker: &str) -> bool {
 /// ★(0.15.2 · S1-QUEUEBLOCK item 4) **A plain rule ends the walk only at col 0.** An INDENTED rule line is a draft row, not the
 /// box border (a pasted `────` line above a pasted `  ❯` line stopped the walk here and the whole draft read EMPTY). The
 /// condition only REMOVES stops, so it can turn "composer row" into "not" and never the reverse.
+///
+/// ★1.1.22 v0152-core r2(codex 1R 항목 1): **위 경계를 못 찾으면 초안 쪽이다.** ⓐ 고른 행이 들여쓰기돼 있으면 상자 행이 아니다 —
+/// 실측한 상자 행은 전부 col 0 이고 들여쓴 마커 행은 초안 안(붙여넣기·친 글리프)이다. ⓑ 아래 테두리(괘선)를 본 상자인데 화면 머리까지
+/// 걸어도 윗선(col 0 괘선 · 바로 위 이름표 윗선)을 못 만나면 상자 행이라 단정하지 않는다(아래 테두리 없는 2.1.241·gemini 레이아웃은 제외 —
+/// 그 레이아웃엔 윗선이 원래 없다 · 전면 적용은 실측 유휴 화면 4종을 영구 보류로 만들어 기각). 계기 = 2.1.335 실화면(mac2135-c8): 긴 초안이면 Claude 가 입력창 높이를
+/// 자르고 윗선을 `─── ↑ N more ───` 로 그리며 첫 마커 행을 숨긴다 — 남은 들여쓴 `❯` 에서 걸으면 화면 머리에 닿아 종전엔 「빈 입력」이었다.
+/// 실패 방향: 둘 다 「상자 행 아님」(= strong 불인정 = 보류)으로만 바뀐다. 윗선이 화면 밖인 짧은 pane 의 빈 입력은 이제 보류다.
 fn marker_row_is_composer_row(lines: &[&str], li: usize, marker: &str, box_width: Option<usize>) -> bool {
+    if lines[li].starts_with(char::is_whitespace) {
+        return false; // ⓐ 들여쓴 마커 행 = 초안 안
+    }
     for k in (0..li).rev() {
         let l = lines[k];
         let at_col0 = !l.starts_with(char::is_whitespace);
@@ -1965,7 +1975,9 @@ fn marker_row_is_composer_row(lines: &[&str], li: usize, marker: &str, box_width
             return false; // 같은 상자 안에 마커 줄이 또 있다 = 고른 줄은 초안 안이다
         }
     }
-    true
+    // ⓑ 화면 머리에 닿음: 아래 테두리(괘선)를 본 상자인데 윗선을 화면 안에서 못 찾았다 = 잘린 상자(긴 초안) → 상자 행 아님.
+    //   아래 테두리가 없는 레이아웃(2.1.241·gemini/agy — 꼬리 첫 줄이 상태줄 · 윗선 자체가 없다)은 종전대로 참이다(그 좌석의 유휴 판정 보존).
+    box_width.is_none()
 }
 
 /// ★(0.14.31 · 성찰 R2 · blocking) **변이 B 차단** — 마커 줄 아래가 '입력 상자를 **닫은** 뒤의
@@ -3747,7 +3759,8 @@ mod tests {
         let rule = "────────────────────────";
         let cases: Vec<(String, Option<bool>, &str)> = vec![
             (format!("{rule}\n❯\u{a0}\n{rule}\n  ⚠ 경고 한 줄\n\n  ⏵⏵ auto mode on (shift+tab to cycle)"), None, "ok"),
-            (format!("❯ \n{rule}\n  초안 같은 줄\n{rule}"), Some(true), "box_rules_2+_first_rule"),
+            // ★r2(codex 1R 항목 1): 아래 테두리가 있는 상자는 윗선이 보여야 상자 행이다 — 이 갈래(괘선 개수 사유)를 재려고 윗선을 둔다.
+            (format!("{rule}\n❯ \n{rule}\n  초안 같은 줄\n{rule}"), Some(true), "box_rules_2+_first_rule"),
             (format!("❯ \n  둘째 행 초안\n{rule}"), Some(true), "box_rules_1_first_other"),
             ("❯ \n  사람 문장\n".to_string(), Some(true), "box_rules_0_first_other"),
             (format!("❯ hello\n{rule}"), Some(true), "marker_row_text"),
@@ -6111,7 +6124,7 @@ mod tests {
 
     /// 전문가 칸(이름표에 이모지·괘선문자): 원작자 판정은 이 둘을 테두리로 **안** 읽는다(폭을 못 세는 글자 · 이름표 안 괘선) →
     /// 그 좌석은 고치기 전과 같이 보류(사람 글 쪽으로 실패 · I-1). 한계를 핀한다 — 고치면 이 시험을 뒤집는다(📌 보고).
-    /// 이름표가 그런 좌석도 에코가 화면에 없으면(c4·c5 캡처 그대로) 빈 입력이다(고치기 전과 같음).
+    /// r2(codex 1R 항목 1) 이후: 그런 상자는 에코가 없어도(c4·c5 캡처 그대로) 윗선을 못 알아봐 보류다 — 보수적 한계(codex ㉠ 판정 = 의도된 한계).
     #[test]
     fn v0152_mac2135_emoji_or_box_char_label_keeps_the_base_reading() {
         for (name, scr) in [("c4 emoji label", MAC_C4), ("c5 box char in label", MAC_C5)] {
@@ -6120,7 +6133,8 @@ mod tests {
                 let li = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
                 lines[li - 1].to_string()
             };
-            assert!(composer_edit_region_empty(scr, "❯", None), "{name}: no echo on screen - empty as before");
+            // ★r2(codex 1R 항목 1): 아래 테두리가 있는 상자인데 윗선(이모지·괘선 이름표)을 못 알아보면 에코가 없어도 보류(초안 쪽 · 종전엔 빔).
+            assert!(!composer_edit_region_empty(scr, "❯", None), "{name}: unrecognised top border, no echo - held since r2");
             let with_echo = mac_c1_with_top(&top);
             assert!(!composer_edit_region_empty(&with_echo, "❯", None), "{name} + echo: the known limit holds (fails toward Draft)");
         }
@@ -6196,5 +6210,100 @@ mod tests {
         let mut p: Vec<&str> = plain.lines().collect();
         p.insert(li + 2, rule);
         assert_eq!(composer_layout_why(&p.join("\n"), "❯", None, Some(true)), "box_rules_2+_first_rule", "control: plain top border");
+    }
+
+    // ===== codex 1R 항목 1(TICKET=cysr-1122-v0152-core-1203 · r2): 윗선과 첫 마커 행이 화면 밖으로 밀린 긴 초안 =====
+    /// 2.1.335 실화면(pty 100×30 · 2026-12-03 19:0x KST · 39줄 초안 + 끝에 친 `  ❯`): Claude 는 긴 초안이면 입력창 높이를 자르고
+    /// 윗선을 `─── ↑ 30 more ───…`(앞 괘선 3칸 · 이름표 아님)으로 그리며 첫 마커 행을 숨긴다. 남는 것 = 들여쓴 초안 줄들 · 들여쓴 `❯` ·
+    /// 아래 테두리 · 상태줄. 고치기 전: 고른 행(들여쓴 `❯`)에서 위로 걸어 화면 머리에 닿으면 무조건 「상자 행」 → 빈 입력(사람 초안 덮어쓰기 쪽).
+    const MAC_C8: &str = include_str!("testdata/composer_labelled_border/mac2135-c8-long-draft-top-scrolled.txt");
+
+    /// 화면에서 입력 상자 윗선(첫 줄이 괘선으로 시작하는 col 0 행 · 마커 행 바로 위)과 첫 마커 행을 지운 꼴(DERIVED · 윗부분이 밀려난 화면).
+    fn cut_top_border_and_first_marker_row(screen: &str) -> String {
+        let lines: Vec<&str> = screen.lines().collect();
+        let first = lines.iter().position(|l| l.starts_with("❯\u{a0}")).expect("a first marker row");
+        assert!(lines[first - 1].starts_with('\u{2500}'), "premise: the top border right above");
+        lines.iter().enumerate().filter(|(i, _)| *i != first && *i + 1 != first).map(|(_, l)| *l).collect::<Vec<&str>>().join("\n")
+    }
+
+    #[test]
+    fn v0152r2_long_draft_with_its_top_scrolled_off_is_a_draft() {
+        let lines: Vec<&str> = MAC_C8.lines().collect();
+        assert!(lines.iter().any(|l| l.starts_with("─── ↑ 30 more ")), "premise: 2.1.335 draws a cut composer");
+        assert!(!lines.iter().any(|l| l.starts_with('❯')), "premise: the first marker row is hidden");
+        let li = lines.iter().rposition(|l| crate::agent_markers::leading_marker_index("❯", l).is_some()).unwrap();
+        assert_eq!(lines[li].trim(), "❯", "premise: the picked row is the typed glyph at the end of the draft");
+        let mut cases: Vec<(&str, String)> = vec![("mac c8 as captured", MAC_C8.to_string())];
+        cases.push(("mac c2 cut (top border + first marker row gone)", cut_top_border_and_first_marker_row(MAC_C2)));
+        cases.push(("mac c7 cut at 40 columns", cut_top_border_and_first_marker_row(MAC_C7)));
+        let mut wrong = Vec::new();
+        for (name, s) in &cases {
+            if composer_edit_region_empty(s, "❯", None) {
+                wrong.push(format!("{name}: composer_edit_region_empty true"));
+            }
+            if composer_layout_static_ok(s, "❯", None, Some(true)) {
+                wrong.push(format!("{name}: composer_layout_static_ok true"));
+            }
+            if composer_layout_why(s, "❯", None, Some(true)) == "ok" {
+                wrong.push(format!("{name}: composer_layout_why ok"));
+            }
+        }
+        assert!(wrong.is_empty(), "a long draft whose top scrolled off read as an empty composer: {wrong:#?}");
+    }
+
+    /// 화면 머리까지 걸어도 상자 윗선을 못 찾은 col 0 마커 행(꼬리 = 닫힌 상자) = 초안 쪽(보류) · 윗선이 보이면 종전대로 빔.
+    #[test]
+    fn v0152r2_walk_reaching_the_screen_head_without_a_top_border_holds() {
+        let rule = "\u{2500}".repeat(40);
+        let no_top = format!("❯\u{a0}\n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+        assert!(!composer_edit_region_empty(&no_top, "❯", None), "no top border in view");
+        assert!(!composer_edit_region_empty(&format!("  continuation row\n{no_top}"), "❯", None), "a col-2 row above, no border");
+        let with_top = format!("{rule}\n{no_top}");
+        assert!(composer_edit_region_empty(&with_top, "❯", None), "control: the top border in view");
+    }
+
+    /// ★r2: 독립 검증 좌석 866 검체(2026-12-03 · README = verify866 출처 · 파일 끝 줄바꿈 1개는 판독 전에 뗀다).
+    /// X1~X4 = codex 1R 항목 1 재현(윗선·첫 마커 행 화면 밖 + 들여쓴 `❯` 꼬리 + 아래 테두리) · R1 = 2.1.335 실화면 긴 초안 · D1~D8 = 이름표 상자 안
+    /// 실제 초안 → 셋 다 「초안」(빈 입력·레이아웃 양성·모달 역사 판정 모두 거짓) · C1~C3 = 빈 입력 대조군 → 「빔」. 고치기 전(555ffa410): X1~X4 ·
+    /// R1 이 셋 다 참(866 실측) = 사람 초안을 비었다고 읽음.
+    #[test]
+    fn v0152r2_verify866_specimens_read_in_the_right_direction() {
+        let specimens: [(&str, &str); 16] = [
+            ("C1-control-labelled-empty", include_str!("testdata/composer_labelled_border/verify866/C1-control-labelled-empty.txt")),
+            ("C2-control-40col-labelled-empty", include_str!("testdata/composer_labelled_border/verify866/C2-control-40col-labelled-empty.txt")),
+            ("C3-control-plain-empty", include_str!("testdata/composer_labelled_border/verify866/C3-control-plain-empty.txt")),
+            ("D1-labelled-3line-draft", include_str!("testdata/composer_labelled_border/verify866/D1-labelled-3line-draft.txt")),
+            ("D2-labelled-3line-draft-cursor-row-cut", include_str!("testdata/composer_labelled_border/verify866/D2-labelled-3line-draft-cursor-row-cut.txt")),
+            ("D3-labelled-first-line-starts-with-box", include_str!("testdata/composer_labelled_border/verify866/D3-labelled-first-line-starts-with-box.txt")),
+            ("D4-labelled-single-line-all-box", include_str!("testdata/composer_labelled_border/verify866/D4-labelled-single-line-all-box.txt")),
+            ("D5-labelled-first-line-fullwidth-lookalike", include_str!("testdata/composer_labelled_border/verify866/D5-labelled-first-line-fullwidth-lookalike.txt")),
+            ("D6-40col-labelled-wrapped-korean", include_str!("testdata/composer_labelled_border/verify866/D6-40col-labelled-wrapped-korean.txt")),
+            ("D7-40col-korean-label-wrapped-korean-indented-glyph", include_str!("testdata/composer_labelled_border/verify866/D7-40col-korean-label-wrapped-korean-indented-glyph.txt")),
+            ("D8-40col-labelled-empty-first-korean-second", include_str!("testdata/composer_labelled_border/verify866/D8-40col-labelled-empty-first-korean-second.txt")),
+            ("R1-real-2.1.335-long-draft-scrolled-100x30", include_str!("testdata/composer_labelled_border/verify866/R1-real-2.1.335-long-draft-scrolled-100x30.txt")),
+            ("X1-top-and-first-row-offscreen", include_str!("testdata/composer_labelled_border/verify866/X1-top-and-first-row-offscreen.txt")),
+            ("X2-indented-rule-above-glyph", include_str!("testdata/composer_labelled_border/verify866/X2-indented-rule-above-glyph.txt")),
+            ("X3-long-draft-fills-30-rows", include_str!("testdata/composer_labelled_border/verify866/X3-long-draft-fills-30-rows.txt")),
+            ("X4-glyph-with-trailing-space", include_str!("testdata/composer_labelled_border/verify866/X4-glyph-with-trailing-space.txt")),
+        ];
+        let mut wrong = Vec::new();
+        for (name, raw) in specimens {
+            let s = raw.strip_suffix('\n').unwrap_or(raw);
+            let want_empty = name.starts_with('C');
+            let got = [
+                ("composer_edit_region_empty", composer_edit_region_empty(s, "❯", None)),
+                ("composer_layout_static_ok", composer_layout_static_ok(s, "❯", None, Some(true))),
+                ("waiting_prompt_with_harmless_trailer", waiting_prompt_with_harmless_trailer(s, "❯")),
+            ];
+            for (what, v) in got {
+                if v != want_empty {
+                    wrong.push(format!("{name}: {what} = {v} (want {want_empty})"));
+                }
+            }
+            if (composer_layout_why(s, "❯", None, Some(true)) == "ok") != want_empty {
+                wrong.push(format!("{name}: composer_layout_why disagrees"));
+            }
+        }
+        assert!(wrong.is_empty(), "866 specimens read in the wrong direction: {wrong:#?}");
     }
 }

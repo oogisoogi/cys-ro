@@ -1,0 +1,30 @@
+
+ ▐▛███▛█   Claude Code v2.1.335
+▝▜██████▀  Opus 5.5 with high effort · Claude Ultra
+ ▝▝   ▝▝   ~/axdev/workers/cysr-1122-v0152-core
+
+
+
+
+
+
+
+
+
+
+
+
+─── ↑ 30 more ─────────────────────────────────────────────────────────────────────── v0152fixture ─
+  long draft line 31
+  long draft line 32
+  long draft line 33
+  long draft line 34
+  long draft line 35
+  long draft line 36
+  long draft line 37
+  long draft line 38
+  long draft line 39
+    ❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Transcript saving is off — inherited CLAUDE_CODE_CHILD_SESSION marker · restart with CLAUDE_C…
+  ⏵⏵ auto mode on (shift+tab to cycle)

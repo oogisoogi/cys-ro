@@ -2433,6 +2433,11 @@ mod tests {
             Ok(())
         }
         fn recheck(&mut self, _: &Journal) -> Step {
+            // ★1.1.22 이식 확인(TICKET=cysr-1122-v4): 깃발 켬 = B 의 S5 「일정 명령 0」 판정 실물(토큰 비교는 대역) · 꺼짐 = 종전(대역 통과).
+            if self.real.n4_relax {
+                self.log.push("recheck".into());
+                s5_schedule_idle((self.real.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
+            }
             Ok(())
         }
         fn baseline(&mut self, j: &Journal) -> Step {
@@ -2440,6 +2445,11 @@ mod tests {
             self.real.baseline(j)
         }
         fn confirm(&mut self, _: &Journal) -> Step {
+            // ★1.1.22 이식 확인: 깃발 켬 = B 의 S6 끝 임대 갱신 실물(`lease_renew`) · 꺼짐 = 종전.
+            if self.real.n4_relax {
+                self.log.push("confirm".into());
+                return self.real.lease_renew();
+            }
             Ok(())
         }
         fn stop(&mut self, _: &Journal) -> Step {
@@ -2676,6 +2686,86 @@ mod tests {
         assert_eq!(rows[1]["new_fail"].as_array().unwrap().len(), 2, "롤백 재검사 차집합 비지 않음: {}", rows[1]);
         let _ = std::fs::remove_dir_all(&d);
 
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 이식 확인(TICKET=cysr-1122-v4 · 브리프 「전문가라면 더 할 것」): B 의 보류 길에서 교체가 일어나지 않은 회차 = V4 기록 없음.
+    /// 설계 근거 = DESIGN-V4 3판 「쓰는 시점 = post_verify 의 사후 doctor 바로 다음 · 그 앞에서 끝나면 기록 없음」 · 러너 = S1~S6 실패는 S7 전에
+    /// 보류(`runner.rs` early 단계 → `defer`). 감싼 Ops 의 recheck·confirm 이 B 실물 판정(`s5_schedule_idle`·`lease_renew`)을 부른다.
+    /// ⓐ S5 일정 명령 실행 중 = 기준선 doctor 도 안 돎 · ⓑ S5 통과 → 기준선 doctor 실측 → S6 임대 갱신 실패(옛 데몬 = renewed 없음) = 보류.
+    /// 둘 다 doctor-v4.json 없음 · post_verify 0 · 다음 회차 정방향은 종전대로 1건(같은 갱신 폴더 · 보류가 기록 길을 망가뜨리지 않음).
+    #[cfg(unix)]
+    #[test]
+    fn v4_b_hold_rounds_leave_no_record_1122() {
+        use super::super::runner::{Outcome, Runner};
+        let fake = fake_cysd_bin();
+        let mut hq = std::process::Command::new(&fake).arg("60").spawn().unwrap();
+        for _ in 0..60 {
+            if hq_daemon_count(&json!({"daemon_pid": hq.id()})) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(hq_daemon_count(&json!({"daemon_pid": hq.id()})), 1, "가짜 cysd 가 살아 있어야 시험이 성립");
+        let hq_pid = hq.id();
+        let txn = "0123456789abcdef0123456789abcdef";
+        let bi = super::super::buildinfo::build_info();
+        let rpc = move |running: u64, bid: String| -> Rpc {
+            Box::new(move |m, _| match m {
+                "system.identify" => Ok(json!({"daemon_pid": hq_pid, "build_id": bid})),
+                "system.ping" => Ok(json!({})),
+                "org.status" => Ok(json!({"surfaces": []})),
+                "schedule.status" => Ok(json!({"jobs": [], "running_commands": running, "self_job_pids": [], "group_members": []})),
+                // 옛(1.1.21) 데몬 = `renew_gen` 을 몰라 새 정비 세션 토큰으로 답한다(renewed 칸 없음)
+                "update.quiesce" => Ok(json!({"txn_id": "t", "gen": 8, "hold_seq": 0, "seats": []})),
+                other => Err(format!("rpc {other}")),
+            })
+        };
+        let post_calls = |log: &[String]| log.iter().filter(|l| l.starts_with("post_verify") || l.as_str() == "start_new").count();
+
+        // ⓐ S5 보류
+        let (d, upd, _m, mut real) = v4_rig("s5hold", hq_pid);
+        real.n4_relax = true;
+        real.env.rpc = rpc(1, bi.build_id.clone());
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        match &o {
+            Outcome::Deferred(f) => assert!(f.step == "S5" && f.detail.contains("일정 명령 실행 중 1개"), "{f:?}"),
+            other => panic!("S5 보류여야 함: {other:?} · {:?}", ops.log),
+        }
+        assert!(!ops.log.iter().any(|l| l == "baseline") && post_calls(&ops.log) == 0, "{:?}", ops.log);
+        assert!(!upd.join(DOCTOR_V4_FILE).exists(), "S5 보류 회차 = 기록 없음");
+        assert!(!calls_v4(&d).iter().any(|c| c.contains("doctor")), "기준선 doctor 도 안 돎: {:?}", calls_v4(&d));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // ⓑ S6 임대 갱신 실패 보류(기준선 doctor 는 이미 잼)
+        let (d, upd, _m, mut real) = v4_rig("s6hold", hq_pid);
+        real.n4_relax = true;
+        real.env.rpc = rpc(0, bi.build_id.clone());
+        real.q1 = Some(super::super::quiesce::Token { txn_id: "t".into(), gen: 7, hold_seq: 0, seats: vec![] });
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        match &o {
+            Outcome::Deferred(f) => assert!(f.step == "S6" && f.detail.contains("임대 갱신 실패"), "{f:?}"),
+            other => panic!("S6 보류여야 함: {other:?} · {:?}", ops.log),
+        }
+        assert!(ops.log.iter().any(|l| l == "baseline") && post_calls(&ops.log) == 0, "{:?}", ops.log);
+        assert!(calls_v4(&d).iter().any(|c| c.starts_with("old doctor")), "기준선 doctor 는 돌았다: {:?}", calls_v4(&d));
+        assert!(!upd.join(DOCTOR_V4_FILE).exists(), "S6 보류 회차 = 기록 없음(기준선만 재고 사후 doctor 없음)");
+
+        // 같은 갱신 폴더의 다음 회차(깃발 꺼짐 = 종전 길) — 정방향 기록 1건이 종전대로 남는다
+        let (_d3, _u3, _m3, mut real3) = v4_rig("s6hold-next", hq_pid);
+        real3.env.update_dir = upd.clone();
+        real3.env.rpc = rpc(0, bi.build_id.clone());
+        let mut ops3 = V4Hybrid { real: real3, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, "fedcba9876543210fedcba9876543210", 2, &mut ops3).run();
+        assert!(matches!(o, Outcome::Done), "{o:?} · {:?}", ops3.log);
+        let rows = v4_rows(&upd);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["baseline"].as_str(), rows[0]["post"].as_str()), (Some("read"), Some("read")), "{}", rows[0]);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&_d3);
         let _ = hq.kill();
         let _ = hq.wait();
     }

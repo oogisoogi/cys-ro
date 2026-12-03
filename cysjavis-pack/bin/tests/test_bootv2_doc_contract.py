@@ -354,6 +354,24 @@ def cso_rc_unsafe(cso_text, gate_text):
     return (RC_FORM + "`") in cso_text and "def print_rc_core" not in gate_text
 
 
+# ─────────── ⑨ 카드 9(원작자 절대규칙 8절) — 이어진 일은 한 좌석 · 합칠 좌석 지명 · 완료는 내용으로 · 빠진 것 보고 ───────────
+SPLIT_TOKENS_MASTER = ("합칠 좌석을 이름으로", "형식(파일 있음·개수·해시)", "판정 기준을 결과에 맞춰 바꾸지 않는다",
+                       "빠진 것·못 한 것")
+SPLIT_TOKENS_WORKER = ("형식이 아니라", "판정 기준을 결과에 맞춰 바꾸지 않는다", "빠진 것·못 한 것")
+
+
+def master_1a(text):
+    m = re.search(r"^## 1-A\..*?(?=^## 2\. )", text, flags=re.S | re.M)
+    return m.group(0) if m else ""
+
+
+def split_rule_missing(master_text, worker_text):
+    """MASTER §1-A(위임 절 · task-prompt 사건 때 원문 주입) 와 WORKER 지침의 카드 9 토큰 부재 목록."""
+    sec = master_1a(master_text)
+    return (["MASTER §1-A: " + t for t in SPLIT_TOKENS_MASTER if t not in sec]
+            + ["WORKER: " + t for t in SPLIT_TOKENS_WORKER if t not in worker_text])
+
+
 def start_gate_missing(text, header):
     """U13 착수 게이트 정본 절 — 부재 목록(빈 목록 = 통과).
     header = 그 문서의 절 헤더 리터럴. 헤더가 없으면(MU10 재현) 이하 토큰 검사는 생략하고
@@ -496,6 +514,11 @@ try:
     check("8c CSO 지침의 rc 꼴은 CSO 관문이 그 꼴을 받아들일 때만(print_rc_core 실재)",
           not cso_rc_unsafe(cso, gate_src), "CSO 지침이 관문이 막는 꼴을 시킨다")
 
+    # ─────────── ⑨ 카드 9 — 나누는 기준·합칠 좌석·완료 판정·빠진 것 보고 ───────────
+    _sp_miss = split_rule_missing(master, worker)
+    check("9a MASTER §1-A·WORKER 에 이어진 일·합칠 좌석·내용 판정·빠진 것 보고 실재", not _sp_miss,
+          "부재: %s" % _sp_miss)
+
     # ─────────── ⑥ ★음성 대조(계측 타당성) ───────────
     # 각 축을 무력화한 변조 사본이 **같은 판정 함수**에서 실패해야 한다.
     m_rev = re.sub(r"## 1-1\..*?(?=## 2\. 엄격 제약)", "", reviewer, flags=re.S)
@@ -592,6 +615,12 @@ try:
     check("6t 변조⑬ 관문 짝 없이 CSO 줄에 rc 꼴을 넣으면 8c 가 잡는다",
           _m_cso != cso and cso_rc_unsafe(_m_cso, gate_src.replace("def print_rc_core", "def _x", 1)),
           "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑭ — ⑨ 축: 규칙이 §1-A 밖(예: §12)으로 옮겨 가면 task-prompt 사건 주입에 안 실린다 → 잡아야 한다.
+    _sec1a = master_1a(master)
+    _m_sp = master.replace(_sec1a, re.sub(r"합칠 좌석을 이름으로", "합칠 좌석을", _sec1a), 1) if _sec1a else master
+    check("6u 변조⑭ §1-A 에서 「합칠 좌석을 이름으로」 를 지우면 9a 가 잡는다",
+          _m_sp != master and bool(split_rule_missing(_m_sp, worker)), "변조본이 통과했다(계측 무효)")
 
     m_cso_leak = cso + "\n## 99. 착수 게이트 (변조 유입)\n" if cso else ""
     if m_cso_leak:

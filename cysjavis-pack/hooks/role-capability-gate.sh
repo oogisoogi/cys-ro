@@ -447,6 +447,9 @@ MUTATION_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 LOOKUP_FAIL_READONLY_TOOLS = frozenset({
     "Read", "Glob", "Grep", "LS", "NotebookRead", "ToolSearch", "TaskGet", "TaskList",
 })
+# 조회 실패로 막힌 좌석이 스스로 데몬 상태를 확인하는 읽기 명령 — **글자 그대로 이것만**(앞뒤 공백만 무시 · 검증 r2 고침
+#   codex 코드 2R 5: 종전 안내문이 권한 `cys status` 를 같은 정책이 막았다).
+LOOKUP_FAIL_RECOVERY_CMDS = frozenset({"cys status", "cys identify", "cys surface-role"})
 
 # write-shell 대표 위험 동사(근본한계: 인터프리터 우회는 못 잡음 — block-dangerous-git와 동형).
 WRITE_SHELL_CMDS = {
@@ -1751,6 +1754,8 @@ def shell_divergence_hazard(command):
 #   1200겹 같은 **실제 입력**에서 파이썬 RecursionError → 판정기 rc 1 → 하네스는 그 호출을 막지 않는다(기준판은 `"$(`
 #   1200겹을 거부했다 = 이 가지가 만든 회귀). 넘으면 판정 불능 = 거부(err).
 SUBST_SCAN_MAX_NEST = 64
+# ★검증 r2 고침(codex 코드 2R 7): 두 스캐너가 한 겹 다르게 셌다(`$(` 65겹 통과 · `$((` 64겹). 계약 = **감싼 것까지 센 총 겹 수
+#   ≤ 64**(64 통과 · 65 거부) · `$(`·`$((` 섞여도 같은 셈(substitution_bodies 가 _nest 를 _subst_close 에 넘긴다).
 
 
 def _subst_close(s, i, closer, _nest=0):
@@ -1759,7 +1764,7 @@ def _subst_close(s, i, closer, _nest=0):
     본문 안 here-doc 연산자는 본문 속 `)` 를 데이터로 건너뛰어야 하는데 그 경계를 셸과 같게 재는 대신
     **판정 불능 거부**로 접는다(관문 역할 명령 중 0.25% 상한 · DESIGN r3 §7-2). `case` 도 같은 이유
     (`x)` 가 닫는 괄호처럼 보인다)."""
-    if _nest > SUBST_SCAN_MAX_NEST:
+    if _nest + 1 > SUBST_SCAN_MAX_NEST:      # _nest = 이 치환을 감싼 치환 수 → 이 치환 = (_nest+1)번째 겹
         return None, "치환이 %d겹을 넘게 겹쳐 있다 — 판정기가 끝까지 따라갈 수 없으면 거부다" % SUBST_SCAN_MAX_NEST
     n = len(s)
     depth = 1
@@ -1924,7 +1929,7 @@ def substitution_bodies(command, hd=False, _nest=0):
         elif quote is None and (s.startswith("<(", j) or s.startswith(">(", j)):
             opener = 2
         if opener:
-            k, err = _subst_close(s, j + opener, ")")
+            k, err = _subst_close(s, j + opener, ")", _nest)
             if err or k is None:
                 return None, err or "짝이 맞지 않는 치환"
             bodies.append(s[j + opener:k])
@@ -2147,6 +2152,53 @@ _HEREDOC_BODY_MAY_RUN = re.compile(
     r"(?:[^A-Za-z0-9_-]|$)|\$\(|`|<\(|>\(|(?:^|[;&|(\s])\.(?:\s|$)" % "|".join(sorted(SHELL_EXECUTORS)))
 
 
+# ★검증 r2 고침(codex 코드 2R 막음 1 · master#8c4aac9d): here-doc 본문을 **자료**로 보는 것은 받는 명령이 「본문을
+#   실행하지 않는다고 알려진 소비자」 일 때만(허용 목록 · 종전 = 실행할 수 있는 소비자 열거라 `ssh`·`expect`·인터프리터 등
+#   목록 밖 소비자로 새 우회). 관문 역할 60일 here-doc 소비자 실측(2,516): python3 990 · cat 744 · inbox-append.sh 210 ·
+#   master-send.sh 112 … — 인터프리터(python3 등)는 표준 입력을 프로그램으로 읽으므로 자료가 아니다(종전처럼 코드로 판정).
+HEREDOC_DATA_CONSUMERS = frozenset({"cat", "tee"})
+HEREDOC_DATA_TOOL_TAILS = ("/.claude/channels/inbox-append.sh", "/.claude/channels/master-send.sh",
+                           "/.claude/channels/sot-write.py")
+
+
+def _heredoc_consumers_all_data(blank):
+    """본문을 지운 글에서 here-doc 을 받는 명령이 **전부** 자료 소비자이고 그 출력이 파이프로 이어지지 않는가.
+    판정 불능(토큰화 실패 · 소비자 없음) = False(나누지 않음 = 종전처럼 본문도 코드로 판정)."""
+    prepared, perr = cso_prepare(blank)
+    if perr:
+        return False
+    toks = _tokenize(prepared)
+    if not toks:
+        return False
+    seen = False
+    head = None
+    i, n = 0, len(toks)
+    while i < n:
+        t = _txt(toks[i])
+        if is_separator(toks[i]):
+            head = None
+            i += 1
+            continue
+        if head is None:
+            if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", t):
+                i += 1
+                continue
+            head = t
+        if t in ("<<", "<<-"):
+            seen = True
+            ok = (os.path.basename(head) in HEREDOC_DATA_CONSUMERS
+                  or any(head.endswith(x) for x in HEREDOC_DATA_TOOL_TAILS))
+            if not ok:
+                return False
+            j = i + 1                         # 이 세그먼트의 출력이 파이프로 가면(`cat <<E | sh`) 자료가 아니다
+            while j < n and not is_separator(toks[j]):
+                j += 1
+            if j < n and _txt(toks[j]) in ("|", "|&"):
+                return False
+        i += 1
+    return seen
+
+
 def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
     """(write: bool, why|None) — `bash_has_write` 의 **사유를 잃지 않는** 판(R2 minor).
 
@@ -2212,12 +2264,15 @@ def bash_write_reason(command, _depth=0, _new_rules=True, _doc_src=None):
     #   기준판이 통과시키던 보고를 막았다. 두 번 판정한다: ⓐ원문 = 종전 규칙만(본문 줄을 명령으로 읽는 종전의 보수 판정
     #   그대로) ⓑ본문을 지운 글 = 새 규칙 포함 전부. 셸에 넘기는 본문은 ⓑ의 표준 입력 판정이 원문의 본문을 재판정한다.
     #   지우개가 본문을 못 찾으면(종결 줄 없음) 두 글이 같아 한 번(새 규칙 포함)만 판정 = 직전 판 그대로.
+    #   ★(검증 r2 · 막음 1) 나누는 것은 here-doc 을 받는 명령이 전부 자료 소비자일 때만(_heredoc_consumers_all_data) —
+    #   아래 실행 길 열거(_HEREDOC_BODY_MAY_RUN)는 그 위에 겹친 보조 방어로만 남는다.
     #   ★단 본문이 **다른 길로 스크립트가 될 수 있으면**(본문 밖 글에 셸 실행기·eval·source·`.`·exec·xargs·치환·백틱 —
     #   `bash -c "$(cat)" <<'EOF'` · `eval "$(cat)"` · `. /dev/stdin` 실측: 나눠 판정하면 본문의 `if …; then touch` 가 통과)
     #   나누지 않는다 = 본문 줄에도 새 규칙(직전 판 그대로 · 보수).
     if _new_rules:
         _blank = heredoc_blank(command)[0]
-        if _blank != command and not _HEREDOC_BODY_MAY_RUN.search(_blank):
+        if (_blank != command and not _HEREDOC_BODY_MAY_RUN.search(_blank)
+                and _heredoc_consumers_all_data(_blank)):
             _w1, _why1 = bash_write_reason(command, _depth, _new_rules=False)
             if _w1:
                 return True, _why1
@@ -3652,9 +3707,12 @@ def main():
     #   않게 — 가용성과 안전의 균형). 끄는 스위치 = CAPGATE_LOOKUP_FAIL_OPEN=1(종전 = 무역할 통과).
     if (not roles and os.environ.get("CAPGATE_ROLE_SOURCE", "") == "lookup-failed"
             and os.environ.get("CAPGATE_LOOKUP_FAIL_OPEN", "") != "1"
-            and tool not in LOOKUP_FAIL_READONLY_TOOLS):
+            and tool not in LOOKUP_FAIL_READONLY_TOOLS
+            and not (tool == "Bash" and isinstance(tool_input.get("command"), str)
+                     and tool_input["command"].strip() in LOOKUP_FAIL_RECOVERY_CMDS)):
         emit_deny("[능력 게이트] 역할 조회 실패 — 이 좌석의 역할을 데몬에게 확인하지 못해 읽기 전용으로 알려진 도구 밖(%s)을 "
-                  "보류한다. 판정 불능은 통과가 아니다 — 데몬 상태를 확인하라(`cys status`)" % tool)
+                  "보류한다. 판정 불능은 통과가 아니다 — 상태 확인은 Bash 로 `cys status`(글자 그대로 · 이것과 "
+                  "`cys identify`·`cys surface-role` 만 허용) · 데몬이 살아나면 다음 호출부터 풀린다" % tool)
         return
     ctx = None
     warn_msg = None

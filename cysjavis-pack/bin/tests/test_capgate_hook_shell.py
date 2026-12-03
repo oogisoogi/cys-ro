@@ -1524,6 +1524,18 @@ class LargeInputAndLookupFailure(_HookEnv):
             r = self.run_hook(tool, ti, CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")
             self.assertFalse(r.denied or r.rc == 2, "스위치를 켰는데 %s 가 보류됐다" % tool)
 
+    def test_lookup_failed_recovery_commands_exact_only(self):
+        """검증 r2 고침(codex 코드 2R 5): 안내문이 권하는 `cys status` 는 글자 그대로일 때만 통과 · 덧붙이면 보류."""
+        self.fake_cys(rc=1)
+        r = self.run_hook("Write", {"file_path": "/x/a", "content": "x"}, CYS_SURFACE_ID="7")
+        self.assertIn("cys status", r.reason)
+        for ok in ("cys status", "  cys status  ", "cys identify", "cys surface-role"):
+            r = self.run_hook("Bash", {"command": ok}, CYS_SURFACE_ID="7")
+            self.assertFalse(r.denied or r.rc == 2, "회복 명령 %r 이 막혔다: %r" % (ok, r.out))
+        for bad in ("cys status; touch /x/a", "cys status --json && rm -rf /x", "cys  status", "cys kill 1"):
+            r = self.run_hook("Bash", {"command": bad}, CYS_SURFACE_ID="7")
+            self.assertTrue(r.denied or r.rc == 2, "%r 가 통과했다" % bad)
+
     def test_lookup_failed_allowlist_disjoint_from_cso_deny_and_mutation(self):
         ns = _gate_ns()
         ro = ns["LOOKUP_FAIL_READONLY_TOOLS"]
@@ -1808,6 +1820,57 @@ class DeepNestingR1(ShellDivergenceF2):
     BYPASS = []
     KEEP = []
     test_cso_divergent_forms_denied = None
+
+
+
+class HeredocConsumerAllowlistR2(ShellDivergenceF2):
+    """검증 r2 고침(codex 코드 2R 막음 1): here-doc 본문을 자료로 보는 것은 받는 명령이 자료 소비자(cat·tee·우리 보고 통로)일
+    때만 — 그 밖(ssh·expect·인터프리터·파이프로 넘김)은 본문도 코드로 판정(새 규칙 포함). 바깥 프로그램이라 실제 실행 대조는 생략."""
+
+    BYPASS = [
+        ("ssh 본문 if/then", "ssh host <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("expect 본문 if/then", "expect <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("python3 - 본문 zsh 낱말", "python3 - <<'EOF'\nnoglob touch {T}\nEOF"),
+        ("perl 본문 if/then", "perl <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("sqlite3 본문 if/then", "sqlite3 db <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("cat 을 파이프로 넘김", "cat <<'EOF' | node\nif true; then touch {T}; fi\nEOF"),
+        ("보고 통로 이름만 같은 남의 파일", "/tmp/inbox-append.sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+    ]
+    KEEP = [
+        ("보고 통로 inbox-append", _REPORT_TPL % "x (sh) noglob then touch"),
+        ("master-send", "cd ~/axdev && ~/.claude/channels/master-send.sh surface:1 - <<'EOF'\n(bash) noglob\nEOF"),
+        ("cat > 파일", "cat <<'EOF' > /tmp/n.md\nnoglob (sh)\nEOF"),
+        ("cat 화면으로", "cat <<'EOF'\nthen (zsh) noglob\nEOF"),
+    ]
+    test_cso_divergent_forms_denied = None
+    test_property_gate_pass_implies_no_shell_effect = None
+
+    def test_consumer_unit(self):
+        f = _gate_ns()["_heredoc_consumers_all_data"]
+        self.assertTrue(f("cat <<'EOF' > /tmp/a\n\n"))
+        self.assertTrue(f("~/.claude/channels/inbox-append.sh 'w' <<'EOF'\n\n"))
+        self.assertFalse(f("cat <<'EOF' | sh\n\n"))
+        self.assertFalse(f("ssh h <<'EOF'\n\n"))
+        self.assertFalse(f("cat <<'A' >/dev/null; python3 - <<'B'\n\n"))
+        self.assertFalse(f("echo hi"))                       # here-doc 없음 = 나눌 것 없음
+
+
+class SubstNestBoundaryR2(unittest.TestCase):
+    """검증 r2 고침(codex 코드 2R 7): 겹 상한 한 정의 — 감싼 것까지 센 총 겹 64 통과 · 65 거부(`$(`·`$((`·섞임 같은 셈)."""
+
+    def test_boundaries(self):
+        ns = _gate_ns()
+        lim = ns["SUBST_SCAN_MAX_NEST"]
+        self.assertEqual(lim, 64)
+        sb = ns["substitution_bodies"]
+        for k, ok in ((63, True), (64, True), (65, False)):
+            dq = "echo " + '"$(' * k + "true" + ')"' * k
+            ar = "echo " + "$((" * k + "1" + "))" * k
+            a = k // 2                                     # 바깥 산술 a 겹 + 안쪽 큰따옴표 `$(` (k-a) 겹 = 한 번의 훑기에서 이어 셈
+            mix = "echo " + "$((" * a + '"$(' * (k - a) + "true" + ')"' * (k - a) + "))" * a
+            for name, c in (("dq", dq), ("arith", ar), ("mix", mix)):
+                _b, err = sb(c)
+                self.assertEqual(err is None, ok, "%s %d겹: err=%r" % (name, k, err))
 
 
 if __name__ == "__main__":

@@ -1285,10 +1285,32 @@ def _hook_cmd_paths(cmd):
     return out
 
 
+def _hook_cmd_paths_base(cmd):
+    """기준판(8bb196923 :1219~1227) 토큰 분리 그대로 — 따옴표를 공백으로 바꾸고 공백으로 쪼갠다(삭제 술어 전용).
+    r7(master#617356c8 · 877 재검 r6): 카드 4 가 `_hook_cmd_paths` 를 shlex 로 바꾸자 넓은 삭제 술어가 따옴표로 감싼 빈칸 경로
+    (손 고친 산 줄 · 남의 산 줄)까지 「우리 것」 으로 잡아 기준판보다 더 지웠다 → 삭제 술어는 기준판 분리로 되돌린다."""
+    norm = (cmd or "").replace("\\", "/")
+    out = []
+    for tok in norm.replace('"', " ").replace("'", " ").split():
+        if "/" in tok:
+            out.append(tok)
+    return out
+
+
 def _hook_entry_is_ours(cmd, script_name, pack_hooks_prefix):
-    """순수 판정: 이 hook command 가 **우리 팩의 script_name 훅**을 가리키나(G10 소유 술어)."""
+    """순수 판정: 이 hook command 가 **우리 팩의 script_name 훅**을 가리키나(G10 소유 술어 · 삭제 길 전용).
+
+    r7(master#617356c8): = 「기준판 토큰 분리로 본 넓은 술어」 ∨ 「지금 writer 소망 글자(`_cys_hook_cmd`)와 `==`」. 기준판이 지우던 것은
+    그대로 지우고(넓은 술어 = 기준판부터 · 다음 판 카드), 카드 4 가 필요로 한 것(빈칸 든 팩의 **우리 writer 따옴표 줄** 을 철회·강등 때
+    지움)은 그 한 글자 비교로만 얻는다 — 따옴표로 감싼 손 고친 줄·남의 줄 · 빈칸 팩의 옛 미따옴표 줄은 기준판처럼 남는다
+    (정확 후보 전체 `_hook_our_candidates` 를 쓰면 옛 미따옴표 꼴까지 지워 기준판보다 넓다 = r6 ③ 과 같은 차이)."""
+    try:
+        if cmd == _cys_hook_cmd(script_name):
+            return True
+    except HookPathRefused:
+        pass
     tail = "/hooks/" + script_name
-    for path in _hook_cmd_paths(cmd):
+    for path in _hook_cmd_paths_base(cmd):
         if not path.endswith(tail):
             continue                     # ⓐ 경로 꼬리 정확 매치(구성요소 경계)
         if path.startswith(pack_hooks_prefix):

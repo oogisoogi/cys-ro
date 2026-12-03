@@ -441,6 +441,35 @@ class LegacyRootDeadR5(_PackEnv):
         kept, _have = PF._prune_stale_hook_entries([{"hooks": [{"type": "command", "command": line}]}], "x.sh", None)
         self.assertEqual([h["command"] for e in kept for h in e["hooks"]], [line])
 
+    def test_delete_paths_baseline_plus_exact_r7(self):
+        """r7(master#617356c8 · 877 재검 r6 견본): 옛 루트 밖 빈칸 팩에서 두 삭제 길(desired=None 강등 · 해제)이 기준판처럼 따옴표로
+        감싼 손 고친 줄·남의 산 줄·PATH= 줄을 남기고, 우리 writer 따옴표 줄만 더 지운다 · 정상 병합 길은 옛 미따옴표 줄 → 소망 1줄."""
+        pack = os.path.join(self.root, "work", "My Pack")
+        os.makedirs(os.path.join(pack, "hooks"))
+        with open(os.path.join(pack, "hooks", "x.sh"), "w") as f:
+            f.write("true\n")
+        foreign = os.path.join(self.root, "foreign", "hooks")
+        os.makedirs(foreign)
+        with open(os.path.join(foreign, "x.sh"), "w") as f:
+            f.write("true\n")
+        os.environ["CYS_PACK_DIR"] = pack
+        P = os.path.join(pack, "hooks", "x.sh")
+        ours_q = PF._cys_hook_cmd("x.sh")
+        self.assertEqual(ours_q, "sh '%s'" % P, "시험 전제: 빈칸 팩 소망 = 따옴표 꼴")
+        keep = ["env X=1 sh '%s'" % os.path.join(pack, "hooks", "..", "..", "..", "foreign", "hooks", "x.sh"),
+                "A=1 sh -e '%s'" % P, "PATH=/custom sh '%s'" % P, "sh " + P, "sh /u/mine.sh"]
+        lines = keep[:3] + [ours_q] + keep[3:]
+        kept, _ = PF._prune_stale_hook_entries([{"hooks": [{"type": "command", "command": c} for c in lines]}], "x.sh", None)
+        self.assertEqual([h["command"] for e in kept for h in e["hooks"]], keep, "desired=None 길")
+        sp = self.settings({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": c} for c in lines]}]}})
+        self.assertIsNone(PF.Preflight._unregister_event_hook(None, sp, "PreToolUse", "x.sh"))
+        with open(sp, encoding="utf-8") as f:
+            after = [h["command"] for e in json.load(f)["hooks"]["PreToolUse"] for h in e["hooks"]]
+        self.assertEqual(after, keep, "unregister 길")
+        got, ok = self.run_reg(["sh " + P])                         # 정상 병합 길: 옛 미따옴표(깨진) 줄 → 소망 1줄
+        self.assertEqual(got, [ours_q])
+        self.assertTrue(ok)
+
     def test_old_win_backslash_form_replaced_lookalikes_kept(self):
         """r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(기준판 G10 과 같은
         결과 · 존재 무관) · 닮았지만 글자 다른 줄(섞인 슬래시 · 작은따옴표) = 보존 + 소망."""

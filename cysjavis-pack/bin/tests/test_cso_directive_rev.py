@@ -2473,11 +2473,12 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     MASTER 88,134 → 88,129 · CEO 103,620 → 103,615(gen_ceo_template --check GREEN · 103615 bytes)
         #   ⑨ 2026-11-27 내림(1.1.21 · TICKET=cysr-1121-ui L ㉠ · master 「같은 절 안에서 상쇄가 기본」): MASTER 88,129 → 88,127 · CEO 103,615 → 103,613
         #     (−2 B 씩 = 「★ 대화 화면 표식」 절 ⟪확인 요청⟫ 줄을 사용자만 정할 세 가지로 좁힘 + 같은 절 낱말 다듬기로 상쇄 · 래칫 = 줄었으니 상한도 내림).
-        #   ⑩ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#9c77b8a2 결정 A 「줄이기 먼저 · 안 되면 상향」): MASTER 88,127 → 89,315 · CEO 103,613 → 104,801
-        #     (+1,188 B 씩 = 원작자 0.15.2 편입 카드 8·9·10 — rc 꼴 6줄 · §12 「종료코드·출력」 1항목 · §1-A 「나누기·합치기·완료」 1항목 ·
-        #     처음 +1,580 B 를 두 항목 합치기·§1-A 겹침 빼기로 +1,188 B 로 줄인 뒤 남는 몫 · 더 줄이려면 다른 절 뜻을 건드림 · 시작 주입은 +65자뿐).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 89315, "MASTER_DIRECTIVE.md 바이트 예산(89,315) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 104801, "CEO_TEMPLATE.md 바이트 예산(104,801) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑩ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#9c77b8a2 결정 A 「줄이기 먼저 · 안 되면 상향」): MASTER 88,127 → 89,192 · CEO 103,613 → 104,678
+        #     (+1,065 B 씩 = 원작자 0.15.2 편입 카드 8·9·10 — rc 꼴 6줄 · §12 「종료코드·출력」 1항목 · §1-A 「나누기·합치기·완료」 1항목 ·
+        #     처음 +1,580 B → 두 항목 합치기·§1-A 겹침 빼기 +1,188 B → 독립 검토 R3·R4 문장 좁히기(master#466070a3) +1,065 B · 승인 = 필요한 만큼만 ·
+        #     더 줄이려면 다른 절 뜻을 건드림 · 시작 주입은 +65자뿐).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 89192, "MASTER_DIRECTIVE.md 바이트 예산(89,192) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 104678, "CEO_TEMPLATE.md 바이트 예산(104,678) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

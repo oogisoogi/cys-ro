@@ -1,7 +1,7 @@
 <!-- javis:core v1 · kind=master · target=directives/MASTER_DIRECTIVE.md · base=cys-pack v1.0.2
      target_file_sha256=63963ab94b3b8cd7217ee9645f557a460e2f8369a1932352a0b905acb7085be1
      section_hash = sha256(절 본문 · 제목 줄 포함 · 코드 울타리 인식 분할 · 끝 줄바꿈 1개)[:16] · 분할기 = sections.py(초안 위치 drafts/)
-     sections: 머리=49d3804ed13d45e3 §0-A=dc2d4c9672adb5ec §0-B=2f1e4c6001430b7a §0-C=90c71141b168a750 §1-A=06167159b68376cc §2=534a7bf740273f12 §4=00c69a317922b806 §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §11=c2c05af845dc9a4e §12=59197d1cfd376429 §13=5208530be5a35389 §14=c3c532e20cd2f3a9
+     sections: 머리=49d3804ed13d45e3 §0-A=dc2d4c9672adb5ec §0-B=2f1e4c6001430b7a §0-C=90c71141b168a750 §1-A=8c2548ba6b4117ae §2=534a7bf740273f12 §4=00c69a317922b806 §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §11=c2c05af845dc9a4e §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=c3c532e20cd2f3a9
      규칙: 디스크 원문의 위 절 해시가 하나라도 다르면 이 요지를 싣지 말고 원문 해당 절을 싣는다(DESIGN-v2 §4-6-3). 이 주석은 주입하지 않는다.
      이름 규칙: 파일명이 _DIRECTIVE.md 로 끝나면 안 된다(System 소유 유지 · DESIGN-v2 F2). -->
 <!-- CORE-MIN:BEGIN -->

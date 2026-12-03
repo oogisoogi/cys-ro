@@ -355,9 +355,11 @@ def cso_rc_unsafe(cso_text, gate_text):
 
 
 # ─────────── ⑨ 카드 9(원작자 절대규칙 8절) — 이어진 일은 한 좌석 · 합칠 좌석 지명 · 완료는 내용으로 · 빠진 것 보고 ───────────
-SPLIT_TOKENS_MASTER = ("합칠 좌석을 이름으로", "형식(파일 있음·개수·해시)", "판정 기준을 결과에 맞춰 바꾸지 않는다",
-                       "빠진 것·못 한 것")
-SPLIT_TOKENS_WORKER = ("형식이 아니라", "판정 기준을 결과에 맞춰 바꾸지 않는다", "빠진 것·못 한 것")
+SPLIT_TOKENS_MASTER = ("한 좌석이 끝까지 맡는다", "합칠 좌석을 이름으로", "형식(파일 있음·개수·해시)",
+                       "판정 기준을 결과에 맞춰 바꾸지 않는다", "빠진 것·못 한 것")
+# WORKER 의 빠진 것 보고는 기존 §5 「마무리 1~2줄」 을 넓혀 한 곳에만 둔다(독립 검토 R1 · 같은 규칙 두 벌 금지).
+SPLIT_TOKENS_WORKER = ("네가 끝까지 맡는다", "합치는 책임", "형식이 아니라", "판정 기준을 결과에 맞춰 바꾸지 않는다",
+                       "건너뛴 것 · 못 한 것 · 확인 안 한 것")
 
 
 def master_1a(text):
@@ -650,6 +652,14 @@ try:
     _m_out = master.replace("종료코드부터", "종료코드를", 1)
     check("6v 변조⑮ MASTER 출력 규율에서 종료코드 먼저를 빼면 10a 가 잡는다",
           _m_out != master and bool(output_rule_missing(_m_out, worker, _cores)), "변조본이 통과했다(계측 무효)")
+
+    # ★변조⑯ — ⑨ 축이 카드 9 의 이름이 된 핵심(이어진 일은 한 좌석이 끝까지)을 붙드는가(독립 검토 R2).
+    _m_w9 = worker.replace("네가 끝까지 맡는다", "네가 맡는다", 1)
+    check("6w 변조⑯ WORKER 에서 「네가 끝까지 맡는다」 를 지우면 9a 가 잡는다",
+          _m_w9 != worker and bool(split_rule_missing(master, _m_w9)), "변조본이 통과했다(계측 무효)")
+    _m_m9 = master.replace("한 좌석이 끝까지 맡는다", "한 좌석이 맡는다", 1)
+    check("6x 변조⑰ MASTER §1-A 에서 「한 좌석이 끝까지 맡는다」 를 지우면 9a 가 잡는다",
+          _m_m9 != master and bool(split_rule_missing(_m_m9, worker)), "변조본이 통과했다(계측 무효)")
 
     m_cso_leak = cso + "\n## 99. 착수 게이트 (변조 유입)\n" if cso else ""
     if m_cso_leak:

@@ -1341,7 +1341,7 @@ def _hook_cmd_interpret_error(cmd):
         shells.append([login] + opts)
     for sh in shells:
         try:
-            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, **NOWIN,
+            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, **NOWIN,
                                env={"PATH": "/usr/bin:/bin", "P": words[0]})
         except (OSError, subprocess.SubprocessError) as e:
             return "%s 실행 불가(%s)" % (sh[0], type(e).__name__)

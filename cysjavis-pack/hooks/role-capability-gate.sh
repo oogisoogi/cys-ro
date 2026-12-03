@@ -1187,8 +1187,21 @@ def _is_redirect_op(tok):
     return False
 
 
+# ★주석·단어 시작 자리의 **한 정의**(검증 r1 고침 · codex 코드 1R 2 · 869 회귀): `#` 은 이 글자들 **바로 뒤**에서만
+#   주석이다(bash·zsh·/bin/sh·dash 실측 — 공백·탭·개행·`;&|()<>` 뒤는 주석 · `}` 뒤·전각 공백·NBSP 뒤는 글자).
+#   scan_shell · heredoc_blank · substitution_bodies · _subst_close 네 곳이 이것만 쓴다(종전엔 곳마다 집합이 달라
+#   `(true)#'⏎명령⏎#'` 를 따옴표로 읽어 둘째 줄을 숨겼다 · `(# <<EOF` 를 here-doc 선언으로 읽어 본문을 지웠다).
+#   예외: 치환을 닫는 `)`(`$(…)#x`) 뒤 `#` 은 셸에게 글자다(실측) — 그 꼴은 `shell_divergence_hazard` 가 거부한다.
+WORD_START_AFTER = " \t\n;&|()<>"
+
+
 def scan_shell(command):
-    """(cleaned, mask) — 인용 밖 주석 제거 · 인용 밖 개행→`;` · **문자별 인용 상태 마스크**.
+    """`_scan_shell_full` 의 (cleaned, mask)."""
+    return _scan_shell_full(command)[:2]
+
+
+def _scan_shell_full(command):
+    """(cleaned, mask, paren_hash) — 인용 밖 주석 제거 · 인용 밖 개행→`;` · **문자별 인용 상태 마스크**.
 
     ★왜 필요한가(codex 실증): 개행을 공백으로 흘리면 `cys status\ncys kill 123` 이
       `['cys','status','cys','kill','123']` 한 세그먼트가 되어 뒤 명령이 **인자로 위장**된다.
@@ -1216,6 +1229,7 @@ def scan_shell(command):
     quote = None
     esc = False
     at_word_start = True
+    paren_hash = False                    # 따옴표 밖 `)` 바로 뒤 `#`(주석 여부가 `)` 의 정체에 달림)
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
@@ -1272,6 +1286,8 @@ def scan_shell(command):
             i += 1
             continue
         if ch == "#" and at_word_start:
+            if out and out[-1] == ")" and mask[-1] == "u":
+                paren_hash = True                 # `)#` — 주석인지 글자인지 `)` 가 무엇을 닫는지에 달렸다
             while i < n and command[i] not in ("\n", "\r"):
                 i += 1
             continue                      # 개행은 다음 회차에서 `;` 가 된다
@@ -1287,9 +1303,9 @@ def scan_shell(command):
         #   공백·탭·`;&|` 뒤)에서만 주석이다. 종전 `ch.isspace()` 는 전각 공백(U+3000)·NBSP 뒤 `#` 까지
         #   주석으로 지워, 두 셸이 실제로 실행하는 뒤 명령이 판정에서 사라졌다(실측). 좁히면 관문이 보는
         #   글자가 늘 뿐이다(거부만 늘 수 있다 — 닫히는 방향).
-        at_word_start = ch in " \t;&|"
+        at_word_start = ch in WORD_START_AFTER
         i += 1
-    return "".join(out), "".join(mask)
+    return "".join(out), "".join(mask), paren_hash
 
 
 def split_unquoted_newlines(command):
@@ -1299,7 +1315,7 @@ def split_unquoted_newlines(command):
 
 # 인용 밖에서 셸이 **다른 문자열·여러 인자**로 바꿔 버리는 문자들.
 GLOB_CHARS = ("*", "?", "[")
-WORD_BREAK = " \t;&|()<>"
+WORD_BREAK = WORD_START_AFTER
 
 # ★리터럴 표기의 **센티널**(R2 · codex 실증): 셸이 확장하지 **않는** `$`·`~`(작은따옴표 안·
 #   백슬래시 이스케이프)를 토큰화 전에 제어문자로 바꿔 둔다. 그러지 않으면 shlex 가 따옴표를
@@ -1654,7 +1670,7 @@ def heredoc_blank(command):
             i = k
             at_ws = True
             continue
-        at_ws = ch in " \t;&|\n"
+        at_ws = ch in WORD_START_AFTER
         i += 1
     if pending:
         return command, []
@@ -1674,7 +1690,10 @@ def shell_divergence_hazard(command):
         if "${(" in b:
             return ("here-doc 본문의 zsh 매개변수 플래그 `${(…)` — zsh 는 본문에서도 그 값을 다시 펼쳐 실행할 수 "
                     "있다 — 거부한다")
-    cleaned, mask = scan_shell(text)
+    cleaned, mask, paren_hash = _scan_shell_full(text)
+    if paren_hash:
+        return ("따옴표 밖 `)` 바로 뒤 `#` — 묶음을 닫는 `)` 뒤면 주석이고 치환을 닫는 `)`(`$(…)#`) 뒤면 글자라 판정기가 "
+                "셸과 같게 가를 수 없다 — 거부한다(주석이면 띄어 쓰고, 글자면 따옴표로 감싸라)")
     n = len(cleaned)
     for i, ch in enumerate(cleaned):
         if ch == "$" and mask[i] in ("u", "d") and cleaned[i + 1:i + 3] == "{(":
@@ -1770,7 +1789,7 @@ def _subst_close(s, i, closer):
             depth -= 1
             if depth == 0:
                 return j, None
-        at_ws = ch in " \t;&|\n("
+        at_ws = ch in WORD_START_AFTER
         j += 1
     return None, "짝이 맞지 않는 치환 `$(`·`<(`·`>(`"
 
@@ -1886,7 +1905,7 @@ def substitution_bodies(command, hd=False):
             j = k + 1
             at_ws = False
             continue
-        at_ws = quote is None and ch in " \t;&|\n"
+        at_ws = quote is None and ch in WORD_START_AFTER
         j += 1
     if quote == "'":
         return None, "짝이 맞지 않는 작은따옴표"

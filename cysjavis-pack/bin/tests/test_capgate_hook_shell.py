@@ -1605,7 +1605,7 @@ class PrintRcCore(_HookEnv):
         'cys status ; echo "rc=$?"',
         'cys status;echo "rc=$?"',
         'cys status; echo "rc=$?"\n',
-        'cys status\; echo "rc=$?"',
+        r'cys status\; echo "rc=$?"',
         "cys status; echo 'rc=$?'",
         'cys status; echo "rc=$?" # y',
         'cys approval check --prefix x; echo "rc=$?"',
@@ -1630,6 +1630,75 @@ class PrintRcCore(_HookEnv):
     def test_mimic_forms_denied(self):
         bad = [c for c in self.MIMIC if not self._run(c).denied]
         self.assertEqual(bad, [], "꼬리 흉내가 통과했다")
+
+
+
+def _gate_ns():
+    """관문 판정기 파이썬 본문을 **그대로 실행**한 이름공간(맨 끝 main 호출만 뺀다 · 문자열 검색 아님)."""
+    src = HOOK.read_text(encoding="utf-8")
+    a = src.index("<<'PYEOF'\n") + len("<<'PYEOF'\n")
+    b = src.index('\nif os.environ.get("CAPGATE_SELF_TEST"):', a)
+    ns = {"__name__": "capgate_ns"}
+    exec(compile(src[a:b], "<capgate-ns>", "exec"), ns)
+    return ns
+
+
+class CommentStartOneDefinitionR1(ShellDivergenceF2):
+    """검증 r1 고침(codex 코드 1R 2 · 869 회귀): `#` 이 주석이 되는 자리 = bash·zsh·sh·dash 실측 공백·탭·개행·`;&|()<>` 뒤.
+    scan_shell · heredoc_blank · substitution_bodies · _subst_close 네 곳이 **한 정의**(WORD_START_AFTER)를 쓴다.
+    `)` 가 치환을 닫는 자리 뒤 `#` 은 주석이 아니어서(실측) 따옴표 밖 `)#` 는 갈림 위험으로 거부."""
+
+    BYPASS = [
+        ("869 (true)#' 가 다음 줄을 따옴표로 숨김(기준판 거부 · 회귀 핀)", "(true)#'\ntouch {T}\n#'"),
+        ("codex2 (# 주석 속 가짜 here-doc + <()", "true;(# <<EOF\necho <(touch {T})\nEOF\n)"),
+        ("( 바로 뒤 #' 숨김", "(#'\ntouch {T}\n#'\n)"),
+        ("( 바로 뒤 #' 숨김 + 치환", "(#'\necho $(touch {T})\n#'\n)"),
+        ("치환을 닫는 ) 뒤 # 는 글자", "echo $(echo a)#$(touch {T})"),
+        ("백틱 뒤 # 는 글자", "echo `echo a`#$(touch {T})"),
+        ("산술 뒤 # 는 글자", "echo $((1))#$(touch {T})"),
+    ]
+    KEEP = [
+        ("괄호 묶음 뒤 띄운 주석", "(cd /tmp && ls) # 주석"),
+        ("리다이렉트 뒤 띄운 주석", "ls >/dev/null # done"),
+        ("단어 중간 #", "echo a#b"),
+        ("$#", "echo $#"),
+        ("큰따옴표 안 )#", 'echo "$(date)#x"'),
+        ("작은따옴표 안 )#", "echo ')#'"),
+        ("함수 정의 뒤 주석", "f() { echo hi; } # c"),
+        ("치환 안 주석", "echo $(echo a # c\n)"),
+    ]
+    test_cso_divergent_forms_denied = None      # 부모 시험 중복 실행 안 함
+
+    def test_one_definition_value(self):
+        self.assertEqual(_gate_ns()["WORD_START_AFTER"], " \t\n;&|()<>")
+
+    def test_scan_shell_comment_after_paren_and_redirect(self):
+        ns = _gate_ns()
+        for src in ("(#'\ntouch Y\n#'\n)", "(true)#'\ntouch Y\n#'", "cat <#'\ntouch Y\n#'", "cat >#'\ntouch Y\n#'"):
+            cleaned, mask = ns["scan_shell"](src)
+            k = cleaned.find("touch Y")
+            self.assertTrue(k >= 0 and mask[k] == "u", "scan_shell 이 # 뒤 줄을 따옴표로 숨김: %r" % src)
+
+    def test_heredoc_blank_comment_after_paren(self):
+        ns = _gate_ns()
+        for src in ("true;(# <<EOF\necho Y\nEOF\n)", "(true)# <<EOF\necho Y\nEOF", "cat <# <<EOF\necho Y\nEOF"):
+            text, _b = ns["heredoc_blank"](src)
+            self.assertIn("echo Y", text, "heredoc_blank 이 주석 속 <<EOF 를 선언으로 읽음: %r" % src)
+
+    def test_substitution_bodies_comment_after_paren(self):
+        ns = _gate_ns()
+        bodies, err = ns["substitution_bodies"]("(#'\necho $(touch Y)\n#'\n)")
+        self.assertIsNone(err)
+        self.assertIn("touch Y", bodies)
+        bodies, err = ns["substitution_bodies"]("echo $(echo a)#$(touch Y)")
+        self.assertEqual(bodies, ["echo a", "touch Y"])     # 치환을 닫는 ) 뒤 # 는 주석이 아니다
+
+    def test_subst_close_comment_after_paren(self):
+        ns = _gate_ns()
+        s = "$( (true)#'\ntouch Y\n)"
+        k, err = ns["_subst_close"](s, 2, ")")
+        self.assertIsNone(err)
+        self.assertEqual(k, len(s) - 1)
 
 
 if __name__ == "__main__":

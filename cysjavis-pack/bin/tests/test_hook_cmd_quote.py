@@ -122,7 +122,7 @@ class PruneByHookObject(_PackEnv):
         legacy = "sh " + os.path.join(pack, "hooks", "x.sh")
         desired = PF._cys_hook_cmd("x.sh")
         self.assertNotEqual(legacy, desired)
-        user = {"type": "command", "command": "sh /home/me/my-hook.sh"}
+        user = {"type": "command", "command": "sh /opt/u/my-hook.sh"}
         arr = [{"matcher": "Bash", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user]}]
         kept, have = PF._prune_stale_hook_entries(arr, "x.sh", desired)
         self.assertFalse(have)

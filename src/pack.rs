@@ -647,7 +647,10 @@ pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = 5;
 /// 펼침은 글롭·중괄호뿐). ★검증 r1 고침(codex 코드 1R 3): `$#==1` 이 아니라 첫 낱말 — `sh 첫 나머지…` 는 첫 낱말을 실행한다.
 /// ★(codex 6) 파이썬과 같은 셸 글·env(P·PATH 뿐)·표준 입력 없음·제한 시간(넘으면 죽이고 「죽음」 = 따옴표).
 fn legacy_hook_path_alive(path: &str) -> bool {
-    let child = std::process::Command::new("/bin/sh")
+    // r8(master#8488b337): 원시 스폰 → 저장소 창 정책 헬퍼(`crate::hidden_command` = spawn_policy(Attached) · Windows 콘솔 창 숨김 ·
+    //   unix 행동 무변경 — lib.rs hidden_command_helpers_and_windows_sites_are_wired 의 unix 단언). 이 갈래는 위험 글자 없는 경로의
+    //   `/bin/sh` 확인이라 맥·리눅스에서만 실제로 돈다(Windows 는 hook_path_word 앞단에서 이 확인에 오지 않음).
+    let child = crate::hidden_command("/bin/sh")
         .arg("-c")
         .arg(format!("set -- {path}{LEGACY_PROBE_TAIL}"))
         .env_clear()
@@ -16386,8 +16389,11 @@ mod tests {
 
 /// 카드 4(v0152-gate · TICKET=cysr-1122-v0152-gate-1203 · DESIGN r3 §3·§7-4·§7-5) — 훅 명령 따옴표 · 바이트 동일 ·
 /// 옛 죽은 줄 정리. 파이썬 `test_hook_cmd_quote.py` 와 같은 golden vector 를 읽는다.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod hook_quote_tests {
+    // r8(master#8488b337 · #49c5f4ee): 머리 = 저장소 관례 `#[cfg(test)] mod`(production_slice 가 걷어 내는 꼴) + unix 한정은 안쪽 속성 —
+    //   종전 `#[cfg(all(test, unix))]` 는 걷히지 않아 시험 스폰 3곳이 운영 원시 스폰 동결표에 세어졌다(뜻 = 같음: 시험·unix 에서만 컴파일).
+    #![cfg(unix)]
     use super::*;
     use std::os::unix::ffi::OsStrExt;
 
@@ -16448,7 +16454,7 @@ mod hook_quote_tests {
             let pack = root.join(name).join(".cys/pack");
             let prog = "import importlib.util,sys\nspec=importlib.util.spec_from_file_location('pf',sys.argv[1])\n\
                         m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\nsys.stdout.write(m._cys_hook_cmd('x.sh'))";
-            let out = std::process::Command::new("python3")
+            let out = crate::python_command("python3")   // r8: 동봉 파이썬 직스폰 단일 팩토리(SEAL-1 · .pyc 봉인) — 직스폰 열거 관례
                 .args(["-c", prog])
                 .arg(&pf)
                 .env("CYS_PACK_DIR", &pack)
@@ -16497,7 +16503,7 @@ mod hook_quote_tests {
         let settings = root.join("settings.json");
         let h = &AWAKENING_HOOKS[0];
         let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
-        let user = serde_json::json!({"type": "command", "command": "sh /home/me/my-hook.sh"});
+        let user = serde_json::json!({"type": "command", "command": "sh /opt/u/my-hook.sh"});
         let body = serde_json::json!({"hooks": {h.event: [
             {"matcher": "x", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user.clone()]}
         ]}});
@@ -16511,7 +16517,7 @@ mod hook_quote_tests {
             .filter_map(|x| x["command"].as_str())
             .collect();
         assert!(!cmds.contains(&legacy.as_str()), "죽은 옛 줄이 남았다: {cmds:?}");
-        assert!(cmds.contains(&"sh /home/me/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
+        assert!(cmds.contains(&"sh /opt/u/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
         assert_eq!(arr[0]["matcher"], "x");
         assert_eq!(arr[0]["extra"], 1);
         let want = hook_command_for(&pack, h.script).unwrap();
@@ -16663,7 +16669,7 @@ mod hook_quote_tests {
 
     #[test]
     fn live_legacy_path_bytes_unchanged() {
-        for p in ["/home/a/.cys/pack", "/home/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
+        for p in ["/opt/t/a/.cys/pack", "/opt/t/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
             let pack = Path::new(p);
             assert_eq!(
                 hook_command_for(pack, "x.sh").unwrap(),

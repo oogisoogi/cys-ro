@@ -1337,47 +1337,93 @@ pub fn merge_desired_hooks(
     )
 }
 
-/// hook 명령의 **첫 단순 명령**이 실행하는 스크립트 경로(파이썬 `_hook_cmd_exec_target` 과 짝 · 검증 r2 고침 · codex 코드 2R
-/// 막음 2). 문법 = `[이름=값…] [env [-옵션…] [이름=값…]] <sh|bash|dash|zsh> [-옵션…] <스크립트> [인자…]` · 옵션에 `c`·`s` 가
-/// 있으면 None · 연산자 낱말(`;&|()<>` 만으로 된 것 · `2>/dev/null` 같은 붙은 꼴 포함)에서 끊는다.
+/// 엄격 낱말 분리(파이썬 `_hook_exec_words` 와 같은 규칙 · 검증 r3 고침 · codex 코드 3R ⓓⓖ): 공백·탭 구분 · 따옴표 밖 = 안전 ASCII
+/// (`A-Za-z0-9_./:@%+=,-`)·비ASCII 만 · `'…'` 그대로 · `"…"` 안에 `$`·백틱·역슬래시 없음 · 그 밖 글자·닫히지 않은 따옴표 = None.
+fn hook_exec_words(cmd: &str) -> Option<Vec<String>> {
+    const SAFE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-";
+    let cs: Vec<char> = cmd.chars().collect();
+    let (mut words, mut cur, mut i) = (Vec::new(), None::<String>, 0usize);
+    while i < cs.len() {
+        let c = cs[i];
+        if c == ' ' || c == '\t' {
+            if let Some(w) = cur.take() {
+                words.push(w);
+            }
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let j = cs[i + 1..].iter().position(|&x| x == c)? + i + 1;
+            let seg: String = cs[i + 1..j].iter().collect();
+            if c == '"' && seg.chars().any(|x| "$`\\".contains(x)) {
+                return None;
+            }
+            cur.get_or_insert_with(String::new).push_str(&seg);
+            i = j + 1;
+        } else if SAFE.contains(c) || !c.is_ascii() {
+            cur.get_or_insert_with(String::new).push(c);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    if let Some(w) = cur {
+        words.push(w);
+    }
+    Some(words)
+}
+
+/// 산 손 고침 줄의 실행 대상(파이썬 `_hook_cmd_exec_target` 과 같은 문법 · 같은 golden 표 `hook-exec-target-vectors.json` ·
+/// 검증 r3 고침 · codex 코드 3R · master#e8eb0b1f): `[이름=값…] [env [이름=값…]] <sh|bash|dash|zsh>(맨 이름·/bin/·/usr/bin/)
+/// [옵션…] <절대 리터럴 경로> [인자…]` · 옵션 = e·u·x 묶음 · `-o|+o errexit|nounset|pipefail|xtrace` · `--` 만 · env 옵션 없음 ·
+/// 경로 = `/` 시작 · 셸 메타 글자 없음. 그 밖 = None(불인정 → 손대지 않고 소망 줄을 붙인다).
 fn hook_cmd_exec_target(cmd: &str) -> Option<String> {
-    let words = crate::first_run_gates::split_shell_words(cmd);
-    let is_op = |w: &str| w.chars().any(|c| ";&|()<>".contains(c));
-    let seq: Vec<&str> = words.iter().map(String::as_str).take_while(|w| !is_op(w)).collect();
-    let is_assign = |w: &str| {
-        w.split_once('=').is_some_and(|(n, _)| {
+    let w = hook_exec_words(cmd)?;
+    let is_assign = |x: &str| {
+        x.split_once('=').is_some_and(|(n, _)| {
             let mut cs = n.chars();
             cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     };
-    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
     let mut i = 0;
-    while i < seq.len() && is_assign(seq[i]) {
+    while i < w.len() && is_assign(&w[i]) {
         i += 1;
     }
-    if i < seq.len() && base(seq[i]) == "env" {
+    if i < w.len() && (w[i] == "env" || w[i] == "/usr/bin/env") {
         i += 1;
-        while i < seq.len() && (seq[i].starts_with('-') || is_assign(seq[i])) {
-            i += if ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"].contains(&seq[i]) { 2 } else { 1 };
+        while i < w.len() && is_assign(&w[i]) {
+            i += 1;
         }
     }
-    if i >= seq.len() || !["sh", "bash", "dash", "zsh"].contains(&base(seq[i]).as_str()) {
+    let shell_ok = |x: &str| {
+        ["sh", "bash", "dash", "zsh"].iter().any(|s| x == *s || x == format!("/bin/{s}") || x == format!("/usr/bin/{s}"))
+    };
+    if i >= w.len() || !shell_ok(&w[i]) {
         return None;
     }
     i += 1;
-    while i < seq.len() && (seq[i].starts_with('-') || seq[i].starts_with('+')) && seq[i] != "-" && seq[i] != "+" {
-        let o = seq[i];
+    while i < w.len() && (w[i].starts_with('-') || w[i].starts_with('+')) {
+        let o = w[i].as_str();
         if o == "--" {
             i += 1;
             break;
         }
-        if !o.starts_with("--") && (o[1..].contains('c') || o[1..].contains('s')) {
+        if o == "-o" || o == "+o" {
+            if !w.get(i + 1).is_some_and(|v| ["errexit", "nounset", "pipefail", "xtrace"].contains(&v.as_str())) {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if o.chars().count() < 2 || o.chars().skip(1).any(|c| !"eux".contains(c)) {
             return None;
         }
-        i += if ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"].contains(&o) { 2 } else { 1 };
+        i += 1;
     }
-    seq.get(i).map(|w| w.to_string())
+    let t = w.get(i)?;
+    if !t.starts_with('/') || t.chars().any(|c| "*?[]{}()<>|&;$`\\~'\"".contains(c) || (c as u32) < 0x20) {
+        return None;
+    }
+    Some(t.clone())
 }
 
 /// ★검증 r1 고침(869 R-4 · master#bca8f8e2 규칙 · 파이썬 `_hook_cmd_accepts` 와 짝): 소망 글자와 다르지만 **지금 팩의 그
@@ -16640,20 +16686,14 @@ mod hook_quote_tests {
     /// 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다) · 실제 실행 꼴(env 접두·옵션·꼬리)은 인정. 파이썬과 같은 표.
     #[test]
     fn exec_target_not_mention() {
-        let p = "/p/hooks/x.sh";
-        for (c, want) in [
-            (format!("sh {p}"), Some(p)),
-            (format!("env MODE=1 sh {p} 2>/dev/null"), Some(p)),
-            (format!("A=1 bash -e {p} --x"), Some(p)),
-            (format!("sh -o pipefail {p}"), Some(p)),
-            (format!("sh \"{p}\""), Some(p)),
-            (format!("cat {p}"), None),
-            (format!("echo sh {p}"), None),
-            (format!("sh -c \"{p}\""), None),
-            (format!("true; sh {p}"), None),
-            (format!("sh -s < {p}"), None),
-        ] {
-            assert_eq!(hook_cmd_exec_target(&c).as_deref(), want, "{c}");
+        // 검증 r3: 파이썬과 같은 golden 표 한 벌(꼴 → 인정 경로/불인정)
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-exec-target-vectors.json")).unwrap();
+        let vec = doc["vectors"].as_array().unwrap();
+        assert!(vec.len() >= 40);
+        for v in vec {
+            let c = v["cmd"].as_str().unwrap().replace("{P}", "/p/hooks/x.sh");
+            assert_eq!(hook_cmd_exec_target(&c).as_deref(), v["target"].as_str(), "{}: {c}", v["name"]);
         }
         let root = tmp("mention");
         let pack = root.join("plain/pack");

@@ -238,7 +238,7 @@ class RegistrarSamplesR1(_PackEnv):
 
     def test_hand_edited_live_line_survives_no_duplicate(self):
         pack = self.make_pack("plain")
-        user = "sh %s 2>/dev/null" % os.path.join(pack, "hooks", "x.sh")
+        user = "A=1 sh -e %s" % os.path.join(pack, "hooks", "x.sh")   # r3: 리다이렉트 꼬리는 인정 문법 밖이라 인정 꼴로 바꿈
         got, ok = self.run_reg([user])
         self.assertEqual(got, [user], "산 손 고침 줄이 지워졌거나 소망이 덧붙어 두 번 돈다")
         self.assertTrue(ok, "손 고침 산 줄을 점검이 미등록으로 본다(영영 재등록 시도)")
@@ -303,7 +303,9 @@ class ExecTargetNotMentionR2(RegistrarSamplesR1):
         desired = PF._cys_hook_cmd("x.sh")
         bad = []
         for user in ("cat " + me, "echo " + me, "true " + me, "ls -l " + me, "sh -c 'echo " + me + "'",
-                     "true; sh " + me, "sh -s < " + me, "printf '%s' " + me):
+                     "true; sh " + me, "sh -s < " + me, "printf '%s' " + me,
+                     # 검증 r3(codex 3R): 실행 안 하는 옵션·env 옵션·깨진 따옴표·리다이렉트 꼬리 = 불인정 → 소망 줄
+                     "sh -n " + me, "bash --help " + me, "env -C /nope sh " + me, "sh '" + me, "sh " + me + " 2>/dev/null"):
             got, ok = self.run_reg([user])
             if got != [user, desired] or not ok:
                 bad.append((user, got))
@@ -312,7 +314,7 @@ class ExecTargetNotMentionR2(RegistrarSamplesR1):
     def test_real_execution_forms_accepted(self):
         pack = self.make_pack("plain")
         me = os.path.join(pack, "hooks", "x.sh")
-        for user in ("env MODE=1 sh " + me, "A=1 bash -e " + me + " --x", "sh " + me + " 2>/dev/null",
+        for user in ("env MODE=1 sh " + me, "A=1 bash -e " + me + " --x",
                      "sh -o pipefail " + me, 'sh "' + me + '"'):
             got, ok = self.run_reg([user])
             self.assertEqual(got, [user], user)
@@ -328,6 +330,34 @@ class ExecTargetNotMentionR2(RegistrarSamplesR1):
         with open(p, encoding="utf-8") as f:
             got = json.load(f)["statusLine"]["command"]
         self.assertEqual(got, "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(foreign), base))
+
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class ExecTargetGoldenR3(ExecTargetNotMentionR2):
+    """검증 r3 고침(codex 코드 3R · master#e8eb0b1f): 인정 문법 golden 표(Rust 와 공용) + `~`·`$HOME` 산 줄을 지우지 않음."""
+
+    test_mention_is_not_execution = test_real_execution_forms_accepted = test_statusline_foreign_same_name_preserved = None
+
+    def test_golden_table(self):
+        with open(os.path.join(SELF, "fixtures", "hook-exec-target-vectors.json"), encoding="utf-8") as f:
+            vec = json.load(f)["vectors"]
+        bad = [(v["name"], v["cmd"]) for v in vec
+               if PF._hook_cmd_exec_target(v["cmd"].replace("{P}", "/p/hooks/x.sh")) != v["target"]]
+        self.assertGreaterEqual(len(vec), 40)
+        self.assertEqual(bad, [])
+
+    def test_tilde_and_home_live_line_not_deleted(self):
+        """ⓔ: `sh ~/…`·`sh $HOME/…` 는 셸에선 산 줄 — 펼치지 않은 글자로 「죽음」 판정해 지우던 것을 닫음(손대지 않고 소망 줄)."""
+        pack = self.make_pack("plain")
+        home = os.path.dirname(os.path.dirname(pack))            # <root>/plain = HOME 로 쓰면 ~/.cys/pack/hooks/x.sh 가 실재
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old_home) if old_home else os.environ.pop("HOME", None))
+        desired = PF._cys_hook_cmd("x.sh")
+        for user in ("sh ~/.cys/pack/hooks/x.sh", "sh $HOME/.cys/pack/hooks/x.sh"):
+            got, ok = self.run_reg([user])
+            self.assertEqual(got, [user, desired], user)
+            self.assertTrue(ok, user)
 
 
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")

@@ -1,0 +1,235 @@
+{
+ "_doc": "검증 r3 고침(codex 코드 3R · master#e8eb0b1f): 산 손 고침 줄 인정 문법의 golden 표 — 파이썬 _hook_cmd_exec_target · Rust hook_cmd_exec_target 이 같은 표를 읽는다. {P} = /p/hooks/x.sh. target = 인정해 실행 대상으로 보는 경로 · null = 불인정(손대지 않고 소망 줄을 붙임 · 지우지도 않음).",
+ "vectors": [
+  {
+   "name": "인정 0",
+   "cmd": "sh {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 1",
+   "cmd": "sh '{P}'",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 2",
+   "cmd": "sh \"{P}\"",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 3",
+   "cmd": "env MODE=1 sh {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 4",
+   "cmd": "A=1 bash -e {P} --x",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 5",
+   "cmd": "sh -o pipefail {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 6",
+   "cmd": "bash -eux {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 7",
+   "cmd": "sh -- {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 8",
+   "cmd": "/bin/sh {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 9",
+   "cmd": "/usr/bin/env A=1 /bin/bash -o errexit -x {P}",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 10",
+   "cmd": "sh -e -u {P} arg1 'arg 2'",
+   "target": "/p/hooks/x.sh"
+  },
+  {
+   "name": "인정 빈칸 경로",
+   "cmd": "sh '/p d/hooks/x.sh'",
+   "target": "/p d/hooks/x.sh"
+  },
+  {
+   "name": "인정 한글 경로",
+   "cmd": "sh /p/홈/hooks/x.sh",
+   "target": "/p/홈/hooks/x.sh"
+  },
+  {
+   "name": "ⓐ 읽기만(-n)",
+   "cmd": "sh -n {P}",
+   "target": null
+  },
+  {
+   "name": "ⓐ 묶음 속 n",
+   "cmd": "sh -en {P}",
+   "target": null
+  },
+  {
+   "name": "ⓐ -x -n",
+   "cmd": "sh -x -n {P}",
+   "target": null
+  },
+  {
+   "name": "ⓑ --help",
+   "cmd": "bash --help {P}",
+   "target": null
+  },
+  {
+   "name": "ⓑ --version",
+   "cmd": "bash --version {P}",
+   "target": null
+  },
+  {
+   "name": "ⓑ 모르는 긴 옵션",
+   "cmd": "bash --norc {P}",
+   "target": null
+  },
+  {
+   "name": "ⓑ -o 허용 밖",
+   "cmd": "sh -o posix {P}",
+   "target": null
+  },
+  {
+   "name": "ⓑ -i",
+   "cmd": "bash -i {P}",
+   "target": null
+  },
+  {
+   "name": "ⓒ env -C",
+   "cmd": "env -C /nope sh {P}",
+   "target": null
+  },
+  {
+   "name": "ⓒ env -i",
+   "cmd": "env -i sh {P}",
+   "target": null
+  },
+  {
+   "name": "ⓒ env -u",
+   "cmd": "env -u X sh {P}",
+   "target": null
+  },
+  {
+   "name": "ⓓ 작은따옴표 안 닫힘",
+   "cmd": "sh '{P}",
+   "target": null
+  },
+  {
+   "name": "ⓓ 큰따옴표 안 닫힘",
+   "cmd": "sh \"{P}",
+   "target": null
+  },
+  {
+   "name": "ⓔ ~",
+   "cmd": "sh ~/x/hooks/x.sh",
+   "target": null
+  },
+  {
+   "name": "ⓔ $HOME",
+   "cmd": "sh $HOME/hooks/x.sh",
+   "target": null
+  },
+  {
+   "name": "ⓔ \"$HOME\"",
+   "cmd": "sh \"$HOME/hooks/x.sh\"",
+   "target": null
+  },
+  {
+   "name": "ⓕ 상대",
+   "cmd": "sh hooks/x.sh",
+   "target": null
+  },
+  {
+   "name": "ⓕ ./",
+   "cmd": "sh ./hooks/x.sh",
+   "target": null
+  },
+  {
+   "name": "ⓖ 따옴표 안 ()",
+   "cmd": "sh '/p/(a)/hooks/x.sh'",
+   "target": null
+  },
+  {
+   "name": "ⓖ 따옴표 안 &",
+   "cmd": "sh '/p/a&b/hooks/x.sh'",
+   "target": null
+  },
+  {
+   "name": "ⓖ 따옴표 안 ;",
+   "cmd": "sh '/p/a;b/hooks/x.sh'",
+   "target": null
+  },
+  {
+   "name": "리다이렉트 꼬리(r3 인정 → r4 불인정)",
+   "cmd": "sh {P} 2>/dev/null",
+   "target": null
+  },
+  {
+   "name": "; 꼬리",
+   "cmd": "sh {P}; echo",
+   "target": null
+  },
+  {
+   "name": "언급 cat",
+   "cmd": "cat {P}",
+   "target": null
+  },
+  {
+   "name": "언급 echo",
+   "cmd": "echo {P}",
+   "target": null
+  },
+  {
+   "name": "언급 true",
+   "cmd": "true {P}",
+   "target": null
+  },
+  {
+   "name": "언급 ls -l",
+   "cmd": "ls -l {P}",
+   "target": null
+  },
+  {
+   "name": "언급 -c 문자열",
+   "cmd": "sh -c 'echo {P}'",
+   "target": null
+  },
+  {
+   "name": "언급 앞 명령 뒤",
+   "cmd": "true; sh {P}",
+   "target": null
+  },
+  {
+   "name": "언급 -s <",
+   "cmd": "sh -s < {P}",
+   "target": null
+  },
+  {
+   "name": "언급 printf",
+   "cmd": "printf '%s' {P}",
+   "target": null
+  },
+  {
+   "name": "글롭 낱말",
+   "cmd": "sh /p/*/hooks/x.sh",
+   "target": null
+  },
+  {
+   "name": "백슬래시",
+   "cmd": "sh /p/a\\ b/hooks/x.sh",
+   "target": null
+  }
+ ]
+}

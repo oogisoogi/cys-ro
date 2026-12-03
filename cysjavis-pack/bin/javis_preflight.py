@@ -1390,6 +1390,10 @@ def _hook_writer_form_path(cmd, script_name):
     head, path = toks
     if not path.replace("\\", "/").endswith("/hooks/" + script_name):
         return None
+    # 검증 r3(codex 3R ⓔ): 우리 writer 는 늘 펼침 없는 절대 경로를 쓴다 — `~`·`$`·백틱·상대 경로는 우리 정확 꼴이 아니다
+    #   (셸에선 산 줄일 수 있다 → 바꿔 끼우지 않고 손대지 않음).
+    if any(c in path for c in "~$`") or not re.match(r"(/|[A-Za-z]:/)", path.replace("\\", "/")):
+        return None
     if head == "sh":
         forms = ("sh " + path, "sh '" + path.replace("'", "'\"'\"'") + "'")
     elif os.path.basename(head.replace("\\", "/")).lower() in ("bash", "bash.exe") and '"' not in path:
@@ -1401,44 +1405,85 @@ def _hook_writer_form_path(cmd, script_name):
 
 
 HOOK_EXEC_SHELLS = ("sh", "bash", "dash", "zsh")
+# ★검증 r3 고침(codex 코드 3R · master#e8eb0b1f): 산 손 고침 줄 인정 = 「본문을 실행한다고 아는 꼴」 만(허용 목록 · 종전 =
+#   c·s 없는 옵션이면 실행으로 봄 → `sh -n`·`--help`·`env -C` 같은 실행 안 하는 꼴을 산 줄로 인정해 소망 줄 미등록 = 훅 0회).
+#   Rust `hook_cmd_exec_target` 과 같은 문법 · 같은 golden 표(tests/fixtures/hook-exec-target-vectors.json).
+HOOK_EXEC_SAFE_ASCII = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-")
+HOOK_EXEC_O_VALUES = frozenset({"errexit", "nounset", "pipefail", "xtrace"})
+HOOK_EXEC_PATH_META = frozenset("*?[]{}()<>|&;$`\\~'\"\n\r\t")
+
+
+def _hook_exec_words(cmd):
+    """엄격 낱말 분리(두 언어 같은 규칙): 공백·탭 구분 · 따옴표 밖 = 안전 ASCII·비ASCII 글자만 · `'…'` 그대로 · `"…"` 안에
+    `$`·백틱·역슬래시 없음. 그 밖 글자(연산자·리다이렉트·`$`·`~`·역슬래시…)나 닫히지 않은 따옴표 = None(불인정)."""
+    words, cur, i, n = [], None, 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c in " \t":
+            if cur is not None:
+                words.append(cur)
+                cur = None
+            i += 1
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            cur = (cur or "") + cmd[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            j = cmd.find('"', i + 1)
+            if j < 0 or any(x in cmd[i + 1:j] for x in "$`\\"):
+                return None
+            cur = (cur or "") + cmd[i + 1:j]
+            i = j + 1
+        elif c in HOOK_EXEC_SAFE_ASCII or ord(c) > 127:
+            cur = (cur or "") + c
+            i += 1
+        else:
+            return None
+    if cur is not None:
+        words.append(cur)
+    return words
 
 
 def _hook_cmd_exec_target(cmd):
-    """이 hook 명령의 **첫 단순 명령**이 실행하는 스크립트 파일 경로 · 아니면 None(검증 r2 고침 · codex 코드 2R 막음 2 —
-    종전 = 명령 어디든 경로가 **언급**되면 실행으로 봤다: `cat <경로>`·`echo <경로>` 도 산 줄로 인정 → 소망 줄이 안 들어가
-    훅이 조용히 빠졌다). 문법 = `[이름=값…] [env [-옵션…] [이름=값…]] <sh|bash|dash|zsh> [-옵션…] <스크립트> [인자…]` ·
-    옵션에 `c`(문자열 실행)·`s`(표준 입력) 가 있으면 None · 첫 연산자(`;&|()<>`)에서 끊는다. Rust `hook_cmd_exec_target` 과 짝."""
-    try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        toks = list(lex)
-    except ValueError:
+    """인정 문법 `[이름=값…] [env [이름=값…]] <sh|bash|dash|zsh>(맨 이름 · /bin/ · /usr/bin/) [옵션…] <절대 리터럴 경로> [인자…]`
+    이면 그 경로 · 아니면 None. 옵션 = `-`/`+` 뒤 e·u·x 묶음 · `-o|+o errexit|nounset|pipefail|xtrace` · `--` 만(그 밖 하나라도 =
+    None) · env 옵션 없음 · 경로 = `/` 로 시작 · 셸 메타 글자(`*?[]{}()<>|&;$`·백틱·역슬래시·`~`·따옴표) 없음(펼침 없는 글자 그대로)."""
+    w = _hook_exec_words(cmd if isinstance(cmd, str) else "")
+    if not w:
         return None
-    seq = []
-    for t in toks:
-        if t and set(t) <= set(";&|()<>"):
-            break
-        seq.append(t)
-    i, n = 0, len(seq)
     assign = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-    while i < n and assign.match(seq[i]):
+    i, n = 0, len(w)
+    while i < n and assign.match(w[i]):
         i += 1
-    if i < n and os.path.basename(seq[i]) == "env":
+    if i < n and w[i] in ("env", "/usr/bin/env"):
         i += 1
-        while i < n and (seq[i].startswith("-") or assign.match(seq[i])):
-            i += 2 if seq[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") else 1
-    if i >= n or os.path.basename(seq[i]) not in HOOK_EXEC_SHELLS:
+        while i < n and assign.match(w[i]):
+            i += 1
+    shells = set(HOOK_EXEC_SHELLS) | {"/bin/" + x for x in HOOK_EXEC_SHELLS} | {"/usr/bin/" + x for x in HOOK_EXEC_SHELLS}
+    if i >= n or w[i] not in shells:
         return None
     i += 1
-    while i < n and seq[i].startswith(("-", "+")) and seq[i] not in ("-", "+"):
-        o = seq[i]
+    while i < n and w[i][:1] in ("-", "+"):
+        o = w[i]
         if o == "--":
             i += 1
             break
-        if not o.startswith("--") and ("c" in o[1:] or "s" in o[1:]):
+        if o in ("-o", "+o"):
+            if i + 1 >= n or w[i + 1] not in HOOK_EXEC_O_VALUES:
+                return None
+            i += 2
+            continue
+        if len(o) < 2 or any(c not in "eux" for c in o[1:]):
             return None
-        i += 2 if o in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") else 1
-    return seq[i] if i < n else None
+        i += 1
+    if i >= n:
+        return None
+    t = w[i]
+    if not t.startswith("/") or any(c in HOOK_EXEC_PATH_META or ord(c) < 0x20 for c in t):
+        return None
+    return t
 
 
 def _hook_user_variant_live(cmd, script_name, pack_hooks_prefix):

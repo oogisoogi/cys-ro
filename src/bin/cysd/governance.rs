@@ -35226,6 +35226,51 @@ mod tests {
         assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "a Home-moved draft under a labelled border must keep its count");
         assert_eq!(emptydraft_resets(&daemon), 0);
     }
+
+    /// ★r3(codex 2R 5번 · 866 r2 Y1·Y6) 카드 1 판독 × 카드 2 리셋을 한 시험에서: 첫 마커 행·윗선이 화면 밖으로 밀리고 아래 테두리·상태줄도 없는
+    /// 긴 사람 초안(마지막 행 = 들여쓴 빈 `❯`)이 빈 큐 좌석에 떠 있으면 stale 계수를 지우지 않는다 — 고치기 전(50a4c3cfd)엔
+    /// `composer_edit_region_empty` 가 「빔」 이라 두 틱 뒤 계수 0(사람 초안 보호 계수 소거 → 다음 배달이 초안에 붙음).
+    /// ⓐ Y1 꼴(들여쓴 초안 행만 화면 머리까지) ⓑ Y6 꼴(첫 col 0 행 = 2.1.335 의 잘린 입력창 윗선 `─── ↑ 26 more ─…`).
+    /// 대조(유휴 보존 · 원작자 핀의 꼴): 들여쓴 빈 `❯` 위 첫 col 0 행이 상태줄이면 종전대로 지운다.
+    fn paint_cut_borderless(s: &Arc<crate::state::Surface>, top: Option<&str>, rows: &[&str]) {
+        let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+        p.process(b"\x1b[2J\x1b[H");
+        if let Some(t) = top {
+            p.process(format!("{t}\r\n").as_bytes());
+        }
+        for r in rows {
+            p.process(format!("{r}\r\n").as_bytes());
+        }
+        p.process("  ❯\u{a0}".as_bytes());
+    }
+
+    #[test]
+    fn v0152r3_emptydraft_cut_borderless_long_draft_keeps_the_count() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152r3-ed-cut");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let draft = ["  draft line 0", "  draft line 1", "  draft line 2", "  draft line 3", "  draft line 4", "  draft line 5"];
+        let cut_top = format!("\u{2500}\u{2500}\u{2500} \u{2191} 26 more {} v0152fixture \u{2500}", "\u{2500}".repeat(80 - 34));
+        for (i, (why, top)) in [("Y1: indented draft rows up to the screen head", None), ("Y6: 2.1.335 cut input top border", Some(cut_top.as_str()))]
+            .into_iter()
+            .enumerate()
+        {
+            let (daemon, s) = emptydraft_seat(&format!("v0152r3-ed-cut-{i}"));
+            paint_cut_borderless(&s, top, &draft);
+            let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+            assert_eq!(
+                emptydraft_two_ticks(&daemon, &s),
+                before,
+                "{why}: a human draft must keep its count · screen={:?}",
+                s.parser.lock().unwrap().screen().contents().trim_end()
+            );
+            assert_eq!(emptydraft_resets(&daemon), 0, "{why}: no reset event");
+        }
+        let (daemon, s) = emptydraft_seat("v0152r3-ed-cut-control");
+        let got = emptydraft_on_screen(&daemon, &s, || paint_cut_borderless(&s, None, &["  prior output row", "? for shortcuts"]));
+        assert_eq!(got, (0, 0, 1), "control: indented empty glyph under a col-0 status row still resets · screen={:?}",
+                   s.parser.lock().unwrap().screen().contents().trim_end());
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

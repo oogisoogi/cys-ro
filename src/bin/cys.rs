@@ -40202,7 +40202,8 @@ mod tests {
         fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", argv_file.display())).unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
         let (line, _) = render_launch("codex --no-daemon --dangerously-bypass-approvals-and-sandbox", &[]);
-        let phr = "/Users/a b/.cys/path-helper-root/h'1";
+        // ★r4(H-SECRET-1): 더미 경로는 /Users 밖 — 시험이 붙드는 것(공백·작은따옴표가 든 경로)은 그대로.
+        let phr = "/tmp/a b/.cys/path-helper-root/h'1";
         let py = "/Applications/App With Spaces.app/Contents/Resources/runtime/python/bin/python3";
         let tail = ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox"];
         let flag = |n: &str, v: &str| vec!["-c".to_string(), format!("shell_environment_policy.set.{n}='''{v}'''")];

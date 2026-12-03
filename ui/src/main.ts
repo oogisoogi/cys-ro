@@ -328,6 +328,7 @@ import {
 // ★U6(0.14.41) 모달 층 판정 — 모달·팔레트가 떠 있으면 xterm 에 포커스를 주지 않는다(작성 중 키가 pane 으로 새지 않게).
 //   (1.1.8) 원작자 피드백 창(feedbackmodal)은 받지 않았다 — 이 판정은 우리 피드백 창(.modal-overlay)에도 같이 걸린다.
 import { armDeferredPaneFocus, modalLayerOpen } from "./modalguard";
+import { beginInlineRename, inlineRenameOpen, inlineRenameTarget, renameBlocksRebuild } from "./inlinerename"; // (cysr-1122-v0152-ui · 카드 6) 이름 바꾸기는 주인이 끝낸다(원작자 0.15.2 순수부 · 판정)
 import { activityExpiryMs, applyDotPaint, HIDDEN_DOT, projectActivity, RoleActivityStore } from "./roleactivity"; // ★F-01 역할 점 활동 표시(순수 판정·바뀐 것만 칠하기)
 import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-01 끝점별 소유 원 호출 · 응답별 독립 투영
 import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
@@ -4676,8 +4677,13 @@ function setFocus(sid: number) {
   // ★U6(0.14.41 · 반박 D2 blocking): 모달·팔레트가 떠 있으면 xterm 에 키보드 포커스를 주지 않는다.
   // 3초 틱의 자동 입양·surface.exited 가 여기를 부르면, 사용자가 모달 입력칸에 쓰던 글과 Enter 가
   // 뒤에 가려진 pane(주로 마스터) PTY 로 들어갔다. 표시(focused)·focusedSid 는 그대로 갱신한다.
-  if (!modalLayerOpen(document)) panes.get(key)?.term.focus();
-  else deferPaneFocusUntilModalsClose();
+  // (cysr-1122-v0152-ui · 카드 6 · 원작자 0.15.2 S1 수정3) 카드·그룹 이름을 고치는 중에도 터미널에 키보드를 주지 않는다 — 3초 틱의
+  //   자동 입양·좌석 종료가 여기를 부르면 이름 칸이 blur 로 끝나 치던 데까지만 저장되고 뒤 글자는 pane 으로 샜다. 표시·선택은 그대로
+  //   갱신하고, 이름이 끝나면 restorePaneFocusAfterRename 이 키보드를 돌려준다. 안쪽 두 줄(모달 가드)은 글자 그대로다.
+  if (!inlineRenameOpen(document)) {
+    if (!modalLayerOpen(document)) panes.get(key)?.term.focus();
+    else deferPaneFocusUntilModalsClose();
+  }
   updateFtRoot(); // 파일 트리가 열려 있으면 선택한 surface의 폴더로 전환
 }
 
@@ -5711,7 +5717,9 @@ function renderWsTabs() {
   // (v116-ui-close · Fable 적대 2R) 탭 이름을 고치는 중이면 다시 그리지 않는다 — innerHTML 을 비우면 편집 중인
   //   글자가 확정(blur) 없이 사라진다. 10초 주기 사이드바 갱신·본부 판정 갱신이 모두 이 함수를 부른다(창 제목 쪽
   //   isContentEditable 가드와 같은 계약). 편집이 끝나면 확정 처리기가 render() 로 다시 그린다.
-  if (bar.querySelector('.ws-name[contenteditable="true"]')) return;
+  // (cysr-1122-v0152-ui · 카드 6) 종전 가드는 카드 칸(.ws-name)만 봐서 **그룹 이름**을 고치는 중에도 목록을 지웠다 → 카드·그룹 공통
+  //   표식(data-inline-rename)으로 묻는다. 낡은 표식(포커스를 잃었고 창은 앞)은 막지 않는다(inlinerename.ts 불변식 1 · 자가 회복).
+  if (renameBlocksRebuild(bar, document.activeElement, document.hasFocus())) return;
   bar.innerHTML = "";
   // ★(C2) 계정 표는 이 렌더에서 한 번 — 실패해도 탭은 그대로(계정 줄만 빠진다 · buildWsAcctLine 의 try 가 받는다).
   try {
@@ -5831,30 +5839,26 @@ function buildTab(ws: Workspace): HTMLElement {
     }
     startWsDrag(e, ws.id); // 4px 임계 초과 시에만 재정렬 드래그(단순 클릭은 위 전환만)
   });
-  let shownBeforeRename = "";
   const startRename = () => {
     // WKWebView에서 prompt()는 무동작 — 인라인 편집
-    shownBeforeRename = (label.textContent || "").trim();
-    label.contentEditable = "true";
-    label.focus();
-    const sel = window.getSelection();
-    sel?.selectAllChildren(label);
-    const onKey = (ke: KeyboardEvent) => {
-      if (ke.key === "Enter") {
-        ke.preventDefault();
-        label.blur();
-      }
-    };
-    const commit = () => {
-      label.removeEventListener("keydown", onKey); // rename마다 리스너 누적 방지
-      label.contentEditable = "false";
-      const name = (label.textContent || "").trim();
-      // 이름을 지우면 미정 표시로 복귀 · (D4 #4) 자동 이름(본부·새 화면)을 그대로 두면 저장값도 미정 그대로
-      ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
-      render();
-    };
-    label.addEventListener("blur", commit, { once: true });
-    label.addEventListener("keydown", onKey);
+    // (cysr-1122-v0152-ui · 카드 6 · 원작자 0.15.2 S1 수정3) 끝내는 것은 주인뿐이다(Enter · 앱 안 다른 곳 클릭 = 확정 / Escape = 취소 ·
+    //   한글 조합을 확정하는 Enter 는 다음 박자에 확정). 재렌더·상태 이벤트·터미널 포커스·창이 뒤로 가는 것은 끝내지 못한다 — 규칙의
+    //   정의처는 inlinerename.ts. 카드는 renderWsTabs 마다 새로 지어지므로, 우클릭 메뉴가 떠 있는 사이 목록이 다시 지어졌으면 이
+    //   클로저의 label 은 화면에서 떨어진 옛 칸이다 → 같은 워크스페이스의 **지금 화면에 있는** 이름 칸에서 연다.
+    const el = label.isConnected ? label : liveWsNameLabel(ws.id);
+    if (!el || el.isContentEditable) return; // 카드가 없거나 · 이미 고치는 중(더블클릭·메뉴 중복)
+    const shownBeforeRename = (el.textContent || "").trim();
+    beginInlineRename(el, {
+      windowFocused: () => document.hasFocus(),
+      later: (fn) => void setTimeout(fn, 0),
+      selectAll: () => window.getSelection()?.selectAllChildren(el),
+      onDone: (commit, name) => {
+        // 이름을 지우면 미정 표시로 복귀 · (D4 #4) 자동 이름(본부·새 화면)을 그대로 두면 저장값도 미정 그대로 · 취소 = 이름 무변경
+        if (commit) ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
+        render(); // 확정·취소 모두 — 고치는 동안 밀린 탭 신호를 여기서 한 번에 반영한다
+        restorePaneFocusAfterRename();
+      },
+    });
   };
   label.addEventListener("dblclick", startRename);
   tab.addEventListener("contextmenu", (e) => {
@@ -6017,6 +6021,7 @@ function buildGroupSection(g: GroupMeta): HTMLElement {
   name.textContent = g.name;
   // 헤더 이름 클릭 = anchor focus(부서 그룹) / 첫 멤버 focus(일반 그룹)
   name.addEventListener("click", () => {
+    if (name.isContentEditable) return; // (cysr-1122-v0152-ui · 카드 6) 이름을 고치는 중의 클릭은 커서 이동이다 — 워크스페이스를 바꾸지 않는다
     const anchor = anchorWsOf(g) ?? workspaces.find((w) => w.groupId === g.id);
     if (anchor) {
       activeWs = workspaces.indexOf(anchor);
@@ -6133,25 +6138,42 @@ function startGroupRename(g: GroupMeta) {
   const idx = renderedG.indexOf(g);
   const label = idx >= 0 ? heads[idx]?.querySelector<HTMLElement>(".ws-group-name") : null;
   if (!label) return;
-  label.contentEditable = "true";
-  label.focus();
-  const sel = window.getSelection();
-  sel?.selectAllChildren(label);
-  const onKey = (ke: KeyboardEvent) => {
-    if (ke.key === "Enter") {
-      ke.preventDefault();
-      label.blur();
-    }
-  };
-  const commit = () => {
-    label.removeEventListener("keydown", onKey); // rename마다 리스너 누적 방지
-    label.contentEditable = "false";
-    const name = (label.textContent || "").trim();
-    g.name = name || "그룹"; // 이름을 지우면 기본명으로 복귀
-    render();
-  };
-  label.addEventListener("blur", commit, { once: true });
-  label.addEventListener("keydown", onKey);
+  // (cysr-1122-v0152-ui · 카드 6) 카드와 같은 규칙(inlinerename.ts) — 같은 #ws-tabs 안이라 같은 원인으로 닫혔다.
+  if (label.isContentEditable) return; // 이미 고치는 중
+  beginInlineRename(label, {
+    windowFocused: () => document.hasFocus(),
+    later: (fn) => void setTimeout(fn, 0),
+    selectAll: () => window.getSelection()?.selectAllChildren(label),
+    onDone: (commit, name) => {
+      if (commit) g.name = name || "그룹"; // 이름을 지우면 기본명으로 복귀 · 취소 = 이름 무변경
+      render();
+      restorePaneFocusAfterRename();
+    },
+  });
+}
+
+/** (cysr-1122-v0152-ui · 카드 6) 워크스페이스 카드의 이름 칸 — **지금 화면에 있는** 것(카드는 renderWsTabs 마다 새로 지어지므로 id 로 찾는다 · 그룹 안 카드 포함). 없으면 null. */
+function liveWsNameLabel(wsId: number): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`#ws-tabs .ws-tab[data-ws-id="${wsId}"] .ws-name`);
+}
+
+// (cysr-1122-v0152-ui · 카드 6 · VERIFY-ui R1) 열린 카드·그룹 이름 편집을 확정한다 — 전역 단축키가 화면을 바꾸기 전에(좌석 제목의 endPaneTitleEdit 와 같은 꼴).
+//   blur 처리기(inlinerename.ts onBlur)가 확정한다: 칸이 포커스를 가졌으면 진짜 blur, 아니면(낡은 표식) blur 사건만 보낸다. 열린 편집이 없으면 아무 일도 없다.
+function endInlineRename(): void {
+  const el = inlineRenameTarget(document) as HTMLElement | null;
+  if (!el) return;
+  if (document.activeElement === el) el.blur();
+  else el.dispatchEvent(new FocusEvent("blur"));
+}
+
+// (cysr-1122-v0152-ui · 카드 6) 이름 바꾸기가 끝난 뒤 키보드를 포커스 pane 에 돌려준다. 고치는 동안에는 setFocus 가 터미널 포커스를 참으므로
+//   (다른 카드를 눌러 끝낸 경우 · 고치는 중에 온 자동 입양·좌석 종료) 끝난 뒤 아무 칸도 키보드를 갖지 못한 채 남는다. 다음 박자에(끝낸 클릭의
+//   기본 동작이 포커스를 옮긴 뒤) **아무도 포커스를 갖지 않았을 때만** 준다 — 주인이 방금 누른 입력 칸은 빼앗지 않는다(deferPaneFocusUntilModalsClose 와 같은 규칙).
+function restorePaneFocusAfterRename(): void {
+  setTimeout(() => {
+    const a = document.activeElement;
+    if ((a == null || a === document.body) && focusedSid != null && !inlineRenameOpen(document)) setFocus(focusedSid);
+  }, 0);
 }
 
 // 06: 그룹 삭제(파괴적) — WKWebView confirm() 무동작이라 2-click 확인 패턴(ws close 차용).
@@ -9481,8 +9503,12 @@ function confirmModal(
 function purgeConfirmModal(
   name: string,
   info: { sizeHuman: string; mtime: string; isLast: boolean; exists: boolean },
+  cardName = "",
 ): Promise<boolean> {
   return new Promise((resolve) => {
+    // (cysr-1122-v0152-ui · 카드 7 · 원작자 0.15.2 S1 M4) 카드에 보이는 이름(cardName)이 등록 이름(name)과 다르면 창은 부서를 카드 이름으로
+    //   먼저 부르고 등록 이름을 그 옆에 둔다 — 같으면(또는 안 넘기면) 종전 글 그대로. 입력할 이름·판정·지우는 대상은 그대로 name 이다.
+    const other = cardName !== "" && cardName !== name;
     const ov = document.createElement("div");
     ov.className = "modal-overlay";
     const notice = [
@@ -9494,7 +9520,9 @@ function purgeConfirmModal(
       "삭제되는 것: 부서 데몬 종료 + 대화기억·pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.",
       info.isLast ? "⚠ 이 부서가 마지막입니다 — 삭제 시 CEO가 표준 master로 강등됩니다." : "",
       "복구: 즉시 삭제가 아니라 ~/.local/state/cys-trash/ 로 격리 보관되어 되돌릴 수 있습니다. " + trashKeepNotice(IS_WINDOWS), // 윈 = 휴지통 삭제 꺼짐 · 저절로 지워지지도 않음(cysr-1110-counsel-off ⓒ)
-      `계속하려면 아래에 부서명 "${name}" 을 정확히 입력하세요.`,
+      other
+        ? `계속하려면 아래에 카드 "${cardName}" 의 등록 이름 "${name}" 을 정확히 입력하세요(카드 이름이 아니라 등록 이름입니다).`
+        : `계속하려면 아래에 부서명 "${name}" 을 정확히 입력하세요.`,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -9504,7 +9532,9 @@ function purgeConfirmModal(
       `<div class="modal-hint" aria-live="polite"></div>` +
       `<div class="modal-btns"><button class="modal-no">취소</button>` +
       `<button class="modal-yes" disabled>완전 삭제</button></div></div>`;
-    (ov.querySelector("h3") as HTMLElement).textContent = `부서 "${name}" 완전 삭제(부활 차단)`;
+    (ov.querySelector("h3") as HTMLElement).textContent = other
+      ? `부서 "${cardName}" (등록 이름 "${name}") 완전 삭제(부활 차단)`
+      : `부서 "${name}" 완전 삭제(부활 차단)`;
     (ov.querySelector(".modal-label") as HTMLElement).textContent = notice;
     const inp = ov.querySelector(".modal-input") as HTMLInputElement;
     const yes = ov.querySelector(".modal-yes") as HTMLButtonElement;
@@ -9585,7 +9615,7 @@ async function purgeDept(ws: Workspace) {
     mtime,
     isLast: !!info.is_last, // ①: 판독 실패면 null → 강등 고지 없음(미상을 「마지막」 으로 읽지 않는다)
     exists: !!info.exists,
-  });
+  }, wsLabel(ws)); // (카드 7) 셋째 인자 = 카드에 **보이는** 이름(wsLabel = 카드 label 과 같은 판정 · 이름 없는 탭이면 본부/새 화면) — 창이 부르는 이름일 뿐, 입력할 이름(nm)·지우는 대상(socket)은 그대로
   if (!ok) return;
   // ★[F3-R TOCTOU] 진입 가드는 모달 '전'이라, 부서명 타이핑 모달이 열려 있던 수초간 checkVersionSkew
   // 타이머/수동 restart가 rotatingDaemon을 잡았을 수 있다. 모달 확인 직후·집행 직전에 재확인한다.
@@ -12489,7 +12519,12 @@ window.addEventListener("keydown", (e) => {
   if (seatShortcutBlocked(e.key, workRuntimeWanted())) return void e.preventDefault();
   // (ChatGPT F4) 좌석 이름 편집 중 — 아래가 처리하는 단축키면 편집을 먼저 확정한다(blur → 확정 처리기 → 밀린 render 1회) · 그래야 단축키가 바꾼 화면이
   //   이름 편집에 묶여 옛 화면으로 남지 않는다(focus_gate ⑮ ⌘T). 편집 칸의 글자 단축키(⌘A·⌘C·⌘V·⌘Z 등)는 건드리지 않는다.
-  if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) endPaneTitleEdit();
+  //   (cysr-1122-v0152-ui · 카드 6 · VERIFY-ui R1) 카드·그룹 이름 편집도 같은 규칙 — 편집이 이제 저절로 닫히지 않으므로, 확정하지 않으면 ⌘T 로 생긴
+  //   새 좌석이 키보드를 못 받고(setFocus 가 편집 중엔 참는다) 새 좌석에 친다고 생각한 글자가 이름 칸에 들어갔다.
+  if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) {
+    endPaneTitleEdit();
+    endInlineRename();
+  }
   if (e.key === "k") {
     // 07: ⌘K — Command Palette 기동(미사용 키, 충돌 없음)
     e.preventDefault();

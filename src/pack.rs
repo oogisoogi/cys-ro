@@ -1337,6 +1337,49 @@ pub fn merge_desired_hooks(
     )
 }
 
+/// hook 명령의 **첫 단순 명령**이 실행하는 스크립트 경로(파이썬 `_hook_cmd_exec_target` 과 짝 · 검증 r2 고침 · codex 코드 2R
+/// 막음 2). 문법 = `[이름=값…] [env [-옵션…] [이름=값…]] <sh|bash|dash|zsh> [-옵션…] <스크립트> [인자…]` · 옵션에 `c`·`s` 가
+/// 있으면 None · 연산자 낱말(`;&|()<>` 만으로 된 것 · `2>/dev/null` 같은 붙은 꼴 포함)에서 끊는다.
+fn hook_cmd_exec_target(cmd: &str) -> Option<String> {
+    let words = crate::first_run_gates::split_shell_words(cmd);
+    let is_op = |w: &str| w.chars().any(|c| ";&|()<>".contains(c));
+    let seq: Vec<&str> = words.iter().map(String::as_str).take_while(|w| !is_op(w)).collect();
+    let is_assign = |w: &str| {
+        w.split_once('=').is_some_and(|(n, _)| {
+            let mut cs = n.chars();
+            cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
+    let mut i = 0;
+    while i < seq.len() && is_assign(seq[i]) {
+        i += 1;
+    }
+    if i < seq.len() && base(seq[i]) == "env" {
+        i += 1;
+        while i < seq.len() && (seq[i].starts_with('-') || is_assign(seq[i])) {
+            i += if ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"].contains(&seq[i]) { 2 } else { 1 };
+        }
+    }
+    if i >= seq.len() || !["sh", "bash", "dash", "zsh"].contains(&base(seq[i]).as_str()) {
+        return None;
+    }
+    i += 1;
+    while i < seq.len() && (seq[i].starts_with('-') || seq[i].starts_with('+')) && seq[i] != "-" && seq[i] != "+" {
+        let o = seq[i];
+        if o == "--" {
+            i += 1;
+            break;
+        }
+        if !o.starts_with("--") && (o[1..].contains('c') || o[1..].contains('s')) {
+            return None;
+        }
+        i += if ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"].contains(&o) { 2 } else { 1 };
+    }
+    seq.get(i).map(|w| w.to_string())
+}
+
 /// ★검증 r1 고침(869 R-4 · master#bca8f8e2 규칙 · 파이썬 `_hook_cmd_accepts` 와 짝): 소망 글자와 다르지만 **지금 팩의 그
 /// 스크립트**(실재 · 같은 실경로)를 셸 낱말 하나로 가리키는 사용자 손 고침 줄(예 `sh "…"` · env 접두 · 꼬리)은 소망 대신
 /// 인정한다 — 종전 병합기는 그 옆에 소망 줄을 하나 더 붙여 같은 훅이 두 번 돌았다(869 실측 c4a 산 줄 1 → 2).
@@ -1365,9 +1408,9 @@ fn live_hand_edited_variants_in(
             if cmd == desired {
                 continue;
             }
-            let hit = crate::first_run_gates::split_shell_words(cmd)
-                .iter()
-                .any(|w| w.ends_with(&tail) && std::fs::canonicalize(w).map(|p| p == me).unwrap_or(false));
+            // 검증 r2(codex 코드 2R 막음 2): 경로 **언급**(`cat <경로>`)이 아니라 그 줄이 **실행하는** 스크립트로 판정.
+            let hit = hook_cmd_exec_target(cmd)
+                .is_some_and(|w| w.ends_with(&tail) && std::fs::canonicalize(&w).map(|p| p == me).unwrap_or(false));
             if hit {
                 out.push(cmd.to_string());
             }
@@ -16590,6 +16633,43 @@ mod hook_quote_tests {
         let after = std::fs::read_to_string(&settings).unwrap();
         let want = hook_command_for(&pack, h.script).unwrap();
         assert!(after.contains(&serde_json::to_string(&want).unwrap()), "다른 팩 손 고침 줄을 지금 팩 훅으로 인정했다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검증 r2 고침(codex 코드 2R 막음 2): 경로를 **언급**만 하는 줄(`cat`·`echo`·`-c` 문자열·앞 명령 뒤)은 산 훅으로 인정하지
+    /// 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다) · 실제 실행 꼴(env 접두·옵션·꼬리)은 인정. 파이썬과 같은 표.
+    #[test]
+    fn exec_target_not_mention() {
+        let p = "/p/hooks/x.sh";
+        for (c, want) in [
+            (format!("sh {p}"), Some(p)),
+            (format!("env MODE=1 sh {p} 2>/dev/null"), Some(p)),
+            (format!("A=1 bash -e {p} --x"), Some(p)),
+            (format!("sh -o pipefail {p}"), Some(p)),
+            (format!("sh \"{p}\""), Some(p)),
+            (format!("cat {p}"), None),
+            (format!("echo sh {p}"), None),
+            (format!("sh -c \"{p}\""), None),
+            (format!("true; sh {p}"), None),
+            (format!("sh -s < {p}"), None),
+        ] {
+            assert_eq!(hook_cmd_exec_target(&c).as_deref(), want, "{c}");
+        }
+        let root = tmp("mention");
+        let pack = root.join("plain/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        let script = pack.join("hooks").join(h.script);
+        std::fs::write(&script, "true\n").unwrap();
+        let user = format!("cat {}", script.display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "경로 언급 줄을 산 훅으로 인정했다: {after}");
+        assert!(after.contains(&serde_json::to_string(&user).unwrap()), "사용자 줄이 사라졌다");
         let _ = std::fs::remove_dir_all(&root);
     }
 

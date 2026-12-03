@@ -1400,18 +1400,56 @@ def _hook_writer_form_path(cmd, script_name):
     return path if cmd in forms else None
 
 
+HOOK_EXEC_SHELLS = ("sh", "bash", "dash", "zsh")
+
+
+def _hook_cmd_exec_target(cmd):
+    """이 hook 명령의 **첫 단순 명령**이 실행하는 스크립트 파일 경로 · 아니면 None(검증 r2 고침 · codex 코드 2R 막음 2 —
+    종전 = 명령 어디든 경로가 **언급**되면 실행으로 봤다: `cat <경로>`·`echo <경로>` 도 산 줄로 인정 → 소망 줄이 안 들어가
+    훅이 조용히 빠졌다). 문법 = `[이름=값…] [env [-옵션…] [이름=값…]] <sh|bash|dash|zsh> [-옵션…] <스크립트> [인자…]` ·
+    옵션에 `c`(문자열 실행)·`s`(표준 입력) 가 있으면 None · 첫 연산자(`;&|()<>`)에서 끊는다. Rust `hook_cmd_exec_target` 과 짝."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return None
+    seq = []
+    for t in toks:
+        if t and set(t) <= set(";&|()<>"):
+            break
+        seq.append(t)
+    i, n = 0, len(seq)
+    assign = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+    while i < n and assign.match(seq[i]):
+        i += 1
+    if i < n and os.path.basename(seq[i]) == "env":
+        i += 1
+        while i < n and (seq[i].startswith("-") or assign.match(seq[i])):
+            i += 2 if seq[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") else 1
+    if i >= n or os.path.basename(seq[i]) not in HOOK_EXEC_SHELLS:
+        return None
+    i += 1
+    while i < n and seq[i].startswith(("-", "+")) and seq[i] not in ("-", "+"):
+        o = seq[i]
+        if o == "--":
+            i += 1
+            break
+        if not o.startswith("--") and ("c" in o[1:] or "s" in o[1:]):
+            return None
+        i += 2 if o in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") else 1
+    return seq[i] if i < n else None
+
+
 def _hook_user_variant_live(cmd, script_name, pack_hooks_prefix):
     """(살았나, 현재 팩의 그 스크립트인가) — 우리 스크립트를 가리키는 **사용자 손 고침 줄**(정확 꼴 아님).
-    살았다 = 가리키는 `/hooks/<script>` 경로 중 하나가 실제 파일(남의 글자를 실행하지 않는 정적 판정)."""
-    tail = "/hooks/" + script_name
+    살았다 = 그 줄이 **실제로 실행하는** 스크립트(_hook_cmd_exec_target)가 `/hooks/<script>` 로 끝나는 실재 파일
+    (검증 r2 고침 · 종전 = 언급된 경로 중 하나가 실재면 삶). 남의 글자를 실행하지 않는 정적 판정."""
+    target = _hook_cmd_exec_target(cmd)
+    if not target or not target.replace("\\", "/").endswith("/hooks/" + script_name) or not os.path.isfile(target):
+        return False, False
     me = os.path.realpath(os.path.join(pack_dir(), "hooks", script_name))
-    live = same = False
-    for path in _hook_cmd_paths(cmd):
-        if path.endswith(tail) and os.path.isfile(path):
-            live = True
-            if os.path.realpath(path) == me:
-                same = True
-    return live, same
+    return True, os.path.realpath(target) == me
 
 
 def _hook_cmd_accepts(cmd, script_name, desired):
@@ -1453,8 +1491,10 @@ def _statusline_prev_of_ours(cmd):
         else:
             return False
     legacy = "sh " + os.path.join(pack_dir(), "hooks", "cys-statusline.sh")   # 옛 writer 의 정확한 글자(빈칸 경로면 낱말이 쪼개진다)
+    prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
     is_ours = (core == legacy or _statusline_cmd_is_ours(core)
-               or _hook_writer_form_path(core, "cys-statusline.sh") is not None)
+               or (_hook_writer_form_path(core, "cys-statusline.sh") is not None       # 검증 r2: 우리 팩·cys 루트 것만
+                   and _hook_entry_is_ours(core, "cys-statusline.sh", prefix)))
     if not is_ours:
         return False
     return wrapped
@@ -1496,11 +1536,14 @@ def _prune_stale_hook_entries(arr, script_name, desired):
                 changed = True
                 continue
             if _hook_entry_is_ours(cmd, script_name, prefix):
-                live, same = _hook_user_variant_live(cmd, script_name, prefix)
-                if not live:
-                    changed = True          # 죽은 손 고침 줄(가리키는 스크립트가 없다) → 이 객체만 제거
+                # 검증 r2(막음 2): 죽음 = **실행하는** 스크립트가 `/hooks/<script>` 인데 파일이 없을 때뿐 · 경로를 언급만 하는
+                #   줄(`cat <경로>` 등)은 죽은 줄도 우리 줄도 아니다 → 손대지 않고 인정도 안 한다(소망 줄이 들어간다).
+                _t = _hook_cmd_exec_target(cmd)
+                if _t and _t.replace("\\", "/").endswith("/hooks/" + script_name) and not os.path.isfile(_t):
+                    changed = True          # 죽은 손 고침 줄 → 이 객체만 제거
                     continue
-                if same:
+                live, same = _hook_user_variant_live(cmd, script_name, prefix)
+                if live and same:
                     have = True
             hooks_kept.append(h)
         if not changed:

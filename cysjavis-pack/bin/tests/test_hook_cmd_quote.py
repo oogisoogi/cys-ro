@@ -289,6 +289,48 @@ class RegistrarSamplesR1(_PackEnv):
 
 
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class ExecTargetNotMentionR2(RegistrarSamplesR1):
+    """검증 r2 고침(codex 코드 2R 막음 2): 산 손 고침 줄 인정 = 그 줄이 **실제로 실행하는** 스크립트가 지금 팩의 그 스크립트일
+    때만. 경로를 인자·echo·cat 으로 **언급**만 하는 줄은 인정하지 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다)."""
+
+    test_sample_table = test_dept_fork_other_pack_writer_form_replaced = None
+    test_hand_edited_live_line_survives_no_duplicate = test_old_form_space_path_replaced = None
+    test_writer_form_is_exact_only = test_statusline_preserve_by_exact_form = None
+
+    def test_mention_is_not_execution(self):
+        pack = self.make_pack("plain")
+        me = os.path.join(pack, "hooks", "x.sh")
+        desired = PF._cys_hook_cmd("x.sh")
+        bad = []
+        for user in ("cat " + me, "echo " + me, "true " + me, "ls -l " + me, "sh -c 'echo " + me + "'",
+                     "true; sh " + me, "sh -s < " + me, "printf '%s' " + me):
+            got, ok = self.run_reg([user])
+            if got != [user, desired] or not ok:
+                bad.append((user, got))
+        self.assertEqual(bad, [], "경로를 언급만 하는 줄을 산 훅으로 인정해 소망 줄이 빠졌다")
+
+    def test_real_execution_forms_accepted(self):
+        pack = self.make_pack("plain")
+        me = os.path.join(pack, "hooks", "x.sh")
+        for user in ("env MODE=1 sh " + me, "A=1 bash -e " + me + " --x", "sh " + me + " 2>/dev/null",
+                     "sh -o pipefail " + me, 'sh "' + me + '"'):
+            got, ok = self.run_reg([user])
+            self.assertEqual(got, [user], user)
+            self.assertTrue(ok, user)
+
+    def test_statusline_foreign_same_name_preserved(self):
+        """남의 같은 이름 스크립트(`<홈>/hooks/cys-statusline.sh` · cys 루트 밖)는 우리 줄이 아니다 → 보존(감쌈)."""
+        self.make_pack("h ome")
+        base = PF._cys_hook_cmd("cys-statusline.sh")
+        foreign = "sh " + os.path.join(self.root, "u", "hooks", "cys-statusline.sh")
+        p = self.settings({"statusLine": {"type": "command", "command": foreign}})
+        self.assertIsNone(PF.Preflight._register_statusline(None, p))
+        with open(p, encoding="utf-8") as f:
+            got = json.load(f)["statusLine"]["command"]
+        self.assertEqual(got, "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(foreign), base))
+
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class LegacyProbeFirstWordR1(_PackEnv):
     """검증 r1 고침(codex 코드 1R 3): 옛 꼴 생존 = 첫 낱말이 우리 경로인가(`$#==1` 아님)."""
 

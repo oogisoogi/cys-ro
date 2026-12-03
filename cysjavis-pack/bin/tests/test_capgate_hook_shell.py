@@ -1591,5 +1591,46 @@ class ReservedWordsAndStdinShell(_HookEnv):
         self.assertEqual(bad, [], "정상 명령이 새로 거절됐다: %s" % bad)
 
 
+
+class PrintRcCore(_HookEnv):
+    """카드 8 짝(master 17:4x): CSO 가 지침 꼴 `명령; echo "rc=$?"` 을 치면 그 **정확한 꼬리 한 가지**만 떼고
+    앞 명령을 종전 규칙으로 판정한다. 꼬리 흉내로 다른 명령을 숨기는 꼴은 전부 거부 유지."""
+
+    RC = '; echo "rc=$?"'
+    PASS = ["cys status" + RC, "cys list" + RC]
+    MIMIC = [
+        'cys status; echo "rc=$?"; touch /x/a.py',
+        'echo "rc=$?" > /x/a',
+        'cys status; echo "rc=$?" > /x/a',
+        'cys status ; echo "rc=$?"',
+        'cys status;echo "rc=$?"',
+        'cys status; echo "rc=$?"\n',
+        'cys status\; echo "rc=$?"',
+        "cys status; echo 'rc=$?'",
+        'cys status; echo "rc=$?" # y',
+        'cys approval check --prefix x; echo "rc=$?"',
+        'cys feed list; echo "rc=$?"',
+        'rm -rf /x; echo "rc=$?"',
+        'cys status &; echo "rc=$?"',
+        # codex 2R 추가 5
+        'cys status; echo "rc=$?"; echo "rc=$?"',
+        "printf '%s' '; echo \"rc=$?\"'",
+        '   ; echo "rc=$?"',
+        'cys status\n; echo "rc=$?"',
+        '; echo "rc=$?"',
+    ]
+
+    def _run(self, cmd):
+        return self.run_hook("Bash", {"command": cmd}, CYS_ROLE="cso")
+
+    def test_exact_form_passes(self):
+        bad = [c for c in self.PASS if self._run(c).denied]
+        self.assertEqual(bad, [], "정확한 꼬리 꼴이 거부됐다")
+
+    def test_mimic_forms_denied(self):
+        bad = [c for c in self.MIMIC if not self._run(c).denied]
+        self.assertEqual(bad, [], "꼬리 흉내가 통과했다")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

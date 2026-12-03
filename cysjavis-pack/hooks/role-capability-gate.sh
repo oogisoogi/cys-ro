@@ -2938,13 +2938,68 @@ def _seg_command(seg):
         return " ".join(_txt(t) for t in seg)
 
 
-def cso_bash_verdict(command, ti, ctx):
-    """(deny, reason, essential) — 전 세그먼트가 허용 접두여야 통과."""
+CSO_CYS_HEADS = ("cys", "cys.exe")
+
+
+def is_cys_cli_head(word):
+    """명령 머리가 cys CLI 인가(CSO 판정의 cys 갈래와 print_rc_core 의 STOP 동사 검사가 같은 술어를 쓴다)."""
+    return word in CSO_CYS_HEADS
+
+
+# ★카드 8 짝(v0152-gate · master 17:4x · 원작자 0.15.2 print_rc_core 를 좁혀 다시 씀): 사람 지침의 종료코드 규약
+#   꼴 `명령; echo "rc=$?"` 을 CSO 가 치면 `$?` 가 「값을 알 수 없는 변수」로 전체가 거부됐다(864 실측 8쌍).
+#   그 **정확한 꼬리 한 가지**만 떼고 앞 명령을 종전 규칙 그대로 판정한다. 원작자의 빈칸·탭·꼬리 줄바꿈 변형은
+#   받지 않는다(지침이 쓰는 꼴은 하나 · 변형 = 떼지 않음 = 종전대로 거부 · 닫히는 쪽).
+PRINT_RC_TAIL = '; echo "rc=$?"'
+PRINT_RC_STOP_VERBS = ("approval", "feed")     # 그 rc 가 곧 답인 동사 — 꼬리로 덮지 않는다(원작자 STOP)
+
+
+def print_rc_core(command, ctx):
+    """앞 명령(core) 또는 None(= 떼지 않고 명령 그대로 판정).
+
+    떼는 조건(전부): ⓐ 명령이 정확히 `; echo "rc=$?"` 로 끝남 ⓑ 꼬리 글자마다 인용 마스크가 정확히
+    `;`·빈칸·`echo` = 따옴표 밖 · 따옴표 두 글자 = 따옴표 문자 · `rc=$?` = 큰따옴표 안(이스케이프된 `\\;`·
+    인용된 `;`·주석 속 꼬리는 불일치) ⓒ core 가 비어 있지 않고 끝 글자가 빈칸·`;&|(`·줄바꿈·역슬래시가 아님
+    ⓓ 비가시 글자 없음 ⓔ core 어느 세그먼트도 `cys [--socket V] approval|feed …` 가 아님.
+    결과는 명령의 앞부분일 뿐이라 아무것도 더하지 않는다."""
+    if not isinstance(command, str) or has_invisible(command) or not command.endswith(PRINT_RC_TAIL):
+        return None
+    cleaned, mask = scan_shell(command)
+    if len(cleaned) != len(command) or len(mask) != len(command):
+        return None
+    start = len(command) - len(PRINT_RC_TAIL)
+    want = "uuuuuuuqdddddq"          # ; ␠ e c h o ␠ " r c = $ ? "
+    if len(want) != len(PRINT_RC_TAIL) or mask[start:] != want:
+        return None
+    core = command[:start]
+    if not core.strip() or core[-1] in " \t;&|(\n\\":
+        return None
+    segs, _redirects, err = cso_split(core, ctx)
+    if not err:
+        for seg in segs:
+            words = [_txt(t) for t in seg]
+            i = 1
+            while i < len(words) and words[i].startswith("--socket"):
+                i += 1 if "=" in words[i] else 2
+            if words and is_cys_cli_head(words[0]) and i < len(words) and words[i] in PRINT_RC_STOP_VERBS:
+                return None
+    return core
+
+
+def cso_bash_verdict(command, ti, ctx, _form_cut=False):
+    """(deny, reason, essential) — 전 세그먼트가 허용 접두여야 통과.
+
+    `_form_cut=True` = 이미 한 번 print_rc 꼬리를 뗐다 — **다시 떼지 않는다**(꼬리 두 번이면 core 에 남은
+    `$?` 가 종전 규칙으로 거부된다)."""
     if not isinstance(command, str) or not command.strip():
         return False, "빈 명령", False
     if ctx.background or ti.get("run_in_background"):
         return True, ("백그라운드 실행(`run_in_background`)은 CSO 경계 밖이다 — "
                       "종결 없는 관측을 도구 필드로 요청하는 경로다"), False
+    if not _form_cut:
+        _core = print_rc_core(command, ctx)
+        if _core is not None:              # 카드 8 짝: 꼬리 앞 명령을 종전 규칙 그대로
+            return cso_bash_verdict(_core, ti, ctx, _form_cut=True)
     segs, redirects, err = cso_split(command, ctx)
     if err:
         return True, err, False
@@ -3007,7 +3062,7 @@ def cso_bash_verdict(command, ti, ctx):
                           "(같은 이름의 사본은 그 명령이 아니다)" % raw_head), False
         head = raw_head
         seg_command = _seg_command(seg)
-        if head in ("cys", "cys.exe"):
+        if is_cys_cli_head(head):
             ok, why, ess = _cys_segment_verdict(seg, ctx, seg_command, n_segs)
         elif head in CSO_PY_INTERPRETERS:
             ok, why, ess = _py_segment_verdict(seg, ctx)

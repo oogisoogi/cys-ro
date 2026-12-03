@@ -1335,13 +1335,23 @@ pub fn merge_desired_hooks(
 /// (검증 r4 · master#a6bc01d9 B · 파이썬 `_hook_our_candidates` 와 짝 · golden 표 `hook-ours-vectors.json`).
 fn hook_our_candidates(pack_dir: &Path, script: &str) -> Vec<String> {
     let path = pack_dir.join("hooks").join(script).display().to_string();
-    let mut out = vec![format!("sh {path}"), format!("sh '{}'", path.replace('\'', "'\"'\"'"))];
+    let mut out = vec![
+        format!("sh {path}"),
+        format!("sh '{}'", path.replace('\'', "'\"'\"'")),
+        old_win_bs_hook_command(pack_dir, script),
+    ];
     if let Ok(d) = hook_command_for(pack_dir, script) {
         if !out.contains(&d) {
             out.push(d);
         }
     }
     out
+}
+
+/// r5 · H-SEED-5(master#9a70e052): 정슬래시로 고치기 전 Windows writer 의 정확 글자 `bash "<지금 팩 훅 경로 역슬래시판>"` —
+/// 기준판 파이썬 G10 정규화가 존재 여부와 무관하게 바꿔 끼우던 줄(파이썬 `_hook_old_win_bs_cmd` 와 같은 글자).
+fn old_win_bs_hook_command(pack_dir: &Path, script: &str) -> String {
+    format!("bash \"{}\"", pack_dir.join("hooks").join(script).display().to_string().replace('/', "\\"))
 }
 
 #[cfg(test)]
@@ -1357,14 +1367,23 @@ fn dead_legacy_hook_commands<'a>(
     hooks: &'a [DesiredHook],
     desired: &std::collections::BTreeMap<&str, String>,
 ) -> Vec<(&'a str, String)> {
+    // r5 · H-SEED-5: 옛 Windows writer 정확 꼴 = 존재 무관 바꿔 끼움(기준판 G10 과 같은 결과 · Windows 에선 역슬래시 경로도
+    //   같은 파일로 열려 「없음」 증명이 안 되므로 증명 조건을 걸지 않는다 · 모든 플랫폼).
+    let mut out = Vec::new();
+    for h in hooks {
+        let Some(d) = desired.get(h.script) else { continue };
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
+        if bs != *d {
+            out.push((h.event, bs));
+        }
+    }
     if cfg!(windows) {
-        return vec![];
+        return out;
     }
     // ★검증 r4(master#a6bc01d9 C · 파이썬 `_hook_ours_is_dead` 와 같은 결론): 지움 = 우리 정확 꼴 중 소망과 다르고 ① 경로가
     //   어휘 정규형(절대 · `.`·`..`·빈 구성요소·끝 `/` 없음) ② 훅 폴더 실재 · 실경로 = 지금 팩 훅 폴더 ③ 파일 없음 ∨ 옛 미따옴표
     //   꼴인데 소망이 따옴표를 골랐다(그 글자는 셸에서 깨진다 · 카드 4 선택 근거).
     let hooks_dir = pack_dir.join("hooks");
-    let mut out = Vec::new();
     for h in hooks {
         let path = hooks_dir.join(h.script);
         let ps = path.display().to_string();
@@ -1381,8 +1400,9 @@ fn dead_legacy_hook_commands<'a>(
             continue;
         }
         let legacy = format!("sh {ps}");
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
         for c in hook_our_candidates(pack_dir, h.script) {
-            if c == *d {
+            if c == *d || c == bs {
                 continue;
             }
             if !path.exists() || c == legacy {
@@ -16608,6 +16628,44 @@ mod hook_quote_tests {
         let legacy3 = format!("sh {}", pack3.join("hooks").join(h.script).display());
         let got = run(&pack3, &legacy3);
         assert!(got.contains(&legacy3), "팩 밖으로 나간 훅 폴더 심링크의 줄을 지웠다: {got:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(존재 무관 ·
+    /// 기준판 G10 과 같은 결과) · 닮았지만 글자 다른 줄(섞인 슬래시 · 작은따옴표) = 보존 + 소망. 파이썬
+    /// `LegacyRootDeadR5.test_old_win_backslash_form_replaced_lookalikes_kept` 와 같은 꼴.
+    #[test]
+    fn old_win_backslash_form_replaced_lookalikes_kept() {
+        let root = tmp("oldwin");
+        let pack = root.join("plain/.cys/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        std::fs::write(pack.join("hooks").join(h.script), "true\n").unwrap();
+        let bs = pack.join("hooks").join(h.script).display().to_string().replace('/', "\\");
+        let old = format!("bash \"{bs}\"");
+        let tail = format!("\\{}", h.script);
+        let mixed = format!("bash \"{}/{}\"", &bs[..bs.len() - tail.len()], h.script);
+        let single = format!("bash '{bs}'");
+        assert_eq!(old, old_win_bs_hook_command(&pack, h.script));
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [
+            {"type": "command", "command": old}, {"type": "command", "command": mixed}, {"type": "command", "command": single}
+        ]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let cmds: Vec<String> = after["hooks"][h.event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+            .filter_map(|x| x["command"].as_str().map(str::to_string))
+            .collect();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert_eq!(cmds, vec![mixed, single, want], "{after}");
+        let snap = std::fs::read_to_string(&settings).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), snap, "두 번째 병합이 바꿨다(멱등 아님)");
         let _ = std::fs::remove_dir_all(&root);
     }
 

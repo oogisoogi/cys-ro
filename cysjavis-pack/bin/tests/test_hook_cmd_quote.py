@@ -430,6 +430,21 @@ class LegacyRootDeadR5(_PackEnv):
         again, _ok = self.run_reg(got)                              # 멱등
         self.assertEqual(again, got)
 
+    def test_old_win_backslash_form_replaced_lookalikes_kept(self):
+        """r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(기준판 G10 과 같은
+        결과 · 존재 무관) · 닮았지만 글자 다른 줄(섞인 슬래시 · 작은따옴표) = 보존 + 소망."""
+        pack = self.make_pack("plain")
+        desired = PF._cys_hook_cmd("x.sh")
+        bs = os.path.join(pack, "hooks", "x.sh").replace("/", "\\")
+        old = 'bash "%s"' % bs
+        mixed = 'bash "%s"' % (bs[:-len("\\x.sh")] + "/x.sh")
+        single = "bash '%s'" % bs
+        got, ok = self.run_reg([old, mixed, single])
+        self.assertEqual(got, [mixed, single, desired])
+        self.assertTrue(ok)
+        again, _ok = self.run_reg(got)
+        self.assertEqual(again, got)
+
 
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class LegacyProbeFirstWordR1(_PackEnv):

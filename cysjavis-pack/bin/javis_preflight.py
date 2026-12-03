@@ -1376,9 +1376,10 @@ def _statusline_cmd_is_ours(cmd):
 def _hook_our_candidates(script_name):
     """지금 팩 훅 폴더의 script_name 을 우리 writer(지금·옛)가 **실제로 내는 글자** 전부 — 「우리 줄」 은 이것과 `==` 인 줄뿐
     (검증 r4 · master#a6bc01d9 B: 인정 문법을 버림 · Rust `hook_our_candidates` 와 같은 후보 · golden 표 hook-ours-vectors.json).
-    = 지금 소망(따옴표 꼴 또는 산 옛 꼴 · Windows 런처 꼴) · 옛 미따옴표 꼴 `sh <경로>` · 따옴표 꼴 `sh '<경로>'`."""
+    = 지금 소망(따옴표 꼴 또는 산 옛 꼴 · Windows 런처 꼴) · 옛 미따옴표 꼴 `sh <경로>` · 따옴표 꼴 `sh '<경로>'` ·
+    옛 Windows writer 꼴 `bash "<경로 역슬래시판>"`(r5 · H-SEED-5 · _hook_old_win_bs_cmd)."""
     path = os.path.join(pack_dir(), "hooks", script_name)
-    out = ["sh " + path, "sh '" + path.replace("'", "'\"'\"'") + "'"]
+    out = ["sh " + path, "sh '" + path.replace("'", "'\"'\"'") + "'", _hook_old_win_bs_cmd(script_name)]
     try:
         d = _cys_hook_cmd(script_name)
         if d not in out:
@@ -1386,6 +1387,14 @@ def _hook_our_candidates(script_name):
     except HookPathRefused:
         pass
     return out
+
+
+def _hook_old_win_bs_cmd(script_name):
+    """r5 · H-SEED-5(master#9a70e052): 정슬래시로 고치기 전 Windows writer 가 낸 정확 글자 `bash "<지금 팩 훅 경로 역슬래시판>"`.
+    기준판(8bb196923)은 G10 정규화(역슬래시→정슬래시 · :1222)로 이 줄을 지금 팩 줄로 보고 **존재 여부와 무관하게** 바꿔 끼웠다(:1257~1260)
+    — 같은 결과 = 이 바이트와 같은 줄만 지우고 소망 줄 1(Windows 에선 역슬래시 경로도 같은 파일로 열려 「경로 없음」 이 안 된다).
+    Rust `old_win_bs_hook_command` 와 같은 글자."""
+    return 'bash "' + os.path.join(pack_dir(), "hooks", script_name).replace("/", "\\") + '"'
 
 
 def _hook_cmd_is_ours(cmd, script_name):
@@ -1510,8 +1519,9 @@ def _prune_stale_hook_entries(arr, script_name, desired):
                 if _hook_entry_is_ours(cmd, script_name, prefix) or cmd == legacy:
                     changed = True
                     continue
-            elif (_hook_cmd_is_ours(cmd, script_name) and _hook_ours_is_dead(cmd, script_name, desired)) \
-                    or _legacy_root_dead_cmd(cmd, script_name):          # r5 · 2: 기준판 옛 루트 죽은 줄 회수
+            elif (_hook_cmd_is_ours(cmd, script_name)
+                  and (cmd == _hook_old_win_bs_cmd(script_name) or _hook_ours_is_dead(cmd, script_name, desired))) \
+                    or _legacy_root_dead_cmd(cmd, script_name):          # r5 · 2: 기준판 옛 루트 죽은 줄 회수 · H-SEED-5 옛 윈 꼴 바꿔 끼움
                 changed = True
                 continue
             hooks_kept.append(h)

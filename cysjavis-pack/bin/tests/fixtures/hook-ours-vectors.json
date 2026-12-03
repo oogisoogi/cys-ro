@@ -1,5 +1,5 @@
 {
- "_doc": "검증 r4(master#a6bc01d9 B): 「우리 줄」 = 지금 팩 훅 폴더 × 스크립트 × writer 가 내는 글자와 == 인 줄뿐. {P} = /p/hooks/x.sh (CYS_PACK_DIR=/p). 파이썬 _hook_cmd_is_ours · Rust hook_cmd_is_ours 가 같은 표를 읽는다. 맥 홈 꼴 경로 없음(H-SECRET-1).",
+ "_doc": "검증 r4(master#a6bc01d9 B): 「우리 줄」 = 지금 팩 훅 폴더 × 스크립트 × writer 가 내는 글자와 == 인 줄뿐. {P} = /p/hooks/x.sh (CYS_PACK_DIR=/p). 파이썬 _hook_cmd_is_ours · Rust hook_cmd_is_ours 가 같은 표를 읽는다. 맥 홈 꼴 경로 없음(H-SECRET-1). r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 꼴 bash \"<{P} 역슬래시판>\" = 우리 줄(바이트 같음만 · 존재 무관 바꿔 끼움).",
  "vectors": [
   {
    "name": "인정 0",
@@ -304,6 +304,31 @@
   {
    "name": "4R 뒤 빈칸",
    "cmd": "sh {P} ",
+   "ours": false
+  },
+  {
+   "name": "옛 윈 역슬래시 꼴(바꿔 끼움)",
+   "cmd": "bash \"\\p\\hooks\\x.sh\"",
+   "ours": true
+  },
+  {
+   "name": "옛 윈 닮음 — 역슬래시·정슬래시 섞임",
+   "cmd": "bash \"\\p/hooks\\x.sh\"",
+   "ours": false
+  },
+  {
+   "name": "옛 윈 닮음 — 작은따옴표",
+   "cmd": "bash '\\p\\hooks\\x.sh'",
+   "ours": false
+  },
+  {
+   "name": "옛 윈 닮음 — sh",
+   "cmd": "sh \"\\p\\hooks\\x.sh\"",
+   "ours": false
+  },
+  {
+   "name": "옛 윈 닮음 — 꼬리 리다이렉트",
+   "cmd": "bash \"\\p\\hooks\\x.sh\" 2>/dev/null",
    "ours": false
   }
  ],

@@ -440,6 +440,14 @@ import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
 # 변형(mutation) 도구 — reviewer/planner에게 deny.
 MUTATION_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 
+# ★역할 조회 실패 때 통과시키는 도구 = **읽기 전용으로 알려진 것만**(검증 r1 고침 · codex 코드 1R 5 · 종전 = Bash·편집
+#   도구만 보류하는 열거라 CronCreate·CronDelete·Agent·Task·앞으로 생길 상태 변경 도구가 통과했다). 그 밖은 전부 보류.
+#   CSO 절대 거부 도구(CSO_DENY_TOOLS · TaskOutput·CronList·WebFetch…)는 읽기여도 넣지 않는다 — 실제 역할이 CSO 일 수
+#   있으니 가능한 역할 중 가장 엄한 쪽. 끄는 스위치 = CAPGATE_LOOKUP_FAIL_OPEN=1(종전 = 무역할 통과).
+LOOKUP_FAIL_READONLY_TOOLS = frozenset({
+    "Read", "Glob", "Grep", "LS", "NotebookRead", "ToolSearch", "TaskGet", "TaskList",
+})
+
 # write-shell 대표 위험 동사(근본한계: 인터프리터 우회는 못 잡음 — block-dangerous-git와 동형).
 WRITE_SHELL_CMDS = {
     "rm", "mv", "cp", "dd", "tee", "truncate", "install", "chmod", "chown",
@@ -3606,12 +3614,12 @@ def main():
     if alt and alt == role:
         roles = [role]
     # ★조회 실패 + 후보 없음(v0152-gate · codex 2R-3 · master#af2f6f65): 주소 있는 surface 인데 역할을 모른다.
-    #   읽기 전용 도구는 통과 · 변이 가능 요청(Bash · 편집 도구)만 보류한다(데몬이 죽어도 좌석 전부가 멈추지
+    #   읽기 전용으로 알려진 도구(LOOKUP_FAIL_READONLY_TOOLS)만 통과 · 그 밖은 보류한다(검증 r1 고침 · 종전 = Bash·편집만 보류)(데몬이 죽어도 좌석 전부가 멈추지
     #   않게 — 가용성과 안전의 균형). 끄는 스위치 = CAPGATE_LOOKUP_FAIL_OPEN=1(종전 = 무역할 통과).
     if (not roles and os.environ.get("CAPGATE_ROLE_SOURCE", "") == "lookup-failed"
             and os.environ.get("CAPGATE_LOOKUP_FAIL_OPEN", "") != "1"
-            and (tool == "Bash" or tool in MUTATION_TOOLS)):
-        emit_deny("[능력 게이트] 역할 조회 실패 — 이 좌석의 역할을 데몬에게 확인하지 못해 변이 가능한 도구(%s)를 "
+            and tool not in LOOKUP_FAIL_READONLY_TOOLS):
+        emit_deny("[능력 게이트] 역할 조회 실패 — 이 좌석의 역할을 데몬에게 확인하지 못해 읽기 전용으로 알려진 도구 밖(%s)을 "
                   "보류한다. 판정 불능은 통과가 아니다 — 데몬 상태를 확인하라(`cys status`)" % tool)
         return
     ctx = None

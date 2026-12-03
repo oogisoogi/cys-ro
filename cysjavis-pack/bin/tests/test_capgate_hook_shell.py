@@ -1498,6 +1498,38 @@ class LargeInputAndLookupFailure(_HookEnv):
         r = self.run_hook("Read", {"file_path": "/x/a"}, CYS_SURFACE_ID="7")
         self.assertFalse(r.denied, "읽기 전용 도구까지 막혔다: %r" % r.out)
 
+    # 검증 r1 고침(codex 코드 1R 5): 조회 실패 = **읽기 전용으로 알려진 도구만 통과 · 그 밖은 보류**(이름 열거 뒤집기).
+    LOOKUP_FAIL_TABLE = [
+        ("Read", {"file_path": "/x/a"}, "pass"), ("Glob", {"pattern": "*"}, "pass"), ("Grep", {"pattern": "x"}, "pass"),
+        ("LS", {"path": "/x"}, "pass"), ("NotebookRead", {"notebook_path": "/x/a.ipynb"}, "pass"),
+        ("ToolSearch", {"query": "x"}, "pass"), ("TaskGet", {"taskId": "1"}, "pass"), ("TaskList", {}, "pass"),
+        ("Bash", {"command": "ls"}, "hold"), ("Write", {"file_path": "/x/a", "content": "x"}, "hold"),
+        ("Edit", {"file_path": "/x/a", "old_string": "a", "new_string": "b"}, "hold"),
+        ("CronCreate", {"cron": "* * * * *", "prompt": "x"}, "hold"), ("CronDelete", {"id": "1"}, "hold"),
+        ("Agent", {"prompt": "x"}, "hold"), ("Task", {"prompt": "x"}, "hold"), ("TodoWrite", {"todos": []}, "hold"),
+        ("WebFetch", {"url": "https://example.com"}, "hold"), ("TaskOutput", {"task_id": "1"}, "hold"),
+        ("mcp__some__write_thing", {}, "hold"), ("FutureUnknownTool", {}, "hold"),
+    ]
+
+    def test_lookup_failed_readonly_allowlist_table(self):
+        self.fake_cys(rc=1)
+        bad = []
+        for tool, ti, want in self.LOOKUP_FAIL_TABLE:
+            r = self.run_hook(tool, ti, CYS_SURFACE_ID="7")
+            got = "hold" if (r.denied or r.rc == 2) else "pass"
+            if got != want:
+                bad.append((tool, want, got))
+        self.assertEqual(bad, [], "조회 실패 표 불일치(도구·기대·실제): %s" % bad)
+        for tool, ti, want in self.LOOKUP_FAIL_TABLE:       # 스위치 = 종전(무역할 통과) 그대로
+            r = self.run_hook(tool, ti, CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")
+            self.assertFalse(r.denied or r.rc == 2, "스위치를 켰는데 %s 가 보류됐다" % tool)
+
+    def test_lookup_failed_allowlist_disjoint_from_cso_deny_and_mutation(self):
+        ns = _gate_ns()
+        ro = ns["LOOKUP_FAIL_READONLY_TOOLS"]
+        self.assertEqual(ro & set(ns["CSO_DENY_TOOLS"]), set())
+        self.assertEqual(ro & (set(ns["MUTATION_TOOLS"]) | {"Bash"}), set())
+
     def test_lookup_failed_switch_restores_pass(self):
         self.fake_cys(rc=1)
         r = self.run_hook("Bash", {"command": "ls"}, CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")

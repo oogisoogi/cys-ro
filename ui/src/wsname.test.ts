@@ -76,7 +76,7 @@ describe("배선 — 저장값은 무변경 · 보여 주는 자리는 전부 ws
     expect(at).toBeGreaterThan(-1);
     expect(main.slice(at - 400, at)).toContain("if ((sk ?? undefined) === undefined) {");
     expect(main.slice(at - 200, at)).toContain("if (masterSids.size) {"); // 마스터가 잠깐 끝나도 본부가 튀지 않게
-    // 탭 이름 편집 중엔 탭 막대를 다시 그리지 않는다
-    expect(main).toContain(`if (bar.querySelector('.ws-name[contenteditable="true"]')) return;`);
+    // 탭 이름 편집 중엔 탭 막대를 다시 그리지 않는다 — (cysr-1122-v0152-ui · 카드 6) 카드·그룹 공통 표식 가드로 넓힘(동작 시험 = inlinerename.test.ts 갈래 ①)
+    expect(main).toContain("if (renameBlocksRebuild(bar, document.activeElement, document.hasFocus())) return;");
   });
 });

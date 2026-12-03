@@ -1317,29 +1317,31 @@ pub fn merge_desired_hooks(
     for h in hooks {
         desired.insert(h.script, hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?);
     }
-    prune_dead_legacy_hook_objects(settings_path, pack_dir, hooks, &desired)?;
-    merge_desired_hooks_core(
+    // ★검증 r1 고침(codex 코드 1R 7): 옛 줄 정리와 등록을 **한 락·한 JSON·한 원자 쓰기**로 — 종전엔 정리가 따로
+    //   락/쓰기 후 병합기가 다시 읽어, 그 사이 옛 writer 가 줄을 되붙일 수 있었고 병합의 백업이 정리 직후 상태로
+    //   원본 백업을 덮었다. 이제 쓰기는 호출당 한 번 → `.bak-cys` = 이 호출 직전 원본.
+    let stale = dead_legacy_hook_commands(pack_dir, hooks, &desired);
+    merge_desired_hooks_core_with(
         settings_path,
         hooks,
         &|script| desired.get(script).cloned().unwrap_or_default(),
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
+        &stale,
     )
 }
 
 /// ★카드 4(v0152-gate · codex 1R B-3·R-7 · 2R-5): 옛 writer 가 낸 **정확한 글자** `sh <원경로>`(따옴표 없음)가
-/// 새 소망과 다르면 — 즉 그 경로의 옛 꼴이 죽어 있으면(따옴표가 필요한 경로) — 그 **hook 객체만** 지운다.
-/// 형제 hook · matcher · 모르는 필드는 보존 · hook 이 0개가 된 엔트리만 엔트리째 뺀다. 종전 병합기는 덧붙이기만 해서
-/// 죽은 옛 줄이 남아 매 발화 rc 127 이었다. 백업 `<settings>.bak-cys` 는 없을 때만 만든다(처음 한 번).
-fn prune_dead_legacy_hook_objects(
-    settings_path: &Path,
+/// 새 소망과 다르면 — 즉 그 경로의 옛 꼴이 죽어 있으면(따옴표가 필요한 경로) — 지울 (이벤트, 글자) 목록.
+/// 지우기 자체는 [`prune_legacy_hook_objects_in`] 이 병합과 같은 읽고-쓰기 안에서 한다(검증 r1 고침 · codex 코드 1R 7).
+fn dead_legacy_hook_commands<'a>(
     pack_dir: &Path,
-    hooks: &[DesiredHook],
+    hooks: &'a [DesiredHook],
     desired: &std::collections::BTreeMap<&str, String>,
-) -> Result<(), String> {
+) -> Vec<(&'a str, String)> {
     if cfg!(windows) {
-        return Ok(());
+        return vec![];
     }
-    let stale: Vec<(&str, String)> = hooks
+    hooks
         .iter()
         .filter_map(|h| {
             let legacy = format!("sh {}", pack_dir.join("hooks").join(h.script).display());
@@ -1348,23 +1350,14 @@ fn prune_dead_legacy_hook_objects(
                 _ => None,
             }
         })
-        .collect();
-    if stale.is_empty()
-        || std::fs::symlink_metadata(settings_path).map(|m| m.file_type().is_symlink()).unwrap_or(true)
-    {
-        return Ok(());
-    }
-    let _lock = acquire_settings_lock(settings_path);
-    let text = match std::fs::read_to_string(settings_path) {
-        Ok(t) => t,
-        Err(_) => return Ok(()),
-    };
-    let mut root: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Ok(()),         // 파싱 거부는 병합기가 같은 사유로 낸다
-    };
+        .collect()
+}
+
+/// `root` 안에서 (이벤트, 정확한 옛 글자) hook **객체만** 지운다 — 형제 hook · matcher · 모르는 필드는 보존 ·
+/// hook 이 0개가 된 엔트리만 엔트리째 뺀다. 반환 = 바뀌었나.
+fn prune_legacy_hook_objects_in(root: &mut serde_json::Value, stale: &[(&str, String)]) -> bool {
     let mut changed = false;
-    for (event, legacy) in &stale {
+    for (event, legacy) in stale {
         let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut(*event)).and_then(|a| a.as_array_mut()) else {
             continue;
         };
@@ -1377,15 +1370,7 @@ fn prune_dead_legacy_hook_objects(
         }
         arr.retain(|e| e.get("hooks").and_then(|h| h.as_array()).map(|a| !a.is_empty()).unwrap_or(true));
     }
-    if !changed {
-        return Ok(());
-    }
-    let backup = format!("{}.bak-cys", settings_path.display());
-    if !Path::new(&backup).exists() {
-        std::fs::copy(settings_path, &backup).map_err(|e| e.to_string())?;
-    }
-    let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    write_atomic(settings_path, body.as_bytes()).map_err(|e| e.to_string())
+    changed
 }
 
 /// 소망 훅 command 를 내는 함수(`script` → command).
@@ -1399,6 +1384,17 @@ fn merge_desired_hooks_core(
     hooks: &[DesiredHook],
     desired_for: DesiredCommandFn<'_>,
     variant: LauncherVariantFn<'_>,
+) -> Result<Vec<String>, String> {
+    merge_desired_hooks_core_with(settings_path, hooks, desired_for, variant, &[])
+}
+
+/// [`merge_desired_hooks_core`] + 같은 읽고-쓰기 안의 옛 줄 정리(`stale` · 검증 r1 고침 · codex 코드 1R 7).
+fn merge_desired_hooks_core_with(
+    settings_path: &Path,
+    hooks: &[DesiredHook],
+    desired_for: DesiredCommandFn<'_>,
+    variant: LauncherVariantFn<'_>,
+    stale: &[(&str, String)],
 ) -> Result<Vec<String>, String> {
     if std::fs::symlink_metadata(settings_path)
         .map(|m| m.file_type().is_symlink())
@@ -1426,6 +1422,7 @@ fn merge_desired_hooks_core(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
+    let pruned = prune_legacy_hook_objects_in(&mut root, stale);
     let mut added: Vec<String> = Vec::new();
     for h in hooks {
         let desired = desired_for(h.script);
@@ -1486,10 +1483,10 @@ fn merge_desired_hooks_core(
         arr.push(entry);
         added.push(format!("{}←{}", h.event, h.script));
     }
-    if added.is_empty() {
+    if added.is_empty() && !pruned {
         return Ok(added);
     }
-    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게).
+    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게). 호출당 쓰기 한 번 = 이 호출 직전 원본.
     if existed {
         let backup = format!("{}.bak-cys", settings_path.display());
         std::fs::copy(settings_path, &backup).map_err(|e| e.to_string())?;
@@ -16471,6 +16468,7 @@ mod hook_quote_tests {
             );
         }
     }
+
     /// 검증 r1 고침(codex 코드 1R 3): 글롭이 여러 낱말로 펼쳐져도 **첫 낱말이 우리 경로면** 옛 줄은 산다(따옴표 줄을
     /// 더 붙이면 같은 훅이 두 번 돈다) · 첫 낱말이 남의 경로면 죽음. 파이썬 `LegacyProbeFirstWordR1` 과 같은 꼴.
     #[test]
@@ -16489,4 +16487,26 @@ mod hook_quote_tests {
         }
     }
 
+    /// 검증 r1 고침(codex 코드 1R 7): 정리 + 등록 = 호출당 쓰기 한 번 → `.bak-cys` 는 이 호출 직전 **원본**(종전엔 정리의
+    /// 첫 백업을 병합이 정리 직후 상태로 덮었다).
+    #[test]
+    fn prune_and_merge_single_write_backup_is_original() {
+        let root = tmp("single-rmw");
+        let pack = root.join("My Disk/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let settings = root.join("settings.json");
+        let h = &AWAKENING_HOOKS[0];
+        let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
+        let original = serde_json::to_string_pretty(&serde_json::json!({"hooks": {h.event: [
+            {"hooks": [{"type": "command", "command": legacy}]}
+        ]}}))
+        .unwrap();
+        std::fs::write(&settings, &original).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let backup = std::fs::read_to_string(format!("{}.bak-cys", settings.display())).unwrap();
+        assert_eq!(backup, original, "백업이 원본이 아니다(정리 직후 상태로 덮임)");
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(!after.contains(&format!("\"{}\"", legacy)), "죽은 옛 줄이 남았다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

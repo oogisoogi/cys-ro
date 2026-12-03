@@ -35251,7 +35251,12 @@ mod tests {
         let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
         let draft = ["  draft line 0", "  draft line 1", "  draft line 2", "  draft line 3", "  draft line 4", "  draft line 5"];
         let cut_top = format!("\u{2500}\u{2500}\u{2500} \u{2191} 26 more {} v0152fixture \u{2500}", "\u{2500}".repeat(80 - 34));
-        for (i, (why, top)) in [("Y1: indented draft rows up to the screen head", None), ("Y6: 2.1.335 cut input top border", Some(cut_top.as_str()))]
+        // ★r4(codex 3R 1번 · ㉰): 좁은 폭에서 숫자 뒤가 잘린 윗선 1꼴을 더한다(c943c20da = 이 꼴에서 계수 소거)
+        for (i, (why, top)) in [
+            ("Y1: indented draft rows up to the screen head", None),
+            ("Y6: 2.1.335 cut input top border", Some(cut_top.as_str())),
+            ("r4: the cut top border itself cut after the count", Some("\u{2500}\u{2500}\u{2500} \u{2191} 26 mo")),
+        ]
             .into_iter()
             .enumerate()
         {

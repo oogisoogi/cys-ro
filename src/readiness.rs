@@ -1912,10 +1912,10 @@ fn marker_row_inside_draft(lines: &[&str], li: usize, marker: &str) -> bool {
             return true;
         }
         if !l.starts_with(char::is_whitespace) {
-            // ⓓ(1.1.22 v0152-core r3) the first col-0 row is Claude's cut input-box top `─── ↑ N more ─…` - it says rows of
+            // ⓓ(1.1.22 v0152-core r3 · r4: Claude marker only) the first col-0 row is Claude's cut input-box top `─── ↑ N more ─…` - it says rows of
             //   this box are hidden above, so the indented rows under it are a draft. A plain rule, a status row or
             //   transcript text still ends the walk with false (the codex idle shape of `s1_queueblock_fix1_empty_composers_stay_empty`).
-            return is_scrolled_input_top_border(l);
+            return marker == "❯" && is_scrolled_input_top_border(l);
         }
     }
     // ⓒ(1.1.22 v0152-core r3 · verify 866 r2 Y1·Y4·Y5·Y7) only blank and indented rows up to the screen head: the draft's first
@@ -1924,19 +1924,31 @@ fn marker_row_inside_draft(lines: &[&str], li: usize, marker: &str) -> bool {
 }
 
 /// ★1.1.22 v0152-core r3 ⓓ — Claude Code 2.1.335 이 긴 초안의 입력창 높이를 자르고 윗선 자리에 그리는 줄(`─── ↑ 30 more ─…─ <이름표> ─` ·
-/// 실화면 mac2135-c8 · 866 R1·Y6 · 이름표 없는 세션도 같은 머리로 시작한다고 보고 머리만 본다): col 0 괘선 글자로 시작 · 공백 · `↑` · 공백 ·
-/// 숫자 · ` more`. 이 줄 자체가 「이 상자 위에 숨은 행이 있다」 는 표시라 그 아래 들여쓴 행은 초안이다. 평괘선·이름표 윗선은 여기 안 든다.
+/// 실화면 mac2135-c8 · 866 R1·Y6). 이 줄 자체가 「이 상자 위에 숨은 행이 있다」 는 표시라 그 아래 들여쓴 행은 초안이다. Claude 마커(`❯`)
+/// 좌석에서 올라온 걸음에서만 묻는다(호출부 · r4).
+/// ★r4(codex 3R 1·2번 · master#fe266a0b): 꼴 = ⑴ col 0 에서 괘선 글자 **3자 이상**(실측 머리 = 3자) ⑵ ` ↑ ` ⑶ 숫자 1자 이상 ⑷ 그 뒤:
+///   · ` more` 의 **접두**(빈 것 = 줄 끝 포함 · ` m` · ` mo` …) = 좁은 폭·줄바꿈으로 잘린 윗선 → 참(보류 쪽으로 접음 · 잘리면 「빔」 이 되던 구멍)
+///   · 완전한 ` more` 면 그 뒤는 줄 끝 또는 `공백 + 괘선 글자`(이름표는 그 괘선 뒤라 보지 않음) — `─── ↑ 1 more transcript` 같은 전사 글은 아님.
+/// 숫자가 서기 전에 잘린 꼴(`─── ↑`)은 받지 않는다(숫자까지가 이 줄의 확정 표지). 실패 방향: 받으면 보류(초안), 안 받으면 종전(빔 가능).
 fn is_scrolled_input_top_border(line: &str) -> bool {
+    let line = line.trim_end();
     let is_box = |c: char| ('\u{2500}'..='\u{259F}').contains(&c);
-    if !line.starts_with(is_box) {
-        return false; // col 0 괘선 글자로 시작하지 않는다(들여쓴 줄도 여기)
-    }
     let lead_end = line.find(|c: char| !is_box(c)).unwrap_or(line.len()); // H-PRED-8: 계수 어휘 없이 경계로 잰다
+    if line[..lead_end].chars().nth(2).is_none() {
+        return false; // ⑴ col 0 괘선 3자 미만(들여쓴 줄 = 0자도 여기)
+    }
     let Some(r) = line[lead_end..].strip_prefix(" ↑ ") else {
-        return false;
+        return false; // ⑵
     };
     let digits = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
-    digits > 0 && r[digits..].starts_with(" more")
+    if digits == 0 {
+        return false; // ⑶
+    }
+    let tail = &r[digits..];
+    if " more".starts_with(tail) {
+        return true; // ⑷ 잘린 윗선(빈 것·` m`·` mo`·` mor`) 또는 줄 끝에서 끝난 완전 꼴(` more`)
+    }
+    tail.strip_prefix(" more ").is_some_and(|after| after.starts_with(is_box)) // ⑷ 완전 꼴 뒤 = 공백 + 괘선
 }
 
 /// ★(0.14.31 · 성찰 R2 · blocking) **변이 A 차단** — [`scan_composer`] 가 `rposition` 으로 고른
@@ -6430,6 +6442,58 @@ mod tests {
             rule.clone(),
         ] {
             assert!(!is_scrolled_input_top_border(&not_top), "{not_top:?} is not a cut input top border");
+        }
+    }
+
+    /// ★r4(codex 3R 1번 · master#fe266a0b ㉮㉰) ⓓ 가 **잘린** 윗선에서도 서야 한다 — 좁은 폭·줄바꿈으로 `─── ↑ 26 more …` 가 숫자 뒤에서 잘리면
+    /// (`─── ↑ 26` · `─── ↑ 26 m` · `─── ↑ 26 mo` · `─── ↑ 26 mor`) 그 아래 들여쓴 빈 `❯` 는 초안이다. c943c20da 에선 완전한 ` more` 만 받아 이 넷이 「빔」
+    /// (= 카드 2 가 사람 초안 보호 계수를 지움). 뮤턴트 M-prefix(접두 허용 끔)가 붉힌다. 숫자 전에서 잘린 `─── ↑` 는 받지 않는다(종전값).
+    #[test]
+    fn v0152r4_truncated_cut_input_top_border_is_still_a_draft() {
+        let tops = ["─── ↑ 26", "─── ↑ 26 m", "─── ↑ 26 mo", "─── ↑ 26 mor", "─── ↑ 26 more", "─── ↑ 26 mo   "];
+        for top in tops {
+            assert!(is_scrolled_input_top_border(top), "{top:?}: a cut input top border");
+            let s = format!("prior output\n{top}\n  draft line 27\n  ❯");
+            assert!(!composer_edit_region_empty(&s, "❯", None), "{top:?} over an indented glyph: read EMPTY");
+        }
+        assert!(!is_scrolled_input_top_border("─── ↑"), "cut before the count: not this sign");
+        assert!(!is_scrolled_input_top_border("─── ↑ "), "cut before the count: not this sign");
+    }
+
+    /// ★r4(codex 3R 2번 · ㉯㉰) ⓓ 오탐 줄이기 — 셋 다 「윗선 아님」 이라 그 아래 들여쓴 빈 마커는 종전대로 빔:
+    /// ⑴ 앞 괘선 3자 미만(`─ ↑ 1 more ──…` · 뮤턴트 M-lead) ⑵ 완전한 ` more` 뒤가 공백+괘선이 아닌 전사 글(`─── ↑ 1 more transcript` · 뮤턴트 M-tail)
+    /// ⑶ Claude 마커가 아닌 좌석(codex `›`)에서 올라온 걸음(완전한 윗선 꼴이어도 · 뮤턴트 M-marker). 대조: 같은 줄을 `❯` 좌석에서 = 초안.
+    #[test]
+    fn v0152r4_cut_input_top_border_lookalikes_are_not_the_sign() {
+        let full = format!("─── ↑ 26 more {} v0152fixture ─", "─".repeat(30));
+        let short_lead = format!("─ ↑ 1 more {}", "─".repeat(30));
+        for (name, top) in [
+            ("one box char before the arrow", short_lead.as_str()),
+            ("two box chars before the arrow", "── ↑ 1 more ──────────"),
+            ("transcript text after a full `more`", "─ ↑ 1 more transcript"),
+            ("transcript text after a full `more`, three box chars", "─── ↑ 1 more transcript"),
+            ("`more` glued to text", "─── ↑ 1 moreover"),
+        ] {
+            assert!(!is_scrolled_input_top_border(top), "{name}: {top:?} is not a cut input top border");
+            let s = format!("prior output\n{top}\n  row\n  ❯ ");
+            assert!(composer_edit_region_empty(&s, "❯", None), "{name}: the walk must end on it as before (empty)");
+        }
+        assert!(is_scrolled_input_top_border(&full), "control: the full measured shape");
+        let claude = format!("prior output\n{full}\n  row\n  ❯ ");
+        assert!(!composer_edit_region_empty(&claude, "❯", None), "control: Claude seat = a draft");
+        let codex = format!("prior output\n{full}\n  row\n  › ");
+        assert!(composer_edit_region_empty(&codex, "›", None), "codex seat: the sign is Claude's - the walk ends on it as before (empty)");
+    }
+
+    /// ★r4(master ㉱) ⓒ 의 현재 정책 핀(정책을 바꾸는 게 아니다) — 화면 머리까지 **빈 줄뿐**이고 맨 아래가 들여쓴 빈 마커면 초안(= 보류)이다.
+    /// 실제 유휴 화면에서 이 꼴이 나오는지는 866 실캡처 대기 — 나오면 이 핀이 바뀌어야 할 자리를 알려 준다. 대조: 같은 꼴의 col 0 마커 = 빔.
+    #[test]
+    fn v0152r4_blank_rows_to_the_head_over_an_indented_glyph_is_held_by_policy() {
+        for (s, m) in [("\n\n\n  ❯ ", "❯"), ("\n\n\n  ❯\u{a0}", "❯"), ("\n\n  › ", "›"), ("  ❯ ", "❯")] {
+            assert!(!composer_edit_region_empty(s, m, None), "{s:?}: current policy = draft (hold)");
+        }
+        for (s, m) in [("\n\n\n❯ ", "❯"), ("\n\n› ", "›")] {
+            assert!(composer_edit_region_empty(s, m, None), "{s:?}: control col-0 composer row = empty");
         }
     }
 }

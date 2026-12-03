@@ -1410,6 +1410,36 @@ def _hook_ours_is_dead(cmd, script_name, desired):
     return cmd == "sh " + path and desired is not None and desired != cmd
 
 
+# r5 · 2(master 추가 · TICKET=cysr-1122-v0152-gate-1203): 기준판(8bb196923)은 옛 루트(_CYS_LEGACY_HOOK_ROOTS) 아래의 우리 훅
+#   줄을 소망과 다르면 지웠다(죽은 줄이 남으면 좌석을 띄울 때마다 훅 오류가 화면에 보인다). r4 B 뒤엔 지금 팩 정확 꼴만 지워
+#   그 회수가 빠졌으므로 좁게 되살린다 = 옛 루트 목록(기준판 그대로) × writer 정확 꼴(`sh P` · `sh 'P'`) ∧ P 어휘 정규형 ∧
+#   P 파일 없음. 지금 팩 경로는 C(_hook_ours_is_dead)가 맡는다. Rust `legacy_root_dead_cmd` 와 같은 결론 · golden 표
+#   hook-ours-vectors.json legacy_root_vectors.
+_LEGACY_ROOT_BAD_CHARS = frozenset(";&|<>$`\"'\\(){}*?[]!#~")
+
+
+def _legacy_root_dead_cmd(cmd, script_name):
+    if not isinstance(cmd, str) or not cmd.startswith("sh "):
+        return False
+    rest = cmd[3:]
+    p = rest[1:-1] if len(rest) >= 2 and rest[0] == "'" and rest[-1] == "'" else rest
+    if any(c in _LEGACY_ROOT_BAD_CHARS or ord(c) < 0x20 or ord(c) == 0x7F for c in p):
+        return False
+    if not p.startswith("/") or p.startswith("//") or os.path.normpath(p) != p:
+        return False
+    if not p.endswith("/hooks/" + script_name) or not any(r in p for r in _CYS_LEGACY_HOOK_ROOTS):
+        return False
+    if p.startswith(os.path.join(pack_dir(), "hooks") + "/"):
+        return False
+    try:
+        os.lstat(p)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _hook_cmd_accepts(cmd, script_name, desired):
     """이 hook 명령이 소망을 채우는가 = 소망과 바이트 동일뿐(검증 r4 B · 손 고친 줄 인정 폐지 → 소망 줄을 붙인다 = 2회 발화 가능)."""
     return isinstance(cmd, str) and desired is not None and cmd == desired
@@ -1480,7 +1510,8 @@ def _prune_stale_hook_entries(arr, script_name, desired):
                 if _hook_entry_is_ours(cmd, script_name, prefix) or cmd == legacy:
                     changed = True
                     continue
-            elif _hook_cmd_is_ours(cmd, script_name) and _hook_ours_is_dead(cmd, script_name, desired):
+            elif (_hook_cmd_is_ours(cmd, script_name) and _hook_ours_is_dead(cmd, script_name, desired)) \
+                    or _legacy_root_dead_cmd(cmd, script_name):          # r5 · 2: 기준판 옛 루트 죽은 줄 회수
                 changed = True
                 continue
             hooks_kept.append(h)

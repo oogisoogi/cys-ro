@@ -3134,9 +3134,21 @@ def _rust_strip_comments_strings(src):
 #   목록은 지금 두 감싸개(merge_desired_hooks · verify_desired_hooks_registered)의 실물 그대로다 — 감싸개를 바꾸면 이 목록도 같은 커밋에서 바꾼다.
 # ★agy 1회(med · 11-28): 위임 인자 = **원문 정확 일치**(공백 지운 꼴)만 — 식별자 목록만 보면 `&[]` 로 hooks 를 버리거나 허용 이름끼리
 #   엮은 중첩 호출도 통과한다. 지금 두 감싸개의 실물 인자 그대로다(감싸개를 바꾸면 같은 커밋에서 이 목록도).
+# ★r5(TICKET=cysr-1122-v0152-gate-1203 · G·H): 카드 4 뒤 실물로 갱신 — hook_command_for 가 Result 가 되어 ⊇ 게이트는
+#   `.unwrap_or_default()`(빈 글자 = 결손 · core 가 빈 글자를 「등록됨」 으로 치지 않는다 = 시험 verify_refused_pack_path_is_missing_not_registered) ·
+#   병합기는 소망 글자를 먼저 확정한 뒤 정리 목록과 함께 `merge_desired_hooks_core_with` 로 위임(codex 코드 1R 7 · 한 락·한 원자 쓰기).
 _RUST_WRAPPER_ARGS_EXACT = frozenset({
-    "settings_path,hooks,&|script|hook_command_for(pack_dir,script),"
+    "settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
+    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),&stale,Some(pack_dir)",
+    "settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
     "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
+})
+# ★r5 · G: 가드와 꼬리 호출 사이 머리 문장 = **원문 정확 일치**(공백 지운 꼴)만 — 빈 머리(종전 꼴) 또는 병합기의 소망 글자 확정 ·
+#   정리 목록 계산(읽기만 · 쓰기 없음)뿐. 한 글자라도 바뀌면 적색(쓰기를 끼워 넣는 꼴 = 대조 「머리 문장에 쓰기 끼움」).
+_RUST_WRAPPER_PRELUDE_EXACT = frozenset({
+    "",
+    "letmutdesired=std::collections::BTreeMap::new();forhinhooks{desired.insert(h.script,hook_command_for(pack_dir,h.script)"
+    ".map_err(|e|e.to_string())?);}letstale=dead_legacy_hook_commands(pack_dir,hooks,&desired);",
 })
 _RUST_WRAPPER_GUARD_LOG_IDENTS = frozenset({"shell_hooks_degraded_note", "hooks", "len"})
 _RUST_WRAPPER_GUARD = re.compile(
@@ -3217,8 +3229,10 @@ def _rust_fn_body_following_core(src, start, core, need):
         need(_rust_idents(g.group("log") or "") <= _RUST_WRAPPER_GUARD_LOG_IDENTS,
              "%s 감싸개 가드 로그가 허용 밖 식별자를 쓴다(%s)" % (core, sorted(_rust_idents(g.group("log") or "") - _RUST_WRAPPER_GUARD_LOG_IDENTS)))
         inner = inner[g.end():]
-    tail = re.fullmatch(r"\s*" + re.escape(core) + r"\s*\((?P<args>.*)\)\s*", inner, re.S)
+    tail = re.fullmatch(r"(?P<pre>.*?)\b" + re.escape(core) + r"\s*\((?P<args>.*)\)\s*", inner, re.S)
     need(tail is not None, "%s 로 위임하는 감싸개가 허용 꼴(가드 + 꼬리 core(인자) 하나)이 아니다 — 숨긴 헬퍼·별칭·매크로·경로 호출 의심" % core)
+    need(re.sub(r"\s+", "", tail.group("pre")) in _RUST_WRAPPER_PRELUDE_EXACT,
+         "%s 감싸개 머리 문장이 허용 원문과 다르다(%r)" % (core, re.sub(r"\s+", "", tail.group("pre"))[:120]))
     args = re.sub(r"\s+", "", tail.group("args")).rstrip(",")
     need(args in _RUST_WRAPPER_ARGS_EXACT, "%s 위임 인자가 허용 원문과 다르다(%r)" % (core, args[:120]))
     all_defs = [m.start() for m in re.finditer(r"\bfn\s+" + re.escape(core) + r"\s*[<(]", scode)]
@@ -3352,15 +3366,18 @@ def h_conc_3():
     pk = _repo_file(os.path.join("src", "pack.rs"))
     mi = pk.find("pub fn merge_desired_hooks(")
     need(mi > 0, "Rust 병합기를 못 찾았다")
-    mbody = _rust_fn_body_following_core(pk, mi, "merge_desired_hooks_core", need)
+    mbody = _rust_fn_body_following_core(pk, mi, "merge_desired_hooks_core_with", need)   # r5 · G: 감싸개 위임 = _core_with
     # ★F1·F2 계측 타당성(codex 통합 1R·2R major 재발 방지): 위임 추적기 자체의 음성·양성 대조 — 위반 꼴은 「따라가지 않음(plain)」·적색,
     #   정상 위임만 「따라감(follow)」 · 따라갈 때 이어 붙는 core 는 **진짜 정의**(주석·raw 문자열 속 가짜 정의 아님).
     #   하나라도 어긋나면 이 핀은 공허하다(옛 핀 = 감싸개 본문만 · 그보다 약해지는 재발).
     _cc = "merge_desired_hooks_core"
     _good_core = "fn merge_desired_hooks_core(a: u8) -> u8 {\n    write_atomic(settings_path, a)\n}\n"
     _guard = "    if !shell_hooks_supported() {\n        return Ok(vec![]);\n    }\n"
-    _call = ("    merge_desired_hooks_core(\n        settings_path,\n        hooks,\n        &|script| hook_command_for(pack_dir, script),\n"
+    _call = ("    merge_desired_hooks_core(\n        settings_path,\n        hooks,\n        &|script| hook_command_for(pack_dir, script).unwrap_or_default(),\n"
              "        &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),\n    )")
+    _pre = ("    let mut desired = std::collections::BTreeMap::new();\n    for h in hooks {\n"
+            "        desired.insert(h.script, hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?);\n    }\n"
+            "    let stale = dead_legacy_hook_commands(pack_dir, hooks, &desired);\n")
     _hidden = "fn hidden_store(p: &Path) -> u8 {\n    std::fs::write(p, b)\n}\n"
     _bad_core = "fn merge_desired_hooks_core(a: u8) -> u8 {\n    std::fs::write(settings_path, a)\n}\n"
 
@@ -3404,6 +3421,10 @@ def h_conc_3():
         ("정상 감싸개 닫는 } 뒤 주석", _call + "\n} // wrapper end\nfn _pad() {", "", None, "follow"),
         ("정상 로그 가드+위임", "    if !shell_hooks_supported() {\n        eprintln!(\"[pack] {}\", shell_hooks_degraded_note(hooks.len()));\n        return Ok(vec![]);\n    }\n" + _call, "", None, "follow"),
         ("정상 위임만", _call, "", None, "follow"),
+        ("정상 머리 문장 + 위임", _guard + _pre + _call, "", None, "follow"),
+        ("머리 문장에 쓰기 끼움", _guard + _pre + "    std::fs::write(settings_path, b)?;\n" + _call, "", None, "red"),
+        ("머리 문장 한 글자 바꿈", _guard + _pre.replace("&desired", "&mut desired") + _call, "", None, "red"),
+        ("머리 문장만(가드 없음)", _pre + _call, "", None, "follow"),
     ]:
         _got = _ctl(_wrapper, _extra, _core)
         need(_got == _want, "계측 타당성 실패: 위임 추적기 대조 %s = %s (기대 %s)" % (_name, _got, _want))
@@ -3411,7 +3432,7 @@ def h_conc_3():
                                           + _bad_core, 0, _cc, need)
     need("std::fs::write(settings_path" in _decoy and "write_atomic(settings_path" not in _decoy,
          "계측 타당성 실패: 주석 속 가짜 core 정의를 이어 붙였다(진짜 정의 = 비원자 쓰기를 놓침)")
-    notes.append("위임 추적기 대조 28꼴 + 가짜 정의 1 통과(core 끝 주석·들여쓴 } 미끼·cfg 속성·사용자 매크로 인자·빈 슬라이스 인자 · 주석·문자열·raw·cr#·감싸개/헬퍼 쓰기·매크로·포인터·재바인딩·경로·허용 밖 인자·두 정의·매크로/impl 안 정의 = 비추적/적색 · 정상 3꼴 = 추적)")
+    notes.append("위임 추적기 대조 32꼴 + 가짜 정의 1 통과(r5 · 머리 문장 원문 정확 일치 4꼴 · core 끝 주석·들여쓴 } 미끼·cfg 속성·사용자 매크로 인자·빈 슬라이스 인자 · 주석·문자열·raw·cr#·감싸개/헬퍼 쓰기·매크로·포인터·재바인딩·경로·허용 밖 인자·두 정의·매크로/impl 안 정의 = 비추적/적색 · 정상 3꼴 = 추적)")
     need("write_atomic(settings_path" in mbody,
          "Rust 병합기가 원자 쓰기를 쓰지 않는다(반쪽 등록부 = 부트 발화 소실)")
     need("std::fs::write(settings" not in _code_lines(pk), "Rust 비원자 settings write 잔존")

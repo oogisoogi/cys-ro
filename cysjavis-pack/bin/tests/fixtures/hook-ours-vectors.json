@@ -306,5 +306,148 @@
    "cmd": "sh {P} ",
    "ours": false
   }
- ]
+ ],
+ "legacy_root_vectors": [
+  {
+   "name": "옛 루트 .aiterm",
+   "cmd": "sh /q/.aiterm/pack/hooks/x.sh",
+   "dead": true
+  },
+  {
+   "name": "옛 루트 .config/cysjavis",
+   "cmd": "sh /q/.config/cysjavis/pack/hooks/x.sh",
+   "dead": true
+  },
+  {
+   "name": "옛 루트 .cys(다른 팩)",
+   "cmd": "sh /q/.cys/old/pack/hooks/x.sh",
+   "dead": true
+  },
+  {
+   "name": "옛 루트 cysjavis-pack",
+   "cmd": "sh /q/src/cysjavis-pack/hooks/x.sh",
+   "dead": true
+  },
+  {
+   "name": "따옴표 꼴",
+   "cmd": "sh '/q d/.aiterm/pack/hooks/x.sh'",
+   "dead": true
+  },
+  {
+   "name": "옛 미따옴표 빈칸 꼴",
+   "cmd": "sh /q d/.aiterm/pack/hooks/x.sh",
+   "dead": true
+  },
+  {
+   "name": "다른 스크립트",
+   "cmd": "sh /q/.aiterm/pack/hooks/y.sh",
+   "dead": false
+  },
+  {
+   "name": "옛 루트 아님",
+   "cmd": "sh /q/aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "hooks 경계 아님",
+   "cmd": "sh /q/.aiterm/pack/myhooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "정규형 아님 ..",
+   "cmd": "sh /q/.aiterm/pack/hooks/../hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "정규형 아님 .",
+   "cmd": "sh /q/.aiterm/./pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "정규형 아님 //",
+   "cmd": "sh /q/.aiterm//pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "정규형 아님 머리 //",
+   "cmd": "sh //q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "상대 경로",
+   "cmd": "sh q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "~",
+   "cmd": "sh ~/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "$HOME",
+   "cmd": "sh $HOME/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "bash",
+   "cmd": "bash /q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "/bin/sh",
+   "cmd": "/bin/sh /q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "env 접두",
+   "cmd": "env A=1 sh /q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "큰따옴표",
+   "cmd": "sh \"/q/.aiterm/pack/hooks/x.sh\"",
+   "dead": false
+  },
+  {
+   "name": "작은따옴표 안 닫힘",
+   "cmd": "sh '/q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "꼬리 리다이렉트",
+   "cmd": "sh /q/.aiterm/pack/hooks/x.sh 2>/dev/null",
+   "dead": false
+  },
+  {
+   "name": "꼬리 빈칸",
+   "cmd": "sh /q/.aiterm/pack/hooks/x.sh ",
+   "dead": false
+  },
+  {
+   "name": "앞 명령 ;",
+   "cmd": "sh /tmp/a;/q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "탭",
+   "cmd": "sh\t/q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "줄바꿈 꼬리",
+   "cmd": "sh /q/.aiterm/pack/hooks/x.sh\n",
+   "dead": false
+  },
+  {
+   "name": "옵션",
+   "cmd": "sh -e /q/.aiterm/pack/hooks/x.sh",
+   "dead": false
+  },
+  {
+   "name": "지금 팩 경로(C 가 맡음)",
+   "cmd": "sh /p/.cys/pack/hooks/x.sh",
+   "dead": false
+  }
+ ],
+ "_doc_legacy_root": "r5 · 2(master 추가): 기준판 옛 루트(/.cys/ · /.config/cysjavis/ · /.aiterm/ · /cysjavis-pack/) × writer 정확 꼴(sh P · sh 'P') ∧ P 어휘 정규형 ∧ 파일 없음 = 죽은 줄(dead). 지금 팩 = /p/.cys/pack(그 경로는 C 판정이 맡아 여기선 false). 파이썬 _legacy_root_dead_cmd · Rust legacy_root_dead_cmd 가 같은 표를 읽는다."
 }

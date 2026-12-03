@@ -397,6 +397,41 @@ class ExecTargetGoldenR3(ExecTargetNotMentionR2):
 
 
 @unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class LegacyRootDeadR5(_PackEnv):
+    """r5 · 2(master 추가): 기준판이 지우던 옛 루트(_CYS_LEGACY_HOOK_ROOTS) 죽은 우리 줄 = 지금 판도 지움(writer 정확 꼴 ∧ 어휘
+    정규형 ∧ 파일 없음) · 옛 루트 산 줄 = 보존. Rust `hook_quote_tests::legacy_root_dead_*` 와 같은 golden 표."""
+
+    settings = RegistrarSamplesR1.settings
+    ss = RegistrarSamplesR1.ss
+    run_reg = RegistrarSamplesR1.run_reg
+
+    def test_golden_table(self):
+        os.environ["CYS_PACK_DIR"] = "/p/.cys/pack"
+        self.assertFalse(os.path.lexists("/q"), "시험 전제: /q 가 없어야 한다")
+        with open(os.path.join(SELF, "fixtures", "hook-ours-vectors.json"), encoding="utf-8") as f:
+            vec = json.load(f)["legacy_root_vectors"]
+        self.assertGreaterEqual(len(vec), 25)
+        bad = [(v["name"], v["cmd"]) for v in vec if PF._legacy_root_dead_cmd(v["cmd"], "x.sh") != v["dead"]]
+        self.assertEqual(bad, [])
+
+    def test_old_root_dead_removed_live_kept(self):
+        self.make_pack("plain")
+        desired = PF._cys_hook_cmd("x.sh")
+        dead = "sh " + os.path.join(self.root, "old", ".aiterm", "pack", "hooks", "x.sh")
+        dead_q = "sh '" + os.path.join(self.root, "old q", ".config", "cysjavis", "pack", "hooks", "x.sh") + "'"
+        live_dir = os.path.join(self.root, "live", ".aiterm", "pack", "hooks")
+        os.makedirs(live_dir)
+        with open(os.path.join(live_dir, "x.sh"), "w", encoding="utf-8") as f:
+            f.write("echo LIVE\n")
+        live = "sh " + os.path.join(live_dir, "x.sh")
+        got, ok = self.run_reg([dead, live, dead_q, "sh /u/mine.sh"])
+        self.assertEqual(got, [live, "sh /u/mine.sh", desired])
+        self.assertTrue(ok)
+        again, _ok = self.run_reg(got)                              # 멱등
+        self.assertEqual(again, got)
+
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
 class LegacyProbeFirstWordR1(_PackEnv):
     """검증 r1 고침(codex 코드 1R 3): 옛 꼴 생존 = 첫 낱말이 우리 경로인가(`$#==1` 아님)."""
 

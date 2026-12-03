@@ -1,8 +1,9 @@
 // (TICKET=cysr-1122-v0152-ui-1203 · 카드 6) 카드·그룹 「이름 변경」이 주인이 끝낼 때까지 열려 있는가.
 //   원작자 v0.15.2 aba027bce·05b833c46(S1 수정3)의 순수부 inlinerename.ts 를 파일째 받고, main.ts 는 우리 함수에 손으로 이식했다.
 //   이 시험은 원작자 시험(05b833c46 inlinerename.test.ts)의 순수부·IME 부분을 그대로 두고, main.ts 를 소스째 돌리는 부분은
-//   **우리 판 함수 몸**(peek·탭 포커스 기억·상황판·좌석 줄·renamedName)에 맞춰 다시 썼다. 원작자의 nameByUser·ownerNamedDept·
-//   이름 편집 중 전역 단축키 막기는 받지 않았다(우리 renamedName(D4 #4)이 같은 문제를 다른 방식으로 다룬다 · 단축키는 4갈래 밖).
+//   **우리 판 함수 몸**(peek·탭 포커스 기억·상황판·좌석 줄·renamedName)에 맞춰 다시 썼다. 원작자의 nameByUser·ownerNamedDept 는
+//   받지 않았다(우리 renamedName(D4 #4)이 같은 문제를 다른 방식으로 다룬다). 편집 중 전역 단축키는 원작자의 「막기」 대신 우리 좌석 제목
+//   규칙(「먼저 확정」)으로 받았다(VERIFY-ui R1 · 맨 끝 describe).
 //
 // ★무엇을 고정하나(닫히던 4갈래)
 //   ① 그룹 이름 칸: renderWsTabs 의 재구성 가드가 카드 칸(.ws-name)만 봐서 그룹 이름(.ws-group-name)을 고치는 중에도 목록을 지웠다.
@@ -619,5 +620,92 @@ describe("liveWsNameLabel — 그 id 의 카드 안 이름 칸을 #ws-tabs 에�
     }) as (id: number) => unknown;
     expect(fn(7)).toBe(null);
     expect(asked).toEqual(['#ws-tabs .ws-tab[data-ws-id="7"] .ws-name']);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// (VERIFY-ui R1 · master#6444e528) 이름을 고치는 중의 전역 단축키(⌘T·⌘D·⌘⇧D·⌘W·⌘±·⌘0·⌘K) — 편집이 이제 저절로 닫히지 않으므로,
+//   단축키를 그대로 돌리면 새 좌석이 생겨도 키보드가 이름 칸에 남아 「새 좌석에 친다고 생각한 글자」 가 이름으로 저장됐다.
+//   우리 규칙 = 좌석 제목 편집(ChatGPT F4 · focus_gate ⑮)과 같다: 단축키가 오면 **편집을 먼저 확정**하고 단축키를 처리한다
+//   (원작자는 막기 — 우리는 누른 단축키가 동작하고 이름은 친 그대로 저장되는 쪽이 덜 놀랍다고 봄 · 기준판 8bb196923 도 ⌘T 가 blur 로 확정했다).
+//   실물 3개를 이어 돌린다: 카드 startRename(+순수부) → 전역 keydown 처리기 → (actionNew 가 부르는) setFocus.
+describe("★R1 — 이름을 고치는 중 ⌘T: 편집이 먼저 확정되고 키보드는 새 좌석으로(실제 keydown 처리기 + 실제 setFocus)", () => {
+  function handlerSrc() {
+    const a = MAIN.indexOf('\nwindow.addEventListener("keydown", (e) => {\n  if (e.isComposing || e.keyCode === 229) return;');
+    const b = MAIN.indexOf("\n});\n", a);
+    expect(a).toBeGreaterThan(0);
+    expect(b).toBeGreaterThan(a);
+    return TS.transformSync(MAIN.slice(a + 1, b + 4));
+  }
+  function scene() {
+    const ws: Record<string, unknown> = { id: 1, name: "마케팅부" };
+    const label = new FakeEl("마케팅부");
+    const doc = {
+      activeElement: label as unknown,
+      body: "BODY",
+      hasFocus: () => true,
+      querySelector: (sel: string) => (sel === '[data-inline-rename="1"]' && label.attrs.get("data-inline-rename") === "1" ? label : null),
+    };
+    // 실제 setFocus(가짜 pane · 같은 document)
+    const counts = { termFocus: [] as number[], actions: [] as string[] };
+    const panes = new Map<string, unknown>();
+    for (const sid of [7, 9]) panes.set("k" + sid, { el: { classList: { toggle: () => {} } }, term: { focus: () => void counts.termFocus.push(sid) } });
+    const setFocus = new Function(
+      "document", "panes", "paneKey", "current", "modalLayerOpen", "deferPaneFocusUntilModalsClose", "updateFtRoot", "inlineRenameOpen",
+      "peekSid", "setFocusedSid", "lastTabView", "tabFocusMemo",
+      `${realFunction("setFocus")}\nreturn setFocus;`,
+    )(doc, panes, (sid: number) => "k" + sid, () => ({ id: 1 }), () => false, () => {}, () => {}, mod?.inlineRenameOpen ?? (() => false),
+      null, () => {}, new Map(), new Map()) as (sid: number) => void;
+    // 실제 카드 startRename
+    const start = new Function(
+      "label", "ws", "render", "UNTITLED", "renamedName", "beginInlineRename", "document", "window", "setTimeout",
+      "liveWsNameLabel", "restorePaneFocusAfterRename",
+      `${cardStartRename()}\nreturn startRename;`,
+    )(label, ws, () => {}, UNTITLED, renamedName, mod?.beginInlineRename, doc, { getSelection: () => ({ selectAllChildren() {} }) },
+      (fn: () => void) => fn(), () => null, () => {}) as () => void;
+    // 실제 endInlineRename(없는 판이면 빈 함수 — 그 판에서 붉어지는 이유는 동작이다)
+    let endInlineRename: () => void = () => {};
+    try {
+      endInlineRename = new Function("document", "inlineRenameTarget", "FocusEvent",
+        `${realFunction("endInlineRename")}\nreturn endInlineRename;`,
+      )(doc, mod?.inlineRenameTarget, class { constructor(public type: string) {} }) as () => void;
+    } catch { /* 고치기 전 판 */ }
+    // FakeEl 에 dispatchEvent 를 붙인다(브라우저처럼 그 이름의 처리기를 부른다)
+    (label as unknown as { dispatchEvent: (e: { type: string }) => boolean }).dispatchEvent = (e) => (label.fire(e.type), true);
+    // 실제 전역 keydown 처리기
+    let handler: ((e: unknown) => void) | null = null;
+    new Function(
+      "window", "document", "peekOpen", "closePeek", "notePeekDrop", "paletteOpen", "seatShortcutBlocked", "workRuntimeWanted",
+      "endPaneTitleEdit", "endInlineRename", "ccOpen", "openPalette", "actionNew", "actionSplit", "actionClose", "applyPanelZoom", "applyZoom",
+      handlerSrc(),
+    )({ addEventListener: (_t: string, fn: (e: unknown) => void) => void (handler = fn) }, doc, () => false, () => {}, () => {}, false,
+      () => false, () => true, () => {}, endInlineRename, false, () => void counts.actions.push("palette"),
+      () => { counts.actions.push("new"); setFocus(9); }, () => void counts.actions.push("split"), () => void counts.actions.push("close"),
+      () => {}, () => {});
+    const press = (k: string) => (handler as unknown as (e: unknown) => void)({ key: k, metaKey: true, ctrlKey: false, shiftKey: false, isComposing: false, keyCode: 0, preventDefault() {} });
+    return { ws, label, start, press, counts, setFocus };
+  }
+  it("⌘T: 친 이름이 먼저 저장되고 편집이 닫힌다 · 새 좌석이 생기고 그 좌석의 터미널이 키보드를 받는다", () => {
+    const s = scene();
+    s.start();
+    s.label.textContent = "전략";
+    s.press("t");
+    expect(s.counts.actions).toEqual(["new"]);
+    expect([s.label.contentEditable, s.ws.name]).toEqual(["false", "전략"]); // 확정(이름 칸이 더는 글자를 받지 않는다)
+    expect(s.counts.termFocus).toEqual([9]); // 키보드 = 새 좌석
+  });
+  it("⌘W·⌘D 도 같다(편집 먼저 확정) · 대조: ⌘A(칸 안의 글자 단축키)는 편집을 닫지 않는다", () => {
+    for (const k of ["w", "d"]) {
+      const s = scene();
+      s.start();
+      s.label.textContent = "영업";
+      s.press(k);
+      expect([s.label.contentEditable, s.ws.name]).toEqual(["false", "영업"]);
+    }
+    const c = scene();
+    c.start();
+    c.label.textContent = "영";
+    c.press("a");
+    expect([c.label.contentEditable, c.ws.name]).toEqual(["true", "마케팅부"]);
   });
 });

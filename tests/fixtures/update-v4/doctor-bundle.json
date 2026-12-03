@@ -27,7 +27,7 @@
     },
     {
       "action": "",
-      "detail": "실소비 config(/Users/admin/.cys/claude) 각성 hook 등록됨 · 개인 프로필: 각성 hook 집합 등록됨(SessionStart+UserPromptSubmit)",
+      "detail": "실소비 config(~/.cys/claude) 각성 hook 등록됨 · 개인 프로필: 각성 hook 집합 등록됨(SessionStart+UserPromptSubmit)",
       "name": "hook",
       "status": "OK"
     },
@@ -45,7 +45,7 @@
     },
     {
       "action": "",
-      "detail": "각성 훅 설치 표적 = 실소비 dir (/Users/admin/.cys/claude)",
+      "detail": "각성 훅 설치 표적 = 실소비 dir (~/.cys/claude)",
       "name": "config-dir-target",
       "status": "OK"
     },

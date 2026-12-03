@@ -15791,7 +15791,11 @@ fn deliver_queued(
         // ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 재구현 · TICKET=cysr-1122-v0152-core-1203): 큐는 비었는데
         //   「쓰다 만 글」 계수가 남은 좌석 — 아래 빈 큐 `continue` 때문에 stale 리셋(`maybe_reset_stale_pending_input`)에 닿지 못해
         //   대화창 키(/config·/login 을 닫은 뒤 등)가 남긴 계수가 사람이 Ctrl-U 를 칠 때까지 남았다(직접 send 거부 · 순환이 초안으로 읽음).
-        reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs);
+        //   ★r2(codex 1R 항목 2): 지웠으면 이 좌석의 이 틱 나머지를 건너뛴다(기존 큐 길의 「리셋 틱에는 배달하지 않는다」 와 같은 규칙) —
+        //   지운 직후 들어온 큐 머리를 같은 틱에 배달하지 않는다.
+        if reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs) {
+            continue;
+        }
         // ★G1(W2-D): 머리 스냅샷 — 빈 큐는 어느 분기에서도 할 일이 없다(depth 경보는
         // depth≥임계≥1, 기아 경보는 머리 존재가 전제 — 관측 동등·무회귀). 락은 순간 보유.
         // 스냅샷과 실제 배달(deliver_head_locked) 사이 머리가 바뀌는 창은 clear(drain·
@@ -15960,7 +15964,7 @@ fn deliver_queued(
             // ★(0.14.31 · B-2②) input_pending 고착 수리 — 화면은 빈 프롬프트·정적·모달 없음인데
             //   데몬 계수만 >0 인 상태가 **같은 세대**로 quiet 임계 이상 지속되면 stale 로 리셋.
             //   리셋 틱에는 배달하지 않는다(다음 틱이 다시 관측한다).
-            if maybe_reset_stale_pending_input(daemon, &s, &obs, quiet, marker, placeholder) {
+            if maybe_reset_stale_pending_input(daemon, &s, &obs, quiet, marker, placeholder, false) {
                 block(BLOCKED_INPUT_PENDING);
                 continue;
             }
@@ -16099,27 +16103,28 @@ fn reset_stale_count_on_idle_seat(
     quiet: u64,
     quiesce_hold: u64,
     tick_defs: &dyn Fn() -> Arc<(serde_json::Value, serde_json::Value)>,
-) {
+) -> bool {
     if s.pending_input_bytes.load(Ordering::Relaxed) == 0
         || !s.pending_queue.lock().unwrap().is_empty()
         || !crate::alert_route::seat_is_agent_backed(s)
     {
-        return;
+        return false;
     }
     if quiescing_since_and_age(daemon, s).is_some_and(|(_, age)| quiesce_hold_active(Some(age), quiesce_hold)) {
-        return;
+        return false;
     }
     {
         let st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
         if st.in_paste && st.paste_opened_at.is_some_and(|t| t.elapsed().as_secs() < PASTE_OPEN_TTL_SECS) {
-            return;
+            return false;
         }
     }
     let Some((markers, placeholder)) = surface_prompt_marker(s, &tick_defs()) else {
-        return;
+        return false;
     };
     let obs = observe_prompt(s, &markers);
-    maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
+    // 큐 빔은 지우기 직전에 다시 확인한다(require_empty_queue = true · 락 차례 pending_queue → input_gate).
+    maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref(), true)
 }
 
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
@@ -16136,6 +16141,7 @@ fn maybe_reset_stale_pending_input(
     quiet: u64,
     marker: &str,
     placeholder: Option<&str>,
+    require_empty_queue: bool,
 ) -> bool {
     let quiet_for = obs.quiet_secs;
     let pending = s.pending_input_bytes.load(Ordering::Relaxed);
@@ -16192,6 +16198,13 @@ fn maybe_reset_stale_pending_input(
     *slot = None;
     drop(slot);
     {
+        // ★1.1.22 v0152-core r2(codex 1R 항목 2): 빈 큐 좌석 갈래(`reset_stale_count_on_idle_seat`)는 큐가 빈 것을 관측 전에 한 번 봤을 뿐이다 —
+        //   그 사이 enqueue 가 들어왔으면 지우지 않는다. 큐 락을 **먼저** 잡고 그 안에서 input_gate 를 잡는다(기존 락 차례 pending_queue → input_gate)
+        //   — 지우는 동안 enqueue 가 끼어들지 못한다. 큐 길(false)은 종전 그대로(큐 락을 잡지 않는다).
+        let queue_guard = require_empty_queue.then(|| s.pending_queue.lock().unwrap());
+        if queue_guard.as_ref().is_some_and(|q| !q.is_empty()) {
+            return false;
+        }
         let _gate = s.input_gate.lock().unwrap();
         // ★(리뷰 R5 · codex major) **상태 변경 시점에도** 관측의 유효성을 재확인한다 — 입력 세대·
         //   바이트 수만 보면 "일관된 빈 화면을 본 뒤 reader 가 실제 초안·선택기를 그렸는데 입력
@@ -35152,6 +35165,51 @@ mod tests {
         }
         p.process(format!("\r\n{bottom}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)").as_bytes());
         p.process(format!("\x1b[{};3H", row + 1).as_bytes());
+    }
+
+    /// ★r2(codex 1R 항목 2) enqueue 경합: 빈 큐 좌석 갈래가 화면을 본 **뒤**(stale 창이 무르익은 상태) 큐에 항목이 들어오면, 지우는 순간의
+    /// 재확인이 막는다 — 계수 유지 · 리셋 사건 0. 대조: 큐가 그대로 비어 있으면 같은 관측으로 지운다.
+    #[test]
+    fn v0152r2_emptydraft_enqueue_between_observation_and_reset_keeps_the_count() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152r2-race");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for (enqueue, want_cleared) in [(true, false), (false, true)] {
+            let (daemon, s) = emptydraft_seat(&format!("v0152r2-race-{enqueue}"));
+            let got = crate::state::test_until_no_pty_output(&s, "v0152r2 race", || {
+                paint_prompt(&s, "", "");
+                quiet_since(&s, 10);
+                let markers = vec!["❯".to_string()];
+                let obs = super::observe_prompt(&s, &markers);
+                // 첫 관측 = 스탬프 · 스탬프를 되감아 다음 관측이 지울 자격을 갖게 한다(두 틱을 잠 없이 건넘).
+                assert!(!super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, "❯", None, true));
+                if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                    stamp.2 -= std::time::Duration::from_secs(10);
+                }
+                let obs = super::observe_prompt(&s, &markers);
+                if enqueue {
+                    let e = daemon.next_queue_entry("[보고] 경합 중 들어온 항목".into(), None, "test");
+                    s.pending_queue.lock().unwrap().push_back(e);
+                }
+                let r = super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, "❯", None, true);
+                (r, s.pending_input_bytes.load(AtomicOrdering::Relaxed))
+            });
+            assert_eq!(got.0, want_cleared, "enqueue={enqueue}: reset result");
+            assert_eq!(got.1 == 0, want_cleared, "enqueue={enqueue}: count {}", got.1);
+            assert_eq!(emptydraft_resets(&daemon), usize::from(want_cleared), "enqueue={enqueue}: reset events");
+        }
+    }
+
+    /// ★r2(codex 1R 항목 2) 지운 틱은 그 좌석의 나머지를 건너뛴다(큐 길과 같은 규칙) — 호출부 모양 핀(같은 틱 안의 enqueue 를 결정론으로
+    /// 재현할 끼움 지점이 없어 소스로 핀한다 · `rqfix2_…_source` 핀과 같은 방식).
+    #[test]
+    fn v0152r2_idle_reset_tick_skips_the_rest_of_the_seat_source_pin() {
+        let src = include_str!("governance.rs");
+        let call = "        if reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs) {\n            continue;\n        }";
+        assert_eq!(src.matches(call).count(), 1, "the idle reset must skip the rest of the seat's tick when it cleared");
+        let pos = src.find(call).unwrap();
+        let snap = src[pos..].find("let snap = {").expect("head snapshot after the call");
+        assert!(snap < 2_000, "the call sits right before the head snapshot");
     }
 
     #[test]

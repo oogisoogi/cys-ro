@@ -268,6 +268,30 @@
     "harness": true
    },
    "why": "★HARNESS_SCAN_MAX_CHARS(5MB) 초과 — 통과시키지 않고 앞 200,000자로 판정한다(프리픽스 판정). 8MB 전문에 대한 residual/free_meaningful 은 계약면에 두지 않는다(비용)"
+  },
+  {
+   "name": "L0-client-autocont-reset",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "harness": true
+   },
+   "why": "1.1.22 v0152 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT) — Claude Code 클라이언트가 한도 풀림 때 스스로 넣는 「이어서」 글 · 2.1.335 바이너리 문구 1 · 실제 발생 CSO 2026-11-13 06:15 KST"
+  },
+  {
+   "name": "L0-client-autocont-early",
+   "text": "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "harness": true
+   },
+   "why": "1.1.22 v0152 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT) — Claude Code 클라이언트가 한도 풀림 때 스스로 넣는 「이어서」 글 · 2.1.335 바이너리 문구 2(한도 전 재개 · 원작자 표에 없음)"
+  },
+  {
+   "name": "L0-client-autocont-quoted-by-owner",
+   "text": "이 문구를 고쳐라: Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "harness": false
+   },
+   "why": "오너 줄 안 인용은 오너 것 — 전문 일치만 기계(거짓 양성 = 가장 비싼 실패)"
   }
  ],
  "layer0c": [
@@ -1237,6 +1261,30 @@
     "mission": "릴리스 게이트를 통과시켜라."
    },
    "why": "선언이 없어도 임무는 임무다 — 선언 존재를 임무의 전제로 삼지 않는다"
+  },
+  {
+   "name": "ME-client-autocont-only",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "mission": null
+   },
+   "why": "1.1.22 v0152 선택(원작자 0.15.2 INTEG-MISSION-AUTOCONT) — Claude Code 클라이언트가 한도 풀림 때 스스로 넣는 「이어서」 글 — 그 글만 있으면 임무 없음"
+  },
+  {
+   "name": "ME-client-autocont-then-owner",
+   "text": "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.\n배포 점검을 끝내라.",
+   "expect": {
+    "mission": "배포 점검을 끝내라."
+   },
+   "why": "첫 줄 클라이언트 글을 떼고 뒤 오너 줄로 임무를 정한다"
+  },
+  {
+   "name": "ME-client-autocont-quoted-by-owner",
+   "text": "다음 문구를 번역해: Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "mission": "다음 문구를 번역해: Your claude. ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete."
+   },
+   "why": "오너 줄 안 인용은 떼지 않는다(절 분할이 `claude.ai` 를 `claude. ai` 로 나누는 것은 기존 정규형)"
   }
  ]
 }

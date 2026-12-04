@@ -51,6 +51,7 @@ description: 디자인 토큰·그리드·다크모드를 근거 기반으로 �
   ```
 - 헤드리스 렌더 후 Read로 확인: 흰배경+검은글자=토큰 미적용 신호(주석/괄호 균형부터 의심).
 - 다크/라이트 양 테마 각각 렌더해 대비·구조 확인.
+- 완성 화면 3초 점검(핵심 하나가 시선 1번인가 · 글자 바닥 · ⑪ 틀에 박힌 AI 표식 5종은 정보일 때만) = `${CYS_PACK_DIR:-$HOME/.cys/pack}/skills/ppt-design-system/references/glance-test-checklist.md`(웹·슬라이드 공통).
 - ★CVD(색각이상) 검증(data-viz/색 시리즈): Brettel 1997 시뮬(★linear RGB·정확 행렬=libDaltonLens public domain·Lokno gist 행렬은 저자 자인 부정확=금지)→ΔE76. 시퀀셜=L*(명도) 단조 보존이면 CVD-safe 확증·카테고리=쌍 ΔE76 <11이면 색만 불충분(shape/라벨 필수). 'CVD-safe' 주장은 박제 전 시뮬로 자기검증(producer≠evaluator). 하네스 예=cys-homepage _cvd_verify.mjs(결정론·무서버).
 
 ## 원 설명 (목록 상주 설명 축소 전 원문 · 1.1.12 cysr-1112-skill-fold)

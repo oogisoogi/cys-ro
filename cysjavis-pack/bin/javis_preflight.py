@@ -2406,6 +2406,7 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
             lock = None
     try:
         data = {}
+        existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
         if os.path.isfile(settings_path):
             try:
                 with open(settings_path, encoding="utf-8") as f:
@@ -2413,6 +2414,7 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
             except (OSError, ValueError) as e:
                 return ("기존 settings.json 파싱 실패 — 덮어쓰기 거부(수동 복구 필요): %s (%s)"
                         % (settings_path, e))
+            existed = True
             if not isinstance(data, dict):
                 return "settings.json 루트가 객체가 아님 — 거부: %s" % settings_path
             # 최초 백업만 보존 — 재실행이 정상 백업을 손상 상태로 덮어쓰는 것을 차단.
@@ -2427,11 +2429,17 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
         err = mutate(data)
         if err:
             return err
-        if require_lock and os.path.isfile(settings_path) and not os.path.exists(settings_path + ".bak-preflight"):
-            try:
-                shutil.copy2(settings_path, settings_path + ".bak-preflight")
-            except OSError as e:
-                return "백업 생성 실패(쓰기 중단): %s (%s)" % (settings_path + ".bak-preflight", e)
+        # r5(codex r4 REVISE): 기존 파일을 읽었다면 첫 백업을 **반드시 시도**하고 실패하면(그 사이 잠금 밖 편집기가 지움 등) 쓰지 않는다 ·
+        #   백업이 이미 있으면 원본이 아직 있는지 확인 — 사라졌으면 옛 내용으로 되살리지 않는다(건너뜀 · 호출자가 stderr 1줄).
+        if require_lock and existed:
+            bak = settings_path + ".bak-preflight"
+            if not os.path.exists(bak):
+                try:
+                    shutil.copy2(settings_path, bak)
+                except OSError as e:
+                    return "백업 생성 실패(쓰기 중단 · 이번 런 건너뜀): %s (%s)" % (bak, e)
+            elif not os.path.isfile(settings_path):
+                return "읽은 뒤 원본이 사라짐 — 쓰지 않음(이번 런 건너뜀): %s" % settings_path
         body = json.dumps(data, ensure_ascii=False, indent=indent)
         if _lock is not None:
             _lock.atomic_write_text(settings_path, body)

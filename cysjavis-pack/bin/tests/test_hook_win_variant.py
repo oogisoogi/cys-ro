@@ -364,6 +364,34 @@ def fix_pass(PF, root, sink=None):
         check("D10 잠금 대기 중 -0 끼어듦 → 정리 건너뜀 · 백업 파일 수 무변(%d→%d) · 끼어든 글자 그대로" % (baks0, baks1),
               baks0 == baks1 == 0 and '"other": -0' in after10 and len(hook_lines(s10, "UserPromptSubmit", "inject-context.sh")) == 2,
               "", sink)
+        # D11(r5 · codex r4 REVISE) 읽고 mutate 가 쓰기로 정한 직후 잠금 밖 편집기가 파일을 지움 → 쓰기 0 · 파일 없음 그대로 ·
+        #   백업이 아직 없을 때(copy2 실패 길) · 이미 있을 때(원본 확인 길) 둘 다
+        real_dd = PF._win_dedupe_settings_data
+        for nm, pre_bak in (("nobak", False), ("bak", True)):
+            s11 = os.path.join(root, "d11-%s.json" % nm)
+            json.dump(data, open(s11, "w"), indent=2)
+            if pre_bak:
+                open(s11 + ".bak-preflight", "w").write("{}")
+            PF.resolve_registration_targets = lambda s11=s11: ([s11], None)
+            calls = []
+
+            def dd_then_delete(d, names, s11=s11, calls=calls):
+                out = real_dd(d, names)
+                calls.append(1)
+                if len(calls) == 2 and os.path.exists(s11):   # 1번째 = 잠금 전 탐색 · 2번째 = 잠금 안 mutate → 그 직후 지움
+                    os.remove(s11)
+                return out
+            PF._win_dedupe_settings_data = dd_then_delete
+            try:
+                P13 = PF.Preflight.__new__(PF.Preflight)
+                P13.fix = True
+                with windows_like(PF, seat=True):
+                    P13._win_launcher_dedupe_once()
+            finally:
+                PF._win_dedupe_settings_data = real_dd
+            bak_now = os.path.exists(s11 + ".bak-preflight")
+            check("D11 읽은 뒤 원본 삭제(%s) → 쓰기 0 · 파일 없음 그대로 · 백업 %s" % (nm, "그대로" if pre_bak else "없음"),
+                  len(calls) == 2 and not os.path.exists(s11) and bak_now == pre_bak, "calls=%d" % len(calls), sink)
         check("D7 r2 좁히기 무접촉(유니코드 공백 · 같은 글자 반복 · 대소문자 경로 · 수 matcher · 소수 timeout) = 바이트 무변",
               open(s7).read() == body7, "", sink)
     finally:

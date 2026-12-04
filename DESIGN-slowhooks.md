@@ -378,3 +378,7 @@
 - `_cys_hf_take`: 배타 생성 실패 뒤 「t 없음 ∧ 폴더 있음」 = 먼저 t 를 쓴 남이 일을 끝내고 unlock 으로 t 를 지운 틈일 수 있음(거짓 0 mkdir 뒤 B t 생성 → A 실패 → B unlock) → 배타 생성 1회만 더(r8 재시도와 같은 뜻 · 되풀이 0). 잡으면 호출부가 잠금 안에서 표식을 다시 읽음 = 722(인수: 잠금 안 표식 재판독 → 산 표식이면 skipped · 없으면 새로 spawned) · 768(배경 정리: 잠금 뒤 표식 토큰 대조 후에만 지움). 실패 = t 있음 1 · 폴더 없음 1 · 그 밖 rmdir 만 2.
 - 시험(시험용 사본에 줄 끼움 · 제품 무접촉): take_retry_after_owner_unlocked(B 생성·unlock 틈 고정 → rc 0 · t = A) · take_never_removes_foreign_t(두 번 쓰기 오류 뒤 rmdir 직전 C 가 t 끼움 → rc 2 · C 의 t 그대로) · take_leaves_noclobber_off(set +C 셸에서 성공·실패 뒤 $- 에 C 없음). 뮤턴트(재시도 뺌 · rm -f 되살림 · 서브셸→현재 셸 set -C · 사전 검사 뺌) sh·dash 전부 붉음(각각 노린 시험 · 예외 0).
 - 수렴 기준(master 미리 적음): 다음 codex 델타에서 새로 나오는 것이 「셋 이상 겹침」 또는 「신호 1회 중복뿐인 µs 창」 이면 코드 고침 없이 잔여 수용.
+
+**r18(codex r17 BLOCK 1·REVISE 1 → master#5ba0d0f6)**
+- `_cys_hf_take` 재시도 갈래: 둘째 배타 생성도 실패했고 t 가 없으면 폴더가 있든 없든 2(nomark) — 재시도 갈래의 `[ -d "$1" ] || return 1` 줄을 없앰(rmdir 은 빈 폴더일 때만 · 폴더가 이미 없으면 rmdir 실패를 삼키고 2). 순서 = A 첫 시도 실패(B 의 t) → B 배경 정리가 t 삭제 → A 폴더 있음 확인 → B rmdir → A 재시도 ENOENT → r17 은 1(바쁨) → 호출부 skipped(inflight) 인데 표식도 실행자도 없음 = 신호 손실. 손실보다 허용된 µs 중복 쪽. 첫 갈래(사전 검사 뒤 첫 시도 실패)의 「폴더 없음 1」 은 r15 설계 그대로(범위 밖).
+- 시험: take_retry_folder_gone_is_nomark(사본 줄 끼움으로 그 순서 고정 → take rc 2 · 폴더 없음 · 호출부 죽은 표식 인수 결과 spawned(nomark) · 신호 실제로 감) · take_leaves_noclobber_off 실패 쪽 = chmod 대신 사본 줄 끼움(두 배타 생성 자리 모두 지나 rc 1 · t = 남의 것) = root 에서도 같은 단언(종전 root 거짓 초록) · take_never_removes_foreign_t 끼울 자리 = 마지막 rmdir 바로 앞(없어진 줄 대신 · 같은 틈). 뮤턴트 「재시도 갈래 폴더 없음 → 1 되살림」 sh·dash 붉음.

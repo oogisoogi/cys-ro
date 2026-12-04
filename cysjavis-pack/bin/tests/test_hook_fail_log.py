@@ -718,24 +718,48 @@ class T(unittest.TestCase):
         L = os.path.join(self.st, "ft.lock")
         os.makedirs(L)
         os.chmod(L, 0o500)
-        hk = self._take_copy("hk-ft", [("[ -d \"$1\" ] || return 1", 1, "after", 'chmod 700 "$1"; printf "9 C.9\\n" > "$1/t"')])
+        #   (r18: 재시도 갈래의 폴더 검사 줄이 없어져 끼울 자리 = 마지막 rmdir 바로 앞 · 같은 틈)
+        hk = self._take_copy("hk-ft", [("rmdir \"$1\"", 0, "before", 'chmod 700 "$1"; printf "9 C.9\\n" > "$1/t"')])
         r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; _cys_hf_take "%s"; echo "rc=$?"' % (hk, L), _base_env())
         os.chmod(L, 0o700) if os.path.isdir(L) else None
         t = os.path.join(L, "t")
         self.assertEqual((r.stdout, open(t).read() if os.path.exists(t) else "(지워짐)"), ("rc=2\n", "9 C.9\n"), r.stderr)
 
+    def test_signal_take_retry_folder_gone_is_nomark(self):
+        # r18(codex r17 BLOCK · master#5ba0d0f6): A 첫 배타 생성 실패(B 의 t) → B 정리가 t 를 지움 → A 폴더 있음 확인 → B rmdir → A 재시도
+        #   ENOENT → 1(바쁨)이 아니라 2(nomark). 1 이면 호출부가 skipped(inflight) 로 접는데 표식도 실행자도 없어 신호 손실.
+        #   ⓐ take 단독 rc 2 ⓑ 호출부(죽은 표식 인수 → 잠금) 결과 spawned(nomark) · 신호가 실제로 감.
+        inj = [("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 0, "after", 'printf "9 B.9\\n" > "$1/t"'),   # 첫 시도 앞: B 의 t
+               ("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 1, "before", 'rm -f "$1/t"'),                # 첫 시도 실패 뒤: B 정리가 t 지움
+               ("[ -d \"$1\" ] || return 1", 0, "after", 'rmdir "$1"')]                               # 폴더 확인 뒤 재시도 앞: B rmdir
+        L = os.path.join(self.st, "fg.lock")
+        os.makedirs(L)
+        hk = self._take_copy("hk-fg", inj)
+        r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; _cys_hf_take "%s"; echo "rc=$?"' % (hk, L), _base_env())
+        self.assertEqual((r.stdout, os.path.exists(L)), ("rc=2\n", False), r.stderr)
+        env, sig = self._counsel_env()
+        with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
+            f.write("1000 old.tok\n")
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hk, env)
+        _wait_bg(env)
+        self.assertIn(" signal=spawned(nomark) ", self.lines()[-1])
+        self.assertTrue(os.path.exists(sig), "재시도 ENOENT 뒤 신호가 빠졌다(손실)")
+
     def test_signal_take_leaves_noclobber_off(self):
         # r17 ⓑ(codex r16 REVISE): noclobber 가 꺼진 셸에서 take 성공·실패 뒤에도 $- 에 C 가 없다(배타 생성 = 서브셸 · 현재 셸 set -C 꼴이면 붉음).
+        # r18(codex r17 REVISE · master#5ba0d0f6): 실패 쪽을 chmod 대신 사본 줄 끼움으로 — 두 배타 생성 자리를 모두 지나 실패(1)하게 고정 =
+        #   root 에서도 같은 단언(종전은 root 에서 want = 자기 출력 = 거짓 초록). 성공 쪽 = 제품 그대로 · 실패 쪽 = 사본 · 셸 하나씩.
         ok = os.path.join(self.st, "nc-ok.lock"); os.makedirs(ok)
-        ro = os.path.join(self.st, "nc-ro.lock"); os.makedirs(ro)
-        script = ('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; set +C; '
-                  '_cys_hf_take "%s"; a=$?; case "$-" in *C*) echo "C-after-ok" ;; esac; '
-                  'chmod 500 "%s"; _cys_hf_take "%s"; b=$?; case "$-" in *C*) echo "C-after-fail" ;; esac; echo "rc=$a,$b"') % (HOOKS, ok, ro, ro)
-        r = _sh(script, _base_env())
-        if os.path.isdir(ro):
-            os.chmod(ro, 0o700)
-        want = "rc=0,2\n" if not (hasattr(os, "geteuid") and os.geteuid() == 0) else r.stdout
-        self.assertEqual(r.stdout, want, r.stderr)
+        ng = os.path.join(self.st, "nc-ng.lock"); os.makedirs(ng)
+        hk = self._take_copy("hk-nc", [("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 0, "after", 'printf "9 B.9\\n" > "$1/t"'),
+                                       ("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 1, "before", 'rm -f "$1/t"'),
+                                       ("[ -d \"$1\" ] || return 1", 0, "after", 'printf "9 C.9\\n" > "$1/t"')])
+        tail = '_cys_hf_take "%s"; a=$?; case "$-" in *C*) echo "C-after" ;; esac; echo "rc=$a"'
+        head = '. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; set +C; '
+        r1 = _sh(head % HOOKS + tail % ok, _base_env())
+        r2 = _sh(head % hk + tail % ng, _base_env())
+        self.assertEqual((r1.stdout, r2.stdout, open(os.path.join(ng, "t")).read()), ("rc=0\n", "rc=1\n", "9 C.9\n"),
+                         r1.stderr + r2.stderr)
 
     def test_product_hooks_have_no_test_switch(self):
         # r12: 제품 훅에 시험 전용 환경 스위치(CYS_TEST_HF_*) 0줄 · _lib.sh 의 표지 줄 = 정확히 1(사본 도우미가 끼울 자리).

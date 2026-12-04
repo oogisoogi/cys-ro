@@ -534,10 +534,12 @@ _cys_hook_timing_end() {
 # not found」)에도 기록이 남게 date·wc·mkdir 은 있으면 쓰고 없으면 건너뛴다. 쓰기 실패 전부 삼킴 · stdout 무출력 ·
 # 256KB 넘으면 `.1` 로 한 번 돌린다(hook-timing.log 와 같은 규칙).
 # ★(integ3 · codex r2 ④) 표식 나이 판정 · 인수 잠금 — cys_hook_fail 전용(전역 _cys_hf_now·_cys_hf_to 를 읽는다 · 셸 내장 + mkdir/rmdir/rm).
-#   죽음 = 시각 칸이 숫자 아님 · 미래 · 나이 ≥ 상한+10초.
+#   죽음 = 시각 칸이 셸 정수 꼴이 아님 · 미래 · 나이 ≥ 상한+10초.
+#   ★(r10 · codex r8r9 BLOCK ①) 산술에 넣는 시각·상한은 「선행 0 없는 1~12자리 숫자」(또는 0)만 — `08` 은 dash·bash 3.2 산술에서
+#   셸이 끝나고(훅 종료 코드가 바뀜) 19자리+ 는 bash 에서 래핑돼 영영 산 것이 됐다. 그 밖 = 죽은 값(숫자 아님과 같은 길).
 _cys_hf_dead() {
   _cys_hd_t="${1:-}"
-  case "$_cys_hd_t" in ''|*[!0-9]*) _cys_hd_t=0 ;; esac
+  case "$_cys_hd_t" in ''|*[!0-9]*|0?*|?????????????*) _cys_hd_t=0 ;; esac
   # ★(r9 · barrier dash 120회 중 1 = 소유자 둘) 프로세스마다 now 를 시작 때 한 번 잰다 — 나중에 시작한 주인이 쓴 산 표식이 1초+ 앞설 수
   #   있다. 「미래 = 죽음」 은 여유(상한+10초)를 넘을 때만(시계가 크게 되돌아간 경우) · 그 안의 미래 = 나이 음수 = 산 것.
   [ "$_cys_hd_t" -gt $(( _cys_hf_now + _cys_hf_to + 10 )) ] 2>/dev/null && return 0
@@ -550,14 +552,14 @@ _cys_hf_dead() {
 #   그 .seen 은 앞 잠금이 남긴 것이라 버리고 다시 적는다(셸 내장 test -nt · 외부 stat 0) · .seen 을 적은 뒤 폴더가 사라졌거나 t 가
 #   생겼으면 .seen 을 지운다 · 회수에서 rmdir 이 실패했는데 t 가 없으면(남의 파일이 든 잠금) 회수 불가(2) = nomark(신호는 간다).
 #   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
+_cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t 를 씀 — 실패면 잡은 폴더를 돌려놓고 2(nomark · 잡았다고 하고 못 푸는 잠금 0)
+  if { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  rm -f "$1/t" 2>/dev/null; rmdir "$1" 2>/dev/null; return 2
+}
 _cys_hf_lock() {
-  if mkdir "$1" 2>/dev/null; then
-    { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
-  fi
+  if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
   if [ ! -e "$1" ]; then   # 그 사이 주인이 풀어 사라짐 = 한 번 더 잡아 본다(r6 · 부하 barrier 실측 1/10 = 이 순간을 생성 불능으로 읽었다)
-    if mkdir "$1" 2>/dev/null; then
-      { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
-    fi
+    if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
     [ -e "$1" ] || return 2   # 폴더가 없는데 못 만듦(읽기 전용 폴더) = 생성 불능
   fi
   # ★(r8 · CI 우분투 dash 실측 · barrier 5/12 붉음) `[ ! -e ]` 뒤 · 여기 전에 주인이 풀면 자리가 비어 「폴더 아님」 = 생성 불능(2) →
@@ -565,9 +567,7 @@ _cys_hf_lock() {
   #   읽음: 인수자가 풀었으면 새 표식 = skipped · 신호를 끝낸 정리가 풀었으면 표식 없음 = 새로 만들어 spawned · 못 잡으면 남의 산 잠금 = 바쁨).
   if [ ! -d "$1" ]; then
     [ -e "$1" ] && return 2   # .lock 자리가 폴더 아님 = 생성 불능
-    if mkdir "$1" 2>/dev/null; then   # 다시 잡기 = 1회 고정(되풀이 없음)
-      { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
-    fi
+    if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi   # 다시 잡기 = 이 자리 1회(r6 자리 1회와 합쳐 한 호출 mkdir 최대 3회 · 되풀이 없음)
     return 1   # 그 1회도 못 잡음(남이 또 잡음 · 또 사라짐 무엇이든) = 바쁨 → skipped · 기다림·되풀이 0(멈춤 0 이 먼저)
   fi
   _cys_hl_l=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l < "$1/t"; } 2>/dev/null
@@ -576,20 +576,26 @@ _cys_hf_lock() {
     #   쓰지 못하고 죽은 잠금은 다음 호출에서: 처음 본 시각을 곁 파일 <잠금>.seen 에 적고, 30초 넘게 그대로면 회수.
     _cys_hl_s=""; [ -f "$1.seen" ] && { IFS= read -r _cys_hl_s < "$1.seen"; } 2>/dev/null
     [ -n "$_cys_hl_s" ] && [ "$1" -nt "$1.seen" ] && _cys_hl_s=""   # (r7 ㉡) 폴더가 .seen 보다 새것 = 앞 잠금의 .seen
-    case "$_cys_hl_s" in ''|*[!0-9]*)
-      { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null
+    # ★(r10 · codex BLOCK ②) .seen 이 정규 파일이 아님(FIFO·폴더 …) = 읽지도 쓰지도 않고 2(nomark) — FIFO 쓰기는 무기한 대기 · 폴더는
+    #   매번 기록 실패 뒤 바쁨 = 영영 바쁨이었다. 기록 실패도 잠금이 그대로(t 없음)면 2.
+    if [ -e "$1.seen" ] && [ ! -f "$1.seen" ]; then return 2; fi
+    case "$_cys_hl_s" in ''|*[!0-9]*|0?*|?????????????*)
+      if ! { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null; then
+        [ -d "$1" ] && [ ! -f "$1/t" ] && return 2
+        return 1
+      fi
       { [ -d "$1" ] && [ ! -f "$1/t" ]; } || rm -f "$1.seen" 2>/dev/null   # (r7 ㉠) 그 사이 풀렸거나 t 가 생김 = 주인 없는 .seen 을 남기지 않음
       return 1 ;;
     esac
     [ "$_cys_hl_s" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1   # (r9) 미래 = 30초 넘게 앞설 때만
   fi
   _cys_hl_t="${_cys_hl_l%% *}"
-  case "$_cys_hl_t" in ''|*[!0-9]*) _cys_hl_t=0 ;; esac
+  case "$_cys_hl_t" in ''|*[!0-9]*|0?*|?????????????*) _cys_hl_t=0 ;; esac   # (r10) 셸 정수 꼴 아님 = 죽은 t
   if [ "$_cys_hl_t" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then   # (r9) 미래 = 30초 넘게 앞설 때만
     { rm -f "$1/t"; } 2>/dev/null
     if rmdir "$1" 2>/dev/null; then
       rm -f "$1.seen" 2>/dev/null
-      if mkdir "$1" 2>/dev/null; then { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; return 0; fi
+      if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
       return 1   # 지운 뒤 남이 먼저 잡음 = 바쁨
     fi
     [ -d "$1" ] && [ ! -f "$1/t" ] && return 2   # (r7 ㉢) 지우지 못했는데 t 없음(남의 파일이 든 잠금) = 회수 불가 → nomark · .seen 은 둔다(다음 호출도 곧바로 nomark · 30초마다 skipped 로 되돌아가지 않음)
@@ -605,10 +611,11 @@ _cys_hf_unlock() {
 }
 #   지금 epoch 초 → _cys_hf_now(셸 내장 우선 · 못 재면 빈 값).
 _cys_hf_epoch() {
-  _cys_hf_now="${EPOCHSECONDS:-}"
+  # CYS_TEST_HF_NOW = 시험 전용 고정 now(r10 · 판정 결정론) — 제품 길에는 그 이름이 없어 무동작(셸 변수 펼침 1회).
+  _cys_hf_now="${CYS_TEST_HF_NOW:-${EPOCHSECONDS:-}}"
   case "$_cys_hf_now" in ''|*[!0-9]*) { printf -v _cys_hf_now '%(%s)T' -1; } 2>/dev/null || _cys_hf_now="" ;; esac
   case "$_cys_hf_now" in ''|*[!0-9]*) _cys_hf_now="$(date +%s 2>/dev/null)" || _cys_hf_now="" ;; esac
-  case "$_cys_hf_now" in ''|0|*[!0-9]*) _cys_hf_now="" ;; esac
+  case "$_cys_hf_now" in ''|0|''|*[!0-9]*|0?*|?????????????*) _cys_hf_now="" ;; esac
 }
 
 cys_hook_fail() {
@@ -663,7 +670,7 @@ cys_hook_fail() {
   _cys_hf_sig="none"; _cys_hf_py=""; _cys_hf_tok=""
   _cys_hf_cc="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_counsel.py"
   _cys_hf_to="${CYS_HOOK_SIGNAL_TIMEOUT_S:-120}"
-  case "$_cys_hf_to" in ''|*[!0-9]*) _cys_hf_to=120 ;; esac
+  case "$_cys_hf_to" in ''|*[!0-9]*|0?*|?????????????*) _cys_hf_to=120 ;; esac   # (r10) 산술 전 셸 정수 꼴만
   _cys_hf_mk="${_cys_hf_f%/*}/hook-signal.inflight"   # 셸 내장만(PATH 가 깨진 순간 dirname 부재 → 뿌리 「/」 에 표식이 생기는 것 차단)
   if [ -z "${_CYS_HF_NOSIG:-}" ] && [ -f "$_cys_hf_cc" ]; then   # _CYS_HF_NOSIG = 신호 없는 기록 전용 길(상한 없음 1회 기록 ⑨)
     _cys_hf_py="$(cys_resolve_py >/dev/null 2>&1 && printf '%s' "${CYS_PY:-}")" || _cys_hf_py=""

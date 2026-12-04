@@ -381,33 +381,34 @@ class T(unittest.TestCase):
         lib = os.path.join(hooks, "_lib.sh")
         src = open(lib, encoding="utf-8").read()
         gap_at = '  if [ ! -d "$1" ]; then\n'
-        self.assertEqual(src.count(gap_at), 1, "창 넓힘 자리(_cys_hf_lock 의 -d 검사)를 못 찾음")
+        self.assertEqual(src.count(gap_at), 1, "창 자리(_cys_hf_lock 의 -d 검사)를 못 찾음")
+        gate = os.path.join(self.st, "gap-gate")
+        arrived = os.path.join(self.st, "gap-arrived")
+        # (r10 · codex REVISE) 상대 sleep 대신 장벽: 그 검사 바로 앞에서 도착 표식을 남기고 gate 가 사라질 때까지 선다 → 순서 고정
+        barrier = '  : > "%s"; while [ -e "%s" ]; do sleep 0.02; done\n' % (arrived, gate)
         with open(lib, "w", encoding="utf-8") as f:
-            f.write(src.replace(gap_at, "  sleep 0.6\n" + gap_at))
+            f.write(src.replace(gap_at, barrier + gap_at))
         env, sig = self._counsel_env()
-        hold = os.path.join(self.st, "hold")
-        env = dict(env, CYS_TEST_HF_HOLD=hold)
         mk = os.path.join(self.st, "hook-signal.inflight")
         lk = mk + ".lock"
         got = {}
         for case in ("takeover", "cleanup"):
-            for x in os.listdir(self.st):
-                if x.startswith("hold."):
-                    os.unlink(os.path.join(self.st, x))
             now = int(_t.time())
             with open(mk, "w") as f:
                 f.write("%d D.1\n" % (now - 1000))
             os.mkdir(lk)
             with open(os.path.join(lk, "t"), "w") as f:
                 f.write("%d D.1\n" % now)
-            open(hold, "w").close()
+            for x in (arrived,):
+                if os.path.exists(x):
+                    os.unlink(x)
+            open(gate, "w").close()
             p = subprocess.Popen([SH, "-c", '. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hooks], env=env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             t0 = _t.monotonic()
-            while not any(x.startswith("hold.") for x in os.listdir(self.st)) and _t.monotonic() - t0 < 30:
+            while not os.path.exists(arrived) and _t.monotonic() - t0 < 30:
                 _t.sleep(0.02)
-            os.unlink(hold)
-            _t.sleep(0.25)
+            self.assertTrue(os.path.exists(arrived), "%s: B 가 -d 검사 자리에 오지 않음(mkdir 실패 → -e 있음 길이 아님)" % case)
             if case == "takeover":
                 with open(mk, "w") as f:
                     f.write("%d A.9\n" % now)
@@ -415,6 +416,7 @@ class T(unittest.TestCase):
                 os.unlink(mk)
             os.unlink(os.path.join(lk, "t"))
             os.rmdir(lk)
+            os.unlink(gate)   # 주인 동작을 끝낸 뒤에만 B 를 보냄
             p.wait(timeout=60)
             line = self.lines()[-1]
             got[case] = line.split(" signal=")[1].split(" ")[0] if " signal=" in line else "?"
@@ -435,6 +437,8 @@ class T(unittest.TestCase):
         mk = os.path.join(self.st, "hook-signal.inflight")
         lk = mk + ".lock"
         far = 10 ** 10
+        N = 1800000000   # (r10 · codex REVISE) 고정 now(CYS_TEST_HF_NOW) — 벽시계·스케줄 지연과 무관하게 「now+2」 가 늘 2초 앞섬
+        env = dict(env, CYS_TEST_HF_NOW=str(N))
         got = {}
         for case in ("marker", "lock-t", "seen"):
             for ahead in (2, "far"):
@@ -442,8 +446,7 @@ class T(unittest.TestCase):
                 for x in (mk, lk + ".seen"):
                     if os.path.exists(x):
                         os.unlink(x)
-                now = int(_t.time())
-                t = far if ahead == "far" else now + ahead
+                t = far if ahead == "far" else N + ahead
                 if case == "marker":
                     with open(mk, "w") as f:
                         f.write("%d A.9\n" % t)
@@ -469,6 +472,71 @@ class T(unittest.TestCase):
                                "lock-t+2": "skipped(inflight)", "lock-t+far": "spawned",
                                "seen+2": "skipped(inflight)", "seen+far": "spawned"},
                          "조금 앞선 시각을 죽음으로 읽음(신호 2개) 또는 아주 먼 미래를 산 것으로 읽음(영영 막힘)")
+
+    def test_signal_bad_integer_times_are_dead_and_rc_kept(self):
+        # r10(codex r8r9 BLOCK ①): 표식 시각·신호 상한이 셸 정수 꼴이 아니면(선행 0 · 13자리+ · 빈 값 · 음수) 산술 전에 죽은 값 —
+        #   `08` 은 dash·bash 3.2 산술에서 셸이 끝나 훅 종료 코드가 바뀌었고 20자리는 bash 에서 래핑돼 영영 산 것이었다.
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        got = {}
+        n0 = [0]
+
+        def sigof():   # 이번 호출이 쓴 줄의 signal 칸 — 셸이 산술에서 끝나면 줄이 없다(「줄 없음」)
+            ln = self.lines() if os.path.exists(self.log) else []
+            new = ln[n0[0]:]
+            n0[0] = len(ln)
+            return new[-1].split(" signal=")[1].split(" ")[0] if new else "(줄 없음)"
+        for v in ("08", "0", "12345678901234567890", "", "-5", "007"):
+            with open(mk, "w") as f:
+                f.write("%s A.9\n" % v)
+            r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+            got["marker=%r" % v] = (r.returncode, sigof())
+            _wait_bg(env)
+        for v in ("08", "12345678901234567890", "-5"):
+            with open(mk, "w") as f:   # 죽은 표식 = 상한이 산술(_cys_hf_dead)에 들어가는 길
+                f.write("1000 old.tok\n")
+            r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, dict(env, CYS_HOOK_SIGNAL_TIMEOUT_S=v))
+            got["timeout=%r" % v] = (r.returncode, sigof())
+            _wait_bg(env)
+        want = {k: (0, "spawned") for k in got}
+        self.assertEqual(got, want, "셸 정수 꼴 아닌 시각·상한 = 훅 rc 0 유지 · 죽은 표식으로 인수(spawned)")
+
+    def test_signal_seen_not_regular_is_nomark(self):
+        # r10(codex BLOCK ②): t 없는 잠금의 <잠금>.seen 이 폴더·FIFO = 읽지도 쓰지도 않고 nomark(FIFO 쓰기 = 무기한 대기 ·
+        #   폴더 = 매번 기록 실패 뒤 바쁨 = 영영 skipped 이었다). 연속 3회 모두 nomark · 훅이 멈추지 않음(_sh 상한 30초).
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        for kind in ("dir", "fifo"):
+            if kind == "fifo" and not hasattr(os, "mkfifo"):
+                continue
+            shutil.rmtree(lk, ignore_errors=True)
+            shutil.rmtree(lk + ".seen", ignore_errors=True)
+            if os.path.lexists(lk + ".seen"):
+                os.unlink(lk + ".seen")
+            with open(mk, "w") as f:
+                f.write("1000 old.tok\n")
+            os.mkdir(lk)
+            if kind == "dir":
+                os.mkdir(lk + ".seen")
+            else:
+                os.mkfifo(lk + ".seen")
+            for i in range(3):
+                r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+                self.assertEqual(r.returncode, 0)
+                self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], "%s .seen %d번째 = 신호를 버렸다" % (kind, i + 1))
+                _wait_bg(env)
+
+    def test_signal_lock_t_write_failure_returns_lock(self):
+        # r10(codex REVISE): mkdir 로 잡은 뒤 t 기록이 실패하면 0(잡음)을 돌려주지 않는다 — 폴더를 돌려놓고 2(nomark).
+        #   umask 0277 = 새 폴더에 쓰기 권한 없음 → t 기록 실패(root 는 쓰므로 건너뜀).
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root 는 쓰기 권한 없는 폴더에도 쓴다")
+        L = os.path.join(self.st, "x.lock")
+        r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=B.1; umask 0277; _cys_hf_lock "%s"; echo "rc=$?"' % (HOOKS, L),
+                _base_env())
+        self.assertIn("rc=2", r.stdout, r.stderr)
+        self.assertFalse(os.path.exists(L), "t 를 못 쓴 잠금 폴더가 남았다(잡았다고 하고 못 푸는 잠금)")
 
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구

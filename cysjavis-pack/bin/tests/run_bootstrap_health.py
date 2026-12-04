@@ -3462,8 +3462,14 @@ def h_conc_3():
     # ★IG-23: **세 번째** Rust RMW writer — `retune_registered_hook_timeouts` 도 읽고 다시 쓴다.
     #   2026-09-05 최초 수리가 이것을 빠뜨렸다(writer 전수 색출로 발견). 목록으로 세지 말고
     #   **함수 본문마다** 핀한다 — 목록은 새 writer 가 생기면 조용히 낡는다.
+    #   ★1.1.22 hookdedupe: 본문이 주입형 `retune_registered_hook_timeouts_core` 로 옮겨졌다(맥에서 윈 꼴 재현 시험용) —
+    #   핀은 **RMW 가 실제로 있는 본문**을 보고, 공개 입구가 그 본문으로만 가는지도 함께 핀한다.
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
     need(ri > 0, "Rust timeout 재조정기를 못 찾았다")
+    need("retune_registered_hook_timeouts_core(" in pk[ri:pk.find("\n}\n", ri)],
+         "retune_registered_hook_timeouts 공개 입구가 본문(_core)을 거치지 않는다")
+    ri = pk.find("fn retune_registered_hook_timeouts_core(")
+    need(ri > 0, "Rust timeout 재조정기 본문(_core)을 못 찾았다")
     rbody = pk[ri:pk.find("\n}\n", ri)]
     need("acquire_settings_lock(settings_path)" in rbody,
          "retune_registered_hook_timeouts 가 공용 락을 잡지 않는다(세 번째 RMW writer)")
@@ -14284,6 +14290,9 @@ def h_timeout_u29():
     # ⓐ 얇은 집행기가 실재하고, 값을 올리는 **집행은 U-21 이 만든 교체 경로를 재사용**한다.
     need("pub fn retune_registered_hook_timeouts(" in pk, "timeout 재조정 집행기가 없다")
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
+    need("retune_registered_hook_timeouts_core(" in pk[ri:pk.find("\n}\n", ri)],
+         "재조정 공개 입구가 본문(_core)을 거치지 않는다")
+    ri = pk.find("fn retune_registered_hook_timeouts_core(")   # 1.1.22 hookdedupe: 본문 = 주입형 _core
     rbody = pk[ri:pk.find("\n}\n", ri)]
     need("raise_hook_timeout_in(" in rbody,
          "재조정이 U-21 교체 경로를 쓰지 않는다 — 같은 일을 하는 기구가 둘이 되면 계약이 갈린다")

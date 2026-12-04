@@ -1255,6 +1255,204 @@ def shell_hooks_supported():
     return os.name != "nt" or _win_hook_launcher() is not None
 
 
+# ★1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe · master#82c9c902 A): Windows 런처 표기 변형 인정 — Rust
+#   `pack::windows_hook_argv`·`windows_path_arg_norm`·`windows_launcher_variants_in` 의 짝. 이 짝이 없어서 좌석 셸(PATH 에
+#   bash)의 preflight --fix 가 데몬 꼴 `C:/…/cys/runtime/git/bin/bash.exe "<훅>"` 옆에 `bash "<훅>"` 을 덧붙였다(같은 훅 2회
+#   발화 · 12-04 실측). 두 언어가 같은 golden 표(tests/fixtures/hook-win-variant-vectors.json)를 읽어 한쪽만 바뀌면 붉어진다.
+#   규칙 전문은 Rust 주석(인자 경계 · 세 셸 공통 부분집합만 나눔 · 그 밖 = None = 인정 안 함).
+_WIN_ARGV_EXPAND = "$`%"
+_WIN_ARGV_BARE_BAD = "'\\&|<>();{}*?[]^!#~"
+# Rust `char::is_whitespace`(유니코드 White_Space)와 같은 집합 — 파이썬 str.isspace 는 U+001C~001F 를 더 넣어 갈린다.
+_RUST_WHITESPACE = frozenset("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+                             "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+
+
+def _win_hook_argv(cmd):
+    """Rust `windows_hook_argv` 와 같은 결과(인자 목록 또는 None)."""
+    out, cur = [], []
+    in_tok = in_q = last_close = tok_quote_start = False
+    n = len(cmd)
+    for i, c in enumerate(cmd):
+        if c in _WIN_ARGV_EXPAND:
+            return None
+        if in_q:
+            if c == '"':
+                in_q, last_close = False, True
+            elif c == "\\" and (i + 1 >= n or cmd[i + 1] in '"\\'):
+                return None
+            else:
+                cur.append(c)
+        elif c in _RUST_WHITESPACE:
+            if in_tok:
+                out.append("".join(cur))
+                cur, in_tok = [], False
+            last_close = False
+        elif c == '"':
+            if last_close:
+                return None   # 조각끼리 붙음
+            if not in_tok:
+                tok_quote_start = True
+            in_q = in_tok = True
+        elif c in _WIN_ARGV_BARE_BAD or (last_close and tok_quote_start):
+            return None
+        else:
+            if not in_tok:
+                tok_quote_start = False
+            cur.append(c)
+            in_tok, last_close = True, False
+    if in_q:
+        return None
+    if in_tok:
+        out.append("".join(cur))
+    return out
+
+
+def _win_path_arg_norm(tok):
+    """Rust `windows_path_arg_norm`: `\\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · 소문자(인자 안 공백·따옴표 글자 보존)."""
+    t = tok.replace("\\", "/")
+    if t.startswith("//?/"):
+        t = t[4:]
+    if len(t) >= 3 and t[0] == "/" and ("a" <= t[1] <= "z" or "A" <= t[1] <= "Z") and t[2] == "/":
+        t = t[1] + ":" + t[2:]
+    return t.lower()
+
+
+def _win_cmd_norm2(cmd):
+    argv = _win_hook_argv(cmd) if isinstance(cmd, str) else None
+    if argv is None or len(argv) != 2:
+        return None
+    return (_win_path_arg_norm(argv[0]), _win_path_arg_norm(argv[1]))
+
+
+def _win_variant_wants(script_path, candidates, isfile):
+    """인정 런처(`bash` + 실재 후보 각각) × 이 스크립트의 정규화 짝 목록 — Rust `windows_launcher_variants_in` 의 wants."""
+    launchers = [_win_hook_launcher_from(True, candidates, isfile)]
+    for c in candidates:
+        l = _win_hook_launcher_from(False, [c], isfile)
+        if l is not None:
+            launchers.append(l)
+    wants = []
+    for l in launchers:
+        w = _win_cmd_norm2('%s "%s"' % (l, script_path.replace("\\", "/")))
+        if w is not None:
+            wants.append(w)
+    return wants
+
+
+def _win_launcher_variants_in(data, event, script_path, candidates, isfile):
+    """순수 · Rust `windows_launcher_variants_in` 과 같은 결과: event 의 command 원문 중 인정 런처 변형 전부(설정 순서)."""
+    wants = _win_variant_wants(script_path, candidates, isfile)
+    out = []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    arr = hooks.get(event) if isinstance(hooks, dict) else None
+    for entry in arr if isinstance(arr, list) else []:
+        hs = entry.get("hooks") if isinstance(entry, dict) else None
+        for h in hs if isinstance(hs, list) else []:
+            cmd = h.get("command") if isinstance(h, dict) else None
+            if isinstance(cmd, str) and _win_cmd_norm2(cmd) in wants:
+                out.append(cmd)
+    return out
+
+
+def _hook_obj_timeout(h):
+    """Rust `hook_entry_timeout`: 정수 ≥0 그대로 · 실수 ≥0 는 버림 정수 · 그 밖(bool·음수·문자 등) = None."""
+    v = h.get("timeout") if isinstance(h, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return int(v) if v >= 0 else None
+
+
+def _win_dedupe_variants_in(arr, variants, keep_pref):
+    """순수 · arr(한 사건의 엔트리 목록) 제자리 · Rust `dedupe_launcher_variants_in` 과 같은 결과(golden 표 dedupe 행).
+    지움 = variants 원문인 hook 객체(키 ⊆ type·command·timeout · type=command · timeout 은 수) 가 같은 matcher 그룹에 2개 이상일 때
+    1개만 남김(keep_pref 와 같은 첫 줄 · 없으면 첫 줄) · 남긴 줄 timeout = 그룹 최댓값까지 올리기만 · 비게 된 엔트리는 키가
+    hooks·matcher 뿐일 때만 뺌. 반환 = 지운 수."""
+    def eligible(h):
+        if not isinstance(h, dict) or h.get("type") != "command":
+            return False
+        c = h.get("command")
+        if not isinstance(c, str) or c not in variants:
+            return False
+        if "timeout" in h and (isinstance(h["timeout"], bool) or not isinstance(h["timeout"], (int, float))):
+            return False
+        return all(k in ("type", "command", "timeout") for k in h)
+
+    groups = []
+    for ei, e in enumerate(arr):
+        hs = e.get("hooks") if isinstance(e, dict) else None
+        if not isinstance(hs, list):
+            continue
+        key = (True, json.dumps(e["matcher"], sort_keys=True, ensure_ascii=False)) if "matcher" in e else (False, None)
+        for hi, h in enumerate(hs):
+            if not eligible(h):
+                continue
+            for g in groups:
+                if g[0] == key:
+                    g[1].append((ei, hi))
+                    break
+            else:
+                groups.append((key, [(ei, hi)]))
+    drop, raise_ = set(), []
+    for _key, pos in groups:
+        if len(pos) < 2:
+            continue
+        keep = next((p for p in pos if arr[p[0]]["hooks"][p[1]]["command"] == keep_pref), pos[0])
+        ts = [t for t in (_hook_obj_timeout(arr[p[0]]["hooks"][p[1]]) for p in pos) if t is not None]
+        if ts:
+            k = _hook_obj_timeout(arr[keep[0]]["hooks"][keep[1]])
+            if k is None or k < max(ts):
+                raise_.append((keep, max(ts)))
+        drop.update(p for p in pos if p != keep)
+    if not drop:
+        return 0
+    for (ei, hi), t in raise_:
+        arr[ei]["hooks"][hi]["timeout"] = t
+    touched = sorted({ei for ei, _ in drop}, reverse=True)
+    for ei in touched:
+        hs = arr[ei]["hooks"]
+        hs[:] = [h for hi, h in enumerate(hs) if (ei, hi) not in drop]
+    for ei in touched:
+        e = arr[ei]
+        if not e["hooks"] and all(k in ("hooks", "matcher") for k in e):
+            del arr[ei]
+    return len(drop)
+
+
+def _win_dedupe_settings_data(data, script_names):
+    """settings dict 제자리: 각 사건 × 지금 팩 훅 스크립트마다 인정 변형 2줄 이상이면 1줄로(nt 전용 · 이 기계 env 후보).
+    반환 = ["<사건>←<스크립트> N줄", …] (빈 목록 = 무변)."""
+    if os.name != "nt" or not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+        return []
+    cands = _win_bash_candidates(os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"))
+    notes = []
+    for ev, arr in data["hooks"].items():
+        if not isinstance(arr, list):
+            continue
+        for sc in script_names:
+            try:
+                pref = _cys_hook_cmd(sc)
+            except HookPathRefused:
+                continue
+            v = _win_launcher_variants_in({"hooks": {ev: arr}}, ev, os.path.join(pack_dir(), "hooks", sc),
+                                          cands, os.path.isfile)
+            if len(v) >= 2:
+                n = _win_dedupe_variants_in(arr, v, pref)
+                if n:
+                    notes.append("%s←%s %d줄" % (ev, sc, n))
+    return notes
+
+
+def _win_cmd_is_launcher_variant(cmd, script_name):
+    """이 기계(nt) env 후보로: cmd 가 지금 팩 script_name 의 인정 런처 변형인가. unix = 늘 False(맥 동작 무변)."""
+    if os.name != "nt" or not isinstance(cmd, str):
+        return False
+    script = os.path.join(pack_dir(), "hooks", script_name)
+    wants = _win_variant_wants(
+        script, _win_bash_candidates(os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")),
+        os.path.isfile)
+    return _win_cmd_norm2(cmd) in wants
+
+
 # 강등 고지(로그·preflight 행 1줄) — Rust `pack::shell_hooks_degraded_note` 와 같은 문장.
 # ★잃는 것을 함께 적는다(agy 1R 수용): 개수만 적으면 사용자는 **무엇이 안 되는지** 모른다.
 #   강등이 기능을 없애는 것이 아니라, bash 가 없어 이미 죽어 있던 기능을 조용하게 만드는 것이다.
@@ -1478,8 +1676,14 @@ def _legacy_root_dead_cmd(cmd, script_name):
 
 
 def _hook_cmd_accepts(cmd, script_name, desired):
-    """이 hook 명령이 소망을 채우는가 = 소망과 바이트 동일뿐(검증 r4 B · 손 고친 줄 인정 폐지 → 소망 줄을 붙인다 = 2회 발화 가능)."""
-    return isinstance(cmd, str) and desired is not None and cmd == desired
+    """이 hook 명령이 소망을 채우는가 = 소망과 바이트 동일(검증 r4 B · 손 고친 줄 인정 폐지) ∨ (Windows) 같은 스크립트의
+    인정 런처 변형(1.1.22 hookdedupe · Rust 병합기와 같은 판정 — 안 그러면 좌석 셸 preflight 가 같은 훅 줄을 하나 더 붙인다).
+    옛 Windows writer 역슬래시 꼴은 인정하지 않는다 — 그 줄은 등록기가 지금 꼴로 바꿔 끼운다(H-SEED-5 · 종전 그대로)."""
+    if not isinstance(cmd, str) or desired is None:
+        return False
+    if cmd == desired:
+        return True
+    return cmd != _hook_old_win_bs_cmd(script_name) and _win_cmd_is_launcher_variant(cmd, script_name)
 
 
 def _statusline_prev_of_ours(cmd):
@@ -1554,6 +1758,8 @@ def _prune_stale_hook_entries(arr, script_name, desired):
                 changed = True
                 continue
             hooks_kept.append(h)
+            if _hook_cmd_accepts(cmd, script_name, desired):
+                have = True   # 1.1.22 hookdedupe: 남은 줄이 같은 스크립트의 인정 런처 변형(Windows)이면 덧붙이지 않는다
         if not changed:
             kept.append(entry)
         elif hooks_kept:
@@ -2889,6 +3095,36 @@ class Preflight:
                     return True
         return False
 
+    def _win_launcher_dedupe_once(self):
+        """★1.1.22 hookdedupe(master#50620bb9 A): --fix 런에서 **한 번** — 등록 대상 settings 마다 지금 팩 훅 스크립트의
+        인정 런처 변형 중복(같은 사건·matcher 2줄 이상)을 1줄로(Rust 병합기는 각성 훅 2개만 돌아 C27·C28·C33·C55 훅에 닿지 않는다).
+        「등록됨」 판정은 그대로 둔다(중복도 등록이다 — 점검 모드에 「미등록」 거짓 보고를 내지 않게) · 읽어서 중복이 없으면 파일
+        무접촉(백업도 안 만듦) · unix = 즉시 반환(맥 무변) · 고친 줄은 stderr 1줄."""
+        if getattr(self, "_win_dedupe_done", False) or not self.fix or os.name != "nt":
+            return
+        self._win_dedupe_done = True
+        if not shell_hooks_supported():
+            return
+        try:
+            names = sorted(n for n in os.listdir(os.path.join(pack_dir(), "hooks")) if n.endswith(".sh"))
+        except OSError:
+            return
+        for t in resolve_registration_targets()[0]:
+            probe = _read_json_tolerant(t)
+            if not isinstance(probe, dict) or not _win_dedupe_settings_data(probe, names):
+                continue
+            notes = []
+
+            def _mutate(data, notes=notes):
+                notes.extend(_win_dedupe_settings_data(data, names))
+                return None if notes else "noop"
+
+            err = _settings_rmw(t, _mutate)
+            if err and err != "noop":
+                sys.stderr.write("[preflight] ⚠ 런처 표기 중복 훅 정리 건너뜀: %s — %s\n" % (t, err))
+            elif notes:
+                sys.stderr.write("[preflight] 런처 표기 중복 훅 정리: %s (%s)\n" % (t, ", ".join(notes)))
+
     def _register_hook(self, settings_path):
         """hook 등록. 성공=None, 실패=사유 문자열 (호출자가 FAIL로 보고).
 
@@ -2950,6 +3186,7 @@ class Preflight:
         cid = "C08.hook-registered"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         _deg = self._degrade_shell_hooks([("SessionStart", "session-start.sh")])
         if _deg:
             self.add(cid, WARN, _deg)
@@ -3123,6 +3360,7 @@ class Preflight:
         cid = "C33.event-hooks"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         script = os.path.join(pack_dir(), "hooks", self.EVENT_HOOK)
         if not os.path.isfile(script):
             if not (self.fix and self.repair_via_init_pack() and os.path.isfile(script)):
@@ -5245,6 +5483,7 @@ class Preflight:
         cid = "C27.appbuild"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         fixed, warns = [], []
         # (a) 우리 스킬이 pack에 설치됐는지
         missing = [s for s in APPBUILD_SKILLS
@@ -5422,6 +5661,7 @@ class Preflight:
         cid = "C28.self-correction"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         # ★`fails` 를 여기서 만든다 — (a) 실재 검사에서도 **각성 티어 FAIL** 이 나올 수 있다
         #   (훅 본체 부재). 종전엔 (b) 등록 루프 직전에 만들어 (a)는 WARN 밖에 못 냈다.
         fixed, warns, fails = [], [], []
@@ -6023,6 +6263,7 @@ class Preflight:
         cid = "C55.grill-gate"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         fixed, warns, fails = [], [], []
         pd = pack_dir()
         # (a) 엔진 존재 + self-test 통과(producer≠evaluator 분리 회귀보호)

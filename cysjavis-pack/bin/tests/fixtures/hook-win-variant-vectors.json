@@ -1,0 +1,1111 @@
+{
+ "_doc": "1.1.22 hookdedupe golden 표 — Rust pack.rs(windows_hook_argv · windows_launcher_variants_in)와 파이썬 javis_preflight.py(_win_hook_argv · _win_launcher_variants_in)가 이 한 파일을 함께 읽는다. 한쪽만 바꾸면 그쪽 시험이 붉어진다. argv: [명령, 기대 인자 목록 또는 null(판정 불가 = 인정 안 함)]. variants: existing = 실재하는 후보 원문(역슬래시).",
+ "argv": [
+  [
+   "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+   [
+    "bash",
+    "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+   ]
+  ],
+  [
+   "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+   [
+    "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe",
+    "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+   ]
+  ],
+  [
+   "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/John Doe/.cys/pack/hooks/x.sh\"",
+   [
+    "C:/Program Files/Git/bin/bash.exe",
+    "C:/Users/John Doe/.cys/pack/hooks/x.sh"
+   ]
+  ],
+  [
+   "bash \"C:\\Users\\user\\.cys\\pack\\hooks\\x.sh\"",
+   [
+    "bash",
+    "C:\\Users\\user\\.cys\\pack\\hooks\\x.sh"
+   ]
+  ],
+  [
+   "bash C:\\Users\\x.sh",
+   null
+  ],
+  [
+   "bash \"a\" \"b\"",
+   [
+    "bash",
+    "a",
+    "b"
+   ]
+  ],
+  [
+   "bash \"$HOME/x.sh\"",
+   null
+  ],
+  [
+   "bash \"%LOCALAPPDATA%/x.sh\"",
+   null
+  ],
+  [
+   "bash 'C:/x.sh'",
+   null
+  ],
+  [
+   "bash \"C:/x.sh\" 2>&1",
+   null
+  ],
+  [
+   "bash \"C:/x.sh\\\"",
+   null
+  ],
+  [
+   "bash  \"C:/x.sh\"\t",
+   [
+    "bash",
+    "C:/x.sh"
+   ]
+  ],
+  [
+   "bash \"C:/Users/JOHNDO~1/x.sh\"",
+   [
+    "bash",
+    "C:/Users/JOHNDO~1/x.sh"
+   ]
+  ],
+  [
+   "bash C:/Users/JOHNDO~1/x.sh",
+   null
+  ],
+  [
+   "bash　\"C:/x.sh\"",
+   [
+    "bash",
+    "C:/x.sh"
+   ]
+  ],
+  [
+   "bash \"C:/x.sh\"",
+   [
+    "bash",
+    "C:/x.sh"
+   ]
+  ],
+  [
+   "bash\u001c\"C:/x.sh\"",
+   [
+    "bash\u001cC:/x.sh"
+   ]
+  ],
+  [
+   "\"\"",
+   [
+    ""
+   ]
+  ],
+  [
+   "   ",
+   []
+  ],
+  [
+   "a \"b\"\"c\"",
+   null
+  ],
+  [
+   "a \"b\"x",
+   null
+  ],
+  [
+   "a x\"b c\"d",
+   [
+    "a",
+    "xb cd"
+   ]
+  ],
+  [
+   "bash \"C:/x.sh",
+   null
+  ]
+ ],
+ "variants": [
+  {
+   "name": "bundled-exists",
+   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "program_files": "C:\\Program Files",
+   "existing": [
+    "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
+   ],
+   "event": "UserPromptSubmit",
+   "settings": {
+    "hooks": {
+     "UserPromptSubmit": [
+      "not-an-entry",
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+        }
+       ]
+      },
+      {
+       "matcher": "x",
+       "hooks": [
+        {
+         "type": "command"
+        },
+        5,
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+        },
+        {
+         "type": "command",
+         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/JOHNDO~1/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+        }
+       ]
+      }
+     ],
+     "SessionStart": [
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "expect": [
+    "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\"",
+    "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+   ]
+  },
+  {
+   "name": "no-candidate-exists",
+   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "program_files": "C:\\Program Files",
+   "existing": [],
+   "event": "UserPromptSubmit",
+   "settings": {
+    "hooks": {
+     "UserPromptSubmit": [
+      "not-an-entry",
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+        }
+       ]
+      },
+      {
+       "matcher": "x",
+       "hooks": [
+        {
+         "type": "command"
+        },
+        5,
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+        },
+        {
+         "type": "command",
+         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/JOHNDO~1/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+        }
+       ]
+      }
+     ],
+     "SessionStart": [
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "expect": [
+    "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+   ]
+  },
+  {
+   "name": "space-user",
+   "script": "C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\John Doe\\AppData\\Local",
+   "program_files": null,
+   "existing": [
+    "C:\\Users\\John Doe\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
+   ],
+   "event": "UserPromptSubmit",
+   "settings": {
+    "hooks": {
+     "UserPromptSubmit": [
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "\"C:/Users/John Doe/AppData/Local/cys/runtime/git/bin/bash.exe\" \"C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/John\" \"Doe/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh"
+        },
+        {
+         "type": "command",
+         "command": "C:/Users/John Doe/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh\""
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "expect": [
+    "\"C:/Users/John Doe/AppData/Local/cys/runtime/git/bin/bash.exe\" \"C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash \"C:/Users/John Doe/.cys/pack/hooks/role-bootstrap.sh\""
+   ]
+  },
+  {
+   "name": "no-event",
+   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "program_files": null,
+   "existing": [
+    "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
+   ],
+   "event": "PreToolUse",
+   "settings": {
+    "hooks": {
+     "UserPromptSubmit": [
+      "not-an-entry",
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+        }
+       ]
+      },
+      {
+       "matcher": "x",
+       "hooks": [
+        {
+         "type": "command"
+        },
+        5,
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+        },
+        {
+         "type": "command",
+         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/JOHNDO~1/.cys/pack/hooks/role-bootstrap.sh\""
+        },
+        {
+         "type": "command",
+         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+        }
+       ]
+      }
+     ],
+     "SessionStart": [
+      {
+       "hooks": [
+        {
+         "type": "command",
+         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "expect": []
+  }
+ ],
+ "dedupe": [
+  {
+   "name": "same-entry-keep-pref",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "echo user"
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "echo user"
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "across-entries-max-timeout",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": 900
+      }
+     ]
+    },
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 600
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 900
+      }
+     ]
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "different-matcher",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": "x",
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": "x",
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "absent-vs-empty-matcher",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": "",
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": "",
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "extra-key-ineligible",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "statusMessage": "s"
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "statusMessage": "s"
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "string-timeout-ineligible",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": "600"
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": "600"
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "bool-timeout-ineligible",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": true
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": true
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "three-no-pref-first-kept",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "nope",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": 600.7
+      }
+     ]
+    },
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"c:\\p\\hooks\\x.sh\""
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 1200
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": 1200
+      }
+     ]
+    }
+   ],
+   "removed": 2
+  },
+  {
+   "name": "note-entry-kept-empty",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "note": "n",
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "note": "n",
+     "hooks": []
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "negative-timeout-raised",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "nope",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": -5
+      },
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 600
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": 600
+      }
+     ]
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "matcher-object-order",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "matcher": {
+      "a": 1,
+      "b": 2
+     },
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": {
+      "b": 2,
+      "a": 1
+     },
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "matcher": {
+      "b": 2,
+      "a": 1
+     },
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "matcher-int-vs-float",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "matcher": 1,
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": 1.0,
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "matcher": 1,
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      }
+     ]
+    },
+    {
+     "matcher": 1.0,
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "junk-preserved",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+   "before": [
+    "junk",
+    {
+     "hooks": "nope"
+    },
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      7,
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    "junk",
+    {
+     "hooks": "nope"
+    },
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      7
+     ]
+    }
+   ],
+   "removed": 1
+  },
+  {
+   "name": "type-not-command",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "prompt",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\""
+      },
+      {
+       "type": "prompt",
+       "command": "bash \"C:/p/hooks/x.sh\""
+      }
+     ]
+    }
+   ],
+   "removed": 0
+  },
+  {
+   "name": "kept-higher-not-lowered",
+   "variants": [
+    "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+    "bash \"C:/p/hooks/x.sh\"",
+    "bash \"c:\\p\\hooks\\x.sh\""
+   ],
+   "keep_pref": "bash \"C:/p/hooks/x.sh\"",
+   "before": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 1200
+      },
+      {
+       "type": "command",
+       "command": "C:/L/bash.exe \"C:/p/hooks/x.sh\"",
+       "timeout": 600
+      }
+     ]
+    }
+   ],
+   "after": [
+    {
+     "hooks": [
+      {
+       "type": "command",
+       "command": "bash \"C:/p/hooks/x.sh\"",
+       "timeout": 1200
+      }
+     ]
+    }
+   ],
+   "removed": 1
+  }
+ ]
+}

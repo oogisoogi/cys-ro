@@ -1243,6 +1243,104 @@ fn raise_hook_timeout_in(
     changed
 }
 
+/// ★1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe · 설계 = 워커 폴더 DESIGN-hookdedupe.md): 이미 생긴 **윈 런처 표기 변형
+/// 중복 줄**을 한 줄로 줄인다(순수 · 1.1.21 G 는 더 붙이지 않을 뿐 이미 있는 2줄은 그대로 뒀다 → 훅이 두 번 돈다).
+///
+/// 지우는 조건(전부 충족):
+///  · `variants` = [`windows_launcher_variants_in`] 이 돌려준 원문 — 지금 팩의 이 스크립트 · 인정 런처 · 인자 정확히 둘.
+///    unix 는 변형 판정이 늘 빈 목록이라 이 함수가 아무것도 하지 않는다(맥·리눅스 동작 무변).
+///  · hook 객체 키가 `type`(="command") · `command` · `timeout`(수) 뿐 — 다른 키가 하나라도 있으면 사람 손이 탄 줄로 보고 무접촉.
+///  · 같은 이벤트 · 같은 matcher(엔트리 `matcher` 값이 JSON 으로 같음 · 키 없음 ≠ `""`) 안에 그런 객체가 **2개 이상**.
+/// 남기는 줄 = 그룹 안 `keep_pref`(이 프로세스의 소망 글자)와 바이트 같은 첫 줄 · 없으면 설정 순서 첫 줄.
+/// 남긴 줄의 `timeout` = 그룹 최댓값까지 **올리기만**(사용자가 다른 줄에 올려 둔 값 보존 · 내리지 않음 · 그룹에 timeout 이 없으면 무접촉).
+/// 지운 뒤 hook 이 0개가 된 엔트리는 엔트리 키가 `hooks`·`matcher` 뿐일 때만 엔트리째 뺀다.
+/// 반환 = 지운 hook 객체 수(0 = 무변).
+fn dedupe_launcher_variants_in(
+    root: &mut serde_json::Value,
+    event: &str,
+    variants: &[String],
+    keep_pref: &str,
+) -> usize {
+    let Some(arr) = root
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut(event))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return 0;
+    };
+    let eligible = |h: &serde_json::Value| -> bool {
+        let Some(o) = h.as_object() else { return false };
+        o.get("type").and_then(|t| t.as_str()) == Some("command")
+            && o.get("command").and_then(|c| c.as_str()).is_some_and(|c| variants.iter().any(|v| v == c))
+            && o.get("timeout").is_none_or(|t| t.is_number())
+            && o.keys().all(|k| matches!(k.as_str(), "type" | "command" | "timeout"))
+    };
+    // (matcher 값, [(엔트리 번호, hook 번호)]) — 설정 순서
+    let mut groups: Vec<(Option<serde_json::Value>, Vec<(usize, usize)>)> = Vec::new();
+    for (ei, e) in arr.iter().enumerate() {
+        let Some(hs) = e.get("hooks").and_then(|v| v.as_array()) else { continue };
+        let m = e.get("matcher").cloned();
+        for (hi, h) in hs.iter().enumerate() {
+            if !eligible(h) {
+                continue;
+            }
+            match groups.iter_mut().find(|g| g.0 == m) {
+                Some(g) => g.1.push((ei, hi)),
+                None => groups.push((m.clone(), vec![(ei, hi)])),
+            }
+        }
+    }
+    let mut drop: Vec<(usize, usize)> = Vec::new();
+    let mut raise: Vec<((usize, usize), u64)> = Vec::new();
+    for (_, pos) in &groups {
+        if pos.len() < 2 {
+            continue;
+        }
+        let cmd = |p: &(usize, usize)| arr[p.0]["hooks"][p.1]["command"].as_str().unwrap_or_default().to_string();
+        let keep = *pos.iter().find(|p| cmd(p) == keep_pref).unwrap_or(&pos[0]);
+        if let Some(t) = pos.iter().filter_map(|p| hook_entry_timeout(&arr[p.0]["hooks"][p.1])).max() {
+            if hook_entry_timeout(&arr[keep.0]["hooks"][keep.1]).is_none_or(|k| k < t) {
+                raise.push((keep, t));
+            }
+        }
+        drop.extend(pos.iter().filter(|p| **p != keep));
+    }
+    if drop.is_empty() {
+        return 0;
+    }
+    for ((ei, hi), t) in raise {
+        if let Some(o) = arr[ei]["hooks"][hi].as_object_mut() {
+            o.insert("timeout".into(), serde_json::json!(t));
+        }
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    for ei in (0..arr.len()).rev() {
+        let gone: Vec<usize> = drop.iter().filter(|p| p.0 == ei).map(|p| p.1).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        touched.push(ei);
+        if let Some(hs) = arr[ei].get_mut("hooks").and_then(|v| v.as_array_mut()) {
+            let mut i = 0usize;
+            hs.retain(|_| {
+                let keep = !gone.contains(&i);
+                i += 1;
+                keep
+            });
+        }
+    }
+    for ei in touched {
+        // touched 는 큰 번호부터 — 뒤에서부터 빼므로 앞 번호가 밀리지 않는다.
+        let e = &arr[ei];
+        let empty = e.get("hooks").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty());
+        let plain = e.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "hooks" | "matcher")));
+        if empty && plain {
+            arr.remove(ei);
+        }
+    }
+    drop.len()
+}
+
 /// `<settings>.cys-lock` 파일락 획득 — settings.json RMW 직렬화의 **단일 소유자**(G16 · H-CONC-3).
 ///
 /// python preflight 는 `javis_lock.FileLock(<settings>.cys-lock)` 으로 RMW 를 직렬화한다
@@ -1489,6 +1587,14 @@ fn merge_desired_hooks_core_with(
     for h in hooks {
         let desired = desired_for(h.script);
         let declared = declared_timeout_for(h);
+        // ★1.1.22 hookdedupe: 인정 런처 변형 줄이 이미 2줄 이상이면 먼저 한 줄로(unix = `variant` 빈 목록 = 무동작).
+        let dup = variant(&root, h.event, h.script);
+        if dup.len() >= 2 {
+            let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &desired);
+            if n > 0 {
+                added.push(format!("{}←{} (런처 표기 중복 {n}줄 정리)", h.event, h.script));
+            }
+        }
         if hook_registered_with_timeout_in(&root, h.event, &desired, declared) {
             continue;
         }
@@ -1600,6 +1706,21 @@ pub fn retune_registered_hook_timeouts(
     pack_dir: &Path,
     hooks: &[DesiredHook],
 ) -> Result<Vec<String>, String> {
+    retune_registered_hook_timeouts_core(settings_path, pack_dir, hooks, &|root, event, script| {
+        windows_launcher_variant_env(root, event, pack_dir, script)
+    })
+}
+
+/// [`retune_registered_hook_timeouts`] 본체 — 런처 변형 판정 주입(맥에서 윈 꼴 재현 시험용).
+/// ★1.1.22 hookdedupe: GUI 인앱 업데이트는 이 길만 탄다(U-29 와 같은 도달성) → 이미 생긴 런처 표기 중복 줄 정리도 여기서 한다.
+/// 정리는 **지우기만**(우리 줄 · 인정 런처 · 같은 사건·matcher · 2줄 이상 → 1줄) — 이벤트·엔트리·줄을 새로 만들지 않으므로
+/// 「설치 0」 계약 그대로다. unix = 변형 판정 빈 목록 = 종전과 바이트 동일.
+fn retune_registered_hook_timeouts_core(
+    settings_path: &Path,
+    pack_dir: &Path,
+    hooks: &[DesiredHook],
+    variant: LauncherVariantFn<'_>,
+) -> Result<Vec<String>, String> {
     // ★'없으면 만들지 않는다' — 이 한 줄이 '재조정'과 '설치'를 가르는 경계다.
     if !settings_path.exists() {
         return Ok(vec![]);
@@ -1633,6 +1754,15 @@ pub fn retune_registered_hook_timeouts(
     }
     let mut raised: Vec<String> = Vec::new();
     for h in hooks {
+        // ★1.1.22 hookdedupe: 런처 표기 중복 정리(선언 timeout 유무와 무관 · SessionStart 포함).
+        let dup = variant(&root, h.event, h.script);
+        if dup.len() >= 2 {
+            let pref = hook_command_for(pack_dir, h.script).unwrap_or_default();
+            let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &pref);
+            if n > 0 {
+                raised.push(format!("{}←{} (런처 표기 중복 {n}줄 정리)", h.event, h.script));
+            }
+        }
         // 선언이 없는 훅(SessionStart)은 축 자체가 없다 — 만지지 않는다.
         let Some(want) = declared_timeout_for(h) else {
             continue;
@@ -8742,7 +8872,7 @@ mod tests {
                 lines.reverse();
             }
             let p = td.join(format!("s-{flip}.json"));
-            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap();
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap();
             std::fs::write(&p, &body).unwrap();
             assert!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).is_empty(), "flip={flip}");
             assert!(merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap().is_empty(), "flip={flip}");
@@ -8759,7 +8889,7 @@ mod tests {
                 lines.reverse();
             }
             let p = td.join(format!("exact-low-{flip}.json"));
-            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap();
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap();
             std::fs::write(&p, &body).unwrap();
             assert!(verify_desired_hooks_registered_core(&p, &one, &desired_bash, &fixed).is_empty(), "flip={flip}");
             assert!(merge_desired_hooks_core(&p, &one, &desired_bash, &fixed).unwrap().is_empty(), "flip={flip}");
@@ -8771,14 +8901,38 @@ mod tests {
             serde_json::json!({"type": "command", "command": windows_hook_command(l, &script(ups.script)), "timeout": low}),
             serde_json::json!({"type": "command", "command": windows_hook_command("bash", &script(ups.script)), "timeout": low}),
         ];
-        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap())
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap())
             .unwrap();
         assert_eq!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).len(), 1);
         assert_eq!(merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap().len(), 1);
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        let hs = v["hooks"][ups.event][0]["hooks"].as_array().unwrap();
-        assert_eq!((hs[0]["timeout"].as_u64(), hs[1]["timeout"].as_u64()), (Some(want), Some(low)));
+        let evs = v["hooks"][ups.event].as_array().unwrap();
+        assert_eq!((evs[0]["hooks"][0]["timeout"].as_u64(), evs[1]["hooks"][0]["timeout"].as_u64()), (Some(want), Some(low)));
         assert!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).is_empty());
+        // ★1.1.22 hookdedupe: **같은 그룹**(같은 matcher)의 두 인정 줄은 이제 1줄로 준다 — 1.1.21 은 둘 다 남겼다(같은 훅 2회 발화).
+        //   남는 줄 = 설정 순서 첫 줄(소망 = 셋째 꼴이라 그룹에 없음) · timeout = 두 줄 중 큰 값(내리지 않음) · 따로 timeout 교정 없음.
+        for flip in [false, true] {
+            let mut lines = vec![
+                serde_json::json!({"type": "command", "command": windows_hook_command(l, &script(ups.script)), "timeout": low}),
+                serde_json::json!({"type": "command", "command": windows_hook_command("bash", &script(ups.script)), "timeout": want}),
+            ];
+            if flip {
+                lines.reverse();
+            }
+            let first = lines[0]["command"].clone();
+            let p = td.join(format!("same-group-{flip}.json"));
+            std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap())
+                .unwrap();
+            assert_eq!(
+                merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap(),
+                vec![format!("{}←{} (런처 표기 중복 1줄 정리)", ups.event, ups.script)],
+                "flip={flip}"
+            );
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            let hs = v["hooks"][ups.event][0]["hooks"].as_array().unwrap();
+            assert_eq!(hs.len(), 1, "flip={flip}");
+            assert_eq!((hs[0]["command"].clone(), hs[0]["timeout"].as_u64()), (first, Some(want)), "flip={flip}");
+        }
         let _ = std::fs::remove_dir_all(&td);
     }
 
@@ -8926,6 +9080,457 @@ mod tests {
         let root = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command",
             "command": "bash \"/p/hooks/session-start.sh\""}]}]}});
         assert!(windows_launcher_variant_env(&root, "SessionStart", Path::new("/p"), "session-start.sh").is_empty());
+    }
+
+    // ═══ 1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe) — 이미 생긴 윈 런처 표기 중복 줄 정리 + 파이썬 짝 ═══
+
+    const HD_BUNDLED: &str = "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe";
+    const HD_L: &str = "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe";
+
+    fn hd_dir(name: &str) -> PathBuf {
+        let td = std::env::temp_dir().join(format!("cys-hookdedupe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("pack/hooks")).unwrap();
+        for s in ["session-start.sh", "role-bootstrap.sh"] {
+            std::fs::write(td.join("pack/hooks").join(s), "#!/bin/sh\n").unwrap();
+        }
+        td
+    }
+
+    fn hd_cands() -> Vec<String> {
+        windows_bash_candidates_from(Some("C:\\Users\\user\\AppData\\Local"), Some("C:\\Program Files"))
+    }
+
+    /// 이 스크립트를 가리키는 command 줄(모든 엔트리 · 설정 순서) — (matcher, hook 객체).
+    fn hd_lines(p: &Path, ev: &str, sc: &str) -> Vec<(Option<serde_json::Value>, serde_json::Value)> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let mut out = Vec::new();
+        for e in v["hooks"][ev].as_array().into_iter().flatten() {
+            for h in e["hooks"].as_array().into_iter().flatten() {
+                if h["command"].as_str().is_some_and(|c| c.contains(sc)) {
+                    out.push((e.get("matcher").cloned(), h.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// 우리 스크립트를 가리키지 않는 모든 것(남의 훅 객체·엔트리 키·최상위 키) — 전후 비교용.
+    fn hd_foreign(p: &Path) -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        if let Some(evs) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+            for (_, arr) in evs.iter_mut() {
+                for e in arr.as_array_mut().into_iter().flatten() {
+                    if let Some(hs) = e.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                        hs.retain(|h| {
+                            !h["command"].as_str().is_some_and(|c| c.contains("session-start.sh") || c.contains("role-bootstrap.sh"))
+                        });
+                    }
+                }
+                if let Some(a) = arr.as_array_mut() {
+                    // 우리 줄을 빼서 비게 된 엔트리(키 = hooks·matcher 뿐)는 비교에서 뺀다 — 정리기가 엔트리째 뺄 수 있는 모양
+                    a.retain(|e| {
+                        let empty = e.get("hooks").and_then(|h| h.as_array()).is_some_and(|h| h.is_empty());
+                        let plain = e.as_object().is_some_and(|o| o.keys().all(|k| k == "hooks" || k == "matcher"));
+                        !(empty && plain)
+                    });
+                }
+            }
+        }
+        v
+    }
+
+    /// golden 표 — 파이썬 `test_hook_win_variant.py` 가 **같은 파일**을 읽는다(한쪽만 바꾸면 그쪽이 붉어진다).
+    #[test]
+    fn hookdedupe_golden_vectors_shared_with_python() {
+        let t: serde_json::Value = serde_json::from_str(include_str!(
+            "../cysjavis-pack/bin/tests/fixtures/hook-win-variant-vectors.json"
+        ))
+        .unwrap();
+        let mut n = 0;
+        for v in t["argv"].as_array().unwrap() {
+            let cmd = v[0].as_str().unwrap();
+            let want: Option<Vec<String>> = serde_json::from_value(v[1].clone()).unwrap();
+            assert_eq!(windows_hook_argv(cmd), want, "argv {cmd:?}");
+            n += 1;
+        }
+        for v in t["variants"].as_array().unwrap() {
+            let cands = windows_bash_candidates_from(v["localappdata"].as_str(), v["program_files"].as_str());
+            let existing: Vec<String> = serde_json::from_value(v["existing"].clone()).unwrap();
+            let got = windows_launcher_variants_in(
+                &v["settings"],
+                v["event"].as_str().unwrap(),
+                Path::new(v["script"].as_str().unwrap()),
+                &cands,
+                |p: &str| existing.iter().any(|e| e == p),
+            );
+            let want: Vec<String> = serde_json::from_value(v["expect"].clone()).unwrap();
+            assert_eq!(got, want, "variants {}", v["name"]);
+            n += 1;
+        }
+        assert_eq!(n, 27, "표 행 수가 바뀌면 이 숫자도 함께(조용한 빈 표 방지)");
+        // 정리 표(master#50620bb9 · 파이썬 `_win_dedupe_variants_in` 과 같은 결과)
+        let mut d = 0;
+        for v in t["dedupe"].as_array().unwrap() {
+            let variants: Vec<String> = serde_json::from_value(v["variants"].clone()).unwrap();
+            let mut root = serde_json::json!({"hooks": {"E": v["before"].clone()}});
+            let removed = dedupe_launcher_variants_in(&mut root, "E", &variants, v["keep_pref"].as_str().unwrap());
+            assert_eq!(removed as u64, v["removed"].as_u64().unwrap(), "dedupe {}", v["name"]);
+            assert_eq!(root["hooks"]["E"], v["after"], "dedupe {}", v["name"]);
+            d += 1;
+        }
+        assert_eq!(d, 15, "정리 표 행 수");
+    }
+
+    /// 병합기: 같은 사건·같은 matcher 의 인정 런처 변형 2줄 → 1줄 · 남기는 줄 = 소망 글자 · timeout = 그룹 최댓값(내리지 않음) ·
+    /// 남의 훅·다른 matcher·다른 키 바이트 무변 · 백업 = 직전 원본 · 두 번째 실행 = 무변(멱등) · ⊇ 검증 충족.
+    #[test]
+    fn hookdedupe_merge_collapses_variant_duplicates() {
+        let td = hd_dir("merge");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ups = &AWAKENING_HOOKS[1];
+        let want = declared_timeout_for(ups);
+        let root = serde_json::json!({
+            "model": "opus", "statusLine": {"type": "command", "command": "echo hi"},
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("session-start.sh"))},
+                               {"type": "command", "command": "echo user-ss"}]},
+                    {"hooks": [{"type": "command", "command": desired("session-start.sh")}]},
+                    {"matcher": "compact", "hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("session-start.sh"))}]}
+                ],
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("role-bootstrap.sh")), "timeout": 900},
+                               {"type": "command", "command": "python3 C:/tools/mine.py", "timeout": 5}]},
+                    {"note": "user", "hooks": [{"type": "command", "command": desired("role-bootstrap.sh"), "timeout": 600}]}
+                ],
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "other-tool"}]}]
+            }
+        });
+        let p = td.join("settings.json");
+        let body0 = serde_json::to_string_pretty(&root).unwrap();
+        std::fs::write(&p, &body0).unwrap();
+        let foreign0 = hd_foreign(&p);
+        let added = merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap();
+        assert!(added.contains(&"SessionStart←session-start.sh (런처 표기 중복 1줄 정리)".to_string()), "{added:?}");
+        assert!(added.contains(&"UserPromptSubmit←role-bootstrap.sh (런처 표기 중복 1줄 정리)".to_string()), "{added:?}");
+        assert_eq!(std::fs::read_to_string(td.join("settings.json.bak-cys")).unwrap(), body0, "백업 = 직전 원본");
+        // SessionStart: matcher 없음 그룹 2줄 → 소망 글자 줄 1 · matcher "compact" 줄은 다른 그룹 = 그대로
+        let ss = hd_lines(&p, "SessionStart", "session-start.sh");
+        assert_eq!(ss.len(), 2, "{ss:?}");
+        assert_eq!((ss[0].0.clone(), ss[0].1["command"].as_str().unwrap()), (None, desired("session-start.sh").as_str()));
+        assert_eq!(ss[1].0, Some(serde_json::json!("compact")));
+        // UPS: 소망 글자 줄을 남기고 timeout 은 다른 줄의 900 까지 올림(내리지 않음)
+        let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+        assert_eq!(up.len(), 1, "{up:?}");
+        assert_eq!(up[0].1["command"].as_str(), Some(desired("role-bootstrap.sh").as_str()));
+        assert_eq!(up[0].1["timeout"].as_u64(), Some(900.max(want.unwrap_or(0))));
+        // 남의 훅·엔트리 키(note)·최상위 키 무변
+        assert_eq!(hd_foreign(&p), foreign0, "남의 것은 그대로");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["UserPromptSubmit"][1]["note"], "user", "모르는 키가 있는 엔트리는 남김");
+        // 멱등 · ⊇ 검증
+        let body1 = std::fs::read_to_string(&p).unwrap();
+        assert!(merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body1, "두 번째 실행 = 바이트 무변");
+        assert!(verify_desired_hooks_registered_core(&p, &AWAKENING_HOOKS, &desired, &fixed).is_empty());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 남길 줄·timeout 규칙: 소망 글자가 그룹에 없으면 설정 순서 첫 줄 · timeout 은 올리기만(사용자가 올린 1200 보존).
+    #[test]
+    fn hookdedupe_keep_first_and_timeout_never_lowered() {
+        let td = hd_dir("keep");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        // 소망 = 셋째 꼴(그룹에 없음)
+        let desired = |s: &str| windows_hook_command("\"C:/Program Files/Git/bin/bash.exe\"", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ups = &AWAKENING_HOOKS[1];
+        let one = [DesiredHook { ..*ups }];
+        let rb = script("role-bootstrap.sh");
+        for (first_t, second_t, want_t) in [(1200u64, 600u64, 1200u64), (600, 1200, 1200), (1200, 1200, 1200)] {
+            let p = td.join(format!("s-{first_t}-{second_t}.json"));
+            let root = serde_json::json!({"hooks": {"UserPromptSubmit": [
+                {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": first_t}]},
+                {"hooks": [{"type": "command", "command": windows_hook_command("bash", &rb), "timeout": second_t}]}
+            ]}});
+            std::fs::write(&p, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+            merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap();
+            let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+            assert_eq!(up.len(), 1);
+            assert_eq!(up[0].1["command"].as_str(), Some(windows_hook_command(HD_L, &rb).as_str()), "첫 줄을 남김");
+            assert_eq!(up[0].1["timeout"].as_u64(), Some(want_t), "({first_t},{second_t}) 내리지 않음");
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1, "빈 엔트리는 뺌");
+        }
+        // timeout 이 아무 줄에도 없으면 timeout 키를 새로 쓰지 않는다(SessionStart · 선언 없음)
+        let p = td.join("ss.json");
+        let ssp = script("session-start.sh");
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": windows_hook_command("bash", &ssp)},
+            {"type": "command", "command": windows_hook_command(HD_L, &ssp)}
+        ]}]}})).unwrap()).unwrap();
+        merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap();
+        let ss = hd_lines(&p, "SessionStart", "session-start.sh");
+        assert_eq!(ss.len(), 1);
+        assert!(ss[0].1.get("timeout").is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 지우지 않는 경계: 다른 키 · 수 아닌 timeout · 다른 matcher · 인자 셋 · 8.3 경로 · 다른 팩 · 실재 안 하는 런처 · 홑따옴표 ·
+    /// `type` 이 command 아님 — 각각 2줄이 그대로(파일 바이트 무변).
+    #[test]
+    fn hookdedupe_leaves_ineligible_lines_alone() {
+        let td = hd_dir("inelig");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ss = script("session-start.sh");
+        let ssd = ss.display().to_string();
+        let a = serde_json::json!({"type": "command", "command": windows_hook_command(HD_L, &ss)});
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("extra-key", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "statusMessage": "x"})),
+            ("string-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": "600"})),
+            ("three-args", serde_json::json!({"type": "command", "command": format!("{} --x", desired("session-start.sh"))})),
+            ("short-8.3", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/", "/PACK~1/"))})),
+            ("other-pack", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/", "/pack-dept-a/"))})),
+            ("dead-launcher", serde_json::json!({"type": "command", "command": windows_hook_command("C:/nope/bash.exe", &ss)})),
+            ("single-quote", serde_json::json!({"type": "command", "command": format!("bash '{ssd}'")})),
+            ("type-prompt", serde_json::json!({"type": "prompt", "command": desired("session-start.sh")})),
+        ];
+        for (name, b) in cases {
+            let p = td.join(format!("{name}.json"));
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [a.clone(), b]}]}})).unwrap();
+            std::fs::write(&p, &body).unwrap();
+            let r = merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap();
+            assert!(r.is_empty(), "{name}: {r:?}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
+        }
+        // 다른 matcher(없음 vs "") = 다른 그룹 → 무변
+        let p = td.join("matcher.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [
+            {"hooks": [a.clone()]},
+            {"matcher": "", "hooks": [{"type": "command", "command": desired("session-start.sh")}]}
+        ]}}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        assert!(merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 잘못된 JSON · 주석 달린 JSON · 루트가 객체 아님 = 거부 · 바이트 무변(병합기·재조정 둘 다).
+    #[test]
+    fn hookdedupe_bad_json_untouched() {
+        let td = hd_dir("bad");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ss = script("session-start.sh");
+        let two = format!(
+            "\"SessionStart\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": {}}}, {{\"type\": \"command\", \"command\": {}}}]}}]",
+            serde_json::json!(windows_hook_command(HD_L, &ss)),
+            serde_json::json!(desired("session-start.sh"))
+        );
+        for (name, body) in [
+            ("comment", format!("{{\n  // 사용자 주석\n  \"hooks\": {{{two}}}\n}}\n")),
+            ("trailing-comma", format!("{{\"hooks\": {{{two},}}}}")),
+            ("truncated", format!("{{\"hooks\": {{{two}")),
+            ("array-root", "[1, 2]".to_string()),
+        ] {
+            let p = td.join(format!("{name}.json"));
+            std::fs::write(&p, &body).unwrap();
+            assert!(merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).is_err(), "{name}");
+            assert!(retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed).is_err(), "{name}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
+            assert!(!td.join(format!("{name}.json.bak-cys")).exists(), "{name}: 백업도 안 만듦");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 맥·리눅스 무변: 실제 입구(`merge_desired_hooks`·`retune_registered_hook_timeouts`)는 unix 에서 변형 판정이 빈 목록 —
+    /// 같은 `sh <경로>` 줄이 두 번 있어도(바이트 같은 중복) 종전처럼 손대지 않는다(파일 바이트 무변).
+    #[cfg(unix)]
+    #[test]
+    fn hookdedupe_unix_is_noop() {
+        let td = hd_dir("unix");
+        let pack = td.join("pack");
+        let ss = hook_command_for(&pack, "session-start.sh").unwrap();
+        let rb = hook_command_for(&pack, "role-bootstrap.sh").unwrap();
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let p = td.join("settings.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": ss}, {"type": "command", "command": ss}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": rb, "timeout": t}]},
+                                 {"hooks": [{"type": "command", "command": rb, "timeout": t}]}]
+        }}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        assert!(merge_desired_hooks(&p, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        assert!(retune_registered_hook_timeouts(&p, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 재조정 길(GUI 인앱 업데이트 = --no-install-hook)도 정리한다 · 줄·엔트리·파일을 새로 만들지 않는다.
+    #[test]
+    fn hookdedupe_retune_path_collapses_without_installing() {
+        let td = hd_dir("retune");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let absent = td.join("absent.json");
+        assert!(retune_registered_hook_timeouts_core(&absent, &pack, &AWAKENING_HOOKS, &fixed).unwrap().is_empty());
+        assert!(!absent.exists(), "없으면 만들지 않는다");
+        let rb = script("role-bootstrap.sh");
+        let p = td.join("settings.json");
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {
+            "UserPromptSubmit": [{"hooks": [
+                {"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": 600},
+                {"type": "command", "command": windows_hook_command("bash", &rb), "timeout": 600}
+            ]}]
+        }})).unwrap())
+        .unwrap();
+        let r = retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed).unwrap();
+        assert_eq!(r, vec!["UserPromptSubmit←role-bootstrap.sh (런처 표기 중복 1줄 정리)".to_string()]);
+        assert_eq!(hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh").len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["hooks"].get("SessionStart").is_none(), "재조정 길은 설치하지 않는다");
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert!(retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// writer 차례 돌리기(master#82c9c902 「정리 1회 뒤 writer 를 차례로 3번씩 돌려도 1줄」): 시대별 사용자 파일 3종
+    /// (1.1.10 옛 역슬래시 꼴 · 1.1.19 좌석 꼴 · 1.1.21 2줄 꼴)에서 Rust 데몬 병합 → 파이썬 좌석 preflight(C08·C28) → Rust 좌석 병합 →
+    /// 파이썬 데몬 preflight → Rust 재조정을 3바퀴. 매 단계 스크립트당 1줄 · 첫 바퀴 뒤 파일 바이트 고정(핑퐁 0).
+    /// 파이썬은 os.name=nt 흉내(경로 연산은 posix 그대로) · python3 없으면 명시 생략.
+    #[test]
+    fn hookdedupe_writer_rotation_converges_to_one_line() {
+        let td = hd_dir("rot");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let daemon = |s: &str| windows_hook_command(HD_L, &script(s));
+        let seat = |s: &str| windows_hook_command("bash", &script(s));
+        let pf = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_preflight.py");
+        let prog = r#"
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("pf", sys.argv[1])
+m = importlib.util.module_from_spec(spec); sys.modules["pf"] = m; spec.loader.exec_module(m)
+settings, mode, bundled = sys.argv[2], sys.argv[3], sys.argv[4]
+real_isfile = os.path.isfile
+os.path.isfile = lambda p: p == bundled or real_isfile(p)
+m.shutil.which = (lambda n: "/usr/bin/bash") if mode == "seat" else (lambda n: None)
+os.name = "nt"
+P = m.Preflight.__new__(m.Preflight)
+if not P._hook_registered(settings):
+    e = P._register_hook(settings); assert e is None, e
+to = m.HOOK_TIMEOUT_S.get(("role-bootstrap.sh", "UserPromptSubmit"))
+if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh", to):
+    e = P._register_event_hook(settings, "UserPromptSubmit", "role-bootstrap.sh", None, to); assert e is None, e
+"#;
+        let py = |p: &Path, mode: &str| -> bool {
+            let out = crate::python_command("python3")
+                .args(["-c", prog])
+                .arg(&pf)
+                .arg(p)
+                .arg(mode)
+                .arg(HD_BUNDLED)
+                .env("CYS_PACK_DIR", &pack)
+                .env("LOCALAPPDATA", "C:\\Users\\user\\AppData\\Local")
+                .env("ProgramFiles", "C:\\Program Files")
+                .output();
+            let Ok(out) = out else { return false };
+            assert!(out.status.success(), "python {mode}: {}", String::from_utf8_lossy(&out.stderr));
+            true
+        };
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let user = serde_json::json!({"type": "command", "command": "echo user"});
+        let bs = |s: &str| old_win_bs_hook_command(&pack, s);
+        let eras = [
+            ("1.1.10", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": bs("session-start.sh")}, user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": bs("role-bootstrap.sh")}]}]}})),
+            ("1.1.19", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": seat("session-start.sh")}]}, {"hooks": [user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": seat("role-bootstrap.sh"), "timeout": t}]}]}})),
+            ("1.1.21", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": daemon("session-start.sh")}]},
+                                 {"hooks": [{"type": "command", "command": seat("session-start.sh")}, user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": daemon("role-bootstrap.sh"), "timeout": t}]},
+                                     {"hooks": [{"type": "command", "command": seat("role-bootstrap.sh"), "timeout": t}]}]}})),
+        ];
+        let mut table = Vec::new();
+        for (era, root) in eras {
+            let p = td.join(format!("{era}.json"));
+            std::fs::write(&p, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+            let count = |p: &Path| {
+                (hd_lines(p, "SessionStart", "session-start.sh").len(), hd_lines(p, "UserPromptSubmit", "role-bootstrap.sh").len())
+            };
+            let want_map: std::collections::BTreeMap<&str, String> =
+                AWAKENING_HOOKS.iter().map(|h| (h.script, daemon(h.script))).collect();
+            let mut after_round1 = String::new();
+            for round in 1..=3 {
+                merge_desired_hooks_core_with(
+                    &p,
+                    &AWAKENING_HOOKS,
+                    &daemon,
+                    &fixed,
+                    &dead_legacy_hook_commands(&pack, &AWAKENING_HOOKS, &want_map),
+                )
+                .unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 데몬");
+                if !py(&p, "seat") {
+                    eprintln!("python3 없음 — 파이썬 writer 단계 생략(명시)");
+                    return;
+                }
+                assert_eq!(count(&p), (1, 1), "{era} r{round} 파이썬 좌석");
+                merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &seat, &fixed).unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 좌석");
+                py(&p, "daemon");
+                assert_eq!(count(&p), (1, 1), "{era} r{round} 파이썬 데몬");
+                retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed).unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 재조정");
+                let now = std::fs::read_to_string(&p).unwrap();
+                if round == 1 {
+                    after_round1 = now;
+                } else {
+                    assert_eq!(now, after_round1, "{era} r{round}: 첫 바퀴 뒤 바이트 고정(핑퐁 0)");
+                }
+            }
+            let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+            assert!(up[0].1["timeout"].as_u64().is_some_and(|v| v >= t), "{era}: 선언 timeout 충족");
+            assert!(std::fs::read_to_string(&p).unwrap().contains("echo user"), "{era}: 사용자 훅 보존");
+            table.push(format!("{era}: SessionStart 1 · UserPromptSubmit 1 (3바퀴 × writer 5)"));
+        }
+        eprintln!("{}", table.join("\n"));
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

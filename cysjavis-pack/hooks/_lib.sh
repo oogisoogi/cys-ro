@@ -571,6 +571,12 @@ _cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t �
   if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
   if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
   [ -d "$1" ] || return 1
+  # (r17 · codex r16 BLOCK → master#d8905741) 「t 없음 ∧ 폴더 있음」 = 먼저 t 를 쓴 남이 일을 끝내고 unlock 으로 t 를 지운 틈일 수 있다
+  #   (거짓 0 mkdir 뒤 B 가 t 생성 → A 실패 → B unlock) — 쓰기 오류로 읽으면 A = nomark = 신호 중복. 배타 생성을 1회만 더(r8 재시도와 같은 뜻 ·
+  #   잡으면 호출부(722·768)가 잠금 안에서 표식을 다시 읽음 = B 의 새 표식이면 skipped · 없으면 spawned). 되풀이 0.
+  if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
+  [ -d "$1" ] || return 1
   rmdir "$1" 2>/dev/null; return 2
 }
 _cys_hf_lock() {

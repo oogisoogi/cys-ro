@@ -684,6 +684,59 @@ class T(unittest.TestCase):
         r = _sh('. "%s/_lib.sh"; _cys_hf_epoch() { echo KEPT; }; . "%s/_lib.sh"; _cys_hf_epoch' % (HOOKS, HOOKS), self.env)
         self.assertEqual(r.stdout, "KEPT\n", "같은 셸에서 두 번째 source 가 다시 읽었다(멱등 가드 깨짐)")
 
+    def _take_copy(self, name, edits):
+        """시험용 사본: _cys_hf_take 안에서 (기준 줄, 몇 번째, 앞/뒤, 끼울 줄) 대로 줄을 끼운 hooks 사본 → 경로(제품 무접촉)."""
+        dst = os.path.join(self.st, name)
+        shutil.copytree(HOOKS, dst)
+        lib = os.path.join(dst, "_lib.sh")
+        L = open(lib, encoding="utf-8").read().splitlines(keepends=True)
+        lo = next(i for i, x in enumerate(L) if x.startswith("_cys_hf_take()"))
+        hi = next(i for i in range(lo + 1, len(L)) if L[i].startswith("}"))
+        for key, nth, where, line in sorted(edits, key=lambda e: -[i for i in range(lo, hi) if L[i].strip().startswith(e[0])][e[1]]):
+            idx = [i for i in range(lo, hi) if L[i].strip().startswith(key)][nth]
+            L.insert(idx + (1 if where == "after" else 0), "  " + line + "\n")
+        with open(lib, "w", encoding="utf-8") as f:
+            f.write("".join(L))
+        return dst
+
+    def test_signal_take_retry_after_owner_unlocked(self):
+        # r17 ⓒ(codex r16 BLOCK): 거짓 0 mkdir 뒤 A 사전 검사 통과 → B 가 t 생성 → A 배타 생성 실패 → B 가 unlock 으로 t 를 지움 → A 는
+        #   「t 없음 · 폴더 있음」 = 쓰기 오류가 아니라 재시도 1회로 잡는다(rc 0 · t = A 토큰). 재시도를 빼면 rmdir · 2 = nomark = 신호 중복.
+        L = os.path.join(self.st, "rt.lock")
+        os.makedirs(L)
+        hk = self._take_copy("hk-rt", [("if ( set -C;", 0, "before", 'printf "9 B.9\\n" > "$1/t"'),
+                                       ("if ( set -C;", 0, "after", 'rm -f "$1/t"')])
+        r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; _cys_hf_take "%s"; echo "rc=$?"' % (hk, L), _base_env())
+        self.assertEqual((r.stdout, open(os.path.join(L, "t")).read() if os.path.exists(os.path.join(L, "t")) else "(t 없음)"),
+                         ("rc=0\n", "1800000000 A.1\n"), r.stderr)
+
+    def test_signal_take_never_removes_foreign_t(self):
+        # r17 ⓐ(codex r16 REVISE): 두 번 다 쓰기 오류(쓰기 권한 없는 폴더) 뒤 마지막 rmdir 직전에 남(C)이 t 를 끼워 넣어도 그 t 를 지우지
+        #   않는다(rmdir 만 = 빈 폴더일 때만) → rc 2 · C 의 t 그대로 · 폴더 그대로. 「rm -f t 되살림」 뮤턴트는 여기서 붉다.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root 는 쓰기 권한 없는 폴더에도 쓴다")
+        L = os.path.join(self.st, "ft.lock")
+        os.makedirs(L)
+        os.chmod(L, 0o500)
+        hk = self._take_copy("hk-ft", [("[ -d \"$1\" ] || return 1", 1, "after", 'chmod 700 "$1"; printf "9 C.9\\n" > "$1/t"')])
+        r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; _cys_hf_take "%s"; echo "rc=$?"' % (hk, L), _base_env())
+        os.chmod(L, 0o700) if os.path.isdir(L) else None
+        t = os.path.join(L, "t")
+        self.assertEqual((r.stdout, open(t).read() if os.path.exists(t) else "(지워짐)"), ("rc=2\n", "9 C.9\n"), r.stderr)
+
+    def test_signal_take_leaves_noclobber_off(self):
+        # r17 ⓑ(codex r16 REVISE): noclobber 가 꺼진 셸에서 take 성공·실패 뒤에도 $- 에 C 가 없다(배타 생성 = 서브셸 · 현재 셸 set -C 꼴이면 붉음).
+        ok = os.path.join(self.st, "nc-ok.lock"); os.makedirs(ok)
+        ro = os.path.join(self.st, "nc-ro.lock"); os.makedirs(ro)
+        script = ('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; set +C; '
+                  '_cys_hf_take "%s"; a=$?; case "$-" in *C*) echo "C-after-ok" ;; esac; '
+                  'chmod 500 "%s"; _cys_hf_take "%s"; b=$?; case "$-" in *C*) echo "C-after-fail" ;; esac; echo "rc=$a,$b"') % (HOOKS, ok, ro, ro)
+        r = _sh(script, _base_env())
+        if os.path.isdir(ro):
+            os.chmod(ro, 0o700)
+        want = "rc=0,2\n" if not (hasattr(os, "geteuid") and os.geteuid() == 0) else r.stdout
+        self.assertEqual(r.stdout, want, r.stderr)
+
     def test_product_hooks_have_no_test_switch(self):
         # r12: 제품 훅에 시험 전용 환경 스위치(CYS_TEST_HF_*) 0줄 · _lib.sh 의 표지 줄 = 정확히 1(사본 도우미가 끼울 자리).
         bad, seen = [], 0

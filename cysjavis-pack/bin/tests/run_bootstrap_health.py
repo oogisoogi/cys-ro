@@ -3138,16 +3138,23 @@ def _rust_strip_comments_strings(src):
 #   `.unwrap_or_default()`(빈 글자 = 결손 · core 가 빈 글자를 「등록됨」 으로 치지 않는다 = 시험 verify_refused_pack_path_is_missing_not_registered) ·
 #   병합기는 소망 글자를 먼저 확정한 뒤 정리 목록과 함께 `merge_desired_hooks_core_with` 로 위임(codex 코드 1R 7 · 한 락·한 원자 쓰기).
 # ★1.1.22 hookdedupe r3(master#dd391bb3 ③): 병합기 위임에 **정리 전용 엄격 목록** 인자 1개 추가(인정 = 완화 · 지움 = 엄격 분리) — 같은 커밋에서 갱신.
-_RUST_WRAPPER_ARGS_EXACT = frozenset({
-    "settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
-    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
-    "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script),&stale",
-    "settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
-    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
-    # r5(907 · master#670d011c): 재조정 감싸개 — 인정 = 완화 목록 · 정리 = 엄격 목록(자리를 바꾸면 적색)
-    "settings_path,pack_dir,hooks,&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
-    "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script)",
-})
+# ★1.1.22 hookdedupe r6(codex r5 · master#6b158b07): 허용 원문 = **core 별**(한 집합을 모든 core 가 함께 쓰면 병합기 감싸개가
+#   재조정 원문을 써도 통과 = 핀 약화). 없는 core = 빈 집합(늘 적색).
+_ARGS_MERGE = ("settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
+               "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+               "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script),&stale")
+_ARGS_VERIFY = ("settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
+                "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)")
+# r5(907 · master#670d011c): 재조정 감싸개 — 인정 = 완화 목록 · 정리 = 엄격 목록(자리를 바꾸면 적색)
+_ARGS_RETUNE = ("settings_path,pack_dir,hooks,&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+                "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script)")
+_RUST_WRAPPER_ARGS_EXACT = {
+    "merge_desired_hooks_core_with": frozenset({_ARGS_MERGE}),
+    "verify_desired_hooks_registered_core": frozenset({_ARGS_VERIFY}),
+    "retune_registered_hook_timeouts_core": frozenset({_ARGS_RETUNE}),
+    # 계측 타당성 대조(H-CONC-3 `_ctl` · `_cc`) 전용 — 위임 추적기 시험이 이 이름 + verify 꼴 인자로 감싸개를 만든다
+    "merge_desired_hooks_core": frozenset({_ARGS_VERIFY}),
+}
 # ★r5 · G: 가드와 꼬리 호출 사이 머리 문장 = **원문 정확 일치**(공백 지운 꼴)만 — 빈 머리(종전 꼴) 또는 병합기의 소망 글자 확정 ·
 #   정리 목록 계산(읽기만 · 쓰기 없음)뿐. 한 글자라도 바뀌면 적색(쓰기를 끼워 넣는 꼴 = 대조 「머리 문장에 쓰기 끼움」).
 _RUST_WRAPPER_PRELUDE_EXACT = frozenset({
@@ -3239,7 +3246,7 @@ def _rust_fn_body_following_core(src, start, core, need):
     need(re.sub(r"\s+", "", tail.group("pre")) in _RUST_WRAPPER_PRELUDE_EXACT,
          "%s 감싸개 머리 문장이 허용 원문과 다르다(%r)" % (core, re.sub(r"\s+", "", tail.group("pre"))[:120]))
     args = re.sub(r"\s+", "", tail.group("args")).rstrip(",")
-    need(args in _RUST_WRAPPER_ARGS_EXACT, "%s 위임 인자가 허용 원문과 다르다(%r)" % (core, args[:120]))
+    need(args in _RUST_WRAPPER_ARGS_EXACT.get(core, frozenset()), "%s 위임 인자가 허용 원문과 다르다(%r)" % (core, args[:120]))
     all_defs = [m.start() for m in re.finditer(r"\bfn\s+" + re.escape(core) + r"\s*[<(]", scode)]
     # ★F3(codex 통합 3R major): 정의는 **모듈 맨 바깥(괄호 깊이 0) 항목**만 인정한다 — 매크로 입력·macro_rules 본문·impl/trait·중첩 fn
     #   안의 `fn core` 는 실제 그 자리 함수 정의인지 이 정적 검사로 확정할 수 없다 → 깊이 >0 에 같은 이름 정의가 하나라도 있으면 적색.
@@ -3433,6 +3440,23 @@ def h_conc_3():
     ]:
         _got = _ctl(_wrapper, _extra, _core)
         need(_got == _want, "계측 타당성 실패: 위임 추적기 대조 %s = %s (기대 %s)" % (_name, _got, _want))
+    # r6(codex r5 · master#6b158b07): 교차 음성 대조 2 + 양성 대조 2 — 허용 원문이 core 별이어야 병합기↔재조정 원문 바꿔치기가 적색
+    def _xcore(core, args_txt):
+        src = ("pub fn w() {\n    " + core + "(" + args_txt.replace(",", ", ") + ")\n}\n"
+               "fn " + core + "(a: u8) -> u8 {\n    write_atomic(settings_path, a)\n}\n")
+        try:
+            got = _rust_fn_body_following_core(src, 0, core, need)
+        except Fail:
+            return "red"
+        return "follow" if "write_atomic(settings_path" in got else "plain"
+    for _name, _core_x, _args_x, _want in [
+        ("병합기 감싸개 + 병합기 원문", "merge_desired_hooks_core_with", _ARGS_MERGE, "follow"),
+        ("재조정 감싸개 + 재조정 원문", "retune_registered_hook_timeouts_core", _ARGS_RETUNE, "follow"),
+        ("병합기 감싸개 + 재조정 원문(교차)", "merge_desired_hooks_core_with", _ARGS_RETUNE, "red"),
+        ("재조정 감싸개 + 병합기 원문(교차)", "retune_registered_hook_timeouts_core", _ARGS_MERGE, "red"),
+    ]:
+        _got = _xcore(_core_x, _args_x)
+        need(_got == _want, "계측 타당성 실패: core 별 허용 원문 대조 %s = %s (기대 %s)" % (_name, _got, _want))
     _decoy = _rust_fn_body_following_core("pub fn w() {\n" + _call + "\n}\n// fn merge_desired_hooks_core() { write_atomic(settings_path, a) }\n"
                                           + _bad_core, 0, _cc, need)
     need("std::fs::write(settings_path" in _decoy and "write_atomic(settings_path" not in _decoy,

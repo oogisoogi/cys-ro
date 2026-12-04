@@ -585,14 +585,43 @@ class T(unittest.TestCase):
                          "물려받은 정지점이 켜졌다(도착 표지)")
         _wait_bg(env)
 
+    def test_signal_inherited_internal_names_are_cleared(self):
+        # r13(codex r12 BLOCK): 내부 재귀 방지값 _CYS_HF_NOSIG·_CYS_TO_NOTING 이 환경에 물려 들어와도 신호 길은 그대로(spawned · 신호 감) —
+        #   _lib.sh 를 읽어 들일 때 지운다(r12 = 매번 signal=none · 그 환경이 남는 동안 신호 영구 손실). 같은 셸에서 나중에 넣은 값
+        #   (cys_timeout_run 의 재귀 방지 길)은 그대로 동작한다.
+        env, sig = self._counsel_env()
+        e = dict(env, _CYS_HF_NOSIG="1", _CYS_TO_NOTING="1")
+        r = _sh('. "%s/_lib.sh"; printf "%%s|%%s" "${_CYS_HF_NOSIG-unset}" "${_CYS_TO_NOTING-unset}"; cys_hook_fail h 124 y; exit 0'
+                % HOOKS, e)
+        self.assertEqual((r.returncode, r.stdout), (0, "unset|unset"), r.stderr)
+        self.assertIn(" signal=spawned ", self.lines()[-1], "물려받은 _CYS_HF_NOSIG 로 신호 길을 건너뛰었다")
+        _wait_bg(env)
+        self.assertTrue(os.path.exists(sig), "물려받은 내부 값 때문에 신호가 빠졌다")
+        r = _sh('. "%s/_lib.sh"; _CYS_HF_NOSIG=1; cys_hook_fail h 124 y; exit 0' % HOOKS, e)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(" signal=none ", self.lines()[-1], "같은 셸에서 넣은 재귀 방지값이 듣지 않는다")
+
+    def test_lib_load_guard_ignores_inherited_marker(self):
+        # r13(master#e024924d): 적재 표지 CYS_LIB_SH_LOADED 만 환경에 물려 와도 _lib.sh 는 다시 읽힌다 — cys_hook_fail 정의됨 · rc 0 ·
+        #   기록 줄 남음(r12 = 아무것도 정의 안 하고 돌아와 127 = 훅 종료 코드 바뀜). 같은 셸에서 두 번 source = 두 번째는 건너뜀(원래 성질).
+        e = dict(self.env, CYS_LIB_SH_LOADED="1")
+        r = _sh('. "%s/_lib.sh"; command -v cys_hook_fail >/dev/null && echo DEF; cys_hook_fail h 124 y; echo "rc=$?"' % HOOKS, e)
+        self.assertEqual((r.returncode, r.stdout), (0, "DEF\nrc=0\n"), r.stderr)
+        self.assertEqual(len(self.lines()), 1, "물려받은 적재 표지 때문에 실패 기록이 없다")
+        r = _sh('. "%s/_lib.sh"; _cys_hf_epoch() { echo KEPT; }; . "%s/_lib.sh"; _cys_hf_epoch' % (HOOKS, HOOKS), self.env)
+        self.assertEqual(r.stdout, "KEPT\n", "같은 셸에서 두 번째 source 가 다시 읽었다(멱등 가드 깨짐)")
+
     def test_product_hooks_have_no_test_switch(self):
         # r12: 제품 훅에 시험 전용 환경 스위치(CYS_TEST_HF_*) 0줄 · _lib.sh 의 표지 줄 = 정확히 1(사본 도우미가 끼울 자리).
-        bad = []
-        for n in sorted(os.listdir(HOOKS)):
-            fp = os.path.join(HOOKS, n)
-            if os.path.isfile(fp):
-                bad += ["%s:%d" % (n, k + 1) for k, x in enumerate(open(fp, encoding="utf-8", errors="replace").read().splitlines())
-                        if "CYS_TEST_HF_" in x]
+        bad, seen = [], 0
+        for root, dirs, files in os.walk(HOOKS):   # (r13 · codex r12 REVISE) 하위 폴더(fullauto/·vibecoding/ …)까지
+            dirs.sort()
+            for n in sorted(files):
+                fp = os.path.join(root, n)
+                seen += 1
+                bad += ["%s:%d" % (os.path.relpath(fp, HOOKS), k + 1)
+                        for k, x in enumerate(open(fp, encoding="utf-8", errors="replace").read().splitlines()) if "CYS_TEST_HF_" in x]
+        self.assertGreater(seen, len([n for n in os.listdir(HOOKS) if os.path.isfile(os.path.join(HOOKS, n))]), "하위 폴더를 안 봤다")
         self.assertEqual(bad, [], "제품 훅에 시험 전용 스위치가 남았다")
         src = open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8").read().splitlines()
         self.assertEqual(sum(x.strip().startswith(HF_WINDOW) for x in src), 1)
@@ -612,9 +641,13 @@ class T(unittest.TestCase):
         k = [i for i, x in enumerate(copy) if x.strip().startswith(HF_WINDOW)][0]
         self.assertEqual(copy[k - 1].strip(), '_cys_hf_lk="$_cys_hf_mk.lock"', "표지가 인수 잠금 이름 다음 줄이 아니다")
         self.assertEqual(copy[k + 1 + len(ins)].strip(), '_cys_hf_lock "$_cys_hf_lk"; _cys_hf_lr=$?', "표지 뒤가 인수 잠금이 아니다")
-        others = sorted(n for n in os.listdir(HOOKS) if n != "_lib.sh" and os.path.isfile(os.path.join(HOOKS, n)))
+        others = sorted(os.path.relpath(os.path.join(r, n), HOOKS) for r, _d, fs in os.walk(HOOKS) for n in fs)   # (r13) 재귀
+        others.remove("_lib.sh")
+        self.assertTrue(any(os.sep in x for x in others), "하위 폴더 파일을 비교하지 않았다")
         m, mm, err = filecmp.cmpfiles(HOOKS, dst, others, shallow=False)
         self.assertEqual((mm, err), ([], []), "사본의 다른 훅 파일이 제품과 다르다")
+        self.assertEqual(sorted(os.path.relpath(os.path.join(r, n), dst) for r, _d, fs in os.walk(dst) for n in fs),
+                         sorted(others + ["_lib.sh"]), "사본에 더하거나 빠진 파일이 있다")
 
     def test_signal_now_ignores_inherited_epochseconds(self):
         # r12(codex r11 BLOCK ①): dash·bash 3.2 의 EPOCHSECONDS 는 보통 환경변수 — 물려받은 값이 now 가 되면 1800000000 = 산 표식 영영

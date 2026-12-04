@@ -38,8 +38,15 @@
 #   글롭 오등록 위험 없음). 파일명 접두 `_`는 '훅 아님'의 시각 신호다.
 
 # 멱등 가드 — 중첩 source(pre-dispatch → 서브훅)에서 재정의 비용을 없앤다.
-[ -n "${CYS_LIB_SH_LOADED:-}" ] && return 0
+# ★(r13 · master#e024924d) 「이미 읽었다」 = 표지 ∧ 핵심 함수가 이 셸에 실제로 있음 — 표지만 환경에서 물려 오면(함수는 자식 셸에
+#   안 물려감) 종전엔 아무것도 정의하지 않고 돌아와 cys_hook_fail 이 127 = 훅 종료 코드가 바뀌었다(sh·dash 실측). 표지만 있고
+#   함수가 없으면 처음부터 다시 읽는다(bin/cys-dept 「source 성공 ≠ 함수 존재」 막음과 같은 뜻 · command -v = sh·dash·bash·zsh·ksh 공통).
+if [ -n "${CYS_LIB_SH_LOADED:-}" ] && command -v cys_hook_fail >/dev/null 2>&1; then return 0; fi
 CYS_LIB_SH_LOADED=1
+# ★(r13 · codex r12 BLOCK) 신호 길의 내부 재귀 방지값 = 이 셸이 넣는 값만 믿는다 — 환경에서 물려받은 값은 읽어 들일 때 지운다
+#   (_CYS_HF_NOSIG 가 물려 오면 cys_hook_fail 신호 길 전체를 건너뜀 = 매번 signal=none = 신호 영구 손실 · _CYS_TO_NOTING 이 물려 오면
+#   전경 「상한 실행기 없음」 1회 기록이 신호 없는 길로 감). 같은 셸에서 나중에 넣는 값(:cys_timeout_run 의 재귀 방지)은 그대로 동작.
+unset _CYS_HF_NOSIG _CYS_TO_NOTING
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. surface 이중 게이트 (A2 — 오발화 차단)

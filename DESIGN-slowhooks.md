@@ -337,7 +337,26 @@
 |---|---|---|
 | 같은 사용자가 상태 폴더 파일을 일부러 바꿔 끼움(FIFO 교체 등) | **밖** | 그 권한이면 훅 파일 자체를 바꿀 수 있음(r10 절) |
 | 시계가 되풀이해 거꾸로 감 | **밖** | 그동안 신호 skipped · 기록 줄은 남음(r10 절) |
-| 환경에 물려 들어온 값(`EPOCHSECONDS`·`BASH_VERSION`·`ZSH_VERSION`·`CYS_TEST_HF_*`·`CYS_STATE_DIR`) | **안** | ㉮㉯ 로 닫음 · `CYS_TEST_SYSROOT` = 티켓 |
+| 환경에 물려 들어온 값(`EPOCHSECONDS`·`BASH_VERSION`·`ZSH_VERSION`·`CYS_TEST_HF_*`·`CYS_STATE_DIR` · r13: 내부 이름 `_CYS_HF_NOSIG`·`_CYS_TO_NOTING`) | **안** | ㉮㉯ 로 닫음 · r13 = 내부 이름은 `_lib.sh` 를 읽어 들일 때 지움(아래 r13 절) · `CYS_TEST_SYSROOT` = 티켓 |
 | 명령 자체를 바꾸는 환경(PATH 의 가짜 `date`·`mkdir` · 내보낸 함수 BASH_FUNC_printf 등) | **밖** | 훅 전체가 PATH·셸 함수로 명령을 부름 = 그 값이면 훅 본문 전부가 바뀜(이 잠금만의 문제 아님) |
 
 - 뮤턴트 = 작업자 폴더 integ5/r12/mut12.py · 결과 mut12.out·mut12b.out·mut12c.out(검증요청 r12 표).
+
+**r13(integ5 · codex r12 BLOCK 1·REVISE 1 → master#afaa24a5 「아주 작게 · 마지막」 · codex 재실행 없이 master 가 diff 판정)**
+- BLOCK: 내부 재귀 방지값 `_CYS_HF_NOSIG` 가 환경에서 비어 있지 않게 물려 오면 `cys_hook_fail` 신호 길 전체를 건너뜀(매번 signal=none · 그 환경이 남는 동안 그 상태 폴더 신호 영구 손실 · 범위 전부터 있던 것). → `_lib.sh` 를 읽어 들일 때(적재 가드 바로 뒤) `unset _CYS_HF_NOSIG _CYS_TO_NOTING` · 같은 셸에서 나중에 넣는 값(`cys_timeout_run` 의 재귀 방지 · 배경 자식의 `_CYS_TO_NOTING=1`)은 그대로 동작.
+- 같은 꼴 전수(신호 길 = `cys_hook_fail` ~ 배경 실행 · 부르는 `cys_resolve_py` 묶음 · `_cys_hf_*` · `cys_timeout_run` 묶음 · 「넣기 전에 읽는」 내부 이름):
+
+| 이름 | 처음 읽는 자리 | 넣는 자리(흐름상 앞?) | 물려 오면 | 처리 |
+|---|---|---|---|---|
+| `_CYS_HF_NOSIG` | `cys_hook_fail` 신호 길 들머리 | `cys_timeout_run` 「없음」 기록(같은 셸 · 그 뒤 비움) | 신호 길 전체 건너뜀 = 영구 손실 | **적재 때 지움**(r13) |
+| `_CYS_TO_NOTING` | `cys_timeout_run` 「없음」 기록 갈래 | `cys_hook_fail` 배경 자식(서브셸) | 전경 「없음」 1회 기록이 신호 없는 길로 = 그 1건 신호 손실 | **적재 때 지움**(r13) |
+| `_cys_hf_now`·`_cys_hf_tok` | `_cys_hf_take`·`_cys_hf_lock` | `cys_hook_fail`(`_cys_hf_epoch`·토큰) 이 부르기 전 | 판정 전 늘 덮임 = 무해 | 표에만 |
+| `_cys_ifs_set`·`_cys_ifs`·`_cys_nof` | `_cys_restore_scan_state` | `_cys_path_scan` 이 부르기 전 | 늘 덮임 = 무해 | 표에만 |
+| `_cys_tp_g` | `_cys_tp_call` | `_cys_timeout_probe` 이 부르기 전(`_cys_tp_g=0`) | 늘 덮임 = 무해 | 표에만 |
+| `_cys_c`·`_cys_a`·`_cys_dir`·`_cys_nm`·`_cys_tp_p` | 반복문 몸통 | `for` 가 넣음 | 무해 | 표에만 |
+| 그 밖 `_cys_*`(함수 안 임시) | — | 읽기 전에 넣음(줄 순서 분석 + 눈 확인) | 무해 | — |
+
+- (r13 덧붙임 · master#e024924d · 범위 안으로 올림) `CYS_LIB_SH_LOADED`(`_lib.sh` 적재 가드)가 물려 오면 `_lib.sh` 가 아무것도 정의하지 않고 돌아와 `cys_hook_fail` = 127 = **훅 종료 코드가 바뀜**(이 맥 sh·dash 실측). → 「이미 읽었다」 = 표지 ∧ `command -v cys_hook_fail` 성공(함수는 환경으로 자식 셸에 안 물려감 · `bin/cys-dept` :2263 「source 성공 ≠ 함수 존재」 와 같은 뜻) · 표지만 있으면 처음부터 다시 읽음 · 같은 셸 두 번째 source 는 그대로 건너뜀. 남는 길 = bash 가 내보낸 함수(BASH_FUNC_cys_hook_fail%%)까지 물려 오는 꼴 = 「명령 자체를 바꾸는 환경」(밖).
+- 표에만(밖): `CYS_TIMEOUT_KIND`·`CYS_TIMEOUT_KIND_PATH` = 설계상 자식에게 물려주는 판별 캐시(:784·export) · 위조 = 실행기 경로 지정 = 「명령 자체를 바꾸는 환경」 부류.
+- REVISE: 지킴 시험 2개가 hooks 바로 아래 파일만 봤다(fullauto/·vibecoding/ 건너뜀) → `os.walk` 재귀(grep · 사본 비교 · 하위 파일을 실제로 봤는지 단언).
+- 시험 = `test_signal_inherited_internal_names_are_cleared`(두 이름을 물린 채 적재 → 둘 다 unset · spawned · 신호 감 · 같은 셸에서 넣은 `_CYS_HF_NOSIG=1` 은 signal=none) · `test_lib_load_guard_ignores_inherited_marker`(표지 물림 → 함수 정의됨 · rc 0 · 기록 1줄 · 같은 셸 두 번 source = 두 번째 건너뜀) · 뮤턴트 = 작업자 폴더 integ5/r13/.

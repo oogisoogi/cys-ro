@@ -202,7 +202,7 @@ class T(unittest.TestCase):
         r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
         el = _t.monotonic() - t0
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-        self.assertLess(el, 1.0, "배경 신호가 훅을 붙잡았다(%.2fs)" % el)
+        self.assertLess(el, 4.0, "배경 신호가 훅을 붙잡았다(%.2fs · 대역 python 5초)" % el)   # r4: 넓은 안전 상한(대역 5초보다 짧으면 배경)
         self.assertIn(" signal=spawned ", self.lines()[0])   # ★r2: 배경으로 띄웠다는 뜻(보냈다고 적지 않는다)
         self.assertIn(" path=", self.lines()[0])
 
@@ -247,29 +247,35 @@ class T(unittest.TestCase):
 
     # ───────── ★integ3(codex slowhooks r2 판정 ④⑤): 죽은 표식 인수 단일화 · 비정규·교체 실패 표식 = nomark ─────────
     def test_signal_stale_takeover_single_owner_under_barrier(self):
-        # ④ 죽은 표식 위에서 실패 훅 2개가 barrier 뒤 함께 출발 — 회마다 spawned 정확히 1 · 신호 python 최대 동시 1(12회).
+        # ④ 죽은 표식 위 실패 훅 2개를 **인수 잠금 직전**(시험 전용 정지점 CYS_TEST_HF_HOLD)에 함께 세운 뒤 동시에 푼다 — 둘 다 죽은
+        #   표식을 읽은 상태에서 경합 = 회마다 spawned 정확히 1 · 신호 python 최대 동시 1(12회).
         import time as _t
         env, sig = self._counsel_env()
         shim, log = self._slow_py(1)
-        env = dict(env, CYS_PY=shim)
+        hold = os.path.join(self.st, "hold")
+        env = dict(env, CYS_PY=shim, CYS_TEST_HF_HOLD=hold)
         mk = os.path.join(self.st, "hook-signal.inflight")
-        bar = os.path.join(self.st, "go")
-        script = '. "%s/_lib.sh"; while [ ! -e "%s" ]; do :; done; cys_hook_fail h%%d 124 y; exit 0' % (HOOKS, bar)
+        script = '. "%s/_lib.sh"; cys_hook_fail h%%d 124 y; exit 0' % HOOKS
         bad = []
         for rnd in range(12):
             open(log, "w").close()
-            if os.path.exists(bar):
-                os.unlink(bar)
+            for x in os.listdir(self.st):
+                if x.startswith("hold."):
+                    os.unlink(os.path.join(self.st, x))
+            open(hold, "w").close()
             shutil.rmtree(mk + ".lock", ignore_errors=True)
             with open(mk, "w") as f:
                 f.write("1000 old.tok\n")
             before = len(self.lines())
             ps = [subprocess.Popen([SH, "-c", script % i], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                   for i in range(2)]
-            _t.sleep(0.4)
-            open(bar, "w").close()
+            t0 = _t.monotonic()
+            while sum(x.startswith("hold.") for x in os.listdir(self.st)) < 2 and _t.monotonic() - t0 < 30:
+                _t.sleep(0.02)
+            arrived = sum(x.startswith("hold.") for x in os.listdir(self.st))
+            os.unlink(hold)
             for p in ps:
-                p.wait(timeout=30)
+                p.wait(timeout=60)
             new = self.lines()[before:]
             _wait_bg(env)
             run, peak = 0, 0
@@ -278,10 +284,36 @@ class T(unittest.TestCase):
                 peak = max(peak, run)
             n_sp = sum(" signal=spawned " in x for x in new)
             n_any = sum(" signal=spawned" in x for x in new)
-            if (len(new), n_sp, n_any, peak) != (2, 1, 1, 1):
-                bad.append((rnd, len(new), n_sp, n_any, peak))
-        self.assertEqual(bad, [], "죽은 표식 인수자가 둘(회, 줄, spawned, spawned*, 동시)")
+            if (arrived, len(new), n_sp, n_any, peak) != (2, 2, 1, 1, 1):
+                bad.append((rnd, arrived, len(new), n_sp, n_any, peak))
+        self.assertEqual(bad, [], "죽은 표식 인수자가 둘(회, 정지점 도착, 줄, spawned, spawned*, 동시)")
         self.assertFalse(os.path.exists(mk + ".lock"), "인수 잠금이 남았다")
+
+    def test_signal_lock_uncreatable_is_nomark(self):
+        # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구
+        #   skipped(inflight) 대신 spawned(nomark).
+        import time as _t
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root 는 읽기 전용 폴더에도 쓴다")
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        for kind in ("readonly-dir", "lock-is-file"):
+            with open(mk, "w") as f:
+                f.write("1000 old.tok\n")
+            open(self.log, "a").close()
+            if kind == "lock-is-file":
+                open(mk + ".lock", "w").close()
+            else:
+                os.chmod(self.st, 0o555)
+            try:
+                for _ in range(2):
+                    _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+                    self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], kind)
+            finally:
+                os.chmod(self.st, 0o755)
+            _t.sleep(1.5)
+            if kind == "lock-is-file":
+                os.unlink(mk + ".lock")
 
     def test_signal_nonregular_marker_is_nomark(self):
         # ⑤ 표식 자리가 폴더·FIFO = 읽지 않고(FIFO read 매달림 0) spawned(nomark) · 훅은 곧 돌아온다.

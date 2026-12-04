@@ -29,6 +29,8 @@ step "cysd schedule::"              $E cargo test -q --bin cysd schedule::
 step "cysd update_hold::"           $E cargo test -q --bin cysd update_hold::
 step "--test update_drainhold_e2e"  $E cargo test -q --test update_drainhold_e2e -- --test-threads=1
 step "--test rotate_autorestore_hold" $E cargo test -q --test rotate_autorestore_hold
+# ★(integ3 · v4 r2 nit N3) V4 「doctor --json 에 checks 키 없음」 핀 + 실 doctor 판독 = CI 040 과 같은 줄을 로컬에서도.
+step "--test update_v4_e2e"         $E cargo test -q --test update_v4_e2e
 step "cargo check --bin cys"        $E cargo check -q --bin cys
 if [ -d ui ]; then
   step "ui bun test" bash -o pipefail -c 'cd ui && bun install --frozen-lockfile >/dev/null 2>&1 && nice -n 10 bun test 2>&1 | tail -5'

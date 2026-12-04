@@ -25,6 +25,15 @@
 ## 무엇(전임 설계 그대로)
 - `cys doctor --json` 을 실제 꼴(`items`)로 읽는다(1.1.8~1.1.20 은 없는 `checks` 를 찾아 V4 가 늘 공허 통과). V4 는 V8 처럼 **늘 통과**(기록만) · 새 FAIL 은 갱신 폴더 `doctor-v4.json`(맥 `~/.cys/update/` · 윈 `%LOCALAPPDATA%\cys-update\`)에 최근 10건 · 새 FAIL 이 있으면 러너 표준 오류 1줄 — 단 **자동 경로 3곳(맥 러너 · 맥 복구기 · 윈 작업 스케줄러)에서는 안 보인다**(맥 러너 fd 0·1·2 = /dev/null 실측 · `lib.rs` `detach_stdio` · 복구기 plist 에 표준 오류 경로 없음 · 윈 = 콘솔 없음은 코드 근거뿐 · 실측 없음) → 남는 관측 = `doctor-v4.json`.
 - 기록 1건 = `{at, txn, rollback, resumed, from_seq, to_seq, baseline: read|unavailable|legacy, post: read|unavailable, new_fail:[{name, before, detail}], omitted}` · `before` = null(새 검사) · SKIP(기준선 판정 불가) · OK/WARN(있던 검사가 FAIL 로).
+- 읽는 쪽 표(DESIGN-V4 D4-1 · 문서에만 · 코드에 분류 칸 없음 · ★integ3 = v4 r2 nit N1 행 추가 — 원 설계서는 좌석 폴더 문서라 여기 싣는다):
+
+| 머리 `baseline` | 건 `name` · `before` | 뜻 |
+|---|---|---|
+| read | `doctor_unavailable` · null | **사후 doctor 판독 불가**(새 판에서 doctor 가 안 돌았거나 출력이 깨짐) — 새 검사가 생긴 것이 아니다 |
+| read | (그 밖) · null | 새 판에서 처음 생긴 검사(I 의 RC 계정 점검 등) |
+| read | SKIP | 기준선이 판정 못 함(정방향 봉인 2종 = F5 · 이미 있던 파손일 수 있음) |
+| read | OK / WARN | 있던 검사가 FAIL 로 — 해석 주의 ⑴~⑶ |
+| unavailable / legacy | null | 대조 불가(기준선을 못 읽음) — 이 머리에서는 사후 불가(`doctor_unavailable`)도 새 FAIL 로 적지 않는다(r1 R2) |
 - ⚠ 이 고침이 실린 판(1.1.22)의 V4 는 **1.1.22 → 그다음 판 갱신**부터 돈다(러너 = 설치된 옛 판 사본 · `auto.rs` 러너 사본). 1.1.21→1.1.22 갱신에는 효과 0.
 - ⚠ 정방향 기준선 doctor = 러너 사본(번들 밖 → app-seal·runtime-seal SKIP) · 사후 = 정식 자리 번들 → 봉인 FAIL 이 있는 기기는 갱신마다 `before = SKIP` 새 FAIL 2건이 정상으로 찍힌다(이미 있던 파손일 수 있음).
 - 📌 C(막는 판정으로 켜는 판의 선행 조건 · 이 판 범위 밖): V4 를 막는 판정으로 되돌리기 전에 기준선 doctor 를 러너 사본이 아니라 정식 자리 옛 번들(맥 `canonical_app/Contents/MacOS/cys` · 윈 `install_dir\cys.exe`)에서 재도록 바꿀 것.

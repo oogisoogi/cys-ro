@@ -244,8 +244,13 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     + 기존 시험 2(d7_parked_expiry_is_per_entry_… · d7_expired_parked_queue_is_dropped_…) · 새 함수 = parked_expired_digest_text · push_parked_expired_digest
   //     · 시험 픽스처·시험 10 · 사라진 함수 0 · 이름에 send·write·inject·submit 든 함수 중 바뀐·새 것 0 · diff 줄 중 그 낱말 0.
   //   · `"surface.send_text" => {` 갈래 본문 = 7fa7bfc5e 바이트 동일(대조 스크립트 = 줄머리부터 같은 들여쓰기 닫는 `}` 까지) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 6(TICKET=cysr-1122-integ3 · codex slowhooks r2 판정 ⑩ · handlers 245e63ba… → 7c2799f3a1edba5c… · state.rs 그대로):
+  //   · 함수 단위(합친 머리 f3226a114 → 고침): 본문이 바뀐 기존 함수 = parked_expired_digest_text(머리글 글자 정리를 새 함수 호출로 1줄)
+  //     · 새 함수 = parked_digest_head_char(유니코드 공백 → ASCII 공백 · 보이지 않는 서식 문자 뺌 · 순수) · 시험 1(d7_parked_expired_digest_strips_separators_and_bidi)
+  //     · 사라진 함수 0 · 더한 줄 중 send·write·inject·submit 부름 0.
+  //   · `"surface.send_text" => {` 갈래 본문 = 7fa7bfc5e 바이트 동일(줄머리 들여쓰기부터 닫는 `}` 까지 55,500자 · sha256 d8eb4147…) → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "245e63bacca5f30880d60c88e92768c609abd5dde06a77a7ba60779b8f364b2f",
+    "src/bin/cysd/handlers.rs": "7c2799f3a1edba5c57f9a236db151205fbb091470c231d6d395f592c7f7d68bf",
     "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

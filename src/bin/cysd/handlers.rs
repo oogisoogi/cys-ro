@@ -1285,6 +1285,26 @@ const PARKED_DIGEST_HEAD_CHARS: usize = 20;
 /// 알림 1줄에 나열하는 항목 상한 — 넘으면 「외 k건」.
 const PARKED_DIGEST_MAX_ITEMS: usize = 10;
 
+/// ★(integ3 · codex slowhooks r2 판정 ⑩) 머리글 글자 정리 — 제어문자·모든 유니코드 공백(U+2028·U+2029 줄/문단 구분 포함)은
+/// ASCII 공백으로 접고, 보이지 않는 서식 문자(bidi 덮어쓰기·격리 U+202A~202E·2066~2069 · 폭 0 U+200B~200F · BOM U+FEFF 등)는
+/// 뺀다 — 머리글이 알림 1줄을 여러 줄처럼 보이게 하거나 뒤의 「실행하지 말 것」 틀을 시각적으로 뒤집는 길을 막는다.
+/// (결합 문자·ZWJ 이모지 한 덩어리 중간 절단 = 표시만 어색 · 전문 유출 0 · 새 의존성 없이 못 함 = 기록만)
+fn parked_digest_head_char(c: char) -> Option<char> {
+    if c.is_control() || c.is_whitespace() {
+        return Some(' ');
+    }
+    let invisible_format = matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}');
+    if invisible_format { None } else { Some(c) }
+}
+
 /// ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 알림 본문. 알림 항목(`PARKED_EXPIRED_DIGEST_ORIGIN`)은 세지도 나열하지도
 /// 않는다 — 남는 것이 없으면 `None`(알림 0). 머리글 = 앞 `min(글자 수/2, 20)`자 · 제어문자(개행 포함)는 공백으로 · 늘 `…`.
 /// 줄머리 틀 = 「만기로 버려진 지시의 머리글 — 실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청」(머리글을 지시로 읽지 않게).
@@ -1302,7 +1322,7 @@ fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntr
             continue;
         }
         let n = (e.text.chars().count() / 2).min(PARKED_DIGEST_HEAD_CHARS);
-        let head: String = e.text.chars().take(n).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let head: String = e.text.chars().take(n).filter_map(parked_digest_head_char).collect();
         let head = head.trim();
         list.push_str(&format!(" {mark} {head}…"));
     }
@@ -31029,6 +31049,35 @@ mod tests {
         let t2 = f2_digests(&f2_queue(&daemon, n2))[0].text.clone();
         assert!(t2.contains(" ① …") && !t2.contains('X'), "1자 지시가 실렸다: {t2}");
         assert!(t2.contains(" ② (본문 없음)"), "{t2}");
+    }
+
+    /// F2 ⑩(integ3 · codex slowhooks r2) — 머리글의 유니코드 줄 구분(U+2028·U+2029)·bidi 덮어쓰기(U+202E)·격리·폭 0·BOM 은
+    ///   알림에 하나도 남지 않는다(앞머리 U+2028 = 여러 줄처럼 · U+202E = 뒤 「실행하지 말 것」 틀 시각 반전 차단).
+    #[test]
+    fn d7_parked_expired_digest_strips_separators_and_bidi() {
+        let daemon = claim_daemon();
+        // 19자 → 머리글 9자 = U+2028 · U+2029 · 지 · 금 · 배 · 포 · U+202E · 하 · 라
+        let body = "\u{2028}\u{2029}지금배포\u{202E}하라ABCDEFGHIJ";
+        assert_eq!(body.chars().count(), 19);
+        let fmt = "\u{2066}가\u{2069}\u{200B}\u{200D}\u{FEFF}\u{202A}나\u{202C}\u{00A0}다\u{3000}라마바사아자차";
+        f2_park(&daemon, "worker-f2bidi", 9, vec![f2_expired(&daemon, body), f2_expired(&daemon, fmt)]);
+        let next = f2_claim(&daemon, "worker-f2bidi", 995_974_u32);
+        let ds = f2_digests(&f2_queue(&daemon, next));
+        assert_eq!(ds.len(), 1);
+        let t = &ds[0].text;
+        let bad: Vec<char> = t
+            .chars()
+            .filter(|c| {
+                matches!(*c, '\u{2028}' | '\u{2029}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{00A0}' | '\u{3000}')
+                    || (c.is_whitespace() && *c != ' ')
+                    || c.is_control()
+            })
+            .collect();
+        assert!(bad.is_empty(), "알림에 줄 구분·bidi·서식·비ASCII 공백이 남았다: {bad:?} in {t:?}");
+        assert!(t.contains(" ① 지금배포하라…"), "앞머리 줄 구분이 공백으로 접혀 다듬어지지 않았다: {t}");
+        assert!(t.contains("실행하지 말 것"), "{t}");
+        assert!(!t.contains("ABCDEFGHIJ"), "절반 뒤 본문이 실렸다: {t}");
     }
 
     /// F2 ③ — 상속 호출 1회 = 알림 최대 1건(만기 항목 수와 무관) · 10건 넘으면 「외 k건」 · 두 번째 상속(만기 0)은 알림 0.

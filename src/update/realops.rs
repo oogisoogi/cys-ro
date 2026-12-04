@@ -463,15 +463,15 @@ impl RealOps {
         }
     }
 
-    /// ★2판(codex 1R C9): doctor 실행·판독 실패를 「FAIL 0」 으로 접지 않는다 — 관측 실패 = `doctor_unavailable` FAIL 1건(V4 실패 ·
-    /// 기준선에서도 실패였으면 새 FAIL 아님).
-    fn doctor_fail(&self, exe: &Path) -> std::collections::BTreeSet<String> {
-        self.child(exe, &["doctor", "--json"])
-            .ok()
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .filter(|v| v["checks"].is_array())
-            .map(|v| doctor_fails(&v))
-            .unwrap_or_else(|| ["doctor_unavailable".to_string()].into())
+    /// ★2판(codex 1R C9): doctor 실행·판독 실패를 「FAIL 0」 으로 접지 않는다 — 관측 실패 = `doctor_unavailable` FAIL 1건(기준선에서도
+    /// 실패였으면 새 FAIL 아님). ★1.1.21(TICKET=cysr-1121-v4): 실제 꼴 `items` 를 읽는다(1.1.8~1.1.20 은 없는 `checks` 를 찾아 늘 판독 불가 =
+    /// V4 공허 통과) · 종료 코드는 보지 않는다(FAIL 이 있으면 doctor 는 rc 1 — 그때가 바로 읽어야 할 때다).
+    fn doctor_obs(&self, exe: &Path) -> DoctorObs {
+        let read = self.child(exe, &["doctor", "--json"]).ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).and_then(|v| doctor_read(&v));
+        match read {
+            Some(r) => DoctorObs { fail: r.fails(), read: Some(r) },
+            None => DoctorObs { fail: [DOCTOR_UNAVAILABLE.to_string()].into(), read: None },
+        }
     }
 
     /// ★2판 C9: 기판 표지 실측 — 맥 = 정식 자리 번들 CDHash(codesign -dvvv) · 윈 = 설치 폴더 cys.exe sha256. 관측 실패 = Err.
@@ -640,18 +640,168 @@ pub fn hq_daemon_count(identify: &Value) -> u32 {
     u32::from(named && same_user)
 }
 
-/// `cys doctor --json` → FAIL 항목 id 집합(순수).
-pub fn doctor_fails(v: &Value) -> std::collections::BTreeSet<String> {
-    let mut out = std::collections::BTreeSet::new();
-    for c in v["checks"].as_array().into_iter().flatten() {
-        let st = c["status"].as_str().or_else(|| c["result"].as_str()).unwrap_or("");
-        if st.eq_ignore_ascii_case("fail") {
-            if let Some(id) = c["id"].as_str().or_else(|| c["name"].as_str()) {
-                out.insert(id.to_string());
-            }
-        }
+/// doctor 판독 불가 표지(기준선·사후 FAIL 집합에 들어가는 이름).
+pub const DOCTOR_UNAVAILABLE: &str = "doctor_unavailable";
+/// ★1.1.21 V4 기록 파일(갱신 폴더 · 갱신 잠금을 쥔 러너만 쓴다 · 스냅샷·복원 대상 밖 — [`RealOps::cys_filter`] 에 `update` 없음).
+pub const DOCTOR_V4_FILE: &str = "doctor-v4.json";
+const V4_KEEP: usize = 10;
+const V4_ITEMS_MAX: usize = 16;
+const V4_BYTES_MAX: usize = 128 * 1024;
+const V4_NAME_CHARS: usize = 64;
+const V4_DETAIL_CHARS: usize = 120;
+const V4_STATUS_CHARS: usize = 16;
+
+fn clip_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// `cys doctor --json` 판독(순수): 이름 → 상태(대문자) · FAIL 항목 이름 → detail(앞 120자).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorRead {
+    pub status: std::collections::BTreeMap<String, String>,
+    pub detail: std::collections::BTreeMap<String, String>,
+}
+
+impl DoctorRead {
+    pub fn fails(&self) -> BTreeSet<String> {
+        self.status.iter().filter(|(_, s)| s.as_str() == "FAIL").map(|(n, _)| n.clone()).collect()
     }
-    out
+}
+
+/// 한 번의 doctor 관측: FAIL 집합(판독 불가 = `{doctor_unavailable}`) + 판독 결과(판독 불가 = None).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorObs {
+    pub fail: BTreeSet<String>,
+    pub read: Option<DoctorRead>,
+}
+
+fn status_rank(s: &str) -> u8 {
+    match s {
+        "FAIL" => 4,
+        "WARN" => 3,
+        "SKIP" => 2,
+        "OK" => 1,
+        _ => 0,
+    }
+}
+
+/// `cys doctor --json` 최상위 `items[]{name,status,detail}`(생산 = cys.rs `run_doctor` · doctor --json 이 처음 생긴 때부터 같은 꼴) →
+/// [`DoctorRead`]. 배열이 아니면 None(= 판독 불가). 이름이 문자열 아닌 항목은 건너뛴다 · 같은 이름이 둘이면 나쁜 상태가 이긴다.
+/// 뮤턴트 U2-V4ITEMS = 고치기 전 판독(없는 `checks` 를 찾음).
+pub fn doctor_read(v: &Value) -> Option<DoctorRead> {
+    let key = if super::mutant("U2-V4ITEMS") { "checks" } else { "items" };
+    let arr = v[key].as_array()?;
+    let mut r = DoctorRead::default();
+    for c in arr {
+        let Some(name) = c["name"].as_str() else { continue };
+        let name = clip_chars(name, V4_NAME_CHARS);
+        let st = clip_chars(&c["status"].as_str().unwrap_or("").to_ascii_uppercase(), V4_STATUS_CHARS);
+        if r.status.get(&name).map(|old| status_rank(old) >= status_rank(&st)).unwrap_or(false) {
+            continue;
+        }
+        if st == "FAIL" {
+            r.detail.insert(name.clone(), clip_chars(c["detail"].as_str().unwrap_or(""), V4_DETAIL_CHARS));
+        } else {
+            r.detail.remove(&name);
+        }
+        r.status.insert(name, st);
+    }
+    Some(r)
+}
+
+/// `cys doctor --json` → FAIL 항목 이름 집합(순수 · 판독 불가 = 빈 집합).
+pub fn doctor_fails(v: &Value) -> BTreeSet<String> {
+    doctor_read(v).map(|r| r.fails()).unwrap_or_default()
+}
+
+/// ★1.1.21 V4 기록 1건(순수 · 사실만 — 분류는 읽는 쪽 표 DESIGN-V4 D4-1): `before` = 기준선 상태(null = 기준선에 그 이름 없음) ·
+/// `baseline` = read | unavailable | legacy(기준선 칸 이전 기록) · `post` = read | unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn v4_entry(
+    at: i64,
+    txn: &str,
+    rollback: bool,
+    resumed: bool,
+    from_seq: u64,
+    to_seq: u64,
+    b0_fail: &BTreeSet<String>,
+    b0_status: Option<&std::collections::BTreeMap<String, String>>,
+    post: &DoctorObs,
+) -> Value {
+    // ★1.1.22 r1(TICKET=cysr-1122-v4 · codex 고칠 것 2 · 884 R2): 사후 판독 불가(`doctor_unavailable`)를 새 FAIL 로 적는 것은 **기준선이 읽혔을 때만**
+    //   (DESIGN-V4 D4 「기준선이 읽혔을 때」 · D4-1 unavailable/legacy = 대조 불가) — legacy 기준선 ∧ 사후 불가가 거짓 새 FAIL 을 만들던 길 차단.
+    let new_fail: Vec<&String> = post.fail.difference(b0_fail).filter(|n| b0_status.is_some() || n.as_str() != DOCTOR_UNAVAILABLE).collect();
+    let baseline = match b0_status {
+        Some(_) => "read",
+        None if b0_fail.contains(DOCTOR_UNAVAILABLE) => "unavailable",
+        None => "legacy",
+    };
+    let items: Vec<Value> = new_fail
+        .iter()
+        .take(V4_ITEMS_MAX)
+        .map(|n| {
+            let before = b0_status.and_then(|m| m.get(*n)).map(|s| json!(s)).unwrap_or(Value::Null);
+            let detail = post.read.as_ref().and_then(|r| r.detail.get(*n)).cloned().unwrap_or_default();
+            json!({"name": n, "before": before, "detail": detail})
+        })
+        .collect();
+    json!({
+        "at": at, "txn": txn, "rollback": rollback, "resumed": resumed, "from_seq": from_seq, "to_seq": to_seq,
+        "baseline": baseline, "post": if post.read.is_some() { "read" } else { "unavailable" },
+        "new_fail": items, "omitted": new_fail.len().saturating_sub(V4_ITEMS_MAX),
+    })
+}
+
+/// 기록 파일에 1건 더한 새 배열(순수): 같은 `(to_seq, rollback)` 건은 새 건으로 덮고 · 최근 10건 · 한 줄 JSON 128 KiB 를 넘으면 오래된 건부터
+/// 버린다(최신 1건은 남긴다). 원본이 배열이 아니면 빈 배열에서 시작.
+pub fn v4_merge(old: Option<Value>, entry: Value) -> Vec<Value> {
+    let key = |v: &Value| (v["to_seq"].as_u64(), v["rollback"].as_bool());
+    let mut rows: Vec<Value> = match old {
+        Some(Value::Array(a)) => a.into_iter().filter(|v| v.is_object() && key(v) != key(&entry)).collect(),
+        _ => Vec::new(),
+    };
+    rows.push(entry);
+    let skip = rows.len().saturating_sub(V4_KEEP);
+    rows.drain(..skip);
+    while rows.len() > 1 && serde_json::to_vec(&rows).map(|b| b.len()).unwrap_or(usize::MAX) > V4_BYTES_MAX {
+        rows.remove(0);
+    }
+    rows
+}
+
+/// 기록 구간 — 어떤 오류·패닉도 갱신 판정에 닿지 않는다(결과를 삼킨다 · Committed 상태 재검사에서 결정론 패닉이 반복되는 길 차단).
+pub fn v4_guarded(f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        v4_stderr(format_args!("[update] V4 기록 중 패닉 — 기록만 건너뜀(판정 무관)"));
+    }
+}
+
+/// V4 진단 1줄 — 표준 오류 쓰기 실패(읽는 쪽이 닫힌 파이프 = EPIPE 등)를 삼킨다. ★1.1.22 r1(TICKET=cysr-1122-v4 · codex 고칠 것 1 · 884 G1):
+/// `eprintln!` 은 쓰기 실패에 패닉하고, 가드 자신의 진단 줄은 `catch_unwind` 밖이라 봉쇄를 뚫었다. 자동 경로(맥 러너·복구기 = /dev/null ·
+/// 윈 작업 스케줄러 = 콘솔 없음)에선 이 줄이 보이지 않는다 — 정본 관측 = `doctor-v4.json`.
+fn v4_stderr(args: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{args}");
+}
+
+/// 갱신 폴더 `doctor-v4.json` 에 1건 기록 + 새 FAIL 이 있으면 표준 오류 1줄(실패는 1줄 알리고 넘어간다).
+pub fn v4_record(update_dir: &Path, entry: Value) {
+    #[cfg(test)]
+    if tests::V4_RECORD_PANIC.with(|c| c.get()) {
+        panic!("시험 주입: V4 기록 안 패닉");
+    }
+    let n = entry["new_fail"].as_array().map(|a| a.len()).unwrap_or(0) + entry["omitted"].as_u64().unwrap_or(0) as usize;
+    if n > 0 {
+        let names: Vec<&str> = entry["new_fail"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
+        v4_stderr(format_args!("[update] V4 새 FAIL {n}건(기록만 · {}): {}", DOCTOR_V4_FILE, names.join(", ")));
+    }
+    let path = update_dir.join(DOCTOR_V4_FILE);
+    let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let rows = v4_merge(old, entry);
+    let r = serde_json::to_vec(&rows).map_err(|e| e.to_string()).and_then(|b| super::journal::durable_write(&path, &b));
+    if let Err(e) = r {
+        v4_stderr(format_args!("[update] {DOCTOR_V4_FILE} 기록 실패(판정 무관): {e}"));
+    }
 }
 
 impl Ops for RealOps {
@@ -789,9 +939,12 @@ impl Ops for RealOps {
     }
 
     fn baseline(&mut self, j: &Journal) -> Step {
+        let seats = self.seats()?;
+        let dobs = self.doctor_obs(&self.env.old_cys.clone());
         let b = Baseline {
-            seats: self.seats()?,
-            doctor_fail: self.doctor_fail(&self.env.old_cys.clone()),
+            seats,
+            doctor_fail: dobs.fail,
+            doctor_status: dobs.read.map(|r| r.status),
             user: verify::collect_user_tree(&self.env.cys_root).map_err(|e| fail(ErrCode::VerifyFailed, "S5b", e))?,
             features: super::buildinfo::FEATURES.iter().map(|s| s.to_string()).collect(),
             hold_seq: super::hold::last_seq_readonly(&self.env.update_dir).unwrap_or(0),
@@ -990,6 +1143,7 @@ impl Ops for RealOps {
         if self.verify_ok && !rollback {
             return Ok(());
         }
+        let resumed = self.b0.is_none();
         let b0 = match &self.b0 {
             Some(b) => b.clone(),
             None => {
@@ -1054,6 +1208,17 @@ impl Ops for RealOps {
                 ping += 1;
             }
         }
+        // ★1.1.21 V4 기록만(TICKET=cysr-1121-v4): 사후 doctor 를 잰 **바로 그 자리**에서 기록한다 — 뒤의 V5 수집 실패·commit 실패·죽음에도
+        //   관측이 남는다 · 기록은 판정에 닿지 않는다(`v4_guarded`).
+        let dobs = self.doctor_obs(&exe);
+        {
+            let (dir, txn, b0_fail, b0_status, obs, to_seq) =
+                (self.env.update_dir.clone(), j.txn_id.clone(), b0.doctor_fail.clone(), b0.doctor_status.clone(), dobs.clone(), exp.release_seq);
+            v4_guarded(move || {
+                let e = v4_entry(super::clock::wall_now(), &txn, rollback, resumed, super::buildinfo::release_seq(), to_seq, &b0_fail, b0_status.as_ref(), &obs);
+                v4_record(&dir, e);
+            });
+        }
         let post = Post {
             release_seq: ident.release_seq,
             build_id: ident.build_id.clone(),
@@ -1066,7 +1231,7 @@ impl Ops for RealOps {
             seats,
             drain_seats: None,
             restore_rc: self.last_rotate_rc.unwrap_or(-1),
-            doctor_fail: self.doctor_fail(&exe),
+            doctor_fail: dobs.fail,
             user: verify::collect_user_tree(&self.env.cys_root).map_err(|e| fail(ErrCode::VerifyFailed, "V5", e))?,
             forbidden_jobs: self.forbidden_jobs(),
             features,
@@ -2167,14 +2332,632 @@ mod tests {
         let cand = Candidate { asset: a, version: String::new(), release_seq: 1, installed_revoked: false, notes_ko: None, feed_rev: None,
             envelope_sha256: None, envelope_signed_at: None, release_b64: None, release_sig_b64: None };
         let ops = RealOps::new(env, "t:1".into(), cand, String::new());
-        assert_eq!(ops.doctor_fail(&exe).into_iter().collect::<Vec<_>>(), vec!["doctor_unavailable"]);
+        let obs = ops.doctor_obs(&exe);
+        assert_eq!(obs.fail.into_iter().collect::<Vec<_>>(), vec!["doctor_unavailable"]);
+        assert!(obs.read.is_none());
         assert_eq!(ops.forbidden_jobs(), vec!["observe_failed"], "schedule.status 판독 불가 = V6 실패");
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // ── ★1.1.21 V4 기록만(TICKET=cysr-1121-v4 · DESIGN-V4 D5) ─────────────────────────────────────────────────────
+    const V4_BUNDLE: &str = include_str!("../../tests/fixtures/update-v4/doctor-bundle.json");
+    const V4_BUNDLE_TAMPERED: &str = include_str!("../../tests/fixtures/update-v4/doctor-bundle-tampered.json");
+    const V4_RUNNER_TAMPERED: &str = include_str!("../../tests/fixtures/update-v4/doctor-runner-tampered.json");
+
+    /// T1: 실측 견본(VM · `tests/fixtures/update-v4/PROVENANCE.md`) 판독 — 변조 번들 = FAIL 2(app-seal·runtime-seal) · 러너 사본 = FAIL 0·봉인 SKIP ·
+    /// 깨끗한 번들 = FAIL 0. 합성: 이름 중복 = 나쁜 상태 우선 · 이름 아닌 항목 건너뜀 · 옛 `checks` 꼴·쓰레기 = 판독 불가. 뮤턴트 U2-V4ITEMS = 적색.
+    #[test]
+    fn v4_doctor_read_real_samples() {
+        let p = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let t = doctor_read(&p(V4_BUNDLE_TAMPERED)).expect("실제 꼴 items 판독");
+        assert_eq!(t.fails().into_iter().collect::<Vec<_>>(), vec!["app-seal", "runtime-seal"]);
+        assert!(t.detail["runtime-seal"].starts_with("동봉 런타임 봉인 파손") && t.detail["runtime-seal"].chars().count() <= 120, "{:?}", t.detail);
+        assert!(!t.detail.contains_key("pack-version"), "detail = FAIL 항목만");
+        assert_eq!(doctor_fails(&p(V4_BUNDLE_TAMPERED)).len(), 2);
+        let r = doctor_read(&p(V4_RUNNER_TAMPERED)).unwrap();
+        assert!(r.fails().is_empty());
+        assert_eq!((r.status["app-seal"].as_str(), r.status["runtime-seal"].as_str()), ("SKIP", "SKIP"), "러너 사본 = 번들 밖 = 봉인 판정 불가");
+        let b = doctor_read(&p(V4_BUNDLE)).unwrap();
+        assert!(b.fails().is_empty() && b.status["runtime-seal"] == "OK" && b.status.len() >= 15, "{:?}", b.status);
+        let dup = json!({"items": [{"name": "x", "status": "FAIL", "detail": "d1"}, {"name": "x", "status": "OK"}, {"name": 5, "status": "FAIL"}, {"status": "FAIL"}, {"name": "y", "status": "warn"}]});
+        let d = doctor_read(&dup).unwrap();
+        assert_eq!((d.status["x"].as_str(), d.detail["x"].as_str(), d.status["y"].as_str(), d.status.len()), ("FAIL", "d1", "WARN", 2));
+        for bad in [json!({"checks": [{"id": "a", "status": "FAIL"}]}), json!({"items": {}}), json!("x"), Value::Null] {
+            assert!(doctor_read(&bad).is_none(), "{bad}");
+        }
+    }
+
+    /// T5: 기록 상한·내구 — 같은 (to_seq, rollback) 덮기 · 최근 10건 · 건당 16개 + omitted · 이스케이프·4바이트 문자 든 긴 값의 직렬화 바이트
+    /// 128 KiB 이하 · 배열 아님·손상 = 새로 시작 · 쓰기 불가 폴더 = 패닉 0.
+    #[test]
+    fn v4_record_bounds_and_durability() {
+        let ugly = "\u{1}\"\\𝄞한".repeat(200);
+        let names: BTreeSet<String> = (0..40).map(|i| format!("{i:02}{ugly}")).map(|n| clip_chars(&n, 64)).collect();
+        let read = DoctorRead {
+            status: names.iter().map(|n| (n.clone(), "FAIL".to_string())).collect(),
+            detail: names.iter().map(|n| (n.clone(), clip_chars(&ugly, 120))).collect(),
+        };
+        let post = DoctorObs { fail: read.fails(), read: Some(read) };
+        let b0_status: std::collections::BTreeMap<String, String> = [(names.iter().next().unwrap().clone(), "OK".to_string())].into();
+        let e = v4_entry(1, "t", false, false, 1, 2, &BTreeSet::new(), Some(&b0_status), &post);
+        assert_eq!((e["new_fail"].as_array().unwrap().len(), e["omitted"].as_u64(), e["baseline"].as_str(), e["post"].as_str()), (16, Some(24), Some("read"), Some("read")));
+        assert_eq!(e["new_fail"][0]["before"], json!("OK"));
+        assert_eq!(e["new_fail"][1]["before"], Value::Null, "기준선에 없는 이름 = null(새 검사)");
+        let mut rows = None;
+        for seq in 0..25u64 {
+            let mut x = e.clone();
+            x["to_seq"] = json!(seq);
+            rows = Some(Value::Array(v4_merge(rows, x)));
+        }
+        let rows = rows.unwrap();
+        let bytes = serde_json::to_vec(&rows).unwrap().len();
+        assert!(bytes <= 128 * 1024 && !rows.as_array().unwrap().is_empty() && rows.as_array().unwrap().len() <= 10, "{bytes}B {}", rows.as_array().unwrap().len());
+        assert_eq!(rows.as_array().unwrap().last().unwrap()["to_seq"], json!(24), "최신 건은 남는다");
+        // 같은 키 덮기
+        let one = v4_merge(Some(json!([e.clone(), {"to_seq": 2, "rollback": true}])), json!({"to_seq": 2, "rollback": false, "at": 9}));
+        assert_eq!(one.len(), 2);
+        assert_eq!(one.last().unwrap()["at"], json!(9));
+        // 손상·배열 아님 = 새로 시작
+        for old in [json!({"a": 1}), json!(3), json!([1, "x"])] {
+            assert_eq!(v4_merge(Some(old), json!({"to_seq": 1})).len(), 1);
+        }
+        // 파일 왕복 + 손상 파일 + 쓰기 불가
+        let d = std::env::temp_dir().join(format!("cys-v4-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(DOCTOR_V4_FILE), b"{not json").unwrap();
+        v4_record(&d, json!({"to_seq": 3, "rollback": false, "new_fail": [], "omitted": 0}));
+        let got: Value = serde_json::from_slice(&std::fs::read(d.join(DOCTOR_V4_FILE)).unwrap()).unwrap();
+        assert_eq!(got.as_array().unwrap().len(), 1);
+        v4_record(&d.join("없는/폴더"), json!({"to_seq": 3}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// N6: 기록 구간의 패닉은 호출자에게 닿지 않는다.
+    #[test]
+    fn v4_guarded_swallows_panic() {
+        let mut after = false;
+        v4_guarded(|| panic!("기록 결함 주입"));
+        after = !after;
+        assert!(after, "패닉 뒤에도 호출자는 이어진다");
+    }
+
+    /// T3 감싼 Ops — 실물 = baseline·start_new·post_verify·start_old·record(`RealOps`) · 대역 = 내려받기·정비·정지·스냅샷·교환·commit·rb_*.
+    struct V4Hybrid {
+        real: RealOps,
+        log: Vec<String>,
+        swapped: bool,
+        /// commit 대역을 실패시키고 그때 표지 파일을 만든다(롤백 재검사에서 옛 판 doctor 가 FAIL 견본을 내게).
+        commit_fail_marker: Option<PathBuf>,
+    }
+
+    impl Ops for V4Hybrid {
+        fn os(&self) -> Os {
+            Os::Win
+        }
+        fn fetch(&mut self, j: &mut Journal) -> Step {
+            j.release_seq = self.real.cand.release_seq;
+            j.stage_tree_sha256 = "s".repeat(64);
+            Ok(())
+        }
+        fn drain(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn quiesce(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn recheck(&mut self, _: &Journal) -> Step {
+            // ★1.1.22 이식 확인(TICKET=cysr-1122-v4): 깃발 켬 = B 의 S5 「일정 명령 0」 판정 실물(토큰 비교는 대역) · 꺼짐 = 종전(대역 통과).
+            if self.real.n4_relax {
+                self.log.push("recheck".into());
+                s5_schedule_idle((self.real.env.rpc)("schedule.status", json!({}))).map_err(|e| fail(ErrCode::RotateFailed, "S5", e))?;
+            }
+            Ok(())
+        }
+        fn baseline(&mut self, j: &Journal) -> Step {
+            self.log.push("baseline".into());
+            self.real.baseline(j)
+        }
+        fn confirm(&mut self, _: &Journal) -> Step {
+            // ★1.1.22 이식 확인: 깃발 켬 = B 의 S6 끝 임대 갱신 실물(`lease_renew`) · 꺼짐 = 종전.
+            if self.real.n4_relax {
+                self.log.push("confirm".into());
+                return self.real.lease_renew();
+            }
+            Ok(())
+        }
+        fn stop(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn snapshot(&mut self, j: &mut Journal) -> Step {
+            j.snapshot_dir = "/snap".into();
+            j.snapshot_manifest_sha256 = "m".repeat(64);
+            Ok(())
+        }
+        fn commit_check(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn canonical(&mut self, _: &Journal) -> Canon {
+            if self.swapped {
+                Canon::New
+            } else {
+                Canon::Old
+            }
+        }
+        fn swap(&mut self, _: &mut Journal) -> Step {
+            self.swapped = true;
+            Ok(())
+        }
+        fn payload_ok(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn start_new(&mut self, j: &Journal) -> Step {
+            self.log.push("start_new".into());
+            self.real.start_new(j)
+        }
+        fn post_verify(&mut self, j: &Journal, rollback: bool) -> Step {
+            self.log.push(format!("post_verify rollback={rollback}"));
+            self.real.post_verify(j, rollback)
+        }
+        fn commit(&mut self, _: &Journal) -> Step {
+            self.log.push("commit".into());
+            match &self.commit_fail_marker {
+                Some(m) => {
+                    std::fs::write(m, "1").unwrap();
+                    Err(Fail::new(ErrCode::VerifyFailed, "S11", "결함 주입 commit"))
+                }
+                None => Ok(()),
+            }
+        }
+        fn release(&mut self, _: &Journal) {}
+        fn start_old(&mut self, j: &Journal) -> Step {
+            self.log.push("start_old".into());
+            self.swapped = false;
+            self.real.start_old(j)
+        }
+        fn rb_prepare(&mut self, _: &Journal) -> Step {
+            self.log.push("rb_prepare".into());
+            Ok(())
+        }
+        fn rb_swap(&mut self, _: &Journal) -> Step {
+            self.log.push("rb_swap".into());
+            Ok(())
+        }
+        fn rb_restore(&mut self, _: &Journal) -> Step {
+            self.log.push("rb_restore".into());
+            Ok(())
+        }
+        fn recover_pack(&mut self, _: &Journal) -> Result<bool, Fail> {
+            Ok(false)
+        }
+        fn reconstruct(&mut self, _: &Attempt) -> Result<bool, Fail> {
+            Err(Fail::new(ErrCode::RotateFailed, "test", "대역 밖"))
+        }
+        fn restart_after_reconstruct(&mut self) -> Step {
+            Ok(())
+        }
+        fn daemon_alive(&mut self) -> bool {
+            true
+        }
+        fn pack_available(&mut self) -> Result<bool, Fail> {
+            Ok(false)
+        }
+        fn pack_prepare(&mut self, _: &mut Journal) -> Step {
+            Ok(())
+        }
+        fn pack_apply(&mut self, _: &Journal) -> Step {
+            Ok(())
+        }
+        fn record(&mut self, j: Option<&Journal>, kind: Kind, f: Option<&Fail>) {
+            self.real.record(j, kind, f)
+        }
+    }
+
+    /// T3 장치: 윈 기판(맥 codesign 실물 회피) · 가짜 `cys` 두 벌 — 옛 판(러너 사본 자리) = 러너 사본 변조 견본(봉인 SKIP · rc 0), 표지가
+    /// 있으면 번들 변조 견본(rc 1) · 새 판(설치 폴더 cys.exe) = 번들 변조 견본 + **rc 1**(FAIL 있는 실제 doctor 와 같은 종료 코드).
+    #[cfg(unix)]
+    fn v4_rig(tag: &str, hq_pid: u32) -> (PathBuf, PathBuf, PathBuf, RealOps) {
+        use std::os::unix::fs::PermissionsExt;
+        let bi = super::super::buildinfo::build_info();
+        let d = std::env::temp_dir().join(format!("cys-v4-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (upd, root, inst) = (d.join("update"), d.join("cys"), d.join("inst"));
+        for p in ["pack/lib/x.py", "local/me.md"] {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), "v1").unwrap();
+        }
+        std::fs::create_dir_all(&upd).unwrap();
+        std::fs::create_dir_all(&inst).unwrap();
+        std::fs::write(d.join("runner.json"), V4_RUNNER_TAMPERED).unwrap();
+        std::fs::write(d.join("bundle.json"), V4_BUNDLE_TAMPERED).unwrap();
+        let bij = json!({"release_seq": bi.release_seq, "build_id": bi.build_id, "target": bi.target, "features": bi.features});
+        let script = |tag: &str, doctor: String| {
+            format!("#!/bin/sh\necho \"{tag} $@\" >> '{log}'\ncase \"$1\" in\n  build-info) echo '{bij}';;\n  doctor) {doctor};;\nesac\nexit 0\n", log = d.join("calls.log").display())
+        };
+        let old = d.join("runner/cys");
+        let new = inst.join("cys.exe");
+        let marker = d.join("rollback.marker");
+        let old_doc = format!("if [ -e '{m}' ]; then cat '{b}'; exit 1; fi; cat '{r}'", m = marker.display(), b = d.join("bundle.json").display(), r = d.join("runner.json").display());
+        let new_doc = format!("cat '{}'; exit 1", d.join("bundle.json").display());
+        for (exe, tag, doc) in [(&old, "old", old_doc), (&new, "new", new_doc)] {
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, script(tag, doc)).unwrap();
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mark = super::super::snapshot::sha256_file(&new).unwrap().0;
+        let build_id = bi.build_id.clone();
+        let env = Env {
+            os: Os::Win,
+            update_dir: upd.clone(),
+            cys_root: root.clone(),
+            daemon_state_dir: d.join("state"),
+            canonical_app: d.join("app"),
+            install_dir: inst.clone(),
+            channel: "stable".into(),
+            old_cys: old,
+            rpc: Box::new(move |m, _| match m {
+                "system.identify" => Ok(json!({"daemon_pid": hq_pid, "build_id": build_id})),
+                "system.ping" => Ok(json!({})),
+                "org.status" => Ok(json!({"surfaces": []})),
+                "schedule.status" => Ok(json!({"jobs": []})),
+                other => Err(format!("rpc {other}")),
+            }),
+            settle_secs: 0,
+            dry_run: false,
+            counsel_dir: Some(d.join("counsel")),
+        };
+        let a: crate::update::feed::Asset = serde_json::from_value(json!({
+            "url": "", "size": 0, "sha256": "", "max_unpacked": 0, "target": bi.target, "release_seq": bi.release_seq, "build_id": bi.build_id,
+            "payload_manifest": [{"path": "cys.exe", "size": 1, "sha256": mark}],
+        }))
+        .unwrap();
+        let cand = Candidate { asset: a, version: "9.9.9".into(), release_seq: bi.release_seq, installed_revoked: false, notes_ko: None, feed_rev: None,
+            envelope_sha256: None, envelope_signed_at: None, release_b64: None, release_sig_b64: None };
+        let mut ops = RealOps::new(env, "t:1".into(), cand, "1.1.20".into());
+        // 기대 팩 = 지금 팩(V9) — 대역 교체라 팩이 그대로다
+        let pk = ops.pack_id();
+        ops.cand.asset.bundled_pack = Some(crate::update::feed::BundledPack { version: pk.version, digest: pk.digest });
+        (d, upd, marker, ops)
+    }
+
+    fn v4_rows(upd: &Path) -> Vec<Value> {
+        serde_json::from_slice::<Value>(&std::fs::read(upd.join(DOCTOR_V4_FILE)).unwrap_or_default()).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    }
+
+    /// T3(DESIGN-V4 D5 · 해소 판정 「실제 견본으로 V4 차집합이 비지 않는 경우 1건 이상 + 되돌리기 호출 0」): 실 `Runner` + 실 RealOps 판정·기록.
+    /// ⓐ 정방향: 기준선(러너 사본 견본 · 봉인 SKIP) → 사후(번들 변조 견본 · rc 1 · FAIL 2) → Done · rb_* 0 · 옛 판 재기동 0 · 기록 1건(before SKIP 2)
+    /// ⓑ DONE 진입 직전 죽음 → 복구기 Reverify → Done · 같은 키 덮기 = 1건 · resumed 참
+    /// ⓒ commit 실패 → 롤백 → 롤백 재검사(옛 판 doctor 도 FAIL 2)에도 RolledBack(RollbackFailed 아님) · 기록 2건 · 롤백 건 new_fail 2
+    /// 뮤턴트 U2-V4BLOCK(옛 막는 판정) = ⓐ 가 롤백으로 끝나 적색 · U2-V4ITEMS(옛 판독) = 기록 baseline/post unavailable 로 적색.
+    #[cfg(unix)]
+    #[test]
+    fn v4_runner_end_to_end_records_and_never_rolls_back() {
+        use super::super::runner::{Fault, Outcome, Runner};
+        use super::super::journal::State;
+        let fake = fake_cysd_bin();
+        let mut hq = std::process::Command::new(&fake).arg("60").spawn().unwrap();
+        for _ in 0..60 {
+            if hq_daemon_count(&json!({"daemon_pid": hq.id()})) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(hq_daemon_count(&json!({"daemon_pid": hq.id()})), 1, "가짜 cysd 가 살아 있어야 시험이 성립");
+        let txn = "0123456789abcdef0123456789abcdef";
+        let rb_calls = |log: &[String]| log.iter().filter(|l| l.starts_with("rb_") || l.as_str() == "start_old").count();
+
+        // ⓐ 정방향
+        let (d, upd, _m, real) = v4_rig("fwd", hq.id());
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        assert!(matches!(o, Outcome::Done), "새 FAIL 이 있어도 갱신은 끝까지 간다(기록만): {o:?} · {:?}", ops.log);
+        assert_eq!(super::super::journal::read(&upd).journal().unwrap().state, State::Done);
+        assert_eq!(rb_calls(&ops.log), 0, "되돌리기 호출 0: {:?}", ops.log);
+        let rows = v4_rows(&upd);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let r = &rows[0];
+        assert_eq!((r["baseline"].as_str(), r["post"].as_str(), r["rollback"].as_bool(), r["resumed"].as_bool()), (Some("read"), Some("read"), Some(false), Some(false)), "{r}");
+        let nf: Vec<(&str, &str)> = r["new_fail"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["before"].as_str().unwrap_or("null"))).collect();
+        assert_eq!(nf, vec![("app-seal", "SKIP"), ("runtime-seal", "SKIP")], "차집합 = 실견본의 봉인 2종 · 기준선 = 판정 불가");
+        assert!(r["new_fail"][1]["detail"].as_str().unwrap().starts_with("동봉 런타임 봉인 파손"));
+        let c = calls_v4(&d);
+        assert!(c.iter().any(|c| c.starts_with("new rotate")) && c.iter().any(|c| c.starts_with("new doctor")) && c.iter().any(|c| c.starts_with("old doctor")), "{c:?}");
+        assert!(!c.iter().any(|c| c.starts_with("old rotate")), "옛 판 재기동 0: {c:?}");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // ⓑ DONE 진입 직전 죽음 → 복구기 Reverify
+        let (d, upd, _m, real) = v4_rig("reverify", hq.id());
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let mut r1 = Runner::new(&upd, txn, 1, &mut ops);
+        r1.fault = Fault::parse("kill@DONE");
+        r1.soft_kill = true;
+        assert!(matches!(r1.run(), Outcome::Killed(..)));
+        let first = v4_rows(&upd);
+        assert_eq!(first.len(), 1);
+        let (_d2, _u2, _m2, real2) = v4_rig("reverify-b", hq.id());
+        let mut real2 = real2;
+        real2.env.update_dir = upd.clone();
+        let mut ops2 = V4Hybrid { real: real2, log: vec![], swapped: true, commit_fail_marker: None };
+        let mut rec = Runner::new(&upd, "fedcba9876543210fedcba9876543210", 2, &mut ops2);
+        rec.soft_kill = true;
+        let o = rec.recover();
+        assert!(matches!(o, Outcome::Done), "Reverify: {o:?} · {:?}", ops2.log);
+        assert_eq!(rb_calls(&ops2.log), 0, "{:?}", ops2.log);
+        let rows = v4_rows(&upd);
+        assert_eq!(rows.len(), 1, "같은 (to_seq, rollback) = 덮기: {rows:?}");
+        assert_eq!(rows[0]["resumed"].as_bool(), Some(true), "기준선을 시도 기록에서 읽음");
+        assert_eq!(rows[0]["new_fail"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&_d2);
+
+        // ⓒ commit 실패 → 롤백 → 롤백 재검사에도 새 FAIL
+        let (d, upd, marker, real) = v4_rig("rb", hq.id());
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: Some(marker) };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        assert!(matches!(o, Outcome::RolledBack(_)), "롤백 재검사의 새 FAIL 이 롤백 실패를 만들면 안 됨: {o:?} · {:?}", ops.log);
+        let rows = v4_rows(&upd);
+        assert_eq!(rows.iter().map(|r| r["rollback"].as_bool().unwrap()).collect::<Vec<_>>(), vec![false, true], "{rows:?}");
+        assert_eq!(rows[1]["new_fail"].as_array().unwrap().len(), 2, "롤백 재검사 차집합 비지 않음: {}", rows[1]);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 이식 확인(TICKET=cysr-1122-v4 · 브리프 「전문가라면 더 할 것」): B 의 보류 길에서 교체가 일어나지 않은 회차 = V4 기록 없음.
+    /// 설계 근거 = DESIGN-V4 3판 「쓰는 시점 = post_verify 의 사후 doctor 바로 다음 · 그 앞에서 끝나면 기록 없음」 · 러너 = S1~S6 실패는 S7 전에
+    /// 보류(`runner.rs` early 단계 → `defer`). 감싼 Ops 의 recheck·confirm 이 B 실물 판정(`s5_schedule_idle`·`lease_renew`)을 부른다.
+    /// ⓐ S5 일정 명령 실행 중 = 기준선 doctor 도 안 돎 · ⓑ S5 통과 → 기준선 doctor 실측 → S6 임대 갱신 실패(옛 데몬 = renewed 없음) = 보류.
+    /// 둘 다 doctor-v4.json 없음 · post_verify 0 · 다음 회차 정방향은 종전대로 1건(같은 갱신 폴더 · 보류가 기록 길을 망가뜨리지 않음).
+    #[cfg(unix)]
+    #[test]
+    fn v4_b_hold_rounds_leave_no_record_1122() {
+        use super::super::runner::{Outcome, Runner};
+        let fake = fake_cysd_bin();
+        let mut hq = std::process::Command::new(&fake).arg("60").spawn().unwrap();
+        for _ in 0..60 {
+            if hq_daemon_count(&json!({"daemon_pid": hq.id()})) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(hq_daemon_count(&json!({"daemon_pid": hq.id()})), 1, "가짜 cysd 가 살아 있어야 시험이 성립");
+        let hq_pid = hq.id();
+        let txn = "0123456789abcdef0123456789abcdef";
+        let bi = super::super::buildinfo::build_info();
+        let rpc = move |running: u64, bid: String| -> Rpc {
+            Box::new(move |m, _| match m {
+                "system.identify" => Ok(json!({"daemon_pid": hq_pid, "build_id": bid})),
+                "system.ping" => Ok(json!({})),
+                "org.status" => Ok(json!({"surfaces": []})),
+                "schedule.status" => Ok(json!({"jobs": [], "running_commands": running, "self_job_pids": [], "group_members": []})),
+                // 옛(1.1.21) 데몬 = `renew_gen` 을 몰라 새 정비 세션 토큰으로 답한다(renewed 칸 없음)
+                "update.quiesce" => Ok(json!({"txn_id": "t", "gen": 8, "hold_seq": 0, "seats": []})),
+                other => Err(format!("rpc {other}")),
+            })
+        };
+        let post_calls = |log: &[String]| log.iter().filter(|l| l.starts_with("post_verify") || l.as_str() == "start_new").count();
+
+        // ⓐ S5 보류
+        let (d, upd, _m, mut real) = v4_rig("s5hold", hq_pid);
+        real.n4_relax = true;
+        real.env.rpc = rpc(1, bi.build_id.clone());
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        match &o {
+            Outcome::Deferred(f) => assert!(f.step == "S5" && f.detail.contains("일정 명령 실행 중 1개"), "{f:?}"),
+            other => panic!("S5 보류여야 함: {other:?} · {:?}", ops.log),
+        }
+        assert!(!ops.log.iter().any(|l| l == "baseline") && post_calls(&ops.log) == 0, "{:?}", ops.log);
+        assert!(!upd.join(DOCTOR_V4_FILE).exists(), "S5 보류 회차 = 기록 없음");
+        assert!(!calls_v4(&d).iter().any(|c| c.contains("doctor")), "기준선 doctor 도 안 돎: {:?}", calls_v4(&d));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // ⓑ S6 임대 갱신 실패 보류(기준선 doctor 는 이미 잼)
+        let (d, upd, _m, mut real) = v4_rig("s6hold", hq_pid);
+        real.n4_relax = true;
+        real.env.rpc = rpc(0, bi.build_id.clone());
+        real.q1 = Some(super::super::quiesce::Token { txn_id: "t".into(), gen: 7, hold_seq: 0, seats: vec![] });
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, txn, 1, &mut ops).run();
+        match &o {
+            Outcome::Deferred(f) => assert!(f.step == "S6" && f.detail.contains("임대 갱신 실패"), "{f:?}"),
+            other => panic!("S6 보류여야 함: {other:?} · {:?}", ops.log),
+        }
+        assert!(ops.log.iter().any(|l| l == "baseline") && post_calls(&ops.log) == 0, "{:?}", ops.log);
+        assert!(calls_v4(&d).iter().any(|c| c.starts_with("old doctor")), "기준선 doctor 는 돌았다: {:?}", calls_v4(&d));
+        assert!(!upd.join(DOCTOR_V4_FILE).exists(), "S6 보류 회차 = 기록 없음(기준선만 재고 사후 doctor 없음)");
+
+        // 같은 갱신 폴더의 다음 회차(깃발 꺼짐 = 종전 길) — 정방향 기록 1건이 종전대로 남는다
+        let (_d3, _u3, _m3, mut real3) = v4_rig("s6hold-next", hq_pid);
+        real3.env.update_dir = upd.clone();
+        real3.env.rpc = rpc(0, bi.build_id.clone());
+        let mut ops3 = V4Hybrid { real: real3, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, "fedcba9876543210fedcba9876543210", 2, &mut ops3).run();
+        assert!(matches!(o, Outcome::Done), "{o:?} · {:?}", ops3.log);
+        let rows = v4_rows(&upd);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["baseline"].as_str(), rows[0]["post"].as_str()), (Some("read"), Some("read")), "{}", rows[0]);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&_d3);
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    thread_local! {
+        /// ★1.1.22 r1 T2: 이 스레드의 `v4_record` 첫 줄에서 패닉 주입(스레드 국소 = 병렬 시험과 안 겹침 · 러너는 같은 스레드에서 돈다).
+        pub(super) static V4_RECORD_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// ★1.1.22 r1 T3(TICKET=cysr-1122-v4 · codex 고칠 것 2 · 884 R2/T3): 기준선이 읽히지 않았으면(legacy · unavailable) 사후 판독 불가를
+    /// 새 FAIL 로 적지 않는다 — DESIGN-V4 D4 「기준선이 읽혔을 때」 · D4-1 unavailable/legacy = 대조 불가. 머리 칸은 그대로 적는다.
+    #[test]
+    fn v4_entry_unread_baseline_never_reports_doctor_unavailable_1122() {
+        let unavail = DoctorObs { fail: [DOCTOR_UNAVAILABLE.to_string()].into(), read: None };
+        let row = |b0_fail: BTreeSet<String>, b0_status: Option<std::collections::BTreeMap<String, String>>, post: &DoctorObs| {
+            let e = v4_entry(1, "t", false, true, 1, 2, &b0_fail, b0_status.as_ref(), post);
+            let names: Vec<String> = e["new_fail"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+            (e["baseline"].as_str().unwrap().to_string(), e["post"].as_str().unwrap().to_string(), names, e["omitted"].as_u64())
+        };
+        // legacy(status 없음 · doctor_unavailable 없음) ∧ 사후 불가 = 새 FAIL 0(고치기 전 = [doctor_unavailable])
+        assert_eq!(row(BTreeSet::new(), None, &unavail), ("legacy".into(), "unavailable".into(), vec![], Some(0)));
+        // legacy 의 옛 FAIL 집합이 비어 있지 않아도 같음
+        assert_eq!(row(["x".to_string()].into(), None, &unavail), ("legacy".into(), "unavailable".into(), vec![], Some(0)));
+        // unavailable ∧ 사후 불가 = 새 FAIL 0(D4-1 대조 불가)
+        assert_eq!(row([DOCTOR_UNAVAILABLE.to_string()].into(), None, &unavail), ("unavailable".into(), "unavailable".into(), vec![], Some(0)));
+        // 대조군: 기준선 read ∧ 사후 불가 = doctor_unavailable 을 그대로 적는다(D4 「기준선이 읽혔을 때」)
+        assert_eq!(row(BTreeSet::new(), Some(Default::default()), &unavail), ("read".into(), "unavailable".into(), vec![DOCTOR_UNAVAILABLE.to_string()], Some(0)));
+        // 대조군: legacy ∧ 사후 read = 사후 FAIL 은 그대로(before null)
+        let mut r = DoctorRead::default();
+        r.status.insert("app-seal".into(), "FAIL".into());
+        let post = DoctorObs { fail: r.fails(), read: Some(r) };
+        assert_eq!(row(BTreeSet::new(), None, &post), ("legacy".into(), "read".into(), vec!["app-seal".to_string()], Some(0)));
+    }
+
+    /// 정방향 1회(T3 장치 · 실 Runner) — `prep(d, upd)` 로 입력을 바꾼 뒤 돌린다. 결과 = (Outcome, 단계 기록, 저널 상태, 기록 행).
+    #[cfg(unix)]
+    fn v4_fwd_run(tag: &str, hq_pid: u32, prep: impl FnOnce(&Path, &Path)) -> (super::super::runner::Outcome, Vec<String>, super::super::journal::State, Vec<Value>) {
+        use super::super::runner::Runner;
+        let (d, upd, _m, real) = v4_rig(tag, hq_pid);
+        prep(&d, &upd);
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, "0123456789abcdef0123456789abcdef", 1, &mut ops).run();
+        let st = super::super::journal::read(&upd).journal().unwrap().state;
+        let rows = v4_rows(&upd);
+        let _ = std::fs::remove_dir_all(&d);
+        (o, ops.log, st, rows)
+    }
+
+    #[cfg(unix)]
+    fn v4_spawn_hq() -> std::process::Child {
+        let hq = std::process::Command::new(fake_cysd_bin()).arg("60").spawn().unwrap();
+        for _ in 0..60 {
+            if hq_daemon_count(&json!({"daemon_pid": hq.id()})) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(hq_daemon_count(&json!({"daemon_pid": hq.id()})), 1, "가짜 cysd 가 살아 있어야 시험이 성립");
+        hq
+    }
+
+    /// ★1.1.22 r1 T1(884 T1 · 뮤턴트 ⓔ): 65자 이상 이름이 기준선 OK · 사후 FAIL — 기준선·사후가 같은 64자 자르기를 지나야 before = OK.
+    /// 한쪽만 자르면(ⓔ) 사후 이름이 기준선 지도에 없어 before = null · 이름 길이 > 64 로 붉다.
+    #[cfg(unix)]
+    #[test]
+    fn v4_long_name_clipped_same_on_both_sides_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        let mut hq = v4_spawn_hq();
+        let long = format!("long-check-{}", "가".repeat(60)); // 71자
+        let doc = |st: &str| json!({"items": [{"name": long, "status": st, "detail": "긴 이름 검사"}], "summary": {}}).to_string();
+        let (ok_doc, fail_doc) = (doc("OK"), doc("FAIL"));
+        let (o, log, st, rows) = v4_fwd_run("long", hq.id(), |d, _| {
+            std::fs::write(d.join("runner.json"), &ok_doc).unwrap();
+            std::fs::write(d.join("bundle.json"), &fail_doc).unwrap();
+        });
+        assert!(matches!(o, Outcome::Done) && st == State::Done, "{o:?} · {log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let nf = rows[0]["new_fail"].as_array().unwrap();
+        assert_eq!(nf.len(), 1, "{}", rows[0]);
+        assert_eq!(nf[0]["name"].as_str().unwrap().chars().count(), V4_NAME_CHARS, "{}", rows[0]);
+        assert_eq!(nf[0]["before"], json!("OK"), "기준선·사후 같은 자르기 = 있던 검사가 FAIL 로: {}", rows[0]);
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 r1 T2(884 T2 · 계약 2 「기록 길 고장은 갱신 결과를 못 바꾼다」 의 실 Runner 그물): 기록 자리가 폴더 · 사후 doctor 깨진 출력 ·
+    /// 기록 안 패닉 — 셋 다 Done · 저널 Done · 되돌리기 호출 0.
+    #[cfg(unix)]
+    #[test]
+    fn v4_record_path_faults_never_change_runner_outcome_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        let mut hq = v4_spawn_hq();
+        let rb = |log: &[String]| log.iter().filter(|l| l.starts_with("rb_") || l.as_str() == "start_old").count();
+        // ⓐ 기록 자리가 폴더(쓰기 실패)
+        let (o, log, st, rows) = v4_fwd_run("recdir", hq.id(), |_, upd| std::fs::create_dir_all(upd.join(DOCTOR_V4_FILE).join("x")).unwrap());
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "rec_is_dir: {o:?} · {log:?}");
+        assert!(rows.is_empty(), "폴더 자리 = 기록 없음: {rows:?}");
+        // ⓑ 사후 doctor 깨진 출력(rc 1)
+        let (o, log, st, rows) = v4_fwd_run("postgarbage", hq.id(), |d, _| std::fs::write(d.join("bundle.json"), "{not json").unwrap());
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "post_garbage: {o:?} · {log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["baseline"].as_str(), rows[0]["post"].as_str()), (Some("read"), Some("unavailable")), "{}", rows[0]);
+        assert_eq!(rows[0]["new_fail"][0]["name"], json!(DOCTOR_UNAVAILABLE), "기준선이 읽혔으면 사후 불가를 적는다: {}", rows[0]);
+        // ⓒ 기록 안 패닉(가드가 삼킴)
+        V4_RECORD_PANIC.with(|c| c.set(true));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v4_fwd_run("recpanic", hq.id(), |_, _| {})));
+        V4_RECORD_PANIC.with(|c| c.set(false));
+        let (o, log, st, rows) = r.expect("기록 안 패닉이 가드 밖으로 샘");
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "rec_panic: {o:?} · {log:?}");
+        assert!(rows.is_empty(), "패닉 = 기록만 건너뜀: {rows:?}");
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 r1 T5(codex 고칠 것 1 · 884 G1): 표준 오류가 읽는 쪽이 닫힌 파이프(EPIPE)여도 V4 진단 줄이 가드 밖으로 패닉하지 않고
+    /// 실 Runner 회차는 Done · 되돌리기 0. 시험 프로세스의 fd 2 를 바꾸면 병렬 시험과 겹치므로 **같은 시험 바이너리를 자식으로 다시 띄워**
+    /// 자식의 표준 오류만 끊긴 파이프로 준다(`--nocapture` = 시험 틀의 출력 가로채기 없이 실제 fd 2 에 씀).
+    #[cfg(unix)]
+    #[test]
+    fn v4_stderr_epipe_never_escapes_guard_1122() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[0]) }; // 읽는 쪽을 먼저 닫는다 = 자식의 모든 표준 오류 쓰기 = EPIPE
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::realops::tests::v4_epipe_child_1122", "--nocapture", "--test-threads=1"])
+            .env("CYS_V4_EPIPE_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(w))
+            .output()
+            .unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && so.contains("test result: ok. 1 passed"), "자식(표준 오류 = EPIPE) 실패: {:?}\n{so}", out.status);
+        assert!(so.contains("EPIPE 자식 단언 끝"), "자식이 실제 시나리오를 돌지 않음(env 전달 실패?):\n{so}");
+    }
+
+    /// T5 의 자식 몸통 — 부모가 `CYS_V4_EPIPE_CHILD=1` 로 띄울 때만 돈다(그 밖 = 즉시 통과).
+    #[cfg(unix)]
+    #[test]
+    fn v4_epipe_child_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        if std::env::var("CYS_V4_EPIPE_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        // ① 단위: 기록 줄(새 FAIL 1건)·가드 줄(기록 안 패닉) 모두 표준 오류 EPIPE 에서 가드 밖으로 안 샘
+        let d = std::env::temp_dir().join(format!("cys-v4-epipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = json!({"to_seq": 1, "rollback": false, "new_fail": [{"name": "app-seal", "before": "SKIP", "detail": ""}], "omitted": 0});
+        assert!(std::panic::catch_unwind(|| v4_guarded(|| v4_record(&d, e.clone()))).is_ok(), "기록 줄 EPIPE 가 샘");
+        V4_RECORD_PANIC.with(|c| c.set(true));
+        let r = std::panic::catch_unwind(|| v4_guarded(|| v4_record(&d, e.clone())));
+        V4_RECORD_PANIC.with(|c| c.set(false));
+        assert!(r.is_ok(), "가드 진단 줄 EPIPE 가 샘");
+        let _ = std::fs::remove_dir_all(&d);
+        // ② 실 Runner: 새 FAIL 2건(표준 오류 1줄을 쓰는 길) 회차 = Done · 되돌리기 0
+        let mut hq = v4_spawn_hq();
+        let (o, log, st, rows) = v4_fwd_run("epipe", hq.id(), |_, _| {});
+        let _ = hq.kill();
+        let _ = hq.wait();
+        assert!(matches!(o, Outcome::Done) && st == State::Done, "{o:?} · {log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("rb_") || l.as_str() == "start_old").count(), 0, "{log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["new_fail"].as_array().unwrap().len(), 2, "표준 오류 줄을 쓰는 길을 실제로 지남: {}", rows[0]);
+        println!("EPIPE 자식 단언 끝");
+    }
+
+    fn calls_v4(d: &Path) -> Vec<String> {
+        std::fs::read_to_string(d.join("calls.log")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
     #[test]
     fn doctor_fail_set_and_cys_filter() {
-        let v = json!({"checks": [{"id": "a", "status": "FAIL"}, {"id": "b", "status": "ok"}, {"name": "c", "result": "fail"}]});
+        let v = json!({"items": [{"name": "a", "status": "FAIL"}, {"name": "b", "status": "OK"}, {"name": "c", "status": "fail"}]});
         assert_eq!(doctor_fails(&v).into_iter().collect::<Vec<_>>(), vec!["a", "c"]);
         for yes in ["pack/agents.json", "pack-dept-edu/x", ".pack-tmp/y", "local/a", ".pending-restore", ".pack-accepted.json"] {
             assert!(RealOps::cys_filter(yes), "{yes}");
@@ -3254,7 +4037,7 @@ mod tests {
             std::fs::write(ops.env.install_dir.join("cys.exe"), b"EXE").unwrap();
             let mark = super::super::snapshot::sha256_file(&ops.env.install_dir.join("cys.exe")).unwrap().0;
             let script = format!(
-                "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1\" in\n  build-info) echo '{bi}';;\n  doctor) echo '{{\"checks\":[]}}';;\nesac\nexit 0\n",
+                "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1\" in\n  build-info) echo '{bi}';;\n  doctor) echo '{{\"items\":[]}}';;\nesac\nexit 0\n",
                 log = d.join("calls.log").display(),
                 bi = json!({"release_seq": bi.release_seq, "build_id": bi.build_id, "target": bi.target, "features": bi.features})
             );

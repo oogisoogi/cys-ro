@@ -563,14 +563,15 @@ _cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t �
   # ★(r15 · CI 우분투 러너 실측 12-05 · master#4d7be80a 안 1) 소유권 = mkdir 종료 코드가 아니라 t 의 배타 생성(noclobber = O_EXCL).
   #   경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(러너 strace: mkdir=-1 EEXIST 인데 셸이 이 함수로 옴 · Rust 판 coreutils 추정 ·
   #   손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0) → 두 훅이 함께 「잡음」 = 신호 겹침. set -C 는 현재 셸에서 켰다 되돌림(서브셸 0).
-  #   실패 3갈래: t 있음 = 남이 먼저 씀 → 1 바쁨 · 폴더 사라짐 = 주인이 다 하고 풂 → 1 바쁨(둘 다 남의 폴더·t 무접촉) · 그 밖 = 쓰기 오류 → r10 되돌림 2.
-  case "$-" in *C*) _cys_ht_c=1 ;; *) _cys_ht_c=0; set -C ;; esac
-  { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; _cys_ht_r=$?
-  [ "$_cys_ht_c" = 1 ] || set +C
-  if [ "$_cys_ht_r" = 0 ]; then rm -f "$1.seen" 2>/dev/null; return 0; fi
-  [ -e "$1/t" ] && return 1
+  #   (r16 · codex r15 BLOCK 2·3·REVISE 1 → master#ba1ed3fd) ⓪ 열기 전: t 가 어떤 꼴로든 있으면(정규·FIFO·링크·끊긴 링크·장치) 열지 않고
+  #   1 바쁨 — noclobber 는 정규 파일이 아닌 자리에서 배타가 아니다(FIFO 매달림 · 링크 따라감) · 검사↔열기 사이 동적 교체 = 위협 모형 밖.
+  #   ① 배타 생성 = 서브셸 `( set -C; … )`(부른 셸의 옵션·trap 무접촉 · 표식 쪽과 같은 꼴 · 훅 실패 때만 타는 길이라 프로세스 1 비용 무시).
+  #   실패 3갈래: t 가 어떤 꼴로든 있음 → 1 · 폴더 사라짐 → 1 · 그 밖(쓰기 오류) = rmdir 만 → 2(빈 폴더일 때만 지워짐 = 남의 t·폴더 못 지움).
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
+  if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
   [ -d "$1" ] || return 1
-  rm -f "$1/t" 2>/dev/null; rmdir "$1" 2>/dev/null; return 2
+  rmdir "$1" 2>/dev/null; return 2
 }
 _cys_hf_lock() {
   if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi

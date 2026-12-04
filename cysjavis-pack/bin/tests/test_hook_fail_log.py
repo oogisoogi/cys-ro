@@ -339,29 +339,55 @@ class T(unittest.TestCase):
         self.assertFalse(left, "인수 잠금이 남았다")
 
     def test_signal_take_exclusive_t(self):
-        # r15: _cys_hf_take 실패 3갈래 — t 있음 = 1(남의 t·폴더 그대로) · 폴더 없음 = 1 · 쓰기 오류(쓰기 권한 없는 폴더) = 2 + 폴더 되돌림.
+        # r15·r16(master#4d7be80a·ba1ed3fd): _cys_hf_take — ⓐ t 가 이미 있음 → 1 · 바이트 무변 ⓑ t 자리에 FIFO → 1 을 1초 안에(매달림 0)
+        #   ⓒ 끊긴 링크 → 1 · 링크 그대로 ⓓ 쓰기 불능 폴더 → 2 · 남의 파일 무접촉(빈 폴더면 r10 되돌림) ⓔ 폴더 없음 → 1 · 부른 셸 set -C 보존.
+        import time as _t
         d = os.path.join(self.st, "tk")
-        L = os.path.join(d, "x.lock")
-        os.makedirs(L)
-        with open(os.path.join(L, "t"), "w") as f:
-            f.write("9 A.1\n")
+        os.makedirs(d)
         base = '. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=B.1; ' % HOOKS
-        r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"; case "$-" in *C*) echo C-left ;; esac' % L, _base_env())
-        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
-        self.assertEqual(open(os.path.join(L, "t")).read(), "9 A.1\n", "남의 t 를 덮어썼다")
-        r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"' % os.path.join(d, "gone.lock"), _base_env())
-        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
-        self.assertFalse(os.path.exists(os.path.join(d, "gone.lock")), "사라진 폴더를 만들었다")
-        r = _sh(base + 'set -C; _cys_hf_take "%s/new.lock" || :; mkdir "%s/new.lock"; _cys_hf_take "%s/new.lock"; echo "rc=$?"; '
-                'case "$-" in *C*) echo C-kept ;; esac' % (d, d, d), _base_env())
-        self.assertEqual(r.stdout, "rc=0\nC-kept\n", "부른 쪽의 set -C 를 껐다(또는 새 잠금을 못 잡음): %r %r" % (r.stdout, r.stderr))
+
+        def take(lk, pre=""):
+            t0 = _t.monotonic()
+            r = subprocess.run([SH, "-c", base + pre + '_cys_hf_take "%s"; echo "rc=$?"' % lk], capture_output=True, text=True,
+                               env=_base_env(), timeout=10)
+            return r.stdout, _t.monotonic() - t0
+        got = {}
+        a = os.path.join(d, "a.lock"); os.makedirs(a)
+        with open(os.path.join(a, "t"), "w") as f:
+            f.write("9 A.1\n")
+        got["a"] = take(a)[0]
+        got["a-bytes"] = open(os.path.join(a, "t")).read()
+        if hasattr(os, "mkfifo"):
+            b = os.path.join(d, "b.lock"); os.makedirs(b); os.mkfifo(os.path.join(b, "t"))
+            out, el = take(b)
+            got["b"] = out
+            got["b-fast"] = el < 1.0
+        c = os.path.join(d, "c.lock"); os.makedirs(c); os.symlink(os.path.join(d, "nowhere"), os.path.join(c, "t"))
+        got["c"] = take(c)[0]
+        got["c-link"] = os.path.islink(os.path.join(c, "t")) and not os.path.exists(os.path.join(d, "nowhere"))
+        got["e"] = take(os.path.join(d, "gone.lock"))[0]
+        got["e-made"] = os.path.exists(os.path.join(d, "gone.lock"))
+        n = os.path.join(d, "n.lock")
+        r = subprocess.run([SH, "-c", base + 'set -C; mkdir "%s"; _cys_hf_take "%s"; echo "rc=$?"; case "$-" in *C*) echo C-kept ;; esac'
+                            % (n, n)], capture_output=True, text=True, env=_base_env(), timeout=10)
+        got["n"] = r.stdout
+        want = {"a": "rc=1\n", "a-bytes": "9 A.1\n", "c": "rc=1\n", "c-link": True, "e": "rc=1\n", "e-made": False,
+                "n": "rc=0\nC-kept\n"}
+        if hasattr(os, "mkfifo"):
+            want.update({"b": "rc=1\n", "b-fast": True})
         if not (hasattr(os, "geteuid") and os.geteuid() == 0):
-            ro = os.path.join(d, "ro.lock")
-            os.makedirs(ro)
+            ro = os.path.join(d, "ro.lock"); os.makedirs(ro)
+            with open(os.path.join(ro, "other"), "w") as f:
+                f.write("keep\n")
             os.chmod(ro, 0o500)
-            r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"' % ro, _base_env())
-            self.assertEqual(r.stdout, "rc=2\n", r.stderr)
-            self.assertFalse(os.path.exists(ro), "쓰기 오류인데 내 폴더를 되돌리지 않았다(r10)")
+            got["d"] = take(ro)[0]
+            os.chmod(ro, 0o700)
+            got["d-other"] = open(os.path.join(ro, "other")).read() if os.path.isdir(ro) else "(폴더 지워짐)"
+            ro2 = os.path.join(d, "ro2.lock"); os.makedirs(ro2); os.chmod(ro2, 0o500)
+            got["d-empty"] = take(ro2)[0]
+            got["d-empty-left"] = os.path.exists(ro2)
+            want.update({"d": "rc=2\n", "d-other": "keep\n", "d-empty": "rc=2\n", "d-empty-left": False})
+        self.assertEqual(got, want, "take 갈래(ⓐ t 있음 · ⓑ FIFO · ⓒ 끊긴 링크 · ⓓ 쓰기 불능 · ⓔ 폴더 없음 · set -C 보존)")
 
     def test_signal_lock_without_t_is_busy_then_reclaimed(self):
         # r6(903 r3 실측): 남의 잠금 폴더는 있는데 t 가 아직 없음 = 「바쁨」(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).

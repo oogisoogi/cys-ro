@@ -367,3 +367,9 @@
 - 소유권 입구(전부 `_cys_hf_take` 한 곳을 지남): 첫 mkdir(`_cys_hf_lock` 첫 줄) · r6 사라짐 재시도 mkdir · r8 폴더 아님→사라짐 재시도 mkdir · 죽은 잠금 회수 뒤 mkdir — 넷 다 `if mkdir …; then _cys_hf_take "$1"; return $?; fi`.
 - 시험 = barrier(그대로) · takeover_single_owner_when_mkdir_lies(가짜 mkdir = 진짜를 부른 뒤 늘 0 · PATH 앞) · take_exclusive_t(3갈래 rc · 남의 t 보존 · 부른 쪽 set -C 보존 · 쓰기 권한 없는 폴더 = 2 + 되돌림). 뮤턴트 3(set -C 뺌 · r14 take · t 있음 갈래 뺌) sh·dash 붉음.
 - 📌 같은 꼴: `cysjavis-pack/bin/cys-dept:1989`(promote.lock.d) 등 = 이 티켓 밖 표(검증요청 r15).
+
+**r16(codex r15 BLOCK 3·REVISE 2·NOTE 2 → master#ba1ed3fd)**
+- `_cys_hf_take`: ⓪ 열기 전 t 가 어떤 꼴로든 있으면(`[ -e ] || [ -L ]` = 정규·FIFO·링크·끊긴 링크·장치) 열지 않고 1 — noclobber 는 정규 파일이 아닌 자리에서 배타가 아니다(FIFO 매달림 · 링크 따라감) ① 배타 생성 = 서브셸 `( set -C; … )`(부른 셸 옵션·trap 무접촉 · 표식 쪽과 같은 꼴 · 실패 때만 타는 길이라 프로세스 1) ② 실패 갈래에서 `rm -f t` 없앰 — t 가 어떤 꼴로든 있음 1 · 폴더 없음 1 · 그 밖 = `rmdir` 만(빈 폴더일 때만 지워짐 = 남의 t·폴더 못 지움) → 2. 검사↔열기 사이에 누가 t 를 비정규로 끼워 넣는 동적 교체 = 위협 모형 밖(12-04 판정 그대로).
+- NOTE: 「t 없는 잠금 = 바쁨」(r6·r7)은 mkdir 가 정직할 때의 성질 · 경합에서 진 mkdir 가 거짓 0 을 줄 때는 t 배타 생성이 소유를 판정한다.
+- **잔여 수용(고치지 않음 · codex r15 BLOCK 1)**: 주인이 잠금을 쥔 채 죽어(t 시각 30초+) 죽은 잠금이 된 뒤, 훅 둘이 함께 회수(rm t → rmdir → mkdir)하는 같은 µs 틈에 셋째가 그 사이 비어 있는 자리를 mkdir 로 잡으면 소유자 둘이 될 수 있다. 조건 = 잠금 쥔 채 죽음 ∧ 훅 셋이 같은 틈에 겹침 · 결과 = 상담소 신호 1회 중복(데이터 손실·멈춤 아님) · mkdir 구현과 무관하게 종전부터 있던 창 · 닫으려면 link(2)·별도 도우미 같은 새 장치가 들어가 값보다 비용이 큼.
+- 시험 = take_exclusive_t(ⓐ t 있음 1·바이트 무변 ⓑ FIFO 1·1초 안 ⓒ 끊긴 링크 1·링크 그대로 ⓓ 쓰기 불능 2·남의 파일 무접촉 + 빈 폴더 되돌림 ⓔ 폴더 없음 1 · set -C 보존) · mkdir_lies barrier 유지. 뮤턴트(사전 검사 뺌 · r15 실패 갈래 · r14 take) sh·dash 붉음.

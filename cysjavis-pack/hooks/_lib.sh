@@ -561,8 +561,8 @@ _cys_hf_dead() {
 #   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
 _cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t 를 씀 — 실패면 잡은 폴더를 돌려놓고 2(nomark · 잡았다고 하고 못 푸는 잠금 0)
   # ★(r15 · CI 우분투 러너 실측 12-05 · master#4d7be80a 안 1) 소유권 = mkdir 종료 코드가 아니라 t 의 배타 생성(noclobber = O_EXCL).
-  #   경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(러너 strace: mkdir=-1 EEXIST 인데 셸이 이 함수로 옴 · Rust 판 coreutils 추정 ·
-  #   손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0) → 두 훅이 함께 「잡음」 = 신호 겹침. set -C 는 현재 셸에서 켰다 되돌림(서브셸 0).
+  #   경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(러너 strace: mkdir=-1 EEXIST 인데 셸이 이 함수로 옴 · 러너 관측 = uutils coreutils 0.10.0
+  #   (/usr/bin/mkdir → cargo coreutils · 진단 런 47425818283) · 손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0) → 두 훅이 함께 「잡음」 = 신호 겹침.
   #   (r16 · codex r15 BLOCK 2·3·REVISE 1 → master#ba1ed3fd) ⓪ 열기 전: t 가 어떤 꼴로든 있으면(정규·FIFO·링크·끊긴 링크·장치) 열지 않고
   #   1 바쁨 — noclobber 는 정규 파일이 아닌 자리에서 배타가 아니다(FIFO 매달림 · 링크 따라감) · 검사↔열기 사이 동적 교체 = 위협 모형 밖.
   #   ① 배타 생성 = 서브셸 `( set -C; … )`(부른 셸의 옵션·trap 무접촉 · 표식 쪽과 같은 꼴 · 훅 실패 때만 타는 길이라 프로세스 1 비용 무시).

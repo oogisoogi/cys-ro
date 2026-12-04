@@ -362,7 +362,7 @@
 - 시험 = `test_signal_inherited_internal_names_are_cleared`(두 이름을 물린 채 적재 → 둘 다 unset · spawned · 신호 감 · 같은 셸에서 넣은 `_CYS_HF_NOSIG=1` 은 signal=none) · `test_lib_load_guard_ignores_inherited_marker`(표지 물림 → 함수 정의됨 · rc 0 · 기록 1줄 · 같은 셸 두 번 source = 두 번째 건너뜀) · 뮤턴트 = 작업자 폴더 integ5/r13/.
 
 **r15(integ-1202 · CI 우분투 barrier 붉음 가름 → master#4d7be80a 안 1)**
-- ★가정: **mkdir 종료 코드를 잠금 판정에 쓰지 않는다** — 경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(12-05 CI 러너 실측: strace 에서 진 쪽 mkdir=-1 EEXIST 인데 셸이 `if mkdir` 참 길로 감 · 러너 = x86_64 · dash 0.5.12-12ubuntu3 · Rust 판 coreutils(uutils) 추정 = 시스템 호출 꼴 statx→mkdir 일치 · 손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0 · GNU 9.4 0/300). 8b0878587 CI 의 barrier 5/12 도 같은 원인이었을 수 있음(추정).
+- ★가정: **mkdir 종료 코드를 잠금 판정에 쓰지 않는다** — 경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(12-05 CI 러너 실측: strace 에서 진 쪽 mkdir=-1 EEXIST 인데 셸이 `if mkdir` 참 길로 감 · 러너 = x86_64 · dash 0.5.12-12ubuntu3 · **러너 관측 = uutils coreutils 0.10.0**(`/usr/bin/mkdir → ../lib/cargo/bin/coreutils/mkdir` · 진단 런 47425818283 · 시스템 호출 꼴 statx→mkdir 도 일치) · 손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0 · GNU 9.4 0/300). 8b0878587 CI 의 barrier 5/12 도 같은 원인이었을 수 있음(추정).
 - 고침 = `_cys_hf_take`: t 를 noclobber(O_EXCL) 로 만든다(현재 셸에서 set -C 켰다 되돌림 · 서브셸 0). 실패: t 있음 → 1 · 폴더 없음 → 1(둘 다 남의 폴더·t 무접촉) · 그 밖 쓰기 오류 → r10 되돌림 2.
 - 소유권 입구(전부 `_cys_hf_take` 한 곳을 지남): 첫 mkdir(`_cys_hf_lock` 첫 줄) · r6 사라짐 재시도 mkdir · r8 폴더 아님→사라짐 재시도 mkdir · 죽은 잠금 회수 뒤 mkdir — 넷 다 `if mkdir …; then _cys_hf_take "$1"; return $?; fi`.
 - 시험 = barrier(그대로) · takeover_single_owner_when_mkdir_lies(가짜 mkdir = 진짜를 부른 뒤 늘 0 · PATH 앞) · take_exclusive_t(3갈래 rc · 남의 t 보존 · 부른 쪽 set -C 보존 · 쓰기 권한 없는 폴더 = 2 + 되돌림). 뮤턴트 3(set -C 뺌 · r14 take · t 있음 갈래 뺌) sh·dash 붉음.

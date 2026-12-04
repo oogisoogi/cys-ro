@@ -15,6 +15,15 @@ command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 [ -n "$CYS_PY" ] || exit 0
 
 INPUT=$(cat 2>/dev/null)
+# ★(1.1.22 · TICKET=cysr-1122-slowhooks F3) python 을 띄우기 **전** 조기 종료 — Bash 도구마다 도는 훅이라
+#   python 기동 1회가 곧 Bash 1번의 지연이다(윈 느린 기기 실측: 기동이 초~분 단위 · R1 대역 D=7s → 7.2s/회).
+#   같은 동작의 근거: 아래 python 경로가 무엇이든 출력하는 조건 = command 가 'git commit ' 을 품거나 'git commit'
+#   으로 끝남 — 그 글자들(영문·공백)은 JSON 에서 이스케이프되지 않으므로 원문에 'git commit' 이 없으면 python 경로도
+#   반드시 exit 0·출력 0 이다. 원문에 있으면(다른 칸이어도) 종전 경로를 그대로 탄다(대조 = test_commit_nudge_early_exit).
+case "$INPUT" in
+  *'git commit'*) ;;
+  *) exit 0 ;;
+esac
 CMD=$(printf '%s' "$INPUT" | "$CYS_PY" -c "import json,sys
 try: print(json.load(sys.stdin).get('tool_input',{}).get('command',''))
 except Exception: print('')" 2>/dev/null)

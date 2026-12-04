@@ -223,7 +223,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 | 신호 | 판정 | 네가 할 일 |
 |---|---|---|
 | 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있다 | 훅이 이미 집행 중 | **재실행 금지.** 잔여 의무만: ③복원 점검 · ⑤승인 채널 확보 · ⑥구동 보고+next-action(★임무 게이트 §0-C — exit 3이면 자율 착수 금지·보고 후 정지) |
-| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고 |
+| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고. ★**배경 실행**(1.1.22): 부트는 설계상 Bash 도구 상한(10분)을 넘을 수 있다 — 네 Bash 도구에 배경 실행 기능이 있으면 그것으로 돌린다(Claude Code = `run_in_background: true`). 끝 알림이 오면 그 최종 JSON만 인용한다 · **끝나기 전에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 않는다**(오너 질문에는 답한다) · 15분 넘게 끝 알림이 없으면 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py" status` 로 판독한다 · 배경 기능이 없는 에이전트는 종전대로 포그라운드 1회 |
 | 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `state:session_error`이고 `result.retry_eligible:true`다 | 세션 배선 오류 — 도구 파생 래치가 1회 재실행을 허가 | **훅 발화 블록이 있어도 이 행이 1행(재실행 금지)보다 우선한다.** pane 안 **포그라운드**로 run 서브커맨드를 **1회 그대로** 재실행하고(`python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` — 부분 단계 재현 금지) 재실행 출력은 **최종 JSON만** 인용. `retry_eligible:false`면 **재실행 금지** — 세션 배선 문제를 오너에 보고하고 정지 |
 | boot-last 판독이 **이번 런과 다른 `run_id`/`surface`** 를 가리키거나, 종료 출력에 `{"channel":"boot-last-mirror", …, "retry_eligible_unknown":true}`(또는 `log_write_failures`>0)가 있다 | **측정 불능** — 디스크 기록이 이 런의 사실이 아닐 수 있다(계측 쓰기 실패·남의 런) | **재실행 금지.** 측정 불능은 어떤 게이트에서도 통과가 아니다 — `retry_eligible`을 근거로 쓰지 말고, stdout 미러 1줄과 `boot_last` 경로를 그대로 인용해 오너에 보고하고 정지 |
 

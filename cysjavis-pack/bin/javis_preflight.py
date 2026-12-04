@@ -767,6 +767,12 @@ HOOK_TIMEOUT_S = {
     #   (초과 시 출력이 폐기되고 도구는 정상 권한 흐름으로 간다) 훅이 좌석을 붙잡지 않게 하는
     #   상한이다 — 그래서 넉넉하되 무한이 아니어야 한다.
     ("role-capability-gate.sh", "PreToolUse"): 15,
+    # ★1.1.22 TICKET=cysr-1122-slowhooks F3: 미선언 = 하네스 기본 600초 — 느린 기기(윈 python 기동 초~분)에서 Bash·편집
+    #   한 번이 그만큼 붙잡힌다. 둘 다 fail-open 넛지·경고라 잘려도 빠지는 것 = 문맥 1회. 키 부재 = 불충족이라 기존 설치도
+    #   다음 --fix 에서 들어간다(hook_timeout_satisfied). grill-* 는 등록 길(:6043~ _register_event_hook)이 timeout 을
+    #   넘기지 않아 이 표에 넣어도 무효 → 📌 다음(DESIGN-slowhooks.md §2).
+    ("commit-memory-nudge.sh", "PostToolUse"): 5,
+    ("pack-guard.sh", "PostToolUse"): 10,
 }
 
 # ★U-21 롤백 스위치(축 1지점) — Rust `pack::hook_timeout_axis_legacy_from` 의 파이썬 미러.

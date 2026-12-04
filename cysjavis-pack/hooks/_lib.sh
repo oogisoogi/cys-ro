@@ -562,22 +562,61 @@ cys_hook_fail() {
       *) _cys_hf_ds="-" ;;
     esac
   fi
-  {
-    [ -d "$(dirname "$_cys_hf_f" 2>/dev/null)" ] || mkdir -p "$(dirname "$_cys_hf_f")"
-    if [ -f "$_cys_hf_f" ] && [ "$(wc -c < "$_cys_hf_f")" -gt 262144 ]; then mv -f "$_cys_hf_f" "$_cys_hf_f.1"; fi
-    printf '%s %s role=%s surface=%s rc=%s took=%s dstart=%s why=%s py=%s cys=%s cat=%s path=%s\n' "$_cys_hf_ts" "${1:-?}" \
-      "${CYS_ROLE:-?}" "${CYS_SURFACE_ID:-?}" "${2:-?}" "$_cys_hf_took" "$_cys_hf_ds" "${3:--}" "${CYS_PY:-미해소}" \
-      "$_cys_hf_cys" "$_cys_hf_cat" "$_cys_hf_path" >> "$_cys_hf_f"
-  } >/dev/null 2>&1
-  # ★T3(agora-t3-pack-collector): 같은 실패를 상담소 신호 한 줄로도 남긴다(끔·형식 밖·잠금 2초 초과 = 그 도구가 버림).
+  # ★T3(agora-t3-pack-collector): 같은 실패를 상담소 신호 한 줄로도 남긴다(끔·형식 밖·잠금 5초 초과 = 그 도구가 버림).
   #   해석기는 서브셸에서 해소한다(호출 훅의 CYS_PY 불변 · CLT 스텁 실행 0) · 출력 전부 버림 · 결과와 무관하게 return 0.
+  # ★(1.1.22 · TICKET=cysr-1122-slowhooks · master#f5fe324b) 신호는 **배경**으로 보낸다. 종전 = 동기·상한 없음 → 느린 기기
+  #   (python 기동 초~분)에서 실패마다 python 1회가 훅을 더 붙잡았다(R1 D=30: role-bootstrap 38→46s · owner-desk 39s — 상한에
+  #   걸린 훅이 신호 때문에 다시 길어지는 고리). 세 겹:
+  #   ① 안쪽 상한 CYS_HOOK_SIGNAL_TIMEOUT_S(기본 30초) — 신호 도구 자체는 잠금 5초 상한이라 30초면 느린 기기의 기동(수십 초)
+  #      까지 담는다. 더 짧으면 바로 그 기기들의 신호가 다 버려진다(우리가 보고 싶은 기기).
+  #   ② 쌓임 막기 — 표식 파일(hook-signal.inflight · 내용 = 시작 epoch)이 있고 나이가 상한+5초 미만이면 **띄우지 않는다**
+  #      (잠금 대기 0 · 표식 생성 = noclobber 원자 생성 · 죽은 표식은 나이로 지운 뒤 1회 재시도). 그 사실은 아래 실패 줄의
+  #      `signal=` 칸(path= 바로 앞 · path 는 빈칸을 품을 수 있어 늘 마지막)에만 적는다 — 줄을 따로 더 쓰면 일일 보고의 hook_rc_nonzero(javis_counsel.probe_errors = 줄 수)가 부풀다.
+  #      ⚠빠진 신호는 다음 신호에 실을 칸이 없다(signal CLI 에 개수 인자 0) — 상담소 신호 수는 **모자랄 수 있다**.
+  #      실패 자체는 hook-errors.log 줄에 전부 남는다(일일 hook_rc_nonzero 는 그대로 정확).
+  #   ③ 자식은 진입 즉시 stdio 를 끊는다(exec >/dev/null 2>&1 </dev/null) — 자식이 훅 stdout/stderr 파이프를 물면 하네스가 훅
+  #      끝을 못 본다(role-bootstrap ⑥ 위임 자식과 같은 규율). 윈 Git Bash 손잡이 = PLAN-1122 W1 확인 항목.
+  _cys_hf_sig="none"; _cys_hf_py=""
   _cys_hf_cc="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_counsel.py"
+  _cys_hf_to="${CYS_HOOK_SIGNAL_TIMEOUT_S:-30}"
+  case "$_cys_hf_to" in ''|*[!0-9]*) _cys_hf_to=30 ;; esac
+  _cys_hf_mk="${_cys_hf_f%/*}/hook-signal.inflight"   # 셸 내장만(PATH 가 깨진 순간 dirname 부재 → 뿌리 「/」 에 표식이 생기는 것 차단)
   if [ -f "$_cys_hf_cc" ]; then
     _cys_hf_py="$(cys_resolve_py >/dev/null 2>&1 && printf '%s' "${CYS_PY:-}")" || _cys_hf_py=""
     if [ -n "$_cys_hf_py" ]; then
-      "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" \
-        --error-code "hook.rc${2:-}" </dev/null >/dev/null 2>&1 || :
+      [ -d "$(dirname "$_cys_hf_f" 2>/dev/null)" ] || mkdir -p "$(dirname "$_cys_hf_f")" 2>/dev/null
+      _cys_hf_now="$(date +%s 2>/dev/null)" || _cys_hf_now=0
+      if ( set -C; printf '%s\n' "$_cys_hf_now" > "$_cys_hf_mk" ) 2>/dev/null; then
+        _cys_hf_sig="sent"
+      elif [ ! -e "$_cys_hf_mk" ]; then
+        _cys_hf_sig="sent(nomark)"   # 표식을 만들 수 없는 상태 폴더(쓰기 불가 등) = 쌓임 막기 없이 종전처럼 보낸다(신호 손실 방지)
+      else
+        _cys_hf_t0=""; { IFS= read -r _cys_hf_t0 < "$_cys_hf_mk"; } 2>/dev/null || :
+        case "$_cys_hf_t0" in ''|*[!0-9]*) _cys_hf_t0=0 ;; esac
+        if [ "$_cys_hf_now" -gt 0 ] && [ $(( _cys_hf_now - _cys_hf_t0 )) -ge $(( _cys_hf_to + 5 )) ]; then
+          rm -f "$_cys_hf_mk" 2>/dev/null
+          ( set -C; printf '%s\n' "$_cys_hf_now" > "$_cys_hf_mk" ) 2>/dev/null && _cys_hf_sig="sent"
+        fi
+        [ "$_cys_hf_sig" = "sent" ] || _cys_hf_sig="skipped(inflight)"
+      fi
     fi
+  fi
+  {
+    [ -d "$(dirname "$_cys_hf_f" 2>/dev/null)" ] || mkdir -p "$(dirname "$_cys_hf_f")"
+    if [ -f "$_cys_hf_f" ] && [ "$(wc -c < "$_cys_hf_f")" -gt 262144 ]; then mv -f "$_cys_hf_f" "$_cys_hf_f.1"; fi
+    printf '%s %s role=%s surface=%s rc=%s took=%s dstart=%s why=%s py=%s cys=%s cat=%s signal=%s path=%s\n' "$_cys_hf_ts" "${1:-?}" \
+      "${CYS_ROLE:-?}" "${CYS_SURFACE_ID:-?}" "${2:-?}" "$_cys_hf_took" "$_cys_hf_ds" "${3:--}" "${CYS_PY:-미해소}" \
+      "$_cys_hf_cys" "$_cys_hf_cat" "$_cys_hf_sig" "$_cys_hf_path" >> "$_cys_hf_f"
+  } >/dev/null 2>&1
+  if [ "$_cys_hf_sig" = "sent" ] || [ "$_cys_hf_sig" = "sent(nomark)" ]; then
+    ( exec >/dev/null 2>&1 </dev/null
+      if command -v cys_timeout_run >/dev/null 2>&1; then
+        cys_timeout_run "$_cys_hf_to" "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" \
+          --error-code "hook.rc${2:-}"
+      else
+        "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" --error-code "hook.rc${2:-}"
+      fi
+      [ "$_cys_hf_sig" = "sent" ] && rm -f "$_cys_hf_mk" ) &
   fi
   return 0
 }

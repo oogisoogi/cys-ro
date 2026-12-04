@@ -632,7 +632,10 @@ fi
 # stdin(hook JSON)을 그대로 감지기에 넘긴다 — prompt 추출·200자 창(문자)·절 경계 억제·부정 억제가
 # 전부 그 안에 있다. exit: 0=발화 / 1=선언 없음(침묵) / 3=선언이지만 억제(감지기가 stderr 1줄) /
 # 그 외=판정 불가. ★Windows 네이티브 python 대비 경로 변환은 BOOT와 동일 규약(cys_native_path).
-DETECT_VERDICT="$(printf '%s' "$INPUT" | "$CYS_PY" "$(cys_native_path "$DETECT")" hook-gate)"
+# ★(1.1.22 · TICKET=cysr-1122-slowhooks F4#3) 입력마다 도는 감지기에 상한 8초 — 느린 기기에서 입력 전체를 붙잡았다(R1 D=30 → 38s).
+#   상한에 걸리면 rc 124 → 아래 `*)` 갈래 = 무발화 + cys_hook_fail 기록 + 선언처럼 보이면 「감지 실패 — 팀은 뜨지 않았다」 고지.
+#   거짓 「발화됨」 은 생기지 않고, 선언을 놓쳐도 그 사실이 master 문맥에 들어가 지침 폴백(스크립트 1회)이 남는다.
+DETECT_VERDICT="$(printf '%s' "$INPUT" | cys_timeout_run 8 "$CYS_PY" "$(cys_native_path "$DETECT")" hook-gate)"
 DETECT_RC=$?
 case "$DETECT_RC" in
   0) : ;;                                        # FIRE
@@ -923,7 +926,8 @@ BOOT_N="$(cys_native_path "$BOOT")"
 # ★G15(W3): boot-last 는 **레인별** 파일이다 — 안내 경로를 하드코딩하면 부서 레인에서 거짓 경로를
 #   가리킨다(그 레인의 진단은 boot-last-<lane>.json 에 있다). 경로 규약의 소유자는
 #   javis_bootstrap.lane_state_path 하나이고, 훅은 `lane-path` 로 물어본다(사본 0).
-LANE_BOOT_LAST="$("$CYS_PY" "$BOOT_N" lane-path boot_last 2>/dev/null | tail -1)"
+# ★(1.1.22 slowhooks F4#4·#5) 발화 통보문의 안내 칸 재료 — 상한 5초(걸리면 그 칸만 비고 발화·통보는 그대로).
+LANE_BOOT_LAST="$(cys_timeout_run 5 "$CYS_PY" "$BOOT_N" lane-path boot_last 2>/dev/null </dev/null | tail -1)"
 [ -n "$LANE_BOOT_LAST" ] || LANE_BOOT_LAST="$HOME/.cys/state/boot-last.json(레인 경로 판독 실패 — base 추정)"
 
 # ★B18/H-DOC-2(W4): 팀 구성·노드 수도 **하드코딩하지 않는다** — 종전 "(5노드)" 리터럴은
@@ -931,7 +935,7 @@ LANE_BOOT_LAST="$("$CYS_PY" "$BOOT_N" lane-path boot_last 2>/dev/null | tail -1)
 #   `javis_orchestra --note-team-roster`(=REQUIRED_ROLES+master 파생)를 인용한다. required 집합에
 #   master 를 추가해 숫자를 맞추는 것은 금지 방향 ②(레거시 master 부트 사망).
 #   ★P2 이후 산출 위치는 여기다 — frontdoor·폴백 두 note 가 공용한다(사본 금지).
-TEAM_ROSTER="$("$CYS_PY" "$PACK/bin/javis_orchestra.py" --note-team-roster 2>/dev/null)"
+TEAM_ROSTER="$(cys_timeout_run 5 "$CYS_PY" "$PACK/bin/javis_orchestra.py" --note-team-roster 2>/dev/null </dev/null)"
 [ -n "$TEAM_ROSTER" ] || TEAM_ROSTER="필수 역할 전원+master(로스터 모듈 미소비 — javis_orchestra 확인)"
 
 # ── ★P2 부트 인텐트 프런트도어(2026-08-26 · R3-P2-1 ⓑ′) — 직접 spawn 의 데몬 이관 ──────────
@@ -1153,7 +1157,8 @@ fi
 # ★H-TIME-2(W2): 안내 숫자(생존확인 창)는 **하드코딩하지 않는다** — javis_budget 파생값을 주입한다.
 #   종전 "최대 120s" 는 CHECK_RETRIES×CHECK_INTERVAL_S 를 손으로 곱한 사본이라, 예산이 바뀌면
 #   문서만 거짓이 됐다(P3-A-120S 의 문서면). 예산 모듈 소비 불가 시에만 파생 실패를 명시한다.
-CHECK_WINDOW_S="$("$CYS_PY" "$PACK/bin/javis_budget.py" --note-check-window 2>/dev/null)"
+# ★(1.1.22 slowhooks F4#6) 안내 칸 재료 — 상한 5초.
+CHECK_WINDOW_S="$(cys_timeout_run 5 "$CYS_PY" "$PACK/bin/javis_budget.py" --note-check-window 2>/dev/null </dev/null)"
 [ -n "$CHECK_WINDOW_S" ] || CHECK_WINDOW_S="예산 모듈 미소비(javis_budget 확인)"
 # ★B18/H-DOC-2(W4): TEAM_ROSTER 는 P2 frontdoor 앞(LANE_BOOT_LAST 아래)에서 산출됐다 —
 #   frontdoor·폴백 두 note 의 공용 파생값이다(사본 금지 · 하드코딩 금지 계약은 그 자리 주석).

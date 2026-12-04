@@ -21,7 +21,7 @@
   test_runner_cache                   — 판별 결과가 상태 파일(종류·PATH·셸)로 다음 프로세스에 물려진다
   test_runner_cache_hit_verifies_kind — (integ3 · 893 r2 P2) 적중이어도 종류·동작 확인 — 없는 파일·echo 꼴·모르는 종류 = 다시 판별
 ★integ3 r4(master#107917de · codex r2·r3):
-  test_r3_*·test_r4_*                 — 적중 = 외부 프로세스 0(호출 세는 대역) · 실행 파일이 새로우면 다시 판별 · 캐시 = PATH 의
+  test_r3_*·test_r4_*·test_r5_*       — 적중 = 검사용 timeout·sleep·ps 추가 호출 0(호출 세는 대역) · PATH 상대 항목 건너뜀 · 실행 파일이 새로우면 다시 판별 · 캐시 = PATH 의
                                         timeout 에 결박 · 판별의 뜻 검사(echo 꼴 탈락) · 사다리 k:→sh→none(plain timeout 안 씀) ·
                                         판별 자체 상한(bash 셸 감시 · dash pid 타이머) · TERM 무시 대상 상한(bash·sh 필수) ·
                                         PATH·셸 다르면 다시 판별 · 셸별 검체·셸 키(sh:other) · sh:other 적중 그룹 재검사 ·
@@ -240,20 +240,20 @@ def runner_checks():
 SHELLS = [x for x in ("/bin/bash", "/bin/sh", "/bin/dash", "/bin/zsh", "/bin/ksh") if os.path.exists(x)]
 
 
-def _shrun(shell, script, env, timeout=60):
+def _shrun(shell, script, env, timeout=60, cwd=None):
     """셸별 검체 — zsh 는 sh 흉내로 _lib.sh 를 읽는다. TimeoutExpired = (None, 상한)."""
     pre = "emulate sh 2>/dev/null; " if shell.endswith("zsh") else ""
     t0 = time.monotonic()
     try:
         r = subprocess.run([shell, "-c", '%s. "%s" 2>/dev/null\n%s' % (pre, LIB, script)], capture_output=True, text=True,
-                           env=env, timeout=timeout)
+                           env=env, timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return None, timeout
     return r, time.monotonic() - t0
 
 
 def runner_checks_r3():
-    """(integ3 r4 · master#107917de · codex r2·r3) 적중 = 외부 프로세스 0 · 사다리 k:→sh→none · 판별 상한 · 셸 키 · rc 137 · set -e."""
+    """(integ3 r4·r5 · master#107917de·#2c6bf2c2 · codex r2~r4) 적중 = 검사용 추가 호출 0 · 사다리 k:→sh→none · 판별 상한 · 셸 키 · rc 137 · set -e."""
     real = shutil.which("timeout") or shutil.which("gtimeout")
     tmp = tempfile.mkdtemp(prefix="slowhooks-r3-")
     try:
@@ -286,7 +286,7 @@ def runner_checks_r3():
         check("test_r4_probe_rejects_echo_on_path", r is not None and "RC=7 KIND=sh" in r.stdout, r and r.stdout.strip())
 
         if real:
-            # ① 적중 = 외부 프로세스 0: 호출을 세는 timeout·sleep·ps 대역 — 판별 뒤 다음 프로세스의 적중 때 timeout 은 대상 실행 1회뿐 ·
+            # ① 적중 = 적중 검사용 timeout·sleep·ps 추가 호출 0(재는 것 = 이 셋의 실행 수 · 프로세스 증분 전체는 trace 몫): 호출을 세는 대역 — 판별 뒤 다음 프로세스의 적중 때 timeout 은 대상 실행 1회뿐 ·
             #   sleep·ps 0회 · 그 실행 파일이 캐시보다 새로워지면 다시 판별(timeout 검사 호출이 다시 생김)
             cd = os.path.join(tmp, "cntdir")
             os.makedirs(cd)
@@ -300,7 +300,7 @@ def runner_checks_r3():
             open(clog, "w").close()
             r2, _ = _shrun("/bin/bash", run7, e)
             hit = open(clog).read().splitlines()
-            check("test_r4_cache_hit_spawns_no_checks", r2 is not None and "RC=7 KIND=k:" in r2.stdout
+            check("test_r4_cache_hit_no_extra_timeout_sleep_ps_calls", r2 is not None and "RC=7 KIND=k:" in r2.stdout
                   and [x.split()[0] for x in hit] == ["timeout"] and "exit 7" in hit[0], (r1 and r1.stdout.strip(), hit))
             st = os.stat(cf)
             os.utime(os.path.join(cd, "timeout"), (st.st_atime + 10, st.st_mtime + 10))
@@ -309,6 +309,24 @@ def runner_checks_r3():
             again = open(clog).read().splitlines()
             check("test_r4_newer_timeout_reprobes", r3 is not None and "RC=7 KIND=k:" in r3.stdout
                   and sum(x.startswith("timeout ") for x in again) >= 4, again)
+            # r5(codex r4 BLOCK) PATH 의 상대 항목(`.`·빈 항목·상대 폴더)은 후보에서 뺀다 — 현재 폴더의 GNU 꼴 ./timeout 이 있어도 절대
+            #   항목의 것을 고르고(그 대역은 안 불림) · 절대 항목에 쓸 timeout 이 없으면 sh(현재 폴더 것을 실행기로 쓰지 않음)
+            rd_ = os.path.join(tmp, "reldir")
+            os.makedirs(rd_)
+            rlog = os.path.join(tmp, "rel.log")
+            with open(os.path.join(rd_, "timeout"), "w") as f:
+                f.write('#!/bin/sh\necho "$*" >> "%s"\nexec "%s" "$@"\n' % (rlog, real))
+            os.chmod(os.path.join(rd_, "timeout"), 0o755)
+            for lab, path, want in (("dot-then-abs", "." + os.pathsep + os.path.dirname(real) + os.pathsep + farm, "KIND=k:" + real),
+                                    ("empty-then-abs", os.pathsep + os.path.dirname(real) + os.pathsep + farm, "KIND=k:" + real),
+                                    ("relative-dir", "reldir" + os.pathsep + farm, "KIND=sh"),
+                                    ("dot-only", "." + os.pathsep + farm, "KIND=sh")):
+                e, _cf = env_for("rel-" + lab, path)
+                open(rlog, "w").close()
+                r, _ = _shrun("/bin/bash", run7, e, cwd=(tmp if lab == "relative-dir" else rd_))
+                used = bool(open(rlog).read().strip())
+                check("test_r5_relative_path_entries_skipped[%s]" % lab,
+                      r is not None and ("RC=7 " + want) in r.stdout and not used, (r and r.stdout.strip(), used))
             # ① 동작하는 timeout 이라도 지금 PATH 의 timeout 이 아니면 쓰지 않는다(대조군 = PATH 의 것이면 씀 · 기록 대역으로 「썼는가」)
             tlog = os.path.join(tmp, "wrap.log")
             wd = os.path.join(tmp, "wrapdir")
@@ -353,7 +371,7 @@ def runner_checks_r3():
             check("test_r4_fractional_cap_never_folds_137", r is not None and "RC=137 KIND=k:" in r.stdout and el < 12,
                   "%s %.1fs" % (r and r.stdout.strip(), el))
         else:
-            print("SKIP test_r4_cache_hit_spawns_no_checks · newer_timeout_reprobes · bound_to_path · plain_timeout · 137 — timeout 실물 없음")
+            print("SKIP test_r4_cache_hit_no_extra_timeout_sleep_ps_calls · newer_timeout_reprobes · bound_to_path · plain_timeout · 137 — timeout 실물 없음")
 
         # ⓑ TERM 무시 대상 × 셸 감시 = 그룹 KILL 로 상한에 끝난다 — bash·/bin/sh 는 필수(없으면 실패) · dash·zsh·ksh 는 그 셸의 제품 길
         #   (그룹 되면 sh 감시 · 안 되면 실물 timeout 의 k:)로 · 없으면 사유 출력 뒤 건너뜀

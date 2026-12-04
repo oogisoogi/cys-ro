@@ -739,7 +739,8 @@ cys_hook_fail() {
 #   · 판별(캐시 없음·불일치 때만) = 후보마다 `5 true` 0 ∧ `5 false` 1 ∧ `-k 2 0.1 sleep 3` 124(echo 꼴·System32 꼴 탈락) ·
 #     판별 호출마다 10초 감시(그룹 되는 셸 = 셸 감시 · 안 되는 셸 = 배경 + sleep 타이머 + 그 pid 만 KILL — 대상이 true/false/sleep 뿐이라
 #     손자 잔류 무해).
-#   · ★캐시 적중 = 외부 프로세스 0 · 서브셸 0(느린 기기에서 훅마다 붙던 검사 비용 제거): 후보 경로는 PATH 를 셸 내장 루프로 찾고,
+#   · ★캐시 적중 = 적중 검사용 추가 호출 0(timeout·sleep·ps 실행 0 · `$(command -v)` 서브셸 0 · 느린 기기에서 훅마다 붙던 검사
+#     비용 제거 · 프로세스 증분 전체는 별도 trace 몫): 후보 경로는 PATH 의 절대 경로 항목을 셸 내장 루프로 찾고,
 #     종류·경로(= 지금 PATH 의 첫 timeout/gtimeout)·PATH·셸 키가 같고 그 실행 파일이 캐시 파일보다 새롭지 않으면 그대로 믿는다.
 #     예외 1 = 셸 키 `sh:other`(bash·zsh·ksh 가 아닌 셸)에서 종류 sh 가 적중하면 그때만 그룹 검사를 다시 한다.
 #   · 셸 키 = `bash:<$BASH>:<판>` · `zsh:<판>` · `ksh:<판>` · 그 밖 `sh:other`(외부 호출 0).
@@ -754,11 +755,13 @@ _cys_to_shkey() {
   else _cys_shk="sh:other"; fi
 }
 # PATH 의 첫 실행 파일 경로(셸 내장만 · 결과 = _cys_tf_r · 없으면 빈 값). `$(command -v …)` 서브셸을 쓰지 않는다.
+#   ★(r5 · codex r4 BLOCK) 절대 경로 항목(`/` 로 시작)만 본다 — `.`·빈 항목·상대 폴더는 건너뜀: 후보가 현재 폴더에 따라 달라지면
+#   폴더가 없는 캐시 키로 다른 폴더의 `./timeout` 을 믿게 된다(현재 폴더의 timeout 을 실행기로 쓰지 않는다 = 안전 쪽).
 _cys_to_findexe() {
   _cys_tf_r=""; _cys_tf_p="${PATH:-}:"
   while [ -n "$_cys_tf_p" ]; do
     _cys_tf_d="${_cys_tf_p%%:*}"; _cys_tf_p="${_cys_tf_p#*:}"
-    [ -n "$_cys_tf_d" ] || continue
+    case "$_cys_tf_d" in /*) ;; *) continue ;; esac
     if { [ -f "$_cys_tf_d/$1" ] && [ -x "$_cys_tf_d/$1" ]; } || { [ -f "$_cys_tf_d/$1.exe" ] && [ -x "$_cys_tf_d/$1.exe" ]; }; then
       _cys_tf_r="$_cys_tf_d/$1"; return 0
     fi
@@ -855,7 +858,9 @@ _cys_timeout_probe() {
   export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH
   # 「없음」 은 적지 않는다(깨진 PATH 의 순간값 — 다음 훅이 다시 잰다) · 상태 폴더가 없으면 만들지 않는다(외부 프로세스 0).
   if [ "$CYS_TIMEOUT_KIND" != "none" ] && [ -d "${_cys_tp_cf%/*}" ]; then
-    { printf '%s\n%s\n%s\n' "$CYS_TIMEOUT_KIND" "${PATH:-}" "$_cys_tp_sh" > "$_cys_tp_cf"; } 2>/dev/null || :
+    # r5: 같은 폴더 임시 파일에 다 쓴 뒤 mv -f(판별 때 1회 · 읽는 쪽이 반쯤 쓴 캐시를 보지 않게)
+    { printf '%s\n%s\n%s\n' "$CYS_TIMEOUT_KIND" "${PATH:-}" "$_cys_tp_sh" > "$_cys_tp_cf.$$" && mv -f "$_cys_tp_cf.$$" "$_cys_tp_cf"; } 2>/dev/null \
+      || rm -f "$_cys_tp_cf.$$" 2>/dev/null || :
   fi
 }
 cys_timeout_run() {

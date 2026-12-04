@@ -610,9 +610,18 @@ _cys_hf_unlock() {
   return 0
 }
 #   지금 epoch 초 → _cys_hf_now(셸 내장 우선 · 못 재면 빈 값).
+#   ★(r12 · codex r11 BLOCK) now 는 환경에서 물려받지 않는다: dash·bash 3.2 에서 EPOCHSECONDS 는 보통 환경변수라 물린 값이 그대로
+#   now 였다(1800000000 = 산 표식 영영 · 08 = now 빔). 차례 = ① printf %(%s)T 내장(bash 4.2+ · 프로세스 0) ② EPOCHSECONDS = 진짜
+#   bash 5+ 일 때만 — BASH_VERSION 만 보면 안 된다(dash·zsh 는 환경의 BASH_VERSION 도 그대로 물려받는다 · 실측) → printf -v 를 받고
+#   (dash·ksh 의 printf 엔 -v 없음) ZSH_VERSION 이 빈 셸(zsh 는 스스로 채움)일 때만 BASH_VERSION 을 믿는다 ③ date.
 _cys_hf_epoch() {
-  _cys_hf_now="${EPOCHSECONDS:-}"   # (r11 · codex r10 BLOCK) 시험 전용 고정 now 를 뺌 — 환경에 물리면 산 표식이 영영 「나이 0」 이었다
-  case "$_cys_hf_now" in ''|*[!0-9]*) { printf -v _cys_hf_now '%(%s)T' -1; } 2>/dev/null || _cys_hf_now="" ;; esac
+  _cys_hf_now=""
+  { printf -v _cys_hf_now '%(%s)T' -1; } 2>/dev/null || _cys_hf_now=""
+  case "$_cys_hf_now" in ''|*[!0-9]*)
+    _cys_hf_now=""; _cys_hf_bv=""
+    case "${ZSH_VERSION:-}/${BASH_VERSION:-}" in /[5-9].*|/[1-9][0-9].*) { printf -v _cys_hf_bv '%s' bash; } 2>/dev/null || _cys_hf_bv="" ;; esac
+    if [ "$_cys_hf_bv" = bash ]; then _cys_hf_now="${EPOCHSECONDS:-}"; fi ;;
+  esac
   case "$_cys_hf_now" in ''|*[!0-9]*) _cys_hf_now="$(date +%s 2>/dev/null)" || _cys_hf_now="" ;; esac
   case "$_cys_hf_now" in ''|0|''|*[!0-9]*|0?*|?????????????*) _cys_hf_now="" ;; esac
 }
@@ -692,16 +701,7 @@ cys_hook_fail() {
           # ④(integ3 · codex r2) 죽은 표식 인수는 mkdir 잠금 안에서만 — 잠금 안에서 다시 읽어 아직 죽었을 때만 덮어쓴다(인수자 단일화).
           #   잠금을 못 잡음 = 다른 인수자가 진행 중 → skipped(inflight). 교체 실패(읽기 전용 등 · 잠금 안이라 남의 쓰기 아님) = nomark.
           _cys_hf_lk="$_cys_hf_mk.lock"
-          # 시험 전용 정지점(인수자 경합 강제 · 값 없으면 비용 = 셸 비교 1회): 도착 표지를 남기고 정지 파일이 사라질 때까지 기다린다.
-          #   ★(r11 · codex r10) 환경값만으로는 안 켜짐: 정지 파일이 표식과 같은 상태 폴더 안일 때만 · 기다림 상한 = 벽시계 30초(date) 또는
-          #   600바퀴 중 먼저(바퀴만 세면 sleep 프로세스 비용으로 실측 110초였다) = 멈춤 0. 시험 길에서만 도는 줄이라 date 비용 무관.
-          if [ -n "${CYS_TEST_HF_HOLD:-}" ] && [ "${CYS_TEST_HF_HOLD%/*}" = "${_cys_hf_mk%/*}" ]; then
-            { : > "$CYS_TEST_HF_HOLD.$$"; _cys_hh=0; _cys_hh0=$(date +%s 2>/dev/null); case "$_cys_hh0" in ''|*[!0-9]*) _cys_hh0="" ;; esac
-              while [ -e "$CYS_TEST_HF_HOLD" ] && [ "$_cys_hh" -lt 600 ]; do
-                sleep 0.05; _cys_hh=$((_cys_hh + 1))
-                if [ -n "$_cys_hh0" ]; then _cys_hh1=$(date +%s 2>/dev/null); case "$_cys_hh1" in ''|*[!0-9]*) ;; *) [ $((_cys_hh1 - _cys_hh0)) -ge 30 ] && break ;; esac; fi
-              done; } 2>/dev/null
-          fi
+          # @hf-test-window (시험용 사본만 이 자리에 인수자 정지점을 끼운다 · 제품 길 = 주석 · r12 codex r11)
           _cys_hf_lock "$_cys_hf_lk"; _cys_hf_lr=$?
           if [ "$_cys_hf_lr" = 2 ]; then
             _cys_hf_sig="spawned(nomark)"   # 잠금을 만들 수 없음(읽기 전용·비디렉터리) = 영구 skipped 대신 표식 없이 보낸다

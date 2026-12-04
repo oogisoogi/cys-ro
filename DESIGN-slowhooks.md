@@ -317,7 +317,27 @@
 |---|---|---|---|
 | `CYS_TEST_HF_NOW` | (r10 `_cys_hf_epoch`) | now 고정 → 산 표식 영영 · 신호 영구 손실 | **뺌**(r11) |
 | `CYS_TEST_HF_HOLD` | `cys_hook_fail` 인수 잠금 직전 | 정지 파일이 있으면 전경 무기한 대기 = 훅 멈춤 | **막음**(r11): 정지 파일이 표식과 같은 상태 폴더 안일 때만 + 기다림 상한 = 벽시계 30초 또는 600바퀴 중 먼저(바퀴만 = 실측 110초) · 이유 = 시험(barrier·vanished)을 그대로 두는 가장 작은 꼴 · 상한이 멈춤 0 을 보장 |
-| `CYS_TEST_SYSROOT` | `cys_is_clt_stub` · `cys_resolve_py` 앱 후보 · `cys_resolve_pybin` 고정 후보(:154·:205·:341) | 고정 절대경로(/usr/bin·/Applications) 앞에 접두 → 파이썬·CLT 판별이 다른 트리를 봄 · 최악 = 파이썬 미해소(훅은 「해석기 미해소」 로 기록 · 멈춤·성공 위조 없음) | 표에만(2026-09 부터 있던 것 · 이 티켓 밖 · 📌) |
+| `CYS_TEST_SYSROOT` | `cys_is_clt_stub` · `cys_resolve_py` 앱 후보 · `cys_resolve_pybin` 고정 후보(:154·:205·:341) | 고정 절대경로(/usr/bin·/Applications) 앞에 접두 → 파이썬·CLT 판별이 다른 트리를 봄 · ~~최악 = 파이썬 미해소(멈춤·성공 위조 없음)~~ **(r12 정정 · codex r11 BLOCK ③) 최악 = CLT 없는 맥에서 진짜 `/usr/bin/python3`(CLT 스텁)가 접두 붙은 패턴에 안 맞아 「스텁 아님」 으로 골라짐 → ⑴ 상담소 신호 매번 실패(신호 손실 · 그 환경이 남아 있는 동안 계속) ⑵ `actprobe-kill-gate.sh` 가 파서 실행 실패를 PARSEERR → exit 0(fail-open)으로 접음 = 검사 대상 미실행 뒤 통과** | 표에만 → **1.1.22 별 가지 티켓(master TODO · r12)** — 이 잠금 묶음 밖(파이썬 해석 함수 3곳 + 시험 여러 파일) |
 
 - §11 ㉡ 창 표 보탬(codex r10 NOTE): r10 의 되돌림 rmdir ABA — t 쓰기가 30초+ 지연된 뒤 실패하는 동안 남이 그 잠금을 회수·재획득하면 되돌림이 남의 t·폴더를 지움 · 최악 = 소유자 둘(신호 겹침 · 멈춤·손실 아님).
 - 시험: slightly_future(넓은 여유 · 옛 코드 붉음 · r11 초록) · test_hold_env_alone_does_not_stall(상태 폴더 밖 정지 파일 + 환경값 = 10초 안 · spawned · 정지점 안 켜짐).
+
+**r12(integ5 · codex r11 BLOCK 3 → master 판정 ㉮㉯㉰ · 브리프 2026-12-05-cysr-1122-integ5)**
+- ㉮ now 는 환경에서 물려받지 않는다(`_lib.sh` `_cys_hf_epoch`): r11 은 `EPOCHSECONDS` 를 먼저 읽었는데 dash·bash 3.2(그리고 zsh)에서는 보통 환경변수라 물린 값이 그대로 now 였다(codex 프로브 · 이 맥 재현: `EPOCHSECONDS=1800000000` → now 고정 = 산 표식 영영 = 신호 영구 손실 · `08` → now 빔 = 매번 nomark). r11 이 전제한 「now 는 언제나 실제 시각」(r11 절 첫 줄의 고정 now 를 뺀 근거 · codex r11 A)은 **거짓이었다**. r12 뒤 사실대로 = **now 는 실제 시각이거나 빈 값(시각을 못 잼 → 표식 안 씀 · nomark)이다 · 환경값으로 정해지지 않는다** — 단 아래 위협 모형 「명령 자체를 바꾸는 환경」(PATH 의 가짜 date 등)은 밖. 고친 차례 = ① `printf -v … '%(%s)T' -1`(bash 4.2+ 내장 · 프로세스 0 · 환경값 무관) ② `EPOCHSECONDS` = **진짜 bash 5+ 일 때만** ③ `date +%s`.
+  - ② 의 「진짜 bash」 가름: master 판정 글자 꼴(`${BASH_VERSION%%.*}` ≥5)만으로는 모자랐다 — **dash·zsh 는 환경의 `BASH_VERSION` 도 그대로 물려받는다**(실측: `env BASH_VERSION=5.2.1 EPOCHSECONDS=1800000000 dash -c …` → `BASH_VERSION=5.2.1` · 그 꼴이면 dash 에서 1800000000 을 믿음 · zsh 도 같음). 그래서 BASH_VERSION 을 믿는 조건 = `printf -v` 를 받는 셸(dash·ksh 의 printf 엔 -v 없음) ∧ `ZSH_VERSION` 이 빔(zsh 는 스스로 채움 · bash 에 물린 ZSH_VERSION 은 date 길로 갈 뿐 = 안전 쪽). 진짜 bash 는 환경의 BASH_VERSION 을 스스로 덮는다(실측 bash 3.2: 물린 5.2.1 → 3.2.57).
+  - bash 5+ 에서 물려받은 `EPOCHSECONDS` 가 내장 시계를 덮는가 = **이 맥 미실측**(bash 3.2 뿐) · 시험이 bash 5+ 를 만나면 잰다(CI 우분투) · ② 는 ① 이 실패한 진짜 bash 5+(예: strftime 에 %s 가 없는 libc 가정)에서만 닿는 길이다.
+  - 결과(이 맥 · sh·dash·bash 3.2·zsh·ksh × `EPOCHSECONDS` 1800000000·08·1000 × BASH_VERSION 꾸밈 유무 · `set -eu`) = now = 실제 시각(±5초 · 표식 시각도 같음).
+- ㉯ 시험 스위치를 제품 길에서 뺌: r11 의 `CYS_TEST_HF_HOLD` 「같은 상태 폴더 안」 조건은 보호 경계가 아니었다(`CYS_STATE_DIR` 도 환경값 · 정지 파일 = 죽은 표식 자체로 주면 조건 통과 → 30초 대기 → 바깥 훅 상한 5·10초에 먼저 잘림 → 다음 실패도 같은 자리에서 잘림 = 그 상태 폴더 신호 영구 손실). → 원칙 = **시험을 위한 스위치를 제품 길에 두지 않는다.** 제품 `_lib.sh` 엔 주석 표지 1줄(`# @hf-test-window` · 인수 잠금 이름 줄 다음 · `_cys_hf_lock` 바로 앞)만 두고, 시험 도우미(`_hooks_with_window`)가 hooks 를 임시 폴더로 복사해 그 표지 바로 뒤에 정지 줄(경로 = 시험이 쓴 글자 · 환경값 아님)을 끼운 사본을 source 한다. 「함수가 정의돼 있으면 부름」 꼴은 쓰지 않음(bash 는 내보낸 함수 BASH_FUNC_… 도 환경에서 들여온다).
+  - 지킴 시험 = ⑴ `test_product_hooks_have_no_test_switch`(hooks/ 전 파일 `CYS_TEST_HF_` 0줄 · 표지 정확히 1줄) ⑵ `test_window_copy_differs_only_by_inserted_lines`(사본 ↔ 제품 diff = 끼운 줄뿐 · 다른 훅 파일 바이트 같음 · 표지 앞 줄 = `_cys_hf_lk=…` · 끼운 줄 뒤 = `_cys_hf_lock …` = 사본 시험이 제품의 그 줄에 그대로 닿음) ⑶ `test_signal_test_hold_env_has_no_effect`(codex 우회 꼴 = 정지 파일 = 상태 폴더 안 죽은 표식 자체 · 물려도 10초 안 · spawned · 도착 표지 0).
+  - 옮긴 시험 = barrier(`test_signal_stale_takeover_single_owner_under_barrier` · 유일한 HOLD 사용처) · vanished 는 처음부터 자기 사본 장벽만 썼다(주석만 정정).
+- ㉰ `CYS_TEST_SYSROOT` = 이 묶음에서 안 고침 · 위 r11 표의 그 행을 사실대로 고쳐 씀(최악 = 상담소 신호 실패 + kill gate fail-open) · 1.1.22 별 가지 티켓(master TODO) · 이유 = 다른 함수(파이썬 해석 3곳)·시험 여러 파일에 걸쳐 이 잠금 묶음의 push 를 늦춘다 · 켜지는 조건 = 환경에 그 이름이 있어야 함(우리 시험만 만든다).
+- 위협 모형(r12 확정):
+
+| 부류 | 판정 | 근거 |
+|---|---|---|
+| 같은 사용자가 상태 폴더 파일을 일부러 바꿔 끼움(FIFO 교체 등) | **밖** | 그 권한이면 훅 파일 자체를 바꿀 수 있음(r10 절) |
+| 시계가 되풀이해 거꾸로 감 | **밖** | 그동안 신호 skipped · 기록 줄은 남음(r10 절) |
+| 환경에 물려 들어온 값(`EPOCHSECONDS`·`BASH_VERSION`·`ZSH_VERSION`·`CYS_TEST_HF_*`·`CYS_STATE_DIR`) | **안** | ㉮㉯ 로 닫음 · `CYS_TEST_SYSROOT` = 티켓 |
+| 명령 자체를 바꾸는 환경(PATH 의 가짜 `date`·`mkdir` · 내보낸 함수 BASH_FUNC_printf 등) | **밖** | 훅 전체가 PATH·셸 함수로 명령을 부름 = 그 값이면 훅 본문 전부가 바뀜(이 잠금만의 문제 아님) |
+
+- 뮤턴트 = 작업자 폴더 integ5/r12/mut12.py · 결과 mut12.out·mut12b.out·mut12c.out(검증요청 r12 표).

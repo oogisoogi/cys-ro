@@ -28,7 +28,33 @@ STUB_CYSD = '#!/bin/sh\necho "cysd $*" >> "$(dirname "$0")/calls.log"\nexit 0\n'
 
 
 def _base_env():
-    return {k: v for k, v in os.environ.items() if not k.startswith("CYS_") or k in KEEP_CYS}
+    # (r12 · codex r11) EPOCHSECONDS 도 걷는다 — 물려받은 값이 시험을 비결정적으로 만들지 않게(제품은 r12 부터 그 값을 믿지 않음).
+    return {k: v for k, v in os.environ.items() if (not k.startswith("CYS_") or k in KEEP_CYS) and k != "EPOCHSECONDS"}
+
+
+# ★(r12 · codex r11 BLOCK) 시험을 위한 스위치를 제품 길에 두지 않는다 — 제품 _lib.sh 에는 주석 표지 1줄만 있고, 시험은 그 표지 바로
+#   뒤에 정지 줄을 끼운 hooks 사본을 만들어 source 한다(환경값·내보낸 함수(BASH_FUNC_…)로는 아무것도 켜지지 않음).
+HF_WINDOW = "# @hf-test-window"
+
+
+def _hooks_with_window(dst, inserted):
+    """HOOKS 를 dst 로 복사하고 _lib.sh 의 표지 줄 바로 뒤에 inserted(줄 목록 · 표지 줄 들여쓰기)를 끼운다 → dst."""
+    shutil.copytree(HOOKS, dst)
+    lib = os.path.join(dst, "_lib.sh")
+    lines = open(lib, encoding="utf-8").read().splitlines(keepends=True)
+    at = [i for i, x in enumerate(lines) if x.strip().startswith(HF_WINDOW)]
+    assert len(at) == 1, "표지 줄 %r 이 정확히 1줄이 아니다: %r" % (HF_WINDOW, at)
+    ind = lines[at[0]][:len(lines[at[0]]) - len(lines[at[0]].lstrip())]
+    out = lines[:at[0] + 1] + [ind + x + "\n" for x in inserted] + lines[at[0] + 1:]
+    with open(lib, "w", encoding="utf-8") as f:
+        f.write("".join(out))
+    return dst
+
+
+def _hold_lines(hold):
+    """인수자 정지점(시험 사본 전용): 도착 표지 <hold>.<pid> 를 남기고 hold 가 사라질 때까지(상한 1500바퀴) 선다."""
+    return [': > "%s.$$"; _cys_hh=0; while [ -e "%s" ] && [ "$_cys_hh" -lt 1500 ]; do sleep 0.02; _cys_hh=$((_cys_hh + 1)); done'
+            % (hold, hold)]
 
 
 def _procs_holding(path):
@@ -247,15 +273,16 @@ class T(unittest.TestCase):
 
     # ───────── ★integ3(codex slowhooks r2 판정 ④⑤): 죽은 표식 인수 단일화 · 비정규·교체 실패 표식 = nomark ─────────
     def test_signal_stale_takeover_single_owner_under_barrier(self):
-        # ④ 죽은 표식 위 실패 훅 2개를 **인수 잠금 직전**(시험 전용 정지점 CYS_TEST_HF_HOLD)에 함께 세운 뒤 동시에 푼다 — 둘 다 죽은
+        # ④ 죽은 표식 위 실패 훅 2개를 **인수 잠금 직전**(r12: 시험용 사본의 표지 자리 정지점)에 함께 세운 뒤 동시에 푼다 — 둘 다 죽은
         #   표식을 읽은 상태에서 경합 = 회마다 spawned 정확히 1 · 신호 python 최대 동시 1(12회).
         import time as _t
         env, sig = self._counsel_env()
         shim, log = self._slow_py(1)
         hold = os.path.join(self.st, "hold")
-        env = dict(env, CYS_PY=shim, CYS_TEST_HF_HOLD=hold)
+        env = dict(env, CYS_PY=shim)
+        hooks = _hooks_with_window(os.path.join(self.st, "hooks-win"), _hold_lines(hold))
         mk = os.path.join(self.st, "hook-signal.inflight")
-        script = '. "%s/_lib.sh"; cys_hook_fail h%%d 124 y; exit 0' % HOOKS
+        script = '. "%s/_lib.sh"; cys_hook_fail h%%d 124 y; exit 0' % hooks
         bad = []
         for rnd in range(12):
             open(log, "w").close()
@@ -372,7 +399,7 @@ class T(unittest.TestCase):
     def test_signal_lock_vanished_between_checks_retries(self):
         # r8(CI 우분투 dash · barrier 12회 중 5회 = spawned + spawned(nomark) 동시): B 의 mkdir 실패 → `[ ! -e ]` 있음 → 그 사이 주인이
         #   풀면 `[ -d ]` 가 「폴더 아님 = 생성 불능(2)」 으로 읽어 nomark 였다. 창을 넓힌 _lib.sh 사본(그 검사 바로 앞 sleep 0.6)으로
-        #   결정론 재현(정지점 CYS_TEST_HF_HOLD 로 B 를 잠금 직전에 세운 뒤 풀고 0.25초에 주인 동작):
+        #   결정론 재현(사본의 그 검사 앞 장벽에 B 를 세운 뒤 주인 동작을 끝내고 푼다 · r12 = 제품 정지점 없음):
         #   ⑴ 인수자 A 가 표식을 새로 쓰고 풂 = B 는 skipped(신호 2개 동시 아님) ⑵ 신호를 끝낸 정리 D 가 자기 표식을 지우고 풂 = B 가
         #   다시 잡아 새 표식으로 spawned(「바쁨」 으로만 돌렸으면 아무도 안 돌린 채 B 의 신호를 잃음). r7 = 둘 다 nomark.
         import time as _t
@@ -539,27 +566,103 @@ class T(unittest.TestCase):
         self.assertIn("rc=2", r.stdout, r.stderr)
         self.assertFalse(os.path.exists(L), "t 를 못 쓴 잠금 폴더가 남았다(잡았다고 하고 못 푸는 잠금)")
 
-    def test_signal_test_hold_env_alone_does_not_stall(self):
-        # r11(codex r10): 시험 전용 정지점 CYS_TEST_HF_HOLD 가 환경에 물려 들어와도(정지 파일이 상태 폴더 밖) 훅은 서지 않는다 —
-        #   켜지는 것은 정지 파일이 표식과 같은 상태 폴더 안일 때만(그때도 기다림 상한 30초).
+    def test_signal_test_hold_env_has_no_effect(self):
+        # r12(codex r11 BLOCK ②): 제품 _lib.sh 엔 시험 정지점이 없다 — codex 우회 꼴(정지 파일 = 상태 폴더 안 죽은 표식 자체)으로
+        #   CYS_TEST_HF_HOLD 를 물려도 서지 않고 인수(spawned) · 도착 표지(<정지 파일>.<pid>)도 생기지 않는다(r11 = 30초 정지).
+        import re
         import time as _t
         env, sig = self._counsel_env()
-        outside = tempfile.mkdtemp(prefix="hf-hold-")
-        try:
-            hold = os.path.join(outside, "hold")
-            open(hold, "w").close()
-            with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
-                f.write("1000 old.tok\n")
-            t0 = _t.monotonic()
-            r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, dict(env, CYS_TEST_HF_HOLD=hold))
-            took = _t.monotonic() - t0
-            self.assertEqual(r.returncode, 0)
-            self.assertLess(took, 10, "상태 폴더 밖 정지 파일로 훅이 섰다(%.1f초)" % took)
-            self.assertIn(" signal=spawned ", self.lines()[-1])
-            self.assertFalse(any(x.startswith("hold.") for x in os.listdir(outside)), "상태 폴더 밖 정지점이 켜졌다")
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        t0 = _t.monotonic()
+        r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, dict(env, CYS_TEST_HF_HOLD=mk))
+        took = _t.monotonic() - t0
+        self.assertEqual(r.returncode, 0)
+        self.assertLess(took, 10, "물려받은 CYS_TEST_HF_HOLD 로 훅이 섰다(%.1f초)" % took)
+        self.assertIn(" signal=spawned ", self.lines()[-1])
+        self.assertEqual([x for x in os.listdir(self.st) if re.fullmatch(r"hook-signal\.inflight\.\d+", x)], [],
+                         "물려받은 정지점이 켜졌다(도착 표지)")
+        _wait_bg(env)
+
+    def test_product_hooks_have_no_test_switch(self):
+        # r12: 제품 훅에 시험 전용 환경 스위치(CYS_TEST_HF_*) 0줄 · _lib.sh 의 표지 줄 = 정확히 1(사본 도우미가 끼울 자리).
+        bad = []
+        for n in sorted(os.listdir(HOOKS)):
+            fp = os.path.join(HOOKS, n)
+            if os.path.isfile(fp):
+                bad += ["%s:%d" % (n, k + 1) for k, x in enumerate(open(fp, encoding="utf-8", errors="replace").read().splitlines())
+                        if "CYS_TEST_HF_" in x]
+        self.assertEqual(bad, [], "제품 훅에 시험 전용 스위치가 남았다")
+        src = open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8").read().splitlines()
+        self.assertEqual(sum(x.strip().startswith(HF_WINDOW) for x in src), 1)
+
+    def test_window_copy_differs_only_by_inserted_lines(self):
+        # r12 지킴: 시험용 사본 = 제품 hooks 와 같고 _lib.sh 에 끼운 줄만 더해짐 · 끼운 자리 = 죽은 표식 인수 잠금(_cys_hf_lock) 바로 앞
+        #   (사본 시험이 제품의 그 줄에 그대로 닿는다는 증명 — 표지가 엉뚱한 데로 옮겨지면 여기서 붉다).
+        import difflib
+        import filecmp
+        ins = _hold_lines(os.path.join(self.st, "hold"))
+        dst = _hooks_with_window(os.path.join(self.st, "hooks-win"), ins)
+        prod = open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8").read().splitlines()
+        copy = open(os.path.join(dst, "_lib.sh"), encoding="utf-8").read().splitlines()
+        d = [x for x in difflib.ndiff(prod, copy) if x[:2] in ("- ", "+ ")]
+        self.assertEqual([x[2:].strip() for x in d], [y.strip() for y in ins], d)
+        self.assertTrue(all(x.startswith("+ ") for x in d), d)
+        k = [i for i, x in enumerate(copy) if x.strip().startswith(HF_WINDOW)][0]
+        self.assertEqual(copy[k - 1].strip(), '_cys_hf_lk="$_cys_hf_mk.lock"', "표지가 인수 잠금 이름 다음 줄이 아니다")
+        self.assertEqual(copy[k + 1 + len(ins)].strip(), '_cys_hf_lock "$_cys_hf_lk"; _cys_hf_lr=$?', "표지 뒤가 인수 잠금이 아니다")
+        others = sorted(n for n in os.listdir(HOOKS) if n != "_lib.sh" and os.path.isfile(os.path.join(HOOKS, n)))
+        m, mm, err = filecmp.cmpfiles(HOOKS, dst, others, shallow=False)
+        self.assertEqual((mm, err), ([], []), "사본의 다른 훅 파일이 제품과 다르다")
+
+    def test_signal_now_ignores_inherited_epochseconds(self):
+        # r12(codex r11 BLOCK ①): dash·bash 3.2 의 EPOCHSECONDS 는 보통 환경변수 — 물려받은 값이 now 가 되면 1800000000 = 산 표식 영영
+        #   (신호 영구 손실) · 08 = now 빔(매번 nomark). now 는 언제나 실제 시각(±5초)이어야 한다. BASH_VERSION 을 5 로 꾸며 물려도
+        #   (dash·zsh 는 그대로 물려받음) 마찬가지. 셸 = sh · dash · bash · zsh · ksh(있는 것 전부 · set -eu 로도).
+        import time as _t
+        shells = [("sh", SH)] + [(n, shutil.which(n)) for n in ("dash", "bash", "zsh", "ksh")]
+        shells = [(n, x) for n, x in shells if x]
+        got = {}
+        for name, shp in shells:
+            for v in ("1800000000", "08", "1000"):
+                for bv in (None, "5.2.1"):
+                    e = dict(_base_env(), EPOCHSECONDS=v)
+                    if bv:
+                        e["BASH_VERSION"] = bv
+                    t0 = int(_t.time())
+                    r = subprocess.run([shp, "-c", '. "%s/_lib.sh"; set -eu; _cys_hf_epoch; printf "%%s" "$_cys_hf_now"' % HOOKS],
+                                       capture_output=True, text=True, env=e, timeout=30)
+                    t1 = int(_t.time())
+                    ok = r.stdout.isdigit() and t0 - 5 <= int(r.stdout) <= t1 + 5
+                    if not ok:
+                        got["%s ES=%s BV=%s" % (name, v, bv)] = r.stdout or "(빈 값)"
+        self.assertEqual(got, {}, "물려받은 EPOCHSECONDS 가 now 가 됐다(셸 ES BV → now)")
+        # 전 경로(표식 시각): 느린 신호 대역으로 표식이 남은 동안 읽는다.
+        env, sig = self._counsel_env()
+        shim, _log = self._slow_py(2)
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        for name, shp in shells:
+            if os.path.exists(mk):
+                os.unlink(mk)
+            t0 = int(_t.time())
+            r = subprocess.run([shp, "-c", '. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS], capture_output=True, text=True,
+                               env=dict(env, CYS_PY=shim, EPOCHSECONDS="1800000000", BASH_VERSION="5.2.1"), timeout=30)
+            t1 = int(_t.time())
+            self.assertEqual(r.returncode, 0, (name, r.stderr))
+            self.assertIn(" signal=spawned ", self.lines()[-1], name)
+            mt = int(open(mk).read().split()[0])
+            self.assertTrue(t0 - 5 <= mt <= t1 + 5, "%s: 표식 시각 %d 가 호출 시각(%d~%d)이 아니다" % (name, mt, t0, t1))
             _wait_bg(env)
-        finally:
-            shutil.rmtree(outside, ignore_errors=True)
+        # 가정 실측(제품 ② 길 = 진짜 bash 5+ 의 EPOCHSECONDS): bash 5+ 가 있으면 물려받은 값이 그 변수를 덮지 못한다(이 맥 = bash 3.2 = 건너뜀 ·
+        #   CI 우분투 bash 5 가 잰다).
+        b = shutil.which("bash")
+        if b:
+            r = subprocess.run([b, "-c", 'printf "%s %s" "${BASH_VERSINFO[0]}" "$EPOCHSECONDS"'], capture_output=True, text=True,
+                               env=dict(_base_env(), EPOCHSECONDS="1800000000"), timeout=30)
+            major, _, es = r.stdout.partition(" ")
+            if major.isdigit() and int(major) >= 5:
+                self.assertNotEqual(es, "1800000000", "bash %s: 물려받은 EPOCHSECONDS 가 내장 시계를 덮었다" % major)
 
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구

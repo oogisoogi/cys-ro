@@ -2,17 +2,17 @@
  "_doc": "1.1.22 hookdedupe golden 표(r2 · codex r1 좁히기 반영) — Rust pack.rs(windows_hook_argv · windows_launcher_variants_in · dedupe_launcher_variants_in)와 파이썬 javis_preflight.py(_win_hook_argv · _win_launcher_variants_in · _win_dedupe_variants_in)가 이 한 파일을 함께 읽는다. 한쪽만 바꾸면 그쪽 시험이 붉어진다. argv: [명령, 기대 인자 목록 또는 null(판정 불가 = 인정 안 함)] · 따옴표 밖 구분자 = ASCII 공백·탭만. variants: existing = 실재하는 후보 원문(역슬래시) · 경로 비교 = 드라이브 글자·슬래시 방향만 같게. dedupe: 자격 = matcher 없음/문자열 · timeout 없음/0..u64 정수 · 서로 다른 런처 표기 2가지 이상 · 지움 = 남길 줄과 글자가 다른 줄.",
  "argv": [
   [
-   "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+   "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
    [
     "bash",
-    "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+    "C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
    ]
   ],
   [
-   "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
+   "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
    [
-    "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe",
-    "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+    "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe",
+    "C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
    ]
   ],
   [
@@ -23,14 +23,14 @@
    ]
   ],
   [
-   "bash \"C:\\Users\\user\\.cys\\pack\\hooks\\x.sh\"",
+   "bash \"C:\\Users\\x\\.cys\\pack\\hooks\\x.sh\"",
    [
     "bash",
-    "C:\\Users\\user\\.cys\\pack\\hooks\\x.sh"
+    "C:\\Users\\x\\.cys\\pack\\hooks\\x.sh"
    ]
   ],
   [
-   "bash C:\\Users\\user\\x.sh",
+   "bash C:\\Users\\x\\x.sh",
    null
   ],
   [
@@ -76,14 +76,14 @@
    ]
   ],
   [
-   "bash \"C:/Users/user/CYS~1/x.sh\"",
+   "bash \"C:/Users/x/CYS~1/x.sh\"",
    [
     "bash",
-    "C:/Users/user/CYS~1/x.sh"
+    "C:/Users/x/CYS~1/x.sh"
    ]
   ],
   [
-   "bash C:/Users/user/CYS~1/x.sh",
+   "bash C:/Users/x/CYS~1/x.sh",
    null
   ],
   [
@@ -160,11 +160,11 @@
  "variants": [
   {
    "name": "bundled-exists",
-   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
-   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "script": "C:/Users/x/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\x\\AppData\\Local",
    "program_files": "C:\\Program Files",
    "existing": [
-    "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
+    "C:\\Users\\x\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
    ],
    "event": "UserPromptSubmit",
    "settings": {
@@ -175,31 +175,31 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "c:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+         "command": "c:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\x\\.cys\\pack\\hooks\\role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "/c/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\" --x"
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
         }
        ]
       },
@@ -212,47 +212,47 @@
         5,
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/session-start.sh\""
         },
         {
          "type": "command",
-         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "sh \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "CYS_X=1 bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"//?/C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/CYS~1/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/CYS~1/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+         "command": "bash C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
         },
         {
          "type": "command",
-         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "c:/users/X/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.CYS/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.CYS/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "BASH \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "BASH \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash　\"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash　\"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }
@@ -262,7 +262,7 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }
@@ -270,18 +270,18 @@
     }
    },
    "expect": [
-    "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "c:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\"",
-    "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+    "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "c:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\x\\.cys\\pack\\hooks\\role-bootstrap.sh\"",
+    "/c/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash \"//?/C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
    ]
   },
   {
    "name": "no-candidate-exists",
-   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
-   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "script": "C:/Users/x/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\x\\AppData\\Local",
    "program_files": "C:\\Program Files",
    "existing": [],
    "event": "UserPromptSubmit",
@@ -293,31 +293,31 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "c:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+         "command": "c:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\x\\.cys\\pack\\hooks\\role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "/c/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\" --x"
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
         }
        ]
       },
@@ -330,47 +330,47 @@
         5,
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/session-start.sh\""
         },
         {
          "type": "command",
-         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "sh \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "CYS_X=1 bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"//?/C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/CYS~1/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/CYS~1/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+         "command": "bash C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
         },
         {
          "type": "command",
-         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "c:/users/X/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.CYS/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.CYS/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "BASH \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "BASH \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash　\"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash　\"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }
@@ -380,7 +380,7 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }
@@ -388,9 +388,9 @@
     }
    },
    "expect": [
-    "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\"",
-    "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+    "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash \"//?/C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\"",
+    "bash C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
    ]
   },
   {
@@ -439,11 +439,11 @@
   },
   {
    "name": "no-event",
-   "script": "C:/Users/user/.cys/pack/hooks/role-bootstrap.sh",
-   "localappdata": "C:\\Users\\user\\AppData\\Local",
+   "script": "C:/Users/x/.cys/pack/hooks/role-bootstrap.sh",
+   "localappdata": "C:\\Users\\x\\AppData\\Local",
    "program_files": null,
    "existing": [
-    "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
+    "C:\\Users\\x\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe"
    ],
    "event": "PreToolUse",
    "settings": {
@@ -454,31 +454,31 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "c:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\user\\.cys\\pack\\hooks\\role-bootstrap.sh\""
+         "command": "c:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"c:\\Users\\x\\.cys\\pack\\hooks\\role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "/c/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "/c/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe \"/c/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\" --x"
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\" --x"
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack-dept-a/hooks/role-bootstrap.sh\""
         }
        ]
       },
@@ -491,47 +491,47 @@
         5,
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/session-start.sh\""
         },
         {
          "type": "command",
-         "command": "sh \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "sh \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "CYS_X=1 bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "CYS_X=1 bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"//?/C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"//?/C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/CYS~1/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/CYS~1/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash C:/Users/user/.cys/pack/hooks/role-bootstrap.sh"
+         "command": "bash C:/Users/x/.cys/pack/hooks/role-bootstrap.sh"
         },
         {
          "type": "command",
-         "command": "c:/users/USER/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "c:/users/X/appdata/local/cys/runtime/git/bin/BASH.EXE \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.CYS/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.CYS/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "BASH \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "BASH \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash　\"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash　\"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         },
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }
@@ -541,7 +541,7 @@
        "hooks": [
         {
          "type": "command",
-         "command": "bash \"C:/Users/user/.cys/pack/hooks/role-bootstrap.sh\""
+         "command": "bash \"C:/Users/x/.cys/pack/hooks/role-bootstrap.sh\""
         }
        ]
       }

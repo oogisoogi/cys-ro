@@ -29,9 +29,9 @@ SELF = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.dirname(SELF)
 FIXTURE = os.path.join(SELF, "fixtures", "hook-win-variant-vectors.json")
 fails = []
-LA = "C:\\Users\\user\\AppData\\Local"
+LA = "C:\\Users\\x\\AppData\\Local"
 BUNDLED = LA + "\\cys\\runtime\\git\\bin\\bash.exe"
-L = "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe"
+L = "C:/Users/x/AppData/Local/cys/runtime/git/bin/bash.exe"
 
 
 def check(name, cond, detail="", sink=None):

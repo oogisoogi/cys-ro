@@ -240,3 +240,7 @@
 8. (r2 새) W1-h 셸 감시 갈래(`sh`)일 때 MSYS 그룹 KILL 이 네이티브(.exe) 손자까지 닿는지 — `cys_timeout_run 2 cmd //c "ping -n 20 127.0.0.1"` 가 2초 안팎에 rc 124 · 남은 ping 0.
 
 **고치지 않은 것**: 프렐루드 부재 시 role-bootstrap.sh 프로브 무상한(주석에 사실대로 · 팩 손상 상황) · dash 에서 `-k` 가 KILL 로 끝날 때 셸이 「Killed: 9」 를 stderr 에 1줄 찍음(bash 는 안 찍음 · TERM 무시 대상일 때만) · grill-* 상한·capgate(범위 밖 · 종전 📌).
+
+**r3 고침(integ3 · codex slowhooks r2 BLOCK 2 · REVISE 10 · NOTE 2 · master#ead32347 판정 ①~⑫)** — 상한 실행기 차례 = `k:`(-k 되는 timeout) → `sh`(셸 감시 · 그룹 KILL 되는 셸) → `p:`(-k 없는 timeout · 셸 감시 안 될 때만) → none · 판별 검사 = `5 true` 0 ∧ `5 false` 1 ∧ 0.1초 124(셸 감시 되면 판별 호출마다 10초 감시) · 캐시 적중 = PATH 의 timeout 과 같은 경로 ∧ 같은 뜻 검사 · `sh` 적중 = 그룹 재검사 · 캐시 셋째 줄(셸 키) = `bash:<$BASH>:<판>`·`zsh:<판>`·`ksh:<판>`·`sh:<ps 이름>` · `k:` rc 137 = 경과 ≥ 상한+1초일 때만 124 · 죽은 표식 인수 = mkdir 잠금(`hook-signal.inflight.lock` · 30초 넘은 잠금 회수) · 비정규 표식·교체 실패 = `spawned(nomark)` · 「상한 없음」 1회 기록 = 배경 신호 자식이 첫 호출이어도(신호 없는 기록 길) · F2 머리글 = 모든 유니코드 공백 → ASCII 공백 · 보이지 않는 서식 문자(bidi·폭 0·BOM 등) 뺌.
+- ★뜻 변화(판정 ① python 0회의 결과 · 그대로 둠): **timeout 도 job-control 도 없고 python 만 있는 환경 = 이제 상한 없음**(종전 = python 실행기가 그룹 KILL 상한) — hook-errors.log `timeout-runner:none` 1회로만 드러난다 · completion-guard.sh 고지 문구를 이 사실에 맞춤.
+- 고치지 않음(기록만): 결합 문자·ZWJ 이모지 한 덩어리 중간 절단(새 의존성 없이 못 함 · 전문 유출 0) · 캐시 **적중** 때의 뜻 검사는 감시로 감싸지 않음(판별을 통과한 같은 경로 · 매 적중 그룹 검사 비용을 피함) · 셸 감시가 안 되는 셸에서 판별 호출 자체의 상한 없음(감쌀 수단이 없음) · 인수 잠금 회수의 이론 창(잠금 생성과 시각 기록 사이 수 µs · 결과 = 신호 2개 동시뿐) · `cys_timeout_run` 을 `set -e` 아래에서 부르는 것(함수 머리 경고 + 팩 훅 set -e 0 시험 핀) · W1-h 그대로.

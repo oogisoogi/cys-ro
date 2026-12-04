@@ -1208,7 +1208,8 @@ fn migrate_seat_queue(
 ///
 /// 만기(TTL 초과)분은 **버리되 조용히 버리지 않는다** — `queue.dropped(parked_expired)` 로 낸다.
 /// ★(TICKET=cysr-1122-slowhooks F2) 그리고 후임 좌석 큐에 **알림 1줄**(묶음)을 함께 넣는다 — 이벤트·묘비만으로는
-///   아무도 몰랐다(경보 경로 0 · 실사고 = 일상 지시 8건이 54분 굶다 좌석 사망 → 후임은 빈손). 본문은 재배달하지 않는다.
+///   아무도 몰랐다(경보 경로 0 · 실사고 = 일상 지시 8건이 54분 굶다 좌석 사망 → 후임은 빈손). 전문은 재배달하지 않는다(머리글만 ·
+///   r2: 머리글 = 본문 글자 수 절반과 20자 중 작은 쪽 · 늘 「…」 — 짧은 지시도 전문이 실리지 않는다).
 /// 상속할 것이 없으면 이벤트 0(발행은 사실의 파생이다).
 fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, role: &str) {
     let now = crate::state::now_epoch();
@@ -1277,13 +1278,16 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
 ///   이 origin 의 항목이 다시 주차·만기되면 다음 알림 목록에서 빠진다(알림이 알림을 낳지 않는다).
 ///   `from` 은 비운다 — 활성 큐 TTL 만료 때 발신자 통지 대상에서도 빠진다(`QUEUE_NOTICE_ORIGIN` 과 같은 이유).
 pub(crate) const PARKED_EXPIRED_DIGEST_ORIGIN: &str = "parked-expired-digest";
-/// 알림 1줄에 싣는 항목 머리 길이(**문자** 수 · 바이트 아님). 본문 전체 재배달 금지 — 이 길이를 넘는 본문은 싣지 않는다.
-const PARKED_DIGEST_HEAD_CHARS: usize = 40;
+/// 알림 1줄에 싣는 항목 머리글 상한(**문자** 수 · 바이트 아님). ★(r2 · master 판정 2 · codex r1 BLOCK ②) 실제 머리글 길이 =
+/// `min(본문 글자 수 / 2, 이 값)` — 절반 규칙이라 **어떤 길이의 본문도 전문이 실리지 않는다**(r1 = 앞 40자 → 40자 이하 지시는
+/// 전문이 그대로 새 좌석 큐에 다시 들어갔다 = 실행 가능한 지시의 재배달). 머리글 뒤에는 **늘** 「…」.
+const PARKED_DIGEST_HEAD_CHARS: usize = 20;
 /// 알림 1줄에 나열하는 항목 상한 — 넘으면 「외 k건」.
 const PARKED_DIGEST_MAX_ITEMS: usize = 10;
 
 /// ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 알림 본문. 알림 항목(`PARKED_EXPIRED_DIGEST_ORIGIN`)은 세지도 나열하지도
-/// 않는다 — 남는 것이 없으면 `None`(알림 0). 머리는 앞 40자 · 제어문자(개행 포함)는 공백으로 · 잘렸으면 `…`.
+/// 않는다 — 남는 것이 없으면 `None`(알림 0). 머리글 = 앞 `min(글자 수/2, 20)`자 · 제어문자(개행 포함)는 공백으로 · 늘 `…`.
+/// 줄머리 틀 = 「만기로 버려진 지시의 머리글 — 실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청」(머리글을 지시로 읽지 않게).
 fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntry]) -> Option<String> {
     const MARKS: [char; PARKED_DIGEST_MAX_ITEMS] = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
     let items: Vec<&crate::state::QueueEntry> =
@@ -1293,25 +1297,20 @@ fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntr
     }
     let mut list = String::new();
     for (mark, e) in MARKS.iter().zip(items.iter()) {
-        let head: String = e
-            .text
-            .chars()
-            .take(PARKED_DIGEST_HEAD_CHARS)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let head = head.trim();
-        let cut = if e.text.chars().nth(PARKED_DIGEST_HEAD_CHARS).is_some() { "…" } else { "" };
-        if head.is_empty() {
+        if e.text.trim().is_empty() {
             list.push_str(&format!(" {mark} (본문 없음)"));
-        } else {
-            list.push_str(&format!(" {mark} {head}{cut}"));
+            continue;
         }
+        let n = (e.text.chars().count() / 2).min(PARKED_DIGEST_HEAD_CHARS);
+        let head: String = e.text.chars().take(n).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let head = head.trim();
+        list.push_str(&format!(" {mark} {head}…"));
     }
     if items.len() > PARKED_DIGEST_MAX_ITEMS {
         list.push_str(&format!(" 외 {}건", items.len() - PARKED_DIGEST_MAX_ITEMS));
     }
     Some(format!(
-        "[큐 만기 알림] 옛 좌석 {} 의 미배달 지시 {}건이 {}분을 넘겨 버려졌다(본문 재배달 아님 · 원장 묘비 있음) — 다시 할지 판단하라:{}",
+        "[큐 만기 알림 — 만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)] 옛 좌석 {} 의 미배달 지시 {}건이 {}분을 넘겨 버려졌다(전문 재배달 없음 · 머리글만 · 원장 묘비 있음):{}",
         cys::surface_ref(from_surface),
         items.len(),
         (crate::state::PARKED_QUEUE_TTL_SECS / 60.0) as u64,
@@ -30901,7 +30900,7 @@ mod tests {
         assert!(crate::delivery::tombstone_ids_for_test(&daemon, "parked_expired").contains(&eid), "상속 길의 만기가 원장 묘비 없이 사라졌다");
     }
 
-    // ───────── ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 → 후임 좌석에 알림 1줄(본문 재배달 아님) ─────────
+    // ───────── ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 → 후임 좌석에 알림 1줄(전문 재배달 없음 · 머리글만) ─────────
 
     /// F2 픽스처 — 주차 원장에 항목을 직접 심는다(벽시계 비의존 · 위 만기 검체들과 같은 방식).
     fn f2_park(daemon: &Arc<Daemon>, role: &str, from_surface: u64, entries: Vec<crate::state::QueueEntry>) {
@@ -30962,8 +30961,14 @@ mod tests {
         let d = &q[0];
         assert_eq!(d.origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "알림 표식(origin)이 없다");
         assert_eq!(d.from, None, "알림은 발신자가 없어야 한다(발신자 만료 통지 연쇄 차단)");
-        assert!(d.text.starts_with("[큐 만기 알림] 옛 좌석 surface:4242 의 미배달 지시 2건이 10분을 넘겨 버려졌다"), "{}", d.text);
-        assert!(d.text.contains("① 일상 지시 하나") && d.text.contains("② 일상 지시 둘"), "{}", d.text);
+        assert!(
+            d.text.starts_with("[큐 만기 알림 — 만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)] 옛 좌석 surface:4242 의 미배달 지시 2건이 10분을 넘겨 버려졌다(전문 재배달 없음 · 머리글만"),
+            "{}",
+            d.text
+        );
+        // 「일상 지시 하나」 8자 → 머리글 4자 · 「일상 지시 둘」 7자 → 3자(절반 내림 · 끝 공백 trim) · 늘 「…」.
+        assert!(d.text.contains("① 일상 지…") && d.text.contains("② 일상…"), "{}", d.text);
+        assert!(!d.text.contains("일상 지시 하나") && !d.text.contains("일상 지시 둘"), "짧은 지시 전문이 실렸다: {}", d.text);
         // 종전 처분은 그대로(이벤트 + 원장 묘비).
         let tail = daemon.bus.tail(200);
         let dropped = tail
@@ -30983,33 +30988,56 @@ mod tests {
         );
     }
 
-    /// F2 ② — 알림에는 본문 머리 40**자**만 싣는다(41자째부터는 절대 없음 · 개행은 공백).
+    /// F2 ② — 알림에는 머리글 `min(글자 수/2, 20)`**자**만 싣는다(그 뒤는 절대 없음 · 개행은 공백 · 늘 「…」).
+    ///   ★(r2 · codex r1 BLOCK ②) r1 시험은 「앞 40자 혼입」 을 합격시켰다 — 이제 40자 이하 지시(12자·40자)의 전문이
+    ///   알림에 **없음**을 단언한다(뒤집음).
     #[test]
     fn d7_parked_expired_digest_has_no_bodies() {
         let daemon = claim_daemon();
-        // 앞 40자 = 「머리」 · 41자째부터 = 꼬리(TAILSECRET). 한글 섞음 = 바이트가 아니라 문자로 자른다는 것을 잰다.
-        let head40: String = "가나다라\n마바사아자차카타파하".chars().chain("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars()).take(40).collect();
-        assert_eq!(head40.chars().count(), 40);
-        let body = format!("{head40}TAILSECRET 이 뒤는 절대 재배달되면 안 된다");
-        let e = f2_expired(&daemon, &body);
-        f2_park(&daemon, "worker-f2body", 7, vec![e]);
+        // 긴 본문: 앞 20자 = 「머리」 · 21자째부터 = 꼬리(TAILSECRET 포함). 한글 섞음 = 바이트가 아니라 문자로 자른다는 것을 잰다.
+        let head20: String = "가나다라\n마바사아자차카타파하".chars().chain("0123456789".chars()).take(20).collect();
+        assert_eq!(head20.chars().count(), 20);
+        let long = format!("{head20}TAILSECRET 이 뒤는 절대 재배달되면 안 된다 · 41자를 넘기는 꼬리");
+        // 짧은 본문 2개(12자 · 40자) — r1 에서는 전문이 그대로 실렸다.
+        let short12 = "rm -rf ~/옛좌석"; // 12자
+        assert_eq!(short12.chars().count(), 12);
+        let short40: String = "배포 실행하라 지금 바로 프로덕션에 올리고 스모크까지 끝내라 ABCDEFGHIJKLMN".chars().take(40).collect();
+        assert_eq!(short40.chars().count(), 40);
+        let es = vec![f2_expired(&daemon, &long), f2_expired(&daemon, short12), f2_expired(&daemon, &short40)];
+        f2_park(&daemon, "worker-f2body", 7, es);
         let next = f2_claim(&daemon, "worker-f2body", 995_962_u32);
 
         let q = f2_queue(&daemon, next);
         let ds = f2_digests(&q);
         assert_eq!(ds.len(), 1, "{q:?}");
         let t = &ds[0].text;
-        assert!(t.contains(&head40.replace('\n', " ")), "40자 머리가 없다: {t}");
-        assert!(!t.contains("TAILSECRET") && !t.contains("절대 재배달"), "41자째 이후 본문이 새어 들어갔다: {t}");
+        assert!(t.contains(&format!("① {}…", head20.replace('\n', " "))), "20자 머리글이 없다: {t}");
+        assert!(!t.contains("TAILSECRET") && !t.contains("절대 재배달"), "21자째 이후 본문이 새어 들어갔다: {t}");
         assert!(!t.contains('\n'), "알림 1줄에 개행이 있다: {t:?}");
-        assert!(t.contains("…"), "잘림 표시가 없다: {t}");
+        // 12자 → 6자 · 40자 → 20자(절반 = 상한) — 전문은 없다.
+        let h12: String = short12.chars().take(6).collect();
+        let h40: String = short40.chars().take(20).collect();
+        assert!(t.contains(&format!("② {}…", h12.trim())), "12자 지시 머리글(6자)이 없다: {t}");
+        assert!(t.contains(&format!("③ {}…", h40.trim())), "40자 지시 머리글(20자)이 없다: {t}");
+        assert!(!t.contains(short12), "12자 지시의 전문이 알림에 실렸다(재배달): {t}");
+        assert!(!t.contains(short40.as_str()), "40자 지시의 전문이 알림에 실렸다(재배달): {t}");
+        // 1자·공백 본문 끝점 — 1자는 머리글 0자 + 「…」(전문 아님) · 공백뿐 = 「(본문 없음)」.
+        let one = f2_expired(&daemon, "X");
+        let blank = f2_expired(&daemon, " \n ");
+        f2_park(&daemon, "worker-f2edge", 8, vec![one, blank]);
+        let n2 = f2_claim(&daemon, "worker-f2edge", 995_968_u32);
+        let t2 = f2_digests(&f2_queue(&daemon, n2))[0].text.clone();
+        assert!(t2.contains(" ① …") && !t2.contains('X'), "1자 지시가 실렸다: {t2}");
+        assert!(t2.contains(" ② (본문 없음)"), "{t2}");
     }
 
     /// F2 ③ — 상속 호출 1회 = 알림 최대 1건(만기 항목 수와 무관) · 10건 넘으면 「외 k건」 · 두 번째 상속(만기 0)은 알림 0.
     #[test]
     fn d7_parked_expired_digest_once_per_inheritance() {
         let daemon = claim_daemon();
-        let items: Vec<_> = (0..15).map(|i| f2_expired(&daemon, &format!("만기 지시 {i}"))).collect();
+        // 본문 33자 → 머리글 16자 「만기 지시 번호 09 의 본문」 — 번호가 머리글 안에 들어간다.
+        let items: Vec<_> =
+            (0..15).map(|i| f2_expired(&daemon, &format!("만기 지시 번호 {i:02} 의 본문 꼬리꼬리꼬리꼬리꼬리꼬리꼬리꼬리"))).collect();
         f2_park(&daemon, "worker-f2once", 9, items);
         let next = f2_claim(&daemon, "worker-f2once", 995_963_u32);
 
@@ -31019,7 +31047,7 @@ mod tests {
         assert_eq!(q.len(), 1, "알림 말고 다른 것이 들어갔다: {q:?}");
         let t = &ds[0].text;
         assert!(t.contains("미배달 지시 15건"), "{t}");
-        assert!(t.contains("⑩ 만기 지시 9") && !t.contains("만기 지시 10"), "나열 상한 10을 넘겼다: {t}");
+        assert!(t.contains("⑩ 만기 지시 번호 09") && !t.contains("번호 10"), "나열 상한 10을 넘겼다: {t}");
         assert!(t.ends_with(" 외 5건"), "「외 k건」 꼬리가 없다: {t}");
 
         // 같은 좌석이 다시 claim(주차분 없음) → 추가 알림 0.
@@ -31068,7 +31096,7 @@ mod tests {
         assert_eq!((q[1].id.as_str(), q[1].text.as_str()), (a1_id.as_str(), a1_text.as_str()), "상속분 1 순서·본문 변경");
         assert_eq!((q[2].id.as_str(), q[2].text.as_str()), (a2_id.as_str(), a2_text.as_str()), "상속분 2 순서·본문 변경");
         assert_eq!(q[3].origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "알림이 맨 뒤가 아니다");
-        assert!(q[3].text.contains("미배달 지시 1건") && q[3].text.contains("① 만기된 지시"), "{}", q[3].text);
+        assert!(q[3].text.contains("미배달 지시 1건") && q[3].text.contains("① 만기된…"), "{}", q[3].text);
         let inh = daemon
             .bus
             .tail(200)
@@ -31120,8 +31148,8 @@ mod tests {
         let s4 = f2_claim(&daemon, "worker-f2mix", 995_967_u32);
         let ds = f2_digests(&f2_queue(&daemon, s4));
         assert_eq!(ds.len(), 1);
-        assert!(ds[0].text.contains("미배달 지시 1건") && ds[0].text.contains("① 진짜 버려진 지시"), "{}", ds[0].text);
-        assert!(!ds[0].text.contains("[큐 만기 알림] 옛 좌석 surface:21"), "옛 알림을 감쌌다: {}", ds[0].text);
+        assert!(ds[0].text.contains("미배달 지시 1건") && ds[0].text.contains("① 진짜 버…"), "{}", ds[0].text);
+        assert!(!ds[0].text.contains("옛 좌석 surface:21"), "옛 알림을 감쌌다: {}", ds[0].text);
         assert!(!ds[0].text.contains("처음 버려진"), "옛 알림 본문이 새 알림에 들어갔다: {}", ds[0].text);
     }
 

@@ -426,6 +426,50 @@ class T(unittest.TestCase):
         self.assertEqual(got, {"takeover": "skipped(inflight)", "takeover-marker": "A.9", "cleanup": "spawned"},
                          "사라진 잠금 처리 — r7 꼴이면 T·C 가 spawned(nomark) · 원안 꼴이면 C 가 skipped(inflight)")
 
+    def test_signal_slightly_future_times_are_alive(self):
+        # r9(barrier dash 120회 중 1 = 소유자 둘 · 결정론 재현): 프로세스마다 now 를 시작 때 한 번 재므로 나중에 시작한 주인이 쓴 시각이
+        #   1~2초 앞설 수 있다 — 그것을 「미래 = 죽음」 으로 읽으면 산 표식·잠금을 빼앗아 신호 2개. 미래는 여유를 넘을 때만 죽음
+        #   (표식 = 상한+10초 · 잠금 t·.seen = 30초). 세 자리 각각: now+2 = 산 것(skipped · 손대지 않음) · 아주 먼 미래 = 죽음(인수·회수 → spawned).
+        import time as _t
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        far = 10 ** 10
+        got = {}
+        for case in ("marker", "lock-t", "seen"):
+            for ahead in (2, "far"):
+                shutil.rmtree(lk, ignore_errors=True)
+                for x in (mk, lk + ".seen"):
+                    if os.path.exists(x):
+                        os.unlink(x)
+                now = int(_t.time())
+                t = far if ahead == "far" else now + ahead
+                if case == "marker":
+                    with open(mk, "w") as f:
+                        f.write("%d A.9\n" % t)
+                else:
+                    with open(mk, "w") as f:
+                        f.write("1000 old.tok\n")
+                    os.mkdir(lk)
+                    if case == "lock-t":
+                        with open(os.path.join(lk, "t"), "w") as f:
+                            f.write("%d A.9\n" % t)
+                    else:
+                        with open(lk + ".seen", "w") as f:
+                            f.write("%d\n" % t)
+                _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+                got["%s+%s" % (case, ahead)] = self.lines()[-1].split(" signal=")[1].split(" ")[0]
+                if ahead == 2:
+                    if case == "marker":
+                        self.assertIn("A.9", open(mk).read(), "산 표식(2초 앞섬)을 덮어썼다")
+                    else:
+                        self.assertTrue(os.path.isdir(lk), "산 잠금(2초 앞섬)을 지웠다")
+                _wait_bg(env)
+        self.assertEqual(got, {"marker+2": "skipped(inflight)", "marker+far": "spawned",
+                               "lock-t+2": "skipped(inflight)", "lock-t+far": "spawned",
+                               "seen+2": "skipped(inflight)", "seen+far": "spawned"},
+                         "조금 앞선 시각을 죽음으로 읽음(신호 2개) 또는 아주 먼 미래를 산 것으로 읽음(영영 막힘)")
+
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구
         #   skipped(inflight) 대신 spawned(nomark).

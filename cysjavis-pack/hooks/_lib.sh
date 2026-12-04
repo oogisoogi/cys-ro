@@ -538,7 +538,9 @@ _cys_hook_timing_end() {
 _cys_hf_dead() {
   _cys_hd_t="${1:-}"
   case "$_cys_hd_t" in ''|*[!0-9]*) _cys_hd_t=0 ;; esac
-  [ "$_cys_hd_t" -gt "$_cys_hf_now" ] 2>/dev/null && return 0
+  # ★(r9 · barrier dash 120회 중 1 = 소유자 둘) 프로세스마다 now 를 시작 때 한 번 잰다 — 나중에 시작한 주인이 쓴 산 표식이 1초+ 앞설 수
+  #   있다. 「미래 = 죽음」 은 여유(상한+10초)를 넘을 때만(시계가 크게 되돌아간 경우) · 그 안의 미래 = 나이 음수 = 산 것.
+  [ "$_cys_hd_t" -gt $(( _cys_hf_now + _cys_hf_to + 10 )) ] 2>/dev/null && return 0
   [ $(( _cys_hf_now - _cys_hd_t )) -ge $(( _cys_hf_to + 10 )) ]
 }
 #   잠금 = mkdir 원자 생성 + 안에 파일 t(「시각 토큰」). 반환 0 = 잡음 · 1 = 바쁨(잠금 폴더가 있음 — t 가 아직 없어도) · 2 = 만들 수
@@ -579,11 +581,11 @@ _cys_hf_lock() {
       { [ -d "$1" ] && [ ! -f "$1/t" ]; } || rm -f "$1.seen" 2>/dev/null   # (r7 ㉠) 그 사이 풀렸거나 t 가 생김 = 주인 없는 .seen 을 남기지 않음
       return 1 ;;
     esac
-    [ "$_cys_hl_s" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1
+    [ "$_cys_hl_s" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1   # (r9) 미래 = 30초 넘게 앞설 때만
   fi
   _cys_hl_t="${_cys_hl_l%% *}"
   case "$_cys_hl_t" in ''|*[!0-9]*) _cys_hl_t=0 ;; esac
-  if [ "$_cys_hl_t" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then
+  if [ "$_cys_hl_t" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then   # (r9) 미래 = 30초 넘게 앞설 때만
     { rm -f "$1/t"; } 2>/dev/null
     if rmdir "$1" 2>/dev/null; then
       rm -f "$1.seen" 2>/dev/null

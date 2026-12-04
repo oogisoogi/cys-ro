@@ -290,3 +290,10 @@
 - 남은 「두 검사 사이 상태 바뀜」 자리(수용 · 결과 = 신호 1개가 앞 신호 끝 경계에서 합쳐짐 = 1ms 일찍 온 실패가 inflight 로 skipped 되는 것과 같음 · 또는 드문 겹침): ① mkdir 재시도 실패 → `[ -e ] || return 2` 사이에 남이 잡았다 풂(두 바퀴 µs) = 2 → nomark(겹침) ② `-d` 뒤 t 읽기 전 사라짐 = t 없음 길 → .seen 적고 ㉠ 재확인에서 지움 → 바쁨 ③ t 읽은 뒤(산 잠금) 정리가 풂 = 바쁨 ④ 회수 rmdir 성공 뒤 mkdir 실패 = 바쁨.
 - 시험 test_hook_fail_log `test_signal_lock_vanished_between_checks_retries` = _lib.sh 사본의 그 검사 앞에 sleep 0.6(창 넓힘) + 정지점 CYS_TEST_HF_HOLD → ⑴ 인수자가 풂 = skipped · 인수자 표식 그대로 ⑵ 정리가 풂 = spawned. 뮤턴트 3(원안 · r7 꼴 · 폴더 아닌 것 검사 제거) 전부 붉음(sh·dash).
 - 같은 묶음: test_settings_torn_write 「3 indent」 글자 대조를 접두로(hookdedupe 가 `_settings_rmw` 에 require_lock 인자를 더해 글자만 깨짐 · 뜻 불변).
+
+**r9(integ4 · barrier dash 120회 중 1 = 소유자 둘 → master#4239243b 「r8 과 같은 묶음」)** — 「미래 = 죽음」 3자리에 여유:
+- 붉음 = `(1, 2, 2, 2, 2, 2)`(spawned 2 · 둘 다 표식). 원인(결정론 재현 = 산 표식 「now+2」 → B 가 인수): `_cys_hf_now` 는 프로세스마다 한 번 잰다 → 늦게 잰 주인이 쓴 산 시각이 먼저 잰 다른 프로세스의 now 보다 1초+ 앞설 수 있고, 그것을 「미래 = 죽음」 으로 읽어 빼앗음.
+- 고침 = 미래가 죽음인 것은 여유를 넘을 때만(시계가 크게 되돌아간 경우): 표식 `_cys_hf_dead` = t > now + 상한 + 10 · 잠금 t · .seen = t > now + 30. 그 안의 미래 = 나이 음수 = 산 것.
+- 폭의 근거(now 가 낡은 정도 = 그 now 를 잰 뒤 판정까지): 인수 길 now = `_lib.sh` `_cys_hf_epoch`(실패를 기록할 때 · 훅 본문이 끝난 뒤 · 프로세스 시작 때 아님) → 판정 = 같은 함수 안의 표식 판정·`_cys_hf_lock`·잠금 안 재판정까지 셸 내장 + mkdir/rm/rmdir 몇 번뿐(시험 전용 정지점 CYS_TEST_HF_HOLD 제외) · 정리 길은 잠금 직전과 1초 대기마다 now 를 다시 잼 → 30초를 넘을 길 없음 → 잠금·.seen 폭 30 유지.
+- 유한 회수(「영영 바쁨」 없음): 폭 안의 미래 t 는 실제 시각이 t + 문턱에 닿으면 죽음 → 표식 ≤ 판정 시각 + 2×(상한+10)(기본 260초) · 잠금 t·.seen ≤ 판정 시각 + 60초 · 폭을 넘는 미래 = 곧바로 죽음(종전과 같음).
+- 시험 `test_signal_slightly_future_times_are_alive`: 세 자리 × {now+2 = skipped·손대지 않음 · 10^10 = 인수/회수 → spawned} 표 고정 · 고치기 전(ab11af92b) 붉음 · 뮤턴트 4(세 자리 각각 여유 제거 · 표식 미래 규칙 통째 제거 = 먼 미래 영영 막힘) 전부 붉음(sh·dash).

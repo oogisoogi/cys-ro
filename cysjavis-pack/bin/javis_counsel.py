@@ -436,6 +436,28 @@ def doctor_timeout_s():
     return DOCTOR_TIMEOUT_NT_S if os.name == "nt" else DOCTOR_TIMEOUT_S
 
 
+# ★(1.1.22 · TICKET=cysr-1122-integ3 3g · master#e416d93b · 분석 cysr-lowmem-regress-1204/REPORT.md A1-2) 윈은 데몬이 켜진 지
+#   DAILY_WARMUP_NT_S 가 안 됐으면 그 판의 일일 측정(doctor 포함)을 미룬다 — 다음 30분 판이 다시 보고 그날 한 번은 잰다.
+#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
+#   fail-open: 기동 시각을 못 읽음·미래 시각 = 종전대로 잰다 · 맥·리눅스 = 0(동작 무변).
+DAILY_WARMUP_NT_S = 600
+
+
+def daily_warmup_s():
+    return DAILY_WARMUP_NT_S if os.name == "nt" else 0
+
+
+def _daemon_warming_up():
+    w = daily_warmup_s()
+    if w <= 0:
+        return False
+    try:
+        up = probe_uptime(time.time())
+    except Exception:
+        return False
+    return up is not None and up.get("uptime_s", w) < w
+
+
 def probe_doctor():
     exe = cys_bin()
     if not exe:
@@ -622,7 +644,9 @@ def _daily_due(cfg, now=None):
     if read_install_id() is None:
         return False
     today = counsel_day(now)
-    return _read_help_state(cfg).get("daily_day") != today and _facts_of_day(cfg, today) is None
+    if _read_help_state(cfg).get("daily_day") == today or _facts_of_day(cfg, today) is not None:
+        return False
+    return not _daemon_warming_up()   # (3g) 윈 = 데몬 기동 10분 안이면 이 판은 미룸(fail-open)
 
 
 # ── help — 가입 없는 기기의 하루 1통(설치 도움 서버 `POST /api/report` · TICKET=help-report-pack) ─────────────────

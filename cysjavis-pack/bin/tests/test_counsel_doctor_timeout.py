@@ -11,6 +11,7 @@
   ③ 상한 안에 안 끝나면 None 이고, 가짜 cys 가 띄운 손자 프로세스까지 끝난다(옛 subprocess.run 이면 손자가 남는다)
 ★되돌리면 붉음(2026-11-27 실측 · 변이 4): 윈 상한 60 · probe_doctor 가 DOCTOR_TIMEOUT_S 직접 사용 · probe_doctor 가 옛 _run 사용 ·
   _run_tree 에서 _kill_group 빼고 proc.kill() 만.
+  ④(1.1.22 integ3 3g) 윈 꼴에서 데몬 기동 30초 = 그 판 일일 측정 미룸 · 700초·기동 파일 없음/깨짐/미래 = 잰다(fail-open) · 맥·리눅스 무변.
 ★소요 ≈75초(② 가 실제로 70초 기다린다 — 60초 경계를 넘는 것이 재는 대상이라 줄일 수 없다).
 """
 import json
@@ -167,11 +168,51 @@ def main():
     finally:
         _cleanup(gpid)
 
+    # ④(1.1.22 integ3 3g) 윈 = 데몬 기동 10분 안이면 그 판의 일일 측정을 미룸 · 읽기 실패·미래 시각 = 종전대로(fail-open) · 맥·리눅스 무변.
+    #   _daily_due 의 앞 조건(켬·갱신기 id·그날 미완)은 참으로 고정하고 기동 시각(delivery-base.epoch.json started)만 바꾼다.
+    sd = os.path.join(tmp, "state4")
+    os.makedirs(sd)
+    ef = os.path.join(sd, "delivery-base.epoch.json")
+    import datetime as _dt
+
+    def put_started(age_s):
+        if age_s is None:
+            if os.path.exists(ef):
+                os.remove(ef)
+            return
+        with open(ef, "w", encoding="utf-8") as f:
+            if age_s == "garbage":
+                f.write("{not json")
+            else:
+                t = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=age_s)
+                f.write(json.dumps({"started": t.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    cases = (("윈 · 기동 30초", True, 30, False), ("윈 · 기동 700초", True, 700, True), ("윈 · 기동 파일 없음", True, None, True),
+             ("윈 · 기동 파일 깨짐", True, "garbage", True), ("윈 · 기동 시각 미래(시계)", True, -3600, True),
+             ("맥·리눅스 · 기동 30초", False, 30, True))
+    got4 = []
+    with mock.patch.dict(os.environ, {"CYS_STATE_DIR": sd}), \
+            mock.patch.object(jc, "auto_enabled", lambda cfg: True), \
+            mock.patch.object(jc, "read_install_id", lambda: "iid-test"), \
+            mock.patch.object(jc, "_read_help_state", lambda cfg: {}), \
+            mock.patch.object(jc, "_facts_of_day", lambda cfg, day: None):
+        for lab, nt, age, want in cases:
+            put_started(age)
+            if nt:
+                with mock.patch.object(jc, "os", _OsNtShape()):
+                    due = jc._daily_due(os.path.join(tmp, "cfg4"))
+            else:
+                due = jc._daily_due(os.path.join(tmp, "cfg4"))
+            got4.append((lab, due))
+            if due is not want:
+                fails.append("3g %s: _daily_due=%r (기대 %r)" % (lab, due, want))
+    if jc.DAILY_WARMUP_NT_S < 300:
+        fails.append("3g 윈 미룸 %r초 — 기동 부하(30~40초 뒤 daily)를 피하기에 짧음" % jc.DAILY_WARMUP_NT_S)
+
     if fails:
         print("FAIL: " + " | ".join(fails))
         return 1
     print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f ≤ %d"
-          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room))
+          " · 3g 기동 직후 미룸 %s" % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room, got4))
     return 0
 
 

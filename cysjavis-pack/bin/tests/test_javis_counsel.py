@@ -76,8 +76,11 @@ class Base(unittest.TestCase):
             f.write("1.1.8\n")
         shutil.copy(SCRIPT, os.path.join(self.pack, "bin", "javis_counsel.py"))
         # ★help(1.1.10): 실 갱신기 id(~/.cys/update/install_id)를 읽지 않게 · 혹시 보내도 버리는 주소(discard 9번 포트)로
+        # ★(1.1.22 integ3 3g) 상태 폴더도 격리 — 윈은 데몬 기동 시각(delivery-base.epoch.json)으로 일일 측정을 미루므로 실 기기·같은
+        #   CI 잡의 데몬이 남긴 파일을 읽으면 _daily_due 단언이 흔들린다(시험마다 CYS_STATE_DIR 를 따로 주는 곳은 그 값이 이긴다).
         self._env = envset(AGORA_CONFIG_DIR=self.cfg, CYS_PACK_DIR=self.pack,
-                           CYS_UPDATE_STATE_DIR=os.path.join(self.tmp, "update"), CYS_FEEDBACK_BASE="http://127.0.0.1:9")
+                           CYS_UPDATE_STATE_DIR=os.path.join(self.tmp, "update"), CYS_FEEDBACK_BASE="http://127.0.0.1:9",
+                           CYS_STATE_DIR=os.path.join(self.tmp, "state0"))
         self._env.__enter__()
 
     def tearDown(self):

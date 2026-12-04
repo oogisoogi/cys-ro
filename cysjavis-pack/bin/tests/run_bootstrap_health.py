@@ -3137,9 +3137,11 @@ def _rust_strip_comments_strings(src):
 # ★r5(TICKET=cysr-1122-v0152-gate-1203 · G·H): 카드 4 뒤 실물로 갱신 — hook_command_for 가 Result 가 되어 ⊇ 게이트는
 #   `.unwrap_or_default()`(빈 글자 = 결손 · core 가 빈 글자를 「등록됨」 으로 치지 않는다 = 시험 verify_refused_pack_path_is_missing_not_registered) ·
 #   병합기는 소망 글자를 먼저 확정한 뒤 정리 목록과 함께 `merge_desired_hooks_core_with` 로 위임(codex 코드 1R 7 · 한 락·한 원자 쓰기).
+# ★1.1.22 hookdedupe r3(master#dd391bb3 ③): 병합기 위임에 **정리 전용 엄격 목록** 인자 1개 추가(인정 = 완화 · 지움 = 엄격 분리) — 같은 커밋에서 갱신.
 _RUST_WRAPPER_ARGS_EXACT = frozenset({
     "settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
-    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),&stale",
+    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+    "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script),&stale",
     "settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
     "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
 })

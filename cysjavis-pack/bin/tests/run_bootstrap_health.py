@@ -3144,6 +3144,9 @@ _RUST_WRAPPER_ARGS_EXACT = frozenset({
     "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script),&stale",
     "settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
     "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
+    # r5(907 · master#670d011c): 재조정 감싸개 — 인정 = 완화 목록 · 정리 = 엄격 목록(자리를 바꾸면 적색)
+    "settings_path,pack_dir,hooks,&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+    "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script)",
 })
 # ★r5 · G: 가드와 꼬리 호출 사이 머리 문장 = **원문 정확 일치**(공백 지운 꼴)만 — 빈 머리(종전 꼴) 또는 병합기의 소망 글자 확정 ·
 #   정리 목록 계산(읽기만 · 쓰기 없음)뿐. 한 글자라도 바뀌면 적색(쓰기를 끼워 넣는 꼴 = 대조 「머리 문장에 쓰기 끼움」).
@@ -3466,13 +3469,11 @@ def h_conc_3():
     #   **함수 본문마다** 핀한다 — 목록은 새 writer 가 생기면 조용히 낡는다.
     #   ★1.1.22 hookdedupe: 본문이 주입형 `retune_registered_hook_timeouts_core` 로 옮겨졌다(맥에서 윈 꼴 재현 시험용) —
     #   핀은 **RMW 가 실제로 있는 본문**을 보고, 공개 입구가 그 본문으로만 가는지도 함께 핀한다.
+    #   r5(907 권고 · master#670d011c): 공개 입구 → _core 위임을 병합기와 같은 도우미로 따라간다 = 감싸개 위임 인자도 허용 원문 정확 일치
+    #   (정리 전용 엄격 목록 자리에 완화 목록을 넘기면 적색).
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
     need(ri > 0, "Rust timeout 재조정기를 못 찾았다")
-    need("retune_registered_hook_timeouts_core(" in pk[ri:pk.find("\n}\n", ri)],
-         "retune_registered_hook_timeouts 공개 입구가 본문(_core)을 거치지 않는다")
-    ri = pk.find("fn retune_registered_hook_timeouts_core(")
-    need(ri > 0, "Rust timeout 재조정기 본문(_core)을 못 찾았다")
-    rbody = pk[ri:pk.find("\n}\n", ri)]
+    rbody = _rust_fn_body_following_core(pk, ri, "retune_registered_hook_timeouts_core", need)
     need("acquire_settings_lock(settings_path)" in rbody,
          "retune_registered_hook_timeouts 가 공용 락을 잡지 않는다(세 번째 RMW writer)")
     fr = _repo_file(os.path.join("src", "factory_reset.rs"))
@@ -14292,10 +14293,7 @@ def h_timeout_u29():
     # ⓐ 얇은 집행기가 실재하고, 값을 올리는 **집행은 U-21 이 만든 교체 경로를 재사용**한다.
     need("pub fn retune_registered_hook_timeouts(" in pk, "timeout 재조정 집행기가 없다")
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
-    need("retune_registered_hook_timeouts_core(" in pk[ri:pk.find("\n}\n", ri)],
-         "재조정 공개 입구가 본문(_core)을 거치지 않는다")
-    ri = pk.find("fn retune_registered_hook_timeouts_core(")   # 1.1.22 hookdedupe: 본문 = 주입형 _core
-    rbody = pk[ri:pk.find("\n}\n", ri)]
+    rbody = _rust_fn_body_following_core(pk, ri, "retune_registered_hook_timeouts_core", need)   # r5: 위임 인자 허용 원문 포함
     need("raise_hook_timeout_in(" in rbody,
          "재조정이 U-21 교체 경로를 쓰지 않는다 — 같은 일을 하는 기구가 둘이 되면 계약이 갈린다")
     need("declared_timeout_for(h)" in rbody,

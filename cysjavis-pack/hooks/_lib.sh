@@ -541,27 +541,42 @@ _cys_hf_dead() {
   [ "$_cys_hd_t" -gt "$_cys_hf_now" ] 2>/dev/null && return 0
   [ $(( _cys_hf_now - _cys_hd_t )) -ge $(( _cys_hf_to + 10 )) ]
 }
-#   잠금 = mkdir 원자 생성 + 안에 파일 t(「시각 토큰」). 반환 0 = 잡음 · 1 = 바쁨(남이 잡음) · 2 = 만들 수 없음(읽기 전용 폴더 ·
-#   비디렉터리 .lock · 회수 불가 잔존) → 호출자는 2 를 spawned(nomark) 로 강등한다(r4 · 영구 skipped 차단).
+#   잠금 = mkdir 원자 생성 + 안에 파일 t(「시각 토큰」). 반환 0 = 잡음 · 1 = 바쁨(잠금 폴더가 있음 — t 가 아직 없어도) · 2 = 만들 수
+#   없음(폴더가 없는데 못 만듦 · 비디렉터리 .lock · 회수 불가 잔존) → 호출자는 2 를 spawned(nomark) 로 강등한다(r4·r6).
 #   죽은 잠금(t 의 시각이 30초 이상 · 미래 · 없음/쓰레기)은 지우고 한 번만 다시 잡는다. 풀기는 t 의 토큰이 내 것일 때만.
 #   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
 _cys_hf_lock() {
-  if mkdir "$1" 2>/dev/null; then { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; return 0; fi
-  [ -d "$1" ] || return 2
+  if mkdir "$1" 2>/dev/null; then
+    { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
+  fi
+  if [ ! -e "$1" ]; then   # 그 사이 주인이 풀어 사라짐 = 한 번 더 잡아 본다(r6 · 부하 barrier 실측 1/10 = 이 순간을 생성 불능으로 읽었다)
+    if mkdir "$1" 2>/dev/null; then
+      { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
+    fi
+    [ -e "$1" ] || return 2   # 폴더가 없는데 못 만듦(읽기 전용 폴더) = 생성 불능
+  fi
+  [ -d "$1" ] || return 2   # .lock 자리가 폴더 아님 = 생성 불능
   _cys_hl_l=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l < "$1/t"; } 2>/dev/null
+  if [ -z "$_cys_hl_l" ]; then
+    # ★(r6 · 903 r3 실측) t 없음 = 방금 만든 남의 잠금일 수 있다 → 바쁨(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).
+    #   쓰지 못하고 죽은 잠금은 다음 호출에서: 처음 본 시각을 곁 파일 <잠금>.seen 에 적고, 30초 넘게 그대로면 회수.
+    _cys_hl_s=""; [ -f "$1.seen" ] && { IFS= read -r _cys_hl_s < "$1.seen"; } 2>/dev/null
+    case "$_cys_hl_s" in ''|*[!0-9]*) { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null; return 1 ;; esac
+    [ "$_cys_hl_s" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1
+  fi
   _cys_hl_t="${_cys_hl_l%% *}"
   case "$_cys_hl_t" in ''|*[!0-9]*) _cys_hl_t=0 ;; esac
   if [ "$_cys_hl_t" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then
-    { rm -f "$1/t"; rmdir "$1"; } 2>/dev/null
+    { rm -f "$1/t" "$1.seen"; rmdir "$1"; } 2>/dev/null
     if mkdir "$1" 2>/dev/null; then { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; return 0; fi
     _cys_hl_l2=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l2 < "$1/t"; } 2>/dev/null
-    [ -d "$1" ] && [ "$_cys_hl_l2" = "$_cys_hl_l" ] && return 2   # 지우지 못한 채 그대로 = 회수 불가
+    [ -d "$1" ] && [ -n "$_cys_hl_l" ] && [ "$_cys_hl_l2" = "$_cys_hl_l" ] && return 2   # 지우지 못한 채 그대로 = 회수 불가
   fi
   return 1
 }
 _cys_hf_unlock() {
   _cys_hu_t=""; _cys_hu_o=""; [ -f "$1/t" ] && { IFS=' ' read -r _cys_hu_t _cys_hu_o < "$1/t"; } 2>/dev/null
-  [ "$_cys_hu_o" = "$_cys_hf_tok" ] && { rm -f "$1/t"; rmdir "$1"; } 2>/dev/null
+  [ "$_cys_hu_o" = "$_cys_hf_tok" ] && { rm -f "$1/t" "$1.seen"; rmdir "$1"; } 2>/dev/null
   return 0
 }
 #   지금 epoch 초 → _cys_hf_now(셸 내장 우선 · 못 재면 빈 값).
@@ -817,9 +832,20 @@ _cys_tp_call() {
   [ "$_cys_tc_rc" = 137 ] && return 255
   return "$_cys_tc_rc"
 }
+# 셸 키 → 파일 이름에 쓸 글자(영숫자·`._-` 밖은 `_` · 셸 내장만 · 결과 = _cys_ts_o).
+_cys_to_safe() {
+  _cys_ts_i="$1"; _cys_ts_o=""
+  while [ -n "$_cys_ts_i" ]; do
+    _cys_ts_c="${_cys_ts_i%"${_cys_ts_i#?}"}"; _cys_ts_i="${_cys_ts_i#?}"
+    case "$_cys_ts_c" in [A-Za-z0-9._-]) _cys_ts_o="$_cys_ts_o$_cys_ts_c" ;; *) _cys_ts_o="${_cys_ts_o}_" ;; esac
+  done
+}
 _cys_timeout_probe() {
-  _cys_tp_cf="${CYS_STATE_DIR:-${HOME:-.}/.cys/state}/timeout-kind.cache"
   _cys_to_shkey; _cys_tp_sh="$_cys_shk"
+  # ★(r6 · 903 r3 실측) 캐시 파일 = 셸 키마다 따로 — 맥 훅(/bin/sh = BASH=/bin/sh)과 그 bash 자식(BASH=/bin/bash)이 한 파일을 번갈아
+  #   덮어 적중 0회·데운 입력마다 판별 3회가 다시 돌았다. 셋째 줄(키 원문) 대조는 그대로(글자 바꿈이 겹쳐도 다시 판별 = 안전).
+  _cys_to_safe "$_cys_tp_sh"
+  _cys_tp_cf="${CYS_STATE_DIR:-${HOME:-.}/.cys/state}/timeout-kind.$_cys_ts_o.cache"
   _cys_to_findexe timeout; _cys_tp_c1="$_cys_tf_r"
   _cys_to_findexe gtimeout; _cys_tp_c2="$_cys_tf_r"
   _cys_tp_g=0

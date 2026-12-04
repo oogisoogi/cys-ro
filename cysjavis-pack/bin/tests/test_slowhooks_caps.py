@@ -21,7 +21,7 @@
   test_runner_cache                   — 판별 결과가 상태 파일(종류·PATH·셸)로 다음 프로세스에 물려진다
   test_runner_cache_hit_verifies_kind — (integ3 · 893 r2 P2) 적중이어도 종류·동작 확인 — 없는 파일·echo 꼴·모르는 종류 = 다시 판별
 ★integ3 r4(master#107917de · codex r2·r3):
-  test_r3_*·test_r4_*·test_r5_*       — 적중 = 검사용 timeout·sleep·ps 추가 호출 0(호출 세는 대역) · PATH 상대 항목 건너뜀 · 실행 파일이 새로우면 다시 판별 · 캐시 = PATH 의
+  test_r3_*·test_r4_*·test_r5_*·r6    — (r6) 셸 키마다 캐시 파일 · 적중 = 검사용 timeout·sleep·ps 추가 호출 0(호출 세는 대역) · PATH 상대 항목 건너뜀 · 실행 파일이 새로우면 다시 판별 · 캐시 = PATH 의
                                         timeout 에 결박 · 판별의 뜻 검사(echo 꼴 탈락) · 사다리 k:→sh→none(plain timeout 안 씀) ·
                                         판별 자체 상한(bash 셸 감시 · dash pid 타이머) · TERM 무시 대상 상한(bash·sh 필수) ·
                                         PATH·셸 다르면 다시 판별 · 셸별 검체·셸 키(sh:other) · sh:other 적중 그룹 재검사 ·
@@ -124,6 +124,11 @@ def main():
 
 
 LIB = os.path.join(HOOKS, "_lib.sh")
+
+
+def cache_file(st, key):
+    """(r6) 셸 키마다 따로인 판별 캐시 파일 — _lib.sh _cys_to_safe 와 같은 글자 바꿈(영숫자·._- 밖 = _)."""
+    return os.path.join(st, "timeout-kind.%s.cache" % re.sub(r"[^A-Za-z0-9._-]", "_", key))
 # 순정 셸 도구 팜(timeout·gtimeout·python 없음) — 셸 감시 갈래를 결정론으로 잰다.
 _FARM_TOOLS = ("sh", "bash", "cat", "sleep", "date", "mkdir", "wc", "dirname", "mv", "rm", "uname", "tr", "head",
                "env", "kill", "printf", "grep", "ls", "touch", "true", "false", "ps")
@@ -205,7 +210,8 @@ def runner_checks():
         r, _ = _bash('printf "IN-DATA" | cys_timeout_run 5 cat; echo; cys_timeout_run 5 sh -c "exit 7"; echo "RC=$?"', env)
         check("test_runner_stdin_kept", r.stdout.splitlines()[:2] == ["IN-DATA", "RC=7"], r.stdout)
         # ⑦ 판별 결과가 상태 파일로 물려진다(종류 · PATH · 셸 3줄)
-        cache = os.path.join(st, "timeout-kind.cache")
+        found = sorted(x for x in os.listdir(st) if x.startswith("timeout-kind.") and x.endswith(".cache"))
+        cache = os.path.join(st, found[0]) if len(found) == 1 else os.path.join(st, "timeout-kind.none.cache")
         lines = open(cache).read().splitlines() if os.path.exists(cache) else []
         check("test_runner_cache", len(lines) == 3 and lines[0] == "sh" and lines[1] == farm and lines[2].startswith("bash:"), lines)
         shl = lines[2] if len(lines) == 3 else ""
@@ -270,8 +276,8 @@ def runner_checks_r3():
             r, _ = _shrun(shell, '_cys_to_shkey; printf "%s" "$_cys_shk"', env)
             return r.stdout if r else ""
 
-        def wcache(cf, kind, path, key):
-            with open(cf, "w") as f:
+        def wcache(cf, kind, path, key, file_key=None):
+            with open(cache_file(os.path.dirname(cf), file_key or key), "w") as f:
                 f.write("%s\n%s\n%s\n" % (kind, path, key))
 
         run7 = 'cys_timeout_run 5 sh -c "exit 7"; echo "RC=$? KIND=$CYS_TIMEOUT_KIND"'
@@ -302,13 +308,29 @@ def runner_checks_r3():
             hit = open(clog).read().splitlines()
             check("test_r4_cache_hit_no_extra_timeout_sleep_ps_calls", r2 is not None and "RC=7 KIND=k:" in r2.stdout
                   and [x.split()[0] for x in hit] == ["timeout"] and "exit 7" in hit[0], (r1 and r1.stdout.strip(), hit))
-            st = os.stat(cf)
-            os.utime(os.path.join(cd, "timeout"), (st.st_atime + 10, st.st_mtime + 10))
+            _cpath = cache_file(os.path.dirname(cf), key_of("/bin/bash", e))
+            _cm = os.stat(_cpath).st_mtime if os.path.exists(_cpath) else time.time()
+            os.utime(os.path.join(cd, "timeout"), (_cm + 10, _cm + 10))
             open(clog, "w").close()
             r3, _ = _shrun("/bin/bash", run7, e)
             again = open(clog).read().splitlines()
             check("test_r4_newer_timeout_reprobes", r3 is not None and "RC=7 KIND=k:" in r3.stdout
                   and sum(x.startswith("timeout ") for x in again) >= 4, again)
+            # r6(903 r3 실측 · 맥 훅 /bin/sh ↔ bash 자식이 한 캐시를 번갈아 덮어 적중 0) 셸 키마다 캐시 파일 따로 — sh·bash 를 번갈아
+            #   5회씩 불러도 판별(뜻 검사 첫 호출 `-k 2 5 true`)은 키마다 1회뿐
+            _past = time.time() - 600   # 앞 시험이 대역을 미래 시각으로 옮겨 둠 → 과거로(그대로면 -nt 로 늘 다시 판별)
+            for _n in ("timeout", "sleep", "ps"):
+                os.utime(os.path.join(cd, _n), (_past, _past))
+            open(clog, "w").close()
+            e6, _cf6 = env_for("alt", cd + os.pathsep + farm)
+            outs6 = []
+            for i in range(10):
+                r6, _ = _shrun("/bin/sh" if i % 2 == 0 else "/bin/bash", run7, e6)
+                outs6.append(r6.stdout.strip() if r6 else "TIMEOUT")
+            probes6 = [x for x in open(clog).read().splitlines() if x.startswith("timeout -k 2 5 true")]
+            nkeys6 = len({key_of("/bin/sh", e6), key_of("/bin/bash", e6)})
+            check("test_r6_alternating_shells_keep_own_cache", all(o.startswith("RC=7 KIND=k:") for o in outs6)
+                  and len(probes6) == nkeys6, (len(probes6), nkeys6, outs6[:2]))
             # r5(codex r4 BLOCK) PATH 의 상대 항목(`.`·빈 항목·상대 폴더)은 후보에서 뺀다 — 현재 폴더의 GNU 꼴 ./timeout 이 있어도 절대
             #   항목의 것을 고르고(그 대역은 안 불림) · 절대 항목에 쓸 timeout 이 없으면 sh(현재 폴더 것을 실행기로 쓰지 않음)
             rd_ = os.path.join(tmp, "reldir")
@@ -415,10 +437,11 @@ def runner_checks_r3():
         # P5(893 r2) PATH·셸이 다른 캐시는 쓰지 않고 다시 판별해 지금 값으로 다시 적는다
         e, cf = env_for("p5", farm)
         k = key_of("/bin/bash", e)
+        # (r6) 파일은 키마다 따로 — shell-differs = 내 키 파일에 남의 키 원문(글자 바꿈 겹침 흉내) → 셋째 줄 대조로 다시 판별
         for lab, path, key in (("path-differs", "/other/bin" + os.pathsep + farm, k), ("shell-differs", farm, "bash:/x:OTHER")):
-            wcache(cf, "sh", path, key)
+            wcache(cf, "sh", path, key, file_key=k)
             r, _ = _shrun("/bin/bash", run7, e)
-            got = open(cf).read().splitlines()
+            got = open(cache_file(os.path.dirname(cf), k)).read().splitlines()
             check("test_r3_cache_path_shell_mismatch_reprobes[%s]" % lab,
                   r is not None and "RC=7 KIND=sh" in r.stdout and got == ["sh", farm, k], (r and r.stdout.strip(), got))
 

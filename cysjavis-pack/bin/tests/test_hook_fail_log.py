@@ -289,6 +289,28 @@ class T(unittest.TestCase):
         self.assertEqual(bad, [], "죽은 표식 인수자가 둘(회, 정지점 도착, 줄, spawned, spawned*, 동시)")
         self.assertFalse(os.path.exists(mk + ".lock"), "인수 잠금이 남았다")
 
+    def test_signal_lock_without_t_is_busy_then_reclaimed(self):
+        # r6(903 r3 실측): 남의 잠금 폴더는 있는데 t 가 아직 없음 = 「바쁨」(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).
+        #   쓰지 못하고 죽은 잠금은 다음 호출에서: 처음 본 시각(<잠금>.seen)이 30초 넘게 그대로면 회수해 spawned.
+        import time as _t
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        os.mkdir(lk)
+        for _ in range(2):
+            _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+            self.assertIn(" signal=skipped(inflight) ", self.lines()[-1], "t 없는 잠금 폴더를 바쁨으로 보지 않았다")
+        self.assertTrue(os.path.isdir(lk) and not os.path.exists(os.path.join(lk, "t")), "남의 잠금을 건드렸다")
+        self.assertTrue(os.path.isfile(lk + ".seen"), "처음 본 시각을 적지 않았다")
+        with open(lk + ".seen", "w") as f:
+            f.write("%d\n" % (int(_t.time()) - 40))
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertIn(" signal=spawned ", self.lines()[-1], "30초 넘게 그대로인 t 없는 잠금을 회수하지 않았다")
+        _wait_bg(env)
+        self.assertFalse(os.path.exists(lk) or os.path.exists(lk + ".seen"), "회수·풀기 뒤 잠금·곁 파일이 남았다")
+
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구
         #   skipped(inflight) 대신 spawned(nomark).

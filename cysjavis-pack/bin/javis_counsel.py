@@ -441,21 +441,69 @@ def doctor_timeout_s():
 #   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
 #   fail-open: 기동 시각을 못 읽음·미래 시각 = 종전대로 잰다 · 맥·리눅스 = 0(동작 무변).
 DAILY_WARMUP_NT_S = 600
+# ★(1.1.22 integ4 · codex r6 BLOCK) 미룸은 유한하다 — 그날 첫 미룸 뒤 DAILY_WARMUP_CAP_S 가 지나면 기동 직후여도 잰다.
+#   데몬이 10분 안에 계속 다시 뜨는 기기(가장 봐야 할 기기)는 모든 판이 미뤄져 그날 측정·전송이 영영 안 갔다.
+#   꼴 = 시각 상한(횟수 상한이 아니라): 판 간격(30분 잡 · 재기동 직후 판)과 무관하게 「늦어도 첫 미룸 + 60분」 이 같다.
+#   상태 = counsel/daily-warmup.json {day, first}(이 판정만 쓴다 · help-state 와 분리 = 한 파일 한 소유자) · 읽기·쓰기 실패 = 잰다.
+DAILY_WARMUP_CAP_S = 3600
+DAILY_WARMUP_STATE = "daily-warmup.json"
 
 
 def daily_warmup_s():
     return DAILY_WARMUP_NT_S if os.name == "nt" else 0
 
 
-def _daemon_warming_up():
+def _warmup_defer_allowed(cfg, today, now_s):
+    """이 판을 미뤄도 되는가 — 그날 첫 미룸이면 그 시각을 적고 True · 첫 미룸 뒤 DAILY_WARMUP_CAP_S 안이면 True ·
+    그 밖(상한 지남 · 읽기/쓰기 실패 · 꼴이 틀림 · 첫 시각이 미래 = 시계) = False(잰다)."""
+    path = _counsel(cfg, DAILY_WARMUP_STATE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        doc = None
+    except (OSError, ValueError):
+        return False
+    if doc is not None:
+        if type(doc) is not dict:
+            return False
+        if doc.get("day") == today:
+            first = doc.get("first")
+            if type(first) not in (int, float) or first > now_s:
+                return False
+            return now_s - first < DAILY_WARMUP_CAP_S
+    try:                                         # 그날 첫 미룸(파일 없음 · 다른 날) — 시각을 적는다(임시 파일 + os.replace)
+        _mkcounsel(cfg)
+        tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"day": today, "first": now_s}, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return False
+    return True
+
+
+def _daemon_warming_up(cfg, today, now_s):
     w = daily_warmup_s()
     if w <= 0:
         return False
     try:
-        up = probe_uptime(time.time())
+        up = probe_uptime(now_s)
     except Exception:
         return False
-    return up is not None and up.get("uptime_s", w) < w
+    if up is None or up.get("uptime_s", w) >= w:
+        return False
+    try:
+        return _warmup_defer_allowed(cfg, today, now_s)
+    except Exception:
+        return False
 
 
 def probe_doctor():
@@ -646,7 +694,8 @@ def _daily_due(cfg, now=None):
     today = counsel_day(now)
     if _read_help_state(cfg).get("daily_day") == today or _facts_of_day(cfg, today) is not None:
         return False
-    return not _daemon_warming_up()   # (3g) 윈 = 데몬 기동 10분 안이면 이 판은 미룸(fail-open)
+    now_s = now.timestamp() if now is not None else time.time()
+    return not _daemon_warming_up(cfg, today, now_s)   # (3g) 윈 = 데몬 기동 10분 안이면 이 판은 미룸(fail-open · 그날 첫 미룸 + 60분까지)
 
 
 # ── help — 가입 없는 기기의 하루 1통(설치 도움 서버 `POST /api/report` · TICKET=help-report-pack) ─────────────────

@@ -245,6 +245,87 @@ class T(unittest.TestCase):
         self.assertIn(" signal=spawned ", self.lines()[0])
         self.assertTrue(os.path.exists(sig), "죽은 표식 때문에 신호가 빠졌다")
 
+    # ───────── ★integ3(codex slowhooks r2 판정 ④⑤): 죽은 표식 인수 단일화 · 비정규·교체 실패 표식 = nomark ─────────
+    def test_signal_stale_takeover_single_owner_under_barrier(self):
+        # ④ 죽은 표식 위에서 실패 훅 2개가 barrier 뒤 함께 출발 — 회마다 spawned 정확히 1 · 신호 python 최대 동시 1(12회).
+        import time as _t
+        env, sig = self._counsel_env()
+        shim, log = self._slow_py(1)
+        env = dict(env, CYS_PY=shim)
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        bar = os.path.join(self.st, "go")
+        script = '. "%s/_lib.sh"; while [ ! -e "%s" ]; do :; done; cys_hook_fail h%%d 124 y; exit 0' % (HOOKS, bar)
+        bad = []
+        for rnd in range(12):
+            open(log, "w").close()
+            if os.path.exists(bar):
+                os.unlink(bar)
+            shutil.rmtree(mk + ".lock", ignore_errors=True)
+            with open(mk, "w") as f:
+                f.write("1000 old.tok\n")
+            before = len(self.lines())
+            ps = [subprocess.Popen([SH, "-c", script % i], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  for i in range(2)]
+            _t.sleep(0.4)
+            open(bar, "w").close()
+            for p in ps:
+                p.wait(timeout=30)
+            new = self.lines()[before:]
+            _wait_bg(env)
+            run, peak = 0, 0
+            for ev in open(log).read().split():
+                run += 1 if ev == "S" else -1
+                peak = max(peak, run)
+            n_sp = sum(" signal=spawned " in x for x in new)
+            n_any = sum(" signal=spawned" in x for x in new)
+            if (len(new), n_sp, n_any, peak) != (2, 1, 1, 1):
+                bad.append((rnd, len(new), n_sp, n_any, peak))
+        self.assertEqual(bad, [], "죽은 표식 인수자가 둘(회, 줄, spawned, spawned*, 동시)")
+        self.assertFalse(os.path.exists(mk + ".lock"), "인수 잠금이 남았다")
+
+    def test_signal_nonregular_marker_is_nomark(self):
+        # ⑤ 표식 자리가 폴더·FIFO = 읽지 않고(FIFO read 매달림 0) spawned(nomark) · 훅은 곧 돌아온다.
+        import time as _t
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        for kind in ("dir", "fifo"):
+            if kind == "dir":
+                os.mkdir(mk)
+            else:
+                if not hasattr(os, "mkfifo"):
+                    continue
+                os.mkfifo(mk)
+            t0 = _t.monotonic()
+            r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+            el = _t.monotonic() - t0
+            self.assertEqual((r.returncode, r.stdout), (0, ""), kind)
+            self.assertLess(el, 5.0, "%s 표식에 훅이 매달렸다(%.1fs)" % (kind, el))
+            self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], kind)
+            _t.sleep(1.5)
+            if kind == "dir":
+                os.rmdir(mk)
+            else:
+                os.unlink(mk)
+
+    def test_signal_stale_unreplaceable_marker_is_nomark(self):
+        # ⑤ 죽은 표식을 덮어쓸 수 없으면(읽기 전용) 아무도 소유 못 한 채 skipped(inflight) 가 영영 반복되지 않고 nomark 로 보낸다.
+        import time as _t
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root 는 읽기 전용 파일도 쓴다")
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        os.chmod(mk, 0o444)
+        try:
+            for _ in range(2):
+                _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+                self.assertIn(" signal=spawned(nomark) ", self.lines()[-1])
+            self.assertFalse(os.path.exists(mk + ".lock"), "인수 잠금이 남았다")
+            _t.sleep(1.5)
+        finally:
+            os.chmod(mk, 0o644)
+
     # ───────── ★r2(master 판정 3·4 · 893 #6·#9 · codex REVISE ABA): 안쪽 상한 · 미래 표식 · 소유자 토큰 · 시각 불명 ─────────
     def test_signal_default_cap_is_120(self):
         # 기본 안쪽 상한 = 120초(사용자 기기 python 기동 96~101초를 담는다 · 배경이라 훅 시간 영향 0).

@@ -19,6 +19,11 @@
   test_runner_stdin_kept              — `printf … | cys_timeout_run` 의 입력이 셸 감시 갈래에서도 대상에 간다
   test_runner_none_logs_once          — 감시도 못 쓰면 상한 없이 실행 · hook-errors.log 1회만
   test_runner_cache                   — 판별 결과가 상태 파일(종류·PATH·셸)로 다음 프로세스에 물려진다
+  test_runner_cache_hit_verifies_kind — (integ3 · 893 r2 P2) 적중이어도 종류·동작 확인 — 없는 파일·echo 꼴·모르는 종류 = 다시 판별
+★integ3(codex slowhooks r2 판정 ①②③⑥⑦⑧⑨ · 893 r2 P2·P5):
+  test_r3_*                           — 캐시 = PATH 의 timeout 에 결박 + 뜻 검사(echo 꼴 탈락) · 실행기 차례 k:→sh→p:→none ·
+                                        판별 자체 상한 · PATH·셸 다르면 다시 판별 · 셸별 검체(bash·sh·dash·zsh·ksh)·셸 키 ·
+                                        sh 적중 때 그룹 재검사 · 대상 자신의 rc 137 보존 · _lib 쓰는 훅에 set -e 없음
 ★r2(master 판정 6 · 893 r1 M13 · codex r1 REVISE) 「부트 끝 전 발주 금지」 의 뜻이 주입되는 곳마다 같다:
   test_core_boot_hold_line_pinned     — MASTER_CORE·CEO_CORE 요지 줄 존재(M13)
   test_boot_hold_parity               — MASTER_DIRECTIVE §0-A(1·2행 공통) · CEO_TEMPLATE · 레거시 발화문 2곳 · cys.rs 고지 · CORE 2
@@ -106,6 +111,7 @@ def main():
           printers)
 
     runner_checks()
+    runner_checks_r3()
     directive_checks()
 
     if FAILS:
@@ -118,7 +124,7 @@ def main():
 LIB = os.path.join(HOOKS, "_lib.sh")
 # 순정 셸 도구 팜(timeout·gtimeout·python 없음) — 셸 감시 갈래를 결정론으로 잰다.
 _FARM_TOOLS = ("sh", "bash", "cat", "sleep", "date", "mkdir", "wc", "dirname", "mv", "rm", "uname", "tr", "head",
-               "env", "kill", "printf", "grep", "ls", "touch")
+               "env", "kill", "printf", "grep", "ls", "touch", "true", "false", "ps")
 
 
 def _farm(tmp, extra=None, drop=()):
@@ -199,19 +205,193 @@ def runner_checks():
         # ⑦ 판별 결과가 상태 파일로 물려진다(종류 · PATH · 셸 3줄)
         cache = os.path.join(st, "timeout-kind.cache")
         lines = open(cache).read().splitlines() if os.path.exists(cache) else []
-        check("test_runner_cache", len(lines) == 3 and lines[0] == "sh" and lines[1] == farm and lines[2].startswith("bash-"), lines)
+        check("test_runner_cache", len(lines) == 3 and lines[0] == "sh" and lines[1] == farm and lines[2].startswith("bash:"), lines)
+        shl = lines[2] if len(lines) == 3 else ""
+        # ⑦-b(integ3 · 893 r2 뮤턴트 P2) 적중이어도 종류·동작을 믿지 않는다 — 없는 실행 파일 · echo 꼴(아무 인자에 rc 0 · 대상 안 돎) ·
+        #   모르는 종류는 다시 판별(sh)하고 대상은 실제로 돈다(rc 7). 종류 검증을 걷으면 127·대상 미실행·캐시 그대로가 된다.
+        for lab, kind in (("missing", "k:" + os.path.join(tmp, "nope", "timeout")), ("echo", "k:/bin/echo"),
+                          ("echo-p", "p:/bin/echo"), ("bogus", "bogus")):
+            with open(cache, "w") as f:
+                f.write("%s\n%s\n%s\n" % (kind, farm, shl))
+            r, _ = _bash('cys_timeout_run 5 sh -c "exit 7"; echo "RC=$? KIND=$CYS_TIMEOUT_KIND"', env)
+            got = open(cache).read().splitlines()
+            check("test_runner_cache_hit_verifies_kind[%s]" % lab, "RC=7 KIND=sh" in r.stdout and got[:1] == ["sh"],
+                  (r.stdout.strip(), got[:1]))
         # ⑧ 감시도 못 씀(sleep 없음) → 상한 없이 실행 · hook-errors.log 1회만
         st3 = os.path.join(tmp, "st3")
         os.makedirs(st3)
         farm3 = _farm(os.path.join(tmp, "f3"), drop=("sleep",))
         env3 = dict(env, PATH=farm3, CYS_STATE_DIR=st3)
-        outs = [_bash('cys_timeout_run 2 sh -c "echo RAN"; echo "RC=$?"', env3)[0].stdout for _ in range(2)]
+        # ⑨(integ3 · codex r2) 첫 호출자가 배경 신호 자식(_CYS_TO_NOTING=1)이어도 1회 기록은 남는다(신호 없는 기록 길 · signal=none).
+        outs = [_bash('_CYS_TO_NOTING=1; cys_timeout_run 2 sh -c "echo RAN"; echo "RC=$?"', env3)[0].stdout] + \
+               [_bash('cys_timeout_run 2 sh -c "echo RAN"; echo "RC=$?"', env3)[0].stdout for _ in range(2)]
         log = os.path.join(st3, "hook-errors.log")
         ln = open(log).read().splitlines() if os.path.exists(log) else []
         check("test_runner_none_logs_once",
-              all("RAN" in o and "RC=0" in o for o in outs) and len(ln) == 1 and "timeout-runner:none" in ln[0], (outs, ln))
+              all("RAN" in o and "RC=0" in o for o in outs) and len(ln) == 1 and "timeout-runner:none" in ln[0]
+              and " signal=none " in ln[0], (outs, ln))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+SHELLS = [x for x in ("/bin/bash", "/bin/sh", "/bin/dash", "/bin/zsh", "/bin/ksh") if os.path.exists(x)]
+
+
+def _shrun(shell, script, env, timeout=60):
+    """셸별 검체 — zsh 는 sh 흉내로 _lib.sh 를 읽는다. TimeoutExpired = (None, 상한)."""
+    pre = "emulate sh 2>/dev/null; " if shell.endswith("zsh") else ""
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run([shell, "-c", '%s. "%s" 2>/dev/null\n%s' % (pre, LIB, script)], capture_output=True, text=True,
+                           env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, timeout
+    return r, time.monotonic() - t0
+
+
+def runner_checks_r3():
+    """(integ3 · codex slowhooks r2 판정 ①②③⑥⑦⑧ · 893 r2 P2·P5) 캐시 재검증 · 실행기 순서 · 판별 상한 · 셸 키 · rc 137 · set -e."""
+    real = shutil.which("timeout") or shutil.which("gtimeout")
+    tmp = tempfile.mkdtemp(prefix="slowhooks-r3-")
+    try:
+        sys32 = "#!/bin/sh\nexit 1\n"
+        farm = _farm(tmp, {"timeout": sys32})
+        base = {"HOME": tmp, "LANG": "C"}
+
+        def env_for(name, path):
+            st = os.path.join(tmp, "st-" + name)
+            os.makedirs(st, exist_ok=True)
+            return dict(base, PATH=path, CYS_STATE_DIR=st), os.path.join(st, "timeout-kind.cache")
+
+        def key_of(shell, env):
+            r, _ = _shrun(shell, '_cys_to_shkey; printf "%s" "$_cys_shk"', env)
+            return r.stdout if r else ""
+
+        def wcache(cf, kind, path, key):
+            with open(cf, "w") as f:
+                f.write("%s\n%s\n%s\n" % (kind, path, key))
+
+        run7 = 'cys_timeout_run 5 sh -c "exit 7"; echo "RC=$? KIND=$CYS_TIMEOUT_KIND"'
+
+        # ① 캐시 경로 = 지금 PATH 의 timeout 이고 「5 true」 도 rc 0 인 echo 꼴(심볼릭 링크) = 뜻 검사(false rc 1)에서 탈락 → 다시 판별
+        ed = os.path.join(tmp, "echodir")
+        os.makedirs(ed)
+        os.symlink("/bin/echo", os.path.join(ed, "timeout"))
+        e, cf = env_for("echo-on-path", ed + os.pathsep + farm)
+        k = key_of("/bin/bash", e)
+        for kind in ("k:", "p:"):
+            wcache(cf, kind + os.path.join(ed, "timeout"), e["PATH"], k)
+            r, _ = _shrun("/bin/bash", run7, e)
+            check("test_r3_cache_echo_on_path_rejected[%s]" % kind, r is not None and "RC=7 KIND=sh" in r.stdout,
+                  r and r.stdout.strip())
+
+        if real:
+            # ① 동작하는 timeout 이라도 지금 PATH 의 timeout 이 아니면 쓰지 않는다(대조군 = PATH 의 것이면 씀 · 기록 대역으로 「썼는가」)
+            tlog = os.path.join(tmp, "wrap.log")
+            wd = os.path.join(tmp, "wrapdir")
+            os.makedirs(wd)
+            wrap = os.path.join(wd, "timeout")
+            with open(wrap, "w") as f:
+                f.write('#!/bin/sh\necho "$*" >> "%s"\nexec "%s" "$@"\n' % (tlog, real))
+            os.chmod(wrap, 0o755)
+            for lab, path, want in (("on-path", wd + os.pathsep + farm, True), ("not-on-path", farm, False)):
+                e, cf = env_for("bind-" + lab, path)
+                wcache(cf, "k:" + wrap, path, key_of("/bin/bash", e))
+                open(tlog, "w").close()
+                r, _ = _shrun("/bin/bash", run7, e)
+                used = any("exit 7" in x for x in open(tlog).read().splitlines())
+                check("test_r3_cache_bound_to_path_timeout[%s]" % lab, r is not None and "RC=7" in r.stdout and used == want,
+                      (r and r.stdout.strip(), used))
+            # ② -k 를 모르는 timeout(plain) = 셸 감시가 되면 쓰지 않는다(sh) · 안 되는 셸(dash 등)에서만 p:
+            pd = os.path.join(tmp, "plaindir")
+            os.makedirs(pd)
+            with open(os.path.join(pd, "timeout"), "w") as f:
+                f.write('#!/bin/sh\ncase "$1" in -k) echo "unknown option -k" >&2; exit 125 ;; esac\nexec "%s" "$@"\n' % real)
+            os.chmod(os.path.join(pd, "timeout"), 0o755)
+            for sh_ in SHELLS:
+                e, cf = env_for("plain-" + os.path.basename(sh_), pd + os.pathsep + farm)
+                r, el = _shrun(sh_, '_cys_to_grp_ok && g=1 || g=0; cys_timeout_run 1 sleep 4; echo "RC=$? KIND=$CYS_TIMEOUT_KIND G=$g"', e)
+                out = r.stdout.strip() if r else "TIMEOUT"
+                want = "KIND=sh" if "G=1" in out else "KIND=p:%s" % os.path.join(pd, "timeout")
+                check("test_r3_plain_timeout_after_shell_watch[%s]" % os.path.basename(sh_),
+                      want in out and "RC=124" in out and el < 4, "%s %.1fs" % (out, el))
+            # ⑦ 대상 자신의 rc 137(스스로 SIGKILL)은 124 로 접지 않는다 — k:·sh 두 갈래 · 진짜 상한 KILL 은 124(대조군)
+            for lab, path in (("k", os.path.dirname(real) + os.pathsep + farm), ("sh", farm)):
+                e, _cf = env_for("rc137-" + lab, path)
+                r, _ = _shrun("/bin/bash", "cys_timeout_run 5 sh -c 'kill -9 $$'; echo \"RC=$? KIND=$CYS_TIMEOUT_KIND\"", e)
+                out = r.stdout.strip() if r else "TIMEOUT"
+                check("test_r3_target_own_137_kept[%s]" % lab,
+                      "RC=137" in out and (("KIND=k:" in out) if lab == "k" else ("KIND=sh" in out)), out)
+            e, _cf = env_for("rc137-cap", os.path.dirname(real) + os.pathsep + farm)
+            r, el = _shrun("/bin/bash", "cys_timeout_run 1 bash -c 'trap \"\" TERM; sleep 20'; echo \"RC=$? KIND=$CYS_TIMEOUT_KIND\"", e)
+            check("test_r3_cap_kill_still_124", r is not None and "RC=124 KIND=k:" in r.stdout and el < 7,
+                  "%s %.1fs" % (r and r.stdout.strip(), el))
+        else:
+            print("SKIP test_r3_cache_bound_to_path_timeout · plain_timeout · target_own_137 — timeout 실물 없음")
+
+        # ③ 인자를 무시하고 멈추는 timeout = 판별 자체가 감시(10초)에 걸려 탈락 → sh(훅이 영구히 서지 않음)
+        hd = os.path.join(tmp, "hangdir")
+        os.makedirs(hd)
+        with open(os.path.join(hd, "timeout"), "w") as f:
+            f.write("#!/bin/sh\nexec sleep 60\n")
+        os.chmod(os.path.join(hd, "timeout"), 0o755)
+        e, _cf = env_for("hang", hd + os.pathsep + farm)
+        r, el = _shrun("/bin/bash", run7, e, timeout=40)
+        check("test_r3_probe_itself_capped", r is not None and "RC=7 KIND=sh" in r.stdout and el < 25,
+              "%s %.1fs" % (r and r.stdout.strip(), el))
+
+        # P5(893 r2) PATH·셸이 다른 캐시는 쓰지 않고 다시 판별해 지금 값으로 다시 적는다
+        e, cf = env_for("p5", farm)
+        k = key_of("/bin/bash", e)
+        for lab, path, key in (("path-differs", "/other/bin" + os.pathsep + farm, k), ("shell-differs", farm, "bash:/x:OTHER")):
+            wcache(cf, "sh", path, key)
+            r, _ = _shrun("/bin/bash", run7, e)
+            got = open(cf).read().splitlines()
+            check("test_r3_cache_path_shell_mismatch_reprobes[%s]" % lab,
+                  r is not None and "RC=7 KIND=sh" in r.stdout and got == ["sh", farm, k], (r and r.stdout.strip(), got))
+
+        # ⑥ 셸별 검체 — 그룹을 만드는 셸 = sh(상한 · 124) · 못 만드는 셸 = none(상한 없음 · 대상 rc) · 셸 키는 셸마다 다르다
+        keys = {}
+        for sh_ in SHELLS:
+            e, cf = env_for("shell-" + os.path.basename(sh_), farm)
+            keys[sh_] = key_of(sh_, e)
+            r, el = _shrun(sh_, '_cys_to_grp_ok && g=1 || g=0; cys_timeout_run 1 sleep 3; echo "RC=$? KIND=$CYS_TIMEOUT_KIND G=$g"', e)
+            out = r.stdout.strip() if r else "TIMEOUT"
+            ok = ("G=1" in out and "RC=124 KIND=sh" in out and el < 2.8) or ("G=0" in out and "RC=0 KIND=none" in out)
+            check("test_r3_shell_specimen[%s]" % os.path.basename(sh_), ok, "%s %.1fs" % (out, el))
+        check("test_r3_shell_keys_distinct", len(set(keys.values())) == len(keys) and all(keys.values()), keys)
+        # ⑥ 그룹 못 만드는 셸이 자기 키의 「sh」 캐시를 읽어도 그룹을 다시 재서 sh 를 쓰지 않는다(손자가 파이프를 문 채 남는 길 차단)
+        for sh_ in [x for x in SHELLS if "dash" in x]:
+            e, cf = env_for("sh-hit-" + os.path.basename(sh_), farm)
+            wcache(cf, "sh", farm, key_of(sh_, e))
+            r, _ = _shrun(sh_, '_cys_to_grp_ok && g=1 || g=0; ' + run7 + '; echo "G=$g"', e)
+            out = r.stdout.strip() if r else "TIMEOUT"
+            check("test_r3_sh_cache_hit_regroups[%s]" % os.path.basename(sh_),
+                  "G=0" in out and "KIND=none" in out and "RC=7" in out, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑧ _lib.sh 를 읽는 팩 훅에 set -e(errexit)가 없다 — cys_timeout_run 은 set -e 아래에서 rc 를 못 돌려준다
+    #   (bin/cys-dept 는 _lib.sh 를 `set +e +u` 서브셸 안에서만 읽는다 = 훅 아님 · 범위 밖)
+    bad = []
+    for d in (HOOKS,):
+        for fn in sorted(os.listdir(d)):
+            fp = os.path.join(d, fn)
+            if not os.path.isfile(fp) or fn == "_lib.sh":
+                continue
+            try:
+                t = rd(fp)
+            except (UnicodeDecodeError, OSError):
+                continue
+            if "_lib.sh" not in t:
+                continue
+            for i, line in enumerate(t.splitlines(), 1):
+                code = line.split("#", 1)[0].strip()
+                if re.search(r"(^|[;&|]\s*)set\s+(-[A-Za-z]*e[A-Za-z]*\b|-o\s+errexit)", code):
+                    bad.append("%s:%d" % (fn, i))
+    check("test_r3_no_set_e_in_lib_users", not bad, bad)
+    check("test_r3_runner_head_warns_set_e", "set -e` 아래에서 부르지 말 것" in rd(LIB))
 
 
 HOLD_TOKENS = ("자기 런 완주", "launch-agent·task-prompt·next-action 착수")

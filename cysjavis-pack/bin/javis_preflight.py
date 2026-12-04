@@ -1322,15 +1322,25 @@ def _win_path_arg_norm(tok):
     return t
 
 
-def _win_cmd_norm2(cmd):
+def _win_cmd_two(cmd):
     argv = _win_hook_argv(cmd) if isinstance(cmd, str) else None
-    if argv is None or len(argv) != 2:
-        return None
-    return (_win_path_arg_norm(argv[0]), _win_path_arg_norm(argv[1]))
+    return tuple(argv) if argv is not None and len(argv) == 2 else None
+
+
+def _no_same_file(a, b):
+    return False
+
+
+def _same_existing_file(a, b):
+    """r3(codex r2 REVISE ③): 두 경로가 실제로 같은 파일인가 — Rust `same_existing_file` 짝(os.path.samefile · 없음·오류 = 거짓)."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _win_variant_wants(script_path, candidates, isfile):
-    """인정 런처(`bash` + 실재 후보 각각) × 이 스크립트의 정규화 짝 목록 — Rust `windows_launcher_variants_in` 의 wants."""
+    """인정 런처(`bash` + 실재 후보 각각) × 이 스크립트의 (런처, 스크립트) 원문 짝 목록 — Rust `windows_launcher_variants_with` 의 wants."""
     launchers = [_win_hook_launcher_from(True, candidates, isfile)]
     for c in candidates:
         l = _win_hook_launcher_from(False, [c], isfile)
@@ -1338,14 +1348,27 @@ def _win_variant_wants(script_path, candidates, isfile):
             launchers.append(l)
     wants = []
     for l in launchers:
-        w = _win_cmd_norm2('%s "%s"' % (l, script_path.replace("\\", "/")))
+        w = _win_cmd_two('%s "%s"' % (l, script_path.replace("\\", "/")))
         if w is not None:
             wants.append(w)
     return wants
 
 
-def _win_launcher_variants_in(data, event, script_path, candidates, isfile):
-    """순수 · Rust `windows_launcher_variants_in` 과 같은 결과: event 의 command 원문 중 인정 런처 변형 전부(설정 순서)."""
+def _win_cmd_matches(cmd, wants, same_file):
+    """인자마다 엄격 정규화 같음 ∨ (드라이브 밖 대소문자만 다름 ∧ same_file(받은 글자, 기대 글자)) — Rust 와 같은 판정(r3 ③)."""
+    got = _win_cmd_two(cmd)
+    if got is None:
+        return False
+
+    def ok(g, w):
+        a, b = _win_path_arg_norm(g), _win_path_arg_norm(w)
+        return a == b or (a.lower() == b.lower() and same_file(g, w))
+    return any(ok(got[0], wl) and ok(got[1], ws) for wl, ws in wants)
+
+
+def _win_launcher_variants_in(data, event, script_path, candidates, isfile, same_file=_no_same_file):
+    """순수 · Rust `windows_launcher_variants_with` 과 같은 결과: event 의 command 원문 중 인정 런처 변형 전부(설정 순서).
+    same_file 기본 = 엄격(정리 전용) · 인정 판정은 `_same_existing_file` 을 넘긴다."""
     wants = _win_variant_wants(script_path, candidates, isfile)
     out = []
     hooks = data.get("hooks") if isinstance(data, dict) else None
@@ -1354,7 +1377,7 @@ def _win_launcher_variants_in(data, event, script_path, candidates, isfile):
         hs = entry.get("hooks") if isinstance(entry, dict) else None
         for h in hs if isinstance(hs, list) else []:
             cmd = h.get("command") if isinstance(h, dict) else None
-            if isinstance(cmd, str) and _win_cmd_norm2(cmd) in wants:
+            if isinstance(cmd, str) and _win_cmd_matches(cmd, wants, same_file):
                 out.append(cmd)
     return out
 
@@ -1380,7 +1403,58 @@ def _win_writer_form(cmd):
     if not (rest.startswith(' "') and rest.endswith('"') and len(rest) >= 3):
         return False
     script = rest[2:-1]
-    return launcher_ok and bool(script) and '"' not in script and "\\" not in script and not script.startswith("//?/")
+    if script.startswith("//?/"):   # r3 ④ ㉠: CYS_PACK_DIR=\\?\C:\… 이면 writer 가 실제로 쓰는 꼴 — 드라이브 접두만(UNC 거부)
+        r = script[4:]
+        if not (len(r) >= 3 and ("a" <= r[0] <= "z" or "A" <= r[0] <= "Z") and r[1] == ":" and r[2] == "/"):
+            return False
+    return launcher_ok and bool(script) and '"' not in script and "\\" not in script
+
+
+def _json_number_token_lossless(tok):
+    """Rust `json_number_token_lossless` 와 같은 글자 규칙(r3 · codex r2 BLOCK 1 · golden `numbers` 표)."""
+    if "e" in tok or "E" in tok:
+        return False
+    neg = tok.startswith("-")
+    body = tok.lstrip("-")
+    if "." not in body:
+        if tok == "-0" or not body or not body.isdigit() or not body.isascii():
+            return False
+        v = int(body)
+        return v <= 2 ** 63 if neg else v <= 2 ** 64 - 1
+    ip, fp = body.split(".", 1)
+    if not ip or not fp or not (ip + fp).isascii() or not (ip + fp).isdigit():
+        return False
+    sig = len((ip + fp).lstrip("0"))
+    return (len(ip) <= 15 and sig <= 15 and (fp == "0" or not fp.endswith("0"))
+            and (ip.lstrip("0") != "" or fp == "0" or not fp.startswith("0000")))
+
+
+def _json_numbers_lossless(raw):
+    """settings 원문의 수 토큰이 모두 손실 없이 다시 쓰이는 꼴인가(문자열 밖만) — 거짓이면 정리 단계를 이번 런 건너뛴다(r3 ①②)."""
+    i, n, in_str = 0, len(raw), False
+    while i < n:
+        c = raw[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == "-" or "0" <= c <= "9":
+            st = i
+            while i < n and raw[i] in "0123456789-+.eE":
+                i += 1
+            if not _json_number_token_lossless(raw[st:i]):
+                return False
+            continue
+        i += 1
+    return True
 
 
 def _hook_obj_timeout(h):
@@ -1486,7 +1560,7 @@ def _win_cmd_is_launcher_variant(cmd, script_name):
     wants = _win_variant_wants(
         script, _win_bash_candidates(os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")),
         os.path.isfile)
-    return _win_cmd_norm2(cmd) in wants
+    return _win_cmd_matches(cmd, wants, _same_existing_file)   # r3 ③: 인정 = 대소문자만 다른 같은 파일도
 
 
 # 강등 고지(로그·preflight 행 1줄) — Rust `pack::shell_hooks_degraded_note` 와 같은 문장.
@@ -3155,9 +3229,25 @@ class Preflight:
             probe = _read_json_tolerant(t)
             if not isinstance(probe, dict) or not _win_dedupe_settings_data(probe, names):
                 continue
+            try:
+                with open(t, encoding="utf-8") as f:
+                    lossless = _json_numbers_lossless(f.read())
+            except OSError:
+                lossless = False
+            if not lossless:   # r3 ①: 잠금·백업 전에 먼저 거른다(파일·백업 무접촉)
+                sys.stderr.write("[preflight] ⚠ 런처 표기 중복 훅 정리 건너뜀: %s — 원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등)\n" % t)
+                continue
             notes = []
 
-            def _mutate(data, notes=notes):
+            def _mutate(data, notes=notes, t=t):
+                # r3 ①②(codex r2 BLOCK 1): 다시 쓰면 남의 수까지 재직렬화된다 → 원문 수가 손실 없이 왕복 안 되면 통째 건너뜀(잠금 안에서 재확인)
+                try:
+                    with open(t, encoding="utf-8") as f:
+                        raw = f.read()
+                except OSError as e:
+                    return "원문 재독 실패(%s) — 이번 런 건너뜀" % e
+                if not _json_numbers_lossless(raw):
+                    return "원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등) — 이번 런 건너뜀"
                 notes.extend(_win_dedupe_settings_data(data, names))
                 return None if notes else "noop"
 

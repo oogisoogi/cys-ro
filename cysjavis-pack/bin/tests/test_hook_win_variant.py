@@ -95,9 +95,15 @@ def golden(PF, sink=None):
         n = PF._win_dedupe_variants_in(arr, v["variants"], v["keep_pref"])
         if n != v["removed"] or json.dumps(arr, sort_keys=True) != json.dumps(v["after"], sort_keys=True):
             bad.append(v["name"])
-    check("G3 중복 정리 %d행 = golden" % len(t["dedupe"]), not bad and len(t["dedupe"]) == 33, repr(bad), sink)
+    check("G3 중복 정리 %d행 = golden" % len(t["dedupe"]), not bad and len(t["dedupe"]) == 34, repr(bad), sink)
     bad = [r[0] for r in t["writer_form"] if PF._win_writer_form(r[0]) != r[1]]
-    check("G4 우리 writer 글자 꼴 %d행 = golden" % len(t["writer_form"]), not bad and len(t["writer_form"]) == 21, repr(bad), sink)
+    check("G4 우리 writer 글자 꼴 %d행 = golden" % len(t["writer_form"]), not bad and len(t["writer_form"]) == 23, repr(bad), sink)
+    bad = []
+    for tok, want in t["numbers"]:
+        got = PF._json_numbers_lossless(tok) if tok.startswith("{") else PF._json_number_token_lossless(tok)
+        if got != want or (want and not tok.startswith("{") and json.dumps(json.loads(tok)) != tok):
+            bad.append(tok)
+    check("G5 원문 수 왕복 %d행 = golden(+ 안전 토큰 json 왕복 실측)" % len(t["numbers"]), not bad and len(t["numbers"]) == 31, repr(bad), sink)
 
 
 def registrar(PF, root, sink=None):
@@ -143,6 +149,28 @@ def registrar(PF, root, sink=None):
     l4 = hook_lines(s4, "UserPromptSubmit", "role-bootstrap.sh")
     check("P3 옛 역슬래시 꼴은 인정 안 함 → 지금 꼴로 바꿔 끼움(1줄)",
           not acc and [h["command"] for h in l4] == [seat_line], repr(l4), sink)
+    # P5(r3 ③) 대소문자만 다른 옛 줄: 같은 파일(이 맥 볼륨 실측) = 인정(덧붙이지 않음) · 다른 파일(samefile 주입 거짓 = 대소문자 가리는 폴더 흉내)
+    #   · 없는 파일 = 인정 안 함(지금 줄 덧붙임)
+    up = rb.replace("/hooks/", "/HOOKS/")
+    miss = rb.replace("/hooks/", "/HOOKS-none/")
+    real_same = PF._same_existing_file(up, rb)
+    cells = []
+    for nm, old, force in (("same", up, None), ("different", up, False), ("missing", miss, None)):
+        sx = os.path.join(root, "p5-%s.json" % nm)
+        json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": 'bash "%s"' % old, "timeout": 600}]}]}},
+                  open(sx, "w"))
+        real_sf = PF._same_existing_file
+        if force is not None:
+            PF._same_existing_file = lambda a, b, f=force: f
+        try:
+            with windows_like(PF, seat=True):
+                if not P._event_hook_registered(sx, "UserPromptSubmit", "role-bootstrap.sh", 600):
+                    P._register_event_hook(sx, "UserPromptSubmit", "role-bootstrap.sh", None, 600)
+        finally:
+            PF._same_existing_file = real_sf
+        cells.append(len(hook_lines(sx, "UserPromptSubmit", "role-bootstrap.sh")) + len(hook_lines(sx, "UserPromptSubmit", "ROLE")))
+    check("P5 대소문자만 다른 줄: 같은 파일 1줄(볼륨 실측 같은 파일=%s) · 다른 파일 2줄 · 없는 파일 2줄" % real_same,
+          real_same and cells == [1, 2, 2], repr(cells), sink)
     # P4 posix(맥) = 종전 그대로: 런처 변형 불인정
     desired = PF._cys_hook_cmd("role-bootstrap.sh")
     check("P4 맥 = 변형 불인정(종전)", not PF._hook_cmd_accepts(seat_line, "role-bootstrap.sh", desired)
@@ -290,6 +318,19 @@ def fix_pass(PF, root, sink=None):
             P10._win_launcher_dedupe_once()
         alive = [h for h in hook_lines(s8, "UserPromptSubmit", "role-bootstrap.sh") if h["command"] == '%s "%s"' % (L, rbp)]
         check("D8 K1 유니코드 공백 줄 옆 데몬 꼴 = 남음(도는 줄 ≥1) · 바이트 무변", len(alive) >= 1 and open(s8).read() == body8, "", sink)
+        # D9(r3 ①②) 다른 중복 정리 때문에 다시 쓰면 남의 수가 바뀌는 원문(2^64+1 · -0 · 1e400) → 정리 통째 건너뜀 · 바이트·백업 무변
+        for nm, extra in (("u64p1", '"other": 18446744073709551617'), ("neg0", '"other": -0'), ("inf", '"other": 1e400')):
+            s9 = os.path.join(root, "d9-%s.json" % nm)
+            body9 = '{\n  %s,\n  "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": %s}, {"type": "command", "command": %s}]}]}\n}\n' % (
+                extra, json.dumps('%s "%s"' % (L, icd)), json.dumps('bash "%s"' % icd))
+            open(s9, "w").write(body9)
+            PF.resolve_registration_targets = lambda s9=s9: ([s9], None)
+            P11 = PF.Preflight.__new__(PF.Preflight)
+            P11.fix = True
+            with windows_like(PF, seat=True):
+                P11._win_launcher_dedupe_once()
+            check("D9 원문 수 %s → 정리 건너뜀(바이트·백업 무변)" % nm,
+                  open(s9).read() == body9 and not os.path.exists(s9 + ".bak-preflight"), "", sink)
         check("D7 r2 좁히기 무접촉(유니코드 공백 · 같은 글자 반복 · 대소문자 경로 · 수 matcher · 소수 timeout) = 바이트 무변",
               open(s7).read() == body7, "", sink)
     finally:
@@ -396,8 +437,36 @@ def main():
             PF._hook_obj_timeout = lambda h: (int(h["timeout"]) if isinstance(h, dict) and isinstance(h.get("timeout"), (int, float))
                                               and not isinstance(h.get("timeout"), bool) and h["timeout"] >= 0 else None)
 
+        src = open(os.path.join(BIN, "javis_preflight.py"), encoding="utf-8").read()
+        src_muts = [
+            ("S1 구분자 = 유니코드 공백도(판정 줄)", '        elif c in " \\t":\n            if in_tok:', '        elif c in " \\t" or c in _RUST_WHITESPACE:\n            if in_tok:'),
+            ("S2 matcher 아무 타입(판정 줄)", '        if "matcher" in e and not isinstance(e["matcher"], str):\n            continue', '        if False:\n            continue'),
+            ("S3 런처 1가지 무리도 정리(판정 줄)", "        if len(launchers) < 2:\n            continue", "        if len(pos) < 2:\n            continue"),
+            ("S4 원문 수 왕복 검사 없음", "def _json_numbers_lossless(raw):\n", "def _json_numbers_lossless(raw):\n    return True\n"),
+            ("S5 인정 = 대소문자 같은 파일 완화 없음", "    return _win_cmd_matches(cmd, wants, _same_existing_file)", "    return _win_cmd_matches(cmd, wants, _no_same_file)"),
+            ("S6 writer 꼴 //?/ 거부(옛 판정)", '    if script.startswith("//?/"):', '    if script.startswith("//?/"):\n        return False\n    if False:'),
+        ]
+        for name, a, b in src_muts:
+            assert src.count(a) == 1, (name, src.count(a))
+            mpath = os.path.join(root, "pf_mut.py")
+            open(mpath, "w", encoding="utf-8").write(src.replace(a, b))
+            spec = importlib.util.spec_from_file_location("pf_mut_%d" % len(mutants), mpath)
+            MP = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = MP
+            spec.loader.exec_module(MP)
+            sink = []
+            sub = tempfile.mkdtemp(prefix="hookdedupe-s-")
+            try:
+                golden(MP, sink)
+                registrar(MP, sub, sink)
+                fix_pass(MP, sub, sink)
+            except Exception as e:
+                sink.append("예외 %s" % e)
+            finally:
+                shutil.rmtree(sub, ignore_errors=True)
+            mutants.append((name, sink))
+            check("%s → 붉음" % name, bool(sink), repr(sink[:2]))
         for name, mut in (("M1 파이썬 옛 판정", m1), ("M2 isspace 공백", m2), ("M3 timeout 내림", m3), ("M4 matcher 무시", m4),
-                          ("R2M1 유니코드 공백 구분 허용", r1), ("R2M2 matcher 아무 값", r2), ("R2M3 같은 글자 반복 정리", r3),
                           ("R2M4 경로 전체 소문자", r4), ("R2M5 잠금 없이 정리", r5), ("R2M6 소수·큰 수 timeout 자격", r6),
                           ("R2M7 writer 글자 꼴 검사 없음", r7)):
             mut()

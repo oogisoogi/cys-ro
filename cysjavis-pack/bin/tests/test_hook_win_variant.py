@@ -149,28 +149,37 @@ def registrar(PF, root, sink=None):
     l4 = hook_lines(s4, "UserPromptSubmit", "role-bootstrap.sh")
     check("P3 옛 역슬래시 꼴은 인정 안 함 → 지금 꼴로 바꿔 끼움(1줄)",
           not acc and [h["command"] for h in l4] == [seat_line], repr(l4), sink)
-    # P5(r3 ③) 대소문자만 다른 옛 줄: 같은 파일(이 맥 볼륨 실측) = 인정(덧붙이지 않음) · 다른 파일(samefile 주입 거짓 = 대소문자 가리는 폴더 흉내)
+    # P5(r3 ③) 대소문자만 다른 옛 줄: 같은 파일 = 인정(덧붙이지 않음) · 다른 파일(samefile 주입 거짓 = 대소문자 가리는 폴더 흉내)
     #   · 없는 파일 = 인정 안 함(지금 줄 덧붙임)
+    #   ★(integ-1202 r14 · CI 우분투 44f90d945 붉음 [2, 2, 2] · master#f4ea3670) 「같은 파일」 칸을 이 기계 볼륨 실측에만 기대면
+    #   대소문자를 가리는 볼륨(우분투 러너 · Case-sensitive APFS)에서 설계상 늘 붉다. 두 길:
+    #   ⑴ 주입 = samefile 참을 모듈 속성으로 넣는다(대소문자 무시 볼륨 = 윈 대상의 실제 조건 흉내) — 어느 기계에서나 돈다
+    #   ⑵ 실측 = 이 볼륨이 대소문자를 접을 때만(같은 파일 실측 참) 덧붙여 돈다. 두 길 모두 [1, 2, 2] 를 요구한다.
     up = rb.replace("/hooks/", "/HOOKS/")
     miss = rb.replace("/hooks/", "/HOOKS-none/")
     real_same = PF._same_existing_file(up, rb)
-    cells = []
-    for nm, old, force in (("same", up, None), ("different", up, False), ("missing", miss, None)):
-        sx = os.path.join(root, "p5-%s.json" % nm)
-        json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": 'bash "%s"' % old, "timeout": 600}]}]}},
-                  open(sx, "w"))
-        real_sf = PF._same_existing_file
-        if force is not None:
-            PF._same_existing_file = lambda a, b, f=force: f
-        try:
-            with windows_like(PF, seat=True):
-                if not P._event_hook_registered(sx, "UserPromptSubmit", "role-bootstrap.sh", 600):
-                    P._register_event_hook(sx, "UserPromptSubmit", "role-bootstrap.sh", None, 600)
-        finally:
-            PF._same_existing_file = real_sf
-        cells.append(len(hook_lines(sx, "UserPromptSubmit", "role-bootstrap.sh")) + len(hook_lines(sx, "UserPromptSubmit", "ROLE")))
-    check("P5 대소문자만 다른 줄: 같은 파일 1줄(볼륨 실측 같은 파일=%s) · 다른 파일 2줄 · 없는 파일 2줄" % real_same,
-          real_same and cells == [1, 2, 2], repr(cells), sink)
+
+    def p5_cells(tag, same_force):
+        cells = []
+        for nm, old, force in (("same", up, same_force), ("different", up, False), ("missing", miss, None)):
+            sx = os.path.join(root, "p5-%s-%s.json" % (tag, nm))
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": 'bash "%s"' % old, "timeout": 600}]}]}},
+                      open(sx, "w"))
+            real_sf = PF._same_existing_file
+            if force is not None:
+                PF._same_existing_file = lambda a, b, f=force: f
+            try:
+                with windows_like(PF, seat=True):
+                    if not P._event_hook_registered(sx, "UserPromptSubmit", "role-bootstrap.sh", 600):
+                        P._register_event_hook(sx, "UserPromptSubmit", "role-bootstrap.sh", None, 600)
+            finally:
+                PF._same_existing_file = real_sf
+            cells.append(len(hook_lines(sx, "UserPromptSubmit", "role-bootstrap.sh")) + len(hook_lines(sx, "UserPromptSubmit", "ROLE")))
+        return cells
+    paths = [("주입", p5_cells("inj", True))] + ([("실측", p5_cells("real", None))] if real_same else [])
+    check("P5 대소문자만 다른 줄[%s · 볼륨 실측 같은 파일=%s]: 같은 파일 1줄 · 다른 파일 2줄 · 없는 파일 2줄"
+          % ("+".join(t for t, _ in paths), real_same),
+          all(c == [1, 2, 2] for _, c in paths), repr(paths), sink)
     # P4 posix(맥) = 종전 그대로: 런처 변형 불인정
     desired = PF._cys_hook_cmd("role-bootstrap.sh")
     check("P4 맥 = 변형 불인정(종전)", not PF._hook_cmd_accepts(seat_line, "role-bootstrap.sh", desired)

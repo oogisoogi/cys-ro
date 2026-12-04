@@ -81,7 +81,7 @@ def hook_lines(path, ev, sc):
 def golden(PF, sink=None):
     t = json.load(open(FIXTURE, encoding="utf-8"))
     bad = [r[0] for r in t["argv"] if PF._win_hook_argv(r[0]) != r[1]]
-    check("G1 인자 나누기 %d행 = golden" % len(t["argv"]), not bad and len(t["argv"]) == 23, repr(bad[:3]), sink)
+    check("G1 인자 나누기 %d행 = golden" % len(t["argv"]), not bad and len(t["argv"]) == 30, repr(bad[:3]), sink)
     bad = []
     for v in t["variants"]:
         cands = PF._win_bash_candidates(v["localappdata"], v["program_files"])
@@ -95,7 +95,9 @@ def golden(PF, sink=None):
         n = PF._win_dedupe_variants_in(arr, v["variants"], v["keep_pref"])
         if n != v["removed"] or json.dumps(arr, sort_keys=True) != json.dumps(v["after"], sort_keys=True):
             bad.append(v["name"])
-    check("G3 중복 정리 %d행 = golden" % len(t["dedupe"]), not bad and len(t["dedupe"]) == 15, repr(bad), sink)
+    check("G3 중복 정리 %d행 = golden" % len(t["dedupe"]), not bad and len(t["dedupe"]) == 33, repr(bad), sink)
+    bad = [r[0] for r in t["writer_form"] if PF._win_writer_form(r[0]) != r[1]]
+    check("G4 우리 writer 글자 꼴 %d행 = golden" % len(t["writer_form"]), not bad and len(t["writer_form"]) == 21, repr(bad), sink)
 
 
 def registrar(PF, root, sink=None):
@@ -215,6 +217,81 @@ def fix_pass(PF, root, sink=None):
         with windows_like(PF, seat=True):
             P6._win_launcher_dedupe_once()
         check("D5 주석 달린(잘못된) JSON = 바이트 무변", open(s5).read() == bad and not os.path.exists(s5 + ".bak-preflight"), "", sink)
+        # D6(r2 · codex r1 BLOCK 5) 공용 잠금을 못 잡으면(시간 초과 · javis_lock 없음) 정리 단계는 이번 런 건너뜀 = 바이트 무변
+        s6 = os.path.join(root, "d6.json")
+        json.dump(data, open(s6, "w"), indent=2)
+        body6 = open(s6).read()
+        PF.resolve_registration_targets = lambda: ([s6], None)
+
+        class _NoLock(object):
+            def __init__(self, *a, **k):
+                self.status, self.detail = "timeout", "held by other"
+
+            def acquire(self):
+                return self
+
+            def release(self):
+                pass
+        real_lock = PF._lock
+        try:
+            if real_lock is not None:
+                fake = type("L", (), {"FileLock": _NoLock, "ACQUIRED": real_lock.ACQUIRED,
+                                      "atomic_write_text": staticmethod(real_lock.atomic_write_text)})
+                PF._lock = fake
+                P7 = PF.Preflight.__new__(PF.Preflight)
+                P7.fix = True
+                with windows_like(PF, seat=True):
+                    P7._win_launcher_dedupe_once()
+            PF._lock = None
+            P8 = PF.Preflight.__new__(PF.Preflight)
+            P8.fix = True
+            with windows_like(PF, seat=True):
+                P8._win_launcher_dedupe_once()
+        finally:
+            PF._lock = real_lock
+        check("D6 잠금 미획득·javis_lock 없음 = 정리 건너뜀(바이트·백업 무변)",
+              real_lock is not None and open(s6).read() == body6 and not os.path.exists(s6 + ".bak-preflight"), "", sink)
+        # D7(r2) 좁히기 무접촉: 유니코드 공백 구분 줄 · 같은 글자 반복 · 대소문자만 다른 경로 · 문자열 아닌 matcher · 소수 timeout
+        s7 = os.path.join(root, "d7.json")
+        icd = os.path.join(pack, "hooks", "inject-context.sh")
+        icu = icd.replace("/hooks/", "/HOOKS/")
+        d7 = {"hooks": {
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": '%s "%s"' % (L, icd)},
+                                            {"type": "command", "command": 'bash\u3000"%s"' % icd}]},
+                                 {"matcher": "m", "hooks": [{"type": "command", "command": 'bash "%s"' % icd},
+                                                            {"type": "command", "command": 'bash "%s"' % icd}]},
+                                 {"matcher": "u", "hooks": [{"type": "command", "command": '%s "%s"' % (L, icd)},
+                                                            {"type": "command", "command": 'bash "%s"' % icu}]},
+                                 {"matcher": 1, "hooks": [{"type": "command", "command": '%s "%s"' % (L, icd)},
+                                                          {"type": "command", "command": 'bash "%s"' % icd}]},
+                                 {"matcher": "t", "hooks": [{"type": "command", "command": '%s "%s"' % (L, icd), "timeout": 600.9},
+                                                            {"type": "command", "command": 'bash "%s"' % icd, "timeout": 600}]}]}}
+        open(s7, "w").write(json.dumps(d7, indent=2, ensure_ascii=False))
+        body7 = open(s7).read()
+        PF.resolve_registration_targets = lambda: ([s7], None)
+        P9 = PF.Preflight.__new__(PF.Preflight)
+        P9.fix = True
+        with windows_like(PF, seat=True):
+            P9._win_launcher_dedupe_once()
+        # D8 K1(907 재현): [bash+U+3000+"<훅>", 데몬 꼴] — 좌석 셸 등록 + --fix 정리 뒤에도 데몬 꼴(도는 줄) 1줄 이상 · 바이트 무변
+        s8 = os.path.join(root, "d8.json")
+        rbp = os.path.join(pack, "hooks", "role-bootstrap.sh")
+        d8 = {"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": 'bash\u3000"%s"' % rbp, "timeout": 600},
+            {"type": "command", "command": '%s "%s"' % (L, rbp), "timeout": 600}]}]}}
+        open(s8, "w").write(json.dumps(d8, indent=2, ensure_ascii=False))
+        body8 = open(s8).read()
+        PF.resolve_registration_targets = lambda: ([s8], None)
+        P10 = PF.Preflight.__new__(PF.Preflight)
+        P10.fix = True
+        with windows_like(PF, seat=True):
+            if not P10._event_hook_registered(s8, "UserPromptSubmit", "role-bootstrap.sh", 600):
+                P10._register_event_hook(s8, "UserPromptSubmit", "role-bootstrap.sh", None, 600)
+            P10._win_launcher_dedupe_once()
+        alive = [h for h in hook_lines(s8, "UserPromptSubmit", "role-bootstrap.sh") if h["command"] == '%s "%s"' % (L, rbp)]
+        check("D8 K1 유니코드 공백 줄 옆 데몬 꼴 = 남음(도는 줄 ≥1) · 바이트 무변", len(alive) >= 1 and open(s8).read() == body8, "", sink)
+        check("D7 r2 좁히기 무접촉(유니코드 공백 · 같은 글자 반복 · 대소문자 경로 · 수 matcher · 소수 timeout) = 바이트 무변",
+              open(s7).read() == body7, "", sink)
     finally:
         PF.resolve_registration_targets = real_targets
 
@@ -267,7 +344,62 @@ def main():
                 return n
             PF._win_dedupe_variants_in = bad
 
-        for name, mut in (("M1 파이썬 옛 판정", m1), ("M2 isspace 공백", m2), ("M3 timeout 내림", m3), ("M4 matcher 무시", m4)):
+        orig_norm, orig_to, orig_rmw = PF._win_path_arg_norm, PF._hook_obj_timeout, PF._settings_rmw
+
+        def r1():   # 구분자 = 유니코드 공백 전부(r2-1 풂)
+            PF._RUST_WHITESPACE = frozenset()
+            def argv(cmd):
+                return orig_argv("".join(" " if c in orig_ws else c for c in cmd))
+            PF._win_hook_argv = argv
+
+        def r2():   # matcher 아무 값이나(r2-2 풂)
+            def bad(arr, variants, keep_pref):
+                flat = [dict(e, matcher=json.dumps(e["matcher"])) if isinstance(e, dict) and "matcher" in e
+                        and not isinstance(e["matcher"], str) else e for e in arr]
+                n = orig_dedupe(flat, variants, keep_pref)
+                if n:
+                    arr[:] = flat
+                return n
+            PF._win_dedupe_variants_in = bad
+
+        def r3():   # 같은 글자 반복도 정리 · 런처 1가지 무리도 정리(r2-3 풂)
+            def bad(arr, variants, keep_pref):
+                seen, n = {}, 0
+                for e in arr:
+                    if not isinstance(e, dict) or not isinstance(e.get("hooks"), list):
+                        continue
+                    k = e.get("matcher") if isinstance(e.get("matcher"), (str, type(None))) else object()
+                    keep = []
+                    for h in e["hooks"]:
+                        if isinstance(h, dict) and h.get("command") in variants and isinstance(k, (str, type(None))):
+                            if k in seen:
+                                n += 1
+                                continue
+                            seen[k] = True
+                        keep.append(h)
+                    e["hooks"] = keep
+                return n + orig_dedupe(arr, variants, keep_pref)
+            PF._win_dedupe_variants_in = bad
+
+        def r4():   # 경로 전체 소문자(r2-4 풂)
+            PF._win_path_arg_norm = lambda t: orig_norm(t).lower()
+
+        def r5():   # 잠금 없이도 정리(r2-5 풂)
+            PF._settings_rmw = lambda path, mutate, indent=2, require_lock=False: orig_rmw(path, mutate, indent)
+
+        orig_wf = PF._win_writer_form
+
+        def r7():   # writer 글자 꼴 검사 없음(master#df5fcb7a 풂)
+            PF._win_writer_form = lambda c: isinstance(c, str)
+
+        def r6():   # 소수·큰 수 timeout 도 자격(r2-6 풂)
+            PF._hook_obj_timeout = lambda h: (int(h["timeout"]) if isinstance(h, dict) and isinstance(h.get("timeout"), (int, float))
+                                              and not isinstance(h.get("timeout"), bool) and h["timeout"] >= 0 else None)
+
+        for name, mut in (("M1 파이썬 옛 판정", m1), ("M2 isspace 공백", m2), ("M3 timeout 내림", m3), ("M4 matcher 무시", m4),
+                          ("R2M1 유니코드 공백 구분 허용", r1), ("R2M2 matcher 아무 값", r2), ("R2M3 같은 글자 반복 정리", r3),
+                          ("R2M4 경로 전체 소문자", r4), ("R2M5 잠금 없이 정리", r5), ("R2M6 소수·큰 수 timeout 자격", r6),
+                          ("R2M7 writer 글자 꼴 검사 없음", r7)):
             mut()
             sink = []
             sub = tempfile.mkdtemp(prefix="hookdedupe-m-")
@@ -281,6 +413,8 @@ def main():
                 shutil.rmtree(sub, ignore_errors=True)
                 PF._hook_cmd_accepts, PF._win_hook_argv, PF._win_dedupe_variants_in = orig_accepts, orig_argv, orig_dedupe
                 PF._RUST_WHITESPACE = orig_ws
+                PF._win_path_arg_norm, PF._hook_obj_timeout, PF._settings_rmw = orig_norm, orig_to, orig_rmw
+                PF._win_writer_form = orig_wf
             mutants.append((name, sink))
             check("%s → 붉음" % name, bool(sink), repr(sink[:2]))
     finally:

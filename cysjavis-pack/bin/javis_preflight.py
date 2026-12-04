@@ -1282,11 +1282,13 @@ def _win_hook_argv(cmd):
                 return None
             else:
                 cur.append(c)
-        elif c in _RUST_WHITESPACE:
+        elif c in " \t":
             if in_tok:
                 out.append("".join(cur))
                 cur, in_tok = [], False
             last_close = False
+        elif c in _RUST_WHITESPACE:
+            return None   # r2(codex r1 BLOCK 1): 따옴표 밖 구분자는 ASCII 공백·탭만 — 그 밖 유니코드 공백 = 판정 불가
         elif c == '"':
             if last_close:
                 return None   # 조각끼리 붙음
@@ -1308,13 +1310,16 @@ def _win_hook_argv(cmd):
 
 
 def _win_path_arg_norm(tok):
-    """Rust `windows_path_arg_norm`: `\\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · 소문자(인자 안 공백·따옴표 글자 보존)."""
+    """Rust `windows_path_arg_norm`: `\\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · **드라이브 글자만** 소문자(r2 · codex r1 BLOCK 4 —
+    나머지 대소문자·인자 안 공백·따옴표 글자는 보존)."""
     t = tok.replace("\\", "/")
     if t.startswith("//?/"):
         t = t[4:]
     if len(t) >= 3 and t[0] == "/" and ("a" <= t[1] <= "z" or "A" <= t[1] <= "Z") and t[2] == "/":
         t = t[1] + ":" + t[2:]
-    return t.lower()
+    if len(t) >= 2 and ("a" <= t[0] <= "z" or "A" <= t[0] <= "Z") and t[1] == ":":
+        return t[0].lower() + t[1:]
+    return t
 
 
 def _win_cmd_norm2(cmd):
@@ -1354,12 +1359,34 @@ def _win_launcher_variants_in(data, event, script_path, candidates, isfile):
     return out
 
 
+_U64_MAX = 2 ** 64 - 1
+
+
+def _win_writer_form(cmd):
+    """Rust `windows_writer_form` 와 같은 결과: 우리 writer 가 실제로 써 온 글자 꼴(`<런처> "<스크립트>"`)인가 — 정리 자격 전용(r2 · master#df5fcb7a)."""
+    if not isinstance(cmd, str):
+        return False
+    if cmd.startswith('"'):
+        i = cmd.find('"', 1)
+        if i < 0 or " " not in cmd[1:i]:
+            return False
+        launcher, rest = cmd[1:i], cmd[i + 1:]
+    else:
+        i = cmd.find(" ")
+        if i < 0:
+            return False
+        launcher, rest = cmd[:i], cmd[i:]
+    launcher_ok = launcher == "bash" or ("\\" not in launcher and '"' not in launcher and launcher.endswith("/bin/bash.exe"))
+    if not (rest.startswith(' "') and rest.endswith('"') and len(rest) >= 3):
+        return False
+    script = rest[2:-1]
+    return launcher_ok and bool(script) and '"' not in script and "\\" not in script and not script.startswith("//?/")
+
+
 def _hook_obj_timeout(h):
-    """Rust `hook_entry_timeout`: 정수 ≥0 그대로 · 실수 ≥0 는 버림 정수 · 그 밖(bool·음수·문자 등) = None."""
+    """r2(codex r1 REVISE): 정리 자격 timeout = 음이 아닌 정수(Rust `as_u64` 와 같은 범위 0..=u64 최댓값)만 · 그 밖 None."""
     v = h.get("timeout") if isinstance(h, dict) else None
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    return int(v) if v >= 0 else None
+    return v if type(v) is int and 0 <= v <= _U64_MAX else None
 
 
 def _win_dedupe_variants_in(arr, variants, keep_pref):
@@ -1371,9 +1398,9 @@ def _win_dedupe_variants_in(arr, variants, keep_pref):
         if not isinstance(h, dict) or h.get("type") != "command":
             return False
         c = h.get("command")
-        if not isinstance(c, str) or c not in variants:
+        if not isinstance(c, str) or c not in variants or not _win_writer_form(c):
             return False
-        if "timeout" in h and (isinstance(h["timeout"], bool) or not isinstance(h["timeout"], (int, float))):
+        if "timeout" in h and _hook_obj_timeout(h) is None:
             return False
         return all(k in ("type", "command", "timeout") for k in h)
 
@@ -1382,7 +1409,9 @@ def _win_dedupe_variants_in(arr, variants, keep_pref):
         hs = e.get("hooks") if isinstance(e, dict) else None
         if not isinstance(hs, list):
             continue
-        key = (True, json.dumps(e["matcher"], sort_keys=True, ensure_ascii=False)) if "matcher" in e else (False, None)
+        if "matcher" in e and not isinstance(e["matcher"], str):
+            continue   # r2(codex r1 BLOCK 2): matcher 자격 = 없음 또는 문자열뿐 · 비교 = 문자열 동등
+        key = e.get("matcher")
         for hi, h in enumerate(hs):
             if not eligible(h):
                 continue
@@ -1394,15 +1423,22 @@ def _win_dedupe_variants_in(arr, variants, keep_pref):
                 groups.append((key, [(ei, hi)]))
     drop, raise_ = set(), []
     for _key, pos in groups:
-        if len(pos) < 2:
+        # r2(codex r1 BLOCK 3): 서로 다른 런처 표기 2가지 이상일 때만 · 지움 = 남길 줄과 글자가 다른 줄뿐(같은 글자 반복은 남김)
+        launchers = []
+        for p in pos:
+            a = _win_hook_argv(arr[p[0]]["hooks"][p[1]]["command"])
+            if a and a[0] not in launchers:
+                launchers.append(a[0])
+        if len(launchers) < 2:
             continue
         keep = next((p for p in pos if arr[p[0]]["hooks"][p[1]]["command"] == keep_pref), pos[0])
+        keep_cmd = arr[keep[0]]["hooks"][keep[1]]["command"]
         ts = [t for t in (_hook_obj_timeout(arr[p[0]]["hooks"][p[1]]) for p in pos) if t is not None]
         if ts:
             k = _hook_obj_timeout(arr[keep[0]]["hooks"][keep[1]])
             if k is None or k < max(ts):
                 raise_.append((keep, max(ts)))
-        drop.update(p for p in pos if p != keep)
+        drop.update(p for p in pos if arr[p[0]]["hooks"][p[1]]["command"] != keep_cmd)
     if not drop:
         return 0
     for (ei, hi), t in raise_:
@@ -2262,7 +2298,7 @@ def resolve_registration_targets():
 #   ③파싱 실패 = 거부(빈 dict 로 대체 금지) ④최초 1회 백업 보존 ⑤mkstemp+replace 원자 교체.
 #   락 사용 불가(백엔드 부재)여도 **쓰기는 진행**한다 — 직렬화 상실은 열화이고, 등록 자체를
 #   포기하면 훅이 사라진다(가용성 우선·조용하지 않게 사유를 반환값에 싣지 않고 stderr 로 남긴다).
-def _settings_rmw(settings_path, mutate, indent=2):
+def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
     """settings.json 을 락 아래에서 읽고-바꾸고-원자적으로 쓴다.
 
     `mutate(data) -> None|str` : data(dict)를 제자리 수정. 문자열을 반환하면 그 사유로 중단(무쓰기).
@@ -2277,15 +2313,21 @@ def _settings_rmw(settings_path, mutate, indent=2):
         except OSError as e:
             return "설정 디렉터리 생성 실패: %s (%s)" % (d, e)
     lock = None
+    if require_lock and _lock is None:
+        return "javis_lock 없음(잠금 불가) — 이번 런 건너뜀: %s" % settings_path
     if _lock is not None:
         try:
             lock = _lock.FileLock(settings_path + ".cys-lock", owner="preflight-settings",
                                   blocking=True, timeout=10.0, soft=True)
             lock.acquire()
+            if lock.status != _lock.ACQUIRED and require_lock:
+                return "settings 락 미획득(%s) — 이번 런 건너뜀: %s" % (lock.status, settings_path)
             if lock.status != _lock.ACQUIRED:
                 sys.stderr.write("[preflight] settings 락 미획득(%s: %s) — 직렬화 없이 진행: %s\n"
                                  % (lock.status, lock.detail, settings_path))
         except Exception as e:      # 락 인프라 고장이 등록을 죽이지 않는다
+            if require_lock:
+                return "settings 락 사용 불가(%s) — 이번 런 건너뜀: %s" % (e, settings_path)
             sys.stderr.write("[preflight] settings 락 사용 불가(%s) — 직렬화 없이 진행\n" % e)
             lock = None
     try:
@@ -3119,7 +3161,8 @@ class Preflight:
                 notes.extend(_win_dedupe_settings_data(data, names))
                 return None if notes else "noop"
 
-            err = _settings_rmw(t, _mutate)
+            # r2(codex r1 BLOCK 5): 지우는 단계는 공용 잠금을 못 잡으면 이번 런 건너뜀(다음 런에 다시) — 등록 쪽 무잠금 계속은 종전 그대로.
+            err = _settings_rmw(t, _mutate, require_lock=True)
             if err and err != "noop":
                 sys.stderr.write("[preflight] ⚠ 런처 표기 중복 훅 정리 건너뜀: %s — %s\n" % (t, err))
             elif notes:

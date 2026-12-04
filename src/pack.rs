@@ -1020,12 +1020,16 @@ fn windows_hook_argv(cmd: &str) -> Option<Vec<String>> {
                 '\\' if matches!(chars.get(i + 1), Some('"') | Some('\\') | None) => return None,
                 _ => cur.push(c),
             }
-        } else if c.is_whitespace() {
+        } else if c == ' ' || c == '\t' {
             if in_tok {
                 out.push(std::mem::take(&mut cur));
                 in_tok = false;
             }
             last_close = false;
+        } else if c.is_whitespace() {
+            // ★1.1.22 hookdedupe r2(codex r1 BLOCK 1): 따옴표 밖 구분자는 ASCII 공백·탭만 — U+3000·NBSP·줄바꿈·수직 공백 등은
+            //   셸마다 구분자인지가 갈린다 → 판정 불가(= 인정 안 함 · 등록기는 정상 줄을 따로 붙이고 정리기는 무접촉).
+            return None;
         } else if c == '"' {
             if last_close {
                 return None; // 조각끼리 붙음
@@ -1055,7 +1059,9 @@ fn windows_hook_argv(cmd: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// 윈 경로 인자 하나의 표기 정규화(`\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · 소문자) — 인자 **안**의 공백·따옴표 글자는 보존.
+/// 윈 경로 인자 하나의 표기 정규화(`\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · **드라이브 글자만** 소문자) — 인자 **안**의 공백·따옴표
+/// 글자와 나머지 대소문자는 보존. ★1.1.22 hookdedupe r2(codex r1 BLOCK 4): 전체 소문자 접기 폐지 — 대소문자 구분 폴더(case-sensitive
+/// 디렉터리)에선 `C:/P/…` 와 `C:/p/…` 가 다른 파일이다. 우리 writer 가 내는 대소문자 차이는 드라이브 글자뿐(설계 메모 §8).
 fn windows_path_arg_norm(tok: &str) -> String {
     let t = tok.replace('\\', "/");
     let t = t.strip_prefix("//?/").unwrap_or(&t);
@@ -1065,7 +1071,11 @@ fn windows_path_arg_norm(tok: &str) -> String {
     } else {
         t.to_string()
     };
-    t.to_lowercase()
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return format!("{}{}", t[..1].to_ascii_lowercase(), &t[1..]);
+    }
+    t
 }
 
 /// 같은 스크립트가 **인정 런처**로 등록된 command 원문 **전부**(설정 순서 · 순수). 인정 = 인자가 정확히
@@ -1243,15 +1253,44 @@ fn raise_hook_timeout_in(
     changed
 }
 
+/// ★1.1.22 hookdedupe r2(master#df5fcb7a): 우리 writer 가 **실제로 써 온 글자 꼴**인가(순수 · 정리 자격 전용 · 인정 판정엔 안 씀).
+/// 꼴 = `<런처> "<스크립트>"` 한 칸 띄움 · 런처 = `bash` 또는 정슬래시 `…/bin/bash.exe`(공백 없으면 맨 · 있으면 큰따옴표 ·
+/// [`windows_hook_launcher_from`] 과 같은 규칙) · 스크립트 = 역슬래시·큰따옴표 없음 · `//?/` 접두 없음. 그 밖(런처 따옴표 `"bash"` ·
+/// 뒤·앞 공백 · 따옴표 없는 스크립트 · 역슬래시)은 사람 손이 닿은 줄로 보고 무접촉. 옛 미따옴표 writer(61dd04ab8 · 07-02 하루)는
+/// 역슬래시 맨 경로라 애초에 인정되지 않는다(설계 메모 §8).
+fn windows_writer_form(cmd: &str) -> bool {
+    let (launcher, rest) = if let Some(r) = cmd.strip_prefix('"') {
+        let Some(i) = r.find('"') else { return false };
+        let l = &r[..i];
+        if !l.contains(' ') {
+            return false;
+        }
+        (l, &r[i + 1..])
+    } else {
+        let Some(i) = cmd.find(' ') else { return false };
+        (&cmd[..i], &cmd[i..])
+    };
+    let launcher_ok = launcher == "bash"
+        || (!launcher.contains('\\') && !launcher.contains('"') && launcher.ends_with("/bin/bash.exe"));
+    let Some(script) = rest.strip_prefix(" \"").and_then(|r| r.strip_suffix('"')) else { return false };
+    launcher_ok
+        && !script.is_empty()
+        && !script.contains('"')
+        && !script.contains('\\')
+        && !script.starts_with("//?/")
+}
+
 /// ★1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe · 설계 = 워커 폴더 DESIGN-hookdedupe.md): 이미 생긴 **윈 런처 표기 변형
 /// 중복 줄**을 한 줄로 줄인다(순수 · 1.1.21 G 는 더 붙이지 않을 뿐 이미 있는 2줄은 그대로 뒀다 → 훅이 두 번 돈다).
 ///
 /// 지우는 조건(전부 충족):
 ///  · `variants` = [`windows_launcher_variants_in`] 이 돌려준 원문 — 지금 팩의 이 스크립트 · 인정 런처 · 인자 정확히 둘.
 ///    unix 는 변형 판정이 늘 빈 목록이라 이 함수가 아무것도 하지 않는다(맥·리눅스 동작 무변).
-///  · hook 객체 키가 `type`(="command") · `command` · `timeout`(수) 뿐 — 다른 키가 하나라도 있으면 사람 손이 탄 줄로 보고 무접촉.
-///  · 같은 이벤트 · 같은 matcher(엔트리 `matcher` 값이 JSON 으로 같음 · 키 없음 ≠ `""`) 안에 그런 객체가 **2개 이상**.
-/// 남기는 줄 = 그룹 안 `keep_pref`(이 프로세스의 소망 글자)와 바이트 같은 첫 줄 · 없으면 설정 순서 첫 줄.
+///  · hook 객체 키가 `type`(="command") · `command` · `timeout`(음이 아닌 정수 · u64) 뿐 — 다른 키·소수·큰 수가 있으면 무접촉(r2).
+///  · 같은 이벤트 · 같은 matcher(엔트리 `matcher` 가 **없음 또는 문자열**이고 바이트 같음 · 키 없음 ≠ `""` · 그 밖 타입 = 무접촉 · r2).
+///  · 그 무리에 **서로 다른 런처 표기가 2가지 이상**(r2) — 같은 글자 반복만 있으면 무접촉.
+/// 남기는 줄 = 그룹 안 `keep_pref`(이 프로세스의 소망 글자)와 바이트 같은 첫 줄 · 없으면 설정 순서 첫 줄 ·
+/// 지우는 줄 = 남길 줄과 **글자가 다른** 줄뿐(남길 줄과 같은 글자 반복은 남긴다 · r2).
 /// 남긴 줄의 `timeout` = 그룹 최댓값까지 **올리기만**(사용자가 다른 줄에 올려 둔 값 보존 · 내리지 않음 · 그룹에 timeout 이 없으면 무접촉).
 /// 지운 뒤 hook 이 0개가 된 엔트리는 엔트리 키가 `hooks`·`matcher` 뿐일 때만 엔트리째 뺀다.
 /// 반환 = 지운 hook 객체 수(0 = 무변).
@@ -1268,18 +1307,24 @@ fn dedupe_launcher_variants_in(
     else {
         return 0;
     };
+    // r2(codex r1 REVISE): timeout 자격 = 음이 아닌 정수(u64)뿐 — 소수·u64 밖 큰 수·문자 = 무접촉(옮기다 값이 내려가지 않게).
     let eligible = |h: &serde_json::Value| -> bool {
         let Some(o) = h.as_object() else { return false };
         o.get("type").and_then(|t| t.as_str()) == Some("command")
-            && o.get("command").and_then(|c| c.as_str()).is_some_and(|c| variants.iter().any(|v| v == c))
-            && o.get("timeout").is_none_or(|t| t.is_number())
+            && o.get("command").and_then(|c| c.as_str()).is_some_and(|c| variants.iter().any(|v| v == c) && windows_writer_form(c))
+            && o.get("timeout").is_none_or(|t| t.is_u64())
             && o.keys().all(|k| matches!(k.as_str(), "type" | "command" | "timeout"))
     };
-    // (matcher 값, [(엔트리 번호, hook 번호)]) — 설정 순서
-    let mut groups: Vec<(Option<serde_json::Value>, Vec<(usize, usize)>)> = Vec::new();
+    // (matcher 문자열 · 없음 = None, [(엔트리 번호, hook 번호)]) — 설정 순서.
+    // r2(codex r1 BLOCK 2): matcher 자격 = 없음 또는 문자열뿐(수·불리언·배열·객체 = 그 엔트리 무접촉) · 비교 = 문자열 바이트 동등.
+    let mut groups: Vec<(Option<String>, Vec<(usize, usize)>)> = Vec::new();
     for (ei, e) in arr.iter().enumerate() {
         let Some(hs) = e.get("hooks").and_then(|v| v.as_array()) else { continue };
-        let m = e.get("matcher").cloned();
+        let m = match e.get("matcher") {
+            None => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => continue,
+        };
         for (hi, h) in hs.iter().enumerate() {
             if !eligible(h) {
                 continue;
@@ -1293,17 +1338,28 @@ fn dedupe_launcher_variants_in(
     let mut drop: Vec<(usize, usize)> = Vec::new();
     let mut raise: Vec<((usize, usize), u64)> = Vec::new();
     for (_, pos) in &groups {
-        if pos.len() < 2 {
+        let cmd = |p: &(usize, usize)| arr[p.0]["hooks"][p.1]["command"].as_str().unwrap_or_default().to_string();
+        // r2(codex r1 BLOCK 3): 무리 자격 = **서로 다른 런처 표기가 2가지 이상** — 글자가 완전히 같은 줄의 반복(사용자가 일부러 넣었을 수
+        //   있음 · 문서상 같은 핸들러는 한 번)만 있는 무리는 무접촉. 지우는 줄 = 남길 줄과 글자가 다른 줄뿐(같은 글자 반복은 남김).
+        let mut launchers: Vec<String> = Vec::new();
+        for p in pos {
+            if let Some(l) = windows_hook_argv(&cmd(p)).and_then(|a| a.into_iter().next()) {
+                if !launchers.contains(&l) {
+                    launchers.push(l);
+                }
+            }
+        }
+        if launchers.len() < 2 {
             continue;
         }
-        let cmd = |p: &(usize, usize)| arr[p.0]["hooks"][p.1]["command"].as_str().unwrap_or_default().to_string();
         let keep = *pos.iter().find(|p| cmd(p) == keep_pref).unwrap_or(&pos[0]);
-        if let Some(t) = pos.iter().filter_map(|p| hook_entry_timeout(&arr[p.0]["hooks"][p.1])).max() {
-            if hook_entry_timeout(&arr[keep.0]["hooks"][keep.1]).is_none_or(|k| k < t) {
+        let keep_cmd = cmd(&keep);
+        if let Some(t) = pos.iter().filter_map(|p| arr[p.0]["hooks"][p.1].get("timeout").and_then(|t| t.as_u64())).max() {
+            if arr[keep.0]["hooks"][keep.1].get("timeout").and_then(|t| t.as_u64()).is_none_or(|k| k < t) {
                 raise.push((keep, t));
             }
         }
-        drop.extend(pos.iter().filter(|p| **p != keep));
+        drop.extend(pos.iter().filter(|p| cmd(p) != keep_cmd));
     }
     if drop.is_empty() {
         return 0;
@@ -8723,10 +8779,16 @@ mod tests {
         assert!(ok(&["bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
         // ③ 표기 변형: 역슬래시(큰따옴표 안)·소문자 드라이브·따옴표 런처·MSYS /c/ 스크립트
         assert!(ok(
+            &["\"c:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe\" \"c:\\Users\\user\\.cys\\pack\\hooks\\session-start.sh\""],
+            &only_bundled
+        ));
+        assert!(ok(&["bash \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
+        // ③″ 1.1.22 hookdedupe r2(codex r1 BLOCK 4): 드라이브 글자 밖 대소문자 차이 = 다른 경로(대소문자 구분 폴더) → 인정 안 함
+        assert!(!ok(
             &["\"c:\\users\\user\\appdata\\local\\cys\\runtime\\git\\bin\\bash.exe\" \"C:\\USERS\\user\\.cys\\pack\\hooks\\session-start.sh\""],
             &only_bundled
         ));
-        assert!(ok(&["BASH \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
+        assert!(!ok(&["BASH \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
         // ③′ G 6R: 셸마다 인자가 갈리는 표기 = 인정 안 함(따옴표 밖 역슬래시 = bash 가 먹음 · 홑따옴표 = cmd 가 글자로 넘김)
         assert!(!ok(&["bash C:\\USERS\\user\\.cys\\pack\\hooks\\session-start.sh"], &only_bundled));
         assert!(!ok(&["BASH '/c/Users/user/.cys/pack/hooks/session-start.sh'"], &only_bundled));
@@ -8786,7 +8848,8 @@ mod tests {
         };
         let sp = "C:/Users/user/A B/.cys/pack/hooks/session-start.sh";
         assert!(ok(sp, &["bash \"C:/Users/user/A B/.cys/pack/hooks/session-start.sh\""]));
-        assert!(ok(sp, &["bash \"C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh\""]));
+        assert!(ok(sp, &["bash \"c:\\Users\\user\\A B\\.cys\\pack\\hooks\\session-start.sh\""]));
+        assert!(!ok(sp, &["bash \"C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh\""])); // r2: 대소문자 = 다른 경로
         assert!(!ok(sp, &["bash 'C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh'"])); // 6R: 홑따옴표
         // 반례 ① 경로를 두 인자로 쪼갬(= C:/Users/user/A 실행 + 꼬리 인자)
         assert!(!ok(sp, &["bash \"C:/Users/user/A\" \"B/.cys/pack/hooks/session-start.sh\""]));
@@ -9168,7 +9231,7 @@ mod tests {
             assert_eq!(got, want, "variants {}", v["name"]);
             n += 1;
         }
-        assert_eq!(n, 27, "표 행 수가 바뀌면 이 숫자도 함께(조용한 빈 표 방지)");
+        assert_eq!(n, 34, "표 행 수가 바뀌면 이 숫자도 함께(조용한 빈 표 방지)");
         // 정리 표(master#50620bb9 · 파이썬 `_win_dedupe_variants_in` 과 같은 결과)
         let mut d = 0;
         for v in t["dedupe"].as_array().unwrap() {
@@ -9179,7 +9242,56 @@ mod tests {
             assert_eq!(root["hooks"]["E"], v["after"], "dedupe {}", v["name"]);
             d += 1;
         }
-        assert_eq!(d, 15, "정리 표 행 수");
+        assert_eq!(d, 33, "정리 표 행 수");
+        // r2(master#df5fcb7a): 우리 writer 글자 꼴 표
+        let mut w = 0;
+        for v in t["writer_form"].as_array().unwrap() {
+            assert_eq!(windows_writer_form(v[0].as_str().unwrap()), v[1].as_bool().unwrap(), "writer_form {:?}", v[0]);
+            w += 1;
+        }
+        assert_eq!(w, 21, "writer 꼴 표 행 수");
+    }
+
+    /// r2 K1(907 재현 · codex r1 BLOCK 1): 같은 엔트리 [bash+U+3000+"<훅>", 데몬 꼴] — 어느 writer 가 돌아도 **실제로 도는 줄
+    /// (데몬 꼴)이 남는다**(0줄 금지) · U+3000 줄은 무접촉(사람 손 줄) · 새 줄도 붙지 않음(데몬 꼴 = 인정 변형).
+    #[test]
+    fn hookdedupe_k1_unicode_space_never_leaves_zero_runnable() {
+        let td = hd_dir("k1");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let rb = script("role-bootstrap.sh");
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let weird = format!("bash\u{3000}\"{}\"", rb.display());
+        let daemon = windows_hook_command(HD_L, &rb);
+        let p = td.join("settings.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": weird, "timeout": t},
+            {"type": "command", "command": daemon, "timeout": t}
+        ]}]}}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        let seat = |s: &str| windows_hook_command("bash", &script(s));
+        let one = [DesiredHook { ..AWAKENING_HOOKS[1] }];
+        // 소망 = U+3000 줄과 같은 글자여도(최악) 그 줄은 자격이 없어 남길 줄이 될 수 없다
+        let weird_pref = |_: &str| weird.clone();
+        for (name, r) in [
+            ("Rust 좌석", merge_desired_hooks_core(&p, &one, &seat, &fixed)),
+            ("Rust 최악 소망", merge_desired_hooks_core(&p, &one, &weird_pref, &fixed)),
+            ("Rust 재조정", retune_registered_hook_timeouts_core(&p, &pack, &one, &fixed)),
+        ] {
+            r.unwrap();
+            let runnable = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh")
+                .iter()
+                .filter(|(_, h)| h["command"].as_str() == Some(daemon.as_str()))
+                .count();
+            assert!(runnable >= 1, "{name}: 도는 줄 0");
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "K1: 바이트 무변(무리 자격 없음 · 덧붙임 없음)");
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// 병합기: 같은 사건·같은 matcher 의 인정 런처 변형 2줄 → 1줄 · 남기는 줄 = 소망 글자 · timeout = 그룹 최댓값(내리지 않음) ·
@@ -9311,6 +9423,13 @@ mod tests {
             ("dead-launcher", serde_json::json!({"type": "command", "command": windows_hook_command("C:/nope/bash.exe", &ss)})),
             ("single-quote", serde_json::json!({"type": "command", "command": format!("bash '{ssd}'")})),
             ("type-prompt", serde_json::json!({"type": "prompt", "command": desired("session-start.sh")})),
+            // r2(codex r1) 좁히기 6 의 무접촉 검체
+            ("r2-1-ideographic-space", serde_json::json!({"type": "command", "command": format!("bash\u{3000}\"{ssd}\"")})),
+            ("r2-1-nbsp", serde_json::json!({"type": "command", "command": format!("bash\u{a0}\"{ssd}\"")})),
+            ("r2-3-identical", a.clone()),
+            ("r2-4-case-only-path", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/hooks/", "/PACK/hooks/"))})),
+            ("r2-6-float-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": 600.9})),
+            ("r2-6-huge-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": 18446744073709551616.0f64})),
         ];
         for (name, b) in cases {
             let p = td.join(format!("{name}.json"));
@@ -9320,6 +9439,19 @@ mod tests {
             assert!(r.is_empty(), "{name}: {r:?}");
             assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
         }
+        // r2-2: matcher 가 문자열이 아니면(수·불리언·배열·객체·null) 그 엔트리 무접촉 — 같은 값끼리여도
+        for m in [serde_json::json!(0.0), serde_json::json!(true), serde_json::json!(["x"]), serde_json::json!({"a": 1}), serde_json::Value::Null] {
+            let p = td.join("matcher-nonstring.json");
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [
+                {"matcher": m.clone(), "hooks": [a.clone()]},
+                {"matcher": m.clone(), "hooks": [{"type": "command", "command": desired("session-start.sh")}]}
+            ]}}))
+            .unwrap();
+            std::fs::write(&p, &body).unwrap();
+            assert!(merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap().is_empty(), "{m}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "r2-2 matcher {m}: 바이트 무변");
+        }
+        // r2-5 는 파이썬 정리 단계 전용(잠금 못 잡으면 건너뜀) — test_hook_win_variant.py D6
         // 다른 matcher(없음 vs "") = 다른 그룹 → 무변
         let p = td.join("matcher.json");
         let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [

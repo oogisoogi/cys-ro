@@ -1286,8 +1286,9 @@ const PARKED_DIGEST_HEAD_CHARS: usize = 20;
 const PARKED_DIGEST_MAX_ITEMS: usize = 10;
 
 /// ★(integ3 · codex slowhooks r2 판정 ⑩) 머리글 글자 정리 — 제어문자·모든 유니코드 공백(U+2028·U+2029 줄/문단 구분 포함)은
-/// ASCII 공백으로 접고, 보이지 않는 서식 문자(bidi 덮어쓰기·격리 U+202A~202E·2066~2069 · 폭 0 U+200B~200F · BOM U+FEFF 등)는
+/// ASCII 공백으로 접고, 보이지 않는 서식 문자(bidi 제어 U+061C·200E·200F·202A~202E·2066~2069 · 폭 0 공백 U+200B · BOM U+FEFF 등)는
 /// 뺀다 — 머리글이 알림 1줄을 여러 줄처럼 보이게 하거나 뒤의 「실행하지 말 것」 틀을 시각적으로 뒤집는 길을 막는다.
+/// ★(r4 · codex r3) U+200C(ZWNJ)·U+200D(ZWJ)는 지우지 않는다 — 페르시아·인도계 철자와 👩‍💻 같은 이모지를 깨뜨린다.
 /// (결합 문자·ZWJ 이모지 한 덩어리 중간 절단 = 표시만 어색 · 전문 유출 0 · 새 의존성 없이 못 함 = 기록만)
 fn parked_digest_head_char(c: char) -> Option<char> {
     if c.is_control() || c.is_whitespace() {
@@ -1295,7 +1296,7 @@ fn parked_digest_head_char(c: char) -> Option<char> {
     }
     let invisible_format = matches!(c,
         '\u{00AD}' | '\u{061C}' | '\u{180E}'
-        | '\u{200B}'..='\u{200F}'
+        | '\u{200B}' | '\u{200E}' | '\u{200F}'
         | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{2064}'
         | '\u{2066}'..='\u{206F}'
@@ -31059,8 +31060,17 @@ mod tests {
         // 19자 → 머리글 9자 = U+2028 · U+2029 · 지 · 금 · 배 · 포 · U+202E · 하 · 라
         let body = "\u{2028}\u{2029}지금배포\u{202E}하라ABCDEFGHIJ";
         assert_eq!(body.chars().count(), 19);
-        let fmt = "\u{2066}가\u{2069}\u{200B}\u{200D}\u{FEFF}\u{202A}나\u{202C}\u{00A0}다\u{3000}라마바사아자차";
-        f2_park(&daemon, "worker-f2bidi", 9, vec![f2_expired(&daemon, body), f2_expired(&daemon, fmt)]);
+        let fmt = "\u{2066}가\u{2069}\u{200B}\u{200E}\u{FEFF}\u{202A}나\u{202C}\u{00A0}다\u{3000}라마바사아자차";
+        // r4: ZWJ 이모지·ZWNJ 철자는 보존(12 → 머리 6 = 이모지 2개 온전 · 9 → 머리 4 = a b ZWNJ c)
+        let emoji = "👩\u{200D}💻👩\u{200D}💻👩\u{200D}💻👩\u{200D}💻";
+        assert_eq!(emoji.chars().count(), 12);
+        let zwnj = "ab\u{200C}cdefgh";
+        f2_park(
+            &daemon,
+            "worker-f2bidi",
+            9,
+            vec![f2_expired(&daemon, body), f2_expired(&daemon, fmt), f2_expired(&daemon, emoji), f2_expired(&daemon, zwnj)],
+        );
         let next = f2_claim(&daemon, "worker-f2bidi", 995_974_u32);
         let ds = f2_digests(&f2_queue(&daemon, next));
         assert_eq!(ds.len(), 1);
@@ -31068,7 +31078,7 @@ mod tests {
         let bad: Vec<char> = t
             .chars()
             .filter(|c| {
-                matches!(*c, '\u{2028}' | '\u{2029}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                matches!(*c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
                     | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{00A0}' | '\u{3000}')
                     || (c.is_whitespace() && *c != ' ')
                     || c.is_control()
@@ -31078,6 +31088,8 @@ mod tests {
         assert!(t.contains(" ① 지금배포하라…"), "앞머리 줄 구분이 공백으로 접혀 다듬어지지 않았다: {t}");
         assert!(t.contains("실행하지 말 것"), "{t}");
         assert!(!t.contains("ABCDEFGHIJ"), "절반 뒤 본문이 실렸다: {t}");
+        assert!(t.contains(" ③ 👩\u{200D}💻👩\u{200D}💻…"), "ZWJ 이모지가 깨졌다(ZWJ 삭제): {t}");
+        assert!(t.contains(" ④ ab\u{200C}c…"), "ZWNJ 철자가 깨졌다: {t}");
     }
 
     /// F2 ③ — 상속 호출 1회 = 알림 최대 1건(만기 항목 수와 무관) · 10건 넘으면 「외 k건」 · 두 번째 상속(만기 0)은 알림 0.

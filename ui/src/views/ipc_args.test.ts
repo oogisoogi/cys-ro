@@ -239,8 +239,13 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · 통합(TICKET=cysr-1122-integ-1202 · fix/1122-integ = exitcode·win·agora-path·gates 합침): state e4b2a9d9… → f62c7584…(exitcode 근거 3 + win 근거 4 합친 바이트 ·
   //     gates·agora-path 는 두 파일 미접촉) · handlers ade7a72f… 그대로 · v1.1.21 → 통합 머리 대조 = 바뀐 함수 dispatch_method(surface.list 갈래)·create_surface_core(근거 3)
   //     · run_health_rules·default_health_rules·시험 2(근거 4) · 새 자유 함수 4 · `"surface.send_text" => {` 갈래 55,492자 = 838f24421 바이트 동일.
+  //   ★옮긴 근거 5(TICKET=cysr-1122-slowhooks F2 r2 · handlers ade7a72f… → 245e63bacca5f308… · state.rs 그대로):
+  //   · 함수 단위(7fa7bfc5e → fix/1122-slowhooks · 838 → 850): 본문이 바뀐 기존 함수 = inherit_parked_queue(주차 만기 알림 1줄 적재 호출 2곳 · 주석)
+  //     + 기존 시험 2(d7_parked_expiry_is_per_entry_… · d7_expired_parked_queue_is_dropped_…) · 새 함수 = parked_expired_digest_text · push_parked_expired_digest
+  //     · 시험 픽스처·시험 10 · 사라진 함수 0 · 이름에 send·write·inject·submit 든 함수 중 바뀐·새 것 0 · diff 줄 중 그 낱말 0.
+  //   · `"surface.send_text" => {` 갈래 본문 = 7fa7bfc5e 바이트 동일(대조 스크립트 = 줄머리부터 같은 들여쓰기 닫는 `}` 까지) → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "ade7a72fd86e07825e100a187622dfeacb1ad93ae5c866b7e3317927ada2e384",
+    "src/bin/cysd/handlers.rs": "245e63bacca5f30880d60c88e92768c609abd5dde06a77a7ba60779b8f364b2f",
     "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

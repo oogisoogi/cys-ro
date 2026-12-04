@@ -1,0 +1,242 @@
+# DESIGN-slowhooks — 느린 기기에서 총괄이 통째로 멈추지 않게 (TICKET=cysr-1122-slowhooks)
+
+- 가지: `fix/1122-slowhooks` · 머리 7fa7bfc5e(= origin/fix/1122-integ) · 작업트리 `~/axdev/.wt/cys-1122-slowhooks` · push 0 · 통합 가지 합침 0(878 몫)
+- 겹침 점검: 아직 integ에 안 들어간 가지 11개(1122-win · v4 · agora-path · exitcode · autoupdate-gates · help-retry-pin · publish-buildid · ui-board · ui-main · busy-defer · usage-fable-bar)가 이번에 고칠 파일(hooks/role-bootstrap*.sh · commit-memory-nudge.sh · pack-guard.sh · _lib.sh · javis_preflight.py · src/pack.rs · MASTER_CORE.md · MASTER_DIRECTIVE.md)을 건드리는지 `git diff --name-only merge-base..가지`로 봤다 → **0건**.
+- 근거 보고: `~/axdev/workers/cysr-win-master-stall-1204/REPORT.md`(②·④)
+- 표기: 「관측」 = 실측·코드에서 읽은 것 · 「추정」 = 아직 재지 않은 것
+
+## 0. 전제 (사용자 기기 원격 값이 오면 이 칸을 닫는다 — 지금은 모두 추정)
+
+| 전제 | 지금 | 닫을 값 |
+|---|---|---|
+| P1 그 기기에서 팩 python 1회 기동이 초 단위 이상 | 추정(5484b2ec rc124 4종 · core_inject가 RPC·잠금 0인데도 5초 초과) | 팩 python 빈 실행 초 |
+| P2 데몬 RPC는 정상 | 추정 | `cys ping` 초 |
+| P3 UserPromptSubmit 훅 5줄 = 팩 3 + 중복 2 | 추정 | settings.json 훅 줄 |
+| P4 복원 뒤 bootstrap이 어느 단계에서 분을 썼나 | 모름 | boot-last.json 단계 기록 |
+| P5′ **메모리 부족·절전**(12-04 10:01 원격 관측 「절전 모드 켜져 있음」(배터리) · 10:17 사용자 쪽 자비스 진단 화면 사진: 실장 5.8GB · 요구 17.8GB · 빈 메모리 0.2~0.3GB · 클로드 13개 ≈3.0GB · 엣지·화면 부품 ≈1.8GB · 크롬 ≈0.7GB · 11-24 뒤 완전 재시작 0) | 추정 — **P1(python 기동 느림)의 까닭 1순위 = 6GB 급 기기의 스왑 + 윈 11 절전 모드(배경·성능 제한)** · 백신은 뒤로 | 사용자 한 줄 측정(mem=free/total · py= · ping=) |
+| P5 **기기 환경 변화**(박사님 카톡 09:43~44: 「클로드도 PPT를 못 만들고 get… 으로 시작하는 것을 설치하라 했다 · 일반 클로드 사이트에서도」) | 추정 — 요며칠 사이 PC 환경(윈 업데이트·백신 격리/검사·PATH·런타임 파일 손실)이 바뀌었을 수 있다. 「일반 클로드 사이트」가 claude.ai 웹이면 PC와 무관하니 이 단서는 버린다 | 아래 「원격으로 볼 것」 |
+
+**원격으로 볼 것 제안(P5 · 기존 목록에 더함):**
+1. 윈 업데이트 날짜: `Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 8`. 12-01~02 근처에 업데이트가 있었는지 본다.
+2. 백신 종류와 검역·차단 기록: `Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct | Select-Object displayName` 으로 V3·알약 등 3자 백신이 있는지 보고, 있으면 그 백신의 검역 기록에 `AppData\Local\cys` 아래 파일이 있는지 본다. Defender면 `Get-MpThreatDetection | Select-Object -First 10`.
+3. 런타임 온전성: `& "$env:LOCALAPPDATA\cys\cys.exe" doctor --json`의 fail_ids(특히 `runtime-seal`) + `(Get-ChildItem -Recurse "$env:LOCALAPPDATA\cys\runtime\python" -File).Count`를 같은 판 정상 기기와 비교한다.
+
+## 1. R1 실측 — 느린 python 대역 (관측 · 이 맥)
+
+- **장치**: `CYS_PY` = 호출마다 기록하고 D초 잔 뒤 진짜 python을 실행하는 대역 · `cys` = 기록만 하는 가짜(데몬 무접촉) · `HOME`·`CYS_STATE_DIR` = 임시 폴더 · `timeout` = GNU처럼 `--version`에 답하는 래퍼(윈 Git Bash와 같은 갈래).
+- **조건**: 역할 master · 평범한 입력 「오늘 할 일 정리해 줘」 · Bash `ls -la`.
+- **대상**: integ 머리 훅 그대로.
+- 대역 스크립트: `/private/tmp/claude-501/s/142416320540/scratchpad/r1/run.sh`
+
+| 훅(사건) | python 기동 수 | D=0 | D=7초 | D=30초 | 비고 |
+|---|---|---|---|---|---|
+| role-bootstrap(UPS · 선언 600) | 2(hook-triage 상한 8 · **hook-gate 상한 없음**) + cys 3 | 1.5s | **14.5s** | **38.4s** | 선언이 아닌 입력에서도 매번 |
+| owner-desk(UPS · 10) | 1~2 | 0.5s | 7.6s | 38.3s(안쪽 8초에 rc124 · `took=9s` 뒤 python 1회 더 · 바깥 10초에서 하네스가 자름) | hook-errors.log 줄 관측 |
+| dept-chat-inject(UPS · 10) | 0(부서 낱말 없음) | 0.0s | 0.0s | — | |
+| directive-event-inject(PreToolUse Bash · 5) | 0(이 조건) | 0.0s | 0.0s | — | 사건 조건에서만 python |
+| role-capability-gate(PreToolUse 전 도구 · 15 · 조건부 등록) | 1 | 0.3s | 7.3s | — | 등록돼 있으면 도구마다 |
+| commit-memory-nudge(PostToolUse Bash · **선언 없음 = 600**) | 1 | 0.2s | 7.2s | — | git commit이 아니어도 매번 |
+
+**해석:**
+- 입력 1번 = 훅들이 동시에 돌므로(공식 문서) **가장 긴 role-bootstrap ≈ 8 + D초**다.
+- Bash 1번 = PreToolUse(capgate가 있으면 D) → 도구 → PostToolUse(nudge D) ≈ **2D초 + 도구 시간**이다.
+- D = 수십 초인 기기에서는 입력·도구마다 분 단위로 늘어난다. 그러면 턴이 안 끝나고, 사람 입력은 대기 줄에만 쌓인다(REPORT 순위 1과 맞음).
+
+## 2. F3 — 상한 없는 훅에 상한 + python 전 조기 종료
+
+- **바꿀 것 ①**: `hooks/commit-memory-nudge.sh` — `INPUT=$(cat)` 바로 뒤, python 파싱 **앞**에 bash 문자열 검사 1줄을 둔다: `case "$INPUT" in *'git commit'*) ;; *) exit 0 ;; esac`.
+- **같은 동작의 근거**:
+  - 종전에 python 경로가 무엇이든 출력하는 조건 = `tool_input.command`가 `git commit ` 또는 `git commit`으로 끝남.
+  - 그 문자열은 JSON에서 이스케이프되지 않는 글자(영문·공백)뿐이다. 그러므로 원문 JSON에 `git commit`이 없으면 python 경로도 반드시 `exit 0`이고 출력도 0이다.
+  - 원문에 있으면(다른 칸에 있어도) 종전 경로를 그대로 탄다.
+  - lane 재지정(`cys_lane_redirect`)은 그보다 앞이라 순서도 그대로다.
+- **바꿀 것 ②**: `javis_preflight.py` HOOK_TIMEOUT_S에 `("commit-memory-nudge.sh","PostToolUse"): 5` · `("pack-guard.sh","PostToolUse"): 10`(pack-guard = Write·Edit마다 상한 없는 python 최대 3회 `hooks/pack-guard.sh:19,39,74` · 걸리면 경고 문맥 1회가 빠짐 = fail-open).
+  - 키 부재 = 불충족이라(`hook_timeout_satisfied` :793-809) **기존 설치도 다음 `preflight --fix`에서 들어간다**(관측 · 코드).
+- **grill-*(gate·arm·count·stop)**: 표에 넣어도 **효과가 없다**. grill 등록 길(`javis_preflight.py:6043-6065` `_register_event_hook`)은 timeout을 넘기지 않고, `_event_hook_registered`는 timeout을 보지 않는다(관측).
+  - 넣으려면 그 길에 `hook_timeout_for` 배선 + 충족 판정이 필요하다 → 범위가 커진다.
+  - **권고: 이번엔 C28 두 줄만 · grill = 📌 다음**(나누는 까닭 = 등록 길 배선은 별 설계 · 실행 증거 = 위 :6043-6065).
+- **대조 시험(이름)**:
+  - `test_commit_nudge_early_exit_equivalence`: 입력 코퍼스(git commit -m · 끝이 git commit · --dry-run · `echo git commit` · stdout에만 git commit · 깨진 JSON · 빈 입력 · 한글·이모지)에서 **종전 스크립트와 새 스크립트의 stdout·rc가 바이트 같음**.
+  - `test_commit_nudge_no_python_without_commit`: 대역 기록 0줄.
+  - `test_hook_timeout_table_c28_nudge_packguard`.
+- **효과(추정 · 구현 뒤 R1로 다시 잼)**: Bash 1번당 python 기동 1회 감소 → D=7초에서 Bash당 ≈7초 감소.
+
+## 3. F4 — role-bootstrap의 상한 없는 호출
+
+| # | 자리(integ) | 언제 | 상한 걸리면 빠지는 것 | 안전한가 | 권고 |
+|---|---|---|---|---|---|
+| 1 | `role-bootstrap.sh:250` `cys hook user-prompt-submit --help` (**WIN 갈래**) | 입력마다 | 위임 프로브 음성 → 종전 본체로 감(윈 CI의 가짜 cys와 같은 길) | 예 | ⚠ 이 줄은 `WIN-BEGIN~WIN-END` **바이트 고정 블록**이다(test_hook_r34 WIN-0 핀 · 「윈 실기 증거 없는 변경을 윈 설치본에 싣지 않는다」 :243-246). 바꾸려면 핀 갱신 + 윈 실기 1회 → **master 판정** |
+| 2 | `role-bootstrap.sh:330` 같은 프로브(맥·리눅스 갈래) | 입력마다 | 같음 | 예 | 상한 3초(`cys_timeout_run 3`) |
+| 3 | `role-bootstrap-legacy.sh:635` `javis_detect.py hook-gate` | 입력마다(hook-triage 뒤) | rc 124 → 기존 `*)` 갈래 = **무발화** + `cys_hook_fail` 기록 + 선언처럼 보이면(`_maybe_declaration`) 「감지 실패 — 팀은 뜨지 않았다」 고지(:640-652) | 예 — 선언을 놓쳐도 그 사실이 master 문맥에 들어가고, 지침 폴백(스크립트 1회 실행)이 남는다. 거짓 「발화됨」은 생기지 않는다 | 상한 8초 |
+| 4 | legacy `:926` `javis_bootstrap.py lane-path boot_last` | 선언 발화 때만 | 통보문의 boot-last 경로 칸이 빈다(같은 줄이 이미 「판독 실패」 폴백을 가짐인지 구현 때 확인) | 예(안내 칸) | 상한 5초 |
+| 5 | legacy `:934` `javis_orchestra.py --note-team-roster` | 발화 때만 | 통보문의 팀 명단 칸 | 예(안내 칸) | 상한 5초 |
+| 6 | legacy `:1156` `javis_budget.py --note-check-window` | 발화 때만 | 통보문의 check 창 숫자 | 예(안내 칸) | 상한 5초 |
+| — | legacy `:794·:1024·:1130·:1172` `python -c` 통보 JSON 출력 | 발화·실패 때만 | **「[결정론 부트스트랩 발화됨]」 블록 자체**가 빠진다 → master가 스크립트를 다시 실행 → 싱글플라이트로 exit 11 | 손해가 커서 **상한을 걸지 않는다**(바깥 600초 안) | 범위 밖 |
+
+- **효과(추정)**: 입력 1번 최악이 `8 + D` → `8 + min(D, 8)` ≤ **16초**.
+- python 기동 **횟수**는 그대로 2다(hook-triage + hook-gate). 횟수까지 1로 줄이려면 hook-gate 판정을 hook-triage 배치에 합쳐야 한다 → 📌 다음(감지기 계약 변경 = 설계 관문).
+
+## 4. F1ⓐ — 복원 뒤 master가 bootstrap을 포그라운드로 돌리지 않게
+
+**자리**: `directives/MASTER_DIRECTIVE.md:83`(§0-A 표 2행) · `directives/MASTER_CORE.md:11`(CORE-MIN 3) · 같은 행이 `CEO_TEMPLATE.md:226`에 합성돼 있다.
+
+**문구안:**
+- **안 A(권고)**: 「그 블록이 없으면 `javis_bootstrap.py`를 **1회** 실행하되, 네 Bash 도구에 백그라운드 실행 기능이 있으면 그것으로 돌린다(Claude Code = `run_in_background: true`). 끝 알림이 오면 그 **최종 JSON만** 인용한다. 끝나기 전에는 위임·발주(launch-agent · task-prompt · next-action 착수)를 하지 않는다 — 오너 질문에는 답한다. 백그라운드 기능이 없는 에이전트는 종전대로 포그라운드 1회.」
+- **안 B**: 「`[RESTORE]`로 깨어났다면 부트를 다시 돌리지 않는다 — 자동 복원이 좌석을 이미 되살렸다. `javis_orchestra.py check` 1회(상한 60초)로 생존만 확인한다. exit 0이 아닐 때만 안 A로 부트한다.」
+  - 대가: 복원 글(`src/lib.rs:1165-1168` Rust)과 지침이 함께 바뀐다(두 벌 일치 시험 필요). 복원이 일부 좌석을 건너뛴 경우는 check 실패 → 안 A로 이어지므로 빠지지 않는다.
+
+**권고 = A 단독**(이번 판). 까닭:
+- 문구 1행 + CORE 1행 = 지침 길만 바뀌고 Rust 무변경.
+- B는 A 위에 쌓을 수 있다 → 📌 사용자 boot-last(P4)가 「check 반복」으로 나오면 B를 추가.
+
+**배경 부트 중 master가 다른 일을 시작하면:**
+
+| 상황 | 생기는 일 | 처리 |
+|---|---|---|
+| 좌석 미기동인데 워커 발주(launch-agent) | 부트의 `cys boot`와 겹쳐 같은 역할 두 좌석 · 부트 ⑤ check 판정 흔들림 | 문구로 금지(끝 알림 전 발주 금지). 기계 게이트 후보 = `javis_orchestra.py task-prompt` 의 **워커 생존 게이트**(이미 있음 · `javis_orchestra.py:2247-2253` cmd_task_prompt 「생존 게이트」)가 좌석 없으면 막는다. `assert-ready`는 **못 쓴다** — 마커가 이전 부트에서 남아 같은 판이면 통과한다(`javis_bootstrap.py:4299-4316` 관측) |
+| next-action 자율 착수 | 팀 없이 착수 | 문구 금지 + 임무 게이트(§0-C)는 그대로 |
+| 끝 알림이 안 옴(셸이 먼저 죽음 등) | master가 무한 대기 | 문구에 「15분 넘게 알림이 없으면 `javis_bootstrap.py status`로 판독」 |
+| 같은 부트를 또 실행 | 싱글플라이트 패자 exit 11 즉시 | 무해(관측 · 헤더 「skip은 즉시 반환」) |
+
+**의무 4줄(구현 증명 칸):**
+1. `python3 scripts/gen_ceo_template.py` 재합성 + `--check` GREEN
+2. `python3 cysjavis-pack/bin/tests/test_bootv2_doc_contract.py` exit 0
+3. `python3 cysjavis-pack/bin/tests/test_event_inject.py` exit 0(절 줄 범위 상수 갱신)
+4. **MASTER_CORE.md·CEO_CORE.md 머리 주석의 §0-A 절 해시·target_file_sha256 갱신** + preflight C82 · `test_core_inject.py` GREEN
+   - 4는 이번에 새로 찾은 칸이다. 해시가 어긋나면 core_inject가 요지 대신 원문 절을 싣는다(MASTER_CORE.md 머리 주석 「규칙」).
+
+## 5. F2 — 주차 큐 만기 (설계만 · 코드 0)
+
+**지금**: 좌석이 스스로 죽으면 큐를 역할에 주차한다. 새 좌석이 상속할 때 **처음 넣은 시각(enqueued_at) 기준 600초**를 넘은 항목은 `queue.dropped(parked_expired)` + 원장 묘비로 버린다(`cysd/state.rs:485` · `team.rs:601-602` · `handlers.rs:1209-1235`). **누구에게도 알리지 않는다** — alert_route에 이 사건을 고르는 줄이 없다(관측 · grep 0).
+
+| 안 | 사라지는 것 | 새로 생기는 위험 | 판단 |
+|---|---|---|---|
+| 0 현행 | 굶은 루틴 통째(54분 밀린 8건 → 전부) · 조용히 | 없음 | 손실이 안 보이는 것이 문제 |
+| A 주차 뒤 기준 | 손실 거의 0 | **때 지난 명령**(54분 전 「지금 X 해」) · 그사이 스케줄이 같은 루틴을 다시 넣었으면 **같은 루틴 두 번** | 위험 |
+| B 굶은 시간 빼기(busy·stale로 막힌 초를 팀 정지 크레딧처럼 공제 · `parked_credit` 선례) | 시스템 탓으로 막힌 항목은 살림 | A와 같은 위험(막힌 항목 = 대개 오래된 항목) + 회계 칸 추가 | 위험·복잡 |
+| **C(권고) 만기는 그대로 + 새 master에 「버려진 것 목록」 1회 통지** | 손실은 남되 **보인다** | 본문을 다시 배달하지 않으므로 때 지난 실행·두 번 실행 0 · 새 master가 보고 다시 할지 정한다 | 안전 · 작음 |
+
+**권고 C:**
+- 상속 직후 새 좌석 큐에 **한 줄 요약**을 넣는다: 「[큐 만기 n건 · 옛 좌석 N · 첫 줄 머리 m자씩] — 다시 할지 판단하라 · 본문 재배달 아님」.
+  - ★r2 개정(§11 항목 2): 머리글 = min(본문 글자 수/2, 20)자 + 늘 「…」 · 줄머리 = 「만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)」 · 문구 = 「전문 재배달 없음(머리글만)」. r1(앞 40자)은 40자 이하 지시의 전문을 실었다.
+- 원장 묘비는 그대로 둔다.
+
+**깨는 시험(이름):**
+- `d7_parked_expired_successor_gets_one_digest`
+- `d7_parked_expired_digest_has_no_bodies`(전문 재배달 0 · 머리글만 · r2: 12자·40자 지시 전문 부재 단언)
+- `d7_parked_expired_digest_once_per_inheritance`
+- `d7_parked_alive_items_unchanged_by_digest`(살아 있는 항목 순서·내용 불변)
+
+**판정 = master.**
+
+## 6. integ 위험 2건 — 느린 기기 조건(D=7초)에서 다시 따짐
+
+| 변경 | 느린 기기에서 | 결론 |
+|---|---|---|
+| 54b11509f / 44462f594 `U25_BUSY_PASTE_OK=true`(대화 화면 = 바쁠 때도 말을 Claude Code에 넘김) | 넘긴 말 = CC 대기 메시지 → 도구 호출이 끝나면 같은 턴에 전달(공식 문서). 말 1개당 UPS 훅이 도는 횟수는 붙잡아 두었다 보내는 종전과 **같다**(1회). 차이는 사람 쪽 체감(입력이 받아들여짐 = 「입력 안 됨」 체감 감소). 대기 메시지에 UPS 훅이 언제 도는지는 문서에 없음 → 도구 실행과 **겹쳐 돌면** CPU 경합이 늘 수 있다(추정) | **고칠 것 없음**. REPORT의 ⚠ 1건은 과했다 — 정정한다. R1을 실기에서 돌릴 때 「바쁠 때 넘김 켬/끔」 두 판으로 턴 시간을 대조하는 칸 1줄만 추가 |
+| 66ba51a50 역할 조회 실패 = 읽기 전용 도구만 통과 · 그 밖 deny | 조회 실패여도 **`CYS_ROLE` env가 있으면 그것으로 판정**한다(`role-capability-gate.sh:297-300` `env-cys-role`) → cys가 띄운 master 좌석(env 있음)은 deny에 안 걸린다. 걸리는 것 = 캐시·env가 모두 없는 좌석(사용자가 손으로 띄운 claude 등). 별개로, 이 훅이 등록된 기기에서는 **도구마다 python 1회**(R1: 7.3초 @D=7) | 66ba51a50 자체는 **고칠 것 없음**. 비용은 capgate 일반 문제 → 원격 값 P3(settings.json에 capgate 줄이 있는지)로 먼저 확인 |
+
+## 7. 고치기 전·뒤 요약 (python 기동 횟수 · 입력 1번/Bash 1번 · D=7초 · master)
+
+| | 전(관측) | 뒤(추정 · 구현 뒤 R1로 다시 잼) |
+|---|---|---|
+| 입력 1번 python 기동 | 3(role-bootstrap 2 + owner-desk 1) | 3(같음) |
+| 입력 1번 최악 시간 | 8+D = **14.5s**(D=30: 38s · D 상한 없음) | 8+min(D,8) ≤ **16s** |
+| Bash 1번 python 기동 | 2(capgate 1 + nudge 1) · capgate 미등록이면 1 | 1(capgate) · 미등록이면 **0** |
+| Bash 1번 훅 시간 | ≈ 2D = **14.5s** | ≈ D = 7.3s · 미등록이면 ≈0 |
+| 복원 1번 master 묶임 | 부트 포그라운드 ≤ 600s(그 뒤 백그라운드로 넘어감) | 0(배경 실행 · 끝 알림 인용) |
+
+## 8. 구현 범위·편성 제안(master 판정 뒤)
+
+- **한 커밋 묶음**: F3 · F4(#2~#6) · F1ⓐ(의무 4줄)
+- **설계만**: F2 → master 판정 뒤 별 티켓 또는 같은 가지
+- **F4 #1(WIN 고정 블록)**: master 판정 — 고정 해제 + 윈 실기
+- 시험: §2 · §3 이름 + 기존 `test_role_bootstrap_hook.py` · `test_hook_r34` · `test_dept_chat_inject_timeout.py` · `test_owner_desk.py` 회귀
+- 검증: 독립 검증 좌석 1 + codex 1R(입력마다 도는 훅 = 배달·지휘 경로)
+
+## 9. master 판정(master#da95e5c8 · 09:54) 반영 · 남긴 것
+
+- F3 = 승인 그대로. **📌 다음**: grill-*(gate·arm·count·stop) 상한 — 등록 길(`javis_preflight.py:6043-6065` `_register_event_hook`)이 timeout 을 넘기지 않고 `_event_hook_registered` 가 timeout 을 보지 않아 표 편입만으로는 무효. 등록 길 배선 + 충족 판정이 별 설계.
+- F4 = #1~#6 전부. #1 은 WIN 고정 블록의 프로브 1줄을 헬퍼 `_cys_help_probe`(블록 밖 정의 · 상한 실행기 없으면 종전 호출)로 바꾸고 핀을 옮김(test_hook_r34 WIN-0 새 sha + WIN-0b = 원형과의 차이가 그 1줄뿐). 통보 JSON 출력 4곳은 상한 없음(test_slowhooks_caps 가 핀).
+- **PLAN-1122 W1 에 넣을 문장(master 수정용)**: 「W1-윈 실기 · slowhooks F4#1 확인 1단계 — 윈 시험 기기 master 좌석에서 평범한 입력 1회 → `%USERPROFILE%\.cys\state` 의 hook-input-*.json.rc 가 생기고(위임 경로) 또는 프로브 음성이면 본체 경로로 끝나는지, 입력이 3초+본체 시간 안에 모델에 닿는지 실측(대조: cys.exe 를 10초 자는 대역으로 바꿔 프로브가 3초에 음성으로 끝나는지) — 통과 전까지 fix/1122-slowhooks 커밋 머리말의 「윈 실기 대기」 유지.」
+- F1ⓐ = 안 A. CORE-MIN(1,600자 상한 · 기준 1,599자 = 여유 1자 · `javis_preflight.py:1666`)에는 넣을 자리가 없어 **CORE 나머지 요지 첫 줄**(MASTER_CORE·CEO_CORE)에 159자 1줄로 넣음 — 나머지 요지는 전형 주입(LIMIT 8,800)에서 잘리지 않는 앞자리(test_core_inject A4·A6 GREEN). 정본 = MASTER_DIRECTIVE §0-A 표 2행.
+- **안 B 가 필요해지는 관측 조건**: 사용자 기기 boot-last.json(복원 직후 런)에서 ④ cys boot 가 「결손 0 — 생략」 인데도 ⑤ check 재시도가 창을 다 쓰거나(#1~#24 · 수 분) ① preflight 가 수 분을 쓰는 것이 보이면 = 복원이 이미 좌석을 되살렸는데 부트가 같은 확인을 길게 되풀이한 것 → B(복원 뒤에는 check 1회만).
+- F2 = 안 C 승인 · 같은 가지 **따로 커밋**(cysd) · 시험 5개(설계 4 + `d7_parked_expired_digest_does_not_beget_digest`).
+
+## 10. 구현 결과 (master#da95e5c8 · f5fe324b 판정 반영)
+
+**R1 「뒤」 실측**: 이 맥 · 대역 D초 · 가짜 cys · GNU 같은 timeout(윈 Git Bash 갈래) · 전 = integ 7fa7bfc5e · 뒤 = fix/1122-slowhooks.
+
+| 훅 | 전 D=7 | 뒤 D=7 | 전 D=30 | 뒤 D=30 | python 기동(전 → 뒤) |
+|---|---|---|---|---|---|
+| role-bootstrap(입력마다) | 14.5s | 14.5s | 38.4s | **16.3s** | 2 → 2(+실패 신호 1 = 배경 · 동시 ≤1) |
+| owner-desk(입력마다) | 7.6s | 7.3s | 38.3s(바깥 10초에서 잘림) | **8.1s** | 1~2 → 1(+배경 신호) |
+| commit-memory-nudge(Bash마다) | 7.2s | **0.0s** | 30.2s | **0.0s** | 1 → **0** |
+| role-capability-gate(도구마다 · 범위 밖) | 7.3s | 7.3s | 30.5s | 30.3s | 1 → 1 |
+| dept-chat-inject · directive-event-inject | 0.0s | 0.0s | 0.0s | 0.0s | 0 → 0(이 조건) |
+
+- **상담소 신호 배경 분리**(`hooks/_lib.sh` cys_hook_fail): 안쪽 상한 30초(`CYS_HOOK_SIGNAL_TIMEOUT_S`). ★r2: 120초 · 로그 값 `spawned` · 표식 소유자 토큰 · 미래 시각 = 죽은 표식(§11 항목 3·4) — 아래 r1 서술은 이력.
+  - 쌓임 막기 = 표식 `hook-signal.inflight`(noclobber 원자 생성 · 나이 ≥ 상한+5초면 죽은 표식으로 지우고 1회 재시도 · 잠금 대기 0).
+  - 빠진 신호는 실패 줄의 `signal=skipped(inflight)` 칸에만 남긴다. 줄을 따로 쓰지 않는 까닭 = 일일 hook_rc_nonzero(`javis_counsel.probe_errors` = 줄 수) 보존.
+  - ⚠ **상담소 신호 수는 모자랄 수 있음**(signal CLI 에 개수 인자 없음).
+  - 표식을 만들 수 없는 상태 폴더 = `signal=sent(nomark)`로 종전처럼 보냄.
+  - 표식 경로 = 셸 내장(`${f%/*}`) — PATH 가 깨져 dirname 이 없을 때 뿌리 `/`(윈 = Git 설치 폴더)에 표식이 생기는 것 차단.
+- **윈 실기 W1 확인 항목(신호 배경)**: 「윈 Git Bash 에서 훅 실패(예: cys.exe 를 10초 자는 대역)를 일으켜, 하네스가 그 훅을 바로 끝으로 보는지(상태 줄 훅 n/m 이 곧바로 넘어감)와 hook-errors.log 에 `signal=sent` → 다음 실패 `signal=skipped(inflight)` 가 찍히는지 — 맥 시험(test_signal_bg_returns_fast_and_releases_pipes = capture_output 파이프 EOF 1초 안)으로는 MSYS 손잡이 상속을 못 본다.」
+
+### ㉮㉯㉰ (박사님 전달 단서 · 코드 0 · 다음 판 후보)
+
+- **㉮ doctor 「메모리 부족」 항목**:
+  - 전체·가용 메모리를 잰다(윈 = `GlobalMemoryStatusEx` · 맥 = `vm_stat`+`hw.memsize`).
+  - 문턱 안 = 가용 < 10% **또는** (전체 < 8GB ∧ 좌석 ≥ 3).
+  - 근거: 이번 기기 5.8GB · 빈 0.2~0.3GB(≈4%)에서 python 기동 초~분.
+  - 경고 문구(쉬운 말): 「이 컴퓨터는 메모리가 모자라 프로그램이 느려지고 있습니다 — 안 쓰는 창(브라우저 탭·클로드 앱)을 닫거나 컴퓨터를 한 번 완전히 다시 시작해 주세요.」
+- **㉯ 메모리가 작은 기기에서 좌석·동시 기동을 줄이는 길 = 지금 없다**(관측):
+  - `javis_resource_gate.py` measure()의 축 = servers · nodes · context · formation_budget · fleet_cpu_ratio · load_ratio. **메모리 축 없음**(grep mem/swap 0).
+  - 윈에서는 fleet_cpu·load 도 `unavailable`이다(`:2219` ps 부재 · `:2263` load 부재 · `:3101`). 윈 작은 기기를 막는 자원 판정이 사실상 **개수 축뿐**이다.
+  - 그래서 「있는데 안 걸린 것」이 아니라 **판정 재료가 없다**.
+  - 후보 = 메모리 가용률 soft 축(경고) + 「작은 기기 = CYS_BOOT_FLEET=light 기본 권고」 doctor 안내.
+- **㉰ 이번 고침이 스왑 기기에서 줄이는 것**(python 기동 1회 = 디스크에서 해석기·표준 라이브러리 페이지를 다시 읽는 비용):
+  - **Bash 1번**: nudge 1 → 0(−1회 · 매번).
+  - **입력 1번**: 기동 횟수는 같다(role-bootstrap 2 + owner-desk 1). 다만 상한이 실제로 지켜진다 — 감지기 8초 · 프로브 3초. 실패 신호가 훅 밖 배경 ≤1개로 바뀌어, 입력 하나가 붙잡히는 최악이 「D 비례 무한」 → 약 16초.
+  - **연속 실패 n번**: 신호 python n개 동기 → 동시 ≤1개(나머지는 기록만 · 메모리 압박 중첩 차단).
+  - **복원 1번**: 부트 python 사슬 수는 같고, master 좌석이 그것을 기다리며 묶이지 않는다(배경 실행).
+  - 좌석 수 자체를 줄이는 것은 ㉯의 몫.
+
+## 11. r2 고침 (893 VERDICT REVISE + codex 1R BLOCK 2 · 브리프 2026-12-04-slowhooks-r2-fix.md)
+
+| # | master 판정 | 한 일 | 자리 |
+|---|---|---|---|
+| 1 | 상한 실행기 = python 감싸개 금지 | timeout/gtimeout 을 **실동작**으로 판별(`<t> 5 true` rc 0 ∧ `<t> -k 2 0.1 sleep 3` rc 124 → `k:` · `-k` 모르면 `<t> 0.1 sleep 3` → `p:`) · 없으면 셸 내장 감시(배경 + `sleep` 타이머 + `set -m` 그룹째 KILL · 그룹 생성 실측 판별 `kill -0 -- -pid`) · 그것도 없으면 상한 없이 + hook-errors.log 1회(`timeout-runner:none` · 표식 `hook-timeout-none.noted`). 판별 1회 → `CYS_TIMEOUT_KIND` export + `<상태>/timeout-kind.cache`(종류·PATH·셸 3줄 · 형제 훅도 셸 내장 read 로 물려받음). `-k` 로 끝난 137 → 124. | `hooks/_lib.sh` 5-b |
+| 2 | F2 전문 절대 불가 | 머리글 = min(글자 수/2, 20)자 + 늘 「…」 · 줄머리 틀 「만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)」 · 「전문 재배달 없음 · 머리글만」 | `handlers.rs` parked_expired_digest_text |
+| 3 | 신호 상한 120 · 로그 사실대로 | 기본 120초 · `signal=spawned`/`spawned(nomark)`/`skipped(inflight)`/`none` · 미래 시각 표식 = 죽은 표식 | `_lib.sh` cys_hook_fail |
+| 4 | 표식 소유자 토큰 | 표식 = 「epoch pid.난수」 · 회수 = 덮어쓰고 다시 읽어 내 토큰일 때만 소유(rm 불필요) · 배경 자식은 내 토큰일 때만 지움 · 시각 불명이면 표식 안 씀 | 같은 곳 |
+| 5 | nudge `\u` | 원문에 `\u` 가 보이면 조기 종료 안 함(종전 파싱 길) · 주석 「반드시」 범위 = `\u` 없는 입력 | `commit-memory-nudge.sh` |
+| 6 | 「끝 알림 전 발주 금지」 범위 일치 · 바이트 예산 불변 | MASTER_DIRECTIVE §0-A: 1행 「발주는 부트 끝 뒤」 + 공통 줄 「부트 끝 전 발주 금지(1·2행 공통)」 + 2행 배경 실행 괄호 · 같은 절 군더더기 7곳 줄여(3행·경로 규약의 스크립트 전체 경로 → 「2행」 참조 · 숫자부 문장 · 남의 pane 괄호 · 미러 채널 문장 · exit 주체 머리·문장) **89,189B**(예산 89,192 · 줄 수 764 = 기준과 같음 → 줄 범위 상수 불변) · CORE 2 요지 줄 교체 · 레거시 발화문 2곳 + `cys.rs` boot_note_text 에 같은 문장(고지가 셋이라 셋 다) · gen_ceo_template · CORE §0-A 해시·target sha · released 해시 재생성 | directives · hooks · `src/bin/cys.rs` |
+| 7 | 시험 그물 | 아래 | `bin/tests/*` · handlers.rs · cys.rs |
+
+**R1 대역(893 장치 `drive.py` 그대로 · 대체 갈래 = System32 꼴 timeout 을 PATH 앞에 · 기준판도 같은 날 다시 잼 · 하네스가 본 시간 초 / python 기동)**
+
+| 입력 1번 | D=7 | D=30 | D=100 |
+|---|---|---|---|
+| 기준 GNU | 15.5 / 3 | 39.2 / 4 | 109.2 / 4 |
+| r2 GNU | 15.5 / 3 | 17.0 / 4 | 17.2 / 4 |
+| 기준 대체 | 36.9 / 7 | 129.5 / 8 | 409.2 / 8 |
+| **r2 대체** | **15.1 / 3** | **16.6 / 4** | **16.5 / 4** |
+| r2 맥 실물 /usr/bin/timeout(`k:`) | 15.2 / 3 | 16.9 / 4 | 17.0 / 4 |
+
+| Bash 1번(capgate 등록) | D=7 | D=30 | D=100 |
+|---|---|---|---|
+| 기준 GNU / 대체 | 15.3 / 22.1 | 45.2 / 45.3 | 115.2 / 115.2 |
+| r2 GNU / 대체 / 맥 실물 | 8.1 / 8.0 / 7.7 | 15.0 / 15.0 / 15.0 | 15.1 / 15.0 / 15.0 |
+
+**윈 실기 W1 문장(893 r1 §7 7개 + 판별 1줄 · master 수정용)**
+1. W1-a 상한 갈래 판별 = 윈 시험 기기 master 좌석에서 입력 1회 뒤 `%USERPROFILE%\.cys\state\timeout-kind.cache` 첫 줄(훅 프로세스가 판별한 값 · `k:/usr/bin/timeout`=GNU 갈래 · `sh`=셸 감시 · 파일 없음 = 「없음」 → hook-errors.log `timeout-runner:none` 1줄)을 읽는다.
+2. W1-b F4#1 프로브 3초: cys.exe 를 10초 자는 대역으로 → 3초에 프로브 음성·본체 경로.
+3. W1-c 신호 배경 손잡이: 훅 실패 시 하네스가 훅 끝을 곧바로 보는지 · hook-errors.log `signal=spawned` → 다음 `signal=skipped(inflight)`.
+4. W1-d 배경 자식 생존: 훅 bash 가 끝난 뒤 Claude Code(윈)가 훅 프로세스 트리를 잡(Job Object)으로 함께 죽이는지 — 죽이면 배경 신호는 늘 0줄(`%USERPROFILE%\.config\agora\counsel\signals.jsonl` 줄 수 증가 여부).
+5. W1-e noclobber 원자성: Git Bash `set -C` 가 NTFS 에서 동시 실패 20건에 spawned 1건인지.
+6. W1-f 사용자 기기 python 빈 실행 시간 vs 안쪽 상한 120초.
+7. W1-g 배경 부트(F1ⓐ): Bash `run_in_background` 끝 알림 · 15분 무소식 시 `javis_bootstrap.py status`.
+8. (r2 새) W1-h 셸 감시 갈래(`sh`)일 때 MSYS 그룹 KILL 이 네이티브(.exe) 손자까지 닿는지 — `cys_timeout_run 2 cmd //c "ping -n 20 127.0.0.1"` 가 2초 안팎에 rc 124 · 남은 ping 0.
+
+**고치지 않은 것**: 프렐루드 부재 시 role-bootstrap.sh 프로브 무상한(주석에 사실대로 · 팩 손상 상황) · dash 에서 `-k` 가 KILL 로 끝날 때 셸이 「Killed: 9」 를 stderr 에 1줄 찍음(bash 는 안 찍음 · TERM 무시 대상일 때만) · grill-* 상한·capgate(범위 밖 · 종전 📌).

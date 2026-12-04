@@ -215,15 +215,24 @@ try:
                    '>/dev/null 2>&1 </dev/null &')
 
     # 6371f8bd ⑥ if-블록(36행 · `if command -v cys` ~ `fi`) sha256 — 2026-09-25 측정(기준 커밋 고정 · 시각 무관 불변값).
-    WIN_BLOCK_SHA = "76be13103f9067909e4ddfa64f9cc8de70eceac9858d51c9c1b9ddd100616727"
+    #   ★1.1.22 TICKET=cysr-1122-slowhooks F4#1(master#da95e5c8 판정): 그 블록의 능력 프로브 1줄에 `cys_timeout_run 3` 을
+    #   더한 값(헬퍼 `_cys_help_probe` 호출로 대체)으로 핀을 옮긴다(옛 값 76be1310… = 6371f8bd 원형). 차이는 그 한 줄뿐 — WIN-0b 가 원형과 줄 단위로 대조한다.
+    WIN_BLOCK_SHA = "6ccbf3760957032ed3575a0f03dfa2bf4cfd290f8732f46b454dd604f2a47e3d"
 
     # ───────── WIN-0: Windows 갈래 = 종전 ⑥ 바이트 동일(정적 핀) ─────────
     src = rd(LAUNCHER)
-    a_tag, b_tag = "# ── WIN-BEGIN(종전 ⑥ · 무변경) ──\n", "# ── WIN-END ──"
+    a_tag, b_tag = "# ── WIN-BEGIN(종전 ⑥ + 1.1.22 프로브 상한 3초 · 윈 실기 대기) ──\n", "# ── WIN-END ──"
     blk = src[src.index(a_tag) + len(a_tag):src.index(b_tag)] if (a_tag in src and b_tag in src) else ""
-    check("WIN-0 Windows 갈래(cygpath 실재)는 6371f8bd ⑥ 과 바이트 동일",
+    check("WIN-0 Windows 갈래(cygpath 실재)는 핀(6371f8bd ⑥ + 1.1.22 프로브 상한 1줄)과 바이트 동일",
           hashlib.sha256(blk.encode("utf-8")).hexdigest() == WIN_BLOCK_SHA and src.count(a_tag) == 1,
           "len=%d" % len(blk))
+    # ───────── WIN-0b: 원형(6371f8bd)과의 차이 = 프로브 상한 1줄뿐(1.1.22 slowhooks F4#1) ─────────
+    _probe_new = "_cys_help_probe"
+    check("WIN-0b Windows 갈래 = 원형 + 프로브 상한 1줄(그 밖 바이트 동일)",
+          blk.count(_probe_new) == 1 and hashlib.sha256(
+              blk.replace(_probe_new, "cys hook user-prompt-submit --help").encode("utf-8")).hexdigest()
+          == "76be13103f9067909e4ddfa64f9cc8de70eceac9858d51c9c1b9ddd100616727",
+          "probe=%d" % blk.count(_probe_new))
 
     if not REAL_MSYS:
         # ───────── LAT-1: 즉시 끝나는 자식에서 0.1s 계단을 밟지 않는다(구조 판정 · 시계 무관) ─────────

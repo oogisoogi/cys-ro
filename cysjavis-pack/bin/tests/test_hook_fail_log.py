@@ -431,22 +431,23 @@ class T(unittest.TestCase):
     def test_signal_slightly_future_times_are_alive(self):
         # r9(barrier dash 120회 중 1 = 소유자 둘 · 결정론 재현): 프로세스마다 now 를 시작 때 한 번 재므로 나중에 시작한 주인이 쓴 시각이
         #   1~2초 앞설 수 있다 — 그것을 「미래 = 죽음」 으로 읽으면 산 표식·잠금을 빼앗아 신호 2개. 미래는 여유를 넘을 때만 죽음
-        #   (표식 = 상한+10초 · 잠금 t·.seen = 30초). 세 자리 각각: now+2 = 산 것(skipped · 손대지 않음) · 아주 먼 미래 = 죽음(인수·회수 → spawned).
+        #   (표식 = 상한+10초 · 잠금 t·.seen = 30초). 세 자리 각각: 폭 안 미래 = 산 것(skipped · 손대지 않음) · 폭 밖 미래 = 죽음(인수·회수 → spawned).
         import time as _t
         env, sig = self._counsel_env()
         mk = os.path.join(self.st, "hook-signal.inflight")
         lk = mk + ".lock"
-        far = 10 ** 10
-        N = 1800000000   # (r10 · codex REVISE) 고정 now(CYS_TEST_HF_NOW) — 벽시계·스케줄 지연과 무관하게 「now+2」 가 늘 2초 앞섬
-        env = dict(env, CYS_TEST_HF_NOW=str(N))
+        # (r11 · codex r10) 고정 now 주입 대신 넓은 여유 — 폭 안 = 표식 now+20 · 잠금 t·.seen now+15(옛 코드 = 미래 → 죽음 → spawned ·
+        #   새 코드 = 산 것 → skipped · 시험이 15초 넘게 밀려야 뒤집힘) · 폭 밖 = 표식 now+(상한+10)+60 · 잠금 t·.seen now+90.
+        to = int(os.environ.get("CYS_HOOK_SIGNAL_TIMEOUT_S") or env.get("CYS_HOOK_SIGNAL_TIMEOUT_S") or 120)
+        AHEAD = {"marker": (20, to + 10 + 60), "lock-t": (15, 90), "seen": (15, 90)}
         got = {}
         for case in ("marker", "lock-t", "seen"):
-            for ahead in (2, "far"):
+            for ahead in ("in", "out"):
                 shutil.rmtree(lk, ignore_errors=True)
                 for x in (mk, lk + ".seen"):
                     if os.path.exists(x):
                         os.unlink(x)
-                t = far if ahead == "far" else N + ahead
+                t = int(_t.time()) + AHEAD[case][0 if ahead == "in" else 1]
                 if case == "marker":
                     with open(mk, "w") as f:
                         f.write("%d A.9\n" % t)
@@ -462,15 +463,15 @@ class T(unittest.TestCase):
                             f.write("%d\n" % t)
                 _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
                 got["%s+%s" % (case, ahead)] = self.lines()[-1].split(" signal=")[1].split(" ")[0]
-                if ahead == 2:
+                if ahead == "in":
                     if case == "marker":
-                        self.assertIn("A.9", open(mk).read(), "산 표식(2초 앞섬)을 덮어썼다")
+                        self.assertIn("A.9", open(mk).read(), "산 표식(폭 안 미래)을 덮어썼다")
                     else:
-                        self.assertTrue(os.path.isdir(lk), "산 잠금(2초 앞섬)을 지웠다")
+                        self.assertTrue(os.path.isdir(lk), "산 잠금(폭 안 미래)을 지웠다")
                 _wait_bg(env)
-        self.assertEqual(got, {"marker+2": "skipped(inflight)", "marker+far": "spawned",
-                               "lock-t+2": "skipped(inflight)", "lock-t+far": "spawned",
-                               "seen+2": "skipped(inflight)", "seen+far": "spawned"},
+        self.assertEqual(got, {"marker+in": "skipped(inflight)", "marker+out": "spawned",
+                               "lock-t+in": "skipped(inflight)", "lock-t+out": "spawned",
+                               "seen+in": "skipped(inflight)", "seen+out": "spawned"},
                          "조금 앞선 시각을 죽음으로 읽음(신호 2개) 또는 아주 먼 미래를 산 것으로 읽음(영영 막힘)")
 
     def test_signal_bad_integer_times_are_dead_and_rc_kept(self):
@@ -537,6 +538,28 @@ class T(unittest.TestCase):
                 _base_env())
         self.assertIn("rc=2", r.stdout, r.stderr)
         self.assertFalse(os.path.exists(L), "t 를 못 쓴 잠금 폴더가 남았다(잡았다고 하고 못 푸는 잠금)")
+
+    def test_signal_test_hold_env_alone_does_not_stall(self):
+        # r11(codex r10): 시험 전용 정지점 CYS_TEST_HF_HOLD 가 환경에 물려 들어와도(정지 파일이 상태 폴더 밖) 훅은 서지 않는다 —
+        #   켜지는 것은 정지 파일이 표식과 같은 상태 폴더 안일 때만(그때도 기다림 상한 30초).
+        import time as _t
+        env, sig = self._counsel_env()
+        outside = tempfile.mkdtemp(prefix="hf-hold-")
+        try:
+            hold = os.path.join(outside, "hold")
+            open(hold, "w").close()
+            with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
+                f.write("1000 old.tok\n")
+            t0 = _t.monotonic()
+            r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, dict(env, CYS_TEST_HF_HOLD=hold))
+            took = _t.monotonic() - t0
+            self.assertEqual(r.returncode, 0)
+            self.assertLess(took, 10, "상태 폴더 밖 정지 파일로 훅이 섰다(%.1f초)" % took)
+            self.assertIn(" signal=spawned ", self.lines()[-1])
+            self.assertFalse(any(x.startswith("hold.") for x in os.listdir(outside)), "상태 폴더 밖 정지점이 켜졌다")
+            _wait_bg(env)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
 
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구

@@ -728,7 +728,9 @@ pub fn v4_entry(
     b0_status: Option<&std::collections::BTreeMap<String, String>>,
     post: &DoctorObs,
 ) -> Value {
-    let new_fail: Vec<&String> = post.fail.difference(b0_fail).collect();
+    // ★1.1.22 r1(TICKET=cysr-1122-v4 · codex 고칠 것 2 · 884 R2): 사후 판독 불가(`doctor_unavailable`)를 새 FAIL 로 적는 것은 **기준선이 읽혔을 때만**
+    //   (DESIGN-V4 D4 「기준선이 읽혔을 때」 · D4-1 unavailable/legacy = 대조 불가) — legacy 기준선 ∧ 사후 불가가 거짓 새 FAIL 을 만들던 길 차단.
+    let new_fail: Vec<&String> = post.fail.difference(b0_fail).filter(|n| b0_status.is_some() || n.as_str() != DOCTOR_UNAVAILABLE).collect();
     let baseline = match b0_status {
         Some(_) => "read",
         None if b0_fail.contains(DOCTOR_UNAVAILABLE) => "unavailable",
@@ -770,23 +772,35 @@ pub fn v4_merge(old: Option<Value>, entry: Value) -> Vec<Value> {
 /// 기록 구간 — 어떤 오류·패닉도 갱신 판정에 닿지 않는다(결과를 삼킨다 · Committed 상태 재검사에서 결정론 패닉이 반복되는 길 차단).
 pub fn v4_guarded(f: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-        eprintln!("[update] V4 기록 중 패닉 — 기록만 건너뜀(판정 무관)");
+        v4_stderr(format_args!("[update] V4 기록 중 패닉 — 기록만 건너뜀(판정 무관)"));
     }
+}
+
+/// V4 진단 1줄 — 표준 오류 쓰기 실패(읽는 쪽이 닫힌 파이프 = EPIPE 등)를 삼킨다. ★1.1.22 r1(TICKET=cysr-1122-v4 · codex 고칠 것 1 · 884 G1):
+/// `eprintln!` 은 쓰기 실패에 패닉하고, 가드 자신의 진단 줄은 `catch_unwind` 밖이라 봉쇄를 뚫었다. 자동 경로(맥 러너·복구기 = /dev/null ·
+/// 윈 작업 스케줄러 = 콘솔 없음)에선 이 줄이 보이지 않는다 — 정본 관측 = `doctor-v4.json`.
+fn v4_stderr(args: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{args}");
 }
 
 /// 갱신 폴더 `doctor-v4.json` 에 1건 기록 + 새 FAIL 이 있으면 표준 오류 1줄(실패는 1줄 알리고 넘어간다).
 pub fn v4_record(update_dir: &Path, entry: Value) {
+    #[cfg(test)]
+    if tests::V4_RECORD_PANIC.with(|c| c.get()) {
+        panic!("시험 주입: V4 기록 안 패닉");
+    }
     let n = entry["new_fail"].as_array().map(|a| a.len()).unwrap_or(0) + entry["omitted"].as_u64().unwrap_or(0) as usize;
     if n > 0 {
         let names: Vec<&str> = entry["new_fail"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
-        eprintln!("[update] V4 새 FAIL {n}건(기록만 · {}): {}", DOCTOR_V4_FILE, names.join(", "));
+        v4_stderr(format_args!("[update] V4 새 FAIL {n}건(기록만 · {}): {}", DOCTOR_V4_FILE, names.join(", ")));
     }
     let path = update_dir.join(DOCTOR_V4_FILE);
     let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let rows = v4_merge(old, entry);
     let r = serde_json::to_vec(&rows).map_err(|e| e.to_string()).and_then(|b| super::journal::durable_write(&path, &b));
     if let Err(e) = r {
-        eprintln!("[update] {DOCTOR_V4_FILE} 기록 실패(판정 무관): {e}");
+        v4_stderr(format_args!("[update] {DOCTOR_V4_FILE} 기록 실패(판정 무관): {e}"));
     }
 }
 
@@ -2768,6 +2782,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&_d3);
         let _ = hq.kill();
         let _ = hq.wait();
+    }
+
+    thread_local! {
+        /// ★1.1.22 r1 T2: 이 스레드의 `v4_record` 첫 줄에서 패닉 주입(스레드 국소 = 병렬 시험과 안 겹침 · 러너는 같은 스레드에서 돈다).
+        pub(super) static V4_RECORD_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// ★1.1.22 r1 T3(TICKET=cysr-1122-v4 · codex 고칠 것 2 · 884 R2/T3): 기준선이 읽히지 않았으면(legacy · unavailable) 사후 판독 불가를
+    /// 새 FAIL 로 적지 않는다 — DESIGN-V4 D4 「기준선이 읽혔을 때」 · D4-1 unavailable/legacy = 대조 불가. 머리 칸은 그대로 적는다.
+    #[test]
+    fn v4_entry_unread_baseline_never_reports_doctor_unavailable_1122() {
+        let unavail = DoctorObs { fail: [DOCTOR_UNAVAILABLE.to_string()].into(), read: None };
+        let row = |b0_fail: BTreeSet<String>, b0_status: Option<std::collections::BTreeMap<String, String>>, post: &DoctorObs| {
+            let e = v4_entry(1, "t", false, true, 1, 2, &b0_fail, b0_status.as_ref(), post);
+            let names: Vec<String> = e["new_fail"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+            (e["baseline"].as_str().unwrap().to_string(), e["post"].as_str().unwrap().to_string(), names, e["omitted"].as_u64())
+        };
+        // legacy(status 없음 · doctor_unavailable 없음) ∧ 사후 불가 = 새 FAIL 0(고치기 전 = [doctor_unavailable])
+        assert_eq!(row(BTreeSet::new(), None, &unavail), ("legacy".into(), "unavailable".into(), vec![], Some(0)));
+        // legacy 의 옛 FAIL 집합이 비어 있지 않아도 같음
+        assert_eq!(row(["x".to_string()].into(), None, &unavail), ("legacy".into(), "unavailable".into(), vec![], Some(0)));
+        // unavailable ∧ 사후 불가 = 새 FAIL 0(D4-1 대조 불가)
+        assert_eq!(row([DOCTOR_UNAVAILABLE.to_string()].into(), None, &unavail), ("unavailable".into(), "unavailable".into(), vec![], Some(0)));
+        // 대조군: 기준선 read ∧ 사후 불가 = doctor_unavailable 을 그대로 적는다(D4 「기준선이 읽혔을 때」)
+        assert_eq!(row(BTreeSet::new(), Some(Default::default()), &unavail), ("read".into(), "unavailable".into(), vec![DOCTOR_UNAVAILABLE.to_string()], Some(0)));
+        // 대조군: legacy ∧ 사후 read = 사후 FAIL 은 그대로(before null)
+        let mut r = DoctorRead::default();
+        r.status.insert("app-seal".into(), "FAIL".into());
+        let post = DoctorObs { fail: r.fails(), read: Some(r) };
+        assert_eq!(row(BTreeSet::new(), None, &post), ("legacy".into(), "read".into(), vec!["app-seal".to_string()], Some(0)));
+    }
+
+    /// 정방향 1회(T3 장치 · 실 Runner) — `prep(d, upd)` 로 입력을 바꾼 뒤 돌린다. 결과 = (Outcome, 단계 기록, 저널 상태, 기록 행).
+    #[cfg(unix)]
+    fn v4_fwd_run(tag: &str, hq_pid: u32, prep: impl FnOnce(&Path, &Path)) -> (super::super::runner::Outcome, Vec<String>, super::super::journal::State, Vec<Value>) {
+        use super::super::runner::Runner;
+        let (d, upd, _m, real) = v4_rig(tag, hq_pid);
+        prep(&d, &upd);
+        let mut ops = V4Hybrid { real, log: vec![], swapped: false, commit_fail_marker: None };
+        let o = Runner::new(&upd, "0123456789abcdef0123456789abcdef", 1, &mut ops).run();
+        let st = super::super::journal::read(&upd).journal().unwrap().state;
+        let rows = v4_rows(&upd);
+        let _ = std::fs::remove_dir_all(&d);
+        (o, ops.log, st, rows)
+    }
+
+    #[cfg(unix)]
+    fn v4_spawn_hq() -> std::process::Child {
+        let hq = std::process::Command::new(fake_cysd_bin()).arg("60").spawn().unwrap();
+        for _ in 0..60 {
+            if hq_daemon_count(&json!({"daemon_pid": hq.id()})) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(hq_daemon_count(&json!({"daemon_pid": hq.id()})), 1, "가짜 cysd 가 살아 있어야 시험이 성립");
+        hq
+    }
+
+    /// ★1.1.22 r1 T1(884 T1 · 뮤턴트 ⓔ): 65자 이상 이름이 기준선 OK · 사후 FAIL — 기준선·사후가 같은 64자 자르기를 지나야 before = OK.
+    /// 한쪽만 자르면(ⓔ) 사후 이름이 기준선 지도에 없어 before = null · 이름 길이 > 64 로 붉다.
+    #[cfg(unix)]
+    #[test]
+    fn v4_long_name_clipped_same_on_both_sides_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        let mut hq = v4_spawn_hq();
+        let long = format!("long-check-{}", "가".repeat(60)); // 71자
+        let doc = |st: &str| json!({"items": [{"name": long, "status": st, "detail": "긴 이름 검사"}], "summary": {}}).to_string();
+        let (ok_doc, fail_doc) = (doc("OK"), doc("FAIL"));
+        let (o, log, st, rows) = v4_fwd_run("long", hq.id(), |d, _| {
+            std::fs::write(d.join("runner.json"), &ok_doc).unwrap();
+            std::fs::write(d.join("bundle.json"), &fail_doc).unwrap();
+        });
+        assert!(matches!(o, Outcome::Done) && st == State::Done, "{o:?} · {log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let nf = rows[0]["new_fail"].as_array().unwrap();
+        assert_eq!(nf.len(), 1, "{}", rows[0]);
+        assert_eq!(nf[0]["name"].as_str().unwrap().chars().count(), V4_NAME_CHARS, "{}", rows[0]);
+        assert_eq!(nf[0]["before"], json!("OK"), "기준선·사후 같은 자르기 = 있던 검사가 FAIL 로: {}", rows[0]);
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 r1 T2(884 T2 · 계약 2 「기록 길 고장은 갱신 결과를 못 바꾼다」 의 실 Runner 그물): 기록 자리가 폴더 · 사후 doctor 깨진 출력 ·
+    /// 기록 안 패닉 — 셋 다 Done · 저널 Done · 되돌리기 호출 0.
+    #[cfg(unix)]
+    #[test]
+    fn v4_record_path_faults_never_change_runner_outcome_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        let mut hq = v4_spawn_hq();
+        let rb = |log: &[String]| log.iter().filter(|l| l.starts_with("rb_") || l.as_str() == "start_old").count();
+        // ⓐ 기록 자리가 폴더(쓰기 실패)
+        let (o, log, st, rows) = v4_fwd_run("recdir", hq.id(), |_, upd| std::fs::create_dir_all(upd.join(DOCTOR_V4_FILE).join("x")).unwrap());
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "rec_is_dir: {o:?} · {log:?}");
+        assert!(rows.is_empty(), "폴더 자리 = 기록 없음: {rows:?}");
+        // ⓑ 사후 doctor 깨진 출력(rc 1)
+        let (o, log, st, rows) = v4_fwd_run("postgarbage", hq.id(), |d, _| std::fs::write(d.join("bundle.json"), "{not json").unwrap());
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "post_garbage: {o:?} · {log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["baseline"].as_str(), rows[0]["post"].as_str()), (Some("read"), Some("unavailable")), "{}", rows[0]);
+        assert_eq!(rows[0]["new_fail"][0]["name"], json!(DOCTOR_UNAVAILABLE), "기준선이 읽혔으면 사후 불가를 적는다: {}", rows[0]);
+        // ⓒ 기록 안 패닉(가드가 삼킴)
+        V4_RECORD_PANIC.with(|c| c.set(true));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v4_fwd_run("recpanic", hq.id(), |_, _| {})));
+        V4_RECORD_PANIC.with(|c| c.set(false));
+        let (o, log, st, rows) = r.expect("기록 안 패닉이 가드 밖으로 샘");
+        assert!(matches!(o, Outcome::Done) && st == State::Done && rb(&log) == 0, "rec_panic: {o:?} · {log:?}");
+        assert!(rows.is_empty(), "패닉 = 기록만 건너뜀: {rows:?}");
+        let _ = hq.kill();
+        let _ = hq.wait();
+    }
+
+    /// ★1.1.22 r1 T5(codex 고칠 것 1 · 884 G1): 표준 오류가 읽는 쪽이 닫힌 파이프(EPIPE)여도 V4 진단 줄이 가드 밖으로 패닉하지 않고
+    /// 실 Runner 회차는 Done · 되돌리기 0. 시험 프로세스의 fd 2 를 바꾸면 병렬 시험과 겹치므로 **같은 시험 바이너리를 자식으로 다시 띄워**
+    /// 자식의 표준 오류만 끊긴 파이프로 준다(`--nocapture` = 시험 틀의 출력 가로채기 없이 실제 fd 2 에 씀).
+    #[cfg(unix)]
+    #[test]
+    fn v4_stderr_epipe_never_escapes_guard_1122() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[0]) }; // 읽는 쪽을 먼저 닫는다 = 자식의 모든 표준 오류 쓰기 = EPIPE
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::realops::tests::v4_epipe_child_1122", "--nocapture", "--test-threads=1"])
+            .env("CYS_V4_EPIPE_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(w))
+            .output()
+            .unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && so.contains("test result: ok. 1 passed"), "자식(표준 오류 = EPIPE) 실패: {:?}\n{so}", out.status);
+        assert!(so.contains("EPIPE 자식 단언 끝"), "자식이 실제 시나리오를 돌지 않음(env 전달 실패?):\n{so}");
+    }
+
+    /// T5 의 자식 몸통 — 부모가 `CYS_V4_EPIPE_CHILD=1` 로 띄울 때만 돈다(그 밖 = 즉시 통과).
+    #[cfg(unix)]
+    #[test]
+    fn v4_epipe_child_1122() {
+        use super::super::journal::State;
+        use super::super::runner::Outcome;
+        if std::env::var("CYS_V4_EPIPE_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        // ① 단위: 기록 줄(새 FAIL 1건)·가드 줄(기록 안 패닉) 모두 표준 오류 EPIPE 에서 가드 밖으로 안 샘
+        let d = std::env::temp_dir().join(format!("cys-v4-epipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = json!({"to_seq": 1, "rollback": false, "new_fail": [{"name": "app-seal", "before": "SKIP", "detail": ""}], "omitted": 0});
+        assert!(std::panic::catch_unwind(|| v4_guarded(|| v4_record(&d, e.clone()))).is_ok(), "기록 줄 EPIPE 가 샘");
+        V4_RECORD_PANIC.with(|c| c.set(true));
+        let r = std::panic::catch_unwind(|| v4_guarded(|| v4_record(&d, e.clone())));
+        V4_RECORD_PANIC.with(|c| c.set(false));
+        assert!(r.is_ok(), "가드 진단 줄 EPIPE 가 샘");
+        let _ = std::fs::remove_dir_all(&d);
+        // ② 실 Runner: 새 FAIL 2건(표준 오류 1줄을 쓰는 길) 회차 = Done · 되돌리기 0
+        let mut hq = v4_spawn_hq();
+        let (o, log, st, rows) = v4_fwd_run("epipe", hq.id(), |_, _| {});
+        let _ = hq.kill();
+        let _ = hq.wait();
+        assert!(matches!(o, Outcome::Done) && st == State::Done, "{o:?} · {log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("rb_") || l.as_str() == "start_old").count(), 0, "{log:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["new_fail"].as_array().unwrap().len(), 2, "표준 오류 줄을 쓰는 길을 실제로 지남: {}", rows[0]);
+        println!("EPIPE 자식 단언 끝");
     }
 
     fn calls_v4(d: &Path) -> Vec<String> {

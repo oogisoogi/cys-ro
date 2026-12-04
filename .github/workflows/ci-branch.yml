@@ -1846,6 +1846,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --test update_drainhold_e2e -- --test-threads=1 --nocapture
+          # ★1.1.22(TICKET=cysr-1122-v4): V4 「기록만」 실 doctor 판독 끝-끝 — drainhold 파일에 있던 T7 단언을 옮김(그 파일 = 1.1.21 과 바이트 같아야
+          #   u1122-flagoff-parity 대조가 성립). 맥 전용 · 실데몬 없음(데몬 RPC 대역) · 한 시험.
+          cargo test --test update_v4_e2e -- --test-threads=1 --nocapture
 
       # ★1.1.16(cysr-1116-skt1-1119 · master#e08a16c0 ②): 대화 소유 임대(seatkeep-t1) 끝-끝 — 격리 HOME 의 실 cysd · 가짜 claude(`cc` 빌드 ·
       #   좌석 안 등록 = 시험이 지은 cys 절대 경로 FAKE_CYS) 로 같은 대화 작성자 둘 차단(R1·R3·RN·IR·UW·RV·HP·HQ·두 데몬)과 codex r5c #1 재현

@@ -389,14 +389,6 @@ fn live_seat_update_passes_drain_and_rc25_does_not_roll_back() {
     assert!(!f.upd.join("hold-queue.jsonl").exists() || std::fs::metadata(f.upd.join("hold-queue.jsonl")).unwrap().len() == 0, "저장 지시가 보류 로그로 새지 않음");
     let state: Value = serde_json::from_slice(&std::fs::read(f.upd.join("state.json")).unwrap()).unwrap();
     assert!(state.to_string().contains("restore_partial"), "rc 25 보류 기록 없음: {state}");
-    // ★1.1.21 T7(TICKET=cysr-1121-v4): 실 `cys doctor`(기준선·사후 둘 다 실 바이너리)를 V4 가 실제로 읽었다 — 판독 불가가 아니다.
-    let v4: Value = serde_json::from_slice(&std::fs::read(f.upd.join("doctor-v4.json")).expect("doctor-v4.json 기록 없음")).unwrap();
-    let last = v4.as_array().and_then(|a| a.last()).cloned().unwrap_or(Value::Null);
-    assert_eq!((last["baseline"].as_str(), last["post"].as_str(), last["rollback"].as_bool()), (Some("read"), Some("read"), Some(false)), "V4 실물 판독: {v4}");
-    // 출력 꼴 핀: doctor JSON 최상위에 `checks` 를 넣으면 1.1.8~1.1.20 러너(옛 V4 = 막는 판정 · `checks` 만 읽음)가 사후만 읽어 FAIL 있는
-    //   기기를 전부 되돌린다 — 넣지 마라.
-    let doc: Value = serde_json::from_slice(&std::process::Command::new(CYS).args(["doctor", "--json"]).env("HOME", f.root.join("h")).output().unwrap().stdout).unwrap();
-    assert!(doc["items"].is_array() && doc.get("checks").is_none(), "doctor --json 꼴: {doc}");
 
     let (o3, log3, _) = run_update(&f, 0, None, Some(Box::new(|| {
         add_seat(&f, "worker-b", 0);

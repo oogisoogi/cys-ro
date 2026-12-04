@@ -2417,7 +2417,9 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
                 return "settings.json 루트가 객체가 아님 — 거부: %s" % settings_path
             # 최초 백업만 보존 — 재실행이 정상 백업을 손상 상태로 덮어쓰는 것을 차단.
             backup = settings_path + ".bak-preflight"
-            if not os.path.exists(backup):
+            # r4(codex r3 REVISE 1): require_lock(정리 단계)은 mutate 가 「쓴다」 로 정한 뒤 쓰기 직전에 백업 — 건너뜀이면 백업 0.
+            #   그 밖 호출자는 종전 순서 그대로.
+            if not require_lock and not os.path.exists(backup):
                 try:
                     shutil.copy2(settings_path, backup)
                 except OSError as e:
@@ -2425,6 +2427,11 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
         err = mutate(data)
         if err:
             return err
+        if require_lock and os.path.isfile(settings_path) and not os.path.exists(settings_path + ".bak-preflight"):
+            try:
+                shutil.copy2(settings_path, settings_path + ".bak-preflight")
+            except OSError as e:
+                return "백업 생성 실패(쓰기 중단): %s (%s)" % (settings_path + ".bak-preflight", e)
         body = json.dumps(data, ensure_ascii=False, indent=indent)
         if _lock is not None:
             _lock.atomic_write_text(settings_path, body)

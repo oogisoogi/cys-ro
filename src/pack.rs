@@ -1386,6 +1386,22 @@ fn json_numbers_lossless(raw: &str) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 시험 전용 — 이 스레드에서 「정리 건너뜀」 경고를 낸 횟수(r4 · 호출당 1줄 단언용).
+    static DEDUPE_SKIP_WARNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 원문 수 때문에 런처 표기 중복 정리를 건너뛴다는 경고 1줄(병합·재조정 공용 · 호출당 한 번만 부른다).
+fn warn_dedupe_skipped(settings_path: &Path) {
+    #[cfg(test)]
+    DEDUPE_SKIP_WARNS.with(|c| c.set(c.get() + 1));
+    eprintln!(
+        "[pack] ⚠ 런처 표기 중복 정리 건너뜀: {} — 원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등)가 있다",
+        settings_path.display()
+    );
+}
+
 fn json_number_token_lossless(tok: &str) -> bool {
     if tok.contains(['e', 'E']) {
         return false;
@@ -1783,17 +1799,20 @@ fn merge_desired_hooks_core_with(
     }
     let pruned = prune_legacy_hook_objects_in(&mut root, stale);
     let mut added: Vec<String> = Vec::new();
+    // r4(codex r3 REVISE 2): 원문 수 판정은 호출당 한 번 · 건너뜀 경고도 호출당 1줄.
+    let lossless = json_numbers_lossless(&raw_text);
+    let mut skip_warned = false;
     for h in hooks {
         let desired = desired_for(h.script);
         let declared = declared_timeout_for(h);
         // ★1.1.22 hookdedupe: 인정 런처 변형 줄이 이미 2줄 이상이면 먼저 한 줄로(unix = 빈 목록 = 무동작).
         //   r3: 지움 후보 = 엄격 목록(`strict`) · 원문 수가 손실 없이 다시 쓰이지 않으면(json_numbers_lossless) 이번 런 정리 건너뜀.
         let dup = strict(&root, h.event, h.script);
-        if dup.len() >= 2 && !json_numbers_lossless(&raw_text) {
-            eprintln!(
-                "[pack] ⚠ 런처 표기 중복 정리 건너뜀: {} — 원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등)가 있다",
-                settings_path.display()
-            );
+        if dup.len() >= 2 && !lossless {
+            if !skip_warned {
+                warn_dedupe_skipped(settings_path);
+                skip_warned = true;
+            }
         } else if dup.len() >= 2 {
             let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &desired);
             if n > 0 {
@@ -1969,14 +1988,16 @@ fn retune_registered_hook_timeouts_core(
         return Err("settings root is not an object".into());
     }
     let mut raised: Vec<String> = Vec::new();
+    let lossless = json_numbers_lossless(&raw_text); // r4: 호출당 한 번 · 경고 1줄
+    let mut skip_warned = false;
     for h in hooks {
         // ★1.1.22 hookdedupe: 런처 표기 중복 정리(선언 timeout 유무와 무관 · SessionStart 포함) · r3 = 엄격 목록 + 원문 수 왕복 검사.
         let dup = strict(&root, h.event, h.script);
-        if dup.len() >= 2 && !json_numbers_lossless(&raw_text) {
-            eprintln!(
-                "[pack] ⚠ 런처 표기 중복 정리 건너뜀: {} — 원문에 손실 없이 다시 쓸 수 없는 수가 있다",
-                settings_path.display()
-            );
+        if dup.len() >= 2 && !lossless {
+            if !skip_warned {
+                warn_dedupe_skipped(settings_path);
+                skip_warned = true;
+            }
         } else if dup.len() >= 2 {
             let pref = hook_command_for(pack_dir, h.script).unwrap_or_default();
             let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &pref);
@@ -9459,6 +9480,23 @@ mod tests {
             assert!(retune_registered_hook_timeouts_core(&p, &pack, &one, &fixed, &fixed).unwrap().is_empty(), "{name}");
             assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
         }
+        // r4(codex r3 REVISE 2): SessionStart·UserPromptSubmit 둘 다 중복 + -0 → 「정리 건너뜀」 경고는 호출당 1줄
+        let rb = script("role-bootstrap.sh");
+        let p = td.join("both-events.json");
+        let body = format!(
+            "{{\n  \"other\": -0,\n  \"hooks\": {{\"SessionStart\": [{{\"hooks\": [{two}]}}], \"UserPromptSubmit\": [{{\"hooks\": [{}, {}]}}]}}\n}}\n",
+            serde_json::json!({"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": 600}),
+            serde_json::json!({"type": "command", "command": desired("role-bootstrap.sh"), "timeout": 600})
+        );
+        std::fs::write(&p, &body).unwrap();
+        let warns = || DEDUPE_SKIP_WARNS.with(|c| c.get());
+        let w0 = warns();
+        merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap();
+        assert_eq!(warns() - w0, 1, "병합: 경고 1줄");
+        let w1 = warns();
+        retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap();
+        assert_eq!(warns() - w1, 1, "재조정: 경고 1줄");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "바이트 무변");
         let _ = std::fs::remove_dir_all(&td);
     }
 

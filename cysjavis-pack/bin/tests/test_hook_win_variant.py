@@ -331,6 +331,39 @@ def fix_pass(PF, root, sink=None):
                 P11._win_launcher_dedupe_once()
             check("D9 원문 수 %s → 정리 건너뜀(바이트·백업 무변)" % nm,
                   open(s9).read() == body9 and not os.path.exists(s9 + ".bak-preflight"), "", sink)
+        # D10(r4 · codex r3 REVISE 1) 잠금 전 검사는 통과 · 잠금을 기다리는 사이 다른 writer 가 -0 을 넣음 → 잠금 안 재검사로 건너뜀 ·
+        #   백업 파일 수 무변(쓰기로 정해지기 전엔 백업을 만들지 않는다) · 바이트 = 끼워 넣은 뒤 그대로
+        s10 = os.path.join(root, "d10.json")
+        json.dump(data, open(s10, "w"), indent=2)
+        PF.resolve_registration_targets = lambda: ([s10], None)
+        real_lock10 = PF._lock
+
+        class _SneakyLock(object):
+            def __init__(self, *a, **k):
+                self.status, self.detail = real_lock10.ACQUIRED, ""
+
+            def acquire(self):
+                body = open(s10).read()
+                open(s10, "w").write(body.replace("{", '{\n  "other": -0,', 1))   # 다른 writer 흉내(잠금 대기 중 끼어듦)
+                return self
+
+            def release(self):
+                pass
+        baks0 = len([n for n in os.listdir(root) if n.startswith("d10.json.bak")])
+        try:
+            PF._lock = type("L", (), {"FileLock": _SneakyLock, "ACQUIRED": real_lock10.ACQUIRED,
+                                      "atomic_write_text": staticmethod(real_lock10.atomic_write_text)})
+            P12 = PF.Preflight.__new__(PF.Preflight)
+            P12.fix = True
+            with windows_like(PF, seat=True):
+                P12._win_launcher_dedupe_once()
+        finally:
+            PF._lock = real_lock10
+        after10 = open(s10).read()
+        baks1 = len([n for n in os.listdir(root) if n.startswith("d10.json.bak")])
+        check("D10 잠금 대기 중 -0 끼어듦 → 정리 건너뜀 · 백업 파일 수 무변(%d→%d) · 끼어든 글자 그대로" % (baks0, baks1),
+              baks0 == baks1 == 0 and '"other": -0' in after10 and len(hook_lines(s10, "UserPromptSubmit", "inject-context.sh")) == 2,
+              "", sink)
         check("D7 r2 좁히기 무접촉(유니코드 공백 · 같은 글자 반복 · 대소문자 경로 · 수 matcher · 소수 timeout) = 바이트 무변",
               open(s7).read() == body7, "", sink)
     finally:

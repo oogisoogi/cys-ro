@@ -281,3 +281,12 @@
 - ㉢ 회수에서 `rmdir` 실패 ∧ t 없음(남의 파일이 든 잠금) = 회수 불가(2) → spawned(nomark) · 그때 `.seen` 은 두어 다음 호출도 곧바로 nomark(종전 = 70초 내내 skipped = 신호를 영영 버림). `rmdir` 성공 뒤 `mkdir` 실패 = 남이 먼저 잡음 = 바쁨(종전과 같음).
 - 건드리지 않음: 멈춤·거짓 통과 쪽(r4·r6 에서 닫힌 ⓐⓒ) · 잠금 생성↔t 쓰기 µs 창(r4 수용).
 - r7 수용(안 고침 · 903 r3 §R7 참고 1 · master#79380d47): `.seen` 이 잠금 폴더보다 **뒤에** 쓰였는데 내용(시각)만 30초+ 전이면(한 호출이 시각을 잰 뒤 `.seen` 을 쓰기까지 30초 넘게 멈춤 = 절전 복귀 같은 경우) ㉡ 이 안 걸려 r7 도 바로 회수 — 결과 = 신호 겹침뿐(멈춤·거짓 통과 없음).
+
+**r8(integ4 · CI 8b0878587 ubuntu-pack-suite 붉음 → master#e09f4972 「최종 push 에 얹는다」)** — `_cys_hf_lock` 1곳:
+- 붉음 = 우분투 dash 에서 barrier 12회 중 5회 「spawned + spawned(nomark)」 동시. 자리 = mkdir 실패 → `[ ! -e ]`(있음) → **그 사이 주인이 풂** → `[ -d ] || return 2` 가 「폴더 아님 = 생성 불능」 으로 읽음 → nomark(r6 에서 생긴 줄).
+- 고침 = 그 자리에서 `[ -e ]` 면(폴더 아닌 것) 종전대로 2 · 사라졌으면 **한 번 더 mkdir** — 잡으면 0(호출자가 표식을 다시 읽음: 인수자가 풀었으면 새 표식 = skipped · 신호를 끝낸 정리가 풀었으면 표식 없음 = 새로 만들어 spawned) · 못 잡으면 1(남의 산 잠금).
+- master 원안(사라짐 = 바로 바쁨 1)을 다듬은 이유: 잠금은 신호를 끝낸 **정리 길**(자기 죽은 표식을 잠금 안에서 지움)도 잡는다 — 그 정리가 창 안에서 풀면 원안은 B 를 skipped 로 돌리는데 표식도 없고 아무도 안 돌림 = B 의 신호를 잃음(r7 은 그 꼴에서 nomark 로 보냈으니 원안은 그 꼴의 회귀). 창 넓힘 시연(dash·sh): r7 = 인수 T·정리 C 둘 다 nomark · 원안 = T skipped · C skipped(잃음) · r8 = T skipped · C spawned.
+- 표식을 자기 토큰으로 쓰는 자리(set -C 생성 · 잠금 안 덮어쓰기 · 잠금 안 새로 만듦)는 셋 다 곧바로 `spawned` → 배경 신호 실행 = 「표식만 새로 쓰이고 아무도 안 돌림」 꼴 없음.
+- 남은 「두 검사 사이 상태 바뀜」 자리(수용 · 결과 = 신호 1개가 앞 신호 끝 경계에서 합쳐짐 = 1ms 일찍 온 실패가 inflight 로 skipped 되는 것과 같음 · 또는 드문 겹침): ① mkdir 재시도 실패 → `[ -e ] || return 2` 사이에 남이 잡았다 풂(두 바퀴 µs) = 2 → nomark(겹침) ② `-d` 뒤 t 읽기 전 사라짐 = t 없음 길 → .seen 적고 ㉠ 재확인에서 지움 → 바쁨 ③ t 읽은 뒤(산 잠금) 정리가 풂 = 바쁨 ④ 회수 rmdir 성공 뒤 mkdir 실패 = 바쁨.
+- 시험 test_hook_fail_log `test_signal_lock_vanished_between_checks_retries` = _lib.sh 사본의 그 검사 앞에 sleep 0.6(창 넓힘) + 정지점 CYS_TEST_HF_HOLD → ⑴ 인수자가 풂 = skipped · 인수자 표식 그대로 ⑵ 정리가 풂 = spawned. 뮤턴트 3(원안 · r7 꼴 · 폴더 아닌 것 검사 제거) 전부 붉음(sh·dash).
+- 같은 묶음: test_settings_torn_write 「3 indent」 글자 대조를 접두로(hookdedupe 가 `_settings_rmw` 에 require_lock 인자를 더해 글자만 깨짐 · 뜻 불변).

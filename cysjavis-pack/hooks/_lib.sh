@@ -558,7 +558,16 @@ _cys_hf_lock() {
     fi
     [ -e "$1" ] || return 2   # 폴더가 없는데 못 만듦(읽기 전용 폴더) = 생성 불능
   fi
-  [ -d "$1" ] || return 2   # .lock 자리가 폴더 아님 = 생성 불능
+  # ★(r8 · CI 우분투 dash 실측 · barrier 5/12 붉음) `[ ! -e ]` 뒤 · 여기 전에 주인이 풀면 자리가 비어 「폴더 아님」 = 생성 불능(2) →
+  #   nomark = 신호 2개 동시였다. 폴더 아닌 것이 있음 = 종전대로 2 · 사라짐 = 방금 풀림 → 한 번 더 잡아 봄(잡으면 호출자가 표식을 다시
+  #   읽음: 인수자가 풀었으면 새 표식 = skipped · 신호를 끝낸 정리가 풀었으면 표식 없음 = 새로 만들어 spawned · 못 잡으면 남의 산 잠금 = 바쁨).
+  if [ ! -d "$1" ]; then
+    [ -e "$1" ] && return 2   # .lock 자리가 폴더 아님 = 생성 불능
+    if mkdir "$1" 2>/dev/null; then   # 다시 잡기 = 1회 고정(되풀이 없음)
+      { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; rm -f "$1.seen"; } 2>/dev/null; return 0
+    fi
+    return 1   # 그 1회도 못 잡음(남이 또 잡음 · 또 사라짐 무엇이든) = 바쁨 → skipped · 기다림·되풀이 0(멈춤 0 이 먼저)
+  fi
   _cys_hl_l=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l < "$1/t"; } 2>/dev/null
   if [ -z "$_cys_hl_l" ]; then
     # ★(r6 · 903 r3 실측) t 없음 = 방금 만든 남의 잠금일 수 있다 → 바쁨(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).

@@ -369,6 +369,63 @@ class T(unittest.TestCase):
             _wait_bg(env)
         self.assertTrue(os.path.isfile(os.path.join(lk, ".DS_Store")), "남의 파일을 지웠다")
 
+    def test_signal_lock_vanished_between_checks_retries(self):
+        # r8(CI 우분투 dash · barrier 12회 중 5회 = spawned + spawned(nomark) 동시): B 의 mkdir 실패 → `[ ! -e ]` 있음 → 그 사이 주인이
+        #   풀면 `[ -d ]` 가 「폴더 아님 = 생성 불능(2)」 으로 읽어 nomark 였다. 창을 넓힌 _lib.sh 사본(그 검사 바로 앞 sleep 0.6)으로
+        #   결정론 재현(정지점 CYS_TEST_HF_HOLD 로 B 를 잠금 직전에 세운 뒤 풀고 0.25초에 주인 동작):
+        #   ⑴ 인수자 A 가 표식을 새로 쓰고 풂 = B 는 skipped(신호 2개 동시 아님) ⑵ 신호를 끝낸 정리 D 가 자기 표식을 지우고 풂 = B 가
+        #   다시 잡아 새 표식으로 spawned(「바쁨」 으로만 돌렸으면 아무도 안 돌린 채 B 의 신호를 잃음). r7 = 둘 다 nomark.
+        import time as _t
+        hooks = os.path.join(self.st, "hooks-gap")
+        shutil.copytree(HOOKS, hooks)
+        lib = os.path.join(hooks, "_lib.sh")
+        src = open(lib, encoding="utf-8").read()
+        gap_at = '  if [ ! -d "$1" ]; then\n'
+        self.assertEqual(src.count(gap_at), 1, "창 넓힘 자리(_cys_hf_lock 의 -d 검사)를 못 찾음")
+        with open(lib, "w", encoding="utf-8") as f:
+            f.write(src.replace(gap_at, "  sleep 0.6\n" + gap_at))
+        env, sig = self._counsel_env()
+        hold = os.path.join(self.st, "hold")
+        env = dict(env, CYS_TEST_HF_HOLD=hold)
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        got = {}
+        for case in ("takeover", "cleanup"):
+            for x in os.listdir(self.st):
+                if x.startswith("hold."):
+                    os.unlink(os.path.join(self.st, x))
+            now = int(_t.time())
+            with open(mk, "w") as f:
+                f.write("%d D.1\n" % (now - 1000))
+            os.mkdir(lk)
+            with open(os.path.join(lk, "t"), "w") as f:
+                f.write("%d D.1\n" % now)
+            open(hold, "w").close()
+            p = subprocess.Popen([SH, "-c", '. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hooks], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            t0 = _t.monotonic()
+            while not any(x.startswith("hold.") for x in os.listdir(self.st)) and _t.monotonic() - t0 < 30:
+                _t.sleep(0.02)
+            os.unlink(hold)
+            _t.sleep(0.25)
+            if case == "takeover":
+                with open(mk, "w") as f:
+                    f.write("%d A.9\n" % now)
+            else:
+                os.unlink(mk)
+            os.unlink(os.path.join(lk, "t"))
+            os.rmdir(lk)
+            p.wait(timeout=60)
+            line = self.lines()[-1]
+            got[case] = line.split(" signal=")[1].split(" ")[0] if " signal=" in line else "?"
+            if case == "takeover":
+                got["takeover-marker"] = "A.9" if "A.9" in open(mk).read() else "바뀜"
+            _wait_bg(env)
+        # 시연 표(창 넓힘 · sh·dash 같음) — r7: T nomark·C nomark(신호 2개 동시) · 원안(사라짐 = 바로 바쁨): T skipped·C skipped(표식 없음·
+        #   아무도 안 돌림 = 잃음) · r8(한 번 더 mkdir): T skipped·C spawned. 뮤턴트가 어느 칸으로 떨어지는지 실패 문구에 그대로 보인다.
+        self.assertEqual(got, {"takeover": "skipped(inflight)", "takeover-marker": "A.9", "cleanup": "spawned"},
+                         "사라진 잠금 처리 — r7 꼴이면 T·C 가 spawned(nomark) · 원안 꼴이면 C 가 skipped(inflight)")
+
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구
         #   skipped(inflight) 대신 spawned(nomark).

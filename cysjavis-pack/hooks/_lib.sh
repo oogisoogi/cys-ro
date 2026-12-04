@@ -560,7 +560,16 @@ _cys_hf_dead() {
 #   생겼으면 .seen 을 지운다 · 회수에서 rmdir 이 실패했는데 t 가 없으면(남의 파일이 든 잠금) 회수 불가(2) = nomark(신호는 간다).
 #   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
 _cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t 를 씀 — 실패면 잡은 폴더를 돌려놓고 2(nomark · 잡았다고 하고 못 푸는 잠금 0)
-  if { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  # ★(r15 · CI 우분투 러너 실측 12-05 · master#4d7be80a 안 1) 소유권 = mkdir 종료 코드가 아니라 t 의 배타 생성(noclobber = O_EXCL).
+  #   경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(러너 strace: mkdir=-1 EEXIST 인데 셸이 이 함수로 옴 · Rust 판 coreutils 추정 ·
+  #   손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0) → 두 훅이 함께 「잡음」 = 신호 겹침. set -C 는 현재 셸에서 켰다 되돌림(서브셸 0).
+  #   실패 3갈래: t 있음 = 남이 먼저 씀 → 1 바쁨 · 폴더 사라짐 = 주인이 다 하고 풂 → 1 바쁨(둘 다 남의 폴더·t 무접촉) · 그 밖 = 쓰기 오류 → r10 되돌림 2.
+  case "$-" in *C*) _cys_ht_c=1 ;; *) _cys_ht_c=0; set -C ;; esac
+  { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; _cys_ht_r=$?
+  [ "$_cys_ht_c" = 1 ] || set +C
+  if [ "$_cys_ht_r" = 0 ]; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  [ -e "$1/t" ] && return 1
+  [ -d "$1" ] || return 1
   rm -f "$1/t" 2>/dev/null; rmdir "$1" 2>/dev/null; return 2
 }
 _cys_hf_lock() {

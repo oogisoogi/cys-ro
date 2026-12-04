@@ -272,7 +272,7 @@ class T(unittest.TestCase):
         self.assertTrue(os.path.exists(sig), "죽은 표식 때문에 신호가 빠졌다")
 
     # ───────── ★integ3(codex slowhooks r2 판정 ④⑤): 죽은 표식 인수 단일화 · 비정규·교체 실패 표식 = nomark ─────────
-    def test_signal_stale_takeover_single_owner_under_barrier(self):
+    def _takeover_barrier(self, path_prefix=None, rounds=12):
         # ④ 죽은 표식 위 실패 훅 2개를 **인수 잠금 직전**(r12: 시험용 사본의 표지 자리 정지점)에 함께 세운 뒤 동시에 푼다 — 둘 다 죽은
         #   표식을 읽은 상태에서 경합 = 회마다 spawned 정확히 1 · 신호 python 최대 동시 1(12회).
         import time as _t
@@ -280,11 +280,13 @@ class T(unittest.TestCase):
         shim, log = self._slow_py(1)
         hold = os.path.join(self.st, "hold")
         env = dict(env, CYS_PY=shim)
+        if path_prefix:
+            env["PATH"] = path_prefix + os.pathsep + env.get("PATH", "")
         hooks = _hooks_with_window(os.path.join(self.st, "hooks-win"), _hold_lines(hold))
         mk = os.path.join(self.st, "hook-signal.inflight")
         script = '. "%s/_lib.sh"; cys_hook_fail h%%d 124 y; exit 0' % hooks
         bad = []
-        for rnd in range(12):
+        for rnd in range(rounds):
             open(log, "w").close()
             for x in os.listdir(self.st):
                 if x.startswith("hold."):
@@ -313,8 +315,53 @@ class T(unittest.TestCase):
             n_any = sum(" signal=spawned" in x for x in new)
             if (arrived, len(new), n_sp, n_any, peak) != (2, 2, 1, 1, 1):
                 bad.append((rnd, arrived, len(new), n_sp, n_any, peak))
+        return bad, os.path.exists(mk + ".lock")
+
+    def test_signal_stale_takeover_single_owner_under_barrier(self):
+        bad, left = self._takeover_barrier()
         self.assertEqual(bad, [], "죽은 표식 인수자가 둘(회, 정지점 도착, 줄, spawned, spawned*, 동시)")
-        self.assertFalse(os.path.exists(mk + ".lock"), "인수 잠금이 남았다")
+        self.assertFalse(left, "인수 잠금이 남았다")
+
+    def _fake_mkdir_dir(self):
+        """경합에서 지고도 rc 0 을 주는 mkdir 흉내(진짜 mkdir 를 부른 뒤 늘 0) — 12-05 CI 우분투 러너 실측 꼴(Rust 판 coreutils 추정)."""
+        d = os.path.join(self.st, "fakebin")
+        os.makedirs(d, exist_ok=True)
+        real = shutil.which("mkdir") or "/bin/mkdir"
+        with open(os.path.join(d, "mkdir"), "w") as f:
+            f.write('#!/bin/sh\n"%s" "$@" 2>/dev/null\nexit 0\n' % real)
+        os.chmod(os.path.join(d, "mkdir"), 0o755)
+        return d
+
+    def test_signal_takeover_single_owner_when_mkdir_lies(self):
+        # r15(master#4d7be80a 안 1): 잠금 소유 = t 의 배타 생성 — mkdir 가 경합에서 지고도 rc 0 을 줘도 인수자는 하나(맥·GNU 에서도 이 결함을 봄).
+        bad, left = self._takeover_barrier(path_prefix=self._fake_mkdir_dir())
+        self.assertEqual(bad, [], "mkdir 가 늘 0 일 때 인수자가 둘(회, 정지점 도착, 줄, spawned, spawned*, 동시)")
+        self.assertFalse(left, "인수 잠금이 남았다")
+
+    def test_signal_take_exclusive_t(self):
+        # r15: _cys_hf_take 실패 3갈래 — t 있음 = 1(남의 t·폴더 그대로) · 폴더 없음 = 1 · 쓰기 오류(쓰기 권한 없는 폴더) = 2 + 폴더 되돌림.
+        d = os.path.join(self.st, "tk")
+        L = os.path.join(d, "x.lock")
+        os.makedirs(L)
+        with open(os.path.join(L, "t"), "w") as f:
+            f.write("9 A.1\n")
+        base = '. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=B.1; ' % HOOKS
+        r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"; case "$-" in *C*) echo C-left ;; esac' % L, _base_env())
+        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
+        self.assertEqual(open(os.path.join(L, "t")).read(), "9 A.1\n", "남의 t 를 덮어썼다")
+        r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"' % os.path.join(d, "gone.lock"), _base_env())
+        self.assertEqual(r.stdout, "rc=1\n", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, "gone.lock")), "사라진 폴더를 만들었다")
+        r = _sh(base + 'set -C; _cys_hf_take "%s/new.lock" || :; mkdir "%s/new.lock"; _cys_hf_take "%s/new.lock"; echo "rc=$?"; '
+                'case "$-" in *C*) echo C-kept ;; esac' % (d, d, d), _base_env())
+        self.assertEqual(r.stdout, "rc=0\nC-kept\n", "부른 쪽의 set -C 를 껐다(또는 새 잠금을 못 잡음): %r %r" % (r.stdout, r.stderr))
+        if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            ro = os.path.join(d, "ro.lock")
+            os.makedirs(ro)
+            os.chmod(ro, 0o500)
+            r = _sh(base + '_cys_hf_take "%s"; echo "rc=$?"' % ro, _base_env())
+            self.assertEqual(r.stdout, "rc=2\n", r.stderr)
+            self.assertFalse(os.path.exists(ro), "쓰기 오류인데 내 폴더를 되돌리지 않았다(r10)")
 
     def test_signal_lock_without_t_is_busy_then_reclaimed(self):
         # r6(903 r3 실측): 남의 잠금 폴더는 있는데 t 가 아직 없음 = 「바쁨」(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).

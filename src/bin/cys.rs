@@ -20805,6 +20805,7 @@ cys close-surface <ref> · cys ps / cys kill <pid> · cys pause(큐 배달·스�
 (preflight·claim-role·cys boot·check)을 손으로 재현하는 것도 같은 중복이다. \
 그 밖에는 §0의 잔여 의무(③복원 점검·⑤승인 채널 확보·⑥구동 보고)를 하고, 위 내용을 사용자에게 \
 그대로 알려도 된다. \
+부트가 끝나기 전(이 레인 boot-last 의 자기 런 완주 전)에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 마라(오너 질문에는 답한다). \
 구동 보고 후에는 orchestra next-action 으로 다음 액션 큐를 결정론 확인하라 — \
 ★임무 게이트(exit code가 사실이다): exit 0=오너가 이 세션에 임무를 지정했다 → 자율 착수 / \
 exit 3=임무 미지정 → **자율 착수 금지**, 출력된 \"대기 중인 작업 N건이 있습니다. 이어서 \
@@ -34457,6 +34458,7 @@ mod tests {
             "같은 스크립트를 손으로 재실행하지 마라",  // 중복 기동 금지
             "exit 3=임무 미지정",                      // ②임무 게이트 대수
             "**자율 착수 금지**",
+            "자기 런 완주 전)에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 마라", // ★1.1.22 r2 부트 끝 전 발주 금지(§0-A·CORE 와 같은 뜻)
             "cys feed push --wait",                    // ③승인 통로
             "자율 진행 권한은 기본 미부여",            // ④권한 미부여
             "soul.md",

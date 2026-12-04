@@ -118,11 +118,12 @@
 
 **권고 C:**
 - 상속 직후 새 좌석 큐에 **한 줄 요약**을 넣는다: 「[큐 만기 n건 · 옛 좌석 N · 첫 줄 머리 m자씩] — 다시 할지 판단하라 · 본문 재배달 아님」.
+  - ★r2 개정(§11 항목 2): 머리글 = min(본문 글자 수/2, 20)자 + 늘 「…」 · 줄머리 = 「만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)」 · 문구 = 「전문 재배달 없음(머리글만)」. r1(앞 40자)은 40자 이하 지시의 전문을 실었다.
 - 원장 묘비는 그대로 둔다.
 
 **깨는 시험(이름):**
 - `d7_parked_expired_successor_gets_one_digest`
-- `d7_parked_expired_digest_has_no_bodies`(본문 재배달 0)
+- `d7_parked_expired_digest_has_no_bodies`(전문 재배달 0 · 머리글만 · r2: 12자·40자 지시 전문 부재 단언)
 - `d7_parked_expired_digest_once_per_inheritance`
 - `d7_parked_alive_items_unchanged_by_digest`(살아 있는 항목 순서·내용 불변)
 
@@ -174,7 +175,7 @@
 | role-capability-gate(도구마다 · 범위 밖) | 7.3s | 7.3s | 30.5s | 30.3s | 1 → 1 |
 | dept-chat-inject · directive-event-inject | 0.0s | 0.0s | 0.0s | 0.0s | 0 → 0(이 조건) |
 
-- **상담소 신호 배경 분리**(`hooks/_lib.sh` cys_hook_fail): 안쪽 상한 30초(`CYS_HOOK_SIGNAL_TIMEOUT_S`).
+- **상담소 신호 배경 분리**(`hooks/_lib.sh` cys_hook_fail): 안쪽 상한 30초(`CYS_HOOK_SIGNAL_TIMEOUT_S`). ★r2: 120초 · 로그 값 `spawned` · 표식 소유자 토큰 · 미래 시각 = 죽은 표식(§11 항목 3·4) — 아래 r1 서술은 이력.
   - 쌓임 막기 = 표식 `hook-signal.inflight`(noclobber 원자 생성 · 나이 ≥ 상한+5초면 죽은 표식으로 지우고 1회 재시도 · 잠금 대기 0).
   - 빠진 신호는 실패 줄의 `signal=skipped(inflight)` 칸에만 남긴다. 줄을 따로 쓰지 않는 까닭 = 일일 hook_rc_nonzero(`javis_counsel.probe_errors` = 줄 수) 보존.
   - ⚠ **상담소 신호 수는 모자랄 수 있음**(signal CLI 에 개수 인자 없음).
@@ -200,3 +201,42 @@
   - **연속 실패 n번**: 신호 python n개 동기 → 동시 ≤1개(나머지는 기록만 · 메모리 압박 중첩 차단).
   - **복원 1번**: 부트 python 사슬 수는 같고, master 좌석이 그것을 기다리며 묶이지 않는다(배경 실행).
   - 좌석 수 자체를 줄이는 것은 ㉯의 몫.
+
+## 11. r2 고침 (893 VERDICT REVISE + codex 1R BLOCK 2 · 브리프 2026-12-04-slowhooks-r2-fix.md)
+
+| # | master 판정 | 한 일 | 자리 |
+|---|---|---|---|
+| 1 | 상한 실행기 = python 감싸개 금지 | timeout/gtimeout 을 **실동작**으로 판별(`<t> 5 true` rc 0 ∧ `<t> -k 2 0.1 sleep 3` rc 124 → `k:` · `-k` 모르면 `<t> 0.1 sleep 3` → `p:`) · 없으면 셸 내장 감시(배경 + `sleep` 타이머 + `set -m` 그룹째 KILL · 그룹 생성 실측 판별 `kill -0 -- -pid`) · 그것도 없으면 상한 없이 + hook-errors.log 1회(`timeout-runner:none` · 표식 `hook-timeout-none.noted`). 판별 1회 → `CYS_TIMEOUT_KIND` export + `<상태>/timeout-kind.cache`(종류·PATH·셸 3줄 · 형제 훅도 셸 내장 read 로 물려받음). `-k` 로 끝난 137 → 124. | `hooks/_lib.sh` 5-b |
+| 2 | F2 전문 절대 불가 | 머리글 = min(글자 수/2, 20)자 + 늘 「…」 · 줄머리 틀 「만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)」 · 「전문 재배달 없음 · 머리글만」 | `handlers.rs` parked_expired_digest_text |
+| 3 | 신호 상한 120 · 로그 사실대로 | 기본 120초 · `signal=spawned`/`spawned(nomark)`/`skipped(inflight)`/`none` · 미래 시각 표식 = 죽은 표식 | `_lib.sh` cys_hook_fail |
+| 4 | 표식 소유자 토큰 | 표식 = 「epoch pid.난수」 · 회수 = 덮어쓰고 다시 읽어 내 토큰일 때만 소유(rm 불필요) · 배경 자식은 내 토큰일 때만 지움 · 시각 불명이면 표식 안 씀 | 같은 곳 |
+| 5 | nudge `\u` | 원문에 `\u` 가 보이면 조기 종료 안 함(종전 파싱 길) · 주석 「반드시」 범위 = `\u` 없는 입력 | `commit-memory-nudge.sh` |
+| 6 | 「끝 알림 전 발주 금지」 범위 일치 · 바이트 예산 불변 | MASTER_DIRECTIVE §0-A: 1행 「발주는 부트 끝 뒤」 + 공통 줄 「부트 끝 전 발주 금지(1·2행 공통)」 + 2행 배경 실행 괄호 · 같은 절 군더더기 7곳 줄여(3행·경로 규약의 스크립트 전체 경로 → 「2행」 참조 · 숫자부 문장 · 남의 pane 괄호 · 미러 채널 문장 · exit 주체 머리·문장) **89,189B**(예산 89,192 · 줄 수 764 = 기준과 같음 → 줄 범위 상수 불변) · CORE 2 요지 줄 교체 · 레거시 발화문 2곳 + `cys.rs` boot_note_text 에 같은 문장(고지가 셋이라 셋 다) · gen_ceo_template · CORE §0-A 해시·target sha · released 해시 재생성 | directives · hooks · `src/bin/cys.rs` |
+| 7 | 시험 그물 | 아래 | `bin/tests/*` · handlers.rs · cys.rs |
+
+**R1 대역(893 장치 `drive.py` 그대로 · 대체 갈래 = System32 꼴 timeout 을 PATH 앞에 · 기준판도 같은 날 다시 잼 · 하네스가 본 시간 초 / python 기동)**
+
+| 입력 1번 | D=7 | D=30 | D=100 |
+|---|---|---|---|
+| 기준 GNU | 15.5 / 3 | 39.2 / 4 | 109.2 / 4 |
+| r2 GNU | 15.5 / 3 | 17.0 / 4 | 17.2 / 4 |
+| 기준 대체 | 36.9 / 7 | 129.5 / 8 | 409.2 / 8 |
+| **r2 대체** | **15.1 / 3** | **16.6 / 4** | **16.5 / 4** |
+| r2 맥 실물 /usr/bin/timeout(`k:`) | 15.2 / 3 | 16.9 / 4 | 17.0 / 4 |
+
+| Bash 1번(capgate 등록) | D=7 | D=30 | D=100 |
+|---|---|---|---|
+| 기준 GNU / 대체 | 15.3 / 22.1 | 45.2 / 45.3 | 115.2 / 115.2 |
+| r2 GNU / 대체 / 맥 실물 | 8.1 / 8.0 / 7.7 | 15.0 / 15.0 / 15.0 | 15.1 / 15.0 / 15.0 |
+
+**윈 실기 W1 문장(893 r1 §7 7개 + 판별 1줄 · master 수정용)**
+1. W1-a 상한 갈래 판별 = 윈 시험 기기 master 좌석에서 입력 1회 뒤 `%USERPROFILE%\.cys\state\timeout-kind.cache` 첫 줄(훅 프로세스가 판별한 값 · `k:/usr/bin/timeout`=GNU 갈래 · `sh`=셸 감시 · 파일 없음 = 「없음」 → hook-errors.log `timeout-runner:none` 1줄)을 읽는다.
+2. W1-b F4#1 프로브 3초: cys.exe 를 10초 자는 대역으로 → 3초에 프로브 음성·본체 경로.
+3. W1-c 신호 배경 손잡이: 훅 실패 시 하네스가 훅 끝을 곧바로 보는지 · hook-errors.log `signal=spawned` → 다음 `signal=skipped(inflight)`.
+4. W1-d 배경 자식 생존: 훅 bash 가 끝난 뒤 Claude Code(윈)가 훅 프로세스 트리를 잡(Job Object)으로 함께 죽이는지 — 죽이면 배경 신호는 늘 0줄(`%USERPROFILE%\.config\agora\counsel\signals.jsonl` 줄 수 증가 여부).
+5. W1-e noclobber 원자성: Git Bash `set -C` 가 NTFS 에서 동시 실패 20건에 spawned 1건인지.
+6. W1-f 사용자 기기 python 빈 실행 시간 vs 안쪽 상한 120초.
+7. W1-g 배경 부트(F1ⓐ): Bash `run_in_background` 끝 알림 · 15분 무소식 시 `javis_bootstrap.py status`.
+8. (r2 새) W1-h 셸 감시 갈래(`sh`)일 때 MSYS 그룹 KILL 이 네이티브(.exe) 손자까지 닿는지 — `cys_timeout_run 2 cmd //c "ping -n 20 127.0.0.1"` 가 2초 안팎에 rc 124 · 남은 ping 0.
+
+**고치지 않은 것**: 프렐루드 부재 시 role-bootstrap.sh 프로브 무상한(주석에 사실대로 · 팩 손상 상황) · dash 에서 `-k` 가 KILL 로 끝날 때 셸이 「Killed: 9」 를 stderr 에 1줄 찍음(bash 는 안 찍음 · TERM 무시 대상일 때만) · grill-* 상한·capgate(범위 밖 · 종전 📌).

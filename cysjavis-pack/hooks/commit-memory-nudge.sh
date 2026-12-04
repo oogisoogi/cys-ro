@@ -18,10 +18,12 @@ INPUT=$(cat 2>/dev/null)
 # ★(1.1.22 · TICKET=cysr-1122-slowhooks F3) python 을 띄우기 **전** 조기 종료 — Bash 도구마다 도는 훅이라
 #   python 기동 1회가 곧 Bash 1번의 지연이다(윈 느린 기기 실측: 기동이 초~분 단위 · R1 대역 D=7s → 7.2s/회).
 #   같은 동작의 근거: 아래 python 경로가 무엇이든 출력하는 조건 = command 가 'git commit ' 을 품거나 'git commit'
-#   으로 끝남 — 그 글자들(영문·공백)은 JSON 에서 이스케이프되지 않으므로 원문에 'git commit' 이 없으면 python 경로도
-#   반드시 exit 0·출력 0 이다. 원문에 있으면(다른 칸이어도) 종전 경로를 그대로 탄다(대조 = test_commit_nudge_early_exit).
+#   으로 끝남. 그 글자들(영문·공백)은 JSON 에서 **보통** 그대로 쓰이지만 `\uXXXX` 로도 쓸 수 있다(`git\u0020commit` ·
+#   `\u0067it commit` = 같은 명령 · r2 codex REVISE). 그래서 「반드시 같다」 의 범위 = **원문에 `\u` 이스케이프가 없는
+#   입력**이다 — `\u` 가 하나라도 보이면 조기 종료하지 않고 종전 python 파싱 길로 간다(하네스는 ASCII 를 이스케이프하지
+#   않아 실사용 비용 ≈0). 원문에 'git commit' 이 있으면(다른 칸이어도) 종전 경로를 그대로 탄다(대조 = test_commit_nudge_early_exit).
 case "$INPUT" in
-  *'git commit'*) ;;
+  *'git commit'*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 CMD=$(printf '%s' "$INPUT" | "$CYS_PY" -c "import json,sys

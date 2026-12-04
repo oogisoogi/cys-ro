@@ -140,7 +140,8 @@ class T(unittest.TestCase):
 
     def test_path_stays_last(self):
         _, ln = self.run_sh('cys_hook_fail h 1 y')
-        self.assertRegex(ln[0], r" cys=(yes|no) cat=yes path=[^ ]")
+        # ★1.1.22 slowhooks: signal= 칸이 cat= 와 path= 사이에 들어갔다(path 는 빈칸을 품을 수 있어 늘 마지막 · 893 r1 #1).
+        self.assertRegex(ln[0], r" cys=(yes|no) cat=yes signal=\S+ path=[^ ]")
 
 
 if __name__ == "__main__":

@@ -53,7 +53,9 @@ fi
 command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 
 # ★(1.1.22 · TICKET=cysr-1122-slowhooks F4#1·#2) 능력 프로브(`cys hook user-prompt-submit --help`) 상한 3초 — 입력마다 돈다.
-#   프렐루드(_lib.sh)는 이 런처에서 선택이라(없어도 돈다) 상한 실행기가 없으면 종전대로 상한 없이 부른다.
+#   프렐루드(_lib.sh)는 이 런처에서 선택이라(없어도 돈다) 상한 실행기가 없으면 종전대로 **상한 없이** 부른다 — 그 자리는
+#   무상한이다(프렐루드 부재 = 팩 손상 · 그때는 프로브가 느리면 입력도 그만큼 느리다 · r2 에서 고치지 않음 = 범위 밖).
+#   프렐루드가 있으면 상한 실행기는 python 을 띄우지 않는다(timeout/gtimeout 실동작 판별 → 셸 내장 감시 · _lib.sh 5-b).
 #   상한에 걸리면 grep 이 '--input' 을 못 보아 프로브 음성 = 종전 본체 경로(fail-open · 윈 CI 가짜 cys 와 같은 길).
 _cys_help_probe() {
   if command -v cys_timeout_run >/dev/null 2>&1; then

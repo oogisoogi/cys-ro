@@ -97,6 +97,10 @@ CORPUS = [
     ("empty", ""),
     ("non-bash shape", json.dumps({"tool_input": {}})),
     ("unicode-escaped json (ensure_ascii)", json.dumps({"tool_input": {"command": "git commit -m 한글"}})),
+    # ★r2(codex r1 REVISE): JSON 은 ASCII 도 \uXXXX 로 쓸 수 있다 — 원문에 'git commit' 글자가 없어도 같은 명령이다.
+    ("ascii-escaped space git\\u0020commit", '{"tool_input": {"command": "git\\u0020commit -m x"}}'),
+    ("ascii-escaped letters \\u0067\\u0069\\u0074 commit", '{"tool_input": {"command": "\\u0067\\u0069\\u0074 commit -m x"}}'),
+    ("escape but not commit", '{"tool_input": {"command": "echo \\u0041"}}'),
 ]
 
 
@@ -148,7 +152,7 @@ def main():
         check("test_commit_nudge_early_exit_equivalence (코퍼스 %d · 원형이 넛지를 낸 입력 %d)" % (len(CORPUS), nonempty),
               not same and nonempty >= 3, same[:2])   # nonempty ≥ 3 = 「둘 다 빈 출력」 공허 통과 차단
 
-        commit_free = [d for n, d in CORPUS if "git commit" not in d]
+        commit_free = [d for n, d in CORPUS if "git commit" not in d and "\\u" not in d]   # \u 가 보이면 종전 길(r2)
         open(log, "w").close()
         for d in commit_free:
             _run(new, d, env)
@@ -160,6 +164,11 @@ def main():
         n = sum(1 for _ in open(log))
         check("test_commit_nudge_python_when_commit", rc == 0 and n >= 1 and b"additionalContext" in out,
               "rc=%s py=%d out=%r" % (rc, n, out[:60]))
+        # ★r2: ASCII \u 이스케이프 commit 도 넛지를 낸다(종전 python 파싱 길) — 조기 종료가 삼키면 적색.
+        esc = [d for n, d in CORPUS if n.startswith("ascii-escaped")]
+        outs = [_run(new, d, env) for d in esc]
+        check("test_commit_nudge_ascii_escape_still_nudges (%d)" % len(esc),
+              len(esc) == 2 and all(rc == 0 and b"additionalContext" in o for rc, o in outs), outs)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

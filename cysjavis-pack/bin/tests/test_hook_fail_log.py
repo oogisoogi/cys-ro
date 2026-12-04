@@ -203,7 +203,7 @@ class T(unittest.TestCase):
         el = _t.monotonic() - t0
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
         self.assertLess(el, 1.0, "배경 신호가 훅을 붙잡았다(%.2fs)" % el)
-        self.assertIn(" signal=sent ", self.lines()[0])
+        self.assertIn(" signal=spawned ", self.lines()[0])   # ★r2: 배경으로 띄웠다는 뜻(보냈다고 적지 않는다)
         self.assertIn(" path=", self.lines()[0])
 
     def test_signal_bg_eventually_written(self):
@@ -232,7 +232,7 @@ class T(unittest.TestCase):
         ln = self.lines()
         self.assertEqual(len(ln), 5, "실패 줄 수가 실패 수와 다르다(일일 hook_rc_nonzero 왜곡)")
         self.assertLessEqual(peak, 1, "배경 python 이 겹쳤다(peak=%d)" % peak)
-        self.assertEqual(sum(" signal=sent " in x for x in ln), 1, ln)
+        self.assertEqual(sum(" signal=spawned " in x for x in ln), 1, ln)
         self.assertEqual(sum(" signal=skipped(inflight) " in x for x in ln), 4, ln)
 
     def test_signal_stale_marker_is_ignored(self):
@@ -242,8 +242,93 @@ class T(unittest.TestCase):
             f.write("1000\n")
         _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
         _wait_bg(env)
-        self.assertIn(" signal=sent ", self.lines()[0])
+        self.assertIn(" signal=spawned ", self.lines()[0])
         self.assertTrue(os.path.exists(sig), "죽은 표식 때문에 신호가 빠졌다")
+
+    # ───────── ★r2(master 판정 3·4 · 893 #6·#9 · codex REVISE ABA): 안쪽 상한 · 미래 표식 · 소유자 토큰 · 시각 불명 ─────────
+    def test_signal_default_cap_is_120(self):
+        # 기본 안쪽 상한 = 120초(사용자 기기 python 기동 96~101초를 담는다 · 배경이라 훅 시간 영향 0).
+        src = open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8").read()
+        self.assertEqual(src.count('_cys_hf_to="${CYS_HOOK_SIGNAL_TIMEOUT_S:-120}"'), 1)
+        self.assertEqual(src.count("_cys_hf_to=120 ;;"), 1)
+
+    def test_signal_inner_cap_kills_hung_signal(self):
+        # M10: 안쪽 상한이 실제로 신호 자식을 끝낸다 — 상한 2초 · 대역 python 30초 → 상한 뒤 표식이 사라지고 E(끝) 기록 0.
+        env, sig = self._counsel_env()
+        shim, log = self._slow_py(30)
+        env = dict(env, CYS_PY=shim, CYS_HOOK_SIGNAL_TIMEOUT_S="2")
+        import time as _t
+        t0 = _t.monotonic()
+        r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        _wait_bg(env, limit=20)
+        el = _t.monotonic() - t0
+        self.assertFalse(os.path.exists(os.path.join(self.st, "hook-signal.inflight")), "상한 뒤에도 표식이 남았다(%.1fs)" % el)
+        self.assertLess(el, 12, "안쪽 상한이 신호를 끝내지 못했다(%.1fs)" % el)
+        evs = open(log).read().split() if os.path.exists(log) else []
+        self.assertNotIn("E", evs, "30초 대역이 끝까지 돌았다 = 상한 없음")
+        self.assertFalse(os.path.exists(sig), "상한에 걸린 신호가 기록됐다")
+
+    def test_signal_future_marker_is_dead(self):
+        # 미래 시각 표식(시계 역행 · 다른 기계 시각) = 죽은 표식 — 그만큼 신호가 계속 빠지지 않는다(893 #9).
+        env, sig = self._counsel_env()
+        import time as _t
+        with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
+            f.write("%d 999.1\n" % (int(_t.time()) + 3600))
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        _wait_bg(env)
+        self.assertIn(" signal=spawned ", self.lines()[0])
+        self.assertTrue(os.path.exists(sig), "미래 표식 때문에 신호가 빠졌다")
+
+    def test_signal_live_marker_skips(self):
+        # 산 표식(방금 · 남의 토큰) = 띄우지 않는다.
+        env, sig = self._counsel_env()
+        import time as _t
+        live = "%d 999.1\n" % int(_t.time())
+        with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
+            f.write(live)
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertIn(" signal=skipped(inflight) ", self.lines()[0])
+        self.assertEqual(open(os.path.join(self.st, "hook-signal.inflight")).read(), live, "산 남의 표식을 건드렸다")
+
+    def test_signal_owner_token_aba(self):
+        # codex r1 ABA: 늦게 끝난 A 가 B 의 표식을 지우면 안 된다 — A 가 도는 사이 표식을 B 것으로 바꿔 두면 A 가 끝난 뒤에도 B 표식이 남는다.
+        env, sig = self._counsel_env()
+        shim, _log = self._slow_py(3)
+        env = dict(env, CYS_PY=shim)
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertIn(" signal=spawned ", self.lines()[0])
+        a_tok = open(mk).read().split()
+        self.assertEqual(len(a_tok), 2, "표식 = 「epoch 토큰」 두 칸이어야 한다: %r" % a_tok)
+        import time as _t
+        b_line = "%d B-OWNER.42\n" % int(_t.time())
+        with open(mk, "w") as f:
+            f.write(b_line)
+        _t.sleep(6)   # A(대역 3초 + 신호) 끝
+        self.assertTrue(os.path.exists(mk), "A 가 B 의 표식을 지웠다(ABA)")
+        self.assertEqual(open(mk).read(), b_line)
+
+    def test_signal_no_clock_no_marker(self):
+        # 시각을 못 재면(date 없음 · bash 3.2/dash = EPOCHSECONDS·printf %(%s)T 없음) 표식을 쓰지 않는다 — 「0 표식」 이 영영 남는 길 차단.
+        env, sig = self._counsel_env()
+        farm = os.path.join(self.st, "farm")
+        os.makedirs(farm)
+        for t in ("sh", "bash", "cat", "dirname", "mkdir", "wc", "mv", "sleep", "uname", "tr", "head", "env", "kill"):
+            src = shutil.which(t)
+            if src:
+                os.symlink(src, os.path.join(farm, t))
+        env = dict(env, PATH=farm, CYS_PY=sys.executable)
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        ln = self.lines()
+        self.assertEqual(len(ln), 1, ln)
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        if " signal=spawned(nomark) " in ln[0]:
+            self.assertFalse(os.path.exists(mk), "시각 불명인데 표식을 남겼다")
+        else:   # 셸이 스스로 시각을 낼 수 있으면(bash ≥ 4.2) 표식 시각은 0 이 아니어야 한다
+            self.assertIn(" signal=spawned ", ln[0])
+            if os.path.exists(mk):
+                self.assertNotEqual(open(mk).read().split()[0], "0")
 
     def test_counsel_off_writes_nothing(self):
         env, sig = self._counsel_env('{"counsel": {"auto": false}}')

@@ -222,39 +222,39 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 
 | 신호 | 판정 | 네가 할 일 |
 |---|---|---|
-| 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있다 | 훅이 이미 집행 중 | **재실행 금지.** 잔여 의무만: ③복원 점검 · ⑤승인 채널 확보 · ⑥구동 보고+next-action(★임무 게이트 §0-C — exit 3이면 자율 착수 금지·보고 후 정지) |
-| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고. ★**배경 실행**(1.1.22): 부트는 설계상 Bash 도구 상한(10분)을 넘을 수 있다 — 네 Bash 도구에 배경 실행 기능이 있으면 그것으로 돌린다(Claude Code = `run_in_background: true`). 끝 알림이 오면 그 최종 JSON만 인용한다 · **끝나기 전에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 않는다**(오너 질문에는 답한다) · 15분 넘게 끝 알림이 없으면 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py" status` 로 판독한다 · 배경 기능이 없는 에이전트는 종전대로 포그라운드 1회 |
-| 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `state:session_error`이고 `result.retry_eligible:true`다 | 세션 배선 오류 — 도구 파생 래치가 1회 재실행을 허가 | **훅 발화 블록이 있어도 이 행이 1행(재실행 금지)보다 우선한다.** pane 안 **포그라운드**로 run 서브커맨드를 **1회 그대로** 재실행하고(`python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` — 부분 단계 재현 금지) 재실행 출력은 **최종 JSON만** 인용. `retry_eligible:false`면 **재실행 금지** — 세션 배선 문제를 오너에 보고하고 정지 |
+| 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있다 | 훅이 이미 집행 중 | **재실행 금지.** 잔여 의무만: ③복원 점검 · ⑤승인 채널 확보 · ⑥구동 보고+next-action(★임무 게이트 §0-C — exit 3이면 자율 착수 금지·보고 후 정지 · 발주는 부트 끝 뒤) |
+| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고(Bash 배경 실행이 있으면 배경으로 — 10분 초과 가능 · 15분 무소식 = 같은 스크립트 `status`) |
+| 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `state:session_error`이고 `result.retry_eligible:true`다 | 세션 배선 오류 — 도구 파생 래치가 1회 재실행을 허가 | **훅 발화 블록이 있어도 이 행이 1행(재실행 금지)보다 우선한다.** pane 안 **포그라운드**로 run 서브커맨드를 **1회 그대로** 재실행하고(2행과 같은 명령 — 부분 단계 재현 금지) 재실행 출력은 **최종 JSON만** 인용. `retry_eligible:false`면 **재실행 금지** — 세션 배선 문제를 오너에 보고하고 정지 |
 | boot-last 판독이 **이번 런과 다른 `run_id`/`surface`** 를 가리키거나, 종료 출력에 `{"channel":"boot-last-mirror", …, "retry_eligible_unknown":true}`(또는 `log_write_failures`>0)가 있다 | **측정 불능** — 디스크 기록이 이 런의 사실이 아닐 수 있다(계측 쓰기 실패·남의 런) | **재실행 금지.** 측정 불능은 어떤 게이트에서도 통과가 아니다 — `retry_eligible`을 근거로 쓰지 말고, stdout 미러 1줄과 `boot_last` 경로를 그대로 인용해 오너에 보고하고 정지 |
 
+- **부트 끝 전 발주 금지(1·2행 공통)**: boot-last 자기 런 완주(배경 실행이면 끝 알림) 전엔 launch-agent·task-prompt·next-action 착수 금지(오너 질문엔 답한다).
 - **개별 명령 수동 재현 금지**: 훅 컨텍스트가 있든 없든, ⓪preflight·②claim-role·④cys boot·
   ⑤check를 하나씩 손으로 치는 것은 **부트 재실행**이다(중복 preflight·좌석 탈취·CEO 티켓 소각).
   폴백은 언제나 "스크립트 **1회**"이고, 산문 체인이 아니다.
 - **boot-last 경로 규약(레인 스코프)**: 파일 경로는 **레인마다 다르다** — base 레인은
   `~/.cys/state/boot-last.json`, 부서 레인은 `boot-last-<lane>.json`이다. 경로를 손으로 짐작하지 말고
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py" lane-path boot_last` 로 물어라
+  2행 스크립트의 `lane-path boot_last` 로 물어라
   (`lane-path all`은 마커·락·skip 경로까지 낸다 · `status`는 이 레인 마커+base 마커를 함께 덤프한다).
 - **boot-last 판독 규약**: 그 파일은 **같은 레인의** 여러 pane이 공유한다. 읽을 것은 `result` 중 **자기 surface**
-  (`surface` 필드 = 이 pane `CYS_SURFACE_ID`의 **숫자부** — 진입점마다 표기가 `12`/`surface:12`로
-  갈리므로 기록·래치 키는 정규화된 숫자부다. 대조도 숫자부끼리 하라)의 **완주 런**(`state`가 `completed`·`solo_awakening`·
+  (`surface` 필드 = 이 pane `CYS_SURFACE_ID`의 **숫자부** — 표기가 `12`/`surface:12`로
+  갈려도 숫자부끼리 대조)의 **완주 런**(`state`가 `completed`·`solo_awakening`·
   `failed`·`declined`·`session_error` 중 하나 — `running`은 진행 중, `skipped_inflight`는 다른 런 소유)이다.
   **남의 pane이 남긴** `state:declined`(exit 7 정당거부)·`session_error`(exit 10)는 `ok:null`이라
-  **재실행 근거가 아니다**(이 금지는 **남의 pane 기록에 한정**된다). **자기 surface**의 `session_error`는
+  **재실행 근거가 아니다**. **자기 surface**의 `session_error`는
   위 표의 session_error 행이 판정한다 — `result.retry_eligible`(도구 파생 래치)이 유일한 재실행 근거다.
   단 그 값은 **디스크 기록이 이번 런의 사실일 때만** 유효하다: `result.retry_eligible_unknown:true`·
   `result.persist_failed`·`log_write_failures`가 있으면 계측 쓰기가 실패한 것이므로 **재실행 금지**이고
   (측정 불능 행), 실패 런은 종료 시 stdout에 `{"channel":"boot-last-mirror", …}` 1줄을 남긴다 —
-  디스크가 죽어도 인용할 수 있는 채널이다(성공 경로의 최종 JSON과 같은 계급).
+  디스크가 죽어도 인용할 수 있다(최종 JSON과 같은 계급).
 - **부트 시도 합산 상한(선언 1건당)**: 훅 발화 1 + 부트 감독자 예산 3 + 위 session_error 행 1 ≈ **5회**가
   상한이다(각 층이 각자 유계를 집행하며, 스폰 자체는 결손>0 로스터 게이트가 별도로 막는다) — 이 상한을
   넘는 재시도 경로를 새로 만들지 마라.
 - **exit 판독**: 0=완료(또는 부서 단독 각성) · 7=이 surface는 master 아님(인계) ·
   10=세션 컨텍스트 오류(‘남이 master’ 아님 — 세션 배선 확인) · 11=다른 런이 부트 중(정상 skip·
   실패 아님) · 그 외 비0=단계 실패(출력의 단계·원인을 그대로 보고, 자연어 재추론 금지).
-- **exit 판독의 주체 구분 (부트 v2 · 추가 — 위 줄은 지우지 않는다)**: 바로 위 exit 값
-  (0·7·10·11)은 **`javis_bootstrap.py` 의 exit 공간**이다. 부트 v2 는 주체가 셋으로 갈리므로
-  값을 한 표에 뭉치지 마라 — **같은 숫자가 주체마다 다른 사실**을 뜻하고, 뭉치는 순간 처방이
-  뒤집힌다.
+- **exit 판독의 주체 구분 (부트 v2)**: 바로 위 exit 값
+  (0·7·10·11)은 **`javis_bootstrap.py` 의 exit 공간**이다. 부트 v2 는 주체가 셋이라
+  **같은 숫자가 주체마다 다른 사실**이다 — 한 표에 뭉치면 처방이 뒤집힌다.
   - `javis_bootstrap.py`(현행 폴백 경로) — 0·3·4·5·6·7·8·9·10·11·64. **13·14·15 를 내지
     않는다**(코드 상수 실측) — 이 셋을 이 주체에 적으면 유령 계약이다.
   - `javis_orchestra.py check` — 0 READY · 1 미달(부재·관문보류·**역할 주소 미해소**) ·

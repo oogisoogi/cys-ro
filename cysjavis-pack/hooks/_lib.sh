@@ -544,6 +544,9 @@ _cys_hf_dead() {
 #   잠금 = mkdir 원자 생성 + 안에 파일 t(「시각 토큰」). 반환 0 = 잡음 · 1 = 바쁨(잠금 폴더가 있음 — t 가 아직 없어도) · 2 = 만들 수
 #   없음(폴더가 없는데 못 만듦 · 비디렉터리 .lock · 회수 불가 잔존) → 호출자는 2 를 spawned(nomark) 로 강등한다(r4·r6).
 #   죽은 잠금(t 의 시각이 30초 이상 · 미래 · 없음/쓰레기)은 지우고 한 번만 다시 잡는다. 풀기는 t 의 토큰이 내 것일 때만.
+#   ★(r7 · 903 r3 §R6 ⓑ · master#7f3a7277) t 없는 잠금의 나이 = 잠금 폴더 자체(mkdir 시각) 기준 — 폴더가 <잠금>.seen 보다 새것이면
+#   그 .seen 은 앞 잠금이 남긴 것이라 버리고 다시 적는다(셸 내장 test -nt · 외부 stat 0) · .seen 을 적은 뒤 폴더가 사라졌거나 t 가
+#   생겼으면 .seen 을 지운다 · 회수에서 rmdir 이 실패했는데 t 가 없으면(남의 파일이 든 잠금) 회수 불가(2) = nomark(신호는 간다).
 #   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
 _cys_hf_lock() {
   if mkdir "$1" 2>/dev/null; then
@@ -561,14 +564,24 @@ _cys_hf_lock() {
     # ★(r6 · 903 r3 실측) t 없음 = 방금 만든 남의 잠금일 수 있다 → 바쁨(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).
     #   쓰지 못하고 죽은 잠금은 다음 호출에서: 처음 본 시각을 곁 파일 <잠금>.seen 에 적고, 30초 넘게 그대로면 회수.
     _cys_hl_s=""; [ -f "$1.seen" ] && { IFS= read -r _cys_hl_s < "$1.seen"; } 2>/dev/null
-    case "$_cys_hl_s" in ''|*[!0-9]*) { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null; return 1 ;; esac
+    [ -n "$_cys_hl_s" ] && [ "$1" -nt "$1.seen" ] && _cys_hl_s=""   # (r7 ㉡) 폴더가 .seen 보다 새것 = 앞 잠금의 .seen
+    case "$_cys_hl_s" in ''|*[!0-9]*)
+      { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null
+      { [ -d "$1" ] && [ ! -f "$1/t" ]; } || rm -f "$1.seen" 2>/dev/null   # (r7 ㉠) 그 사이 풀렸거나 t 가 생김 = 주인 없는 .seen 을 남기지 않음
+      return 1 ;;
+    esac
     [ "$_cys_hl_s" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1
   fi
   _cys_hl_t="${_cys_hl_l%% *}"
   case "$_cys_hl_t" in ''|*[!0-9]*) _cys_hl_t=0 ;; esac
   if [ "$_cys_hl_t" -gt "$_cys_hf_now" ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then
-    { rm -f "$1/t" "$1.seen"; rmdir "$1"; } 2>/dev/null
-    if mkdir "$1" 2>/dev/null; then { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; return 0; fi
+    { rm -f "$1/t"; } 2>/dev/null
+    if rmdir "$1" 2>/dev/null; then
+      rm -f "$1.seen" 2>/dev/null
+      if mkdir "$1" 2>/dev/null; then { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t"; } 2>/dev/null; return 0; fi
+      return 1   # 지운 뒤 남이 먼저 잡음 = 바쁨
+    fi
+    [ -d "$1" ] && [ ! -f "$1/t" ] && return 2   # (r7 ㉢) 지우지 못했는데 t 없음(남의 파일이 든 잠금) = 회수 불가 → nomark · .seen 은 둔다(다음 호출도 곧바로 nomark · 30초마다 skipped 로 되돌아가지 않음)
     _cys_hl_l2=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l2 < "$1/t"; } 2>/dev/null
     [ -d "$1" ] && [ -n "$_cys_hl_l" ] && [ "$_cys_hl_l2" = "$_cys_hl_l" ] && return 2   # 지우지 못한 채 그대로 = 회수 불가
   fi

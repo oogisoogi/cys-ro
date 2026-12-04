@@ -311,6 +311,64 @@ class T(unittest.TestCase):
         _wait_bg(env)
         self.assertFalse(os.path.exists(lk) or os.path.exists(lk + ".seen"), "회수·풀기 뒤 잠금·곁 파일이 남았다")
 
+    def test_signal_stale_seen_does_not_reclaim_fresh_lock(self):
+        # r7 ㉡(903 r3 §R6 ⓑ · runs/r3/r6/seen.sh ⑴): 앞 잠금이 남긴 100초 전 .seen + 산 주인이 막 만든 빈 잠금(t 쓰기 전) =
+        #   바쁨(skipped) · 남의 잠금을 지우지 않음 · .seen 을 지금 시각으로 다시 적음(r6 = 낡은 .seen 으로 바로 회수 → 소유자 둘).
+        import time as _t
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        old = int(_t.time()) - 100
+        with open(lk + ".seen", "w") as f:
+            f.write("%d\n" % old)
+        os.utime(lk + ".seen", (old, old))
+        os.mkdir(lk)
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertIn(" signal=skipped(inflight) ", self.lines()[-1], "앞 잠금의 낡은 .seen 으로 막 만든 남의 잠금을 회수했다")
+        self.assertTrue(os.path.isdir(lk) and not os.path.exists(os.path.join(lk, "t")), "남의 잠금을 건드렸다")
+        with open(lk + ".seen") as f:
+            self.assertGreaterEqual(int(f.read().strip()), int(_t.time()) - 10, "낡은 .seen 을 다시 적지 않았다")
+
+    def test_signal_seen_not_left_when_lock_changes_meanwhile(self):
+        # r7 ㉠(seen.sh ⑵ 순서): B 가 빈 t 를 읽은 뒤 .seen 을 적는 사이 주인 A 가 ⑴ t 를 쓰고 풀었거나 ⑵ t 를 썼다 → .seen 이
+        #   주인 없이 남지 않는다(r6 = 남아서 30초 뒤 막 만든 산 잠금을 바로 회수). 「그 사이」 = .seen 을 적는 printf 를 함수로 덮어
+        #   그 안에서 A 의 동작을 한다(셸 함수가 내장 printf 보다 먼저 · 결정론).
+        for case, act in (("released", 'rmdir "$L"'), ("t-written", 'command printf "9 A.1\\n" > "$L/t"')):
+            d = tempfile.mkdtemp(prefix="hf-seen-")
+            try:
+                L = os.path.join(d, "x.lock")
+                script = ('. "%s/_lib.sh"; _cys_hf_now=$(date +%%s); _cys_hf_tok=B.1; L="%s"; mkdir "$L"; '
+                          'printf() { %s; unset -f printf; command printf "$@"; }; '
+                          '_cys_hf_lock "$L"; echo "rc=$?"') % (HOOKS, L, act)
+                r = _sh(script, _base_env())
+                self.assertIn("rc=1", r.stdout, (case, r.stdout, r.stderr))
+                self.assertFalse(os.path.exists(L + ".seen"), "%s: .seen 이 주인 없이 남았다" % case)
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def test_signal_lock_without_t_foreign_file_is_nomark(self):
+        # r7 ㉢(903 lockjn junk = 70초 내내 skipped): t 없는 잠금에 남의 파일(.DS_Store 흉내)이 들어 rmdir 이 실패 = 회수 불가 →
+        #   spawned(nomark) · 그 뒤 호출도 곧바로 nomark(30초마다 skipped 로 돌아가지 않음) · 남의 파일은 그대로.
+        import time as _t
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        lk = mk + ".lock"
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        os.mkdir(lk)
+        open(os.path.join(lk, ".DS_Store"), "w").close()
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+        self.assertIn(" signal=skipped(inflight) ", self.lines()[-1], "처음 본 t 없는 잠금을 바쁨으로 보지 않았다")
+        with open(lk + ".seen", "w") as f:
+            f.write("%d\n" % (int(_t.time()) - 40))
+        for i in range(3):
+            _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
+            self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], "남의 파일 든 t 없는 잠금 %d번째 = 신호를 버렸다" % (i + 1))
+            _wait_bg(env)
+        self.assertTrue(os.path.isfile(os.path.join(lk, ".DS_Store")), "남의 파일을 지웠다")
+
     def test_signal_lock_uncreatable_is_nomark(self):
         # r4 ④(a) 인수 잠금을 **만들 수 없으면**(상태 폴더 읽기 전용 · .lock 자리가 보통 파일) 「바쁨」 이 아니다 — 영구
         #   skipped(inflight) 대신 spawned(nomark).

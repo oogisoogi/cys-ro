@@ -354,7 +354,7 @@ class F_EnvBoundary(unittest.TestCase):
     def _cell(self, before_path):
         open(self.log, "w").close()
         os.environ["PATH"] = before_path
-        probe_path = os.path.join(self.tmp, "rt", "python") + os.pathsep + before_path + os.pathsep + "/home/.local/bin"
+        probe_path = os.path.join(self.tmp, "rt", "python") + os.pathsep + before_path + os.pathsep + os.path.join(self.tmp, "ub")
         pf._PROBE["path"] = probe_path                        # prime 이 정한 탐침 PATH(윈에서 생기는 값의 꼴)
         for kind in (None, "utf8", "no_autostart"):
             pf._cys_run([self.cys], env_kind=kind, stdin=subprocess.DEVNULL, timeout=10)
@@ -371,7 +371,7 @@ class F_EnvBoundary(unittest.TestCase):
 
     def test_seat_path_cell(self):
         self._cell(os.pathsep.join([os.path.join(self.tmp, "rt", "python"), os.path.join(self.tmp, "rt", "git", "cmd"),
-                                    "/usr/bin", "/bin", "/home/.local/bin"]))
+                                    "/usr/bin", "/bin", os.path.join(self.tmp, "ub")]))
 
     def test_cysd_spawn_refuses_env(self):
         with self.assertRaises(ValueError):

@@ -1898,6 +1898,121 @@ def _utf8_env(extra=None):
     return env
 
 
+# ── 1.1.22 win-firstday ①-b · 탐침 PATH(TICKET=cysr-1122-win-firstday-fix · master#dc29773c·#2bdd53f9) ──
+# 윈에서 preflight 가 짧은 PATH(동봉 runtime 폴더 없음)로 불리면 sh·uv·uvx 가 안 보여 C35·C43·C20 이 붉었다
+# (러너 47479576444·47480108620·47480615116). 좌석과 같은 도구를 보게 하되 **os.environ 은 바꾸지 않는다** —
+# 붙인 PATH 는 짧게 살고 끝나는 탐침(which·uv·pip·nlm)에만 넘기고, 오래 살거나 떨어져 나가는 자식(cysd·cys 를 거친
+# 데몬 자동 기동·팩 도구 안의 cys)은 지금과 같은 env 를 받는다. 까닭 = 떨어져 나가는 자리에는 정적으로 다 못 세는
+# 간접 자리(팩 파이썬 도구가 안에서 cys 를 부름)가 있어, os.environ 을 바꾸면 빠뜨린 자리가 곧 「샘」 이 된다 —
+# 탐침만 고르면 빠뜨린 자리는 「안 고쳐짐」 에 그친다. cys·cysd 는 단일 입구(_cys_run·_cysd_spawn)로만 부른다
+# (정적 계약 = tests/test_win_firstday_path.py).
+# 차례 = src/lib.rs runtime_bin_dirs(cfg windows) · windows_user_bin_dirs 와 같다(어긋남 = 같은 시험이 lib.rs 를 읽어 대조).
+WIN_RUNTIME_BIN_SUBDIRS = (("python",), ("git", "cmd"), ("git", "usr", "bin"), ("node",))
+WIN_NPM_PREFIX_SUBDIR = "cys-npm"   # = src/lib.rs NPM_PREFIX_WIN_SUBDIR
+_PROBE = {"path": None}
+
+
+def win_user_bin_dirs(home, appdata, localappdata):
+    """src/lib.rs windows_user_bin_dirs 와 같은 목록(is_dir 거름 없음 — 없는 항목은 which 가 그냥 지나간다)."""
+    v = [os.path.join(home, ".local", "bin")]
+    if appdata:
+        v.append(os.path.join(appdata, "npm"))
+    if localappdata:
+        root = os.path.join(localappdata, WIN_NPM_PREFIX_SUBDIR)
+        v += [os.path.join(root, "bin"), root]
+    return v
+
+
+def win_probe_path(os_name, current_path, install_root, home, appdata, localappdata, sep=";"):
+    """탐침 PATH(순수 · 호스트 무관) — 윈이 아니거나 붙일 것이 없으면 None(= 지금 PATH 그대로).
+
+    꼴 = src/lib.rs compose_pane_path 의 레지스트리 없는 판: [동봉 runtime 폴더(실재분)] ; 지금 PATH(순서 보존) ;
+    사용자 bin(새것만). 같음 판정 = 소문자 + 끝 \\·/ 걷음 · 빈 항목 뺌."""
+    if os_name != "nt":
+        return None
+    prefixes = []
+    if install_root:
+        rt = os.path.join(install_root, "runtime")
+        prefixes = [d for d in (os.path.join(rt, *s) for s in WIN_RUNTIME_BIN_SUBDIRS) if os.path.isdir(d)]
+    user_bins = win_user_bin_dirs(home, appdata, localappdata) if home else []
+    out, seen = [], set()
+    for e in prefixes + (current_path or "").split(sep) + user_bins:
+        k = e.rstrip("\\/").lower()
+        if not e or k in seen:
+            continue
+        seen.add(k)
+        out.append(e)
+    composed = sep.join(out)
+    return None if composed == (current_path or "") else composed
+
+
+def _win_install_root(exe=None, which=shutil.which, localappdata=None):
+    """동봉 runtime 을 가진 설치 루트 — ⓐ 이 파이썬이 동봉 python(<루트>\\runtime\\python\\python.exe) ⓑ PATH 의 cys
+    ⓒ 설치기 기본 자리 %LOCALAPPDATA%\\cys. 루트\\runtime 이 실재하는 첫 후보 · 없으면 None."""
+    exe = exe or sys.executable or ""
+    cands = []
+    d = os.path.dirname(os.path.abspath(exe)) if exe else ""
+    if d and os.path.basename(d).lower() == "python" and \
+            os.path.basename(os.path.dirname(d)).lower() == "runtime":
+        cands.append(os.path.dirname(os.path.dirname(d)))
+    c = which("cys")
+    if c:
+        cands.append(os.path.dirname(os.path.realpath(c)))
+    if localappdata:
+        cands.append(os.path.join(localappdata, "cys"))
+    for r in cands:
+        if os.path.isdir(os.path.join(r, "runtime")):
+            return r
+    return None
+
+
+def _prime_probe_path():
+    """main 머리에서 1회 — 탐침 PATH 를 정해 둔다(os.environ 무변 · 윈 밖은 늘 None)."""
+    if os.name != "nt":
+        _PROBE["path"] = None
+        return None
+    la = os.environ.get("LOCALAPPDATA")
+    _PROBE["path"] = win_probe_path(
+        os.name, os.environ.get("PATH", ""), _win_install_root(localappdata=la),
+        os.path.expanduser("~"), os.environ.get("APPDATA"), la, sep=os.pathsep)
+    return _PROBE["path"]
+
+
+def _probe_which(name):
+    """탐침용 which — 붙인 PATH 가 있으면 그것으로(없으면 지금 PATH)."""
+    return shutil.which(name, path=_PROBE["path"]) if _PROBE["path"] else shutil.which(name)
+
+
+def _probe_env():
+    """탐침 자식(uv·pip·nlm — 짧게 살고 끝남) env = 지금 env + 붙인 PATH + PYTHONDONTWRITEBYTECODE=1
+    (㉮: 짧은 PATH 의 --fix 가 동봉 python 으로 pip 를 돌려 runtime 의 pip __pycache__ 를 다시 써 봉인 changed 319 ·
+    러너 47480615116). ⛔cys·cysd 에 넘기지 않는다(_cys_run·_cysd_spawn 만 그 둘을 부른다)."""
+    env = dict(os.environ)
+    if _PROBE["path"]:
+        env["PATH"] = _PROBE["path"]
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _cys_run(argv, env_kind=None, **kw):
+    """preflight 의 cys 호출 단일 입구 — 탐침 PATH·탐침 env 를 싣지 않는다(cys 는 데몬이 죽어 있으면 형제 cysd 를
+    떨어뜨려 띄운다 · src/bin/cys.rs spawn_detached_daemon). env_kind = None(상속 · 지금과 같음) · "utf8" · "no_autostart"."""
+    if env_kind == "utf8":
+        kw["env"] = _utf8_env()
+    elif env_kind == "no_autostart":
+        kw["env"] = _no_autostart_env()
+    elif env_kind is not None:
+        raise ValueError("env_kind: %r" % (env_kind,))
+    return subprocess.run(argv, **kw)
+
+
+def _cysd_spawn(argv, **kw):
+    """preflight 의 cysd 기동 단일 입구 — 떨어져 나가는 자식이라 지금 env 그대로(탐침 PATH 없음)."""
+    if "env" in kw:
+        raise ValueError("_cysd_spawn 은 env 를 받지 않는다(상속만)")
+    return subprocess.Popen(argv, **kw)
+
+
 # ── C82 판정 코어(injection-slim T5) — 체크 메서드와 시험이 같은 함수를 부른다(사본 금지) ──
 CORE_INJECT_HARD = 9000        # 훅 출력 상한(설계 여유 1,000자 — 공식 저장 문턱 10,000자 · T0-PROBES ⓓ)
 CORE_INJECT_SOURCES = ("startup", "compact")
@@ -2639,7 +2754,7 @@ class Preflight:
             self._init_pack_ran = False
             return False
         try:
-            r = subprocess.run(
+            r = _cys_run(
                 [cys, "init-pack", "--no-install-hook"], stdin=subprocess.DEVNULL,
                 capture_output=True, timeout=30, **NOWIN,
             )
@@ -4015,7 +4130,7 @@ class Preflight:
 
         def ping():
             try:
-                return subprocess.run(
+                return _cys_run(
                     [cys, "ping"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5, **NOWIN
                 ).returncode == 0
             except Exception:
@@ -4027,7 +4142,7 @@ class Preflight:
         cysd = shutil.which("cysd")
         if self.fix and cysd:
             log = open("/tmp/cysd-preflight.log", "ab") if os.name == "posix" else subprocess.DEVNULL
-            subprocess.Popen(
+            _cysd_spawn(
                 [cysd], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True, **NOWIN,
             )
@@ -4389,13 +4504,29 @@ class Preflight:
 
     # ── C20 보조: nlm 버전 탐지 / 설치 / MCP 등록 ──
     @staticmethod
+    def _nlm_extra_dirs():
+        """PATH 밖 nlm 설치 자리(1.1.22 win-firstday C20) — uv tool·claude native 의 ~/.local/bin · pip --user 의 사용자
+        scripts(윈 = %APPDATA%\\Python\\PythonXY\\Scripts · 러너 47480615116 에서 nlm.exe 가 깔린 자리)."""
+        dirs = [os.path.join(os.path.expanduser("~"), ".local", "bin")]
+        try:
+            import sysconfig
+            scheme = (sysconfig.get_preferred_scheme("user") if hasattr(sysconfig, "get_preferred_scheme")
+                      else ("nt_user" if os.name == "nt" else "posix_user"))
+            d = sysconfig.get_path("scripts", scheme)
+            if d:
+                dirs.append(d)
+        except Exception:  # noqa: BLE001 — 자리를 못 구하면 PATH·~/.local/bin 만 본다
+            pass
+        return dirs
+
+    @staticmethod
     def _nlm_version():
-        nlm = shutil.which("nlm")
+        nlm = _probe_which("nlm") or shutil.which("nlm", path=os.pathsep.join(Preflight._nlm_extra_dirs()))
         if not nlm:
             return None, None
         try:
             out = subprocess.run([nlm, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=15, **NOWIN).stdout.decode("utf-8", "replace")
+                                 timeout=15, env=_probe_env(), **NOWIN).stdout.decode("utf-8", "replace")
             m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
             return nlm, (tuple(int(x) for x in m.groups()) if m else None)
         except Exception:
@@ -4405,15 +4536,17 @@ class Preflight:
     def _install_nlm():
         """uv → pipx → pip 폴백으로 핀 버전 설치. 성공 여부 반환."""
         candidates = []
-        if shutil.which("uv"):
-            candidates.append(["uv", "tool", "install", "--force", NLM_PIN])
-        if shutil.which("pipx"):
-            candidates.append(["pipx", "install", "--force", NLM_PIN])
-        candidates.append([sys.executable, "-m", "pip", "install", "--user",
+        uv, pipx = _probe_which("uv"), _probe_which("pipx")   # 1.1.22 win-firstday ①-b · 탐침 env(㉮ = -B·PYTHONDONTWRITEBYTECODE)
+        if uv:
+            candidates.append([uv, "tool", "install", "--force", NLM_PIN])
+        if pipx:
+            candidates.append([pipx, "install", "--force", NLM_PIN])
+        candidates.append([sys.executable, "-B", "-m", "pip", "install", "--user",
                            "--upgrade", NLM_PIN])
         for cmd in candidates:
             try:
-                if subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600, **NOWIN).returncode == 0:
+                if subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600,
+                                  env=_probe_env(), **NOWIN).returncode == 0:
                     return True
             except Exception:
                 continue
@@ -4427,7 +4560,7 @@ class Preflight:
         필요한 stdio 서버용. truthy일 때만 기입(env 경로와 동형, back-compat)."""
         if os.path.islink(mcp_path):
             return "symlink 거부: %s" % mcp_path
-        server = shutil.which(binary)
+        server = _probe_which(binary)   # 1.1.22 win-firstday ①-b: 좌석과 같은 자리(동봉 runtime·~/.local/bin)에서 찾는다
         if not server:
             return "%s 실행파일 미발견 (설치 먼저)" % binary
         data = {}
@@ -4640,7 +4773,7 @@ class Preflight:
             return
         fixed = []
         # (a) 게이트: uvx PATH 필수 (Serena는 온디맨드, 미설치)
-        uvx = shutil.which("uvx")
+        uvx = _probe_which("uvx")   # 1.1.22 win-firstday ①-b: 동봉 runtime\python 의 uvx 도 본다
         if not uvx:
             self.add(cid, FAIL,
                      "uvx 미발견 — Serena 심볼 네비게이션 불가. uv/uvx 설치 후 재시도")
@@ -4961,8 +5094,10 @@ class Preflight:
             if nlm and ver and ver >= NLM_MIN_VERSION:
                 fixed.append("nlm %s 설치(핀)" % ".".join(map(str, ver)))
             else:
-                self.add(cid, FAIL,
-                         "nlm %s — SOT 도구 미비. --fix(uv/pipx/pip 자동 설치) 또는 "
+                # ★1.1.22 win-firstday(master#dc29773c): 미설치·하한 미달 = WARN — nlm 은 선택 도구(NotebookLM SOT ·
+                #   설치기 목록에 없음 · 미설치가 기능 고장으로 이어진 fleet 기록 0).
+                self.add(cid, WARN,
+                         "nlm %s — 선택 도구(NotebookLM SOT) 미설치. 쓰려면 --fix(uv/pipx/pip 자동 설치) 또는 "
                          "`uv tool install '%s'`" % (cur, NLM_PIN))
                 return
         # (b) MCP 등록 (git 루트에서만 — C13과 동일 스코프. worktree는 .git이 파일)
@@ -4984,9 +5119,12 @@ class Preflight:
         auth_ok = False
         try:
             auth_ok = subprocess.run([nlm, "login", "--check"], stdin=subprocess.DEVNULL, capture_output=True,
-                                     timeout=45, **NOWIN).returncode == 0
+                                     timeout=45, env=_probe_env(), **NOWIN).returncode == 0
         except Exception:
             pass
+        if not shutil.which("nlm"):
+            # 1.1.22 win-firstday: 찾긴 했으나 이 실행의 PATH 밖(동봉 runtime·~/.local/bin·사용자 scripts) — 셸에서 `nlm` 이 안 보일 수 있다
+            mcp_note += " · nlm 이 PATH 밖(%s)" % os.path.dirname(nlm)
         ver_s = ".".join(map(str, ver))
         suffix = (" · " + "; ".join(fixed)) if fixed else ""
         if not auth_ok:
@@ -5755,8 +5893,8 @@ class Preflight:
         try:
             # ★부트 창 예산(R1 minor): 이 축은 WARN-only 이고 데몬이 기동 중이면 상한까지
             #   끌려간다 — 판정 품질을 떨어뜨리지 않는 선에서 짧게 잡는다(15s→6s).
-            r = subprocess.run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=6, env=_no_autostart_env(), **NOWIN)
+            r = _cys_run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=6, env_kind="no_autostart", **NOWIN)
         except (OSError, subprocess.SubprocessError) as e:
             return None, "`cys status --json` 조회 실패(%s) — 판정 불능" % e
         if r.returncode != 0:
@@ -7027,8 +7165,8 @@ class Preflight:
             return
         try:
             # WARN-only 축이라 부트 창에서 오래 붙잡지 않는다(15s→6s · R1 minor).
-            r = subprocess.run([cys, "gate-corpus", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=6, **NOWIN)
+            r = _cys_run([cys, "gate-corpus", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=6, **NOWIN)
         except (OSError, subprocess.SubprocessError) as e:
             self.add(cid, SKIP, "cys gate-corpus 호출 불가(%s)" % e, unmeasured=True)
             return
@@ -7267,7 +7405,7 @@ class Preflight:
             self.add(cid, WARN, "cys 바이너리 미발견(번들 sidecar·CYS_BIN·PATH 모두) — drain --verify 능력 확인 불가")
             return
         try:
-            r = subprocess.run([cys, "drain", "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, **NOWIN)
+            r = _cys_run([cys, "drain", "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, **NOWIN)
             help_text = (r.stdout or "") + (r.stderr or "")
             if "--verify" in help_text:
                 self.add(cid, PASS, "cys drain --verify 지원 (GUI 저장후재시작 검증 흐름 가용 · 검사=%s)" % cys)
@@ -7351,7 +7489,7 @@ class Preflight:
         cys = shutil.which("cys") or os.environ.get("CYS_BIN")
         if cys:
             try:
-                r = subprocess.run([cys, "gate-check"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, **NOWIN)
+                r = _cys_run([cys, "gate-check"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, **NOWIN)
                 if r.returncode == 4:
                     self.add(cid, PASS, "kill-switch pause 중 — 게이트 대장 최신성 검사 skip(정체 정상)")
                     return
@@ -8021,8 +8159,8 @@ class Preflight:
             self.add(cid, SKIP, "PATH 에 cys 없음 — 데몬 판정 조회 불가(C11 소관)", unmeasured=True)
             return
         try:
-            r = subprocess.run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=15, env=_utf8_env(), **NOWIN)
+            r = _cys_run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=15, env_kind="utf8", **NOWIN)
         except Exception as e:  # noqa: BLE001
             self.add(cid, SKIP, "cys status --json 실행 불가(%s) — 미측정" % e, unmeasured=True)
             return
@@ -12001,7 +12139,8 @@ def _self_test():
               "_event_hook_scope_ok(" in _pin_src(Preflight.c28_self_correction)
               and Preflight._event_hook_scope_ok.__doc__ is not None)
         check("등록 프로브는 데몬 autostart 를 **봉인**한다(triage T10 · 두 등록기 같은 계약)",
-              "_no_autostart_env()" in _pin_src(Preflight._capgate_alert_axis)
+              'env_kind="no_autostart"' in _pin_src(Preflight._capgate_alert_axis)   # 1.1.22 win-firstday: cys 단일 입구 _cys_run 경유
+              and "_no_autostart_env()" in _pin_src(_cys_run)
               and _no_autostart_env().get("CYS_NO_AUTOSTART") == "1")
         check("명명 파이프 주소는 파일 실재 대신 **허브 표지 폴백**으로 간다(triage T12)",
               "_is_pipe_address(" in _pin_src(Preflight._capgate_daemon_present)
@@ -12178,6 +12317,7 @@ def main():
     mode = ("safe" if args.safe else "dry" if args.dry_run
             else "fix" if args.fix else "report")
 
+    _prime_probe_path()   # 1.1.22 win-firstday ①-b: 탐침 PATH(윈만 · os.environ 무변)
     pf = Preflight(fix=args.fix, skips=args.skip, mode=mode,
                    allow_irreversible=args.allow_irreversible, only=args.only)
     # ★성찰 P5: `--only` 가 아무것도 재지 못한 실행은 **판정을 내지 않는다**(rc 2 사용법 오류).

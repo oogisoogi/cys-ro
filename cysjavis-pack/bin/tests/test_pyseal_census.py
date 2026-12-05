@@ -373,6 +373,11 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     "scripts/tests/test_cysd_dispatch_storm_e2e.py",
     # 0.14.52 seal audit: Private sealed env reaches bash workflow bodies and their Python verifier children.
     "scripts/tests/test_unix_pty_results.py",
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix · windows-build T3-W 단언 본체). **봉인 점검 결과(등재 = 이 선언)**:
+    #   새 python 진입점도 제품 강제점도 **아니다** — 윈 CI 시험 스크립트다. 니들 두 꼴: ① 봉인 대조 도구를 부를 때 `=1` 을 **거는 방향**
+    #   ② 짧은 PATH 재현 구간에서 그 키를 **지운다** = 현장 꼴(cys 환경값 없이 불린 preflight · 러너 47479576444)을 재현하는 시험 조건이며,
+    #   바로 그 구간이 runtime 봉인 어긋남을 늘리지 않음을 스크립트가 전후 대조로 단언한다(preflight 가 탐침 자식에 봉인을 다시 건다).
+    "scripts/tests/win-firstday/shortpath-gate.ps1",
     # ★2026-11-24 등재(1.1.19 · fix-1119-codex-r1 d2fa73e62 · TICKET=fix-1119-s16-census). **봉인 점검 결과(등재 = 이 선언)**:
     #   새 python 진입점도 제품 강제점도 **아니다**. U 서명 의식 스크립트(발행자 서명 기기에서만 사람이 돌림 · 설치본·사용자 기기 길 0)이고,
     #   니들은 `--expect-head` 갈래가 그 뒤 python(-I -B 아닌 본문 서식·해시 python)에 pyc 를 쓰지 않게 거는 `export … =1`(+ PYTHONPYCACHEPREFIX=빈 임시 폴더) 한 줄 —

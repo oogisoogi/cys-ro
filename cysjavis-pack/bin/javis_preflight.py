@@ -1948,7 +1948,7 @@ def win_probe_path(os_name, current_path, install_root, home, appdata, localappd
 
 def _win_install_root(exe=None, which=shutil.which, localappdata=None):
     """동봉 runtime 을 가진 설치 루트 — ⓐ 이 파이썬이 동봉 python(<루트>\\runtime\\python\\python.exe) ⓑ PATH 의 cys
-    ⓒ 설치기 기본 자리 %LOCALAPPDATA%\\cys. 루트\\runtime 이 실재하는 첫 후보 · 없으면 None."""
+    ⓒ 설치기 기본 자리 %LOCALAPPDATA%\\cys. 루트에 cys 실행 파일과 runtime\\python 이 함께 있는 첫 후보 · 없으면 None."""
     exe = exe or sys.executable or ""
     cands = []
     d = os.path.dirname(os.path.abspath(exe)) if exe else ""
@@ -1960,8 +1960,9 @@ def _win_install_root(exe=None, which=shutil.which, localappdata=None):
         cands.append(os.path.dirname(os.path.realpath(c)))
     if localappdata:
         cands.append(os.path.join(localappdata, "cys"))
-    for r in cands:
-        if os.path.isdir(os.path.join(r, "runtime")):
+    for r in cands:   # codex 1R: 설치 루트 꼴 = cys 실행 파일 + runtime\python 둘 다(동명 shim 옆 무관한 runtime 거름)
+        if os.path.isdir(os.path.join(r, "runtime", "python")) and \
+                any(os.path.isfile(os.path.join(r, n)) for n in ("cys.exe", "cys")):
             return r
     return None
 
@@ -1991,6 +1992,7 @@ def _probe_env():
     if _PROBE["path"]:
         env["PATH"] = _PROBE["path"]
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CYS_NO_AUTOSTART"] = "1"   # codex 1R: 탐침 자식이 혹시 cys 를 불러도 데몬을 띄우지 않는다(붙인 PATH 가 데몬으로 갈 길 0)
     return env
 
 
@@ -5074,7 +5076,10 @@ class Preflight:
                      "C12.daemon fix=False Popen 0·coverage_battery AST 관찰전용·표면커버리지)" % p)
 
     def _register_nlm_mcp(self, mcp_path):
-        return self._register_mcp(mcp_path, "notebooklm-mcp", "notebooklm-mcp")
+        # codex 1R: nlm 을 PATH 밖(사용자 scripts·~/.local/bin)에서 찾았으면 같은 자리의 notebooklm-mcp 도 찾는다
+        b = _probe_which("notebooklm-mcp") or shutil.which(
+            "notebooklm-mcp", path=os.pathsep.join(Preflight._nlm_extra_dirs())) or "notebooklm-mcp"
+        return self._register_mcp(mcp_path, "notebooklm-mcp", b)
 
     # ── C20 NotebookLM SOT 도구 (nlm CLI + MCP 등록 + 인증) ──
     # 자동화 경계(제품 기본 절차): 설치·MCP 등록은 기계가 수행(--fix),
@@ -5124,7 +5129,7 @@ class Preflight:
             pass
         if not shutil.which("nlm"):
             # 1.1.22 win-firstday: 찾긴 했으나 이 실행의 PATH 밖(동봉 runtime·~/.local/bin·사용자 scripts) — 셸에서 `nlm` 이 안 보일 수 있다
-            mcp_note += " · nlm 이 PATH 밖(%s)" % os.path.dirname(nlm)
+            mcp_note += " · 참고: nlm 이 이 실행의 PATH 밖(%s)" % os.path.dirname(nlm)
         ver_s = ".".join(map(str, ver))
         suffix = (" · " + "; ".join(fixed)) if fixed else ""
         if not auth_ok:

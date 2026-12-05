@@ -576,13 +576,13 @@ def self_test():
     #   (제품 runtime_ready 는 그대로 shutil.which = PATH 를 본다).
     fake_dir = tempfile.mkdtemp(prefix="jsel-selftest-")
     fake = "cys_selftest_bin"
-    fake_file = os.path.join(fake_dir, fake + (".cmd" if os.name == "nt" else ""))
-    with open(fake_file, "w") as f:
-        f.write("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
-    os.chmod(fake_file, 0o755)
     old_path = os.environ.get("PATH")
-    os.environ["PATH"] = fake_dir
     try:
+        fake_file = os.path.join(fake_dir, fake + (".cmd" if os.name == "nt" else ""))
+        with open(fake_file, "w") as f:
+            f.write("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
+        os.chmod(fake_file, 0o755)
+        os.environ["PATH"] = fake_dir
         rt("no-probe", {"id": "x"}, True)                               # probe 없으면 ready(레거시 보존)
         rt("bin-present", {"probe": {"bin": fake}}, True)               # 시험이 만든 실행 파일
         rt("bin-absent", {"probe": {"bin": "no_such_bin_xyz123"}}, False)

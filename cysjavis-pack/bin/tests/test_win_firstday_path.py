@@ -17,6 +17,8 @@ pip --user 로 떨어지고 nlm 을 PATH 밖에 깔아 C20 FAIL ⓓ 그 pip 가 
   G  C20: nlm 미설치 = WARN(FAIL 아님) · PATH 밖 ~/.local/bin·사용자 scripts 의 nlm 을 찾음.
   H  ㉮: _install_nlm 의 pip 는 -B · 세 설치 길 모두 탐침 env(PYTHONDONTWRITEBYTECODE=1 · 탐침 PATH) · uv 는 탐침 PATH 에서.
   I  전체 실행: 빈 PATH 로 preflight --safe --only C35 --only C20 → C35 PASS · C20 WARN(고침 전 = 둘 다 FAIL).
+  J  PATH 밖에서 찾은 nlm 옆의 notebooklm-mcp 로 MCP 등록(codex 1R).
+윈 네이티브 동작(짧은·좌석·러너 PATH)은 이 시험이 아니라 진단 러너 4판(47482405430)이 잰다 — 여기 F·G·I·J 는 sh 스텁이라 posix 만.
 
 실행: CYS_PACK_DIR="$(mktemp -d)" python3 cysjavis-pack/bin/tests/test_win_firstday_path.py (posix · 가짜 실행 파일 = sh)
 """
@@ -43,6 +45,11 @@ PF_SRC = open(os.path.join(BIN, "javis_preflight.py"), encoding="utf-8").read()
 
 
 def _mk_exe(path, body):
+    """가짜 실행 파일 — posix = sh 스크립트 · 윈 = 같은 이름 .cmd(PATHEXT 꼴 · 본문은 무시하고 exit 0)."""
+    if os.name == "nt":
+        with open(path + ".cmd", "w", encoding="utf-8") as f:
+            f.write("@exit /b 0\n")
+        return
     with open(path, "w", encoding="utf-8") as f:
         f.write("#!/bin/sh\n" + body)
     os.chmod(path, 0o755)
@@ -73,18 +80,58 @@ def entry_violations(src):
         c = [s for s in spans if s[0] <= line <= s[1]]
         return min(c, key=lambda s: s[1] - s[0])[2] if c else None
 
+    CYS_RE = re.compile(r'(["\'])cysd?(\.exe)?\1|\bCYS_BIN\b|\bcysd?\b')
+
+    def fn_node(line):
+        c = [sp for sp in spans if sp[0] <= line <= sp[1]]
+        return min(c, key=lambda sp: sp[1] - sp[0])[3] if c else tree
+
+    def mentions_cys(expr, scope, depth=0):
+        """expr 가 cys·cysd 를 가리킬 수 있는가 — 글자(cys·cysd·CYS_BIN) 또는 같은 함수 안 이름의 대입값을 따라감(2단)."""
+        if expr is None:
+            return False
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return bool(re.match(r"^\s*cysd?(\.exe)?(\s|$)", expr.value))
+        if isinstance(expr, ast.Name):
+            if expr.id in ("cys", "cysd"):
+                return True
+            if depth >= 2:
+                return False
+            for a in ast.walk(scope):
+                if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id == expr.id for t in a.targets):
+                    seg = ast.get_source_segment(src, a.value) or ""
+                    if CYS_RE.search(seg) or mentions_cys(a.value, scope, depth + 1):
+                        return True
+            return False
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return bool(expr.elts) and mentions_cys(expr.elts[0], scope, depth)
+        if isinstance(expr, ast.BinOp):
+            return mentions_cys(expr.left, scope, depth)
+        seg = ast.get_source_segment(src, expr) or ""
+        return bool(CYS_RE.search(seg))
+
     bad = []
     for n in ast.walk(tree):
-        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                and isinstance(n.func.value, ast.Name) and n.func.value.id == "subprocess"
-                and n.func.attr in SUBPROC_FUNCS):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        mod = f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else None
+        is_sub = mod == "subprocess" and f.attr in SUBPROC_FUNCS
+        is_os = mod == "os" and (f.attr in ("system", "popen", "execv", "execvp", "execve", "execl", "execlp")
+                                 or f.attr.startswith("spawn"))
+        if is_os:
+            bad.append("L%d os.%s — 셸·프로세스 직접 기동은 쓰지 않는다(fail-closed)" % (n.lineno, f.attr))
+            continue
+        if not is_sub:
+            continue
+        if any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False)
+               for k in n.keywords):
+            bad.append("L%d shell=True 금지(fail-closed)" % n.lineno)
+        if owner(n.lineno) in ENTRY:
             continue
         a = n.args[0] if n.args else None
-        first = a.elts[0] if isinstance(a, (ast.List, ast.Tuple)) and a.elts else None
-        names_cys = (isinstance(first, ast.Name) and first.id in ("cys", "cysd")) or \
-                    (isinstance(first, ast.Constant) and first.value in ("cys", "cysd", "cys.exe", "cysd.exe"))
-        if (names_cys or n.func.attr == "Popen") and owner(n.lineno) not in ENTRY:
-            bad.append("L%d %s 입구 밖 subprocess.%s" % (n.lineno, owner(n.lineno), n.func.attr))
+        if f.attr == "Popen" or mentions_cys(a, fn_node(n.lineno)):
+            bad.append("L%d %s 입구 밖 subprocess.%s" % (n.lineno, owner(n.lineno), f.attr))
     for s in spans:
         if s[2] in ENTRY:
             body = ast.get_source_segment(src, s[3]) or ""
@@ -135,6 +182,7 @@ class B_ProbePathPure(unittest.TestCase):
         rt = os.path.join(self.root, "runtime")
         for s in (("python",), ("git", "cmd"), ("git", "usr", "bin")):   # node 는 일부러 없음(실재분만)
             os.makedirs(os.path.join(rt, *s))
+        open(os.path.join(self.root, "cys.exe"), "w").close()
         self.rt = rt
         self.home = os.path.join(self.tmp, "home")
 
@@ -169,13 +217,22 @@ class B_ProbePathPure(unittest.TestCase):
         self.assertEqual(pf._win_install_root(exe=exe, which=lambda n: None), self.root)
         other = os.path.join(self.tmp, "sys", "python3")
         cys = os.path.join(self.root, "cys.exe")
-        open(cys, "w").close()
         self.assertEqual(pf._win_install_root(exe=other, which=lambda n: cys), os.path.realpath(self.root))
         la = os.path.join(self.tmp, "la")
-        os.makedirs(os.path.join(la, "cys", "runtime"))
+        os.makedirs(os.path.join(la, "cys", "runtime", "python"))
+        open(os.path.join(la, "cys", "cys.exe"), "w").close()
         self.assertEqual(pf._win_install_root(exe=other, which=lambda n: None, localappdata=la),
                          os.path.join(la, "cys"))
         self.assertIsNone(pf._win_install_root(exe=other, which=lambda n: None, localappdata=None))
+        # 거름(codex 1R): 동명 shim 옆 runtime(python 없음) · cys 실행 파일 없는 runtime\python
+        shim = os.path.join(self.tmp, "shim")
+        os.makedirs(os.path.join(shim, "runtime"))
+        open(os.path.join(shim, "cys.exe"), "w").close()
+        self.assertIsNone(pf._win_install_root(exe=other, which=lambda n: os.path.join(shim, "cys.exe")))
+        nocys = os.path.join(self.tmp, "nocys")
+        os.makedirs(os.path.join(nocys, "runtime", "python"))
+        self.assertIsNone(pf._win_install_root(exe=os.path.join(nocys, "runtime", "python", "python.exe"),
+                                               which=lambda n: None))
 
 
 def lib_rs_windows_order(src):
@@ -211,6 +268,13 @@ class C_LibRsParity(unittest.TestCase):
         self.assertEqual(tuple(subs), pf.WIN_RUNTIME_BIN_SUBDIRS)
         self.assertEqual(npm, pf.WIN_NPM_PREFIX_SUBDIR)
         self.assertEqual(pushes, ['home.join(".local").join("bin")', 'a.join("npm")', 'root.join("bin")', "root"])
+        # 의미 대조: 위 Rust 꼴(home/.local/bin · appdata/npm · localappdata/<npm>/bin · localappdata/<npm>)을 파이썬 함수 출력과
+        self.assertEqual(pf.win_user_bin_dirs("H", "A", "L"),
+                         [os.path.join("H", ".local", "bin"), os.path.join("A", "npm"),
+                          os.path.join("L", npm, "bin"), os.path.join("L", npm)])
+        # 알려진 차이 2(의도): exe_dir 는 runtime_prefixed_path 의 앞머리라 탐침에 넣지 않음(브리프 = runtime_bin_dirs·
+        #   windows_user_bin_dirs) · APPDATA="" 면 Rust 는 상대 "npm" 을 넣고 파이썬은 뺀다(빈 값 = 자리 없음).
+        self.assertIn("let mut prefixes: Vec<String> = vec![exe_dir", self.src)
 
     def test_detection_power(self):
         swapped = self.src.replace('rt.join("git").join("cmd"),\n            rt.join("git").join("usr").join("bin"),',
@@ -248,6 +312,13 @@ class E_SingleEntry(unittest.TestCase):
             "    def _planted(self, cys):\n        subprocess.run([cys, \"ping\"])\n\n    def c13_claude_md(self):", 1)
         self.assertNotEqual(planted, PF_SRC)
         self.assertTrue(entry_violations(planted))
+        for plant in ('        c = shutil.which("cys")\n        subprocess.run([c, "ping"])\n',   # 별칭
+                      '        argv = [shutil.which("cysd")]\n        subprocess.run(argv)\n',  # argv 변수
+                      '        os.system("cys ping")\n',                                    # os.system
+                      '        subprocess.run("x", shell=True)\n'):                         # shell 문자열
+            p2 = PF_SRC.replace("    def c13_claude_md(self):",
+                                "    def _planted(self):\n" + plant + "\n    def c13_claude_md(self):", 1)
+            self.assertTrue(entry_violations(p2), plant)
         leaky = PF_SRC.replace("    if env_kind == \"utf8\":", "    kw[\"env\"] = _probe_env()\n    if env_kind == \"utf8\":", 1)
         self.assertNotEqual(leaky, PF_SRC)
         self.assertTrue(entry_violations(leaky))
@@ -405,6 +476,35 @@ class H_InstallNlmEnv(unittest.TestCase):
             self.assertIsNotNone(env, c)
             self.assertEqual(env.get("PYTHONDONTWRITEBYTECODE"), "1", c)
             self.assertEqual(env.get("PATH"), tmp, c)
+            self.assertEqual(env.get("CYS_NO_AUTOSTART"), "1", c)       # 탐침 자식이 cys 를 불러도 데몬 안 띄움
+
+
+@unittest.skipIf(os.name == "nt", "가짜 실행 파일 = sh 스크립트(posix)")
+class J_RegisterNlmMcpExtraDirs(unittest.TestCase):
+    def test_notebooklm_mcp_found_beside_off_path_nlm(self):
+        tmp = tempfile.mkdtemp(prefix="wfd-j-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = os.path.join(tmp, "scripts")
+        os.makedirs(d)
+        _mk_exe(os.path.join(d, "notebooklm-mcp"), "exit 0\n")
+        saved_path, saved_probe, saved_x = os.environ.get("PATH"), dict(pf._PROBE), pf.Preflight._nlm_extra_dirs
+        empty = os.path.join(tmp, "empty")
+        os.makedirs(empty)
+        try:
+            os.environ["PATH"] = empty
+            pf._PROBE["path"] = None
+            pf.Preflight._nlm_extra_dirs = staticmethod(lambda: [d])
+            p = pf.Preflight(fix=True, skips=[], mode="fix")
+            mcp = os.path.join(tmp, ".mcp.json")
+            self.assertIsNone(p._register_nlm_mcp(mcp))
+            with open(mcp, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["mcpServers"]["notebooklm-mcp"]["command"],
+                                 os.path.join(d, "notebooklm-mcp"))
+        finally:
+            os.environ["PATH"] = saved_path if saved_path is not None else ""
+            pf._PROBE.clear()
+            pf._PROBE.update(saved_probe)
+            pf.Preflight._nlm_extra_dirs = saved_x
 
 
 @unittest.skipIf(os.name == "nt", "posix 전체 실행")

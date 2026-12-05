@@ -742,6 +742,19 @@ jobs:
           }
           Write-Host "OK: T3 크리티컬 스모크 통과 (나머지 행은 집계 로그로 승격 판독)"
 
+      # ★1.1.22 win-firstday(TICKET=cysr-1122-win-firstday-fix · master#8ac12e4d C-1): 윈 설치 첫날 붉은 줄(C35·C43·C20·봉인)이
+      #   짧은 PATH(동봉 runtime·git·node 없음)·cys 환경값 없이 불린 preflight 에서 났다(러너 47479576444~47480615116).
+      #   이 빌드의 설치본 + T3 init-pack 팩으로 같은 조건을 상시 재현해 되돌아감을 막는다 — 단언 본체 = scripts/tests/win-firstday/
+      #   shortpath-gate.ps1(진단 런이 같은 스크립트로 기준 e24fea01a 붉음 · 고침 초록을 보임). --fix(nlm 네트워크 설치)는 넣지 않는다(한계).
+      - name: T3-W 윈 첫날 짧은 PATH preflight (C35 PASS · C43·C20 FAIL 아님 · select 자가 시험 · 봉인 · 차단)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $dir = $env:CYS_INSTALL_DIR
+          if (-not $dir) { throw "CYS_INSTALL_DIR 미확정 — 앞의 '자기완결 검증' 스텝이 실패했거나 스텝 순서가 바뀌었다" }
+          pwsh -NoProfile -File scripts/tests/win-firstday/shortpath-gate.ps1 -Root $dir -PackBin (Join-Path $env:USERPROFILE '.cys\pack\bin')
+          if ($LASTEXITCODE -ne 0) { throw "win-firstday 짧은 PATH 단언 rc=$LASTEXITCODE" }
+
       # ─────────────────────────────────────────────────────────────────────────
       # T4 무중단 재설치 스모크 (W4 잠금 무관 배치 + P1b 잔해청소 — nsis-hooks.nsh의 실기기 검증).
       # 핵심 assert: 라이브 데몬+세션 위로 setup.exe /S 재설치 → 데몬 PID 불변·세션 생존·

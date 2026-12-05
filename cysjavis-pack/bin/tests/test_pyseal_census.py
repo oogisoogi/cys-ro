@@ -271,6 +271,11 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   (`surface-role` 조회), 그 자식 env 는 부모 것을 그대로 복사해 넘긴다 — 즉 봉인을 **벗기지도
     #   새로 걸지도 않는다**(벗겼다면 그것이 SEAL-1 재발이고, 새로 걸었다면 강제점으로 세야 한다).
     #   니들 보유 사유는 그 사실을 적어 둔 주석 1줄이다(성격 표기이지 누락이 아니다).
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix · d14aae208). **봉인 점검 결과(등재 = 이 선언)**: 진짜 강제점이다 —
+    #   `_probe_env()` 가 탐침 자식(uv tool install·pipx·`python -B -m pip`·nlm)의 env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 **거는 방향**으로
+    #   싣는다(윈 짧은 PATH 의 --fix 가 동봉 python 으로 pip 를 돌려 runtime 의 pip __pycache__ 를 다시 써 봉인 changed 319 · 러너 47480615116).
+    #   벗기는 줄 0 · 값 "1" · os.environ 무변(복사본에만).
+    "cysjavis-pack/bin/javis_preflight.py",
     "cysjavis-pack/bin/javis_role.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
     # ★2026-09-23 등재(TICKET=v115r4-dbg · 유입 = 995 검출 시험 D11·F5). **봉인 점검 결과(등재 = 이 선언)**:
@@ -339,6 +344,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   python 을 물었을 때 자식이 `__pycache__` 를 쓰지 않도록 상속시키는 것이라 봉인 방향이 옳다
     #   (빼면 검체가 팩 트리를 오염시킨다 = SEAL-1 과 같은 계급).
     "cysjavis-pack/bin/tests/test_role_authority_triage.py",
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix). **봉인 점검 결과**: 새 python 진입점도 제품 강제점도 아니다 —
+    #   위 javis_preflight `_probe_env` 가 봉인을 거는지 단언하는 시험(가짜 실행 파일이 받은 env 의 값 "1" 대조)이고 니들은 그 단언 줄뿐이다.
+    "cysjavis-pack/bin/tests/test_win_firstday_path.py",
     "cysjavis-pack/hooks/_lib.sh",
     # ★2026-09-04 W-C 등재 — 사용자 대면 릴리스 노트. **봉인 점검 결과**: 진입점도 강제점도
     #   아니다. python 을 한 번도 띄우지 않으며, 니들은 W-A A6(번들 파이썬 캐시 차단의 전 지점

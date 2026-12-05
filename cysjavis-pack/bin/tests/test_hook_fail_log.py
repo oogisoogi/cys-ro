@@ -341,6 +341,7 @@ class T(unittest.TestCase):
     def test_signal_take_exclusive_t(self):
         # r15·r16(master#4d7be80a·ba1ed3fd): _cys_hf_take — ⓐ t 가 이미 있음 → 1 · 바이트 무변 ⓑ t 자리에 FIFO → 1 을 1초 안에(매달림 0)
         #   ⓒ 끊긴 링크 → 1 · 링크 그대로 ⓓ 쓰기 불능 폴더 → 2 · 남의 파일 무접촉(빈 폴더면 r10 되돌림) ⓔ 폴더 없음 → 1 · 부른 셸 set -C 보존.
+        #   (r19 · master#32bc17d2) ⓔ 바뀜: 폴더 없음 = 소유자 없음 → 다시 만들고 재시도로 잡음 → 0 · 폴더와 t(내 토큰)가 생김.
         import time as _t
         d = os.path.join(self.st, "tk")
         os.makedirs(d)
@@ -366,12 +367,12 @@ class T(unittest.TestCase):
         got["c"] = take(c)[0]
         got["c-link"] = os.path.islink(os.path.join(c, "t")) and not os.path.exists(os.path.join(d, "nowhere"))
         got["e"] = take(os.path.join(d, "gone.lock"))[0]
-        got["e-made"] = os.path.exists(os.path.join(d, "gone.lock"))
+        got["e-t"] = open(os.path.join(d, "gone.lock", "t")).read() if os.path.exists(os.path.join(d, "gone.lock", "t")) else "(t 없음)"
         n = os.path.join(d, "n.lock")
         r = subprocess.run([SH, "-c", base + 'set -C; mkdir "%s"; _cys_hf_take "%s"; echo "rc=$?"; case "$-" in *C*) echo C-kept ;; esac'
                             % (n, n)], capture_output=True, text=True, env=_base_env(), timeout=10)
         got["n"] = r.stdout
-        want = {"a": "rc=1\n", "a-bytes": "9 A.1\n", "c": "rc=1\n", "c-link": True, "e": "rc=1\n", "e-made": False,
+        want = {"a": "rc=1\n", "a-bytes": "9 A.1\n", "c": "rc=1\n", "c-link": True, "e": "rc=0\n", "e-t": "1800000000 B.1\n",
                 "n": "rc=0\nC-kept\n"}
         if hasattr(os, "mkfifo"):
             want.update({"b": "rc=1\n", "b-fast": True})
@@ -731,7 +732,7 @@ class T(unittest.TestCase):
         #   ⓐ take 단독 rc 2 ⓑ 호출부(죽은 표식 인수 → 잠금) 결과 spawned(nomark) · 신호가 실제로 감.
         inj = [("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 0, "after", 'printf "9 B.9\\n" > "$1/t"'),   # 첫 시도 앞: B 의 t
                ("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 1, "before", 'rm -f "$1/t"'),                # 첫 시도 실패 뒤: B 정리가 t 지움
-               ("[ -d \"$1\" ] || return 1", 0, "after", 'rmdir "$1"')]                               # 폴더 확인 뒤 재시도 앞: B rmdir
+               ("[ -d \"$1\" ] ||", 0, "after", 'rmdir "$1"')]                               # 폴더 확인 뒤 재시도 앞: B rmdir
         L = os.path.join(self.st, "fg.lock")
         os.makedirs(L)
         hk = self._take_copy("hk-fg", inj)
@@ -745,6 +746,43 @@ class T(unittest.TestCase):
         self.assertIn(" signal=spawned(nomark) ", self.lines()[-1])
         self.assertTrue(os.path.exists(sig), "재시도 ENOENT 뒤 신호가 빠졌다(손실)")
 
+    def _take_first_fail_folder_gone(self, name, after_b):
+        """r19 순서 고정 사본: A 사전 검사 뒤 B 의 t → A 첫 배타 생성 실패 → (둘째 t 검사 앞) B 가 t·폴더를 지우고 after_b 를 함 → A 폴더 확인."""
+        return self._take_copy(name, [("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 0, "after", 'printf "9 B.9\\n" > "$1/t"'),
+                                      ("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 1, "before", 'rm -f "$1/t"; rmdir "$1"; ' + after_b)])
+
+    def test_signal_take_first_fail_folder_gone_no_marker(self):
+        # r19 ㉮(codex r18 BLOCK · master#32bc17d2): 첫 시도 실패 뒤 B 의 정리가 표식·t·폴더를 모두 지움 = 소유자 없음 → 1(바쁨) 이면
+        #   호출부 skipped 인데 표식도 실행자도 없음(손실). r19 = 폴더를 다시 만들고 재시도 → ⓐ take rc 0 · t = A ⓑ 호출부 spawned(표식 새로) · 신호 감.
+        hk = self._take_first_fail_folder_gone("hk-g1", 'rm -f "${1%.lock}"')
+        L = os.path.join(self.st, "g1.lock")
+        os.makedirs(L)
+        r = _sh('. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; _cys_hf_take "%s"; echo "rc=$?"' % (hk, L), _base_env())
+        t = os.path.join(L, "t")
+        self.assertEqual((r.stdout, open(t).read() if os.path.exists(t) else "(t 없음)"), ("rc=0\n", "1800000000 A.1\n"), r.stderr)
+        env, sig = self._counsel_env()
+        with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
+            f.write("1000 old.tok\n")
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hk, env)
+        _wait_bg(env)
+        self.assertIn(" signal=spawned ", self.lines()[-1])
+        self.assertTrue(os.path.exists(sig), "첫 시도 뒤 폴더가 사라진 틈에 신호가 빠졌다(손실)")
+
+    def test_signal_take_first_fail_folder_gone_fresh_marker(self):
+        # r19 ㉯: 같은 순서인데 B 가 새 표식(지금 시각)을 남기고 t·폴더만 지움(B = 방금 인수해 신호를 보낸 앞 훅) → 재시도로 잡은 뒤
+        #   호출부가 잠금 안에서 표식을 다시 읽어 skipped(inflight) · 신호 안 감(「폴더 없음 → 2」 안이면 nomark 로 한 번 더 = 중복).
+        import time as _t
+        hk = self._take_first_fail_folder_gone("hk-g2", 'printf \'%s B.9\\n\' "$_cys_hf_now" > "${1%.lock}"')
+        env, sig = self._counsel_env()
+        mk = os.path.join(self.st, "hook-signal.inflight")
+        with open(mk, "w") as f:
+            f.write("1000 old.tok\n")
+        _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hk, env)
+        _t.sleep(1.0)
+        self.assertIn(" signal=skipped(inflight) ", self.lines()[-1])
+        self.assertEqual((os.path.exists(sig), open(mk).read().split()[1:]), (False, ["B.9"]), "새 표식이 있는데 신호가 한 번 더 갔다(중복)")
+        self.assertFalse(os.path.exists(mk + ".lock"), "잠금이 남았다")
+
     def test_signal_take_leaves_noclobber_off(self):
         # r17 ⓑ(codex r16 REVISE): noclobber 가 꺼진 셸에서 take 성공·실패 뒤에도 $- 에 C 가 없다(배타 생성 = 서브셸 · 현재 셸 set -C 꼴이면 붉음).
         # r18(codex r17 REVISE · master#5ba0d0f6): 실패 쪽을 chmod 대신 사본 줄 끼움으로 — 두 배타 생성 자리를 모두 지나 실패(1)하게 고정 =
@@ -753,7 +791,7 @@ class T(unittest.TestCase):
         ng = os.path.join(self.st, "nc-ng.lock"); os.makedirs(ng)
         hk = self._take_copy("hk-nc", [("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 0, "after", 'printf "9 B.9\\n" > "$1/t"'),
                                        ("if [ -e \"$1/t\" ] || [ -L \"$1/t\" ]", 1, "before", 'rm -f "$1/t"'),
-                                       ("[ -d \"$1\" ] || return 1", 0, "after", 'printf "9 C.9\\n" > "$1/t"')])
+                                       ("[ -d \"$1\" ] ||", 0, "after", 'printf "9 C.9\\n" > "$1/t"')])
         tail = '_cys_hf_take "%s"; a=$?; case "$-" in *C*) echo "C-after" ;; esac; echo "rc=$a"'
         head = '. "%s/_lib.sh"; _cys_hf_now=1800000000; _cys_hf_tok=A.1; set +C; '
         r1 = _sh(head % HOOKS + tail % ok, _base_env())

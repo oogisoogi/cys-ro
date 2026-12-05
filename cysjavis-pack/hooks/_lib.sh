@@ -566,11 +566,13 @@ _cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t �
   #   (r16 · codex r15 BLOCK 2·3·REVISE 1 → master#ba1ed3fd) ⓪ 열기 전: t 가 어떤 꼴로든 있으면(정규·FIFO·링크·끊긴 링크·장치) 열지 않고
   #   1 바쁨 — noclobber 는 정규 파일이 아닌 자리에서 배타가 아니다(FIFO 매달림 · 링크 따라감) · 검사↔열기 사이 동적 교체 = 위협 모형 밖.
   #   ① 배타 생성 = 서브셸 `( set -C; … )`(부른 셸의 옵션·trap 무접촉 · 표식 쪽과 같은 꼴 · 훅 실패 때만 타는 길이라 프로세스 1 비용 무시).
-  #   실패 3갈래: t 가 어떤 꼴로든 있음 → 1 · 폴더 사라짐 → 1 · 그 밖(쓰기 오류) = rmdir 만 → 2(빈 폴더일 때만 지워짐 = 남의 t·폴더 못 지움).
+  #   실패 갈래: t 가 어떤 꼴로든 있음 → 1 · 폴더 사라짐 → 다시 만들고 재시도(r19) · 그 밖(쓰기 오류) = 재시도 뒤 rmdir 만 → 2(빈 폴더일 때만 지워짐 = 남의 t·폴더 못 지움).
   if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
   if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
   if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
-  [ -d "$1" ] || return 1
+  # (r19 · codex r18 BLOCK → master#32bc17d2) 폴더 사라짐(남의 정리·unlock 이 t·폴더를 지움) = 소유자 없음 → 1(바쁨)이면 손실 · 다시 만들고(결과 안 봄)
+  #   아래 재시도 배타 생성이 소유를 정한다(잡으면 호출부가 잠금 안에서 표식을 다시 읽음 · 못 잡으면 r18 그대로 t 있음 1 · 그 밖 2).
+  [ -d "$1" ] || mkdir "$1" 2>/dev/null
   # (r17 · codex r16 BLOCK → master#d8905741) 「t 없음 ∧ 폴더 있음」 = 먼저 t 를 쓴 남이 일을 끝내고 unlock 으로 t 를 지운 틈일 수 있다
   #   (거짓 0 mkdir 뒤 B 가 t 생성 → A 실패 → B unlock) — 쓰기 오류로 읽으면 A = nomark = 신호 중복. 배타 생성을 1회만 더(r8 재시도와 같은 뜻 ·
   #   잡으면 호출부(인수 재판독 · 배경 정리)가 잠금 안에서 표식을 다시 읽음 = B 의 새 표식이면 skipped · 없으면 spawned). 되풀이 0.

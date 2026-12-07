@@ -38421,7 +38421,8 @@ mod tests {
         }
 
         /// ★이월 무력화 핀: claude transcript tail 은 rate 를 이월하면서 `updated_at` 을 now 로 갱신한다 — 그 갱신이 옛 값을 되살리지 못한다(`rate_observed_at` 이 그대로라
-        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 +1801초에도 유지한다(결측 ≠ 미사용).
+        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 상한 안에서만 유지하고 +1801초에는 다시 내지 않고 stale 로 1회 해소한다
+        /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀 = +1801초 REMIND 재발송).
         #[test]
         fn b3_seat_axis_carryover_refresh_does_not_revive_and_unreadable_identity_keeps_the_alert() {
             let seat_key = "rate_limit:worker-b3-h4:5h";
@@ -38452,8 +38453,9 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&daemon, &mut fired, &cfg, t + dt);
             }
-            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 2, "신원 판독 불가인데 +1801초에 좌석 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&daemon, seq0).is_empty());
+            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 1, "사용 중 모름 ∧ 상한 밖 좌석 값이 REMIND 로 다시 나갔다");
+            assert_eq!(b3_resolved(&daemon, seq0).iter().filter(|(k, r)| k == seat_key && r == "stale").count(), 1,
+                "상한 밖이 된 좌석 키는 stale 로 1회 해소돼야 한다");
             let _ = std::fs::remove_dir_all(&home);
         }
 

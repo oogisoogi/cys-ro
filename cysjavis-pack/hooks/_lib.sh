@@ -872,11 +872,17 @@ while (\$q.Count -gt 0) { \$p=\$q.Dequeue(); foreach (\$c in \$tbl) { \$id=[uint
 if ([uint32]\$c.ParentProcessId -ne \$p -or \$cd.ContainsKey(\$id)) { continue }; \
 if (\$keep -contains [string]\$c.Name) { continue }; \
 if (\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd[\$p]) { continue }; \
-\$cd[\$id]=\$c.CreationDate; [void]\$out.Add(\$id); \$q.Enqueue(\$id) } }; ,\$out };"
+\$cd[\$id]=\$c.CreationDate; [void]\$out.Add(\$id); \$q.Enqueue(\$id) } }; ,\$out }; \
+function Seed2(\$t2, \$cd) { \$s=@{}; foreach (\$k in @(\$cd.Keys)) { \$x=@(\$t2 | Where-Object { [uint32]\$_.ProcessId -eq \$k }); \
+if (\$x.Count -eq 0 -or (\$x[0].CreationDate -eq \$cd[\$k] -and -not (\$keep -contains [string]\$x[0].Name))) { \$s[\$k]=\$cd[\$k] } }; \$s };"
+  # 본 동작 — 종료 코드: 0 = 하나라도 죽임 · 3 = 대상 없음 · 4 = 죽인 것 0(이미 끝남·권한) · 5 = 대상 CreationDate 모름(가드 불가 → 걷지 않음)
   _cys_tw_ps_main="\$r=[uint32]\$env:_CYS_TW_ROOT; \$t=Snap; \$o=@(\$t | Where-Object { [uint32]\$_.ProcessId -eq \$r }); \
-if (\$o.Count -ne 1) { exit 3 }; \$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \
-Stop-Process -Id \$r -Force; foreach (\$i in \$d) { Stop-Process -Id \$i -Force }; \
-\$d2=Pick (Snap) \$cd; foreach (\$i in \$d2) { Stop-Process -Id \$i -Force }; exit 0"
+if (\$o.Count -ne 1) { exit 3 }; if (\$null -eq \$o[0].CreationDate) { exit 5 }; \
+\$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \$n=0; \
+foreach (\$i in @(\$r) + @(\$d)) { Stop-Process -Id \$i -Force; if (\$?) { \$n++ } }; \
+\$t2=Snap; \$s2=Seed2 \$t2 \$cd; \$d2=Pick \$t2 \$s2; \
+foreach (\$i in \$d2) { if (-not \$cd.ContainsKey([uint32]\$i)) { Stop-Process -Id \$i -Force; if (\$?) { \$n++ } } }; \
+if (\$n -gt 0) { exit 0 }; exit 4"
 }
 # 셸 감시 실행(배경 실행 + sleep 타이머 + 그룹째 KILL) — 감시가 쏘았으면 _cys_tw_fired=1 · rc 124.
 #   ★stdin 보존: 셸은 배경 명령 stdin 을 /dev/null 로 돌린 **뒤** 명시 리다이렉션을 적용한다(POSIX · bash 3.2 실측) —
@@ -896,9 +902,11 @@ _cys_to_watch() {
     #   닿지 않는다(러너 실측 47774234819 · cmd.exe→PING.EXE 가 파이프를 물어 치환이 19초 매달림). 그래서 대상에 윈 pid 가 있고
     #   powershell 이 있으면 **상한을 넘긴 이 길에서만** 가지치기 트리 종료(_cys_tw_ps_lib)를 먼저 하고, 마지막에 종전 MSYS KILL 로 쓴다.
     #   · 맥·리눅스 = /proc/<pid>/winpid 가 없어 종전 그대로 · powershell 없음·8초 넘김·실패 = 종전 동작(MSYS KILL)으로 내려감.
+    #   · ⚠남는 한계(codex w1h r1 B3 · master 판정 = 이 판에서 안 고침): 중간 프로세스가 스냅샷 전에 끝난 손자(부모 고리가 끊김 · MSYS exec
+    #     중계 포함)는 트리로 못 찾는다 = 종전과 같은 매달림(회귀 아님 · REALTEST W1-h 줄 · 러너 측정 기록).
     #   · 8초 = 러너 실측 powershell 지연(첫 기동 2.76초 · 이어서 0.28초 · 47775623577)의 약 3배.
     #   · powershell 은 감시자 안 별도 그룹에서 — 대상이 죽자마자 아래 메인이 감시자 그룹에 보내는 TERM 이 그것을 끊지 않게(실측 47774234819 fixproto 1판 rc 1).
-    _cys_tw_k=1
+    _cys_tw_k=1; _cys_tw_wp=""
     if [ -r "/proc/$_cys_tw_p/winpid" ] && IFS= read -r _cys_tw_wp < "/proc/$_cys_tw_p/winpid" && [ -n "$_cys_tw_wp" ] \
        && command -v powershell.exe >/dev/null 2>&1; then
       _cys_tw_ps_lib
@@ -907,11 +915,16 @@ _cys_to_watch() {
       _cys_tw_q=$!
       ( sleep 8; kill -KILL "$_cys_tw_q" ) </dev/null >/dev/null 2>&1 &
       _cys_tw_qw=$!
-      wait "$_cys_tw_q" && _cys_tw_k=0
-      kill -KILL -- "-$_cys_tw_qw" 2>/dev/null || kill -KILL "$_cys_tw_qw" 2>/dev/null
+      wait "$_cys_tw_q" && _cys_tw_k=0          # 0 = 하나라도 죽임 · 그 밖(없음·0개·모름·8초) = 쏘지 않음 → 아래 MSYS KILL 이 가른다
+      { kill -KILL -- "-$_cys_tw_qw" || kill -KILL "$_cys_tw_qw"; wait "$_cys_tw_qw"; } 2>/dev/null
     fi
-    kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
-    [ "$_cys_tw_k" = 0 ] || kill -KILL "$_cys_tw_p" 2>/dev/null || exit 1
+    # 마지막 쓸기 = 종전 MSYS KILL. 윈 pid 를 읽었던 길이면 그 pid 가 **여전히 같은 대상**(윈 pid 같음)일 때만 — powershell 이 돈
+    #   최대 8초 사이 MSYS pid 가 재사용됐으면 남의 그룹을 죽이지 않는다(codex w1h r1 B1).
+    if [ -z "$_cys_tw_wp" ] || { IFS= read -r _cys_tw_wp2 < "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_wp2" = "$_cys_tw_wp" ]; } 2>/dev/null; then
+      kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
+      [ "$_cys_tw_k" = 0 ] || { kill -KILL "$_cys_tw_p" 2>/dev/null && _cys_tw_k=0; }
+    fi
+    [ "$_cys_tw_k" = 0 ] || exit 1
     exit 0 ) &
   _cys_tw_w=$!
   [ "$_cys_tw_m" = 1 ] || set +m

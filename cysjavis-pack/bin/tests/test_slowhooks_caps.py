@@ -547,7 +547,11 @@ def w1h_checks():
     check("test_w1h_pslib_builds_text_only", lib and "$(" not in lib and "`" not in lib, len(lib))
     check("test_w1h_keep_list_cysd", "\\$keep=@('cysd.exe')" in lib, "")
     check("test_w1h_pid_reuse_guard", "\\$c.CreationDate -lt \\$cd[\\$p]" in lib, "")
-    check("test_w1h_two_rounds", lib.count("Pick (Snap)") == 1 and lib.count("Pick \\$t \\$cd") == 1, "")
+    check("test_w1h_two_rounds", lib.count("\\$t2=Snap") == 1 and lib.count("Seed2 \\$t2 \\$cd") == 1
+          and lib.count("Pick \\$t2 \\$s2") == 1 and lib.count("Pick \\$t \\$cd") == 1 and "Pick (Snap)" not in lib, "")
+    # codex w1h r1 B1·B2: 「죽인 수」 로 쏨을 가른다 · 뿌리 CreationDate null = 걷지 않음 · MSYS 쓸기 전 윈 pid 같음 확인
+    check("test_w1h_exit_codes", "if (\\$n -gt 0) { exit 0 }; exit 4" in lib and "if (\\$null -eq \\$o[0].CreationDate) { exit 5 }" in lib, "")
+    check("test_w1h_sweep_same_winpid", '[ "$_cys_tw_wp2" = "$_cys_tw_wp" ]' in body and 0 < body.find("_cys_tw_wp2") < i_msys, "")
     # 맥 동적 핀: PATH 에 가짜 powershell.exe(부르면 표지 파일) — 정상 길·상한 초과 길 둘 다 한 번도 안 불린다(/proc/<pid>/winpid 없음)
     tmp = tempfile.mkdtemp(prefix="w1h-")
     try:

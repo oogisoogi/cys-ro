@@ -4049,7 +4049,7 @@ const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
 
 /// ★(0.14.42 · 설계 C D5′) 직접 경로 쓰기 형태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectFence {
+pub(crate) enum DirectFence {
     /// v0.14.41 바이트 그대로(`Program(text)`).
     Raw,
     /// `OPEN + 머리 + CLOSE + 꼬리` — 머리 = 끝 제출 꼬리 앞 본문, 꼬리 = CR 을 담은 끝 `[\r\n]*`(없으면 빈 것).
@@ -4561,9 +4561,33 @@ fn dispose_held_bodies(
             "note": "A body sent without its own Return was held untyped and was not delivered; nothing was typed. \
                      Send it again with its Return (cys send then cys send-key Return within the window, or --queued).",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", Some(sid), payload);
     }
+}
+
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②) 닫히는 좌석이 아직 쥔 보류 본문 = 사유 `seat_closed` 로 기존 증거 길에 1건씩
+/// (버스 이벤트 + `submit-held-undelivered.jsonl` · 해시·길이만). 좌석이 사라지는 유일 지점 `governance::close_surface_effect` 가 부른다.
+/// ★1.1.22 N1 ③b(codex r1): 맵에서 빠진 좌석의 본문을 비운 뒤 `submit-held.json` 도 맞춘다(동기화 = 살아 있는 좌석만 적음) — 닫힘 직후 재시작이
+/// 낡은 파일을 다시 읽어 같은 request_id 에 `daemon_restart` 증거를 한 줄 더 쓰지 않게.
+pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state::Surface) {
+    let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    let any = !held.is_empty();
+    dispose_held_bodies(daemon, surface.id, held, "seat_closed", None, std::time::Instant::now());
+    if any {
+        sync_held_bodies(daemon);
+    }
+}
+
+/// ★1.1.22 N1 ③a(codex r1): 보류 삽입 **뒤** 좌석이 아직 맵에 있는가(같은 `Arc`) — 닫기는 맵 제거 → drain 순서라, 삽입이 제거 앞이면 drain 이
+/// 잡고, 제거 뒤면 여기서 본다(둘 다 `submit_assoc` 잠금 아래 drain 이라 한 번만 처분). 빠졌으면 이 좌석의 남은 본문을 `seat_closed` 로 처분한다.
+fn seat_closed_after_hold(daemon: &Daemon, surface: &Arc<crate::state::Surface>) -> bool {
+    let live = daemon.surfaces.lock().unwrap().get(&surface.id).is_some_and(|s| Arc::ptr_eq(s, surface));
+    if !live {
+        dispose_held_on_seat_close(daemon, surface);
+    }
+    !live
 }
 
 /// Dispose this seat's held bodies whose window closed or whose agent changed.
@@ -4584,6 +4608,15 @@ pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, 
 /// durable evidence line (`submit-held-undelivered.jsonl`). Called after every send_text/send_key RPC and by the tick's
 /// held-body sweep.
 pub(crate) fn sync_held_bodies(daemon: &Daemon) {
+    sync_held_bodies_inner(daemon, None)
+}
+
+/// [`sync_held_bodies`] 본체 — `after_snapshot` = 스냅샷을 뜬 직후·쓰기 전에 부르는 시험 이음매(운영 = `None`).
+/// ★1.1.22 N1 ③b r2(codex r2 B · master#5654f1ef): 스냅샷 수집(좌석 목록·각 좌석 보류 표)과 쓰기를 **`held_bodies_written` 한 잠금 안**에서 한다 —
+/// 닫히기 전에 뜬 스냅샷이 닫힘 뒤의 빈 기록을 나중에 덮어쓰지 못하게. 잠금 순서 = held_bodies_written → surfaces(잠깐) → 좌석 submit_assoc(잠깐) ·
+/// held_bodies_written 을 잡는 곳은 이 함수 하나이고 호출자 셋(dispatch_received · sweep_held_submits · dispose_held_on_seat_close)은 surfaces·submit_assoc 를
+/// 쥐지 않은 채 부른다 → 역순 경로 없음.
+pub(crate) fn sync_held_bodies_inner(daemon: &Daemon, after_snapshot: Option<&dyn Fn()>) {
     let dir = crate::state::state_dir(&daemon.socket_path);
     let restart = std::mem::take(&mut *daemon.held_bodies_restart.lock().unwrap_or_else(|e| e.into_inner()));
     let wall = crate::state::now_epoch();
@@ -4602,9 +4635,11 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
             "note": "A body sent without its own Return was held untyped when the daemon restarted; it was not delivered and \
                      nothing was typed. Send it again with its Return.",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", None, payload);
     }
+    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     let surfaces: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
     let now = std::time::Instant::now();
     let mut held: Vec<crate::state::PersistedHeldBody> = Vec::new();
@@ -4623,8 +4658,10 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
         }
     }
     held.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+    if let Some(hook) = after_snapshot {
+        hook();
+    }
     let ids: Vec<String> = held.iter().map(|b| b.request_id.clone()).collect();
-    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     if written.as_ref() == Some(&ids) && restart.is_empty() {
         return;
     }
@@ -4642,15 +4679,29 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
 
 /// Append one disposed held body to the durable evidence log (rotated once past 1 MiB; a failure is not fatal - the event
 /// was published).
-fn append_held_undelivered(dir: &std::path::Path, payload: &Value) {
+fn append_held_undelivered(dir: &std::path::Path, payload: &Value) -> Result<(), String> {
     use std::io::Write;
     let path = dir.join(crate::state::HELD_UNDELIVERED_LOG);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}));
-        let _ = f.sync_data();
+    // ★1.1.22 N1 ③c(TICKET=cysr-1122-v0154-deliver · codex r1): 열기·쓰기·fsync 실패를 버리지 않고 돌려준다 — 호출자가 보이게 한다(호출자 rc 무변경).
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("open: {e}"))?;
+    writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}))
+        .map_err(|e| format!("write: {e}"))?;
+    f.sync_data().map_err(|e| format!("sync: {e}"))
+}
+
+/// ★1.1.22 N1 ③c 증거 줄 기록 + 실패면 보이게(데몬 로그 경고 1줄 + 버스 payload 에 `persisted:false`·`persist_error`) · 성공이면 payload 바이트 종전 그대로.
+fn record_held_undelivered(dir: &std::path::Path, payload: &mut Value) {
+    if let Err(e) = append_held_undelivered(dir, payload) {
+        eprintln!(
+            "[cysd] ⚠ 보류 본문 미배달 증거 줄을 쓰지 못했다({e}) — request_id={} reason={} · 버스 이벤트에만 남는다(persisted=false)",
+            payload["request_id"].as_str().unwrap_or("?"),
+            payload["reason"].as_str().unwrap_or("?")
+        );
+        payload["persisted"] = json!(false);
+        payload["persist_error"] = json!(e);
     }
 }
 
@@ -4811,7 +4862,7 @@ fn submit_owning_proof(
 
 /// Hold an untokened legacy body untyped (S3-5): zero bytes; the reply carries the request token.
 #[allow(clippy::too_many_arguments)]
-fn hold_direct_body(
+pub(crate) fn hold_direct_body(
     daemon: &Arc<Daemon>,
     surface: &Arc<crate::state::Surface>,
     id: &Value,
@@ -4854,6 +4905,16 @@ fn hold_direct_body(
                 "this seat already holds the maximum number of bodies awaiting their Return; nothing was typed",
             )
         }
+    }
+    if seat_closed_after_hold(daemon, surface) {
+        return err_response(
+            id,
+            "surface_closed",
+            &format!(
+                "surface:{sid} closed while this body was being held; nothing was typed and it was not delivered \
+                 (recorded as seat_closed, request {request_id})"
+            ),
+        );
     }
     // A direct send ends this caller's pair-Return ticket (as before); its Return now binds the held body.
     if let Some(x) = request_pair_key(daemon, verified_from, params) {

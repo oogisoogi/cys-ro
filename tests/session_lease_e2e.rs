@@ -503,14 +503,16 @@ fn held_send_outside_a_pane_warns_and_same_shell_return_still_submits() {
     let one = sh(r#""$1" send --surface "$2" sameshell-1118; "$1" send-key --surface "$2" Return; true"#);
     let (o1, e1) = (String::from_utf8_lossy(&one.stdout).into_owned(), String::from_utf8_lossy(&one.stderr).into_owned());
     assert!(one.status.success(), "rc: {o1}{e1}");
-    assert!(o1.lines().next() == Some("OK"), "stdout 첫 줄은 그대로 OK: {o1:?}");
+    // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver): 잡아 둔 본문은 `OK` 가 아니라 한 줄 `HELD …`(rc 0 그대로 · 낱말 QUEUED 없음).
+    //   (o1 = send 와 send-key 두 명령의 stdout — 첫 줄이 send 의 것)
+    assert!(o1.lines().next().is_some_and(|l| l.starts_with("HELD ") && !l.contains("QUEUED")), "send 의 stdout 은 HELD 한 줄: {o1:?}");
     assert!(e1.contains("잡아 뒀다"), "pane 밖 held 경고가 stderr 에 없다: {e1:?}");
     assert!(!o1.contains("잡아 뒀다"), "경고가 stdout 에 섞였다(래퍼 판독 꼴): {o1:?}");
     assert!(wait_for("sameshell-1118\r"), "한 셸 send→Return 이 제출되지 않았다: {:?}", got());
     // ⑵ 서로 다른 셸 — 본문은 붙지 않는다(60초 뒤 폐기 = 데몬 시험) · 경고가 보인다.
     let a = sh(r#""$1" send --surface "$2" splitshell-1118; true"#);
     let ea = String::from_utf8_lossy(&a.stderr).into_owned();
-    assert!(a.status.success() && String::from_utf8_lossy(&a.stdout).starts_with("OK"), "rc·stdout 무변경");
+    assert!(a.status.success() && String::from_utf8_lossy(&a.stdout).starts_with("HELD "), "rc 0 · stdout HELD(1.1.22 N1)");
     assert!(ea.contains("잡아 뒀다") && ea.contains("--clear-first") && ea.contains("--queued"), "경고·안내: {ea:?}");
     let _ = sh(r#""$1" send-key --surface "$2" Return; true"#);
     assert!(!wait_for("splitshell-1118"), "다른 셸 Return 에 붙었다 — 경고 전제가 틀렸다: {:?}", got());

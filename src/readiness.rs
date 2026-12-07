@@ -2091,6 +2091,48 @@ pub fn composer_edit_region_empty(screen: &str, marker: &str, placeholder: Optio
              Some(sc) if !sc.in_draft && (sc.trailer_empty || sc.strong || sc.weak))
 }
 
+/// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver · 원작자 0.15.3 U1 `5b09f3864` 재구현 · 부록 A A10) 잘려 그려진 안내 문구가
+/// 앞머리로 인정받는 최소 글자 수(공백 제외) — codex 면 `AskCodex`(창 12칸 이상). 이보다 짧으면 사람이 치는 낱말(`Ask`·`AskCode`)과 겹친다.
+/// 같은 codex 문구(agents.json `composer_placeholder` 24자)에서 데몬 alt_screen 해결 안내의 「27칸」(`governance::queue_remedy`)이 나온다 — 문구가 바뀌면 둘 다 다시 잰다.
+pub const PLACEHOLDER_CLIP_MIN_CHARS: usize = 8;
+
+/// ★1.1.22 N2 좁은 창이 **오른쪽 끝에서 잘라** 그린 안내 문구(그 잘린 글) 또는 `None`.
+///
+/// 【왜】 codex 는 안내 문구를 한 줄에 그리고 창 끝에서 자른다(줄바꿈하지 않는다 · 원작자 실측: codex-cli 0.172.0 22칸 →
+/// `› Ask Codex to do any`(21칸) · dept-5 surface:615 23칸 → `› Ask Codex to do anyt`(22칸)). [`scan_composer`] 의 정확 일치 규칙은
+/// 그 잘린 꼴을 빈 입력줄로 못 알아봐, 대체 화면 좌석이면 큐가 `alt_screen` 으로 영원히 막혔다(원작자 실측 1,942초).
+/// 호출자(데몬 큐 판정의 **레이아웃 축 하나**)는 돌려받은 글을 선언된 안내 문구 대신 [`composer_layout_static_ok`] 에 넘긴다 —
+/// 정확 일치 규칙 자체·입력 축·그 밖 소비처는 그대로다.
+///
+/// 【여는 조건 = 「잘림」 의 성질 전부(AND)】
+///   ⓐ composer 행([`scan_composer`] 와 같은 고름 = 마커로 시작하는 마지막 행)이 창 오른쪽 끝에 닿는다(폭 `pane_cols - 1` 또는
+///      `pane_cols` · codex 는 마지막 칸을 비운다). 넓은 창은 자르지 않으므로 거기서의 앞머리는 사람 글이다.
+///   ⓑ 그 글이 안내 문구의 **진짜 앞머리**다(공백 걷은 공간 · 문구 전체는 종전 정확 일치 길 · 더 길거나 다르면 초안). 임의 부분 문자열 아님.
+///   ⓒ 공백 제외 [`PLACEHOLDER_CLIP_MIN_CHARS`] 글자 이상.
+///   ⓓ 안내 문구와 그 행이 모두 ASCII — 그래야 글자 수가 곧 칸 수다(폭 표를 짐작하지 않는다).
+/// `pane_cols == 0`(폭 미관측)은 `None`. 여기서 열려도 레이아웃 약한 증거라 출력 정적과 AND 이고, 작업 중·사람 몫 계수·모달 축은 그대로 막는다.
+pub fn clipped_placeholder_render(screen: &str, marker: &str, placeholder: Option<&str>, pane_cols: u16) -> Option<String> {
+    let ph = placeholder?;
+    if pane_cols == 0 || !ph.is_ascii() || marker.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let li = lines
+        .iter()
+        .rposition(|l| crate::agent_markers::leading_marker_index(marker, l).is_some())?;
+    let line = lines[li].trim_end();
+    let mi = crate::agent_markers::leading_marker_index(marker, line)?;
+    let rest = line[mi + marker.len()..].trim();
+    let (shown, want) = (first_run_gates::flatten(rest), first_run_gates::flatten(ph));
+    let strict_prefix = shown.len() < want.len() && want.starts_with(shown.as_str());
+    // 행의 칸 수(H-PRED-8: 판정부 슬라이스에 계수 어휘 금지 → 마지막 글자의 순번 + 1 · [`closed_box_width`] 와 같은 꼴)
+    //   F(codex r1 ③): 글자 수 = 칸 수 가정 — 마커 앞 들여쓰기에 전각 공백이 있으면 실제보다 작게 재어 잘림을 거부한다(드문 보류 쪽 · 수용).
+    let width = line.chars().enumerate().last().map_or(0, |(i, _)| i + 1);
+    let cols = usize::from(pane_cols);
+    let at_edge = width + 1 >= cols && width <= cols;
+    (rest.is_ascii() && shown.len() >= PLACEHOLDER_CLIP_MIN_CHARS && strict_prefix && at_edge).then(|| rest.to_string())
+}
+
 /// 판정용 합성 — 롤백(`legacy_v1`)이면 축 자체가 없고, 생애 창이 닫혔으면 거부하지 않는다.
 fn modal_on_screen(o: &Observed) -> Option<ModalSignature> {
     if o.legacy_v1 {
@@ -6564,5 +6606,40 @@ mod tests {
                 assert!(!composer_layout_static_ok(&s, "❯", None, Some(true)), "{name}: layout evidence");
             }
         }
+    }
+
+    /// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver) 잘린 안내 문구 인정 — 원작자 실측 615 프레임(23칸)은 열리고, 「잘림」 이 아닌 꼴은 전부 `None`.
+    /// 임의 부분 문자열(앞머리가 아닌 가운데 조각)·창 끝에 안 닿음·8글자 미만·문구 전체(종전 정확 일치 길)·비ASCII·폭 미관측.
+    #[test]
+    fn n2_clipped_codex_placeholder_counts_only_as_a_true_prefix_at_the_right_edge() {
+        let ph = Some("Ask Codex to do anything");
+        let live = "  'DIRECTIVE-ACK-' 그\n  리고 '84947704'\n \n• DIRECTIVE-ACK-\n  84947704\n \n  Worked for 2s • 7:44 \n \n\
+                    › Ask Codex to do anyt\n \n  GPT-6-Luna medium ·\n  ~/dev · 검토 지침 확\n  ← for agents     ⚠ 2\n";
+        let got = clipped_placeholder_render(live, "›", ph, 23);
+        assert_eq!(got.as_deref(), Some("Ask Codex to do anyt"), "실측 615 좁은 창의 잘린 문구를 못 읽었다");
+        assert!(composer_layout_static_ok(live, "›", got.as_deref(), Some(true)), "잘린 글이 레이아웃 축을 열어야(정적)");
+        assert!(!composer_layout_static_ok(live, "›", got.as_deref(), Some(false)), "출력 정적 없이 열렸다(약한 증거 AND 붕괴)");
+        assert!(!composer_layout_static_ok(live, "›", ph, Some(true)), "선언 문구 그대로면 종전처럼 닫혀야(정확 일치 규칙 불변)");
+        // 원작자 실측 둘째 꼴: 22칸 → 21칸 행(마지막 칸 비움)
+        assert_eq!(clipped_placeholder_render("› Ask Codex to do any\n", "›", ph, 22).as_deref(), Some("Ask Codex to do any"));
+        // 마지막 칸까지 찬 행(폭 = pane_cols)도 잘림이다
+        assert!(clipped_placeholder_render("› Ask Codex to do any\n", "›", ph, 21).is_some());
+        let none = |screen: &str, cols: u16, why: &str| {
+            assert_eq!(clipped_placeholder_render(screen, "›", ph, cols), None, "{why}: {screen:?} @ {cols}");
+        };
+        none("› Ask Codex to do anyt\n", 110, "넓은 창(창 끝에 안 닿음)");
+        none("› Ask Codex to do anyt\n", 24, "끝에서 두 칸 모자람");
+        none("› Ask Code\n", 10, "8글자 미만 앞머리");
+        none("› Codex to do anyt\n", 19, "임의 부분 문자열(가운데 조각) — 앞머리 아님");
+        none("› fix the failing test\n", 23, "문구 아닌 사람 글");
+        none("› Ask Codex to do anyX\n", 23, "앞머리 뒤가 다름(초안)");
+        none("› Ask Codex to do anything\n", 27, "문구 전체 = 종전 정확 일치 길(여기서 열지 않음)");
+        none("› Ask Codex to do anything!!\n", 29, "문구보다 긺");
+        none("› Ask Codex to do anyt\n", 0, "폭 미관측");
+        none("› Ask Codex 할 일을 말하세\n", 23, "비ASCII 행");
+        assert_eq!(clipped_placeholder_render("› Ask Codex to do anyt\n", "›", None, 23), None, "안내 문구 없는 어댑터");
+        assert_eq!(clipped_placeholder_render("› 무엇이든 물어보세\n", "›", Some("무엇이든 물어보세요 지금"), 19), None, "비ASCII 문구");
+        // 마커가 아닌 행이 마지막이면(composer 행 고름 = 마커로 시작하는 마지막 행) 그 위 composer 를 본다 — 꼬리 글이 판정을 바꾸지 않는다
+        assert_eq!(clipped_placeholder_render("› Ask Codex to do anyt\n  gpt-6 medium\n", "›", ph, 23).as_deref(), Some("Ask Codex to do anyt"));
     }
 }

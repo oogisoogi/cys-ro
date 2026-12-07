@@ -4035,6 +4035,22 @@ fn held_send_warning(r: &Value, sid: u64, in_pane: bool) -> Option<String> {
     ))
 }
 
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ① · 원작자 0.15.3 `8cc3a8e81` 의 `held_send_line` 뜻) 직접 `cys send` 의 stdout 한 줄(순수).
+/// 데몬이 본문을 치지 않고 잡아 뒀으면(`held:"awaiting_submit"`) `OK` 를 찍지 않는다 — 보낸 쪽이 배달된 줄 알고 끝내는 것이 결함이었다.
+/// 첫 낱말 `HELD` · 한 줄 · pane 안·밖 모두 · rc 는 호출부가 0 그대로. 큐 배달로 읽히는 낱말(대문자 Q 로 시작하는 큐 줄 머리)은 쓰지 않는다.
+/// held 가 아니면(셸 좌석 · 키 없는 옛 데몬) 종전 `OK{tag}` 바이트 그대로. 기존 stderr 경고([`held_send_warning`] · pane 밖)는 따로 그대로 나간다.
+fn send_direct_result_line(r: &Value, sid: u64, tag: &str) -> String {
+    if r["held"].as_str() != Some("awaiting_submit") {
+        return format!("OK{tag}");
+    }
+    let secs = r["window_ms"].as_u64().map_or(60, |ms| ms / 1000);
+    format!(
+        "HELD (아직 치지 않음 · 배달 전) request {} on surface:{sid}: {secs}초 안에 같은 호출자가 `cys send-key --surface {sid} Return` 을 보내면 제출되고, \
+         아니면 `--queued` 로 다시 보낸다(둘 중 하나) — 둘 다 없으면 배달되지 않고 버려진다(글자는 남지 않음 · `cys doctor held-dropped` 에 해시만){tag}",
+        r["request_id"].as_str().unwrap_or("?")
+    )
+}
+
 fn send_from_param(self_sid: Option<u64>, env_label: Option<&str>) -> serde_json::Value {
     match self_sid {
         Some(n) => json!(n),
@@ -6727,8 +6743,9 @@ fn run(command: Command) -> i32 {
                     if queued {
                         println!("QUEUED (depth {}){}{tag}", r["depth"], queue_durable_suffix(&r));
                     } else {
-                        println!("OK{tag}");
-                        // ★TICKET=cysr-1118-seat ③(master#44ce6e4c = A + 보강): 잡아 둔 본문을 조용히 잃지 않게 stderr 로 알린다(stdout·rc 무변경).
+                        // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ①): 잡아 둔 본문이면 `OK` 대신 한 줄 `HELD …`(rc 0 그대로).
+                        println!("{}", send_direct_result_line(&r, sid, &tag));
+                        // ★TICKET=cysr-1118-seat ③(master#44ce6e4c = A + 보강): 잡아 둔 본문을 조용히 잃지 않게 stderr 로 알린다(rc 무변경 · 1.1.22 N1 부터 stdout 은 위 HELD 줄).
                         if let Some(w) = held_send_warning(&r, sid, cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s)).is_some()) {
                             eprintln!("{w}");
                         }
@@ -14370,6 +14387,36 @@ mod seat_latch_negation_tests {
     /// ★(0.14.31 · 리뷰 R2 · codex major) 관문 보류 채택이 복원 연속 지시([RESTORE]/[RECOVER])를 잃지 않는다 —
     /// 지시는 **첫 표식**에 실리고(`mark_gate_pending` 의 `followup`), 채택은 해제 전에 표식에서 읽어 전문 뒤에
     /// **한 제출**로 잇는다. 순수 함수는 직접 실행하고, 배선(세 호출부가 지시를 넘기는가 · 채택이 읽는가)은 소스로 잰다.
+    /// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ①) 직접 `cys send` 의 stdout — 잡아 둔 본문이면 `OK` 대신 `HELD` 한 줄(pane 안·밖 같음),
+    /// 그 밖(바로 쓴 본문 · held 키 없는 옛 데몬)은 `OK{tag}` 바이트 그대로. 낱말 `QUEUED` 없음 · 안내에 적은 옵션은 실제 CLI 에 있다.
+    #[test]
+    fn n1_send_direct_result_line_says_held_instead_of_ok_only_for_a_held_body() {
+        let held = json!({"surface_id": 3, "sent": true, "request_id": "r-1", "held": "awaiting_submit", "window_ms": 60000});
+        let l = send_direct_result_line(&held, 3, "");
+        assert!(l.starts_with("HELD ") && l.lines().count() == 1 && !l.contains("QUEUED"), "HELD 한 줄 · QUEUED 없음: {l}");
+        for needle in ["request r-1", "surface:3", "60초", "`cys send-key --surface 3 Return`", "`--queued`", "버려진다", "cys doctor held-dropped"] {
+            assert!(l.contains(needle), "{needle} 없음: {l}");
+        }
+        assert!(!l.contains("잡아 뒀다"), "stderr 경고 문구와 겹치지 않는다(e2e 가 stdout 에 경고가 섞였는지 그 낱말로 잰다): {l}");
+        // 다중 대상 꼬리(tag)는 끝에 그대로.
+        assert!(send_direct_result_line(&held, 3, " → surface:3").ends_with(" → surface:3"));
+        // 창 값이 다르면 그 값(초) · 키가 없으면 60초(데몬 상수와 같은 기본).
+        assert!(send_direct_result_line(&json!({"held": "awaiting_submit", "request_id": "r-2", "window_ms": 30000}), 7, "").contains("30초"));
+        // 대조군: 바로 쓴 본문 · held 키 없는 옛 데몬 · 다른 held 값 = 종전 `OK{tag}` 바이트 그대로.
+        assert_eq!(send_direct_result_line(&json!({"surface_id": 3, "sent": true}), 3, ""), "OK");
+        assert_eq!(send_direct_result_line(&json!({"surface_id": 3, "sent": true}), 3, " → surface:3"), "OK → surface:3");
+        assert_eq!(send_direct_result_line(&json!({"held": "something_else"}), 3, ""), "OK");
+        // 안내에 적은 옵션이 실제 CLI 에 있다.
+        use clap::CommandFactory;
+        let send = Cli::command().find_subcommand("send").expect("send").clone();
+        assert!(send.get_arguments().any(|a| a.get_long() == Some("queued")), "send --queued 가 없다");
+        // 배선: 직접 전송 갈래는 이 함수로 찍는다(`OK{tag}` 직찍기 0 — 큐 갈래의 QUEUED 줄은 별개).
+        let src = include_str!("cys.rs");
+        let arm = &src[src.find("Command::Send {").expect("send arm")..src.find("Command::SendKey {").expect("sendkey arm")];
+        assert!(arm.contains("println!(\"{}\", send_direct_result_line(&r, sid, &tag));"), "직접 전송 갈래가 HELD 판정 함수를 안 부른다");
+        assert!(!arm.contains(&["println!(\"OK", "{tag}\")"].concat()), "직접 전송 갈래에 OK 직찍기가 남았다");
+    }
+
     /// TICKET=cysr-1118-seat ③ — pane 밖 「잡아 둠」 응답만 stderr 경고(stdout·rc 무변경) · 안내 = 실제 있는 두 옵션 이름.
     #[test]
     fn held_send_warning_only_outside_a_pane_and_names_real_options() {

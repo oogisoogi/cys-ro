@@ -551,6 +551,9 @@ def w1h_checks():
           and lib.count("Pick \\$t2 \\$s2") == 1 and lib.count("Pick \\$t \\$cd") == 1 and "Pick (Snap)" not in lib, "")
     # codex w1h r1 B1·B2: 「죽인 수」 로 쏨을 가른다 · 뿌리 CreationDate null = 걷지 않음 · MSYS 쓸기 전 윈 pid 같음 확인
     check("test_w1h_exit_codes", "if (\\$n -gt 0) { exit 0 }; exit 4" in lib and lib.count("if (Stop-Process -Id \\$i -Force -PassThru) { \\$n++ }") == 2 and "if (\\$null -eq \\$o[0].CreationDate) { exit 5 }" in lib, "")
+    check("test_w1h_target_identity_parentage", '[ "$_cys_tw_pp" = "$_cys_tw_me" ] && [ "$_cys_tw_pg" = "$_cys_tw_p" ]' in body
+          and 0 < body.find("/proc/self/ppid") < i_cmdv, "")
+    check("test_w1h_sweep_group_left", 'elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p"' in body, "")
     check("test_w1h_sweep_same_winpid", '[ "$_cys_tw_wp2" = "$_cys_tw_wp" ]' in body and 0 < body.find("_cys_tw_wp2") < i_msys, "")
     # 맥 동적 핀: PATH 에 가짜 powershell.exe(부르면 표지 파일) — 정상 길·상한 초과 길 둘 다 한 번도 안 불린다(/proc/<pid>/winpid 없음)
     tmp = tempfile.mkdtemp(prefix="w1h-")

@@ -907,8 +907,15 @@ _cys_to_watch() {
     #     중계 포함)는 트리로 못 찾는다 = 종전과 같은 매달림(회귀 아님 · REALTEST W1-h 줄 · 러너 측정 기록).
     #   · 8초 = 러너 실측 powershell 지연(첫 기동 2.76초 · 이어서 0.28초 · 47775623577)의 약 3배.
     #   · powershell 은 감시자 안 별도 그룹에서 — 대상이 죽자마자 아래 메인이 감시자 그룹에 보내는 TERM 이 그것을 끊지 않게(실측 47774234819 fixproto 1판 rc 1).
-    _cys_tw_k=1; _cys_tw_wp=""
-    if [ -r "/proc/$_cys_tw_p/winpid" ] && IFS= read -r _cys_tw_wp < "/proc/$_cys_tw_p/winpid" && [ -n "$_cys_tw_wp" ] \
+    _cys_tw_k=1; _cys_tw_wp=""; _cys_tw_me=""
+    # ★(codex w1h r2 N1) 대상 정체 = 부모·그룹 관계: 대상의 ppid 가 이 감시자의 부모(= 대상을 띄운 셸)와 같고 pgid 가 대상 pid 와 같을 때만
+    #   같은 대상. 시작 때 잡은 winpid·시작 시각은 exec 로 바뀐다(러너 47781737783 · winpid 6/6 · 시작 시각 2/6 달라짐) = 정체로 못 씀.
+    #   메인은 대상을 거둔 뒤 감시자를 거둘 때까지 새 자식을 낳지 않으므로 재사용된 pid 가 두 값을 함께 맞출 수 없다(셸 내장 read 만 = 외부 프로세스 0).
+    #   ⚠남는 한계: /proc/self/ppid 를 못 읽는 MSYS 판이면 PS 길을 건너뜀(종전 동작) · 윈 pid 숫자 자체의 재사용 = PS 가 CreationDate 로만 가림.
+    { IFS= read -r _cys_tw_me < /proc/self/ppid; } 2>/dev/null
+    if [ -n "$_cys_tw_me" ] && { IFS= read -r _cys_tw_pp < "/proc/$_cys_tw_p/ppid" && IFS= read -r _cys_tw_pg < "/proc/$_cys_tw_p/pgid"; } 2>/dev/null \
+       && [ "$_cys_tw_pp" = "$_cys_tw_me" ] && [ "$_cys_tw_pg" = "$_cys_tw_p" ] \
+       && [ -r "/proc/$_cys_tw_p/winpid" ] && IFS= read -r _cys_tw_wp < "/proc/$_cys_tw_p/winpid" && [ -n "$_cys_tw_wp" ] \
        && command -v powershell.exe >/dev/null 2>&1; then
       _cys_tw_ps_lib
       { set -m; } 2>/dev/null
@@ -924,6 +931,10 @@ _cys_to_watch() {
     if [ -z "$_cys_tw_wp" ] || { IFS= read -r _cys_tw_wp2 < "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_wp2" = "$_cys_tw_wp" ]; } 2>/dev/null; then
       kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
       [ "$_cys_tw_k" = 0 ] || { kill -KILL "$_cys_tw_p" 2>/dev/null && _cys_tw_k=0; }
+    elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p" 2>/dev/null; then
+      # (codex w1h r2 N2) PS 가 뿌리를 죽여 엔트리가 사라졌어도 그룹 구성원(MSYS 자손)이 남았으면 쓴다 — 그룹이 살아 있는 동안 그 번호는
+      #   새 그룹으로 재사용되지 않는다(= 남은 구성원은 이 대상의 것).
+      kill -KILL -- "-$_cys_tw_p" 2>/dev/null
     fi
     [ "$_cys_tw_k" = 0 ] || exit 1
     exit 0 ) &

@@ -26023,6 +26023,8 @@ fn hook_unix_shell_words(command: &str) -> Option<Vec<HookShWord>> {
 /// ⓐ 인터프리터 = sh·bash·dash·zsh(경로로 적었으면 실재 ∧ 실행 가능) · 깃발 = `-e -x -u -v -f` 묶음과 `--` 만 — 긴 깃발(`--norc` 등 ·
 ///   셸마다·차례마다 갈림)·`-s`(표준 입력) `-c` `-n`(실행 안 함) `-o`·`-O`(인자를 먹음) `-i` 등 그 밖 = 미등록(모르면 미등록) ·
 ///   `PATH=` 대입 = 미등록 · 인터프리터 없는 직접 호출 = 실행 비트가 있을 때만.
+/// 남는 한계(master#0e395bb5 수용): 손으로 쓴 `bash --norc …`·`command sh …`·`exec sh …`·뒤 리다이렉션·역슬래시 이스케이프 줄은 셸에선 돌아도
+///   미등록으로 읽힌다 = 최대 2회 주입(무해 쪽) · 우리 writer 는 이런 꼴을 내지 않는다.
 ///   `env` 뒤 깃발(`-u NAME` 등)도 미등록. ⓑ 경로 = 한 낱말 전체가 `…/hooks/session-start.sh` 로 끝남 · 펼침(`$`·`~`) 없음 ·
 ///   인용 밖 글롭 글자가 있으면 writer 와 같은 `/bin/sh` 생존 시험(`pack::legacy_hook_path_alive` = 첫 낱말이 그 경로)일 때만 ·
 ///   파일 실재 + 형제 `_lib.sh`(종전 술어 그대로).

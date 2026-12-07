@@ -4049,7 +4049,7 @@ const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
 
 /// ★(0.14.42 · 설계 C D5′) 직접 경로 쓰기 형태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectFence {
+pub(crate) enum DirectFence {
     /// v0.14.41 바이트 그대로(`Program(text)`).
     Raw,
     /// `OPEN + 머리 + CLOSE + 꼬리` — 머리 = 끝 제출 꼬리 앞 본문, 꼬리 = CR 을 담은 끝 `[\r\n]*`(없으면 빈 것).
@@ -4573,6 +4573,16 @@ pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state
     dispose_held_bodies(daemon, surface.id, held, "seat_closed", None, std::time::Instant::now());
 }
 
+/// ★1.1.22 N1 ③a(codex r1): 보류 삽입 **뒤** 좌석이 아직 맵에 있는가(같은 `Arc`) — 닫기는 맵 제거 → drain 순서라, 삽입이 제거 앞이면 drain 이
+/// 잡고, 제거 뒤면 여기서 본다(둘 다 `submit_assoc` 잠금 아래 drain 이라 한 번만 처분). 빠졌으면 이 좌석의 남은 본문을 `seat_closed` 로 처분한다.
+fn seat_closed_after_hold(daemon: &Daemon, surface: &Arc<crate::state::Surface>) -> bool {
+    let live = daemon.surfaces.lock().unwrap().get(&surface.id).is_some_and(|s| Arc::ptr_eq(s, surface));
+    if !live {
+        dispose_held_on_seat_close(daemon, surface);
+    }
+    !live
+}
+
 /// Dispose this seat's held bodies whose window closed or whose agent changed.
 pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, now: std::time::Instant) {
     let epoch = s.agent_epoch.load(Ordering::Acquire);
@@ -4818,7 +4828,7 @@ fn submit_owning_proof(
 
 /// Hold an untokened legacy body untyped (S3-5): zero bytes; the reply carries the request token.
 #[allow(clippy::too_many_arguments)]
-fn hold_direct_body(
+pub(crate) fn hold_direct_body(
     daemon: &Arc<Daemon>,
     surface: &Arc<crate::state::Surface>,
     id: &Value,
@@ -4861,6 +4871,16 @@ fn hold_direct_body(
                 "this seat already holds the maximum number of bodies awaiting their Return; nothing was typed",
             )
         }
+    }
+    if seat_closed_after_hold(daemon, surface) {
+        return err_response(
+            id,
+            "surface_closed",
+            &format!(
+                "surface:{sid} closed while this body was being held; nothing was typed and it was not delivered \
+                 (recorded as seat_closed, request {request_id})"
+            ),
+        );
     }
     // A direct send ends this caller's pair-Return ticket (as before); its Return now binds the held body.
     if let Some(x) = request_pair_key(daemon, verified_from, params) {

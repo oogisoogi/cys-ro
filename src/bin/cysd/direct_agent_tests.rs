@@ -330,6 +330,53 @@ fn n1_closing_a_seat_records_its_held_bodies_as_seat_closed_once() {
     }
 }
 
+/// ★1.1.22 N1 ③a(codex r1 · TICKET=cysr-1122-v0154-deliver): 닫힘과 보류 삽입이 엇갈려도 본문은 증거 없이 사라지지 않는다 — 순서를 시험이 직접 세운다
+/// (잠 없이). ⑴ 닫기가 끝난(맵 제거 + 빈 drain) 뒤 그 좌석 Arc 로 보류 → 응답은 HELD 가 아니라 오류 `surface_closed` · seat_closed 증거 1건 · 표 비움.
+/// ⑵ 맵 제거와 drain **사이**에 보류(닫기의 앞 절반만 흉내) → 보류 쪽이 처분 · 뒤이은 닫기 drain 은 빈손(정확히 1건).
+#[test]
+fn n1_a_hold_racing_a_close_is_recorded_once_and_never_answered_held() {
+    let fx = fx("seatclose-race");
+    let hold = |s: &Arc<Surface>, text: &str| {
+        crate::handlers::hold_direct_body(
+            &fx.daemon,
+            s,
+            &json!(1),
+            text,
+            crate::handlers::DirectFence::Raw,
+            None,
+            Some(1),
+            &json!({"surface_id": s.id, "text": text, "from": "surface:900"}),
+            Instant::now(),
+        )
+    };
+    let closed_ev = || -> Vec<Value> {
+        events(&fx, "surface.submit_undelivered").into_iter().filter(|e| e["payload"]["reason"] == "seat_closed").collect()
+    };
+    // ⑴ 닫힌 뒤 도착한 보류
+    let s = seat(&fx, true);
+    crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    assert!(closed_ev().is_empty(), "premise: nothing was held at close");
+    let r = hold(&s, "late after close");
+    assert_eq!(r["error"]["code"], json!("surface_closed"), "a body held on a closed seat must not be answered HELD: {r}");
+    assert!(r.get("result").is_none(), "{r}");
+    assert_eq!(s.submit_assoc.lock().unwrap().len(), 0, "the orphan body stays in the detached table");
+    assert_eq!(closed_ev().len(), 1, "one seat_closed record for the late body: {:?}", closed_ev());
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    assert!(evidence.contains("\"seat_closed\"") && !evidence.contains("late after close"), "{evidence}");
+    // ⑵ 맵 제거와 drain 사이
+    let t = seat(&fx, true);
+    fx.daemon.surfaces.lock().unwrap().remove(&t.id);
+    let r = hold(&t, "between removal and drain");
+    assert_eq!(r["error"]["code"], json!("surface_closed"), "{r}");
+    crate::handlers::dispose_held_on_seat_close(&fx.daemon, &t); // 닫기의 뒤 절반(drain)
+    assert_eq!(closed_ev().len(), 2, "exactly one record per body across both halves: {:?}", closed_ev());
+    // 대조군: 살아 있는 좌석의 보류는 종전 그대로 HELD
+    let u = seat(&fx, true);
+    let r = hold(&u, "live seat");
+    assert_eq!(r["result"]["held"], json!("awaiting_submit"), "{r}");
+    assert_eq!(u.submit_assoc.lock().unwrap().len(), 1);
+}
+
 /// Shell seats and human keys keep today's path: typed at once, counted at once, no journal request.
 #[test]
 fn shell_seats_and_human_keys_keep_the_existing_path() {

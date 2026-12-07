@@ -34045,6 +34045,9 @@ mod tests {
         assert_eq!(rel, pk, "두 레인 팩 하한이 갈렸다(release={rel} · pack-release={pk})");
         let v: Vec<u64> = rel.split('.').map(|x| x.parse().expect("숫자")).collect();
         assert!(v >= vec![1, 1, 7], "팩 하한 {rel} < 1.1.7 — 옛 바이너리가 --ack-only 를 모른다");
+        // ★S3(TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1): 1.1.22 는 훅 줄 인용(빈칸 경로)을 파이썬 writer 와 Rust
+        //   writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 죽은 줄을 다시 붙인다.
+        assert!(v >= vec![1, 1, 22], "팩 하한 {rel} < 1.1.22 — 1.1.21 Rust 병합기가 빈칸 경로에 무인용 훅 줄을 다시 붙인다");
     }
 
     /// ★⑤(1.1.7 · 1.1.8 합성 = 원작자 `verifier_precheck` 본체) 검증자 사전검사(순수) — 같은 창 82 · 판별 불능 83 · 다른 창 통과 · 호출자 pane 아님 = 종전 거동.

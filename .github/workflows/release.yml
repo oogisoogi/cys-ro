@@ -1579,7 +1579,12 @@ jobs:
       #   대체 경로 없이 쓴다: `cys seat-group`(MASTER_DIRECTIVE.md 팀 묶기 · v1.1.11·v1.1.14 소스 0건) · `close-surface --reap --if-quiet`
       #   (javis_phoenix.py reap_if_quiet_args 는 created_at 으로 신 데몬을 가르는데 1.1.14 데몬도 created_at 을 낸다) → 1.1.11 → 1.1.16.
       #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs 시험 핀).
-      PACK_MIN_BINARY: '1.1.16'
+      # ★1.1.22 상향(S3 · TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1 와 같은 까닭) — 1.1.22 는 훅 줄 인용(빈칸 경로)을
+      #   파이썬 writer(javis_preflight hook_path_word)와 Rust writer(pack.rs hook_path_word) 양쪽에서 바꿨다. 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust
+      #   병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 빈칸 경로에 죽은 줄을 다시 붙인다 → 1.1.16 → 1.1.22. 실측: 우리 저장소 pack-v* 태그·
+      #   pack-release 런·팩 릴리스 0건 · 1.1.21 업데이트 러너는 binary-too-old 를 「본체 대기(정상)」로 읽는다(v1.1.21:src/update/realops.rs:1550).
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.22'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 

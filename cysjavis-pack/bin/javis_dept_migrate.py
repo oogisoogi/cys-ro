@@ -114,6 +114,34 @@ def _event_registered(settings_path, cmd):
     return False
 
 
+def _is_ours(command):
+    """우리 role-bootstrap 훅 줄인가(종전 entry 판정과 같은 술어 · hook 객체 단위로 쓴다)."""
+    return SCRIPT_NAME in command and "hooks" in command
+
+
+def _stale_ours(settings_path, cmd):
+    """desired 와 다른 우리 줄(옛 무인용 꼴 등) + desired 중복의 개수 — 0 이면 정리할 것 없음(N5 r2 MINOR: desired 가 있어도
+    옛 줄이 함께 남던 조기 반환을 막는다). 읽기·파싱 실패 = 0(쓰기 길이 따로 거부한다)."""
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+        return 0
+    n, seen = 0, False
+    for entry in data["hooks"].get(EVENT, []) or []:
+        hooks = entry.get("hooks") if isinstance(entry, dict) else None
+        for h in hooks if isinstance(hooks, list) else []:
+            c = h.get("command", "") if isinstance(h, dict) else ""
+            if isinstance(c, str) and _is_ours(c):
+                if c == cmd and not seen:
+                    seen = True
+                else:
+                    n += 1
+    return n
+
+
 # ★번들 파이썬 경로 가드 — 형제 모듈 import 보장(선례 `javis_preflight.py:33-35`).
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
@@ -165,10 +193,12 @@ def _register_hook(settings_path, cmd, do_fix):
             return "skip", "symlink 거부: %s" % settings_path
         if not os.path.isfile(settings_path):
             return "skip", "settings.json 부재 — 부트 시 preflight가 생성(백필 대상 아님)"
-        if _event_registered(settings_path, cmd):
+        stale = _stale_ours(settings_path, cmd)
+        if _event_registered(settings_path, cmd) and not stale:
             return "ok", "이미 등록됨(멱등)"
         if not do_fix:
-            return "would", "UserPromptSubmit←role-bootstrap.sh 등록 예정(--fix)"
+            return "would", "UserPromptSubmit←role-bootstrap.sh 등록 예정(--fix)%s" % (
+                " · 옛 우리 줄 %d개 정리" % stale if stale else "")
         try:
             with open(settings_path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -180,20 +210,27 @@ def _register_hook(settings_path, cmd, do_fix):
         if not os.path.exists(backup):
             shutil.copy2(settings_path, backup)
         arr = data.setdefault("hooks", {}).setdefault(EVENT, [])
-        # 구/파손 우리-훅 엔트리 prune 후 재등록(preflight _prune_stale_hook_entries 동형)
+        # 구/파손 우리-훅 prune 후 재등록(preflight _prune_stale_hook_entries 동형).
+        # ★N5 r2(TICKET=cysr-1122-v0154-low · codex 1R BLOCK B): 지우는 단위 = **hook 객체**(우리 옛 줄만) — 종전은 entry 를 통째로 버려
+        #   같은 entry 의 사용자 hook 이 사라졌다. 우리 줄만 있던 entry 는 비면 뺀다 · matcher 등 entry 의 다른 키·형제 hook 은 그대로.
         kept, have = [], False
         for entry in arr:
-            if not isinstance(entry, dict):
+            hooks = entry.get("hooks") if isinstance(entry, dict) else None
+            if not isinstance(hooks, list):
                 kept.append(entry)
                 continue
-            cmds = [h.get("command", "") for h in entry.get("hooks", []) if isinstance(h, dict)]
-            ours = any(SCRIPT_NAME in c and "hooks" in c for c in cmds)
-            if not ours:
+            left = []
+            for h in hooks:
+                c = h.get("command", "") if isinstance(h, dict) else ""
+                if not isinstance(c, str) or not _is_ours(c):
+                    left.append(h)
+                elif c == cmd and not have:
+                    left.append(h)
+                    have = True
+                # else: 우리 훅이나 desired 불일치(구·파손) 또는 desired 중복 → 그 hook 객체만 제거
+            if left or len(left) == len(hooks):
+                entry["hooks"] = left
                 kept.append(entry)
-            elif cmd in cmds:
-                kept.append(entry)
-                have = True
-            # else: 우리 훅이나 desired 불일치(구·파손) → 제거(교체 유도)
         if not have:
             kept.append({"hooks": [{"type": "command", "command": cmd}]})
         arr[:] = kept

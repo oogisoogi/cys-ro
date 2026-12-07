@@ -646,7 +646,8 @@ pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = 5;
 /// 옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
 /// 펼침은 글롭·중괄호뿐). ★검증 r1 고침(codex 코드 1R 3): `$#==1` 이 아니라 첫 낱말 — `sh 첫 나머지…` 는 첫 낱말을 실행한다.
 /// ★(codex 6) 파이썬과 같은 셸 글·env(P·PATH 뿐)·표준 입력 없음·제한 시간(넘으면 죽이고 「죽음」 = 따옴표).
-fn legacy_hook_path_alive(path: &str) -> bool {
+/// ★N5 ⓖ1 r2(TICKET=cysr-1122-v0154-low): cys.rs 세션시작 훅 등록 판정도 무인용 글롭 경로를 이 같은 시험으로 가른다(writer 와 한 규칙).
+pub fn legacy_hook_path_alive(path: &str) -> bool {
     // r8(master#8488b337): 원시 스폰 → 저장소 창 정책 헬퍼(`crate::hidden_command` = spawn_policy(Attached) · Windows 콘솔 창 숨김 ·
     //   unix 행동 무변경 — lib.rs hidden_command_helpers_and_windows_sites_are_wired 의 unix 단언). 이 갈래는 위험 글자 없는 경로의
     //   `/bin/sh` 확인이라 맥·리눅스에서만 실제로 돈다(Windows 는 hook_path_word 앞단에서 이 확인에 오지 않음).

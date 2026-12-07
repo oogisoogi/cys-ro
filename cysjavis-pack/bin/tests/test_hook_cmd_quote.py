@@ -633,6 +633,56 @@ class DeptMigrateQuoteN5(unittest.TestCase):
             self.assertEqual(f.read(), before, r.stdout + r.stderr)
         self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "ok")
 
+    def _write(self, settings, doc):
+        with open(settings, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+
+    def test_r2_old_unquoted_replaced_user_hook_in_same_entry_kept(self):
+        """r2(codex 1R BLOCK B): 옛 무인용 줄과 사용자 hook 이 같은 entry 에 있으면 옛 줄만 빠지고 사용자 hook·matcher 는 그대로 · 옛 0·새 1."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        user = {"type": "command", "command": "echo USER_HOOK", "timeout": 7}
+        self._write(settings, {"theme": "dark", "hooks": {
+            "UserPromptSubmit": [{"matcher": "m1", "hooks": [{"type": "command", "command": old}, user]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo STOP"}]}]}})
+        r = self._run(home, "--fix")
+        with open(settings, encoding="utf-8") as f:
+            data = json.load(f)
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        cmds = self._cmds(settings)
+        self.assertEqual((cmds.count(old), cmds.count(new)), (0, 1), r.stdout + r.stderr)
+        ups = data["hooks"]["UserPromptSubmit"]
+        self.assertEqual(ups[0], {"matcher": "m1", "hooks": [user]}, "같은 entry 의 사용자 hook·matcher 가 바뀌었다")
+        self.assertEqual(data["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "echo STOP"}]}])
+        self.assertEqual(data["theme"], "dark")
+
+    def test_r2_old_only_entry_removed(self):
+        """옛 줄만 있던 entry 는 통째로 빠지고 새 줄 1개 · 다시 돌려도 바이트 같음."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        self._write(settings, {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": old}]}]}})
+        self._run(home, "--fix")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self.assertEqual(self._cmds(settings), [new])
+        with open(settings, "rb") as f:
+            first = f.read()
+        self._run(home, "--fix")
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), first)
+
+    def test_r2_old_and_new_coexisting_old_cleaned(self):
+        """r2 MINOR: 새 따옴표 줄이 이미 있어도 옛 무인용 줄이 함께 있으면 「이미 등록됨」 으로 일찍 돌아가지 않고 옛 줄만 정리."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": new}]}, {"hooks": [{"type": "command", "command": old}]}]}})
+        dry = self._run(home, "--json")
+        self.assertEqual(json.loads(dry.stdout)["depts"][0]["hook"]["action"], "would", dry.stdout)
+        r = self._run(home, "--fix", "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "fixed", r.stdout)
+        self.assertEqual(self._cmds(settings), [new])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

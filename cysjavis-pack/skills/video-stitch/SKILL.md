@@ -8,7 +8,7 @@ description: 아바타·B-roll·모션그래픽·자막·음악을 한 영상으
 > 수동 전용 하위 스킬(아래 `[[…]]` 중 Skill 목록에 없는 것 · disable-model-invocation)은 Skill 도구로 부르지 않는다 — 같은 skills 폴더의 `<이름>/SKILL.md` 를 Read 해 따른다(사용자는 `/<이름>` 으로 직접 부를 수 있다).
 
 여러 트랙(아바타·모션그래픽·B-roll·자막·음악)을 사람 편집자처럼 하나로 합친다. 모션그래픽
-*제작*은 **HyperFrames 공식 `/hyperframes` 스킬**(HTML), B-roll *생성*은 `[[media-gen]]`,
+*제작*은 팩의 **`[[motion-graphics-prompt]]`**(렌더한 그래픽 클립 mp4), B-roll *생성*은 `[[media-gen]]`,
 음악은 `[[audio-post]]`가 한다 — 이 스킬은 그 결과들을 **편집·합성**한다.
 
 > 편집은 결정론적 타임라인 작업이지만, B-roll·자막·"아바타 항상 노출" 컴포지팅이 더해지며
@@ -31,7 +31,7 @@ description: 아바타·B-roll·모션그래픽·자막·음악을 한 영상으
    순회한다(출력 로그가 아니라 **에이전트가 저작하는 입력**).
 1. **아바타 트랙 결합** → 검증: `avatar/clip-NN.mp4`를 순서대로 concat. 경계가 오디오
    연속과 맞는지(끊김·중복 없음).
-2. **그래픽 타임라인** → 검증: 시각 큐별 HyperFrames 블록(`/hyperframes` HTML 렌더)의
+2. **그래픽 타임라인** → 검증: 시각 큐별 그래픽 클립(`[[motion-graphics-prompt]]` 렌더 mp4)의
    in/out을 타임스탬프에 매핑.
 3. **B-roll 배치** → 검증: `[[video-stitch-broll]]` — 생성형 클립을 해당 구간에 삽입(아바타
    노출 규칙과 충돌 없게).

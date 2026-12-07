@@ -354,7 +354,6 @@ VIDEO_SKILLS = [
 # 프로젝트-로컬 설치한다(글로벌 아님). 그래서 preflight가 자동 실행하지 않고(엉뚱한 cwd
 # 오염 방지) 영상 작업 폴더에서 사람이 1회 실행하는 단계로 안내한다(드리프트 방지·정직성).
 VIDEO_VENDOR_COMMANDS = [
-    "npx skills add heygen-com/hyperframes   # HyperFrames 모션그래픽 15종",
     "npx skills add elevenlabs/skills        # ElevenLabs 음성",
     "gh skill install heygen-com/skills heygen-video   # HeyGen(선택)",
 ]
@@ -5536,13 +5535,15 @@ class Preflight:
         # (c)~(e) 도구·벤더·키 안내 — 배선 모드(--wire-seat · 좌석 exec 전)에서는 건너뛴다
         #   (좌석마다 node -v 를 띄울 이유가 없다 · 배선 (b) 만이 그 자리의 목적).
         if not self.wire_only:
-            # (c) 도구 — Node 22+·FFmpeg (WARN만, 영상 제작 시 필요)
+            # (c) 도구 — Node 18+·FFmpeg (WARN만, 영상 제작 시 필요)
+            #   ★N9(TICKET=cysr-1122-v0154-low · 부록 P P-4): 하한 = 팩 모션그래픽 도구 motion-graphics-prompt 의 요구(node 18 이상) —
+            #   종전 22+ 는 팩에 없는 HyperFrames 기준이었다.
             node_major = self._node_major()
-            if node_major is None or node_major < 22:
-                warns.append("Node 22+ 필요(HyperFrames 렌더) — 현재 %s"
+            if node_major is None or node_major < 18:
+                warns.append("Node 18+ 필요(모션그래픽 렌더 motion-graphics-prompt) — 현재 %s"
                              % (node_major or "미설치"))
             if not shutil.which("ffmpeg"):
-                warns.append("FFmpeg 미설치(HyperFrames·합성 필요)")
+                warns.append("FFmpeg 미설치(합성 필요)")
             # (d) 공식 벤더 스킬 — `npx skills add`는 cwd의 .agents/skills/에 프로젝트-로컬 설치라
             # 자동 실행하지 않는다(엉뚱한 cwd 오염 방지). 영상 작업 폴더에서 1회 실행 안내.
             # ★안내문은 WARN 이 아니라 상세 꼬리다(2026-10-29 fleet-anomaly-rca): 이 줄은 조건 없이

@@ -252,9 +252,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   ★옮긴 근거 7(TICKET=cysr-1122-integ3 r4 · master#107917de 7 · handlers 7c2799f3… → 547ebc46bfa0b99a… · state.rs 그대로):
   //   · 바뀐 것 = parked_digest_head_char 의 지울 표에서 U+200C·U+200D 를 뺌(ZWNJ 철자·ZWJ 이모지 보존 · 표 1줄) + 주석 · 시험 1(같은 시험에 보존 단언 2)
   //     · 새·사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 = 7fa7bfc5e 바이트 동일(같은 대조).
+  //   ★옮긴 근거 8(TICKET=cysr-1122-v0154-restore · N7 · handlers 그대로 · state.rs f62c7584… → 4bb4bb26ca3a296c…):
+  //   · 함수 단위(de50011f7 → N7 a4e7093b2): 본문이 바뀐 기존 함수 = Daemon::new 의 feed.jsonl 복원 블록(바이트 읽기·줄마다 손실 허용 디코드)
+  //     · persist_feed_item(끝 줄바꿈 보장 · 실패 로그) · 새 함수 = feed_tail_lacks_newline(파일 끝 1바이트 읽기 · 순수 판독)
+  //     · 시험 3 + 픽스처 1(n7_*) · 사라진 함수 0 · 더한 줄 중 write 낱말 = feed.jsonl 파일 write_all 1곳(제품) + 시험 픽스처 2 — PTY·좌석 쓰기 부름 0.
+  //   · handlers.rs 바이트 무변(547ebc46… 그대로 · `"surface.send_text" => {` 갈래 포함) · state.rs 바뀐 덩이 = 6452·6985·7693·18061 뿐 → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "547ebc46bfa0b99aebcc83ab4a8e599d368dda9594ece1fc4baa9f1c24eed01f",
-    "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
+    "src/bin/cysd/state.rs": "4bb4bb26ca3a296cbddf38e98e1466694a558d474d87d01176f6a7966a2ec884",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

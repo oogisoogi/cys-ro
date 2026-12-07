@@ -725,5 +725,44 @@ class DeptMigrateQuoteN5(unittest.TestCase):
         self.assertFalse(os.path.exists(settings + ".bak-migrate"))
 
 
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class GuardRegisterSameWordS7(unittest.TestCase):
+    """S7(TICKET=cysr-1122-v0154-low · 부록 A A4 ⓖ3): 셋째 writer `javis_guard_register.hook_command_str` 가 preflight 와 같은 글자를 낸다.
+    갈림 입력(고치기 전 실측) = 한글·é 홈 · `#`·`!`·`~`·글롭 · 작은따옴표(`'\\''` 대 `'"'"'`) — 같은 role-capability-gate.sh 를 두 writer 가
+    등록하므로 갈리면 guard 의 멱등 판정(_count_registered 글자 같음)이 preflight 줄을 못 보고 산 줄을 하나 더 붙인다."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("javis_guard_register_s7", os.path.join(BIN, "javis_guard_register.py"))
+        self.GR = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.GR)
+
+    def test_same_word_as_preflight(self):
+        bad = []
+        with open(VECTORS, encoding="utf-8") as f:
+            doc = json.load(f)
+        paths = [v["path"] for v in doc["vectors"] if "path" in v and "refuse" not in v and not v.get("probe")]
+        paths += ["/opt/t/홍길동/.cys/pack", "/opt/t/é/.cys/pack", "/opt/t/a#b/.cys/pack", "/opt/t/a!b/.cys/pack",
+                  "/opt/t/a~b/.cys/pack", "/opt/t/it's/.cys/pack", "/opt/t/a b/.cys/pack", "/opt/t/a/.cys/pack"]
+        for p in paths:
+            script = p + "/hooks/role-capability-gate.sh"
+            want = "sh " + PF.hook_path_word(script)
+            got = self.GR.hook_command_str(script)
+            if got != want:
+                bad.append((p, got, want))
+        self.assertGreaterEqual(len(paths), 20)
+        self.assertEqual(bad, [])
+
+    def test_guard_sees_preflight_line_as_registered(self):
+        """한글 홈: preflight 가 쓴 줄이 있으면 guard 의 멱등 판정이 「이미 1개」 로 본다(종전 = 0 → 산 줄 하나 더)."""
+        script = "/opt/t/홍길동/.cys/pack/hooks/role-capability-gate.sh"
+        pre = "sh " + PF.hook_path_word(script)
+        obj = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": pre}]}]}}
+        self.assertEqual(self.GR._count_registered(obj, "PreToolUse", self.GR.hook_command_str(script)), 1)
+
+    def test_refused_path_keeps_old_quoting(self):
+        """제어 글자 경로(preflight 는 등록 거부) = 이 도구는 종전 작은따옴표 꼴 그대로(동작 불변)."""
+        self.assertEqual(self.GR.hook_command_str("/opt/t/a\nb/x.sh"), "sh '/opt/t/a\nb/x.sh'")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

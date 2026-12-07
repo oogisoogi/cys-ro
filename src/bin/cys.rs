@@ -26020,8 +26020,9 @@ fn hook_unix_shell_words(command: &str) -> Option<Vec<HookShWord>> {
 }
 
 /// ★N5 ⓖ1 r2 unix 판정: 낱말 = [`K=V` 대입…] [`env` [`K=V`…]] [인터프리터 [허용 깃발…]] <경로> [인자…].
-/// ⓐ 인터프리터 = sh·bash·dash·zsh(경로 붙어도 됨) · 깃발 = 인자를 먹지 않고 실행 대상을 바꾸지 않는 것만(`-e -x -u -v -f` 묶음 ·
-///   `--norc` `--noprofile` `--`) — `-s`(표준 입력) `-c` `-n`(실행 안 함) `-o`·`-O`(인자를 먹음) `-i` 등 그 밖 = 미등록(모르면 미등록).
+/// ⓐ 인터프리터 = sh·bash·dash·zsh(경로로 적었으면 실재 ∧ 실행 가능) · 깃발 = `-e -x -u -v -f` 묶음과 `--` 만 — 긴 깃발(`--norc` 등 ·
+///   셸마다·차례마다 갈림)·`-s`(표준 입력) `-c` `-n`(실행 안 함) `-o`·`-O`(인자를 먹음) `-i` 등 그 밖 = 미등록(모르면 미등록) ·
+///   `PATH=` 대입 = 미등록 · 인터프리터 없는 직접 호출 = 실행 비트가 있을 때만.
 ///   `env` 뒤 깃발(`-u NAME` 등)도 미등록. ⓑ 경로 = 한 낱말 전체가 `…/hooks/session-start.sh` 로 끝남 · 펼침(`$`·`~`) 없음 ·
 ///   인용 밖 글롭 글자가 있으면 writer 와 같은 `/bin/sh` 생존 시험(`pack::legacy_hook_path_alive` = 첫 낱말이 그 경로)일 때만 ·
 ///   파일 실재 + 형제 `_lib.sh`(종전 술어 그대로).
@@ -26036,19 +26037,39 @@ fn registered_hook_unix_words(command: &str) -> Option<std::path::PathBuf> {
             })
     };
     let base = |w: &HookShWord| w.value.rsplit('/').next().unwrap_or("").to_string();
+    // ★r3(codex 델타 r2 B2 · 「모르면 미등록」): `PATH` 를 바꾸는 대입이 있으면 인터프리터를 무엇으로 찾을지 모른다 = 미등록.
+    let path_assign = |w: &HookShWord| is_assign(w) && w.value.starts_with("PATH=");
+    // 경로로 적은 실행 주체(`/bin/sh` · `/usr/bin/env`)는 실재 ∧ 실행 가능일 때만 · 맨 이름은 PATH 로 찾는다(위 대입 검사).
+    let runnable = |w: &HookShWord| !w.value.contains('/') || hook_path_executable(std::path::Path::new(&w.value));
     while words.get(i).is_some_and(is_assign) {
+        if words.get(i).is_some_and(path_assign) {
+            return None;
+        }
         i += 1;
     }
     if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && base(w) == "env") {
+        if !runnable(&words[i]) {
+            return None;
+        }
         i += 1;
         while words.get(i).is_some_and(is_assign) {
+            if words.get(i).is_some_and(path_assign) {
+                return None;
+            }
             i += 1;
         }
     }
+    let mut interpreter = false;
     if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && matches!(base(w).as_str(), "sh" | "bash" | "dash" | "zsh")) {
+        if !runnable(&words[i]) {
+            return None;
+        }
+        interpreter = true;
         i += 1;
         while let Some(w) = words.get(i).filter(|w| w.bare && w.value.starts_with('-')) {
-            let ok = matches!(w.value.as_str(), "--norc" | "--noprofile" | "--")
+            // ★r3(codex 델타 r2 B1): 긴 깃발은 셸마다·차례마다 갈린다(zsh·dash 는 --norc 를 모름 · bash 는 짧은 깃발 뒤 긴 깃발 거부) =
+            //   `--`(깃발 끝) 만 남기고 전부 미등록 · 짧은 깃발 묶음 e·x·u·v·f 는 sh·bash·zsh·dash 모두 실행(codex 실측).
+            let ok = w.value == "--"
                 || (w.value.len() > 1 && !w.value.starts_with("--") && w.value[1..].chars().all(|c| matches!(c, 'e' | 'x' | 'u' | 'v' | 'f')));
             if !ok {
                 return None;
@@ -26067,10 +26088,27 @@ fn registered_hook_unix_words(command: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let path = std::path::PathBuf::from(&w.value);
+    // ★r3(codex 델타 r2 B2): 인터프리터 없이 경로를 직접 부르는 꼴은 그 파일에 실행 비트가 있어야 돈다(없으면 rc 126).
+    if !interpreter && !hook_path_executable(&path) {
+        return None;
+    }
     if path.is_file() && path.parent()?.join("_lib.sh").is_file() {
         Some(path)
     } else {
         None
+    }
+}
+
+/// 실재하는 보통 파일이고 실행 비트가 하나라도 있는가(unix) — [`registered_hook_unix_words`] 의 실행 주체·직접 호출 판정.
+fn hook_path_executable(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
     }
 }
 
@@ -50550,7 +50588,6 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         for command in [
             format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
-            format!("sh --norc {}", script.display()),
             format!("bash -x \"{}\"", script.display()),
             format!("env CYS_PACK_DIR=/x bash -x {}", script.display()),
             format!("sh {} \"$CLAUDE_PROJECT_DIR\"", script.display()),
@@ -50570,6 +50607,8 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             "sh $HOME/pack/hooks/session-start.sh".to_string(),
             "sh -x".to_string(),
             format!("sh --norc {}", other.display()),
+            // ★N5 r3(TICKET=cysr-1122-v0154-low · codex 델타 r2 B1): 긴 깃발 = 미등록(셸마다 갈림 · zsh·dash 는 --norc 를 모름)
+            format!("sh --norc {}", script.display()),
             format!("sh {}", other.display()),
             format!("sh {}", without_lib.display()),
             String::new(),
@@ -50653,6 +50692,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let ctl = mk("a\nb");
         check(format!("sh {}", ctl.display()), None, "a4 개행 무인용");
         check(format!("sh '{}'", ctl.display()), None, "a4 개행 작은따옴표");
+        // ⑸′ r3(codex 델타 r2 B1·B2 · 「모르면 미등록」): 긴 깃발(인터프리터·차례 무관) · PATH 대입 · 없는 절대 인터프리터 ·
+        //   실행 비트 없는 직접 호출 = 미등록 · 대조 = 실재 절대 인터프리터·실행 비트 있는 직접 호출은 등록
+        for c in [
+            format!("zsh --norc {p}"), format!("dash --norc {p}"), format!("bash -x --norc {p}"), format!("bash --noprofile {p}"),
+            format!("sh --posix {p}"), format!("PATH= sh {p}"), format!("env PATH= sh {p}"), format!("PATH=/x sh {p}"),
+            format!("A=1 PATH=/x sh {p}"), format!("/does/not/exist/sh {p}"), format!("/does/not/exist/env sh {p}"),
+            format!("{base}/plain/hooks/_lib.sh {p}"), p.to_string(), format!("env {p}"),
+        ] {
+            check(c, None, "r3 모르면 미등록");
+        }
+        check(format!("/usr/bin/env sh {p}"), Some(&plain), "r3 대조 = 실재 절대 env");
+        check(format!("/bin/bash {p}"), Some(&plain), "r3 대조 = 실재 절대 인터프리터");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = mk("exe");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check(exe.display().to_string(), Some(&exe), "r3 대조 = 실행 비트 있는 직접 호출");
+            check(format!("CYS_A=1 {}", exe.display()), Some(&exe), "r3 대조 = 대입 + 직접 호출");
+        }
         // ⑹ r1 덧붙임(codex 물음 2 = 그대로 둠): 닫히지 않은 따옴표 · 큰따옴표 안 백틱·역슬래시 = 미등록
         check(format!("sh '{p}"), None, "닫히지 않은 작은따옴표");
         check(format!("bash \"{p}"), None, "닫히지 않은 큰따옴표");
@@ -50667,7 +50725,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             for c in [
                 format!("sh {s}"), format!("/bin/sh {s}"), format!("bash {s}"), format!("/bin/bash \"{s}\" --lane hq"),
                 format!("sh -e {s}"), format!("bash -ex {s}"), format!("sh -x {s}"), format!("zsh -f {s}"), format!("sh -- {s}"),
-                format!("sh --norc --noprofile {s}"), format!("env CYS_PACK_DIR=/x bash -x {s}"), format!("CYS_A=1 sh {s}"),
+                format!("bash -xe -- {s}"), format!("env CYS_PACK_DIR=/x bash -x {s}"), format!("CYS_A=1 sh {s}"),
                 format!("env sh {s}"), format!("sh '{s}'"), format!("sh {s} \"$CLAUDE_PROJECT_DIR\""), format!("  sh {s}  "),
                 format!("sh {s} # 주석"), format!("sh {}", cys::pack::hook_path_word(&script).unwrap()),
             ] {

@@ -683,6 +683,47 @@ class DeptMigrateQuoteN5(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "fixed", r.stdout)
         self.assertEqual(self._cmds(settings), [new])
 
+    def test_r3_foreign_lines_kept(self):
+        """r3(codex 델타 r2 B3): 우리 옛 줄 = 이 부서 팩 경로의 writer 꼴과 정확히 같은 줄뿐 — 다른 팩 줄 · 인자 붙은 줄 · 다른 명령은
+        사용자 것이라 그대로(옛 무인용 우리 줄만 빠지고 새 줄 1개)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        script = os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        old = "sh " + script
+        foreign = ["sh /opt/other-pack/hooks/role-bootstrap.sh", old + " --custom-arg", "echo hooks role-bootstrap.sh",
+                   "sh " + PF.hook_path_word(script) + " --x"]
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"matcher": "m", "hooks": [{"type": "command", "command": c} for c in foreign + [old]]}]}})
+        r = self._run(home, "--fix")
+        new = "sh " + PF.hook_path_word(script)
+        self.assertEqual(self._cmds(settings), foreign + [new], r.stdout + r.stderr)
+
+    def test_r3_desired_duplicates_with_other_matcher_kept(self):
+        """r3(codex 델타 r2 B4): desired 와 같은 줄이 matcher·timeout 이 다른 entry 둘에 있으면 둘 다 그대로 · 파일 무변(「이미 등록됨」)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"matcher": "a", "hooks": [{"type": "command", "command": new, "timeout": 5}]},
+            {"matcher": "b", "hooks": [{"type": "command", "command": new, "timeout": 30}]}]}})
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--fix", "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "ok", r.stdout)
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_r3_dry_run_bytes_unchanged(self):
+        """dry-run(기본)은 옛 줄이 있어도 파일 바이트·백업 무변(「would」 만)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        self._write(settings, {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": old}]}]}})
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "would", r.stdout)
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertFalse(os.path.exists(settings + ".bak-migrate"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

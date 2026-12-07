@@ -114,14 +114,26 @@ def _event_registered(settings_path, cmd):
     return False
 
 
-def _is_ours(command):
-    """우리 role-bootstrap 훅 줄인가(종전 entry 판정과 같은 술어 · hook 객체 단위로 쓴다)."""
-    return SCRIPT_NAME in command and "hooks" in command
+def _our_old_lines(pack, cmd):
+    """「우리 옛 줄」 = 이 부서 팩의 role-bootstrap.sh 를 가리키는 writer 꼴과 **정확히 같은** 줄 가운데 desired(cmd)가 아닌 것.
+    ★N5 r3(TICKET=cysr-1122-v0154-low · codex 델타 r2 B3): 종전 부분 문자열 술어(role-bootstrap.sh ∧ hooks)는 다른 팩 줄·인자 붙은 줄·
+    다른 명령까지 우리 것으로 지웠다. writer 꼴 = 무인용 옛 꼴 `sh <경로>` · 새 꼴 `sh <hook_path_word>` · Windows 꼴 `bash "<정슬래시>"`.
+    다른 경로·덧붙은 인자·다른 명령은 사용자 것 = 손대지 않는다(모르면 건드리지 않음)."""
+    script = os.path.join(pack, "hooks", "role-bootstrap.sh")
+    forms = {"sh " + script, 'bash "%s"' % script.replace("\\", "/")}
+    if os.name != "nt":
+        try:
+            import javis_preflight as _pf
+            forms.add("sh " + _pf.hook_path_word(script))
+        except ValueError:
+            pass
+    forms.discard(cmd)
+    return forms
 
 
-def _stale_ours(settings_path, cmd):
-    """desired 와 다른 우리 줄(옛 무인용 꼴 등) + desired 중복의 개수 — 0 이면 정리할 것 없음(N5 r2 MINOR: desired 가 있어도
-    옛 줄이 함께 남던 조기 반환을 막는다). 읽기·파싱 실패 = 0(쓰기 길이 따로 거부한다)."""
+def _stale_ours(settings_path, old):
+    """settings 의 우리 옛 줄(`_our_old_lines`) 개수 — 0 이면 정리할 것 없음(N5 r2 MINOR: desired 가 있어도 옛 줄이 함께 남던 조기 반환을
+    막는다). desired 중복은 세지 않는다(r3 B4 — 중복은 건드리지 않음). 읽기·파싱 실패 = 0(쓰기 길이 따로 거부한다)."""
     try:
         with open(settings_path, encoding="utf-8") as f:
             data = json.load(f)
@@ -129,16 +141,13 @@ def _stale_ours(settings_path, cmd):
         return 0
     if not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
         return 0
-    n, seen = 0, False
+    n = 0
     for entry in data["hooks"].get(EVENT, []) or []:
         hooks = entry.get("hooks") if isinstance(entry, dict) else None
         for h in hooks if isinstance(hooks, list) else []:
             c = h.get("command", "") if isinstance(h, dict) else ""
-            if isinstance(c, str) and _is_ours(c):
-                if c == cmd and not seen:
-                    seen = True
-                else:
-                    n += 1
+            if isinstance(c, str) and c in old:
+                n += 1
     return n
 
 
@@ -186,14 +195,14 @@ def _file_lock(path, what="settings"):
                 pass
 
 
-def _register_hook(settings_path, cmd, do_fix):
+def _register_hook(settings_path, cmd, do_fix, old=frozenset()):
     """returns (action, detail). action ∈ ok|would|fixed|skip|error."""
     with _file_lock(settings_path):   # ★읽기→쓰기 전 구간 직렬화(lost update 차단)
         if os.path.islink(settings_path):
             return "skip", "symlink 거부: %s" % settings_path
         if not os.path.isfile(settings_path):
             return "skip", "settings.json 부재 — 부트 시 preflight가 생성(백필 대상 아님)"
-        stale = _stale_ours(settings_path, cmd)
+        stale = _stale_ours(settings_path, old)
         if _event_registered(settings_path, cmd) and not stale:
             return "ok", "이미 등록됨(멱등)"
         if not do_fix:
@@ -211,8 +220,9 @@ def _register_hook(settings_path, cmd, do_fix):
             shutil.copy2(settings_path, backup)
         arr = data.setdefault("hooks", {}).setdefault(EVENT, [])
         # 구/파손 우리-훅 prune 후 재등록(preflight _prune_stale_hook_entries 동형).
-        # ★N5 r2(TICKET=cysr-1122-v0154-low · codex 1R BLOCK B): 지우는 단위 = **hook 객체**(우리 옛 줄만) — 종전은 entry 를 통째로 버려
-        #   같은 entry 의 사용자 hook 이 사라졌다. 우리 줄만 있던 entry 는 비면 뺀다 · matcher 등 entry 의 다른 키·형제 hook 은 그대로.
+        # ★N5 r2·r3(TICKET=cysr-1122-v0154-low · codex 1R BLOCK B · 델타 r2 B3·B4): 지우는 것 = **hook 객체** 가운데 우리 옛 줄(`old` = 이
+        #   부서 팩 경로의 writer 꼴과 정확히 같은 줄)뿐 — 같은 entry 의 사용자 hook·matcher·timeout 은 그대로 · 우리 옛 줄만 있던 entry 는
+        #   비면 뺀다 · desired 와 같은 줄은 몇 개든 그대로(중복 제거 안 함 — matcher 가 다른 entry 일 수 있다).
         kept, have = [], False
         for entry in arr:
             hooks = entry.get("hooks") if isinstance(entry, dict) else None
@@ -222,12 +232,10 @@ def _register_hook(settings_path, cmd, do_fix):
             left = []
             for h in hooks:
                 c = h.get("command", "") if isinstance(h, dict) else ""
-                if not isinstance(c, str) or not _is_ours(c):
-                    left.append(h)
-                elif c == cmd and not have:
-                    left.append(h)
-                    have = True
-                # else: 우리 훅이나 desired 불일치(구·파손) 또는 desired 중복 → 그 hook 객체만 제거
+                if isinstance(c, str) and c in old:
+                    continue
+                have = have or c == cmd
+                left.append(h)
             if left or len(left) == len(hooks):
                 entry["hooks"] = left
                 kept.append(entry)
@@ -380,7 +388,7 @@ def main(argv=None):
         except ValueError as e:                         # HookPathRefused(제어 글자·비UTF-8 경로) — 이 부서만 오류
             h_action, h_detail = "error", "훅 경로 거부 — 등록 안 함: %s" % e
         else:
-            h_action, h_detail = _register_hook(settings, cmd, do_fix)
+            h_action, h_detail = _register_hook(settings, cmd, do_fix, _our_old_lines(pack, cmd))
         d_action, d_detail = _migrate_directive(pack, do_fix)
         if (h_action == "error" or d_action == "error"
                 or any(ac == "error" for _, ac, _ in pack_files)):

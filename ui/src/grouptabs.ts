@@ -6,7 +6,7 @@
 // ★묶음 1개 이하 · 노브 꺼짐 = 탭 없음 · 숨김 0 → 지금(1.1.14) 화면 그대로(왕초보 화면 불변 §8).
 // ★탭 열쇠 = 묶음 열쇠(폴더 이름 문자열)라 재부팅으로 좌석 번호가 새로 발급돼도 같은 배치가 돌아온다(wsreconcile.ts 머리 주석).
 // ★숨김 = DOM 에서 떼어 두기(다른 부서 좌석과 같은 길) — PTY 는 마지막 크기 그대로(main.ts fitPane 가드).
-import { arrangeWithoutRoles, autoArrange, DRAG_MAX, type LayoutNode } from "./formation";
+import { arrangeWithoutRoles, autoArrange, DRAG_MAX, isLeftColumnRole, type LayoutNode } from "./formation";
 import type { SeatRow, SeatRowsModel } from "./seatrows";
 
 export const GROUP_TABS_KEY = "cys-group-tabs";
@@ -130,7 +130,13 @@ export function viewTree(
   return roles ? autoArrange(tree, roles, change, "auto", defaultShare) : arrangeWithoutRoles(tree, change);
 }
 
-/** (2b · master#357e735a) 보기 트리의 루트가 「고정 기둥(master·cso) | 오른쪽 영역」 가로 분할인가 — 탭 머리 줄은 오른쪽 영역 위에만 그린다.
+/** (TICKET=cysr-1122-cso-seat · 박사님 결정 12-07) 고정 기둥(왼쪽 열)에 서는 고정 좌석 = 창이 있는 master 계열만.
+ *  cso 는 여전히 고정 좌석이라 숨기지 않지만(reconcileTabs) 기둥이 아니라 오른쪽 영역 맨 끝 칸에 선다(formation.isLeftColumnRole). */
+export function pillarSids(fixed: readonly { sid: number; role: string | null; named: boolean }[]): number[] {
+  return fixed.filter((r) => !r.named && isLeftColumnRole(r.role)).map((r) => r.sid);
+}
+
+/** (2b · master#357e735a) 보기 트리의 루트가 「고정 기둥(master) | 오른쪽 영역」 가로 분할인가 — 탭 머리 줄은 오른쪽 영역 위에만 그린다.
  *  맞으면 true(루트 = row 분할 · 왼쪽 서브트리 좌석 = 고정 좌석 전부 · 오른쪽에 고정 좌석 없음). 고정 좌석이 없으면 false(탭 줄 = 전체 위). */
 export function fixedColumnSplit(tree: LayoutNode | null, fixedSids: readonly number[]): boolean {
   if (!tree || tree.type !== "split" || tree.dir !== "row" || fixedSids.length === 0) return false;
@@ -147,7 +153,7 @@ export function fixedColumnSplit(tree: LayoutNode | null, fixedSids: readonly nu
 export const GRID_MIN_COLS = 40;
 export const GRID_MIN_ROWS = 12;
 /** (2b-3 · 11-11 기둥 폭 규칙 — 최소 폭을 낮추고 싱글/듀얼/노트북 모니터에 맞춘 최적 비율)
- *  탭 화면의 고정 기둥(master·cso) 열 수 = clamp(64, ⌊배치 영역 열 수 × 36%⌋, 96) — 옛 「최소 90열」(묶음 탭 노브 끔 = formation.defaultLeftShare)은 탭 화면에서 쓰지 않는다.
+ *  탭 화면의 고정 기둥(master · 12-07 개정 전에는 + cso) 열 수 = clamp(64, ⌊배치 영역 열 수 × 36%⌋, 96) — 옛 「최소 90열」(묶음 탭 노브 끔 = formation.defaultLeftShare)은 탭 화면에서 쓰지 않는다.
  *  비율은 정수 백분율로 계산한다(0.36 같은 소수 곱은 경계에서 ⌊⌋ 가 한 칸 어긋날 수 있다). */
 export const PILLAR_MIN_COLS = 64;
 export const PILLAR_MAX_COLS = 96;

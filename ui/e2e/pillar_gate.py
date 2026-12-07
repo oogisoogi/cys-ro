@@ -2,6 +2,7 @@
 """고정 기둥 폭 규칙 게이트 — 탭·옆 막대 조각 2b-3(수동 실행 — CI 미배선 · 규칙 = ui/src/grouptabs.ts pillarCols).
 
 실제 번들 + __TAURI__ 대역(statusboard_gate SHIM 재사용 · grid_gate 장면 재사용). 장면 = 고정 master·cso + site 묶음 좌석 3·4·7 + lms 1(탭이 생기게).
+(TICKET=cysr-1122-cso-seat · 박사님 12-07) 기둥 = master 하나 · cso 는 격자 맨 끝 칸 — 격자 칸 수 = site + cso. ⚠이 단언 개정은 미실행(이 맥 pyee 없음) · 다음 판 실기 점검 때 1회.
 폭 = 1371(노트북 창) · 1920(싱글) · 2786(4K 창).
 단언(site 탭):
   ① 기둥 열 수(master 칸이 실제로 보낸 PTY 열) = clamp(64, ⌊배치 영역 열 수 × 36%⌋, 96) ±1(여백 근사) · 글자 칸 = 글자 화면 폭 ÷ PTY 열
@@ -149,13 +150,19 @@ def main() -> int:
                     aw = st["area"]["w"] if st["area"] else st["root"]["w"]
                     ah = st["root"]["h"]
                     mw, mh = 40 * cw + pad_w, (12 * ch + pad_h) if ch else 0
-                    want_per = grid_columns(n, aw, ah, mw, mh)
-                    tops = sorted({x["top"] for x in site})
-                    per = max(sum(1 for x in site if x["top"] == t) for t in tops)
-                    sbg.check(per == want_per and len(tops) == math.ceil(n / per), f"한 줄 {per}칸(기대 {want_per}) · 줄 {len(tops)} = ⌈{n}÷{per}⌉")
+                    # (cysr-1122-cso-seat) 격자 칸 = site + cso(맨 끝 칸)
+                    cso = next((x for x in st["ps"] if x["sid"] == 2), None)
+                    cells = site + ([cso] if cso else [])
+                    k = len(cells)
+                    want_per = grid_columns(k, aw, ah, mw, mh)
+                    tops = sorted({x["top"] for x in cells})
+                    per = max(sum(1 for x in cells if x["top"] == t) for t in tops)
+                    sbg.check(per == want_per and len(tops) == math.ceil(k / per), f"한 줄 {per}칸(기대 {want_per}) · 줄 {len(tops)} = ⌈{k}÷{per}⌉")
+                    sbg.check(cso is not None and cso["top"] == tops[-1] and cso["left"] == max(x["left"] for x in cells if x["top"] == tops[-1]),
+                              "cso = 격자 맨 끝 칸(마지막 줄 맨 오른쪽)")
                     mins = min(x["cols"] for x in site if x["cols"] is not None)
-                    mx = min(n, max(1, math.floor(aw / mw)))
-                    meets = aw / mx / mw >= 1 and mh > 0 and ah / math.ceil(n / mx) / mh >= 1
+                    mx = min(k, max(1, math.floor(aw / mw)))
+                    meets = aw / mx / mw >= 1 and mh > 0 and ah / math.ceil(k / mx) / mh >= 1
                     if meets:
                         sbg.check(mins >= 40, f"가장 좁은 칸 {mins}열 ≥ 40(40열×12줄을 지킬 수 있는 장면)")
                     else:

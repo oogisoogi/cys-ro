@@ -9,7 +9,7 @@ import { RESTORE_UNCONFIRMED_TOAST_ID, followupConfirmedToast, followupEndToast,
 import { imeStep, initialImeState, isHangulText, type ImeEvent } from "./ime";
 import { shellQuote } from "./shellquote";
 import { sanitizePaste } from "./pastesafe";
-import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
+import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateCsoSeat, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
 import { baseName, insertionText, isStreaming, splitPath, classifyPathCheck, pathCheckToast } from "./ftdrop";
 import { dropPointToCss, dropPlatformFromUserAgent, dropDebugDetail, isDropDebugEnabled } from "./droppoint";
 import {
@@ -334,7 +334,7 @@ import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-
 import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
 import { approveBadge } from "./statusboard"; // (1122 E#7) 부서 탭 승인 배지 — 따로 한 줄(③ ui-main 의 peek import 줄과 겹치지 않게)
 import { paintSeatRows, pruneSeatHosts, seatHost, setSeatSelection } from "./seatrowsdom"; // (tabs-sidebar 조각1) 좌석 줄 그리기
-import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
+import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, pillarSids, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
@@ -466,6 +466,10 @@ interface Workspace {
   formationView?: { state: DeptFormationState; key: string; muted?: boolean };
   // (tabs-sidebar 조각2) 묶음 탭 상태(순서·활성·넓게 보기) — 저장된다(cys-layout-v2). 열쇠 = 묶음(폴더) 이름이라 재부팅 뒤에도 같은 배치.
   tabs?: TabState;
+  // ★(TICKET=cysr-1122-cso-seat · 박사님 결정 12-07) 이 탭의 옛 배치(좌열 master 위 : cso 아래)에서 cso 를 워커 줄 맨 오른쪽으로 옮기는
+  //   1회 이관을 끝냈다(옮겼거나 옮길 것이 없다고 판정함) — 저장된다. 세운 뒤에는 사람이 cso 를 다시 어디에 두든 옮기지 않는다.
+  //   실패 방향: 안 선 채 남으면 다음 목록·기동에 같은 판정을 다시 한다(옮길 것 없음 = 무변경) · 잘못 서면 옛 꼴이 무정렬로 남는다(정렬 단추로 복구).
+  csoSeat?: 1;
 }
 
 // 06: 워크스페이스 그룹 메타데이터. 진실원=localStorage(cys-layout-v2). 데몬은 모름(그룹=UI/solution 층).
@@ -1996,12 +2000,24 @@ function rememberRoles(socket: string | undefined, surfaces: { surface_id: numbe
   const key = socket ?? "";
   const next = new Map(surfaces.map((x) => [x.surface_id, x.role] as [number, string | null]));
   // 목록에서 사라졌지만 아직 화면(트리)에 있는 좌석의 역할은 이어서 기억한다 — 유령 수렴으로 떼어질 옛 master 의
-  //   역할을 모르면 좌열을 못 알아봐 사람이 바꾼 위아래 비율이 4:1 로 돌아간다(Opus 2R 잔여). 화면에 없는 좌석은 버린다(누적 0).
+  //   역할을 모르면 좌열을 못 알아봐 사람이 끈 좌열 폭이 기본 폭으로 돌아간다(Opus 2R 잔여 · 12-07 전에는 위아래 4:1). 화면에 없는 좌석은 버린다(누적 0).
   const onScreen = new Set(
     workspaces.filter((w) => (w.socket ?? "") === key).flatMap((w) => collectSids(w.tree)),
   );
   for (const [sid, role] of arrangeRolesBySocket.get(key) ?? []) if (!next.has(sid) && onScreen.has(sid)) next.set(sid, role);
   arrangeRolesBySocket.set(key, next);
+}
+// (TICKET=cysr-1122-cso-seat · 박사님 결정 12-07 「마스터 아래가 아니다. 독립 워커 자리를 부여하자.」) 옛 배치의 cso 한 칸 이관 — 탭마다 한 번.
+//   판정 = formation.migrateCsoSeat(역할 표가 없거나 맨 왼쪽 기둥에 역할 모르는 좌석이 있으면 done=false → 표식 안 세움 · 다음 목록에서 다시).
+//   부르는 곳 = 복원(죽은 좌석 정리 뒤 · 입양 앞) · 3초 틱(그 소켓 역할 표를 받은 직후). 반환 = 트리가 바뀌었다(다시 그려야 한다).
+function migrateCsoSeatWs(ws: Workspace): boolean {
+  if (ws.csoSeat === 1 || ws.pending || ws.deleting) return false;
+  const m = migrateCsoSeat(ws.tree, arrangeRolesBySocket.get(ws.socket ?? ""), currentDefaultLeftShare());
+  if (!m.done) return false;
+  const changed = m.tree !== ws.tree;
+  ws.tree = m.tree as Node | null;
+  ws.csoSeat = 1;
+  return changed;
 }
 function arrangeWs(ws: Workspace, change: ArrangeChange, mode?: LeftShareMode): void {
   // 실제로 열리거나 닫히는 좌석이 없으면(이미 닫힌 창을 또 닫기 · 이미 붙은 창을 또 붙이기) 배치를 건드리지 않는다 —
@@ -2636,6 +2652,8 @@ async function refreshPaneTitles() {
       for (const s of r.surfaces) lastSeatRow.set(paneKey(s.surface_id, sk), s as unknown as Record<string, unknown>); // (ChatGPT 1R #6)
       { const g = syncSeatGroupsFromList(seatGroups, sk, r.surfaces); if (g.changed) saveSeatGroups(g.map); } // (tabs-sidebar 2d) 앱이 꺼져 있던 동안 옮긴 값도 영속
       rememberRoles(sk, r.surfaces); // 자동 정렬 역할 표 — 이 틱의 닫기·입양 배치가 전부 이 값을 쓴다
+      // (cysr-1122-cso-seat) 복원 때 데몬이 무응답이었거나 역할을 몰라 못 옮긴 탭 — 역할 표를 받은 지금 한 번(표식 있으면 무동작).
+      for (const w of workspaces) if ((w.socket ?? undefined) === (sk ?? undefined) && migrateCsoSeatWs(w)) layoutChanged = true;
       seatRolesTick.set(sk ?? "", deptLiveRoles(r.surfaces)); // ★R1F-UB(S4 B1): 목록을 **받은 뒤에만** 적는다 — 받지 못하면(시간 초과·오류) 이 줄에 닿지 않아 그 소켓의 판정을 건너뛴다
       blockedTick.push(...collectCwdBlocked(r.surfaces, sk ?? ""));
       // ★패널 수집은 pane 입양 여부와 무관하게 한다 — 계정 사용량(rate)은 UI에 아직 안 붙은
@@ -2815,7 +2833,7 @@ async function refreshPaneTitles() {
         }
       }
       // ★B16(오너 확정 2026-09-19 16:1x) — 본부 역할이 **cys 좌석으로 있는 기기**에서는 역할 배치를 쓴다:
-      //   좌열 master(위):cso(아래)=4:1 · 우열 worker. 참가자 기기(cysr)가 그 경우다.
+      //   좌열 master · 우열 worker(cso = 우열 맨 오른쪽 · 박사님 결정 12-07 cso-seat · 옛 좌열 master(위):cso(아래)=4:1). 참가자 기기(cysr)가 그 경우다.
       //   전제가 없는 기기(우리 개발 기기 — master·cso 는 cmux 페인)는 전부 한 줄 좌우 균등이다(07-27 오너 확정).
       // ★v116-auto-equalize(오너 지시 2026-09-25): 종전 「순수 row 트리일 때만」 좁힘을 걷었다 — HQ 기기에서는 첫 배치가
       //   좌열을 세로로 나누는 순간부터 입양이 다시 짜이지 않았다(재현 R1: 새 워커 0.50 · master 0.20).
@@ -5263,7 +5281,7 @@ async function actionEqualize() {
   } catch {
     /* 마지막 역할 표 그대로 */
   }
-  // 정렬 단추 = 같은 함수 · "standard" = 좌열까지 표준(4:1 · 기본 폭 defaultLeftShare)으로 새로 — 박사님 결정 09-25 14:5x.
+  // 정렬 단추 = 같은 함수 · "standard" = 좌열까지 표준(master 칸 · 기본 폭 defaultLeftShare · cso 맨 오른쪽)으로 새로 — 박사님 결정 09-25 14:5x · 12-07.
   arrangeWs(ws, { remove: all.filter((sid) => !live.includes(sid)) }, "standard");
   render(); // 새 트리로 DOM 재구성 + fitPane→resize_surface + saveLayout
 }
@@ -5474,13 +5492,13 @@ function tabPick(ws: Workspace): (key: string) => void {
     renderByUser(); // (master#1dc9bd83) 사람 손 = 숨은 포커스는 이 탭의 보이는 좌석으로
   };
 }
-// (tabs-sidebar 2b · master#357e735a) 탭 머리 줄 = 고정 기둥(master·cso) 오른쪽 영역 위에만(고정 기둥 위엔 없다).
+// (tabs-sidebar 2b · master#357e735a) 탭 머리 줄 = 고정 기둥(master · 12-07 cso-seat 전에는 + cso) 오른쪽 영역 위에만(고정 기둥 위엔 없다).
 //   탭을 누르면 그 묶음 나란히(넓게 보기 풀림) · 탭 화면에서 고정 기둥 경계를 끌면 그 폭을 ws.tree 에 되써 탭을 바꿔도 유지한다.
 function mountTabBar(ws: Workspace, tree: Node, top: HTMLElement): void {
   const v = lastTabView.get(ws.id);
   const model = seatModels.get(ws.id);
   if (!v || !model || v.tabs.length === 0) return;
-  const fixed = model.fixed.filter((r) => !r.named).map((r) => r.sid);
+  const fixed = pillarSids(model.fixed); // (cysr-1122-cso-seat) 고정 기둥 = master 계열만 · cso 는 오른쪽 영역 맨 끝 칸
   const split = fixedColumnSplit(tree, fixed);
   const right = split ? (top.lastElementChild as HTMLElement | null) : top;
   if (!right) return;
@@ -5599,7 +5617,7 @@ function wsViewTree(ws: Workspace): Node | null {
   lastTabPillarShare = currentTabPillarShare();
   const vt = viewTree(ws.tree, arrangeRolesBySocket.get(ws.socket ?? ""), r.view.hidden, lastTabPillarShare) as Node | null;
   // (2b-2 · A안) 탭 화면에서 한 묶음 좌석이 많으면 오른쪽 영역을 고른 격자로(칸 최소 40열 · 3·4개 나란히 · 5개부터 두 줄).
-  const fixed = model.fixed.filter((x) => !x.named).map((x) => x.sid);
+  const fixed = pillarSids(model.fixed); // (cysr-1122-cso-seat) 고정 기둥 = master 계열만
   const g = gridArea(vt, fixed);
   return gridView(vt, fixed, (n) => gridColumns(n, g.w, g.h, g.minW, g.minH)) as Node | null;
 }
@@ -11655,6 +11673,8 @@ async function start() {
     // (v116-auto-equalize) 죽은 좌석 정리도 닫기다 — 남은 창을 같은 함수로 다시 짠다(없으면 트리 무접촉 = 저장된 배치 존중).
     const dead = deadLiveSids(collectSids(ws.tree), lb.ids);
     if (dead.length) arrangeWs(ws, { remove: dead });
+    // (cysr-1122-cso-seat) 옛 배치의 cso 한 칸 이관 — 죽은 좌석을 걷은 뒤(역할 모르는 죽은 칸이 판정을 막지 않게) · 입양 앞(옛 꼴에 붙이면 무정렬로 굳는다).
+    migrateCsoSeatWs(ws);
   }
   // 안 A: 부서 ws는 tree:null(빈 셸 미생성)로 저장될 수 있다 — 데몬이 살아있고 입양할 live surface가
   // 있으면(master 등) 드롭하지 말고 보존한다. 아래 입양 루프(병합)가 그 surface로 tree를 채운다.

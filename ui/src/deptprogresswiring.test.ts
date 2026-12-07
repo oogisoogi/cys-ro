@@ -2166,7 +2166,7 @@ describe("★S4 B1 — 실제 3초 틱(refreshPaneTitles 실제 본문)으로: �
       decideSockPre, decidePlaceholders, homeWsOf, workRuntimeWanted: () => true, deferSeatRuntime: nothing, deferredRuntimes: new Map<string, unknown>(), ensureSeatRuntimes: async () => {}, DEFERRED_PER_TICK: 4,
       tickRec: null, // (cysr-ui-slice0) 3초 고리 특성 기록기 = 꺼짐(기본) — 배선은 전부 `tickRec?.` 라 무평가
       exitedSweepArm: null, sweepScopeFor: () => null, exitedSweepTargets: () => [], settleSweep: (a: unknown) => a,
-      openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, arrangeWs: nothing,
+      openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, migrateCsoSeatWs: () => false, arrangeWs: nothing,
       displayNoByKey: new Map<string, unknown>(), exitedPaneKeys: new Set<string>(),
       lastSeatRow: new Map<string, unknown>(), noteSeatSize: () => {}, forgetEndedSeatGroup: () => {}, // (948·1R) 좌석 끝 기록·크기 대조 — 이 검체의 축 밖
       surfaceWorking: () => false, titleColorRole: false, roleDotColor: () => null, paneTitleText: (sid: number) => String(sid), ruleTitleOf: () => null,

@@ -1,6 +1,9 @@
-// formation.ts — 역할 기반 배치(B16 · 오너 확정 2026-09-19 16:1x).
+// formation.ts — 역할 기반 배치(B16 · 오너 확정 2026-09-19 16:1x · ★CSO 자리 개정 2026-12-07).
 //
-// 오너 확정: 「왼쪽 열 master(위) : cso(아래) = 4 : 1 · worker 는 오른쪽 열(늘면 오른쪽으로 분할)」.
+// 오너 확정(09-19): 「왼쪽 열 master(위) : cso(아래) = 4 : 1 · worker 는 오른쪽 열(늘면 오른쪽으로 분할)」.
+// ★박사님 결정(12-07 · TICKET=cysr-1122-cso-seat · DESIGN-cso-seat.md): 「있는 것이 안전하겠다. 단, 마스터 아래가 아니다.
+//   독립 워커 자리를 부여하자.」 ⇒ 왼쪽 열 = master 하나(전체 높이) · cso 계열 = 워커와 같은 급의 기둥(같은 균등 폭) ·
+//   자리 = 워커 영역 맨 오른쪽. 4:1(MASTER_CSO_RATIO)은 폐기. 저장된 옛 배치는 migrateCsoSeat 가 탭마다 한 번 옮긴다.
 //
 // ★2026-07-27 에 역할별 4열 안이 폐기됐다(main.ts §정렬 주석 「되돌리지 마라」). 그 폐기의 근거는
 //   **전제**였다: 「지금 master·CSO 는 cmux 페인이라 cys 에는 역할로 열을 묶을 전제가 없다」.
@@ -13,7 +16,7 @@
 //   ⑴역할 버킷이 비면 열이 사라졌다 → 여기서는 **빈 버킷을 아예 열로 만들지 않는다**.
 //   ⑵evenComb 은 노드가 1개면 래퍼를 돌려주지 않아 요청한 "row" 가 소멸했다 → 여기서는 **열이
 //     하나뿐이면 row 래퍼를 요구하지 않는다**(요구하지 않으므로 삼켜질 래퍼가 없다). 워커만 있는
-//     함대는 종전처럼 가로 균등이 되고, master·cso 만 있는 함대는 의도대로 세로 4:1 이 된다.
+//     함대는 종전처럼 가로 균등이 되고, master 만 있는 함대는 master 칸 하나다(12-07 개정 뒤 세로 분할은 없다).
 
 export type LayoutNode =
   // leftAuto — 루트 가로 분할에만 붙는 표지: 「좌열 폭이 기본값이다(사람이 안 끌었다)」. 창 크기가 바뀌면 기본값을 다시 재고,
@@ -23,15 +26,22 @@ export type LayoutNode =
 
 export type Seat = { sid: number; role?: string | null };
 
-/// 좌열 안에서 master 가 갖는 몫 — 오너 확정 4 : 1.
-export const MASTER_CSO_RATIO = 4 / 5;
-
 // 역할 정규화 — cso-2·worker-3 같은 서수판을 계열로 접는다(javis_formation 의 _canonical_role 과 같은 취지).
 function family(role?: string | null): "master" | "cso" | "other" {
   const r = (role ?? "").trim();
   if (r === "master" || r.startsWith("master-")) return "master";
   if (r === "cso" || r.startsWith("cso-")) return "cso";
   return "other";
+}
+
+/// 왼쪽 열(고정 기둥)에 서는 역할인가 — master 계열만(12-07 개정: cso 는 워커 줄 맨 오른쪽). 묶음 탭 화면의 기둥 판정이 같은 규칙을 쓴다.
+export function isLeftColumnRole(role?: string | null): boolean {
+  return family(role) === "master";
+}
+
+// cso 계열을 워커 줄 맨 오른쪽으로 — 나머지 순서는 그대로(안정 정렬).
+function csoLast<T>(xs: T[], roleOf: (x: T) => string | null | undefined): T[] {
+  return [...xs.filter((x) => family(roleOf(x)) !== "cso"), ...xs.filter((x) => family(roleOf(x)) === "cso")];
 }
 
 // 균등 가로 comb — 기존 evenComb(main.ts)과 같은 식. 노드 1개면 그 노드 자체(래퍼 없음).
@@ -80,37 +90,20 @@ export function migrateOldDefaultShare(tree: LayoutNode): LayoutNode {
 /// 역할 배치. 반환 `null` = 배치할 것이 없다(호출자는 트리를 건드리지 않는다).
 ///
 /// 인자
-///  · `seats` — 화면에 살아 있는 좌석 [{sid, role}]. **좌→우 순서는 입력 순서를 보존**한다.
-///  · `opts.masterCsoRatio` — 좌열 세로 비(기본 4/5 = 오너 확정 4:1).
+///  · `seats` — 화면에 살아 있는 좌석 [{sid, role}]. **좌→우 순서는 입력 순서를 보존**한다(cso 계열만 맨 끝으로).
 ///
-/// 규칙
-///  · 좌열 = master(위) : cso(아래). 둘 중 하나만 있으면 그 하나가 좌열 전체.
-///  · 우열 = 나머지 좌석(worker·reviewer·역할 없는 셸) 가로 균등 — 늘면 오른쪽으로 분할된다.
-///  · master·cso 가 둘 다 없으면 = 역할로 열을 묶을 전제가 없는 기기다 ⇒ 가로 균등(종전 동작).
-export function formationLayout(
-  seats: Seat[],
-  opts?: { masterCsoRatio?: number },
-): LayoutNode | null {
+/// 규칙(12-07 개정)
+///  · 좌열 = 첫 master 하나(전체 높이).
+///  · 우열 = 나머지 좌석(worker·reviewer·역할 없는 셸·cso) 가로 균등 — 늘면 오른쪽으로 분할 · cso 계열은 맨 오른쪽.
+///  · master 가 없으면 좌열이 없다 ⇒ 가로 균등(본부 없는 기기 = 종전 동작).
+export function formationLayout(seats: Seat[]): LayoutNode | null {
   if (seats.length === 0) return null;
   const pane = (s: Seat): LayoutNode => ({ type: "pane", sid: s.sid });
   const master = seats.find((s) => family(s.role) === "master");
-  const cso = seats.find((s) => family(s.role) === "cso");
-  // 좌열에 들어간 좌석을 제외한 나머지 — 입력 순서 보존.
-  const rest = seats.filter((s) => s !== master && s !== cso);
+  // 좌열에 들어간 좌석을 제외한 나머지 — 입력 순서 보존 · cso 계열은 맨 오른쪽.
+  const rest = csoLast(seats.filter((s) => s !== master), (s) => s.role);
 
-  let left: LayoutNode | null = null;
-  if (master && cso) {
-    left = {
-      type: "split",
-      dir: "col",
-      ratio: opts?.masterCsoRatio ?? MASTER_CSO_RATIO,
-      a: pane(master),
-      b: pane(cso),
-    };
-  } else if (master || cso) {
-    left = pane((master ?? cso)!);
-  }
-
+  const left: LayoutNode | null = master ? pane(master) : null;
   const right = rest.length > 0 ? evenRow(rest.map(pane)) : null;
 
   if (left && right) {
@@ -163,18 +156,19 @@ export function formationIfRowOnly(
 //   닫기는 아예 배치를 부르지 않아 형제가 자리를 독차지했다(워커 3 중 가운데 닫기 → 1/3 : 2/3).
 //
 // 규칙
-//  · 좌열(첫 master 계열 + 첫 cso 계열) = 입력 트리의 그 서브트리를 **그대로** 둔다(위아래 비율 포함).
+//  · 좌열(첫 master 계열 · 12-07 개정 전에는 + 첫 cso 계열) = 입력 트리의 그 서브트리를 **그대로** 둔다.
 //    화면 가로 몫은 **다시 재지 않는다**(박사님 결정 14:5x) — 사람이 끈 폭이면 그 폭 · 아니면 기본 폭(defaultLeftShare = 창의 25% ·
 //    노트북이면 글자 90칸 · 상한 50%) + leftAuto 표지.
-//    좌열을 못 찾아도 좌열 좌석이 좌열 좌석만 품은 기둥에 있으면(처음 배치 · row 뿐인 트리 · master·cso 가 좌우로 나란함 ·
-//    위아래 비율 손상) 좌열만 표준(기본 폭 · master:cso = 4:1)으로 새로 짓고 워커 기둥은 그대로 둔다(v2).
+//    좌열을 못 찾아도 좌열 좌석이 좌열 좌석만 품은 기둥에 있으면(처음 배치 · row 뿐인 트리) 좌열만 표준(기본 폭 · master 칸)으로
+//    새로 짓고 워커 기둥은 그대로 둔다(v2).
 //    좌열 좌석이 워커와 한 기둥에 섞였으면 아래 「무정렬」(v1 은 이때 formationLayout 표준으로 전부 다시 짜 사람 나눔을 지웠다).
 //  · ★(v2 · 박사님 결정 09-25 14:1x 「사용자가 임의로 세로로 정렬한 것들도 그대로 유지한다. 오직 워커 페인들의 좌우폭만
 //    균등하게 정렬한다」 · DESIGN-v2) 나머지 좌석은 「기둥」 단위로 본다 — 기둥 = 루트를 가로(row) 분할로 끝까지 펼친 단위
 //    (칸 하나 또는 위아래 묶음). 워커 기둥은 **같은 객체 그대로**(안의 위아래 비율 무접촉) · 기둥끼리만 좌우 균등.
 //    (v1 은 사람이 위아래로 나눈 것도 한 줄로 폈다 — 폐기.)
 //  · 새 칸(add): dir 없음/"row" = after 가 든 기둥 바로 오른쪽 새 기둥 · dir "col"(세로 분할) = after 칸 바로 아래(같은 기둥 ·
-//    기둥 수 불변 = 폭 불변). after 가 좌열이면 좌열 무접촉 → 워커 맨 왼쪽 새 기둥 · after 없음 → 맨 오른쪽.
+//    기둥 수 불변 = 폭 불변). after 가 좌열이면 좌열 무접촉 → 워커 맨 왼쪽 새 기둥 · after 없음 → 맨 오른쪽
+//    (★12-07: 맨 끝이 cso 계열만 든 기둥(들)이면 그 앞 — cso 를 맨 오른쪽에 둔 채 · 새 칸이 cso 계열이면 맨 끝).
 //  · 닫기(remove): 그 자리에서 잘라내고 형제가 자리를 받는다(기둥 폭 불변) · 기둥이 통째로 사라지면 남은 기둥 재균등.
 //  · 좌열 좌석이 워커와 한 기둥에 섞였으면(사람이 워커를 master 아래에 넣음 · 좌열이 위아래 분할 속 · 역할이 바뀜) 맞출 수 없다 —
 //    **무정렬**: 그 자리 접힘·반 나눔·루트 오른쪽 덧붙임만(사람 위아래 나눔을 지우지 않는다 · v1 은 표준으로 다시 짜 지웠다).
@@ -199,8 +193,7 @@ export type ArrangeChange = {
 ///  · "auto"(기본) = 사람이 끈 좌열 폭은 **절대 다시 재지 않는다** — 열기·닫기·세로 분할 어느 때도(루트 왼쪽 직계 · 끌기 범위 안 ·
 ///    leftAuto 표지 없음 · 옛 기본값 아님). 그 밖(처음 배치 · 좌열을 새로 짓는 경우 · 좌열뿐이던 화면 · 깊은 길 · leftAuto 표지 ·
 ///    옛 기본값 1/2·1/3)은 기본 폭 defaultShare(호출자가 창 크기로 잰 defaultLeftShare) + leftAuto 표지.
-///  · "standard" = 정렬 단추 — 좌열 기본 폭 + master:cso 4:1 + 나머지 한 줄 균등(표준으로 새로).
-///  · master:cso 위아래 비율은 auto 에서 **트리 값 그대로**(standard 만 4:1 로 새로).
+///  · "standard" = 정렬 단추 — 좌열(master 칸) 기본 폭 + 나머지 한 줄 균등 · cso 계열 맨 오른쪽(표준으로 새로).
 export type LeftShareMode = "auto" | "standard";
 /// 사람이 칸 경계를 끌 수 있는 범위(main.ts 경계 끌기 = Math.min(0.85, Math.max(0.15, …)) 와 같은 값).
 /// ★「사람이 끈 값」은 좌열이 **루트의 왼쪽 직계 자식**이고 몫이 이 범위 안일 때만이다 — 이 함수와 경계 끌기가 만들 수 있는
@@ -231,12 +224,12 @@ function contains(n: LayoutNode, t: LayoutNode): boolean {
   return n.type === "split" && (contains(n.a, t) || contains(n.b, t));
 }
 
-// 좌열 좌석 = 계열마다 **sid 가 가장 작은** master 계열 + cso 계열. 트리 위치·붙는 순서와 무관한 고르기라 같은 좌석 집합이면
+// 좌열 좌석 = **sid 가 가장 작은** master 계열(12-07 개정 전에는 + cso 계열). 트리 위치·붙는 순서와 무관한 고르기라 같은 좌석 집합이면
 //   언제나 같은 좌열이다(Fable 적대 2R ③ — 「있던 좌석 먼저 · 순서 첫」은 한 번 배치한 뒤 다시 부르면 좌열이 바뀌었다).
 //   sid 는 만든 순서로 늘어나므로 보통은 먼저 선 좌석 = 옛 「순서 첫」과 같다.
 function leftSids(order: number[], roles: RoleMap): number[] {
-  const pick = (f: "master" | "cso") => order.filter((s) => family(roles.get(s)) === f).sort((x, y) => x - y)[0];
-  return [pick("master"), pick("cso")].filter((s): s is number => s !== undefined);
+  const m = order.filter((s) => family(roles.get(s)) === "master").sort((x, y) => x - y)[0];
+  return m === undefined ? [] : [m];
 }
 
 // (v2) 기둥 목록 — 루트를 가로(row) 분할로 끝까지 펼친다. 가로 분할이 아닌 서브트리(칸 · 위아래 묶음)가 기둥 하나.
@@ -329,11 +322,11 @@ export function autoArrange(
   const left = leftSids(order, roles);
   const rest = order.filter((s) => !left.includes(s));
   if (mode === "standard") {
-    // 정렬 단추 = 종전 표준 그대로(좌열 4:1 · 나머지 한 줄 균등 — 사람이 누르는 것이라 위아래 나눔도 편다).
-    if (left.length === 0) return evenRow(rest.map(pane));
-    const std: LayoutNode =
-      left.length === 2 ? { type: "split", dir: "col", ratio: MASTER_CSO_RATIO, a: pane(left[0]), b: pane(left[1]) } : pane(left[0]);
-    return rest.length === 0 ? std : { type: "split", dir: "row", ratio: defaultShare, a: std, b: evenRow(rest.map(pane)), leftAuto: true };
+    // 정렬 단추 = 표준(좌열 master 칸 · 나머지 한 줄 균등 · cso 계열 맨 오른쪽 — 사람이 누르는 것이라 위아래 나눔도 편다).
+    const line = csoLast(rest, (s) => roles.get(s));
+    if (left.length === 0) return evenRow(line.map(pane));
+    const std = pane(left[0]);
+    return line.length === 0 ? std : { type: "split", dir: "row", ratio: defaultShare, a: std, b: evenRow(line.map(pane)), leftAuto: true };
   }
 
   // (v2) 기둥 — 입력 트리의 기둥마다 빠지는 좌석을 그 자리에서 잘라낸다. 잘린 기둥이 가로 조각으로 남으면 조각을 기둥으로 편다.
@@ -355,8 +348,10 @@ export function autoArrange(
   });
   if (!fits) return minimalChange(tree, change, drop);
 
-  // 워커 기둥 + 새 칸 — after 가 든 기둥 바로 오른쪽(세로 분할 = 그 칸 아래) · after 가 좌열이면 맨 왼쪽 · 없으면 맨 오른쪽.
+  // 워커 기둥 + 새 칸 — after 가 든 기둥 바로 오른쪽(세로 분할 = 그 칸 아래) · after 가 좌열이면 맨 왼쪽 · 없으면 맨 오른쪽
+  //   (★12-07: 맨 끝에 cso 계열만 든 기둥이 모여 있으면 그 앞 · 새 칸이 cso 계열이면 맨 끝).
   const workers = units.filter((u) => !sidsInOrder(u).some(isLeft)).map(heal);
+  const csoOnly = (u: LayoutNode) => sidsInOrder(u).every((s) => family(roles.get(s)) === "cso");
   for (const { sid, after, dir } of change.add ?? []) {
     if (seen.has(sid)) continue;
     seen.add(sid);
@@ -366,7 +361,11 @@ export function autoArrange(
       workers[i] = replacePane(workers[i], after!, (old) => ({ type: "split", dir: "col", ratio: 0.5, a: old, b: pane(sid) }));
     } else if (i >= 0) workers.splice(i + 1, 0, pane(sid));
     else if (after !== undefined && isLeft(after) && seen.has(after)) workers.unshift(pane(sid));
-    else workers.push(pane(sid));
+    else {
+      let at = workers.length;
+      if (family(roles.get(sid)) !== "cso") while (at > 0 && csoOnly(workers[at - 1])) at--;
+      workers.splice(at, 0, pane(sid));
+    }
   }
   if (left.length === 0) return evenRow(workers);
 
@@ -382,22 +381,11 @@ export function autoArrange(
     if (pil && sub) {
       const subSids = sidsInOrder(sub);
       const exact = subSids.length === inLeft.length && inLeft.every((s) => subSids.includes(s));
-      // 좌열 모양 = 칸 하나이거나 위아래(col) 둘. master·cso 가 좌우(row)로 나란한 것은 좌열이 아니다 —
-      //   옛 판 배치(1.0.x adoptLayout = 가로 comb)나 창 옮기기가 남긴 모양이다 → 표준으로(헤드리스 c18 전체 실행이 적발).
-      // 위아래 비율이 손상된 저장 배치(NaN·0·1)는 좌열로 보지 않는다(Opus 적대 1R F4) — 끌기로는 못 만드는 값이다.
-      const okRatio = (r?: number) => r === undefined || (Number.isFinite(r) && r > 0 && r < 1);
-      const colShaped = sub.type === "pane" || (sub.dir === "col" && okRatio(sub.ratio));
-      const cs = exact && colShaped ? columnShare(tree, pil) : null;
+      // 좌열 모양 = 칸 하나(12-07 개정: 좌열 = master 하나 · exact 가 좌석 하나를 요구하므로 sub 는 언제나 칸이다).
+      const cs = exact && sub.type === "pane" ? columnShare(tree, pil) : null;
       if (cs !== null) {
-        // 좌열 구성이 그대로면 그 서브트리를 보존한다(위아래 비율 포함). 좌열 좌석이 빠지거나 새로 들어오면
-        //   좌열만 표준으로 다시 짓되 몫은 이어받는다 — 좌석 하나 남은 좌열은 칸 하나라 비율이 없다.
+        // 좌열 구성이 그대로면 그 칸을 보존한다. 좌열 좌석이 바뀌면(첫 master 가 닫히고 master-2 가 올라옴) 새 칸 · 몫은 이어받는다.
         if (subSids.length === left.length && left.every((s) => subSids.includes(s))) keptLeft = sub;
-        // (알아본 좌열의 윗칸은 언제나 master 또는 cso 다 — 「cso 가 아님」과 「master」는 같은 조건이라 뮤턴트 M31 이 등가로 드러났다.
-        //  유령 수렴 뒤 옛 master 역할을 잃는 문제의 실제 봉합은 main.ts rememberRoles 의 이어 기억이다.)
-        else if (sub.type === "split" && left.length === 2 && family(roles.get(sidsInOrder(sub.a)[0])) === "master") {
-          // 첫 master 가 닫히고 master-2 가 올라온 경우 등 — 좌열 사람이 바꾼 위아래 비율은 이어받는다(Opus 적대 1R F4).
-          keptLeft = { type: "split", dir: "col", ratio: sub.ratio ?? 0.5, a: pane(left[0]), b: pane(left[1]) };
-        }
         const direct = tree.type === "split" && tree.dir === "row" && tree.a === pil;
         // 사람이 끈 폭이면 언제나 그대로(박사님 결정 14:5x · 옛 D1 = C 의 「규칙값이면 다시 잰다」와 v2 규칙 5 는 폐기).
         // leftAuto 표지(기본 폭) = 새 기본 폭으로(옛 1/2·1/3 은 복원 때 한 번 migrateOldDefaultShare 가 표지로 바꾼다).
@@ -406,14 +394,41 @@ export function autoArrange(
       }
     }
   }
-  const leftNode =
-    keptLeft ??
-    (left.length === 2
-      ? { type: "split" as const, dir: "col" as const, ratio: MASTER_CSO_RATIO, a: pane(left[0]), b: pane(left[1]) }
-      : pane(left[0]));
+  const leftNode = keptLeft ?? pane(left[0]);
   if (workers.length === 0) return leftNode;
   // 몫이 없으면(좌열 미발견·좌열이 화면 전체였다·사람 값이 아닌 깊은 길·기본 폭 표지·옛 기본값) 기본 폭 + 표지.
   return share === null
     ? { type: "split", dir: "row", ratio: defaultShare, a: leftNode, b: evenRow(workers), leftAuto: true }
     : { type: "split", dir: "row", ratio: share, a: leftNode, b: evenRow(workers) };
+}
+
+// ───────────────────────────────────────────────────────────────────────────────────────────
+// migrateCsoSeat — 저장된 옛 배치의 CSO 한 칸 옮기기(TICKET=cysr-1122-cso-seat · 박사님 결정 12-07 · DESIGN-cso-seat.md).
+//
+// 왜: 옛 판의 좌열 = master(위) : cso(아래). 새 autoArrange 는 cso 를 워커급으로 보므로 그 기둥을 「좌열 좌석이 워커와 섞인
+//   기둥」으로 읽어 무정렬(minimalChange)로 굳는다 — 탭마다 **한 번** cso 만 잘라 워커 줄 맨 오른쪽으로 옮긴다.
+// 규칙
+//  · 맨 왼쪽 기둥(루트를 가로 분할로 펼친 첫 단위)에 cso 계열이 있고 그 기둥이 master·cso 계열만 품을 때만 옮긴다 —
+//    cso 를 그 자리에서 잘라(형제 master 가 기둥 전체를 받는다) autoArrange(auto) 로 맨 오른쪽에 붙인다. 루트 가로 몫
+//    (사람이 끈 좌열 폭 · leftAuto 표지)과 워커 기둥 안 위아래 나눔은 autoArrange 규칙대로 그대로다.
+//  · 워커·역할 없는 셸이 섞인 기둥 = 사람이 만든 배치 → 옮기지 않는다. cso 하나가 화면 전체 = 옮길 곳이 없다.
+//  · done = 「이 탭에 표식(csoSeat)을 세워도 된다」 = 옮겼거나 옮길 것이 없다고 **판정했다**. 역할 표가 없거나(데몬 목록을
+//    아직 못 받음) 맨 왼쪽 기둥에 역할 모르는 좌석이 있으면 판정하지 않는다(done=false · 트리 같은 객체 · 다음 목록에서 다시) —
+//    표식만 세우고 옮기지 못한 탭이 생기지 않게(원작자 72f0198b8 의 요지).
+export function migrateCsoSeat(
+  tree: LayoutNode | null,
+  roles: RoleMap | undefined,
+  defaultShare: number = LEFT_SHARE_DEFAULT,
+): { tree: LayoutNode | null; done: boolean } {
+  if (!roles) return { tree, done: false };
+  if (!tree) return { tree, done: true };
+  const us = rowUnits(tree);
+  const first = sidsInOrder(us[0]);
+  if (first.some((s) => !roles.has(s))) return { tree, done: false };
+  const csos = first.filter((s) => family(roles.get(s)) === "cso");
+  if (csos.length === 0) return { tree, done: true };
+  if (first.some((s) => family(roles.get(s)) === "other")) return { tree, done: true };
+  if (csos.length === first.length && us.length === 1) return { tree, done: true };
+  const pruned = prune(tree, new Set(csos), new Set());
+  return { tree: autoArrange(pruned, roles, { add: csos.map((sid) => ({ sid })) }, "auto", defaultShare), done: true };
 }

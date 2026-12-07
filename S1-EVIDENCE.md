@@ -1,6 +1,7 @@
 # S1-EVIDENCE — codex 좌석 세션 id 없을 때 `resume --last` 를 fresh 로? (판정 재료 · 코드 무변경)
 
 - TICKET=cysr-1122-v0154-restore · worker-6 · 기준 `de50011f7` · 작성 2026-12-07 · 넣을지는 master + codex 1R 이 정한다.
+- ★결정(2026-12-07 master#a3e14bb4 · codex 1R 「새 대화가 낫다」) = 넣음 · 꼴 = (가) 언제나 새 대화(`fd8b337a9` · 근거 DESIGN-S1.md).
 - 원자료: 우리 `src/bin/cys.rs:17283`(주석) · `:17298-17307`(부재 접기·부재 분기 = claude 한정) · `:17349-17351`(타 agent 부재 → fallback) ·
   팩 `cysjavis-pack/agents.json:77-78`(codex `resume {session_id}` / 폴백 `resume --last`) · 원작자 `22222b2fd`(0.15.3 · cys.rs 부분) ·
   원작자 `5d6efa460`(2026-09-06 · v0.14.31 · 「종전대로 둔다(codex 검토 지적)」 주석을 처음 쓴 커밋) · `codex resume --help`(codex-cli 0.167.0 · 빈 CODEX_HOME 에서 도움말만).

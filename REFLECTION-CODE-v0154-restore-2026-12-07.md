@@ -66,3 +66,11 @@
 - `approval_audit.jsonl`(`state.rs` `append_approval_audit`)도 같은 append 꼴(끝 줄바꿈 미보장 · 실패 버림) — 같은 고침 후보.
 - `javis_teamtoken.read_team_proposals`(`:749`) 는 해석 불가 줄 하나로 전체 None — U10 이 보존한 조각이 남아 있는 동안 계속 None(기준 커밋도 같음 · 이번 고침으로 나빠지지 않음).
 - S9(②③ 프로필 좁히기·숫자 지우기).
+
+## r2(codex 1R BLOCK 2 · MINOR 1 반영 · master#a3e14bb4)
+- A(N3 ④) → S1 (가) 넣음 `fd8b337a9`(cys.rs 제품 3줄 · DESIGN-S1.md) · 음성 대조 = codex 를 깃발에서 빼면 `w1_resume_gate_boundaries`·`directive_choice_follows_effective_resume_source_pin` 붉음.
+  phoenix 예측기(`javis_phoenix.fresh_expected` = claude 만)는 손대지 않음 — 종전 codex 폴백도 정확 재개가 아니라 CLI 가 「fresh 각성」 줄을 내고 관측 채널(`cli_fresh_roles`)이 승격했으므로 S1 뒤 관측이 같다(원작자 v0.15.4 도 무변).
+- B(N7 ④) → `a1e8d28de`: 끝 판독 실패 = 줄바꿈 앞붙임 + 로그 · 압축 실패 로그 3 · 읽기 권한 없는 append 핸들로 실패 주입(함수 인자) · 음성 대조(false 로 접기) 붉음.
+  ㉯1 다시 보다 찾은 것 1(고침): 첫 구현의 새 함수가 `state_dir` 문서 주석 아래에 끼어 그 주석을 가로챘음 → 주석을 state_dir 로 되돌림.
+- C(N7 ②) → 주장 좁힘 + `n7_noncanonical_clean_feed_normalizes_like_lines`(CRLF·빈 줄·BOM·1MiB) · 줄 쪼개기를 `str::lines()` 로 바꾼 변이에서도 초록 = 종전과 같은 뜻 실측.
+- K18 근거 9 `12c38d8d5`.

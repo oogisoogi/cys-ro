@@ -17279,8 +17279,11 @@ fn with_codex_seat_tool_vars_from(
 /// 세션이 없으면 fresh 로 정직하게 기동하고, 호출부는 `effective_resume=false` 로 **전문 디렉티브 +
 /// [RESTORE]** 를 주입한다(`boot_agent_on_surface`). `resume_arg_fallback` 키는 **읽되 claude 에는
 /// 적용하지 않는다**(사용자 agents.json 동결본 호환 — 키를 지우라고 요구하지 않는다).
-/// 범위는 claude 어댑터만이다: gemini 의 `--continue` 는 placeholder 가 없어 이 분기에 오지 않고,
-/// codex 의 `resume --last` 폴백은 세션 개념이 달라 종전대로 둔다(codex 검토 지적).
+/// 범위는 claude·codex 어댑터다: gemini 의 `--continue` 는 placeholder 가 없어 이 분기에 오지 않는다.
+/// ★S1(1.1.22 · 원작자 0.15.3 22222b2fd U1 row 9) codex 도 id 가 없으면 새 대화(`None`)다 — 종전 `resume --last` 폴백
+/// (원작자 0.14.31 「세션 개념이 달라 종전대로」)은 cwd 의 **마지막** interactive codex 대화를 좌석 무관하게 이어받았다
+/// (원작자 dept-1 2026-11-26 실측). N3 뒤 윈도우 codex 좌석은 핀이 늘 비어 그 폴백이 상시 길이 된다. id 가 **있는** codex
+/// 좌석은 종전 그대로 핀을 붙인다. 「단독 좌석이면 `--last` 유지」 안을 고르지 않은 근거 = DESIGN-S1.md.
 ///
 /// ★(리뷰 R1b) claude 의 세션 **파일** 검사는 placeholder 조기 반환보다 **앞**이다 — placeholder 없는
 /// 사용자 어댑터도 파일이 없으면 None(fresh). 파일이 있으면 그 인자를 그대로 붙인다(종전 호환).
@@ -17292,10 +17295,11 @@ fn resolve_resume_suffix(
     cwd: Option<&str>,
     fallback: &str,
 ) -> Option<String> {
-    // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — **claude 한정**이다(리뷰 R1 · codex
-    //   major): 타 어댑터의 빈 id 는 종전 그대로 치환된다(codex `resume {session_id}` + `""` → `resume ` —
-    //   F-1 의 범위는 claude 어댑터만이고, 그 밖의 동작 변경은 이 WP 의 계약 밖이다).
-    let session_id = if agent == "claude" {
+    // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — claude·codex 한정이다(리뷰 R1 · codex
+    //   major · ★S1 1.1.22 에 codex 합류 — 종전 codex `resume {session_id}` + `""` → `resume ` 깨진 줄): 그 밖 어댑터의
+    //   빈 id 는 종전 그대로 치환된다.
+    let no_session_is_fresh = agent == "claude" || agent == "codex"; // ★S1(1.1.22 · 원작자 0.15.3 U1 row 9)
+    let session_id = if no_session_is_fresh {
         session_id.filter(|s| !s.trim().is_empty())
     } else {
         session_id
@@ -17303,7 +17307,7 @@ fn resolve_resume_suffix(
     // ★(F-1) claude 는 세션이 없으면 **어떤 resume 인자도** 붙이지 않는다 — placeholder 없는 사용자
     //   어댑터(`resume_arg: "--continue"`)도 같은 규칙이다(그 인자가 정확히 오염 경로다). 이 검사가
     //   placeholder 조기 반환보다 **앞**에 있어야 우회가 없다(codex 설계 검토 Q4).
-    if agent == "claude" && session_id.is_none() {
+    if no_session_is_fresh && session_id.is_none() {
         eprintln!(
             "[launch-agent] resume 생략: session_id 없음 — `{arg}`/`{fallback}` 어느 것도 붙이지 않고 \
              fresh 로 기동한다(F-1 · `--continue` 는 역할 무관 최근 대화를 이어받아 자가치유를 오염시킨다)"
@@ -44748,21 +44752,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             resolve_resume_suffix("claude", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
             None
         );
-        // 범위는 claude 만이다 — codex 의 `resume --last` 폴백(세션 개념이 다름)은 종전 그대로.
-        assert_eq!(
-            resolve_resume_suffix("codex", arg, None, Some("/nonexistent"), Some("/x"), "resume --last"),
-            Some("resume --last".to_string())
-        );
-        // ★(리뷰 R1 · codex major) 빈/공백 id 의 '부재 접기' 도 claude 한정이다 — codex 의 빈 id 는 종전
-        //   (bc01f43)과 **byte-identical** 하게 치환된다(`resume ` · 폴백 `resume --last` 로 승격되지 않는다).
-        //   그 동작이 좋은지는 F-1 의 질문이 아니다 — 범위 밖 동작 변경 0 이 계약이다.
-        for (empty_like, expect) in [(Some(""), "resume "), (Some("  "), "resume   ")] {
-            assert_eq!(
-                resolve_resume_suffix("codex", "resume {session_id}", empty_like, Some("/nonexistent"), Some("/x"), "resume --last"),
-                Some(expect.to_string()),
-                "codex 빈 id({empty_like:?})가 종전과 다르게 해소됐다 — F-1 범위 이탈"
-            );
+        // ★S1(1.1.22 · TICKET=cysr-1122-v0154-restore · master#a3e14bb4 A · 원작자 0.15.3 22222b2fd U1 row 9 · **재핀** — 의도적 기본값 변경)
+        //   codex 도 세션 id 가 없으면 새 대화(None)다. 종전 핀 `Some("resume --last")` 는 cwd 의 **마지막** interactive codex 대화를
+        //   좌석 무관하게 이어받았다(원작자 dept-1 2026-11-26 reviewer-codex node-recover 실측). N3(1.1.22) 뒤 윈도우 codex 좌석은
+        //   lsof 가 없어 핀이 늘 비므로 그 폴백이 상시 길이 된다(codex 1R ④ BLOCK). 빈·공백 id 도 부재다(종전 = `resume `·`resume   ` 깨진 줄).
+        //   placeholder 없는 사용자 인자(`resume --last`)도 우회가 아니다. 판단 근거 = DESIGN-S1.md((가) · (나) sole-seat 는 📌).
+        for none_like in [None, Some(""), Some("  ")] {
+            for codex_arg in ["resume {session_id}", arg, "resume --last"] {
+                assert_eq!(
+                    resolve_resume_suffix("codex", codex_arg, none_like, Some("/nonexistent"), Some("/x"), "resume --last"),
+                    None,
+                    "codex 세션 id 없음({none_like:?} · 인자 {codex_arg:?})에 resume 접미 — cwd 의 남의 대화를 이어받는다(S1)"
+                );
+            }
         }
+        // 대조군: id 가 **있는** codex 좌석은 종전 그대로 그 id 로 재개.
+        assert_eq!(
+            resolve_resume_suffix("codex", "resume {session_id}", Some("019a-s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
+            Some("resume 019a-s1".to_string())
+        );
         // gemini 는 placeholder 없는 `--continue` 를 선언한다(agents.json) — 종전 그대로 부착.
         assert_eq!(
             resolve_resume_suffix("gemini", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
@@ -44864,7 +44872,12 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             .map(|e| ri + e)
             .unwrap_or(src.len());
         let rbody = &src[ri..rend];
-        let claude_none = rbody.find("if agent == \"claude\" && session_id.is_none() {").expect("F-1 claude 부재 분기");
+        // ★S1(1.1.22 · 원작자 0.15.3 U1 row 9): 부재 분기는 claude **와 codex** 를 한 이름의 깃발로 덮는다.
+        assert!(
+            rbody.contains("let no_session_is_fresh = agent == \"claude\" || agent == \"codex\";"),
+            "S1: codex 가 「세션 없으면 새 대화」 규칙에서 빠졌다 — `resume --last` 가 남의 대화를 고른다"
+        );
+        let claude_none = rbody.find("if no_session_is_fresh && session_id.is_none() {").expect("F-1 claude·codex 부재 분기");
         let placeholder = rbody.find("if !arg.contains(\"{session_id}\") {").expect("placeholder 조기 반환");
         assert!(claude_none < placeholder, "F-1 검사가 placeholder 조기 반환 뒤에 있다 — `resume_arg: \"--continue\"` 어댑터가 우회한다");
         // ★(리뷰 R1b) claude 의 세션 **파일** 검사 블록도 placeholder 조기 반환보다 앞이다 — 뒤에 있으면

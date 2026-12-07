@@ -1532,6 +1532,7 @@ cysr skill list / show <name> / run <name> / new   # 경험을 스킬로 영속�
 - 재설치(rename-swap) 후 "디스크는 새 버전·프로세스는 구 데몬" 스큐가 남으면 상단바에
   **"데몬 vX · 앱 vY — 세션 보존 중"** 배지가 뜹니다. 클릭해 교대하거나, 라이브 세션이
   0이 되면 자동 교대됩니다(무손실).
+- 데몬을 새로 켜는 길은 앱 하나입니다: 상단바 **[↻ 재시작]** 단추(또는 위 배지 클릭)가 본부 데몬과 부서 데몬들을 함께 저장한 뒤 다시 켜고 좌석을 복원합니다. 부서 하나만 고르는 길은 없고, 좌석(master·CSO·워커)이 `cys-dept rotate` 로 대신할 수는 없습니다(master·워커는 exit 7 로 거절되고, CSO 는 능력 관문이 `cys-dept` 를 막습니다).
 - 수동 팩 갱신: `cysr pack-update --from <디렉터리>` (pack.tar.gz + pack-manifest.json +
   .minisig). 서명·신선도·replay 검증은 전건 fail-closed입니다.
 - **갱신 전 미리보기**: `cysr pack-plan` — 무엇이 갱신/보존/치유/병합대기/정리되는지

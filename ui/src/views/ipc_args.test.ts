@@ -256,8 +256,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · de50011f7..(이 가지) handlers.rs diff = 추가 6줄 · 지운 줄 0 · 새 함수 1(dispose_held_on_seat_close = 닫히는 좌석의 보류 본문을 기존
   //     dispose_held_bodies(증거 줄·버스 이벤트 · 해시·길이만)로 넘김 · 쓰기 부름 0) · 본문이 바뀐 기존 함수 0 · 사라진 함수 0.
   //   · `"surface.send_text" => {` 갈래 = 55,500자 sha256 d8eb4147223e62ce… = 기준 de50011f7 바이트 동일(같은 대조) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 9(TICKET=cysr-1122-v0154-deliver N1 ③a·③b·③c · codex r1 · handlers 6d166555… → e05adce3… · state.rs 그대로):
+  //   · 본문이 바뀐 기존 함수 = hold_direct_body(보류 삽입 뒤 좌석 생존 재확인 1블록 · pub(crate)) · dispose_held_on_seat_close(비운 본문 있으면 sync_held_bodies)
+  //     · append_held_undelivered(오류를 돌려줌) · dispose_held_bodies·sync_held_bodies(증거 기록을 record_held_undelivered 로) · DirectFence pub(crate)
+  //     · 새 함수 = record_held_undelivered · seat_closed_after_hold · 사라진 함수 0.
+  //   · 사람 말은 보류 갈래에 닿지 않는다: direct_agent_intent 첫 줄 `if !agent_seat || (human && !machine_origin)` → None(보류 Held 아님) ·
+  //     그 함수 본문 sha256 4665b62a… = 838f24421 바이트 동일 · `"surface.send_text" => {` 갈래 55,500자 sha256 d8eb4147… = 838f24421·de50011f7 바이트 동일.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "6d16655537a5ecfdbf346ba936cfceec99faa497190a080394879fed6c56c941",
+    "src/bin/cysd/handlers.rs": "e05adce3011cb6406fcbd338c3aab4b3c13f3760f13673dcc61388532eb24e85",
     "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

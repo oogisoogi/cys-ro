@@ -166,6 +166,10 @@ judge_logic() {
 r3=0; r4=0
 if [ "$WIN" = 1 ]; then
   # ③′ Survivor 음성 대조 = powershell 가지치기 줄을 taskkill //T(가지치기 없음)로 바꾼 A 꼴 사본 → 대역 cysd 가 죽어 붉어야 한다
+  #   (실행기 k = timeout(1) 길은 셸 감시를 지나지 않아 이 변형이 닿지 않는다 = 해당 없음 · 러너 47779822565)
+  if [ "${W1H_KIND:-sh}" = k ]; then
+    echo "W1H[treekill] 해당 없음(실행기 k = timeout(1) 길 · 셸 감시 가지치기 줄을 지나지 않음)"
+  else
   MUTA="$T/_lib.treekill.sh"
   awk 'index($0,"powershell.exe -NoProfile -NonInteractive -Command") { print "      taskkill //T //F //PID \"$_cys_tw_wp\" >/dev/null 2>&1 &"; next } { print }' \
     "$ROOT/cysjavis-pack/hooks/_lib.sh" > "$MUTA"
@@ -174,6 +178,7 @@ if [ "$WIN" = 1 ]; then
   [ "$ra" = 2 ] && exit 2
   [ "$ra" = 0 ] && { echo "W1H 판정 불가: taskkill //T 꼴도 Survivor 합격 — Survivor 판정기가 대상을 때리지 못한다"; exit 2; }
   echo "W1H Survivor 음성 대조 = 붉음(기대대로)"
+  fi
   judge_logic "$LIB"; r4=$?
   [ "$r4" = 2 ] && exit 2
   [ "$r4" = 9 ] && r4=0

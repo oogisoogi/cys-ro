@@ -26577,6 +26577,13 @@ mod tests {
         //   (실물 codex-cli 0.167.0: 안내 문구 = ESC[2m · 사람 글 = ESC[22m)
         let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, 0, "[n2] 사람이 친 같은 글");
         assert!(!d && why.starts_with("alt_screen"), "흐림이 아닌 같은 글자(사람 초안)를 안내 문구로 읽었다: delivered={d} why={why}");
+        // K1b(988 MINOR 1 · master#4d09835b): 좁은 창에서 줄바꿈된 사람 초안의 첫 줄이 문구 앞머리로 창 끝까지 차고(흐림 아님) 커서가 줄 머리(2열) · 사람 몫 0
+        //   — 흐림 조건(E)이 막는다(988 후보 「바로 아래 빈 줄」 은 미실측이라 넣지 않음)
+        let mut k1b = frame("› Ask Codex to do anyt", &[]);
+        let at = k1b.iter().position(|l| l.starts_with('›')).expect("composer row");
+        k1b[at + 1] = "  hing about the bug";
+        let (d, why) = run(23, &k1b, 5, 0, "[n2] K1b 줄바꿈 초안 · 커서 줄 머리");
+        assert!(!d, "줄바꿈된 사람 초안(첫 줄 = 문구 앞머리) 위에 배달했다: why={why}");
         // D(codex r1 ②): 작업 중 낱말 없이 출력만 흐르는 프레임(정적 0초) — 정적 AND 만으로 막혀야
         let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 0, 0, "[n2] 출력 중 · 낱말 없음");
         assert!(!d && why.starts_with("alt_screen"), "Working 낱말 없는 출력 중 프레임: delivered={d} why={why}");

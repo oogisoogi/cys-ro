@@ -4608,6 +4608,15 @@ pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, 
 /// durable evidence line (`submit-held-undelivered.jsonl`). Called after every send_text/send_key RPC and by the tick's
 /// held-body sweep.
 pub(crate) fn sync_held_bodies(daemon: &Daemon) {
+    sync_held_bodies_inner(daemon, None)
+}
+
+/// [`sync_held_bodies`] 본체 — `after_snapshot` = 스냅샷을 뜬 직후·쓰기 전에 부르는 시험 이음매(운영 = `None`).
+/// ★1.1.22 N1 ③b r2(codex r2 B · master#5654f1ef): 스냅샷 수집(좌석 목록·각 좌석 보류 표)과 쓰기를 **`held_bodies_written` 한 잠금 안**에서 한다 —
+/// 닫히기 전에 뜬 스냅샷이 닫힘 뒤의 빈 기록을 나중에 덮어쓰지 못하게. 잠금 순서 = held_bodies_written → surfaces(잠깐) → 좌석 submit_assoc(잠깐) ·
+/// held_bodies_written 을 잡는 곳은 이 함수 하나이고 호출자 셋(dispatch_received · sweep_held_submits · dispose_held_on_seat_close)은 surfaces·submit_assoc 를
+/// 쥐지 않은 채 부른다 → 역순 경로 없음.
+pub(crate) fn sync_held_bodies_inner(daemon: &Daemon, after_snapshot: Option<&dyn Fn()>) {
     let dir = crate::state::state_dir(&daemon.socket_path);
     let restart = std::mem::take(&mut *daemon.held_bodies_restart.lock().unwrap_or_else(|e| e.into_inner()));
     let wall = crate::state::now_epoch();
@@ -4630,6 +4639,7 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
         record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", None, payload);
     }
+    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     let surfaces: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
     let now = std::time::Instant::now();
     let mut held: Vec<crate::state::PersistedHeldBody> = Vec::new();
@@ -4648,8 +4658,10 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
         }
     }
     held.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+    if let Some(hook) = after_snapshot {
+        hook();
+    }
     let ids: Vec<String> = held.iter().map(|b| b.request_id.clone()).collect();
-    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     if written.as_ref() == Some(&ids) && restart.is_empty() {
         return;
     }

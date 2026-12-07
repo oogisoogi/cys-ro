@@ -395,6 +395,45 @@ fn n1_b_a_close_syncs_the_held_file_so_a_restart_does_not_record_it_twice() {
     assert_eq!(lines, 1, "one evidence line per body across a close and a restart: {evidence}");
 }
 
+/// ★1.1.22 N1 ③b r2(codex r2 B · master#5654f1ef): 닫히기 **전**에 뜬 동기화 스냅샷이 닫힘 **뒤**의 빈 기록을 나중에 덮어쓰지 못한다.
+/// 순서를 잠 없이 세운다: 동기화 T1 을 스냅샷 직후 이음매에서 멈춰 두고, 그때 쓰기 잠금(`held_bodies_written`)이 비어 있으면(= 고치기 전)
+/// 그 틈에 닫기를 끝낸 뒤 T1 을 놓는다 — 낡은 스냅샷이 쓰인다(붉음). 잠금이 쥐어져 있으면(= 고친 뒤) 틈이 없으므로 T1 을 놓고 닫는다.
+/// 어느 쪽이든 마지막 파일에 그 request_id 가 없고 재시작 뒤 증거는 1줄이어야 한다.
+#[test]
+fn n1_b_r2_a_snapshot_taken_before_a_close_never_overwrites_the_closed_record() {
+    let fx = fx("held-snapshot-race");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held while a sync snapshots"));
+    let (tx_snap, rx_snap) = std::sync::mpsc::channel::<()>();
+    let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+    let d = fx.daemon.clone();
+    let t1 = std::thread::spawn(move || {
+        let hook = || {
+            tx_snap.send(()).unwrap();
+            rx_go.recv().unwrap();
+        };
+        crate::handlers::sync_held_bodies_inner(&d, Some(&hook));
+    });
+    rx_snap.recv().unwrap(); // T1 은 `a` 가 든 스냅샷을 쥐고 멈춰 있다
+    let gap = fx.daemon.held_bodies_written.try_lock().is_ok();
+    let close = || crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    if gap {
+        close(); // 고치기 전: 스냅샷과 쓰기 사이에 닫기가 끼어 [] 를 쓴다
+        tx_go.send(()).unwrap();
+        t1.join().unwrap();
+    } else {
+        tx_go.send(()).unwrap();
+        t1.join().unwrap();
+        close();
+    }
+    let file = std::fs::read_to_string(fx.dir.join(crate::state::HELD_BODIES_FILE)).unwrap_or_default();
+    assert!(!file.contains(&a), "a snapshot taken before the close overwrote the closed record (gap={gap}): {file}");
+    let d2 = Daemon::new(fx.dir.join("cysd.sock"));
+    crate::handlers::sync_held_bodies(&d2);
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    assert_eq!(evidence.lines().filter(|l| l.contains(&a)).count(), 1, "one evidence line across close + stale snapshot + restart: {evidence}");
+}
+
 /// ★1.1.22 N1 ③c(codex r1): 증거 줄을 못 쓰면 조용히 넘어가지 않는다 — 버스 payload 에 `persisted:false`·`persist_error`(데몬 로그 경고 1줄도 같은 자리).
 /// 대조군: 쓰기가 되면 payload 키는 종전 10개 그대로(다른 호출자 바이트 무변경 · 만료 갈래로 잰다).
 #[test]

@@ -6452,6 +6452,21 @@ pub(crate) fn test_done_or_quiet_window(
 /// RC-13: Windows에서 부서 데몬마다 pipe명 슬러그로 **고유 디렉토리**를 파생해 transcripts.db·feed.jsonl
 /// 격리를 보장한다(구: 모든 부서가 단일 %LOCALAPPDATA%\cys 공유 → SQLite 락 경합·부서간 오염).
 /// 기본 데몬(`\\.\pipe\cys`)은 %LOCALAPPDATA%\cys 유지(호환 예외·마이그레이션 불요).
+/// ★N7(1.1.22) feed.jsonl 의 마지막 바이트가 줄바꿈이 아닌가(빈 파일 = 아님). 읽기 실패는 「아님」 — 종전 동작(그대로 append).
+/// append 모드 핸들이라 읽기 위치를 옮겨도 쓰기는 늘 파일 끝이다(O_APPEND · 윈도우 FILE_APPEND_DATA).
+fn feed_tail_lacks_newline(f: &mut std::fs::File) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return false,
+    };
+    if len == 0 || f.seek(SeekFrom::Start(len - 1)).is_err() {
+        return false;
+    }
+    let mut last = [0u8; 1];
+    matches!(f.read_exact(&mut last), Ok(()) if last[0] != b'\n')
+}
+
 pub fn state_dir(socket_path: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -6985,15 +7000,31 @@ impl Daemon {
         // 경합으로 뒤집혀도 resolved/timeout이 pending에 지지 않는다.
         let mut restored: Vec<FeedItem> = Vec::new();
         let feed_path = dir.join("feed.jsonl");
-        if let Ok(content) = std::fs::read_to_string(&feed_path) {
+        // ★N7(1.1.22 · 원작자 노트 알려진 결함 b4a0fb97279b · 원작자 미수리): 바이트로 읽는다 — 끊긴 자리가 UTF-8 글자 중간이면
+        //   종전 `read_to_string` 이 실패해 **피드 전체**(승인 카드 포함)가 재시작마다 조용히 사라졌다. 줄마다 손실 허용 디코드
+        //   (깨진 바이트만 U+FFFD)로 파싱하고, 파싱 불가 줄도 그 디코드 결과로 보존·재기록한다(U10) — 원래 바이트를 그대로 두면
+        //   파일이 영영 UTF-8 이 아니어서 팩 판독자(javis_cycle_verifier `read_feed_records` = 엄격 utf-8)가 매번 실패한다(실측).
+        //   부재 밖의 읽기 실패는 로그 1줄.
+        let feed_bytes = match std::fs::read(&feed_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!("[cysd] feed.jsonl 읽기 실패 — 이번 기동은 피드 복원 없음(파일은 그대로 둔다): {e}");
+                None
+            }
+        };
+        if let Some(content) = feed_bytes {
             let mut by_id: HashMap<String, FeedItem> = HashMap::new();
             // ★U10(0.14.41): 파싱 불가 줄(찢긴 append·구조가 다른 레코드)은 **원문 그대로 보존**한다 — 재시작
             //   정리가 도는 이 재기록이 해석하지 못한 기록을 지우지 않는다(추측 금지 · 판독자 python 은 줄 단위
             //   try/except 라 무해). 유계: 가장 최근 FEED_UNPARSED_KEEP 줄만(손상 누적의 상한).
             const FEED_UNPARSED_KEEP: usize = 200;
-            let mut unparsed: Vec<&str> = Vec::new();
-            for line in content.lines() {
-                if let Ok(item) = serde_json::from_str::<FeedItem>(line) {
+            let mut unparsed: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+            // 종전 `str::lines()` 와 같은 줄 경계(`\n` · 끝 `\r` 제거 · 끝 줄바꿈 뒤 빈 줄 없음).
+            let raw_lines = content.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+            for raw in raw_lines {
+                let line = String::from_utf8_lossy(raw);
+                if let Ok(item) = serde_json::from_str::<FeedItem>(&line) {
                     match by_id.get(&item.request_id) {
                         Some(prev) if prev.status != "pending" && item.status == "pending" => {}
                         _ => {
@@ -7693,15 +7724,35 @@ impl Daemon {
         // 분할돼도 한 줄이 통째로 쓰여, 동시 appender의 라인이 끼어들어 JSONL을
         // 손상시키는 인터리빙(복원 시 pending 무음 유실)을 차단한다.
         let _guard = self.feed_persist_lock.lock().unwrap();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        let mut f = match std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(dir.join("feed.jsonl"))
         {
-            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
-            // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
-            // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
-            let _ = f.sync_all();
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[cysd] feed.jsonl 열기 실패 — 피드 항목 {} 영속 안 됨: {e}", item.request_id);
+                return;
+            }
+        };
+        // ★N7(1.1.22): 앞선 부분 쓰기가 남긴 끝 줄바꿈 없는 조각에 이 줄이 붙지 않게 — 마지막 바이트가 `\n` 이 아니면
+        //   줄바꿈을 앞에 붙여 **한 번에** 쓴다(확인·쓰기 모두 feed_persist_lock 안 = 다른 appender 와 끼어들지 않음).
+        let needs_nl = feed_tail_lacks_newline(&mut f);
+        let mut buf = String::with_capacity(line.len() + 2);
+        if needs_nl {
+            buf.push('\n');
+        }
+        buf.push_str(&line);
+        buf.push('\n');
+        if let Err(e) = std::io::Write::write_all(&mut f, buf.as_bytes()) {
+            eprintln!("[cysd] feed.jsonl 쓰기 실패 — 피드 항목 {} 영속 불완전: {e}", item.request_id);
+            return;
+        }
+        // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
+        // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
+        if let Err(e) = f.sync_all() {
+            eprintln!("[cysd] feed.jsonl fsync 실패 — 피드 항목 {}: {e}", item.request_id);
         }
     }
 
@@ -18058,6 +18109,103 @@ mod u10_feed_restart_tests {
             }
             assert!(!disk.contains("\n\n"), "빈 줄은 보존 대상이 아니다");
         }
+        cleanup(&td, &sock);
+    }
+
+    // ─────────── ★N7(1.1.22 · TICKET=cysr-1122-v0154-restore · 원작자 노트 알려진 결함 b4a0fb97279b · 원작자 미수리) ───────────
+    /// 같은 데몬 생애 안의 부분 쓰기(디스크 가득·I/O 오류)를 흉내 내 끝 줄바꿈 없는 조각을 남긴다.
+    fn n7_append_raw(feed: &std::path::Path, raw: &[u8]) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).open(feed).unwrap();
+        f.write_all(raw).unwrap();
+    }
+
+    /// N7 ① 끝 줄이 줄바꿈 없이 끊긴 뒤 다음 append — 다음 항목이 끊긴 조각에 붙어 재시작 때 사라지면 안 된다.
+    /// 끊긴 조각은 파싱 불가 줄로 원문 보존(U10).
+    #[test]
+    fn n7_torn_tail_then_append_keeps_next_item() {
+        let (td, sock) = scratch_sock("n7torn");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let torn = br#"{"request_id":"n7-torn","kind":"permission","status":"pend"#;
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            n7_append_raw(&feed, torn);
+            d1.persist_feed_item(&item("n7-b", "permission", "pending", now_epoch()));
+        }
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            let items = d.feed_items.lock().unwrap().clone();
+            drop(d);
+            let ids: Vec<&str> = items.iter().map(|i| i.request_id.as_str()).collect();
+            assert!(ids.contains(&"n7-a"), "round {round}: 앞 항목 소실: {ids:?}");
+            assert!(ids.contains(&"n7-b"), "round {round}: 끊긴 줄 뒤 append 한 항목이 재시작 때 사라졌다(N7): {ids:?}");
+            let disk = std::fs::read(&feed).unwrap();
+            assert_eq!(
+                disk.windows(torn.len()).filter(|w| *w == &torn[..]).count(),
+                1,
+                "round {round}: 끊긴 조각이 원문 그대로 1번 보존되지 않았다"
+            );
+        }
+        cleanup(&td, &sock);
+    }
+
+    /// N7 ② 끊긴 자리가 한글(3바이트) 글자 중간 — 파일 전체가 UTF-8 이 아니게 되어도 피드 전체가 사라지면 안 된다
+    /// (종전 = read_to_string 실패 → 복원 0건 · 압축 안 함 · 로그 0줄 · 재시작마다 반복). 깨진 조각의 바이트는 그대로 보존.
+    #[test]
+    fn n7_torn_mid_hangul_does_not_wipe_feed() {
+        let (td, sock) = scratch_sock("n7hangul");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let mut torn = br#"{"request_id":"n7-torn","kind":"permission","title":""#.to_vec();
+        torn.push("한".as_bytes()[0]); // 3바이트 글자의 첫 바이트에서 끊김
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            n7_append_raw(&feed, &torn);
+            d1.persist_feed_item(&item("n7-b", "permission", "pending", now_epoch()));
+        }
+        assert!(std::fs::read_to_string(&feed).is_err(), "전제: 파일이 UTF-8 이 아니어야 재현이다");
+        let torn_lossy = format!("{}\u{FFFD}", std::str::from_utf8(&torn[..torn.len() - 1]).unwrap());
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            let items = d.feed_items.lock().unwrap().clone();
+            drop(d);
+            let ids: Vec<&str> = items.iter().map(|i| i.request_id.as_str()).collect();
+            assert!(ids.contains(&"n7-a"), "round {round}: 글자 중간 끊김이 피드 전체를 지웠다(N7): {ids:?}");
+            assert!(ids.contains(&"n7-b"), "round {round}: 끊긴 줄 뒤 append 한 항목 소실: {ids:?}");
+            // 재기록 뒤 파일은 UTF-8 (팩 판독자 엄격 utf-8) · 깨진 조각은 깨진 바이트만 U+FFFD 로 1번 보존(U10).
+            let disk = std::fs::read_to_string(&feed).expect("round: 재기록 뒤에도 파일이 UTF-8 이 아니다 — 팩 판독자가 계속 실패");
+            assert_eq!(disk.matches(&torn_lossy).count(), 1, "round {round}: 깨진 조각이 손실 허용 디코드로 1번 보존되지 않았다");
+        }
+        cleanup(&td, &sock);
+    }
+
+    /// N7 대조군: 멀쩡한 파일(파싱 불가 줄 + 정상 항목 · 이미 압축된 모양)은 재시작 왕복 뒤 **바이트 동일**.
+    #[test]
+    fn n7_clean_feed_roundtrip_is_byte_identical() {
+        let (td, sock) = scratch_sock("n7clean");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut body = String::from("{\"hello\":\"world\"}\n");
+        for (rid, st, t) in [("n7-c1", "resolved", now - 30.0), ("n7-c2", "pending", now - 20.0), ("n7-c3", "pending", now - 10.0)] {
+            let mut it = item(rid, "permission", st, t);
+            it.body = "본문 한글 \"따옴표\" \\ 끝".into();
+            body.push_str(&(serde_json::to_string(&it).unwrap() + "\n"));
+        }
+        std::fs::write(&feed, &body).unwrap();
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            assert_eq!(d.feed_items.lock().unwrap().len(), 3, "round {round}");
+            drop(d);
+            assert_eq!(std::fs::read(&feed).unwrap(), body.as_bytes(), "round {round}: 정상 파일 왕복이 바이트를 바꿨다");
+        }
+        // append 도 정상 파일 끝(줄바꿈 있음)에는 줄바꿈을 더 붙이지 않는다.
+        let d = Daemon::new(sock.clone());
+        let extra = item("n7-c4", "permission", "pending", now);
+        d.persist_feed_item(&extra);
+        drop(d);
+        let want = format!("{body}{}\n", serde_json::to_string(&extra).unwrap());
+        assert_eq!(String::from_utf8(std::fs::read(&feed).unwrap()).unwrap(), want, "정상 끝 append 에 군더더기 줄바꿈");
         cleanup(&td, &sock);
     }
 

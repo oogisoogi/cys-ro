@@ -377,6 +377,23 @@ fn n1_a_hold_racing_a_close_is_recorded_once_and_never_answered_held() {
     assert_eq!(u.submit_assoc.lock().unwrap().len(), 1);
 }
 
+/// ★1.1.22 N1 ③b(codex r1): 닫힘이 `submit-held.json` 도 맞춘다 — 닫은 직후 재시작해도 같은 request_id 의 증거는 1줄뿐(daemon_restart 중복 없음).
+#[test]
+fn n1_b_a_close_syncs_the_held_file_so_a_restart_does_not_record_it_twice() {
+    let fx = fx("seatclose-restart");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held then closed"));
+    let file = || std::fs::read_to_string(fx.dir.join(crate::state::HELD_BODIES_FILE)).unwrap_or_default();
+    assert!(file().contains(&a), "premise: recorded as held");
+    crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    assert!(!file().contains(&a), "the closed seat's body is still in submit-held.json: {}", file());
+    let d2 = Daemon::new(fx.dir.join("cysd.sock"));
+    crate::handlers::sync_held_bodies(&d2);
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    let lines = evidence.lines().filter(|l| l.contains(&a)).count();
+    assert_eq!(lines, 1, "one evidence line per body across a close and a restart: {evidence}");
+}
+
 /// Shell seats and human keys keep today's path: typed at once, counted at once, no journal request.
 #[test]
 fn shell_seats_and_human_keys_keep_the_existing_path() {

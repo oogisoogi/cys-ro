@@ -4568,9 +4568,15 @@ fn dispose_held_bodies(
 
 /// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②) 닫히는 좌석이 아직 쥔 보류 본문 = 사유 `seat_closed` 로 기존 증거 길에 1건씩
 /// (버스 이벤트 + `submit-held-undelivered.jsonl` · 해시·길이만). 좌석이 사라지는 유일 지점 `governance::close_surface_effect` 가 부른다.
+/// ★1.1.22 N1 ③b(codex r1): 맵에서 빠진 좌석의 본문을 비운 뒤 `submit-held.json` 도 맞춘다(동기화 = 살아 있는 좌석만 적음) — 닫힘 직후 재시작이
+/// 낡은 파일을 다시 읽어 같은 request_id 에 `daemon_restart` 증거를 한 줄 더 쓰지 않게.
 pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state::Surface) {
     let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    let any = !held.is_empty();
     dispose_held_bodies(daemon, surface.id, held, "seat_closed", None, std::time::Instant::now());
+    if any {
+        sync_held_bodies(daemon);
+    }
 }
 
 /// ★1.1.22 N1 ③a(codex r1): 보류 삽입 **뒤** 좌석이 아직 맵에 있는가(같은 `Arc`) — 닫기는 맵 제거 → drain 순서라, 삽입이 제거 앞이면 drain 이

@@ -4566,6 +4566,13 @@ fn dispose_held_bodies(
     }
 }
 
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②) 닫히는 좌석이 아직 쥔 보류 본문 = 사유 `seat_closed` 로 기존 증거 길에 1건씩
+/// (버스 이벤트 + `submit-held-undelivered.jsonl` · 해시·길이만). 좌석이 사라지는 유일 지점 `governance::close_surface_effect` 가 부른다.
+pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state::Surface) {
+    let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    dispose_held_bodies(daemon, surface.id, held, "seat_closed", None, std::time::Instant::now());
+}
+
 /// Dispose this seat's held bodies whose window closed or whose agent changed.
 pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, now: std::time::Instant) {
     let epoch = s.agent_epoch.load(Ordering::Acquire);

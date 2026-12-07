@@ -290,6 +290,46 @@ fn a_body_held_for_one_agent_never_binds_to_the_next() {
     assert!(!written_ids(&fx).contains(&a));
 }
 
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②): 좌석이 닫히면(사람 닫기·reap 모두) 아직 Return 을 기다리던 보류 본문은
+/// 좌석과 함께 조용히 사라지지 않고 기존 증거 길(`dispose_held_bodies` · 사유 `seat_closed`)로 1건씩 남는다 — 버스 이벤트 + 증거 파일
+/// (해시·길이만 · 본문 글자 0). 대조군: 이미 Return 으로 결속돼 쳐진 본문은 닫힘 증거가 없고(이중 기록 0), 보류 없는 좌석 닫힘도 증거 0.
+#[test]
+fn n1_closing_a_seat_records_its_held_bodies_as_seat_closed_once() {
+    for cause in [crate::governance::CloseCause::OwnerClose, crate::governance::CloseCause::Reap] {
+        let fx = fx("seatclose");
+        // 결함 자리: 보류 본문 하나를 쥔 좌석이 닫힌다.
+        let s = seat(&fx, true);
+        let a = id_of(&send(&fx, &s, 900, "held at close"));
+        assert_eq!(s.submit_assoc.lock().unwrap().len(), 1, "premise: the body is held");
+        crate::governance::close_surface(&fx.daemon, s.id, cause).expect("close");
+        let gone: Vec<Value> = events(&fx, "surface.submit_undelivered")
+            .into_iter()
+            .filter(|e| e["payload"]["reason"] == "seat_closed")
+            .collect();
+        assert_eq!(gone.len(), 1, "{cause:?}: one seat_closed disposition per held body: {gone:?}");
+        assert_eq!(gone[0]["payload"]["request_id"], json!(a), "{gone:?}");
+        assert!(!written_ids(&fx).contains(&a), "the held body was never typed");
+        let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+        assert!(evidence.contains(&a) && evidence.contains("\"seat_closed\""), "{cause:?}: no durable evidence: {evidence}");
+        assert!(!evidence.contains("held at close"), "the body text must not be written: {evidence}");
+        // 대조군 ①: 결속돼 쳐진 본문 뒤의 닫힘 = 닫힘 증거 0(이중 기록 없음).
+        let b_seat = seat(&fx, true);
+        let b = id_of(&send(&fx, &b_seat, 901, "bound before close"));
+        assert_eq!(ret(&fx, &b_seat, 901)["result"]["request_id"], json!(b), "premise: the Return binds");
+        std::thread::sleep(Duration::from_millis(300));
+        crate::governance::close_surface(&fx.daemon, b_seat.id, cause).expect("close bound");
+        // 대조군 ②: 보류가 없는 좌석 닫힘 = 증거 0.
+        let c_seat = seat(&fx, true);
+        crate::governance::close_surface(&fx.daemon, c_seat.id, cause).expect("close empty");
+        let all = events(&fx, "surface.submit_undelivered");
+        assert!(
+            all.iter().filter(|e| e["payload"]["reason"] == "seat_closed").count() == 1
+                && !all.iter().any(|e| e["payload"]["request_id"] == json!(b)),
+            "{cause:?}: a bound body or an empty seat produced a seat_closed record: {all:?}"
+        );
+    }
+}
+
 /// Shell seats and human keys keep today's path: typed at once, counted at once, no journal request.
 #[test]
 fn shell_seats_and_human_keys_keep_the_existing_path() {

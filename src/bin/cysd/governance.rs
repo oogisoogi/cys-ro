@@ -6808,6 +6808,8 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // Membership and role queue ownership have transferred; no later caller can
     // enter preparation for this incarnation. Do not hold the gate across kill/wait.
     drop(operation);
+    // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ②): 아직 Return 을 기다리던 보류 본문은 좌석과 함께 조용히 사라지지 않고 증거 줄로 남는다(해시·길이만).
+    crate::handlers::dispose_held_on_seat_close(daemon, &surface);
     // ★D7(BOOTSTRAP_HARDENING WP-3): 묘비를 kill 루프 **이전**에 선영속 — 아래 kill 구간에서
     // 데몬이 SIGKILL/크래시로 죽으면 in-memory 묘비가 디스크에 없어 다음 콜드부트 phoenix가
     // "의도 삭제된 역할"을 부활시켰다. surfaces 락 해제 직후라 persist_topology 재진입 안전

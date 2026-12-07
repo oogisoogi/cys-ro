@@ -169,8 +169,13 @@ impl Box_ {
     }
 
     fn rpcp(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.rpcp_to(method, params, Duration::from_secs(10))
+    }
+
+    /// `rpcp` 와 같고 응답 대기 상한만 `to`(★integ8 codex A′ r1 MAJOR — 폴링 한 번이 전체 예산을 먹지 않게).
+    fn rpcp_to(&self, method: &str, params: Value, to: Duration) -> Result<Value, String> {
         let mut s = UnixStream::connect(&self.sock).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(to)).map_err(|e| e.to_string())?;
         let mut line = serde_json::to_vec(&json!({"id": 1, "method": method, "params": params})).unwrap();
         line.push(b'\n');
         s.write_all(&line).map_err(|e| e.to_string())?;
@@ -895,14 +900,14 @@ fn a_heuristic_pin_on_a_hookless_seat_never_frees_the_saved_restore() {
     let slug: String = b.base.join("proj").to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let tj = cfg.join("projects").join(&slug).join(format!("{tid}.jsonl"));
     std::fs::write(&tj, format!("{{\"type\":\"user\",\"sessionId\":\"{tid}\"}}\n")).unwrap();
-    assert!(heuristic_consumed(&b, &tj, tid, 45), "전제: 데몬 휴리스틱이 W 옆에서 T 를 읽었다는 관측(control.sessions 에 T) 없음(45s)");
+    assert!(heuristic_consumed(&b, &tj, tid, HEUR_SEEN_SECS), "전제: 데몬 휴리스틱이 W 옆에서 T 를 읽었다는 관측(control.sessions 에 T) 없음({HEUR_SEEN_SECS}s)");
     assert_eq!(registered_of(&b, w), None, "전제(N3): 휴리스틱 결합은 핀을 쓰지 않는다(등록 아님 · 핀도 아님)");
     pin_s();
     let o3 = b.cys(&["launch-agent", "--role", ROLE, "--agent", "claude", "--resume-saved", "--cwd", &proj]);
     let writers = b.settle_writers(3);
     let seats = b.role_seats();
-    eprintln!("HP rc={:?} W=surface:{w} pin={tid} W2={:?} seats={seats:?} writers={}", o3.status.code(), seat_of(&o3), writers.len());
-    assert_eq!((o3.status.code(), seats, writers.len()), (Some(92), vec![w], 0), "휴리스틱 핀(등록 아님)을 등록으로 읽고 풀었다: {}", out(&o3));
+    eprintln!("HP rc={:?} W=surface:{w} heuristic_binding={tid} W2={:?} seats={seats:?} writers={}", o3.status.code(), seat_of(&o3), writers.len());
+    assert_eq!((o3.status.code(), seats, writers.len()), (Some(92), vec![w], 0), "핀 없는 휴리스틱 결합(등록 아님) 뒤 unknown 방어가 풀렸다: {}", out(&o3));
     assert!(seat_of(&o3).is_none(), "거절인데 stdout 좌석 줄: {}", out(&o3));
 }
 
@@ -930,23 +935,33 @@ fn a_hookless_seat_pinned_by_heuristic_before_restore_is_still_unverified() {
     let slug: String = b.base.join("proj").to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let tj = cfg.join("projects").join(&slug).join(format!("{tid}.jsonl"));
     std::fs::write(&tj, format!("{{\"type\":\"user\",\"sessionId\":\"{tid}\"}}\n")).unwrap();
-    assert!(heuristic_consumed(&b, &tj, tid, 45), "전제: 데몬 휴리스틱이 W 옆에서 T 를 읽었다는 관측(control.sessions 에 T) 없음(45s)");
+    assert!(heuristic_consumed(&b, &tj, tid, HEUR_SEEN_SECS), "전제: 데몬 휴리스틱이 W 옆에서 T 를 읽었다는 관측(control.sessions 에 T) 없음({HEUR_SEEN_SECS}s)");
     assert_eq!((b.fakes().len(), registered_of(&b, w)), (1, None), "전제(N3): W 에 claude 하나 · 휴리스틱 결합은 핀을 쓰지 않는다");
     b.write_saved_pin(json!({"entries": [{"role": ROLE, "agent": "claude", "cwd": proj, "session_id": b.sid, "claude_config_dir": cfg}]}));
     let o2 = b.cys(&["launch-agent", "--role", ROLE, "--agent", "claude", "--resume-saved", "--cwd", &proj]);
     let writers = b.settle_writers(3);
     let seats = b.role_seats();
-    eprintln!("HQ rc={:?} W=surface:{w} pin={tid} W2={:?} seats={seats:?} writers={}", o2.status.code(), seat_of(&o2), writers.len());
-    assert_eq!((o2.status.code(), seats, writers.len()), (Some(93), vec![w], 0), "휴리스틱 핀만 있는 훅 없는 좌석 옆에 S 를 띄웠다: {}", out(&o2));
+    eprintln!("HQ rc={:?} W=surface:{w} heuristic_binding={tid} W2={:?} seats={seats:?} writers={}", o2.status.code(), seat_of(&o2), writers.len());
+    assert_eq!((o2.status.code(), seats, writers.len()), (Some(93), vec![w], 0), "핀 없는 휴리스틱 결합(등록 아님)뿐인 훅 없는 좌석 옆에서 unknown 방어가 풀려 S 를 띄웠다: {}", out(&o2));
     assert!(seat_of(&o2).is_none(), "거절인데 stdout 좌석 줄: {}", out(&o2));
 }
 
 /// 데몬 휴리스틱이 실제로 한 번 돌았다는 관측(★1.1.22 · TICKET=cysr-1122-integ8 · N3 뒤 「핀 없음」 단언을 맨 기다림에 걸지 않게) —
 /// T 의 jsonl 에 assistant 사용량 줄을 덧붙이면(mtime 최신 유지) 휴리스틱이 그 파일에 결합해 tail 이 소비 적재한다(usage.rs 소비 적재 =
 /// 핀 문과 무관) → 데몬 분석 대장 `control.sessions` 에 T 의 파일이 실린다. 붙는 시점·tail 시작 위치에 기대지 않게 1초마다 한 줄씩 더 쓴다.
-/// 상한 = 옛 시험이 양성 핀을 기다리던 45초와 같은 값.
+/// ★(codex A′ r1 MAJOR) 확인 한 번의 응답 상한 = HEUR_CHECK_TO(짧게 · 수집기 2초 수면·전 프로세스 새로 고침 동안 막혀도 예산을 다 먹지 않게) ·
+/// 전체 상한이 끝나도 **마지막 확인 1회**를 한다 · 걸린 시간을 `HEUR seen=` 진단 줄로 남긴다(러너 실측 근거).
+const HEUR_CHECK_TO: Duration = Duration::from_secs(3);
+/// 전체 상한 = 옛 양성 핀 대기 45초의 2배. 근거: CI 맥 러너 041 단계 368s·349s(런 47757790390·47819300179) ≤ 로컬 485~495s(러너가 로컬보다
+/// 느리지 않음) · 로컬 관측 = `HEUR seen=4.4s·4.5s checks=5`(두 시험 · 2026-12-08) → 약 20배 · RPC 지연이 몇 번 겹쳐도(3초 × n) 남는 몫.
+const HEUR_SEEN_SECS: u64 = 90;
 fn heuristic_consumed(b: &Box_, jsonl: &std::path::Path, tid: &str, secs: u64) -> bool {
     let t0 = Instant::now();
+    let seen = || {
+        b.rpcp_to("control.sessions", json!({"window": "7d"}), HEUR_CHECK_TO).ok()
+            .and_then(|v| v["sessions"].as_array().cloned()).unwrap_or_default()
+            .iter().any(|r| r["session_id"].as_str().is_some_and(|s| s.contains(tid)))
+    };
     let mut n = 0u64;
     while t0.elapsed() < Duration::from_secs(secs) {
         n += 1;
@@ -955,15 +970,15 @@ fn heuristic_consumed(b: &Box_, jsonl: &std::path::Path, tid: &str, secs: u64) -
         let mut f = std::fs::OpenOptions::new().append(true).open(jsonl).unwrap();
         writeln!(f, "{line}").unwrap();
         drop(f);
-        let seen = b.rpcp("control.sessions", json!({"window": "7d"})).ok()
-            .and_then(|v| v["sessions"].as_array().cloned()).unwrap_or_default()
-            .iter().any(|r| r["session_id"].as_str().is_some_and(|s| s.contains(tid)));
-        if seen {
+        if seen() {
+            eprintln!("HEUR seen={:.1}s checks={n} tid={tid}", t0.elapsed().as_secs_f64());
             return true;
         }
         std::thread::sleep(Duration::from_millis(1000));
     }
-    false
+    let last = seen(); // 상한 뒤 마지막 확인 1회(마지막 수면 뒤 적재분을 놓치지 않게)
+    eprintln!("HEUR seen={last} after_deadline={:.1}s checks={n} tid={tid}", t0.elapsed().as_secs_f64());
+    last
 }
 
 /// 좌석 `w` 의 데몬 **등록** 칸(org.status `registered_session_id`) — topology `session_id`(휴리스틱 핀 포함)와 다르다.

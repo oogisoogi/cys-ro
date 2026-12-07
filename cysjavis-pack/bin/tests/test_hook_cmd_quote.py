@@ -559,5 +559,210 @@ class InterpretCheck(_PackEnv):
         self.assertIn("127", why)
 
 
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class DeptMigrateQuoteN5(unittest.TestCase):
+    """N5 ⓖ2(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4): 부서 이주 도구(`javis_dept_migrate.py`)가 아직 무인용
+    `sh <경로>` 를 써서 빈칸 HOME 의 부서 좌석 role-bootstrap 훅이 rc 127 — preflight 와 같은 `hook_path_word` 규칙으로.
+    격리 = 임시 HOME(빈칸) + env 를 비운 자식 프로세스(CYS_*·CMUX_* 없음)."""
+
+    def _run(self, home, *args):
+        main_pack = os.path.join(home, ".cys", "pack")
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CYS_PACK_DIR": main_pack, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, "-B", os.path.join(BIN, "javis_dept_migrate.py")] + list(args),
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def _make_home(self, name):
+        root = tempfile.mkdtemp(prefix="n5g2-")
+        self.addCleanup(shutil.rmtree, root, True)
+        home = os.path.join(root, name)
+        main_pack = os.path.join(home, ".cys", "pack")
+        dept_pack = os.path.join(home, ".cys", "pack-dept-dept-1")
+        for pack in (main_pack, dept_pack):
+            for rel in ("hooks/role-bootstrap.sh", "hooks/role-bootstrap-legacy.sh", "hooks/_lib.sh",
+                        "bin/javis_bootstrap.py", "bin/javis_detect.py"):
+                p = os.path.join(pack, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("echo RB_RAN\n" if rel.endswith("role-bootstrap.sh") else "# stub\n")
+        acct = os.path.join(home, ".cys", "claude-default-dept-1")
+        os.makedirs(acct)
+        settings = os.path.join(acct, "settings.json")
+        with open(settings, "w", encoding="utf-8") as f:
+            f.write("{}")
+        return home, dept_pack, settings
+
+    @staticmethod
+    def _cmds(settings):
+        with open(settings, encoding="utf-8") as f:
+            data = json.load(f)
+        return [h["command"] for e in data.get("hooks", {}).get("UserPromptSubmit", []) for h in e.get("hooks", [])]
+
+    def test_space_home_registered_hook_runs(self):
+        """빈칸·작은따옴표 HOME: 이주 도구가 쓴 줄이 실제 `/bin/sh -c` 로 돌고(rc 0) preflight writer 와 바이트 같다."""
+        for name in ("h ome", "it's"):
+            home, dept_pack, settings = self._make_home(name)
+            r = self._run(home, "--fix")
+            cmds = self._cmds(settings)
+            want = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+            self.assertEqual(cmds, [want], "%s: %s" % (name, r.stdout + r.stderr))
+            run = subprocess.run(["/bin/sh", "-c", cmds[0]], capture_output=True, text=True, timeout=10)
+            self.assertEqual((run.returncode, run.stdout.strip()), (0, "RB_RAN"), "%s: %r" % (name, run.stderr))
+
+    def test_plain_home_bytes_unchanged_and_idempotent(self):
+        """대조군 ①: 빈칸 없는 HOME(ASCII·한글) = 종전과 바이트 같은 `sh <경로>` · ② 두 번 돌려 파일 바이트 같음(엎치락뒤치락 0)."""
+        for name in ("plain", "홍길동"):
+            home, dept_pack, settings = self._make_home(name)
+            self._run(home, "--fix")
+            self.assertEqual(self._cmds(settings), ["sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")])
+            with open(settings, "rb") as f:
+                first = f.read()
+            self._run(home, "--fix")
+            with open(settings, "rb") as f:
+                self.assertEqual(f.read(), first, name)
+
+    def test_preflight_line_kept_not_replaced(self):
+        """대조군 ③: preflight 가 이미 쓴 따옴표 줄(빈칸 HOME)이 있으면 이주 도구는 「이미 등록됨」 — 지우고 무인용 줄로 바꾸지 않는다."""
+        home, dept_pack, settings = self._make_home("h ome")
+        line = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        with open(settings, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": line}]}]}}, f)
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--fix", "--json")
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "ok")
+
+    def _write(self, settings, doc):
+        with open(settings, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+
+    def test_r2_old_unquoted_replaced_user_hook_in_same_entry_kept(self):
+        """r2(codex 1R BLOCK B): 옛 무인용 줄과 사용자 hook 이 같은 entry 에 있으면 옛 줄만 빠지고 사용자 hook·matcher 는 그대로 · 옛 0·새 1."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        user = {"type": "command", "command": "echo USER_HOOK", "timeout": 7}
+        self._write(settings, {"theme": "dark", "hooks": {
+            "UserPromptSubmit": [{"matcher": "m1", "hooks": [{"type": "command", "command": old}, user]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo STOP"}]}]}})
+        r = self._run(home, "--fix")
+        with open(settings, encoding="utf-8") as f:
+            data = json.load(f)
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        cmds = self._cmds(settings)
+        self.assertEqual((cmds.count(old), cmds.count(new)), (0, 1), r.stdout + r.stderr)
+        ups = data["hooks"]["UserPromptSubmit"]
+        self.assertEqual(ups[0], {"matcher": "m1", "hooks": [user]}, "같은 entry 의 사용자 hook·matcher 가 바뀌었다")
+        self.assertEqual(data["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "echo STOP"}]}])
+        self.assertEqual(data["theme"], "dark")
+
+    def test_r2_old_only_entry_removed(self):
+        """옛 줄만 있던 entry 는 통째로 빠지고 새 줄 1개 · 다시 돌려도 바이트 같음."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        self._write(settings, {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": old}]}]}})
+        self._run(home, "--fix")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self.assertEqual(self._cmds(settings), [new])
+        with open(settings, "rb") as f:
+            first = f.read()
+        self._run(home, "--fix")
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), first)
+
+    def test_r2_old_and_new_coexisting_old_cleaned(self):
+        """r2 MINOR: 새 따옴표 줄이 이미 있어도 옛 무인용 줄이 함께 있으면 「이미 등록됨」 으로 일찍 돌아가지 않고 옛 줄만 정리."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": new}]}, {"hooks": [{"type": "command", "command": old}]}]}})
+        dry = self._run(home, "--json")
+        self.assertEqual(json.loads(dry.stdout)["depts"][0]["hook"]["action"], "would", dry.stdout)
+        r = self._run(home, "--fix", "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "fixed", r.stdout)
+        self.assertEqual(self._cmds(settings), [new])
+
+    def test_r3_foreign_lines_kept(self):
+        """r3(codex 델타 r2 B3): 우리 옛 줄 = 이 부서 팩 경로의 writer 꼴과 정확히 같은 줄뿐 — 다른 팩 줄 · 인자 붙은 줄 · 다른 명령은
+        사용자 것이라 그대로(옛 무인용 우리 줄만 빠지고 새 줄 1개)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        script = os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        old = "sh " + script
+        foreign = ["sh /opt/other-pack/hooks/role-bootstrap.sh", old + " --custom-arg", "echo hooks role-bootstrap.sh",
+                   "sh " + PF.hook_path_word(script) + " --x"]
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"matcher": "m", "hooks": [{"type": "command", "command": c} for c in foreign + [old]]}]}})
+        r = self._run(home, "--fix")
+        new = "sh " + PF.hook_path_word(script)
+        self.assertEqual(self._cmds(settings), foreign + [new], r.stdout + r.stderr)
+
+    def test_r3_desired_duplicates_with_other_matcher_kept(self):
+        """r3(codex 델타 r2 B4): desired 와 같은 줄이 matcher·timeout 이 다른 entry 둘에 있으면 둘 다 그대로 · 파일 무변(「이미 등록됨」)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        new = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        self._write(settings, {"hooks": {"UserPromptSubmit": [
+            {"matcher": "a", "hooks": [{"type": "command", "command": new, "timeout": 5}]},
+            {"matcher": "b", "hooks": [{"type": "command", "command": new, "timeout": 30}]}]}})
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--fix", "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "ok", r.stdout)
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_r3_dry_run_bytes_unchanged(self):
+        """dry-run(기본)은 옛 줄이 있어도 파일 바이트·백업 무변(「would」 만)."""
+        home, dept_pack, settings = self._make_home("h ome")
+        old = "sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")
+        self._write(settings, {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": old}]}]}})
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--json")
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "would", r.stdout)
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertFalse(os.path.exists(settings + ".bak-migrate"))
+
+
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class GuardRegisterSameWordS7(unittest.TestCase):
+    """S7(TICKET=cysr-1122-v0154-low · 부록 A A4 ⓖ3): 셋째 writer `javis_guard_register.hook_command_str` 가 preflight 와 같은 글자를 낸다.
+    갈림 입력(고치기 전 실측) = 한글·é 홈 · `#`·`!`·`~`·글롭 · 작은따옴표(`'\\''` 대 `'"'"'`) — 같은 role-capability-gate.sh 를 두 writer 가
+    등록하므로 갈리면 guard 의 멱등 판정(_count_registered 글자 같음)이 preflight 줄을 못 보고 산 줄을 하나 더 붙인다."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("javis_guard_register_s7", os.path.join(BIN, "javis_guard_register.py"))
+        self.GR = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.GR)
+
+    def test_same_word_as_preflight(self):
+        bad = []
+        with open(VECTORS, encoding="utf-8") as f:
+            doc = json.load(f)
+        paths = [v["path"] for v in doc["vectors"] if "path" in v and "refuse" not in v and not v.get("probe")]
+        paths += ["/opt/t/홍길동/.cys/pack", "/opt/t/é/.cys/pack", "/opt/t/a#b/.cys/pack", "/opt/t/a!b/.cys/pack",
+                  "/opt/t/a~b/.cys/pack", "/opt/t/it's/.cys/pack", "/opt/t/a b/.cys/pack", "/opt/t/a/.cys/pack"]
+        for p in paths:
+            script = p + "/hooks/role-capability-gate.sh"
+            want = "sh " + PF.hook_path_word(script)
+            got = self.GR.hook_command_str(script)
+            if got != want:
+                bad.append((p, got, want))
+        self.assertGreaterEqual(len(paths), 20)
+        self.assertEqual(bad, [])
+
+    def test_guard_sees_preflight_line_as_registered(self):
+        """한글 홈: preflight 가 쓴 줄이 있으면 guard 의 멱등 판정이 「이미 1개」 로 본다(종전 = 0 → 산 줄 하나 더)."""
+        script = "/opt/t/홍길동/.cys/pack/hooks/role-capability-gate.sh"
+        pre = "sh " + PF.hook_path_word(script)
+        obj = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": pre}]}]}}
+        self.assertEqual(self.GR._count_registered(obj, "PreToolUse", self.GR.hook_command_str(script)), 1)
+
+    def test_refused_path_keeps_old_quoting(self):
+        """제어 글자 경로(preflight 는 등록 거부) = 이 도구는 종전 작은따옴표 꼴 그대로(동작 불변)."""
+        self.assertEqual(self.GR.hook_command_str("/opt/t/a\nb/x.sh"), "sh '/opt/t/a\nb/x.sh'")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

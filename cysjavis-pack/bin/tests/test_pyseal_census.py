@@ -285,6 +285,10 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   import 하므로 봉인이 없으면 그 트리에 __pycache__ 가 남는다(SEAL-1 계급) — 니들 보유는 정상.
     "cysjavis-pack/bin/tests/test_dbg_d3_d11_shared_profile_hooks.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_f5_dept_intent.py",
+    # ★2026-12-07 1.1.22 N5 등재(TICKET=cysr-1122-v0154-low) — 부서 이주 도구 빈칸 HOME 검체. **봉인 점검 결과(등재 = 이 선언)**:
+    #   `sys.executable -B javis_dept_migrate.py` 를 env 상속 없이 새로 짠 밀폐 env(`PYTHONDONTWRITEBYTECODE=1` 직접)로 띄운다 —
+    #   봉인을 거는 방향(test_lane_redirect·test_hud_bridge_0144_specimen 과 같은 계급) · 새 번들 python 진입점·강제점 아님.
+    "cysjavis-pack/bin/tests/test_hook_cmd_quote.py",
     # ★2026-09-04 W-A A2 등재 — 훅 런처/본체 분할 검체. **봉인 점검 결과(등재 = 이 선언)**:
     #   python 서브프로세스를 하나도 띄우지 않는다(스폰 대상은 전부 `sh`/`dash`/`bash` 런처다) —
     #   따라서 새 python 진입점도 강제점도 아니다. 니들을 보유하는 이유는 단 하나, 프리루드의

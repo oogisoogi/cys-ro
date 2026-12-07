@@ -20,7 +20,7 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 | 5 | `video-stitch` (편집·합성) | compositing·broll·captions | 제작(rep+3) |
 | 6 | `audio-post` (음악·믹스) | music·mix | 제작(rep+2) |
 | 7 | `video-verify` | visual·timing·audio-sync·final-gate | 제작(rep+4) |
-| — | **HyperFrames 모션그래픽** | (공식 15종) | **채택** `npx skills add heygen-com/hyperframes` |
+| — | **모션그래픽** | `[[motion-graphics-prompt]]`(인트로·카드) · `[[narrated-motion]]`(내레이션 설명 영상) | 팩 탑재(무료·로컬) |
 
 공통 규약: `suite-runtime-keys`(키 런타임 입력·deny-by-default) · `cost-preview-confirm`(유료
 호출 사전 비용 확인) · 오케스트레이터 `youtube-video-pipeline`. **우리 제작 32종.**
@@ -33,13 +33,13 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 - **배포**: `cysjavis-pack/skills/`에 임베드(단일 진실원천) → build.rs 자동 임베드 → 데몬이
   `~/.cys/pack/skills`에 설치 → cys 노드는 디렉티브 색인 주입으로 발견.
 - **C26 preflight**(비차단·옵트인 능력): 기계(`--fix`)가 우리 32종을 프로필로 심링크 +
-  공식 벤더 스킬 설치(HyperFrames·ElevenLabs) + Node22/FFmpeg 점검. API 키는 사람 단계 WARN.
+  공식 벤더 스킬 설치 명령 안내(ElevenLabs·HeyGen) + Node18/FFmpeg 점검. API 키는 사람 단계 WARN.
 
 ## 선결 조건 (영상 제작 시)
 
 - **런타임 키**(보급용 — 하드코딩 안 함): `ELEVENLABS_API_KEY`·`HEYGEN_API_KEY`·`FAL_KEY`.
   없으면 해당 단계가 deny-by-default로 멈추고 정확히 안내(C26 WARN).
-- **도구**: Node.js 22+, FFmpeg(HyperFrames 요구), Python 3.
+- **도구**: Node.js 18+(모션그래픽 렌더), FFmpeg(합성), Python 3.
 - **플랜**: HeyGen Avatar IV/V API는 Pro/Scale 셀프서브(무료 티어 없음) · fal.ai 프리페이드 크레딧.
 
 ## 사용
@@ -56,10 +56,10 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 raw API 기계·모션그래픽은 **벤더 공식 자산**을 채택하고(재제작 금지·드리프트 방지), 우리
 스킬은 그 위에 *파이프라인 정책*(올바른 청킹·stitching·비용 가드·검증 게이트·합성 규칙)을 얹는다.
 
-## HyperFrames (모션그래픽)
-- HeyGen 오픈소스(Apache 2.0) "HTML→영상" 프레임워크. HTML/CSS/JS → 헤드리스 브라우저
-  프레임 캡처 → FFmpeg MP4. 공식 스킬 15종 `npx skills add heygen-com/hyperframes`. CLI
-  `npx hyperframes init|preview|render`. 출처: github.com/heygen-com/hyperframes · hyperframes.heygen.com
+## 모션그래픽 (팩 탑재)
+- `[[motion-graphics-prompt]]` — 음성 없는 인트로·카드·키네틱 타이포(코드로 그린 움직임 → 1920×1080 mp4 · 무료·로컬).
+- `[[narrated-motion]]` — 대본에 무료 내레이션을 입힌 설명 모션그래픽 영상.
+- 렌더 계약 값 `render_runtime`(타임라인 IR)은 그대로다 — 이 절은 제작 스킬 안내만 바꾼다.
 
 ## ElevenLabs (음성)
 - 공식 스킬 `npx skills add elevenlabs/skills`(`text-to-speech`·`setup-api-key`) · MCP
@@ -85,5 +85,5 @@ raw API 기계·모션그래픽은 **벤더 공식 자산**을 채택하고(재�
   스키마는 모델별 상이 → 런타임 조회(하드코딩 금지). 출처: fal.ai/docs · fal.ai/models
 
 ## 라이선스
-HyperFrames=Apache 2.0(HeyGen) · HeyGen skills=MIT · ElevenLabs skills=해당 레포 · fal 커뮤니티
+HeyGen skills=MIT · ElevenLabs skills=해당 레포 · fal 커뮤니티
 스킬=MIT. 벤더 자산은 vendoring하지 않고 공식 채널 설치(C26·드리프트 방지). 조사 2026-06-13.

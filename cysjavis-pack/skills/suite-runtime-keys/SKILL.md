@@ -38,7 +38,7 @@ disable-model-invocation: true
 - `[[heygen-avatar-render]]` (및 하위) — `HEYGEN_API_KEY`
 - `[[media-gen]]` (및 하위) — `FAL_KEY`
 - `[[audio-post-music]]` — 생성 음악 사용 시 `ELEVENLABS_API_KEY` 또는 `FAL_KEY`
-- `[[video-stitch]]`·`[[video-verify]]`·HyperFrames 렌더 — 키 불필요(로컬 처리).
+- `[[video-stitch]]`·`[[video-verify]]`·모션그래픽 렌더(motion-graphics-prompt) — 키 불필요(로컬 처리).
 
 이 규약은 cysjavis가 NotebookLM 인증·법제처 OC 키를 다룬 방식(설치·등록은 기계,
 키 발급·입력은 사람 단계로 분리)과 동형이다.

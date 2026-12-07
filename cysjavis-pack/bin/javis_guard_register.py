@@ -430,14 +430,23 @@ def _pack_dir():
 #   규칙: 안전 문자(shlex 의 POSIX 안전 집합)만이면 **그대로**(= 종전·preflight `_cys_hook_cmd`·
 #   Rust `hook_command_for` 와 byte-identical — 세 writer 의 멱등·해제 판정이 그 동일성에 선다),
 #   그 밖은 unix 작은따옴표 리터럴 / windows 큰따옴표 안 이스케이프(`\`·`"`·`$`·백틱).
-#   ★정직: 특수문자 경로에서는 preflight·Rust 가 아직 종전 문자열을 내므로 셋이 갈린다 — 그 두
-#     writer 가 같은 규칙을 채택해야 닫힌다(open item). 그 경로에서 종전 문자열은 어차피
-#     실행되지 않거나(공백) 다른 것을 실행했다(`$(…)`).
+#   ★(1.1.22 S7 · TICKET=cysr-1122-v0154-low) unix 갈래는 이제 preflight `hook_path_word` 를 그대로 쓴다(아래 `_sh_word`) —
+#     옛 「셋이 갈린다(open item)」 는 1.1.22 카드 4(preflight·Rust 가 hook_path_word 채택)와 이 고침으로 닫혔다. Windows 갈래는 그대로.
 _SH_SAFE_RE = re.compile(r"^[A-Za-z0-9@%+=:,./_-]+$")
 
 
 def _sh_word(path):
-    """unix `sh <이것>` — 안전 문자만이면 그대로, 아니면 작은따옴표 리터럴(`'` 은 `'\''`)."""
+    """unix `sh <이것>` — preflight `hook_path_word`(Rust `pack::hook_path_word` 와 golden 공유)와 **같은 규칙**.
+
+    ★S7(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4 ⓖ3): 종전 규칙(ASCII 안전 집합 밖 = 작은따옴표 · `'` = `'\\''`)은 preflight 와
+      갈렸다 — 한글·é 홈(`/Users/홍길동`)·`#`·`!`·`~`·글롭 경로에서 preflight 는 무인용, 이 writer 는 작은따옴표를 내 같은 훅
+      (role-capability-gate.sh PreToolUse)이 두 줄(둘 다 산 줄 = 관문 2회 실행)로 등록될 수 있었다. 경로 거부(제어 글자·비UTF-8)는
+      preflight 가 등록하지 않는 경로라 종전 작은따옴표 꼴을 그대로 낸다(이 도구의 동작 불변)."""
+    try:
+        import javis_preflight as _pf          # 지연 import(선례 javis_formation·javis_dept_migrate) — 같은 팩 bin/
+        return _pf.hook_path_word(path or "")
+    except ValueError:
+        pass
     if _SH_SAFE_RE.match(path or ""):
         return path
     return "'" + (path or "").replace("'", "'\\''") + "'"

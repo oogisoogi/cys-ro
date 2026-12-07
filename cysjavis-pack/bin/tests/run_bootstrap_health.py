@@ -11676,7 +11676,9 @@ def h_seed_4():
     #   — rotate 만 고정 길이라 취약했다. 동형화하면 창이 **넓어지므로 계약은 강화된다**(약화 아님):
     #   종전에는 팔 안에 있어도 4000자 밖이면 못 봤고, 이제는 팔 안이면 전부 본다.
     #   fallback: 다음 팔 이름이 바뀌어도 `esac` 까지는 반드시 팔 안이다(창이 사라져 공허해지지 않게).
-    ri = src.find("\n  rotate)")
+    # ★N10(TICKET=cysr-1122-v0154-low · 원작자 7bcf3feea): 역할 관문 case 에 `rotate)` 팔이 하나 더 생겼다(거절 문구) — 명령 팔은
+    #   파일 뒤쪽이라 rfind 로 잡는다(find 는 관문 팔을 잡아 launch 경유 단언이 엉뚱한 팔을 본다).
+    ri = src.rfind("\n  rotate)")
     need(ri > 0, "rotate 분기를 못 찾았다")
     rend = src.find("\n  reap)", ri)
     if rend < 0:

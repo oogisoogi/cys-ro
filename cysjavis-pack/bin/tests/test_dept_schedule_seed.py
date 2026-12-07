@@ -46,6 +46,111 @@ body = re.sub(r"^\s*#.*$", "", src, flags=re.M)          # 주석 제거 후 검
 ck("잡 정의를 복제하지 않는다(드리프트 차단)",
    not re.search(r'"every_minutes"\s*:|"_builtin"\s*:|"text_command"\s*:', body), "정의 필드가 cys-dept 에 박혀 있다")
 ck("bash 문법 유효", subprocess.run(["bash", "-n", DEPT], capture_output=True).returncode == 0)
+total = 7
 
-print("\n=== %d/%d PASS ===" % (7 - len(fails), 7))
+
+# 0.15.4 floor: seed_agents_account replaces the department's whole agents.json. A file that differs is copied aside
+# first (never over an earlier copy); no copy = no replace. The real function is cut out of cys-dept and run.
+def seed_checks():
+    fn = re.search(r"^seed_agents_account\(\)\{\n.*?^\}$", src, re.M | re.S).group(0)
+    root = tempfile.mkdtemp(prefix="deptagents-")
+    base, pack = os.path.join(root, "base"), os.path.join(root, "pack-dept-x")
+    os.makedirs(base)
+    os.makedirs(pack)
+    with open(os.path.join(base, "agents.json"), "w", encoding="utf-8") as f:
+        json.dump({"claude": {"cmd": "claude", "env": {"CLAUDE_CONFIG_DIR": "/base"}}}, f)
+    dst = os.path.join(pack, "agents.json")
+    env = {"HOME": root, "CYS_PACK_DIR": base, "PATH": os.path.dirname(sys.executable) + ":/usr/bin:/bin"}
+
+    def seed():
+        return subprocess.run(["bash", "-c", fn + '\nseed_agents_account "$1" "$2"\n', "seed", pack, "/acct/x"],
+                              env=env, capture_output=True).returncode
+
+    def write(data):
+        with open(dst, "wb") as f:
+            f.write(data)
+
+    def read(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def copies():
+        return sorted(read(os.path.join(pack, n)) for n in os.listdir(pack) if n != "agents.json")
+
+    ok = seed() == 0 and seed() == 0
+    ck("agents.json: 같은 내용을 다시 심으면 사본 없음", ok and copies() == [], str(len(copies())))
+    mine = b'{"claude": {"cmd": "claude --my-flag", "env": {"CLAUDE_CONFIG_DIR": "/my/own"}}, "mine": 1}\n'
+    write(mine)
+    rc = seed()
+    ck("★agents.json: 다른 내용은 사본을 남기고 교체", rc == 0 and copies() == [mine]
+       and b"/acct/x" in read(dst), "rc=%d copies=%d" % (rc, len(copies())))
+    broken = b"{ broken by hand\n"
+    write(broken)
+    rc = seed()
+    ck("★agents.json: 두 번째 교체도 앞 사본을 덮지 않는다", rc == 0 and copies() == sorted([mine, broken]),
+       "rc=%d copies=%d" % (rc, len(copies())))
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return 3
+    write(mine)
+    os.chmod(dst, 0)  # the old file cannot be read, so it cannot be copied
+    try:
+        rc = seed()
+    finally:
+        os.chmod(dst, 0o644)
+    ck("★agents.json: 사본을 못 만들면 교체하지 않는다", rc != 0 and read(dst) == mine, "rc=%d" % rc)
+    return 4
+
+
+if os.name != "nt":  # the function runs the system python3 through bash
+    total += seed_checks()
+
+
+# N6(TICKET=cysr-1122-v0154-low · 원작자 7b083b9ae 의 preflight 시험을 우리 틀로 — 우리 트리에 test_preflight_update_rules.py 가
+# 없어 같은 「사용자 바이트를 덮지 않는다」 축의 이 파일에 둔다): preflight --fix 가 깨진 JSON 을 치울 때 뒤의 파손본이 앞 보관본
+# `.broken-preflight` 이름을 덮지 않는다. 팩 재설치(repair_via_init_pack)는 대역 — 실 팩 설치 없음 · 임시 HOME·팩.
+def broken_json_checks():
+    import javis_preflight as pf  # noqa: E402
+    root = tempfile.mkdtemp(prefix="pfbroken-")
+    pack = os.path.join(root, "pack")
+    os.makedirs(pack)
+    saved = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR")}
+    os.environ.update({"HOME": root, "CYS_PACK_DIR": pack})
+    try:
+        p = os.path.join(pack, "agents.json")
+        check = pf.Preflight(fix=True, skips=[], mode="fix")
+
+        def reinstall():
+            with open(p, "wb") as f:
+                f.write(b"{}\n")
+            return True
+        check.repair_via_init_pack = reinstall
+        broken = [b"{ first\n", b"{ second\n", b"{ third\n"]
+        ok = True
+        for data in broken:
+            with open(p, "wb") as f:
+                f.write(data)
+            ok = check.restore_broken_json(p) and ok
+        kept = {}
+        for n in os.listdir(pack):
+            if n.startswith("agents.json.broken-preflight"):
+                with open(os.path.join(pack, n), "rb") as f:
+                    kept[n] = f.read()
+        ck("★preflight 깨진 JSON: 파손본 셋이 모두 남는다(앞 보관본을 덮지 않음)",
+           ok and sorted(kept.values()) == sorted(broken), str(sorted(kept)))
+        ck("preflight 깨진 JSON: 첫 보관본은 종전 이름 .broken-preflight 그대로",
+           kept.get("agents.json.broken-preflight") == broken[0])
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        import shutil
+        shutil.rmtree(root, True)
+    return 2
+
+
+total += broken_json_checks()
+
+print("\n=== %d/%d PASS ===" % (total - len(fails), total))
 sys.exit(1 if fails else 0)

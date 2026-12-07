@@ -83,7 +83,11 @@
   `min_binary=0.12.48` 로 서명될 뻔했다. 두 값은 **같아야** 한다(다르면 어느 쪽이 옳은지
   아무도 모른다). 오버라이드 사용 시 `::warning::min_binary 정책 오버라이드 사용` 이
   워크플로 로그에 남는 것이 **정상**이다.
-- **★현행 팩 하한 = 1.1.16(두 레인) — 1.1.16 판정 (2026-11-22 · master#0d09ecd3 · TICKET=`cysr-1116-release`)**.
+- **★현행 팩 하한 = 1.1.22(두 레인) — 1.1.22 판정 (2026-12-07 · TICKET=`cysr-1122-v0154-low` S3)**. 1.1.22 는 훅 줄 인용(빈칸 경로)을
+  파이썬·Rust writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(`v1.1.21:src/pack.rs:620` 무인용)이 죽은 줄을 다시 붙인다.
+  귀결: 1.1.21 이하 기기는 팩 단독 갱신을 못 받고 본체 1.1.22 가 먼저 필요하다(1.1.21 업데이트 러너는 `binary-too-old` 를 「본체 대기」로 읽음 ·
+  `v1.1.21:src/update/realops.rs:1550`) · v1.1.22 태그 전 `pack-v*` 는 멈춘다(우리 저장소 `pack-v*` 태그·런 0건 · 2026-12-07 실측).
+- **(이전) 팩 하한 = 1.1.16(두 레인) — 1.1.16 판정 (2026-11-22 · master#0d09ecd3 · TICKET=`cysr-1116-release`)**.
   1.1.16 팩이 1.1.14 이하 바이너리에 없는 표면을 대체 경로 없이 쓴다 — ⓐ `cysr seat-group`(`cysjavis-pack/directives/MASTER_DIRECTIVE.md` 팀 묶기 ·
   `git grep -c seat-group v1.1.11 -- src src-tauri` = 0 · v1.1.14 = 0) ⓑ `close-surface --reap --if-quiet`(`javis_phoenix.py` `reap_if_quiet_args` 가
   `created_at` 유무로 신 데몬을 가르는데 1.1.14 데몬도 `created_at` 을 내므로 옛 바이너리가 인자를 거부 → 빈 좌석 회수가 매 회차 보류 · 코드 판독).

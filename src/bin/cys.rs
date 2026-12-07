@@ -25943,6 +25943,183 @@ fn cycle_spec_or_explicit_clear(
 ///   (`…/department pack/hooks/session-start.sh` · `session_start_hook_command` 의 Windows quote 규약).
 ///   앵커 절단은 공백 경로와 뒤따르는 인자를 **동시에** 가른다. `$` 배제는 그 경로 토큰에만 건다.
 fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBuf> {
+    // ★N5 ⓖ1 r2(TICKET=cysr-1122-v0154-low · codex 1R BLOCK A): unix = 셸이 실제로 그 파일을 실행하는 줄만 인정(셸 낱말 토큰화).
+    //   Windows = 기준판 앵커 절단 그대로(writer = 늘 큰따옴표 꼴 · 정슬래시).
+    if cfg!(windows) {
+        registered_hook_anchor_cut(command)
+    } else {
+        registered_hook_unix_words(command)
+    }
+}
+
+/// [`registered_hook_unix_words`] 가 읽은 셸 낱말 하나.
+struct HookShWord {
+    /// 따옴표를 푼 값(펼침 전).
+    value: String,
+    /// 첫 글자부터 인용 없이 시작했는가(`K=V` 대입·인터프리터·깃발 판정은 무인용 낱말만).
+    bare: bool,
+    /// 인용 밖 글롭 글자(`*?[]{}`)가 있는가.
+    glob: bool,
+    /// 셸이 펼치는 값(`$` · 첫 글자 `~`)이 들어 있는가 = 글자로 검증 불가.
+    dynamic: bool,
+    /// 낱말 안 어디든 따옴표가 있었는가(글롭 생존 시험은 따옴표 없는 낱말만 — writer 의 무인용 꼴).
+    quoted: bool,
+}
+
+/// unix `sh -c` 가 이 명령을 낱말로 나눈 결과 — 우리가 글자 그대로 따라 읽을 수 있는 꼴만. 그 밖(제어 글자 · 인용 밖 `;&|()<>\`백틱 ·
+/// 큰따옴표 안 백틱·`\` · 닫히지 않은 따옴표)은 `None` = 판정 불가 = 미등록(CLI 1회 주입 · 무해 쪽). 인용 밖 낱말 첫 `#` 은 주석(뒤를 버림).
+fn hook_unix_shell_words(command: &str) -> Option<Vec<HookShWord>> {
+    let mut words = Vec::new();
+    let mut cur: Option<HookShWord> = None;
+    let mut it = command.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == ' ' || c == '\t' {
+            words.extend(cur.take());
+            continue;
+        }
+        if (c as u32) < 0x20 || c as u32 == 0x7F {
+            return None; // ★a4: writer 가 먼저 거부하는 제어 글자(개행 = 명령 구분자 포함)
+        }
+        if cur.is_none() && c == '#' {
+            break;
+        }
+        let w = cur.get_or_insert_with(|| HookShWord {
+            value: String::new(),
+            bare: !matches!(c, '\'' | '"'),
+            glob: false,
+            dynamic: c == '~',
+            quoted: false,
+        });
+        match c {
+            '\'' => loop {
+                w.quoted = true;
+                match it.next()? {
+                    '\'' => break,
+                    x if (x as u32) < 0x20 || x as u32 == 0x7F => return None,
+                    x => w.value.push(x),
+                }
+            },
+            '"' => loop {
+                w.quoted = true;
+                match it.next()? {
+                    '"' => break,
+                    '`' | '\\' => return None,
+                    x if (x as u32) < 0x20 || x as u32 == 0x7F => return None,
+                    x => {
+                        w.dynamic |= x == '$';
+                        w.value.push(x);
+                    }
+                }
+            },
+            ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\\' | '`' => return None,
+            x => {
+                w.dynamic |= x == '$';
+                w.glob |= cys::pack::HOOK_PATH_SHELL_VARIES.contains(x);
+                w.value.push(x);
+            }
+        }
+    }
+    words.extend(cur.take());
+    Some(words)
+}
+
+/// ★N5 ⓖ1 r2 unix 판정: 낱말 = [`K=V` 대입…] [`env` [`K=V`…]] [인터프리터 [허용 깃발…]] <경로> [인자…].
+/// ⓐ 인터프리터 = sh·bash·dash·zsh(경로로 적었으면 실재 ∧ 실행 가능) · 깃발 = `-e -x -u -v -f` 묶음과 `--` 만 — 긴 깃발(`--norc` 등 ·
+///   셸마다·차례마다 갈림)·`-s`(표준 입력) `-c` `-n`(실행 안 함) `-o`·`-O`(인자를 먹음) `-i` 등 그 밖 = 미등록(모르면 미등록) ·
+///   `PATH=` 대입 = 미등록 · 인터프리터 없는 직접 호출 = 실행 비트가 있을 때만.
+/// 남는 한계(master#0e395bb5 수용): 손으로 쓴 `bash --norc …`·`command sh …`·`exec sh …`·뒤 리다이렉션·역슬래시 이스케이프 줄은 셸에선 돌아도
+///   미등록으로 읽힌다 = 최대 2회 주입(무해 쪽) · 우리 writer 는 이런 꼴을 내지 않는다.
+///   `env` 뒤 깃발(`-u NAME` 등)도 미등록. ⓑ 경로 = 한 낱말 전체가 `…/hooks/session-start.sh` 로 끝남 · 펼침(`$`·`~`) 없음 ·
+///   인용 밖 글롭 글자가 있으면 writer 와 같은 `/bin/sh` 생존 시험(`pack::legacy_hook_path_alive` = 첫 낱말이 그 경로)일 때만 ·
+///   파일 실재 + 형제 `_lib.sh`(종전 술어 그대로).
+fn registered_hook_unix_words(command: &str) -> Option<std::path::PathBuf> {
+    const ANCHOR: &str = "hooks/session-start.sh";
+    let words = hook_unix_shell_words(command)?;
+    let mut i = 0;
+    let is_assign = |w: &HookShWord| {
+        w.bare
+            && w.value.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    let base = |w: &HookShWord| w.value.rsplit('/').next().unwrap_or("").to_string();
+    // ★r3(codex 델타 r2 B2 · 「모르면 미등록」): `PATH` 를 바꾸는 대입이 있으면 인터프리터를 무엇으로 찾을지 모른다 = 미등록.
+    let path_assign = |w: &HookShWord| is_assign(w) && w.value.starts_with("PATH=");
+    // 경로로 적은 실행 주체(`/bin/sh` · `/usr/bin/env`)는 실재 ∧ 실행 가능일 때만 · 맨 이름은 PATH 로 찾는다(위 대입 검사).
+    let runnable = |w: &HookShWord| !w.value.contains('/') || hook_path_executable(std::path::Path::new(&w.value));
+    while words.get(i).is_some_and(is_assign) {
+        if words.get(i).is_some_and(path_assign) {
+            return None;
+        }
+        i += 1;
+    }
+    if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && base(w) == "env") {
+        if !runnable(&words[i]) {
+            return None;
+        }
+        i += 1;
+        while words.get(i).is_some_and(is_assign) {
+            if words.get(i).is_some_and(path_assign) {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    let mut interpreter = false;
+    if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && matches!(base(w).as_str(), "sh" | "bash" | "dash" | "zsh")) {
+        if !runnable(&words[i]) {
+            return None;
+        }
+        interpreter = true;
+        i += 1;
+        while let Some(w) = words.get(i).filter(|w| w.bare && w.value.starts_with('-')) {
+            // ★r3(codex 델타 r2 B1): 긴 깃발은 셸마다·차례마다 갈린다(zsh·dash 는 --norc 를 모름 · bash 는 짧은 깃발 뒤 긴 깃발 거부) =
+            //   `--`(깃발 끝) 만 남기고 전부 미등록 · 짧은 깃발 묶음 e·x·u·v·f 는 sh·bash·zsh·dash 모두 실행(codex 실측).
+            let ok = w.value == "--"
+                || (w.value.len() > 1 && !w.value.starts_with("--") && w.value[1..].chars().all(|c| matches!(c, 'e' | 'x' | 'u' | 'v' | 'f')));
+            if !ok {
+                return None;
+            }
+            i += 1;
+            if w.value == "--" {
+                break;
+            }
+        }
+    }
+    let w = words.get(i)?;
+    if w.dynamic || !w.value.ends_with(ANCHOR) || w.value.starts_with('-') {
+        return None;
+    }
+    if w.glob && (w.quoted || !cys::pack::legacy_hook_path_alive(&w.value)) {
+        return None;
+    }
+    let path = std::path::PathBuf::from(&w.value);
+    // ★r3(codex 델타 r2 B2): 인터프리터 없이 경로를 직접 부르는 꼴은 그 파일에 실행 비트가 있어야 돈다(없으면 rc 126).
+    if !interpreter && !hook_path_executable(&path) {
+        return None;
+    }
+    if path.is_file() && path.parent()?.join("_lib.sh").is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// 실재하는 보통 파일이고 실행 비트가 하나라도 있는가(unix) — [`registered_hook_unix_words`] 의 실행 주체·직접 호출 판정.
+fn hook_path_executable(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// 기준판(de50011f7) 앵커 절단 판정 — 이제 Windows 전용([`registered_pack_session_start_hook`]).
+fn registered_hook_anchor_cut(command: &str) -> Option<std::path::PathBuf> {
     const ANCHOR: &str = "hooks/session-start.sh";
     // ① 앞머리의 `K=V` 대입·인터프리터·플래그를 벗긴다(첫 경로 토큰에서 멈춘다).
     let mut rest = command.trim();
@@ -33912,6 +34089,9 @@ mod tests {
         assert_eq!(rel, pk, "두 레인 팩 하한이 갈렸다(release={rel} · pack-release={pk})");
         let v: Vec<u64> = rel.split('.').map(|x| x.parse().expect("숫자")).collect();
         assert!(v >= vec![1, 1, 7], "팩 하한 {rel} < 1.1.7 — 옛 바이너리가 --ack-only 를 모른다");
+        // ★S3(TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1): 1.1.22 는 훅 줄 인용(빈칸 경로)을 파이썬 writer 와 Rust
+        //   writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 죽은 줄을 다시 붙인다.
+        assert!(v >= vec![1, 1, 22], "팩 하한 {rel} < 1.1.22 — 1.1.21 Rust 병합기가 빈칸 경로에 무인용 훅 줄을 다시 붙인다");
     }
 
     /// ★⑤(1.1.7 · 1.1.8 합성 = 원작자 `verifier_precheck` 본체) 검증자 사전검사(순수) — 같은 창 82 · 판별 불능 83 · 다른 창 통과 · 호출자 pane 아님 = 종전 거동.
@@ -50423,7 +50603,6 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         for command in [
             format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
-            format!("sh --norc {}", script.display()),
             format!("bash -x \"{}\"", script.display()),
             format!("env CYS_PACK_DIR=/x bash -x {}", script.display()),
             format!("sh {} \"$CLAUDE_PROJECT_DIR\"", script.display()),
@@ -50443,6 +50622,8 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             "sh $HOME/pack/hooks/session-start.sh".to_string(),
             "sh -x".to_string(),
             format!("sh --norc {}", other.display()),
+            // ★N5 r3(TICKET=cysr-1122-v0154-low · codex 델타 r2 B1): 긴 깃발 = 미등록(셸마다 갈림 · zsh·dash 는 --norc 를 모름)
+            format!("sh --norc {}", script.display()),
             format!("sh {}", other.display()),
             format!("sh {}", without_lib.display()),
             String::new(),
@@ -50456,6 +50637,117 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             }
         }
         // RED 단언 전에 정리해 의도한 실패가 임시 파일을 남기지 않게 한다.
+        std::fs::remove_dir_all(&td).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★N5 ⓖ1(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4 · r2 = codex 1R BLOCK A a1~a4): 셸이 그 파일을 실행하지 않는 줄을
+    /// 「등록됨」으로 읽으면 CLI 가 지침을 건너뛰고 훅은 돌지 않아 지침 0회. 우리 writer 꼴·흔한 손 꼴은 그대로 인정(대조군 표).
+    #[cfg(unix)]
+    #[test]
+    fn n5_g1_unrunnable_unquoted_path_not_registered() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("cys-n5g1-{}-{nonce}", std::process::id()));
+        let mk = |rel: &str| {
+            let hooks = td.join(rel).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let script = hooks.join("session-start.sh");
+            std::fs::write(&script, "#!/bin/sh\n").unwrap();
+            std::fs::write(hooks.join("_lib.sh"), "# lib\n").unwrap();
+            script
+        };
+        let mut failures: Vec<String> = Vec::new();
+        let mut check = |command: String, want: Option<&std::path::Path>, why: &str| {
+            let actual = registered_pack_session_start_hook(&command);
+            if actual.as_deref() != want {
+                failures.push(format!("{command:?}: actual={actual:?} want={want:?} — {why}"));
+            }
+        };
+        // ⑴ 무인용 늘깨짐 글자(r1) — 셸이 쪼개거나 해석 = 미등록 · writer 꼴(작은따옴표)·큰따옴표 = 인정
+        for dir in ["a b", "it's", "a;b", "a&b", "a(b)", "a<b", "a|b"] {
+            let script = mk(dir);
+            let s = script.to_str().unwrap();
+            let word = cys::pack::hook_path_word(&script).unwrap();
+            for c in [format!("sh {s}"), format!("sh {s} --lane dept"), format!("env CYS_PACK_DIR=/x bash {s}")] {
+                check(c, None, "무인용 늘깨짐 글자");
+            }
+            check(format!("sh {word}"), Some(&script), "writer 꼴");
+            check(format!("sh {word} \"$CLAUDE_PROJECT_DIR\""), Some(&script), "writer 꼴 + 인자");
+            if !dir.contains('"') {
+                check(format!("bash \"{s}\""), Some(&script), "큰따옴표 정상 꼴");
+            }
+        }
+        // ⑵ a1 — 인자를 먹거나 실행 대상을 바꾸는 깃발 = 미등록 · 허용 깃발 = 인정
+        let plain = mk("plain");
+        let p = plain.to_str().unwrap();
+        for c in [
+            format!("sh -s {p}"), format!("sh -o {p}"), format!("bash -c {p}"), format!("sh -n {p}"), format!("sh -i {p}"),
+            format!("bash -O extglob {p}"), format!("sh -xs {p}"), format!("env -u X sh {p}"), format!("env -i sh {p}"),
+            format!("sh '-s' {p}"), format!("-x {p}"), format!("sh --rcfile {p}"),
+        ] {
+            check(c, None, "a1 깃발");
+        }
+        // ⑶ a2 — 따옴표 사이 인용 밖 빈칸 = 두 낱말(앞이 실행 대상) = 미등록
+        let spaced = mk("a b");
+        let base = td.to_str().unwrap();
+        check(format!("sh '{base}/a' 'b/hooks/session-start.sh'"), None, "a2 두 낱말");
+        check(format!("sh '{base}/a' b/hooks/session-start.sh"), None, "a2 두 낱말(뒤 무인용)");
+        check(format!("sh '{base}/a b/hooks/session-start.sh'"), Some(&spaced), "a2 대조 = 한 낱말");
+        check(format!("sh '{base}/a'' b/hooks/session-start.sh'"), Some(&spaced), "a2 대조 = 이어붙은 한 낱말");
+        // ⑷ a3 — 무인용 글롭: 첫 낱말이 다른 형제로 풀리면 미등록 · 자기 자신이 첫 낱말이면 인정(writer 생존 시험과 같은 규칙)
+        let dead = mk("g1/0*");
+        let _sibling = mk("g1/0!");
+        let alive = mk("g2/0*");
+        let _later = mk("g2/0a");
+        check(format!("sh {}", dead.display()), None, "a3 글롭이 형제를 첫 낱말로");
+        check(format!("sh {}", cys::pack::hook_path_word(&dead).unwrap()), Some(&dead), "a3 writer 꼴(따옴표)");
+        check(format!("sh {}", alive.display()), Some(&alive), "a3 대조 = 첫 낱말이 자기");
+        // ⑸ a4 — 제어 글자(writer 거부 글자) = 미등록(무인용·따옴표 모두)
+        let ctl = mk("a\nb");
+        check(format!("sh {}", ctl.display()), None, "a4 개행 무인용");
+        check(format!("sh '{}'", ctl.display()), None, "a4 개행 작은따옴표");
+        // ⑸′ r3(codex 델타 r2 B1·B2 · 「모르면 미등록」): 긴 깃발(인터프리터·차례 무관) · PATH 대입 · 없는 절대 인터프리터 ·
+        //   실행 비트 없는 직접 호출 = 미등록 · 대조 = 실재 절대 인터프리터·실행 비트 있는 직접 호출은 등록
+        for c in [
+            format!("zsh --norc {p}"), format!("dash --norc {p}"), format!("bash -x --norc {p}"), format!("bash --noprofile {p}"),
+            format!("sh --posix {p}"), format!("PATH= sh {p}"), format!("env PATH= sh {p}"), format!("PATH=/x sh {p}"),
+            format!("A=1 PATH=/x sh {p}"), format!("/does/not/exist/sh {p}"), format!("/does/not/exist/env sh {p}"),
+            format!("{base}/plain/hooks/_lib.sh {p}"), p.to_string(), format!("env {p}"),
+        ] {
+            check(c, None, "r3 모르면 미등록");
+        }
+        check(format!("/usr/bin/env sh {p}"), Some(&plain), "r3 대조 = 실재 절대 env");
+        check(format!("/bin/bash {p}"), Some(&plain), "r3 대조 = 실재 절대 인터프리터");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = mk("exe");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check(exe.display().to_string(), Some(&exe), "r3 대조 = 실행 비트 있는 직접 호출");
+            check(format!("CYS_A=1 {}", exe.display()), Some(&exe), "r3 대조 = 대입 + 직접 호출");
+        }
+        // ⑹ r1 덧붙임(codex 물음 2 = 그대로 둠): 닫히지 않은 따옴표 · 큰따옴표 안 백틱·역슬래시 = 미등록
+        check(format!("sh '{p}"), None, "닫히지 않은 작은따옴표");
+        check(format!("bash \"{p}"), None, "닫히지 않은 큰따옴표");
+        for dir in ["a`b", "a\\b"] {
+            let script = mk(dir);
+            check(format!("bash \"{}\"", script.display()), None, "큰따옴표 안 백틱·역슬래시(보수)");
+        }
+        // ⑺ 대조군 표 — 흔한 정상 줄은 계속 등록(거짓 미등록 = 2회 주입 금지)
+        for dir in ["plain", "홍길동", "a#b", "a!b", "a=b", "a~b", "a,b@c%d+e:f"] {
+            let script = mk(dir);
+            let s = script.to_str().unwrap();
+            for c in [
+                format!("sh {s}"), format!("/bin/sh {s}"), format!("bash {s}"), format!("/bin/bash \"{s}\" --lane hq"),
+                format!("sh -e {s}"), format!("bash -ex {s}"), format!("sh -x {s}"), format!("zsh -f {s}"), format!("sh -- {s}"),
+                format!("bash -xe -- {s}"), format!("env CYS_PACK_DIR=/x bash -x {s}"), format!("CYS_A=1 sh {s}"),
+                format!("env sh {s}"), format!("sh '{s}'"), format!("sh {s} \"$CLAUDE_PROJECT_DIR\""), format!("  sh {s}  "),
+                format!("sh {s} # 주석"), format!("sh {}", cys::pack::hook_path_word(&script).unwrap()),
+            ] {
+                check(c, Some(&script), "대조군 정상 줄");
+            }
+        }
+        drop(check);
         std::fs::remove_dir_all(&td).unwrap();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -50481,9 +50773,13 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
         let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap();
+        // ★N5 ⓖ1(TICKET=cysr-1122-v0154-low): 무인용 `sh …/department pack/…` 는 unix 셸이 빈칸에서 쪼개 rc 127 — 종전 이 표는
+        //   그 줄을 「등록」 으로 핀했다(옛 결함). unix = 미등록(CLI 1회 주입) · Windows 판정은 무변경.
+        let unquoted_space = format!("sh {}", script.display());
+        let unquoted_root = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": unquoted_space}]}]}});
+        assert_eq!(session_start_hook_registered(Some(&unquoted_root)), Some(!cfg!(unix)), "{unquoted_root}");
         for command in [
             exact,
-            format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
             format!("  sh '{}'  ", script.display()),
             format!("bash \"{}\"", script.to_string_lossy().replace('\\', "/")),

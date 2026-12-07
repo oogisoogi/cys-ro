@@ -231,6 +231,28 @@ try:
         if rel == "directives/REVIEWER_DIRECTIVE.md":
             check("D13-15 디렉티브 계약·revision 안내",
                   "REVIEWER_VERDICT_CONTRACT.md" in consumer and "revision" in consumer)
+
+    # ⑯ S4(TICKET=cysr-1122-v0154-low · 판정표 부록 A A1 · 원작자 24db1aaea 리뷰 문구 4줄만 · task-prompt 선택 플래그 6개는 넣지 않음):
+    #   요구마다 충족/미충족 · 정확성 빈틈만(문체 제외) · 같은 종류 되풀이 = 접근 변경 · 2라운드+ = 직전 지적 해결 확인.
+    NEW_POINTS = (("충족·미충족", "'충족' 또는 '미충족'"), ("정확성만", "정확성에 영향을 주는"),
+                  ("문체 제외", "문체·표현 지적은 하지 않는다"), ("되풀이", "같은 종류의 지적"),
+                  ("접근 변경", "접근 방식을 바꾸는"))
+    OLD_LINES = ("결함을 찾는 것이 직무다", "칭찬만 하는 리뷰 금지", "최고 전문가", "재귀적 개선")
+    for label, rv, rn in (("r1", "codex", 1), ("r3", "gemini", 3), ("r2", None, 2)):
+        rr = run_rp(pack_a, reviewer=rv, rnd=rn)
+        rows = rr.stdout.split("\n")
+        for name, tok in NEW_POINTS:
+            check("S4 %s: %s (정확히 1번)" % (label, name), rr.returncode == 0 and rr.stdout.count(tok) == 1,
+                  "rc=%s n=%d" % (rr.returncode, rr.stdout.count(tok)))
+        check("S4 %s: 옛 문장 0" % label, not [t for t in OLD_LINES if t in rr.stdout],
+              repr([t for t in OLD_LINES if t in rr.stdout]))
+        later = [ln for ln in rows if ln.startswith("라운드 ")]
+        if rn > 1:
+            check("S4 %s: 라운드 줄 = 직전 지적 해결 확인 · 종결 조건 유지" % label,
+                  len(later) == 1 and later[0].startswith("라운드 %d: 직전 지적이 해결됐는지" % rn)
+                  and "종결 조건도 위 통과 조건과 같다" in later[0], repr(later))
+        else:
+            check("S4 %s: 1라운드에는 라운드 줄 없음" % label, later == [], repr(later))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

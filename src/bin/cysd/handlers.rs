@@ -12668,7 +12668,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         crate::accounts::note_rate_for_profile_resolved(daemon, std::path::Path::new(&c), &rate, "statusline", now)
                     }
                     Some(_) => {
-                        // 창 밖 프로필의 값은 표시용 강등 — 이 좌석의 로그인에 귀속된 rate 가 아니다(귀속 계정 없음 = 판정 불가 = 사용 중).
+                        // 창 밖 프로필의 값은 표시용 강등 — 이 좌석의 로그인에 귀속된 rate 가 아니다(귀속 계정 없음 = 판정 불가 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4).
                         if crate::accounts::outside_prethrottle(daemon, &session_file, now) {
                             let _ = crate::accounts::report_outside(daemon, &session_file, &rate, now);
                         }
@@ -38421,9 +38421,10 @@ mod tests {
         }
 
         /// ★이월 무력화 핀: claude transcript tail 은 rate 를 이월하면서 `updated_at` 을 now 로 갱신한다 — 그 갱신이 옛 값을 되살리지 못한다(`rate_observed_at` 이 그대로라
-        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 +1801초에도 유지한다(결측 ≠ 미사용).
+        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 상한 안에서만 유지하고 +1801초에는 다시 내지 않고 stale 로 1회 해소한다
+        /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀 = +1801초 REMIND 재발송).
         #[test]
-        fn b3_seat_axis_carryover_refresh_does_not_revive_and_unreadable_identity_keeps_the_alert() {
+        fn b3_seat_axis_carryover_refresh_does_not_revive_and_unreadable_identity_resolves_stale_past_the_limit() {
             let seat_key = "rate_limit:worker-b3-h4:5h";
             let cfg = crate::alerts::AlertConfig::default();
             // ── 이월 갱신 ──
@@ -38452,8 +38453,9 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&daemon, &mut fired, &cfg, t + dt);
             }
-            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 2, "신원 판독 불가인데 +1801초에 좌석 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&daemon, seq0).is_empty());
+            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 1, "사용 중 모름 ∧ 상한 밖 좌석 값이 REMIND 로 다시 나갔다");
+            assert_eq!(b3_resolved(&daemon, seq0).iter().filter(|(k, r)| k == seat_key && r == "stale").count(), 1,
+                "상한 밖이 된 좌석 키는 stale 로 1회 해소돼야 한다");
             let _ = std::fs::remove_dir_all(&home);
         }
 
@@ -38557,7 +38559,7 @@ mod tests {
         }
 
         /// status 폴링(세 RPC 반복)은 신원 파일을 다시 보지 않는다 — 폴더별 60초 캐시: 실판독 1회 · 파일을 지워도 60초 안에는 옛 신원 그대로(`rate_in_use:true`).
-        /// 캐시를 비우면 판독 불가(null)로 바뀌되 경보 적격은 유지된다(판정 불가 = 사용 중).
+        /// 캐시를 비우면 판독 불가(null)로 바뀌되 경보 적격은 유지된다(판정 불가 · 이 값은 관측 나이가 상한 안이라 적격 — 1.1.22 N4).
         #[test]
         fn b3_status_polling_does_not_restat_the_identity_file() {
             let (daemon, seat, home, folder, _t) = b3_reported_seat("h8", 995_141);

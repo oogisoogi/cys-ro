@@ -96,7 +96,9 @@ jobs:
       #   release.yml 과 동시 상향. ⚠하한 검증기는 태그 v1.1.11 을 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
       # ★1.1.16 상향(master#0d09ecd3 ② A · 2026-11-22) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
       #   ⚠하한 검증기는 태그 v1.1.16 을 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
-      PACK_MIN_BINARY_OVERRIDE: '1.1.16'
+      # ★1.1.22 상향(S3 · TICKET=cysr-1122-v0154-low) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
+      #   ⚠하한 검증기는 태그 v1.1.22 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
+      PACK_MIN_BINARY_OVERRIDE: '1.1.22'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
@@ -356,7 +358,7 @@ jobs:
                    test_resource_gate_boot_anchor test_ctx_divergence \
                    test_state_rotate test_bootstrap_resource_recheck test_secret_scan_limit test_pack_guard_hooks_guidance test_agy_door test_agy_door_phoenix_loop test_silentpass_pack_c2 \
                    test_trash_old_marking test_producer_marker \
-                   test_dept_schedule_seed test_ctx_relay \
+                   test_dept_schedule_seed test_rotate_text_u5 test_ctx_relay \
                    test_dept_b11_lock test_hook_timing test_seat_folders test_t6_injection_policy test_v113_review_fix \
                    test_lane_redirect \
                    test_dept_notice_lane test_team_create_u16 \

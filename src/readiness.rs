@@ -2093,6 +2093,7 @@ pub fn composer_edit_region_empty(screen: &str, marker: &str, placeholder: Optio
 
 /// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver · 원작자 0.15.3 U1 `5b09f3864` 재구현 · 부록 A A10) 잘려 그려진 안내 문구가
 /// 앞머리로 인정받는 최소 글자 수(공백 제외) — codex 면 `AskCodex`(창 12칸 이상). 이보다 짧으면 사람이 치는 낱말(`Ask`·`AskCode`)과 겹친다.
+/// 같은 codex 문구(agents.json `composer_placeholder` 24자)에서 데몬 alt_screen 해결 안내의 「27칸」(`governance::queue_remedy`)이 나온다 — 문구가 바뀌면 둘 다 다시 잰다.
 pub const PLACEHOLDER_CLIP_MIN_CHARS: usize = 8;
 
 /// ★1.1.22 N2 좁은 창이 **오른쪽 끝에서 잘라** 그린 안내 문구(그 잘린 글) 또는 `None`.
@@ -2125,6 +2126,7 @@ pub fn clipped_placeholder_render(screen: &str, marker: &str, placeholder: Optio
     let (shown, want) = (first_run_gates::flatten(rest), first_run_gates::flatten(ph));
     let strict_prefix = shown.len() < want.len() && want.starts_with(shown.as_str());
     // 행의 칸 수(H-PRED-8: 판정부 슬라이스에 계수 어휘 금지 → 마지막 글자의 순번 + 1 · [`closed_box_width`] 와 같은 꼴)
+    //   F(codex r1 ③): 글자 수 = 칸 수 가정 — 마커 앞 들여쓰기에 전각 공백이 있으면 실제보다 작게 재어 잘림을 거부한다(드문 보류 쪽 · 수용).
     let width = line.chars().enumerate().last().map_or(0, |(i, _)| i + 1);
     let cols = usize::from(pane_cols);
     let at_edge = width + 1 >= cols && width <= cols;

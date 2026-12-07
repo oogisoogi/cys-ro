@@ -11727,6 +11727,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
         if d.alt_fg_agent {
             (
                 "alt_screen",
+                // ★1.1.22 N2 📌2: 「27칸」 = codex 안내 문구 24자 + 마커·빈칸 2 + 비우는 끝 칸 1(agents.json `composer_placeholder`) — 잘림 인정 최소 글자
+                //   `cys::readiness::PLACEHOLDER_CLIP_MIN_CHARS`(8) 와 같은 문구에서 나온 값이다(문구가 바뀌면 둘 다 다시 잰다).
                 format!(
                     "전체화면(대체 화면)이라 프롬프트를 확인하지 못한다 — 전경이 에이전트라 {}. 그래도 막혀 있으면 Claude Code 면 `/tui default`; \
                      Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다; \

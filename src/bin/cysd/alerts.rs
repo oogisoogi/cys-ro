@@ -1,7 +1,7 @@
 //! T7 E6 경보 엔진 — 임계값·반복실패 경보의 순수 평가기 + 설정 로딩.
 //! governance.rs watchdog가 에지 디바운스로 발화(능동 경보)하고, control.alerts RPC가 같은
 //! 평가기(`evaluate`)로 현재 상태(UI 배지)를 노출한다 — **평가기가 하나**라 판정 규칙이 갈라지지 않는다.
-//! ★(R2F-DM · 성찰 2회차 A1 n-12 ⓑ) 다만 **입력 스냅샷은 같지 않다**: 워치독은 캐시 전용 스냅샷(`snapshot_cached_with_stale` · IO 0 · 신원 캐시가 데워지기 전에는 '판정 불가 = 사용 중'),
+//! ★(R2F-DM · 성찰 2회차 A1 n-12 ⓑ) 다만 **입력 스냅샷은 같지 않다**: 워치독은 캐시 전용 스냅샷(`snapshot_cached_with_stale` · IO 0 · 신원 캐시가 데워지기 전에는 '판정 불가' = 경보는 상한 안일 때만 사용 중 · 1.1.22 N4),
 //! `control.alerts` 는 읽기-통과 스냅샷(`snapshot` · 신원 파일을 읽는다)을 쓴다 — 캐시가 데워질 때까지 두 입력이 다를 수 있다(R1F-US M-1). "단일 진실원" 은 평가기에 대한 말이지 입력에 대한 말이 아니다.
 //! ★자동응답 금지(governance 교리): 감지·격상(이벤트)만, cycle/clear/budget 판단은 master의 몫.
 //! 데이터 소스: 노드 rate(observed_usage) + 7d usage_records(비용·토큰) + 7d events(반복실패).
@@ -449,7 +449,7 @@ pub fn snapshot_with_stale(daemon: &Arc<Daemon>, now: f64, stale_secs: f64) -> S
     snapshot_from_view(daemon, now, stale_secs, &view, None)
 }
 
-/// ★R1F-US(M-1) **워치독 틱 전용** 스냅샷 — 신원 표를 **캐시 전용**으로 만든다([`crate::accounts::seat_identity_view_cached`] · IO 0 · stat 0: 항목이 있으면 만료됐어도 마지막 값 · 없으면 None = 판정 불가 = 사용 중 —
+/// ★R1F-US(M-1) **워치독 틱 전용** 스냅샷 — 신원 표를 **캐시 전용**으로 만든다([`crate::accounts::seat_identity_view_cached`] · IO 0 · stat 0: 항목이 있으면 만료됐어도 마지막 값 · 없으면 None = 판정 불가(경보는 상한 안일 때만 사용 중 · 1.1.22 N4) —
 /// 실패 방향은 경보 유지 = 0.14.42 동작). 캐시는 상태줄 보고와 RPC 의 읽기-통과 조회가 채운다. 락 순서·본체 계약은 [`snapshot`] 과 같다(본체 [`snapshot_from_view`]).
 /// ★R1F-US(m-6·b): `cfg` 는 붙들 키를 **임계로 좁히는** 데만 쓴다 — 신선도 규칙으로 빠진 창 가운데 **임계 이상**(`evaluate` 가 경보로 냈을 값)인 것의 키만 `stale_suppressed` 에 싣는다. 임계 미만의 낡은 창이 같은 키를
 /// 쓰는 다른 좌석·계정의 발화 키를 붙들어 새 교차가 30분 늦게 나가는 일을 없앤다(0.14.42 는 즉시).

@@ -45,7 +45,7 @@
 //! ([`refresh_aliases`] — 60초 하한 · 파일 mtime 이 바뀔 때만 판독 · accounts 락은 하한 판정·저장 때만 순간) 을 끝내고, 락 안에서는 메모리 연산뿐이다(소스 핀 `b1_lock_order_wiring_pins`).
 //!
 //! ★0.14.43(R1F-US · 성찰 1회차 수정): **워치독 스레드는 신원 파일을 열지 않는다**(오너 절대 기준 ③ — 0.14.42 의 경보 점검은 이 경로에서 파일을 열지 않았다). 경보 틱은 **캐시 전용 조회**
-//! ([`seat_identity_view_cached`] — 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None = 판정 불가 = 사용 중 · IO 0 · stat 0)만 쓴다. 캐시(`Daemon::seat_ident_cache`)는 ① 상태줄 보고(`usage.report` 의 귀속 경로가 이미 읽은
+//! ([`seat_identity_view_cached`] — 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None = 판정 불가 · IO 0 · stat 0)만 쓴다 — 판정 불가는 경보에서 상한 안일 때만 사용 중(1.1.22 N4). 캐시(`Daemon::seat_ident_cache`)는 ① 상태줄 보고(`usage.report` 의 귀속 경로가 이미 읽은
 //! 신원을 그대로 싣는다 — 추가 IO 0 · [`note_seat_identity`]) ② RPC 경로의 읽기-통과 조회([`folder_identity`] — 사용량·status·Control Center 호출)가 채운다. 읽기-통과는 캐시 미스일 때 IO **전에** `(now, 옛 값)` 으로
 //! 자리를 찍어(선점) 디스크가 멈춰도 폴더당 60초에 요청 하나만 묶인다. 알려진 프로필 폴더 열거(홈·`~/.cys` 의 `read_dir`)도 같은 캐시에 60초 하한·같은 선점 꼴로 둔다([`enumerated_profile_dirs`]).
 //! 신원 파일은 있는데(메타 성공) 이번 판독·파싱만 실패하면 직전 신원을 **한 주기만** 더 쓰고(연속 실패면 '읽지 못함'), `current_profiles` 는 이번에 신원을 **읽지 못한**(판독 실패가 유예 뒤까지 이어졌거나 처음 보는 폴더를 다른 요청이 아직
@@ -2554,7 +2554,7 @@ pub(crate) fn folder_identity(daemon: &Arc<Daemon>, home: Option<&Path>, folder:
 /// 폴더의 현재 신원 **상태**([`FolderWho`]) — **읽기-통과**: 60초 하한 캐시 → 미스면 락 없이 신원 파일을 확인한다(`claude_identity_probe` — stat + mtime 캐시 · FIFO 등 일반 파일이 아니면 열지 않는다).
 /// 캐시 락은 조회·기록 때만 순간 잡는다(그 안에서 다른 락을 잡지 않는다).
 /// ★R1F-US(M-1·③) **선점**: 미스(항목 없음·만료·시계 역행)면 IO **전에** `(now, 옛 값)` 으로 자리를 찍는다(`refresh_aliases` 와 같은 꼴) — 디스크가 멈춰도 그 폴더는 60초에 요청 하나만 묶이고, 그동안 다른 호출은 옛 값을
-/// 받는다(처음 보는 폴더는 `Unread` = '아직 모름' = 판정 불가 = 사용 중 — 신원 없음 확정(`NoLogin`)이 아니다).
+/// 받는다(처음 보는 폴더는 `Unread` = '아직 모름' = 판정 불가 — 신원 없음 확정(`NoLogin`)이 아니다 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4).
 /// ★R1F-US(m-2·ⓐ) **일시 실패 내성**: 신원 파일은 있는데(메타 성공) 이번 판독·파싱만 실패했으면 직전 신원을 **한 주기(60초)만** 더 쓴다(`Known` 유지) — 연속 실패가 이어지면 다음 주기에는 `Unread`(무한 연장 없음).
 /// 파일이 없어졌거나 `oauthAccount` 가 없는 것(신원 없음 **확정**)은 즉시 `NoLogin` — 읽지 못한 것이 아니다(보정).
 pub(crate) fn folder_identity_state(daemon: &Arc<Daemon>, home: Option<&Path>, folder: &str, now: f64) -> FolderWho {
@@ -2585,7 +2585,7 @@ pub(crate) fn folder_identity_state(daemon: &Arc<Daemon>, home: Option<&Path>, f
     state
 }
 
-/// ★R1F-US(M-1·①) **판독 금지** 조회 — IO 0 · stat 0(캐시 락 한 번 · 메모리뿐). 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None(= 판정 불가 = 사용 중으로 취급 — 실패 방향은 경보 유지).
+/// ★R1F-US(M-1·①) **판독 금지** 조회 — IO 0 · stat 0(캐시 락 한 번 · 메모리뿐). 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None(= 판정 불가 — 경보는 관측 나이가 상한 안일 때만 사용 중으로 친다 · 1.1.22 N4).
 /// 워치독(경보 틱)이 부르는 신원 표는 이것만 쓴다. 캐시에 쓰지 않는다(계측·항목 무변).
 fn peek_folder_ident(daemon: &Arc<Daemon>, folder: &str) -> Option<String> {
     peek_folder_state(daemon, folder).account().map(str::to_string)
@@ -2662,7 +2662,7 @@ pub(crate) fn seat_identity_view_in(daemon: &Arc<Daemon>, home: Option<&Path>, n
     assemble_seat_view(rows, by_folder)
 }
 
-/// ★R1F-US(M-1) **캐시 전용** 신원 표 — 워치독(경보 틱) 전용. 파일을 열지도 stat 하지도 않는다(IO 0): 폴더마다 [`peek_folder_ident`] 로 캐시의 **마지막 값**(만료됐어도)을 쓰고 항목이 없으면 None(= 판정 불가 = 사용 중)이다.
+/// ★R1F-US(M-1) **캐시 전용** 신원 표 — 워치독(경보 틱) 전용. 파일을 열지도 stat 하지도 않는다(IO 0): 폴더마다 [`peek_folder_ident`] 로 캐시의 **마지막 값**(만료됐어도)을 쓰고 항목이 없으면 None(= 판정 불가 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4)이다.
 /// 락 순서: surfaces(복사만) → 해제 → 캐시 락(순간 · 메모리뿐) — 겹쳐 쥐는 락 쌍이 없다. 캐시를 채우는 것은 상태줄 보고와 RPC 의 읽기-통과 조회다 · 이 함수는 캐시에 쓰지도 않는다(계측·항목·prune 무변).
 pub fn seat_identity_view_cached(daemon: &Arc<Daemon>) -> SeatIdentityView {
     let Some(rows) = collect_seat_rows(daemon) else {
@@ -2718,7 +2718,7 @@ fn assemble_seat_view(rows: Vec<SeatRow>, by_folder: BTreeMap<String, Option<Str
     }
 }
 
-/// ★순수: 이 계정이 **지금 쓰이는가**(계정 축 `in_use`) — Some(true)/Some(false)/None(판정 불가). 판정 불가는 경보 쪽에서 '사용 중'으로 읽는다.
+/// ★순수: 이 계정이 **지금 쓰이는가**(계정 축 `in_use`) — Some(true)/Some(false)/None(판정 불가). 판정 불가는 경보 쪽에서 관측 나이가 상한 안일 때만 '사용 중'으로 읽는다(1.1.22 N4 · [`alert_eligible`]).
 ///   · claude: 현재 신원이 이 계정인 살아 있는 claude 좌석이 있으면 Some(true)(다른 좌석이 모름이어도 — 참이 이긴다). 없고 살아 있는 claude 좌석 중
 ///     폴더 미상 또는 신원 판독 실패가 하나라도 있으면 **모든 claude 계정에 None**. 전부 판독됐고 아무도 이 계정이 아니면 Some(false) ·
 ///     살아 있는 claude 좌석이 0개여도 Some(false).
@@ -4880,7 +4880,7 @@ mod tests {
         /// 신원 판독 불가(사용 중 모름): 상한(1800초) 안에서는 경보를 유지하고, 상한을 넘으면 다시 내지 않고 `stale` 로 1회 해소한다
         /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀은 +1801초에도 REMIND 를 다시 냈다 = 몇 시간 된 값이 30분마다 새 경보).
         #[test]
-        fn b3_unreadable_identity_keeps_the_account_alert() {
+        fn b3_unreadable_identity_account_alert_resolves_stale_past_the_limit() {
             let (d, dir, home, f) = b3_fixture("s3");
             let cfg = crate::alerts::AlertConfig::default();
             let mut fired: HashMap<String, f64> = HashMap::new();
@@ -4923,7 +4923,7 @@ mod tests {
             assert_eq!(account_alerts(&d2, seq0, KEY_A), 0, "사용 중이 아닌 2시간 전 복원값이 발화했다");
             assert!(b3_resolved(&d2, seq0).is_empty(), "발화한 적 없는 키에 해소 알림이 나갔다");
             let _seat = b3_seat(&d2, "worker-b3-r", "claude", Some(&f));
-            // ★R1F-US: 워치독은 캐시만 본다 — 좌석 폴더의 현재 신원(A)을 읽기-통과 조회로 먼저 실어, '일치하는 좌석이 있어서 발화'를 검체가 계속 본다(캐시가 비었어도 판정 불가 = 사용 중이라 발화는 하지만 이유가 다르다).
+            // ★R1F-US: 워치독은 캐시만 본다 — 좌석 폴더의 현재 신원(A)을 읽기-통과 조회로 먼저 실어, '일치하는 좌석이 있어서 발화'를 검체가 계속 본다(캐시가 비었어도 이 값은 상한 안이라 판정 불가로도 발화는 하지만 이유가 다르다 · 1.1.22 N4).
             assert_eq!(seat_identity_view_in(&d2, Some(&home), t0 + 30.0).current_for(_seat.id), Some("u-b3-a"), "전제: 좌석 폴더의 현재 신원이 캐시에 실렸다");
             crate::governance::check_alerts_with(&d2, &mut fired, &cfg, t0 + 31.0);
             assert_eq!(account_alerts(&d2, seq0, KEY_A), 1, "그 계정을 쓰는 좌석이 있는데 복원값이 발화하지 않았다");
@@ -6684,7 +6684,7 @@ mod tests {
         }
 
         /// 캐시가 데워진 뒤에는 읽기-통과 스냅샷과 캐시 전용 스냅샷이 **같은 입력**을 낸다(좌석 축·계정 축 값·메타 · 붙들 키) — 두 진입점이 갈라지지 않는다.
-        /// 계정 B(좌석이 쓰지 않는 로그인 · 관측 3000초 전 97%)는 신선도 규칙으로 빠져 붙들 키가 된다 — 캐시가 비었다면(= 신원을 몰랐다면) B 는 '판정 불가 = 사용 중'으로 적격이 되어 두 스냅샷이 갈라진다.
+        /// 계정 B(좌석이 쓰지 않는 로그인 · 관측 3000초 전 97%)는 신선도 규칙으로 빠져 붙들 키가 된다 — 캐시가 비었다면(= 신원을 몰랐다면) B 는 판정 불가가 되는데, 1.1.22 N4 부터 판정 불가도 상한(1800초) 밖이면 부적격이라 이 갈림은 더 생기지 않는다(종전 = '판정 불가 = 사용 중'으로 적격이 되어 갈라졌다).
         #[test]
         fn r1f_cached_and_read_through_snapshots_agree_once_the_cache_is_warm() {
             let (d, dir, home, f) = b3_fixture("r1p");

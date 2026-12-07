@@ -252,8 +252,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   ★옮긴 근거 7(TICKET=cysr-1122-integ3 r4 · master#107917de 7 · handlers 7c2799f3… → 547ebc46bfa0b99a… · state.rs 그대로):
   //   · 바뀐 것 = parked_digest_head_char 의 지울 표에서 U+200C·U+200D 를 뺌(ZWNJ 철자·ZWJ 이모지 보존 · 표 1줄) + 주석 · 시험 1(같은 시험에 보존 단언 2)
   //     · 새·사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 = 7fa7bfc5e 바이트 동일(같은 대조).
+  //   ★옮긴 근거 8(TICKET=cysr-1122-v0154-low · master#86496146 BLOCK · handlers 547ebc46… → 87251f7f271a401f… · state.rs 그대로 f62c7584…):
+  //   · 함수 단위(de50011f7 → 이 가지 머리): 바뀐 곳 = dispatch_method 안 주석 1줄(:12671 · 「판정 불가」 뜻 고침) + mod tests 안
+  //     b3_seat_axis_carryover…(이름 바꿈 · 「판정 불가」 갈래 단언 2 · docstring) · b3_status_polling_does_not_restat_the_identity_file docstring 1줄
+  //     · 새·사라진 함수 0 · 주석 아닌 제품 줄 0 · 쓰기 부름 0.
+  //   · `"surface.send_text" => {` 갈래 = de50011f7 바이트 동일(같은 대조 · 55,500자 · sha256 d8eb4147…) → 사람 쓰기 길 무접촉.
+  //   · ⚠ fix/1122-v0154-deliver 도 이 줄을 옮긴다 — 통합 머리에서 handlers.rs·state.rs 두 값을 다시 재어 한 번에 옮긴다(master 검수 기록).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "547ebc46bfa0b99aebcc83ab4a8e599d368dda9594ece1fc4baa9f1c24eed01f",
+    "src/bin/cysd/handlers.rs": "87251f7f271a401f58c00313d5287bd2af4a7f00681f92e8bec43236041e459f",
     "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

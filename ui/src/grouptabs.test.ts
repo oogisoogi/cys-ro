@@ -138,10 +138,11 @@ describe("저장값 정규화", () => {
 describe("보기 트리 — ws.tree 를 바꾸지 않는 파생", () => {
   const pane = (sid: number): LayoutNode => ({ type: "pane", sid });
   const roles = new Map<number, string>([[1, "master"], [2, "cso"], [3, "worker"], [4, "worker-2"], [5, "worker-3"]]);
+  // (cysr-1122-cso-seat · 박사님 결정 12-07) 왼쪽 기둥 = master 하나 · cso 는 워커 줄 맨 오른쪽(옛 꼴 = 왼쪽 기둥 master:cso 4:1).
   const tree: LayoutNode = {
     type: "split", dir: "row", ratio: 0.3,
-    a: { type: "split", dir: "col", ratio: 0.8, a: pane(1), b: pane(2) },
-    b: { type: "split", dir: "row", ratio: 1 / 3, a: pane(3), b: { type: "split", dir: "row", ratio: 0.5, a: pane(4), b: pane(5) } },
+    a: pane(1),
+    b: { type: "split", dir: "row", ratio: 1 / 4, a: pane(3), b: { type: "split", dir: "row", ratio: 1 / 3, a: pane(4), b: { type: "split", dir: "row", ratio: 0.5, a: pane(5), b: pane(2) } } },
   };
   const sids = (n: LayoutNode | null, out: number[] = []): number[] => {
     if (!n) return out;
@@ -156,13 +157,13 @@ describe("보기 트리 — ws.tree 를 바꾸지 않는 파생", () => {
     const before = JSON.stringify(tree);
     const v = viewTree(tree, roles, [4], 0.25)!;
     expect(JSON.stringify(tree)).toBe(before);
-    expect(sids(v)).toEqual([1, 2, 3, 5]);
+    expect(sids(v)).toEqual([1, 3, 5, 2]);
     expect(v.type === "split" && v.ratio).toBe(0.3);
     const right = v.type === "split" ? v.b : null;
-    expect(right?.type === "split" && right.ratio).toBe(0.5);
+    expect(right?.type === "split" && right.ratio).toBe(1 / 3);
   });
   test("역할 표가 없으면(목록 전) 그 자리에서 잘라낸다", () => {
-    expect(sids(viewTree(tree, undefined, [3, 4], 0.25))).toEqual([1, 2, 5]);
+    expect(sids(viewTree(tree, undefined, [3, 4], 0.25))).toEqual([1, 5, 2]);
   });
   test("빈 트리 = null", () => {
     expect(viewTree(null, roles, [1], 0.25)).toBeNull();

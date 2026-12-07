@@ -9976,6 +9976,20 @@ pub(crate) struct PromptObs {
     /// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver) 창 폭(칸) — `screen` 과 **같은 파서 잠금**에서 읽는다(0 = 안 읽음).
     /// [`cys::readiness::clipped_placeholder_render`] 만 쓴다(잘림은 오른쪽 끝에서 일어난다).
     pub(crate) pane_cols: u16,
+    /// ★1.1.22 N2 E(codex r1 ① · master#13caf028) 커서 뒤 글자가 **전부 흐림(SGR 2)** 인가 — [`after_cursor_dim_of`] 를 `screen` 과 같은 파서 잠금에서
+    /// (`None` = 커서 뒤 글자 없음·커서 화면 밖). 잘린 안내 문구 인정([`clipped_layout_placeholder`])만 쓴다.
+    pub(crate) after_cursor_dim: Option<bool>,
+}
+
+/// ★1.1.22 N2 잘린 안내 문구를 이 프레임에서 인정할 글 — [`cys::readiness::clipped_placeholder_render`] + **흐림 조건**(E).
+/// 실물 codex-cli 0.167.0 23칸 PTY 실측: 안내 문구는 `ESC[2m` 흐림으로 그려지고(`› ESC[2mAsk Codex to do anyt`), 사람이 같은 글자를 치면
+/// 보통 굵기(`ESC[22m`)다 — 그래서 사람이 안내 문구 앞머리를 똑같이 치고 커서를 맨 앞으로 옮긴 초안(계수 0 · 재시작 뒤)은 여기서 갈린다.
+/// 큐 레이아웃 축·진단 입력줄 가시성이 같은 함수를 쓴다(진단 = 틱).
+pub(crate) fn clipped_layout_placeholder(obs: &PromptObs, marker: &str, placeholder: Option<&str>) -> Option<String> {
+    if obs.after_cursor_dim != Some(true) {
+        return None;
+    }
+    cys::readiness::clipped_placeholder_render(&obs.layout_screen, marker, placeholder, obs.pane_cols)
 }
 
 impl PromptObs {
@@ -10609,6 +10623,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
             alt_screen,
             block: None,
             pane_cols: cols,
+            after_cursor_dim: None,
         };
     }
     let before_all = screen.contents_between(cr, 0, cr, cc);
@@ -10643,6 +10658,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
     } else {
         None
     };
+    let after_cursor_dim = after_cursor_dim_of(screen, cr, cc); // ★1.1.22 N2 E: 같은 파서 잠금(한 프레임)
     drop(p);
     let (quiet_secs, alt_screen, output_gen_after) = observe_tail(s);
     PromptObs {
@@ -10659,6 +10675,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
         alt_screen,
         block,
         pane_cols: cols,
+        after_cursor_dim,
     }
 }
 
@@ -10943,7 +10960,7 @@ fn prompt_gate_input_with_approval(
     let quiet = queue_quiet_secs();
     // ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver · 원작자 0.15.3 U1 재구현): 좁은 창이 오른쪽 끝에서 자른 안내 문구를 **이 프레임의 폭**으로
     //   증명했을 때만 그 잘린 글이 레이아웃 축에서 안내 문구를 대신한다. 입력 축·그 밖 판독은 선언 문구 그대로. 증명 없음 = 선언 문구 = 종전 거부.
-    let clipped_placeholder = cys::readiness::clipped_placeholder_render(&obs.layout_screen, marker, placeholder, obs.pane_cols);
+    let clipped_placeholder = clipped_layout_placeholder(obs, marker, placeholder);
     let layout_placeholder = clipped_placeholder.as_deref().or(placeholder);
     PromptGateInput {
         marker_seen: obs.marker_seen,
@@ -11170,7 +11187,10 @@ pub(crate) fn seat_screen_probe_with(
             let marker = tick_prompt_marker(&markers, cursor_row, &contents).unwrap_or("");
             let rows_joined = rows_text.join("\n");
             // ★1.1.22 N2: 틱([`prompt_gate_input_with_approval`])과 같은 잘림 대입 — 진단 = 틱 계약(A3).
-            let clipped = cys::readiness::clipped_placeholder_render(&rows_joined, marker, placeholder.as_deref(), cols);
+            //   흐림 조건(E)도 틱과 같다 — 같은 잠금에서 뜬 `after_cursor_dim`.
+            let clipped = (after_cursor_dim == Some(true))
+                .then(|| cys::readiness::clipped_placeholder_render(&rows_joined, marker, placeholder.as_deref(), cols))
+                .flatten();
             cys::readiness::composer_layout_why(
                 &rows_joined,
                 marker,
@@ -26536,23 +26556,30 @@ mod tests {
         // ── 계속 막혀야 하는 대조군(고치기 전후 같음) ──
         let (d, why) = run(23, &frame("› fix the failing test", &[]), 5, 0, "[n2] 사람 글 · 창 끝");
         assert!(!d && why.starts_with("alt_screen"), "초안(문구 아닌 글)이 창 끝에 닿아도 막혀야: delivered={d} why={why}");
-        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, 12, "[n2] 사람 몫 계수");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 12, "[n2] 사람 몫 계수");
         assert!(!d, "사람이 친 바이트가 남아 있으면 잘린 문구 꼴이어도 막혀야: why={why}");
-        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &["• Working (1s •", "  esc to interrupt)"]), 5, 0, "[n2] 작업 중");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &["• Working (1s •", "  esc to interrupt)"]), 5, 0, "[n2] 작업 중");
         assert!(!d && why.starts_with("busy"), "작업 중 프레임: delivered={d} why={why}");
-        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &["• Working (1s • esc to", "  interrupt)"]), 0, 0, "[n2] 출력 중");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &["• Working (1s • esc to", "  interrupt)"]), 0, 0, "[n2] 출력 중");
         assert!(!d, "출력이 흐르는 프레임(정적 아님): why={why}");
-        let (d, why) = run(110, &frame("› Ask Codex to do anyt", &[]), 5, 0, "[n2] 넓은 창 잘린 꼴");
+        let (d, why) = run(110, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 0, "[n2] 넓은 창 잘린 꼴");
         assert!(!d && why.starts_with("alt_screen"), "넓은 창에서 창 끝에 닿지 않은 앞머리 = 사람 글: delivered={d} why={why}");
         let (d, why) = run(110, &frame("› fix the failing test", &[]), 5, 0, "[n2] 넓은 창 문구 아닌 글");
         assert!(!d && why.starts_with("alt_screen"), "넓은 창의 문구 아닌 글: delivered={d} why={why}");
-        let (d, why) = run(10, &[" ", "› Ask Code", " "], 5, 0, "[n2] 8글자 미만 앞머리");
+        let (d, why) = run(10, &[" ", "› \x1b[2mAsk Code\x1b[22m", " "], 5, 0, "[n2] 8글자 미만 앞머리");
         assert!(!d && why.starts_with("alt_screen"), "창 끝이어도 8글자 미만 앞머리(사람이 칠 수 있는 낱말)는 막혀야: delivered={d} why={why}");
+        // E(codex r1 ①): 사람이 안내 문구 앞머리를 **똑같이** 쳐 창 끝에 닿고 커서를 맨 앞(col 2)으로 옮긴 초안 · 계수 0(재시작 뒤) — 흐림이 아니라 막힘
+        //   (실물 codex-cli 0.167.0: 안내 문구 = ESC[2m · 사람 글 = ESC[22m)
+        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, 0, "[n2] 사람이 친 같은 글");
+        assert!(!d && why.starts_with("alt_screen"), "흐림이 아닌 같은 글자(사람 초안)를 안내 문구로 읽었다: delivered={d} why={why}");
+        // D(codex r1 ②): 작업 중 낱말 없이 출력만 흐르는 프레임(정적 0초) — 정적 AND 만으로 막혀야
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 0, 0, "[n2] 출력 중 · 낱말 없음");
+        assert!(!d && why.starts_with("alt_screen"), "Working 낱말 없는 출력 중 프레임: delivered={d} why={why}");
         // ── 대조군: 넓힌 창의 온전한 문구는 고치기 전후 모두 배달 ──
-        let (d, why) = run(110, &frame("› Ask Codex to do anything", &[]), 5, 0, "[n2] 넓힌 창");
+        let (d, why) = run(110, &frame("› \x1b[2mAsk Codex to do anything\x1b[22m", &[]), 5, 0, "[n2] 넓힌 창");
         assert!(d, "넓힌 창의 온전한 문구는 배달돼야: {why}");
         // ── 결함: 좁은 창 · 오른쪽 끝에서 잘린 문구 · 유휴·정적 ──
-        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, 0, "[n2] 좁은 창");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 0, "[n2] 좁은 창");
         assert!(d, "좁은 codex 창(원작자 실측 615 프레임)은 배달돼야; blocked_reason={why}");
         // 진단 = 틱(A3 계약): 같은 좁은 프레임에서 진단의 레이아웃 판독도 「ok」 · 사람 글 프레임은 「ok」 아님(대조군).
         //   배달된 본문은 시험 좌석 PTY 의 메아리로 화면을 바꾸므로 진단은 **새로 칠한** 프레임(배달 없음)에서 잰다. 정의는 틱과 같은 것
@@ -26565,9 +26592,10 @@ mod tests {
             quiet_since(&s, 5);
             super::queue_block_diag_with(&daemon, &s, &defs).layout_why
         };
-        assert_eq!(diag_of(23, &frame("› Ask Codex to do anyt", &[])), Some("ok"), "진단이 틱과 달리 잘린 문구를 못 알아봤다");
+        assert_eq!(diag_of(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), Some("ok"), "진단이 틱과 달리 잘린 문구를 못 알아봤다");
         assert_ne!(diag_of(23, &frame("› fix the failing test", &[])), Some("ok"), "사람 글 프레임을 진단이 빈 입력줄로 읽었다");
-        assert_ne!(diag_of(110, &frame("› Ask Codex to do anyt", &[])), Some("ok"), "넓은 창의 잘린 꼴을 진단이 빈 입력줄로 읽었다");
+        assert_ne!(diag_of(110, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), Some("ok"), "넓은 창의 잘린 꼴을 진단이 빈 입력줄로 읽었다");
+        assert_ne!(diag_of(23, &frame("› Ask Codex to do anyt", &[])), Some("ok"), "흐림 아닌 같은 글자를 진단이 빈 입력줄로 읽었다");
     }
 
     /// ★1.1.22 N2(D1-B · 원작자 `2b2c3a643` 문장): `alt_screen` 해결 안내 — 전경이 에이전트인 갈래에만 「Codex 이고 창이 27칸보다 좁다면」 문장이 붙고,
@@ -26958,6 +26986,7 @@ mod tests {
             alt_screen: true,
             block: None,
             pane_cols: 0,
+            after_cursor_dim: None,
         };
         for knob in ["1", "3", "30"] {
             let _knob = QueueEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", knob)]);
@@ -27327,6 +27356,7 @@ mod tests {
             alt_screen: alt,
             block: None,
             pane_cols: 0,
+            after_cursor_dim: None,
         };
         let b = |w: &'static str| PromptGate::Blocked(w);
         let cases: Vec<(&str, PromptGate, super::PromptObs, bool, crate::repaint::ScreenObs)> = vec![
@@ -34485,6 +34515,7 @@ mod tests {
             alt_screen: false,
             block: None,
             pane_cols: 0,
+            after_cursor_dim: None,
         };
         assert_eq!(input_line_visibility(&base(), None), (Some(false), Some(false)));
         let mut o = base();
@@ -34545,6 +34576,7 @@ mod tests {
             alt_screen: false,
             block: None,
             pane_cols: 0,
+            after_cursor_dim: None,
         }
     }
 

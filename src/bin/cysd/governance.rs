@@ -11271,7 +11271,10 @@ pub(crate) fn input_line_visibility(
                 Some(true)
             } else {
                 // ★(1.1.11 · WINQ-2 동형 ⓐ) stale 리셋과 같은 재료(물리 행) — 진단 = 리셋 술어 계약 유지.
-                composer_rest_empty(&obs.layout_screen, &obs.marker, placeholder, (before.as_str(), after.as_str())).map(|empty| !empty)
+                // ★1.1.22 N2 Q2′(master#13caf028): 좁은 창의 잘린 안내 문구도 틱과 같은 판정으로 안내 문구 행으로 본다(넓은 창 온전한 문구와 같은 진단).
+                let clipped = clipped_layout_placeholder(obs, &obs.marker, placeholder);
+                composer_rest_empty(&obs.layout_screen, &obs.marker, clipped.as_deref().or(placeholder), (before.as_str(), after.as_str()))
+                    .map(|empty| !empty)
             };
             (draft_visible, Some(!after.trim().is_empty()))
         }
@@ -26596,6 +26599,15 @@ mod tests {
         assert_ne!(diag_of(23, &frame("› fix the failing test", &[])), Some("ok"), "사람 글 프레임을 진단이 빈 입력줄로 읽었다");
         assert_ne!(diag_of(110, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), Some("ok"), "넓은 창의 잘린 꼴을 진단이 빈 입력줄로 읽었다");
         assert_ne!(diag_of(23, &frame("› Ask Codex to do anyt", &[])), Some("ok"), "흐림 아닌 같은 글자를 진단이 빈 입력줄로 읽었다");
+        // Q2′(master#13caf028): 진단 입력줄 가시성 — 좁은 창 잘린 안내 문구 = 넓은 창 온전한 문구와 같은 (초안 안 보임, 커서 뒤 글자 있음) · 사람 글은 초안 보임
+        let vis_of = |cols: u16, lines: &[&str]| {
+            let _ = diag_of(cols, lines);
+            super::seat_input_line_visibility_with(&s, &defs)
+        };
+        let wide = vis_of(110, &frame("› \x1b[2mAsk Codex to do anything\x1b[22m", &[]));
+        assert_eq!(wide, (Some(false), Some(true)), "premise: wide full placeholder");
+        assert_eq!(vis_of(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), wide, "좁은 창 잘린 문구를 진단이 초안으로 적었다");
+        assert_eq!(vis_of(23, &frame("› Ask Codex to do anyt", &[])).0, Some(true), "사람이 친 같은 글자는 초안 보임");
     }
 
     /// ★1.1.22 N2(D1-B · 원작자 `2b2c3a643` 문장): `alt_screen` 해결 안내 — 전경이 에이전트인 갈래에만 「Codex 이고 창이 27칸보다 좁다면」 문장이 붙고,

@@ -25970,12 +25970,30 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
     }
     let mut script = rest[..end].trim_start_matches(['"', '\'']).to_string();
     // ★카드 4(v0152-gate · codex 1R R-5): 우리 writer 가 낸 작은따옴표 낱말(`'/a/it'"'"'s/…'`)은 풀어서 본다.
+    let mut single_quoted_word = false;
     if rest.starts_with('\'') && after.starts_with('\'') {
         if let Some(p) = cys::pack::posix_unquote_ours(&format!("{}'", &rest[..end])) {
             script = p;
+            single_quoted_word = true;
         }
     }
     let script = script.as_str();
+    // ④ N5 ⓖ1(TICKET=cysr-1122-v0154-low · 부록 A A4): unix 셸(`sh -c`)이 **그 경로를 한 낱말 글자 그대로** 읽는 줄만 인정한다.
+    //   무인용 토큰에 늘 깨지는 글자(빈칸·`'`·`;` 등 = 우리 writer 가 반드시 따옴표를 붙이는 글자)가 있으면 셸은 쪼개거나 해석해
+    //   rc 127 — 그 줄을 「등록」 으로 읽으면 CLI 가 지침을 건너뛰어 0회 주입. 큰따옴표 안 백틱·`"` 는 글자 그대로가 아니고 `\` 는 뒤 글자에 따라 갈린다(보수 = 미인정).
+    //   미인정 = CLI 1회 주입(무해 쪽). Windows 판정은 무변경(writer = 늘 큰따옴표 꼴 · 정슬래시).
+    if !cfg!(windows) {
+        let unrunnable = if rest.starts_with('"') {
+            !after.starts_with('"') || script.contains(['`', '"', '\\'])
+        } else if rest.starts_with('\'') {
+            !single_quoted_word // 닫히지 않았거나 우리 꼴로 풀리지 않는 작은따옴표 = 셸 문법 오류·다른 글자
+        } else {
+            script.chars().any(|c| cys::pack::HOOK_PATH_ALWAYS_BROKEN.contains(c))
+        };
+        if unrunnable {
+            return None;
+        }
+    }
     // ③ 전개되지 않은 셸 변수가 **경로 토큰에** 있으면 검증 불가 = 미인정(강등 = CLI 1회 주입 = 무해 쪽).
     if script.contains('$') {
         return None;
@@ -50447,6 +50465,73 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// ★N5 ⓖ1(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4): 셸이 그 경로로 돌리지 못하는 줄(무인용 빈칸 등)을
+    /// 「등록됨」으로 읽으면 CLI 가 지침을 건너뛰고 훅은 rc 127 = 지침 0회. 따옴표 꼴(우리 writer)은 그대로 인정한다.
+    #[cfg(unix)]
+    #[test]
+    fn n5_g1_unrunnable_unquoted_path_not_registered() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("cys-n5g1-{}-{nonce}", std::process::id()));
+        let mut failures: Vec<String> = Vec::new();
+        // (폴더 이름, 무인용 줄 인정 기대) — 늘 깨지는 글자 = 미인정 · 한글·`#`·`!` = 셸이 글자 그대로 = 인정(대조군).
+        for (dir, unquoted_ok) in [
+            ("a b", false), ("it's", false), ("a<b", false), ("a|b", false), ("a;b", false), ("a&b", false),
+            ("a(b)", false), ("홍길동", true), ("a#b", true), ("a!b", true), ("plain", true),
+        ] {
+            let hooks = td.join(dir).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let script = hooks.join("session-start.sh");
+            std::fs::write(&script, "#!/bin/sh\n").unwrap();
+            std::fs::write(hooks.join("_lib.sh"), "# lib\n").unwrap();
+            let s = script.to_str().unwrap();
+            let word = cys::pack::hook_path_word(&script).unwrap();
+            let want_unquoted = unquoted_ok.then(|| script.clone());
+            for (command, want) in [
+                (format!("sh {s}"), want_unquoted.clone()),
+                (format!("sh {s} --lane dept"), want_unquoted.clone()),
+                (format!("env CYS_PACK_DIR=/x bash {s}"), want_unquoted.clone()),
+                // 우리 writer 가 내는 꼴 = 늘 인정(빈칸이면 작은따옴표 · 아니면 글자 그대로)
+                (format!("sh {word}"), Some(script.clone())),
+                (format!("sh {word} \"$CLAUDE_PROJECT_DIR\""), Some(script.clone())),
+            ] {
+                let actual = registered_pack_session_start_hook(&command);
+                if actual != want {
+                    failures.push(format!("{command:?}: actual={actual:?} want={want:?}"));
+                }
+            }
+            // 큰따옴표 꼴: 빈칸·`;`·`(` 은 셸이 한 낱말로 읽음 = 인정 · `"`·`\`·백틱 = 글자 그대로가 아님 = 미인정
+            if !dir.contains(['"', '\\', '`', '$']) {
+                let dq = format!("bash \"{s}\"");
+                if registered_pack_session_start_hook(&dq).as_deref() != Some(script.as_path()) {
+                    failures.push(format!("{dq:?}: 큰따옴표 정상 꼴을 미인정"));
+                }
+            }
+        }
+        // 닫히지 않은 따옴표 = 셸 문법 오류(경로 글자와 무관) = 미인정
+        let plain = td.join("plain").join("hooks").join("session-start.sh");
+        for command in [format!("sh '{}", plain.display()), format!("bash \"{}", plain.display())] {
+            let actual = registered_pack_session_start_hook(&command);
+            if actual.is_some() {
+                failures.push(format!("{command:?}: actual={actual:?} — 닫히지 않은 따옴표를 인정"));
+            }
+        }
+        for dir in ["a`b", "a\\b"] {
+            let hooks = td.join(dir).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let script = hooks.join("session-start.sh");
+            std::fs::write(&script, "#!/bin/sh\n").unwrap();
+            std::fs::write(hooks.join("_lib.sh"), "# lib\n").unwrap();
+            let dq = format!("bash \"{}\"", script.display());
+            let actual = registered_pack_session_start_hook(&dq);
+            if actual.is_some() {
+                failures.push(format!("{dq:?}: actual={actual:?} — 큰따옴표 안 백틱·역슬래시(보수 미인정)를 인정"));
+            }
+        }
+        std::fs::remove_dir_all(&td).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// 성찰2 major ③: 선언만 믿으면 좌석별 설정 누락에서 디렉티브가 0회 주입된다.
     /// r6 · ②(master#7c13ef70 · codex 5R 3 짝): 팩 경로 거부 = 정확 일치 없음 — `"command": ""` 하나로 「등록」 거짓 참이 나지 않는다.
     #[test]
@@ -50468,9 +50553,13 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
         let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap();
+        // ★N5 ⓖ1(TICKET=cysr-1122-v0154-low): 무인용 `sh …/department pack/…` 는 unix 셸이 빈칸에서 쪼개 rc 127 — 종전 이 표는
+        //   그 줄을 「등록」 으로 핀했다(옛 결함). unix = 미등록(CLI 1회 주입) · Windows 판정은 무변경.
+        let unquoted_space = format!("sh {}", script.display());
+        let unquoted_root = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": unquoted_space}]}]}});
+        assert_eq!(session_start_hook_registered(Some(&unquoted_root)), Some(!cfg!(unix)), "{unquoted_root}");
         for command in [
             exact,
-            format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
             format!("  sh '{}'  ", script.display()),
             format!("bash \"{}\"", script.to_string_lossy().replace('\\', "/")),

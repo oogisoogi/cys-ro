@@ -559,5 +559,80 @@ class InterpretCheck(_PackEnv):
         self.assertIn("127", why)
 
 
+@unittest.skipIf(os.name == "nt", "unix 훅 명령 꼴")
+class DeptMigrateQuoteN5(unittest.TestCase):
+    """N5 ⓖ2(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4): 부서 이주 도구(`javis_dept_migrate.py`)가 아직 무인용
+    `sh <경로>` 를 써서 빈칸 HOME 의 부서 좌석 role-bootstrap 훅이 rc 127 — preflight 와 같은 `hook_path_word` 규칙으로.
+    격리 = 임시 HOME(빈칸) + env 를 비운 자식 프로세스(CYS_*·CMUX_* 없음)."""
+
+    def _run(self, home, *args):
+        main_pack = os.path.join(home, ".cys", "pack")
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CYS_PACK_DIR": main_pack, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, "-B", os.path.join(BIN, "javis_dept_migrate.py")] + list(args),
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def _make_home(self, name):
+        root = tempfile.mkdtemp(prefix="n5g2-")
+        self.addCleanup(shutil.rmtree, root, True)
+        home = os.path.join(root, name)
+        main_pack = os.path.join(home, ".cys", "pack")
+        dept_pack = os.path.join(home, ".cys", "pack-dept-dept-1")
+        for pack in (main_pack, dept_pack):
+            for rel in ("hooks/role-bootstrap.sh", "hooks/role-bootstrap-legacy.sh", "hooks/_lib.sh",
+                        "bin/javis_bootstrap.py", "bin/javis_detect.py"):
+                p = os.path.join(pack, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("echo RB_RAN\n" if rel.endswith("role-bootstrap.sh") else "# stub\n")
+        acct = os.path.join(home, ".cys", "claude-default-dept-1")
+        os.makedirs(acct)
+        settings = os.path.join(acct, "settings.json")
+        with open(settings, "w", encoding="utf-8") as f:
+            f.write("{}")
+        return home, dept_pack, settings
+
+    @staticmethod
+    def _cmds(settings):
+        with open(settings, encoding="utf-8") as f:
+            data = json.load(f)
+        return [h["command"] for e in data.get("hooks", {}).get("UserPromptSubmit", []) for h in e.get("hooks", [])]
+
+    def test_space_home_registered_hook_runs(self):
+        """빈칸·작은따옴표 HOME: 이주 도구가 쓴 줄이 실제 `/bin/sh -c` 로 돌고(rc 0) preflight writer 와 바이트 같다."""
+        for name in ("h ome", "it's"):
+            home, dept_pack, settings = self._make_home(name)
+            r = self._run(home, "--fix")
+            cmds = self._cmds(settings)
+            want = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+            self.assertEqual(cmds, [want], "%s: %s" % (name, r.stdout + r.stderr))
+            run = subprocess.run(["/bin/sh", "-c", cmds[0]], capture_output=True, text=True, timeout=10)
+            self.assertEqual((run.returncode, run.stdout.strip()), (0, "RB_RAN"), "%s: %r" % (name, run.stderr))
+
+    def test_plain_home_bytes_unchanged_and_idempotent(self):
+        """대조군 ①: 빈칸 없는 HOME(ASCII·한글) = 종전과 바이트 같은 `sh <경로>` · ② 두 번 돌려 파일 바이트 같음(엎치락뒤치락 0)."""
+        for name in ("plain", "홍길동"):
+            home, dept_pack, settings = self._make_home(name)
+            self._run(home, "--fix")
+            self.assertEqual(self._cmds(settings), ["sh " + os.path.join(dept_pack, "hooks", "role-bootstrap.sh")])
+            with open(settings, "rb") as f:
+                first = f.read()
+            self._run(home, "--fix")
+            with open(settings, "rb") as f:
+                self.assertEqual(f.read(), first, name)
+
+    def test_preflight_line_kept_not_replaced(self):
+        """대조군 ③: preflight 가 이미 쓴 따옴표 줄(빈칸 HOME)이 있으면 이주 도구는 「이미 등록됨」 — 지우고 무인용 줄로 바꾸지 않는다."""
+        home, dept_pack, settings = self._make_home("h ome")
+        line = "sh " + PF.hook_path_word(os.path.join(dept_pack, "hooks", "role-bootstrap.sh"))
+        with open(settings, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": line}]}]}}, f)
+        with open(settings, "rb") as f:
+            before = f.read()
+        r = self._run(home, "--fix", "--json")
+        with open(settings, "rb") as f:
+            self.assertEqual(f.read(), before, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["depts"][0]["hook"]["action"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

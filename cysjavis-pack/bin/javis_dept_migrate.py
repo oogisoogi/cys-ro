@@ -9,7 +9,7 @@
 
 집행(3대):
   ① ~/.cys/claude-*(basename에 'dept-') account config settings.json 에 UserPromptSubmit →
-     `sh <부서팩>/hooks/role-bootstrap.sh`(preflight `_cys_hook_cmd` 와 byte-identical) 등록.
+     `sh <부서팩>/hooks/role-bootstrap.sh`(경로 낱말 = preflight `hook_path_word` · `_cys_hook_cmd` 와 byte-identical) 등록.
   ② 부서 팩(~/.cys/pack-dept-<name>)에 hooks/role-bootstrap.sh · bin/javis_bootstrap.py 부재 시
      메인 팩(CYS_PACK_DIR|~/.cys/pack)에서 복사(훅 명령이 참조하는 실체 보장).
   ③ 부서 팩 directives/MASTER_DIRECTIVE.md 에 스테일 "[부서장 스코프 절대규칙]" §3 블록
@@ -61,11 +61,17 @@ CURRENT_DOCTRINE_MARK = "④-c"                      # 현행 교리 분기(D1 �
 
 def _hook_cmd(pack):
     """UserPromptSubmit 훅 명령 — preflight `_cys_hook_cmd("role-bootstrap.sh")` · Rust
-    role_bootstrap_hook_command 와 **byte-identical**(중복 등록 0). unix `sh <abs>` / win `bash "<정슬래시>"`."""
+    role_bootstrap_hook_command 와 **byte-identical**(중복 등록 0). unix `sh <hook_path_word>` / win `bash "<정슬래시>"`.
+
+    ★N5 ⓖ2(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4): unix 갈래가 종전 `"sh " + script`(무인용)라 빈칸 HOME 에서
+      부서 role-bootstrap 훅이 rc 127 이었고, preflight 가 쓴 따옴표 줄을 「불일치」로 지우고 죽은 줄로 바꿨다(엎치락뒤치락).
+      preflight `hook_path_word`(Rust `pack::hook_path_word` 와 golden 공유)를 그대로 쓴다 — 거부(`HookPathRefused`)는 호출부가
+      그 부서만 오류로 보고한다."""
     script = os.path.join(pack, "hooks", "role-bootstrap.sh")
     if os.name == "nt":
         return 'bash "%s"' % script.replace("\\", "/")
-    return "sh " + script
+    import javis_preflight as _pf          # 지연 import(선례 javis_formation·javis_mission) — 같은 팩 bin/
+    return "sh " + _pf.hook_path_word(script)
 
 
 def _dept_name(acct_basename):
@@ -330,10 +336,14 @@ def main(argv=None):
     had_error = False
     for acctdir, name in _discover_dept_configs():
         pack = _dept_pack(name)
-        cmd = _hook_cmd(pack)
         settings = os.path.join(acctdir, "settings.json")
         pack_files = _ensure_pack_files(pack, do_fix)   # 훅 실체 먼저 보장
-        h_action, h_detail = _register_hook(settings, cmd, do_fix)
+        try:
+            cmd = _hook_cmd(pack)
+        except ValueError as e:                         # HookPathRefused(제어 글자·비UTF-8 경로) — 이 부서만 오류
+            h_action, h_detail = "error", "훅 경로 거부 — 등록 안 함: %s" % e
+        else:
+            h_action, h_detail = _register_hook(settings, cmd, do_fix)
         d_action, d_detail = _migrate_directive(pack, do_fix)
         if (h_action == "error" or d_action == "error"
                 or any(ac == "error" for _, ac, _ in pack_files)):

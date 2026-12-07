@@ -1584,6 +1584,8 @@ fn collect_for(
         crate::governance::persist_topology(daemon);
     }
 
+    // ★N3: 이 결합 뒤 tail 의 fd 증명(갈아타면 새 결합의 증명 · 같은 경로면 유지 — `next_pin_proof`).
+    let proof_after = next_pin_proof(tails.get(&s.id).map(|t| (t.path.as_path(), t.pin_proof)), &path, pin_proof);
     // tail 상태 초기화/전환: 경로가 바뀌었으면 영속 오프셋(없으면 파일 끝 창)에서 새로 시작
     let need_reset = tails.get(&s.id).map(|t| t.path != path).unwrap_or(true);
     if need_reset {
@@ -1593,12 +1595,11 @@ fn collect_for(
         //   종전 임계 에지 게이트 재무장 줄은 clear 가드 v3 가 대체해 필드째 없다(handlers wired_into_all_paths 가 잔재 이름 부재를 단언).
         reattach_tail(daemon, tails, s.id, path.clone(), heuristic, now);
         if let Some(t) = tails.get_mut(&s.id) {
-            t.pin_proof = pin_proof;
+            t.pin_proof = proof_after;
         }
     } else if let Some(t) = tails.get_mut(&s.id) {
         t.heuristic = heuristic;
-        // 같은 파일에 다시 붙음 — 한 번 fd 로 증명된 파일은 이 좌석에서 계속 증명(재발견에서 lsof 가 잠깐 빗나가도 증명이 지워지지 않는다).
-        t.pin_proof = t.pin_proof || pin_proof;
+        t.pin_proof = proof_after;
         if heuristic {
             t.last_discovery = now;
         }
@@ -2189,6 +2190,16 @@ fn discover_session_file(s: &Arc<Surface>, agent: &str, bin: &str) -> Option<(Pa
             .map(|p| (p, true))
             .or_else(|| discover_codex_rollout(&cwd, s.created_at).map(|p| (p, false))),
         _ => None,
+    }
+}
+
+/// ★N3(1.1.22) 새 결합 뒤 tail 의 fd 증명(순수 · 진리표 대상) — 다른 경로로 갈아타면(또는 처음 붙으면) 새 결합의 증명 그대로 ·
+/// 같은 경로에 다시 붙으면 OR(한 번 fd 로 증명된 파일은 이 좌석에서 계속 증명 — 재발견에서 lsof 가 잠깐 빗나가 cwd 추측이 같은 파일을
+/// 돌려줘도 증명이 지워지지 않는다). 증명은 다른 파일로 넘어가지 않는다.
+fn next_pin_proof(prev: Option<(&Path, bool)>, path: &Path, proof: bool) -> bool {
+    match prev {
+        Some((p, old)) if p == path => old || proof,
+        _ => proof,
     }
 }
 
@@ -4367,6 +4378,75 @@ mod tests {
         assert_eq!(body.matches("(p, true)").count(), 1, "fd 증명(true)이 lsof 밖 갈래에도 붙었다");
         assert!(body.contains("discover_claude_transcript(&cwd, s.created_at).map(|p| (p, false))"), "claude 추측이 증명으로 붙었다");
         assert!(body.contains("discover_codex_rollout(&cwd, s.created_at).map(|p| (p, false))"), "codex cwd 추측이 증명으로 붙었다");
+    }
+
+    /// N3(988 MINOR 1) tail 증명 진리표 — 갈아타기 = 새 결합의 증명(이월 0) · 같은 경로 = OR(유지) · 처음 = 새 결합의 증명.
+    #[test]
+    fn n3_next_pin_proof_truth_table() {
+        let (a, b) = (Path::new("/s/rollout-a.jsonl"), Path::new("/s/rollout-b.jsonl"));
+        for (prev, path, proof, want) in [
+            (None, a, true, true),
+            (None, a, false, false),
+            (Some((a, false)), b, true, true),  // 갈아타며 증명 = 증명(988 N3_SWITCH_DROP)
+            (Some((a, true)), b, false, false), // 증명은 다른 파일로 넘어가지 않는다
+            (Some((a, true)), a, false, true),  // 같은 경로 = 유지(988 N3_NO_OR)
+            (Some((a, false)), a, true, true),
+            (Some((a, false)), a, false, false),
+        ] {
+            assert_eq!(super::next_pin_proof(prev, path, proof), want, "prev={prev:?} path={path:?} proof={proof}");
+        }
+    }
+
+    /// N3(988 MINOR 1) 행위: 실제 열린 fd(lsof 적중)로 처음 붙은 tail 이 그 증명을 tail 에 싣는다 — 첫 줄이 늦게 써진 rollout 도
+    /// 다음 틱(`existing()` 갈래)에서 핀이 선다(DESIGN-N3 반례 R3). 시험 좌석 안 자식(`sleep`)이 rollout 을 열어 둔 채 산다
+    /// (발견 = 좌석 자손 cmdline 일치 → lsof). macOS 한정 = b6_lsof_resolver_reads_open_rollout_fd 와 같은 근거.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn n3_lsof_bound_tail_carries_proof_to_next_tick() {
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cys-n3lsof-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        let rollout = dir.join("sessions/rollout-2026-12-07T21-00-00-e0e0e0e0-0000-4000-8000-0000000000e0.jsonl");
+        std::fs::write(&rollout, "").unwrap(); // 첫 줄 아직 없음
+        let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
+        let cmd = format!("sh -c 'exec 3>>\"{}\"; sleep 30; :'", rollout.display());
+        let s = crate::pty_test_support::retry_on_pty_exhaustion("n3 lsof seat", || {
+            daemon.create_surface(None, Some(cmd.clone()), None, Some("worker".into()), 24, 80)
+        })
+        .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        *s.agent_meta.lock().unwrap() = Some(("codex".into(), "sleep".into()));
+        let want = std::fs::canonicalize(&rollout).unwrap();
+        let mut tails = std::collections::HashMap::new();
+        let mut attempts = std::collections::HashMap::new();
+        // 자식이 fd 를 열 때까지(상한 5초) 발견 틱을 돈다 — 발견 백오프는 attempts 를 비워 매번 새로.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut bound = None;
+        while std::time::Instant::now() < deadline {
+            attempts.clear();
+            tails.clear();
+            super::collect_for(&daemon, &s, "codex", "sleep", &mut tails, &mut attempts);
+            bound = tails.get(&s.id).map(|t| (t.path.clone(), t.heuristic, t.pin_proof));
+            if bound.as_ref().is_some_and(|(p, _, _)| *p == want) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let first_pin = s.agent_session_id.lock().unwrap().clone();
+        std::fs::write(&rollout, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"e0e0e0e0-0000-4000-8000-0000000000e0\"}}\n").unwrap();
+        super::collect_for(&daemon, &s, "codex", "sleep", &mut tails, &mut attempts); // attempts 신선 → existing() 갈래
+        let second_pin = s.agent_session_id.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bound, Some((want, true, true)), "전제: lsof 적중(fd 증명)으로 붙어야 한다");
+        assert_eq!(first_pin, None, "전제: 첫 줄 없는 rollout 에서 id 를 읽었다");
+        assert_eq!(
+            second_pin.as_deref(),
+            Some("e0e0e0e0-0000-4000-8000-0000000000e0"),
+            "lsof 로 증명된 tail 의 증명이 다음 틱에 사라져 핀이 안 섰다(988 N3_SWITCH_DROP)"
+        );
     }
 
     /// N3 핀 문 진리표 — 등록은 늘 통과(순환 추종) · 휴리스틱은 「핀 없음 ∧ fd 증명」 일 때만.

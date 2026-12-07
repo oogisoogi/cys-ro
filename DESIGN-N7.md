@@ -11,7 +11,9 @@
    파싱 불가 줄도 그 손실 허용 디코드 결과(깨진 바이트만 U+FFFD)로 `unparsed` 보존·재기록(U10).
    ★부록 D2 안(「바이트 그대로 보존」)에서 바꿈 — 실측: 깨진 바이트를 그대로 두면 파일이 영영 UTF-8 이 아니어서
    `javis_cycle_verifier.read_feed_records`(엄격 utf-8 텍스트 열기 · 줄 try 는 json 만 감쌈)가 UnicodeDecodeError 로 매번 터지고,
-   `javis_teamtoken` 도 「판독 실패」. 손실 허용 재기록 뒤에는 둘 다 정상 판독(scratchpad n7py 실측).
+   `javis_teamtoken` 도 「판독 실패」. 손실 허용 재기록 뒤 **cycle_verifier 는 정상 판독**(scratchpad n7py 실측) ·
+   **teamtoken 은 여전히 `(None, '1행 해석 불가')`**(988 실측 · `javis_teamtoken.py:765-773` = 마지막 조각 밖 파싱 불가 줄 하나면 전체 판독 불가) —
+   U10(파싱 불가 줄 보존) 이래 원래 동작이라 회귀 아님 · 손실 허용을 고른 근거는 cycle_verifier 쪽으로만 성립.
    읽기 실패가 NotFound 가 아니면 stderr 1줄.
 2. append: `feed_persist_lock` 안에서 파일을 read+append 로 열고, 길이>0 ∧ 마지막 바이트 ≠ `\n` 이면 `\n` 을 줄 앞에 붙여 **한 번의 write_all**.
    마지막 바이트 확인이 잠금 안이라 다른 appender 와 끼어들지 않는다.

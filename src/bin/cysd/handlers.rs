@@ -4561,7 +4561,8 @@ fn dispose_held_bodies(
             "note": "A body sent without its own Return was held untyped and was not delivered; nothing was typed. \
                      Send it again with its Return (cys send then cys send-key Return within the window, or --queued).",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", Some(sid), payload);
     }
 }
@@ -4625,7 +4626,8 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
             "note": "A body sent without its own Return was held untyped when the daemon restarted; it was not delivered and \
                      nothing was typed. Send it again with its Return.",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", None, payload);
     }
     let surfaces: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
@@ -4665,15 +4667,29 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
 
 /// Append one disposed held body to the durable evidence log (rotated once past 1 MiB; a failure is not fatal - the event
 /// was published).
-fn append_held_undelivered(dir: &std::path::Path, payload: &Value) {
+fn append_held_undelivered(dir: &std::path::Path, payload: &Value) -> Result<(), String> {
     use std::io::Write;
     let path = dir.join(crate::state::HELD_UNDELIVERED_LOG);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}));
-        let _ = f.sync_data();
+    // ★1.1.22 N1 ③c(TICKET=cysr-1122-v0154-deliver · codex r1): 열기·쓰기·fsync 실패를 버리지 않고 돌려준다 — 호출자가 보이게 한다(호출자 rc 무변경).
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("open: {e}"))?;
+    writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}))
+        .map_err(|e| format!("write: {e}"))?;
+    f.sync_data().map_err(|e| format!("sync: {e}"))
+}
+
+/// ★1.1.22 N1 ③c 증거 줄 기록 + 실패면 보이게(데몬 로그 경고 1줄 + 버스 payload 에 `persisted:false`·`persist_error`) · 성공이면 payload 바이트 종전 그대로.
+fn record_held_undelivered(dir: &std::path::Path, payload: &mut Value) {
+    if let Err(e) = append_held_undelivered(dir, payload) {
+        eprintln!(
+            "[cysd] ⚠ 보류 본문 미배달 증거 줄을 쓰지 못했다({e}) — request_id={} reason={} · 버스 이벤트에만 남는다(persisted=false)",
+            payload["request_id"].as_str().unwrap_or("?"),
+            payload["reason"].as_str().unwrap_or("?")
+        );
+        payload["persisted"] = json!(false);
+        payload["persist_error"] = json!(e);
     }
 }
 

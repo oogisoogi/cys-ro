@@ -308,6 +308,7 @@ fn n1_closing_a_seat_records_its_held_bodies_as_seat_closed_once() {
             .collect();
         assert_eq!(gone.len(), 1, "{cause:?}: one seat_closed disposition per held body: {gone:?}");
         assert_eq!(gone[0]["payload"]["request_id"], json!(a), "{gone:?}");
+        assert!(gone[0]["payload"].get("persisted").is_none(), "a written evidence line adds no persisted key: {gone:?}");
         assert!(!written_ids(&fx).contains(&a), "the held body was never typed");
         let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
         assert!(evidence.contains(&a) && evidence.contains("\"seat_closed\""), "{cause:?}: no durable evidence: {evidence}");
@@ -392,6 +393,35 @@ fn n1_b_a_close_syncs_the_held_file_so_a_restart_does_not_record_it_twice() {
     let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
     let lines = evidence.lines().filter(|l| l.contains(&a)).count();
     assert_eq!(lines, 1, "one evidence line per body across a close and a restart: {evidence}");
+}
+
+/// ★1.1.22 N1 ③c(codex r1): 증거 줄을 못 쓰면 조용히 넘어가지 않는다 — 버스 payload 에 `persisted:false`·`persist_error`(데몬 로그 경고 1줄도 같은 자리).
+/// 대조군: 쓰기가 되면 payload 키는 종전 10개 그대로(다른 호출자 바이트 무변경 · 만료 갈래로 잰다).
+#[test]
+fn n1_c_an_evidence_write_failure_is_visible_and_success_payload_is_unchanged() {
+    const KEYS: [&str; 9] = ["chars", "held_ms", "note", "reason", "request_id", "superseded_by", "surface_ref", "text_sha256", "window_ms"];
+    let fx = fx("seatclose-persistfail");
+    // 대조군(성공 · 만료 갈래)
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "expires"));
+    s.submit_assoc.lock().unwrap().backdate(Duration::from_millis(crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS + 1));
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    let ok = events(&fx, "surface.submit_undelivered").into_iter().find(|e| e["payload"]["request_id"] == json!(a)).expect("expired event");
+    let mut keys: Vec<&str> = ok["payload"].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    let mut want: Vec<&str> = KEYS.to_vec();
+    want.sort();
+    assert_eq!(keys, want, "success payload keys changed: {ok}");
+    // 실패: 증거 파일 자리에 폴더(열기 실패)
+    std::fs::remove_file(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).ok();
+    std::fs::create_dir_all(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap();
+    let t = seat(&fx, true);
+    let b = id_of(&send(&fx, &t, 901, "closed while the log is broken"));
+    crate::governance::close_surface(&fx.daemon, t.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    let bad = events(&fx, "surface.submit_undelivered").into_iter().find(|e| e["payload"]["request_id"] == json!(b)).expect("closed event");
+    assert_eq!(bad["payload"]["reason"], "seat_closed");
+    assert_eq!(bad["payload"]["persisted"], json!(false), "a failed evidence write must be visible: {bad}");
+    assert!(bad["payload"]["persist_error"].as_str().is_some_and(|e| e.starts_with("open:")), "{bad}");
 }
 
 /// Shell seats and human keys keep today's path: typed at once, counted at once, no journal request.

@@ -856,13 +856,14 @@ _cys_to_grp_ok() {
     kill "$_cys_tg_j" 2>/dev/null; exit "$_cys_tg_r" ) >/dev/null 2>&1 </dev/null
 }
 # ★W1-h 가지치기 트리 종료(윈 전용 · 셸 감시가 상한을 넘긴 길에서만 부른다 · 외부 프로세스 0 = 변수만 채운다).
-#   _cys_tw_ps = PowerShell 함수 정의(Snap · Pick) · _cys_tw_ps_main = 본 동작. 시험은 _cys_tw_ps 만 꺼내 합성 프로세스 표로 Pick 을 잰다.
+#   _cys_tw_ps = PowerShell 함수 정의(Snap · Pick · Seed2) · _cys_tw_ps_main = 본 동작. 시험(w1h-gate.sh 논리)은 둘 다 꺼내 Snap·Stop-Process 만
+#   가짜로 바꿔 본 동작 전체를 합성 프로세스 표로 잰다(M1~M4 · B3 · 가드 뺀 사본).
 #   계약(master#6b1a8dcd): ① 스냅샷 먼저(CIM Win32_Process 1회 통째) → 대상(=_CYS_TW_ROOT 윈 pid)부터 부모 먼저 죽임 → 1회 더 조회해
 #   그 사이 생긴 자식을 한 번 더(최대 2바퀴) ② pid 재사용 가드 = 자식의 CreationDate 가 부모보다 앞서면 그 고리는 버림(윈은 부모 pid
 #   숫자를 재사용) ③ 가지치기 = $keep 의 이름(대소문자 무시)을 만나면 그것과 그 아래는 건드리지 않음 — cys CLI 가 자동 기동·분리
 #   기동으로 띄우는 상주 프로세스 = cysd.exe 하나(cys.rs spawn_detached_daemon :5594-5622 · 그 밖 Survivor 스폰 = 작업 스케줄러
 #   ·cysd 아래라 트리 밖 — 표 = TICKET 보고) · 유닉스는 cysd 가 setsid 로 그룹 밖이라 그룹 KILL 에 안 닿는 것과 같은 뜻.
-#   종료 코드: 0 = 죽임 · 3 = 대상이 이미 없음(쏘지 않음).
+#   종료 코드: 0 = 하나라도 죽임(Stop-Process -PassThru 로 셈) · 3 = 대상 없음 · 4 = 죽인 것 0 · 5 = 대상 CreationDate 모름(걷지 않음) — 0 만 「쏨」.
 _cys_tw_ps_lib() {
   _cys_tw_ps="\$ErrorActionPreference='SilentlyContinue'; \$keep=@('cysd.exe'); \
 function Snap { @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate) }; \

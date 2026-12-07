@@ -6448,25 +6448,44 @@ pub(crate) fn test_done_or_quiet_window(
     false
 }
 
+/// ★N7(1.1.22) feed.jsonl 의 마지막 바이트가 줄바꿈이 아닌가 — `Ok(false)` = 줄바꿈으로 끝남 또는 빈 파일 · `Err` = 판독 실패.
+/// append 모드 핸들이라 읽기 위치를 옮겨도 쓰기는 늘 파일 끝이다(O_APPEND · 윈도우 FILE_APPEND_DATA).
+fn feed_tail_lacks_newline(f: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+/// ★N7(1.1.22) feed.jsonl 에 한 줄 append(잠금 = 호출자 `feed_persist_lock`) — 앞선 부분 쓰기가 남긴 끝 줄바꿈 없는 조각에
+/// 이 줄이 붙지 않게 줄바꿈을 앞에 붙여 **한 번에** 쓴다. 끝 판독이 실패하면 「줄바꿈 필요」 쪽으로 접는다(codex 1R ④) —
+/// 붙지 않는 쪽의 비용은 빈 줄 하나(복원이 버림)이고, 반대 쪽의 비용은 다음 항목 소실이다. 판독 실패는 stderr 1줄.
+fn append_feed_line(f: &mut std::fs::File, line: &str, request_id: &str) -> std::io::Result<()> {
+    let needs_nl = match feed_tail_lacks_newline(f) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[cysd] feed.jsonl 끝 판독 실패 — 줄바꿈을 앞에 붙여 씀(피드 항목 {request_id}): {e}");
+            true
+        }
+    };
+    let mut buf = String::with_capacity(line.len() + 2);
+    if needs_nl {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    buf.push('\n');
+    std::io::Write::write_all(f, buf.as_bytes())
+}
+
 /// 영속 상태 디렉터리 — 소켓과 같은 곳 (unix). Windows는 LOCALAPPDATA 하위.
 /// RC-13: Windows에서 부서 데몬마다 pipe명 슬러그로 **고유 디렉토리**를 파생해 transcripts.db·feed.jsonl
 /// 격리를 보장한다(구: 모든 부서가 단일 %LOCALAPPDATA%\cys 공유 → SQLite 락 경합·부서간 오염).
 /// 기본 데몬(`\\.\pipe\cys`)은 %LOCALAPPDATA%\cys 유지(호환 예외·마이그레이션 불요).
-/// ★N7(1.1.22) feed.jsonl 의 마지막 바이트가 줄바꿈이 아닌가(빈 파일 = 아님). 읽기 실패는 「아님」 — 종전 동작(그대로 append).
-/// append 모드 핸들이라 읽기 위치를 옮겨도 쓰기는 늘 파일 끝이다(O_APPEND · 윈도우 FILE_APPEND_DATA).
-fn feed_tail_lacks_newline(f: &mut std::fs::File) -> bool {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let len = match f.metadata() {
-        Ok(m) => m.len(),
-        Err(_) => return false,
-    };
-    if len == 0 || f.seek(SeekFrom::Start(len - 1)).is_err() {
-        return false;
-    }
-    let mut last = [0u8; 1];
-    matches!(f.read_exact(&mut last), Ok(()) if last[0] != b'\n')
-}
-
 pub fn state_dir(socket_path: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -7073,7 +7092,12 @@ impl Daemon {
             }
             // 기동 시 1회 compaction — 서빙 전 단일 스레드 구간이라 append 경합 없음
             let tmp = dir.join("feed.jsonl.tmp");
-            if let Ok(mut f) = std::fs::File::create(&tmp) {
+            // ★N7(1.1.22 · codex 1R ④): 압축 실패는 원본을 그대로 두되(종전) 조용히 버리지 않는다 — stderr 1줄.
+            let created = std::fs::File::create(&tmp);
+            if let Err(e) = &created {
+                eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 임시 파일 생성 실패(원본 그대로): {e}");
+            }
+            if let Ok(mut f) = created {
                 let mut ok = true;
                 // ★U10: 보존한 파싱 불가 줄을 **먼저** 쓴다 — 뒤따르는 정상 레코드가 last-wins 로 우선한다.
                 for raw in &unparsed {
@@ -7090,8 +7114,10 @@ impl Daemon {
                         }
                     }
                 }
-                if ok {
-                    let _ = std::fs::rename(&tmp, &feed_path);
+                if !ok {
+                    eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 임시 파일 쓰기 실패(원본 그대로)");
+                } else if let Err(e) = std::fs::rename(&tmp, &feed_path) {
+                    eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 교체(rename) 실패(원본 그대로): {e}");
                 }
             }
         }
@@ -7736,16 +7762,8 @@ impl Daemon {
                 return;
             }
         };
-        // ★N7(1.1.22): 앞선 부분 쓰기가 남긴 끝 줄바꿈 없는 조각에 이 줄이 붙지 않게 — 마지막 바이트가 `\n` 이 아니면
-        //   줄바꿈을 앞에 붙여 **한 번에** 쓴다(확인·쓰기 모두 feed_persist_lock 안 = 다른 appender 와 끼어들지 않음).
-        let needs_nl = feed_tail_lacks_newline(&mut f);
-        let mut buf = String::with_capacity(line.len() + 2);
-        if needs_nl {
-            buf.push('\n');
-        }
-        buf.push_str(&line);
-        buf.push('\n');
-        if let Err(e) = std::io::Write::write_all(&mut f, buf.as_bytes()) {
+        // ★N7(1.1.22): 끝 줄바꿈 보장 append — 확인·쓰기 모두 feed_persist_lock 안(다른 appender 와 끼어들지 않음).
+        if let Err(e) = append_feed_line(&mut f, &line, &item.request_id) {
             eprintln!("[cysd] feed.jsonl 쓰기 실패 — 피드 항목 {} 영속 불완전: {e}", item.request_id);
             return;
         }
@@ -18180,7 +18198,63 @@ mod u10_feed_restart_tests {
         cleanup(&td, &sock);
     }
 
-    /// N7 대조군: 멀쩡한 파일(파싱 불가 줄 + 정상 항목 · 이미 압축된 모양)은 재시작 왕복 뒤 **바이트 동일**.
+    /// N7 ④(codex 1R BLOCK): 끝 판독이 실패하는 핸들(읽기 권한 없는 append 전용 = 제품 스위치 없이 함수 인자로 주입)에서도
+    /// 다음 항목이 끊긴 조각에 붙지 않는다 — 판독 실패는 「줄바꿈 필요」 쪽(빈 줄 하나는 복원이 버림).
+    #[test]
+    fn n7_tail_probe_failure_still_separates_next_item() {
+        let (td, sock) = scratch_sock("n7probe");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let torn = br#"{"request_id":"n7-torn","kind":"permission","status":"pend"#;
+        let line_b = serde_json::to_string(&item("n7-b", "permission", "pending", now_epoch())).unwrap();
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            drop(d1);
+        }
+        n7_append_raw(&feed, torn);
+        let mut wo = std::fs::OpenOptions::new().append(true).open(&feed).unwrap(); // 읽기 권한 없음
+        assert!(super::feed_tail_lacks_newline(&mut wo).is_err(), "전제: 끝 판독이 실패하는 핸들이어야 재현이다");
+        super::append_feed_line(&mut wo, &line_b, "n7-b").expect("append 자체는 성공");
+        drop(wo);
+        let d = Daemon::new(sock.clone());
+        let ids: Vec<String> = d.feed_items.lock().unwrap().iter().map(|i| i.request_id.clone()).collect();
+        drop(d);
+        assert!(ids.iter().any(|r| r == "n7-a"), "앞 항목 소실: {ids:?}");
+        assert!(ids.iter().any(|r| r == "n7-b"), "끝 판독 실패 핸들의 append 가 끊긴 조각에 붙었다(codex 1R N7 ④): {ids:?}");
+        cleanup(&td, &sock);
+    }
+
+    /// N7 ②(codex 1R MINOR) 정상 UTF-8 이지만 압축 출력 꼴이 아닌 파일 — 무엇이 바뀌고 무엇이 안 바뀌는지 핀.
+    /// 바뀜(종전 `str::lines()` 압축과 같은 뜻): CRLF → LF · 빈 줄 버림 · 항목은 created_at 순 재직렬화.
+    /// 안 바뀜: BOM 으로 시작하는 줄은 파싱 불가 줄로 원문(BOM 포함) 보존 · 아주 긴 줄(1MiB 본문)은 항목 그대로.
+    #[test]
+    fn n7_noncanonical_clean_feed_normalizes_like_lines() {
+        let (td, sock) = scratch_sock("n7noncanon");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut long = item("n7-long", "permission", "pending", now - 10.0);
+        long.body = "긴".repeat(350_000); // 1,050,000 바이트
+        let a = item("n7-crlf", "permission", "pending", now - 30.0);
+        let bom_rec = serde_json::to_string(&item("n7-bom", "permission", "pending", now - 20.0)).unwrap();
+        let (la, ll) = (serde_json::to_string(&a).unwrap(), serde_json::to_string(&long).unwrap());
+        let input = format!("\u{FEFF}{bom_rec}\n{la}\r\n\r\n\n{ll}\n\n");
+        std::fs::write(&feed, &input).unwrap();
+        let d = Daemon::new(sock.clone());
+        let ids: Vec<String> = d.feed_items.lock().unwrap().iter().map(|i| i.request_id.clone()).collect();
+        drop(d);
+        assert_eq!(ids, vec!["n7-crlf".to_string(), "n7-long".to_string()], "BOM 줄은 항목이 아니다(종전과 같음)");
+        let want = format!("\u{FEFF}{bom_rec}\n{la}\n{ll}\n");
+        let disk = std::fs::read_to_string(&feed).unwrap();
+        assert!(disk == want, "정규화 결과가 다르다(길이 {} ↔ 기대 {})", disk.len(), want.len());
+        // 두 번째 왕복은 바이트 동일(압축 출력 꼴 = 고정점).
+        let d = Daemon::new(sock.clone());
+        drop(d);
+        assert!(std::fs::read_to_string(&feed).unwrap() == want, "압축 출력 꼴의 재왕복이 바이트를 바꿨다");
+        cleanup(&td, &sock);
+    }
+
+    /// N7 대조군: 압축 출력 꼴(LF · 빈 줄 없음 · 파싱 불가 줄 먼저 · 항목 created_at 순)인 멀쩡한 파일은 재시작 왕복 뒤 **바이트 동일**.
+    /// (그 밖 꼴 — CRLF·빈 줄·BOM·긴 줄 — 은 위 n7_noncanonical_clean_feed_normalizes_like_lines 가 핀.)
     #[test]
     fn n7_clean_feed_roundtrip_is_byte_identical() {
         let (td, sock) = scratch_sock("n7clean");

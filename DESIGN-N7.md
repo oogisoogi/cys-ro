@@ -19,7 +19,11 @@
 
 ## 안 바꾸는 것
 - 파싱 규칙(종결 상태 승리 · last-wins) · U10 재시작 정리 · 보존 한도 · 압축 재기록 순서(unparsed 먼저) · 파일 이름·형식.
-- 정상 파일 왕복 = 바이트 동일(대조군 시험).
+- 정상 파일 왕복: **압축 출력 꼴**(LF · 빈 줄 없음 · 파싱 불가 줄 먼저 · 항목 created_at 순)이면 바이트 동일(`n7_clean_feed_roundtrip_is_byte_identical`).
+  그 밖 꼴은 종전 `str::lines()` 압축과 같은 뜻으로 정규화 — CRLF → LF · 빈 줄 버림 · 항목 재직렬화 · BOM 으로 시작하는 줄은 파싱 불가 줄로 원문 보존 ·
+  1MiB 긴 줄 그대로(`n7_noncanonical_clean_feed_normalizes_like_lines` · 줄 쪼개기를 `str::lines()` 로 바꾼 변이에서도 같은 결과 = 종전과 같은 뜻 실측).
+- (codex 1R ④ 반영) 끝 판독(`metadata`·`seek`·`read`) 실패 = 「줄바꿈 필요」 쪽 + stderr 1줄(빈 줄 하나는 복원이 버림 · 반대쪽 비용 = 다음 항목 소실) ·
+  기동 압축의 임시 파일 생성·쓰기·rename 실패 = stderr 1줄(원본 그대로 = 종전).
 
 ## 반례 3
 - R1 `{..."status":"pend`(줄바꿈 없음) + 다음 append → 종전: 두 줄이 한 줄로 붙어 다음 항목 소실 · 이후: 앞에 `\n` → 다음 항목 복원, 조각은 unparsed 보존.

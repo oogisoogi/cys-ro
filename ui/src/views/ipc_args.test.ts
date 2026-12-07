@@ -252,8 +252,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   ★옮긴 근거 7(TICKET=cysr-1122-integ3 r4 · master#107917de 7 · handlers 7c2799f3… → 547ebc46bfa0b99a… · state.rs 그대로):
   //   · 바뀐 것 = parked_digest_head_char 의 지울 표에서 U+200C·U+200D 를 뺌(ZWNJ 철자·ZWJ 이모지 보존 · 표 1줄) + 주석 · 시험 1(같은 시험에 보존 단언 2)
   //     · 새·사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 = 7fa7bfc5e 바이트 동일(같은 대조).
+  //   ★옮긴 근거 8(TICKET=cysr-1122-v0154-deliver N1 · handlers 547ebc46… → 6d16655537a5ecfd… · state.rs 그대로):
+  //   · de50011f7..(이 가지) handlers.rs diff = 추가 6줄 · 지운 줄 0 · 새 함수 1(dispose_held_on_seat_close = 닫히는 좌석의 보류 본문을 기존
+  //     dispose_held_bodies(증거 줄·버스 이벤트 · 해시·길이만)로 넘김 · 쓰기 부름 0) · 본문이 바뀐 기존 함수 0 · 사라진 함수 0.
+  //   · `"surface.send_text" => {` 갈래 = 55,500자 sha256 d8eb4147223e62ce… = 기준 de50011f7 바이트 동일(같은 대조) → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "547ebc46bfa0b99aebcc83ab4a8e599d368dda9594ece1fc4baa9f1c24eed01f",
+    "src/bin/cysd/handlers.rs": "6d16655537a5ecfdbf346ba936cfceec99faa497190a080394879fed6c56c941",
     "src/bin/cysd/state.rs": "f62c758469a3658abb414d68b1103f017f918b1d1cc365c56a1ed6f10ea49474",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

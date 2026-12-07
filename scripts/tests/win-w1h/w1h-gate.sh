@@ -112,12 +112,13 @@ cleanup_ping
 if [ "${W1H_KIND:-sh}" = k ]; then
   echo "W1H[nokill] 해당 없음(실행기 k = timeout(1) 길 · 셸 감시 KILL 줄을 지나지 않음)"
 else
-# ② 음성 대조 — 감시자의 KILL 줄만 지운 사본(줄이 정확히 1개여야 한다 · 아니면 대조 무효 = 판정 불가)
+# ② 음성 대조 — 감시자가 쏘는 몸통(PS 가지치기 길 + MSYS KILL)을 통째로 뺀 사본(codex w1h r1 B4: KILL 한 줄만 빼면 PS 가 죽여 합격한다)
 MUT="$T/_lib.nokill.sh"
-n=$(grep -c '^ *kill -KILL -- "-\$_cys_tw_p"' "$ROOT/cysjavis-pack/hooks/_lib.sh")
-[ "$n" = 1 ] || { echo "W1H 판정 불가: 음성 대조 원본의 감시자 KILL 줄 수 $n(기대 1) — 이 스크립트의 변이 꼴을 고칠 것"; exit 2; }
-sed 's/^\( *\)kill -KILL -- "-\$_cys_tw_p".*$/\1: W1H-NOKILL/' "$ROOT/cysjavis-pack/hooks/_lib.sh" > "$MUT"
-grep -q 'W1H-NOKILL' "$MUT" || { echo "W1H 판정 불가: 음성 대조 사본 만들기 실패"; exit 2; }
+awk 'index($0,"_cys_tw_k=1; _cys_tw_wp=\"\"")==5 { print; print "    : W1H-NOKILL"; skip=1; next }
+     index($0,"[ \"$_cys_tw_k\" = 0 ] || exit 1")==5 { skip=0 }
+     !skip { print }' "$ROOT/cysjavis-pack/hooks/_lib.sh" > "$MUT"
+[ "$(grep -c 'W1H-NOKILL' "$MUT")" = 1 ] && [ "$(grep -c 'powershell.exe -NoProfile' "$MUT")" = 0 ] && ! grep -q 'kill -KILL -- "-\$_cys_tw_p"' "$MUT" \
+  || { echo "W1H 판정 불가: 음성 대조 사본(몸통 뺌) 만들기 실패 — 이 스크립트의 변이 꼴을 고칠 것"; exit 2; }
 judge nokill "$MUT"; r2=$?
 cleanup_ping
 if [ "$r2" = 0 ]; then
@@ -127,34 +128,52 @@ fi
 echo "W1H 음성 대조 = 붉음(기대대로)"
 fi
 
-# ④ (윈 · 대상에 가지치기 함수가 있을 때) 논리 시험 — 합성 프로세스 표로 Pick 을 잰다(③ pid 재사용 가드 · 가지치기 · 2바퀴째 새 자식).
-#   표: 100 대상(10초) · 101 자식(11) · 102 = 부모 pid 100 이지만 대상보다 먼저 생긴 남의 프로세스(5 · 재사용 고리 = 버려야 함) ·
-#   103 CYSD.EXE(12 · 대소문자 무시 가지치기) · 104 = 103 의 자식(13 · 건드리지 않음) · 105 자식(12) → 1바퀴 = 101,105.
-#   2바퀴째 표 = 위 + 106(105 의 새 자식 · 14) + 107(부모 101 · 9 = 101 보다 먼저 = 버림) → 106.
-#   음성 대조 = 생성 시각 가드를 지운 변형 → 1바퀴에 102 가 끼어 붉어야 한다.
-logic_one() {  # lib → "R1=…;R2=…" (powershell 출력 한 줄)
+# ④ (윈 · 대상에 가지치기 함수가 있을 때) 논리 시험 — 본 동작(_cys_tw_ps_main)을 가짜 Snap(1·2바퀴 표)·Stop-Process 로 돌려
+#   「종료 코드:죽인 pid」 를 표와 대조(codex w1h r1 B1·B2). T <pid> <부모> <이름> <생성 초(-1 = 모름)>.
+#   M1 정상+재사용: 1바퀴 100 뿌리(10) · 101(11) · 102 = 부모 100 이지만 뿌리보다 먼저(5 = 재사용 고리) · 103 CYSD.EXE · 104(103 아래) ·
+#      105(12) / 2바퀴 = 101 번호가 cysd.exe(20)로 재사용 + 그 자식 108 · 105 아래 새 자식 106(14) → 0:100,101,105,106
+#   M2 뿌리 생성 시각 모름 → 5:(걷지 않음) · M3 죽이기 전부 실패 → 4: · M4 뿌리 없음 → 3: · B3 끊긴 고리(200 의 부모 150 이 표에 없음) → 0:100(= 못 잡음 · 남는 한계)
+#   음성 대조 = 생성 시각 가드를 뺀 사본으로 M1 → 102 가 끼어 붉어야 한다.
+LT1='(T 100 1 cmd.exe 10),(T 101 100 ping.exe 11),(T 102 100 notepad.exe 5),(T 103 101 CYSD.EXE 12),(T 104 103 claude.exe 13),(T 105 101 node.exe 12)'
+LT2='(T 101 100 cysd.exe 20),(T 108 101 z.exe 21),(T 106 105 x.exe 14),(T 104 103 claude.exe 13),(T 103 1 CYSD.EXE 12)'
+logic_case() {  # lib noguard(0/1) fail(0/1) T1 T2 → "rc:ids"
   bash -c '
     . "$1" >/dev/null 2>&1 || exit 3
     command -v _cys_tw_ps_lib >/dev/null 2>&1 || { echo NOFUNC; exit 0; }
     _cys_tw_ps_lib
-    [ -n "$2" ] && _cys_tw_ps=$(printf "%s" "$_cys_tw_ps" | sed "s/\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd\[\$p\]/\$false/")
-    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=([datetime]0).AddSeconds(\$s)} }; \$t=@((T 100 1 cmd.exe 10),(T 101 100 ping.exe 11),(T 102 100 notepad.exe 5),(T 103 101 CYSD.EXE 12),(T 104 103 claude.exe 13),(T 105 101 node.exe 12)); \$cd=@{}; \$cd[[uint32]100]=([datetime]0).AddSeconds(10); \$a=Pick \$t \$cd; \$t2=\$t+@((T 106 105 x.exe 14),(T 107 101 y.exe 9)); \$b=Pick \$t2 \$cd; ((\$a|Sort-Object) -join [char]44); ((\$b|Sort-Object) -join [char]44)"
-    o=$(powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $h" </dev/null 2>&1 | tr -d "\r")
-    printf "R1=%s;R2=%s\n" "$(printf "%s\n" "$o" | sed -n 1p)" "$(printf "%s\n" "$o" | sed -n 2p)"
-  ' w1h "$1" "${2:-}"
+    [ "$2" = 1 ] && _cys_tw_ps=$(printf "%s" "$_cys_tw_ps" | sed "s/\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd\[\$p\]/\$false/")
+    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ \$d=\$null; if (\$s -ge 0) { \$d=([datetime]0).AddSeconds(\$s) }; [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=\$d} }; \$global:sn=0; \$global:T1=@($4); \$global:T2=@($5); function Snap { \$global:sn++; if (\$global:sn -eq 1) { \$global:T1 } else { \$global:T2 } }; \$global:FAIL=$3; function Stop-Process { param(\$Id, [switch]\$Force) if (\$global:FAIL -eq 1) { Write-Error x; return }; [Console]::Out.WriteLine([string]\$Id) };"
+    o=$(_CYS_TW_ROOT=100 powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $h $_cys_tw_ps_main" </dev/null 2>/dev/null | tr -d "\r"; exit "${PIPESTATUS[0]}"); rc=$?
+    printf "%s:%s\n" "$rc" "$(printf "%s\n" "$o" | grep -E "^[0-9]+$" | sort -n | paste -sd, -)"
+  ' w1h "$1" "$2" "$3" "$4" "$5"
 }
 judge_logic() {
-  local o m
-  o=$(logic_one "$1")
-  case "$o" in NOFUNC) echo "W1H[logic] 해당 없음(대상 _lib.sh 에 가지치기 함수 없음)"; return 9 ;; esac
-  [ "$o" = "R1=101,105;R2=106" ] || { echo "W1H[logic] 불합격 · $o(기대 R1=101,105;R2=106)"; return 1; }
-  m=$(logic_one "$1" noguard)
-  case "$m" in *R1=101,102,105*) ;; *) echo "W1H[logic] 판정 불가: 가드 뺀 변형이 102 를 안 잡음($m) — 판정기가 가드를 때리지 못한다"; return 2 ;; esac
-  echo "W1H[logic] 합격 · $o · 가드 뺀 변형 = $m(붉음 기대대로)"; return 0
+  local o bad=0 c n f t1 t2 want got
+  o=$(logic_case "$1" 0 0 "$LT1" "$LT2")
+  [ "$o" = NOFUNC ] && { echo "W1H[logic] 해당 없음(대상 _lib.sh 에 가지치기 함수 없음)"; return 9; }
+  for c in "M1|0|$LT1|$LT2|0:100,101,105,106" "M2|0|(T 100 1 cmd.exe -1),(T 101 100 ping.exe 11)|(T 1 0 x 1)|5:" "M3|1|$LT1|$LT2|4:" \
+           "M4|0|(T 101 100 ping.exe 11)|(T 1 0 x 1)|3:" "B3|0|(T 100 1 cmd.exe 10),(T 200 150 ping.exe 11)|(T 200 150 ping.exe 11)|0:100"; do
+    n=${c%%|*}; c=${c#*|}; f=${c%%|*}; c=${c#*|}; t1=${c%%|*}; c=${c#*|}; t2=${c%%|*}; want=${c#*|}
+    got=$(logic_case "$1" 0 "$f" "$t1" "$t2")
+    if [ "$got" = "$want" ]; then echo "W1H[logic:$n] 합격 · $got"; else echo "W1H[logic:$n] 불합격 · $got(기대 $want)"; bad=1; fi
+  done
+  got=$(logic_case "$1" 1 0 "$LT1" "$LT2")
+  case "$got" in *102*) echo "W1H[logic:guard] 음성 대조 붉음(기대대로) · 가드 뺀 사본 = $got" ;;
+    *) echo "W1H[logic] 판정 불가: 가드 뺀 사본이 102 를 안 잡음($got)"; return 2 ;; esac
+  return $bad
 }
 
 r3=0; r4=0
 if [ "$WIN" = 1 ]; then
+  # ③′ Survivor 음성 대조 = powershell 가지치기 줄을 taskkill //T(가지치기 없음)로 바꾼 A 꼴 사본 → 대역 cysd 가 죽어 붉어야 한다
+  MUTA="$T/_lib.treekill.sh"
+  awk 'index($0,"powershell.exe -NoProfile -NonInteractive -Command") { print "      taskkill //T //F //PID \"$_cys_tw_wp\" >/dev/null 2>&1 &"; next } { print }' \
+    "$ROOT/cysjavis-pack/hooks/_lib.sh" > "$MUTA"
+  [ "$(grep -c 'taskkill //T //F' "$MUTA")" = 1 ] || { echo "W1H 판정 불가: A 꼴 사본 만들기 실패"; exit 2; }
+  judge_surv treekill "$MUTA"; ra=$?; cleanup_ping
+  [ "$ra" = 2 ] && exit 2
+  [ "$ra" = 0 ] && { echo "W1H 판정 불가: taskkill //T 꼴도 Survivor 합격 — Survivor 판정기가 대상을 때리지 못한다"; exit 2; }
+  echo "W1H Survivor 음성 대조 = 붉음(기대대로)"
   judge_logic "$LIB"; r4=$?
   [ "$r4" = 2 ] && exit 2
   [ "$r4" = 9 ] && r4=0

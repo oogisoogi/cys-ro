@@ -855,6 +855,21 @@ _cys_to_grp_ok() {
     if kill -0 -- "-$_cys_tg_j" 2>/dev/null; then _cys_tg_r=0; else _cys_tg_r=1; fi
     kill "$_cys_tg_j" 2>/dev/null; exit "$_cys_tg_r" ) >/dev/null 2>&1 </dev/null
 }
+# W1-h 감시자의 /proc 한 줄 읽기(셸 내장 read 만 · 외부 프로세스 0) → _cys_tw_v. 줄바꿈 없는 끝 줄도 받는다 · 빈 값 = 실패.
+#   시험은 이 함수를 같은 이름으로 다시 정의해(함수 치환) 가짜 /proc 값을 넣는다 — 제품 코드에 시험 스위치 없음.
+_cys_tw_rd() {
+  _cys_tw_v=""
+  { IFS= read -r _cys_tw_v < "$1" || [ -n "$_cys_tw_v" ]; } 2>/dev/null && [ -n "$_cys_tw_v" ]
+}
+# W1-h t0(유닉스 밀리초) → _cys_tw_t0 · 상한을 넘긴 길에서만 부른다(외부 date 1회 · 안 되면 2회).
+#   %3N 을 못 하는 date(BSD 등) = 초 단위 × 1000 으로 내림 → PS 가드가 「같은 초」 도 거절하는 보수 쪽. 둘 다 안 되면 실패(PS 길 건너뜀).
+_cys_tw_now() {
+  _cys_tw_t0=$(date +%s%3N 2>/dev/null)
+  case "$_cys_tw_t0" in ''|*[!0-9]*) ;; *) [ "${#_cys_tw_t0}" -ge 13 ] && return 0 ;; esac
+  _cys_tw_t0=$(date +%s 2>/dev/null)
+  case "$_cys_tw_t0" in ''|*[!0-9]*) _cys_tw_t0=""; return 1 ;; esac
+  _cys_tw_t0="${_cys_tw_t0}000"
+}
 # ★W1-h 가지치기 트리 종료(윈 전용 · 셸 감시가 상한을 넘긴 길에서만 부른다 · 외부 프로세스 0 = 변수만 채운다).
 #   _cys_tw_ps = PowerShell 함수 정의(Snap · Pick · Seed2) · _cys_tw_ps_main = 본 동작. 시험(w1h-gate.sh 논리)은 둘 다 꺼내 Snap·Stop-Process 만
 #   가짜로 바꿔 본 동작 전체를 합성 프로세스 표로 잰다(M1~M4 · B3 · 가드 뺀 사본).
@@ -863,7 +878,11 @@ _cys_to_grp_ok() {
 #   숫자를 재사용) ③ 가지치기 = $keep 의 이름(대소문자 무시)을 만나면 그것과 그 아래는 건드리지 않음 — cys CLI 가 자동 기동·분리
 #   기동으로 띄우는 상주 프로세스 = cysd.exe 하나(cys.rs spawn_detached_daemon :5594-5622 · 그 밖 Survivor 스폰 = 작업 스케줄러
 #   ·cysd 아래라 트리 밖 — 표 = TICKET 보고) · 유닉스는 cysd 가 setsid 로 그룹 밖이라 그룹 KILL 에 안 닿는 것과 같은 뜻.
-#   종료 코드: 0 = 하나라도 죽임(Stop-Process -PassThru 로 셈) · 3 = 대상 없음 · 4 = 죽인 것 0 · 5 = 대상 CreationDate 모름(걷지 않음) — 0 만 「쏨」.
+#   종료 코드: 0 = 하나라도 죽임(Stop-Process -PassThru 로 셈) · 3 = 대상 없음 · 4 = 죽인 것 0 · 5 = 대상 CreationDate 모름(걷지 않음)
+#   · 6 = 뿌리 생성 시각이 t0(_CYS_TW_T0 · 유닉스 밀리초 · 감시자가 정체 확인 **직전**에 뜬 시각) 보다 앞서지 않음 = 대상이 아님(걷지 않음) — 0 만 「쏨」.
+#   ★t0 가드(codex w1h r3 BLOCK · master R3 판정): 정체 확인 뒤 PS 첫 Snap 까지(PS 기동 0.3~2.7초) 대상이 끝나고 그 윈 pid 가 재사용되면
+#     새 프로세스가 뿌리로 보인다. 재사용된 프로세스는 대상이 끝난 뒤 = 정체 확인(winpid 읽기) 뒤 = t0 뒤에 생긴다 → 뿌리가 t0 보다 앞서
+#     생겼을 때만 걷는다(비교 = UTC · 같은 밀리초도 거절 · t0 이 비었거나 숫자가 아니거나 비교가 예외면 6 = 걷지 않음 쪽으로만 실패).
 _cys_tw_ps_lib() {
   _cys_tw_ps="\$ErrorActionPreference='SilentlyContinue'; \$keep=@('cysd.exe'); \
 function Snap { @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate) }; \
@@ -877,8 +896,11 @@ if (\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd[\$p]) { continue }
 function Seed2(\$t2, \$cd) { \$s=@{}; foreach (\$k in @(\$cd.Keys)) { \$x=@(\$t2 | Where-Object { [uint32]\$_.ProcessId -eq \$k }); \
 if (\$x.Count -eq 0 -or (\$x[0].CreationDate -eq \$cd[\$k] -and -not (\$keep -contains [string]\$x[0].Name))) { \$s[\$k]=\$cd[\$k] } }; \$s };"
   # 본 동작 — 종료 코드: 0 = 하나라도 죽임 · 3 = 대상 없음 · 4 = 죽인 것 0(이미 끝남·권한) · 5 = 대상 CreationDate 모름(가드 불가 → 걷지 않음)
+  #   · 6 = 뿌리가 t0 보다 앞서 생기지 않음(재사용된 윈 pid → 걷지 않음)
   _cys_tw_ps_main="\$r=[uint32]\$env:_CYS_TW_ROOT; \$t=Snap; \$o=@(\$t | Where-Object { [uint32]\$_.ProcessId -eq \$r }); \
 if (\$o.Count -ne 1) { exit 3 }; if (\$null -eq \$o[0].CreationDate) { exit 5 }; \
+\$ok=\$false; try { \$ok=(\$o[0].CreationDate.ToUniversalTime() -lt [DateTimeOffset]::FromUnixTimeMilliseconds([int64]\$env:_CYS_TW_T0).UtcDateTime) } catch { \$ok=\$false }; \
+if (\$ok -ne \$true) { exit 6 }; \
 \$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \$n=0; \
 foreach (\$i in @(\$r) + @(\$d)) { if (Stop-Process -Id \$i -Force -PassThru) { \$n++ } }; \
 \$t2=Snap; \$s2=Seed2 \$t2 \$cd; \$d2=Pick \$t2 \$s2; \
@@ -907,33 +929,38 @@ _cys_to_watch() {
     #     중계 포함)는 트리로 못 찾는다 = 종전과 같은 매달림(회귀 아님 · REALTEST W1-h 줄 · 러너 측정 기록).
     #   · 8초 = 러너 실측 powershell 지연(첫 기동 2.76초 · 이어서 0.28초 · 47775623577)의 약 3배.
     #   · powershell 은 감시자 안 별도 그룹에서 — 대상이 죽자마자 아래 메인이 감시자 그룹에 보내는 TERM 이 그것을 끊지 않게(실측 47774234819 fixproto 1판 rc 1).
-    _cys_tw_k=1; _cys_tw_wp=""; _cys_tw_me=""
+    _cys_tw_k=1; _cys_tw_wp=""; _cys_tw_t0=""
     # ★(codex w1h r2 N1) 대상 정체 = 부모·그룹 관계: 대상의 ppid 가 이 감시자의 부모(= 대상을 띄운 셸)와 같고 pgid 가 대상 pid 와 같을 때만
     #   같은 대상. 시작 때 잡은 winpid·시작 시각은 exec 로 바뀐다(러너 47781737783 · winpid 6/6 · 시작 시각 2/6 달라짐) = 정체로 못 씀.
-    #   메인은 대상을 거둔 뒤 감시자를 거둘 때까지 새 자식을 낳지 않으므로 재사용된 pid 가 두 값을 함께 맞출 수 없다(셸 내장 read 만 = 외부 프로세스 0).
-    #   ⚠남는 한계: /proc/self/ppid 를 못 읽는 MSYS 판이면 PS 길을 건너뜀(종전 동작) · 윈 pid 숫자 자체의 재사용 = PS 가 CreationDate 로만 가림.
-    { IFS= read -r _cys_tw_me < /proc/self/ppid; } 2>/dev/null
-    if [ -n "$_cys_tw_me" ] && { IFS= read -r _cys_tw_pp < "/proc/$_cys_tw_p/ppid" && IFS= read -r _cys_tw_pg < "/proc/$_cys_tw_p/pgid"; } 2>/dev/null \
-       && [ "$_cys_tw_pp" = "$_cys_tw_me" ] && [ "$_cys_tw_pg" = "$_cys_tw_p" ] \
-       && [ -r "/proc/$_cys_tw_p/winpid" ] && IFS= read -r _cys_tw_wp < "/proc/$_cys_tw_p/winpid" && [ -n "$_cys_tw_wp" ] \
-       && command -v powershell.exe >/dev/null 2>&1; then
+    #   메인은 대상을 거둔 뒤 감시자를 거둘 때까지 새 자식을 낳지 않으므로 재사용된 MSYS pid 가 두 값을 함께 맞출 수 없다(셸 내장 read 만).
+    # ★(codex w1h r3 BLOCK) t0 = 정체 확인 **직전**에 뜬다 → 진짜 뿌리(아래에서 읽은 winpid)는 읽기 전에 있었고, 그 번호가 PS 첫 Snap 전에
+    #   재사용됐다면 새 프로세스는 대상이 끝난 뒤 = t0 뒤에 생긴 것 = PS 가 6 으로 거절(_cys_tw_ps_lib 주석). 전제 = 읽은 순간 대상은
+    #   아직 메인이 거두지 않은 자식이라 그 윈 pid 가 아직 재사용되지 않았다(MSYS 부모가 자식 프로세스 핸들을 거둘 때까지 쥠 · 정체 확인과 같은 전제).
+    #   ⚠남는 한계: /proc/self/ppid 를 못 읽는 MSYS 판 · date 가 없음 = PS 길을 건너뜀(종전 동작 · 러너 9판 47782369306 = 읽힘).
+    if _cys_tw_rd "/proc/$_cys_tw_p/winpid" && command -v powershell.exe >/dev/null 2>&1 && _cys_tw_now \
+       && _cys_tw_rd /proc/self/ppid && _cys_tw_me=$_cys_tw_v \
+       && _cys_tw_rd "/proc/$_cys_tw_p/ppid" && [ "$_cys_tw_v" = "$_cys_tw_me" ] \
+       && _cys_tw_rd "/proc/$_cys_tw_p/pgid" && [ "$_cys_tw_v" = "$_cys_tw_p" ] \
+       && _cys_tw_rd "/proc/$_cys_tw_p/winpid"; then
+      _cys_tw_wp=$_cys_tw_v
       _cys_tw_ps_lib
       { set -m; } 2>/dev/null
-      _CYS_TW_ROOT="$_cys_tw_wp" powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $_cys_tw_ps_main" </dev/null >/dev/null 2>&1 &
+      _CYS_TW_ROOT="$_cys_tw_wp" _CYS_TW_T0="$_cys_tw_t0" powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $_cys_tw_ps_main" </dev/null >/dev/null 2>&1 &
       _cys_tw_q=$!
       ( sleep 8; kill -KILL "$_cys_tw_q" ) </dev/null >/dev/null 2>&1 &
       _cys_tw_qw=$!
-      wait "$_cys_tw_q" && _cys_tw_k=0          # 0 = 하나라도 죽임 · 그 밖(없음·0개·모름·8초) = 쏘지 않음 → 아래 MSYS KILL 이 가른다
+      wait "$_cys_tw_q" && _cys_tw_k=0          # 0 = 하나라도 죽임 · 그 밖(없음·0개·모름·t0 뒤 뿌리·8초) = 쏘지 않음 → 아래 MSYS KILL 이 가른다
       { kill -KILL -- "-$_cys_tw_qw" || kill -KILL "$_cys_tw_qw"; wait "$_cys_tw_qw"; } 2>/dev/null
     fi
     # 마지막 쓸기 = 종전 MSYS KILL. 윈 pid 를 읽었던 길이면 그 pid 가 **여전히 같은 대상**(윈 pid 같음)일 때만 — powershell 이 돈
     #   최대 8초 사이 MSYS pid 가 재사용됐으면 남의 그룹을 죽이지 않는다(codex w1h r1 B1).
-    if [ -z "$_cys_tw_wp" ] || { IFS= read -r _cys_tw_wp2 < "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_wp2" = "$_cys_tw_wp" ]; } 2>/dev/null; then
+    if [ -z "$_cys_tw_wp" ] || { _cys_tw_rd "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_v" = "$_cys_tw_wp" ]; }; then
       kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
       [ "$_cys_tw_k" = 0 ] || { kill -KILL "$_cys_tw_p" 2>/dev/null && _cys_tw_k=0; }
     elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p" 2>/dev/null; then
-      # (codex w1h r2 N2) PS 가 뿌리를 죽여 엔트리가 사라졌어도 그룹 구성원(MSYS 자손)이 남았으면 쓴다 — 그룹이 살아 있는 동안 그 번호는
-      #   새 그룹으로 재사용되지 않는다(= 남은 구성원은 이 대상의 것).
+      # (codex w1h r2 N2) PS 가 뿌리를 죽여 엔트리가 사라졌어도 그룹 구성원(MSYS 자손)이 남았으면 쓴다 — 그 그룹이 남아 있는 동안은
+      #   그 번호가 새 그룹으로 재사용되지 않는다. ⚠(codex w1h r3 MINOR) 원 그룹이 kill -0 과 KILL 사이에 다 사라지고 번호가 재사용되는
+      #   경합은 남는다 = 기준판(상한 뒤 바로 그룹 KILL)과 같은 계열.
       kill -KILL -- "-$_cys_tw_p" 2>/dev/null
     fi
     [ "$_cys_tw_k" = 0 ] || exit 1

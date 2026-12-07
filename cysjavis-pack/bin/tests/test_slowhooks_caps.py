@@ -551,10 +551,16 @@ def w1h_checks():
           and lib.count("Pick \\$t2 \\$s2") == 1 and lib.count("Pick \\$t \\$cd") == 1 and "Pick (Snap)" not in lib, "")
     # codex w1h r1 B1·B2: 「죽인 수」 로 쏨을 가른다 · 뿌리 CreationDate null = 걷지 않음 · MSYS 쓸기 전 윈 pid 같음 확인
     check("test_w1h_exit_codes", "if (\\$n -gt 0) { exit 0 }; exit 4" in lib and lib.count("if (Stop-Process -Id \\$i -Force -PassThru) { \\$n++ }") == 2 and "if (\\$null -eq \\$o[0].CreationDate) { exit 5 }" in lib, "")
-    check("test_w1h_target_identity_parentage", '[ "$_cys_tw_pp" = "$_cys_tw_me" ] && [ "$_cys_tw_pg" = "$_cys_tw_p" ]' in body
-          and 0 < body.find("/proc/self/ppid") < i_cmdv, "")
+    # codex w1h r3 BLOCK: 뿌리가 t0 보다 앞서 생겼을 때만 걷는다(예외·빈 값 = 6) · t0 는 정체 확인(/proc 읽기) 직전 · 감시자가 PS 에 넘긴다
+    #   (동작 = w1h-gate.sh 논리 M5~M7 + t0 가드 뺀 음성 대조 · 맥 pwsh 로도 돈다)
+    i_now = body.find("_cys_tw_now")
+    check("test_w1h_t0_guard", "if (\\$ok -ne \\$true) { exit 6 }" in lib and lib.find("exit 6") < lib.find("Pick \\$t \\$cd")
+          and 0 < i_cmdv < i_now < body.find("/proc/self/ppid") < i_ps and '_CYS_TW_T0="$_cys_tw_t0" powershell.exe' in body,
+          "now=%d" % i_now)
+    check("test_w1h_target_identity_parentage", '&& _cys_tw_rd "/proc/$_cys_tw_p/ppid" && [ "$_cys_tw_v" = "$_cys_tw_me" ]' in body
+          and '&& _cys_tw_rd "/proc/$_cys_tw_p/pgid" && [ "$_cys_tw_v" = "$_cys_tw_p" ]' in body, "")
     check("test_w1h_sweep_group_left", 'elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p"' in body, "")
-    check("test_w1h_sweep_same_winpid", '[ "$_cys_tw_wp2" = "$_cys_tw_wp" ]' in body and 0 < body.find("_cys_tw_wp2") < i_msys, "")
+    check("test_w1h_sweep_same_winpid", '_cys_tw_rd "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_v" = "$_cys_tw_wp" ]' in body, "")
     # 맥 동적 핀: PATH 에 가짜 powershell.exe(부르면 표지 파일) — 정상 길·상한 초과 길 둘 다 한 번도 안 불린다(/proc/<pid>/winpid 없음)
     tmp = tempfile.mkdtemp(prefix="w1h-")
     try:
@@ -569,6 +575,92 @@ def w1h_checks():
         r = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
         check("test_w1h_mac_never_calls_powershell", r.stdout.strip() == "0 124" and not os.path.exists(mark),
               "%r mark=%s" % (r.stdout.strip(), os.path.exists(mark)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    w1h_behavior_checks(src)
+
+
+# codex w1h r3 MAJOR: 안전·복구 조건을 문자열이 아니라 동작으로 — 맥에서 가짜 /proc(_cys_tw_rd 함수 치환)와 가짜 powershell.exe(셸 함수 ·
+#   표지 + 정한 종료 코드)를 주입해 실제 감시자(_cys_to_watch)를 돌린다(제품 코드에 시험 스위치 없음). 대상 = 6초 자고 late 를 찍는 sh.
+#   ㉠ a: 대상 ppid ≠ 감시자의 부모 → PowerShell 0회 · 종전 MSYS 그룹 KILL 로 상한에 끝남
+#   ㉡ b: PowerShell 이 뿌리만 끝냄(rc 0 · 그 뒤 winpid 엔트리 사라짐) → 그룹 쓸기(kill -0 → KILL)로 MSYS 자손까지 상한에 끝남
+#   ㉢ c: PowerShell 이 6(뿌리가 t0 뒤 = 재사용 윈 pid) → 쏨으로 세지 않고 종전 MSYS KILL · 넘긴 t0 = 이번 실행 안의 유닉스 밀리초
+#   음성 대조(늘 같은 실행): ㉠ ppid 비교를 뺀 사본 → PowerShell 불림 · ㉡ 그룹 쓸기(elif)를 뺀 사본 → 6초 매달림 + late · ㉢ t0 을 안 넘기는 사본 → 빈 t0
+W1H_HARNESS = r'''
+. "$1" || exit 3
+CYS_TIMEOUT_KIND=sh; CYS_TIMEOUT_KIND_PATH="bash:$BASH:$BASH_VERSION:$PATH"
+MARK=$2; GONE=$3; SCEN=$4
+_cys_tw_rd() {
+  _cys_tw_v=""
+  case "$1" in
+    /proc/self/ppid) _cys_tw_v=$$ ;;
+    /proc/*/ppid) if [ "$SCEN" = a ]; then _cys_tw_v=1; else _cys_tw_v=$$; fi ;;
+    /proc/*/pgid) _cys_tw_v=${1#/proc/}; _cys_tw_v=${_cys_tw_v%/pgid} ;;
+    /proc/*/winpid) [ -e "$GONE" ] || _cys_tw_v=4242 ;;
+  esac
+  [ -n "$_cys_tw_v" ]
+}
+powershell.exe() {
+  printf '%s %s
+' "$_CYS_TW_ROOT" "${_CYS_TW_T0-UNSET}" >> "$MARK"
+  case "$SCEN" in b) : > "$GONE"; return 0 ;; c) return 6 ;; esac
+  return 4
+}
+t1=$(date +%s)
+o="$(cys_timeout_run 1 sh -c 'sleep 6; echo late')"; rc=$?
+t2=$(date +%s)
+echo "$rc $((t2 - t1)) $t1 $t2 [$o]"
+'''
+
+
+def _w1h_behave(lib_path, scen, tmp):
+    mark, gone = os.path.join(tmp, "mark-" + scen), os.path.join(tmp, "gone-" + scen)
+    for f in (mark, gone):
+        if os.path.exists(f):
+            os.remove(f)
+    env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "CYS_STATE_DIR": os.path.join(tmp, "st")}
+    r = subprocess.run(["/bin/bash", "-c", W1H_HARNESS, "w1h", lib_path, mark, gone, scen],
+                       capture_output=True, text=True, env=env, timeout=60)
+    calls = open(mark).read().splitlines() if os.path.exists(mark) else []
+    f = r.stdout.split()
+    if len(f) < 5:
+        return None, calls, r.stdout + r.stderr
+    return (int(f[0]), int(f[1]), int(f[2]), int(f[3]), " ".join(f[4:])), calls, r.stdout.strip()
+
+
+def w1h_behavior_checks(src):
+    tmp = tempfile.mkdtemp(prefix="w1h-b-")
+    try:
+        muts = {
+            "a": ('&& _cys_tw_rd "/proc/$_cys_tw_p/ppid" && [ "$_cys_tw_v" = "$_cys_tw_me" ]', '&& _cys_tw_rd "/proc/$_cys_tw_p/ppid"'),
+            "b": ('    elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p" 2>/dev/null; then\n', '    elif false; then\n'),
+            "c": ('_CYS_TW_T0="$_cys_tw_t0" powershell.exe', 'powershell.exe'),
+        }
+        mlib = {}
+        for k, (a, b) in muts.items():
+            mlib[k] = os.path.join(tmp, "_lib.mut-%s.sh" % k)
+            with open(mlib[k], "w") as f:
+                f.write(src.replace(a, b, 1) if src.count(a) == 1 else "exit 3\n")
+        fast = lambda res: res is not None and res[0] == 124 and res[1] <= 3 and res[4] == "[]"
+        # ㉠
+        res, calls, raw = _w1h_behave(LIB, "a", tmp)
+        mres, mcalls, mraw = _w1h_behave(mlib["a"], "a", tmp)
+        check("test_w1h_behave_ppid_mismatch_no_powershell", fast(res) and calls == [] and len(mcalls) == 1,
+              "본=%r ps=%r · 음성(ppid 비교 뺌) ps=%r %r" % (raw, calls, mcalls, mraw))
+        # ㉡
+        res, calls, raw = _w1h_behave(LIB, "b", tmp)
+        mres, mcalls, mraw = _w1h_behave(mlib["b"], "b", tmp)
+        check("test_w1h_behave_ps_root_only_then_group_sweep", fast(res) and len(calls) == 1
+              and mres is not None and mres[1] >= 5 and "late" in mres[4],
+              "본=%r ps=%r · 음성(그룹 쓸기 뺌)=%r" % (raw, calls, mraw))
+        # ㉢
+        res, calls, raw = _w1h_behave(LIB, "c", tmp)
+        mres, mcalls, mraw = _w1h_behave(mlib["c"], "c", tmp)
+        t0 = calls[0].split()[1] if len(calls) == 1 and len(calls[0].split()) == 2 else ""
+        t0_ok = res is not None and t0.isdigit() and len(t0) >= 13 and res[2] * 1000 <= int(t0) <= res[3] * 1000 + 999
+        check("test_w1h_behave_t0_rejected_falls_back", fast(res) and len(calls) == 1 and calls[0].split()[0] == "4242" and t0_ok
+              and len(mcalls) == 1 and mcalls[0].split()[1:] in ([], ["UNSET"]),
+              "본=%r ps=%r · 음성(t0 안 넘김) ps=%r" % (raw, calls, mcalls))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

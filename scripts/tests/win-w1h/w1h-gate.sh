@@ -8,7 +8,8 @@
 # 합격(실기 줄 그대로) = rc 124 ∧ 걸린 시간 ≤ 상한 2초 + 여유(W1H_SLACK · 기본 8초 = powershell 지연분) ∧ 끝난 뒤 ping 프로세스 0.
 #   ping 20회 ≈ 19초 — KILL 이 손자까지 닿지 않으면 손자가 stdout 파이프를 물고 있어 치환이 ≈19초 매달린다(= 붉음).
 # 음성 대조(같은 실행 · 늘) = ① _lib.sh 사본에서 감시자가 쏘는 몸통(PS 가지치기 길 + MSYS KILL)을 통째로 뺀 변형 → W1-h 가 **붉어야**
-#   ② (윈) PS 가지치기를 taskkill //T 로 바꾼 사본 → Survivor 가 붉어야 ③ (윈) 생성 시각 가드를 뺀 사본 → 논리 시험이 붉어야(k 길 = ①② 해당 없음).
+#   ② (윈) PS 가지치기를 taskkill //T 로 바꾼 사본 → Survivor 가 붉어야 ③ (윈) 생성 시각 가드를 뺀 사본 → 논리 시험이 붉어야(k 길 = ①② 해당 없음)
+#   ④ (윈) t0 가드(뿌리가 t0 보다 앞서 생겼을 때만 걷기 · codex w1h r3)를 뺀 사본 → 논리 M5 가 붉어야.
 #   붉지 않으면 판정기가 대상을 때리지 못하는 것 = 판정 불가(exit 2).
 #
 # 사용: w1h-gate.sh [<_lib.sh 경로>]   (기본 = 저장소 cysjavis-pack/hooks/_lib.sh)
@@ -103,7 +104,7 @@ cleanup_ping() {  # 윈 러너 전용 — 다음 판정이 앞 판의 잔여 pin
 
 pre=$(ping_count)
 [ "$pre" = 0 ] || { echo "W1H 판정 불가: 시작 전부터 ping 프로세스 $pre 개"; exit 2; }
-echo "W1H 환경: uname=$(uname -s 2>/dev/null) · bash=$BASH_VERSION · WIN=$WIN · lib=$LIB"
+echo "W1H 환경: uname=$(uname -s 2>/dev/null) · bash=$BASH_VERSION · WIN=$WIN · lib=$LIB · date%3N=$(date +%s%3N 2>&1) · date%s=$(date +%s)"
 
 # ① 대상 판정
 judge target "$LIB"; r1=$?
@@ -134,33 +135,47 @@ fi
 #   M1 정상+재사용: 1바퀴 100 뿌리(10) · 101(11) · 102 = 부모 100 이지만 뿌리보다 먼저(5 = 재사용 고리) · 103 CYSD.EXE · 104(103 아래) ·
 #      105(12) / 2바퀴 = 101 번호가 cysd.exe(20)로 재사용 + 그 자식 108 · 105 아래 새 자식 106(14) → 0:100,101,105,106
 #   M2 뿌리 생성 시각 모름 → 5:(걷지 않음) · M3 죽이기 전부 실패 → 4: · M4 뿌리 없음 → 3: · B3 끊긴 고리(200 의 부모 150 이 표에 없음) → 0:100(= 못 잡음 · 남는 한계)
-#   음성 대조 = 생성 시각 가드를 뺀 사본으로 M1 → 102 가 끼어 붉어야 한다.
+#   ★t0 가드(codex w1h r3 · _CYS_TW_T0 = 생성 50초 자리 · 생성 초는 유닉스 1700000000 기준 · 로컬 시각 꼴 = CIM 과 같음):
+#   M5 뿌리가 t0 뒤(60)에 생김 = 재사용된 윈 pid → 6:(죽인 것 0) · M5e 뿌리가 t0 와 같은 밀리초 → 6: · M6 t0 비어 있음 → 6: · M7 t0 숫자 아님 → 6:
+#   음성 대조 = 생성 시각 가드를 뺀 사본으로 M1 → 102 가 끼어 붉어야 · t0 가드를 뺀 사본으로 M5 → 뿌리 100 을 죽여 붉어야 한다.
 LT1='(T 100 1 cmd.exe 10),(T 101 100 ping.exe 11),(T 102 100 notepad.exe 5),(T 103 101 CYSD.EXE 12),(T 104 103 claude.exe 13),(T 105 101 node.exe 12)'
 LT2='(T 101 100 cysd.exe 20),(T 108 101 z.exe 21),(T 106 105 x.exe 14),(T 104 103 claude.exe 13),(T 103 1 CYSD.EXE 12)'
-logic_case() {  # lib noguard(0/1) fail(0/1) T1 T2 → "rc:ids"
+LT0=1700000050000
+logic_case() {  # lib noguard(0 = 그대로 · 1 = 생성 시각 가드 뺌 · 2 = t0 가드 뺌) fail(0/1) T1 T2 [t0] → "rc:ids"
   bash -c '
     . "$1" >/dev/null 2>&1 || exit 3
     command -v _cys_tw_ps_lib >/dev/null 2>&1 || { echo NOFUNC; exit 0; }
     _cys_tw_ps_lib
     [ "$2" = 1 ] && _cys_tw_ps=$(printf "%s" "$_cys_tw_ps" | sed "s/\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd\[\$p\]/\$false/")
-    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ \$d=\$null; if (\$s -ge 0) { \$d=([datetime]0).AddSeconds(\$s) }; [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=\$d} }; \$global:sn=0; \$global:T1=@($4); \$global:T2=@($5); function Snap { \$global:sn++; if (\$global:sn -eq 1) { \$global:T1 } else { \$global:T2 } }; \$global:FAIL=$3; function Stop-Process { param(\$Id, [switch]\$Force, [switch]\$PassThru) if (\$global:FAIL -eq 1) { return }; [Console]::Out.WriteLine([string]\$Id); 1 };"
-    o=$(_CYS_TW_ROOT=100 powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $h $_cys_tw_ps_main" </dev/null 2>/dev/null | tr -d "\r"; exit "${PIPESTATUS[0]}"); rc=$?
+    if [ "$2" = 2 ]; then
+      m=$(printf "%s" "$_cys_tw_ps_main" | sed "s/if (\$ok -ne \$true) { exit 6 }; //")
+      [ "$m" != "$_cys_tw_ps_main" ] || { echo NOMUT; exit 0; }
+      _cys_tw_ps_main=$m
+    fi
+    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ \$d=\$null; if (\$s -ge 0) { \$d=([DateTimeOffset]::FromUnixTimeSeconds(1700000000+\$s)).LocalDateTime }; [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=\$d} }; \$global:sn=0; \$global:T1=@($4); \$global:T2=@($5); function Snap { \$global:sn++; if (\$global:sn -eq 1) { \$global:T1 } else { \$global:T2 } }; \$global:FAIL=$3; function Stop-Process { param(\$Id, [switch]\$Force, [switch]\$PassThru) if (\$global:FAIL -eq 1) { return }; [Console]::Out.WriteLine([string]\$Id); 1 };"
+    o=$(_CYS_TW_ROOT=100 _CYS_TW_T0="$6" powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $h $_cys_tw_ps_main" </dev/null 2>/dev/null | tr -d "\r"; exit "${PIPESTATUS[0]}"); rc=$?
     printf "%s:%s\n" "$rc" "$(printf "%s\n" "$o" | grep -E "^[0-9]+$" | sort -n | paste -sd, -)"
-  ' w1h "$1" "$2" "$3" "$4" "$5"
+  ' w1h "$1" "$2" "$3" "$4" "$5" "${6-$LT0}"
 }
 judge_logic() {
-  local o bad=0 c n f t1 t2 want got
+  local o bad=0 c n f t1 t2 want got t0
   o=$(logic_case "$1" 0 0 "$LT1" "$LT2")
   [ "$o" = NOFUNC ] && { echo "W1H[logic] 해당 없음(대상 _lib.sh 에 가지치기 함수 없음)"; return 9; }
   for c in "M1|0|$LT1|$LT2|0:100,101,105,106" "M2|0|(T 100 1 cmd.exe -1),(T 101 100 ping.exe 11)|(T 1 0 x 1)|5:" "M3|1|$LT1|$LT2|4:" \
-           "M4|0|(T 101 100 ping.exe 11)|(T 1 0 x 1)|3:" "B3|0|(T 100 1 cmd.exe 10),(T 200 150 ping.exe 11)|(T 200 150 ping.exe 11)|0:100"; do
+           "M4|0|(T 101 100 ping.exe 11)|(T 1 0 x 1)|3:" "B3|0|(T 100 1 cmd.exe 10),(T 200 150 ping.exe 11)|(T 200 150 ping.exe 11)|0:100" \
+           "M5|0|(T 100 1 notepad.exe 60),(T 101 100 ping.exe 61)|(T 1 0 x 1)|6:" "M5e|0|(T 100 1 notepad.exe 50),(T 101 100 ping.exe 61)|(T 1 0 x 1)|6:" \
+           "M6|0|$LT1|$LT2|6:|" "M7|0|$LT1|$LT2|6:|abc"; do
     n=${c%%|*}; c=${c#*|}; f=${c%%|*}; c=${c#*|}; t1=${c%%|*}; c=${c#*|}; t2=${c%%|*}; want=${c#*|}
-    got=$(logic_case "$1" 0 "$f" "$t1" "$t2")
+    case "$want" in *'|'*) t0=${want#*|}; want=${want%%|*} ;; *) t0=$LT0 ;; esac
+    got=$(logic_case "$1" 0 "$f" "$t1" "$t2" "$t0")
     if [ "$got" = "$want" ]; then echo "W1H[logic:$n] 합격 · $got"; else echo "W1H[logic:$n] 불합격 · $got(기대 $want)"; bad=1; fi
   done
   got=$(logic_case "$1" 1 0 "$LT1" "$LT2")
   case "$got" in *102*) echo "W1H[logic:guard] 음성 대조 붉음(기대대로) · 가드 뺀 사본 = $got" ;;
     *) echo "W1H[logic] 판정 불가: 가드 뺀 사본이 102 를 안 잡음($got)"; return 2 ;; esac
+  got=$(logic_case "$1" 2 0 "(T 100 1 notepad.exe 60),(T 101 100 ping.exe 61)" "(T 1 0 x 1)")
+  case "$got" in 0:100*) echo "W1H[logic:t0] 음성 대조 붉음(기대대로) · t0 가드 뺀 사본 = $got(재사용 뿌리를 죽임)" ;;
+    *) echo "W1H[logic] 판정 불가: t0 가드 뺀 사본이 재사용 뿌리를 안 죽임($got)"; return 2 ;; esac
   return $bad
 }
 

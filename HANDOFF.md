@@ -12,5 +12,9 @@
 - N7 실패 로그 4곳(읽기·열기·쓰기·fsync) 중 끝 판독 실패만 행위 시험(읽기 권한 없는 append 핸들) · 나머지는 디스크 오류 주입 불가로 코드 검토만.
 - 윈도우 실측 0(N7 append 핸들 · N3 윈 codex 빈 핀 → S1 로 새 대화).
 
+## 알려진 한계(codex 2R · 회귀 아님 · 이번 판 무변)
+- phoenix 는 codex 의 새 대화 기동을 fresh 로 확정하지 못한다 = 종전과 같은 unverified(대조표 PHOENIX-CODEX-COMPARE.md) · F-1 을 codex 로 넓히는 일은 세션 폴더 꼴이 달라 따로 설계.
+- feed.jsonl 복원: created_at 동률 항목 사이 차례는 HashMap 차례(기준 de50011f7 에도 같음 · 둘째 정렬 키 = 뒤 판 후보).
+
 ## 📌 범위 밖
 - approval_audit.jsonl 같은 append 꼴 · S9 · 윈 codex 단독 좌석 핀(수집기 쪽 증명 · DESIGN-S1 📌).

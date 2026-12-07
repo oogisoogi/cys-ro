@@ -261,9 +261,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · 바뀐 것 = feed_tail_lacks_newline 반환을 io::Result 로 · 새 함수 append_feed_line(끝 판독 실패 = 줄바꿈 앞붙임 + 로그) ·
   //     persist_feed_item 이 그것을 부름 · Daemon::new 압축 실패 로그 3줄 · 시험 2(n7_tail_probe… · n7_noncanonical…) — 모두 feed.jsonl 파일 길.
   //   · handlers.rs 바이트 무변 · PTY·좌석 쓰기 부름 0(더한 write 낱말 = feed.jsonl write_all 1곳) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 10(TICKET=cysr-1122-v0154-restore r3 · codex 2R C · state.rs 4c796d87… → aee5637dce604309… · handlers 그대로):
+  //   · 바뀐 것 = 시험 n7_clean_feed_roundtrip_is_byte_identical 의 문서 주석 2줄(주장 좁힘)뿐 · 제품 코드 0 · 쓰기 부름 0.
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "547ebc46bfa0b99aebcc83ab4a8e599d368dda9594ece1fc4baa9f1c24eed01f",
-    "src/bin/cysd/state.rs": "4c796d873a8b6d8527abec7c66455dcc8ef01829a51a616c42004aed8bc17f36",
+    "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

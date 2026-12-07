@@ -18253,7 +18253,8 @@ mod u10_feed_restart_tests {
         cleanup(&td, &sock);
     }
 
-    /// N7 대조군: 압축 출력 꼴(LF · 빈 줄 없음 · 파싱 불가 줄 먼저 · 항목 created_at 순)인 멀쩡한 파일은 재시작 왕복 뒤 **바이트 동일**.
+    /// N7 대조군: created_at 이 모두 다른 압축 출력 꼴(LF · 빈 줄 없음 · 파싱 불가 줄 먼저 · 항목 created_at 순)인 멀쩡한 파일은 재시작 왕복 뒤
+    /// **바이트 동일**. created_at 동률 항목 사이 차례는 HashMap 순회 차례라 보장 안 함(기준 de50011f7 과 같음 · DESIGN-N7).
     /// (그 밖 꼴 — CRLF·빈 줄·BOM·긴 줄 — 은 위 n7_noncanonical_clean_feed_normalizes_like_lines 가 핀.)
     #[test]
     fn n7_clean_feed_roundtrip_is_byte_identical() {

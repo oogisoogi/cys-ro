@@ -21,6 +21,10 @@
 - 한 폴더 한 codex 좌석이고 핀이 빈 경우(윈도우 codex · lsof 전 사망) 재시작 때 대화 기억을 잃음(지침은 전문 주입).
 - R1 다좌석 cwd · 빈 핀 → 종전 = 남의 최근 대화 · 이후 = 새 대화. R2 빈 id `""` → 종전 = `resume `(깨진 명령) · 이후 = 새 대화. R3 id 있음 → 무변.
 
+## 한계(codex 2R A · master 처분 = 회귀 아님이면 이번 판 무변)
+- phoenix 는 codex 의 새 대화 기동을 fresh 로 확정하지 못한다 = 종전(`resume --last`)과 같은 unverified(`fresh_expected` 는 claude 전용 · `legacy_verify_outcome` 「핀 부재」/「transient」) — 기준·머리 대조표 = `PHOENIX-CODEX-COMPARE.md`.
+- F-1(세션 부재 = fresh 확정)을 codex 로 넓히는 일은 세션 폴더 꼴(`~/.codex/sessions/<날짜>/rollout-*.jsonl`)이 claude(`<cfg>/projects/<cwd>/<id>.jsonl`)와 달라 따로 설계.
+
 ## 📌 뒤 판 = (나)의 더 나은 꼴
 - 증명 자리는 복원 순간이 아니라 **수집기**(데몬 · 살아 있는 좌석 목록이 있는 곳): 윈도우 codex 가 「단독 live 좌석 ∧ 좌석 기동 뒤 생긴 rollout ∧ 다른 좌석이 안 쥠」 이면 그 rollout 의 id 를 핀 →
   복원은 `resume <id>`(정확 재개). 그래도 사람 손 codex 사각은 남음(원작자 LIMITS 와 같음) → 판단 필요 · 1.1.23 후보.

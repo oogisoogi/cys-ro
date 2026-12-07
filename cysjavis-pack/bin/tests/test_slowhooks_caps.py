@@ -115,6 +115,7 @@ def main():
     runner_checks()
     runner_checks_r3()
     directive_checks()
+    w1h_checks()
 
     if FAILS:
         print("\n%d FAIL: %s" % (len(FAILS), ", ".join(FAILS)))
@@ -522,6 +523,47 @@ def directive_checks():
     miss = [k for k, v in places.items() if not all(tok in v for tok in HOLD_TOKENS)]
     check("test_boot_hold_parity (%d곳)" % len(places), not miss, miss)
 
+
+
+def w1h_checks():
+    """W1-h(1.1.22 · TICKET=cysr-1122-w1h-ci · master#6b1a8dcd B): 윈 가지치기 트리 종료의 정적 계약 + 맥 동적 핀.
+    러너 실측(손자 트리까지 죽음 · cysd.exe 살아남음 · Pick 논리·가드 음성 대조)은 scripts/tests/win-w1h/w1h-gate.sh = windows-health."""
+    src = rd(LIB)
+    m = re.search(r"^_cys_to_watch\(\) \{\n.*?^\}\n", src, re.S | re.M)
+    body = "\n".join(l for l in (m.group(0) if m else "").splitlines() if not l.lstrip().startswith("#"))   # 주석 줄 제외
+    i_sleep = body.find('sleep "$_cys_tw_s" || exit 1')
+    i_cmdv = body.find("command -v powershell.exe")
+    i_lib = body.find("_cys_tw_ps_lib")
+    i_ps = body.find("powershell.exe -NoProfile -NonInteractive -Command")
+    i_msys = body.find('kill -KILL -- "-$_cys_tw_p"')
+    # ① 정상 길(상한 안에 끝남) 외부 프로세스 0 = powershell 관련 줄은 전부 감시자의 sleep 뒤(상한을 넘긴 길)에만
+    check("test_w1h_powershell_only_after_deadline",
+          body and 0 < i_sleep < i_cmdv < i_lib < i_ps < i_msys and body.count("powershell") == 2,
+          "sleep=%d cmdv=%d lib=%d ps=%d msys=%d n=%d" % (i_sleep, i_cmdv, i_lib, i_ps, i_msys, body.count("powershell")))
+    check("test_w1h_powershell_bounded_8s", '( sleep 8; kill -KILL "$_cys_tw_q" )' in body, "")
+    lm = re.search(r"^_cys_tw_ps_lib\(\) \{\n.*?^\}\n", src, re.S | re.M)
+    lib = lm.group(0) if lm else ""
+    # 변수만 채운다(명령 치환·외부 호출 0) · 가지치기 목록 · pid 재사용 가드 · 2바퀴
+    check("test_w1h_pslib_builds_text_only", lib and "$(" not in lib and "`" not in lib, len(lib))
+    check("test_w1h_keep_list_cysd", "\\$keep=@('cysd.exe')" in lib, "")
+    check("test_w1h_pid_reuse_guard", "\\$c.CreationDate -lt \\$cd[\\$p]" in lib, "")
+    check("test_w1h_two_rounds", lib.count("Pick (Snap)") == 1 and lib.count("Pick \\$t \\$cd") == 1, "")
+    # 맥 동적 핀: PATH 에 가짜 powershell.exe(부르면 표지 파일) — 정상 길·상한 초과 길 둘 다 한 번도 안 불린다(/proc/<pid>/winpid 없음)
+    tmp = tempfile.mkdtemp(prefix="w1h-")
+    try:
+        mark = os.path.join(tmp, "ps-called")
+        fake = os.path.join(tmp, "powershell.exe")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\n: > %s\n" % mark)
+        os.chmod(fake, 0o755)
+        env = {"PATH": tmp + os.pathsep + "/usr/bin:/bin", "HOME": tmp, "CYS_STATE_DIR": os.path.join(tmp, "st")}
+        script = (". %s\nCYS_TIMEOUT_KIND=sh; CYS_TIMEOUT_KIND_PATH=\"bash:$BASH:$BASH_VERSION:$PATH\"\n"
+                  "o=\"$(cys_timeout_run 3 true)\"; a=$?\no=\"$(cys_timeout_run 1 sleep 5)\"; b=$?\necho \"$a $b\"\n") % LIB
+        r = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+        check("test_w1h_mac_never_calls_powershell", r.stdout.strip() == "0 124" and not os.path.exists(mark),
+              "%r mark=%s" % (r.stdout.strip(), os.path.exists(mark)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 if __name__ == "__main__":
     sys.exit(main())

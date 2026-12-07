@@ -811,7 +811,8 @@ cys_hook_fail() {
 #   않고, 같은 값을 `<상태 폴더>/timeout-kind.cache`(3줄 = 종류 · PATH · 셸)에도 적어 **다음 훅 프로세스**도 셸 내장 read 로
 #   물려받는다(호출 대부분이 `$(cys_timeout_run …)` 서브셸 안이라 export 만으로는 부모·형제 훅에 닿지 않는다 — 실측).
 #   적중·다시 재는 조건 = 아래 r4 계약. 판별 비용 = 외부 프로세스 2~3개 + 0.1초(python 0).
-#   ⚠윈 Git Bash 셸 감시(②)는 MSYS 그룹 신호가 네이티브(.exe) 손자 트리까지 닿는지 미실측 = PLAN W1 항목.
+#   ★윈 Git Bash 셸 감시(②) = MSYS 그룹 신호가 네이티브(.exe) 손자 트리에 안 닿음(러너 실측 47774234819) → 상한 초과 길에서 가지치기 트리
+#   종료(_cys_tw_ps_lib · W1-h)를 먼저 한다 · 실행기 k(timeout) 길은 손자까지 끊고 cysd 대역은 살림(러너 47776410885 · 고침 불요).
 #   ★(integ3 r4 · master#107917de 「덧대지 말고 줄인다」 · codex r2·r3) 지금 계약:
 #   · 사다리 = k:(-k 되는 timeout/gtimeout) → sh(셸 감시 · 그룹 KILL 되는 셸) → none(상한 없이 + 1회 기록). -k 없는 timeout 은
 #     쓰지 않는다(TERM 무시 대상에 끝이 없다 · p: 종류 삭제).
@@ -854,6 +855,29 @@ _cys_to_grp_ok() {
     if kill -0 -- "-$_cys_tg_j" 2>/dev/null; then _cys_tg_r=0; else _cys_tg_r=1; fi
     kill "$_cys_tg_j" 2>/dev/null; exit "$_cys_tg_r" ) >/dev/null 2>&1 </dev/null
 }
+# ★W1-h 가지치기 트리 종료(윈 전용 · 셸 감시가 상한을 넘긴 길에서만 부른다 · 외부 프로세스 0 = 변수만 채운다).
+#   _cys_tw_ps = PowerShell 함수 정의(Snap · Pick) · _cys_tw_ps_main = 본 동작. 시험은 _cys_tw_ps 만 꺼내 합성 프로세스 표로 Pick 을 잰다.
+#   계약(master#6b1a8dcd): ① 스냅샷 먼저(CIM Win32_Process 1회 통째) → 대상(=_CYS_TW_ROOT 윈 pid)부터 부모 먼저 죽임 → 1회 더 조회해
+#   그 사이 생긴 자식을 한 번 더(최대 2바퀴) ② pid 재사용 가드 = 자식의 CreationDate 가 부모보다 앞서면 그 고리는 버림(윈은 부모 pid
+#   숫자를 재사용) ③ 가지치기 = $keep 의 이름(대소문자 무시)을 만나면 그것과 그 아래는 건드리지 않음 — cys CLI 가 자동 기동·분리
+#   기동으로 띄우는 상주 프로세스 = cysd.exe 하나(cys.rs spawn_detached_daemon :5594-5622 · 그 밖 Survivor 스폰 = 작업 스케줄러
+#   ·cysd 아래라 트리 밖 — 표 = TICKET 보고) · 유닉스는 cysd 가 setsid 로 그룹 밖이라 그룹 KILL 에 안 닿는 것과 같은 뜻.
+#   종료 코드: 0 = 죽임 · 3 = 대상이 이미 없음(쏘지 않음).
+_cys_tw_ps_lib() {
+  _cys_tw_ps="\$ErrorActionPreference='SilentlyContinue'; \$keep=@('cysd.exe'); \
+function Snap { @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate) }; \
+function Pick(\$tbl, \$cd) { \$out=New-Object System.Collections.ArrayList; \$q=New-Object System.Collections.Queue; \
+foreach (\$k in @(\$cd.Keys)) { \$q.Enqueue(\$k) }; \
+while (\$q.Count -gt 0) { \$p=\$q.Dequeue(); foreach (\$c in \$tbl) { \$id=[uint32]\$c.ProcessId; \
+if ([uint32]\$c.ParentProcessId -ne \$p -or \$cd.ContainsKey(\$id)) { continue }; \
+if (\$keep -contains [string]\$c.Name) { continue }; \
+if (\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd[\$p]) { continue }; \
+\$cd[\$id]=\$c.CreationDate; [void]\$out.Add(\$id); \$q.Enqueue(\$id) } }; ,\$out };"
+  _cys_tw_ps_main="\$r=[uint32]\$env:_CYS_TW_ROOT; \$t=Snap; \$o=@(\$t | Where-Object { [uint32]\$_.ProcessId -eq \$r }); \
+if (\$o.Count -ne 1) { exit 3 }; \$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \
+Stop-Process -Id \$r -Force; foreach (\$i in \$d) { Stop-Process -Id \$i -Force }; \
+\$d2=Pick (Snap) \$cd; foreach (\$i in \$d2) { Stop-Process -Id \$i -Force }; exit 0"
+}
 # 셸 감시 실행(배경 실행 + sleep 타이머 + 그룹째 KILL) — 감시가 쏘았으면 _cys_tw_fired=1 · rc 124.
 #   ★stdin 보존: 셸은 배경 명령 stdin 을 /dev/null 로 돌린 **뒤** 명시 리다이렉션을 적용한다(POSIX · bash 3.2 실측) —
 #   그래서 원 stdin 을 fd 9 로 먼저 떠 두고 그것을 물린다(`printf … | cys_timeout_run 8 …` 가 입력을 잃지 않게).
@@ -868,7 +892,26 @@ _cys_to_watch() {
   ( exec >/dev/null 2>&1 </dev/null
     sleep "$_cys_tw_s" || exit 1
     trap '' TERM
-    kill -KILL -- "-$_cys_tw_p" 2>/dev/null || kill -KILL "$_cys_tw_p" 2>/dev/null || exit 1
+    # ★W1-h(1.1.22 · TICKET=cysr-1122-w1h-ci · master#6b1a8dcd B): 윈 Git Bash(MSYS)의 그룹 KILL 은 네이티브(.exe) 손자 트리에
+    #   닿지 않는다(러너 실측 47774234819 · cmd.exe→PING.EXE 가 파이프를 물어 치환이 19초 매달림). 그래서 대상에 윈 pid 가 있고
+    #   powershell 이 있으면 **상한을 넘긴 이 길에서만** 가지치기 트리 종료(_cys_tw_ps_lib)를 먼저 하고, 마지막에 종전 MSYS KILL 로 쓴다.
+    #   · 맥·리눅스 = /proc/<pid>/winpid 가 없어 종전 그대로 · powershell 없음·8초 넘김·실패 = 종전 동작(MSYS KILL)으로 내려감.
+    #   · 8초 = 러너 실측 powershell 지연(첫 기동 2.76초 · 이어서 0.28초 · 47775623577)의 약 3배.
+    #   · powershell 은 감시자 안 별도 그룹에서 — 대상이 죽자마자 아래 메인이 감시자 그룹에 보내는 TERM 이 그것을 끊지 않게(실측 47774234819 fixproto 1판 rc 1).
+    _cys_tw_k=1
+    if [ -r "/proc/$_cys_tw_p/winpid" ] && IFS= read -r _cys_tw_wp < "/proc/$_cys_tw_p/winpid" && [ -n "$_cys_tw_wp" ] \
+       && command -v powershell.exe >/dev/null 2>&1; then
+      _cys_tw_ps_lib
+      { set -m; } 2>/dev/null
+      _CYS_TW_ROOT="$_cys_tw_wp" powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $_cys_tw_ps_main" </dev/null >/dev/null 2>&1 &
+      _cys_tw_q=$!
+      ( sleep 8; kill -KILL "$_cys_tw_q" ) </dev/null >/dev/null 2>&1 &
+      _cys_tw_qw=$!
+      wait "$_cys_tw_q" && _cys_tw_k=0
+      kill -KILL -- "-$_cys_tw_qw" 2>/dev/null || kill -KILL "$_cys_tw_qw" 2>/dev/null
+    fi
+    kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
+    [ "$_cys_tw_k" = 0 ] || kill -KILL "$_cys_tw_p" 2>/dev/null || exit 1
     exit 0 ) &
   _cys_tw_w=$!
   [ "$_cys_tw_m" = 1 ] || set +m

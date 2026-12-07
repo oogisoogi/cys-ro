@@ -413,7 +413,7 @@ SAFETY_CLAUSES = {
         #   (governance.rs `queue_starve_alert_secs`). 운영자가 "우리 함대는 기아 경보가 꺼져 있다" 고 읽는 문면이었다.
         #   대응은 두 가지뿐이다: 경보 요약의 처방 코드(`remedy=<코드>`)를 사람에게 그대로 전달 · LLM 자동 조치 금지(코드 상수
         #   `REMEDY_LLM_SUFFIX` 와 같은 뜻 — 종전의 '자동 강제배달 금지' 문장과 합쳤다). 한도 경보 항은 **오너 결재 문면 그대로**다(보충 2차):
-        #   본문의 `in_use=0 ∧ age>1800` 또는 `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않고 `alert_eligible` 로 재확인 — 아래
+        #   본문의 `in_use≠1 ∧ age>1800` ∨ `reset<0`(N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4: ≠1 = 0 또는 모름 na) 이면 신규 작업 제한 판단의 근거로 쓰지 않고 `alert_eligible` 로 재확인 — 아래
         #   `QueueStarvedDocContract` 가 그 문장의 낱말(나이 상한 1800 · 재확인 키 · 규칙 모양)을 데몬 코드와 대조한다.
         ("queue.starved 기본값", "`CYS_QUEUE_STARVE_ALERT_SECS` 기본 600초(0=끔)"),
         # ★(0.14.43 · 성찰 1회차 R1F-DOC · S5 M1·m1·m2 · 의식적 재핀) 위 문면이 바뀌었다: ①`remedy=<코드>` 는 0.14.43 데몬만 싣는다(0.14.42 본체에도
@@ -425,7 +425,7 @@ SAFETY_CLAUSES = {
                                  "사람 운영자 전용(depth_high 와 겹쳐도)**"),
         ("queue.starved 사람 운영자 전용 복원", "금지 — 사람 운영자 전용(depth_high 와 겹쳐도)"),
         ("queue.starved 처방 코드가 없으면 blocked_by 전달", "(처방 코드 · 없으면 `blocked_by`)는 master·오너(사람)에게 그대로 전달"),
-        ("한도 경보 낡은 값 읽기(오너 결재 문면)", "`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use=0 ∧ age>1800` 또는 `reset<0` 이면 "
+        ("한도 경보 낡은 값 읽기(오너 결재 문면)", "`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use≠1 ∧ age>1800` ∨ `reset<0` 이면 "
                                     "신규 작업 제한 판단의 근거로 쓰지 않는다 — `cys status --json` 의 `alert_eligible` 로 재확인"),
     ),
     "MASTER_DIRECTIVE.md": (
@@ -2466,7 +2466,9 @@ class CsoDirectiveRevision(unittest.TestCase):
         size = lambda name: os.path.getsize(os.path.join(REAL_DIRECTIVES_DIR, name))   # 실제 파일(전체 검체 재실행이 DIRECTIVES_DIR 을 임시 사본으로 바꿔도 영향 없다)
         #   ⑩′ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#54fd45a2 승인 +75 B 안): CSO 57,687 → 57,757(+70 B =
         #     원작자 0.15.2 카드 8 — CSO 5줄(111·127·258·299·316) 명령 끝 `; echo "rc=$?"` · 짝 = 관문 print_rc_core(f484b05ea) 뒤에만).
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57757, "CSO_DIRECTIVE.md 바이트 예산(57,757) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        #   ⑪ 2026-12-07 하향(1.1.22 · TICKET=cysr-1122-v0154-low · N4 · 원작자 0.15.3 U4-FIX1): CSO 57,757 → 57,756(−1 B = 한도 경보 읽기 문장
+        #     `in_use=0` → `in_use≠1`(+2 B) · 「또는」 → 「∨」(−3 B) · 래칫).
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57756, "CSO_DIRECTIVE.md 바이트 예산(57,756) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         #   ⑥ 2026-11-20 상향(1.1.16 · TICKET=cysr-1116-borrow23-1119 · 차용 ③ 가벼운 시작 손잡이 1줄): ④ 문단을 433 → 501 B 로 줄여 쓴 뒤 남는 +68 B — MASTER 86,625 → 86,693 · CEO 102,111 → 102,179
         #   ⑥ 2026-11-20 상향(같은 티켓 · 독립 검증 V-3 · master#afc55645): light 일 때 빠지는 것 4가지 + CSO 여는 명령 + 진실원 = 데몬 — ④ 줄 수 유지(§2 줄 번호 핀) · MASTER 86,949 · CEO 102,435
         #   ⑧ 2026-11-20 통합(TICKET=cysr-1116-integ-1120): b23 ⑥(86,949 / 102,435) + s6 「★ 대화 화면 표식」 +1,185 B(s6 갈래 86,625 → 87,810 · 103,296) —
@@ -3438,24 +3440,24 @@ class QueueStarvedDocContract(unittest.TestCase):
         self.assertIsNotNone(found, "accounts.rs 의 경보 입력 관측 나이 상한 기본값을 읽지 못했다(측정 불능)")
         secs = int(found.group(1))
         cso = self.body("CSO_DIRECTIVE.md")
-        self.assertIn("`in_use=0 ∧ age>%d`" % secs, cso, "지침의 나이 상한이 코드 기본값(%d초)과 다르다" % secs)
-        # ④ 재확인 키와 판정 규칙의 모양 — `alert_eligible` 을 데몬이 싣고, 규칙이 '사용 중 아님 ∧ 나이 > 상한' 을 거르는 모양이다
+        self.assertIn("`in_use≠1 ∧ age>%d`" % secs, cso, "지침의 나이 상한이 코드 기본값(%d초)과 다르다" % secs)
+        # ④ 재확인 키와 판정 규칙의 모양 — `alert_eligible` 을 데몬이 싣고, 규칙이 '사용 중으로 알려지지 않음(0 또는 모름) ∧ 나이 > 상한' 을 거르는 모양이다(N4)
         self.assertIn('m.insert("alert_eligible".into()', self.accounts, "데몬이 `alert_eligible` 키를 싣지 않는다 — 지침의 재확인 경로가 사라진다")
         # 지침이 가리키는 `cys status --json` 의 좌석 `usage` 쪽 키(좌석 와이어)도 따로 건다 — 위는 `usage.accounts` 행의 삽입 지점이다
         self.assertIn('o.insert("alert_eligible".into(), json!(alert_eligible(live, tri, age, stale_secs)))', self.accounts,
                       "`cys status --json` 좌석 `usage` 의 `alert_eligible` 키가 사라졌다 — 지침이 가리키는 재확인 경로가 끊긴다")
-        self.assertIn("in_use != Some(false) || !(age > stale_secs)", self.accounts, "경보 적격 판정 규칙의 모양이 지침 문장과 달라졌다")
+        self.assertIn("in_use == Some(true) || !(age > stale_secs)", self.accounts, "경보 적격 판정 규칙의 모양이 지침 문장과 달라졌다")
         # ⑤ 두 경보 이름 — 경보 엔진이 `alert.<kind>` 로 내는 종류
         self.assertIn('format!("alert.{}", a.kind)', self.governance, "경보 이름 조립(`alert.<kind>`)이 바뀌었다")
         for kind in ("account_rate", "rate_limit"):
             self.assertIn('kind: "%s".into()' % kind, self.alerts, "경보 엔진이 `%s` 종류를 내지 않는다" % kind)
         # ⑥ 지침 문장 — 결재 문면 전체가 정확히 1번(SAFETY_CLAUSES 와 별개로 여기서도 건다) · 종전의 넓은 문면이 되살아나지 않았다
-        sentence = ("`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use=0 ∧ age>%d` 또는 `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — "
+        sentence = ("`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use≠1 ∧ age>%d` ∨ `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — "
                     "`cys status --json` 의 `alert_eligible` 로 재확인" % secs)
         self.assertEqual(cso.count(sentence), 1, "오너 결재 문면이 정확히 1번이어야 한다")
         self.assertNotIn("은 상신 말고 관찰", cso, "결재 문면보다 넓은 종전 문면(`in_use=0` 전반 관찰)이 되살아났다")
         # 음성 대조 — 나이 상한을 바꾼 문면은 조항 핀이 잡는다(검사기가 공허하지 않다)
-        wrong = self.raw["CSO_DIRECTIVE.md"].replace("`in_use=0 ∧ age>%d`" % secs, "`in_use=0 ∧ age>600`", 1)
+        wrong = self.raw["CSO_DIRECTIVE.md"].replace("`in_use≠1 ∧ age>%d`" % secs, "`in_use≠1 ∧ age>600`", 1)
         self.assertNotEqual(wrong, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         self.assertIn("한도 경보 낡은 값 읽기(오너 결재 문면)", missing_safety_clauses("CSO_DIRECTIVE.md", wrong))
 

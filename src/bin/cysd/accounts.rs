@@ -33,7 +33,7 @@
 //! 잠금 순서 불변식: accounts → (해제) → analytics. 역순 금지(교착).
 //!
 //! ★0.14.43(B3 · 한도 경보 신선도 규칙 — 오너 결재): 경보 입력 = `rate_window_live` ∧ (사용 중 ∨ 관측 나이 ≤ 1800초). 로그인을 바꾼 뒤에도 옛
-//! 계정의 리셋 전 값(99%)이 30분마다 CSO 로 가던 결함의 처방이다. 판정 불가 = 사용 중(실패 방향 = 경보 유지).
+//! 계정의 리셋 전 값(99%)이 30분마다 CSO 로 가던 결함의 처방이다. 판정 불가 = 상한 안에서만 사용 중(1.1.22 N4 · 원작자 0.15.3 U4 — 종전 = 나이와 무관하게 사용 중).
 //! 좌석 신원 표([`seat_identity_view`])가 그 '사용 중'의 재료다 — **락 간선(새 간선 없음 · 겹쳐 쥐지 않는다)**:
 //!   ① `surfaces` 락(좌석 표만 복사 · 파일 IO 없음) → **해제** → ② 폴더별 신원 판독(어떤 락도 쥐지 않은 채 · 60초 하한 캐시 `Daemon::seat_ident_cache` 는
 //!   조회·기록 때만 순간 잡는다 · 캐시 락 안에서 다른 락을 잡지 않는다 · 실판독 `claude_identity_unlocked` 는 종전 규율대로 accounts 락을 순간만) →
@@ -2767,8 +2767,10 @@ pub fn seat_in_use(rate_account: Option<&str>, current: Option<&str>, alive: boo
     seat_in_use_tri(rate_account, current, alive, is_claude) != Some(false)
 }
 
-/// ★순수: 경보 적격 = `live` ∧ (`in_use != Some(false)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
-/// 판정 불가(`None`)는 사용 중으로 본다 · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(둘 다 경보를 지우는 쪽으로 오판하지 않는다).
+/// ★순수: 경보 적격 = `live` ∧ (`in_use == Some(true)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
+/// 사용 중 「모름」(`None`)은 상한 안에서만 적격(★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 `in_use != Some(false)` 는 모름을 사용 중으로
+/// 쳐서 몇 시간 된 값이 REMIND 마다 새 경보로 다시 나갔다) · CSO 지침이 이 규칙을 `in_use≠1 ∧ age>1800` 으로 적는다(test_cso_directive_rev.py 핀) ·
+/// 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(경보를 지우는 쪽으로 오판하지 않는다).
 pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f64) -> bool {
     if !live {
         return false;
@@ -2776,7 +2778,7 @@ pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f6
     if stale_secs <= 0.0 {
         return true;
     }
-    in_use != Some(false) || !(age > stale_secs)
+    in_use == Some(true) || !(age > stale_secs)
 }
 
 /// 계정 축 경보 입력 한 행(창 단위) — `rate_window_live` 인 창만 행이 된다. `eligible=false` 인 행이 '신선도 규칙으로 빠진' 창이다.
@@ -4875,7 +4877,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
 
-        /// 판정 불가 = 사용 중: 좌석 폴더의 신원 파일이 사라져 읽을 수 없으면(결측 ≠ 미사용) +1801초에도 경보를 유지한다(진짜 한도 경보를 지우는 쪽으로 오판하지 않는다).
+        /// 신원 판독 불가(사용 중 모름): 상한(1800초) 안에서는 경보를 유지하고, 상한을 넘으면 다시 내지 않고 `stale` 로 1회 해소한다
+        /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀은 +1801초에도 REMIND 를 다시 냈다 = 몇 시간 된 값이 30분마다 새 경보).
         #[test]
         fn b3_unreadable_identity_keeps_the_account_alert() {
             let (d, dir, home, f) = b3_fixture("s3");
@@ -4893,8 +4896,8 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&d, &mut fired, &cfg, t0 + dt);
             }
-            assert_eq!(account_alerts(&d, seq0, KEY_A), 2, "신원 판독 불가인데 +1801초에 A 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&d, seq0).is_empty(), "판정 불가 계정에 해소 알림이 나갔다");
+            assert_eq!(account_alerts(&d, seq0, KEY_A), 1, "사용 중 모름 ∧ 상한 밖 값이 REMIND 로 다시 나갔다");
+            assert_eq!(b3_resolved(&d, seq0), vec![(KEY_A.to_string(), "stale".to_string())], "상한 밖이 된 키는 stale 로 1회 해소돼야 한다");
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
         }
@@ -5056,7 +5059,10 @@ mod tests {
             assert!(e(true, Some(false), 1799.0, 1800.0));
             assert!(e(true, Some(false), 1800.0, 1800.0), "관측 나이 ≤ 1800 — 경계는 적격");
             assert!(!e(true, Some(false), 1801.0, 1800.0), "미사용 ∧ 1801초 → 부적격");
-            assert!(e(true, None, 99_999.0, 1800.0), "판정 불가 = 사용 중 — 나이와 무관하게 적격");
+            // ★N4(TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 · 판정표 부록 A A6 ①): 사용 중 「모름」 은 상한 안에서만 적격 — 상한 밖 옛 값이
+            //   REMIND 마다 새 경보처럼 다시 나가던 결함(종전 핀: 「판정 불가 = 사용 중 — 나이와 무관하게 적격」).
+            assert!(!e(true, None, 99_999.0, 1800.0), "사용 중 모름 ∧ 상한 밖 → 부적격");
+            assert!(e(true, None, 1800.0, 1800.0), "사용 중 모름이어도 상한 안이면 적격(새 값의 첫 경보는 그대로)");
             assert!(e(true, Some(true), 99_999.0, 1800.0), "사용 중이면 나이와 무관하게 적격");
             assert!(e(true, Some(false), f64::NAN, 1800.0), "비유한 나이는 '넘지 않음' — 경보를 지우는 쪽으로 오판하지 않는다");
             assert!(e(true, Some(false), -5.0, 1800.0), "시계 역행(음수 나이)도 적격");
@@ -5195,7 +5201,7 @@ mod tests {
         }
 
         /// FIFO 신원 파일(읽으면 막히는 파일)을 가진 **좌석 폴더**가 신원 표·계정 조회(`local_json`)·경보 틱을 세우지 않는다(R4-F2 패턴 — 새 경로도 덮는다).
-        /// 신원 판독 불가 = 판정 불가 = 사용 중이므로 +1801초에도 A 경보는 발화한다(지우는 쪽 오판 금지).
+        /// 신원 판독 불가 = 판정 불가 — +1801초(상한 밖)에는 A 경보를 내지 않는다(★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 · 종전: 판정 불가 = 사용 중이라 발화).
         #[cfg(unix)]
         #[test]
         fn b3_fifo_identity_in_a_seat_folder_blocks_nothing() {
@@ -5228,7 +5234,8 @@ mod tests {
             assert_eq!(v.claude_folders, vec![(ff.to_string_lossy().into_owned(), None)], "FIFO 신원은 판독 실패(None)여야 한다");
             assert_eq!(account_in_use("claude", "u-b3-a", &v), None);
             assert_eq!(rows_len, Some(1), "계정 조회가 행을 내지 못했다");
-            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (true, 1), "판정 불가인데 +1801초 A 경보가 발화하지 않았다");
+            // ★N4(TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4): FIFO 가 틱을 막지 않는 것(위 recv_timeout)은 그대로 · 사용 중 모름 ∧ +1801초 = 발화 안 함(종전 (true, 1)).
+            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (false, 0), "사용 중 모름 ∧ 상한 밖인데 A 경보가 발화했다");
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
         }

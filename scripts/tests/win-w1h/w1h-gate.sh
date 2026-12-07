@@ -142,7 +142,7 @@ logic_case() {  # lib noguard(0/1) fail(0/1) T1 T2 → "rc:ids"
     command -v _cys_tw_ps_lib >/dev/null 2>&1 || { echo NOFUNC; exit 0; }
     _cys_tw_ps_lib
     [ "$2" = 1 ] && _cys_tw_ps=$(printf "%s" "$_cys_tw_ps" | sed "s/\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd\[\$p\]/\$false/")
-    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ \$d=\$null; if (\$s -ge 0) { \$d=([datetime]0).AddSeconds(\$s) }; [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=\$d} }; \$global:sn=0; \$global:T1=@($4); \$global:T2=@($5); function Snap { \$global:sn++; if (\$global:sn -eq 1) { \$global:T1 } else { \$global:T2 } }; \$global:FAIL=$3; function Stop-Process { param(\$Id, [switch]\$Force) if (\$global:FAIL -eq 1) { Write-Error x; return }; [Console]::Out.WriteLine([string]\$Id) };"
+    h="function T([int]\$i,[int]\$pp,[string]\$n,[int]\$s){ \$d=\$null; if (\$s -ge 0) { \$d=([datetime]0).AddSeconds(\$s) }; [pscustomobject]@{ProcessId=[uint32]\$i;ParentProcessId=[uint32]\$pp;Name=\$n;CreationDate=\$d} }; \$global:sn=0; \$global:T1=@($4); \$global:T2=@($5); function Snap { \$global:sn++; if (\$global:sn -eq 1) { \$global:T1 } else { \$global:T2 } }; \$global:FAIL=$3; function Stop-Process { param(\$Id, [switch]\$Force, [switch]\$PassThru) if (\$global:FAIL -eq 1) { return }; [Console]::Out.WriteLine([string]\$Id); 1 };"
     o=$(_CYS_TW_ROOT=100 powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $h $_cys_tw_ps_main" </dev/null 2>/dev/null | tr -d "\r"; exit "${PIPESTATUS[0]}"); rc=$?
     printf "%s:%s\n" "$rc" "$(printf "%s\n" "$o" | grep -E "^[0-9]+$" | sort -n | paste -sd, -)"
   ' w1h "$1" "$2" "$3" "$4" "$5"

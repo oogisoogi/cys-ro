@@ -879,9 +879,9 @@ if (\$x.Count -eq 0 -or (\$x[0].CreationDate -eq \$cd[\$k] -and -not (\$keep -co
   _cys_tw_ps_main="\$r=[uint32]\$env:_CYS_TW_ROOT; \$t=Snap; \$o=@(\$t | Where-Object { [uint32]\$_.ProcessId -eq \$r }); \
 if (\$o.Count -ne 1) { exit 3 }; if (\$null -eq \$o[0].CreationDate) { exit 5 }; \
 \$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \$n=0; \
-foreach (\$i in @(\$r) + @(\$d)) { Stop-Process -Id \$i -Force; if (\$?) { \$n++ } }; \
+foreach (\$i in @(\$r) + @(\$d)) { if (Stop-Process -Id \$i -Force -PassThru) { \$n++ } }; \
 \$t2=Snap; \$s2=Seed2 \$t2 \$cd; \$d2=Pick \$t2 \$s2; \
-foreach (\$i in \$d2) { if (-not \$cd.ContainsKey([uint32]\$i)) { Stop-Process -Id \$i -Force; if (\$?) { \$n++ } } }; \
+foreach (\$i in \$d2) { if (-not \$cd.ContainsKey([uint32]\$i)) { if (Stop-Process -Id \$i -Force -PassThru) { \$n++ } } }; \
 if (\$n -gt 0) { exit 0 }; exit 4"
 }
 # 셸 감시 실행(배경 실행 + sleep 타이머 + 그룹째 KILL) — 감시가 쏘았으면 _cys_tw_fired=1 · rc 124.

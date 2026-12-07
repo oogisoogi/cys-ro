@@ -581,51 +581,62 @@ def w1h_checks():
 
 
 # codex w1h r3 MAJOR: 안전·복구 조건을 문자열이 아니라 동작으로 — 맥에서 가짜 /proc(_cys_tw_rd 함수 치환)와 가짜 powershell.exe(셸 함수 ·
-#   표지 + 정한 종료 코드)를 주입해 실제 감시자(_cys_to_watch)를 돌린다(제품 코드에 시험 스위치 없음). 대상 = 6초 자고 late 를 찍는 sh.
-#   ㉠ a: 대상 ppid ≠ 감시자의 부모 → PowerShell 0회 · 종전 MSYS 그룹 KILL 로 상한에 끝남
-#   ㉡ b: PowerShell 이 뿌리만 끝냄(rc 0 · 그 뒤 winpid 엔트리 사라짐) → 그룹 쓸기(kill -0 → KILL)로 MSYS 자손까지 상한에 끝남
+#   표지 + 정한 종료 코드)를 주입해 실제 감시자(_cys_to_watch)를 돌린다(제품 코드에 시험 스위치 없음).
+#   대상 = 그룹 리더 sh(자기 pid 를 적음) + 같은 그룹의 자손 sleep 30(stdio 를 안 물고 pid 를 적음) · 리더는 6초 자고 late 를 찍는다.
+#   가짜 /proc 의 winpid = 그 MSYS pid 자체(가짜 PS 가 _CYS_TW_ROOT 로 리더를 찾게).
+#   ㉠ a: 대상 ppid ≠ 감시자의 부모 → PowerShell 0회 · 종전 MSYS 그룹 KILL 로 상한에 끝남(리더·자손 다 죽음)
+#   ㉡ b: 가짜 PS 가 **리더만 실제로 KILL**(rc 0 · 그 뒤 winpid 엔트리 사라짐) → 그룹엔 자손만 남음 → 그룹 쓸기(kill -0 → KILL)로 자손까지 죽음
 #   ㉢ c: PowerShell 이 6(뿌리가 t0 뒤 = 재사용 윈 pid) → 쏨으로 세지 않고 종전 MSYS KILL · 넘긴 t0 = 이번 실행 안의 유닉스 밀리초
-#   음성 대조(늘 같은 실행): ㉠ ppid 비교를 뺀 사본 → PowerShell 불림 · ㉡ 그룹 쓸기(elif)를 뺀 사본 → 6초 매달림 + late · ㉢ t0 을 안 넘기는 사본 → 빈 t0
+#   음성 대조(늘 같은 실행): ㉠ ppid 비교를 뺀 사본 → PowerShell 불림 · ㉡ 그룹 쓸기(elif)를 뺀 사본 → 리더는 죽고 **자손이 살아남음**(pid 로 확인)
+#   · ㉢ t0 을 안 넘기는 사본 → 빈 t0. 판정 뒤 하네스가 자기가 띄운 그룹(리더 pid = pgid)만 KILL 해 남은 자손을 치운다.
 W1H_HARNESS = r'''
 . "$1" || exit 3
 CYS_TIMEOUT_KIND=sh; CYS_TIMEOUT_KIND_PATH="bash:$BASH:$BASH_VERSION:$PATH"
-MARK=$2; GONE=$3; SCEN=$4
+MARK=$2; GONE=$3; SCEN=$4; LPF=$5; CPF=$6
 _cys_tw_rd() {
   _cys_tw_v=""
   case "$1" in
     /proc/self/ppid) _cys_tw_v=$$ ;;
     /proc/*/ppid) if [ "$SCEN" = a ]; then _cys_tw_v=1; else _cys_tw_v=$$; fi ;;
     /proc/*/pgid) _cys_tw_v=${1#/proc/}; _cys_tw_v=${_cys_tw_v%/pgid} ;;
-    /proc/*/winpid) [ -e "$GONE" ] || _cys_tw_v=4242 ;;
+    /proc/*/winpid) [ -e "$GONE" ] || { _cys_tw_v=${1#/proc/}; _cys_tw_v=${_cys_tw_v%/winpid}; } ;;
   esac
   [ -n "$_cys_tw_v" ]
 }
 powershell.exe() {
   printf '%s %s
 ' "$_CYS_TW_ROOT" "${_CYS_TW_T0-UNSET}" >> "$MARK"
-  case "$SCEN" in b) : > "$GONE"; return 0 ;; c) return 6 ;; esac
+  case "$SCEN" in b) kill -KILL "$_CYS_TW_ROOT"; : > "$GONE"; return 0 ;; c) return 6 ;; esac
   return 4
 }
 t1=$(date +%s)
-o="$(cys_timeout_run 1 sh -c 'sleep 6; echo late')"; rc=$?
+o="$(cys_timeout_run 1 sh -c 'echo $$ > "$1"; sleep 30 >/dev/null 2>&1 & echo $! > "$2"; sleep 6 >/dev/null 2>&1; echo late' w1h "$LPF" "$CPF")"; rc=$?
 t2=$(date +%s)
-echo "$rc $((t2 - t1)) $t1 $t2 [$o]"
+sleep 1
+L=$(cat "$LPF" 2>/dev/null); C=$(cat "$CPF" 2>/dev/null)
+la=0; ca=0
+[ -n "$L" ] && kill -0 "$L" 2>/dev/null && la=1
+[ -n "$C" ] && kill -0 "$C" 2>/dev/null && ca=1
+[ -n "$L" ] && kill -KILL -- "-$L" 2>/dev/null
+echo "$rc $((t2 - t1)) $t1 $t2 $la $ca $L [$o]"
 '''
 
 
 def _w1h_behave(lib_path, scen, tmp):
     mark, gone = os.path.join(tmp, "mark-" + scen), os.path.join(tmp, "gone-" + scen)
-    for f in (mark, gone):
+    lpf, cpf = os.path.join(tmp, "leader-" + scen), os.path.join(tmp, "child-" + scen)
+    for f in (mark, gone, lpf, cpf):
         if os.path.exists(f):
             os.remove(f)
     env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "CYS_STATE_DIR": os.path.join(tmp, "st")}
-    r = subprocess.run(["/bin/bash", "-c", W1H_HARNESS, "w1h", lib_path, mark, gone, scen],
+    r = subprocess.run(["/bin/bash", "-c", W1H_HARNESS, "w1h", lib_path, mark, gone, scen, lpf, cpf],
                        capture_output=True, text=True, env=env, timeout=60)
     calls = open(mark).read().splitlines() if os.path.exists(mark) else []
     f = r.stdout.split()
-    if len(f) < 5:
+    if len(f) < 8 or not f[6].isdigit():
         return None, calls, r.stdout + r.stderr
-    return (int(f[0]), int(f[1]), int(f[2]), int(f[3]), " ".join(f[4:])), calls, r.stdout.strip()
+    # (rc, 걸린 초, 시작 초, 끝 초, 출력, 리더 생존, 자손 생존, 리더 pid)
+    return (int(f[0]), int(f[1]), int(f[2]), int(f[3]), " ".join(f[7:]), int(f[4]), int(f[5]), f[6]), calls, r.stdout.strip()
 
 
 def w1h_behavior_checks(src):
@@ -641,7 +652,7 @@ def w1h_behavior_checks(src):
             mlib[k] = os.path.join(tmp, "_lib.mut-%s.sh" % k)
             with open(mlib[k], "w") as f:
                 f.write(src.replace(a, b, 1) if src.count(a) == 1 else "exit 3\n")
-        fast = lambda res: res is not None and res[0] == 124 and res[1] <= 3 and res[4] == "[]"
+        fast = lambda res: res is not None and res[0] == 124 and res[1] <= 3 and res[4] == "[]" and res[5] == 0 and res[6] == 0
         # ㉠
         res, calls, raw = _w1h_behave(LIB, "a", tmp)
         mres, mcalls, mraw = _w1h_behave(mlib["a"], "a", tmp)
@@ -650,15 +661,15 @@ def w1h_behavior_checks(src):
         # ㉡
         res, calls, raw = _w1h_behave(LIB, "b", tmp)
         mres, mcalls, mraw = _w1h_behave(mlib["b"], "b", tmp)
-        check("test_w1h_behave_ps_root_only_then_group_sweep", fast(res) and len(calls) == 1
-              and mres is not None and mres[1] >= 5 and "late" in mres[4],
+        check("test_w1h_behave_ps_root_only_then_group_sweep", fast(res) and len(calls) == 1 and calls[0].split()[0] == res[7]
+              and mres is not None and mres[5] == 0 and mres[6] == 1 and len(mcalls) == 1,
               "본=%r ps=%r · 음성(그룹 쓸기 뺌)=%r" % (raw, calls, mraw))
         # ㉢
         res, calls, raw = _w1h_behave(LIB, "c", tmp)
         mres, mcalls, mraw = _w1h_behave(mlib["c"], "c", tmp)
         t0 = calls[0].split()[1] if len(calls) == 1 and len(calls[0].split()) == 2 else ""
         t0_ok = res is not None and t0.isdigit() and len(t0) >= 13 and res[2] * 1000 <= int(t0) <= res[3] * 1000 + 999
-        check("test_w1h_behave_t0_rejected_falls_back", fast(res) and len(calls) == 1 and calls[0].split()[0] == "4242" and t0_ok
+        check("test_w1h_behave_t0_rejected_falls_back", fast(res) and len(calls) == 1 and calls[0].split()[0] == res[7] and t0_ok
               and len(mcalls) == 1 and mcalls[0].split()[1:] in ([], ["UNSET"]),
               "본=%r ps=%r · 음성(t0 안 넘김) ps=%r" % (raw, calls, mcalls))
     finally:

@@ -936,6 +936,7 @@ _cys_to_watch() {
     # ★(codex w1h r3 BLOCK) t0 = 정체 확인 **직전**에 뜬다 → 진짜 뿌리(아래에서 읽은 winpid)는 읽기 전에 있었고, 그 번호가 PS 첫 Snap 전에
     #   재사용됐다면 새 프로세스는 대상이 끝난 뒤 = t0 뒤에 생긴 것 = PS 가 6 으로 거절(_cys_tw_ps_lib 주석). 전제 = 읽은 순간 대상은
     #   아직 메인이 거두지 않은 자식이라 그 윈 pid 가 아직 재사용되지 않았다(MSYS 부모가 자식 프로세스 핸들을 거둘 때까지 쥠 · 정체 확인과 같은 전제).
+    #   ⚠(codex w1h r4 MINOR) t0 와 CreationDate 는 둘 다 벽시계 — t0 뒤 재사용 사이에 시스템 시각이 뒤로 조정되면 재사용 뿌리가 통과할 수 있다(남는 한계 · r3 보다 좁고 종전보다 넓지 않음).
     #   ⚠남는 한계: /proc/self/ppid 를 못 읽는 MSYS 판 · date 가 없음 = PS 길을 건너뜀(종전 동작 · 러너 9판 47782369306 = 읽힘).
     if _cys_tw_rd "/proc/$_cys_tw_p/winpid" && command -v powershell.exe >/dev/null 2>&1 && _cys_tw_now \
        && _cys_tw_rd /proc/self/ppid && _cys_tw_me=$_cys_tw_v \

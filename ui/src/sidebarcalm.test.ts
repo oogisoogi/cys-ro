@@ -167,4 +167,9 @@ describe("배선 고정(소스)", () => {
     expect(CSS).toContain(".ws-seat-group-n { color: #8b949e; }");
     expect(CSS).toContain(".wsu-src, .wsu-ctx-age, .wsu-foot { color: #8b949e; }");
   });
+  test("스크롤바 자리 고정 = 깃발 켬(간결 화면이 그려진 목록)에만", () => {
+    expect(CSS).toContain("@container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }");
+    expect(CSS).toContain("#wsbar:has(.ws-seats.calm) { container: wsbar / inline-size; }");
+    expect(CSS).not.toMatch(/#ws-tabs\s*\{[^}]*scrollbar-gutter/); // 늘 적용 규칙으로 새지 않았다
+  });
 });

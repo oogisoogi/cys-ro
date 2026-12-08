@@ -135,7 +135,8 @@ JS_STATE = r"""
   return { rows, heads, docOver: document.documentElement.scrollWidth > innerWidth,
     tabsOver: tabs ? tabs.scrollWidth > tabs.clientWidth + 1 : null,
     oldCtx: [...document.querySelectorAll('.wsu-head')].some((h) => h.textContent === '페인 CTX'),
-    panes: document.querySelectorAll('#root .pane').length, nameShort, mismatch, rates };
+    panes: document.querySelectorAll('#root .pane').length, nameShort, mismatch, rates,
+    gutter: tabs ? getComputedStyle(tabs).scrollbarGutter : null };  // (master#46a7c27d) 스크롤바 자리 — 간결 = stable · 끔 = auto
 }
 """
 
@@ -191,6 +192,17 @@ def main() -> int:
                     check(not st["docOver"], "문서 가로 넘침 0")
                     check(st["tabsOver"] is False, "사이드바 목록 가로 넘침 0")
                     check(not any(r["over"] for r in st["rows"]), "좌석 줄 한 줄 안에서 넘침 0")
+                    # (master#46a7c27d) 스크롤바 자리 고정 = 간결 + 막대 300px 이상만 — 기본 폭 216px 은 auto(이름 6글자 폭 지키기)
+                    check(st["gutter"] == "auto", f"스크롤바 자리 = 기본 폭 216px 에서 auto(간결 {calm}) → {st['gutter']}")
+                    if calm == "1" and name == "workers7" and w == 1920:
+                        pg.evaluate("() => localStorage.setItem('cys-wsbar-w', '487')")
+                        pg.reload()
+                        pg.wait_for_timeout(4500)
+                        g2 = pg.evaluate("() => getComputedStyle(document.getElementById('ws-tabs')).scrollbarGutter")
+                        check(g2 == "stable", f"스크롤바 자리 = 간결 + 막대 487px 에서 stable → {g2}")
+                        pg.evaluate("() => localStorage.removeItem('cys-wsbar-w')")
+                        pg.reload()
+                        pg.wait_for_timeout(4500)
                     if calm == "0":
                         groups = {s[3].replace("\\", "/").rstrip("/").split("/")[-1] for s in seats if s[2] not in ("master", "cso")}
                         if len(groups) <= 1:

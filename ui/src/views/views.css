@@ -466,4 +466,10 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .ws-board-urow.stale, .ws-board-uv.stale { opacity: .6; }
 .ws-board-ureset { flex: none; width: 4.4em; text-align: right; color: #8b949e; white-space: nowrap; }
 @container (max-width: 230px) { .has-model .ws-board-ureset { display: none; } } /* 칸 4개(이름·7일·모델·초기화)가 기본 폭 216px 에 들면 이름이 「cl…」 — 초기화는 줄 말풍선에 남는다 */
-@media (prefers-reduced-motion: reduce) { .ws-seats.calm .ws-seat-dot.act-working { animation: none; } }
+/* (master#46a7c27d · 오르카 v1.4.286 「stopping rows from shifting」 대조) 목록이 넘쳐 스크롤바가 생기는 순간 줄이 밀리지 않게 자리를 미리 잡는다 —
+   클래식 스크롤바(윈 WebView2)에서만 효과 · 맥 겹치는 스크롤바는 변화 없음(실측: 크로뮴 넘침 전/후 줄 폭 198→183 → 고정 183/183 · WebKit 198/198).
+   윈 실측 전이라 깃발 켬(간결 화면이 그려진 목록)에만 건다.
+   ★막대 폭 300px 이상에서만: 자리(클래식 15px · 얇게 11px)를 늘 비워 두면 기본 폭 216px 에서 알약 줄 이름이 6글자 폭 아래로 준다
+     (e2e seatrows_gate 「이름이 잘리면 최소 6글자 폭」 935 붉음 실측). 좁은 막대는 넘칠 때 한 번 밀리는 쪽을 택한다. */
+#wsbar:has(.ws-seats.calm) { container: wsbar / inline-size; }
+@container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }

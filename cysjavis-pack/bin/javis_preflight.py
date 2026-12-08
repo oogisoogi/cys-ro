@@ -4274,6 +4274,15 @@ class Preflight:
             self.add(cid, PASS, "5분 보고 job 존재: %s (every_minutes=%s ≤5, %s)"
                      % (j.get("id"), j.get("every_minutes"), mode))
             return
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208): 부서 일정 시드
+        #   (javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다(부서마다
+        #   돌면 중복 보고). 여기서 요구하면 거짓 FAIL, --fix 면 뺀 잡을 되살린다 → 요구도 삽입도 않는다.
+        #   판정 = 팩 폴더 이름 pack-dept-*(base_pack_dir·gate_state_dir_for_pack 과 같은 규칙).
+        #   is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 쓰지 않는다.
+        #   잡이 남아 있는 부서 팩은 위 갈래(레인 배선 검사)를 그대로 탄다.
+        if os.path.basename(os.path.normpath(pack_dir())).startswith("pack-dept-"):
+            self.add(cid, SKIP, "부서 팩 — 5분 보고 잡은 본부 소관(부서 시드가 일부러 뺌 · --fix 도 넣지 않음)")
+            return
         if too_slow and not self.fix:
             j = too_slow[0]
             self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반"

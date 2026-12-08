@@ -599,6 +599,77 @@ class C16ReportScheduleGate(unittest.TestCase):
             res, _ = self._c16(t, [dict(self.PUSH_JOB)])
             self.assertEqual(res["status"], "PASS", res)   # 하위호환
 
+    # ── 12-08 부서 팩 거짓 실패(TICKET=c16-dept-pack-1208) ──
+    # 부서 일정 시드(javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다
+    # (부서마다 돌면 중복 보고). C16 이 부서 팩에서 그 잡을 요구하면 FAIL 이 거짓이고, --fix 는
+    # 뺀 잡을 되살린다. 부서 팩 = 팩 폴더 이름이 pack-dept-* (base_pack_dir·gate_state_dir_for_pack 과 같은 규칙).
+    def _dept_seeded_jobs(self):
+        """본부 일정(게이트 잡 + 레인 지역 잡)에 실제 부서 시드(javis_dept_schedule.seed)를 적용한 잡 목록."""
+        import javis_dept_schedule as DS
+        jobs = [dict(self.GATE_JOB), {"id": "cycle-autopilot-tick", "every_minutes": 1,
+                                      "action": "command", "command": "true"}]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "schedule.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"jobs": jobs}, f, ensure_ascii=False)
+            self.assertEqual(DS.seed(p), 0)
+            with open(p, encoding="utf-8") as f:
+                kept = json.load(f)["jobs"]
+        self.assertFalse(any(j["id"] == "owner-progress-gate-5min" for j in kept))
+        self.assertTrue(any(j["id"] == "cycle-autopilot-tick" for j in kept))
+        return kept
+
+    def test_dept_pack_without_report_job_is_not_fail(self):
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-t1")
+            os.makedirs(t)
+            res, _ = self._c16(t, self._dept_seeded_jobs())
+            self.assertEqual(res["status"], "SKIP", res)
+
+    def test_dept_pack_fix_does_not_reinsert_owner_job(self):
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-t1")
+            os.makedirs(t)
+            seeded = self._dept_seeded_jobs()
+            res, after = self._c16(t, seeded, fix=True)
+            self.assertEqual(res["status"], "SKIP", res)
+            self.assertEqual(after["jobs"], seeded, "부서 팩 --fix 가 일정을 바꿨다")
+
+    def test_dept_pack_empty_schedule_fix_is_skip(self):
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-t1")
+            os.makedirs(t)
+            res, after = self._c16(t, [], fix=True)
+            self.assertEqual(res["status"], "SKIP", res)
+            self.assertEqual(after["jobs"], [])
+
+    def test_base_named_pack_without_report_job_still_fails(self):
+        # 본부 팩(이름 pack) — 잡이 없으면 여전히 FAIL · --fix 면 FIXED(예외가 본부로 새지 않음).
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack")
+            os.makedirs(t)
+            res, _ = self._c16(t, [])
+            self.assertEqual(res["status"], "FAIL", res)
+            res2, after = self._c16(t, [], fix=True)
+            self.assertEqual(res2["status"], "FIXED", res2)
+            self.assertTrue(any(j["id"] == "owner-progress-gate-5min" for j in after["jobs"]))
+
+    def test_ceo_like_pack_name_is_not_dept(self):
+        # is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함 — 이 예외는 pack-dept-* 만.
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-ceo")
+            os.makedirs(t)
+            res, _ = self._c16(t, [])
+            self.assertEqual(res["status"], "FAIL", res)
+
+    def test_dept_pack_with_unwired_gate_job_keeps_lane_check(self):
+        # 부서 팩에 (옛) 게이트 잡이 남아 있으면 레인 배선 검사는 그대로 — 예외는 「잡 없음」 갈래만.
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-t1")
+            os.makedirs(t)
+            res, _ = self._c16(t, [dict(self.UNWIRED_JOB)])
+            self.assertEqual(res["status"], "FAIL", res)
+
 
 class PushTargetRouting(unittest.TestCase):
     """push 수신자 라우팅 회귀 핀 — 2026-08-01 실사고(surface:241) 수리분 잠금.

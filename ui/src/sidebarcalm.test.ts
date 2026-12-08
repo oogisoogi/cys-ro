@@ -125,6 +125,19 @@ describe("사용량 표 칸 — 값은 accountLimitRows 그대로", () => {
     expect(a1.line).toBe(`${a1.week} · ${a1.reset}`); // 종전 한 줄과 같은 값
     const a2 = rows.find((r) => r.scopedModel === null)!;
     expect([a2.week, a2.scopedValue, a2.scopedPct]).toEqual(["43%", null, null]);
+    expect([a1.weekOld, a1.scopedOld, a2.weekOld, a2.scopedOld]).toEqual([false, false, false, false]);
+  });
+  test("(codex 1R ②) 오래된 값 = 칸별 표시 — 7일만 오래됨 · 모델만 오래됨 · 초기화 칸에 「오래됨」을 두지 않음(좁으면 숨는 칸)", async () => {
+    const { accountLimitRows } = await import("./statusboard");
+    const now = 1_800_000_000;
+    const acct = (id: string, pct: number, upd: number, scopedUpd: number, model: string) => ({ account_id: id, label: id + "@x.com", provider: "claude", updated_at: upd,
+      rate: [{ label: "7d", used_pct: pct, resets_at: now + 2 * 86400, stale: false }], scoped: [{ model, used_pct: 84, updated_at: scopedUpd, resets_at: now + 86400 }] });
+    const rows = accountLimitRows([acct("a1", 86, now - 31 * 60, now - 60, "Fable"), acct("a2", 40, now - 10, now - 7 * 86400, "Opus")] as never, now);
+    const a1 = rows.find((r) => r.scopedModel === "Fable")!;
+    const a2 = rows.find((r) => r.scopedModel === "Opus")!;
+    expect([a1.week, a1.weekOld, a1.reset, a1.scopedOld, a1.scopedPct]).toEqual(["86%", true, "", false, 84]);
+    expect([a2.weekOld, a2.scopedOld, a2.scopedPct]).toEqual([false, true, null]);
+    expect(a2.reset).toMatch(/^[일월화수목금토] \d\d:\d\d$/);
   });
   test("모델 칸 머리 = 모두 같으면 그 이름 · 다르면 「모델」", () => {
     expect(modelHeader(["Fable", "Fable"])).toEqual({ head: "Fable", mixed: false });
@@ -166,6 +179,21 @@ describe("배선 고정(소스)", () => {
     expect(CSS).toContain(".ws-seat.sel .ws-seat-no { color: #c9d1d9; }");
     expect(CSS).toContain(".ws-seat-group-n { color: #8b949e; }");
     expect(CSS).toContain(".wsu-src, .wsu-ctx-age, .wsu-foot { color: #8b949e; }");
+  });
+  test("(codex 1R ①) 사용량 표 = 격자 · 값 칸 말줄임 없음 · 모델 이름은 따로 된 글 · 오래됨은 값 칸 안", () => {
+    expect(CSS).toContain(".ws-board-ugrid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto;");
+    expect(CSS).toContain(".ws-board-uv { text-align: right; white-space: nowrap; color: var(--text); }");
+    expect(CSS).not.toMatch(/\.ws-board-uv \{[^}]*text-overflow/);
+    expect(BOARD).toContain('if (model) c.appendChild(cell("ws-board-umodel", model));');
+    expect(BOARD).toContain('if (old) c.appendChild(cell("ws-board-uold", "오래됨"));');
+  });
+  test("(codex 1R ③) 가용 폭 단계 — 좁음 = 알약 줄 CTX 숨김 · 아주 좁음 = 모든 줄 CTX 숨김 + 알약 점", () => {
+    expect(CSS).toContain(".ws-seats.calm { container: seats / inline-size; }");
+    expect(CSS).toContain("@container seats (max-width: 17em) { .ws-seat:has(.ws-seat-pill) .ws-seat-ctx { display: none; } }");
+    expect(CSS).toContain("@container seats (max-width: 11.5em) {");
+    expect(CSS).toContain(".ws-seats.calm .ws-seat-pill { font-size: 0; width: 9px; height: 9px; padding: 0; }");
+    expect(DOM).toContain('p.setAttribute("aria-label", r.tag ?? pill.text);'); // 점이 돼도 까닭 전문은 접근 이름에
+    expect(CSS).toContain("@container (max-width: 12em) { .ws-board-umodel { display: none; } .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } }");
   });
   test("스크롤바 자리 고정 = 깃발 켬(간결 화면이 그려진 목록)에만", () => {
     expect(CSS).toContain("@container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }");

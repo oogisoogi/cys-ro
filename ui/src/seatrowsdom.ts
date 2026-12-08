@@ -214,6 +214,8 @@ function calmRowEl(r: SeatRow, fixed: boolean, groupLabel: string | null, opts: 
     const p = document.createElement("span");
     p.className = `ws-seat-pill ${pill.kind}`;
     p.textContent = pill.text;
+    p.title = r.tag ?? pill.text; // 아주 좁으면 알약이 점이 된다(views.css) — 멈춘 까닭 전문은 말풍선·접근 이름에 남김
+    p.setAttribute("aria-label", r.tag ?? pill.text);
     row.appendChild(p);
   }
   if (calmShowsCtx(r, fixed)) {

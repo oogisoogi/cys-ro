@@ -288,6 +288,36 @@ def main() -> int:
                     check(st["rates"] >= 1, f"사용량 칸 막대 그려짐 {st['rates']}")
                     check(not errs, f"콘솔 오류 0 {errs[:3]}")
                     ctx.close()
+            # (codex 1R ③ · master#40414e92) 가용 폭 단계 — 「승인 대기 + CTX 85% + 긴 이름」 · 「CTX 85% + 긴 이름」 · 216px·100% / 176px·140%
+            tight = [dict(sid=1, no=900, role="master", cwd="/Users/x/axdev", act="working", raw="active", approval=False, self=None, task=None, ctx=41),
+                     dict(sid=2, no=935, role="worker-5", cwd="/Users/x/axdev/lms", act="waiting_for_input", raw="permission", approval=True, self=None, task="긴 이름 좌석 — 6강 영상 자막 교정과 발행 준비", ctx=85),
+                     dict(sid=3, no=936, role="worker-6", cwd="/Users/x/axdev/site", act="working", raw="active", approval=False, self="working", task="홈 화면 모바일 메뉴 접힘 실측과 교정", ctx=85)]
+            TJS = """() => [...document.querySelectorAll('.ws-seats.calm .ws-seat:not(.fixed)')].map((r) => { const n = r.querySelector('.ws-seat-name'); const em = parseFloat(getComputedStyle(n).fontSize);
+              const p = r.querySelector('.ws-seat-pill'); const c = r.querySelector('.ws-seat-ctx');
+              return { no: r.querySelector('.ws-seat-no').textContent, nameEm: Math.round(n.clientWidth / em * 100) / 100, over: r.scrollWidth > r.clientWidth + 1,
+                pill: p ? (p.getBoundingClientRect().width > 12 ? 'text' : 'dot') : null, ctx: c && c.offsetParent !== null ? c.textContent : null }; })"""
+            for tw, tf in ((216, "1"), (176, "1.4")):
+                print(f"== (간결 · 가용 폭 단계) {tw}px · {tf}배")
+                ctx = browser.new_context(viewport={"width": 1920, "height": 1200})
+                pg = ctx.new_page()
+                errs = []
+                pg.on("pageerror", lambda e: errs.append(str(e)[:200]))
+                pg.add_init_script(f"localStorage.setItem('cys-sidebar-calm', '1'); localStorage.setItem('cys-wsbar-w', '{tw}'); localStorage.setItem('cys-wsbar-font', '{tf}');")
+                pg.add_init_script(SHIM.replace("__SEATS__", json.dumps(tight)))
+                pg.goto(f"http://127.0.0.1:{port}/index.html")
+                pg.wait_for_timeout(11500)
+                rows = {r["no"]: r for r in pg.evaluate(TJS)}
+                pg.screenshot(path=str(OUT / f"tight-{tw}-{tf}.png"))
+                check(set(rows) == {"935", "936"} and not any(r["over"] for r in rows.values()), f"(간결·가용 폭) 줄 넘침 0 @ {tw}px·{tf}배 {rows}")
+                if tw == 216:
+                    check(all(r["nameEm"] >= 5.95 for r in rows.values()), f"(간결·216px·100%) 이름 ≥ 6글자 폭 {[(k, r['nameEm']) for k, r in rows.items()]}")
+                    check(rows.get("935", {}).get("pill") == "text" and rows.get("935", {}).get("ctx") is None, f"(간결·216px·100%) 승인 줄 = 알약 글 · CTX 85% 는 말풍선으로 {rows.get('935')}")
+                    check(rows.get("936", {}).get("ctx") == "85%", f"(간결·216px·100%) 알약 없는 줄 = CTX 85% 보임 {rows.get('936')}")
+                else:
+                    check(all(r["nameEm"] >= 2 for r in rows.values()), f"(간결·176px·140%) 이름 폭 0 아님(≥ 2글자 폭) {[(k, r['nameEm']) for k, r in rows.items()]}")
+                    check(rows.get("935", {}).get("pill") == "dot" and all(r["ctx"] is None for r in rows.values()), f"(간결·176px·140%) 알약 = 점 · CTX 말풍선으로 {rows}")
+                check(not errs, f"(간결·가용 폭) 콘솔 오류 0 {errs[:3]}")
+                ctx.close()
             browser.close()
     finally:
         httpd.shutdown()

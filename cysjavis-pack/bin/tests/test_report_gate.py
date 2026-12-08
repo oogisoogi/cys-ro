@@ -530,9 +530,11 @@ class C16ReportScheduleGate(unittest.TestCase):
     import importlib
     P = importlib.import_module("javis_preflight")
 
-    def _c16(self, tmp, jobs, fix=False):
+    _RAW = object()
+
+    def _c16(self, tmp, jobs, fix=False, raw=_RAW):
         with open(os.path.join(tmp, "schedule.json"), "w", encoding="utf-8") as f:
-            json.dump({"jobs": jobs}, f, ensure_ascii=False)
+            json.dump({"jobs": jobs} if raw is self._RAW else raw, f, ensure_ascii=False)
         saved = dict(os.environ)
         os.environ["CYS_PACK_DIR"] = tmp
         try:
@@ -690,6 +692,53 @@ class C16ReportScheduleGate(unittest.TestCase):
             self.assertEqual(res["status"], "FAIL", res)
             self.assertIn("너무 김", res["detail"])
 
+    # ── codex r2(12-08) 새 MAJOR ①: 부서 레인 --fix 는 일정을 바꾸지 않는다 ──
+    def test_dept_pack_fix_keeps_slow_shadow_job_untouched(self):
+        # 재현(codex r2): 6분 shadow 게이트 잡 → --fix 가 같은 id 5분 실배달 잡을 덧붙여 켰다.
+        shadow = {"id": "owner-progress-gate-5min", "every_minutes": 6, "action": "command",
+                  "command": "CYS_REPORT_GATE_DIR=/tmp/lane python3 javis_report_gate.py run --shadow"}
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-a")
+            os.makedirs(t)
+            res, after = self._c16(t, [dict(shadow)], fix=True)
+            self.assertEqual(res["status"], "FAIL", res)
+            self.assertEqual(after["jobs"], [shadow], "부서 레인 --fix 가 일정을 바꿨다")
+
+    def test_dept_pack_fix_never_appends_for_out_of_range_report_job(self):
+        # every_minutes=0 보고 잡(rep·too_slow 둘 다 아님)도 부서 레인에선 잡을 덧붙이지 않는다.
+        zero = {"id": "x-gate", "every_minutes": 0, "action": "command",
+                "command": "python3 javis_report_gate.py run"}
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-a")
+            os.makedirs(t)
+            res, after = self._c16(t, [dict(zero)], fix=True)
+            self.assertEqual(res["status"], "FAIL", res)
+            self.assertEqual(after["jobs"], [zero])
+
+    # ── codex r2 ③(master 판단 = 넣음): 일정 구조 손상 = FAIL(C06 먼저) · 예외로 죽지 않음 ──
+    def test_damaged_schedule_structure_fails_without_crash(self):
+        for name in ("pack", "pack-dept-a"):
+            for raw in ({"jobs": [None]}, {"jobs": {}}, {"jobs": "broken"}, {"jobs": 7},
+                        {"jobs": [{"id": "a"}, 3]}, [], "x", 7):
+                for fix in (False, True):
+                    with self.subTest(pack=name, raw=raw, fix=fix), \
+                            tempfile.TemporaryDirectory() as root:
+                        t = os.path.join(root, name)
+                        os.makedirs(t)
+                        res, after = self._c16(t, None, fix=fix, raw=raw)
+                        self.assertEqual(res["status"], "FAIL", res)
+                        self.assertIn("구조", res["detail"])
+                        self.assertEqual(after, raw, "손상 일정을 --fix 가 고쳐 썼다")
+
+    def test_non_string_command_does_not_crash(self):
+        # 필드 손상(command=7)은 보고 잡이 아닐 뿐 — TypeError 없이 판정한다.
+        bad = {"id": "b", "every_minutes": 5, "action": "command", "command": 7}
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack")
+            os.makedirs(t)
+            res, _ = self._c16(t, [dict(bad)])
+            self.assertEqual(res["status"], "FAIL", res)
+
 
 class C69GateLedgerDeptPack(unittest.TestCase):
     """C69(게이트 대장 최신성) — 부서 팩 거짓 WARN 회귀(12-08 · TICKET=c16-dept-pack-1208).
@@ -750,6 +799,17 @@ class C69GateLedgerDeptPack(unittest.TestCase):
                     {"jobs": [{"id": "a"}, 3]}, [], "x", 7, {}):
             with self.subTest(raw=raw), tempfile.TemporaryDirectory() as root:
                 res = self._c69(root, "pack-dept-t1", None, raw=raw)
+                self.assertEqual(res["status"], "WARN", res)
+
+    def test_dept_pack_damaged_job_fields_keep_check(self):
+        # codex r2 잔존 ②: 잡 필드 손상(command 가 문자열 아님 · every_minutes 가 정수 아님)도
+        # 「게이트 잡 없음」의 증거가 아니다 → 검사 유지(WARN) · TypeError 없음.
+        cmd = "python3 javis_report_gate.py run"
+        for job in ({"id": "g", "every_minutes": 5, "action": "command", "command": 7},
+                    {"id": "g", "every_minutes": "5", "action": "command", "command": cmd},
+                    {"id": "g", "every_minutes": 5, "action": 3, "command": cmd}):
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as root:
+                res = self._c69(root, "pack-dept-t1", [job])
                 self.assertEqual(res["status"], "WARN", res)
 
 

@@ -5,6 +5,8 @@
 단언: 부서 1개 = 「본부」 카드 없음(상황판이 대신) · 부서 여럿 = 상황판(합) + 카드 + 카드 아래 부서별 수 ·
   상황판 수 = 좌석 줄 상태 수(같은 판정) · 0 은 흐림·누를 수 없음 · 숫자 누름 = 그 상태 좌석으로(차례로) ·
   (나) = 한도 한 줄 · 새 단추 0(상단 단추 수 그대로) · 가로 넘침 0 · 콘솔 오류 0.
+(TICKET=cysr-sidebar-a-plus-1208) 깃발 「왼쪽 목록 간결하게」(cys-sidebar-calm) 끔 = 위 단언 그대로 · 켬 = 「상황판」 머리 없음 ·
+  0 인 수 숨김(말풍선에 전부) · 계정 사용량 = 표(7일 · 초기화 · 잘림 0 · 전문 = 말풍선) · 종전 펼침 열쇠 무시(기본 접힘) · 표 누름 = 자세히 펼침.
 실행: CHROME_PATH=<chrome-headless-shell> cys run -- <playwright python3> ui/e2e/statusboard_gate.py [캡처폴더]
 """
 import http.server
@@ -115,6 +117,12 @@ JS = r"""
     approvalsChip: document.querySelector('.ws-board-approvals')?.textContent ?? null, perDept: document.querySelectorAll('[data-seat-host^="n"] .ws-board-counts').length,
     usageInBoard: !!document.querySelector('[data-seat-host="board"] .ws-board-more #ws-usage'), usageShown: (() => { const m = document.querySelector('.ws-board-more'); return !!m && !m.hidden && document.querySelectorAll('#ws-usage .wsu-rate').length > 0; })(),
     usageCount: document.querySelectorAll('#ws-usage').length,
+    // (A+) 간결 화면 관측
+    boardHead: !!document.querySelector('[data-seat-host="board"] .ws-board-head'), countsTitle: document.querySelector('[data-seat-host="board"] .ws-board-counts')?.title ?? null,
+    utRows: [...document.querySelectorAll('.ws-board-utable .ws-board-urow:not(.head)')].map((r) => [...r.children].map((c) => c.textContent)),
+    utHead: [...document.querySelectorAll('.ws-board-utable .ws-board-urow.head > *')].map((c) => c.textContent),
+    utCut: [...document.querySelectorAll('.ws-board-utable .ws-board-urow > *')].some((c) => c.offsetParent !== null && c.scrollWidth > c.clientWidth + 1),
+    utTitle: document.querySelector('.ws-board-utable')?.title ?? null, oldLimit: !!document.querySelector('.ws-board-limit'),
     pos: (() => { const b = document.querySelector('[data-seat-host="board"]'); if (!b) return null; const r = b.getBoundingClientRect(); const nav = document.getElementById('wsbar').getBoundingClientRect();
       return { inTabs: b.parentElement?.id === 'ws-tabs', bottomGap: Math.round(nav.bottom - r.bottom), visible: r.bottom <= innerHeight + 1 && r.top >= 0 }; })(),
     topbar: document.querySelectorAll('#topbar button:not([hidden])').length,
@@ -146,18 +154,20 @@ def main() -> int:
             br = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
             for name, (seats, depts) in SCEN.items():
                 js = [dict(sock=s[0], sid=s[1], no=s[2], role=s[3], cwd=s[4], act=s[5], raw=s[6], approval=s[7], self=s[8], task=s[9], ctx=s[10]) for s in seats]
-                combos = [("top", "0"), ("top", "1"), ("bottom", "0"), ("bottom", "1")] if name.startswith("dept1") else [("top", "0")]
-                for pos, op in combos:
+                combos = [("top", "0", "0"), ("top", "1", "0"), ("bottom", "0", "0"), ("bottom", "1", "0")] if name.startswith("dept1") else [("top", "0", "0")]
+                # (A+) 깃발 켬 — 위·아래 각 1 · 종전 펼침 열쇠를 「1」로 둔 사람도 간결 화면은 접힌 채 시작하는지 본다
+                combos += [("top", "1", "1"), ("bottom", "0", "1")] if name.startswith("dept1") else [("top", "0", "1")]
+                for pos, op, calm in combos:
                     var = "1"
                     for w, hgt in ((1920, 1200), (1280, 800)):
-                        tag = f"{pos}-{'open' if op == '1' else 'closed'}"
+                        tag = f"{pos}-{'open' if op == '1' else 'closed'}{'-calm' if calm == '1' else ''}"
                         print(f"== {name} ({tag}) @ {w}")
                         ctx = br.new_context(viewport={"width": w, "height": hgt})
                         pg = ctx.new_page()
                         errs: list[str] = []
                         pg.on("pageerror", lambda e: errs.append(str(e)[:200]))
                         pg.on("console", lambda m: errs.append(m.text[:200]) if m.type == "error" else None)
-                        pg.add_init_script(f"localStorage.setItem('cys-status-board', '{var}'); localStorage.setItem('cys-status-board-pos', '{pos}'); localStorage.setItem('cys-status-board-open', '{op}');")
+                        pg.add_init_script(f"localStorage.setItem('cys-status-board', '{var}'); localStorage.setItem('cys-status-board-pos', '{pos}'); localStorage.setItem('cys-status-board-open', '{op}'); localStorage.setItem('cys-sidebar-calm', '{calm}');")
                         pg.add_init_script(SHIM.replace("__SEATS__", json.dumps(js)).replace("__DEPTS__", json.dumps(depts)).replace("__BASE__", BASE))
                         pg.goto(f"http://127.0.0.1:{port}/index.html")
                         pg.wait_for_timeout(11500)
@@ -173,17 +183,44 @@ def main() -> int:
                                 check(st["cards"] == 3 and st["perDept"] == 3, f"부서 3개 = 카드 3 + 부서별 수 3 ({st['cards']}·{st['perDept']})")
                             else:
                                 check(st["cards"] == 0, f"부서 1개 = 본부 카드 없음 ({st['cards']} · {st['hq']})")
-                            check(st["board"] == st["rows"], f"상황판 수 = 좌석 줄 상태 수 {st['board']} vs {st['rows']}")
-                            check(st["zeroDisabled"], "0 인 상태 = 흐림·누를 수 없음")
-                            # (master#fcbc46fb ③) 퍼센트 먼저 · 초기화 요일·시각 다음 · 글자 중간 잘림 0 · 전문 = 툴팁
-                            check(bool(re.fullmatch(r"86% · [일월화수목금토] \d\d:\d\d 초기화", st["limit"] or "")), f"둘째 줄 한도 한 줄 {st['limit']}")
-                            check(st["limitCut"] is False, f"한도 한 줄 잘림 0 @ {w}")
-                            check((st["limitTitle"] or "").startswith("7일 한도 86% 사용 · ") and "2일 3시간 남음" in (st["limitTitle"] or ""), f"한도 전문 = 툴팁 {st['limitTitle']!r}")
-                            # (master#fcbc46fb ②) 수 옆 글자 라벨 항상 · (master#ec9c8b30 ③) 좌석에 걸린 승인(934)은 ◆ 에만 — 상황판 칩 없음
-                            check(st["labels"] == ["작업 중", "대기", "막힘", "모름"] and not st["labelCut"], f"상황판 수 옆 글자 {st['labels']}")
-                            check(st["approvalsChip"] is None, f"좌석 밖 승인 요청 0 = 칩 없음(좌석 승인은 ◆ 막힘에) {st['approvalsChip']}")
-                            check(st["usageInBoard"] and st["usageCount"] == 1, "사용량 칸 = 상황판 안 한 곳뿐(아래 따로 없음)")
-                            check(st["usageShown"] == (op == "1"), f"펼침 {op} = 사용량 막대 보임 {st['usageShown']}")
+                            if calm == "0":
+                                check(st["board"] == st["rows"], f"상황판 수 = 좌석 줄 상태 수 {st['board']} vs {st['rows']}")
+                                check(st["zeroDisabled"], "0 인 상태 = 흐림·누를 수 없음")
+                                # (master#fcbc46fb ③) 퍼센트 먼저 · 초기화 요일·시각 다음 · 글자 중간 잘림 0 · 전문 = 툴팁
+                                check(bool(re.fullmatch(r"86% · [일월화수목금토] \d\d:\d\d 초기화", st["limit"] or "")), f"둘째 줄 한도 한 줄 {st['limit']}")
+                                check(st["limitCut"] is False, f"한도 한 줄 잘림 0 @ {w}")
+                                check((st["limitTitle"] or "").startswith("7일 한도 86% 사용 · ") and "2일 3시간 남음" in (st["limitTitle"] or ""), f"한도 전문 = 툴팁 {st['limitTitle']!r}")
+                                # (master#fcbc46fb ②) 수 옆 글자 라벨 항상 · (master#ec9c8b30 ③) 좌석에 걸린 승인(934)은 ◆ 에만 — 상황판 칩 없음
+                                check(st["labels"] == ["작업 중", "대기", "막힘", "모름"] and not st["labelCut"], f"상황판 수 옆 글자 {st['labels']}")
+                                check(st["approvalsChip"] is None, f"좌석 밖 승인 요청 0 = 칩 없음(좌석 승인은 ◆ 막힘에) {st['approvalsChip']}")
+                                check(st["usageInBoard"] and st["usageCount"] == 1, "사용량 칸 = 상황판 안 한 곳뿐(아래 따로 없음)")
+                                check(st["usageShown"] == (op == "1"), f"펼침 {op} = 사용량 막대 보임 {st['usageShown']}")
+                            else:
+                                # (A+) 간결 화면 — 머리 없음 · 0 숨김(말풍선 전부) · 사용량 표 · 종전 펼침 열쇠 무시
+                                vis_ok = all((b == r) if r > 0 else (b == -1) for b, r in zip(st["board"], st["rows"]))
+                                check(vis_ok, f"(간결) 상황판 수 = 좌석 줄 상태 수 · 0 은 숨김 {st['board']} vs {st['rows']}")
+                                check(not st["boardHead"], "(간결) 「상황판」 글자 머리 없음")
+                                want_labels = [l for l, r in zip(["작업 중", "대기", "막힘", "모름"], st["rows"]) if r > 0]
+                                check(st["labels"] == want_labels and not st["labelCut"], f"(간결) 수 옆 글자 = 0 아닌 상태만 {st['labels']}")
+                                check(all(f"{l} {r}" in (st["countsTitle"] or "") for l, r in zip(["작업 중", "대기", "막힘", "모름"], st["rows"])), f"(간결) 숨긴 0 도 말풍선에 {st['countsTitle']!r}")
+                                check(not st["oldLimit"] and len(st["utRows"]) == 1, f"(간결) 계정 사용량 = 표(종전 한도 줄 없음) {st['utRows']}")
+                                r0 = st["utRows"][0] if st["utRows"] else []
+                                check(len(r0) >= 3 and r0[1] == "86%" and bool(re.fullmatch(r"[일월화수목금토] \d\d:\d\d", r0[-1])), f"(간결) 표 한 줄 = 이름 · 86% · 초기화 요일 시각 {r0}")
+                                check(st["utHead"][1:2] == ["7일"] and st["utHead"][-1] == "초기화", f"(간결) 표 머리 {st['utHead']}")
+                                check(st["utCut"] is False, f"(간결) 표 칸 잘림 0 @ {w}")
+                                check("7일 한도 86% 사용 · " in (st["utTitle"] or "") and "2일 3시간 남음" in (st["utTitle"] or ""), f"(간결) 한도 전문 = 표 말풍선 {st['utTitle']!r}")
+                                check(st["approvalsChip"] is None, f"좌석 밖 승인 요청 0 = 칩 없음 {st['approvalsChip']}")
+                                check(st["usageInBoard"] and st["usageCount"] == 1, "(간결) 사용량 자세히 = 상황판 안 한 곳뿐")
+                                check(st["usageShown"] is False, f"(간결) 종전 펼침 열쇠({op})와 무관하게 접힌 채 시작 {st['usageShown']}")
+                                if w == 1920:
+                                    pg.click('.ws-board-utable')
+                                    pg.wait_for_timeout(300)
+                                    sh = pg.evaluate("() => { const m = document.querySelector('.ws-board-more'); return !!m && !m.hidden && document.querySelectorAll('#ws-usage .wsu-rate').length > 0; }")
+                                    k = pg.evaluate("() => localStorage.getItem('cys-sidebar-calm-usage-open')")
+                                    check(sh and k == "1", f"(간결) 표 누름 = 자세히 펼침 · 간결 전용 열쇠에 저장 {sh} {k}")
+                                    pg.screenshot(path=str(OUT / f"{name}-{tag}-{w}-usage-open.png"))
+                                    pg.click('.ws-board-utable')
+                                    pg.wait_for_timeout(300)
                             check(st["pos"]["inTabs"] == (pos == "top"), f"위치 {pos} {st['pos']}")
                             check(st["pos"]["visible"], f"상황판 화면 안(가려지지 않음) {st['pos']}")
                             if pos == "bottom":

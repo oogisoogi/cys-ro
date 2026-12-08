@@ -7,6 +7,7 @@
 import { SEAT_STATE_ACT, SEAT_STATE_LABEL, type SeatRowsModel, type SeatState } from "./seatrows";
 import { accountShortLabel, acctKey, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
 import { accountRates, scopedRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
+import { calmSev, modelHeader } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208)
 
 export const BOARD_KEY = "cys-status-board";
 /** (1g · master#17b20312) 위치 = 「화면 설정」 「상황판 위치」(위 기본 · 아래) · 펼침 = 기억. */
@@ -147,6 +148,14 @@ export interface AcctLimitRow {
   scoped: { text: string; stale: boolean; title: string } | null;
   /** (A) 그 계정에 5h 창 관측이 없으면 참 — 상황판 툴팁에 FIVE_HOUR_ABSENT_NOTE 한 줄(그리지는 않는다). */
   no5h: boolean;
+  /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 사용량 표 칸 — line 을 만드는 같은 자리에서 나눠 준다(표가 글을 다시 쪼개지 않게).
+   *  week = 「78%」(오래됨이면 값만 · 원천 없음이면 「원천 없음」) · reset = 「금 06:00」 · 오래됨이면 「오래됨」 · 모르면 「」. */
+  week: string;
+  reset: string;
+  /** 모델 게이지 칸 — 이름(「Fable」) · 글(「99%」) · 경고색용 값(오래됨이면 null). 게이지가 없으면 scopedModel = null. */
+  scopedModel: string | null;
+  scopedValue: string | null;
+  scopedPct: number | null;
 }
 /** (A · 12-01 실측 OAuth five_hour=null · limits[] 에 session 없음 · statusline 도 7d 만) 5h 를 그리지 않는 까닭 한 줄. */
 export const FIVE_HOUR_ABSENT_NOTE = "5시간 한도: 출처가 현재 제공하지 않음";
@@ -189,6 +198,8 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     const name = n === 1 ? base : `${base} ${n}`;
     const pct = Math.round(r.usedPct);
     const line = r.old ? (noSrc(r) ? "원천 없음" : `${railPct(r)} · 오래됨`) : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
+    const reset = r.old ? (noSrc(r) ? "" : "오래됨") : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? "" : resetDayTime(r.resetsAt);
+    const week = r.old ? (noSrc(r) ? "원천 없음" : railPct(r)) : `${pct}%`;
     const sg = scopedBest.get(key);
     const scoped = sg
       ? {
@@ -207,6 +218,11 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
       barPct: r.dead ? 0 : Math.min(100, Math.max(0, r.usedPct)),
       scoped,
       no5h: !has5h.has(key),
+      week,
+      reset,
+      scopedModel: sg ? sg.model : null,
+      scopedValue: sg ? (sg.r.old ? railPct(sg.r) : `${Math.round(sg.r.usedPct)}%`) : null,
+      scopedPct: sg && !sg.r.old ? Math.round(sg.r.usedPct) : null,
     };
   });
 }
@@ -249,12 +265,69 @@ export interface BoardPaintOpts {
   onApprovals?: () => void;
   /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄(accountLimitRows) — **둘 이상일 때만** 계정마다 한 줄로 그린다(하나면 종전 한 줄 그대로). */
   accounts?: readonly AcctLimitRow[];
+  /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면(sidebarcalm.ts) — 「상황판」 머리 없음 · 0 인 수 숨김(말풍선) · 계정 사용량 = 표 한 곳. */
+  calm?: boolean;
 }
 
 /** 상태 수 칸 그리기 — 0 인 상태는 흐리게(누를 수 없음). */
+/** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면의 계정 사용량 표 — 머리 줄(사용량 · 7일 · 모델 · 초기화) + 계정마다 한 줄.
+ *  값 = accountLimitRows 그대로(새 판정 0) · 누르면 종전 펼침 칸(모델별 7d · 출처 · 관측 나이)을 열고 닫는다(o.onToggle). */
+function calmUsageTable(rows: readonly AcctLimitRow[], o: BoardPaintOpts): HTMLElement {
+  const t = document.createElement("div");
+  t.className = "ws-board-utable";
+  t.setAttribute("role", "button");
+  t.tabIndex = 0;
+  t.setAttribute("aria-expanded", String(!!o.open));
+  const mh = modelHeader(rows.map((r) => r.scopedModel ?? ""));
+  const anyScoped = rows.some((r) => r.scopedModel !== null);
+  if (anyScoped) t.classList.add("has-model"); // 모델 칸이 있을 때만 좁은 막대에서 초기화 칸을 말풍선으로(views.css @container)
+  const cell = (cls: string, text: string) => {
+    const e = document.createElement("span");
+    e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  const head = document.createElement("div");
+  head.className = "ws-board-urow head";
+  head.append(cell("ws-board-uname", `${o.open ? "▾" : "▸"} 사용량`), cell("ws-board-uv", "7일"));
+  if (anyScoped) head.appendChild(cell("ws-board-uv", mh.head));
+  head.appendChild(cell("ws-board-ureset", "초기화"));
+  t.appendChild(head);
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = `ws-board-urow${r.stale ? " stale" : ""}`;
+    const ws = r.stale ? "" : calmSev(r.pct);
+    row.append(cell("ws-board-uname", r.name), cell(`ws-board-uv${ws ? " " + ws : ""}`, r.week));
+    if (anyScoped) {
+      const scStale = !!r.scoped?.stale;
+      const ms = calmSev(r.scopedPct);
+      const txt = r.scopedModel !== null && r.scopedValue !== null ? `${mh.mixed ? r.scopedModel + " " : ""}${r.scopedValue}` : "—";
+      row.appendChild(cell(`ws-board-uv${scStale ? " stale" : ms ? " " + ms : ""}`, txt));
+    }
+    row.appendChild(cell("ws-board-ureset", r.reset));
+    row.title = boardAcctTitle(r); // 7d 전문 + 모델 게이지 전문 + (5h 없으면) 까닭 — 종전 계정 줄 말풍선과 같은 글
+    t.appendChild(row);
+  }
+  t.title = `${rows.map(boardAcctTitle).join("\n")}\n${o.open ? "사용량 자세히 접기" : "누르면 사용량 자세히(모델별 7d · 출처 · 관측 나이 · 가장 낡음)"}`;
+  const toggle = (e: Event) => {
+    e.stopPropagation();
+    o.onToggle?.();
+  };
+  t.addEventListener("click", toggle);
+  t.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggle(e);
+    }
+  });
+  return t;
+}
+
 export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts): void {
   const frag = document.createDocumentFragment();
-  if (!o.compact) {
+  const calm = !!o.calm && !o.compact;
+  host.classList.toggle("calm", calm);
+  if (!o.compact && !calm) {
     const head = document.createElement("div");
     head.className = "ws-board-head";
     head.textContent = "상황판";
@@ -262,8 +335,10 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
   }
   const line = document.createElement("div");
   line.className = "ws-board-counts";
+  if (calm) line.title = BOARD_STATES.map((st) => `${SEAT_STATE_LABEL[st]} ${c[st].length}`).join(" · "); // 숨긴 0 도 말풍선에
   for (const st of BOARD_STATES) {
     const n = c[st].length;
+    if (calm && n === 0) continue; // (A+) 0 인 상태는 숨긴다 — 1 이상이 되면 다시 나타난다
     const b = document.createElement("button");
     b.type = "button";
     b.className = `ws-board-n st-${st}${n === 0 ? " zero" : ""}`;
@@ -302,7 +377,9 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     });
     frag.appendChild(ap);
   }
-  if (o.limit && !o.compact) {
+  const calmAccts = calm && (o.accounts?.length ?? 0) >= 1 ? (o.accounts as readonly AcctLimitRow[]) : null;
+  if (calmAccts) frag.appendChild(calmUsageTable(calmAccts, o));
+  if (o.limit && !o.compact && !calmAccts) {
     // (1g) 둘째 줄 = 가장 높은 한도의 막대 + % + 초기화까지 · 누르면 아래 사용량 칸(모델별 7d · 5h · 가장 낡음)을 펼친다.
     const lim = document.createElement("button");
     lim.type = "button";

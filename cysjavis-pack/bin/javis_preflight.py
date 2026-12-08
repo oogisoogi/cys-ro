@@ -1070,9 +1070,11 @@ def gate_state_dir_for_pack(pack=None):
 
 
 def pack_is_dept_lane(pack=None):
-    """팩 폴더 이름이 pack-dept-* 인가 — base_pack_dir·gate_state_dir_for_pack 과 같은 규칙.
+    """팩 폴더 이름이 pack-dept-<이름>(이름 1자 이상)인가 — Rust pack::dept_scope_of 와 같은 규칙
+    (빈 이름 pack-dept- = 불량 레인 = 본부 · gate_state_dir_for_pack 의 (.+) 도 본부 대장을 고른다).
     is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 C16·C69 부서 예외엔 이것을 쓴다."""
-    return os.path.basename(os.path.normpath(pack or pack_dir())).startswith("pack-dept-")
+    base = os.path.basename(os.path.normpath(pack or pack_dir()))
+    return base.startswith("pack-dept-") and len(base) > len("pack-dept-")
 
 
 def is_gate_report_job(j):
@@ -4288,8 +4290,8 @@ class Preflight:
         #   (javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다(부서마다
         #   돌면 중복 보고). 여기서 요구하면 거짓 FAIL, --fix 면 뺀 잡을 되살린다 → 요구도 삽입도 않는다.
         #   판정 = pack_is_dept_lane()(팩 폴더 이름 pack-dept-* · CEO 팩 제외).
-        #   잡이 남아 있는 부서 팩은 위 갈래(레인 배선 검사)를 그대로 탄다.
-        if pack_is_dept_lane():
+        #   예외는 「보고 잡이 아예 없음」 일 때만 — 보고 잡이 남아 있으면(주기 위반 포함) 주기·레인 검사 그대로.
+        if pack_is_dept_lane() and not any(is_report(x) for x in jobs):
             self.add(cid, SKIP, "부서 팩 — 5분 보고 잡은 본부 소관(부서 시드가 일부러 뺌 · --fix 도 넣지 않음)")
             return
         if too_slow and not self.fix:
@@ -7515,15 +7517,17 @@ class Preflight:
             return
         # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208 · C16 과 같은 뿌리): 부서 시드가 게이트 잡을
         #   빼므로 부서 레인엔 대장이 생기지 않는다 → 「대장 부재」 WARN 이 거짓. 게이트 잡이 없는 부서 팩만
-        #   SKIP 하고, 게이트 잡이 남아 있으면(옛 부서 일정) 대장 검사를 그대로 한다. 일정을 못 읽으면 검사 유지.
+        #   SKIP 하고, 게이트 잡이 남아 있으면(옛 부서 일정) 대장 검사를 그대로 한다. 일정을 못 읽거나 구조가
+        #   깨졌으면(최상위 객체 아님·jobs 없음/목록 아님·잡이 객체 아님) 「잡 없음」 증거가 아니므로 검사 유지.
         if pack_is_dept_lane():
             try:
-                _jobs = json.load(open(os.path.join(pack_dir(), "schedule.json"),
-                                       encoding="utf-8")).get("jobs", [])
-            except (OSError, ValueError, AttributeError):
-                _jobs = None
-            if _jobs is not None and not any(isinstance(j, dict) and is_gate_report_job(j)
-                                             for j in _jobs):
+                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8") as _f:
+                    _sched = json.load(_f)
+            except (OSError, ValueError):
+                _sched = None
+            _jobs = _sched.get("jobs") if isinstance(_sched, dict) else None
+            if (isinstance(_jobs, list) and all(isinstance(j, dict) for j in _jobs)
+                    and not any(is_gate_report_job(j) for j in _jobs)):
                 self.add(cid, SKIP, "부서 팩 — 게이트 잡 없음(부서 시드가 일부러 뺌) · 대장 검사 대상 아님")
                 return
         # pause 존중 — pause 중이면 대장 정체가 정상이므로 검사 자체를 건너뛴다(gate-check exit 4).

@@ -670,6 +670,26 @@ class C16ReportScheduleGate(unittest.TestCase):
             res, _ = self._c16(t, [dict(self.UNWIRED_JOB)])
             self.assertEqual(res["status"], "FAIL", res)
 
+    # ── codex 1R(12-08) MAJOR ①·③ ──
+    def test_empty_dept_name_is_base_not_dept(self):
+        # Rust pack::dept_scope_of 는 pack-dept-(빈 이름)을 본부로 본다(불량 레인) — 예외 대상 아님.
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-")
+            os.makedirs(t)
+            res, _ = self._c16(t, [])
+            self.assertEqual(res["status"], "FAIL", res)
+
+    def test_dept_pack_too_slow_report_job_keeps_period_check(self):
+        # 부서 예외는 「보고 잡이 아예 없음」 일 때만 — 남은 보고 잡의 주기 위반(>5분)은 그대로 FAIL.
+        slow = {"id": "x-gate", "every_minutes": 6, "action": "command",
+                "command": "python3 javis_report_gate.py run --shadow"}
+        with tempfile.TemporaryDirectory() as root:
+            t = os.path.join(root, "pack-dept-a")
+            os.makedirs(t)
+            res, _ = self._c16(t, [dict(slow)])
+            self.assertEqual(res["status"], "FAIL", res)
+            self.assertIn("너무 김", res["detail"])
+
 
 class C69GateLedgerDeptPack(unittest.TestCase):
     """C69(게이트 대장 최신성) — 부서 팩 거짓 WARN 회귀(12-08 · TICKET=c16-dept-pack-1208).
@@ -682,11 +702,13 @@ class C69GateLedgerDeptPack(unittest.TestCase):
     P = importlib.import_module("javis_preflight")
     GATE_JOB = C16ReportScheduleGate.GATE_JOB
 
-    def _c69(self, root, name, jobs):
+    _RAW = object()
+
+    def _c69(self, root, name, jobs, raw=_RAW):
         pack = os.path.join(root, ".cys", name)
         os.makedirs(pack)
         with open(os.path.join(pack, "schedule.json"), "w", encoding="utf-8") as f:
-            json.dump({"jobs": jobs}, f, ensure_ascii=False)
+            json.dump({"jobs": jobs} if raw is self._RAW else raw, f, ensure_ascii=False)
         saved = dict(os.environ)
         for k in ("CYS_BIN", self.P.GATE_STATE_ENV):
             os.environ.pop(k, None)
@@ -715,6 +737,20 @@ class C69GateLedgerDeptPack(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             res = self._c69(root, "pack", [])
             self.assertEqual(res["status"], "WARN", res)
+
+    # ── codex 1R(12-08) MAJOR ①·② ──
+    def test_empty_dept_name_is_base_still_warns(self):
+        with tempfile.TemporaryDirectory() as root:
+            res = self._c69(root, "pack-dept-", [])
+            self.assertEqual(res["status"], "WARN", res)
+
+    def test_dept_pack_damaged_schedule_keeps_check(self):
+        # 구조가 깨진 일정은 「게이트 잡 없음」의 증거가 아니다 → 검사 유지(대장 부재 WARN) · 예외 없음.
+        for raw in ({"jobs": {}}, {"jobs": "broken"}, {"jobs": [None]}, {"jobs": 7},
+                    {"jobs": [{"id": "a"}, 3]}, [], "x", 7, {}):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as root:
+                res = self._c69(root, "pack-dept-t1", None, raw=raw)
+                self.assertEqual(res["status"], "WARN", res)
 
 
 class PushTargetRouting(unittest.TestCase):

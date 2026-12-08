@@ -1069,6 +1069,19 @@ def gate_state_dir_for_pack(pack=None):
         else os.path.join(root, "report_gate")
 
 
+def pack_is_dept_lane(pack=None):
+    """팩 폴더 이름이 pack-dept-* 인가 — base_pack_dir·gate_state_dir_for_pack 과 같은 규칙.
+    is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 C16·C69 부서 예외엔 이것을 쓴다."""
+    return os.path.basename(os.path.normpath(pack or pack_dir())).startswith("pack-dept-")
+
+
+def is_gate_report_job(j):
+    """5분 보고 델타게이트 잡인가(C16 ② 형태 · C69 부서 예외 판정에 공용)."""
+    return (isinstance(j.get("every_minutes"), int)
+            and j.get("action") == "command"
+            and "javis_report_gate.py" in (j.get("command") or ""))
+
+
 def c03_fingerprint_path():
     """C03 상태 지문 원장 위치(스펙 v4 A6) — 기존 state 관용(~/.cys/state ·
     gate_state_dir_for_pack 과 동일 루트)을 따른다. base 팩 전용이다 — dept/CEO 팩은
@@ -4233,10 +4246,7 @@ class Preflight:
                     and j.get("action") == "push" and j.get("to") == "master"
                     and (j.get("text") or j.get("text_command")))
 
-        def is_gate_report(j):
-            return (isinstance(j.get("every_minutes"), int)
-                    and j.get("action") == "command"
-                    and "javis_report_gate.py" in (j.get("command") or ""))
+        is_gate_report = is_gate_report_job
 
         def is_report(j):
             return is_push_report(j) or is_gate_report(j)
@@ -4277,10 +4287,9 @@ class Preflight:
         # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208): 부서 일정 시드
         #   (javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다(부서마다
         #   돌면 중복 보고). 여기서 요구하면 거짓 FAIL, --fix 면 뺀 잡을 되살린다 → 요구도 삽입도 않는다.
-        #   판정 = 팩 폴더 이름 pack-dept-*(base_pack_dir·gate_state_dir_for_pack 과 같은 규칙).
-        #   is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 쓰지 않는다.
+        #   판정 = pack_is_dept_lane()(팩 폴더 이름 pack-dept-* · CEO 팩 제외).
         #   잡이 남아 있는 부서 팩은 위 갈래(레인 배선 검사)를 그대로 탄다.
-        if os.path.basename(os.path.normpath(pack_dir())).startswith("pack-dept-"):
+        if pack_is_dept_lane():
             self.add(cid, SKIP, "부서 팩 — 5분 보고 잡은 본부 소관(부서 시드가 일부러 뺌 · --fix 도 넣지 않음)")
             return
         if too_slow and not self.fix:
@@ -7504,6 +7513,19 @@ class Preflight:
         cid = "C69.gate-ledger"
         if self.skipped(cid):
             return
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208 · C16 과 같은 뿌리): 부서 시드가 게이트 잡을
+        #   빼므로 부서 레인엔 대장이 생기지 않는다 → 「대장 부재」 WARN 이 거짓. 게이트 잡이 없는 부서 팩만
+        #   SKIP 하고, 게이트 잡이 남아 있으면(옛 부서 일정) 대장 검사를 그대로 한다. 일정을 못 읽으면 검사 유지.
+        if pack_is_dept_lane():
+            try:
+                _jobs = json.load(open(os.path.join(pack_dir(), "schedule.json"),
+                                       encoding="utf-8")).get("jobs", [])
+            except (OSError, ValueError, AttributeError):
+                _jobs = None
+            if _jobs is not None and not any(isinstance(j, dict) and is_gate_report_job(j)
+                                             for j in _jobs):
+                self.add(cid, SKIP, "부서 팩 — 게이트 잡 없음(부서 시드가 일부러 뺌) · 대장 검사 대상 아님")
+                return
         # pause 존중 — pause 중이면 대장 정체가 정상이므로 검사 자체를 건너뛴다(gate-check exit 4).
         cys = shutil.which("cys") or os.environ.get("CYS_BIN")
         if cys:

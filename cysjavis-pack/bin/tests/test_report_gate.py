@@ -671,6 +671,52 @@ class C16ReportScheduleGate(unittest.TestCase):
             self.assertEqual(res["status"], "FAIL", res)
 
 
+class C69GateLedgerDeptPack(unittest.TestCase):
+    """C69(게이트 대장 최신성) — 부서 팩 거짓 WARN 회귀(12-08 · TICKET=c16-dept-pack-1208).
+
+    부서 시드가 게이트 잡(owner-progress-gate-5min)을 빼므로 부서 레인엔 대장이 생기지 않는다.
+    게이트 잡이 없는 부서 팩 = SKIP · 게이트 잡이 남아 있는 부서 팩 = 검사 유지(대장 부재 WARN).
+    cys gate-check 는 PATH·CYS_BIN 에서 지워 부르지 않는다(대장 판정만 본다)."""
+
+    import importlib
+    P = importlib.import_module("javis_preflight")
+    GATE_JOB = C16ReportScheduleGate.GATE_JOB
+
+    def _c69(self, root, name, jobs):
+        pack = os.path.join(root, ".cys", name)
+        os.makedirs(pack)
+        with open(os.path.join(pack, "schedule.json"), "w", encoding="utf-8") as f:
+            json.dump({"jobs": jobs}, f, ensure_ascii=False)
+        saved = dict(os.environ)
+        for k in ("CYS_BIN", self.P.GATE_STATE_ENV):
+            os.environ.pop(k, None)
+        os.environ.update({"HOME": root, "CYS_PACK_DIR": pack, "PATH": "/nonexistent"})
+        try:
+            pf = self.P.Preflight(fix=False, skips=set(), mode="report")
+            pf.c69_gate_ledger()
+            return pf.results[-1]
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_dept_pack_without_gate_job_is_skip(self):
+        with tempfile.TemporaryDirectory() as root:
+            res = self._c69(root, "pack-dept-t1", [{"id": "cycle-autopilot-tick", "every_minutes": 1,
+                                                    "action": "command", "command": "true"}])
+            self.assertEqual(res["status"], "SKIP", res)
+
+    def test_dept_pack_with_gate_job_keeps_ledger_check(self):
+        with tempfile.TemporaryDirectory() as root:
+            res = self._c69(root, "pack-dept-t1", [dict(self.GATE_JOB)])
+            self.assertEqual(res["status"], "WARN", res)
+            self.assertIn("report_gate-t1", res["detail"])
+
+    def test_base_pack_without_ledger_still_warns(self):
+        with tempfile.TemporaryDirectory() as root:
+            res = self._c69(root, "pack", [])
+            self.assertEqual(res["status"], "WARN", res)
+
+
 class PushTargetRouting(unittest.TestCase):
     """push 수신자 라우팅 회귀 핀 — 2026-08-01 실사고(surface:241) 수리분 잠금.
 

@@ -109,6 +109,7 @@ export function pruneSeatHosts(keep: (key: string) => boolean): void {
 export function paintSeatRows(host: HTMLElement, m: SeatRowsModel, opts: SeatRowsDomOpts): void {
   const empty = m.fixed.length === 0 && m.groups.every((g) => g.rows.length === 0);
   const calm = !!opts.calm;
+  host.classList.toggle("calm", calm); // (codex r2 ②) 빈 목록·서명 같음으로 일찍 돌아가기 전에 — 깃발을 끄면 빈 호스트에도 .calm 이 남지 않게(스크롤바 자리 규칙이 :has(.calm))
   const sig = empty ? "" : seatRowsSignature(m, calm);
   if (SEAT_SIGS.get(host) === sig && host.hidden === empty) return;
   SEAT_SIGS.set(host, sig);
@@ -117,7 +118,6 @@ export function paintSeatRows(host: HTMLElement, m: SeatRowsModel, opts: SeatRow
     host.replaceChildren();
     return;
   }
-  host.classList.toggle("calm", calm);
   if (calm) {
     host.replaceChildren(calmFrag(m, opts));
     applySeatSelection(host);

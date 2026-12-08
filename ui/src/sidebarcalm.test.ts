@@ -167,6 +167,11 @@ describe("배선 고정(소스)", () => {
     expect(MAIN).toContain("const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;");
     expect(MAIN).toContain("accounts: accountLimitRows(accountsCache, nowSecs), calm });");
   });
+  test("(codex r2 ②) .calm 갱신 = 빈 목록·서명 같음 조기 반환보다 먼저", () => {
+    const i = DOM.indexOf('host.classList.toggle("calm", calm);');
+    expect(i).toBeGreaterThan(0);
+    expect(i).toBeLessThan(DOM.indexOf("if (SEAT_SIGS.get(host) === sig && host.hidden === empty) return;"));
+  });
   test("깃발 꺼짐 = 종전 그리기 그대로(간결 갈래는 calm 일 때만)", () => {
     expect(DOM).toContain("if (calm) {\n    host.replaceChildren(calmFrag(m, opts));");
     expect(BOARD).toContain("const calm = !!o.calm && !o.compact;");
@@ -181,7 +186,7 @@ describe("배선 고정(소스)", () => {
     expect(CSS).toContain(".wsu-src, .wsu-ctx-age, .wsu-foot { color: #8b949e; }");
   });
   test("(codex 1R ①) 사용량 표 = 격자 · 값 칸 말줄임 없음 · 모델 이름은 따로 된 글 · 오래됨은 값 칸 안", () => {
-    expect(CSS).toContain(".ws-board-ugrid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto;");
+    expect(CSS).not.toContain("grid-template-columns: minmax(0, 1fr) auto auto"); // (codex r2 ①) 이름 칸이 0 으로 줄 수 있던 꼴(이름이 값과 한 줄일 때)
     expect(CSS).toContain(".ws-board-uv { text-align: right; white-space: nowrap; color: var(--text); }");
     expect(CSS).not.toMatch(/\.ws-board-uv \{[^}]*text-overflow/);
     expect(BOARD).toContain('if (model) c.appendChild(cell("ws-board-umodel", model));');
@@ -189,11 +194,14 @@ describe("배선 고정(소스)", () => {
   });
   test("(codex 1R ③) 가용 폭 단계 — 좁음 = 알약 줄 CTX 숨김 · 아주 좁음 = 모든 줄 CTX 숨김 + 알약 점", () => {
     expect(CSS).toContain(".ws-seats.calm { container: seats / inline-size; }");
-    expect(CSS).toContain("@container seats (max-width: 17em) { .ws-seat:has(.ws-seat-pill) .ws-seat-ctx { display: none; } }");
-    expect(CSS).toContain("@container seats (max-width: 11.5em) {");
+    expect(CSS).toContain("@container seats (max-width: 17em) { .ws-seat:not(.fixed):has(.ws-seat-pill) .ws-seat-ctx { display: none; } }"); // (codex r2 ③)
+    expect(CSS).toContain("@container seats (max-width: 12.5em) {"); // (r2 실측) 216px·110% = 칸 12.1em 에서 이름 5.5em → 문턱 11.5 → 12.5
     expect(CSS).toContain(".ws-seats.calm .ws-seat-pill { font-size: 0; width: 9px; height: 9px; padding: 0; }");
     expect(DOM).toContain('p.setAttribute("aria-label", r.tag ?? pill.text);'); // 점이 돼도 까닭 전문은 접근 이름에
-    expect(CSS).toContain("@container (max-width: 12em) { .ws-board-umodel { display: none; } .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } }");
+    expect(CSS).toContain(".ws-board-ugrid { display: grid; grid-template-columns: minmax(4.5em, 1fr) auto auto;"); // (codex r2 ①) 계정 이름 최소 폭
+    expect(CSS).toContain("@container (max-width: 18em) { .ws-board-umodel { display: none; } }");
+    expect(CSS).toContain("@container (max-width: 15em) { .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } }");
+    expect(CSS).toContain(".ws-board-uname { grid-column: 1 / -1; }");
   });
   test("스크롤바 자리 고정 = 깃발 켬(간결 화면이 그려진 목록)에만", () => {
     expect(CSS).toContain("@container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }");

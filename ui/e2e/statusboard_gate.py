@@ -238,40 +238,55 @@ def main() -> int:
               "{ account_id: 'a1', label: 'a@x.com', provider: 'claude', updated_at: Date.now() / 1000, rate: [{ label: '7d', used_pct: 40, resets_at: Date.now() / 1000 + 2 * 86400, stale: false }], scoped: [{ model: 'Fable', used_pct: 99, updated_at: Date.now() / 1000 - 60 }] },"
               "{ account_id: 'a2', label: 'b@x.com', provider: 'claude', updated_at: Date.now() / 1000 - 31 * 60, rate: [{ label: '7d', used_pct: 86, resets_at: Date.now() / 1000 + 2 * 86400, stale: false }], scoped: [{ model: 'Opus', used_pct: 84, updated_at: Date.now() / 1000 - 60 }] },"
               "{ account_id: 'a3', label: 'c@x.com', provider: 'claude', updated_at: Date.now() / 1000, rate: [{ label: '7d', used_pct: 55, resets_at: Date.now() / 1000 + 2 * 86400, stale: false }], scoped: [{ model: 'Fable', used_pct: 70, updated_at: Date.now() / 1000 - 7 * 86400 }] }] }")
-            UJS = """() => { const g = document.querySelector('.ws-board-ugrid'), t = document.querySelector('.ws-board-utable'); if (!g || !t) return null;
-              const rows = [...t.querySelectorAll('.ws-board-urow:not(.head)')].map((r) => [...r.children].map((c) => { const o = c.querySelector('.ws-board-uold');
-                return { t: c.textContent, uv: c.classList.contains('ws-board-uv'), cut: c.scrollWidth > c.clientWidth + 1 || c.getBoundingClientRect().right > t.getBoundingClientRect().right + 1,
-                  old: !!o, oldVis: !!o && o.getBoundingClientRect().width > 0, model: c.querySelector('.ws-board-umodel')?.textContent ?? null }; }));
+            ACCTS_R2 = ("{ accounts: ["  # (codex r2 ①) 모델 섞임 · 7일·모델 모두 31분 전
+              "{ account_id: 'a1', label: 'a@x.com', provider: 'claude', updated_at: Date.now() / 1000 - 1860, rate: [{ label: '7d', used_pct: 86, resets_at: Date.now() / 1000 + 2 * 86400, stale: false }], scoped: [{ model: 'Fable', used_pct: 99, updated_at: Date.now() / 1000 - 1860 }] },"
+              "{ account_id: 'a2', label: 'b@x.com', provider: 'claude', updated_at: Date.now() / 1000 - 1860, rate: [{ label: '7d', used_pct: 86, resets_at: Date.now() / 1000 + 2 * 86400, stale: false }], scoped: [{ model: 'Opus', used_pct: 84, updated_at: Date.now() / 1000 - 1860 }] }] }")
+            UJS = """() => { const g = document.querySelector('.ws-board-ugrid'), t = document.querySelector('.ws-board-utable'); if (!g || !t) return null; const em = parseFloat(getComputedStyle(t).fontSize);
+              const rows = [...t.querySelectorAll('.ws-board-urow:not(.head)')].map((r) => { const n = r.querySelector('.ws-board-uname');
+                return { name: n.textContent, nameEm: Math.round(n.clientWidth / em * 10) / 10, nameFull: n.scrollWidth <= n.clientWidth + 1,
+                  cells: [...r.children].map((c) => { const o = c.querySelector('.ws-board-uold');
+                    return { t: c.textContent, uv: c.classList.contains('ws-board-uv'), cut: c.scrollWidth > c.clientWidth + 1 || c.getBoundingClientRect().right > t.getBoundingClientRect().right + 1,
+                      old: !!o, oldVis: !!o && o.getBoundingClientRect().width > 0, model: c.querySelector('.ws-board-umodel')?.textContent ?? null }; }) }; });
               return { head: [...t.querySelectorAll('.ws-board-urow.head > *')].filter((c) => getComputedStyle(c).display !== 'none').map((c) => c.textContent), rows,
                 over: g.scrollWidth > g.clientWidth + 1 }; }"""
             js7 = [dict(sock=s[0], sid=s[1], no=s[2], role=s[3], cwd=s[4], act=s[5], raw=s[6], approval=s[7], self=s[8], task=s[9], ctx=s[10]) for s in W7]
-            shim = SHIM.replace("__SEATS__", json.dumps(js7)).replace("__DEPTS__", "[]").replace("__BASE__", BASE)
-            i0 = shim.index("case 'usage_accounts_all':"); i1 = shim.index("case 'attach_surface':")
-            shim = shim[:i0] + "case 'usage_accounts_all': return " + ACCTS3 + ";\n      " + shim[i1:]
-            for tw, tf in ((216, "1"), (176, "1.4")):
-                print(f"== (간결 · 사용량 표 · 모델 섞임 · 오래됨 칸별) {tw}px · {tf}배")
-                ctx = br.new_context(viewport={"width": 1920, "height": 1200})
-                pg = ctx.new_page()
-                errs = []
-                pg.on("pageerror", lambda e: errs.append(str(e)[:200]))
-                pg.add_init_script(f"localStorage.setItem('cys-sidebar-calm', '1'); localStorage.setItem('cys-wsbar-w', '{tw}'); localStorage.setItem('cys-wsbar-font', '{tf}');")
-                pg.add_init_script(shim)
-                pg.goto(f"http://127.0.0.1:{port}/index.html")
-                pg.wait_for_timeout(11500)
-                u = pg.evaluate(UJS)
-                pg.screenshot(path=str(OUT / f"utable-mixed-{tw}-{tf}.png"))
-                check(u is not None and len(u["rows"]) == 3, f"(간결·표) 계정 3줄 {u and len(u['rows'])}")
-                if u and len(u["rows"]) == 3:
-                    check(not u["over"] and not any(c["cut"] for r in u["rows"] for c in r if c["uv"]), f"(간결·표) 값 칸 잘림·넘침 0 @ {tw}px·{tf}배 {u['rows']}")
-                    check(len(u["head"]) >= 3 and u["head"][2] == "모델", f"(간결·표) 모델이 섞이면 칸 머리 = 「모델」 {u['head']}")
-                    models = sorted(c["model"] for r in u["rows"] for c in r if c["model"])
-                    check(models == ["Fable", "Fable", "Opus"], f"(간결·표) 모델 이름 = 값과 따로 된 글 {models}")
-                    b = next((r for r in u["rows"] if r[1]["t"].startswith("86%")), None)
-                    check(b is not None and b[1]["old"] and b[1]["oldVis"] and not b[2]["old"], f"(간결·표) 7일만 오래됨 = 7일 칸에 「오래됨」 보임 · 모델 칸은 신선 {b}")
-                    cc = next((r for r in u["rows"] if r[1]["t"].startswith("55%")), None)
-                    check(cc is not None and cc[2]["old"] and cc[2]["oldVis"] and not cc[1]["old"], f"(간결·표) 모델만 오래됨 = 모델 칸에 「오래됨」 보임 · 7일 칸은 신선 {cc}")
-                check(not errs, f"(간결·표) 콘솔 오류 0 {errs[:3]}")
-                ctx.close()
+            shim0 = SHIM.replace("__SEATS__", json.dumps(js7)).replace("__DEPTS__", "[]").replace("__BASE__", BASE)
+            i0 = shim0.index("case 'usage_accounts_all':"); i1 = shim0.index("case 'attach_surface':")
+            # (master#0d353f65) 폭 경계 216 · 176 · 300px × 100 · 110 · 140% — 실제 렌더 캡처 + 단언
+            for scene, accts in (("mixed3", ACCTS3), ("codex-r2", ACCTS_R2)):
+                shim = shim0[:i0] + "case 'usage_accounts_all': return " + accts + ";\n      " + shim0[i1:]
+                for tw in (216, 176, 300):
+                    for tf in ("1", "1.1", "1.4"):
+                        print(f"== (간결 · 사용량 표 · {scene}) {tw}px · {tf}배")
+                        ctx = br.new_context(viewport={"width": 1920, "height": 1200})
+                        pg = ctx.new_page()
+                        errs = []
+                        pg.on("pageerror", lambda e: errs.append(str(e)[:200]))
+                        pg.add_init_script(f"localStorage.setItem('cys-sidebar-calm', '1'); localStorage.setItem('cys-wsbar-w', '{tw}'); localStorage.setItem('cys-wsbar-font', '{tf}');")
+                        pg.add_init_script(shim)
+                        pg.goto(f"http://127.0.0.1:{port}/index.html")
+                        pg.wait_for_timeout(9000)
+                        u = pg.evaluate(UJS)
+                        pg.locator('[data-seat-host="board"]').screenshot(path=str(OUT / f"utable-{scene}-{tw}-{tf}.png"))
+                        n = 3 if scene == "mixed3" else 2
+                        check(u is not None and len(u["rows"]) == n, f"(간결·표) 계정 {n}줄 {u and len(u['rows'])}")
+                        if not u or len(u["rows"]) != n:
+                            ctx.close()
+                            continue
+                        lab = f"@ {scene} {tw}px·{tf}배"
+                        check(not u["over"] and not any(c["cut"] for r in u["rows"] for c in r["cells"] if c["uv"]), f"(간결·표) 값 칸 잘림·넘침 0 {lab}")
+                        check(all(r["nameFull"] or r["nameEm"] >= 4.4 for r in u["rows"]), f"(간결·표) 계정 이름 = 다 보이거나 ≥ 4.5em {lab} {[(r['name'], r['nameEm']) for r in u['rows']]}")
+                        check(all(c["oldVis"] for r in u["rows"] for c in r["cells"] if c["old"]), f"(간결·표) 「오래됨」 표시 보임 {lab}")
+                        check(len(u["head"]) >= 3 and u["head"][2] == "모델", f"(간결·표) 모델이 섞이면 칸 머리 = 「모델」 {u['head']}")
+                        models = sorted(c["model"] for r in u["rows"] for c in r["cells"] if c["model"])
+                        check(models == (["Fable", "Fable", "Opus"] if scene == "mixed3" else ["Fable", "Opus"]), f"(간결·표) 모델 이름 = 값과 따로 된 글(좁으면 말풍선) {models}")
+                        if scene == "mixed3":
+                            b = next((r["cells"] for r in u["rows"] if r["cells"][1]["t"].startswith("86%")), None)
+                            check(b is not None and b[1]["old"] and not b[2]["old"], f"(간결·표) 7일만 오래됨 = 7일 칸에만 {lab}")
+                            cc = next((r["cells"] for r in u["rows"] if r["cells"][1]["t"].startswith("55%")), None)
+                            check(cc is not None and cc[2]["old"] and not cc[1]["old"], f"(간결·표) 모델만 오래됨 = 모델 칸에만 {lab}")
+                        check(not errs, f"(간결·표) 콘솔 오류 0 {errs[:3]}")
+                        ctx.close()
             br.close()
     finally:
         httpd.shutdown()

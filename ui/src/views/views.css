@@ -453,11 +453,11 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .ws-seats.calm .ws-seat.sel .ws-seat-dot.act-working { box-shadow: 0 0 0 1.5px #1f3a5f, 0 0 0 3px var(--role-color, #64748b); }
 .ws-seat-group.stalled, .ws-seat-group.stalled .ws-seat-group-n { color: var(--error); }
 /* (codex 1R ③) 가용 폭으로 부가 정보를 줄인다 — 좌석 줄 칸(.ws-seats.calm)의 폭을 그 칸 글자(em = 15px × 사이드바 배율) 기준으로 잰다.
-   ① 좁음: 알약 줄은 CTX 를 말풍선으로(알약 = 멈춘 까닭이 먼저) ② 아주 좁음: 모든 줄 CTX 말풍선 + 알약 = 점(글은 말풍선 · 색·모양 = 승인 빨강 채움 / 한도·로그인 주황 고리)
+   ① 좁음: 알약 줄은 CTX 를 말풍선으로(알약 = 멈춘 까닭이 먼저) ② 아주 좁음(12.5em 미만 · 216px·110% 실측으로 11.5 → 12.5): 모든 줄 CTX 말풍선 + 알약 = 점(글은 말풍선 · 색·모양 = 승인 빨강 채움 / 한도·로그인 주황 고리)
    문턱 = e2e seatrows_gate 실측으로 정함(이름 6글자 폭 · 줄 넘침 0). */
 .ws-seats.calm { container: seats / inline-size; }
-@container seats (max-width: 17em) { .ws-seat:has(.ws-seat-pill) .ws-seat-ctx { display: none; } }
-@container seats (max-width: 11.5em) {
+@container seats (max-width: 17em) { .ws-seat:not(.fixed):has(.ws-seat-pill) .ws-seat-ctx { display: none; } } /* (codex r2 ③) 고정 좌석(master·cso) = CTX 늘 — 한 줄에 나란히라 이름 폭과 다투지 않는다 */
+@container seats (max-width: 12.5em) {
   .ws-seats.calm .ws-seat:not(.fixed) .ws-seat-ctx { display: none; }
   .ws-seats.calm .ws-seat-pill { font-size: 0; width: 9px; height: 9px; padding: 0; }
 }
@@ -466,8 +466,8 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 /* 상황판 — 계정 사용량 표(계정 1줄 = 7일 · 모델 · 초기화) · 격자 = 칸 폭은 그 칸의 가장 긴 글 · 이름 칸만 줄고 말줄임(codex 1R ①)
    좁으면(230px 미만 · 모델 칸이 있을 때) 초기화 칸은 말풍선으로 — 「오래됨」 은 값 칸 안이라 남는다(codex 1R ②) */
 .ws-board-utable { container-type: inline-size; margin-top: 6px; font-size: .86em; cursor: pointer; font-variant-numeric: tabular-nums; }
-.ws-board-ugrid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; column-gap: .6em; row-gap: 1px; align-items: baseline; }
-.has-model .ws-board-ugrid { grid-template-columns: minmax(0, 1fr) auto auto auto; }
+.ws-board-ugrid { display: grid; grid-template-columns: minmax(4.5em, 1fr) auto auto; column-gap: .6em; row-gap: 1px; align-items: baseline; }
+.has-model .ws-board-ugrid { grid-template-columns: minmax(4.5em, 1fr) auto auto auto; }
 .ws-board-urow { display: contents; }
 .ws-board-urow.head > * { color: #8b949e; font-size: .88em; }
 .ws-board-uname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
@@ -479,9 +479,13 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .ws-board-umodel { color: #8b949e; margin-right: .3em; }
 .ws-board-uold { margin-left: .3em; font-size: .85em; color: #8b949e; }
 .ws-board-ureset { text-align: right; white-space: nowrap; color: #8b949e; }
-@container (max-width: 230px) { .has-model .ws-board-ugrid { grid-template-columns: minmax(0, 1fr) auto auto; } .has-model .ws-board-ureset { display: none; } }
-/* 아주 좁으면(표 글자 12em 미만 · 실측 176px·140% 에서 「Fable 99%」 칸이 표 밖으로 넘침) 섞인 모델 이름은 칸 말풍선으로 — 숫자는 남는다 */
-@container (max-width: 12em) { .ws-board-umodel { display: none; } .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } } /* 「오래됨」 = 값 아래 둘째 줄(글은 남김 · 칸 폭 ≈ 반 · 실측 176px·140% = 표 8em 에 「86% 오래됨」 두 칸이 안 들어감) */
+/* (codex r2 ①) 표 폭 단계 — 계정 이름 칸 최소 4.5em 을 지키고, 그 폭을 먹기 전에 덜 중요한 것부터 접는다(문턱 = 표 글자 em · 배율을 따라감 · 실측 impl/utable_probe.py):
+   23em 미만 = (모델 칸 있을 때) 초기화 칸 말풍선으로 → 18em 미만 = 섞인 모델 이름 말풍선·접근 이름으로 → 15em 미만 = 「오래됨」 값 아래 둘째 줄 →
+   12.5em 미만 = 계정 이름이 한 줄을 다 쓰고 값은 그 아래 줄(이름이 0 으로 줄지 않게 · 모델 없는 계정 1개 「이름 4.5 + 86% + 목 10:07」 = 12.1em 실측으로 11 → 12.5). 숫자·「원천 없음」·「오래됨」 글은 어느 단계에서도 남는다. */
+@container (max-width: 23em) { .has-model .ws-board-ugrid { grid-template-columns: minmax(4.5em, 1fr) auto auto; } .has-model .ws-board-ureset { display: none; } }
+@container (max-width: 18em) { .ws-board-umodel { display: none; } }
+@container (max-width: 15em) { .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } }
+@container (max-width: 12.5em) { .ws-board-ugrid, .has-model .ws-board-ugrid { grid-template-columns: minmax(0, 1fr) auto; } .ws-board-uname { grid-column: 1 / -1; } } /* 이름 = 줄 전체(왼쪽부터) · 값 = 그 아래 두 칸(오른쪽 맞춤) */
 /* (master#46a7c27d · 오르카 v1.4.286 「stopping rows from shifting」 대조) 목록이 넘쳐 스크롤바가 생기는 순간 줄이 밀리지 않게 자리를 미리 잡는다 —
    클래식 스크롤바(윈 WebView2)에서만 효과 · 맥 겹치는 스크롤바는 변화 없음(실측: 크로뮴 넘침 전/후 줄 폭 198→183 → 고정 183/183 · WebKit 198/198).
    윈 실측 전이라 깃발 켬(간결 화면이 그려진 목록)에만 건다.

@@ -165,7 +165,7 @@ describe("배선 고정(소스)", () => {
   test("main.ts = 깃발을 좌석 줄·상황판에 넘긴다 · 간결 화면은 펼침 열쇠를 따로", () => {
     expect(MAIN).toContain("calm: sidebarCalm(localStorage.getItem(CALM_KEY)) });");
     expect(MAIN).toContain("const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;");
-    expect(MAIN).toContain("accounts: accountLimitRows(accountsCache, nowSecs), calm });");
+    expect(MAIN).toContain("accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm });"); // 같은 master 신호도 넘긴다. (TICKET=cysr-master-account-badge-1212)
   });
   test("(codex r2 ②) .calm 갱신 = 빈 목록·서명 같음 조기 반환보다 먼저", () => {
     const i = DOM.indexOf('host.classList.toggle("calm", calm);');

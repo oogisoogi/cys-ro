@@ -26,6 +26,7 @@ import {
   paneCtxRows,
   RATE_LABEL_ORDER,
   renderSignature,
+  rateAcctKey,
   scopedRates,
   sevClassFor,
   shortSocketTag,
@@ -253,6 +254,38 @@ describe("소켓 표기 — 실제 경로 형태로만 검증한다", () => {
 
   test("소켓이 하나뿐이면 접두 판정이 false", () => {
     expect(hasMultipleSockets([{ socket: MAIN_SOCK }, { socket: MAIN_SOCK }])).toBe(false);
+  });
+});
+
+describe("master 계정 키와 서명 (TICKET=cysr-master-account-badge-1212)", () => {
+  const rates = accountRates([{
+    provider: "claude", account_id: "a", label: "a@example.com", updated_at: 1000, source: "oauth",
+    rate: [{ label: "7d", used_pct: 40, resets_at: 2000 }],
+  }], 1010);
+  test("계정 저장소 유래만 키를 내고 소켓·계정 미상 행은 제외한다", () => {
+    expect(rateAcctKey(rates[0])).toBe("claude:a");
+    expect(rateAcctKey({ ...rates[0], socket: MAIN_SOCK })).toBeNull();
+    expect(rateAcctKey({ ...rates[0], accountId: "" })).toBeNull();
+  });
+  test("master 없음·불일치는 종전 서명 문자열과 한 글자도 다르지 않다", () => {
+    const legacy = "/claude/a@example.com|7d|40|2000|oauth|0|0##0";
+    expect(renderSignature(rates, [], true, false)).toBe(legacy);
+    expect(renderSignature(rates, [], true, false, null)).toBe(legacy);
+    expect(renderSignature(rates, [], true, false, "claude:b")).toBe(legacy);
+  });
+  test("범위 표시 중 일치 행 조각 끝에만 master 표지를 붙이고 계정 전환도 반영한다", () => {
+    const two = [rates[0], { ...rates[0], accountId: "b", accountLabel: "b@example.com" }];
+    const plain = renderSignature(two, [], true, false);
+    const a = renderSignature(two, [], true, false, "claude:a");
+    const b = renderSignature(two, [], true, false, "claude:b");
+    expect(a).not.toBe(plain);
+    expect(b).not.toBe(a);
+    expect(a).toBe(plain.replace(";", "|M;"));
+    expect(b).toBe(plain.replace("##0", "|M##0"));
+  });
+  test("범위를 숨기면 master가 같아도 서명은 종전 그대로", () => {
+    expect(renderSignature(rates, [], false, false, "claude:a")).toBe(renderSignature(rates, [], false, false));
+    expect(renderSignature([{ ...rates[0], socket: MAIN_SOCK }], [], true, false, "claude:a")).toBe(renderSignature([{ ...rates[0], socket: MAIN_SOCK }], [], true, false));
   });
 });
 

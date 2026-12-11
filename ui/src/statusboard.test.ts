@@ -2,10 +2,121 @@
 import { describe, expect, test } from "bun:test";
 import { buildSeatRows, type SeatInput } from "./seatrows";
 import { BOARD_KEY, boardCounts, boardVariant, limitLine, limitTitle, nextSeat, resetDayTime } from "./statusboard";
+import { accountLimitRows, boardAcctTitle, chatLimitRows, paintBoard } from "./statusboard";
+import { MASTER_ACCT_NOTE } from "./masteracct";
+import { readFileSync } from "node:fs";
 
 const s = (sid: number, o: Partial<SeatInput> = {}): SeatInput => ({
   sid, displayNo: sid, role: "worker", title: "", cwd: "/w/a", exited: false, dot: "working",
   approvalPending: false, statusState: null, task: null, ctxPct: null, ctxSrc: "none", ...o,
+});
+
+// 기존 DOM 시험처럼 최소 대역으로 실제 그리기 함수를 호출한다. (TICKET=cysr-master-account-badge-1212)
+class MasterBoardEl {
+  children: MasterBoardEl[] = [];
+  className = "";
+  title = "";
+  style: Record<string, string> = {};
+  attrs: Record<string, string> = {};
+  private text = "";
+  constructor(public tag: string) {}
+  get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(""); }
+  set textContent(s: string) { this.text = s; this.children = []; }
+  has(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+  classList = {
+    add: (cls: string) => { if (!this.has(cls)) this.className = `${this.className} ${cls}`.trim(); },
+    toggle: (cls: string, on: boolean) => {
+      this.className = this.className.split(/\s+/).filter((x) => x && x !== cls).concat(on ? [cls] : []).join(" ");
+    },
+  };
+  append(...nodes: MasterBoardEl[]): void {
+    for (const n of nodes) this.children.push(...(n.tag === "#fragment" ? n.children : [n]));
+  }
+  appendChild(n: MasterBoardEl): MasterBoardEl { this.append(n); return n; }
+  replaceChildren(...nodes: MasterBoardEl[]): void { this.children = []; this.append(...nodes); }
+  setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+  addEventListener(): void {}
+  all(): MasterBoardEl[] { return [this, ...this.children.flatMap((n) => n.all())]; }
+}
+
+describe("master 계정은 이름 글자만 표시한다 (TICKET=cysr-master-account-badge-1212)", () => {
+  const now = 10_000;
+  const accounts = ["a", "b"].map((id, i) => ({
+    provider: "claude", account_id: id, label: `${id}@example.com`, profiles: [`.claude-${id}`], updated_at: now - 1, source: "oauth",
+    rate: [{ label: "7d", used_pct: 85 - i * 20, resets_at: now + 1000 }],
+    scoped: [{ model: "Fable", used_pct: 20, resets_at: now + 1000, updated_at: now - 1, source: "oauth" }],
+  }));
+  test("키 일치 행만 master이며 생략·null·불일치는 모두 거짓", () => {
+    expect(accountLimitRows(accounts, now, "claude:b").map((r) => [r.key, r.master])).toEqual([["claude:a", false], ["claude:b", true]]);
+    for (const k of [undefined, null, "claude:other"]) expect(accountLimitRows(accounts, now, k).every((r) => !r.master)).toBe(true);
+  });
+  test("툴팁 첫 줄만 추가하고 나머지 전문은 그대로", () => {
+    const plain = accountLimitRows(accounts, now);
+    const marked = accountLimitRows(accounts, now, "claude:b");
+    expect(boardAcctTitle(marked[1])).toBe(`${MASTER_ACCT_NOTE}\n${boardAcctTitle(plain[1])}`);
+    expect(boardAcctTitle(marked[0])).toBe(boardAcctTitle(plain[0]));
+  });
+  test("대화 화면 한도는 master 표식과 무관하게 종전 값·전문 그대로", () => {
+    const before = chatLimitRows(accounts, now);
+    const plain = accountLimitRows(accounts, now);
+    accountLimitRows(accounts, now, "claude:b");
+    expect(chatLimitRows(accounts, now)).toEqual(before);
+    expect(before).toEqual(plain.map((r) => ({ name: r.name, pct: r.pct, line: r.line, title: r.title, stale: r.stale })));
+    expect(before.every((r) => !r.title.includes(MASTER_ACCT_NOTE))).toBe(true);
+  });
+  for (const calm of [false, true]) {
+    test(`${calm ? "간결 표" : "상황판"}는 이름 칸에만 클래스를 붙이고 요소 수·글·숫자·막대는 그대로`, () => {
+      const oldDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+      Object.defineProperty(globalThis, "document", { configurable: true, value: {
+        createElement: (tag: string) => new MasterBoardEl(tag),
+        createDocumentFragment: () => new MasterBoardEl("#fragment"),
+      } });
+      try {
+        const draw = (masterKey: string | null, accts = accounts) => {
+          const host = new MasterBoardEl("div");
+          paintBoard(host as unknown as HTMLElement, { working: [], idle: [], blocked: [], unknown: [] }, {
+            variant: "b", limit: "85%", onGo: () => {}, acctWarn: false, calm, accounts: accountLimitRows(accts, now, masterKey),
+          });
+          return host;
+        };
+        const plain = draw(null);
+        const marked = draw("claude:b");
+        expect(marked.all().length).toBe(plain.all().length);
+        expect(marked.textContent).toBe(plain.textContent);
+        const snapshot = (root: MasterBoardEl) => root.all().map((e) => [e.tag, e.className.split(/\s+/).filter((c) => c !== "master").join(" "), e.children.length, e.textContent, e.style, e.attrs]);
+        expect(snapshot(marked)).toEqual(snapshot(plain));
+        const masters = marked.all().filter((e) => e.has("master"));
+        expect(masters.length).toBe(1);
+        expect(masters[0].tag).toBe("span");
+        expect(masters[0].has(calm ? "ws-board-uname" : "ws-board-acct-name")).toBe(true);
+        expect(masters[0].textContent).toBe(accountLimitRows(accounts, now, "claude:b")[1].name);
+        if (calm) {
+          expect(masters[0].title.split("\n")[0]).toBe(MASTER_ACCT_NOTE);
+          expect(marked.all().find((e) => e.has("head"))?.all().every((e) => !e.has("master"))).toBe(true);
+          expect(draw("claude:a", [accounts[0]]).all().filter((e) => e.has("master")).length).toBe(1);
+        } else {
+          expect(marked.all().find((e) => e.has("ws-board-acct-item") && e.textContent.includes(masters[0].textContent))?.title.split("\n")[0]).toBe(MASTER_ACCT_NOTE);
+        }
+        expect(draw("claude:a").all().filter((e) => e.has("master"))[0].textContent).toBe(accountLimitRows(accounts, now)[0].name);
+        expect(draw("claude:missing").all().some((e) => e.has("master"))).toBe(false);
+      } finally {
+        if (oldDoc) Object.defineProperty(globalThis, "document", oldDoc);
+        else Reflect.deleteProperty(globalThis, "document");
+      }
+    });
+  }
+  test("master CSS는 기본 규칙 뒤에서 초록 글자색 하나만 지정한다", () => {
+    for (const [file, selector, base] of [
+      ["./style.css", ".ws-board-acct-name.master, .wsu-scope.master", ".ws-board-acct-name {"],
+      ["./views/views.css", ".ws-board-uname.master", ".ws-board-uname {"],
+    ]) {
+      const css = readFileSync(new URL(file, import.meta.url), "utf8");
+      const start = css.indexOf(selector);
+      expect(start).toBeGreaterThan(css.indexOf(base));
+      expect(css.slice(start + selector.length).match(/^\s*\{([^}]*)\}/)?.[1].trim()).toBe("color: var(--ok);");
+      if (file === "./style.css") expect(start).toBeGreaterThan(css.indexOf(".wsu-scope {"));
+    }
+  });
 });
 
 describe("노브", () => {

@@ -8,6 +8,7 @@ import { SEAT_STATE_ACT, SEAT_STATE_LABEL, type SeatRowsModel, type SeatState } 
 import { accountShortLabel, acctKey, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
 import { accountRates, scopedRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
 import { calmSev, modelHeader } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208)
+import { MASTER_ACCT_NOTE } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
 
 export const BOARD_KEY = "cys-status-board";
 /** (1g · master#17b20312) 위치 = 「화면 설정」 「상황판 위치」(위 기본 · 아래) · 펼침 = 기억. */
@@ -135,6 +136,8 @@ export function limitTitle(rows: readonly RateRow[], nowSecs: number): string | 
 /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄 하나 — 이름(폴더 라벨·별명 · 이메일 0) · 7d % · 짧은 줄 · 전문(툴팁). */
 export interface AcctLimitRow {
   key: string;
+  /** 지금 master 가 쓰는 계정이면 이름 글자만 초록. (TICKET=cysr-master-account-badge-1212) */
+  master: boolean;
   name: string;
   pct: number;
   line: string;
@@ -165,7 +168,7 @@ export interface AcctLimitRow {
 export const FIVE_HOUR_ABSENT_NOTE = "5시간 한도: 출처가 현재 제공하지 않음";
 /** (TICKET=cysr-1118-ui ② · 박사님 11-22 19:4x 「계정도 하나밖에 안 보인다」) 계정마다 7d 최고 한 줄(관측 전·7d 없는 계정은 빠짐 = accountRates 와 같은 거르기).
  *  차례 = 이름순(값이 바뀌어도 줄이 자리를 바꾸지 않게) · 같은 이름이면 뒤에 번호. 짧은 줄 = 「43% · 금 06:00」(216px 에 이름과 함께 들도록 「초기화」 낱말은 툴팁으로). */
-export function accountLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number): AcctLimitRow[] {
+export function accountLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): AcctLimitRow[] {
   const byKey = new Map<string, AcctRow>();
   for (const a of accounts ?? []) if (a) byKey.set(acctKey(a as unknown as AcctRow), a as unknown as AcctRow); // 같은 행 · 라벨 함수(usagebar)가 받는 꼴로
   const best = new Map<string, RateRow>();
@@ -215,6 +218,7 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
       : null;
     return {
       key,
+      master: masterKey != null && key === masterKey,
       name,
       pct,
       line,
@@ -235,7 +239,7 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
 }
 /** (A) 상황판 계정 줄의 툴팁 — 7d 전문 + 모델 게이지 전문 + (5h 없으면) 까닭 한 줄. 대화 화면 머리(chatLimitRows)는 title 그대로 쓴다. */
 export function boardAcctTitle(r: AcctLimitRow): string {
-  return [r.title, ...(r.scoped ? [r.scoped.title] : []), ...(r.no5h ? [FIVE_HOUR_ABSENT_NOTE] : [])].join("\n");
+  return [...(r.master ? [MASTER_ACCT_NOTE] : []), r.title, ...(r.scoped ? [r.scoped.title] : []), ...(r.no5h ? [FIVE_HOUR_ABSENT_NOTE] : [])].join("\n");
 }
 
 /** (TICKET=cysr-1118u-chat ①) 대화 화면 머리의 한도 줄 — 작업 화면 상황판(paintBoard)과 **같은 판정**:
@@ -317,7 +321,9 @@ function calmUsageTable(rows: readonly AcctLimitRow[], o: BoardPaintOpts): HTMLE
   for (const r of rows) {
     const row = document.createElement("div");
     row.className = "ws-board-urow";
-    row.append(cell("ws-board-uname", r.name), valCell(r.week, r.weekOld ? "" : calmSev(r.pct), r.weekOld, null));
+    const nm = cell("ws-board-uname", r.name);
+    if (r.master) nm.classList.add("master"); // 이름만 — 칸·글자 수 그대로. (TICKET=cysr-master-account-badge-1212)
+    row.append(nm, valCell(r.week, r.weekOld ? "" : calmSev(r.pct), r.weekOld, null));
     if (anyScoped) {
       if (r.scopedModel !== null && r.scopedValue !== null) row.appendChild(valCell(r.scopedValue, calmSev(r.scopedPct), r.scopedOld, mh.mixed ? r.scopedModel : null));
       else row.appendChild(cell("ws-board-uv", "—"));
@@ -433,6 +439,7 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
         else if (r.pct >= 60) row.classList.add("warn");
         const nm = document.createElement("span");
         nm.className = "ws-board-acct-name";
+        if (r.master) nm.classList.add("master"); // (TICKET=cysr-master-account-badge-1212)
         nm.textContent = r.name;
         const txt = document.createElement("span");
         txt.className = "ws-board-limit-text";

@@ -590,6 +590,11 @@ export function sourceGrade(source: string): { mark: string; title: string } {
   };
 }
 
+/** 계정 저장소 유래 행만 계정 키가 확정된다. (TICKET=cysr-master-account-badge-1212) */
+export function rateAcctKey(r: RateRow): string | null {
+  return r.socket === "" && r.accountId.length > 0 ? `${r.agent}:${r.accountId}` : null;
+}
+
 // ── 렌더 서명(codex [Medium] 수리 · 2R 재수리) — 값이 안 변하면 DOM을 다시 만들지 않는다.
 //
 // ★서명에 **나이를 넣으면 안 된다**(codex 2R [미해소]). 초판은 ageText를 넣었는데 60초 미만
@@ -609,6 +614,7 @@ export function renderSignature(
   ctxRows: CtxRow[],
   showScope: boolean,
   showSocket: boolean,
+  masterKey: string | null = null,
 ): string {
   const r = rates
     .map(
@@ -618,7 +624,7 @@ export function renderSignature(
         //   식별자(accountId)만 넣으면 라벨 변경이 화면에 반영되지 않는다.
         `${showScope ? x.socket + "/" + x.agent + "/" + x.accountLabel : ""}|${x.label}|${Math.round(x.usedPct)}|${
           x.resetsAt ?? ""
-        }|${x.source}|${x.stale ? 1 : 0}|${x.windowStale ? 1 : 0}`,
+        }|${x.source}|${x.stale ? 1 : 0}|${x.windowStale ? 1 : 0}${showScope && masterKey !== null && rateAcctKey(x) === masterKey ? "|M" : ""}`,
     )
     .join(";");
   const c = ctxRows

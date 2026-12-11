@@ -161,6 +161,7 @@ import {
   paneCtxRows,
   ctxLines,
   renderSignature,
+  rateAcctKey,
   scopedRates,
   sevClassFor,
   shortSocketTag,
@@ -172,6 +173,7 @@ import {
   type NamedReporterLike,
   type SurfaceLike,
 } from "./wsusage";
+import { MASTER_ACCT_NOTE, masterAccountKey, type MasterMarkerLike } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
 // (1.1.19 · cysr-1119-s10b AG4·AG5) 상담소 창·배지·아고라 단추는 화면에서 뺐다 — 남은 것 = 「자동 보고」 켜기/끄기 줄(화면 설정) · 첫 안내 창.
 import {
   AUTO_COPY,
@@ -640,21 +642,45 @@ const lastSurfacesBySocket = new Map<string, SurfaceLike[]>();
 // 우리 폴링 주기가 아니라 관측 자체의 updated_at으로 재기 때문에, 폴링을 늦춰도 나이는 정확하다.
 const ACCOUNTS_POLL_MS = 15_000;
 let accountsCache: AccountLike[] = [];
+// 표식 실패는 직전 값을 붙들지 않는다 — 「지금 살아 있음」의 주장. (TICKET=cysr-master-account-badge-1212)
+let masterMarker: MasterMarkerLike | null = null;
 let accountsFetchedAt = 0;
 let accountsFetching = false;
 async function refreshUsageAccounts() {
   if (accountsFetching || Date.now() - accountsFetchedAt < ACCOUNTS_POLL_MS) return;
   accountsFetching = true;
   try {
-    accountsCache = ((await invoke("usage_accounts_all")) as any)?.accounts ?? [];
-  } catch {
-    /* 데몬 일시 미응답 — 직전 스냅샷을 유지한다. updated_at은 그대로이므로 나이가 자라
-       자연히 stale로 넘어간다(거짓 신선 방지 · fable 캐시와 같은 규율). */
+    // 서로의 실패·대기가 조회 시도를 막지 않게 함께 요청한다. (TICKET=cysr-master-account-badge-1212)
+    await Promise.allSettled([
+      (async () => {
+        try {
+          accountsCache = ((await invoke("usage_accounts_all")) as any)?.accounts ?? [];
+        } catch {
+          /* 데몬 일시 미응답 — 직전 스냅샷을 유지한다. updated_at은 그대로이므로 나이가 자라
+             자연히 stale로 넘어간다(거짓 신선 방지 · fable 캐시와 같은 규율). */
+        }
+      })(),
+      (async () => {
+        try {
+          masterMarker = await invoke("master_account_marker") as MasterMarkerLike;
+        } catch {
+          masterMarker = null;
+        }
+      })(),
+    ]);
   } finally {
     // ★성공·실패 모두 시각을 찍는다(실패 때 안 찍으면 매 틱 재시도가 나가 데몬을 때린다).
     accountsFetchedAt = Date.now();
     accountsFetching = false;
   }
+}
+
+/** 좌석 캐시 작성처의 `${sock}#${sid}` 는 기본 소켓(undefined)을 그대로 문자열화한다. (TICKET=cysr-master-account-badge-1212) */
+function currentMasterAccountKey(): string | null {
+  return masterAccountKey(accountsCache, masterMarker, [...seatAccts].map(([key, sig]) => {
+    const sock = key.slice(0, key.lastIndexOf("#"));
+    return { ...sig, base: (sock === String(undefined) ? DEFAULT_SOCKET_KEY : sock) === DEFAULT_SOCKET_KEY };
+  }), Date.now(), SIG_STALE_MS_UI);
 }
 
 // 이름 있는 보고자(master·cso) — surface가 없으므로 list_surfaces에 안 잡힌다. 따로 물어야 한다.
@@ -725,7 +751,8 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
   const showSocket = hasMultipleSockets(ctxRows);
 
   // 값이 안 변했으면 DOM을 다시 만들지 않는다(codex [Medium] 수리).
-  const sig = renderSignature(rates, ctxRows, showScope, showSocket);
+  const masterKey = currentMasterAccountKey(); // 세 이름 자리의 같은 신호. (TICKET=cysr-master-account-badge-1212)
+  const sig = renderSignature(rates, ctxRows, showScope, showSocket, masterKey);
   if (sig === lastUsageSig && !host.hidden) {
     // 값·구조는 그대로 — 나이 문구만 제자리에서 고친다(노드 재생성 0).
     for (const up of usageAgeUpdaters) up(nowSecs);
@@ -760,6 +787,10 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
         const who = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
         sh.textContent = tag ? `${who} · ${tag}` : who;
         sh.title = `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
+        if (showScope && masterKey !== null && rateAcctKey(r) === masterKey) {
+          sh.classList.add("master");
+          sh.title = `${MASTER_ACCT_NOTE}\n${sh.title}`;
+        }
         frag.appendChild(sh);
       }
       const row = document.createElement("div");
@@ -5454,6 +5485,7 @@ function paintStatusBoard(): void {
   const models = live.map((w) => ({ wsId: w.id, model: seatModels.get(w.id) ?? { fixed: [], groups: [] } }));
   const counts = boardCounts(models);
   const nowSecs = Date.now() / 1000;
+  const masterKey = currentMasterAccountKey(); // 상황판은 매번 그린다(서명 캐시 없음). (TICKET=cysr-master-account-badge-1212)
   const rateRows = accountRates(accountsCache, nowSecs).map(railRateRow); // (J) 관측 나이·죽은 창 표지를 함께 넘긴다(오래된 값 = 「오래됨」)
   const limit = limitLine(rateRows, nowSecs);
   // (1f) 계정 줄(역할 목록)은 빼고, 손써야 할 계정 문제만 한 낱말로(accountNeedsAction).
@@ -5479,7 +5511,7 @@ function paintStatusBoard(): void {
   const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
   const open = boardOpen(localStorage.getItem(openKey));
   const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);

@@ -22,6 +22,8 @@ use std::path::Path;
 pub struct Hooks<'a> {
     pub seats: &'a dyn Fn() -> Option<Vec<SeatFact>>,
     pub pending_approvals: &'a dyn Fn() -> Option<u64>,
+    /// ★1.1.22(cysr-1122-gates · 안 A): 데몬의 「지금 도는 일정 명령」(`sched::schedule_busy` = 셈 · 설명) · 모름 = None(N4 보류).
+    pub schedule_running: &'a dyn Fn() -> Option<(u64, String)>,
 }
 
 // ── 상태 폴더 안 작은 기록들(읽기 전용) ─────────────────────────────────────────────────────
@@ -54,6 +56,18 @@ pub fn read_config(dir: &Path) -> Result<Config, String> {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("config.json 손상: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// ★1.1.22 깃발(cysr-1122-gates · master#fd24a1fe · 기본 꺼짐) — `<상태>/config.json` 의 `n4_relax` 가 JSON `true` 일 때만 켬.
+/// ★독립 검증 3 M1·r4 M1r: [`Config`] 에 칸을 두지 않고(설정 파싱 = 1.1.21 과 모든 입력에서 같음) 값 트리로 따로 읽는다 —
+/// 파일 없음·읽기 실패·파싱 실패(범위 밖 실수 `1e400` 등)·`true` 아닌 값 = 꺼짐 · 중복 키 = 마지막 값(serde_json `Map`).
+/// 러너([`gather_facts`])와 데몬(cysd `relax_flag_at`)이 이 함수 하나를 부른다. 뮤턴트 G26 = 파싱 실패 = 켬.
+pub fn relax_flag(dir: &Path) -> bool {
+    let Ok(b) = std::fs::read(dir.join("config.json")) else { return false };
+    match serde_json::from_slice::<Value>(&b) {
+        Ok(v) => v.get("n4_relax") == Some(&Value::Bool(true)),
+        Err(_) => super::mutant("G26"),
     }
 }
 
@@ -502,7 +516,10 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
         (Ok(_), None) => Some(false),
         (Err(_), _) => None,
     };
-    let sched = super::sched::schedule_facts(&super::sched::schedule_files(pack_dir), chrono::Local::now());
+    // ★1.1.22 깃발(master#e5661ee2): 꺼짐 = 1.1.21 사실 길 · 데몬에 실행 중 사실을 묻지도 않음(새 길 = 깃발 읽기뿐).
+    let relax = relax_flag(dir);
+    let sched = super::sched::schedule_facts_for(&super::sched::schedule_files(pack_dir), chrono::Local::now(), relax);
+    let schedule_running = if relax { (hooks.schedule_running)() } else { None };
     // 보류 로그 미배달 = 마지막 hold_seq − 배달 커서(커서 없음 = 0 = 전부 미배달 · 보수). 읽기 전용(꼬리 자르기 0).
     let hold_undelivered = super::hold::last_seq_readonly(dir).map(|last| {
         let delivered = std::fs::read(dir.join(super::quiesce::INGESTED_FILE))
@@ -514,6 +531,7 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
     });
     Facts {
         auto_enabled: cfg.as_ref().ok().map(|c| c.auto),
+        n4_relax: relax,
         envelope_halt: outcome.map(|o| o.halt).unwrap_or(false),
         other_txn,
         since_last_update_secs: since_last,
@@ -530,6 +548,8 @@ pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, 
         publish_within_48h: sched.map(|s| s.publish_within_48h),
         bulk_within_48h: sched.map(|s| s.bulk_within_48h),
         nonbulk_within_60m: sched.map(|s| s.nonbulk_within_60m),
+        schedule_running: schedule_running.as_ref().map(|x| x.0),
+        schedule_running_note: schedule_running.map(|x| x.1).unwrap_or_default(),
         hold_log_undelivered: hold_undelivered,
         seats: (hooks.seats)(),
         os_idle_secs: os_idle_secs(),
@@ -668,8 +688,16 @@ mod tests {
         assert_eq!(read_config(&d).unwrap(), Config::default());
         std::fs::write(d.join("config.json"), br#"{"auto": false}"#).unwrap();
         assert_eq!(read_config(&d).unwrap(), Config { auto: false, channel: "stable".into() });
+        // ★1.1.22 깃발 = 설정 파싱 밖(`relax_flag` · 시험 = flag_forms_parse_like_1121_1122) — 어떤 값이든 설정은 1.1.21 처럼 읽힌다.
+        std::fs::write(d.join("config.json"), br#"{"auto": true, "n4_relax": true}"#).unwrap();
+        assert_eq!(read_config(&d).unwrap(), Config::default());
+        assert!(relax_flag(&d));
+        std::fs::write(d.join("config.json"), br#"{"n4_relax": "yes"}"#).unwrap();
+        assert_eq!(read_config(&d).unwrap(), Config::default(), "문자열 = 손상 아님");
+        assert!(!relax_flag(&d), "문자열 = 꺼짐");
         std::fs::write(d.join("config.json"), b"{").unwrap();
         assert!(read_config(&d).is_err());
+        assert!(!relax_flag(&d), "손상 = 꺼짐");
         assert_eq!(holds_active(&d, 100), Some(false));
         std::fs::write(d.join("holds.json"), br#"{"holds":[{"until":50,"reason":"x"}]}"#).unwrap();
         assert_eq!(holds_active(&d, 100), Some(false), "만료된 보류");
@@ -713,7 +741,7 @@ mod tests {
         let d = tmp("facts");
         let pack = d.join("pack");
         std::fs::create_dir_all(&pack).unwrap();
-        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0) };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some((0, String::new())) };
         let _ = &hooks;
         let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
         assert_eq!(f.recover_agent_ok, Some(false), "★U2: 격리 폴더 = 복구기 미등록(N14 보류)");
@@ -721,6 +749,77 @@ mod tests {
         assert_eq!(f.other_txn, Some(false));
         assert_eq!(f.hold_log_undelivered, Some(0));
         assert!(!gates::evaluate(&f).pass);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22 깃발(master#e5661ee2 ㉠): 꺼짐(config 없음·키 없음·깨짐) = 데몬에 실행 중 사실을 묻지 않음(훅 호출 0) · N4 사유 = 깃발 꺼짐 ·
+    /// 일정 사실 = 1.1.21 길(칸 없는 주기 잡 = bulk·publish 창 안) · 켬 = 훅 1회 · 새 길. 뮤턴트 G25 = 사실 길의 깃발 검사 빼기.
+    #[test]
+    fn flag_off_gathers_like_1121_1122() {
+        let d = tmp("flagoff");
+        let pack = d.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("schedule.json"), br#"{"jobs": [{"id": "hb", "every_minutes": 5, "action": "push", "text": "x"}]}"#).unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        let sr = || {
+            calls.set(calls.get() + 1);
+            Some((0u64, String::new()))
+        };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &sr };
+        for cfg in [None, Some(&br#"{"auto": true}"#[..]), Some(&br#"{"n4_relax": "yes"}"#[..]), Some(&br#"{"#[..])] {
+            match cfg {
+                Some(b) => std::fs::write(d.join("config.json"), b).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(d.join("config.json"));
+                }
+            }
+            let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+            assert!(!f.n4_relax && f.schedule_running.is_none(), "꺼짐 = 묻지 않음");
+            assert_eq!((f.bulk_within_48h, f.publish_within_48h), (Some(true), Some(true)), "꺼짐 = 1.1.21 사실(칸 없는 주기 잡 = 창 안)");
+        }
+        assert_eq!(calls.get(), 0, "꺼짐 = 데몬 사실 훅 호출 0");
+        std::fs::write(d.join("config.json"), br#"{"n4_relax": true}"#).unwrap();
+        let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+        assert!(f.n4_relax && f.schedule_running == Some(0));
+        assert_eq!((f.bulk_within_48h, f.publish_within_48h), (Some(false), Some(false)), "켬 = 새 길(칸 없는 주기 잡 = 창 밖)");
+        assert_eq!(calls.get(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★독립 검증 3 M1·r4 M1r: 설정 파싱 = 1.1.21 과 같음(`Config` 에 깃발 칸 없음) — 깃발 칸이 어떤 꼴이어도 파일 손상이 아니고
+    /// `auto:false` 지켜짐(N9 보류 = 러너 0) · `channel` 보존. 깃발 = [`relax_flag`](JSON 값 트리에서 마지막 `n4_relax` 가 `true` 일 때만 켬).
+    /// 꼴: 앞 판 6(문자열 "true"·"TRUE" · 1 · null · 배열 · 칸 없음) + 814 r4 F08(범위 밖 실수 1e400 = 값 트리 파싱 실패 = 꺼짐) ·
+    /// F11(중복 키 true 뒤 "x" = 마지막 값 "x" = 꺼짐) · F12(중복 키 "x" 뒤 true = 마지막 값 true = **켬**).
+    /// 뮤턴트 G26(깃발 파싱 실패 = 켬) · G29(`Config` 에 깃발 칸을 되돌림 = F08·F11·F12 에서 설정 전체 손상) = 붉음.
+    #[test]
+    fn flag_forms_parse_like_1121_1122() {
+        let d = tmp("flagforms");
+        let pack = d.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| None };
+        let forms: [(&str, &str, bool); 10] = [
+            ("F01", r#""true""#, false),
+            ("F02", r#""TRUE""#, false),
+            ("F03", "1", false),
+            ("F04", "null", false),
+            ("F05", "[true]", false),
+            ("F06", "", false),
+            ("F08", "1e400", false),
+            ("F11", r#"true, "n4_relax": "x""#, false),
+            ("F12", r#""x", "n4_relax": true"#, true),
+            ("F19", "true", true),
+        ];
+        for (id, v, on) in forms {
+            let body = if v.is_empty() { r#"{"auto": false, "channel": "next"}"#.to_string() } else { format!(r#"{{"auto": false, "channel": "next", "n4_relax": {v}}}"#) };
+            std::fs::write(d.join("config.json"), &body).unwrap();
+            let c = read_config(&d).unwrap_or_else(|e| panic!("{id} {body}: 파일 손상이 되면 안 됨(1.1.21 = 모르는 키 무시) — {e}"));
+            assert_eq!((c.auto, c.channel.as_str()), (false, "next"), "{id}: auto·channel 보존");
+            assert_eq!(relax_flag(&d), on, "{id} {body}: 깃발");
+            let f = gather_facts(&d, &pack, None, &[], clock::wall_now(), &hooks);
+            assert_eq!((f.n4_relax, f.auto_enabled), (on, Some(false)), "{id} {body}: 깃발 기대값 · auto:false 지켜짐");
+            let r = gates::evaluate(&f);
+            assert_eq!(r.first_hold.as_ref().map(|c| c.id), Some("N9"), "{id}: auto:false = N9 첫 보류(러너 0)");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -796,7 +895,7 @@ mod tests {
     fn m5_corrupt_install_id_is_undetermined() {
         let d = tmp("m5");
         std::fs::write(buildinfo::install_id_path(&d), b"not-an-id").unwrap();
-        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0) };
+        let hooks = Hooks { seats: &|| None, pending_approvals: &|| Some(0), schedule_running: &|| Some((0, String::new())) };
         let (v, rc) = run_check(&d, &d.join("pack"), &hooks);
         assert_eq!((v["decision"].as_str(), v["step"].as_str(), rc), (Some("undetermined"), Some("install_id"), 3));
         let _ = std::fs::remove_dir_all(&d);

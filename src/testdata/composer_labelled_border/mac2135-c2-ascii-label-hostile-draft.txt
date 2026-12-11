@@ -1,0 +1,30 @@
+
+ ▐▛███▛█   Claude Code v2.1.335
+▝▜██████▀  Opus 5.5 with high effort · Claude Ultra
+ ▝▝   ▝▝   ~/work/projects/sample-checkout-0001
+
+
+❯ reply with the single word ok
+
+⏺ ok
+
+✻ Crunched for 0s · done 오후 5:17
+
+
+
+
+
+
+
+
+
+
+
+                                                                             ctrl+g to edit in Vim
+───────────────────────────────────────────────────────────────────────────────────── v0152fixture ─
+❯ draft first line
+  ────────── foo ─
+  ❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Transcript saving is off — inherited CLAUDE_CODE_CHILD_SESSION marker · restart with CLAUDE_C…
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -2440,6 +2440,9 @@ pub struct Surface {
     pub exited: AtomicBool,
     /// 자력종료(셸 EOF) 시각 — watchdog reap의 grace 측정 기준 (exited와 함께 stamp)
     pub exited_at: Mutex<Option<Instant>>,
+    /// (TICKET=cysr-1122-exitcode) 스스로 끝났을 때의 끝 상태(끝 코드, 신호) — EOF 회수(`seat_proc::reap_after_eof`)가 적는다.
+    /// None = 모름(아직 안 끝남 · 사람이 닫음 · seatkeep 끊김 · 회수 못 함) — 목록 `exit` 칸(handlers.rs)이 그대로 싣는다.
+    pub exit_status: Mutex<Option<(u32, Option<String>)>>,
     /// Serializes close preparation through removal for this incarnation only.
     /// Acquire before daemon/queue locks; EOF queue cleanup does not take this gate.
     pub close_operation: Mutex<()>,
@@ -6445,6 +6448,40 @@ pub(crate) fn test_done_or_quiet_window(
     false
 }
 
+/// ★N7(1.1.22) feed.jsonl 의 마지막 바이트가 줄바꿈이 아닌가 — `Ok(false)` = 줄바꿈으로 끝남 또는 빈 파일 · `Err` = 판독 실패.
+/// append 모드 핸들이라 읽기 위치를 옮겨도 쓰기는 늘 파일 끝이다(O_APPEND · 윈도우 FILE_APPEND_DATA).
+fn feed_tail_lacks_newline(f: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+/// ★N7(1.1.22) feed.jsonl 에 한 줄 append(잠금 = 호출자 `feed_persist_lock`) — 앞선 부분 쓰기가 남긴 끝 줄바꿈 없는 조각에
+/// 이 줄이 붙지 않게 줄바꿈을 앞에 붙여 **한 번에** 쓴다. 끝 판독이 실패하면 「줄바꿈 필요」 쪽으로 접는다(codex 1R ④) —
+/// 붙지 않는 쪽의 비용은 빈 줄 하나(복원이 버림)이고, 반대 쪽의 비용은 다음 항목 소실이다. 판독 실패는 stderr 1줄.
+fn append_feed_line(f: &mut std::fs::File, line: &str, request_id: &str) -> std::io::Result<()> {
+    let needs_nl = match feed_tail_lacks_newline(f) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[cysd] feed.jsonl 끝 판독 실패 — 줄바꿈을 앞에 붙여 씀(피드 항목 {request_id}): {e}");
+            true
+        }
+    };
+    let mut buf = String::with_capacity(line.len() + 2);
+    if needs_nl {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    buf.push('\n');
+    std::io::Write::write_all(f, buf.as_bytes())
+}
+
 /// 영속 상태 디렉터리 — 소켓과 같은 곳 (unix). Windows는 LOCALAPPDATA 하위.
 /// RC-13: Windows에서 부서 데몬마다 pipe명 슬러그로 **고유 디렉토리**를 파생해 transcripts.db·feed.jsonl
 /// 격리를 보장한다(구: 모든 부서가 단일 %LOCALAPPDATA%\cys 공유 → SQLite 락 경합·부서간 오염).
@@ -6982,15 +7019,31 @@ impl Daemon {
         // 경합으로 뒤집혀도 resolved/timeout이 pending에 지지 않는다.
         let mut restored: Vec<FeedItem> = Vec::new();
         let feed_path = dir.join("feed.jsonl");
-        if let Ok(content) = std::fs::read_to_string(&feed_path) {
+        // ★N7(1.1.22 · 원작자 노트 알려진 결함 b4a0fb97279b · 원작자 미수리): 바이트로 읽는다 — 끊긴 자리가 UTF-8 글자 중간이면
+        //   종전 `read_to_string` 이 실패해 **피드 전체**(승인 카드 포함)가 재시작마다 조용히 사라졌다. 줄마다 손실 허용 디코드
+        //   (깨진 바이트만 U+FFFD)로 파싱하고, 파싱 불가 줄도 그 디코드 결과로 보존·재기록한다(U10) — 원래 바이트를 그대로 두면
+        //   파일이 영영 UTF-8 이 아니어서 팩 판독자(javis_cycle_verifier `read_feed_records` = 엄격 utf-8)가 매번 실패한다(실측).
+        //   부재 밖의 읽기 실패는 로그 1줄.
+        let feed_bytes = match std::fs::read(&feed_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!("[cysd] feed.jsonl 읽기 실패 — 이번 기동은 피드 복원 없음(파일은 그대로 둔다): {e}");
+                None
+            }
+        };
+        if let Some(content) = feed_bytes {
             let mut by_id: HashMap<String, FeedItem> = HashMap::new();
             // ★U10(0.14.41): 파싱 불가 줄(찢긴 append·구조가 다른 레코드)은 **원문 그대로 보존**한다 — 재시작
             //   정리가 도는 이 재기록이 해석하지 못한 기록을 지우지 않는다(추측 금지 · 판독자 python 은 줄 단위
             //   try/except 라 무해). 유계: 가장 최근 FEED_UNPARSED_KEEP 줄만(손상 누적의 상한).
             const FEED_UNPARSED_KEEP: usize = 200;
-            let mut unparsed: Vec<&str> = Vec::new();
-            for line in content.lines() {
-                if let Ok(item) = serde_json::from_str::<FeedItem>(line) {
+            let mut unparsed: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+            // 종전 `str::lines()` 와 같은 줄 경계(`\n` · 끝 `\r` 제거 · 끝 줄바꿈 뒤 빈 줄 없음).
+            let raw_lines = content.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+            for raw in raw_lines {
+                let line = String::from_utf8_lossy(raw);
+                if let Ok(item) = serde_json::from_str::<FeedItem>(&line) {
                     match by_id.get(&item.request_id) {
                         Some(prev) if prev.status != "pending" && item.status == "pending" => {}
                         _ => {
@@ -7039,7 +7092,12 @@ impl Daemon {
             }
             // 기동 시 1회 compaction — 서빙 전 단일 스레드 구간이라 append 경합 없음
             let tmp = dir.join("feed.jsonl.tmp");
-            if let Ok(mut f) = std::fs::File::create(&tmp) {
+            // ★N7(1.1.22 · codex 1R ④): 압축 실패는 원본을 그대로 두되(종전) 조용히 버리지 않는다 — stderr 1줄.
+            let created = std::fs::File::create(&tmp);
+            if let Err(e) = &created {
+                eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 임시 파일 생성 실패(원본 그대로): {e}");
+            }
+            if let Ok(mut f) = created {
                 let mut ok = true;
                 // ★U10: 보존한 파싱 불가 줄을 **먼저** 쓴다 — 뒤따르는 정상 레코드가 last-wins 로 우선한다.
                 for raw in &unparsed {
@@ -7056,8 +7114,10 @@ impl Daemon {
                         }
                     }
                 }
-                if ok {
-                    let _ = std::fs::rename(&tmp, &feed_path);
+                if !ok {
+                    eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 임시 파일 쓰기 실패(원본 그대로)");
+                } else if let Err(e) = std::fs::rename(&tmp, &feed_path) {
+                    eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 교체(rename) 실패(원본 그대로): {e}");
                 }
             }
         }
@@ -7690,15 +7750,27 @@ impl Daemon {
         // 분할돼도 한 줄이 통째로 쓰여, 동시 appender의 라인이 끼어들어 JSONL을
         // 손상시키는 인터리빙(복원 시 pending 무음 유실)을 차단한다.
         let _guard = self.feed_persist_lock.lock().unwrap();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        let mut f = match std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(dir.join("feed.jsonl"))
         {
-            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
-            // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
-            // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
-            let _ = f.sync_all();
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[cysd] feed.jsonl 열기 실패 — 피드 항목 {} 영속 안 됨: {e}", item.request_id);
+                return;
+            }
+        };
+        // ★N7(1.1.22): 끝 줄바꿈 보장 append — 확인·쓰기 모두 feed_persist_lock 안(다른 appender 와 끼어들지 않음).
+        if let Err(e) = append_feed_line(&mut f, &line, &item.request_id) {
+            eprintln!("[cysd] feed.jsonl 쓰기 실패 — 피드 항목 {} 영속 불완전: {e}", item.request_id);
+            return;
+        }
+        // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
+        // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
+        if let Err(e) = f.sync_all() {
+            eprintln!("[cysd] feed.jsonl fsync 실패 — 피드 항목 {}: {e}", item.request_id);
         }
     }
 
@@ -8613,6 +8685,7 @@ impl Daemon {
             seat_token,
             exited: AtomicBool::new(false),
             exited_at: Mutex::new(None),
+            exit_status: Mutex::new(None),
             close_operation: Mutex::new(()),
             close_decided: AtomicBool::new(false),
             write_tx,
@@ -9081,7 +9154,9 @@ impl Daemon {
             reader_writer_stop.store(true, Ordering::Relaxed);
             // 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
             // EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
-            crate::seat_proc::reap_after_eof(&surf.child);
+            // (TICKET=cysr-1122-exitcode) 회수한 끝 상태를 목록 `exit` 칸 재료로 남긴다(종전 = 버림).
+            let exit = crate::seat_proc::reap_after_eof(&surf.child).as_ref().and_then(crate::seat_proc::exit_wire);
+            *surf.exit_status.lock().unwrap_or_else(|e| e.into_inner()) = exit;
             // ★1.1.8 병합(판정 갈림 S1 · 잠정 = 우리 D7⑵): 원작자 Q7 은 같은 자리에서 역할 좌석의 활성 큐를 데몬 보존소
             //   (`restored_queue` · `governance::park_active_to_restored`)로 옮긴다. 잠정으로 우리 역할 주차(`parked_queues` →
             //   claim_role 상속)를 유지하고, 원작자의 인계 중 항목 보존(`drain_active_except_inflight`)·원장 묘비·만료 큐 처분은 받는다.
@@ -9399,10 +9474,14 @@ impl Daemon {
         let mut gui_replay: Vec<(std::borrow::Cow<'_, str>, bool)> = Vec::new();
         for (li, line) in lines.iter().enumerate() {
             let line_no = batch_start + li as u64;
+            // ★1.1.22 D④(codex 3R): 맨 숫자 429 문맥 낱말 자리는 줄마다 한 번만 구한다(429 가 많은 줄의 O(N²) 차단).
+            let mut ctx429: Option<Vec<(usize, usize)>> = None;
             for rule in rules.iter() {
                 // ★T2: is_match → find. 매칭 **구간**을 알아야 ⓐ 마스킹·ⓑ 인용/서술 판정이 가능하다.
                 // (find는 is_match와 같은 1-pass — `for line × for rule` 핫패스 비용 동등.)
-                if let Some(m) = rule.regex.find(line) {
+                // ★1.1.22 D④: 내장 rate_limited 가 맨 숫자 429 로만 맞고 그 곁에 오류 낱말이 없으면 매치가 아니다(기록·재방송 열쇠도 0).
+                //   (codex 2R) 첫 매치만 보지 않는다 — 관문에 걸린 맨 숫자 뒤에 같은 줄의 진짜 오류가 있으면 그 매치로 판정한다.
+                if let Some(m) = health_rule_match(rule, line, &mut ctx429) {
                     // ⓑ 수신 격리 — "경보를 논하는 라인"은 경보가 아니다(자기증폭 차단).
                     // 룰 이름 표식은 `rules`를 직접 훑는다(핫패스 할당 0 — 매칭 시에만 실행).
                     // ★(obs3 고침 2 · 정적 2R BLOCK) 담화·출처 창 판정을 GUI 거름보다 **먼저** 구한다 — 담화 줄이 GUI 거름을 타면 판정 기록을 이어받아
@@ -10391,6 +10470,81 @@ fn health_verdict_key(rule: &HealthRule) -> std::borrow::Cow<'_, str> {
 /// 로그인 묶음 열쇠(not_logged_in · login_required · [`health_verdict_key`]).
 const HEALTH_LOGIN_FAMILY_KEY: &str = "login-family";
 
+/// ★1.1.22 D④ — 운영 판정 한 자리: 룰 식의 매치 중 [`bare_429_without_context`] 관문을 지나는 첫 매치.
+/// `run_health_rules` 와 표 시험이 **같은 함수**를 부른다(독립 검증 mi-4 · 표가 운영 줄의 복제가 되지 않게).
+/// `ctx` = 줄마다 한 번 구하는 문맥 낱말 자리(호출자가 줄마다 새로 둔다).
+fn health_rule_match<'l>(rule: &HealthRule, line: &'l str, ctx: &mut Option<Vec<(usize, usize)>>) -> Option<regex::Match<'l>> {
+    rule.regex.find_iter(line).find(|m| !bare_429_without_context(rule, line, m.start(), m.end(), ctx))
+}
+
+/// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 문맥 관문.
+/// 내장 `rate_limited` 식의 `\b429\b` 갈래는 숫자만 보므로 Claude Code 진행 표시 「✻ Combobulating… (5s · ↓ 429 tokens)」 가
+/// 토큰 수 429 를 지나는 순간 거짓 한도 경보가 났다(윈 1.1.21 실기 1 · 우리 맥 회상 말뭉치 진행 표시 29줄).
+/// 그래서 **매치 글이 맨 숫자 `429` 뿐이고 그 앞뒤 [`RATE_429_CONTEXT_CHARS`] 글자(공백 빼고 셈) 안에 오류 낱말이 하나도 없으면** 매치로 치지 않는다.
+/// 왜 식을 좁히지 않고 여기서 거르나(codex 1R REVISE · 2026-12-02): 식에 문맥을 넣으면 매치 **구간**이 넓어져 담화 판정(따옴표 안 `'HTTP 429'`
+/// = quoted-mention)·마스킹 절단·출처 창·파이썬 수확기(H-AUTH-SELFLOOP)의 뜻이 함께 바뀌고, 공백·JSON 구분자 길이에 따라 진짜 오류를 놓쳤다.
+/// 식·구간을 v1.1.21 그대로 두면 그 소비자들은 손대지 않은 것과 같고, 이 관문은 경보 판정 한 자리에만 선다.
+/// 낱말 갈래(rate limit · too many requests · usage limit reached)가 같은 줄에 있으면 그 낱말 자체가 문맥이라 이 관문을 지난다.
+fn bare_429_without_context(rule: &HealthRule, line: &str, start: usize, end: usize, ctx: &mut Option<Vec<(usize, usize)>>) -> bool {
+    if !rule.builtin || rule.name != "rate_limited" || &line[start..end] != "429" {
+        return false;
+    }
+    // (codex 2R) 창 폭은 **공백 아닌 글자**로 센다 — `API Error:` 뒤 공백·JSON 구분자 길이로 문맥이 창 밖으로 밀리지 않게.
+    let mut a = start;
+    let mut seen = 0;
+    for (i, c) in line[..start].char_indices().rev() {
+        if seen == RATE_429_CONTEXT_CHARS {
+            break;
+        }
+        a = i;
+        if !c.is_whitespace() {
+            seen += 1;
+        }
+    }
+    let mut b = end;
+    seen = 0;
+    for (i, c) in line[end..].char_indices() {
+        if seen == RATE_429_CONTEXT_CHARS {
+            break;
+        }
+        b = end + i + c.len_utf8();
+        if !c.is_whitespace() {
+            seen += 1;
+        }
+    }
+    // (codex 2R) 문맥 식은 **줄 전체**에 돌리고 창과 겹치는 매치만 센다 — 잘라 낸 조각에 돌리면 원문에 없는 낱말 경계가 생긴다
+    //   (`éHTTP…` 의 앞 글자가 잘려 `HTTP` 가 낱말이 되는 꼴). (codex 3R) 겹침은 낱말 **몸통**으로만 잰다 — `code` 뒤 긴 구분자만
+    //   창에 닿는 꼴(`code····…: ✻ Working… ↓ 429 tokens`)은 문맥이 아니다. 자리는 줄마다 한 번 구해 이분 탐색(정렬 · 서로 안 겹침).
+    let spans = ctx.get_or_insert_with(|| rate_429_context_spans(line));
+    let i = spans.partition_point(|&(_, body_end)| body_end <= a);
+    !(i < spans.len() && spans[i].0 < b)
+}
+
+/// 맨 숫자 429 의 문맥 낱말 자리 `(시작, 몸통 끝)` — 몸통 = 매치에서 끝 구분자만 뺀 것(`code":` 의 `code` · `too many` 전체).
+fn rate_429_context_spans(line: &str) -> Vec<(usize, usize)> {
+    // (독립 검증 MJ-1) `error`·`status` 앞에 낱말 경계를 두지 않는다 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있고(차등 렌더 ·
+    //   말뭉치 실물 `===APIError:429`), CamelCase 예외 이름(`HTTPError`)·snake/camel 키(`http_status`·`httpStatusCode`)도 같은 꼴.
+    //   (mi-1) 구분자 없는 `code 429` 갈래. 다른 낱말은 `\b` 유지(codex 1R·2R 반례 `HTTPX`·`éHTTP` 를 다시 열지 않음).
+    static CTX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let ctx = CTX.get_or_init(|| {
+        Regex::new(r"(?i)error|status|\bhttp\b|\bapi\b|\bcode\b\W*[:=]|\bcode\s+429\b|too ?many|\brate|\blimit|\bquota|\bretr(?:y|ies|ying)|\bexceed|\bthrottl|exhaust|overload")
+            .expect("429 문맥 식")
+    });
+    ctx.find_iter(line)
+        .map(|c| {
+            // (codex 4R) 몸통 = 매치 안에서 끝의 구분자만 깎은 것(`code":` → `code` · `too many` 는 그대로) — 매치 밖으로 늘리지 않는다
+            //   (늘리면 `exhaust` 반복 줄이 O(N²) · `error` 뒤 긴 글자가 창 밖 문맥을 끌어들임).
+            //   (codex 5R) 깎는 기준 = ASCII 영숫자 — 문맥 낱말은 전부 ASCII 이고, `²`·`①` 은 식의 \W 인데 is_alphanumeric 은 참이라 남았다.
+            let body = c.as_str().trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric());
+            (c.start(), c.start() + body.len())
+        })
+        .collect()
+}
+
+/// 맨 숫자 429 의 문맥을 찾는 앞뒤 폭(공백 아닌 글자 수). 80 = 회상 말뭉치 실측 — 진짜 오류 꼴은 전부 40자 안에 오류 낱말이 있고(`API Error:` 뒤 공백 40칸 포함),
+/// 진행 표시 줄은 화면 긁기로 수천 자가 이어 붙어도 80자 안에 오류 낱말이 없었다(40·60·80 = 같은 결과 · 200 = 진행 표시 1줄 새어 듦).
+const RATE_429_CONTEXT_CHARS: usize = 80;
+
 fn default_health_rules() -> Vec<HealthRule> {
     let defaults: &[(&str, &str)] = &[
         ("not_logged_in", r"(?i)not logged in"),
@@ -10409,6 +10563,7 @@ fn default_health_rules() -> Vec<HealthRule> {
         // ★1.1.9 2판 ⑩(codex 1R): 탐지는 **넓게** 둔다(1판의 공급사 서식 한정은 `rate limit exceeded`·`Too Many Requests (429)`
         //   같은 진짜 오류를 놓쳤다). 경보 재진술 되먹임은 내용이 아니라 **출처**로 막는다 — `QUOTE_WINDOW_RULES` 참조.
         //   1.1.8 넓은 식 + 1판이 더한 공급사 문구 `usage limit reached`(합집합 · 좁히지 않는다) · 출처 창이 이 식을 그대로 쓴다.
+        // ★1.1.22 D④: 식은 그대로 둔다 — 맨 숫자 `429` 의 문맥 관문은 판정 자리(`run_health_rules`)의 [`bare_429_without_context`] 가 맡는다.
         (
             "rate_limited",
             r"(?i)rate.?limit(ed)?|too many requests|\b429\b|usage limit reached",
@@ -12593,6 +12748,163 @@ mod tests {
         }
     }
 
+    /// ★1.1.22 D④ + UXBENCH #13(TICKET=cysr-1122-win-1202) — 맨 숫자 `429` 는 **오류 낱말 바로 옆**일 때만 한도 오류다.
+    /// 거짓 묶음 = 우리 맥 회상 말뭉치(`transcripts.db` · 건강 룰과 같은 완결 줄)의 실제 줄 꼴: Claude Code 진행 표시가
+    /// 「↓ 429 tokens」 를 지나는 순간(29건 · 11-28~12-02) · diff 줄 번호 · PR 번호 · 경과 초. 윈 1.1.21 실기 거짓 경보 1 과 같은 꼴.
+    /// 참 묶음 = 공급사·CLI 의 실제 한도 오류 꼴(이 하나라도 놓치면 진짜 한도에서 안 멈춘다 — 표에 더할 때는 참 쪽부터).
+    #[test]
+    fn rate_limited_bare_429_needs_error_context_table() {
+        let rules = default_health_rules();
+        let rule = rules.iter().find(|r| r.name == "rate_limited").expect("rate_limited");
+        // 판정 자리와 같은 두 단: 식 매치 → 맨 숫자 429 문맥 관문(`run_health_rules`).
+        // 운영 판정 함수를 그대로 부른다(독립 검증 mi-4 · 복제 금지).
+        let fires = |s: &str| health_rule_match(rule, s, &mut None).is_some();
+        let real: &[&str] = &[
+            r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
+            "  ⎿  API Error: 429",
+            r#"API Error: 429 {"type":"error","error":{"type":"overloaded"#,
+            "HTTP 429 Too Many Requests",
+            "HTTP/1.1 429 Too Many Requests",
+            "Too Many Requests (429)",
+            "Error: rate limit exceeded",
+            "rate limited",
+            "ratelimit",
+            "rate-limited",
+            "Claude AI usage limit reached|1760000000",
+            "⏺Usage limit reached · continuing automatically at 6am · esc to cancel",
+            "429 status code (no body)",
+            "Error: 429 status code (no body)",
+            "Request failed with status code 429",
+            "status_code=429",
+            "statusCode: 429",
+            r#""code":429,"#,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+            "[429] Retry after 30s",
+            "429 RESOURCE_EXHAUSTED",
+            "Error code: 429 - {'error': {'message': 'Rate limit reached'}}",
+            "stream error: exceeded retry limit, last status: 429 Too Many Requests",
+            "HTTP Error 429: Too Many Requests",
+            "429 Client Error: Too Many Requests for url",
+            "error 429",
+            "Error 429",
+            "status 429",
+            "429 quota exceeded",
+            // codex 1R(REVISE) 반례 — 공백·JSON 구분자 길이와 무관하게 잡아야 한다.
+            "API Error:     429",
+            r#"429 {"type":  "error"}"#,
+            "429: You have exceeded your quota.",
+            "429 TooManyRequests",
+            r#"{"error":{"code":    429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}"#,
+            r#"[ERROR] "HTTP 429""#,
+            "Request failed: 'HTTP 429'",
+            r#"{"code": 429}"#,
+            "API Error:                                        429",
+        ];
+        // codex 2R 반례 — 공백 길이와 무관 · 관문에 걸린 맨 숫자 뒤의 같은 줄 진짜 오류.
+        let pad = " ".repeat(81);
+        let fill = "·".repeat(90); // 공백 아닌 글자 90개 — 문맥 창(80) 밖으로 밀어 「첫 매치만 보는」 판정을 잡는다
+        let more_real = [
+            format!("API Error:{pad}429"),
+            format!(r#"{{"code":{pad}429}}"#),
+            format!("429 tokens{pad}rate limit exceeded"),
+            format!("429 tokens{pad}API Error: 429"),
+            format!("✻ Working… (5s · ↓ 429 tokens){fill} rate limit exceeded"),
+            format!("✻ Working… (5s · ↓ 429 tokens){fill} API Error: 429"),
+            format!("API Error:{}429", " ".repeat(300)),
+            // 독립 검증 MJ-1 — 입력 줄은 ANSI 를 지우며 공백이 빠질 수 있다(차등 렌더 · 말뭉치 실물 `===APIError:429`) ·
+            //   CamelCase 예외 이름 · snake/camel 키. Claude Code 2.1.334 실제 429 문면 = `API Error: Request rejected (429) · …`.
+            "  ⎿  API Error: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿ APIError: Request rejected (429) · this may be a temporary capacity issue.".to_string(),
+            "⎿APIError:Requestrejected(429)·thismaybeatemporarycapacityissue.".to_string(),
+            "===APIError:429".to_string(),
+            "⎿APIError:429".to_string(),
+            "HTTPError: 429".to_string(),
+            "ResponseError: 429".to_string(),
+            "http_status=429".to_string(),
+            "httpStatusCode: 429".to_string(),
+            r#"{"httpStatusCode":429}"#.to_string(),
+            // 독립 검증 mi-1 — 구분자 없는 `code 429`.
+            "error code 429".to_string(),
+            "code 429".to_string(),
+            // codex 4R — 몸통을 앞 낱말만으로 자르면 놓치던 꼴(`many` 가 창 안).
+            format!("too many outstanding requests{} 429", "·".repeat(57)),
+        ];
+        let more_benign = [
+            format!("xHTTP{}429", " ".repeat(76)),
+            format!("éHTTP{}429", " ".repeat(76)),
+            format!("429{}HTTPX", " ".repeat(76)),
+            // codex 3R — 창 밖 `code` 의 긴 구분자만 창에 닿는 꼴.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "·".repeat(100)),
+            // codex 4R — 매치 뒤 긴 글자로 창 밖 문맥이 늘어나던 꼴.
+            format!("error{} ✻ Working… (5s · ↓ 429 tokens)", "x".repeat(100)),
+            // codex 5R — 유니코드 구분자(² ①)로 늘어난 code 몸통.
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "²".repeat(100)),
+            format!("code{}: ✻ Working… (5s · ↓ 429 tokens)", "①".repeat(100)),
+        ];
+        // codex 3R major — 맨 숫자 429 가 아주 많은 줄도 줄 길이에 비례해 끝난다(O(N²) 회귀 핀 · 넉넉한 상한).
+        //   (독립 검증 mi-3) 이 핀은 **ASCII 입력 기준**이다 — 비ASCII 진행 표시 꼴은 같은 매치 수에서 10~20배 느리다(선형은 같음).
+        //   운영 줄은 완결 줄 상한 8192바이트(`ingest_output` 의 `partial.len() < 8192`)라 최대 꼴도 디버그 수십 ms(검증 실측 70ms).
+        let many = "429 ".repeat(20_000);
+        let t = Instant::now();
+        assert!(!fires(&many), "문맥 없는 맨 숫자 줄이 경보");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "맨 숫자 429 2만 개 줄이 느리다: {:?}", t.elapsed());
+        // codex 4R — 경계 없는 문맥 갈래(exhaust)가 2만 번 이어진 줄도 같은 상한.
+        let many = format!("{} 429", "exhaust".repeat(20_000));
+        let t = Instant::now();
+        assert!(fires(&many), "곁의 exhaust 문맥을 못 봤다");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "exhaust 2만 번 줄이 느리다: {:?}", t.elapsed());
+        let benign: &[&str] = &[
+            "✻ Combobulating… (12s · ↓ 429 tokens)",
+            "Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)",
+            "✢Sprouting… (6s ·↓ 429 tokens)  ⎿  Tip: Run /install-slack-app",
+            "Runn7s · ↓ 429 tken · thought for3)",
+            "running PosToolUsehoks… 0/2 · 5s · ↓429 tokens · thought for 1s)",
+            "Moonwalking… (9s · ↓429 tokens · thinking with high effort)",
+            "      427   428   429 +# ── worker",
+            "Merged PR #429 into main",
+            "  429 │ fn main() {",
+            "↑ 429 tokens",
+            "(429s · ↓ 1.2k tokens)",
+            "4290 errors",
+            // codex 1R 반례(식을 좁히던 판이 새로 잡던 식별자) — 식이 v1.1.21 그대로라 애초에 안 맞는다(회귀 핀).
+            "let code429 = 0;",
+            "status_1429",
+            // 화면 긁기로 진행 표시 뒤에 팁이 이어 붙은 줄(「Claude Code」·https 는 문맥 낱말이 아니다).
+            "✶ Doodling… (10s · ↓ 429 tokens)  ⎿  Tip: Use Claude Code on the web at https://claude.ai/code",
+        ];
+        let missed: Vec<String> = real.iter().map(|s| s.to_string()).chain(more_real.iter().cloned()).filter(|s| !fires(s)).collect();
+        assert!(missed.is_empty(), "진짜 한도 오류 꼴을 놓쳤다(거짓 음성 = 운영 사고): {missed:?}");
+        let false_hits: Vec<String> = benign.iter().map(|s| s.to_string()).chain(more_benign.iter().cloned()).filter(|s| fires(s)).collect();
+        // 남는 한계(정직 고정 · 지금 식과 같음): 429 곁에 문맥 낱말이 있는 무관한 줄은 그대로 경보다.
+        for residual in ["✻ Waiting (429 retries remaining)", "error_count = 429"] {
+            assert!(fires(residual), "남는 한계가 바뀌었다 — 설계서 §5 와 함께 고쳐라: {residual}");
+        }
+        assert!(false_hits.is_empty(), "한도와 무관한 줄이 경보 식에 맞았다(거짓 경보 → 헛 멈춤·헛 계정 전환): {false_hits:?}");
+
+        // 실제 배수 경로(ingest_output → run_health_rules)로도 진행 표시 줄은 경보 0 · 진짜 한 줄은 경보 1.
+        let (daemon, s) = health_probe_daemon("d4-spinner-429");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["✻ Combobulating… (running PreToolUse hooks… 0/4 · 5s · ↓ 429 tokens · thought for 3s)"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 0, "진행 표시 토큰 수에 한도 경보: {fired:?}");
+        let fired = feed_lines_collect_alerts(&daemon, &s, &["  ⎿  API Error: 429"]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진짜 한도 오류 줄을 놓쳤다: {fired:?}");
+        // codex 1R major ③: 따옴표 안 오류 로그의 매치 구간은 여전히 `429` 숫자뿐 → quoted-mention 아님 → 경보(다른 좌석 = 디바운스 무관).
+        let (daemon2, s2) = health_probe_daemon("d4-quoted-429");
+        let fired = feed_lines_collect_alerts(&daemon2, &s2, &[r#"[ERROR] "HTTP 429""#]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "따옴표 안 진짜 오류 로그가 담화로 빠졌다: {fired:?}");
+        // codex 2R major ①: 같은 줄에서 관문에 걸린 맨 숫자 뒤의 진짜 오류도 실제 배수 경로로 경보 1.
+        let _ = s2.child.lock().unwrap().kill();
+        // 독립 검증 MJ-1·mi-4 — 공백 빠진 Claude Code 2.1.334 실제 429 문면도 배수 경로로 경보 1.
+        let (daemon4, s4) = health_probe_daemon("d4-spaceless-429");
+        let fired = feed_lines_collect_alerts(&daemon4, &s4, &["⎿ APIError: Request rejected (429) · this may be a temporary capacity issue."]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "공백 빠진 실제 429 문면을 놓쳤다: {fired:?}");
+        let _ = s4.child.lock().unwrap().kill();
+        let (daemon3, s3) = health_probe_daemon("d4-late-real-429");
+        let fired = feed_lines_collect_alerts(&daemon3, &s3, &[&format!("✻ Working… (5s · ↓ 429 tokens){fill}  ⎿  API Error: 429")]);
+        assert_eq!(fired.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "진행 표시 뒤 같은 줄의 진짜 오류를 놓쳤다: {fired:?}");
+        let _ = s3.child.lock().unwrap().kill();
+        let _ = s.child.lock().unwrap().kill();
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // ★T2 자기증폭 루프 실증(2026-08-01 윈도우 실사고) — 임시 재현 테스트.
     // 노드가 "경보를 논의하는 산문"을 화면에 출력하면 그 산문이 다시 health.alert를
@@ -13085,8 +13397,9 @@ mod tests {
     #[test]
     fn obs3_v1b_unrelated_429_verdict_hides_real_rate_limit_known_limit() {
         let (daemon, s) = health_probe_daemon("obs3-v1b");
-        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["Merged PR #429 into main"]);
-        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 #429 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
+        // ★1.1.22 D④: 맨 숫자 429 문맥 관문으로 `Merged PR #429 into main` 은 더는 경보를 안 낸다 → 전제 글만 낱말 갈래의 무관한 글로 바꾼다(시험의 뜻 불변).
+        let fired0 = feed_lines_collect_alerts(&daemon, &s, &["rate limiter tuning notes merged"]);
+        assert_eq!(fired0.iter().filter(|(r, _)| r == "rate_limited").count(), 1, "전제: 무관한 rate limiter 글이 그때 실제로 경보(룰의 거짓 양성) {fired0:?}");
         daemon.health_debounce.lock().unwrap().clear();
         crate::repaint::apply_resize(&s, 24, 100).expect("GUI 크기 변경");
         let fired = feed_lines_collect_alerts(&daemon, &s, &["Error: rate limit exceeded"]);
@@ -17814,6 +18127,160 @@ mod u10_feed_restart_tests {
             }
             assert!(!disk.contains("\n\n"), "빈 줄은 보존 대상이 아니다");
         }
+        cleanup(&td, &sock);
+    }
+
+    // ─────────── ★N7(1.1.22 · TICKET=cysr-1122-v0154-restore · 원작자 노트 알려진 결함 b4a0fb97279b · 원작자 미수리) ───────────
+    /// 같은 데몬 생애 안의 부분 쓰기(디스크 가득·I/O 오류)를 흉내 내 끝 줄바꿈 없는 조각을 남긴다.
+    fn n7_append_raw(feed: &std::path::Path, raw: &[u8]) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).open(feed).unwrap();
+        f.write_all(raw).unwrap();
+    }
+
+    /// N7 ① 끝 줄이 줄바꿈 없이 끊긴 뒤 다음 append — 다음 항목이 끊긴 조각에 붙어 재시작 때 사라지면 안 된다.
+    /// 끊긴 조각은 파싱 불가 줄로 원문 보존(U10).
+    #[test]
+    fn n7_torn_tail_then_append_keeps_next_item() {
+        let (td, sock) = scratch_sock("n7torn");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let torn = br#"{"request_id":"n7-torn","kind":"permission","status":"pend"#;
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            n7_append_raw(&feed, torn);
+            d1.persist_feed_item(&item("n7-b", "permission", "pending", now_epoch()));
+        }
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            let items = d.feed_items.lock().unwrap().clone();
+            drop(d);
+            let ids: Vec<&str> = items.iter().map(|i| i.request_id.as_str()).collect();
+            assert!(ids.contains(&"n7-a"), "round {round}: 앞 항목 소실: {ids:?}");
+            assert!(ids.contains(&"n7-b"), "round {round}: 끊긴 줄 뒤 append 한 항목이 재시작 때 사라졌다(N7): {ids:?}");
+            let disk = std::fs::read(&feed).unwrap();
+            assert_eq!(
+                disk.windows(torn.len()).filter(|w| *w == &torn[..]).count(),
+                1,
+                "round {round}: 끊긴 조각이 원문 그대로 1번 보존되지 않았다"
+            );
+        }
+        cleanup(&td, &sock);
+    }
+
+    /// N7 ② 끊긴 자리가 한글(3바이트) 글자 중간 — 파일 전체가 UTF-8 이 아니게 되어도 피드 전체가 사라지면 안 된다
+    /// (종전 = read_to_string 실패 → 복원 0건 · 압축 안 함 · 로그 0줄 · 재시작마다 반복). 깨진 조각의 바이트는 그대로 보존.
+    #[test]
+    fn n7_torn_mid_hangul_does_not_wipe_feed() {
+        let (td, sock) = scratch_sock("n7hangul");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let mut torn = br#"{"request_id":"n7-torn","kind":"permission","title":""#.to_vec();
+        torn.push("한".as_bytes()[0]); // 3바이트 글자의 첫 바이트에서 끊김
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            n7_append_raw(&feed, &torn);
+            d1.persist_feed_item(&item("n7-b", "permission", "pending", now_epoch()));
+        }
+        assert!(std::fs::read_to_string(&feed).is_err(), "전제: 파일이 UTF-8 이 아니어야 재현이다");
+        let torn_lossy = format!("{}\u{FFFD}", std::str::from_utf8(&torn[..torn.len() - 1]).unwrap());
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            let items = d.feed_items.lock().unwrap().clone();
+            drop(d);
+            let ids: Vec<&str> = items.iter().map(|i| i.request_id.as_str()).collect();
+            assert!(ids.contains(&"n7-a"), "round {round}: 글자 중간 끊김이 피드 전체를 지웠다(N7): {ids:?}");
+            assert!(ids.contains(&"n7-b"), "round {round}: 끊긴 줄 뒤 append 한 항목 소실: {ids:?}");
+            // 재기록 뒤 파일은 UTF-8 (팩 판독자 엄격 utf-8) · 깨진 조각은 깨진 바이트만 U+FFFD 로 1번 보존(U10).
+            let disk = std::fs::read_to_string(&feed).expect("round: 재기록 뒤에도 파일이 UTF-8 이 아니다 — 팩 판독자가 계속 실패");
+            assert_eq!(disk.matches(&torn_lossy).count(), 1, "round {round}: 깨진 조각이 손실 허용 디코드로 1번 보존되지 않았다");
+        }
+        cleanup(&td, &sock);
+    }
+
+    /// N7 ④(codex 1R BLOCK): 끝 판독이 실패하는 핸들(읽기 권한 없는 append 전용 = 제품 스위치 없이 함수 인자로 주입)에서도
+    /// 다음 항목이 끊긴 조각에 붙지 않는다 — 판독 실패는 「줄바꿈 필요」 쪽(빈 줄 하나는 복원이 버림).
+    #[test]
+    fn n7_tail_probe_failure_still_separates_next_item() {
+        let (td, sock) = scratch_sock("n7probe");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let torn = br#"{"request_id":"n7-torn","kind":"permission","status":"pend"#;
+        let line_b = serde_json::to_string(&item("n7-b", "permission", "pending", now_epoch())).unwrap();
+        {
+            let d1 = Daemon::new(sock.clone());
+            d1.persist_feed_item(&item("n7-a", "permission", "pending", now_epoch()));
+            drop(d1);
+        }
+        n7_append_raw(&feed, torn);
+        let mut wo = std::fs::OpenOptions::new().append(true).open(&feed).unwrap(); // 읽기 권한 없음
+        assert!(super::feed_tail_lacks_newline(&mut wo).is_err(), "전제: 끝 판독이 실패하는 핸들이어야 재현이다");
+        super::append_feed_line(&mut wo, &line_b, "n7-b").expect("append 자체는 성공");
+        drop(wo);
+        let d = Daemon::new(sock.clone());
+        let ids: Vec<String> = d.feed_items.lock().unwrap().iter().map(|i| i.request_id.clone()).collect();
+        drop(d);
+        assert!(ids.iter().any(|r| r == "n7-a"), "앞 항목 소실: {ids:?}");
+        assert!(ids.iter().any(|r| r == "n7-b"), "끝 판독 실패 핸들의 append 가 끊긴 조각에 붙었다(codex 1R N7 ④): {ids:?}");
+        cleanup(&td, &sock);
+    }
+
+    /// N7 ②(codex 1R MINOR) 정상 UTF-8 이지만 압축 출력 꼴이 아닌 파일 — 무엇이 바뀌고 무엇이 안 바뀌는지 핀.
+    /// 바뀜(종전 `str::lines()` 압축과 같은 뜻): CRLF → LF · 빈 줄 버림 · 항목은 created_at 순 재직렬화.
+    /// 안 바뀜: BOM 으로 시작하는 줄은 파싱 불가 줄로 원문(BOM 포함) 보존 · 아주 긴 줄(1MiB 본문)은 항목 그대로.
+    #[test]
+    fn n7_noncanonical_clean_feed_normalizes_like_lines() {
+        let (td, sock) = scratch_sock("n7noncanon");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut long = item("n7-long", "permission", "pending", now - 10.0);
+        long.body = "긴".repeat(350_000); // 1,050,000 바이트
+        let a = item("n7-crlf", "permission", "pending", now - 30.0);
+        let bom_rec = serde_json::to_string(&item("n7-bom", "permission", "pending", now - 20.0)).unwrap();
+        let (la, ll) = (serde_json::to_string(&a).unwrap(), serde_json::to_string(&long).unwrap());
+        let input = format!("\u{FEFF}{bom_rec}\n{la}\r\n\r\n\n{ll}\n\n");
+        std::fs::write(&feed, &input).unwrap();
+        let d = Daemon::new(sock.clone());
+        let ids: Vec<String> = d.feed_items.lock().unwrap().iter().map(|i| i.request_id.clone()).collect();
+        drop(d);
+        assert_eq!(ids, vec!["n7-crlf".to_string(), "n7-long".to_string()], "BOM 줄은 항목이 아니다(종전과 같음)");
+        let want = format!("\u{FEFF}{bom_rec}\n{la}\n{ll}\n");
+        let disk = std::fs::read_to_string(&feed).unwrap();
+        assert!(disk == want, "정규화 결과가 다르다(길이 {} ↔ 기대 {})", disk.len(), want.len());
+        // 두 번째 왕복은 바이트 동일(압축 출력 꼴 = 고정점).
+        let d = Daemon::new(sock.clone());
+        drop(d);
+        assert!(std::fs::read_to_string(&feed).unwrap() == want, "압축 출력 꼴의 재왕복이 바이트를 바꿨다");
+        cleanup(&td, &sock);
+    }
+
+    /// N7 대조군: created_at 이 모두 다른 압축 출력 꼴(LF · 빈 줄 없음 · 파싱 불가 줄 먼저 · 항목 created_at 순)인 멀쩡한 파일은 재시작 왕복 뒤
+    /// **바이트 동일**. created_at 동률 항목 사이 차례는 HashMap 순회 차례라 보장 안 함(기준 de50011f7 과 같음 · DESIGN-N7).
+    /// (그 밖 꼴 — CRLF·빈 줄·BOM·긴 줄 — 은 위 n7_noncanonical_clean_feed_normalizes_like_lines 가 핀.)
+    #[test]
+    fn n7_clean_feed_roundtrip_is_byte_identical() {
+        let (td, sock) = scratch_sock("n7clean");
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut body = String::from("{\"hello\":\"world\"}\n");
+        for (rid, st, t) in [("n7-c1", "resolved", now - 30.0), ("n7-c2", "pending", now - 20.0), ("n7-c3", "pending", now - 10.0)] {
+            let mut it = item(rid, "permission", st, t);
+            it.body = "본문 한글 \"따옴표\" \\ 끝".into();
+            body.push_str(&(serde_json::to_string(&it).unwrap() + "\n"));
+        }
+        std::fs::write(&feed, &body).unwrap();
+        for round in 0..2 {
+            let d = Daemon::new(sock.clone());
+            assert_eq!(d.feed_items.lock().unwrap().len(), 3, "round {round}");
+            drop(d);
+            assert_eq!(std::fs::read(&feed).unwrap(), body.as_bytes(), "round {round}: 정상 파일 왕복이 바이트를 바꿨다");
+        }
+        // append 도 정상 파일 끝(줄바꿈 있음)에는 줄바꿈을 더 붙이지 않는다.
+        let d = Daemon::new(sock.clone());
+        let extra = item("n7-c4", "permission", "pending", now);
+        d.persist_feed_item(&extra);
+        drop(d);
+        let want = format!("{body}{}\n", serde_json::to_string(&extra).unwrap());
+        assert_eq!(String::from_utf8(std::fs::read(&feed).unwrap()).unwrap(), want, "정상 끝 append 에 군더더기 줄바꿈");
         cleanup(&td, &sock);
     }
 

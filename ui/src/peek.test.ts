@@ -1,11 +1,11 @@
 // (TICKET=cysr-1119-s12 · DESIGN §4-3 CV-PEEK) 순수 판정 시험 — 배율 k(K-3) · 자동 응답 허용 목록(⑥ P0-PEEK-c 갈래) · 배출구 통과 판정(K-2 ⑴).
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { isAutoReply, PEEK_AUTOREPLY_PASS, PEEK_ENABLED, PEEK_HISTORY_REPLAY, PEEK_MIN_FONT_PX, PEEK_SCALE, PEEK_WIDE_MIN_PX, peekPasses, peekScale } from "./peek";
+import { isAutoReply, PEEK_AUTOREPLY_PASS, PEEK_ENABLED, PEEK_HISTORY_REPLAY, PEEK_MAX_FONT_PX, PEEK_MIN_FONT_PX, PEEK_SCALE, PEEK_UPSCALE, PEEK_WIDE_MIN_PX, peekPasses, peekScale } from "./peek";
 
 describe("peekScale — k = min(1, 칸 폭 / termHost 폭) · 11px 바닥 · k 가드", () => {
-  it("칸이 넓으면 k = 1(배율 0) · 좁으면 비율", () => {
-    expect(peekScale(1000, 800, 14)).toEqual({ k: 1, scroll: false, ok: true });
+  it("칸이 넓으면 k = 1(배율 0) · 좁으면 비율 — (cysr-1122-ui-main · D①) 키우기 갈래를 끄면 종전 그대로", () => {
+    expect(peekScale(1000, 800, 14, true, NaN, NaN, false)).toEqual({ k: 1, scroll: false, ok: true });
     const r = peekScale(600, 1000, 20);
     expect(r.k).toBeCloseTo(0.6, 6);
     expect([r.scroll, r.ok]).toEqual([false, true]);
@@ -36,6 +36,46 @@ describe("peekScale — k = min(1, 칸 폭 / termHost 폭) · 11px 바닥 · k �
   it("배율 끔(P0-PEEK-a 갈래) = k 1 · 넘치면 가로 스크롤만", () => {
     expect(peekScale(600, 1000, 14, false)).toEqual({ k: 1, scroll: true, ok: true });
     expect(peekScale(1200, 1000, 14, false)).toEqual({ k: 1, scroll: false, ok: true });
+  });
+});
+
+describe("(cysr-1122-ui-main · D①) peekScale 키우기 — 좁은 좌석 PTY 를 칸 폭에 맞춤(PTY·글자 설정 불변)", () => {
+  it("윈 실기 꼴: 칸 1200 · xterm 324px · 글자 13 → 글자 18px 상한까지(k = 18/13) · 가로 스크롤 0", () => {
+    const r = peekScale(1200, 324, 13);
+    expect(r.k).toBeCloseTo(18 / 13, 6);
+    expect([r.scroll, r.ok]).toEqual([false, true]);
+    expect(PEEK_UPSCALE).toBe(true);
+    expect(PEEK_MAX_FONT_PX).toBe(18);
+  });
+  it("글자 상한보다 칸 폭이 먼저 차면 칸 폭까지(k = 칸/터미널)", () => {
+    const r = peekScale(700, 320, 8); // 18/8 = 2.25 > 700/320 = 2.1875
+    expect(r.k).toBeCloseTo(700 / 320, 6);
+  });
+  it("높이 상한 — 키운 높이가 칸 높이를 넘지 않는다(맨 아래 최신 출력이 칸 밖으로 밀리지 않음)", () => {
+    const r = peekScale(1200, 324, 13, true, 500, 450); // 500/450 = 1.111 < 18/13
+    expect(r.k).toBeCloseTo(500 / 450, 6);
+    expect(450 * r.k <= 500 + 1e-9).toBe(true);
+  });
+  it("높이로 1 아래가 되면 키우지 않고 종전 판정(줄이기는 폭만 본다)", () => {
+    expect(peekScale(1200, 324, 13, true, 300, 450)).toEqual({ k: 1, scroll: false, ok: true });
+  });
+  it("글자 크기를 모르면 키우지 않는다 · 이미 상한 글자면 키우지 않는다 · 배율 끔이면 키우지 않는다", () => {
+    expect(peekScale(1200, 324, NaN).k).toBe(1);
+    expect(peekScale(1200, 324, 18).k).toBe(1);
+    expect(peekScale(1200, 324, 13, false)).toEqual({ k: 1, scroll: false, ok: true });
+  });
+  it("칸보다 넓은 좌석(줄이기)은 종전 그대로", () => {
+    expect(peekScale(600, 1000, 20).k).toBeCloseTo(0.6, 6);
+    expect(peekScale(300, 1000, 14).k).toBeCloseTo(PEEK_MIN_FONT_PX / 14, 6);
+  });
+  it("상한 글자 = 대화 화면 보기 칸 본문 글자(views.css .cv-peek font-size)", () => {
+    const css = readFileSync(new URL("./views/views.css", import.meta.url), "utf8");
+    expect(css).toMatch(new RegExp(`\\.cv-peek \\{[^}]*font-size: ${PEEK_MAX_FONT_PX}px`));
+  });
+  it("main.ts peekFit 이 칸 안쪽 높이·터미널 높이를 넘긴다", () => {
+    const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    const f = src.slice(src.indexOf("function peekFit("), src.indexOf("\n}\n", src.indexOf("function peekFit(")));
+    expect(f).toContain("peekScale(inner, w, fs, PEEK_SCALE, innerH, h)");
   });
 });
 

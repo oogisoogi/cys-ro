@@ -7,11 +7,38 @@
 // ★왜 대체 화면을 풀지 않는가(1049l 미포함 — trackfilter reset 과 같은 편): 풀면 죽은 TUI 의 마지막
 //   화면(오류 문구일 수 있다)이 사라지고 옛 주 화면이 나온다. 배너는 지금 보이는 화면의 내용 뒤에 붙인다.
 
-const BANNER_TEXT = "\x1b[31m[surface exited]\x1b[0m";
+// (TICKET=cysr-1122-ui-board-1202 E#2) 색 = 흐린 회색(SGR 2) — 일부러 닫은 좌석도 빨간 오류처럼 보였다(UXBENCH-1201 #2 · 사이드바는 같은 사건을
+//   중립 「끝남」). 단점(알고 고름): 사고로 죽은 좌석도 회색 — 종료 코드가 화면에 오지 않아 둘을 가를 수 없다. 0 = 앞 앱이 남긴 색·굵기를 먼저 푼다.
+const BANNER_TEXT = "\x1b[0;2m[surface exited]\x1b[0m";
 export const EXITED_BANNER = `\r\n${BANNER_TEXT}\r\n`;
 // 대체 화면이 가득(마지막 행에 내용)일 때의 판 — 배너 자리를 만드는 앞 줄바꿈 1번만. 대체 화면엔 스크롤백이 없어
 // 마지막 행에서의 줄바꿈 1번마다 맨 윗줄이 영구히 사라진다 — 가득일 때 1줄이 최소 손실이다(opus 적대 1R MINOR-1: 종전 2줄).
 export const EXITED_BANNER_ALT_LAST = `\r\n${BANNER_TEXT}`;
+
+// ★(TICKET=cysr-1122-exitcode) 정상/비정상 가르기 — 끝 코드는 데몬 좌석 목록 줄의 `exit` 칸(null | {code, signal})에만 있다.
+//   스스로 끝났고(exited true) 코드가 0 이 아니거나 신호로 끝났을 때만 눈에 띄는 배너(노랑 · 겁주지 않는 말). 그 밖(정상 0 · 모름 ·
+//   옛 데몬 = 키 없음 · 조회 실패)은 지금 판 회색 배너 그대로(바이트 같음). 사람이 닫은 좌석은 목록에서 사라져 「모름」 = 회색.
+export type ExitInfo = { code: number | null; signal: string | null };
+/** 끝 사건은 EOF 회수(데몬 · 최대 1초 재시도)보다 먼저 온다 — 이만큼 기다렸다 목록을 한 번 새로 읽는다. */
+export const EXIT_ROW_WAIT_MS = 1_200;
+
+/** 좌석 목록 줄 → 끝 상태(비정상 판정 재료). 끝나지 않았다고 하거나 칸이 없거나 모양이 틀리면 null(모름). */
+export function exitFromRow(row: unknown): ExitInfo | null {
+  const r = row as { exited?: unknown; exit?: unknown } | null | undefined;
+  if (!r || r.exited !== true) return null;
+  const e = r.exit as { code?: unknown; signal?: unknown } | null | undefined;
+  if (!e || typeof e !== "object") return null;
+  const code = typeof e.code === "number" && Number.isFinite(e.code) ? e.code : null;
+  const signal = typeof e.signal === "string" && e.signal !== "" ? e.signal : null;
+  return code === null && signal === null ? null : { code, signal };
+}
+
+/** 배너 글(색 포함) — 비정상만 노랑 + 쉬운 말 · 나머지 = 종전 회색 글 그대로. */
+export function exitBannerText(exit: ExitInfo | null | undefined): string {
+  if (!exit || (exit.signal === null && (exit.code === null || exit.code === 0))) return BANNER_TEXT;
+  const why = exit.signal !== null ? `밖에서 멈췄어요 · ${exit.signal}` : `끝 코드 ${exit.code}`;
+  return `\x1b[0;33m[surface exited] 이 자리가 예상과 다르게 끝났어요 (${why})\x1b[0m`;
+}
 
 // 배너 앞에 푸는 상태 — 죽은 앱이 남긴 스크롤 영역(DECSTBM)이 있으면 절대 좌표 이동이 영역 안에 갇히거나
 // (원점 모드 DECOM 이 켜진 경우) 영역 밖 마지막 줄의 줄바꿈이 스크롤되지 않아 배너가 그 줄을 덮어쓴다.
@@ -40,13 +67,13 @@ export function bannerRow(v: ScreenView): number {
 /// 대체 화면 = 커서와 무관하게 「마지막 내용 줄 바로 다음 행」에 줄바꿈 없이 쓴다 — 스크롤백이 없어 줄바꿈이 곧
 /// 윗줄 영구 손실이기 때문이다(opus 2R MINOR-3 · agy 2R: 마지막 행이 비었는데 뒤 줄바꿈·커서 줄 줄바꿈으로 1줄을 잃던 경우).
 /// 가득일 때만 앞 줄바꿈 1번(최소 손실 1줄). 죽은 창이라 배너 뒤 커서 자리는 쓸모가 없다.
-export function exitedBannerSeq(v: ScreenView): string {
+export function exitedBannerSeq(v: ScreenView, text: string = BANNER_TEXT): string {
   if (v.alt) {
     const last = lastContentRow(v, -1);
-    if (last === v.rows - 1) return `${RESET_MARGINS}\x1b[${v.rows};1H${EXITED_BANNER_ALT_LAST}`;
-    return `${RESET_MARGINS}\x1b[${last + 2};1H${BANNER_TEXT}`;
+    if (last === v.rows - 1) return `${RESET_MARGINS}\x1b[${v.rows};1H\r\n${text}`;
+    return `${RESET_MARGINS}\x1b[${last + 2};1H${text}`;
   }
-  return `${RESET_MARGINS}\x1b[${bannerRow(v) + 1};1H${EXITED_BANNER}`;
+  return `${RESET_MARGINS}\x1b[${bannerRow(v) + 1};1H\r\n${text}\r\n`;
 }
 
 type Line = { translateToString(trimRight?: boolean): string };
@@ -60,14 +87,15 @@ export type ExitFilter = { flush(): Uint8Array; reset(): string };
 /// 종료 쓰기 순서(스펙 D4 ③ 유지): ①필터 잔여 carry 방류 ②정합기 reset(필터 우회 직접 기록) ③배너.
 /// ③의 위치 판독은 ①②와 앞서 대기열에 쌓인 출력이 **해석된 뒤**(write 콜백)에 한다 — 먼저 읽으면
 /// 아직 그려지지 않은 화면을 보고 틀린 줄을 고른다. 판독이 실패해도(창 파괴 등) 배너는 1회 쓴다.
-export function writeExitedBanner(term: ExitTerm, filter: ExitFilter, done?: () => void): void {
+export function writeExitedBanner(term: ExitTerm, filter: ExitFilter, done?: () => void, exit?: ExitInfo | null): void {
   const rest = filter.flush();
   if (rest.length > 0) term.write(rest);
+  const text = exitBannerText(exit); // (cysr-1122-exitcode) 비정상만 다른 글 · 나머지 = 종전 바이트
   term.write(filter.reset(), () => {
-    let seq = EXITED_BANNER;
+    let seq = `\r\n${text}\r\n`;
     try {
       const buf = term.buffer.active;
-      seq = exitedBannerSeq({ rows: term.rows, cursorY: buf.cursorY, line: (y) => buf.getLine(buf.baseY + y)?.translateToString(true) ?? "", alt: buf.type === "alternate" });
+      seq = exitedBannerSeq({ rows: term.rows, cursorY: buf.cursorY, line: (y) => buf.getLine(buf.baseY + y)?.translateToString(true) ?? "", alt: buf.type === "alternate" }, text);
     } catch {
       /* 판독 실패 — 종전 자리(커서 다음 줄)로 강등 */
     }

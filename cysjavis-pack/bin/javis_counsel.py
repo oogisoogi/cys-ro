@@ -1,51 +1,41 @@
 #!/usr/bin/env python3
-"""javis_counsel.py — 상담소 자동 전달의 팩 쪽(TICKET=agora-t3-pack-collector).
+"""javis_counsel.py — 일일 기기 보고(help)의 팩 쪽(TICKET=agora-t3-pack-collector → 1.1.22 cysr-1122-agora-path-1202).
 
-참가자 PC 의 agora 클라이언트(`agora counsel auto`)가 읽을 재료를 **팩이** 만든다 — 신호 줄 쓰기 · 일일 사실 수집 ·
-동봉 클라이언트 설치 · 30분 틱. 읽고 보내는 쪽은 agora(`agora/collector.py`)다. 두 쪽 계약(정규식·잠금·끄기 규칙)은
-글자 그대로 같아야 한다 — 한쪽만 넓으면 한쪽이 버린 줄을 다른 쪽이 보낸다.
+신호 줄 쓰기 · 일일 사실 수집 · 30분 틱 · 설치 도움 서버 `POST /api/report` 하루 1통.
+★1.1.22: 아고라(상담소 릴레이) 길을 뺐다 — 동봉 클라이언트 설치·`agora counsel auto` 실행·가입 기기 건너뛰기 0.
+  1.1.21 까지 클라이언트가 하던 신호 줄 정리·미룬 지우기·켜기/끄기는 같은 규칙으로 팩이 한다(아래 prune_signals 절).
+  <설정> 폴더·파일 이름(config.json `counsel` 칸 · counsel/*)은 이미 설치된 기기와 이어지도록 그대로다.
 
 동사:
   signal --source <역할|층> --op <op> --error-code <code>   신호 한 줄 append(형식 밖·끔·잠금 5초 초과 = 버림)
   facts          결정론 일일 사실 → `<설정>/counsel/facts.json`(원자 교체 · 못 잰 칸은 뺀다 · null 0 · `cutoff`·`since` = 오류 계수 창 `(since, cutoff]`)
-                 · tick 이 부를 때만 `nonce` 칸(그 판 1회용 · 아래 tick)
-  ensure-client  `<팩>/install/agora-client.pin` + `.zip.b64` → `<설정>/lib`(설치 잠금 안 · 판정 = 트리 지문:
-                 없음 = 설치 · 핀 지문 = 무동작 · 알려진 옛 판 지문 = 교체 · 그 밖(고친·모르는 트리) = 불가침 + 로그)
-  tick           ensure-client → facts → `agora counsel auto --facts … --facts-nonce <그 판 nonce>`(스케줄 잡 `agora-counsel` ·
-                 30분 · 한 판 상한 540초 = agora 몫 ≤500 + 끝내기 몫 40) · ★facts 를 안 썼거나 못 쓴 판도 nonce 는
-                 언제나 넘긴다 — 아고라는 파일의 `nonce` 가 없거나 다르면 사실 없음(일일 no_fresh_facts)으로 본다 →
-                 옛 판의 신선한 facts.json 재사용 0(리뷰 3R ② 4판)
-                 · ★1.1.10 help: 아고라를 띄우기 전에 가입 없는 기기(participant.json 없음)는 설치 도움 서버
-                 `POST /api/report` 로 하루 신호 1통 + 일일 1통(기기 id = 갱신기 install_id · 없으면 안 보냄 · 끔이면 안 보냄)
+  tick           미룬 지우기 → 신호 줄 정리(꺼짐이면 지우기) → 일일 사실(필요할 때) → help(스케줄 잡 `agora-counsel` · 30분 ·
+                 잡 이름은 일정 원장·사용자 설정과 엮여 그대로) — 모든 기기가 갱신기 id(install_id)로 하루 신호 1통 + 일일 1통
+                 (id 없으면 안 보냄 · 끔이면 안 보냄 · 안내 창을 보기 전에는 안 보냄)
                  — 「cysr는 문제를 빨리 찾아 고치기 위해 하루 한 번 기기 상태(판 번호·운영체제·좌석 수와 종류·부서 수·
                  cysr를 켜 둔 시간)와 오류 기록(횟수·종류·생긴 시각·점검 결과와 항목 이름)을 개발팀에 보냅니다. 기기를 구분하는
                  무작위 번호가 함께 갑니다(사람 이름·파일·대화 내용은 보내지 않습니다). 끄려면 화면 설정 → ‘자동 보고’를 끄세요.」
 
-  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(상단바 「상담소」 창 · 첫 안내 창)만 부르는 동사 셋:
+  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(화면 설정 「자동 보고」 줄 · 첫 안내 창)만 부르는 동사 셋:
   auto-status    {auto, notice_seen, needs_notice} 한 줄 JSON
-  auto-set on|off  「자동 보고 켜기/끄기」(1.1.19 = 화면 설정 한 줄) = 동봉 클라이언트의 `agora counsel on|off` 그대로(없으면 끄기만 같은 두 칸을 팩이 적는다)
+  auto-set on|off  「자동 보고 켜기/끄기」(1.1.19 = 화면 설정 한 줄) — 1.1.22 = 팩이 직접(옛 `agora counsel on|off` 와 같은 칸·순서)
   notice-seen    안내문이 기기 화면에 떴다는 표식 — 이 표식 전에는 help 가 보내지 않는다
 
 ★언제나 exit 0 · stdout 무출력(위 앱 동사 셋만 JSON 한 줄) — 훅·preflight·cys-dept·Rust 업데이트 경로가 부르므로 이 도구의
   실패가 호출자를 바꾸면 안 된다. 결과는 `<설정>/counsel/tick.log`(JSON 줄 · 256KB 넘으면 `.1`)에만 남긴다.
-<설정> = `$AGORA_CONFIG_DIR` 또는 `~/.config/agora`(agora participant.config_dir 와 같은 규칙).
+<설정> = `$AGORA_CONFIG_DIR` 또는 `~/.config/agora`(이미 설치된 기기와 같은 자리 — 이름은 이력).
 """
-import base64
 import datetime
-import errno
 import hashlib
-import io
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import time
-import zipfile
 sys.dont_write_bytecode = True  # SEAL-1 층4(형제 관례 · 이 파일은 형제 import 0)
 
 NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -63,7 +53,6 @@ SIGNAL_SOURCES = ("master", "worker", "cso", "pack", "update")
 COUNSEL_DIR = "counsel"
 SIGNALS_FILE = "signals.jsonl"
 SIGNALS_LOCK = "signals.lock"
-STATE_FILE = "state.json"
 FACTS_FILE = "facts.json"
 TICK_LOG = "tick.log"
 SIGNALS_MAX_BYTES = 2 * 1024 * 1024   # 넘으면 그 줄을 버린다(미발신 PC 의 무한 증가 차단)
@@ -79,22 +68,15 @@ DOCTOR_TIMEOUT_S = 60                  # 맥·리눅스 — fleet daily 수집~�
 DOCTOR_TIMEOUT_NT_S = 240              # ★1.1.21(TICKET=cysr-1121-pack · TODO 76) 윈 — 60초에서 doctor 칸이 빠진 윈 daily 328건 중 300건이
 #   60초 이상(중앙 63.2초 · 실림 77/404) = 시간 초과가 주 원인(분석 §10-2 ⑵). 값은 틱 예산이 정한다: 한 판 500(= TICK_CAP_S − 끝내기 몫)
 #   안에서 ensure_client 잠금 60 + version 20 + seats 20 + doctor 끝내기 40 + help 6 + agora 최소 30 을 빼면 위끝 ≈324 → 그 안쪽 240.
+#   (1.1.22 = 아고라 길을 빼 ensure_client 잠금·agora 몫이 없어졌다 → 예산은 더 넉넉하다 · 값은 그대로 · 불변식 = 시험)
 #   상한이 커서 드는 비용은 「정말 느린 기기에서만 그만큼 기다림」뿐(빠른 기기는 끝나는 즉시 돌아온다). 불변식 = 시험 test_counsel_doctor_timeout.
 #   우리 윈 노트북 실측(WIN-QUERY-1121-E · 1.1.20 · 고치기 전)이 이 안인지 확인한 뒤 확정한다.
 CLI_TIMEOUT_S = 20
 TICK_CAP_S = 540                       # 한 판 전체 상한 — cysd command 잡 600초 안쪽(cysd 는 시간 초과 자식을 안 죽인다)
 TASKKILL_TIMEOUT_S = 30                # 시간 초과 뒤 윈 taskkill /T /F 상한
 REAP_TIMEOUT_S = 10                    # 끝낸 뒤 communicate(파이프 회수) 상한
-KILL_BUDGET_S = TASKKILL_TIMEOUT_S + REAP_TIMEOUT_S   # ★리뷰 3R ④ 4판 — 끝내기 몫(40초)을 540 안에 미리 뺀다 → agora 몫 상한 500
-AGORA_MIN_TIMEOUT_S = 30               # 남은 몫이 이보다 작으면 agora 를 띄우지 않는다(no_time) — 바닥으로 늘리지 않는다
-INSTALL_LOCK = "lib.install.lock"      # <설정> 옆 파일 · 존재 판정 ~ 게시까지 한 손
-INSTALL_LOCK_WAIT_S = 60.0
-KNOWN_FILE = "agora-client-known.txt"  # 자동 교체해도 되는 옛 판 지문 표(`<판본> <트리 지문>`)
-FOREIGN_STREAK_SIGNAL = 3              # ★D-mac-3: ensure-client 결과 foreign 이 이만큼 이어지면 신호 1줄(조용한 실패 금지)
-FOREIGN_SIGNAL = ("ensure-client", "counsel.client_foreign")   # (op, error_code)
-FOREIGN_SCAN_BYTES = 64 * 1024         # tick.log 끝에서 읽는 양 — ★2판: 상태 파일이 없을 때 1회 이관(seed)에만 쓴다
-FOREIGN_STATE = "client-foreign.json"  # ★codex 1R ⑥: 연속 수·구간 신호 여부의 정본(원자 쓰기) · tick.log = 감사 기록
-FOREIGN_RESET = ("same", "installed", "replaced")   # 이 결과면 foreign 구간이 끝났다(busy·refused·error·no-pin = 판정 불가 · 무접촉)
+KILL_BUDGET_S = TASKKILL_TIMEOUT_S + REAP_TIMEOUT_S   # doctor 시간 초과 뒤 끝내기 몫(_run_tree)
+# (1.1.22 cysr-1122-agora-path-1202) 동봉 클라이언트 설치·아고라 실행 상수(AGORA_MIN_TIMEOUT_S·INSTALL_LOCK*·KNOWN_FILE·FOREIGN_*)는 길과 함께 뺐다.
 MAX_LIST = 64
 
 
@@ -275,10 +257,15 @@ def write_signals(source, pairs, *, now=None, cfg=None, wait_s=LOCK_WAIT_S):
             #   여기서 멈춘다(안 그러면 지운 뒤에 새 줄이 생겨 다시 켤 때 몰아 보낸다).
             if not auto_enabled(cfg):
                 return 0
+            if now is None:
+                # ★1.1.22(codex 2R ①): 시각은 **잠금을 잡은 뒤** 찍는다 — help 가 같은 잠금 안에서 범위 끝(그때 시각 − 1ms)을 박으므로,
+                #   박은 뒤 붙는 줄의 ts 는 언제나 범위 끝보다 크다(범위가 박힌 뒤 자라지 않는다 · 시간 여유값이 아니라 잠금으로 닫음).
+                stamp = time.time()
+                rows = [r for r in (make_row(source, op, code, now=stamp, version=version) for op, code in pairs) if r]
             path = _counsel(cfg, SIGNALS_FILE)
             dropped = _take_drops(cfg)
-            extra = [make_row("pack", DROP_OP, "counsel.dropped_writes.%d" % min(dropped, DROP_N_MAX), now=now,
-                              version=version)] if dropped else []
+            extra = [make_row("pack", DROP_OP, "counsel.dropped_writes.%d" % min(dropped, DROP_N_MAX),
+                              now=now if now is not None else stamp, version=version)] if dropped else []
             wrote = 0
             with open(path, "a", encoding="utf-8", newline="\n") as out:
                 for i, row in enumerate(rows + [r for r in extra if r]):
@@ -449,6 +436,76 @@ def doctor_timeout_s():
     return DOCTOR_TIMEOUT_NT_S if os.name == "nt" else DOCTOR_TIMEOUT_S
 
 
+# ★(1.1.22 · TICKET=cysr-1122-integ3 3g · master#e416d93b · 분석 cysr-lowmem-regress-1204/REPORT.md A1-2) 윈은 데몬이 켜진 지
+#   DAILY_WARMUP_NT_S 가 안 됐으면 그 판의 일일 측정(doctor 포함)을 미룬다 — 다음 30분 판이 다시 보고 그날 한 번은 잰다.
+#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
+#   fail-open: 기동 시각을 못 읽음·미래 시각 = 종전대로 잰다 · 맥·리눅스 = 0(동작 무변).
+DAILY_WARMUP_NT_S = 600
+# ★(1.1.22 integ4 · codex r6 BLOCK) 미룸은 유한하다 — 그날 첫 미룸 뒤 DAILY_WARMUP_CAP_S 가 지나면 기동 직후여도 잰다.
+#   데몬이 10분 안에 계속 다시 뜨는 기기(가장 봐야 할 기기)는 모든 판이 미뤄져 그날 측정·전송이 영영 안 갔다.
+#   꼴 = 시각 상한(횟수 상한이 아니라): 판 간격(30분 잡 · 재기동 직후 판)과 무관하게 「늦어도 첫 미룸 + 60분」 이 같다.
+#   상태 = counsel/daily-warmup.json {day, first}(이 판정만 쓴다 · help-state 와 분리 = 한 파일 한 소유자) · 읽기·쓰기 실패 = 잰다.
+DAILY_WARMUP_CAP_S = 3600
+DAILY_WARMUP_STATE = "daily-warmup.json"
+
+
+def daily_warmup_s():
+    return DAILY_WARMUP_NT_S if os.name == "nt" else 0
+
+
+def _warmup_defer_allowed(cfg, today, now_s):
+    """이 판을 미뤄도 되는가 — 그날 첫 미룸이면 그 시각을 적고 True · 첫 미룸 뒤 DAILY_WARMUP_CAP_S 안이면 True ·
+    그 밖(상한 지남 · 읽기/쓰기 실패 · 꼴이 틀림 · 첫 시각이 미래 = 시계) = False(잰다)."""
+    path = _counsel(cfg, DAILY_WARMUP_STATE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        doc = None
+    except (OSError, ValueError):
+        return False
+    if doc is not None:
+        if type(doc) is not dict:
+            return False
+        if doc.get("day") == today:
+            first = doc.get("first")
+            if type(first) not in (int, float) or first > now_s:
+                return False
+            return now_s - first < DAILY_WARMUP_CAP_S
+    try:                                         # 그날 첫 미룸(파일 없음 · 다른 날) — 시각을 적는다(임시 파일 + os.replace)
+        _mkcounsel(cfg)
+        tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"day": today, "first": now_s}, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return False
+    return True
+
+
+def _daemon_warming_up(cfg, today, now_s):
+    w = daily_warmup_s()
+    if w <= 0:
+        return False
+    try:
+        up = probe_uptime(now_s)
+    except Exception:
+        return False
+    if up is None or up.get("uptime_s", w) >= w:
+        return False
+    try:
+        return _warmup_defer_allowed(cfg, today, now_s)
+    except Exception:
+        return False
+
+
 def probe_doctor():
     exe = cys_bin()
     if not exe:
@@ -477,16 +534,10 @@ def probe_doctor():
 
 
 def since_epoch(cfg, now):
-    """`state.json` daily_ok_at(UTC 밀리초) · 없으면 지금−24h."""
-    try:
-        with open(_counsel(cfg, STATE_FILE), encoding="utf-8") as f:
-            doc = json.load(f)
-        v = doc.get("daily_ok_at") if type(doc) is dict else None
-        if type(v) is str and TS_RE.match(v):
-            t = datetime.datetime.strptime(v, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc)
-            return t.timestamp()
-    except (OSError, ValueError):
-        pass
+    """오류 계수 창 시작 = 지금−24h.
+    ★1.1.22(cysr-1122-agora-path-1202): 아고라 `state.json` 의 `daily_ok_at`(아고라가 일일 성공 때 쓰던 지난 cutoff)을 더는 읽지 않는다 —
+      아고라가 돌지 않으면 그 값이 판 이동 날에 얼어붙어, 가입 기기의 창이 날마다 늘어 같은 오류를 거듭 셌다.
+      값 = 1.1.21 미가입 기기(그 파일에 daily_ok_at 이 없음)와 같은 규칙. `cfg` 인자는 호출 꼴 유지용."""
     return now - 86400
 
 
@@ -581,20 +632,18 @@ def probe_uptime(now):
 
 
 def decide_cutoff(now=None):
-    """창 끝 = 지금(밀리초로 자른 값 · 그 글자 `ms_iso` 가 아고라 daily_ok_at 이 된다 → 다음 since 와 같은 값)."""
+    """창 끝 = 지금(밀리초로 자른 값)."""
     t = time.time() if now is None else now
     return int(t * 1000) / 1000.0
 
 
-def collect_facts(cfg, now=None, nonce=None):
+def collect_facts(cfg, now=None):
     """★cutoff 는 **맨 먼저**(오류 로그를 하나도 읽기 전) 정한다 — 읽는 사이에 붙은 줄은 cutoff 뒤라 다음 창 몫이다.
-    since = state.json daily_ok_at(아고라가 일일 성공 때 쓴 지난 cutoff) · 없으면 cutoff − 24h. 둘 다 facts 에 싣는다
-    (아고라가 cutoff 를 일일 pending 에 박고 성공 때 daily_ok_at = cutoff · 팩은 daily 완료 표식을 쓰지 않는다)."""
+    since = cutoff − 24h(since_epoch). 둘 다 facts 에 싣는다(help 는 cutoff 로 「그날 잰 사실」을 가린다 · _facts_of_day).
+    ★1.1.22: 아고라 결박용 `nonce` 칸을 뺐다(받던 아고라 클라이언트를 더는 띄우지 않는다)."""
     cutoff = decide_cutoff(now)
     since = since_epoch(cfg, cutoff)
     facts = {"cutoff": ms_iso(cutoff), "since": ms_iso(since)}
-    if nonce is not None:
-        facts["nonce"] = nonce   # ★그 판 결박(리뷰 3R ② 4판) — 아고라가 argv `--facts-nonce` 와 글자 그대로 대조
     probes = (("version", probe_version), ("os", os_tag), ("seats", probe_seats), ("doctor", probe_doctor),
               ("errors", lambda: probe_errors(since, cutoff)), ("depts", probe_depts),
               ("uptime", lambda: probe_uptime(cutoff)))
@@ -608,10 +657,10 @@ def collect_facts(cfg, now=None, nonce=None):
     return facts
 
 
-def write_facts(cfg=None, now=None, nonce=None):
+def write_facts(cfg=None, now=None):
     cfg = cfg or config_dir()
     try:
-        facts = collect_facts(cfg, now, nonce)
+        facts = collect_facts(cfg, now)
         _mkcounsel(cfg)
         path = _counsel(cfg, FACTS_FILE)
         tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
@@ -624,442 +673,7 @@ def write_facts(cfg=None, now=None, nonce=None):
         return None
 
 
-# ── 동봉 클라이언트 설치 ───────────────────────────────────────────────────────
-def _read_pin(pack):
-    """핀 한 줄 `<판본> <zip sha256> <zip 바이트> [<트리 지문>]` → dict · 없음/형식 밖 = None.
-    ★3칸(옛 꼴)도 받는다 — 그때 지문은 None 이고 동봉 zip 에서 실행 때 잰다.
-    ★넷째 칸 = 지문 산식 v2 값이어야 한다 — 동봉 zip 의 v2 지문과 다르면 설치 거부(`pin_fingerprint_mismatch` · fail-closed)."""
-    line = _first_line(os.path.join(pack, "install", "agora-client.pin"))
-    if not line:
-        return None
-    p = line.split()
-    if len(p) not in (3, 4) or not VERSION_RE.match(p[0]) or not SHA_RE.match(p[1]) or not p[2].isdigit():
-        return None
-    if len(p) == 4 and not SHA_RE.match(p[3]):
-        return None
-    return {"ver": p[0], "sha": p[1], "size": int(p[2]), "fp": p[3] if len(p) == 4 else None}
-
-
-def _read_known(pack):
-    """`install/agora-client-known.txt` → {트리 지문: 판본} · `#` 줄·형식 밖 줄은 건너뛴다 · 파일 없음 = {}."""
-    out = {}
-    try:
-        with open(os.path.join(pack, "install", KNOWN_FILE), encoding="utf-8-sig") as f:
-            for line in f:
-                p = line.split()
-                if len(p) == 2 and not p[0].startswith("#") and VERSION_RE.match(p[0]) and SHA_RE.match(p[1]):
-                    out[p[1]] = p[0]
-    except (OSError, ValueError):
-        pass
-    return out
-
-
-def _safe_parts(name):
-    """zip 항목 이름 → 경로 조각 · 절대경로·드라이브·`..` = None(zip-slip 거부)."""
-    if not name or name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name):
-        return None
-    parts = [p for p in re.split(r"[\\/]+", name) if p not in ("", ".")]
-    if any(p == ".." for p in parts):
-        return None
-    return parts
-
-
-# ── 트리 지문 v2 — 「같은 판인가」는 `.pin` 글자가 아니라 **설치된 트리 내용**으로 판다 ─────────────
-# 지문 = sha256( 정렬한 줄 `<종류>\t<posix 상대경로>\t<sha256 hex 또는 ->\n` 의 UTF-8 ) · ★지문 산식 v2(리뷰 3R ⑤)
-#   종류 = f(일반 파일 · sha = 바이트 sha256) · d(폴더 · 빈 폴더 포함 · `-`) · l(심볼릭 링크 · `-`) · o(그 밖 = 장치·파이프·
-#   윈 정션 · `-`) — v1 은 경로+파일만 봐서 빈 폴더·링크가 지문에 안 보였다.
-#   뺌 = 맨 위 `.pin`(일반 파일 · 우리 표식) · `__pycache__` 폴더와 그 안 전부 · `*.pyc` 일반 파일(실행만 해도 생긴다).
-# ★설치된 트리에 l·o·빈 폴더가 하나라도 있으면 지문과 무관하게 「모르는 트리」(불가침 + 로그) — 우리 zip 은 만들지 않는다.
-FP_FORMULA = "v2"
-
-
-def _fp_skip(parts, kind):
-    if "__pycache__" in parts[:-1] or (kind == "d" and parts[-1] == "__pycache__"):
-        return True
-    return kind == "f" and (parts == [".pin"] or parts[-1].endswith(".pyc"))
-
-
-def _fp_digest(rows):
-    """rows = {상대경로: (종류, sha 또는 "-")}."""
-    text = "".join(sorted("%s\t%s\t%s\n" % (k, rel, h) for rel, (k, h) in rows.items()))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _sha_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 16), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _kind(entry):
-    """os.DirEntry → f·d·l·o(링크는 따라가지 않는다 · 윈 정션 = o)."""
-    if entry.is_symlink():
-        return "l"
-    is_junction = getattr(entry, "is_junction", None)
-    if is_junction is not None and is_junction():
-        return "o"
-    if entry.is_dir(follow_symlinks=False):
-        return "d"
-    if stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
-        return "f"
-    return "o"
-
-
-def tree_scan(root):
-    """(지문, 이상 목록) — 이상 = l·o 항목과 빈 폴더의 상대경로(뺌 대상 제외 · 최대 8개)."""
-    rows, odd = {}, []
-
-    def walk(d, prefix):
-        with os.scandir(d) as it:
-            entries = list(it)
-        if prefix and not entries:
-            odd.append("/".join(prefix) + "/")
-        for e in entries:
-            parts = prefix + [e.name]
-            k = _kind(e)
-            if _fp_skip(parts, k):
-                continue
-            rel = "/".join(parts)
-            if k in ("l", "o"):
-                odd.append(rel)
-            rows[rel] = (k, _sha_file(e.path) if k == "f" else "-")
-            if k == "d":
-                walk(e.path, parts)
-    walk(root, [])
-    return _fp_digest(rows), sorted(odd)[:8]
-
-
-def tree_fingerprint(root):
-    return tree_scan(root)[0]
-
-
-def zip_fingerprint(data):
-    """zip 항목으로 잰 지문 — 그 zip 을 `_extract` 로 푼 트리의 `tree_fingerprint` 와 같다(같은 이름은 뒤 항목이 이긴다).
-    폴더 = 명시 폴더 항목 + **모든** 항목(뺄 파일 포함 — 풀면 그 폴더는 생긴다)의 상위 경로."""
-    rows = {}
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        for info in zf.infolist():
-            parts = _safe_parts(info.filename)
-            if parts is None:
-                raise ValueError("zip-slip:%s" % info.filename[:80])
-            if not parts:
-                continue
-            dirs = [parts[:i] for i in range(1, len(parts) if not info.is_dir() else len(parts) + 1)]
-            for dp in dirs:
-                if not _fp_skip(dp, "d"):
-                    rows["/".join(dp)] = ("d", "-")
-            if info.is_dir() or _fp_skip(parts, "f"):
-                continue
-            rows["/".join(parts)] = ("f", hashlib.sha256(zf.read(info)).hexdigest())
-    return _fp_digest(rows)
-
-
-def _extract(data, dest):
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        infos = zf.infolist()
-        plan = []
-        for info in infos:
-            parts = _safe_parts(info.filename)
-            if parts is None:
-                raise ValueError("zip-slip:%s" % info.filename[:80])
-            plan.append((info, parts))
-        root = os.path.realpath(dest)
-        for info, parts in plan:
-            if not parts:
-                continue
-            target = os.path.join(dest, *parts)
-            if not os.path.realpath(target).startswith(root + os.sep):
-                raise ValueError("zip-slip:%s" % info.filename[:80])
-            if info.is_dir():
-                os.makedirs(target, exist_ok=True)
-                continue
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
-
-
-_NOREPLACE = []
-
-
-def _noreplace_fn():
-    """POSIX 의 「있으면 실패」 rename(맥 renamex_np RENAME_EXCL · 리눅스 renameat2 RENAME_NOREPLACE) · 없으면 None."""
-    if not _NOREPLACE:
-        fn = None
-        try:
-            import ctypes
-            libc = ctypes.CDLL(None, use_errno=True)
-            if sys.platform == "darwin":
-                f = libc.renamex_np
-                f.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-                fn = lambda a, b: f(a, b, 0x4)                       # RENAME_EXCL
-            elif hasattr(libc, "renameat2"):
-                f = libc.renameat2
-                f.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-                fn = lambda a, b: f(-100, a, -100, b, 1)             # AT_FDCWD · RENAME_NOREPLACE
-        except Exception:
-            fn = None
-        _NOREPLACE.append(fn)
-    return _NOREPLACE[0]
-
-
-class NoAtomicNoReplace(OSError):
-    """원자 「있으면 실패」 rename 수단이 없다(옛 libc · 지원 안 하는 파일 시스템) — 게시하지 않는다(fail-closed)."""
-
-
-def noreplace_available():
-    """윈 = `os.rename`(MoveFileEx · 덮어쓰기 플래그 없음 = 있으면 실패) · POSIX = renamex_np/renameat2 이 있어야 참."""
-    return os.name == "nt" or _noreplace_fn() is not None
-
-
-def _rename_noreplace(src, dst):
-    """`dst` 가 있으면(빈 폴더라도) FileExistsError — ★POSIX `rename` 은 빈 폴더를 조용히 덮는다.
-    ★리뷰 3R ④: 원자 수단이 없거나 그 파일 시스템이 거절하면(ENOSYS·EINVAL·ENOTSUP) NoAtomicNoReplace —
-      옛 「lexists 확인 뒤 rename」 대체 길은 확인과 rename 사이 경합이 남아 지웠다."""
-    if os.name == "nt":
-        os.rename(src, dst)
-        return
-    fn = _noreplace_fn()
-    if fn is None:
-        raise NoAtomicNoReplace(errno.ENOSYS, "no atomic no-replace rename", dst)
-    import ctypes
-    if fn(os.fsencode(src), os.fsencode(dst)) == 0:
-        return
-    err = ctypes.get_errno()
-    if err in (errno.EEXIST, errno.ENOTEMPTY):
-        raise FileExistsError(err, os.strerror(err), dst)
-    if err in (errno.ENOSYS, errno.EINVAL, getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)):
-        raise NoAtomicNoReplace(err, os.strerror(err), dst)
-    raise OSError(err, os.strerror(err), dst)
-
-
-def _sweep(cfg):
-    """끊긴 판의 찌꺼기 `lib.tmp-*`(우리가 풀다 만 새 판) — 설치 잠금 안에서만 부른다(그 이름은 잠금 쥔 우리만 만든다).
-    ★`lib.old-*`(옆으로 치운 옛 판)는 치우지 않는다(리뷰 3R ④) — 게시가 끊기거나 경합이면 그것이 사용자의 유일한 옛 판이다."""
-    try:
-        names = os.listdir(cfg)
-    except OSError:
-        return
-    for n in names:
-        if n.startswith("lib.tmp-"):
-            shutil.rmtree(os.path.join(cfg, n), ignore_errors=True)
-
-
-def _blob_bytes(blob, pin):
-    """동봉 b64 → zip 바이트 · 핀 sha·바이트와 다르면 None."""
-    with open(blob, encoding="ascii") as f:
-        data = base64.b64decode("".join(f.read().split()), validate=True)
-    if len(data) != pin["size"] or hashlib.sha256(data).hexdigest() != pin["sha"]:
-        return None
-    return data
-
-
-def ensure_client(cfg=None, pack=None, wait_s=INSTALL_LOCK_WAIT_S):
-    """결과 문자열(시험용) — no-pin · same · foreign · installed · replaced · refused · busy · raced · error.
-    ★설치 잠금(`<설정>/lib.install.lock`)을 존재 판정부터 게시까지 쥔다 · 잠금 안에서 다시 판다 · 남의 `lib` 위로 rename 0."""
-    cfg = cfg or config_dir()
-    pack = pack or pack_dir()
-    try:
-        pin = _read_pin(pack)
-        if pin is None:
-            return "no-pin"
-        blob = os.path.join(pack, "install", "agora-client-%s.zip.b64" % pin["ver"])
-        if not os.path.isfile(blob):
-            return "no-pin"
-        os.makedirs(cfg, mode=0o700, exist_ok=True)
-        fh = _acquire(os.path.join(cfg, INSTALL_LOCK), wait_s)
-        if fh is None:
-            log_event(cfg, "ensure-client", result="busy", why="install lock held", want=pin["ver"])
-            return "busy"
-        try:
-            res = _ensure_locked(cfg, pack, pin, blob)
-            _note_client_result(cfg, res)
-            return res
-        except ValueError as e:            # zip-slip · 깨진 b64/zip(지문 재는 자리) = 거부
-            return _refused(cfg, pin["ver"], str(e)[:120])
-        finally:
-            _unlock(fh)
-            fh.close()
-    except Exception as e:
-        log_event(cfg, "ensure-client", result="error", why=type(e).__name__)
-        return "error"
-
-
-def foreign_streak(cfg):
-    """tick.log 끝에서 거슬러 이어진 `ensure-client` 결과 `foreign` 의 수 — 다른 ensure-client 결과를 만나면 멈춘다.
-    다른 event 줄(facts·agora 등)은 건너뛴다 · 로그가 막 돌았으면(`.1`) 그 끝도 이어 본다 · 읽기 실패 = 0."""
-    rows = []
-    for name in (TICK_LOG + ".1", TICK_LOG):
-        try:
-            path = _counsel(cfg, name)
-            with open(path, "rb") as f:
-                size = os.path.getsize(path)
-                f.seek(max(0, size - FOREIGN_SCAN_BYTES))
-                lines = f.read().decode("utf-8", "replace").splitlines()
-            if size > FOREIGN_SCAN_BYTES:
-                lines = lines[1:]              # 잘린 첫 줄
-            rows.extend(lines)
-        except OSError:
-            continue
-    n = 0
-    for line in reversed(rows):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if type(row) is not dict or row.get("event") != "ensure-client":
-            continue
-        if row.get("result") != "foreign":
-            break
-        n += 1
-    return n
-
-
-def _read_foreign_state(cfg):
-    """`{streak:int, signaled:bool}` 또는 None(없음·깨짐)."""
-    try:
-        with open(_counsel(cfg, FOREIGN_STATE), encoding="utf-8") as f:
-            doc = json.load(f)
-        if type(doc) is dict and type(doc.get("streak")) is int and type(doc.get("signaled")) is bool:
-            return doc
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _write_foreign_state(cfg, doc):
-    """임시 파일 + os.replace(원자) — 실패 = False(다음 판이 다시 센다)."""
-    try:
-        _mkcounsel(cfg)
-        path = _counsel(cfg, FOREIGN_STATE)
-        tmp = "%s.tmp-%s" % (path, secrets.token_hex(4))
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(doc, sort_keys=True) + "\n")
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        return False
-
-
-def _note_client_result(cfg, res):
-    """★codex 1R ⑤⑥(2판): foreign 연속 수·이 구간의 신호 여부를 상태 파일(정본)에 둔다.
-    · foreign = 연속 +1 · 연속 ≥ FOREIGN_STREAK_SIGNAL 이고 이 구간에 아직 신호를 못 썼으면 시도(성공할 때까지 매 판 · 4·5… 누락 0)
-    · same·installed·replaced = 구간 끝(0 · 신호 표지 해제) · 그 밖(busy·refused·error·no-pin·raced) = 판정 불가 → 무접촉
-    · 상태 파일이 없으면(1.1.8 → 1.1.9 첫 판) tick.log 꼬리의 연속 foreign 으로 1회 이관한다(이미 쌓인 연속을 버리지 않는다).
-    예외 0."""
-    try:
-        if res in FOREIGN_RESET:
-            st = _read_foreign_state(cfg)
-            if st is None or st["streak"] or st["signaled"]:
-                _write_foreign_state(cfg, {"streak": 0, "signaled": False})
-            return False
-        if res != "foreign":
-            return False
-        st = _read_foreign_state(cfg)
-        if st is None:
-            st = {"streak": max(foreign_streak(cfg) - 1, 0), "signaled": False}   # 이번 판 foreign 줄은 이미 로그에 있다
-        st = {"streak": st["streak"] + 1, "signaled": st["signaled"]}
-        sent = None
-        if st["streak"] >= FOREIGN_STREAK_SIGNAL and not st["signaled"]:
-            sent = bool(write_signal("pack", FOREIGN_SIGNAL[0], FOREIGN_SIGNAL[1], cfg=cfg))
-            st["signaled"] = sent
-            log_event(cfg, "client-foreign-signal", streak=st["streak"], sent=sent, error_code=FOREIGN_SIGNAL[1])
-        _write_foreign_state(cfg, st)
-        return bool(sent)
-    except Exception:
-        return False
-
-
-def _kept(old):
-    """옆으로 치운 옛 판이 남아 있으면 로그 칸 {kept_old: 이름}."""
-    return {"kept_old": os.path.basename(old)} if old and os.path.lexists(old) else {}
-
-
-def _refused(cfg, ver, why, **kw):
-    log_event(cfg, "ensure-client", result="refused", why=why, want=ver, **kw)
-    return "refused"
-
-
-def _ensure_locked(cfg, pack, pin, blob):
-    ver = pin["ver"]
-    lib = os.path.join(cfg, "lib")
-    _sweep(cfg)
-    # ★동봉 zip 을 먼저 검증한다(리뷰 3R ⑤ · fail-closed): sha·바이트 = 핀 · 핀 넷째 칸 = 그 zip 의 v2 지문(3칸 옛 꼴 = zip 에서 잰다).
-    data = _blob_bytes(blob, pin)
-    if data is None:
-        return _refused(cfg, ver, "pin mismatch")
-    want = zip_fingerprint(data)
-    if pin["fp"] is not None and pin["fp"] != want:
-        return _refused(cfg, ver, "pin_fingerprint_mismatch", formula=FP_FORMULA, pin_fp=pin["fp"][:16], zip_fp=want[:16])
-    replace_from = None
-    if os.path.lexists(lib):
-        if os.path.islink(lib) or not os.path.isdir(lib):
-            log_event(cfg, "ensure-client", result="foreign", why="lib is not a directory", want=ver)
-            return "foreign"
-        have, odd = tree_scan(lib)
-        if odd:                            # 링크·특수 파일·빈 폴더 = 우리가 깐 트리가 아니다
-            log_event(cfg, "ensure-client", result="foreign", why="symlink, special file or empty dir", want=ver,
-                      odd=odd)
-            return "foreign"
-        if have == want:
-            return "same"
-        replace_from = _read_known(pack).get(have)
-        if replace_from is None:
-            log_event(cfg, "ensure-client", result="foreign", why="modified or unknown client", want=ver,
-                      have_fp=have[:16], formula=FP_FORMULA)
-            return "foreign"
-    if not noreplace_available():          # ★수단 없음 = 아무것도 안 한다(풀지도 옮기지도 않는다)
-        log_event(cfg, "ensure-client", result="refused", why="no_atomic_noreplace", want=ver)
-        return "refused"
-    tmp = os.path.join(cfg, "lib.tmp-%s" % secrets.token_hex(4))
-    old = None
-    try:
-        os.makedirs(tmp)
-        _extract(data, tmp)
-        got, odd = tree_scan(tmp)
-        if got != want or odd:             # 빈 폴더를 만드는 zip 도 거부(깔면 다음 판이 「모르는 트리」로 본다)
-            raise ValueError("unpacked fingerprint mismatch" if got != want else "bundled zip makes irregular tree")
-        with open(os.path.join(tmp, ".pin"), "w", encoding="utf-8", newline="\n") as f:
-            f.write("%s %s %d %s\n" % (ver, pin["sha"], pin["size"], want))
-        if replace_from is not None:       # 옛 판은 옆으로 → 새 판 게시 → 성공 때만 옛 판 삭제(끊기면 lib 없음 = 다음 판이 새로 깐다 · lib.old-* 는 남긴다)
-            old = os.path.join(cfg, "lib.old-%s" % secrets.token_hex(4))
-            _rename_noreplace(lib, old)
-        _rename_noreplace(tmp, lib)
-    except ValueError as e:
-        shutil.rmtree(tmp, ignore_errors=True)
-        return _refused(cfg, ver, str(e)[:120])
-    except NoAtomicNoReplace:
-        shutil.rmtree(tmp, ignore_errors=True)
-        kept = _kept(old)
-        log_event(cfg, "ensure-client", result="refused", why="no_atomic_noreplace", want=ver, **kept)
-        return "refused"
-    except FileExistsError:
-        shutil.rmtree(tmp, ignore_errors=True)
-        kept = _kept(old)                  # ★옆으로 치운 옛 판은 지우지 않는다 — 그 사이 생긴 lib 는 남의 것
-        log_event(cfg, "ensure-client", result="raced", why="lib appeared meanwhile", want=ver, **kept)
-        return "raced"
-    except Exception:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
-    if old:
-        shutil.rmtree(old, ignore_errors=True)
-        log_event(cfg, "ensure-client", result="replaced", version=ver, was=replace_from)
-        return "replaced"
-    log_event(cfg, "ensure-client", result="installed", version=ver)
-    return "installed"
-
-
 # ── 틱 ─────────────────────────────────────────────────────────────────────
-def _read_state(cfg):
-    try:
-        with open(_counsel(cfg, STATE_FILE), encoding="utf-8") as f:
-            doc = json.load(f)
-        return doc if type(doc) is dict else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def counsel_day(now=None):
     """그 시각이 어느 날의 것인가(YYYY-MM-DD) — 아고라 `counsel.day_of` 와 같은 선(KST 06:00 이전은 어제)."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -1067,29 +681,28 @@ def counsel_day(now=None):
 
 
 def _daily_due(cfg, now=None):
-    """일일 사실이 필요한 판인가 — 꺼짐이면 아니다(doctor·좌석 조회 0) · 그날(06:00 KST 경계) 일일이 끝났고 pending 이 없으면 아니다.
-    ★날짜 경계 = 아고라 `counsel.day_of` 와 같은 선(KST 06:00) · 판정 재료 = state.json 의 `daily_day`·`daily_pending`(아고라가 쓴다).
-    ★1.1.10 help(TICKET=help-report-pack ⑤): 가입 없는 기기(participant.json 없음)는 아고라가 사실을 쓰지 않으므로 아고라 표식이
-      영영 서지 않았다 → 30분마다 doctor(≤60초)째 다시 쟀다. 그 기기의 사실 소비자는 help 하나뿐이니 「그날 help 일일 완료」
-      또는 「그날 잰 facts.json 이 이미 있음」이면 아니다(서버가 아직 없어 404 가 나는 날에도 하루 1회만 잰다)."""
+    """일일 사실이 필요한 판인가 — 꺼짐이면 아니다(doctor·좌석 조회 0) · 갱신기 id 가 없으면 아니다(help 가 보내지 않는 기기는
+    재지도 않는다 · fleet-report F9) · 「그날 help 일일 완료」 또는 「그날(KST 06:00 경계) 잰 facts.json 이 이미 있음」이면 아니다
+    (서버가 404·5xx 인 날에도 하루 1회만 잰다).
+    ★1.1.22(TICKET=cysr-1122-agora-path-1202): 아고라 길을 뺐다 — 사실의 소비자는 모든 기기에서 help 하나뿐이다. 가입 기기
+      (participant.json) 갈래와 아고라 `state.json`(`daily_day`·`daily_pending`) 판정을 지웠다: 아고라가 더는 돌지 않아 그 파일은
+      마지막 값으로 얼어붙고, 그대로 두면 가입 기기가 30분마다 doctor(≤60초·윈 ≤240초)째 다시 쟀다."""
     if not auto_enabled(cfg):
         return False
-    today = counsel_day(now)
-    st = _read_state(cfg)
-    if st.get("daily_day") == today and not st.get("daily_pending"):
-        return False
-    if os.path.exists(os.path.join(cfg, PARTICIPANT_FILE)):
-        return True                        # 가입 기기 = 아고라가 그 판 nonce 에 묶인 새 사실을 원한다(종전 그대로)
     if read_install_id() is None:
-        return False                       # help 가 보내지 않는 기기(no-id)는 재지도 않는다(fleet-report F9)
-    return _read_help_state(cfg).get("daily_day") != today and _facts_of_day(cfg, today) is None
+        return False
+    today = counsel_day(now)
+    if _read_help_state(cfg).get("daily_day") == today or _facts_of_day(cfg, today) is not None:
+        return False
+    now_s = now.timestamp() if now is not None else time.time()
+    return not _daemon_warming_up(cfg, today, now_s)   # (3g) 윈 = 데몬 기동 10분 안이면 이 판은 미룸(fail-open · 그날 첫 미룸 + 60분까지)
 
 
 # ── help — 가입 없는 기기의 하루 1통(설치 도움 서버 `POST /api/report` · TICKET=help-report-pack) ─────────────────
-# 설계 정본 = 2026-10-22-help-channel-c-REPORT.md §2 a~d. 아고라에 가입한 기기(participant.json)는 아고라가 보내므로 건너뛴다.
+# 설계 정본 = 2026-10-22-help-channel-c-REPORT.md §2 a~d. ★1.1.22(cysr-1122-agora-path-1202): 아고라에 가입했던 기기(participant.json)도
+#   여기로 보낸다(종전 = 건너뛰고 아고라 릴레이로만 → 릴레이를 닫으면 유실) · participant.json 은 지우지 않고 읽지도 않는다.
 # 기기 id = cysr 갱신기 id 만(새 id 를 만들지 않는다 — 없으면 보내지 않는다). 성공(200·201)에만 표식 · 그 밖(404·5xx·
-# 네트워크)은 표식 0 → 다음 30분 판이 다시 시도. 신호는 signals.jsonl 을 지우지 않고 커서(ts)로만 읽는다(줄 정리 = 아고라 몫).
-PARTICIPANT_FILE = "participant.json"   # 아고라 participant.FILENAME — <설정> 바로 아래
+# 네트워크)은 표식 0 → 다음 30분 판이 다시 시도. 신호는 signals.jsonl 을 지우지 않고 커서(ts)로만 읽는다(줄 정리 = tick 의 prune_signals).
 HELP_STATE = "help-state.json"          # {daily_day, signal_day, signal_cursor_ts} — 아고라 state.json 과 분리(한 파일 한 소유자)
 HELP_PATH = "/api/report"
 HELP_TIMEOUT_S = 3                      # 요청 하나의 상한(설치기 관례 — bootstrap.ps1 「요청 하나의 상한」 3초)
@@ -1188,9 +801,16 @@ def _write_help_state(cfg, doc):
         _mkcounsel(cfg)
         path = _counsel(cfg, HELP_STATE)
         tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(doc, sort_keys=True) + "\n")
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(doc, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)                 # 교체 실패 = 임시 파일을 남기지 않는다(박은 본문이 들었을 수 있음 · 코드 1R ④)
+            except OSError:
+                pass
+            raise
         return True
     except OSError:
         return False
@@ -1217,14 +837,19 @@ def signal_signature(source, op, error_code, version):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _signal_rows(cfg, after, upto):
-    """signals.jsonl 에서 `after < ts <= upto` 인 형식 안 줄(dict) — 파일은 읽기만(잠금·지우기 0 · CRLF 걷음)."""
+def _signal_rows(cfg, after, upto, raw=False):
+    """signals.jsonl 에서 `after < ts <= upto` 인 형식 안 줄(dict) — 파일은 읽기만(잠금·지우기 0 · CRLF 걷음).
+    파일 없음 = [] · ★읽기 실패(권한·잠김 등 OSError) = None — 빈 것과 가른다(codex 3R ⑴: 일시 실패를 「범위가 비었다」로 읽으면
+    소진 표시·커서 전진으로 디스크에 남은 줄을 영영 건너뛰었다)."""
     rows = []
+    path = _counsel(cfg, SIGNALS_FILE)
+    if not os.path.exists(path):
+        return rows
     try:
-        with open(_counsel(cfg, SIGNALS_FILE), "rb") as f:
+        with open(path, "rb") as f:
             text = f.read().decode("utf-8", errors="replace")
     except OSError:
-        return rows
+        return None
     for line in text.split("\n"):
         try:
             row = json.loads(line.strip())
@@ -1237,7 +862,7 @@ def _signal_rows(cfg, after, upto):
                 and ERROR_CODE_RE.match(row["error_code"]) and VERSION_RE.match(row["version"]) and OS_RE.match(row["os"])):
             continue
         if (after is None or row["ts"] > after) and row["ts"] <= upto:   # 고정폭 ISO 글자 비교 = 시각 비교
-            rows.append(row)
+            rows.append((row, line.strip()) if raw else row)   # raw = (줄, 원문) — 박음의 「마지막 줄」 지킴용(cysr-help-retry-pin-1202)
     return rows
 
 
@@ -1286,11 +911,40 @@ def _help_post(body):
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **kw):
             return None
+    sent = []                                  # ★요청 바이트 깃발(cysr-help-retry-pin-1202 r6) — 연결(이름 풀이·TCP·TLS 악수·프록시 CONNECT) 밖의
+                                               #   첫 send 직전에 선다 · 안 섰으면 이 요청은 서버에 닿을 수 없다(evidence/p0_sendphase*.log)
+
+    def _flagged(cls):
+        class C(cls):
+            _cys_connecting = False
+
+            def connect(self):
+                self._cys_connecting = True
+                try:
+                    return super().connect()
+                finally:
+                    self._cys_connecting = False
+
+            def send(self, data):
+                if self.sock is None and self.auto_open:
+                    self.connect()
+                if not self._cys_connecting:
+                    sent.append(True)
+                return super().send(data)
+        return C
+
+    class _H(urllib.request.HTTPHandler):
+        def do_open(self, http_class, req, **kw):
+            return super().do_open(_flagged(http_class), req, **kw)
+
+    class _HS(urllib.request.HTTPSHandler):
+        def do_open(self, http_class, req, **kw):
+            return super().do_open(_flagged(http_class), req, **kw)
     data = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(help_url(), data=data, method="POST",
                                  headers={"content-type": "application/json", "user-agent": "cysr-pack-counsel"})
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=HELP_TIMEOUT_S) as r:
+        with urllib.request.build_opener(_NoRedirect, _H, _HS).open(req, timeout=HELP_TIMEOUT_S) as r:
             return r.status, None
     except urllib.error.HTTPError as e:
         try:
@@ -1302,7 +956,10 @@ def _help_post(body):
             e.close()                      # 응답 본문 손잡이(안 닫으면 ResourceWarning)
         return e.code, err if type(err) is str and HELP_ERROR_RE.match(err) else None
     except Exception:
-        return None, None
+        return None, (None if sent else HELP_UNSENT)
+
+
+HELP_UNSENT = "net_unsent"             # 바이트 하나 안 나간 실패(서버 오류 이름에 없는 글자 · HELP_ERROR_RE 안)
 
 
 def help_outcome(code, err):
@@ -1329,56 +986,352 @@ def _host_version(facts):
     return host if type(host) is str and VERSION_RE.match(host) and host[:1].isalnum() else None
 
 
+def _still_on(cfg):
+    """보내기 직전 재확인(collector._still_on 과 같은 뜻) — 켬 ∧ 미룬 지우기 표식 없음."""
+    return auto_enabled(cfg) and due_token(cfg) is None
+
+
+HELP_LOCK = "help.lock"                # <설정>/counsel/ 아래 · help 한 판 전체를 한 줄로(겹친 두 판이 같은 통을 두 번 보내지 않게 · codex 3R ⑵)
+                                       #   · 안 기다림: 쥐었으면 그 판은 건너뛴다 · OS 잠금이라 쥔 프로세스가 죽으면 풀린다
+# ★잠금 차례(한 방향 · 거꾸로 쥐는 자리 0) = help.lock → signals.lock → config.lock — 시험 LockOrder1122 가 쥐는 순서를 기록해 대조한다.
+LOCK_RANK = {HELP_LOCK: 0, SIGNALS_LOCK: 1, "config.lock": 2}
+
+
 def help_report(cfg, now=None):
-    """가입 없는 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
-    (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
-    off(끔) · agora(가입 기기 — 아고라 몫) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그)."""
+    """help 한 판(help.lock 을 안 기다리고 쥔 채) — 쥐었으면 "busy"(그 판 건너뜀 · 로그 0)."""
     try:
-        if not auto_enabled(cfg):
+        _mkcounsel(cfg)
+        fh = _acquire(_counsel(cfg, HELP_LOCK), 0)
+    except Exception:
+        fh = None
+    if fh is None:
+        return "busy"
+    try:
+        return _help_report_locked(cfg, now)
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+HELP_PENDING = "signal_pending"         # ★1.1.22(cysr-help-retry-pin-1202 · 설계 r5) 보낸 문서 박기 — 아래 _signal_step
+
+
+def _read_help_state_checked(cfg):
+    """(장부, 읽힘) — 없음 = ({}, True) · 깨진 내용(JSON 아님·객체 아님) = ({}, True)(1.1.21 과 같이 처음부터) ·
+    ★읽기 실패(OSError) = (None, False) — 「없음」 과 가른다(codex 4R ⑴: {} 로 읽으면 박아 둔 본문을 잊고 넓은 본문을 보냈다)."""
+    try:
+        with open(_counsel(cfg, HELP_STATE), "rb") as f:     # ★exists() 를 먼저 보지 않는다 — stat 일시 실패가 「없음」 으로 읽히던 자리(codex 코드 1R ①)
+            data = f.read()
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return None, False
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except ValueError:                                         # UnicodeDecodeError 도 여기(ValueError 의 갈래 · 코드 1R ③)
+        return {}, True
+    return (doc if type(doc) is dict else {}), True
+
+
+def _signal_lines_checked(path):
+    """재전송 전 `last` 지킴용 원문 줄(_raw_signal_lines 와 같은 다듬기) — 없음 = [] · ★그 밖 OSError = None(stat 일시 실패를
+    「지워졌다」 로 읽어 보낸 적 없는 박음을 끝내던 자리 · 코드 1R ②)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n") if ln.strip()]
+
+
+def _cursor_of(st):
+    v = st.get("signal_cursor_ts")
+    return v if type(v) is str and TS_RE.match(v) else None
+
+
+def _pending_of(st):
+    """장부의 박음(꼴 안이면 dict · 없거나 꼴 밖 = None)."""
+    p = st.get(HELP_PENDING)
+    if type(p) is not dict:
+        return None
+    ok = (type(p.get("day")) is str and type(p.get("upto")) is str and TS_RE.match(p["upto"])
+          and type(p.get("last")) is str and p["last"]
+          and type(p.get("body")) is dict and p["body"].get("kind") == "signal" and p["body"].get("day") == p["day"]
+          and type(p.get("base")) is dict)
+    return p if ok else None
+
+
+def _without_pending(st):
+    return {k: v for k, v in st.items() if k != HELP_PENDING}
+
+
+def _consume(st, pend):
+    """그 박음의 날을 끝으로 적는다 — signal_day = 박은 날 · 커서 = max(커서, 박음 끝) · 박음 빼기(한 번 쓰기에 함께)."""
+    out = _without_pending(st)
+    cur = _cursor_of(st)
+    out["signal_day"] = pend["day"]
+    out["signal_cursor_ts"] = pend["upto"] if cur is None or pend["upto"] > cur else cur
+    return out
+
+
+HELP_UNREADABLE = "help-state.unreadable"   # 장부를 처음 못 읽은 시각(epoch 초 한 줄) — 상한을 재는 곁 파일(새 잠금 0)
+HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: 하루 넘게 계속 못 읽으면 1.1.21 꼴({} 로 보내고 장부를 새로 씀 = 스스로 나음)
+                                               #   — 신호 줄은 7일 남으므로 하루 늦어도 유실 0 · 영영 멈춤 0
+
+
+def _unreadable_bound(cfg, ok, now):
+    """장부 읽기 결과 ok 에 상한을 씌운다 — 읽혔으면 곁 파일을 지우고 True · 못 읽음이 처음이면 시각을 적고 False(그 판 신호 건너뜀) ·
+    하루를 넘겼거나 곁 파일을 못 쓰면(1.1.21 도 그 폴더엔 못 씀) · 곁 파일이 없는데 장부가 하루 넘게 안 바뀌었으면(r7) True(= {} 로 진행 · 1.1.21 꼴)."""
+    side = _counsel(cfg, HELP_UNREADABLE)
+    t = now.timestamp()
+    if ok:
+        try:
+            os.remove(side)
+        except OSError:
+            pass
+        return True
+    try:
+        with open(side, "rb") as f:
+            first = float(f.read().decode("ascii").strip())
+    except OSError as e:
+        if not isinstance(e, FileNotFoundError):
+            return True                        # 곁 파일도 못 읽음 = 상한을 잴 수 없다 → 1.1.21 꼴(덮어써서 시계를 되돌리지 않음 · codex r6 ③)
+        first = None
+    except ValueError:
+        first = None                           # 깨진 곁 파일 = 한 번 새로 적음
+    if first is None:
+        try:
+            age = time.time() - os.stat(_counsel(cfg, HELP_STATE)).st_mtime   # 파일 시각 = 벽시계 → 벽시계로 잰다
+        except FileNotFoundError:
+            age = 0.0                          # 그사이 없어짐 = 다음 판은 「없음」({})으로 읽힌다
+        except OSError:
+            return True                        # 장부 나이도 못 잼 = 상한을 잴 수 없다 → 1.1.21 꼴(codex r6 ③ 과 같은 규칙)
+        if not (0 <= age < HELP_UNREADABLE_MAX_S):
+            return True                        # ★r7(823 r2-m2): 곁 파일이 없는데(처음 · 또는 바깥 청소가 매 판 지움) 장부가 하루 넘게 안 바뀜(못 읽으니 못 씀) = 1.1.21 꼴
+        try:
+            with open(side, "w", encoding="ascii") as f:
+                f.write("%.3f\n" % t)
+            return False
+        except OSError:
+            return True
+    return not (0 <= t - first < HELP_UNREADABLE_MAX_S)
+
+
+def _help_gate(cfg):
+    """help 판 머리의 켬·지우기 표식 판정을 **설정 한 번 읽기**로 — "on" · "off" · "purge" · "unreadable".
+    config.json 이 있는데 안 열리면(OSError · 일시 실패 포함) "unreadable" = 꺼짐이 아니다 → 그 판 건너뜀(823 M4 · codex r6 ②: 따로 두 번 읽으면
+    첫 읽기는 되고 둘째가 실패해 「꺼짐」 으로 박음을 지웠다). 깨진 내용 = auto_enabled·due_token 규칙 그대로(꺼짐 · 지우기 표식)."""
+    try:
+        with open(os.path.join(cfg, "config.json"), "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        doc = {}
+    except OSError:
+        return "unreadable"
+    else:
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except ValueError:
+            doc = None
+    if type(doc) is not dict:
+        return "off"                           # auto_enabled: 못 읽는 내용·객체 아님 = 끔
+    sec = doc.get("counsel", {}) if "counsel" in doc else {}
+    if type(sec) is not dict or sec.get("auto", True) is not True:
+        return "off"
+    tok = sec.get(PURGE_DUE_KEY)
+    if (type(tok) is str and tok) or os.path.exists(_counsel(cfg, LEGACY_PURGE_FILE)):
+        return "purge"
+    return "on"
+
+
+def _drop_pending_when_off(cfg):
+    """꺼진 판(또는 지우기 표식 판) — 박아 둔 본문(= 모은 내용)을 디스크에 남기지 않는다: 박음만 뺀다(설계 r6 W11 · 정산 0)."""
+    st, ok = _read_help_state_checked(cfg)
+    if ok and st.get(HELP_PENDING) is not None:
+        _write_help_state(cfg, _without_pending(st))   # ★r6: 본문만 지움 · 정산 0(켠 뒤 그날 새 줄을 막지 않게 · 발견 3)
+    import glob
+    for tmp in glob.glob(glob.escape(_counsel(cfg, HELP_STATE)) + ".tmp-*"):
+        try:
+            os.remove(tmp)                     # 교체 전에 죽었거나 교체가 실패한 임시 장부(박은 본문이 들었을 수 있음 · 코드 1R ④)
+        except OSError:
+            pass
+
+
+def _signal_step(cfg, st, base, today, now, injected):
+    """신호 하루 1통 — ★1.1.22(cysr-help-retry-pin-1202 · 설계 r5 · DESIGN-help-retry-pin.md):
+    보내기 **전에** 본문 그대로를 장부 `signal_pending` 에 적고, 그 칸이 있는 동안에는 **같은 본문만** 다시 보낸다(응답을 잃은 뒤
+    그사이 생긴 줄을 실어 보내면 서버가 200(이미 받음)으로 답하고 커서가 그 줄 너머로 가 영영 안 갔다 · 1.1.10~ 35대 공통).
+    칸을 빼는 것은 확실한 답뿐: 200·201·400·401·403·413 = 끝(그날) · 429 daily_cap·400 invalid_day = 풀기(1.1.21 cap 과 같음) ·
+    그 밖(답 잃음·5xx·연결 실패·404·429 rate_limited) = 그대로. → (장부, 보낸 서명, 결과 칸)."""
+    results, sent = {}, []
+    path = _counsel(cfg, SIGNALS_FILE)
+    if st.get(HELP_PENDING) is not None and _pending_of(st) is None:
+        st = _without_pending(st)                  # 꼴 밖 박음 = 깨진 장부와 같이(1.1.21 꼴로 처음부터)
+        _write_help_state(cfg, st)
+    pend = _pending_of(st)
+    resolved = None
+    if pend is not None:
+        if pend["base"] != {"cursor": _cursor_of(st), "signal_day": st.get("signal_day")}:
+            st = _without_pending(st)              # 다른 판(옛 판)이 그사이 보내고 장부를 고쳤다 — 다시 보내지 않는다(설계 E18)
+            _write_help_state(cfg, st)
+            results["signal_pending"] = "foreign"
+            pend = None
+        else:
+            def check():
+                if not _still_on(cfg):
+                    return "off"
+                lines = _signal_lines_checked(path)
+                if lines is None:
+                    return "read-failed"
+                if pend["last"] not in set(ln.strip() for ln in lines):
+                    return "wiped"                 # 그 본문의 마지막 줄이 없다 = 끄기(이 판·옛 판)·정리가 지웠다 → 끄기 전 본문을 보내지 않는다
+                return "go"
+            r = _under_signals_lock(cfg, check)
+            if r in (None, "off", "read-failed"):
+                results["signal"] = r or "busy"
+                return st, sent, results           # 박음 그대로 · 오늘 범위 시작 0(차례 유지)
+            if r == "wiped":
+                st = _without_pending(st)          # ★r6: 「그 본문 재전송 금지」 로만 — 커서·signal_day 정산 0(발견 3·4) → 같은 판에서 지금 S 로 오늘 범위
+                _write_help_state(cfg, st)
+                results["signal"] = "wiped"
+                resolved = pend
+            else:
+                code, err = _help_post(pend["body"])
+                results.update(signal=code, **({"signal_error": err} if err else {}))
+                st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, False)
+                if kept:
+                    return st, sent, results       # 그대로 — 다음 판 같은 본문
+                if help_outcome(code, err) == "sent" and pend["day"] == today:
+                    sent = [it["signature"] for it in pend["body"]["payload"]["items"]]
+                resolved = pend
+    if st.get("signal_day") == today:
+        return st, sent, results
+    if resolved is not None:
+        results = {"signal_carry_" + k: v for k, v in results.items()}   # 박음을 끝냈거나 풀었다 — 오늘이 아직이면 같은 판에서 오늘 범위로(정확히 1회)
+    cursor = _cursor_of(st)
+
+    def pin():
+        if not _still_on(cfg):
+            return ("off",)
+        t = now.timestamp() if injected else time.time() - 0.001   # ★잠금 안 시각 − 1ms(쓰는 쪽은 잠금 안에서 시각을 찍는다)
+        got = _signal_rows(cfg, cursor, ms_iso(t), raw=True)
+        if got is None:
+            return ("read-failed",)
+        rows = [r for r, _ in got]
+        items = signal_items(rows)
+        body = dict(base, kind="signal", payload={"items": items})
+        while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
+            items.pop()                            # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
+        if not items:
+            return ("nothing",)
+        top = max(r["ts"] for r in rows)
+        last = [raw for r, raw in got if r["ts"] == top][-1]
+        p = {"day": today, "upto": top, "last": last, "body": body,
+             "base": {"cursor": cursor, "signal_day": st.get("signal_day")}}
+        st2 = dict(st, **{HELP_PENDING: p})
+        if not _write_help_state(cfg, st2):
+            if not _still_on(cfg):
+                return ("off",)                    # ★r8(823 r3-M1): 박음 적힌 판(아래 W5b)·1.1.21 과 같이 범위를 읽은 뒤 켬 재확인 — 끈 뒤 끄기 전 줄 전송 0
+            return ("unpinned", st, p)             # ★r7(823 r2-M1): 먼저 적기 실패(쓰기 불가가 이어지는 기기) = 그 판은 1.1.21 꼴 — 박음 없이 같은 범위를 보내고
+                                                   #   결과도 1.1.21 꼴(안 보내면 신호가 영영 0 · 1.1.21 은 매일 보냄 · 원래 결함 창은 그 판에서만 = 1.1.21 과 같음)
+        if not _still_on(cfg):
+            _write_help_state(cfg, st)             # 적은 뒤 꺼졌다(끄기가 잠금을 못 기다리고 성공) — 보낸 적 없는 박음을 빼고 멈춘다
+            return ("off",)
+        return ("go", st2, p)
+    got = _under_signals_lock(cfg, pin)
+    if got is None or got[0] not in ("go", "unpinned"):
+        results["signal"] = "busy" if got is None else got[0]   # nothing = 표식 0(그날 늦게 쌓인 줄도 그날 보낸다)
+        return st, sent, results
+    st, pend = got[1], got[2]
+    code, err = _help_post(pend["body"])
+    results.update(signal=code, **({"signal_error": err} if err else {}))
+    if got[0] == "unpinned":
+        results["signal_pin"] = "failed"
+    st, kept = _apply_signal_outcome(cfg, st, pend, code, err, today, got[0] == "go")   # 박음 없는 판 = fresh 아님 → 그대로 갈래는 장부 쓰기 0(1.1.21 retry)
+    if not kept and help_outcome(code, err) == "sent":
+        sent = [it["signature"] for it in pend["body"]["payload"]["items"]]
+    return st, sent, results
+
+
+def _unsent(code, err):
+    """이 요청은 서버에 저장될 수 없었다 — 바이트 0(연결 단계 실패) · 404(길 없음 · index.ts app.all/notFound) · 429 rate_limited(본문을 읽기 전 ·
+    fleet.ts submitFleet 맨 앞). 앞선 요청이 있었는지는 말해 주지 않는다(묵은 박음엔 정보 없음)."""
+    return err == HELP_UNSENT or code == 404 or (code == 429 and err == "rate_limited")
+
+
+def _apply_signal_outcome(cfg, st, pend, code, err, today, fresh):
+    """요청 결과 → 장부(한 번 쓰기) · (장부, 박음을 그대로 두었나).
+    ★r6(ChatGPT 웹 r1 · master#15df547b): ① daily_cap·invalid_day 가 **오늘 아닌** 박음에서 오면 박음만 푼다(signal_day·커서 그대로 → 같은 판에서
+    오늘 범위 · 1.1.21 은 그 판에 오늘 날짜로 보냈다) · 오늘 박음이면 1.1.21 cap 그대로(그날 쉼) ② 이번에 만든 박음(fresh)이 「저장될 수 없었던」
+    실패면 박음을 남기지 않는다(다음 판에 그사이 줄까지 다시 모음 = 1.1.21 신선도 · 늦게 붙은 줄이 정리로 사라지기 전에 감)."""
+    out = help_outcome(code, err)
+    if out in ("sent", "refused"):
+        st = _consume(st, pend)
+    elif out == "cap":
+        st = _without_pending(st)
+        if pend["day"] == today:
+            st["signal_day"] = today           # 풀기: 커서 그대로 = 그 줄은 다음 날 범위(1.1.21 cap 과 같음)
+    elif fresh and _unsent(code, err):
+        st = _without_pending(st)              # 표식 0 · 커서 그대로 — 다음 판이 새로 모은다
+    else:
+        return st, True
+    _write_help_state(cfg, st)
+    return st, False
+
+
+def _help_report_locked(cfg, now=None):
+    """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
+    (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
+    off(끔) · notice-pending(안내 전) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
+    ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0).
+    ★1.1.22(cysr-help-retry-pin-1202): 신호 = _signal_step(보낸 문서 박기) · 장부 읽기 실패 = 신호 단계 건너뜀 + 이 판 장부 쓰기 0."""
+    try:
+        gate = _help_gate(cfg)
+        if gate == "unreadable":
+            return "config-unreadable"         # 읽기 실패 ≠ 꺼짐 — 그 판 건너뜀(박음·장부 그대로 · 보내기 0)
+        if gate == "off":
+            _drop_pending_when_off(cfg)
             return "off"
-        if os.path.exists(os.path.join(cfg, PARTICIPANT_FILE)):
-            return "agora"
+        if gate == "purge":
+            _drop_pending_when_off(cfg)
+            return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
         if not notice_seen(cfg):
             return "notice-pending"            # 안내문이 아직 이 기기 화면에 안 떴다(앱 첫 안내 창 · cysr-1110-counsel-off) — 로그 0
         iid = read_install_id()
         if iid is None:
             return "no-id"                     # 로그 0 — 30분마다 같은 줄이 쌓일 뿐이다
+        injected = now is not None
         now = now or datetime.datetime.now(datetime.timezone.utc)
         today = counsel_day(now)
-        st = _read_help_state(cfg)
+        st, st_ok = _read_help_state_checked(cfg)
+        st_ok = _unreadable_bound(cfg, st_ok, now)
+        if st is None:
+            st = {}                            # 못 읽음(그 판 건너뜀) 또는 상한 넘김(1.1.21 꼴 = {} 로 진행)
         first = not (st.get("daily_day") or st.get("signal_day"))
-        if st.get("daily_day") == today and st.get("signal_day") == today:
+        if (st_ok and st.get("daily_day") == today and st.get("signal_day") == today
+                and st.get(HELP_PENDING) is None):
             return "done"
         facts = _facts_of_day(cfg, today)
         base = {"install_id": iid, "day": today, "installer_version": _host_version(facts), "os": _help_os()}
         sent_sigs, results = [], {}
-        if st.get("signal_day") != today:
-            cursor = st.get("signal_cursor_ts") if type(st.get("signal_cursor_ts")) is str else None
-            rows = _signal_rows(cfg, cursor, ms_iso(now.timestamp()))
-            items = signal_items(rows)
-            body = dict(base, kind="signal", payload={"items": items})
-            while items and len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > HELP_MAX_BYTES:
-                items.pop()                    # 횟수 적은 것부터 뺀다(서버 32KB 상한 · 413 은 매 판 같은 실패)
-            if not items:
-                results["signal"] = "nothing"  # 표식 0 — 그날 늦게 쌓인 줄도 그날 보낸다(아고라 _signal_step 과 같은 규칙)
-            else:
-                code, err = _help_post(body)
-                results.update(signal=code, **({"signal_error": err} if err else {}))
-                out = help_outcome(code, err)
-                if out != "retry":
-                    st = dict(st, signal_day=today)
-                    if out != "cap":
-                        st["signal_cursor_ts"] = max(r["ts"] for r in rows)
-                    if out == "sent":
-                        sent_sigs = [it["signature"] for it in items]
-                    _write_help_state(cfg, st)
+        if st_ok:
+            st, sent_sigs, results = _signal_step(cfg, st, base, today, now, injected)
+        else:
+            results["signal"] = "state-unreadable"   # 박음을 모르는 채 보내지 않는다 — 일일은 보내되 장부는 쓰지 않는다
         if st.get("daily_day") != today:
             if facts is None:
                 results["daily"] = "no-facts"
+            elif not _still_on(cfg):
+                results["daily"] = "off"
             else:
                 code, err = _help_post(dict(base, kind="daily", payload=daily_body(facts, sent_sigs)))
                 results.update(daily=code, **({"daily_error": err} if err else {}))
-                if help_outcome(code, err) != "retry":
+                if help_outcome(code, err) != "retry" and st_ok:
                     st = dict(st, daily_day=today)
                     _write_help_state(cfg, st)
         sent = [k for k, v in results.items() if v in (200, 201)]
@@ -1398,8 +1351,6 @@ NOTICE_VERSION = 3                     # 안내문 판 — 1 = 2026-10-22 원문
                                        #   3 = 1.1.19 끝 문장(「화면 설정 → ‘자동 보고’」 · cysr-1119-s10b AG5n · DESIGN §8-3-1)
                                        #   (TICKET=cysr-counsel-notice ⑤) · 본 판이 이보다 낮으면 앱이 고친 안내를 한 번 더 띄운다(needs_notice) ·
                                        #   ★다시 띄우는 동안에도 보내기는 막지 않는다(help 게이트 = 아무 판이든 본 적 있음 · 이미 보내던 것을 끊지 않는다)
-AUTO_SET_TIMEOUT_S = 30                # `agora counsel on|off` 상한 — 끄기는 첫 원자 쓰기(auto=false + purge_due)로 이미 꺼졌다 ·
-                                       # 그 뒤 도는 판을 기다리다 끊겨도 표식이 남아 다음 판이 지운다(아고라 set_auto 설계)
 
 
 def notice_seen_version(cfg):
@@ -1435,85 +1386,291 @@ def mark_notice_seen(cfg, now=None):
 
 
 def auto_status(cfg):
-    """needs_notice = help 가 보낼 기기(켬 · 가입 없음)인데 지금 판 안내가 아직 안 떴다(옛 판만 본 기기 포함 · ⑤)."""
+    """needs_notice = help 가 보낼 기기(켬)인데 지금 판 안내가 아직 안 떴다(옛 판만 본 기기 포함 · ⑤).
+    ★1.1.22(cysr-1122-agora-path-1202): 「가입 없음」 조건을 지웠다 — 가입했던 기기도 이제 help 로 보내므로 안내를 한 번 본다
+      (안 지우면 그 기기는 안내 창이 영영 안 떠 help 가 notice-pending 으로 영영 안 보낸다 · 관문 면제 없음)."""
     on = auto_enabled(cfg)
     seen_v = notice_seen_version(cfg)
-    joined = os.path.exists(os.path.join(cfg, PARTICIPANT_FILE))
-    return {"auto": on, "notice_seen": seen_v > 0, "needs_notice": on and not joined and seen_v < NOTICE_VERSION}
+    return {"auto": on, "notice_seen": seen_v > 0, "needs_notice": on and seen_v < NOTICE_VERSION}
 
 
-def _agora_counsel(cfg, agora, action):
-    """`agora counsel on|off` 1회(상한 AUTO_SET_TIMEOUT_S · 넘으면 자손째 끝낸다) — 결과는 설정 파일을 다시 읽어 판정한다."""
-    env = dict(os.environ, AGORA_CONFIG_DIR=cfg)
+# ── 신호 줄 정리·끄기 — 1.1.21 까지 동봉 아고라 클라이언트(collector.py 0.1.14)가 하던 일을 같은 규칙으로 옮겼다 ─────────────
+# ★1.1.22(TICKET=cysr-1122-agora-path-1202): 1.1.21 의 tick 은 가입 여부와 무관하게 모든 기기에서 `agora counsel auto` 를 띄웠고,
+#   그 판 맨 앞에서 ① 미룬 지우기(`purge_due`) ② 꺼짐이면 모은 줄 지우기 ③ 모은 줄 정리(_prune)를 했다. 아고라 실행을 빼면 이 셋이
+#   35대 전부에서 사라진다 — 특히 ③이 없으면 signals.jsonl 이 SIGNALS_MAX_BYTES(2MB)에 닿은 뒤 새 신호가 전부 버려진다.
+#   규칙(7일−1시간 · 미래 5분 · 끝 5,000줄 · 형식 판정 · 표식 문서 꼴)은 새로 정하지 않고 옛 클라이언트 글자 그대로다 —
+#   시험 PortedFromClient1122 가 옛 클라이언트(v1.1.21 동봉 zip · git 개체)를 실제로 돌려 바이트 대조한다.
+#   옛 클라이언트만 쓰던 칸(state.json pending·주간 문서·우편함)은 읽는 곳이 없어져 옮기지 않았다.
+SIGNAL_KEEP_S = 7 * 86400 - 3600       # collector.SIGNAL_KEEP = 7일 − 1시간(릴레이 first_seen 창 안쪽 여유)
+SIGNAL_KEEP_LINES = 5000               # collector.SIGNAL_KEEP_LINES
+SIGNAL_FUTURE_S = 300                  # collector.SIGNAL_FUTURE = 5분
+PURGE_DUE_KEY = "purge_due"            # collector.PURGE_DUE_KEY — `auto=false` 와 같은 설정 문서에 원자 기록되는 미룬 지우기 표식
+LEGACY_PURGE_FILE = "purge.due"        # collector.PURGE_DUE(옛 3판 표식 파일 · <설정>/counsel/ 아래) — 남아 있으면 읽고, 지운 뒤 없앤다
+LEGACY_DUE = "legacy"                  # collector.LEGACY_DUE
+
+
+def _ts_epoch(value):
+    """신호 줄 ts → epoch 초 · 형식 밖·없는 날짜·0000년 = None(mail._ts_ok 와 같은 경계)."""
+    if type(value) is not str or not TS_RE.match(value) or value.startswith("0000"):
+        return None
     try:
-        proc = subprocess.Popen([sys.executable, agora, "counsel", action], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
-                                start_new_session=(os.name != "nt"), **NOWIN)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _signal_row_ok(row):
+    """mail.signal_row_ok 와 같은 판정(ts 는 실제 있는 시각까지)."""
+    return (type(row) is dict and _ts_epoch(row.get("ts")) is not None and row.get("source") in SIGNAL_SOURCES
+            and all(type(row.get(k)) is str and rx.match(row[k]) for k, rx in
+                    (("op", OP_RE), ("error_code", ERROR_CODE_RE), ("version", VERSION_RE), ("os", OS_RE))))
+
+
+def _raw_signal_lines(path):
+    """collector._signal_lines 와 같은 원문 줄 — BOM 떼고 · 줄끝 CR 떼고 · 빈 줄 버림 · 파일 없음 = [] · ★읽기 실패 = None(옛 클라이언트는 []
+    였다 — 그러면 정리가 「빈 파일」로 읽고 실제 줄을 덮어 지웠다 · codex 4R · 규칙(7일·5,000줄)이 아니라 실패 처리만 다름)."""
+    if not os.path.exists(path):
+        return []
     try:
-        proc.wait(timeout=AUTO_SET_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None                            # ★codex 4R: 읽기 실패 = None(빈 것과 가름) — 정리가 빈 것으로 읽고 파일을 비우던 자리
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n") if ln.strip()]
+
+
+def _replace_text(path, body):
+    tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(body)
+    os.replace(tmp, path)
+
+
+def prune_signals(cfg, now=None, wait_s=LOCK_WAIT_S):
+    """모은 줄 정리(collector._prune 와 같은 규칙) — 형식 밖 · 7일−1시간 지난 줄 · 5분 넘게 미래인 줄을 버리고 끝 5,000줄만.
+    잠금(signals.lock 0번 바이트) 안 · 같은 바이트면 쓰지 않는다. 버린 줄 수 · 잠금을 못 잡으면 None(다음 판이 한다)."""
+    now = time.time() if now is None else now
+    path = _counsel(cfg, SIGNALS_FILE)
+    if not os.path.exists(path):
+        return 0
+    fh = _acquire(_counsel(cfg, SIGNALS_LOCK), wait_s)
+    if fh is None:
+        return None
+    try:
+        lines = _raw_signal_lines(path)
+        if lines is None:
+            return None                        # 읽기 실패 — 아무것도 안 고친다(다음 판)
+        if not lines:
+            return 0                           # 빈 것으로 읽힘(잠금 안 exists 일시 False 등) = 쓰지 않는다(815 J2 · 덮어 지움 0)
+        kept = []
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if not _signal_row_ok(row):
+                continue
+            t = _ts_epoch(row["ts"])
+            if t < now - SIGNAL_KEEP_S or t > now + SIGNAL_FUTURE_S:
+                continue
+            kept.append(raw)
+        kept = kept[-SIGNAL_KEEP_LINES:]
+        body = "".join(raw + "\n" for raw in kept)
         try:
-            proc.wait(timeout=REAP_TIMEOUT_S)
-        except (OSError, subprocess.SubprocessError):
+            with open(path, "rb") as f:
+                same = f.read() == body.encode("utf-8")
+        except OSError:
+            same = not kept
+        if not same:
+            _replace_text(path, body)
+        return len(lines) - len(kept)
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+def _truncate_signals(cfg):
+    """모은 줄 비우기 — ★부르는 쪽이 signals.lock 을 쥔 채."""
+    path = _counsel(cfg, SIGNALS_FILE)
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, "w", encoding="utf-8", newline="\n"):
             pass
 
 
-def _write_off(cfg):
-    """클라이언트 없이 끈다 — 아고라 `_write_auto(on=False, due=…)` 와 같은 두 칸(`auto=false` · `purge_due`)만 고친다
-    (다른 칸 그대로 · 원자). 못 읽는 설정은 덮어쓰지 않는다(그 자체로 이미 꺼짐 — auto_enabled 규칙)."""
+def _under_signals_lock(cfg, fn, wait_s=LOCK_WAIT_S):
+    """signals.lock(0번 바이트)을 쥔 채 fn() — 못 잡으면 None. 쓰는 쪽(write_signals)·정리·지우기·켜기/끄기가 이 한 잠금으로 줄 선다
+    (옛 클라이언트는 run.lock 으로 지우기·켜기를 줄 세웠다 — 팩에는 오래 도는 판이 없어 신호 잠금 하나로 같은 순서를 지킨다 · codex 1R ①③)."""
+    _mkcounsel(cfg)
+    fh = _acquire(_counsel(cfg, SIGNALS_LOCK), wait_s)
+    if fh is None:
+        return None
+    try:
+        return fn()
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+def purge_signals_if_off(cfg, wait_s=LOCK_WAIT_S):
+    """꺼진 동안 모은 줄을 버린다(collector.run 의 꺼짐 갈래 — 몰아 보내기 0). ★잠금 안에서 꺼짐을 **다시** 본다 — 판이 꺼짐을 본 뒤
+    그새 켜기가 끝나고 새 줄이 붙었으면 지우지 않는다(codex 1R ① 같은 꼴). 지웠으면 True · 켜져 있었으면 False · 잠금 실패 None."""
+    if not os.path.exists(_counsel(cfg, SIGNALS_FILE)):
+        return True
+
+    def go():
+        if auto_enabled(cfg):
+            return False
+        _truncate_signals(cfg)
+        return True
+    return _under_signals_lock(cfg, go, wait_s)
+
+
+def _read_config(cfg):
+    """(문서, 읽힘) — 파일 없음 = ({}, True) · 못 읽음·객체 아님 = (None, False)."""
     path = os.path.join(cfg, "config.json")
-    doc = {}
-    if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as f:
-                doc = json.load(f)
-        except (OSError, ValueError):
-            return
-        if type(doc) is not dict:
-            return
+    if not os.path.exists(path):
+        return {}, True
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return None, False
+    return (doc, True) if type(doc) is dict else (None, False)
+
+
+def due_token(cfg):
+    """미룬 지우기 표식(collector.due_token 과 같은 규칙) — 설정 `counsel.purge_due`(빈 글자 아닌 문자열) · 없으면 옛 표식 파일이면 "legacy" ·
+    둘 다 없으면 None · ★못 읽는 설정(또는 counsel 칸이 객체 아님) = "legacy"(지우기 쪽 · 발신 0)."""
+    doc, ok = _read_config(cfg)
+    sec = doc.get("counsel", {}) if ok else None
+    if type(sec) is not dict:
+        return LEGACY_DUE
+    tok = sec.get(PURGE_DUE_KEY)
+    if type(tok) is str and tok:
+        return tok
+    return LEGACY_DUE if os.path.exists(_counsel(cfg, LEGACY_PURGE_FILE)) else None
+
+
+def _write_auto(cfg, on, due=None, expect_due=None):
+    """collector._write_auto 와 같은 꼴 — `counsel` 칸만 고친다(다른 칸 그대로 · 원자) · on None = auto 그대로 · due = 표식을 함께 적는다 ·
+    expect_due = 지금 표식이 그 값일 때만 고치고 표식을 뺀다. 못 읽는 설정 = 고치지 않음(그 자체로 이미 꺼짐). 쓴 경로 또는 None."""
+    doc, ok = _read_config(cfg)
+    if not ok:
+        return None
     sec = dict(doc["counsel"]) if type(doc.get("counsel")) is dict else {}
-    sec["auto"] = False
-    sec["purge_due"] = secrets.token_hex(8)   # 아고라 PURGE_DUE_KEY — 클라이언트가 생기면 모은 줄을 먼저 지운다(몰아 보내기 0)
+    if expect_due is not None:
+        if due_token(cfg) != expect_due:
+            return None
+        sec.pop(PURGE_DUE_KEY, None)
+        if expect_due == LEGACY_DUE:
+            try:
+                os.remove(_counsel(cfg, LEGACY_PURGE_FILE))
+            except OSError:
+                pass
+    if on is not None:
+        sec["auto"] = on
+    if due is not None:
+        sec[PURGE_DUE_KEY] = due
     doc["counsel"] = sec
     os.makedirs(cfg, mode=0o700, exist_ok=True)
+    path = os.path.join(cfg, "config.json")
     tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(4))
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
     os.replace(tmp, path)
+    return path
+
+
+CONFIG_LOCK = "config.lock"            # <설정>/counsel/ 아래 · 설정 문서(config.json) 읽기-확인-쓰기를 한 줄로(codex 2R ③ — 끄기의 잠금 밖 쓰기 제거)
+CONFIG_LOCK_WAIT_S = 60.0              # 쥐는 쪽은 설정 한 장 읽고 쓰는 동안만 쥔다(밀리초) — 넉넉히 기다린다
+
+
+def _under_config_lock(cfg, fn, wait_s=CONFIG_LOCK_WAIT_S):
+    _mkcounsel(cfg)
+    fh = _acquire(_counsel(cfg, CONFIG_LOCK), wait_s)
+    if fh is None:
+        return None
+    try:
+        return fn()
+    finally:
+        _unlock(fh)
+        fh.close()
+
+
+def _settle_body(cfg, tok, on=None):
+    """★signals.lock · config.lock 을 둘 다 쥔 채 — 표식이 **아직 tok 일 때만** 줄을 비우고 표식을 뺀다(on True = 같은 쓰기에서 켬 · collector
+    `_write_auto(on=True, expect_due=tok)` 와 같은 한 번 쓰기). 표식이 그새 바뀌었으면(다른 켜기가 끝냄·새 끄기) 아무것도 안 하고 False —
+    옛 표식으로 새 줄을 지우지 않는다(codex 1R ①) · 새 끄기 위로 켜지 않는다(codex 1R ③ · 2R ③)."""
+    if due_token(cfg) != tok:
+        return False
+    _truncate_signals(cfg)
+    if tok == LEGACY_DUE and on is None:       # collector._clear_due — 옛 표식은 파일만 없앤다(설정은 안 쓴다)
+        try:
+            os.remove(_counsel(cfg, LEGACY_PURGE_FILE))
+        except OSError:
+            pass
+        return True
+    return _write_auto(cfg, on, expect_due=tok) is not None
+
+
+def _settle_due_locked(cfg, tok, on=None):
+    """signals.lock 을 쥔 쪽이 부른다 — config.lock 을 더 쥐고 _settle_body. 잠금 순서 = 언제나 signals → config(거꾸로 쥐는 곳 0)."""
+    return bool(_under_config_lock(cfg, lambda: _settle_body(cfg, tok, on)))
+
+
+def _finish_due(cfg, tok, wait_s=LOCK_WAIT_S):
+    """미룬 지우기를 끝낸다 — 줄을 지운 **뒤에만** 표식을 뺀다(collector 와 같은 순서). 끝냈으면 True."""
+    return bool(_under_signals_lock(cfg, lambda: _settle_due_locked(cfg, tok), wait_s))
 
 
 def set_auto(cfg, on):
-    """「상담소 켜기/끄기」 — 끄기 = 보내기·신호 쓰기·일일 측정·재시도 전부 멈춤(`auto=false`) + 모은 줄 지우기(아고라 몫).
-    끄기는 언제나 끈다(클라이언트 없음·실패 = 팩이 같은 두 칸) · 켜기는 클라이언트가 켰을 때만(못 켜면 꺼진 채 `no-client`)."""
-    ensure_client(cfg)
-    agora = os.path.join(cfg, "lib", "bin", "agora")
-    has_client = os.path.isfile(agora)
-    if has_client:
-        _agora_counsel(cfg, agora, "on" if on else "off")
-    if not on and auto_enabled(cfg):
-        try:
-            _write_off(cfg)
-        except OSError:
-            pass
+    """「자동 보고 켜기/끄기」 — 끄기 = 보내기·신호 쓰기·일일 측정·재시도 전부 멈춤(`auto=false`) + 모은 줄 지우기.
+    ★1.1.22(cysr-1122-agora-path-1202): 동봉 클라이언트(`agora counsel on|off`)를 부르지 않는다 — 같은 일을 팩이 같은 꼴로 한다
+      (collector.set_auto: 끔 + 표식을 한 문서에 원자 기록 → 지운 뒤 표식 뺌 · 켬 = 표식이 남았으면 지우기를 끝낸 뒤에만 켠다).
+      옛 클라이언트가 쓴 설정(auto·purge_due · 다른 칸)은 같은 칸이라 그대로 이어진다. 못 읽는 설정 = 덮어쓰지 않는다(꺼짐으로 본다)."""
+    err = None
+    try:
+        if on:
+            def body():                        # signals.lock + config.lock 안 — 확인과 쓰기 사이에 끄기가 끼지 못한다
+                if not _read_config(cfg)[1]:
+                    _truncate_signals(cfg)         # collector: 못 읽는 설정 = 표식 있음 → 지우기는 하고 켜지 않는다(설정은 안 고친다)
+                    return "config"
+                tok = due_token(cfg)
+                if tok is None:
+                    return _write_auto(cfg, True) is not None or "config"
+                return _settle_body(cfg, tok, on=True) or "purge-pending"
+
+            def turn_on():
+                r = _under_config_lock(cfg, body)
+                return "purge-pending" if r is None else r
+            r = _under_signals_lock(cfg, turn_on)
+            if r is None:
+                err = "purge-pending"          # 잠금을 못 잡았다 — 켜지 않는다(옛 줄 몰아 보내기 0)
+            elif r is not True:
+                err = r
+        else:
+            tok = secrets.token_hex(8)
+
+            # ① 끔 + 표식을 config.lock 안 한 번 쓰기(끄기는 언제나 끈다 — 신호 잠금을 기다리지 않는다) ② 줄 지우기·표식 빼기는
+            #   signals.lock → config.lock 순서로(못 잡으면 표식이 남아 다음 tick 이 지우고 · 그동안 help 는 안 보낸다).
+            # ★codex 3R ⑶ · master#acef42a6: 설정 잠금을 못 잡으면 **끄지 못한 것으로 실패**한다(잠금 없이 쓰는 마지막 수단 삭제 —
+            #   멈춰 있던 옛 켜기가 그 위를 조용히 덮을 수 있었다). 화면 = 「지금은 끄지 못했어요」 + 다시 누르라는 안내.
+            if _under_config_lock(cfg, lambda: _write_auto(cfg, False, due=tok)) is None:
+                err = "busy"
+            else:
+                _finish_due(cfg, tok)
+    except OSError:
+        err = err or "io"
     res = auto_status(cfg)
-    if on and not res["auto"] and not has_client:
-        res["error"] = "no-client"
-    log_event(cfg, "auto-set", want="on" if on else "off", auto=res["auto"], client=has_client)
+    if on and not res["auto"]:
+        res["error"] = err or "config"
+    elif not on and res["auto"]:
+        res["error"] = err or "busy"           # 끄지 못했다(설정 잠금 실패 등) — 앱이 「지금은 끄지 못했어요」를 보인다
+    log_event(cfg, "auto-set", want="on" if on else "off", auto=res["auto"])
     return res
-
-
-def agora_timeout(elapsed):
-    """agora 에 줄 시간(정수 초) = (한 판 상한 540 − 끝내기 몫 40 = 500) − 지금까지 쓴 시간(내림) · 남은 몫 < 30초면 None(띄우지 않는다).
-    ★리뷰 3R ⑦ — 옛 「바닥 30초」는 남은 몫보다 크게 줘서 한 판이 540초를 넘었다.
-    ★리뷰 3R ④ 4판 — 시간 초과 뒤 taskkill(≤30) + communicate(≤10)도 540 안이어야 한다 · 불변식 = 경과 + 반환값 ≤ 500
-    (= 경과 + 반환값 + 끝내기 몫 ≤ 540). 경과는 Popen **직전**에 잰다(띄우는 시간도 몫 안 — tick 의 deadline)."""
-    remaining = int(TICK_CAP_S - KILL_BUDGET_S - elapsed)
-    if remaining < AGORA_MIN_TIMEOUT_S:
-        return None
-    return remaining
 
 
 def _kill_group(proc):
@@ -1539,55 +1696,31 @@ def _kill_group(proc):
 
 
 def tick(cfg=None):
-    t0 = time.monotonic()
+    """스케줄 잡 `agora-counsel`(30분 · 잡 이름은 일정 원장·사용자 설정과 엮여 그대로 둔다)의 한 판.
+    ★1.1.22(TICKET=cysr-1122-agora-path-1202): 아고라 길을 뺐다 — 동봉 클라이언트 설치(ensure_client)·`agora counsel auto` 실행·
+      그 판 nonce 0. 순서 = ① 미룬 지우기(purge_due) ② 꺼짐이면 모은 줄 지우기 · 켬이면 정리(①②③ = 1.1.21 까지 아고라 클라이언트가
+      판 맨 앞에서 하던 것 · 같은 규칙) ③ 일일 사실이 필요하면 측정 ④ help(모든 기기의 하루 1통). 결과 = tick.log 한 줄."""
     cfg = cfg or config_dir()
-    # ★리뷰 3R ② 4판 — 그 판 1회용 nonce. facts.json 에 싣고 argv 로도 넘긴다(언제나). 쓰기가 실패하면 디스크에 남은
-    #   옛 facts.json(cutoff 가 아직 2시간 안이라 신선해 보여도)은 다른 nonce 라 아고라가 사실 없음으로 거절한다.
-    nonce = secrets.token_hex(16)
-    ensure_client(cfg)
+    pruned = None
+    try:
+        tok = due_token(cfg)
+        if tok is not None:
+            _finish_due(cfg, tok)                    # 지운 뒤에만 표식을 뺀다 · 잠금을 못 잡으면 다음 판(그동안 help 는 보내지 않는다)
+        if not auto_enabled(cfg):
+            purge_signals_if_off(cfg)                # collector.run — 꺼짐이면 모은 줄을 지운다(다시 켤 때 몰아 보내기 0)
+        else:
+            pruned = prune_signals(cfg)
+    except Exception as e:                           # codex 1R ⑥ — 정리 실패도 tick.log 에 남기고 help 는 그대로 간다
+        log_event(cfg, "tick", result="housekeeping-error", why=type(e).__name__)
     if _daily_due(cfg):
         try:
-            ok = write_facts(cfg, nonce=nonce) is not None and os.path.isfile(_counsel(cfg, FACTS_FILE))
+            ok = write_facts(cfg) is not None and os.path.isfile(_counsel(cfg, FACTS_FILE))
         except Exception:
             ok = False
-        if not ok:   # ★그래도 agora 는 돈다(신호·주간) — 이 판 nonce 의 facts 가 없으니 아고라가 일일을 거절한다 · 팩은 완료 표식 0
-            log_event(cfg, "tick", result="facts-failed", note="agora runs anyway; daily refused without fresh facts")
-    help_report(cfg)   # ★agora 유무 판정보다 앞 — 클라이언트가 없는(no-client) 기기도 보낸다 · 몫 ≤ 3초 × 2통
-    agora = os.path.join(cfg, "lib", "bin", "agora")
-    if not os.path.isfile(agora):
-        log_event(cfg, "tick", result="no-client")
-        return "no-client"
-    env = dict(os.environ)
-    key = os.path.join(cfg, "id_ed25519")
-    if not env.get("AGORA_SIGNING_KEY") and os.path.isfile(key):
-        env["AGORA_SIGNING_KEY"] = key
-    argv = [sys.executable, agora, "counsel", "auto", "--facts", _counsel(cfg, FACTS_FILE), "--facts-nonce", nonce]
-    spawn_at = time.monotonic()                      # ★Popen 직전 — 띄우는 시간도 agora 몫(≤500) 안에서 센다
-    elapsed = spawn_at - t0
-    timeout = agora_timeout(elapsed)
-    if timeout is None:
-        log_event(cfg, "tick", result="no_time", elapsed_s=int(elapsed))
-        return "no_time"
-    deadline = spawn_at + timeout                    # t0 + 경과 + 몫 ≤ t0 + 500
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=env, start_new_session=(os.name != "nt"), **NOWIN)
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        log_event(cfg, "tick", result="error", why=type(e).__name__)
-        return "error"
-    try:
-        out, err = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))   # 남은 몫 = 띄운 뒤 다시 잰 값
-    except subprocess.TimeoutExpired:
-        how = _kill_group(proc)                      # 윈 ≤ TASKKILL_TIMEOUT_S
-        try:
-            proc.communicate(timeout=REAP_TIMEOUT_S)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
-        log_event(cfg, "tick", result="timeout", timeout_s=timeout, killed=how)
-        return "timeout"
-    tail = (out or b"").decode("utf-8", errors="replace").strip()[-300:]
-    err = (err or b"").decode("utf-8", errors="replace").strip()[-300:]
-    log_event(cfg, "tick", result="ran", rc=proc.returncode, out=tail, err=err)
+        if not ok:   # 표식 0 — 다음 판이 다시 잰다(help 는 그날 facts 가 없으면 일일을 보내지 않는다 · no-facts)
+            log_event(cfg, "tick", result="facts-failed")
+    res = help_report(cfg)
+    log_event(cfg, "tick", result="ran", help=res, **({"pruned": pruned} if pruned else {}))
     return "ran"
 
 
@@ -1609,8 +1742,6 @@ def main(argv=None):
             write_signal(_arg(argv, "--source") or "", _arg(argv, "--op") or "", _arg(argv, "--error-code") or "")
         elif verb == "facts":
             write_facts()
-        elif verb == "ensure-client":
-            ensure_client()
         elif verb == "tick":
             tick()
         elif verb in ("auto-status", "auto-set", "notice-seen"):   # 앱 단추 동사 — JSON 한 줄(cysr-1110-counsel-off)

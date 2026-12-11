@@ -6,6 +6,7 @@
 // 글은 전부 textContent(명령 원문·마스터 글에 HTML 해석 0).
 
 import type { ChatCore } from "../core";
+import { redactForDisplay } from "../../redact"; // (1122 E#3 · master#40942bcc) 명령 원문의 비밀값 꼴 = [가림](좌석 줄 툴팁과 같은 함수)
 import { ALLOW_AT_WORK_MSG, allowReady, ASK_WAIT_NOTE, bandLabel, bandNeed, boundOf, canAllowDirect, swapBlocked, SWAP_LINE, SWAP_NOTE, type BandItem, type StallWhy } from "../judge/confirms";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -176,8 +177,8 @@ export function createBand(act: ChatCore, ui: BandUi): BandHandle {
     box.append(tog);
     if (open) {
       const d = el("div", "cvb-detail");
-      d.append(el("div", "cvb-dl", "무엇을 하려는지(도우미 화면의 명령 원문 그대로):"));
-      d.append(el("pre", "cvb-cmd", a.command || a.excerpt));
+      d.append(el("div", "cvb-dl", "무엇을 하려는지(도우미 화면의 명령 원문 · 비밀번호·열쇠처럼 보이는 곳은 [가림]):"));
+      d.append(el("pre", "cvb-cmd", redactForDisplay(a.command || a.excerpt)));
       if (a.readonly) d.append(el("div", "cvb-ro", `기계 추정(근거 아님): ${a.readonly}`));
       d.append(el("div", "cvb-why", "왜: 왜 하는지는 도우미 화면에 없어요 · 마스터를 깨워 물어보세요."));
       if (a.truncated) {

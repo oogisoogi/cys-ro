@@ -103,7 +103,9 @@
 | `skill:narrated-motion` | 스킬 | 본부·로컬↗·좌석↗ | 우리 제작(11-11) · 원작 kstost/script-to-motion(MIT · 원리만 · 코드 우리 재작성) | 없음 | 넣음 | 상 | 대본·주제 한 줄 → 무료 음성 설명 영상 · 유료 API 0 · 개인 경로·호칭 일반화 + seek_render 경로 수정(SR A12) 필요 |
 | `skill:nlm-skill` | 스킬 | 본부 | 바깥 · notebooklm-mcp-cli(MIT · jacob-bd) 가 `nlm skill install` 로 배포 | 없음 | 링크 | 중 | 상류 도구가 자기 판에 맞춰 설치·갱신 — 동봉하면 nlm 판과 어긋남 · notebook-source-pack 팩 판에 「없으면 `nlm skill install claude-code`」 1줄 |
 | `skill:notebook-source-pack` | 스킬 | 본부 | 우리 제작(11-20) · nlm CLI(notebooklm-mcp-cli MIT · 비공식) 위 절차 | 없음 | 넣음 | 중 | 자료 모아 분석에 결정적 · nlm 로그인(사람 1회)·구글 업로드 개인정보 장벽(스킬이 경고 내장) · nlm 은 팩 preflight C20 이 이미 설치·핀(0.10.0) |
+| `skill:portrait-cutout` | 스킬 | 본부↗ | 우리 제작(팩 정본 · asset:portrait-cutout/* 줄과 같은 것) | 있음 | 팩에있음 | 중 | 판 대조: 본부 링크 = 설치 팩 · 설치본↔저장소 diff 0 → 갱신 대상 0(12-04 실측) |
 | `skill:ppt-design-system` | 스킬 | 본부·로컬↗·좌석↗ | 우리 제작(10-27 · 11-01) · 헤이디 PPT 지침 = 우리 말 요약 동봉(원문 미동봉 · 출처 = 지은이·제목·공개 영상 · THIRD_PARTY) | 없음 | 넣음 | 중 | 기존 PPT 몇 개가 있어야 제 몫 · 도구는 표준 라이브러리만 · 교회 덱·견본 0 반입(11-06 수용분 그대로) |
+| `skill:ppt-styles` | 스킬 | 본부↗ | 우리 제작(팩 정본 · asset:ppt-styles 줄과 같은 것) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 · 설치본↔저장소 diff 0 → 갱신 대상 0(12-04 실측) |
 | `skill:rhwp-edit` | 스킬 | 본부↗·좌석↗ | 바깥 · NomaDamas/k-skill(MIT · THIRD_PARTY.md) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 한글 문서 고치기 — 국내 사용자 필수 |
 | `skill:sandbox-sdk` | 스킬 | 본부 | 바깥 · cloudflare/skills(Apache-2.0 · github.com/cloudflare/skills · 상류 11-17 갱신 · 이 맥 사본 08-03) | 없음 | 링크 | 하 | 바깥 원본 링크만 — 라이선스상 재배포는 가능하나 상류가 수시로 바뀌어(이름 바뀜·스킬 추가) 동봉하면 곧 낡음 · 산출물 스킬 아님 · 설치 = `npx skills add cloudflare/skills` · Cloudflare 계정·개발 용어 장벽 |
 | `skill:scene-cut` | 스킬 | 본부↗·좌석↗ | 우리 제작(팩 정본) | 있음 | 팩에있음 | 중 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 「무음 잘라 줘」로 쓰임 · ffmpeg 무료 |
@@ -148,6 +150,7 @@
 | `asset:motion-graphics-prompt/source-*` | 원문 | 본부 자산 | 바깥 영상 자막·노션 덩어리·카탈로그 | — | 전용 | — | 바깥 재배포 불가 |
 | `asset:motion-graphics-prompt/examples` | 견본 | 본부 자산 | 우리 제작(sample-seek.html) | — | 전용 | — | 스킬 팩 판에 견본 별도 동봉(11-06) · 본부 원본은 이력 |
 | `asset:motion-graphics-prompt/skill-draft-script-to-motion` | 스킬 초안 | 본부 자산 | narrated-motion 원본·이력 | — | 전용 | — | 설치본 skill:narrated-motion 이 정본 — 초안은 이력 |
+| `asset:motion-graphics-prompt/effects-50` | 카탈로그+낱장 | 본부 자산 | 우리 제작 카탈로그 · 바깥 영상에서 온 낱장(frames)·원자료(raw) 포함(15MB) | — | 전용 | — | 바깥 재배포 근거 없음 · 팩 스킬 SKILL.md 가 가리키지 않음 · catalog.md 글만 뽑아 넣을지는 다음 판 카드 |
 | `asset:ppt-design-system/tools` | 도구 | 본부 자산 | 우리 제작(pptx_design_extract.py) | — | 넣음 | 중 | ppt-design-system 스킬 동봉분(11-06 수용) |
 | `asset:ppt-design-system/SOURCE-heidi-guideline.md` | 원문 | 본부 자산 | 헤이디 지침 — 원문 미동봉 · 우리 말 요약(⑶) | — | 넣음-자료 | — | 원문 대신 우리 말 요약을 ppt-design-system/references/heidi-guideline.md 로 동봉(11-20 공개 후보 D2 · THIRD_PARTY 고지 · 출처 = 지은이·제목·공개 영상) |
 | `asset:ppt-design-system/decks` | 덱 | 본부 자산 | 교회·당회 내부 덱 | — | 전용 | — | 교회 내부 자료 |
@@ -160,6 +163,7 @@
 | `asset:design-default-slots` | 지침 초안+도구 | 본부 자산 | 우리 제작(11-18) · 코드깎는노인 영상 근거 | — | 전용 | 중 | README 스스로 「초안·적용 전 · 도구는 필수 아님」 — 확신도 상 미달 · 적용 확정 뒤 넣음 후보 |
 | `asset:ui-terms-24` | 용어 사전 | 본부 자산 | 우리 표(⑶ 재작성) · 영상 화면·원본 = 재배포 금지 | — | 넣음-자료 | 상 | 왕초보의 UI 용어 장벽을 바로 낮춤 · README 표만(캡처·영상·교인 줄 0) → appbuild-screen-spec/references/ui-terms-24.md 로 동봉(master#fda41d2f D1) |
 | `asset:video-knowledge` | 지식 카드 60+INDEX | 본부 자산 | 바깥 영상 파생(⑶) · 일부 개인 언급 | — | 전용 | 하 | master 영상 검토 지식 — 재배포 근거 없음 · 말로 시키면 되는 지식 |
+| `asset:tool-ab-trial-template.md` | 양식 | 본부 자산 | 우리 제작(11-26 · 도구 채택 A/B 시험 서식) | — | 전용 | 하 | 본부 운영 서식(도구 채택 판정) — 초보 유익 낮음 |
 | `asset:video-production/tools` | 도구 6+README | 본부 자산 | 우리 제작(11-14 · 1회 실행) | — | 전용 | 하 | 확신도 상 미달 — screening_master 기본값이 납품 기준과 다름·screening_qc 검은 화면 미판정(SR:132 미해소) · 옮길 자리 미정(SR B7) · 결함 고친 뒤 넣음 후보 |
 | `asset:video-production/quality-standard` | 기준+측정기 | 본부 자산 | 우리 제작(11-15) · 바깥 출처 S1~S21 인용 원문 | — | 전용 | 하 | 11-20 개정 진행 중(STANDARD.md.bak-20261120) · sources 바깥 원문 · .venv 104MB |
 | `asset:video-production/kinds` | 문서 | 본부 자산 | 교회 영상 종류 | — | 전용 | — | 교회 내부 |

@@ -15,6 +15,14 @@ export const PEEK_HISTORY_REPLAY = true;
 export const PEEK_AUTOREPLY_PASS = false;
 /** 배율 아래 글자가 이보다 작아지지 않게 — 더 줄여야 하면 배율을 여기서 멈추고 칸 안 가로 스크롤. */
 export const PEEK_MIN_FONT_PX = 11;
+/**
+ * ★(TICKET=cysr-1122-ui-main · D①) 키우기 갈래 — 좌석 PTY 가 칸보다 좁으면(작업 화면에서 여러 칸으로 나뉜 좌석) 칸 폭에 맞춰 **키운다**(PTY·글자 크기 설정 불변 · CSS 배율만).
+ * 윈 1.1.21 실기 11-28 17:5x: 칸 1200 에 xterm 324px(1/3) · 맥 VM 1.1.21 복제본 12-02: 40열 좌석이 칸 절반. 원인 = 종전 k = min(1, …) 가 줄이기만 했다(1.1.20 과 코드 같음 = 퇴행 아님).
+ * false = 종전 그대로(줄이기만).
+ */
+export const PEEK_UPSCALE = true;
+/** 키울 때 글자가 이보다 커지지 않게 — 대화 화면 본문 글자 크기(views.css .cv-peek font-size 18px)와 같다(시험이 맞춘다). */
+export const PEEK_MAX_FONT_PX = 18;
 /** 창 폭이 이보다 크면 오른쪽 칸 · 이하면 대화 칸 위 덮개(대화 칸을 좁히지 않음 · C-05) — 값 = views.css `@media (min-width: 1411px)`·`(max-width: 1410px)` 와 같다(시험이 맞춘다). */
 export const PEEK_WIDE_MIN_PX = 1410; // (master#048a4917) 1300 → 1410 — 1301~1410 창에서 대화 칸이 600px 아래(rail 320 + 보기 칸 바닥 480)였다 · 이제 모든 폭 ≥ 600
 /** 배율을 못 건 프레임(폭 0·NaN) 뒤 다시 재는 횟수 상한. */
@@ -53,10 +61,27 @@ export interface PeekScale {
 
 const pos = (v: number): boolean => typeof v === "number" && Number.isFinite(v) && v > 0;
 
-/** k = min(1, 칸 안쪽 폭 / termHost 폭) · 글자가 PEEK_MIN_FONT_PX 아래면 그 바닥에서 멈춤 · 재기가 0·NaN·∞ 면 k = 1(배율 0) + 가로 스크롤. */
-export function peekScale(innerW: number, hostW: number, fontSize: number, enabled: boolean = PEEK_SCALE): PeekScale {
+/**
+ * k = min(1, 칸 안쪽 폭 / termHost 폭) · 글자가 PEEK_MIN_FONT_PX 아래면 그 바닥에서 멈춤 · 재기가 0·NaN·∞ 면 k = 1(배율 0) + 가로 스크롤.
+ * (D①) 칸이 더 넓으면 키운다 = min(칸 폭 / termHost 폭 · 칸 높이 / termHost 높이 · PEEK_MAX_FONT_PX / 글자) — 높이를 모르면 높이 상한 없음 · 글자를 모르면 키우지 않음 ·
+ *   키우기는 칸 안에 다 들어갈 때만이라 가로 스크롤 0 · 높이 상한이 있어 맨 아래(최신 출력)가 칸 밖으로 밀리지 않는다.
+ */
+export function peekScale(
+  innerW: number,
+  hostW: number,
+  fontSize: number,
+  enabled: boolean = PEEK_SCALE,
+  innerH: number = NaN,
+  hostH: number = NaN,
+  upscale: boolean = PEEK_UPSCALE,
+): PeekScale {
   if (!pos(innerW) || !pos(hostW)) return { k: 1, scroll: true, ok: false };
   if (!enabled) return { k: 1, scroll: hostW > innerW, ok: true };
+  if (upscale && hostW < innerW && pos(fontSize)) {
+    let up = Math.min(innerW / hostW, PEEK_MAX_FONT_PX / fontSize);
+    if (pos(innerH) && pos(hostH)) up = Math.min(up, innerH / hostH);
+    if (up > 1) return { k: up, scroll: false, ok: true };
+  }
   let k = Math.min(1, innerW / hostW);
   if (pos(fontSize) && fontSize * k < PEEK_MIN_FONT_PX) k = Math.min(1, PEEK_MIN_FONT_PX / fontSize);
   if (!pos(k)) return { k: 1, scroll: true, ok: false };

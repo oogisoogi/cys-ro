@@ -1,13 +1,13 @@
 // autoarrange.test.ts — 창 열기·닫기 자동 좌우 균등(TICKET=v116-auto-equalize · 오너 지시 2026-09-25 05:2x).
 //
 // ★이 스위트가 재야 하는 것:
-//   ⑴좌열(master·cso)의 화면 몫과 위아래 비율이 열기·닫기를 지나도 **입력 트리 값 그대로**인가(오너 ①).
+//   ⑴좌열(master · 12-07 개정 전에는 master·cso 위아래)의 화면 몫이 열기·닫기를 지나도 **입력 트리 값 그대로**인가(오너 ①).
 //   ⑵그 밖의 좌석은 「기둥」(칸 하나 또는 위아래로 쌓인 묶음)끼리만 좌우 균등인가 — 사람이 위아래로 나눈 것은 그대로
 //     (v2 · 박사님 결정 09-25 14:1x 「사용자가 임의로 세로로 정렬한 것들도 그대로 유지 · 오직 워커 페인들의 좌우폭만 균등」).
 //   ⑶좌석 집합 보존 — 결과 sid 집합 = (입력 − remove) ∪ add. 빠지면 「살아 있는데 안 보이는 좌석」(4군 ④).
 //   ⑷재현된 세 결함(R1 HQ 첫 배치 뒤 재배치 멈춤 · R2 닫기 형제 독차지 · R3 새 창 0.5)이 이 함수로 사라지는가.
 import { describe, it, expect } from "bun:test";
-import { autoArrange, arrangeWithoutRoles, migrateOldDefaultShare, formationLayout, defaultLeftShare, LEFT_SHARE_DEFAULT, LEFT_MIN_COLS, LEFT_SHARE_MAX, OLD_DEFAULT_SHARES, MASTER_CSO_RATIO, RULE_TOL, DRAG_MIN, DRAG_MAX, type LayoutNode, type Seat } from "./formation";
+import { autoArrange, arrangeWithoutRoles, migrateOldDefaultShare, formationLayout, defaultLeftShare, LEFT_SHARE_DEFAULT, LEFT_MIN_COLS, LEFT_SHARE_MAX, OLD_DEFAULT_SHARES, RULE_TOL, DRAG_MIN, DRAG_MAX, type LayoutNode, type Seat } from "./formation";
 const leftColumnShare = (_n: number) => LEFT_SHARE_DEFAULT; // (박사님 결정 14:5x) 옛 규칙 함수 자리 — 기본 폭은 워커 수와 무관한 상수
 
 const P = (sid: number): LayoutNode => ({ type: "pane", sid });
@@ -52,7 +52,10 @@ function evenUnits(t: LayoutNode, skipLeft = false) {
 const roles = (xs: [number, string | null][]) => new Map<number, string | null>(xs);
 const seats = (xs: [number, string | null][]): Seat[] => xs.map(([sid, role]) => ({ sid, role }));
 const W = (...ids: number[]) => ids.map((i): [number, string] => [i, "worker"]);
-const HQ: [number, string][] = [[1, "master"], [2, "cso"]];
+// ★(TICKET=cysr-1122-cso-seat · 박사님 결정 12-07 「마스터 아래가 아니다. 독립 워커 자리를 부여하자.」) 좌열 = master 하나.
+//   이 스위트의 좌열 기제(사람 폭 보존·깊은 길·표지·기둥) 시험은 좌열 = P(1) 로 옮겼다(옛 좌열 = master:cso 위아래 4:1).
+//   cso 의 새 자리(워커 줄 맨 오른쪽 · 저장 배치 1회 옮김)는 csoseat.test.ts 가 쥔다.
+const HQ: [number, string][] = [[1, "master"]];
 
 // 좌열 몫(가로) — master 칸의 가로 몫과 같다.
 const leftW = (t: LayoutNode) => shares(t).get(1) ?? shares(t).get(2)!;
@@ -70,9 +73,7 @@ describe("⑷ 재현된 결함이 사라진다", () => {
     const t1 = autoArrange(t0, r, { add: [{ sid: 4 }] })!;
     expect(leftW(t1)).toBeCloseTo(leftColumnShare(2), 12);
     evenRest(t1, [3, 4]);
-    // 위아래 비율 4:1 도 그대로
-    const a = area(t1);
-    expect(a.get(1)! / a.get(2)!).toBeCloseTo(4, 9);
+    expect((t1 as any).a).toEqual(P(1)); // (12-07 cso-seat) 좌열 = master 칸 하나(옛 = 위아래 4:1)
   });
   it("R2 워커 3 중 가운데 닫기 → 남은 둘 균등(종전 = 1/3 : 2/3)", () => {
     const t0 = formationLayout(seats(W(3, 4, 5)))!;
@@ -97,7 +98,7 @@ describe("⑷ 재현된 결함이 사라진다", () => {
 
 describe("⑴ 좌열 보존(오너 ①)", () => {
   it("사람이 끈 좌열 몫(0.4)과 위아래 비율(0.6)이 열기·닫기 뒤에도 그대로", () => {
-    const left = S(P(1), P(2), "col", 0.6);
+    const left = P(1);
     const t0 = S(left, S(P(3), P(4), "row", 0.3), "row", 0.4);
     const r = roles([...HQ, ...W(3, 4, 5)]);
     const opened = autoArrange(t0, r, { add: [{ sid: 5 }] })!;
@@ -110,24 +111,24 @@ describe("⑴ 좌열 보존(오너 ①)", () => {
     evenRest(closed, [4, 5]);
   });
   it("입양 래퍼(0.5)로 감싸기 전 트리를 넘기므로 사람이 끈 좌열 몫이 반으로 줄지 않는다", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.8), P(3), "row", 0.45);
+    const t0 = S(P(1), P(3), "row", 0.45);
     const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { add: [{ sid: 4 }] })!;
     expect(leftW(t1)).toBeCloseTo(0.45, 12);
   });
-  it("master 가 닫히면 cso 가 좌열 전체 · 몫 그대로", () => {
+  // (12-07 cso-seat) 옛 「master 가 닫히면 cso 가 좌열 전체」 → 좌열이 없어진다(cso 는 워커 줄 그대로 · csoseat.test.ts).
+  it("master 가 닫히면 좌열이 없어지고 남은 기둥 균등", () => {
     const t0 = formationLayout(seats([...HQ, ...W(3, 4)]))!;
     const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { remove: [1] })!;
-    expect((t1 as any).a).toEqual(P(2));
-    expect(shares(t1).get(2)).toBeCloseTo(leftW(t0), 12);
+    expect(sids(t1)).toEqual([3, 4]);
     evenRest(t1, [3, 4]);
   });
-  it("master 만 있다가 cso 가 들어오면 좌열 = master(위):cso(아래) 4:1 · 몫 그대로", () => {
+  // (12-07 cso-seat) 옛 「master 만 있다가 cso 가 들어오면 좌열 4:1」 → cso 는 워커 줄 맨 오른쪽 · 좌열 몫 그대로.
+  it("master 만 있다가 cso 가 들어오면 워커 줄 맨 오른쪽 · 좌열 몫(0.3) 그대로 · 워커와 같은 폭", () => {
     const t0 = S(P(1), S(P(3), P(4), "row", 0.5), "row", 0.3);
-    const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { add: [{ sid: 2 }] })!;
+    const t1 = autoArrange(t0, roles([...HQ, [2, "cso"], ...W(3, 4)]), { add: [{ sid: 2 }] })!;
     expect(leftW(t1)).toBeCloseTo(0.3, 12);
-    const a = area(t1);
-    expect(a.get(1)! / a.get(2)!).toBeCloseTo(4, 9);
-    evenRest(t1, [3, 4]);
+    expect(sids(t1)).toEqual([1, 3, 4, 2]);
+    evenRest(t1, [3, 4, 2]);
   });
   it("좌열뿐이던 화면에 첫 워커 → 표준 몫(퇴화 몫 1 을 쓰지 않는다)", () => {
     const t0 = formationLayout(seats(HQ))!;
@@ -137,7 +138,7 @@ describe("⑴ 좌열 보존(오너 ①)", () => {
   it("워커가 다 닫히면 좌열만 남는다(래퍼 없음 · 위아래 비율 그대로)", () => {
     const t0 = formationLayout(seats([...HQ, ...W(3)]))!;
     const t1 = autoArrange(t0, roles([...HQ, ...W(3)]), { remove: [3] })!;
-    expect(t1).toEqual({ type: "split", dir: "col", ratio: MASTER_CSO_RATIO, a: P(1), b: P(2) });
+    expect(t1).toEqual(P(1)); // (12-07 cso-seat) 좌열 = master 칸 하나
   });
   // ★v2(박사님 결정 09-25 14:1x · DESIGN-v2 처방표 4행)로 변경: 좌열 좌석이 워커와 한 기둥에 섞인 모양은 사람이 만든 위아래 나눔이다 —
   //   v1 은 표준으로 전부 다시 짜 그 나눔을 지웠다. v2 는 맞출 수 없으니 **무정렬**(새 칸 = 루트 오른쪽 1/(기둥+1) · 나머지 무접촉).
@@ -153,34 +154,30 @@ describe("⑴ 좌열 보존(오너 ①)", () => {
     expect(t1).toEqual(S(t0, P(5), "row", 2 / 3));
   });
   it("좌열 이상 위치(좌열이 위아래 분할 속 · 루트가 위아래) → 무정렬 · 세로 비율을 가로 몫으로 오독하지 않는다(v2)", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.6), P(3), "col", 0.7);
+    const t0 = S(P(1), P(3), "col", 0.7);
     const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { add: [{ sid: 4 }] })!;
     expect(t1).toEqual(S(t0, P(4), "row", 1 / 2));
   });
   it("좌열 이상 위치(좌열이 위아래 분할 속) → 무정렬 · 닫기 = 그 자리 접힘(v2)", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.8), S(P(3), P(4), "row", 0.3), "col", 0.5);
+    const t0 = S(P(1), S(P(3), P(4), "row", 0.3), "col", 0.5);
     const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { remove: [3] })!;
-    expect(t1).toEqual(S(S(P(1), P(2), "col", 0.8), P(4), "col", 0.5));
+    expect(t1).toEqual(S(P(1), P(4), "col", 0.5));
   });
-  it("master·cso 가 좌우로 나란한 저장 배치(옛 판·창 옮기기) → 좌열로 보지 않고 표준 배치(헤드리스 c18 전체 실행 적발)", () => {
-    const t0 = S(S(P(1), P(2), "row", 0.5), P(3), "row", 0.5);
-    const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), { add: [{ sid: 4 }] })!;
-    expect(t1).toEqual(formationLayout(seats([...HQ, ...W(3, 4)])));
-    // 위아래가 뒤바뀐(cso 위) 좌열은 사람이 만든 모양이다 — 그대로 보존
-    const swapped = S(P(2), P(1), "col", 0.3);
-    const t2 = autoArrange(S(swapped, P(3), "row", 0.4), roles([...HQ, ...W(3, 4)]), { add: [{ sid: 4 }] })!;
-    expect((t2 as any).a).toBe(swapped);
-    expect(leftW(t2)).toBeCloseTo(0.4, 12);
+  // (12-07 cso-seat) 옛 「master·cso 좌우로 나란함」 → 좌열 좌석(master)이 워커와 좌우로 나란한 깊은 길. 「위아래 뒤바뀐 좌열」 갈래는 좌열이 칸 하나라 없어졌다.
+  it("master 가 워커와 좌우로 나란한 저장 배치(옛 판·창 옮기기) → 루트 직계가 아니니 기본 폭 · 표준 배치(헤드리스 c18 전체 실행 적발)", () => {
+    const t0 = S(S(P(1), P(5), "row", 0.5), P(3), "row", 0.5);
+    const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4, 5)]), { add: [{ sid: 4 }] })!;
+    expect(t1).toEqual(formationLayout(seats([...HQ, ...W(5, 3, 4)])));
   });
   it("mode=standard(정렬 단추) = 종전 formationLayout 과 같은 결과", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.6), S(P(3), P(4), "row", 0.3), "row", 0.4);
+    const t0 = S(P(1), S(P(3), P(4), "row", 0.3), "row", 0.4);
     const r = roles([...HQ, ...W(3, 4)]);
     expect(autoArrange(t0, r, {}, "standard")).toEqual(formationLayout(seats([...HQ, ...W(3, 4)])));
   });
   it("기본 정책 = auto · 옛 기본값 허용 오차 0.01 · 끌기 범위 0.15~0.85", () => {
     expect(RULE_TOL).toBe(0.01);
     expect([DRAG_MIN, DRAG_MAX]).toEqual([0.15, 0.85]);
-    const t0 = S(S(P(1), P(2), "col", 0.7), S(P(3), P(4)), "row", 0.42);
+    const t0 = S(P(1), S(P(3), P(4)), "row", 0.42);
     const r = roles([...HQ, ...W(3, 4, 5)]);
     expect(autoArrange(t0, r, { add: [{ sid: 5 }] })).toEqual(autoArrange(t0, r, { add: [{ sid: 5 }] }, "auto"));
     expect(autoArrange(t0, r, { add: [{ sid: 5 }] })).not.toEqual(autoArrange(t0, r, { add: [{ sid: 5 }] }, "standard"));
@@ -195,8 +192,7 @@ describe("Opus 적대 1R 봉합 — F1 깊은 길 몫 · F4 좌열 비율", () =
     const t = autoArrange(old, r, { add: [{ sid: 5 }] })!;
     expect(leftW(t)).toBeCloseTo(leftColumnShare(3), 12);
     evenRest(t, [3, 4, 5]);
-    const a = area(t);
-    expect(a.get(1)! / a.get(2)!).toBeCloseTo(4, 9);
+    expect((t as any).a).toEqual(P(1)); // (12-07 cso-seat) 좌열 = master 칸 하나
   });
   it("F1 두 번 감싼 잔재(0.125)도 표준 몫", () => {
     const old = S(S(formationLayout(seats([...HQ, ...W(3)]))!, P(4), "row", 0.5), P(5), "row", 0.5);
@@ -210,33 +206,20 @@ describe("Opus 적대 1R 봉합 — F1 깊은 길 몫 · F4 좌열 비율", () =
   });
   for (const [v, human] of [[DRAG_MIN, true], [DRAG_MAX, true], [DRAG_MIN - 0.01, false], [DRAG_MAX + 0.01, false]] as const) {
     it(`F1 끌기 범위 경계: 좌열 몫 ${v.toFixed(2)} → ${human ? "사람 값 보존" : "표준 몫"}`, () => {
-      const t0 = S(S(P(1), P(2), "col", 0.8), S(P(3), P(4)), "row", v);
+      const t0 = S(P(1), S(P(3), P(4)), "row", v);
       expect(leftW(autoArrange(t0, r, { add: [{ sid: 5 }] })!)).toBeCloseTo(human ? v : leftColumnShare(3), 12);
     });
   }
-  it("F4 첫 master 가 닫히고 master-2 가 올라와도 사람이 바꾼 위아래 비율(0.6) 보존", () => {
-    const rr = roles([[1, "master"], [2, "cso"], [7, "master-2"], ...W(3)]);
-    const t0 = S(S(P(1), P(2), "col", 0.6), S(P(7), P(3)), "row", 0.4);
+  // (12-07 cso-seat) 좌열 = master 칸 하나 — 옛 F4(좌열 위아래 비율 이어받기·손상 위아래 비율)는 대상이 없어졌다. 좌열 좌석 교대만 남는다.
+  //   (유령 수렴으로 목록에서 빠진 옛 master 의 역할은 main.ts rememberRoles 가 화면에 남은 동안 이어서 기억한다 — 아래 호출부 핀)
+  it("F4 첫 master 가 닫히고 master-2 가 올라오면 좌열 = master-2 · 사람이 끈 좌열 몫(0.4) 이어받음", () => {
+    const rr = roles([[1, "master"], [7, "master-2"], ...W(3)]);
+    const t0 = S(P(1), S(P(7), P(3)), "row", 0.4);
     const t1 = autoArrange(t0, rr, { remove: [1] })!;
-    expect((t1 as any).a).toEqual({ type: "split", dir: "col", ratio: 0.6, a: P(7), b: P(2) });
-    expect(leftW(t1)).toBeCloseTo(0.4, 12);
+    expect((t1 as any).a).toEqual(P(7));
+    expect(shares(t1).get(7)).toBeCloseTo(0.4, 12);
+    expect(sids(t1)).toEqual([7, 3]);
   });
-  it("F4 윗칸 역할이 master 가 아니어도(cso 만 아니면) master-2 승격 때 위아래 비율 보존 · 윗칸이 cso 면 표준 4:1", () => {
-    // (유령 수렴으로 목록에서 빠진 옛 master 의 역할은 main.ts rememberRoles 가 화면에 남은 동안 이어서 기억한다 — 아래 호출부 핀)
-    const rr = roles([[1, "master"], [2, "cso"], [7, "master-2"], ...W(3)]);
-    const t0 = S(S(P(1), P(2), "col", 0.6), S(P(7), P(3)), "row", 0.4);
-    expect((autoArrange(t0, rr, { remove: [1] })! as any).a).toEqual({ type: "split", dir: "col", ratio: 0.6, a: P(7), b: P(2) });
-    const swapped = S(S(P(2), P(1), "col", 0.3), S(P(7), P(3)), "row", 0.4); // cso 가 위에 있던 좌열
-    const rr2 = roles([[1, "master"], [2, "cso"], [7, "master-2"], ...W(3)]);
-    expect((autoArrange(swapped, rr2, { remove: [1] })! as any).a).toEqual({ type: "split", dir: "col", ratio: MASTER_CSO_RATIO, a: P(7), b: P(2) });
-  });
-  for (const bad of [NaN, 1, 0, -0.2]) {
-    it(`F4 손상된 좌열 위아래 비율(${bad}) → 좌열로 보지 않고 표준`, () => {
-      const t0 = S(S(P(1), P(2), "col", bad), S(P(3), P(4)), "row", 0.4);
-      const t1 = autoArrange(t0, r, { add: [{ sid: 5 }] })!;
-      expect(t1).toEqual(formationLayout(seats([...HQ, ...W(3, 4, 5)])));
-    });
-  }
 });
 
 // ★박사님 결정 09-25 14:5x(master#db159bcf) + master#73a7390d 로 변경: 옛 D1 = C(「직전 워커 수의 규칙값이면 새 워커 수로 다시」)
@@ -265,8 +248,8 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
     expect(OLD_DEFAULT_SHARES).toEqual([1 / 2, 1 / 3]);
   });
   it("기본 폭은 워커 0→1→2→5 열기·닫기 내내 그대로(25%) · 표지 유지", () => {
-    let t: LayoutNode | null = autoArrange(null, r12, { add: [{ sid: 1 }, { sid: 2 }] });
-    for (const add of [ws(10), ws(11), ws(12, 13, 14)]) {
+    let t: LayoutNode | null = autoArrange(null, r12, { add: [{ sid: 1 }] });
+    for (const add of [ws(10), ws(11), ws(12, 13, 14)]) { // (12-07 cso-seat) 좌열 = master(1) 하나
       t = autoArrange(t, r12, { add: add.map((sid) => ({ sid })) })!;
       expect(leftW(t)).toBe(0.25);
       expect((t as any).leftAuto).toBe(true);
@@ -275,26 +258,26 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
       t = autoArrange(t, r12, { remove: rm })!;
       expect(leftW(t)).toBe(0.25);
     }
-    expect(sids(t)).toEqual([1, 2, 14]);
+    expect(sids(t)).toEqual([1, 14]);
   });
   it("입양 경로(트리 없음·좌열 먼저·워커 나중)도 기본 폭 · 창 폭이 다르면 그 폭의 기본값", () => {
     const d = defaultLeftShare(1512, 7.8);
     let t: LayoutNode | null = null;
-    for (const sid of [1, 10, 2, 11]) t = autoArrange(t, r12, { add: [{ sid }] }, "auto", d);
+    for (const sid of [1, 10, 11]) t = autoArrange(t, r12, { add: [{ sid }] }, "auto", d);
     expect(leftW(t!)).toBeCloseTo(d, 12);
     expect((t as any).leftAuto).toBe(true);
   });
   it("창 크기가 바뀌면(기본값 d → d') 표지 있는 트리만 새 기본값 · 사람이 끈 0.40(표지 없음)은 그대로", () => {
-    const a = autoArrange(null, r12, { add: [1, 2, 10, 11].map((sid) => ({ sid })) }, "auto", 0.25)!;
+    const a = autoArrange(null, r12, { add: [1, 10, 11].map((sid) => ({ sid })) }, "auto", 0.25)!;
     expect(leftW(autoArrange(a, r12, {}, "auto", 0.46)!)).toBeCloseTo(0.46, 12);
-    const human = S(S(P(1), P(2), "col", 0.65), S(P(10), P(11)), "row", 0.4);
+    const human = S(P(1), S(P(10), P(11)), "row", 0.4);
     const h1 = autoArrange(human, r12, { add: [{ sid: 12 }] }, "auto", 0.46)!;
     expect(leftW(h1)).toBeCloseTo(0.4, 12);
     expect((h1 as any).leftAuto).toBeUndefined();
     expect(autoArrange(h1, r12, {}, "auto", 0.3)).toEqual(h1); // 창 크기 변경(재배치 호출) 뒤에도 그대로
   });
-  it("사람이 0.40 으로 끈 뒤 열기·닫기 반복 → 0.40 유지 · 위아래 비율 유지", () => {
-    const left = S(P(1), P(2), "col", 0.65);
+  it("사람이 0.40 으로 끈 뒤 열기·닫기 반복 → 0.40 유지 · 좌열 칸 같은 객체", () => {
+    const left = P(1);
     let t: LayoutNode = S(left, S(P(10), P(11)), "row", 0.4);
     const ops: { add?: { sid: number }[]; remove?: number[] }[] = [
       { add: [{ sid: 12 }] }, { add: [{ sid: 13 }] }, { remove: [10] }, { add: [{ sid: 14 }] }, { remove: [12, 13] }, { remove: [11] },
@@ -304,17 +287,17 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
       expect(leftW(t)).toBeCloseTo(0.4, 12);
       expect((t as any).a).toBe(left);
     }
-    expect(sids(t)).toEqual([1, 2, 14]);
+    expect(sids(t)).toEqual([1, 14]);
   });
-  it("정렬 단추 = 기본 폭 복귀(사람 0.40 → d) + 4:1 + 표지", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.65), S(P(10), P(11)), "row", 0.4);
+  it("정렬 단추 = 기본 폭 복귀(사람 0.40 → d) + 좌열 master 칸 + 표지", () => {
+    const t0 = S(P(1), S(P(10), P(11)), "row", 0.4);
     const t1 = autoArrange(t0, r12, {}, "standard", 0.3)!;
     expect(leftW(t1)).toBeCloseTo(0.3, 12);
     expect((t1 as any).leftAuto).toBe(true);
-    expect((t1 as any).a.ratio).toBe(MASTER_CSO_RATIO);
+    expect((t1 as any).a).toEqual(P(1)); // (12-07 cso-seat) 옛 = 위아래 4:1
   });
   it("워커가 0 이 됐다가 다시 생기면 기본 몫(좌열이 화면 전체였던 순간 몫 정보가 없다)", () => {
-    let t: LayoutNode = S(S(P(1), P(2), "col", 0.8), P(10), "row", 0.6);
+    let t: LayoutNode = S(P(1), P(10), "row", 0.6);
     t = autoArrange(t, r12, { remove: [10] })!;
     t = autoArrange(t, r12, { add: [{ sid: 11 }] })!;
     expect(leftW(t)).toBe(0.25);
@@ -323,7 +306,7 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
   for (const old of [1 / 2, 1 / 3]) for (const [d, migrate] of [[0, true], [+RULE_TOL * 0.9, true], [-RULE_TOL * 0.9, true], [+RULE_TOL * 1.5, false], [-RULE_TOL * 1.5, false]] as const) {
     it(`옛 기본값(1.1.5 이하 저장본) ${old.toFixed(3)} ${d >= 0 ? "+" : ""}${d.toFixed(4)} · 표지 없음 → 복원 이동 뒤 ${migrate ? "새 기본으로" : "사람 값 보존"}`, () => {
       const v = old + d;
-      const t0 = migrateOldDefaultShare(S(S(P(1), P(2), "col", 0.8), S(P(10), P(11)), "row", v));
+      const t0 = migrateOldDefaultShare(S(P(1), S(P(10), P(11)), "row", v));
       const t1 = autoArrange(t0, r12, { add: [{ sid: 12 }] }, "auto", 0.27)!;
       expect(leftW(t1)).toBeCloseTo(migrate ? 0.27 : v, 12);
       expect((t1 as any).leftAuto).toBe(migrate ? true : undefined);
@@ -331,12 +314,12 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
   }
   it("(Fable 2R ②) 이 판에서 사람이 정확히 1/2·1/3 로 끈 폭(표지 없음)은 열기·닫기 때 옮기지 않는다 · 이동은 복원 때 한 번", () => {
     for (const v of [1 / 2, 1 / 3]) {
-      const t0 = S(S(P(1), P(2), "col", 0.8), S(P(10), P(11)), "row", v);
+      const t0 = S(P(1), S(P(10), P(11)), "row", v);
       const t1 = autoArrange(t0, r12, { add: [{ sid: 12 }] }, "auto", 0.27)!;
       expect(leftW(t1)).toBeCloseTo(v, 12);
       expect(migrateOldDefaultShare(t1)).toEqual({ ...(t1 as any), leftAuto: true });
     }
-    const marked = autoArrange(null, r12, { add: [1, 2, 10].map((sid) => ({ sid })) })!;
+    const marked = autoArrange(null, r12, { add: [1, 10].map((sid) => ({ sid })) })!;
     expect(migrateOldDefaultShare(marked)).toBe(marked); // 이미 표지 · 무변경
     expect(migrateOldDefaultShare(P(3))).toEqual(P(3));
   });
@@ -344,7 +327,7 @@ describe("박사님 결정 14:5x — 좌열 가로 폭은 균등 정렬에서 �
 
 describe("Fable 적대 2R 봉합 — ① 역할 모름 ③ 좌열 고르기 멱등", () => {
   it("① 표지 있는 본부 배치 + 역할 표에 본부 0명(목록 아직 못 받음) → 다시 짜지 않는다(좌열 안 펴짐 · 표지 유지)", () => {
-    const t = { ...(S(S(P(1), P(2), "col", 0.8), S(P(3), S(P(4), S(P(5), P(6)))), "row", 0.27) as any), leftAuto: true };
+    const t = { ...(S(P(1), S(P(3), S(P(4), S(P(5), P(6)))), "row", 0.27) as any), leftAuto: true };
     const out = autoArrange(t, new Map(), {}, "auto", 0.27)!;
     expect(out).toBe(t);
     const out2 = autoArrange(t, new Map(), { add: [{ sid: 7 }] }, "auto", 0.27)!;
@@ -359,8 +342,8 @@ describe("Fable 적대 2R 봉합 — ① 역할 모름 ③ 좌열 고르기 멱�
     expect(leftW(t2)).toBe(0.25);
   });
   it("① 역할 표를 한 번도 못 받은 데몬의 닫기 = arrangeWithoutRoles(그 자리 접힘) · 사람 0.4 유지", () => {
-    const t0 = S(S(P(1), P(2), "col", 0.6), S(P(3), P(4)), "row", 0.4);
-    expect(arrangeWithoutRoles(t0, { remove: [3] })).toEqual(S(S(P(1), P(2), "col", 0.6), P(4), "row", 0.4));
+    const t0 = S(P(1), S(P(3), P(4)), "row", 0.4);
+    expect(arrangeWithoutRoles(t0, { remove: [3] })).toEqual(S(P(1), P(4), "row", 0.4));
     expect(arrangeWithoutRoles(null, { add: [{ sid: 9 }] })).toEqual(P(9));
   });
   it("③ 좌열 = 계열마다 가장 작은 sid — 붙는 순서·위치와 무관 · 한 번 짠 결과를 다시 넣어도 같다(Fable 재현 입력)", () => {
@@ -380,9 +363,9 @@ describe("⑵ 나머지 좌석 한 줄 균등(오너 ②)", () => {
     it(`HQ 있음 · 워커 ${n}`, () => {
       const r = roles([...HQ, ...W(...ws)]);
       const t = autoArrange(formationLayout(seats(HQ)), r, { add: ws.map((sid) => ({ sid })) })!;
-      expect(sids(t)).toEqual([1, 2, ...ws]);
+      expect(sids(t)).toEqual([1, ...ws]);
       if (n) { evenRest(t, ws); expect(leftW(t)).toBe(LEFT_SHARE_DEFAULT); }
-      expect(hasCol(t)).toBe(true); // 좌열 위아래만
+      expect(hasCol(t)).toBe(false); // (12-07 cso-seat) 좌열도 칸 하나 — 위아래 분할 0
       const shW = shares(t);
       const total = [1, ...ws].reduce((s, k) => s + shW.get(k)!, 0);
       expect(total).toBeCloseTo(1, 12);
@@ -401,10 +384,11 @@ describe("⑵ 나머지 좌석 한 줄 균등(오너 ②)", () => {
     expect(leftW(t)).toBeCloseTo(leftColumnShare(2), 12);
     evenRest(t, [3, 4]);
   });
-  it("HQ 한쪽만(cso) · 워커 1", () => {
-    const t = autoArrange(null, roles([[2, "cso"], ...W(3)]), { add: [{ sid: 3 }, { sid: 2 }] })!;
-    expect((t as any).a).toEqual(P(2));
-    expect(sids(t)).toEqual([2, 3]);
+  it("cso 만(master 없음) · 워커 1 → 좌열 없음 · cso 맨 오른쪽 · 같은 폭(12-07 cso-seat · 옛 = cso 가 좌열)", () => {
+    const t = autoArrange(null, roles([[2, "cso"], ...W(3)]), { add: [{ sid: 2 }, { sid: 3 }] })!;
+    expect((t as any).a).toEqual(P(3));
+    expect(sids(t)).toEqual([3, 2]);
+    evenRest(t, [3, 2]);
   });
   // ★v2(박사님 결정 09-25 14:1x)로 변경: v1 은 「한 줄로 편다」였다 — 이제 위아래 묶음(기둥)은 그대로, 기둥끼리만 균등.
   it("사람이 위아래로 나눈 워커 칸 → 다음 열기 때도 그대로 · 기둥끼리 균등(v2)", () => {
@@ -423,17 +407,16 @@ describe("⑵ 나머지 좌석 한 줄 균등(오너 ②)", () => {
     evenRest(t1, [3, 9, 4, 5]);
   });
   it("역할 모르는 셸·끝난 좌석(역할 없음)은 워커 줄에 선다", () => {
-    const t = autoArrange(null, roles([...HQ]), { add: [{ sid: 1 }, { sid: 2 }, { sid: 50 }] })!;
-    expect(sids(t)).toEqual([1, 2, 50]);
+    const t = autoArrange(null, roles([...HQ]), { add: [{ sid: 1 }, { sid: 50 }] })!;
+    expect(sids(t)).toEqual([1, 50]);
     expect((t as any).b).toEqual(P(50));
   });
-  it("서수판 역할(master-2 · cso-3)도 계열로 접는다 · 둘째 master 는 워커 줄", () => {
+  it("서수판 역할(master-2 · cso-3)도 계열로 접는다 · 둘째 master 는 워커 줄 · cso-3 은 맨 오른쪽(12-07 cso-seat)", () => {
     const t = autoArrange(null, roles([[5, "master-2"], [6, "cso-3"], [7, "master"], ...W(8)]), {
       add: [5, 6, 7, 8].map((sid) => ({ sid })),
     })!;
-    expect((t as any).a.a).toEqual(P(5));
-    expect((t as any).a.b).toEqual(P(6));
-    expect(sids((t as any).b)).toEqual([7, 8]);
+    expect((t as any).a).toEqual(P(5));
+    expect(sids((t as any).b)).toEqual([7, 8, 6]);
   });
   it("같은 트리에 변화 없이 다시 불러도 같다(멱등)", () => {
     const r = roles([...HQ, ...W(3, 4, 5)]);
@@ -443,7 +426,7 @@ describe("⑵ 나머지 좌석 한 줄 균등(오너 ②)", () => {
 });
 
 describe("v2 기둥 — 박사님 결정 09-25 14:1x 「master:cso 4:1 유지 · 사람이 세로로 나눈 것 유지 · 오직 워커 좌우폭만 균등」", () => {
-  const LEFT = () => S(P(1), P(2), "col", MASTER_CSO_RATIO);
+  const LEFT = () => P(1);
   it("사양1 좌열 서브트리(위아래 4:1)는 같은 객체 · 사람이 끈 좌열 몫 0.4 보존 · 워커 쪽에 위아래 기둥이 있어도", () => {
     const left = LEFT(), c = S(P(3), P(4), "col", 0.7);
     const t0 = S(left, S(c, P(5)), "row", 0.4);
@@ -554,22 +537,31 @@ describe("v2 기둥 — 박사님 결정 09-25 14:1x 「master:cso 4:1 유지 ·
     expect(units(t2).slice(1)).toEqual([S(P(3), P(4), "col", 0.5), P(5)]);
     evenUnits(t2, true);
   });
-  it("처리표 3행: 좌열 좌석이 칸 하나 기둥으로 흩어진 트리(row 뿐 · 첫 배치) → 좌열만 표준 4:1 · 워커 위아래 기둥 보존", () => {
+  it("처리표 3행: 좌열 좌석이 루트 직계가 아닌 칸 하나 기둥(row 뿐 · 첫 배치) → 좌열만 표준 · 워커 위아래 기둥 보존", () => {
     const c = S(P(3), P(4), "col", 0.7);
-    const t0 = S(P(1), S(P(2), c));
+    const t0 = S(c, P(1)); // (12-07 cso-seat) 옛 = master·cso 가 각자 칸 하나 기둥 → 좌열 master 가 오른쪽 끝 칸 하나 기둥
     const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4)]), {})!;
-    expect(t1).toEqual({ ...(S(S(P(1), P(2), "col", MASTER_CSO_RATIO), c, "row", LEFT_SHARE_DEFAULT) as any), leftAuto: true });
+    expect(t1).toEqual({ ...(S(P(1), c, "row", LEFT_SHARE_DEFAULT) as any), leftAuto: true });
     expect((t1 as any).b).toBe(c);
   });
-  it("처리표 4행: 역할이 바뀌어 cso 가 워커 기둥 안에 → 무정렬(워커를 옮기거나 펴지 않음)", () => {
-    const t0 = S(P(1), S(P(3), P(2), "col", 0.6), "row", 0.5);
-    const t1 = autoArrange(t0, roles([...HQ, ...W(3, 5)]), { add: [{ sid: 5 }] })!;
+  // (12-07 cso-seat) 옛 「cso 가 워커 기둥 안」 은 이제 맞는 모양(cso = 워커급)이다 → 같은 처리표 행을 「master 가 워커 기둥 안」 으로.
+  it("처리표 4행: 역할이 바뀌어 master 가 워커 기둥 안에 → 무정렬(워커를 옮기거나 펴지 않음)", () => {
+    const t0 = S(P(3), S(P(4), P(1), "col", 0.6), "row", 0.5);
+    const t1 = autoArrange(t0, roles([...HQ, ...W(3, 4, 5)]), { add: [{ sid: 5 }] })!;
     expect(t1).toEqual(S(t0, P(5), "row", 2 / 3));
     // 닫기·세로 분할도 그 자리에서만
-    // 섞인 워커가 닫혀 섞임이 사라지면 맞출 수 있는 모양 — 좌열만 표준 4:1(지워지는 사람 위아래 나눔 0)
-    expect(autoArrange(t0, roles([...HQ, ...W(3)]), { remove: [3] })).toEqual(S(P(1), P(2), "col", MASTER_CSO_RATIO));
-    expect(autoArrange(t0, roles([...HQ, ...W(3, 5)]), { add: [{ sid: 5, after: 3, dir: "col" }] })).toEqual(
-      S(P(1), S(S(P(3), P(5), "col", 0.5), P(2), "col", 0.6), "row", 0.5));
+    // 섞인 워커가 닫혀 섞임이 사라지면 맞출 수 있는 모양 — 좌열만 표준(지워지는 사람 위아래 나눔 0)
+    expect(autoArrange(t0, roles([...HQ, ...W(3, 4)]), { remove: [4] })).toEqual({ ...(S(P(1), P(3), "row", LEFT_SHARE_DEFAULT) as any), leftAuto: true });
+    expect(autoArrange(t0, roles([...HQ, ...W(3, 4, 5)]), { add: [{ sid: 5, after: 4, dir: "col" }] })).toEqual(
+      S(P(3), S(S(P(4), P(5), "col", 0.5), P(1), "col", 0.6), "row", 0.5));
+  });
+  it("처리표(12-07 cso-seat): cso 가 워커 기둥 안(사람이 위아래로 쌓음) = 맞는 모양 · 그 기둥은 같은 객체", () => {
+    const c = S(P(3), P(2), "col", 0.6);
+    const t0 = S(P(1), c, "row", 0.5);
+    const t1 = autoArrange(t0, roles([...HQ, [2, "cso"], ...W(3, 5)]), { add: [{ sid: 5 }] })!;
+    expect(units(t1)).toEqual([P(1), c, P(5)]);
+    expect(units(t1)[1]).toBe(c);
+    expect(leftW(t1)).toBeCloseTo(0.5, 12);
   });
   it("처리표 4행: 무정렬 + 트리 없음/빈 트리에 첫 칸", () => {
     const t0 = S(S(P(1), P(3), "col"), P(2));
@@ -582,27 +574,26 @@ describe("v2 기둥 — 박사님 결정 09-25 14:1x 「master:cso 4:1 유지 ·
   });
   it("멱등 — v2 결과를 변화 없이 다시 넣으면 같다(위아래 기둥 · 사람 좌열 몫)", () => {
     const r = roles([...HQ, ...W(3, 4, 5, 6)]);
-    const t0 = S(S(P(1), P(2), "col", 0.65), S(S(P(3), P(4), "col", 0.7), P(5)), "row", 0.42);
+    const t0 = S(P(1), S(S(P(3), P(4), "col", 0.7), P(5)), "row", 0.42);
     const t1 = autoArrange(t0, r, { add: [{ sid: 6, after: 3 }] })!;
     expect(autoArrange(t1, r)).toEqual(t1);
   });
 });
 
 describe("Fable 적대 1R 봉합(model = claude-fable-5-1) — R1 좌열 속 워커 닫힘 · R2 둘째 master 가 좌열을 밀어냄 · R3 손상 비율", () => {
-  it("R1 워커가 좌열 기둥 안(cso 아래)에 있다가 닫히면 → 좌열 사람 값(가로 0.4 · 위아래 0.6) 그대로", () => {
+  // (12-07 cso-seat) 좌열 = master 칸 하나 — 옛 「cso 아래 워커」 갈래는 「master 아래 워커」 로.
+  it("R1 워커가 좌열 기둥 안(master 아래)에 있다가 닫히면 → 좌열 사람 값(가로 0.4) 그대로", () => {
     const r = roles([...HQ, ...W(3, 4)]);
-    const t0 = S(S(P(1), S(P(2), P(3), "col", 0.5), "col", 0.6), P(4), "row", 0.4);
-    expect(autoArrange(t0, r, { remove: [3] })).toEqual(S(S(P(1), P(2), "col", 0.6), P(4), "row", 0.4));
-    // master 바로 아래에 끼어 있던 경우 · 둘을 한 번에 닫는 경우도
-    const t1 = S(S(S(P(1), P(3), "col", 0.5), P(2), "col", 0.6), P(4), "row", 0.4);
-    expect(autoArrange(t1, r, { remove: [3] })).toEqual(S(S(P(1), P(2), "col", 0.6), P(4), "row", 0.4));
+    const t0 = S(S(P(1), P(3), "col", 0.5), P(4), "row", 0.4);
+    expect(autoArrange(t0, r, { remove: [3] })).toEqual(S(P(1), P(4), "row", 0.4));
+    // 둘을 한 번에 닫는 경우도
     const r5 = roles([...HQ, ...W(3, 4, 5)]);
-    const t2 = S(S(S(P(1), P(3), "col", 0.5), S(P(2), P(5), "col", 0.5), "col", 0.6), P(4), "row", 0.4);
-    expect(autoArrange(t2, r5, { remove: [3, 5] })).toEqual(S(S(P(1), P(2), "col", 0.6), P(4), "row", 0.4));
+    const t2 = S(S(S(P(1), P(3), "col", 0.5), P(5), "col", 0.6), P(4), "row", 0.4);
+    expect(autoArrange(t2, r5, { remove: [3, 5] })).toEqual(S(P(1), P(4), "row", 0.4));
   });
   it("R2 새로 붙는 둘째 master(master-2)는 기존 좌열 master 를 밀어내지 않는다(after 가 앞이어도)", () => {
     const r = roles([...HQ, ...W(3), [9, "master-2"]]);
-    const left = S(P(1), P(2), "col", 0.8);
+    const left = P(1);
     const t0 = S(P(3), left, "row", 0.5);
     const t1 = autoArrange(t0, r, { add: [{ sid: 9, after: 3 }] })!;
     expect((t1 as any).a).toBe(left);
@@ -613,7 +604,7 @@ describe("Fable 적대 1R 봉합(model = claude-fable-5-1) — R1 좌열 속 워
     const r = roles([...HQ, ...W(3, 4, 5, 6, 9)]);
     for (const bad of [0, 1, NaN, -0.3, 1.7]) {
       const good = S(P(5), P(6), "col", 0.7);
-      const t0 = S(S(P(1), P(2), "col", 0.8), S(S(P(3), P(4), "col", bad), good), "row", 0.4);
+      const t0 = S(P(1), S(S(P(3), P(4), "col", bad), good), "row", 0.4);
       const t1 = autoArrange(t0, r, { add: [{ sid: 9 }] })!;
       expect(units(t1)[1]).toEqual(S(P(3), P(4), "col", 0.5));
       expect(units(t1)[2]).toBe(good);
@@ -661,14 +652,19 @@ describe("⑶ 좌석 집합 보존(속성 시험)", () => {
           expect(ratiosOk(out)).toBe(true);
           const lf = (x: number) => { const f = String(rm.get(x) ?? ""); return f === "master" || f.startsWith("master-") || f === "cso" || f.startsWith("cso-"); };
           const pref = [...got].sort((x, y) => x - y); // 좌열 = 계열마다 가장 작은 sid(Fable 2R ③ 봉합과 같은 고르기)
-          const leftPicked = [pref.find((s) => /^master(-|$)/.test(String(rm.get(s) ?? ""))), pref.find((s) => /^cso(-|$)/.test(String(rm.get(s) ?? "")))].filter((x) => x !== undefined) as number[];
+          // (12-07 cso-seat) 좌열 = master 계열 최소 sid 하나 — cso 는 워커 줄
+          const leftPicked = [pref.find((s) => /^master(-|$)/.test(String(rm.get(s) ?? "")))].filter((x) => x !== undefined) as number[];
+          const isCso = (x: number) => /^cso(-|$)/.test(String(rm.get(x) ?? ""));
           void lf;
           if (mode === "standard") {
             // 정렬 단추 = 종전 표준: 좌열 밖 세로 분할 0 · 좌열 아닌 칸 전부 같은 가로 몫 · 좌열 두 칸은 위아래
             const sh = shares(out);
             const restW = got.filter((s) => !leftPicked.includes(s)).map((s) => sh.get(s)!);
             for (const x of restW) expect(x).toBeCloseTo(restW[0], 9);
-            if (leftPicked.length === 2) expect(sh.get(leftPicked[0])!).toBeCloseTo(sh.get(leftPicked[1])!, 9);
+            // (12-07 cso-seat) 정렬 단추 = cso 계열이 맨 오른쪽(뒤에 cso 아닌 칸이 없다)
+            const line = got.filter((s) => !leftPicked.includes(s));
+            const firstCso = line.findIndex(isCso);
+            if (firstCso >= 0) expect(line.slice(firstCso).every(isCso)).toBe(true);
           } else {
             // (v2) 사람이 만든 위아래 나눔 무접촉 — 좌열 좌석이 없고 · 닫히는 좌석도 · 새 칸의 기준(after)도 없는 입력 기둥은
             //   결과에 **같은 객체**로 남는다(맞출 수 있든 없든).
@@ -685,7 +681,6 @@ describe("⑶ 좌석 집합 보존(속성 시험)", () => {
             if (fixed) {
               const uw = unitWidths(out).filter((_, i) => !sids(ou[i]).some((x) => leftPicked.includes(x)));
               for (const x of uw) expect(x).toBeCloseTo(uw[0], 9);
-              if (leftPicked.length === 2) expect(shares(out).get(leftPicked[0])!).toBeCloseTo(shares(out).get(leftPicked[1])!, 9);
             }
           }
         }

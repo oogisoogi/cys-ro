@@ -11,6 +11,9 @@
   ③ 상한 안에 안 끝나면 None 이고, 가짜 cys 가 띄운 손자 프로세스까지 끝난다(옛 subprocess.run 이면 손자가 남는다)
 ★되돌리면 붉음(2026-11-27 실측 · 변이 4): 윈 상한 60 · probe_doctor 가 DOCTOR_TIMEOUT_S 직접 사용 · probe_doctor 가 옛 _run 사용 ·
   _run_tree 에서 _kill_group 빼고 proc.kill() 만.
+  ④(1.1.22 integ3 3g) 윈 꼴에서 데몬 기동 30초 = 그 판 일일 측정 미룸 · 700초·기동 파일 없음/깨짐/미래 = 잰다(fail-open) · 맥·리눅스 무변.
+  ⑤(1.1.22 integ4 · codex r6 BLOCK) 5분마다 재기동(매 판 uptime 30초)이어도 그날 첫 미룸 + 60분이면 잰다 · 날 바뀜 = 초기화 ·
+    상태 깨짐·첫 시각 미래·쓰기 실패 = 잰다 · 맥·리눅스 = 상태 파일 0. 뮤턴트(상한 제거) = 붉음.
 ★소요 ≈75초(② 가 실제로 70초 기다린다 — 60초 경계를 넘는 것이 재는 대상이라 줄일 수 없다).
 """
 import json
@@ -117,12 +120,13 @@ def main():
         fails.append("맥·리눅스 상한이 바뀜: %r" % jc.doctor_timeout_s())
     if not jc.DOCTOR_TIMEOUT_NT_S > 70:
         fails.append("윈 상한 %r ≤ 70초 — 60초에서 잘리던 기기(중앙 63.2초)를 못 덮는다" % jc.DOCTOR_TIMEOUT_NT_S)
-    # 틱 예산: 한 판 agora 몫(500 = TICK_CAP_S − KILL_BUDGET_S) 안에서 facts 최악 합 + agora 최소가 넘치면 안 된다.
-    worst_facts = (jc.INSTALL_LOCK_WAIT_S + 2 * jc.CLI_TIMEOUT_S + jc.DOCTOR_TIMEOUT_NT_S + jc.KILL_BUDGET_S
+    # 틱 예산: 한 판(TICK_CAP_S 540 = cysd command 잡 600초 안쪽) 안에서 최악 합이 넘치면 안 된다.
+    #   (1.1.22 cysr-1122-agora-path-1202) 아고라 길(ensure_client 잠금 60 · agora 몫 ≥30)이 빠지고 신호 줄 잠금 2번(미룬 지우기 · 정리)이 들어왔다.
+    worst_facts = (2 * jc.LOCK_WAIT_S + 2 * jc.CLI_TIMEOUT_S + jc.DOCTOR_TIMEOUT_NT_S + jc.KILL_BUDGET_S
                    + 2 * jc.HELP_TIMEOUT_S)
-    room = jc.TICK_CAP_S - jc.KILL_BUDGET_S
-    if worst_facts + jc.AGORA_MIN_TIMEOUT_S > room:
-        fails.append("틱 예산 초과: facts 최악 %.0f + agora 최소 %d > %d" % (worst_facts, jc.AGORA_MIN_TIMEOUT_S, room))
+    room = jc.TICK_CAP_S
+    if worst_facts > room:
+        fails.append("틱 예산 초과: 최악 %.0f > %d" % (worst_facts, room))
 
     tmp = tempfile.mkdtemp(prefix="counsel-doctor-")
 
@@ -166,11 +170,103 @@ def main():
     finally:
         _cleanup(gpid)
 
+    # ④(1.1.22 integ3 3g) 윈 = 데몬 기동 10분 안이면 그 판의 일일 측정을 미룸 · 읽기 실패·미래 시각 = 종전대로(fail-open) · 맥·리눅스 무변.
+    #   _daily_due 의 앞 조건(켬·갱신기 id·그날 미완)은 참으로 고정하고 기동 시각(delivery-base.epoch.json started)만 바꾼다.
+    sd = os.path.join(tmp, "state4")
+    os.makedirs(sd)
+    ef = os.path.join(sd, "delivery-base.epoch.json")
+    import datetime as _dt
+
+    def put_started(age_s):
+        if age_s is None:
+            if os.path.exists(ef):
+                os.remove(ef)
+            return
+        with open(ef, "w", encoding="utf-8") as f:
+            if age_s == "garbage":
+                f.write("{not json")
+            else:
+                t = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=age_s)
+                f.write(json.dumps({"started": t.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    cases = (("윈 · 기동 30초", True, 30, False), ("윈 · 기동 700초", True, 700, True), ("윈 · 기동 파일 없음", True, None, True),
+             ("윈 · 기동 파일 깨짐", True, "garbage", True), ("윈 · 기동 시각 미래(시계)", True, -3600, True),
+             ("맥·리눅스 · 기동 30초", False, 30, True))
+    got4 = []
+    with mock.patch.dict(os.environ, {"CYS_STATE_DIR": sd}), \
+            mock.patch.object(jc, "auto_enabled", lambda cfg: True), \
+            mock.patch.object(jc, "read_install_id", lambda: "iid-test"), \
+            mock.patch.object(jc, "_read_help_state", lambda cfg: {}), \
+            mock.patch.object(jc, "_facts_of_day", lambda cfg, day: None):
+        for lab, nt, age, want in cases:
+            put_started(age)
+            if nt:
+                with mock.patch.object(jc, "os", _OsNtShape()):
+                    due = jc._daily_due(os.path.join(tmp, "cfg4"))
+            else:
+                due = jc._daily_due(os.path.join(tmp, "cfg4"))
+            got4.append((lab, due))
+            if due is not want:
+                fails.append("3g %s: _daily_due=%r (기대 %r)" % (lab, due, want))
+    if jc.DAILY_WARMUP_NT_S < 300:
+        fails.append("3g 윈 미룸 %r초 — 기동 부하(30~40초 뒤 daily)를 피하기에 짧음" % jc.DAILY_WARMUP_NT_S)
+
+    # ⑤(1.1.22 integ4 · codex r6 BLOCK) 미룸은 유한하다 — 데몬이 계속 다시 떠 매 판 uptime 30초여도 그날 첫 미룸 + 60분이면 잰다 ·
+    #   날이 바뀌면 처음부터 · 상태 읽기·쓰기 실패 = 잰다 · 맥·리눅스 = 상태 파일도 안 만든다.
+    #   판 시각(now)을 흉내 내고 기동 시각을 매 판 「그 판 − 30초」로 다시 적는다(5분마다 재기동 + 판).
+    def put_started_at(t):
+        with open(ef, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"started": (t - _dt.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    T0 = _dt.datetime(2026, 12, 4, 3, 0, 0, tzinfo=_dt.timezone.utc)    # KST 12:00 = 그날 안
+    cap_m = jc.DAILY_WARMUP_CAP_S // 60
+    got5 = []
+    with mock.patch.dict(os.environ, {"CYS_STATE_DIR": sd}), \
+            mock.patch.object(jc, "auto_enabled", lambda cfg: True), \
+            mock.patch.object(jc, "read_install_id", lambda: "iid-test"), \
+            mock.patch.object(jc, "_read_help_state", lambda cfg: {}), \
+            mock.patch.object(jc, "_facts_of_day", lambda cfg, day: None):
+
+        def due_at(cfg, t, nt=True):
+            put_started_at(t)
+            if nt:
+                with mock.patch.object(jc, "os", _OsNtShape()):
+                    return jc._daily_due(cfg, t)
+            return jc._daily_due(cfg, t)
+
+        cfg5 = os.path.join(tmp, "cfg5")
+        for day_off in (0, 1):                                            # 그날 · 다음 날(초기화)
+            for m in range(0, cap_m + 10, 5):
+                t = T0 + _dt.timedelta(days=day_off, minutes=m)
+                due = due_at(cfg5, t)
+                want = m >= cap_m
+                got5.append((day_off, m, due))
+                if due is not want:
+                    fails.append("integ4 반복 재기동 %d일째 +%d분: _daily_due=%r (기대 %r)" % (day_off, m, due, want))
+        st5 = os.path.join(cfg5, jc.COUNSEL_DIR, jc.DAILY_WARMUP_STATE)
+        with open(st5, "w", encoding="utf-8") as f:                       # 상태 깨짐 = 잰다
+            f.write("{not json")
+        if due_at(cfg5, T0 + _dt.timedelta(days=2)) is not True:
+            fails.append("integ4 상태 파일 깨짐인데 미룸(fail-open 아님)")
+        with open(st5, "w", encoding="utf-8") as f:                       # 첫 시각이 미래(시계 되돌림) = 잰다
+            f.write(json.dumps({"day": jc.counsel_day(T0 + _dt.timedelta(days=3)), "first": (T0 + _dt.timedelta(days=4)).timestamp()}))
+        if due_at(cfg5, T0 + _dt.timedelta(days=3)) is not True:
+            fails.append("integ4 첫 미룸 시각이 미래인데 미룸")
+        blocker = os.path.join(tmp, "cfg5-file")                          # 상태 쓰기 실패(설정 자리가 파일) = 잰다
+        with open(blocker, "w") as f:
+            f.write("x")
+        if due_at(blocker, T0) is not True:
+            fails.append("integ4 상태 쓰기 실패인데 미룸(fail-open 아님)")
+        cfg5m = os.path.join(tmp, "cfg5-mac")
+        if os.name != "nt" and due_at(cfg5m, T0, nt=False) is not True or os.path.exists(os.path.join(cfg5m, jc.COUNSEL_DIR, jc.DAILY_WARMUP_STATE)):
+            fails.append("integ4 맥·리눅스 = 잼 · 상태 파일 0 이 아님")
+    if jc.DAILY_WARMUP_CAP_S > 3 * 3600:
+        fails.append("integ4 미룸 상한 %r초 — 그날 측정이 너무 늦음" % jc.DAILY_WARMUP_CAP_S)
+
     if fails:
         print("FAIL: " + " | ".join(fails))
         return 1
-    print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f+%d ≤ %d"
-          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, jc.AGORA_MIN_TIMEOUT_S, room))
+    print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f ≤ %d"
+          " · 3g 기동 직후 미룸 %s · integ4 반복 재기동 %d판 = 첫 미룸 + %d분에 잼(날 바뀜 초기화 · 깨짐·미래·쓰기 실패 = 잼 · 맥 무변)"
+          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room, got4, len(got5), jc.DAILY_WARMUP_CAP_S // 60))
     return 0
 
 

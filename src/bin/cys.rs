@@ -3692,7 +3692,7 @@ fn main() {
             AUTOSTART.store(false, std::sync::atomic::Ordering::Relaxed);
             // ★1.1.8 U2: 러너·복구기의 데몬 RPC(정비 모드·좌석 토큰·org.status) — 자동 기동 없이(위 AUTOSTART false).
             cys::update::auto::set_rpc(|m, p| request(m, p).map_err(|e| e.to_string()));
-            let hooks = cys::update::check::Hooks { seats: &update_seat_facts, pending_approvals: &update_pending_approvals };
+            let hooks = cys::update::check::Hooks { seats: &update_seat_facts, pending_approvals: &update_pending_approvals, schedule_running: &update_schedule_running };
             if let Some(rc) = cys::update::cli::dispatch(&args, &hooks) {
                 std::process::exit(rc);
             }
@@ -4033,6 +4033,22 @@ fn held_send_warning(r: &Value, sid: u64, in_pane: bool) -> Option<String> {
          또는 `cys send --queued --surface {sid} '<글>'`(좌석이 조용할 때 자동 제출)을 쓴다.",
         r["request_id"].as_str().unwrap_or("?")
     ))
+}
+
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ① · 원작자 0.15.3 `8cc3a8e81` 의 `held_send_line` 뜻) 직접 `cys send` 의 stdout 한 줄(순수).
+/// 데몬이 본문을 치지 않고 잡아 뒀으면(`held:"awaiting_submit"`) `OK` 를 찍지 않는다 — 보낸 쪽이 배달된 줄 알고 끝내는 것이 결함이었다.
+/// 첫 낱말 `HELD` · 한 줄 · pane 안·밖 모두 · rc 는 호출부가 0 그대로. 큐 배달로 읽히는 낱말(대문자 Q 로 시작하는 큐 줄 머리)은 쓰지 않는다.
+/// held 가 아니면(셸 좌석 · 키 없는 옛 데몬) 종전 `OK{tag}` 바이트 그대로. 기존 stderr 경고([`held_send_warning`] · pane 밖)는 따로 그대로 나간다.
+fn send_direct_result_line(r: &Value, sid: u64, tag: &str) -> String {
+    if r["held"].as_str() != Some("awaiting_submit") {
+        return format!("OK{tag}");
+    }
+    let secs = r["window_ms"].as_u64().map_or(60, |ms| ms / 1000);
+    format!(
+        "HELD (아직 치지 않음 · 배달 전) request {} on surface:{sid}: {secs}초 안에 같은 호출자가 `cys send-key --surface {sid} Return` 을 보내면 제출되고, \
+         아니면 `--queued` 로 다시 보낸다(둘 중 하나) — 둘 다 없으면 배달되지 않고 버려진다(글자는 남지 않음 · `cys doctor held-dropped` 에 해시만){tag}",
+        r["request_id"].as_str().unwrap_or("?")
+    )
 }
 
 fn send_from_param(self_sid: Option<u64>, env_label: Option<&str>) -> serde_json::Value {
@@ -6727,8 +6743,9 @@ fn run(command: Command) -> i32 {
                     if queued {
                         println!("QUEUED (depth {}){}{tag}", r["depth"], queue_durable_suffix(&r));
                     } else {
-                        println!("OK{tag}");
-                        // ★TICKET=cysr-1118-seat ③(master#44ce6e4c = A + 보강): 잡아 둔 본문을 조용히 잃지 않게 stderr 로 알린다(stdout·rc 무변경).
+                        // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ①): 잡아 둔 본문이면 `OK` 대신 한 줄 `HELD …`(rc 0 그대로).
+                        println!("{}", send_direct_result_line(&r, sid, &tag));
+                        // ★TICKET=cysr-1118-seat ③(master#44ce6e4c = A + 보강): 잡아 둔 본문을 조용히 잃지 않게 stderr 로 알린다(rc 무변경 · 1.1.22 N1 부터 stdout 은 위 HELD 줄).
                         if let Some(w) = held_send_warning(&r, sid, cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s)).is_some()) {
                             eprintln!("{w}");
                         }
@@ -9443,7 +9460,7 @@ fn hook_missing_evidence(root: &Value, pack: &std::path::Path, missing: &[&str])
                 "{}[{}] 기대 `{}` · 등록됨 {}",
                 h.script,
                 h.event,
-                cys::pack::hook_command_for(pack, h.script),
+                cys::pack::hook_command_for(pack, h.script).unwrap_or_else(|e| e.to_string()),
                 if found.is_empty() { "없음".to_string() } else { found.join(" ") }
             )
         })
@@ -14370,6 +14387,36 @@ mod seat_latch_negation_tests {
     /// ★(0.14.31 · 리뷰 R2 · codex major) 관문 보류 채택이 복원 연속 지시([RESTORE]/[RECOVER])를 잃지 않는다 —
     /// 지시는 **첫 표식**에 실리고(`mark_gate_pending` 의 `followup`), 채택은 해제 전에 표식에서 읽어 전문 뒤에
     /// **한 제출**로 잇는다. 순수 함수는 직접 실행하고, 배선(세 호출부가 지시를 넘기는가 · 채택이 읽는가)은 소스로 잰다.
+    /// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ①) 직접 `cys send` 의 stdout — 잡아 둔 본문이면 `OK` 대신 `HELD` 한 줄(pane 안·밖 같음),
+    /// 그 밖(바로 쓴 본문 · held 키 없는 옛 데몬)은 `OK{tag}` 바이트 그대로. 낱말 `QUEUED` 없음 · 안내에 적은 옵션은 실제 CLI 에 있다.
+    #[test]
+    fn n1_send_direct_result_line_says_held_instead_of_ok_only_for_a_held_body() {
+        let held = json!({"surface_id": 3, "sent": true, "request_id": "r-1", "held": "awaiting_submit", "window_ms": 60000});
+        let l = send_direct_result_line(&held, 3, "");
+        assert!(l.starts_with("HELD ") && l.lines().count() == 1 && !l.contains("QUEUED"), "HELD 한 줄 · QUEUED 없음: {l}");
+        for needle in ["request r-1", "surface:3", "60초", "`cys send-key --surface 3 Return`", "`--queued`", "버려진다", "cys doctor held-dropped"] {
+            assert!(l.contains(needle), "{needle} 없음: {l}");
+        }
+        assert!(!l.contains("잡아 뒀다"), "stderr 경고 문구와 겹치지 않는다(e2e 가 stdout 에 경고가 섞였는지 그 낱말로 잰다): {l}");
+        // 다중 대상 꼬리(tag)는 끝에 그대로.
+        assert!(send_direct_result_line(&held, 3, " → surface:3").ends_with(" → surface:3"));
+        // 창 값이 다르면 그 값(초) · 키가 없으면 60초(데몬 상수와 같은 기본).
+        assert!(send_direct_result_line(&json!({"held": "awaiting_submit", "request_id": "r-2", "window_ms": 30000}), 7, "").contains("30초"));
+        // 대조군: 바로 쓴 본문 · held 키 없는 옛 데몬 · 다른 held 값 = 종전 `OK{tag}` 바이트 그대로.
+        assert_eq!(send_direct_result_line(&json!({"surface_id": 3, "sent": true}), 3, ""), "OK");
+        assert_eq!(send_direct_result_line(&json!({"surface_id": 3, "sent": true}), 3, " → surface:3"), "OK → surface:3");
+        assert_eq!(send_direct_result_line(&json!({"held": "something_else"}), 3, ""), "OK");
+        // 안내에 적은 옵션이 실제 CLI 에 있다.
+        use clap::CommandFactory;
+        let send = Cli::command().find_subcommand("send").expect("send").clone();
+        assert!(send.get_arguments().any(|a| a.get_long() == Some("queued")), "send --queued 가 없다");
+        // 배선: 직접 전송 갈래는 이 함수로 찍는다(`OK{tag}` 직찍기 0 — 큐 갈래의 QUEUED 줄은 별개).
+        let src = include_str!("cys.rs");
+        let arm = &src[src.find("Command::Send {").expect("send arm")..src.find("Command::SendKey {").expect("sendkey arm")];
+        assert!(arm.contains("println!(\"{}\", send_direct_result_line(&r, sid, &tag));"), "직접 전송 갈래가 HELD 판정 함수를 안 부른다");
+        assert!(!arm.contains(&["println!(\"OK", "{tag}\")"].concat()), "직접 전송 갈래에 OK 직찍기가 남았다");
+    }
+
     /// TICKET=cysr-1118-seat ③ — pane 밖 「잡아 둠」 응답만 stderr 경고(stdout·rc 무변경) · 안내 = 실제 있는 두 옵션 이름.
     #[test]
     fn held_send_warning_only_outside_a_pane_and_names_real_options() {
@@ -17172,6 +17219,7 @@ fn launch_create_env_pairs(spec: &Value, agent: &str) -> Vec<(String, String)> {
     cys::inject_claude_alt_screen_default(&mut pairs, bin);
     // ★v116-integ B: 제안 글 끄기 env — D5 와 같은 자리 · 같은 규약(Windows 에서 pane 에 닿는 유일한 경로).
     cys::inject_claude_prompt_suggestion_default(&mut pairs, bin);
+    cys::inject_claude_feedback_survey_default(&mut pairs, bin); // ★1.1.22 E#12 설문 끄기(키 부재 시에만)
     cys::inject_claude_effort_env(&mut pairs, agent, bin);
     pairs
 }
@@ -17188,9 +17236,81 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
         for (k, v) in env {
             s.push_str(&format!("{k}=\"{v}\" "));
         }
-        s.push_str(cmd);
+        let (line, skipped) = with_codex_seat_tool_vars_from(cmd, |n| std::env::var(n).ok());
+        for (n, why) in &skipped {
+            eprintln!("[launch-agent] codex 좌석 변수 {n} 는 싣지 않음 — 값 꼴 위험({why}) · 그 변수는 codex 설정 정책대로");
+        }
+        s.push_str(&line);
         (s, Vec::new())
     }
+}
+
+/// ★1.1.22 v0152-core 카드 5(원작자 0.15.2 `ba55158dd` 재구현 · TICKET=cysr-1122-v0152-core-1203) codex 좌석이 **우리** 좌석의
+/// 도구 변수를 잃지 않게 하는 변수들. codex 설정이 `[shell_environment_policy] inherit = "core"` 면 codex 가 띄우는 명령 셸에는
+/// HOME LOGNAME PATH SHELL USER USERNAME TMPDIR TEMP TMP 만 간다(원작자 실측 codex-cli 0.171.0). 우리 맥 좌석 길(1.1.21
+/// `macos_devtools::seat_path`)은 로그인 셸의 path_helper 가 `PATH_HELPER_ROOT` 를 읽어 앱 python3·git 을 앞에 두는 방식이라
+/// codex 의 `-lc` 셸에서 그 변수가 지워지면 개발 도구 없는 맥의 `/usr/bin/python3`·`git`(애플 껍데기)가 설치 창을 띄운다.
+/// 원작자 목록(`DEVELOPER_DIR` …)이 아니라 **우리가 좌석에 싣는 쌍**이다: `PATH_HELPER_ROOT`·`CYS_PATH_HELPER_ROOT`(seat_path.rs) ·
+/// `CYS_PY`·`CYS_PY_ORIGIN`(macos_devtools.rs) · `PYTHONDONTWRITEBYTECODE`·`PYTHONUTF8`(lib.rs). `DEVELOPER_DIR` 는 우리가 싣지 않는다.
+const CODEX_SEAT_TOOL_VARS: [&str; 6] = [
+    cys::macos_devtools::ENV_PATH_HELPER_ROOT,
+    cys::macos_devtools::ENV_CYS_PATH_HELPER_ROOT,
+    cys::macos_devtools::ENV_CYS_PY,
+    cys::macos_devtools::ENV_CYS_PY_ORIGIN,
+    cys::ENV_PY_NO_BYTECODE,
+    cys::ENV_PY_UTF8,
+];
+
+/// ★r2(codex 1R 항목 3 · 닫히는 쪽) TOML 다중 리터럴 `'''…'''` 에 그대로 넣으면 값이 바뀌거나 깨질 수 있는 꼴 — 이유(진단용) 또는 None.
+/// 작은따옴표 셋 포함(리터럴이 닫힘) · 맨 앞 줄바꿈(TOML 이 첫 줄바꿈을 지움 — codex-cli 0.167.0 실측 = 값이 달라짐) · 제어 문자(줄바꿈·탭 등 —
+/// 0.167.0 은 그대로 나르지만 판본 차이에 기대지 않는다 · 실측표 logs/card5-r2-value-table-codex-0.167.txt). 값 범위 근거: 우리 여섯 값의
+/// 생산자는 이 꼴을 만들지 않는다 — PATH_HELPER_ROOT·CYS_PATH_HELPER_ROOT = `seat_path` 가 `UNSAFE_PATH_CHARS`(작은따옴표·줄바꿈·CR·탭 포함)가
+/// 든 경로면 아예 싣지 않음 · CYS_PY = 앱 번들 python 경로 · CYS_PY_ORIGIN = 고정 문자열 · PYTHON* = `1`. 이 가드는 사용자가 미리 넣은 값·이상한 설치 경로용이다.
+fn codex_toml_literal_hazard(v: &str) -> Option<&'static str> {
+    if v.contains("'''") {
+        Some("작은따옴표 셋")
+    } else if v.starts_with('\n') || v.starts_with('\r') {
+        Some("맨 앞 줄바꿈")
+    } else if v.chars().any(char::is_control) {
+        Some("제어 문자")
+    } else {
+        None
+    }
+}
+
+/// 실행할 바이너리가 codex 인 unix 실행 줄에, 바이너리 **바로 뒤**(하위 명령 `resume --last` 앞 · 최상위 플래그 자리)에
+/// 변수마다 `${N:+-c} ${N:+"shell_environment_policy.set.N='''$N'''"}` 를 끼운다. 값은 좌석 셸이 **자기 변수**를 전개해 채운다
+/// (데몬이 그 좌석에 실은 값 그대로) — 변수가 없거나 비었으면 두 단어가 모두 사라진다(개발 도구가 있는 맥에는 PATH_HELPER_ROOT
+/// 플래그가 없다). TOML `'''…'''` 은 공백·작은따옴표·역슬래시·큰따옴표를 그대로 나른다 — 따옴표 없는 `1` 은 codex 를 세우지 못한다
+/// (원작자 실측: 정수 → 형식 오류). 사용자 codex 설정은 건드리지 않는다. 판별 = env 대입 다음 첫 낱말의 마지막 경로 성분이 정확히
+/// `codex`(감싼 실행기·`codex-x` 는 대상 아님 = 바이트 그대로). 한계: 사람이 pane 에 직접 친 codex 에는 플래그가 없다 · POSIX 셸 전개에
+/// 기댄다(같은 줄의 claude 환경값도 이미 `${…:-…}` 에 기댄다).
+///
+/// ★r2: `lookup` = 실행 줄을 만드는 쪽에서 보이는 변수 값(launch-agent · 좌석 값과 같은 생산자 · 같은 앱·같은 사용자).
+/// 값이 보이고 위험 꼴이면 그 변수의 두 단어를 **싣지 않는다**(그 변수만 기준 줄과 같게) · 돌려주는 목록 = (변수, 이유) 진단.
+/// 값이 안 보이면 종전대로 좌석 셸 전개에 맡긴다(좌석 값만 따로 위험하면 codex 가 설정 오류로 서지 않거나 맨 앞 줄바꿈이 빠진다 · 남은 위험).
+fn with_codex_seat_tool_vars_from(
+    cmd: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<(&'static str, &'static str)>) {
+    let Some(bin) = cmd.split_whitespace().find(|t| !is_env_assignment(t)) else {
+        return (cmd.to_string(), Vec::new());
+    };
+    if bin.rsplit('/').next() != Some("codex") {
+        return (cmd.to_string(), Vec::new());
+    }
+    let end = bin.as_ptr() as usize - cmd.as_ptr() as usize + bin.len();
+    let mut s = String::from(&cmd[..end]);
+    let mut skipped = Vec::new();
+    for n in CODEX_SEAT_TOOL_VARS {
+        if let Some(why) = lookup(n).as_deref().and_then(codex_toml_literal_hazard) {
+            skipped.push((n, why));
+            continue;
+        }
+        s.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+    }
+    s.push_str(&cmd[end..]);
+    (s, skipped)
 }
 
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
@@ -17206,8 +17326,11 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
 /// 세션이 없으면 fresh 로 정직하게 기동하고, 호출부는 `effective_resume=false` 로 **전문 디렉티브 +
 /// [RESTORE]** 를 주입한다(`boot_agent_on_surface`). `resume_arg_fallback` 키는 **읽되 claude 에는
 /// 적용하지 않는다**(사용자 agents.json 동결본 호환 — 키를 지우라고 요구하지 않는다).
-/// 범위는 claude 어댑터만이다: gemini 의 `--continue` 는 placeholder 가 없어 이 분기에 오지 않고,
-/// codex 의 `resume --last` 폴백은 세션 개념이 달라 종전대로 둔다(codex 검토 지적).
+/// 범위는 claude·codex 어댑터다: gemini 의 `--continue` 는 placeholder 가 없어 이 분기에 오지 않는다.
+/// ★S1(1.1.22 · 원작자 0.15.3 22222b2fd U1 row 9) codex 도 id 가 없으면 새 대화(`None`)다 — 종전 `resume --last` 폴백
+/// (원작자 0.14.31 「세션 개념이 달라 종전대로」)은 cwd 의 **마지막** interactive codex 대화를 좌석 무관하게 이어받았다
+/// (원작자 dept-1 2026-11-26 실측). N3 뒤 윈도우 codex 좌석은 핀이 늘 비어 그 폴백이 상시 길이 된다. id 가 **있는** codex
+/// 좌석은 종전 그대로 핀을 붙인다. 「단독 좌석이면 `--last` 유지」 안을 고르지 않은 근거 = DESIGN-S1.md.
 ///
 /// ★(리뷰 R1b) claude 의 세션 **파일** 검사는 placeholder 조기 반환보다 **앞**이다 — placeholder 없는
 /// 사용자 어댑터도 파일이 없으면 None(fresh). 파일이 있으면 그 인자를 그대로 붙인다(종전 호환).
@@ -17219,10 +17342,11 @@ fn resolve_resume_suffix(
     cwd: Option<&str>,
     fallback: &str,
 ) -> Option<String> {
-    // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — **claude 한정**이다(리뷰 R1 · codex
-    //   major): 타 어댑터의 빈 id 는 종전 그대로 치환된다(codex `resume {session_id}` + `""` → `resume ` —
-    //   F-1 의 범위는 claude 어댑터만이고, 그 밖의 동작 변경은 이 WP 의 계약 밖이다).
-    let session_id = if agent == "claude" {
+    // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — claude·codex 한정이다(리뷰 R1 · codex
+    //   major · ★S1 1.1.22 에 codex 합류 — 종전 codex `resume {session_id}` + `""` → `resume ` 깨진 줄): 그 밖 어댑터의
+    //   빈 id 는 종전 그대로 치환된다.
+    let no_session_is_fresh = agent == "claude" || agent == "codex"; // ★S1(1.1.22 · 원작자 0.15.3 U1 row 9)
+    let session_id = if no_session_is_fresh {
         session_id.filter(|s| !s.trim().is_empty())
     } else {
         session_id
@@ -17230,7 +17354,7 @@ fn resolve_resume_suffix(
     // ★(F-1) claude 는 세션이 없으면 **어떤 resume 인자도** 붙이지 않는다 — placeholder 없는 사용자
     //   어댑터(`resume_arg: "--continue"`)도 같은 규칙이다(그 인자가 정확히 오염 경로다). 이 검사가
     //   placeholder 조기 반환보다 **앞**에 있어야 우회가 없다(codex 설계 검토 Q4).
-    if agent == "claude" && session_id.is_none() {
+    if no_session_is_fresh && session_id.is_none() {
         eprintln!(
             "[launch-agent] resume 생략: session_id 없음 — `{arg}`/`{fallback}` 어느 것도 붙이지 않고 \
              fresh 로 기동한다(F-1 · `--continue` 는 역할 무관 최근 대화를 이어받아 자가치유를 오염시킨다)"
@@ -18080,6 +18204,7 @@ fn boot_agent_on_surface(
     cys::inject_claude_alt_screen_default(&mut env_pairs, extract_bin(&cmd, agent));
     // ★v116-integ B: 제안 글 끄기 env — 키 부재 시에만(사용자 agents.json 을 고친 기계 포함 · lib 헬퍼 doc).
     cys::inject_claude_prompt_suggestion_default(&mut env_pairs, extract_bin(&cmd, agent));
+    cys::inject_claude_feedback_survey_default(&mut env_pairs, extract_bin(&cmd, agent)); // ★1.1.22 E#12 설문 끄기(키 부재 시에만)
     // ★v116-seat N-4: Claude 좌석 effort = env(키 부재 시에만 high) — lib `inject_claude_effort_env` doc.
     cys::inject_claude_effort_env(&mut env_pairs, agent, extract_bin(&cmd, agent));
     // ★chrome-preset: 크롬 도구는 master 좌석만 — lib `chrome_allowed_for` doc(Windows 재기동은 아래 --settings 가 닿는다).
@@ -20731,6 +20856,7 @@ cys close-surface <ref> · cys ps / cys kill <pid> · cys pause(큐 배달·스�
 (preflight·claim-role·cys boot·check)을 손으로 재현하는 것도 같은 중복이다. \
 그 밖에는 §0의 잔여 의무(③복원 점검·⑤승인 채널 확보·⑥구동 보고)를 하고, 위 내용을 사용자에게 \
 그대로 알려도 된다. \
+부트가 끝나기 전(이 레인 boot-last 의 자기 런 완주 전)에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 마라(오너 질문에는 답한다). \
 구동 보고 후에는 orchestra next-action 으로 다음 액션 큐를 결정론 확인하라 — \
 ★임무 게이트(exit code가 사실이다): exit 0=오너가 이 세션에 임무를 지정했다 → 자율 착수 / \
 exit 3=임무 미지정 → **자율 착수 금지**, 출력된 \"대기 중인 작업 N건이 있습니다. 이어서 \
@@ -25864,6 +25990,183 @@ fn cycle_spec_or_explicit_clear(
 ///   (`…/department pack/hooks/session-start.sh` · `session_start_hook_command` 의 Windows quote 규약).
 ///   앵커 절단은 공백 경로와 뒤따르는 인자를 **동시에** 가른다. `$` 배제는 그 경로 토큰에만 건다.
 fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBuf> {
+    // ★N5 ⓖ1 r2(TICKET=cysr-1122-v0154-low · codex 1R BLOCK A): unix = 셸이 실제로 그 파일을 실행하는 줄만 인정(셸 낱말 토큰화).
+    //   Windows = 기준판 앵커 절단 그대로(writer = 늘 큰따옴표 꼴 · 정슬래시).
+    if cfg!(windows) {
+        registered_hook_anchor_cut(command)
+    } else {
+        registered_hook_unix_words(command)
+    }
+}
+
+/// [`registered_hook_unix_words`] 가 읽은 셸 낱말 하나.
+struct HookShWord {
+    /// 따옴표를 푼 값(펼침 전).
+    value: String,
+    /// 첫 글자부터 인용 없이 시작했는가(`K=V` 대입·인터프리터·깃발 판정은 무인용 낱말만).
+    bare: bool,
+    /// 인용 밖 글롭 글자(`*?[]{}`)가 있는가.
+    glob: bool,
+    /// 셸이 펼치는 값(`$` · 첫 글자 `~`)이 들어 있는가 = 글자로 검증 불가.
+    dynamic: bool,
+    /// 낱말 안 어디든 따옴표가 있었는가(글롭 생존 시험은 따옴표 없는 낱말만 — writer 의 무인용 꼴).
+    quoted: bool,
+}
+
+/// unix `sh -c` 가 이 명령을 낱말로 나눈 결과 — 우리가 글자 그대로 따라 읽을 수 있는 꼴만. 그 밖(제어 글자 · 인용 밖 `;&|()<>\`백틱 ·
+/// 큰따옴표 안 백틱·`\` · 닫히지 않은 따옴표)은 `None` = 판정 불가 = 미등록(CLI 1회 주입 · 무해 쪽). 인용 밖 낱말 첫 `#` 은 주석(뒤를 버림).
+fn hook_unix_shell_words(command: &str) -> Option<Vec<HookShWord>> {
+    let mut words = Vec::new();
+    let mut cur: Option<HookShWord> = None;
+    let mut it = command.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == ' ' || c == '\t' {
+            words.extend(cur.take());
+            continue;
+        }
+        if (c as u32) < 0x20 || c as u32 == 0x7F {
+            return None; // ★a4: writer 가 먼저 거부하는 제어 글자(개행 = 명령 구분자 포함)
+        }
+        if cur.is_none() && c == '#' {
+            break;
+        }
+        let w = cur.get_or_insert_with(|| HookShWord {
+            value: String::new(),
+            bare: !matches!(c, '\'' | '"'),
+            glob: false,
+            dynamic: c == '~',
+            quoted: false,
+        });
+        match c {
+            '\'' => loop {
+                w.quoted = true;
+                match it.next()? {
+                    '\'' => break,
+                    x if (x as u32) < 0x20 || x as u32 == 0x7F => return None,
+                    x => w.value.push(x),
+                }
+            },
+            '"' => loop {
+                w.quoted = true;
+                match it.next()? {
+                    '"' => break,
+                    '`' | '\\' => return None,
+                    x if (x as u32) < 0x20 || x as u32 == 0x7F => return None,
+                    x => {
+                        w.dynamic |= x == '$';
+                        w.value.push(x);
+                    }
+                }
+            },
+            ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\\' | '`' => return None,
+            x => {
+                w.dynamic |= x == '$';
+                w.glob |= cys::pack::HOOK_PATH_SHELL_VARIES.contains(x);
+                w.value.push(x);
+            }
+        }
+    }
+    words.extend(cur.take());
+    Some(words)
+}
+
+/// ★N5 ⓖ1 r2 unix 판정: 낱말 = [`K=V` 대입…] [`env` [`K=V`…]] [인터프리터 [허용 깃발…]] <경로> [인자…].
+/// ⓐ 인터프리터 = sh·bash·dash·zsh(경로로 적었으면 실재 ∧ 실행 가능) · 깃발 = `-e -x -u -v -f` 묶음과 `--` 만 — 긴 깃발(`--norc` 등 ·
+///   셸마다·차례마다 갈림)·`-s`(표준 입력) `-c` `-n`(실행 안 함) `-o`·`-O`(인자를 먹음) `-i` 등 그 밖 = 미등록(모르면 미등록) ·
+///   `PATH=` 대입 = 미등록 · 인터프리터 없는 직접 호출 = 실행 비트가 있을 때만.
+/// 남는 한계(master#0e395bb5 수용): 손으로 쓴 `bash --norc …`·`command sh …`·`exec sh …`·뒤 리다이렉션·역슬래시 이스케이프 줄은 셸에선 돌아도
+///   미등록으로 읽힌다 = 최대 2회 주입(무해 쪽) · 우리 writer 는 이런 꼴을 내지 않는다.
+///   `env` 뒤 깃발(`-u NAME` 등)도 미등록. ⓑ 경로 = 한 낱말 전체가 `…/hooks/session-start.sh` 로 끝남 · 펼침(`$`·`~`) 없음 ·
+///   인용 밖 글롭 글자가 있으면 writer 와 같은 `/bin/sh` 생존 시험(`pack::legacy_hook_path_alive` = 첫 낱말이 그 경로)일 때만 ·
+///   파일 실재 + 형제 `_lib.sh`(종전 술어 그대로).
+fn registered_hook_unix_words(command: &str) -> Option<std::path::PathBuf> {
+    const ANCHOR: &str = "hooks/session-start.sh";
+    let words = hook_unix_shell_words(command)?;
+    let mut i = 0;
+    let is_assign = |w: &HookShWord| {
+        w.bare
+            && w.value.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    let base = |w: &HookShWord| w.value.rsplit('/').next().unwrap_or("").to_string();
+    // ★r3(codex 델타 r2 B2 · 「모르면 미등록」): `PATH` 를 바꾸는 대입이 있으면 인터프리터를 무엇으로 찾을지 모른다 = 미등록.
+    let path_assign = |w: &HookShWord| is_assign(w) && w.value.starts_with("PATH=");
+    // 경로로 적은 실행 주체(`/bin/sh` · `/usr/bin/env`)는 실재 ∧ 실행 가능일 때만 · 맨 이름은 PATH 로 찾는다(위 대입 검사).
+    let runnable = |w: &HookShWord| !w.value.contains('/') || hook_path_executable(std::path::Path::new(&w.value));
+    while words.get(i).is_some_and(is_assign) {
+        if words.get(i).is_some_and(path_assign) {
+            return None;
+        }
+        i += 1;
+    }
+    if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && base(w) == "env") {
+        if !runnable(&words[i]) {
+            return None;
+        }
+        i += 1;
+        while words.get(i).is_some_and(is_assign) {
+            if words.get(i).is_some_and(path_assign) {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    let mut interpreter = false;
+    if words.get(i).is_some_and(|w| w.bare && !w.dynamic && !w.glob && matches!(base(w).as_str(), "sh" | "bash" | "dash" | "zsh")) {
+        if !runnable(&words[i]) {
+            return None;
+        }
+        interpreter = true;
+        i += 1;
+        while let Some(w) = words.get(i).filter(|w| w.bare && w.value.starts_with('-')) {
+            // ★r3(codex 델타 r2 B1): 긴 깃발은 셸마다·차례마다 갈린다(zsh·dash 는 --norc 를 모름 · bash 는 짧은 깃발 뒤 긴 깃발 거부) =
+            //   `--`(깃발 끝) 만 남기고 전부 미등록 · 짧은 깃발 묶음 e·x·u·v·f 는 sh·bash·zsh·dash 모두 실행(codex 실측).
+            let ok = w.value == "--"
+                || (w.value.len() > 1 && !w.value.starts_with("--") && w.value[1..].chars().all(|c| matches!(c, 'e' | 'x' | 'u' | 'v' | 'f')));
+            if !ok {
+                return None;
+            }
+            i += 1;
+            if w.value == "--" {
+                break;
+            }
+        }
+    }
+    let w = words.get(i)?;
+    if w.dynamic || !w.value.ends_with(ANCHOR) || w.value.starts_with('-') {
+        return None;
+    }
+    if w.glob && (w.quoted || !cys::pack::legacy_hook_path_alive(&w.value)) {
+        return None;
+    }
+    let path = std::path::PathBuf::from(&w.value);
+    // ★r3(codex 델타 r2 B2): 인터프리터 없이 경로를 직접 부르는 꼴은 그 파일에 실행 비트가 있어야 돈다(없으면 rc 126).
+    if !interpreter && !hook_path_executable(&path) {
+        return None;
+    }
+    if path.is_file() && path.parent()?.join("_lib.sh").is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// 실재하는 보통 파일이고 실행 비트가 하나라도 있는가(unix) — [`registered_hook_unix_words`] 의 실행 주체·직접 호출 판정.
+fn hook_path_executable(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// 기준판(de50011f7) 앵커 절단 판정 — 이제 Windows 전용([`registered_pack_session_start_hook`]).
+fn registered_hook_anchor_cut(command: &str) -> Option<std::path::PathBuf> {
     const ANCHOR: &str = "hooks/session-start.sh";
     // ① 앞머리의 `K=V` 대입·인터프리터·플래그를 벗긴다(첫 경로 토큰에서 멈춘다).
     let mut rest = command.trim();
@@ -25893,7 +26196,14 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
     {
         return None;
     }
-    let script = rest[..end].trim_start_matches(['"', '\'']);
+    let mut script = rest[..end].trim_start_matches(['"', '\'']).to_string();
+    // ★카드 4(v0152-gate · codex 1R R-5): 우리 writer 가 낸 작은따옴표 낱말(`'/a/it'"'"'s/…'`)은 풀어서 본다.
+    if rest.starts_with('\'') && after.starts_with('\'') {
+        if let Some(p) = cys::pack::posix_unquote_ours(&format!("{}'", &rest[..end])) {
+            script = p;
+        }
+    }
+    let script = script.as_str();
     // ③ 전개되지 않은 셸 변수가 **경로 토큰에** 있으면 검증 불가 = 미인정(강등 = CLI 1회 주입 = 무해 쪽).
     if script.contains('$') {
         return None;
@@ -25909,12 +26219,16 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
 /// 이 좌석의 settings.json 에 cys SessionStart 훅이 등록돼 있는가.
 /// Some(true)=등록 · Some(false)=읽었으나 미등록 · None=읽기·파싱 실패로 판정 불능.
 fn session_start_hook_registered(settings_root: Option<&Value>) -> Option<bool> {
+    session_start_hook_registered_for(settings_root, &cys::pack::pack_dir())
+}
+
+/// [`session_start_hook_registered`] 의 팩 주입판. r6 · ②(master#7c13ef70 · codex 5R 3 짝): 팩 경로 거부 = 정확 일치 없음 —
+/// 빈 글자를 비교에 넘기면 `"command": ""` 하나로 「등록」 거짓 참(CLI 주입이 빠져 지침 0회).
+fn session_start_hook_registered_for(settings_root: Option<&Value>, pack: &std::path::Path) -> Option<bool> {
     let root = settings_root?;
-    let exact = cys::pack::hook_registered_in(
-        root,
-        "SessionStart",
-        &cys::pack::session_start_hook_command(&cys::pack::pack_dir()),
-    );
+    let exact = cys::pack::session_start_hook_command(pack)
+        .map(|c| cys::pack::hook_registered_in(root, "SessionStart", &c))
+        .unwrap_or(false);
     // 부서 pane 은 다른 팩의 훅을 등록한다. 이 팩과 정확 일치만 재면 실행 중인 훅을
     // 미등록으로 강등해 훅 1회 + CLI 1회 이중 주입한다. OS 경로 구분자·닫는 인용부호를
     // 정규화한 스크립트 접미사도 인정해 그 반대편 사고를 막는다.
@@ -29171,6 +29485,14 @@ fn update_seat_facts() -> Option<Vec<cys::update::gates::SeatFact>> {
 }
 
 /// ★1.1.8 U1(§3-4 N5 ⓑ · 📌16): 응답 대기 승인 요청 수(외부 발행 예정의 대리 신호). 데몬 없음 = None(보류).
+/// ★1.1.22(TICKET=cysr-1122-gates-1202 · 안 A · N4): 데몬이 아는 「지금 도는 일정 명령 수」 — `schedule.status` 의 가산 칸
+/// `running_commands` + ★A 데몬 묶음 안 다른 프로세스(`group_members` · 내장 갱신 잡 셸 가지 제외 = `sched::schedule_busy`).
+/// 데몬 없음·RPC 실패·칸 없음(옛 데몬)·null = None = 모름 = 보류.
+fn update_schedule_running() -> Option<(u64, String)> {
+    let v = request("schedule.status", json!({})).ok()?;
+    cys::update::sched::schedule_busy(&v)
+}
+
 fn update_pending_approvals() -> Option<u64> {
     let r = request("feed.list", json!({"status": "pending"})).ok()?;
     Some(r["items"].as_array()?.len() as u64)
@@ -33814,6 +34136,9 @@ mod tests {
         assert_eq!(rel, pk, "두 레인 팩 하한이 갈렸다(release={rel} · pack-release={pk})");
         let v: Vec<u64> = rel.split('.').map(|x| x.parse().expect("숫자")).collect();
         assert!(v >= vec![1, 1, 7], "팩 하한 {rel} < 1.1.7 — 옛 바이너리가 --ack-only 를 모른다");
+        // ★S3(TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1): 1.1.22 는 훅 줄 인용(빈칸 경로)을 파이썬 writer 와 Rust
+        //   writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 죽은 줄을 다시 붙인다.
+        assert!(v >= vec![1, 1, 22], "팩 하한 {rel} < 1.1.22 — 1.1.21 Rust 병합기가 빈칸 경로에 무인용 훅 줄을 다시 붙인다");
     }
 
     /// ★⑤(1.1.7 · 1.1.8 합성 = 원작자 `verifier_precheck` 본체) 검증자 사전검사(순수) — 같은 창 82 · 판별 불능 83 · 다른 창 통과 · 호출자 pane 아님 = 종전 거동.
@@ -34364,6 +34689,7 @@ mod tests {
             "같은 스크립트를 손으로 재실행하지 마라",  // 중복 기동 금지
             "exit 3=임무 미지정",                      // ②임무 게이트 대수
             "**자율 착수 금지**",
+            "자기 런 완주 전)에는 위임·발주(launch-agent·task-prompt·next-action 착수)를 하지 마라", // ★1.1.22 r2 부트 끝 전 발주 금지(§0-A·CORE 와 같은 뜻)
             "cys feed push --wait",                    // ③승인 통로
             "자율 진행 권한은 기본 미부여",            // ④권한 미부여
             "soul.md",
@@ -39801,7 +40127,7 @@ mod tests {
         // 회귀 가드: 바닐라 Windows 셸은 `.sh`를 인터프리터 없이 실행 못 하고 "open with"
         // 대화상자를 띄운다(claude-code #21847·#24097) → /clear 후 자동 재주입(autopilot 축2)
         // 무력화. Unix는 기존 `sh` 동작을 그대로 보존(제로 회귀).
-        let cmd = cys::pack::session_start_hook_command(std::path::Path::new("/pack"));
+        let cmd = cys::pack::session_start_hook_command(std::path::Path::new("/pack")).unwrap();
         // 어느 OS든 항상 동봉된 session-start.sh를 가리킨다
         assert!(
             cmd.contains("hooks/session-start.sh") || cmd.contains("hooks\\session-start.sh"),
@@ -40026,10 +40352,152 @@ mod tests {
 
     #[test]
     fn render_launch_no_env_agent_unchanged() {
-        // env 없는 에이전트(gemini/codex·레거시): 양 OS 모두 cmd 그대로, 주입 없음.
+        // env 없는 에이전트(gemini·레거시): 양 OS 모두 cmd 그대로, 주입 없음. (codex 의 unix 줄은 카드 5 시험 아래.)
         let (send, inject) = render_launch("~/.local/bin/agy --dangerously-skip-permissions", &[]);
         assert_eq!(send, "~/.local/bin/agy --dangerously-skip-permissions");
         assert!(inject.is_empty());
+    }
+
+    /// ★1.1.22 v0152-core 카드 5(원작자 0.15.2 `45675637a` 시험의 우리 판 · TICKET=cysr-1122-v0152-core-1203): codex 좌석의 실행 줄이
+    /// **우리** 좌석 도구 변수 6개를 `-c shell_environment_policy.set.…` 로 싣는다. 값은 좌석 셸이 전개하고, 비었거나 없으면 플래그가 없다.
+    const V0152_CODEX_VARS: [&str; 6] = [
+        "PATH_HELPER_ROOT",
+        "CYS_PATH_HELPER_ROOT",
+        "CYS_PY",
+        "CYS_PY_ORIGIN",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONUTF8",
+    ];
+
+    #[test]
+    fn v0152_codex_launch_line_carries_our_seat_tool_variables() {
+        assert_eq!(CODEX_SEAT_TOOL_VARS, V0152_CODEX_VARS, "우리 좌석이 싣는 변수 이름(상수 출처 = seat_path.rs · macos_devtools.rs · lib.rs)");
+        let cmd = "codex --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last";
+        let (send, inject) = render_launch(cmd, &[]);
+        #[cfg(not(windows))]
+        {
+            let mut want = String::from("codex");
+            for n in V0152_CODEX_VARS {
+                want.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+            }
+            want.push_str(" --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last");
+            assert_eq!(send, want, "codex 실행 줄: 바이너리 바로 뒤(하위 명령 resume 앞)에 변수마다 두 단어");
+            assert!(inject.is_empty());
+            // codex 가 아닌 줄은 바이트 그대로(우리 어댑터 cmd 전부 + 이름만 비슷한 것 + 빈 cmd).
+            for other in ["claude --dangerously-skip-permissions", "~/.local/bin/agy --dangerously-skip-permissions", "grok", "",
+                          "codex-wrapper --x", "/opt/x/codexx", "mycodex"] {
+                assert_eq!(render_launch(other, &[]).0, other, "codex 가 아닌 줄은 바이트 그대로");
+            }
+            // 경로로 적은 codex · env 접두(어댑터 env 쌍과 cmd 안 대입) 도 같은 규칙 — 플래그는 바이너리 바로 뒤.
+            let (p, _) = render_launch("/opt/homebrew/bin/codex --no-daemon", &[]);
+            assert!(p.starts_with("/opt/homebrew/bin/codex ${PATH_HELPER_ROOT:+-c} "), "{p}");
+            let env = vec![("CODEX_HOME".to_string(), "/x".to_string())];
+            let (e, _) = render_launch("A=1 codex --no-daemon", &env);
+            assert!(e.starts_with("CODEX_HOME=\"/x\" A=1 codex ${PATH_HELPER_ROOT:+-c} "), "{e}");
+            assert!(e.ends_with("'''$PYTHONUTF8'''\"} --no-daemon"), "{e}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(send, cmd, "Windows 는 순수 cmd 그대로");
+            assert!(inject.is_empty());
+        }
+    }
+
+    /// ★r2(codex 1R 항목 3 · 닫히는 쪽): 실행 줄을 만드는 쪽에서 보이는 값이 TOML 다중 리터럴에 위험한 꼴이면 **그 변수만** 싣지 않는다.
+    /// 값 표 = 실측표(logs/card5-r2-value-table-codex-0.167.txt)의 꼴 — 안전(그대로 실음): `$`·백틱·`$( )`·공백·큰따옴표·작은따옴표 1~2개·
+    /// 끝/앞 작은따옴표·역슬래시 · 위험(뺌): 작은따옴표 셋 · 맨 앞 줄바꿈(0.167 실측 = 값이 달라짐) · 안쪽 줄바꿈·탭·CR(제어 문자).
+    #[test]
+    fn v0152r2_codex_value_hazards_skip_only_that_variable() {
+        let all_flags = with_codex_seat_tool_vars_from("codex --no-daemon", |_| None).0;
+        let safe = ["/a/$HOME/x", "/a/`id`/x", "/a/$(id)/x", "/a b/c", "/a/\"q\"/x", "/a/b'c", "/a/b''c", "/a/b'", "'/a/b", "/a\\b", ""];
+        for v in safe {
+            let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon", |n| (n == "CYS_PY").then(|| v.to_string()));
+            assert_eq!(line, all_flags, "safe value {v:?} keeps every flag");
+            assert!(skipped.is_empty(), "{v:?}");
+        }
+        let hazards = [("/a/b'''c", "작은따옴표 셋"), ("\n/a/b", "맨 앞 줄바꿈"), ("\r/a/b", "맨 앞 줄바꿈"), ("/a\n/b", "제어 문자"),
+                       ("/a\t/b", "제어 문자"), ("/a\u{1b}[0m", "제어 문자")];
+        for (v, why) in hazards {
+            let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon", |n| (n == "CYS_PY").then(|| v.to_string()));
+            assert_eq!(skipped, vec![("CYS_PY", why)], "{v:?}");
+            assert!(!line.contains("set.CYS_PY="), "{v:?}: the hazardous variable is not carried: {line}");
+            assert!(line.contains("set.CYS_PY_ORIGIN=") && line.contains("set.PATH_HELPER_ROOT="), "{v:?}: the others stay");
+        }
+        // 여섯 다 위험하면 실행 줄 = 기준(8bb196923)과 바이트 동일.
+        let (line, skipped) = with_codex_seat_tool_vars_from("codex --no-daemon resume --last", |_| Some("x'''y".to_string()));
+        assert_eq!(line, "codex --no-daemon resume --last");
+        assert_eq!(skipped.len(), 6);
+        // codex 가 아닌 줄은 값과 무관하게 그대로.
+        assert_eq!(with_codex_seat_tool_vars_from("claude --x", |_| Some("\nbad".into())).0, "claude --x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v0152_codex_launch_line_expands_in_real_shells_to_the_flags_codex_reads() {
+        // 렌더된 줄을 **실제 셸**(/bin/zsh · /bin/bash)이 전개한 뒤 codex 가 받는 argv 를 잰다 — 가짜 `codex` 가 argv 를 한 줄씩 적는다.
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("cys-v0152-codex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let argv_file = base.join("argv.txt");
+        let stub = bin.join("codex");
+        fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", argv_file.display())).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let (line, _) = render_launch("codex --no-daemon --dangerously-bypass-approvals-and-sandbox", &[]);
+        // ★r4(H-SECRET-1): 더미 경로는 /Users 밖 — 시험이 붙드는 것(공백·작은따옴표가 든 경로)은 그대로.
+        let phr = "/tmp/a b/.cys/path-helper-root/h'1";
+        let py = "/Applications/App With Spaces.app/Contents/Resources/runtime/python/bin/python3";
+        let tail = ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox"];
+        let flag = |n: &str, v: &str| vec!["-c".to_string(), format!("shell_environment_policy.set.{n}='''{v}'''")];
+        // 개발 도구 없는 맥(우리 seat_path 적용 + 동봉 python 명시): 여섯 변수 모두.
+        let all: Vec<(&str, &str)> = vec![
+            ("PATH_HELPER_ROOT", phr),
+            ("CYS_PATH_HELPER_ROOT", phr),
+            ("CYS_PY", py),
+            ("CYS_PY_ORIGIN", "bundled-clt-absent"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+            ("PYTHONUTF8", "1"),
+        ];
+        let mut want_all: Vec<String> = all.iter().flat_map(|(n, v)| flag(n, v)).collect();
+        want_all.extend(tail.iter().map(|s| s.to_string()));
+        // 개발 도구가 있는 맥: 판정 not_needed = PATH_HELPER_ROOT 없음 · CYS_PY 없음 · 두 python 변수만. 빈 값도 플래그 0.
+        let with_tools: Vec<(&str, &str)> = vec![("PATH_HELPER_ROOT", ""), ("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONUTF8", "1")];
+        let mut want_tools: Vec<String> = flag("PYTHONDONTWRITEBYTECODE", "1");
+        want_tools.extend(flag("PYTHONUTF8", "1"));
+        want_tools.extend(tail.iter().map(|s| s.to_string()));
+        let want_none: Vec<String> = tail.iter().map(|s| s.to_string()).collect();
+        let mut bad: Vec<String> = Vec::new();
+        let mut ran = 0;
+        for (shell, opts) in [("/bin/zsh", vec!["-f", "-c"]), ("/bin/bash", vec!["--noprofile", "--norc", "-c"])] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            for (case, vars, want) in [
+                ("tool-less mac", &all, &want_all),
+                ("mac with developer tools", &with_tools, &want_tools),
+                ("no seat variables", &vec![], &want_none),
+            ] {
+                let _ = fs::remove_file(&argv_file);
+                let mut c = std::process::Command::new(shell);
+                c.args(&opts).arg(&line).env_clear().env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+                c.env("HOME", &base);
+                for (n, v) in vars.iter() {
+                    c.env(n, v);
+                }
+                let st = c.status().expect("shell");
+                ran += 1;
+                let got: Vec<String> =
+                    fs::read_to_string(&argv_file).unwrap_or_default().lines().map(String::from).collect();
+                if !st.success() || &got != want {
+                    bad.push(format!("{shell} [{case}] rc={st:?}\n  got  {got:?}\n  want {want:?}"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+        assert!(ran > 0, "no POSIX shell found");
+        assert!(bad.is_empty(), "v0152 카드 5 위반 (line = {line}):\n{}", bad.join("\n"));
     }
 
     #[test]
@@ -40180,6 +40648,9 @@ mod tests {
                 .find("cys::inject_claude_prompt_suggestion_default(")
                 .unwrap_or_else(|| panic!("{name}: 제안 글 끄기 주입 호출 부재"));
             assert!(d5 < b, "{name}: B 주입은 D5 뒤");
+            // ★1.1.22 E#12: 설문 끄기 주입도 같은 조립 구간(B 뒤 · render_launch 앞)에 있어야 한다.
+            let e12 = body.find("cys::inject_claude_feedback_survey_default(").unwrap_or_else(|| panic!("{name}: 설문 끄기 주입 호출 부재"));
+            assert!(b < e12 && (!needs_render || body[e12..].contains("render_launch(")), "{name}: 설문 끄기 주입 자리가 조립 구간 밖");
             if needs_render {
                 assert!(body[b..].contains("render_launch("), "{name}: B 주입 뒤에 render_launch 가 와야 한다");
             }
@@ -40195,6 +40666,20 @@ mod tests {
         let mine = launch_create_env_pairs(&json!({"cmd": "claude --x", "env": {k: "true"}}), "claude");
         assert_eq!(mine.iter().filter(|(kk, _)| kk == k).count(), 1, "사용자 값 불가침: {mine:?}");
         assert!(!launch_create_env_pairs(&json!({"cmd": "codex --x"}), "codex").iter().any(|(kk, _)| kk == k));
+        // ★1.1.22 E#12 — 조립 결과 실측(함수 단위 아님): launch-agent surface.create env 맵 · 사용자 값(0·1 무엇이든) 불가침 · claude 밖 0 ·
+        //   unix 기동 줄(render_launch = boot_agent_on_surface 가 보내는 글)에 인라인으로 실림.
+        let s12 = cys::ENV_CLAUDE_FEEDBACK_SURVEY_OFF;
+        let got = launch_create_env_pairs(&json!({"cmd": "claude --x"}), "claude");
+        assert_eq!(got.iter().filter(|(kk, v)| kk == s12 && v == "1").count(), 1, "launch 조립에 설문 끄기 없음: {got:?}");
+        for user_val in ["0", "1"] {
+            let mine = launch_create_env_pairs(&json!({"cmd": "claude --x", "env": {s12: user_val}}), "claude");
+            assert_eq!(mine.iter().filter(|(kk, _)| kk == s12).map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec![user_val], "사용자 값 {user_val} 불가침: {mine:?}");
+        }
+        assert!(!launch_create_env_pairs(&json!({"cmd": "codex --x"}), "codex").iter().any(|(kk, _)| kk == s12));
+        if cfg!(unix) {
+            let (line, _) = render_launch("claude --x", &got);
+            assert!(line.contains(&format!("{s12}=")), "기동 줄에 설문 끄기 env 가 안 실림: {line}");
+        }
     }
 
     #[test]
@@ -43977,7 +44462,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let ev = hook_missing_evidence(&root, pack, &["session-start.sh", "role-bootstrap.sh"]);
         assert_eq!(ev.len(), 2, "{ev:?}");
         assert!(ev[0].starts_with("session-start.sh[SessionStart] 기대 `"), "{}", ev[0]);
-        assert!(ev[0].contains(&cys::pack::hook_command_for(pack, "session-start.sh")), "{}", ev[0]);
+        assert!(ev[0].contains(&cys::pack::hook_command_for(pack, "session-start.sh").unwrap()), "{}", ev[0]);
         assert!(ev[0].contains("session-start.sh`") && !ev[0].ends_with("없음"), "등록된 다른 형태를 못 보였다: {}", ev[0]);
         assert!(ev[1].starts_with("role-bootstrap.sh[UserPromptSubmit]") && ev[1].ends_with("등록됨 없음"), "{}", ev[1]);
         assert!(hook_missing_evidence(&root, pack, &[]).is_empty());
@@ -44494,21 +44979,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             resolve_resume_suffix("claude", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
             None
         );
-        // 범위는 claude 만이다 — codex 의 `resume --last` 폴백(세션 개념이 다름)은 종전 그대로.
-        assert_eq!(
-            resolve_resume_suffix("codex", arg, None, Some("/nonexistent"), Some("/x"), "resume --last"),
-            Some("resume --last".to_string())
-        );
-        // ★(리뷰 R1 · codex major) 빈/공백 id 의 '부재 접기' 도 claude 한정이다 — codex 의 빈 id 는 종전
-        //   (bc01f43)과 **byte-identical** 하게 치환된다(`resume ` · 폴백 `resume --last` 로 승격되지 않는다).
-        //   그 동작이 좋은지는 F-1 의 질문이 아니다 — 범위 밖 동작 변경 0 이 계약이다.
-        for (empty_like, expect) in [(Some(""), "resume "), (Some("  "), "resume   ")] {
-            assert_eq!(
-                resolve_resume_suffix("codex", "resume {session_id}", empty_like, Some("/nonexistent"), Some("/x"), "resume --last"),
-                Some(expect.to_string()),
-                "codex 빈 id({empty_like:?})가 종전과 다르게 해소됐다 — F-1 범위 이탈"
-            );
+        // ★S1(1.1.22 · TICKET=cysr-1122-v0154-restore · master#a3e14bb4 A · 원작자 0.15.3 22222b2fd U1 row 9 · **재핀** — 의도적 기본값 변경)
+        //   codex 도 세션 id 가 없으면 새 대화(None)다. 종전 핀 `Some("resume --last")` 는 cwd 의 **마지막** interactive codex 대화를
+        //   좌석 무관하게 이어받았다(원작자 dept-1 2026-11-26 reviewer-codex node-recover 실측). N3(1.1.22) 뒤 윈도우 codex 좌석은
+        //   lsof 가 없어 핀이 늘 비므로 그 폴백이 상시 길이 된다(codex 1R ④ BLOCK). 빈·공백 id 도 부재다(종전 = `resume `·`resume   ` 깨진 줄).
+        //   placeholder 없는 사용자 인자(`resume --last`)도 우회가 아니다. 판단 근거 = DESIGN-S1.md((가) · (나) sole-seat 는 📌).
+        for none_like in [None, Some(""), Some("  ")] {
+            for codex_arg in ["resume {session_id}", arg, "resume --last"] {
+                assert_eq!(
+                    resolve_resume_suffix("codex", codex_arg, none_like, Some("/nonexistent"), Some("/x"), "resume --last"),
+                    None,
+                    "codex 세션 id 없음({none_like:?} · 인자 {codex_arg:?})에 resume 접미 — cwd 의 남의 대화를 이어받는다(S1)"
+                );
+            }
         }
+        // 대조군: id 가 **있는** codex 좌석은 종전 그대로 그 id 로 재개.
+        assert_eq!(
+            resolve_resume_suffix("codex", "resume {session_id}", Some("019a-s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
+            Some("resume 019a-s1".to_string())
+        );
         // gemini 는 placeholder 없는 `--continue` 를 선언한다(agents.json) — 종전 그대로 부착.
         assert_eq!(
             resolve_resume_suffix("gemini", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
@@ -44610,7 +45099,12 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             .map(|e| ri + e)
             .unwrap_or(src.len());
         let rbody = &src[ri..rend];
-        let claude_none = rbody.find("if agent == \"claude\" && session_id.is_none() {").expect("F-1 claude 부재 분기");
+        // ★S1(1.1.22 · 원작자 0.15.3 U1 row 9): 부재 분기는 claude **와 codex** 를 한 이름의 깃발로 덮는다.
+        assert!(
+            rbody.contains("let no_session_is_fresh = agent == \"claude\" || agent == \"codex\";"),
+            "S1: codex 가 「세션 없으면 새 대화」 규칙에서 빠졌다 — `resume --last` 가 남의 대화를 고른다"
+        );
+        let claude_none = rbody.find("if no_session_is_fresh && session_id.is_none() {").expect("F-1 claude·codex 부재 분기");
         let placeholder = rbody.find("if !arg.contains(\"{session_id}\") {").expect("placeholder 조기 반환");
         assert!(claude_none < placeholder, "F-1 검사가 placeholder 조기 반환 뒤에 있다 — `resume_arg: \"--continue\"` 어댑터가 우회한다");
         // ★(리뷰 R1b) claude 의 세션 **파일** 검사 블록도 placeholder 조기 반환보다 앞이다 — 뒤에 있으면
@@ -50156,7 +50650,6 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         for command in [
             format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
-            format!("sh --norc {}", script.display()),
             format!("bash -x \"{}\"", script.display()),
             format!("env CYS_PACK_DIR=/x bash -x {}", script.display()),
             format!("sh {} \"$CLAUDE_PROJECT_DIR\"", script.display()),
@@ -50176,6 +50669,8 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             "sh $HOME/pack/hooks/session-start.sh".to_string(),
             "sh -x".to_string(),
             format!("sh --norc {}", other.display()),
+            // ★N5 r3(TICKET=cysr-1122-v0154-low · codex 델타 r2 B1): 긴 깃발 = 미등록(셸마다 갈림 · zsh·dash 는 --norc 를 모름)
+            format!("sh --norc {}", script.display()),
             format!("sh {}", other.display()),
             format!("sh {}", without_lib.display()),
             String::new(),
@@ -50193,7 +50688,125 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// ★N5 ⓖ1(TICKET=cysr-1122-v0154-low · 판정표 부록 A A4 · r2 = codex 1R BLOCK A a1~a4): 셸이 그 파일을 실행하지 않는 줄을
+    /// 「등록됨」으로 읽으면 CLI 가 지침을 건너뛰고 훅은 돌지 않아 지침 0회. 우리 writer 꼴·흔한 손 꼴은 그대로 인정(대조군 표).
+    #[cfg(unix)]
+    #[test]
+    fn n5_g1_unrunnable_unquoted_path_not_registered() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("cys-n5g1-{}-{nonce}", std::process::id()));
+        let mk = |rel: &str| {
+            let hooks = td.join(rel).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let script = hooks.join("session-start.sh");
+            std::fs::write(&script, "#!/bin/sh\n").unwrap();
+            std::fs::write(hooks.join("_lib.sh"), "# lib\n").unwrap();
+            script
+        };
+        let mut failures: Vec<String> = Vec::new();
+        let mut check = |command: String, want: Option<&std::path::Path>, why: &str| {
+            let actual = registered_pack_session_start_hook(&command);
+            if actual.as_deref() != want {
+                failures.push(format!("{command:?}: actual={actual:?} want={want:?} — {why}"));
+            }
+        };
+        // ⑴ 무인용 늘깨짐 글자(r1) — 셸이 쪼개거나 해석 = 미등록 · writer 꼴(작은따옴표)·큰따옴표 = 인정
+        for dir in ["a b", "it's", "a;b", "a&b", "a(b)", "a<b", "a|b"] {
+            let script = mk(dir);
+            let s = script.to_str().unwrap();
+            let word = cys::pack::hook_path_word(&script).unwrap();
+            for c in [format!("sh {s}"), format!("sh {s} --lane dept"), format!("env CYS_PACK_DIR=/x bash {s}")] {
+                check(c, None, "무인용 늘깨짐 글자");
+            }
+            check(format!("sh {word}"), Some(&script), "writer 꼴");
+            check(format!("sh {word} \"$CLAUDE_PROJECT_DIR\""), Some(&script), "writer 꼴 + 인자");
+            if !dir.contains('"') {
+                check(format!("bash \"{s}\""), Some(&script), "큰따옴표 정상 꼴");
+            }
+        }
+        // ⑵ a1 — 인자를 먹거나 실행 대상을 바꾸는 깃발 = 미등록 · 허용 깃발 = 인정
+        let plain = mk("plain");
+        let p = plain.to_str().unwrap();
+        for c in [
+            format!("sh -s {p}"), format!("sh -o {p}"), format!("bash -c {p}"), format!("sh -n {p}"), format!("sh -i {p}"),
+            format!("bash -O extglob {p}"), format!("sh -xs {p}"), format!("env -u X sh {p}"), format!("env -i sh {p}"),
+            format!("sh '-s' {p}"), format!("-x {p}"), format!("sh --rcfile {p}"),
+        ] {
+            check(c, None, "a1 깃발");
+        }
+        // ⑶ a2 — 따옴표 사이 인용 밖 빈칸 = 두 낱말(앞이 실행 대상) = 미등록
+        let spaced = mk("a b");
+        let base = td.to_str().unwrap();
+        check(format!("sh '{base}/a' 'b/hooks/session-start.sh'"), None, "a2 두 낱말");
+        check(format!("sh '{base}/a' b/hooks/session-start.sh"), None, "a2 두 낱말(뒤 무인용)");
+        check(format!("sh '{base}/a b/hooks/session-start.sh'"), Some(&spaced), "a2 대조 = 한 낱말");
+        check(format!("sh '{base}/a'' b/hooks/session-start.sh'"), Some(&spaced), "a2 대조 = 이어붙은 한 낱말");
+        // ⑷ a3 — 무인용 글롭: 첫 낱말이 다른 형제로 풀리면 미등록 · 자기 자신이 첫 낱말이면 인정(writer 생존 시험과 같은 규칙)
+        let dead = mk("g1/0*");
+        let _sibling = mk("g1/0!");
+        let alive = mk("g2/0*");
+        let _later = mk("g2/0a");
+        check(format!("sh {}", dead.display()), None, "a3 글롭이 형제를 첫 낱말로");
+        check(format!("sh {}", cys::pack::hook_path_word(&dead).unwrap()), Some(&dead), "a3 writer 꼴(따옴표)");
+        check(format!("sh {}", alive.display()), Some(&alive), "a3 대조 = 첫 낱말이 자기");
+        // ⑸ a4 — 제어 글자(writer 거부 글자) = 미등록(무인용·따옴표 모두)
+        let ctl = mk("a\nb");
+        check(format!("sh {}", ctl.display()), None, "a4 개행 무인용");
+        check(format!("sh '{}'", ctl.display()), None, "a4 개행 작은따옴표");
+        // ⑸′ r3(codex 델타 r2 B1·B2 · 「모르면 미등록」): 긴 깃발(인터프리터·차례 무관) · PATH 대입 · 없는 절대 인터프리터 ·
+        //   실행 비트 없는 직접 호출 = 미등록 · 대조 = 실재 절대 인터프리터·실행 비트 있는 직접 호출은 등록
+        for c in [
+            format!("zsh --norc {p}"), format!("dash --norc {p}"), format!("bash -x --norc {p}"), format!("bash --noprofile {p}"),
+            format!("sh --posix {p}"), format!("PATH= sh {p}"), format!("env PATH= sh {p}"), format!("PATH=/x sh {p}"),
+            format!("A=1 PATH=/x sh {p}"), format!("/does/not/exist/sh {p}"), format!("/does/not/exist/env sh {p}"),
+            format!("{base}/plain/hooks/_lib.sh {p}"), p.to_string(), format!("env {p}"),
+        ] {
+            check(c, None, "r3 모르면 미등록");
+        }
+        check(format!("/usr/bin/env sh {p}"), Some(&plain), "r3 대조 = 실재 절대 env");
+        check(format!("/bin/bash {p}"), Some(&plain), "r3 대조 = 실재 절대 인터프리터");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = mk("exe");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check(exe.display().to_string(), Some(&exe), "r3 대조 = 실행 비트 있는 직접 호출");
+            check(format!("CYS_A=1 {}", exe.display()), Some(&exe), "r3 대조 = 대입 + 직접 호출");
+        }
+        // ⑹ r1 덧붙임(codex 물음 2 = 그대로 둠): 닫히지 않은 따옴표 · 큰따옴표 안 백틱·역슬래시 = 미등록
+        check(format!("sh '{p}"), None, "닫히지 않은 작은따옴표");
+        check(format!("bash \"{p}"), None, "닫히지 않은 큰따옴표");
+        for dir in ["a`b", "a\\b"] {
+            let script = mk(dir);
+            check(format!("bash \"{}\"", script.display()), None, "큰따옴표 안 백틱·역슬래시(보수)");
+        }
+        // ⑺ 대조군 표 — 흔한 정상 줄은 계속 등록(거짓 미등록 = 2회 주입 금지)
+        for dir in ["plain", "홍길동", "a#b", "a!b", "a=b", "a~b", "a,b@c%d+e:f"] {
+            let script = mk(dir);
+            let s = script.to_str().unwrap();
+            for c in [
+                format!("sh {s}"), format!("/bin/sh {s}"), format!("bash {s}"), format!("/bin/bash \"{s}\" --lane hq"),
+                format!("sh -e {s}"), format!("bash -ex {s}"), format!("sh -x {s}"), format!("zsh -f {s}"), format!("sh -- {s}"),
+                format!("bash -xe -- {s}"), format!("env CYS_PACK_DIR=/x bash -x {s}"), format!("CYS_A=1 sh {s}"),
+                format!("env sh {s}"), format!("sh '{s}'"), format!("sh {s} \"$CLAUDE_PROJECT_DIR\""), format!("  sh {s}  "),
+                format!("sh {s} # 주석"), format!("sh {}", cys::pack::hook_path_word(&script).unwrap()),
+            ] {
+                check(c, Some(&script), "대조군 정상 줄");
+            }
+        }
+        drop(check);
+        std::fs::remove_dir_all(&td).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// 성찰2 major ③: 선언만 믿으면 좌석별 설정 누락에서 디렉티브가 0회 주입된다.
+    /// r6 · ②(master#7c13ef70 · codex 5R 3 짝): 팩 경로 거부 = 정확 일치 없음 — `"command": ""` 하나로 「등록」 거짓 참이 나지 않는다.
+    #[test]
+    fn r6_session_start_refused_pack_not_registered() {
+        let root = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": ""}]}]}});
+        assert_eq!(super::session_start_hook_registered_for(Some(&root), std::path::Path::new("/bad\u{1}pack")), Some(false));
+    }
+
     #[test]
     fn r1_session_start_hook_registered_truth_table() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -50206,10 +50819,14 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let script = hooks.join("session-start.sh");
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
-        let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir());
+        let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir()).unwrap();
+        // ★N5 ⓖ1(TICKET=cysr-1122-v0154-low): 무인용 `sh …/department pack/…` 는 unix 셸이 빈칸에서 쪼개 rc 127 — 종전 이 표는
+        //   그 줄을 「등록」 으로 핀했다(옛 결함). unix = 미등록(CLI 1회 주입) · Windows 판정은 무변경.
+        let unquoted_space = format!("sh {}", script.display());
+        let unquoted_root = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": unquoted_space}]}]}});
+        assert_eq!(session_start_hook_registered(Some(&unquoted_root)), Some(!cfg!(unix)), "{unquoted_root}");
         for command in [
             exact,
-            format!("sh {}", script.display()),
             format!("bash \"{}\"", script.display()),
             format!("  sh '{}'  ", script.display()),
             format!("bash \"{}\"", script.to_string_lossy().replace('\\', "/")),
@@ -51844,7 +52461,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             std::fs::write(dir.join("pack/directives/RSI_LEARNING_DIRECTIVE.md"), "R").unwrap();
             // 실설정 검증 도입 후에도 기존 훅 성공 시나리오의 전제를 실제 등록으로 보존한다.
             std::fs::create_dir_all(dir.join("config")).unwrap();
-            let hook = cys::pack::session_start_hook_command(&dir.join("pack"));
+            let hook = cys::pack::session_start_hook_command(&dir.join("pack")).unwrap();
             std::fs::write(dir.join("config/settings.json"), json!({
                 "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": hook}]}]}
             }).to_string()).unwrap();
@@ -55284,9 +55901,9 @@ mod u10_notice_lane {
             json!({
                 "hooks": {
                     "SessionStart": [{"hooks": [{"type": "command",
-                        "command": cys::pack::hook_command_for(registered, "session-start.sh")}]}],
+                        "command": cys::pack::hook_command_for(registered, "session-start.sh").unwrap()}]}],
                     "UserPromptSubmit": [{"hooks": [{"type": "command",
-                        "command": cys::pack::hook_command_for(registered, "role-bootstrap.sh")}]}]
+                        "command": cys::pack::hook_command_for(registered, "role-bootstrap.sh").unwrap()}]}]
                 }
             })
         };

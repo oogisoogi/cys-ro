@@ -112,6 +112,21 @@ pub fn rpc(daemon: &Arc<Daemon>, method: &str, params: &Value) -> Result<Value, 
     let tok = quiesce::verify_owner_token(&dir, txn).map_err(|e| ("txn_busy", e))?;
     adopt_session(&dir, &tok);
     match method {
+        // ★1.1.22 R3-4(TICKET=cysr-1122-gates-1202 · master#fd24a1fe): 정비 모드 **임대 갱신** — S6 끝(S7 직전)에 러너가 부른다.
+        //   같은 txn·epoch·세대이고 **아직 만료 전**일 때만 기한을 다시 잡는다. 만료(스스로 해제됨)·데몬 재시작(정비 모드 없음)·세대 다름 =
+        //   `quiesce_lost`(러너 S6 실패 = 보류) — 한 번이라도 풀렸던 임대는 이어 붙이지 않는다(그 사이 틱이 쐈을 수 있다).
+        "update.quiesce" if params.get("renew_gen").is_some() => {
+            let want = params.get("renew_gen").and_then(Value::as_u64).ok_or(("bad_params", "renew_gen 은 정수".to_string()))?;
+            let ttl = params.get("ttl_secs").and_then(Value::as_u64).unwrap_or(quiesce::DEFAULT_TTL_SECS).clamp(60, 3600);
+            let mut g = QUIESCE.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_mut() {
+                Some(q) if q.txn_id == tok.txn_id && q.epoch == tok.epoch && q.gen == want && Instant::now() < q.until => {
+                    q.until = Instant::now() + Duration::from_secs(ttl);
+                    Ok(json!({"renewed": true, "gen": want, "ttl_secs": ttl}))
+                }
+                _ => Err(("quiesce_lost", "정비 모드 임대를 잃음(만료·데몬 재시작·세대 다름) — 이번 갱신을 접는다".to_string())),
+            }
+        }
         "update.quiesce" => {
             let ttl = params.get("ttl_secs").and_then(Value::as_u64).unwrap_or(quiesce::DEFAULT_TTL_SECS).clamp(60, 3600);
             let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -434,6 +449,40 @@ mod tests {
             let mut m2 = before_inject(&daemon, &s).expect("둘째 건 = 주입 가능");
             assert!(m2.mark_delivering(&[q[1].0.clone()]));
             m2.delivered(&[q[1].0.clone()]);
+            drop(g);
+            let _ = daemon;
+        });
+        *QUIESCE.lock().unwrap() = None;
+    }
+
+    /// ★1.1.22 R3-4: 임대 갱신 = 만료 전·같은 세대만 · 만료(스스로 해제)·세대 다름·정비 모드 없음(데몬 재시작) = quiesce_lost · 갱신하면 기한이 다시 잡힘.
+    #[test]
+    fn quiesce_renew_only_while_held_same_gen_1122() {
+        with_dir("renew", |dir| {
+            let sock = dir.join("d");
+            std::fs::create_dir_all(&sock).unwrap();
+            let daemon = Daemon::new(sock.join("cysd.sock"));
+            let g = cys::update::lock::acquire(dir, "runner").unwrap();
+            let t = g.token().render();
+            assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": 1})).unwrap_err().0, "quiesce_lost", "정비 모드 없음(데몬 재시작 꼴)");
+            let gen = rpc(&daemon, "update.quiesce", &json!({"txn": t, "ttl_secs": 60})).unwrap()["gen"].as_u64().unwrap();
+            assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": gen + 1})).unwrap_err().0, "quiesce_lost", "세대 다름");
+            // ★830 m3(변이 N8): `renew_gen` 키가 있으면 값이 정수가 아니어도(null·문자열) 갱신 분기 = bad_params — 옛 분기(새 정비 세션)로
+            //   새지 않는다(세대·세션 파일 그대로). v1.1.21 은 이 키를 무시하고 새 세션을 열었다 = 키를 싣는 클라이언트 = 1.1.22 러너 하나.
+            for bad in [Value::Null, json!("1"), json!(-1), json!(1.5)] {
+                let before = (QUIESCE.lock().unwrap().as_ref().map(|q| q.gen), std::fs::read(dir.join(quiesce::SESSION_FILE)).ok());
+                assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": bad})).unwrap_err().0, "bad_params", "renew_gen={bad}");
+                let after = (QUIESCE.lock().unwrap().as_ref().map(|q| q.gen), std::fs::read(dir.join(quiesce::SESSION_FILE)).ok());
+                assert_eq!(before, after, "renew_gen={bad}: 새 정비 세션을 열면 안 됨");
+            }
+            QUIESCE.lock().unwrap().as_mut().unwrap().until = Instant::now() + Duration::from_secs(5);
+            assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": gen, "ttl_secs": 600})).unwrap()["renewed"], true);
+            let left = QUIESCE.lock().unwrap().as_ref().unwrap().until.saturating_duration_since(Instant::now());
+            assert!(left > Duration::from_secs(500), "기한이 다시 잡힘: {left:?}");
+            // 만료 = 스스로 해제(틱이 다시 쏠 수 있었던 순간) → 이어 붙이지 않음.
+            QUIESCE.lock().unwrap().as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
+            assert!(!quiesced(), "만료 = 해제");
+            assert_eq!(rpc(&daemon, "update.quiesce", &json!({"txn": t, "renew_gen": gen})).unwrap_err().0, "quiesce_lost", "만료 뒤 갱신 거부");
             drop(g);
             let _ = daemon;
         });

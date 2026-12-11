@@ -89,6 +89,10 @@ describe("AG5 — 「자동 보고」 켜기/끄기 = 화면 설정 한 줄", ()
     expect(load).toContain("row.title = autoNotice(st.auto);");
     expect(AUTO_COPY.notTurnedOn).toBe("지금은 켜지 못했어요. 잠시 뒤 다시 눌러 주세요.");
   });
+  it("(1.1.22 cysr-1122-agora-path-1202) 끄기 실패도 보인다 = notTurnedOff(팩 auto-set off 가 끄지 못하면 auto=true + error busy)", () => {
+    expect(load).toContain('if (next === false && st.auto !== false) state.textContent += " " + AUTO_COPY.notTurnedOff;');
+    expect(AUTO_COPY.notTurnedOff).toBe("지금은 끄지 못했어요. 잠시 뒤 다시 한 번 눌러 주세요.");
+  });
 });
 
 describe("AG5 · D-11 — 첫 안내 창과 안내 확인 계기(반복 타이머 0)", () => {

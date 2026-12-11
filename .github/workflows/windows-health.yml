@@ -97,6 +97,18 @@ jobs:
           bash --version | head -1
           echo "OSTYPE=${OSTYPE:-?} · which bash=$(command -v bash)"
 
+      # ★1.1.22 발행 게이트 W1-h(TICKET=cysr-1122-w1h-ci · master#865142f6 · DESIGN-slowhooks §11 · codex r2·r3 미확인 항목):
+      #   훅 상한 실행기가 셸 감시(sh · hooks/_lib.sh _cys_to_watch)일 때 그룹 KILL 이 네이티브 손자 트리(cmd.exe → PING.EXE)까지
+      #   닿아 `$(cys_timeout_run …)` 가 바로 끝나는지를 사람 손 실기 대신 이 러너의 Git Bash 에서 잰다(합격 = rc 124 · ≤10초 · 남은 ping 0) +
+      #   Survivor(cysd.exe 대역은 살아남음) + 가지치기 논리(pid 재사용 가드 음성 대조) · 실행기 k(timeout) 길도 같은 판정(W1H_KIND=k).
+      #   같은 실행 안에 감시자 KILL 을 뺀 변형 음성 대조 — 그 변형이 붉지 않으면 판정 불가(exit 2 = 붉음). 차단.
+      - name: W1-h 셸 감시 그룹 KILL — 네이티브 손자 트리 (Windows Git Bash · 차단)
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          bash scripts/tests/win-w1h/w1h-gate.sh
+          W1H_KIND=k bash scripts/tests/win-w1h/w1h-gate.sh
+
       # ★H-WIN 검체 실기. `--json` 으로 기계 판독 결과를 남기고(회귀 시 원 결함 ID 역추적),
       #   발효 검체의 fail 은 hard fail 이다.
       # ★B-344 (DESIGN-v4 s6): this step is `continue-on-error` so its red no longer skips the later Windows steps that do not
@@ -838,9 +850,9 @@ jobs:
           echo "$out" | grep -E '^OK( \(skipped=[0-9]+\))?$' || { echo "::error::상담소 팩 시험 결과가 OK 가 아니다"; exit 1; }
           echo "건너뛴 검체(사유):"; echo "$out" | grep -E "skipped '" || true
           # ② 필수 범위 = 자기 실행(-k 5개 · 설명 끔 → 결과가 검체 이름 줄 끝에 붙는다) · skipped 0 · 정확히 5건
-          req="$(counsel_py -c "import unittest; unittest.main(module=None, testRunner=unittest.TextTestRunner(verbosity=2, descriptions=False))" -k CrossLockRace -k agora_holds_pack_drops -k pack_holds_agora_busy -k lock_held_drops_after_timeout -k off_by_real_agora_set_auto test_javis_counsel)" || { echo "$req"; exit 1; }
+          req="$(counsel_py -c "import unittest; unittest.main(module=None, testRunner=unittest.TextTestRunner(verbosity=2, descriptions=False))" -k CrossLockRace -k other_process_holds_pack_drops -k pack_holds_other_process_busy -k lock_held_drops_after_timeout -k off_by_set_auto_in_other_process test_javis_counsel)" || { echo "$req"; exit 1; }
           echo "$req"
-          for k in 'CrossLockRace\.' 'ByteZeroLock\.[a-z_]*agora_holds' 'ByteZeroLock\.[a-z_]*pack_holds' 'Signal\.[a-z_]*lock_held' 'Signal\.[a-z_]*real_agora_set_auto'; do
+          for k in 'CrossLockRace\.' 'ByteZeroLock\.[a-z_]*other_process_holds' 'ByteZeroLock\.[a-z_]*pack_holds_other' 'Signal\.[a-z_]*lock_held' 'Signal\.[a-z_]*set_auto_in_other_process'; do
             echo "$req" | K="$k" awk "$REQ_OK_AWK" || { echo "::error::상담소 필수 검체가 윈에서 같은 줄 ok 로 실행되지 않았다(skip·부재·결과 밀림): $k"; exit 1; }
           done
           echo "$req" | grep -qE '^Ran 5 tests in ' || { echo "::error::상담소 필수 검체가 5건 실행되지 않았다(-k 0매치·이름 변경)"; exit 1; }

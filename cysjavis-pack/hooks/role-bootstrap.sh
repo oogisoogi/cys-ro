@@ -52,6 +52,19 @@ if [ -r "$_CYS_PRELUDE" ]; then
 fi
 command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 
+# ★(1.1.22 · TICKET=cysr-1122-slowhooks F4#1·#2) 능력 프로브(`cys hook user-prompt-submit --help`) 상한 3초 — 입력마다 돈다.
+#   프렐루드(_lib.sh)는 이 런처에서 선택이라(없어도 돈다) 상한 실행기가 없으면 종전대로 **상한 없이** 부른다 — 그 자리는
+#   무상한이다(프렐루드 부재 = 팩 손상 · 그때는 프로브가 느리면 입력도 그만큼 느리다 · r2 에서 고치지 않음 = 범위 밖).
+#   프렐루드가 있으면 상한 실행기는 python 을 띄우지 않는다(timeout/gtimeout 실동작 판별 → 셸 내장 감시 · _lib.sh 5-b).
+#   상한에 걸리면 grep 이 '--input' 을 못 보아 프로브 음성 = 종전 본체 경로(fail-open · 윈 CI 가짜 cys 와 같은 길).
+_cys_help_probe() {
+  if command -v cys_timeout_run >/dev/null 2>&1; then
+    cys_timeout_run 3 cys hook user-prompt-submit --help
+  else
+    cys hook user-prompt-submit --help
+  fi
+}
+
 # ── ② 레인 가드 — 타 레인 팩의 훅이 이 레인에서 도는 것을 막는다 ─────────────────────────
 # 판정 불능은 전부 **통과**(fail-open)다 — 이 가드는 오살보다 오탐이 안전한 축이 아니다.
 _cys_lane_guard() {
@@ -242,12 +255,15 @@ CYS_HOOK_INPUT_DEADLINE_S="${CYS_HOOK_INPUT_DEADLINE_S:-8}"
 # ★(0.14.42 R3-4) 플랫폼 두 갈래 — **Windows(Git Bash · cygpath 실재)는 종전 ⑥ 을 바이트 그대로 돈다.**
 #   이유: windows-health 실기 레인의 가짜 cys 는 `--input` 을 광고하지 않는다 — 이 위임 경로는 Windows CI 에서
 #   **한 번도 실행되지 않는다**(프로브 음성 → 본체). 실기 증거 없는 변경을 Windows 설치본에 싣지 않는다.
-#   `WIN-BEGIN`~`WIN-END` 사이는 6371f8bd 의 ⑥ 전문과 바이트 동일하다(검체 test_hook_r34 WIN-0 이 핀).
+#   `WIN-BEGIN`~`WIN-END` 사이는 6371f8bd 의 ⑥ 전문과 바이트 동일하다 — 단 1.1.22 slowhooks F4#1 의 프로브 상한 1줄만 다르다(검체 test_hook_r34 WIN-0 이 핀).
 #   R3-4 는 맥·리눅스 갈래(`else`)에만 실린다. 판별은 이 런처가 이미 쓰는 술어(`command -v cygpath` · ④·⑥)와 같다.
 if command -v cygpath >/dev/null 2>&1; then
-# ── WIN-BEGIN(종전 ⑥ · 무변경) ──
+# ★(1.1.22 · TICKET=cysr-1122-slowhooks F4#1 · master#da95e5c8 판정) 아래 블록의 **단 한 줄**(능력 프로브 `--help`)에 상한 3초를
+#   걸었다 — 입력마다 도는 프로브가 느린 윈 기기(cys.exe 기동 초~분)에서 입력 전체를 붙잡았다. 상한에 걸리면 grep 이
+#   '--input' 을 못 보아 **프로브 음성 = 종전 본체 경로**(윈 CI 가짜 cys 와 같은 길)로 간다. 윈 실기 확인 = PLAN-1122 W1 단계.
+# ── WIN-BEGIN(종전 ⑥ + 1.1.22 프로브 상한 3초 · 윈 실기 대기) ──
 if command -v cys >/dev/null 2>&1 \
-   && cys hook user-prompt-submit --help 2>/dev/null | grep -q -- '--input'; then
+   && _cys_help_probe 2>/dev/null | grep -q -- '--input'; then
   IN_ARG="$IN"
   if command -v cygpath >/dev/null 2>&1; then
     IN_ARG="$(cygpath -w "$IN" 2>/dev/null || printf '%s' "$IN")"
@@ -327,7 +343,7 @@ _cys_probe_input() {
       fi ;;
     *) _cpi_c="" ;;
   esac
-  cys hook user-prompt-submit --help 2>/dev/null | grep -q -- '--input' || return 1
+  _cys_help_probe 2>/dev/null | grep -q -- '--input' || return 1
   [ -n "$_cpi_c" ] && { printf '%s\n' "$_cpi_b" > "$_cpi_c"; } 2>/dev/null
   return 0
 }

@@ -610,15 +610,123 @@ pub fn declared_timeout_for(h: &DesiredHook) -> Option<u64> {
 /// hook 등록 명령 문자열(단일 OS 규약) — `session_start_hook_command`·
 /// `role_bootstrap_hook_command`의 일반화. `javis_preflight._cys_hook_cmd(script)`와
 /// **byte-identical**이어야 한다(두 writer가 같은 문자열을 내야 중복 append 0·matcher 일치).
-pub fn hook_command_for(pack_dir: &Path, script: &str) -> String {
+pub fn hook_command_for(pack_dir: &Path, script: &str) -> Result<String, HookPathRefused> {
     let path = pack_dir.join("hooks").join(script);
     if cfg!(windows) {
         // 런처가 없으면 종전 문자열 — **등록 여부는 [`shell_hooks_supported`] 가 가른다**.
         let launcher = windows_hook_launcher().unwrap_or_else(|| "bash".to_string());
-        windows_hook_command(&launcher, &path)
+        Ok(windows_hook_command(&launcher, &path))
     } else {
-        format!("sh {}", path.display())
+        Ok(format!("sh {}", hook_path_word(&path)?))
     }
+}
+
+/// 팩 경로를 훅 명령으로 만들 수 없다(제어 글자 · 비UTF-8) — 반환형으로 내서 호출부가 건너뛸 수 없게 한다
+/// (카드 4 · v0152-gate · codex 2R-4). 파이썬 `javis_preflight.HookPathRefused` 와 짝.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookPathRefused(pub String);
+
+impl std::fmt::Display for HookPathRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// 옛 미따옴표 꼴 `sh <경로>` 가 sh·bash·zsh·dash 모두에서 **늘 깨지는** ASCII 글자(실측 · DESIGN r3 §7-5).
+/// 파이썬 `HOOK_PATH_ALWAYS_BROKEN` 과 같은 집합 — golden vector 파일이 둘 다를 고정한다.
+pub const HOOK_PATH_ALWAYS_BROKEN: &str = " \t'\"$`;&|()<>\\";
+/// 셸마다 갈리는 글자 — 쓰는 순간 `/bin/sh`(Claude Code 훅 실행 셸 = `sh -c`)로 옛 꼴이 사는지 시험해 고른다.
+pub const HOOK_PATH_SHELL_VARIES: &str = "*?[]{}";
+
+/// 옛 꼴 생존 시험의 셸 글 꼬리·제한 시간 — 파이썬 `LEGACY_PROBE_TAIL`·`LEGACY_PROBE_TIMEOUT_SECS` 와 같은 값
+/// (검증 r1 고침 · codex 코드 1R 6 · 파이썬 시험 `test_probe_constants_shared_with_rust` 가 두 줄을 글자로 대조).
+pub const LEGACY_PROBE_TAIL: &str = r#"; [ "$1" = "$P" ]"#;
+pub const LEGACY_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// 옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
+/// 펼침은 글롭·중괄호뿐). ★검증 r1 고침(codex 코드 1R 3): `$#==1` 이 아니라 첫 낱말 — `sh 첫 나머지…` 는 첫 낱말을 실행한다.
+/// ★(codex 6) 파이썬과 같은 셸 글·env(P·PATH 뿐)·표준 입력 없음·제한 시간(넘으면 죽이고 「죽음」 = 따옴표).
+/// ★N5 ⓖ1 r2(TICKET=cysr-1122-v0154-low): cys.rs 세션시작 훅 등록 판정도 무인용 글롭 경로를 이 같은 시험으로 가른다(writer 와 한 규칙).
+pub fn legacy_hook_path_alive(path: &str) -> bool {
+    // r8(master#8488b337): 원시 스폰 → 저장소 창 정책 헬퍼(`crate::hidden_command` = spawn_policy(Attached) · Windows 콘솔 창 숨김 ·
+    //   unix 행동 무변경 — lib.rs hidden_command_helpers_and_windows_sites_are_wired 의 unix 단언). 이 갈래는 위험 글자 없는 경로의
+    //   `/bin/sh` 확인이라 맥·리눅스에서만 실제로 돈다(Windows 는 hook_path_word 앞단에서 이 확인에 오지 않음).
+    let child = crate::hidden_command("/bin/sh")
+        .arg("-c")
+        .arg(format!("set -- {path}{LEGACY_PROBE_TAIL}"))
+        .env_clear()
+        .env("P", path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(LEGACY_PROBE_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// 훅 명령에 넣을 경로 낱말 — 파이썬 `javis_preflight.hook_path_word` 와 **바이트 동일**(golden vector 공유).
+/// ① C0 제어 글자·DEL·비UTF-8 = 거부 ② 늘 깨지는 글자 → `'…'`(안의 `'` = `'"'"'`) ③ 셸마다 갈리는 글자 →
+/// `/bin/sh` 시험(옛 꼴이 살면 그대로) ④ 그 밖(비ASCII 포함) 그대로 — 지금 도는 설치의 글자는 바뀌지 않는다.
+pub fn hook_path_word(path: &Path) -> Result<String, HookPathRefused> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| HookPathRefused("팩 경로가 UTF-8 이 아니다 — 훅을 등록하지 않는다".to_string()))?;
+    if let Some(c) = s.chars().find(|c| (*c as u32) < 0x20 || *c as u32 == 0x7F) {
+        return Err(HookPathRefused(format!(
+            "팩 경로에 제어 글자(U+{:04X})가 있다 — 훅을 등록하지 않는다",
+            c as u32
+        )));
+    }
+    let mut quote = s.chars().any(|c| HOOK_PATH_ALWAYS_BROKEN.contains(c));
+    if !quote && s.chars().any(|c| HOOK_PATH_SHELL_VARIES.contains(c)) {
+        quote = !legacy_hook_path_alive(s);
+    }
+    if !quote {
+        return Ok(s.to_string());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\"'\"'")))
+}
+
+/// 우리가 만든 한 셸 낱말을 푼다(글자 그대로 조각 · `'…'` · `"'"` 의 이어붙임만) — 읽는 쪽(세션시작 훅 인정 ·
+/// hooks-prune 소유 판정)이 작은따옴표 경로를 알아보게(codex 1R R-5). 그 밖 꼴 = None.
+pub fn posix_unquote_ours(word: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut it = word.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' => loop {
+                match it.next()? {
+                    '\'' => break,
+                    x => out.push(x),
+                }
+            },
+            '"' => {
+                if it.next()? != '\'' || it.next()? != '"' {
+                    return None;
+                }
+                out.push('\'');
+            }
+            '\\' | '$' | '`' => return None,
+            x => out.push(x),
+        }
+    }
+    Some(out)
 }
 
 /// Windows 훅 명령 꼴 한 곳(`hook_command_for` 와 doctor 런처 변형 판정이 같은 글자를 내게).
@@ -913,12 +1021,16 @@ fn windows_hook_argv(cmd: &str) -> Option<Vec<String>> {
                 '\\' if matches!(chars.get(i + 1), Some('"') | Some('\\') | None) => return None,
                 _ => cur.push(c),
             }
-        } else if c.is_whitespace() {
+        } else if c == ' ' || c == '\t' {
             if in_tok {
                 out.push(std::mem::take(&mut cur));
                 in_tok = false;
             }
             last_close = false;
+        } else if c.is_whitespace() {
+            // ★1.1.22 hookdedupe r2(codex r1 BLOCK 1): 따옴표 밖 구분자는 ASCII 공백·탭만 — U+3000·NBSP·줄바꿈·수직 공백 등은
+            //   셸마다 구분자인지가 갈린다 → 판정 불가(= 인정 안 함 · 등록기는 정상 줄을 따로 붙이고 정리기는 무접촉).
+            return None;
         } else if c == '"' {
             if last_close {
                 return None; // 조각끼리 붙음
@@ -948,7 +1060,9 @@ fn windows_hook_argv(cmd: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// 윈 경로 인자 하나의 표기 정규화(`\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · 소문자) — 인자 **안**의 공백·따옴표 글자는 보존.
+/// 윈 경로 인자 하나의 표기 정규화(`\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · **드라이브 글자만** 소문자) — 인자 **안**의 공백·따옴표
+/// 글자와 나머지 대소문자는 보존. ★1.1.22 hookdedupe r2(codex r1 BLOCK 4): 전체 소문자 접기 폐지 — 대소문자 구분 폴더(case-sensitive
+/// 디렉터리)에선 `C:/P/…` 와 `C:/p/…` 가 다른 파일이다. 우리 writer 가 내는 대소문자 차이는 드라이브 글자뿐(설계 메모 §8).
 fn windows_path_arg_norm(tok: &str) -> String {
     let t = tok.replace('\\', "/");
     let t = t.strip_prefix("//?/").unwrap_or(&t);
@@ -958,7 +1072,11 @@ fn windows_path_arg_norm(tok: &str) -> String {
     } else {
         t.to_string()
     };
-    t.to_lowercase()
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return format!("{}{}", t[..1].to_ascii_lowercase(), &t[1..]);
+    }
+    t
 }
 
 /// 같은 스크립트가 **인정 런처**로 등록된 command 원문 **전부**(설정 순서 · 순수). 인정 = 인자가 정확히
@@ -971,6 +1089,45 @@ pub fn windows_launcher_variants_in(
     candidates: &[String],
     is_file: impl Fn(&str) -> bool,
 ) -> Vec<String> {
+    windows_launcher_variants_with(root, event, script_path, candidates, is_file, same_existing_file)
+}
+
+/// 정리(지우기) 전용 — 글자 기준 엄격 판정만(대소문자 동일 파일 완화 없음 · r3 · master#dd391bb3 ③ 「지움 판정은 엄격 그대로」).
+pub fn windows_launcher_variants_strict_in(
+    root: &serde_json::Value,
+    event: &str,
+    script_path: &Path,
+    candidates: &[String],
+    is_file: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    windows_launcher_variants_with(root, event, script_path, candidates, is_file, |_: &str, _: &str| false)
+}
+
+/// ★1.1.22 hookdedupe r3(codex r2 REVISE ③): 두 경로가 **실제로 같은 파일**인가 — 둘 다 있어야 하고 오류·없음 = 거짓.
+/// unix = 장치·inode · Windows = `canonicalize`(디스크의 실제 글자 경로 · 대소문자 안 가리는 볼륨에서 같은 파일이면 같은 값).
+fn same_existing_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// [`windows_launcher_variants_in`] 본체 — 인자마다 「엄격 정규화 같음」 ∨ 「드라이브 밖 대소문자만 다르고 `same_file(받은 글자, 기대 글자)`」
+/// (r3 ③ · 대소문자 안 가리는 보통 볼륨에서 옛 `C:/users/user/…` 줄(지금 `C:/Users/user/…`)을 우리 줄로 인정해 도는 줄 2개가 생기지 않게 · 대소문자 가리는 폴더의
+/// 다른 파일은 same_file 거짓이라 r1 ④ 가 되살아나지 않는다).
+fn windows_launcher_variants_with(
+    root: &serde_json::Value,
+    event: &str,
+    script_path: &Path,
+    candidates: &[String],
+    is_file: impl Fn(&str) -> bool,
+    same_file: impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
     let mut launchers: Vec<String> = Vec::new();
     if let Some(l) = windows_hook_launcher_from(true, candidates, &is_file) {
         launchers.push(l);
@@ -980,15 +1137,19 @@ pub fn windows_launcher_variants_in(
             launchers.push(l);
         }
     }
-    let norm2 = |cmd: &str| -> Option<(String, String)> {
+    let two = |cmd: &str| -> Option<(String, String)> {
         match windows_hook_argv(cmd)?.as_slice() {
-            [l, s] => Some((windows_path_arg_norm(l), windows_path_arg_norm(s))),
+            [l, s] => Some((l.clone(), s.clone())),
             _ => None,
         }
     };
+    let arg_ok = |got: &str, want: &str| -> bool {
+        let (g, w) = (windows_path_arg_norm(got), windows_path_arg_norm(want));
+        g == w || (g.to_lowercase() == w.to_lowercase() && same_file(got, want))
+    };
     let wants: Vec<(String, String)> = launchers
         .iter()
-        .filter_map(|l| norm2(&windows_hook_command(l, script_path)))
+        .filter_map(|l| two(&windows_hook_command(l, script_path)))
         .collect();
     let Some(arr) = root.get("hooks").and_then(|h| h.get(event)).and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -997,7 +1158,7 @@ pub fn windows_launcher_variants_in(
         .filter_map(|m| m.get("hooks").and_then(|v| v.as_array()))
         .flatten()
         .filter_map(|h| h.get("command").and_then(|c| c.as_str()))
-        .filter(|c| norm2(c).is_some_and(|got| wants.contains(&got)))
+        .filter(|c| two(c).is_some_and(|(gl, gs)| wants.iter().any(|(wl, ws)| arg_ok(&gl, wl) && arg_ok(&gs, ws))))
         .map(str::to_string)
         .collect()
 }
@@ -1007,6 +1168,25 @@ fn windows_bash_candidates_env() -> Vec<String> {
     windows_bash_candidates_from(
         std::env::var("LOCALAPPDATA").ok().as_deref(),
         std::env::var("ProgramFiles").ok().as_deref(),
+    )
+}
+
+/// 이 기계 env 후보로 [`windows_launcher_variants_strict_in`](정리 전용 · r3) — unix = 늘 빈 목록.
+fn windows_launcher_variant_strict_env(
+    root: &serde_json::Value,
+    event: &str,
+    pack_dir: &Path,
+    script: &str,
+) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    windows_launcher_variants_strict_in(
+        root,
+        event,
+        &pack_dir.join("hooks").join(script),
+        &windows_bash_candidates_env(),
+        |p| Path::new(p).is_file(),
     )
 }
 
@@ -1037,7 +1217,7 @@ pub fn doctor_hook_registered_in(
     pack_dir: &Path,
     script: &str,
 ) -> bool {
-    hook_registered_in(root, event, &hook_command_for(pack_dir, script))
+    hook_command_for(pack_dir, script).map(|c| hook_registered_in(root, event, &c)).unwrap_or(false)
         || !windows_launcher_variant_env(root, event, pack_dir, script).is_empty()
 }
 
@@ -1074,12 +1254,12 @@ pub fn awakening_hooks_missing_with_in(
     AWAKENING_HOOKS
         .iter()
         .filter(|h| {
-            !hook_registered_normalized_in(
-                root,
-                h.event,
-                &hook_command_for(lane_pack, h.script),
-                windows_rules,
-            ) && !(windows_rules
+            // r6 · ②(master#7c13ef70 · codex 5R 3): 경로 거부 = 곧바로 누락 — 빈 글자를 정규화 비교에 넘기면 `"command": ""` 하나로
+            //   경고가 숨는다(이번 가지가 hook_command_for 를 Result 로 바꾸며 생긴 입구 · 기준판엔 없었음).
+            let Ok(want) = hook_command_for(lane_pack, h.script) else {
+                return true;
+            };
+            !hook_registered_normalized_in(root, h.event, &want, windows_rules) && !(windows_rules
                 && hook_registered_any_windows_launcher_in(
                     root,
                     h.event,
@@ -1134,6 +1314,240 @@ fn raise_hook_timeout_in(
         }
     }
     changed
+}
+
+/// ★1.1.22 hookdedupe r2(master#df5fcb7a): 우리 writer 가 **실제로 써 온 글자 꼴**인가(순수 · 정리 자격 전용 · 인정 판정엔 안 씀).
+/// 꼴 = `<런처> "<스크립트>"` 한 칸 띄움 · 런처 = `bash` 또는 정슬래시 `…/bin/bash.exe`(공백 없으면 맨 · 있으면 큰따옴표 ·
+/// [`windows_hook_launcher_from`] 과 같은 규칙) · 스크립트 = 역슬래시·큰따옴표 없음 · `//?/` 접두 없음. 그 밖(런처 따옴표 `"bash"` ·
+/// 뒤·앞 공백 · 따옴표 없는 스크립트 · 역슬래시)은 사람 손이 닿은 줄로 보고 무접촉. 옛 미따옴표 writer(61dd04ab8 · 07-02 하루)는
+/// 역슬래시 맨 경로라 애초에 인정되지 않는다(설계 메모 §8).
+fn windows_writer_form(cmd: &str) -> bool {
+    let (launcher, rest) = if let Some(r) = cmd.strip_prefix('"') {
+        let Some(i) = r.find('"') else { return false };
+        let l = &r[..i];
+        if !l.contains(' ') {
+            return false;
+        }
+        (l, &r[i + 1..])
+    } else {
+        let Some(i) = cmd.find(' ') else { return false };
+        (&cmd[..i], &cmd[i..])
+    };
+    let launcher_ok = launcher == "bash"
+        || (!launcher.contains('\\') && !launcher.contains('"') && launcher.ends_with("/bin/bash.exe"));
+    let Some(script) = rest.strip_prefix(" \"").and_then(|r| r.strip_suffix('"')) else { return false };
+    launcher_ok
+        && !script.is_empty()
+        && !script.contains('"')
+        && !script.contains('\\')
+        && script.strip_prefix("//?/").is_none_or(|r| {
+            // r3 ④ ㉠(codex r2): CYS_PACK_DIR=\\?\C:\… 이면 writer 가 실제로 `//?/C:/…` 를 쓴다 — 드라이브 경로 접두만 인정(UNC 꼴 거부)
+            let b = r.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+        })
+}
+
+/// ★1.1.22 hookdedupe r3(codex r2 BLOCK 1 · master#dd391bb3 ①②): settings **원문**의 수 토큰이 모두 손실 없이 다시 쓰이는 꼴인가(순수 ·
+/// 파이썬 `_json_numbers_lossless` 와 같은 규칙 · golden `numbers` 표). 정리 때문에 파일을 다시 쓰면 남의 항목까지 재직렬화되므로,
+/// 거짓이면 정리를 이번 런 통째 건너뛴다. 규칙(언어마다 갈리지 않는 글자 규칙): 지수(`e`/`E`) = 거짓 · 정수 = `-0` 아님 ∧
+/// −2^63..=2^64−1 · 소수 = 정수부 ≤ 15자리 ∧ 유효 숫자 ≤ 15 ∧ 끝 0 없음(`.0` 하나는 됨) ∧ 정수부가 0 이면 값 ≥ 0.0001.
+fn json_numbers_lossless(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let (mut i, mut in_str) = (0usize, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let st = i;
+            while i < b.len() && matches!(b[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                i += 1;
+            }
+            if !json_number_token_lossless(&raw[st..i]) {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 시험 전용 — 이 스레드에서 「정리 건너뜀」 경고를 낸 횟수(r4 · 호출당 1줄 단언용).
+    static DEDUPE_SKIP_WARNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 원문 수 때문에 런처 표기 중복 정리를 건너뛴다는 경고 1줄(병합·재조정 공용 · 호출당 한 번만 부른다).
+fn warn_dedupe_skipped(settings_path: &Path) {
+    #[cfg(test)]
+    DEDUPE_SKIP_WARNS.with(|c| c.set(c.get() + 1));
+    eprintln!(
+        "[pack] ⚠ 런처 표기 중복 정리 건너뜀: {} — 원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등)가 있다",
+        settings_path.display()
+    );
+}
+
+fn json_number_token_lossless(tok: &str) -> bool {
+    if tok.contains(['e', 'E']) {
+        return false;
+    }
+    let neg = tok.starts_with('-');
+    let body = tok.trim_start_matches('-');
+    match body.split_once('.') {
+        None => {
+            if tok == "-0" || body.is_empty() || !body.bytes().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            if neg {
+                body.parse::<u64>().is_ok_and(|v| v <= 1u64 << 63)
+            } else {
+                body.parse::<u64>().is_ok()
+            }
+        }
+        Some((ip, fp)) => {
+            if ip.is_empty() || fp.is_empty() || !ip.bytes().chain(fp.bytes()).all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            let sig = format!("{ip}{fp}").trim_start_matches('0').len();
+            ip.len() <= 15
+                && sig <= 15
+                && (fp == "0" || !fp.ends_with('0'))
+                && (ip.trim_start_matches('0') != "" || fp == "0" || !fp.starts_with("0000"))
+        }
+    }
+}
+
+/// ★1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe · 설계 = 워커 폴더 DESIGN-hookdedupe.md): 이미 생긴 **윈 런처 표기 변형
+/// 중복 줄**을 한 줄로 줄인다(순수 · 1.1.21 G 는 더 붙이지 않을 뿐 이미 있는 2줄은 그대로 뒀다 → 훅이 두 번 돈다).
+///
+/// 지우는 조건(전부 충족):
+///  · `variants` = [`windows_launcher_variants_in`] 이 돌려준 원문 — 지금 팩의 이 스크립트 · 인정 런처 · 인자 정확히 둘.
+///    unix 는 변형 판정이 늘 빈 목록이라 이 함수가 아무것도 하지 않는다(맥·리눅스 동작 무변).
+///  · hook 객체 키가 `type`(="command") · `command` · `timeout`(음이 아닌 정수 · u64) 뿐 — 다른 키·소수·큰 수가 있으면 무접촉(r2).
+///  · 같은 이벤트 · 같은 matcher(엔트리 `matcher` 가 **없음 또는 문자열**이고 바이트 같음 · 키 없음 ≠ `""` · 그 밖 타입 = 무접촉 · r2).
+///  · 그 무리에 **서로 다른 런처 표기가 2가지 이상**(r2) — 같은 글자 반복만 있으면 무접촉.
+/// 남기는 줄 = 그룹 안 `keep_pref`(이 프로세스의 소망 글자)와 바이트 같은 첫 줄 · 없으면 설정 순서 첫 줄 ·
+/// 지우는 줄 = 남길 줄과 **글자가 다른** 줄뿐(남길 줄과 같은 글자 반복은 남긴다 · r2).
+/// 남긴 줄의 `timeout` = 그룹 최댓값까지 **올리기만**(사용자가 다른 줄에 올려 둔 값 보존 · 내리지 않음 · 그룹에 timeout 이 없으면 무접촉).
+/// 지운 뒤 hook 이 0개가 된 엔트리는 엔트리 키가 `hooks`·`matcher` 뿐일 때만 엔트리째 뺀다.
+/// 반환 = 지운 hook 객체 수(0 = 무변).
+fn dedupe_launcher_variants_in(
+    root: &mut serde_json::Value,
+    event: &str,
+    variants: &[String],
+    keep_pref: &str,
+) -> usize {
+    let Some(arr) = root
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut(event))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return 0;
+    };
+    // r2(codex r1 REVISE): timeout 자격 = 음이 아닌 정수(u64)뿐 — 소수·u64 밖 큰 수·문자 = 무접촉(옮기다 값이 내려가지 않게).
+    let eligible = |h: &serde_json::Value| -> bool {
+        let Some(o) = h.as_object() else { return false };
+        o.get("type").and_then(|t| t.as_str()) == Some("command")
+            && o.get("command").and_then(|c| c.as_str()).is_some_and(|c| variants.iter().any(|v| v == c) && windows_writer_form(c))
+            && o.get("timeout").is_none_or(|t| t.is_u64())
+            && o.keys().all(|k| matches!(k.as_str(), "type" | "command" | "timeout"))
+    };
+    // (matcher 문자열 · 없음 = None, [(엔트리 번호, hook 번호)]) — 설정 순서.
+    // r2(codex r1 BLOCK 2): matcher 자격 = 없음 또는 문자열뿐(수·불리언·배열·객체 = 그 엔트리 무접촉) · 비교 = 문자열 바이트 동등.
+    let mut groups: Vec<(Option<String>, Vec<(usize, usize)>)> = Vec::new();
+    for (ei, e) in arr.iter().enumerate() {
+        let Some(hs) = e.get("hooks").and_then(|v| v.as_array()) else { continue };
+        let m = match e.get("matcher") {
+            None => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => continue,
+        };
+        for (hi, h) in hs.iter().enumerate() {
+            if !eligible(h) {
+                continue;
+            }
+            match groups.iter_mut().find(|g| g.0 == m) {
+                Some(g) => g.1.push((ei, hi)),
+                None => groups.push((m.clone(), vec![(ei, hi)])),
+            }
+        }
+    }
+    let mut drop: Vec<(usize, usize)> = Vec::new();
+    let mut raise: Vec<((usize, usize), u64)> = Vec::new();
+    for (_, pos) in &groups {
+        let cmd = |p: &(usize, usize)| arr[p.0]["hooks"][p.1]["command"].as_str().unwrap_or_default().to_string();
+        // r2(codex r1 BLOCK 3): 무리 자격 = **서로 다른 런처 표기가 2가지 이상** — 글자가 완전히 같은 줄의 반복(사용자가 일부러 넣었을 수
+        //   있음 · 문서상 같은 핸들러는 한 번)만 있는 무리는 무접촉. 지우는 줄 = 남길 줄과 글자가 다른 줄뿐(같은 글자 반복은 남김).
+        let mut launchers: Vec<String> = Vec::new();
+        for p in pos {
+            if let Some(l) = windows_hook_argv(&cmd(p)).and_then(|a| a.into_iter().next()) {
+                if !launchers.contains(&l) {
+                    launchers.push(l);
+                }
+            }
+        }
+        if launchers.len() < 2 {
+            continue;
+        }
+        let keep = *pos.iter().find(|p| cmd(p) == keep_pref).unwrap_or(&pos[0]);
+        let keep_cmd = cmd(&keep);
+        if let Some(t) = pos.iter().filter_map(|p| arr[p.0]["hooks"][p.1].get("timeout").and_then(|t| t.as_u64())).max() {
+            if arr[keep.0]["hooks"][keep.1].get("timeout").and_then(|t| t.as_u64()).is_none_or(|k| k < t) {
+                raise.push((keep, t));
+            }
+        }
+        drop.extend(pos.iter().filter(|p| cmd(p) != keep_cmd));
+    }
+    if drop.is_empty() {
+        return 0;
+    }
+    for ((ei, hi), t) in raise {
+        if let Some(o) = arr[ei]["hooks"][hi].as_object_mut() {
+            o.insert("timeout".into(), serde_json::json!(t));
+        }
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    for ei in (0..arr.len()).rev() {
+        let gone: Vec<usize> = drop.iter().filter(|p| p.0 == ei).map(|p| p.1).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        touched.push(ei);
+        if let Some(hs) = arr[ei].get_mut("hooks").and_then(|v| v.as_array_mut()) {
+            let mut i = 0usize;
+            hs.retain(|_| {
+                let keep = !gone.contains(&i);
+                i += 1;
+                keep
+            });
+        }
+    }
+    for ei in touched {
+        // touched 는 큰 번호부터 — 뒤에서부터 빼므로 앞 번호가 밀리지 않는다.
+        let e = &arr[ei];
+        let empty = e.get("hooks").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty());
+        let plain = e.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "hooks" | "matcher")));
+        if empty && plain {
+            arr.remove(ei);
+        }
+    }
+    drop.len()
 }
 
 /// `<settings>.cys-lock` 파일락 획득 — settings.json RMW 직렬화의 **단일 소유자**(G16 · H-CONC-3).
@@ -1208,12 +1622,125 @@ pub fn merge_desired_hooks(
         eprintln!("[pack] {}", shell_hooks_degraded_note(hooks.len()));
         return Ok(vec![]);
     }
-    merge_desired_hooks_core(
+    // ★카드 4: 경로 거부는 병합 전에 사유로 돌려준다(건너뛸 수 없다) · 그 뒤엔 소망 글자가 확정이다.
+    let mut desired = std::collections::BTreeMap::new();
+    for h in hooks {
+        desired.insert(h.script, hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?);
+    }
+    // ★검증 r1 고침(codex 코드 1R 7): 옛 줄 정리와 등록을 **한 락·한 JSON·한 원자 쓰기**로 — 종전엔 정리가 따로
+    //   락/쓰기 후 병합기가 다시 읽어, 그 사이 옛 writer 가 줄을 되붙일 수 있었고 병합의 백업이 정리 직후 상태로
+    //   원본 백업을 덮었다. 이제 쓰기는 호출당 한 번 → `.bak-cys` = 이 호출 직전 원본.
+    let stale = dead_legacy_hook_commands(pack_dir, hooks, &desired);
+    merge_desired_hooks_core_with(
         settings_path,
         hooks,
-        &|script| hook_command_for(pack_dir, script),
+        &|script| desired.get(script).cloned().unwrap_or_default(),
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
+        &|root, event, script| windows_launcher_variant_strict_env(root, event, pack_dir, script),
+        &stale,
     )
+}
+
+/// 지금 팩 훅 폴더의 script 를 우리 writer(지금·옛)가 **실제로 내는 글자** 전부 — 「우리 줄」 = 이것과 `==` 인 줄뿐
+/// (검증 r4 · master#a6bc01d9 B · 파이썬 `_hook_our_candidates` 와 짝 · golden 표 `hook-ours-vectors.json`).
+fn hook_our_candidates(pack_dir: &Path, script: &str) -> Vec<String> {
+    let path = pack_dir.join("hooks").join(script).display().to_string();
+    let mut out = vec![
+        format!("sh {path}"),
+        format!("sh '{}'", path.replace('\'', "'\"'\"'")),
+        old_win_bs_hook_command(pack_dir, script),
+    ];
+    if let Ok(d) = hook_command_for(pack_dir, script) {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// r5 · H-SEED-5(master#9a70e052): 정슬래시로 고치기 전 Windows writer 의 정확 글자 `bash "<지금 팩 훅 경로 역슬래시판>"` —
+/// 기준판 파이썬 G10 정규화가 존재 여부와 무관하게 바꿔 끼우던 줄(파이썬 `_hook_old_win_bs_cmd` 와 같은 글자).
+fn old_win_bs_hook_command(pack_dir: &Path, script: &str) -> String {
+    format!("bash \"{}\"", pack_dir.join("hooks").join(script).display().to_string().replace('/', "\\"))
+}
+
+#[cfg(test)]
+fn hook_cmd_is_ours(cmd: &str, pack_dir: &Path, script: &str) -> bool {
+    hook_our_candidates(pack_dir, script).iter().any(|c| c == cmd)
+}
+
+/// ★카드 4(v0152-gate · codex 1R B-3·R-7 · 2R-5): 옛 writer 가 낸 **정확한 글자** `sh <원경로>`(따옴표 없음)가
+/// 새 소망과 다르면 — 즉 그 경로의 옛 꼴이 죽어 있으면(따옴표가 필요한 경로) — 지울 (이벤트, 글자) 목록.
+/// 지우기 자체는 [`prune_legacy_hook_objects_in`] 이 병합과 같은 읽고-쓰기 안에서 한다(검증 r1 고침 · codex 코드 1R 7).
+fn dead_legacy_hook_commands<'a>(
+    pack_dir: &Path,
+    hooks: &'a [DesiredHook],
+    desired: &std::collections::BTreeMap<&str, String>,
+) -> Vec<(&'a str, String)> {
+    // r5 · H-SEED-5: 옛 Windows writer 정확 꼴 = 존재 무관 바꿔 끼움(기준판 G10 과 같은 결과 · Windows 에선 역슬래시 경로도
+    //   같은 파일로 열려 「없음」 증명이 안 되므로 증명 조건을 걸지 않는다 · 모든 플랫폼).
+    let mut out = Vec::new();
+    for h in hooks {
+        let Some(d) = desired.get(h.script) else { continue };
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
+        if bs != *d {
+            out.push((h.event, bs));
+        }
+    }
+    if cfg!(windows) {
+        return out;
+    }
+    // ★검증 r4(master#a6bc01d9 C · 파이썬 `_hook_ours_is_dead` 와 같은 결론): 지움 = 우리 정확 꼴 중 소망과 다르고 ① 경로가
+    //   어휘 정규형(절대 · `.`·`..`·빈 구성요소·끝 `/` 없음) ② 훅 폴더 실재 · 실경로 = 지금 팩 훅 폴더 ③ 파일 없음 ∨ 옛 미따옴표
+    //   꼴인데 소망이 따옴표를 골랐다(그 글자는 셸에서 깨진다 · 카드 4 선택 근거).
+    let hooks_dir = pack_dir.join("hooks");
+    for h in hooks {
+        let path = hooks_dir.join(h.script);
+        let ps = path.display().to_string();
+        let normal = path.is_absolute()
+            && !ps.contains("//")
+            && !ps.ends_with('/')
+            && path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
+        // 실경로가 그 팩 훅 폴더 안: 훅 폴더가 심링크로 팩 밖 · 스크립트가 심링크(폴더 밖으로 나갈 수 있음)면 지우지 않는다
+        let real_ok = hooks_dir.is_dir()
+            && std::fs::canonicalize(&hooks_dir).ok() == std::fs::canonicalize(pack_dir).ok().map(|p| p.join("hooks"))
+            && !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let Some(d) = desired.get(h.script) else { continue };
+        if !normal || !real_ok {
+            continue;
+        }
+        let legacy = format!("sh {ps}");
+        let bs = old_win_bs_hook_command(pack_dir, h.script);
+        for c in hook_our_candidates(pack_dir, h.script) {
+            if c == *d || c == bs {
+                continue;
+            }
+            if !path.exists() || c == legacy {
+                out.push((h.event, c));
+            }
+        }
+    }
+    out
+}
+
+/// `root` 안에서 (이벤트, 정확한 옛 글자) hook **객체만** 지운다 — 형제 hook · matcher · 모르는 필드는 보존 ·
+/// hook 이 0개가 된 엔트리만 엔트리째 뺀다. 반환 = 바뀌었나.
+fn prune_legacy_hook_objects_in(root: &mut serde_json::Value, stale: &[(&str, String)]) -> bool {
+    let mut changed = false;
+    for (event, legacy) in stale {
+        let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut(*event)).and_then(|a| a.as_array_mut()) else {
+            continue;
+        };
+        for entry in arr.iter_mut() {
+            if let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                let before = hs.len();
+                hs.retain(|h| h.get("command").and_then(|c| c.as_str()) != Some(legacy.as_str()));
+                changed |= hs.len() != before;
+            }
+        }
+        arr.retain(|e| e.get("hooks").and_then(|h| h.as_array()).map(|a| !a.is_empty()).unwrap_or(true));
+    }
+    changed
 }
 
 /// 소망 훅 command 를 내는 함수(`script` → command).
@@ -1227,6 +1754,18 @@ fn merge_desired_hooks_core(
     hooks: &[DesiredHook],
     desired_for: DesiredCommandFn<'_>,
     variant: LauncherVariantFn<'_>,
+) -> Result<Vec<String>, String> {
+    merge_desired_hooks_core_with(settings_path, hooks, desired_for, variant, variant, &[])
+}
+
+/// [`merge_desired_hooks_core`] + 같은 읽고-쓰기 안의 옛 줄 정리(`stale` · 검증 r1 고침 · codex 코드 1R 7).
+fn merge_desired_hooks_core_with(
+    settings_path: &Path,
+    hooks: &[DesiredHook],
+    desired_for: DesiredCommandFn<'_>,
+    variant: LauncherVariantFn<'_>,
+    strict: LauncherVariantFn<'_>,
+    stale: &[(&str, String)],
 ) -> Result<Vec<String>, String> {
     if std::fs::symlink_metadata(settings_path)
         .map(|m| m.file_type().is_symlink())
@@ -1243,9 +1782,14 @@ fn merge_desired_hooks_core(
     //   바인딩 이름을 `_lock` 으로 두는 것이 계약이다(`_` 하나면 즉시 drop = 락 미성립).
     let _lock = acquire_settings_lock(settings_path);
     let existed = settings_path.exists();
+    let mut raw_text = String::new();
     let mut root: serde_json::Value = match std::fs::read_to_string(settings_path) {
         Ok(s) if s.trim().is_empty() => serde_json::json!({}),
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("settings parse error: {e}"))?,
+        Ok(s) => {
+            let v = serde_json::from_str(&s).map_err(|e| format!("settings parse error: {e}"))?;
+            raw_text = s;
+            v
+        }
         // 파일 없음일 때만 빈 설정으로 시작 — 권한 등 다른 읽기 에러를 무시하면
         // 기존 settings.json이 hooks만 남은 JSON으로 대체될 수 있다.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
@@ -1254,10 +1798,28 @@ fn merge_desired_hooks_core(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
+    let pruned = prune_legacy_hook_objects_in(&mut root, stale);
     let mut added: Vec<String> = Vec::new();
+    // r4(codex r3 REVISE 2): 원문 수 판정은 호출당 한 번 · 건너뜀 경고도 호출당 1줄.
+    let lossless = json_numbers_lossless(&raw_text);
+    let mut skip_warned = false;
     for h in hooks {
         let desired = desired_for(h.script);
         let declared = declared_timeout_for(h);
+        // ★1.1.22 hookdedupe: 인정 런처 변형 줄이 이미 2줄 이상이면 먼저 한 줄로(unix = 빈 목록 = 무동작).
+        //   r3: 지움 후보 = 엄격 목록(`strict`) · 원문 수가 손실 없이 다시 쓰이지 않으면(json_numbers_lossless) 이번 런 정리 건너뜀.
+        let dup = strict(&root, h.event, h.script);
+        if dup.len() >= 2 && !lossless {
+            if !skip_warned {
+                warn_dedupe_skipped(settings_path);
+                skip_warned = true;
+            }
+        } else if dup.len() >= 2 {
+            let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &desired);
+            if n > 0 {
+                added.push(format!("{}←{} (런처 표기 중복 {n}줄 정리)", h.event, h.script));
+            }
+        }
         if hook_registered_with_timeout_in(&root, h.event, &desired, declared) {
             continue;
         }
@@ -1314,10 +1876,10 @@ fn merge_desired_hooks_core(
         arr.push(entry);
         added.push(format!("{}←{}", h.event, h.script));
     }
-    if added.is_empty() {
+    if added.is_empty() && !pruned {
         return Ok(added);
     }
-    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게).
+    // backup — 실제 write가 발생할 때만(멱등 재실행이 정상 백업을 클로버하지 않게). 호출당 쓰기 한 번 = 이 호출 직전 원본.
     if existed {
         let backup = format!("{}.bak-cys", settings_path.display());
         std::fs::copy(settings_path, &backup).map_err(|e| e.to_string())?;
@@ -1369,6 +1931,27 @@ pub fn retune_registered_hook_timeouts(
     pack_dir: &Path,
     hooks: &[DesiredHook],
 ) -> Result<Vec<String>, String> {
+    retune_registered_hook_timeouts_core(
+        settings_path,
+        pack_dir,
+        hooks,
+        &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
+        &|root, event, script| windows_launcher_variant_strict_env(root, event, pack_dir, script),
+    )
+}
+
+/// [`retune_registered_hook_timeouts`] 본체 — 런처 변형 판정 주입(맥에서 윈 꼴 재현 시험용).
+/// ★1.1.22 hookdedupe: GUI 인앱 업데이트는 이 길만 탄다(U-29 와 같은 도달성) → 이미 생긴 런처 표기 중복 줄 정리도 여기서 한다.
+/// 정리는 **지우기만**(우리 줄 · 인정 런처 · 같은 사건·matcher · 2줄 이상 → 1줄) — 이벤트·엔트리·줄을 새로 만들지 않으므로
+/// 「설치 0」 계약 그대로다. unix = 변형 판정 빈 목록 = 종전과 바이트 동일.
+fn retune_registered_hook_timeouts_core(
+    settings_path: &Path,
+    pack_dir: &Path,
+    hooks: &[DesiredHook],
+    variant: LauncherVariantFn<'_>,
+    strict: LauncherVariantFn<'_>,
+) -> Result<Vec<String>, String> {
+    let _ = variant; // 재조정 길의 timeout 올림은 종전대로 정확 일치 줄만 본다(설계 §7) — 정리는 엄격 목록만
     // ★'없으면 만들지 않는다' — 이 한 줄이 '재조정'과 '설치'를 가르는 경계다.
     if !settings_path.exists() {
         return Ok(vec![]);
@@ -1390,10 +1973,15 @@ pub fn retune_registered_hook_timeouts(
     //   존재 검사 뒤에 잡는다: 파일이 없으면 만질 것도 없고, 그때 락 파일을 만들면 '없으면
     //   만들지 않는다' 경계(위 한 줄)를 잔재로 뚫는다.
     let _lock = acquire_settings_lock(settings_path);
+    let raw_text: String;
     let mut root: serde_json::Value = match std::fs::read_to_string(settings_path) {
         // 빈 파일 = 등록 0 — 만질 것이 없다(빈 객체로 덮어쓰지 않는다).
         Ok(s) if s.trim().is_empty() => return Ok(vec![]),
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("settings parse error: {e}"))?,
+        Ok(s) => {
+            let v = serde_json::from_str(&s).map_err(|e| format!("settings parse error: {e}"))?;
+            raw_text = s;
+            v
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("settings read error: {e}")),
     };
@@ -1401,12 +1989,28 @@ pub fn retune_registered_hook_timeouts(
         return Err("settings root is not an object".into());
     }
     let mut raised: Vec<String> = Vec::new();
+    let lossless = json_numbers_lossless(&raw_text); // r4: 호출당 한 번 · 경고 1줄
+    let mut skip_warned = false;
     for h in hooks {
+        // ★1.1.22 hookdedupe: 런처 표기 중복 정리(선언 timeout 유무와 무관 · SessionStart 포함) · r3 = 엄격 목록 + 원문 수 왕복 검사.
+        let dup = strict(&root, h.event, h.script);
+        if dup.len() >= 2 && !lossless {
+            if !skip_warned {
+                warn_dedupe_skipped(settings_path);
+                skip_warned = true;
+            }
+        } else if dup.len() >= 2 {
+            let pref = hook_command_for(pack_dir, h.script).unwrap_or_default();
+            let n = dedupe_launcher_variants_in(&mut root, h.event, &dup, &pref);
+            if n > 0 {
+                raised.push(format!("{}←{} (런처 표기 중복 {n}줄 정리)", h.event, h.script));
+            }
+        }
         // 선언이 없는 훅(SessionStart)은 축 자체가 없다 — 만지지 않는다.
         let Some(want) = declared_timeout_for(h) else {
             continue;
         };
-        let desired = hook_command_for(pack_dir, h.script);
+        let desired = hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?;
         if raise_hook_timeout_in(&mut root, h.event, &desired, want) {
             raised.push(format!("{}←{} (timeout={want}s 재조정)", h.event, h.script));
         }
@@ -1438,7 +2042,7 @@ pub fn verify_desired_hooks_registered(
     verify_desired_hooks_registered_core(
         settings_path,
         hooks,
-        &|script| hook_command_for(pack_dir, script),
+        &|script| hook_command_for(pack_dir, script).unwrap_or_default(),   // 거부 = 빈 글자 = 결손으로 보고
         &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),
     )
 }
@@ -1462,7 +2066,13 @@ fn verify_desired_hooks_registered_core(
             // ★U-21: ⊇ 게이트는 **집행 축과 같은 판정**을 써야 한다. 병합기가 timeout 을 보고
             //   ⊇ 검증이 안 보면, timeout 스큐가 남은 디스크를 "충족"으로 보고하게 된다.
             let declared = declared_timeout_for(h);
-            let exact = hook_registered_with_timeout_in(&root, h.event, &desired_for(h.script), declared);
+            // r5 · H-SEED-U21: 소망 글자가 비면(경로 거부 = `hook_command_for` 실패) **결손**이다 — 빈 글자를 비교에 넣으면
+            //   `"command": ""` 인 남의 hook 객체 하나로 「등록됨」 거짓 초록이 난다(인정 변형도 보지 않는다 · 병합기도 이 경로를 거부).
+            let desired = desired_for(h.script);
+            if desired.is_empty() {
+                return true;
+            }
+            let exact = hook_registered_with_timeout_in(&root, h.event, &desired, declared);
             !(exact
                 || variant(&root, h.event, h.script)
                     .iter()
@@ -1676,7 +2286,7 @@ fn reconcile_agy_statusline_now() {
 /// 이 함수를 써서 두 경로의 인터프리터가 일치한다(구: 격리 경로만 `sh` 하드코딩 → Windows 불일치).
 /// ★W3(A9): 구현은 `hook_command_for` 단일 규약에 위임한다 — 종전엔 이 함수와
 /// `role_bootstrap_hook_command` 가 같은 OS 분기를 **두 벌** 갖고 있었다(RC1 사본).
-pub fn session_start_hook_command(pack_dir: &Path) -> String {
+pub fn session_start_hook_command(pack_dir: &Path) -> Result<String, HookPathRefused> {
     // RC-2 잔여(T2.1·codex CONFIRMED): 공백 포함 경로(C:\Users\x y\.cys\pack\...) 대응 — Windows만
     // quote로 감싼다. unix는 **무변경**(기존 install에 등록된 미quote 문자열과 already-매칭 유지 —
     // quote 추가 시 불일치→매 기동 중복 append 회귀). 역슬래시→정슬래시 정규화(RC-3)도 그 함수 소관.
@@ -1687,7 +2297,7 @@ pub fn session_start_hook_command(pack_dir: &Path) -> String {
 /// (unix `sh <abs>` / win `bash "<정슬래시>"`). ★javis_preflight._cys_hook_cmd("role-bootstrap.sh")
 /// 와 **byte-identical** 이어야 한다 — 격리 config 초기 시드(이 함수)와 preflight C28 재등록이 같은
 /// 문자열을 방출해야 중복 append 0(_prune_stale_hook_entries·_event_hook_registered matcher 일치·RC1).
-pub fn role_bootstrap_hook_command(pack_dir: &Path) -> String {
+pub fn role_bootstrap_hook_command(pack_dir: &Path) -> Result<String, HookPathRefused> {
     hook_command_for(pack_dir, "role-bootstrap.sh")
 }
 
@@ -7484,8 +8094,8 @@ mod tests {
     fn u10_awakening_missing_dept_lane_registered_is_clean() {
         let dept = Path::new("/h/.cys/pack-dept-a");
         let s = u10_settings(&[
-            ("SessionStart", &hook_command_for(dept, "session-start.sh")),
-            ("UserPromptSubmit", &hook_command_for(dept, "role-bootstrap.sh")),
+            ("SessionStart", &hook_command_for(dept, "session-start.sh").unwrap()),
+            ("UserPromptSubmit", &hook_command_for(dept, "role-bootstrap.sh").unwrap()),
         ]);
         assert!(awakening_hooks_missing_in(&s, dept, cfg!(windows)).is_empty());
     }
@@ -7496,8 +8106,8 @@ mod tests {
         let hq = Path::new("/h/.cys/pack");
         let dept = Path::new("/h/.cys/pack-dept-a");
         let s = u10_settings(&[
-            ("SessionStart", &hook_command_for(hq, "session-start.sh")),
-            ("UserPromptSubmit", &hook_command_for(hq, "role-bootstrap.sh")),
+            ("SessionStart", &hook_command_for(hq, "session-start.sh").unwrap()),
+            ("UserPromptSubmit", &hook_command_for(hq, "role-bootstrap.sh").unwrap()),
         ]);
         assert_eq!(
             awakening_hooks_missing_in(&s, dept, cfg!(windows)),
@@ -7865,7 +8475,7 @@ mod tests {
         let after2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         for h in AWAKENING_HOOKS.iter() {
-            let want = hook_command_for(&pack, h.script);
+            let want = hook_command_for(&pack, h.script).unwrap();
             let n = after2["hooks"][h.event]
                 .as_array()
                 .map(|a| {
@@ -7961,7 +8571,7 @@ mod tests {
             .iter()
             .find(|h| h.event == "UserPromptSubmit")
             .unwrap();
-        let ours = hook_command_for(&pack, ups.script);
+        let ours = hook_command_for(&pack, ups.script).unwrap();
 
         // 기존 디스크 상태 = 우리 훅이 **timeout 없이** 실려 있고, 옆에 사용자 훅이 있다.
         std::fs::write(
@@ -8059,7 +8669,7 @@ mod tests {
             .iter()
             .find(|h| h.event == "UserPromptSubmit")
             .unwrap();
-        let ours = hook_command_for(&pack, ups.script);
+        let ours = hook_command_for(&pack, ups.script).unwrap();
         let want = ups.timeout.unwrap();
 
         // ① 파일 부재 = 무동작·무생성.
@@ -8252,7 +8862,7 @@ mod tests {
     #[test]
     fn session_start_hook_command_is_os_aware_shared() {
         // RC-2 회귀 핀: 격리 config dir·init-pack 두 경로가 공유하는 공용 함수.
-        let cmd = session_start_hook_command(Path::new("/pack"));
+        let cmd = session_start_hook_command(Path::new("/pack")).unwrap();
         assert!(
             cmd.contains("hooks/session-start.sh") || cmd.contains("hooks\\session-start.sh"),
             "must target bundled hook: {cmd:?}"
@@ -8270,12 +8880,14 @@ mod tests {
 
     #[test]
     fn session_start_hook_command_quotes_windows_space_path() {
-        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지), unix는 무변경
-        // (기존 등록 문자열과 already 매칭 유지 → 중복 등록 방지).
-        let cmd = session_start_hook_command(Path::new("/pack dir/x"));
+        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지).
+        // ★카드 4(v0152-gate): unix 도 이제 따옴표 — 종전 「unix 무변경(quote 없음)」은 빈칸 경로의 훅 17개가 전부
+        //   rc 127 로 죽는 꼴을 고정하고 있었다(격리 재현). 빈칸 경로의 옛 줄은 이미 죽어 있어 따옴표로 바꿔도 살아
+        //   있는 중복이 생기지 않는다(DESIGN r3 §7-5).
+        let cmd = session_start_hook_command(Path::new("/pack dir/x")).unwrap();
         assert!(cmd.contains("session-start.sh"), "hook 스크립트 대상: {cmd:?}");
         #[cfg(not(windows))]
-        assert_eq!(cmd, "sh /pack dir/x/hooks/session-start.sh", "unix 무변경(quote 없음)");
+        assert_eq!(cmd, "sh '/pack dir/x/hooks/session-start.sh'", "unix 빈칸 경로 = 작은따옴표");
         #[cfg(windows)]
         {
             assert!(cmd.starts_with("bash \""), "windows 공백경로 quote 시작: {cmd:?}");
@@ -8354,10 +8966,16 @@ mod tests {
         assert!(ok(&["bash \"C:/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
         // ③ 표기 변형: 역슬래시(큰따옴표 안)·소문자 드라이브·따옴표 런처·MSYS /c/ 스크립트
         assert!(ok(
+            &["\"c:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe\" \"c:\\Users\\user\\.cys\\pack\\hooks\\session-start.sh\""],
+            &only_bundled
+        ));
+        assert!(ok(&["bash \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
+        // ③″ 1.1.22 hookdedupe r2(codex r1 BLOCK 4): 드라이브 글자 밖 대소문자 차이 = 다른 경로(대소문자 구분 폴더) → 인정 안 함
+        assert!(!ok(
             &["\"c:\\users\\user\\appdata\\local\\cys\\runtime\\git\\bin\\bash.exe\" \"C:\\USERS\\user\\.cys\\pack\\hooks\\session-start.sh\""],
             &only_bundled
         ));
-        assert!(ok(&["BASH \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
+        assert!(!ok(&["BASH \"/c/Users/user/.cys/pack/hooks/session-start.sh\""], &only_bundled));
         // ③′ G 6R: 셸마다 인자가 갈리는 표기 = 인정 안 함(따옴표 밖 역슬래시 = bash 가 먹음 · 홑따옴표 = cmd 가 글자로 넘김)
         assert!(!ok(&["bash C:\\USERS\\user\\.cys\\pack\\hooks\\session-start.sh"], &only_bundled));
         assert!(!ok(&["BASH '/c/Users/user/.cys/pack/hooks/session-start.sh'"], &only_bundled));
@@ -8417,7 +9035,8 @@ mod tests {
         };
         let sp = "C:/Users/user/A B/.cys/pack/hooks/session-start.sh";
         assert!(ok(sp, &["bash \"C:/Users/user/A B/.cys/pack/hooks/session-start.sh\""]));
-        assert!(ok(sp, &["bash \"C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh\""]));
+        assert!(ok(sp, &["bash \"c:\\Users\\user\\A B\\.cys\\pack\\hooks\\session-start.sh\""]));
+        assert!(!ok(sp, &["bash \"C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh\""])); // r2: 대소문자 = 다른 경로
         assert!(!ok(sp, &["bash 'C:\\Users\\user\\a b\\.cys\\pack\\hooks\\session-start.sh'"])); // 6R: 홑따옴표
         // 반례 ① 경로를 두 인자로 쪼갬(= C:/Users/user/A 실행 + 꼬리 인자)
         assert!(!ok(sp, &["bash \"C:/Users/user/A\" \"B/.cys/pack/hooks/session-start.sh\""]));
@@ -8503,7 +9122,7 @@ mod tests {
                 lines.reverse();
             }
             let p = td.join(format!("s-{flip}.json"));
-            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap();
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap();
             std::fs::write(&p, &body).unwrap();
             assert!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).is_empty(), "flip={flip}");
             assert!(merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap().is_empty(), "flip={flip}");
@@ -8520,7 +9139,7 @@ mod tests {
                 lines.reverse();
             }
             let p = td.join(format!("exact-low-{flip}.json"));
-            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap();
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap();
             std::fs::write(&p, &body).unwrap();
             assert!(verify_desired_hooks_registered_core(&p, &one, &desired_bash, &fixed).is_empty(), "flip={flip}");
             assert!(merge_desired_hooks_core(&p, &one, &desired_bash, &fixed).unwrap().is_empty(), "flip={flip}");
@@ -8532,14 +9151,38 @@ mod tests {
             serde_json::json!({"type": "command", "command": windows_hook_command(l, &script(ups.script)), "timeout": low}),
             serde_json::json!({"type": "command", "command": windows_hook_command("bash", &script(ups.script)), "timeout": low}),
         ];
-        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap())
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": [lines[0].clone()]}, {"matcher": "x", "hooks": [lines[1].clone()]}]}})).unwrap())
             .unwrap();
         assert_eq!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).len(), 1);
         assert_eq!(merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap().len(), 1);
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        let hs = v["hooks"][ups.event][0]["hooks"].as_array().unwrap();
-        assert_eq!((hs[0]["timeout"].as_u64(), hs[1]["timeout"].as_u64()), (Some(want), Some(low)));
+        let evs = v["hooks"][ups.event].as_array().unwrap();
+        assert_eq!((evs[0]["hooks"][0]["timeout"].as_u64(), evs[1]["hooks"][0]["timeout"].as_u64()), (Some(want), Some(low)));
         assert!(verify_desired_hooks_registered_core(&p, &one, &desired, &fixed).is_empty());
+        // ★1.1.22 hookdedupe: **같은 그룹**(같은 matcher)의 두 인정 줄은 이제 1줄로 준다 — 1.1.21 은 둘 다 남겼다(같은 훅 2회 발화).
+        //   남는 줄 = 설정 순서 첫 줄(소망 = 셋째 꼴이라 그룹에 없음) · timeout = 두 줄 중 큰 값(내리지 않음) · 따로 timeout 교정 없음.
+        for flip in [false, true] {
+            let mut lines = vec![
+                serde_json::json!({"type": "command", "command": windows_hook_command(l, &script(ups.script)), "timeout": low}),
+                serde_json::json!({"type": "command", "command": windows_hook_command("bash", &script(ups.script)), "timeout": want}),
+            ];
+            if flip {
+                lines.reverse();
+            }
+            let first = lines[0]["command"].clone();
+            let p = td.join(format!("same-group-{flip}.json"));
+            std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {ups.event: [{"hooks": lines}]}})).unwrap())
+                .unwrap();
+            assert_eq!(
+                merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap(),
+                vec![format!("{}←{} (런처 표기 중복 1줄 정리)", ups.event, ups.script)],
+                "flip={flip}"
+            );
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            let hs = v["hooks"][ups.event][0]["hooks"].as_array().unwrap();
+            assert_eq!(hs.len(), 1, "flip={flip}");
+            assert_eq!((hs[0]["command"].clone(), hs[0]["timeout"].as_u64()), (first, Some(want)), "flip={flip}");
+        }
         let _ = std::fs::remove_dir_all(&td);
     }
 
@@ -8549,7 +9192,7 @@ mod tests {
     #[test]
     fn win_doctor_hook_unix_stays_byte_equal() {
         let pack = Path::new("/Users/user/.cys/pack");
-        let mac = hook_command_for(pack, "session-start.sh");
+        let mac = hook_command_for(pack, "session-start.sh").unwrap();
         assert_eq!(mac, "sh /Users/user/.cys/pack/hooks/session-start.sh");
         let reg = |c: &str| {
             doctor_hook_registered_in(&win_doctor_root("SessionStart", &[c]), "SessionStart", pack, "session-start.sh")
@@ -8689,11 +9332,655 @@ mod tests {
         assert!(windows_launcher_variant_env(&root, "SessionStart", Path::new("/p"), "session-start.sh").is_empty());
     }
 
+    // ═══ 1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe) — 이미 생긴 윈 런처 표기 중복 줄 정리 + 파이썬 짝 ═══
+
+    const HD_BUNDLED: &str = "C:\\Users\\user\\AppData\\Local\\cys\\runtime\\git\\bin\\bash.exe";
+    const HD_L: &str = "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe";
+
+    fn hd_dir(name: &str) -> PathBuf {
+        let td = std::env::temp_dir().join(format!("cys-hookdedupe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("pack/hooks")).unwrap();
+        for s in ["session-start.sh", "role-bootstrap.sh"] {
+            std::fs::write(td.join("pack/hooks").join(s), "#!/bin/sh\n").unwrap();
+        }
+        td
+    }
+
+    fn hd_cands() -> Vec<String> {
+        windows_bash_candidates_from(Some("C:\\Users\\user\\AppData\\Local"), Some("C:\\Program Files"))
+    }
+
+    /// 이 스크립트를 가리키는 command 줄(모든 엔트리 · 설정 순서) — (matcher, hook 객체).
+    fn hd_lines(p: &Path, ev: &str, sc: &str) -> Vec<(Option<serde_json::Value>, serde_json::Value)> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let mut out = Vec::new();
+        for e in v["hooks"][ev].as_array().into_iter().flatten() {
+            for h in e["hooks"].as_array().into_iter().flatten() {
+                if h["command"].as_str().is_some_and(|c| c.contains(sc)) {
+                    out.push((e.get("matcher").cloned(), h.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// 우리 스크립트를 가리키지 않는 모든 것(남의 훅 객체·엔트리 키·최상위 키) — 전후 비교용.
+    fn hd_foreign(p: &Path) -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        if let Some(evs) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+            for (_, arr) in evs.iter_mut() {
+                for e in arr.as_array_mut().into_iter().flatten() {
+                    if let Some(hs) = e.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                        hs.retain(|h| {
+                            !h["command"].as_str().is_some_and(|c| c.contains("session-start.sh") || c.contains("role-bootstrap.sh"))
+                        });
+                    }
+                }
+                if let Some(a) = arr.as_array_mut() {
+                    // 우리 줄을 빼서 비게 된 엔트리(키 = hooks·matcher 뿐)는 비교에서 뺀다 — 정리기가 엔트리째 뺄 수 있는 모양
+                    a.retain(|e| {
+                        let empty = e.get("hooks").and_then(|h| h.as_array()).is_some_and(|h| h.is_empty());
+                        let plain = e.as_object().is_some_and(|o| o.keys().all(|k| k == "hooks" || k == "matcher"));
+                        !(empty && plain)
+                    });
+                }
+            }
+        }
+        v
+    }
+
+    /// golden 표 — 파이썬 `test_hook_win_variant.py` 가 **같은 파일**을 읽는다(한쪽만 바꾸면 그쪽이 붉어진다).
+    #[test]
+    fn hookdedupe_golden_vectors_shared_with_python() {
+        let t: serde_json::Value = serde_json::from_str(include_str!(
+            "../cysjavis-pack/bin/tests/fixtures/hook-win-variant-vectors.json"
+        ))
+        .unwrap();
+        let mut n = 0;
+        for v in t["argv"].as_array().unwrap() {
+            let cmd = v[0].as_str().unwrap();
+            let want: Option<Vec<String>> = serde_json::from_value(v[1].clone()).unwrap();
+            assert_eq!(windows_hook_argv(cmd), want, "argv {cmd:?}");
+            n += 1;
+        }
+        for v in t["variants"].as_array().unwrap() {
+            let cands = windows_bash_candidates_from(v["localappdata"].as_str(), v["program_files"].as_str());
+            let existing: Vec<String> = serde_json::from_value(v["existing"].clone()).unwrap();
+            let got = windows_launcher_variants_in(
+                &v["settings"],
+                v["event"].as_str().unwrap(),
+                Path::new(v["script"].as_str().unwrap()),
+                &cands,
+                |p: &str| existing.iter().any(|e| e == p),
+            );
+            let want: Vec<String> = serde_json::from_value(v["expect"].clone()).unwrap();
+            assert_eq!(got, want, "variants {}", v["name"]);
+            n += 1;
+        }
+        assert_eq!(n, 34, "표 행 수가 바뀌면 이 숫자도 함께(조용한 빈 표 방지)");
+        // 정리 표(master#50620bb9 · 파이썬 `_win_dedupe_variants_in` 과 같은 결과)
+        let mut d = 0;
+        for v in t["dedupe"].as_array().unwrap() {
+            let variants: Vec<String> = serde_json::from_value(v["variants"].clone()).unwrap();
+            let mut root = serde_json::json!({"hooks": {"E": v["before"].clone()}});
+            let removed = dedupe_launcher_variants_in(&mut root, "E", &variants, v["keep_pref"].as_str().unwrap());
+            assert_eq!(removed as u64, v["removed"].as_u64().unwrap(), "dedupe {}", v["name"]);
+            assert_eq!(root["hooks"]["E"], v["after"], "dedupe {}", v["name"]);
+            d += 1;
+        }
+        assert_eq!(d, 34, "정리 표 행 수");
+        // r2(master#df5fcb7a): 우리 writer 글자 꼴 표
+        let mut w = 0;
+        for v in t["writer_form"].as_array().unwrap() {
+            assert_eq!(windows_writer_form(v[0].as_str().unwrap()), v[1].as_bool().unwrap(), "writer_form {:?}", v[0]);
+            w += 1;
+        }
+        assert_eq!(w, 23, "writer 꼴 표 행 수");
+        // r3(codex r2 BLOCK 1): 원문 수 왕복 표 — 글자 규칙 + 「안전」 토큰은 serde 왕복이 실제로 같은 글자(규칙의 건전성)
+        let mut k = 0;
+        for v in t["numbers"].as_array().unwrap() {
+            let (tok, want) = (v[0].as_str().unwrap(), v[1].as_bool().unwrap());
+            if tok.starts_with('{') {
+                assert_eq!(json_numbers_lossless(tok), want, "numbers doc {tok}");
+            } else {
+                assert_eq!(json_number_token_lossless(tok), want, "numbers {tok}");
+                if want {
+                    let back = serde_json::to_string(&serde_json::from_str::<serde_json::Value>(tok).unwrap()).unwrap();
+                    assert_eq!(back, tok, "serde 왕복 {tok}");
+                }
+            }
+            k += 1;
+        }
+        assert_eq!(k, 31, "수 표 행 수");
+    }
+
+    /// r3 ①②: 다른 중복을 정리하려고 파일을 다시 쓰면 남의 수가 바뀌는 원문(2^64+1 · -0 · 1e3)이면 정리 통째 건너뜀 · 바이트 무변.
+    #[test]
+    fn hookdedupe_skips_when_numbers_would_change() {
+        let td = hd_dir("nums");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ss = script("session-start.sh");
+        let two = format!(
+            "{{\"type\": \"command\", \"command\": {}}}, {{\"type\": \"command\", \"command\": {}}}",
+            serde_json::json!(windows_hook_command(HD_L, &ss)),
+            serde_json::json!(desired("session-start.sh"))
+        );
+        for (name, extra) in [("u64p1", "\"other\": 18446744073709551617"), ("neg0", "\"other\": -0"), ("exp", "\"other\": 1e3")] {
+            let p = td.join(format!("{name}.json"));
+            let body = format!("{{\n  {extra},\n  \"hooks\": {{\"SessionStart\": [{{\"hooks\": [{two}]}}]}}\n}}\n");
+            std::fs::write(&p, &body).unwrap();
+            let one = [DesiredHook { ..AWAKENING_HOOKS[0] }];
+            assert!(merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap().is_empty(), "{name}");
+            assert!(retune_registered_hook_timeouts_core(&p, &pack, &one, &fixed, &fixed).unwrap().is_empty(), "{name}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
+        }
+        // r4(codex r3 REVISE 2): SessionStart·UserPromptSubmit 둘 다 중복 + -0 → 「정리 건너뜀」 경고는 호출당 1줄
+        let rb = script("role-bootstrap.sh");
+        let p = td.join("both-events.json");
+        let body = format!(
+            "{{\n  \"other\": -0,\n  \"hooks\": {{\"SessionStart\": [{{\"hooks\": [{two}]}}], \"UserPromptSubmit\": [{{\"hooks\": [{}, {}]}}]}}\n}}\n",
+            serde_json::json!({"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": 600}),
+            serde_json::json!({"type": "command", "command": desired("role-bootstrap.sh"), "timeout": 600})
+        );
+        std::fs::write(&p, &body).unwrap();
+        let warns = || DEDUPE_SKIP_WARNS.with(|c| c.get());
+        let w0 = warns();
+        merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap();
+        assert_eq!(warns() - w0, 1, "병합: 경고 1줄");
+        let w1 = warns();
+        retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap();
+        assert_eq!(warns() - w1, 1, "재조정: 경고 1줄");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "바이트 무변");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// r3 ③(codex r2 REVISE): 대소문자만 다른 옛 줄 — 인정 = 「실제로 같은 파일」 일 때만(덧붙이지 않음 = 1줄) · 다른 파일·없는 파일 = 인정 안 함
+    /// (현재 줄 덧붙임 · 다른 파일이므로 둘 다 남는 것이 맞음) · 지움 판정은 엄격(둘 다 이미 있으면 정리 안 함).
+    /// 흉내: 「같은 파일」 = 맥 기본 볼륨(대소문자 안 가림)의 실제 파일 · 「다른 파일」 = same_file 주입 거짓(대소문자 가리는 폴더 흉내) ·
+    /// 「없는 파일」 = 실제로 없는 경로.
+    #[test]
+    fn hookdedupe_case_only_path_recognized_only_if_same_file() {
+        let td = hd_dir("case");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let ss = script("session-start.sh");
+        let upper = PathBuf::from(ss.display().to_string().replace("/pack/hooks/", "/PACK/hooks/"));
+        let missing = PathBuf::from(ss.display().to_string().replace("/pack/hooks/", "/PACK/HOOKS-none/"));
+        let real_same = same_existing_file(&upper.display().to_string(), &ss.display().to_string());
+        eprintln!("이 기계 볼륨 대소문자 안 가림(같은 파일 실측) = {real_same}");
+        let one = [DesiredHook { ..AWAKENING_HOOKS[0] }];
+        let lines_after = |old: &Path, inj: Option<bool>| -> usize {
+            let p = td.join("s.json");
+            std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": windows_hook_command("bash", old)}]}]}})).unwrap()).unwrap();
+            let v = |root: &serde_json::Value, ev: &str, s: &str| match inj {
+                Some(b) => windows_launcher_variants_with(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED, |_: &str, _: &str| b),
+                None => windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED),
+            };
+            let st = |root: &serde_json::Value, ev: &str, s: &str| {
+                windows_launcher_variants_strict_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+            };
+            merge_desired_hooks_core_with(&p, &one, &desired, &v, &st, &[]).unwrap();
+            hd_lines(&p, "SessionStart", "session-start.sh").len() + hd_lines(&p, "SessionStart", "SESSION").len()
+        };
+        // 같은 파일(주입 참) = 인정 = 1줄 · 실제 파일(맥 볼륨이 대소문자 안 가리면) = 같은 결과
+        assert_eq!(lines_after(&upper, Some(true)), 1, "같은 파일 → 덧붙이지 않음");
+        if real_same {
+            assert_eq!(lines_after(&upper, None), 1, "실제 같은 파일 → 덧붙이지 않음");
+        }
+        // 다른 파일(주입 거짓) · 없는 파일(실제) = 인정 안 함 → 지금 줄 덧붙임(2줄 · 서로 다른 파일이므로 맞음)
+        assert_eq!(lines_after(&upper, Some(false)), 2, "다른 파일 → 덧붙임");
+        assert_eq!(lines_after(&missing, None), 2, "없는 파일 → 덧붙임");
+        // 지움은 엄격: 옛 대소문자 줄 + 지금 줄이 이미 둘 다 있으면(같은 파일이어도) 정리 안 함 · 바이트 무변
+        let p = td.join("both.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": windows_hook_command(HD_L, &upper)},
+            {"type": "command", "command": desired("session-start.sh")}]}]}}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        let v = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_with(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED, |_: &str, _: &str| true)
+        };
+        let st = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_strict_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        assert!(merge_desired_hooks_core_with(&p, &one, &desired, &v, &st, &[]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "지움 엄격 = 무변");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// r2 K1(907 재현 · codex r1 BLOCK 1): 같은 엔트리 [bash+U+3000+"<훅>", 데몬 꼴] — 어느 writer 가 돌아도 **실제로 도는 줄
+    /// (데몬 꼴)이 남는다**(0줄 금지) · U+3000 줄은 무접촉(사람 손 줄) · 새 줄도 붙지 않음(데몬 꼴 = 인정 변형).
+    #[test]
+    fn hookdedupe_k1_unicode_space_never_leaves_zero_runnable() {
+        let td = hd_dir("k1");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let rb = script("role-bootstrap.sh");
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let weird = format!("bash\u{3000}\"{}\"", rb.display());
+        let daemon = windows_hook_command(HD_L, &rb);
+        let p = td.join("settings.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": weird, "timeout": t},
+            {"type": "command", "command": daemon, "timeout": t}
+        ]}]}}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        let seat = |s: &str| windows_hook_command("bash", &script(s));
+        let one = [DesiredHook { ..AWAKENING_HOOKS[1] }];
+        // 소망 = U+3000 줄과 같은 글자여도(최악) 그 줄은 자격이 없어 남길 줄이 될 수 없다
+        let weird_pref = |_: &str| weird.clone();
+        for (name, r) in [
+            ("Rust 좌석", merge_desired_hooks_core(&p, &one, &seat, &fixed)),
+            ("Rust 최악 소망", merge_desired_hooks_core(&p, &one, &weird_pref, &fixed)),
+            ("Rust 재조정", retune_registered_hook_timeouts_core(&p, &pack, &one, &fixed, &fixed)),
+        ] {
+            r.unwrap();
+            let runnable = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh")
+                .iter()
+                .filter(|(_, h)| h["command"].as_str() == Some(daemon.as_str()))
+                .count();
+            assert!(runnable >= 1, "{name}: 도는 줄 0");
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "K1: 바이트 무변(무리 자격 없음 · 덧붙임 없음)");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 병합기: 같은 사건·같은 matcher 의 인정 런처 변형 2줄 → 1줄 · 남기는 줄 = 소망 글자 · timeout = 그룹 최댓값(내리지 않음) ·
+    /// 남의 훅·다른 matcher·다른 키 바이트 무변 · 백업 = 직전 원본 · 두 번째 실행 = 무변(멱등) · ⊇ 검증 충족.
+    #[test]
+    fn hookdedupe_merge_collapses_variant_duplicates() {
+        let td = hd_dir("merge");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ups = &AWAKENING_HOOKS[1];
+        let want = declared_timeout_for(ups);
+        let root = serde_json::json!({
+            "model": "opus", "statusLine": {"type": "command", "command": "echo hi"},
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("session-start.sh"))},
+                               {"type": "command", "command": "echo user-ss"}]},
+                    {"hooks": [{"type": "command", "command": desired("session-start.sh")}]},
+                    {"matcher": "compact", "hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("session-start.sh"))}]}
+                ],
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &script("role-bootstrap.sh")), "timeout": 900},
+                               {"type": "command", "command": "python3 C:/tools/mine.py", "timeout": 5}]},
+                    {"note": "user", "hooks": [{"type": "command", "command": desired("role-bootstrap.sh"), "timeout": 600}]}
+                ],
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "other-tool"}]}]
+            }
+        });
+        let p = td.join("settings.json");
+        let body0 = serde_json::to_string_pretty(&root).unwrap();
+        std::fs::write(&p, &body0).unwrap();
+        let foreign0 = hd_foreign(&p);
+        let added = merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap();
+        assert!(added.contains(&"SessionStart←session-start.sh (런처 표기 중복 1줄 정리)".to_string()), "{added:?}");
+        assert!(added.contains(&"UserPromptSubmit←role-bootstrap.sh (런처 표기 중복 1줄 정리)".to_string()), "{added:?}");
+        assert_eq!(std::fs::read_to_string(td.join("settings.json.bak-cys")).unwrap(), body0, "백업 = 직전 원본");
+        // SessionStart: matcher 없음 그룹 2줄 → 소망 글자 줄 1 · matcher "compact" 줄은 다른 그룹 = 그대로
+        let ss = hd_lines(&p, "SessionStart", "session-start.sh");
+        assert_eq!(ss.len(), 2, "{ss:?}");
+        assert_eq!((ss[0].0.clone(), ss[0].1["command"].as_str().unwrap()), (None, desired("session-start.sh").as_str()));
+        assert_eq!(ss[1].0, Some(serde_json::json!("compact")));
+        // UPS: 소망 글자 줄을 남기고 timeout 은 다른 줄의 900 까지 올림(내리지 않음)
+        let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+        assert_eq!(up.len(), 1, "{up:?}");
+        assert_eq!(up[0].1["command"].as_str(), Some(desired("role-bootstrap.sh").as_str()));
+        assert_eq!(up[0].1["timeout"].as_u64(), Some(900.max(want.unwrap_or(0))));
+        // 남의 훅·엔트리 키(note)·최상위 키 무변
+        assert_eq!(hd_foreign(&p), foreign0, "남의 것은 그대로");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["UserPromptSubmit"][1]["note"], "user", "모르는 키가 있는 엔트리는 남김");
+        // 멱등 · ⊇ 검증
+        let body1 = std::fs::read_to_string(&p).unwrap();
+        assert!(merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body1, "두 번째 실행 = 바이트 무변");
+        assert!(verify_desired_hooks_registered_core(&p, &AWAKENING_HOOKS, &desired, &fixed).is_empty());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 남길 줄·timeout 규칙: 소망 글자가 그룹에 없으면 설정 순서 첫 줄 · timeout 은 올리기만(사용자가 올린 1200 보존).
+    #[test]
+    fn hookdedupe_keep_first_and_timeout_never_lowered() {
+        let td = hd_dir("keep");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        // 소망 = 셋째 꼴(그룹에 없음)
+        let desired = |s: &str| windows_hook_command("\"C:/Program Files/Git/bin/bash.exe\"", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ups = &AWAKENING_HOOKS[1];
+        let one = [DesiredHook { ..*ups }];
+        let rb = script("role-bootstrap.sh");
+        for (first_t, second_t, want_t) in [(1200u64, 600u64, 1200u64), (600, 1200, 1200), (1200, 1200, 1200)] {
+            let p = td.join(format!("s-{first_t}-{second_t}.json"));
+            let root = serde_json::json!({"hooks": {"UserPromptSubmit": [
+                {"hooks": [{"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": first_t}]},
+                {"hooks": [{"type": "command", "command": windows_hook_command("bash", &rb), "timeout": second_t}]}
+            ]}});
+            std::fs::write(&p, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+            merge_desired_hooks_core(&p, &one, &desired, &fixed).unwrap();
+            let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+            assert_eq!(up.len(), 1);
+            assert_eq!(up[0].1["command"].as_str(), Some(windows_hook_command(HD_L, &rb).as_str()), "첫 줄을 남김");
+            assert_eq!(up[0].1["timeout"].as_u64(), Some(want_t), "({first_t},{second_t}) 내리지 않음");
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1, "빈 엔트리는 뺌");
+        }
+        // timeout 이 아무 줄에도 없으면 timeout 키를 새로 쓰지 않는다(SessionStart · 선언 없음)
+        let p = td.join("ss.json");
+        let ssp = script("session-start.sh");
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": windows_hook_command("bash", &ssp)},
+            {"type": "command", "command": windows_hook_command(HD_L, &ssp)}
+        ]}]}})).unwrap()).unwrap();
+        merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap();
+        let ss = hd_lines(&p, "SessionStart", "session-start.sh");
+        assert_eq!(ss.len(), 1);
+        assert!(ss[0].1.get("timeout").is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 지우지 않는 경계: 다른 키 · 수 아닌 timeout · 다른 matcher · 인자 셋 · 8.3 경로 · 다른 팩 · 실재 안 하는 런처 · 홑따옴표 ·
+    /// `type` 이 command 아님 — 각각 2줄이 그대로(파일 바이트 무변).
+    #[test]
+    fn hookdedupe_leaves_ineligible_lines_alone() {
+        let td = hd_dir("inelig");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ss = script("session-start.sh");
+        let ssd = ss.display().to_string();
+        let a = serde_json::json!({"type": "command", "command": windows_hook_command(HD_L, &ss)});
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("extra-key", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "statusMessage": "x"})),
+            ("string-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": "600"})),
+            ("three-args", serde_json::json!({"type": "command", "command": format!("{} --x", desired("session-start.sh"))})),
+            ("short-8.3", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/", "/PACK~1/"))})),
+            ("other-pack", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/", "/pack-dept-a/"))})),
+            ("dead-launcher", serde_json::json!({"type": "command", "command": windows_hook_command("C:/nope/bash.exe", &ss)})),
+            ("single-quote", serde_json::json!({"type": "command", "command": format!("bash '{ssd}'")})),
+            ("type-prompt", serde_json::json!({"type": "prompt", "command": desired("session-start.sh")})),
+            // r2(codex r1) 좁히기 6 의 무접촉 검체
+            ("r2-1-ideographic-space", serde_json::json!({"type": "command", "command": format!("bash\u{3000}\"{ssd}\"")})),
+            ("r2-1-nbsp", serde_json::json!({"type": "command", "command": format!("bash\u{a0}\"{ssd}\"")})),
+            ("r2-3-identical", a.clone()),
+            ("r2-4-case-only-path", serde_json::json!({"type": "command", "command": format!("bash \"{}\"", ssd.replace("/pack/hooks/", "/PACK/hooks/"))})),
+            ("r2-6-float-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": 600.9})),
+            ("r2-6-huge-timeout", serde_json::json!({"type": "command", "command": desired("session-start.sh"), "timeout": 18446744073709551616.0f64})),
+        ];
+        for (name, b) in cases {
+            let p = td.join(format!("{name}.json"));
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [{"hooks": [a.clone(), b]}]}})).unwrap();
+            std::fs::write(&p, &body).unwrap();
+            // r3: 실제 입구와 같은 모양 — 인정 = 완화 목록 · 지움 = 엄격 목록(대소문자만 다른 줄이 이 맥에선 실제 같은 파일이어도 안 지움)
+            let strict = |root: &serde_json::Value, ev: &str, s: &str| {
+                windows_launcher_variants_strict_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+            };
+            let r = merge_desired_hooks_core_with(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed, &strict, &[]).unwrap();
+            assert!(r.is_empty(), "{name}: {r:?}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
+        }
+        // r2-2: matcher 가 문자열이 아니면(수·불리언·배열·객체·null) 그 엔트리 무접촉 — 같은 값끼리여도
+        for m in [serde_json::json!(0.0), serde_json::json!(true), serde_json::json!(["x"]), serde_json::json!({"a": 1}), serde_json::Value::Null] {
+            let p = td.join("matcher-nonstring.json");
+            let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [
+                {"matcher": m.clone(), "hooks": [a.clone()]},
+                {"matcher": m.clone(), "hooks": [{"type": "command", "command": desired("session-start.sh")}]}
+            ]}}))
+            .unwrap();
+            std::fs::write(&p, &body).unwrap();
+            assert!(merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap().is_empty(), "{m}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "r2-2 matcher {m}: 바이트 무변");
+        }
+        // r2-5 는 파이썬 정리 단계 전용(잠금 못 잡으면 건너뜀) — test_hook_win_variant.py D6
+        // 다른 matcher(없음 vs "") = 다른 그룹 → 무변
+        let p = td.join("matcher.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {"SessionStart": [
+            {"hooks": [a.clone()]},
+            {"matcher": "", "hooks": [{"type": "command", "command": desired("session-start.sh")}]}
+        ]}}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        assert!(merge_desired_hooks_core(&p, &[DesiredHook { ..AWAKENING_HOOKS[0] }], &desired, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 잘못된 JSON · 주석 달린 JSON · 루트가 객체 아님 = 거부 · 바이트 무변(병합기·재조정 둘 다).
+    #[test]
+    fn hookdedupe_bad_json_untouched() {
+        let td = hd_dir("bad");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let desired = |s: &str| windows_hook_command("bash", &script(s));
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let ss = script("session-start.sh");
+        let two = format!(
+            "\"SessionStart\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": {}}}, {{\"type\": \"command\", \"command\": {}}}]}}]",
+            serde_json::json!(windows_hook_command(HD_L, &ss)),
+            serde_json::json!(desired("session-start.sh"))
+        );
+        for (name, body) in [
+            ("comment", format!("{{\n  // 사용자 주석\n  \"hooks\": {{{two}}}\n}}\n")),
+            ("trailing-comma", format!("{{\"hooks\": {{{two},}}}}")),
+            ("truncated", format!("{{\"hooks\": {{{two}")),
+            ("array-root", "[1, 2]".to_string()),
+        ] {
+            let p = td.join(format!("{name}.json"));
+            std::fs::write(&p, &body).unwrap();
+            assert!(merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &desired, &fixed).is_err(), "{name}");
+            assert!(retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).is_err(), "{name}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{name}: 바이트 무변");
+            assert!(!td.join(format!("{name}.json.bak-cys")).exists(), "{name}: 백업도 안 만듦");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 맥·리눅스 무변: 실제 입구(`merge_desired_hooks`·`retune_registered_hook_timeouts`)는 unix 에서 변형 판정이 빈 목록 —
+    /// 같은 `sh <경로>` 줄이 두 번 있어도(바이트 같은 중복) 종전처럼 손대지 않는다(파일 바이트 무변).
+    #[cfg(unix)]
+    #[test]
+    fn hookdedupe_unix_is_noop() {
+        let td = hd_dir("unix");
+        let pack = td.join("pack");
+        let ss = hook_command_for(&pack, "session-start.sh").unwrap();
+        let rb = hook_command_for(&pack, "role-bootstrap.sh").unwrap();
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let p = td.join("settings.json");
+        let body = serde_json::to_string_pretty(&serde_json::json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": ss}, {"type": "command", "command": ss}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": rb, "timeout": t}]},
+                                 {"hooks": [{"type": "command", "command": rb, "timeout": t}]}]
+        }}))
+        .unwrap();
+        std::fs::write(&p, &body).unwrap();
+        assert!(merge_desired_hooks(&p, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        assert!(retune_registered_hook_timeouts(&p, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 재조정 길(GUI 인앱 업데이트 = --no-install-hook)도 정리한다 · 줄·엔트리·파일을 새로 만들지 않는다.
+    #[test]
+    fn hookdedupe_retune_path_collapses_without_installing() {
+        let td = hd_dir("retune");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let absent = td.join("absent.json");
+        assert!(retune_registered_hook_timeouts_core(&absent, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap().is_empty());
+        assert!(!absent.exists(), "없으면 만들지 않는다");
+        let rb = script("role-bootstrap.sh");
+        let p = td.join("settings.json");
+        std::fs::write(&p, serde_json::to_string_pretty(&serde_json::json!({"hooks": {
+            "UserPromptSubmit": [{"hooks": [
+                {"type": "command", "command": windows_hook_command(HD_L, &rb), "timeout": 600},
+                {"type": "command", "command": windows_hook_command("bash", &rb), "timeout": 600}
+            ]}]
+        }})).unwrap())
+        .unwrap();
+        let r = retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap();
+        assert_eq!(r, vec!["UserPromptSubmit←role-bootstrap.sh (런처 표기 중복 1줄 정리)".to_string()]);
+        assert_eq!(hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh").len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["hooks"].get("SessionStart").is_none(), "재조정 길은 설치하지 않는다");
+        let body = std::fs::read_to_string(&p).unwrap();
+        assert!(retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// writer 차례 돌리기(master#82c9c902 「정리 1회 뒤 writer 를 차례로 3번씩 돌려도 1줄」): 시대별 사용자 파일 3종
+    /// (1.1.10 옛 역슬래시 꼴 · 1.1.19 좌석 꼴 · 1.1.21 2줄 꼴)에서 Rust 데몬 병합 → 파이썬 좌석 preflight(C08·C28) → Rust 좌석 병합 →
+    /// 파이썬 데몬 preflight → Rust 재조정을 3바퀴. 매 단계 스크립트당 1줄 · 첫 바퀴 뒤 파일 바이트 고정(핑퐁 0).
+    /// 파이썬은 os.name=nt 흉내(경로 연산은 posix 그대로) · python3 없으면 명시 생략.
+    #[test]
+    fn hookdedupe_writer_rotation_converges_to_one_line() {
+        let td = hd_dir("rot");
+        let pack = td.join("pack");
+        let script = |s: &str| pack.join("hooks").join(s);
+        let cands = hd_cands();
+        let fixed = |root: &serde_json::Value, ev: &str, s: &str| {
+            windows_launcher_variants_in(root, ev, &script(s), &cands, |p: &str| p == HD_BUNDLED)
+        };
+        let daemon = |s: &str| windows_hook_command(HD_L, &script(s));
+        let seat = |s: &str| windows_hook_command("bash", &script(s));
+        let pf = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_preflight.py");
+        let prog = r#"
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("pf", sys.argv[1])
+m = importlib.util.module_from_spec(spec); sys.modules["pf"] = m; spec.loader.exec_module(m)
+settings, mode, bundled = sys.argv[2], sys.argv[3], sys.argv[4]
+real_isfile = os.path.isfile
+os.path.isfile = lambda p: p == bundled or real_isfile(p)
+m.shutil.which = (lambda n: "/usr/bin/bash") if mode == "seat" else (lambda n: None)
+os.name = "nt"
+P = m.Preflight.__new__(m.Preflight)
+if not P._hook_registered(settings):
+    e = P._register_hook(settings); assert e is None, e
+to = m.HOOK_TIMEOUT_S.get(("role-bootstrap.sh", "UserPromptSubmit"))
+if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh", to):
+    e = P._register_event_hook(settings, "UserPromptSubmit", "role-bootstrap.sh", None, to); assert e is None, e
+"#;
+        let py = |p: &Path, mode: &str| -> bool {
+            let out = crate::python_command("python3")
+                .args(["-c", prog])
+                .arg(&pf)
+                .arg(p)
+                .arg(mode)
+                .arg(HD_BUNDLED)
+                .env("CYS_PACK_DIR", &pack)
+                .env("LOCALAPPDATA", "C:\\Users\\user\\AppData\\Local")
+                .env("ProgramFiles", "C:\\Program Files")
+                .output();
+            let Ok(out) = out else { return false };
+            assert!(out.status.success(), "python {mode}: {}", String::from_utf8_lossy(&out.stderr));
+            true
+        };
+        let t = declared_timeout_for(&AWAKENING_HOOKS[1]).unwrap_or(600);
+        let user = serde_json::json!({"type": "command", "command": "echo user"});
+        let bs = |s: &str| old_win_bs_hook_command(&pack, s);
+        let eras = [
+            ("1.1.10", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": bs("session-start.sh")}, user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": bs("role-bootstrap.sh")}]}]}})),
+            ("1.1.19", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": seat("session-start.sh")}]}, {"hooks": [user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": seat("role-bootstrap.sh"), "timeout": t}]}]}})),
+            ("1.1.21", serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": daemon("session-start.sh")}]},
+                                 {"hooks": [{"type": "command", "command": seat("session-start.sh")}, user.clone()]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": daemon("role-bootstrap.sh"), "timeout": t}]},
+                                     {"hooks": [{"type": "command", "command": seat("role-bootstrap.sh"), "timeout": t}]}]}})),
+        ];
+        let mut table = Vec::new();
+        for (era, root) in eras {
+            let p = td.join(format!("{era}.json"));
+            std::fs::write(&p, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+            let count = |p: &Path| {
+                (hd_lines(p, "SessionStart", "session-start.sh").len(), hd_lines(p, "UserPromptSubmit", "role-bootstrap.sh").len())
+            };
+            let want_map: std::collections::BTreeMap<&str, String> =
+                AWAKENING_HOOKS.iter().map(|h| (h.script, daemon(h.script))).collect();
+            let mut after_round1 = String::new();
+            for round in 1..=3 {
+                merge_desired_hooks_core_with(
+                    &p,
+                    &AWAKENING_HOOKS,
+                    &daemon,
+                    &fixed,
+                    &fixed,
+                    &dead_legacy_hook_commands(&pack, &AWAKENING_HOOKS, &want_map),
+                )
+                .unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 데몬");
+                if !py(&p, "seat") {
+                    eprintln!("python3 없음 — 파이썬 writer 단계 생략(명시)");
+                    return;
+                }
+                assert_eq!(count(&p), (1, 1), "{era} r{round} 파이썬 좌석");
+                merge_desired_hooks_core(&p, &AWAKENING_HOOKS, &seat, &fixed).unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 좌석");
+                py(&p, "daemon");
+                assert_eq!(count(&p), (1, 1), "{era} r{round} 파이썬 데몬");
+                retune_registered_hook_timeouts_core(&p, &pack, &AWAKENING_HOOKS, &fixed, &fixed).unwrap();
+                assert_eq!(count(&p), (1, 1), "{era} r{round} Rust 재조정");
+                let now = std::fs::read_to_string(&p).unwrap();
+                if round == 1 {
+                    after_round1 = now;
+                } else {
+                    assert_eq!(now, after_round1, "{era} r{round}: 첫 바퀴 뒤 바이트 고정(핑퐁 0)");
+                }
+            }
+            let up = hd_lines(&p, "UserPromptSubmit", "role-bootstrap.sh");
+            assert!(up[0].1["timeout"].as_u64().is_some_and(|v| v >= t), "{era}: 선언 timeout 충족");
+            assert!(std::fs::read_to_string(&p).unwrap().contains("echo user"), "{era}: 사용자 훅 보존");
+            table.push(format!("{era}: SessionStart 1 · UserPromptSubmit 1 (3바퀴 × writer 5)"));
+        }
+        eprintln!("{}", table.join("\n"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn role_bootstrap_hook_command_is_os_aware_shared() {
         // R2-LOW-B 회귀 핀(session_start 동형): 격리 config 시드와 preflight C28(_cys_hook_cmd)이
         // 공유하는 문자열 — byte-identical이 깨지면 매 기동 중복 append(RC1 matcher 불일치)가 재발한다.
-        let cmd = role_bootstrap_hook_command(Path::new("/pack"));
+        let cmd = role_bootstrap_hook_command(Path::new("/pack")).unwrap();
         assert!(
             cmd.contains("hooks/role-bootstrap.sh") || cmd.contains("hooks\\role-bootstrap.sh"),
             "must target bundled hook: {cmd:?}"
@@ -15775,7 +17062,8 @@ mod tests {
 
     /// ★T3(agora-t3-pack-collector · 리뷰 ⑧): 팩 schedule.json 의 `agora-counsel` 잡 — U1 적재 게이트(`update::sched::validate_job`)
     /// 를 통과하고, 갱신 두 레인(MergeUser = 사용자 수정본 항목 병합 · RefreshUser = 미수정 갱신)이 파일을 **다시 직렬화해 써도**
-    /// `bulk:false`·`publish:true` 가 남는다(+ U1 이행 `migrate_schedule_file` 이 그 잡을 건드리지 않는다).
+    /// `bulk:false`·`publish:false` 가 남는다(+ U1 이행 `migrate_schedule_file` 이 그 잡을 건드리지 않는다).
+    /// ★1.1.22(TICKET=cysr-1122-gates-1202 · master#16c5c37a ⑤): `publish` 뜻 재정의 — 기기 상태 우편은 외부 발행이 아니다(true → false).
     #[test]
     fn t3_agora_counsel_job_flags_survive_merge_and_refresh() {
         use crate::update::sched::{job_flags, migrate_schedule_file, validate_job, JobFlags};
@@ -15787,7 +17075,7 @@ mod tests {
             v["jobs"].as_array().expect("jobs 배열").iter()
                 .find(|j| j["id"] == "agora-counsel").cloned().expect("agora-counsel 잡 부재")
         };
-        let want = JobFlags { bulk: false, publish: true };
+        let want = JobFlags { bulk: false, publish: false };
         // (a) 임베드 그대로 — U1 적재 게이트 통과 · 판정값.
         let job = ours(embed);
         validate_job(&job).expect("U1 validate_job 이 agora-counsel 을 거부했다");
@@ -15826,7 +17114,7 @@ mod tests {
             }
             let job = ours(&disk);
             assert_eq!((job["bulk"].clone(), job["publish"].clone()),
-                       (serde_json::json!(false), serde_json::json!(true)), "{lane}: 칸이 파일 왕복에서 사라졌다");
+                       (serde_json::json!(false), serde_json::json!(false)), "{lane}: 칸이 파일 왕복에서 사라졌다");
             validate_job(&job).unwrap_or_else(|e| panic!("{lane}: {e}"));
             // U1 이행(1.1.8 첫 기동) — 이미 bool 인 칸은 건드리지 않는다.
             let rep = migrate_schedule_file(&path).unwrap();
@@ -16145,4 +17433,430 @@ mod tests {
         let _ = std::fs::remove_dir_all(outside);
     }
 
+}
+
+/// 카드 4(v0152-gate · TICKET=cysr-1122-v0152-gate-1203 · DESIGN r3 §3·§7-4·§7-5) — 훅 명령 따옴표 · 바이트 동일 ·
+/// 옛 죽은 줄 정리. 파이썬 `test_hook_cmd_quote.py` 와 같은 golden vector 를 읽는다.
+#[cfg(test)]
+mod hook_quote_tests {
+    // r8(master#8488b337 · #49c5f4ee): 머리 = 저장소 관례 `#[cfg(test)] mod`(production_slice 가 걷어 내는 꼴) + unix 한정은 안쪽 속성 —
+    //   종전 `#[cfg(all(test, unix))]` 는 걷히지 않아 시험 스폰 3곳이 운영 원시 스폰 동결표에 세어졌다(뜻 = 같음: 시험·unix 에서만 컴파일).
+    #![cfg(unix)]
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    const VECTORS: &str = include_str!("../cysjavis-pack/bin/tests/fixtures/hook-command-quote-vectors.json");
+
+    fn doc() -> serde_json::Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cys-hookq-{tag}-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn constants_match_vector_file() {
+        let d = doc();
+        let mut a: Vec<char> = d["always_broken"].as_str().unwrap().chars().collect();
+        let mut b: Vec<char> = HOOK_PATH_ALWAYS_BROKEN.chars().collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(d["shell_varies"].as_str().unwrap(), HOOK_PATH_SHELL_VARIES);
+    }
+
+    #[test]
+    fn golden_vectors() {
+        for v in doc()["vectors"].as_array().unwrap() {
+            let path: PathBuf = if let Some(hex) = v.get("path_bytes_hex").and_then(|h| h.as_str()) {
+                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+            } else {
+                PathBuf::from(v["path"].as_str().unwrap())
+            };
+            let got = hook_path_word(&path);
+            if v.get("refuse").is_some() {
+                assert!(got.is_err(), "거부 안 됨: {path:?} → {got:?}");
+                continue;
+            }
+            let got = got.unwrap();
+            if v.get("probe").and_then(|p| p.as_bool()).unwrap_or(false) {
+                let p = path.to_str().unwrap();
+                assert!(got == p || posix_unquote_ours(&got).as_deref() == Some(p), "{p:?} → {got:?}");
+                continue;
+            }
+            assert_eq!(got, v["word"].as_str().unwrap(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn python_and_rust_emit_identical_bytes() {
+        let pf = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_preflight.py");
+        let root = tmp("xlang");
+        let mut ran = 0;
+        for name in ["plain", "h ome", "홈한글", "it's", "a#b", "a{b,c}", "a{b}", "nomatch[b]", "a$b"] {
+            let pack = root.join(name).join(".cys/pack");
+            let prog = "import importlib.util,sys\nspec=importlib.util.spec_from_file_location('pf',sys.argv[1])\n\
+                        m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\nsys.stdout.write(m._cys_hook_cmd('x.sh'))";
+            let out = crate::python_command("python3")   // r8: 동봉 파이썬 직스폰 단일 팩토리(SEAL-1 · .pyc 봉인) — 직스폰 열거 관례
+                .args(["-c", prog])
+                .arg(&pf)
+                .env("CYS_PACK_DIR", &pack)
+                .output();
+            let Ok(out) = out else {
+                eprintln!("python3 없음 — 직접 비교 생략(명시)");
+                return;
+            };
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            let py = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(py, hook_command_for(&pack, "x.sh").unwrap(), "파이썬·Rust 바이트 불일치: {name}");
+            ran += 1;
+        }
+        assert_eq!(ran, 9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quoted_command_really_runs_under_sh() {
+        let root = tmp("run");
+        for name in ["h ome", "홈한글", "it's", "plain"] {
+            let hooks = root.join(name).join(".cys/pack/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("x.sh"), "echo HOOK_RAN\n").unwrap();
+            let cmd = hook_command_for(&root.join(name).join(".cys/pack"), "x.sh").unwrap();
+            let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "HOOK_RAN", "{name}: {cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unquote_roundtrip() {
+        for p in ["/a/b", "/a b/c", "/a/it's/c", "/'/'"] {
+            let w = hook_path_word(Path::new(p)).unwrap();
+            assert_eq!(posix_unquote_ours(&w).as_deref(), Some(p), "{w}");
+        }
+        assert_eq!(posix_unquote_ours("/a/$x"), None);
+    }
+
+    #[test]
+    fn merge_removes_only_dead_legacy_hook_object() {
+        let root = tmp("merge");
+        let pack = root.join("My Disk/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let settings = root.join("settings.json");
+        let h = &AWAKENING_HOOKS[0];
+        let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
+        let user = serde_json::json!({"type": "command", "command": "sh /opt/u/my-hook.sh"});
+        let body = serde_json::json!({"hooks": {h.event: [
+            {"matcher": "x", "extra": 1, "hooks": [{"type": "command", "command": legacy}, user.clone()]}
+        ]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let arr = after["hooks"][h.event].as_array().unwrap();
+        let cmds: Vec<&str> = arr
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+            .filter_map(|x| x["command"].as_str())
+            .collect();
+        assert!(!cmds.contains(&legacy.as_str()), "죽은 옛 줄이 남았다: {cmds:?}");
+        assert!(cmds.contains(&"sh /opt/u/my-hook.sh"), "같은 엔트리의 사용자 hook 이 사라졌다: {cmds:?}");
+        assert_eq!(arr[0]["matcher"], "x");
+        assert_eq!(arr[0]["extra"], 1);
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert_eq!(cmds.iter().filter(|c| **c == want).count(), 1, "새 줄은 정확히 1개: {cmds:?}");
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let again = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(again.matches(want.as_str()).count(), 1, "두 번째 병합에서 중복");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 · 1(파이썬 `test_dead_proof_needs_normal_path_and_real_dir` 와 같은 꼴): 죽은 줄 지움 = 정규형 경로 ∧ 실경로가 그 팩
+    /// 훅 폴더 안일 때만 — `..` 든 팩 경로 · 팩 밖으로 나간 훅 폴더 심링크면 보존(뮤턴트 = 정규형 끔 · 실경로 끔 이 여기서 붉다).
+    #[test]
+    fn dead_proof_needs_normal_path_and_real_dir() {
+        let root = tmp("deadproof");
+        let h = &AWAKENING_HOOKS[0];
+        let run = |pack: &Path, legacy: &str| -> Vec<String> {
+            let settings = root.join("settings.json");
+            let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": legacy}]}]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+            merge_desired_hooks(&settings, pack, std::slice::from_ref(h)).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            after["hooks"][h.event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+                .filter_map(|x| x["command"].as_str().map(str::to_string))
+                .collect()
+        };
+        // 대조군: 정규형 · 실경로 = 팩 훅 폴더 · 빈칸(옛 미따옴표 꼴 = 죽음) → 지움
+        let real = root.join("My Disk/.cys/pack");
+        std::fs::create_dir_all(real.join("hooks")).unwrap();
+        let legacy = format!("sh {}", real.join("hooks").join(h.script).display());
+        let got = run(&real, &legacy);
+        assert!(!got.contains(&legacy), "정상 경로의 죽은 옛 줄은 지워져야 한다: {got:?}");
+        // `..` 든 팩 경로(실제로 풀리게 x 폴더를 만든다 = 정규형 검사만이 막는다) → 보존
+        std::fs::create_dir_all(root.join("My Disk/.cys/x")).unwrap();
+        let dotted = root.join("My Disk/.cys/x/../pack");
+        let legacy2 = format!("sh {}", dotted.join("hooks").join(h.script).display());
+        assert!(legacy2.contains("/../"), "시험 전제: 경로에 .. 가 남아야 한다: {legacy2}");
+        let got = run(&dotted, &legacy2);
+        assert!(got.contains(&legacy2), "`..` 든 경로의 줄을 죽었다고 지웠다: {got:?}");
+        // 훅 폴더가 팩 밖을 가리키는 심링크 → 보존
+        let out = root.join("outside/pack/realhooks");
+        std::fs::create_dir_all(&out).unwrap();
+        let pack3 = root.join("My Disk 2");
+        std::fs::create_dir_all(&pack3).unwrap();
+        std::os::unix::fs::symlink(&out, pack3.join("hooks")).unwrap();
+        let legacy3 = format!("sh {}", pack3.join("hooks").join(h.script).display());
+        let got = run(&pack3, &legacy3);
+        assert!(got.contains(&legacy3), "팩 밖으로 나간 훅 폴더 심링크의 줄을 지웠다: {got:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r5 · H-SEED-5(master#9a70e052): 옛 Windows writer 정확 꼴 `bash "<지금 팩 훅 경로 역슬래시판>"` = 바꿔 끼움(존재 무관 ·
+    /// 기준판 G10 과 같은 결과) · 닮았지만 글자 다른 줄(섞인 슬래시 · 작은따옴표) = 보존 + 소망. 파이썬
+    /// `LegacyRootDeadR5.test_old_win_backslash_form_replaced_lookalikes_kept` 와 같은 꼴.
+    #[test]
+    fn old_win_backslash_form_replaced_lookalikes_kept() {
+        let root = tmp("oldwin");
+        let pack = root.join("plain/.cys/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        std::fs::write(pack.join("hooks").join(h.script), "true\n").unwrap();
+        let bs = pack.join("hooks").join(h.script).display().to_string().replace('/', "\\");
+        let old = format!("bash \"{bs}\"");
+        let tail = format!("\\{}", h.script);
+        let mixed = format!("bash \"{}/{}\"", &bs[..bs.len() - tail.len()], h.script);
+        let single = format!("bash '{bs}'");
+        assert_eq!(old, old_win_bs_hook_command(&pack, h.script));
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [
+            {"type": "command", "command": old}, {"type": "command", "command": mixed}, {"type": "command", "command": single}
+        ]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let cmds: Vec<String> = after["hooks"][h.event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+            .filter_map(|x| x["command"].as_str().map(str::to_string))
+            .collect();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert_eq!(cmds, vec![mixed, single, want], "{after}");
+        let snap = std::fs::read_to_string(&settings).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), snap, "두 번째 병합이 바꿨다(멱등 아님)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r6 · ②(master#7c13ef70 · codex 5R 3): 각성 훅 기동 경고 판정도 경로 거부 = 누락 — `"command": ""` 로 경고가 숨지 않는다.
+    #[test]
+    fn awakening_refused_pack_path_is_missing() {
+        let pack = Path::new("/bad\u{1}pack");
+        let ev: Vec<serde_json::Value> = AWAKENING_HOOKS
+            .iter()
+            .map(|h| serde_json::json!([h.event, [{"hooks": [{"type": "command", "command": "", "timeout": 100000}]}]]))
+            .collect();
+        let mut hooks = serde_json::Map::new();
+        for e in &ev {
+            hooks.insert(e[0].as_str().unwrap().to_string(), e[1].clone());
+        }
+        let root = serde_json::json!({"hooks": hooks});
+        for win in [false, true] {
+            let missing = awakening_hooks_missing_with_in(&root, pack, win, &[], |_| false);
+            let want: Vec<&str> = AWAKENING_HOOKS.iter().map(|h| h.script).collect();
+            assert_eq!(missing, want, "windows_rules={win}: 빈 글자로 각성 훅 경고가 숨었다");
+        }
+    }
+
+    /// r5 · H-SEED-U21: `hook_command_for` 가 실패하는 팩 경로(제어 글자)에서 ⊇ 게이트가 빈 소망 글자로 `"command": ""` 인
+    /// hook 객체를 「등록됨」 으로 읽으면 거짓 초록 — 결손으로 보고해야 한다(뮤턴트 = 빈 글자 거름 삭제가 여기서 붉다).
+    #[test]
+    fn verify_refused_pack_path_is_missing_not_registered() {
+        let root = tmp("verify-refused");
+        let pack = root.join("bad\u{1}pack");
+        let h = &AWAKENING_HOOKS[0];
+        assert!(hook_command_for(&pack, h.script).is_err(), "시험 전제: 제어 글자 경로는 거부돼야 한다");
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": "", "timeout": 100000}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        let missing = verify_desired_hooks_registered(&settings, &pack, std::slice::from_ref(h));
+        assert_eq!(missing, vec![format!("{}←{}", h.event, h.script)], "빈 소망 글자를 「등록됨」 으로 읽었다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r6 · ①(master#7c13ef70 · codex 5R 4): 옛 루트 죽은 줄 정리 = 파이썬만(기준판과 같은 분담) — Rust 병합기는 옛 루트(`/.aiterm/`
+    /// 등) 아래 우리 꼴 줄을 파일이 없어도 **지우지 않는다**(마운트 안 된 볼륨 · 남의 프로젝트 `.cys` 경로 보호) · 소망 줄만 더함.
+    #[test]
+    fn rust_keeps_old_root_lines() {
+        let root = tmp("oldroot-keep");
+        let pack = root.join("plain/.cys/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        let gone = format!("sh {}", root.join("old/.aiterm/pack/hooks").join(h.script).display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": gone}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(after.contains(&serde_json::to_string(&gone).unwrap()), "Rust 가 옛 루트 줄을 지웠다: {after}");
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "소망 줄이 없다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_legacy_path_bytes_unchanged() {
+        for p in ["/opt/t/a/.cys/pack", "/opt/t/홍길동/.cys/pack", "/p/a#b", "/p/a!b"] {
+            let pack = Path::new(p);
+            assert_eq!(
+                hook_command_for(pack, "x.sh").unwrap(),
+                format!("sh {}", pack.join("hooks/x.sh").display()),
+                "옛 꼴이 사는 경로의 글자가 바뀌었다: {p}"
+            );
+        }
+    }
+
+    /// 검증 r1 고침(codex 코드 1R 3): 글롭이 여러 낱말로 펼쳐져도 **첫 낱말이 우리 경로면** 옛 줄은 산다(따옴표 줄을
+    /// 더 붙이면 같은 훅이 두 번 돈다) · 첫 낱말이 남의 경로면 죽음. 파이썬 `LegacyProbeFirstWordR1` 과 같은 꼴.
+    #[test]
+    fn legacy_probe_first_word_not_word_count() {
+        for (other, alive) in [("0a", true), ("0!", false)] {
+            let root = tmp(if alive { "glob-alive" } else { "glob-dead" });
+            for d in ["0*", other] {
+                std::fs::create_dir_all(root.join(d).join("pack/hooks")).unwrap();
+                std::fs::write(root.join(d).join("pack/hooks/x.sh"), "").unwrap();
+            }
+            let path = root.join("0*/pack/hooks/x.sh");
+            assert_eq!(legacy_hook_path_alive(path.to_str().unwrap()), alive, "other={other}");
+            let word = hook_path_word(&path).unwrap();
+            assert_eq!(word == path.to_str().unwrap(), alive, "other={other} word={word}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// 869 R-4 견본 c4a — 검증 r4(master#a6bc01d9 D) 새 계약: 손 고친 줄은 「우리 줄」 이 아니다 → 보존 + 소망 줄 1
+    /// (산 줄이면 실제 `/bin/sh -c` 로 2회 발화 = 남은 위험 · 죽은 줄도 보존 + 소망). 이름은 이력 그대로 둔다.
+    #[test]
+    fn hand_edited_live_line_not_duplicated() {
+        for (name, alive) in [("plain", true), ("My Disk", true), ("gone", false)] {
+            let root = tmp(&format!("c4a-{}", name.replace(' ', "_")));
+            let pack = root.join(name).join("pack");
+            std::fs::create_dir_all(pack.join("hooks")).unwrap();
+            let h = &AWAKENING_HOOKS[0];
+            let script = pack.join("hooks").join(h.script);
+            let mark = root.join("ran.log");
+            if alive {
+                std::fs::write(&script, format!("echo x >> '{}'\n", mark.display())).unwrap();
+            }
+            let user = format!("sh \"{}\"", script.display());
+            let settings = root.join("settings.json");
+            let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+            merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            let cmds: Vec<String> = after["hooks"][h.event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+                .filter_map(|x| x["command"].as_str().map(String::from))
+                .collect();
+            assert!(cmds.contains(&user), "{name}: 사용자 손 고침 줄이 사라졌다: {cmds:?}");
+            if alive {
+                // 검증 r4(master#a6bc01d9 D · 새 계약): 손 고친 산 줄 보존 + 소망 줄 1 = 2회 발화(869 R-4 = 남은 위험)
+                assert_eq!(cmds.len(), 2, "{name}: 손 고친 줄 보존 + 소망 줄이어야 한다: {cmds:?}");
+                for c in &cmds {
+                    let _ = std::process::Command::new("/bin/sh").arg("-c").arg(c).status();
+                }
+                let n = std::fs::read_to_string(&mark).unwrap_or_default().lines().count();
+                assert_eq!(n, 2, "{name}: 새 계약 = 2회(조용한 0회보다 나음) · 실제 {n}회");
+            } else {
+                assert_eq!(cmds.len(), 2, "{name}: 죽은 손 고침 줄 옆에 소망 줄이 없다: {cmds:?}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // 다른 팩(본부)의 같은 이름 스크립트를 가리키는 손 고침 산 줄 = 지금 팩 훅이 아니다 → 인정 안 함(소망 줄 붙음).
+        let root = tmp("c4a-other-pack");
+        let pack = root.join("dept/pack");
+        let hq = root.join("hq/pack");
+        let h = &AWAKENING_HOOKS[0];
+        for p in [&pack, &hq] {
+            std::fs::create_dir_all(p.join("hooks")).unwrap();
+            std::fs::write(p.join("hooks").join(h.script), "true\n").unwrap();
+        }
+        let user = format!("sh \"{}\"", hq.join("hooks").join(h.script).display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "다른 팩 손 고침 줄을 지금 팩 훅으로 인정했다: {after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검증 r2 고침(codex 코드 2R 막음 2): 경로를 **언급**만 하는 줄(`cat`·`echo`·`-c` 문자열·앞 명령 뒤)은 산 훅으로 인정하지
+    /// 않는다 → 소망 줄이 들어간다(훅이 조용히 빠지지 않는다) · 실제 실행 꼴(env 접두·옵션·꼬리)은 인정. 파이썬과 같은 표.
+    #[test]
+    fn exec_target_not_mention() {
+        // 검증 r4(master#a6bc01d9 B): 파이썬과 같은 golden 표 — 「우리 줄」 = 정확 후보와 == 뿐
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../cysjavis-pack/bin/tests/fixtures/hook-ours-vectors.json")).unwrap();
+        let vec = doc["vectors"].as_array().unwrap();
+        assert!(vec.len() >= 50);
+        for v in vec {
+            let c = v["cmd"].as_str().unwrap().replace("{P}", "/p/hooks/x.sh");
+            assert_eq!(hook_cmd_is_ours(&c, Path::new("/p"), "x.sh"), v["ours"].as_bool().unwrap(), "{}: {c}", v["name"]);
+        }
+        let root = tmp("mention");
+        let pack = root.join("plain/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let h = &AWAKENING_HOOKS[0];
+        let script = pack.join("hooks").join(h.script);
+        std::fs::write(&script, "true\n").unwrap();
+        let user = format!("cat {}", script.display());
+        let settings = root.join("settings.json");
+        let body = serde_json::json!({"hooks": {h.event: [{"hooks": [{"type": "command", "command": user}]}]}});
+        std::fs::write(&settings, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let want = hook_command_for(&pack, h.script).unwrap();
+        assert!(after.contains(&serde_json::to_string(&want).unwrap()), "경로 언급 줄을 산 훅으로 인정했다: {after}");
+        assert!(after.contains(&serde_json::to_string(&user).unwrap()), "사용자 줄이 사라졌다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 검증 r1 고침(codex 코드 1R 7): 정리 + 등록 = 호출당 쓰기 한 번 → `.bak-cys` 는 이 호출 직전 **원본**(종전엔 정리의
+    /// 첫 백업을 병합이 정리 직후 상태로 덮었다).
+    #[test]
+    fn prune_and_merge_single_write_backup_is_original() {
+        let root = tmp("single-rmw");
+        let pack = root.join("My Disk/pack");
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let settings = root.join("settings.json");
+        let h = &AWAKENING_HOOKS[0];
+        let legacy = format!("sh {}", pack.join("hooks").join(h.script).display());
+        let original = serde_json::to_string_pretty(&serde_json::json!({"hooks": {h.event: [
+            {"hooks": [{"type": "command", "command": legacy}]}
+        ]}}))
+        .unwrap();
+        std::fs::write(&settings, &original).unwrap();
+        merge_desired_hooks(&settings, &pack, std::slice::from_ref(h)).unwrap();
+        let backup = std::fs::read_to_string(format!("{}.bak-cys", settings.display())).unwrap();
+        assert_eq!(backup, original, "백업이 원본이 아니다(정리 직후 상태로 덮임)");
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert!(!after.contains(&format!("\"{}\"", legacy)), "죽은 옛 줄이 남았다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -299,6 +299,10 @@ const BUILTIN_COMMAND_MIGRATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// ★1.1.22(TICKET=cysr-1122-gates-1202 · 118 §3-4 「내장 잡은 코드에 두 칸을 명시(전부 false)」 미이행분): 모든 기본 잡에 `bulk:false`·
+/// `publish:false` — 스냅샷·자기 점검·학습 감사·집계·틱·심박·승격·요청 틱·경보 점검·갱신 점검 = 대량도 외부 발행도 아니다.
+/// `BUILTIN_JOBS_VERSION` 은 올리지 않는다(올리면 기존 기기의 기본 잡을 코드 정의로 통째 덮어 운영자 편집이 사라진다) → 새 설치·새 id 에만
+/// 실린다. 자동 갱신 N4·N5 판정은 이 칸에 기대지 않는다(주기 잡은 칸이 없어도 안 셈 · `cys::update::sched` 1.1.22 머리 주석).
 fn builtin_jobs() -> Vec<serde_json::Value> {
     vec![
         // ★v113(893 ⓑ) phoenix 2종 = command 레인: 할 일 없는 기계 산문(`[heartbeat] …`)을 6h·주간마다 master
@@ -310,6 +314,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_state_snapshot.py\" snapshot 2>&1",
             "_builtin": "phoenix",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         json!({
@@ -318,6 +324,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_state_snapshot.py\" self-test 2>&1",
             "_builtin": "phoenix",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // (learn gaps C12③) RSI 학습 루프 정기 잡 — G1 audit 구동자(일 1회)·G5 fleet digest(주 1회).
@@ -331,6 +339,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "if_absent": "skip",
             "text_command": "printf '[heartbeat] RSI 학습 TTL 감사(일 1회·G1) — 만기 tombstone·재검 wakeup·lapse 강등·refs 대조의 결정론 산출이다. hard-fail 항목은 능동 조치하라.\\n'; CYS_ROUND_DIR=\"${CYS_ROUND_DIR:-$HOME/.cys/state}\" JAVIS_ROOT=\"${JAVIS_ROOT:-$HOME/.cys/state}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_learn.py\" audit --json",
             "_builtin": "learn",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         json!({
@@ -341,6 +351,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "if_absent": "skip",
             "text_command": "printf '[heartbeat] 주간 fleet digest(G5) — 채택 학습물·사후 효과(ROI)·게이트 지출의 결정론 read-only 집계다. 수치 불변으로 보고하라. 추천 0건 지속=게이트 비용 재조정 검토 트리거.\\n'; CYS_ROUND_DIR=\"${CYS_ROUND_DIR:-$HOME/.cys/state}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_fleet_report.py\" --days 7 2>&1 | tail -40",
             "_builtin": "learn",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── (R6 W0-4) cycle 전자동 틱 — javis_cycle_autopilot.py tick 매분 구동 ──────────
@@ -364,6 +376,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "CYS_PROJECT_ROOT=\"${CYS_PROJECT_ROOT:-$HOME}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_cycle_autopilot.py\" tick",
             "_builtin": "cycle",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── (R6 W0-5) 검증자 워치독 — bootstrap-verifier --ensure 10분 주기 ────────────
@@ -376,6 +390,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "action": "command",
             "command": "CYS_PROJECT_ROOT=\"${CYS_PROJECT_ROOT:-$HOME}\" python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_cycle_autopilot.py\" bootstrap-verifier --ensure",
             "_builtin": "cycle",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★T9(P3-1 ⓑ) 상비편성 심박 — 10분 틱으로 전 부서 formation ensure ────────────
@@ -428,6 +444,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             //   CYS_STATE_DIR 무접촉(편성 싱글플라이트 락 불변식). 기존 설치본은 아래 이관표(U10 항목)로 닿는다.
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -x \"$pk/bin/cys-dept\" ] || exit 0; [ -f \"$pk/bin/javis_formation.py\" ] || exit 0; rc=0; for d in $(\"$pk/bin/cys-dept\" list 2>/dev/null); do s=\"$(\"$pk/bin/cys-dept\" sock \"$d\" 2>/dev/null)\" || continue; [ -n \"$s\" ] || continue; c=\"$(\"$pk/bin/cys-dept\" cwd \"$d\" 2>/dev/null)\" || c=\"\"; lp=\"$HOME/.cys/pack-dept-$d\"; { [ -f \"$lp/bin/javis_boot_node.py\" ] && [ ! -e \"$pk/AUTOPILOT_PAUSED\" ]; } || lp=\"$pk\"; CYS_PACK_DIR=\"$lp\" python3 \"$pk/bin/javis_formation.py\" ensure --socket \"$s\" ${c:+--cwd \"$c\"} --json || { rc=1; echo \"formation-heartbeat: ensure failed dept=$d\" >&2; }; done; exit $rc",
             "_builtin": "formation",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★T10(P3-2) 대기형 CEO 승격 집행 틱 — 신호(부트 ⑦ request-only)/집행 분리의 집행 레인 ──
@@ -450,6 +468,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "base_only": true,
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -x \"$pk/bin/cys-dept\" ] || exit 0; env -u CYS_ROLE -u CYS_SURFACE_ID -u CYS_SURFACE_REF -u CYS_SEAT_TOKEN -u CYS_DEPT_ROTATE \"$pk/bin/cys-dept\" promote-if-pending",
             "_builtin": "promote",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★A1-2(dept-by-conversation) 대화로 부서 만들기 집행 틱 — 1분 · base_only · CSO 신원 고정 ──
@@ -475,6 +495,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "base_only": true,
             "command": "pk=\"${CYS_PACK_DIR:-$HOME/.cys/pack}\"; [ -f \"$pk/bin/javis_dept_request.py\" ] || exit 0; env CYS_ROLE=cso python3 \"$pk/bin/javis_dept_request.py\" tick",
             "_builtin": "deptreq",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
         // ── ★1.1.8 U2(AUTO-UPDATE-118 §3-1) 데몬 자동 갱신 틱(6시간) ────────────────────────────
@@ -521,6 +543,8 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
             "via_queue": true,
             "text": "데몬 alert inbox 정기 점검(60분). 큐에 쌓인 [alert] 항목을 순서대로 읽고 좌석 건강·자원 게이트·컨텍스트 사이클 범위에서만 판단하라. 경보는 데몬이 밀어 넣는다 — 직접 구독(Monitor)·크론 재등록은 하지 마라. 이상이 없으면 아무것도 기록하지 마라(무이상 무기록).",
             "_builtin": "alert",
+            "bulk": false,
+            "publish": false,
             "_builtin_version": BUILTIN_JOBS_VERSION
         }),
     ]
@@ -1401,6 +1425,7 @@ fn schedule_for(job: &Job, date: chrono::NaiveDate) -> Option<i64> {
 }
 
 pub fn spawn_scheduler(daemon: Arc<Daemon>) {
+    // ★1.1.22: 실행 중 일정 명령 원장은 깃발이 켜진 틱에서 연다(`scheduler_tick` 머리 · 꺼짐 = 열지 않음 · 설계 §13-7).
     tokio::spawn(async move {
         if let Some(jobs) = read_schedule_jobs_raw(&schedule_path()) {
             for (id, kind) in text_command_notes(&jobs) {
@@ -1431,14 +1456,30 @@ pub fn spawn_scheduler(daemon: Arc<Daemon>) {
 
 /// scheduler 루프의 동기 틱 본문 — 패닉 격리 경계 안에서 호출된다.
 fn scheduler_tick(daemon: &Arc<Daemon>) {
+    // ★1.1.22 깃발(master#e5661ee2): 꺼짐에서 이 틱이 닿는 새 코드 = 깃발 읽기 하나 · 켬 = 원장 열기(처음 한 번) · 쓰기 재시도.
+    //   (830 nit: 이 읽기는 아래 paused(kill-switch) 검사 **앞** = 일시정지 중에도 틱마다 config.json 1회 · 기능 차이 0 · 켬 데몬은 첫 틱 전까지
+    //   status 새 칸이 없다 = 켬 러너 S5 「모름」 보류(안전 쪽 · 830 m4).)
+    let on = relax_flag();
+    run_ledger().set_on(on);
+    if on {
+        if !run_ledger().opened() {
+            let why = run_ledger().open(state_dir(&daemon.socket_path).join(RUNNING_FILE), now_epoch() as i64, &crate::state::pid_alive);
+            if !why.is_empty() {
+                eprintln!("[cysd] schedule: 실행 중 일정 명령 기록을 보증 못 함({}) — {}시간 동안 자동 갱신 보류(모름)", why.join(" · "), RUNNING_UNKNOWN_SECS / 3600);
+            }
+        }
+        run_ledger().retry_persist(now_epoch() as i64, &crate::state::pid_alive);
+    }
     // T4-15 kill-switch: pause 중에는 발화 동결 (재개 후 600초 초과분은 missed 처리)
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     // ★1.1.8 U2(§3-3): 정비 모드 동안 정기 작업 발화 정지(놓친 회차 = 기존 규칙 · 새 규칙 0) — `publish:true` 잡 포함 전부.
-    if crate::update_hold::schedule_frozen() {
+    // ★1.1.22 ⑤: 동결을 보기 **전에** 「틱 진행 중」 pending 을 올리고 틱 끝까지 쥔다 — 이 틱이 쏘는 fire 마다의 pending 이 그 안에서 서므로
+    // S3(정비 모드) → S5(셈) 사이에 끼어든 틱은 동결을 보거나, S5 에 pending 으로 보인다(둘 중 하나 · 데커 꼴).
+    let Some(_tick) = admit_fire(run_ledger(), now_epoch() as i64, crate::update_hold::schedule_frozen) else {
         return;
-    }
+    };
     let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
     if jobs.is_empty() {
         return;
@@ -1527,7 +1568,8 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
                 dirty = true;
                 let d = Arc::clone(daemon);
                 let j = job.clone();
-                tokio::spawn(async move { fire(d, j).await });
+                let p = PendingGuard::new(run_ledger(), now_ts);
+                tokio::spawn(async move { let _p = p; fire(d, j).await });
             }
             continue;
         }
@@ -1551,7 +1593,8 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             } else {
                 let d = Arc::clone(daemon);
                 let j = job.clone();
-                tokio::spawn(async move { fire(d, j).await });
+                let p = PendingGuard::new(run_ledger(), now_ts);
+                tokio::spawn(async move { let _p = p; fire(d, j).await });
             }
             remove_job_from_file(&job.id);
             continue;
@@ -1586,7 +1629,8 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             }
             let d = Arc::clone(daemon);
             let job = job.clone();
-            tokio::spawn(async move { fire(d, job).await });
+            let p = PendingGuard::new(run_ledger(), now_ts);
+            tokio::spawn(async move { let _p = p; fire(d, job).await });
         }
     }
     if dirty {
@@ -1699,15 +1743,16 @@ pub fn run_now(daemon: &Arc<Daemon>, job_id: &str) -> Result<(), String> {
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("paused: kill-switch engaged (system.resume to re-enable firing)".to_string());
     }
-    if crate::update_hold::schedule_frozen() {
+    // ★1.1.22 ⑤: 틱과 같게 — pending 을 먼저 올리고 동결을 본다(얼었으면 내리고 거절).
+    let Some(p) = admit_fire(run_ledger(), now_epoch() as i64, crate::update_hold::schedule_frozen) else {
         return Err("update_quiesced: 자동 갱신 정비 모드 — 끝난 뒤 다시 실행".to_string());
-    }
+    };
     let job = load_jobs()
         .into_iter()
         .find(|j| j.id == job_id)
         .ok_or_else(|| format!("no job '{job_id}' in {}", schedule_path().display()))?;
     let d = Arc::clone(daemon);
-    tokio::spawn(async move { fire(d, job).await });
+    tokio::spawn(async move { let _p = p; fire(d, job).await });
     Ok(())
 }
 
@@ -2011,8 +2056,8 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     let mut c = tokio::process::Command::new(sh);
     c.arg(flag).arg(cmd).hide_console();
     apply_spawn_env(&mut c); // 동봉 runtime PATH·HOME — 데몬 PATH 로는 python3/printf 미발견
-    let fut = c.output();
-    let out = match tokio::time::timeout(Duration::from_secs(30), fut).await {
+    // ★1.1.22: 실행 중 기록(자동 갱신 N4·S5) — 시한·오류 겉동작 그대로. 잡 id 는 이 함수가 모름 → 기록엔 "text_command".
+    let out = match spawn_tracked(c, "text_command", cmd, Duration::from_secs(30)).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(format!("text_command spawn 실패: {e}")),
         Err(_) => return Err("text_command 30초 타임아웃".into()),
@@ -3232,6 +3277,406 @@ pub fn gate_signals_from_stdout(stdout: &str) -> Vec<String> {
     out
 }
 
+// ── ★1.1.22 실행 중 일정 명령 기록(TICKET=cysr-1122-gates-1202 · 설계 DESIGN-1122-gates §11·§12 · master#e6a1903d 안 A · master#43075347 고침) ──────────
+//
+// 자동 갱신 N4(·S5 재확인)가 「지금 도는 일정 명령」을 알게 한다. 일정 파일로는 알 수 없다 — 원샷은 쏘자마자 파일에서 지워지고,
+// 시한(600초·30초)은 자식을 죽이지 않아 명령이 시한을 넘겨 계속 돈다.
+//   · **정본 = 데몬 메모리**(이 데몬이 띄운 자식 `live` + 쏘기로 한 발화 `pending`). 파일(`schedule_running.json`)은 **옛 데몬 인스턴스의
+//     고아**를 다음 인스턴스에 넘기는 용도뿐 — 뜰 때 한 번 읽어 `orphans` 로 들이고, 그 뒤로는 읽지 않고 메모리를 비추어 쓰기만 한다.
+//   · 셈 = pending + 살아 있는 live + 살아 있는 orphans(`state::pid_alive` · 24시간 안). 쓰기 실패해도 메모리 셈은 그대로(이 인스턴스는 안다).
+//   · 「모름」(셈 = None · 관문 보류) = 이 인스턴스가 옛 고아를 다 안다고 보증할 수 없을 때만, 정한 시간(`RUNNING_UNKNOWN_SECS`) 동안:
+//     뜰 때 ⑴ 파일 판독 불가(손상 → `.corrupt-<epoch>` 로 격리) ⑵ 쓰다 만 흔적(`.json.tmp` 남음 = 옛 인스턴스의 쓰기가 실패·중단)
+//     ⑶ 뜰 때 다시 쓰기가 실패(지금 디스크가 못 씀 = 옛 인스턴스도 못 썼을 수 있음). 아직 열리지 않음(스케줄러 시작 전)도 모름.
+//   · 지우기 = 자식이 끝난 것이 확인될 때만(거둔 종료 상태 · 또는 pid 가 이미 없음). 기다리는 태스크가 취소·패닉으로 풀려도 자식이 살아 있으면 남긴다.
+//   · 동결 경합(⑤): 틱·run_now 는 `schedule_frozen()` 을 보기 **전에** pending 을 올린다(데커 꼴 · 두 잠금의 앞뒤로 순서가 선다) —
+//     S3(정비 모드) 뒤 S5 가 0 을 읽었다면 그 뒤의 틱은 반드시 동결을 본다.
+//   · 추적 범위(④ · 설계 §12-4): 데몬이 띄운 셸 pid 하나. 셸이 떼어 낸 작업(`&`·`nohup`·`setsid`)은 셸이 끝나면 셈에서 빠진다 = 범위 밖.
+//   · 시한·오류 동작은 그대로다(시한 = 오류 보고 · 자식은 끝까지 돎 · 죽이지 않음).
+//   · 갱신기 자신(내장 `self-update-check` · 명령 정확 일치)은 세지 않는다 — 셈에 들면 스스로를 막는다.
+pub(crate) const RUNNING_FILE: &str = "schedule_running.json";
+/// 기록 만료 — 이보다 오래된 기록·pending 은 안 셈(pid 재사용으로 남의 프로세스를 영영 세는 길 차단).
+pub(crate) const RUNNING_STALE_SECS: i64 = 24 * 3600;
+/// 「모름」 유계 시간 = 기록 만료와 같은 값(설계 §12-3 근거 수치) — 기록이 있는 옛 고아를 세는 최장 시간과 같아야
+/// 기록을 잃은 옛 고아도 같은 길이만큼 보호된다(더 짧으면 「기록을 잃은 쪽」이 더 일찍 풀린다).
+pub(crate) const RUNNING_UNKNOWN_SECS: i64 = RUNNING_STALE_SECS;
+const SELF_UPDATE_JOB_ID: &str = "self-update-check";
+const SELF_UPDATE_JOB_CMD: &str = "cys self-update --auto --spawn --json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RunningEntry {
+    pub pid: u32,
+    pub job_id: String,
+    pub started_at: i64,
+}
+
+/// ★R3-3: 파일 꼴 — 「모름」 기한을 함께 영속(재시작이 승계 · 손상 격리 뒤에도 남음).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunFile {
+    #[serde(default)]
+    unknown_until: i64,
+    #[serde(default)]
+    entries: Vec<RunningEntry>,
+}
+
+#[derive(Default)]
+struct RunMem {
+    /// 기록 파일 자리 — None = 영속 안 함(시험·스케줄러 밖).
+    path: Option<PathBuf>,
+    /// 스케줄러가 뜰 때 옛 고아를 들였는가 — 아니면 셈 = 모름.
+    opened: bool,
+    live: Vec<RunningEntry>,
+    /// ★⑪: live 의 나이 = 단조 시계(벽시계 뜀에 안 흔들림) — pid 별 시작 순간.
+    live_mono: Vec<(u32, std::time::Instant)>,
+    orphans: Vec<RunningEntry>,
+    /// ★R3-5: 시간 컷 없음 — 가드가 풀릴 때까지 셈(fire 가 멈추면 보류 쪽).
+    pending: Vec<u64>,
+    /// ★R3-2: 데몬이 띄운 내장 갱신 점검 잡 셸 pid(셈에서 빠지는 유일한 잡) — 부른 쪽이 이 셸의 자손만 묶음 셈에서 뺀다.
+    self_job: Vec<u32>,
+    next_pending: u64,
+    /// 마지막 영속 쓰기가 실패했다(메모리는 맞음 · 틱이 다시 씀).
+    dirty: bool,
+    unknown_until: i64,
+}
+
+/// 실행 중 일정 명령 원장(데몬 메모리 정본 + 옛 고아용 파일).
+/// ★1.1.22 깃발(master#e5661ee2): `enabled` 꺼짐(기본) = 기록 0 — pending·live·자기 잡 기록 · 파일 열기·쓰기 · 묶음 열거 전부 안 함
+/// (명령 실행은 1.1.21 길 `timeout(c.output())`). 데몬 틱이 `config.json n4_relax` 를 읽어 켠다 · 뮤턴트 G24 = 늘 켬.
+#[derive(Default)]
+pub(crate) struct RunLedger {
+    m: std::sync::Mutex<RunMem>,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+fn run_fresh(e: &RunningEntry, now: i64, alive: &dyn Fn(u32) -> bool) -> bool {
+    now - e.started_at < RUNNING_STALE_SECS && alive(e.pid)
+}
+
+impl RunLedger {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RunMem> {
+        self.m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_on(&self, v: bool) {
+        self.enabled.store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn opened(&self) -> bool {
+        self.lock().opened
+    }
+
+    /// 스케줄러 시작 때 한 번 — 옛 인스턴스 고아를 들이고 곧바로 다시 쓴다. 돌려준 사유 = 「모름」 을 건 까닭(로그용).
+    pub(crate) fn open(&self, path: PathBuf, now: i64, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+        let mut why = Vec::new();
+        let mut m = self.lock();
+        let tmp = path.with_extension("json.tmp");
+        if tmp.exists() {
+            why.push(format!("쓰다 만 흔적 {}", tmp.display()));
+        }
+        match std::fs::read(&path) {
+            Ok(b) => match serde_json::from_slice::<RunFile>(&b) {
+                Ok(f) => {
+                    m.orphans = f.entries.into_iter().filter(|e| run_fresh(e, now, alive)).collect();
+                    m.unknown_until = m.unknown_until.max(f.unknown_until); // 승계(조기 해제 0)
+                }
+                Err(_) => {
+                    let q = path.with_extension(format!("json.corrupt-{now}"));
+                    let moved = std::fs::rename(&path, &q).is_ok();
+                    why.push(format!("기록 손상({})", if moved { format!("격리 {}", q.display()) } else { "격리 실패".into() }));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => why.push(format!("기록 판독 불가({e})")),
+        }
+        m.path = Some(path);
+        m.opened = true;
+        if !why.is_empty() {
+            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);
+        }
+        // 기한을 먼저 세운 뒤 쓴다(격리·흔적 걷기 뒤 곧바로 재시작해도 기한이 파일에 남음 · R3-3).
+        if !Self::persist(&mut m, now, alive) {
+            why.push("다시 쓰기 실패".into());
+            m.unknown_until = m.unknown_until.max(now + RUNNING_UNKNOWN_SECS);
+        }
+        why
+    }
+
+    /// 메모리(옛 고아 + 이 인스턴스)를 파일에 비춘다 — 성공 여부(실패 = dirty · tmp 는 흔적으로 남김).
+    fn persist(m: &mut RunMem, now: i64, alive: &dyn Fn(u32) -> bool) -> bool {
+        let Some(path) = m.path.clone() else { return true };
+        m.orphans.retain(|e| run_fresh(e, now, alive));
+        let f = RunFile { unknown_until: m.unknown_until, entries: m.orphans.iter().chain(m.live.iter()).cloned().collect() };
+        let ok = (|| -> std::io::Result<()> {
+            let b = serde_json::to_vec(&f).map_err(std::io::Error::other)?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &b)?;
+            std::fs::rename(&tmp, &path)
+        })()
+        .is_ok();
+        m.dirty = !ok;
+        ok
+    }
+
+    /// 틱 머리 — 지난 쓰기가 실패했으면 다시 쓴다(성공하면 dirty 풀림).
+    pub(crate) fn retry_persist(&self, now: i64, alive: &dyn Fn(u32) -> bool) {
+        let mut m = self.lock();
+        if m.dirty {
+            Self::persist(&mut m, now, alive);
+        }
+    }
+
+    pub(crate) fn register(&self, pid: u32, job_id: &str, now: i64, alive: &dyn Fn(u32) -> bool) {
+        if !self.on() {
+            return;
+        }
+        let mut m = self.lock();
+        m.live.push(RunningEntry { pid, job_id: job_id.to_string(), started_at: now });
+        m.live_mono.push((pid, std::time::Instant::now()));
+        Self::persist(&mut m, now, alive);
+    }
+
+    /// 자식이 끝난 것이 확인될 때만 지운다(`reaped` = 종료 상태를 거둠 · 아니면 pid 가 이미 없을 때만).
+    pub(crate) fn release(&self, pid: u32, reaped: bool, now: i64, alive: &dyn Fn(u32) -> bool) {
+        if !reaped && alive(pid) {
+            return; // 취소·패닉·대기 오류 — 살아 있는 자식은 남겨 셈(죽으면 셈에서 저절로 빠짐 · 재시작 뒤엔 고아로 넘어감)
+        }
+        let mut m = self.lock();
+        m.self_job.retain(|p| *p != pid);
+        if !m.live.iter().any(|e| e.pid == pid) {
+            return;
+        }
+        m.live.retain(|e| e.pid != pid);
+        m.live_mono.retain(|(p, _)| *p != pid);
+        Self::persist(&mut m, now, alive);
+    }
+
+    fn pending_begin(&self, _now: i64) -> u64 {
+        if !self.on() {
+            return 0; // 꺼짐 = 기록 0(id 0 = 내릴 것 없음)
+        }
+        let mut m = self.lock();
+        m.next_pending += 1;
+        let id = m.next_pending;
+        m.pending.push(id);
+        id
+    }
+
+    fn pending_end(&self, id: u64) {
+        self.lock().pending.retain(|i| *i != id);
+    }
+
+    /// 셈에서 빠지는 내장 갱신 점검 잡 셸(R3-2 · 영속 안 함 — 데몬이 죽으면 그 묶음도 launchd 가 거둠).
+    fn self_job_add(&self, pid: u32) {
+        if !self.on() {
+            return;
+        }
+        self.lock().self_job.push(pid);
+    }
+
+    pub(crate) fn self_job_pids(&self, alive: &dyn Fn(u32) -> bool) -> Vec<u32> {
+        let mut m = self.lock();
+        m.self_job.retain(|p| alive(*p));
+        m.self_job.clone()
+    }
+
+    /// 지금 도는 일정 명령 수 = pending + 살아 있는 live + 살아 있는 옛 고아 · 모름 = None.
+    pub(crate) fn count(&self, now: i64, alive: &dyn Fn(u32) -> bool) -> Option<u64> {
+        let m = self.lock();
+        if !m.opened || now < m.unknown_until {
+            return None;
+        }
+        let p = m.pending.len();
+        let mono_ok = |pid: u32| m.live_mono.iter().find(|(p, _)| *p == pid).is_none_or(|(_, t)| t.elapsed().as_secs() < RUNNING_STALE_SECS as u64);
+        let l = m.live.iter().filter(|e| mono_ok(e.pid) && alive(e.pid)).count();
+        let o = m.orphans.iter().filter(|e| run_fresh(e, now, alive)).count();
+        Some((p + l + o) as u64)
+    }
+}
+
+/// 데몬의 원장(프로세스 하나 = 데몬 하나).
+fn run_ledger() -> &'static Arc<RunLedger> {
+    static L: std::sync::OnceLock<Arc<RunLedger>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Arc::new(RunLedger::default()))
+}
+
+/// 발화 예약 표 — 쥐고 있는 동안 셈에 든다(쏜 fire 가 끝날 때까지 · 끝나거나 패닉으로 풀리면 내림).
+pub(crate) struct PendingGuard {
+    l: Arc<RunLedger>,
+    id: u64,
+}
+impl PendingGuard {
+    pub(crate) fn new(l: &Arc<RunLedger>, now: i64) -> Self {
+        PendingGuard { l: Arc::clone(l), id: l.pending_begin(now) }
+    }
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.l.pending_end(self.id);
+    }
+}
+
+/// ⑤ 동결 경합 — pending 을 **먼저** 올리고 그다음 동결을 본다. 얼었으면 내리고 None(쏘지 않음).
+/// S3 가 동결을 세운 뒤 S5 가 0 을 읽었다면, 이 함수의 pending 이 그보다 늦게 올랐다는 뜻이라 동결 확인이 반드시 참을 본다.
+pub(crate) fn admit_fire(l: &Arc<RunLedger>, now: i64, frozen: impl FnOnce() -> bool) -> Option<PendingGuard> {
+    let g = PendingGuard::new(l, now);
+    if frozen() {
+        return None; // g 가 풀리며 내림
+    }
+    Some(g)
+}
+
+/// 데몬의 지금 셈(`schedule.status` 의 `running_commands`).
+pub(crate) fn running_count() -> Option<u64> {
+    run_ledger().count(now_epoch() as i64, &crate::state::pid_alive)
+}
+
+/// 이 잡을 셈에서 빼는가 — 내장 갱신 점검 잡(id + 명령 정확 일치)만. 같은 id 에 다른 명령 = 사용자 잡 = 센다.
+pub(crate) fn running_excluded(job_id: &str, command: &str) -> bool {
+    job_id == SELF_UPDATE_JOB_ID && command == SELF_UPDATE_JOB_CMD
+}
+
+/// 기다리는 태스크가 쥐는 표 — 풀릴 때 `reaped`(종료 상태를 거뒀나)로 지울지 정한다.
+struct RunningGuard {
+    l: Arc<RunLedger>,
+    pid: u32,
+    reaped: bool,
+}
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.l.release(self.pid, self.reaped, now_epoch() as i64, &crate::state::pid_alive);
+    }
+}
+
+/// 자식을 끝까지 기다리며 원장에 남긴다 — `limit` 이 지나면 Err(시한) 를 돌려주되 자식은 죽이지 않고 기다리는 태스크가 계속 쥔다
+/// (종전 `timeout(limit, c.output())` 과 같은 겉동작: 시한 = 오류 · 자식 완주).
+async fn spawn_tracked(
+    c: tokio::process::Command,
+    job_id: &str,
+    command: &str,
+    limit: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    spawn_tracked_at(Arc::clone(run_ledger()), c, job_id, command, limit).await
+}
+
+/// [`spawn_tracked`] 몸체 — 원장을 인자로(시험이 따로 만든 원장으로 잰다).
+async fn spawn_tracked_at(
+    l: Arc<RunLedger>,
+    mut c: tokio::process::Command,
+    job_id: &str,
+    command: &str,
+    limit: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    if !l.on() {
+        return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+    }
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Ok(Err(e)),
+    };
+    let guard = match child.id() {
+        Some(pid) if !running_excluded(job_id, command) => {
+            l.register(pid, job_id, now_epoch() as i64, &crate::state::pid_alive);
+            Some(RunningGuard { l, pid, reaped: false })
+        }
+        Some(pid) => {
+            l.self_job_add(pid); // 셈에서 빼되 신원은 남김(묶음 셈의 자기 가지 = 이 셸의 자손만)
+            Some(RunningGuard { l, pid, reaped: false })
+        }
+        None => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut guard = guard;
+        let r = child.wait_with_output().await;
+        if let Some(g) = guard.as_mut() {
+            g.reaped = r.is_ok(); // Ok = 종료 상태를 거뒀다 = 자식은 끝났다
+        }
+        let _ = tx.send(r);
+    });
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(_)) => Ok(Err(std::io::Error::other("일정 명령 기다리는 태스크가 끝남(결과 없음)"))),
+        Err(e) => Err(e),
+    }
+}
+
+// ── ★1.1.22 A(master#d9291f78): 데몬 프로세스 묶음 안 다른 프로세스 ──────────
+// 본부 데몬 launchd plist 에 AbandonProcessGroup 이 없다(src/launchd.rs) → 데몬이 죽을 때(S7) launchd 가 같은 묶음(pgid)의 남은 프로세스를
+// 모두 죽인다. 일정 명령은 `Attached`(분리 금지)라 셸과 그 `&`·`nohup` 손자가 이 묶음에 남는다 = 교체가 끊는 집합 그 자체.
+// 셈만 한다(묶음 동작 변경 0 · 죽이지 않음). 데몬 자신 제외 · 시작 24시간 넘은 것은 안 셈(기록 만료와 같은 정책) · 모름 = None.
+// 윈 = 빈 목록(셸 pid 만 셈 · 설계 §12-4). 부른 쪽 가지(자기·조상·자손) 제외는 부른 쪽이 한다(`update::sched::schedule_busy`).
+// 묶음 열거 호출 수(시험 = 깃발 꺼짐이면 0 · master#e5661ee2 ㉠) — 스레드별(병렬 시험의 다른 호출이 섞이지 않게 · 독립 검증 3 nit).
+thread_local! {
+    static GROUP_ENUM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "macos")]
+fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
+    GROUP_ENUM_CALLS.with(|c| c.set(c.get() + 1));
+    let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() });
+    let mut buf = vec![0 as libc::pid_t; 4096];
+    let n = unsafe { libc::proc_listpgrppids(pg, buf.as_mut_ptr().cast(), (buf.len() * 4) as libc::c_int) };
+    if n < 0 || n as usize >= buf.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &pid in buf[..n as usize].iter().filter(|p| **p > 0 && **p as u32 != me) {
+        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut bi as *mut libc::proc_bsdinfo).cast(), sz) } != sz {
+            if crate::state::pid_alive(pid as u32) {
+                return None; // ★R3-1: 살아 있는데 못 읽음 = 목록 전체 모름(건너뛰면 거짓 0)
+            }
+            continue; // 그 사이 끝남(확인됨)
+        }
+        if bi.pbi_pgid as libc::pid_t == pg && now - (bi.pbi_start_tvsec as i64) < RUNNING_STALE_SECS {
+            let name = unsafe { std::ffi::CStr::from_ptr(bi.pbi_comm.as_ptr()) }.to_string_lossy().into_owned();
+            out.push((pid as u32, bi.pbi_ppid, name));
+        }
+    }
+    Some(out)
+}
+#[cfg(target_os = "linux")]
+fn group_members(now: i64) -> Option<Vec<(u32, u32, String)>> {
+    GROUP_ENUM_CALLS.with(|c| c.set(c.get() + 1));
+    let (me, pg) = (std::process::id(), unsafe { libc::getpgrp() } as i64);
+    let btime: i64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())?;
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").ok()? {
+        let e = e.ok()?; // ★R3-1: 열거 항목 오류 = 모름
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else {
+            if e.path().exists() {
+                return None; // ★R3-1: 살아 있는데 못 읽음 = 모름
+            }
+            continue;
+        };
+        let (Some(a), Some(b)) = (s.find('('), s.rfind(')')) else { return None };
+        let f: Vec<&str> = s[b + 1..].split_whitespace().collect();
+        let (Some(ppid), Some(pgrp), Some(st)) = (f.get(1).and_then(|x| x.parse().ok()), f.get(2).and_then(|x| x.parse::<i64>().ok()), f.get(19).and_then(|x| x.parse::<i64>().ok())) else { return None };
+        if pgrp == pg && pid != me && now - (btime + st / tck) < RUNNING_STALE_SECS {
+            out.push((pid, ppid, s[a + 1..b].to_string()));
+        }
+    }
+    Some(out)
+}
+#[cfg(windows)]
+fn group_members(_now: i64) -> Option<Vec<(u32, u32, String)>> {
+    Some(Vec::new())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn group_members(_now: i64) -> Option<Vec<(u32, u32, String)>> {
+    None
+}
+
 async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
     let command = job
         .command
@@ -3253,7 +3698,8 @@ async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String>
     let mut c = tokio::process::Command::new(shell);
     c.arg(flag).arg(command).hide_console();
     apply_spawn_env(&mut c); // run_text_command 와 동일 — 동봉 runtime PATH·HOME 주입
-    let out = tokio::time::timeout(Duration::from_secs(600), c.output())
+    // ★1.1.22: 실행 중 기록(자동 갱신 N4·S5) — 시한·오류 겉동작은 종전 `timeout(600, c.output())` 그대로.
+    let out = spawn_tracked(c, &job.id, command, Duration::from_secs(600))
         .await
         .map_err(|_| "command timed out (600s)".to_string())?
         .map_err(|e| e.to_string())?;
@@ -3308,7 +3754,7 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .to_json();
-    json!({
+    let mut v = json!({
         "schedule_path": schedule_path().to_string_lossy(),
         "jobs": jobs,
         "last_fired": state.last_fired,
@@ -3317,7 +3763,30 @@ pub fn status(daemon: &Daemon) -> serde_json::Value {
         // 수리 세대 노출(가산 필드) — 릴리스 게이트 마커의 live 참조 지점(링커 제거 불가 보장)
         "fix_generation": FIX_GENERATION,
         "text_command_notes": text_command_notes_at(&schedule_path()),
-    })
+    });
+    // ★1.1.22 깃발 꺼짐 = 새 칸 3개를 **싣지 않는다**(1.1.21 응답 꼴 그대로 · 옛 클라이언트·ui 무접촉 · 묶음 열거 호출 0) — 새 클라이언트는
+    //   칸 없음 = 모름으로 읽지만 꺼짐이면 N4 가 사실보다 먼저 보류한다(gates.rs). 켬 = 세 칸.
+    if run_ledger().on() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("running_commands".into(), json!(running_count()));
+            o.insert("self_job_pids".into(), json!(run_ledger().self_job_pids(&crate::state::pid_alive)));
+            o.insert(
+                "group_members".into(),
+                json!(group_members(now_epoch() as i64).map(|v| v.into_iter().map(|(pid, ppid, name)| json!({"pid": pid, "ppid": ppid, "name": name})).collect::<Vec<_>>())),
+            );
+        }
+    }
+    v
+}
+
+/// 깃발 읽기(`~/.cys/update/config.json` `n4_relax` · 없음·손상·읽기 실패 = 꺼짐) — 데몬이 닿는 유일한 새 길(꺼짐일 때).
+fn relax_flag() -> bool {
+    relax_flag_at(crate::update_hold::update_dir().as_deref())
+}
+
+/// [`relax_flag`] 몸체(순수 · 시험 = `relax_flag_at_table_1122`) — 상태 폴더 없음·파일 없음·손상·JSON true 아님 = 꺼짐.
+fn relax_flag_at(dir: Option<&std::path::Path>) -> bool {
+    dir.map(cys::update::check::relax_flag).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -6262,6 +6731,385 @@ mod h2_schedule_hold_tests {
         assert_eq!(fire.matches("SCHEDULE_RESTORE_DEFER_ERR").count(), 1, "95 보류가 기록 블록 밖(되돌림 등)에서도 쓰인다");
         assert!(fire.contains("if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
                 "동결 되돌림 조건이 바뀌었다(단순안은 동결만 되돌린다)");
+    }
+
+    /// ★1.1.22 A: 데몬 묶음 목록 — 같은 묶음 자식(`Attached` 와 같은 꼴 · 셸이 `&` 로 뗀 손자 포함) = 있음 · 새 묶음(setsid 꼴) = 없음 · 자기 = 없음.
+    /// ★cysr-1122-gates-s5-1203(808 대조군 · 순서 의존 제거): 시험 바이너리는 cargo 와 한 묶음이라 **다른 시험이 남긴 좀비**가 섞인다 —
+    /// 맥 좀비 = `proc_pidinfo` ESRCH 인데 `kill(0)` 은 살아 있음 → R3-1(살아 있는데 못 읽음 = 목록 전체 모름) = None. 그래서 판정은
+    /// **새 프로세스 묶음의 자식(이 시험 바이너리 · 이 시험 하나)** 에서 한다(부모 = 결과만 봄). 좀비가 섞인 묶음 = 모름은 아래 `…_zombie_…` 가 고정.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn group_members_lists_same_group_only_1122() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("CYS_1122_GM_CHILD").is_none() {
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "schedule::h2_schedule_hold_tests::group_members_lists_same_group_only_1122", "--test-threads=1", "--nocapture"])
+                .env("CYS_1122_GM_CHILD", "1")
+                .process_group(0)
+                .status()
+                .unwrap();
+            assert!(st.success(), "새 묶음 자식의 판정 실패: {st:?}");
+            return;
+        }
+        let mut same = std::process::Command::new("/bin/sh").arg("-c").arg("sleep 7 >/dev/null 2>&1 & echo $!").stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(same.stdout.as_mut().unwrap(), &mut out).unwrap();
+        let _ = same.wait(); // 셸은 끝남 — 떼어 낸 손자만 남는다
+        let grand: u32 = out.trim().parse().unwrap();
+        let mut other = std::process::Command::new("/bin/sleep").arg("7").process_group(0).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let v = group_members(now_epoch() as i64).expect("목록 판독");
+        let pids: Vec<u32> = v.iter().map(|m| m.0).collect();
+        assert!(pids.contains(&grand), "셸이 뗀 손자(같은 묶음) = 있음: {v:?}");
+        assert!(v.iter().any(|m| m.0 == grand && m.2.contains("sleep")), "이름 = sleep: {v:?}");
+        assert!(!pids.contains(&other.id()), "새 묶음 = 없음(교체 때 안 죽음)");
+        assert!(!pids.contains(&std::process::id()), "자기 = 없음");
+        let _ = other.kill();
+        let _ = other.wait();
+        unsafe {
+            libc::kill(grand as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    /// ★cysr-1122-gates-s5-1203: 알려진 한계 고정(깃발 켬 길 · 1.1.23 조건) — 묶음에 **거두지 않은 좀비**가 있으면 맥 목록 = 모름(None =
+    /// 보류 · 안전 쪽). 운영 데몬은 자식을 거둔다(우리 맥 1.1.21 데몬 묶음 좀비 0 · 12-03 실측) → 틈은 종료~거둠 사이 순간뿐. 새 묶음 자식에서 잰다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn group_members_zombie_in_group_is_unknown_1122() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("CYS_1122_GM_CHILD").is_none() {
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "schedule::h2_schedule_hold_tests::group_members_zombie_in_group_is_unknown_1122", "--test-threads=1", "--nocapture"])
+                .env("CYS_1122_GM_CHILD", "1")
+                .process_group(0)
+                .status()
+                .unwrap();
+            assert!(st.success(), "새 묶음 자식의 판정 실패: {st:?}");
+            return;
+        }
+        assert!(group_members(now_epoch() as i64).is_some(), "깨끗한 새 묶음 = 판독");
+        let mut z = std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // 끝났으나 안 거둠 = 좀비
+        assert_eq!(group_members(now_epoch() as i64), None, "좀비 = 살아 있는데 못 읽음 = 모름(R3-1)");
+        let _ = z.wait();
+        assert!(group_members(now_epoch() as i64).is_some(), "거둔 뒤 = 판독");
+    }
+
+    /// ★1.1.22 시험 도우미 — 임시 폴더에 연 원장.
+    fn ledger_at(tag: &str, now: i64, alive: &dyn Fn(u32) -> bool) -> (Arc<RunLedger>, PathBuf, Vec<String>) {
+        let d = std::env::temp_dir().join(format!("cys-1122-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(RUNNING_FILE);
+        let l = Arc::new(RunLedger::default());
+        l.set_on(true);
+        let why = l.open(p.clone(), now, alive);
+        (l, p, why)
+    }
+
+    /// ★독립 검증 3 m5(XD)·r4 M1r: 데몬 쪽 깃발 읽기 표 — 러너와 같은 함수(`check::relax_flag`) · 상태 폴더 없음·파일 없음·손상·범위 밖 실수 `1e400`·
+    /// bool 아닌 값 = 꺼짐 · JSON true 만 켬 · 중복 키 = 마지막 값(true 뒤 "x" = 꺼짐 · "x" 뒤 true = 켬). 뮤턴트 G27(상태 폴더 없음 = 켬) = 붉음.
+    #[test]
+    fn relax_flag_at_table_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!relax_flag_at(None), "상태 폴더 없음 = 꺼짐");
+        assert!(!relax_flag_at(Some(&d)), "파일 없음 = 꺼짐");
+        for body in [r#"{"#, r#"{"auto": false}"#, r#"{"n4_relax": "true"}"#, r#"{"n4_relax": "TRUE"}"#, r#"{"n4_relax": 1}"#, r#"{"n4_relax": null}"#, r#"{"n4_relax": [true]}"#, r#"{"n4_relax": false}"#, r#"{"n4_relax": 1e400}"#, r#"{"n4_relax": true, "n4_relax": "x"}"#] {
+            std::fs::write(d.join("config.json"), body).unwrap();
+            assert!(!relax_flag_at(Some(&d)), "{body} = 꺼짐");
+        }
+        for body in [r#"{"n4_relax": true}"#, r#"{"n4_relax": "x", "n4_relax": true}"#] {
+            std::fs::write(d.join("config.json"), body).unwrap();
+            assert!(relax_flag_at(Some(&d)), "{body} = 켬(마지막 값 JSON true)");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★독립 검증 3 m5(XG): 깃발 꺼짐 실행 길 = 1.1.21 `timeout(c.output())` — 시한에 퓨처를 버려 **출력 파이프가 닫힌다**(종전 겉동작) →
+    /// 시한 뒤에 쓰는 셸은 SIGPIPE 로 끝나 뒤 줄(표지 파일)을 못 쓴다. 새 길(자식을 쥐고 끝까지 읽음)이면 표지가 생긴다. 뮤턴트 G28 = 꺼짐에서도 새 길.
+    /// ★r4 nit: 시각 대신 사건 순서 — 셸은 `go` 파일이 생길 때까지 쓰지 않고 기다린다(= 시한이 늘 먼저) · 시험은 시한 오류를 받은 **뒤에** `go` 를 만들고
+    /// 셸이 끝날 때까지(ps 에 없음·좀비) 기다린 다음 표지를 본다. 상한 30초는 멈춤 방지일 뿐 판정 경계가 아니다.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flag_off_exec_path_closes_pipes_at_timeout_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-xg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (mark, go, pidf) = (d.join("mark"), d.join("go"), d.join("pid"));
+        let l = Arc::new(RunLedger::default()); // 꺼짐
+        let cmd = format!(
+            "echo $$ > '{p}.t' && mv '{p}.t' '{p}'; while [ ! -e '{g}' ]; do sleep 0.02; done; echo x; echo y; touch '{m}'",
+            p = pidf.display(),
+            g = go.display(),
+            m = mark.display()
+        );
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(&cmd);
+        assert!(spawn_tracked_at(Arc::clone(&l), c, "nightly", &cmd, Duration::from_millis(100)).await.is_err(), "시한 = 오류(셸은 go 전까지 끝날 수 없음)");
+        let gone = |pid: &str| {
+            let o = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+            let st = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            st.is_empty() || st.starts_with('Z')
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&pidf).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "셸이 30초 안에 시작하지 않음");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        std::fs::write(&go, b"").unwrap(); // 시한 오류를 받은 뒤에야 셸이 쓰기 시작한다
+        while !gone(&pid) {
+            assert!(std::time::Instant::now() < deadline, "셸이 30초 안에 끝나지 않음");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!mark.exists(), "꺼짐 = 1.1.21 길: 시한에 파이프가 닫혀 셸이 SIGPIPE 로 끝남(표지 없음)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22 깃발 꺼짐(기본 · master#e5661ee2 ㉠): 원장은 아무것도 기록하지 않는다 — pending 0 · live 0 · 자기 잡 0 · 파일 0 ·
+    /// 명령은 1.1.21 길(시한 = 오류 · 결과 그대로) · `schedule.status` 새 칸 없음 · 묶음 열거 호출 0. 뮤턴트 G24(늘 켬) = 붉음.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flag_off_records_nothing_1122() {
+        let d = std::env::temp_dir().join(format!("cys-1122-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let l = Arc::new(RunLedger::default());
+        assert!(!l.on(), "기본 = 꺼짐");
+        let g = admit_fire(&l, 1_900_000_000, || false).expect("안 얼었음 = 쏨(동결 판정은 그대로)");
+        assert!(l.lock().pending.is_empty(), "꺼짐 = pending 기록 0");
+        assert!(admit_fire(&l, 1_900_000_000, || true).is_none(), "꺼짐이어도 동결 = 안 쏨(1.1.21 과 같음)");
+        drop(g);
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("echo hi");
+        let out = spawn_tracked_at(Arc::clone(&l), c, "nightly", "echo hi", Duration::from_secs(5)).await.unwrap().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi", "1.1.21 실행 길 결과 그대로");
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 1");
+        assert!(spawn_tracked_at(Arc::clone(&l), c, SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD, Duration::from_millis(50)).await.is_err(), "시한 = 오류");
+        l.register(9, "x", 1_900_000_000, &|_| true);
+        let m = l.lock();
+        assert!(m.live.is_empty() && m.self_job.is_empty() && m.pending.is_empty() && !m.opened, "꺼짐 = 기록 0 · 열지 않음");
+        drop(m);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "꺼짐 = 원장 파일 0");
+        // 데몬 원장(전역)은 틱이 깃발을 읽기 전 = 꺼짐 → status 새 칸 없음 · 열거 호출 0.
+        if !run_ledger().on() {
+            let before = GROUP_ENUM_CALLS.with(|c| c.get());
+            let st = status(&super::tests::test_daemon());
+            for k in ["running_commands", "self_job_pids", "group_members"] {
+                assert!(st.get(k).is_none(), "꺼짐 = 칸 없음(1.1.21 응답 꼴): {k}");
+            }
+            assert_eq!(GROUP_ENUM_CALLS.with(|c| c.get()), before, "꺼짐 = 묶음 열거 호출 0");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.22(cysr-1122-gates · 안 A): 시한을 넘긴 자식은 죽지 않고 끝날 때까지 세지고, 끝나면 빠진다 · 자기 잡 제외.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_ledger_counts_child_past_timeout_until_exit_1122() {
+        let (l, p, why) = ledger_at("run", now_epoch() as i64, &crate::state::pid_alive);
+        assert!(why.is_empty(), "새 자리 = 보증됨: {why:?}");
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 2");
+        let r = spawn_tracked_at(Arc::clone(&l), c, "nightly", "sleep 2", Duration::from_millis(200)).await;
+        assert!(r.is_err(), "시한 = 오류(종전 겉동작)");
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(1), "시한을 넘긴 자식 = 아직 셈");
+        assert_eq!(running_file_pids(&p).len(), 1, "파일에도 비춤(재시작 뒤 고아용)");
+        for _ in 0..60 {
+            if l.count(now_epoch() as i64, &crate::state::pid_alive) == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(0), "끝나면 빠짐");
+        assert!(running_file_pids(&p).is_empty(), "끝난 것은 파일에서도 지움");
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 1");
+        let _ = spawn_tracked_at(Arc::clone(&l), c, SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD, Duration::from_millis(50)).await;
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(0), "갱신기 자신 = 제외");
+        assert_eq!(l.self_job_pids(&crate::state::pid_alive).len(), 1, "R3-2: 제외한 셸의 신원은 남김(묶음 셈의 자기 가지 뿌리)");
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg("sleep 1");
+        let _ = spawn_tracked_at(Arc::clone(&l), c, SELF_UPDATE_JOB_ID, "sleep 1", Duration::from_millis(50)).await;
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(1), "같은 id · 다른 명령 = 사용자 잡 = 셈");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    fn running_file_pids(p: &std::path::Path) -> Vec<u32> {
+        serde_json::from_slice::<RunFile>(&std::fs::read(p).unwrap()).unwrap().entries.into_iter().map(|e| e.pid).collect()
+    }
+
+    /// ★1.1.22: 원장 판정표 — 열기 전 = 모름 · 없음 = 0 · 죽은 pid·24시간 넘은 기록 = 안 셈 · 재시작 = 살아 있는 옛 고아를 셈 · 자기 잡 제외 표.
+    #[test]
+    fn running_ledger_table_1122() {
+        let now = 1_900_000_000i64;
+        assert_eq!(RunLedger::default().count(now, &|_| true), None, "열기 전(스케줄러 시작 전) = 모름");
+        let (l, p, why) = ledger_at("tbl", now, &|_| true);
+        assert!(why.is_empty());
+        assert_eq!(l.count(now, &|_| true), Some(0), "기록 없음 = 0");
+        l.register(7, "a", now, &|_| true);
+        l.register(8, "b", now - RUNNING_STALE_SECS, &|_| true);
+        assert_eq!(l.count(now, &|_| true), Some(2), "★⑪ 이 인스턴스(live)의 나이 = 단조 시계 — 벽시계 기록 시각이 24시간 전이어도 셈(시계 뜀에 안 풀림)");
+        assert_eq!(l.count(now, &|pid| pid != 7), Some(1), "죽은 pid = 안 셈");
+        // 재시작: 새 인스턴스가 같은 파일을 연다 — 살아 있는 옛 고아(7)를 센다 · 죽으면 저절로 빠진다.
+        let l2 = Arc::new(RunLedger::default());
+        assert!(l2.open(p.clone(), now + 1, &|_| true).is_empty());
+        assert_eq!(l2.count(now + 1, &|_| true), Some(1), "재시작 뒤 살아 있는 옛 고아 = 셈 · 벽시계 24시간 넘은 옛 고아(8) = 안 셈");
+        assert_eq!(l2.count(now + 1, &|pid| pid != 7), Some(0), "옛 고아가 죽으면 빠짐");
+        assert!(running_excluded(SELF_UPDATE_JOB_ID, SELF_UPDATE_JOB_CMD));
+        assert!(!running_excluded(SELF_UPDATE_JOB_ID, "cys self-update --auto --spawn"), "명령 한 글자라도 다르면 셈");
+        assert!(!running_excluded("my-update", SELF_UPDATE_JOB_CMD), "id 다르면 셈");
+        let selfupd: Vec<_> = builtin_jobs()
+            .into_iter()
+            .filter(|j| running_excluded(j["id"].as_str().unwrap_or(""), j["command"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(selfupd.len(), 1, "제외되는 내장 잡은 갱신 점검 하나뿐");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// ★1.1.22 실패 주입 ① — 쓰기 실패: 이 인스턴스 셈은 메모리로 그대로(0 아님) · 실패 중 재시작 = 모름 · 다시 쓰기 성공 뒤 재시작 = 옛 고아를 셈.
+    #[cfg(unix)]
+    #[test]
+    fn running_ledger_write_failure_is_not_zero_1122() {
+        use std::os::unix::fs::PermissionsExt;
+        let now = 1_900_000_000i64;
+        let (l, p, _) = ledger_at("wfail", now, &|_| true);
+        let dir = p.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        l.register(41, "long-oneshot", now, &|_| true);
+        assert_eq!(l.count(now, &|_| true), Some(1), "쓰기 실패 = 메모리엔 남음(거짓 0 아님)");
+        assert!(running_file_pids(&p).is_empty(), "주입 확인: 파일엔 못 씀");
+        // 실패 중 재시작(옛 인스턴스가 못 쓴 채 죽음) — 다시 쓰기도 실패 = 보증 불가 = 모름(유계).
+        let l2 = Arc::new(RunLedger::default());
+        let why = l2.open(p.clone(), now + 5, &|_| true);
+        assert!(why.iter().any(|w| w.contains("다시 쓰기 실패")), "{why:?}");
+        assert_eq!(l2.count(now + 5, &|_| true), None, "쓰기 실패 뒤 재시작 = 모름");
+        assert_eq!(l2.count(now + 5 + RUNNING_UNKNOWN_SECS - 1, &|_| true), None, "유계 시간 안 = 모름");
+        assert_eq!(l2.count(now + 5 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "유계 시간 끝 = 다시 셈");
+        // R8(정책 수용 · 설계 §12-5): 못 쓴 채 죽고 재시작 전에 디스크가 회복되면 새 인스턴스는 옛 파일을 믿는다 — 이 시험은 그 꼴을 문서대로 고정한다.
+        // 디스크가 낫고 옛 인스턴스가 살아 있으면 다음 틱이 다시 쓴다 → 그 뒤 재시작은 옛 고아를 셈.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        l.retry_persist(now + 60, &|_| true);
+        assert_eq!(running_file_pids(&p), vec![41], "틱의 다시 쓰기 = 메모리를 비춤");
+        let l3 = Arc::new(RunLedger::default());
+        assert!(l3.open(p.clone(), now + 61, &|_| true).is_empty());
+        assert_eq!(l3.count(now + 61, &|_| true), Some(1), "재시작 뒤 옛 고아 = 셈");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.22 실패 주입 ② — 손상: 살아 있는 A 는 메모리로 보존(다른 명령의 추가·삭제가 A 를 버리지 않음) · 파일은 다음 쓰기에서 메모리로 복구 ·
+    /// 뜰 때 손상 = 격리(.corrupt-<epoch>) + 유계 모름 · 쓰다 만 흔적(.json.tmp) = 유계 모름.
+    #[test]
+    fn running_ledger_corrupt_keeps_live_and_quarantines_1122() {
+        let now = 1_900_000_000i64;
+        let (l, p, _) = ledger_at("corrupt", now, &|_| true);
+        l.register(51, "a-40min", now, &|_| true);
+        std::fs::write(&p, b"{broken").unwrap();
+        l.register(52, "b-short", now + 300, &|_| true);
+        l.release(52, true, now + 301, &|_| true);
+        assert_eq!(l.count(now + 301, &|_| true), Some(1), "손상 뒤 B 추가·삭제 = 살아 있는 A 그대로 셈");
+        assert_eq!(running_file_pids(&p), vec![51], "파일 = 메모리로 복구(A 보존)");
+        // 뜰 때 손상 — 격리 + 모름(유계).
+        std::fs::write(&p, b"{broken").unwrap();
+        let l2 = Arc::new(RunLedger::default());
+        let why = l2.open(p.clone(), now + 400, &|_| true);
+        assert!(why.iter().any(|w| w.contains("기록 손상")), "{why:?}");
+        assert!(p.with_extension(format!("json.corrupt-{}", now + 400)).exists(), "손상 파일 격리");
+        assert_eq!(l2.count(now + 400, &|_| true), None, "손상 = 모름");
+        assert_eq!(l2.count(now + 400 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "유계 시간 끝 = 다시 셈");
+        // ★R3-3: 격리 뒤 곧바로 두 번째 재시작 — 파일은 깨끗하지만 기한이 승계돼 아직 모름 · 기한은 연장되지 않음.
+        let l2b = Arc::new(RunLedger::default());
+        assert!(l2b.open(p.clone(), now + 401, &|_| true).is_empty(), "깨끗한 파일 = 새 사유 없음");
+        assert_eq!(l2b.count(now + 401, &|_| true), None, "두 번째 재시작 = 기한 승계(모름)");
+        assert_eq!(l2b.count(now + 400 + RUNNING_UNKNOWN_SECS, &|_| true), Some(0), "승계한 기한 그대로(매번 24시간 연장 아님)");
+        // 쓰다 만 흔적.
+        std::fs::write(p.with_extension("json.tmp"), b"[]").unwrap();
+        let l3 = Arc::new(RunLedger::default());
+        let why = l3.open(p.clone(), now + 500, &|_| true);
+        assert!(why.iter().any(|w| w.contains("쓰다 만 흔적")), "{why:?}");
+        assert_eq!(l3.count(now + 500, &|_| true), None, "쓰다 만 흔적 = 모름");
+        assert!(!p.with_extension("json.tmp").exists(), "다시 쓰기가 흔적을 걷음");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// ★1.1.22 실패 주입 ③ — 기다리는 태스크가 취소돼도(런타임 종료) 살아 있는 자식은 셈에 남고, 실제로 끝난 뒤에야 빠진다.
+    #[cfg(unix)]
+    #[test]
+    fn running_ledger_task_cancel_keeps_live_child_1122() {
+        let (l, p, _) = ledger_at("cancel", now_epoch() as i64, &crate::state::pid_alive);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let l2 = Arc::clone(&l);
+        let r = rt.block_on(async move {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.arg("-c").arg("exec sleep 30");
+            spawn_tracked_at(l2, c, "long", "exec sleep 30", Duration::from_millis(100)).await
+        });
+        assert!(r.is_err(), "시한 = 오류");
+        let pid = running_file_pids(&p)[0];
+        rt.shutdown_timeout(Duration::from_secs(2)); // 기다리는 태스크 취소 — 가드가 자식 생존과 무관하게 지우면 여기서 0 이 된다
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(crate::state::pid_alive(pid), "주입 확인: 자식은 살아 있음");
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(1), "취소 뒤 살아 있는 자식 = 셈");
+        assert_eq!(running_file_pids(&p), vec![pid], "파일에도 남음(재시작 뒤 고아로 넘어감)");
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid as libc::pid_t, &mut st, 0);
+        }
+        assert_eq!(l.count(now_epoch() as i64, &crate::state::pid_alive), Some(0), "실제로 끝난 뒤 = 빠짐");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// ★1.1.22 상태 전이 ⑤ — 발화 허가는 pending 을 먼저 올리고 동결을 본다: S3(동결)·S5(셈)가 그 사이에 끼면 S5 는 pending 을 본다 ·
+    /// 얼었으면 쏘지 않고 내린다 · 쥔 동안 = 셈 · 놓으면 0.
+    #[test]
+    fn admit_fire_pending_before_freeze_check_1122() {
+        let now = 1_900_000_000i64;
+        let (l, p, _) = ledger_at("admit", now, &|_| true);
+        let g = admit_fire(&l, now, || false).expect("안 얼었음 = 쏨");
+        assert_eq!(l.count(now, &|_| true), Some(1), "쏘기로 한 발화 = 셈(아직 기록 전)");
+        assert_eq!(l.count(now + RUNNING_STALE_SECS + 1, &|_| true), Some(1), "★R3-5: 아직 안 돈 fire 는 24시간이 지나도 셈(가드가 풀릴 때까지)");
+        drop(g);
+        assert_eq!(l.count(now, &|_| true), Some(0));
+        assert!(admit_fire(&l, now, || true).is_none(), "얼었음 = 안 쏨");
+        assert_eq!(l.count(now, &|_| true), Some(0), "안 쏜 것은 내림");
+        // 경합: 틱이 pending 을 올린 직후 · 동결 확인 직전에 S3 가 얼리고 S5 가 센다.
+        let mut seen = None;
+        let r = admit_fire(&l, now, || {
+            seen = l.count(now, &|_| true);
+            true
+        });
+        assert!(r.is_none());
+        assert_eq!(seen, Some(1), "S5 가 그 틈에 세면 pending 이 보인다(0 으로 교체 안 됨)");
+        // 재개: 동결이 풀리면 다시 쏜다.
+        assert!(admit_fire(&l, now, || false).is_some());
+        // 틱·run_now 배선 — 동결 판정은 admit_fire 하나 · 틱의 fire 는 전부 pending 을 쥐고 뜬다.
+        let full = include_str!("schedule.rs");
+        let prod = &full[..full.find(concat!("#[cfg(test)]\n", "mod tests {")).unwrap()];
+        let body = |head: &str| { let b = &prod[prod.find(head).unwrap()..]; b[..b.find("\n}\n").unwrap()].to_string() };
+        for f in [body("\nfn scheduler_tick("), body("\npub fn run_now(")] {
+            assert!(f.contains("admit_fire(run_ledger(), now_epoch() as i64, crate::update_hold::schedule_frozen)"), "동결 판정이 admit_fire 밖");
+            assert!(!f.contains("if crate::update_hold::schedule_frozen()"), "pending 없이 동결만 보는 옛 꼴");
+            assert!(!f.contains("async move { fire("), "pending 을 안 쥐고 뜨는 fire");
+        }
+        assert_eq!(body("\nfn scheduler_tick(").matches("let p = PendingGuard::new(run_ledger(), now_ts);").count(), 3, "틱의 fire 자리 3곳");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// ★1.1.22(cysr-1122-gates): 기본 잡 전부 두 칸이 bool(U1 적재 게이트 통과) · 전부 false(대량·발행 아님).
+    #[test]
+    fn builtin_jobs_declare_bulk_publish_false_1122() {
+        let jobs = builtin_jobs();
+        assert!(!jobs.is_empty());
+        for j in &jobs {
+            assert_eq!(cys::update::sched::validate_job(j), Ok(()), "{}", j["id"]);
+            assert_eq!((j["bulk"].clone(), j["publish"].clone()), (json!(false), json!(false)), "{}", j["id"]);
+        }
     }
 
     /// ★(T3 리뷰 3R ⑥) 동결 원샷 되돌리기(재직렬화)가 U1 필수 칸 `bulk`·`publish` 를 보존한다 → 되돌린 잡이 U1

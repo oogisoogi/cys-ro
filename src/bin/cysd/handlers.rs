@@ -1207,6 +1207,9 @@ fn migrate_seat_queue(
 /// 두 경로를 한 함수로 합치지 않는다 — 전자는 `prev` 라는 산 좌석을 갖고 후자는 갖지 않는다.
 ///
 /// 만기(TTL 초과)분은 **버리되 조용히 버리지 않는다** — `queue.dropped(parked_expired)` 로 낸다.
+/// ★(TICKET=cysr-1122-slowhooks F2) 그리고 후임 좌석 큐에 **알림 1줄**(묶음)을 함께 넣는다 — 이벤트·묘비만으로는
+///   아무도 몰랐다(경보 경로 0 · 실사고 = 일상 지시 8건이 54분 굶다 좌석 사망 → 후임은 빈손). 전문은 재배달하지 않는다(머리글만 ·
+///   r2: 머리글 = 본문 글자 수 절반과 20자 중 작은 쪽 · 늘 「…」 — 짧은 지시도 전문이 실리지 않는다).
 /// 상속할 것이 없으면 이벤트 0(발행은 사실의 파생이다).
 fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, role: &str) {
     let now = crate::state::now_epoch();
@@ -1232,8 +1235,16 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
             crate::state::queue_parked_expired_payload(role, pq.from_surface, &gone),
         );
     }
+    // ★(TICKET=cysr-1122-slowhooks F2) 만기 알림 1줄 — 상속 호출 1회당 **최대 1건**(만기 항목마다가 아니다).
+    //   알림 항목끼리는 다시 알림을 낳지 않는다(목록에서 빠지고, 전부 알림이면 `None`) — 묘비·이벤트는 위에서 종전 그대로.
+    let digest = parked_expired_digest_text(pq.from_surface, &gone);
     pq.entries = alive;
     if pq.entries.is_empty() {
+        // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
+        if let Some(text) = digest {
+            push_parked_expired_digest(daemon, next, text);
+            daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약)
+        }
         return;
     }
     // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
@@ -1253,7 +1264,96 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         Some(next.id),
         crate::state::queue_inherited_payload(role, pq.from_surface, next.id, &pq.entries, waited),
     );
+    // ★(TICKET=cysr-1122-slowhooks F2) 알림은 살아남은 상속분 **뒤에** 붙인다 — 상속 규약이 「신 좌석 큐 뒤에 append」
+    //   이고(위 루프), 알림은 이 호출에서 가장 늦게 생긴 항목이라 seq·enqueued_at 순서와도 맞는다. 앞에 끼우면
+    //   상속분의 상대 순서는 그대로여도 신 좌석에 이미 있던 항목·상속분의 배달 순서가 밀린다(재정렬 0 원칙 위반).
+    //   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 바이트 그대로).
+    if let Some(text) = digest {
+        push_parked_expired_digest(daemon, next, text);
+    }
     daemon.persist_queue_state(); // 상속 결과를 WAL 에 확정(재기동 생존 — 이관 경로와 같은 규약)
+}
+
+/// ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 알림 항목의 enqueue 경로 태그(구조화 표식 — 본문 문자열 대조 아님).
+///   이 origin 의 항목이 다시 주차·만기되면 다음 알림 목록에서 빠진다(알림이 알림을 낳지 않는다).
+///   `from` 은 비운다 — 활성 큐 TTL 만료 때 발신자 통지 대상에서도 빠진다(`QUEUE_NOTICE_ORIGIN` 과 같은 이유).
+pub(crate) const PARKED_EXPIRED_DIGEST_ORIGIN: &str = "parked-expired-digest";
+/// 알림 1줄에 싣는 항목 머리글 상한(**문자** 수 · 바이트 아님). ★(r2 · master 판정 2 · codex r1 BLOCK ②) 실제 머리글 길이 =
+/// `min(본문 글자 수 / 2, 이 값)` — 절반 규칙이라 **어떤 길이의 본문도 전문이 실리지 않는다**(r1 = 앞 40자 → 40자 이하 지시는
+/// 전문이 그대로 새 좌석 큐에 다시 들어갔다 = 실행 가능한 지시의 재배달). 머리글 뒤에는 **늘** 「…」.
+const PARKED_DIGEST_HEAD_CHARS: usize = 20;
+/// 알림 1줄에 나열하는 항목 상한 — 넘으면 「외 k건」.
+const PARKED_DIGEST_MAX_ITEMS: usize = 10;
+
+/// ★(integ3 · codex slowhooks r2 판정 ⑩) 머리글 글자 정리 — 제어문자·모든 유니코드 공백(U+2028·U+2029 줄/문단 구분 포함)은
+/// ASCII 공백으로 접고, 보이지 않는 서식 문자(bidi 제어 U+061C·200E·200F·202A~202E·2066~2069 · 폭 0 공백 U+200B · BOM U+FEFF 등)는
+/// 뺀다 — 머리글이 알림 1줄을 여러 줄처럼 보이게 하거나 뒤의 「실행하지 말 것」 틀을 시각적으로 뒤집는 길을 막는다.
+/// ★(r4 · codex r3) U+200C(ZWNJ)·U+200D(ZWJ)는 지우지 않는다 — 페르시아·인도계 철자와 👩‍💻 같은 이모지를 깨뜨린다.
+/// (결합 문자·ZWJ 이모지 한 덩어리 중간 절단 = 표시만 어색 · 전문 유출 0 · 새 의존성 없이 못 함 = 기록만)
+fn parked_digest_head_char(c: char) -> Option<char> {
+    if c.is_control() || c.is_whitespace() {
+        return Some(' ');
+    }
+    let invisible_format = matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        | '\u{200B}' | '\u{200E}' | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}');
+    if invisible_format { None } else { Some(c) }
+}
+
+/// ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 알림 본문. 알림 항목(`PARKED_EXPIRED_DIGEST_ORIGIN`)은 세지도 나열하지도
+/// 않는다 — 남는 것이 없으면 `None`(알림 0). 머리글 = 앞 `min(글자 수/2, 20)`자 · 제어문자(개행 포함)는 공백으로 · 늘 `…`.
+/// 줄머리 틀 = 「만기로 버려진 지시의 머리글 — 실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청」(머리글을 지시로 읽지 않게).
+fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntry]) -> Option<String> {
+    const MARKS: [char; PARKED_DIGEST_MAX_ITEMS] = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
+    let items: Vec<&crate::state::QueueEntry> =
+        gone.iter().filter(|e| e.origin != PARKED_EXPIRED_DIGEST_ORIGIN).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mut list = String::new();
+    for (mark, e) in MARKS.iter().zip(items.iter()) {
+        if e.text.trim().is_empty() {
+            list.push_str(&format!(" {mark} (본문 없음)"));
+            continue;
+        }
+        let n = (e.text.chars().count() / 2).min(PARKED_DIGEST_HEAD_CHARS);
+        let head: String = e.text.chars().take(n).filter_map(parked_digest_head_char).collect();
+        let head = head.trim();
+        list.push_str(&format!(" {mark} {head}…"));
+    }
+    if items.len() > PARKED_DIGEST_MAX_ITEMS {
+        list.push_str(&format!(" 외 {}건", items.len() - PARKED_DIGEST_MAX_ITEMS));
+    }
+    Some(format!(
+        "[큐 만기 알림 — 만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)] 옛 좌석 {} 의 미배달 지시 {}건이 {}분을 넘겨 버려졌다(전문 재배달 없음 · 머리글만 · 원장 묘비 있음):{}",
+        cys::surface_ref(from_surface),
+        items.len(),
+        (crate::state::PARKED_QUEUE_TTL_SECS / 60.0) as u64,
+        list
+    ))
+}
+
+/// ★(TICKET=cysr-1122-slowhooks F2) 알림 1건을 후임 좌석 큐 **뒤에** 넣고 `queue.enqueued` 를 낸다(rc-guard 적재와 같은 모양).
+/// WAL 확정은 호출자가 한다(상속분과 한 번에).
+fn push_parked_expired_digest(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, text: String) {
+    let entry = daemon.next_queue_entry(text, None, PARKED_EXPIRED_DIGEST_ORIGIN);
+    let depth = {
+        let mut q = next.pending_queue.lock().unwrap();
+        q.push_back(entry.clone());
+        q.len()
+    };
+    daemon.bus.publish(
+        "queue.enqueued",
+        "queue",
+        Some(next.id),
+        crate::state::queue_enqueued_payload(&entry, depth, json!(PARKED_EXPIRED_DIGEST_ORIGIN), None),
+    );
 }
 
 /// ★SEAT 승계 고지 — **무음 승계 금지**.
@@ -3949,7 +4049,7 @@ const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
 
 /// ★(0.14.42 · 설계 C D5′) 직접 경로 쓰기 형태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectFence {
+pub(crate) enum DirectFence {
     /// v0.14.41 바이트 그대로(`Program(text)`).
     Raw,
     /// `OPEN + 머리 + CLOSE + 꼬리` — 머리 = 끝 제출 꼬리 앞 본문, 꼬리 = CR 을 담은 끝 `[\r\n]*`(없으면 빈 것).
@@ -4461,9 +4561,33 @@ fn dispose_held_bodies(
             "note": "A body sent without its own Return was held untyped and was not delivered; nothing was typed. \
                      Send it again with its Return (cys send then cys send-key Return within the window, or --queued).",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", Some(sid), payload);
     }
+}
+
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②) 닫히는 좌석이 아직 쥔 보류 본문 = 사유 `seat_closed` 로 기존 증거 길에 1건씩
+/// (버스 이벤트 + `submit-held-undelivered.jsonl` · 해시·길이만). 좌석이 사라지는 유일 지점 `governance::close_surface_effect` 가 부른다.
+/// ★1.1.22 N1 ③b(codex r1): 맵에서 빠진 좌석의 본문을 비운 뒤 `submit-held.json` 도 맞춘다(동기화 = 살아 있는 좌석만 적음) — 닫힘 직후 재시작이
+/// 낡은 파일을 다시 읽어 같은 request_id 에 `daemon_restart` 증거를 한 줄 더 쓰지 않게.
+pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state::Surface) {
+    let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    let any = !held.is_empty();
+    dispose_held_bodies(daemon, surface.id, held, "seat_closed", None, std::time::Instant::now());
+    if any {
+        sync_held_bodies(daemon);
+    }
+}
+
+/// ★1.1.22 N1 ③a(codex r1): 보류 삽입 **뒤** 좌석이 아직 맵에 있는가(같은 `Arc`) — 닫기는 맵 제거 → drain 순서라, 삽입이 제거 앞이면 drain 이
+/// 잡고, 제거 뒤면 여기서 본다(둘 다 `submit_assoc` 잠금 아래 drain 이라 한 번만 처분). 빠졌으면 이 좌석의 남은 본문을 `seat_closed` 로 처분한다.
+fn seat_closed_after_hold(daemon: &Daemon, surface: &Arc<crate::state::Surface>) -> bool {
+    let live = daemon.surfaces.lock().unwrap().get(&surface.id).is_some_and(|s| Arc::ptr_eq(s, surface));
+    if !live {
+        dispose_held_on_seat_close(daemon, surface);
+    }
+    !live
 }
 
 /// Dispose this seat's held bodies whose window closed or whose agent changed.
@@ -4484,6 +4608,15 @@ pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, 
 /// durable evidence line (`submit-held-undelivered.jsonl`). Called after every send_text/send_key RPC and by the tick's
 /// held-body sweep.
 pub(crate) fn sync_held_bodies(daemon: &Daemon) {
+    sync_held_bodies_inner(daemon, None)
+}
+
+/// [`sync_held_bodies`] 본체 — `after_snapshot` = 스냅샷을 뜬 직후·쓰기 전에 부르는 시험 이음매(운영 = `None`).
+/// ★1.1.22 N1 ③b r2(codex r2 B · master#5654f1ef): 스냅샷 수집(좌석 목록·각 좌석 보류 표)과 쓰기를 **`held_bodies_written` 한 잠금 안**에서 한다 —
+/// 닫히기 전에 뜬 스냅샷이 닫힘 뒤의 빈 기록을 나중에 덮어쓰지 못하게. 잠금 순서 = held_bodies_written → surfaces(잠깐) → 좌석 submit_assoc(잠깐) ·
+/// held_bodies_written 을 잡는 곳은 이 함수 하나이고 호출자 셋(dispatch_received · sweep_held_submits · dispose_held_on_seat_close)은 surfaces·submit_assoc 를
+/// 쥐지 않은 채 부른다 → 역순 경로 없음.
+pub(crate) fn sync_held_bodies_inner(daemon: &Daemon, after_snapshot: Option<&dyn Fn()>) {
     let dir = crate::state::state_dir(&daemon.socket_path);
     let restart = std::mem::take(&mut *daemon.held_bodies_restart.lock().unwrap_or_else(|e| e.into_inner()));
     let wall = crate::state::now_epoch();
@@ -4502,9 +4635,11 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
             "note": "A body sent without its own Return was held untyped when the daemon restarted; it was not delivered and \
                      nothing was typed. Send it again with its Return.",
         });
-        append_held_undelivered(&dir, &payload);
+        let mut payload = payload;
+        record_held_undelivered(&dir, &mut payload);
         daemon.bus.publish("surface.submit_undelivered", "surface", None, payload);
     }
+    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     let surfaces: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
     let now = std::time::Instant::now();
     let mut held: Vec<crate::state::PersistedHeldBody> = Vec::new();
@@ -4523,8 +4658,10 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
         }
     }
     held.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+    if let Some(hook) = after_snapshot {
+        hook();
+    }
     let ids: Vec<String> = held.iter().map(|b| b.request_id.clone()).collect();
-    let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
     if written.as_ref() == Some(&ids) && restart.is_empty() {
         return;
     }
@@ -4542,15 +4679,29 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
 
 /// Append one disposed held body to the durable evidence log (rotated once past 1 MiB; a failure is not fatal - the event
 /// was published).
-fn append_held_undelivered(dir: &std::path::Path, payload: &Value) {
+fn append_held_undelivered(dir: &std::path::Path, payload: &Value) -> Result<(), String> {
     use std::io::Write;
     let path = dir.join(crate::state::HELD_UNDELIVERED_LOG);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}));
-        let _ = f.sync_data();
+    // ★1.1.22 N1 ③c(TICKET=cysr-1122-v0154-deliver · codex r1): 열기·쓰기·fsync 실패를 버리지 않고 돌려준다 — 호출자가 보이게 한다(호출자 rc 무변경).
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("open: {e}"))?;
+    writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}))
+        .map_err(|e| format!("write: {e}"))?;
+    f.sync_data().map_err(|e| format!("sync: {e}"))
+}
+
+/// ★1.1.22 N1 ③c 증거 줄 기록 + 실패면 보이게(데몬 로그 경고 1줄 + 버스 payload 에 `persisted:false`·`persist_error`) · 성공이면 payload 바이트 종전 그대로.
+fn record_held_undelivered(dir: &std::path::Path, payload: &mut Value) {
+    if let Err(e) = append_held_undelivered(dir, payload) {
+        eprintln!(
+            "[cysd] ⚠ 보류 본문 미배달 증거 줄을 쓰지 못했다({e}) — request_id={} reason={} · 버스 이벤트에만 남는다(persisted=false)",
+            payload["request_id"].as_str().unwrap_or("?"),
+            payload["reason"].as_str().unwrap_or("?")
+        );
+        payload["persisted"] = json!(false);
+        payload["persist_error"] = json!(e);
     }
 }
 
@@ -4711,7 +4862,7 @@ fn submit_owning_proof(
 
 /// Hold an untokened legacy body untyped (S3-5): zero bytes; the reply carries the request token.
 #[allow(clippy::too_many_arguments)]
-fn hold_direct_body(
+pub(crate) fn hold_direct_body(
     daemon: &Arc<Daemon>,
     surface: &Arc<crate::state::Surface>,
     id: &Value,
@@ -4754,6 +4905,16 @@ fn hold_direct_body(
                 "this seat already holds the maximum number of bodies awaiting their Return; nothing was typed",
             )
         }
+    }
+    if seat_closed_after_hold(daemon, surface) {
+        return err_response(
+            id,
+            "surface_closed",
+            &format!(
+                "surface:{sid} closed while this body was being held; nothing was typed and it was not delivered \
+                 (recorded as seat_closed, request {request_id})"
+            ),
+        );
     }
     // A direct send ends this caller's pair-Return ticket (as before); its Return now binds the held body.
     if let Some(x) = request_pair_key(daemon, verified_from, params) {
@@ -7941,6 +8102,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "live_cwd": live_cwd,
                         "pid": s.pid,
                         "exited": s.exited.load(Ordering::Relaxed),
+                        // (TICKET=cysr-1122-exitcode) 스스로 끝난 좌석의 끝 상태 — null | {code, signal} · 형제 키 추가만(옛 앱 = 무시 · src/wire.rs 계약).
+                        "exit": crate::seat_proc::exit_json(&s.exit_status.lock().unwrap_or_else(|e| e.into_inner())),
                         "created_at": s.created_at,
                         "pending_input_bytes": s.pending_input_bytes.load(Ordering::Relaxed),
                         "pending_input_human_bytes": pending_input_human_bytes,
@@ -12566,7 +12729,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         crate::accounts::note_rate_for_profile_resolved(daemon, std::path::Path::new(&c), &rate, "statusline", now)
                     }
                     Some(_) => {
-                        // 창 밖 프로필의 값은 표시용 강등 — 이 좌석의 로그인에 귀속된 rate 가 아니다(귀속 계정 없음 = 판정 불가 = 사용 중).
+                        // 창 밖 프로필의 값은 표시용 강등 — 이 좌석의 로그인에 귀속된 rate 가 아니다(귀속 계정 없음 = 판정 불가 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4).
                         if crate::accounts::outside_prethrottle(daemon, &session_file, now) {
                             let _ = crate::accounts::report_outside(daemon, &session_file, &rate, now);
                         }
@@ -30734,11 +30897,13 @@ mod tests {
         };
         assert_eq!(resp["ok"], json!(true), "claim_role 실패 ({resp})");
 
+        // ★(TICKET=cysr-1122-slowhooks F2) 만기분이 있으면 후임 큐 맨 뒤에 알림 1줄이 붙는다 — 상속 판정은 그것을 빼고 잰다.
         let q: Vec<String> = daemon.surfaces.lock().unwrap()[&next]
             .pending_queue
             .lock()
             .unwrap()
             .iter()
+            .filter(|e| e.origin != PARKED_EXPIRED_DIGEST_ORIGIN)
             .map(|e| e.id.clone())
             .collect();
         assert_eq!(
@@ -30792,9 +30957,17 @@ mod tests {
             panic!("expected single reply");
         };
         assert_eq!(resp["ok"], json!(true), "claim_role 실패 ({resp})");
+        // ★(TICKET=cysr-1122-slowhooks F2) 본문은 상속되지 않는다 — 큐에 남는 것은 알림 1줄(origin 표식)뿐이다.
+        let q: Vec<String> = daemon.surfaces.lock().unwrap()[&next]
+            .pending_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.origin.clone())
+            .collect();
         assert_eq!(
-            daemon.surfaces.lock().unwrap()[&next].pending_queue.lock().unwrap().len(),
-            0,
+            q,
+            vec![PARKED_EXPIRED_DIGEST_ORIGIN.to_string()],
             "만기 주차분이 상속됐다 — 10분 전 지시가 새 좌석에서 실행된다"
         );
         let dropped = daemon
@@ -30807,6 +30980,299 @@ mod tests {
         assert_eq!(dropped["payload"]["queue_entry_ids"], json!([eid]));
         // ★(1.1.10 · Q1-A ②) 묘비 경로 3/3 — 역할 상속(claim_role) 때 걸러진 만기분도 원장에 남는다.
         assert!(crate::delivery::tombstone_ids_for_test(&daemon, "parked_expired").contains(&eid), "상속 길의 만기가 원장 묘비 없이 사라졌다");
+    }
+
+    // ───────── ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 → 후임 좌석에 알림 1줄(전문 재배달 없음 · 머리글만) ─────────
+
+    /// F2 픽스처 — 주차 원장에 항목을 직접 심는다(벽시계 비의존 · 위 만기 검체들과 같은 방식).
+    fn f2_park(daemon: &Arc<Daemon>, role: &str, from_surface: u64, entries: Vec<crate::state::QueueEntry>) {
+        daemon.parked_queues.lock().unwrap().insert(
+            role.into(),
+            crate::state::ParkedQueue { entries, parked_at: crate::state::now_epoch() - 1.0, from_surface },
+        );
+    }
+
+    /// F2 픽스처 — 만기 항목(미배달 경과 = TTL + 1초).
+    fn f2_expired(daemon: &Arc<Daemon>, text: &str) -> crate::state::QueueEntry {
+        let mut e = daemon.next_queue_entry(text.into(), None, "test");
+        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
+        e
+    }
+
+    /// F2 픽스처 — 새 좌석을 만들어 `role` 을 claim 시킨다(상속 경로 = `system.claim_role`).
+    fn f2_claim(daemon: &Arc<Daemon>, role: &str, pid: u32) -> u64 {
+        let next = make_surface(daemon, None);
+        bind_caller(daemon, pid, next);
+        let Reply::Single(resp) = dispatch(
+            daemon,
+            Request {
+                id: json!(1),
+                method: "system.claim_role".into(),
+                params: json!({"role": role, "surface_id": next}),
+            },
+            Some(pid),
+        ) else {
+            panic!("expected single reply");
+        };
+        assert_eq!(resp["ok"], json!(true), "claim_role 실패 ({resp})");
+        next
+    }
+
+    fn f2_queue(daemon: &Arc<Daemon>, sid: u64) -> Vec<crate::state::QueueEntry> {
+        daemon.surfaces.lock().unwrap()[&sid].pending_queue.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn f2_digests(q: &[crate::state::QueueEntry]) -> Vec<crate::state::QueueEntry> {
+        q.iter().filter(|e| e.origin == super::PARKED_EXPIRED_DIGEST_ORIGIN).cloned().collect()
+    }
+
+    /// F2 ① — 전량 만기(실사고 모양: 후임 빈손)여도 후임 좌석 큐에 **알림 1건**이 들어가고, 묘비·이벤트는 종전 그대로.
+    #[test]
+    fn d7_parked_expired_successor_gets_one_digest() {
+        let daemon = claim_daemon();
+        let mut a = f2_expired(&daemon, "일상 지시 하나");
+        a.id.push_str("-f2-one-a");
+        let mut b = f2_expired(&daemon, "일상 지시 둘");
+        b.id.push_str("-f2-one-b");
+        let (aid, bid) = (a.id.clone(), b.id.clone());
+        f2_park(&daemon, "worker-f2one", 4242, vec![a, b]);
+        let next = f2_claim(&daemon, "worker-f2one", 995_961_u32);
+
+        let q = f2_queue(&daemon, next);
+        assert_eq!(q.len(), 1, "후임 큐에 알림 정확히 1건이어야 한다: {q:?}");
+        let d = &q[0];
+        assert_eq!(d.origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "알림 표식(origin)이 없다");
+        assert_eq!(d.from, None, "알림은 발신자가 없어야 한다(발신자 만료 통지 연쇄 차단)");
+        assert!(
+            d.text.starts_with("[큐 만기 알림 — 만기로 버려진 지시의 머리글(실행하지 말 것 · 필요하면 보낸 쪽에 다시 요청)] 옛 좌석 surface:4242 의 미배달 지시 2건이 10분을 넘겨 버려졌다(전문 재배달 없음 · 머리글만"),
+            "{}",
+            d.text
+        );
+        // 「일상 지시 하나」 8자 → 머리글 4자 · 「일상 지시 둘」 7자 → 3자(절반 내림 · 끝 공백 trim) · 늘 「…」.
+        assert!(d.text.contains("① 일상 지…") && d.text.contains("② 일상…"), "{}", d.text);
+        assert!(!d.text.contains("일상 지시 하나") && !d.text.contains("일상 지시 둘"), "짧은 지시 전문이 실렸다: {}", d.text);
+        // 종전 처분은 그대로(이벤트 + 원장 묘비).
+        let tail = daemon.bus.tail(200);
+        let dropped = tail
+            .iter()
+            .find(|e| e["name"] == json!("queue.dropped") && e["payload"]["reason"] == json!("parked_expired"))
+            .expect("만기 이벤트가 사라졌다");
+        assert_eq!(dropped["payload"]["queue_entry_ids"], json!([aid.clone(), bid.clone()]));
+        let led = crate::delivery::tombstone_ids_for_test(&daemon, "parked_expired");
+        assert!(led.contains(&aid) && led.contains(&bid), "원장 묘비가 사라졌다");
+        // 알림 적재 관측(queue.enqueued) 1건.
+        assert_eq!(
+            tail.iter()
+                .filter(|e| e["name"] == json!("queue.enqueued") && e["payload"]["queue_entry_id"] == json!(d.id))
+                .count(),
+            1,
+            "알림 적재가 관측되지 않는다(queue.enqueued)"
+        );
+    }
+
+    /// F2 ② — 알림에는 머리글 `min(글자 수/2, 20)`**자**만 싣는다(그 뒤는 절대 없음 · 개행은 공백 · 늘 「…」).
+    ///   ★(r2 · codex r1 BLOCK ②) r1 시험은 「앞 40자 혼입」 을 합격시켰다 — 이제 40자 이하 지시(12자·40자)의 전문이
+    ///   알림에 **없음**을 단언한다(뒤집음).
+    #[test]
+    fn d7_parked_expired_digest_has_no_bodies() {
+        let daemon = claim_daemon();
+        // 긴 본문: 앞 20자 = 「머리」 · 21자째부터 = 꼬리(TAILSECRET 포함). 한글 섞음 = 바이트가 아니라 문자로 자른다는 것을 잰다.
+        let head20: String = "가나다라\n마바사아자차카타파하".chars().chain("0123456789".chars()).take(20).collect();
+        assert_eq!(head20.chars().count(), 20);
+        let long = format!("{head20}TAILSECRET 이 뒤는 절대 재배달되면 안 된다 · 41자를 넘기는 꼬리");
+        // 짧은 본문 2개(12자 · 40자) — r1 에서는 전문이 그대로 실렸다.
+        let short12 = "rm -rf ~/옛좌석"; // 12자
+        assert_eq!(short12.chars().count(), 12);
+        let short40: String = "배포 실행하라 지금 바로 프로덕션에 올리고 스모크까지 끝내라 ABCDEFGHIJKLMN".chars().take(40).collect();
+        assert_eq!(short40.chars().count(), 40);
+        let es = vec![f2_expired(&daemon, &long), f2_expired(&daemon, short12), f2_expired(&daemon, &short40)];
+        f2_park(&daemon, "worker-f2body", 7, es);
+        let next = f2_claim(&daemon, "worker-f2body", 995_962_u32);
+
+        let q = f2_queue(&daemon, next);
+        let ds = f2_digests(&q);
+        assert_eq!(ds.len(), 1, "{q:?}");
+        let t = &ds[0].text;
+        assert!(t.contains(&format!("① {}…", head20.replace('\n', " "))), "20자 머리글이 없다: {t}");
+        assert!(!t.contains("TAILSECRET") && !t.contains("절대 재배달"), "21자째 이후 본문이 새어 들어갔다: {t}");
+        assert!(!t.contains('\n'), "알림 1줄에 개행이 있다: {t:?}");
+        // 12자 → 6자 · 40자 → 20자(절반 = 상한) — 전문은 없다.
+        let h12: String = short12.chars().take(6).collect();
+        let h40: String = short40.chars().take(20).collect();
+        assert!(t.contains(&format!("② {}…", h12.trim())), "12자 지시 머리글(6자)이 없다: {t}");
+        assert!(t.contains(&format!("③ {}…", h40.trim())), "40자 지시 머리글(20자)이 없다: {t}");
+        assert!(!t.contains(short12), "12자 지시의 전문이 알림에 실렸다(재배달): {t}");
+        assert!(!t.contains(short40.as_str()), "40자 지시의 전문이 알림에 실렸다(재배달): {t}");
+        // 1자·공백 본문 끝점 — 1자는 머리글 0자 + 「…」(전문 아님) · 공백뿐 = 「(본문 없음)」.
+        let one = f2_expired(&daemon, "X");
+        let blank = f2_expired(&daemon, " \n ");
+        f2_park(&daemon, "worker-f2edge", 8, vec![one, blank]);
+        let n2 = f2_claim(&daemon, "worker-f2edge", 995_968_u32);
+        let t2 = f2_digests(&f2_queue(&daemon, n2))[0].text.clone();
+        assert!(t2.contains(" ① …") && !t2.contains('X'), "1자 지시가 실렸다: {t2}");
+        assert!(t2.contains(" ② (본문 없음)"), "{t2}");
+    }
+
+    /// F2 ⑩(integ3 · codex slowhooks r2) — 머리글의 유니코드 줄 구분(U+2028·U+2029)·bidi 덮어쓰기(U+202E)·격리·폭 0·BOM 은
+    ///   알림에 하나도 남지 않는다(앞머리 U+2028 = 여러 줄처럼 · U+202E = 뒤 「실행하지 말 것」 틀 시각 반전 차단).
+    #[test]
+    fn d7_parked_expired_digest_strips_separators_and_bidi() {
+        let daemon = claim_daemon();
+        // 19자 → 머리글 9자 = U+2028 · U+2029 · 지 · 금 · 배 · 포 · U+202E · 하 · 라
+        let body = "\u{2028}\u{2029}지금배포\u{202E}하라ABCDEFGHIJ";
+        assert_eq!(body.chars().count(), 19);
+        let fmt = "\u{2066}가\u{2069}\u{200B}\u{200E}\u{FEFF}\u{202A}나\u{202C}\u{00A0}다\u{3000}라마바사아자차";
+        // r4: ZWJ 이모지·ZWNJ 철자는 보존(12 → 머리 6 = 이모지 2개 온전 · 9 → 머리 4 = a b ZWNJ c)
+        let emoji = "👩\u{200D}💻👩\u{200D}💻👩\u{200D}💻👩\u{200D}💻";
+        assert_eq!(emoji.chars().count(), 12);
+        let zwnj = "ab\u{200C}cdefgh";
+        f2_park(
+            &daemon,
+            "worker-f2bidi",
+            9,
+            vec![f2_expired(&daemon, body), f2_expired(&daemon, fmt), f2_expired(&daemon, emoji), f2_expired(&daemon, zwnj)],
+        );
+        let next = f2_claim(&daemon, "worker-f2bidi", 995_974_u32);
+        let ds = f2_digests(&f2_queue(&daemon, next));
+        assert_eq!(ds.len(), 1);
+        let t = &ds[0].text;
+        let bad: Vec<char> = t
+            .chars()
+            .filter(|c| {
+                matches!(*c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{00A0}' | '\u{3000}')
+                    || (c.is_whitespace() && *c != ' ')
+                    || c.is_control()
+            })
+            .collect();
+        assert!(bad.is_empty(), "알림에 줄 구분·bidi·서식·비ASCII 공백이 남았다: {bad:?} in {t:?}");
+        assert!(t.contains(" ① 지금배포하라…"), "앞머리 줄 구분이 공백으로 접혀 다듬어지지 않았다: {t}");
+        assert!(t.contains("실행하지 말 것"), "{t}");
+        assert!(!t.contains("ABCDEFGHIJ"), "절반 뒤 본문이 실렸다: {t}");
+        assert!(t.contains(" ③ 👩\u{200D}💻👩\u{200D}💻…"), "ZWJ 이모지가 깨졌다(ZWJ 삭제): {t}");
+        assert!(t.contains(" ④ ab\u{200C}c…"), "ZWNJ 철자가 깨졌다: {t}");
+    }
+
+    /// F2 ③ — 상속 호출 1회 = 알림 최대 1건(만기 항목 수와 무관) · 10건 넘으면 「외 k건」 · 두 번째 상속(만기 0)은 알림 0.
+    #[test]
+    fn d7_parked_expired_digest_once_per_inheritance() {
+        let daemon = claim_daemon();
+        // 본문 33자 → 머리글 16자 「만기 지시 번호 09 의 본문」 — 번호가 머리글 안에 들어간다.
+        let items: Vec<_> =
+            (0..15).map(|i| f2_expired(&daemon, &format!("만기 지시 번호 {i:02} 의 본문 꼬리꼬리꼬리꼬리꼬리꼬리꼬리꼬리"))).collect();
+        f2_park(&daemon, "worker-f2once", 9, items);
+        let next = f2_claim(&daemon, "worker-f2once", 995_963_u32);
+
+        let q = f2_queue(&daemon, next);
+        let ds = f2_digests(&q);
+        assert_eq!(ds.len(), 1, "만기 15건에 알림이 {}건 — 상속 1회당 1건이어야 한다", ds.len());
+        assert_eq!(q.len(), 1, "알림 말고 다른 것이 들어갔다: {q:?}");
+        let t = &ds[0].text;
+        assert!(t.contains("미배달 지시 15건"), "{t}");
+        assert!(t.contains("⑩ 만기 지시 번호 09") && !t.contains("번호 10"), "나열 상한 10을 넘겼다: {t}");
+        assert!(t.ends_with(" 외 5건"), "「외 k건」 꼬리가 없다: {t}");
+
+        // 같은 좌석이 다시 claim(주차분 없음) → 추가 알림 0.
+        let Reply::Single(resp) = dispatch(
+            &daemon,
+            Request { id: json!(2), method: "system.claim_role".into(), params: json!({"role": "worker-f2once", "surface_id": next}) },
+            Some(995_963_u32),
+        ) else {
+            panic!("expected single reply");
+        };
+        let _ = resp;
+        assert_eq!(f2_digests(&f2_queue(&daemon, next)).len(), 1, "주차분 없는 재상속이 알림을 또 냈다");
+    }
+
+    /// F2 ④ — 살아 있는 상속분은 순서·본문 그대로, 신 좌석의 기존 항목 뒤에 붙고, 알림은 **맨 뒤**에 1건.
+    ///   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 그대로).
+    #[test]
+    fn d7_parked_alive_items_unchanged_by_digest() {
+        let daemon = claim_daemon();
+        let a1 = daemon.next_queue_entry("살아있는 지시 1".into(), None, "test");
+        let x = f2_expired(&daemon, "만기된 지시");
+        let a2 = daemon.next_queue_entry("살아있는 지시 2\n둘째 줄".into(), None, "test");
+        let (a1_id, a2_id) = (a1.id.clone(), a2.id.clone());
+        let (a1_text, a2_text) = (a1.text.clone(), a2.text.clone());
+        f2_park(&daemon, "worker-f2alive", 11, vec![a1, x, a2]);
+
+        // 신 좌석에 이미 있던 항목 — 상속분·알림이 그 앞으로 끼어들면 안 된다.
+        let next = make_surface(&daemon, None);
+        let pre = daemon.next_queue_entry("원래 있던 항목".into(), None, "test");
+        let pre_id = pre.id.clone();
+        daemon.surfaces.lock().unwrap()[&next].pending_queue.lock().unwrap().push_back(pre);
+        let pid = 995_964_u32;
+        bind_caller(&daemon, pid, next);
+        let Reply::Single(resp) = dispatch(
+            &daemon,
+            Request { id: json!(1), method: "system.claim_role".into(), params: json!({"role": "worker-f2alive", "surface_id": next}) },
+            Some(pid),
+        ) else {
+            panic!("expected single reply");
+        };
+        assert_eq!(resp["ok"], json!(true), "claim_role 실패 ({resp})");
+
+        let q = f2_queue(&daemon, next);
+        assert_eq!(q.len(), 4, "{q:?}");
+        assert_eq!(q[0].id, pre_id, "기존 항목이 밀렸다");
+        assert_eq!((q[1].id.as_str(), q[1].text.as_str()), (a1_id.as_str(), a1_text.as_str()), "상속분 1 순서·본문 변경");
+        assert_eq!((q[2].id.as_str(), q[2].text.as_str()), (a2_id.as_str(), a2_text.as_str()), "상속분 2 순서·본문 변경");
+        assert_eq!(q[3].origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "알림이 맨 뒤가 아니다");
+        assert!(q[3].text.contains("미배달 지시 1건") && q[3].text.contains("① 만기된…"), "{}", q[3].text);
+        let inh = daemon
+            .bus
+            .tail(200)
+            .into_iter()
+            .find(|e| e["name"] == json!("queue.inherited") && e["payload"]["to_surface"] == json!(next))
+            .expect("queue.inherited 미발행");
+        assert_eq!(inh["payload"]["queue_entry_ids"], json!([a1_id, a2_id]), "inherited 페이로드가 알림을 섞었다");
+        assert_eq!(inh["payload"]["count"], json!(2));
+    }
+
+    /// F2 ⑤ — 알림이 알림을 낳지 않는다: 알림을 받은 후임도 곧 죽어 그 알림이 주차·만기되면, 다음 상속은
+    ///   그것을 감싼 새 알림을 내지 않는다(묘비·이벤트는 그대로). 섞여 있으면 진짜 지시만 센다.
+    #[test]
+    fn d7_parked_expired_digest_does_not_beget_digest() {
+        let daemon = claim_daemon();
+        let x = f2_expired(&daemon, "처음 버려진 지시");
+        f2_park(&daemon, "master", 21, vec![x]);
+        let s2 = f2_claim(&daemon, "master", 995_965_u32);
+        let first = f2_digests(&f2_queue(&daemon, s2));
+        assert_eq!(first.len(), 1, "전제: 첫 상속이 알림 1건을 냈다");
+        let digest_id = first[0].id.clone();
+
+        // 후임 s2 도 알림을 배달받기 전에 스스로 죽는다 → 알림이 역할 이름에 주차된다(실경로).
+        mark_surface_dead(&daemon, s2);
+        wait_surface_exited_event(&daemon, s2);
+        {
+            let mut map = daemon.parked_queues.lock().unwrap();
+            let pq = map.get_mut("master").expect("알림이 주차되지 않았다(전제 붕괴)");
+            assert_eq!(pq.entries.len(), 1);
+            assert_eq!(pq.entries[0].origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "주차가 origin 표식을 잃었다");
+            pq.entries[0].enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
+        }
+        let s3 = f2_claim(&daemon, "master", 995_966_u32);
+        let q3 = f2_queue(&daemon, s3);
+        assert!(q3.is_empty(), "만기된 알림이 새 알림을 낳았다(알림 연쇄): {q3:?}");
+        // 처분은 종전 그대로 — 알림 자신도 묘비·이벤트로 나간다.
+        assert!(
+            daemon.bus.tail(300).iter().any(|e| e["name"] == json!("queue.dropped")
+                && e["payload"]["reason"] == json!("parked_expired")
+                && e["payload"]["queue_entry_ids"] == json!([digest_id.clone()])),
+            "만기된 알림의 폐기 이벤트가 없다"
+        );
+
+        // 섞인 경우: 옛 알림 + 진짜 지시 → 새 알림은 진짜 지시만 1건으로 센다(옛 알림을 감싸지 않는다).
+        let mut old_digest = first[0].clone();
+        old_digest.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
+        let real = f2_expired(&daemon, "진짜 버려진 지시");
+        f2_park(&daemon, "worker-f2mix", 22, vec![old_digest, real]);
+        let s4 = f2_claim(&daemon, "worker-f2mix", 995_967_u32);
+        let ds = f2_digests(&f2_queue(&daemon, s4));
+        assert_eq!(ds.len(), 1);
+        assert!(ds[0].text.contains("미배달 지시 1건") && ds[0].text.contains("① 진짜 버…"), "{}", ds[0].text);
+        assert!(!ds[0].text.contains("옛 좌석 surface:21"), "옛 알림을 감쌌다: {}", ds[0].text);
+        assert!(!ds[0].text.contains("처음 버려진"), "옛 알림 본문이 새 알림에 들어갔다: {}", ds[0].text);
     }
 
     /// ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 상한 초과분(오래된 것부터 버림)도 원장 묘비가 남는다 — 종전엔 이벤트뿐이었다.
@@ -38016,9 +38482,10 @@ mod tests {
         }
 
         /// ★이월 무력화 핀: claude transcript tail 은 rate 를 이월하면서 `updated_at` 을 now 로 갱신한다 — 그 갱신이 옛 값을 되살리지 못한다(`rate_observed_at` 이 그대로라
-        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 +1801초에도 유지한다(결측 ≠ 미사용).
+        /// +1801초에 소멸). 판정 불가(신원 파일 삭제)는 상한 안에서만 유지하고 +1801초에는 다시 내지 않고 stale 로 1회 해소한다
+        /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀 = +1801초 REMIND 재발송).
         #[test]
-        fn b3_seat_axis_carryover_refresh_does_not_revive_and_unreadable_identity_keeps_the_alert() {
+        fn b3_seat_axis_carryover_refresh_does_not_revive_and_unreadable_identity_resolves_stale_past_the_limit() {
             let seat_key = "rate_limit:worker-b3-h4:5h";
             let cfg = crate::alerts::AlertConfig::default();
             // ── 이월 갱신 ──
@@ -38047,8 +38514,9 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&daemon, &mut fired, &cfg, t + dt);
             }
-            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 2, "신원 판독 불가인데 +1801초에 좌석 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&daemon, seq0).is_empty());
+            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 1, "사용 중 모름 ∧ 상한 밖 좌석 값이 REMIND 로 다시 나갔다");
+            assert_eq!(b3_resolved(&daemon, seq0).iter().filter(|(k, r)| k == seat_key && r == "stale").count(), 1,
+                "상한 밖이 된 좌석 키는 stale 로 1회 해소돼야 한다");
             let _ = std::fs::remove_dir_all(&home);
         }
 
@@ -38152,7 +38620,7 @@ mod tests {
         }
 
         /// status 폴링(세 RPC 반복)은 신원 파일을 다시 보지 않는다 — 폴더별 60초 캐시: 실판독 1회 · 파일을 지워도 60초 안에는 옛 신원 그대로(`rate_in_use:true`).
-        /// 캐시를 비우면 판독 불가(null)로 바뀌되 경보 적격은 유지된다(판정 불가 = 사용 중).
+        /// 캐시를 비우면 판독 불가(null)로 바뀌되 경보 적격은 유지된다(판정 불가 · 이 값은 관측 나이가 상한 안이라 적격 — 1.1.22 N4).
         #[test]
         fn b3_status_polling_does_not_restat_the_identity_file() {
             let (daemon, seat, home, folder, _t) = b3_reported_seat("h8", 995_141);

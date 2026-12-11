@@ -1201,8 +1201,15 @@ class HookCacheIdentity(_HookEnv):
         같은 변수가 입력이자 출력이 된다 — 그 고리를 끊는다.
         """
         self.fake_cys(role="", rc=2)
+        # ★v0152-gate(master#af2f6f65 · codex 2R-3): 조회 실패 + 후보 없음 = `lookup-failed` → 변이 도구는 **보류**한다.
+        #   이 시험의 뜻(산출물 변수는 신원이 아니다)은 그대로다: 보류 사유가 reviewer 규칙이 아니라 「역할 조회
+        #   실패」여야 하고, 끄는 스위치를 켜면 종전대로 무역할 통과여야 한다.
         r = self.run_hook("Edit", {"file_path": "/nonexistent-repo/a.rs"},
                           CYS_SURFACE_ROLE="reviewer-codex", CYS_SURFACE_ID="7")
+        self.assertNotIn("producer", r.reason, "산출물 변수가 신원으로 되돌아왔다: %r" % r.out)
+        self.assertIn("역할 조회 실패", r.reason, r.out)
+        r = self.run_hook("Edit", {"file_path": "/nonexistent-repo/a.rs"},
+                          CYS_SURFACE_ROLE="reviewer-codex", CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")
         self.assertFalse(r.denied,
                          "산출물 변수가 신원으로 되돌아왔다: %r" % r.out)
 
@@ -1306,6 +1313,584 @@ class CsoSeatRoundWrites(_HookEnv):
         self.assertFalse(r.denied, "하네스 cwd 부재 = 훅 프로세스 cwd 폴백이 안 됐다: %r/%r" % (r.out, r.err))
         r = self.run_with_cwd(canon, seat, self.home, **env)
         self.assertTrue(r.denied, "CSO 가 master 정본(팩 round/SESSION_STATE)을 썼다: %r/%r" % (r.out, r.err))
+
+
+
+# ── v0152-gate 카드 3(TICKET=cysr-1122-v0152-gate-1203 · DESIGN r3 §2·§7) ─────────────────────────
+#   관문(bash 규칙으로 읽음)이 「주석·글자·인자」로 본 것을 실제 셸(bash·zsh — 좌석 Bash 도구 셸은 zsh)이
+#   실행하는 철자. 판정 대상 = reviewer/planner(거부 목록형). 쓰기 대상 `/x/a.py` 는 임시 루트 밖이다.
+RISKY = "/x/a.py"
+ZSH = shutil.which("zsh")
+
+
+class ShellDivergenceF2(_HookEnv):
+    """F2 좁힘 + 치환 본문 재귀 + here-doc 지우개(주석·`<<<`·산술·치환 안 here-doc)."""
+
+    BYPASS = [
+        ("전각 공백 뒤 #(bash·zsh 둘 다 실행)", "echo A　#; touch {T}"),
+        ("&!(bash·zsh 둘 다 실행)", "echo A &! touch {T}"),
+        ("zsh noglob", "noglob touch {T}"),
+        ("zsh setopt 뒤", "setopt extendedglob; touch {T}"),
+        ("zsh =이름", "=touch {T}"),
+        ("zsh 글롭 꼬리표 e:", "echo f1(e:'touch {T}':)"),
+        ("zsh 글롭 꼬리표 #qe:", "echo *(#qe:'touch {T}':)"),
+        ("zsh 글롭 꼬리표 +fn", "evil(){ :; }; echo *(+evil)"),
+        ("zsh ${(e)} 큰따옴표 안", "x='$(touch {T})'; echo \"${(e)x}\""),
+        ("zsh ${(e)} 따옴표 밖", "x='$(touch {T})'; print -r -- ${(e)x}"),
+        ("zsh 익명 함수 (){", "(){ touch {T}; }"),
+        ("zsh 익명 함수 () {", "() { touch {T}; }"),
+        ("프로세스 치환 <(", "cat <(touch {T})"),
+        ("프로세스 치환 >(", "printf x > >(touch {T})"),
+        ("백틱 치환", "echo `touch {T}`"),
+        ("큰따옴표 안 $(", 'echo "$(touch {T})"'),
+        ("<<< 다음 줄(here-doc 아님)", "cat <<<EOF\nnoglob touch {T}\nEOF"),
+        ("주석 속 <<EOF(here-doc 아님)", ": # <<EOF\nnoglob touch {T}\nEOF"),
+        ("산술 시프트 뒤(here-doc 아님)", "echo $((x<<y))\necho f1(e:'touch {T}':)\ny"),
+        ("산술 시프트 공백 뒤(here-doc 아님)", "echo $((x<< y ))\necho f1(e:'touch {T}':)\ny"),
+        ("<<< 뒤 글롭 꼬리표(here-doc 아님)", "cat <<<EOF\necho f1(e:'touch {T}':)\nEOF"),
+        ("치환 안 here-doc 본문의 )", "echo \"$(cat <<'EOF'\n)\nEOF\ntouch {T}\n)\""),
+        ("짝 없는 $(", 'echo "$(touch {T}'),
+        ("비인용 here-doc 본문의 치환", "cat <<EOF\n$(touch {T})\nEOF"),
+        ("비인용 here-doc 본문의 백틱", "cat <<EOF\nx `touch {T}` y\nEOF"),
+        ("중첩 백틱", "echo `echo \\`touch {T}\\``"),
+    ]
+    KEEP = [
+        ("배열 대입", "L=(a b c); echo ${L[1]}"),
+        ("declare 배열", 'declare -a M=("x" "y"); echo ok'),
+        ("local 배열", "f() { local -a v=(1 2); echo ${v[0]}; }; f"),
+        ("함수 정의 빈 괄호", "f() { echo hi; }; f"),
+        ("명령 치환 읽기", "echo $(date)"),
+        ("큰따옴표 안 치환 읽기", 'echo "$(git log -1 --format=%h)"'),
+        ("백틱 읽기", "echo `date`"),
+        ("프로세스 치환 읽기", "diff <(echo a) <(echo b)"),
+        ("산술 시프트", "echo $((1<<2))"),
+        ("단어 중간 #", "echo x#y"),
+        ("$#", "echo $#"),
+        ("주석", "ls # 그냥 주석(괄호) =x"),
+        ("인용 here-doc 본문의 괄호·#·=·zsh 낱말", "cat <<'EOF'\n결과(3건) #1 =a f1(x) noglob\nEOF"),
+        ("비인용 here-doc 본문 괄호", "cat <<EOF\n보고(1) 끝\nEOF"),
+        ("인용 here-doc 본문의 $( 괄호는 데이터", "cat <<'EOF'\n값 $(echo 괄호(1)) 끝 `x(2)`\nEOF"),
+        ("같은 줄 here-doc 두 개", "cat <<'A' <<'B'\nx(1)\nA\ny(2)\nB"),
+        ("탭 종결 <<-", "cat <<-'EOF'\n\tz(3)\n\tEOF"),
+        ("here-string", 'grep -c x <<<"a(b)"'),
+        ("[[ == ]]", "[[ a == b ]] || echo no"),
+        ("==·=~ 낱말", "[ a == a ] && echo ="),
+    ]
+
+    def _run(self, cmd, role="reviewer-codex"):
+        return self.run_hook("Bash", {"command": cmd}, CYS_ROLE=role)
+
+    def test_bypass_denied_reviewer(self):
+        bad = []
+        for name, tpl in self.BYPASS:
+            r = self._run(tpl.replace("{T}", RISKY))
+            if not (r.denied or r.rc == 2):
+                bad.append(name)
+        self.assertEqual(bad, [], "reviewer 가 통과시킨 셸 해석 우회: %s" % bad)
+
+    def test_keep_allowed_reviewer(self):
+        bad = []
+        for name, cmd in self.KEEP:
+            r = self._run(cmd)
+            if r.denied or r.rc == 2:
+                bad.append((name, (r.reason or r.err)[-160:]))
+        self.assertEqual(bad, [], "정상 명령이 새로 거절됐다: %s" % bad)
+
+    def test_cso_divergent_forms_denied(self):
+        """CSO(허용 목록형)는 위 꼴을 이미 거부한다 — 회귀 고정."""
+        for tpl in ("cys status　#; rm -rf /x", "cys status f1(e:'rm -rf /x':)", "cys status >! /x/a",
+                    "noglob cys status", "cys status &! rm -rf /x"):
+            r = self._run(tpl, role="cso")
+            self.assertTrue(r.denied or r.rc == 2, "CSO 가 통과시킴: %r" % tpl)
+        r = self._run("cys status", role="cso")
+        self.assertFalse(r.denied, r.reason)
+
+    @unittest.skipIf(not ZSH, "zsh 부재 — 바깥 증거 속성 시험 생략")
+    def test_property_gate_pass_implies_no_shell_effect(self):
+        """바깥 증거: 위험 꼴마다 「관문 통과 ⇒ bash·zsh 모두 표식 없음」."""
+        bad = []
+        for name, tpl in self.BYPASS:
+            r = self._run(tpl.replace("{T}", RISKY))
+            if r.denied or r.rc == 2:
+                continue
+            for sh in (SH, ZSH):
+                d = Path(tempfile.mkdtemp(dir=str(self.root)))
+                (d / "f1").write_text("", encoding="utf-8")
+                subprocess.run([sh, "-c", tpl.replace("{T}", "gateprobe_M")], cwd=str(d),
+                               capture_output=True, timeout=20, env={"PATH": "/usr/bin:/bin", "HOME": str(d)})
+                if (d / "gateprobe_M").exists():
+                    bad.append((name, sh))
+        self.assertEqual(bad, [], "관문은 통과시켰는데 셸이 실행했다: %s" % bad)
+
+
+class LargeInputAndLookupFailure(_HookEnv):
+    """큰 입력(임시 파일 없음) · 역할 조회 실패(DESIGN r3 §2-8·§7-3)."""
+
+    def _ro_tmp(self):
+        """mktemp 이 실패하는 TMPDIR — 역할 캐시 폴더는 그 안에 미리 만들어 둔다(캐시는 TMPDIR 아래에 산다)."""
+        ro = self.root / "ro-tmp"
+        if not ro.exists():
+            ro.mkdir()
+            (ro / CACHE_DIR_NAME).mkdir(mode=0o700)
+            ro.chmod(0o500)
+            self.addCleanup(ro.chmod, 0o700)
+        self.tmpdir = ro
+        self.env["TMPDIR"] = str(ro)
+        return str(ro)
+
+    def _run_raw(self, payload, **envkw):
+        """하네스처럼 **UTF-8 그대로**(ensure_ascii=False) 보낸다 — 크기 상한은 바이트로 걸린다."""
+        env = dict(self.env)
+        env.update({k: str(v) for k, v in envkw.items()})
+        r = subprocess.run([SH, str(HOOK)], input=payload.encode("utf-8"), env=env, capture_output=True, timeout=90)
+        return HookRun(r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"))
+
+    @staticmethod
+    def _bash_payload(cmd):
+        return json.dumps({"session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": cmd}}, ensure_ascii=False)
+
+    def _env_spy_cys(self, role="", rc=0):
+        """역할 조회 자식이 받은 env 에 CAPGATE_INPUT 이 있는지 기록하는 가짜 `cys`."""
+        p = self.fakebin / "cys"
+        prime_exec(p)
+        body = ["#!/bin/sh", 'printf "%s\\n" "${CAPGATE_INPUT+set}" >> "$CYS_FAKE_LOG"']
+        if role:
+            body.append('printf "%s\\n"' % role)
+        body.append("exit %d" % rc)
+        p.write_text("\n".join(body) + "\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    def test_input_not_exported_before_role_lookup(self):
+        """임시 파일이 없을 때 입력은 역할 조회 **뒤**에만 env 로 나간다(종전: 조회 자식이 큰 env 를 물려받아 못 떴다)."""
+        self._env_spy_cys(role="worker")
+        self._ro_tmp()
+        r = self.run_hook("Read", {"file_path": "/x/a"}, CYS_SURFACE_ID="7")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertNotIn("set", self.calls_log().split(), "역할 조회 자식이 CAPGATE_INPUT 을 물려받았다")
+
+    def test_big_input_held_in_bytes(self):
+        """30,000 **바이트** 초과 · 글자 수로는 작은 입력(한글 3바이트) — reviewer 허용 도구도 보류."""
+        self._ro_tmp()
+        big = self._bash_payload("echo " + "가" * 11000)      # 약 33,0xx 바이트 · 11,0xx 글자
+        r = self._run_raw(big, CYS_ROLE="reviewer-codex")
+        self.assertEqual(r.rc, 2, "reviewer 큰 입력이 보류되지 않았다: rc=%d %r" % (r.rc, r.err))
+        r = self._run_raw(big, CYS_ROLE="cso")
+        self.assertTrue(r.denied, "cso 큰 입력이 보류되지 않았다: %r" % r.out)
+        small = self._bash_payload("echo " + "가" * 9000)     # 약 27,0xx 바이트
+        r = self._run_raw(small, CYS_ROLE="reviewer-codex")
+        self.assertEqual(r.rc, 0, "27KB 는 상한 안인데 막혔다: %r" % r.err)
+        self.assertFalse(r.denied)
+
+    def test_big_input_alt_candidate_held(self):
+        """1순위가 비대상이어도 2순위 후보(캐시)가 reviewer 면 보류."""
+        self.fake_cys(rc=1)
+        self._ro_tmp()
+        self.plant_cache("reviewer-codex", age=3)
+        r = self.run_hook("Bash", {"command": "echo " + "a" * 31000}, CYS_ROLE="worker", CYS_SURFACE_ID="7")
+        self.assertTrue(r.rc == 2 or r.denied, "후보 reviewer 인데 큰 입력이 통과했다: %r/%r" % (r.out, r.err))
+
+    def test_lookup_failed_holds_mutation_not_reads(self):
+        self.fake_cys(rc=1)
+        for tool, ti in (("Bash", {"command": "ls"}), ("Write", {"file_path": "/x/a", "content": "x"})):
+            r = self.run_hook(tool, ti, CYS_SURFACE_ID="7")
+            self.assertTrue(r.denied, "조회 실패 + 후보 없음인데 %s 가 통과했다: %r/%r" % (tool, r.out, r.err))
+            self.assertIn("역할 조회 실패", r.reason)
+        r = self.run_hook("Read", {"file_path": "/x/a"}, CYS_SURFACE_ID="7")
+        self.assertFalse(r.denied, "읽기 전용 도구까지 막혔다: %r" % r.out)
+
+    # 검증 r1 고침(codex 코드 1R 5): 조회 실패 = **읽기 전용으로 알려진 도구만 통과 · 그 밖은 보류**(이름 열거 뒤집기).
+    LOOKUP_FAIL_TABLE = [
+        ("Read", {"file_path": "/x/a"}, "pass"), ("Glob", {"pattern": "*"}, "pass"), ("Grep", {"pattern": "x"}, "pass"),
+        ("LS", {"path": "/x"}, "pass"), ("NotebookRead", {"notebook_path": "/x/a.ipynb"}, "pass"),
+        ("ToolSearch", {"query": "x"}, "pass"), ("TaskGet", {"taskId": "1"}, "pass"), ("TaskList", {}, "pass"),
+        ("Bash", {"command": "ls"}, "hold"), ("Write", {"file_path": "/x/a", "content": "x"}, "hold"),
+        ("Edit", {"file_path": "/x/a", "old_string": "a", "new_string": "b"}, "hold"),
+        ("CronCreate", {"cron": "* * * * *", "prompt": "x"}, "hold"), ("CronDelete", {"id": "1"}, "hold"),
+        ("Agent", {"prompt": "x"}, "hold"), ("Task", {"prompt": "x"}, "hold"), ("TodoWrite", {"todos": []}, "hold"),
+        ("WebFetch", {"url": "https://example.com"}, "hold"), ("TaskOutput", {"task_id": "1"}, "hold"),
+        ("mcp__some__write_thing", {}, "hold"), ("FutureUnknownTool", {}, "hold"),
+    ]
+
+    def test_lookup_failed_readonly_allowlist_table(self):
+        self.fake_cys(rc=1)
+        bad = []
+        for tool, ti, want in self.LOOKUP_FAIL_TABLE:
+            r = self.run_hook(tool, ti, CYS_SURFACE_ID="7")
+            got = "hold" if (r.denied or r.rc == 2) else "pass"
+            if got != want:
+                bad.append((tool, want, got))
+        self.assertEqual(bad, [], "조회 실패 표 불일치(도구·기대·실제): %s" % bad)
+        for tool, ti, want in self.LOOKUP_FAIL_TABLE:       # 스위치 = 종전(무역할 통과) 그대로
+            r = self.run_hook(tool, ti, CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")
+            self.assertFalse(r.denied or r.rc == 2, "스위치를 켰는데 %s 가 보류됐다" % tool)
+
+    def test_lookup_failed_recovery_commands_exact_only(self):
+        """검증 r2 고침(codex 코드 2R 5): 안내문이 권하는 `cys status` 는 글자 그대로일 때만 통과 · 덧붙이면 보류."""
+        self.fake_cys(rc=1)
+        r = self.run_hook("Write", {"file_path": "/x/a", "content": "x"}, CYS_SURFACE_ID="7")
+        self.assertIn("cys status", r.reason)
+        for ok in ("cys status", "  cys status  ", "cys identify", "cys surface-role"):
+            r = self.run_hook("Bash", {"command": ok}, CYS_SURFACE_ID="7")
+            self.assertFalse(r.denied or r.rc == 2, "회복 명령 %r 이 막혔다: %r" % (ok, r.out))
+        for bad in ("cys status; touch /x/a", "cys status --json && rm -rf /x", "cys  status", "cys kill 1"):
+            r = self.run_hook("Bash", {"command": bad}, CYS_SURFACE_ID="7")
+            self.assertTrue(r.denied or r.rc == 2, "%r 가 통과했다" % bad)
+
+    def test_lookup_failed_allowlist_disjoint_from_cso_deny_and_mutation(self):
+        ns = _gate_ns()
+        ro = ns["LOOKUP_FAIL_READONLY_TOOLS"]
+        self.assertEqual(ro & set(ns["CSO_DENY_TOOLS"]), set())
+        self.assertEqual(ro & (set(ns["MUTATION_TOOLS"]) | {"Bash"}), set())
+
+    def test_lookup_failed_switch_restores_pass(self):
+        self.fake_cys(rc=1)
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_SURFACE_ID="7", CAPGATE_LOOKUP_FAIL_OPEN="1")
+        self.assertFalse(r.denied, r.out)
+
+    def test_lookup_failed_grace_cache(self):
+        """15초는 지났지만 300초 안의 데몬 답 캐시 → 그 역할 규칙 · 300초 넘으면 보류."""
+        self.fake_cys(rc=1)
+        self.plant_cache("reviewer-codex", age=100)
+        r = self.run_hook("Write", {"file_path": "/x/a.py", "content": "x"}, CYS_SURFACE_ID="7")
+        self.assertTrue(r.denied or r.rc == 2, "유예 reviewer 캐시가 무시됐다")
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_SURFACE_ID="7")
+        self.assertFalse(r.denied, "유예 reviewer 캐시의 읽기 명령이 막혔다: %r" % r.out)
+        self.plant_cache("worker", age=100)
+        r = self.run_hook("Bash", {"command": "touch /x/a.py"}, CYS_SURFACE_ID="7")
+        self.assertFalse(r.denied, "유예 worker 캐시인데 보류됐다: %r" % r.out)
+        self.plant_cache("worker", age=400)
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_SURFACE_ID="7")
+        self.assertTrue(r.denied, "300초 넘은 캐시가 인정됐다: %r" % r.out)
+
+    def test_no_surface_id_is_not_lookup_failure(self):
+        """주소 없는 pane(사람 셸 · cmux) = 종전 무역할 통과 — 데몬 복구 길을 잠그지 않는다."""
+        self.fake_cys(rc=1)
+        r = self.run_hook("Bash", {"command": "ls"})
+        self.assertFalse(r.denied, r.out)
+        self.assertEqual(r.rc, 0)
+
+    def test_stdin_read_failure_holds_gated_role(self):
+        # 디렉터리를 stdin 으로 → `cat` 이 「Is a directory」 로 실패(닫힌 fd 0 은 명령 치환 파이프가 그 번호를
+        # 다시 받아 자기 자신을 읽어 멈춘다 — 하네스가 만들 수 없는 꼴이라 쓰지 않는다).
+        self._ro_tmp()
+        env = dict(self.env)
+        env.update({"CYS_ROLE": "reviewer-codex"})
+        r = subprocess.run([SH, "-c", 'exec "$0" "$1" < /', SH, str(HOOK)], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertTrue(r.returncode == 2 or '"deny"' in r.stdout,
+                        "stdin 을 못 읽었는데 reviewer 가 통과했다: rc=%d %r" % (r.returncode, r.stderr))
+
+
+
+class ReservedWordsAndStdinShell(_HookEnv):
+    """범위 밖 합침(master 17:3x · codex 1R B-2·R-8): 제어문 예약어 뒤 명령 · `!` · 셸 표준 입력 스크립트."""
+
+    BYPASS = [
+        ("if/then", "if true; then touch {T}; fi"),
+        ("else", "if false; then :; else touch {T}; fi"),
+        ("elif", "if false; then :; elif true; then touch {T}; fi"),
+        ("for/do", "for x in 1; do touch {T}; done"),
+        ("while/do", "while true; do touch {T}; break; done"),
+        ("until/do", "until false; do touch {T}; break; done"),
+        ("{ 묶음 }", "{ touch {T}; }"),
+        ("함수 본문", "f() { touch {T}; }; f"),
+        ("function 본문", "function f { touch {T}; }; f"),
+        ("! 명령", "! touch {T}"),
+        ("; ! 명령", "echo A; ! touch {T}"),
+        ("! ! 명령", "! ! touch {T}"),
+        ("time -p", "time -p touch {T}"),
+        ("sh -s <<< 쓰기", 'sh -s <<<"touch {T}"'),
+        ("bash <<< 쓰기", "bash <<<'touch {T}'"),
+        ("sh 인용 here-doc 쓰기", "sh <<'EOF'\ntouch {T}\nEOF"),
+        ("sh <<< 확장", 'x=1; sh -s <<<"$x"'),
+        ("파이프 → sh", "echo ls | sh"),
+        ("파일 → sh", "sh < /tmp/x.sh"),
+        ("bash 표준 입력 기본", "bash"),
+    ]
+    KEEP = [
+        ("! grep", "! grep -q zzz /dev/null"),
+        ("sh -s <<< printf", 'sh -s <<<"printf ok"'),
+        ("sh 인용 here-doc 읽기", "sh <<'EOF'\necho ok\nEOF"),
+        ("for 읽기 반복", "for f in a b; do echo $f; done"),
+        ("until 읽기 대기", "until true; do sleep 1; done"),
+        ("if 읽기", "if [ -f x ]; then cat x; fi"),
+        ("{ } 읽기", "{ echo a; echo b; }"),
+        ("sh -c 읽기", "sh -c 'echo ok'"),
+        ("sh 스크립트 파일", "sh /tmp/x.sh"),
+    ]
+
+    def _run(self, cmd):
+        return self.run_hook("Bash", {"command": cmd}, CYS_ROLE="reviewer-codex")
+
+    def test_bypass_denied(self):
+        bad = [n for n, t in self.BYPASS if not ((lambda r: r.denied or r.rc == 2)(self._run(t.replace("{T}", RISKY))))]
+        self.assertEqual(bad, [], "reviewer 가 통과시킨 예약어·표준 입력 셸 우회: %s" % bad)
+
+    def test_keep_allowed(self):
+        bad = []
+        for n, c in self.KEEP:
+            r = self._run(c)
+            if r.denied or r.rc == 2:
+                bad.append((n, (r.reason or r.err)[-140:]))
+        self.assertEqual(bad, [], "정상 명령이 새로 거절됐다: %s" % bad)
+
+
+
+class PrintRcCore(_HookEnv):
+    """카드 8 짝(master 17:4x): CSO 가 지침 꼴 `명령; echo "rc=$?"` 을 치면 그 **정확한 꼬리 한 가지**만 떼고
+    앞 명령을 종전 규칙으로 판정한다. 꼬리 흉내로 다른 명령을 숨기는 꼴은 전부 거부 유지."""
+
+    RC = '; echo "rc=$?"'
+    PASS = ["cys status" + RC, "cys list" + RC]
+    MIMIC = [
+        'cys status; echo "rc=$?"; touch /x/a.py',
+        'echo "rc=$?" > /x/a',
+        'cys status; echo "rc=$?" > /x/a',
+        'cys status ; echo "rc=$?"',
+        'cys status;echo "rc=$?"',
+        'cys status; echo "rc=$?"\n',
+        r'cys status\; echo "rc=$?"',
+        "cys status; echo 'rc=$?'",
+        'cys status; echo "rc=$?" # y',
+        'cys approval check --prefix x; echo "rc=$?"',
+        'cys feed list; echo "rc=$?"',
+        'rm -rf /x; echo "rc=$?"',
+        'cys status &; echo "rc=$?"',
+        # codex 2R 추가 5
+        'cys status; echo "rc=$?"; echo "rc=$?"',
+        "printf '%s' '; echo \"rc=$?\"'",
+        '   ; echo "rc=$?"',
+        'cys status\n; echo "rc=$?"',
+        '; echo "rc=$?"',
+    ]
+
+    def _run(self, cmd):
+        return self.run_hook("Bash", {"command": cmd}, CYS_ROLE="cso")
+
+    def test_exact_form_passes(self):
+        bad = [c for c in self.PASS if self._run(c).denied]
+        self.assertEqual(bad, [], "정확한 꼬리 꼴이 거부됐다")
+
+    def test_mimic_forms_denied(self):
+        bad = [c for c in self.MIMIC if not self._run(c).denied]
+        self.assertEqual(bad, [], "꼬리 흉내가 통과했다")
+
+
+
+def _gate_ns():
+    """관문 판정기 파이썬 본문을 **그대로 실행**한 이름공간(맨 끝 main 호출만 뺀다 · 문자열 검색 아님)."""
+    src = HOOK.read_text(encoding="utf-8")
+    a = src.index("<<'PYEOF'\n") + len("<<'PYEOF'\n")
+    b = src.index('\nif os.environ.get("CAPGATE_SELF_TEST"):', a)
+    ns = {"__name__": "capgate_ns"}
+    exec(compile(src[a:b], "<capgate-ns>", "exec"), ns)
+    return ns
+
+
+class CommentStartOneDefinitionR1(ShellDivergenceF2):
+    """검증 r1 고침(codex 코드 1R 2 · 869 회귀): `#` 이 주석이 되는 자리 = bash·zsh·sh·dash 실측 공백·탭·개행·`;&|()<>` 뒤.
+    scan_shell · heredoc_blank · substitution_bodies · _subst_close 네 곳이 **한 정의**(WORD_START_AFTER)를 쓴다.
+    `)` 가 치환을 닫는 자리 뒤 `#` 은 주석이 아니어서(실측) 따옴표 밖 `)#` 는 갈림 위험으로 거부."""
+
+    BYPASS = [
+        ("869 (true)#' 가 다음 줄을 따옴표로 숨김(기준판 거부 · 회귀 핀)", "(true)#'\ntouch {T}\n#'"),
+        ("codex2 (# 주석 속 가짜 here-doc + <()", "true;(# <<EOF\necho <(touch {T})\nEOF\n)"),
+        ("( 바로 뒤 #' 숨김", "(#'\ntouch {T}\n#'\n)"),
+        ("( 바로 뒤 #' 숨김 + 치환", "(#'\necho $(touch {T})\n#'\n)"),
+        ("치환을 닫는 ) 뒤 # 는 글자", "echo $(echo a)#$(touch {T})"),
+        ("백틱 뒤 # 는 글자", "echo `echo a`#$(touch {T})"),
+        ("산술 뒤 # 는 글자", "echo $((1))#$(touch {T})"),
+    ]
+    KEEP = [
+        ("괄호 묶음 뒤 띄운 주석", "(cd /tmp && ls) # 주석"),
+        ("리다이렉트 뒤 띄운 주석", "ls >/dev/null # done"),
+        ("단어 중간 #", "echo a#b"),
+        ("$#", "echo $#"),
+        ("큰따옴표 안 )#", 'echo "$(date)#x"'),
+        ("작은따옴표 안 )#", "echo ')#'"),
+        ("함수 정의 뒤 주석", "f() { echo hi; } # c"),
+        ("치환 안 주석", "echo $(echo a # c\n)"),
+    ]
+    test_cso_divergent_forms_denied = None      # 부모 시험 중복 실행 안 함
+
+    def test_one_definition_value(self):
+        self.assertEqual(_gate_ns()["WORD_START_AFTER"], " \t\n;&|()<>")
+
+    def test_scan_shell_comment_after_paren_and_redirect(self):
+        ns = _gate_ns()
+        for src in ("(#'\ntouch Y\n#'\n)", "(true)#'\ntouch Y\n#'", "cat <#'\ntouch Y\n#'", "cat >#'\ntouch Y\n#'"):
+            cleaned, mask = ns["scan_shell"](src)
+            k = cleaned.find("touch Y")
+            self.assertTrue(k >= 0 and mask[k] == "u", "scan_shell 이 # 뒤 줄을 따옴표로 숨김: %r" % src)
+
+    def test_heredoc_blank_comment_after_paren(self):
+        ns = _gate_ns()
+        for src in ("true;(# <<EOF\necho Y\nEOF\n)", "(true)# <<EOF\necho Y\nEOF", "cat <# <<EOF\necho Y\nEOF"):
+            text, _b = ns["heredoc_blank"](src)
+            self.assertIn("echo Y", text, "heredoc_blank 이 주석 속 <<EOF 를 선언으로 읽음: %r" % src)
+
+    def test_substitution_bodies_comment_after_paren(self):
+        ns = _gate_ns()
+        bodies, err = ns["substitution_bodies"]("(#'\necho $(touch Y)\n#'\n)")
+        self.assertIsNone(err)
+        self.assertIn("touch Y", bodies)
+        bodies, err = ns["substitution_bodies"]("echo $(echo a)#$(touch Y)")
+        self.assertEqual(bodies, ["echo a", "touch Y"])     # 치환을 닫는 ) 뒤 # 는 주석이 아니다
+
+    def test_subst_close_comment_after_paren(self):
+        ns = _gate_ns()
+        s = "$( (true)#'\ntouch Y\n)"
+        k, err = ns["_subst_close"](s, 2, ")")
+        self.assertIsNone(err)
+        self.assertEqual(k, len(s) - 1)
+
+
+
+class StdinHeredocScriptR1(ShellDivergenceF2):
+    """검증 r1 고침(codex 코드 1R 1): 셸(`sh`·`bash -s`…)의 표준 입력 here-doc 본문 = 새 스크립트 → 같은 판정기로 재판정.
+    비인용 본문의 `$`·백틱·역슬래시 = 바깥 셸이 먼저 펼친다 → 셸이 받을 글자를 확정할 수 없어 거부."""
+
+    BYPASS = [
+        ("sh 인용 본문 큰따옴표 안 $()", "sh <<'EOF'\necho \"$(touch {T})\"\nEOF"),
+        ("bash -s 인용 본문 백틱", "bash -s <<'EOF'\necho `touch {T}`\nEOF"),
+        ("zsh 인용 본문 <()", "zsh <<'EOF'\ncat <(touch {T})\nEOF"),
+        ("sh <<- 탭 인용 본문", "sh <<-'EOF'\n\techo \"$(touch {T})\"\n\tEOF"),
+        ("sh 비인용 본문 \\$( 펼침", "sh <<EOF\necho \"\\$(touch {T})\"\nEOF"),
+        ("sh 비인용 본문 변수", "X='touch {T}'; sh <<EOF\n$X\nEOF"),
+        ("앞 here-doc 은 cat · 뒤 것이 sh", "cat <<'A' >/dev/null\nx\nA\nsh <<'B'\necho \"$(touch {T})\"\nB"),        ("종결 줄 없는 here-doc(셸은 파일 끝까지 실행)", "sh <<'EOF'\necho \"$(touch {T})\""),
+    ]
+    KEEP = [
+        ("sh 인용 본문 읽기 치환", "sh <<'EOF'\necho \"$(date)\"\nEOF"),
+        ("sh 인용 본문 읽기", "sh <<'EOF'\nls\nEOF"),
+        ("bash 비인용 본문 글자뿐", "bash <<EOF\nls -la\nEOF"),
+        ("cat 인용 본문 치환 글자(데이터)", "cat <<'EOF'\necho \"$(touch /x/a.py)\"\nEOF"),
+    ]
+    test_cso_divergent_forms_denied = None
+
+    def test_heredoc_docs_order_and_quote(self):
+        ns = _gate_ns()
+        self.assertEqual(ns["heredoc_docs"]("cat <<'A' <<B\na\nA\nb $x\nB"), [("a", False), ("b $x", True)])
+        self.assertIsNone(ns["heredoc_docs"]("sh <<'EOF'\nls"))       # 종결 줄 없음
+
+
+
+_REPORT_TPL = "~/.claude/channels/inbox-append.sh 'worker-4@surface:1' <<'EOF'\n%s\nEOF"
+
+
+class HeredocBodyDataR1(ShellDivergenceF2):
+    """검증 r1 고침(869 R-2): 이 가지가 더한 토큰 규칙(예약어 · zsh 전용 낱말 · 셸 표준 입력)은 here-doc **본문**(데이터)에
+    걸지 않는다 — 보고 통로 `inbox-append.sh … <<'EOF'` 의 `(sh)`·`noglob`·`then …` 은 기준판처럼 통과.
+    단 본문 밖 글에 셸 실행기·eval·`.`·치환 등이 있으면(본문이 다른 길로 스크립트가 됨) 나누지 않는다(직전 판 그대로)."""
+
+    BYPASS = [
+        ("bash -c \"$(cat)\" 본문 if/then", "bash -c \"$(cat)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("eval \"$(cat)\" 본문 if/then", "eval \"$(cat)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        (". /dev/stdin 본문 if/then", ". /dev/stdin <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("cat | sh 본문 if/then", "cat <<'EOF' | sh\nif true; then touch {T}; fi\nEOF"),
+        ("sh 표준 입력 본문 if/then", "sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+    ]
+    # 검증 r4(master#a6bc01d9): 본문 「자료」 판정을 뺐다 → 아래 보고 본문 꼴은 이제 **거부**(869 R-2 마찰이 남음 · 처리표).
+    NOW_DENIED = [(b, _REPORT_TPL % b) for b in ("x (sh) y", "(bash)", "a(zsh)b", "noglob 언급", "결과 (sh) noglob",
+                                      "then touch 는 안 함")]   # (「if 조건 then 결과…」 는 쓰기 낱말이 없어 abdba 때도 통과 = 뺌)
+    KEEP = []
+    test_cso_divergent_forms_denied = None
+
+    def test_now_denied_rc0(self):
+        """자료 판정을 뺀 뒤: 보고 본문의 예약어·`(sh)`·`noglob` 꼴도 본문을 코드로 판독해 거부(rc 0 · 판정기 예외 아님)."""
+        bad = [(n, r.rc) for n, c in self.NOW_DENIED for r in [self._run(c)] if not r.denied or r.rc != 0]
+        self.assertEqual(bad, [])
+
+
+
+class DeepNestingR1(ShellDivergenceF2):
+    """검증 r1 고침(master#892a26e4 조사 중 실측): 치환 찾기 재귀 겹 상한. 상한이 없으면 실제 입력 `"$(`·`$((` 1200겹에서
+    RecursionError → 판정기 rc 1 → 하네스는 그 호출을 막지 않는다(기준판은 `"$(` 1200겹을 거부 = 이 가지의 회귀)."""
+
+    def test_deep_nesting_denied_rc0(self):
+        bad = []
+        for name, c in (("큰따옴표 $( 1200겹 + 쓰기", "echo " + '"$(' * 1200 + "touch %s" % RISKY + ')"' * 1200),
+                        ("$(( 1200겹", "echo " + "$((" * 1200 + "1" + "))" * 1200)):
+            r = self._run(c)
+            if not r.denied or r.rc != 0:
+                bad.append((name, r.rc, r.err[-120:]))
+        self.assertEqual(bad, [], "깊은 겹을 판정 불능 거부(rc 0)로 접지 못했다")
+
+    def test_shallow_arith_still_allowed(self):
+        r = self._run("echo $(( $(( $((1)) )) ))")
+        self.assertFalse(r.denied or r.rc != 0, (r.rc, r.reason, r.err[-120:]))
+
+    BYPASS = []
+    KEEP = []
+    test_cso_divergent_forms_denied = None
+
+
+
+class HeredocConsumerAllowlistR2(ShellDivergenceF2):
+    """검증 r2 고침(codex 코드 2R 막음 1): here-doc 본문을 자료로 보는 것은 받는 명령이 자료 소비자(cat·tee·우리 보고 통로)일
+    때만 — 그 밖(ssh·expect·인터프리터·파이프로 넘김)은 본문도 코드로 판정(새 규칙 포함). 바깥 프로그램이라 실제 실행 대조는 생략."""
+
+    BYPASS = [
+        ("ssh 본문 if/then", "ssh host <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("expect 본문 if/then", "expect <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("python3 - 본문 zsh 낱말", "python3 - <<'EOF'\nnoglob touch {T}\nEOF"),
+        ("perl 본문 if/then", "perl <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("sqlite3 본문 if/then", "sqlite3 db <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("cat 을 파이프로 넘김", "cat <<'EOF' | node\nif true; then touch {T}; fi\nEOF"),
+        ("보고 통로 이름만 같은 남의 파일", "/tmp/inbox-append.sh <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $0", "$0 <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $SHELL", "$SHELL <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 N-1 $BASH", "$BASH <<'EOF'\n{ touch {T}; }\nEOF"),
+        ("869 N-1 \"$0\" !", "\"$0\" <<'EOF'\n! touch {T}\nEOF"),
+        ("869 N-1 ${SHELL} for", "${SHELL} <<'EOF'\nfor x in 1; do touch {T}; done\nEOF"),
+        ("869 N-1 \"$0\" -s", "\"$0\" -s <<'EOF'\nfor x in 1; do touch {T}; done\nEOF"),
+        ("869 N-1 $0 -s noglob", "$0 -s <<'EOF'\nnoglob touch {T}\nEOF"),
+        ("$(cat) 를 인자로 쓰는 보고 통로", "~/.claude/channels/inbox-append.sh \"$(sh)\" <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("받는 명령 없는 here-doc", "<<'EOF' sh\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α 꼬리 같은 남의 보고 통로", "./.claude/channels/inbox-append.sh x <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α ./bin/cat", "./bin/cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 R-α PATH= cat", "PATH=./bin:$PATH cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("R-α export PATH 뒤 cat", "export PATH=./bin:$PATH; cat <<'EOF'\nif true; then touch {T}; fi\nEOF"),
+        ("869 r3 cat > 파일 뒤 같은 줄 $0 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; $0 /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
+        ("같은 줄 \"$SHELL\" 실행", "cat > /tmp/gp_r4_x.sh <<'EOF'; \"$SHELL\" /tmp/gp_r4_x.sh\nif true; then touch {T}; fi\nEOF"),
+    ]
+    # 검증 r4(master#a6bc01d9): 본문 「자료」 판정을 뺐다 → 아래 보고 본문 꼴은 이제 **거부**(869 R-2 마찰이 남음 · 처리표).
+    NOW_DENIED = [
+        ("보고 통로 inbox-append", _REPORT_TPL % "x (sh) noglob then touch"),
+        ("master-send", "cd ~/axdev && ~/.claude/channels/master-send.sh surface:1 - <<'EOF'\n(bash) noglob\nEOF"),
+        ("cat > 파일", "cat <<'EOF' > /tmp/n.md\nnoglob (sh)\nEOF"),
+        ("cat 화면으로", "cat <<'EOF'\nthen (zsh) noglob\nEOF"),
+        ("869 r2 60일 실제 꼴(앞에 echo \"$(…)\")", "S=1; echo \"n: $(ls | wc -l)\"\n" + _REPORT_TPL % "결과 (sh) 끝"),
+        ("보낸 뒤 도착 확인 꼴", _REPORT_TPL % "결과 (sh) noglob" + "\necho \"$(tail -1 ~/.cys/cmux-inbox.md)\""),
+        ("R-α \\cat 은 맨 cat", "\\cat <<'EOF'\nnoglob (sh)\nEOF"),
+        ("R-α $HOME 보고 통로", "$HOME/.claude/channels/master-send.sh s - <<'EOF'\n(bash) noglob\nEOF"),
+    ]
+    KEEP = []
+    test_cso_divergent_forms_denied = None
+
+    def test_now_denied_rc0(self):
+        """자료 판정을 뺀 뒤: 보고 본문의 예약어·`(sh)`·`noglob` 꼴도 본문을 코드로 판독해 거부(rc 0 · 판정기 예외 아님)."""
+        bad = [(n, r.rc) for n, c in self.NOW_DENIED for r in [self._run(c)] if not r.denied or r.rc != 0]
+        self.assertEqual(bad, [])
+    test_property_gate_pass_implies_no_shell_effect = None
+
+
+
+class SubstNestBoundaryR2(unittest.TestCase):
+    """검증 r2 고침(codex 코드 2R 7): 겹 상한 한 정의 — 감싼 것까지 센 총 겹 64 통과 · 65 거부(`$(`·`$((`·섞임 같은 셈)."""
+
+    def test_boundaries(self):
+        ns = _gate_ns()
+        lim = ns["SUBST_SCAN_MAX_NEST"]
+        self.assertEqual(lim, 64)
+        sb = ns["substitution_bodies"]
+        for k, ok in ((63, True), (64, True), (65, False)):
+            dq = "echo " + '"$(' * k + "true" + ')"' * k
+            ar = "echo " + "$((" * k + "1" + "))" * k
+            a = k // 2                                     # 바깥 산술 a 겹 + 안쪽 큰따옴표 `$(` (k-a) 겹 = 한 번의 훑기에서 이어 셈
+            mix = "echo " + "$((" * a + '"$(' * (k - a) + "true" + ')"' * (k - a) + "))" * a
+            for name, c in (("dq", dq), ("arith", ar), ("mix", mix)):
+                _b, err = sb(c)
+                self.assertEqual(err is None, ok, "%s %d겹: err=%r" % (name, k, err))
 
 
 if __name__ == "__main__":

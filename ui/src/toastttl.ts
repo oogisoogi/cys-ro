@@ -44,6 +44,24 @@ const GUIDE_STICKY_PREFIXES = ["perm-"] as const;
 /** GUIDE_TTL_MS 를 받는 sticky id **정확 일치**(하루 1회만 나오는 안내) — 접두 일치가 아니다(`update-rollback-failed-x` 는 연장하지 않는다). */
 const GUIDE_STICKY_IDS = ["update-rollback-failed"] as const;
 
+/**
+ * ★(TICKET=cysr-1122-ui-main · E#4 · 오르카 #51229) 토스트 칸 위에 마우스가 있는 동안 사라짐 타이머를 멈추고,
+ * 떠나면 **남은 시간**으로 다시 건다 — 단 남은 시간이 이보다 짧으면 이만큼은 보여 준다(떠나자마자 사라지면 읽던 줄을 놓친다).
+ * 오너 요구 「종류 불문 소멸」 은 그대로다: 멈춤은 마우스가 올라가 있는 동안뿐이고, 떠나면 다시 줄어든다.
+ * 근거 = WCAG 2.2.1(시간 제한은 사용자가 늦출 수 있어야) · 오르카 토스트 층의 마우스 고정.
+ */
+export const HOVER_RESUME_MIN_MS = 2_000;
+
+/** 멈추는 순간의 남은 시간(음수 없음). `deadline`·`now` = 같은 시계의 ms. */
+export function toastHoverLeft(deadline: number, now: number): number {
+  return Math.max(0, deadline - now);
+}
+
+/** 마우스가 떠난 뒤 다시 걸 타이머 길이 = 남은 시간과 HOVER_RESUME_MIN_MS 중 긴 것. */
+export function toastHoverResume(leftMs: number): number {
+  return Math.max(leftMs, HOVER_RESUME_MIN_MS);
+}
+
 /** 알람 이력 링버퍼 보관 건수. */
 export const ALARM_HISTORY_CAP = 200;
 

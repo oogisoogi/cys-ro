@@ -331,7 +331,7 @@ function harness() {
     decideSockPre, decidePlaceholders, homeWsOf, workRuntimeWanted: () => true, deferSeatRuntime: nothing, deferredRuntimes: new Map<string, unknown>(), ensureSeatRuntimes: async () => {}, DEFERRED_PER_TICK: 4,
     tickRec: null, // (cysr-ui-slice0) 3초 고리 특성 기록기 = 꺼짐(기본) — 배선은 전부 `tickRec?.` 라 무평가
     exitedSweepArm: null, sweepScopeFor: () => null, exitedSweepTargets: () => [], settleSweep: (a: unknown) => a,
-    openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, arrangeWs: nothing,
+    openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, migrateCsoSeatWs: () => false, arrangeWs: nothing,
     displayNoByKey: new Map<string, unknown>(), exitedPaneKeys: new Set<string>(),
     noteSeatSize: nothing, forgetEndedSeatGroup: nothing, lastSeatRow: new Map<string, unknown>(), // (948 D5·D3) 크기 기억 대조 · 끝난 좌석 묶음 기록 — 이 검체의 축 밖
     surfaceWorking: () => false, titleColorRole: false, paneTitleText: (_sid: number, t: string): string => String(t), ruleTitleOf: () => null,

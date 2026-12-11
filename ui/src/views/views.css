@@ -383,6 +383,15 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .cv-md code { font-family: var(--cv-mono); font-size: 18px; background: var(--cv-code-bg); padding: 1px 6px; border-radius: 6px; }
 .cv-md pre { font-family: var(--cv-mono); font-size: 18px; line-height: 1.5; background: var(--cv-code-bg); padding: 12px 16px; border-radius: 12px; overflow-x: auto; white-space: pre; }
 .cv-md pre code { background: none; padding: 0; }
+/* (TICKET=cysr-1122-ui-board-1202 E#11) 코드 블록 머리 줄 = 언어 이름 + 「복사」. 단추 이름은 CSS 생성 글(대화 글·드래그 복사에 안 섞임) ·
+   머리 줄은 고르기 0(코드만 끌어 골라도 이름이 안 딸려 옴) · 글자 18px(대화 화면 하한 · md_gate C). 글꼴 동봉 없음. */
+.cv-md-code > pre { margin: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
+.cv-md-codehead { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; background: var(--cv-code-bg); border-radius: 12px 12px 0 0; border-bottom: 1px solid var(--cv-line); user-select: none; -webkit-user-select: none; }
+.cv-md-lang { font-family: var(--cv-mono); font-size: 18px; color: var(--cv-sub, var(--cv-ink)); }
+.cv-md-copy { margin-left: auto; min-height: 36px; padding: 0 12px; border: 1px solid var(--cv-line); border-radius: 8px; background: var(--cv-bg); color: var(--cv-ink); font: inherit; font-size: 18px; cursor: pointer; }
+.cv-md-copy::after { content: "복사"; }
+.cv-md-copy.cv-md-copied::after { content: "복사됨"; }
+.cv-md-copy.cv-md-copyfail::after { content: "복사 못 함"; }
 .cv-md-table { overflow-x: auto; }
 .cv-md table { border-collapse: collapse; font-size: 18px; }
 .cv-md th, .cv-md td { border-bottom: 1px solid var(--cv-line); padding: 6px 14px 6px 0; text-align: left; }
@@ -418,3 +427,69 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .cv-peek-host { pointer-events: none; user-select: none; }
 .cv-peek-box { overflow: hidden; }
 .cv-peek-scale > .term-host { flex: none; padding: 0; }
+
+/* ═══ 왼쪽 목록 — TICKET=cysr-sidebar-a-plus-1208(박사님 12-08 08:0x 「권고대로 하자.」 · 시안 보고 ~/axdev/workers/cysr-sidebar-calm-1208/REPORT.md) ═══
+   원작자 style.css 무변경 — 이 파일이 뒤에 로드되어 같은 특이도에서 이긴다. 색 = 기존 토큰만(새 색 0). */
+/* ① 줄바꿈 결함(깃발과 무관 · 늘) — 꼬리표 줄(.tagged = flex-wrap)에서 이름 칸 기준 폭이 auto 라 긴 이름이 번호 다음 줄로 밀려
+      「번호 줄 / 이름 줄 / 꼬리표 줄」 3줄이 됐다(style.css:477 · :420). 기준 폭 0 = 이름은 번호 옆에 남고 꼬리표 줄만 내려간다. */
+.ws-seat.tagged .ws-seat-name { flex-basis: 0; }
+/* ② 대비 미달 3곳(깃발과 무관 · 늘 · WCAG 4.5:1) — 선택 줄 번호 #8b949e/#1f3a5f 3.73 → #c9d1d9 7.44 ·
+      묶음 머리 수·사용량 머리 #6e7681/#161b22 3.77 → #8b949e 5.62 · 사용량 출처 ●◆·관측 나이·꼬리 #57606a/#1c2128 2.53 → #8b949e 5.26 */
+.ws-seat.sel .ws-seat-no { color: #c9d1d9; }
+.ws-seat-group-n { color: #8b949e; }
+.wsu-head { color: #8b949e; }
+.wsu-src, .wsu-ctx-age, .wsu-foot { color: #8b949e; }
+/* ③ 간결 화면(깃발 켬 = .calm) — 좌석 언제나 한 줄 · master·cso 한 줄 · 멈춘 까닭 알약 · 안 본 끝남 = 굵은 이름 · 작업 중 점 = 정지 고리 */
+.ws-seats.calm .ws-seat { padding: 3px 4px; gap: .3em; }
+.ws-seats.calm .ws-seat-ctx { min-width: 0; } /* 종전 2.6em = 모든 줄 CTX 열 맞춤용 · 간결 화면은 CTX 가 드물어 열 맞춤보다 이름 폭(실측 216px·1.0 에서 5.7em → 6em 넘김) */
+.ws-seats.calm .ws-seat-fixedline { display: flex; flex-wrap: wrap; gap: 0 1em; padding: 0 0 3px; min-width: 0; }
+.ws-seats.calm .ws-seat-fixedline .ws-seat { flex: 0 1 auto; }
+.ws-seats.calm .ws-seat-fixedline .ws-seat-ctx { min-width: 0; font-size: .9em; }
+.ws-seats.calm .ws-seat.unread .ws-seat-name { font-weight: 700; color: #ffffff; }
+.ws-seat-pill { flex: none; font-size: .74em; font-weight: 700; padding: .05em .45em; border-radius: 999px; line-height: 1.35; white-space: nowrap; }
+.ws-seat-pill.crit { background: #da3633; color: #ffffff; } /* 흰 글 4.61 = 막힌 창 알약(.pane-pill)과 같은 색 */
+.ws-seat-pill.warn { border: 1px solid var(--warn); color: var(--warn); }
+.ws-seats.calm .ws-seat-dot.act-working { animation: none; width: 8px; height: 8px; margin: 0 .3em; box-shadow: 0 0 0 1.5px var(--bar), 0 0 0 3px var(--role-color, #64748b); }
+.ws-seats.calm .ws-seat.sel .ws-seat-dot.act-working { box-shadow: 0 0 0 1.5px #1f3a5f, 0 0 0 3px var(--role-color, #64748b); }
+.ws-seat-group.stalled, .ws-seat-group.stalled .ws-seat-group-n { color: var(--error); }
+/* (codex 1R ③) 가용 폭으로 부가 정보를 줄인다 — 좌석 줄 칸(.ws-seats.calm)의 폭을 그 칸 글자(em = 15px × 사이드바 배율) 기준으로 잰다.
+   ① 좁음: 알약 줄은 CTX 를 말풍선으로(알약 = 멈춘 까닭이 먼저) ② 아주 좁음(12.5em 미만 · 216px·110% 실측으로 11.5 → 12.5): 모든 줄 CTX 말풍선 + 알약 = 점(글은 말풍선 · 색·모양 = 승인 빨강 채움 / 한도·로그인 주황 고리)
+   문턱 = e2e seatrows_gate 실측으로 정함(이름 6글자 폭 · 줄 넘침 0). */
+.ws-seats.calm { container: seats / inline-size; }
+@container seats (max-width: 17em) { .ws-seat:not(.fixed):has(.ws-seat-pill) .ws-seat-ctx { display: none; } } /* (codex r2 ③) 고정 좌석(master·cso) = CTX 늘 — 한 줄에 나란히라 이름 폭과 다투지 않는다 */
+@container seats (max-width: 12.5em) {
+  .ws-seats.calm .ws-seat:not(.fixed) .ws-seat-ctx { display: none; }
+  .ws-seats.calm .ws-seat-pill { font-size: 0; width: 9px; height: 9px; padding: 0; }
+}
+.ws-seat-stallbox { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 6px; padding: 0 0 3px; border-radius: 6px; background: rgba(248, 81, 73, .08); box-shadow: inset 0 0 0 1px rgba(248, 81, 73, .35); }
+.ws-seat-stallbox .ws-seat-group.stalled { margin-top: 3px; }
+/* 상황판 — 계정 사용량 표(계정 1줄 = 7일 · 모델 · 초기화) · 격자 = 칸 폭은 그 칸의 가장 긴 글 · 이름 칸만 줄고 말줄임(codex 1R ①)
+   좁으면(230px 미만 · 모델 칸이 있을 때) 초기화 칸은 말풍선으로 — 「오래됨」 은 값 칸 안이라 남는다(codex 1R ②) */
+.ws-board-utable { container-type: inline-size; margin-top: 6px; font-size: .86em; cursor: pointer; font-variant-numeric: tabular-nums; }
+.ws-board-ugrid { display: grid; grid-template-columns: minmax(4.5em, 1fr) auto auto; column-gap: .6em; row-gap: 1px; align-items: baseline; }
+.has-model .ws-board-ugrid { grid-template-columns: minmax(4.5em, 1fr) auto auto auto; }
+.ws-board-urow { display: contents; }
+.ws-board-urow.head > * { color: #8b949e; font-size: .88em; }
+.ws-board-uname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.ws-board-urow.head .ws-board-uname { font-weight: 700; }
+.ws-board-uv { text-align: right; white-space: nowrap; color: var(--text); }
+.ws-board-uv.warn .ws-board-uval { color: var(--warn); }
+.ws-board-uv.crit .ws-board-uval { color: var(--error); font-weight: 700; }
+.ws-board-uv.stale .ws-board-uval { opacity: .6; }
+.ws-board-umodel { color: #8b949e; margin-right: .3em; }
+.ws-board-uold { margin-left: .3em; font-size: .85em; color: #8b949e; }
+.ws-board-ureset { text-align: right; white-space: nowrap; color: #8b949e; }
+/* (codex r2 ①) 표 폭 단계 — 계정 이름 칸 최소 4.5em 을 지키고, 그 폭을 먹기 전에 덜 중요한 것부터 접는다(문턱 = 표 글자 em · 배율을 따라감 · 실측 impl/utable_probe.py):
+   23em 미만 = (모델 칸 있을 때) 초기화 칸 말풍선으로 → 18em 미만 = 섞인 모델 이름 말풍선·접근 이름으로 → 15em 미만 = 「오래됨」 값 아래 둘째 줄 →
+   12.5em 미만 = 계정 이름이 한 줄을 다 쓰고 값은 그 아래 줄(이름이 0 으로 줄지 않게 · 모델 없는 계정 1개 「이름 4.5 + 86% + 목 10:07」 = 12.1em 실측으로 11 → 12.5). 숫자·「원천 없음」·「오래됨」 글은 어느 단계에서도 남는다. */
+@container (max-width: 23em) { .has-model .ws-board-ugrid { grid-template-columns: minmax(4.5em, 1fr) auto auto; } .has-model .ws-board-ureset { display: none; } }
+@container (max-width: 18em) { .ws-board-umodel { display: none; } }
+@container (max-width: 15em) { .ws-board-uold { display: block; margin-left: 0; line-height: 1.1; } }
+@container (max-width: 12.5em) { .ws-board-ugrid, .has-model .ws-board-ugrid { grid-template-columns: minmax(0, 1fr) auto; } .ws-board-uname { grid-column: 1 / -1; } } /* 이름 = 줄 전체(왼쪽부터) · 값 = 그 아래 두 칸(오른쪽 맞춤) */
+/* (master#46a7c27d · 오르카 v1.4.286 「stopping rows from shifting」 대조) 목록이 넘쳐 스크롤바가 생기는 순간 줄이 밀리지 않게 자리를 미리 잡는다 —
+   클래식 스크롤바(윈 WebView2)에서만 효과 · 맥 겹치는 스크롤바는 변화 없음(실측: 크로뮴 넘침 전/후 줄 폭 198→183 → 고정 183/183 · WebKit 198/198).
+   윈 실측 전이라 깃발 켬(간결 화면이 그려진 목록)에만 건다.
+   ★막대 폭 300px 이상에서만: 자리(클래식 15px · 얇게 11px)를 늘 비워 두면 기본 폭 216px 에서 알약 줄 이름이 6글자 폭 아래로 준다
+     (e2e seatrows_gate 「이름이 잘리면 최소 6글자 폭」 935 붉음 실측). 좁은 막대는 넘칠 때 한 번 밀리는 쪽을 택한다. */
+#wsbar:has(.ws-seats.calm) { container: wsbar / inline-size; }
+@container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }

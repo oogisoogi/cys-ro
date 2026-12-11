@@ -4108,6 +4108,29 @@ mod tests {
         assert_eq!(p, "일반 승인 요청 배포 확인 abc123");
     }
 
+    // (TICKET=cysr-1122-ui-board-1202 E#3) 화면 가림 ui/src/redact.ts 와 같은 표본 묶음 — 두 규칙이 같은 비밀값을 가리는지 한 파일로 고정.
+    //   keep_display(화면만 남기는 경로 꼴)는 보지 않는다 — 이 함수는 홈 경로를 통째로 지운다(바깥 발송 · 더 넓게).
+    #[test]
+    fn redact_shared_samples_with_ui() {
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/cysd/testdata/redact_samples.json")).expect("표본 파일");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("표본 JSON");
+        let samples = v["samples"].as_array().expect("samples");
+        assert!(samples.len() >= 10, "표본이 비었다");
+        for s in samples {
+            let name = s["name"].as_str().unwrap();
+            let body = s["body"].as_str().unwrap();
+            let text = s["text"].as_str().unwrap().replace("{S}", &format!("{}{}", s["prefix"].as_str().unwrap(), body));
+            let (out, hit) = redact(&text);
+            assert_eq!(hit, s["hit"].as_bool().unwrap(), "{name}: hit · {out}");
+            if !body.is_empty() {
+                assert!(!out.contains(body), "{name}: 비밀값이 남음 · {out}");
+            }
+            for k in s["keep"].as_array().unwrap() {
+                assert!(out.contains(k.as_str().unwrap()), "{name}: 남아야 할 글 {k} · {out}");
+            }
+        }
+    }
+
     #[test]
     fn v6_mirror_body_redacts_and_points_local() {
         // 카드 조립 경로가 redact를 경유하는지(V6 배선).

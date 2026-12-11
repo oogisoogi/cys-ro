@@ -299,5 +299,38 @@ class OutputSkillBudgetTest(unittest.TestCase):
         self.assertEqual(bad, [], "발동 문구가 겹치는 스킬 쌍")
 
 
+
+class VideoDocsPointToPackMotion(unittest.TestCase):
+    """N9(TICKET=cysr-1122-v0154-low · 판정표 부록 P P-4): 영상 안내가 팩에 없는 `/hyperframes` 스킬을 부르고 preflight 가
+    `npx skills add heygen-com/hyperframes` 를 권하던 결함 — 팩에 있는 motion-graphics-prompt·narrated-motion 을 가리킨다.
+    렌더 계약 값(`render_runtime="hyperframes"` · 스키마 enum 설명)은 타임라인 계약이라 이 시험 밖(그대로 둠)."""
+
+    DOCS = ["skills/youtube-video-pipeline/SKILL.md", "skills/video-stitch/SKILL.md", "skills/VIDEO_CREATOR.md",
+            "skills/cost-preview-confirm/SKILL.md", "skills/suite-runtime-keys/SKILL.md",
+            "skills/script-writer-structure/SKILL.md", "bin/javis_preflight.py"]
+
+    def test_no_missing_hyperframes_skill_or_install_hint(self):
+        bad = []
+        for rel in self.DOCS:
+            for n, line in enumerate(open(os.path.join(REPO_PACK, rel), encoding="utf-8"), 1):
+                if re.search(r"/hyperframes\b|skills add heygen-com/hyperframes|HyperFrames 렌더|HyperFrames 요구", line):
+                    bad.append("%s:%d" % (rel, n))
+        self.assertEqual(bad, [])
+
+    def test_video_docs_link_real_pack_motion_skills(self):
+        for rel in ("skills/youtube-video-pipeline/SKILL.md", "skills/video-stitch/SKILL.md", "skills/VIDEO_CREATOR.md"):
+            text = open(os.path.join(REPO_PACK, rel), encoding="utf-8").read()
+            self.assertTrue("[[motion-graphics-prompt]]" in text, rel)
+        for name in ("motion-graphics-prompt", "narrated-motion"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO_PACK, "skills", name, "SKILL.md")), name)
+
+    def test_c26_node_floor_matches_motion_graphics_tool(self):
+        src = open(os.path.join(REPO_PACK, "bin", "javis_preflight.py"), encoding="utf-8").read()
+        self.assertTrue("node_major < 18" in src, "C26 Node 하한이 18 이 아니다")
+        self.assertTrue("Node 18+ 필요(모션그래픽 렌더 motion-graphics-prompt)" in src, "C26 Node 안내 문구")
+        mgp = open(os.path.join(REPO_PACK, "skills", "motion-graphics-prompt", "SKILL.md"), encoding="utf-8").read()
+        self.assertTrue("18 이상" in mgp, "motion-graphics-prompt 의 Node 하한 문구가 바뀌었다 — C26 하한을 함께 맞춘다")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -532,7 +532,7 @@ mod tests {
                     enumerate_installed,
                     json: true,
                 },
-                &check::Hooks { seats: &|| None, pending_approvals: &|| None },
+                &check::Hooks { seats: &|| None, pending_approvals: &|| None, schedule_running: &|| None },
             )
         }
         fn st(&self) -> PathBuf {

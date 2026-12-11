@@ -101,6 +101,8 @@ export interface RateRow {
   //   지우면 「그런 계정 없음」과 「관측이 끊겼음」이 구별되지 않는다.
   windowStale: boolean;
   windowStaleReason: string | null;
+  /** (TICKET=cysr-1122-ui-board-1202 D⑥) 계정 행의 관측 경로 코드(accounts source_error) — 없으면 null/생략(옛 데몬 = 지금 동작). */
+  sourceError?: string | null;
 }
 
 // ★키 구분자는 JSON 인코딩으로 만든다. 초판은 NUL 제어문자를 소스에 직접 넣었는데,
@@ -231,6 +233,8 @@ export interface AccountLike {
   source?: string;
   fresh_limit_secs?: number | null;
   scoped?: ScopedGaugeLike[] | null;
+  /** (D⑥) 관측 경로 코드 — 예 "oauth_no_source"(이 기기에 사용량 원천 없음 · ⑤ cysd 가 닮). */
+  source_error?: string | null;
 }
 
 export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs: number): RateRow[] {
@@ -265,6 +269,7 @@ export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs
         // 데몬 판정을 그대로 싣는다. 사유는 stale:true일 때만(짝 유지 — 신선 창에 사유가 붙어 오면 버린다).
         windowStale: w.stale === true,
         windowStaleReason: w.stale === true ? (w.stale_reason ?? null) : null,
+        ...(typeof a.source_error === "string" && a.source_error ? { sourceError: a.source_error } : {}), // (D⑥) 있을 때만(없으면 행 꼴 그대로)
       });
     }
   }

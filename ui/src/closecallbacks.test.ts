@@ -120,6 +120,9 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     stickyToast: (...args: unknown[]) => { toasts.push(args.join(" | ")); },
     dismissToast: (_id: string) => {},
     daemonActionBlocked: () => false,
+    // (cysr-1122-ui-main · 덧일 1) actionClose 머리 가드 — 이 시험은 작업 화면(보임) 장면
+    seatActionBlocked: (workVisible: boolean) => !workVisible,
+    workRuntimeWanted: () => true,
     confirmModal: async () => true,
     purgeConfirmModal: async () => true,
     rpcT: (promise: Promise<unknown>, _ms: number) => promise,
@@ -555,6 +558,30 @@ describe("S6 actual batch deletion and purge", () => {
     expect(h.runtimes.has(key(42, SOURCE))).toBe(false);
     expect(h.scope.workspaces).not.toContain(w);
     expect(h.scope.purgingDept).toBe(false);
+  });
+
+  // (TICKET=cysr-1122-v0152-ui-1203 · 카드 7 · 원작자 S1 M4 편입) 실제 purgeDept 는 확인 창에 **카드에 보이는 이름(wsLabel)** 을 셋째 인자로
+  //   넘기고, 입력할 이름(미리보기의 등록 이름)·지우는 호출(같은 소켓)·지워지는 탭은 그대로다 = 「보이는 이름과 지워지는 대상이 같은 부서」.
+  test("card 7: purge hands the dialog the name the card shows (wsLabel, not raw ws.name); the name to type stays the registry name", async () => {
+    for (const [stored, shown] of [["마케팅팀", "마케팅팀"], ["fixture", "fixture"], ["non title", "보이는 자동 이름"]]) {
+      const w = ws(1, SOURCE, [42]); w.name = stored; const spare = ws(2, DEST, [80]); const h = harness([w, spare]);
+      h.scope.wsLabel = (x: Any) => (x === w && stored === "non title" ? shown : String(x.name));
+      const asked: unknown[][] = [];
+      h.scope.purgeConfirmModal = async (...args: unknown[]) => { asked.push(args); return true; };
+      await h.api.purgeDept(w); h.noSetupFaults();
+      expect(asked.map(a => [a[0], a[2]])).toEqual([["fixture", shown]]);
+    }
+  });
+
+  test("card 7 control: renamed or not, the same delete call goes out for the same department and the same tab goes", async () => {
+    for (const card of ["마케팅팀", "fixture"]) {
+      const w = ws(1, SOURCE, [42]); w.name = card;
+      const spare = ws(2, DEST, [80]); const h = harness([w, spare]);
+      await h.api.purgeDept(w); h.noSetupFaults();
+      expect(h.calls.filter(c => c.command.includes("purge")).map(c => [c.command, c.args])).toEqual([
+        ["dept_purge_preview_by_socket", { socket: SOURCE }], ["purge_dept_daemon_by_socket", { socket: SOURCE }]]);
+      expect(h.scope.workspaces).not.toContain(w); expect(h.scope.workspaces).toContain(spare);
+    }
   });
 
   test("purge rejection preserves pane/tab/runtime and never invokes close", async () => {

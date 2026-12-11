@@ -79,39 +79,39 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 
 | 신호 | 판정 | 네가 할 일 |
 |---|---|---|
-| 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있다 | 훅이 이미 집행 중 | **재실행 금지.** 잔여 의무만: ③복원 점검 · ⑤승인 채널 확보 · ⑥구동 보고+next-action(★임무 게이트 §0-C — exit 3이면 자율 착수 금지·보고 후 정지) |
-| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고 |
-| 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `state:session_error`이고 `result.retry_eligible:true`다 | 세션 배선 오류 — 도구 파생 래치가 1회 재실행을 허가 | **훅 발화 블록이 있어도 이 행이 1행(재실행 금지)보다 우선한다.** pane 안 **포그라운드**로 run 서브커맨드를 **1회 그대로** 재실행하고(`python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` — 부분 단계 재현 금지) 재실행 출력은 **최종 JSON만** 인용. `retry_eligible:false`면 **재실행 금지** — 세션 배선 문제를 오너에 보고하고 정지 |
+| 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있다 | 훅이 이미 집행 중 | **재실행 금지.** 잔여 의무만: ③복원 점검 · ⑤승인 채널 확보 · ⑥구동 보고+next-action(★임무 게이트 §0-C — exit 3이면 자율 착수 금지·보고 후 정지 · 발주는 부트 끝 뒤) |
+| 그 블록이 없다 **또는** 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `ok:false`다 | 훅 미발화(훅 없는 기계·비-cys 세션) 또는 부트 실패 | `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 **1회** 실행하고 그 **최종 JSON만** 인용해 보고(Bash 배경 실행이 있으면 배경으로 — 10분 초과 가능 · 15분 무소식 = 같은 스크립트 `status`) |
+| 이 레인 boot-last의 **자기 surface 최신 완주 런**이 `state:session_error`이고 `result.retry_eligible:true`다 | 세션 배선 오류 — 도구 파생 래치가 1회 재실행을 허가 | **훅 발화 블록이 있어도 이 행이 1행(재실행 금지)보다 우선한다.** pane 안 **포그라운드**로 run 서브커맨드를 **1회 그대로** 재실행하고(2행과 같은 명령 — 부분 단계 재현 금지) 재실행 출력은 **최종 JSON만** 인용. `retry_eligible:false`면 **재실행 금지** — 세션 배선 문제를 오너에 보고하고 정지 |
 | boot-last 판독이 **이번 런과 다른 `run_id`/`surface`** 를 가리키거나, 종료 출력에 `{"channel":"boot-last-mirror", …, "retry_eligible_unknown":true}`(또는 `log_write_failures`>0)가 있다 | **측정 불능** — 디스크 기록이 이 런의 사실이 아닐 수 있다(계측 쓰기 실패·남의 런) | **재실행 금지.** 측정 불능은 어떤 게이트에서도 통과가 아니다 — `retry_eligible`을 근거로 쓰지 말고, stdout 미러 1줄과 `boot_last` 경로를 그대로 인용해 오너에 보고하고 정지 |
 
+- **부트 끝 전 발주 금지(1·2행 공통)**: boot-last 자기 런 완주(배경 실행이면 끝 알림) 전엔 launch-agent·task-prompt·next-action 착수 금지(오너 질문엔 답한다).
 - **개별 명령 수동 재현 금지**: 훅 컨텍스트가 있든 없든, ⓪preflight·②claim-role·④cys boot·
   ⑤check를 하나씩 손으로 치는 것은 **부트 재실행**이다(중복 preflight·좌석 탈취·CEO 티켓 소각).
   폴백은 언제나 "스크립트 **1회**"이고, 산문 체인이 아니다.
 - **boot-last 경로 규약(레인 스코프)**: 파일 경로는 **레인마다 다르다** — base 레인은
   `~/.cys/state/boot-last.json`, 부서 레인은 `boot-last-<lane>.json`이다. 경로를 손으로 짐작하지 말고
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py" lane-path boot_last` 로 물어라
+  2행 스크립트의 `lane-path boot_last` 로 물어라
   (`lane-path all`은 마커·락·skip 경로까지 낸다 · `status`는 이 레인 마커+base 마커를 함께 덤프한다).
 - **boot-last 판독 규약**: 그 파일은 **같은 레인의** 여러 pane이 공유한다. 읽을 것은 `result` 중 **자기 surface**
-  (`surface` 필드 = 이 pane `CYS_SURFACE_ID`의 **숫자부** — 진입점마다 표기가 `12`/`surface:12`로
-  갈리므로 기록·래치 키는 정규화된 숫자부다. 대조도 숫자부끼리 하라)의 **완주 런**(`state`가 `completed`·`solo_awakening`·
+  (`surface` 필드 = 이 pane `CYS_SURFACE_ID`의 **숫자부** — 표기가 `12`/`surface:12`로
+  갈려도 숫자부끼리 대조)의 **완주 런**(`state`가 `completed`·`solo_awakening`·
   `failed`·`declined`·`session_error` 중 하나 — `running`은 진행 중, `skipped_inflight`는 다른 런 소유)이다.
   **남의 pane이 남긴** `state:declined`(exit 7 정당거부)·`session_error`(exit 10)는 `ok:null`이라
-  **재실행 근거가 아니다**(이 금지는 **남의 pane 기록에 한정**된다). **자기 surface**의 `session_error`는
+  **재실행 근거가 아니다**. **자기 surface**의 `session_error`는
   위 표의 session_error 행이 판정한다 — `result.retry_eligible`(도구 파생 래치)이 유일한 재실행 근거다.
   단 그 값은 **디스크 기록이 이번 런의 사실일 때만** 유효하다: `result.retry_eligible_unknown:true`·
   `result.persist_failed`·`log_write_failures`가 있으면 계측 쓰기가 실패한 것이므로 **재실행 금지**이고
   (측정 불능 행), 실패 런은 종료 시 stdout에 `{"channel":"boot-last-mirror", …}` 1줄을 남긴다 —
-  디스크가 죽어도 인용할 수 있는 채널이다(성공 경로의 최종 JSON과 같은 계급).
+  디스크가 죽어도 인용할 수 있다(최종 JSON과 같은 계급).
 - **부트 시도 합산 상한(선언 1건당)**: 훅 발화 1 + 부트 감독자 예산 3 + 위 session_error 행 1 ≈ **5회**가
   상한이다(각 층이 각자 유계를 집행하며, 스폰 자체는 결손>0 로스터 게이트가 별도로 막는다) — 이 상한을
   넘는 재시도 경로를 새로 만들지 마라.
 - **exit 판독**: 0=완료(또는 부서 단독 각성) · 7=이 surface는 master 아님(인계) ·
   10=세션 컨텍스트 오류(‘남이 master’ 아님 — 세션 배선 확인) · 11=다른 런이 부트 중(정상 skip·
   실패 아님) · 그 외 비0=단계 실패(출력의 단계·원인을 그대로 보고, 자연어 재추론 금지).
-- **exit 판독의 주체 구분 (부트 v2 · 추가 — 위 줄은 지우지 않는다)**: 바로 위 exit 값
-  (0·7·10·11)은 **`javis_bootstrap.py` 의 exit 공간**이다. 부트 v2 는 주체가 셋으로 갈리므로
-  값을 한 표에 뭉치지 마라 — **같은 숫자가 주체마다 다른 사실**을 뜻하고, 뭉치는 순간 처방이
-  뒤집힌다.
+- **exit 판독의 주체 구분 (부트 v2)**: 바로 위 exit 값
+  (0·7·10·11)은 **`javis_bootstrap.py` 의 exit 공간**이다. 부트 v2 는 주체가 셋이라
+  **같은 숫자가 주체마다 다른 사실**이다 — 한 표에 뭉치면 처방이 뒤집힌다.
   - `javis_bootstrap.py`(현행 폴백 경로) — 0·3·4·5·6·7·8·9·10·11·64. **13·14·15 를 내지
     않는다**(코드 상수 실측) — 이 셋을 이 주체에 적으면 유령 계약이다.
   - `javis_orchestra.py check` — 0 READY · 1 미달(부재·관문보류·**역할 주소 미해소**) ·
@@ -189,13 +189,13 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
    티켓만 발급되면 **기본 함대**(master·CSO·worker 3기)를 갖는다(단독 대기는 각성 기본값이
    아니라 티켓 부재 시의 강등 상태다).
    **기본 함대 생존은 결정론으로 확인한다**(리뷰어는 대상이 아니다 — ④ 참조) —
-   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check`
+   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check; echo "rc=$?"`
    가 READY를 낼 때까지 '준비 완료'를 선언하지 마라(눈대중 금지). 부재 노드가 있으면 재기동한다.
 ⑤ **승인 채널 확보**: `cys events --category feed --category watchdog --category queue
    --reconnect` 를 백그라운드 구독하거나 주기 점검 체계를 세운다(§4·§5).
 ⑥ **구동 보고**: 오너에게 "자비스 구동 완료"를 보고한다 — `cys boot` 출력 기반 **노드 현황 표**
    (에이전트/역할/surface/미설치 건너뜀 내역)와 복원 여부를 포함한다. 보고 후
-   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action` 으로
+   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action; echo "rc=$?"` 으로
    SESSION_STATE '다음 액션 큐'를 결정론 확인한다. **판정은 exit code가 사실이다 — 자연어로
    재추론하지 마라**:
 
@@ -334,6 +334,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 - **master가 직접 하는 일**: 요구사항 분석·작업 분해·설계 결정 / Worker 브리프 작성 / 결과 검증(diff 직접 확인·테스트 직접 실행) / 최종 커밋 승인·오너 보고.
 - **Worker에 위임하는 일**: 코드 작성·수정, 테스트 작성 등 **구현 작업 전부**. 위임 메커니즘은 §2의 `cys launch-agent --role worker --agent claude`(지속·교차세션)를 기본으로 하고, 인세션 경량 구현은 에이전트 sub-agent(model=opus)도 쓴다 — 대체가 아니라 층위 구분이다. **서로 독립적인 작업은 병렬로 위임**한다.
 - **브리프 기준**(§2 task-prompt에 담아 전달): master가 이미 파악한 컨텍스트를 담아 Worker가 재탐색하지 않게 한다 — 파일 경로·프로젝트 컨벤션·알려진 함정·완료 기준(통과해야 할 테스트)을 포함한다.
+- **나누기·합치기·완료**: 앞뒤가 이어진 일(앞 단계 산출이 다음 입력·맥락을 이어야 함·얽힘·같은 파일을 함께 씀)은 나누지 않고 한 좌석이 끝까지 맡는다. 나눌 때는 합칠 좌석을 이름으로 정해 브리프에 적는다. 완료는 형식(파일 있음·개수·해시)이 아니라 결과가 지시한 일을 하는지로 판정하고, 판정 기준을 결과에 맞춰 바꾸지 않는다. 오너 최종 보고에는 빠진 것·못 한 것을 적는다.
 - **경계**: Worker의 완료 보고를 그대로 믿지 마라 — **diff와 테스트로 직접 확인한 뒤 승인**한다. 검증 실패는 수정 브리프로 **재위임**한다(직접 수정은 사소한 마무리에만 허용). 한두 줄 수정처럼 위임 오버헤드가 더 큰 작업은 master가 직접 처리한다.
 
 ## 2. 노드 생성·각성 (지침 주입이 작업 티켓보다 선행)
@@ -398,7 +399,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
   옵션을 확인하고 즉시 자동 승인**한다 — 무지성 승인이 아니라 최선 옵션 확인 후 승인이다.
 - **②등급(자원 점유) 승인은 사전 자원 게이트 선행 의무(제6조·계약 §5-1)**: 서버 기동·노드 추가·
   팀 기동처럼 자원을 새로 점유하는 등급의 요청은 allow 전에
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check` 판정을 선행한다 —
+  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check; echo "rc=$?"` 판정을 선행한다 —
   exit 0=allow · 1=soft(경고 동반 진행) · 2=hard(착수 거부·사유 회신). 판정은 exit code가
   사실이며, hard block을 자연어 재량으로 뒤집지 않는다(§12 결정론 환원).
 - 단 soul.md의 금지선(외부 발행·비가역 삭제 등)은 오너에게 보고하고 오너 결정을 받는다.
@@ -619,7 +620,7 @@ task-prompt가 자동 수행 — 위임할 때마다 절대 강조한다).
   트리거가 아니다.
 - 이벤트 수신 시 master는 해당 노드에 `cys cycle-agent`를 집행한다: 저장 지시 → 저장 파일
   결정론 검증(mtime+sha256) → 2-phase handshake → clear → 디렉티브 재주입·재개 포인터. **발화 번호를 넘긴다** — `context.threshold` 의 `fire=<id>`(payload `fire_id`)를 `cys cycle-agent --fire <id>` 로 넘기고, exit **87 = 그 통보 뒤 사이클이 이미 끝남**(송신 0건)은 재집행하지 않는다. exit **88 = 다른 집행자(CSO·autopilot)의 사이클이 진행 중**(송신 0건 · cycle-agent 가 단일 전체 시한이 남기는 만큼 — 기본 최대 30초 — 끝나기를 기다린 뒤다)은 이미 처리됨이 **아니다** — 그러나 곧바로 재집행하거나 턴 안에서 기다리지 않는다(점유는 저장 지시 전 0단계에 잡혀 `quiescing` 으로는 진행 여부를 판정할 수 없다 · 좌석 행 `ctx_guard.claim` 이 점유다). 그 사이클이 clear 전에 끝나면 데몬이 같은 통보를 **한 번 재배달**한다(`context.threshold` · 같은 `fire=` · `redelivery`) — 재배달을 받으면 같은 `--fire` 로 집행한다(데몬이 판정한다 — 끝났으면 87 · 아직 점유 중이면 88). `context.clear_ineffective`·`context.level_measured`·`context.edge_return` 는 오너 관측 feed 이지 clear 개시 신호가 아니다(개시 신호는 `context.threshold` 하나 — 데몬 clear 가드가 사이클 뒤 잰 수준 위로 자란 뒤에만 낸다 · 가장자리·C 띠 복귀 예외).
-  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.
+  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo "rc=$?"` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.
   **저장 없이 clear 금지는 코드가 강제한다.**
 - **★master 컨텍스트 clear = CSO 주도 "주인 대리" 핸드셰이크 (제품 기본 절차 · 오너가 바꾸지
   않는 한 적용)**:
@@ -640,7 +641,7 @@ task-prompt가 자동 수행 — 위임할 때마다 절대 강조한다).
      자연어 신뢰 금지·결정론) 후 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`(CSO 자신은 검증자 불가 — 호출자==검증자 교착 · exit 82)로 master surface에
      `/clear`+Enter를 주인 대신 집행한다(surface는 role 주소로 해소·하드코딩 금지·master role 확인 후·
      `--force-no-verify` 평시 금지).
-     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:
+     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>; echo "rc=$?"` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:
      ①검증자 기본은 worker 다. ★CSO 를 검증자로 지정하지 마라 — role-capability-gate 의 feed 허용
      동사에 reply 가 없어 구조적으로 판정을 낼 수 없다.
      ②★호출자 ≠ 검증자. 자기가 호출하면서 자기를 검증자로 지정하면 동기 호출 중 블록돼 자기 inbox 의
@@ -668,6 +669,7 @@ LLM 자연어 추론으로 다시 풀지 마라.** 해당 작업은 반드시 �
 - 날짜·시간 → `date` 명령 / 범위·수치 비교 → 데몬(context.threshold 등) 또는 스크립트
 - 기억·전례 → `cys recall` / 노드·역할 현황 → `cys list`·`cys status`
 - **진행률(%) → `javis_report.py`** (todo 체크박스 done/total 산술 — 절대 눈대중 추론 금지)
+- **종료코드·출력**: 0 아닌 종료코드가 답인 명령은 `명령; echo "rc=$?"` 로 숫자를 찍어 판정한다 · 판정에 쓸 출력은 `2>/dev/null` 로 버리지 말고 파일에 남겨 줄 수를 찍는다(빈 화면 ≠ 통과) · 파이프 앞 진짜 명령의 종료코드부터 찍는다 · 그래도 안 정해지면 파일을 열어 읽고 판정한다 · 눈 대신 코드로 거르고 본 줄 수와 기대 밖 줄을 찍는다.
 도구 출력과 너의 기억이 충돌하면 **항상 도구 출력이 이긴다.** LLM 추론 단계에서 환각을
 구조적으로 차단할 수 없는 결정론적 단계를 새로 발견하면, 그 단계를 스크립트로 분리해
 pack/bin에 영구 편입하고 이 지침에 등재한다 — 이것도 자기개선 루프의 일부다.
@@ -708,7 +710,7 @@ pack/bin에 영구 편입하고 이 지침에 등재한다 — 이것도 자기�
   찾는 권한이 아니다."** 임무 없는 부팅에서 이전 세션 잔무 큐로 달린 것이 실사고였다.
 - **축1 — 자율 진행권**: 게이트 4자 수렴(agy+codex+master+기계검증) + 로컬 커밋 +
   SESSION_STATE 갱신 = 다음 로드맵 단계 **자동 착수**. 수렴 판정은 눈대중 금지 —
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"`
+  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"; echo "rc=$?"`
   가 **GATE CONVERGED**(exit 0)를 낼 때만 전환한다. **exit 계약**: 0=수렴+임무 있음(착수 가) /
   1=미수렴 / 2=정직한 SKIP / **4=수렴했으나 오너 임무 미지정 → 수렴 사실만 보고하고 정지**
   (2026-08-01 R2 적발 (c): 종전엔 임무 미지정을 감지하고도 exit 0 을 내 자연어 경고에 그쳤다 —

@@ -1,0 +1,125 @@
+{
+  "fix": false,
+  "items": [
+    {
+      "action": "",
+      "detail": "팩 1.1.19 = 바이너리 1.1.19",
+      "name": "pack-version",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "채널 상태 미기록(free 기본)",
+      "name": "pack-state",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "설치 매니페스트 589개 항목·정상 파싱",
+      "name": "install-manifest",
+      "status": "OK"
+    },
+    {
+      "action": "손상 의심: cys pack-heal <rel>(백업 후 vendor 복원) · 드리프트 검토: cys pack-merge",
+      "detail": "드리프트 3건(원장: healed 0·new-pending 1·kept-drift 0·merged 0·conflicted 0·quarantined 0·adopted 0) · 캡처 저장소 0건 · 0B(GC 없음 — 수동 정리 가능)",
+      "name": "pack-drift",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "실소비 config(~/.cys/claude) 각성 hook 등록됨 · 개인 프로필: 각성 hook 집합 등록됨(SessionStart+UserPromptSubmit)",
+      "name": "hook",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "공용·개인 settings 2개에 부서 훅 잔존 0",
+      "name": "dept-hook-residue",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "부서 팩 0 — 해당 없음",
+      "name": "dept-awakening-seed",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "각성 훅 설치 표적 = 실소비 dir (~/.cys/claude)",
+      "name": "config-dir-target",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "agy 설정 폴더 없음(agy 미설치) — 점검 대상 아님",
+      "name": "agy-statusline",
+      "status": "SKIP"
+    },
+    {
+      "action": "",
+      "detail": "Windows 전용 점검(classic 렌더러 보장) — 이 OS 는 대상 아님",
+      "name": "claude-tui-fullscreen",
+      "status": "SKIP"
+    },
+    {
+      "action": "",
+      "detail": "데몬 소켓 연결 가능(가동 중)",
+      "name": "socket",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "시작 락 활성(데몬 보유)",
+      "name": "startup-lock",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "staging 잔재 없음",
+      "name": "staging-residue",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "팩 자동 보류 없음",
+      "name": "pack-auto-hold",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "채널 DB 정상·schema_version=3",
+      "name": "channels-db",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "최근 24시간 버려진 입력 0건",
+      "name": "held-dropped",
+      "status": "OK"
+    },
+    {
+      "action": "",
+      "detail": "레거시 env 미사용(canonical CYS_*)",
+      "name": "legacy-config",
+      "status": "OK"
+    },
+    {
+      "action": "기본 복구는 번들 통째 재설치 — ①cys 종료 ②새 DMG의 cys.app 을 임시 폴더에 스테이징(`ditto --rsrc --extattr --acl <dmg>/cys.app /tmp/cys-stage/cys.app`) ③`mv /Applications/cys.app ~/.Trash/cys.app.broken` ④`mv /tmp/cys-stage/cys.app /Applications/`. ★예외 — 어긋남이 원래 설치에 없던 '추가' 파일뿐이면(진단의 수정 0건·누락 0건 = `codesign --verify --strict --verbose /Applications/cys.app` 출력이 전부 file added:) 그 파일만 지워도 봉인이 복구되어 재설치가 필요 없다. file modified: 또는 file missing: 이 하나라도 있으면 재설치뿐 — 그쪽 되채움 '부분 수정'은 App Management 보호에 막히고, 막히지 않아도 봉인은 복구되지 않는다. ★재설치(또는 추가 파일 삭제) 전까지 이 사본을 다른 맥으로 전달하지 말 것 — quarantine 이 붙은 첫 실행에서 '손상되었기 때문에 열 수 없습니다'로 차단된다",
+      "detail": "코드서명 봉인 파손 — /Applications/cysr.app · 추가 0건·수정 1건·누락 0건 (예: Contents/Resources/runtime/python/lib/python3.12/this.py) 이 번들을 브라우저로 배포하면 받는 쪽 첫 실행에서 Gatekeeper 가 '손상되었기 때문에 열 수 없습니다'로 차단한다(공증·staple 은 정상이어도).",
+      "name": "app-seal",
+      "status": "FAIL"
+    },
+    {
+      "action": "복구는 v0.14.30 이상으로 재설치 — 설치기가 .app(또는 설치 폴더)을 통째로 교체하므로 오염 파일이 함께 사라지고 봉인이 자연 복원된다(부분 삭제 불요·권장하지 않음). 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라",
+      "detail": "동봉 런타임 봉인 파손 — /Applications/cysr.app/Contents/Resources/runtime · 추가 0건·변경 1건·누락 0건(예: python/lib/python3.12/this.py) 이 설치본을 그대로 재배포하면 받는 쪽에서 무결성 검증이 깨진다.",
+      "name": "runtime-seal",
+      "status": "FAIL"
+    }
+  ],
+  "summary": {
+    "fail": 2,
+    "ok": 15,
+    "skip": 2,
+    "warn": 0
+  }
+}

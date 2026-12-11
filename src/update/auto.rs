@@ -256,6 +256,12 @@ pub fn recover(json_out: bool) -> i32 {
     }
 }
 
+/// ★1.1.22(cysr-1122-gates-s5-1203 · 설계 §13-9): S0 판정 보고서의 깃발(`facts.n4_relax` 가 JSON `true` 일 때만 켬) — 러너의 S5 「일정 명령 0」
+/// 재확인·S6 임대 갱신을 켜는 유일한 입구. 그 밖(칸 없음·문자열·null) = 꺼짐 = 1.1.21 길. 뮤턴트 G32 = 늘 꺼짐(켬 기기에서 S5 보호가 빠짐).
+pub(crate) fn relax_of(report: &Value) -> bool {
+    report["facts"]["n4_relax"] == Value::Bool(true) && !super::mutant("G32")
+}
+
 /// `--run`(러너 본체).
 pub fn run(json_out: bool, hooks: &check::Hooks) -> i32 {
     let rc = run_inner(json_out, hooks);
@@ -355,6 +361,7 @@ fn run_inner(json_out: bool, hooks: &check::Hooks) -> i32 {
     }
     let tok = guard.token();
     let mut ops = RealOps::new(build_env(dir.clone(), &cfg.channel), tok.render(), cand, env!("CARGO_PKG_VERSION").to_string());
+    ops.n4_relax = relax_of(&report); // ★1.1.22 §13-9: S0 판정의 깃발 = S5·S6 새 확인 여부(같은 스냅샷)
     let mut r = Runner::new(&dir, &tok.txn_id, tok.epoch, &mut ops);
     let o = r.run();
     drop(guard);
@@ -447,6 +454,27 @@ pub fn verify_payload(json_out: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★1.1.22 §13-9(cysr-1122-gates-s5-1203): 러너의 S5·S6 새 확인 = S0 판정 보고서의 깃발(실제 `Facts` 직렬화 칸 이름)이 JSON `true` 일 때만 ·
+    /// 그 밖 = 꺼짐(1.1.21 길) · 자동 러너가 그 값을 `RealOps` 에 넣는다(배선 핀 = `RealOps::new` 와 `Runner::new` 사이 한 줄).
+    /// 뮤턴트 G32(늘 꺼짐 = 켬 기기에서 S5 보호 빠짐) = 붉음.
+    #[test]
+    fn relax_of_reads_s0_flag_and_wires_runner_1122() {
+        let on = super::super::gates::Facts { n4_relax: true, ..Default::default() };
+        assert!(relax_of(&json!({"facts": on})), "Facts 직렬화 칸 = 켬");
+        assert!(!relax_of(&json!({"facts": super::super::gates::Facts::default()})), "Facts 기본 = 꺼짐");
+        for r in [json!({}), json!({"facts": {}}), json!({"facts": {"n4_relax": "true"}}), json!({"facts": {"n4_relax": 1}}), json!({"facts": {"n4_relax": null}}), json!({"n4_relax": true})] {
+            assert!(!relax_of(&r), "꺼짐: {r}");
+        }
+        let src = include_str!("auto.rs");
+        let body = &src[src.find("fn run_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let (a, b, c) = (body.find("let mut ops = RealOps::new(").unwrap(), body.find("ops.n4_relax = relax_of(&report);").expect("배선"), body.find("Runner::new(&dir").unwrap());
+        assert!(a < b && b < c, "RealOps::new → 깃발 → Runner::new 순서");
+        // ★830 m2(변이 N2): 러너 깃발 = S0 판정 스냅샷 **하나뿐** — 판정 뒤 config.json 을 다시 읽어 덮어쓰는 줄이 생기면 붉음.
+        assert_eq!(body.matches("n4_relax").count(), 1, "run_inner 안 n4_relax 대입 = relax_of(&report) 한 곳");
+        assert!(!body.contains("relax_flag("), "run_inner 가 깃발 파일을 다시 읽지 않음(판정과 같은 스냅샷)");
+    }
 
     /// ★후속 3판 ②: 러너 S0 — 윈 + 첫 보류 N7 = 보관소 받기 1회 → 성공 = 다시 판정 · 실패 = 같은 보류 + 사유 · 맥·다른 게이트 보류 = 받기 0.
     /// 뮤턴트 U2-N7FILL(받기 끔 = 3판 전 = 사유 없는 영구 보류) = 적.

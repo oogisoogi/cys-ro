@@ -34,7 +34,7 @@ disable-model-invocation: true
 
 `[[heygen-avatar-render]]`(분당) · `[[voice-clone-elevenlabs]]`(문자당) ·
 `[[media-gen]]` 계열(장/초당) · `[[audio-post]]`(생성 음악) · 업스케일 · 크레딧 차감형 구독 서비스 등 모든 유료 단계.
-무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·HyperFrames 렌더)는 비대상.
+무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·모션그래픽 렌더(motion-graphics-prompt))는 비대상.
 
 ## 출력 계약
 

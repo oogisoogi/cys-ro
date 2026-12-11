@@ -37,6 +37,10 @@ export const DECISION_LOG_KEY = "cys-chat-decisions";
 /** 처리 직전 org.status 왕복 상한(core OBS_MAX_MS 와 같은 값 · 순환 import 를 피해 따로 둠). */
 export const ORG_MAX_MS = 500;
 export const DECISION_LOG_MAX = 50;
+/** (TICKET=cysr-1122-ui-board-1202 D③ · master#973cc5e1) 사람이 띠에서 내린 물음 — 같은 세션이면 앱을 다시 켜도 유지.
+ *  값 = { v:1, sid, surface, items: [열쇠(번호 + 글 해시 · 원문 0자), 마지막 물은 순번][] } · 한 세션 기록만(다른 세션이 내리면 덮음) · 최근 DISMISS_MAX 개. */
+export const DISMISS_KEY = "cys-chat-dismissed";
+export const DISMISS_MAX = 50;
 
 export interface ConfirmDeps {
   invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
@@ -89,7 +93,7 @@ export class ConfirmBook {
   /** 마지막 허락·거절 결과(띠 아래 1줄) */
   notice: string | null = null;
   readonly decisions: DecisionRecord[] = [];
-  /** (s79 · S4-7 · 검증 F7) 사람이 내린 물음(세션이 바뀌면 비움 — 물음 번호가 다시 매겨진다) */
+  /** (s79 · S4-7 · 검증 F7) 사람이 내린 물음(세션이 바뀌면 비움 — 물음 번호가 다시 매겨진다) · (1122 D③) 같은 세션이면 저장소에서 되살림 */
   private dismissed = new Map<string, number>();
 
   constructor(
@@ -105,6 +109,7 @@ export class ConfirmBook {
     this.clearMarks();
     this.scan = { sid, surface, next: 0, end: startOffset };
     this.priorDone = startOffset <= 0;
+    this.loadDismissed(sid, surface); // (1122 D③) 같은 세션의 내림 되살림(다른 세션 기록은 쓰지 않음)
     this.changed();
   }
 
@@ -263,6 +268,7 @@ export class ConfirmBook {
     const last = q.last ?? 0;
     if ((this.dismissed.get(k) ?? -1) >= last) return;
     this.dismissed.set(k, last);
+    this.saveDismissed();
     this.notice = DISMISS_NOTE;
     this.record({ request_id: q.id, decision: "dismiss", at: this.d.now(), outcome: "dismissed" });
     this.changed();
@@ -332,6 +338,30 @@ export class ConfirmBook {
       this.record({ request_id: bound.request_id, decision, at: this.d.now(), outcome });
       this.deciding = false;
       this.changed();
+    }
+  }
+
+  /** (D③) 저장소 → 내림 목록. 세션·좌석이 같을 때만 · 깨짐·없음·읽기 실패 = 메모리만(지금 동작). sid 모름 = 묶을 수 없어 쓰지 않음. */
+  private loadDismissed(sid: string | null, surface: number): void {
+    if (sid === null) return;
+    try {
+      const o = JSON.parse(this.d.store.get(DISMISS_KEY) ?? "null") as { v?: unknown; sid?: unknown; surface?: unknown; items?: unknown } | null;
+      if (!o || o.v !== 1 || o.sid !== sid || o.surface !== surface || !Array.isArray(o.items)) return;
+      for (const it of o.items) if (Array.isArray(it) && typeof it[0] === "string" && typeof it[1] === "number" && Number.isFinite(it[1])) this.dismissed.set(it[0], it[1]);
+    } catch {
+      /* 깨진 기록 = 메모리만 */
+    }
+  }
+
+  /** (D③) 내림 목록 → 저장소(지금 세션 하나 · 최근 DISMISS_MAX 개). 쓰기 실패는 내림을 되돌리지 않는다(메모리엔 남음). */
+  private saveDismissed(): void {
+    const s = this.scan;
+    if (!s || s.sid === null) return;
+    try {
+      const items = [...this.dismissed].slice(-DISMISS_MAX);
+      this.d.store.set(DISMISS_KEY, JSON.stringify({ v: 1, sid: s.sid, surface: s.surface, items }));
+    } catch {
+      /* 메모리만 */
     }
   }
 

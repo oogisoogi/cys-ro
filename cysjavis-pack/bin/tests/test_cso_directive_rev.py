@@ -360,7 +360,7 @@ SAFETY_CLAUSES = {
         ("사이클 경계 조건", "**전부** 충족되면 master 가 ack 를 보내지 못해도 §2 대로 집행한다 — ①데몬이 발화한\n"
                       "  `context.threshold`(60%) 수신 ②안전지점 확인(master 가 게이트·커밋 중간이 아님 · 오너 실시간 입력\n"
                       "  중 아님 · AUTOPILOT_PAUSED 아님) ③저장 상태의 **독립 검증**(checksum 대조·최신 mtime — master 의\n"
-                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach` **1콜**\n"
+                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"` **1콜**\n"
                       "  ★검증자에 ★너 자신(cso)을 지정하지 마라 — 두 가지 이유로 구조적으로 불가능하다. ①호출자==검증자는 동기 호출 중\n"
                       "  블록돼 자기 inbox 의 handshake 에 응답할 시점이 없다(2026-09-17 1회차 교착). 도구가 exit 82\n"
                       "  verifier-collision 으로 거부한다. ②CSO 는 role-capability-gate 의 feed 허용 동사에 reply 가 없어 판정을 낼\n"
@@ -413,7 +413,7 @@ SAFETY_CLAUSES = {
         #   (governance.rs `queue_starve_alert_secs`). 운영자가 "우리 함대는 기아 경보가 꺼져 있다" 고 읽는 문면이었다.
         #   대응은 두 가지뿐이다: 경보 요약의 처방 코드(`remedy=<코드>`)를 사람에게 그대로 전달 · LLM 자동 조치 금지(코드 상수
         #   `REMEDY_LLM_SUFFIX` 와 같은 뜻 — 종전의 '자동 강제배달 금지' 문장과 합쳤다). 한도 경보 항은 **오너 결재 문면 그대로**다(보충 2차):
-        #   본문의 `in_use=0 ∧ age>1800` 또는 `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않고 `alert_eligible` 로 재확인 — 아래
+        #   본문의 `in_use≠1 ∧ age>1800` ∨ `reset<0`(N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4: ≠1 = 0 또는 모름 na) 이면 신규 작업 제한 판단의 근거로 쓰지 않고 `alert_eligible` 로 재확인 — 아래
         #   `QueueStarvedDocContract` 가 그 문장의 낱말(나이 상한 1800 · 재확인 키 · 규칙 모양)을 데몬 코드와 대조한다.
         ("queue.starved 기본값", "`CYS_QUEUE_STARVE_ALERT_SECS` 기본 600초(0=끔)"),
         # ★(0.14.43 · 성찰 1회차 R1F-DOC · S5 M1·m1·m2 · 의식적 재핀) 위 문면이 바뀌었다: ①`remedy=<코드>` 는 0.14.43 데몬만 싣는다(0.14.42 본체에도
@@ -425,7 +425,7 @@ SAFETY_CLAUSES = {
                                  "사람 운영자 전용(depth_high 와 겹쳐도)**"),
         ("queue.starved 사람 운영자 전용 복원", "금지 — 사람 운영자 전용(depth_high 와 겹쳐도)"),
         ("queue.starved 처방 코드가 없으면 blocked_by 전달", "(처방 코드 · 없으면 `blocked_by`)는 master·오너(사람)에게 그대로 전달"),
-        ("한도 경보 낡은 값 읽기(오너 결재 문면)", "`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use=0 ∧ age>1800` 또는 `reset<0` 이면 "
+        ("한도 경보 낡은 값 읽기(오너 결재 문면)", "`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use≠1 ∧ age>1800` ∨ `reset<0` 이면 "
                                     "신규 작업 제한 판단의 근거로 쓰지 않는다 — `cys status --json` 의 `alert_eligible` 로 재확인"),
     ),
     "MASTER_DIRECTIVE.md": (
@@ -457,7 +457,8 @@ SAFETY_CLAUSES = {
         #   #10 백그라운드 없는 CLI 의 600000 전경 예외. 종전 핀은 #1~#3·#6·#7(백그라운드 실행 문구)·#8(`전경 대기 금지`)만 잡았다 — #4·#5·#9·#10 과
         #   #7 의 구 데몬 조건(`--detach` 를 모르면(rc 1))은 어떤 핀도 없었다(가산 · 돌연변이 실측: 그 구절을 지워도 종전 검체는 초록이었다).
         #   내력: GR2-1(detach 기본 · 백그라운드 = 구 데몬 폴백) = #1·#6·#7 · GRR1-1(우선 칸) = #3 — 위 주석과 검체 이름이 내력을 잇는다.
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        # ★(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · 카드 8 · 의식적 재핀) 원작자 0.15.2 와 같이 명령 끝에 `; echo "rc=$?"` — rc 89 를 붉은 줄 대신 숫자로 찍는다(뜻 불변).
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -483,7 +484,8 @@ SAFETY_CLAUSES = {
     # CEO_TEMPLATE 은 MASTER 전문을 바이트 연접한 생성물이다(gen_ceo_template.py) — 배포본에도 같은 문면이 있어야 한다.
     "CEO_TEMPLATE.md": (
         # ★(0.14.43 · H1) 문단 축소 — 뜻 불변 · 의식적 재핀 (MASTER 와 같은 7항 — 생성물이라 문면이 같다 · 대응표는 위 MASTER 주석)
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        # ★(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · 카드 8 · 의식적 재핀) 원작자 0.15.2 와 같이 명령 끝에 `; echo "rc=$?"` — rc 89 를 붉은 줄 대신 숫자로 찍는다(뜻 불변).
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -2462,7 +2464,11 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (+1,185 B 씩 = 「★ 대화 화면 표식」 절 안 표식 꼴 1줄(⟪부서 제안⟫·⟪부서로 올리는 중⟫ — 화면 judge/rail.ts 와 글자 그대로) + 팀 만들기·D7 먼저 제안·promote-check·닫은 뒤 1회 질문 1문단
         #     · P2-DESIGN §5-4·§16-3·§16-4 가 「지침 문장」으로 정한 것 · 새 절 0 · 옛 조항을 줄여 맞추는 것은 이 티켓 밖).
         size = lambda name: os.path.getsize(os.path.join(REAL_DIRECTIVES_DIR, name))   # 실제 파일(전체 검체 재실행이 DIRECTIVES_DIR 을 임시 사본으로 바꿔도 영향 없다)
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57687, "CSO_DIRECTIVE.md 바이트 예산(57,687) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        #   ⑩′ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#54fd45a2 승인 +75 B 안): CSO 57,687 → 57,757(+70 B =
+        #     원작자 0.15.2 카드 8 — CSO 5줄(111·127·258·299·316) 명령 끝 `; echo "rc=$?"` · 짝 = 관문 print_rc_core(f484b05ea) 뒤에만).
+        #   ⑪ 2026-12-07 하향(1.1.22 · TICKET=cysr-1122-v0154-low · N4 · 원작자 0.15.3 U4-FIX1): CSO 57,757 → 57,756(−1 B = 한도 경보 읽기 문장
+        #     `in_use=0` → `in_use≠1`(+2 B) · 「또는」 → 「∨」(−3 B) · 래칫).
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57756, "CSO_DIRECTIVE.md 바이트 예산(57,756) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         #   ⑥ 2026-11-20 상향(1.1.16 · TICKET=cysr-1116-borrow23-1119 · 차용 ③ 가벼운 시작 손잡이 1줄): ④ 문단을 433 → 501 B 로 줄여 쓴 뒤 남는 +68 B — MASTER 86,625 → 86,693 · CEO 102,111 → 102,179
         #   ⑥ 2026-11-20 상향(같은 티켓 · 독립 검증 V-3 · master#afc55645): light 일 때 빠지는 것 4가지 + CSO 여는 명령 + 진실원 = 데몬 — ④ 줄 수 유지(§2 줄 번호 핀) · MASTER 86,949 · CEO 102,435
         #   ⑧ 2026-11-20 통합(TICKET=cysr-1116-integ-1120): b23 ⑥(86,949 / 102,435) + s6 「★ 대화 화면 표식」 +1,185 B(s6 갈래 86,625 → 87,810 · 103,296) —
@@ -2471,8 +2477,12 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     MASTER 88,134 → 88,129 · CEO 103,620 → 103,615(gen_ceo_template --check GREEN · 103615 bytes)
         #   ⑨ 2026-11-27 내림(1.1.21 · TICKET=cysr-1121-ui L ㉠ · master 「같은 절 안에서 상쇄가 기본」): MASTER 88,129 → 88,127 · CEO 103,615 → 103,613
         #     (−2 B 씩 = 「★ 대화 화면 표식」 절 ⟪확인 요청⟫ 줄을 사용자만 정할 세 가지로 좁힘 + 같은 절 낱말 다듬기로 상쇄 · 래칫 = 줄었으니 상한도 내림).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 88127, "MASTER_DIRECTIVE.md 바이트 예산(88,127) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 103613, "CEO_TEMPLATE.md 바이트 예산(103,613) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑩ 2026-12-03 상향(1.1.22 · TICKET=cysr-1122-v0152-pack-1203 · master#9c77b8a2 결정 A 「줄이기 먼저 · 안 되면 상향」): MASTER 88,127 → 89,192 · CEO 103,613 → 104,678
+        #     (+1,065 B 씩 = 원작자 0.15.2 편입 카드 8·9·10 — rc 꼴 6줄 · §12 「종료코드·출력」 1항목 · §1-A 「나누기·합치기·완료」 1항목 ·
+        #     처음 +1,580 B → 두 항목 합치기·§1-A 겹침 빼기 +1,188 B → 독립 검토 R3·R4 문장 좁히기(master#466070a3) +1,065 B · 승인 = 필요한 만큼만 ·
+        #     더 줄이려면 다른 절 뜻을 건드림 · 시작 주입은 +65자뿐).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 89192, "MASTER_DIRECTIVE.md 바이트 예산(89,192) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 104678, "CEO_TEMPLATE.md 바이트 예산(104,678) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""
@@ -3318,8 +3328,8 @@ class ClearGuardFireWiring(unittest.TestCase):
     def test_negative_control_catches_a_dropped_fire(self):
         """음성 대조 — 호출 예 하나에서 --fire 를 지우면 위 검사가 잡는다(검사기가 공허하지 않다)."""
         mutated = self.raw["CSO_DIRECTIVE.md"].replace(
-            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`로 주인",
-            "`cys cycle-agent --role master --verifier worker --detach`로 주인", 1)
+            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"`로 주인",
+            "`cys cycle-agent --role master --verifier worker --detach; echo \"rc=$?\"`로 주인", 1)
         self.assertNotEqual(mutated, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         calls = [c for c in self.CALL_RE.findall(mutated) if "--role" in c or "--verifier" in c]
         self.assertTrue(any("--fire" not in c for c in calls))
@@ -3430,24 +3440,24 @@ class QueueStarvedDocContract(unittest.TestCase):
         self.assertIsNotNone(found, "accounts.rs 의 경보 입력 관측 나이 상한 기본값을 읽지 못했다(측정 불능)")
         secs = int(found.group(1))
         cso = self.body("CSO_DIRECTIVE.md")
-        self.assertIn("`in_use=0 ∧ age>%d`" % secs, cso, "지침의 나이 상한이 코드 기본값(%d초)과 다르다" % secs)
-        # ④ 재확인 키와 판정 규칙의 모양 — `alert_eligible` 을 데몬이 싣고, 규칙이 '사용 중 아님 ∧ 나이 > 상한' 을 거르는 모양이다
+        self.assertIn("`in_use≠1 ∧ age>%d`" % secs, cso, "지침의 나이 상한이 코드 기본값(%d초)과 다르다" % secs)
+        # ④ 재확인 키와 판정 규칙의 모양 — `alert_eligible` 을 데몬이 싣고, 규칙이 '사용 중으로 알려지지 않음(0 또는 모름) ∧ 나이 > 상한' 을 거르는 모양이다(N4)
         self.assertIn('m.insert("alert_eligible".into()', self.accounts, "데몬이 `alert_eligible` 키를 싣지 않는다 — 지침의 재확인 경로가 사라진다")
         # 지침이 가리키는 `cys status --json` 의 좌석 `usage` 쪽 키(좌석 와이어)도 따로 건다 — 위는 `usage.accounts` 행의 삽입 지점이다
         self.assertIn('o.insert("alert_eligible".into(), json!(alert_eligible(live, tri, age, stale_secs)))', self.accounts,
                       "`cys status --json` 좌석 `usage` 의 `alert_eligible` 키가 사라졌다 — 지침이 가리키는 재확인 경로가 끊긴다")
-        self.assertIn("in_use != Some(false) || !(age > stale_secs)", self.accounts, "경보 적격 판정 규칙의 모양이 지침 문장과 달라졌다")
+        self.assertIn("in_use == Some(true) || !(age > stale_secs)", self.accounts, "경보 적격 판정 규칙의 모양이 지침 문장과 달라졌다")
         # ⑤ 두 경보 이름 — 경보 엔진이 `alert.<kind>` 로 내는 종류
         self.assertIn('format!("alert.{}", a.kind)', self.governance, "경보 이름 조립(`alert.<kind>`)이 바뀌었다")
         for kind in ("account_rate", "rate_limit"):
             self.assertIn('kind: "%s".into()' % kind, self.alerts, "경보 엔진이 `%s` 종류를 내지 않는다" % kind)
         # ⑥ 지침 문장 — 결재 문면 전체가 정확히 1번(SAFETY_CLAUSES 와 별개로 여기서도 건다) · 종전의 넓은 문면이 되살아나지 않았다
-        sentence = ("`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use=0 ∧ age>%d` 또는 `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — "
+        sentence = ("`alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use≠1 ∧ age>%d` ∨ `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — "
                     "`cys status --json` 의 `alert_eligible` 로 재확인" % secs)
         self.assertEqual(cso.count(sentence), 1, "오너 결재 문면이 정확히 1번이어야 한다")
         self.assertNotIn("은 상신 말고 관찰", cso, "결재 문면보다 넓은 종전 문면(`in_use=0` 전반 관찰)이 되살아났다")
         # 음성 대조 — 나이 상한을 바꾼 문면은 조항 핀이 잡는다(검사기가 공허하지 않다)
-        wrong = self.raw["CSO_DIRECTIVE.md"].replace("`in_use=0 ∧ age>%d`" % secs, "`in_use=0 ∧ age>600`", 1)
+        wrong = self.raw["CSO_DIRECTIVE.md"].replace("`in_use≠1 ∧ age>%d`" % secs, "`in_use≠1 ∧ age>600`", 1)
         self.assertNotEqual(wrong, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         self.assertIn("한도 경보 낡은 값 읽기(오너 결재 문면)", missing_safety_clauses("CSO_DIRECTIVE.md", wrong))
 

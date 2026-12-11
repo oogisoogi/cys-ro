@@ -6,7 +6,8 @@
 // ★세지 않는 줄: 이름 보고자(화면 밖 master·cso — 앱 좌석이 아니다) · 끝난 좌석(끝남은 상태 4종 밖).
 import { SEAT_STATE_ACT, SEAT_STATE_LABEL, type SeatRowsModel, type SeatState } from "./seatrows";
 import { accountShortLabel, acctKey, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
-import { accountRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
+import { accountRates, scopedRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
+import { calmSev, modelHeader } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208)
 
 export const BOARD_KEY = "cys-status-board";
 /** (1g · master#17b20312) 위치 = 「화면 설정」 「상황판 위치」(위 기본 · 아래) · 펼침 = 기억. */
@@ -25,6 +26,13 @@ export type BoardVariant = "off" | "a" | "b";
 export function boardVariant(raw: string | null): BoardVariant {
   return raw === "0" ? "off" : raw === "2" ? "b" : "a";
 }
+/** (TICKET=cysr-1122-ui-board-1202 E#7 · UXBENCH-1201 #7) 부서 탭 승인 배지 — 상황판이 켜져 있으면 점 하나(수 = 툴팁 · 상황판과 다른 숫자가
+ *  한 막대에 두 번 나오지 않게) · 꺼져 있으면 종전 「⚠N」(수를 볼 곳이 탭뿐). 0 = 없음. */
+export function approveBadge(n: number, variant: BoardVariant): { dot: boolean; text: string; title: string } | null {
+  if (!(n > 0)) return null;
+  const title = `승인 대기 ${n}건`;
+  return variant === "off" ? { dot: false, text: `⚠${n}`, title } : { dot: true, text: "", title: `${title} — 상황판의 ◆ 막힘·「승인 요청」에서 볼 수 있어요` };
+}
 
 export type BoardState = Exclude<SeatState, "exited">;
 export const BOARD_STATES: readonly BoardState[] = ["working", "idle", "blocked", "unknown"];
@@ -36,11 +44,14 @@ export type BoardCounts = Record<BoardState, SeatRef[]>;
 
 export function boardCounts(models: readonly { wsId: number; model: SeatRowsModel }[]): BoardCounts {
   const out: BoardCounts = { working: [], idle: [], blocked: [], unknown: [] };
+  const seen: SeatRef[] = []; // 대기 중 「확인」 꼬리표
   for (const { wsId, model } of models)
     for (const r of [...model.fixed, ...model.groups.flatMap((g) => g.rows)]) {
       if (r.named || r.state === "exited") continue;
-      out[r.state].push({ wsId, sid: r.sid });
+      (r.state === "idle" && r.tag === "확인" ? seen : out[r.state]).push({ wsId, sid: r.sid });
     }
+  // (TICKET=cysr-1122-ui-board-1202 E#5 · UXBENCH-1201 #5) 「대기」 차례 = 「확인」(끝났는데 아직 안 본) 좌석 먼저 — 차례만 바꾼다(수는 그대로).
+  out.idle = [...seen, ...out.idle];
   return out;
 }
 
@@ -53,14 +64,20 @@ export function nextSeat(xs: readonly SeatRef[], prev: number): { seat: SeatRef;
 
 /** (TICKET=cysr-1121-ui J) old = 오래된 값(관측 30분 넘음 · 부트 예열 스냅샷) · dead = 데몬이 판정한 죽은 창(초기화 지남 · 24시간 무관측) ·
  *  ageSecs = 관측 나이(툴팁). 셋 다 생략 가능 — 생략 = 신선(종전 호출 꼴 그대로). */
-type RateRow = { label: string; usedPct: number; resetsAt: number | null; old?: boolean; dead?: boolean; ageSecs?: number };
+type RateRow = { label: string; usedPct: number; resetsAt: number | null; old?: boolean; dead?: boolean; ageSecs?: number; noSource?: boolean };
+/** (TICKET=cysr-1122-ui-board-1202 D⑥ · master#23378bed) 「이 기기에 사용량 원천 없음」 약속 코드 — ⑤ win 좌석(cysd accounts)이 claude 행에 단다. */
+export const NO_SOURCE_CODE = "oauth_no_source";
+/** (D⑥) 툴팁 까닭 한 줄(속말 = 여기만 · 줄 글은 「원천 없음」). */
+const NO_SOURCE_NOTE = "이 컴퓨터에서는 사용량을 읽어 올 곳이 없어요(사용량 숫자는 맥 키체인에서만 읽습니다)";
+/** (D⑥) 「원천 없음」으로 그릴 행 — 코드가 있고 숫자가 없을 때만(죽은 창). 숫자가 보이는 행은 값이 이긴다. */
+const noSrc = (r: RateRow): boolean => r.noSource === true && r.dead === true;
 /** (J · 11-26 윈 제보 「claude 86% · 금 06:00」 = 51시간 전 값이 표시 없이 붉게) 상황판·대화 머리 한도 줄의 「오래됨」 판정 —
  *  펼침 사용량 칸(usagebar freshness)과 **같은 30분 선**(wsusage 의 120초 stale 를 쓰면 가끔만 보고하는 계정이 수 분마다 깜빡인다) +
  *  스냅샷 · 데몬 죽은 창 표지(windowStale). 상황판이 같은 계정을 펼침 칸과 다르게 말하지 않게 하는 것이 목적이다. */
 export function railRateRow(r: WsRateRow): RateRow {
   const dead = r.windowStale === true;
   const old = dead || r.source === "snapshot" || r.ageSecs >= RAIL_STALE_SECS;
-  return { label: r.label, usedPct: r.usedPct, resetsAt: r.resetsAt, old, dead, ageSecs: r.ageSecs };
+  return { label: r.label, usedPct: r.usedPct, resetsAt: r.resetsAt, old, dead, ageSecs: r.ageSecs, ...(r.sourceError === NO_SOURCE_CODE ? { noSource: true } : {}) };
 }
 /** 7d 창 중 가장 높은 값 — 신선한 값이 하나라도 있으면 신선한 것들 중에서(오래된 86% 가 신선한 40% 를 가리지 않게) · 없으면 오래된 것들 중에서. */
 const top7d = (rows: readonly RateRow[]): RateRow | null => {
@@ -79,6 +96,7 @@ const railPct = (r: RateRow): string => (r.dead ? "—" : `${Math.round(r.usedPc
 /** 툴팁 꼬리 — 오래된 값이면 왜 믿으면 안 되는지 한 줄. */
 function staleNote(r: RateRow): string {
   if (!r.old) return "";
+  if (noSrc(r)) return ` · ${NO_SOURCE_NOTE}`; // (D⑥)
   const age = r.ageSecs != null && Number.isFinite(r.ageSecs) ? `${railAge(r.ageSecs)} 관측` : "지난 기록";
   return r.dead ? ` · 오래됨(${age} · 지난 창이라 지금 값이 아닙니다)` : ` · 오래됨(${age} · 지금 값과 다를 수 있습니다)`;
 }
@@ -94,7 +112,7 @@ export function limitLine(rows: readonly RateRow[], _nowSecs: number): string | 
   const top = top7d(rows);
   if (!top) return null;
   // (J) 오래된 값 = 초기화 시각 대신 「오래됨」(시각·나이 = 툴팁) — 216px 에 같은 너비로 든다.
-  if (top.old) return `${railPct(top)} · 오래됨`;
+  if (top.old) return noSrc(top) ? "원천 없음" : `${railPct(top)} · 오래됨`; // (D⑥) 원천 없음 = 숫자 없는 까닭이 「오래됨」이 아니다
   const pct = `${Math.round(top.usedPct)}%`;
   if (top.resetsAt == null || !Number.isFinite(top.resetsAt)) return pct;
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화`;
@@ -123,7 +141,28 @@ export interface AcctLimitRow {
   title: string;
   /** (J) 오래된 값 — 참이면 경고색 없이 흐리게. */
   stale: boolean;
+  /** (TICKET=cysr-usage-fable-bar-1201 A) 둘째 줄 가는 7d 막대 값(%) — 죽은 창이면 0(값 자체가 지난 창). */
+  barPct: number;
+  /** (A) 둘째 줄 모델 스코프 주간 게이지(「Fable 15%」) — 그 계정에 게이지 관측이 없으면 null(줄에 글자 0 = 「데이터 없음」).
+   *  모델 이름은 응답이 준 것 그대로(상수 금지 — wsusage scopedRates 주석). */
+  scoped: { text: string; stale: boolean; title: string } | null;
+  /** (A) 그 계정에 5h 창 관측이 없으면 참 — 상황판 툴팁에 FIVE_HOUR_ABSENT_NOTE 한 줄(그리지는 않는다). */
+  no5h: boolean;
+  /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 사용량 표 칸 — line 을 만드는 같은 자리에서 나눠 준다(표가 글을 다시 쪼개지 않게).
+   *  week = 「78%」(오래됨이면 값만 · 원천 없음이면 「원천 없음」) · reset = 「금 06:00」 · 오래됨이면 「오래됨」 · 모르면 「」. */
+  week: string;
+  reset: string;
+  /** (codex 1R ②) 7일 값이 오래됨(원천 없음은 아님) — 표는 그 칸 안에 「오래됨」을 붙이고 그 칸만 흐린다. */
+  weekOld: boolean;
+  /** 모델 게이지 값이 오래됨 — 같은 규칙(칸별). */
+  scopedOld: boolean;
+  /** 모델 게이지 칸 — 이름(「Fable」) · 글(「99%」) · 경고색용 값(오래됨이면 null). 게이지가 없으면 scopedModel = null. */
+  scopedModel: string | null;
+  scopedValue: string | null;
+  scopedPct: number | null;
 }
+/** (A · 12-01 실측 OAuth five_hour=null · limits[] 에 session 없음 · statusline 도 7d 만) 5h 를 그리지 않는 까닭 한 줄. */
+export const FIVE_HOUR_ABSENT_NOTE = "5시간 한도: 출처가 현재 제공하지 않음";
 /** (TICKET=cysr-1118-ui ② · 박사님 11-22 19:4x 「계정도 하나밖에 안 보인다」) 계정마다 7d 최고 한 줄(관측 전·7d 없는 계정은 빠짐 = accountRates 와 같은 거르기).
  *  차례 = 이름순(값이 바뀌어도 줄이 자리를 바꾸지 않게) · 같은 이름이면 뒤에 번호. 짧은 줄 = 「43% · 금 06:00」(216px 에 이름과 함께 들도록 「초기화」 낱말은 툴팁으로). */
 export function accountLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number): AcctLimitRow[] {
@@ -138,6 +177,19 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     // (J) 신선한 값이 오래된 값보다 먼저 — 같은 신선도 안에서는 종전대로 높은 값.
     if (!cur || (cur.old && !r.old) || (!!cur.old === !!r.old && r.usedPct > cur.usedPct)) best.set(k, r);
   }
+  // (A) 계정마다 모델 스코프 게이지 하나 — 7d 와 같은 고르기(신선한 것 먼저 · 같은 신선도면 높은 값).
+  const scopedBest = new Map<string, { model: string; r: RateRow }>();
+  for (const w of scopedRates([...(accounts ?? [])], nowSecs)) {
+    const r = railRateRow(w);
+    const k = `${w.agent === "?" ? "" : w.agent}:${w.accountId}`;
+    const cur = scopedBest.get(k)?.r;
+    if (!cur || (cur.old && !r.old) || (!!cur.old === !!r.old && r.usedPct > cur.usedPct)) scopedBest.set(k, { model: w.label.replace(/^7d·/, ""), r });
+  }
+  const has5h = new Set(
+    accountRates([...(accounts ?? [])], nowSecs)
+      .filter((w) => w.label === "5h" && Number.isFinite(w.usedPct))
+      .map((w) => `${w.agent === "?" ? "" : w.agent}:${w.accountId}`),
+  );
   const rows = [...best.entries()].map(([key, r]) => {
     const a = byKey.get(key);
     return { key, base: a ? accountShortLabel(a) : "계정", r };
@@ -149,9 +201,41 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     seen.set(base, n);
     const name = n === 1 ? base : `${base} ${n}`;
     const pct = Math.round(r.usedPct);
-    const line = r.old ? `${railPct(r)} · 오래됨` : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
-    return { key, name, pct, line, title: `${name} — ${limitTitle([r], nowSecs) ?? `${pct}%`}`, stale: r.old === true };
+    const line = r.old ? (noSrc(r) ? "원천 없음" : `${railPct(r)} · 오래됨`) : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
+    // (codex 1R ②) 오래된 값의 「오래됨」은 초기화 칸이 아니라 값 칸 안에(weekOld) — 초기화 칸은 좁으면 숨는다.
+    const reset = r.old ? "" : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? "" : resetDayTime(r.resetsAt);
+    const week = r.old ? (noSrc(r) ? "원천 없음" : railPct(r)) : `${pct}%`;
+    const sg = scopedBest.get(key);
+    const scoped = sg
+      ? {
+          text: sg.r.old ? `${sg.model} ${railPct(sg.r)} · 오래됨` : `${sg.model} ${Math.round(sg.r.usedPct)}%`,
+          stale: sg.r.old === true,
+          title: `${sg.model} 주간 한도 ${railPct(sg.r)} 사용${staleNote(sg.r)}`,
+        }
+      : null;
+    return {
+      key,
+      name,
+      pct,
+      line,
+      title: `${name} — ${limitTitle([r], nowSecs) ?? `${pct}%`}`,
+      stale: r.old === true,
+      barPct: r.dead ? 0 : Math.min(100, Math.max(0, r.usedPct)),
+      scoped,
+      no5h: !has5h.has(key),
+      week,
+      reset,
+      scopedModel: sg ? sg.model : null,
+      scopedValue: sg ? (sg.r.old ? railPct(sg.r) : `${Math.round(sg.r.usedPct)}%`) : null,
+      scopedPct: sg && !sg.r.old ? Math.round(sg.r.usedPct) : null,
+      weekOld: r.old === true && !noSrc(r),
+      scopedOld: sg ? sg.r.old === true : false,
+    };
   });
+}
+/** (A) 상황판 계정 줄의 툴팁 — 7d 전문 + 모델 게이지 전문 + (5h 없으면) 까닭 한 줄. 대화 화면 머리(chatLimitRows)는 title 그대로 쓴다. */
+export function boardAcctTitle(r: AcctLimitRow): string {
+  return [r.title, ...(r.scoped ? [r.scoped.title] : []), ...(r.no5h ? [FIVE_HOUR_ABSENT_NOTE] : [])].join("\n");
 }
 
 /** (TICKET=cysr-1118u-chat ①) 대화 화면 머리의 한도 줄 — 작업 화면 상황판(paintBoard)과 **같은 판정**:
@@ -188,12 +272,82 @@ export interface BoardPaintOpts {
   onApprovals?: () => void;
   /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄(accountLimitRows) — **둘 이상일 때만** 계정마다 한 줄로 그린다(하나면 종전 한 줄 그대로). */
   accounts?: readonly AcctLimitRow[];
+  /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면(sidebarcalm.ts) — 「상황판」 머리 없음 · 0 인 수 숨김(말풍선) · 계정 사용량 = 표 한 곳. */
+  calm?: boolean;
 }
 
 /** 상태 수 칸 그리기 — 0 인 상태는 흐리게(누를 수 없음). */
+/** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면의 계정 사용량 표 — 머리 줄(사용량 · 7일 · 모델 · 초기화) + 계정마다 한 줄.
+ *  값 = accountLimitRows 그대로(새 판정 0) · 누르면 종전 펼침 칸(모델별 7d · 출처 · 관측 나이)을 열고 닫는다(o.onToggle). */
+function calmUsageTable(rows: readonly AcctLimitRow[], o: BoardPaintOpts): HTMLElement {
+  // (codex 1R ①②) 바깥 = 누름·컨테이너 · 안 = 격자(칸 폭 = 그 칸에서 가장 긴 글 · 이름 칸만 줄고 말줄임) ·
+  //   숫자·「원천 없음」·「오래됨」은 말줄임하지 않는다 · 오래됨 = 그 칸 안 표시(좁아도 남음) + 그 칸만 흐림.
+  const t = document.createElement("div");
+  t.className = "ws-board-utable";
+  t.setAttribute("role", "button");
+  t.tabIndex = 0;
+  t.setAttribute("aria-expanded", String(!!o.open));
+  const mh = modelHeader(rows.map((r) => r.scopedModel ?? ""));
+  const anyScoped = rows.some((r) => r.scopedModel !== null);
+  if (anyScoped) t.classList.add("has-model"); // 모델 칸이 있을 때만 좁은 막대에서 초기화 칸을 말풍선으로(views.css @container)
+  const grid = document.createElement("div");
+  grid.className = "ws-board-ugrid";
+  const cell = (cls: string, text: string) => {
+    const e = document.createElement("span");
+    e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  /** 값 칸 — 값(말줄임 없음) · 오래됨이면 그 칸 안에 「오래됨」 · 모델이 섞였으면 앞에 모델 이름(따로 된 글 · 흐림). */
+  const valCell = (value: string, sev: string, old: boolean, model: string | null) => {
+    const c = document.createElement("span");
+    if (model) c.setAttribute("aria-label", `${model} ${value}${old ? " 오래됨" : ""}`); // 아주 좁으면 모델 이름 글이 숨는다(views.css) — 읽기 도구엔 남김
+    c.className = `ws-board-uv${old ? " stale" : sev ? " " + sev : ""}`;
+    if (model) c.appendChild(cell("ws-board-umodel", model));
+    c.appendChild(cell("ws-board-uval", value));
+    if (old) c.appendChild(cell("ws-board-uold", "오래됨"));
+    return c;
+  };
+  const head = document.createElement("div");
+  head.className = "ws-board-urow head";
+  head.append(cell("ws-board-uname", `${o.open ? "▾" : "▸"} 사용량`), cell("ws-board-uv", "7일"));
+  if (anyScoped) head.appendChild(cell("ws-board-uv", mh.head));
+  head.appendChild(cell("ws-board-ureset", "초기화"));
+  grid.appendChild(head);
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "ws-board-urow";
+    row.append(cell("ws-board-uname", r.name), valCell(r.week, r.weekOld ? "" : calmSev(r.pct), r.weekOld, null));
+    if (anyScoped) {
+      if (r.scopedModel !== null && r.scopedValue !== null) row.appendChild(valCell(r.scopedValue, calmSev(r.scopedPct), r.scopedOld, mh.mixed ? r.scopedModel : null));
+      else row.appendChild(cell("ws-board-uv", "—"));
+    }
+    row.appendChild(cell("ws-board-ureset", r.reset));
+    row.title = boardAcctTitle(r); // 7d 전문 + 모델 게이지 전문 + (5h 없으면) 까닭 — 종전 계정 줄 말풍선과 같은 글
+    for (const ch of row.children) (ch as HTMLElement).title = row.title; // 줄은 격자에서 상자가 없다(display: contents) — 칸마다 같은 말풍선
+    grid.appendChild(row);
+  }
+  t.appendChild(grid);
+  t.title = `${rows.map(boardAcctTitle).join("\n")}\n${o.open ? "사용량 자세히 접기" : "누르면 사용량 자세히(모델별 7d · 출처 · 관측 나이 · 가장 낡음)"}`;
+  const toggle = (e: Event) => {
+    e.stopPropagation();
+    o.onToggle?.();
+  };
+  t.addEventListener("click", toggle);
+  t.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggle(e);
+    }
+  });
+  return t;
+}
+
 export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts): void {
   const frag = document.createDocumentFragment();
-  if (!o.compact) {
+  const calm = !!o.calm && !o.compact;
+  host.classList.toggle("calm", calm);
+  if (!o.compact && !calm) {
     const head = document.createElement("div");
     head.className = "ws-board-head";
     head.textContent = "상황판";
@@ -201,8 +355,10 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
   }
   const line = document.createElement("div");
   line.className = "ws-board-counts";
+  if (calm) line.title = BOARD_STATES.map((st) => `${SEAT_STATE_LABEL[st]} ${c[st].length}`).join(" · "); // 숨긴 0 도 말풍선에
   for (const st of BOARD_STATES) {
     const n = c[st].length;
+    if (calm && n === 0) continue; // (A+) 0 인 상태는 숨긴다 — 1 이상이 되면 다시 나타난다
     const b = document.createElement("button");
     b.type = "button";
     b.className = `ws-board-n st-${st}${n === 0 ? " zero" : ""}`;
@@ -241,7 +397,9 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     });
     frag.appendChild(ap);
   }
-  if (o.limit && !o.compact) {
+  const calmAccts = calm && (o.accounts?.length ?? 0) >= 1 ? (o.accounts as readonly AcctLimitRow[]) : null;
+  if (calmAccts) frag.appendChild(calmUsageTable(calmAccts, o));
+  if (o.limit && !o.compact && !calmAccts) {
     // (1g) 둘째 줄 = 가장 높은 한도의 막대 + % + 초기화까지 · 누르면 아래 사용량 칸(모델별 7d · 5h · 가장 낡음)을 펼친다.
     const lim = document.createElement("button");
     lim.type = "button";
@@ -256,13 +414,19 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     if (multi) {
       // (TICKET=cysr-1118-ui ②) 계정마다 한 줄 = 이름(넘치면 이름만 말줄임 · 전문 = 툴팁) · 「% · 요일 시각」(줄이지 않음 = 중간 잘림 0)
       lim.classList.add("multi");
-      lim.title = `${multi.map((r) => r.title).join("\n")}\n${o.open ? "사용량 접기" : "사용량 펼치기(모델별 7d · 5h · 가장 낡음)"}`;
+      lim.title = `${multi.map(boardAcctTitle).join("\n")}\n${o.open ? "사용량 접기" : "사용량 펼치기(모델별 7d · 5h · 가장 낡음)"}`;
       const list = document.createElement("span");
       list.className = "ws-board-accts";
       for (const r of multi) {
+        // (TICKET=cysr-usage-fable-bar-1201 A · 박사님 12-01 「Fable 사용량이 안 뜬다 · 막대가 사라졌다」) 계정마다 2줄:
+        //   1줄 = 이름 · 7d % · 초기화(종전 그대로) / 2줄 = 가는 7d 막대 + 모델 게이지(「Fable 15%」).
+        //   막대를 이름 줄에서 뺐던 까닭(216px 이름 말줄임 · 1.1.17)은 줄을 나눠 피한다 — 이름 줄은 그대로.
+        const item = document.createElement("span");
+        item.className = "ws-board-acct-item";
+        item.title = boardAcctTitle(r);
         const row = document.createElement("span");
         row.className = "ws-board-acct-row";
-        row.title = r.title;
+        row.title = item.title;
         // 막대는 빼고(216px 에서 막대가 이름을 말줄임으로 밀어냄 · 실측 「claude-acct2」 → 「claude…」) 높은 값은 글자 색으로(막대와 같은 60·80 문턱).
         if (r.stale) row.classList.add("stale"); // (J) 오래된 값 = 경고색 없이 흐리게(값은 그대로 · 「오래됨」 글)
         else if (r.pct >= 80) row.classList.add("crit");
@@ -274,7 +438,24 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
         txt.className = "ws-board-limit-text";
         txt.textContent = r.line;
         row.append(nm, txt);
-        list.appendChild(row);
+        const sub = document.createElement("span");
+        sub.className = `ws-board-acct-sub${r.stale ? " stale" : ""}`;
+        const track = document.createElement("span");
+        track.className = "cc-tbar-track";
+        const fill = document.createElement("span");
+        // 막대 색 = 7d 값(같은 60·80 문턱) · 오래된 값 = 경고색 없이(회색 — CSS) · 0% = 빈 트랙(트랙은 그린다 = 「0%」와 「없음」이 갈린다).
+        fill.className = `cc-tbar-fill${r.stale ? "" : r.barPct >= 80 ? " crit" : r.barPct >= 60 ? " warn" : ""}`;
+        fill.style.width = `${r.barPct}%`;
+        track.appendChild(fill);
+        sub.appendChild(track);
+        if (r.scoped) {
+          const sc = document.createElement("span");
+          sc.className = `ws-board-scoped-text${r.scoped.stale ? " stale" : ""}`;
+          sc.textContent = r.scoped.text;
+          sub.appendChild(sc);
+        }
+        item.append(row, sub);
+        list.appendChild(item);
       }
       lim.appendChild(list);
     }

@@ -4,7 +4,7 @@
 // 커서가 입력 상자·대체 화면 TUI 중간에 있는 채 끝나면 배너가 그 아래 내용 위에 덮어써졌다.
 import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
-import { bannerRow, exitedBannerSeq, writeExitedBanner, EXITED_BANNER, EXITED_BANNER_ALT_LAST, type ExitTerm } from "./exitbanner";
+import { bannerRow, exitedBannerSeq, writeExitedBanner, exitBannerText, exitFromRow, EXIT_ROW_WAIT_MS, EXITED_BANNER, EXITED_BANNER_ALT_LAST, type ExitTerm } from "./exitbanner";
 
 const main = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
 const view = (lines: string[], cursorY: number) => ({ rows: lines.length, cursorY, line: (y: number) => lines[y] ?? "" });
@@ -61,7 +61,7 @@ describe("v116-exited-banner 배너 문자열", () => {
 });
 
 describe("v116-exited-banner 대체 화면(스크롤백 없음 — 줄바꿈 = 윗줄 영구 손실)", () => {
-  const T = "\x1b[31m[surface exited]\x1b[0m";
+  const T = "\x1b[0;2m[surface exited]\x1b[0m";
   it("가득(마지막 행에 내용) → 마지막 행으로 가서 앞 줄바꿈 1번만(손실 1줄 · opus 1R MINOR-1) · 배너 1회", () => {
     const s = exitedBannerSeq({ ...view(["a", "b", "c", "d"], 1), alt: true });
     expect(s).toBe(`\x1b[r\x1b[4;1H${EXITED_BANNER_ALT_LAST}`);
@@ -141,7 +141,58 @@ describe("v116-exited-banner 배선(main.ts)", () => {
   it("exited 리스너가 writeExitedBanner 로 쓴다 · 커서 자리 직접 배너 쓰기 0", () => {
     const i = main.indexOf("listen(ev.exited_event");
     const body = main.slice(i, main.indexOf("});", i));
-    expect(body.includes("writeExitedBanner(term, trackFilter, snapToBottom)")).toBe(true);
+    expect(body.includes("writeExitedBanner(term, trackFilter, snapToBottom, exit)")).toBe(true); // (cysr-1122-exitcode) 끝 상태 = 목록 줄(exitOfSeat)
     expect(main.includes('"\\r\\n\\x1b[31m[surface exited]')).toBe(false);
+  });
+});
+
+// (TICKET=cysr-1122-ui-board-1202 E#2 · UXBENCH-1201 #2 = 오르카 v1.4.278 #48684) 일부러 닫은 좌석도 빨간 오류처럼 보였다 →
+//   흐린 회색(SGR 2 = 글자색 절반 — 어두운·밝은 테마 둘 다 회색 · 대비 5.15:1 / 3.95:1). 앞 앱이 남긴 색·굵기가 섞이지 않게 0 으로 먼저 푼다.
+describe("1122 E#2 종료 배너 색 = 흐린 회색", () => {
+  it("빨강(31) 0 · 리셋 뒤 흐림(0;2) · 끝에서 속성 풀기", () => {
+    for (const b of [EXITED_BANNER, EXITED_BANNER_ALT_LAST]) {
+      expect(b.includes("\x1b[31m")).toBe(false);
+      expect(b.includes("\x1b[0;2m[surface exited]\x1b[0m")).toBe(true);
+    }
+  });
+});
+
+// ── (TICKET=cysr-1122-exitcode) 정상/비정상 배너 — 끝 코드는 데몬 목록 줄 `exit` 에서 ──
+describe("1122 exitcode — 배너 글 고르기", () => {
+  const gray = EXITED_BANNER; // 지금 판(E#2 회색) 배너 바이트
+  it("정상 0 · null · 키 없음 · 끝나지 않음 · 모양 틀림 = 지금 판 회색 배너와 바이트 같음", () => {
+    for (const row of [
+      { exited: true, exit: { code: 0, signal: null } },
+      { exited: true, exit: null },
+      { exited: true }, // 옛 데몬(키 없음)
+      { exited: false, exit: { code: 3, signal: null } }, // 연결 끊김 사건 · 좌석은 살아 있음
+      { exited: true, exit: { code: "3" } },
+      undefined, // 목록에 좌석 없음(사람이 닫음 · 조회 실패)
+    ]) {
+      const e = exitFromRow(row);
+      expect(`\r\n${exitBannerText(e)}\r\n`).toBe(gray);
+      expect(exitedBannerSeq({ rows: 3, cursorY: 0, line: () => "" }, exitBannerText(e))).toBe(exitedBannerSeq({ rows: 3, cursorY: 0, line: () => "" }));
+    }
+  });
+  it("끝 코드 3 = 노랑 + 쉬운 말 · 센 낱말(오류·실패) 0 · 빨강 0", () => {
+    const t = exitBannerText(exitFromRow({ exited: true, exit: { code: 3, signal: null } }));
+    expect(t).toBe("\x1b[0;33m[surface exited] 이 자리가 예상과 다르게 끝났어요 (끝 코드 3)\x1b[0m");
+    expect(/오류|실패|\x1b\[31m/.test(t)).toBe(false);
+  });
+  it("신호로 끝남 = 노랑 + 신호 이름", () => {
+    expect(exitBannerText(exitFromRow({ exited: true, exit: { code: 1, signal: "SIGKILL" } }))).toBe("\x1b[0;33m[surface exited] 이 자리가 예상과 다르게 끝났어요 (밖에서 멈췄어요 · SIGKILL)\x1b[0m");
+  });
+  it("대체 화면 자리에도 같은 글이 들어간다", () => {
+    const t = exitBannerText({ code: 3, signal: null });
+    expect(exitedBannerSeq({ rows: 3, cursorY: 0, line: (y) => (y === 2 ? "x" : ""), alt: true }, t).endsWith(`\r\n${t}`)).toBe(true);
+  });
+  it("끝 사건이 목록보다 먼저 온다 — 배선은 EXIT_ROW_WAIT_MS 뒤 list_surfaces 1회 → exitFromRow(그 좌석 줄) · 실패 = null", () => {
+    expect(EXIT_ROW_WAIT_MS).toBeGreaterThan(1000); // 데몬 EOF 회수 재시도 1초(seat_proc.rs reap_after_eof)보다 길게
+    const a = main.indexOf("async function exitOfSeat(");
+    const f = main.slice(a, main.indexOf("\n}\n", a));
+    expect(f).toContain("await new Promise((r) => setTimeout(r, EXIT_ROW_WAIT_MS));");
+    expect(f).toContain('invoke("list_surfaces", { socket })');
+    expect(f).toContain("return exitFromRow(r?.surfaces?.find((x) => x.surface_id === sid));");
+    expect(f).toContain("return null;");
   });
 });

@@ -3524,7 +3524,11 @@ fn classify_hook_settings(settings: &std::path::Path, pack: &std::path::Path) ->
     };
     let unregistered: Vec<&cys::pack::DesiredHook> = cys::pack::AWAKENING_HOOKS
         .iter()
-        .filter(|h| !cys::pack::hook_registered_in(&root, h.event, &cys::pack::hook_command_for(pack, h.script)))
+        .filter(|h| {
+            !cys::pack::hook_command_for(pack, h.script)
+                .map(|c| cys::pack::hook_registered_in(&root, h.event, &c))
+                .unwrap_or(false)
+        })
         .collect();
     if unregistered.is_empty() {
         return HookPresence::Installed;

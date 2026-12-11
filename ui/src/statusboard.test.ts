@@ -116,3 +116,19 @@ describe("계정별 한도 줄 — 계정 둘 이상이면 계정마다 한 줄"
     expect(accountLimitRows(same, now).map((r) => [r.name, r.line])).toEqual([["claude", "43% · 금 06:00"], ["claude 2", "5%"]]);
   });
 });
+
+// (TICKET=cysr-1122-ui-board-1202 E#5 · UXBENCH-1201 #5 = 오르카 v1.4.282 Activity inbox 아이디어 · 목록 화면은 기각) 「대기」를 누르면
+//   「확인」(끝났는데 아직 안 본 자리) 꼬리표 좌석부터 — 차례만 바꾼다(같은 무리 안 순서 = 종전 부서 순 → 줄 순 그대로).
+describe("1122 E#5 대기 차례 = 「확인」 먼저", () => {
+  test("확인 꼬리표 좌석이 앞 · 무리 안은 종전 순서 · 다른 상태 목록은 그대로", () => {
+    const a = buildSeatRows([s(1, { dot: "waiting" }), s(2, { dot: "done" }), s(3, { dot: "waiting", statusState: "done" })]);
+    const b = buildSeatRows([s(10, { dot: "waiting" }), s(11, { dot: "done" }), s(12, { dot: "working" })]);
+    const c = boardCounts([{ wsId: 7, model: a }, { wsId: 8, model: b }]);
+    expect(c.idle).toEqual([{ wsId: 7, sid: 2 }, { wsId: 7, sid: 3 }, { wsId: 8, sid: 11 }, { wsId: 7, sid: 1 }, { wsId: 8, sid: 10 }]);
+    expect(c.working).toEqual([{ wsId: 8, sid: 12 }]);
+  });
+  test("확인이 없으면 종전 순서 그대로(수도 같음)", () => {
+    const a = buildSeatRows([s(1, { dot: "waiting" }), s(2, { dot: "waiting" })]);
+    expect(boardCounts([{ wsId: 1, model: a }]).idle).toEqual([{ wsId: 1, sid: 1 }, { wsId: 1, sid: 2 }]);
+  });
+});

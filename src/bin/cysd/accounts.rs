@@ -33,7 +33,7 @@
 //! 잠금 순서 불변식: accounts → (해제) → analytics. 역순 금지(교착).
 //!
 //! ★0.14.43(B3 · 한도 경보 신선도 규칙 — 오너 결재): 경보 입력 = `rate_window_live` ∧ (사용 중 ∨ 관측 나이 ≤ 1800초). 로그인을 바꾼 뒤에도 옛
-//! 계정의 리셋 전 값(99%)이 30분마다 CSO 로 가던 결함의 처방이다. 판정 불가 = 사용 중(실패 방향 = 경보 유지).
+//! 계정의 리셋 전 값(99%)이 30분마다 CSO 로 가던 결함의 처방이다. 판정 불가 = 상한 안에서만 사용 중(1.1.22 N4 · 원작자 0.15.3 U4 — 종전 = 나이와 무관하게 사용 중).
 //! 좌석 신원 표([`seat_identity_view`])가 그 '사용 중'의 재료다 — **락 간선(새 간선 없음 · 겹쳐 쥐지 않는다)**:
 //!   ① `surfaces` 락(좌석 표만 복사 · 파일 IO 없음) → **해제** → ② 폴더별 신원 판독(어떤 락도 쥐지 않은 채 · 60초 하한 캐시 `Daemon::seat_ident_cache` 는
 //!   조회·기록 때만 순간 잡는다 · 캐시 락 안에서 다른 락을 잡지 않는다 · 실판독 `claude_identity_unlocked` 는 종전 규율대로 accounts 락을 순간만) →
@@ -45,7 +45,7 @@
 //! ([`refresh_aliases`] — 60초 하한 · 파일 mtime 이 바뀔 때만 판독 · accounts 락은 하한 판정·저장 때만 순간) 을 끝내고, 락 안에서는 메모리 연산뿐이다(소스 핀 `b1_lock_order_wiring_pins`).
 //!
 //! ★0.14.43(R1F-US · 성찰 1회차 수정): **워치독 스레드는 신원 파일을 열지 않는다**(오너 절대 기준 ③ — 0.14.42 의 경보 점검은 이 경로에서 파일을 열지 않았다). 경보 틱은 **캐시 전용 조회**
-//! ([`seat_identity_view_cached`] — 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None = 판정 불가 = 사용 중 · IO 0 · stat 0)만 쓴다. 캐시(`Daemon::seat_ident_cache`)는 ① 상태줄 보고(`usage.report` 의 귀속 경로가 이미 읽은
+//! ([`seat_identity_view_cached`] — 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None = 판정 불가 · IO 0 · stat 0)만 쓴다 — 판정 불가는 경보에서 상한 안일 때만 사용 중(1.1.22 N4). 캐시(`Daemon::seat_ident_cache`)는 ① 상태줄 보고(`usage.report` 의 귀속 경로가 이미 읽은
 //! 신원을 그대로 싣는다 — 추가 IO 0 · [`note_seat_identity`]) ② RPC 경로의 읽기-통과 조회([`folder_identity`] — 사용량·status·Control Center 호출)가 채운다. 읽기-통과는 캐시 미스일 때 IO **전에** `(now, 옛 값)` 으로
 //! 자리를 찍어(선점) 디스크가 멈춰도 폴더당 60초에 요청 하나만 묶인다. 알려진 프로필 폴더 열거(홈·`~/.cys` 의 `read_dir`)도 같은 캐시에 60초 하한·같은 선점 꼴로 둔다([`enumerated_profile_dirs`]).
 //! 신원 파일은 있는데(메타 성공) 이번 판독·파싱만 실패하면 직전 신원을 **한 주기만** 더 쓰고(연속 실패면 '읽지 못함'), `current_profiles` 는 이번에 신원을 **읽지 못한**(판독 실패가 유예 뒤까지 이어졌거나 처음 보는 폴더를 다른 요청이 아직
@@ -1826,6 +1826,29 @@ fn current_targets(_daemon: &Arc<Daemon>) -> Result<Vec<ProbeTarget>, String> {
     Ok(probe_targets(&mut AccountsState::default(), &home, &dirs))
 }
 
+/// ★1.1.22 D⑥(TICKET=cysr-1122-win-1202): Claude Code OAuth 토큰을 꺼내는 원천(키체인 · `security`)은 **맥에만** 있다.
+/// 윈도우 1.1.16~1.1.21 은 이 가드가 없어 주기마다 `security` 를 띄우려다 「program not found」 로 원천 소실을 찍었다
+/// (윈 1.1.21 실기 cysd.log 2줄 · 사용량 띠 「claude — · 오래됨」). 맥 밖에서는 프로브를 아예 돌리지 않고,
+/// 값이 없는 claude 행에 [`OAUTH_NO_SOURCE`] 를 단다(agy 행의 `source_error` 와 같은 꼴 · 표시 문구는 화면 몫).
+/// 윈 자격 파일(`.credentials.json`)을 읽어 숫자를 살리는 길은 이 파일의 원칙(자격증명 파일은 읽지 않는다)대로 열지 않는다.
+pub(crate) const OAUTH_KEYCHAIN_SOURCE: bool = cfg!(target_os = "macos");
+/// 「이 기기에는 claude 사용량 원천이 없다」 — 맥 밖 ∧ 그 행에 다른 원천(상태줄 등)의 값이 없을 때만.
+pub(crate) const OAUTH_NO_SOURCE: &str = "oauth_no_source";
+
+/// 행에 실을 `source_error` — 저장된 고장 표기가 있으면 그대로, 없으면 맥 밖의 값 없는 claude 행만 [`OAUTH_NO_SOURCE`].
+/// 읽는 때 판정(상태에 쓰지 않음) — 상태줄 값이 들어오는 순간 저절로 사라진다(값이 이긴다).
+fn row_source_error(provider: &str, stored: Option<&str>, has_value: bool, keychain_source: bool) -> Option<String> {
+    if let Some(s) = stored {
+        return Some(s.to_string());
+    }
+    (provider == "claude" && !keychain_source && !has_value).then(|| OAUTH_NO_SOURCE.to_string())
+}
+
+/// 맥 밖에서 프로브를 건너뛸 때 기동 1회 찍는 줄(되풀이 소음 0).
+fn oauth_no_source_line() -> String {
+    format!("[cysd] oauth-usage: 이 기기({})에는 키체인 원천이 없어 조회하지 않는다 — claude 사용량은 상태줄 원천만", std::env::consts::OS)
+}
+
 /// 키체인에서 Claude Code OAuth 액세스 토큰. **반환값을 로그에 찍지 마라.**
 /// 서비스명은 [`keychain_service_for`]가 정한다(프로필마다 항목이 따로 있다).
 async fn keychain_token(service: &str) -> Result<String, String> {
@@ -1889,6 +1912,10 @@ fn oauth_lost_line(e: &str) -> String {
 /// ⛔출력에는 값(%·리셋 시각)만 싣는다. 토큰은 어떤 경로로도 나가지 않는다.
 /// 반환 = 프로세스 종료코드(0 = 모든 계정 정상 · 1 = 한 계정이라도 원천 소실 또는 대상 0).
 pub async fn oauth_probe_report() -> i32 {
+    if !OAUTH_KEYCHAIN_SOURCE {
+        eprintln!("{}", oauth_no_source_line());
+        return 1;
+    }
     let now = crate::state::now_epoch();
     let targets = match dirs::home_dir() {
         Some(home) => {
@@ -1946,6 +1973,10 @@ pub async fn oauth_probe_report() -> i32 {
 /// 그대로 살아 있고, 프로브 유래 행은 나이가 자라 자연히 stale로 강등된다. 시끄럽게 굴 이유가 없다.
 /// ★대상은 매 바퀴 다시 연다 — 부트 뒤 새 프로필이 생기거나 로그인이 바뀌어도 따라간다.
 pub fn spawn_claude_oauth_probe(daemon: Arc<Daemon>) {
+    if !OAUTH_KEYCHAIN_SOURCE {
+        eprintln!("{}", oauth_no_source_line());
+        return;
+    }
     tokio::spawn(async move {
         let mut backoff: ProbeBackoff = HashMap::new();
         let mut lost_targets = false;
@@ -1987,6 +2018,12 @@ const PREDICT_FRESH_SECS: f64 = 600.0;
 /// 로그아웃·신원 파일 없음(신원 없음 **확정**)은 읽지 못한 것이 아니다 — '이 계정의 폴더가 아니다'로 세어 그 계정의 다른 폴더가 없으면 `[]` 이다(보정).
 /// 좌석 신원 표·알려진 프로필 폴더 신원 표·별명 표 갱신(전부 파일 IO)은 **accounts 락을 잡기 전에** 만든다.
 pub fn local_json(daemon: &Arc<Daemon>, now: f64) -> Value {
+    local_json_with(daemon, now, OAUTH_KEYCHAIN_SOURCE)
+}
+
+/// [`local_json`] 본체 — `keychain_source` = 이 기기에 claude OAuth 키체인 원천이 있는가(운영 = [`OAUTH_KEYCHAIN_SOURCE`] ·
+/// 시험은 맥에서도 맥 밖 꼴을 재려고 넘긴다).
+fn local_json_with(daemon: &Arc<Daemon>, now: f64, keychain_source: bool) -> Value {
     let view = seat_identity_view_at(daemon, now);
     let stale_secs = account_alert_stale_secs();
     let home = account_home();
@@ -2053,7 +2090,8 @@ pub fn local_json(daemon: &Arc<Daemon>, now: f64) -> Value {
                         "stale_reason": rate_window_stale_reason(g.resets_at, g.updated_at, now),
                     })).collect::<Vec<_>>(),
                     // null = 경로 고장 없음(관측 전이거나 정상). 값 = 그 경로가 지금 고장(예: agy_http_403).
-                    "source_error": v.source_error,
+                    // ★1.1.22 D⑥: 맥 밖의 값 없는 claude 행 = `oauth_no_source`(읽는 때 판정 · [`row_source_error`]).
+                    "source_error": row_source_error(&v.key.provider, v.source_error.as_deref(), !v.rate.is_empty() || !v.scoped.is_empty(), keychain_source),
                     // ★0.14.43(B3) 가산 키 — true/false/null(판정 불가) · 경보 입력의 관측 시각(없으면 null).
                     "in_use": in_use,
                     "rate_observed_at": input.map_or(Value::Null, |i| json!(i.at)),
@@ -2516,7 +2554,7 @@ pub(crate) fn folder_identity(daemon: &Arc<Daemon>, home: Option<&Path>, folder:
 /// 폴더의 현재 신원 **상태**([`FolderWho`]) — **읽기-통과**: 60초 하한 캐시 → 미스면 락 없이 신원 파일을 확인한다(`claude_identity_probe` — stat + mtime 캐시 · FIFO 등 일반 파일이 아니면 열지 않는다).
 /// 캐시 락은 조회·기록 때만 순간 잡는다(그 안에서 다른 락을 잡지 않는다).
 /// ★R1F-US(M-1·③) **선점**: 미스(항목 없음·만료·시계 역행)면 IO **전에** `(now, 옛 값)` 으로 자리를 찍는다(`refresh_aliases` 와 같은 꼴) — 디스크가 멈춰도 그 폴더는 60초에 요청 하나만 묶이고, 그동안 다른 호출은 옛 값을
-/// 받는다(처음 보는 폴더는 `Unread` = '아직 모름' = 판정 불가 = 사용 중 — 신원 없음 확정(`NoLogin`)이 아니다).
+/// 받는다(처음 보는 폴더는 `Unread` = '아직 모름' = 판정 불가 — 신원 없음 확정(`NoLogin`)이 아니다 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4).
 /// ★R1F-US(m-2·ⓐ) **일시 실패 내성**: 신원 파일은 있는데(메타 성공) 이번 판독·파싱만 실패했으면 직전 신원을 **한 주기(60초)만** 더 쓴다(`Known` 유지) — 연속 실패가 이어지면 다음 주기에는 `Unread`(무한 연장 없음).
 /// 파일이 없어졌거나 `oauthAccount` 가 없는 것(신원 없음 **확정**)은 즉시 `NoLogin` — 읽지 못한 것이 아니다(보정).
 pub(crate) fn folder_identity_state(daemon: &Arc<Daemon>, home: Option<&Path>, folder: &str, now: f64) -> FolderWho {
@@ -2547,7 +2585,7 @@ pub(crate) fn folder_identity_state(daemon: &Arc<Daemon>, home: Option<&Path>, f
     state
 }
 
-/// ★R1F-US(M-1·①) **판독 금지** 조회 — IO 0 · stat 0(캐시 락 한 번 · 메모리뿐). 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None(= 판정 불가 = 사용 중으로 취급 — 실패 방향은 경보 유지).
+/// ★R1F-US(M-1·①) **판독 금지** 조회 — IO 0 · stat 0(캐시 락 한 번 · 메모리뿐). 항목이 있으면 **만료됐어도 마지막 값**, 없으면 None(= 판정 불가 — 경보는 관측 나이가 상한 안일 때만 사용 중으로 친다 · 1.1.22 N4).
 /// 워치독(경보 틱)이 부르는 신원 표는 이것만 쓴다. 캐시에 쓰지 않는다(계측·항목 무변).
 fn peek_folder_ident(daemon: &Arc<Daemon>, folder: &str) -> Option<String> {
     peek_folder_state(daemon, folder).account().map(str::to_string)
@@ -2624,7 +2662,7 @@ pub(crate) fn seat_identity_view_in(daemon: &Arc<Daemon>, home: Option<&Path>, n
     assemble_seat_view(rows, by_folder)
 }
 
-/// ★R1F-US(M-1) **캐시 전용** 신원 표 — 워치독(경보 틱) 전용. 파일을 열지도 stat 하지도 않는다(IO 0): 폴더마다 [`peek_folder_ident`] 로 캐시의 **마지막 값**(만료됐어도)을 쓰고 항목이 없으면 None(= 판정 불가 = 사용 중)이다.
+/// ★R1F-US(M-1) **캐시 전용** 신원 표 — 워치독(경보 틱) 전용. 파일을 열지도 stat 하지도 않는다(IO 0): 폴더마다 [`peek_folder_ident`] 로 캐시의 **마지막 값**(만료됐어도)을 쓰고 항목이 없으면 None(= 판정 불가 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4)이다.
 /// 락 순서: surfaces(복사만) → 해제 → 캐시 락(순간 · 메모리뿐) — 겹쳐 쥐는 락 쌍이 없다. 캐시를 채우는 것은 상태줄 보고와 RPC 의 읽기-통과 조회다 · 이 함수는 캐시에 쓰지도 않는다(계측·항목·prune 무변).
 pub fn seat_identity_view_cached(daemon: &Arc<Daemon>) -> SeatIdentityView {
     let Some(rows) = collect_seat_rows(daemon) else {
@@ -2680,7 +2718,7 @@ fn assemble_seat_view(rows: Vec<SeatRow>, by_folder: BTreeMap<String, Option<Str
     }
 }
 
-/// ★순수: 이 계정이 **지금 쓰이는가**(계정 축 `in_use`) — Some(true)/Some(false)/None(판정 불가). 판정 불가는 경보 쪽에서 '사용 중'으로 읽는다.
+/// ★순수: 이 계정이 **지금 쓰이는가**(계정 축 `in_use`) — Some(true)/Some(false)/None(판정 불가). 판정 불가는 경보 쪽에서 관측 나이가 상한 안일 때만 '사용 중'으로 읽는다(1.1.22 N4 · [`alert_eligible`]).
 ///   · claude: 현재 신원이 이 계정인 살아 있는 claude 좌석이 있으면 Some(true)(다른 좌석이 모름이어도 — 참이 이긴다). 없고 살아 있는 claude 좌석 중
 ///     폴더 미상 또는 신원 판독 실패가 하나라도 있으면 **모든 claude 계정에 None**. 전부 판독됐고 아무도 이 계정이 아니면 Some(false) ·
 ///     살아 있는 claude 좌석이 0개여도 Some(false).
@@ -2729,8 +2767,10 @@ pub fn seat_in_use(rate_account: Option<&str>, current: Option<&str>, alive: boo
     seat_in_use_tri(rate_account, current, alive, is_claude) != Some(false)
 }
 
-/// ★순수: 경보 적격 = `live` ∧ (`in_use != Some(false)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
-/// 판정 불가(`None`)는 사용 중으로 본다 · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(둘 다 경보를 지우는 쪽으로 오판하지 않는다).
+/// ★순수: 경보 적격 = `live` ∧ (`in_use == Some(true)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
+/// 사용 중 「모름」(`None`)은 상한 안에서만 적격(★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 `in_use != Some(false)` 는 모름을 사용 중으로
+/// 쳐서 몇 시간 된 값이 REMIND 마다 새 경보로 다시 나갔다) · CSO 지침이 이 규칙을 `in_use≠1 ∧ age>1800` 으로 적는다(test_cso_directive_rev.py 핀) ·
+/// 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(경보를 지우는 쪽으로 오판하지 않는다).
 pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f64) -> bool {
     if !live {
         return false;
@@ -2738,7 +2778,7 @@ pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f6
     if stale_secs <= 0.0 {
         return true;
     }
-    in_use != Some(false) || !(age > stale_secs)
+    in_use == Some(true) || !(age > stale_secs)
 }
 
 /// 계정 축 경보 입력 한 행(창 단위) — `rate_window_live` 인 창만 행이 된다. `eligible=false` 인 행이 '신선도 규칙으로 빠진' 창이다.
@@ -3784,6 +3824,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// ★1.1.22 D⑥(TICKET=cysr-1122-win-1202 · master#a1d30f37 약속) — 맥 밖(키체인 원천 없음)에서는 **값 없는 claude 행에만**
+    /// `source_error = "oauth_no_source"` · 다른 원천(상태줄)의 값이 든 행 = 없음(값이 이김) · claude 밖 행 = 없음 ·
+    /// 맥 = 지금 그대로(필드 값 null). `cys usage-accounts --json` 꼴 변화 = 그 행의 `source_error` 하나뿐(스냅샷 대조).
+    #[test]
+    fn oauth_no_source_marks_only_valueless_claude_rows_off_mac() {
+        let dir = tmp("daemon-nosrc");
+        let d = crate::state::Daemon::new(dir.join("cysd.sock"));
+        let view = |provider: &str, id: &str, rate: Vec<RateWindow>, source: &str| AccountView {
+            key: AccountKey { provider: provider.into(), account_id: id.into() },
+            label: format!("{id}@example.invalid"),
+            plan: None,
+            profiles: BTreeSet::new(),
+            updated_at: if rate.is_empty() { 0.0 } else { crate::state::now_epoch() },
+            rate,
+            source: source.into(),
+            adapter: true,
+            scoped: Vec::new(),
+            source_error: None,
+        };
+        {
+            let mut st = d.accounts.lock().unwrap();
+            for v in [
+                view("claude", "nosrc-empty", Vec::new(), ""),
+                view("claude", "nosrc-status", vec![RateWindow { label: "5h".into(), used_pct: 12.0, resets_at: None }], "statusline"),
+                view("codex", "nosrc-codex", Vec::new(), ""),
+            ] {
+                st.views.insert(v.key.clone(), v);
+            }
+        }
+        let now = crate::state::now_epoch();
+        let pick = |rows: &Value, id: &str| {
+            rows.as_array().unwrap().iter().find(|r| r["account_id"] == id).cloned().unwrap_or_else(|| panic!("행 {id} 없음: {rows}"))
+        };
+        let mac = local_json_with(&d, now, true);
+        let off = local_json_with(&d, now, false);
+        for id in ["nosrc-empty", "nosrc-status", "nosrc-codex"] {
+            assert!(pick(&mac, id)["source_error"].is_null(), "맥(키체인 원천 있음)은 지금 그대로여야: {}", pick(&mac, id));
+        }
+        assert_eq!(pick(&off, "nosrc-empty")["source_error"], OAUTH_NO_SOURCE, "맥 밖 값 없는 claude 행에 원천 없음 표기가 없다");
+        assert!(pick(&off, "nosrc-status")["source_error"].is_null(), "상태줄 값이 든 행에 원천 없음 표기(값이 이겨야)");
+        assert!(pick(&off, "nosrc-codex")["source_error"].is_null(), "claude 밖 행에 표기");
+        // 스냅샷: 맥 꼴에 그 한 칸만 바꾸면 맥 밖 꼴과 같아야 한다(다른 키·값 변화 0).
+        let mut expect = mac.clone();
+        for r in expect.as_array_mut().unwrap() {
+            if r["account_id"] == "nosrc-empty" {
+                r["source_error"] = json!(OAUTH_NO_SOURCE);
+            }
+        }
+        assert_eq!(expect, off, "맥 밖 출력 꼴이 source_error 한 칸 밖에서도 달라졌다");
+        // 저장된 고장 표기(예: agy 꼴)는 그대로 이긴다.
+        assert_eq!(row_source_error("claude", Some("x_err"), false, false).as_deref(), Some("x_err"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn agy_rows(d: &Arc<Daemon>) -> Vec<Value> {
         let now = crate::state::now_epoch();
         local_json(d, now)
@@ -4783,9 +4877,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
 
-        /// 판정 불가 = 사용 중: 좌석 폴더의 신원 파일이 사라져 읽을 수 없으면(결측 ≠ 미사용) +1801초에도 경보를 유지한다(진짜 한도 경보를 지우는 쪽으로 오판하지 않는다).
+        /// 신원 판독 불가(사용 중 모름): 상한(1800초) 안에서는 경보를 유지하고, 상한을 넘으면 다시 내지 않고 `stale` 로 1회 해소한다
+        /// (★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 — 종전 핀은 +1801초에도 REMIND 를 다시 냈다 = 몇 시간 된 값이 30분마다 새 경보).
         #[test]
-        fn b3_unreadable_identity_keeps_the_account_alert() {
+        fn b3_unreadable_identity_account_alert_resolves_stale_past_the_limit() {
             let (d, dir, home, f) = b3_fixture("s3");
             let cfg = crate::alerts::AlertConfig::default();
             let mut fired: HashMap<String, f64> = HashMap::new();
@@ -4801,8 +4896,8 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&d, &mut fired, &cfg, t0 + dt);
             }
-            assert_eq!(account_alerts(&d, seq0, KEY_A), 2, "신원 판독 불가인데 +1801초에 A 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&d, seq0).is_empty(), "판정 불가 계정에 해소 알림이 나갔다");
+            assert_eq!(account_alerts(&d, seq0, KEY_A), 1, "사용 중 모름 ∧ 상한 밖 값이 REMIND 로 다시 나갔다");
+            assert_eq!(b3_resolved(&d, seq0), vec![(KEY_A.to_string(), "stale".to_string())], "상한 밖이 된 키는 stale 로 1회 해소돼야 한다");
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
         }
@@ -4828,7 +4923,7 @@ mod tests {
             assert_eq!(account_alerts(&d2, seq0, KEY_A), 0, "사용 중이 아닌 2시간 전 복원값이 발화했다");
             assert!(b3_resolved(&d2, seq0).is_empty(), "발화한 적 없는 키에 해소 알림이 나갔다");
             let _seat = b3_seat(&d2, "worker-b3-r", "claude", Some(&f));
-            // ★R1F-US: 워치독은 캐시만 본다 — 좌석 폴더의 현재 신원(A)을 읽기-통과 조회로 먼저 실어, '일치하는 좌석이 있어서 발화'를 검체가 계속 본다(캐시가 비었어도 판정 불가 = 사용 중이라 발화는 하지만 이유가 다르다).
+            // ★R1F-US: 워치독은 캐시만 본다 — 좌석 폴더의 현재 신원(A)을 읽기-통과 조회로 먼저 실어, '일치하는 좌석이 있어서 발화'를 검체가 계속 본다(캐시가 비었어도 이 값은 상한 안이라 판정 불가로도 발화는 하지만 이유가 다르다 · 1.1.22 N4).
             assert_eq!(seat_identity_view_in(&d2, Some(&home), t0 + 30.0).current_for(_seat.id), Some("u-b3-a"), "전제: 좌석 폴더의 현재 신원이 캐시에 실렸다");
             crate::governance::check_alerts_with(&d2, &mut fired, &cfg, t0 + 31.0);
             assert_eq!(account_alerts(&d2, seq0, KEY_A), 1, "그 계정을 쓰는 좌석이 있는데 복원값이 발화하지 않았다");
@@ -4964,7 +5059,10 @@ mod tests {
             assert!(e(true, Some(false), 1799.0, 1800.0));
             assert!(e(true, Some(false), 1800.0, 1800.0), "관측 나이 ≤ 1800 — 경계는 적격");
             assert!(!e(true, Some(false), 1801.0, 1800.0), "미사용 ∧ 1801초 → 부적격");
-            assert!(e(true, None, 99_999.0, 1800.0), "판정 불가 = 사용 중 — 나이와 무관하게 적격");
+            // ★N4(TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 · 판정표 부록 A A6 ①): 사용 중 「모름」 은 상한 안에서만 적격 — 상한 밖 옛 값이
+            //   REMIND 마다 새 경보처럼 다시 나가던 결함(종전 핀: 「판정 불가 = 사용 중 — 나이와 무관하게 적격」).
+            assert!(!e(true, None, 99_999.0, 1800.0), "사용 중 모름 ∧ 상한 밖 → 부적격");
+            assert!(e(true, None, 1800.0, 1800.0), "사용 중 모름이어도 상한 안이면 적격(새 값의 첫 경보는 그대로)");
             assert!(e(true, Some(true), 99_999.0, 1800.0), "사용 중이면 나이와 무관하게 적격");
             assert!(e(true, Some(false), f64::NAN, 1800.0), "비유한 나이는 '넘지 않음' — 경보를 지우는 쪽으로 오판하지 않는다");
             assert!(e(true, Some(false), -5.0, 1800.0), "시계 역행(음수 나이)도 적격");
@@ -5103,7 +5201,7 @@ mod tests {
         }
 
         /// FIFO 신원 파일(읽으면 막히는 파일)을 가진 **좌석 폴더**가 신원 표·계정 조회(`local_json`)·경보 틱을 세우지 않는다(R4-F2 패턴 — 새 경로도 덮는다).
-        /// 신원 판독 불가 = 판정 불가 = 사용 중이므로 +1801초에도 A 경보는 발화한다(지우는 쪽 오판 금지).
+        /// 신원 판독 불가 = 판정 불가 — +1801초(상한 밖)에는 A 경보를 내지 않는다(★N4 · TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4 · 종전: 판정 불가 = 사용 중이라 발화).
         #[cfg(unix)]
         #[test]
         fn b3_fifo_identity_in_a_seat_folder_blocks_nothing() {
@@ -5136,7 +5234,8 @@ mod tests {
             assert_eq!(v.claude_folders, vec![(ff.to_string_lossy().into_owned(), None)], "FIFO 신원은 판독 실패(None)여야 한다");
             assert_eq!(account_in_use("claude", "u-b3-a", &v), None);
             assert_eq!(rows_len, Some(1), "계정 조회가 행을 내지 못했다");
-            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (true, 1), "판정 불가인데 +1801초 A 경보가 발화하지 않았다");
+            // ★N4(TICKET=cysr-1122-v0154-low · 원작자 0.15.3 U4): FIFO 가 틱을 막지 않는 것(위 recv_timeout)은 그대로 · 사용 중 모름 ∧ +1801초 = 발화 안 함(종전 (true, 1)).
+            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (false, 0), "사용 중 모름 ∧ 상한 밖인데 A 경보가 발화했다");
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
         }
@@ -5274,7 +5373,7 @@ mod tests {
                 let body = src.split(head).nth(1).unwrap_or_else(|| panic!("{head} 소실"));
                 body[..body.find("\n}\n").unwrap_or_else(|| panic!("{head} 끝"))].to_string()
             };
-            let lj = func("pub fn local_json(");
+            let lj = func("fn local_json_with("); // ★1.1.22 D⑥: 본체가 local_json_with 로 옮겨 감(local_json = 얇은 감쌈)
             let view = lj.find("seat_identity_view_at(").expect("local_json 이 신원 표를 만들지 않는다");
             let lock = lj.find("daemon.accounts.lock()").expect("local_json 의 accounts 락");
             assert!(view < lock, "local_json 이 accounts 락을 잡은 **뒤에** 신원 표를 만든다(파일 IO 가 락 안)");
@@ -5878,7 +5977,7 @@ mod tests {
                 let body = src.split(head).nth(1).unwrap_or_else(|| panic!("{head} 소실"));
                 body[..body.find("\n}\n").unwrap_or_else(|| panic!("{head} 끝"))].to_string()
             };
-            let lj = func("pub fn local_json(");
+            let lj = func("fn local_json_with("); // ★1.1.22 D⑥: 본체가 local_json_with 로 옮겨 감(local_json = 얇은 감쌈)
             let lock = lj.find("daemon.accounts.lock()").expect("local_json 의 accounts 락");
             for pre in ["seat_identity_view_at(", "known_profile_identities(", "refresh_aliases("] {
                 let at = lj.find(pre).unwrap_or_else(|| panic!("local_json 이 {pre} 를 부르지 않는다"));
@@ -6585,7 +6684,7 @@ mod tests {
         }
 
         /// 캐시가 데워진 뒤에는 읽기-통과 스냅샷과 캐시 전용 스냅샷이 **같은 입력**을 낸다(좌석 축·계정 축 값·메타 · 붙들 키) — 두 진입점이 갈라지지 않는다.
-        /// 계정 B(좌석이 쓰지 않는 로그인 · 관측 3000초 전 97%)는 신선도 규칙으로 빠져 붙들 키가 된다 — 캐시가 비었다면(= 신원을 몰랐다면) B 는 '판정 불가 = 사용 중'으로 적격이 되어 두 스냅샷이 갈라진다.
+        /// 계정 B(좌석이 쓰지 않는 로그인 · 관측 3000초 전 97%)는 신선도 규칙으로 빠져 붙들 키가 된다 — 캐시가 비었다면(= 신원을 몰랐다면) B 는 판정 불가가 되는데, 1.1.22 N4 부터 판정 불가도 상한(1800초) 밖이면 부적격이라 이 갈림은 더 생기지 않는다(종전 = '판정 불가 = 사용 중'으로 적격이 되어 갈라졌다).
         #[test]
         fn r1f_cached_and_read_through_snapshots_agree_once_the_cache_is_warm() {
             let (d, dir, home, f) = b3_fixture("r1p");

@@ -351,7 +351,17 @@ export function replyErrorMsg(err: string): string {
 
 /** 사람이 「이 물음은 끝났어요」로 내린 물음의 열쇠(번호 + 글 — 같은 번호에 다른 글이 오면 다른 물음). */
 export function dismissKey(q: Question): string {
-  return `${q.id}\u0000${q.text}`;
+  return `${q.id}\u0000${textHash(q.text)}`; // (1122 D③) 글 = 짧은 해시(저장소에 남겨도 원문 0자)
+}
+
+/** (TICKET=cysr-1122-ui-board-1202 D③) 물음 글의 짧은 해시(FNV-1a 32비트 · 16진 8자) — 같은 번호 다른 글을 가르는 데만 쓴다(원문 복원 불가). */
+export function textHash(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
 }
 
 /** 사람이 내린 물음을 뺀 열린 물음(마스터에게는 아무것도 보내지 않음 · 화면 쪽 내림만).

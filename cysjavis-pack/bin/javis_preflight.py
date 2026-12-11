@@ -354,7 +354,6 @@ VIDEO_SKILLS = [
 # 프로젝트-로컬 설치한다(글로벌 아님). 그래서 preflight가 자동 실행하지 않고(엉뚱한 cwd
 # 오염 방지) 영상 작업 폴더에서 사람이 1회 실행하는 단계로 안내한다(드리프트 방지·정직성).
 VIDEO_VENDOR_COMMANDS = [
-    "npx skills add heygen-com/hyperframes   # HyperFrames 모션그래픽 15종",
     "npx skills add elevenlabs/skills        # ElevenLabs 음성",
     "gh skill install heygen-com/skills heygen-video   # HeyGen(선택)",
 ]
@@ -767,6 +766,12 @@ HOOK_TIMEOUT_S = {
     #   (초과 시 출력이 폐기되고 도구는 정상 권한 흐름으로 간다) 훅이 좌석을 붙잡지 않게 하는
     #   상한이다 — 그래서 넉넉하되 무한이 아니어야 한다.
     ("role-capability-gate.sh", "PreToolUse"): 15,
+    # ★1.1.22 TICKET=cysr-1122-slowhooks F3: 미선언 = 하네스 기본 600초 — 느린 기기(윈 python 기동 초~분)에서 Bash·편집
+    #   한 번이 그만큼 붙잡힌다. 둘 다 fail-open 넛지·경고라 잘려도 빠지는 것 = 문맥 1회. 키 부재 = 불충족이라 기존 설치도
+    #   다음 --fix 에서 들어간다(hook_timeout_satisfied). grill-* 는 등록 길(:6043~ _register_event_hook)이 timeout 을
+    #   넘기지 않아 이 표에 넣어도 무효 → 📌 다음(DESIGN-slowhooks.md §2).
+    ("commit-memory-nudge.sh", "PostToolUse"): 5,
+    ("pack-guard.sh", "PostToolUse"): 10,
 }
 
 # ★U-21 롤백 스위치(축 1지점) — Rust `pack::hook_timeout_axis_legacy_from` 의 파이썬 미러.
@@ -1064,6 +1069,22 @@ def gate_state_dir_for_pack(pack=None):
         else os.path.join(root, "report_gate")
 
 
+def pack_is_dept_lane(pack=None):
+    """팩 폴더 이름이 pack-dept-<이름>(이름 1자 이상)인가 — Rust pack::dept_scope_of 와 같은 규칙
+    (빈 이름 pack-dept- = 불량 레인 = 본부 · gate_state_dir_for_pack 의 (.+) 도 본부 대장을 고른다).
+    is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 C16·C69 부서 예외엔 이것을 쓴다."""
+    base = os.path.basename(os.path.normpath(pack or pack_dir()))
+    return base.startswith("pack-dept-") and len(base) > len("pack-dept-")
+
+
+def is_gate_report_job(j):
+    """5분 보고 델타게이트 잡인가(C16 ② 형태 · C69 부서 예외 판정에 공용)."""
+    cmd = j.get("command")
+    return (isinstance(j.get("every_minutes"), int)
+            and j.get("action") == "command"
+            and isinstance(cmd, str) and "javis_report_gate.py" in cmd)
+
+
 def c03_fingerprint_path():
     """C03 상태 지문 원장 위치(스펙 v4 A6) — 기존 state 관용(~/.cys/state ·
     gate_state_dir_for_pack 과 동일 루트)을 따른다. base 팩 전용이다 — dept/CEO 팩은
@@ -1129,6 +1150,60 @@ def usable_git():
     return None
 
 
+class HookPathRefused(ValueError):
+    """팩 경로를 훅 명령으로 만들 수 없다(제어 글자 · 비UTF-8) — 호출부가 건너뛸 수 없게 예외로 낸다(v0152-gate)."""
+
+
+# ★카드 4(v0152-gate · DESIGN r3 §7-4·§7-5): 옛 미따옴표 꼴 `sh <경로>` 가 sh·bash·zsh·dash 모두에서 **늘 깨지는**
+#   ASCII 글자(실측 legacy/probe.py). 이 글자가 있으면 따옴표를 붙인다(옛 줄은 이미 죽어 있었다 → 살아 있는 중복 불가).
+HOOK_PATH_ALWAYS_BROKEN = frozenset(" \t'\"$`;&|()<>\\")
+# 셸마다 갈리는 글자(`{b,c}` = dash 만 삶 · `[b]` = zsh 만 죽음 · `*?` = 자기 자신에 맞으면 삶) — 쓰는 순간 `/bin/sh`
+#   (Claude Code 훅 실행 셸 = `sh -c` · 공식 문서)로 옛 꼴이 도는지 시험해 고른다. 비ASCII 는 4셸 모두 글자 그대로(실측).
+HOOK_PATH_SHELL_VARIES = frozenset("*?[]{}")
+
+
+# 옛 꼴 생존 시험의 셸 글·제한 시간 — Rust `pack::LEGACY_PROBE_*` 와 같은 값(검증 r1 고침 · codex 코드 1R 6).
+LEGACY_PROBE_TAIL = '; [ "$1" = "$P" ]'
+LEGACY_PROBE_TIMEOUT_SECS = 5
+
+
+def _legacy_hook_path_alive(path):
+    """옛 미따옴표 꼴 `sh <경로>` 가 `/bin/sh` 에서 **우리 스크립트를 첫 낱말로** 실행하는가(위험 글자 없는 경로에만 불린다 →
+    펼침 = 글롭·중괄호뿐 · 명령 실행 없음).
+
+    ★검증 r1 고침(codex 코드 1R 3): 종전 `"$#" -eq 1` 은 펼침이 여러 낱말이면 죽었다고 봤지만 `sh 첫 낱말 나머지…` 는 첫
+    낱말을 스크립트로 **실행한다**(나머지는 인자) — 첫 낱말이 우리 경로면 산 줄이다(죽었다고 읽으면 따옴표 줄을 하나 더
+    붙여 같은 훅이 두 번 돈다). ★(codex 6) 두 언어 같은 셸 글·같은 env(P·PATH 뿐)·표준 입력 없음·같은 제한 시간
+    (넘으면 죽음 = 따옴표)."""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", "set -- " + path + LEGACY_PROBE_TAIL],
+                           env={"P": path, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=LEGACY_PROBE_TIMEOUT_SECS, **NOWIN)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def hook_path_word(path):
+    """훅 명령에 넣을 경로 낱말(Rust `pack::hook_path_word` 와 바이트 동일 · golden vector 공유).
+
+    ① C0 제어 글자·DEL·비UTF-8(surrogateescape 흔적) = `HookPathRefused`(JSON 에 담을 수 없고 두 writer 의 바이트
+    동일을 보장할 수 없다) ② 늘 깨지는 글자 → `'…'`(안의 `'` = `'"'"'`) ③ 셸마다 갈리는 글자 → `/bin/sh` 시험:
+    옛 꼴이 살면 그대로 · 죽으면 따옴표 ④ 그 밖(비ASCII 포함) = 그대로 — 지금 도는 설치의 글자는 바뀌지 않는다."""
+    for ch in path:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            raise HookPathRefused("팩 경로에 제어 글자(U+%04X)가 있다 — 훅을 등록하지 않는다" % o)
+        if 0xDC80 <= o <= 0xDCFF:
+            raise HookPathRefused("팩 경로가 UTF-8 이 아니다 — 훅을 등록하지 않는다")
+    quote = any(ch in HOOK_PATH_ALWAYS_BROKEN for ch in path)
+    if not quote and any(ch in HOOK_PATH_SHELL_VARIES for ch in path):
+        quote = not _legacy_hook_path_alive(path)
+    if not quote:
+        return path
+    return "'" + path.replace("'", "'\"'\"'") + "'"
+
+
 def _cys_hook_cmd(script_name):
     """Claude settings.json hook 명령 문자열(단일 진실 — 모든 등록부 공용).
     Windows: git-bash `bash`로 명시 호출 + **정슬래시 + 따옴표**. 미따옴표 역슬래시 경로는 bash가
@@ -1139,7 +1214,7 @@ def _cys_hook_cmd(script_name):
     if os.name == "nt":
         # 런처가 없으면 종전 문자열을 낸다 — **등록 여부는 `shell_hooks_supported()` 가 가른다**.
         return '%s "%s"' % (_win_hook_launcher() or "bash", script.replace("\\", "/"))
-    return "sh " + script
+    return "sh " + hook_path_word(script)      # ★카드 4: 필요할 때만 따옴표 · 거부는 HookPathRefused
 
 
 # ★win-hooks-no-bash(2026-09-16 · 샌드박스 실증: 깨끗한 Windows 에 git-bash 없음 → 매 턴 훅마다
@@ -1195,6 +1270,314 @@ def shell_hooks_supported():
     return os.name != "nt" or _win_hook_launcher() is not None
 
 
+# ★1.1.22 hookdedupe(TICKET=cysr-1122-hookdedupe · master#82c9c902 A): Windows 런처 표기 변형 인정 — Rust
+#   `pack::windows_hook_argv`·`windows_path_arg_norm`·`windows_launcher_variants_in` 의 짝. 이 짝이 없어서 좌석 셸(PATH 에
+#   bash)의 preflight --fix 가 데몬 꼴 `C:/…/cys/runtime/git/bin/bash.exe "<훅>"` 옆에 `bash "<훅>"` 을 덧붙였다(같은 훅 2회
+#   발화 · 12-04 실측). 두 언어가 같은 golden 표(tests/fixtures/hook-win-variant-vectors.json)를 읽어 한쪽만 바뀌면 붉어진다.
+#   규칙 전문은 Rust 주석(인자 경계 · 세 셸 공통 부분집합만 나눔 · 그 밖 = None = 인정 안 함).
+_WIN_ARGV_EXPAND = "$`%"
+_WIN_ARGV_BARE_BAD = "'\\&|<>();{}*?[]^!#~"
+# Rust `char::is_whitespace`(유니코드 White_Space)와 같은 집합 — 파이썬 str.isspace 는 U+001C~001F 를 더 넣어 갈린다.
+_RUST_WHITESPACE = frozenset("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+                             "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+
+
+def _win_hook_argv(cmd):
+    """Rust `windows_hook_argv` 와 같은 결과(인자 목록 또는 None)."""
+    out, cur = [], []
+    in_tok = in_q = last_close = tok_quote_start = False
+    n = len(cmd)
+    for i, c in enumerate(cmd):
+        if c in _WIN_ARGV_EXPAND:
+            return None
+        if in_q:
+            if c == '"':
+                in_q, last_close = False, True
+            elif c == "\\" and (i + 1 >= n or cmd[i + 1] in '"\\'):
+                return None
+            else:
+                cur.append(c)
+        elif c in " \t":
+            if in_tok:
+                out.append("".join(cur))
+                cur, in_tok = [], False
+            last_close = False
+        elif c in _RUST_WHITESPACE:
+            return None   # r2(codex r1 BLOCK 1): 따옴표 밖 구분자는 ASCII 공백·탭만 — 그 밖 유니코드 공백 = 판정 불가
+        elif c == '"':
+            if last_close:
+                return None   # 조각끼리 붙음
+            if not in_tok:
+                tok_quote_start = True
+            in_q = in_tok = True
+        elif c in _WIN_ARGV_BARE_BAD or (last_close and tok_quote_start):
+            return None
+        else:
+            if not in_tok:
+                tok_quote_start = False
+            cur.append(c)
+            in_tok, last_close = True, False
+    if in_q:
+        return None
+    if in_tok:
+        out.append("".join(cur))
+    return out
+
+
+def _win_path_arg_norm(tok):
+    """Rust `windows_path_arg_norm`: `\\`→`/` · `//?/` 떼기 · MSYS `/c/`→`c:/` · **드라이브 글자만** 소문자(r2 · codex r1 BLOCK 4 —
+    나머지 대소문자·인자 안 공백·따옴표 글자는 보존)."""
+    t = tok.replace("\\", "/")
+    if t.startswith("//?/"):
+        t = t[4:]
+    if len(t) >= 3 and t[0] == "/" and ("a" <= t[1] <= "z" or "A" <= t[1] <= "Z") and t[2] == "/":
+        t = t[1] + ":" + t[2:]
+    if len(t) >= 2 and ("a" <= t[0] <= "z" or "A" <= t[0] <= "Z") and t[1] == ":":
+        return t[0].lower() + t[1:]
+    return t
+
+
+def _win_cmd_two(cmd):
+    argv = _win_hook_argv(cmd) if isinstance(cmd, str) else None
+    return tuple(argv) if argv is not None and len(argv) == 2 else None
+
+
+def _no_same_file(a, b):
+    return False
+
+
+def _same_existing_file(a, b):
+    """r3(codex r2 REVISE ③): 두 경로가 실제로 같은 파일인가 — Rust `same_existing_file` 짝(os.path.samefile · 없음·오류 = 거짓)."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _win_variant_wants(script_path, candidates, isfile):
+    """인정 런처(`bash` + 실재 후보 각각) × 이 스크립트의 (런처, 스크립트) 원문 짝 목록 — Rust `windows_launcher_variants_with` 의 wants."""
+    launchers = [_win_hook_launcher_from(True, candidates, isfile)]
+    for c in candidates:
+        l = _win_hook_launcher_from(False, [c], isfile)
+        if l is not None:
+            launchers.append(l)
+    wants = []
+    for l in launchers:
+        w = _win_cmd_two('%s "%s"' % (l, script_path.replace("\\", "/")))
+        if w is not None:
+            wants.append(w)
+    return wants
+
+
+def _win_cmd_matches(cmd, wants, same_file):
+    """인자마다 엄격 정규화 같음 ∨ (드라이브 밖 대소문자만 다름 ∧ same_file(받은 글자, 기대 글자)) — Rust 와 같은 판정(r3 ③)."""
+    got = _win_cmd_two(cmd)
+    if got is None:
+        return False
+
+    def ok(g, w):
+        a, b = _win_path_arg_norm(g), _win_path_arg_norm(w)
+        return a == b or (a.lower() == b.lower() and same_file(g, w))
+    return any(ok(got[0], wl) and ok(got[1], ws) for wl, ws in wants)
+
+
+def _win_launcher_variants_in(data, event, script_path, candidates, isfile, same_file=_no_same_file):
+    """순수 · Rust `windows_launcher_variants_with` 과 같은 결과: event 의 command 원문 중 인정 런처 변형 전부(설정 순서).
+    same_file 기본 = 엄격(정리 전용) · 인정 판정은 `_same_existing_file` 을 넘긴다."""
+    wants = _win_variant_wants(script_path, candidates, isfile)
+    out = []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    arr = hooks.get(event) if isinstance(hooks, dict) else None
+    for entry in arr if isinstance(arr, list) else []:
+        hs = entry.get("hooks") if isinstance(entry, dict) else None
+        for h in hs if isinstance(hs, list) else []:
+            cmd = h.get("command") if isinstance(h, dict) else None
+            if isinstance(cmd, str) and _win_cmd_matches(cmd, wants, same_file):
+                out.append(cmd)
+    return out
+
+
+_U64_MAX = 2 ** 64 - 1
+
+
+def _win_writer_form(cmd):
+    """Rust `windows_writer_form` 와 같은 결과: 우리 writer 가 실제로 써 온 글자 꼴(`<런처> "<스크립트>"`)인가 — 정리 자격 전용(r2 · master#df5fcb7a)."""
+    if not isinstance(cmd, str):
+        return False
+    if cmd.startswith('"'):
+        i = cmd.find('"', 1)
+        if i < 0 or " " not in cmd[1:i]:
+            return False
+        launcher, rest = cmd[1:i], cmd[i + 1:]
+    else:
+        i = cmd.find(" ")
+        if i < 0:
+            return False
+        launcher, rest = cmd[:i], cmd[i:]
+    launcher_ok = launcher == "bash" or ("\\" not in launcher and '"' not in launcher and launcher.endswith("/bin/bash.exe"))
+    if not (rest.startswith(' "') and rest.endswith('"') and len(rest) >= 3):
+        return False
+    script = rest[2:-1]
+    if script.startswith("//?/"):   # r3 ④ ㉠: CYS_PACK_DIR=\\?\C:\… 이면 writer 가 실제로 쓰는 꼴 — 드라이브 접두만(UNC 거부)
+        r = script[4:]
+        if not (len(r) >= 3 and ("a" <= r[0] <= "z" or "A" <= r[0] <= "Z") and r[1] == ":" and r[2] == "/"):
+            return False
+    return launcher_ok and bool(script) and '"' not in script and "\\" not in script
+
+
+def _json_number_token_lossless(tok):
+    """Rust `json_number_token_lossless` 와 같은 글자 규칙(r3 · codex r2 BLOCK 1 · golden `numbers` 표)."""
+    if "e" in tok or "E" in tok:
+        return False
+    neg = tok.startswith("-")
+    body = tok.lstrip("-")
+    if "." not in body:
+        if tok == "-0" or not body or not body.isdigit() or not body.isascii():
+            return False
+        v = int(body)
+        return v <= 2 ** 63 if neg else v <= 2 ** 64 - 1
+    ip, fp = body.split(".", 1)
+    if not ip or not fp or not (ip + fp).isascii() or not (ip + fp).isdigit():
+        return False
+    sig = len((ip + fp).lstrip("0"))
+    return (len(ip) <= 15 and sig <= 15 and (fp == "0" or not fp.endswith("0"))
+            and (ip.lstrip("0") != "" or fp == "0" or not fp.startswith("0000")))
+
+
+def _json_numbers_lossless(raw):
+    """settings 원문의 수 토큰이 모두 손실 없이 다시 쓰이는 꼴인가(문자열 밖만) — 거짓이면 정리 단계를 이번 런 건너뛴다(r3 ①②)."""
+    i, n, in_str = 0, len(raw), False
+    while i < n:
+        c = raw[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == "-" or "0" <= c <= "9":
+            st = i
+            while i < n and raw[i] in "0123456789-+.eE":
+                i += 1
+            if not _json_number_token_lossless(raw[st:i]):
+                return False
+            continue
+        i += 1
+    return True
+
+
+def _hook_obj_timeout(h):
+    """r2(codex r1 REVISE): 정리 자격 timeout = 음이 아닌 정수(Rust `as_u64` 와 같은 범위 0..=u64 최댓값)만 · 그 밖 None."""
+    v = h.get("timeout") if isinstance(h, dict) else None
+    return v if type(v) is int and 0 <= v <= _U64_MAX else None
+
+
+def _win_dedupe_variants_in(arr, variants, keep_pref):
+    """순수 · arr(한 사건의 엔트리 목록) 제자리 · Rust `dedupe_launcher_variants_in` 과 같은 결과(golden 표 dedupe 행).
+    지움 = variants 원문인 hook 객체(키 ⊆ type·command·timeout · type=command · timeout 은 수) 가 같은 matcher 그룹에 2개 이상일 때
+    1개만 남김(keep_pref 와 같은 첫 줄 · 없으면 첫 줄) · 남긴 줄 timeout = 그룹 최댓값까지 올리기만 · 비게 된 엔트리는 키가
+    hooks·matcher 뿐일 때만 뺌. 반환 = 지운 수."""
+    def eligible(h):
+        if not isinstance(h, dict) or h.get("type") != "command":
+            return False
+        c = h.get("command")
+        if not isinstance(c, str) or c not in variants or not _win_writer_form(c):
+            return False
+        if "timeout" in h and _hook_obj_timeout(h) is None:
+            return False
+        return all(k in ("type", "command", "timeout") for k in h)
+
+    groups = []
+    for ei, e in enumerate(arr):
+        hs = e.get("hooks") if isinstance(e, dict) else None
+        if not isinstance(hs, list):
+            continue
+        if "matcher" in e and not isinstance(e["matcher"], str):
+            continue   # r2(codex r1 BLOCK 2): matcher 자격 = 없음 또는 문자열뿐 · 비교 = 문자열 동등
+        key = e.get("matcher")
+        for hi, h in enumerate(hs):
+            if not eligible(h):
+                continue
+            for g in groups:
+                if g[0] == key:
+                    g[1].append((ei, hi))
+                    break
+            else:
+                groups.append((key, [(ei, hi)]))
+    drop, raise_ = set(), []
+    for _key, pos in groups:
+        # r2(codex r1 BLOCK 3): 서로 다른 런처 표기 2가지 이상일 때만 · 지움 = 남길 줄과 글자가 다른 줄뿐(같은 글자 반복은 남김)
+        launchers = []
+        for p in pos:
+            a = _win_hook_argv(arr[p[0]]["hooks"][p[1]]["command"])
+            if a and a[0] not in launchers:
+                launchers.append(a[0])
+        if len(launchers) < 2:
+            continue
+        keep = next((p for p in pos if arr[p[0]]["hooks"][p[1]]["command"] == keep_pref), pos[0])
+        keep_cmd = arr[keep[0]]["hooks"][keep[1]]["command"]
+        ts = [t for t in (_hook_obj_timeout(arr[p[0]]["hooks"][p[1]]) for p in pos) if t is not None]
+        if ts:
+            k = _hook_obj_timeout(arr[keep[0]]["hooks"][keep[1]])
+            if k is None or k < max(ts):
+                raise_.append((keep, max(ts)))
+        drop.update(p for p in pos if arr[p[0]]["hooks"][p[1]]["command"] != keep_cmd)
+    if not drop:
+        return 0
+    for (ei, hi), t in raise_:
+        arr[ei]["hooks"][hi]["timeout"] = t
+    touched = sorted({ei for ei, _ in drop}, reverse=True)
+    for ei in touched:
+        hs = arr[ei]["hooks"]
+        hs[:] = [h for hi, h in enumerate(hs) if (ei, hi) not in drop]
+    for ei in touched:
+        e = arr[ei]
+        if not e["hooks"] and all(k in ("hooks", "matcher") for k in e):
+            del arr[ei]
+    return len(drop)
+
+
+def _win_dedupe_settings_data(data, script_names):
+    """settings dict 제자리: 각 사건 × 지금 팩 훅 스크립트마다 인정 변형 2줄 이상이면 1줄로(nt 전용 · 이 기계 env 후보).
+    반환 = ["<사건>←<스크립트> N줄", …] (빈 목록 = 무변)."""
+    if os.name != "nt" or not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+        return []
+    cands = _win_bash_candidates(os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"))
+    notes = []
+    for ev, arr in data["hooks"].items():
+        if not isinstance(arr, list):
+            continue
+        for sc in script_names:
+            try:
+                pref = _cys_hook_cmd(sc)
+            except HookPathRefused:
+                continue
+            v = _win_launcher_variants_in({"hooks": {ev: arr}}, ev, os.path.join(pack_dir(), "hooks", sc),
+                                          cands, os.path.isfile)
+            if len(v) >= 2:
+                n = _win_dedupe_variants_in(arr, v, pref)
+                if n:
+                    notes.append("%s←%s %d줄" % (ev, sc, n))
+    return notes
+
+
+def _win_cmd_is_launcher_variant(cmd, script_name):
+    """이 기계(nt) env 후보로: cmd 가 지금 팩 script_name 의 인정 런처 변형인가. unix = 늘 False(맥 동작 무변)."""
+    if os.name != "nt" or not isinstance(cmd, str):
+        return False
+    script = os.path.join(pack_dir(), "hooks", script_name)
+    wants = _win_variant_wants(
+        script, _win_bash_candidates(os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")),
+        os.path.isfile)
+    return _win_cmd_matches(cmd, wants, _same_existing_file)   # r3 ③: 인정 = 대소문자만 다른 같은 파일도
+
+
 # 강등 고지(로그·preflight 행 1줄) — Rust `pack::shell_hooks_degraded_note` 와 같은 문장.
 # ★잃는 것을 함께 적는다(agy 1R 수용): 개수만 적으면 사용자는 **무엇이 안 되는지** 모른다.
 #   강등이 기능을 없애는 것이 아니라, bash 가 없어 이미 죽어 있던 기능을 조용하게 만드는 것이다.
@@ -1221,6 +1604,22 @@ def _hook_cmd_paths(cmd):
     env 접두(VAR=x sh …) 등 배포된 형태를 모두 커버 — 토큰 단위로 훑고 따옴표만 벗긴다."""
     norm = (cmd or "").replace("\\", "/")
     out = []
+    try:
+        toks = shlex.split(norm)                   # ★카드 4: 따옴표 경로(빈칸 포함)를 한 토큰으로
+    except ValueError:
+        toks = norm.replace('"', " ").replace("'", " ").split()
+    for tok in toks:
+        if "/" in tok:
+            out.append(tok)
+    return out
+
+
+def _hook_cmd_paths_base(cmd):
+    """기준판(8bb196923 :1219~1227) 토큰 분리 그대로 — 따옴표를 공백으로 바꾸고 공백으로 쪼갠다(삭제 술어 전용).
+    r7(master#617356c8 · 877 재검 r6): 카드 4 가 `_hook_cmd_paths` 를 shlex 로 바꾸자 넓은 삭제 술어가 따옴표로 감싼 빈칸 경로
+    (손 고친 산 줄 · 남의 산 줄)까지 「우리 것」 으로 잡아 기준판보다 더 지웠다 → 삭제 술어는 기준판 분리로 되돌린다."""
+    norm = (cmd or "").replace("\\", "/")
+    out = []
     for tok in norm.replace('"', " ").replace("'", " ").split():
         if "/" in tok:
             out.append(tok)
@@ -1228,9 +1627,19 @@ def _hook_cmd_paths(cmd):
 
 
 def _hook_entry_is_ours(cmd, script_name, pack_hooks_prefix):
-    """순수 판정: 이 hook command 가 **우리 팩의 script_name 훅**을 가리키나(G10 소유 술어)."""
+    """순수 판정: 이 hook command 가 **우리 팩의 script_name 훅**을 가리키나(G10 소유 술어 · 삭제 길 전용).
+
+    r7(master#617356c8): = 「기준판 토큰 분리로 본 넓은 술어」 ∨ 「지금 writer 소망 글자(`_cys_hook_cmd`)와 `==`」. 기준판이 지우던 것은
+    그대로 지우고(넓은 술어 = 기준판부터 · 다음 판 카드), 카드 4 가 필요로 한 것(빈칸 든 팩의 **우리 writer 따옴표 줄** 을 철회·강등 때
+    지움)은 그 한 글자 비교로만 얻는다 — 따옴표로 감싼 손 고친 줄·남의 줄 · 빈칸 팩의 옛 미따옴표 줄은 기준판처럼 남는다
+    (정확 후보 전체 `_hook_our_candidates` 를 쓰면 옛 미따옴표 꼴까지 지워 기준판보다 넓다 = r6 ③ 과 같은 차이)."""
+    try:
+        if cmd == _cys_hook_cmd(script_name):
+            return True
+    except HookPathRefused:
+        pass
     tail = "/hooks/" + script_name
-    for path in _hook_cmd_paths(cmd):
+    for path in _hook_cmd_paths_base(cmd):
         if not path.endswith(tail):
             continue                     # ⓐ 경로 꼬리 정확 매치(구성요소 경계)
         if path.startswith(pack_hooks_prefix):
@@ -1240,24 +1649,249 @@ def _hook_entry_is_ours(cmd, script_name, pack_hooks_prefix):
     return False
 
 
+def _hook_cmd_interpret_error(cmd):
+    """등록 문자열 해석 점검(C08b) — 실패 사유 또는 None. 우리 소망 글자(`sh <낱말>`)만 받는다(남의 글자를 실행하지 않음).
+    `/bin/sh` 와, 로그인 셸이 bash·zsh·dash·ksh 면 그 셸로도(rc 파일을 읽지 않게) 한 번 더 푼다."""
+    if not cmd.startswith("sh "):
+        return None
+    # ★검증 r1 고침(codex 코드 1R 3 짝 · 869 R-3): 「낱말 1개」 가 아니라 **첫 낱말 = 의도한 경로**(등록기의 생존 판정과
+    #   같은 규칙 · 글롭이 나중에 형제 경로로 풀리면 그것을 잡는다). 의도한 경로 = 그 글자를 셸 낱말로 읽은 값(펼침 없이).
+    try:
+        words = shlex.split(cmd[3:])
+    except ValueError:
+        return "등록 글자를 셸 낱말로 읽을 수 없다"
+    if len(words) != 1:
+        return "등록 글자가 낱말 %d개다(스크립트 경로 1개여야 한다)" % len(words)
+    probe = 'set -- ' + cmd[3:] + '; [ "$1" = "$P" ] && [ -f "$1" ] && [ -r "$1" ] && exec /bin/sh -n "$1"'
+    shells = [["/bin/sh"]]
+    login = os.environ.get("SHELL", "")
+    opts = {"bash": ["--norc", "--noprofile"], "zsh": ["-f"], "dash": [], "ksh": []}.get(os.path.basename(login))
+    if opts is not None and os.path.isabs(login) and os.access(login, os.X_OK) and login != "/bin/sh":
+        shells.append([login] + opts)
+    for sh in shells:
+        try:
+            r = subprocess.run(sh + ["-c", probe], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, **NOWIN,
+                               env={"PATH": "/usr/bin:/bin", "P": words[0]})
+        except (OSError, subprocess.SubprocessError) as e:
+            return "%s 실행 불가(%s)" % (sh[0], type(e).__name__)
+        if r.returncode != 0:
+            return "%s 가 풀면 rc=%d" % (os.path.basename(sh[0]), r.returncode)
+    return None
+
+
+def _capgate_smoke(cmd):
+    """(ok, 요약) — 등록 문자열 그대로 + ` --self-test` 를 격리 HOME·TMPDIR 로 실행(관문 판정기만 돈다 · 부작용 0 실측)."""
+    root = tempfile.mkdtemp(prefix="cys-capgate-smoke-")
+    try:
+        env = {"HOME": root, "TMPDIR": root, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if os.environ.get("CYS_PY"):
+            env["CYS_PY"] = os.environ["CYS_PY"]
+        t0 = time.time()
+        r = subprocess.run(["/bin/sh", "-c", cmd + " --self-test"], capture_output=True, timeout=60, env=env,
+                           stdin=subprocess.DEVNULL, **NOWIN)
+        took = time.time() - t0
+        if r.returncode != 0:
+            return False, "rc=%d (%s)" % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-120:])
+        return True, "관문 smoke rc 0 · %.1f초" % took
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "실행 불가(%s)" % type(e).__name__
+    finally:
+        shutil.rmtree(root, True)
+
+
+def _statusline_cmd_is_ours(cmd):
+    """statusLine 명령이 `_register_statusline` 이 내는 **정확한 두 꼴** 중 하나인가(codex 1R R-6).
+
+    ⓐ 소망 문자열 그대로 ⓑ `CYS_PREV_STATUSLINE=<낱말> <소망>` 이고 <낱말> 이 `shlex.quote` 가 낸 한 낱말.
+    종전 = 「`cys-statusline.sh` 가 들어 있으면 등록됨」(부분 문자열) → `x; exit 0 # sh '…/cys-statusline.sh'` 같은
+    주석 위장도, 빈칸 경로의 깨진 옛 줄도 영영 「등록됨」 이었다."""
+    try:
+        base = _cys_hook_cmd("cys-statusline.sh")
+    except HookPathRefused:
+        return False
+    if not isinstance(cmd, str):
+        return False
+    if cmd == base:
+        return True
+    head = "CYS_PREV_STATUSLINE="
+    if not (cmd.startswith(head) and cmd.endswith(" " + base)):
+        return False
+    word = cmd[len(head):len(cmd) - len(base) - 1]
+    try:
+        parts = shlex.split(word)
+    except ValueError:
+        return False
+    return len(parts) == 1 and shlex.quote(parts[0]) == word
+
+
+def _hook_our_candidates(script_name):
+    """지금 팩 훅 폴더의 script_name 을 우리 writer(지금·옛)가 **실제로 내는 글자** 전부 — 「우리 줄」 은 이것과 `==` 인 줄뿐
+    (검증 r4 · master#a6bc01d9 B: 인정 문법을 버림 · Rust `hook_our_candidates` 와 같은 후보 · golden 표 hook-ours-vectors.json).
+    = 지금 소망(따옴표 꼴 또는 산 옛 꼴 · Windows 런처 꼴) · 옛 미따옴표 꼴 `sh <경로>` · 따옴표 꼴 `sh '<경로>'` ·
+    옛 Windows writer 꼴 `bash "<경로 역슬래시판>"`(r5 · H-SEED-5 · _hook_old_win_bs_cmd)."""
+    path = os.path.join(pack_dir(), "hooks", script_name)
+    out = ["sh " + path, "sh '" + path.replace("'", "'\"'\"'") + "'", _hook_old_win_bs_cmd(script_name)]
+    try:
+        d = _cys_hook_cmd(script_name)
+        if d not in out:
+            out.append(d)
+    except HookPathRefused:
+        pass
+    return out
+
+
+def _hook_old_win_bs_cmd(script_name):
+    """r5 · H-SEED-5(master#9a70e052): 정슬래시로 고치기 전 Windows writer 가 낸 정확 글자 `bash "<지금 팩 훅 경로 역슬래시판>"`.
+    기준판(8bb196923)은 G10 정규화(역슬래시→정슬래시 · :1222)로 이 줄을 지금 팩 줄로 보고 **존재 여부와 무관하게** 바꿔 끼웠다(:1257~1260)
+    — 같은 결과 = 이 바이트와 같은 줄만 지우고 소망 줄 1(Windows 에선 역슬래시 경로도 같은 파일로 열려 「경로 없음」 이 안 된다).
+    Rust `old_win_bs_hook_command` 와 같은 글자."""
+    return 'bash "' + os.path.join(pack_dir(), "hooks", script_name).replace("/", "\\") + '"'
+
+
+def _hook_cmd_is_ours(cmd, script_name):
+    return isinstance(cmd, str) and cmd in _hook_our_candidates(script_name)
+
+
+def _hook_ours_is_dead(cmd, script_name, desired):
+    """우리 정확 꼴 줄(소망과 다른 것)이 **죽었다고 증명되면** True(C): 경로가 어휘 정규형(`.`·`..`·빈 구성요소·끝 `/` 없음 ·
+    절대) ∧ 훅 폴더가 실재하고 realpath 가 지금 팩 훅 폴더 ∧ (파일 없음 ∨ 옛 미따옴표 꼴인데 소망이 따옴표를 골랐다 = 그 글자는
+    셸에서 깨진다 · 카드 4 의 선택 근거 · R-3 산 옛 꼴이면 소망 = 옛 꼴이라 여기 오지 않는다). Rust `dead_legacy_hook_commands` 와 같은 결론."""
+    path = os.path.join(pack_dir(), "hooks", script_name)
+    hooks = os.path.dirname(path)
+    if not os.path.isabs(path) or os.path.normpath(path) != path or not os.path.isdir(hooks):
+        return False
+    # 실경로가 그 팩 훅 폴더 안: 훅 폴더가 심링크로 팩 밖이면 · 스크립트가 심링크로 폴더 밖이면 지우지 않는다
+    if os.path.realpath(hooks) != os.path.join(os.path.realpath(pack_dir()), "hooks"):
+        return False
+    if os.path.dirname(os.path.realpath(path)) != os.path.realpath(hooks):
+        return False
+    if not os.path.exists(path):
+        return True
+    return cmd == "sh " + path and desired is not None and desired != cmd
+
+
+# r5 · 2(master 추가 · TICKET=cysr-1122-v0152-gate-1203): 기준판(8bb196923)은 옛 루트(_CYS_LEGACY_HOOK_ROOTS) 아래의 우리 훅
+#   줄을 소망과 다르면 지웠다(죽은 줄이 남으면 좌석을 띄울 때마다 훅 오류가 화면에 보인다). r4 B 뒤엔 지금 팩 정확 꼴만 지워
+#   그 회수가 빠졌으므로 좁게 되살린다 = 옛 루트 목록(기준판 그대로) × writer 정확 꼴(`sh P` · `sh 'P'`) ∧ P 어휘 정규형 ∧
+#   P 파일 없음. 지금 팩 경로는 C(_hook_ours_is_dead)가 맡는다. golden 표 hook-ours-vectors.json legacy_root_vectors(파이썬 전용) ·
+#   r6 ①(master#7c13ef70 · codex 5R 4): 옛 루트 정리 = 파이썬만(기준판과 같은 분담 · Rust 병합기는 추가만 = 기준판 그대로).
+_LEGACY_ROOT_BAD_CHARS = frozenset(";&|<>$`\"'\\(){}*?[]!#~")
+
+
+def _legacy_root_dead_cmd(cmd, script_name):
+    if not isinstance(cmd, str) or not cmd.startswith("sh "):
+        return False
+    rest = cmd[3:]
+    p = rest[1:-1] if len(rest) >= 2 and rest[0] == "'" and rest[-1] == "'" else rest
+    if any(c in _LEGACY_ROOT_BAD_CHARS or ord(c) < 0x20 or ord(c) == 0x7F for c in p):
+        return False
+    if not p.startswith("/") or p.startswith("//") or os.path.normpath(p) != p:
+        return False
+    if not p.endswith("/hooks/" + script_name) or not any(r in p for r in _CYS_LEGACY_HOOK_ROOTS):
+        return False
+    if p.startswith(os.path.join(pack_dir(), "hooks") + "/"):
+        return False
+    try:
+        os.lstat(p)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _hook_cmd_accepts(cmd, script_name, desired):
+    """이 hook 명령이 소망을 채우는가 = 소망과 바이트 동일(검증 r4 B · 손 고친 줄 인정 폐지) ∨ (Windows) 같은 스크립트의
+    인정 런처 변형(1.1.22 hookdedupe · Rust 병합기와 같은 판정 — 안 그러면 좌석 셸 preflight 가 같은 훅 줄을 하나 더 붙인다).
+    옛 Windows writer 역슬래시 꼴은 인정하지 않는다 — 그 줄은 등록기가 지금 꼴로 바꿔 끼운다(H-SEED-5 · 종전 그대로)."""
+    if not isinstance(cmd, str) or desired is None:
+        return False
+    if cmd == desired:
+        return True
+    return cmd != _hook_old_win_bs_cmd(script_name) and _win_cmd_is_launcher_variant(cmd, script_name)
+
+
+def _statusline_prev_of_ours(cmd):
+    """우리 statusLine 줄이면 감싼 사람 줄(없으면 None) · 우리 줄이 아니면 False(검증 r1 고침 · codex 코드 1R 4-B).
+    우리 줄 = `_statusline_cmd_is_ours`(지금 꼴) · 옛 writer 정확 꼴 `sh <…/hooks/cys-statusline.sh>` · 둘 중 하나를
+    `CYS_PREV_STATUSLINE=<한 낱말> ` 로 감싼 것."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    head = "CYS_PREV_STATUSLINE="
+    wrapped = None
+    core = cmd
+    if cmd.startswith(head):
+        body = cmd[len(head):]
+        for k in range(len(body)):
+            if body[k] != " ":
+                continue
+            word = body[:k]
+            try:
+                parts = shlex.split(word)
+            except ValueError:
+                continue
+            if len(parts) == 1 and shlex.quote(parts[0]) == word:
+                wrapped, core = parts[0], body[k + 1:]
+                break
+        else:
+            return False
+    is_ours = _statusline_cmd_is_ours(core) or _hook_cmd_is_ours(core, "cys-statusline.sh")   # 검증 r4 B: 정확 꼴만
+    if not is_ours:
+        return False
+    return wrapped
+
+
 def _prune_stale_hook_entries(arr, script_name, desired):
-    """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired와 다른(구·파손)
-    엔트리를 제거한다. return (정리된 리스트, desired 존재 여부). 비-cys 엔트리·사용자 동명 훅·
-    타 스크립트·정상 엔트리는 보존 → in-place 업그레이드 시 파손 항목만 교체."""
+    """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired 와 다른(구·파손) **hook 객체**를 지운다.
+    return (정리된 리스트, desired 존재 여부).
+
+    ★카드 4(v0152-gate · codex 1R B-3): 지우는 단위 = 개별 hook 객체. 같은 엔트리의 형제 hook(사용자 것) ·
+    `matcher` · 모르는 필드는 보존하고, hook 이 0개가 된 엔트리만 엔트리째 뺀다(종전 = 엔트리 통째 삭제 → 같은
+    엔트리의 사용자 훅까지 지웠다). 소유 판정 = G10 술어 + **옛 writer 가 낸 정확한 글자** `"sh " + 원경로`
+    (사용자 지정 `CYS_PACK_DIR` 처럼 cys 관리 루트 밖이어도 그 글자면 우리 것이다). 손으로 똑같은 글자를 넣은
+    사용자 줄은 구별할 수 없어 지운다 — 그 줄은 desired 와 다를 때만 지워지고, 그때 옛 꼴은 이미 깨져 있다
+    (따옴표가 필요한 경로 = 옛 꼴이 죽는 경로 · DESIGN r3 §7-5)."""
     prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
     kept, have = [], False
     for entry in arr:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
             kept.append(entry)
             continue
-        cmds = [h.get("command", "") for h in entry.get("hooks", []) if isinstance(h, dict)]
-        ours = any(_hook_entry_is_ours(c, script_name, prefix) for c in cmds)
-        if not ours:
+        hooks_kept = []
+        changed = False
+        for h in entry["hooks"]:
+            cmd = h.get("command", "") if isinstance(h, dict) else None
+            if cmd is None:
+                hooks_kept.append(h)
+                continue
+            if cmd == desired:
+                hooks_kept.append(h)
+                have = True
+                continue
+            # ★검증 r4(master#a6bc01d9 B·C): 「우리 줄」 = 지금 팩 × 이 스크립트 × writer 가 내는 글자와 `==` 인 줄뿐
+            #   (다른 팩 경로·손 고친 줄·env·옵션·리다이렉트가 붙은 줄 = 우리 줄 아님 → 손대지 않고 소망 줄을 붙인다) ·
+            #   지우는 것 = 그 정확 꼴 중 죽었다고 증명된 것(_hook_ours_is_dead). desired=None(Windows bash 없음 걷기)은 종전 G10 그대로.
+            if desired is None:
+                # r6 · ③(master#7c13ef70 · codex 5R 1): 기준판(8bb196923 :1218~1263) G10 술어 그대로 — 카드 4 가 더했던 `or cmd == legacy`
+                #   (옛 루트 밖 빈칸 팩의 옛 정확 꼴을 더 지움 = 기준판보다 넓음)를 뺌. 실행 대조 = 기준판과 지우는 줄 같음.
+                if _hook_entry_is_ours(cmd, script_name, prefix):
+                    changed = True
+                    continue
+            elif (_hook_cmd_is_ours(cmd, script_name)
+                  and (cmd == _hook_old_win_bs_cmd(script_name) or _hook_ours_is_dead(cmd, script_name, desired))) \
+                    or _legacy_root_dead_cmd(cmd, script_name):          # r5 · 2: 기준판 옛 루트 죽은 줄 회수 · H-SEED-5 옛 윈 꼴 바꿔 끼움
+                changed = True
+                continue
+            hooks_kept.append(h)
+            if _hook_cmd_accepts(cmd, script_name, desired):
+                have = True   # 1.1.22 hookdedupe: 남은 줄이 같은 스크립트의 인정 런처 변형(Windows)이면 덧붙이지 않는다
+        if not changed:
             kept.append(entry)
-        elif desired in cmds:
-            kept.append(entry)
-            have = True
-        # else: 우리 hook이나 desired와 불일치(구·파손 역슬래시·미따옴표) → 제거(교체 유도)
+        elif hooks_kept:
+            e2 = dict(entry)
+            e2["hooks"] = hooks_kept
+            kept.append(e2)
+        # else: hook 이 0개가 된 엔트리 → 엔트리째 제거
     return kept, have
 
 
@@ -1277,6 +1911,123 @@ def _utf8_env(extra=None):
     if extra:
         env.update(extra)
     return env
+
+
+# ── 1.1.22 win-firstday ①-b · 탐침 PATH(TICKET=cysr-1122-win-firstday-fix · master#dc29773c·#2bdd53f9) ──
+# 윈에서 preflight 가 짧은 PATH(동봉 runtime 폴더 없음)로 불리면 sh·uv·uvx 가 안 보여 C35·C43·C20 이 붉었다
+# (러너 47479576444·47480108620·47480615116). 좌석과 같은 도구를 보게 하되 **os.environ 은 바꾸지 않는다** —
+# 붙인 PATH 는 짧게 살고 끝나는 탐침(which·uv·pip·nlm)에만 넘기고, 오래 살거나 떨어져 나가는 자식(cysd·cys 를 거친
+# 데몬 자동 기동·팩 도구 안의 cys)은 지금과 같은 env 를 받는다. 까닭 = 떨어져 나가는 자리에는 정적으로 다 못 세는
+# 간접 자리(팩 파이썬 도구가 안에서 cys 를 부름)가 있어, os.environ 을 바꾸면 빠뜨린 자리가 곧 「샘」 이 된다 —
+# 탐침만 고르면 빠뜨린 자리는 「안 고쳐짐」 에 그친다. cys·cysd 는 단일 입구(_cys_run·_cysd_spawn)로만 부른다
+# (정적 계약 = tests/test_win_firstday_path.py).
+# 차례 = src/lib.rs runtime_bin_dirs(cfg windows) · windows_user_bin_dirs 와 같다(어긋남 = 같은 시험이 lib.rs 를 읽어 대조).
+WIN_RUNTIME_BIN_SUBDIRS = (("python",), ("git", "cmd"), ("git", "usr", "bin"), ("node",))
+WIN_NPM_PREFIX_SUBDIR = "cys-npm"   # = src/lib.rs NPM_PREFIX_WIN_SUBDIR
+_PROBE = {"path": None}
+
+
+def win_user_bin_dirs(home, appdata, localappdata):
+    """src/lib.rs windows_user_bin_dirs 와 같은 목록(is_dir 거름 없음 — 없는 항목은 which 가 그냥 지나간다)."""
+    v = [os.path.join(home, ".local", "bin")]
+    if appdata:
+        v.append(os.path.join(appdata, "npm"))
+    if localappdata:
+        root = os.path.join(localappdata, WIN_NPM_PREFIX_SUBDIR)
+        v += [os.path.join(root, "bin"), root]
+    return v
+
+
+def win_probe_path(os_name, current_path, install_root, home, appdata, localappdata, sep=";"):
+    """탐침 PATH(순수 · 호스트 무관) — 윈이 아니거나 붙일 것이 없으면 None(= 지금 PATH 그대로).
+
+    꼴 = src/lib.rs compose_pane_path 의 레지스트리 없는 판: [동봉 runtime 폴더(실재분)] ; 지금 PATH(순서 보존) ;
+    사용자 bin(새것만). 같음 판정 = 소문자 + 끝 \\·/ 걷음 · 빈 항목 뺌."""
+    if os_name != "nt":
+        return None
+    prefixes = []
+    if install_root:
+        rt = os.path.join(install_root, "runtime")
+        prefixes = [d for d in (os.path.join(rt, *s) for s in WIN_RUNTIME_BIN_SUBDIRS) if os.path.isdir(d)]
+    user_bins = win_user_bin_dirs(home, appdata, localappdata) if home else []
+    out, seen = [], set()
+    for e in prefixes + (current_path or "").split(sep) + user_bins:
+        k = e.rstrip("\\/").lower()
+        if not e or k in seen:
+            continue
+        seen.add(k)
+        out.append(e)
+    composed = sep.join(out)
+    return None if composed == (current_path or "") else composed
+
+
+def _win_install_root(exe=None, which=shutil.which, localappdata=None):
+    """동봉 runtime 을 가진 설치 루트 — ⓐ 이 파이썬이 동봉 python(<루트>\\runtime\\python\\python.exe) ⓑ PATH 의 cys
+    ⓒ 설치기 기본 자리 %LOCALAPPDATA%\\cys. 루트에 cys 실행 파일과 runtime\\python 이 함께 있는 첫 후보 · 없으면 None."""
+    exe = exe or sys.executable or ""
+    cands = []
+    d = os.path.dirname(os.path.abspath(exe)) if exe else ""
+    if d and os.path.basename(d).lower() == "python" and \
+            os.path.basename(os.path.dirname(d)).lower() == "runtime":
+        cands.append(os.path.dirname(os.path.dirname(d)))
+    c = which("cys")
+    if c:
+        cands.append(os.path.dirname(os.path.realpath(c)))
+    if localappdata:
+        cands.append(os.path.join(localappdata, "cys"))
+    for r in cands:   # codex 1R: 설치 루트 꼴 = cys 실행 파일 + runtime\python 둘 다(동명 shim 옆 무관한 runtime 거름)
+        if os.path.isdir(os.path.join(r, "runtime", "python")) and \
+                any(os.path.isfile(os.path.join(r, n)) for n in ("cys.exe", "cys")):
+            return r
+    return None
+
+
+def _prime_probe_path():
+    """main 머리에서 1회 — 탐침 PATH 를 정해 둔다(os.environ 무변 · 윈 밖은 늘 None)."""
+    if os.name != "nt":
+        _PROBE["path"] = None
+        return None
+    la = os.environ.get("LOCALAPPDATA")
+    _PROBE["path"] = win_probe_path(
+        os.name, os.environ.get("PATH", ""), _win_install_root(localappdata=la),
+        os.path.expanduser("~"), os.environ.get("APPDATA"), la, sep=os.pathsep)
+    return _PROBE["path"]
+
+
+def _probe_which(name):
+    """탐침용 which — 붙인 PATH 가 있으면 그것으로(없으면 지금 PATH)."""
+    return shutil.which(name, path=_PROBE["path"]) if _PROBE["path"] else shutil.which(name)
+
+
+def _probe_env():
+    """탐침 자식(uv·pip·nlm — 짧게 살고 끝남) env = 지금 env + 붙인 PATH + PYTHONDONTWRITEBYTECODE=1
+    (㉮: 짧은 PATH 의 --fix 가 동봉 python 으로 pip 를 돌려 runtime 의 pip __pycache__ 를 다시 써 봉인 changed 319 ·
+    러너 47480615116). ⛔cys·cysd 에 넘기지 않는다(_cys_run·_cysd_spawn 만 그 둘을 부른다)."""
+    env = dict(os.environ)
+    if _PROBE["path"]:
+        env["PATH"] = _PROBE["path"]
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CYS_NO_AUTOSTART"] = "1"   # codex 1R: 탐침 자식이 혹시 cys 를 불러도 데몬을 띄우지 않는다(붙인 PATH 가 데몬으로 갈 길 0)
+    return env
+
+
+def _cys_run(argv, env_kind=None, **kw):
+    """preflight 의 cys 호출 단일 입구 — 탐침 PATH·탐침 env 를 싣지 않는다(cys 는 데몬이 죽어 있으면 형제 cysd 를
+    떨어뜨려 띄운다 · src/bin/cys.rs spawn_detached_daemon). env_kind = None(상속 · 지금과 같음) · "utf8" · "no_autostart"."""
+    if env_kind == "utf8":
+        kw["env"] = _utf8_env()
+    elif env_kind == "no_autostart":
+        kw["env"] = _no_autostart_env()
+    elif env_kind is not None:
+        raise ValueError("env_kind: %r" % (env_kind,))
+    return subprocess.run(argv, **kw)
+
+
+def _cysd_spawn(argv, **kw):
+    """preflight 의 cysd 기동 단일 입구 — 떨어져 나가는 자식이라 지금 env 그대로(탐침 PATH 없음)."""
+    if "env" in kw:
+        raise ValueError("_cysd_spawn 은 env 를 받지 않는다(상속만)")
+    return subprocess.Popen(argv, **kw)
 
 
 # ── C82 판정 코어(injection-slim T5) — 체크 메서드와 시험이 같은 함수를 부른다(사본 금지) ──
@@ -1753,7 +2504,7 @@ def resolve_registration_targets():
 #   ③파싱 실패 = 거부(빈 dict 로 대체 금지) ④최초 1회 백업 보존 ⑤mkstemp+replace 원자 교체.
 #   락 사용 불가(백엔드 부재)여도 **쓰기는 진행**한다 — 직렬화 상실은 열화이고, 등록 자체를
 #   포기하면 훅이 사라진다(가용성 우선·조용하지 않게 사유를 반환값에 싣지 않고 stderr 로 남긴다).
-def _settings_rmw(settings_path, mutate, indent=2):
+def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
     """settings.json 을 락 아래에서 읽고-바꾸고-원자적으로 쓴다.
 
     `mutate(data) -> None|str` : data(dict)를 제자리 수정. 문자열을 반환하면 그 사유로 중단(무쓰기).
@@ -1768,19 +2519,26 @@ def _settings_rmw(settings_path, mutate, indent=2):
         except OSError as e:
             return "설정 디렉터리 생성 실패: %s (%s)" % (d, e)
     lock = None
+    if require_lock and _lock is None:
+        return "javis_lock 없음(잠금 불가) — 이번 런 건너뜀: %s" % settings_path
     if _lock is not None:
         try:
             lock = _lock.FileLock(settings_path + ".cys-lock", owner="preflight-settings",
                                   blocking=True, timeout=10.0, soft=True)
             lock.acquire()
+            if lock.status != _lock.ACQUIRED and require_lock:
+                return "settings 락 미획득(%s) — 이번 런 건너뜀: %s" % (lock.status, settings_path)
             if lock.status != _lock.ACQUIRED:
                 sys.stderr.write("[preflight] settings 락 미획득(%s: %s) — 직렬화 없이 진행: %s\n"
                                  % (lock.status, lock.detail, settings_path))
         except Exception as e:      # 락 인프라 고장이 등록을 죽이지 않는다
+            if require_lock:
+                return "settings 락 사용 불가(%s) — 이번 런 건너뜀: %s" % (e, settings_path)
             sys.stderr.write("[preflight] settings 락 사용 불가(%s) — 직렬화 없이 진행\n" % e)
             lock = None
     try:
         data = {}
+        existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
         if os.path.isfile(settings_path):
             try:
                 with open(settings_path, encoding="utf-8") as f:
@@ -1788,11 +2546,14 @@ def _settings_rmw(settings_path, mutate, indent=2):
             except (OSError, ValueError) as e:
                 return ("기존 settings.json 파싱 실패 — 덮어쓰기 거부(수동 복구 필요): %s (%s)"
                         % (settings_path, e))
+            existed = True
             if not isinstance(data, dict):
                 return "settings.json 루트가 객체가 아님 — 거부: %s" % settings_path
             # 최초 백업만 보존 — 재실행이 정상 백업을 손상 상태로 덮어쓰는 것을 차단.
             backup = settings_path + ".bak-preflight"
-            if not os.path.exists(backup):
+            # r4(codex r3 REVISE 1): require_lock(정리 단계)은 mutate 가 「쓴다」 로 정한 뒤 쓰기 직전에 백업 — 건너뜀이면 백업 0.
+            #   그 밖 호출자는 종전 순서 그대로.
+            if not require_lock and not os.path.exists(backup):
                 try:
                     shutil.copy2(settings_path, backup)
                 except OSError as e:
@@ -1800,6 +2561,17 @@ def _settings_rmw(settings_path, mutate, indent=2):
         err = mutate(data)
         if err:
             return err
+        # r5(codex r4 REVISE): 기존 파일을 읽었다면 첫 백업을 **반드시 시도**하고 실패하면(그 사이 잠금 밖 편집기가 지움 등) 쓰지 않는다 ·
+        #   백업이 이미 있으면 원본이 아직 있는지 확인 — 사라졌으면 옛 내용으로 되살리지 않는다(건너뜀 · 호출자가 stderr 1줄).
+        if require_lock and existed:
+            bak = settings_path + ".bak-preflight"
+            if not os.path.exists(bak):
+                try:
+                    shutil.copy2(settings_path, bak)
+                except OSError as e:
+                    return "백업 생성 실패(쓰기 중단 · 이번 런 건너뜀): %s (%s)" % (bak, e)
+            elif not os.path.isfile(settings_path):
+                return "읽은 뒤 원본이 사라짐 — 쓰지 않음(이번 런 건너뜀): %s" % settings_path
         body = json.dumps(data, ensure_ascii=False, indent=indent)
         if _lock is not None:
             _lock.atomic_write_text(settings_path, body)
@@ -1999,7 +2771,7 @@ class Preflight:
             self._init_pack_ran = False
             return False
         try:
-            r = subprocess.run(
+            r = _cys_run(
                 [cys, "init-pack", "--no-install-hook"], stdin=subprocess.DEVNULL,
                 capture_output=True, timeout=30, **NOWIN,
             )
@@ -2466,7 +3238,11 @@ class Preflight:
             return False  # symlink 거부 — 링크 너머 실파일 훼손 차단(TOCTOU 방어)
         try:
             if os.path.isfile(path):
-                shutil.move(path, path + ".broken-preflight")
+                kept, n = path + ".broken-preflight", 1
+                while os.path.lexists(kept):  # 0.15.4: 뒤의 파손본이 앞 보관본의 이름을 덮지 않는다
+                    n += 1
+                    kept = "%s.broken-preflight.%d" % (path, n)
+                shutil.move(path, kept)
         except OSError:
             return False
         self._init_pack_ran = None  # 파일을 치웠으니 재시도 허용
@@ -2576,12 +3352,62 @@ class Preflight:
             return False
         # 정확히 desired 형태(정슬래시+따옴표)만 '등록됨'으로 인정 — 구·파손(역슬래시·미따옴표)
         # 엔트리는 미등록으로 보아 _register_hook 이 교체하게 한다(멱등: 재실행 시 True).
-        desired = _cys_hook_cmd("session-start.sh")
+        try:
+            desired = _cys_hook_cmd("session-start.sh")
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("SessionStart", []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired:
+                if _hook_cmd_accepts(h.get("command", ""), "session-start.sh", desired):   # 검증 r1 고침: 산 손 고침 줄 인정
                     return True
         return False
+
+    def _win_launcher_dedupe_once(self):
+        """★1.1.22 hookdedupe(master#50620bb9 A): --fix 런에서 **한 번** — 등록 대상 settings 마다 지금 팩 훅 스크립트의
+        인정 런처 변형 중복(같은 사건·matcher 2줄 이상)을 1줄로(Rust 병합기는 각성 훅 2개만 돌아 C27·C28·C33·C55 훅에 닿지 않는다).
+        「등록됨」 판정은 그대로 둔다(중복도 등록이다 — 점검 모드에 「미등록」 거짓 보고를 내지 않게) · 읽어서 중복이 없으면 파일
+        무접촉(백업도 안 만듦) · unix = 즉시 반환(맥 무변) · 고친 줄은 stderr 1줄."""
+        if getattr(self, "_win_dedupe_done", False) or not self.fix or os.name != "nt":
+            return
+        self._win_dedupe_done = True
+        if not shell_hooks_supported():
+            return
+        try:
+            names = sorted(n for n in os.listdir(os.path.join(pack_dir(), "hooks")) if n.endswith(".sh"))
+        except OSError:
+            return
+        for t in resolve_registration_targets()[0]:
+            probe = _read_json_tolerant(t)
+            if not isinstance(probe, dict) or not _win_dedupe_settings_data(probe, names):
+                continue
+            try:
+                with open(t, encoding="utf-8") as f:
+                    lossless = _json_numbers_lossless(f.read())
+            except OSError:
+                lossless = False
+            if not lossless:   # r3 ①: 잠금·백업 전에 먼저 거른다(파일·백업 무접촉)
+                sys.stderr.write("[preflight] ⚠ 런처 표기 중복 훅 정리 건너뜀: %s — 원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등)\n" % t)
+                continue
+            notes = []
+
+            def _mutate(data, notes=notes, t=t):
+                # r3 ①②(codex r2 BLOCK 1): 다시 쓰면 남의 수까지 재직렬화된다 → 원문 수가 손실 없이 왕복 안 되면 통째 건너뜀(잠금 안에서 재확인)
+                try:
+                    with open(t, encoding="utf-8") as f:
+                        raw = f.read()
+                except OSError as e:
+                    return "원문 재독 실패(%s) — 이번 런 건너뜀" % e
+                if not _json_numbers_lossless(raw):
+                    return "원문에 손실 없이 다시 쓸 수 없는 수(지수·-0·범위 밖 등) — 이번 런 건너뜀"
+                notes.extend(_win_dedupe_settings_data(data, names))
+                return None if notes else "noop"
+
+            # r2(codex r1 BLOCK 5): 지우는 단계는 공용 잠금을 못 잡으면 이번 런 건너뜀(다음 런에 다시) — 등록 쪽 무잠금 계속은 종전 그대로.
+            err = _settings_rmw(t, _mutate, require_lock=True)
+            if err and err != "noop":
+                sys.stderr.write("[preflight] ⚠ 런처 표기 중복 훅 정리 건너뜀: %s — %s\n" % (t, err))
+            elif notes:
+                sys.stderr.write("[preflight] 런처 표기 중복 훅 정리: %s (%s)\n" % (t, ", ".join(notes)))
 
     def _register_hook(self, settings_path):
         """hook 등록. 성공=None, 실패=사유 문자열 (호출자가 FAIL로 보고).
@@ -2589,7 +3415,10 @@ class Preflight:
         안전장치는 `_settings_rmw`(G16 단일 소유자) 계약에 위임한다 — symlink 거부·파싱 실패
         거부(빈 dict 대체 금지)·최초 1회 백업·**파일별 락 + mkstemp 원자 교체**.
         """
-        cmd = _cys_hook_cmd("session-start.sh")
+        try:
+            cmd = _cys_hook_cmd("session-start.sh")
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault("SessionStart", [])
@@ -2601,10 +3430,47 @@ class Preflight:
 
         return _settings_rmw(settings_path, _mutate)
 
+    def c08b_hook_command_interprets(self):
+        """C08b 「훅 명령 해석 점검」(카드 4 · v0152-gate · codex 1R R-2): 등록 글자가 맞아도 셸이 그 글자를 풀 수
+        없으면 훅은 전부 죽는다(빈칸 경로 = 17개 rc 127 인데 C08 은 글자 일치로 PASS 였다).
+        약속하는 것 = 따옴표·낱말 수(스크립트 1개)·파일 존재·읽기·셸 문법(`sh -n`) · 관문 하나는 `--self-test` 로
+        실제 실행(부작용 0 실측). 약속하지 않는 것 = 실행 때 없는 명령·없는 `.` 소스·PATH 결손(나머지 훅은 상태를
+        쓰는 것이 섞여 실제 실행을 증명할 수 없다)."""
+        cid = "C08b.hook-command-interprets"
+        if os.name == "nt":
+            self.add(cid, SKIP, "Windows 훅 꼴(런처 + 큰따옴표)은 이 점검 밖")
+            return
+        scripts = ["session-start.sh", "role-bootstrap.sh"] + [sc for sc, _ in SELFCORR_HOOKS]
+        if os.path.isfile(os.path.join(pack_dir(), "hooks", CAPGATE_HOOK[0])):
+            scripts.append(CAPGATE_HOOK[0])
+        errs, n = [], 0
+        for sc in dict.fromkeys(scripts):
+            if not os.path.isfile(os.path.join(pack_dir(), "hooks", sc)):
+                continue
+            try:
+                cmd = _cys_hook_cmd(sc)
+            except HookPathRefused as e:
+                self.add(cid, FAIL, "훅 경로 거부 — %s (훅이 하나도 등록되지 않는다 = 역할 관문 없음)" % e)
+                return
+            why = _hook_cmd_interpret_error(cmd)
+            n += 1
+            if why:
+                errs.append("%s: %s" % (sc, why))
+        smoke = ""
+        if CAPGATE_HOOK[0] in scripts and not errs:
+            ok, smoke = _capgate_smoke(_cys_hook_cmd(CAPGATE_HOOK[0]))
+            if not ok:
+                errs.append("역할 관문 smoke: %s" % smoke)
+        if errs:
+            self.add(cid, FAIL, "등록 문자열을 셸이 풀지 못한다(훅이 실행되지 않음): " + "; ".join(errs))
+        else:
+            self.add(cid, PASS, "훅 명령 %d개 해석 OK(따옴표·낱말 수·파일·읽기·문법)%s" % (n, (" · " + smoke) if smoke else ""))
+
     def c08_hook_registered(self):
         cid = "C08.hook-registered"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         _deg = self._degrade_shell_hooks([("SessionStart", "session-start.sh")])
         if _deg:
             self.add(cid, WARN, _deg)
@@ -2645,23 +3511,33 @@ class Preflight:
         except (OSError, ValueError):
             return False
         sl = data.get("statusLine")
-        if not (isinstance(sl, dict) and "cys-statusline.sh" in sl.get("command", "")):
+        if not isinstance(sl, dict):
             return False
-        # Windows 구 파손 형태(역슬래시 경로)는 미등록으로 보아 재등록(statusLine은 단일 overwrite라 중복 없음).
-        return not (os.name == "nt" and "\\" in sl.get("command", ""))
+        return _statusline_cmd_is_ours(sl.get("command", ""))
 
     def _register_statusline(self, settings_path):
         """statusLine 등록. 성공=None, 실패=사유 문자열. 기존 statusLine은 CYS_PREV_STATUSLINE로
         래핑해 체인 보존(덮어쓰기 금지) — _register_hook과 동일한 symlink 거부·파싱 거부·최초
         백업·원자적 쓰기 철학."""
-        base = _cys_hook_cmd("cys-statusline.sh")   # 정슬래시+따옴표(Windows) / sh <abs>(unix)
+        try:
+            base = _cys_hook_cmd("cys-statusline.sh")   # 정슬래시+따옴표(Windows) / sh <abs>(unix)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             # 기존 statusLine(우리 것이 아니면) → CYS_PREV_STATUSLINE로 보존 체인(사람용 줄 위임).
             prev = data.get("statusLine")
             prev_cmd = prev.get("command", "") if isinstance(prev, dict) else ""
-            if prev_cmd and "cys-statusline.sh" not in prev_cmd:
+            # ★검증 r1 고침(codex 코드 1R 4-B): 보존 판정 = 부분 문자열(`cys-statusline.sh` 가 들었나)이 아니라 정확 꼴.
+            #   우리 줄(지금 꼴 · 옛 writer 정확 꼴 `sh <…/hooks/cys-statusline.sh>` · 그 둘의 CYS_PREV_STATUSLINE 감쌈)만
+            #   바꿔 끼우고(감싼 사람 줄은 넘겨받는다) · 그 밖 모든 줄은 CYS_PREV_STATUSLINE 으로 보존한다.
+            inner = _statusline_prev_of_ours(prev_cmd)
+            if not prev_cmd:
+                cmd = base
+            elif inner is False:
                 cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(prev_cmd), base)
+            elif inner:
+                cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(inner), base)
             else:
                 cmd = base
             data["statusLine"] = {"type": "command", "command": cmd}
@@ -2768,6 +3644,7 @@ class Preflight:
         cid = "C33.event-hooks"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         script = os.path.join(pack_dir(), "hooks", self.EVENT_HOOK)
         if not os.path.isfile(script):
             if not (self.fix and self.repair_via_init_pack() and os.path.isfile(script)):
@@ -3274,7 +4151,7 @@ class Preflight:
 
         def ping():
             try:
-                return subprocess.run(
+                return _cys_run(
                     [cys, "ping"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5, **NOWIN
                 ).returncode == 0
             except Exception:
@@ -3286,7 +4163,7 @@ class Preflight:
         cysd = shutil.which("cysd")
         if self.fix and cysd:
             log = open("/tmp/cysd-preflight.log", "ab") if os.name == "posix" else subprocess.DEVNULL
-            subprocess.Popen(
+            _cysd_spawn(
                 [cysd], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True, **NOWIN,
             )
@@ -3359,7 +4236,12 @@ class Preflight:
         except (OSError, ValueError) as e:
             self.add(cid, FAIL, "schedule.json 읽기/파싱 실패: %s (C06 먼저)" % e)
             return
-        jobs = data.get("jobs", [])
+        # ★구조 손상(최상위 객체 아님 · jobs 가 목록 아님 · 잡이 객체 아님)은 판정 불가 → FAIL 만 내고
+        #   --fix 도 쓰지 않는다(손상 파일을 덧쓰면 원본 증거가 사라진다 · 12-08 codex r2 ③ · 예외로 죽던 길).
+        jobs = data.get("jobs", []) if isinstance(data, dict) else None
+        if not isinstance(jobs, list) or not all(isinstance(x, dict) for x in jobs):
+            self.add(cid, FAIL, "schedule.json 구조 손상(최상위 객체·jobs 목록·잡 객체 아님) — C06 먼저")
+            return
         # 절대지침 "매 5분" — every_minutes는 5 이하만 충족(더 자주는 명세 이상, 더 길면 위반).
         # 5분 보고 체계는 두 형태를 허용한다(체계 존재 보장이 의도·형태는 확장):
         #   ①구 push 보고 잡: action=="push" to=="master" text|text_command (하위호환)
@@ -3372,10 +4254,7 @@ class Preflight:
                     and j.get("action") == "push" and j.get("to") == "master"
                     and (j.get("text") or j.get("text_command")))
 
-        def is_gate_report(j):
-            return (isinstance(j.get("every_minutes"), int)
-                    and j.get("action") == "command"
-                    and "javis_report_gate.py" in (j.get("command") or ""))
+        is_gate_report = is_gate_report_job
 
         def is_report(j):
             return is_push_report(j) or is_gate_report(j)
@@ -3413,12 +4292,24 @@ class Preflight:
             self.add(cid, PASS, "5분 보고 job 존재: %s (every_minutes=%s ≤5, %s)"
                      % (j.get("id"), j.get("every_minutes"), mode))
             return
-        if too_slow and not self.fix:
-            j = too_slow[0]
-            self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반"
-                     % (j.get("id"), j.get("every_minutes")))
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208): 부서 일정 시드
+        #   (javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다(부서마다
+        #   돌면 중복 보고). 여기서 요구하면 거짓 FAIL, --fix 면 뺀 잡을 되살린다 → 요구도 삽입도 않는다.
+        #   판정 = pack_is_dept_lane()(팩 폴더 이름 pack-dept-* · CEO 팩 제외).
+        #   예외는 「보고 잡이 아예 없음」 일 때만 — 보고 잡이 남아 있으면(주기 위반 포함) 주기·레인 검사 그대로.
+        if pack_is_dept_lane() and not any(is_report(x) for x in jobs):
+            self.add(cid, SKIP, "부서 팩 — 5분 보고 잡은 본부 소관(부서 시드가 일부러 뺌 · --fix 도 넣지 않음)")
             return
-        if self.fix:
+        # ★부서 레인에서는 --fix 가 일정을 바꾸지 않는다(12-08 codex r2 새 MAJOR): 남은 보고 잡이 6분
+        #   shadow 잡이면 아래 추가 갈래가 같은 id 5분 실배달 잡을 덧붙여 켰다. 판정(FAIL)은 그대로 낸다.
+        dept_lane = pack_is_dept_lane()
+        if too_slow and (not self.fix or dept_lane):
+            j = too_slow[0]
+            self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반%s"
+                     % (j.get("id"), j.get("every_minutes"),
+                        " (부서 팩 — --fix 는 일정을 바꾸지 않음)" if dept_lane else ""))
+            return
+        if self.fix and not dept_lane:
             # ★reviewer1 P1 교정: 보고 잡 전무 시 추가하는 잡은 구 push 보고 잡이 아니라 델타게이트
             #   잡(action:command)이다 — 구 push 잡 부활은 이 프로젝트가 제거하는 대상 그 자체다.
             jobs.append({
@@ -3435,6 +4326,8 @@ class Preflight:
             open(p, "w", encoding="utf-8").write(
                 json.dumps(data, ensure_ascii=False, indent=2))
             self.add(cid, FIXED, "5분 보고 job(owner-progress-gate-5min·델타게이트) 추가")
+        elif dept_lane:
+            self.add(cid, FAIL, "부서 팩 — 보고 잡 주기 이상(1~5분 아님) · --fix 는 일정을 바꾸지 않음")
         else:
             self.add(cid, FAIL, "5분 주기 master 보고 job 부재 — --fix로 추가 가능")
 
@@ -3648,13 +4541,29 @@ class Preflight:
 
     # ── C20 보조: nlm 버전 탐지 / 설치 / MCP 등록 ──
     @staticmethod
+    def _nlm_extra_dirs():
+        """PATH 밖 nlm 설치 자리(1.1.22 win-firstday C20) — uv tool·claude native 의 ~/.local/bin · pip --user 의 사용자
+        scripts(윈 = %APPDATA%\\Python\\PythonXY\\Scripts · 러너 47480615116 에서 nlm.exe 가 깔린 자리)."""
+        dirs = [os.path.join(os.path.expanduser("~"), ".local", "bin")]
+        try:
+            import sysconfig
+            scheme = (sysconfig.get_preferred_scheme("user") if hasattr(sysconfig, "get_preferred_scheme")
+                      else ("nt_user" if os.name == "nt" else "posix_user"))
+            d = sysconfig.get_path("scripts", scheme)
+            if d:
+                dirs.append(d)
+        except Exception:  # noqa: BLE001 — 자리를 못 구하면 PATH·~/.local/bin 만 본다
+            pass
+        return dirs
+
+    @staticmethod
     def _nlm_version():
-        nlm = shutil.which("nlm")
+        nlm = _probe_which("nlm") or shutil.which("nlm", path=os.pathsep.join(Preflight._nlm_extra_dirs()))
         if not nlm:
             return None, None
         try:
             out = subprocess.run([nlm, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=15, **NOWIN).stdout.decode("utf-8", "replace")
+                                 timeout=15, env=_probe_env(), **NOWIN).stdout.decode("utf-8", "replace")
             m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
             return nlm, (tuple(int(x) for x in m.groups()) if m else None)
         except Exception:
@@ -3664,15 +4573,17 @@ class Preflight:
     def _install_nlm():
         """uv → pipx → pip 폴백으로 핀 버전 설치. 성공 여부 반환."""
         candidates = []
-        if shutil.which("uv"):
-            candidates.append(["uv", "tool", "install", "--force", NLM_PIN])
-        if shutil.which("pipx"):
-            candidates.append(["pipx", "install", "--force", NLM_PIN])
-        candidates.append([sys.executable, "-m", "pip", "install", "--user",
+        uv, pipx = _probe_which("uv"), _probe_which("pipx")   # 1.1.22 win-firstday ①-b · 탐침 env(㉮ = -B·PYTHONDONTWRITEBYTECODE)
+        if uv:
+            candidates.append([uv, "tool", "install", "--force", NLM_PIN])
+        if pipx:
+            candidates.append([pipx, "install", "--force", NLM_PIN])
+        candidates.append([sys.executable, "-B", "-m", "pip", "install", "--user",
                            "--upgrade", NLM_PIN])
         for cmd in candidates:
             try:
-                if subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600, **NOWIN).returncode == 0:
+                if subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600,
+                                  env=_probe_env(), **NOWIN).returncode == 0:
                     return True
             except Exception:
                 continue
@@ -3686,7 +4597,7 @@ class Preflight:
         필요한 stdio 서버용. truthy일 때만 기입(env 경로와 동형, back-compat)."""
         if os.path.islink(mcp_path):
             return "symlink 거부: %s" % mcp_path
-        server = shutil.which(binary)
+        server = _probe_which(binary)   # 1.1.22 win-firstday ①-b: 좌석과 같은 자리(동봉 runtime·~/.local/bin)에서 찾는다
         if not server:
             return "%s 실행파일 미발견 (설치 먼저)" % binary
         data = {}
@@ -3899,7 +4810,7 @@ class Preflight:
             return
         fixed = []
         # (a) 게이트: uvx PATH 필수 (Serena는 온디맨드, 미설치)
-        uvx = shutil.which("uvx")
+        uvx = _probe_which("uvx")   # 1.1.22 win-firstday ①-b: 동봉 runtime\python 의 uvx 도 본다
         if not uvx:
             self.add(cid, FAIL,
                      "uvx 미발견 — Serena 심볼 네비게이션 불가. uv/uvx 설치 후 재시도")
@@ -4200,7 +5111,10 @@ class Preflight:
                      "C12.daemon fix=False Popen 0·coverage_battery AST 관찰전용·표면커버리지)" % p)
 
     def _register_nlm_mcp(self, mcp_path):
-        return self._register_mcp(mcp_path, "notebooklm-mcp", "notebooklm-mcp")
+        # codex 1R: nlm 을 PATH 밖(사용자 scripts·~/.local/bin)에서 찾았으면 같은 자리의 notebooklm-mcp 도 찾는다
+        b = _probe_which("notebooklm-mcp") or shutil.which(
+            "notebooklm-mcp", path=os.pathsep.join(Preflight._nlm_extra_dirs())) or "notebooklm-mcp"
+        return self._register_mcp(mcp_path, "notebooklm-mcp", b)
 
     # ── C20 NotebookLM SOT 도구 (nlm CLI + MCP 등록 + 인증) ──
     # 자동화 경계(제품 기본 절차): 설치·MCP 등록은 기계가 수행(--fix),
@@ -4220,8 +5134,10 @@ class Preflight:
             if nlm and ver and ver >= NLM_MIN_VERSION:
                 fixed.append("nlm %s 설치(핀)" % ".".join(map(str, ver)))
             else:
-                self.add(cid, FAIL,
-                         "nlm %s — SOT 도구 미비. --fix(uv/pipx/pip 자동 설치) 또는 "
+                # ★1.1.22 win-firstday(master#dc29773c): 미설치·하한 미달 = WARN — nlm 은 선택 도구(NotebookLM SOT ·
+                #   설치기 목록에 없음 · 미설치가 기능 고장으로 이어진 fleet 기록 0).
+                self.add(cid, WARN,
+                         "nlm %s — 선택 도구(NotebookLM SOT) 미설치. 쓰려면 --fix(uv/pipx/pip 자동 설치) 또는 "
                          "`uv tool install '%s'`" % (cur, NLM_PIN))
                 return
         # (b) MCP 등록 (git 루트에서만 — C13과 동일 스코프. worktree는 .git이 파일)
@@ -4243,9 +5159,12 @@ class Preflight:
         auth_ok = False
         try:
             auth_ok = subprocess.run([nlm, "login", "--check"], stdin=subprocess.DEVNULL, capture_output=True,
-                                     timeout=45, **NOWIN).returncode == 0
+                                     timeout=45, env=_probe_env(), **NOWIN).returncode == 0
         except Exception:
             pass
+        if not shutil.which("nlm"):
+            # 1.1.22 win-firstday: 찾긴 했으나 이 실행의 PATH 밖(동봉 runtime·~/.local/bin·사용자 scripts) — 셸에서 `nlm` 이 안 보일 수 있다
+            mcp_note += " · 참고: nlm 이 이 실행의 PATH 밖(%s)" % os.path.dirname(nlm)
         ver_s = ".".join(map(str, ver))
         suffix = (" · " + "; ".join(fixed)) if fixed else ""
         if not auth_ok:
@@ -4648,13 +5567,15 @@ class Preflight:
         # (c)~(e) 도구·벤더·키 안내 — 배선 모드(--wire-seat · 좌석 exec 전)에서는 건너뛴다
         #   (좌석마다 node -v 를 띄울 이유가 없다 · 배선 (b) 만이 그 자리의 목적).
         if not self.wire_only:
-            # (c) 도구 — Node 22+·FFmpeg (WARN만, 영상 제작 시 필요)
+            # (c) 도구 — Node 18+·FFmpeg (WARN만, 영상 제작 시 필요)
+            #   ★N9(TICKET=cysr-1122-v0154-low · 부록 P P-4): 하한 = 팩 모션그래픽 도구 motion-graphics-prompt 의 요구(node 18 이상) —
+            #   종전 22+ 는 팩에 없는 HyperFrames 기준이었다.
             node_major = self._node_major()
-            if node_major is None or node_major < 22:
-                warns.append("Node 22+ 필요(HyperFrames 렌더) — 현재 %s"
+            if node_major is None or node_major < 18:
+                warns.append("Node 18+ 필요(모션그래픽 렌더 motion-graphics-prompt) — 현재 %s"
                              % (node_major or "미설치"))
             if not shutil.which("ffmpeg"):
-                warns.append("FFmpeg 미설치(HyperFrames·합성 필요)")
+                warns.append("FFmpeg 미설치(합성 필요)")
             # (d) 공식 벤더 스킬 — `npx skills add`는 cwd의 .agents/skills/에 프로젝트-로컬 설치라
             # 자동 실행하지 않는다(엉뚱한 cwd 오염 방지). 영상 작업 폴더에서 1회 실행 안내.
             # ★안내문은 WARN 이 아니라 상세 꼬리다(2026-10-29 fleet-anomaly-rca): 이 줄은 조건 없이
@@ -4706,16 +5627,22 @@ class Preflight:
             return False
         if not isinstance(data, dict):
             return False
-        desired = _cys_hook_cmd(APPBUILD_HOOK)
+        try:
+            desired = _cys_hook_cmd(APPBUILD_HOOK)
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
         for entry in data.get("hooks", {}).get("PreToolUse", []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired:
+                if _hook_cmd_accepts(h.get("command", ""), APPBUILD_HOOK, desired):   # 검증 r1 고침: 산 손 고침 줄 인정
                     return True
         return False
 
     def _register_appbuild_hook(self, settings_path):
         """PreToolUse(Edit|Write|NotebookEdit)로 게이트 hook 등록. 성공=None, 실패=사유."""
-        cmd = _cys_hook_cmd(APPBUILD_HOOK)
+        try:
+            cmd = _cys_hook_cmd(APPBUILD_HOOK)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
@@ -4740,11 +5667,14 @@ class Preflight:
         data = _read_json_tolerant(settings_path)
         if not isinstance(data, dict):
             return False
-        desired = _cys_hook_cmd(script_name)
+        try:
+            desired = _cys_hook_cmd(script_name)
+        except HookPathRefused:
+            return False   # ★카드 4: 경로 거부 = 미등록
 
         for entry in data.get("hooks", {}).get(event, []):
             for h in entry.get("hooks", []):
-                if h.get("command", "") == desired and hook_timeout_satisfied(
+                if _hook_cmd_accepts(h.get("command", ""), script_name, desired) and hook_timeout_satisfied(
                         h.get("timeout"), declared_timeout):
                     return True
         return False
@@ -4812,7 +5742,10 @@ class Preflight:
         아니라 그 hook 객체의 `timeout` 하나만 올린다. append 로 처리하면 같은 명령이 두 번 실려
         **매 프롬프트마다 훅이 2회 발화**한다(큐 폭주 방향). 그리고 `max(기존, 선언)` 이라
         사용자가 더 크게 잡아둔 값은 **내리지 않는다**(오살 금지 — 한 방향으로만 여는 축)."""
-        cmd = _cys_hook_cmd(script_name)
+        try:
+            cmd = _cys_hook_cmd(script_name)
+        except HookPathRefused as _hpr:
+            return str(_hpr)   # ★카드 4: 경로 거부 = 등록 실패 사유
 
         def _mutate(data):
             arr = data.setdefault("hooks", {}).setdefault(event, [])
@@ -4823,7 +5756,7 @@ class Preflight:
                     if not isinstance(entry, dict):
                         continue
                     for h in entry.get("hooks", []):
-                        if not isinstance(h, dict) or h.get("command", "") != cmd:
+                        if not isinstance(h, dict) or not _hook_cmd_accepts(h.get("command", ""), script_name, cmd):
                             continue
                         cur = h.get("timeout")
                         if not isinstance(cur, (int, float)) or isinstance(cur, bool):
@@ -4878,6 +5811,7 @@ class Preflight:
         cid = "C27.appbuild"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         fixed, warns = [], []
         # (a) 우리 스킬이 pack에 설치됐는지
         missing = [s for s in APPBUILD_SKILLS
@@ -5001,8 +5935,8 @@ class Preflight:
         try:
             # ★부트 창 예산(R1 minor): 이 축은 WARN-only 이고 데몬이 기동 중이면 상한까지
             #   끌려간다 — 판정 품질을 떨어뜨리지 않는 선에서 짧게 잡는다(15s→6s).
-            r = subprocess.run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=6, env=_no_autostart_env(), **NOWIN)
+            r = _cys_run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=6, env_kind="no_autostart", **NOWIN)
         except (OSError, subprocess.SubprocessError) as e:
             return None, "`cys status --json` 조회 실패(%s) — 판정 불능" % e
         if r.returncode != 0:
@@ -5055,6 +5989,7 @@ class Preflight:
         cid = "C28.self-correction"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         # ★`fails` 를 여기서 만든다 — (a) 실재 검사에서도 **각성 티어 FAIL** 이 나올 수 있다
         #   (훅 본체 부재). 종전엔 (b) 등록 루프 직전에 만들어 (a)는 WARN 밖에 못 냈다.
         fixed, warns, fails = [], [], []
@@ -5656,6 +6591,7 @@ class Preflight:
         cid = "C55.grill-gate"
         if self.skipped(cid):
             return
+        self._win_launcher_dedupe_once()   # 1.1.22 hookdedupe: 등록 전에 이미 생긴 런처 표기 중복부터(--fix · nt 만)
         fixed, warns, fails = [], [], []
         pd = pack_dir()
         # (a) 엔진 존재 + self-test 통과(producer≠evaluator 분리 회귀보호)
@@ -6271,8 +7207,8 @@ class Preflight:
             return
         try:
             # WARN-only 축이라 부트 창에서 오래 붙잡지 않는다(15s→6s · R1 minor).
-            r = subprocess.run([cys, "gate-corpus", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=6, **NOWIN)
+            r = _cys_run([cys, "gate-corpus", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=6, **NOWIN)
         except (OSError, subprocess.SubprocessError) as e:
             self.add(cid, SKIP, "cys gate-corpus 호출 불가(%s)" % e, unmeasured=True)
             return
@@ -6511,7 +7447,7 @@ class Preflight:
             self.add(cid, WARN, "cys 바이너리 미발견(번들 sidecar·CYS_BIN·PATH 모두) — drain --verify 능력 확인 불가")
             return
         try:
-            r = subprocess.run([cys, "drain", "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, **NOWIN)
+            r = _cys_run([cys, "drain", "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, **NOWIN)
             help_text = (r.stdout or "") + (r.stderr or "")
             if "--verify" in help_text:
                 self.add(cid, PASS, "cys drain --verify 지원 (GUI 저장후재시작 검증 흐름 가용 · 검사=%s)" % cys)
@@ -6591,11 +7527,33 @@ class Preflight:
         cid = "C69.gate-ledger"
         if self.skipped(cid):
             return
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208 · C16 과 같은 뿌리): 부서 시드가 게이트 잡을
+        #   빼므로 부서 레인엔 대장이 생기지 않는다 → 「대장 부재」 WARN 이 거짓. 게이트 잡이 없는 부서 팩만
+        #   SKIP 하고, 게이트 잡이 남아 있으면(옛 부서 일정) 대장 검사를 그대로 한다. 일정을 못 읽거나 구조가
+        #   깨졌으면(최상위 객체 아님·jobs 없음/목록 아님·잡이 객체 아님 · 잡 필드 손상 = action·command 가
+        #   있는데 문자열 아님 · every_minutes 가 있는데 정수 아님) 「잡 없음」 증거가 아니므로 검사 유지.
+        if pack_is_dept_lane():
+            try:
+                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8") as _f:
+                    _sched = json.load(_f)
+            except (OSError, ValueError):
+                _sched = None
+            _jobs = _sched.get("jobs") if isinstance(_sched, dict) else None
+            def _job_ok(j):
+                em = j.get("every_minutes")
+                return (isinstance(j, dict)
+                        and all(isinstance(j.get(k), str) for k in ("action", "command") if k in j)
+                        and ("every_minutes" not in j
+                             or (isinstance(em, int) and not isinstance(em, bool))))
+            if (isinstance(_jobs, list) and all(isinstance(j, dict) and _job_ok(j) for j in _jobs)
+                    and not any(is_gate_report_job(j) for j in _jobs)):
+                self.add(cid, SKIP, "부서 팩 — 게이트 잡 없음(부서 시드가 일부러 뺌) · 대장 검사 대상 아님")
+                return
         # pause 존중 — pause 중이면 대장 정체가 정상이므로 검사 자체를 건너뛴다(gate-check exit 4).
         cys = shutil.which("cys") or os.environ.get("CYS_BIN")
         if cys:
             try:
-                r = subprocess.run([cys, "gate-check"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, **NOWIN)
+                r = _cys_run([cys, "gate-check"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, **NOWIN)
                 if r.returncode == 4:
                     self.add(cid, PASS, "kill-switch pause 중 — 게이트 대장 최신성 검사 skip(정체 정상)")
                     return
@@ -7265,8 +8223,8 @@ class Preflight:
             self.add(cid, SKIP, "PATH 에 cys 없음 — 데몬 판정 조회 불가(C11 소관)", unmeasured=True)
             return
         try:
-            r = subprocess.run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=15, env=_utf8_env(), **NOWIN)
+            r = _cys_run([cys, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=15, env_kind="utf8", **NOWIN)
         except Exception as e:  # noqa: BLE001
             self.add(cid, SKIP, "cys status --json 실행 불가(%s) — 미측정" % e, unmeasured=True)
             return
@@ -7694,7 +8652,7 @@ class Preflight:
         checks = [
             self.c01_pack_dir, self.c02_directives, self.c03_content_pins,
             self.c04_soul, self.c05_agents, self.c06_json_files,
-            self.c07_hook_script, self.c08_hook_registered, self.c09_round_core,
+            self.c07_hook_script, self.c08_hook_registered, self.c08b_hook_command_interprets, self.c09_round_core,
             self.c10_todo_files, self.c11_cys_binary, self.c11b_cys_dept_path,
             self.c12_daemon, self.c13_claude_md, self.c14_self,
             self.c15_report_tool, self.c16_report_schedule, self.c17_route_engine,
@@ -11245,7 +12203,8 @@ def _self_test():
               "_event_hook_scope_ok(" in _pin_src(Preflight.c28_self_correction)
               and Preflight._event_hook_scope_ok.__doc__ is not None)
         check("등록 프로브는 데몬 autostart 를 **봉인**한다(triage T10 · 두 등록기 같은 계약)",
-              "_no_autostart_env()" in _pin_src(Preflight._capgate_alert_axis)
+              'env_kind="no_autostart"' in _pin_src(Preflight._capgate_alert_axis)   # 1.1.22 win-firstday: cys 단일 입구 _cys_run 경유
+              and "_no_autostart_env()" in _pin_src(_cys_run)
               and _no_autostart_env().get("CYS_NO_AUTOSTART") == "1")
         check("명명 파이프 주소는 파일 실재 대신 **허브 표지 폴백**으로 간다(triage T12)",
               "_is_pipe_address(" in _pin_src(Preflight._capgate_daemon_present)
@@ -11422,6 +12381,7 @@ def main():
     mode = ("safe" if args.safe else "dry" if args.dry_run
             else "fix" if args.fix else "report")
 
+    _prime_probe_path()   # 1.1.22 win-firstday ①-b: 탐침 PATH(윈만 · os.environ 무변)
     pf = Preflight(fix=args.fix, skips=args.skip, mode=mode,
                    allow_irreversible=args.allow_irreversible, only=args.only)
     # ★성찰 P5: `--only` 가 아무것도 재지 못한 실행은 **판정을 내지 않는다**(rc 2 사용법 오류).

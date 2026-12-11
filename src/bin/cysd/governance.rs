@@ -1716,7 +1716,7 @@ pub(crate) fn check_alerts_with(
 }
 
 /// [`check_alerts_with`] 의 시험 이음매 — 신선도 규칙의 나이 상한(초)을 인자로 받는다(`0` = 규칙 끔). 노브 환경변수를 만지지 않고 같은 시나리오를 노브 값별로 돌린다.
-/// ★R1F-US(M-1): 이 함수는 **워치독 스레드**에서 돈다 — 스냅샷은 **캐시 전용**(`alerts::snapshot_cached_with_stale` · 신원 파일을 열지도 stat 하지도 않는다 · 항목이 있으면 만료됐어도 마지막 값 · 없으면 판정 불가 = 사용 중이라
+/// ★R1F-US(M-1): 이 함수는 **워치독 스레드**에서 돈다 — 스냅샷은 **캐시 전용**(`alerts::snapshot_cached_with_stale` · 신원 파일을 열지도 stat 하지도 않는다 · 항목이 있으면 만료됐어도 마지막 값 · 없으면 판정 불가(상한 안일 때만 사용 중 · 1.1.22 N4)라
 /// 실패 방향은 경보 유지)이다. 신원 캐시는 상태줄 보고(`usage.report` 귀속 경로)와 RPC 의 읽기-통과 조회가 채운다. 이 틱(큐 배달·사망 감지·데드맨과 같은 틱)은 신원 파일을 열지도 stat 하지도 않는다(팩 설정·상태 폴더·분석 DB 판독은 0.14.42 와 같다).
 /// 붙들 키(`stale_suppressed`)는 임계 이상인 창의 것만이다(임계 미만의 낡은 창이 남의 발화 키를 붙들지 않는다 — 그래서 스냅샷이 `cfg` 를 받는다).
 pub(crate) fn check_alerts_with_stale(
@@ -6808,6 +6808,8 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // Membership and role queue ownership have transferred; no later caller can
     // enter preparation for this incarnation. Do not hold the gate across kill/wait.
     drop(operation);
+    // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ②): 아직 Return 을 기다리던 보류 본문은 좌석과 함께 조용히 사라지지 않고 증거 줄로 남는다(해시·길이만).
+    crate::handlers::dispose_held_on_seat_close(daemon, &surface);
     // ★D7(BOOTSTRAP_HARDENING WP-3): 묘비를 kill 루프 **이전**에 선영속 — 아래 kill 구간에서
     // 데몬이 SIGKILL/크래시로 죽으면 in-memory 묘비가 디스크에 없어 다음 콜드부트 phoenix가
     // "의도 삭제된 역할"을 부활시켰다. surfaces 락 해제 직후라 persist_topology 재진입 안전
@@ -9971,6 +9973,23 @@ pub(crate) struct PromptObs {
     /// ★(0.14.42 · 수정 3회차 FV2-1) 커서가 든 **입력 블록**([`ComposerBlock`]) — 요청한 관측([`observe_prompt_block`])만
     /// 채운다(큐 틱 등 나머지 관측은 `None` · 비용 0). 커서가 입력 블록 안이 아니면 `None`.
     pub(crate) block: Option<ComposerBlock>,
+    /// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver) 창 폭(칸) — `screen` 과 **같은 파서 잠금**에서 읽는다(0 = 안 읽음).
+    /// [`cys::readiness::clipped_placeholder_render`] 만 쓴다(잘림은 오른쪽 끝에서 일어난다).
+    pub(crate) pane_cols: u16,
+    /// ★1.1.22 N2 E(codex r1 ① · master#13caf028) 커서 뒤 글자가 **전부 흐림(SGR 2)** 인가 — [`after_cursor_dim_of`] 를 `screen` 과 같은 파서 잠금에서
+    /// (`None` = 커서 뒤 글자 없음·커서 화면 밖). 잘린 안내 문구 인정([`clipped_layout_placeholder`])만 쓴다.
+    pub(crate) after_cursor_dim: Option<bool>,
+}
+
+/// ★1.1.22 N2 잘린 안내 문구를 이 프레임에서 인정할 글 — [`cys::readiness::clipped_placeholder_render`] + **흐림 조건**(E).
+/// 실물 codex-cli 0.167.0 23칸 PTY 실측: 안내 문구는 `ESC[2m` 흐림으로 그려지고(`› ESC[2mAsk Codex to do anyt`), 사람이 같은 글자를 치면
+/// 보통 굵기(`ESC[22m`)다 — 그래서 사람이 안내 문구 앞머리를 똑같이 치고 커서를 맨 앞으로 옮긴 초안(계수 0 · 재시작 뒤)은 여기서 갈린다.
+/// 큐 레이아웃 축·진단 입력줄 가시성이 같은 함수를 쓴다(진단 = 틱).
+pub(crate) fn clipped_layout_placeholder(obs: &PromptObs, marker: &str, placeholder: Option<&str>) -> Option<String> {
+    if obs.after_cursor_dim != Some(true) {
+        return None;
+    }
+    cys::readiness::clipped_placeholder_render(&obs.layout_screen, marker, placeholder, obs.pane_cols)
 }
 
 impl PromptObs {
@@ -10603,6 +10622,8 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
             quiet_secs,
             alt_screen,
             block: None,
+            pane_cols: cols,
+            after_cursor_dim: None,
         };
     }
     let before_all = screen.contents_between(cr, 0, cr, cc);
@@ -10637,6 +10658,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
     } else {
         None
     };
+    let after_cursor_dim = after_cursor_dim_of(screen, cr, cc); // ★1.1.22 N2 E: 같은 파서 잠금(한 프레임)
     drop(p);
     let (quiet_secs, alt_screen, output_gen_after) = observe_tail(s);
     PromptObs {
@@ -10652,6 +10674,8 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
         quiet_secs,
         alt_screen,
         block,
+        pane_cols: cols,
+        after_cursor_dim,
     }
 }
 
@@ -10934,6 +10958,10 @@ fn prompt_gate_input_with_approval(
     // ★(리뷰 R5) 화면과 **같은 관측**의 값이다(따로 읽지 않는다 — 합성 금지).
     let alt_screen = obs.alt_screen;
     let quiet = queue_quiet_secs();
+    // ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver · 원작자 0.15.3 U1 재구현): 좁은 창이 오른쪽 끝에서 자른 안내 문구를 **이 프레임의 폭**으로
+    //   증명했을 때만 그 잘린 글이 레이아웃 축에서 안내 문구를 대신한다. 입력 축·그 밖 판독은 선언 문구 그대로. 증명 없음 = 선언 문구 = 종전 거부.
+    let clipped_placeholder = clipped_layout_placeholder(obs, marker, placeholder);
+    let layout_placeholder = clipped_placeholder.as_deref().or(placeholder);
     PromptGateInput {
         marker_seen: obs.marker_seen,
         input,
@@ -10966,7 +10994,7 @@ fn prompt_gate_input_with_approval(
             && cys::readiness::composer_layout_static_ok(
                 &obs.layout_screen,
                 marker,
-                placeholder,
+                layout_placeholder,
                 cys::readiness::idle_quiet_from(Some(obs.quiet_secs as f64)),
             ),
         quiet_for: obs.quiet_secs,
@@ -11157,10 +11185,16 @@ pub(crate) fn seat_screen_probe_with(
                 (cr < rows).then(|| (screen.contents_between(cr, 0, cr, cc), screen.contents_between(cr, 0, cr, cols)));
             let cursor_row = cursor_text.as_ref().map(|(b, r)| (b.as_str(), r.as_str()));
             let marker = tick_prompt_marker(&markers, cursor_row, &contents).unwrap_or("");
+            let rows_joined = rows_text.join("\n");
+            // ★1.1.22 N2: 틱([`prompt_gate_input_with_approval`])과 같은 잘림 대입 — 진단 = 틱 계약(A3).
+            //   흐림 조건(E)도 틱과 같다 — 같은 잠금에서 뜬 `after_cursor_dim`.
+            let clipped = (after_cursor_dim == Some(true))
+                .then(|| cys::readiness::clipped_placeholder_render(&rows_joined, marker, placeholder.as_deref(), cols))
+                .flatten();
             cys::readiness::composer_layout_why(
-                &rows_text.join("\n"),
+                &rows_joined,
                 marker,
-                placeholder.as_deref(),
+                clipped.as_deref().or(placeholder.as_deref()),
                 cys::readiness::idle_quiet_from(Some(quiet_secs as f64)),
             )
         });
@@ -11237,7 +11271,10 @@ pub(crate) fn input_line_visibility(
                 Some(true)
             } else {
                 // ★(1.1.11 · WINQ-2 동형 ⓐ) stale 리셋과 같은 재료(물리 행) — 진단 = 리셋 술어 계약 유지.
-                composer_rest_empty(&obs.layout_screen, &obs.marker, placeholder, (before.as_str(), after.as_str())).map(|empty| !empty)
+                // ★1.1.22 N2 Q2′(master#13caf028): 좁은 창의 잘린 안내 문구도 틱과 같은 판정으로 안내 문구 행으로 본다(넓은 창 온전한 문구와 같은 진단).
+                let clipped = clipped_layout_placeholder(obs, &obs.marker, placeholder);
+                composer_rest_empty(&obs.layout_screen, &obs.marker, clipped.as_deref().or(placeholder), (before.as_str(), after.as_str()))
+                    .map(|empty| !empty)
             };
             (draft_visible, Some(!after.trim().is_empty()))
         }
@@ -11690,9 +11727,12 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
         if d.alt_fg_agent {
             (
                 "alt_screen",
+                // ★1.1.22 N2 📌2: 「27칸」 = codex 안내 문구 24자 + 마커·빈칸 2 + 비우는 끝 칸 1(agents.json `composer_placeholder`) — 잘림 인정 최소 글자
+                //   `cys::readiness::PLACEHOLDER_CLIP_MIN_CHARS`(8) 와 같은 문구에서 나온 값이다(문구가 바뀌면 둘 다 다시 잰다).
                 format!(
                     "전체화면(대체 화면)이라 프롬프트를 확인하지 못한다 — 전경이 에이전트라 {}. 그래도 막혀 있으면 Claude Code 면 `/tui default`; \
-                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다",
+                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다; \
+                     Codex 이고 창이 27칸보다 좁다면 안내 문구가 잘려 그려져 확인하지 못했을 수 있다 — 창을 27칸 이상으로 넓힌다",
                     promise(d)
                 ),
             )
@@ -15788,6 +15828,14 @@ fn deliver_queued(
         if s.queue_completion_pending.swap(false, Ordering::AcqRel) {
             starve_alerted.remove(&s.id); // terminal submission, never a mere handoff
         }
+        // ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 재구현 · TICKET=cysr-1122-v0152-core-1203): 큐는 비었는데
+        //   「쓰다 만 글」 계수가 남은 좌석 — 아래 빈 큐 `continue` 때문에 stale 리셋(`maybe_reset_stale_pending_input`)에 닿지 못해
+        //   대화창 키(/config·/login 을 닫은 뒤 등)가 남긴 계수가 사람이 Ctrl-U 를 칠 때까지 남았다(직접 send 거부 · 순환이 초안으로 읽음).
+        //   ★r2(codex 1R 항목 2): 지웠으면 이 좌석의 이 틱 나머지를 건너뛴다(기존 큐 길의 「리셋 틱에는 배달하지 않는다」 와 같은 규칙) —
+        //   지운 직후 들어온 큐 머리를 같은 틱에 배달하지 않는다.
+        if reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs) {
+            continue;
+        }
         // ★G1(W2-D): 머리 스냅샷 — 빈 큐는 어느 분기에서도 할 일이 없다(depth 경보는
         // depth≥임계≥1, 기아 경보는 머리 존재가 전제 — 관측 동등·무회귀). 락은 순간 보유.
         // 스냅샷과 실제 배달(deliver_head_locked) 사이 머리가 바뀌는 창은 clear(drain·
@@ -15956,7 +16004,7 @@ fn deliver_queued(
             // ★(0.14.31 · B-2②) input_pending 고착 수리 — 화면은 빈 프롬프트·정적·모달 없음인데
             //   데몬 계수만 >0 인 상태가 **같은 세대**로 quiet 임계 이상 지속되면 stale 로 리셋.
             //   리셋 틱에는 배달하지 않는다(다음 틱이 다시 관측한다).
-            if maybe_reset_stale_pending_input(daemon, &s, &obs, quiet, marker, placeholder) {
+            if maybe_reset_stale_pending_input(daemon, &s, &obs, quiet, marker, placeholder, false) {
                 block(BLOCKED_INPUT_PENDING);
                 continue;
             }
@@ -16083,6 +16131,42 @@ fn deliver_queued(
 /// 영구히 배달을 잃는다(관측상 dead pane).
 static QUEUE_SEAT_CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 재구현 · TICKET=cysr-1122-v0152-core-1203) — **큐가 빈** 좌석의
+/// [`maybe_reset_stale_pending_input`]. 큐 순회는 빈 큐 좌석에서 그 함수에 닿기 전에 `continue` 한다. 조건·quiet 창은 그 함수
+/// 그대로(같은 세대 · 화면 빈 입력 · 정적 · 모달 없음)이고 거절이 셋 더 있다: 살아 있는 에이전트 좌석만 · 순환의 quiescing 창
+/// 안에서는 안 함(순환이 치는 중) · 열린 붙여넣기가 있으면 안 함. 창에 쓰는 것 0 — 바꾸는 것은 계수뿐(`queue.input_pending_reset`).
+/// 비용: 계수 0 좌석은 원자 읽기 1회로 끝난다(평시 0) · 화면 관측은 계수 > 0 ∧ 큐 빔 ∧ 에이전트 좌석에서만.
+/// 실패 방향: 거절은 전부 「계수를 그대로 둠」 = 종전 거동(보류) — 사람 글을 지우는 쪽으로 넓히지 않는다(I-1).
+fn reset_stale_count_on_idle_seat(
+    daemon: &Arc<Daemon>,
+    s: &Arc<crate::state::Surface>,
+    quiet: u64,
+    quiesce_hold: u64,
+    tick_defs: &dyn Fn() -> Arc<(serde_json::Value, serde_json::Value)>,
+) -> bool {
+    if s.pending_input_bytes.load(Ordering::Relaxed) == 0
+        || !s.pending_queue.lock().unwrap().is_empty()
+        || !crate::alert_route::seat_is_agent_backed(s)
+    {
+        return false;
+    }
+    if quiescing_since_and_age(daemon, s).is_some_and(|(_, age)| quiesce_hold_active(Some(age), quiesce_hold)) {
+        return false;
+    }
+    {
+        let st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_paste && st.paste_opened_at.is_some_and(|t| t.elapsed().as_secs() < PASTE_OPEN_TTL_SECS) {
+            return false;
+        }
+    }
+    let Some((markers, placeholder)) = surface_prompt_marker(s, &tick_defs()) else {
+        return false;
+    };
+    let obs = observe_prompt(s, &markers);
+    // 큐 빔은 지우기 직전에 다시 확인한다(require_empty_queue = true · 락 차례 pending_queue → input_gate).
+    maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref(), true)
+}
+
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
 ///     ∧ 선택기 행·작업 중 어휘·전경 모달 없음
@@ -16097,6 +16181,7 @@ fn maybe_reset_stale_pending_input(
     quiet: u64,
     marker: &str,
     placeholder: Option<&str>,
+    require_empty_queue: bool,
 ) -> bool {
     let quiet_for = obs.quiet_secs;
     let pending = s.pending_input_bytes.load(Ordering::Relaxed);
@@ -16153,6 +16238,13 @@ fn maybe_reset_stale_pending_input(
     *slot = None;
     drop(slot);
     {
+        // ★1.1.22 v0152-core r2(codex 1R 항목 2): 빈 큐 좌석 갈래(`reset_stale_count_on_idle_seat`)는 큐가 빈 것을 관측 전에 한 번 봤을 뿐이다 —
+        //   그 사이 enqueue 가 들어왔으면 지우지 않는다. 큐 락을 **먼저** 잡고 그 안에서 input_gate 를 잡는다(기존 락 차례 pending_queue → input_gate)
+        //   — 지우는 동안 enqueue 가 끼어들지 못한다. 큐 길(false)은 종전 그대로(큐 락을 잡지 않는다).
+        let queue_guard = require_empty_queue.then(|| s.pending_queue.lock().unwrap());
+        if queue_guard.as_ref().is_some_and(|q| !q.is_empty()) {
+            return false;
+        }
         let _gate = s.input_gate.lock().unwrap();
         // ★(리뷰 R5 · codex major) **상태 변경 시점에도** 관측의 유효성을 재확인한다 — 입력 세대·
         //   바이트 수만 보면 "일관된 빈 화면을 본 뒤 reader 가 실제 초안·선택기를 그렸는데 입력
@@ -26431,6 +26523,115 @@ mod tests {
         assert!(s.pending_queue.lock().unwrap().is_empty(), "codex » composer 는 배달 자격; blocked_reason={}", blocked_reason(&s));
     }
 
+    /// ★1.1.22 N2(TICKET=cysr-1122-v0154-deliver · 원작자 0.15.3 U1 `5b09f3864` 재구현 · 부록 A A10): **좁은 Codex 창의 잘린 안내 문구**.
+    /// 창이 좁으면 codex 가 안내 문구(`Ask Codex to do anything`)를 한 줄에 그리고 오른쪽 끝에서 자른다(줄바꿈 아님) — 정확 일치만
+    /// 인정하던 판정이 그 좌석을 `alt_screen` 으로 영원히 붙잡았다(원작자 실측 dept-5 surface:615 · 23칸 · 1,942초). 아래 프레임은 그
+    /// 실측 프레임 그대로다. 입구를 **여는** 고침이라 계속 막혀야 하는 대조군을 먼저 단언한다: 사람 글(창 끝까지) · 사람 몫 계수가 있음 ·
+    /// 작업 중 · 출력 중 · 넓은 창의 잘린 꼴 · 넓은 창의 문구 아닌 글 · 8글자 미만 앞머리. 넓힌 창의 온전한 문구는 고치기 전후 모두 배달.
+    #[test]
+    fn n2_codex_narrow_pane_clipped_placeholder_delivers_and_controls_stay_held() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("n2-codex-narrow");
+        let (daemon, s) = wp5_seat("n2-codex-narrow", "codex");
+        let frame = |composer: &'static str, busy: &[&'static str]| -> Vec<&'static str> {
+            let mut v: Vec<&'static str> = vec![
+                "  'DIRECTIVE-ACK-' 그", "  리고 '84947704'", " ", " ", "• DIRECTIVE-ACK-", "  84947704", " ",
+                "  Worked for 2s • 7:44 ", "  AM                   ", " ",
+            ];
+            v.extend_from_slice(busy);
+            v.extend_from_slice(&[" ", composer, " ", "  GPT-6-Luna medium ·", "  ~/dev · 검토 지침 확", "  인", "  ← for agents     ⚠ 2"]);
+            v
+        };
+        let run = |cols: u16, lines: &[&str], quiet: u64, pending: u64, body: &str| -> (bool, String) {
+            *s.last_queue_delivery_at.lock().unwrap() = None;
+            *s.queue_blocked.lock().unwrap() = None;
+            s.parser.lock().unwrap().set_size(24, cols);
+            let e = daemon.next_queue_entry(body.into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(e);
+            let row = lines.iter().position(|l| l.starts_with('›')).expect("composer row") as u16;
+            paint_screen(&s, lines, row, 2, true);
+            s.set_pending_input(pending);
+            quiet_since(&s, quiet);
+            tick(&daemon);
+            let delivered = s.pending_queue.lock().unwrap().is_empty();
+            let why = blocked_reason(&s);
+            s.pending_queue.lock().unwrap().clear();
+            (delivered, why)
+        };
+        // ── 계속 막혀야 하는 대조군(고치기 전후 같음) ──
+        let (d, why) = run(23, &frame("› fix the failing test", &[]), 5, 0, "[n2] 사람 글 · 창 끝");
+        assert!(!d && why.starts_with("alt_screen"), "초안(문구 아닌 글)이 창 끝에 닿아도 막혀야: delivered={d} why={why}");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 12, "[n2] 사람 몫 계수");
+        assert!(!d, "사람이 친 바이트가 남아 있으면 잘린 문구 꼴이어도 막혀야: why={why}");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &["• Working (1s •", "  esc to interrupt)"]), 5, 0, "[n2] 작업 중");
+        assert!(!d && why.starts_with("busy"), "작업 중 프레임: delivered={d} why={why}");
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &["• Working (1s • esc to", "  interrupt)"]), 0, 0, "[n2] 출력 중");
+        assert!(!d, "출력이 흐르는 프레임(정적 아님): why={why}");
+        let (d, why) = run(110, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 0, "[n2] 넓은 창 잘린 꼴");
+        assert!(!d && why.starts_with("alt_screen"), "넓은 창에서 창 끝에 닿지 않은 앞머리 = 사람 글: delivered={d} why={why}");
+        let (d, why) = run(110, &frame("› fix the failing test", &[]), 5, 0, "[n2] 넓은 창 문구 아닌 글");
+        assert!(!d && why.starts_with("alt_screen"), "넓은 창의 문구 아닌 글: delivered={d} why={why}");
+        let (d, why) = run(10, &[" ", "› \x1b[2mAsk Code\x1b[22m", " "], 5, 0, "[n2] 8글자 미만 앞머리");
+        assert!(!d && why.starts_with("alt_screen"), "창 끝이어도 8글자 미만 앞머리(사람이 칠 수 있는 낱말)는 막혀야: delivered={d} why={why}");
+        // E(codex r1 ①): 사람이 안내 문구 앞머리를 **똑같이** 쳐 창 끝에 닿고 커서를 맨 앞(col 2)으로 옮긴 초안 · 계수 0(재시작 뒤) — 흐림이 아니라 막힘
+        //   (실물 codex-cli 0.167.0: 안내 문구 = ESC[2m · 사람 글 = ESC[22m)
+        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, 0, "[n2] 사람이 친 같은 글");
+        assert!(!d && why.starts_with("alt_screen"), "흐림이 아닌 같은 글자(사람 초안)를 안내 문구로 읽었다: delivered={d} why={why}");
+        // K1b(988 MINOR 1 · master#4d09835b): 좁은 창에서 줄바꿈된 사람 초안의 첫 줄이 문구 앞머리로 창 끝까지 차고(흐림 아님) 커서가 줄 머리(2열) · 사람 몫 0
+        //   — 흐림 조건(E)이 막는다(988 후보 「바로 아래 빈 줄」 은 미실측이라 넣지 않음)
+        let mut k1b = frame("› Ask Codex to do anyt", &[]);
+        let at = k1b.iter().position(|l| l.starts_with('›')).expect("composer row");
+        k1b[at + 1] = "  hing about the bug";
+        let (d, why) = run(23, &k1b, 5, 0, "[n2] K1b 줄바꿈 초안 · 커서 줄 머리");
+        assert!(!d, "줄바꿈된 사람 초안(첫 줄 = 문구 앞머리) 위에 배달했다: why={why}");
+        // D(codex r1 ②): 작업 중 낱말 없이 출력만 흐르는 프레임(정적 0초) — 정적 AND 만으로 막혀야
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 0, 0, "[n2] 출력 중 · 낱말 없음");
+        assert!(!d && why.starts_with("alt_screen"), "Working 낱말 없는 출력 중 프레임: delivered={d} why={why}");
+        // ── 대조군: 넓힌 창의 온전한 문구는 고치기 전후 모두 배달 ──
+        let (d, why) = run(110, &frame("› \x1b[2mAsk Codex to do anything\x1b[22m", &[]), 5, 0, "[n2] 넓힌 창");
+        assert!(d, "넓힌 창의 온전한 문구는 배달돼야: {why}");
+        // ── 결함: 좁은 창 · 오른쪽 끝에서 잘린 문구 · 유휴·정적 ──
+        let (d, why) = run(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[]), 5, 0, "[n2] 좁은 창");
+        assert!(d, "좁은 codex 창(원작자 실측 615 프레임)은 배달돼야; blocked_reason={why}");
+        // 진단 = 틱(A3 계약): 같은 좁은 프레임에서 진단의 레이아웃 판독도 「ok」 · 사람 글 프레임은 「ok」 아님(대조군).
+        //   배달된 본문은 시험 좌석 PTY 의 메아리로 화면을 바꾸므로 진단은 **새로 칠한** 프레임(배달 없음)에서 잰다. 정의는 틱과 같은 것
+        //   (`load_adapter_defs`)을 넘긴다 — 진단 캐시(`diag_adapter_defs` · 5초 프로세스 전역)는 시험 순서에 따라 다른 상자의 정의를 들 수 있다.
+        let defs = || Arc::new(super::load_adapter_defs());
+        let diag_of = |cols: u16, lines: &[&str]| {
+            s.parser.lock().unwrap().set_size(24, cols);
+            let row = lines.iter().position(|l| l.starts_with('›')).expect("composer row") as u16;
+            paint_screen(&s, lines, row, 2, true);
+            quiet_since(&s, 5);
+            super::queue_block_diag_with(&daemon, &s, &defs).layout_why
+        };
+        assert_eq!(diag_of(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), Some("ok"), "진단이 틱과 달리 잘린 문구를 못 알아봤다");
+        assert_ne!(diag_of(23, &frame("› fix the failing test", &[])), Some("ok"), "사람 글 프레임을 진단이 빈 입력줄로 읽었다");
+        assert_ne!(diag_of(110, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), Some("ok"), "넓은 창의 잘린 꼴을 진단이 빈 입력줄로 읽었다");
+        assert_ne!(diag_of(23, &frame("› Ask Codex to do anyt", &[])), Some("ok"), "흐림 아닌 같은 글자를 진단이 빈 입력줄로 읽었다");
+        // Q2′(master#13caf028): 진단 입력줄 가시성 — 좁은 창 잘린 안내 문구 = 넓은 창 온전한 문구와 같은 (초안 안 보임, 커서 뒤 글자 있음) · 사람 글은 초안 보임
+        let vis_of = |cols: u16, lines: &[&str]| {
+            let _ = diag_of(cols, lines);
+            super::seat_input_line_visibility_with(&s, &defs)
+        };
+        let wide = vis_of(110, &frame("› \x1b[2mAsk Codex to do anything\x1b[22m", &[]));
+        assert_eq!(wide, (Some(false), Some(true)), "premise: wide full placeholder");
+        assert_eq!(vis_of(23, &frame("› \x1b[2mAsk Codex to do anyt\x1b[22m", &[])), wide, "좁은 창 잘린 문구를 진단이 초안으로 적었다");
+        assert_eq!(vis_of(23, &frame("› Ask Codex to do anyt", &[])).0, Some(true), "사람이 친 같은 글자는 초안 보임");
+    }
+
+    /// ★1.1.22 N2(D1-B · 원작자 `2b2c3a643` 문장): `alt_screen` 해결 안내 — 전경이 에이전트인 갈래에만 「Codex 이고 창이 27칸보다 좁다면」 문장이 붙고,
+    /// 기존 문장(`/tui default` · `win-no-alt-screen`)은 남는다. 전경이 다른 프로그램인 갈래는 바이트 그대로(그 문장 없음).
+    #[test]
+    fn n2_alt_screen_remedy_names_the_codex_27_column_cause_only_for_an_agent_foreground() {
+        let base = QueueBlockDiag::default();
+        let (c, t) = queue_remedy(BLOCKED_ALT_SCREEN, &QueueBlockDiag { alt_fg_agent: true, ..base.clone() });
+        assert_eq!(c, "alt_screen");
+        assert!(t.contains("Codex 이고 창이 27칸보다 좁다면") && t.contains("창을 27칸 이상으로 넓힌다"), "{t}");
+        assert!(t.contains("`/tui default`") && t.contains("~/.cys/win-no-alt-screen"), "기존 문장이 남아야: {t}");
+        let (_, t) = queue_remedy(BLOCKED_ALT_SCREEN, &base);
+        assert!(!t.contains("27칸"), "전경이 에이전트가 아니면 Codex 문장 없음: {t}");
+    }
+
     /// ★(0.14.31 · 리뷰 R1 · claude minor 7) **codex 작업 중 프레임은 배달 자격이 아니다** —
     /// 2026-09-07 19:08 로컬 PTY 실측(codex-cli 0.153.4 · `impl/R2-WP5-queue-codex-busy-frame-1908.txt`).
     ///
@@ -26805,6 +27006,8 @@ mod tests {
             quiet_secs,
             alt_screen: true,
             block: None,
+            pane_cols: 0,
+            after_cursor_dim: None,
         };
         for knob in ["1", "3", "30"] {
             let _knob = QueueEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", knob)]);
@@ -27173,6 +27376,8 @@ mod tests {
             quiet_secs: quiet,
             alt_screen: alt,
             block: None,
+            pane_cols: 0,
+            after_cursor_dim: None,
         };
         let b = |w: &'static str| PromptGate::Blocked(w);
         let cases: Vec<(&str, PromptGate, super::PromptObs, bool, crate::repaint::ScreenObs)> = vec![
@@ -34330,6 +34535,8 @@ mod tests {
             quiet_secs: 9,
             alt_screen: false,
             block: None,
+            pane_cols: 0,
+            after_cursor_dim: None,
         };
         assert_eq!(input_line_visibility(&base(), None), (Some(false), Some(false)));
         let mut o = base();
@@ -34389,6 +34596,8 @@ mod tests {
             quiet_secs: 9,
             alt_screen: false,
             block: None,
+            pane_cols: 0,
+            after_cursor_dim: None,
         }
     }
 
@@ -34973,6 +35182,257 @@ mod tests {
             "alt 좌석의 안내문 화면이 배달됐다 — 이 판은 큐 막힘의 판정을 바꾸지 않는다:\n{}",
             table.join("\n")
         );
+    }
+
+    // ─────────── ★1.1.22 v0152-core 카드 2(원작자 0.15.2 ADD-EMPTYDRAFT E3 시험의 우리 판 · TICKET=cysr-1122-v0152-core-1203) ───────────
+    // 큐가 빈 좌석에서도 빈 입력줄 위의 stale 계수가 지워진다. 종전에는 stale 리셋이 큐 순회 안에서만 돌아, 대화창 키가 남긴 계수가
+    // 사람이 Ctrl-U 를 칠 때까지 남았다(직접 send 거부 · cycle-agent 가 사람 초안(`human_bytes > 0`)으로 읽음).
+    // 원작자 4 시험 중 흐린 제안 글(dim) 1건은 우리에 없는 0.14.56 D1 판독을 전제로 해 옮기지 않았다(그 꼴은 우리 종전대로 보류).
+
+    /// claude 좌석 · **빈 큐** · 대화창 키(아래 화살표 · 스페이스 · 닫는 Esc)가 남긴 계수.
+    fn emptydraft_seat(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        let (daemon, s) = marker_seat(tag);
+        s.pending_queue.lock().unwrap().clear();
+        for chunk in [&b"\x1b[B"[..], b" ", b"\x1b"] {
+            s.apply_pending_input(chunk, InputOrigin::Human);
+        }
+        assert!(s.pending_input_bytes.load(AtomicOrdering::Relaxed) > 0, "premise: dialog keys leave a count");
+        (daemon, s)
+    }
+
+    /// stale 창을 잠 없이 건넌 두 틱: 첫 틱이 스탬프 · 스탬프를 되감음 · 둘째 틱이 판정.
+    fn emptydraft_two_ticks(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> u64 {
+        quiet_since(s, 10);
+        tick(daemon);
+        if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+            stamp.2 -= std::time::Duration::from_secs(10);
+        }
+        quiet_since(s, 10);
+        tick(daemon);
+        s.pending_input_bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    fn emptydraft_resets(daemon: &Arc<Daemon>) -> usize {
+        daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
+    }
+
+    /// 빈 입력줄을 그리고 PTY 출력이 없는 창 안에서 두 틱 — (계수, 사람 몫, 리셋 사건 수). `after_paint` 는 출력을 끼워 넣는 자리.
+    fn emptydraft_on_screen(
+        daemon: &Arc<Daemon>,
+        s: &Arc<crate::state::Surface>,
+        mut paint: impl FnMut(),
+    ) -> (u64, u64, usize) {
+        crate::state::test_until_no_pty_output(s, "v0152 카드 2 empty composer", || {
+            paint();
+            let count = emptydraft_two_ticks(daemon, s);
+            (count, s.pending_input.lock().unwrap().human, emptydraft_resets(daemon))
+        })
+    }
+
+    #[test]
+    fn v0152_emptydraft_idle_seat_stale_count_resets_on_an_empty_composer() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-empty");
+        assert_eq!(
+            emptydraft_on_screen(&daemon, &s, || paint_prompt(&s, "", "")),
+            (0, 0, 1),
+            "빈 입력줄 + 정적: 빈 큐에서도 stale 계수와 그 사람 몫(cycle-agent 가 읽음)이 지워지고 리셋 사건 1 · agent_backed={} screen={:?}",
+            crate::alert_route::seat_is_agent_backed(&s),
+            s.parser.lock().unwrap().screen().contents().trim_end()
+        );
+    }
+
+    /// 처음 그린 프롬프트 위에 기동 출력이 찍히는 꼴(윈도 모양) — 그 창은 무효가 되고 다음 창에서 지운다.
+    #[test]
+    fn v0152_emptydraft_idle_reset_waits_out_output_printed_over_the_prompt() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-late");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-late");
+        let mut paints = 0;
+        let got = emptydraft_on_screen(&daemon, &s, || {
+            paint_prompt(&s, "", "");
+            paints += 1;
+            if paints == 1 {
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                s.parser.lock().unwrap().process(b"\x1b[2J\x1b[H");
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        });
+        assert!(paints >= 2, "the forced output must void the first window");
+        assert_eq!(got, (0, 0, 1));
+    }
+
+    /// 사람 글 보호(I-1): 지우지 않는 6종 — 글자 1 · Home 뒤 글 · 대화창 열림(입력줄 없음) · 순환 quiescing 창 · 에이전트 종료 · 열린 붙여넣기.
+    #[test]
+    fn v0152_emptydraft_idle_reset_keeps_every_real_draft_and_closed_windows() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        type Setup = fn(&Arc<crate::state::Surface>);
+        let cases: [(&str, Setup); 6] = [
+            ("one typed character", |s| paint_prompt(s, "4", "")),
+            ("plain text after a Home-moved cursor", |s| paint_prompt(s, "", "4")),
+            ("no composer row (a dialog is open)", |s| {
+                s.parser.lock().unwrap_or_else(|e| e.into_inner()).process(b"\x1b[2J\x1b[H  Settings   Status   Config\r\n");
+            }),
+            ("quiescing window (a cycle is typing)", |s| {
+                *s.agent_status.lock().unwrap() = Some(crate::state::AgentStatus {
+                    state: "quiescing".into(),
+                    context_pct: None,
+                    task: None,
+                    updated_at: now_epoch(),
+                });
+                paint_prompt(s, "", "");
+            }),
+            ("the agent has exited", |s| {
+                s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
+                paint_prompt(s, "", "");
+            }),
+            ("a paste is still open", |s| {
+                s.apply_pending_input(b"\x1b[200~abc", InputOrigin::Human);
+                paint_prompt(s, "", "");
+            }),
+        ];
+        for (i, (why, setup)) in cases.into_iter().enumerate() {
+            let (daemon, s) = emptydraft_seat(&format!("v0152-ed-keep-{i}"));
+            setup(&s);
+            let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+            assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "{why}: the count must stay");
+            assert_eq!(emptydraft_resets(&daemon), 0, "{why}: no reset event");
+        }
+    }
+
+    /// 카드 1·2 교차(우리 추가): Claude Code 2.1.335 처럼 **이름표가 그려진 윗선** + 위에 지난 프롬프트 에코가 있는 상자.
+    /// 빈 입력줄이면 빈 큐 좌석의 stale 계수가 지워지고(고치기 전엔 카드 1 오독으로도 막혔다), 같은 상자에 Home 으로 커서를 올린
+    /// 두 줄 초안이면(커서 행은 비어 보인다) 계수를 지우지 않는다 = 사람이 쓰던 글을 비었다고 읽어 덮어쓰지 않는다.
+    fn paint_labelled_box(s: &Arc<crate::state::Surface>, second_row: Option<&str>) {
+        let top = format!("{} v0152fixture \u{2500}", "\u{2500}".repeat(80 - 15));
+        let bottom = "\u{2500}".repeat(80);
+        let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+        p.process(b"\x1b[2J\x1b[H");
+        p.process("❯ reply with the single word ok\r\n\r\n⏺ ok\r\n\r\n".as_bytes());
+        p.process(format!("{top}\r\n").as_bytes());
+        let (row, _) = p.screen().cursor_position();
+        p.process("❯\u{a0}".as_bytes());
+        if let Some(r) = second_row {
+            p.process(format!("\r\n{r}").as_bytes());
+        }
+        p.process(format!("\r\n{bottom}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)").as_bytes());
+        p.process(format!("\x1b[{};3H", row + 1).as_bytes());
+    }
+
+    /// ★r2(codex 1R 항목 2) enqueue 경합: 빈 큐 좌석 갈래가 화면을 본 **뒤**(stale 창이 무르익은 상태) 큐에 항목이 들어오면, 지우는 순간의
+    /// 재확인이 막는다 — 계수 유지 · 리셋 사건 0. 대조: 큐가 그대로 비어 있으면 같은 관측으로 지운다.
+    #[test]
+    fn v0152r2_emptydraft_enqueue_between_observation_and_reset_keeps_the_count() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152r2-race");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for (enqueue, want_cleared) in [(true, false), (false, true)] {
+            let (daemon, s) = emptydraft_seat(&format!("v0152r2-race-{enqueue}"));
+            let got = crate::state::test_until_no_pty_output(&s, "v0152r2 race", || {
+                paint_prompt(&s, "", "");
+                quiet_since(&s, 10);
+                let markers = vec!["❯".to_string()];
+                let obs = super::observe_prompt(&s, &markers);
+                // 첫 관측 = 스탬프 · 스탬프를 되감아 다음 관측이 지울 자격을 갖게 한다(두 틱을 잠 없이 건넘).
+                assert!(!super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, "❯", None, true));
+                if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                    stamp.2 -= std::time::Duration::from_secs(10);
+                }
+                let obs = super::observe_prompt(&s, &markers);
+                if enqueue {
+                    let e = daemon.next_queue_entry("[보고] 경합 중 들어온 항목".into(), None, "test");
+                    s.pending_queue.lock().unwrap().push_back(e);
+                }
+                let r = super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, "❯", None, true);
+                (r, s.pending_input_bytes.load(AtomicOrdering::Relaxed))
+            });
+            assert_eq!(got.0, want_cleared, "enqueue={enqueue}: reset result");
+            assert_eq!(got.1 == 0, want_cleared, "enqueue={enqueue}: count {}", got.1);
+            assert_eq!(emptydraft_resets(&daemon), usize::from(want_cleared), "enqueue={enqueue}: reset events");
+        }
+    }
+
+    /// ★r2(codex 1R 항목 2) 지운 틱은 그 좌석의 나머지를 건너뛴다(큐 길과 같은 규칙) — 호출부 모양 핀(같은 틱 안의 enqueue 를 결정론으로
+    /// 재현할 끼움 지점이 없어 소스로 핀한다 · `rqfix2_…_source` 핀과 같은 방식).
+    #[test]
+    fn v0152r2_idle_reset_tick_skips_the_rest_of_the_seat_source_pin() {
+        let src = include_str!("governance.rs");
+        let call = "        if reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs) {\n            continue;\n        }";
+        assert_eq!(src.matches(call).count(), 1, "the idle reset must skip the rest of the seat's tick when it cleared");
+        let pos = src.find(call).unwrap();
+        let snap = src[pos..].find("let snap = {").expect("head snapshot after the call");
+        assert!(snap < 2_000, "the call sits right before the head snapshot");
+    }
+
+    #[test]
+    fn v0152_emptydraft_labelled_box_resets_empty_and_keeps_a_home_moved_draft() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152-ed-label");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("v0152-ed-label");
+        let got = emptydraft_on_screen(&daemon, &s, || paint_labelled_box(&s, None));
+        assert_eq!(got, (0, 0, 1), "labelled box, empty: screen={:?}", s.parser.lock().unwrap().screen().contents());
+        let (daemon, s) = emptydraft_seat("v0152-ed-label-draft");
+        paint_labelled_box(&s, Some("  second row of a human draft"));
+        let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+        assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "a Home-moved draft under a labelled border must keep its count");
+        assert_eq!(emptydraft_resets(&daemon), 0);
+    }
+
+    /// ★r3(codex 2R 5번 · 866 r2 Y1·Y6) 카드 1 판독 × 카드 2 리셋을 한 시험에서: 첫 마커 행·윗선이 화면 밖으로 밀리고 아래 테두리·상태줄도 없는
+    /// 긴 사람 초안(마지막 행 = 들여쓴 빈 `❯`)이 빈 큐 좌석에 떠 있으면 stale 계수를 지우지 않는다 — 고치기 전(50a4c3cfd)엔
+    /// `composer_edit_region_empty` 가 「빔」 이라 두 틱 뒤 계수 0(사람 초안 보호 계수 소거 → 다음 배달이 초안에 붙음).
+    /// ⓐ Y1 꼴(들여쓴 초안 행만 화면 머리까지) ⓑ Y6 꼴(첫 col 0 행 = 2.1.335 의 잘린 입력창 윗선 `─── ↑ 26 more ─…`).
+    /// 대조(유휴 보존 · 원작자 핀의 꼴): 들여쓴 빈 `❯` 위 첫 col 0 행이 상태줄이면 종전대로 지운다.
+    fn paint_cut_borderless(s: &Arc<crate::state::Surface>, top: Option<&str>, rows: &[&str]) {
+        let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+        p.process(b"\x1b[2J\x1b[H");
+        if let Some(t) = top {
+            p.process(format!("{t}\r\n").as_bytes());
+        }
+        for r in rows {
+            p.process(format!("{r}\r\n").as_bytes());
+        }
+        p.process("  ❯\u{a0}".as_bytes());
+    }
+
+    #[test]
+    fn v0152r3_emptydraft_cut_borderless_long_draft_keeps_the_count() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("v0152r3-ed-cut");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let draft = ["  draft line 0", "  draft line 1", "  draft line 2", "  draft line 3", "  draft line 4", "  draft line 5"];
+        let cut_top = format!("\u{2500}\u{2500}\u{2500} \u{2191} 26 more {} v0152fixture \u{2500}", "\u{2500}".repeat(80 - 34));
+        // ★r4(codex 3R 1번 · ㉰): 좁은 폭에서 숫자 뒤가 잘린 윗선 1꼴을 더한다(c943c20da = 이 꼴에서 계수 소거)
+        for (i, (why, top)) in [
+            ("Y1: indented draft rows up to the screen head", None),
+            ("Y6: 2.1.335 cut input top border", Some(cut_top.as_str())),
+            ("r4: the cut top border itself cut after the count", Some("\u{2500}\u{2500}\u{2500} \u{2191} 26 mo")),
+            ("r4 v2: 2.1.335 at 8 columns draws it indented (866 r3)", Some(" \u{2191} 26 mo")),
+        ]
+            .into_iter()
+            .enumerate()
+        {
+            let (daemon, s) = emptydraft_seat(&format!("v0152r3-ed-cut-{i}"));
+            paint_cut_borderless(&s, top, &draft);
+            let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+            assert_eq!(
+                emptydraft_two_ticks(&daemon, &s),
+                before,
+                "{why}: a human draft must keep its count · screen={:?}",
+                s.parser.lock().unwrap().screen().contents().trim_end()
+            );
+            assert_eq!(emptydraft_resets(&daemon), 0, "{why}: no reset event");
+        }
+        let (daemon, s) = emptydraft_seat("v0152r3-ed-cut-control");
+        let got = emptydraft_on_screen(&daemon, &s, || paint_cut_borderless(&s, None, &["  prior output row", "? for shortcuts"]));
+        assert_eq!(got, (0, 0, 1), "control: indented empty glyph under a col-0 status row still resets · screen={:?}",
+                   s.parser.lock().unwrap().screen().contents().trim_end());
     }
 }
 

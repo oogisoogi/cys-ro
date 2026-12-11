@@ -1187,6 +1187,9 @@ enum CysdCli {
     AdoptCheck(Option<String>),
     /// T6b 되감기 전 관리용 종료: 데몬이 없을 때만(시작 잠금을 비차단으로 잡음) 이 cysd 의 산 seatkeep 을 신원 확인 뒤 끝낸다.
     EndKeepers,
+    /// 티켓⑤ 강제발화(accounts `oauth_probe_report`) — 데몬·소켓 락 없이 OAuth usage 프로브 1회만 돌고 끝난다.
+    /// (TICKET=cysr-usage-fable-bar-1201) 인자 판정이 생긴 뒤 이 인자가 Unknown 으로 거절돼 죽어 있던 것을 되살린다.
+    OauthUsageProbe,
     Unknown(String),
 }
 
@@ -1198,6 +1201,7 @@ fn parse_cysd_args<I: IntoIterator<Item = String>>(args: I) -> CysdCli {
     let command = match first.as_str() {
         "--version" | "-V" => CysdCli::Version,
         "--help" | "-h" => CysdCli::Help,
+        "--oauth-usage-probe" => CysdCli::OauthUsageProbe,
         // `--json` 은 받아 넘긴다(출력은 언제나 JSON) — 그 밖 인자는 거절.
         "--adopt-check" | "--end-keepers" => {
             let end = first == "--end-keepers";
@@ -1236,6 +1240,7 @@ fn cysd_usage() -> String {
         "  --end-keepers [--json]  데몬이 없을 때만 이 데몬의 산 seatkeep 을 신원 확인 뒤 끝낸다(되감기 전 · 데몬 있음 = exit 3)\n",
         "  --version, -V   버전과 빌드 ID 를 stdout 에 내고 exit 0\n",
         "  --help, -h      이 도움말 · exit 0\n",
+        "  --oauth-usage-probe  데몬 없이 Claude OAuth 사용량 프로브 1회(창 라벨·% 만 · 토큰 출력 0) · 정상 exit 0 · 원천 소실 exit 1\n",
         "  그 밖의 인자    usage 를 stderr 에 내고 exit 2 — 데몬은 기동하지 않는다\n",
     )
     .to_string()
@@ -1261,6 +1266,14 @@ fn main() {
         }
         CysdCli::AdoptCheck(bundle) => std::process::exit(seat_adopt::adopt_check_main(bundle.as_deref())),
         CysdCli::EndKeepers => std::process::exit(seat_adopt::end_keepers_main()),
+        // ★데몬 갈래(봉인·env 정리·소켓 락)를 타지 않는다 — 데몬이 아니므로 라이브 데몬과 락을 다투면 안 된다(accounts 주석).
+        CysdCli::OauthUsageProbe => std::process::exit(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|rt| rt.block_on(accounts::oauth_probe_report()))
+                .unwrap_or(1),
+        ),
         CysdCli::Unknown(a) => {
             eprintln!("cysd: unknown argument '{a}'");
             eprint!("{}", cysd_usage());
@@ -1305,13 +1318,6 @@ async fn async_main() {
         eprintln!(
             "[cysd] ⚠ 자식 수명 결박 강등: {e}\n             [cysd]   ↳ 데몬이 비정상 종료(taskkill /F·제거)되면 런타임 자식이 고아로 남을 수 있다."
         );
-    }
-
-    // 티켓⑤ 강제발화 — 데몬을 띄우지 않고 OAuth usage 프로브만 1회 돌고 끝난다(accounts 주석 참조).
-    // ★소켓 락보다 **먼저** 분기한다: 이 모드는 데몬이 아니므로 락을 잡으면 안 되고(라이브 데몬과
-    //   경합), 상태 디렉터리에도 손대지 않아야 한다.
-    if std::env::args().any(|a| a == "--oauth-usage-probe") {
-        std::process::exit(accounts::oauth_probe_report().await);
     }
 
     // ★1.1.8 U2(AUTO-UPDATE-118 §3-11 cysd 부팅 가드): 갱신 저널이 비종결(S7~S11·RB·PACK_*)인데 그 트랜잭션을 이끄는 러너·복구기가
@@ -8275,6 +8281,17 @@ mod cysd_args_tests {
         for flag in ["--help", "-h"] {
             assert_eq!(parse_cysd_args([flag.to_string()]), CysdCli::Help, "{flag}");
         }
+    }
+
+    /// (TICKET=cysr-usage-fable-bar-1201) 강제발화 인자는 Unknown 이 아니라 자기 갈래 — 덧붙은 인자는 종전 규율대로 거절.
+    #[test]
+    fn cysd_args_oauth_usage_probe() {
+        assert_eq!(parse_cysd_args(["--oauth-usage-probe".to_string()]), CysdCli::OauthUsageProbe);
+        assert_eq!(
+            parse_cysd_args(["--oauth-usage-probe", "x"].map(str::to_string)),
+            CysdCli::Unknown("x".into())
+        );
+        assert!(cysd_usage().contains("--oauth-usage-probe"), "usage 에 강제발화 인자 누락");
     }
 
     #[test]

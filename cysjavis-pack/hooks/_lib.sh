@@ -38,8 +38,15 @@
 #   글롭 오등록 위험 없음). 파일명 접두 `_`는 '훅 아님'의 시각 신호다.
 
 # 멱등 가드 — 중첩 source(pre-dispatch → 서브훅)에서 재정의 비용을 없앤다.
-[ -n "${CYS_LIB_SH_LOADED:-}" ] && return 0
+# ★(r13 · master#e024924d) 「이미 읽었다」 = 표지 ∧ 핵심 함수가 이 셸에 실제로 있음 — 표지만 환경에서 물려 오면(함수는 자식 셸에
+#   안 물려감) 종전엔 아무것도 정의하지 않고 돌아와 cys_hook_fail 이 127 = 훅 종료 코드가 바뀌었다(sh·dash 실측). 표지만 있고
+#   함수가 없으면 처음부터 다시 읽는다(bin/cys-dept 「source 성공 ≠ 함수 존재」 막음과 같은 뜻 · command -v = sh·dash·bash·zsh·ksh 공통).
+if [ -n "${CYS_LIB_SH_LOADED:-}" ] && command -v cys_hook_fail >/dev/null 2>&1; then return 0; fi
 CYS_LIB_SH_LOADED=1
+# ★(r13 · codex r12 BLOCK) 신호 길의 내부 재귀 방지값 = 이 셸이 넣는 값만 믿는다 — 환경에서 물려받은 값은 읽어 들일 때 지운다
+#   (_CYS_HF_NOSIG 가 물려 오면 cys_hook_fail 신호 길 전체를 건너뜀 = 매번 signal=none = 신호 영구 손실 · _CYS_TO_NOTING 이 물려 오면
+#   전경 「상한 실행기 없음」 1회 기록이 신호 없는 길로 감). 같은 셸에서 나중에 넣는 값(:cys_timeout_run 의 재귀 방지)은 그대로 동작.
+unset _CYS_HF_NOSIG _CYS_TO_NOTING
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. surface 이중 게이트 (A2 — 오발화 차단)
@@ -533,6 +540,118 @@ _cys_hook_timing_end() {
 # PATH 판정 = `command -v` 셸 내장만 쓴다(cys·cat 이 보이는가 · PATH 앞 160자) — PATH 가 깨진 순간(D10 「cat: command
 # not found」)에도 기록이 남게 date·wc·mkdir 은 있으면 쓰고 없으면 건너뛴다. 쓰기 실패 전부 삼킴 · stdout 무출력 ·
 # 256KB 넘으면 `.1` 로 한 번 돌린다(hook-timing.log 와 같은 규칙).
+# ★(integ3 · codex r2 ④) 표식 나이 판정 · 인수 잠금 — cys_hook_fail 전용(전역 _cys_hf_now·_cys_hf_to 를 읽는다 · 셸 내장 + mkdir/rmdir/rm).
+#   죽음 = 시각 칸이 셸 정수 꼴이 아님 · 미래 · 나이 ≥ 상한+10초.
+#   ★(r10 · codex r8r9 BLOCK ①) 산술에 넣는 시각·상한은 「선행 0 없는 1~12자리 숫자」(또는 0)만 — `08` 은 dash·bash 3.2 산술에서
+#   셸이 끝나고(훅 종료 코드가 바뀜) 19자리+ 는 bash 에서 래핑돼 영영 산 것이 됐다. 그 밖 = 죽은 값(숫자 아님과 같은 길).
+_cys_hf_dead() {
+  _cys_hd_t="${1:-}"
+  case "$_cys_hd_t" in ''|*[!0-9]*|0?*|?????????????*) _cys_hd_t=0 ;; esac
+  # ★(r9 · barrier dash 120회 중 1 = 소유자 둘) 프로세스마다 now 를 시작 때 한 번 잰다 — 나중에 시작한 주인이 쓴 산 표식이 1초+ 앞설 수
+  #   있다. 「미래 = 죽음」 은 여유(상한+10초)를 넘을 때만(시계가 크게 되돌아간 경우) · 그 안의 미래 = 나이 음수 = 산 것.
+  [ "$_cys_hd_t" -gt $(( _cys_hf_now + _cys_hf_to + 10 )) ] 2>/dev/null && return 0
+  [ $(( _cys_hf_now - _cys_hd_t )) -ge $(( _cys_hf_to + 10 )) ]
+}
+#   잠금 = mkdir 원자 생성 + 안에 파일 t(「시각 토큰」). 반환 0 = 잡음 · 1 = 바쁨(잠금 폴더가 있음 — t 가 아직 없어도) · 2 = 만들 수
+#   없음(폴더가 없는데 못 만듦 · 비디렉터리 .lock · 회수 불가 잔존) → 호출자는 2 를 spawned(nomark) 로 강등한다(r4·r6).
+#   죽은 잠금(t 의 시각이 30초 이상 · 미래 · 없음/쓰레기)은 지우고 한 번만 다시 잡는다. 풀기는 t 의 토큰이 내 것일 때만.
+#   ★(r7 · 903 r3 §R6 ⓑ · master#7f3a7277) t 없는 잠금의 나이 = 잠금 폴더 자체(mkdir 시각) 기준 — 폴더가 <잠금>.seen 보다 새것이면
+#   그 .seen 은 앞 잠금이 남긴 것이라 버리고 다시 적는다(셸 내장 test -nt · 외부 stat 0) · .seen 을 적은 뒤 폴더가 사라졌거나 t 가
+#   생겼으면 .seen 을 지운다 · 회수에서 rmdir 이 실패했는데 t 가 없으면(남의 파일이 든 잠금) 회수 불가(2) = nomark(신호는 간다).
+#   ★수용(DESIGN §11 r4 · 더 고치지 않음): 잠금 생성 ↔ t 쓰기 사이(µs) · 시계 역행 · 30초 넘게 멈춘 산 소유자 = 결과 「신호 중복」 뿐.
+_cys_hf_take() {   # (r10 · codex REVISE) 방금 mkdir 로 잡은 잠금에 t 를 씀 — 실패면 잡은 폴더를 돌려놓고 2(nomark · 잡았다고 하고 못 푸는 잠금 0)
+  # ★(r15 · CI 우분투 러너 실측 12-05 · master#4d7be80a 안 1) 소유권 = mkdir 종료 코드가 아니라 t 의 배타 생성(noclobber = O_EXCL).
+  #   경합에서 진 mkdir 가 rc 0 을 주는 구현이 있다(러너 strace: mkdir=-1 EEXIST 인데 셸이 이 함수로 옴 · 러너 관측 = uutils coreutils 0.10.0
+  #   (/usr/bin/mkdir → cargo coreutils · 진단 런 47425818283) · 손님 uutils 0.0.24 두 mkdir 동시 26/300 둘 다 0) → 두 훅이 함께 「잡음」 = 신호 겹침.
+  #   (r16 · codex r15 BLOCK 2·3·REVISE 1 → master#ba1ed3fd) ⓪ 열기 전: t 가 어떤 꼴로든 있으면(정규·FIFO·링크·끊긴 링크·장치) 열지 않고
+  #   1 바쁨 — noclobber 는 정규 파일이 아닌 자리에서 배타가 아니다(FIFO 매달림 · 링크 따라감) · 검사↔열기 사이 동적 교체 = 위협 모형 밖.
+  #   ① 배타 생성 = 서브셸 `( set -C; … )`(부른 셸의 옵션·trap 무접촉 · 표식 쪽과 같은 꼴 · 훅 실패 때만 타는 길이라 프로세스 1 비용 무시).
+  #   실패 갈래: t 가 어떤 꼴로든 있음 → 1 · 폴더 사라짐 → 다시 만들고 재시도(r19) · 그 밖(쓰기 오류) = 재시도 뒤 rmdir 만 → 2(빈 폴더일 때만 지워짐 = 남의 t·폴더 못 지움).
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
+  if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
+  # (r19 · codex r18 BLOCK → master#32bc17d2) 폴더 사라짐(남의 정리·unlock 이 t·폴더를 지움) = 소유자 없음 → 1(바쁨)이면 손실 · 다시 만들고(결과 안 봄)
+  #   아래 재시도 배타 생성이 소유를 정한다(잡으면 호출부가 잠금 안에서 표식을 다시 읽음 · 못 잡으면 r18 그대로 t 있음 1 · 그 밖 2).
+  [ -d "$1" ] || mkdir "$1" 2>/dev/null
+  # (r17 · codex r16 BLOCK → master#d8905741) 「t 없음 ∧ 폴더 있음」 = 먼저 t 를 쓴 남이 일을 끝내고 unlock 으로 t 를 지운 틈일 수 있다
+  #   (거짓 0 mkdir 뒤 B 가 t 생성 → A 실패 → B unlock) — 쓰기 오류로 읽으면 A = nomark = 신호 중복. 배타 생성을 1회만 더(r8 재시도와 같은 뜻 ·
+  #   잡으면 호출부(인수 재판독 · 배경 정리)가 잠금 안에서 표식을 다시 읽음 = B 의 새 표식이면 skipped · 없으면 spawned). 되풀이 0.
+  # (r18 · codex r17 BLOCK → master#5ba0d0f6) 재시도도 실패했고 t 가 없으면 폴더가 있든 없든 2(nomark) — 그 사이 남의 정리가 t 와 폴더를
+  #   지운 틈(재시도 ENOENT)을 1(바쁨)로 읽으면 표식도 실행자도 없는 skipped = 신호 손실. 손실보다 허용된 µs 중복 쪽 · rmdir 은 빈 폴더일 때만.
+  if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$1/t" ) 2>/dev/null; then rm -f "$1.seen" 2>/dev/null; return 0; fi
+  if [ -e "$1/t" ] || [ -L "$1/t" ]; then return 1; fi
+  rmdir "$1" 2>/dev/null; return 2
+}
+_cys_hf_lock() {
+  if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
+  if [ ! -e "$1" ]; then   # 그 사이 주인이 풀어 사라짐 = 한 번 더 잡아 본다(r6 · 부하 barrier 실측 1/10 = 이 순간을 생성 불능으로 읽었다)
+    if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
+    [ -e "$1" ] || return 2   # 폴더가 없는데 못 만듦(읽기 전용 폴더) = 생성 불능
+  fi
+  # ★(r8 · CI 우분투 dash 실측 · barrier 5/12 붉음) `[ ! -e ]` 뒤 · 여기 전에 주인이 풀면 자리가 비어 「폴더 아님」 = 생성 불능(2) →
+  #   nomark = 신호 2개 동시였다. 폴더 아닌 것이 있음 = 종전대로 2 · 사라짐 = 방금 풀림 → 한 번 더 잡아 봄(잡으면 호출자가 표식을 다시
+  #   읽음: 인수자가 풀었으면 새 표식 = skipped · 신호를 끝낸 정리가 풀었으면 표식 없음 = 새로 만들어 spawned · 못 잡으면 남의 산 잠금 = 바쁨).
+  if [ ! -d "$1" ]; then
+    [ -e "$1" ] && return 2   # .lock 자리가 폴더 아님 = 생성 불능
+    if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi   # 다시 잡기 = 이 자리 1회(r6 자리 1회와 합쳐 한 호출 mkdir 최대 3회 · 되풀이 없음)
+    return 1   # 그 1회도 못 잡음(남이 또 잡음 · 또 사라짐 무엇이든) = 바쁨 → skipped · 기다림·되풀이 0(멈춤 0 이 먼저)
+  fi
+  _cys_hl_l=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l < "$1/t"; } 2>/dev/null
+  if [ -z "$_cys_hl_l" ]; then
+    # ★(r6 · 903 r3 실측) t 없음 = 방금 만든 남의 잠금일 수 있다 → 바쁨(종전 = 생성 불능으로 읽어 nomark · 신호 동시 2~3).
+    #   쓰지 못하고 죽은 잠금은 다음 호출에서: 처음 본 시각을 곁 파일 <잠금>.seen 에 적고, 30초 넘게 그대로면 회수.
+    _cys_hl_s=""; [ -f "$1.seen" ] && { IFS= read -r _cys_hl_s < "$1.seen"; } 2>/dev/null
+    [ -n "$_cys_hl_s" ] && [ "$1" -nt "$1.seen" ] && _cys_hl_s=""   # (r7 ㉡) 폴더가 .seen 보다 새것 = 앞 잠금의 .seen
+    # ★(r10 · codex BLOCK ②) .seen 이 정규 파일이 아님(FIFO·폴더 …) = 읽지도 쓰지도 않고 2(nomark) — FIFO 쓰기는 무기한 대기 · 폴더는
+    #   매번 기록 실패 뒤 바쁨 = 영영 바쁨이었다. 기록 실패도 잠금이 그대로(t 없음)면 2.
+    if [ -e "$1.seen" ] && [ ! -f "$1.seen" ]; then return 2; fi
+    case "$_cys_hl_s" in ''|*[!0-9]*|0?*|?????????????*)
+      if ! { printf '%s\n' "$_cys_hf_now" > "$1.seen"; } 2>/dev/null; then
+        [ -d "$1" ] && [ ! -f "$1/t" ] && return 2
+        return 1
+      fi
+      { [ -d "$1" ] && [ ! -f "$1/t" ]; } || rm -f "$1.seen" 2>/dev/null   # (r7 ㉠) 그 사이 풀렸거나 t 가 생김 = 주인 없는 .seen 을 남기지 않음
+      return 1 ;;
+    esac
+    [ "$_cys_hl_s" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_s )) -ge 30 ] || return 1   # (r9) 미래 = 30초 넘게 앞설 때만
+  fi
+  _cys_hl_t="${_cys_hl_l%% *}"
+  case "$_cys_hl_t" in ''|*[!0-9]*|0?*|?????????????*) _cys_hl_t=0 ;; esac   # (r10) 셸 정수 꼴 아님 = 죽은 t
+  if [ "$_cys_hl_t" -gt $(( _cys_hf_now + 30 )) ] 2>/dev/null || [ $(( _cys_hf_now - _cys_hl_t )) -ge 30 ]; then   # (r9) 미래 = 30초 넘게 앞설 때만
+    { rm -f "$1/t"; } 2>/dev/null
+    if rmdir "$1" 2>/dev/null; then
+      rm -f "$1.seen" 2>/dev/null
+      if mkdir "$1" 2>/dev/null; then _cys_hf_take "$1"; return $?; fi
+      return 1   # 지운 뒤 남이 먼저 잡음 = 바쁨
+    fi
+    [ -d "$1" ] && [ ! -f "$1/t" ] && return 2   # (r7 ㉢) 지우지 못했는데 t 없음(남의 파일이 든 잠금) = 회수 불가 → nomark · .seen 은 둔다(다음 호출도 곧바로 nomark · 30초마다 skipped 로 되돌아가지 않음)
+    _cys_hl_l2=""; [ -f "$1/t" ] && { IFS= read -r _cys_hl_l2 < "$1/t"; } 2>/dev/null
+    [ -d "$1" ] && [ -n "$_cys_hl_l" ] && [ "$_cys_hl_l2" = "$_cys_hl_l" ] && return 2   # 지우지 못한 채 그대로 = 회수 불가
+  fi
+  return 1
+}
+_cys_hf_unlock() {
+  _cys_hu_t=""; _cys_hu_o=""; [ -f "$1/t" ] && { IFS=' ' read -r _cys_hu_t _cys_hu_o < "$1/t"; } 2>/dev/null
+  [ "$_cys_hu_o" = "$_cys_hf_tok" ] && { rm -f "$1/t" "$1.seen"; rmdir "$1"; } 2>/dev/null
+  return 0
+}
+#   지금 epoch 초 → _cys_hf_now(셸 내장 우선 · 못 재면 빈 값).
+#   ★(r12 · codex r11 BLOCK) now 는 환경에서 물려받지 않는다: dash·bash 3.2 에서 EPOCHSECONDS 는 보통 환경변수라 물린 값이 그대로
+#   now 였다(1800000000 = 산 표식 영영 · 08 = now 빔). 차례 = ① printf %(%s)T 내장(bash 4.2+ · 프로세스 0) ② EPOCHSECONDS = 진짜
+#   bash 5+ 일 때만 — BASH_VERSION 만 보면 안 된다(dash·zsh 는 환경의 BASH_VERSION 도 그대로 물려받는다 · 실측) → printf -v 를 받고
+#   (dash·ksh 의 printf 엔 -v 없음) ZSH_VERSION 이 빈 셸(zsh 는 스스로 채움)일 때만 BASH_VERSION 을 믿는다 ③ date.
+_cys_hf_epoch() {
+  _cys_hf_now=""
+  { printf -v _cys_hf_now '%(%s)T' -1; } 2>/dev/null || _cys_hf_now=""
+  case "$_cys_hf_now" in ''|*[!0-9]*)
+    _cys_hf_now=""; _cys_hf_bv=""
+    case "${ZSH_VERSION:-}/${BASH_VERSION:-}" in /[5-9].*|/[1-9][0-9].*) { printf -v _cys_hf_bv '%s' bash; } 2>/dev/null || _cys_hf_bv="" ;; esac
+    if [ "$_cys_hf_bv" = bash ]; then _cys_hf_now="${EPOCHSECONDS:-}"; fi ;;
+  esac
+  case "$_cys_hf_now" in ''|*[!0-9]*) _cys_hf_now="$(date +%s 2>/dev/null)" || _cys_hf_now="" ;; esac
+  case "$_cys_hf_now" in ''|0|''|*[!0-9]*|0?*|?????????????*) _cys_hf_now="" ;; esac
+}
+
 cys_hook_fail() {
   _cys_hf_f="${CYS_STATE_DIR:-$HOME/.cys/state}/hook-errors.log"
   _cys_hf_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || _cys_hf_ts=""
@@ -562,22 +681,107 @@ cys_hook_fail() {
       *) _cys_hf_ds="-" ;;
     esac
   fi
+  # ★T3(agora-t3-pack-collector): 같은 실패를 상담소 신호 한 줄로도 남긴다(끔·형식 밖·잠금 5초 초과 = 그 도구가 버림).
+  #   해석기는 서브셸에서 해소한다(호출 훅의 CYS_PY 불변 · CLT 스텁 실행 0) · 출력 전부 버림 · 결과와 무관하게 return 0.
+  # ★(1.1.22 · TICKET=cysr-1122-slowhooks · master#f5fe324b) 신호는 **배경**으로 보낸다. 종전 = 동기·상한 없음 → 느린 기기
+  #   (python 기동 초~분)에서 실패마다 python 1회가 훅을 더 붙잡았다(R1 D=30: role-bootstrap 38→46s · owner-desk 39s — 상한에
+  #   걸린 훅이 신호 때문에 다시 길어지는 고리). 세 겹:
+  #   ① 안쪽 상한 CYS_HOOK_SIGNAL_TIMEOUT_S(기본 120초 · r2 master 판정 3) — 배경이라 훅 시간에는 영향 0. 사용자 기기
+  #      python 기동(took 96~101초 실측)보다 짧으면 바로 그 기기들의 신호가 다 버려진다(893 r1 §3-3 F′: 30초 = D=40 에서 0줄).
+  #   ② 쌓임 막기 — 표식 파일(hook-signal.inflight · 내용 = 「시작 epoch 소유자토큰」 · 토큰 = 훅 pid.난수)이 있고 나이가
+  #      상한+10초(대상 -k 2초 포함) 미만이면 **띄우지 않는다**(잠금 대기 0 · 생성 = noclobber 원자 생성). 죽은 표식(나이 초과 ·
+  #      **미래 시각**(시계 역행·다른 기계 시각) · 쓰레기 내용)은 덮어쓴 뒤 다시 읽어 **내 토큰일 때만** 소유한다(rm 불필요).
+  #      배경 자식은 끝에 표식을 다시 읽어 **내 토큰일 때만** 지운다(r2 codex ABA: 늦게 끝난 A 가 B 의 표식을 지우던 길 차단).
+  #      시각을 못 재면(EPOCHSECONDS·printf %(%s)T·date 모두 불가) 표식을 쓰지 않는다 = 「0 표식」 이 영영 남는 길 없음.
+  #      그 사실은 아래 실패 줄의 `signal=` 칸(path= 바로 앞 · path 는 빈칸을 품을 수 있어 늘 마지막)에만 적는다 — 줄을 따로
+  #      더 쓰면 일일 보고의 hook_rc_nonzero(javis_counsel.probe_errors = 줄 수)가 부풀다.
+  #      값 = spawned(배경으로 띄움 · 보냈다는 뜻 아님 — 끝난 결과는 이 줄을 쓰는 시점에 알 수 없다) · spawned(nomark)(표식 없이
+  #      띄움) · skipped(inflight) · none(해석기·신호 도구 없음).
+  #      ⚠빠진 신호는 다음 신호에 실을 칸이 없다(signal CLI 에 개수 인자 0) — 상담소 신호 수는 **모자랄 수 있다**.
+  #      실패 자체는 hook-errors.log 줄에 전부 남는다(일일 hook_rc_nonzero 는 그대로 정확).
+  #   ③ 자식은 진입 즉시 stdio 를 끊는다(exec >/dev/null 2>&1 </dev/null) — 자식이 훅 stdout/stderr 파이프를 물면 하네스가 훅
+  #      끝을 못 본다(role-bootstrap ⑥ 위임 자식과 같은 규율). 윈 Git Bash 손잡이 = PLAN-1122 W1 확인 항목.
+  _cys_hf_sig="none"; _cys_hf_py=""; _cys_hf_tok=""
+  _cys_hf_cc="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_counsel.py"
+  _cys_hf_to="${CYS_HOOK_SIGNAL_TIMEOUT_S:-120}"
+  case "$_cys_hf_to" in ''|*[!0-9]*|0?*|?????????????*) _cys_hf_to=120 ;; esac   # (r10) 산술 전 셸 정수 꼴만
+  _cys_hf_mk="${_cys_hf_f%/*}/hook-signal.inflight"   # 셸 내장만(PATH 가 깨진 순간 dirname 부재 → 뿌리 「/」 에 표식이 생기는 것 차단)
+  if [ -z "${_CYS_HF_NOSIG:-}" ] && [ -f "$_cys_hf_cc" ]; then   # _CYS_HF_NOSIG = 신호 없는 기록 전용 길(상한 없음 1회 기록 ⑨)
+    _cys_hf_py="$(cys_resolve_py >/dev/null 2>&1 && printf '%s' "${CYS_PY:-}")" || _cys_hf_py=""
+    if [ -n "$_cys_hf_py" ]; then
+      [ -d "$(dirname "$_cys_hf_f" 2>/dev/null)" ] || mkdir -p "$(dirname "$_cys_hf_f")" 2>/dev/null
+      _cys_hf_epoch
+      _cys_hf_tok="$$.${RANDOM:-0}${RANDOM:-0}"
+      if [ -z "$_cys_hf_now" ]; then
+        _cys_hf_sig="spawned(nomark)"   # 시각 불명 = 나이를 못 재는 표식은 만들지 않는다(영영 남는 표식 차단)
+      elif [ -e "$_cys_hf_mk" ] && [ ! -f "$_cys_hf_mk" ]; then
+        _cys_hf_sig="spawned(nomark)"   # ⑤(integ3 · codex r2) 정규 파일이 아닌 표식(FIFO·폴더 …) = 읽지 않는다(FIFO read 매달림 차단)
+      elif ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$_cys_hf_mk" ) 2>/dev/null; then
+        _cys_hf_sig="spawned"
+      elif [ ! -f "$_cys_hf_mk" ]; then
+        _cys_hf_sig="spawned(nomark)"   # 표식을 만들 수 없는 상태 폴더(쓰기 불가 등)·사이에 비정규로 바뀜 = 쌓임 막기 없이 종전처럼 보낸다
+      else
+        _cys_hf_t0=""; _cys_hf_ot=""
+        { IFS=' ' read -r _cys_hf_t0 _cys_hf_ot < "$_cys_hf_mk"; } 2>/dev/null || :
+        if _cys_hf_dead "$_cys_hf_t0"; then
+          # ④(integ3 · codex r2) 죽은 표식 인수는 mkdir 잠금 안에서만 — 잠금 안에서 다시 읽어 아직 죽었을 때만 덮어쓴다(인수자 단일화).
+          #   잠금을 못 잡음 = 다른 인수자가 진행 중 → skipped(inflight). 교체 실패(읽기 전용 등 · 잠금 안이라 남의 쓰기 아님) = nomark.
+          _cys_hf_lk="$_cys_hf_mk.lock"
+          # @hf-test-window (시험용 사본만 이 자리에 인수자 정지점을 끼운다 · 제품 길 = 주석 · r12 codex r11)
+          _cys_hf_lock "$_cys_hf_lk"; _cys_hf_lr=$?
+          if [ "$_cys_hf_lr" = 2 ]; then
+            _cys_hf_sig="spawned(nomark)"   # 잠금을 만들 수 없음(읽기 전용·비디렉터리) = 영구 skipped 대신 표식 없이 보낸다
+          elif [ "$_cys_hf_lr" = 0 ]; then
+            _cys_hf_t0=""; _cys_hf_ot=""
+            if [ -f "$_cys_hf_mk" ]; then
+              { IFS=' ' read -r _cys_hf_t0 _cys_hf_ot < "$_cys_hf_mk"; } 2>/dev/null || :
+              if _cys_hf_dead "$_cys_hf_t0"; then
+                { printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$_cys_hf_mk"; } 2>/dev/null
+                _cys_hf_ot=""; [ -f "$_cys_hf_mk" ] && { IFS=' ' read -r _cys_hf_t0 _cys_hf_ot < "$_cys_hf_mk"; } 2>/dev/null
+                if [ "$_cys_hf_ot" = "$_cys_hf_tok" ]; then _cys_hf_sig="spawned"; else _cys_hf_sig="spawned(nomark)"; fi
+              fi
+            elif [ ! -e "$_cys_hf_mk" ]; then   # 그 사이 주인이 끝나 지움 = 새로 만든다
+              if ( set -C; printf '%s %s\n' "$_cys_hf_now" "$_cys_hf_tok" > "$_cys_hf_mk" ) 2>/dev/null; then
+                _cys_hf_sig="spawned"; else _cys_hf_sig="spawned(nomark)"; fi
+            else
+              _cys_hf_sig="spawned(nomark)"
+            fi
+            _cys_hf_unlock "$_cys_hf_lk"
+          fi
+        fi
+        case "$_cys_hf_sig" in spawned*) ;; *) _cys_hf_sig="skipped(inflight)" ;; esac
+      fi
+    fi
+  fi
   {
     [ -d "$(dirname "$_cys_hf_f" 2>/dev/null)" ] || mkdir -p "$(dirname "$_cys_hf_f")"
     if [ -f "$_cys_hf_f" ] && [ "$(wc -c < "$_cys_hf_f")" -gt 262144 ]; then mv -f "$_cys_hf_f" "$_cys_hf_f.1"; fi
-    printf '%s %s role=%s surface=%s rc=%s took=%s dstart=%s why=%s py=%s cys=%s cat=%s path=%s\n' "$_cys_hf_ts" "${1:-?}" \
+    printf '%s %s role=%s surface=%s rc=%s took=%s dstart=%s why=%s py=%s cys=%s cat=%s signal=%s path=%s\n' "$_cys_hf_ts" "${1:-?}" \
       "${CYS_ROLE:-?}" "${CYS_SURFACE_ID:-?}" "${2:-?}" "$_cys_hf_took" "$_cys_hf_ds" "${3:--}" "${CYS_PY:-미해소}" \
-      "$_cys_hf_cys" "$_cys_hf_cat" "$_cys_hf_path" >> "$_cys_hf_f"
+      "$_cys_hf_cys" "$_cys_hf_cat" "$_cys_hf_sig" "$_cys_hf_path" >> "$_cys_hf_f"
   } >/dev/null 2>&1
-  # ★T3(agora-t3-pack-collector): 같은 실패를 상담소 신호 한 줄로도 남긴다(끔·형식 밖·잠금 2초 초과 = 그 도구가 버림).
-  #   해석기는 서브셸에서 해소한다(호출 훅의 CYS_PY 불변 · CLT 스텁 실행 0) · 출력 전부 버림 · 결과와 무관하게 return 0.
-  _cys_hf_cc="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_counsel.py"
-  if [ -f "$_cys_hf_cc" ]; then
-    _cys_hf_py="$(cys_resolve_py >/dev/null 2>&1 && printf '%s' "${CYS_PY:-}")" || _cys_hf_py=""
-    if [ -n "$_cys_hf_py" ]; then
-      "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" \
-        --error-code "hook.rc${2:-}" </dev/null >/dev/null 2>&1 || :
-    fi
+  if [ "$_cys_hf_sig" = "spawned" ] || [ "$_cys_hf_sig" = "spawned(nomark)" ]; then
+    ( exec >/dev/null 2>&1 </dev/null
+      _CYS_TO_NOTING=1   # 상한 실행기 「없음」 1회 기록은 전경 호출자 몫 — 실패 기록의 배경 자식이 실패 줄을 하나 더 쓰지 않게
+      if command -v cys_timeout_run >/dev/null 2>&1; then
+        cys_timeout_run "$_cys_hf_to" "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" \
+          --error-code "hook.rc${2:-}"
+      else
+        "$_cys_hf_py" "$_cys_hf_cc" signal --source "${CYS_ROLE:-}" --op "hook.${1:-}" --error-code "hook.rc${2:-}"
+      fi
+      if [ "$_cys_hf_sig" = "spawned" ]; then
+        # r4(codex r3 새 5): 정리도 인수 잠금 안에서 토큰을 다시 보고 지운다(읽기 ↔ rm 사이에 남의 인수가 끼어 새 표식을 지우던 길).
+        #   바쁨이면 1초씩 5번까지 기다린 뒤에도 바쁘면 종전처럼 잠금 없이 토큰 확인 뒤 지운다(남는 창 = 수용).
+        _cys_hf_epoch; _cys_hf_lk="$_cys_hf_mk.lock"; _cys_hf_i=0
+        while :; do
+          _cys_hf_lock "$_cys_hf_lk"; _cys_hf_lr=$?
+          { [ "$_cys_hf_lr" = 1 ] && [ "$_cys_hf_i" -lt 5 ]; } || break
+          _cys_hf_i=$((_cys_hf_i + 1)); sleep 1 || break; _cys_hf_epoch
+        done
+        _cys_hf_ot=""; [ -f "$_cys_hf_mk" ] && { IFS=' ' read -r _cys_hf_t0 _cys_hf_ot < "$_cys_hf_mk"; } 2>/dev/null
+        [ "$_cys_hf_ot" = "$_cys_hf_tok" ] && rm -f "$_cys_hf_mk"
+        [ "$_cys_hf_lr" = 0 ] && _cys_hf_unlock "$_cys_hf_lk"
+      fi ) &
   fi
   return 0
 }
@@ -586,46 +790,303 @@ cys_hook_fail() {
 # 5-b. 데드라인 실행기 (A5 훅면 — 판정 호출의 hang 차단)
 # ─────────────────────────────────────────────────────────────────────────────
 # `cys surface-role` 같은 **판정 조회**가 데몬 미응답으로 행 걸면 훅이 사용자 프롬프트를
-# 무한정 붙잡는다. GNU `timeout(1)`은 **macOS 기본 설치에 없다**(coreutils 미설치 기계) —
-# session-start.sh:96-100 은 그래서 `command -v timeout` 분기를 쓰지만, 부재 시 그냥
-# 타임아웃 없이 실행해 hang 표면을 그대로 남겼다. 여기서는 3단으로 해소한다:
-#   ① timeout(1) → ② gtimeout(1)(coreutils) → ③ CYS_PY 기반 실행기(가장 흔한 macOS 경로)
-#   ④ 셋 다 없으면 무-데드라인 직접 실행(정직한 강등 — 조용한 실패보다 낫다)
-# 반환 코드는 실행 대상의 것을 그대로 전달하고, **타임아웃은 124**(GNU 관례)다.
+# 무한정 붙잡는다. 반환 코드는 실행 대상의 것을 그대로 전달하고, **타임아웃은 124**(GNU 관례)다.
 # ★stdout 은 건드리지 않는다(호출측 `$(...)` 회수 계약 유지 · 프리루드 계약 ⓑ).
+# ★(1.1.22 · TICKET=cysr-1122-slowhooks r2 · master 판정 1) 상한 실행기는 **python 을 띄우지 않는다**.
+#   종전 ③갈래(`$CYS_PY -c` 감싸개)는 상한 1개마다 python 기동 1회를 더했다 — 느린 기기(기동 초~분)에서는 상한이
+#   감싸개 기동 뒤에야 시작돼 3초 상한이 33초가 되고(codex r1 BLOCK ①), GNU timeout 없는 기계에서 입력 1번이
+#   기준판보다 느려졌다(893 r1 §2-2 대체 갈래 D=100: 409.5 → 517.6초 · teamtoken C-1·ZH-5 「인터프리터 0회」 적색).
+#   해소 순서:
+#   ① 쓸 수 있는 timeout/gtimeout — 이름·`--version` 이 아니라 **실제로 도는지**로 가른다(`<t> 5 true` rc 0 ∧
+#      `<t> 0.1 sleep 3` rc 124). 맥 /usr/bin/timeout(`--version` 거부 · 동작함) = 통과 · 윈 System32 timeout.exe(인자를
+#      받으면 즉시 rc 1 · MEMORY cys-01411 #3) = 탈락. `-k`(TERM 무시 대상 KILL)를 알아야 쓴다(r4 · 모르면 버림) · `-k 2` 로 부른다 — 그 KILL 로
+#      끝난 rc 137 은 124 로 접는다(호출측은 124 만 「상한 초과」 로 읽는다).
+#   ② 없으면 **셸 내장 감시**(배경 실행 + `sleep` 타이머 + 프로세스 그룹째 KILL · `set -m` 으로 대상을 새 그룹에 둔다 —
+#      손자가 stdout 파이프를 물어 `$(...)` 가 EOF 를 못 받는 hang 차단 = 종전 ③ 의 그룹킬과 같은 계약). 판별 = 배경 자식이
+#      **실제로 제 그룹을 갖는지**(`kill -0 -- -<pid>`) — dash 는 tty 없이 `set -m` 을 받아도 그룹을 만들지 않는다(실측).
+#   ③ 그것도 못 쓰면(`sleep` 부재 · job control 불가) 종전처럼 상한 없이 실행하고, 그 사실을 hook-errors.log 에
+#      **상태 폴더당 1회만** 남긴다(무음 금지 · 줄을 입력마다 쓰면 일일 hook_rc_nonzero 가 부푼다 — 다시 알리려면
+#      `<상태 폴더>/hook-timeout-none.noted` 를 지운다).
+#   판별은 한 번 — 결과를 `CYS_TIMEOUT_KIND`(+판별 때 PATH·셸 = `CYS_TIMEOUT_KIND_PATH`)로 export 해 자식은 다시 재지
+#   않고, 같은 값을 `<상태 폴더>/timeout-kind.cache`(3줄 = 종류 · PATH · 셸)에도 적어 **다음 훅 프로세스**도 셸 내장 read 로
+#   물려받는다(호출 대부분이 `$(cys_timeout_run …)` 서브셸 안이라 export 만으로는 부모·형제 훅에 닿지 않는다 — 실측).
+#   적중·다시 재는 조건 = 아래 r4 계약. 판별 비용 = 외부 프로세스 2~3개 + 0.1초(python 0).
+#   ★윈 Git Bash 셸 감시(②) = MSYS 그룹 신호가 네이티브(.exe) 손자 트리에 안 닿음(러너 실측 47774234819) → 상한 초과 길에서 가지치기 트리
+#   종료(_cys_tw_ps_lib · W1-h)를 먼저 한다 · 실행기 k(timeout) 길은 손자까지 끊고 cysd 대역은 살림(러너 47776410885 · 고침 불요).
+#   ★(integ3 r4 · master#107917de 「덧대지 말고 줄인다」 · codex r2·r3) 지금 계약:
+#   · 사다리 = k:(-k 되는 timeout/gtimeout) → sh(셸 감시 · 그룹 KILL 되는 셸) → none(상한 없이 + 1회 기록). -k 없는 timeout 은
+#     쓰지 않는다(TERM 무시 대상에 끝이 없다 · p: 종류 삭제).
+#   · 판별(캐시 없음·불일치 때만) = 후보마다 `5 true` 0 ∧ `5 false` 1 ∧ `-k 2 0.1 sleep 3` 124(echo 꼴·System32 꼴 탈락) ·
+#     판별 호출마다 10초 감시(그룹 되는 셸 = 셸 감시 · 안 되는 셸 = 배경 + sleep 타이머 + 그 pid 만 KILL — 대상이 true/false/sleep 뿐이라
+#     손자 잔류 무해).
+#   · ★캐시 적중 = 적중 검사용 추가 호출 0(timeout·sleep·ps 실행 0 · `$(command -v)` 서브셸 0 · 느린 기기에서 훅마다 붙던 검사
+#     비용 제거 · 프로세스 증분 전체는 별도 trace 몫): 후보 경로는 PATH 의 절대 경로 항목을 셸 내장 루프로 찾고,
+#     종류·경로(= 지금 PATH 의 첫 timeout/gtimeout)·PATH·셸 키가 같고 그 실행 파일이 캐시 파일보다 새롭지 않으면 그대로 믿는다.
+#     예외 1 = 셸 키 `sh:other`(bash·zsh·ksh 가 아닌 셸)에서 종류 sh 가 적중하면 그때만 그룹 검사를 다시 한다.
+#   · 셸 키 = `bash:<$BASH>:<판>` · `zsh:<판>` · `ksh:<판>` · 그 밖 `sh:other`(외부 호출 0).
+#   · k: rc 137 = 상한이 정수이고 경과 ≥ 상한+1초일 때만 124(timeout 의 KILL = 상한+2초 · 정수 초 오차 1) · 정수가 아니거나 시각을
+#     못 재면 접지 않는다(제품 호출의 상한은 전부 정수 초 — 리터럴 1·2·3·5·8·10·60 · env 기본값 2·3·4·5·6·10 · 2026-12-04 grep).
+#   ⚠`set -e` 아래에서 부르지 말 것 — 판별·rc 회수가 비영 종료에서 셸째 끝난다(팩 훅은 set -e 없음 · test_slowhooks_caps 핀).
+#   ⚠호출자의 `$!` 를 바꾼다(감시·판별의 배경 작업) — 부른 뒤 `$!` 에 기대지 말 것.
+_cys_to_shkey() {
+  if [ -n "${BASH_VERSION:-}" ]; then _cys_shk="bash:${BASH:-?}:$BASH_VERSION"
+  elif [ -n "${ZSH_VERSION:-}" ]; then _cys_shk="zsh:$ZSH_VERSION"
+  elif [ -n "${KSH_VERSION:-}" ]; then _cys_shk="ksh:$KSH_VERSION"
+  else _cys_shk="sh:other"; fi
+}
+# PATH 의 첫 실행 파일 경로(셸 내장만 · 결과 = _cys_tf_r · 없으면 빈 값). `$(command -v …)` 서브셸을 쓰지 않는다.
+#   ★(r5 · codex r4 BLOCK) 절대 경로 항목(`/` 로 시작)만 본다 — `.`·빈 항목·상대 폴더는 건너뜀: 후보가 현재 폴더에 따라 달라지면
+#   폴더가 없는 캐시 키로 다른 폴더의 `./timeout` 을 믿게 된다(현재 폴더의 timeout 을 실행기로 쓰지 않는다 = 안전 쪽).
+_cys_to_findexe() {
+  _cys_tf_r=""; _cys_tf_p="${PATH:-}:"
+  while [ -n "$_cys_tf_p" ]; do
+    _cys_tf_d="${_cys_tf_p%%:*}"; _cys_tf_p="${_cys_tf_p#*:}"
+    case "$_cys_tf_d" in /*) ;; *) continue ;; esac
+    if { [ -f "$_cys_tf_d/$1" ] && [ -x "$_cys_tf_d/$1" ]; } || { [ -f "$_cys_tf_d/$1.exe" ] && [ -x "$_cys_tf_d/$1.exe" ]; }; then
+      _cys_tf_r="$_cys_tf_d/$1"; return 0
+    fi
+  done
+  return 1
+}
+# 배경 자식이 실제로 제 프로세스 그룹을 갖는가(셸 감시의 전제) — dash 는 tty 없이 set -m 을 받아도 그룹을 안 만든다(실측).
+_cys_to_grp_ok() {
+  command -v sleep >/dev/null 2>&1 || return 1
+  ( { set -m; } 2>/dev/null; sleep 2 & _cys_tg_j=$!
+    if kill -0 -- "-$_cys_tg_j" 2>/dev/null; then _cys_tg_r=0; else _cys_tg_r=1; fi
+    kill "$_cys_tg_j" 2>/dev/null; exit "$_cys_tg_r" ) >/dev/null 2>&1 </dev/null
+}
+# W1-h 감시자의 /proc 한 줄 읽기(셸 내장 read 만 · 외부 프로세스 0) → _cys_tw_v. 줄바꿈 없는 끝 줄도 받는다 · 빈 값 = 실패.
+#   시험은 이 함수를 같은 이름으로 다시 정의해(함수 치환) 가짜 /proc 값을 넣는다 — 제품 코드에 시험 스위치 없음.
+_cys_tw_rd() {
+  _cys_tw_v=""
+  { IFS= read -r _cys_tw_v < "$1" || [ -n "$_cys_tw_v" ]; } 2>/dev/null && [ -n "$_cys_tw_v" ]
+}
+# W1-h t0(유닉스 밀리초) → _cys_tw_t0 · 상한을 넘긴 길에서만 부른다(외부 date 1회 · 안 되면 2회).
+#   %3N 을 못 하는 date(BSD 등) = 초 단위 × 1000 으로 내림 → PS 가드가 「같은 초」 도 거절하는 보수 쪽. 둘 다 안 되면 실패(PS 길 건너뜀).
+_cys_tw_now() {
+  _cys_tw_t0=$(date +%s%3N 2>/dev/null)
+  case "$_cys_tw_t0" in ''|*[!0-9]*) ;; *) [ "${#_cys_tw_t0}" -ge 13 ] && return 0 ;; esac
+  _cys_tw_t0=$(date +%s 2>/dev/null)
+  case "$_cys_tw_t0" in ''|*[!0-9]*) _cys_tw_t0=""; return 1 ;; esac
+  _cys_tw_t0="${_cys_tw_t0}000"
+}
+# ★W1-h 가지치기 트리 종료(윈 전용 · 셸 감시가 상한을 넘긴 길에서만 부른다 · 외부 프로세스 0 = 변수만 채운다).
+#   _cys_tw_ps = PowerShell 함수 정의(Snap · Pick · Seed2) · _cys_tw_ps_main = 본 동작. 시험(w1h-gate.sh 논리)은 둘 다 꺼내 Snap·Stop-Process 만
+#   가짜로 바꿔 본 동작 전체를 합성 프로세스 표로 잰다(M1~M4 · B3 · 가드 뺀 사본).
+#   계약(master#6b1a8dcd): ① 스냅샷 먼저(CIM Win32_Process 1회 통째) → 대상(=_CYS_TW_ROOT 윈 pid)부터 부모 먼저 죽임 → 1회 더 조회해
+#   그 사이 생긴 자식을 한 번 더(최대 2바퀴) ② pid 재사용 가드 = 자식의 CreationDate 가 부모보다 앞서면 그 고리는 버림(윈은 부모 pid
+#   숫자를 재사용) ③ 가지치기 = $keep 의 이름(대소문자 무시)을 만나면 그것과 그 아래는 건드리지 않음 — cys CLI 가 자동 기동·분리
+#   기동으로 띄우는 상주 프로세스 = cysd.exe 하나(cys.rs spawn_detached_daemon :5594-5622 · 그 밖 Survivor 스폰 = 작업 스케줄러
+#   ·cysd 아래라 트리 밖 — 표 = TICKET 보고) · 유닉스는 cysd 가 setsid 로 그룹 밖이라 그룹 KILL 에 안 닿는 것과 같은 뜻.
+#   종료 코드: 0 = 하나라도 죽임(Stop-Process -PassThru 로 셈) · 3 = 대상 없음 · 4 = 죽인 것 0 · 5 = 대상 CreationDate 모름(걷지 않음)
+#   · 6 = 뿌리 생성 시각이 t0(_CYS_TW_T0 · 유닉스 밀리초 · 감시자가 정체 확인 **직전**에 뜬 시각) 보다 앞서지 않음 = 대상이 아님(걷지 않음) — 0 만 「쏨」.
+#   ★t0 가드(codex w1h r3 BLOCK · master R3 판정): 정체 확인 뒤 PS 첫 Snap 까지(PS 기동 0.3~2.7초) 대상이 끝나고 그 윈 pid 가 재사용되면
+#     새 프로세스가 뿌리로 보인다. 재사용된 프로세스는 대상이 끝난 뒤 = 정체 확인(winpid 읽기) 뒤 = t0 뒤에 생긴다 → 뿌리가 t0 보다 앞서
+#     생겼을 때만 걷는다(비교 = UTC · 같은 밀리초도 거절 · t0 이 비었거나 숫자가 아니거나 비교가 예외면 6 = 걷지 않음 쪽으로만 실패).
+_cys_tw_ps_lib() {
+  _cys_tw_ps="\$ErrorActionPreference='SilentlyContinue'; \$keep=@('cysd.exe'); \
+function Snap { @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate) }; \
+function Pick(\$tbl, \$cd) { \$out=New-Object System.Collections.ArrayList; \$q=New-Object System.Collections.Queue; \
+foreach (\$k in @(\$cd.Keys)) { \$q.Enqueue(\$k) }; \
+while (\$q.Count -gt 0) { \$p=\$q.Dequeue(); foreach (\$c in \$tbl) { \$id=[uint32]\$c.ProcessId; \
+if ([uint32]\$c.ParentProcessId -ne \$p -or \$cd.ContainsKey(\$id)) { continue }; \
+if (\$keep -contains [string]\$c.Name) { continue }; \
+if (\$null -eq \$c.CreationDate -or \$c.CreationDate -lt \$cd[\$p]) { continue }; \
+\$cd[\$id]=\$c.CreationDate; [void]\$out.Add(\$id); \$q.Enqueue(\$id) } }; ,\$out }; \
+function Seed2(\$t2, \$cd) { \$s=@{}; foreach (\$k in @(\$cd.Keys)) { \$x=@(\$t2 | Where-Object { [uint32]\$_.ProcessId -eq \$k }); \
+if (\$x.Count -eq 0 -or (\$x[0].CreationDate -eq \$cd[\$k] -and -not (\$keep -contains [string]\$x[0].Name))) { \$s[\$k]=\$cd[\$k] } }; \$s };"
+  # 본 동작 — 종료 코드: 0 = 하나라도 죽임 · 3 = 대상 없음 · 4 = 죽인 것 0(이미 끝남·권한) · 5 = 대상 CreationDate 모름(가드 불가 → 걷지 않음)
+  #   · 6 = 뿌리가 t0 보다 앞서 생기지 않음(재사용된 윈 pid → 걷지 않음)
+  _cys_tw_ps_main="\$r=[uint32]\$env:_CYS_TW_ROOT; \$t=Snap; \$o=@(\$t | Where-Object { [uint32]\$_.ProcessId -eq \$r }); \
+if (\$o.Count -ne 1) { exit 3 }; if (\$null -eq \$o[0].CreationDate) { exit 5 }; \
+\$ok=\$false; try { \$ok=(\$o[0].CreationDate.ToUniversalTime() -lt [DateTimeOffset]::FromUnixTimeMilliseconds([int64]\$env:_CYS_TW_T0).UtcDateTime) } catch { \$ok=\$false }; \
+if (\$ok -ne \$true) { exit 6 }; \
+\$cd=@{}; \$cd[\$r]=\$o[0].CreationDate; \$d=Pick \$t \$cd; \$n=0; \
+foreach (\$i in @(\$r) + @(\$d)) { if (Stop-Process -Id \$i -Force -PassThru) { \$n++ } }; \
+\$t2=Snap; \$s2=Seed2 \$t2 \$cd; \$d2=Pick \$t2 \$s2; \
+foreach (\$i in \$d2) { if (-not \$cd.ContainsKey([uint32]\$i)) { if (Stop-Process -Id \$i -Force -PassThru) { \$n++ } } }; \
+if (\$n -gt 0) { exit 0 }; exit 4"
+}
+# 셸 감시 실행(배경 실행 + sleep 타이머 + 그룹째 KILL) — 감시가 쏘았으면 _cys_tw_fired=1 · rc 124.
+#   ★stdin 보존: 셸은 배경 명령 stdin 을 /dev/null 로 돌린 **뒤** 명시 리다이렉션을 적용한다(POSIX · bash 3.2 실측) —
+#   그래서 원 stdin 을 fd 9 로 먼저 떠 두고 그것을 물린다(`printf … | cys_timeout_run 8 …` 가 입력을 잃지 않게).
+#   감시자는 stdio 를 끊는다(물면 `$(...)` 가 상한까지 매달린다). 감시자가 쏘았으면 rc 0 으로 끝난다(쏜 뒤 TERM 무시).
+_cys_to_watch() {
+  _cys_tw_s="$1"; shift
+  _cys_tw_fired=0
+  case $- in *m*) _cys_tw_m=1 ;; *) _cys_tw_m=0 ;; esac
+  { set -m; } 2>/dev/null
+  { "$@" <&9 9<&- & } 9<&0
+  _cys_tw_p=$!
+  ( exec >/dev/null 2>&1 </dev/null
+    sleep "$_cys_tw_s" || exit 1
+    trap '' TERM
+    # ★W1-h(1.1.22 · TICKET=cysr-1122-w1h-ci · master#6b1a8dcd B): 윈 Git Bash(MSYS)의 그룹 KILL 은 네이티브(.exe) 손자 트리에
+    #   닿지 않는다(러너 실측 47774234819 · cmd.exe→PING.EXE 가 파이프를 물어 치환이 19초 매달림). 그래서 대상에 윈 pid 가 있고
+    #   powershell 이 있으면 **상한을 넘긴 이 길에서만** 가지치기 트리 종료(_cys_tw_ps_lib)를 먼저 하고, 마지막에 종전 MSYS KILL 로 쓴다.
+    #   · 맥·리눅스 = /proc/<pid>/winpid 가 없어 종전 그대로 · powershell 없음·8초 넘김·실패 = 종전 동작(MSYS KILL)으로 내려감.
+    #   · ⚠남는 한계(codex w1h r1 B3 · master 판정 = 이 판에서 안 고침): 중간 프로세스가 스냅샷 전에 끝난 손자(부모 고리가 끊김 · MSYS exec
+    #     중계 포함)는 트리로 못 찾는다 = 종전과 같은 매달림(회귀 아님 · REALTEST W1-h 줄 · 러너 측정 기록).
+    #   · 8초 = 러너 실측 powershell 지연(첫 기동 2.76초 · 이어서 0.28초 · 47775623577)의 약 3배.
+    #   · powershell 은 감시자 안 별도 그룹에서 — 대상이 죽자마자 아래 메인이 감시자 그룹에 보내는 TERM 이 그것을 끊지 않게(실측 47774234819 fixproto 1판 rc 1).
+    _cys_tw_k=1; _cys_tw_wp=""; _cys_tw_t0=""
+    # ★(codex w1h r2 N1) 대상 정체 = 부모·그룹 관계: 대상의 ppid 가 이 감시자의 부모(= 대상을 띄운 셸)와 같고 pgid 가 대상 pid 와 같을 때만
+    #   같은 대상. 시작 때 잡은 winpid·시작 시각은 exec 로 바뀐다(러너 47781737783 · winpid 6/6 · 시작 시각 2/6 달라짐) = 정체로 못 씀.
+    #   메인은 대상을 거둔 뒤 감시자를 거둘 때까지 새 자식을 낳지 않으므로 재사용된 MSYS pid 가 두 값을 함께 맞출 수 없다(셸 내장 read 만).
+    # ★(codex w1h r3 BLOCK) t0 = 정체 확인 **직전**에 뜬다 → 진짜 뿌리(아래에서 읽은 winpid)는 읽기 전에 있었고, 그 번호가 PS 첫 Snap 전에
+    #   재사용됐다면 새 프로세스는 대상이 끝난 뒤 = t0 뒤에 생긴 것 = PS 가 6 으로 거절(_cys_tw_ps_lib 주석). 전제 = 읽은 순간 대상은
+    #   아직 메인이 거두지 않은 자식이라 그 윈 pid 가 아직 재사용되지 않았다(MSYS 부모가 자식 프로세스 핸들을 거둘 때까지 쥠 · 정체 확인과 같은 전제).
+    #   ⚠(codex w1h r4 MINOR) t0 와 CreationDate 는 둘 다 벽시계 — t0 뒤 재사용 사이에 시스템 시각이 뒤로 조정되면 재사용 뿌리가 통과할 수 있다(남는 한계 · r3 보다 좁고 종전보다 넓지 않음).
+    #   ⚠남는 한계: /proc/self/ppid 를 못 읽는 MSYS 판 · date 가 없음 = PS 길을 건너뜀(종전 동작 · 러너 9판 47782369306 = 읽힘).
+    if _cys_tw_rd "/proc/$_cys_tw_p/winpid" && command -v powershell.exe >/dev/null 2>&1 && _cys_tw_now \
+       && _cys_tw_rd /proc/self/ppid && _cys_tw_me=$_cys_tw_v \
+       && _cys_tw_rd "/proc/$_cys_tw_p/ppid" && [ "$_cys_tw_v" = "$_cys_tw_me" ] \
+       && _cys_tw_rd "/proc/$_cys_tw_p/pgid" && [ "$_cys_tw_v" = "$_cys_tw_p" ] \
+       && _cys_tw_rd "/proc/$_cys_tw_p/winpid"; then
+      _cys_tw_wp=$_cys_tw_v
+      _cys_tw_ps_lib
+      { set -m; } 2>/dev/null
+      _CYS_TW_ROOT="$_cys_tw_wp" _CYS_TW_T0="$_cys_tw_t0" powershell.exe -NoProfile -NonInteractive -Command "$_cys_tw_ps $_cys_tw_ps_main" </dev/null >/dev/null 2>&1 &
+      _cys_tw_q=$!
+      ( sleep 8; kill -KILL "$_cys_tw_q" ) </dev/null >/dev/null 2>&1 &
+      _cys_tw_qw=$!
+      wait "$_cys_tw_q" && _cys_tw_k=0          # 0 = 하나라도 죽임 · 그 밖(없음·0개·모름·t0 뒤 뿌리·8초) = 쏘지 않음 → 아래 MSYS KILL 이 가른다
+      { kill -KILL -- "-$_cys_tw_qw" || kill -KILL "$_cys_tw_qw"; wait "$_cys_tw_qw"; } 2>/dev/null
+    fi
+    # 마지막 쓸기 = 종전 MSYS KILL. 윈 pid 를 읽었던 길이면 그 pid 가 **여전히 같은 대상**(윈 pid 같음)일 때만 — powershell 이 돈
+    #   최대 8초 사이 MSYS pid 가 재사용됐으면 남의 그룹을 죽이지 않는다(codex w1h r1 B1).
+    if [ -z "$_cys_tw_wp" ] || { _cys_tw_rd "/proc/$_cys_tw_p/winpid" && [ "$_cys_tw_v" = "$_cys_tw_wp" ]; }; then
+      kill -KILL -- "-$_cys_tw_p" 2>/dev/null && _cys_tw_k=0
+      [ "$_cys_tw_k" = 0 ] || { kill -KILL "$_cys_tw_p" 2>/dev/null && _cys_tw_k=0; }
+    elif [ "$_cys_tw_k" = 0 ] && kill -0 -- "-$_cys_tw_p" 2>/dev/null; then
+      # (codex w1h r2 N2) PS 가 뿌리를 죽여 엔트리가 사라졌어도 그룹 구성원(MSYS 자손)이 남았으면 쓴다 — 그 그룹이 남아 있는 동안은
+      #   그 번호가 새 그룹으로 재사용되지 않는다. ⚠(codex w1h r3 MINOR) 원 그룹이 kill -0 과 KILL 사이에 다 사라지고 번호가 재사용되는
+      #   경합은 남는다 = 기준판(상한 뒤 바로 그룹 KILL)과 같은 계열.
+      kill -KILL -- "-$_cys_tw_p" 2>/dev/null
+    fi
+    [ "$_cys_tw_k" = 0 ] || exit 1
+    exit 0 ) &
+  _cys_tw_w=$!
+  [ "$_cys_tw_m" = 1 ] || set +m
+  { wait "$_cys_tw_p"; } 2>/dev/null
+  _cys_tw_rc=$?
+  { kill -TERM -- "-$_cys_tw_w" || kill -TERM "$_cys_tw_w"; wait "$_cys_tw_w"; } 2>/dev/null
+  if [ "$?" = 0 ]; then _cys_tw_fired=1; _cys_tw_rc=124; fi
+  return "$_cys_tw_rc"
+}
+# 판별 호출 1개(10초 상한) — 감시·타이머가 쏘았으면 rc 255(어느 검사도 통과 못 함).
+_cys_tp_call() {
+  if [ "${_cys_tp_g:-0}" = 1 ]; then
+    _cys_to_watch 10 "$@" </dev/null >/dev/null 2>&1
+    _cys_tc_rc=$?
+    [ "$_cys_tw_fired" = 1 ] && return 255
+    return "$_cys_tc_rc"
+  fi
+  command -v sleep >/dev/null 2>&1 || { "$@" </dev/null >/dev/null 2>&1; return $?; }
+  "$@" </dev/null >/dev/null 2>&1 &
+  _cys_tc_p=$!
+  ( sleep 10; kill -KILL "$_cys_tc_p" ) </dev/null >/dev/null 2>&1 &
+  _cys_tc_w=$!
+  wait "$_cys_tc_p" 2>/dev/null; _cys_tc_rc=$?
+  { kill "$_cys_tc_w"; wait "$_cys_tc_w"; } 2>/dev/null
+  [ "$_cys_tc_rc" = 137 ] && return 255
+  return "$_cys_tc_rc"
+}
+# 셸 키 → 파일 이름에 쓸 글자(영숫자·`._-` 밖은 `_` · 셸 내장만 · 결과 = _cys_ts_o).
+_cys_to_safe() {
+  _cys_ts_i="$1"; _cys_ts_o=""
+  while [ -n "$_cys_ts_i" ]; do
+    _cys_ts_c="${_cys_ts_i%"${_cys_ts_i#?}"}"; _cys_ts_i="${_cys_ts_i#?}"
+    case "$_cys_ts_c" in [A-Za-z0-9._-]) _cys_ts_o="$_cys_ts_o$_cys_ts_c" ;; *) _cys_ts_o="${_cys_ts_o}_" ;; esac
+  done
+}
+_cys_timeout_probe() {
+  _cys_to_shkey; _cys_tp_sh="$_cys_shk"
+  # ★(r6 · 903 r3 실측) 캐시 파일 = 셸 키마다 따로 — 맥 훅(/bin/sh = BASH=/bin/sh)과 그 bash 자식(BASH=/bin/bash)이 한 파일을 번갈아
+  #   덮어 적중 0회·데운 입력마다 판별 3회가 다시 돌았다. 셋째 줄(키 원문) 대조는 그대로(글자 바꿈이 겹쳐도 다시 판별 = 안전).
+  _cys_to_safe "$_cys_tp_sh"
+  _cys_tp_cf="${CYS_STATE_DIR:-${HOME:-.}/.cys/state}/timeout-kind.$_cys_ts_o.cache"
+  _cys_to_findexe timeout; _cys_tp_c1="$_cys_tf_r"
+  _cys_to_findexe gtimeout; _cys_tp_c2="$_cys_tf_r"
+  _cys_tp_g=0
+  if [ -f "$_cys_tp_cf" ]; then
+    _cys_tp_k=""; _cys_tp_pa=""; _cys_tp_cs=""
+    { { IFS= read -r _cys_tp_k; IFS= read -r _cys_tp_pa; IFS= read -r _cys_tp_cs; } < "$_cys_tp_cf"; } 2>/dev/null
+    if [ "$_cys_tp_pa" = "${PATH:-}" ] && [ "$_cys_tp_cs" = "$_cys_tp_sh" ] \
+       && { [ -z "$_cys_tp_c1" ] || [ ! "$_cys_tp_c1" -nt "$_cys_tp_cf" ]; } \
+       && { [ -z "$_cys_tp_c2" ] || [ ! "$_cys_tp_c2" -nt "$_cys_tp_cf" ]; }; then
+      case "$_cys_tp_k" in
+        k:?*)
+          _cys_tp_t="${_cys_tp_k#k:}"
+          [ "$_cys_tp_t" = "$_cys_tp_c1" ] || [ "$_cys_tp_t" = "$_cys_tp_c2" ] || _cys_tp_k="" ;;
+        sh) [ "$_cys_tp_sh" != "sh:other" ] || _cys_to_grp_ok || _cys_tp_k="" ;;
+        *) _cys_tp_k="" ;;
+      esac
+      if [ -n "$_cys_tp_k" ]; then
+        CYS_TIMEOUT_KIND="$_cys_tp_k"; CYS_TIMEOUT_KIND_PATH="$_cys_tp_sh:${PATH:-}"
+        export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH
+        return 0
+      fi
+    fi
+  fi
+  CYS_TIMEOUT_KIND="none"
+  _cys_to_grp_ok && _cys_tp_g=1
+  for _cys_tp_p in "$_cys_tp_c1" "$_cys_tp_c2"; do
+    [ -n "$_cys_tp_p" ] || continue
+    _cys_tp_call "$_cys_tp_p" -k 2 5 true || continue
+    _cys_tp_call "$_cys_tp_p" -k 2 5 false
+    [ "$?" = 1 ] || continue
+    _cys_tp_call "$_cys_tp_p" -k 2 0.1 sleep 3
+    if [ "$?" = 124 ]; then CYS_TIMEOUT_KIND="k:$_cys_tp_p"; break; fi
+  done
+  [ "$CYS_TIMEOUT_KIND" = "none" ] && [ "$_cys_tp_g" = 1 ] && CYS_TIMEOUT_KIND="sh"
+  CYS_TIMEOUT_KIND_PATH="$_cys_tp_sh:${PATH:-}"
+  export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH
+  # 「없음」 은 적지 않는다(깨진 PATH 의 순간값 — 다음 훅이 다시 잰다) · 상태 폴더가 없으면 만들지 않는다(외부 프로세스 0).
+  if [ "$CYS_TIMEOUT_KIND" != "none" ] && [ -d "${_cys_tp_cf%/*}" ]; then
+    # r5: 같은 폴더 임시 파일에 다 쓴 뒤 mv -f(판별 때 1회 · 읽는 쪽이 반쯤 쓴 캐시를 보지 않게)
+    { printf '%s\n%s\n%s\n' "$CYS_TIMEOUT_KIND" "${PATH:-}" "$_cys_tp_sh" > "$_cys_tp_cf.$$" && mv -f "$_cys_tp_cf.$$" "$_cys_tp_cf"; } 2>/dev/null \
+      || rm -f "$_cys_tp_cf.$$" 2>/dev/null || :
+  fi
+}
 cys_timeout_run() {
   _cys_to="${1:-2}"
   shift
-  # ★GNU 판별 선행: Windows PortableGit 은 System32 timeout.exe(인자 받으면 즉시 rc=1 함정 ·
-  #   MEMORY cys-01411 #3)를 해소한다 — `--version` rc 0(GNU 계열)만 ①② 사용, 아니면 ③ 폴백.
-  if command -v timeout >/dev/null 2>&1 && timeout --version >/dev/null 2>&1; then
-    timeout "$_cys_to" "$@"
-    return $?
+  _cys_to_shkey
+  if [ -z "${CYS_TIMEOUT_KIND:-}" ] || [ "${CYS_TIMEOUT_KIND_PATH-}" != "$_cys_shk:${PATH:-}" ]; then
+    _cys_timeout_probe
   fi
-  if command -v gtimeout >/dev/null 2>&1 && gtimeout --version >/dev/null 2>&1; then
-    gtimeout "$_cys_to" "$@"
-    return $?
-  fi
-  if [ -n "${CYS_PY:-}" ]; then
-    # ★프로세스 **그룹** 종료: 대상만 죽이면 손자(대상이 띄운 자식)가 stdout 파이프를 계속 붙잡아
-    #   호출측 `$(...)` 가 EOF 를 못 받고 그대로 행 걸린다(데드라인이 사실상 무효 — 실측 확인).
-    #   그래서 새 세션으로 스폰하고 타임아웃 시 그룹 전체에 SIGKILL 을 보낸다.
-    "$CYS_PY" -c 'import os,signal,subprocess,sys
-try:
-    p = subprocess.Popen(sys.argv[2:], start_new_session=True)
-except FileNotFoundError:
-    sys.exit(127)
-except Exception:
-    sys.exit(126)
-try:
-    sys.exit(p.wait(timeout=float(sys.argv[1])))
-except subprocess.TimeoutExpired:
-    try:
-        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-    except Exception:
-        p.kill()
-    sys.exit(124)' "$_cys_to" "$@"
-    return $?
+  case "$CYS_TIMEOUT_KIND" in
+    k:*)
+      _cys_to_s0="${SECONDS:-}"
+      case "$_cys_to_s0" in ''|*[!0-9]*) _cys_to_s0="$(date +%s 2>/dev/null)" || _cys_to_s0="" ;; esac
+      "${CYS_TIMEOUT_KIND#k:}" -k 2 "$_cys_to" "$@"
+      _cys_to_rc=$?
+      if [ "$_cys_to_rc" = 137 ] || [ "$_cys_to_rc" = 265 ]; then   # 265 = ksh93 의 「KILL 로 죽음」(256+9)
+        _cys_to_s1="${SECONDS:-}"
+        case "$_cys_to_s1" in ''|*[!0-9]*) _cys_to_s1="$(date +%s 2>/dev/null)" || _cys_to_s1="" ;; esac
+        case "$_cys_to_s0$_cys_to_s1$_cys_to" in
+          ''|*[!0-9]*) ;;   # 상한이 정수가 아니거나 시각을 못 재면 접지 않는다(대상 rc 그대로)
+          *) [ $(( _cys_to_s1 - _cys_to_s0 )) -ge $(( _cys_to + 1 )) ] && _cys_to_rc=124 ;;
+        esac
+      fi
+      return "$_cys_to_rc" ;;
+    sh)
+      _cys_to_watch "$_cys_to" "$@"
+      return $? ;;
+  esac
+  _cys_to_nm="${CYS_STATE_DIR:-${HOME:-.}/.cys/state}/hook-timeout-none.noted"
+  if [ ! -e "$_cys_to_nm" ]; then
+    [ -d "${_cys_to_nm%/*}" ] || mkdir -p "${_cys_to_nm%/*}" 2>/dev/null
+    # 1회 = noclobber 원자 생성으로 기록권을 먼저 잡는다(전경 기록이 띄운 배경 신호가 같은 줄을 또 쓰지 않게).
+    if ( set -C; : > "$_cys_to_nm" ) 2>/dev/null; then
+      _cys_to_why="timeout-runner:none(쓸 수 있는 timeout·gtimeout·sleep·job-control 없음 — 상한 없이 실행 · 이 기록은 1회)"
+      if [ -n "${_CYS_TO_NOTING:-}" ]; then   # 배경 신호 자식 = 신호 없는 기록 길(재귀 신호 0)
+        _CYS_HF_NOSIG=1; cys_hook_fail cys_timeout_run - "$_cys_to_why"; _CYS_HF_NOSIG=""
+      else
+        cys_hook_fail cys_timeout_run - "$_cys_to_why"
+      fi
+    fi
   fi
   "$@"
   return $?

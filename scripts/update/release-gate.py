@@ -120,6 +120,11 @@ def check_body_shape(b):
         miss = [t for t in uc.REQUIRED_CYSR_TARGETS if t not in assets]
         if miss:
             raise GateFail("cysr 필수 기판 행 부재(G3): %s" % miss)
+    # ★1.1.21 발행 실측(11-28): cysr 한 발행의 행 build_id 는 하나여야 한다(make-release-json 과 같은 대조 · 본문을 손으로 만든 경우까지).
+    if comp == "cysr":
+        bids = {t: str(r.get("build_id") or "") for t, r in assets.items()}
+        if len(set(bids.values())) > 1:
+            raise GateFail("cysr 행 build_id 불일치: %s" % ", ".join("%s=%s" % kv for kv in sorted(bids.items())))
     for t, r in assets.items():
         if t not in uc.TARGETS or r.get("target") != t:
             raise GateFail("행 %s target" % t)

@@ -9,7 +9,7 @@ import { RESTORE_UNCONFIRMED_TOAST_ID, followupConfirmedToast, followupEndToast,
 import { imeStep, initialImeState, isHangulText, type ImeEvent } from "./ime";
 import { shellQuote } from "./shellquote";
 import { sanitizePaste } from "./pastesafe";
-import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
+import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateCsoSeat, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
 import { baseName, insertionText, isStreaming, splitPath, classifyPathCheck, pathCheckToast } from "./ftdrop";
 import { dropPointToCss, dropPlatformFromUserAgent, dropDebugDetail, isDropDebugEnabled } from "./droppoint";
 import {
@@ -61,7 +61,7 @@ import {
 import { appVersionLabel, appVersionTitle, daemonInfoLabel, daemonInfoTitle, holdReasonText } from "./headerlabels";
 import { exitedSweepTargets, armSweep, sweepScopeFor, settleSweep, type SweepArm } from "./exitedsweep";
 import { eventSock } from "./evsock";
-import { writeExitedBanner } from "./exitbanner";
+import { writeExitedBanner, exitFromRow, EXIT_ROW_WAIT_MS, type ExitInfo } from "./exitbanner";
 import { CLOSE_CONFIRM_POLICY, CLOSE_CONFIRM_TEXT, needsCloseConfirm, closeConfirmBody } from "./closeguard";
 import { hqWorkspaceId, wsDisplayName, renamedName } from "./wsname";
 // ★1.1.8 휴면 · 우리 dept-by-chat · master#36f48cf7 — 원작자 U16 팀 제안 순수부(휴면 함수 runTeamProposalFlow 만 쓴다 · 배선 0).
@@ -292,6 +292,8 @@ import {
 import {
   toastTtl,
   toastTimerPlan,
+  toastHoverLeft,
+  toastHoverResume,
   needsExpiryBanner,
   expiryBannerText,
   pushAlarm,
@@ -306,6 +308,9 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
+import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
+import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
+import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -323,15 +328,18 @@ import {
 // ★U6(0.14.41) 모달 층 판정 — 모달·팔레트가 떠 있으면 xterm 에 포커스를 주지 않는다(작성 중 키가 pane 으로 새지 않게).
 //   (1.1.8) 원작자 피드백 창(feedbackmodal)은 받지 않았다 — 이 판정은 우리 피드백 창(.modal-overlay)에도 같이 걸린다.
 import { armDeferredPaneFocus, modalLayerOpen } from "./modalguard";
+import { beginInlineRename, inlineRenameOpen, inlineRenameTarget, renameBlocksRebuild } from "./inlinerename"; // (cysr-1122-v0152-ui · 카드 6) 이름 바꾸기는 주인이 끝낸다(원작자 0.15.2 순수부 · 판정)
 import { activityExpiryMs, applyDotPaint, HIDDEN_DOT, projectActivity, RoleActivityStore } from "./roleactivity"; // ★F-01 역할 점 활동 표시(순수 판정·바뀐 것만 칠하기)
 import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-01 끝점별 소유 원 호출 · 응답별 독립 투영
-import { approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
+import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
+import { approveBadge } from "./statusboard"; // (1122 E#7) 부서 탭 승인 배지 — 따로 한 줄(③ ui-main 의 peek import 줄과 겹치지 않게)
 import { paintSeatRows, pruneSeatHosts, seatHost, setSeatSelection } from "./seatrowsdom"; // (tabs-sidebar 조각1) 좌석 줄 그리기
-import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
+import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, pillarSids, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
-import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
+import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, PEEK_SCALE, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
+import { CALM_KEY, CALM_USAGE_OPEN_KEY, sidebarCalm } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208) 왼쪽 목록 간결하게(시안 A+) 깃발
 import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
@@ -459,6 +467,10 @@ interface Workspace {
   formationView?: { state: DeptFormationState; key: string; muted?: boolean };
   // (tabs-sidebar 조각2) 묶음 탭 상태(순서·활성·넓게 보기) — 저장된다(cys-layout-v2). 열쇠 = 묶음(폴더) 이름이라 재부팅 뒤에도 같은 배치.
   tabs?: TabState;
+  // ★(TICKET=cysr-1122-cso-seat · 박사님 결정 12-07) 이 탭의 옛 배치(좌열 master 위 : cso 아래)에서 cso 를 워커 줄 맨 오른쪽으로 옮기는
+  //   1회 이관을 끝냈다(옮겼거나 옮길 것이 없다고 판정함) — 저장된다. 세운 뒤에는 사람이 cso 를 다시 어디에 두든 옮기지 않는다.
+  //   실패 방향: 안 선 채 남으면 다음 목록·기동에 같은 판정을 다시 한다(옮길 것 없음 = 무변경) · 잘못 서면 옛 꼴이 무정렬로 남는다(정렬 단추로 복구).
+  csoSeat?: 1;
 }
 
 // 06: 워크스페이스 그룹 메타데이터. 진실원=localStorage(cys-layout-v2). 데몬은 모름(그룹=UI/solution 층).
@@ -1818,6 +1830,7 @@ function saveSeatGroups(next: SeatGroups): void {
 }
 const seatSelf = new Map<string, { state: string | null; task: string | null }>();
 let approvalSeats = new Set<string>();
+let approvalAskMap = new Map<string, string>(); // (1122 E#3) 승인 창 좌석 툴팁 「묻는 것」(같은 feed_list_all 응답 · 가림 끝)
 let approvalFeedAll: unknown = null; // (master#ec9c8b30 ③) 마지막 feed_list_all 응답 — 상황판 「승인 요청」 = 전체 − 좌석에 걸린 요청
 // ★0.14.45 좌석별 계정 캐시 — org.status 좌석 행의 `account` 가산 키(같은 10초 틱 · 새 RPC·타이머 0). 키는 nodeSig 와 같다. 표시 전용.
 const seatAccts = new Map<string, SeatAcctSig>();
@@ -1988,12 +2001,24 @@ function rememberRoles(socket: string | undefined, surfaces: { surface_id: numbe
   const key = socket ?? "";
   const next = new Map(surfaces.map((x) => [x.surface_id, x.role] as [number, string | null]));
   // 목록에서 사라졌지만 아직 화면(트리)에 있는 좌석의 역할은 이어서 기억한다 — 유령 수렴으로 떼어질 옛 master 의
-  //   역할을 모르면 좌열을 못 알아봐 사람이 바꾼 위아래 비율이 4:1 로 돌아간다(Opus 2R 잔여). 화면에 없는 좌석은 버린다(누적 0).
+  //   역할을 모르면 좌열을 못 알아봐 사람이 끈 좌열 폭이 기본 폭으로 돌아간다(Opus 2R 잔여 · 12-07 전에는 위아래 4:1). 화면에 없는 좌석은 버린다(누적 0).
   const onScreen = new Set(
     workspaces.filter((w) => (w.socket ?? "") === key).flatMap((w) => collectSids(w.tree)),
   );
   for (const [sid, role] of arrangeRolesBySocket.get(key) ?? []) if (!next.has(sid) && onScreen.has(sid)) next.set(sid, role);
   arrangeRolesBySocket.set(key, next);
+}
+// (TICKET=cysr-1122-cso-seat · 박사님 결정 12-07 「마스터 아래가 아니다. 독립 워커 자리를 부여하자.」) 옛 배치의 cso 한 칸 이관 — 탭마다 한 번.
+//   판정 = formation.migrateCsoSeat(역할 표가 없거나 맨 왼쪽 기둥에 역할 모르는 좌석이 있으면 done=false → 표식 안 세움 · 다음 목록에서 다시).
+//   부르는 곳 = 복원(죽은 좌석 정리 뒤 · 입양 앞) · 3초 틱(그 소켓 역할 표를 받은 직후). 반환 = 트리가 바뀌었다(다시 그려야 한다).
+function migrateCsoSeatWs(ws: Workspace): boolean {
+  if (ws.csoSeat === 1 || ws.pending || ws.deleting) return false;
+  const m = migrateCsoSeat(ws.tree, arrangeRolesBySocket.get(ws.socket ?? ""), currentDefaultLeftShare());
+  if (!m.done) return false;
+  const changed = m.tree !== ws.tree;
+  ws.tree = m.tree as Node | null;
+  ws.csoSeat = 1;
+  return changed;
 }
 function arrangeWs(ws: Workspace, change: ArrangeChange, mode?: LeftShareMode): void {
   // 실제로 열리거나 닫히는 좌석이 없으면(이미 닫힌 창을 또 닫기 · 이미 붙은 창을 또 붙이기) 배치를 건드리지 않는다 —
@@ -2628,6 +2653,8 @@ async function refreshPaneTitles() {
       for (const s of r.surfaces) lastSeatRow.set(paneKey(s.surface_id, sk), s as unknown as Record<string, unknown>); // (ChatGPT 1R #6)
       { const g = syncSeatGroupsFromList(seatGroups, sk, r.surfaces); if (g.changed) saveSeatGroups(g.map); } // (tabs-sidebar 2d) 앱이 꺼져 있던 동안 옮긴 값도 영속
       rememberRoles(sk, r.surfaces); // 자동 정렬 역할 표 — 이 틱의 닫기·입양 배치가 전부 이 값을 쓴다
+      // (cysr-1122-cso-seat) 복원 때 데몬이 무응답이었거나 역할을 몰라 못 옮긴 탭 — 역할 표를 받은 지금 한 번(표식 있으면 무동작).
+      for (const w of workspaces) if ((w.socket ?? undefined) === (sk ?? undefined) && migrateCsoSeatWs(w)) layoutChanged = true;
       seatRolesTick.set(sk ?? "", deptLiveRoles(r.surfaces)); // ★R1F-UB(S4 B1): 목록을 **받은 뒤에만** 적는다 — 받지 못하면(시간 초과·오류) 이 줄에 닿지 않아 그 소켓의 판정을 건너뛴다
       blockedTick.push(...collectCwdBlocked(r.surfaces, sk ?? ""));
       // ★패널 수집은 pane 입양 여부와 무관하게 한다 — 계정 사용량(rate)은 UI에 아직 안 붙은
@@ -2807,7 +2834,7 @@ async function refreshPaneTitles() {
         }
       }
       // ★B16(오너 확정 2026-09-19 16:1x) — 본부 역할이 **cys 좌석으로 있는 기기**에서는 역할 배치를 쓴다:
-      //   좌열 master(위):cso(아래)=4:1 · 우열 worker. 참가자 기기(cysr)가 그 경우다.
+      //   좌열 master · 우열 worker(cso = 우열 맨 오른쪽 · 박사님 결정 12-07 cso-seat · 옛 좌열 master(위):cso(아래)=4:1). 참가자 기기(cysr)가 그 경우다.
       //   전제가 없는 기기(우리 개발 기기 — master·cso 는 cmux 페인)는 전부 한 줄 좌우 균등이다(07-27 오너 확정).
       // ★v116-auto-equalize(오너 지시 2026-09-25): 종전 「순수 row 트리일 때만」 좁힘을 걷었다 — HQ 기기에서는 첫 배치가
       //   좌열을 세로로 나누는 순간부터 입양이 다시 짜이지 않았다(재현 R1: 새 워커 0.50 · master 0.20).
@@ -2959,6 +2986,17 @@ const PANE_STALE = "pane_stale";
 const paneGen = new Map<string, number>();
 function bumpPaneGen(key: string): void {
   paneGen.set(key, (paneGen.get(key) ?? 0) + 1);
+}
+
+// (TICKET=cysr-1122-exitcode) 끝난 좌석의 끝 상태 — EXIT_ROW_WAIT_MS 뒤 목록 1회 · 그 좌석 줄이 끝났다고 할 때만(exitFromRow) · 실패 = null(모름).
+async function exitOfSeat(sid: number, socket?: string): Promise<ExitInfo | null> {
+  await new Promise((r) => setTimeout(r, EXIT_ROW_WAIT_MS));
+  try {
+    const r = (await rpcT(invoke("list_surfaces", { socket }), T_LIST)) as { surfaces?: { surface_id?: unknown }[] } | null;
+    return exitFromRow(r?.surfaces?.find((x) => x.surface_id === sid));
+  } catch {
+    return null;
+  }
 }
 
 async function makePane(sid: number, title: string, socket?: string, opts?: MakePaneOpts): Promise<PaneRuntime> {
@@ -3654,7 +3692,15 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     // ②정합기 reset — 장부 소거 + 8종 상수 DECRST 를 **필터 우회 term.write 직접** 기록
     //   (feed 재진입 금지 — 자기 스트리핑. 트래킹 소등·선택 복원, 1049l 미포함) ③종료 배너 — 커서 자리가
     //   아니라 화면 **내용 맨 아래**(v116-exited-banner · 순서·위치 = exitbanner.ts).
-    writeExitedBanner(term, trackFilter, snapToBottom);
+    // (TICKET=cysr-1122-exitcode) ④ 끝 코드 = 데몬 좌석 목록 줄 `exit`(이 사건 자체는 연결 끊김에도 나므로 재료가 아니다 · 위 1791 주석) —
+    //   EOF 회수보다 먼저 오므로 잠깐 뒤 목록을 한 번 새로 읽고, 비정상일 때만 다른 배너 · 못 읽음·모름 = 종전 회색 그대로.
+    void exitOfSeat(sid, socket).then((exit) => {
+      try {
+        writeExitedBanner(term, trackFilter, snapToBottom, exit);
+      } catch {
+        /* 기다린 사이 창이 사라짐 — 쓸 곳 없음 */
+      }
+    });
   });
   undo.push(un2);
   // listen 등록을 마친 뒤에 스트림을 시작해야 초기 화면 snapshot(프롬프트)이 유실되지 않는다
@@ -4442,7 +4488,11 @@ function peekFit(st: PeekOpen, tries: number): void {
   const h = screen?.offsetHeight ?? 0;
   const inner = st.box.parentElement?.clientWidth ?? 0;
   const fs = Number(st.rt.term.options.fontSize);
-  const r = peekScale(inner, w, fs);
+  // (D①) 키우기 높이 상한 = 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 맨 아래 최신 출력이 칸 밖으로 밀리지 않게(peek.ts peekScale)
+  const bodyEl = st.box.parentElement?.parentElement ?? null;
+  const pad = bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingTop) + parseFloat(getComputedStyle(bodyEl).paddingBottom) : NaN;
+  const innerH = bodyEl ? bodyEl.clientHeight - (Number.isFinite(pad) ? pad : 0) : NaN;
+  const r = peekScale(inner, w, fs, PEEK_SCALE, innerH, h);
   if (!r.ok) {
     st.scale.style.transform = "";
     st.box.classList.add("peek-scroll");
@@ -4646,8 +4696,13 @@ function setFocus(sid: number) {
   // ★U6(0.14.41 · 반박 D2 blocking): 모달·팔레트가 떠 있으면 xterm 에 키보드 포커스를 주지 않는다.
   // 3초 틱의 자동 입양·surface.exited 가 여기를 부르면, 사용자가 모달 입력칸에 쓰던 글과 Enter 가
   // 뒤에 가려진 pane(주로 마스터) PTY 로 들어갔다. 표시(focused)·focusedSid 는 그대로 갱신한다.
-  if (!modalLayerOpen(document)) panes.get(key)?.term.focus();
-  else deferPaneFocusUntilModalsClose();
+  // (cysr-1122-v0152-ui · 카드 6 · 원작자 0.15.2 S1 수정3) 카드·그룹 이름을 고치는 중에도 터미널에 키보드를 주지 않는다 — 3초 틱의
+  //   자동 입양·좌석 종료가 여기를 부르면 이름 칸이 blur 로 끝나 치던 데까지만 저장되고 뒤 글자는 pane 으로 샜다. 표시·선택은 그대로
+  //   갱신하고, 이름이 끝나면 restorePaneFocusAfterRename 이 키보드를 돌려준다. 안쪽 두 줄(모달 가드)은 글자 그대로다.
+  if (!inlineRenameOpen(document)) {
+    if (!modalLayerOpen(document)) panes.get(key)?.term.focus();
+    else deferPaneFocusUntilModalsClose();
+  }
   updateFtRoot(); // 파일 트리가 열려 있으면 선택한 surface의 폴더로 전환
 }
 
@@ -5227,7 +5282,7 @@ async function actionEqualize() {
   } catch {
     /* 마지막 역할 표 그대로 */
   }
-  // 정렬 단추 = 같은 함수 · "standard" = 좌열까지 표준(4:1 · 기본 폭 defaultLeftShare)으로 새로 — 박사님 결정 09-25 14:5x.
+  // 정렬 단추 = 같은 함수 · "standard" = 좌열까지 표준(master 칸 · 기본 폭 defaultLeftShare · cso 맨 오른쪽)으로 새로 — 박사님 결정 09-25 14:5x · 12-07.
   arrangeWs(ws, { remove: all.filter((sid) => !live.includes(sid)) }, "standard");
   render(); // 새 트리로 DOM 재구성 + fitPane→resize_surface + saveLayout
 }
@@ -5309,6 +5364,7 @@ async function refreshSidebarStatus() {
 async function refreshApprovalSeats(): Promise<void> {
   if (pendingApprovals === 0) {
     approvalSeats = new Set();
+    approvalAskMap = new Map();
     approvalFeedAll = null;
     return;
   }
@@ -5318,6 +5374,7 @@ async function refreshApprovalSeats(): Promise<void> {
     releaseFlightWhenSettled("seat-approvals", call);
     const all = await rpcT(call, T_LIST);
     approvalSeats = approvalSeatKeys(all);
+    approvalAskMap = approvalAsks(all);
     approvalFeedAll = all;
   } catch {
     /* 직전 값 유지 */
@@ -5344,7 +5401,7 @@ function refreshSeatRows(): void {
       const p = projectActivity(roleActivity.get(paneKey(sid, sock)), nowMs, T_ACTIVITY);
       const self = seatSelf.get(`${sock}#${sid}`);
       const dotView = seatDot(p.view, surfaceWorking(sid, sock), approvalSeats.has(`${sock}#${sid}`));
-      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS);
+      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null);
       inp.ageSecs = stateAgeSecs(roleActivity.get(paneKey(sid, sock)), nowMs, dotView); // (cysr-1119-s7 BA5) 이 상태가 된 지
       // (cysr-1119-s7 W5) 막힌 창 머리줄 알약 — 좌석 줄 「막힘」·역할 점 ◆ 와 같은 판정(seatDot = input) · 같은 나이
       const prt = panes.get(paneKey(sid, sock));
@@ -5356,7 +5413,7 @@ function refreshSeatRows(): void {
     }
     const model = buildSeatRows(inputs);
     seatModels.set(ws.id, model);
-    paintSeatRows(seatHost(String(ws.id)), model, { onPick: (sid) => pickSeat(ws, sid) });
+    paintSeatRows(seatHost(String(ws.id)), model, { onPick: (sid) => pickSeat(ws, sid), calm: sidebarCalm(localStorage.getItem(CALM_KEY)) });
   }
   pruneSeatHosts((k) => k === "board" || workspaces.some((w) => String(w.id) === k || `n${w.id}` === k));
   syncSelection(); // (cysr-1119-s7 SEL-1) 다시 그린 좌석 줄·바뀐 작업공간에도 고른 표시를 맞춘다(서명에 포커스를 넣지 않음)
@@ -5408,9 +5465,12 @@ function paintStatusBoard(): void {
   // (1g · master#17b20312) 사용량 통합 — 둘째 줄 = 한도 한 줄(막대) · 펼치면 종전 사용량 칸(#ws-usage) 그 요소를 상황판 안에 그대로 담는다
   //   (그리기 = renderSidebarUsage 무변경 · 같은 정보 두 곳 0). 위치 = 위(목록 맨 위) / 아래(막대 맨 아래 고정 · 좌석 줄이 스크롤).
   const board = seatHost("board");
-  const open = boardOpen(localStorage.getItem(BOARD_OPEN_KEY));
-  const onToggle = () => { localStorage.setItem(BOARD_OPEN_KEY, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs) }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  // (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 = 펼침 열쇠를 따로 쓴다(종전 화면에서 펼쳐 둔 사람이 표와 펼침 칸에 같은 수를 두 번 보지 않게 · 기본 접힘).
+  const calm = sidebarCalm(localStorage.getItem(CALM_KEY));
+  const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
+  const open = boardOpen(localStorage.getItem(openKey));
+  const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
+  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);
@@ -5436,13 +5496,13 @@ function tabPick(ws: Workspace): (key: string) => void {
     renderByUser(); // (master#1dc9bd83) 사람 손 = 숨은 포커스는 이 탭의 보이는 좌석으로
   };
 }
-// (tabs-sidebar 2b · master#357e735a) 탭 머리 줄 = 고정 기둥(master·cso) 오른쪽 영역 위에만(고정 기둥 위엔 없다).
+// (tabs-sidebar 2b · master#357e735a) 탭 머리 줄 = 고정 기둥(master · 12-07 cso-seat 전에는 + cso) 오른쪽 영역 위에만(고정 기둥 위엔 없다).
 //   탭을 누르면 그 묶음 나란히(넓게 보기 풀림) · 탭 화면에서 고정 기둥 경계를 끌면 그 폭을 ws.tree 에 되써 탭을 바꿔도 유지한다.
 function mountTabBar(ws: Workspace, tree: Node, top: HTMLElement): void {
   const v = lastTabView.get(ws.id);
   const model = seatModels.get(ws.id);
   if (!v || !model || v.tabs.length === 0) return;
-  const fixed = model.fixed.filter((r) => !r.named).map((r) => r.sid);
+  const fixed = pillarSids(model.fixed); // (cysr-1122-cso-seat) 고정 기둥 = master 계열만 · cso 는 오른쪽 영역 맨 끝 칸
   const split = fixedColumnSplit(tree, fixed);
   const right = split ? (top.lastElementChild as HTMLElement | null) : top;
   if (!right) return;
@@ -5561,7 +5621,7 @@ function wsViewTree(ws: Workspace): Node | null {
   lastTabPillarShare = currentTabPillarShare();
   const vt = viewTree(ws.tree, arrangeRolesBySocket.get(ws.socket ?? ""), r.view.hidden, lastTabPillarShare) as Node | null;
   // (2b-2 · A안) 탭 화면에서 한 묶음 좌석이 많으면 오른쪽 영역을 고른 격자로(칸 최소 40열 · 3·4개 나란히 · 5개부터 두 줄).
-  const fixed = model.fixed.filter((x) => !x.named).map((x) => x.sid);
+  const fixed = pillarSids(model.fixed); // (cysr-1122-cso-seat) 고정 기둥 = master 계열만
   const g = gridArea(vt, fixed);
   return gridView(vt, fixed, (n) => gridColumns(n, g.w, g.h, g.minW, g.minH)) as Node | null;
 }
@@ -5679,7 +5739,9 @@ function renderWsTabs() {
   // (v116-ui-close · Fable 적대 2R) 탭 이름을 고치는 중이면 다시 그리지 않는다 — innerHTML 을 비우면 편집 중인
   //   글자가 확정(blur) 없이 사라진다. 10초 주기 사이드바 갱신·본부 판정 갱신이 모두 이 함수를 부른다(창 제목 쪽
   //   isContentEditable 가드와 같은 계약). 편집이 끝나면 확정 처리기가 render() 로 다시 그린다.
-  if (bar.querySelector('.ws-name[contenteditable="true"]')) return;
+  // (cysr-1122-v0152-ui · 카드 6) 종전 가드는 카드 칸(.ws-name)만 봐서 **그룹 이름**을 고치는 중에도 목록을 지웠다 → 카드·그룹 공통
+  //   표식(data-inline-rename)으로 묻는다. 낡은 표식(포커스를 잃었고 창은 앞)은 막지 않는다(inlinerename.ts 불변식 1 · 자가 회복).
+  if (renameBlocksRebuild(bar, document.activeElement, document.hasFocus())) return;
   bar.innerHTML = "";
   // ★(C2) 계정 표는 이 렌더에서 한 번 — 실패해도 탭은 그대로(계정 줄만 빠진다 · buildWsAcctLine 의 try 가 받는다).
   try {
@@ -5739,10 +5801,14 @@ function buildTab(ws: Workspace): HTMLElement {
     tab.setAttribute("aria-busy", "true");
   }
   // 승인 대기 배지(B3): 중복 표시 방지 위해 활성 ws 행에만 1개 노출.
-  if (pendingApprovals > 0 && workspaces.indexOf(ws) === activeWs && !alertsQuiet("sidebarBadge")) {
+  // (1122 E#7) 상황판이 켜져 있으면 점 하나 · 수 = 툴팁(상황판과 다른 숫자가 한 막대에 두 번 나오지 않게) — 판정 = statusboard.approveBadge.
+  const ab = approveBadge(pendingApprovals, boardVariant(localStorage.getItem(BOARD_KEY)));
+  if (ab && workspaces.indexOf(ws) === activeWs && !alertsQuiet("sidebarBadge")) {
     const badge = document.createElement("span");
-    badge.className = "ws-approve-badge";
-    badge.textContent = `⚠${pendingApprovals}`;
+    badge.className = `ws-approve-badge${ab.dot ? " dot" : ""}`;
+    badge.textContent = ab.text;
+    badge.title = ab.title;
+    badge.setAttribute("aria-label", ab.title);
     titleRow.append(badge);
   }
   // 서브라인: pane 수 + 대표 pane 제목 (항목 가독성)
@@ -5795,30 +5861,26 @@ function buildTab(ws: Workspace): HTMLElement {
     }
     startWsDrag(e, ws.id); // 4px 임계 초과 시에만 재정렬 드래그(단순 클릭은 위 전환만)
   });
-  let shownBeforeRename = "";
   const startRename = () => {
     // WKWebView에서 prompt()는 무동작 — 인라인 편집
-    shownBeforeRename = (label.textContent || "").trim();
-    label.contentEditable = "true";
-    label.focus();
-    const sel = window.getSelection();
-    sel?.selectAllChildren(label);
-    const onKey = (ke: KeyboardEvent) => {
-      if (ke.key === "Enter") {
-        ke.preventDefault();
-        label.blur();
-      }
-    };
-    const commit = () => {
-      label.removeEventListener("keydown", onKey); // rename마다 리스너 누적 방지
-      label.contentEditable = "false";
-      const name = (label.textContent || "").trim();
-      // 이름을 지우면 미정 표시로 복귀 · (D4 #4) 자동 이름(본부·새 화면)을 그대로 두면 저장값도 미정 그대로
-      ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
-      render();
-    };
-    label.addEventListener("blur", commit, { once: true });
-    label.addEventListener("keydown", onKey);
+    // (cysr-1122-v0152-ui · 카드 6 · 원작자 0.15.2 S1 수정3) 끝내는 것은 주인뿐이다(Enter · 앱 안 다른 곳 클릭 = 확정 / Escape = 취소 ·
+    //   한글 조합을 확정하는 Enter 는 다음 박자에 확정). 재렌더·상태 이벤트·터미널 포커스·창이 뒤로 가는 것은 끝내지 못한다 — 규칙의
+    //   정의처는 inlinerename.ts. 카드는 renderWsTabs 마다 새로 지어지므로, 우클릭 메뉴가 떠 있는 사이 목록이 다시 지어졌으면 이
+    //   클로저의 label 은 화면에서 떨어진 옛 칸이다 → 같은 워크스페이스의 **지금 화면에 있는** 이름 칸에서 연다.
+    const el = label.isConnected ? label : liveWsNameLabel(ws.id);
+    if (!el || el.isContentEditable) return; // 카드가 없거나 · 이미 고치는 중(더블클릭·메뉴 중복)
+    const shownBeforeRename = (el.textContent || "").trim();
+    beginInlineRename(el, {
+      windowFocused: () => document.hasFocus(),
+      later: (fn) => void setTimeout(fn, 0),
+      selectAll: () => window.getSelection()?.selectAllChildren(el),
+      onDone: (commit, name) => {
+        // 이름을 지우면 미정 표시로 복귀 · (D4 #4) 자동 이름(본부·새 화면)을 그대로 두면 저장값도 미정 그대로 · 취소 = 이름 무변경
+        if (commit) ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
+        render(); // 확정·취소 모두 — 고치는 동안 밀린 탭 신호를 여기서 한 번에 반영한다
+        restorePaneFocusAfterRename();
+      },
+    });
   };
   label.addEventListener("dblclick", startRename);
   tab.addEventListener("contextmenu", (e) => {
@@ -5981,6 +6043,7 @@ function buildGroupSection(g: GroupMeta): HTMLElement {
   name.textContent = g.name;
   // 헤더 이름 클릭 = anchor focus(부서 그룹) / 첫 멤버 focus(일반 그룹)
   name.addEventListener("click", () => {
+    if (name.isContentEditable) return; // (cysr-1122-v0152-ui · 카드 6) 이름을 고치는 중의 클릭은 커서 이동이다 — 워크스페이스를 바꾸지 않는다
     const anchor = anchorWsOf(g) ?? workspaces.find((w) => w.groupId === g.id);
     if (anchor) {
       activeWs = workspaces.indexOf(anchor);
@@ -6097,25 +6160,42 @@ function startGroupRename(g: GroupMeta) {
   const idx = renderedG.indexOf(g);
   const label = idx >= 0 ? heads[idx]?.querySelector<HTMLElement>(".ws-group-name") : null;
   if (!label) return;
-  label.contentEditable = "true";
-  label.focus();
-  const sel = window.getSelection();
-  sel?.selectAllChildren(label);
-  const onKey = (ke: KeyboardEvent) => {
-    if (ke.key === "Enter") {
-      ke.preventDefault();
-      label.blur();
-    }
-  };
-  const commit = () => {
-    label.removeEventListener("keydown", onKey); // rename마다 리스너 누적 방지
-    label.contentEditable = "false";
-    const name = (label.textContent || "").trim();
-    g.name = name || "그룹"; // 이름을 지우면 기본명으로 복귀
-    render();
-  };
-  label.addEventListener("blur", commit, { once: true });
-  label.addEventListener("keydown", onKey);
+  // (cysr-1122-v0152-ui · 카드 6) 카드와 같은 규칙(inlinerename.ts) — 같은 #ws-tabs 안이라 같은 원인으로 닫혔다.
+  if (label.isContentEditable) return; // 이미 고치는 중
+  beginInlineRename(label, {
+    windowFocused: () => document.hasFocus(),
+    later: (fn) => void setTimeout(fn, 0),
+    selectAll: () => window.getSelection()?.selectAllChildren(label),
+    onDone: (commit, name) => {
+      if (commit) g.name = name || "그룹"; // 이름을 지우면 기본명으로 복귀 · 취소 = 이름 무변경
+      render();
+      restorePaneFocusAfterRename();
+    },
+  });
+}
+
+/** (cysr-1122-v0152-ui · 카드 6) 워크스페이스 카드의 이름 칸 — **지금 화면에 있는** 것(카드는 renderWsTabs 마다 새로 지어지므로 id 로 찾는다 · 그룹 안 카드 포함). 없으면 null. */
+function liveWsNameLabel(wsId: number): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`#ws-tabs .ws-tab[data-ws-id="${wsId}"] .ws-name`);
+}
+
+// (cysr-1122-v0152-ui · 카드 6 · VERIFY-ui R1) 열린 카드·그룹 이름 편집을 확정한다 — 전역 단축키가 화면을 바꾸기 전에(좌석 제목의 endPaneTitleEdit 와 같은 꼴).
+//   blur 처리기(inlinerename.ts onBlur)가 확정한다: 칸이 포커스를 가졌으면 진짜 blur, 아니면(낡은 표식) blur 사건만 보낸다. 열린 편집이 없으면 아무 일도 없다.
+function endInlineRename(): void {
+  const el = inlineRenameTarget(document) as HTMLElement | null;
+  if (!el) return;
+  if (document.activeElement === el) el.blur();
+  else el.dispatchEvent(new FocusEvent("blur"));
+}
+
+// (cysr-1122-v0152-ui · 카드 6) 이름 바꾸기가 끝난 뒤 키보드를 포커스 pane 에 돌려준다. 고치는 동안에는 setFocus 가 터미널 포커스를 참으므로
+//   (다른 카드를 눌러 끝낸 경우 · 고치는 중에 온 자동 입양·좌석 종료) 끝난 뒤 아무 칸도 키보드를 갖지 못한 채 남는다. 다음 박자에(끝낸 클릭의
+//   기본 동작이 포커스를 옮긴 뒤) **아무도 포커스를 갖지 않았을 때만** 준다 — 주인이 방금 누른 입력 칸은 빼앗지 않는다(deferPaneFocusUntilModalsClose 와 같은 규칙).
+function restorePaneFocusAfterRename(): void {
+  setTimeout(() => {
+    const a = document.activeElement;
+    if ((a == null || a === document.body) && focusedSid != null && !inlineRenameOpen(document)) setFocus(focusedSid);
+  }, 0);
 }
 
 // 06: 그룹 삭제(파괴적) — WKWebView confirm() 무동작이라 2-click 확인 패턴(ws close 차용).
@@ -6565,6 +6645,10 @@ function openThemePopover(anchor: HTMLElement) {
   for (const [v, t] of [["top", "위"], ["bottom", "아래"]]) { const o = document.createElement("option"); o.value = v; o.textContent = t; bpSel.appendChild(o); }
   bpSel.value = boardPos(localStorage.getItem(BOARD_POS_KEY));
   bpSel.addEventListener("change", () => { localStorage.setItem(BOARD_POS_KEY, bpSel.value); renderWsTabs(); }); boardPosRow.appendChild(bpSel);
+  // (TICKET=cysr-sidebar-a-plus-1208) 깃발 끄고 켜기 — 끄면 1.1.21 왼쪽 목록 그대로(재설치 없이 그 자리에서 다시 그림).
+  const calmRow = document.createElement("label"); calmRow.className = "theme-pop-row"; calmRow.textContent = "왼쪽 목록 간결하게";
+  const calmCb = document.createElement("input"); calmCb.type = "checkbox"; calmCb.checked = sidebarCalm(localStorage.getItem(CALM_KEY));
+  calmCb.addEventListener("change", () => { localStorage.setItem(CALM_KEY, calmCb.checked ? "1" : "0"); renderWsTabs(); }); calmRow.appendChild(calmCb);
   const groupTabsRow = document.createElement("label"); groupTabsRow.className = "theme-pop-row"; groupTabsRow.textContent = "묶음 탭";
   const gtCb = document.createElement("input"); gtCb.type = "checkbox"; gtCb.checked = groupTabs;
   gtCb.addEventListener("change", () => applyGroupTabs(gtCb.checked)); groupTabsRow.appendChild(gtCb);
@@ -6602,6 +6686,7 @@ function openThemePopover(anchor: HTMLElement) {
     applyTitleWeight(null); (titleWeightRow.querySelector("select") as HTMLSelectElement).value = "400";
     applyTitleColorRole(true); tcCb.checked = true;
     if (!groupTabs) applyGroupTabs(true); gtCb.checked = true;
+    if (localStorage.getItem(CALM_KEY) !== null) { localStorage.removeItem(CALM_KEY); calmCb.checked = sidebarCalm(null); renderWsTabs(); } // (A+) 기본값 = CALM_DEFAULT
     applyTermWeight(null); (termWeightRow.querySelector("select") as HTMLSelectElement).value = "400";
     applyMenuWeight(null); (menuWeightRow.querySelector("select") as HTMLSelectElement).value = "600";
     applyMenuScale(null); msInp.value = String(MENU_SCALE_DEFAULT_PCT);
@@ -6611,7 +6696,7 @@ function openThemePopover(anchor: HTMLElement) {
 
   // ① 글자·배경 — 종전 「테마」 항목 전부 그대로.
   const look = mkSection("look", "글자·배경");
-  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
+  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
     mkReset("이 구획만 기본값으로", resetLook));
 
   // ② 상단 단추 — 줄 = [≡ 끌기 손잡이] [이름] [▲] [▼] [켬/끔]. 목록의 위 → 아래 = 상단의 왼쪽 → 오른쪽.
@@ -7222,6 +7307,7 @@ function settleWsDelete(ws: Workspace): void {
 }
 
 async function actionNew() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 좌석을 만들지 않는다(viewkeys.ts)
   // ★P1-3: 리셋 진행/완료(래치) 중에는 새 pane 을 만들지 않는다. 종전엔 완료 후 '나중에'를
   // 고른 사용자가 + New·Split 를 눌러도 **토스트 하나 없이 무반응**이라 앱이 죽은 것처럼 보였다.
   if (daemonActionBlocked()) return;
@@ -7242,6 +7328,7 @@ async function actionNew() {
 // (v116-equalize-v2 · 박사님 결정 09-25 14:1x) 방향을 배치에 넘긴다 — "row" = 대상 창이 든 기둥 바로 오른쪽 새 기둥 ·
 //   "col" = 대상 창 바로 아래(같은 기둥 · 기둥 폭 불변). 사람이 만든 위아래 나눔은 그 뒤 열기·닫기에도 그대로 남는다.
 async function actionSplit(dir: "row" | "col") {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석 옆에 만들지 않는다
   if (daemonActionBlocked()) return; // ★P1-3: 리셋 진행/완료 중 분할 차단(무반응 금지)
   const ws = current();
   // stale focusedSid 검증 — 트리에 없는 대상을 분할하면 replaceNode가 무음 no-op 되어
@@ -7272,6 +7359,7 @@ const closingPaneKeys = new Set<string>();
 
 // 상단 「Close」·⌘W·팔레트 「패널 닫기」 세 입구가 모두 이 함수다(창 머리 × 는 따로 · 두 번 눌러 닫기 · 무변경).
 async function actionClose() {
+  if (seatActionBlocked(workRuntimeWanted())) return; // (덧일 1) 대화 화면 = 보이지 않는 좌석을 닫지 않는다
   const ws = current();
   if (focusedSid == null || !ws.tree) return;
   const sid = focusedSid;
@@ -8626,27 +8714,49 @@ async function restartAllDaemons(
   return { failedDepts, deptRestoreFailed, restoreNotes };
 }
 
+// ★(TICKET=cysr-1122-ui-main · E#9 · 오르카 v1.4.284 unified pill) ↻ 재시작 알림 한 장 — 재시작 창(5분) 동안 결과를 sticky 한 장(restart-daemon)의 줄로 모은다.
+//   창 밖·다른 복원 회차·다른 재시작의 늦은 결과 = 종전 낱장 알림(빠지는 알림 0) · 판정 = restartpill.ts(순수 · 시험).
+let restartPill: RestartPill | null = null;
+let restartPillEndClock: ToastClock | undefined;
+function showRestartPill(raw?: string): void {
+  if (!restartPill) return;
+  const v = pillView(restartPill);
+  stickyToast(RESTART_PILL_ID, v.category, v.name, v.detail, undefined, raw);
+  stopToastClock(restartPillEndClock);
+  restartPillEndClock = undefined;
+  // 실패 없이 늦은 결과까지 다 왔으면 종전 「✅ 데몬 재시작 완료」 낱장과 같은 8초 뒤 걷는다(성공 장이 3분 남지 않게) · 실패 줄이 있으면 sticky 수명 그대로.
+  if (pillEnded(restartPill) && !pillFailed(restartPill)) restartPillEndClock = armToastClock(toastTtl("volatile").ttlMs, () => dismissToast(RESTART_PILL_ID));
+}
+/** 재시작 결과 한 줄 — 창 안이면 장에 넣고(같은 열쇠는 덮어씀), 아니면 종전 낱장. `at` = 이 결과를 낸 재시작의 장(다른 재시작의 늦은 결과는 낱장). */
+function restartNote(key: PillKey, category: string, name: string, detail: string, raw?: string, at?: number): void {
+  if (pillOpen(restartPill, Date.now()) && (at === undefined || restartPill.startedAt === at)) {
+    restartPill = pillSet(restartPill, key, category, pillText(name, detail));
+    showRestartPill(raw);
+  } else toast(category, name, detail, undefined, raw);
+}
+function restartPillDone(w: PillWait, at?: number): void {
+  if (!pillOpen(restartPill, Date.now()) || (at !== undefined && restartPill.startedAt !== at)) return;
+  restartPill = pillDone(restartPill, w);
+  showRestartPill();
+}
+
 function restartResultToast(failedDepts: string[], deptRestoreFailed: boolean, restoreNotes: string[] = []) {
-  if (failedDepts.length)
-    toast("health", "⚠ 일부 부서 재시작 실패", `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.`);
-  else if (deptRestoreFailed)
-    toast(
-      "health",
-      "⚠ 재시작 후 부서 복원 실패",
-      restoreNotes.length ? restoreNotes.join(" ") : "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.",
-    );
-  else toast("watchdog", "✅ 데몬 재시작 완료", "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다.");
+  const r = restartResultText(failedDepts, deptRestoreFailed, restoreNotes); // (E#9) 문구·등급 = 종전 그대로(restartpill.ts) · 장에 한 줄
+  restartNote("restart", r.category, r.name, r.detail);
 }
 
 // ★v115r5-t1 T1③: 재시작 뒤 대화 이어짐을 **실측**(phoenix 이번 회차 대조)해 새 대화로 시작한 자리만 알린다.
 // 기다리는 동안 흐름을 막지 않는다(await 하지 않고 띄운다) · 측정 불가면 말하지 않는다.
 async function restartContinuityToast(since: number) {
+  const at = restartPill?.startedAt; // (E#9) 이 결과가 속한 재시작의 장 — 그사이 새 ↻ 가 장을 바꿨으면 낱장으로
   try {
     const r = (await invoke("restart_continuity", { since, waitSecs: 120 })) as ContinuityReport;
     const n = continuityNotice(r);
-    if (n) toast("watchdog", n.title, n.body);
+    if (n) restartNote("continuity", "watchdog", n.title, n.body, undefined, at);
   } catch {
     /* 측정 불가 — 이어짐·새 대화 어느 쪽도 말하지 않는다 */
+  } finally {
+    restartPillDone("continuity", at); // 늦은 결과 하나가 왔다(없음·측정 불가 포함) — 다 오면 장 제목이 「끝」
   }
 }
 
@@ -8666,6 +8776,11 @@ const RESTART_CONFIRM_TEXT = {
   no: "취소",
 } as const;
 
+// (E#6) 지금 작업 중 좌석 — 상황판(paintStatusBoard)과 같은 재료: 준비 중이 아닌 작업공간의 좌석 줄 모델(3초 고리가 갱신).
+function restartWorkingSeats(): WorkingSeat[] {
+  return workingSeatsOf(workspaces.filter((w) => !w.pending).map((w) => seatModels.get(w.id) ?? { fixed: [], groups: [] }));
+}
+
 async function manualRestartAllDaemons() {
   // ★[F3]+A6: purge·완전 초기화 진행 중이거나 **초기화 완료 래치**가 걸렸으면 재시작을 막는다
   // (완료 후 재시작은 pack 없는 유령 데몬을 세워 "설치 직후" 계약을 무음 침식한다).
@@ -8675,15 +8790,17 @@ async function manualRestartAllDaemons() {
   //   되돌렸다. 묻는 곳은 여기 한 번뿐이다 — 드레인 뒤 부분 실패·저장 미확인 확인 창은 되살리지 않는다(V111-F4 유지).
   //   confirmModal 은 기본 초점 = 취소 · Esc·바깥 클릭 = 취소 라 무심코 친 Enter 도 재시작하지 않는다.
   //   취소면 아무 호출도 하지 않는다(rotatingDaemon 도 건드리지 않는다 — 모달이 떠 있는 동안 다른 길이 막히지 않게).
-  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, RESTART_CONFIRM_TEXT.body, RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
+  //   (TICKET=cysr-1122-ui-main · E#6) 본문 아래 「지금 작업 중 N자리(…)가 잠깐 멈춥니다」 1줄 — 상황판과 같은 좌석 줄 모델 · 0 이면 종전 문구 그대로(restartimpact.ts).
+  if (!(await confirmModal(RESTART_CONFIRM_TEXT.title, restartConfirmBody(RESTART_CONFIRM_TEXT.body, restartWorkingSeats()), RESTART_CONFIRM_TEXT.yes, RESTART_CONFIRM_TEXT.no))) return;
   // 모달이 떠 있던 사이 다른 교대·purge·초기화가 시작됐을 수 있다 — 집행 직전에 한 번 더 본다(purge 모달과 같은 TOCTOU 방어).
   if (daemonActionBlocked()) return;
   rotatingDaemon = true;
   // ★v115r5-t1 T1③: 이번 회차 대조만 읽기 위한 기준 시각(phoenix 원장 verify 단계 ts 와 같은 초 단위).
   const restartStartedAt = Date.now() / 1000;
+  restartPill = pillStart(Date.now()); // (E#9) 이번 ↻ 의 알림 한 장
   try {
     // 1) 저장 검증(drain --verify) — feature-detect. 미지원/실패 시 plain drain 폴백.
-    stickyToast("restart-daemon", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
+    restartNote("save", "feed", "↻ 저장 검증", "재시작 전 노드 체크포인트를 검증하는 중… 저장이 늦는 자리는 자동으로 기다렸다가 그대로 재시작합니다.");
     let verify: DrainVerifyReport | null = null;
     // [F5] 폴백 사유 분기: "unsupported"(구버전 미지원) vs "verify_failed"(크래시/하드캡). 둘 다 plain
     // drain 폴백(skipDrain=false)이나 UI 문구는 정직하게 다르게 표기한다("무손실" 표현 없음).
@@ -8695,12 +8812,10 @@ async function manualRestartAllDaemons() {
       if (!fallback) throw e; // 알 수 없는 에러는 상위 catch로
     }
     if (fallback) {
-      dismissToast("restart-daemon");
       const t = drainVerifyFallbackToast(fallback);
-      toast("health", t.title, t.body);
-      stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
+      restartNote("save", "health", t.title, t.body); // (E#9) 저장 줄을 폴백 경고로 덮는다(등급 health 그대로)
+      restartNote("restart", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
       const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(false);
-      dismissToast("restart-daemon");
       restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
       void restartContinuityToast(restartStartedAt);
       return;
@@ -8710,7 +8825,7 @@ async function manualRestartAllDaemons() {
     //   재시도에서도 남으면 종전대로 재시작 뒤 알림 1줄이 정직하게 알린다.
     const retryKeys = verify ? restoringRetryKeys(verify.nodes) : [];
     if (verify && retryKeys.length) {
-      stickyToast("restart-daemon", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
+      restartNote("save", "feed", "↻ 저장 검증", `복원이 아직 끝나지 않은 자리 ${retryKeys.length}곳 — 끝나길 잠깐 기다렸다가 저장합니다…`);
       await new Promise((r) => setTimeout(r, DRAIN_RESTORING_RETRY_MS));
       try {
         const again = (await invoke("drain_verify", { timeout: 20, only: retryKeys })) as DrainVerifyReport;
@@ -8724,21 +8839,21 @@ async function manualRestartAllDaemons() {
     //    저장이 되는 것도 아니다). 결과는 재시작 **뒤** 알림 한 줄로만 알린다(오너 최상위 원칙 2026-09-21:
     //    한 번 눌러 재시작까지 한 번에 · 중간에 묻는 단계 0).
     // 3) verified 재시작 — 사전 검증했으므로 rotate는 이중 drain 생략(skipDrain=true).
-    stickyToast("restart-daemon", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
+    restartNote("save", "feed", "↻ 저장 검증", "끝났습니다."); // (E#9) 진행 줄 → 결과 줄
+    restartNote("restart", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
     const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(true);
-    dismissToast("restart-daemon");
     // 재시작 창 큐 보존[A3-F3]: 인메모리 미배달 push는 재시작에 유실된다 — 정직하게 고지(무음 유실 금지).
     const pendingLost = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
     if (pendingLost > 0)
-      toast("health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
+      restartNote("lost", "health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
     restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
     // ★[V111-F4] 저장 미확인 자리는 재시작 뒤 알림 1줄로만(확인 창 폐기 · 전원 확인이면 조용히 지나간다).
     const notice = verify ? drainVerifyNotice(verify) : null;
-    if (notice) toast("health", notice.title, notice.body);
+    if (notice) restartNote("verify", "health", notice.title, notice.body);
     void restartContinuityToast(restartStartedAt);
   } catch (e) {
-    dismissToast("restart-daemon");
-    toast("health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", undefined, String(e));
+    restartNote("restart", "health", "엔진 재시작 실패", "엔진을 다시 켜지 못했습니다. 잠시 뒤 다시 시도해 주세요.", String(e));
+    restartPillDone("continuity"); // 이어짐 실측은 부르지 않았다 — 기다리지 않는다
   } finally {
     rotatingDaemon = false;
   }
@@ -9194,7 +9309,9 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
       //   같은 일을 하는 이 경로가 조용히 남는다(B22 의 구조). daemonActionBlocked 도 launchDept 가 건다.
       { id: "act:dept", title: "부서 워크스페이스 추가 (독립 부서장·전용 데몬)", keywords: "dept workspace 부서 부서장 master", action: () => { void launchDept(); } },
     );
-  return items;
+  // (TICKET=cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 포커스 좌석을 만들거나 닫는 항목(새 탭·분할·패널 닫기)을 내지 않는다(viewkeys.ts 전수 표)
+  const workVisible = workRuntimeWanted();
+  return items.filter((it) => !seatPaletteHidden(it.id, workVisible));
 }
 
 let paletteOpen = false;
@@ -9413,8 +9530,12 @@ function confirmModal(
 function purgeConfirmModal(
   name: string,
   info: { sizeHuman: string; mtime: string; isLast: boolean; exists: boolean },
+  cardName = "",
 ): Promise<boolean> {
   return new Promise((resolve) => {
+    // (cysr-1122-v0152-ui · 카드 7 · 원작자 0.15.2 S1 M4) 카드에 보이는 이름(cardName)이 등록 이름(name)과 다르면 창은 부서를 카드 이름으로
+    //   먼저 부르고 등록 이름을 그 옆에 둔다 — 같으면(또는 안 넘기면) 종전 글 그대로. 입력할 이름·판정·지우는 대상은 그대로 name 이다.
+    const other = cardName !== "" && cardName !== name;
     const ov = document.createElement("div");
     ov.className = "modal-overlay";
     const notice = [
@@ -9426,7 +9547,9 @@ function purgeConfirmModal(
       "삭제되는 것: 부서 데몬 종료 + 대화기억·pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.",
       info.isLast ? "⚠ 이 부서가 마지막입니다 — 삭제 시 CEO가 표준 master로 강등됩니다." : "",
       "복구: 즉시 삭제가 아니라 ~/.local/state/cys-trash/ 로 격리 보관되어 되돌릴 수 있습니다. " + trashKeepNotice(IS_WINDOWS), // 윈 = 휴지통 삭제 꺼짐 · 저절로 지워지지도 않음(cysr-1110-counsel-off ⓒ)
-      `계속하려면 아래에 부서명 "${name}" 을 정확히 입력하세요.`,
+      other
+        ? `계속하려면 아래에 카드 "${cardName}" 의 등록 이름 "${name}" 을 정확히 입력하세요(카드 이름이 아니라 등록 이름입니다).`
+        : `계속하려면 아래에 부서명 "${name}" 을 정확히 입력하세요.`,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -9436,7 +9559,9 @@ function purgeConfirmModal(
       `<div class="modal-hint" aria-live="polite"></div>` +
       `<div class="modal-btns"><button class="modal-no">취소</button>` +
       `<button class="modal-yes" disabled>완전 삭제</button></div></div>`;
-    (ov.querySelector("h3") as HTMLElement).textContent = `부서 "${name}" 완전 삭제(부활 차단)`;
+    (ov.querySelector("h3") as HTMLElement).textContent = other
+      ? `부서 "${cardName}" (등록 이름 "${name}") 완전 삭제(부활 차단)`
+      : `부서 "${name}" 완전 삭제(부활 차단)`;
     (ov.querySelector(".modal-label") as HTMLElement).textContent = notice;
     const inp = ov.querySelector(".modal-input") as HTMLInputElement;
     const yes = ov.querySelector(".modal-yes") as HTMLButtonElement;
@@ -9517,7 +9642,7 @@ async function purgeDept(ws: Workspace) {
     mtime,
     isLast: !!info.is_last, // ①: 판독 실패면 null → 강등 고지 없음(미상을 「마지막」 으로 읽지 않는다)
     exists: !!info.exists,
-  });
+  }, wsLabel(ws)); // (카드 7) 셋째 인자 = 카드에 **보이는** 이름(wsLabel = 카드 label 과 같은 판정 · 이름 없는 탭이면 본부/새 화면) — 창이 부르는 이름일 뿐, 입력할 이름(nm)·지우는 대상(socket)은 그대로
   if (!ok) return;
   // ★[F3-R TOCTOU] 진입 가드는 모달 '전'이라, 부서명 타이핑 모달이 열려 있던 수초간 checkVersionSkew
   // 타이머/수동 restart가 rotatingDaemon을 잡았을 수 있다. 모달 확인 직후·집행 직전에 재확인한다.
@@ -10002,13 +10127,71 @@ function toast(category: string, name: string, detail: string, onClick?: () => v
   }
   addToastCloseButton(el);
   box.appendChild(el);
-  setTimeout(() => el.remove(), toastTtl("volatile").ttlMs);
+  armToastClock(toastTtl("volatile").ttlMs, () => el.remove()); // (E#4) 마우스가 토스트 칸 위에 있으면 멈춤
+}
+
+// ★(TICKET=cysr-1122-ui-main · E#4 · 오르카 #51229) 토스트 칸(#toasts) 위에 마우스가 있는 동안 **모든** 토스트의 사라짐 타이머를 멈추고,
+//   떠나면 남은 시간(최소 HOVER_RESUME_MIN_MS · toastttl.ts)으로 다시 건다. 한 장만 멈추면 다른 장이 사라지며 목록이 밀려 읽던 장이
+//   마우스 밑에서 빠진다 → 칸 전체를 멈춘다. 크기·배치·클래스는 바꾸지 않는다(오르카 #51229 = 마우스 고정과 배치 변화가 겹친 흔들림 사고).
+//   지속형 만료 OS 배너(needsExpiryBanner)도 이 타이머 끝에서만 나가므로 마우스가 있는 동안엔 나가지 않는다.
+type ToastClock = { fire: () => void; deadline: number; left: number | null; timer: ReturnType<typeof setTimeout> | null };
+const toastClocks = new Set<ToastClock>();
+let toastsHovered = false;
+let toastHoverWired = false;
+function pauseToastClocks(): void {
+  toastsHovered = true;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.timer === null) continue;
+    clearTimeout(c.timer);
+    c.timer = null;
+    c.left = toastHoverLeft(c.deadline, now);
+  }
+}
+function resumeToastClocks(): void {
+  toastsHovered = false;
+  const now = Date.now();
+  for (const c of toastClocks) {
+    if (c.left === null) continue;
+    const ms = toastHoverResume(c.left);
+    c.left = null;
+    c.deadline = now + ms;
+    c.timer = setTimeout(c.fire, ms);
+  }
+}
+function armToastClock(ms: number, fire: () => void): ToastClock {
+  const box = document.getElementById("toasts");
+  if (box && !toastHoverWired) {
+    toastHoverWired = true;
+    // 키보드만 쓰는 사람도 같은 동작(WCAG 2.2.1): 칸 안 단추(× 등)에 초점이 있는 동안도 멈춘다 — 마우스·초점 둘 다 떠나야 다시 줄어든다.
+    box.addEventListener("mouseenter", pauseToastClocks);
+    box.addEventListener("mouseleave", () => {
+      if (!box.contains(document.activeElement)) resumeToastClocks();
+    });
+    box.addEventListener("focusin", pauseToastClocks);
+    box.addEventListener("focusout", (e) => {
+      if (!box.contains((e as FocusEvent).relatedTarget as HTMLElement | null) && !box.matches(":hover")) resumeToastClocks();
+    });
+  }
+  // 칸 위에 있다고 기억하는데 실제로는 마우스도 초점도 없으면(마지막 장이 × 로 닫혀 칸이 사라진 뒤 등 — 떠남 사건이 안 올 수 있다) 먼저 풀어 준다:
+  //   멈춘 채 영영 안 사라지는 토스트 0(오너 요구 「종류 불문 소멸」).
+  if (toastsHovered && !(box?.matches(":hover") || box?.contains(document.activeElement))) resumeToastClocks();
+  const c: ToastClock = { fire: () => { toastClocks.delete(c); fire(); }, deadline: Date.now() + ms, left: null, timer: null };
+  if (toastsHovered) c.left = ms;
+  else c.timer = setTimeout(c.fire, ms);
+  toastClocks.add(c);
+  return c;
+}
+function stopToastClock(c: ToastClock | undefined): void {
+  if (!c) return;
+  if (c.timer !== null) clearTimeout(c.timer);
+  toastClocks.delete(c);
 }
 
 // 지속형(sticky) 토스트 — id로 갱신/제거하고, 갱신마다 TTL 타이머가 리셋된다(debounce).
 // 완료·실패 때 dismissToast로 내리는 기존 계약은 그대로 유지되고, 페어가 유실돼도
 // TTL이 최후 방어선으로 화면을 정리한다(구 구현은 타이머가 없어 영구 잔존했다).
-const stickyToasts = new Map<string, { el: HTMLElement; timer: ReturnType<typeof setTimeout> }>();
+const stickyToasts = new Map<string, { el: HTMLElement; clock: ToastClock }>(); // (E#4) 타이머 = 마우스가 칸 위에 있으면 멈추는 시계
 const starvedLastKey = new Map<string, string>();
 const starvedLastPopAt = new Map<string, { wall: number; mono: number }>();
 
@@ -10019,7 +10202,7 @@ function stickyToast(id: string, category: string, name: string, detail: string,
   const box = document.getElementById("toasts")!;
   const prev = stickyToasts.get(id);
   const plan = toastTimerPlan("sticky", id, !!prev);
-  if (prev && plan.clearPrevious) clearTimeout(prev.timer);
+  if (prev && plan.clearPrevious) stopToastClock(prev.clock);
   let el = prev?.el;
   if (!el) {
     el = document.createElement("div");
@@ -10041,15 +10224,15 @@ function stickyToast(id: string, category: string, name: string, detail: string,
         onClick();
       }
     : null;
-  const timer = setTimeout(() => {
+  const clock = armToastClock(plan.ttlMs, () => {
     dismissToast(id);
     // 고위험 실패(purge-fail-* 등)는 조용히 사라지지 않는다 — OS 배너로 1회 보강(D2b 계승).
     if (needsExpiryBanner(id)) {
       const b = expiryBannerText(name, detail);
       osBanner(b.title, b.body);
     }
-  }, plan.ttlMs);
-  stickyToasts.set(id, { el, timer });
+  });
+  stickyToasts.set(id, { el, clock });
 }
 
 /// ★(0.14.41 · U14) 시스템 설정의 해당 화면 열기 — target 은 고정 목록(Rust 쪽 고정 URL 표와 짝).
@@ -10061,7 +10244,7 @@ function openPrivacySettings(target: PrivacyTarget): void {
 function dismissToast(id: string) {
   const t = stickyToasts.get(id);
   if (t) {
-    clearTimeout(t.timer); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
+    stopToastClock(t.clock); // 타이머 짝 해제 — 없으면 재사용 id에서 유령 만료가 남는다
     t.el.remove();
     stickyToasts.delete(id);
   }
@@ -10970,13 +11153,22 @@ async function start() {
       briefGate.restoreFinished = true;
       maybeShowRestoreBrief(); // ★v115-restore(B5): 드레인 저장·복원이 끝난 뒤의 작업기록으로 카드를 짓는다
     }
+    // (E#9) ↻ 재시작 창 안의 같은 회차 복원이면 재시작 알림 장에 줄로 모은다(아니면 종전 낱장 그대로 · restartpill.ts pillTakesRestore).
+    const pillTk = pillTakesRestore(restartPill, Date.now(), p.round);
+    if (pillTk.take) restartPill = pillTk.pill;
     if (p.phase === "start") {
-      stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      if (pillTk.take && restartPill) {
+        restartPill = pillWait(restartPill, "restore");
+        restartNote("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
+      } else stickyToast("restore", "feed", "👥 직원 복귀 중", "노드 세션 복원 중… (본부·부서)");
     } else if (p.phase === "done") {
       dismissToast("restore");
       // ★seatkeep-t1(codex 3R ④): 알림 한 장 고르기 = restoredone.ts(순수 · 시험) — 부서 확인 못 함(pending)이면 「완료」 대신 「진행 중」.
       const done = restoreDoneToast(p);
-      toast(done.category, done.name, done.detail);
+      if (pillTk.take) {
+        restartNote("restore", done.category, done.name, done.detail);
+        restartPillDone("restore");
+      } else toast(done.category, done.name, done.detail);
       // ★(v112-restore ①) 카드는 앱 시작 직후 뜨고 복원 주입은 그 뒤 끝난다 — 미제출 실측 자리는
       //   복원이 끝난 이 시점에 알림 1줄로 정직하게 알린다(묻지 않는다 · 자동 조치는 이미 1회 했다).
       void (async () => {
@@ -10985,12 +11177,11 @@ async function start() {
             surfaces: { surface_id: number; role: string | null; exited: boolean }[];
           };
           const roles = await readUnsubmittedRoles(r.surfaces, String(await invoke("home_dir_path")));
-          if (roles.length)
-            toast(
-              "health",
-              "⚠ 안내가 전달되지 않은 창",
-              `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`,
-            );
+          if (roles.length) {
+            const body = `${[...new Set(roles.map(friendlyRole))].join(" · ")} 창의 입력칸에 복원 안내가 남아 있어요. 그 창을 눌러 Enter 를 한 번 눌러 주세요.`;
+            if (pillTk.take) restartNote("unsubmitted", "health", "⚠ 안내가 전달되지 않은 창", body); // (E#9) 창이 닫혔으면 restartNote 가 낱장으로 낸다
+            else toast("health", "⚠ 안내가 전달되지 않은 창", body);
+          }
         } catch {
           /* 조회 실패 — 카드 쪽 표기가 남는다 */
         }
@@ -11007,9 +11198,16 @@ async function start() {
       void refreshPaneTitles();
     } else if (p.phase === "error") {
       dismissToast("restore");
-      toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
-      // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
-      if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      if (pillTk.take) {
+        // (E#9) 같은 두 줄을 재시작 알림 장에 — 등급 health 그대로(장 제목이 「확인할 것이 있어요」)
+        restartNote("restore", "health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        if (p.depts_unreadable) restartNote("restoreDepts", "health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+        restartPillDone("restore");
+      } else {
+        toast("health", "⚠ 본부 복원 확인 필요", p.detail || "노드 복원 실행에 실패했습니다.");
+        // ①(Fable R3) 본부 실패와 부서 목록 판독 실패가 겹치면 부서 쪽 원인도 따로 알린다(「부서 없음」 으로 읽히지 않게).
+        if (p.depts_unreadable) toast("health", "⚠ 부서 복원 건너뜀", deptRegistryUnreadableNote(p.depts_unreadable));
+      }
     } else if (p.phase === "skip" && p.detail && !p.dept) {
       // ★D5-b(2026-09-17 4라운드): 전건 보류(부서 레지스트리 판독 실패 · 삭제 기록 미조회)는 부서별 skip(dept 필드 有 ·
       //   done 집계로 충분)과 달리 사용자가 알아야 한다 — 종전엔 Rust 가 emit 해도 여기서 버려 무음이었다. 복원 1회당 최대 2건.
@@ -11484,6 +11682,8 @@ async function start() {
     // (v116-auto-equalize) 죽은 좌석 정리도 닫기다 — 남은 창을 같은 함수로 다시 짠다(없으면 트리 무접촉 = 저장된 배치 존중).
     const dead = deadLiveSids(collectSids(ws.tree), lb.ids);
     if (dead.length) arrangeWs(ws, { remove: dead });
+    // (cysr-1122-cso-seat) 옛 배치의 cso 한 칸 이관 — 죽은 좌석을 걷은 뒤(역할 모르는 죽은 칸이 판정을 막지 않게) · 입양 앞(옛 꼴에 붙이면 무정렬로 굳는다).
+    migrateCsoSeatWs(ws);
   }
   // 안 A: 부서 ws는 tree:null(빈 셸 미생성)로 저장될 수 있다 — 데몬이 살아있고 입양할 live surface가
   // 있으면(master 등) 드롭하지 말고 보존한다. 아래 입양 루프(병합)가 그 surface로 tree를 채운다.
@@ -12205,6 +12405,7 @@ async function loadReportAutoRow(row: HTMLElement, state: HTMLElement, btn: HTML
   state.textContent = autoLine(st.auto);
   row.title = autoNotice(st.auto);
   if (next === true && st.auto !== true) state.textContent += " " + AUTO_COPY.notTurnedOn;
+  if (next === false && st.auto !== false) state.textContent += " " + AUTO_COPY.notTurnedOff; // (1.1.22) 끄기 실패도 보인다
   const t = autoToggle(st.auto);
   btn.textContent = t.label;
   btn.disabled = false;
@@ -12343,9 +12544,16 @@ window.addEventListener("keydown", (e) => {
   if (document.querySelector(".modal-overlay")) return;
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
+  // (TICKET=cysr-1122-ui-main · E#1) 대화 화면이 떠 있는 동안 ⌘W·⌘T·⌘D·⌘⇧D 는 보이지 않는 작업 좌석을 닫거나 만들지 않는다(VM 실측 · viewkeys.ts)
+  if (seatShortcutBlocked(e.key, workRuntimeWanted())) return void e.preventDefault();
   // (ChatGPT F4) 좌석 이름 편집 중 — 아래가 처리하는 단축키면 편집을 먼저 확정한다(blur → 확정 처리기 → 밀린 render 1회) · 그래야 단축키가 바꾼 화면이
   //   이름 편집에 묶여 옛 화면으로 남지 않는다(focus_gate ⑮ ⌘T). 편집 칸의 글자 단축키(⌘A·⌘C·⌘V·⌘Z 등)는 건드리지 않는다.
-  if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) endPaneTitleEdit();
+  //   (cysr-1122-v0152-ui · 카드 6 · VERIFY-ui R1) 카드·그룹 이름 편집도 같은 규칙 — 편집이 이제 저절로 닫히지 않으므로, 확정하지 않으면 ⌘T 로 생긴
+  //   새 좌석이 키보드를 못 받고(setFocus 가 편집 중엔 참는다) 새 좌석에 친다고 생각한 글자가 이름 칸에 들어갔다.
+  if (/^[ktdDw=+0-]$/.test(e.key) || (e.key === "g" && ccOpen)) {
+    endPaneTitleEdit();
+    endInlineRename();
+  }
   if (e.key === "k") {
     // 07: ⌘K — Command Palette 기동(미사용 키, 충돌 없음)
     e.preventDefault();

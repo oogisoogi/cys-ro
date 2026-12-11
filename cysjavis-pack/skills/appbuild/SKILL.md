@@ -56,6 +56,7 @@ cysjavis 워커는 **신규 웹/앱 구현을 코드부터 시작하지 않는�
 - **코드 선행 금지**: 01~05 + 게이트 통과 전 본 소스 작성 금지(hook 강제).
 - **감독관이 게이트를 만든다**: 완료 기준은 사람이 즉흥으로가 아니라 감독관이 스펙에서 파생.
 - **증거 기반 완료**: 빌드 종료는 게이트 통과(E2E 증거)로만. "다 됐다"는 말 불인정.
+- **화면 3초 점검**: 웹 화면이 나오면 `${CYS_PACK_DIR:-$HOME/.cys/pack}/skills/ppt-design-system/references/glance-test-checklist.md` 로 첫 화면을 잰다(핵심 하나가 시선 1번 · ⑪ 틀에 박힌 AI 표식 5종은 정보일 때만).
 - **엔진 재사용**: 디베이트=§6 gemini·codex 라운드, 빌드=master 위임+autopilot, 검증=
   eval-driven·producer≠evaluator. 재구현 아님 — 배선.
 

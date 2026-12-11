@@ -87,6 +87,9 @@ pub struct Power {
 pub struct Facts {
     /// N9 — `update.auto` 설정(기본 ON) · 봉투 `halt`.
     pub auto_enabled: Option<bool>,
+    /// ★1.1.22 깃발(`config.json` `n4_relax` · 기본 꺼짐 · JSON true 만 켬) — 꺼짐 = N4 늘 보류(자동 갱신 결정은 1.1.21 과 같음 — 1.1.21 은 일정
+    /// 파일 없음·빈 배열·시각 잡만일 때 N4 통과였으나 그 기기엔 자동 갱신 잡도 없어 자동 길이 돌지 않음 · 차이는 손 `--check` 에만 보임 · 설계 §13-8).
+    pub n4_relax: bool,
     pub envelope_halt: bool,
     /// N10 — 다른 트랜잭션·미완 복원(부서 rotate · `.pending-restore` · 갱신 저널 비종결 · 팩 저널 잔여).
     pub other_txn: Option<bool>,
@@ -108,9 +111,14 @@ pub struct Facts {
     pub holds_active: Option<bool>,
     pub pending_approvals: Option<u64>,
     pub publish_within_48h: Option<bool>,
-    /// N4 — `bulk` 잡 48시간 안 · 비대량 잡 60분 안.
+    /// N4 — `bulk` 잡 48시간 안 · 시각·원샷 잡 회차 보호(★1.1.22 뜻 = `sched::ScheduleFacts` 주석 · 칸 이름은 그대로).
     pub bulk_within_48h: Option<bool>,
     pub nonbulk_within_60m: Option<bool>,
+    /// N4 — ★1.1.22(cysr-1122-gates · 안 A): 데몬이 아는 「지금 도는 일정 명령 수」(cysd `schedule.status` `running_commands` ·
+    /// 시한을 넘겨도 끝날 때까지 셈 · 옛 데몬·RPC 실패 = None = 보류).
+    pub schedule_running: Option<u64>,
+    /// N4 보류 설명 — 데몬 묶음 안 프로세스 pid·이름(★1.1.22 A · 장부에 남아 사용자가 봄).
+    pub schedule_running_note: String,
     /// N3 — 보류 로그 미배달 수(좌석 큐는 `seats[].queue_depth`).
     pub hold_log_undelivered: Option<u64>,
     /// N1·N2·N3 — 좌석 사실(데몬 관측 · 판독 불가 = None).
@@ -226,11 +234,18 @@ fn eval_one(id: &str, f: &Facts) -> Check {
             }),
             _ => None,
         }),
-        "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m) {
-            (Some(b), Some(n)) => Some(if b {
+        // ★1.1.22 깃발 꺼짐 = 사실 값과 무관하게 보류(1.1.21 판정) · 사유에 지금 사실을 함께(관측). 뮤턴트 G20 = 깃발 검사 빼기.
+        "N4" if !f.n4_relax && !super::mutant("G20") => chk("N4", Some(Err(format!(
+            "N4 완화 꺼짐(늘 보류 · 자동 갱신 결정은 1.1.21 과 같음 · config.json n4_relax) — 사실: 일정 명령 실행 중 {}{}",
+            f.schedule_running.map(|n| format!("{n}개")).unwrap_or_else(|| "모름".into()),
+            f.schedule_running_note
+        )))),
+        "N4" => chk("N4", match (f.bulk_within_48h, f.nonbulk_within_60m, schedule_running_fact(f)) {
+            (Some(_), Some(_), Some(r)) if r > 0 => Some(Err(format!("일정 명령 실행 중 {r}개{}", f.schedule_running_note))),
+            (Some(b), Some(n), Some(_)) => Some(if b {
                 Err("bulk 잡 48시간 안".into())
             } else if n {
-                Err("비대량 잡 60분 안".into())
+                Err("시각 잡 앞 60분·뒤 20분(회차 보호)".into())
             } else {
                 Ok(())
             }),
@@ -267,6 +282,14 @@ fn eval_one(id: &str, f: &Facts) -> Check {
     }
 }
 
+/// N4 의 실행 중 사실 — 모름(None) = 보류. 뮤턴트 G8 = 「모름 = 통과」 로 뒤집기(시험이 잡아야 함).
+fn schedule_running_fact(f: &Facts) -> Option<u64> {
+    match f.schedule_running {
+        None if super::mutant("G8") => Some(0),
+        v => v,
+    }
+}
+
 /// 본체 갱신 게이트 전체(순서 고정).
 pub fn evaluate(f: &Facts) -> Report {
     evaluate_ids(f, &ORDER)
@@ -289,6 +312,7 @@ fn evaluate_ids(f: &Facts, ids: &[&str]) -> Report {
 pub(crate) fn all_pass_facts() -> Facts {
     Facts {
         auto_enabled: Some(true),
+        n4_relax: true,
         envelope_halt: false,
         other_txn: Some(false),
         since_last_update_secs: Some(u64::MAX),
@@ -304,6 +328,8 @@ pub(crate) fn all_pass_facts() -> Facts {
         publish_within_48h: Some(false),
         bulk_within_48h: Some(false),
         nonbulk_within_60m: Some(false),
+        schedule_running: Some(0),
+        schedule_running_note: String::new(),
         hold_log_undelivered: Some(0),
         seats: Some(vec![SeatFact {
             surface_id: 1,
@@ -358,6 +384,8 @@ mod tests {
             ("N5", |f| f.publish_within_48h = Some(true)),
             ("N4", |f| f.bulk_within_48h = Some(true)),
             ("N4", |f| f.nonbulk_within_60m = Some(true)),
+            ("N4", |f| f.schedule_running = Some(1)),
+            ("N4", |f| f.n4_relax = false),
             ("N3", |f| f.hold_log_undelivered = Some(1)),
             ("N3", |f| f.seats.as_mut().unwrap()[0].queue_depth = 2),
             ("N1", |f| f.seats.as_mut().unwrap()[0].idle = false),
@@ -390,6 +418,32 @@ mod tests {
     }
 
     /// unknown = 보류(fail-closed) — 사실 칸 하나씩 None.
+    /// ★1.1.22 깃발 꺼짐(기본) = 1.1.21 판정: 사실 값이 무엇이든 N4 보류(전부 통과 사실 · 모름 · 실행 중 1 · 묶음 설명) · 켬 = 사실로 판정.
+    /// 뮤턴트 G20(깃발 검사 빼기) = 붉음.
+    #[test]
+    fn n4_flag_off_holds_regardless_of_facts_1122() {
+        type Mut = fn(&mut Facts);
+        let variants: Vec<Mut> = vec![
+            |_| {},
+            |f| f.schedule_running = None,
+            |f| f.schedule_running = Some(1),
+            |f| f.bulk_within_48h = None,
+            |f| f.nonbulk_within_60m = Some(true),
+            |f| f.schedule_running_note = " · 데몬 묶음 안 프로세스 1개(7 sleep)".into(),
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            let mut f = all_pass_facts();
+            f.n4_relax = false;
+            v(&mut f);
+            let r = evaluate_ids(&f, &["N4"]);
+            assert!(!r.pass && r.first_hold.as_ref().unwrap().reason.starts_with("N4 완화 꺼짐"), "변형 {i}: {:?}", r.first_hold);
+        }
+        let mut f = all_pass_facts();
+        f.n4_relax = true;
+        assert!(evaluate_ids(&f, &["N4"]).pass, "켬 + 전부 통과 사실 = 통과");
+        assert!(!super::super::check::relax_flag(&std::env::temp_dir().join("cys-1122-no-such-state-dir")), "기본(설정 파일 없음) = 꺼짐");
+    }
+
     #[test]
     fn unknown_fact_holds_each_gate() {
         type Mut = fn(&mut Facts);
@@ -405,6 +459,7 @@ mod tests {
             ("N12", |f| f.sac_state = None),
             ("N5", |f| f.pending_approvals = None),
             ("N4", |f| f.nonbulk_within_60m = None),
+            ("N4", |f| f.schedule_running = None),
             ("N3", |f| f.hold_log_undelivered = None),
             ("N3", |f| f.seats = None), // 좌석 사실이 없으면 그것을 읽는 첫 칸(N3)부터 걸린다
             ("N2", |f| f.os_idle_secs = None),

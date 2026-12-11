@@ -290,6 +290,179 @@ fn a_body_held_for_one_agent_never_binds_to_the_next() {
     assert!(!written_ids(&fx).contains(&a));
 }
 
+/// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ②): 좌석이 닫히면(사람 닫기·reap 모두) 아직 Return 을 기다리던 보류 본문은
+/// 좌석과 함께 조용히 사라지지 않고 기존 증거 길(`dispose_held_bodies` · 사유 `seat_closed`)로 1건씩 남는다 — 버스 이벤트 + 증거 파일
+/// (해시·길이만 · 본문 글자 0). 대조군: 이미 Return 으로 결속돼 쳐진 본문은 닫힘 증거가 없고(이중 기록 0), 보류 없는 좌석 닫힘도 증거 0.
+#[test]
+fn n1_closing_a_seat_records_its_held_bodies_as_seat_closed_once() {
+    for cause in [crate::governance::CloseCause::OwnerClose, crate::governance::CloseCause::Reap] {
+        let fx = fx("seatclose");
+        // 결함 자리: 보류 본문 하나를 쥔 좌석이 닫힌다.
+        let s = seat(&fx, true);
+        let a = id_of(&send(&fx, &s, 900, "held at close"));
+        assert_eq!(s.submit_assoc.lock().unwrap().len(), 1, "premise: the body is held");
+        crate::governance::close_surface(&fx.daemon, s.id, cause).expect("close");
+        let gone: Vec<Value> = events(&fx, "surface.submit_undelivered")
+            .into_iter()
+            .filter(|e| e["payload"]["reason"] == "seat_closed")
+            .collect();
+        assert_eq!(gone.len(), 1, "{cause:?}: one seat_closed disposition per held body: {gone:?}");
+        assert_eq!(gone[0]["payload"]["request_id"], json!(a), "{gone:?}");
+        assert!(gone[0]["payload"].get("persisted").is_none(), "a written evidence line adds no persisted key: {gone:?}");
+        assert!(!written_ids(&fx).contains(&a), "the held body was never typed");
+        let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+        assert!(evidence.contains(&a) && evidence.contains("\"seat_closed\""), "{cause:?}: no durable evidence: {evidence}");
+        assert!(!evidence.contains("held at close"), "the body text must not be written: {evidence}");
+        // 대조군 ①: 결속돼 쳐진 본문 뒤의 닫힘 = 닫힘 증거 0(이중 기록 없음).
+        let b_seat = seat(&fx, true);
+        let b = id_of(&send(&fx, &b_seat, 901, "bound before close"));
+        assert_eq!(ret(&fx, &b_seat, 901)["result"]["request_id"], json!(b), "premise: the Return binds");
+        std::thread::sleep(Duration::from_millis(300));
+        crate::governance::close_surface(&fx.daemon, b_seat.id, cause).expect("close bound");
+        // 대조군 ②: 보류가 없는 좌석 닫힘 = 증거 0.
+        let c_seat = seat(&fx, true);
+        crate::governance::close_surface(&fx.daemon, c_seat.id, cause).expect("close empty");
+        let all = events(&fx, "surface.submit_undelivered");
+        assert!(
+            all.iter().filter(|e| e["payload"]["reason"] == "seat_closed").count() == 1
+                && !all.iter().any(|e| e["payload"]["request_id"] == json!(b)),
+            "{cause:?}: a bound body or an empty seat produced a seat_closed record: {all:?}"
+        );
+    }
+}
+
+/// ★1.1.22 N1 ③a(codex r1 · TICKET=cysr-1122-v0154-deliver): 닫힘과 보류 삽입이 엇갈려도 본문은 증거 없이 사라지지 않는다 — 순서를 시험이 직접 세운다
+/// (잠 없이). ⑴ 닫기가 끝난(맵 제거 + 빈 drain) 뒤 그 좌석 Arc 로 보류 → 응답은 HELD 가 아니라 오류 `surface_closed` · seat_closed 증거 1건 · 표 비움.
+/// ⑵ 맵 제거와 drain **사이**에 보류(닫기의 앞 절반만 흉내) → 보류 쪽이 처분 · 뒤이은 닫기 drain 은 빈손(정확히 1건).
+#[test]
+fn n1_a_hold_racing_a_close_is_recorded_once_and_never_answered_held() {
+    let fx = fx("seatclose-race");
+    let hold = |s: &Arc<Surface>, text: &str| {
+        crate::handlers::hold_direct_body(
+            &fx.daemon,
+            s,
+            &json!(1),
+            text,
+            crate::handlers::DirectFence::Raw,
+            None,
+            Some(1),
+            &json!({"surface_id": s.id, "text": text, "from": "surface:900"}),
+            Instant::now(),
+        )
+    };
+    let closed_ev = || -> Vec<Value> {
+        events(&fx, "surface.submit_undelivered").into_iter().filter(|e| e["payload"]["reason"] == "seat_closed").collect()
+    };
+    // ⑴ 닫힌 뒤 도착한 보류
+    let s = seat(&fx, true);
+    crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    assert!(closed_ev().is_empty(), "premise: nothing was held at close");
+    let r = hold(&s, "late after close");
+    assert_eq!(r["error"]["code"], json!("surface_closed"), "a body held on a closed seat must not be answered HELD: {r}");
+    assert!(r.get("result").is_none(), "{r}");
+    assert_eq!(s.submit_assoc.lock().unwrap().len(), 0, "the orphan body stays in the detached table");
+    assert_eq!(closed_ev().len(), 1, "one seat_closed record for the late body: {:?}", closed_ev());
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    assert!(evidence.contains("\"seat_closed\"") && !evidence.contains("late after close"), "{evidence}");
+    // ⑵ 맵 제거와 drain 사이
+    let t = seat(&fx, true);
+    fx.daemon.surfaces.lock().unwrap().remove(&t.id);
+    let r = hold(&t, "between removal and drain");
+    assert_eq!(r["error"]["code"], json!("surface_closed"), "{r}");
+    crate::handlers::dispose_held_on_seat_close(&fx.daemon, &t); // 닫기의 뒤 절반(drain)
+    assert_eq!(closed_ev().len(), 2, "exactly one record per body across both halves: {:?}", closed_ev());
+    // 대조군: 살아 있는 좌석의 보류는 종전 그대로 HELD
+    let u = seat(&fx, true);
+    let r = hold(&u, "live seat");
+    assert_eq!(r["result"]["held"], json!("awaiting_submit"), "{r}");
+    assert_eq!(u.submit_assoc.lock().unwrap().len(), 1);
+}
+
+/// ★1.1.22 N1 ③b(codex r1): 닫힘이 `submit-held.json` 도 맞춘다 — 닫은 직후 재시작해도 같은 request_id 의 증거는 1줄뿐(daemon_restart 중복 없음).
+#[test]
+fn n1_b_a_close_syncs_the_held_file_so_a_restart_does_not_record_it_twice() {
+    let fx = fx("seatclose-restart");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held then closed"));
+    let file = || std::fs::read_to_string(fx.dir.join(crate::state::HELD_BODIES_FILE)).unwrap_or_default();
+    assert!(file().contains(&a), "premise: recorded as held");
+    crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    assert!(!file().contains(&a), "the closed seat's body is still in submit-held.json: {}", file());
+    let d2 = Daemon::new(fx.dir.join("cysd.sock"));
+    crate::handlers::sync_held_bodies(&d2);
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    let lines = evidence.lines().filter(|l| l.contains(&a)).count();
+    assert_eq!(lines, 1, "one evidence line per body across a close and a restart: {evidence}");
+}
+
+/// ★1.1.22 N1 ③b r2(codex r2 B · master#5654f1ef): 닫히기 **전**에 뜬 동기화 스냅샷이 닫힘 **뒤**의 빈 기록을 나중에 덮어쓰지 못한다.
+/// 순서를 잠 없이 세운다: 동기화 T1 을 스냅샷 직후 이음매에서 멈춰 두고, 그때 쓰기 잠금(`held_bodies_written`)이 비어 있으면(= 고치기 전)
+/// 그 틈에 닫기를 끝낸 뒤 T1 을 놓는다 — 낡은 스냅샷이 쓰인다(붉음). 잠금이 쥐어져 있으면(= 고친 뒤) 틈이 없으므로 T1 을 놓고 닫는다.
+/// 어느 쪽이든 마지막 파일에 그 request_id 가 없고 재시작 뒤 증거는 1줄이어야 한다.
+#[test]
+fn n1_b_r2_a_snapshot_taken_before_a_close_never_overwrites_the_closed_record() {
+    let fx = fx("held-snapshot-race");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held while a sync snapshots"));
+    let (tx_snap, rx_snap) = std::sync::mpsc::channel::<()>();
+    let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+    let d = fx.daemon.clone();
+    let t1 = std::thread::spawn(move || {
+        let hook = || {
+            tx_snap.send(()).unwrap();
+            rx_go.recv().unwrap();
+        };
+        crate::handlers::sync_held_bodies_inner(&d, Some(&hook));
+    });
+    rx_snap.recv().unwrap(); // T1 은 `a` 가 든 스냅샷을 쥐고 멈춰 있다
+    let gap = fx.daemon.held_bodies_written.try_lock().is_ok();
+    let close = || crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    if gap {
+        close(); // 고치기 전: 스냅샷과 쓰기 사이에 닫기가 끼어 [] 를 쓴다
+        tx_go.send(()).unwrap();
+        t1.join().unwrap();
+    } else {
+        tx_go.send(()).unwrap();
+        t1.join().unwrap();
+        close();
+    }
+    let file = std::fs::read_to_string(fx.dir.join(crate::state::HELD_BODIES_FILE)).unwrap_or_default();
+    assert!(!file.contains(&a), "a snapshot taken before the close overwrote the closed record (gap={gap}): {file}");
+    let d2 = Daemon::new(fx.dir.join("cysd.sock"));
+    crate::handlers::sync_held_bodies(&d2);
+    let evidence = std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap_or_default();
+    assert_eq!(evidence.lines().filter(|l| l.contains(&a)).count(), 1, "one evidence line across close + stale snapshot + restart: {evidence}");
+}
+
+/// ★1.1.22 N1 ③c(codex r1): 증거 줄을 못 쓰면 조용히 넘어가지 않는다 — 버스 payload 에 `persisted:false`·`persist_error`(데몬 로그 경고 1줄도 같은 자리).
+/// 대조군: 쓰기가 되면 payload 키는 종전 10개 그대로(다른 호출자 바이트 무변경 · 만료 갈래로 잰다).
+#[test]
+fn n1_c_an_evidence_write_failure_is_visible_and_success_payload_is_unchanged() {
+    const KEYS: [&str; 9] = ["chars", "held_ms", "note", "reason", "request_id", "superseded_by", "surface_ref", "text_sha256", "window_ms"];
+    let fx = fx("seatclose-persistfail");
+    // 대조군(성공 · 만료 갈래)
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "expires"));
+    s.submit_assoc.lock().unwrap().backdate(Duration::from_millis(crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS + 1));
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    let ok = events(&fx, "surface.submit_undelivered").into_iter().find(|e| e["payload"]["request_id"] == json!(a)).expect("expired event");
+    let mut keys: Vec<&str> = ok["payload"].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    let mut want: Vec<&str> = KEYS.to_vec();
+    want.sort();
+    assert_eq!(keys, want, "success payload keys changed: {ok}");
+    // 실패: 증거 파일 자리에 폴더(열기 실패)
+    std::fs::remove_file(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).ok();
+    std::fs::create_dir_all(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap();
+    let t = seat(&fx, true);
+    let b = id_of(&send(&fx, &t, 901, "closed while the log is broken"));
+    crate::governance::close_surface(&fx.daemon, t.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    let bad = events(&fx, "surface.submit_undelivered").into_iter().find(|e| e["payload"]["request_id"] == json!(b)).expect("closed event");
+    assert_eq!(bad["payload"]["reason"], "seat_closed");
+    assert_eq!(bad["payload"]["persisted"], json!(false), "a failed evidence write must be visible: {bad}");
+    assert!(bad["payload"]["persist_error"].as_str().is_some_and(|e| e.starts_with("open:")), "{bad}");
+}
+
 /// Shell seats and human keys keep today's path: typed at once, counted at once, no journal request.
 #[test]
 fn shell_seats_and_human_keys_keep_the_existing_path() {

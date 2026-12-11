@@ -466,6 +466,17 @@ jobs:
           #   --skip hwmon:: 선례 패턴으로 격리하라(테스트 삭제 금지).
           CYS_PACK_DIR="$(mktemp -d "$CYS_TMP/p.XXXXXX")" cargo test --bin cys -- --test-threads=1
 
+      # ★1.1.22(TICKET=cysr-1122-gates-s5-1203 · master#7db1e951 ③ · A10 승격 = 통합 때 master#1d50caa7 결정): 자동 갱신 끝-끝을 릴리스 레인에도.
+      #   1.1.22 gates 의 「깃발 꺼짐 = 1.1.21」 위반(S5 재확인이 꺼짐 길에서 늘 「모름」 = 0/4)을 이 시험만 잡았다 — 좌석 게이트(모듈 필터)엔
+      #   tests/ 끝-끝이 없었고 이 레인엔 단계가 없었다(ci-branch 1843 줄의 같은 단계는 1.1.11 부터 「1사이클 green 뒤 승격」 대기). 맥 전용.
+      - name: cargo test --test update_drainhold_e2e (자동 갱신 끝-끝 · release native macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cargo test --test update_drainhold_e2e -- --test-threads=1 --nocapture
+
       - name: C8 UNMEASURED marker gate (release native macOS)
         if: always() && matrix.target == 'aarch64-apple-darwin'
         shell: bash
@@ -661,6 +672,8 @@ jobs:
                    test_trust_seed test_capgate_registration test_capgate_hook_shell \
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
                    test_role_authority_triage \
+                   test_hook_cmd_quote test_hook_win_variant \
+                   test_slowhooks_caps test_commit_nudge_early_exit \
                    test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
@@ -677,7 +690,7 @@ jobs:
                    test_resource_gate_boot_anchor test_ctx_divergence \
                    test_state_rotate test_bootstrap_resource_recheck test_secret_scan_limit test_pack_guard_hooks_guidance test_agy_door test_agy_door_phoenix_loop test_silentpass_pack_c2 \
                    test_trash_old_marking test_producer_marker \
-                   test_dept_schedule_seed test_ctx_relay \
+                   test_dept_schedule_seed test_rotate_text_u5 test_ctx_relay \
                    test_dept_b11_lock test_hook_timing test_seat_folders test_t6_injection_policy test_v113_review_fix \
                    test_lane_redirect \
                    test_dept_notice_lane test_team_create_u16 \
@@ -685,7 +698,7 @@ jobs:
                    test_dept_create_progress test_dept_chat_inject_timeout \
                    test_default_fleet_formation test_formation test_nowin_periodic_spawns test_hud_bridge_unwatched_no_spawn test_nowin_captured_spawns test_awaken_enter test_resource_gate_notify_rule test_phoenix_a3_ps_axis test_phoenix_restore_order_1121 test_dept_request test_d1_dept_ready_probe test_dbg_d3_dept_path_precedence test_dbg_d3_d11_shared_profile_hooks test_dbg_d3_f4_answer_classifier test_dbg_d3_f5_dept_intent test_d1_4_orphan_reap test_v116_rb1_formation test_v116_auto_restore_status test_v116_phoenix_midrun_tomb test_v116_num_cys_list_compat test_win_dept_spawn \
                    test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
-                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills; do
+                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
             echo "== declared-state test: $t =="
@@ -1566,7 +1579,12 @@ jobs:
       #   대체 경로 없이 쓴다: `cys seat-group`(MASTER_DIRECTIVE.md 팀 묶기 · v1.1.11·v1.1.14 소스 0건) · `close-surface --reap --if-quiet`
       #   (javis_phoenix.py reap_if_quiet_args 는 created_at 으로 신 데몬을 가르는데 1.1.14 데몬도 created_at 을 낸다) → 1.1.11 → 1.1.16.
       #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs 시험 핀).
-      PACK_MIN_BINARY: '1.1.16'
+      # ★1.1.22 상향(S3 · TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1 와 같은 까닭) — 1.1.22 는 훅 줄 인용(빈칸 경로)을
+      #   파이썬 writer(javis_preflight hook_path_word)와 Rust writer(pack.rs hook_path_word) 양쪽에서 바꿨다. 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust
+      #   병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 빈칸 경로에 죽은 줄을 다시 붙인다 → 1.1.16 → 1.1.22. 실측: 우리 저장소 pack-v* 태그·
+      #   pack-release 런·팩 릴리스 0건 · 1.1.21 업데이트 러너는 binary-too-old 를 「본체 대기(정상)」로 읽는다(v1.1.21:src/update/realops.rs:1550).
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.22'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
@@ -1806,6 +1824,8 @@ jobs:
                    test_trust_seed test_capgate_registration test_capgate_hook_shell \
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
                    test_role_authority_triage \
+                   test_hook_cmd_quote test_hook_win_variant \
+                   test_slowhooks_caps test_commit_nudge_early_exit \
                    test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
@@ -1822,7 +1842,7 @@ jobs:
                    test_resource_gate_boot_anchor test_ctx_divergence \
                    test_state_rotate test_bootstrap_resource_recheck test_secret_scan_limit test_pack_guard_hooks_guidance test_agy_door test_agy_door_phoenix_loop test_silentpass_pack_c2 \
                    test_trash_old_marking test_producer_marker \
-                   test_dept_schedule_seed test_ctx_relay \
+                   test_dept_schedule_seed test_rotate_text_u5 test_ctx_relay \
                    test_dept_b11_lock test_hook_timing test_seat_folders test_t6_injection_policy test_v113_review_fix \
                    test_lane_redirect \
                    test_dept_notice_lane test_team_create_u16 \
@@ -1830,7 +1850,7 @@ jobs:
                    test_dept_create_progress test_dept_chat_inject_timeout \
                    test_default_fleet_formation test_formation test_nowin_periodic_spawns test_hud_bridge_unwatched_no_spawn test_nowin_captured_spawns test_awaken_enter test_resource_gate_notify_rule test_phoenix_a3_ps_axis test_phoenix_restore_order_1121 test_dept_request test_d1_dept_ready_probe test_dbg_d3_dept_path_precedence test_dbg_d3_d11_shared_profile_hooks test_dbg_d3_f4_answer_classifier test_dbg_d3_f5_dept_intent test_d1_4_orphan_reap test_v116_rb1_formation test_v116_auto_restore_status test_v116_phoenix_midrun_tomb test_v116_num_cys_list_compat test_win_dept_spawn \
                    test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
-                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills; do
+                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
             echo "== [pack] declared-state test: $t =="

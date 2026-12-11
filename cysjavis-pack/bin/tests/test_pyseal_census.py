@@ -271,6 +271,11 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   (`surface-role` 조회), 그 자식 env 는 부모 것을 그대로 복사해 넘긴다 — 즉 봉인을 **벗기지도
     #   새로 걸지도 않는다**(벗겼다면 그것이 SEAL-1 재발이고, 새로 걸었다면 강제점으로 세야 한다).
     #   니들 보유 사유는 그 사실을 적어 둔 주석 1줄이다(성격 표기이지 누락이 아니다).
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix · d14aae208). **봉인 점검 결과(등재 = 이 선언)**: 진짜 강제점이다 —
+    #   `_probe_env()` 가 탐침 자식(uv tool install·pipx·`python -B -m pip`·nlm)의 env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 **거는 방향**으로
+    #   싣는다(윈 짧은 PATH 의 --fix 가 동봉 python 으로 pip 를 돌려 runtime 의 pip __pycache__ 를 다시 써 봉인 changed 319 · 러너 47480615116).
+    #   벗기는 줄 0 · 값 "1" · os.environ 무변(복사본에만).
+    "cysjavis-pack/bin/javis_preflight.py",
     "cysjavis-pack/bin/javis_role.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
     # ★2026-09-23 등재(TICKET=v115r4-dbg · 유입 = 995 검출 시험 D11·F5). **봉인 점검 결과(등재 = 이 선언)**:
@@ -280,6 +285,10 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   import 하므로 봉인이 없으면 그 트리에 __pycache__ 가 남는다(SEAL-1 계급) — 니들 보유는 정상.
     "cysjavis-pack/bin/tests/test_dbg_d3_d11_shared_profile_hooks.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_f5_dept_intent.py",
+    # ★2026-12-07 1.1.22 N5 등재(TICKET=cysr-1122-v0154-low) — 부서 이주 도구 빈칸 HOME 검체. **봉인 점검 결과(등재 = 이 선언)**:
+    #   `sys.executable -B javis_dept_migrate.py` 를 env 상속 없이 새로 짠 밀폐 env(`PYTHONDONTWRITEBYTECODE=1` 직접)로 띄운다 —
+    #   봉인을 거는 방향(test_lane_redirect·test_hud_bridge_0144_specimen 과 같은 계급) · 새 번들 python 진입점·강제점 아님.
+    "cysjavis-pack/bin/tests/test_hook_cmd_quote.py",
     # ★2026-09-04 W-A A2 등재 — 훅 런처/본체 분할 검체. **봉인 점검 결과(등재 = 이 선언)**:
     #   python 서브프로세스를 하나도 띄우지 않는다(스폰 대상은 전부 `sh`/`dash`/`bash` 런처다) —
     #   따라서 새 python 진입점도 강제점도 아니다. 니들을 보유하는 이유는 단 하나, 프리루드의
@@ -339,6 +348,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   python 을 물었을 때 자식이 `__pycache__` 를 쓰지 않도록 상속시키는 것이라 봉인 방향이 옳다
     #   (빼면 검체가 팩 트리를 오염시킨다 = SEAL-1 과 같은 계급).
     "cysjavis-pack/bin/tests/test_role_authority_triage.py",
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix). **봉인 점검 결과**: 새 python 진입점도 제품 강제점도 아니다 —
+    #   위 javis_preflight `_probe_env` 가 봉인을 거는지 단언하는 시험(가짜 실행 파일이 받은 env 의 값 "1" 대조)이고 니들은 그 단언 줄뿐이다.
+    "cysjavis-pack/bin/tests/test_win_firstday_path.py",
     "cysjavis-pack/hooks/_lib.sh",
     # ★2026-09-04 W-C 등재 — 사용자 대면 릴리스 노트. **봉인 점검 결과**: 진입점도 강제점도
     #   아니다. python 을 한 번도 띄우지 않으며, 니들은 W-A A6(번들 파이썬 캐시 차단의 전 지점
@@ -365,6 +377,11 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     "scripts/tests/test_cysd_dispatch_storm_e2e.py",
     # 0.14.52 seal audit: Private sealed env reaches bash workflow bodies and their Python verifier children.
     "scripts/tests/test_unix_pty_results.py",
+    # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix · windows-build T3-W 단언 본체). **봉인 점검 결과(등재 = 이 선언)**:
+    #   새 python 진입점도 제품 강제점도 **아니다** — 윈 CI 시험 스크립트다. 니들 두 꼴: ① 봉인 대조 도구를 부를 때 `=1` 을 **거는 방향**
+    #   ② 짧은 PATH 재현 구간에서 그 키를 **지운다** = 현장 꼴(cys 환경값 없이 불린 preflight · 러너 47479576444)을 재현하는 시험 조건이며,
+    #   바로 그 구간이 runtime 봉인 어긋남을 늘리지 않음을 스크립트가 전후 대조로 단언한다(preflight 가 탐침 자식에 봉인을 다시 건다).
+    "scripts/tests/win-firstday/shortpath-gate.ps1",
     # ★2026-11-24 등재(1.1.19 · fix-1119-codex-r1 d2fa73e62 · TICKET=fix-1119-s16-census). **봉인 점검 결과(등재 = 이 선언)**:
     #   새 python 진입점도 제품 강제점도 **아니다**. U 서명 의식 스크립트(발행자 서명 기기에서만 사람이 돌림 · 설치본·사용자 기기 길 0)이고,
     #   니들은 `--expect-head` 갈래가 그 뒤 python(-I -B 아닌 본문 서식·해시 python)에 pyc 를 쓰지 않게 거는 `export … =1`(+ PYTHONPYCACHEPREFIX=빈 임시 폴더) 한 줄 —

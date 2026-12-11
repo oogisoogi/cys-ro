@@ -1,0 +1,20 @@
+{
+  "_doc": "가림 표본 묶음 (TICKET=cysr-1122-ui-board-1202 E#3) — Rust channels.rs redact 시험과 TS ui/src/redact.ts 시험이 같이 읽는다. 비밀값 꼴은 prefix+body 로 나눠 적는다(소스에 연속 비밀값 꼴 0 · 공개 발행 secret-scan). text 의 {S} 자리에 prefix+body 를 넣는다. secret = 두 규칙 모두 결과에 남으면 안 됨 · keep = 두 규칙 모두 남아야 함 · keep_display = 화면 규칙(TS)만 남아야 함(Rust 는 홈 경로를 통째로 지운다) · hit = 가림이 일어나는지.",
+  "samples": [
+    { "name": "slack", "prefix": "xoxb-", "body": "123456789-abcdefghij", "text": "curl -d token={S} https://slack.example/api", "keep": ["curl -d token=", "https://slack.example/api"], "hit": true },
+    { "name": "openai", "prefix": "sk-", "body": "abcdefghijklmnop1234567", "text": "export OPENAI_API_KEY={S} && python run.py", "keep": ["export OPENAI_API_KEY=", "python run.py"], "hit": true },
+    { "name": "github", "prefix": "ghp_", "body": "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "text": "git clone https://{S}@github.com/o/r.git", "keep": ["git clone https://", "github.com/o/r.git"], "hit": true },
+    { "name": "github_pat", "prefix": "github_pat_", "body": "11ABCDEFG0123456789abcdef", "text": "gh auth login --with-token {S}", "keep": ["gh auth login --with-token"], "hit": true },
+    { "name": "google", "prefix": "AIza", "body": "SyA-abcdefghijklmnopqrstu", "text": "fetch ?key={S}", "keep": ["fetch ?key="], "hit": true },
+    { "name": "aws", "prefix": "AKIA", "body": "IOSFODNN7EXAMPLE", "text": "aws configure set aws_access_key_id {S}", "keep": ["aws configure set aws_access_key_id"], "hit": true },
+    { "name": "bearer", "prefix": "Bearer ", "body": "abcdefghijklmnop.qrstu", "text": "curl -H 'Authorization: {S}' https://api.example", "keep": ["curl -H 'Authorization: ", "https://api.example"], "hit": true },
+    { "name": "jwt", "prefix": "eyJ", "body": "hbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4", "text": "echo {S} | jq", "keep": ["echo", "| jq"], "hit": true },
+    { "name": "home_mac", "prefix": "/Users/", "body": "alice", "text": "rm -rf {S}/proj/build", "keep": ["rm -rf"], "keep_display": ["rm -rf /Users/", "/proj/build"], "hit": true },
+    { "name": "home_linux", "prefix": "/home/", "body": "bob", "text": "cat {S}/.ssh/config", "keep": ["cat"], "keep_display": ["cat /home/", "/.ssh/config"], "hit": true },
+    { "name": "home_win", "prefix": "C:\\Users\\", "body": "carol", "text": "del {S}\\proj\\out.txt", "keep": ["del"], "keep_display": ["del C:\\Users\\", "\\proj\\out.txt"], "hit": true },
+    { "name": "hex32", "prefix": "", "body": "deadbeefdeadbeefdeadbeefdeadbeef01", "text": "verify sha {S} ok", "keep": ["verify sha", "ok"], "hit": true },
+    { "name": "base64_40", "prefix": "", "body": "Zm9vYmFyYmF6cXV4cXV1eGZvb2Jhcm1vcmVieXRlczEy", "text": "set SECRET={S} now", "keep": ["set SECRET=", "now"], "hit": true },
+    { "name": "plain_korean", "prefix": "", "body": "", "text": "일반 승인 요청 배포 확인 abc123", "keep": ["일반 승인 요청 배포 확인 abc123"], "hit": false },
+    { "name": "plain_command", "prefix": "", "body": "", "text": "git status && ls -la src/bin && npm test -- --watch=false", "keep": ["git status && ls -la src/bin && npm test -- --watch=false"], "hit": false }
+  ]
+}

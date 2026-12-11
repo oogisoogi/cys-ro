@@ -2,6 +2,7 @@
 """두 줄 격자 게이트 — TICKET=cysr-tabs-sidebar-impl 조각 2b-2(master#fcbc46fb 결정 ① A안 · 수동 실행 — CI 미배선).
 
 실제 번들 + __TAURI__ 대역(statusboard_gate 의 SHIM 재사용). 장면 = 고정 master·cso + site 묶음 좌석 3·7·12 + lms 1(탭이 생기게).
+(TICKET=cysr-1122-cso-seat · 박사님 12-07) 고정 기둥 = master 하나 · cso 는 오른쪽 영역(격자) 맨 끝 칸 — 격자 칸 수 = site + cso. ⚠이 단언 개정은 미실행(이 맥 pyee 없음) · 다음 판 실기 점검 때 1회.
 단언(site 탭): 보이는 site 칸 = 좌석 수 · 줄 = ⌈n÷한 줄⌉ · 줄마다 고르게(2b-3 한 규칙 · 옛 「4개 이하 한 줄」 예외 폐지) · 가장 좁은 칸 열 수는 실측 출력(최소 40열은 지킬 수 있을 때만 · grouptabs.gridColumns) ·
       가로 넘침 0 · 고정 기둥 폭 그대로 · 콘솔 오류 0. 캡처 = 3·7·12 × 1920·1280.
 실행: CHROME_PATH=<chrome-headless-shell> cys run -- <playwright python3> ui/e2e/grid_gate.py [캡처폴더]
@@ -71,16 +72,23 @@ def main() -> int:
                     pg.screenshot(path=str(shot))
                     print(f"  캡처 {shot}")
                     site = [x for x in st["ps"] if 10 <= x["sid"] < 40]
-                    fixed = [x for x in st["ps"] if x["sid"] in (1, 2)]
+                    master = next((x for x in st["ps"] if x["sid"] == 1), None)
+                    cso = next((x for x in st["ps"] if x["sid"] == 2), None)
                     sbg.check(st["tab"] == "site" and len(site) == n and not any(x["sid"] == 40 for x in st["ps"]), f"site 탭 = site 칸 {len(site)}/{n} · lms 숨김")
-                    tops = sorted({x["top"] for x in site})
-                    per = max(sum(1 for x in site if x["top"] == t) for t in tops) if site else 0
-                    # (2b-3) 「4개 이하 한 줄」 예외 폐지 — 한 규칙: 줄 = ⌈n÷한 줄⌉ · 줄마다 고르게(가장 긴 줄과 가장 짧은 줄 차이 ≤ 한 줄 칸 수). 칸 수 기대값 대조 = pillar_gate.
-                    rows_n = [sum(1 for x in site if x["top"] == t) for t in tops]
-                    sbg.check(len(tops) == math.ceil(n / per) and (len(tops) == 1 or per == math.ceil(n / len(tops))), f"줄 {len(tops)} = ⌈{n}÷{per}⌉ · 줄마다 {rows_n}(고르게)")
+                    # (cysr-1122-cso-seat) 격자 칸 = site + cso(오른쪽 영역 맨 끝 칸) — cso 도 한 칸을 차지한다.
+                    cells = site + ([cso] if cso else [])
+                    k = len(cells)
+                    tops = sorted({x["top"] for x in cells})
+                    per = max(sum(1 for x in cells if x["top"] == t) for t in tops) if cells else 0
+                    # (2b-3) 「4개 이하 한 줄」 예외 폐지 — 한 규칙: 줄 = ⌈칸÷한 줄⌉ · 줄마다 고르게(가장 긴 줄과 가장 짧은 줄 차이 ≤ 한 줄 칸 수). 칸 수 기대값 대조 = pillar_gate.
+                    rows_n = [sum(1 for x in cells if x["top"] == t) for t in tops]
+                    sbg.check(len(tops) == math.ceil(k / per) and (len(tops) == 1 or per == math.ceil(k / len(tops))), f"줄 {len(tops)} = ⌈{k}÷{per}⌉ · 줄마다 {rows_n}(고르게)")
                     mins = min((x["cols"] for x in site if x["cols"] is not None), default=None)
                     print(f"  (실측) 한 줄 최대 {per}칸 · 줄 {len(tops)} · 가장 좁은 칸 {mins}열")
-                    sbg.check(len(fixed) == 2 and all(f["left"] < min(x["left"] for x in site) for f in fixed), "고정 기둥 master·cso = 왼쪽 그대로")
+                    sbg.check(master is not None and master["left"] < min(x["left"] for x in cells), "고정 기둥 master = 왼쪽 그대로")
+                    last_top = max(x["top"] for x in cells) if cells else None
+                    sbg.check(cso is not None and cso["top"] == last_top and cso["left"] == max(x["left"] for x in cells if x["top"] == last_top),
+                              "cso = 오른쪽 영역(격자) 맨 끝 칸(마지막 줄 맨 오른쪽)")
                     sbg.check(not st["docOver"], "가로 넘침 0")
                     sbg.check(not errs, f"콘솔 오류 0 {errs[:3]}")
                     ctx.close()

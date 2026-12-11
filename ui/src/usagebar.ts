@@ -526,6 +526,9 @@ function sourceErrorText(code: string): { short: string; detail: string } {
         "이 컴퓨터(Windows)에서는 cysr 이 agy 내부 서버에서 쿼터를 읽을 수 없습니다 — " +
         "agy 설정의 상태줄(statusLine)을 cysr 로 연결하면 값이 들어옵니다(사용 설명서 「사이드바 바닥: 사용량」).",
     };
+  // (TICKET=cysr-1122-ui-board-1202 D⑥ · master#23378bed) 이 기기에 Claude 사용량 원천 없음(⑤ cysd 가 맥 밖에서 키체인 조회를 건너뛸 때 닮).
+  if (code === "oauth_no_source")
+    return { short: "이 컴퓨터엔 사용량 원천 없음", detail: "이 컴퓨터에서는 Claude 사용량을 읽어 올 곳이 없어요 — 사용량 숫자는 맥(키체인)에서만 읽습니다." };
   if (code === "agy_no_quota") return { short: "agy 응답에 쿼터 없음", detail: "agy 가 답했지만 Gemini 쿼터 항목이 없습니다." };
   if (code === "agy_unreachable") return { short: "agy 응답 없음", detail: "agy 언어 서버 포트가 응답하지 않습니다." };
   if (code === "agy_no_port") return { short: "agy 포트 못 찾음", detail: "cysr 창의 agy 가 연 포트를 찾지 못했습니다." };

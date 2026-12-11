@@ -42,7 +42,7 @@ import {
   DEPT_FORMATION_TOAST_PREFIX,
   DEPT_FIRST_SEAT_TEXT,
 } from "./deptprogress";
-import { toastTtl, needsExpiryBanner, expiryBannerText, VOLATILE_TTL_MS, STICKY_TTL_MS } from "./toastttl";
+import { toastTtl, needsExpiryBanner, expiryBannerText, toastHoverLeft, toastHoverResume, VOLATILE_TTL_MS, STICKY_TTL_MS } from "./toastttl";
 import { seatPriority, annotateRoles, tidyHoles } from "./seatlayout";
 import { advanceGhostStrikes } from "./wsreconcile";
 import { decideSockPre, decidePlaceholders, homeWsOf } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정(실제 순수 함수)
@@ -2166,7 +2166,7 @@ describe("★S4 B1 — 실제 3초 틱(refreshPaneTitles 실제 본문)으로: �
       decideSockPre, decidePlaceholders, homeWsOf, workRuntimeWanted: () => true, deferSeatRuntime: nothing, deferredRuntimes: new Map<string, unknown>(), ensureSeatRuntimes: async () => {}, DEFERRED_PER_TICK: 4,
       tickRec: null, // (cysr-ui-slice0) 3초 고리 특성 기록기 = 꺼짐(기본) — 배선은 전부 `tickRec?.` 라 무평가
       exitedSweepArm: null, sweepScopeFor: () => null, exitedSweepTargets: () => [], settleSweep: (a: unknown) => a,
-      openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, arrangeWs: nothing,
+      openNewlyRegisteredDepts: async () => false, rememberRoles: nothing, migrateCsoSeatWs: () => false, arrangeWs: nothing,
       displayNoByKey: new Map<string, unknown>(), exitedPaneKeys: new Set<string>(),
       lastSeatRow: new Map<string, unknown>(), noteSeatSize: () => {}, forgetEndedSeatGroup: () => {}, // (948·1R) 좌석 끝 기록·크기 대조 — 이 검체의 축 밖
       surfaceWorking: () => false, titleColorRole: false, roleDotColor: () => null, paneTitleText: (sid: number) => String(sid), ruleTitleOf: () => null,
@@ -2421,6 +2421,9 @@ describe("★S4 m3 — 실제 토스트 기계(stickyToast · addToastCloseButto
       toastTimerPlan: (kind: "volatile" | "sticky", id?: string, had = false) => ({ ttlMs: toastTtl(kind, id).ttlMs, clearPrevious: kind === "sticky" && had }),
       needsExpiryBanner,
       expiryBannerText,
+      toastClocks: new Set<unknown>(),
+      toastHoverLeft,
+      toastHoverResume,
       osBanner: (t: string): void => void banners.push(t),
       Date: { now: () => clock.now },
       deptFormationText,
@@ -2436,8 +2439,10 @@ describe("★S4 m3 — 실제 토스트 기계(stickyToast · addToastCloseButto
     };
     const fns = load(
       // (1.1.8 병합) 우리 stickyToast 는 원문 「자세히」 칸(setToastRaw · D4#14)을 함께 고친다 — 실제 본문을 같이 연다(raw 없음 = 칸 없음).
-      ["collectSids", "showDeptFormation", "checkDeptFormationNotices", "noteToastClosedByUser", "stickyToast", "dismissToast", "addToastCloseButton", "setToastRaw"],
+      // (cysr-1122-ui-main · E#4) 수명 타이머 = 토스트 칸 위 마우스 멈춤 시계 — 실제 본문(armToastClock·stopToastClock·멈춤/재개)을 같이 연다(이 시험엔 마우스 0 = 종전 setTimeout 그대로).
+      ["collectSids", "showDeptFormation", "checkDeptFormationNotices", "noteToastClosedByUser", "stickyToast", "dismissToast", "addToastCloseButton", "setToastRaw", "armToastClock", "stopToastClock", "pauseToastClocks", "resumeToastClocks"],
       deps,
+      "let toastsHovered = false; let toastHoverWired = false;",
     );
     const ws: Record<string, unknown> = { id: 1, name: "dept-1", tree: null, socket: SOCK, pending: false, createdAt: T0 };
     workspaces.push(ws);

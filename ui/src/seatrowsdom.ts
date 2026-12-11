@@ -15,16 +15,18 @@ import {
   type SeatRowsModel,
 } from "./seatrows";
 import { sevClassFor } from "./wsusage";
+import { calmGroupTip, calmLayout, calmPill, calmShowsCtx, calmUnread } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208) 간결 화면(시안 A+)
 
 /** 값이 같으면 같은 문자열 — 다시 그릴지 판정(툴팁 문구·포커스는 넣지 않는다 · 순수).
  *  (cysr-1119-s7 BA5 · C-20) 경과는 **글(분 단위)** 로만 넣는다 — 초가 흘러도 같은 분이면 다시 그리지 않고, 분이 바뀌면 글이 굳지 않는다. */
-export function seatRowsSignature(m: SeatRowsModel): string {
+export function seatRowsSignature(m: SeatRowsModel, calm = false): string {
   const row = (r: SeatRow) =>
-    [r.sid, r.no, r.name, r.state, r.tag ?? "", r.ctxPct == null ? "" : Math.round(r.ctxPct), r.ctxSrc, r.named ? 1 : 0, r.ageText ?? ""].join("\u0001");
+    [r.sid, r.no, r.name, r.state, r.tag ?? "", r.ctxPct == null ? "" : Math.round(r.ctxPct), r.ctxSrc, r.named ? 1 : 0, r.ageText ?? "", r.ask ?? ""].join("\u0001"); // (1122 E#3) 묻는 것이 바뀌면 툴팁도 다시
   return JSON.stringify([
     m.fixed.map(row),
     m.groups.map((g) => [g.key, g.label, g.rows.map(row)]),
     showGroupHeaders(m),
+    calm ? 1 : 0, // (A+) 깃발을 바꾸면 다시 그린다
   ]);
 }
 
@@ -41,12 +43,14 @@ export function seatRowTitle(r: SeatRow): string {
   const tip = r.ageText ? seatAgeTip(r.ageSecs ?? null) : ""; // (cysr-1119-s7 BA5) 접근 이름에 「N분째」
   // (1.1.20 F4) 이름 보고자는 이름이 곧 번호 칸 글이라 이름 칸이 비어 있다 — 「(이름 없음)」 대신 who 만.
   const name = r.name ? ` · ${r.name}` : r.named ? "" : " · (이름 없음)";
-  return `${who}${name}\n상태: ${SEAT_STATE_LABEL[r.state]}${tag}${tip ? ` · ${tip}` : ""}\n${ctx}`;
+  return `${who}${name}\n상태: ${SEAT_STATE_LABEL[r.state]}${tag}${tip ? ` · ${tip}` : ""}${r.ask ? `\n${r.ask}` : ""}\n${ctx}`; // (1122 E#3) 막힘 좌석 = 묻는 것
 }
 
 export interface SeatRowsDomOpts {
   /** 줄을 눌렀을 때(이름 보고자 줄은 부르지 않는다). */
   onPick: (sid: number) => void;
+  /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면(시안 A+ · sidebarcalm.ts) — 거짓·없음 = 종전 화면 그대로. */
+  calm?: boolean;
 }
 
 const SEAT_HOSTS = new Map<string, HTMLElement>();
@@ -104,12 +108,19 @@ export function pruneSeatHosts(keep: (key: string) => boolean): void {
 /** 모델을 호스트에 그린다 — 서명이 같으면 아무것도 하지 않는다. 좌석이 0 이면 호스트를 숨긴다. */
 export function paintSeatRows(host: HTMLElement, m: SeatRowsModel, opts: SeatRowsDomOpts): void {
   const empty = m.fixed.length === 0 && m.groups.every((g) => g.rows.length === 0);
-  const sig = empty ? "" : seatRowsSignature(m);
+  const calm = !!opts.calm;
+  host.classList.toggle("calm", calm); // (codex r2 ②) 빈 목록·서명 같음으로 일찍 돌아가기 전에 — 깃발을 끄면 빈 호스트에도 .calm 이 남지 않게(스크롤바 자리 규칙이 :has(.calm))
+  const sig = empty ? "" : seatRowsSignature(m, calm);
   if (SEAT_SIGS.get(host) === sig && host.hidden === empty) return;
   SEAT_SIGS.set(host, sig);
   host.hidden = empty;
   if (empty) {
     host.replaceChildren();
+    return;
+  }
+  if (calm) {
+    host.replaceChildren(calmFrag(m, opts));
+    applySeatSelection(host);
     return;
   }
   const frag = document.createDocumentFragment();
@@ -133,6 +144,96 @@ export function paintSeatRows(host: HTMLElement, m: SeatRowsModel, opts: SeatRow
   }
   host.replaceChildren(frag);
   applySeatSelection(host); // (cysr-1119-s7 SEL-2) 다시 그린 줄에도 고른 표시를 다시 붙인다
+}
+
+// ── (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 — 배치 판정 = sidebarcalm.calmLayout · 클래스 이름(.ws-seat · data-sid · .sel)은 종전 그대로
+//   (고른 줄 표시 · 누름 · 상황판 「그 좌석으로」가 같은 줄을 찾는다). ──
+function groupHead(label: string, n: number, title: string, cls = ""): HTMLElement {
+  const gh = document.createElement("div");
+  gh.className = `ws-seat-group${cls}`;
+  const name = document.createElement("span");
+  name.className = "ws-seat-group-name";
+  name.textContent = label;
+  const cnt = document.createElement("span");
+  cnt.className = "ws-seat-group-n";
+  cnt.textContent = String(n);
+  gh.append(name, cnt);
+  gh.title = title;
+  return gh;
+}
+
+function calmFrag(m: SeatRowsModel, opts: SeatRowsDomOpts): DocumentFragment {
+  const lay = calmLayout(m);
+  const frag = document.createDocumentFragment();
+  if (lay.fixed.length) {
+    // master · cso = 한 줄에 나란히(이름 + CTX 늘)
+    const line = document.createElement("div");
+    line.className = "ws-seat-fixedline";
+    for (const r of lay.fixed) line.appendChild(calmRowEl(r, true, null, opts, null));
+    frag.appendChild(line);
+  }
+  if (lay.stalled.length) {
+    // 「멈춤」 칸 = 상자 하나(머리 + 줄) — 상자 밖 다음 줄이 멈춤 줄로 읽히지 않게 경계를 그린다
+    const box = document.createElement("div");
+    box.className = "ws-seat-stallbox";
+    box.appendChild(groupHead("멈춤", lay.stalled.length, "사람이 손써야 다시 움직이는 좌석(승인 창 · 로그인 · 한도) — 폴더 자리에서 맨 위로 올라왔다", " stalled"));
+    for (const r of lay.stalled) {
+      const g = m.groups.find((x) => x.rows.includes(r));
+      box.appendChild(calmRowEl(r, false, g ? g.label : null, opts, g ? g.label : null));
+    }
+    frag.appendChild(box);
+  }
+  for (const g of lay.groups) {
+    if (g.header) frag.appendChild(groupHead(g.label, g.rows.length, g.key ? `묶음: ${g.label} (좌석 생성 폴더 이름)` : "폴더를 모르는 좌석"));
+    for (const r of g.rows) frag.appendChild(calmRowEl(r, false, g.header ? null : g.label, opts, g.label));
+  }
+  return frag;
+}
+
+function calmRowEl(r: SeatRow, fixed: boolean, groupLabel: string | null, opts: SeatRowsDomOpts, groupKey: string | null = null): HTMLElement {
+  const row = document.createElement("div");
+  row.className = `ws-seat st-${r.state}${fixed ? " fixed" : ""}${r.named ? " named" : ""}${calmUnread(r) ? " unread" : ""}`;
+  row.dataset.sid = String(r.sid);
+  if (groupKey !== null) row.dataset.group = groupKey; // 묶음 이름(머리가 없거나 멈춤 칸으로 올라온 줄도) — 시험·접근이 머리 글자에 기대지 않게
+  const shape = document.createElement("span");
+  shape.className = `ws-seat-dot ${SEAT_STATE_ACT[r.state]}`;
+  shape.style.setProperty("--role-color", roleDotColor(r.role) ?? "#64748b");
+  shape.setAttribute("aria-label", SEAT_STATE_LABEL[r.state]);
+  const no = document.createElement("span");
+  no.className = "ws-seat-no";
+  no.textContent = r.no;
+  row.append(shape, no);
+  if (r.name || !fixed) {
+    const name = document.createElement("span");
+    name.className = "ws-seat-name";
+    name.textContent = r.name;
+    row.appendChild(name);
+  }
+  const pill = calmPill(r);
+  if (pill) {
+    const p = document.createElement("span");
+    p.className = `ws-seat-pill ${pill.kind}`;
+    p.textContent = pill.text;
+    p.title = r.tag ?? pill.text; // 아주 좁으면 알약이 점이 된다(views.css) — 멈춘 까닭 전문은 말풍선·접근 이름에 남김
+    p.setAttribute("aria-label", r.tag ?? pill.text);
+    row.appendChild(p);
+  }
+  if (calmShowsCtx(r, fixed)) {
+    const pct = document.createElement("span");
+    const sev = r.ctxPct == null ? "" : sevClassFor(r.ctxPct, 60, 80);
+    pct.className = `ws-seat-ctx${sev ? " " + sev : ""}`;
+    pct.textContent = r.ctxPct == null ? "—" : `${Math.round(r.ctxPct)}%`;
+    row.appendChild(pct);
+  }
+  // 줄에서 뺀 것(경과 · 60% 미만 CTX · 묶음 이름)은 말풍선에 그대로 — seatRowTitle 이 상태·경과·CTX 를 이미 적는다.
+  row.title = seatRowTitle(r) + (groupLabel ? `\n${calmGroupTip(groupLabel)}` : "");
+  if (!r.named) {
+    row.addEventListener("click", (e) => {
+      e.stopPropagation();
+      opts.onPick(r.sid);
+    });
+  }
+  return row;
 }
 
 function rowEl(r: SeatRow, fixed: boolean, opts: SeatRowsDomOpts): HTMLElement {

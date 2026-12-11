@@ -570,15 +570,34 @@ def self_test():
         if ready != want:
             failures.append("runtime_ready %s: ready=%s want=%s" % (name, ready, want))
 
-    rt("no-probe", {"id": "x"}, True)                                   # probe 없으면 ready(레거시 보존)
-    rt("bin-present", {"probe": {"bin": "sh"}}, True)                   # sh는 어디나 PATH에
-    rt("bin-absent", {"probe": {"bin": "no_such_bin_xyz123"}}, False)
-    rt("module-present", {"probe": {"module": "json"}}, True)           # stdlib 항상 import 가능
-    rt("module-absent", {"probe": {"module": "no_such_mod_xyz123"}}, False)
-    rt("any-bin-ok", {"probe": {"any_bin": ["no_x", "sh"]}}, True)
-    rt("any-bin-no", {"probe": {"any_bin": ["no_x", "no_y"]}}, False)
-    rt("path-absent", {"probe": {"path": "/no/such/path/xyz123"}}, False)
-    rt("combined-fail", {"probe": {"bin": "sh", "module": "no_such_mod_xyz123"}}, False)
+    # ★1.1.22 win-firstday ①-a: 「있는 바이너리」 는 호스트 PATH 의 sh 가 아니라 시험이 임시 폴더에 만든
+    #   실행 파일이다 — 짧은 PATH(윈 System32 만 · sh 없음)로 불린 preflight 에서 이 자가 시험이 bin-present·
+    #   any-bin-ok 2건으로 졌다(C35 · 러너 47479576444). PATH 는 이 블록 동안만 그 폴더로 바꾸고 되돌린다
+    #   (제품 runtime_ready 는 그대로 shutil.which = PATH 를 본다).
+    fake_dir = tempfile.mkdtemp(prefix="jsel-selftest-")
+    fake = "cys_selftest_bin"
+    old_path = os.environ.get("PATH")
+    try:
+        fake_file = os.path.join(fake_dir, fake + (".cmd" if os.name == "nt" else ""))
+        with open(fake_file, "w") as f:
+            f.write("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
+        os.chmod(fake_file, 0o755)
+        os.environ["PATH"] = fake_dir
+        rt("no-probe", {"id": "x"}, True)                               # probe 없으면 ready(레거시 보존)
+        rt("bin-present", {"probe": {"bin": fake}}, True)               # 시험이 만든 실행 파일
+        rt("bin-absent", {"probe": {"bin": "no_such_bin_xyz123"}}, False)
+        rt("module-present", {"probe": {"module": "json"}}, True)       # stdlib 항상 import 가능
+        rt("module-absent", {"probe": {"module": "no_such_mod_xyz123"}}, False)
+        rt("any-bin-ok", {"probe": {"any_bin": ["no_x", fake]}}, True)
+        rt("any-bin-no", {"probe": {"any_bin": ["no_x", "no_y"]}}, False)
+        rt("path-absent", {"probe": {"path": "/no/such/path/xyz123"}}, False)
+        rt("combined-fail", {"probe": {"bin": fake, "module": "no_such_mod_xyz123"}}, False)
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+        shutil.rmtree(fake_dir, ignore_errors=True)
 
     # 10) 미준비 local provider는 available=False → 랭킹 제외·unavailable(runtime 사유)
     cat_rt = {"capabilities": {"scene-cut": [

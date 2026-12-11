@@ -55,10 +55,11 @@ fi
 # 지금의 사다리(안쪽이 먼저 끊는다 — 바깥으로 갈수록 느슨):
 #   ① verify 개별 상한 30s        (guard VERIFY_TIMEOUT_MAX · 항상 존재)
 #   ② guard 자체 데드라인 50s      (POSIX=SIGALRM + 전 플랫폼 워치독 스레드 · 항상 존재)
-#   ③ 이 래퍼의 외곽 60s           (cys_timeout_run: timeout → gtimeout → CYS_PY 실행기)
+#   ③ 이 래퍼의 외곽 60s           (cys_timeout_run: -k 되는 timeout/gtimeout → 셸 감시 → -k 없는 timeout → 상한 없음)
 #   ④ settings 훅 항목 timeout 60  (javis_guard_register 가 등록 시 기입 — 하네스 층)
-# ③은 `_lib.sh` 의 `cys_timeout_run` 을 쓴다 — 종전처럼 `timeout` 유무로 있고/없고가 갈리지
-# 않고, 부재 환경에서는 python 실행기가 프로세스 **그룹** 단위로 SIGKILL 한다(고아 0).
+# ③은 `_lib.sh` 의 `cys_timeout_run` 을 쓴다 — timeout 부재 환경에서는 **셸 감시**(배경 실행 + sleep 타이머)가
+# 프로세스 **그룹** 단위로 SIGKILL 한다(고아 0). ★1.1.22(slowhooks r2 판정 ①)부터 python 실행기는 없다 — timeout 도
+# job-control(그룹 KILL 되는 셸)도 없는 환경이면 ③ 은 **상한 없이** 돌고 hook-errors.log 에 1회 남는다(사다리 = ①②④).
 # 타임아웃 rc=124 는 Stop 훅에서 블록(2)이 아니므로 fail-open 계약은 그대로다.
 _cg_py="$(cys_native_path "$PACK/bin/javis_completion_guard.py")"
 # 외곽 상한 초 — 기본 60. env 는 **검증 주입용**이다(guard 의 CYS_GUARD_SELF_DEADLINE_SEC 와
@@ -67,13 +68,13 @@ _cg_to="${CYS_GUARD_OUTER_TIMEOUT_SEC:-60}"
 case "$_cg_to" in ''|*[!0-9]*) _cg_to=60 ;; esac
 [ "$_cg_to" -ge 1 ] 2>/dev/null || _cg_to=60
 if ! command -v timeout >/dev/null 2>&1 && ! command -v gtimeout >/dev/null 2>&1; then
-  # coreutils 부재 — python 실행기로 강등한다. **조용히 넘어가지 않는다**(R-01 의 본체는
+  # coreutils 부재 — 셸 감시로 강등한다(그것도 못 쓰면 ③ 상한 없음). **조용히 넘어가지 않는다**(R-01 의 본체는
   # "3중"이라 주장하면서 실제로는 1겹이던 상태를 아무도 몰랐다는 것이다). 하루 1회 코얼레싱·
   # 마커는 TMPDIR — 저장소·팩 오염 금지(R-13/R-19 교훈).
   _cg_mark="${TMPDIR:-/tmp}/.cys-guard-timeout-absent-$(id -u 2>/dev/null || echo 0)-$(date -u +%Y%m%d 2>/dev/null || echo x)"
   if [ ! -f "$_cg_mark" ]; then
     : > "$_cg_mark" 2>/dev/null || :
-    echo "[cys-hook] completion-guard: coreutils timeout/gtimeout 부재 — 외곽 상한을 CYS_PY 실행기로 강등(60s·그룹 SIGKILL). 사다리는 30<50<60(+settings 60)이며 겹 구성이 환경마다 다르다는 사실을 이 줄로 표면화한다." >&2
+    echo "[cys-hook] completion-guard: coreutils timeout/gtimeout 부재 — 외곽 상한을 셸 감시로 강등(60s·그룹 SIGKILL · job-control 도 없으면 외곽 상한 없음). 사다리는 30<50<60(+settings 60)이며 겹 구성이 환경마다 다르다는 사실을 이 줄로 표면화한다." >&2
   fi
 fi
 cys_timeout_run "$_cg_to" "$CYS_PY" "$_cg_py"

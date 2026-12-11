@@ -129,7 +129,7 @@ i = pf.find("def _settings_rmw(")
 body = pf[i:pf.find("\ndef ", i + 10)] if i > 0 else ""
 check("3 _settings_rmw 실재", i > 0)
 check("3 settings 는 indent 로 쓴다(1행=중괄호 하나 → '1행 52열' 서명 불가)",
-      "indent=indent" in body and "def _settings_rmw(settings_path, mutate, indent=2)" in pf,
+      "indent=indent" in body and "def _settings_rmw(settings_path, mutate, indent=2" in pf,   # 접두 대조(1.1.22 hookdedupe 가 뒤에 require_lock 인자를 더함 · 뜻 = 기본값 2 그대로)
       "indent 기본값 2")
 probe = json.dumps({"theme": "dark", "hooks": {}}, ensure_ascii=False, indent=2)
 check("3b 실증: indent=2 산출의 1행 길이 ≤ 2", len(probe.split("\n")[0]) <= 2,

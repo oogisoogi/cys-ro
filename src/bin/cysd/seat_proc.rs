@@ -214,11 +214,33 @@ pub(crate) enum SeatLinkRef {}
 /// 읽기 스레드가 EOF 를 본 뒤의 회수(옛 `state.rs` 읽기 스레드 끝 자리).
 /// 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
 /// EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
-pub(crate) fn reap_after_eof(child: &Mutex<Box<dyn Child + Send + Sync>>) {
+///
+/// (TICKET=cysr-1122-exitcode) 회수한 끝 상태를 **돌려준다**(종전 = 버림) — 직접 PTY 길과 맥 seatkeep 길(`KeepChild::try_wait` =
+/// EXITED 프레임의 code/signal) 둘 다 이 자리를 지난다. 2번 다 None 이면 None(모름).
+pub(crate) fn reap_after_eof(child: &Mutex<Box<dyn Child + Send + Sync>>) -> Option<portable_pty::ExitStatus> {
     let mut child = child.lock().unwrap();
-    if child.try_wait().ok().flatten().is_none() {
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        let _ = child.try_wait();
+    if let Some(s) = child.try_wait().ok().flatten() {
+        return Some(s);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    child.try_wait().ok().flatten()
+}
+
+/// (TICKET=cysr-1122-exitcode) 화면에 싣는 끝 상태 = (끝 코드, 신호 이름). seatkeep 이 사라져 접은 끝(`seatkeep_disconnected`)은
+/// 좌석 프로그램의 끝 코드가 아니다 → None(모름 = 지금 판 회색 배너).
+pub(crate) fn exit_wire(s: &portable_pty::ExitStatus) -> Option<(u32, Option<String>)> {
+    match s.signal() {
+        Some("seatkeep_disconnected") => None,
+        Some(sig) => Some((s.exit_code(), Some(sig.to_string()))),
+        None => Some((s.exit_code(), None)),
+    }
+}
+
+/// 목록 줄의 `exit` 칸 — `null` | `{"code": n, "signal": s|null}`.
+pub(crate) fn exit_json(v: &Option<(u32, Option<String>)>) -> serde_json::Value {
+    match v {
+        None => serde_json::Value::Null,
+        Some((code, sig)) => serde_json::json!({ "code": code, "signal": sig }),
     }
 }
 

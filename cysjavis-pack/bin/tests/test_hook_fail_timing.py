@@ -29,7 +29,7 @@ KEEP_CYS = ("CYS_PY", "CYS_PY_ORIGIN")
 
 def _base_env():
     # 상담소 신호 쓰기는 끈다(이 시험은 로컬 한 줄만 본다 — 실 상담소 폴더 오염 방지).
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CYS_") or k in KEEP_CYS}
+    env = {k: v for k, v in os.environ.items() if (not k.startswith("CYS_") or k in KEEP_CYS) and k != "EPOCHSECONDS"}   # (r12) 물려받은 시계값 걷음
     env["CYS_PACK_DIR"] = "/nonexistent-pack-for-hook-timing-test"
     return env
 
@@ -140,7 +140,8 @@ class T(unittest.TestCase):
 
     def test_path_stays_last(self):
         _, ln = self.run_sh('cys_hook_fail h 1 y')
-        self.assertRegex(ln[0], r" cys=(yes|no) cat=yes path=[^ ]")
+        # ★1.1.22 slowhooks: signal= 칸이 cat= 와 path= 사이에 들어갔다(path 는 빈칸을 품을 수 있어 늘 마지막 · 893 r1 #1).
+        self.assertRegex(ln[0], r" cys=(yes|no) cat=yes signal=\S+ path=[^ ]")
 
 
 if __name__ == "__main__":

@@ -230,7 +230,9 @@ describe("v115 B5 — 복원 카드 시점 = 복원 완료 뒤", () => {
     const pending = done.indexOf("if (p.hq_pending) return {");
     expect(pending).toBeGreaterThan(0);
     expect(pending).toBeLessThan(done.indexOf('"✅ 직원 복귀 완료"'));
-    expect(src.includes("const done = restoreDoneToast(p);\n      toast(done.category, done.name, done.detail);")).toBe(true);
+    // (cysr-1122-ui-main · E#9) 알림 한 장 = 같은 restoreDoneToast 결과 — ↻ 재시작 창 안이면 장의 줄, 아니면 종전 낱장.
+    expect(src.includes("const done = restoreDoneToast(p);\n      if (pillTk.take) {\n        restartNote(\"restore\", done.category, done.name, done.detail);")).toBe(true);
+    expect(src.includes("      } else toast(done.category, done.name, done.detail);")).toBe(true);
     expect(src.includes("if (restoreDoneMaySweep(p))\n        exitedSweepArm = armSweep(")).toBe(true);
   });
 });

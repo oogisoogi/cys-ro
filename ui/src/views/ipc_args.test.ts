@@ -226,9 +226,70 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     배선 앞 우리 root 걷기 · spawn 직전 재선두 주입 · 입양 갈래 제외) · 새 함수 = BuilderSeatEnv 의 get·set·remove · scrub_mac_seat_path_before_wire ·
   //     apply_mac_seat_path · 시험 2 · 사라진 함수 0 · 이름에 send·write·inject·submit 든 함수 중 본문 바뀐 것 0(write_operator_token 본문 바이트 동일).
   //   · 사람 쓰기 길(handlers.rs `"surface.send_text" => {` 처리기 · writer) = handlers.rs sha256 그대로라 무접촉.
+  //   ★옮긴 근거 3(TICKET=cysr-1122-exitcode · [master#e3bfe2d8] · handlers 3a458847… → ade7a72f… · state bdd98c0f… → e4b2a9d9…):
+  //   · e6f699bbd..(이 가지) diff = 추가만(handlers +2 · state +3·+1·+3/-1) · 바뀐 줄 중 send·write·inject·submit 낱말 0.
+  //   · handlers.rs = `"surface.list" => {` 갈래(7872~) 목록 줄에 형제 키 `exit` 1칸 — `"surface.send_text" => {`(8042~) 갈래 본문 무접촉.
+  //   · state.rs = Surface 구조체 칸 `exit_status` · create_surface_core 의 초기화 1줄 · 같은 함수 읽기 스레드 끝 EOF 회수 자리
+  //     (`reap_after_eof` 돌려준 끝 상태를 적기) — 사람 쓰기 길(writer·send_text)은 함수 단위로 무접촉.
+  //   ★옮긴 근거 4(TICKET=cysr-1122-win · [master#238fc8e0] · fix/1122-win v1.1.21..ba7a45e1d · handlers.rs 그대로):
+  //   · state.rs 운영 코드 변경 = run_health_rules 안 2곳(줄마다 맨 숫자 429 문맥 캐시 `ctx429` 1줄 · 매치 자리를 `health_rule_match(rule, line, &mut ctx429)` 로 1줄)
+  //     + default_health_rules 앞 새 자유 함수 묶음(health_rule_match · bare_429_without_context · rate_429_context_spans · 상수 RATE_429_CONTEXT_CHARS)
+  //     + default_health_rules 주석 1줄(식 바이트는 v1.1.21 그대로) · 나머지 = 시험 모듈.
+  //   · 바뀐 줄 중 send·write·inject·submit 낱말 0 · handlers.rs diff 0 → 사람 쓰기 길(surface.send_text 처리기·writer) 함수 단위 무접촉.
+  //   · 통합(TICKET=cysr-1122-integ-1202 · fix/1122-integ = exitcode·win·agora-path·gates 합침): state e4b2a9d9… → f62c7584…(exitcode 근거 3 + win 근거 4 합친 바이트 ·
+  //     gates·agora-path 는 두 파일 미접촉) · handlers ade7a72f… 그대로 · v1.1.21 → 통합 머리 대조 = 바뀐 함수 dispatch_method(surface.list 갈래)·create_surface_core(근거 3)
+  //     · run_health_rules·default_health_rules·시험 2(근거 4) · 새 자유 함수 4 · `"surface.send_text" => {` 갈래 55,492자 = 838f24421 바이트 동일.
+  //   ★옮긴 근거 5(TICKET=cysr-1122-slowhooks F2 r2 · handlers ade7a72f… → 245e63bacca5f308… · state.rs 그대로):
+  //   · 함수 단위(7fa7bfc5e → fix/1122-slowhooks · 838 → 850): 본문이 바뀐 기존 함수 = inherit_parked_queue(주차 만기 알림 1줄 적재 호출 2곳 · 주석)
+  //     + 기존 시험 2(d7_parked_expiry_is_per_entry_… · d7_expired_parked_queue_is_dropped_…) · 새 함수 = parked_expired_digest_text · push_parked_expired_digest
+  //     · 시험 픽스처·시험 10 · 사라진 함수 0 · 이름에 send·write·inject·submit 든 함수 중 바뀐·새 것 0 · diff 줄 중 그 낱말 0.
+  //   · `"surface.send_text" => {` 갈래 본문 = 7fa7bfc5e 바이트 동일(대조 스크립트 = 줄머리부터 같은 들여쓰기 닫는 `}` 까지) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 6(TICKET=cysr-1122-integ3 · codex slowhooks r2 판정 ⑩ · handlers 245e63ba… → 7c2799f3a1edba5c… · state.rs 그대로):
+  //   · 함수 단위(합친 머리 f3226a114 → 고침): 본문이 바뀐 기존 함수 = parked_expired_digest_text(머리글 글자 정리를 새 함수 호출로 1줄)
+  //     · 새 함수 = parked_digest_head_char(유니코드 공백 → ASCII 공백 · 보이지 않는 서식 문자 뺌 · 순수) · 시험 1(d7_parked_expired_digest_strips_separators_and_bidi)
+  //     · 사라진 함수 0 · 더한 줄 중 send·write·inject·submit 부름 0.
+  //   · `"surface.send_text" => {` 갈래 본문 = 7fa7bfc5e 바이트 동일(줄머리 들여쓰기부터 닫는 `}` 까지 55,500자 · sha256 d8eb4147…) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 7(TICKET=cysr-1122-integ3 r4 · master#107917de 7 · handlers 7c2799f3… → 547ebc46bfa0b99a… · state.rs 그대로):
+  //   · 바뀐 것 = parked_digest_head_char 의 지울 표에서 U+200C·U+200D 를 뺌(ZWNJ 철자·ZWJ 이모지 보존 · 표 1줄) + 주석 · 시험 1(같은 시험에 보존 단언 2)
+  //     · 새·사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 = 7fa7bfc5e 바이트 동일(같은 대조).
+  //   ★옮긴 근거 8(TICKET=cysr-1122-v0154-restore · N7 · handlers 그대로 · state.rs f62c7584… → 4bb4bb26ca3a296c…):
+  //   · 함수 단위(de50011f7 → N7 a4e7093b2): 본문이 바뀐 기존 함수 = Daemon::new 의 feed.jsonl 복원 블록(바이트 읽기·줄마다 손실 허용 디코드)
+  //     · persist_feed_item(끝 줄바꿈 보장 · 실패 로그) · 새 함수 = feed_tail_lacks_newline(파일 끝 1바이트 읽기 · 순수 판독)
+  //     · 시험 3 + 픽스처 1(n7_*) · 사라진 함수 0 · 더한 줄 중 write 낱말 = feed.jsonl 파일 write_all 1곳(제품) + 시험 픽스처 2 — PTY·좌석 쓰기 부름 0.
+  //   · handlers.rs 바이트 무변(547ebc46… 그대로 · `"surface.send_text" => {` 갈래 포함) · state.rs 바뀐 덩이 = 6452·6985·7693·18061 뿐 → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 9(TICKET=cysr-1122-v0154-restore r2 · codex 1R N7 ④·② · handlers 그대로 · state.rs 4bb4bb26… → 4c796d873a8b6d85…):
+  //   · 바뀐 것 = feed_tail_lacks_newline 반환을 io::Result 로 · 새 함수 append_feed_line(끝 판독 실패 = 줄바꿈 앞붙임 + 로그) ·
+  //     persist_feed_item 이 그것을 부름 · Daemon::new 압축 실패 로그 3줄 · 시험 2(n7_tail_probe… · n7_noncanonical…) — 모두 feed.jsonl 파일 길.
+  //   · handlers.rs 바이트 무변 · PTY·좌석 쓰기 부름 0(더한 write 낱말 = feed.jsonl write_all 1곳) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 10(TICKET=cysr-1122-v0154-restore r3 · codex 2R C · state.rs 4c796d87… → aee5637dce604309… · handlers 그대로):
+  //   · 바뀐 것 = 시험 n7_clean_feed_roundtrip_is_byte_identical 의 문서 주석 2줄(주장 좁힘)뿐 · 제품 코드 0 · 쓰기 부름 0.
+  //   ★옮긴 근거 11(TICKET=cysr-1122-v0154-low · 가지 안 번호 8 · master#86496146 BLOCK · handlers 547ebc46… → 87251f7f271a401f… · state.rs 그대로 f62c7584…):
+  //   · 함수 단위(de50011f7 → 이 가지 머리): 바뀐 곳 = dispatch_method 안 주석 1줄(:12671 · 「판정 불가」 뜻 고침) + mod tests 안
+  //     b3_seat_axis_carryover…(이름 바꿈 · 「판정 불가」 갈래 단언 2 · docstring) · b3_status_polling_does_not_restat_the_identity_file docstring 1줄
+  //     · 새·사라진 함수 0 · 주석 아닌 제품 줄 0 · 쓰기 부름 0.
+  //   · `"surface.send_text" => {` 갈래 = de50011f7 바이트 동일(같은 대조 · 55,500자 · sha256 d8eb4147…) → 사람 쓰기 길 무접촉.
+  //   · ⚠ fix/1122-v0154-deliver 도 이 줄을 옮긴다 — 통합 머리에서 handlers.rs·state.rs 두 값을 다시 재어 한 번에 옮긴다(master 검수 기록).
+  //   ★옮긴 근거 12(TICKET=cysr-1122-v0154-deliver · 가지 안 번호 8 N1 · handlers 547ebc46… → 6d16655537a5ecfd… · state.rs 그대로):
+  //   · de50011f7..(이 가지) handlers.rs diff = 추가 6줄 · 지운 줄 0 · 새 함수 1(dispose_held_on_seat_close = 닫히는 좌석의 보류 본문을 기존
+  //     dispose_held_bodies(증거 줄·버스 이벤트 · 해시·길이만)로 넘김 · 쓰기 부름 0) · 본문이 바뀐 기존 함수 0 · 사라진 함수 0.
+  //   · `"surface.send_text" => {` 갈래 = 55,500자 sha256 d8eb4147223e62ce… = 기준 de50011f7 바이트 동일(같은 대조) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 13(TICKET=cysr-1122-v0154-deliver · 가지 안 번호 9 N1 ③a·③b·③c · codex r1 · handlers 6d166555… → e05adce3… · state.rs 그대로):
+  //   · 본문이 바뀐 기존 함수 = hold_direct_body(보류 삽입 뒤 좌석 생존 재확인 1블록 · pub(crate)) · dispose_held_on_seat_close(비운 본문 있으면 sync_held_bodies)
+  //     · append_held_undelivered(오류를 돌려줌) · dispose_held_bodies·sync_held_bodies(증거 기록을 record_held_undelivered 로) · DirectFence pub(crate)
+  //     · 새 함수 = record_held_undelivered · seat_closed_after_hold · 사라진 함수 0.
+  //   · 사람 말은 보류 갈래에 닿지 않는다: direct_agent_intent 첫 줄 `if !agent_seat || (human && !machine_origin)` → None(보류 Held 아님) ·
+  //     그 함수 본문 sha256 4665b62a… = 838f24421 바이트 동일 · `"surface.send_text" => {` 갈래 55,500자 sha256 d8eb4147… = 838f24421·de50011f7 바이트 동일.
+  //   ★옮긴 근거 14(TICKET=cysr-1122-v0154-deliver · 가지 안 번호 10 N1 ③b r2 · codex r2 B · handlers e05adce3… → ae48d701… · state.rs 그대로):
+  //   · 본문이 바뀐 기존 함수 = sync_held_bodies(본체를 sync_held_bodies_inner 로 · held_bodies_written 잠금을 스냅샷 수집 앞으로) · 새 함수 = sync_held_bodies_inner
+  //     · 사라진 함수 0 · 쓰기 부름 0 · direct_agent_intent sha256 4665b62a… · `"surface.send_text" => {` 갈래 sha256 d8eb4147… = 838f24421 바이트 동일.
+  //   ★옮긴 근거 15(TICKET=cysr-1122-integ8 · 통합 머리 79e0a7da9 = de50011f7 + 가지 5개 · handlers 547ebc46… → 0f68e59e0384bd41… · state.rs f62c7584… → aee5637dce604309…):
+  //   · 대조(값을 옮기기 전): git diff de50011f7 HEAD -- handlers.rs state.rs = 세 가지 diff 의 합 · handlers.rs = git merge-file(low 판 · 기준 · deliver 판) 3-way 합과 바이트 같음
+  //     (rc 0 · 겹침 0 · 기준 대비 +78/-15 = low +8/-6 ∪ deliver +70/-9) · state.rs = restore 판과 바이트 같음(low·deliver 는 state.rs 무변 · restore 는 handlers.rs 무변).
+  //   · 다른 변경 0 = 위 셋(근거 8~10 restore · 11 low · 12~14 deliver) 밖 바뀐 줄 0 · `"surface.send_text" => {` 갈래 55,500자 sha256 d8eb4147… · direct_agent_intent sha256 4665b62a…
+  //     = 838f24421·de50011f7 바이트 동일(통합 머리에서 다시 잼) → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "3a458847466a77abf1a5b534aad71e232acca6eca1c7b42f01ce19d3b8d03328",
-    "src/bin/cysd/state.rs": "bdd98c0fe190930506f76c65bf050687f412ff922b546703ac8bf4f410e03cd4",
+    "src/bin/cysd/handlers.rs": "0f68e59e0384bd4148d7ef554c73e6894f084a12bb9d8639e09b39d617286fb3",
+    "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

@@ -3134,9 +3134,33 @@ def _rust_strip_comments_strings(src):
 #   목록은 지금 두 감싸개(merge_desired_hooks · verify_desired_hooks_registered)의 실물 그대로다 — 감싸개를 바꾸면 이 목록도 같은 커밋에서 바꾼다.
 # ★agy 1회(med · 11-28): 위임 인자 = **원문 정확 일치**(공백 지운 꼴)만 — 식별자 목록만 보면 `&[]` 로 hooks 를 버리거나 허용 이름끼리
 #   엮은 중첩 호출도 통과한다. 지금 두 감싸개의 실물 인자 그대로다(감싸개를 바꾸면 같은 커밋에서 이 목록도).
-_RUST_WRAPPER_ARGS_EXACT = frozenset({
-    "settings_path,hooks,&|script|hook_command_for(pack_dir,script),"
-    "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)",
+# ★r5(TICKET=cysr-1122-v0152-gate-1203 · G·H): 카드 4 뒤 실물로 갱신 — hook_command_for 가 Result 가 되어 ⊇ 게이트는
+#   `.unwrap_or_default()`(빈 글자 = 결손 · core 가 빈 글자를 「등록됨」 으로 치지 않는다 = 시험 verify_refused_pack_path_is_missing_not_registered) ·
+#   병합기는 소망 글자를 먼저 확정한 뒤 정리 목록과 함께 `merge_desired_hooks_core_with` 로 위임(codex 코드 1R 7 · 한 락·한 원자 쓰기).
+# ★1.1.22 hookdedupe r3(master#dd391bb3 ③): 병합기 위임에 **정리 전용 엄격 목록** 인자 1개 추가(인정 = 완화 · 지움 = 엄격 분리) — 같은 커밋에서 갱신.
+# ★1.1.22 hookdedupe r6(codex r5 · master#6b158b07): 허용 원문 = **core 별**(한 집합을 모든 core 가 함께 쓰면 병합기 감싸개가
+#   재조정 원문을 써도 통과 = 핀 약화). 없는 core = 빈 집합(늘 적색).
+_ARGS_MERGE = ("settings_path,hooks,&|script|desired.get(script).cloned().unwrap_or_default(),"
+               "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+               "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script),&stale")
+_ARGS_VERIFY = ("settings_path,hooks,&|script|hook_command_for(pack_dir,script).unwrap_or_default(),"
+                "&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script)")
+# r5(907 · master#670d011c): 재조정 감싸개 — 인정 = 완화 목록 · 정리 = 엄격 목록(자리를 바꾸면 적색)
+_ARGS_RETUNE = ("settings_path,pack_dir,hooks,&|root,event,script|windows_launcher_variant_env(root,event,pack_dir,script),"
+                "&|root,event,script|windows_launcher_variant_strict_env(root,event,pack_dir,script)")
+_RUST_WRAPPER_ARGS_EXACT = {
+    "merge_desired_hooks_core_with": frozenset({_ARGS_MERGE}),
+    "verify_desired_hooks_registered_core": frozenset({_ARGS_VERIFY}),
+    "retune_registered_hook_timeouts_core": frozenset({_ARGS_RETUNE}),
+    # 계측 타당성 대조(H-CONC-3 `_ctl` · `_cc`) 전용 — 위임 추적기 시험이 이 이름 + verify 꼴 인자로 감싸개를 만든다
+    "merge_desired_hooks_core": frozenset({_ARGS_VERIFY}),
+}
+# ★r5 · G: 가드와 꼬리 호출 사이 머리 문장 = **원문 정확 일치**(공백 지운 꼴)만 — 빈 머리(종전 꼴) 또는 병합기의 소망 글자 확정 ·
+#   정리 목록 계산(읽기만 · 쓰기 없음)뿐. 한 글자라도 바뀌면 적색(쓰기를 끼워 넣는 꼴 = 대조 「머리 문장에 쓰기 끼움」).
+_RUST_WRAPPER_PRELUDE_EXACT = frozenset({
+    "",
+    "letmutdesired=std::collections::BTreeMap::new();forhinhooks{desired.insert(h.script,hook_command_for(pack_dir,h.script)"
+    ".map_err(|e|e.to_string())?);}letstale=dead_legacy_hook_commands(pack_dir,hooks,&desired);",
 })
 _RUST_WRAPPER_GUARD_LOG_IDENTS = frozenset({"shell_hooks_degraded_note", "hooks", "len"})
 _RUST_WRAPPER_GUARD = re.compile(
@@ -3217,10 +3241,12 @@ def _rust_fn_body_following_core(src, start, core, need):
         need(_rust_idents(g.group("log") or "") <= _RUST_WRAPPER_GUARD_LOG_IDENTS,
              "%s 감싸개 가드 로그가 허용 밖 식별자를 쓴다(%s)" % (core, sorted(_rust_idents(g.group("log") or "") - _RUST_WRAPPER_GUARD_LOG_IDENTS)))
         inner = inner[g.end():]
-    tail = re.fullmatch(r"\s*" + re.escape(core) + r"\s*\((?P<args>.*)\)\s*", inner, re.S)
+    tail = re.fullmatch(r"(?P<pre>.*?)\b" + re.escape(core) + r"\s*\((?P<args>.*)\)\s*", inner, re.S)
     need(tail is not None, "%s 로 위임하는 감싸개가 허용 꼴(가드 + 꼬리 core(인자) 하나)이 아니다 — 숨긴 헬퍼·별칭·매크로·경로 호출 의심" % core)
+    need(re.sub(r"\s+", "", tail.group("pre")) in _RUST_WRAPPER_PRELUDE_EXACT,
+         "%s 감싸개 머리 문장이 허용 원문과 다르다(%r)" % (core, re.sub(r"\s+", "", tail.group("pre"))[:120]))
     args = re.sub(r"\s+", "", tail.group("args")).rstrip(",")
-    need(args in _RUST_WRAPPER_ARGS_EXACT, "%s 위임 인자가 허용 원문과 다르다(%r)" % (core, args[:120]))
+    need(args in _RUST_WRAPPER_ARGS_EXACT.get(core, frozenset()), "%s 위임 인자가 허용 원문과 다르다(%r)" % (core, args[:120]))
     all_defs = [m.start() for m in re.finditer(r"\bfn\s+" + re.escape(core) + r"\s*[<(]", scode)]
     # ★F3(codex 통합 3R major): 정의는 **모듈 맨 바깥(괄호 깊이 0) 항목**만 인정한다 — 매크로 입력·macro_rules 본문·impl/trait·중첩 fn
     #   안의 `fn core` 는 실제 그 자리 함수 정의인지 이 정적 검사로 확정할 수 없다 → 깊이 >0 에 같은 이름 정의가 하나라도 있으면 적색.
@@ -3352,15 +3378,18 @@ def h_conc_3():
     pk = _repo_file(os.path.join("src", "pack.rs"))
     mi = pk.find("pub fn merge_desired_hooks(")
     need(mi > 0, "Rust 병합기를 못 찾았다")
-    mbody = _rust_fn_body_following_core(pk, mi, "merge_desired_hooks_core", need)
+    mbody = _rust_fn_body_following_core(pk, mi, "merge_desired_hooks_core_with", need)   # r5 · G: 감싸개 위임 = _core_with
     # ★F1·F2 계측 타당성(codex 통합 1R·2R major 재발 방지): 위임 추적기 자체의 음성·양성 대조 — 위반 꼴은 「따라가지 않음(plain)」·적색,
     #   정상 위임만 「따라감(follow)」 · 따라갈 때 이어 붙는 core 는 **진짜 정의**(주석·raw 문자열 속 가짜 정의 아님).
     #   하나라도 어긋나면 이 핀은 공허하다(옛 핀 = 감싸개 본문만 · 그보다 약해지는 재발).
     _cc = "merge_desired_hooks_core"
     _good_core = "fn merge_desired_hooks_core(a: u8) -> u8 {\n    write_atomic(settings_path, a)\n}\n"
     _guard = "    if !shell_hooks_supported() {\n        return Ok(vec![]);\n    }\n"
-    _call = ("    merge_desired_hooks_core(\n        settings_path,\n        hooks,\n        &|script| hook_command_for(pack_dir, script),\n"
+    _call = ("    merge_desired_hooks_core(\n        settings_path,\n        hooks,\n        &|script| hook_command_for(pack_dir, script).unwrap_or_default(),\n"
              "        &|root, event, script| windows_launcher_variant_env(root, event, pack_dir, script),\n    )")
+    _pre = ("    let mut desired = std::collections::BTreeMap::new();\n    for h in hooks {\n"
+            "        desired.insert(h.script, hook_command_for(pack_dir, h.script).map_err(|e| e.to_string())?);\n    }\n"
+            "    let stale = dead_legacy_hook_commands(pack_dir, hooks, &desired);\n")
     _hidden = "fn hidden_store(p: &Path) -> u8 {\n    std::fs::write(p, b)\n}\n"
     _bad_core = "fn merge_desired_hooks_core(a: u8) -> u8 {\n    std::fs::write(settings_path, a)\n}\n"
 
@@ -3404,14 +3433,35 @@ def h_conc_3():
         ("정상 감싸개 닫는 } 뒤 주석", _call + "\n} // wrapper end\nfn _pad() {", "", None, "follow"),
         ("정상 로그 가드+위임", "    if !shell_hooks_supported() {\n        eprintln!(\"[pack] {}\", shell_hooks_degraded_note(hooks.len()));\n        return Ok(vec![]);\n    }\n" + _call, "", None, "follow"),
         ("정상 위임만", _call, "", None, "follow"),
+        ("정상 머리 문장 + 위임", _guard + _pre + _call, "", None, "follow"),
+        ("머리 문장에 쓰기 끼움", _guard + _pre + "    std::fs::write(settings_path, b)?;\n" + _call, "", None, "red"),
+        ("머리 문장 한 글자 바꿈", _guard + _pre.replace("&desired", "&mut desired") + _call, "", None, "red"),
+        ("머리 문장만(가드 없음)", _pre + _call, "", None, "follow"),
     ]:
         _got = _ctl(_wrapper, _extra, _core)
         need(_got == _want, "계측 타당성 실패: 위임 추적기 대조 %s = %s (기대 %s)" % (_name, _got, _want))
+    # r6(codex r5 · master#6b158b07): 교차 음성 대조 2 + 양성 대조 2 — 허용 원문이 core 별이어야 병합기↔재조정 원문 바꿔치기가 적색
+    def _xcore(core, args_txt):
+        src = ("pub fn w() {\n    " + core + "(" + args_txt.replace(",", ", ") + ")\n}\n"
+               "fn " + core + "(a: u8) -> u8 {\n    write_atomic(settings_path, a)\n}\n")
+        try:
+            got = _rust_fn_body_following_core(src, 0, core, need)
+        except Fail:
+            return "red"
+        return "follow" if "write_atomic(settings_path" in got else "plain"
+    for _name, _core_x, _args_x, _want in [
+        ("병합기 감싸개 + 병합기 원문", "merge_desired_hooks_core_with", _ARGS_MERGE, "follow"),
+        ("재조정 감싸개 + 재조정 원문", "retune_registered_hook_timeouts_core", _ARGS_RETUNE, "follow"),
+        ("병합기 감싸개 + 재조정 원문(교차)", "merge_desired_hooks_core_with", _ARGS_RETUNE, "red"),
+        ("재조정 감싸개 + 병합기 원문(교차)", "retune_registered_hook_timeouts_core", _ARGS_MERGE, "red"),
+    ]:
+        _got = _xcore(_core_x, _args_x)
+        need(_got == _want, "계측 타당성 실패: core 별 허용 원문 대조 %s = %s (기대 %s)" % (_name, _got, _want))
     _decoy = _rust_fn_body_following_core("pub fn w() {\n" + _call + "\n}\n// fn merge_desired_hooks_core() { write_atomic(settings_path, a) }\n"
                                           + _bad_core, 0, _cc, need)
     need("std::fs::write(settings_path" in _decoy and "write_atomic(settings_path" not in _decoy,
          "계측 타당성 실패: 주석 속 가짜 core 정의를 이어 붙였다(진짜 정의 = 비원자 쓰기를 놓침)")
-    notes.append("위임 추적기 대조 28꼴 + 가짜 정의 1 통과(core 끝 주석·들여쓴 } 미끼·cfg 속성·사용자 매크로 인자·빈 슬라이스 인자 · 주석·문자열·raw·cr#·감싸개/헬퍼 쓰기·매크로·포인터·재바인딩·경로·허용 밖 인자·두 정의·매크로/impl 안 정의 = 비추적/적색 · 정상 3꼴 = 추적)")
+    notes.append("위임 추적기 대조 32꼴 + 가짜 정의 1 통과(r5 · 머리 문장 원문 정확 일치 4꼴 · core 끝 주석·들여쓴 } 미끼·cfg 속성·사용자 매크로 인자·빈 슬라이스 인자 · 주석·문자열·raw·cr#·감싸개/헬퍼 쓰기·매크로·포인터·재바인딩·경로·허용 밖 인자·두 정의·매크로/impl 안 정의 = 비추적/적색 · 정상 3꼴 = 추적)")
     need("write_atomic(settings_path" in mbody,
          "Rust 병합기가 원자 쓰기를 쓰지 않는다(반쪽 등록부 = 부트 발화 소실)")
     need("std::fs::write(settings" not in _code_lines(pk), "Rust 비원자 settings write 잔존")
@@ -3441,9 +3491,13 @@ def h_conc_3():
     # ★IG-23: **세 번째** Rust RMW writer — `retune_registered_hook_timeouts` 도 읽고 다시 쓴다.
     #   2026-09-05 최초 수리가 이것을 빠뜨렸다(writer 전수 색출로 발견). 목록으로 세지 말고
     #   **함수 본문마다** 핀한다 — 목록은 새 writer 가 생기면 조용히 낡는다.
+    #   ★1.1.22 hookdedupe: 본문이 주입형 `retune_registered_hook_timeouts_core` 로 옮겨졌다(맥에서 윈 꼴 재현 시험용) —
+    #   핀은 **RMW 가 실제로 있는 본문**을 보고, 공개 입구가 그 본문으로만 가는지도 함께 핀한다.
+    #   r5(907 권고 · master#670d011c): 공개 입구 → _core 위임을 병합기와 같은 도우미로 따라간다 = 감싸개 위임 인자도 허용 원문 정확 일치
+    #   (정리 전용 엄격 목록 자리에 완화 목록을 넘기면 적색).
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
     need(ri > 0, "Rust timeout 재조정기를 못 찾았다")
-    rbody = pk[ri:pk.find("\n}\n", ri)]
+    rbody = _rust_fn_body_following_core(pk, ri, "retune_registered_hook_timeouts_core", need)
     need("acquire_settings_lock(settings_path)" in rbody,
          "retune_registered_hook_timeouts 가 공용 락을 잡지 않는다(세 번째 RMW writer)")
     fr = _repo_file(os.path.join("src", "factory_reset.rs"))
@@ -11170,6 +11224,10 @@ def h_seed_u21():
     vbody = _rust_fn_body_following_core(pk, vi, "verify_desired_hooks_registered_core", need)
     need("hook_registered_with_timeout_in(" in vbody,
          "⊇ 게이트가 집행 축과 다른 판정을 쓴다(스큐가 남은 디스크를 '충족'으로 보고한다)")
+    # r6 · ②(master#7c13ef70 · codex 5R 3): 위임 인자가 `unwrap_or_default()`(거부 = 빈 글자)이므로 core 의 빈 소망 거름이 곧
+    #   거짓 「등록됨」 방지다 — 거름을 지운 사본은 여기서 적색(단위 시험 verify_refused_pack_path_is_missing_not_registered 와 짝).
+    need(re.search(r"if\s+desired\s*\.\s*is_empty\s*\(\s*\)\s*\{\s*return\s+true\s*;", vbody) is not None,
+         "⊇ 게이트 core 에 빈 소망 글자 거름이 없다(경로 거부 = 빈 글자가 `\"command\": \"\"` 와 같아 거짓 「등록됨」)")
     notes.append("Rust 2축 판정 + 교체 경로 + ⊇ 게이트 동축")
 
     # ── ⓓ 롤백은 **마스터 한 손잡이**로 닫힌다 ───────────────────────────────
@@ -11618,7 +11676,9 @@ def h_seed_4():
     #   — rotate 만 고정 길이라 취약했다. 동형화하면 창이 **넓어지므로 계약은 강화된다**(약화 아님):
     #   종전에는 팔 안에 있어도 4000자 밖이면 못 봤고, 이제는 팔 안이면 전부 본다.
     #   fallback: 다음 팔 이름이 바뀌어도 `esac` 까지는 반드시 팔 안이다(창이 사라져 공허해지지 않게).
-    ri = src.find("\n  rotate)")
+    # ★N10(TICKET=cysr-1122-v0154-low · 원작자 7bcf3feea): 역할 관문 case 에 `rotate)` 팔이 하나 더 생겼다(거절 문구) — 명령 팔은
+    #   파일 뒤쪽이라 rfind 로 잡는다(find 는 관문 팔을 잡아 launch 경유 단언이 엉뚱한 팔을 본다).
+    ri = src.rfind("\n  rotate)")
     need(ri > 0, "rotate 분기를 못 찾았다")
     rend = src.find("\n  reap)", ri)
     if rend < 0:
@@ -14259,7 +14319,7 @@ def h_timeout_u29():
     # ⓐ 얇은 집행기가 실재하고, 값을 올리는 **집행은 U-21 이 만든 교체 경로를 재사용**한다.
     need("pub fn retune_registered_hook_timeouts(" in pk, "timeout 재조정 집행기가 없다")
     ri = pk.find("pub fn retune_registered_hook_timeouts(")
-    rbody = pk[ri:pk.find("\n}\n", ri)]
+    rbody = _rust_fn_body_following_core(pk, ri, "retune_registered_hook_timeouts_core", need)   # r5: 위임 인자 허용 원문 포함
     need("raise_hook_timeout_in(" in rbody,
          "재조정이 U-21 교체 경로를 쓰지 않는다 — 같은 일을 하는 기구가 둘이 되면 계약이 갈린다")
     need("declared_timeout_for(h)" in rbody,

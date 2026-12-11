@@ -88,9 +88,9 @@ export function placePreedit(i: PreeditInput): PreeditPlace {
 }
 
 /** xterm DomRenderer 가 .xterm-screen 에 직접 쓰는 px 값(= cols×css.cell 폭) — 없으면 정수 반올림 clientWidth. */
-function screenPx(styleVal: string, fallback: number): number {
+function screenPx(styleVal: string, fallback: () => number): number {
   const v = parseFloat(styleVal);
-  return v > 0 ? v : fallback;
+  return v > 0 ? v : fallback(); // 대체값은 필요할 때만 잰다(강제 레이아웃 회피 · codex 코드 1R)
 }
 
 /** attachPreedit 이 쓰는 xterm 공개 API 의 최소 모양(시험·하네스에서 흉내 가능). */
@@ -147,8 +147,8 @@ export function attachPreedit(term: PreeditTerm, getText: () => string): { updat
       viewportY: b.viewportY,
       cols: term.cols,
       rows: term.rows,
-      cellW: screenPx(screen.style.width, screen.clientWidth) / term.cols,
-      cellH: screenPx(screen.style.height, screen.clientHeight) / term.rows,
+      cellW: screenPx(screen.style.width, () => screen.clientWidth) / term.cols,
+      cellH: screenPx(screen.style.height, () => screen.clientHeight) / term.rows,
     });
     if (!place.visible) {
       el.style.display = "none";
@@ -161,15 +161,19 @@ export function attachPreedit(term: PreeditTerm, getText: () => string): { updat
     const s = el.style;
     s.left = `${place.left}px`;
     s.top = `${place.top}px`;
-    s.minWidth = `${place.width}px`;
-    s.maxWidth = `${place.clip}px`; // 화면 오른쪽 끝에서 잘라냄(codex 1R minor)
+    // 화면 오른쪽 끝에서 잘라냄 — 너비 자체를 min(글자 폭, 남은 폭)으로(min-width 가 max-width 를 이기던 결함 · codex 코드 1R)
+    s.width = `${Math.min(place.width, place.clip)}px`;
     s.height = `${place.height}px`;
     s.lineHeight = `${place.height}px`;
     s.fontFamily = o.fontFamily ?? "";
     s.fontSize = o.fontSize ? `${o.fontSize}px` : "";
     s.fontWeight = o.fontWeight != null ? String(o.fontWeight) : "";
-    s.color = o.theme?.foreground ?? "#fff";
-    s.background = o.theme?.background ?? "#000";
+    // 색 = xterm 이 실제로 칠한 색(OSC 10/11 로 프로그램이 바꾼 색 포함 — options.theme 는 그것을 모른다 · codex 코드 1R).
+    //   전경 = DomRenderer 가 .xterm-rows 에 주입한 color · 배경 = Viewport 가 인라인으로 쓴 backgroundColor.
+    const rowsEl = screen.querySelector(".xterm-rows") as HTMLElement | null;
+    const vpBg = (term.element?.querySelector(".xterm-viewport") as HTMLElement | null)?.style.backgroundColor;
+    s.color = (rowsEl && getComputedStyle(rowsEl).color) || o.theme?.foreground || "#fff";
+    s.background = vpBg || o.theme?.background || "#000";
     s.display = "block";
   };
 

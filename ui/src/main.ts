@@ -7,6 +7,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { deptRegistryUnreadableNote, readDeptRegistry } from "./deptreg";
 import { RESTORE_UNCONFIRMED_TOAST_ID, followupConfirmedToast, followupEndToast, restoreDoneMaySweep, restoreDoneToast, restoreEventIsStale } from "./restoredone";
 import { imeStep, initialImeState, isHangulText, type ImeEvent } from "./ime";
+import { attachPreedit } from "./preedit";
 import { shellQuote } from "./shellquote";
 import { sanitizePaste } from "./pastesafe";
 import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateCsoSeat, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
@@ -3413,6 +3414,9 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     if (imeDbg) invoke("log_ime", { line: `[s${sid}] ${line}` }).catch(() => {});
   };
   let imeState = initialImeState();
+  // ★조합 글자 덧그리기(TICKET=cysr-hangul-preedit-1212 · preedit.ts): 아래 WKWebView 블록에서만 붙는다.
+  //   그리기만 한다 — 바이트·순서는 위 리듀서 그대로. pending 이 바뀔 수 있는 유일한 곳(applyIme) 뒤에 다시 놓는다.
+  let preedit: { update(): void } | null = null;
   const applyIme = (event: ImeEvent) => {
     const { state, actions } = imeStep(imeState, event);
     imeState = state;
@@ -3420,6 +3424,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
       if ("send" in a) sendRaw(a.send);
       else dbg(a.debug);
     }
+    preedit?.update();
   };
 
   // ★프로필 D 유출 감지(cys-neo, macOS 26.5.1 WKWebView): xterm의 Terminal._inputEvent가
@@ -3520,6 +3525,10 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
   const _ua = navigator.userAgent;
   const isWKWebView = /AppleWebKit/.test(_ua) && !/Chrome|Chromium|Edg\//.test(_ua);
   if (isWKWebView) {
+    // 맥 2벌식은 조합 이벤트가 없어 xterm 조합 표시가 안 켜진다(WebKit 274700 · xterm.js #6284) → 조합 중
+    // 음절(pending)을 커서 칸에 직접 그린다. 보기 칸(peek)은 입력이 PTY 로 안 가므로 그리지 않는다.
+    // 정리: 요소는 xterm 화면 안에, 구독은 term 이벤트라 term.dispose() 가 함께 거둔다.
+    preedit = attachPreedit(term, () => (peek ? "" : imeState.pending));
     const ta = term.textarea;
     if (ta) {
       // ★프로필 D 유출 표식: 'input'(inputType==='insertText' && 한글) 디스패치가 시작될 때

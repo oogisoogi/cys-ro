@@ -339,6 +339,7 @@ import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
 import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, PEEK_SCALE, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
+import { CALM_KEY, CALM_USAGE_OPEN_KEY, sidebarCalm } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208) 왼쪽 목록 간결하게(시안 A+) 깃발
 import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
@@ -5412,7 +5413,7 @@ function refreshSeatRows(): void {
     }
     const model = buildSeatRows(inputs);
     seatModels.set(ws.id, model);
-    paintSeatRows(seatHost(String(ws.id)), model, { onPick: (sid) => pickSeat(ws, sid) });
+    paintSeatRows(seatHost(String(ws.id)), model, { onPick: (sid) => pickSeat(ws, sid), calm: sidebarCalm(localStorage.getItem(CALM_KEY)) });
   }
   pruneSeatHosts((k) => k === "board" || workspaces.some((w) => String(w.id) === k || `n${w.id}` === k));
   syncSelection(); // (cysr-1119-s7 SEL-1) 다시 그린 좌석 줄·바뀐 작업공간에도 고른 표시를 맞춘다(서명에 포커스를 넣지 않음)
@@ -5464,9 +5465,12 @@ function paintStatusBoard(): void {
   // (1g · master#17b20312) 사용량 통합 — 둘째 줄 = 한도 한 줄(막대) · 펼치면 종전 사용량 칸(#ws-usage) 그 요소를 상황판 안에 그대로 담는다
   //   (그리기 = renderSidebarUsage 무변경 · 같은 정보 두 곳 0). 위치 = 위(목록 맨 위) / 아래(막대 맨 아래 고정 · 좌석 줄이 스크롤).
   const board = seatHost("board");
-  const open = boardOpen(localStorage.getItem(BOARD_OPEN_KEY));
-  const onToggle = () => { localStorage.setItem(BOARD_OPEN_KEY, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs) }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  // (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 = 펼침 열쇠를 따로 쓴다(종전 화면에서 펼쳐 둔 사람이 표와 펼침 칸에 같은 수를 두 번 보지 않게 · 기본 접힘).
+  const calm = sidebarCalm(localStorage.getItem(CALM_KEY));
+  const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
+  const open = boardOpen(localStorage.getItem(openKey));
+  const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
+  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);
@@ -6641,6 +6645,10 @@ function openThemePopover(anchor: HTMLElement) {
   for (const [v, t] of [["top", "위"], ["bottom", "아래"]]) { const o = document.createElement("option"); o.value = v; o.textContent = t; bpSel.appendChild(o); }
   bpSel.value = boardPos(localStorage.getItem(BOARD_POS_KEY));
   bpSel.addEventListener("change", () => { localStorage.setItem(BOARD_POS_KEY, bpSel.value); renderWsTabs(); }); boardPosRow.appendChild(bpSel);
+  // (TICKET=cysr-sidebar-a-plus-1208) 깃발 끄고 켜기 — 끄면 1.1.21 왼쪽 목록 그대로(재설치 없이 그 자리에서 다시 그림).
+  const calmRow = document.createElement("label"); calmRow.className = "theme-pop-row"; calmRow.textContent = "왼쪽 목록 간결하게";
+  const calmCb = document.createElement("input"); calmCb.type = "checkbox"; calmCb.checked = sidebarCalm(localStorage.getItem(CALM_KEY));
+  calmCb.addEventListener("change", () => { localStorage.setItem(CALM_KEY, calmCb.checked ? "1" : "0"); renderWsTabs(); }); calmRow.appendChild(calmCb);
   const groupTabsRow = document.createElement("label"); groupTabsRow.className = "theme-pop-row"; groupTabsRow.textContent = "묶음 탭";
   const gtCb = document.createElement("input"); gtCb.type = "checkbox"; gtCb.checked = groupTabs;
   gtCb.addEventListener("change", () => applyGroupTabs(gtCb.checked)); groupTabsRow.appendChild(gtCb);
@@ -6678,6 +6686,7 @@ function openThemePopover(anchor: HTMLElement) {
     applyTitleWeight(null); (titleWeightRow.querySelector("select") as HTMLSelectElement).value = "400";
     applyTitleColorRole(true); tcCb.checked = true;
     if (!groupTabs) applyGroupTabs(true); gtCb.checked = true;
+    if (localStorage.getItem(CALM_KEY) !== null) { localStorage.removeItem(CALM_KEY); calmCb.checked = sidebarCalm(null); renderWsTabs(); } // (A+) 기본값 = CALM_DEFAULT
     applyTermWeight(null); (termWeightRow.querySelector("select") as HTMLSelectElement).value = "400";
     applyMenuWeight(null); (menuWeightRow.querySelector("select") as HTMLSelectElement).value = "600";
     applyMenuScale(null); msInp.value = String(MENU_SCALE_DEFAULT_PCT);
@@ -6687,7 +6696,7 @@ function openThemePopover(anchor: HTMLElement) {
 
   // ① 글자·배경 — 종전 「테마」 항목 전부 그대로.
   const look = mkSection("look", "글자·배경");
-  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
+  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
     mkReset("이 구획만 기본값으로", resetLook));
 
   // ② 상단 단추 — 줄 = [≡ 끌기 손잡이] [이름] [▲] [▼] [켬/끔]. 목록의 위 → 아래 = 상단의 왼쪽 → 오른쪽.

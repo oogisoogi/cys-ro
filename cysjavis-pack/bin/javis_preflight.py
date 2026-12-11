@@ -1069,6 +1069,22 @@ def gate_state_dir_for_pack(pack=None):
         else os.path.join(root, "report_gate")
 
 
+def pack_is_dept_lane(pack=None):
+    """팩 폴더 이름이 pack-dept-<이름>(이름 1자 이상)인가 — Rust pack::dept_scope_of 와 같은 규칙
+    (빈 이름 pack-dept- = 불량 레인 = 본부 · gate_state_dir_for_pack 의 (.+) 도 본부 대장을 고른다).
+    is_dept_pack() 은 「기본 팩이 아니면 참」이라 CEO 팩까지 포함하므로 C16·C69 부서 예외엔 이것을 쓴다."""
+    base = os.path.basename(os.path.normpath(pack or pack_dir()))
+    return base.startswith("pack-dept-") and len(base) > len("pack-dept-")
+
+
+def is_gate_report_job(j):
+    """5분 보고 델타게이트 잡인가(C16 ② 형태 · C69 부서 예외 판정에 공용)."""
+    cmd = j.get("command")
+    return (isinstance(j.get("every_minutes"), int)
+            and j.get("action") == "command"
+            and isinstance(cmd, str) and "javis_report_gate.py" in cmd)
+
+
 def c03_fingerprint_path():
     """C03 상태 지문 원장 위치(스펙 v4 A6) — 기존 state 관용(~/.cys/state ·
     gate_state_dir_for_pack 과 동일 루트)을 따른다. base 팩 전용이다 — dept/CEO 팩은
@@ -4220,7 +4236,12 @@ class Preflight:
         except (OSError, ValueError) as e:
             self.add(cid, FAIL, "schedule.json 읽기/파싱 실패: %s (C06 먼저)" % e)
             return
-        jobs = data.get("jobs", [])
+        # ★구조 손상(최상위 객체 아님 · jobs 가 목록 아님 · 잡이 객체 아님)은 판정 불가 → FAIL 만 내고
+        #   --fix 도 쓰지 않는다(손상 파일을 덧쓰면 원본 증거가 사라진다 · 12-08 codex r2 ③ · 예외로 죽던 길).
+        jobs = data.get("jobs", []) if isinstance(data, dict) else None
+        if not isinstance(jobs, list) or not all(isinstance(x, dict) for x in jobs):
+            self.add(cid, FAIL, "schedule.json 구조 손상(최상위 객체·jobs 목록·잡 객체 아님) — C06 먼저")
+            return
         # 절대지침 "매 5분" — every_minutes는 5 이하만 충족(더 자주는 명세 이상, 더 길면 위반).
         # 5분 보고 체계는 두 형태를 허용한다(체계 존재 보장이 의도·형태는 확장):
         #   ①구 push 보고 잡: action=="push" to=="master" text|text_command (하위호환)
@@ -4233,10 +4254,7 @@ class Preflight:
                     and j.get("action") == "push" and j.get("to") == "master"
                     and (j.get("text") or j.get("text_command")))
 
-        def is_gate_report(j):
-            return (isinstance(j.get("every_minutes"), int)
-                    and j.get("action") == "command"
-                    and "javis_report_gate.py" in (j.get("command") or ""))
+        is_gate_report = is_gate_report_job
 
         def is_report(j):
             return is_push_report(j) or is_gate_report(j)
@@ -4274,12 +4292,24 @@ class Preflight:
             self.add(cid, PASS, "5분 보고 job 존재: %s (every_minutes=%s ≤5, %s)"
                      % (j.get("id"), j.get("every_minutes"), mode))
             return
-        if too_slow and not self.fix:
-            j = too_slow[0]
-            self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반"
-                     % (j.get("id"), j.get("every_minutes")))
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208): 부서 일정 시드
+        #   (javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다(부서마다
+        #   돌면 중복 보고). 여기서 요구하면 거짓 FAIL, --fix 면 뺀 잡을 되살린다 → 요구도 삽입도 않는다.
+        #   판정 = pack_is_dept_lane()(팩 폴더 이름 pack-dept-* · CEO 팩 제외).
+        #   예외는 「보고 잡이 아예 없음」 일 때만 — 보고 잡이 남아 있으면(주기 위반 포함) 주기·레인 검사 그대로.
+        if pack_is_dept_lane() and not any(is_report(x) for x in jobs):
+            self.add(cid, SKIP, "부서 팩 — 5분 보고 잡은 본부 소관(부서 시드가 일부러 뺌 · --fix 도 넣지 않음)")
             return
-        if self.fix:
+        # ★부서 레인에서는 --fix 가 일정을 바꾸지 않는다(12-08 codex r2 새 MAJOR): 남은 보고 잡이 6분
+        #   shadow 잡이면 아래 추가 갈래가 같은 id 5분 실배달 잡을 덧붙여 켰다. 판정(FAIL)은 그대로 낸다.
+        dept_lane = pack_is_dept_lane()
+        if too_slow and (not self.fix or dept_lane):
+            j = too_slow[0]
+            self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반%s"
+                     % (j.get("id"), j.get("every_minutes"),
+                        " (부서 팩 — --fix 는 일정을 바꾸지 않음)" if dept_lane else ""))
+            return
+        if self.fix and not dept_lane:
             # ★reviewer1 P1 교정: 보고 잡 전무 시 추가하는 잡은 구 push 보고 잡이 아니라 델타게이트
             #   잡(action:command)이다 — 구 push 잡 부활은 이 프로젝트가 제거하는 대상 그 자체다.
             jobs.append({
@@ -4296,6 +4326,8 @@ class Preflight:
             open(p, "w", encoding="utf-8").write(
                 json.dumps(data, ensure_ascii=False, indent=2))
             self.add(cid, FIXED, "5분 보고 job(owner-progress-gate-5min·델타게이트) 추가")
+        elif dept_lane:
+            self.add(cid, FAIL, "부서 팩 — 보고 잡 주기 이상(1~5분 아님) · --fix 는 일정을 바꾸지 않음")
         else:
             self.add(cid, FAIL, "5분 주기 master 보고 job 부재 — --fix로 추가 가능")
 
@@ -7495,6 +7527,28 @@ class Preflight:
         cid = "C69.gate-ledger"
         if self.skipped(cid):
             return
+        # ★부서 팩 예외(2026-12-08 · TICKET=c16-dept-pack-1208 · C16 과 같은 뿌리): 부서 시드가 게이트 잡을
+        #   빼므로 부서 레인엔 대장이 생기지 않는다 → 「대장 부재」 WARN 이 거짓. 게이트 잡이 없는 부서 팩만
+        #   SKIP 하고, 게이트 잡이 남아 있으면(옛 부서 일정) 대장 검사를 그대로 한다. 일정을 못 읽거나 구조가
+        #   깨졌으면(최상위 객체 아님·jobs 없음/목록 아님·잡이 객체 아님 · 잡 필드 손상 = action·command 가
+        #   있는데 문자열 아님 · every_minutes 가 있는데 정수 아님) 「잡 없음」 증거가 아니므로 검사 유지.
+        if pack_is_dept_lane():
+            try:
+                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8") as _f:
+                    _sched = json.load(_f)
+            except (OSError, ValueError):
+                _sched = None
+            _jobs = _sched.get("jobs") if isinstance(_sched, dict) else None
+            def _job_ok(j):
+                em = j.get("every_minutes")
+                return (isinstance(j, dict)
+                        and all(isinstance(j.get(k), str) for k in ("action", "command") if k in j)
+                        and ("every_minutes" not in j
+                             or (isinstance(em, int) and not isinstance(em, bool))))
+            if (isinstance(_jobs, list) and all(isinstance(j, dict) and _job_ok(j) for j in _jobs)
+                    and not any(is_gate_report_job(j) for j in _jobs)):
+                self.add(cid, SKIP, "부서 팩 — 게이트 잡 없음(부서 시드가 일부러 뺌) · 대장 검사 대상 아님")
+                return
         # pause 존중 — pause 중이면 대장 정체가 정상이므로 검사 자체를 건너뛴다(gate-check exit 4).
         cys = shutil.which("cys") or os.environ.get("CYS_BIN")
         if cys:

@@ -161,7 +161,7 @@ import {
   paneCtxRows,
   ctxLines,
   renderSignature,
-  rateAcctKey,
+  scopeHeader,
   scopedRates,
   sevClassFor,
   shortSocketTag,
@@ -173,7 +173,7 @@ import {
   type NamedReporterLike,
   type SurfaceLike,
 } from "./wsusage";
-import { MASTER_ACCT_NOTE, masterAccountKey, type MasterMarkerLike } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
+import { masterAccountKey, seatKeyIsBase, type MasterMarkerLike } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
 // (1.1.19 · cysr-1119-s10b AG4·AG5) 상담소 창·배지·아고라 단추는 화면에서 뺐다 — 남은 것 = 「자동 보고」 켜기/끄기 줄(화면 설정) · 첫 안내 창.
 import {
   AUTO_COPY,
@@ -678,8 +678,7 @@ async function refreshUsageAccounts() {
 /** 좌석 캐시 작성처의 `${sock}#${sid}` 는 기본 소켓(undefined)을 그대로 문자열화한다. (TICKET=cysr-master-account-badge-1212) */
 function currentMasterAccountKey(): string | null {
   return masterAccountKey(accountsCache, masterMarker, [...seatAccts].map(([key, sig]) => {
-    const sock = key.slice(0, key.lastIndexOf("#"));
-    return { ...sig, base: (sock === String(undefined) ? DEFAULT_SOCKET_KEY : sock) === DEFAULT_SOCKET_KEY };
+    return { ...sig, base: seatKeyIsBase(key, DEFAULT_SOCKET_KEY) };
   }), Date.now(), SIG_STALE_MS_UI);
 }
 
@@ -781,16 +780,10 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
         curScope = scope;
         const sh = document.createElement("div");
         sh.className = `wsu-scope${liveScopes.has(scope) ? "" : " dead"}`;
-        const tag = shortSocketTag(r.socket);
-        // ★계정 라벨이 있으면 그것을 쓴다 — 같은 claude 계정이 둘일 때 「claude」만으로는
-        //   두 블록이 구별되지 않는다. 라벨이 없으면(surface 유래) 종전대로 에이전트 이름만.
-        const who = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
-        sh.textContent = tag ? `${who} · ${tag}` : who;
-        sh.title = `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
-        if (showScope && masterKey !== null && rateAcctKey(r) === masterKey) {
-          sh.classList.add("master");
-          sh.title = `${MASTER_ACCT_NOTE}\n${sh.title}`;
-        }
+        const header = scopeHeader(r, showScope, masterKey);
+        sh.textContent = header.text;
+        sh.title = header.title;
+        if (header.master) sh.classList.add("master");
         frag.appendChild(sh);
       }
       const row = document.createElement("div");

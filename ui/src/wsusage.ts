@@ -5,6 +5,8 @@
 // 집계·정렬·신선도 판정은 DOM 없이 회귀 테스트할 수 있어야 하므로 전부 이 모듈에 둔다
 // (ccscale.ts·wsbar.ts와 같은 분리 관례).
 
+import { MASTER_ACCT_NOTE } from "./masteracct";
+
 // 관측치가 낡았다고 보는 경계. renderUsage(pane 배지)와 **같은 값을 써야 한다** —
 // 두 표면이 다른 문턱을 쓰면 같은 페인이 한쪽에선 stale, 한쪽에선 정상으로 보인다.
 export const USAGE_STALE_SECS = 120;
@@ -593,6 +595,16 @@ export function sourceGrade(source: string): { mark: string; title: string } {
 /** 계정 저장소 유래 행만 계정 키가 확정된다. (TICKET=cysr-master-account-badge-1212) */
 export function rateAcctKey(r: RateRow): string | null {
   return r.socket === "" && r.accountId.length > 0 ? `${r.agent}:${r.accountId}` : null;
+}
+
+/** 범위 머리표의 글자·말풍선·master 여부를 함께 정한다. (TICKET=cysr-master-account-badge-1212) */
+export function scopeHeader(r: RateRow, showScope: boolean, masterKey: string | null): { text: string; title: string; master: boolean } {
+  const tag = shortSocketTag(r.socket);
+  const who = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
+  const text = tag ? `${who} · ${tag}` : who;
+  const title = `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
+  const master = showScope && masterKey !== null && rateAcctKey(r) === masterKey;
+  return { text, title: master ? `${MASTER_ACCT_NOTE}\n${title}` : title, master };
 }
 
 // ── 렌더 서명(codex [Medium] 수리 · 2R 재수리) — 값이 안 변하면 DOM을 다시 만들지 않는다.

@@ -190,7 +190,10 @@ describe("표식 사유와 좌석 키 경계를 지킨다 (TICKET=cysr-master-ac
   test("좌석 키는 마지막 구분자 앞의 본부 소켓만 허용한다 (TICKET=cysr-master-account-badge-1212)", () => {
     for (const value of ["undefined#12", `${DEFAULT}#12`]) expect(seatKeyIsBase(value, DEFAULT)).toBe(true);
     for (const value of ["/tmp/dept.sock#12", "#12", "12", "", "/a#b/x.sock#3"]) expect(seatKeyIsBase(value, DEFAULT)).toBe(false);
-    expect(seatKeyIsBase("#12", "")).toBe(false);
+    expect(seatKeyIsBase("#12", "")).toBe(true); // 실제 DEFAULT_SOCKET_KEY = "" — 빈 앞부분 = 본부(옛 인라인 식과 같음)
+    expect(seatKeyIsBase("undefined#12", "")).toBe(true);
+    expect(seatKeyIsBase("/tmp/dept.sock#12", "")).toBe(false);
+    expect(seatKeyIsBase("12", "")).toBe(false);
     expect(seatKeyIsBase("/a#b/x.sock#3", "/a#b/x.sock")).toBe(true);
   });
 });

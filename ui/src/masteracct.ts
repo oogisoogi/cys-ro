@@ -11,7 +11,7 @@ const profileName = (v: unknown): string | null => typeof v === "string" ? v.tri
 /** 좌석 키의 마지막 구분자 앞이 본부 소켓인지 판정한다. (TICKET=cysr-master-account-badge-1212) */
 export function seatKeyIsBase(key: string, defaultSocketKey: string): boolean {
   const end = key.lastIndexOf("#");
-  if (end <= 0) return false;
+  if (end < 0) return false; // 빈 앞부분은 defaultSocketKey 가 "" 일 때만 본부(옛 인라인 식과 같은 판정)
   const sock = key.slice(0, end);
   return sock === "undefined" || sock === defaultSocketKey;
 }

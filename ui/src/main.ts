@@ -314,6 +314,7 @@ import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (c
 import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
 import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
 import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
+import { stickToBottom } from "./views/judge/scroll"; // (cysr-1123-peek-d1) 보기 칸 맨 아래 붙음 = 대화 목록과 같은 48px 문턱
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -4494,6 +4495,10 @@ interface PeekOpen {
   scale: HTMLElement;
   ro: ResizeObserver | null;
   onClosed: (reason: string) => void;
+  /** (cysr-1123-peek-d1) 칸(.cv-peek-body)이 맨 아래에 붙어 있는가 — 사람이 위로 올려 두면 false(배율 다시 재도 위치를 지킨다) */
+  stick: boolean;
+  /** 칸 스크롤 듣기 해제(closePeek) */
+  offScroll: (() => void) | null;
 }
 let peekState: PeekOpen | null = null;
 /** 보기 칸 좌석 번호(setFocus 첫 줄이 본다 · peekState 와 함께만 바뀜) */
@@ -4521,7 +4526,7 @@ function peekFit(st: PeekOpen, tries: number): void {
   const h = screen?.offsetHeight ?? 0;
   const inner = st.box.parentElement?.clientWidth ?? 0;
   const fs = Number(st.rt.term.options.fontSize);
-  // (D①) 키우기 높이 상한 = 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 맨 아래 최신 출력이 칸 밖으로 밀리지 않게(peek.ts peekScale)
+  // 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 배율이 아니라 「칸이 세로로 스크롤되는가(vscroll)」 만 정한다(cysr-1123-peek-d1 · peek.ts peekScale)
   const bodyEl = st.box.parentElement?.parentElement ?? null;
   const pad = bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingTop) + parseFloat(getComputedStyle(bodyEl).paddingBottom) : NaN;
   const innerH = bodyEl ? bodyEl.clientHeight - (Number.isFinite(pad) ? pad : 0) : NaN;
@@ -4537,10 +4542,13 @@ function peekFit(st: PeekOpen, tries: number): void {
   st.scale.style.width = `${w}px`;
   st.scale.style.height = `${h}px`;
   st.scale.style.transform = r.k === 1 ? "" : `scale(${r.k})`;
-  st.box.style.width = `${Math.ceil(w * r.k)}px`;
+  // (cysr-1123-peek-d1) 칸 폭에 꽉 맞춘 배율이면 올림 1px 이 가로 스크롤을 만들지 않게 칸 폭에서 자른다
+  st.box.style.width = `${r.scroll ? Math.ceil(w * r.k) : Math.min(Math.ceil(w * r.k), inner)}px`;
   st.box.style.height = `${Math.ceil(h * r.k)}px`;
   st.box.classList.toggle("peek-scroll", r.scroll);
   st.box.dataset.k = r.k.toFixed(3);
+  // (cysr-1123-peek-d1) 키운 터미널이 칸보다 높으면 맨 아래(최신 출력)에 붙인다 — 사람이 위로 올려 둔 동안은 위치를 지킨다
+  if (r.vscroll && st.stick && bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
 }
 /** 보기 칸 열기 — host = 대화 화면 보기 칸의 터미널 자리. 본부 좌석(socket 없음)만. */
 async function openPeek(sid: number, host: HTMLElement, onClosed: (reason: string) => void): Promise<"ok" | "nosize" | "gone" | "busy"> {
@@ -4626,7 +4634,15 @@ async function openPeek(sid: number, host: HTMLElement, onClosed: (reason: strin
   scale.append(rt.termHost);
   box.append(scale);
   host.replaceChildren(box);
-  const st: PeekOpen = { key, sid, socket, rt, made, gen: paneGen.get(key) ?? 0, box, scale, ro: null, onClosed };
+  const st: PeekOpen = { key, sid, socket, rt, made, gen: paneGen.get(key) ?? 0, box, scale, ro: null, onClosed, stick: true, offScroll: null };
+  const body = host.parentElement; // .cv-peek-body — 세로 스크롤 상자(views/chat/peek.ts)
+  if (body) {
+    const onScroll = () => {
+      if (peekState === st) st.stick = stickToBottom(body);
+    };
+    body.addEventListener("scroll", onScroll, { passive: true });
+    st.offScroll = () => body.removeEventListener("scroll", onScroll);
+  }
   peekState = st;
   peekSid = sid;
   peekStats.opens++;
@@ -4658,6 +4674,7 @@ function closePeek(reason: PeekCloseReason | string): void {
   // (1.1.21 Q) 윈 현장 「Flow 입력 뒤 보기 칸이 닫힌다」 — 까닭을 앱 로그(~/.cys/cc-open.log · 기존 UI 로그 통로)에 1줄. esc·button = 사람 · 그 밖 = 앱.
   void invoke("log_cc_open", { line: `${new Date().toISOString()} peek-close reason=${reason} sid=${st.sid}` }).catch(() => {});
   st.ro?.disconnect();
+  st.offScroll?.();
   if (peekTimer !== undefined) {
     clearTimeout(peekTimer);
     peekTimer = undefined;

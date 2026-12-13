@@ -17,6 +17,8 @@ B 런타임 있던 좌석(작업 화면으로 시작 → 대화 화면)
   ④ 작업 화면에서 그 좌석 키 입력 → send_input 1(되살아남)
   ⑤ 「작업 화면에서 크게」 → 작업 화면 · 그 좌석 포커스 + 좌석 줄 선택 표시
 C 윈 휠 번역(Windows UA · 대체 화면 + 1003) — 대조: 작업 화면 휠 = send_input 1 · 보기 칸 휠 = 0 · 막은 계수 +1
+E (cysr-1123-peek-d1) 1024×768 · 좁은 좌석(36열) — 칸보다 높은 좌석(60행)도 낮은 좌석(20행 · 대조군)과 같은 배율(글자 18px 상한) · 글 폭 ÷ 칸 안쪽 폭 ≥ 0.55 ·
+  맨 아래 줄(최신 출력) 칸 안 · 가로 스크롤 0 · 새 출력 따라감 · 위로 올려 두면 안 따라감 · resize_surface 0
 실행: CHROME_PATH=<chrome-headless-shell> cys run -- <playwright python3> ui/e2e/peek_gate.py
 """
 import base64
@@ -64,6 +66,7 @@ SIZE_SHIM = r"""
     if (cmd === 'resize_surface') sizes[a.surfaceId] = { rows: a.rows, cols: a.cols };
     if (cmd === 'attach_surface' && (window.__ATTACH_FAIL ?? 0) > 0) { window.__ATTACH_FAIL--; window.__INVOKES.push([Date.now(), 'attach_fail', JSON.stringify(a)]); return Promise.reject(new Error('sim attach fail')); }
     if (cmd === 'start_surface_stream' && window.__HOLD_START && (window.__HOLD_START === true || window.__HOLD_START === a.surfaceId)) { window.__INVOKES.push([Date.now(), cmd, JSON.stringify(a)]); return new Promise((res) => (window.__RELEASE_START = res)).then(() => ({ stream_gen: 7, history: { status: 'ok', rows: 0 } })); }
+    if (cmd === 'list_surfaces' && window.__SEAT_SIZE) return prev(cmd, args).then((r) => ({ ...r, surfaces: (r.surfaces || []).map((x) => window.__SEAT_SIZE[x.surface_id] ? { ...x, size: window.__SEAT_SIZE[x.surface_id] } : x) })); // (cysr-1123-peek-d1) 좌석 PTY 크기 지정(E)
     if (cmd === 'list_dir') { const go = () => [{ name: 'report.md', is_dir: false }]; return window.__HOLD_LISTDIR ? new Promise((res) => (window.__RELEASE_LISTDIR = () => res(go()))) : Promise.resolve(go()); }
     if (cmd === 'list_surfaces' && window.__PEEK_HOLD) return new Promise((res) => (window.__PEEK_RELEASE = res)).then(() => prev(cmd, args)).then((r) => ({ ...r, surfaces: (r.surfaces || []).map((x) => sizes[x.surface_id] ? { ...x, size: sizes[x.surface_id] } : x) }));
     if (cmd === 'list_surfaces') return prev(cmd, args).then((r) => ({ ...r, surfaces: (r.surfaces || []).map((x) => sizes[x.surface_id] ? { ...x, size: sizes[x.surface_id] } : x) }));
@@ -89,7 +92,7 @@ def main() -> int:
         exe = os.environ.get("CHROME_PATH")
         br = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
 
-        def page(view: str, width: int = 1280, height: int = 800, ua: "str | None" = None):
+        def page(view: str, width: int = 1280, height: int = 800, ua: "str | None" = None, init: "str | None" = None):
             ctx = br.new_context(viewport={"width": width, "height": height}, **({"user_agent": ua} if ua else {}))
             ctx.clock.install(time=T0)
             ctx.clock.pause_at(datetime(2026, 11, 17, 10, 0, 1, tzinfo=timezone.utc))
@@ -100,6 +103,8 @@ def main() -> int:
             pg.add_init_script(CHAT_SHIM)
             pg.add_init_script(rail_shim)
             pg.add_init_script(SIZE_SHIM)
+            if init:
+                pg.add_init_script(init)
             if view == "chat":
                 pg.add_init_script("localStorage.setItem('cys-view', JSON.stringify({ v: 1, id: 'chat', decidedBy: 'user' }))")
             pg.goto(url)
@@ -397,6 +402,58 @@ def main() -> int:
         check(n(pg, "send_input") == s0 and st(pg)["stats"]["drops"].get("inject", 0) == d0 + 1 and any("삽입 안 함" in t for t in toasts), f"M3 경로 확인 대기 뒤 보기 칸 좌석 → send_input 0 · inject 계수 +1 · 안내 토스트 {[t[:30] for t in toasts]}")
         check(not errs, f"D 페이지 오류 0 {errs[:2]}")
         ctx.close()
+
+        # ── E. (cysr-1123-peek-d1) 1024×768 좁은 좌석 배율 · 맨 아래 붙임 ─────────────────
+        print("== E. 1024×768 · 36열 좌석 — 높은 좌석(60행) vs 낮은 좌석(20행 · 대조군)")
+        GEO = r"""() => { const host = document.querySelector('.cv-peek-host'); const body = document.querySelector('.cv-peek-body');
+          const scr = document.querySelector('.cv-peek-host .xterm-screen'); const rows = [...document.querySelectorAll('.cv-peek-host .xterm-rows > div')];
+          const last = rows[rows.length - 1]; const lr = last.getBoundingClientRect(); const br = body.getBoundingClientRect();
+          return { k: Number(document.querySelector('.cv-peek-box').dataset.k), ratio: scr.getBoundingClientRect().width / host.clientWidth,
+            hScroll: body.scrollWidth > body.clientWidth, last: last.textContent.trim().slice(0, 4), lastIn: lr.top >= br.top - 0.5 && lr.bottom <= br.bottom + 0.5,
+            top: Math.round(body.scrollTop), fs: window.__cysPeek.info().fontSize }; }"""
+
+        def emit_lines(pg, a: int, b: int) -> None:
+            t = "".join(("\r\n" if j > 1 else "") + "L%03d " % j + "x" * 20 for j in range(a, b + 1))
+            pg.evaluate("(s) => window.__emit('sim-out-4', s)", base64.b64encode(t.encode()).decode())
+            for _ in range(5):
+                pg.clock.run_for(100)
+
+        ek = {}
+        for rows in (20, 60):
+            ctx, pg, errs = page("chat", 1024, 768, init=f"window.__SEAT_SIZE = {{ 4: {{ rows: {rows}, cols: 36 }} }};")
+            r0 = n(pg, "resize_surface")
+            open_single(pg)
+            emit_lines(pg, 1, 200)
+            g = pg.evaluate(GEO)
+            ek[rows] = g["k"]
+            tag = "높은 좌석 60행" if rows == 60 else "낮은 좌석 20행(대조군)"
+            check(g["ratio"] >= 0.55 and not g["hScroll"] and g["lastIn"] and g["last"] == "L200", f"E {tag}: 글 폭 비 {g['ratio']:.3f} ≥ 0.55 · 가로 스크롤 0({g['hScroll']}) · 맨 아래 줄 {g['last']} 칸 안({g['lastIn']}) · k {g['k']}")
+            check(abs(g["fs"] * g["k"] - 18) < 0.01, f"E {tag}: 배율 뒤 글자 = 상한 18px ({g['fs']} × {g['k']})")
+            pg.screenshot(path=str(OUT / f"e-1024-{rows}rows.png"))
+            if rows == 60:
+                emit_lines(pg, 201, 220)
+                f = pg.evaluate(GEO)
+                check(f["lastIn"] and f["last"] == "L220", f"E 높은 좌석: 새 출력 → 맨 아래 따라감(마지막 줄 {f['last']} 칸 안 {f['lastIn']} · scrollTop {f['top']})")
+                pg.evaluate("() => { const b = document.querySelector('.cv-peek-body'); b.scrollTop = 0; b.dispatchEvent(new Event('scroll')); }")
+                pg.clock.run_for(100)
+                emit_lines(pg, 221, 230)
+                pg.set_viewport_size({"width": 1024, "height": 760})  # 배율 다시 재기(ResizeObserver)
+                for _ in range(5):
+                    pg.clock.run_for(100)
+                u = pg.evaluate(GEO)
+                check(u["top"] == 0 and not u["lastIn"], f"E 높은 좌석: 위로 올려 둠 → 새 출력·다시 재기에도 위치 지킴(scrollTop {u['top']} · 맨 아래 줄 칸 밖 {not u['lastIn']})")
+                pg.evaluate("() => { const b = document.querySelector('.cv-peek-body'); b.scrollTop = b.scrollHeight; b.dispatchEvent(new Event('scroll')); }")
+                pg.clock.run_for(100)
+                for (vw, vh) in ((1600, 900), (1024, 768)):
+                    pg.set_viewport_size({"width": vw, "height": vh})
+                    for _ in range(5):
+                        pg.clock.run_for(100)
+                    z = pg.evaluate(GEO)
+                    check(z["lastIn"] and not z["hScroll"] and abs(z["k"] - ek[60]) < 0.001, f"E 높은 좌석: 창 {vw}×{vh} → 배율 {z['k']} · 맨 아래 줄 칸 안 {z['lastIn']} · 가로 스크롤 0({z['hScroll']})")
+            check(n(pg, "resize_surface") == r0, f"E {tag}: resize_surface 0 ({n(pg, 'resize_surface') - r0})")
+            check(not errs, f"E {tag}: 페이지 오류 0 {errs[:2]}")
+            ctx.close()
+        check(ek[60] == ek[20], f"E 높은 좌석 k {ek[60]} = 낮은 좌석(대조군) k {ek[20]} — 높이로 배율이 갈리지 않음")
 
         # ── C. 윈 휠 번역(Windows UA) ──────────────────────────────────────
         print("== C. 윈 휠 번역 — 작업 화면(대조) vs 보기 칸")

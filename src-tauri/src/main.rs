@@ -9580,8 +9580,8 @@ mod tests {
     #[test]
     fn master_marker_valid_and_home_relative() {
         for profile in [".claude-acct3", ".cys/claude"] {
-            let raw = master_marker_sample(&format!("/Users/a/{profile}"));
-            assert_eq!(master_marker_verdict(&raw, Some(std::path::Path::new("/Users/a")), 1010.0, &|pid| {
+            let raw = master_marker_sample(&format!("/Users/user/a/{profile}"));
+            assert_eq!(master_marker_verdict(&raw, Some(std::path::Path::new("/Users/user/a")), 1010.0, &|pid| {
                 assert_eq!(pid, 42);
                 Some(999.0)
             }), json!({"valid": true, "profile": profile}));
@@ -9590,14 +9590,14 @@ mod tests {
 
     #[test]
     fn master_marker_pid_dead() {
-        assert_eq!(master_marker_verdict(&master_marker_sample("/Users/a/.claude"), None, 1010.0, &|_| None), json!({"valid": false, "reason": "pid_dead"}));
+        assert_eq!(master_marker_verdict(&master_marker_sample("/Users/user/a/.claude"), None, 1010.0, &|_| None), json!({"valid": false, "reason": "pid_dead"}));
     }
 
     #[test]
     fn master_marker_pid_reused_and_boundary() {
-        let raw = master_marker_sample("/Users/a/.claude");
+        let raw = master_marker_sample("/Users/user/a/.claude");
         assert_eq!(master_marker_verdict(&raw, None, 1010.0, &|_| Some(1002.001)), json!({"valid": false, "reason": "pid_reused"}));
-        assert_eq!(master_marker_verdict(&raw, None, 1010.0, &|_| Some(1002.0)), json!({"valid": true, "profile": "/Users/a/.claude"}));
+        assert_eq!(master_marker_verdict(&raw, None, 1010.0, &|_| Some(1002.0)), json!({"valid": true, "profile": "/Users/user/a/.claude"}));
     }
 
     #[test]
@@ -9607,7 +9607,7 @@ mod tests {
 
     #[test]
     fn master_marker_missing_or_bad_fields() {
-        let good: Value = serde_json::from_str(&master_marker_sample("/Users/a/.claude")).unwrap();
+        let good: Value = serde_json::from_str(&master_marker_sample("/Users/user/a/.claude")).unwrap();
         for field in ["config_dir", "pid", "written_at"] {
             let mut missing = good.clone();
             missing.as_object_mut().unwrap().remove(field);
@@ -9632,21 +9632,21 @@ mod tests {
 
     #[test]
     fn master_marker_written_at_future() {
-        let mut marker: Value = serde_json::from_str(&master_marker_sample("/Users/a/.claude")).unwrap();
+        let mut marker: Value = serde_json::from_str(&master_marker_sample("/Users/user/a/.claude")).unwrap();
         marker["written_at"] = json!(1070.001);
         assert_eq!(master_marker_verdict(&marker.to_string(), None, 1010.0, &|_| None), json!({"valid": false, "reason": "bad_fields"}));
         marker["written_at"] = json!(1070.0);
-        assert_eq!(master_marker_verdict(&marker.to_string(), None, 1010.0, &|_| Some(999.0)), json!({"valid": true, "profile": "/Users/a/.claude"}));
+        assert_eq!(master_marker_verdict(&marker.to_string(), None, 1010.0, &|_| Some(999.0)), json!({"valid": true, "profile": "/Users/user/a/.claude"}));
     }
 
     #[test]
     fn master_marker_outside_home_and_trailing_slash() {
-        let home = Some(std::path::Path::new("/Users/a"));
+        let home = Some(std::path::Path::new("/Users/user/a"));
         for (dir, profile) in [
             ("/opt/claude", "/opt/claude"),
             ("/opt/claude///", "/opt/claude"),
-            ("/Users/a/.cys/claude///", ".cys/claude"),
-            ("/Users/ab/x", "/Users/ab/x"),
+            ("/Users/user/a/.cys/claude///", ".cys/claude"),
+            ("/Users/user/ab/x", "/Users/user/ab/x"),
         ] {
             assert_eq!(master_marker_verdict(&master_marker_sample(dir), home, 1010.0, &|_| Some(999.0)), json!({"valid": true, "profile": profile}));
         }
@@ -9654,8 +9654,8 @@ mod tests {
 
     #[test]
     fn master_marker_config_dir_is_home() {
-        for dir in ["/Users/a", "/Users/a/"] {
-            assert_eq!(master_marker_verdict(&master_marker_sample(dir), Some(std::path::Path::new("/Users/a")), 1010.0, &|_| panic!("빈 상대 경로 거부")), json!({"valid": false, "reason": "bad_fields"}));
+        for dir in ["/Users/user/a", "/Users/user/a/"] {
+            assert_eq!(master_marker_verdict(&master_marker_sample(dir), Some(std::path::Path::new("/Users/user/a")), 1010.0, &|_| panic!("빈 상대 경로 거부")), json!({"valid": false, "reason": "bad_fields"}));
         }
     }
 
@@ -17781,6 +17781,11 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
             "maybe_macos_onboard",
             "onboard_init_pack",
             "maybe_windows_onboard",
+            // ★1.1.23(TICKET=cysr-1123-scope-1213 · master#6eff2f51): master 계정 표식 판독 2 — 호출부 전부가 같은 macOS cfg 안이라
+            //   짝이 맞는다(제품 호출 = master_account_marker 의 `#[cfg(target_os = "macos")]` 블록 1곳 · 나머지 = 각자
+            //   `#[cfg(target_os = "macos")]` 가 붙은 시험 8개 · git grep -w 로 확인 · 비-macOS 는 같은 명령이 unsupported_os 를 돌려줌).
+            "master_process_start",
+            "master_marker_read",
         ];
 
         // ★MINOR-4(2026-08-25 7R) **`fn` 만 보던 스캐너를 아이템 전반으로 넓힌다.**

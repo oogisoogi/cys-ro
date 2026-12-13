@@ -16,6 +16,9 @@ pub enum Class {
     Transient,
     /// 실패가 아님(결과 코드 · 판정 코드).
     NotAFailure,
+    /// ★1.1.23 ③: 사람 몫(팩 병합 대기 등) — 보류여도 실패 칸을 남겨 같은 릴리스를 틱마다 다시 받지 않게 하고, 포기(영구)로 가지 않는다
+    /// (사람이 병합하면 다음 시도에서 풀린다) · 백오프 6h·12h·24h·48h 뒤 48h 고정([`human_backoff_after`]).
+    HumanWait,
 }
 
 pub fn classify(code: ErrCode) -> Class {
@@ -29,6 +32,8 @@ pub fn classify(code: ErrCode) -> Class {
         FeedExpired | FeedReplay | ClockSuspect | DiskLow | NoRollbackAsset | TxnBusy | RotateFailed | VerifyFailed
         | WinLaunchBlocked | WinInstallerFailed | WinSacOn | WinTaskRefused | RecoverAgentMissing | MacSwapUnsupported
         | MacAppsNotWritable => Class::Transient,
+        // ★1.1.23 ③: 사람 몫 = 영구 아님 · 일시처럼 포기하지도 않음
+        PackPlanHuman => Class::HumanWait,
         // 결과·상태 코드(실패 기록 대상 아님)
         Ok | RollbackOk | RollbackFailed | RollbackBlocked | JournalCorrupt | RecoverAnomaly | InstalledRevoked => {
             Class::NotAFailure
@@ -47,11 +52,17 @@ pub fn backoff_after(count: u32) -> Option<u64> {
     BACKOFF_SECS.get(count as usize - 1).copied()
 }
 
+/// ★1.1.23 ③: 사람 몫 백오프 — 일시 표와 같되 4회를 넘으면 마지막 칸(48h) 고정(None = 포기 없음).
+pub fn human_backoff_after(count: u32) -> u64 {
+    backoff_after(count).unwrap_or(BACKOFF_SECS[BACKOFF_SECS.len() - 1])
+}
+
 /// 지금 이 릴리스를 시도해도 되는가 — 영구 = 절대 아니오 · 일시 = 마지막 실패 뒤 경과 ≥ 백오프 · 4회 초과 = 아니오.
 pub fn may_retry(class: Class, count: u32, elapsed_since_last_failure: u64) -> bool {
     match class {
         Class::Permanent => false,
         Class::NotAFailure => true,
+        Class::HumanWait => elapsed_since_last_failure >= human_backoff_after(count),
         Class::Transient => match backoff_after(count) {
             Some(b) => elapsed_since_last_failure >= b,
             None => false,

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-/// §3-12 고정 사전 — 37개(순서 = 설계 문서 나열 순서 그대로).
+/// §3-12 고정 사전 — 38개(순서 = 설계 문서 나열 순서 그대로 · ★1.1.23 `PackPlanHuman` 1개 추가 = `Ok` 바로 앞).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrCode {
     FeedSigBad,
@@ -46,12 +46,15 @@ pub enum ErrCode {
     JournalCorrupt,
     RecoverAnomaly,
     PackMinBinaryEmpty,
+    /// ★1.1.23 ③(TICKET=cysr-1123-autoupdate-flagoff-1214): S2 stage 새 판의 `pack-plan --auto` rc 4(자동 허용 밖 = 차단·강제 치유·
+    /// 3-way·`.new` 병치 = 사람 몫) — 종전엔 `BuildInfoMismatch`(영구 격리)로 묶였다. 분류 = 사람 몫(`failures::Class::HumanWait`).
+    PackPlanHuman,
     Ok,
 }
 
 impl ErrCode {
     /// 사전 전체(시험·문서 대조용 — 설계 §3-12 나열 순서).
-    pub const ALL: [ErrCode; 37] = [
+    pub const ALL: [ErrCode; 38] = [
         ErrCode::FeedSigBad,
         ErrCode::FeedExpired,
         ErrCode::FeedReplay,
@@ -88,6 +91,7 @@ impl ErrCode {
         ErrCode::JournalCorrupt,
         ErrCode::RecoverAnomaly,
         ErrCode::PackMinBinaryEmpty,
+        ErrCode::PackPlanHuman,
         ErrCode::Ok,
     ];
 
@@ -130,6 +134,7 @@ impl ErrCode {
             ErrCode::JournalCorrupt => "journal_corrupt",
             ErrCode::RecoverAnomaly => "recover_anomaly",
             ErrCode::PackMinBinaryEmpty => "pack_min_binary_empty",
+            ErrCode::PackPlanHuman => "pack_plan_human",
             ErrCode::Ok => "ok",
         }
     }
@@ -201,7 +206,7 @@ pub fn clip(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// 사전 = 설계 §3-12 나열 그대로(37개 · 순서 포함). 설계 문서의 문자열을 여기 그대로 박아 대조한다 —
+    /// 사전 = 설계 §3-12 나열 그대로(38개 · 순서 포함 · ★1.1.23 `pack_plan_human` 추가 — 설계 §3-12 문면 1낱말 개정 대상). 설계 문서의 문자열을 여기 그대로 박아 대조한다 —
     /// 코드를 하나 더하거나 이름을 바꾸면 이 시험이 적색이다(「고정 사전」 계약).
     #[test]
     fn dictionary_is_design_3_12_verbatim() {
@@ -214,7 +219,7 @@ mod tests {
             update.recover_agent_missing · update.txn_busy · update.build_info_mismatch · update.no_rollback_asset · \
             update.disk_low · update.clock_suspect · update.rotate_failed · update.verify_failed · \
             update.rollback_ok · update.rollback_failed · update.rollback_blocked · update.journal_corrupt · \
-            update.recover_anomaly · update.pack_min_binary_empty · update.ok";
+            update.recover_anomaly · update.pack_min_binary_empty · update.pack_plan_human · update.ok";
         let want: Vec<&str> = design.split('·').map(|s| s.trim()).collect();
         let got: Vec<String> = ErrCode::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(got, want);

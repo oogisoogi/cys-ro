@@ -327,6 +327,7 @@ fn run_inner(json_out: bool, hooks: &check::Hooks) -> i32 {
                     to_version: String::new(),
                     force_permanent: false,
                     detail: String::new(),
+                    fail_detail: String::new(),
                     notes_ko: None,
                 };
                 super::notify::apply(m, &o, &format!("installed_revoked:{seq}"), super::clock::wall_now(), None);

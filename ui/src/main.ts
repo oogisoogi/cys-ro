@@ -7,6 +7,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { deptRegistryUnreadableNote, readDeptRegistry } from "./deptreg";
 import { RESTORE_UNCONFIRMED_TOAST_ID, followupConfirmedToast, followupEndToast, restoreDoneMaySweep, restoreDoneToast, restoreEventIsStale } from "./restoredone";
 import { imeStep, initialImeState, isHangulText, type ImeEvent } from "./ime";
+import { attachPreedit } from "./preedit";
 import { shellQuote } from "./shellquote";
 import { sanitizePaste } from "./pastesafe";
 import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateCsoSeat, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
@@ -160,6 +161,7 @@ import {
   paneCtxRows,
   ctxLines,
   renderSignature,
+  scopeHeader,
   scopedRates,
   sevClassFor,
   shortSocketTag,
@@ -171,6 +173,7 @@ import {
   type NamedReporterLike,
   type SurfaceLike,
 } from "./wsusage";
+import { masterAccountKey, seatKeyIsBase, type MasterMarkerLike } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
 // (1.1.19 · cysr-1119-s10b AG4·AG5) 상담소 창·배지·아고라 단추는 화면에서 뺐다 — 남은 것 = 「자동 보고」 켜기/끄기 줄(화면 설정) · 첫 안내 창.
 import {
   AUTO_COPY,
@@ -311,6 +314,7 @@ import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (c
 import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
 import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
 import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
+import { stickToBottom } from "./views/judge/scroll"; // (cysr-1123-peek-d1) 보기 칸 맨 아래 붙음 = 대화 목록과 같은 48px 문턱
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (BA1 · cysr-1119-s8) 좌석 줄 「로그인 필요」 = 대화 화면 띠와 같은 룰·창
 import { decideSockPre, decidePlaceholders, homeWsOf, type TickWs } from "./views/judge/tick"; // (cysr-1116-s2) 3초 고리 판정 = 순수 함수(P2-DESIGN §2-1)
 import { queueDropNotice } from "./queuedropnotice";
@@ -639,21 +643,44 @@ const lastSurfacesBySocket = new Map<string, SurfaceLike[]>();
 // 우리 폴링 주기가 아니라 관측 자체의 updated_at으로 재기 때문에, 폴링을 늦춰도 나이는 정확하다.
 const ACCOUNTS_POLL_MS = 15_000;
 let accountsCache: AccountLike[] = [];
+// 표식 실패는 직전 값을 붙들지 않는다 — 「지금 살아 있음」의 주장. (TICKET=cysr-master-account-badge-1212)
+let masterMarker: MasterMarkerLike | null = null;
 let accountsFetchedAt = 0;
 let accountsFetching = false;
 async function refreshUsageAccounts() {
   if (accountsFetching || Date.now() - accountsFetchedAt < ACCOUNTS_POLL_MS) return;
   accountsFetching = true;
   try {
-    accountsCache = ((await invoke("usage_accounts_all")) as any)?.accounts ?? [];
-  } catch {
-    /* 데몬 일시 미응답 — 직전 스냅샷을 유지한다. updated_at은 그대로이므로 나이가 자라
-       자연히 stale로 넘어간다(거짓 신선 방지 · fable 캐시와 같은 규율). */
+    // 서로의 실패·대기가 조회 시도를 막지 않게 함께 요청한다. (TICKET=cysr-master-account-badge-1212)
+    await Promise.allSettled([
+      (async () => {
+        try {
+          accountsCache = ((await invoke("usage_accounts_all")) as any)?.accounts ?? [];
+        } catch {
+          /* 데몬 일시 미응답 — 직전 스냅샷을 유지한다. updated_at은 그대로이므로 나이가 자라
+             자연히 stale로 넘어간다(거짓 신선 방지 · fable 캐시와 같은 규율). */
+        }
+      })(),
+      (async () => {
+        try {
+          masterMarker = await invoke("master_account_marker") as MasterMarkerLike;
+        } catch {
+          masterMarker = null;
+        }
+      })(),
+    ]);
   } finally {
     // ★성공·실패 모두 시각을 찍는다(실패 때 안 찍으면 매 틱 재시도가 나가 데몬을 때린다).
     accountsFetchedAt = Date.now();
     accountsFetching = false;
   }
+}
+
+/** 좌석 캐시 작성처의 `${sock}#${sid}` 는 기본 소켓(undefined)을 그대로 문자열화한다. (TICKET=cysr-master-account-badge-1212) */
+function currentMasterAccountKey(): string | null {
+  return masterAccountKey(accountsCache, masterMarker, [...seatAccts].map(([key, sig]) => {
+    return { ...sig, base: seatKeyIsBase(key, DEFAULT_SOCKET_KEY) };
+  }), Date.now(), SIG_STALE_MS_UI);
 }
 
 // 이름 있는 보고자(master·cso) — surface가 없으므로 list_surfaces에 안 잡힌다. 따로 물어야 한다.
@@ -724,7 +751,8 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
   const showSocket = hasMultipleSockets(ctxRows);
 
   // 값이 안 변했으면 DOM을 다시 만들지 않는다(codex [Medium] 수리).
-  const sig = renderSignature(rates, ctxRows, showScope, showSocket);
+  const masterKey = currentMasterAccountKey(); // 세 이름 자리의 같은 신호. (TICKET=cysr-master-account-badge-1212)
+  const sig = renderSignature(rates, ctxRows, showScope, showSocket, masterKey);
   if (sig === lastUsageSig && !host.hidden) {
     // 값·구조는 그대로 — 나이 문구만 제자리에서 고친다(노드 재생성 0).
     for (const up of usageAgeUpdaters) up(nowSecs);
@@ -753,12 +781,10 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
         curScope = scope;
         const sh = document.createElement("div");
         sh.className = `wsu-scope${liveScopes.has(scope) ? "" : " dead"}`;
-        const tag = shortSocketTag(r.socket);
-        // ★계정 라벨이 있으면 그것을 쓴다 — 같은 claude 계정이 둘일 때 「claude」만으로는
-        //   두 블록이 구별되지 않는다. 라벨이 없으면(surface 유래) 종전대로 에이전트 이름만.
-        const who = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
-        sh.textContent = tag ? `${who} · ${tag}` : who;
-        sh.title = `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
+        const header = scopeHeader(r, showScope, masterKey);
+        sh.textContent = header.text;
+        sh.title = header.title;
+        if (header.master) sh.classList.add("master");
         frag.appendChild(sh);
       }
       const row = document.createElement("div");
@@ -3413,6 +3439,9 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     if (imeDbg) invoke("log_ime", { line: `[s${sid}] ${line}` }).catch(() => {});
   };
   let imeState = initialImeState();
+  // ★조합 글자 덧그리기(TICKET=cysr-hangul-preedit-1212 · preedit.ts): 아래 WKWebView 블록에서만 붙는다.
+  //   그리기만 한다 — 바이트·순서는 위 리듀서 그대로. pending 이 바뀔 수 있는 유일한 곳(applyIme) 뒤에 다시 놓는다.
+  let preedit: { update(): void } | null = null;
   const applyIme = (event: ImeEvent) => {
     const { state, actions } = imeStep(imeState, event);
     imeState = state;
@@ -3420,6 +3449,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
       if ("send" in a) sendRaw(a.send);
       else dbg(a.debug);
     }
+    preedit?.update();
   };
 
   // ★프로필 D 유출 감지(cys-neo, macOS 26.5.1 WKWebView): xterm의 Terminal._inputEvent가
@@ -3520,6 +3550,10 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
   const _ua = navigator.userAgent;
   const isWKWebView = /AppleWebKit/.test(_ua) && !/Chrome|Chromium|Edg\//.test(_ua);
   if (isWKWebView) {
+    // 맥 2벌식은 조합 이벤트가 없어 xterm 조합 표시가 안 켜진다(WebKit 274700 · xterm.js #6284) → 조합 중
+    // 음절(pending)을 커서 칸에 직접 그린다. 보기 칸(peek)은 입력이 PTY 로 안 가므로 그리지 않는다.
+    // 정리: 요소는 xterm 화면 안에, 구독은 term 이벤트라 term.dispose() 가 함께 거둔다.
+    preedit = attachPreedit(term, () => (peek ? "" : imeState.pending));
     const ta = term.textarea;
     if (ta) {
       // ★프로필 D 유출 표식: 'input'(inputType==='insertText' && 한글) 디스패치가 시작될 때
@@ -4461,6 +4495,10 @@ interface PeekOpen {
   scale: HTMLElement;
   ro: ResizeObserver | null;
   onClosed: (reason: string) => void;
+  /** (cysr-1123-peek-d1) 칸(.cv-peek-body)이 맨 아래에 붙어 있는가 — 사람이 위로 올려 두면 false(배율 다시 재도 위치를 지킨다) */
+  stick: boolean;
+  /** 칸 스크롤 듣기 해제(closePeek) */
+  offScroll: (() => void) | null;
 }
 let peekState: PeekOpen | null = null;
 /** 보기 칸 좌석 번호(setFocus 첫 줄이 본다 · peekState 와 함께만 바뀜) */
@@ -4488,7 +4526,7 @@ function peekFit(st: PeekOpen, tries: number): void {
   const h = screen?.offsetHeight ?? 0;
   const inner = st.box.parentElement?.clientWidth ?? 0;
   const fs = Number(st.rt.term.options.fontSize);
-  // (D①) 키우기 높이 상한 = 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 맨 아래 최신 출력이 칸 밖으로 밀리지 않게(peek.ts peekScale)
+  // 칸(.cv-peek-body · 세로 스크롤 상자)의 안쪽 높이 — 배율이 아니라 「칸이 세로로 스크롤되는가(vscroll)」 만 정한다(cysr-1123-peek-d1 · peek.ts peekScale)
   const bodyEl = st.box.parentElement?.parentElement ?? null;
   const pad = bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingTop) + parseFloat(getComputedStyle(bodyEl).paddingBottom) : NaN;
   const innerH = bodyEl ? bodyEl.clientHeight - (Number.isFinite(pad) ? pad : 0) : NaN;
@@ -4504,10 +4542,13 @@ function peekFit(st: PeekOpen, tries: number): void {
   st.scale.style.width = `${w}px`;
   st.scale.style.height = `${h}px`;
   st.scale.style.transform = r.k === 1 ? "" : `scale(${r.k})`;
-  st.box.style.width = `${Math.ceil(w * r.k)}px`;
+  // (cysr-1123-peek-d1) 칸 폭에 꽉 맞춘 배율이면 올림 1px 이 가로 스크롤을 만들지 않게 칸 폭에서 자른다
+  st.box.style.width = `${r.scroll ? Math.ceil(w * r.k) : Math.min(Math.ceil(w * r.k), inner)}px`;
   st.box.style.height = `${Math.ceil(h * r.k)}px`;
   st.box.classList.toggle("peek-scroll", r.scroll);
   st.box.dataset.k = r.k.toFixed(3);
+  // (cysr-1123-peek-d1) 키운 터미널이 칸보다 높으면 맨 아래(최신 출력)에 붙인다 — 사람이 위로 올려 둔 동안은 위치를 지킨다
+  if (r.vscroll && st.stick && bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
 }
 /** 보기 칸 열기 — host = 대화 화면 보기 칸의 터미널 자리. 본부 좌석(socket 없음)만. */
 async function openPeek(sid: number, host: HTMLElement, onClosed: (reason: string) => void): Promise<"ok" | "nosize" | "gone" | "busy"> {
@@ -4593,7 +4634,15 @@ async function openPeek(sid: number, host: HTMLElement, onClosed: (reason: strin
   scale.append(rt.termHost);
   box.append(scale);
   host.replaceChildren(box);
-  const st: PeekOpen = { key, sid, socket, rt, made, gen: paneGen.get(key) ?? 0, box, scale, ro: null, onClosed };
+  const st: PeekOpen = { key, sid, socket, rt, made, gen: paneGen.get(key) ?? 0, box, scale, ro: null, onClosed, stick: true, offScroll: null };
+  const body = host.parentElement; // .cv-peek-body — 세로 스크롤 상자(views/chat/peek.ts)
+  if (body) {
+    const onScroll = () => {
+      if (peekState === st) st.stick = stickToBottom(body);
+    };
+    body.addEventListener("scroll", onScroll, { passive: true });
+    st.offScroll = () => body.removeEventListener("scroll", onScroll);
+  }
   peekState = st;
   peekSid = sid;
   peekStats.opens++;
@@ -4625,6 +4674,7 @@ function closePeek(reason: PeekCloseReason | string): void {
   // (1.1.21 Q) 윈 현장 「Flow 입력 뒤 보기 칸이 닫힌다」 — 까닭을 앱 로그(~/.cys/cc-open.log · 기존 UI 로그 통로)에 1줄. esc·button = 사람 · 그 밖 = 앱.
   void invoke("log_cc_open", { line: `${new Date().toISOString()} peek-close reason=${reason} sid=${st.sid}` }).catch(() => {});
   st.ro?.disconnect();
+  st.offScroll?.();
   if (peekTimer !== undefined) {
     clearTimeout(peekTimer);
     peekTimer = undefined;
@@ -5445,6 +5495,7 @@ function paintStatusBoard(): void {
   const models = live.map((w) => ({ wsId: w.id, model: seatModels.get(w.id) ?? { fixed: [], groups: [] } }));
   const counts = boardCounts(models);
   const nowSecs = Date.now() / 1000;
+  const masterKey = currentMasterAccountKey(); // 상황판은 매번 그린다(서명 캐시 없음). (TICKET=cysr-master-account-badge-1212)
   const rateRows = accountRates(accountsCache, nowSecs).map(railRateRow); // (J) 관측 나이·죽은 창 표지를 함께 넘긴다(오래된 값 = 「오래됨」)
   const limit = limitLine(rateRows, nowSecs);
   // (1f) 계정 줄(역할 목록)은 빼고, 손써야 할 계정 문제만 한 낱말로(accountNeedsAction).
@@ -5470,7 +5521,7 @@ function paintStatusBoard(): void {
   const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
   const open = boardOpen(localStorage.getItem(openKey));
   const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);

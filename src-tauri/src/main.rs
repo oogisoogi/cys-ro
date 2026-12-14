@@ -5234,6 +5234,120 @@ fn resource_gate_check() -> Result<Value, String> {
     }
 }
 
+/// 표식 내용과 프로세스 시작 시각만 판정한다(파일·실제 홈 접근 없음). (TICKET=cysr-master-account-badge-1212)
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn master_marker_verdict(
+    raw: &str,
+    home: Option<&std::path::Path>,
+    now_secs: f64,
+    proc_start: &dyn Fn(i32) -> Option<f64>,
+) -> Value {
+    let marker: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return json!({"valid": false, "reason": "bad_json"}),
+    };
+    let (config_dir, pid, written_at) = match (
+        marker["config_dir"].as_str(),
+        marker["pid"].as_i64(),
+        marker["written_at"].as_f64(),
+    ) {
+        (Some(dir), Some(pid), Some(at))
+            if !dir.is_empty()
+                && std::path::Path::new(dir).is_absolute()
+                && pid > 1 && pid <= i32::MAX as i64
+                && at.is_finite() && at > 0.0 && at <= now_secs + 60.0 => (dir, pid as i32, at),
+        _ => return json!({"valid": false, "reason": "bad_fields"}),
+    };
+    // 데몬 accounts::profile_short 와 같은 컴포넌트 단위 홈 상대 표기. (TICKET=cysr-master-account-badge-1212)
+    let dir = std::path::Path::new(config_dir);
+    let profile = home.and_then(|h| dir.strip_prefix(h).ok()).unwrap_or(dir)
+        .to_string_lossy().trim_end_matches('/').to_string();
+    if profile.is_empty() {
+        return json!({"valid": false, "reason": "bad_fields"});
+    }
+    let start = match proc_start(pid) {
+        Some(start) => start,
+        None => return json!({"valid": false, "reason": "pid_dead"}),
+    };
+    if start > written_at + 2.0 {
+        return json!({"valid": false, "reason": "pid_reused"});
+    }
+    json!({"valid": true, "profile": profile})
+}
+
+/// macOS 의 커널 시작 시각으로 PID 재사용을 가른다. (TICKET=cysr-master-account-badge-1212)
+#[cfg(target_os = "macos")]
+fn master_process_start(pid: i32) -> Option<f64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let read = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size as i32)
+    };
+    if read != size as i32 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some(info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)
+}
+
+/// 경로와 시계를 받아 표식 파일을 판독한다. (TICKET=cysr-master-account-badge-1212)
+#[cfg(target_os = "macos")]
+fn master_marker_read(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+    now_secs: f64,
+    proc_start: &dyn Fn(i32) -> Option<f64>,
+) -> Value {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return json!({"valid": false, "reason": if e.kind() == std::io::ErrorKind::NotFound { "absent" } else { "unreadable" }}),
+    };
+    if !meta.file_type().is_file() {
+        return json!({"valid": false, "reason": "not_regular_file"});
+    }
+    if meta.len() > 4096 {
+        return json!({"valid": false, "reason": "too_large"});
+    }
+    // 판독 중 커져도 상한 유지 · 확인 뒤 symlink 로 바뀌어도 따라가지 않는다. (TICKET=cysr-master-account-badge-1212)
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(_) => return json!({"valid": false, "reason": "unreadable"}),
+    };
+    match file.metadata() {
+        Ok(m) if m.is_file() => {},
+        Ok(_) => return json!({"valid": false, "reason": "not_regular_file"}),
+        Err(_) => return json!({"valid": false, "reason": "unreadable"}),
+    }
+    let mut bytes = Vec::new();
+    if file.take(4097).read_to_end(&mut bytes).is_err() {
+        return json!({"valid": false, "reason": "unreadable"});
+    }
+    if bytes.len() > 4096 {
+        return json!({"valid": false, "reason": "too_large"});
+    }
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(raw) => raw,
+        Err(_) => return json!({"valid": false, "reason": "bad_json"}),
+    };
+    master_marker_verdict(raw, home, now_secs, proc_start)
+}
+
+/// 외부 master SessionStart 표식을 읽기만 한다 — symlink 는 표식으로 받지 않는다. (TICKET=cysr-master-account-badge-1212)
+#[tauri::command]
+fn master_account_marker() -> Value {
+    #[cfg(not(target_os = "macos"))]
+    { json!({"valid": false, "reason": "unsupported_os"}) }
+    #[cfg(target_os = "macos")]
+    {
+        let home = cys::home_dir();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        master_marker_read(&home.join(".cys/master-account.json"), Some(&home), now, &master_process_start)
+    }
+}
+
 /// CC v2 WS-A: 계정 rate limit 전 조직 병합 뷰 — org_fleet 동형 fan-out(본부+부서, 2s 타임아웃).
 /// 병합 = (provider, account_id) 최신 updated_at 승자 · profiles 합집합. 부서 다운은 무시(로컬 우선).
 #[tauri::command]
@@ -9168,6 +9282,7 @@ fn main() {
             skill_runs,
             resource_gate_check,
             usage_accounts_all,
+            master_account_marker,
             usage_named_reporters,
             skill_out_dir,
             live_session_count,
@@ -9457,6 +9572,188 @@ mod close_surface_tests;
 
 #[cfg(test)]
 mod tests {
+    // 순수 표식 판정만 — 실제 홈·표식·프로세스를 읽지 않는다. (TICKET=cysr-master-account-badge-1212)
+    fn master_marker_sample(dir: &str) -> String {
+        json!({"config_dir": dir, "pid": 42, "written_at": 1000}).to_string()
+    }
+
+    #[test]
+    fn master_marker_valid_and_home_relative() {
+        for profile in [".claude-acct3", ".cys/claude"] {
+            let raw = master_marker_sample(&format!("/Users/user/a/{profile}"));
+            assert_eq!(master_marker_verdict(&raw, Some(std::path::Path::new("/Users/user/a")), 1010.0, &|pid| {
+                assert_eq!(pid, 42);
+                Some(999.0)
+            }), json!({"valid": true, "profile": profile}));
+        }
+    }
+
+    #[test]
+    fn master_marker_pid_dead() {
+        assert_eq!(master_marker_verdict(&master_marker_sample("/Users/user/a/.claude"), None, 1010.0, &|_| None), json!({"valid": false, "reason": "pid_dead"}));
+    }
+
+    #[test]
+    fn master_marker_pid_reused_and_boundary() {
+        let raw = master_marker_sample("/Users/user/a/.claude");
+        assert_eq!(master_marker_verdict(&raw, None, 1010.0, &|_| Some(1002.001)), json!({"valid": false, "reason": "pid_reused"}));
+        assert_eq!(master_marker_verdict(&raw, None, 1010.0, &|_| Some(1002.0)), json!({"valid": true, "profile": "/Users/user/a/.claude"}));
+    }
+
+    #[test]
+    fn master_marker_bad_json() {
+        assert_eq!(master_marker_verdict("{", None, 1010.0, &|_| panic!("필드 검사 전 프로세스 조회 금지")), json!({"valid": false, "reason": "bad_json"}));
+    }
+
+    #[test]
+    fn master_marker_missing_or_bad_fields() {
+        let good: Value = serde_json::from_str(&master_marker_sample("/Users/user/a/.claude")).unwrap();
+        for field in ["config_dir", "pid", "written_at"] {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_eq!(master_marker_verdict(&missing.to_string(), None, 1010.0, &|_| panic!("필드 검사 우선")), json!({"valid": false, "reason": "bad_fields"}));
+        }
+        for (field, value) in [
+            ("config_dir", json!(null)), ("config_dir", json!(42)),
+            ("config_dir", json!("")), ("config_dir", json!(".claude")),
+            ("pid", json!("42")), ("pid", json!(true)), ("pid", json!(1)),
+            ("pid", json!(-1)), ("pid", json!(42.5)), ("pid", json!(42.0)),
+            ("pid", json!(i32::MAX as i64 + 1)),
+            ("written_at", json!("1000")), ("written_at", json!(0)), ("written_at", json!(-1)),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert_eq!(master_marker_verdict(&bad.to_string(), None, 1010.0, &|_| panic!("필드 검사 우선")), json!({"valid": false, "reason": "bad_fields"}), "{bad}");
+        }
+        for raw in ["null", "[]", "42", "true"] {
+            assert_eq!(master_marker_verdict(raw, None, 1010.0, &|_| None), json!({"valid": false, "reason": "bad_fields"}));
+        }
+    }
+
+    #[test]
+    fn master_marker_written_at_future() {
+        let mut marker: Value = serde_json::from_str(&master_marker_sample("/Users/user/a/.claude")).unwrap();
+        marker["written_at"] = json!(1070.001);
+        assert_eq!(master_marker_verdict(&marker.to_string(), None, 1010.0, &|_| None), json!({"valid": false, "reason": "bad_fields"}));
+        marker["written_at"] = json!(1070.0);
+        assert_eq!(master_marker_verdict(&marker.to_string(), None, 1010.0, &|_| Some(999.0)), json!({"valid": true, "profile": "/Users/user/a/.claude"}));
+    }
+
+    #[test]
+    fn master_marker_outside_home_and_trailing_slash() {
+        let home = Some(std::path::Path::new("/Users/user/a"));
+        for (dir, profile) in [
+            ("/opt/claude", "/opt/claude"),
+            ("/opt/claude///", "/opt/claude"),
+            ("/Users/user/a/.cys/claude///", ".cys/claude"),
+            ("/Users/user/ab/x", "/Users/user/ab/x"),
+        ] {
+            assert_eq!(master_marker_verdict(&master_marker_sample(dir), home, 1010.0, &|_| Some(999.0)), json!({"valid": true, "profile": profile}));
+        }
+    }
+
+    #[test]
+    fn master_marker_config_dir_is_home() {
+        for dir in ["/Users/user/a", "/Users/user/a/"] {
+            assert_eq!(master_marker_verdict(&master_marker_sample(dir), Some(std::path::Path::new("/Users/user/a")), 1010.0, &|_| panic!("빈 상대 경로 거부")), json!({"valid": false, "reason": "bad_fields"}));
+        }
+    }
+
+    /// 표식 파일 없음 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_없음() {
+        let root = adv_dir("master-marker-0");
+        let path = root.join("marker.json");
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|_| panic!("파일 거부 전에 프로세스 조회 금지"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": false, "reason": "absent"}));
+    }
+
+    /// 표식 파일 폴더 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_폴더() {
+        let root = adv_dir("master-marker-1");
+        let path = root.join("marker.json");
+        std::fs::create_dir(&path).unwrap();
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|_| panic!("파일 거부 전에 프로세스 조회 금지"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": false, "reason": "not_regular_file"}));
+    }
+
+    /// 표식 파일 심볼릭 링크 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_심볼릭_링크() {
+        let root = adv_dir("master-marker-2");
+        let path = root.join("marker.json");
+        let target = root.join("valid.json");
+        std::fs::write(&target, master_marker_sample(&root.join(".claude").to_string_lossy())).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|_| panic!("파일 거부 전에 프로세스 조회 금지"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": false, "reason": "not_regular_file"}));
+    }
+
+    /// 표식 파일 크기 초과 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_크기_초과() {
+        let root = adv_dir("master-marker-3");
+        let path = root.join("marker.json");
+        std::fs::write(&path, [b'x'; 4097]).unwrap();
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|_| panic!("파일 거부 전에 프로세스 조회 금지"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": false, "reason": "too_large"}));
+    }
+
+    /// 표식 파일 잘못된 UTF8 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_비문자열() {
+        let root = adv_dir("master-marker-4");
+        let path = root.join("marker.json");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|_| panic!("파일 거부 전에 프로세스 조회 금지"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": false, "reason": "bad_json"}));
+    }
+
+    /// 표식 파일 정상 판정을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_파일_정상() {
+        let root = adv_dir("master-marker-5");
+        let path = root.join("marker.json");
+        std::fs::write(&path, master_marker_sample(&root.join(".claude").to_string_lossy())).unwrap();
+        let verdict = master_marker_read(&path, Some(&root), 1010.0, &|pid| { assert_eq!(pid, 42); Some(1000.0) });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verdict, json!({"valid": true, "profile": ".claude"}));
+    }
+
+    /// 현재 프로세스의 커널 시작 시각을 확인한다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_프로세스_현재() {
+        let start = master_process_start(std::process::id() as i32).expect("현재 PID 시작 시각");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        assert!(start > 0.0 && start <= now + 1.0, "시작 시각 범위: {start}, 지금: {now}");
+    }
+
+    /// 없는 프로세스는 시작 시각이 없다. (TICKET=cysr-master-account-badge-1212)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_프로세스_없음() {
+        assert_eq!(master_process_start(i32::MAX), None);
+    }
+
+    /// 훅의 양보 표식(config_dir·pid 없음)은 프로세스를 보지 않고 무효 — 파일이 있으므로 좌석 폴백도 없다. (TICKET=cysr-master-account-badge-1212)
+    #[test]
+    fn master_marker_released_tombstone() {
+        assert_eq!(master_marker_verdict(r#"{"released": true, "written_at": 1009.5}"#, None, 1010.0, &|_| panic!("필드 검사 우선")), json!({"valid": false, "reason": "bad_fields"}));
+    }
+
     /// ★(1.1.21 O) 창 최대화 기억 — 최대화로 두고 끄면 다음 기동에 최대화로 돌아온다(윈 1.1.20 현장 1600×1025 회귀).
     /// 판정 함수 + 배선(창 이벤트에서 기록 · setup 첫머리에서 되살리기) 소스 핀.
     #[test]
@@ -17484,6 +17781,11 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
             "maybe_macos_onboard",
             "onboard_init_pack",
             "maybe_windows_onboard",
+            // ★1.1.23(TICKET=cysr-1123-scope-1213 · master#6eff2f51): master 계정 표식 판독 2 — 호출부 전부가 같은 macOS cfg 안이라
+            //   짝이 맞는다(제품 호출 = master_account_marker 의 `#[cfg(target_os = "macos")]` 블록 1곳 · 나머지 = 각자
+            //   `#[cfg(target_os = "macos")]` 가 붙은 시험 8개 · git grep -w 로 확인 · 비-macOS 는 같은 명령이 unsupported_os 를 돌려줌).
+            "master_process_start",
+            "master_marker_read",
         ];
 
         // ★MINOR-4(2026-08-25 7R) **`fn` 만 보던 스캐너를 아이템 전반으로 넓힌다.**

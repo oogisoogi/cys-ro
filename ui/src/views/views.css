@@ -471,6 +471,8 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
 .ws-board-urow { display: contents; }
 .ws-board-urow.head > * { color: #8b949e; font-size: .88em; }
 .ws-board-uname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+/* master 는 경보색 노랑·빨강과 겹치지 않는 초록으로 이름 글자만. (TICKET=cysr-master-account-badge-1212) */
+.ws-board-uname.master { color: var(--ok); }
 .ws-board-urow.head .ws-board-uname { font-weight: 700; }
 .ws-board-uv { text-align: right; white-space: nowrap; color: var(--text); }
 .ws-board-uv.warn .ws-board-uval { color: var(--warn); }

@@ -57,14 +57,17 @@ export interface PeekScale {
   scroll: boolean;
   /** 재기가 정상이었는가 — false 면 다음 프레임에 한 번 더 잰다(PEEK_MEASURE_TRIES 까지) */
   ok: boolean;
+  /** (cysr-1123-peek-d1) 배율 뒤 터미널 높이가 칸 안쪽 높이보다 커서 칸이 세로로 스크롤되는가 — true 면 main.ts 가 맨 아래(최신 출력)에 붙인다 · 높이를 모르면 false */
+  vscroll: boolean;
 }
 
 const pos = (v: number): boolean => typeof v === "number" && Number.isFinite(v) && v > 0;
 
 /**
  * k = min(1, 칸 안쪽 폭 / termHost 폭) · 글자가 PEEK_MIN_FONT_PX 아래면 그 바닥에서 멈춤 · 재기가 0·NaN·∞ 면 k = 1(배율 0) + 가로 스크롤.
- * (D①) 칸이 더 넓으면 키운다 = min(칸 폭 / termHost 폭 · 칸 높이 / termHost 높이 · PEEK_MAX_FONT_PX / 글자) — 높이를 모르면 높이 상한 없음 · 글자를 모르면 키우지 않음 ·
- *   키우기는 칸 안에 다 들어갈 때만이라 가로 스크롤 0 · 높이 상한이 있어 맨 아래(최신 출력)가 칸 밖으로 밀리지 않는다.
+ * (D①) 칸이 더 넓으면 키운다 = min(칸 폭 / termHost 폭 · PEEK_MAX_FONT_PX / 글자) — 글자를 모르면 키우지 않음 · 키우기는 칸 폭 안이라 가로 스크롤 0.
+ * (cysr-1123-peek-d1) 높이는 배율을 정하지 않는다 — 종전 「높이 상한」 은 칸보다 높은 좌석(행 많음)에서 키우기를 통째로 껐다(1024×768 · 36열 60행 = k 1 · 글 폭 0.42 ·
+ *   MEASURE-BEFORE). 키운 터미널이 칸보다 높으면 vscroll = true → 칸이 세로로 스크롤되고 main.ts 가 맨 아래(최신 출력)에 붙인다.
  */
 export function peekScale(
   innerW: number,
@@ -75,17 +78,17 @@ export function peekScale(
   hostH: number = NaN,
   upscale: boolean = PEEK_UPSCALE,
 ): PeekScale {
-  if (!pos(innerW) || !pos(hostW)) return { k: 1, scroll: true, ok: false };
-  if (!enabled) return { k: 1, scroll: hostW > innerW, ok: true };
+  if (!pos(innerW) || !pos(hostW)) return { k: 1, scroll: true, ok: false, vscroll: false };
+  const tall = (k: number): boolean => pos(innerH) && pos(hostH) && hostH * k > innerH + 0.5;
+  if (!enabled) return { k: 1, scroll: hostW > innerW, ok: true, vscroll: tall(1) };
   if (upscale && hostW < innerW && pos(fontSize)) {
-    let up = Math.min(innerW / hostW, PEEK_MAX_FONT_PX / fontSize);
-    if (pos(innerH) && pos(hostH)) up = Math.min(up, innerH / hostH);
-    if (up > 1) return { k: up, scroll: false, ok: true };
+    const up = Math.min(innerW / hostW, PEEK_MAX_FONT_PX / fontSize);
+    if (up > 1) return { k: up, scroll: false, ok: true, vscroll: tall(up) };
   }
   let k = Math.min(1, innerW / hostW);
   if (pos(fontSize) && fontSize * k < PEEK_MIN_FONT_PX) k = Math.min(1, PEEK_MIN_FONT_PX / fontSize);
-  if (!pos(k)) return { k: 1, scroll: true, ok: false };
-  return { k, scroll: hostW * k > innerW + 0.5, ok: true };
+  if (!pos(k)) return { k: 1, scroll: true, ok: false, vscroll: false };
+  return { k, scroll: hostW * k > innerW + 0.5, ok: true, vscroll: tall(k) };
 }
 
 /** 닫는 까닭(closePeek 한 함수 · C-04) — 시험·진단이 센다. */

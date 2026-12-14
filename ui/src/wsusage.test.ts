@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { MASTER_ACCT_NOTE } from "./masteracct";
 
 // ★픽스처는 **실제 소켓 경로 형태**여야 한다(codex 2R 지적).
 // 실물: 기본 데몬 `~/.local/state/cys/cys.sock` · 부서 `~/.local/state/cys-dept-<name>/cys.sock`
@@ -26,6 +27,8 @@ import {
   paneCtxRows,
   RATE_LABEL_ORDER,
   renderSignature,
+  rateAcctKey,
+  scopeHeader,
   scopedRates,
   sevClassFor,
   shortSocketTag,
@@ -253,6 +256,62 @@ describe("소켓 표기 — 실제 경로 형태로만 검증한다", () => {
 
   test("소켓이 하나뿐이면 접두 판정이 false", () => {
     expect(hasMultipleSockets([{ socket: MAIN_SOCK }, { socket: MAIN_SOCK }])).toBe(false);
+  });
+});
+
+describe("master 계정 키와 서명 (TICKET=cysr-master-account-badge-1212)", () => {
+  const rates = accountRates([{
+    provider: "claude", account_id: "a", label: "a@example.com", updated_at: 1000, source: "oauth",
+    rate: [{ label: "7d", used_pct: 40, resets_at: 2000 }],
+  }], 1010);
+  test("범위 머리표는 일치 계정만 master로 표시한다 (TICKET=cysr-master-account-badge-1212)", () => {
+    const plain = { text: "claude · a@example.com", title: "이 아래 값은 claude · a@example.com 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.", master: false };
+    expect(scopeHeader(rates[0], true, "claude:a")).toEqual({ ...plain, title: `${MASTER_ACCT_NOTE}\n${plain.title}`, master: true });
+    for (const k of [null, "claude:b"]) expect(scopeHeader(rates[0], true, k)).toEqual(plain);
+    expect(scopeHeader(rates[0], false, "claude:a")).toEqual(plain);
+  });
+  test("범위 머리표의 master 말풍선 첫 줄과 본문을 보존한다 (TICKET=cysr-master-account-badge-1212)", () => {
+    const header = scopeHeader(rates[0], true, "claude:a");
+    expect(header.title.split("\n")[0]).toBe(MASTER_ACCT_NOTE);
+    expect(header.title.split("\n").slice(1).join("\n")).toBe("이 아래 값은 claude · a@example.com 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.");
+  });
+  test("범위 머리표의 소켓·라벨 유무별 기존 문구를 보존한다 (TICKET=cysr-master-account-badge-1212)", () => {
+    for (const [socket, tag] of [["", ""], [DEPT_A, "a"]]) {
+      for (const accountLabel of ["", "a@example.com"]) {
+        const who = accountLabel ? `claude · ${accountLabel}` : "claude";
+        expect(scopeHeader({ ...rates[0], socket, accountLabel }, true, null)).toEqual({
+          text: tag ? `${who} · ${tag}` : who,
+          title: `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`, master: false,
+        });
+      }
+    }
+    expect(scopeHeader({ ...rates[0], socket: DEPT_A }, true, "claude:a").master).toBe(false);
+    expect(scopeHeader({ ...rates[0], accountId: "" }, true, "claude:a").master).toBe(false);
+  });
+  test("계정 저장소 유래만 키를 내고 소켓·계정 미상 행은 제외한다", () => {
+    expect(rateAcctKey(rates[0])).toBe("claude:a");
+    expect(rateAcctKey({ ...rates[0], socket: MAIN_SOCK })).toBeNull();
+    expect(rateAcctKey({ ...rates[0], accountId: "" })).toBeNull();
+  });
+  test("master 없음·불일치는 종전 서명 문자열과 한 글자도 다르지 않다", () => {
+    const legacy = "/claude/a@example.com|7d|40|2000|oauth|0|0##0";
+    expect(renderSignature(rates, [], true, false)).toBe(legacy);
+    expect(renderSignature(rates, [], true, false, null)).toBe(legacy);
+    expect(renderSignature(rates, [], true, false, "claude:b")).toBe(legacy);
+  });
+  test("범위 표시 중 일치 행 조각 끝에만 master 표지를 붙이고 계정 전환도 반영한다", () => {
+    const two = [rates[0], { ...rates[0], accountId: "b", accountLabel: "b@example.com" }];
+    const plain = renderSignature(two, [], true, false);
+    const a = renderSignature(two, [], true, false, "claude:a");
+    const b = renderSignature(two, [], true, false, "claude:b");
+    expect(a).not.toBe(plain);
+    expect(b).not.toBe(a);
+    expect(a).toBe(plain.replace(";", "|M;"));
+    expect(b).toBe(plain.replace("##0", "|M##0"));
+  });
+  test("범위를 숨기면 master가 같아도 서명은 종전 그대로", () => {
+    expect(renderSignature(rates, [], false, false, "claude:a")).toBe(renderSignature(rates, [], false, false));
+    expect(renderSignature([{ ...rates[0], socket: MAIN_SOCK }], [], true, false, "claude:a")).toBe(renderSignature([{ ...rates[0], socket: MAIN_SOCK }], [], true, false));
   });
 });
 

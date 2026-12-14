@@ -88,6 +88,32 @@ pub const PACK_TRANSIENT: &[&str] = &[".pack-download", ".pack-staging", ".pack-
 /// cys 시험 `pack_plan_gate_args_parse` 가 실 파서로 이 인자를 핀한다.
 pub const PACK_PLAN_GATE_ARGS: [&str; 2] = ["pack-plan", "--auto"];
 
+/// ★1.1.23 F3(독립 검증 V · master#3dbd8a01 ②): S2 자산 받기의 `NetErr::Unreachable` 분류(순수) — 종전엔 전부 `dl_size_mismatch`(영구)였다.
+/// ④ 로 실패 키가 실제 seq 가 되자 망 일시 장애(curl rc ≠ 0 · HTTP 200 아님 · 응답 머리 판독 불가) 1회가 그 릴리스를 영구 격리했다.
+/// 크기 쪽(`--max-filesize` 초과 = curl rc 63 · 「본문 상한 초과」 · net.rs:137) = 종전 영구 · 그 밖 = `rotate_failed`(일시 · 새 낱말 0 —
+/// 사전 고정 유지) · S2 일시 보류는 백오프 칸을 남긴다([`RealOps::record`] 의 `deferred_s2`).
+pub(crate) fn s2_net_code(detail: &str) -> ErrCode {
+    if super::mutant("U23-S2NET") || detail == "본문 상한 초과" || detail == "curl rc Some(63)" {
+        ErrCode::DlSizeMismatch
+    } else {
+        ErrCode::RotateFailed
+    }
+}
+
+/// ★1.1.23 ③: `cys pack-plan --auto` 의 「자동 허용 밖(사람 몫)」 rc — `src/bin/cys.rs` `PACK_PLAN_RC_AUTO_REFUSED` 와 같은 값(핀 시험).
+pub const PACK_PLAN_RC_HUMAN: i32 = 4;
+/// ★1.1.23 ③ · 넷째 고침(master#2cafae78 Q4): S2 stage 새 판 `pack-plan --auto` 결과 판정(순수) — rc 0 = 통과 · rc 4 =
+/// `update.pack_plan_human`(사람 몫 · 영구 격리 아님) · 그 밖(신호 종료 None 포함) = 종전 `update.build_info_mismatch`.
+/// 사유 = `pack-plan rc=<rc|signal>` — **자식 출력 글자는 싣지 않는다**(state.json 영속 0 · 1.1.24 에서 형으로 막는 경계와 함께 재설계).
+pub(crate) fn s2_pack_plan_verdict(rc: Option<i32>) -> Step {
+    if rc == Some(0) {
+        return Ok(());
+    }
+    let rcs = rc.map(|r| r.to_string()).unwrap_or_else(|| "signal".into());
+    let code = if rc == Some(PACK_PLAN_RC_HUMAN) && !super::mutant("U23-PACKRC4") { ErrCode::PackPlanHuman } else { ErrCode::BuildInfoMismatch };
+    Err(fail(code, "S2", format!("pack-plan rc={rcs}")))
+}
+
 /// 보존 자산 파일 이름(`installers/<seq>/`).
 pub const REL_BODY: &str = "release.json";
 pub const REL_SIG: &str = "release.json.minisig";
@@ -207,6 +233,10 @@ pub struct RealOps {
     /// 1.1.21 길(S5 = 토큰 비교만 · S6 = 갱신 RPC 없음). 자동 러너가 S0 판정에 쓴 깃발([`super::auto::relax_of`])을 넣는다 — 판정과 같은
     /// 스냅샷(실행 중 깃발을 꺼도 이 러너는 켬으로 끝까지 · 데몬이 칸을 안 실으면 S5 「모름」 = 보류). 복구기·팩 단독 = false(S5·S6 미도달).
     pub n4_relax: bool,
+    /// ★1.1.23 ④(TICKET=cysr-1123-autoupdate-flagoff-1214): 이 RealOps 가 S2(`fetch`)에 들어간 후보 자산의 release_seq. S2 가 실패하면 저널
+    /// release_seq 는 아직 0(대입은 S2 성공 끝)이라 실패 기록 키·stage 지우기가 `…/0`·`.new-0` 으로 빗나갔다. 팩 단독 갱신(별도 RealOps ·
+    /// `fetch` 미호출)은 None 그대로 = 종전 0(팩 결과를 본체 판 키에 적지 않는다).
+    s2_seq: Option<u64>,
     /// 시험 전용: 재구성의 정식 자리 판정(맥 codesign·윈 서명 본문)을 대신한다 — true = 옛 판. 그 밖 경로(시도 판정·대조·정지·복원·
     /// 재기동)는 실물 그대로.
     #[cfg(test)]
@@ -228,6 +258,18 @@ fn fail(code: ErrCode, step: &str, d: impl Into<String>) -> Fail {
     Fail::new(code, step, d)
 }
 
+/// ★넷째 고침(master#2cafae78 Q1): mac 검증 실패의 사유 중 자식(codesign·번들 `build-info`) 출력으로 만든 것을 고정 문구로 바꾼다(mac.rs 무변경 ·
+/// 단계·코드는 그대로).
+fn no_child_text(f: Fail) -> Fail {
+    let d = match f.code {
+        ErrCode::MacCodesignFail => "codesign 검증 실패",
+        ErrCode::MacCdhashMismatch => "cdhash 불일치",
+        ErrCode::BuildInfoMismatch => "build-info 불일치",
+        _ => return f,
+    };
+    Fail::new(f.code, &f.step, d)
+}
+
 impl RealOps {
     pub fn new(env: Env, token: String, cand: Candidate, old_version: String) -> RealOps {
         RealOps {
@@ -244,6 +286,7 @@ impl RealOps {
             recon_new: false,
             pack_to: None,
             n4_relax: false,
+            s2_seq: None,
             #[cfg(test)]
             judge_is_old: None,
             #[cfg(test)]
@@ -259,6 +302,14 @@ impl RealOps {
 
     fn asset(&self) -> Result<&super::feed::Asset, Fail> {
         Ok(&self.cand.asset)
+    }
+
+    /// ★1.1.23 ④: 결과 기록·stage 지우기에 쓸 본체 판 — 저널 값이 있으면 그것 · S2 실패(저널 0)면 S2 에 들어간 자산의 seq · 그 밖 0.
+    fn body_seq(&self, j: &Journal) -> u64 {
+        if j.release_seq != 0 || super::mutant("U23-S2SEQ") {
+            return j.release_seq;
+        }
+        self.s2_seq.unwrap_or(0)
     }
 
     /// stage 자리 = S2 가 만든 `stage/<S1 txn>`. ★후속 2판(codex 1R #1·#6 · agy 1R #4): 열쇠 = **저널의 `origin_txn`**(S1 에서 정하고 인수·
@@ -335,10 +386,12 @@ impl RealOps {
         };
         let pending: Vec<String> = sa["pending"].as_array().map(|a| a.iter().filter_map(|p| p["skid"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         let staged = super::mac::staged_path(&self.env.canonical_app, j.release_seq);
-        super::mac::verify_signature_pin(&staged)?;
+        super::mac::verify_signature_pin(&staged).map_err(no_child_text)?;
         let canon = self.env.canonical_app.to_string_lossy().into_owned();
         let o = self.child(&staged.join("Contents/MacOS/cysd"), &["--adopt-check", "--json", "--as-bundle", &canon])?;
-        let already = seat_adopt_precheck_verdict(o.status.code(), &o.stdout, &pending).map_err(|d| fail(ErrCode::RotateFailed, "S6", d))?;
+        // ★넷째 고침: 사유 = 고정 낱말(`seat_adopt_precheck_blocked`·`…_unreadable`) + rc 만 — 자식 JSON 의 skid·사유 글은 싣지 않는다.
+        let already = seat_adopt_precheck_verdict(o.status.code(), &o.stdout, &pending)
+            .map_err(|d| fail(ErrCode::RotateFailed, "S6", format!("{} rc={:?}", d.split(':').next().unwrap_or("seat_adopt_precheck"), o.status.code())))?;
         if !already.is_empty() {
             eprintln!("[update] S6 입양 점검: 지금 데몬도 못 다루는 미결 seatkeep {}개({}) — 막힘으로 세지 않음", already.len(), already.join(", "));
         }
@@ -811,6 +864,7 @@ impl Ops for RealOps {
 
     fn fetch(&mut self, j: &mut Journal) -> Step {
         let a = self.asset()?.clone();
+        self.s2_seq = Some(a.release_seq);
         // ★후속 2판 ⑫: 윈 설치판 롤백 자산(설치 링크가 못 챙긴 기기 = 종전엔 N7 영구 보류) — 데몬을 내리기 전(S2)에 보관소에서 받아 채운다.
         if self.env.os == Os::Win && !super::mutant("U2-S2FILL") {
             self.fill_rollback_assets(super::buildinfo::release_seq(), "S2")?;
@@ -823,7 +877,7 @@ impl Ops for RealOps {
         if !ok {
             let got = super::net::fetch(&a.url, super::url::Hop::AssetFirst, a.size).map_err(|e| match e {
                 super::net::NetErr::Refused(u) => fail(u.code, "S2", u.detail),
-                super::net::NetErr::Unreachable(d) => fail(ErrCode::DlSizeMismatch, "S2", d),
+                super::net::NetErr::Unreachable(d) => fail(s2_net_code(&d), "S2", d),
             })?;
             if got.bytes.len() as u64 != a.size {
                 return Err(fail(ErrCode::DlSizeMismatch, "S2", format!("{} ≠ {}", got.bytes.len(), a.size)));
@@ -858,12 +912,11 @@ impl Ops for RealOps {
                     let _ = crate::hidden_command("/usr/bin/xattr").arg("-cr").arg(&app).output();
                     std::fs::rename(&app, &staged).map_err(|e| fail(ErrCode::MacAppsNotWritable, "S2", e.to_string()))?;
                 }
-                super::mac::verify_bundle(&staged, a.cdhash.as_deref().unwrap_or(""), &self.expect_new()?)?;
+                super::mac::verify_bundle(&staged, a.cdhash.as_deref().unwrap_or(""), &self.expect_new()?).map_err(no_child_text)?;
                 // stage 새 바이너리의 pack-plan 게이트(사전 판정 · §3-6 S2)
                 let o = self.child(&staged.join("Contents/MacOS/cys"), &PACK_PLAN_GATE_ARGS)?;
-                if !o.status.success() {
-                    return Err(fail(ErrCode::BuildInfoMismatch, "S2", "pack-plan 게이트"));
-                }
+                // ★1.1.23 ③: rc 4(자동 허용 밖 = 사람 몫) = update.pack_plan_human · 그 밖 실패 = 종전 BuildInfoMismatch · 사유에 rc·출력 앞 200자.
+                s2_pack_plan_verdict(o.status.code())?;
                 j.stage_path = staged.to_string_lossy().to_string();
                 j.stage_tree_sha256 = tree_sha(&staged).map_err(|e| fail(ErrCode::ArchiveRefused, "S2", e))?;
             }
@@ -1118,7 +1171,7 @@ impl Ops for RealOps {
         }
         match super::mac::bundle_ident_exe(&self.new_cys()) {
             Some(i) if i == self.expect_new()? => {}
-            other => return Err(fail(ErrCode::BuildInfoMismatch, "S9b", format!("{other:?}"))),
+            Some(_) | None => return Err(fail(ErrCode::BuildInfoMismatch, "S9b", "build-info 불일치")),
         }
         let o = self.child(&self.new_cys(), &PACK_PLAN_GATE_ARGS)?;
         if !o.status.success() {
@@ -1283,7 +1336,7 @@ impl Ops for RealOps {
         let _ = (self.env.rpc)("update.release", json!({"txn": self.token}));
         self.remove_stage(j);
         if self.env.os == Os::Mac {
-            let _ = std::fs::remove_dir_all(super::mac::staged_path(&self.env.canonical_app, j.release_seq));
+            let _ = std::fs::remove_dir_all(super::mac::staged_path(&self.env.canonical_app, self.body_seq(j)));
         }
     }
 
@@ -1404,7 +1457,7 @@ impl Ops for RealOps {
         let o = self.child(&exe, &["pack-update", "--dry-run", "--manifest-url", &url])?;
         let out = String::from_utf8_lossy(&o.stdout).to_string();
         // ★5판(codex 4R M4/M6-원격): 원격 꾸러미 계획이 자동 허용 밖 = 보류(사유 그대로)
-        if let Some(why) = pack_auto_hold(&String::from_utf8_lossy(&o.stderr)) {
+        if let Some(why) = pack_auto_hold_word(&String::from_utf8_lossy(&o.stderr)) {
             return Err(fail(ErrCode::BuildInfoMismatch, "PACK", why));
         }
         let r = parse_pack_dry_run(o.status.success(), &out, &String::from_utf8_lossy(&o.stderr))
@@ -1437,7 +1490,7 @@ impl Ops for RealOps {
         let o = self.child(&exe, &["pack-update", "--manifest-url", &url])?;
         if o.status.success() {
             Ok(())
-        } else if let Some(why) = pack_auto_hold(&String::from_utf8_lossy(&o.stderr)) {
+        } else if let Some(why) = pack_auto_hold_word(&String::from_utf8_lossy(&o.stderr)) {
             Err(fail(ErrCode::BuildInfoMismatch, "PACK_APPLY", why))
         } else {
             Err(fail(ErrCode::RotateFailed, "PACK_APPLY", format!("pack-update rc {:?}", o.status.code())))
@@ -1522,6 +1575,8 @@ impl Ops for RealOps {
     fn record(&mut self, j: Option<&Journal>, kind: Kind, f: Option<&Fail>) {
         let (kname, code) = match kind {
             Kind::Ok => ("ok", ErrCode::Ok),
+            // ★1.1.23 F3: S2(자산 받기·풀기·검증) 보류 = 일시 원인도 백오프 칸을 남긴다(틱마다 222MB 다시 받기 방지 · notify `deferred_s2`).
+            Kind::Deferred if f.is_some_and(|f| f.step == "S2") && !super::mutant("U23-S2COUNT") => ("deferred_s2", f.map(|f| f.code).unwrap_or(ErrCode::Ok)),
             Kind::Deferred => ("deferred", f.map(|f| f.code).unwrap_or(ErrCode::Ok)),
             Kind::Rollback => ("rollback", ErrCode::RollbackOk),
             Kind::RollbackFailed => ("rollback_failed", ErrCode::RollbackFailed),
@@ -1536,7 +1591,7 @@ impl Ops for RealOps {
             component: "cysr".into(),
             channel: self.env.channel.clone(),
             target: a.as_ref().map(|a| a.target.clone()).unwrap_or_default(),
-            release_seq: j.map(|j| j.release_seq).unwrap_or(0),
+            release_seq: j.map(|j| self.body_seq(j)).unwrap_or(0),
             from_release_seq: super::buildinfo::release_seq(),
             from_version: self.old_version.clone(),
             // ★4판(Fable 3R n1): 팩 결과(PACK_* 저널)는 새 팩 판(release_seq 0 = 본체 판 아님 · HANDOFF §0 계약)
@@ -1548,6 +1603,8 @@ impl Ops for RealOps {
             },
             force_permanent: f.map(|f| matches!(f.step.as_str(), "V5" | "V7")).unwrap_or(false),
             detail: f.map(|f| super::errors::clip(&f.detail)).unwrap_or_default(),
+            // ★넷째 고침(master#2cafae78 Q1·Q4): 실패 칸 detail = 「<단계>: <오류코드 낱말>」 뿐 — Fail.detail(자식 출력이 섞일 수 있는 자유 글)은 싣지 않는다.
+            fail_detail: f.map(|f| super::notify::fail_detail(&f.step, if super::mutant("U23-CHILDTEXT") { f.detail.as_str() } else { f.code.word() })).unwrap_or_default(),
             notes_ko: self.cand.notes_ko.clone(),
         };
         let now = super::clock::wall_now();
@@ -1756,6 +1813,25 @@ pub fn pack_manifest_url() -> String {
 /// `pack-update` stderr 의 원격 계획 자동 보류 줄(`pack-auto-hold: …`) — 사유.
 pub fn pack_auto_hold(stderr: &str) -> Option<String> {
     stderr.lines().find_map(|l| l.split_once("pack-auto-hold:").map(|(_, w)| format!("팩 자동 보류:{}", w.trim_end())))
+}
+
+/// ★넷째 고침(master#2cafae78 Q5): `pack-auto-hold:` 표식이 있으면 사유 = 「팩 자동 보류: <고정 낱말>」 — 콜론 뒤 자식 글은 싣지 않는다.
+/// 낱말 = cys `pack_plan_auto_allowed` 의 거부 갈래 열거(차단 = blocked · 강제 치유 = heal · 3-way 병합 = merge3 · .new 병치 = merge_new) · 모름 = other.
+/// 판정(표식이 있으면 보류)은 [`pack_auto_hold`] 와 같다.
+pub fn pack_auto_hold_word(stderr: &str) -> Option<String> {
+    let why = pack_auto_hold(stderr)?;
+    let w = if why.contains("차단") {
+        "blocked"
+    } else if why.contains("강제 치유") {
+        "heal"
+    } else if why.contains("3-way") {
+        "merge3"
+    } else if why.contains(".new 병치") {
+        "merge_new"
+    } else {
+        "other"
+    };
+    Some(format!("팩 자동 보류: {w}"))
 }
 
 /// `pack-update --dry-run` 출력 판독(순수): Some(true) = 반영 가능 · Some(false) = 이미 최신·본체 대기(binary-too-old = 정상) · None = 실패.
@@ -2046,6 +2122,14 @@ pub(crate) fn seat_adopt_precheck_verdict(rc: Option<i32>, stdout: &[u8], curren
     let list: Vec<String> = new.iter().map(|b| format!("{}:{}", b["skid"].as_str().unwrap_or("?"), b["reason"].as_str().unwrap_or("?"))).collect();
     Err(format!("seat_adopt_precheck_blocked: 새 판이 입양 못 하는 seatkeep {}개 [{}] (rc {rc:?})", new.len(), list.join(", ")))
 }
+
+#[cfg(test)]
+#[path = "realops_1123_tests.rs"]
+mod tests_1123;
+
+#[cfg(test)]
+#[path = "verify_1123_tests.rs"]
+mod verify_1123;
 
 #[cfg(test)]
 mod tests {

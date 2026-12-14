@@ -16,6 +16,15 @@ pub const STATE_FILE: &str = "state.json";
 pub const UPDATES_FILE: &str = "updates.jsonl";
 pub const UPDATES_MAX: usize = 10;
 pub const UPDATES_MAX_AGE_SECS: i64 = 7 * 86400;
+/// ★codex 1R C3: 실패 칸 count 상한(넘으면 그 값에 머문다 · 일시 백오프는 4회 뒤 포기라 뜻은 같다).
+pub const FAIL_COUNT_MAX: u32 = 1_000_000;
+/// ★1.1.23 ⑥: 실패 칸 detail 상한(글자).
+pub const FAIL_DETAIL_CHARS: usize = 200;
+
+/// ★1.1.23 ⑥: 실패 칸 detail = 「<단계>: <사유>」 를 글자 단위로 200자에서 자른다.
+pub fn fail_detail(step: &str, detail: &str) -> String {
+    format!("{step}: {detail}").chars().take(FAIL_DETAIL_CHARS).collect()
+}
 
 /// 결과 1건(러너 Kind 의 기록용 이름).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +41,8 @@ pub struct Outcome {
     /// V5·V7 위반 = 영구(MA7) — 코드 분류를 덮어쓴다.
     pub force_permanent: bool,
     pub detail: String,
+    /// ★1.1.23 ⑥: 실패 칸(`failures[키].detail`)에 남길 「<단계>: <사유>」(≤[`FAIL_DETAIL_CHARS`]자) — 비면 칸을 만들지 않는다(종전 모양).
+    pub fail_detail: String,
     /// 릴리스 본문 `notes_ko`(표시용 · 제어문자면 싣지 않음).
     pub notes_ko: Option<String>,
 }
@@ -101,6 +112,11 @@ pub fn apply(m: &mut Map<String, Value>, o: &Outcome, result_id: &str, now: i64,
             m.insert("last_defer".into(), json!({"code": o.code.to_string(), "detail": o.detail, "at": now}));
             record_failure(m, &key, o, now, true);
         }
+        // ★1.1.23 F3: S2 보류 — last_defer 는 같고, 일시 원인도 실패 칸(count·next_at 백오프)을 남긴다(같은 릴리스를 틱마다 다시 받지 않게).
+        "deferred_s2" => {
+            m.insert("last_defer".into(), json!({"code": o.code.to_string(), "detail": o.detail, "at": now}));
+            record_failure(m, &key, o, now, false);
+        }
         "seats_blocked" => {
             m.insert("seats_blocked".into(), json!({"reason": "journal_unrecoverable", "at": now}));
         }
@@ -115,17 +131,40 @@ pub fn apply(m: &mut Map<String, Value>, o: &Outcome, result_id: &str, now: i64,
 fn record_failure(m: &mut Map<String, Value>, key: &str, o: &Outcome, now: i64, deferred: bool) {
     let class = if o.force_permanent { Class::Permanent } else { failures::classify(o.code) };
     // 보류(S1~S6 · 조건 불충족)는 실패가 아니다 — 일시 원인 코드라도 백오프 칸을 만들지 않는다(다음 틱이 다시 본다).
-    if class == Class::NotAFailure || (deferred && class != Class::Permanent) {
+    // ★1.1.23 ③: 사람 몫(HumanWait)은 보류여도 칸을 남긴다 — 안 남기면 다음 틱이 같은 릴리스를 다시 받는다(222MB/틱).
+    let human = class == Class::HumanWait && !super::mutant("U23-HUMANREC");
+    if class == Class::NotAFailure || (deferred && class != Class::Permanent && !human) {
         return;
     }
     let f = m.entry("failures").or_insert_with(|| json!({}));
     let Some(f) = f.as_object_mut() else { return };
-    let count = f.get(key).and_then(|v| v.get("count")).and_then(Value::as_u64).unwrap_or(0) as u32 + 1;
+    // ★1.1.23 F4: 사람 몫(human_wait)과 그 밖 class 사이를 넘나들면 횟수를 1부터 — 사람 몫 대기 횟수가 일시 백오프(4회 뒤 포기)를 오염시키지 않게.
+    //   칸 추가 0(1.1.22 판독·기록 호환 그대로) · 옛 class 끼리(transient↔permanent)는 종전대로 이어 셈.
+    let prev = f.get(key);
+    let prev_human = prev.and_then(|v| v.get("class")).and_then(Value::as_str) == Some("human_wait");
+    let crossed = prev.is_some() && prev_human != (class == Class::HumanWait) && !super::mutant("U23-CLASSRESET");
+    // ★codex 1R C3: 손상·구판 칸의 극단 count·now 에서도 패닉·감김 0 — 포화 연산 + 상한 FAIL_COUNT_MAX · next_at 은 now 보다 과거로 안 감.
+    let raw = prev.and_then(|v| v.get("count")).and_then(Value::as_u64).unwrap_or(0);
+    let sat = !super::mutant("U23-SATURATE");
+    let count = if crossed {
+        1
+    } else if sat {
+        (raw.min(FAIL_COUNT_MAX as u64) as u32).saturating_add(1).min(FAIL_COUNT_MAX)
+    } else {
+        raw as u32 + 1
+    };
+    let after = |secs: u64| if sat { now.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)) } else { now + secs as i64 };
     let (cls, next_at) = match class {
         Class::Permanent => ("permanent", i64::MAX),
-        _ => ("transient", failures::backoff_after(count).map(|s| now + s as i64).unwrap_or(i64::MAX)),
+        Class::HumanWait => ("human_wait", after(failures::human_backoff_after(count))),
+        _ => ("transient", failures::backoff_after(count).map(after).unwrap_or(i64::MAX)),
     };
-    f.insert(key.to_string(), json!({"class": cls, "count": count, "next_at": next_at}));
+    let mut rec = json!({"class": cls, "count": count, "next_at": next_at});
+    // ★1.1.23 ⑥: 실패 사유(단계·사유 200자) — 1.1.22 판독기(`check::Failure`)는 모르는 칸을 무시한다.
+    if !o.fail_detail.is_empty() && !super::mutant("U23-FDETAIL") {
+        rec["detail"] = json!(o.fail_detail);
+    }
+    f.insert(key.to_string(), rec);
 }
 
 /// 상담소 접점 폴더(`javis_counsel.config_dir()` 와 같은 규칙).
@@ -193,6 +232,7 @@ mod tests {
             to_version: "1.1.9".into(),
             force_permanent: false,
             detail: String::new(),
+            fail_detail: String::new(),
             notes_ko: Some("새 판".into()),
         }
     }

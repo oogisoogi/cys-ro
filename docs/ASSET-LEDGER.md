@@ -89,6 +89,7 @@
 | `skill:heygen-avatar-render-api` | 스킬 | 본부↗·좌석↗ | 우리 제작(팩 정본) | 있음 | 팩에있음 | 하 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · HeyGen 분당 종량제 + API 키 · 비용 위험 |
 | `skill:heygen-avatar-render-gate` | 스킬 | 본부↗·좌석↗ | 우리 제작(팩 정본) | 있음 | 팩에있음 | 하 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · HeyGen 분당 종량제 + API 키 · 비용 위험 |
 | `skill:hwp` | 스킬 | 본부↗·좌석↗ | 바깥 · NomaDamas/k-skill(MIT · THIRD_PARTY.md) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 한글(HWP) 문서 읽기 — 국내 사용자 필수 · 설정 0 |
+| `skill:jubo-weekly` | 스킬 | 본부↗·로컬·좌석↗ | 우리 제작(12-11 · 교회 매주 주보 · 정본 문서 = 본부 행정 매뉴얼) | 없음 | 전용 | — | 교회 내부 업무(주보 원고·교회 일정·사람 이름) · 본부 행정 매뉴얼과 기준값 파일을 가리킴 = 사용자에게 갈 일 없음 |
 | `skill:korean-character-count` | 스킬 | 본부↗·좌석↗ | 바깥 · NomaDamas/k-skill(MIT · THIRD_PARTY.md) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 맞춤법·글자수·AI 티 고치기 — 말로 바로 씀 · 비용 0 |
 | `skill:korean-humanizer` | 스킬 | 본부↗·좌석↗ | 바깥 · NomaDamas/k-skill(MIT · THIRD_PARTY.md) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 맞춤법·글자수·AI 티 고치기 — 말로 바로 씀 · 비용 0 |
 | `skill:korean-spell-check` | 스킬 | 본부↗·좌석↗ | 바깥 · NomaDamas/k-skill(MIT · THIRD_PARTY.md) | 있음 | 팩에있음 | 상 | 판 대조: 본부 링크 = 설치 팩 1.1.14 · 파일 블롭 전부 저장소 이력에 있음(본부 쪽 신판 0) → 갱신 대상 0 · 맞춤법·글자수·AI 티 고치기 — 말로 바로 씀 · 비용 0 |
@@ -179,6 +180,8 @@
 | `asset:video-production/next-to-review.md` | 문서 | 본부 자산 | 우리 제작 · 교회 영상 제작 운영 | — | 전용 | — | master 영상 제작 운영 문서 |
 | `asset:video-production/workflow-checklist.md` | 문서 | 본부 자산 | 우리 제작 · 교회 영상 제작 운영 | — | 전용 | — | master 영상 제작 운영 문서 · 납품 기준(-14 LUFS)은 skill-revisions 제안으로 스킬 반영 대기 |
 | `asset:REFERENCE-*` | 장부 | 본부 자산 | 운영 장부(.bak 포함) | — | 전용 | — | master 운영 장부 |
+| `asset:chrome-avatars-R` | 그림+설정 사본 | 본부 자산 | 우리 운영(12-10 · 크롬 프로필 아바타 R1~R3 · 이름 바꾸기 앞 설정 사본·옛 아바타 캐시) | — | 전용 | — | 이 맥 크롬 프로필 운영 자료(설정 사본 = 계정 표시 정보가 든 개인 설정) · 운영 전용 |
+| `asset:data-context-checklist` | 점검표 초안 | 본부 자산 | 우리 제작(12-15 · 초안 · 박사님 확정 전) | — | 전용 | — | 확신도 미달(「박사님 확정 전」 초안) · 예시에 교회 출석·헌금 자료 · 확정 뒤 다시 판정 |
 | `path:~/.cys/pack/hooks/inject-context.sh` | 훅 수정 | 검토 반영(IDX:51) | 팩 정본 | — | 팩에있음 | — | 설치본 = 저장소 판 바이트 동일(cmp) |
 | `path:~/.cys/pack/skills/skill-writing` | 스킬 1줄 | 검토 반영(IDX:75) | 팩 정본 | — | 넣음 | — | 시험 입력 2~3개 줄 = feat/asset-skills 3fdb4b96 이식으로 들어옴 |
 | `path:~/.cys/pack/agents.json` | 설정 | 검토 반영(IDX:98) | 사용자 소유 설정(임베드가 덮지 않음) | — | 전용 | — | Fable 5.2 줄은 이 맥 설정 · 저장소 기본값 변경은 이 갈래 범위 밖 |

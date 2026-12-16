@@ -29,6 +29,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallerClass {
     Seat(u64),
+    /// ★F1(287 VERIFY) ⑤ 환경값으로만 얻은 좌석 — **좁히는 데만** 쓴다(자리마다 「종전 판정 ∧ 그 좌석 판정」).
+    ///   환경값 좌석 번호는 받는 데몬과 다른 데몬의 번호일 수 있고(번호는 데몬마다 1부터) 위조도 된다.
+    EnvSeat(u64),
     /// 환경값이 말하는 좌석이 이 데몬에 없다(닫힌 좌석의 잔여) — 번호는 진단용.
     DeadSeat(u64),
     /// 다른 데몬(소켓)의 좌석에서 온 호출.
@@ -44,6 +47,7 @@ pub(crate) enum CallerClass {
 /// 자리 A(surface.close) — 거부할 꼴인가. 좌석 꼴(`Seat`)은 거부가 아니라 소유 게이트로 넘긴다.
 /// 바깥·판독 실패·윈도우 = 종전 통과.
 pub(crate) fn close_denies(c: CallerClass) -> bool {
+    // EnvSeat 은 거부가 아니라 그 좌석의 소유 게이트로(= 종전 익명 통과보다 좁다).
     matches!(c, CallerClass::DeadSeat(_) | CallerClass::ForeignSeat)
 }
 
@@ -67,7 +71,7 @@ pub(crate) fn tombstone_decision(
 ) -> Result<(), String> {
     match class {
         CallerClass::Outside | CallerClass::Unsupported => Ok(()),
-        CallerClass::Seat(_) => match seat_role {
+        CallerClass::Seat(_) | CallerClass::EnvSeat(_) => match seat_role {
             Some(r) if is_privileged(r) || r == target => Ok(()),
             Some(r) => Err(format!("좌석(역할 {r})은 자기 역할이 아닌 묘비({target})를 심거나 걷을 수 없다")),
             None => Err(format!("역할 없는 좌석은 묘비({target})를 심거나 걷을 수 없다")),
@@ -85,6 +89,27 @@ pub(crate) trait ProcView {
     fn parent_of(&self, pid: u32) -> Option<u32>;
     /// None = 환경을 못 읽음(맥 플랫폼 바이너리는 env 를 숨긴다 · 권한) — 「키 없음」 과 다르다.
     fn env_of(&self, pid: u32) -> Option<SeatEnv>;
+    /// 실행 파일 이름(경로 마지막 조각) — 못 읽음 = None.
+    fn exe_name(&self, pid: u32) -> Option<String>;
+}
+
+/// ★F3·F11(287 VERIFY) 조상에 **이 데몬이 아닌 cysd** 가 있는가 — 다른 부서 데몬의 좌석(그 자손)에서 온 호출.
+///   `start` 에서 위로 최대 16단 · 이 데몬 pid 를 만나면 멈춘다(이 데몬이 띄운 것은 남이 아니다) · 판독 실패 = 아님(종전).
+fn under_foreign_daemon(start: u32, own_pid: u32, v: &impl ProcView) -> bool {
+    let mut cur = start;
+    for _ in 0..16 {
+        if cur == own_pid {
+            return false;
+        }
+        if v.exe_name(cur).is_some_and(|n| n == "cysd") {
+            return true;
+        }
+        match v.parent_of(cur) {
+            Some(p) if p > 1 && p != cur => cur = p,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// `surface:12` · `12` · ` 0012 ` → 12. 숫자 아님 = None.
@@ -115,6 +140,7 @@ pub(crate) fn classify(
     seat_pid_to_id: &HashMap<u32, u64>,
     is_live_id: impl Fn(u64) -> bool,
     own_socket: &Path,
+    own_pid: u32,
     v: &impl ProcView,
 ) -> CallerClass {
     let Some(sid) = v.sid_of(caller_pid) else {
@@ -130,6 +156,10 @@ pub(crate) fn classify(
         if let Some(id) = v.parent_of(sid).and_then(|p| seat_pid_to_id.get(&p)) {
             return CallerClass::Seat(*id);
         }
+    }
+    // ③′(F3·F11) 실행 파일 기준 — 호출자 또는 산 세션 리더의 조상에 남의 cysd(환경값과 무관 · `CYS_SOCKET=<본부>` 꼴도 잡는다).
+    if under_foreign_daemon(caller_pid, own_pid, v) || (leader_alive && under_foreign_daemon(sid, own_pid, v)) {
+        return CallerClass::ForeignSeat;
     }
     let env = v.env_of(caller_pid).unwrap_or_default();
     let env_seat = env.surface.as_deref().and_then(parse_surface_env);
@@ -147,7 +177,7 @@ pub(crate) fn classify(
     }
     // ⑤
     match env_seat {
-        Some(id) if is_live_id(id) => CallerClass::Seat(id),
+        Some(id) if is_live_id(id) => CallerClass::EnvSeat(id),
         Some(id) => CallerClass::DeadSeat(id),
         None => CallerClass::Outside, // ⑥
     }
@@ -181,6 +211,19 @@ impl ProcView for OsProcView {
             let rest = &s[s.rfind(')')? + 1..];
             rest.split_whitespace().nth(1)?.parse().ok().filter(|p: &u32| *p > 0)
         }
+    }
+    fn exe_name(&self, pid: u32) -> Option<String> {
+        use sysinfo::{Pid, ProcessesToUpdate, System};
+        let target = Pid::from_u32(pid);
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            false,
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+        let pr = sys.process(target)?;
+        let from_exe = pr.exe().and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned());
+        from_exe.or_else(|| Some(pr.name().to_string_lossy().into_owned())).filter(|n| !n.is_empty())
     }
     fn env_of(&self, pid: u32) -> Option<SeatEnv> {
         use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -236,7 +279,7 @@ pub(crate) fn classify_unresolved(daemon: &crate::state::Daemon, caller_pid: u32
             let s = daemon.surfaces.lock().unwrap();
             (s.values().map(|x| (x.pid, x.id)).collect(), s.keys().copied().collect())
         };
-        classify(caller_pid, &map, |id| live.contains(&id), &daemon.socket_path, &OsProcView)
+        classify(caller_pid, &map, |id| live.contains(&id), &daemon.socket_path, std::process::id(), &OsProcView)
     }
 }
 
@@ -252,6 +295,7 @@ mod tests {
         parent: HashMap<u32, u32>,
         env: HashMap<u32, Option<SeatEnv>>,
         env_reads: RefCell<u32>,
+        exe: HashMap<u32, &'static str>,
     }
     impl ProcView for Fake {
         fn sid_of(&self, pid: u32) -> Option<u32> {
@@ -263,12 +307,16 @@ mod tests {
         fn parent_of(&self, pid: u32) -> Option<u32> {
             self.parent.get(&pid).copied()
         }
+        fn exe_name(&self, pid: u32) -> Option<String> {
+            self.exe.get(&pid).map(|s| s.to_string())
+        }
         fn env_of(&self, pid: u32) -> Option<SeatEnv> {
             *self.env_reads.borrow_mut() += 1;
             self.env.get(&pid).cloned().unwrap_or(Some(SeatEnv::default()))
         }
     }
     const OWN: &str = "/tmp/own.sock";
+    const OWN_PID: u32 = 40;
     fn seats() -> HashMap<u32, u64> {
         HashMap::from([(500, 7), (600, 8)]) // 좌석 pid 500 = 좌석 7 · 600 = 좌석 8
     }
@@ -279,7 +327,7 @@ mod tests {
         Some(SeatEnv { surface: Some(surface.into()), socket: Some(socket.into()) })
     }
     fn run(f: &Fake, pid: u32) -> CallerClass {
-        classify(pid, &seats(), live, Path::new(OWN), f)
+        classify(pid, &seats(), live, Path::new(OWN), OWN_PID, f)
     }
 
     #[test]
@@ -304,9 +352,9 @@ mod tests {
     #[test]
     fn claude_tool_shell_dead_falls_to_env_seat() {
         let f = Fake { sid: HashMap::from([(902, 701)]), env: HashMap::from([(902, env("7", OWN))]), ..Default::default() };
-        assert_eq!(run(&f, 902), CallerClass::Seat(7));
+        assert_eq!(run(&f, 902), CallerClass::EnvSeat(7), "⑤ = 환경값 좌석(좁히는 데만)");
         let f2 = Fake { sid: HashMap::from([(902, 701)]), env: HashMap::from([(902, env("surface:8", OWN))]), ..Default::default() };
-        assert_eq!(run(&f2, 902), CallerClass::Seat(8), "surface: 접두도 같은 좌석");
+        assert_eq!(run(&f2, 902), CallerClass::EnvSeat(8), "surface: 접두도 같은 좌석");
     }
 
     #[test]
@@ -381,7 +429,7 @@ mod tests {
     fn launchd_session_is_not_a_leader() {
         // sid 1(launchd) 은 리더로 보지 않는다 → 환경값 길.
         let f = Fake { sid: HashMap::from([(1400, 1)]), alive: vec![1], env: HashMap::from([(1400, env("7", OWN))]), ..Default::default() };
-        assert_eq!(run(&f, 1400), CallerClass::Seat(7));
+        assert_eq!(run(&f, 1400), CallerClass::EnvSeat(7));
     }
 
     #[test]
@@ -415,6 +463,46 @@ mod tests {
         assert!(!ok(CallerClass::DeadSeat(4), None, "x"));
         assert!(!ok(CallerClass::ForeignSeat, None, "x"));
         assert!(!ok(CallerClass::Unreadable, None, "x"), "macOS·Linux 판독 실패 = 거부(윈도우 Unsupported 와 다름)");
+    }
+
+    #[test]
+    fn foreign_daemon_by_executable_even_with_same_socket_env() {
+        // F3 A8b: 부서 bash 좌석(800 · 부모 = 남의 cysd 50)이 `CYS_SOCKET=<본부>` 로 부름 — 환경 소켓이 같아도 남의 데몬.
+        let f = Fake {
+            sid: HashMap::from([(905, 800)]),
+            alive: vec![800],
+            parent: HashMap::from([(905, 800), (800, 50)]),
+            exe: HashMap::from([(50, "cysd")]),
+            env: HashMap::from([(905, env("1", OWN))]),
+            ..Default::default()
+        };
+        assert_eq!(run(&f, 905), CallerClass::ForeignSeat);
+        // F11: 환경값을 다 지운 부서 좌석도 같다.
+        let f2 = Fake { env: HashMap::from([(905, Some(SeatEnv::default()))]), ..f };
+        assert_eq!(run(&f2, 905), CallerClass::ForeignSeat);
+        // 이 데몬(40)이 띄운 프로세스(phoenix 등)는 남이 아니다 — 위로 가다 이 데몬에서 멈춘다.
+        let f3 = Fake {
+            sid: HashMap::from([(906, 906)]),
+            alive: vec![906],
+            parent: HashMap::from([(906, OWN_PID), (OWN_PID, 50)]),
+            exe: HashMap::from([(OWN_PID, "cysd"), (50, "cysd")]),
+            ..Default::default()
+        };
+        assert_eq!(run(&f3, 906), CallerClass::Outside);
+    }
+
+    #[test]
+    fn env_seat_only_narrows_at_every_site() {
+        // 머리말 약속 「환경값은 거부 방향으로만」 — EnvSeat 의 허용 집합 ⊆ 종전(Outside) 의 허용 집합(자리마다).
+        let p = |r: &str| r == "master" || r.starts_with("cso");
+        for (role, target) in [(Some("master"), "worker-1"), (Some("worker-1"), "master"), (None, "x"), (Some("cso"), "y")] {
+            let env_ok = tombstone_decision(CallerClass::EnvSeat(7), role, target, p).is_ok();
+            let old_ok = tombstone_decision(CallerClass::Outside, None, target, p).is_ok();
+            assert!(!env_ok || old_ok, "묘비: EnvSeat 이 종전보다 넓다 {role:?}→{target}");
+        }
+        // 닫기: EnvSeat 은 거부가 아니라 그 좌석 소유 게이트(종전 = 전부 통과) — 넓어질 수 없다.
+        assert!(!close_denies(CallerClass::EnvSeat(7)));
+        // send(A′)·cys-dept(C) 는 자리 코드가 「종전 판정 ∧ 좌석 판정」 · 「cso 면 종전 판정으로 내려감」 = e2e(c2_env_seat_*)·단위(identify) 로 확인.
     }
 
     #[test]

@@ -879,7 +879,7 @@ enum Command {
     /// CYS_SURFACE_ID로 자기 surface를 찾아 데몬 roles 맵의 role을 출력(미등록 시 빈 줄·exit 0).
     SurfaceRole {
         /// ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) 환경값이 아니라 **데몬이 커널 pid 로 본** 호출자를 한 줄로:
-        /// `seat <역할|->` · `dead_seat -` · `foreign_seat -` · `outside -` · `unreadable -` · `unsupported -`(윈도우).
+        /// `seat <역할|->` · `seat_env <역할|->` · `dead_seat -` · `foreign_seat -` · `outside -` · `unreadable -` · `unsupported -`(윈도우).
         /// 판정 불가(데몬 무응답·옛 데몬) = exit 2. cys-dept 관문 전용(환경값 두 개를 지우면 좌석이 사람 셸로 보이던 길).
         #[arg(long)]
         by_peer: bool,

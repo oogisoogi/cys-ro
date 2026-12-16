@@ -2829,6 +2829,11 @@ fn identify_peer(daemon: &Daemon, caller_pid: Option<u32>) -> Value {
             let role = daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone());
             json!({"class": "seat", "surface_id": s, "role": role})
         }
+        C::EnvSeat(s) => {
+            // ★F1 환경값으로만 얻은 좌석 — cys-dept 는 이것으로 **막기만** 한다(cso 라도 통과 근거가 아니다).
+            let role = daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone());
+            json!({"class": "seat_env", "surface_id": s, "role": role})
+        }
         C::DeadSeat(n) => json!({"class": "dead_seat", "surface_id": n}),
         C::ForeignSeat => json!({"class": "foreign_seat"}),
         C::Outside => json!({"class": "outside"}),
@@ -2871,6 +2876,12 @@ fn check_send_acl_seat_aware(
         if let Some(p) = caller_pid {
             match crate::caller_session::classify_unresolved(daemon, p) {
                 crate::caller_session::CallerClass::Seat(s) => from_sid = Some(s),
+                // ★F1(287 VERIFY) ⑤ 환경값 좌석 = 좁히는 데만: 종전(external) 판정과 그 좌석 판정을 **둘 다** 지나야 허용.
+                //   (환경값 좌석 번호는 다른 데몬의 번호일 수 있고 위조도 된다 — 어느 쪽이든 종전보다 넓어지지 않게.)
+                crate::caller_session::CallerClass::EnvSeat(s) => {
+                    check_send_acl_from(daemon, caller_pid, None, target, params)?;
+                    from_sid = Some(s);
+                }
                 crate::caller_session::CallerClass::DeadSeat(n) => {
                     daemon.bus.publish(
                         "acl.denied_dead_seat",
@@ -10152,7 +10163,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             let caller_sid = match detached {
-                Some(crate::caller_session::CallerClass::Seat(s)) => Some(s),
+                // EnvSeat(⑤) 도 그 좌석의 소유 게이트로 — 종전 익명 통과보다 좁다(좁히는 데만 · F1).
+                Some(crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s)) => Some(s),
                 _ => caller_sid,
             };
             if let Some(cs) = caller_sid {
@@ -10488,7 +10500,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     None => crate::caller_session::classify_unresolved(daemon, p),
                 };
                 let seat_role = match class {
-                    crate::caller_session::CallerClass::Seat(s) => daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone()),
+                    crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s) => {
+                        daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone())
+                    }
                     _ => None,
                 };
                 if let Err(why) = crate::caller_session::tombstone_decision(class, seat_role.as_deref(), &role, privileged_role) {
@@ -39112,8 +39126,9 @@ mod v116_num_rpc_tests {
         assert_eq!(identify_peer(&d, None)["class"], json!("internal"));
         // 이 시험 프로세스 자신 = 좌석 아님 → outside(또는 윈도우 unsupported)
         let me = identify_peer(&d, Some(std::process::id()));
-        let want = if cfg!(windows) { "unsupported" } else { "outside" };
-        assert_eq!(me["class"], json!(want), "{me}");
+        // 시험이 cys 좌석 안에서 돌면(로컬 개발) 조상에 이 데몬이 아닌 cysd 가 있어 「남의 데몬 좌석」 이 맞다(F3 실행 파일 기준) · CI = 바깥.
+        let ok: &[&str] = if cfg!(windows) { &["unsupported"] } else { &["outside", "foreign_seat"] };
+        assert!(ok.contains(&me["class"].as_str().unwrap_or("")), "{me}");
     }
 
     /// ③ T6(데몬 호출부) — surface.create 가 짓는 역할 좌석 제목의 번호 = 보이는 번호(M15: 내부 번호를

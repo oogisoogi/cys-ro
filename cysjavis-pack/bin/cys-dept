@@ -2356,6 +2356,13 @@ cysd_role_gate() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 CSO �
         [ "$_cdrg_prole" = "-" ] && _cdrg_prole="역할 없음"
         echo "[cys-dept] ★단일소유 강제: $1 — 이 명령은 cys 좌석(역할: $_cdrg_prole) 안에서 돌고 있어 막았다. 부서 만들기·내리기는 master 에게 말로 시키거나 앱 단추로 하라(좌석 밖 터미널에서는 그대로 된다)." >&2
         exit 7 ;;
+      seat_env)
+        # ★F1(287 VERIFY) 환경값으로만 얻은 좌석 = 좁히는 데만 — cso 가 아니면 막고, cso 라도 여기서 통과시키지 않고 아래 종전 판정으로.
+        if [ "$_cdrg_prole" != "cso" ]; then
+          [ "$_cdrg_prole" = "-" ] && _cdrg_prole="역할 없음"
+          echo "[cys-dept] ★단일소유 강제: $1 — 이 명령은 cys 좌석(역할: $_cdrg_prole)에서 떨어져 나온 프로세스라 막았다. 부서 만들기·내리기는 master 에게 말로 시키거나 앱 단추로 하라(좌석 밖 터미널에서는 그대로 된다)." >&2
+          exit 7
+        fi ;;
       dead_seat|foreign_seat)
         echo "[cys-dept] ★단일소유 강제: $1 — 닫힌 좌석에 남은 프로세스나 다른 부서 좌석에서 온 명령이라 막았다. 부서 일은 master 에게 말로 시키거나 앱 단추로 하라." >&2
         exit 7 ;;

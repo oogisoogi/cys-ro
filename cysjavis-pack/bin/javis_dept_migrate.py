@@ -257,7 +257,7 @@ def _register_hook(settings_path, cmd, do_fix, old=frozenset()):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps(data, ensure_ascii=False, indent=2))
-            os.replace(tmp, settings_path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -358,7 +358,7 @@ def _migrate_directive_locked(path, do_fix):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(src)
-            os.replace(tmp, path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
         except BaseException:
             try:
                 os.unlink(tmp)

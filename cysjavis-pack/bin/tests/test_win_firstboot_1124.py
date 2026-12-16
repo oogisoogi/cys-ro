@@ -305,5 +305,31 @@ class B_WinBashBundleFirst(unittest.TestCase):
         self.assertEqual(got, real + r"\bash.exe")
 
 
+class S_ClaudeConfigWritersUseRetry(unittest.TestCase):
+    """같은 꼴 전수 중 claude 설정·구성 파일을 바꾸는 직접 교체 자리 = 공용 되풀이 경유(그 밖 자리는 보고서 표)."""
+
+    SITES = [("javis_guard_register.py", "(tmp, path)   # 1124"),
+             ("javis_dept_migrate.py", "(tmp, settings_path)   # 1124"),
+             ("javis_dept_migrate.py", "(tmp, path)   # 1124"),
+             ("javis_preflight.py", "(tmp, mcp_path)   # 1124"),
+             ("javis_preflight.py", "(tmp, config_path)   # 1124"),
+             ("javis_preflight.py", "(tmp, settings_path)   # 1124")]
+
+    def test_sites_route_through_replace_with_retry(self):
+        for f, frag in self.SITES:
+            src = open(os.path.join(BIN, f), encoding="utf-8").read()
+            line = next((ln for ln in src.splitlines() if frag in ln and "self-test" not in ln
+                         and "index(" not in ln), "")
+            self.assertIn("_lock.replace_with_retry if _lock is not None else os.replace", line, (f, frag))
+
+    def test_no_direct_replace_left_on_those_targets(self):
+        for f, tgt in (("javis_preflight.py", "os.replace(tmp, config_path)"),
+                       ("javis_preflight.py", "os.replace(tmp, mcp_path)"),
+                       ("javis_dept_migrate.py", "os.replace(tmp, settings_path)"),
+                       ("javis_guard_register.py", "os.replace(tmp, path)")):
+            src = open(os.path.join(BIN, f), encoding="utf-8").read()
+            self.assertNotIn(tgt, src, (f, tgt))
+
+
 if __name__ == "__main__":
     unittest.main()

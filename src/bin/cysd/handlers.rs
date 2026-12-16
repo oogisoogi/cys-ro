@@ -4954,6 +4954,16 @@ struct DirectSettle {
     handed_at: std::time::Instant,
     /// `surface.input_injected` payload (None = quiet caller).
     input_event: Option<Value>,
+    /// ★(TICKET=cysr-1124-win-resume-1217 · C1) 묶인 본문+Return 결판(WrittenSubmitted) 뒤 세울 제출 확인 재료 — 큐 배달과 같은
+    /// [`crate::governance::arm_queue_submit_check`]. None = 세우지 않음(묶인 본문 경로만 Some).
+    submit_check: Option<DirectSubmitCheck>,
+}
+
+/// ★(C1) 직접 경로 제출 확인 재료 — 본문 원문 · 발신 좌석 · 인계 순간 세션 기록 스냅숏(`transcript_snapshot`).
+struct DirectSubmitCheck {
+    body: String,
+    from: Option<u64>,
+    transcript: Option<(String, u64)>,
 }
 
 impl DirectSettle {
@@ -5018,6 +5028,11 @@ impl DirectSettle {
         if let Some(p) = self.input_event {
             daemon.bus.publish("surface.input_injected", "surface", Some(self.sid), p);
         }
+        // ★(C1) 본문과 그 Return 을 다 썼다 — 받는 TUI 가 붙여넣기를 늦게 끝내 Return 이 먹혔을 수 있다(벤더 #28137 · 윈 12-17 순환
+        //   재주입 접힘). 큐 배달과 같은 제출 확인 기록을 세운다(판정·간격·상한·경보는 그 장치 그대로 · 새 판정 0).
+        if let (T::WrittenSubmitted { .. }, Some(c)) = (t, self.submit_check.as_ref()) {
+            crate::governance::arm_queue_submit_check(&s, &c.body, c.from, &self.request_id, "send", false, c.transcript.clone());
+        }
         if let T::PartialExact { envelope, reason, .. } | T::PartialUnknown { envelope, reason, .. } = t {
             if !reason.ends_with(SUBMIT_WITHHELD) {
                 daemon.bus.publish(
@@ -5049,6 +5064,7 @@ fn hand_off_direct_job(
     settle.gen_at_handoff = surface.input_gen.load(Ordering::Acquire);
     settle.planned = plan.planned_bytes();
     settle.handed_at = std::time::Instant::now();
+    let note_bound_body = settle.submit_check.is_some();
     let handed = settle.submit_handed;
     if handed {
         surface.inject_track.submit_handed();
@@ -5062,7 +5078,9 @@ fn hand_off_direct_job(
         resume: None,
         settle: Some(Box::new(move |t: &crate::agent_write::Terminal| settle.run(t))),
         guard: None,
-        note_body: body_owner.is_some(),
+        // ★(C1) 묶인 본문(제출 확인 대상)은 소유 각인이 없어도(오너 토큰 · 순환 재주입) 기계 본문으로 적는다 — 큐 배달이 모든 본문을
+        //   소유 결측으로 적는 것과 같은 규칙(제출 확인의 「입력줄 = 그 본문」 판정 재료 · 각인 등급은 그대로).
+        note_body: body_owner.is_some() || note_bound_body,
         body_owner,
     };
     let err = try_write(surface, crate::state::WriteReq::Agent(Box::new(job)), id);
@@ -5226,6 +5244,11 @@ fn bind_held_and_write(
                 None => (params.get("from").cloned().unwrap_or(Value::Null), false),
             };
             json!({"bytes": body.text.len(), "from": from, "from_verified": from_verified, "request_id": body.request_id})
+        }),
+        submit_check: Some(DirectSubmitCheck {
+            body: body.text.clone(),
+            from: verified_from.or_else(|| claimed_from_sid(params)),
+            transcript: crate::governance::transcript_snapshot(surface),
         }),
     };
     let plan = crate::agent_write::Plan::raw(&written).with_submit(cr_min_gap_ms(), 0);
@@ -8908,6 +8931,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             json!({"bytes": text.len(), "from": from, "from_verified": from_verified,
                                    "request_id": request.id})
                         }),
+                        submit_check: None, // ★(C1) 제출 확인은 묶인 본문 경로만(본문 안 CR·clear_first 직접 쓰기는 종전)
                     };
                     Some((request, plan, proof, daemon.agent_journal(), settle))
                 }

@@ -826,3 +826,54 @@ fn b360_r2_control_a_retry_after_pending_types_the_body_twice() {
     assert!(caught.is_err(), "the exactly-once pin must FAIL on a duplicated history");
     crate::agent_write::set_test_sync_settle(true);
 }
+
+// ═══════════ ★(TICKET=cysr-1124-win-resume-1217 · C1) 묶인 본문+Return 결판 뒤 제출 확인 ═══════════
+// 윈 실물(12-17 07:56 · worker 순환): 순환 재주입 본문(31,897자)이 `submit_held` → Return 으로 묶여 데몬이 본문+150ms+Return 을
+// 한 번에 썼는데(`input_injected`) claude 가 붙여넣기를 다 받기 전에 Return 을 처리해 `[Pasted text` 로 접힌 채 3분 미제출.
+// 큐 배달에는 같은 꼴을 잡는 제출 확인(`arm_queue_submit_check` · Return 재시도 ≤3)이 있는데 직접 경로 결판에는 없었다.
+// 오너 토큰 호출(순환 도구 · cys inject)은 잔여 소유 각인이 없어 기계 본문 기록조차 남지 않았다(`residue_owner`).
+
+/// 적색→녹색: 좌석 자기신고 호출자의 묶인 본문+Return 결판 뒤 제출 확인 기록이 선다.
+#[test]
+fn c1_a_bound_body_and_return_arms_the_submit_check() {
+    let fx = fx("c1-claimed");
+    let s = seat(&fx, true);
+    let _ = send(&fx, &s, 900, "c1 bound body");
+    let k = ret(&fx, &s, 900);
+    assert_eq!(k["result"]["bound"], "legacy", "{k}");
+    let c = s.inject_track.submit_check().expect("묶인 본문+Return 결판 뒤 제출 확인 기록이 없다(C1)");
+    assert_eq!(c.needle, crate::state::SubmitCheck::needle_of("c1 bound body"));
+    assert_eq!(c.from, Some(900));
+}
+
+/// 적색→녹색: 오너 토큰 호출자(순환 재주입 · `inject_text_opts`)도 같다 — 기계 본문 기록 + 제출 확인 기록.
+#[test]
+fn c1_an_owner_token_bound_body_is_recorded_and_checked() {
+    let fx = fx("c1-owner");
+    let s = seat(&fx, true);
+    let tok = fx.daemon.operator_token.clone().expect("데몬 토큰");
+    // 좌석 밖 CLI(순환 도구) = 커널 peer 의 부모 프로세스로 호출자를 가른다(`CallerKey::Process`) — 살아 있는 pid 여야 풀린다.
+    let me = Some(std::process::id());
+    let call = |method: &str, params: Value| {
+        let crate::handlers::Reply::Single(v) = dispatch(&fx.daemon, Request { id: json!(1), method: method.into(), params }, me) else { panic!("single reply") };
+        v
+    };
+    let r = call("surface.send_text", json!({"surface_id": s.id, "text": "c1 owner body", "authoritative": true, "owner_token": tok}));
+    assert_eq!(r["result"]["held"], "awaiting_submit", "{r}");
+    let k = call("surface.send_key", json!({"surface_id": s.id, "key": "Return", "authoritative": true, "owner_token": tok}));
+    assert!(k["result"]["bound"].is_string(), "{k}");
+    let b = s.inject_track.last_body().expect("오너 토큰 묶인 본문이 기계 본문으로 기록되지 않았다(C1)");
+    assert!(b.owner.is_none(), "각인(소유) 등급은 바꾸지 않는다: {:?}", b.owner);
+    let c = s.inject_track.submit_check().expect("오너 토큰 묶인 본문 결판 뒤 제출 확인 기록이 없다(C1)");
+    assert_eq!(c.body_at, b.at);
+}
+
+/// 대조군: 본문만 쓰이고 Return 을 잃은 결판(PartialExact)에는 기록을 세우지 않는다(제출 Return 을 안 쓴 것은 재시도 대상이 아니다).
+#[test]
+fn c1_a_return_lost_settlement_arms_nothing() {
+    let fx = fx("c1-lost");
+    let s = seat(&fx, true);
+    let _ = send(&fx, &s, 900, "c1 lost body");
+    let _ = bind_with_return_lost(&fx.daemon, s.id, Some(1), Some(json!({"from": "surface:900"})));
+    assert!(s.inject_track.submit_check().is_none(), "Return 을 쓰지 않은 결판에 제출 확인을 세웠다");
+}

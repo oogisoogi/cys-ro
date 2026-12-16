@@ -87,7 +87,7 @@ def _v1_scrub_obj(obj):
     return obj
 
 
-# ═══════════════ 1.1.24 floor 층(설계 DESIGN-FLOOR · 시제품 r3 d4756871cb7d) ═══════════════
+# ═══════════════ 1.1.24 floor 층(설계 DESIGN-FLOOR · 시제품 r3c b989748d4f47) ═══════════════
 # 바닥: 위 기준판을 정규화본 위에서 똑같이 차례로 돌리며 각 치환이 덮은 구간을 기록하고, 그 구간을 원문 자리로
 # 되짚어 원문 위에서 가린다 — 기준판이 가린 글자는 전부 가리고(퇴행 0) 그 밖 글자는 원문 그대로 둔다.
 # 더하기(헷갈릴 여지가 거의 없는 것만): 세 토막 JWT · 접속용 스킴의 비밀번호 칸 · 밑줄 결합 라벨의 열쇠 꼴 값 ·
@@ -322,7 +322,7 @@ def _apply_j(text, spans):
 
 def _looks_json(text):
     t = text.strip()
-    if not t or t[0] not in "[{" or t[-1] not in "]}":
+    if not t or t[0] not in '[{"' or t[-1] not in ']}"':          # 최상위 JSON 글자열도(codex R1 #5)
         return False
     try:
         json.loads(t)

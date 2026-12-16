@@ -367,6 +367,17 @@ class E_Counterexamples(unittest.TestCase):
             self.assertEqual(S.scrub(x)[1], 1, x)
 
 
+class CodexR1(unittest.TestCase):
+    """codex 1R(2026-12-17) 반례 중 고친 것 — 최상위 JSON 글자열도 가린 뒤 JSON 으로 풀린다(기준판은 깨뜨림)."""
+
+    def test_top_level_json_string(self):
+        for x in ('"password=abc"', '"응답 token=Ab3Kq9 끝"', ' "secret: x" '):
+            o, n = S.scrub(x)
+            self.assertGreater(n, 0, x)
+            self.assertIsInstance(json.loads(o), str)
+        self.assertEqual(S.scrub('"plain"'), ('"plain"', 0))
+
+
 class Callers(unittest.TestCase):
     """③ 웨이크업 대기 파일 · ⑧ 표시 전용 칸(state_ledger actor · hud fx 보관본)."""
 

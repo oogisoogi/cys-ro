@@ -297,6 +297,8 @@ open({out:?}, "w").write(b.decode() + "rc=0\n")
     b.type_in(hq, a, &format!("( (sleep 0.3; python3 {}) & )", py10.display()));
     let r10 = b.wait_out("a10", 20);
     assert!(b.live(hq, idle), "F10 이중 fork 의 only_if_empty 닫기가 남의 빈 좌석을 닫았다: {r10}");
+    // 거부가 실제로 찍혔는가(공허 방지 · 287 §8 권고) — close_if_empty 의 거부 코드.
+    assert!(r10.contains("empty_seat_busy"), "F10 거부 문구가 없다(명령이 실제로 돌았나): {r10}");
     // F4: 좌석 안 프로세스가 **소유 토큰**을 실어 다른 데몬(부서)의 좌석을 닫음 = 정상 길(앱 단추·하네스) → 통과
     let tok = std::fs::read_to_string(b.daemons[dept].sock.with_file_name("operator.token")).expect("부서 데몬 operator.token").trim().to_string();
     let dv = b.seat(dept, "victim-tok");

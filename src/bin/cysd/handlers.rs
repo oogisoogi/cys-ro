@@ -903,13 +903,27 @@ fn close_if_empty_late_children(surface: &crate::state::Surface) -> usize {
     governance::collect_descendants(&sys, surface.pid).len()
 }
 
-fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option<u32>) -> Value {
-    let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option<u32>, params: &Value) -> Value {
+    let mut caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    // ★1.1.24 F10(287 VERIFY) 빈 좌석 회수 갈래도 사슬로 못 푼 발신을 caller_session 으로 가른다(닫기 갈래 판정 앞에서 빠지던 입구):
+    //   좌석 꼴(EnvSeat 포함) = 그 좌석으로 아래 caller_ok 재평가 · 닫힌 좌석 잔여·남의 데몬 좌석 = 거부 · 바깥·판독 실패·윈도우·
+    //   소유 토큰·대상의 생성자 = 종전(익명 허용).
+    let mut refused = false;
+    if let (None, Some(p)) = (caller_sid, caller_pid) {
+        if !caller_is_owner(daemon, params, None) && !caller_is_creator(daemon, None, Some(p), sid) {
+            match crate::caller_session::classify_unresolved(daemon, p) {
+                crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s) => caller_sid = Some(s),
+                c if crate::caller_session::close_denies(c) => refused = true,
+                _ => {}
+            }
+        }
+    }
     let caller_role = caller_sid.and_then(|cs| daemon.get_surface(cs)).and_then(|s| s.role.lock().unwrap().clone());
-    let caller_ok = match caller_sid {
-        None => true,
-        Some(cs) => cs == sid || caller_role.as_deref().is_some_and(privileged_role),
-    };
+    let caller_ok = !refused
+        && match caller_sid {
+            None => true,
+            Some(cs) => cs == sid || caller_role.as_deref().is_some_and(privileged_role),
+        };
     let Some(surface) = daemon.get_surface(sid) else {
         return err_response(id, "not_found", &format!("surface {sid} not found"));
     };
@@ -10101,7 +10115,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // ★1.1.9 2판 ③(master#9343f472 결정 A): 빈 좌석 회수 갈래 — 아래 소유 게이트와 **별개 계약**이다.
             if params.get("only_if_empty").and_then(|v| v.as_bool()) == Some(true) {
-                return Reply::Single(close_if_empty(daemon, &id, sid, caller_pid));
+                return Reply::Single(close_if_empty(daemon, &id, sid, caller_pid, &params));
             }
             // 신원·소유 게이트: close_surface는 대상 surface의 자식 프로세스 트리 전체를 kill하고
             // 셸을 죽이며 roles 매핑·인플라이트 큐까지 정리하는 변경계 RPC 중 파괴력이 가장 크다.

@@ -236,5 +236,74 @@ class M_MarkerRetry(unittest.TestCase):
         self.assertIn('_marker_payload["preflight_retry"]', src)
 
 
+class P_PromoteWithoutBash(unittest.TestCase):
+    """⑦ promote-request: bash 없음 + 승격 대기 표식 없음 = 할 일 없음(생략 rc 0) · 표식 있음 = 종전 127."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.B = load("javis_bootstrap")
+
+    def test_no_pending_is_a_recorded_skip(self):
+        d = tempfile.mkdtemp()
+        try:
+            code, out = self.B._promote_without_bash(Exception("bash 를 찾지 못했다"), cys_dir=d)
+            self.assertEqual(code, 0)
+            self.assertIn("생략", out)
+            self.assertIn("bash 를 찾지 못했다", out, "사유는 기록에 남는다")
+        finally:
+            shutil.rmtree(d)
+
+    def test_pending_keeps_127(self):
+        d = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(d, "state"))
+            open(os.path.join(d, "state", "ceo-pending"), "w").close()
+            code, out = self.B._promote_without_bash(Exception("x"), cys_dir=d)
+            self.assertEqual(code, 127)
+        finally:
+            shutil.rmtree(d)
+
+    def test_pending_path_matches_cys_dept(self):
+        src = open(os.path.join(BIN, "cys-dept"), encoding="utf-8").read()
+        self.assertIn('CEO_PENDING="$HOME/.cys/state/ceo-pending"', src, "두 자리가 갈리면 생략 판정이 틀린다")
+
+    def test_both_branches_use_helper(self):
+        src = open(os.path.join(BIN, "javis_bootstrap.py"), encoding="utf-8").read()
+        self.assertEqual(src.count("code, out = _promote_without_bash(e)"), 2)
+        self.assertNotIn('code, out = 127, "%s: %s" % (type(e).__name__, e)', src)
+
+
+class B_WinBashBundleFirst(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.O = load("javis_org")
+
+    def test_bundle_found_with_registry_only_path(self):
+        # 윈 실물 레지스트리 PATH(bash 0) · 번들 = %LOCALAPPDATA%\cys\runtime\git\bin\bash.exe
+        la = r"C:\Users\user\AppData\Local"
+        path = ";".join([r"C:\Windows\system32", r"C:\Windows", r"C:\Windows\System32\Wbem",
+                         r"C:\Users\user\AppData\Local\Microsoft\WindowsApps", r"C:\Users\user\.local\bin",
+                         r"C:\Users\user\AppData\Local\cys"])
+        bundle = la + r"\cys\runtime\git\bin\bash.exe"
+        files = {r"C:\Windows\system32\bash.exe", bundle}
+        got = self.O.win_bash(path, sysroot=r"C:\Windows", isfile=lambda p: p in files, localappdata=la)
+        self.assertEqual(got, bundle)
+
+    def test_bundle_wins_over_path_bash(self):
+        la = r"C:\Users\user\AppData\Local"
+        other = r"C:\Program Files\Git\usr\bin"
+        bundle = la + r"\cys\runtime\git\bin\bash.exe"
+        files = {other + r"\bash.exe", bundle}
+        got = self.O.win_bash(other, sysroot=r"C:\Windows", isfile=lambda p: p in files, localappdata=la)
+        self.assertEqual(got, bundle)
+
+    def test_no_bundle_falls_back_to_path_scan(self):
+        la = r"C:\Users\user\AppData\Local"
+        real = r"C:\Program Files\Git\usr\bin"
+        files = {real + r"\bash.exe"}
+        got = self.O.win_bash(real, sysroot=r"C:\Windows", isfile=lambda p: p in files, localappdata=la)
+        self.assertEqual(got, real + r"\bash.exe")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -282,6 +282,28 @@ def _degraded_fields(data):
 PREFLIGHT_RETRY_CAP = 3
 
 
+# ★1124 ⑤: ⑦ promote-request 를 bash 없이 맞았을 때. `cys-dept promote-if-pending --request-only` 는 승격 대기 표식
+#   (`~/.cys/state/ceo-pending` — cys-dept CEO_PENDING 과 같은 자리)이 **없으면** 아무것도 하지 않는 no-op 이다(조건 =
+#   표식 ∧ 마커 ∧ 부서≥1). 새 설치 첫 켜기는 표식이 없으니 bash 가 없어도 놓친 일이 없다 → 실패(127)가 아니라 생략으로 적는다.
+#   표식이 **있으면** 알림 하나를 못 낸 것이므로 종전대로 127 + 사유(다음 부트가 다시 시도한다 · 대기 표식은 그대로).
+CEO_PENDING_REL = os.path.join("state", "ceo-pending")
+
+
+def _promote_without_bash(e, cys_dir=None):
+    pend = os.path.join(cys_dir or CYS_DIR, CEO_PENDING_REL)
+    try:
+        os.lstat(pend)
+        has_pending = True
+    except FileNotFoundError:
+        has_pending = False
+    except OSError:
+        has_pending = True                   # 조회 실패는 '없다' 가 아니다(종전 127 쪽)
+    if not has_pending:
+        return 0, ("생략 — %s: %s · 승격 대기 표식(%s) 없음 = 이 신호가 할 일 없음(request-only no-op 조건)"
+                   % (type(e).__name__, e, pend))
+    return 127, "%s: %s · 승격 대기 표식 있음(%s) — 알림을 못 냈다 · 다음 부트가 다시 시도" % (type(e).__name__, e, pend)
+
+
 def _preflight_incomplete(data):
     st = data.get("preflight_state")
     if st == "error":
@@ -4273,7 +4295,7 @@ def _cmd_run_chain(log):
                 import javis_org
                 argv = javis_org.dept_cmd(dept, ["promote-if-pending", "--request-only"], posix_bash=True)
             except Exception as e:   # bash 없음(BashNotFound)·형제 import 실패 = 신호만 생략(best-effort · 부트는 계속)
-                code, out = 127, "%s: %s" % (type(e).__name__, e)
+                code, out = _promote_without_bash(e)
             else:
                 code, out = _run(argv, timeout=30)
             log.step(STEP.PROMOTE_REQUEST, code, out)  # best-effort — 실패해도 부트는 성공
@@ -4305,7 +4327,7 @@ def _cmd_run_chain(log):
                 import javis_org
                 argv = javis_org.dept_cmd(base_dept, ["promote-if-pending", "--request-only"], posix_bash=True)
             except Exception as e:   # bash 없음(BashNotFound)·형제 import 실패 = 신호만 생략(best-effort · 부트는 계속)
-                code, out = 127, "%s: %s" % (type(e).__name__, e)
+                code, out = _promote_without_bash(e)
             else:
                 code, out = _run(argv, timeout=30, env=_sig_env)
             log.step(STEP.PROMOTE_REQUEST, code,

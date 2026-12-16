@@ -295,8 +295,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     (`check_send_acl(` → `check_send_acl_seat_aware(`) 뿐. 앱의 모든 GUI 쓰기는 owner_token 을 싣고(src-tauri/src/main.rs surface.send_text 조립부),
   //     check_send_acl_seat_aware 는 소유 토큰이 맞으면 새 판정을 건너뛰어 종전 check_send_acl 과 같은 입력으로 본체를 부른다 → 사람 입력의 판정 동일.
   //     direct_agent_intent sha256 be390348… = 기준과 바이트 동일.
+  //   ★옮긴 근거 17(TICKET=cysr-1124-caller-fix-1217 · 287 VERIFY F1·F3·F4·F10·F11 · handlers 4750c1d1… → 0e36c613f5683394… · state.rs 그대로):
+  //   · 바뀐 곳 = surface.close(소유 토큰이면 판정 건너뜀 · EnvSeat 도 소유 게이트) · close_if_empty(사슬 못 푼 발신 판정 · params 인자 추가) ·
+  //     check_send_acl_seat_aware(EnvSeat = 종전 external ∧ 좌석 판정) · tombstone.set·identify_peer(EnvSeat) · identify 단위 시험 · 사라진 함수 0 · 쓰기 부름 0.
+  //   · `"surface.send_text" => {` 갈래 = 근거 16 과 바이트 동일(이번 회차는 그 갈래 무접촉) · 앱 GUI 쓰기 = owner_token → 새 판정 건너뜀(그대로).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "4750c1d140b062cf80b4deacbf393a3cde39483437ecbb8b90c04062fb9ae1d6",
+    "src/bin/cysd/handlers.rs": "0e36c613f56833940d2b37556b91cf118383c18168aeab3007a6d688ef314002",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

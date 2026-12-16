@@ -54,6 +54,30 @@ pub(crate) struct SeatEnv {
     pub socket: Option<String>,
 }
 
+/// 자리 B(tombstone.set) — 묘비를 심거나 걷을 수 있는가. `class` = 호출자 꼴(조상 사슬로 풀린 좌석도 `Seat`) ·
+/// `seat_role` = 그 좌석의 역할 · `target` = 묘비 대상 역할.
+/// 좌석: 특권(master·cso*) 또는 **자기 역할**만 · 역할 없는 좌석 = 거부 · 닫힌 좌석의 잔여·남의 데몬 좌석·판독 실패 = 거부
+/// (부활 차단을 잘못 심는 쪽이 더 해롭고, 정당 호출자는 전부 바깥이거나 master·cso 좌석이다 — 전수 = 커밋 본문) ·
+/// 바깥·윈도우(Unsupported) = 종전 통과. 데몬 내부(pid 없음)는 호출자가 부르지 않는다.
+pub(crate) fn tombstone_decision(
+    class: CallerClass,
+    seat_role: Option<&str>,
+    target: &str,
+    is_privileged: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    match class {
+        CallerClass::Outside | CallerClass::Unsupported => Ok(()),
+        CallerClass::Seat(_) => match seat_role {
+            Some(r) if is_privileged(r) || r == target => Ok(()),
+            Some(r) => Err(format!("좌석(역할 {r})은 자기 역할이 아닌 묘비({target})를 심거나 걷을 수 없다")),
+            None => Err(format!("역할 없는 좌석은 묘비({target})를 심거나 걷을 수 없다")),
+        },
+        CallerClass::DeadSeat(n) => Err(format!("닫힌 좌석 {n} 에 남은 프로세스는 묘비를 바꿀 수 없다")),
+        CallerClass::ForeignSeat => Err("다른 부서(데몬)의 좌석은 이 데몬의 묘비를 바꿀 수 없다".into()),
+        CallerClass::Unreadable => Err("호출자를 확인할 수 없어 묘비를 바꾸지 않았다".into()),
+    }
+}
+
 /// OS 판독기 — 순수 판정과 떼어 시험에서 주입한다.
 pub(crate) trait ProcView {
     fn sid_of(&self, pid: u32) -> Option<u32>;
@@ -375,6 +399,22 @@ mod tests {
         //   이 단언은 모든 OS 에서 돈다: 윈도우 = Unsupported 고정 · 유닉스 = 판정함(None).
         assert_eq!(platform_class(), if cfg!(windows) { Some(CallerClass::Unsupported) } else { None });
         assert!(!close_denies(CallerClass::Unsupported));
+    }
+
+    #[test]
+    fn tombstone_site_policy() {
+        let p = |r: &str| r == "master" || r.starts_with("cso");
+        let ok = |c, r: Option<&str>, t| tombstone_decision(c, r, t, p).is_ok();
+        assert!(ok(CallerClass::Outside, None, "master"), "바깥(사람 셸·데몬이 띄운 phoenix) = 종전 통과");
+        assert!(ok(CallerClass::Unsupported, None, "master"), "윈도우 = 종전 통과(거부로 떨어지지 않는다 · master#04b1f6c6 ⑴)");
+        assert!(ok(CallerClass::Seat(1), Some("master"), "worker-3"), "master 좌석 = 남의 역할도");
+        assert!(ok(CallerClass::Seat(1), Some("cso-2"), "worker-3"), "cso* 좌석 = 남의 역할도");
+        assert!(ok(CallerClass::Seat(1), Some("worker-3"), "worker-3"), "자기 역할");
+        assert!(!ok(CallerClass::Seat(1), Some("worker-3"), "master"), "워커 → master 묘비 거부");
+        assert!(!ok(CallerClass::Seat(1), None, "worker-3"), "역할 없는 좌석 거부");
+        assert!(!ok(CallerClass::DeadSeat(4), None, "x"));
+        assert!(!ok(CallerClass::ForeignSeat, None, "x"));
+        assert!(!ok(CallerClass::Unreadable, None, "x"), "macOS·Linux 판독 실패 = 거부(윈도우 Unsupported 와 다름)");
     }
 
     #[test]

@@ -10449,6 +10449,33 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(&id, "invalid_params", "missing role"));
             };
             let remove = params.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · B) 종전 = 호출자 검사 0(워커 좌석이 master 묘비를 심고 걷음 —
+            //   AUTHORITY-THREE §1-10 재현). 좌석이면 특권(master·cso*) 또는 자기 역할만 · 좌석에서 떨어져 나간 프로세스도 그 좌석 ·
+            //   닫힌 좌석 잔여·남의 데몬 좌석·판독 실패 = 거부 · 바깥(사람 셸·cysd 가 띄운 phoenix 재동기·하네스)·윈도우 = 종전 통과.
+            //   데몬 내부(pid 없음) = 통과. 판정 정의처 = caller_session::tombstone_decision.
+            if let Some(p) = caller_pid {
+                let class = match resolve_caller_surface(daemon, p) {
+                    Some(s) => crate::caller_session::CallerClass::Seat(s),
+                    None => crate::caller_session::classify_unresolved(daemon, p),
+                };
+                let seat_role = match class {
+                    crate::caller_session::CallerClass::Seat(s) => daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone()),
+                    _ => None,
+                };
+                if let Err(why) = crate::caller_session::tombstone_decision(class, seat_role.as_deref(), &role, privileged_role) {
+                    daemon.bus.publish(
+                        "tombstone.denied",
+                        "surface",
+                        None,
+                        json!({"role": role, "remove": remove, "caller_pid": p, "caller_class": format!("{class:?}")}),
+                    );
+                    return Reply::Single(err_response(
+                        &id,
+                        "tombstone_denied",
+                        &format!("tombstone denied: {why} — master·CSO 좌석이나 좌석 밖 셸·앱에서 하라"),
+                    ));
+                }
+            }
             if remove {
                 daemon.remove_tombstone(&role);
             } else {

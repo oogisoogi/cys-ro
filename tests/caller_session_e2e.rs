@@ -299,3 +299,29 @@ fn a2_send_from_detached_reviewer_and_dead_seat_is_denied() {
     assert!(o.status.success(), "사람 셸 send: {}", String::from_utf8_lossy(&o.stderr));
 }
 
+// ───────────────────────────── B · tombstone ─────────────────────────────
+#[test]
+fn b_tombstone_only_privileged_or_own_role_from_seats() {
+    let mut b = Box_::new("t");
+    let hq = b.start();
+    let wk = b.seat(hq, "worker-t");
+    let ms = b.seat(hq, "master");
+    let run = |b: &Box_, seat: u64, args: &str, name: &str| -> String {
+        let o = b.out(name);
+        b.type_in(hq, seat, &format!("cys tombstone {args} > {o} 2>&1; echo rc=$? >> {o}", o = o.display()));
+        b.wait_out(name, 20)
+    };
+    let r = run(&b, wk, "master", "t1");
+    assert!(r.contains("rc=1") && r.contains("tombstone_denied"), "워커 좌석이 master 묘비를 심었다: {r}");
+    let r = run(&b, wk, "worker-t", "t2");
+    assert!(r.contains("rc=0"), "자기 역할 묘비는 된다: {r}");
+    let r = run(&b, wk, "worker-t --remove", "t3");
+    assert!(r.contains("rc=0"), "자기 역할 묘비 걷기: {r}");
+    b.type_in(hq, wk, &detached(&b, "cys tombstone master", "t4", "0.5"));
+    let r = b.wait_out("t4", 20);
+    assert!(r.contains("tombstone_denied"), "워커 이중 fork 가 master 묘비를 심었다: {r}");
+    let r = run(&b, ms, "worker-zz", "t5");
+    assert!(r.contains("rc=0"), "master 좌석은 남의 역할 묘비를 심는다(phoenix tombstone 수동 길): {r}");
+    let o = b.cys(hq, &["tombstone", "worker-zz", "--remove"]);
+    assert!(o.status.success(), "바깥(사람 셸·데몬이 띄운 phoenix)은 그대로: {}", String::from_utf8_lossy(&o.stderr));
+}

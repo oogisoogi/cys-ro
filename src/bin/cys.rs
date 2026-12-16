@@ -10092,7 +10092,48 @@ fn diag_hook(ctx: &DoctorCtx, fix: bool) -> DiagItem {
     // ★U4-B2④: 개인 프로필 판정(종전 base arm 그대로 · --fix 포함)을 먼저 하고, 그 **뒤에** 실소비
     //   config 폴더를 판독해 합친다(순서: --fix 가 같은 파일을 고쳤으면 그 결과를 본다).
     let personal = diag_hook_personal(ctx, fix);
-    diag_hook_with_consumed(ctx, personal)
+    with_preflight_retry_note(diag_hook_with_consumed(ctx, personal), &ctx.state_base, &ctx.pack_dir)
+}
+
+/// ★TICKET=cysr-1124-win-firstboot-1217 — base 마커(`~/.cys/.master-bootstrapped`)의 `preflight_retry` 를 hook 항목에 얹는다.
+///
+/// 윈 1.1.22 첫 켜기 실물: preflight 가 C28 에서 죽어 각성 **밖** 훅(reflect-scan · commit-memory-nudge · pack-guard 등 —
+/// 목록 정본은 팩 `javis_preflight.SELFCORR_HOOKS`)이 빠졌는데 이 항목은 각성 훅 2개만 보아 OK 였다(16 OK · 0 WARN).
+/// 그 목록을 여기에 베끼지 않는다(사본 드리프트) — 부트가 마커에 남긴 「중간에 멈춤」 기록을 읽어 드러낸다(읽기 전용 · --fix 무관).
+/// 판독 불가·부재 = 아무것도 얹지 않는다(이 기록이 없던 옛 마커와 같다 · 종전 판정 그대로).
+fn preflight_retry_note(marker: &Value, pack_dir: &std::path::Path) -> Option<(String, String)> {
+    let r = marker.get("preflight_retry")?;
+    let n = r.get("n").and_then(|v| v.as_i64());
+    let cap = r.get("cap").and_then(|v| v.as_i64()).unwrap_or(3);
+    let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+    let detail = format!(
+        "앞 부트의 preflight 가 중간에 멈췄다({}/{cap}회 · {reason}) — 각성 밖 훅(reflect-scan·commit-memory-nudge·pack-guard 등)이 \
+         빠졌을 수 있다",
+        n.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+    );
+    let manual = format!("python3 \"{}\" --fix", pack_dir.join("bin").join("javis_preflight.py").display());
+    let action = match n {
+        Some(v) if v >= cap => format!("자동 다시 돌기 상한에 닿았다 — 손으로 {manual}"),
+        _ => format!("다음 부트가 preflight 를 저절로 다시 돈다 · 지금 채우려면 {manual}"),
+    };
+    Some((detail, action))
+}
+
+fn with_preflight_retry_note(item: DiagItem, state_base: &std::path::Path, pack_dir: &std::path::Path) -> DiagItem {
+    let marker = match std::fs::read_to_string(state_base.join(".master-bootstrapped"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(cys::strip_utf8_bom(&raw)).ok())
+    {
+        Some(v) => v,
+        None => return item,
+    };
+    let Some((detail, action)) = preflight_retry_note(&marker, pack_dir) else { return item };
+    DiagItem {
+        name: item.name,
+        status: diag_status_max(item.status, DiagStatus::Warn),
+        detail: format!("{detail} · {}", item.detail),
+        action: if item.action.is_empty() { action } else { format!("{action} · {}", item.action) },
+    }
 }
 
 /// ★U4-B2④ 실소비 config 폴더의 각성 훅 상태(판독 전용 — 이 경로는 아무 것도 쓰지 않는다).
@@ -44481,6 +44522,34 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         // --fix → 등록 → OK, 재진단 OK
         assert_eq!(diag_hook(&ctx, true).status, DiagStatus::Ok);
         assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★TICKET=cysr-1124-win-firstboot-1217: 각성 훅이 다 있어도 마커에 「preflight 중간에 멈춤」 기록이 있으면 hook = Warn.
+    /// 기록 없음·판독 불가 마커 = 종전 판정 그대로(OK).
+    #[test]
+    fn doctor_hook_warns_when_marker_says_preflight_stopped_midway() {
+        let base = std::env::temp_dir().join(format!("cys-doc-hook-1124-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ctx = doctor_ctx_at(&base);
+        std::fs::create_dir_all(&ctx.pack_dir).unwrap();
+        std::fs::write(&ctx.settings_paths[0], "{}").unwrap();
+        assert_eq!(diag_hook(&ctx, true).status, DiagStatus::Ok, "전제: 각성 훅 등록 = OK");
+        let marker = base.join(".master-bootstrapped");
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","orchestra_check":"exit 0"}"#).unwrap();
+        assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok, "기록 없는 마커 = 종전 그대로");
+        std::fs::write(&marker, "{bad").unwrap();
+        assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok, "판독 불가 마커 = 종전 그대로");
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","preflight_retry":{"n":1,"reason":"error","cap":3}}"#).unwrap();
+        let d = diag_hook(&ctx, false);
+        assert_eq!(d.status, DiagStatus::Warn, "{}", d.detail);
+        assert!(d.detail.contains("중간에 멈췄다(1/3회"), "{}", d.detail);
+        assert!(d.action.contains("저절로 다시"), "{}", d.action);
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","preflight_retry":{"n":3,"reason":"error","cap":3}}"#).unwrap();
+        let d = diag_hook(&ctx, false);
+        assert_eq!(d.status, DiagStatus::Warn);
+        assert!(d.action.contains("상한에 닿았다") && d.action.contains("javis_preflight.py"), "{}", d.action);
         let _ = std::fs::remove_dir_all(&base);
     }
 

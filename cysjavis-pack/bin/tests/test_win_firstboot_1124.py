@@ -142,5 +142,60 @@ class R_ReplaceRetry(unittest.TestCase):
             shutil.rmtree(d)
 
 
+class I_FixLoopIsolation(unittest.TestCase):
+    """preflight --fix 직렬 루프: 한 검사 예외 → 그 검사만 FAIL(.crash) · 뒤 검사는 돈다."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.PF = load("javis_preflight")
+
+    def _pf(self, only=None):
+        pf = self.PF.Preflight(fix=True, skips=set(), mode="fix", only=only)
+        return pf
+
+    def test_crash_in_one_check_does_not_stop_later_checks(self):
+        pf = self._pf()
+        ran = []
+
+        def c27_before():
+            ran.append("c27")
+            pf.add("C27.x", "OK", "앞")
+
+        def c28_self_correction():
+            ran.append("c28")
+            raise win_err(5)
+
+        def c29_after():
+            ran.append("c29")
+            pf.add("C29.x", "OK", "뒤")
+        rows = pf._run_serial([c27_before, c28_self_correction, c29_after])
+        self.assertEqual(ran, ["c27", "c28", "c29"], "C28 뒤 검사가 돌아야 한다")
+        crash = [r for r in rows if r["id"] == "C28.crash"]
+        self.assertEqual(len(crash), 1, rows)
+        self.assertEqual(crash[0]["status"], "FAIL")
+        self.assertIn("PermissionError", crash[0]["detail"])
+        self.assertIn("C29.x", [r["id"] for r in rows])
+
+    def test_crash_row_survives_only_filter(self):
+        pf = self._pf(only={"C28.self-correction"})
+
+        def c28_self_correction():
+            raise RuntimeError("boom")
+        rows = pf._run_serial([c28_self_correction])
+        self.assertEqual([r["id"] for r in rows], ["C28.crash"], "표적 재측정에서도 죽음은 보인다")
+
+    def test_keyboard_interrupt_is_not_swallowed(self):
+        pf = self._pf()
+
+        def c01_x():
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            pf._run_serial([c01_x])
+
+    def test_run_uses_isolated_serial_loop_in_fix_mode(self):
+        src = open(os.path.join(BIN, "javis_preflight.py"), encoding="utf-8").read()
+        self.assertIn("return self._run_serial(checks)", src)
+
+
 if __name__ == "__main__":
     unittest.main()

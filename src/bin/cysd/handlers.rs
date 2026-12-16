@@ -10123,7 +10123,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   결함8 창작자 등급과 같은 판정)는 가르지 않고 종전 길을 탄다 — 좌석에서 nohup·& 로 떨어진 `cys launch-agent` 가
             //   기동 실패로 자기가 만든 좌석을 되돌리는(cause=reap) 길이 「그 좌석」 으로 바뀌어 거부되지 않게.
             let detached = match (caller_sid, caller_pid) {
-                (None, Some(p)) if !caller_is_creator(daemon, None, Some(p), sid) => {
+                // ★F4(287 VERIFY) 앱 닫기 단추·시험 하네스처럼 소유/운영 토큰을 실은 발신은 send 와 같이 판정을 건너뛴다(같은 UID 한계 = 원작자 고지).
+                (None, Some(p)) if !caller_is_creator(daemon, None, Some(p), sid) && !caller_is_owner(daemon, &params, None) => {
                     Some(crate::caller_session::classify_unresolved(daemon, p))
                 }
                 _ => None,

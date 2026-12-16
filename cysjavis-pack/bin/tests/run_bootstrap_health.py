@@ -11683,7 +11683,7 @@ def h_seed_capgate_1():
     bsrc = _read(os.path.join(BIN_DIR, "javis_bootstrap.py"))
     need("capgate-unresolved.json" in bsrc and "_cap_unresolved" in bsrc,
          "부트 fast path 가 미해소 표식을 읽지 않는다(지속화만 있고 소비가 없다)")
-    need("if _marker_fresh and not _cap_unresolved:" in bsrc,
+    need("if _marker_fresh and not _cap_unresolved and not _retry_pending:" in bsrc,   # 1124: 중간 멈춤 표시도 AND(능력 게이트 AND 는 그대로)
          "fast path 조건에 미해소 표식이 AND 로 들어가지 않았다")
     need('"--only", "C28.self-correction"' in bsrc,
          "재측정이 표적(C28)이 아니다 — 전량 preflight 재실행은 부트 지연·큐 적체를 만든다")

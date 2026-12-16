@@ -815,6 +815,81 @@ check("6b preflight FAIL 비치명 — 체인 계속 exit 0", code == 0, "exit=%
 check("6b preflight FAIL이어도 부트 완료 마커 생성", os.path.exists(marker_path(home)))
 shutil.rmtree(tmp)
 
+# ── 6c. ★TICKET=cysr-1124-win-firstboot-1217: preflight 가 중간에 멈춘 부트 → 같은 판 다음 부트가 preflight 를 다시 돈다 ──
+#   윈 1.1.22 실물: C28 이 WinError 5 로 죽어(판정 줄 없음 · traceback) 뒤 검사가 안 돌았는데 마커가 현재 판으로 남아
+#   다음 부트가 fast path 로 preflight 를 생략했다. 스텁 preflight = 호출 수를 세고, 각본대로 「멈춤」 또는 「READY」.
+def _pf_script_stub(home, tmp, script):
+    """script = 호출 차례별 'crash' | 'ready' 목록(끝을 넘으면 마지막 값)."""
+    cnt = os.path.join(tmp, "pf-count")
+    with open(os.path.join(home, ".cys", ".pack-version"), "w", encoding="utf-8") as f:
+        f.write("1.1.24-t6c")      # 'unknown' 이면 fast path 자체가 꺼진다(마커 신선 판정) — 실물처럼 판을 박는다
+    with open(os.path.join(home, ".cys", "pack", "bin", "javis_preflight.py"), "w", encoding="utf-8") as f:
+        f.write("import os, sys\n"
+                "p = %r\n"
+                "n = int(open(p).read()) + 1 if os.path.exists(p) else 1\n"
+                "open(p, 'w').write(str(n))\n"
+                "plan = %r\n"
+                "act = plan[min(n, len(plan)) - 1]\n"
+                "if act == 'crash':\n"
+                "    sys.stderr.write('Traceback (most recent call last):\\nPermissionError: [WinError 5] 액세스가 거부되었습니다\\n')\n"
+                "    sys.exit(1)\n"
+                "print('preflight: READY — FAIL 0')\n" % (cnt, script))
+    return lambda: int(open(cnt).read()) if os.path.exists(cnt) else 0
+
+
+def _marker_doc(home):
+    with open(marker_path(home), encoding="utf-8") as f:
+        return json.load(f)
+
+
+tmp = tempfile.mkdtemp(prefix="boot-t6c-")
+env, home = make_env(tmp)
+calls_n = _pf_script_stub(home, tmp, ["crash", "ready"])
+code, _, _ = run(env)
+m1 = _marker_doc(home) if os.path.exists(marker_path(home)) else {}
+check("6c-1 멈춘 preflight 도 비치명 — exit 0 · 마커에 「다음에 다시」 n=1",
+      code == 0 and (m1.get("preflight_retry") or {}).get("n") == 1, "exit=%d marker=%r" % (code, m1))
+code, _, _ = run(env)
+m2 = _marker_doc(home)
+check("6c-2 ★같은 판 다음 부트가 preflight 를 다시 돈다(호출 2) · 온전히 끝나 표시가 지워진다",
+      code == 0 and calls_n() == 2 and "preflight_retry" not in m2, "calls=%d marker=%r" % (calls_n(), m2))
+code, _, _ = run(env)
+check("6c-3 그 다음 부트 = fast path(호출 그대로 2)", code == 0 and calls_n() == 2, "calls=%d" % calls_n())
+shutil.rmtree(tmp)
+
+tmp = tempfile.mkdtemp(prefix="boot-t6d-")
+env, home = make_env(tmp)
+calls_n = _pf_script_stub(home, tmp, ["crash"])          # 영영 멈춤
+for _ in range(5):
+    run(env)
+m = _marker_doc(home)
+check("6d ★상한: 계속 멈춰도 같은 판에서 preflight 는 3번까지만(끝없는 되풀이 금지) · 기록은 마커에 남는다",
+      calls_n() == 3 and (m.get("preflight_retry") or {}).get("n") == 3, "calls=%d marker=%r" % (calls_n(), m))
+shutil.rmtree(tmp)
+
+# 6e. ★이미 굳은 기기(master#6b084021 · 윈 실물 = 1.1.22 마커 · preflight_retry 없음 · 재시작 뒤에도 훅 빠짐): 1.1.24 로 판이
+#   올라가면 마커가 신선하지 않아 첫 부트가 preflight 를 끝까지 돈다(= 빠진 훅을 채운다). 같은 판 그대로면 이 고침으로도
+#   생략된다(표시가 없으니) — 그 대조군도 함께 남긴다.
+tmp = tempfile.mkdtemp(prefix="boot-t6e-")
+env, home = make_env(tmp)
+calls_n = _pf_script_stub(home, tmp, ["ready"])                  # .pack-version = 1.1.24-t6c
+with open(marker_path(home), "w", encoding="utf-8") as f:
+    json.dump({"pack_version": "1.1.22", "binary_version": "cysr 1.1.22", "lane": "base", "orchestra_check": "exit 0"}, f)
+code, _, _ = run(env)
+check("6e-1 ★굳은 기기(옛 판 마커 · 표시 없음) + 판 올라감 → 첫 부트가 preflight 를 돈다(호출 1) · 새 판 마커",
+      code == 0 and calls_n() == 1 and _marker_doc(home).get("pack_version") == "1.1.24-t6c",
+      "exit=%d calls=%d marker=%r" % (code, calls_n(), _marker_doc(home)))
+shutil.rmtree(tmp)
+tmp = tempfile.mkdtemp(prefix="boot-t6e2-")
+env, home = make_env(tmp)
+calls_n = _pf_script_stub(home, tmp, ["ready"])
+with open(marker_path(home), "w", encoding="utf-8") as f:
+    json.dump({"pack_version": "1.1.24-t6c", "lane": "base", "orchestra_check": "exit 0"}, f)
+code, _, _ = run(env)
+check("6e-2 대조군: 같은 판 + 표시 없음 = fast path(호출 0) — 판이 그대로인 굳은 기기는 이 고침만으로 낫지 않는다",
+      code == 0 and calls_n() == 0, "exit=%d calls=%d" % (code, calls_n()))
+shutil.rmtree(tmp)
+
 # ── 7. assert-ready: 부재=5 · warn=0 · off=0 · 버전 불일치=5 · 일치=0 ──
 tmp = tempfile.mkdtemp(prefix="boot-t7-")
 env, home = make_env(tmp)

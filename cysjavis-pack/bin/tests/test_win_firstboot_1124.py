@@ -197,5 +197,44 @@ class I_FixLoopIsolation(unittest.TestCase):
         self.assertIn("return self._run_serial(checks)", src)
 
 
+class M_MarkerRetry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.B = load("javis_bootstrap")
+
+    def test_incomplete_when_no_verdict_or_crash_rows(self):
+        inc = self.B._preflight_incomplete
+        self.assertTrue(inc({"preflight_state": "error"}))
+        self.assertTrue(inc({"preflight_state": "not_ready",
+                             "preflight_fail_rows": ["[FAIL] C28.crash — PermissionError: x"]}))
+        self.assertFalse(inc({"preflight_state": "not_ready", "preflight_fail_rows": ["[FAIL] C07 — 핀"]}))
+        self.assertFalse(inc({}))
+        self.assertFalse(inc({"preflight_state": "absent"}))
+
+    def test_retry_payload_counts_up_and_resets_on_new_pack(self):
+        nxt = self.B._preflight_retry_next
+        self.assertEqual(nxt({}, "1.1.24", True, "error")["n"], 1)
+        prev = {"pack_version": "1.1.24", "preflight_retry": {"n": 1, "reason": "error"}}
+        self.assertEqual(nxt(prev, "1.1.24", True, "error")["n"], 2)
+        other = {"pack_version": "1.1.23", "preflight_retry": {"n": 2, "reason": "error"}}
+        self.assertEqual(nxt(other, "1.1.24", True, "error")["n"], 1, "판이 바뀌면 다시 1")
+        self.assertIsNone(nxt(prev, "1.1.24", False, None), "온전히 끝나면 표시를 지운다")
+
+    def test_fast_path_is_blocked_until_cap(self):
+        blk = self.B._preflight_retry_pending
+        cap = self.B.PREFLIGHT_RETRY_CAP
+        self.assertEqual(cap, 3)
+        self.assertFalse(blk({}))
+        self.assertTrue(blk({"preflight_retry": {"n": 1}}))
+        self.assertTrue(blk({"preflight_retry": {"n": cap - 1}}))
+        self.assertFalse(blk({"preflight_retry": {"n": cap}}), "상한 — 끝없는 되풀이 금지")
+        self.assertTrue(blk({"preflight_retry": "깨진 값"}), "판독 불가 = 다시 도는 쪽(결측은 값이 아니다)")
+
+    def test_bootstrap_fast_path_consults_retry(self):
+        src = open(os.path.join(BIN, "javis_bootstrap.py"), encoding="utf-8").read()
+        self.assertIn("_marker_fresh and not _cap_unresolved and not _retry_pending", src)
+        self.assertIn('_marker_payload["preflight_retry"]', src)
+
+
 if __name__ == "__main__":
     unittest.main()

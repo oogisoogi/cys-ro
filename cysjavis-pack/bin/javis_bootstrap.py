@@ -270,6 +270,48 @@ def _degraded_fields(data):
         return {}
     return {"degraded": ["preflight_%s" % st], "preflight": data.get("preflight_verdict"),
             "preflight_fail_rows": data.get("preflight_fail_rows") or []}
+
+
+# ★TICKET=cysr-1124-win-firstboot-1217 — preflight 가 **중간에 멈춘** 부트는 마커에 「다음에 다시」 를 남긴다.
+#   윈 1.1.22 첫 켜기 실물: C28 이 settings.json 교체 중 죽어(WinError 5) 뒤 검사가 통째로 안 돌았는데 부트는 exit 0 →
+#   마커가 현재 판으로 남아 같은 판의 다음 부트는 fast path 로 preflight 를 생략 = 빠진 훅이 그 판 내내 굳었다.
+#   「중간에 멈춤」 = 판정 줄 없음(error: traceback·시간 초과) 또는 검사 예외 행(`<가족>.crash` — preflight `_run_serial`).
+#   NOT READY 자체(git 부재 같은 영구 FAIL)는 해당하지 않는다 — 매 부트 300s 를 다시 쓰게 만들지 않는다.
+#   상한 PREFLIGHT_RETRY_CAP: 같은 판에서 n 이 상한에 닿으면 fast path 로 돌아간다(끝없는 되풀이·부트 느려짐 금지) ·
+#   그 기록은 마커에 남겨 doctor 가 읽는다.
+PREFLIGHT_RETRY_CAP = 3
+
+
+def _preflight_incomplete(data):
+    st = data.get("preflight_state")
+    if st == "error":
+        return True
+    if st == "not_ready":
+        return any(".crash " in (r or "") or (r or "").rstrip().endswith(".crash")
+                   for r in (data.get("preflight_fail_rows") or []))
+    return False
+
+
+def _preflight_retry_next(prev_marker, pack_version, incomplete, reason):
+    """이번에 preflight 를 끝까지 돌린 부트가 마커에 실을 `preflight_retry`(None = 싣지 않음 = 온전히 끝남)."""
+    if not incomplete:
+        return None
+    prev = (prev_marker or {}).get("preflight_retry")
+    n = 1
+    if (prev_marker or {}).get("pack_version") == pack_version and isinstance(prev, dict) \
+            and isinstance(prev.get("n"), int):
+        n = prev["n"] + 1
+    return {"n": n, "reason": reason or "error", "cap": PREFLIGHT_RETRY_CAP}
+
+
+def _preflight_retry_pending(marker):
+    """마커가 「다음에 다시」 인가 — 상한 미만이면 True · 판독 불가 값은 True(결측은 값이 아니다 · 다시 도는 쪽)."""
+    r = (marker or {}).get("preflight_retry")
+    if r is None:
+        return False
+    if isinstance(r, dict) and isinstance(r.get("n"), int):
+        return r["n"] < PREFLIGHT_RETRY_CAP
+    return True
 # ⑤ bounded retry — 무한 대기 금지(자원 거버넌스). env 오버라이드는 테스트 하네스 전용.
 # ★예산 확대(2026-07-15 적대검증 adv#4): 냉시작 claude는 모델 로드+MCP init로 30초 내
 # agent_alive/set-status ack가 안 나 check가 조기 실패(팀은 아직 뜨는 중)했다. 노드 기동은 비동기라
@@ -3614,11 +3656,12 @@ def _cmd_run_chain(log):
     # ★성찰 P7: 재측정 자체는 여기서 **하지 않는다** — ② ping 성공 뒤로 미룬다(아래 참조).
     _cap_unresolved, _cap_mark = _capgate_unresolved_state(PACK)
     _cap_remeasure = None
-    if _marker_fresh and not _cap_unresolved:
+    _retry_pending = _marker_fresh and _preflight_retry_pending(_marker)   # 1124: 중간에 멈춘 앞 부트 → 다시
+    if _marker_fresh and not _cap_unresolved and not _retry_pending:
         log.step(STEP.PREFLIGHT, 0,
                  "레인 마커(%s)가 현재 pack_version — preflight 생략(fast path)"
                  % lane_state_path("marker"))
-    elif _marker_fresh and os.path.isfile(preflight):
+    elif _marker_fresh and not _retry_pending and os.path.isfile(preflight):
         _cap_remeasure = preflight
         log.step(STEP.PREFLIGHT, 0,
                  "레인 마커는 신선하지만 능력 게이트 미해소 표식(%s) — C28 표적 재측정을 ② ping "
@@ -3626,6 +3669,11 @@ def _cmd_run_chain(log):
                  "재면 같은 입력을 다시 재는 것이다)" % _cap_mark)
     elif os.path.isfile(preflight):
 
+        if _retry_pending:
+            _progress("① 앞 부트의 preflight 가 중간에 멈췄다(%s) — 같은 판이지만 다시 돈다(%s/%d)"
+                      % (lane_state_path("marker"), (_marker.get("preflight_retry") or {}).get("n")
+                         if isinstance(_marker.get("preflight_retry"), dict) else "?", PREFLIGHT_RETRY_CAP))
+        log.data["preflight_ran_full"] = True
         _progress("① preflight --fix 실행 중(최대 300s · 비치명 — FAIL이어도 팀 부팅 계속)…")
         code, out = _run([py, preflight, "--fix"], timeout=300)
         log.step(STEP.PREFLIGHT, code, out)
@@ -4174,6 +4222,15 @@ def _cmd_run_chain(log):
     #   게이트만 막히나"를 추적할 수 없다(조용한 강등 금지).
     if ack_pending:
         _marker_payload["orchestra_check_ack_pending"] = True
+    # ★1124: 이번에 끝까지 돌았으면 그 결과로 정하고(온전 = 표시 없음), 생략했으면 같은 판의 앞 표시를 그대로 잇는다
+    #   (상한에 닿은 기록이 다음 마커에서 사라지면 doctor 가 빠진 훅을 다시 못 본다).
+    if log.data.get("preflight_ran_full"):
+        _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data),
+                                    log.data.get("preflight_state"))
+    else:
+        _pr = _marker.get("preflight_retry") if _marker_fresh else None
+    if _pr is not None:
+        _marker_payload["preflight_retry"] = _pr
     _marker_path = lane_state_path("marker")
     ready = ready or {}
     withheld = ready.get("withheld") or []

@@ -3762,7 +3762,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)
+                    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -3892,7 +3892,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)
+                    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)

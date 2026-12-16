@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""test_win_firstboot_1124 — TICKET=cysr-1124-win-firstboot-1217 (윈 1.1.22 새 설치 첫 켜기 실물).
+
+실물(윈 master 원문 · 12-17 06:58): preflight --fix 의 C28 훅 등록이 settings.json 을 원자 교체하다
+`PermissionError [WinError 5]` 로 죽었다(javis_lock.atomic_write_bytes → os.replace 1회 · 되풀이 없음).
+그 예외를 아무도 잡지 않아 C28 뒤 검사가 통째로 안 돌았고(reflect-scan·commit-memory-nudge·pack-guard 미등록),
+부트는 exit 0 으로 끝나 마커가 현재 판으로 남았다 → 같은 판의 다음 부트는 preflight 를 생략 = 빠진 훅이 굳는다.
+⑦ promote-request 는 BashNotFound(127) — 작업 스케줄러로 뜬 cysd 가 레지스트리 PATH 만 물려받아 번들 bash 를 못 찾았다.
+
+이 파일은 모의(주입)만 쓴다 — 실제 '한쪽이 열고 있는 동안 교체' 는 윈 러너에서 따로 재현한다(진단 가지).
+  R  공용 원자 쓰기: 윈 일시 거부(5·32·33)는 짧게 되풀이 · 상한 · 끝내 안 되면 또렷한 실패 · 맥·리눅스 = 1회 그대로
+  I  preflight --fix: 한 검사가 예외로 죽어도 뒤 검사는 이어 돈다 · 죽은 검사는 FAIL 행(.crash)으로 남는다
+  M  부트 마커: preflight 가 중간에 멈췄으면 「다음에 다시」(같은 판에서도 다음 부트가 preflight 를 다시 돈다 · 상한 3)
+  B  win_bash: 번들 PortableGit 자리를 PATH 보다 먼저 본다
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BIN)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name + "_t1124", os.path.join(BIN, name + ".py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def win_err(winerror, errno_=13):
+    e = PermissionError(errno_, "액세스가 거부되었습니다")
+    e.winerror = winerror          # posix 위 모의 — 윈 OSError 의 winerror 칸
+    return e
+
+
+class R_ReplaceRetry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.L = load("javis_lock")
+
+    def _fake(self, fails, exc_factory=lambda: win_err(5)):
+        calls = []
+
+        def replace(a, b):
+            calls.append((a, b))
+            if len(calls) <= fails:
+                raise exc_factory()
+        return calls, replace
+
+    def test_windows_transient_denial_is_retried_then_succeeds(self):
+        calls, rep = self._fake(2)
+        slept = []
+        self.L.replace_with_retry("t", "d", windows=True, replace=rep, sleep=slept.append)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(slept), 2)
+
+    def test_sharing_and_lock_violation_are_retried(self):
+        for w in (32, 33):
+            calls, rep = self._fake(1, lambda w=w: win_err(w))
+            self.L.replace_with_retry("t", "d", windows=True, replace=rep, sleep=lambda s: None)
+            self.assertEqual(len(calls), 2, w)
+
+    def test_bounded_and_loud_when_it_never_clears(self):
+        calls, rep = self._fake(10 ** 6)
+        slept = []
+        with self.assertRaises(PermissionError) as cm:
+            self.L.replace_with_retry("t", "d", windows=True, replace=rep, sleep=slept.append)
+        n = len(self.L.WIN_REPLACE_DELAYS_S)
+        self.assertEqual(len(calls), n + 1, "상한 = 지연표 길이 + 1회")
+        self.assertLessEqual(sum(slept), 5.0, "부트를 늘이지 않는 상한(합 5초 이하)")
+        e = cm.exception
+        self.assertIsInstance(e, self.L.ReplaceRetryExhausted)
+        self.assertEqual(e.attempts, n + 1)
+        self.assertEqual(e.last_winerror, 5)
+        self.assertIn("d", str(e))
+        self.assertIn("%d회" % (n + 1), str(e), "또렷한 실패: 몇 번 했는지 적는다")
+
+    def test_other_errors_are_not_retried(self):
+        calls, rep = self._fake(1, lambda: FileNotFoundError(2, "없음"))
+        with self.assertRaises(FileNotFoundError):
+            self.L.replace_with_retry("t", "d", windows=True, replace=rep, sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
+
+    def test_posix_is_single_attempt_unchanged(self):
+        calls, rep = self._fake(1, lambda: PermissionError(13, "denied"))
+        with self.assertRaises(PermissionError) as cm:
+            self.L.replace_with_retry("t", "d", windows=False, replace=rep, sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIsInstance(cm.exception, self.L.ReplaceRetryExhausted, "맥·리눅스 예외 형상 불변")
+
+    def test_atomic_write_uses_the_shared_retry(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "settings.json")
+            calls, rep = self._fake(2)
+            real = os.replace
+            orig = self.L._os_replace
+            self.L._os_replace = lambda a, b: (rep(a, b), real(a, b))
+            old_win = self.L._IS_WINDOWS
+            self.L._IS_WINDOWS = True
+            self.L._sleep = lambda s: None
+            try:
+                self.L.atomic_write_text(p, '{"a": 1}')
+            finally:
+                self.L._os_replace = orig
+                self.L._IS_WINDOWS = old_win
+                self.L._sleep = __import__("time").sleep
+            with open(p, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"a": 1})
+            self.assertEqual(len(calls), 3)
+            self.assertEqual([x for x in os.listdir(d) if x.startswith(".tmp-")], [], "tmp 잔재 0")
+        finally:
+            shutil.rmtree(d)
+
+    def test_atomic_write_failure_leaves_target_and_no_tmp(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "settings.json")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"old": true}')
+            orig = self.L._os_replace
+            self.L._os_replace = lambda a, b: (_ for _ in ()).throw(win_err(5))
+            old_win = self.L._IS_WINDOWS
+            self.L._IS_WINDOWS = True
+            self.L._sleep = lambda s: None
+            try:
+                with self.assertRaises(self.L.ReplaceRetryExhausted):
+                    self.L.atomic_write_text(p, '{"new": true}')
+            finally:
+                self.L._os_replace = orig
+                self.L._IS_WINDOWS = old_win
+                self.L._sleep = __import__("time").sleep
+            with open(p, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"old": True})
+            self.assertEqual([x for x in os.listdir(d) if x.startswith(".tmp-")], [])
+        finally:
+            shutil.rmtree(d)
+
+
+if __name__ == "__main__":
+    unittest.main()

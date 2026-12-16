@@ -131,6 +131,64 @@ def pid_alive(pid):
         return True              # 판정불가 = 보수적 생존
 
 
+# ── 원자 교체의 윈도우 일시 거부 되풀이 (TICKET=cysr-1124-win-firstboot-1217) ─────────
+# 왜: 윈 1.1.22 새 설치 첫 켜기 실물 — preflight C28 이 settings.json 을 교체하다 `PermissionError [WinError 5]`
+#   로 죽었다(이 파일의 os.replace 1회 · 되풀이 0). 권한 정상·읽기 전용 아님 — 남는 것은 다른 프로세스가 그 파일을
+#   **잠깐 잡은**(누군지 모름: 같은 설정 폴더를 쓰던 claude · 백신 셋 등) 경우다. 윈도우는 교체 대상을 누가 「지우기 공유」
+#   없이 열고 있으면 MoveFileEx 를 5(ACCESS_DENIED)로 거부하고, 32(SHARING_VIOLATION)·33(LOCK_VIOLATION)도 같은 계급이다.
+#   맥·리눅스에는 이 계급이 없다 → **윈도우만** 짧게 되풀이하고, 끝내 안 되면 몇 번·몇 초 했는지 적은 또렷한 실패를 낸다.
+#   상한: 지연표 합 ≈3초(부트를 눈에 띄게 늘리지 않는다 · 읽기 전용처럼 영구인 거부도 3초 뒤 같은 실패로 끝난다).
+WIN_REPLACE_DELAYS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5)
+_WIN_TRANSIENT_DENIAL = (5, 32, 33)
+_IS_WINDOWS = (os.name == "nt")
+_os_replace = os.replace          # 시험 주입 자리(모듈 속성) — 제품 동작 스위치가 아니다
+_sleep = time.sleep
+
+
+class ReplaceRetryExhausted(PermissionError):
+    """윈도우 원자 교체가 되풀이 상한까지 거부됐다. PermissionError 의 하위라 종전 `except OSError/PermissionError`
+    호출부는 그대로 잡는다. `attempts`·`waited_s`·`last_winerror` 를 싣는다."""
+
+
+def _win_transient(e):
+    w = getattr(e, "winerror", None)
+    if w is not None:
+        return w in _WIN_TRANSIENT_DENIAL
+    return isinstance(e, PermissionError) and e.errno == errno.EACCES
+
+
+def replace_with_retry(src, dst, windows=None, replace=None, sleep=None, delays=None):
+    """os.replace(src, dst) — 윈도우의 일시 거부(5·32·33)만 지연표대로 되풀이한다. 그 밖 오류·맥·리눅스 = 1회 그대로."""
+    windows = _IS_WINDOWS if windows is None else windows
+    replace = replace or _os_replace
+    sleep = sleep or _sleep
+    delays = WIN_REPLACE_DELAYS_S if delays is None else delays
+    if not windows:
+        return replace(src, dst)
+    waited = 0.0
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return replace(src, dst)
+        except OSError as e:
+            if not _win_transient(e):
+                raise
+            if attempt > len(delays):
+                w = getattr(e, "winerror", None)
+                err = ReplaceRetryExhausted(
+                    e.errno,
+                    "원자 교체 거부 %d회·약 %.1f초 되풀이 뒤에도 실패(WinError %s) — 다른 프로세스가 대상 파일을 잡고 "
+                    "있거나(누군지 모름: claude·백신·편집기 등) 읽기 전용이다: %s -> %s" % (attempt, waited, w, src, dst))
+                err.attempts = attempt
+                err.waited_s = round(waited, 3)
+                err.last_winerror = w
+                raise err from e
+            d = delays[attempt - 1]
+            sleep(d)
+            waited += d
+
+
 # ── 원자 쓰기 (mkstemp 공용화 — 고정 .tmp 교차 파손 차단) ──────────────────────
 def atomic_write_bytes(path, data, mode=0o644):
     """같은 디렉터리 mkstemp → fsync 없이 os.replace 원자 교체.
@@ -146,7 +204,7 @@ def atomic_write_bytes(path, data, mode=0o644):
             os.chmod(tmp, mode)
         except OSError:
             pass
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)       # 윈 일시 거부만 짧게 되풀이(1124) · 맥·리눅스 = os.replace 1회 그대로
         tmp = None
     finally:
         if tmp is not None and os.path.exists(tmp):

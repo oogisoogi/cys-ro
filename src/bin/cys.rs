@@ -877,7 +877,13 @@ enum Command {
     },
     /// Print this surface's cysd-authoritative role (one word) — PreToolUse capability-gate hook용.
     /// CYS_SURFACE_ID로 자기 surface를 찾아 데몬 roles 맵의 role을 출력(미등록 시 빈 줄·exit 0).
-    SurfaceRole,
+    SurfaceRole {
+        /// ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) 환경값이 아니라 **데몬이 커널 pid 로 본** 호출자를 한 줄로:
+        /// `seat <역할|->` · `dead_seat -` · `foreign_seat -` · `outside -` · `unreadable -` · `unsupported -`(윈도우).
+        /// 판정 불가(데몬 무응답·옛 데몬) = exit 2. cys-dept 관문 전용(환경값 두 개를 지우면 좌석이 사람 셸로 보이던 길).
+        #[arg(long)]
+        by_peer: bool,
+    },
     /// ★(0.14.31 · WP-4) 빈 좌석이 쥔 역할을 이 pane 으로 **자동 재결합**한다(session-start 훅 전용).
     ///
     /// 데몬 재시작·손 기동 뒤 역할 주소는 '있는데' 그 자리에 아무도 없는 상태(죽은 에이전트의 빈
@@ -7603,7 +7609,8 @@ fn run(command: Command) -> i32 {
         }
         Command::TodoPath { role, emit_decl } => return run_todo_path(role, emit_decl),
 
-        Command::SurfaceRole => return run_surface_role(),
+        Command::SurfaceRole { by_peer: true } => return run_surface_role_by_peer(),
+        Command::SurfaceRole { by_peer: false } => return run_surface_role(),
         Command::ReclaimRole { auto, config, cwd, takeover_empty_seat, env_role } => {
             return run_reclaim_role(auto, config, cwd, takeover_empty_seat, env_role)
         }
@@ -20197,6 +20204,34 @@ fn run_reclaim_role(
                 }
             }
             0
+        }
+    }
+}
+
+/// ★1.1.24(C) `cys surface-role --by-peer` — 데몬의 `system.identify{by_peer:true}` 가 돌려준 `peer` 를 한 줄로.
+/// 자동 기동하지 않는다(역할을 묻는 행위가 데몬을 낳지 않게 — 소켓이 없으면 판정 불가 exit 2).
+fn run_surface_role_by_peer() -> i32 {
+    let socket = cys::socket_path();
+    if !socket.exists() {
+        eprintln!("[surface-role --by-peer] 판정 불가: 데몬 소켓 없음({})", socket.display());
+        return 2;
+    }
+    let timeout = std::time::Duration::from_millis(BUDGET_TICK_MS * 4);
+    match request_on_timeout(&socket, "system.identify", json!({"by_peer": true}), timeout) {
+        Ok(r) => match r.get("peer").and_then(|p| p.get("class")).and_then(|c| c.as_str()) {
+            Some(class) => {
+                let role = r["peer"]["role"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+                println!("{class} {role}");
+                0
+            }
+            None => {
+                eprintln!("[surface-role --by-peer] 판정 불가: 데몬이 peer 칸을 주지 않음(옛 데몬)");
+                2
+            }
+        },
+        Err(e) => {
+            eprintln!("[surface-role --by-peer] 판정 불가: {e}");
+            2
         }
     }
 }

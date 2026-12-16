@@ -2813,6 +2813,30 @@ fn eval_acl_rules(acl: &Value, from_role: &str, to_role: &str, from_exact: bool)
     None
 }
 
+/// ★1.1.24(C) `system.identify{by_peer:true}` 의 `peer` 칸 — {class, surface_id?, role?}.
+/// class = seat · dead_seat · foreign_seat · outside · unreadable · unsupported · internal(pid 없음).
+fn identify_peer(daemon: &Daemon, caller_pid: Option<u32>) -> Value {
+    use crate::caller_session::CallerClass as C;
+    let Some(p) = caller_pid else {
+        return json!({"class": "internal"});
+    };
+    let class = match resolve_caller_surface(daemon, p) {
+        Some(s) => C::Seat(s),
+        None => crate::caller_session::classify_unresolved(daemon, p),
+    };
+    match class {
+        C::Seat(s) => {
+            let role = daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone());
+            json!({"class": "seat", "surface_id": s, "role": role})
+        }
+        C::DeadSeat(n) => json!({"class": "dead_seat", "surface_id": n}),
+        C::ForeignSeat => json!({"class": "foreign_seat"}),
+        C::Outside => json!({"class": "outside"}),
+        C::Unreadable => json!({"class": "unreadable"}),
+        C::Unsupported => json!({"class": "unsupported"}),
+    }
+}
+
 /// T1-3 송신 ACL: ~/.cys/pack/acl.json 의 role→role 정책 평가 + from 신원 검증.
 /// 파일 부재 = 전부 허용 (하위 호환). 반환: 검증된 발신 surface id (해석 불가 시 None).
 ///
@@ -7538,9 +7562,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .and_then(|v| v.as_u64())
                 .and_then(|sid| daemon.get_surface(sid))
                 .and_then(|s| s.display_no);
-            Reply::Single(ok_response(
-                &id,
-                json!({
+            let mut result = json!({
                     "socket_path": daemon.socket_path.to_string_lossy(),
                     "daemon_pid": std::process::id(),
                     "version": env!("CARGO_PKG_VERSION"),
@@ -7553,8 +7575,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "surface_count": daemon.surfaces.lock().unwrap().len(),
                     "caller": caller,
                     "caller_display_no": caller_display_no,
-                }),
-            ))
+            });
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) `by_peer:true` 일 때만 가산 키 `peer` — 자기신고(`caller`)가 아니라
+            //   커널 peer pid 로 본 호출자: 조상 사슬로 풀린 좌석 · 좌석에서 떨어져 나간 프로세스(caller_session) · 바깥 · 데몬 내부.
+            //   cys-dept 관문(`cys surface-role --by-peer`) 전용. 칸 없는 호출 = 응답 바이트 동일.
+            if params.get("by_peer").and_then(|v| v.as_bool()) == Some(true) {
+                result["peer"] = identify_peer(daemon, caller_pid);
+            }
+            Reply::Single(ok_response(&id, result))
         }
 
         // ★v116-num(T-NUM): 보이는 번호 → 내부 번호(읽기 전용 · 설계 §5). 사람의 `#N` 을 CLI 가 여기서
@@ -39070,6 +39098,21 @@ mod v116_num_rpc_tests {
         assert_eq!(gone["error"]["last"]["surface_id"], json!(1049));
         let msg = gone["error"]["message"].as_str().unwrap();
         assert!(msg.contains("surface:1049") && msg.contains("다른 좌석으로 보내지 않습니다"), "{msg}");
+    }
+
+    /// ★1.1.24(C) `system.identify{by_peer:true}` = 커널 peer 로 본 호출자(자기신고 `caller` 무시) · 칸 없으면 `peer` 키 0(응답 그대로).
+    #[test]
+    fn identify_by_peer_ignores_self_report_and_is_additive() {
+        let d = iso();
+        let plain = call(&d, "system.identify", json!({"caller": {"surface_id": 1049}}));
+        assert!(plain["result"].get("peer").is_none(), "by_peer 없으면 응답에 peer 키가 없다: {plain}");
+        let peer = call(&d, "system.identify", json!({"caller": {"surface_id": 1049}, "by_peer": true}));
+        assert_eq!(peer["result"]["peer"]["class"], json!("internal"), "pid 없는 호출 = 데몬 내부(자기신고 1049 를 믿지 않는다): {peer}");
+        assert_eq!(identify_peer(&d, None)["class"], json!("internal"));
+        // 이 시험 프로세스 자신 = 좌석 아님 → outside(또는 윈도우 unsupported)
+        let me = identify_peer(&d, Some(std::process::id()));
+        let want = if cfg!(windows) { "unsupported" } else { "outside" };
+        assert_eq!(me["class"], json!(want), "{me}");
     }
 
     /// ③ T6(데몬 호출부) — surface.create 가 짓는 역할 좌석 제목의 번호 = 보이는 번호(M15: 내부 번호를

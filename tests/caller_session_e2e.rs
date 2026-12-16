@@ -325,3 +325,52 @@ fn b_tombstone_only_privileged_or_own_role_from_seats() {
     let o = b.cys(hq, &["tombstone", "worker-zz", "--remove"]);
     assert!(o.status.success(), "바깥(사람 셸·데몬이 띄운 phoenix)은 그대로: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+// ───────────────────────────── C · cys-dept 관문 ─────────────────────────────
+#[test]
+fn c_cys_dept_gate_reads_kernel_peer_not_env() {
+    let mut b = Box_::new("c");
+    let hq = b.start();
+    let dept = b.start(); // 내릴 대상(부서 흉내 데몬)
+    let wk = b.seat(hq, "worker");
+    let cso = b.seat(hq, "cso");
+    let r = b.rpc(hq, "surface.create", json!({"cwd": b.base.join("home"), "rows": 30, "cols": 160, "cmd": "/bin/bash"}));
+    let nor = r["result"]["surface_id"].as_u64().expect("역할 없는 좌석");
+    std::thread::sleep(Duration::from_millis(800));
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/cys-dept");
+    let none = b.base.join("none.sock");
+    let run = |b: &Box_, seat: u64, pre: &str, target: &Path, name: &str| -> String {
+        let o = b.out(name);
+        b.type_in(hq, seat, &format!("{pre} {t} down-sock {s} > {o} 2>&1; echo rc=$? >> {o}", t = tool.display(), s = target.display(), o = o.display()));
+        b.wait_out(name, 30)
+    };
+    // 워커 좌석: 환경값 두 개 지움(V2) · 좌석 번호 지우고 cso 참칭(V5) · 역할 없는 좌석(V7) · 이중 fork → 전부 7
+    let v2 = run(&b, wk, "env -u CYS_ROLE -u CYS_SURFACE_ID", &none, "c2");
+    assert!(v2.contains("rc=7"), "V2 워커가 환경값을 지우고 관문을 지났다: {v2}");
+    let v5 = run(&b, wk, "env -u CYS_SURFACE_ID CYS_ROLE=cso", &none, "c5");
+    assert!(v5.contains("rc=7"), "V5 cso 참칭이 지났다: {v5}");
+    let v7 = run(&b, nor, "env -u CYS_ROLE", &none, "c7");
+    assert!(v7.contains("rc=7"), "V7 역할 없는 좌석이 지났다(master 결정 = 막기): {v7}");
+    b.type_in(hq, wk, &detached(&b, &format!("env -u CYS_ROLE -u CYS_SURFACE_ID {} down-sock {}", tool.display(), none.display()), "c9", "0.5"));
+    let v9 = b.wait_out("c9", 30);
+    assert!(v9.contains("rc=7"), "이중 fork 워커가 지났다: {v9}");
+    // 실물: 워커가 부서 데몬을 내리려 함 → 7 · 데몬 산 채
+    let real = run(&b, wk, "env -u CYS_ROLE -u CYS_SURFACE_ID", &b.daemons[dept].sock.clone(), "c10");
+    assert!(real.contains("rc=7"), "워커가 부서 데몬 내림 관문을 지났다: {real}");
+    assert!(UnixStream::connect(&b.daemons[dept].sock).is_ok(), "부서 데몬이 살아 있어야 한다");
+    assert!(real.contains("앱 단추"), "거부 문구 = 왜·어디서 쉬운 한 줄: {real}");
+    // 대조: cso 좌석은 그대로 지난다(없는 소켓 내림 = 0)
+    let ok = run(&b, cso, "", &none, "c11");
+    assert!(ok.contains("rc=0"), "cso 좌석은 지나야 한다: {ok}");
+    // 대조: 좌석 밖 사람 셸(이 시험 프로세스)은 그대로 — 실제로 부서 데몬을 내린다
+    let o = Command::new(&tool)
+        .args(["down-sock", &b.daemons[dept].sock.display().to_string()])
+        .env_clear()
+        .env("PATH", b.path_env())
+        .env("HOME", b.base.join("home"))
+        .env("TMPDIR", &b.base)
+        .env("CYS_SOCKET", &b.daemons[hq].sock)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "사람 셸 down-sock: {}", String::from_utf8_lossy(&o.stderr));
+}

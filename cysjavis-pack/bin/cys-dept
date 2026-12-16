@@ -2342,6 +2342,25 @@ cysd_role_gate() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 CSO �
     cysd_env_clause "$1" "${2:-}"
     return 0
   fi
+  # ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) 환경값(CYS_ROLE·CYS_SURFACE_ID)이 아니라 **데몬이 커널 pid 로 본 호출자**를
+  #   먼저 묻는다 — 종전에는 좌석이 환경값 두 개를 지우거나 `CYS_ROLE=cso` 로 바꾸면 사람 셸로 보여 부서 데몬을 내릴 수 있었다
+  #   (AUTHORITY-THREE §2 재현 · 원작자 주석 「의도적 unset 우회는 거버넌스 영역」 의 한계를 줄인다 · master 결정 = 역할 없는 좌석도 막음).
+  #   좌석(그 좌석에서 떨어져 나간 프로세스 포함) = 데몬 역할이 cso 일 때만 · 닫힌 좌석 잔여·남의 데몬 좌석 = 거부 ·
+  #   바깥(사람 셸·앱)·판독 불가·데몬 무응답·옛 데몬 = 아래 종전 판정 그대로(새 허용 0 — 거부만 더한다 · ae6cc6b75 단조 규율).
+  #   회전 면제 갈래(위)에는 넣지 않는다 — kill 뒤 새 거부 = 반파괴.
+  _cdrg_peer="$(CYS_NO_AUTOSTART=1 "$CYS" surface-role --by-peer 2>/dev/null)" && {
+    _cdrg_pclass="${_cdrg_peer%% *}"; _cdrg_prole="${_cdrg_peer#* }"
+    case "$_cdrg_pclass" in
+      seat)
+        [ "$_cdrg_prole" = "cso" ] && return 0
+        [ "$_cdrg_prole" = "-" ] && _cdrg_prole="역할 없음"
+        echo "[cys-dept] ★단일소유 강제: $1 — 이 명령은 cys 좌석(역할: $_cdrg_prole) 안에서 돌고 있어 막았다. 부서 만들기·내리기는 master 에게 말로 시키거나 앱 단추로 하라(좌석 밖 터미널에서는 그대로 된다)." >&2
+        exit 7 ;;
+      dead_seat|foreign_seat)
+        echo "[cys-dept] ★단일소유 강제: $1 — 닫힌 좌석에 남은 프로세스나 다른 부서 좌석에서 온 명령이라 막았다. 부서 일은 master 에게 말로 시키거나 앱 단추로 하라." >&2
+        exit 7 ;;
+    esac
+  }
   _cdrg_out="$(cysd_resolved_role)" || _cdrg_out=""
   # `$( )` 가 말미 개행을 이미 지운다 — 남는 것은 "<역할>\t<출처>" 한 줄뿐이다.
   _cdrg_role="${_cdrg_out%%	*}"

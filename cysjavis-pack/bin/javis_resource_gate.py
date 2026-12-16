@@ -2207,6 +2207,12 @@ def measure(a):
     #   ⚠완화가 아니라 **분리**다: 값은 여전히 None 이고, 그 사실은 `measure_unavailable` 로
     #     JSON·경고문에 그대로 남는다(조용한 삭제 금지).
     unavailable = []
+    # ★1.1.24(TICKET=cysr-1124-win-firstboot-1217 · master#bc448f8b): **다른 방법으로 잰 값**(윈 nodes = ps 대신 좌석 집계)은
+    #   측정 실패가 아니다 — 값이 있다. 윈 첫 켜기 실물: 한도 초과 0 인데 이것 하나가 measure_errors 로 들어가 soft_warn →
+    #   새 사용자 첫 화면에 「승인 요청 1」. 사실은 숨기지 않고 `measure_substituted`(JSON measured)로만 남긴다 —
+    #   `warnings` 는 완료 검증의 판정 입력이라 새 항목을 넣지 않는다(cmd_check 의 WP-7 N 계약).
+    #   좌석 집계마저 실패하면 = 정말 못 잰 것 → 종전처럼 measure_errors(경고). 한도 초과(trips)는 무관하게 그대로 올라간다.
+    substituted = []
     need_ps = a.servers_override is None or a.nodes_override is None
     lines = _ps_lines() if need_ps else None
     # ★TICKET=cysr-ui-polish-101 ⓒ(2026-09-16 참가자 윈도 실기) — 항목9 의 짝. Windows 에는 `ps` 가
@@ -2329,7 +2335,9 @@ def measure(a):
         _base = _base_live_seats()
         if _base is not None:
             nodes = _base + int(roster.get("seats") or 0)
-            errors.append("nodes(windows: ps 대신 좌석 집계)")
+            substituted.append("nodes(windows: ps 대신 좌석 집계)")
+        elif nodes is None:
+            errors.append("nodes(windows: ps 없음 · 좌석 집계도 실패)")
     boot_elapsed, boot_reason = _boot_elapsed(getattr(a, "boot_elapsed_override", None),
                                               started_at_by_sock=_status_started_at)
     # 음수 경과초는 시각이 아니다(주입 오류·시계 이상) — 유예를 주지 않는다.
@@ -2378,7 +2386,7 @@ def measure(a):
     else:
         nodes_hard_effective = max(NODES_HARD_DEFAULT, NODES_HARD_BASE + roster["seats"])
 
-    return {"servers": servers, "nodes": nodes,
+    _m = {"servers": servers, "nodes": nodes,
             "bg_procs": bg_procs,                    # 보고 전용 — 게이트 입력 아님
 
             "load1": round(load1, 2) if load1 is not None else None,
@@ -2398,6 +2406,11 @@ def measure(a):
             "measure_unavailable": unavailable,
             "active_depts": active_depts, "dept_seats": roster["seats"], "depts": roster["depts"],
             "nodes_hard_effective": nodes_hard_effective}
+    # ★1124: 대체 측정 사실은 **있을 때만** 싣는다 — `check --json` 은 태그와 바이트 동일 계약
+    #   (test_resource_gate_product_cpu 3a)이라 빈 키를 늘 넣으면 맥·리눅스 출력이 바뀐다.
+    if substituted:
+        _m["measure_substituted"] = substituted
+    return _m
 
 
 # ── ★opt-in rate 축(soft-only) — 구독제(정액) 5h rate 사용률 사전 경고 ──

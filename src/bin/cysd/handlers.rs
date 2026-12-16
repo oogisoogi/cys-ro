@@ -10039,6 +10039,47 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 생애주기 축에서 상호 배타 — 두 예외가 한 게이트에 누적되지 않게 여기서 봉인한다.
             let cause = close_cause_from_params(&params);
             let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A) 위 「익명 통과」 의 전제(pane 은 익명을 위조할 수 없다)는
+            //   셸 한 줄 이중 fork 로 깨진다 — 부모가 launchd 로 떨어져 조상 사슬이 끊긴다(AUTHORITY-THREE §1 재현). 사슬로 못 푼
+            //   발신(pid 있음)만 `caller_session` 으로 한 번 더 가른다: 좌석에서 떨어져 나간 프로세스 = **그 좌석**(아래 소유 게이트를
+            //   그대로 탄다 · 생성자 예외 포함) · 닫힌 좌석의 잔여·다른 데몬의 좌석 = 거부 · 바깥(사람 셸·앱·setsid 부트·phoenix)·
+            //   판독 실패·윈도우 = 종전 통과. pid 없음(데몬 내부)은 부르지 않는다(`close_allows_anonymous` 그대로).
+            //   ★사고 방지 층이다 — 환경값을 지우고 스스로 setsid 하는 고의 우회는 막지 않는다(caller_session 머리말).
+            //   ★예외(⑵ 전수에서 나온 회귀 방지): 대상 좌석을 **만든 바로 그 프로세스**(create_caller 원장 · pid+start_time · 30분 —
+            //   결함8 창작자 등급과 같은 판정)는 가르지 않고 종전 길을 탄다 — 좌석에서 nohup·& 로 떨어진 `cys launch-agent` 가
+            //   기동 실패로 자기가 만든 좌석을 되돌리는(cause=reap) 길이 「그 좌석」 으로 바뀌어 거부되지 않게.
+            let detached = match (caller_sid, caller_pid) {
+                (None, Some(p)) if !caller_is_creator(daemon, None, Some(p), sid) => {
+                    Some(crate::caller_session::classify_unresolved(daemon, p))
+                }
+                _ => None,
+            };
+            if let Some(class) = detached.filter(|c| crate::caller_session::close_denies(*c)) {
+                let (reason, closed_seat) = match class {
+                    crate::caller_session::CallerClass::DeadSeat(n) => ("dead_seat_leftover", Some(n)),
+                    _ => ("foreign_daemon_seat", None),
+                };
+                daemon.bus.publish(
+                    "surface.close_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": Value::Null,
+                           "caller_pid": caller_pid, "reason": reason, "closed_seat": closed_seat}),
+                );
+                let why = match closed_seat {
+                    Some(n) => format!("caller is a leftover process of closed seat {n} — 닫힌 좌석에 남은 프로세스는 다른 좌석을 닫을 수 없다"),
+                    None => "caller is a seat of another cys daemon — 다른 부서(데몬)의 좌석은 이 데몬의 좌석을 닫을 수 없다".to_string(),
+                };
+                return Reply::Single(err_response(
+                    &id,
+                    "close_denied",
+                    &format!("surface.close denied: {why} (닫으려면 좌석 밖 셸이나 앱의 닫기 단추를 쓰라)"),
+                ));
+            }
+            let caller_sid = match detached {
+                Some(crate::caller_session::CallerClass::Seat(s)) => Some(s),
+                _ => caller_sid,
+            };
             if let Some(cs) = caller_sid {
                 // ★T-0147-4: 예외 하나 — "발신이 방금 만든 surface를, 롤백(reap)으로, TTL 안에" 닫는 것.
                 // pane 안에서 도는 launch-agent(cys boot·▶CEO·부트스트랩·노드 재기동)의 기동 실패 롤백이

@@ -37,6 +37,7 @@ mod caps;
 mod channels;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
+mod caller_session; // ★1.1.24 좌석에서 떨어져 나간 호출자 판정(TICKET=cysr-1124-caller-session-impl-1216)
 mod close_auth;
 mod cost;
 mod cwd_probe;

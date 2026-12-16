@@ -5203,8 +5203,24 @@ fn sibling_daemon_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     // ★(TICKET=cysr-1116-seatkeep-1119 · master#40dd9016) 맥 current_exe 는 링크를 풀지 않는다 — PATH 의 링크 cys(`/usr/local/bin/cys` →
     //   번들)면 링크 폴더에 cysd 가 없어 자동 기동을 못 하고 rotate 가 rc 23 이었다(격리 실측). 실경로의 형제 먼저 · 없으면 종전 자리.
-    let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    // ★1.1.24(TICKET=cysr-1124-win-firstboot-1217 · master#5a9159d0 ③): 윈 canonicalize 는 `\\?\C:\…` verbatim 을 돌려준다 —
+    //   그 값이 작업 스케줄러 <Command> 에 그대로 들어가 설치기의 경로 비교가 「other(우리 것 아님)」 로 오판했다(윈 실물 12-17).
+    //   접두만 벗긴다(같은 파일을 가리킨다 · 맥·리눅스 무변).
+    let real = strip_verbatim_prefix(&std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone()));
     [real, exe].iter().filter_map(|e| e.parent().map(|d| d.join(name))).find(|p| p.exists())
+}
+
+/// 윈 verbatim 접두를 벗긴 경로(순수 · 문자열만 본다 · 맥 CI 에서도 윈 문자열을 시험한다).
+/// `\\?\UNC\서버\…` → `\\서버\…` · `\\?\C:\…` → `C:\…` · 그 밖·UTF-8 아닌 경로 = 그대로.
+fn strip_verbatim_prefix(p: &std::path::Path) -> std::path::PathBuf {
+    let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    p.to_path_buf()
 }
 
 // ── Windows 진짜 KeepAlive 패리티(작업 스케줄러 RestartOnFailure) 헬퍼 (mac launchd KeepAlive 대응) ──
@@ -5305,10 +5321,20 @@ use cys::update::win_task::{
 /// 기존 작업이 이미 같은 데몬을 가리키고 RunLevel 을 보존해야 하면 다시 등록하지 않는다 — Highest 작업의 재등록은 관리자 권한이
 /// 필요해 일반 창의 rotate 를 「작업 등록 실패」로 죽인다. 순수.
 #[cfg_attr(not(windows), allow(dead_code))]
+///
+/// ★1.1.24(TICKET=cysr-1124-win-firstboot-1217): 옛 판이 등록한 작업의 <Command> 는 `\\?\` verbatim 일 수 있다(위
+/// `sibling_daemon_path` 의 canonicalize). 이제 새 경로는 접두 없이 오므로, 같은 파일을 가리키는 verbatim 꼴도 「같은 데몬」 으로 본다 —
+/// 그러지 않으면 Highest 작업이 접두 차이만으로 「다시 등록」 이 되어 일반 창에서 관리자 권한 요구로 실패한다.
+/// LeastPrivilege 작업은 종전처럼 늘 다시 등록한다(LeastPrivilege 재등록은 관리자 권한이 필요 없다 = 접두 없는 새 경로로 1회 바뀐다).
 fn task_reregister_needed(existing_xml: Option<&str>, escaped_daemon: &str) -> bool {
     match existing_xml {
         Some(x) if task_run_level_to_keep(Some(x)) == TASK_RUN_LEVEL_HIGHEST => {
-            !x.contains(&format!("<Command>{escaped_daemon}</Command>"))
+            let verbatim = match escaped_daemon.strip_prefix(r"\\") {
+                Some(unc) => format!(r"\\?\UNC\{unc}"),
+                None => format!(r"\\?\{escaped_daemon}"),
+            };
+            !(x.contains(&format!("<Command>{escaped_daemon}</Command>"))
+                || x.contains(&format!("<Command>{verbatim}</Command>")))
         }
         _ => true,
     }
@@ -33684,6 +33710,25 @@ mod tests {
         assert!(task_reregister_needed(Some(hi), "C:\\b\\cysd.exe"), "다른 자리 = 다시 등록(Highest 로)");
         assert!(task_reregister_needed(Some(lo), "C:\\a\\cysd.exe"), "종전 동작 유지");
         assert!(task_reregister_needed(None, "C:\\a\\cysd.exe"));
+        // ★1.1.24(1124): 옛 판이 남긴 verbatim <Command> — Highest 는 「같은 데몬」(다시 등록 = 관리자 요구 없음) · Least 는 종전처럼 다시 등록(관리자 불요).
+        let hi_v = hi.replace("<Command>C:\\a", "<Command>\\\\?\\C:\\a");
+        let lo_v = lo.replace("<Command>C:\\a", "<Command>\\\\?\\C:\\a");
+        assert!(hi_v.contains(r"<Command>\\?\C:\a\cysd.exe</Command>"), "{hi_v}");
+        assert!(!task_reregister_needed(Some(&hi_v), "C:\\a\\cysd.exe"), "접두 차이만으로 Highest 를 다시 등록하지 않는다");
+        assert!(task_reregister_needed(Some(&hi_v), "C:\\b\\cysd.exe"), "다른 자리는 여전히 다시 등록");
+        assert!(task_reregister_needed(Some(&lo_v), "C:\\a\\cysd.exe"), "Least = 종전처럼 다시 등록(접두 없는 새 경로로)");
+        let hi_unc = hi.replace("<Command>C:\\a", r"<Command>\\?\UNC\srv\share");
+        assert!(!task_reregister_needed(Some(&hi_unc), r"\\srv\share\cysd.exe"), "UNC verbatim 도 같은 데몬");
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\Users\user\AppData\Local\cys\cysd.exe")),
+                   std::path::PathBuf::from(r"C:\Users\user\AppData\Local\cys\cysd.exe"));
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\srv\share\cysd.exe")),
+                   std::path::PathBuf::from(r"\\srv\share\cysd.exe"));
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new("/Applications/cys.app/Contents/MacOS/cysd")),
+                   std::path::PathBuf::from("/Applications/cys.app/Contents/MacOS/cysd"), "맥 경로 무변");
+        // 배선 핀: 형제 데몬 경로가 접두를 벗기고 · 등록은 창 없는 hidden_command 로 schtasks 를 부른다.
+        let sib = include_str!("cys.rs");
+        let sat = sib.find("fn sibling_daemon_path()").unwrap();
+        assert!(sib[sat..sat + 1600].contains("strip_verbatim_prefix(&std::fs::canonicalize(&exe)"));
         // schtasks 출력 해독 = UTF-16LE(BOM 있음·없음) · UTF-8 모두.
         let u16: Vec<u8> = "\u{feff}<RunLevel>HighestAvailable</RunLevel>".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         assert!(decode_schtasks_xml(&u16).contains("<RunLevel>HighestAvailable</RunLevel>"));
@@ -33701,6 +33746,7 @@ mod tests {
         assert!(inst[q..].find("cys::update::win_task::run_level_of(x).ok_or(").unwrap() < inst[q..].find("let xml = cysd_task_xml_at(").unwrap());
         let mk = inst.find("let xml = cysd_task_xml_at(&daemon, &user, run_level);").unwrap();
         assert!(q < mk);
+        assert!(inst[mk..mk + 900].contains("cys::hidden_command(\"schtasks\")"), "재등록 = 창 없는 schtasks");
     }
 
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · [master#1a7e7b90] ②): 데몬 권한 ↔ 작업 RunLevel 갈림 = doctor 경고.

@@ -651,7 +651,7 @@ jobs:
           #   실측 2026-10-06 · 빈 HOME · CYS_PACK_DIR=mktemp · 43 OK · 약 8s(잠금 상한 2초 대기 1회 · 경합 60 프로세스 포함) · HOME 생성물 0).
           #   윈 이름 검체 4종은 posix 모의라 완전 레인 소속(windows-health 부분 레인 계약 ⊆·⊇ 무관 · test_win_dept_spawn 그대로).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
-                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub \
+                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub test_scrub_floor \
                    test_bootstrap_chain test_snapshot \
                    test_dept_name_guard test_preflight_c03_states test_content_pins_parity \
                    test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \
@@ -1803,7 +1803,7 @@ jobs:
           #   실측 2026-10-06 · 빈 HOME · CYS_PACK_DIR=mktemp · 43 OK · 약 8s(잠금 상한 2초 대기 1회 · 경합 60 프로세스 포함) · HOME 생성물 0).
           #   윈 이름 검체 4종은 posix 모의라 완전 레인 소속(windows-health 부분 레인 계약 ⊆·⊇ 무관 · test_win_dept_spawn 그대로).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
-                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub \
+                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub test_scrub_floor \
                    test_bootstrap_chain test_snapshot \
                    test_role_bootstrap_hook test_seat_latch_negation \
                    test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \

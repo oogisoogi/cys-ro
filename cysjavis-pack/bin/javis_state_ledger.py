@@ -228,7 +228,7 @@ def append_record(rtype, actor, data, path=None, ts=None):
     rec = {
         "ts": ts or iso_now(),
         "type": rtype,
-        "actor": _clean(str(actor or "unknown"), 64),
+        "actor": _clean(_scrub_obj(str(actor or "unknown")), 64),   # ★1.1.24(⑧): 표시 전용 칸도 가림
         "data": _clean(_scrub_obj(data)),
     }
     line = fit_line(rec)

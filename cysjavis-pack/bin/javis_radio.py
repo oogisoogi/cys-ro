@@ -1292,6 +1292,10 @@ def _cmd_send_locked(a, ticket, thread, node, evidence):
     try:
         text_masked, nmask = javis_scrub.scrub(text)
         ev_masked = javis_scrub.scrub_obj(evidence)
+        # ★1.1.24(⑧): 표시 전용 부가 칸(사유·강등 사유)도 가린다 — to·refs·confidence 는 배달·대조에 쓰여 그대로.
+        reason_masked = javis_scrub.scrub(a.reason or "")[0]
+        if demotion_reason:
+            demotion_reason = javis_scrub.scrub(demotion_reason)[0]
     except Exception as e:
         sys.stderr.write("scrub 실행 불능(%s) — 마스킹 미보장 저장 금지(fail-closed)\n" % e)
         return EXIT_ERROR
@@ -1301,7 +1305,7 @@ def _cmd_send_locked(a, ticket, thread, node, evidence):
            "grade": grade, "epistemic": epistemic, "text": text_masked,
            "refs": [r for r in (a.refs or "").split(",") if r.strip()],
            "evidence": ev_masked, "verified": verified,
-           "masked": nmask, "reason": a.reason or ""}
+           "masked": nmask, "reason": reason_masked}
     if confidence:
         rec["confidence"] = confidence
     if demoted_from:

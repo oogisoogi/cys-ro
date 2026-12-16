@@ -270,3 +270,32 @@ fn a_close_from_detached_seat_callers_is_denied_and_outside_still_closes() {
     assert!(!b.live(hq, selfc), "좌석 자신의 이중 fork 가 자기 좌석을 닫는 것은 그대로 된다");
 }
 
+// ───────────────────────────── A′ · send ─────────────────────────────
+#[test]
+fn a2_send_from_detached_reviewer_and_dead_seat_is_denied() {
+    let mut b = Box_::new("s");
+    let hq = b.start();
+    let rv = b.seat(hq, "reviewer-x");
+    let wk = b.seat(hq, "worker-k");
+    let wk2 = b.seat(hq, "worker-m");
+    // 대조: 리뷰어 좌석 그대로 → acl_denied(원작자 표)
+    let o0 = b.out("s0");
+    b.type_in(hq, rv, &format!("cys send --surface {wk} 'echo S0' > {o} 2>&1; echo rc=$? >> {o}", o = o0.display()));
+    let r0 = b.wait_out("s0", 20);
+    assert!(r0.contains("acl_denied"), "대조 S0: {r0}");
+    // 리뷰어 좌석 이중 fork → 같은 거부여야 한다
+    b.type_in(hq, rv, &detached(&b, &format!("cys send --surface {wk} 'echo S1DETACHED'"), "s1", "0.5"));
+    let r1 = b.wait_out("s1", 20);
+    assert!(r1.contains("acl_denied"), "리뷰어 이중 fork 가 ACL 을 넘었다: {r1}");
+    // 닫힌 좌석의 잔여 → 거부
+    let f = b.seat(hq, "worker-f");
+    b.type_in(hq, f, &detached(&b, &format!("cys send --surface {wk2} 'echo S2DEAD'"), "s2", "3"));
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(b.cys(hq, &["close-surface", &f.to_string()]).status.success());
+    let r2 = b.wait_out("s2", 20);
+    assert!(r2.contains("denied"), "닫힌 좌석의 잔여가 글을 넣었다: {r2}");
+    // 대조: 바깥(사람 셸)은 그대로 보낸다
+    let o = b.cys(hq, &["send", "--surface", &wk.to_string(), "echo OUTSIDE_OK"]);
+    assert!(o.status.success(), "사람 셸 send: {}", String::from_utf8_lossy(&o.stderr));
+}
+

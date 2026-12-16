@@ -2827,6 +2827,52 @@ fn check_send_acl(
     params: &Value,
 ) -> Result<Option<u64>, String> {
     let from_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    check_send_acl_from(daemon, caller_pid, from_sid, target, params)
+}
+
+/// ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A′) `surface.send_text`·`surface.send_key` 전용 — 조상 사슬로 못 푼
+/// 발신자(pid 있음 · 오너 토큰 없음)를 `caller_session` 으로 한 번 더 가른다: 좌석에서 떨어져 나간 프로세스(이중 fork·도구 셸)는
+/// **그 좌석**으로 ACL 을 탄다(리뷰어 → 워커 금지가 이중 fork 로 풀리던 길) · 닫힌 좌석의 잔여는 거부 · 그 밖(다른 데몬 좌석·바깥·
+/// 판독 실패·윈도우)은 종전 `external` 그대로(원작자 ACL 표의 뜻을 바꾸지 않는다 — 다른 부서 좌석은 표의 `external` 규칙이 정한다).
+/// 다른 주입 동사(quiesce·cycle_*·inject_lock·queue.deliver …)는 이번 범위 밖 = 종전 `check_send_acl`.
+fn check_send_acl_seat_aware(
+    daemon: &Daemon,
+    caller_pid: Option<u32>,
+    target: &crate::state::Surface,
+    params: &Value,
+) -> Result<Option<u64>, String> {
+    let mut from_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    // 대상 좌석을 만든 바로 그 프로세스(결함8 창작자 등급)는 가르지 않는다 — 기동 주입이 종전 creator 등급을 그대로 탄다.
+    if from_sid.is_none() && !caller_is_owner(daemon, params, None) && !caller_is_creator(daemon, None, caller_pid, target.id) {
+        if let Some(p) = caller_pid {
+            match crate::caller_session::classify_unresolved(daemon, p) {
+                crate::caller_session::CallerClass::Seat(s) => from_sid = Some(s),
+                crate::caller_session::CallerClass::DeadSeat(n) => {
+                    daemon.bus.publish(
+                        "acl.denied_dead_seat",
+                        "surface",
+                        Some(target.id),
+                        json!({"caller_pid": p, "closed_seat": n, "target": target.id}),
+                    );
+                    return Err(format!(
+                        "acl denied: caller is a leftover process of closed seat {n} — 닫힌 좌석에 남은 프로세스는 다른 좌석에 글을 넣을 수 없다(좌석 밖 셸이나 앱에서 보내라)"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    check_send_acl_from(daemon, caller_pid, from_sid, target, params)
+}
+
+/// 송신 ACL 본체 — 발신 좌석(`from_sid`)은 호출자가 정한다(종전 `check_send_acl` 은 조상 사슬 그대로 · 바이트 동일).
+fn check_send_acl_from(
+    daemon: &Daemon,
+    caller_pid: Option<u32>,
+    from_sid: Option<u64>,
+    target: &crate::state::Surface,
+    params: &Value,
+) -> Result<Option<u64>, String> {
     let acl_path = cys::pack::pack_dir().join("acl.json");
     let Ok(content) = std::fs::read_to_string(&acl_path) else {
         return Ok(from_sid); // 정책 파일 없음 — 허용 (from 검증만 수행)
@@ -8249,7 +8295,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 가능) ACL 우회 신호로 쓰지 않는다. 타이핑 가드 시각 기록은 ACL 통과 후로
             // 미룬다 — 거부된 발신자가 임의 surface의 last_human_input을 갱신해 타이핑
             // 가드를 오염·교착시키지 못하게 한다.
-            let verified_from = match check_send_acl(daemon, caller_pid, &surface, &params) {
+            let verified_from = match check_send_acl_seat_aware(daemon, caller_pid, &surface, &params) {
                 Ok(v) => v,
                 Err(e) => {
                     return Reply::Single(reject_send(
@@ -9181,7 +9227,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             // T1-3 ACL + T3-13 타이핑 가드 — send_key는 전부 프로그램 경로 (UI는 send_text human)
-            let verified_from = match check_send_acl(daemon, caller_pid, &surface, &params) {
+            let verified_from = match check_send_acl_seat_aware(daemon, caller_pid, &surface, &params) {
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
@@ -21471,7 +21517,8 @@ mod tests {
         let prod = &src[..src.find("#[cfg(test)]").expect("테스트 모듈 앵커 소실")];
         let arm = &prod[prod.find("\"surface.send_key\" =>").expect("send_key arm")..];
         let arm = &arm[..arm.find("\"surface.read_text\" =>").expect("다음 arm")];
-        let acl = arm.find("check_send_acl(daemon, caller_pid, &surface, &params)").expect("ACL");
+        // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A′) 핀 이사: send_key 의 ACL 호출이 check_send_acl_seat_aware 로 바뀌었다(순서 판정 무변경).
+        let acl = arm.find("check_send_acl_seat_aware(daemon, caller_pid, &surface, &params)").expect("ACL");
         let verdict = arm.find("let verdict = return_absorb_verdict(").expect("1차 판정");
         let queued = arm.find("if queued_param {").expect("queued 팔");
         let guard = arm.find("let guard = typing_guard_secs();").expect("타이핑 가드");

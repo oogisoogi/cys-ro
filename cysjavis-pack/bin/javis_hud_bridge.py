@@ -22,11 +22,21 @@ import signal
 import socketserver
 import subprocess
 import sys
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1.1.24 javis_scrub 편입)
 import threading
 import time
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Full, Queue
+
+# ★1.1.24(⑧): 리플레이 보관본의 사람이 쓴 칸을 가리는 형제 모듈 — 번들 파이썬 경로 가드(D1 · test_import_guard).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:
+    import javis_scrub
+except Exception:  # noqa: BLE001 — 없으면 보관본에서 그 칸을 「-」 로(가리지 못한 글을 남기지 않음)
+    javis_scrub = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -1409,12 +1419,23 @@ ARCHIVE_PATH = os.path.join(STATE_DIR, "fx_archive.jsonl")
 ARCHIVE_CAP = 20 * 1024 * 1024   # 20MB 넘으면 뒤 절반 유지
 
 
+def _fx_masked(frame):
+    """★1.1.24(⑧): 보관본만 — 사람이 쓴 칸(task·summary)을 가린다. 생방송 프레임·키·단계·수치는 그대로."""
+    if not isinstance(frame, dict) or not any(isinstance(frame.get(k), str) for k in ("task", "summary")):
+        return frame
+    out = dict(frame)
+    for k in ("task", "summary"):
+        if isinstance(out.get(k), str):
+            out[k] = javis_scrub.scrub(out[k])[0] if javis_scrub is not None else "-"
+    return out
+
+
 def archive_fx(ts, frame):
     """타임머신(#4) 토대 — 연출 프레임을 시각과 함께 영속 (연출 리플레이 전용)."""
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(ARCHIVE_PATH, "a") as f:
-            f.write(json.dumps({"ts": ts or time.time(), "fx": frame},
+            f.write(json.dumps({"ts": ts or time.time(), "fx": _fx_masked(frame)},
                                ensure_ascii=False) + "\n")
         if os.path.getsize(ARCHIVE_PATH) > ARCHIVE_CAP:
             with open(ARCHIVE_PATH) as f:

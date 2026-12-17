@@ -375,7 +375,7 @@ def _section_delivery():
         by_origin[k] = by_origin.get(k, 0) + 1
     lines.append("- 층1 대조(내 pane 앞 배달): %d건(창 밖 %d) · 24h 전 레인: %d건"
                  % (len(deliveries), stale, len(recs)))
-    lines.append("- origin별: %s" % (" · ".join("%s=%d" % (k, by_origin[k])
+    lines.append("- origin별: %s" % (" · ".join("%s=%d" % (_clip(k, 64), by_origin[k])   # ★1.1.24(⑧) 동적 칸 통로
                                                 for k in sorted(by_origin)) or "없음"))
     if meta or book1:
         # 배달 계수 밖의 회계 줄(0.14.31+) — 영수증=인계 확인, 묘비=배달 없이 큐를 떠난 항목.

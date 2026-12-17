@@ -158,7 +158,16 @@ def _ledger_append(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
+def _scrub_rec(obj):
+    """★1.1.24(결정 ③): 대기 레코드의 사람이 쓴 두 칸(reason·payload)만 가린 사본 — 대상·작업·멱등키·W-id 는
+    맞춰 보는 값이라 그대로. 두 칸이 없는 것(failcount 등)은 그대로 돌려준다."""
+    if not isinstance(obj, dict) or not ("reason" in obj or "payload" in obj):
+        return obj
+    return dict(obj, **{k: javis_scrub.scrub_obj(obj[k]) for k in ("reason", "payload") if k in obj})
+
+
 def _write_json_atomic(path, obj):
+    obj = _scrub_rec(obj)   # 쓰기 직전 — 병합 결과까지 가려 옛 판이 넣은 원문도 함께 닫힌다
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -475,6 +484,8 @@ def _park_unconfirmed(path, rec):
         parked_dir = os.path.join(WK_DIR, "unconfirmed")
         os.makedirs(parked_dir, exist_ok=True)
         dest = os.path.join(parked_dir, f"{_safe(rec.get('id') or 'w')}.json")
+        if _scrub_rec(rec) != rec:
+            _write_json_atomic(path, rec)   # ★1.1.24(③): 옛 판이 원문으로 둔 파일은 옮기기 전에 가린 글로 다시 쓴다
         os.replace(path, dest)
         return ("parked", dest)
     except OSError:

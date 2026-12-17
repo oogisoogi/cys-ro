@@ -246,6 +246,7 @@ fn recover_if_needed(dir: &std::path::Path, channel: &str) -> Option<Outcome> {
 
 /// `--recover`.
 pub fn recover(json_out: bool) -> i32 {
+    super::console::release_if_sole_owner(); // ★1.1.24: 로그온 작업이 띄운 자기만 쓰는 콘솔 창을 놓는다(console.rs)
     let Ok(dir) = super::buildinfo::state_dir() else { return 3 };
     let channel = check::read_config(&dir).map(|c| c.channel).unwrap_or_else(|_| "stable".into());
     let o = recover_if_needed(&dir, &channel);
@@ -264,6 +265,7 @@ pub(crate) fn relax_of(report: &Value) -> bool {
 
 /// `--run`(러너 본체).
 pub fn run(json_out: bool, hooks: &check::Hooks) -> i32 {
+    super::console::release_if_sole_owner(); // ★1.1.24: 일회 작업이 띄운 자기만 쓰는 콘솔 창을 지터 잠 전에 놓는다(console.rs)
     let rc = run_inner(json_out, hooks);
     if let Ok(dir) = super::buildinfo::state_dir() {
         super::win_task::delete_runner_task(&dir); // 일회 작업 — 끝나면 지운다(윈)

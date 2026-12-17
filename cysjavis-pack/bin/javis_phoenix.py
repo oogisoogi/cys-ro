@@ -633,6 +633,27 @@ def f1_fresh_verify(rr, row, session_file_exists=None):
     return "fresh", None, ev
 
 
+def incomplete_honesty(incomplete_roles, alive_roles):
+    """INCOMPLETE 정직 문구(순수 · 1.1.24 TICKET=cysr-1124-integ2-1217 · master#64bc85de 3).
+
+    완결성(Phase 10)은 「실 ready_marker 관측 ∧ 좌석 생존」 이다. 좌석이 살아 일하는데 준비 표지만 못 본 역할(윈 1.1.23 16:19 실측 —
+    되살아난 master 가 쌓인 글을 바로 처리) 에 「실제로 부활하지 않았다」 고 쓰면 거짓 안내다. 두 무리로 가른다:
+    ⑴ alive_roles(좌석 살아 있음) = 「살아 있으나 준비 표지 미관측」 ⑵ 나머지 = 좌석 없음·죽음 = 종전 문구(실제로 부활하지 않았다).
+    판정은 바꾸지 않는다 — 문구만. 역할 순서는 incomplete_roles 순서 그대로.
+    """
+    alive = [r for r in incomplete_roles if r in alive_roles]
+    gone = [r for r in incomplete_roles if r not in alive_roles]
+    out = ""
+    if alive:
+        out += (" ★INCOMPLETE(준비 표지 미관측)=%s: 좌석과 에이전트는 살아 있으나 이번 실행에서 준비 표지(ready_marker)를 "
+                "관측하지 못했다 — 부활 실패로 단정하지 않는다(쌓인 글 처리·일하는 중이면 표지가 안 보일 수 있다 · "
+                "`cys read-screen` 으로 좌석 화면 확인)." % alive)
+    if gone:
+        out += (" ★INCOMPLETE — 재시도 소진 후에도 미부활 역할=%s. 침묵 성공 금지: "
+                "이 역할들은 실제로 부활하지 않았다(좌석 없음·죽음 · escalation 필요·master/사람 개입)." % gone)
+    return out
+
+
 def f1_result_partition(target_roles, outcomes, roles):
     """★리뷰 R2(minor-3): restore 결과의 fresh 분할(순수 함수) → (fresh_roles, fresh_reasons, fresh_fallback_roles, f1_roles).
     fresh_roles = outcome 'fresh' 전부 · fresh_reasons = 그 역할들의 fresh_reason(부재=poison · 구 저널) ·
@@ -4580,8 +4601,10 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                "(자기채점 금지·무출력을 정상으로 해석 금지). 세션 대조가 일치할 때만 VERIFIED. "
                "★완결성: COMPLETE 는 roster 전원이 실 ready_marker 로 응답 가능함을 뜻한다.")
     if completeness == "INCOMPLETE":
-        honesty += (" ★INCOMPLETE — 재시도 소진 후에도 미부활 역할=%s. 침묵 성공 금지: "
-                    "이 역할들은 실제로 부활하지 않았다(escalation 필요·master/사람 개입)." % incomplete_roles)
+        # ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 3) 문구만 가른다 — 판정(completeness·incomplete_roles)은 그대로.
+        _alive_incomplete = {r for r in incomplete_roles
+                             if (j["roles"].get(r, {}).get("surface") or "") in alive_refs}
+        honesty += incomplete_honesty(incomplete_roles, _alive_incomplete)
     if liveness_unknown_roles:
         honesty += (" ★생존 확인 불가=%s: ps 축이 없고(Windows 등) 데몬도 에이전트를 관측하지 못해 살았는지 죽었는지 "
                     "모른다 — 자동 부활을 보류했다(맹목 재스폰 0). 살아 있다는 뜻이 아니다(사람 확인 필요)."

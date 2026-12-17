@@ -276,7 +276,9 @@ def t_run_restore():
     s = run_scenario("hang", hang)
     check("⑥ 멈춤: 첫 회 %ds → 재시도 3회는 종전 90s(꼬리 증폭 0)" % o(8),
           s["restore_calls"] == [o(8), 90, 90, 90])
-    check("⑥ 멈춤 뒤 독약 강등 경로는 불변(8역할 fresh 시도)", s["launch_calls"] == 8)
+    # ★(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 5 · B2 ⓔ) 멈춘 `cys restore` 는 어느 역할에도 기동 줄을 넣지 못했다(출력 0) —
+    #   원래 대화 시도 0회로 새 대화(독약 강등)로 내리지 않는다(종전 핀 = 8역할 fresh 시도 · 이제 보류 = fresh 0).
+    check("⑥ 멈춤 뒤에는 원래 대화 시도 0회 = 새 대화 강등 보류(fresh 0)", s["launch_calls"] == 0)
 
     def partial(k, st, wt):
         if k == 1:                      # w1..w6 가동 · w7 빈 좌석 · w8 무 — topology 는 살아 있는 surface 로 침식

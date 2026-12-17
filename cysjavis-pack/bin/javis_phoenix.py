@@ -3897,16 +3897,20 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     forced_fresh = [r for r in need if (j["roles"].get(r) or {}).get("force_fresh")]
     session_lease_held = {}  # ★seatkeep-t1: 역할 → 대화 임대 거절 사유(재시도·fresh 폴백 제외)
     need = [r for r in need if r not in forced_fresh]
-    attempt = 0
+    attempt = 0         # 회차 번호(표시·백오프·스텁 대역) — ★codex 1R MINOR 6: 시도 수는 역할별(role_tries)
     intact_tries = {}   # ★B2 ⓔ 역할 → 원래 대화로 온전히 기동된 회차 수
-    skip_rounds = 0     # ★B2 ⓓ 시도로 세지 않은 회차 수(상한 = SPAWN_RETRIES · 무한 대기 없음)
+    role_tries = {}     # ★MINOR 6 역할 → 실제 시도 회차 수(skipped 아님) · 상한 = SPAWN_RETRIES+1 회(종전 attempt 0..SPAWN_RETRIES 와 같음)
+    role_skips = {}     # ★MINOR 6 역할 → 기동 0 회차 수(B2 ⓓ · 시도로 세지 않음) · 상한 넘으면 그 역할은 보류로 끝(시도로 넘기지 않음)
+    exhausted = []      # 시도 소진 역할(독약 강등 후보 — 아래 Phase 11)
+    skip_held = []      # 건너뜀 상한 역할(새 대화로 내리지 않음 · 복원 보류)
     kind_seen = set()   # ★B2 ⓔ 운영 `cys restore` 출력으로 회차 종류를 본 역할(★codex 1R MAJOR 5: 줄 결측도 운영이면 봄 · 운영 표지 없는 스텁만 ⓔ 미적용)
     # ★R3-2: `cys restore` 상한의 재료 — 회차마다 직전 생존 관측으로 단위 수를 다시 센다(재시도 회차는 침식된
     #   topology 를 읽으므로 단위가 준다). 한 번이라도 상한에 걸리면(rc=124) 이후 회차는 종전 90s(행 의심).
     _units_view = live
     _restore_hang = False
     miss_why = {}  # ★(1.1.18 · cysr-1118u-debug) 역할 → 마지막 부활 미달 사유(관측 전용 · fresh 강등 줄·저널에 싣는다)
-    while need and attempt <= SPAWN_RETRIES:
+    # 회차 상한 = 역할마다 시도·건너뜀이 각각 SPAWN_RETRIES+1 회까지 → 2(SPAWN_RETRIES+1) 회차면 모두 끝난다(무한 대기 없음).
+    while need and attempt < 2 * (SPAWN_RETRIES + 1):
         _kinds = {}
         need = _drop_tombstoned(need, "resume %d회차" % attempt)
         if not need:
@@ -4054,19 +4058,37 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         if not still:
             need = []
             break
-        if still and all(_kinds.get(r) == "skipped" for r in still) and skip_rounds < SPAWN_RETRIES:
-            # ★B2 ⓓ 이 회차는 아무 역할에도 기동 줄을 넣지 않았다 — 시도로 세지 않는다(상한 있음).
-            skip_rounds += 1
-            need = still
-            log("★B2 ⓓ 기동 0 회차(건너뜀·주입 0) — 시도로 세지 않음(%d/%d) · 역할=%s" % (skip_rounds, SPAWN_RETRIES, still))
-            time.sleep(SPAWN_BACKOFF * skip_rounds)
-            continue
+        # ★codex 1R MINOR 6: 역할별로 센다 — 그 역할에 기동 줄을 넣지 않은 회차(skipped · B2 ⓓ)는 그 역할의 시도를 줄이지 않는다
+        #   (종전: 전 역할이 skipped 일 때만 안 셌고, 일부 역할만 skipped 여도 · 건너뜀 상한 뒤 회차도 모두 시도로 차감했다).
+        #   건너뜀 상한에 닿은 역할은 시도로 넘기지 않고 보류로 끝낸다(원래 대화 시도 없이 새 대화로 내리는 길을 만들지 않는다).
+        nxt = []
+        for r in still:
+            if _kinds.get(r) == "skipped":
+                role_skips[r] = role_skips.get(r, 0) + 1
+                if role_skips[r] > SPAWN_RETRIES:
+                    skip_held.append(r)
+                    continue
+                log("★B2 ⓓ %s: 기동 0 회차(건너뜀·주입 0) — 시도로 세지 않음(%d/%d)" % (r, role_skips[r], SPAWN_RETRIES + 1))
+            else:
+                role_tries[r] = role_tries.get(r, 0) + 1
+                if role_tries[r] > SPAWN_RETRIES:
+                    exhausted.append(r)
+                    continue
+            nxt.append(r)
         attempt += 1
-        need = still
-        if attempt <= SPAWN_RETRIES:
-            backoff = SPAWN_BACKOFF * attempt  # 회차마다 증가(경합 완화)
-            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (still, attempt, backoff))
+        need = nxt
+        if need:
+            backoff = SPAWN_BACKOFF * min(attempt, SPAWN_RETRIES + 1)  # 회차마다 증가(경합 완화 · 상한)
+            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (need, attempt, backoff))
             time.sleep(backoff)
+    # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)
+    need = exhausted + [r for r in need if r not in exhausted]
+    for _r in skip_held:
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_launch_rounds_exhausted"
+        mark_stage(j, _r, "spawn", False,
+                   "복원 보류 — 기동 0 회차(건너뜀·주입 0)만 %d회 · 원래 대화 시도 없이 새 대화로 내리지 않음" % (SPAWN_RETRIES + 1))
+        jevent(j, _r, "spawn", "no_launch_rounds", "건너뜀 상한 — 독약 강등 보류(codex 1R MINOR 6)")
+        log("★B2 ⓓ %s: 건너뜀 상한(%d회) → 새 대화 강등 안 함(복원 보류)" % (_r, SPAWN_RETRIES + 1))
 
     # ── ★Phase 11: 독약 세션 fresh-spawn fallback(§15 · DRILL_LIVE_4 수리) ──
     #    resume(세션핀) 재시도가 소진됐는데도 미스폰인 역할 = 세션이 독약(resume 불가)일 개연. 무한 재시도로

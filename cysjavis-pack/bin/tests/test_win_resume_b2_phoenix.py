@@ -60,8 +60,9 @@ class Wiring(unittest.TestCase):
     src = open(ph.__file__, encoding="utf-8").read()
 
     def test_skip_round_is_not_counted_before_attempt_increment(self):
-        i = self.src.index('if still and all(_kinds.get(r) == "skipped" for r in still) and skip_rounds < SPAWN_RETRIES:')
-        j = self.src.index("        attempt += 1\n        need = still")
+        # ★(codex 1R MINOR 6) 역할별 셈 — 건너뜀 회차는 그 역할의 시도(role_tries)로 가지 않는다(행동 시험 = test_win_resume_a_phoenix_loop.py)
+        i = self.src.index('            if _kinds.get(r) == "skipped":\n                role_skips[r] = role_skips.get(r, 0) + 1')
+        j = self.src.index("                role_tries[r] = role_tries.get(r, 0) + 1")
         self.assertLess(i, j)
 
     def test_no_intact_attempt_blocks_poison_fallback(self):

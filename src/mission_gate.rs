@@ -2121,6 +2121,8 @@ pub struct CarryEvidence<'a> {
     pub reserve: Option<&'a ReserveFacts>,
     pub now: f64,
     pub ttl_s: f64,
+    /// 지금 배달 원장 판독 상태(㉥ 「대장과 배달 원장을 읽을 수 있고」 — 판독 불가면 거절).
+    pub ledger_now: LedgerStatus,
 }
 
 /// ★A4 이어받기 판정 결과.
@@ -2165,7 +2167,10 @@ pub fn carry_step(rec: &LedgerRecord, ev: &CarryEvidence) -> CarryStep {
         return CarryStep::Refuse("carry_hold"); // ⓖ(R11)
     }
     if !matches!(rec.ledger_status.as_deref(), Some(st) if st != LedgerStatus::Unreadable.as_str()) {
-        return CarryStep::Refuse("ledger_unreadable_at_record"); // ⓕ
+        return CarryStep::Refuse("ledger_unreadable_at_record"); // ⓕ(㉥ 기록 당시)
+    }
+    if ev.ledger_now == LedgerStatus::Unreadable {
+        return CarryStep::Refuse("ledger_unreadable_now"); // ⓕ(㉥ 지금)
     }
     let Some(s) = sess else { return CarryStep::Refuse("no_session_id") };
     if rc != s {
@@ -2436,7 +2441,8 @@ pub fn merge_anomalies_with(recorded: &[Anomaly], observed: &[(String, String)],
 /// record 가 접은 결과 — **어느 층이 걸렸는가**. 진단·고지용이며 판정은 [`LedgerPlan`] 이다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordFold {
-    /// 층1·층2 — 기계 채널 유래. 대장을 **읽지도 쓰지도 않는다**(권한 발급 ⓐ · 취소 ⓑ 둘 다 차단).
+    /// 층1·층2 — 기계 채널 유래. 대장의 **임무·출처·시각을 바꾸지 않는다**(권한 발급 ⓐ · 취소 ⓑ 둘 다 차단) — 좌석·표식·대화 id 는
+    /// §0-C 이어받기 증거(임대·역할·좌석별 순환 예약 · 훅 `carry_step`)로만 옮겨지고 프롬프트 글은 쓰이지 않는다(2026-12-17).
     MachineOrigin(String),
     /// 층0 — harness·도구 내부 알림.
     Harness(String),
@@ -3774,7 +3780,7 @@ mod win_resume_a4_tests {
     }
     fn step(rec: &LedgerRecord, w: &W, surface: &str, epoch: f64, sess: &str, role: &str, now: f64) -> CarryStep {
         carry_step(rec, &CarryEvidence { surface, boot_epoch: Some(epoch), session_id: Some(sess), role, seat_conversation: &w.seat,
-                                         lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now, ttl_s: 43_200.0 })
+                                         lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now, ttl_s: 43_200.0, ledger_now: LedgerStatus::Ok })
     }
 
     #[test]
@@ -3831,7 +3837,7 @@ mod win_resume_a4_tests {
         let st = step(&base(), &w, "7", 5.0, "c2", "master", 200.0);
         assert_eq!(st, CarryStep::Follow { to: "c2".into() }, "R6b 기계 순환");
         let ev = CarryEvidence { surface: "7", boot_epoch: Some(5.0), session_id: Some("c2"), role: "master", seat_conversation: &w.seat,
-                                 lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now: 200.0, ttl_s: 43_200.0 };
+                                 lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now: 200.0, ttl_s: 43_200.0, ledger_now: LedgerStatus::Ok };
         let (r, a) = carry_apply(&base(), &st, &ev);
         let r = r.unwrap();
         assert!(a.is_none());
@@ -3886,6 +3892,10 @@ mod win_resume_a4_tests {
         assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("ledger_unreadable_at_record"));
         r.ledger_status = None;
         assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("ledger_unreadable_at_record"));
+        let w = w_ok();
+        let now_bad = carry_step(&base(), &CarryEvidence { surface: "9", boot_epoch: Some(6.0), session_id: Some("c1"), role: "master",
+            seat_conversation: &w.seat, lease: w.lease.as_ref(), reserve: None, now: 200.0, ttl_s: 43_200.0, ledger_now: LedgerStatus::Unreadable });
+        assert_eq!(now_bad, CarryStep::Refuse("ledger_unreadable_now"));
         let mut r = base();
         r.mission = None;
         assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Stay, "옮길 임무 없음 = 보고도 없음");
@@ -3897,7 +3907,7 @@ mod win_resume_a4_tests {
     fn a4_apply_keeps_mission_source_time_and_n6_detail_is_stable() {
         let w = w_ok();
         let ev = CarryEvidence { surface: "9", boot_epoch: Some(6.0), session_id: Some("c1"), role: "master", seat_conversation: &w.seat,
-                                 lease: w.lease.as_ref(), reserve: None, now: 200.0, ttl_s: 43_200.0 };
+                                 lease: w.lease.as_ref(), reserve: None, now: 200.0, ttl_s: 43_200.0, ledger_now: LedgerStatus::Ok };
         let mut rec = base();
         rec.carried = (0..10).map(|i| Carried { from_surface: i.to_string(), from_boot_epoch: None, at: 0.0, conversation: "c1".into() }).collect();
         let (r, a) = carry_apply(&rec, &CarryStep::Carry, &ev);

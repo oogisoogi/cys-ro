@@ -21494,6 +21494,7 @@ fn hook_record_mission_with(
                 reserve: w.reserve.as_ref(),
                 now,
                 ttl_s: mg::mission_ttl_s(),
+                ledger_now: ledger_status,
             };
             let step = mg::carry_step(rec, &ev);
             let (newrec, anom) = mg::carry_apply(rec, &step, &ev);

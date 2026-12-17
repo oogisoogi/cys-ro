@@ -37,8 +37,12 @@ pub fn enabled() -> bool {
 
 /// 사람 말(순수). 단추 이름은 넣지 않는다 — 실제 창 화면을 확인하기 전.
 pub fn message(site: Site) -> String {
-    let _ = site;
-    String::new()
+    format!(
+        "cys 프로그램이 {}초째 끝나지 않습니다. 작업 표시줄이나 화면 오른쪽 아래에 백신·보안 확인 창이 떠 있으면 \
+         그 창의 안내대로 실행을 허용해 주세요(「실행하지 않기」를 고르면 다음에도 계속 막힐 수 있습니다). \
+         확인 창이 없으면 조금 더 기다려 주세요 — 풀리면 이 안내는 저절로 사라집니다.",
+        site.after.as_secs()
+    )
 }
 
 /// 실행 하나를 지켜보는 표. 버리면(drop) 「끝남」.
@@ -62,8 +66,24 @@ pub fn start_with(
     on_stall: impl FnOnce(Site) + Send + 'static,
     on_clear: impl FnOnce() + Send + 'static,
 ) -> Option<Watch> {
-    let _ = (on, site, on_stall, on_clear);
-    None
+    if !on {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel::<()>();
+    // 감시 스레드: 실행 스레드와 따로 산다 — 실행 스레드가 spawn() 안에서 묶여도 알림을 낼 수 있다.
+    // 보내는 쪽(Watch)만 있고 아무도 send 하지 않는다 — drop 으로 생기는 Disconnected 가 유일한 「끝남」 신호.
+    let spawned = std::thread::Builder::new().name(format!("hang-watch-{}", site.id)).spawn(move || {
+        match rx.recv_timeout(site.after) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                on_stall(site);
+                let _ = rx.recv(); // 끝날 때까지(Disconnected) 기다린다
+                on_clear();
+            }
+            _ => {} // 시간 안에 끝남 — 아무 일도 없음
+        }
+    });
+    // 감시 스레드를 못 띄우면 감시 없이 간다(실행은 막지 않는다).
+    spawned.ok().map(|_| Watch { _done: tx })
 }
 
 #[cfg(test)]

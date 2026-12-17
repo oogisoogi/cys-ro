@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 // 사이드바 「피드백」(앱 층 · TICKET=cys-feedback-menu) — 접수·첨부 올리기·보관함 재시도·화면 캡처.
 mod counsel;
 mod feedback;
+mod hangwatch; // (1.1.24 후보 · TICKET=win-v3-block-1217) 부팅 사슬 cys.exe 멈춤 → 사람 말 알림
 mod updnotice;
 mod viewcore; // (cysr-ui-slice1) 대화 화면 Tauri 명령 — 우리 새 파일(chat_send · chat_transcript)
 
@@ -3818,6 +3819,17 @@ fn push_onboard_notice(app: &AppHandle, kind: &'static str, message: String) {
     let _ = app.emit("onboard-notice", json!({"kind": kind, "message": message}));
 }
 
+/// hang-watch 안내 kind — 프런트 `showOnboardNotice` 가 같은 문자열로 분기한다(배선 핀 `hang_watch_is_wired_at_boot_chain`).
+const HANG_WATCH_KIND: &str = "hang-watch";
+
+/// hang-watch 안내 걷기 — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
+fn clear_hang_watch_notice(app: &AppHandle) {
+    if let Ok(mut v) = ONBOARD_NOTICES.lock() {
+        v.retain(|(k, _)| *k != HANG_WATCH_KIND);
+    }
+    let _ = app.emit("hang-watch-clear", json!({"kind": HANG_WATCH_KIND}));
+}
+
 /// ★U15(0.14.41) 개발자 도구(CLT) 없는 맥 안내의 onboard-notice kind — 프런트 `showOnboardNotice` 가 **같은
 /// 문자열**로 분기한다(배선 3자 핀 `devtools_notice_is_wired_backend_setup_and_frontend`).
 ///
@@ -4297,11 +4309,14 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
     //   조기 return **위**에 있다 — 순서가 뒤집히면 H-SEED-U19 가 적색이 된다.
     // ★W3(2026-08-29): 봉인 조립점 경유 — 업데이트 적용 창에서 소켓이 죽어 있으면 그 순간의
     //   디스크 바이트(반추출 가능)가 라이벌 cysd 로 autostart 되는 경로를 봉쇄한다.
+    let (h1, h2) = (app.clone(), app.clone());
+    let hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
     let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
     let pack_ok = init_cmd
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    drop(hw); // 실행 끝 = 감시 끝(멈춤 안내가 떠 있었으면 걷힌다)
     if !pack_ok {
         // 실패 — 마커·스탬프를 보존(다음 재시작에 재시도)하고 사용자에게 알린다. 좌석은 데몬의 자동 복원이 돌려놓는다.
         let _ = app.emit(
@@ -4756,7 +4771,15 @@ fn spawn_org_restore(app: AppHandle) {
         if hq_pending {
             followup.push(PendingEnd { place: "본부".into(), socket: None });
         }
+        // ★hang-watch(TICKET=win-v3-block-1217): 사이드카를 실제로 돌릴 때만 감시 — 실행 전에 켜고 끝나면 drop(걷기).
+        let hw = if hq_pending {
+            None
+        } else {
+            let (h1, h2) = (app.clone(), app.clone());
+            hangwatch::start(hangwatch::RESTORE_HQ, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2))
+        };
         let (hq_ok, hq_summary) = if hq_pending { (true, None) } else { run_sidecar_restore_judged(None).await };
+        drop(hw);
         let hq_note = (!hq_ok).then(|| restore_note("본부", hq_summary));
         // ★WP-3 리바이버 게이트: base 데몬 dept 묘비 — 삭제-의도 부서는 재기동에서 제외(+생존 시 reap).
         //
@@ -9506,7 +9529,11 @@ fn main() {
                 #[allow(unused_variables)] // 온보딩 경로가 없는 OS(linux CI 등)에서만 미사용
                 let needs_onboard = matches!(onboard_plan, GuiOnboardPlan::Run | GuiOnboardPlan::RunCounted(_));
                 #[cfg(windows)]
-                let onboarded = needs_onboard && maybe_windows_onboard();
+                let onboarded = needs_onboard && {
+                    let (h1, h2) = (handle.clone(), handle.clone());
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    maybe_windows_onboard()
+                };
                 #[cfg(windows)]
                 if onboarded {
                     if let Err(e) = std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION")) {
@@ -9515,7 +9542,11 @@ fn main() {
                 }
                 // RC-17(T5): macOS 첫 기동 온보딩(팩+hook) — Windows 대칭(동일 게이트). autostart는 위 launchd.
                 #[cfg(target_os = "macos")]
-                let onboarded = needs_onboard && maybe_macos_onboard();
+                let onboarded = needs_onboard && {
+                    let (h1, h2) = (handle.clone(), handle.clone());
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    maybe_macos_onboard()
+                };
                 #[cfg(target_os = "macos")]
                 if onboarded {
                     if let Err(e) = std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION")) {

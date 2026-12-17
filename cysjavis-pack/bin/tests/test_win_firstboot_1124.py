@@ -211,6 +211,23 @@ class M_MarkerRetry(unittest.TestCase):
         self.assertFalse(inc({}))
         self.assertFalse(inc({"preflight_state": "absent"}))
 
+    def test_crash_flag_from_full_output_not_truncated_rows(self):
+        # codex r1 M2: 41번째 이후 .crash 도 잡는다(진단 행 40개 자르기와 무관)
+        out = "\n".join(["[FAIL] C%02d — x" % i for i in range(45)] + ["[FAIL] C77.crash — PermissionError: y",
+                                                                       "preflight: NOT READY — FAIL 46"])
+        self.assertTrue(self.B._preflight_has_crash(out))
+        st, v, rows = self.B._preflight_outcome(1, out)
+        self.assertFalse(any(".crash" in r for r in rows), "전제: 진단 행은 40개에서 잘린다")
+        self.assertTrue(self.B._preflight_incomplete({"preflight_state": st, "preflight_fail_rows": rows,
+                                                      "preflight_crash": self.B._preflight_has_crash(out)}))
+        self.assertFalse(self.B._preflight_has_crash("[FAIL] C07 — 핀\npreflight: NOT READY"))
+
+    def test_remeasure_incomplete_feeds_retry(self):
+        # codex r1 B2: C28 표적 재측정이 멈춘 것도 「다음에 다시」 · 성공은 앞 표시를 지우지 않는다(잇기)
+        src = open(os.path.join(BIN, "javis_bootstrap.py"), encoding="utf-8").read()
+        self.assertIn('log.data["preflight_remeasure_incomplete"] = _cs or "error"', src)
+        self.assertIn('elif log.data.get("preflight_remeasure_incomplete"):', src)
+
     def test_retry_payload_counts_up_and_resets_on_new_pack(self):
         nxt = self.B._preflight_retry_next
         self.assertEqual(nxt({}, "1.1.24", True, "error")["n"], 1)
@@ -313,7 +330,13 @@ class S_ClaudeConfigWritersUseRetry(unittest.TestCase):
              ("javis_dept_migrate.py", "(tmp, path)   # 1124"),
              ("javis_preflight.py", "(tmp, mcp_path)   # 1124"),
              ("javis_preflight.py", "(tmp, config_path)   # 1124"),
-             ("javis_preflight.py", "(tmp, settings_path)   # 1124")]
+             ("javis_seat.py", "(tmp, cfg_path)   # 1124"),
+             ("javis_computer_use.py", "(tmp, path)   # 1124")]
+
+    def test_unlocked_cleanup_paths_stay_single_replace(self):
+        # codex r1 M1: 잠금 없는 정리 2곳(_strip_dept_hooks · 임시 훅 정리)은 되풀이로 스냅샷 덮어쓰기 창을 넓히지 않는다
+        src = open(os.path.join(BIN, "javis_preflight.py"), encoding="utf-8").read()
+        self.assertEqual(src.count("os.replace(tmp, settings_path)   # 1124 codex r1 M1"), 2)
 
     def test_sites_route_through_replace_with_retry(self):
         for f, frag in self.SITES:

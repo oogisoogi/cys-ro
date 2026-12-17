@@ -94,5 +94,46 @@ rc3, doc3 = run_check()
 check("W9 ★대신 잰 nodes 가 한도 초과면 그대로 올라간다(allow 아님 · trips 에 nodes)",
       rc3 != 0 and any((t.get("metric") if isinstance(t, dict) else str(t)).startswith("nodes")
                         for t in doc3.get("trips") or []), (rc3, doc3.get("trips"), doc3.get("verdict")))
+# ⑤ codex r1 M3·B3
+G._dept_roster = lambda override=None, status_sink=None: {"active": 0, "seats": 0, "errors": [], "depts": []}
+G._ps_lines = lambda: None
+G._ps_structurally_absent = lambda: False        # ps 는 있는데 실패(ps_failed) → nodes(ps) 오류가 먼저 생긴다
+G._base_live_seats = lambda: 2
+rc10, doc10 = run_check()
+me10 = (doc10.get("measured") or {}).get("measure_errors") or []
+check("W10 ★ps 실패 뒤 좌석 대체 성공 → nodes(ps) 오류 해소 · allow", "nodes(ps)" not in me10 and rc10 == 0, (rc10, me10))
+G._ps_lines = lambda: ["  PID COMMAND", "  10 /usr/bin/bash"]   # MSYS ps = 0 노드
+G._base_live_seats = lambda: None
+rc11, doc11 = run_check()
+me11 = (doc11.get("measured") or {}).get("measure_errors") or []
+check("W11 ★ps 가 0 이고 좌석 집계도 실패 → 측정 실패(soft)", any(e.startswith("nodes(windows") for e in me11) and rc11 == 1,
+      (rc11, me11))
+# B3: 본부 좌석 조회는 CYS_SOCKET 을 물려주지 않는다(부서 부트에서 부서를 본부로 세지 않게)
+import importlib
+G2 = importlib.reload(G)
+seen = {}
+
+
+class _P:
+    returncode = 0
+    stdout = json.dumps({"surfaces": [{"exited": False}, {"exited": True}]})
+
+
+def _fake_run(argv, **kw):
+    seen["env"] = kw.get("env")
+    return _P()
+
+
+_orig_run = G2.subprocess.run
+G2.subprocess.run = _fake_run
+os.environ["CYS_SOCKET"] = "/tmp/dept-x.sock"
+try:
+    n = G2._base_live_seats()
+finally:
+    G2.subprocess.run = _orig_run
+    os.environ.pop("CYS_SOCKET", None)
+check("W12 ★본부 좌석 조회 env 에 CYS_SOCKET 없음 · 자동 기동 끔 · 비-exited 1",
+      n == 1 and seen.get("env") is not None and "CYS_SOCKET" not in seen["env"]
+      and seen["env"].get("CYS_NO_AUTOSTART") == "1", (n, sorted((seen.get("env") or {}).keys())[:5]))
 print("\n=== %s ===" % ("ALL PASS" if not fails else "FAIL %d: %s" % (len(fails), fails)))
 sys.exit(1 if fails else 0)

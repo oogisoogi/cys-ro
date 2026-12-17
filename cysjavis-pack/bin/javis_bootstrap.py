@@ -304,9 +304,16 @@ def _promote_without_bash(e, cys_dir=None):
     return 127, "%s: %s · 승격 대기 표식 있음(%s) — 알림을 못 냈다 · 다음 부트가 다시 시도" % (type(e).__name__, e, pend)
 
 
+def _preflight_has_crash(out):
+    """preflight 전체 출력에 검사 예외 행(`[FAIL] <가족>.crash — …`)이 있는가(진단용 40행 자르기와 무관 · codex r1 M2)."""
+    return any(ln.strip().startswith("[FAIL]") and ".crash " in ln for ln in (out or "").splitlines())
+
+
 def _preflight_incomplete(data):
     st = data.get("preflight_state")
     if st == "error":
+        return True
+    if data.get("preflight_crash"):
         return True
     if st == "not_ready":
         return any(".crash " in (r or "") or (r or "").rstrip().endswith(".crash")
@@ -3699,6 +3706,7 @@ def _cmd_run_chain(log):
         _progress("① preflight --fix 실행 중(최대 300s · 비치명 — FAIL이어도 팀 부팅 계속)…")
         code, out = _run([py, preflight, "--fix"], timeout=300)
         log.step(STEP.PREFLIGHT, code, out)
+        log.data["preflight_crash"] = _preflight_has_crash(out)   # 1124 codex r1: 잘린 진단 행(40)이 아니라 전체 출력에서
         if code != 0:
             (log.data["preflight_state"], log.data["preflight_verdict"],
              log.data["preflight_fail_rows"]) = _preflight_outcome(code, out)
@@ -3762,6 +3770,10 @@ def _cmd_run_chain(log):
         _cap_rc, _cap_out = _run([py, _cap_remeasure, "--fix", "--only", "C28.self-correction"],
                                  timeout=90)
         _cap_after, _ = _capgate_unresolved_state(PACK)
+        # ★1124 codex r1 B2: 표적 재측정이 멈췄으면(판정 줄 없음 · .crash) 「다음에 다시」 로 남긴다 — 성공은 앞 표시를 지우지 않는다.
+        _cs, _cv, _cr = _preflight_outcome(_cap_rc, _cap_out) if _cap_rc != 0 else (None, None, [])
+        if _cap_rc != 0 and _preflight_incomplete({"preflight_state": _cs, "preflight_crash": _preflight_has_crash(_cap_out)}):
+            log.data["preflight_remeasure_incomplete"] = _cs or "error"
         log.step(STEP.PREFLIGHT_CAPGATE, _cap_rc,
                  "미해소 표식(%s) C28 표적 재측정(② ping 성공 뒤) — 표식 %s: %s"
                  % (_cap_mark, "잔존" if _cap_after else "해소", _cap_out))
@@ -4249,6 +4261,8 @@ def _cmd_run_chain(log):
     if log.data.get("preflight_ran_full"):
         _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data),
                                     log.data.get("preflight_state"))
+    elif log.data.get("preflight_remeasure_incomplete"):
+        _pr = _preflight_retry_next(_marker, _pack_version(), True, log.data["preflight_remeasure_incomplete"])
     else:
         _pr = _marker.get("preflight_retry") if _marker_fresh else None
     if _pr is not None:

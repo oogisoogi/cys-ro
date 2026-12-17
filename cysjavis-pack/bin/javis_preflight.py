@@ -3762,7 +3762,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -3892,7 +3892,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)

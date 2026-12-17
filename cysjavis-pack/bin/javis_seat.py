@@ -33,6 +33,15 @@ import os
 import re
 import shutil
 import sys
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_guard_register.py:613).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_REL = ("templates", "seat-CLAUDE.md")
@@ -283,7 +292,7 @@ def seed_trust(cfg_path, keys):
             if b1 != b0:
                 os.remove(tmp)
                 continue
-            os.replace(tmp, cfg_path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, cfg_path)   # 1124: .claude.json · 윈 일시 거부 되풀이
         except OSError as e:
             if tmp:
                 try:

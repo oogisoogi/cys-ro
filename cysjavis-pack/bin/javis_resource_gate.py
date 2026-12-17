@@ -714,7 +714,12 @@ def _dept_sockets(windows=None):
 def _base_live_seats():
     """본부 데몬의 살아 있는 좌석 수(`cys status --json` 비-exited surfaces) — 실패 = None(측정 불능)."""
     try:
-        p = subprocess.run(["cys", "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        # ★1124 codex r1 B3: **본부** 데몬에 묻는다 — 부서 부트는 CYS_SOCKET(부서 소켓)을 물려받아 부서를 본부로 셌다.
+        _env = dict(os.environ)
+        for _k in ("CYS_SOCKET", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR"):
+            _env.pop(_k, None)
+        _env["CYS_NO_AUTOSTART"] = "1"
+        p = subprocess.run(["cys", "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", env=_env,
                            errors="replace", timeout=DEPT_STATUS_TIMEOUT, **NOWIN)
         if p.returncode != 0:
             return None
@@ -2336,8 +2341,10 @@ def measure(a):
         if _base is not None:
             nodes = _base + int(roster.get("seats") or 0)
             substituted.append("nodes(windows: ps 대신 좌석 집계)")
-        elif nodes is None:
-            errors.append("nodes(windows: ps 없음 · 좌석 집계도 실패)")
+            errors[:] = [e for e in errors if e != "nodes(ps)"]   # codex r1 M3: 대신 잰 값이 있으면 nodes 의 ps 실패는 해소
+        else:
+            # codex r1 M3: ps 가 0(MSYS ps 는 네이티브 claude 를 못 본다)이든 없든 대체도 실패 = 정말 못 잰 것
+            errors.append("nodes(windows: ps 없음·0 · 좌석 집계도 실패)")
     boot_elapsed, boot_reason = _boot_elapsed(getattr(a, "boot_elapsed_override", None),
                                               started_at_by_sock=_status_started_at)
     # 음수 경과초는 시각이 아니다(주입 오류·시계 이상) — 유예를 주지 않는다.

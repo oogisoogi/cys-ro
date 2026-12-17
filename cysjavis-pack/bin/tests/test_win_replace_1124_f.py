@@ -376,6 +376,23 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
         self.assertEqual(rc2, 0, _e)
         self.assertEqual(self._item()["state"], "approved")
 
+    def test_fix3_state_unreadable_fails_without_overwrite(self):
+        """fix3 ①: state.json 이 있는데 못 읽으면 손상으로 보고 새 상태로 덮지 않는다 — 사실대로 실패."""
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 000 이 읽기를 막지 않는 환경")
+        self.Q._state_update(lambda st: st.setdefault("digest", {}).update({"d": {"n": 1}}))
+        with open(self.Q.STATE_PATH, encoding="utf-8") as f:
+            orig = f.read()
+        os.chmod(self.Q.STATE_PATH, 0)
+        self.addCleanup(lambda: os.path.exists(self.Q.STATE_PATH) and os.chmod(self.Q.STATE_PATH, 0o644))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(OSError):
+                self.Q._state_update(lambda st: None)
+        os.chmod(self.Q.STATE_PATH, 0o644)
+        with open(self.Q.STATE_PATH, encoding="utf-8") as f:
+            self.assertEqual(f.read(), orig)                       # 고치기 전 = 손상 격리 + 새 상태
+        self.assertEqual([n for n in os.listdir(self.Q.APPROVALS_DIR) if ".corrupt-" in n], [])
+
     def test_lock_wait_exceeds_retry_sum(self):
         total = sum(javis_lock.WIN_REPLACE_DELAYS_S)
         self.assertGreater(self.Q.ITEM_LOCK_WAIT_S, total + 1.0)

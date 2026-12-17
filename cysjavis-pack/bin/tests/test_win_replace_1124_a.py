@@ -311,6 +311,54 @@ class F2_OnboardUpdateHoldsLockBriefly(unittest.TestCase):
         self.assertEqual(self.calls, 3, "팩 스큐(javis_lock 없음) = 종전 3회")
 
 
+
+def _make_unreadable(testcase, path):
+    """실제 읽기 거부(맥·리눅스 chmod 000 · root·윈 = skip) — 끝나면 권한 되돌림."""
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        testcase.skipTest("chmod 000 이 읽기를 막지 않는 환경")
+    os.chmod(path, 0)
+    testcase.addCleanup(lambda: os.path.exists(path) and os.chmod(path, 0o644))
+
+class F4_Fix3FormationReadErrorNoWrite(unittest.TestCase):
+    """fix3 ①: formation 상태 파일·편성 알림 기록이 있는데 못 읽으면 빈 값으로 덮지 않는다."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="w1124ra4-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        pt = mock.patch.object(javis_formation, "_state_root", lambda: self.tmp)
+        pt.start()
+        self.addCleanup(pt.stop)
+
+    def test_write_state_skips_when_existing_unreadable(self):
+        path = os.path.join(self.tmp, javis_formation._sanitize_key("s") + ".json")
+        orig = {"state": "ok", "attempts": [{"t": 1}]}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(orig, f)
+        _make_unreadable(self, path)
+        javis_formation._read_state_obj("s")                     # 전이 감지 읽기 = 거부(빈 값)
+        with redirect_stderr(io.StringIO()) as err:
+            javis_formation._write_state("s", "ok", "d", [])
+        os.chmod(path, 0o644)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), orig)                  # 고치기 전 = attempts 잃은 새 상태로 덮임
+        self.assertIn("못 읽", err.getvalue())
+
+    def test_onboard_arm_skips_when_existing_unreadable(self):
+        import base64
+        path = javis_formation._onboard_path("s")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        orig = {"proposal_id": "p1", "sent": {"k": 1}, "tries": {}}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(orig, f)
+        _make_unreadable(self, path)
+        spec = base64.urlsafe_b64encode(json.dumps({"v": 1, "id": "p1", "display": "교육부"}).encode()).decode()
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(javis_formation.onboard_arm("s", "edu", spec))
+        os.chmod(path, 0o644)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), orig)                  # 고치기 전 = sent 비운 새 기록(1회성 되돌림)
+
+
 class F3_Fix2LockWaitCoversRetry(unittest.TestCase):
     """fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F3): 쓰기 잠금 대기 상한 > 쥔 쪽의 윈 교체 되풀이 합.
     A 가 잠금 안에서 2.5초 동안 거부되는 교체를 되풀이하는 동안 B 가 기다린다 — 상한 2.0초면 B 가 「미영속」(None)."""

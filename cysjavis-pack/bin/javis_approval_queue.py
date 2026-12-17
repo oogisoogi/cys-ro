@@ -348,14 +348,17 @@ def _write_json_atomic(path, obj, retry=True):
         raise
 
 
-def _read_json(path):
-    """(obj|None, err|None) — 부재 (None,'absent') · 손상/비객체 (None,'corrupt')."""
+def _read_json(path, unreadable=False):
+    """(obj|None, err|None) — 부재 (None,'absent') · 손상/비객체 (None,'corrupt').
+    unreadable=True 면 있는데 읽기 OSError(점유·권한)를 (None,'unreadable') 로 가른다(1124 fix3 ① · state.json 전용)."""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
     except FileNotFoundError:
         return None, "absent"
-    except (OSError, ValueError):
+    except OSError:
+        return None, ("unreadable" if unreadable else "corrupt")
+    except ValueError:
         return None, "corrupt"
     return (d, None) if isinstance(d, dict) else (None, "corrupt")
 
@@ -1039,7 +1042,13 @@ def _state_key_ok(key, v):
 
 
 def _load_state():
-    obj, err = _read_json(STATE_PATH)
+    obj, err = _read_json(STATE_PATH, unreadable=True)
+    if obj is None and err == "unreadable":
+        # 1124 fix3 ①(검증2 잔가지 2): 있는데 못 읽음(점유·권한) = 손상이 아니다 — 격리·새 상태로 덮으면 시간창·이월·다이제스트
+        #   기록을 잃는다. 쓰지 않고 사실대로 실패(호출 명령이 소리 나게 끝남 · 다음 호출이 다시 읽음).
+        _ledger_append({"event": "state_unreadable", "path": _relativize(STATE_PATH),
+                        "note": "읽기 거부 — 덮지 않음 · 이번 명령 실패"})
+        raise PermissionError(13, "state.json 을 못 읽음(점유·권한) — 덮지 않고 실패: %s" % STATE_PATH)
     if obj is None:
         if err == "corrupt":
             # 손상 격리(조건 14·phoenix P2-6 관례) — 원장이 살아있으므로 항목은 리플레이가 되살린다.

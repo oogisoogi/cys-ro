@@ -264,6 +264,61 @@ class S_SessionMacPath(S_SessionWriteAtomic):
 
 
 # ─────────── Q: fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F2) — 부서 명부의 늦은 되풀이가 묘비를 지우는가 ───────────
+
+def _make_unreadable(testcase, path):
+    """실제 읽기 거부(맥·리눅스 chmod 000 · root·윈 = skip) — 끝나면 권한 되돌림."""
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        testcase.skipTest("chmod 000 이 읽기를 막지 않는 환경")
+    os.chmod(path, 0)
+    testcase.addCleanup(lambda: os.path.exists(path) and os.chmod(path, 0o644))
+
+class R_Fix3ReadErrorNoWrite(_Inject):
+    """fix3 ①(검증2 잔가지 2): 명부 파일이 **있는데** 읽기 오류면 빈 값으로 삼켜 되쓰지 않는다(없음 ≠ 못 읽음)."""
+
+    def setUp(self):
+        super().setUp()
+        self.P = javis_phoenix
+        for name, val in (("phoenix_home", lambda s: self.tmp), ("discover_depts", lambda: {"b": {}}),
+                          ("log", lambda *a, **k: None), ("_emit_evt", lambda *a, **k: None)):
+            pt = mock.patch.object(self.P, name, val)
+            pt.start()
+            self.addCleanup(pt.stop)
+        self.dept = os.path.join(self.tmp, "dept_roster.json")
+        self.orig = {"roster": {"a": {}, "z": {}}, "tombstones": ["z"]}
+        with open(self.dept, "w", encoding="utf-8") as f:
+            json.dump(self.orig, f)
+
+    def _after(self):
+        os.chmod(self.dept, 0o644)
+        with open(self.dept, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_observe_depts_unreadable_raises_and_keeps_file(self):
+        _make_unreadable(self, self.dept)
+        with self.assertRaises(OSError):
+            self.P.observe_and_persist_depts("s")                # 고치기 전 = 빈 값으로 덮어 묘비 z 사라짐
+        self.assertEqual(self._after(), self.orig)
+
+    def test_tombstone_dept_unreadable_raises_and_keeps_file(self):
+        import argparse
+        import contextlib
+        import io
+        _make_unreadable(self, self.dept)
+        with self.assertRaises(OSError), contextlib.redirect_stdout(io.StringIO()):
+            self.P.cmd_tombstone(argparse.Namespace(socket="s", dept=True, role="b", remove=False))
+        self.assertEqual(self._after(), self.orig)
+
+    def test_load_desired_roster_unreadable_raises_missing_is_empty(self):
+        p = self.P.desired_roster_path("s")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        self.assertEqual(self.P.load_desired_roster("s"), ({}, set()))     # 없음 = 빈 값(종전)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"roster": {"w": {}}, "tombstones": []}, f)
+        _make_unreadable(self, p)
+        with self.assertRaises(OSError):
+            self.P.load_desired_roster("s")                      # 고치기 전 = ({}, set()) → 관측·영속이 worker 줄 지움
+
+
 class Q_PhoenixDeptRosterLateRetry(_Inject):
     """A = 부서 명부 관측·영속(dept.lock 안 RMW) · B = `phoenix tombstone --dept`(형제 · 스레드).
     A 의 첫 교체가 거부돼 되풀이 sleep 에 든 순간 B 를 띄우고 1초까지 기다린다. B 가 잠금 없이(또는 대기 상한

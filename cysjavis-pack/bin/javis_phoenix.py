@@ -1332,12 +1332,22 @@ def desired_roster_path(socket):
     return os.path.join(phoenix_home(socket), "desired_roster.json")
 
 
+def _read_roster_raw(p):
+    """명부 JSON 판독 — ★1124 fix3 ①: 파일이 **있는데** 읽기 OSError(점유·권한)면 그대로 올린다(없음 ≠ 못 읽음).
+    빈 값으로 삼키면 이 값을 받은 관측·영속·묘비가 그 빈 명부를 되써 묘비·역할 줄이 사라진다(검증2 잔가지 2 재현).
+    파싱 실패(손상)는 종전대로 호출부 except 가 다룬다(손상 폴백 체인 W3)."""
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_desired_roster(socket):
     p = desired_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(호출부 관측·영속이 빈 명부를 되쓰지 않게)
         except Exception:
             # ★C2: 손상은 침묵 빈집합이 아니라 로그(sentinel 이 run_restore 진입에서 부활 차단). 전체 복원 체인=W3.
             log("★C2 경고: desired_roster 파싱 실패(손상) — %s (빈 상태 반환은 run_restore sentinel 이 차단)" % p)
@@ -1938,8 +1948,10 @@ def load_dept_roster(socket):
     p = dept_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(닫은 부서 묘비를 빈 값으로 덮지 않게)
         except Exception:
             pass
     return {}, set()

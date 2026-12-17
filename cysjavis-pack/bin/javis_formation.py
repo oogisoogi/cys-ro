@@ -1012,6 +1012,10 @@ def _write_state(socket, state, detail, roles_booted, attempts=None, gate=None, 
         sys.stderr.write("[formation] WARN: 상태 dir 생성 실패(%s) — 상태·시도 원장 미영속\n" % e)
         return None
     path = os.path.join(root, _sanitize_key(socket) + ".json")
+    if path in _UNREADABLE_STATE:
+        # 1124 fix3 ①: 이번 판정의 carry-forward 가 「못 읽어 빈 값」 이었다 — 덮으면 시도 원장·보류 표지를 잃는다
+        sys.stderr.write("[formation] WARN: 상태 파일을 못 읽어(점유·권한) 이번 판정은 기록하지 않음 — 다음 판정이 다시 씀: %s\n" % path)
+        return None
     # ★P3-3(T10): "_doc" = 두-갈래 오인 차단의 기계 표기 — 이 파일은 전이 감지·시도 원장용
     #   **파생 캐시**이지 복원 정본이 아니다(정본=depts.json · 복원 리바이버 결박처). 소비자
     #   (org-audit 등)는 라이브 관측을 우선하고 이 파일은 updated_epoch 붙은 참고로만 쓴다.
@@ -1143,14 +1147,26 @@ def _complete_feed_body():
             % ("·".join(REQUIRED_ROLES), ONDEMAND_REVIEWER_NOTE))
 
 
+# ★1124 fix3 ①: 이 프로세스가 「있는데 못 읽은」 상태 파일 — _write_state 는 이 파일을 빈 carry-forward 로 덮지 않는다
+#   (시도 원장·보류 표지를 잃는다). 다음 판독이 성공하면 지운다.
+_UNREADABLE_STATE = set()
+
+
 def _read_state_obj(socket):
     """저장된 상태파일 전체 dict(전이 감지 + 시도 원장 carry-forward용) — 없으면 {}. best-effort."""
     path = os.path.join(_state_root(), _sanitize_key(socket) + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             obj = json.load(f)
-            return obj if isinstance(obj, dict) else {}
-    except (OSError, ValueError):
+        _UNREADABLE_STATE.discard(path)
+        return obj if isinstance(obj, dict) else {}
+    except FileNotFoundError:
+        _UNREADABLE_STATE.discard(path)
+        return {}
+    except OSError:
+        _UNREADABLE_STATE.add(path)    # 있는데 못 읽음(점유·권한) — 판정은 빈 값으로 하되 되쓰기는 막는다
+        return {}
+    except ValueError:
         return {}
 
 
@@ -1260,6 +1276,13 @@ def onboard_arm(socket, dept, spec_b64, now=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _state_write_lock(path):
             cur = _onboard_read(path)
+            if cur is None and os.path.exists(path):
+                try:
+                    with open(path, "rb"):
+                        pass
+                except OSError as e:     # 1124 fix3 ①: 있는데 못 읽음 — 새 기록으로 덮으면 「보냄」 표지(sent)가 지워져 1회성이 되돌아간다
+                    sys.stderr.write("[formation] 편성 알림 무장 보류 — 기록 파일을 못 읽음(%s) · 덮지 않음\n" % e)
+                    return None
             if cur and cur.get("proposal_id") == pid:
                 return path
             _replace_state_obj(path, {

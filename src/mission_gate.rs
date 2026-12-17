@@ -2083,6 +2083,152 @@ pub struct ReserveFacts {
 /// ★A4 `carried[]` 보존 상한(최근 것부터 남긴다).
 pub const CARRIED_KEEP: usize = 10;
 
+/// ★A4(규칙 2 ⓐ) 순환 예약의 만료 — **새 대화 임대의 follow 시각(임대 `at`) − 예약 `at`** 이 이 값 이하일 때만(프롬프트 시각 아님 · 298 재검).
+pub const CYCLE_RESERVE_WINDOW_SECS: u64 = 300;
+
+/// 이어받기 성공 이상징후(보고 의무 · 판정 무영향).
+pub const ANOMALY_MISSION_CARRIED: &str = "mission_carried";
+/// 이어받기 거절 이상징후(사유 · (좌석·세대·사유)당 1회 = detail 이 같으면 병합이 흡수 · N6).
+pub const ANOMALY_MISSION_CARRY_REFUSED: &str = "mission_carry_refused";
+
+/// python `MISSION_TTL_S`(`_env_bounded("CYS_MISSION_TTL_S", 43200, 60, 172800)`) 와 같은 값 — 미설정·0 이하·숫자 아님·하한 미만 = 기본 ·
+/// 상한 초과 = 상한. (이상징후 기록은 python 게이트 몫 — 여기는 이어받기 ⓑ 판정 재료만.)
+pub fn mission_ttl_s() -> f64 {
+    const DEF: i64 = 43_200;
+    let v = std::env::var("CYS_MISSION_TTL_S").ok().and_then(|r| r.trim().parse::<i64>().ok()).unwrap_or(0);
+    (if v <= 0 || v < 60 { DEF } else { v.min(172_800) }) as f64
+}
+
+/// ★A4 이어받기 판정 재료(훅이 IO 로 모은 것 · 순수 판정 [`carry_step`] 의 입력).
+#[derive(Debug)]
+pub struct CarryEvidence<'a> {
+    /// 지금 좌석(env `CYS_SURFACE_ID` · 대장 `surface` 와 같은 표기).
+    pub surface: &'a str,
+    /// 지금 데몬 표식(epoch 파일 · 대장 `boot_epoch` 와 같은 출처).
+    pub boot_epoch: Option<f64>,
+    /// 훅 입력 대화 id.
+    pub session_id: Option<&'a str>,
+    /// 지금 좌석의 데몬 역할(hook.decide).
+    pub role: &'a str,
+    /// `seat_conversation_now(지금 좌석, 지금 세대)` — 이 좌석의 산 claude 가 쥔 대화.
+    pub seat_conversation: &'a Result<Option<String>, String>,
+    /// 훅 대화의 임대 칸.
+    pub lease: Option<&'a LeaseFacts>,
+    /// 이 좌석의 순환 예약.
+    pub reserve: Option<&'a ReserveFacts>,
+    pub now: f64,
+    pub ttl_s: f64,
+}
+
+/// ★A4 이어받기 판정 결과.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CarryStep {
+    /// 아무것도 안 함(같은 좌석·같은 대화 · 임무 없음 · 사람 /clear 등 규칙 2 미충족).
+    Stay,
+    /// 규칙 2 — 같은 좌석·데몬에서 기계 순환 /clear 의 새 대화로 대화 칸만 옮긴다.
+    Follow { to: String },
+    /// 규칙 4 — 좌석·표식만 지금 값으로(임무·출처·시각 불변).
+    Carry,
+    /// 규칙 4 거절(사유 코드).
+    Refuse(&'static str),
+}
+
+/// ★A4(DESIGN §1-2 규칙 2·4 · 결재 PROPOSED-0C 3판) 이어받기 판정 — **순수**. 프롬프트 글은 보지 않는다(예약·임대·역할 증거만).
+pub fn carry_step(rec: &LedgerRecord, ev: &CarryEvidence) -> CarryStep {
+    let sess = ev.session_id.and_then(norm_conversation);
+    let seat_has_sess = matches!((ev.seat_conversation, &sess), (Ok(Some(c)), Some(s)) if norm_conversation(c).as_deref() == Some(s.as_str()));
+    if rec.surface == ev.surface && rec.boot_epoch == ev.boot_epoch {
+        // 규칙 2 — 기계 순환 /clear 따라가기만
+        let (Some(rc), Some(s)) = (rec.conversation.as_deref().and_then(norm_conversation), sess) else { return CarryStep::Stay };
+        if rc == s {
+            return CarryStep::Stay;
+        }
+        let (Some(r), Some(l)) = (ev.reserve, ev.lease) else { return CarryStep::Stay };
+        let reserve_here = r.surface == ev.surface && r.boot_epoch == ev.boot_epoch;
+        let in_window = l.at >= r.at && l.at - r.at <= CYCLE_RESERVE_WINDOW_SECS;
+        return if reserve_here && in_window && seat_has_sess { CarryStep::Follow { to: s } } else { CarryStep::Stay };
+    }
+    // 규칙 4 — 좌석 또는 데몬 표식이 다름
+    if !rec.mission.as_deref().is_some_and(|m| !m.is_empty()) {
+        return CarryStep::Stay; // ⓐ 옮길 임무가 없다(거절 보고도 없음)
+    }
+    let (Some(rc), Some(rr)) = (rec.conversation.as_deref().and_then(norm_conversation), rec.role.as_deref()) else {
+        return CarryStep::Refuse("legacy_record"); // ⓐ 대화·역할 칸 없음(R7)
+    };
+    if ev.now - rec.ts_epoch > ev.ttl_s {
+        return CarryStep::Refuse("expired"); // ⓑ 수명 = 처음 기록 시각(R8)
+    }
+    if rec.carry_hold.is_some() {
+        return CarryStep::Refuse("carry_hold"); // ⓖ(R11)
+    }
+    if !matches!(rec.ledger_status.as_deref(), Some(st) if st != LedgerStatus::Unreadable.as_str()) {
+        return CarryStep::Refuse("ledger_unreadable_at_record"); // ⓕ
+    }
+    let Some(s) = sess else { return CarryStep::Refuse("no_session_id") };
+    if rc != s {
+        return CarryStep::Refuse("conversation_mismatch"); // ⓒ(R5·R6)
+    }
+    match ev.seat_conversation {
+        Err(_) => return CarryStep::Refuse("seat_conversation_unknown"),
+        Ok(_) if !seat_has_sess => return CarryStep::Refuse("seat_conversation_mismatch"), // ⓒ(R1·R9)
+        Ok(_) => {}
+    }
+    if !ev.lease.is_some_and(|l| l.via_restore_here) {
+        return CarryStep::Refuse("no_via_restore"); // ⓓ(R2·R12)
+    }
+    if rr != ev.role {
+        return CarryStep::Refuse("role_mismatch"); // ⓔ(R4)
+    }
+    CarryStep::Carry
+}
+
+/// ★A4 증거 조회(RPC·파일)가 필요한가(순수) — 같은 좌석·표식이면 대화가 바뀐 때만(규칙 2) · 다르면 임무가 있을 때만(규칙 4).
+pub fn carry_needs_evidence(rec: &LedgerRecord, surface: &str, boot_epoch: Option<f64>, session_id: Option<&str>) -> bool {
+    if rec.surface == surface && rec.boot_epoch == boot_epoch {
+        let (a, b) = (rec.conversation.as_deref().and_then(norm_conversation), session_id.and_then(norm_conversation));
+        a.is_some() && b.is_some() && a != b
+    } else {
+        rec.mission.as_deref().is_some_and(|m| !m.is_empty())
+    }
+}
+
+/// ★A4 판정을 레코드에 적용(순수) — 바뀐 레코드(없으면 None) + 이번 이상징후(코드, 상세). 거절 상세 = (좌석·표식·사유) 고정 →
+/// 같은 거절은 병합이 흡수한다(N6 · 비-프롬프트 코드는 키 = (코드, 상세)).
+pub fn carry_apply(rec: &LedgerRecord, step: &CarryStep, ev: &CarryEvidence) -> (Option<LedgerRecord>, Option<(String, String)>) {
+    let ep = |e: Option<f64>| e.map(|x| format!("{x}")).unwrap_or_else(|| "-".into());
+    match step {
+        CarryStep::Stay => (None, None),
+        CarryStep::Follow { to } => {
+            let mut r = rec.clone();
+            r.conversation = Some(to.clone());
+            (Some(r), None)
+        }
+        CarryStep::Carry => {
+            let mut r = rec.clone();
+            r.carried.push(Carried {
+                from_surface: rec.surface.clone(),
+                from_boot_epoch: rec.boot_epoch,
+                at: ev.now,
+                conversation: rec.conversation.clone().unwrap_or_default(),
+            });
+            if r.carried.len() > CARRIED_KEEP {
+                r.carried.drain(..r.carried.len() - CARRIED_KEEP);
+            }
+            r.surface = ev.surface.to_string();
+            r.boot_epoch = ev.boot_epoch;
+            let d = format!(
+                "임무 이어받기 — 좌석 {}→{} · 데몬 표식 {}→{} · 같은 대화·같은 역할 · 복원기 승계 임대(120초) · 수명은 처음 기록 시각 그대로",
+                rec.surface, ev.surface, ep(rec.boot_epoch), ep(ev.boot_epoch)
+            );
+            (Some(r), Some((ANOMALY_MISSION_CARRIED.to_string(), d)))
+        }
+        CarryStep::Refuse(why) => {
+            let d = format!("임무 이어받기 거절 — 좌석 {} · 데몬 표식 {} · 사유 {why}(임무 없음과 같게 판정)", ev.surface, ep(ev.boot_epoch));
+            (None, Some((ANOMALY_MISSION_CARRY_REFUSED.to_string(), d)))
+        }
+    }
+}
+
 /// ★A2(DESIGN §1-2 규칙 3 · N5) **이어받기 보류 표지를 세울 말인가**(순수) — 오너 유래 프롬프트에서 선언·질의·ack 절을 뗀 잔여문이
 /// 1~2자(`MISSION_MIN_CHARS` 미만이고 비어 있지 않음)일 때 참. **이 판정에서만** 각 절 끝의 경계 부호(`.!?;…。！？`)·물결·공백을 떼고
 /// ack 비교와 길이 판정을 다시 한다 — 「응.」 = 맞장구(거짓) · 「그만.」·「멈춰!」·「그만」 = 참 · 「그만할까?」 = 질의(거짓) ·
@@ -3601,5 +3747,178 @@ mod win_resume_a2_tests {
         stamp_carry_fields(&mut r, true, true, "그만.", Some("c1"), "master", 9.0);
         let LedgerRead::Ok(back) = parse_ledger(Some(r.to_json().as_bytes())) else { panic!() };
         assert_eq!(*back, r);
+    }
+}
+
+#[cfg(test)]
+mod win_resume_a4_tests {
+    //! TICKET=cysr-1124-win-resume-A-1217 · A4 — 이어받기 반례 표(DESIGN §1-3 · 시험 이름 = A-Rn) · 규칙 2 따라가기(N1·N2) · N6.
+    use super::*;
+
+    fn base() -> LedgerRecord {
+        let mut r = build_record(Some("릴리스 게이트"), SOURCE_PROMPT, "r", "7", 100.0, Some(5.0), Some(LedgerStatus::Ok), &[], None);
+        r.conversation = Some("c1".into());
+        r.role = Some("master".into());
+        r
+    }
+    struct W {
+        seat: Result<Option<String>, String>,
+        lease: Option<LeaseFacts>,
+        reserve: Option<ReserveFacts>,
+    }
+    fn w_ok() -> W {
+        W { seat: Ok(Some("C1".into())), lease: Some(LeaseFacts { via_restore_here: true, at: 1_000 }), reserve: None }
+    }
+    fn step(rec: &LedgerRecord, w: &W, surface: &str, epoch: f64, sess: &str, role: &str, now: f64) -> CarryStep {
+        carry_step(rec, &CarryEvidence { surface, boot_epoch: Some(epoch), session_id: Some(sess), role, seat_conversation: &w.seat,
+                                         lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now, ttl_s: 43_200.0 })
+    }
+
+    #[test]
+    fn a4_carry_happy_path_after_restart() {
+        assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Carry);
+    }
+
+    #[test]
+    fn a_r1_same_number_other_daemon_other_writer_refused() {
+        let mut w = w_ok();
+        w.seat = Ok(Some("c-other".into()));
+        assert_eq!(step(&base(), &w, "7", 6.0, "c1", "master", 200.0), CarryStep::Refuse("seat_conversation_mismatch"));
+    }
+
+    #[test]
+    fn a_r2_r12_hand_resume_or_stale_launching_lease_has_no_via_restore() {
+        let mut w = w_ok();
+        w.lease = Some(LeaseFacts { via_restore_here: false, at: 1_000 });
+        assert_eq!(step(&base(), &w, "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("no_via_restore"));
+        w.lease = None;
+        assert_eq!(step(&base(), &w, "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("no_via_restore"));
+    }
+
+    #[test]
+    fn a_r3_r9_live_old_writer_or_forged_session_id_refused() {
+        let mut w = w_ok();
+        w.seat = Ok(None); // 이 좌석의 claude 는 그 대화 임대를 못 쥠(옛 작성자 생존 · 위조 session_id)
+        assert_eq!(step(&base(), &w, "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("seat_conversation_mismatch"));
+        w.seat = Err("daemon:unreachable".into());
+        assert_eq!(step(&base(), &w, "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("seat_conversation_unknown"));
+    }
+
+    #[test]
+    fn a_r4_master_conversation_on_a_worker_seat_refused() {
+        assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c1", "worker-2", 200.0), CarryStep::Refuse("role_mismatch"));
+    }
+
+    #[test]
+    fn a_r5_poison_fresh_conversation_refused() {
+        let mut w = w_ok();
+        w.seat = Ok(Some("c2".into()));
+        assert_eq!(step(&base(), &w, "9", 6.0, "c2", "master", 200.0), CarryStep::Refuse("conversation_mismatch"));
+    }
+
+    /// R6 사람 /clear(같은 좌석·데몬) = 예약 없음 → 대화 칸 안 옮김 → 재시작 뒤 ⓒ 거짓 · R6b 기계 순환 = 예약 → 옮김 → 재시작 뒤 이어받음.
+    #[test]
+    fn a_r6_human_clear_not_followed_and_r6b_machine_cycle_followed() {
+        let mut w = w_ok();
+        w.seat = Ok(Some("c2".into()));
+        w.lease = Some(LeaseFacts { via_restore_here: false, at: 1_010 });
+        assert_eq!(step(&base(), &w, "7", 5.0, "c2", "master", 200.0), CarryStep::Stay, "R6 예약 없음");
+        assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c2", "master", 200.0), CarryStep::Refuse("conversation_mismatch"), "R6 재시작 뒤");
+        w.reserve = Some(ReserveFacts { surface: "7".into(), boot_epoch: Some(5.0), at: 1_000 });
+        let st = step(&base(), &w, "7", 5.0, "c2", "master", 200.0);
+        assert_eq!(st, CarryStep::Follow { to: "c2".into() }, "R6b 기계 순환");
+        let ev = CarryEvidence { surface: "7", boot_epoch: Some(5.0), session_id: Some("c2"), role: "master", seat_conversation: &w.seat,
+                                 lease: w.lease.as_ref(), reserve: w.reserve.as_ref(), now: 200.0, ttl_s: 43_200.0 };
+        let (r, a) = carry_apply(&base(), &st, &ev);
+        let r = r.unwrap();
+        assert!(a.is_none());
+        assert_eq!((r.conversation.as_deref(), r.mission.as_deref(), r.ts_epoch, r.surface.as_str()), (Some("c2"), Some("릴리스 게이트"), 100.0, "7"));
+        let mut w2 = w_ok();
+        w2.seat = Ok(Some("c2".into()));
+        assert_eq!(step(&r, &w2, "9", 6.0, "c2", "master", 200.0), CarryStep::Carry, "R6b 재시작 뒤 이어받음");
+    }
+
+    /// N1 다른 좌석 예약은 이 좌석을 따라가게 하지 않는다 · 만료 = follow 시각 − 예약 시각 300초 · F3 좌석 안 헬퍼(좌석 claude 대화 ≠ 훅 대화) = 안 따라감.
+    #[test]
+    fn a4_n1_reserve_is_per_seat_window_and_writer_bound() {
+        let mk = |rs: &str, ra: u64, la: u64, seat: &str| W {
+            seat: Ok(Some(seat.into())),
+            lease: Some(LeaseFacts { via_restore_here: false, at: la }),
+            reserve: Some(ReserveFacts { surface: rs.into(), boot_epoch: Some(5.0), at: ra }),
+        };
+        assert_eq!(step(&base(), &mk("8", 1_000, 1_010, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "N1 다른 좌석 예약");
+        assert_eq!(step(&base(), &mk("7", 1_000, 1_300, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Follow { to: "c2".into() }, "300초 경계 안");
+        assert_eq!(step(&base(), &mk("7", 1_000, 1_301, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "301초 = 만료");
+        assert_eq!(step(&base(), &mk("7", 1_000, 999, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "예약보다 먼저 생긴 임대");
+        assert_eq!(step(&base(), &mk("7", 1_000, 1_010, "c1"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "F3 좌석 claude 대화 ≠ 훅 대화");
+    }
+
+    #[test]
+    fn a_r7_legacy_record_without_conversation_refused() {
+        let mut r = base();
+        r.conversation = None;
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("legacy_record"));
+        let mut r = base();
+        r.role = None;
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("legacy_record"));
+    }
+
+    #[test]
+    fn a_r8_expired_by_first_record_time() {
+        assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c1", "master", 100.0 + 43_201.0), CarryStep::Refuse("expired"));
+        assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c1", "master", 100.0 + 43_200.0), CarryStep::Carry);
+    }
+
+    #[test]
+    fn a_r11_carry_hold_refused() {
+        let mut r = base();
+        r.carry_hold = Some(CarryHold { at: 150.0, prompt_sha12: "0123456789ab".into() });
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("carry_hold"));
+    }
+
+    #[test]
+    fn a4_unreadable_at_record_and_no_mission() {
+        let mut r = base();
+        r.ledger_status = Some("unreadable".into());
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("ledger_unreadable_at_record"));
+        r.ledger_status = None;
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("ledger_unreadable_at_record"));
+        let mut r = base();
+        r.mission = None;
+        assert_eq!(step(&r, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Stay, "옮길 임무 없음 = 보고도 없음");
+        assert!(!carry_needs_evidence(&r, "9", Some(6.0), Some("c1")));
+    }
+
+    /// 이어받기 = 좌석·표식만 · 임무·출처·시각 그대로 · carried 10건 상한 · 거절 상세는 같은 입력이면 같은 글(N6 병합 키).
+    #[test]
+    fn a4_apply_keeps_mission_source_time_and_n6_detail_is_stable() {
+        let w = w_ok();
+        let ev = CarryEvidence { surface: "9", boot_epoch: Some(6.0), session_id: Some("c1"), role: "master", seat_conversation: &w.seat,
+                                 lease: w.lease.as_ref(), reserve: None, now: 200.0, ttl_s: 43_200.0 };
+        let mut rec = base();
+        rec.carried = (0..10).map(|i| Carried { from_surface: i.to_string(), from_boot_epoch: None, at: 0.0, conversation: "c1".into() }).collect();
+        let (r, a) = carry_apply(&rec, &CarryStep::Carry, &ev);
+        let r = r.unwrap();
+        assert_eq!((r.surface.as_str(), r.boot_epoch), ("9", Some(6.0)));
+        assert_eq!((r.mission.clone(), r.source.clone(), r.ts_epoch), (rec.mission.clone(), rec.source.clone(), rec.ts_epoch));
+        assert_eq!(r.carried.len(), CARRIED_KEEP);
+        assert_eq!(r.carried.last().unwrap().from_surface, "7");
+        assert_eq!(a.unwrap().0, ANOMALY_MISSION_CARRIED);
+        let (n1, d1) = carry_apply(&rec, &CarryStep::Refuse("carry_hold"), &ev);
+        let (_, d2) = carry_apply(&rec, &CarryStep::Refuse("carry_hold"), &ev);
+        assert!(n1.is_none());
+        assert_eq!(d1, d2, "같은 거절이 다른 상세 = 프롬프트마다 쌓인다(N6)");
+        let rec2 = LedgerRecord { anomalies: vec![Anomaly::new(&d1.clone().unwrap().0, &d1.clone().unwrap().1)], ..rec.clone() };
+        let merged = merge_anomalies(&rec2.anomalies, &[d2.unwrap()]);
+        assert_eq!(merged.len(), 1, "병합이 같은 거절을 흡수하지 않는다");
+    }
+
+    #[test]
+    fn a4_evidence_is_only_fetched_when_it_can_matter() {
+        let r = base();
+        assert!(!carry_needs_evidence(&r, "7", Some(5.0), Some("C1")), "같은 좌석·같은 대화");
+        assert!(carry_needs_evidence(&r, "7", Some(5.0), Some("c2")), "같은 좌석·대화 바뀜(규칙 2)");
+        assert!(carry_needs_evidence(&r, "9", Some(5.0), Some("c1")), "좌석 바뀜(규칙 4)");
+        assert!(carry_needs_evidence(&r, "7", Some(6.0), None), "표식 바뀜(규칙 4 · 거절 보고)");
     }
 }

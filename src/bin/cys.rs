@@ -20928,7 +20928,11 @@ fn hook_prompt_axis(
         &origin,
         cys::mission_gate::LedgerStatus::from_wire(&facts.ledger_status),
         &facts.anomalies,
-        &CarryIn { conversation: Some(inp.session_id.as_str()).filter(|s| !s.trim().is_empty()), role, evidence: None },
+        &CarryIn {
+            conversation: Some(inp.session_id.as_str()).filter(|s| !s.trim().is_empty()),
+            role,
+            evidence: Some(&|_rec: &cys::mission_gate::LedgerRecord| carry_world(socket, &inp.session_id)),
+        },
     );
     let machine = fold_machine_reason(&rec.decision.fold);
     // ── f. 선언 감지 — 오너 프롬프트의 판정은 이미 났다(`record_fold_from_origin` 안의
@@ -21399,6 +21403,30 @@ struct CarryWorld {
     reserve_path: Option<std::path::PathBuf>,
 }
 
+/// ★A4 이어받기 증거 수집(IO) — 지금 좌석(env)·데몬 세대(system.identify)로 ⑴ 좌석의 산 claude 가 쥔 대화(`seat_conversation_now`)
+/// ⑵ 훅 대화의 임대 칸(via_restore 가 **지금 좌석·세대** 인가 · follow 시각) ⑶ 이 좌석의 순환 예약. 못 읽은 것은 None·Err(= 거절 쪽).
+fn carry_world(socket: &std::path::Path, session_id: &str) -> CarryWorld {
+    let surface = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+    let sid = surface.trim().parse::<u64>().ok();
+    let gen = restore_daemon_gen();
+    let seat_conversation = match (sid, gen.as_deref()) {
+        (Some(s), Some(g)) => seat_conversation_now(s, g),
+        _ => Err("seat-or-daemon-gen-unknown".into()),
+    };
+    let lease = cys::session_lease::norm_id(session_id).and_then(|n| {
+        let store = lease_store().ok()?;
+        let l = store.peek(&n).ok()??;
+        let here = l.via_restore.is_some() && sid.is_some() && l.surface_id == sid && gen.is_some() && l.daemon_gen == gen;
+        Some(cys::mission_gate::LeaseFacts { via_restore_here: here, at: l.at })
+    });
+    let reserve_path = (!surface.trim().is_empty()).then(|| cys::lane::cycle_reserve_path(socket, surface.trim()));
+    let reserve = reserve_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<cys::mission_gate::ReserveFacts>(&b).ok());
+    CarryWorld { seat_conversation, lease, reserve, reserve_path }
+}
+
 /// [`hook_record_mission`] + 이어받기 재료([`CarryIn`]).
 fn hook_record_mission_with(
     mission_p: &std::path::Path,
@@ -21435,11 +21463,6 @@ fn hook_record_mission_with(
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v["daemon_epoch"].as_f64());
 
-    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, read_anomalies);
-    if let Some(n) = &decision.notice {
-        notes.push(n.clone());
-    }
-
     // surface 결박 — python `javis_mission._surface()`(= `javis_bootstrap.my_surface_id`)와 **같은
     // 값**이어야 한다. 게이트가 `rec["surface"] != _surface()` 로 남의 임무를 거르기 때문이다.
     // (`env_compat` 은 구 `AITERM_`·`JAVIS_` 접두까지 본다 — python 은 앞의 둘만 보므로 이쪽이
@@ -21449,6 +21472,53 @@ fn hook_record_mission_with(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
+
+    // ★A4(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2·4 · 결재 PROPOSED-0C 3판) 이어받기 — 프롬프트 글이 아니라 예약·임대·역할
+    //   증거로만 열린다(기계 유래 프롬프트에서도 돈다 · 임무·출처·시각은 바꾸지 않는다). 판정 = mission_gate::carry_step(순수).
+    let mut read_anoms: Vec<(String, String)> = read_anomalies.to_vec();
+    let mut carried_changed = false;
+    let mut ledger = ledger;
+    if let (Some(evf), mg::LedgerRead::Ok(rec)) = (carry.evidence, &ledger) {
+        if mg::carry_needs_evidence(rec, &surface, boot_epoch, carry.conversation) {
+            let w = evf(rec);
+            let ev = mg::CarryEvidence {
+                surface: &surface,
+                boot_epoch,
+                session_id: carry.conversation,
+                role: carry.role,
+                seat_conversation: &w.seat_conversation,
+                lease: w.lease.as_ref(),
+                reserve: w.reserve.as_ref(),
+                now,
+                ttl_s: mg::mission_ttl_s(),
+            };
+            let step = mg::carry_step(rec, &ev);
+            let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
+            if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
+                let _ = std::fs::remove_file(p); // 1회용 예약 — 쓰는 즉시 지운다
+            }
+            match &step {
+                mg::CarryStep::Follow { to } => notes.push(format!("임무 대장 대화 칸 = 기계 순환 새 대화({to})")),
+                mg::CarryStep::Carry => notes.push("임무 이어받기(재시작·갱신 뒤 같은 대화·같은 역할 좌석)".into()),
+                _ => {}
+            }
+            // N6 — 대장에 같은 (코드, 상세)가 이미 있으면 다시 쓰지 않는다(프롬프트마다 쌓이지 않게)
+            if let Some((c, d)) = anom {
+                if !rec.anomalies.iter().any(|a| a.code == c && a.detail == d) {
+                    read_anoms.push((c, d));
+                }
+            }
+            if let Some(r) = newrec {
+                ledger = mg::LedgerRead::Ok(Box::new(r));
+                carried_changed = true;
+            }
+        }
+    }
+
+    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, &read_anoms);
+    if let Some(n) = &decision.notice {
+        notes.push(n.clone());
+    }
 
     let mut out = mg::apply_plan(
         &decision.plan,
@@ -21467,9 +21537,9 @@ fn hook_record_mission_with(
         mg::RecordFold::DeclarationResidual(_) | mg::RecordFold::Prompt(_) | mg::RecordFold::NoMission(_)
     );
     let plan_wrote = matches!(decision.plan, mg::LedgerPlan::Write { .. });
-    if out.is_none() && owner && mg::carry_hold_wanted(prompt) {
+    if out.is_none() && (carried_changed || (owner && mg::carry_hold_wanted(prompt))) {
         if let mg::LedgerRead::Ok(r) = &ledger {
-            out = Some((**r).clone()); // 이상징후 없는 임무 없음 프롬프트 = 무쓰기였다 — 표지를 세우려 사본을 쓴다
+            out = Some((**r).clone()); // 무쓰기 계획이었다 — 이어받기 결과·보류 표지를 남기려 사본을 쓴다
         }
     }
     if let Some(r) = out.as_mut() {
@@ -35432,6 +35502,51 @@ mod tests {
 
         // ⑤ 이상징후는 이 매핑이 나르지 않는다(관측자는 데몬 하나 · 이중 계상 방지).
         assert!(m.anomalies.is_empty() && u.anomalies.is_empty());
+    }
+
+    /// ★A4(TICKET=cysr-1124-win-resume-A-1217) 훅 실물 경로 — 재시작 뒤 첫 프롬프트(기계 유래 [RESUME] 포함)에서 증거가 맞으면 좌석·표식만
+    /// 옮기고(임무·시각 그대로 · carried 1 · mission_carried 1) · 다음 프롬프트는 같은 좌석이라 다시 평가하지 않는다. 거절은 (좌석·세대·사유)당 1건(N6).
+    #[test]
+    fn a4_hook_carries_once_and_refusal_is_recorded_once() {
+        let (td, mission, epoch) = mission_fixture("a4");
+        let mut rec = cys::mission_gate::build_record(Some("릴리스 게이트"), "prompt", "r", "old-seat", 1.0e12 - 10.0, Some(1.0), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("conv-a".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let ok_world = |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("CONV-A".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: true, at: 1 }),
+            reserve: None,
+            reserve_path: None,
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("conv-a"), role: "master", evidence: Some(&ok_world) };
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        let v = read_ledger_json(&mission);
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        assert_eq!(v["surface"].as_str(), Some(here.as_str()), "{v}");
+        assert_eq!(v["boot_epoch"].as_f64(), Some(1725400000.5));
+        assert_eq!((v["mission"].as_str(), v["ts_epoch"].as_f64()), (Some("릴리스 게이트"), Some(rec.ts_epoch)), "임무·시각이 바뀌었다");
+        assert_eq!(v["carried"].as_array().map(|a| a.len()), Some(1));
+        let n_carried = |v: &serde_json::Value| v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carried").count();
+        assert_eq!(n_carried(&v), 1);
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(n_carried(&read_ledger_json(&mission)), 1, "같은 좌석에서 다시 이어받았다");
+        // 거절(역할 다름) — 두 번 프롬프트에 1건
+        let mut r2 = rec.clone();
+        r2.surface = "old-seat-2".into();
+        std::fs::write(&mission, r2.to_json()).unwrap();
+        let ci2 = CarryIn { conversation: Some("conv-a"), role: "worker-3", evidence: Some(&ok_world) };
+        for _ in 0..2 {
+            hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci2);
+        }
+        let v = read_ledger_json(&mission);
+        assert_eq!(v["surface"].as_str(), Some("old-seat-2"), "거절인데 좌석을 옮겼다");
+        let refused: Vec<_> = v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carry_refused").collect();
+        assert_eq!(refused.len(), 1, "같은 거절이 프롬프트마다 쌓였다(N6): {refused:?}");
+        assert!(refused[0]["detail"].as_str().unwrap().contains("role_mismatch"));
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// ★A2(TICKET=cysr-1124-win-resume-A-1217 · 규칙 1·3) 훅 기록이 대화(norm)·데몬 역할을 적고, 오너의 짧은 말은 임무를 바꾸지 않고

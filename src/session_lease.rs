@@ -377,6 +377,13 @@ impl Store {
         }
     }
 
+    /// ★A4(TICKET=cysr-1124-win-resume-A-1217) 대화 `id` 의 임대를 **읽기만**(잠금 없음 · 판정 재료 = via_restore·좌석·세대·follow 시각).
+    /// Ok(None) = 없음 · Err = 깨짐·읽기 실패(이어받기 = 거절 쪽).
+    pub fn peek(&self, id: &str) -> Result<Option<Lease>, String> {
+        let Some(n) = norm_id(id) else { return Ok(None) };
+        self.read(&self.file_of(&n))
+    }
+
     /// Ok(None) = 없음 · Err = 깨짐(판정 불가 U3) 또는 읽기 실패.
     fn read(&self, f: &Path) -> Result<Option<Lease>, String> {
         let mut h = match open_nofollow(f, false, false) {

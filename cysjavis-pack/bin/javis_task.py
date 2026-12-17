@@ -724,6 +724,7 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
     닫는다. 임계구역은 JSON 갱신뿐(수 ms)이라 stale(30s) 회수가 산 소유자를 탈취하지 않는다 —
     긴 완료-하한선 sleep 은 이 락 '밖'에 둔다. 과경합으로 획득 실패 시 하드 실패 대신 경고 후
     무락 진행(기존 exit-code 계약 불변·최악의 경우 현행 무락 동작으로 degrade)."""
+    global _WLOCK_DEGRADED
     os.makedirs(TASKS_DIR, exist_ok=True)
     path = _wlock_dir(task_id)
     deadline = time.time() + timeout
@@ -747,12 +748,21 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
                 print(f"warn: wlock 획득 실패(과경합) — 무락 진행: {task_id}", file=sys.stderr)
                 break
             time.sleep(0.02)
+    if not acquired:
+        _WLOCK_DEGRADED += 1      # 1124 fix2(F6): 무락 구간의 쓰기는 되풀이 0(아래 _write_json_atomic)
     try:
         yield
     finally:
         if acquired:
             with contextlib.suppress(OSError):
                 os.rmdir(path)
+        else:
+            _WLOCK_DEGRADED -= 1
+
+
+# 1124 fix2(F6): _wlock 이 무락 degrade 로 들어간 깊이. 0 보다 크면 그 안의 태스크 JSON 쓰기는 윈 되풀이를 하지 않는다 —
+#   잠금 없는 읽기-고치기-쓰기가 되풀이(≈3초)로 늦게 성공하면 그 사이 잠금을 쥔 쪽이 쓴 갱신을 덮는다(f7e73c016 과 같은 원칙).
+_WLOCK_DEGRADED = 0
 
 
 def _write_json_atomic(path, obj):
@@ -763,7 +773,8 @@ def _write_json_atomic(path, obj):
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+        # 1124: 윈 일시 거부 되풀이 — _wlock 무락 degrade 구간이면 종전 1회(fix2 F6)
+        (_lock.replace_with_retry if (_lock is not None and _WLOCK_DEGRADED == 0) else os.replace)(tmp, path)
     except BaseException:
         # 끝내 실패 = 예외 그대로(호출부 exit≠0) · 대장 옆 .tmp 잔재는 남기지 않는다(1124)
         with contextlib.suppress(OSError):

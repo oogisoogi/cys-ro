@@ -940,7 +940,10 @@ def _ensure_master_seat(socket, cwd):
 #   tmp+replace 또는 read→replace(ms 단위)뿐이고, 심박 주기(10분) ≫ 2s ≪ Windows ≈10s 라 두 플랫폼이 같은
 #   상한으로 수렴한다. 초과 = 이 판정 1회 미영속(loud WARN · 다음 ensure/심박이 재기록) — 침묵 드롭 아님.
 STATE_WRITE_LOCK_POLL_SEC = 0.05
-STATE_WRITE_LOCK_WAIT_SEC = 2.0
+# ★1124 fix2(F3): 2.0 → 5.0 — 윈에서 쥔 쪽의 교체가 공용 되풀이(javis_lock.WIN_REPLACE_DELAYS_S 합 ≈3.05초)를 다 쓰면 잠금을
+#   ≈3.1초 쥔다. 상한 2.0초면 기다리던 정상 기록이 「미영속」 으로 빠졌다(검증 F3 · 3.33초 실측). 상한 > 되풀이 합 + 1초 여유.
+#   맥·리눅스는 되풀이가 없어 보유가 ms 단위 그대로라 이 상한에 닿지 않는다(대기 시간 동작 불변).
+STATE_WRITE_LOCK_WAIT_SEC = 5.0
 # 비블로킹 획득의 "보유자 있음" errno — POSIX flock LOCK_NB: EAGAIN(=EWOULDBLOCK) · Windows LK_NBLCK: EACCES.
 # 그 외 errno(EBADF·EIO …)는 경합이 아니라 I/O 장애라 재시도 없이 즉시 던진다(호출부 WARN 경로).
 _LOCK_BUSY_ERRNOS = frozenset((errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN), errno.EACCES))

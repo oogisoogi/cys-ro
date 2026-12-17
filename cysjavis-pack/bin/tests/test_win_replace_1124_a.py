@@ -294,5 +294,50 @@ class F2_OnboardUpdateHoldsLockBriefly(unittest.TestCase):
         self.assertEqual(self.calls, 3, "팩 스큐(javis_lock 없음) = 종전 3회")
 
 
+class F3_Fix2LockWaitCoversRetry(unittest.TestCase):
+    """fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F3): 쓰기 잠금 대기 상한 > 쥔 쪽의 윈 교체 되풀이 합.
+    A 가 잠금 안에서 2.5초 동안 거부되는 교체를 되풀이하는 동안 B 가 기다린다 — 상한 2.0초면 B 가 「미영속」(None)."""
+
+    def test_wait_cap_exceeds_retry_sum(self):
+        self.assertGreater(javis_formation.STATE_WRITE_LOCK_WAIT_SEC, sum(javis_lock.WIN_REPLACE_DELAYS_S) + 1.0)
+
+    def test_waiting_writer_gets_in_after_holder_retry(self):
+        import threading
+        import time
+        tmp = tempfile.mkdtemp(prefix="w1124ra3-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "onboard", "x.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"sent": {}}, f)
+        deny = {"until": time.monotonic() + 1e9}
+
+        def fake(a, b):
+            if b == path and time.monotonic() < deny["until"]:
+                raise win_err(32)
+            return REAL_REPLACE(a, b)
+        saved = (javis_formation._lock, javis_lock._IS_WINDOWS, javis_lock._os_replace, javis_lock._sleep)
+
+        def restore():
+            javis_formation._lock, javis_lock._IS_WINDOWS, javis_lock._os_replace, javis_lock._sleep = saved
+        self.addCleanup(restore)
+        javis_formation._lock = javis_lock
+        javis_lock._IS_WINDOWS, javis_lock._os_replace, javis_lock._sleep = True, fake, time.sleep
+        res = {}
+
+        def a():
+            deny["until"] = time.monotonic() + 2.5           # 누가 2.5초 동안 파일을 잡고 있다
+            res["A"] = javis_formation._onboard_update(path, lambda rec: rec.setdefault("sent", {}).update(a=1) or "A")
+
+        def b():
+            time.sleep(0.2)
+            res["B"] = javis_formation._onboard_update(path, lambda rec: rec.setdefault("sent", {}).update(b=1) or "B")
+        ta, tb = threading.Thread(target=a), threading.Thread(target=b)
+        ta.start(); tb.start(); ta.join(15); tb.join(15)
+        self.assertEqual(res.get("A"), "A")
+        self.assertEqual(res.get("B"), "B")                   # 고치기 전 = None(2.0초 대기 상한 초과 · 미영속)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["sent"], {"a": 1, "b": 1})
+
 if __name__ == "__main__":
     unittest.main()

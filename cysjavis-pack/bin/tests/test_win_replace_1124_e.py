@@ -342,5 +342,42 @@ class G_GuardWriteJsonAtomic(_Base):
             self.assertEqual(json.load(f)["block_count"], 3)
 
 
+# ── F  fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F6): _wlock 무락 degrade 면 되풀이 0 ─────────────
+class F_TaskWlockDegradedNoRetry(_Base):
+    def setUp(self):
+        super().setUp()
+        self.p = os.path.join(self.td, "T1.json")
+        with open(self.p, "w", encoding="utf-8") as f:
+            json.dump({"id": "T1", "status": "in_progress"}, f)
+        for name, val in (("TASKS_DIR", self.td),):
+            pt = mock.patch.object(T, name, val)
+            pt.start()
+            self.addCleanup(pt.stop)
+
+    def test_degraded_wlock_write_is_single_replace(self):
+        os.makedirs(T._wlock_dir("T1"))                       # 남이 쥔 채(신선 · stale 아님)
+        self.inject(1)
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with T._wlock("T1", timeout=0.1):
+                with self.assertRaises(PermissionError):
+                    T._write_json_atomic(self.p, {"id": "T1", "status": "done"})
+        self.assertIn("무락 진행", err.getvalue())
+        self.assertEqual(len(self.calls), 1)                   # 고치기 전 = 2(무락인데 되풀이)
+        with open(self.p, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["status"], "in_progress")
+
+    def test_held_wlock_write_retries(self):
+        self.inject(2)
+        with T._wlock("T1", timeout=0.1):
+            T._write_json_atomic(self.p, {"id": "T1", "status": "done"})
+        self.assertEqual(len(self.calls), 3)
+
+    def test_wlock_default_wait_exceeds_retry_sum(self):
+        import inspect
+        dflt = inspect.signature(T._wlock).parameters["timeout"].default
+        self.assertGreater(dflt, sum(javis_lock.WIN_REPLACE_DELAYS_S) + 1.0)
+
 if __name__ == "__main__":
     unittest.main()

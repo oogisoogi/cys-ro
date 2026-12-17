@@ -669,6 +669,7 @@ pub fn acquire(store: &Store, id: &str, cx: &AcquireCtx) -> Decision {
         token: lease.token.clone(),
         done: false,
         prev: prev_lease,
+        seat: std::sync::Mutex::new((lease.surface_id, lease.daemon_gen.clone())),
     };
     match cx.world.evidence(&norm) {
         Evidence::NoneConfirmed => Decision::Granted(guard),
@@ -696,6 +697,8 @@ pub struct Guard {
     done: bool,
     /// 잡기 전 기록(인수했으면 죽은 보유자의 것) — 되돌림은 지우지 않고 이것을 되돌려 놓는다(사건 이력·보유 기록 보존).
     prev: Option<Lease>,
+    /// ★(codex 1R MINOR 7) 내 임대에 마지막으로 적힌 (좌석, 데몬 세대) — `not-mine` 이 같은 좌석·세대의 승계인지 가르는 재료.
+    seat: std::sync::Mutex<(Option<u64>, Option<String>)>,
 }
 
 impl Guard {
@@ -719,10 +722,14 @@ impl Guard {
             let _g = self.store.lock()?;
             let mut l = self.store.read(&self.file)?.ok_or_else(|| "lease:gone".to_string())?;
             if !self.is_mine(&l) {
-                followed = l.writer.is_some();
+                // ★(codex 1R MINOR 7) 정상 승계 = 작성자가 있고 **내 임대의 좌석·데몬 세대와 같다**(follow 의 복원기 갈래 조건과 같음) —
+                //   다른 좌석이 가져간 임대(확정 전 등록이 이김 · 인수)는 `_failed` 그대로.
+                let (seat, gen) = self.seat.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                followed = l.writer.is_some() && seat.is_some() && l.surface_id == seat && gen.is_some() && l.daemon_gen == gen;
                 return Err("not-mine".to_string());
             }
             f(&mut l);
+            *self.seat.lock().unwrap_or_else(|e| e.into_inner()) = (l.surface_id, l.daemon_gen.clone());
             self.store.write(&self.file, &l).map(|_| l)
         })();
         match r {
@@ -2854,6 +2861,25 @@ mod tests {
         assert_eq!(g2.hold(None), Ok(()));
         let log = std::fs::read_to_string(d.join("events.log")).unwrap();
         assert!(log.lines().any(|l| l.contains("\"ev\":\"commit_seat\"")), "{log}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★(codex 1R MINOR 7) `_followed` 는 **같은 좌석·같은 데몬 세대**의 승계만 — 다른 좌석이 가져간 임대(확정 전 등록이 이김)는
+    /// 정상 승계가 아니므로 종전대로 `_failed`.
+    #[test]
+    fn m7_other_seat_takeover_is_not_logged_as_followed() {
+        let d = tmp("m7");
+        let s = Store::open(&d).unwrap();
+        let w = Fake::new();
+        let gen = Some("77-3.5".to_string());
+        w.set(10, Liveness::Alive);
+        let Decision::Granted(g) = acquire(&s, "M7", &AcquireCtx { surface_id: Some(52), daemon_gen: gen.clone(), ..cx(h(10), &w) }) else { panic!() };
+        assert_eq!(follow(&s, "M7", &h(50), Some(60), gen.clone(), &w), Follow::Held, "전제: 다른 좌석 60 이 확정 전에 이어받음");
+        let _ = g.hold(None); // 반환값 = 종전 계약(승계 뒤 마무리 Ok) · 여기서는 장부 이름만 본다
+        let log = std::fs::read_to_string(d.join("events.log")).unwrap();
+        let evs: Vec<String> = log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| v["ev"].as_str().unwrap_or("").to_string()).collect();
+        assert!(!evs.iter().any(|e| e.ends_with("_followed")), "다른 좌석이 가져간 것을 정상 승계로 적었다: {evs:?}");
+        assert!(evs.iter().any(|e| e == "commit_seat_failed"), "{evs:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

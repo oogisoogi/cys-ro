@@ -84,6 +84,7 @@ mod winlog;
 mod update_hold;
 mod usage;
 mod watch_wake;
+mod gate_release;
 // ★U16(0.14.41) 팀 만들기 제안 데몬 잠금 핀 — 테스트 전용 모듈(프로덕션 코드 0).
 // 선언은 파일 맨 끝(다른 테스트 전용(cfg-gated) 모듈들 뒤)에 있다 — REVIEW1 B-1: 부트스트랩
 // 건강성 러너(run_bootstrap_health.py _rs_prod())는 파일에서 그 cfg 속성 문자열이 처음

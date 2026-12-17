@@ -1209,6 +1209,10 @@ pub fn gate_followup_allowed(wire: &str) -> bool {
 /// 즉 해소의 능동 경로가 실재하므로, 만료가 침묵으로 풀어 줄 이유가 사라졌다.
 pub const GATE_PENDING_STALE_GATE: &str = "gate_pending_stale";
 
+/// 부트가 claude 입력창을 상한 안에 못 봐 주입을 보류한 좌석의 관문 id — 사람이 답할 관문 창을 **본 적 없는** 표지다.
+/// 생산 = `cys.rs` 부트 입력 대기(30초) · 해제 = 데몬이 준비된 claude 입력창을 관측하면(`cysd gate_release` · 1.1.24 ㉡ A).
+pub const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+
 /// 표식이 아직 유효한가 — **순수 코어**(시계·env 비의존, 진리표 테스트 대상).
 ///
 /// 계약: `since` 가 미래거나(시계 되돌림·스큐) NaN 이면 **유효**로 본다. 판정불가를 만료로

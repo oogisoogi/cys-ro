@@ -651,6 +651,23 @@ def main():
                  "pending": {"fresh_reason": "no_session"}, "verified": {}}
         check("result partition exact target order", m.f1_result_partition(targets, outcomes, roles) ==
               (["f1", "poison"], {"f1": "no_session_file", "poison": "poison"}, ["poison"], ["f1"]))
+
+        # L(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 3): INCOMPLETE 문구 가름 — 윈 1.1.23 16:19 실측 =
+        #   VERIFIED 인데 completeness INCOMPLETE · honesty 「실제로 부활하지 않았다」 ↔ 실제 네 좌석 모두 살아 일함.
+        #   좌석이 살아 있는데 준비 표지만 못 본 역할과 좌석이 없거나 죽은 역할을 다른 말로 · 판정(completeness·incomplete_roles)은 그대로.
+        win4 = ["master", "cso", "worker", "worker-2"]
+        note_alive = m.incomplete_honesty(win4, set(win4))
+        check("L alive-unready: no 'not revived' claim", "실제로 부활하지 않았다" not in note_alive)
+        check("L alive-unready: says alive + marker unseen", "살아 있으나" in note_alive and "준비 표지" in note_alive and all(r in note_alive for r in win4))
+        note_gone = m.incomplete_honesty(["cso"], set())
+        check("L gone: keeps 'not revived' + escalation", "실제로 부활하지 않았다" in note_gone and "escalation" in note_gone and "cso" in note_gone)
+        check("L gone: no alive claim", "살아 있으나" not in note_gone)
+        note_mix = m.incomplete_honesty(["master", "cso"], {"master"})
+        cut = note_mix.find("★INCOMPLETE —")
+        check("L mixed: alive part names master only · gone part names cso only",
+              cut > 0 and "'master'" in note_mix[:cut] and "'cso'" not in note_mix[:cut]
+              and "'cso'" in note_mix[cut:] and "'master'" not in note_mix[cut:] and "실제로 부활하지 않았다" in note_mix[cut:])
+        check("L none: empty", m.incomplete_honesty([], set()) == "")
     finally:
         shutil.rmtree(td)
     npass = sum(1 for c in _results if c)

@@ -3555,17 +3555,20 @@ impl Surface {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|g| {
+            .and_then(|g| {
                 if cys::gate_pending_fresh(g.since, now, cys::GATE_PENDING_TTL_SECS) {
-                    g.clone()
-                } else {
-                    GatePending {
-                        gate: cys::GATE_PENDING_STALE_GATE.to_string(),
-                        ..g.clone()
-                    }
+                    return serde_json::to_value(g).ok();
                 }
+                let mut v = serde_json::to_value(GatePending {
+                    gate: cys::GATE_PENDING_STALE_GATE.to_string(),
+                    ..g.clone()
+                })
+                .ok()?;
+                // ★(1.1.24 · master#64bc85de ㉢) 만료 라벨이 원래 관문 id 를 지우지 않게 곁 키로 싣는다(추가만 · 술어 = "object 인가" 그대로) —
+                //   화면이 「첫 기동 관문 창」 과 「입력창 대기(claude_input_not_ready)」 를 30분 뒤에도 가른다(「처음 켜지며」 를 사실대로).
+                v["stale_of"] = serde_json::Value::String(g.gate.clone());
+                Some(v)
             })
-            .and_then(|g| serde_json::to_value(&g).ok())
             .unwrap_or(serde_json::Value::Null)
     }
 }

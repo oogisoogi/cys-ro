@@ -212,6 +212,9 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 recheck_queue_submits(&daemon);
                 // ★1.1.8 U2(§3-3 S10 재생 ①): 정비 모드가 아니면 보류 로그 → 배송 큐(정확히 한 번 · 좌석 미기동 = 다음 틱).
                 crate::update_hold::tick(&daemon);
+                // ★(1.1.24 · master#64bc85de ㉡ A) 거짓 「시작 확인」 표지(claude_input_not_ready)를 화면·프로세스 관측으로 풀고
+                //   복원 지시는 이 좌석 큐로 — 큐 배달 **앞**(같은 틱에 배달 차례를 탄다).
+                crate::gate_release::tick(&daemon);
                 deliver_queued(
                     &daemon,
                     &mut queue_depth_alerted,

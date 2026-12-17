@@ -314,9 +314,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 본문 무접촉.
   //   ★옮긴 근거 22(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 20 ∪ 근거 21(m-1 · 31232dae1) · handlers 4a17c8ad… → 97d1e92def41ea86… · state.rs 그대로):
   //   · 통합 쪽 handlers 변화 = `git diff -U0 76f01994a 31232dae1 -- handlers.rs` 의 +/- 줄과 같음(EnvSeat 갈래 하나 · 손으로 고친 줄 0).
+  //   ★옮긴 근거 23(TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢ · state.rs aee5637d… → b68e6614f0980699… · handlers 그대로 · +11/-8):
+  //   · 바뀐 것 = Surface::gate_pending_wire 의 만료(stale) 갈래 한 덩이뿐 — 만료 표지 JSON 에 원래 관문 id 를 `stale_of` 곁 키로 더 싣는다(읽기 전용 직렬화 ·
+  //     술어 "object 인가" 그대로 · 쓰기 부름 0) · `git diff -- state.rs` = 그 덩이뿐 → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 24(TICKET=cysr-1124-integ2-1217 · 통합 integ/1124-a = 근거 22 ∪ 근거 23 · handlers 97d1e92d… 그대로 · state.rs aee5637d… → b68e6614f0980699…):
+  //   · 통합 state.rs = fix/1124-win-resume 5b923927a 의 state.rs 와 바이트 같음(sha256 b68e6614… · 근거 23 덩이 하나) · handlers.rs 는 근거 22 값 그대로(이 합침이 안 건드림).
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "97d1e92def41ea8613e0d049b6a896ac98e7c5c159b28e92728d24c2e2f0397e",
-    "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
+    "src/bin/cysd/state.rs": "b68e6614f09806999f2f0ecd4f9c7ed97b3b3d77511d857023e0bdf45f5cdda6",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

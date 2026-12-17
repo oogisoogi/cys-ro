@@ -9837,6 +9837,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   부트 관문 증거 이월(`cys.rs gate_carry_ok`)은 composer 를 행 모양으로 읽으므로 이 재료를 쓴다(구 데몬 = 키 부재 → `text` 폴백).
             //   `text` 는 그대로다(모달·관문 판독과 사람용 출력 무변경) · 둘은 같은 파서 락 안에서 뜬다(한 프레임).
             let mut layout_text = None;
+            let mut cursor_left = None; // ★(B1 ② · F5) 전체 화면 응답에만 — 같은 파서 락 안(한 프레임)
             let (text, source) = if let Some(lines) = param_u64(&params, "lines") {
                 if stale {
                     // ★(⑴ 수리) scrollback 이 정지한 pane 에서 그 버퍼를 돌려주면 **기동 직후
@@ -9863,6 +9864,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // Accurate visible screen, reconstructed by the vt100 grid.
                 let p = surface.parser.lock().unwrap_or_else(|e| e.into_inner());
                 layout_text = Some(crate::governance::screen_rows_text(p.screen()));
+                cursor_left = Some(crate::governance::cursor_left_text(p.screen()));
                 (p.screen().contents(), "grid")
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
@@ -9872,6 +9874,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                    "source": source, "scrollback_stale": stale, "quiet_secs": quiet_secs});
             if let Some(layout_text) = layout_text {
                 result["layout_text"] = json!(layout_text);
+            }
+            if let Some(cursor_left) = cursor_left {
+                result["cursor_left"] = json!(cursor_left);
             }
             Reply::Single(ok_response(&id, result))
         }

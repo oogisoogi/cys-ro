@@ -99,3 +99,37 @@ fn b2c_in_seat_launch_failure_releases_the_restore_mark() {
         .expect("B2 ⓒ 갈래 없음");
     assert!(src[arm..arm + 900].contains("restore_inject_mark_release(sid);"));
 }
+
+/// B1 ② (F5) Return 전 판정 셋 — 오른쪽 프롬프트·유령 글자는 데몬 `cursor_left` 가 이미 뺀 재료라 여기서는 왼쪽 글자만 본다.
+#[test]
+fn f5_launch_line_verdict_table() {
+    use LaunchLineVerdict::*;
+    let v = |left: &str| launch_line_verdict(left, SENT);
+    // 온전: 프롬프트(zsh · PowerShell · 한글 경로 · 접혀 이어진 줄) + 보낸 줄 · 끝 공백 무시
+    assert_eq!(v(&format!("user@mac ~ % {SENT}")), Intact);
+    assert_eq!(v(&format!("PS C:\\Users\\교역자실_2> {SENT}  ")), Intact);
+    // 아직 없음: 셸이 아직 안 그림 · 시작 파일 도는 중 · 일부만 그려지는 중
+    assert_eq!(v(""), Absent);
+    assert_eq!(v("Loading personal and system profiles took 2310ms."), Absent);
+    assert_eq!(v("PS C:\\Users\\o> claude --dangerously"), Absent);
+    // 훼손 — 첫 글자 빠진 실물 꼴 5개
+    let real13 = format!("PS C:\\Users\\o> {}", &SENT[1..]); // 윈 12-17 좌석 13 「laude …」
+    assert_eq!(v(&real13), Mangled, "좌석 13 실물");
+    assert_eq!(v(&format!("PS C:\\Users\\o> {}", &SENT[2..])), Mangled, "두 글자 빠짐");
+    assert_eq!(v(&format!("PS C:\\Users\\o> {}", SENT.replacen("dangerously", "dangerusly", 1))), Mangled, "가운데 한 글자 빠짐");
+    assert_eq!(v(&format!("PS C:\\Users\\o> c{}", &SENT[2..])), Mangled, "두째 글자 빠짐");
+    let unix = "CLAUDE_CONFIG_DIR=\"/Users/o/.cys/claude\" claude --resume 4431464b-1111-2222-3333-444455556666";
+    assert_eq!(launch_line_verdict(&format!("o@mac % {}", &unix[1..]), unix), Mangled, "유닉스 환경값 앞머리 빠짐 = LAUDE_CONFIG_DIR 유효 명령 직전");
+}
+
+/// B1 ② (F5) 배선: Return 전 대조가 기동 줄 송신 뒤 · 임대 Return 확인·Return 앞에 있고, 실패면 「기동 전」 으로 되돌린다.
+#[test]
+fn f5_verify_sits_between_the_launch_write_and_its_return() {
+    let body = fn_body(prod(), "fn boot_agent_on_surface(");
+    let note = body.find("lease_note_launch(sid, effective_resume);").expect("기동 기록");
+    let verify = body.find("verify_launch_line_before_return(sid, &send)").expect("F5 대조 배선 없음");
+    let enter = body.find("lease_confirm_enter(role, agent, session_id, sid)?;\n    }\n    request(").expect("Return 직전 임대 확인");
+    assert!(note < verify && verify < enter);
+    assert!(body[verify..enter].contains("lease_note_launch(sid, false);"), "실패 때 임대를 「기동 전」 으로 되돌리지 않는다");
+    assert!(body[verify..enter].contains("restore_inject_mark_release(sid);"), "실패 때 300초 복원 표식을 되돌리지 않는다(F4)");
+}

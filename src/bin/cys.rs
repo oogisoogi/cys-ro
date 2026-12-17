@@ -17134,6 +17134,83 @@ fn launch_failure_streak(prev: u32, confirmed_now: bool) -> u32 {
     }
 }
 
+/// ★(B1 ② · F5) Return 전 기동 줄 판정 셋.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchLineVerdict {
+    /// 커서 왼쪽이 보낸 줄 전체로 끝난다 → Return.
+    Intact,
+    /// 보낸 줄의 꼬리조차 아직 없다(셸이 아직 안 그림 · 시작 파일 도는 중) → 지우지 않고 기다린다.
+    Absent,
+    /// 꼬리는 맞는데 전체가 아니다(앞 글자 빠짐 · 끼어듦) → 지우고 1회 다시.
+    Mangled,
+}
+
+/// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
+fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
+    let left = cursor_left.trim_end();
+    let line = launch_line.trim();
+    if line.is_empty() || left.ends_with(line) {
+        return LaunchLineVerdict::Intact;
+    }
+    let n = line.chars().count();
+    let tail: String = line.chars().skip(n.saturating_sub(16)).collect();
+    if left.ends_with(&tail) {
+        LaunchLineVerdict::Mangled
+    } else {
+        LaunchLineVerdict::Absent
+    }
+}
+
+/// ★(B1 ② · F5) 「아직 없음」 을 기다리는 상한(밀리초) — 넘으면 오늘처럼 Return(맥 tty 에 쌓였다 늦게 그려지는 줄을 오늘보다 나쁘게 만들지 않는다).
+const LAUNCH_LINE_ABSENT_BUDGET_MS: u64 = if cfg!(windows) { 15_000 } else { 10_000 };
+
+/// ★(B1 ② · F5) Return 전 기동 줄 대조(IO). Ok = Return 을 쳐도 된다(온전 · 상한 · 판정 재료 없음) · Err = `launch_line_unverified`(줄은 지웠다).
+/// 에이전트 메타가 있는 좌석(좌석 안 복원 · node-recover)은 본문이 Return 까지 묶여 화면에 없으므로 대조하지 않는다(Return 뒤 ②′ 가 맡는다).
+fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), String> {
+    if surface_entry(sid).is_ok_and(|e| e["agent"].as_str().is_some_and(|a| !a.is_empty())) {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(LAUNCH_LINE_ABSENT_BUDGET_MS);
+    let mut retyped = false;
+    loop {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
+        let Some(left) = r["cursor_left"].as_str() else { return Ok(()) }; // 옛 데몬 = 종전
+        match launch_line_verdict(left, launch_line) {
+            LaunchLineVerdict::Intact => return Ok(()),
+            LaunchLineVerdict::Absent => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "[launch-agent] {} 기동 줄이 {}ms 안에 화면에 안 그려졌다 — 종전대로 Return",
+                        surface_ref(sid),
+                        LAUNCH_LINE_ABSENT_BUDGET_MS
+                    );
+                    return Ok(());
+                }
+            }
+            LaunchLineVerdict::Mangled => {
+                // 줄 지움 — 윈 PowerShell(PSReadLine) = Escape(RevertLine) · 그 밖 = C-u. 지운 뒤에야 다시 치거나 끝낸다.
+                let key = if cfg!(windows) { "Escape" } else { "C-u" };
+                let _ = request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true}));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if retyped {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 기동 줄이 두 번 다 온전히 들어가지 않았다(줄은 지웠다 · Return 0 · 기동 0) — \
+                         같은 대화로 다시 띄우면 된다(새 대화로 내리지 않는다)"
+                    ));
+                }
+                retyped = true;
+                eprintln!("[launch-agent] {} 기동 줄이 훼손돼 들어갔다 — 지우고 같은 줄을 1회 다시 친다", surface_ref(sid));
+                authoritative_paste_settled(
+                    |p| request("surface.send_text", p),
+                    json!({"surface_id": sid, "text": launch_line, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+                )
+                .map_err(tag_launch_write)?;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+}
+
 /// ★(B1 ②) 잘린 기동 줄을 다시 치는 상한(같은 좌석 · 같은 줄).
 const LAUNCH_RETYPE_MAX: u32 = 1;
 /// ★(B1 ②) 앞에서 빠졌다고 볼 글자 수 상한 — 실물 = 1자(「laude」). 더 많이 빠진 줄은 다른 이름일 수 있어 다시 치지 않는다.
@@ -18316,6 +18393,14 @@ fn boot_agent_on_surface(
     .map_err(tag_launch_write)?;
     // ★seatkeep-t1(codex 6R · 독립 재검 m10): 기동 명령 글이 **받아들여진 뒤**부터의 오류 = 결과 불명(거절 = 0바이트 = 기동 전) · 접미 없음 = 새 대화.
     lease_note_launch(sid, effective_resume);
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) Return 전에 커서 왼쪽 글자로 기동 줄을 대조한다(새 좌석 = 셸 좌석 갈래만 ·
+    //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
+    //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
+    if let Err(e) = verify_launch_line_before_return(sid, &send) {
+        lease_note_launch(sid, false);
+        restore_inject_mark_release(sid); // ★(298 VERIFY F4) 임대와 함께 그 좌석의 300초 복원 표식도 되돌린다(B2 ⓒ 와 같은 함수)
+        return Err(e);
+    }
     // ★skt1(codex 2R #2): 확정 뒤 · Return 전에 다른 좌석이 이 대화로 들어왔으면(follow 충돌 표식) 또는 같은 역할 좌석을 다시 확인 못 하면 Return 0.
     if effective_resume {
         lease_confirm_enter(role, agent, session_id, sid)?;

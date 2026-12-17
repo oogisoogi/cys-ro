@@ -268,8 +268,12 @@ else
     if [ -n "$STATE" ] || [ -f "$ROOT/_round/ACTIVE_PROJECT" ]; then
       _IC_SESS_PY="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_session.py"
       if [ -f "$_IC_SESS_PY" ]; then
+        # 1124 replace10(master#5d5ca811): adopt 가 끝내 실패(윈 교체 거부 등)해도 동작은 그대로 · rc 만 보고 실패 기록 1줄.
         _IC_ADOPT="$(cys_timeout_run 10 "$CYS_PY" "$(cys_native_path "$_IC_SESS_PY")" adopt --say --apply \
-          --cwd "$(cys_native_path "${CWD:-$HOME}")" --root "$(cys_native_path "$ROOT")" 2>/dev/null | tr -d '\r')"
+          --cwd "$(cys_native_path "${CWD:-$HOME}")" --root "$(cys_native_path "$ROOT")" 2>/dev/null)"
+        _IC_ADOPT_RC=$?
+        _IC_ADOPT="$(printf '%s' "$_IC_ADOPT" | tr -d '\r')"
+        [ "$_IC_ADOPT_RC" -eq 0 ] 2>/dev/null || cys_hook_fail inject-context "$_IC_ADOPT_RC" javis_session:adopt
         [ -n "$_IC_ADOPT" ] && OUT="${OUT}$(printf '%s' "$_IC_ADOPT" | sed 's/\\/\\\\/g')\n"
       fi
     fi

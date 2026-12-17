@@ -18976,6 +18976,7 @@ fn boot_agent_on_surface(
         gate_close_override,
         since_line,
         followup,
+        resume,
     )
 }
 
@@ -19027,6 +19028,16 @@ fn record_boot_submit(sid: u64, state: SubmitProbe, resubmitted: bool) {
 const BUDGET_INPUT_READY_SECS: u64 = 30;
 /// 입력창 미실측으로 주입을 보류한 좌석의 관문 id(표식·처방에 실린다).
 const GATE_ID_INPUT_NOT_READY: &str = cys::GATE_ID_INPUT_NOT_READY;
+
+/// 입력창 미실측 표지의 관문 id(순수) — 이어진 대화(`--resume`)면 데몬이 준비된 입력창을 보고 풀 수 있는 id,
+/// 새 대화면 `_fresh`(전문이 안 들어간 좌석 · 데몬이 풀지 않음 · cysd gate_release · codex 2R BLOCK).
+fn input_not_ready_gate_id(continued: bool) -> &'static str {
+    if continued {
+        GATE_ID_INPUT_NOT_READY
+    } else {
+        cys::GATE_ID_INPUT_NOT_READY_FRESH
+    }
+}
 
 /// claude 빈 입력창이 실측될 때까지 기다린다(순수 제어 흐름 · 시험이 IO 를 갈아 끼운다).
 /// 참 = 입력창이 비어 입력을 받는다(`input_line_empty == Some(true)`) · 거짓 = 상한 안에 못 봤다.
@@ -19118,6 +19129,8 @@ fn inject_directive_after_ready(
     since_line: u64,
     // ★(리뷰 R2) 이 주입이 보류로 접히면 재표식에 다시 싣는 복원 연속 지시(다음 관문의 재표식이 지시를 지우지 않게).
     followup: Option<&str>,
+    // ★(1.1.24 · codex 2R BLOCK) 이어진 대화(`--resume`)인가 — 입력창 미실측 표지의 관문 id 를 가른다(`input_not_ready_gate_id`).
+    continued: bool,
 ) -> Result<BootVerdict, String> {
     // ★(U-11) 준비 확정 = 보류 표식의 **해제** 지점. 보류 좌석은 `cys boot` 이 관측만 하고
     //   건너뛰므로(U-10), 사람이 관문을 통과시킨 뒤 이 좌석에 다시 붙는 경로(node-recover·
@@ -19190,7 +19203,7 @@ fn inject_directive_after_ready(
             record_boot_submit_state(sid, "held_input_not_ready", false);
             return Ok(settle_gate_pending(
                 sid,
-                GATE_ID_INPUT_NOT_READY,
+                input_not_ready_gate_id(continued),
                 tail,
                 gate_close_override,
                 followup,
@@ -19922,6 +19935,8 @@ fn gate_pending_adopt(sid: u64, role: &str, agent: &str) -> Result<BootVerdict, 
         since_line,
         // 채택 중 다음 관문이 뜨면 재표식에 같은 지시를 다시 싣는다(지시는 관문을 넘어 살아남는다).
         followup,
+        // 채택은 cys boot 편성(master 밖) 좌석 — 데몬 회수(master 만)와 무관 · 이어짐 미상 = 새 대화 쪽(데몬이 풀지 않는 쪽)으로.
+        false,
     )
 }
 
@@ -34180,6 +34195,19 @@ mod tests {
             clock.set(Duration::ZERO);
             assert!(!wait_input_ready(tick, || Some(not_ready.clone()), || clock.get(), Duration::from_secs(1)), "{not_ready}");
         }
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · codex 2R BLOCK) 입력창 미실측 표지는 이어진 대화인지를 관문 id 로 남긴다 —
+    /// 데몬(cysd gate_release)은 이어진 대화 표지만 푼다(새 대화 = 전문 미주입 · 데몬이 대신할 수 없음). 부트 경로는 `resume` 을 넘긴다.
+    #[test]
+    fn input_not_ready_gate_id_separates_continued_from_fresh_seats() {
+        assert_eq!(input_not_ready_gate_id(true), cys::GATE_ID_INPUT_NOT_READY);
+        assert_eq!(input_not_ready_gate_id(false), cys::GATE_ID_INPUT_NOT_READY_FRESH);
+        let src = include_str!("cys.rs");
+        let boot = refl_fn_body(src, "boot_agent_on_surface");
+        assert!(boot.contains("        followup,\n        resume,\n    )"), "부트 경로가 이어진 대화 여부(resume)를 주입 절반에 넘기지 않는다");
+        let inj = refl_fn_body(src, "inject_directive_after_ready");
+        assert!(inj.contains("input_not_ready_gate_id(continued)"), "입력창 미실측 표지가 이어진 대화 여부로 id 를 고르지 않는다");
     }
 
     /// ④ rotate 종료코드 표 — 중단 코드가 아닌 둘(21 · 25)의 우선순위.

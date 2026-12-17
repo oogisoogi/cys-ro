@@ -1212,6 +1212,9 @@ pub const GATE_PENDING_STALE_GATE: &str = "gate_pending_stale";
 /// 부트가 claude 입력창을 상한 안에 못 봐 주입을 보류한 좌석의 관문 id — 사람이 답할 관문 창을 **본 적 없는** 표지다.
 /// 생산 = `cys.rs` 부트 입력 대기(30초) · 해제 = 데몬이 준비된 claude 입력창을 관측하면(`cysd gate_release` · 1.1.24 ㉡ A).
 pub const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+/// 같은 표지인데 **새 대화**(이어진 대화 아님 · `--resume` 없이 띄움)로 기동한 좌석 — 전문 디렉티브가 한 번도 안 들어갔다.
+/// 데몬은 이 표지를 풀지 않는다(전문 주입·각성 래치를 대신할 수 없다 · codex 2R BLOCK) · 화면도 「처음 켜지며」 그대로(사실).
+pub const GATE_ID_INPUT_NOT_READY_FRESH: &str = "claude_input_not_ready_fresh";
 
 /// 표식이 아직 유효한가 — **순수 코어**(시계·env 비의존, 진리표 테스트 대상).
 ///

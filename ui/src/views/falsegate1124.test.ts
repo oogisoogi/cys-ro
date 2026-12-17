@@ -53,6 +53,9 @@ describe("㉢ 첫 기동 관문 창을 본 적 없는 표지에는 「처음 켜
     // 데몬이 풀지 않는 표지 — 「저절로」 를 약속할 수 없으니 종전 그대로(범위 = claude_input_not_ready 하나 · master#00d0237c A)
     ["readiness 시한(unknown)", { gate: "unknown", since: 1 }],
     ["표지 판독 실패로 채택 미룸", { gate: "adopt-list-unread", since: 1 }],
+    // codex 2R: 새 대화(전문 미주입) master 표지 = 데몬이 풀지 않음 · 정말 처음 켜짐 → 종전 문구가 사실
+    ["새 대화 입력창 미실측(_fresh)", { gate: "claude_input_not_ready_fresh", since: 1 }],
+    ["30분 뒤 stale(stale_of = _fresh)", { gate: "gate_pending_stale", stale_of: "claude_input_not_ready_fresh", since: 1 }],
   ] as const) {
     it(`${why} → 종전 문구 그대로(대조)`, () => {
       const b = band(gp);

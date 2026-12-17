@@ -251,6 +251,42 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertEqual(final.get("coalesced_count"), 1)
         self.assertEqual(state, "failed")                        # 표식 실패는 그대로 적힌다(다음 drain 재전송 = 종전)
 
+    def test_w4b_integ_scrub_rewrite_before_park_follows_the_lock_rule(self):
+        """통합(scrub-floor ③ × fix2 F5 · TICKET=cysr-1124-integ2-1217): 옛 판 원문 레코드를 옮기기 전 가린 글로 다시 쓰는 것도 잠금 밖
+        RMW 다 — 되풀이하면 그 사이 enqueue 병합을 덮는다(표식 쓰기와 같은 규칙 = 잠금 밖이면 되풀이 0)."""
+        rc, _ = self._enqueue("첫 사건", "k1")
+        self.assertEqual(rc, self.M.EXIT_OK)
+        path = self.M._pending_path("master", "t-d")
+        rec = dict(self.M._load_pending(path))
+        rec["reason"] = "x.auth_token=Zq7pw9XkAb3Kq9Zz"       # 옛 판이 원문으로 둔 레코드(가림 다시 쓰기 길로)
+        self.assertNotEqual(self.M._scrub_rec(rec), rec, "시험 전제: 가린 글 다시 쓰기 길")
+        L = sys.modules["javis_lock"]
+        seen = {"rewrite": 0, "hook": 0}
+
+        def fake(a, b):
+            if a == path:                                  # unconfirmed/ 로 옮기기 = 실패(표식 길로)
+                raise win_err(5)
+            if b == path and seen["rewrite"] == 0:         # 가린 글 다시 쓰기의 첫 교체 = 일시 거부
+                seen["rewrite"] += 1
+                raise win_err(32)
+            if b == path:                                  # 그 뒤 표식 쓰기도 실패(표식 길이 병합을 덮는지는 F5 가 따로 잰다)
+                raise win_err(5)
+            return REAL_REPLACE(a, b)
+
+        def hook(_s):
+            if seen["hook"] == 0:                          # 되풀이 대기 중 enqueue 병합(슬롯 잠금 안 · drain 은 잠금 없음)
+                seen["hook"] += 1
+                self._enqueue("병합될 사건", "k2")
+
+        with mock.patch("os.replace", fake), mock.patch.object(L, "_os_replace", fake), \
+                mock.patch.object(L, "_IS_WINDOWS", True), mock.patch.object(L, "_sleep", hook):
+            state, _where = self.M._park_unconfirmed(path, rec)
+        if seen["hook"] == 0:
+            self._enqueue("병합될 사건", "k2")              # 되풀이가 없으면 병합은 그 뒤에 들어온다
+        final = self.M._load_pending(path)
+        self.assertIn("k2", final.get("idempotency_keys", []))   # 되풀이하면 늦은 다시 쓰기가 병합을 덮어 k2 사라짐
+        self.assertEqual(state, "failed")
+
     def test_w5_fix3_drain_keeps_request_coalesced_during_send(self):
         """fix3(검증2 「깨우기 요청 소실」 · 맥에서도 · 바탕부터): drain 이 보내는 동안 같은 칸에 병합된 새 요청은
         rc 0 을 받았으니 지워지면 안 된다 — 보낸 그 판본만 지우고, 바뀌었으면 남겨 다음 drain 이 보낸다."""

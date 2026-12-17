@@ -296,7 +296,10 @@ enum Command {
         #[arg(long)]
         role: Option<String>,
     },
-    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단)
+    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단 · launch-returned-mark)
+    // ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) 위 줄의 `launch-returned-mark` 도 **능력 토큰**이다: 이 바이너리는 원래 대화
+    //   기동 줄 Return 뒤 「· 역할: 원래 대화 기동 줄 Return 보냄(surface:N)」 을 찍는다 — 팩(javis_phoenix `restore_emits_launch_mark`)이
+    //   토큰이 있을 때만 그 줄로 회차를 가르고(B2 ⓓⓔ), 없으면 1.1.23 셈법으로 물러선다(옛 바이너리에서 강등이 늘 보류되지 않게). 지우지 마라.
     Restore {
         // ★도움말 문자열의 `per-entry-cwd` 는 **능력 토큰**이다: 팩(javis_phoenix)이
         // `cys restore --help` 에서 이 토큰을 찾아 구 바이너리(전역 override)와 신 바이너리
@@ -37398,6 +37401,17 @@ mod tests {
     }
 
     // ★도움말 능력 토큰이 살아 있는가 — 지워지면 팩이 조용히 보수 모드로 굳는다(회귀 핀).
+    /// ★(master#62a0cb79) `cys restore --help` 가 증거 줄 능력 토큰을 싣고, 팩 상수와 글자가 같다.
+    #[test]
+    fn restore_help_carries_the_launch_returned_mark_token() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("restore").expect("restore").render_help().to_string();
+        assert!(help.contains("launch-returned-mark"), "{help}");
+        let pack = include_str!("../../cysjavis-pack/bin/javis_phoenix.py");
+        assert!(pack.contains(r#"RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark""#));
+    }
+
     #[test]
     fn restore_cwd_help_carries_capability_token() {
         let src = include_str!("cys.rs");

@@ -5,6 +5,7 @@
   M5  운영 `cys restore` 출력(restore_lines_observed)에 그 역할 줄이 없으면(그 역할 전 시간초과) 「미확인」 = 강등 보류 —
       종전: kind_seen 밖이라 온전한 시도 0회 차단(B2 ⓔ)을 우회해 새 대화로 내렸다.
   M5c 대조군: 표지 없는 대역(스텁 하네스)은 종전 셈법(줄 없음 = 시도 · 소진 뒤 강등).
+  L   옛 바이너리(cys restore --help 에 증거 줄 능력 토큰 없음 · master#62a0cb79) = 1.1.23 셈법 그대로(강등이 늘 보류되지 않게).
   m6  역할별 시도 수: 건너뜀(기동 0) 회차는 그 역할의 시도를 줄이지 않는다(다른 역할이 시도한 회차여도) ·
       건너뜀 상한에 닿은 역할은 보류로 끝난다(시도로 넘어가 강등되지 않는다).
 
@@ -41,7 +42,7 @@ def skipped(role):
     return "· %s: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)" % role
 
 
-def run(tmp, tag, rounds, observed=True, roles=("master",)):
+def run(tmp, tag, rounds, observed=True, roles=("master",), newbin=True):
     """rounds = 회차별 `cys restore` 출력(마지막 것이 그 뒤로 반복). 반환 = (restore 호출 수, fresh 역할 목록, 저널, 로그)."""
     d = tempfile.mkdtemp(prefix=tag + "-", dir=tmp)
     m = load(d, tag)
@@ -64,6 +65,7 @@ def run(tmp, tag, rounds, observed=True, roles=("master",)):
     m._surface_shell_pids = lambda s: {}
     m._ps_table = lambda: None
     m.restore_supports_per_entry_cwd = lambda s=None: False
+    m.restore_emits_launch_mark = lambda s=None: newbin  # master#62a0cb79 — 증거 줄 능력 토큰(새 바이너리) 흉내
     m.master_seat_cwd = lambda s, entries=None: None
     m.seat_fresh_cwd = lambda role, c, mc, log_fn=None: c
     m.fresh_awaken = lambda *a, **k: "awaken-stub"
@@ -129,6 +131,12 @@ def main():
     n, fr, j, logs, m = run(tmp, "m6b", [skipped("master")])
     check("m6b 건너뜀 상한 = 보류로 끝(fresh 0 · 회차 = SPAWN_RETRIES+1)", fr == [] and held(j, "master") and n == m.SPAWN_RETRIES + 1,
           "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # L — 옛 바이너리(증거 줄 토큰 없음 · master#62a0cb79): 건너뜀 꼴 출력이어도 1.1.23 셈법 = 매 회차 시도 · 소진 뒤 강등(좌석이 돌아온다)
+    n, fr, j, logs, m = run(tmp, "lg", [skipped("master")], newbin=False)
+    check("L 옛 바이너리 = 1.1.23 셈법(회차 SPAWN_RETRIES+1 · 강등 1 · 보류 없음)",
+          fr == ["master"] and n == m.SPAWN_RETRIES + 1 and not held(j, "master"), "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    check("L 옛 바이너리 셈법을 쓴 사실이 로그·저널에 1줄", sum("1.1.23 셈법" in x for x in logs) == 1
+          and any(e.get("status") == "legacy_attempt_counting" for e in (j or {}).get("events", [])))
     if fails:
         print("FAIL 합계 %d: %s" % (len(fails), fails))
         sys.exit(1)

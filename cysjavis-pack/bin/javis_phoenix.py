@@ -2869,6 +2869,28 @@ def restore_supports_per_entry_cwd(socket=None):
     return ok
 
 
+# ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) `cys restore --help` 의 능력 토큰 — 이 바이너리가 원래 대화 기동 줄 Return 뒤
+#   역할별 증거 줄(RESTORE_LAUNCH_RETURNED_MARK)을 **찍을 줄 아는가**. 앱≠팩 기기(실측: 앱 1.1.16 · 팩 1.1.21)에서 옛 바이너리는 그 줄을 안 찍으므로,
+#   새 셈법(B2 ⓓⓔ · codex 1R MAJOR 4·5)을 그대로 쓰면 강등이 늘 보류돼 좌석이 영영 안 돌아온다 → 토큰 없으면 1.1.23 셈법.
+RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark"
+_LAUNCH_MARK_CACHE = {}
+
+
+def restore_emits_launch_mark(socket=None):
+    """이 기계의 `cys restore` 가 역할별 Return 증거 줄을 찍는가 — `--help` 능력 토큰 실측(1회 캐시 · 판 번호 비교 아님).
+    측정 실패(cys 부재·타임아웃·rc≠0)는 **모름 = 옛 바이너리**로 접는다(1.1.23 셈법 = 종전 동작 · 새 판정을 모르는 바이너리에 걸지 않는다)."""
+    key = socket or ""
+    if key in _LAUNCH_MARK_CACHE:
+        return _LAUNCH_MARK_CACHE[key]
+    try:
+        r = cys("restore", "--help", socket=socket, timeout=10)
+        ok = r.returncode == 0 and RESTORE_LAUNCH_MARK_TOKEN in ((r.stdout or "") + (r.stderr or ""))
+    except Exception:
+        ok = False
+    _LAUNCH_MARK_CACHE[key] = ok
+    return ok
+
+
 def fresh_child_cwd(saved_cwd, master_cwd):
     """fresh 강등 자식이 뜰 폴더 — **순수 함수**(1R#2 · self-test 핀).
 
@@ -3909,6 +3931,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     _units_view = live
     _restore_hang = False
     miss_why = {}  # ★(1.1.18 · cysr-1118u-debug) 역할 → 마지막 부활 미달 사유(관측 전용 · fresh 강등 줄·저널에 싣는다)
+    # ★(master#62a0cb79) 증거 줄 능력 토큰이 없는 바이너리 = 1.1.23 셈법(회차 종류를 보지 않음 · 매 회차 시도 · ⓔ 보류 없음 · 소진 뒤 강등).
+    _legacy_kinds = (not stub) and not restore_emits_launch_mark(socket)
+    if _legacy_kinds:
+        log("★옛 바이너리(cys restore --help 에 %r 토큰 없음 · 역할별 Return 증거 줄을 안 찍음) — 1.1.23 셈법(B2 ⓓⓔ 미적용) · 강등 판정은 종전"
+            % RESTORE_LAUNCH_MARK_TOKEN)
+        jevent(j, "*", "spawn", "legacy_attempt_counting",
+               "증거 줄 능력 토큰 없음 — 1.1.23 셈법(B2 ⓓⓔ 미적용 · master#62a0cb79)")
     # 회차 상한 = 역할마다 시도·건너뜀이 각각 SPAWN_RETRIES+1 회까지 → 2(SPAWN_RETRIES+1) 회차면 모두 끝난다(무한 대기 없음).
     while need and attempt < 2 * (SPAWN_RETRIES + 1):
         _kinds = {}
@@ -4045,7 +4074,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     _kind = restore_attempt_kind((res.get("restore_role_lines") or {}).get(role), res.get("launch_line_damaged"))
                     # ★B2 ⓓⓔ 판정 재료 = 운영 `cys restore` 출력(★codex 1R MAJOR 5: 그 역할 줄이 없어도 = 미확인 · 기동 0 회차로 본다) ·
                     #   스텁 예외 = 운영 표지(restore_lines_observed)도 그 역할 줄도 없는 대역만 종전 셈법.
-                    if res.get("restore_lines_observed") or (res.get("restore_role_lines") or {}).get(role) is not None:
+                    if not _legacy_kinds and (res.get("restore_lines_observed")
+                                              or (res.get("restore_role_lines") or {}).get(role) is not None):
                         _kinds[role] = _kind
                         kind_seen.add(role)
                         if _kind == "intact":

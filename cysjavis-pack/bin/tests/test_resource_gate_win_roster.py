@@ -45,10 +45,13 @@ G._dept_roster = lambda override=None, status_sink=None: {"active": 1, "seats": 
 G._ps_lines = lambda: ["  PID COMMAND", "  10 /usr/bin/bash"]
 import contextlib
 import io
+CHECK_ARGV = ("check", "--json", "--load-override", "0.0", "--fleet-cpu-override", "0.0",
+              "--servers-ledger-override", json.dumps({"lane": "(ledger empty)"}))
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     # 호스트 부하·함대 CPU 는 주입(0) — 판정(W7·W9)이 이 기계의 그때 부하에 흔들리지 않게(1124 · 레인 실행에서 W7 이 호스트 load soft 로 붉음)
-    rc = G.main(["check", "--json", "--load-override", "0.0", "--fleet-cpu-override", "0.0"])
+    # 서버 원장도 주입(빈 원장) — 실제 `cys ps` 를 부르면 데몬 없는 CI 에서 servers(ledger) 오류로 W7·W7b·W10 이 붉다(1124 · ci-branch 49950838676)
+    rc = G.main(list(CHECK_ARGV))
 out = buf.getvalue()
 try:
     doc = json.loads(out[out.index("{"):])
@@ -67,7 +70,8 @@ check("W7b warnings(완료 검증의 판정 입력)에는 새 항목을 넣지 �
       not [w for w in doc.get("warnings") or [] if w.startswith(("measure_error:", "measure_substituted:"))], doc.get("warnings"))
 
 
-def run_check(argv=("check", "--json", "--load-override", "0.0", "--fleet-cpu-override", "0.0")):
+def run_check(argv=None):
+    argv = CHECK_ARGV if argv is None else argv
     b = io.StringIO()
     with contextlib.redirect_stdout(b):
         r = G.main(list(argv))

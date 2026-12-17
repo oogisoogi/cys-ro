@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 5 · MINOR 6 — phoenix resume 재시도 고리(데몬 불요 · 생산 경로 대역).
+
+  M5  운영 `cys restore` 출력(restore_lines_observed)에 그 역할 줄이 없으면(그 역할 전 시간초과) 「미확인」 = 강등 보류 —
+      종전: kind_seen 밖이라 온전한 시도 0회 차단(B2 ⓔ)을 우회해 새 대화로 내렸다.
+  M5c 대조군: 표지 없는 대역(스텁 하네스)은 종전 셈법(줄 없음 = 시도 · 소진 뒤 강등).
+  m6  역할별 시도 수: 건너뜀(기동 0) 회차는 그 역할의 시도를 줄이지 않는다(다른 역할이 시도한 회차여도) ·
+      건너뜀 상한에 닿은 역할은 보류로 끝난다(시도로 넘어가 강등되지 않는다).
+
+실행: python3 cysjavis-pack/bin/tests/test_win_resume_a_phoenix_loop.py → 종료 토큰 WIN-RESUME-A-PHOENIX-LOOP-OK
+"""
+import importlib.util
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PH = os.path.normpath(os.path.join(HERE, "..", "javis_phoenix.py"))
+fails = []
+
+
+def check(name, cond, detail=""):
+    print("%s %s%s" % ("PASS" if cond else "FAIL", name, (" — " + str(detail)[:500]) if detail else ""))
+    if not cond:
+        fails.append(name)
+
+
+def load(d, tag):
+    spec = importlib.util.spec_from_file_location("ph_" + tag, PH)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def returned(role):
+    return "· %s: 원래 대화 기동 줄 Return 보냄(surface:7)\n· %s: 기동 실패 — 나머지 역할 계속 진행" % (role, role)
+
+
+def skipped(role):
+    return "· %s: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)" % role
+
+
+def run(tmp, tag, rounds, observed=True, roles=("master",)):
+    """rounds = 회차별 `cys restore` 출력(마지막 것이 그 뒤로 반복). 반환 = (restore 호출 수, fresh 역할 목록, 저널, 로그)."""
+    d = tempfile.mkdtemp(prefix=tag + "-", dir=tmp)
+    m = load(d, tag)
+    sockdir = os.path.join(d, "sock")
+    os.makedirs(os.path.join(sockdir, "phoenix"), exist_ok=True)
+    sock = os.path.join(sockdir, "cys.sock")
+    st = {"live": {}, "journal": None, "n": 0, "fresh": []}
+    logs = []
+    m.CYS = os.path.join(d, "nonexistent-cys")
+    m.log = logs.append
+    m._emit_evt = lambda *a, **k: None
+    m._acquire_restore_lease = lambda s: (True, None)
+    m.get_boot_epoch = lambda s: "EPOCH-A-LOOP"
+    m._recover_retention_file = lambda s, p, k: {"status": "missing"}
+    m._recovered_provenance = lambda p: None
+    m.c6_reap_stale_surfaces = lambda s: {}
+    entries = {r: {"agent": "claude", "session_id": "S-" + r, "cwd": d} for r in roles}
+    m.observe_and_persist_roster = lambda s, rebase=False: ({k: dict(v) for k, v in entries.items()}, set())
+    m.live_role_surfaces = lambda s: {k: [dict(x) for x in v] for k, v in st["live"].items()}
+    m._surface_shell_pids = lambda s: {}
+    m._ps_table = lambda: None
+    m.restore_supports_per_entry_cwd = lambda s=None: False
+    m.master_seat_cwd = lambda s, entries=None: None
+    m.seat_fresh_cwd = lambda role, c, mc, log_fn=None: c
+    m.fresh_awaken = lambda *a, **k: "awaken-stub"
+    m.fresh_expected = lambda e: (False, "")
+    m.resume_arg_effect = lambda agent: ("effective", "")
+
+    def _restore(s, need, include_master=False, cwd=None, **_kw):
+        out = rounds[min(st["n"], len(rounds) - 1)]
+        st["n"] += 1
+        r = {"rc": 1, "out": out[:800], "fresh_observed": [], "restore_role_lines": m.restore_role_lines(out),
+             "launch_line_damaged": False}
+        if observed:
+            r["restore_lines_observed"] = True
+        return r
+    m.spawn_production = _restore
+    m.spawn_in_seat_production = lambda s, include_master=False, cwd=None, units=None: {"rc": 1, "out": "stub"}
+
+    def _fresh(s, role, agent, cwd=None):
+        st["fresh"].append(role)
+        st["live"][role] = [{"surface": "surface:9%d" % len(st["fresh"]), "pid": None, "exited": False,
+                             "agent_alive": True, "seat": "occupied"}]
+        return {"rc": 0, "out": "launched"}
+    m.spawn_fresh_production = _fresh
+    m.close_surface = lambda *a, **k: None
+    m.cys = lambda *a, **k: type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+    _save = m.save_journal
+
+    def _cap(s, t, j):
+        st["journal"] = j
+        _save(s, t, j)
+    m.save_journal = _cap
+    m.stage_ready = lambda s, role, surf, stub: (True, "ready-stub")
+    m.stage_observe_session = lambda s, surf, stub, role=None: ("S-NEW", "stub")
+    m.stage_reinject = lambda s, role, surf, stub: (True, "stub")
+    m.stage_g2_ack = lambda s, role, surf, stub: (True, "stub")
+    m.SPAWN_SETTLE = 0.0
+    m.SPAWN_BACKOFF = 0.0
+    m.run_restore(sock, ticket="aloop", stub=False, no_breaker=True, print_result=False, include_master=True)
+    return st["n"], st["fresh"], st["journal"], logs, m
+
+
+def held(j, role):
+    return ((j or {}).get("roles", {}).get(role) or {}).get("restore_held")
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="w311-aloop-", dir=os.environ.get("TMPDIR") or None)
+    # M5 — 운영 출력에 역할 줄 0(그 역할 전 시간초과) 매 회차 → 새 대화로 내리지 않는다(보류)
+    n, fr, j, logs, m = run(tmp, "m5", ["restore 시간초과 — TIMEOUT 90s"])
+    check("M5 운영 출력에 역할 줄이 없으면 미확인 = 강등 보류(fresh 0)", fr == [] and held(j, "master"),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # M5c — 표지 없는 대역(스텁) = 종전: 소진(SPAWN_RETRIES+1) 뒤 강등
+    n, fr, j, logs, m = run(tmp, "m5c", ["restore 시간초과 — TIMEOUT 90s"], observed=False)
+    check("M5c 대조군: 표지 없는 스텁 출력 = 종전(소진 뒤 강등 1)", fr == ["master"] and n == m.SPAWN_RETRIES + 1, "restore=%d fresh=%s" % (n, fr))
+    # m6 — master 는 앞 두 회차 건너뜀 · worker 는 매 회차 실제 시도. master 의 실제 시도 수 = SPAWN_RETRIES+1 이어야 한다
+    rounds = [skipped("master") + "\n" + returned("worker")] * 2 + [returned("master") + "\n" + returned("worker")]
+    n, fr, j, logs, m = run(tmp, "m6", rounds, roles=("master", "worker"))
+    tries = n - 2  # master 가 실제로 시도한 회차 = 전체 회차 − 건너뜀 2
+    check("m6 건너뜀 회차는 그 역할 시도를 줄이지 않는다(다른 역할이 시도한 회차여도)", tries == m.SPAWN_RETRIES + 1,
+          "restore=%d master 시도=%d 기대=%d" % (n, tries, m.SPAWN_RETRIES + 1))
+    check("m6 두 역할 다 소진 뒤 강등(온전한 시도 있음)", sorted(fr) == ["master", "worker"], fr)
+    # m6b — 건너뜀만 계속 → 상한에서 보류로 끝(시도로 넘어가 강등되지 않음) · 회차 수 = 건너뜀 상한
+    n, fr, j, logs, m = run(tmp, "m6b", [skipped("master")])
+    check("m6b 건너뜀 상한 = 보류로 끝(fresh 0 · 회차 = SPAWN_RETRIES+1)", fr == [] and held(j, "master") and n == m.SPAWN_RETRIES + 1,
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    if fails:
+        print("FAIL 합계 %d: %s" % (len(fails), fails))
+        sys.exit(1)
+    print("WIN-RESUME-A-PHOENIX-LOOP-OK")
+
+
+if __name__ == "__main__":
+    main()

@@ -2780,6 +2780,9 @@ def spawn_production(socket, pending_roles, include_master=False, cwd=None, unit
             "restore_role_lines": restore_role_lines(streams),
             # ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓓⓔ) 기동 줄이 온전히 들어가지 않은 표지(Rust B1 ② · ②′ 의 stderr) — 절단 전 전량에서.
             "launch_line_damaged": any(m in streams for m in LAUNCH_LINE_DAMAGE_MARKS),
+            # ★(codex 1R MAJOR 5) 이 결과는 운영 `cys restore` 의 출력을 실제로 읽은 것이다 — 그 역할 줄이 없으면(그 역할 전에 시간초과)
+            #   「미확인」 이지 「판정 재료 없음 = 종전 셈법」 이 아니다. 이 표지가 없는 결과(시험 대역 · 스텁)만 종전 셈법을 쓴다.
+            "restore_lines_observed": True,
             # ★seatkeep-t1(codex 1R M1): 대화 임대 거절 줄도 `out` 800자 절단 **전** 전량에서 뽑는다.
             "lease_refused": _lease_refusals(streams)}
 
@@ -3897,7 +3900,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     attempt = 0
     intact_tries = {}   # ★B2 ⓔ 역할 → 원래 대화로 온전히 기동된 회차 수
     skip_rounds = 0     # ★B2 ⓓ 시도로 세지 않은 회차 수(상한 = SPAWN_RETRIES · 무한 대기 없음)
-    kind_seen = set()   # ★B2 ⓔ 운영 `cys restore` 출력으로 회차 종류를 본 역할(스텁 하네스 = 출력 없음 → ⓔ 미적용 · 종전)
+    kind_seen = set()   # ★B2 ⓔ 운영 `cys restore` 출력으로 회차 종류를 본 역할(★codex 1R MAJOR 5: 줄 결측도 운영이면 봄 · 운영 표지 없는 스텁만 ⓔ 미적용)
     # ★R3-2: `cys restore` 상한의 재료 — 회차마다 직전 생존 관측으로 단위 수를 다시 센다(재시도 회차는 침식된
     #   topology 를 읽으므로 단위가 준다). 한 번이라도 상한에 걸리면(rc=124) 이후 회차는 종전 90s(행 의심).
     _units_view = live
@@ -4036,8 +4039,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 else:
                     still.append(role)
                     _kind = restore_attempt_kind((res.get("restore_role_lines") or {}).get(role), res.get("launch_line_damaged"))
-                    # ★B2 ⓓⓔ 판정 재료 = 운영 `cys restore` 의 그 역할 줄이 실제로 있을 때만(줄이 없는 출력 · 스텁 = 종전 셈법)
-                    if (res.get("restore_role_lines") or {}).get(role) is not None:
+                    # ★B2 ⓓⓔ 판정 재료 = 운영 `cys restore` 출력(★codex 1R MAJOR 5: 그 역할 줄이 없어도 = 미확인 · 기동 0 회차로 본다) ·
+                    #   스텁 예외 = 운영 표지(restore_lines_observed)도 그 역할 줄도 없는 대역만 종전 셈법.
+                    if res.get("restore_lines_observed") or (res.get("restore_role_lines") or {}).get(role) is not None:
                         _kinds[role] = _kind
                         kind_seen.add(role)
                         if _kind == "intact":

@@ -17134,6 +17134,48 @@ fn launch_failure_streak(prev: u32, confirmed_now: bool) -> u32 {
     }
 }
 
+/// ★(B1 ②) 잘린 기동 줄을 다시 치는 상한(같은 좌석 · 같은 줄).
+const LAUNCH_RETYPE_MAX: u32 = 1;
+/// ★(B1 ②) 앞에서 빠졌다고 볼 글자 수 상한 — 실물 = 1자(「laude」). 더 많이 빠진 줄은 다른 이름일 수 있어 다시 치지 않는다.
+const LAUNCH_MANGLE_MAX_DROP: usize = 3;
+/// ★(B1 ①) 셸 프롬프트 정착 대기 상한(밀리초) · 폴링 간격.
+const SHELL_SETTLE_BUDGET_MS: u64 = if cfg!(windows) { 10_000 } else { 5_000 };
+const SHELL_SETTLE_TICK_MS: u64 = 250;
+
+/// ★(B1 ②) 순수 — 화면의 마지막 기동 에코가 **보낸 줄의 앞 1~[`LAUNCH_MANGLE_MAX_DROP`]자가 빠진 꼴**인가.
+/// 온전한 에코(앞 16자)가 화면 어디에든 있으면 거짓(잘림이 아니다) · 잘린 꼴의 앞 16자가 줄바꿈을 무시하고 나오면 참.
+/// 셸 오류(명령 없음)와 함께 쓰인다 — 잘린 이름은 셸이 모르는 이름이라 아무것도 실행되지 않았다.
+fn launch_echo_mangled(screen: &str, launch_line: &str) -> bool {
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let joined: String = screen.chars().filter(|&c| c != '\n').collect();
+    let has = |from: usize| {
+        let probe: String = line.iter().skip(from).take(16).collect();
+        probe.chars().count() == 16 && joined.contains(&probe)
+    };
+    if line.len() < 16 + LAUNCH_MANGLE_MAX_DROP || has(0) {
+        return false;
+    }
+    (1..=LAUNCH_MANGLE_MAX_DROP).any(has)
+}
+
+/// ★(B1 ①) 셸 프롬프트가 보이고 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 [`SHELL_SETTLE_BUDGET_MS`]).
+/// 판정 = [`screen_tail_is_shell_prompt_on`](끝문자 규칙 · 윈 `PS …>`) ∧ 직전 틱과 같은 화면. 화면을 못 읽거나 상한이면 그대로 돌아간다
+/// (종전 동작 = 즉시 침 · 잘린 줄은 ②가 다시 친다).
+fn wait_shell_prompt_settled(sid: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(SHELL_SETTLE_BUDGET_MS);
+    let mut prev: Option<String> = None;
+    while std::time::Instant::now() < deadline {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return };
+        let text = r["text"].as_str().unwrap_or("").to_string();
+        if screen_tail_is_shell_prompt_on(&text, cfg!(windows)) && prev.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        prev = Some(text);
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+    eprintln!("[launch-agent] {} 셸 프롬프트 정착 미관측({}ms) — 종전대로 기동 줄을 친다", surface_ref(sid), SHELL_SETTLE_BUDGET_MS);
+}
+
 /// (T2) 화면에서 기동 명령 에코(보낸 줄의 앞 16자)가 **마지막으로** 나온 줄의 다음 줄부터 — 없으면 화면 전체.
 /// 에코 위 = 기동 이전 화면(재사용 좌석의 옛 TUI 잔상). 에코가 화면 밖으로 밀렸으면 잔상도 함께 밀렸다.
 /// 탐색은 **줄바꿈을 무시**한다(agy 3R #2): 긴 프롬프트 뒤 에코가 그리드 폭에서 접히면 16자가 두 행에 걸친다.
@@ -18235,6 +18277,10 @@ fn boot_agent_on_surface(
         }
     }
     let (send, _send_env) = render_launch(&cmd, &env_pairs);
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ①) 셸이 입력 줄을 준비하기 전에 기동 줄을 치지 않는다 — 윈 12-17 08:24 좌석 13:
+    //   새 PowerShell 에 친 「claude …」 의 첫 글자가 빠져 「laude …」 로 실행됐다(잘 뜬 좌석에도 명령 다시 그려짐 흔적 = PSReadLine 초기화).
+    //   셸 프롬프트 모양 ∧ 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 = 윈 10초 · 그 밖 5초 · 넘으면 종전대로 진행 — ②가 지킨다).
+    wait_shell_prompt_settled(sid);
     // ★(W2 · B4) **기동 send 직전 line_count 스냅샷** — readiness 판정의 시간 귀속 기준선.
     //
     // 종전 판정은 화면 **전체**를 봤다. claude 의 ready_marker 는 `❯`(agents.json)이고 그건
@@ -18245,7 +18291,7 @@ fn boot_agent_on_surface(
     // ★개수 비교 구현 금지(브리프 명문): "마커 개수가 늘었나"로 구현하면 TUI 재드로우가 개수를
     //   흔들어 **영구 오부정**이 되고, T-0147-4 이후 롤백 close 가 실제로 성공하므로 그 오부정은
     //   **건강한 surface 를 실제로 닫는다**. 그래서 개수가 아니라 '커서 이후 출현'으로 판정한다.
-    let since_line: u64 = fetch_surfaces()
+    let mut since_line: u64 = fetch_surfaces()
         .iter()
         .find(|s| s["surface_id"].as_u64() == Some(sid))
         .and_then(|s| s["line_count"].as_u64())
@@ -18437,6 +18483,8 @@ fn boot_agent_on_surface(
     let trust_re: Option<regex::Regex> = trust_prompt_regex(&spec);
     // (T2 · agy 3R #1) 기동 실패 확증이 연속으로 선 틱 수 — `LAUNCH_FAILURE_CONFIRM_TICKS` 에 닿아야 닫는다.
     let mut failure_streak: u32 = 0;
+    // ★(B1 ②) 잘린 기동 줄을 같은 좌석·같은 대화로 다시 친 횟수(상한 [`LAUNCH_RETYPE_MAX`]).
+    let mut retyped: u32 = 0;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(BUDGET_TICK_MS));
         // 화면(vt100 그리드) — 사람이 보는 현재 상태. 잔존 프롬프트도 여기 남는다.
@@ -18469,6 +18517,34 @@ fn boot_agent_on_surface(
         let confirmed_now = screen_shows_launch_failure(&delta_flat)
             && launch_failure_confirmed(text, &send, surface_agent_alive(sid));
         failure_streak = launch_failure_streak(failure_streak, confirmed_now);
+        if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS && retyped < LAUNCH_RETYPE_MAX && launch_echo_mangled(text, &send) {
+            // ★(B1 ②) 실패의 정체가 「앞 글자가 빠진 기동 줄」(셸이 그 이름을 모른다 = 아무것도 실행되지 않았다)이면 좌석을 닫지 않고
+            //   **같은 줄(같은 --resume id)** 을 한 번 더 친다. 새 대화로 내리기 전에 원래 대화로 온전한 시도를 한 번은 한다(master#af4201de).
+            //   잘린 줄이 아닌 실패(진짜 명령 오류·claude 사망)는 종전대로 아래 LaunchFailed.
+            retyped += 1;
+            eprintln!(
+                "[launch-agent] {} 기동 줄이 잘려 들어갔다(셸: 명령 없음) — 같은 줄을 다시 친다({retyped}/{LAUNCH_RETYPE_MAX})",
+                surface_ref(sid)
+            );
+            wait_shell_prompt_settled(sid);
+            since_line = fetch_surfaces()
+                .iter()
+                .find(|s| s["surface_id"].as_u64() == Some(sid))
+                .and_then(|s| s["line_count"].as_u64())
+                .unwrap_or(since_line);
+            if effective_resume {
+                lease_confirm_enter(role, agent, session_id, sid)?;
+            }
+            authoritative_paste_settled(
+                |p| request("surface.send_text", p),
+                json!({"surface_id": sid, "text": send, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+            )
+            .map_err(tag_launch_write)?;
+            request("surface.send_key", json!({"surface_id": sid, "key": "Return", "authoritative": true}))
+                .map_err(tag_launch_write)?;
+            failure_streak = 0;
+            continue;
+        }
         if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS {
             // ★(U-11) 화면이 기동 실패를 **확증**한 유일한 지점 — 종전 귀결(close)을 그대로
             //   유지한다. 보류로 흐르면 안 된다: 여기서 보류하면 진짜 실패 좌석이 역할을 쥔 채
@@ -62581,3 +62657,8 @@ use session_lease_cli::*;
 #[cfg(test)]
 #[path = "../session_lease_cli_tests.rs"]
 mod session_lease_cli_tests;
+
+// TICKET=cysr-1124-win-resume-1217: B1·B2 시험(별도 파일).
+#[cfg(test)]
+#[path = "../win_resume_b_tests.rs"]
+mod win_resume_b_tests;

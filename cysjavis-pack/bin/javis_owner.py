@@ -37,6 +37,10 @@ import time
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+try:
+    import javis_lock as _lock        # 1124: 윈 일시 거부(5·32·33) 되풀이 공용 교체 · 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 RULE_PREFIX = "owner-rule-"
 RULE_TYPE = "feedback"
@@ -115,7 +119,7 @@ def _atomic_write(path, text):
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
     except BaseException:
         try:
             os.unlink(tmp)

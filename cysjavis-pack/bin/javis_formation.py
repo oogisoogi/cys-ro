@@ -1269,6 +1269,11 @@ def onboard_arm(socket, dept, spec_b64, now=None):
         return None
 
 
+def _onboard_replace_tries():
+    """_onboard_update 의 바깥 교체 시도 수 — 공용 되풀이(javis_lock)가 있으면 1 · 없으면(팩 스큐) 종전 3(1124 ㉡)."""
+    return 1 if _lock is not None else 3
+
+
 def _onboard_update(path, fn):
     """무장 기록 read-modify-write(짧은 쓰기 잠금 · 유계 2s). fn(rec) 가 반환한 값을 돌려준다 · 잠금·IO 실패는 None.
     ★교체(os.replace)는 3회까지 다시 시도한다 — Windows 는 다른 프로세스(백신 검사 등)가 파일을 잠깐 열어 두면 교체가
@@ -1280,12 +1285,15 @@ def _onboard_update(path, fn):
             if not rec:
                 return None
             out = fn(rec)
-            for i in range(3):
+            # 1124(master#15d51b68 ㉡): javis_lock 이 있으면 _replace_state_obj 가 이미 윈 일시 거부를 되풀이(≈3초)한다 —
+            #   바깥에서 3번 더 감싸면 이 쓰기 잠금을 ≈9.6초 쥐어 다른 writer 가 대기 상한(STATE_WRITE_LOCK_WAIT_SEC)을 넘긴다.
+            tries = _onboard_replace_tries()
+            for i in range(tries):
                 try:
                     _replace_state_obj(path, rec)
                     break
                 except OSError:
-                    if i == 2:
+                    if i == tries - 1:
                         raise
                     time.sleep(0.2)
             return out

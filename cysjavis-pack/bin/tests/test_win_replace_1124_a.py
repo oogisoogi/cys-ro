@@ -236,5 +236,44 @@ class F_FormationReplaceStateObj(_Inject):
         self.assertIs(getattr(javis_formation, "_lock", None), sys.modules["javis_lock"])
 
 
+class F2_OnboardUpdateHoldsLockBriefly(unittest.TestCase):
+    """master#15d51b68 ㉡: _onboard_update 의 바깥 되풀이가 공용 되풀이(≈3초)를 3번 감싸 쓰기 잠금을 ≈9.6초 쥐던 부작용.
+    javis_lock 이 있으면 교체는 _replace_state_obj 안에서 이미 되풀이되므로 바깥은 1회 · 없으면(팩 스큐) 종전 3회."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="w1124ra2-")
+        self.path = os.path.join(self.tmp, "onboard", "x.json")
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"sent": {}}, f)
+        self.saved = (javis_formation._replace_state_obj, javis_formation._lock)
+        self.calls = 0
+
+        def boom(path, obj):
+            self.calls += 1
+            raise PermissionError(13, "끝내 거부(공용 되풀이 소진 흉내)")
+        javis_formation._replace_state_obj = boom
+
+    def tearDown(self):
+        javis_formation._replace_state_obj, javis_formation._lock = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_with_shared_retry_outer_loop_is_single(self):
+        javis_formation._lock = javis_lock
+        out = javis_formation._onboard_update(self.path, lambda rec: "ok")
+        self.assertIsNone(out, "교체 실패 = None(종전 계약)")
+        self.assertEqual(self.calls, 1, "공용 되풀이가 있으면 바깥에서 또 되풀이하지 않는다(잠금을 길게 쥐지 않게)")
+
+    def test_without_shared_retry_outer_loop_keeps_three(self):
+        javis_formation._lock = None
+        javis_formation.time.sleep, real_sleep = (lambda s: None), javis_formation.time.sleep
+        try:
+            out = javis_formation._onboard_update(self.path, lambda rec: "ok")
+        finally:
+            javis_formation.time.sleep = real_sleep
+        self.assertIsNone(out)
+        self.assertEqual(self.calls, 3, "팩 스큐(javis_lock 없음) = 종전 3회")
+
+
 if __name__ == "__main__":
     unittest.main()

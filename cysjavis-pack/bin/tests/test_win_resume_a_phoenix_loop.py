@@ -42,7 +42,7 @@ def skipped(role):
     return "· %s: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)" % role
 
 
-def run(tmp, tag, rounds, observed=True, roles=("master",), newbin=True):
+def run(tmp, tag, rounds, observed=True, roles=("master",), newbin=True, revive_at=None):
     """rounds = 회차별 `cys restore` 출력(마지막 것이 그 뒤로 반복). 반환 = (restore 호출 수, fresh 역할 목록, 저널, 로그)."""
     d = tempfile.mkdtemp(prefix=tag + "-", dir=tmp)
     m = load(d, tag)
@@ -75,6 +75,9 @@ def run(tmp, tag, rounds, observed=True, roles=("master",), newbin=True):
     def _restore(s, need, include_master=False, cwd=None, **_kw):
         out = rounds[min(st["n"], len(rounds) - 1)]
         st["n"] += 1
+        for _r, _k in (revive_at or {}).items():   # 그 회차의 일괄 restore 가 그 역할을 살림(역할 필터 없는 운영 restore 흉내)
+            if st["n"] == _k:
+                st["live"][_r] = [{"surface": "surface:7%d" % _k, "pid": None, "exited": False, "agent_alive": True, "seat": "occupied"}]
         r = {"rc": 1, "out": out[:800], "fresh_observed": [], "restore_role_lines": m.restore_role_lines(out),
              "launch_line_damaged": False}
         if observed:
@@ -131,6 +134,15 @@ def main():
     n, fr, j, logs, m = run(tmp, "m6b", [skipped("master")])
     check("m6b 건너뜀 상한 = 보류로 끝(fresh 0 · 회차 = SPAWN_RETRIES+1)", fr == [] and held(j, "master") and n == m.SPAWN_RETRIES + 1,
           "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # R2 — (codex A-1R MAJOR 2) 소진 뒤 다른 역할 회차의 일괄 restore 로 살아난 역할은 새 대화로 내리지 않는다
+    ok_w = "· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"  # 살아난 회차 = 기동 실패 줄 없음(실물 꼴)
+    rounds = ([skipped("master") + "\n" + returned("worker")] * 2 + [returned("master") + "\n" + returned("worker")] * 2
+              + [returned("master") + "\n" + ok_w])
+    n, fr, j, logs, m = run(tmp, "r2", rounds, roles=("master", "worker"), revive_at={"worker": 5})
+    check("R2 소진 뒤 늦게 살아난 역할은 fresh 하지 않는다(master 만)", fr == ["master"], "restore=%d fresh=%s" % (n, fr))
+    # R3 — (codex A-1R MAJOR 3) 능력 조회 불가(None) 는 옛 바이너리가 아니다 = 새 셈법(건너뜀 상한 = 보류)
+    n, fr, j, logs, m = run(tmp, "r3", [skipped("master")], newbin=None)
+    check("R3 능력 조회 불가 = 새 셈법(보류 · fresh 0)", fr == [] and held(j, "master"), "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
     # L — 옛 바이너리(증거 줄 토큰 없음 · master#62a0cb79): 건너뜀 꼴 출력이어도 1.1.23 셈법 = 매 회차 시도 · 소진 뒤 강등(좌석이 돌아온다)
     n, fr, j, logs, m = run(tmp, "lg", [skipped("master")], newbin=False)
     check("L 옛 바이너리 = 1.1.23 셈법(회차 SPAWN_RETRIES+1 · 강등 1 · 보류 없음)",

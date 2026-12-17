@@ -2877,16 +2877,20 @@ _LAUNCH_MARK_CACHE = {}
 
 
 def restore_emits_launch_mark(socket=None):
-    """이 기계의 `cys restore` 가 역할별 Return 증거 줄을 찍는가 — `--help` 능력 토큰 실측(1회 캐시 · 판 번호 비교 아님).
-    측정 실패(cys 부재·타임아웃·rc≠0)는 **모름 = 옛 바이너리**로 접는다(1.1.23 셈법 = 종전 동작 · 새 판정을 모르는 바이너리에 걸지 않는다)."""
+    """이 기계의 `cys restore` 가 역할별 Return 증거 줄을 찍는가 — `--help` 능력 토큰 실측(판 번호 비교 아님). 세 값:
+    True = 토큰 있음(새 셈법) · False = **도움말을 성공적으로 읽었는데 토큰 없음**(옛 바이너리 = 1.1.23 셈법) ·
+    None = 조회 불가(cys 부재·타임아웃·예외·rc≠0) — 옛 바이너리로 **확정하지 않는다**(★codex A-1R MAJOR 3: 시간초과 한 번이 M4·M5 보호를
+    풀어 온전한 시도 0회로 강등됐다) · 캐시도 하지 않는다(일시 실패를 굳히지 않음). 확정 값(True/False)만 1회 캐시."""
     key = socket or ""
     if key in _LAUNCH_MARK_CACHE:
         return _LAUNCH_MARK_CACHE[key]
     try:
         r = cys("restore", "--help", socket=socket, timeout=10)
-        ok = r.returncode == 0 and RESTORE_LAUNCH_MARK_TOKEN in ((r.stdout or "") + (r.stderr or ""))
     except Exception:
-        ok = False
+        return None
+    if r.returncode != 0:
+        return None
+    ok = RESTORE_LAUNCH_MARK_TOKEN in ((r.stdout or "") + (r.stderr or ""))
     _LAUNCH_MARK_CACHE[key] = ok
     return ok
 
@@ -3932,7 +3936,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     _restore_hang = False
     miss_why = {}  # ★(1.1.18 · cysr-1118u-debug) 역할 → 마지막 부활 미달 사유(관측 전용 · fresh 강등 줄·저널에 싣는다)
     # ★(master#62a0cb79) 증거 줄 능력 토큰이 없는 바이너리 = 1.1.23 셈법(회차 종류를 보지 않음 · 매 회차 시도 · ⓔ 보류 없음 · 소진 뒤 강등).
-    _legacy_kinds = (not stub) and not restore_emits_launch_mark(socket)
+    _failed_now = set()  # 회차마다 덮어씀 — 루프 뒤 늦은 부활 재관측이 마지막 회차 값을 본다
+    _legacy_kinds = (not stub) and restore_emits_launch_mark(socket) is False   # 조회 불가(None) = 옛 바이너리 아님(codex A-1R MAJOR 3)
     if _legacy_kinds:
         log("★옛 바이너리(cys restore --help 에 %r 토큰 없음 · 역할별 Return 증거 줄을 안 찍음) — 1.1.23 셈법(B2 ⓓⓔ 미적용) · 강등 판정은 종전"
             % RESTORE_LAUNCH_MARK_TOKEN)
@@ -4111,6 +4116,27 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             backoff = SPAWN_BACKOFF * min(attempt, SPAWN_RETRIES + 1)  # 회차마다 증가(경합 완화 · 상한)
             log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (need, attempt, backoff))
             time.sleep(backoff)
+    # ★(codex A-1R MAJOR 2) 운영 `cys restore` 는 역할 필터 없이 돈다 — 먼저 소진·건너뜀 상한으로 빠진 역할이 **다른 역할의 뒤 회차**에서 살아났을 수 있다.
+    #   새 대화로 내리거나 보류로 적기 **직전**에 최신 생존을 다시 보고, 살아난 좌석은 그대로 채택한다(새 대화 강등 0).
+    if (exhausted or skip_held) and not stub:
+        _late = live_role_surfaces(socket)
+        for _r in list(exhausted) + list(skip_held):
+            if _r in _failed_now:
+                continue  # 마지막 회차 출력에 그 역할 「기동 실패」 = 다른 경로가 만든 빈 좌석일 수 있다(루프 안 부활 판정과 같은 조건 · v115 A4)
+            _alive = [x for x in _late.get(_r, []) if (not x["exited"]) and x.get("agent_alive") is True and x.get("seat") != "empty"]
+            if not _alive:
+                continue
+            _ref = _alive[0]["surface"]
+            role_surface[_r] = _ref
+            j["roles"].setdefault(_r, {"stages": {}})["surface"] = _ref
+            j["roles"][_r]["expected_sid"] = entries.get(_r, {}).get("session_id", "")
+            for _k in ("fresh_expected", "fresh_reason", "fresh_fallback", "fresh_pre_dir", "fresh_pre_sids", "fresh_evidence", "poison_why"):
+                j["roles"][_r].pop(_k, None)
+            mark_stage(j, _r, "spawn", True, "cys restore → %s (소진·상한 뒤 다른 역할 회차에서 부활 · 늦은 채택)" % _ref)
+            jevent(j, _r, "spawn", "late_revival", "소진·상한 뒤 부활 관측 — 새 대화 강등 없이 채택(codex A-1R MAJOR 2)")
+            log("★늦은 부활 %s: %s — 새 대화로 내리지 않고 채택" % (_r, _ref))
+            exhausted = [x for x in exhausted if x != _r]
+            skip_held = [x for x in skip_held if x != _r]
     # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)
     need = exhausted + [r for r in need if r not in exhausted]
     for _r in skip_held:

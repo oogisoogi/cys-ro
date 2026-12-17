@@ -8707,11 +8707,16 @@ def h_auth_selfloop():
     #   no `*_tests.rs` file declared from production code (that would put a "test" file's calls
     #   into production unseen).
     cysd_dir = os.path.join(REPO_DIR, "src", "bin", "cysd")
-    sources = {f: _read(os.path.join(cysd_dir, f))
-               for f in sorted(os.listdir(cysd_dir)) if f.endswith(".rs")}
-    nested = sorted(os.path.relpath(os.path.join(r, f), cysd_dir) for r, _d, fs in os.walk(cysd_dir)
-                    if r != cysd_dir for f in fs if f.endswith(".rs"))
-    need(not nested, "src/bin/cysd 아래 하위 폴더의 Rust 파일은 이 스캔이 읽지 않는다(%s) — 스캔을 넓혀라" % nested)
+    # ★(1.1.24 통합 · TICKET=cysr-1124-integ2-1217) 하위 폴더까지 읽는다 — exec-hold 가 `schedule/overlap_red_tests.rs` 를 더해
+    #   종전 「하위 폴더는 이 스캔이 못 읽는다 — 스캔을 넓혀라」 가 붉어졌다. 키 = cysd 기준 상대 경로(최상위 파일은 종전과 같은 이름).
+    sources = {}
+    for r, _d, fs in os.walk(cysd_dir):
+        for f in sorted(fs):
+            if f.endswith(".rs"):
+                rel = os.path.relpath(os.path.join(r, f), cysd_dir).replace(os.sep, "/")
+                sources[rel] = _read(os.path.join(r, f))
+    nested = sorted(n for n in sources if "/" in n)
+    notes.append("cysd 스캔 = %d 파일(하위 폴더 %s)" % (len(sources), nested or "없음"))
 
     def _breaches(v):
         out = []
@@ -10445,7 +10450,8 @@ def _cysd_spawn_sites(sources):
     declared = []
     for name in sorted(f for f in sources if f.endswith("_tests.rs")):
         # `mod x_tests;`, or any production string naming the file: `include!("x_tests.rs")`, `#[path = "x_tests.rs"]`
-        rx = re.compile(r"\bmod\s+%s\s*[;{]|\"(?:[^\"\n]*[/\\\\])?%s\"" % (re.escape(name[:-3]), re.escape(name)))
+        base = name.rsplit("/", 1)[-1]   # 하위 폴더 파일(schedule/x_tests.rs)도 선언은 `mod x_tests;` 꼴
+        rx = re.compile(r"\bmod\s+%s\s*[;{]|\"(?:[^\"\n]*[/\\\\])?%s\"" % (re.escape(base[:-3]), re.escape(base)))
         declared += ["%s (in %s)" % (name, f) for f, text in sorted(decl_view.items()) if rx.search(text)]
     calls, wrapper = {}, {}
     for name, text in sorted(prod.items()):

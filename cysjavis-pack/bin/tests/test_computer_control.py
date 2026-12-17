@@ -2072,6 +2072,7 @@ class TestReadErr1124(Base):
         self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
         self._same(p, before)
         self.assertFalse(os.path.exists(os.path.join(self.state, "grants.json")), "「빼라」 한 결정을 못 읽고 가져감")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "scan.json")), "실패인데 새 scan 을 씀(codex r1)")
 
     def test_adopt_keeps_unreadable_grants(self):
         self.set_probes(sc=False)

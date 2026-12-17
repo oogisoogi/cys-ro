@@ -1841,13 +1841,14 @@ def cmd_remember(a):
 def cmd_adopt(a):
     """기본값 = 마스터가 먼저 정하고 보고(박사님 10-26 21:5x). 지금 바로 맡을 수 있는 칸은 묻지 않고 장부에 올리고
     「이렇게 했습니다 · 다르면 말씀」으로 보고 · 손 칸은 안내 제안 · 사용자가 전에 「빼라」 한 항목(take:<ID> = deny)은 가져오지 않는다."""
+    # 못 읽으면 「빼라」 한 항목을 다시 가져가지 않게 실패 — scan.json 을 쓰기 전에 읽는다(codex r1: 실패인데 새 scan 이 남지 않게)
+    dec = load_decisions(for_write=True)["items"]
+    g = load_grants(for_write=True)
     plat = platform()
     items = number_items(build_items(plat, _project()))
     scan_id = "s" + os.urandom(4).hex()
     _write_json(_p("scan.json"), {"ts": _now(), "at": _iso(), "platform": plat, "measured_on": MEASURED_ON,
                                   "scan_id": scan_id, "project": os.path.realpath(_project()), "items": items})
-    dec = load_decisions(for_write=True)["items"]      # 못 읽으면 「빼라」 한 항목을 다시 가져가지 않게 실패
-    g = load_grants(for_write=True)
     took, skipped, hand, nope, auto = [], [], [], [], False
     for it in items:
         mids = [m for m, _t in (it.get("members") or [[it["id"], it["title"]]])]

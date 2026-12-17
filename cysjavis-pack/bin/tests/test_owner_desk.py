@@ -915,6 +915,16 @@ class R12ReadErr1124(Base):
         self.assertEqual((rc, res.get("reason")), (1, "state_unreadable"), res)
         self.assertEqual(_bytes(cp), before, "못 읽은 설정을 덮음")
 
+    def test_todo_done_does_not_ignore_unreadable_config(self):
+        """codex r1: 끝 표시가 못 읽은 설정을 기본값(전역 알림 끔)으로 따라 알림 의무 없이 done 을 쓰면 안 된다."""
+        self.tool("todo", "add", "--what", "첫 일")
+        self.tool("notify", "set", "--all-done", "on")
+        tp, cp = os.path.join(self._odir(), "todo.json"), os.path.join(self._odir(), "config.json")
+        before = _bytes(tp)
+        rc, res = self._main(["todo", "done", "1", "--evidence", "끝냄"], deny=cp)
+        self.assertEqual((rc, res.get("reason")), (1, "state_unreadable"), res)
+        self.assertEqual(_bytes(tp), before, "설정을 못 읽었는데 끝 표시를 씀")
+
     def test_prompt_hook_keeps_unreadable_carry(self):
         carry = os.path.join(self._odir(), "carry", "7.json")
         self._write(carry, {"items": [{"k": "second", "text": "앞 턴 다시 보기"}]})

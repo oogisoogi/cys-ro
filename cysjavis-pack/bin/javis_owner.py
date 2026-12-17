@@ -254,8 +254,10 @@ def _config_path():
     return os.path.join(owner_dir(), "config.json")
 
 
-def config():
-    c = _load_json(_config_path(), {})
+def config(for_write=False):
+    """for_write=True = 그 설정을 따라 원장을 쓰는 쪽(끝 표시의 알림 의무 · 이월 정산) — 못 읽으면 StateUnreadable
+    (기본값으로 접어 오너가 정한 알림·자기 점검 설정을 어긴 채 기록하지 않게 · 1124 readerr codex r1)."""
+    c = (_load_json_for_write if for_write else _load_json)(_config_path(), {})
     for k, v in CONFIG_DEFAULTS.items():
         c.setdefault(k, v)
     return c
@@ -449,7 +451,7 @@ def todo_done(tid, evidence):
     evidence = clean(evidence)
     if not evidence:
         return {"ok": False, "say": "끝 표시에는 근거 한 줄이 필요해요(무엇을 했는지)."}
-    c = config()
+    c = config(for_write=True)
     holder = {}
 
     def f(data):
@@ -876,7 +878,7 @@ def settle_turn(turn):
     rms = [e.get("text", "") for e in ev if e.get("op") == "rule.remove"]
     if rms and not turn.get("removed_shown"):
         items += [{"k": "removed", "text": x} for x in rms]
-    if config()["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
+    if config(for_write=True)["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
         items.append({"k": "second", "text": turn.get("prompt_excerpt", "")})
     _save_carry(items)
     turn["settled"] = True

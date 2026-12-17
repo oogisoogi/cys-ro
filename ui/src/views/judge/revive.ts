@@ -119,7 +119,7 @@ export type ReviveSit =
   | { kind: "unknown" }
   | { kind: "none" } // 새 설치 · 마스터 준비 중(§9-3 — 「마스터 좌석 없음」만으로 꺼짐이라 하지 않음)
   | { kind: "ok" }
-  | { kind: "gate"; sid: number } // §6-3
+  | { kind: "gate"; sid: number; waiting?: "input" } // §6-3 · (1.1.24 ㉢) waiting=input = 첫 기동 관문 창을 본 적 없는 표지(입력창 대기)
   | { kind: "idle"; sid: number } // §6-1
   | { kind: "login"; sid: number; rule: string } // (BA1) 다시 로그인 필요
   | { kind: "limited"; sid: number; resetsAt: number | null } // (BA1) 사용 한도 · 리셋 ms(모름 = null)
@@ -140,6 +140,17 @@ export function emptySeatEvidence(m: MasterRow | null | undefined): boolean {
   return neverStartedEvidence(m) || vacantNoMetaEvidence(m);
 }
 
+/** (1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢) 표지가 「첫 기동 관문 창」 이 아니라 **claude 입력창 대기**인가(순수).
+ *  부트가 30초 안에 빈 입력창을 못 봐 찍은 표지(claude_input_not_ready) — 이어진 대화(되살리기)에서 생긴다(윈 1.1.23 16:19: 쌓인 글을 처리하던 master).
+ *  데몬이 준비된 입력창을 보면 스스로 지운다(cysd gate_release). 30분 뒤 wire 는 gate_pending_stale 이고 원래 id 는 stale_of 에 있다 — 없으면(옛 데몬) 모름 = 아님. */
+export const GATE_INPUT_WAIT = "claude_input_not_ready";
+export function gateIsInputWait(gp: unknown): boolean {
+  if (!gp || typeof gp !== "object") return false;
+  const g = gp as { gate?: unknown; stale_of?: unknown };
+  const id = g.gate === "gate_pending_stale" ? g.stale_of : g.gate;
+  return id === GATE_INPUT_WAIT;
+}
+
 /** 지금 마스터 사정 하나(순수). 조건마다 한 줄 = 뮤턴트 시험 단위. */
 export function reviveSituation(f: ReviveFacts): ReviveSit {
   const m = f.master;
@@ -150,7 +161,7 @@ export function reviveSituation(f: ReviveFacts): ReviveSit {
     if (f.seenBefore || f.goneMark) return { kind: "down", down: "vacant", axis: "vacant", sid: null };
     return { kind: "none" };
   }
-  if (m.gate_pending !== null && m.gate_pending !== undefined) return { kind: "gate", sid: m.surface_id };
+  if (m.gate_pending !== null && m.gate_pending !== undefined) return gateIsInputWait(m.gate_pending) ? { kind: "gate", sid: m.surface_id, waiting: "input" } : { kind: "gate", sid: m.surface_id };
   const sid = m.surface_id;
   // 이 좌석의 deadman — 그 뒤 에이전트가 살아 보이면(되살아남) 낡은 사건이다. 창이 살아 있는데 gone/exited 사건 = 낡음.
   const d = f.dead && f.dead.sid === sid && m.agent_alive !== true ? f.dead.axis : null;
@@ -326,6 +337,8 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
     case "rest":
       break;
   }
+  // (1.1.24 ㉢) 입력창 대기 표지 = 처음 켜짐도 아니고 사람이 답할 창도 없다 — 사실대로(데몬이 준비를 보면 스스로 풀고 붙잡힌 말이 나간다).
+  if (sit.kind === "gate" && sit.waiting === "input") return { key: "gate", tone: "wait", title: "마스터 입력창이 준비되기를 기다려요.", body: "준비되면 보낸 말이 저절로 전해져요. 급하면 작업 화면의 마스터 창에 바로 쓰셔도 돼요.", buttons: ["work"] };
   if (sit.kind === "gate") return { key: "gate", tone: "wait", title: "마스터가 처음 켜지며 확인을 기다려요.", body: "작업 화면의 마스터 창에서 답해 주세요.", buttons: ["gate_answer"] };
   if (sit.kind === "login" || sit.kind === "limited") return stallBand(sit, now);
   if (sit.kind === "idle") return { key: "idle", tone: "err", title: "마스터가 한동안 조용해요.", body: "보낸 말은 깨어나면 차례대로 전달돼요.", buttons: ["wake"] };

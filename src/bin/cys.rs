@@ -19026,7 +19026,7 @@ fn record_boot_submit(sid: u64, state: SubmitProbe, resubmitted: bool) {
 /// claude 입력창 대기 상한(초) — 근거는 호출부 주석(2-b).
 const BUDGET_INPUT_READY_SECS: u64 = 30;
 /// 입력창 미실측으로 주입을 보류한 좌석의 관문 id(표식·처방에 실린다).
-const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+const GATE_ID_INPUT_NOT_READY: &str = cys::GATE_ID_INPUT_NOT_READY;
 
 /// claude 빈 입력창이 실측될 때까지 기다린다(순수 제어 흐름 · 시험이 IO 를 갈아 끼운다).
 /// 참 = 입력창이 비어 입력을 받는다(`input_line_empty == Some(true)`) · 거짓 = 상한 안에 못 봤다.

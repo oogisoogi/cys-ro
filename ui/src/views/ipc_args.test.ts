@@ -294,9 +294,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   ★옮긴 근거 19(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 1 b2410b405 · handlers ed8d5459… → bdd9c667c35289a4… · state.rs 그대로 · e423723b4 대비 +4/-2):
   //   · 바뀐 것 = surface.read_text 전체 화면 응답이 cursor_left_view(커서 왼쪽 글자 + 논리 줄 잘림 표지)를 써서 `cursor_left_clipped` 칸을 더 싣는다(읽기 전용) ·
   //     사라진 함수 0 · 쓰기 부름 0 · `git diff e423723b4 HEAD -- handlers.rs` = 그 6줄뿐 → 사람 쓰기 길(direct_agent_intent · surface.send_text 갈래) 무접촉.
+  //   ★옮긴 근거 23(TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢ · state.rs aee5637d… → b68e6614f0980699… · handlers 그대로 · +11/-8):
+  //   · 바뀐 것 = Surface::gate_pending_wire 의 만료(stale) 갈래 한 덩이뿐 — 만료 표지 JSON 에 원래 관문 id 를 `stale_of` 곁 키로 더 싣는다(읽기 전용 직렬화 ·
+  //     술어 "object 인가" 그대로 · 쓰기 부름 0) · `git diff -- state.rs` = 그 덩이뿐 → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "bdd9c667c35289a4c3dedea3c32caf4a7efa981b66d72de21747d06edce56970",
-    "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
+    "src/bin/cysd/state.rs": "b68e6614f09806999f2f0ecd4f9c7ed97b3b3d77511d857023e0bdf45f5cdda6",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

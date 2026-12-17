@@ -96,14 +96,33 @@ pub fn input_line_queued_notice(screen: &str) -> bool {
     if !anchored || !region.starts_with(CHEVRON_ANCHOR) {
         return false;
     }
+    chevron_content(region) == flat(QUEUED_NOTICE) && composer_rule_above(screen, region)
+}
+
+/// `❯` 앵커 줄의 내용(앵커·공백(U+00A0 포함) 뺀 것).
+fn chevron_content(region: &str) -> String {
     let first = region.lines().next().unwrap_or("");
-    let content: String = first.chars().filter(|c| !c.is_whitespace() && *c != CHEVRON_ANCHOR).collect();
-    if content != flat(QUEUED_NOTICE) {
-        return false;
-    }
+    first.chars().filter(|c| !c.is_whitespace() && *c != CHEVRON_ANCHOR).collect()
+}
+
+/// 앵커 영역 바로 위 줄이 claude 입력창 테두리(가로줄 `─` 20자 이상만)인가.
+fn composer_rule_above(screen: &str, region: &str) -> bool {
     let above = screen[..screen.len() - region.len()].trim_end_matches('\n');
     let rule = above.rsplit('\n').next().unwrap_or("").trim();
     rule.chars().count() >= 20 && rule.chars().all(|c| c == '─')
+}
+
+/// ★(TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉡ A) claude 입력창이 **사람 글 없이** 입력을 받는 상태인가 — 데몬이 거짓
+/// 「시작 확인」 표지(`claude_input_not_ready`)를 사실대로 풀 때 쓰는 화면 술어. 빈 입력줄 또는 쌓인 글 안내(`QUEUED_NOTICE`)만.
+/// [`input_line_empty`] 보다 좁다: 앵커가 `❯` 줄이고 바로 위 줄이 claude 입력창 테두리(가로줄 `─` 20자 이상만)일 때만 —
+/// 셸 프롬프트(`> `·`❯ ` 테마)·신뢰 창·로그인 창·사람이 쓰다 만 글은 준비가 아니다.
+pub fn claude_composer_idle(screen: &str) -> bool {
+    let (region, anchored) = input_region_anchored(screen);
+    if !anchored || !region.starts_with(CHEVRON_ANCHOR) || !composer_rule_above(screen, region) {
+        return false;
+    }
+    let content = chevron_content(region);
+    content.is_empty() || content == flat(QUEUED_NOTICE)
 }
 
 fn flat(t: &str) -> String {
@@ -142,6 +161,28 @@ mod tests {
         assert!(!input_line_queued_notice(&typed), "안내 뒤에 글이 더 있음");
         let gt = format!("대화\n{rule}\n> Press up to edit queued messages\n{rule}");
         assert!(!input_line_queued_notice(&gt), "앵커가 `❯` 가 아님(옛 `>` 박스 · 셸 프롬프트 꼴)");
+    }
+
+    /// ★(master#64bc85de ㉡ A) 데몬 표지 풀기의 화면 술어 — 윈 1.1.23 실측 두 화면(쌓인 글 처리 중 · 일하는 중 빈 입력줄) = 준비 ·
+    /// 대조 = 셸 프롬프트(❯ 테마 · `> `) · 신뢰 창 · 로그인 창 · 사람이 쓰다 만 글 · 테두리 없는 앵커 = 준비 아님.
+    #[test]
+    fn claude_composer_idle_matches_the_two_win_screens_and_nothing_else() {
+        let a = win_fixture("--- 화면 꼬리 A");
+        let b = win_fixture("--- 화면 꼬리 B");
+        assert!(claude_composer_idle(&a), "쌓인 글 안내 화면 = 준비: {a:?}");
+        assert!(claude_composer_idle(&b), "일하는 중 빈 입력줄(U+00A0) = 준비: {b:?}");
+        let rule = "─".repeat(40);
+        for (why, not_ready) in [
+            ("셸 프롬프트(❯ 테마 · 테두리 없음)", "~/w4\n❯ ".to_string()),
+            ("셸 프롬프트(> )", "shell$ echo x\nx\n> ".to_string()),
+            ("폴더 신뢰 창", format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit")),
+            ("로그인 창", format!("Select login method:\n{rule}\n❯ 1. Claude account with subscription")),
+            ("사람이 쓰다 만 글", format!("대화\n{rule}\n❯ 아직 안 보낸 글\n{rule}")),
+            ("안내 뒤에 사람 글", format!("대화\n{rule}\n❯ Press up to edit queued messages 그리고 글\n{rule}")),
+            ("앵커 없음", "그냥 글\n".to_string()),
+        ] {
+            assert!(!claude_composer_idle(&not_ready), "{why}: {not_ready:?}");
+        }
     }
 
     const LINE: &str = "[cys-감시] surface:47(worker) 확인하라";

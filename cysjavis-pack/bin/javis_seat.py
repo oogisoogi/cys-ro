@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import sys
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1124 · 첫 형제 import)
 # ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
 #   선례 javis_guard_register.py:613).
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))

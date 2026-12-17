@@ -291,8 +291,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · 더한 것 = DirectSettle.submit_check 칸(묶인 본문 결판 WrittenSubmitted 뒤 arm_queue_submit_check · 다른 직접 쓰기 = None) ·
   //     DirectSubmitCheck 구조체 · surface.read_text 전체 화면 응답의 cursor_left 칸(읽기 전용) · 사라진 함수 0 · 쓰기 부름 0(제출 확인 재시도는 기존 틱).
   //   · 사람 쓰기 길 무접촉: direct_agent_intent sha256 f699e029… · residue_owner 027ea1f2… = v1.1.23 과 바이트 동일 · note_body 규칙 무변(잔여 소유 등급 있을 때만).
+  //   ★옮긴 근거 19(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 1 b2410b405 · handlers ed8d5459… → bdd9c667c35289a4… · state.rs 그대로 · e423723b4 대비 +4/-2):
+  //   · 바뀐 것 = surface.read_text 전체 화면 응답이 cursor_left_view(커서 왼쪽 글자 + 논리 줄 잘림 표지)를 써서 `cursor_left_clipped` 칸을 더 싣는다(읽기 전용) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `git diff e423723b4 HEAD -- handlers.rs` = 그 6줄뿐 → 사람 쓰기 길(direct_agent_intent · surface.send_text 갈래) 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "ed8d5459e2cf3ce9792f877a116bcb422cf750dd4208b6d65f5834f50f2add4e",
+    "src/bin/cysd/handlers.rs": "bdd9c667c35289a4c3dedea3c32caf4a7efa981b66d72de21747d06edce56970",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

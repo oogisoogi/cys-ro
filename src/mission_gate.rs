@@ -2160,6 +2160,9 @@ pub fn carry_step(rec: &LedgerRecord, ev: &CarryEvidence) -> CarryStep {
             && r.from_conversation.as_deref().and_then(norm_conversation).as_deref() == Some(rc.as_str())
             && r.to_conversation.as_deref().and_then(norm_conversation).as_deref() == Some(s.as_str()); // ★A-4R: 도구가 결속한 도착 대화만
         let in_window = l.at >= r.at && l.at - r.at <= CYCLE_RESERVE_WINDOW_SECS;
+        // ★알려진 잔여(codex A-5R MAJOR 2 · master#6b9ffe67 = 잔여로 받음): 기계 /clear(c2) 직후 순환 도구의 관측 간격(0.5초 · cys.rs CycleReserve::bind_arrival) 안에
+        //   같은 좌석에서 사람이 또 /clear(c3) 하면 c3 이 도착 대화로 결속돼 여기서 c1→c3 으로 따라간다. 순환 재주입은 좌석 번호로 보내므로
+        //   (cys.rs run_cycle_agent 의 inject_text_opts(sid, …)) 그 [RESUME] 도 c3 으로 들어간다 = c3 이 사실상 이어받는 대화(실물 미실행 · 코드 확인).
         return if reserve_here && in_window && seat_has_sess { CarryStep::Follow { to: s } } else { CarryStep::Stay };
     }
     // 규칙 4 — 좌석 또는 데몬 표식이 다름

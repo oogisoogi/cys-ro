@@ -21499,16 +21499,8 @@ fn hook_record_mission_with(
             };
             let step = mg::carry_step(rec, &ev);
             let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
-            if let (mg::CarryStep::Follow { to }, Some(p), Some(r)) = (&step, &w.reserve_path, &w.reserve) {
-                // ★(codex A-2R MAJOR 1) 저장 전에 예약을 이 도착 대화에 결속 — 저장이 실패해 남아도 재시도는 같은 대화로만
-                if r.to_conversation.is_none() {
-                    let bound = mg::ReserveFacts { to_conversation: Some(to.clone()), ..r.clone() };
-                    if cys::atomic_write_json(p, &bound).is_err() {
-                        // ★(codex A-3R MAJOR 1) 결속을 못 적었으면 미결속 예약을 남기지 않는다(대장 저장도 실패하면 뒤 사람 /clear 를 따라갈 수 있다) —
-                        //   이번 Follow 는 그대로 쓰되, 저장 실패 때 재시도 증거는 버린다(거짓 거절 쪽).
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
+            if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
+                // 도착 대화 결속은 순환 도구가 이미 적었다(CycleReserve::bind_arrival · codex A-4R) — 훅은 쓰지 않고, 저장 성공 뒤에만 지운다
                 consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
             }
             match &step {
@@ -21566,7 +21558,10 @@ fn hook_record_mission_with(
                     let _ = std::fs::remove_file(p);
                 }
             }
-            Err(e) => notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향 · 순환 예약은 남김(다음 훅이 다시 따라간다)")),
+            Err(e) => notes.push(format!(
+                "대장 쓰기 실패({e}) — 판정 무영향{}",
+                if consume_reserve.as_ref().is_some_and(|p| p.exists()) { " · 순환 예약(도착 대화 결속)은 남김 — 다음 훅이 같은 대화로만 다시 따라간다" } else { "" }
+            )),
         }
     }
     MissionRecord { decision, notes }
@@ -26921,6 +26916,8 @@ impl Drop for InjectLock {
 /// (clear 가 확실히 안 들어간 갈래) 지운다. 내용 = {surface, boot_epoch(이 레인 데몬 표식), at(초)} · 대화 번호는 적지 않는다(N1 · 한 번 놓쳐도 다음 순환에서 붙음).
 struct CycleReserve {
     path: Option<std::path::PathBuf>,
+    kept: bool,
+    facts: Option<cys::mission_gate::ReserveFacts>,
 }
 
 impl CycleReserve {
@@ -26939,23 +26936,55 @@ impl CycleReserve {
             let _ = std::fs::create_dir_all(d);
         }
         match cys::atomic_write_json(&path, &facts) {
-            Ok(()) => Self { path: Some(path) },
+            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts) },
             Err(e) => {
                 eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
-                Self { path: None }
+                Self { path: None, kept: false, facts: None }
             }
         }
     }
 
     fn keep(&mut self) {
-        self.path = None;
+        self.kept = true;
+    }
+
+    /// ★(codex A-4R MAJOR 1) **도착 대화 결속은 순환 도구가 한다**(훅 아님) — /clear 송신 뒤 이 좌석 claude 가 쥔 대화(임대)가 출발 대화와 달라질 때까지
+    /// 짧게 기다려 `to_conversation` 을 적는다. 훅은 이 결속이 있는 예약으로만 따라간다(결속 = 기계 순환이 만든 바로 그 전이의 독립 증거 ·
+    /// 대장·예약 쓰기 실패가 겹쳐도 뒤 사람 /clear 대화로 번지지 않음). 못 보거나 못 적으면 예약을 지운다(거짓 거절 쪽).
+    fn bind_arrival(&mut self, sid: u64) {
+        let (Some(p), Some(f), true) = (self.path.clone(), self.facts.clone(), self.kept) else { return };
+        let from = f.from_conversation.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
+        let mut to = None;
+        if from.is_some() {
+            while std::time::Instant::now() < deadline {
+                if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
+                    if Some(&c) != from.as_ref() {
+                        to = Some(c);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
+        if !bound {
+            eprintln!("[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — 예약 삭제(임무 대장 대화 칸은 따라가지 않음 · 거절 쪽)");
+            let _ = std::fs::remove_file(&p);
+            self.path = None;
+        }
     }
 }
 
+/// ★(codex A-4R MAJOR 1) /clear 뒤 새 대화 임대가 서기를 기다리는 상한(초) — 실측 follow 6~8초.
+const CYCLE_RESERVE_BIND_SECS: u64 = 20;
+
 impl Drop for CycleReserve {
     fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
+        if !self.kept {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -27436,6 +27465,7 @@ fn run_cycle_agent(
                 }
             }
 
+            reserve.bind_arrival(sid); // ★(codex A-4R MAJOR 1) 재주입([RESUME] = 훅) 전에 도착 대화를 결속
             // 6) 실효를 먼저 확인한다. 키 송신만으로는 디렉티브·RESUME 재주입 자격이 없다.
             let clear_verify_window = clear_verify_secs();
             eprintln!("[cycle 6/7] clear 실효 확인 (statusline session_file 교체, 최대 {clear_verify_window}s)");
@@ -35590,7 +35620,7 @@ mod tests {
         let world = move |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
             seat_conversation: Ok(Some("c2".into())),
             lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: false, at: 1_010 }),
-            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()), to_conversation: None }),
+            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()), to_conversation: Some("c2".into()) }),
             reserve_path: Some(rp2.clone()),
         };
         let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
@@ -52738,6 +52768,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let unmeasurable = body.find("ClearEffect::Unmeasurable").expect("rc=81 판정");
         assert!(w < send && send < unmeasurable, "예약이 clear 송신 앞·측정 불능 판정 앞이 아니다");
         assert_eq!(body[w..unmeasurable].matches("reserve.keep();").count(), 3, "keep = 원자 성공·폴백 Return·결과 불명 셋");
+        let bind = body.find("reserve.bind_arrival(sid);").expect("도착 대화 결속(codex A-4R) 없음");
+        let reinject = body[w..].find("// 6) 실효를 먼저 확인한다").map(|i| i + w).expect("6단계");
+        assert!(bind < reinject, "도착 결속이 재주입(효과 확인) 뒤에 있다 — 훅이 결속 없는 예약을 본다");
         let refused = body.find("return Err(cycle_clear_refused_msg(&r));").unwrap();
         let keep1 = w + body[w..].find("reserve.keep();").unwrap();
         assert!(refused < keep1, "제출 거부 앞에서 예약을 남겼다");

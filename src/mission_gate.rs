@@ -2158,7 +2158,7 @@ pub fn carry_step(rec: &LedgerRecord, ev: &CarryEvidence) -> CarryStep {
         let (Some(r), Some(l)) = (ev.reserve, ev.lease) else { return CarryStep::Stay };
         let reserve_here = r.surface == ev.surface && r.boot_epoch == ev.boot_epoch
             && r.from_conversation.as_deref().and_then(norm_conversation).as_deref() == Some(rc.as_str())
-            && r.to_conversation.as_deref().is_none_or(|t| norm_conversation(t).as_deref() == Some(s.as_str()));
+            && r.to_conversation.as_deref().and_then(norm_conversation).as_deref() == Some(s.as_str()); // ★A-4R: 도구가 결속한 도착 대화만
         let in_window = l.at >= r.at && l.at - r.at <= CYCLE_RESERVE_WINDOW_SECS;
         return if reserve_here && in_window && seat_has_sess { CarryStep::Follow { to: s } } else { CarryStep::Stay };
     }
@@ -3854,7 +3854,7 @@ mod win_resume_a4_tests {
         w.lease = Some(LeaseFacts { via_restore_here: false, at: 1_010 });
         assert_eq!(step(&base(), &w, "7", 5.0, "c2", "master", 200.0), CarryStep::Stay, "R6 예약 없음");
         assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c2", "master", 200.0), CarryStep::Refuse("conversation_mismatch"), "R6 재시작 뒤");
-        w.reserve = Some(ReserveFacts { surface: "7".into(), boot_epoch: Some(5.0), at: 1_000, from_conversation: Some("c1".into()), to_conversation: None });
+        w.reserve = Some(ReserveFacts { surface: "7".into(), boot_epoch: Some(5.0), at: 1_000, from_conversation: Some("c1".into()), to_conversation: Some("c2".into()) });
         let st = step(&base(), &w, "7", 5.0, "c2", "master", 200.0);
         assert_eq!(st, CarryStep::Follow { to: "c2".into() }, "R6b 기계 순환");
         let ev = CarryEvidence { surface: "7", boot_epoch: Some(5.0), session_id: Some("c2"), role: "master", seat_conversation: &w.seat,
@@ -3874,7 +3874,7 @@ mod win_resume_a4_tests {
         let mk = |rs: &str, ra: u64, la: u64, seat: &str| W {
             seat: Ok(Some(seat.into())),
             lease: Some(LeaseFacts { via_restore_here: false, at: la }),
-            reserve: Some(ReserveFacts { surface: rs.into(), boot_epoch: Some(5.0), at: ra, from_conversation: Some("c1".into()), to_conversation: None }),
+            reserve: Some(ReserveFacts { surface: rs.into(), boot_epoch: Some(5.0), at: ra, from_conversation: Some("c1".into()), to_conversation: Some(seat.into()) }),
         };
         assert_eq!(step(&base(), &mk("8", 1_000, 1_010, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "N1 다른 좌석 예약");
         assert_eq!(step(&base(), &mk("7", 1_000, 1_300, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Follow { to: "c2".into() }, "300초 경계 안");
@@ -3887,7 +3887,11 @@ mod win_resume_a4_tests {
         assert_eq!(step(&base(), &w, "7", 5.0, "c3", "master", 0.0), CarryStep::Stay, "사람 /clear 뒤의 기계 순환이 옛 임무를 이었다");
         w.reserve.as_mut().unwrap().from_conversation = None;
         assert_eq!(step(&base(), &w, "7", 5.0, "c3", "master", 0.0), CarryStep::Stay);
-        // ★codex A-2R MAJOR 1: 기계 순환 c2 로 첫 Follow(도착 결속) → 저장 실패 → 사람 /clear c3 = 남은 예약이 c3 을 따라가면 안 된다
+        // ★codex A-4R MAJOR 1: 결속 없는 예약(도구가 도착 대화를 못 적음)으로는 따라가지 않는다
+        let mut w = mk("7", 1_000, 1_010, "c2");
+        w.reserve.as_mut().unwrap().to_conversation = None;
+        assert_eq!(step(&base(), &w, "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "미결속 예약으로 따라갔다");
+        // ★codex A-2R MAJOR 1: 기계 순환 c2 로 결속 → 저장 실패 → 사람 /clear c3 = 남은 예약이 c3 을 따라가면 안 된다
         let mut w = mk("7", 1_000, 1_010, "c3");
         w.reserve.as_mut().unwrap().to_conversation = Some("c2".into());
         assert_eq!(step(&base(), &w, "7", 5.0, "c3", "master", 0.0), CarryStep::Stay, "저장 실패 뒤 사람 /clear 대화를 따라갔다");

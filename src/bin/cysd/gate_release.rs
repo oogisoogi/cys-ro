@@ -8,7 +8,8 @@
 //! ④ 나간 뒤에도 표지(30분 뒤 `gate_pending_stale`)가 남았다.
 //!
 //! ## 무엇을 하나
-//! 워치독 틱마다 표지 좌석을 본다. **세 가지가 함께** 참이면 표지를 지운다(= `surface.gate_pending clear` 와 같은 결과 · 이벤트 1줄):
+//! 워치독 틱마다 **master 좌석**의 표지를 본다(master 만 `cys boot` 편성 밖 — 다른 역할은 `cys boot` 재관측 채택이 맡는다 · codex 1R).
+//! **세 가지가 함께** 참이면 표지를 지운다(= `surface.gate_pending clear` 와 같은 결과 · 이벤트 1줄):
 //! ⑴ 표지의 관문 id 가 `claude_input_not_ready`(사람이 답할 관문 창을 본 적 없는 표지 — 신뢰·로그인 같은 진짜 관문은 종전대로
 //!    `cys boot` 재관측이 맡는다) ⑵ 데몬이 그 좌석에서 에이전트 프로세스를 지금 보고 있다(`agent_alive == Some(true)`)
 //! ⑶ 화면이 claude 입력창이고 사람 글 없이 입력을 받는다([`cys::submit_probe::claude_composer_idle`] — 빈 입력줄 또는 쌓인 글 안내).
@@ -75,6 +76,13 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
         if gate != cys::GATE_ID_INPUT_NOT_READY {
             continue;
         }
+        // ★(codex 1R BLOCK ①② · 743f0c35b) master 좌석만 — master 는 `cys boot` 편성 밖이라 표지를 푸는 길이 이것뿐이다.
+        //   다른 역할은 `cys boot` 재관측 채택(전문 + 복원 지시 한 제출 + 각성 래치)이 맡는다: 데몬이 먼저 풀면 전문 없는 좌석이
+        //   생존추정으로 접히고, 채택과 겹치면 복원 지시가 두 번 간다. master 는 종전에도 표지가 박히면 전문이 영영 안 들어가고
+        //   대화가 막혔으므로(윈 1.1.23) 풀어 주는 쪽이 엄격히 낫다 — 지침은 SessionStart 각성 훅 · 각성 래치는 안 세운다(사실 아님).
+        if crate::watch_wake::role_held_now(daemon, &s).as_deref() != Some("master") {
+            continue;
+        }
         let alive = {
             let meta = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner());
             crate::handlers::agent_alive_tri(
@@ -87,8 +95,15 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
         if !release_verdict(&gate, alive, &screen) {
             continue;
         }
-        // 지시를 잃지 않게 — 대기열이 가득이면 이번 틱은 표지를 그대로 둔다(다음 틱 재시도).
-        if s.pending_queue.lock().unwrap_or_else(|e| e.into_inner()).len() >= QUEUE_CAP {
+        let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // 지시를 잃지 않게 — 실을 지시가 있는데 대기열이 가득이면 이번 틱은 표지를 그대로 둔다(다음 틱 재시도 · 지시 없는 표지는 그냥 푼다).
+        let has_followup = s
+            .gate_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|g| followup_for_seat(g.followup.as_deref(), role.as_deref()).is_some());
+        if has_followup && s.pending_queue.lock().unwrap_or_else(|e| e.into_inner()).len() >= QUEUE_CAP {
             daemon.bus.publish(
                 "surface.gate_release_deferred",
                 "status",
@@ -97,7 +112,6 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
             );
             continue;
         }
-        let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let taken = {
             let mut slot = s.gate_pending.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_ref() {
@@ -107,11 +121,15 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
         };
         let Some(mark) = taken else { continue };
         let followup = followup_for_seat(mark.followup.as_deref(), role.as_deref());
-        let entry = followup.map(|text| {
-            let e = daemon.next_queue_entry(text.to_string(), Some(FROM.to_string()), ORIGIN);
+        // 멱등: 같은 복원 지시가 이 경로로 이미 큐에 있으면 다시 넣지 않는다(재표식·재회수에도 지시 1건).
+        let entry = followup.and_then(|text| {
             let mut q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.iter().any(|e| e.origin == ORIGIN && e.text == text) {
+                return None;
+            }
+            let e = daemon.next_queue_entry(text.to_string(), Some(FROM.to_string()), ORIGIN);
             q.push_back(e.clone());
-            (e, q.len())
+            Some((e, q.len()))
         });
         daemon.bus.publish(
             "surface.gate_cleared",
@@ -268,29 +286,73 @@ mod tests {
         assert!(queued(&m).is_empty(), "지시가 없던 표지에 무언가를 넣었다");
     }
 
-    /// 대조 — 진짜 관문·사람 글·에이전트 미관측·셸이면 그대로(관측 장치가 아무 표지나 푸는 것이 아님을 보인다).
+    /// 대조 — 진짜 관문·사람 글·에이전트 미관측이면 그대로(관측 장치가 아무 표지나 푸는 것이 아님을 보인다 · 모두 master 좌석).
     #[cfg(unix)]
     #[test]
     fn real_gates_drafts_and_unobserved_agents_keep_the_mark() {
-        let d = drill_daemon("ctl");
         let rule = "─".repeat(60);
         let cases: Vec<(&str, &str, String, bool)> = vec![
             ("신뢰 창", "folder-trust", format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit"), true),
             ("진짜 관문 id + 빈 입력창", "disclaimer", win_fixture("--- 화면 꼬리 B"), true),
             ("사람이 쓰다 만 글", cys::GATE_ID_INPUT_NOT_READY, format!("대화\n{rule}\n❯ 쓰다 만 글\n{rule}"), true),
+            ("여러 줄 초안(첫 행 빈칸)", cys::GATE_ID_INPUT_NOT_READY, format!("대화\n{rule}\n❯ \n  둘째 줄 초안\n{rule}\n  상태줄"), true),
             ("에이전트 미관측", cys::GATE_ID_INPUT_NOT_READY, win_fixture("--- 화면 꼬리 A"), false),
         ];
         for (why, gate, screen, live) in cases {
-            let s = seat(&d, &format!("worker-{}", why.len()));
+            let d = drill_daemon("ctl");
+            let s = seat(&d, "master");
             if live {
                 alive(&s);
             }
             paint(&s, &screen);
-            mark(&s, gate, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_NODE));
+            mark(&s, gate, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
             tick(&d);
             assert!(s.gate_pending_wire().is_object(), "{why}: 표지를 풀었다");
             assert!(queued(&s).is_empty(), "{why}: 지시를 넣었다");
         }
+    }
+
+    /// codex 1R BLOCK ①②(743f0c35b): master 밖 역할은 `cys boot` 재관측 채택(전문 + 복원 지시 + 각성 래치)이 맡는다 —
+    /// 데몬이 먼저 풀면 전문 없는 좌석이 「생존추정」 으로 접히고, 채택과 겹치면 복원 지시가 두 번 간다. 같은 윈 화면이어도 그대로.
+    #[cfg(unix)]
+    #[test]
+    fn non_master_seats_stay_with_cys_boot_adoption() {
+        let d = drill_daemon("worker");
+        let w = seat(&d, "worker");
+        alive(&w);
+        paint(&w, &win_fixture("--- 화면 꼬리 A"));
+        mark(&w, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_NODE));
+        tick(&d);
+        assert!(w.gate_pending_wire().is_object(), "worker 표지를 데몬이 풀었다(cys boot 채택 몫)");
+        assert!(queued(&w).is_empty());
+    }
+
+    /// 멱등 · 큐 용량: 같은 복원 지시가 이미 이 경로로 큐에 있으면 다시 넣지 않는다 · 지시 없는 표지는 큐가 가득이어도 푼다(minor).
+    #[cfg(unix)]
+    #[test]
+    fn followup_is_not_queued_twice_and_full_queue_only_defers_marks_with_a_followup() {
+        let d = drill_daemon("idem");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        let pre = d.next_queue_entry(cys::RESTORE_DIRECTIVE_MASTER.to_string(), Some("cysd-gate-release".into()), ORIGIN);
+        m.pending_queue.lock().unwrap().push_back(pre);
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        tick(&d);
+        assert!(m.gate_pending_wire().is_null(), "표지가 남았다");
+        assert_eq!(queued(&m).len(), 1, "같은 복원 지시가 두 번 큐에 들었다");
+        // 큐 가득 + 지시 없음 → 그래도 푼다
+        let d2 = drill_daemon("full");
+        let m2 = seat(&d2, "master");
+        alive(&m2);
+        paint(&m2, &win_fixture("--- 화면 꼬리 B"));
+        for i in 0..QUEUE_CAP {
+            let e = d2.next_queue_entry(format!("other {i}"), None, "test");
+            m2.pending_queue.lock().unwrap().push_back(e);
+        }
+        mark(&m2, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, None);
+        tick(&d2);
+        assert!(m2.gate_pending_wire().is_null(), "지시 없는 표지가 큐 가득 때문에 안 풀렸다");
     }
 
     /// 배선 핀: 워치독 틱이 큐 배달 **앞**에서 이 경로를 부른다(같은 틱에 풀린 좌석의 지시가 배달 차례를 탄다).

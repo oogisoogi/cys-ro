@@ -121,8 +121,17 @@ pub fn claude_composer_idle(screen: &str) -> bool {
     if !anchored || !region.starts_with(CHEVRON_ANCHOR) || !composer_rule_above(screen, region) {
         return false;
     }
+    if region.contains(PASTED_FOLD_MARK) {
+        return false; // 접힌 붙여넣기 = 아직 안 보낸 글
+    }
     let content = chevron_content(region);
-    content.is_empty() || content == flat(QUEUED_NOTICE)
+    if !(content.is_empty() || content == flat(QUEUED_NOTICE)) {
+        return false;
+    }
+    // ★(codex 1R BLOCK ③ · 743f0c35b) 첫 행만 보지 않는다 — 편집 영역 전체(여러 줄 초안의 첫 행이 빈 꼴)와 모달(권한·선택기)을
+    //   큐 배달·stale 리셋과 **같은 판정기**로 본다(판정 분리 금지). 쌓인 글 안내는 그 판정기의 안내 문구 갈래로 넘긴다.
+    crate::readiness::composer_edit_region_empty(screen, "❯", Some(QUEUED_NOTICE))
+        && crate::readiness::modal_signature_with_marker(screen, Some("❯")).is_none()
 }
 
 fn flat(t: &str) -> String {
@@ -180,6 +189,10 @@ mod tests {
             ("사람이 쓰다 만 글", format!("대화\n{rule}\n❯ 아직 안 보낸 글\n{rule}")),
             ("안내 뒤에 사람 글", format!("대화\n{rule}\n❯ Press up to edit queued messages 그리고 글\n{rule}")),
             ("앵커 없음", "그냥 글\n".to_string()),
+            // codex 1R BLOCK ③(743f0c35b): 첫 행만 보면 놓치는 꼴 — 편집 영역 전체·접힌 붙여넣기·모달
+            ("여러 줄 초안(첫 행 빈칸 · 둘째 행 글)", format!("대화\n{rule}\n❯ \n  둘째 줄 초안\n{rule}\n  상태줄")),
+            ("접힌 붙여넣기", format!("대화\n{rule}\n❯ [Pasted text #1 +12 lines]\n{rule}")),
+            ("권한 모달(빈 ❯ 줄 + 선택지)", format!("Do you want to proceed?\n{rule}\n❯ \n  1. Yes\n  2. No, and tell Claude what to do differently\n{rule}")),
         ] {
             assert!(!claude_composer_idle(&not_ready), "{why}: {not_ready:?}");
         }

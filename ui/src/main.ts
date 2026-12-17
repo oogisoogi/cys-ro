@@ -11357,7 +11357,7 @@ async function start() {
     // ★U15(0.14.41): 개발자 도구(CLT) 없는 맥 — 고장이 아니라 환경 안내(버전당 1회 · src-tauri DEVTOOLS_NOTICE_KIND 와 같은 문자열).
     else if (kind === "devtools-missing") stickyToast("onboard-devtools", "health", "개발자 도구 없이 동작 중입니다", message);
     // ★hang-watch(1.1.24 후보 · TICKET=win-v3-block-1217): 부팅 사슬의 cys 실행이 N초째 안 끝남 — 백신 확인 창 안내(풀리면 hang-watch-clear 로 걷힘).
-    else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cys 실행을 기다리는 중", message);
+    else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cysr 실행을 기다리는 중", message);
   };
   await listen("hang-watch-clear", () => dismissToast("hang-watch"));
   await listen("onboard-notice", (e) => showOnboardNotice(e.payload));

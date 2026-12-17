@@ -1482,6 +1482,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         return;
     };
     let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
+    prune_pace(&jobs); // ★1.1.24: 지워졌거나 꺼졌거나 대상에서 빠진 잡의 느림 기록을 걷는다(붙잡힘 알림이 영영 안 걷히지 않게 · codex R1 6번)
     if jobs.is_empty() {
         return;
     }
@@ -3585,8 +3586,9 @@ impl Drop for RunningGuard {
 static ROUNDS: std::sync::Mutex<BTreeMap<String, Round>> = std::sync::Mutex::new(BTreeMap::new());
 /// 잡마다 잇달아 느렸던 회차 수 — 데몬 메모리에만(재시작 = 처음부터).
 static PACE: std::sync::Mutex<BTreeMap<String, Pace>> = std::sync::Mutex::new(BTreeMap::new());
-/// `schedule.held` 를 냈고 아직 `schedule.released` 를 안 냈다.
-static HELD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `schedule.held` 를 냈고 아직 `schedule.released` 를 안 냈다. **처음 값 = 참** — 다시 켜진 데몬은 옛 데몬이 낸 held 를 모르므로
+/// 첫 틱에 붙잡힘이 없으면 released 를 한 번 내 앱의 안내를 걷게 한다(앱은 그 소켓이 held 를 낸 적이 없으면 아무것도 안 한다).
+static HELD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 tokio::task_local! {
     /// 틱이 잡은 자리 — `fire` 안에서 셸을 띄우는 곳(`spawn_tracked_at`)이 꺼내 간다. 안 꺼내 가면 회차가 끝날 때 놓인다.
     static ROUND: std::cell::RefCell<Option<RoundSlot>>;
@@ -3717,6 +3719,13 @@ fn claim_round(job: &Job) -> RoundClaim {
             RoundClaim::Claimed(RoundSlot(job.id.clone()))
         }
     }
+}
+
+/// 지금 잡 표에서 막기 대상인 켜진 주기 잡만 느림 기록을 남긴다.
+fn prune_pace(jobs: &[Job]) {
+    let keep: std::collections::BTreeSet<&str> =
+        jobs.iter().filter(|j| j.every_minutes.is_some_and(|m| m > 0) && guarded(j)).map(|j| j.id.as_str()).collect();
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| keep.contains(id.as_str()));
 }
 
 /// 벌린 간격(순수) — 잇달아 느린 회차가 2번째부터 2 → 5 → 10분 · 원래 간격보다 짧게는 안 함 · 0(꺼진 잡)은 그대로.

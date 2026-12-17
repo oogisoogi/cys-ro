@@ -48,7 +48,10 @@ if [ -n "$IN" ] && command -v cys >/dev/null 2>&1; then
     if [ -n "$_e" ] && [ -n "$_n" ] && [ "$_n" -lt "$_e" ] && [ "$_e" -le $((_n + 300)) ]; then
       : # 쉬는 중 — 이번 도구 기록은 남기지 않는다(사용량 통계·실시간 알림용 · 배달·승인에는 안 쓴다)
     else
-      { ( printf '%s' "$IN" | cys usage-event-stdin >/dev/null; echo ) </dev/null 2>/dev/null & } |
+      # cys 가 끝나면(늦게라도) 쉼 표지를 지운다 — 쉼 = 「cys 가 실제로 붙잡혀 있는 동안」(정상 PC 의 한 번 느린 실행으로 5분을 쉬지 않게 ·
+      #   풀리면 바로 다시 부른다 · codex R1 2번). CYS_HOOK_AT = 부른 시각 — 30초 넘게 늦게 깨어난 cys 는 보내지 않는다(옛 기록이 새 기록과 엇갈리지 않게).
+      #   끝 표지(echo)를 받을 이가 떠났으면 SIGPIPE 를 무시해 지우기까지 간다.
+      { ( printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-event-stdin >/dev/null; trap '' PIPE; echo; [ -e "$_rf" ] && rm -f "$_rf" ) </dev/null 2>/dev/null & } |
         { IFS= read -t 2 -r _ || { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s\n' "$((_n + 300))" > "$_rf"; } 2>/dev/null; }; }
       # 위 read 는 echo(끝 표지) 한 줄을 받으면 성공 — 못 받으면 2초가 지난 것이다(bash 3.2 는 시한과 끝을 종료 값으로 못 가른다).
     fi

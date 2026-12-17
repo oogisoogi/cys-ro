@@ -20,12 +20,13 @@ if [ -n "${BASH_VERSION:-}" ] && command -v cygpath >/dev/null 2>&1; then
   _late() { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s\n' "$((_n + 300))" > "$_rf"; } 2>/dev/null; }
   if [ -n "$CYS_PREV_STATUSLINE" ]; then
     [ -z "$_rest" ] && command -v cys >/dev/null 2>&1 &&
-      { { ( printf '%s' "$IN" | cys usage-report-stdin --quiet >/dev/null; echo ) </dev/null 2>/dev/null & } |
+      { { ( printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin --quiet >/dev/null; trap '' PIPE; echo; [ -e "$_rf" ] && rm -f "$_rf" ) </dev/null 2>/dev/null & } |
           { IFS= read -t 2 -r _ || _late; }; }
     printf '%s' "$IN" | sh -c "$CYS_PREV_STATUSLINE"
   elif [ -z "$_rest" ] && command -v cys >/dev/null 2>&1; then
     # 끝 표지(\001 한 줄)를 늘 마지막에 낸다 — 2초 안에 첫 줄을 못 받으면 시한(쉼 표지) · 받으면 표지 앞까지가 사람용 글.
-    { ( _l=$(printf '%s' "$IN" | cys usage-report-stdin); [ -n "$_l" ] && printf '%s\n' "$_l"; printf '\001\n' ) </dev/null 2>/dev/null & } |
+    #   cys 가 끝나면 쉼 표지를 지운다 · CYS_HOOK_AT = 부른 시각(cys-hook.sh 와 같은 규율).
+    { ( _l=$(printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin); trap '' PIPE; [ -n "$_l" ] && printf '%s\n' "$_l"; printf '\001\n'; [ -e "$_rf" ] && rm -f "$_rf" ) </dev/null 2>/dev/null & } |
       if IFS= read -t 2 -r _l; then
         _x=$(printf '\001')
         while [ "$_l" != "$_x" ]; do

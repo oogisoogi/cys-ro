@@ -3839,6 +3839,20 @@ fn schedule_hold_notice(ev: &Value, on: bool) -> Option<Option<String>> {
     }
 }
 
+/// 실행 중 붙잡힘을 알린 데몬 소켓들.
+static HELD_SOURCES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// (순수) held = 넣음 · released = 뺌. 돌려줌 = 안내를 걷을 때인가(뺀 소켓이 실제로 있었고 남은 것이 없다) —
+/// held 를 낸 적 없는 소켓의 released(새로 켜진 데몬의 첫 틱 등)는 아무것도 걷지 않는다(부팅 hang-watch 안내 보존).
+fn hold_sources_update(set: &mut std::collections::BTreeSet<String>, source: &str, held: bool) -> bool {
+    if held {
+        set.insert(source.to_string());
+        false
+    } else {
+        set.remove(source) && set.is_empty()
+    }
+}
+
 /// hang-watch 안내 걷기 — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
 fn clear_hang_watch_notice(app: &AppHandle) {
     if let Ok(mut v) = ONBOARD_NOTICES.lock() {
@@ -7148,9 +7162,17 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                                 obj.insert("source_socket".into(), json!(source_socket));
                             }
                             // ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 붙잡힘 = hang-watch 와 같은 안내(kind·문구) · cys.exe 를 안 띄우는 길.
+                            //   데몬(소켓)마다 따로 센다 — 한 데몬의 released 가 다른 데몬의 held 안내를 걷지 않게(codex R1 5번).
                             match schedule_hold_notice(&v, hangwatch::enabled()) {
-                                Some(Some(msg)) => push_onboard_notice(&app, HANG_WATCH_KIND, msg),
-                                Some(None) => clear_hang_watch_notice(&app),
+                                Some(Some(msg)) => {
+                                    hold_sources_update(&mut HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner()), &source_socket, true);
+                                    push_onboard_notice(&app, HANG_WATCH_KIND, msg)
+                                }
+                                Some(None) => {
+                                    if hold_sources_update(&mut HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner()), &source_socket, false) {
+                                        clear_hang_watch_notice(&app)
+                                    }
+                                }
                                 None => {}
                             }
                             let _ = app.emit("daemon-event", v);
@@ -12012,9 +12034,18 @@ exit 0
         let src = include_str!("main.rs");
         let fwd = &src[src.find("fn spawn_event_forwarder(").expect("forwarder")..];
         let fwd = &fwd[..fwd.find("\n}\n").expect("끝")];
-        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, HANG_WATCH_KIND, msg)", "clear_hang_watch_notice(&app)"] {
+        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, HANG_WATCH_KIND, msg)", "clear_hang_watch_notice(&app)",
+                       "hold_sources_update(&mut HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner()), &source_socket, false)"] {
             assert!(fwd.contains(needle), "사건 전달 고리에 {needle} 없음");
         }
+        // 데몬마다 따로: B 의 released 는 A 가 붙잡혀 있는 동안 안 걷는다 · 마지막이 풀리면 걷는다 · held 를 낸 적 없는 소켓은 아무것도 안 걷는다.
+        let mut set = std::collections::BTreeSet::new();
+        assert!(!hold_sources_update(&mut set, "/s/hq", true));
+        assert!(!hold_sources_update(&mut set, "/s/dept", true));
+        assert!(!hold_sources_update(&mut set, "/s/dept", false), "다른 데몬이 아직 붙잡혀 있는데 걷었다");
+        assert!(!hold_sources_update(&mut set, "/s/new", false), "held 를 낸 적 없는 소켓이 걷었다");
+        assert!(hold_sources_update(&mut set, "/s/hq", false), "마지막이 풀렸는데 안 걷었다");
+        assert!(!hold_sources_update(&mut set, "/s/hq", false), "두 번 걷음");
     }
 
     #[test]

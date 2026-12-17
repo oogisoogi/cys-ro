@@ -2774,17 +2774,31 @@ fn loop_auto_restore(
     }
     // ★1.1.24 마지막 한 번(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 3번): 켤 때 cys.exe 가 붙잡혀 두 번을 다 쓰면 풀려도 좌석이 안 섰다.
     if last_chance_wanted(runs, last) && cys::env_compat("CYS_RESTORE_LAST_CHANCE").as_deref() != Some("0") {
-        let cys = env.iter().find(|(k, _)| k == "PHOENIX_CYS").map(|(_, v)| std::path::PathBuf::from(v)).unwrap_or_else(|| std::path::PathBuf::from("cys"));
+        // phoenix 와 같은 cys(codex R1 4번): 주입 목록 → 물려받은 PHOENIX_CYS → PATH 의 cys · 확인도 복원과 같은 env(PATH 선두 주입)로 띄운다.
+        let cys = env
+            .iter()
+            .find(|(k, _)| k == "PHOENIX_CYS")
+            .map(|(_, v)| std::path::PathBuf::from(v))
+            .or_else(|| std::env::var_os("PHOENIX_CYS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::path::PathBuf::from("cys"));
         // 기다리는 동안은 「복원 끝」 — 편성이 최대 1시간 묶이지 않는다. 실제로 한 번 더 돌 때만 「복원 중」.
         daemon.auto_restore_phase.store(AUTO_RESTORE_DONE, std::sync::atomic::Ordering::Relaxed);
         eprintln!("[cysd] auto-restore 두 번 실패(exit={last:?}) — {}분마다 cys 확인 {}번까지 · 정상이면 한 번 더", LAST_CHANCE_EVERY.as_secs() / 60, LAST_CHANCE_PROBES);
         let extra = last_chance_with(
             |i| {
-                let ok = probe_cys_version(&cys, LAST_CHANCE_PROBE_WAIT);
+                let ok = probe_cys_version(&cys, &env, LAST_CHANCE_PROBE_WAIT);
                 eprintln!("[cysd] auto-restore 마지막 한 번 — cys 확인 {}/{}: {}", i + 1, LAST_CHANCE_PROBES, if ok { "정상" } else { "안 돌아옴·실패" });
                 ok
             },
-            || auto_restore_attempt(&daemon.auto_restore_phase, 1, || run_auto_restore_once(&daemon, &program, &args, &env, &log_path)),
+            || {
+                auto_restore_attempt(&daemon.auto_restore_phase, 1, || {
+                    // 앞 두 번과 같게 — 다른 복원이 돌고 있으면 끝나기를 기다린다(바로 부르면 LEASE_HELD 로 빈손 성공 · codex R1 3번).
+                    if !wait_restore_run_free(|| reclaim::restore_run_lock_held(&state_dir), FOREIGN_RESTORE_WAIT, std::time::Duration::from_millis(500)) {
+                        daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, "앞선 자동 복원이 15분 넘게 끝나지 않습니다 — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요.", None);
+                    }
+                    run_auto_restore_once(&daemon, &program, &args, &env, &log_path)
+                })
+            },
             LAST_CHANCE_EVERY,
             LAST_CHANCE_PROBES,
         );
@@ -2822,13 +2836,14 @@ where
 
 /// `cys --version` 하나를 **자기 스레드**로 띄워 `wait` 안에 정상 종료면 true — 안 돌아오면 그 스레드는 버려 두고 false
 /// (붙잡힌 실행은 풀려야 끝난다 · 이 함수는 기다리지 않는다).
-fn probe_cys_version(cys: &std::path::Path, wait: std::time::Duration) -> bool {
+fn probe_cys_version(cys: &std::path::Path, env: &[(String, String)], wait: std::time::Duration) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let cys = cys.to_path_buf();
+    let env = env.to_vec();
     let spawned = std::thread::Builder::new().name("restore-cys-probe".into()).spawn(move || {
         use crate::state::HideConsole;
         let mut c = std::process::Command::new(&cys);
-        c.arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.arg("--version").envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         c.hide_console();
         let _ = tx.send(c.status().map(|st| st.success()).unwrap_or(false));
     });
@@ -6271,12 +6286,16 @@ mod auto_restore_tests {
             f
         };
         let (ok, bad, stuck) = (mk("ok", "exit 0"), mk("bad", "exit 3"), mk("stuck", "exec sleep 5"));
-        assert!(probe_cys_version(&ok, Duration::from_secs(5)));
-        assert!(!probe_cys_version(&bad, Duration::from_secs(5)));
+        assert!(probe_cys_version(&ok, &[], Duration::from_secs(5)));
+        assert!(!probe_cys_version(&bad, &[], Duration::from_secs(5)));
         let t = std::time::Instant::now();
-        assert!(!probe_cys_version(&stuck, Duration::from_millis(300)));
+        assert!(!probe_cys_version(&stuck, &[], Duration::from_millis(300)));
         assert!(t.elapsed() < Duration::from_secs(2), "붙잡힌 확인을 기다렸다: {:?}", t.elapsed());
-        assert!(!probe_cys_version(&dir.join("none"), Duration::from_secs(5)), "없는 실행 파일 = 거짓");
+        assert!(!probe_cys_version(&dir.join("none"), &[], Duration::from_secs(5)), "없는 실행 파일 = 거짓");
+        // 복원과 같은 env 로 띄운다(PATH 선두 주입 등 · codex R1 4번).
+        let envchk = mk("envchk", "[ \"$XH24_PROBE\" = yes ]");
+        assert!(probe_cys_version(&envchk, &[("XH24_PROBE".into(), "yes".into())], Duration::from_secs(5)), "주입 env 가 안 실렸다");
+        assert!(!probe_cys_version(&envchk, &[], Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6286,11 +6305,14 @@ mod auto_restore_tests {
         let src = include_str!("main.rs");
         let a = src.find("fn loop_auto_restore(").unwrap();
         let body = &src[a..a + src[a..].find("\n}\n").unwrap()];
-        for needle in ["let runs = loop_auto_restore_with(", "last_chance_wanted(runs, last)", "\"CYS_RESTORE_LAST_CHANCE\"", "store(AUTO_RESTORE_DONE", "last_chance_with("] {
+        for needle in ["let runs = loop_auto_restore_with(", "last_chance_wanted(runs, last)", "\"CYS_RESTORE_LAST_CHANCE\"", "store(AUTO_RESTORE_DONE", "last_chance_with(",
+                       "std::env::var_os(\"PHOENIX_CYS\")", "probe_cys_version(&cys, &env,"] {
             assert!(body.contains(needle), "되살리기에 {needle} 없음");
         }
         let done = body.find("store(AUTO_RESTORE_DONE").unwrap();
         assert!(done < body.find("last_chance_with(").unwrap(), "기다리기 전에 「복원 끝」 이어야 편성이 안 묶인다");
+        let extra = &body[body.find("last_chance_with(").unwrap()..];
+        assert_eq!(extra.matches("wait_restore_run_free(").count(), 1, "마지막 한 번도 앞선 복원을 기다린다(codex R1 3번)");
     }
 
     #[test]

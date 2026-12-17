@@ -37,6 +37,7 @@ fails = []
 # 붙잡힌 cys: 시작을 적고 → go 를 기다리고 → 그제야 입력을 끝까지 읽어 남긴다. HOLD=0 이면 바로 읽는다.
 STUB_CYS = r'''#!/bin/sh
 echo "$*" >> "$XH/launches"
+echo "${CYS_HOOK_AT:-none}" >> "$XH/at"
 if [ "${HOLD:-1}" = 1 ]; then
   while [ ! -e "$XH/go" ]; do [ -d "$XH" ] || exit 0; sleep 0.1; done
 fi
@@ -81,7 +82,7 @@ def lab(root, name):
     return d, env
 
 
-def run(script, d, env, payload, **extra):
+def run(script, d, env, payload, release=True, **extra):
     """(go 없이 돌아왔나, rc, stdout). 돌아옴 = 훅이 끝나고 **stdout·stderr 파이프까지 닫힘**(Claude Code 가 기다리는 것).
     제 프로세스 묶음으로 띄운다 — 못 돌아온 훅을 go 로 풀어도 안 끝나면 그 묶음만 거둔다."""
     e = dict(env)
@@ -97,6 +98,8 @@ def run(script, d, env, payload, **extra):
     t.start()
     t.join(WAIT_S)
     returned = not t.is_alive()
+    if not release:  # 붙잡힌 cys 를 그대로 둔다(쉼 표지는 cys 가 끝날 때 지워진다) — 풀기는 부른 쪽이 go 로
+        return returned, p.returncode, got.get("out", b"")
     write(os.path.join(d, "go"), "")
     t.join(REAP_S)
     if t.is_alive():
@@ -147,8 +150,11 @@ try:
 
     # ── 상태줄 ──
     d, env = lab(root, "sl-held")
+    _t = time.monotonic()
     ok, rc, out = run("cys-statusline.sh", d, env, sl)
+    _sec = time.monotonic() - _t
     check("RED-S1 붙잡힌 cys 앞에서 상태줄이 돌아온다(파이프까지 닫힘)", ok, "%.0f초 안에 안 돌아옴" % WAIT_S if not ok else "")
+    check("CTL-S1b 그 상태줄은 길어야 4초(2초 상한)", ok and _sec < 4 + 0.5, "%.2f초" % _sec)
     check("CTL-S2 exit 0 · 풀린 뒤 입력 전문", rc == 0 and wait_got(d) == sl, repr((rc, len(read(os.path.join(d, "got"))))))
 
     d, env = lab(root, "sl-ok")
@@ -184,26 +190,44 @@ try:
 
     d, env = lab(root, "rest-hook")
     t0 = int(time.time())
-    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev)
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, release=False)
     exp = rest_at(env)
-    check("RED-R1 붙잡혀 2초를 넘긴 훅이 쉼 표지를 남긴다(지금+300초)", ok and t0 + 295 <= exp <= int(time.time()) + 300, repr((ok, exp, t0)))
-    wait_got(d)
-    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev)
-    check("RED-R2 쉬는 동안 다음 훅은 cys 를 안 띄우고 곧바로 돌아온다", ok and rc == 0 and launches(d) == ["usage-event-stdin"] and sec < 1.5,
+    check("RED-R1 붙잡혀 2초를 넘긴 훅이 쉼 표지를 남긴다(지금+300초) · 길어야 4초", ok and sec < 4 and t0 + 295 <= exp <= int(time.time()) + 300,
+          repr((ok, round(sec, 2), exp, t0)))
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, release=False)
+    check("RED-R2 붙잡힌 동안 다음 훅은 cys 를 안 띄우고 곧바로 돌아온다", ok and rc == 0 and launches(d) == ["usage-event-stdin"] and sec < 1.5,
           repr((ok, rc, launches(d), round(sec, 2))))
-    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl)
-    check("RED-R3 쉬는 동안 상태줄도 cys 를 안 띄운다(빈 줄)", ok and rc == 0 and out == b"" and launches(d) == ["usage-event-stdin"] and sec < 1.5,
+    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, release=False)
+    check("RED-R3 붙잡힌 동안 상태줄도 cys 를 안 띄운다(빈 줄)", ok and rc == 0 and out == b"" and launches(d) == ["usage-event-stdin"] and sec < 1.5,
           repr((ok, out[:40], launches(d), round(sec, 2))))
-    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, CYS_PREV_STATUSLINE="cat >/dev/null; echo PREV-LINE")
-    check("RED-R4 쉬는 동안 옛 상태줄은 그대로 나온다 · cys 는 안 띄움", ok and out.strip() == b"PREV-LINE" and launches(d) == ["usage-event-stdin"],
+    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, release=False, CYS_PREV_STATUSLINE="cat >/dev/null; echo PREV-LINE")
+    check("RED-R4 붙잡힌 동안 옛 상태줄은 그대로 나온다 · cys 는 안 띄움", ok and out.strip() == b"PREV-LINE" and launches(d) == ["usage-event-stdin"],
           repr((ok, out[:40], launches(d))))
+    write(os.path.join(d, "go"), "")
+    wait_got(d)
+    t = time.monotonic()
+    while rest_at(env) and time.monotonic() - t < REAP_S:
+        time.sleep(0.05)
+    check("RED-R15 붙잡혔던 cys 가 끝나면 쉼 표지가 걷힌다(풀리면 곧바로 다시 부른다)", rest_at(env) == 0, repr(rest_at(env)))
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    check("RED-R16 쉼이 걷힌 뒤 다음 훅은 다시 cys 를 부른다", ok and launches(d) == ["usage-event-stdin", "usage-event-stdin"], repr(launches(d)))
 
     d, env = lab(root, "rest-sl")
-    ok, rc, out, _s = timed("cys-statusline.sh", d, env, sl)
-    check("RED-R5 상태줄이 2초를 넘겨도 쉼 표지를 남긴다", ok and rest_at(env) > int(time.time()), repr((ok, rest_at(env))))
-    wait_got(d)
-    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev)
+    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, release=False)
+    check("RED-R5 상태줄이 2초를 넘겨도 쉼 표지를 남긴다 · 길어야 4초", ok and sec < 4 and rest_at(env) > int(time.time()), repr((ok, round(sec, 2), rest_at(env))))
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, release=False)
     check("RED-R6 상태줄이 남긴 쉼을 도구 훅도 따른다", ok and launches(d) == ["usage-report-stdin"] and sec < 1.5, repr((launches(d), round(sec, 2))))
+    write(os.path.join(d, "go"), "")
+    wait_got(d)
+
+    d, env = lab(root, "hook-at")
+    t0 = int(time.time())
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    wait_got(d)
+    ok2, rc2, out2, _s2 = timed("cys-statusline.sh", d, env, sl, HOLD="0")
+    at = read(os.path.join(d, "at")).decode().split()
+    check("RED-R17 윈 갈래는 cys 에 부른 시각(CYS_HOOK_AT)을 넘긴다(늦게 깨어난 보고를 cys 가 버리게)",
+          len(at) == 2 and all(x.isdigit() and abs(int(x) - t0) <= 5 for x in at), repr(at))
 
     d, env = lab(root, "rest-ok")
     ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
@@ -240,6 +264,7 @@ try:
         check("CTL-R13 윈(Git Bash) 밖에서는 쉼 표지를 안 본다(맥·리눅스 종전)", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
         ok, rc, out, _s = timed("cys-statusline.sh", d, env, sl, HOLD="0")
         check("CTL-R14 윈 밖 상태줄도 종전(사람용 글)", ok and out.startswith(b"CYS-LINE"), repr(out[:40]))
+        check("CTL-R18 윈 밖은 CYS_HOOK_AT 을 안 넘긴다(종전 명령 그대로)", read(os.path.join(d, "at")).split() == [b"none", b"none"], repr(read(os.path.join(d, "at"))))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

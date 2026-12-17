@@ -498,3 +498,29 @@ fn new_held_secs_rule() {
     assert_eq!(held_secs(Some(Duration::from_secs(61)), h, None), Some(61));
     assert_eq!(held_secs(Some(Duration::from_secs(5)), h, Some(25)), Some(25), "두 번 잇달아 느림");
 }
+
+/// 두 번 느렸던 1분 잡을 끄면 느림 기록이 걷히고 붙잡힘 안내도 걷힌다(codex R1 6번 · 빠른 회차가 다시 안 와도).
+#[tokio::test]
+async fn new_disabled_job_clears_its_pace_and_notice() {
+    let r = Rig::new("cys-off", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 1, "시험 전제: 두 번 잇달아 느린 1분 잡 = 붙잡힘 알림");
+    r.job(json!({"id": r.id, "every_minutes": 0, "action": "command", "command": "true"}));
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.released"), 1, "끈 잡의 느림 기록이 남아 안내가 안 걷혔다");
+}
+
+/// 새로 켜진 데몬(옛 held 를 모름)은 붙잡힘이 없으면 첫 틱에 released 를 한 번만 낸다.
+#[tokio::test]
+async fn new_fresh_daemon_says_released_once() {
+    let r = Rig::new("cys-fresh", false);
+    HELD_TOLD.store(true, std::sync::atomic::Ordering::SeqCst); // 데몬 시작 값
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!((r.events("schedule.released"), r.events("schedule.held")), (1, 0));
+}

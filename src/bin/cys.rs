@@ -6937,14 +6937,14 @@ fn run(command: Command) -> i32 {
         }
 
         Command::UsageReportStdin { surface, quiet, agy } => {
-            if hook_call_is_stale(std::env::var("CYS_HOOK_AT").ok().as_deref(), unix_now()) {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
                 return 0;
             }
             return run_usage_report_stdin(&surface, quiet, agy)
         }
 
         Command::UsageEventStdin { surface } => {
-            if hook_call_is_stale(std::env::var("CYS_HOOK_AT").ok().as_deref(), unix_now()) {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
                 return 0;
             }
             return run_usage_event_stdin(&surface);
@@ -23774,9 +23774,19 @@ fn hook_to_event_params(v: &Value) -> Option<Value> {
 /// 붙잡았다 풀면 몇 분 전 관측이 **지금 시각으로** 도착해 최신 ctx·rate 를 덮고(10%p 낮으면 압축으로 오판 → 60% 순환 지연) 다른 도구 호출의
 /// PRE/POST 와 짝지어진다. 훅이 부른 시각(`CYS_HOOK_AT` · epoch 초)보다 30초 넘게 늦게 깨어났으면 보내지 않는다(관측은 버려도 되는 값).
 /// 값이 없거나 깨졌거나 미래(시계 되돌림)면 종전대로 보낸다.
+/// 미래(시계가 되돌아감 · 5초 넘게 앞)도 버린다 — 얼마나 늦었는지 모르는 보고다(codex R2).
 const HOOK_STALE_SECS: u64 = 30;
 fn hook_call_is_stale(at: Option<&str>, now: u64) -> bool {
-    at.and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|t| now > t && now - t > HOOK_STALE_SECS)
+    at.and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|t| now.saturating_sub(t) > HOOK_STALE_SECS || t > now + 5)
+}
+
+/// `CYS_HOOK_AT` 을 읽고 **곧바로 지운다** — 이 cys 가 데몬을 자동 기동하면 그 데몬·좌석 자손이 옛 시각을 물려받아 정상 보고를 버린다(codex R2).
+fn take_hook_at() -> Option<String> {
+    let v = std::env::var("CYS_HOOK_AT").ok();
+    if v.is_some() {
+        std::env::remove_var("CYS_HOOK_AT");
+    }
+    v
 }
 
 fn run_usage_event_stdin(surface: &Option<String>) -> i32 {
@@ -63472,11 +63482,11 @@ mod hook_stale_tests {
     #[test]
     fn stale_hook_call_is_dropped_only_past_30s() {
         let now = 1_800_000_000u64;
-        let got: Vec<bool> = [None, Some(""), Some("x1"), Some("1800000000"), Some("1799999970"), Some("1799999969"), Some("1799990000"), Some("1800009999")]
+        let got: Vec<bool> = [None, Some(""), Some("x1"), Some("1800000000"), Some("1799999970"), Some("1799999969"), Some("1799990000"), Some("1800000005"), Some("1800000006"), Some("1800009999")]
             .iter()
             .map(|v| hook_call_is_stale(*v, now))
             .collect();
-        assert_eq!(got, vec![false, false, false, false, false, true, true, false]);
+        assert_eq!(got, vec![false, false, false, false, false, true, true, false, true, true], "30초 넘게 늦음 · 5초 넘게 미래 = 버림");
     }
 
     /// 배선: 두 사용량 명령 모두 보내기 전에 본다.
@@ -63486,7 +63496,16 @@ mod hook_stale_tests {
         for arm in ["Command::UsageReportStdin { surface, quiet, agy } => {", "Command::UsageEventStdin { surface } => {"] {
             let a = src.find(arm).unwrap_or_else(|| panic!("{arm} 없음"));
             let body = &src[a..a + 300];
-            assert!(body.contains("hook_call_is_stale(std::env::var(\"CYS_HOOK_AT\")"), "{arm} 가 늦은 보고를 안 본다");
+            assert!(body.contains("hook_call_is_stale(take_hook_at().as_deref()"), "{arm} 가 늦은 보고를 안 본다");
         }
+    }
+
+    /// 읽으면 지운다 — 자동 기동된 데몬·자손에 옛 시각이 새지 않게.
+    #[test]
+    fn hook_at_is_taken_once() {
+        std::env::set_var("CYS_HOOK_AT", "123");
+        assert_eq!(take_hook_at().as_deref(), Some("123"));
+        assert!(std::env::var_os("CYS_HOOK_AT").is_none(), "읽은 뒤에도 남았다");
+        assert_eq!(take_hook_at(), None);
     }
 }

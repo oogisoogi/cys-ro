@@ -524,3 +524,22 @@ async fn new_fresh_daemon_says_released_once() {
     scheduler_tick(&r.daemon);
     assert_eq!((r.events("schedule.released"), r.events("schedule.held")), (1, 0));
 }
+
+/// 두 번 느렸던 1분 잡을 10분 잡으로 바꾸면 「1분 잡」 붙잡힘에서 빠진다(codex R2 · 다음 회차를 기다리지 않고).
+#[tokio::test]
+async fn new_period_change_reclassifies_the_pace() {
+    let r = Rig::new("cys-period", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 1, "시험 전제");
+    let cmd = format!("echo $$ >> '{0}/starts'; [ -e '{0}/fast' ] || sleep 0.4; echo done", r.root.display());
+    r.job(json!({"id": r.id, "every_minutes": 10, "action": "command", "command": cmd}));
+    std::fs::write(state_path(&r.daemon), json!({"last_fired": {r.id.as_str(): now_epoch() as i64}}).to_string()).unwrap();
+    mem_record(&r.id, now_epoch() as i64);
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.released"), 1, "10분 잡으로 바꿨는데 1분 잡 붙잡힘이 남았다");
+}

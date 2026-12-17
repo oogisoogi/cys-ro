@@ -3617,6 +3617,8 @@ struct Pace {
 const SLOW_ROUND: Duration = Duration::from_secs(20);
 /// 1분 잡의 회차가 이만큼 안 끝나면 붙잡힘 알림(VERIFY C-2 의 2번).
 const HELD_ROUND: Duration = Duration::from_secs(60);
+/// 붙잡힌 동안 held 를 다시 내는 간격.
+const HELD_REPEAT: Duration = Duration::from_secs(300);
 /// 벌린 간격(분) — 잇달아 느린 회차 2·3·4번째부터(master#34d9675b Q1 = 상한 10분).
 const WIDEN_MINUTES: [u64; 3] = [2, 5, 10];
 
@@ -3722,10 +3724,20 @@ fn claim_round(job: &Job) -> RoundClaim {
 }
 
 /// 지금 잡 표에서 막기 대상인 켜진 주기 잡만 느림 기록을 남긴다.
+/// 주기를 바꾼 잡은 「1분 잡」 분류도 지금 값으로(codex R2).
 fn prune_pace(jobs: &[Job]) {
-    let keep: std::collections::BTreeSet<&str> =
-        jobs.iter().filter(|j| j.every_minutes.is_some_and(|m| m > 0) && guarded(j)).map(|j| j.id.as_str()).collect();
-    PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| keep.contains(id.as_str()));
+    let keep: BTreeMap<&str, bool> = jobs
+        .iter()
+        .filter(|j| j.every_minutes.is_some_and(|m| m > 0) && guarded(j))
+        .map(|j| (j.id.as_str(), j.every_minutes == Some(1)))
+        .collect();
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| match keep.get(id.as_str()) {
+        Some(&one) => {
+            p.one_min = one;
+            true
+        }
+        None => false,
+    });
 }
 
 /// 벌린 간격(순수) — 잇달아 느린 회차가 2번째부터 2 → 5 → 10분 · 원래 간격보다 짧게는 안 함 · 0(꺼진 잡)은 그대로.
@@ -3759,12 +3771,19 @@ fn held_watch(daemon: &Daemon) {
     let live = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|r| r.one_min).map(|r| r.start.elapsed()).max();
     let slow = PACE.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|p| p.one_min && p.slow >= 2).map(|p| p.last_secs).max();
     use std::sync::atomic::Ordering::SeqCst;
+    // 붙잡힌 동안 5분마다 다시 낸다 — 붙잡힌 뒤 처음 연결한 앱(다시 연 창)은 지난 사건을 못 받는다(codex R2 · 앱은 같은 안내 칸을 덮어쓴다).
+    static HELD_PUBLISHED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = HELD_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
     match held_secs(live, held_round(), slow) {
-        Some(secs) if !HELD_TOLD.swap(true, SeqCst) => {
-            eprintln!("[cysd] schedule: 1분 잡 회차가 {secs}초째 안 끝남 — 붙잡힘 알림");
+        Some(secs) if !HELD_TOLD.swap(true, SeqCst) || last.is_none_or(|t| t.elapsed() >= HELD_REPEAT) => {
+            if last.is_none() {
+                eprintln!("[cysd] schedule: 1분 잡 회차가 {secs}초째 안 끝남 — 붙잡힘 알림");
+            }
+            *last = Some(std::time::Instant::now());
             daemon.bus.publish("schedule.held", "schedule", None, json!({"secs": secs}));
         }
         None if HELD_TOLD.swap(false, SeqCst) => {
+            *last = None;
             eprintln!("[cysd] schedule: 1분 잡이 다시 제때 끝남 — 붙잡힘 알림 걷음");
             daemon.bus.publish("schedule.released", "schedule", None, json!({}));
         }

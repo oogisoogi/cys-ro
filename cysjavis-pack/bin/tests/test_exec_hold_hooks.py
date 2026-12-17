@@ -176,7 +176,7 @@ try:
     # RED-R* = 쉬기 전(2초 상한만) 붉었던 행 · CTL-R* = 그때도 초록이던 행.
     def rest_at(env):
         try:
-            return int(read(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest")).strip() or b"0")
+            return int((read(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest")).split() or [b"0"])[0])
         except ValueError:
             return -1
 
@@ -211,6 +211,18 @@ try:
     check("RED-R15 붙잡혔던 cys 가 끝나면 쉼 표지가 걷힌다(풀리면 곧바로 다시 부른다)", rest_at(env) == 0, repr(rest_at(env)))
     ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, HOLD="0")
     check("RED-R16 쉼이 걷힌 뒤 다음 훅은 다시 cys 를 부른다", ok and launches(d) == ["usage-event-stdin", "usage-event-stdin"], repr(launches(d)))
+
+    # 쉼 표지의 주인 = 쉼을 만든 훅 — 다른 좌석이 뒤에 다시 쓴 쉼은 앞 호출이 끝나도 안 지운다(codex R2: 아직 붙잡힌 호출의 쉼을 남이 걷음).
+    d, env = lab(root, "rest-owner")
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev, release=False)
+    rf = os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest")
+    mine = read(rf).split()
+    check("RED-R19a 쉼 표지 = 「만료 주인」 두 칸", ok and len(mine) == 2 and mine[1].isdigit(), repr(mine))
+    write(rf, "%d 999999\n" % (int(time.time()) + 300))  # 다른 좌석(아직 붙잡힘)이 다시 씀
+    write(os.path.join(d, "go"), "")
+    wait_got(d)
+    time.sleep(0.5)
+    check("RED-R19 남이 다시 쓴 쉼은 앞 호출이 끝나도 남는다", read(rf).split()[1:] == [b"999999"], repr(read(rf)))
 
     d, env = lab(root, "rest-sl")
     ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, release=False)

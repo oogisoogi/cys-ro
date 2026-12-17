@@ -27825,10 +27825,16 @@ fn restore_inject_claim(sid: u64) -> bool {
     //   낡은 표식을 갈아 끼우는 경우는 그 창이 TTL 만큼 넓어 경합이 사실상 없고, 설령 겹쳐도
     //   귀결은 「말이 두 번」이라 위 fail-open 원칙과 같은 방향이다.
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(_) => true,
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let tok = restore_mark_token_take(sid);
+            let _ = f.write_all(tok.as_bytes()); // ★(codex 1R MAJOR 3) 소유 토큰 — 해제는 이 토큰일 때만
+            true
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // 낡은 표식 → 시각을 전진시키고 내가 넣는다(위 is_duplicate 가 이미 낡았다고 판정했다).
-            std::fs::write(&path, b"").is_ok() || true
+            let tok = restore_mark_token_take(sid);
+            std::fs::write(&path, tok.as_bytes()).is_ok() || true
         }
         Err(e) => {
             // ★(v112-restore) fail-open 은 유지하되 **조용히 열지 않는다** — 윈에서 이 분기가 매번 열려
@@ -27843,11 +27849,26 @@ fn restore_inject_claim(sid: u64) -> bool {
     }
 }
 
+/// ★(codex 1R MAJOR 3) 이 프로세스가 잡은 복원 1회 표식의 소유 토큰(좌석 → 토큰). 표식 파일 본문에 같은 토큰을 쓴다.
+static RESTORE_MARK_TOKENS: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
+
+/// 새 소유 토큰을 만들어 이 좌석의 것으로 기록하고 돌려준다(pid · 나노초 · 좌석).
+fn restore_mark_token_take(sid: u64) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tok = format!("cys-restore-mark {} {nanos} {sid}", std::process::id());
+    RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(sid, tok.clone());
+    tok
+}
+
 /// ★(B2 ⓒ) 복원 1회 표식 해제 — 이 회차가 그 좌석에 넣으려던 기동이 **실패로 확정**됐을 때만 부른다(표식 = 「넣었다」 의 기록).
-/// 없거나 못 지우면 조용히 둔다(TTL 이 푼다 · 지우지 못해 생기는 결과 = 종전).
+/// ★(codex 1R MAJOR 3) **이 프로세스가 잡은 표식만**(파일 본문 = 내 소유 토큰) 지운다 — 그 사이 다른 복원 프로세스가 다시 잡은 표식·
+/// 옛 판의 빈 표식·잡은 적 없는 좌석(launch-agent 가 부른 경우)은 그대로 둔다. 없거나 못 지우면 조용히 둔다(TTL 이 푼다 = 종전).
 fn restore_inject_mark_release(sid: u64) {
+    let Some(tok) = RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&sid)) else {
+        return;
+    };
     let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
-    if std::fs::remove_file(&path).is_ok() {
+    if std::fs::read(&path).is_ok_and(|b| b == tok.as_bytes()) && std::fs::remove_file(&path).is_ok() {
         eprintln!("[restore] 기동 실패 좌석 surface:{sid} 의 복원 1회 표식을 풀었다(다음 회차가 건너뛰지 않게)");
     }
 }
@@ -28437,6 +28458,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     Ok(v) => v,
                     Err(e) => {
                         // 바깥 Err = 좌석에 아무것도 치지 않음(agent spec 해석 실패 · 입력줄 선정리 거부 — TICKET=cysr-1118-seat ②).
+                        // ★(codex 1R MAJOR 3) 기동 글 0 = 「방금 복원됨」 이 아니다 — 이 회차가 잡은 300초 표식을 푼다(원인이 풀리면 다음 회차가 바로 잇는다).
+                        restore_inject_mark_release(sid);
                         println!("· {role}: 좌석 내 재연결 준비 실패({e}) — 건너뜀(기동 글 0 · 좌석 보존 · fresh 폴백 0)");
                         fail += 1;
                         continue;
@@ -28481,6 +28504,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   second directive). Keep the seat, like launch-agent's 90/91.
                     Err(e) if is_journal_refusal(&e) => {
                         refused += 1;
+                        if is_launch_write_err(&e) {
+                            restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
+                        }
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), false) } // ⑪·codex 1R C2: 잇는 기동 글 수락 뒤(주입 거절)만 유지 · 기동 글 0바이트 거절·새 대화 = 되돌림
                         println!(
                             "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \

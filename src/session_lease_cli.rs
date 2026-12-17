@@ -878,7 +878,7 @@ pub(crate) fn inject_claim_or_lease(sid: u64, sess: Option<&str>) -> bool {
         return false;
     }
     let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
-    let _ = std::fs::write(&path, b""); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음
+    let _ = std::fs::write(&path, restore_mark_token_take(sid).as_bytes()); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음(소유 토큰 · codex 1R MAJOR 3)
     true
 }
 

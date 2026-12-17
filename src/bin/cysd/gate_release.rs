@@ -98,6 +98,10 @@ pub(crate) fn legacy_continuity(earliest_record: Option<f64>, seat_born: f64) ->
 /// 세션 기록(jsonl) 앞부분의 가장 이른 `timestamp`(RFC 3339) — 앞 256 KiB · 200줄만 본다(이어진 대화의 옛 기록은 파일 앞에 있다).
 pub(crate) fn earliest_record_epoch(path: &std::path::Path) -> Option<f64> {
     use std::io::{BufRead, Read};
+    // ★(codex 4R major) 일반 파일만 — FIFO·장치 같은 특수 파일은 open/read 가 워치독 틱을 멈출 수 있다(모름으로 접는다 · 링크는 따라간 실물로 본다).
+    if !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
     let f = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(f.take(256 * 1024));
     let mut earliest: Option<f64> = None;
@@ -469,6 +473,31 @@ mod tests {
         let body: String = stamps.iter().map(|t| format!("{{\"type\":\"user\",\"timestamp\":\"{t}\"}}\n")).collect();
         std::fs::write(&p, format!("{{\"type\":\"summary\"}}\nnot json\n{body}")).unwrap();
         p.display().to_string()
+    }
+
+    /// codex 4R major: 등록 경로가 FIFO 같은 특수 파일이면 워치독 틱이 open/read 에서 멈추면 안 된다 — 일반 파일만 읽고 나머지는 모름.
+    #[cfg(unix)]
+    #[test]
+    fn earliest_record_epoch_never_blocks_on_a_fifo() {
+        let dir = std::env::temp_dir().join(format!("cys-gr-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("s.jsonl");
+        let _ = std::fs::remove_file(&fifo);
+        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "시험 전제: mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(earliest_record_epoch(&p));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        // 막혔으면 쓰는 쪽을 열어 풀어 준다(시험 스레드 정리)
+        if got.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.ok(), Some(None), "FIFO 경로에서 판독이 3초 안에 「모름」 으로 돌아오지 않았다(워치독 틱 정지)");
+        assert_eq!(earliest_record_epoch(std::path::Path::new("/nonexistent/x.jsonl")), None);
     }
 
     #[cfg(unix)]

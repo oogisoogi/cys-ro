@@ -195,7 +195,7 @@ jobs:
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/topbar_count_gate.py':
                       "상단 첫 화면 누를 것 계수 게이트(S10b 화면 다이어트) — 지워지면 상단 단추 되살아남 회귀가 안 잡힌다.",
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/counsel_notice_gate.py':
-                      "상담소 안내문 확인 게이트(S10b AG5) — 지워지면 안내 확인 계기 회귀가 안 잡힌다.",
+                      "자동 보고 안내 창 0 · 켜기/끄기 게이트(S10b AG5 → 1.1.24 창 없앰) — 지워지면 안내 창 되살아남·켜기/끄기 줄 회귀가 안 잡힌다.",
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/chatdrop_gate.py':
                       "대화 입력칸 파일 끌어 놓기 게이트(S11 TC3) — 지워지면 끌어 놓기 판정(입력칸 · 보기 칸 제외) 회귀가 안 잡힌다.",
                   # ★TICKET=cysr-1120-integ2(1.1.20 #30): S6 마크다운 게이트 배선(토큰 = 실행 줄에만 · 위 MAJOR-1 교훈).

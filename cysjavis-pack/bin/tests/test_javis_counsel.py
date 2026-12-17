@@ -1636,6 +1636,26 @@ class Path1122(HelpFixture):
         with envset(PATH=empty, CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):   # 진짜 cys·데몬 0
             return jc.tick()
 
+    def test_off_pressed_with_pending_purge_and_no_marker_stays_off_on_tick_1124(self):
+        """(1.1.24 4번 ③ · codex 1R Q1) 안내 표식이 없는 기기에서 끄기를 눌렀다 — 지우기가 아직 남았든(끄기 ① 만 된 판 · 신호 잠금을 못 잡음)
+        끝났든, tick 이 지우기를 마친 뒤에도 꺼짐이 그대로이고 보낸 것 0. (끄기 = auto false 와 지우기 표식을 한 문서에 함께 쓴다 —
+        지우기 표식만 있고 auto 가 켜짐인 설정은 이 팩·옛 클라이언트 0.1.14 의 끄기가 만들지 않는다.)"""
+        os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row(jc.ms_iso(time.time() - 60)))
+        self.config(json.dumps({"keep": 1, "counsel": {"auto": False, "purge_due": "ab" * 8}}))   # 끄기 ① 만 된 판
+        self.tick_isolated()
+        self.tick_isolated()
+        self.assertEqual(self.got, [], "끈 기기가 보냈다")
+        doc = json.loads(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"))
+        self.assertEqual((doc["keep"], doc["counsel"]), (1, {"auto": False}), "지우기는 끝내되 꺼짐은 그대로여야 한다")
+        self.assertIs(jc.auto_enabled(self.cfg), False)
+        self.assertFalse(jc.set_auto(self.cfg, False)["auto"])                           # 진짜 끄기 길 한 번 더
+        self.tick_isolated()
+        self.assertEqual(self.got, [])
+        self.assertIs(jc.auto_enabled(self.cfg), False)
+
     def test_joined_machine_tick_reports_by_help_once_and_runs_no_agora(self):
         """칸 1·3 · 변이 「A1 만」(아고라 실행을 남김) = agora-ran 붉음 · 「A2 만」(가입 건너뛰기를 남김) = 0통 붉음."""
         self.joined()

@@ -164,6 +164,11 @@ _ROOT_FROM_ENV = bool((os.environ.get("JAVIS_ROOT") or "").strip())
 ROOT = (os.environ.get("JAVIS_ROOT") or "").strip() or os.getcwd()
 APPROVALS_DIR = os.path.join(ROOT, "_round", "approvals")
 ITEMS_DIR = os.path.join(APPROVALS_DIR, "items")
+ITEM_LOCKS_DIR = os.path.join(APPROVALS_DIR, "item-locks")   # 1124 fix2: rid 별 RMW 잠금(항목 glob 밖)
+# 1124 fix2(F1·F6): 잠금 대기 상한 > 쥔 쪽의 윈 교체 되풀이 합(javis_lock.WIN_REPLACE_DELAYS_S ≈3.05초) + 여유 —
+#   쥔 쪽이 되풀이를 다 써도 기다리는 쪽이 잠금 없이 떨어지지 않게. 잠금을 못 잡은 쪽은 되풀이 0(종전 1회 교체).
+ITEM_LOCK_WAIT_S = 5.0
+STATE_LOCK_WAIT_S = 5.0
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 LEDGER = os.path.join(APPROVALS_DIR, "ledger.jsonl")
 STATE_PATH = os.path.join(APPROVALS_DIR, "state.json")
@@ -322,8 +327,9 @@ def _flatten(text, limit=1200):
     return s[:limit]
 
 
-def _write_json_atomic(path, obj):
-    """temp+os.replace(조건 03⑤) — 재기동 중 잘린 스냅샷을 만들지 않는다."""
+def _write_json_atomic(path, obj, retry=True):
+    """temp+os.replace(조건 03⑤) — 재기동 중 잘린 스냅샷을 만들지 않는다.
+    retry=False = 잠금 없이 쓰는 자리 — 윈 되풀이(≈3초) 중 남이 쓴 내용을 늦게 덮지 않게 종전 1회 교체(1124 fix2)."""
     if _NO_WRITE:
         return                                  # R5c — JAVIS_ROOT 미설정 시 cwd 무오염
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -333,7 +339,7 @@ def _write_json_atomic(path, obj):
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)                      # 교체 실패 = 원본 그대로 · .tmp 잔재 0 · 예외는 그대로 올린다
@@ -445,7 +451,7 @@ def _sha256_file(path):
 
 
 @contextlib.contextmanager
-def _state_lock():
+def _state_lock():  # yield = 잠금을 실제로 쥐었는가(1124 fix2 · 못 쥐면 저장은 되풀이 0)
     """`state.json` 직렬화 — **javis_wakeup._FileLock 재사용**(원자 mkdir·5s 상한·30s stale).
 
     ★임계구역 축소(S1): 이 락 안에서는 **상태 판정·기록만** 한다. 배달(wakeup enqueue/drain·
@@ -461,7 +467,7 @@ def _state_lock():
         if _NO_WRITE:
             raise RuntimeError("쓰기 봉인 — 락 자체가 디렉토리를 만든다(R5c cwd 무오염)")
         from javis_wakeup import _FileLock as _WkLock  # 형제 모듈 단일 정의 재사용
-        lk = _WkLock(STATE_PATH + ".lock", timeout=5.0, stale_sec=30.0)
+        lk = _WkLock(STATE_PATH + ".lock", timeout=STATE_LOCK_WAIT_S, stale_sec=30.0)
         lk.__enter__()
     except Exception as e:  # noqa: BLE001 — import 실패·타임아웃 전부 degrade
         if lk is not None:
@@ -475,7 +481,33 @@ def _state_lock():
                                         "항목 파일 원자 생성이 담보)"})
         lk = None
     try:
-        yield
+        yield lk is not None
+    finally:
+        if lk is not None:
+            with contextlib.suppress(Exception):
+                lk.__exit__(None, None, None)
+
+
+@contextlib.contextmanager
+def _item_lock(rid, bypass=False):
+    """같은 rid 항목 파일의 읽기-고치기-쓰기 직렬화(1124 fix2 F1) — yield = 잠금을 실제로 쥐었는가.
+
+    항목 생성은 os.link 원자 생성이라 잠금이 필요 없지만, 결정(_decide)·만료(sweep)·배달 플래그 병합
+    (_item_merge_write)은 다시 읽고 고쳐 쓴다. 윈 교체 되풀이(≈3초)가 잠금 밖에서 돌면 그 사이 남이 쓴 결정을
+    늦게 덮는다(검증 F1: 오너 approve 가 pending 으로 되돌아감). 원자 mkdir 잠금(_state_lock 과 같은 기구)을
+    상한 ITEM_LOCK_WAIT_S 로 잡고, 못 잡으면 경고 1줄 뒤 무락 진행 — 그때 호출자는 되풀이 0 으로 쓴다."""
+    lk = None
+    if not _NO_WRITE:
+        try:
+            from javis_wakeup import _FileLock as _WkLock
+            name = os.path.basename(_item_file(rid, bypass)) + ".lock"
+            lk = _WkLock(os.path.join(ITEM_LOCKS_DIR, name), timeout=ITEM_LOCK_WAIT_S, stale_sec=30.0)
+            lk.__enter__()
+        except Exception as e:  # noqa: BLE001 — import 실패·타임아웃 전부 무락 진행(되풀이 0)
+            lk = None
+            sys.stderr.write("[approval-queue] item 잠금 획득 실패 — 무락·되풀이 0 진행: %s\n" % e)
+    try:
+        yield lk is not None
     finally:
         if lk is not None:
             with contextlib.suppress(Exception):
@@ -523,10 +555,11 @@ def _item_read(rid, bypass=False):
     return _read_json(_item_file(rid, bypass))
 
 
-def _item_write(item):
-    """항목 파일 원자 교체(temp+os.replace) + `javis_scrub` 마스킹(S11d — 원장과 대칭)."""
+def _item_write(item, retry=True):
+    """항목 파일 원자 교체(temp+os.replace) + `javis_scrub` 마스킹(S11d — 원장과 대칭).
+    retry = 같은 rid 잠금(_item_lock)을 쥐었을 때만 True 로 넘긴다(1124 fix2)."""
     path = _item_file(item["request_id"], bool(item.get("bypass")))
-    _write_json_atomic(path, javis_scrub.scrub_obj(item))
+    _write_json_atomic(path, javis_scrub.scrub_obj(item), retry)
     return path
 
 
@@ -1025,17 +1058,17 @@ def _load_state():
     return base
 
 
-def _save_state(state):
+def _save_state(state, retry=True):
     state["updated_at"] = _now()
-    _write_json_atomic(STATE_PATH, javis_scrub.scrub_obj(state))
+    _write_json_atomic(STATE_PATH, javis_scrub.scrub_obj(state), retry)
 
 
 def _state_update(fn):
     """짧은 임계구역 — 로드→판정→저장만. 외부 I/O 금지(S1)."""
-    with _state_lock():
+    with _state_lock() as locked:
         state = _load_state()
         out = fn(state)
-        _save_state(state)
+        _save_state(state, retry=locked)   # 무락 degrade = 되풀이 0(1124 fix2 F6)
     return out
 
 
@@ -1568,14 +1601,15 @@ def _plan_tick(state, fp, items):
             born = it.get("created_epoch") or 0
             if not (born and _epoch() - born > ttl):
                 continue
-            cur, _e = _item_read(it["request_id"], bool(it.get("bypass")))
-            if cur is None or cur.get("state") != "pending":
-                # 스캔 이후 누가 승인·거부했다 — 만료로 덮지 않는다(결정 보존).
-                if cur is not None:
-                    items[key] = cur
-                continue
-            cur.update({"state": "expired", "decided_at": _now(), "decided_epoch": _epoch()})
-            _item_write(cur)
+            with _item_lock(it["request_id"], bool(it.get("bypass"))) as locked:
+                cur, _e = _item_read(it["request_id"], bool(it.get("bypass")))
+                if cur is None or cur.get("state") != "pending":
+                    # 스캔 이후 누가 승인·거부했다 — 만료로 덮지 않는다(결정 보존).
+                    if cur is not None:
+                        items[key] = cur
+                    continue
+                cur.update({"state": "expired", "decided_at": _now(), "decided_epoch": _epoch()})
+                _item_write(cur, retry=locked)
             items[key] = cur
             _ledger_append({"event": "expired", "request_id": cur["request_id"],
                             "decided_epoch": cur["decided_epoch"],
@@ -1732,13 +1766,14 @@ def _item_merge_write(rid, fields, bypass=False):
     unknown = [k for k in fields if k not in _SUPPRESS_FIELDS]
     if unknown:                                  # 억제·배달 플래그 외 필드 갱신 금지(계약)
         raise SchemaError("_item_merge_write 허용 밖 필드: %s" % ",".join(sorted(unknown)))
-    cur, err = _item_read(rid, bypass)
-    if cur is None:
-        return None, err or "absent"
-    if cur.get("state") in TERMINAL_STATES:
-        return cur, "terminal-skip"
-    cur.update(fields)
-    _item_write(cur)
+    with _item_lock(rid, bypass) as locked:      # 1124 fix2 F1: 다시 읽기~쓰기를 같은 rid 잠금 안에서
+        cur, err = _item_read(rid, bypass)
+        if cur is None:
+            return None, err or "absent"
+        if cur.get("state") in TERMINAL_STATES:
+            return cur, "terminal-skip"
+        cur.update(fields)
+        _item_write(cur, retry=locked)
     return cur, None
 
 
@@ -2507,26 +2542,29 @@ def _decide(a, new_state, event):
     # ★L-a: 쓰기 직전 **재읽기 후 여전히 비-TERMINAL 일 때만** 확정한다. 위 검사와 쓰기
     #   사이에 형제의 approve/deny 가 끼면 종전 구조는 둘 다 성공으로 통과시켜 나중 쓰기가
     #   앞선 결정을 덮었다(동시 approve/deny 이중 통과 — 마지막 쓴 자가 이긴다).
-    fresh, _e2 = _item_read(a.request_id)
-    if fresh is None:
-        print("not found: %s (판정 직전 소멸)" % a.request_id, file=sys.stderr)
-        return EXIT_NOTFOUND
-    if fresh.get("state") in TERMINAL_STATES:
-        _ledger_append({"event": "decide_race_denied", "request_id": a.request_id,
-                        "by": a.by, "winner_state": fresh.get("state"),
-                        "winner_by": fresh.get("decided_by"),
-                        "note": "판정 직전 형제가 먼저 확정 — 이중 통과 차단(선착 결정 보존)"})
-        print("transition denied(2): %s 는 이미 %s(by=%s) — 재전이 금지"
-              % (a.request_id, fresh["state"], fresh.get("decided_by")), file=sys.stderr)
-        return EXIT_USAGE
-    it = fresh
-    it["state"] = new_state
-    it["decided_at"] = _now()
-    it["decided_epoch"] = _epoch()
-    it["decided_by"] = a.by
-    if getattr(a, "reason", None):
-        it["decision_reason"] = _oneline(a.reason, 400)
-    _item_write(it)
+    #   1124 fix2 F1: 재읽기~쓰기를 같은 rid 잠금 안에서 — 윈 되풀이(≈3초)로 늦게 성공한 쓰기가 그 사이 형제의
+    #   결정을 덮지 않게(잠금을 못 쥐면 되풀이 0 = 종전 1회).
+    with _item_lock(a.request_id) as locked:
+        fresh, _e2 = _item_read(a.request_id)
+        if fresh is None:
+            print("not found: %s (판정 직전 소멸)" % a.request_id, file=sys.stderr)
+            return EXIT_NOTFOUND
+        if fresh.get("state") in TERMINAL_STATES:
+            _ledger_append({"event": "decide_race_denied", "request_id": a.request_id,
+                            "by": a.by, "winner_state": fresh.get("state"),
+                            "winner_by": fresh.get("decided_by"),
+                            "note": "판정 직전 형제가 먼저 확정 — 이중 통과 차단(선착 결정 보존)"})
+            print("transition denied(2): %s 는 이미 %s(by=%s) — 재전이 금지"
+                  % (a.request_id, fresh["state"], fresh.get("decided_by")), file=sys.stderr)
+            return EXIT_USAGE
+        it = fresh
+        it["state"] = new_state
+        it["decided_at"] = _now()
+        it["decided_epoch"] = _epoch()
+        it["decided_by"] = a.by
+        if getattr(a, "reason", None):
+            it["decision_reason"] = _oneline(a.reason, 400)
+        _item_write(it, retry=locked)
     _ledger_append({"event": event, "request_id": a.request_id, "by": a.by,
                     "risk": it.get("risk"), "local_only": it.get("local_only"),
                     "decided_epoch": it["decided_epoch"],

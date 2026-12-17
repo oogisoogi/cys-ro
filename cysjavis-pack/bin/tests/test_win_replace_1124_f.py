@@ -151,8 +151,8 @@ class B_DigestFile(_Base):
         self.assertEqual(len(inj.hits), 1)
 
 
-class C_ApproveDecisionEndToEnd(_Base):
-    """승인 결정(allow) 기록 — 교체 거부가 「결정됨」 으로 보이는 길이 없는가."""
+class _ItemBase(_Base):
+    """항목 1건을 만들어 둔 바탕(C·D 공용 · 시험 메서드 없음)."""
 
     RID = "req-1124f-a"
 
@@ -190,6 +190,10 @@ class C_ApproveDecisionEndToEnd(_Base):
                         rows.append(d)
         return rows
 
+
+class C_ApproveDecisionEndToEnd(_ItemBase):
+    """승인 결정(allow) 기록 — 교체 거부가 「결정됨」 으로 보이는 길이 없는가."""
+
     def test_transient_denial_decision_is_recorded(self):
         with _Inject(2, lambda d: d == self.item_path).on() as inj:
             rc, out, err = self._approve()
@@ -214,6 +218,87 @@ class C_ApproveDecisionEndToEnd(_Base):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self._item_state(), "approved")
         self.assertEqual(len(inj.hits), 1)
+
+
+class D_LateRetryMustNotOverwrite(_ItemBase):
+    """fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F1·F6): 되풀이로 늦게 성공한 교체가 남의 결정을 덮지 않는가.
+
+    형제 프로세스 = 스레드 — 첫 교체가 거부돼 되풀이 sleep 에 들어간 순간 형제의 결정(approve/deny)을 띄우고
+    1초까지 기다린다. 같은 rid 잠금이 없으면 형제가 먼저 쓰고 늦은 되풀이가 그것을 덮는다(고치기 전 = 붉음)."""
+
+    def _decide_args(self, by):
+        import argparse
+        return argparse.Namespace(request_id=self.RID, by=by, reason=None)
+
+    def _race(self, first, sibling_state):
+        """first() 의 첫 교체를 1회 거부 · 되풀이 sleep 동안 형제 결정 스레드 → (first 결과, 형제 rc, inj)."""
+        import threading
+        box = {}
+
+        def sibling():
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                box["rc"] = self.Q._decide(self._decide_args("sibling"), sibling_state, sibling_state)
+
+        th = threading.Thread(target=sibling)
+        inj = _Inject(1, lambda d: d == self.item_path)
+
+        def sleep_hook(s):
+            if not th.is_alive() and "rc" not in box:
+                th.start()
+                th.join(1.0)          # 잠금이 없으면 형제가 이 사이에 쓰고 끝난다
+
+        with inj.on():
+            with mock.patch.object(javis_lock, "_sleep", sleep_hook):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    res = first()
+            th.join(10.0)
+        return res, box.get("rc"), inj
+
+    def _item(self):
+        with open(self.item_path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_f1_delivery_merge_does_not_revert_owner_approve(self):
+        res, sib_rc, inj = self._race(
+            lambda: self.Q._item_merge_write(self.RID, {"delivery_ok": True}), "approved")
+        self.assertEqual(sib_rc, 0)
+        self.assertEqual(self._item()["state"], "approved")            # 고치기 전 = pending 으로 되돌아감
+        self.assertEqual(self._item().get("decided_by"), "sibling")
+        self.assertTrue(self._item().get("delivery_ok"))                # 병합 플래그도 남는다(형제가 다시 읽고 씀)
+        self.assertEqual(len(self._ledger_events("approved")), 1)
+
+    def test_f1_late_approve_does_not_overwrite_concurrent_deny(self):
+        res, sib_rc, inj = self._race(
+            lambda: self.Q._decide(self._decide_args("first"), "approved", "approved"), "denied")
+        decided = self._ledger_events("approved") + self._ledger_events("denied")
+        self.assertEqual(len(decided), 1, decided)                       # 고치기 전 = 둘 다 rc 0 · 원장에 둘 다
+        self.assertEqual(self._item()["state"], decided[0]["event"])     # 원장 = 파일
+
+    def test_f1_lock_degraded_means_single_replace(self):
+        lock = os.path.join(self.Q.ITEM_LOCKS_DIR, os.path.basename(self.item_path) + ".lock")
+        os.makedirs(lock)                                                 # 남이 쥔 채(신선 · stale 아님)
+        with mock.patch.object(self.Q, "ITEM_LOCK_WAIT_S", 0.1):
+            with _Inject(1, lambda d: d == self.item_path).on() as inj:
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(PermissionError):
+                        self.Q._item_merge_write(self.RID, {"delivery_ok": True})
+        self.assertEqual(len(inj.hits), 1)                                # 잠금 없음 = 되풀이 0(종전 1회)
+        self.assertIn("item 잠금", err.getvalue())
+        self.assertEqual(self._item()["state"], "pending")
+
+    def test_f6_state_lock_degraded_means_single_replace(self):
+        os.makedirs(self.Q.STATE_PATH + ".lock", exist_ok=True)
+        with mock.patch.object(self.Q, "STATE_LOCK_WAIT_S", 0.1):
+            with _Inject(1, lambda d: d == self.Q.STATE_PATH).on() as inj:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(PermissionError):
+                        self.Q._state_update(lambda st: None)
+        self.assertEqual(len(inj.hits), 1)
+
+    def test_lock_wait_exceeds_retry_sum(self):
+        total = sum(javis_lock.WIN_REPLACE_DELAYS_S)
+        self.assertGreater(self.Q.ITEM_LOCK_WAIT_S, total + 1.0)
+        self.assertGreater(self.Q.STATE_LOCK_WAIT_S, total + 1.0)
 
 
 if __name__ == "__main__":

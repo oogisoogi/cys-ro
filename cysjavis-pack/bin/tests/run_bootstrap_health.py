@@ -4819,6 +4819,22 @@ print(json.dumps({"supported": m.GRACEFUL_KILL_SUPPORTED,
     return "nt=무효선언+/F직행 · posix=TERM→KILL 보존 · 사유 명시 · 분기 배선 · 계측검증=%s" % calib
 
 
+def _wh_job_level_if(job):
+    """windows-health 잡 수준 `if:` 줄 가운데 허용되지 않은 것(목록 · 비면 통과).
+    허용 = 판정 묶음 잡(`needs:` 있음)의 `if: always()` 한 꼴뿐 — 앞 잡이 어떻게 끝났든 판정이 반드시 도는 것이라
+    「돌지 않는 초록」 의 반대다(1.1.24 TICKET=cysr-1124-integ1-1217 · master#1ff2fffc 잡 나누기 · win-health-verdict).
+    그 밖의 잡 수준 조건(needs 없는 always() 포함)은 종전처럼 금지."""
+    bad = []
+    heads = list(re.finditer(r"^  ([A-Za-z0-9_-]+):\s*$", job, re.M))
+    for i, h in enumerate(heads):
+        block = job[h.end():heads[i + 1].start() if i + 1 < len(heads) else len(job)]
+        has_needs = re.search(r"^\s{4}needs:", block, re.M) is not None
+        for m in re.finditer(r"^\s{4}if:(.*)$", block, re.M):
+            if not (has_needs and m.group(1).strip() == "always()"):
+                bad.append("%s: if:%s" % (h.group(1), m.group(1)))
+    return bad
+
+
 @specimen("H-WIN-11", "W4", "Windows CI 실기 재실행(부채 V4 해소) — 로컬은 잡 계약 검증", ["A6", "A8", "B13"])
 def h_win_11():
     """부채 V4: G18–G25 판정이 전부 macOS 스텁 목이라 **런타임 확증이 0회**였다. 스텁은 값싼
@@ -4842,7 +4858,12 @@ def h_win_11():
          "A8 락·A6 경로 실측 검체가 목록에 없다(§5 H-WIN-11 커버 결함)")
     # 잡이 조건부면 '돌지 않는 초록'이다 — 잡 수준 if 금지(ci-branch 레인 게이트와 동형 교리)
     job = text[text.index("jobs:"):]
-    need(not re.search(r"^\s{4}if:", job, re.M), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지")
+    need(not _wh_job_level_if(job), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지: %s" % _wh_job_level_if(job))
+    # 탐지기 생존: 판정 묶음 꼴(needs 있음 · always())만 허용되고, needs 없는 always()·다른 조건은 잡힌다.
+    need(_wh_job_level_if("jobs:\n  x:\n    if: always()\n    runs-on: w\n")
+         and _wh_job_level_if("jobs:\n  x:\n    needs: [a]\n    if: github.ref == 'x'\n")
+         and not _wh_job_level_if("jobs:\n  v:\n    needs: [a, b]\n    if: always()\n"),
+         "잡 수준 if 탐지기 고장(합성 표본)")
     need("--json" in text, "기계 판독 결과 미수집(회귀 시 결함 ID 역추적 불가)")
     if os.name != "nt":
         raise Skip("Windows 실기는 CI 잡(%s)에서 수행한다 — 이 기계(%s)에서는 잡 계약만 검증했다"
@@ -16863,7 +16884,12 @@ def h_ci_tag_1():
     # 잡이 여전히 무조건 실행인지(‘돌지 않는 초록’ 금지 교리 재확인 — 트리거만 넓히고
     # 잡에 if 를 다는 조합이면 결국 안 도는 것이다).
     job = text[text.index("jobs:"):]
-    need(not re.search(r"^\s{4}if:", job, re.M), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지")
+    need(not _wh_job_level_if(job), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지: %s" % _wh_job_level_if(job))
+    # 탐지기 생존: 판정 묶음 꼴(needs 있음 · always())만 허용되고, needs 없는 always()·다른 조건은 잡힌다.
+    need(_wh_job_level_if("jobs:\n  x:\n    if: always()\n    runs-on: w\n")
+         and _wh_job_level_if("jobs:\n  x:\n    needs: [a]\n    if: github.ref == 'x'\n")
+         and not _wh_job_level_if("jobs:\n  v:\n    needs: [a, b]\n    if: always()\n"),
+         "잡 수준 if 탐지기 고장(합성 표본)")
     # ★계측 타당성: 이 검체가 '없어도 초록' 이 아니라는 것을 합성 표본으로 보인다.
     #   (트리에 위반이 0건이므로 탐지기가 죽어 있어도 결과는 똑같이 초록이다 — 그래서 시험한다.)
     blind = []

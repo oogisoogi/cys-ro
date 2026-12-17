@@ -260,9 +260,28 @@ class F2_OnboardUpdateHoldsLockBriefly(unittest.TestCase):
 
     def test_with_shared_retry_outer_loop_is_single(self):
         javis_formation._lock = javis_lock
-        out = javis_formation._onboard_update(self.path, lambda rec: "ok")
+        saved_win = javis_lock._IS_WINDOWS
+        javis_lock._IS_WINDOWS = True            # 공용 되풀이가 실제로 도는 윈
+        try:
+            out = javis_formation._onboard_update(self.path, lambda rec: "ok")
+        finally:
+            javis_lock._IS_WINDOWS = saved_win
         self.assertIsNone(out, "교체 실패 = None(종전 계약)")
         self.assertEqual(self.calls, 1, "공용 되풀이가 있으면 바깥에서 또 되풀이하지 않는다(잠금을 길게 쥐지 않게)")
+
+    def test_posix_keeps_three_outer_tries(self):
+        """codex r4: 맥·리눅스는 공용 함수가 1회 그대로라 바깥 3회가 유일한 되풀이 — 줄이면 회귀."""
+        javis_formation._lock = javis_lock
+        saved_win = javis_lock._IS_WINDOWS
+        javis_lock._IS_WINDOWS = False
+        javis_formation.time.sleep, real_sleep = (lambda s: None), javis_formation.time.sleep
+        try:
+            out = javis_formation._onboard_update(self.path, lambda rec: "ok")
+        finally:
+            javis_formation.time.sleep = real_sleep
+            javis_lock._IS_WINDOWS = saved_win
+        self.assertIsNone(out)
+        self.assertEqual(self.calls, 3, "맥·리눅스 = 종전 3회")
 
     def test_without_shared_retry_outer_loop_keeps_three(self):
         javis_formation._lock = None

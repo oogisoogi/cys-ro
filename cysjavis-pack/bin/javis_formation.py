@@ -1270,8 +1270,9 @@ def onboard_arm(socket, dept, spec_b64, now=None):
 
 
 def _onboard_replace_tries():
-    """_onboard_update 의 바깥 교체 시도 수 — 공용 되풀이(javis_lock)가 있으면 1 · 없으면(팩 스큐) 종전 3(1124 ㉡)."""
-    return 1 if _lock is not None else 3
+    """_onboard_update 의 바깥 교체 시도 수 — 공용 되풀이가 실제로 도는 윈(javis_lock 있음 ∧ _IS_WINDOWS)이면 1 ·
+    맥·리눅스(공용 함수 = 1회 그대로)·팩 스큐 = 종전 3(1124 ㉡ · codex r4: 맥의 종전 3회를 지운 회귀 방지)."""
+    return 1 if (_lock is not None and getattr(_lock, "_IS_WINDOWS", False)) else 3
 
 
 def _onboard_update(path, fn):

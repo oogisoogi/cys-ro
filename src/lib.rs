@@ -8041,10 +8041,14 @@ mod spawn_policy_tests {
         // TICKET=cysr-1111-winchrome: 데몬 Job 밖 스폰 1곳 — `spawn_policy(Survivor)` 등급을 단다(허용 목록 = job_exit::validate).
         ("src/bin/cysd/handlers.rs", 1),
         ("src/bin/cysd/hwmon.rs", 3),
-        ("src/bin/cysd/main.rs", 1),
+        // 1.1.24 통합(TICKET=cysr-1124-integ2-1217 · exec-hold d4c55c97b): 되살리기 「마지막 한 번」 의 `cys --version` 탐침 1곳(probe_cys_version) —
+        //   `c.hide_console()`(HideConsole · 윈 창 숨김)을 단다 · 붙잡히면 자기 스레드째 버려 두는 짧은 탐침이라 생사 등급 결정이 없다.
+        ("src/bin/cysd/main.rs", 2),
         ("src/bin/cysd/native_publication_transition_tests.rs", 2),
         ("src/bin/cysd/pty_admission_tests.rs", 1),
         ("src/bin/cysd/schedule.rs", 3),
+        // 1.1.24 통합(exec-hold d4c55c97b): 주기 잡 겹침 붉은 시험 파일(schedule.rs `#[cfg(test)] mod overlap_red_tests`) — `ps -o stat=` 고정물 1 · 제품 스폰 0.
+        ("src/bin/cysd/schedule/overlap_red_tests.rs", 1),
         // seatkeep T3(cysr-seatkeep-piece-fixes): 노브 켬 좌석의 보유 장치 기동 `Command::new(&self.exe)` 1 — ⓐ윈에서 안 돈다
         //   (`#[cfg(target_os = "macos")] mod seatkeep_mac` · 윈 = T7) · ⓑ등급 미부착이 의도: 맥에서 `hidden_command`(Attached)는 아무것도
         //   얹지 않아 행동은 같지만, 이 자식의 생사 등급(조종자 종속 ↔ T4 입양 = 데몬보다 오래 삶)은 T4·T7 이 정한다 — 지금 Attached 를 적으면

@@ -172,6 +172,13 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
+# 1124(TICKET=cysr-1124-win-replace-1217): 대장·잠금 owner·게이트 마커의 원자 교체는 공용 되풀이를 지난다
+#   (윈 일시 거부 5·32·33 만 짧게 되풀이 · 맥·리눅스 = os.replace 1회 그대로). 형제 부재(팩 스큐) = os.replace.
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
+
 ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # 개인경로 하드코딩 금지(pack scan gate) — env 또는 CWD(워크스페이스 루트에서 호출)
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 
@@ -453,7 +460,7 @@ def _ensure_gate_marker():
         tmp = "%s.tmp.%s.%s" % (p, os.getpid(), uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(_now() + "\n")
-        os.replace(tmp, p)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, p)   # 1124: 윈 일시 거부 되풀이
     except OSError as e:
         print("verify-gate: 활성 마커 기록 실패(%s) — 마커 없음 취급(보수측 거부·B3)" % e,
               file=sys.stderr)
@@ -660,8 +667,11 @@ def _write_guard_claim(task_id, pid_arg, surface=None, claim_pid=None):
     else:
         pid_val, pid_src = os.getppid(), "caller(자기 pane checkout)"  # _acquire_lock 관례 동일
     rec = {"task_id": task_id, "pid": pid_val, "pid_source": pid_src, "ts": _now()}
-    with contextlib.suppress(OSError):
+    try:
         _write_json_atomic(os.path.join(TASKS_DIR, ".guard-claim.%s" % sid), rec)
+    except OSError as e:   # fail-open 계약(checkout exit 불변) — 다만 조용히 삼키지 않는다(1124)
+        print("warn: guard-claim 기록 실패(%s) — completion-guard 미바인딩(fail-open)" % e,
+              file=sys.stderr)
 
 
 def _remove_guard_claims(task_id):
@@ -737,22 +747,40 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
                 print(f"warn: wlock 획득 실패(과경합) — 무락 진행: {task_id}", file=sys.stderr)
                 break
             time.sleep(0.02)
+    if not acquired:
+        _WLOCK_DEGRADED.n = getattr(_WLOCK_DEGRADED, "n", 0) + 1   # 1124 fix2(F6): 무락 구간의 쓰기는 되풀이 0(아래 _write_json_atomic)
     try:
         yield
     finally:
         if acquired:
             with contextlib.suppress(OSError):
                 os.rmdir(path)
+        else:
+            _WLOCK_DEGRADED.n -= 1
+
+
+# 1124 fix2(F6): _wlock 이 무락 degrade 로 들어간 깊이. 0 보다 크면 그 안의 태스크 JSON 쓰기는 윈 되풀이를 하지 않는다 —
+#   잠금 없는 읽기-고치기-쓰기가 되풀이(≈3초)로 늦게 성공하면 그 사이 잠금을 쥔 쪽이 쓴 갱신을 덮는다(f7e73c016 과 같은 원칙).
+#   스레드별(threading.local) — 한 스레드의 무락 구간이 다른 스레드의 잠금 쥔 쓰기에 새지 않게(codex r1 MINOR).
+import threading as _threading  # noqa: E402 — 이 계수 전용
+_WLOCK_DEGRADED = _threading.local()
 
 
 def _write_json_atomic(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)  # 원자적 교체
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        # 1124: 윈 일시 거부 되풀이 — _wlock 무락 degrade 구간이면 종전 1회(fix2 F6)
+        (_lock.replace_with_retry if (_lock is not None and not getattr(_WLOCK_DEGRADED, "n", 0)) else os.replace)(tmp, path)
+    except BaseException:
+        # 끝내 실패 = 예외 그대로(호출부 exit≠0) · 대장 옆 .tmp 잔재는 남기지 않는다(1124)
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _read_task(task_id):
@@ -885,7 +913,9 @@ def _write_owner(lock, rec):
         f.flush()
         os.fsync(f.fileno())
     try:
-        os.replace(tmp, os.path.join(lock, "owner.json"))
+        # 1124: 윈 일시 거부 되풀이 — 총 대기 ≈3.05초 ≪ OWNER_WRITE_GRACE_SEC(30) 라 되풀이 중 owner 없는 잠금이
+        #   adopt 되지 않는다 · 잠금 사라짐(FileNotFound·WinError 3) 은 되풀이 대상 아님 = 즉시 False(의미 불변)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, os.path.join(lock, "owner.json"))   # 1124
         return True
     except (FileNotFoundError, NotADirectoryError, OSError):
         try:

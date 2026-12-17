@@ -189,6 +189,44 @@ def replace_with_retry(src, dst, windows=None, replace=None, sleep=None, delays=
             waited += d
 
 
+def transient_retry_delay(e, n, windows=None, delays=None):
+    """교체 거부 e 가 윈 일시 거부(5·32·33)이고 n 번째(1부터) 거부가 지연표 안이면 기다릴 초 · 아니면 None(그대로 실패).
+    맥·리눅스 = 늘 None(되풀이 없음)."""
+    windows = _IS_WINDOWS if windows is None else windows
+    delays = WIN_REPLACE_DELAYS_S if delays is None else delays
+    if not windows or not isinstance(e, OSError) or not _win_transient(e) or n > len(delays):
+        return None
+    return delays[n - 1]
+
+
+def rmw_with_retry(attempt, windows=None, sleep=None, delays=None):
+    """남(claude 등)과 잠금을 나눌 수 없는 파일의 읽기-고치기-쓰기 되풀이(1124 · master#f11b0f44).
+
+    attempt() = **다시 읽기 → 우리 칸만 합치기 → 새 tmp → 교체 1회(os.replace)** 를 통째로 한다. 윈 일시 거부면 지연표대로 기다린 뒤
+    attempt() 를 처음부터 다시 부른다 — 옛 tmp 를 그대로 다시 교체하면 되풀이 사이에 남이 쓴 다른 칸이 늦은 성공에 덮이기 때문이다.
+    끝내 거부 = ReplaceRetryExhausted(PermissionError 하위) · 그 밖 오류·맥·리눅스 = attempt() 1회 그대로."""
+    sleep = sleep or _sleep
+    n = 0
+    waited = 0.0
+    while True:
+        n += 1
+        try:
+            return attempt()
+        except OSError as e:
+            d = transient_retry_delay(e, n, windows, delays)
+            if d is None:
+                if (windows if windows is not None else _IS_WINDOWS) and _win_transient(e):
+                    w = getattr(e, "winerror", None)
+                    err = ReplaceRetryExhausted(
+                        e.errno, "다시 읽기-합치기-교체 %d회·약 %.1f초 되풀이 뒤에도 교체 거부(WinError %s) — 다른 프로세스가 "
+                        "대상 파일을 잡고 있다: %s" % (n, waited, w, e))
+                    err.attempts, err.waited_s, err.last_winerror = n, round(waited, 3), w
+                    raise err from e
+                raise
+            sleep(d)
+            waited += d
+
+
 # ── 원자 쓰기 (mkstemp 공용화 — 고정 .tmp 교차 파손 차단) ──────────────────────
 def atomic_write_bytes(path, data, mode=0o644):
     """같은 디렉터리 mkstemp → fsync 없이 os.replace 원자 교체.

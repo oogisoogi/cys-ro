@@ -80,6 +80,14 @@ SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if SELF_DIR not in sys.path:
     sys.path.insert(0, SELF_DIR)
 
+# ★1124(TICKET=cysr-1124-win-replace-1217): 편성 상태 파일 원자 교체(_replace_state_obj)는 공용 되풀이를 지난다 —
+#   윈도우는 다른 프로세스가 그 파일을 잠깐 열어 두면 os.replace 가 WinError 5·32·33 으로 거부한다.
+#   javis_lock 이 없으면(팩 스큐) os.replace 그대로(종전 동작).
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
+
 # ★로케일 비의존 I/O(W-A4 · 선례 javis_bootstrap.py R3/D-IMPL-3 · javis_detect.py G9): ANSI
 #   코드페이지가 UTF-8 이 아닌 Windows(한국어 cp949·서구 cp1252·일본 cp932)에서 stdout 이
 #   파이프로 캡처되면 `✓`·`—`·`↳` 류 특수문자나 한글 출력이 UnicodeEncodeError 로 즉사한다 —
@@ -932,7 +940,10 @@ def _ensure_master_seat(socket, cwd):
 #   tmp+replace 또는 read→replace(ms 단위)뿐이고, 심박 주기(10분) ≫ 2s ≪ Windows ≈10s 라 두 플랫폼이 같은
 #   상한으로 수렴한다. 초과 = 이 판정 1회 미영속(loud WARN · 다음 ensure/심박이 재기록) — 침묵 드롭 아님.
 STATE_WRITE_LOCK_POLL_SEC = 0.05
-STATE_WRITE_LOCK_WAIT_SEC = 2.0
+# ★1124 fix2(F3): 2.0 → 5.0 — 윈에서 쥔 쪽의 교체가 공용 되풀이(javis_lock.WIN_REPLACE_DELAYS_S 합 ≈3.05초)를 다 쓰면 잠금을
+#   ≈3.1초 쥔다. 상한 2.0초면 기다리던 정상 기록이 「미영속」 으로 빠졌다(검증 F3 · 3.33초 실측). 상한 > 되풀이 합 + 1초 여유.
+#   맥·리눅스는 되풀이가 없어 보유가 ms 단위 그대로라 이 상한에 닿지 않는다(대기 시간 동작 불변).
+STATE_WRITE_LOCK_WAIT_SEC = 5.0
 # 비블로킹 획득의 "보유자 있음" errno — POSIX flock LOCK_NB: EAGAIN(=EWOULDBLOCK) · Windows LK_NBLCK: EACCES.
 # 그 외 errno(EBADF·EIO …)는 경합이 아니라 I/O 장애라 재시도 없이 즉시 던진다(호출부 WARN 경로).
 _LOCK_BUSY_ERRNOS = frozenset((errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN), errno.EACCES))
@@ -983,7 +994,7 @@ def _replace_state_obj(path, obj):
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.write("\n")
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
     finally:
         try:
             os.unlink(tmp)
@@ -1001,6 +1012,10 @@ def _write_state(socket, state, detail, roles_booted, attempts=None, gate=None, 
         sys.stderr.write("[formation] WARN: 상태 dir 생성 실패(%s) — 상태·시도 원장 미영속\n" % e)
         return None
     path = os.path.join(root, _sanitize_key(socket) + ".json")
+    if path in _UNREADABLE_STATE:
+        # 1124 fix3 ①: 이번 판정의 carry-forward 가 「못 읽어 빈 값」 이었다 — 덮으면 시도 원장·보류 표지를 잃는다
+        sys.stderr.write("[formation] WARN: 상태 파일을 못 읽어(점유·권한) 이번 판정은 기록하지 않음 — 다음 판정이 다시 씀: %s\n" % path)
+        return None
     # ★P3-3(T10): "_doc" = 두-갈래 오인 차단의 기계 표기 — 이 파일은 전이 감지·시도 원장용
     #   **파생 캐시**이지 복원 정본이 아니다(정본=depts.json · 복원 리바이버 결박처). 소비자
     #   (org-audit 등)는 라이브 관측을 우선하고 이 파일은 updated_epoch 붙은 참고로만 쓴다.
@@ -1132,14 +1147,26 @@ def _complete_feed_body():
             % ("·".join(REQUIRED_ROLES), ONDEMAND_REVIEWER_NOTE))
 
 
+# ★1124 fix3 ①: 이 프로세스가 「있는데 못 읽은」 상태 파일 — _write_state 는 이 파일을 빈 carry-forward 로 덮지 않는다
+#   (시도 원장·보류 표지를 잃는다). 다음 판독이 성공하면 지운다.
+_UNREADABLE_STATE = set()
+
+
 def _read_state_obj(socket):
     """저장된 상태파일 전체 dict(전이 감지 + 시도 원장 carry-forward용) — 없으면 {}. best-effort."""
     path = os.path.join(_state_root(), _sanitize_key(socket) + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             obj = json.load(f)
-            return obj if isinstance(obj, dict) else {}
-    except (OSError, ValueError):
+        _UNREADABLE_STATE.discard(path)
+        return obj if isinstance(obj, dict) else {}
+    except FileNotFoundError:
+        _UNREADABLE_STATE.discard(path)
+        return {}
+    except OSError:
+        _UNREADABLE_STATE.add(path)    # 있는데 못 읽음(점유·권한) — 판정은 빈 값으로 하되 되쓰기는 막는다
+        return {}
+    except ValueError:
         return {}
 
 
@@ -1248,7 +1275,19 @@ def onboard_arm(socket, dept, spec_b64, now=None):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _state_write_lock(path):
-            cur = _onboard_read(path)
+            # 1124 fix3 ①(codex r1 MAJOR): 첫 판독의 OSError 를 그대로 판정에 쓴다(있는데 못 읽음 = 덮지 않음 ·
+            #   새 기록으로 덮으면 「보냄」 표지(sent)가 지워져 1회성이 되돌아간다). 손상(JSON)·부재는 종전대로 새로 씀.
+            try:
+                with open(path, encoding="utf-8") as f:
+                    cur = json.load(f)
+                cur = cur if isinstance(cur, dict) else None
+            except FileNotFoundError:
+                cur = None
+            except ValueError:
+                cur = None
+            except OSError as e:
+                sys.stderr.write("[formation] 편성 알림 무장 보류 — 기록 파일을 못 읽음(%s) · 덮지 않음\n" % e)
+                return None
             if cur and cur.get("proposal_id") == pid:
                 return path
             _replace_state_obj(path, {
@@ -1259,6 +1298,12 @@ def onboard_arm(socket, dept, spec_b64, now=None):
     except OSError as e:
         sys.stderr.write("[formation] 편성 알림 무장 실패(%s) — 알림 0\n" % e)
         return None
+
+
+def _onboard_replace_tries():
+    """_onboard_update 의 바깥 교체 시도 수 — 공용 되풀이가 실제로 도는 윈(javis_lock 있음 ∧ _IS_WINDOWS)이면 1 ·
+    맥·리눅스(공용 함수 = 1회 그대로)·팩 스큐 = 종전 3(1124 ㉡ · codex r4: 맥의 종전 3회를 지운 회귀 방지)."""
+    return 1 if (_lock is not None and getattr(_lock, "_IS_WINDOWS", False)) else 3
 
 
 def _onboard_update(path, fn):
@@ -1272,12 +1317,15 @@ def _onboard_update(path, fn):
             if not rec:
                 return None
             out = fn(rec)
-            for i in range(3):
+            # 1124(master#15d51b68 ㉡): javis_lock 이 있으면 _replace_state_obj 가 이미 윈 일시 거부를 되풀이(≈3초)한다 —
+            #   바깥에서 3번 더 감싸면 이 쓰기 잠금을 ≈9.6초 쥐어 다른 writer 가 대기 상한(STATE_WRITE_LOCK_WAIT_SEC)을 넘긴다.
+            tries = _onboard_replace_tries()
+            for i in range(tries):
                 try:
                     _replace_state_obj(path, rec)
                     break
                 except OSError:
-                    if i == 2:
+                    if i == tries - 1:
                         raise
                     time.sleep(0.2)
             return out

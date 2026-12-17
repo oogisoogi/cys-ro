@@ -1907,5 +1907,62 @@ class TestCloseCardStopsWork(Base):
         self.assertIn("하던 일이 있으면 그 자리에서 멈춰요.", o["card"])
         self.assertLess(o["card"].index("멈춰요"), o["card"].index("닫을까요"))
 
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 승격 쉼 기록이 있는데 읽기 1회 거부 → 묻지 않고 · 덮지 않음 ──────
+#   고치기 전 = 「없음」 으로 접어 새 상태 → 사용자의 「2주 동안 묻지 마」(declined_until)를 빈 상태로 덮고 다시 물음.
+import builtins as _bi_re
+import contextlib as _ctx_re
+from unittest import mock as _mock_re
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = _bi_re.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with _mock_re.patch("builtins.open", fake):
+        yield hit
+
+
+class TestPromoteReadErr1124(Base):
+    _stats, _team, check = TestPromoteCheck._stats, TestPromoteCheck._team, TestPromoteCheck.check
+
+    def _seed(self):
+        sp = self.m.promote_state_path()
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        until = time.time() + 10 * 86400
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "teams": {"홍보팀": {"declined_until": until}, "기획팀": {"declined_until": until}},
+                       "last_ask_day": None}, f, ensure_ascii=False)
+        with open(sp, "rb") as f:
+            return sp, f.read()
+
+    def _same(self, sp, before):
+        with open(sp, "rb") as f:
+            self.assertEqual(f.read(), before, "못 읽은 승격 쉼 기록을 덮음")
+
+    def test_check_does_not_ask_or_write_when_unreadable(self):
+        sp, before = self._seed()
+        p = self._stats([self._team()])
+        with _deny_read_once(sp) as hit:
+            rc, o = self.check(p)
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, o["ask"], o["reason"]), (0, False, "state_unreadable"), o)
+        self._same(sp, before)
+
+    def test_decline_fails_honestly_when_unreadable(self):
+        sp, before = self._seed()
+        with _deny_read_once(sp) as hit:
+            rc, d = self.run_cmd("promote-decline", "--team", "새팀")
+        self.assertEqual(len(hit), 1)
+        self.assertNotEqual(rc, 0, d)
+        self.assertEqual(d.get("reason"), "state_unreadable", d)
+        self._same(sp, before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -111,14 +111,26 @@ def _route_py():
 
 
 # ── 마커 I/O (전부 fail-soft) ────────────────────────────────────────────
-def _load_marker():
+def _load_marker(for_write=False):
+    """for_write=True(begin = 마커를 새로 쓰는 쪽) = 있는데 못 읽으면 OSError 를 그대로 올린다 —
+    못 읽은 것을 「없음」 으로 접어 새 마커로 덮으면 모은 축·raw_count 가 0 으로 돌아간다(1124 readerr).
+    없음·깨진 JSON 은 종전 그대로 None."""
     p = _marker_path()
     try:
         with open(p, encoding="utf-8") as f:
             d = json.load(f)
         return d if isinstance(d, dict) else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
+    except ValueError:
+        return None
+    except OSError:
+        if for_write:
+            raise
+        return None
+
+
+EXIT_MARKER_UNREADABLE = 3   # begin: 마커가 있는데 못 읽음 — 덮지 않음(grill-arm 이 기록 1줄)
 
 
 def _save_marker(m):
@@ -251,7 +263,14 @@ def cmd_begin(request_text, floor_override=0):
     # ★v2 상향 시맨틱: collecting(미만료) 마커가 있으면 덮어쓰기 금지 — floor 상향만 병합.
     #   axes·raw_count는 어떤 경로로도 리셋되지 않는다(자동무장 후 모델의 원문 begin이
     #   복잡도를 30으로 정밀 교정하는 경로를 열되, 진행 소실·하향 게이밍은 봉쇄).
-    old = _load_marker()
+    try:
+        old = _load_marker(for_write=True)
+    except OSError as e:
+        # 있는데 못 읽음 = 덮지 않는다(진행 보존) · 무장은 이번에 건너뜀(fail-open) · 사실대로 exit 3
+        sys.stderr.write("grill begin 건너뜀: 마커를 읽을 수 없음(%s) — 덮어쓰지 않음\n" % type(e).__name__)
+        print(json.dumps({"gate": "skipped", "reason": "marker_unreadable",
+                          "error": type(e).__name__}, ensure_ascii=False))
+        return EXIT_MARKER_UNREADABLE
     if old and old.get("status") == "collecting" and not _expired(old):
         old_floor = _int(old.get("floor"), DEFAULT_FLOOR_SIMPLE)
         merged = max(old_floor, floor)

@@ -128,28 +128,34 @@ def mounted(cfg, cwd):
 
 
 def mount(path, cwds):
-    cfg = read_cfg(path)
-    if cfg is None:
-        return "판독 실패 — 쓰기 거부"
-    for cwd in cwds:
-        ent = cfg.setdefault("projects", {}).setdefault(cwd, {})
-        en = ent.get("enabledMcpServers")
-        en = en if isinstance(en, list) else []
-        if SRV not in en:
-            en.append(SRV)
-        ent["enabledMcpServers"] = en
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".claude.json.cu-")
+    def attempt():
+        # 1124(master#f11b0f44): claude 가 늘 다시 쓰는 파일 — 되풀이마다 다시 읽고 우리 칸(enabledMcpServers)만 다시 합친다
+        cfg = read_cfg(path)
+        if cfg is None:
+            return "판독 실패 — 쓰기 거부"
+        for cwd in cwds:
+            ent = cfg.setdefault("projects", {}).setdefault(cwd, {})
+            en = ent.get("enabledMcpServers")
+            en = en if isinstance(en, list) else []
+            if SRV not in en:
+                en.append(SRV)
+            ent["enabledMcpServers"] = en
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.json.cu-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            os.replace(tmp, path)               # 교체 1회 — 되풀이는 바깥(rmw_with_retry)이 다시 읽기부터
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: .claude.json · 윈 일시 거부 되풀이
+        rmw = getattr(_lock, "rmw_with_retry", None)
+        return rmw(attempt) if rmw is not None else attempt()   # 팩 스큐(옛 javis_lock) = 되풀이 0
     except OSError as e:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
         return "원자적 쓰기 실패: %s" % e
-    return None
 
 
 def main():

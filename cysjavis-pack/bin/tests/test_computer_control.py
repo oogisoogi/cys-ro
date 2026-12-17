@@ -2013,5 +2013,119 @@ class TestSkillDoc(unittest.TestCase):
         self.assertEqual(lines[i + 1], self.QUOTE, "제목 바로 아래 첫 줄 = 박사님 원문 인용(뜻 보존)")
 
 
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 위임 장부·결정 파일이 있는데 읽기 1회 거부 → 아무것도 안 바꿈 ──────
+#   고치기 전 = 「없음」 으로 접어 되씀 → 「다시 묻지 않기」 결정·위임 기록이 사라지고, 「빼라」 한 크롬을 다시 가져감.
+import contextlib as _ctx_re
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = builtins.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with mock.patch("builtins.open", fake):
+        yield hit
+
+
+class TestReadErr1124(Base):
+    def setUp(self):
+        super().setUp()
+        self.make_chrome()
+
+    def _put_re(self, name, obj):
+        os.makedirs(self.state, exist_ok=True)
+        p = os.path.join(self.state, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        with open(p, "rb") as f:
+            return p, f.read()
+
+    def _same(self, p, before):
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), before, "못 읽은 %s 를 덮음" % os.path.basename(p))
+
+    def _dec(self):
+        return self._put_re("decisions.json", {"items": {
+            "take:chrome": {"meaning": "deny", "condition": "", "at": "2026-12-01T00:00:00+09:00", "by": "revoke"},
+            "login:hosting.kr": {"meaning": "allow", "condition": "", "at": "2026-12-01T00:00:00+09:00"}}})
+
+    def test_remember_keeps_unreadable_decisions(self):
+        p, before = self._dec()
+        with _deny_read_once(p) as hit:
+            rc, r, _ = self.run_cli("remember", "login", "--subject", "gmail", "--answer-file",
+                                    self.answer("응 맡아"), "--meaning", "allow")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, r.get("reason")), (1, "state_unreadable"), r)
+        self._same(p, before)
+
+    def test_adopt_does_not_retake_denied_when_decisions_unreadable(self):
+        self.set_probes(sc=False)
+        p, before = self._dec()
+        with _deny_read_once(p) as hit:
+            rc, d, _ = self.run_cli("adopt")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
+        self._same(p, before)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "grants.json")), "「빼라」 한 결정을 못 읽고 가져감")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "scan.json")), "실패인데 새 scan 을 씀(codex r1)")
+
+    def test_adopt_keeps_unreadable_grants(self):
+        self.set_probes(sc=False)
+        fp = os.path.realpath(self.proj)
+        g, before = self._put_re("grants.json", {"items": {"mail": {"state": "active", "title": "메일", "at": "x"}},
+                                              "folders": {fp: {"state": "active", "at": "x"}}})
+        with _deny_read_once(g) as hit:
+            rc, d, _ = self.run_cli("adopt")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
+        self._same(g, before)
+
+    # 크롬 끄기 = 켜기 전 값으로 되돌리기. 되돌리기 기록(chrome-enable.json)이나 설정(.claude.json)을 못 읽으면
+    #   되돌리지도 지우지도 않고 다음에 다시(master#663f1c7b). 고치기 전 = 「기록 없음」 으로 보고 키만 끈 뒤 기록까지 지움.
+    def _chrome_on_with_prior_absent(self):
+        rec, rb0 = self._put_re("chrome-enable.json", {"prior_key": {"present": False, "value": None}})
+        cj = os.path.join(self.ccd, ".claude.json")
+        self.assertIs(jload(cj)["claudeInChromeDefaultEnabled"], True)
+        with open(cj, "rb") as f:
+            return rec, rb0, cj, f.read()
+
+    def test_chrome_disable_keeps_prior_when_record_or_config_unreadable(self):
+        for which in ("record", "config"):
+            with self.subTest(which=which):
+                self.write_cfg()
+                rec, rb0, cj, cb0 = self._chrome_on_with_prior_absent()
+                with _deny_read_once(rec if which == "record" else cj) as hit:
+                    rc, d, _ = self.run_cli("chrome-disable")
+                self.assertEqual(len(hit), 1)
+                self.assertTrue(os.path.exists(rec), "못 읽은 되돌리기 기록을 지움")
+                self._same(rec, rb0)
+                self._same(cj, cb0)
+                self.assertEqual((rc, d["ok"]), (1, False), d)
+                rc, d, _ = self.run_cli("chrome-disable")              # 다음에 다시 = 원래 값(키 없음)으로 되돌아간다
+                self.assertEqual(rc, 0, d)
+                self.assertNotIn("claudeInChromeDefaultEnabled", jload(cj))
+                self.assertFalse(os.path.exists(rec))
+
+    def test_revoke_chrome_keeps_prior_when_record_unreadable(self):
+        rec, rb0, cj, cb0 = self._chrome_on_with_prior_absent()
+        with _deny_read_once(rec) as hit:
+            rc, d, _ = self.run_cli("revoke", "chrome")
+        self.assertEqual(len(hit), 1)
+        self.assertTrue(os.path.exists(rec), "못 읽은 되돌리기 기록을 지움")
+        self._same(rec, rb0)
+        self._same(cj, cb0)
+        self.assertEqual((rc, d["ok"]), (1, False), d)
+        self.assertNotIn("아무것도 바꾸지 않았", d["say"])              # 거부 기록은 이미 남았다 — 말이 사실과 맞아야 한다
+        self.assertEqual(jload(os.path.join(self.state, "decisions.json"))["items"]["take:chrome"]["meaning"], "deny")
+        rc, d, _ = self.run_cli("revoke", "chrome")
+        self.assertEqual(rc, 0, d)
+        self.assertNotIn("claudeInChromeDefaultEnabled", jload(cj))
+
+
 if __name__ == "__main__":
     unittest.main()

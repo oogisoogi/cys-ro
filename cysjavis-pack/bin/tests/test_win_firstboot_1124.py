@@ -328,10 +328,12 @@ class S_ClaudeConfigWritersUseRetry(unittest.TestCase):
     SITES = [("javis_guard_register.py", "(tmp, path)   # 1124"),
              ("javis_dept_migrate.py", "(tmp, settings_path)   # 1124"),
              ("javis_dept_migrate.py", "(tmp, path)   # 1124"),
-             ("javis_preflight.py", "(tmp, mcp_path)   # 1124"),
-             ("javis_preflight.py", "(tmp, config_path)   # 1124"),
-             ("javis_seat.py", "(tmp, cfg_path)   # 1124"),
-             ("javis_computer_use.py", "(tmp, path)   # 1124")]
+             ("javis_preflight.py", "(tmp, mcp_path)   # 1124")]
+    # .claude.json 3자리(preflight config_path · seat cfg_path · computer_use path)는 master#f11b0f44 로 계약이 바뀜 =
+    #   옛 tmp 재교체(replace_with_retry) 대신 다시 읽기부터 되풀이(rmw_with_retry · transient_retry_delay) — C 클래스가 행동으로 핀.
+    CLAUDE_JSON = [("javis_preflight.py", "rmw_with_retry", "os.replace(tmp, config_path)"),
+                   ("javis_seat.py", "transient_retry_delay", "os.replace(tmp, cfg_path)"),
+                   ("javis_computer_use.py", "rmw_with_retry", "os.replace(tmp, path)")]
 
     def test_unlocked_cleanup_paths_stay_single_replace(self):
         # codex r1 M1: 잠금 없는 정리 2곳(_strip_dept_hooks · 임시 훅 정리)은 되풀이로 스냅샷 덮어쓰기 창을 넓히지 않는다
@@ -346,13 +348,141 @@ class S_ClaudeConfigWritersUseRetry(unittest.TestCase):
             self.assertIn("_lock.replace_with_retry if _lock is not None else os.replace", line, (f, frag))
 
     def test_no_direct_replace_left_on_those_targets(self):
-        for f, tgt in (("javis_preflight.py", "os.replace(tmp, config_path)"),
-                       ("javis_preflight.py", "os.replace(tmp, mcp_path)"),
+        for f, tgt in (("javis_preflight.py", "os.replace(tmp, mcp_path)"),
                        ("javis_dept_migrate.py", "os.replace(tmp, settings_path)"),
                        ("javis_guard_register.py", "os.replace(tmp, path)")):
             src = open(os.path.join(BIN, f), encoding="utf-8").read()
             self.assertNotIn(tgt, src, (f, tgt))
 
+    def test_claude_json_sites_reread_on_each_retry(self):
+        for f, helper, single in self.CLAUDE_JSON:
+            src = open(os.path.join(BIN, f), encoding="utf-8").read()
+            self.assertIn(helper, src, f)
+            self.assertIn(single, src, f)                        # 교체 1회(되풀이는 다시 읽기부터)
+            self.assertNotIn("replace_with_retry if _lock is not None else os.replace)(tmp, %s)" % single.split(", ")[1].rstrip(")"),
+                             src, f)
+
+
+class C_ClaudeJsonRmwRetry(unittest.TestCase):
+    """TICKET=cysr-1124-claudejson-rmw(master#f11b0f44): .claude.json 은 claude 자신이 늘 다시 쓰는 파일이라 잠금을 나눌 수 없다.
+    윈 교체 일시 거부를 「옛 tmp 를 그대로 다시 교체」 로 되풀이하면, 되풀이 사이에 claude 가 쓴 다른 칸이 늦게 성공한 교체에 덮인다.
+    → 되풀이할 때마다 다시 읽고 우리 칸만 다시 합쳐 쓴다. 세 자리(computer_use mount · seat seed_trust · preflight _enable_mcp_server):
+    첫 교체 1회 거부(WinError 32) · 되풀이 대기 중 다른 작성자가 다른 칸(numStartups · 다른 프로젝트)을 바꿈 → 둘 다 살아 있는가."""
+
+    OTHER = {"numStartups": 2, "projects": {"/p": {}, "/other": {"x": 1}}}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="w1124cj-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = os.path.join(self.tmp, ".claude.json")
+        with open(self.cfg, "w", encoding="utf-8") as f:
+            json.dump({"numStartups": 1, "projects": {"/p": {}}}, f)
+        self.L = sys.modules.get("javis_lock") or __import__("javis_lock")
+        saved = (self.L._IS_WINDOWS, self.L._os_replace, self.L._sleep)
+
+        def restore():
+            self.L._IS_WINDOWS, self.L._os_replace, self.L._sleep = saved
+        self.addCleanup(restore)
+        self.calls = []
+        real = os.replace
+
+        def fake(a, b):
+            if b == self.cfg:
+                self.calls.append(a)
+                if len(self.calls) == 1:
+                    raise win_err(32)
+            return real(a, b)
+
+        def other_writer(_d):              # 되풀이 대기 중 claude 가 다른 칸을 쓴다(1회)
+            if not getattr(self, "_wrote", False):
+                self._wrote = True
+                with open(self.cfg, "w", encoding="utf-8") as f:
+                    json.dump(self.OTHER, f)
+        from unittest import mock
+        pt = mock.patch("os.replace", fake)
+        pt.start()
+        self.addCleanup(pt.stop)
+        self.L._IS_WINDOWS, self.L._os_replace, self.L._sleep = True, fake, other_writer
+
+    def _read(self):
+        with open(self.cfg, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _assert_both_alive(self):
+        got = self._read()
+        self.assertEqual(got.get("numStartups"), 2, got)            # 고치기 전 = 1(남의 칸이 덮임)
+        self.assertEqual(got["projects"].get("/other"), {"x": 1}, got)
+        self.assertEqual(len(self.calls), 2)                         # 거부 1 + 다시 읽고 합친 교체 1
+        self.assertEqual([n for n in os.listdir(self.tmp) if n not in (".claude.json",) and
+                          not n.startswith((".claude.json.seed-lock", ".claude.json.bak", "trust"))
+                          and "bak" not in n], [])                   # tmp 잔재 0
+        return got
+
+    def test_computer_use_mount_keeps_other_writer_fields(self):
+        cu = sys.modules.get("javis_computer_use") or __import__("javis_computer_use")
+        self.assertIsNone(cu.mount(self.cfg, ["/p"]))
+        got = self._assert_both_alive()
+        self.assertIn(cu.SRV, got["projects"]["/p"]["enabledMcpServers"])
+
+    def test_seat_seed_trust_keeps_other_writer_fields(self):
+        st = sys.modules.get("javis_seat") or __import__("javis_seat")
+        state, detail = st.seed_trust(self.cfg, ["/p"])
+        self.assertEqual(state, "seeded", detail)
+        got = self._assert_both_alive()
+        self.assertTrue(got["projects"]["/p"].get("hasTrustDialogAccepted"))
+
+    def test_preflight_enable_mcp_keeps_other_writer_fields(self):
+        pf = sys.modules.get("javis_preflight") or __import__("javis_preflight")
+        self.assertIsNone(pf.Preflight._enable_mcp_server(None, self.cfg, "/p", "serena", set_trust=True))
+        got = self._assert_both_alive()
+        self.assertIn("serena", got["projects"]["/p"]["enabledMcpjsonServers"])
+        self.assertTrue(got["projects"]["/p"].get("hasTrustDialogAccepted"))
+
+    def test_rmw_helper_bounds_and_passthrough(self):
+        L = self.L
+        n = {"c": 0}
+
+        def always(code):
+            def a():
+                n["c"] += 1
+                raise win_err(code) if code else FileNotFoundError(2, "x")
+            return a
+        with self.assertRaises(L.ReplaceRetryExhausted) as cm:
+            L.rmw_with_retry(always(5), windows=True, sleep=lambda d: None)
+        self.assertEqual(cm.exception.attempts, 1 + len(L.WIN_REPLACE_DELAYS_S))   # 다시 읽기부터 7회
+        n["c"] = 0
+        with self.assertRaises(FileNotFoundError):
+            L.rmw_with_retry(always(None), windows=True, sleep=lambda d: None)
+        self.assertEqual(n["c"], 1)                                    # 그 밖 오류 = 되풀이 없음
+        n["c"] = 0
+        with self.assertRaises(PermissionError) as cm2:
+            L.rmw_with_retry(always(5), windows=False, sleep=lambda d: None)
+        self.assertNotIsInstance(cm2.exception, L.ReplaceRetryExhausted)
+        self.assertEqual(n["c"], 1)                                    # 맥·리눅스 = 1회
+
+    def test_seat_exhausted_is_failed_not_cas_storm(self):
+        st = sys.modules.get("javis_seat") or __import__("javis_seat")
+        real = os.replace
+
+        def deny_all(a, b):
+            if b == self.cfg:
+                self.calls.append(a)
+                raise win_err(5)
+            return real(a, b)
+        from unittest import mock
+        self.L._sleep = lambda d: None
+        with mock.patch("os.replace", deny_all):
+            state, detail = st.seed_trust(self.cfg, ["/p"])
+        self.assertEqual(state, "failed", detail)
+        self.assertEqual(len(self.calls), 1 + len(self.L.WIN_REPLACE_DELAYS_S))   # 거부 되풀이 상한 그대로 · CAS 3회와 따로
+        self.assertEqual(self._read(), {"numStartups": 1, "projects": {"/p": {}}})
+
+    def test_posix_single_replace_no_retry(self):
+        self.L._IS_WINDOWS = False
+        cu = sys.modules.get("javis_computer_use") or __import__("javis_computer_use")
+        self.assertIsNotNone(cu.mount(self.cfg, ["/p"]))            # 맥·리눅스 = 거부 1회면 그대로 실패(종전)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self._read(), {"numStartups": 1, "projects": {"/p": {}}})
 
 if __name__ == "__main__":
     unittest.main()

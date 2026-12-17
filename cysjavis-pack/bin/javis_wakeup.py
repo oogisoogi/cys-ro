@@ -64,6 +64,10 @@ if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
 import javis_scrub  # ★G2: 원장 기록 직전 비밀 마스킹(같은 폴더 형제 모듈 — 부재 시 즉시 실패=fail-closed)
+try:
+    import javis_lock as _lock  # 1124: 윈 일시 거부(5·32·33) 되풀이 공용 교체 · 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # 개인경로 하드코딩 금지(pack scan gate) — env 또는 CWD(워크스페이스 루트에서 호출)
 WK_DIR = os.path.join(ROOT, "_round", "wakeups")
@@ -166,15 +170,24 @@ def _scrub_rec(obj):
     return dict(obj, **{k: javis_scrub.scrub_obj(obj[k]) for k in ("reason", "payload") if k in obj})
 
 
-def _write_json_atomic(path, obj):
+def _write_json_atomic(path, obj, retry=True):
+    """retry=False = 슬롯 잠금 밖 RMW — 윈 되풀이(≈3초) 중 enqueue 가 병합한 레코드를 늦게 덮지 않게 종전 1회 교체(1124 fix2)."""
     obj = _scrub_rec(obj)   # 쓰기 직전 — 병합 결과까지 가려 옛 판이 넣은 원문도 함께 닫힌다
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
+    except BaseException:
+        # 1124: 교체가 끝내 안 되면 임시 파일을 남기지 않는다(원래 pending 은 그대로 · 예외는 호출부로 — 조용한 성공 0).
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class _FileLock:
@@ -463,7 +476,7 @@ def _durable_verdict(cp):
 PARK_MARK = "delivered_unconfirmed_at"
 
 
-def _park_unconfirmed(path, rec):
+def _park_unconfirmed(path, rec, locked=False):
     """내구 미확정 배달의 원본을 처리한다. 반환 = `(상태, 경로)`.
 
     상태는 셋이며 **원장에 그대로 적힌다**(사실을 뭉개지 않는다):
@@ -485,7 +498,8 @@ def _park_unconfirmed(path, rec):
         os.makedirs(parked_dir, exist_ok=True)
         dest = os.path.join(parked_dir, f"{_safe(rec.get('id') or 'w')}.json")
         if _scrub_rec(rec) != rec:
-            _write_json_atomic(path, rec)   # ★1.1.24(③): 옛 판이 원문으로 둔 파일은 옮기기 전에 가린 글로 다시 쓴다
+            # ★1.1.24(③): 옛 판이 원문으로 둔 파일은 옮기기 전에 가린 글로 다시 쓴다 · 통합(scrub-floor × readerr fix2 F5): 잠금 밖이면 되풀이 0(아래 표식 쓰기와 같은 규칙)
+            _write_json_atomic(path, rec, retry=locked)
         os.replace(path, dest)
         return ("parked", dest)
     except OSError:
@@ -495,10 +509,44 @@ def _park_unconfirmed(path, rec):
     try:
         marked = dict(rec)
         marked[PARK_MARK] = _now()
-        _write_json_atomic(path, marked)
+        # ★1124 fix2(F5): drain 은 슬롯 잠금 없이 이 표식을 쓴다 — 되풀이(≈3초) 중 enqueue 가 같은 슬롯에 병합하면
+        #   늦게 성공한 표식 쓰기가 그 병합을 덮어 그 깨우기 요청이 다시 안 간다. 잠금 안(enqueue 의 세대 분리)만 되풀이.
+        _write_json_atomic(path, marked, retry=locked)
         return ("marked", path)
     except OSError:
         return ("failed", path)
+
+
+FINISH_LOCK_WAIT_S = 0.5   # 1124 fix3(codex r2 MAJOR): 항목마다 잠금 5초면 바쁜 슬롯 6개로 drain 30초 제한을 넘는다 — 짧게 · 못 잡으면 남김
+
+
+_KEPT_WHY = {"error": "보낸 뒤 정리 실패(슬롯 잠금·판독·지우기 거부) — 남김 · 다음 drain 이 다시 보낼 수 있음(1124 readerr)"}
+
+
+def _finish_sent(path, rec, park=False):
+    """보낸 뒤 pending 정리 — `(상태, 경로)`. ★1124 fix3(검증2 「깨우기 요청 소실」 · 바탕부터 · 맥에서도):
+    drain 이 보내는 동안 같은 슬롯에 enqueue 가 새 요청을 병합하면(rc 0 「coalesced」) 종전엔 그 파일을 통째로 지워
+    새 요청이 영영 안 갔다. 슬롯 잠금 안에서 다시 읽어 **보낸 그 판본 그대로일 때만** 지운다(park=True 면 보관).
+    사이에 바뀌었거나(changed) 잠금을 못 쥐어 확인을 못 하면 남긴다 → 다음 drain 이 병합본을 보낸다.
+    그때 앞서 보낸 사유가 한 번 더 갈 수 있다 — 사라지는 것보다 한 번 더 가는 것이 낫다(원칙)."""
+    try:
+        with _FileLock(path + ".lock", timeout=FINISH_LOCK_WAIT_S):
+            cur = _load_pending(path)
+            if cur is None:
+                return ("gone", path)
+            if cur != rec:
+                return ("changed", path)
+            if park:
+                return _park_unconfirmed(path, rec, locked=True)
+            os.remove(path)
+            return ("removed", path)
+    except TimeoutError:
+        return ("changed", path)
+    except OSError:
+        # 1124 readerr(master#654ee901 · codex r2): 윈 잠금 폴더 만들기·판독·지우기 거부 = drain 을 깨지 않고 남긴다.
+        #   「병합(changed)」 과 갈라 적는다 — 다음 drain 이 다시 보낼 수 있음(한 번 더 감 · 사라짐보다 낫다).
+        #   park=True 면 기존 계약의 "failed"(표식도 못 남김 → park_failed · will_retransmit) 로 돌려준다.
+        return ("failed" if park else "error", path)
 
 
 def _split_accepted_generation(path, rec):
@@ -510,7 +558,7 @@ def _split_accepted_generation(path, rec):
          drain 은 여전히 건너뛰고 `list`/`cancel` 은 여전히 본다(사람이 처분할 수 있다).
       ③ 그것도 실패하면 `"failed"` — 호출자는 새 요청을 **성공 처리하지 않는다**.
     """
-    state, where = _park_unconfirmed(path, rec)
+    state, where = _park_unconfirmed(path, rec, locked=True)   # 호출자 = cmd_enqueue 슬롯 잠금 안
     if state == "parked":
         return state, where
     try:
@@ -707,7 +755,11 @@ def cmd_drain(a):
         if alive == "dead":
             # zombie 가드: 죽은 대상에 배달/병합 유지 금지 → skipped로 종결(pending 제거)
             for path, rec in items:
-                os.remove(path)
+                fin = _finish_sent(path, rec)[0]
+                if fin in ("changed", "error"):   # 1124 fix3(codex r1): 사이에 병합된 새 요청은 지우지 않음
+                    _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
+                                    "why": _KEPT_WHY.get(fin, "판정 중 같은 칸에 새 요청 병합 — 다음 drain 이 다시 판정")})
+                    continue
                 _ledger_append({"event": "skipped", "target": target, "wakeup_id": rec["id"],
                                 "why": "target_dead(zombie guard)"})
                 print(f"skipped (대상 사망): {rec['id']} → {target}")
@@ -739,7 +791,11 @@ def cmd_drain(a):
                 if streak >= fastfail_max:
                     # ★G13 fast-fail: 임계 도달 — pending 종결(무한 재시도 차단)·카운터 리셋
                     for path, rec in items:
-                        os.remove(path)
+                        fin = _finish_sent(path, rec)[0]
+                        if fin in ("changed", "error"):   # 1124 fix3(codex r1): 보내는 중 병합된 새 요청은 남김
+                            _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
+                                            "why": _KEPT_WHY.get(fin, "배달 실패 중 같은 칸에 새 요청 병합 — 다음 drain 이 보냄")})
+                            continue
                         _ledger_append({"event": "skipped", "target": target,
                                         "wakeup_id": rec["id"],
                                         "why": f"fast-fail(연속 {streak}회 배달실패)"})
@@ -769,7 +825,15 @@ def cmd_drain(a):
                 # 다음 drain 이 다시 보내면 큐에 멱등 키가 없어 중복 배달이 된다).
                 # ★(수렴 R2) 보관이 실패하면 그 사실을 `delivered_unconfirmed` 로 덮지 않는다 —
                 #   `park_failed` 로 갈라 적고, 재전송이 예정돼 있는지까지 한 줄에 남긴다.
-                state, parked = _park_unconfirmed(path, rec)
+                state, parked = _finish_sent(path, rec, park=True)   # 1124 fix3: 보낸 판본 그대로일 때만 보관
+                if state in ("changed", "gone"):
+                    _ledger_append({"event": "delivered_unconfirmed", "target": target,
+                                    "wakeup_id": rec["id"], "durable": False, "queue_entry_id": None,
+                                    "parked": None, "pending_kept": state == "changed",
+                                    "why": "보내는 동안 같은 칸에 새 요청이 병합됨 — 병합본을 남겨 다음 drain 이 보낸다"
+                                           if state == "changed" else "보낸 뒤 pending 이 이미 없음"})
+                    delivered += 1
+                    continue
                 if state == "parked":
                     _ledger_append({"event": "delivered_unconfirmed", "target": target,
                                     "wakeup_id": rec["id"], "durable": False,
@@ -792,9 +856,12 @@ def cmd_drain(a):
                           file=sys.stderr)
                 delivered += 1
                 continue
-            os.remove(path)
+            fin, _w = _finish_sent(path, rec)   # 1124 fix3: 보낸 판본 그대로일 때만 지움 · 바뀌었으면 남김
             _ledger_append({"event": "delivered" if a.deliver else "delivered_dryrun",
-                            "target": target, "wakeup_id": rec["id"]})
+                            "target": target, "wakeup_id": rec["id"],
+                            **({"pending_kept": True,
+                                "why": _KEPT_WHY.get(fin, "보내는 동안 같은 칸에 새 요청 병합 — 병합본을 남겨 다음 drain 이 보낸다")}
+                               if fin in ("changed", "error") else {})})
             delivered += 1
         if len(items) > 1:
             # 접힘 사실 자체를 원장에 남긴다(M1 계수의 근거 — "N건을 1 push 로 접었다").

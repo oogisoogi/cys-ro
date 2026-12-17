@@ -57,6 +57,15 @@ import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
 import threading
 import time
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_seat.py:36).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
@@ -157,6 +166,8 @@ def restore_exit_code(result):
         return PHOENIX_EXIT_CORRUPT
     if verdict == "BREAKER_OPEN":
         return PHOENIX_EXIT_BREAKER
+    if verdict == "UNREADABLE":
+        return PHOENIX_EXIT_FAILED     # 1124 fix3(codex r2 BLOCK): 명부 못 읽어 중단 = 실패(데몬이 성공으로 확정하지 않고 다시 시도)
     # INCOMPLETE(readiness 기반 실 미부활)는 verdict 가 무엇이든 최우선 실패 신호 — 침묵 성공 금지.
     if verdict == "FAILED" or completeness == "INCOMPLETE":
         return PHOENIX_EXIT_FAILED
@@ -1269,12 +1280,13 @@ def get_boot_epoch(socket):
     return "sa:%s" % sa
 
 
-def _atomic_write_json(path, obj, keep_bak=False):
+def _atomic_write_json(path, obj, keep_bak=False, retry=True):
     """tmp+fsync+replace+dir fsync — javis_state_snapshot 과 동일한 원자성 규약.
     ★os.replace(os.rename 아님): 대상이 이미 존재해도 원자적 덮어쓰기. POSIX는 rename과 동일 동작(mac 무변경)이고
     Windows는 os.rename 이 대상 존재 시 FileExistsError 로 죽어(저널은 반복 갱신됨) 반드시 replace 여야 한다.
     ★C2(W3): keep_bak=True 면 새 내용으로 덮기 **직전**에 현재 유효본을 `<path>.bak` 으로 보존한다 —
-    손상 폴백 체인의 '직전 유효본' 소스. 현재 파일이 손상(파싱 실패)이면 백업하지 않는다(손상 전파 차단)."""
+    손상 폴백 체인의 '직전 유효본' 소스. 현재 파일이 손상(파싱 실패)이면 백업하지 않는다(손상 전파 차단).
+    ★1124 fix2: retry=False = 명부 잠금을 못 쥔 RMW — 윈 되풀이(≈3초) 중 남이 쓴 묘비를 늦게 덮지 않게 종전 1회 교체."""
     d = os.path.dirname(path)
     tmp = os.path.join(d, ".tmp-%d-%s" % (os.getpid(), os.path.basename(path)))
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1282,12 +1294,28 @@ def _atomic_write_json(path, obj, keep_bak=False):
         f.flush()
         os.fsync(f.fileno())
     if keep_bak and os.path.exists(path):
+        _st = _roster_file_status(path)
+        if _st == "unreadable":
+            # 1124 fix3(codex r2 MAJOR): 지금 명부를 못 읽으면 검증·백업 없이 덮지 않는다(그 내용이 마지막 유효본일 수 있다)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise PermissionError(13, "명부를 못 읽음(점유·권한) — 백업 없이 덮지 않음: %s" % path)
         try:
-            if _roster_file_status(path) == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
+            if _st == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
                 shutil.copy2(path, path + ".bak")
         except Exception:
             pass
-    os.replace(tmp, path)
+    try:
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
+    except BaseException:
+        # 끝내 거부 = 예외 그대로(조용한 성공 금지) · 원래 파일 그대로 · 임시 파일 잔재 0
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     try:
         dfd = os.open(d, os.O_RDONLY)
         os.fsync(dfd)
@@ -1327,6 +1355,12 @@ def _roster_file_status(path):
         with open(path, encoding="utf-8") as f:
             json.load(f)
         return "valid"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        # ★1124 fix3 ①(codex r1 BLOCK): 있는데 못 읽음(점유·권한) ≠ 손상 — 손상으로 보면 격리(원본 이동)·폴백 재작성으로
+        #   역할·묘비를 잃는다. 호출부(restore 전처리)는 이 상태면 쓰지 않고 중단한다.
+        return "unreadable"
     except Exception:
         return "corrupt"
 
@@ -1335,12 +1369,22 @@ def desired_roster_path(socket):
     return os.path.join(phoenix_home(socket), "desired_roster.json")
 
 
+def _read_roster_raw(p):
+    """명부 JSON 판독 — ★1124 fix3 ①: 파일이 **있는데** 읽기 OSError(점유·권한)면 그대로 올린다(없음 ≠ 못 읽음).
+    빈 값으로 삼키면 이 값을 받은 관측·영속·묘비가 그 빈 명부를 되써 묘비·역할 줄이 사라진다(검증2 잔가지 2 재현).
+    파싱 실패(손상)는 종전대로 호출부 except 가 다룬다(손상 폴백 체인 W3)."""
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_desired_roster(socket):
     p = desired_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(호출부 관측·영속이 빈 명부를 되쓰지 않게)
         except Exception:
             # ★C2: 손상은 침묵 빈집합이 아니라 로그(sentinel 이 run_restore 진입에서 부활 차단). 전체 복원 체인=W3.
             log("★C2 경고: desired_roster 파싱 실패(손상) — %s (빈 상태 반환은 run_restore sentinel 이 차단)" % p)
@@ -1509,6 +1553,8 @@ def _recover_retention_file(socket, path, kind):
     st = _roster_file_status(path)
     if st == "missing":
         return {"status": "missing"}
+    if st == "unreadable":
+        return {"status": "unreadable", "isolated": None}   # 1124 fix3: 격리·폴백 쓰기 안 함
     if st == "valid":
         # ★영속된 degraded: 유효 JSON 이어도 provenance 가 있으면 아직 보류 상태(전 auto-retry 지속).
         prov = _recovered_provenance(path)
@@ -1516,9 +1562,14 @@ def _recover_retention_file(socket, path, kind):
             return {"status": "degraded", "source": prov.get("source"), "pending": True, "isolated": None}
         return {"status": "valid"}
     # corrupt — 격리 후 폴백 체인
-    isolated = _isolate_corrupt(path)
     bak = path + ".bak"
-    if _roster_file_status(bak) == "valid":
+    bak_st = _roster_file_status(bak)
+    if bak_st == "unreadable":
+        # 1124 fix3(codex r2 BLOCK): 직전 유효본(.bak)을 지금 못 읽으면 격리·스냅샷/발견 폴백으로 넘어가지 않는다 —
+        #   .bak 에 있는 역할·묘비를 잃는다. 원본도 그대로 두고 이번 복원 중단(다음 시도에서 다시 읽음).
+        return {"status": "unreadable", "isolated": None}
+    isolated = _isolate_corrupt(path)
+    if bak_st == "valid":
         try:
             with open(bak, encoding="utf-8") as f:
                 bak_obj = json.load(f)
@@ -1720,24 +1771,44 @@ def _try_lock_nb(f):
         return None
 
 
-def _acquire_roster_lock(socket, tag="roster", tries=40, sleep=0.05):
+# 1124 fix2(F2·F3): 명부 잠금 대기 상한 > 쥔 쪽의 윈 교체 되풀이 합(javis_lock.WIN_REPLACE_DELAYS_S ≈3.05초) + 여유.
+#   종전 40×0.05=2.0초면 쥔 쪽이 되풀이하는 사이 기다리던 쪽이 fail-open 해 잠금 없이 쓰고, 쥔 쪽의 늦은 성공이 그것을 덮었다.
+ROSTER_LOCK_WAIT_S = 5.0
+
+
+def _roster_lock_held(handle):
+    """_acquire_roster_lock 핸들이 잠금을 실제로 쥐었는가(fail-open·기구 미가용 = False → 쓰기는 되풀이 0)."""
+    return bool(getattr(handle, "_cys_locked", False))
+
+
+def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
     """★P1-7(W3): desired/dept read-modify-write 직렬화 lock. reconcile·roster·inherit·restore 가 동시에
     desired/dept 를 RMW 하면 lost update 가 난다 — `<phoenix_home>/<tag>.lock` 에 비차단 배타 락을 tries×sleep
     동안 재시도해 직렬화한다. ★D2(W5): unix flock·Windows msvcrt 통합(_try_lock_nb) — 과거 Windows fail-open
     (P1-8)을 제거. 끝내 못 잡거나 락 기구 미가용이면 fail-open(핸들 보유·경고) — 무한 블록/행 금지. 반환 handle|None."""
+    # 1124 fix3 ③(검증2 잔가지 3): 상한은 **시각**(time.monotonic) — 종전 횟수(100×0.05)는 잠이 늘어지면 길어졌다(맥 실측 17.4초 ·
+    #   부르는 쪽 javis_dept_request 제한 20초에 근접). tries 를 넘기면 종전 횟수 기준(명시 호출부용).
+    deadline = time.monotonic() + ROSTER_LOCK_WAIT_S if tries is None else None
     try:
         p = os.path.join(phoenix_home(socket), "%s.lock" % tag)
         f = open(p, "a+", encoding="utf-8")  # 무truncate·생성·byte0 락 대상(Windows msvcrt 영역 일치)
     except Exception:
         return None
-    for _ in range(max(1, tries)):
+    n = 0
+    while True:
+        n += 1
         r = _try_lock_nb(f)
         if r is True:
+            f._cys_locked = True
             return f
         if r is None:
+            f._cys_locked = False
             return f  # 락 기구 미가용 → fail-open(가용성)
-        time.sleep(sleep)  # r is False(다른 보유) → 재시도
-    log("★P1-7: roster RMW lock(%s) 확보 실패(경합 지속) — fail-open 진행(가용성)." % tag)
+        if (time.monotonic() >= deadline) if deadline is not None else (n >= max(1, tries)):
+            break
+        time.sleep(sleep if deadline is None else max(0.0, min(sleep, deadline - time.monotonic())))  # r is False → 재시도
+    log("★P1-7: roster RMW lock(%s) 확보 실패(경합 지속) — fail-open 진행(가용성 · 쓰기는 되풀이 0)." % tag)
+    f._cys_locked = False
     return f  # 못 잡아도 핸들 보유(fail-open·무한 블록 금지)
 
 
@@ -1745,12 +1816,12 @@ def observe_and_persist_roster(socket, rebase=False):
     """desired 로스터 관측·영속의 공개 진입점. ★P1-7(W3): RMW 를 roster.lock flock 으로 직렬화(lost update 차단)."""
     _lock = _acquire_roster_lock(socket, "roster")
     try:
-        return _observe_and_persist_roster_locked(socket, rebase)
+        return _observe_and_persist_roster_locked(socket, rebase, retry=_roster_lock_held(_lock))
     finally:
         _release_lease(_lock)
 
 
-def _observe_and_persist_roster_locked(socket, rebase=False):
+def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
     """현재 관측(topology + 세대 스냅샷)을 desired 로스터에 영속하고 (roster, tombstones) 반환.
     ★C3(W3): rebase=True 면 '설명-가능-축소 불변식'을 1회 우회해 현재 관측을 강제 수용한다(운영자 `phoenix
     roster --rebase` 전용 — 정당한 축소로 판단한 사람이 교착을 푸는 경로).
@@ -1765,7 +1836,9 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
     try:
         _dp = desired_roster_path(socket)
         if os.path.exists(_dp):
-            prev = json.load(open(_dp, encoding="utf-8"))
+            prev = _read_roster_raw(_dp)
+    except OSError:
+        raise                          # 1124 fix3 ①: 두 번째 판독도 못 읽음 = 쓰지 않고 실패(보류 표지·축소 가드를 빈 값으로 건너뛰지 않게)
     except Exception:
         prev = {}
     last_seen_rev = prev.get("tombstones_rev")
@@ -1884,7 +1957,7 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
         if isinstance(_prev_prov, dict) and not _healthy_replace and not rebase:
             _out["recovered_from"] = _prev_prov
         try:
-            _atomic_write_json(desired_roster_path(socket), _out, keep_bak=True)
+            _atomic_write_json(desired_roster_path(socket), _out, keep_bak=True, retry=retry)
         except Exception as _e:
             log("★C3/P2-8: desired_roster 원자쓰기 실패(%s: %s) — 침묵 삼킴 금지, escalation." % (type(_e).__name__, _e))
             _emit_evt("agent.error", agent="phoenix",
@@ -1942,8 +2015,10 @@ def load_dept_roster(socket):
     p = dept_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(닫은 부서 묘비를 빈 값으로 덮지 않게)
         except Exception:
             pass
     return {}, set()
@@ -1956,12 +2031,12 @@ def observe_and_persist_depts(socket, rebase=False):
     ★C2(W3): rebase=True 면 degraded provenance(recovered_from) 를 제거해 부활 보류를 해제(운영자 --rebase)."""
     _lock = _acquire_roster_lock(socket, "dept")
     try:
-        return _observe_and_persist_depts_locked(socket, rebase)
+        return _observe_and_persist_depts_locked(socket, rebase, retry=_roster_lock_held(_lock))
     finally:
         _release_lease(_lock)
 
 
-def _observe_and_persist_depts_locked(socket, rebase=False):
+def _observe_and_persist_depts_locked(socket, rebase=False, retry=True):
     roster, tombstones = load_dept_roster(socket)
     # ★codex W3 BLOCKING(1): dept degraded provenance 이월 — 손상 복구 후 부활 보류가 auto-retry 전반 지속.
     #   dept 는 topology 건강-replace 경로가 없으므로(glob 재발견) 해제=운영자 --rebase 만(fail-safe 기본).
@@ -1969,7 +2044,9 @@ def _observe_and_persist_depts_locked(socket, rebase=False):
     try:
         _dp = dept_roster_path(socket)
         if os.path.exists(_dp):
-            _prev_prov = json.load(open(_dp, encoding="utf-8")).get("recovered_from")
+            _prev_prov = _read_roster_raw(_dp).get("recovered_from")
+    except OSError:
+        raise                          # 1124 fix3 ①: 못 읽으면 부활 보류 표지(recovered_from)를 떨군 채 쓰지 않음
     except Exception:
         _prev_prov = None
     for dept, info in discover_depts().items():
@@ -1982,7 +2059,7 @@ def _observe_and_persist_depts_locked(socket, rebase=False):
     if isinstance(_prev_prov, dict) and not rebase:
         _out["recovered_from"] = _prev_prov  # 보류 지속(해제=--rebase)
     try:
-        _atomic_write_json(dept_roster_path(socket), _out, keep_bak=True)  # ★C2(W3): .bak 유지(손상 폴백 소스)
+        _atomic_write_json(dept_roster_path(socket), _out, keep_bak=True, retry=retry)  # ★C2(W3): .bak 유지(손상 폴백 소스)
     except Exception as _e:
         log("★P2-8: dept_roster 원자쓰기 실패(%s: %s) — 침묵 삼킴 금지, escalation." % (type(_e).__name__, _e))
         _emit_evt("agent.error", agent="phoenix",
@@ -2379,14 +2456,16 @@ def breaker_check_and_record(socket):
             attempts = []
     attempts = [t for t in attempts if now - t <= BREAKER_T]  # 창 밖 제거
     attempts.append(now)
-    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T})
+    # ★1124 fix2(codex r1 MAJOR): restore(lease 안)과 deploy(잠금 없음)가 같은 breaker.json 을 RMW 한다 — 공용 잠금이 없으므로
+    #   윈 되풀이(≈3초)로 늦게 성공한 쓰기가 그 사이 다른 쪽이 센 시도를 지우지 않게 종전 1회 교체.
+    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T}, retry=False)
     return (len(attempts) >= BREAKER_N, attempts)
 
 
 def breaker_reset(socket):
     p = breaker_file(socket)
     if os.path.exists(p):
-        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T})
+        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T}, retry=False)   # 1124 fix2: 위와 같은 이유
 
 
 # ★R4-2(TICKET=restore-impl-A2-2): 같은 부트 세대(epoch) 안 역할별 재스폰 상한.
@@ -3626,6 +3705,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     for _p, _kind in ((desired_roster_path(socket), "desired_roster"),
                       (dept_roster_path(socket), "dept_roster")):
         _rec = _recover_retention_file(socket, _p, _kind)
+        if _rec["status"] == "unreadable":
+            # 1124 fix3 ①: 못 읽는 명부로 부활·영속을 진행하면 빈 명부로 묘비·역할을 덮는다 — 아무것도 쓰지 않고 이번 복원 중단
+            log("★1124 fix3: %s 를 못 읽음(점유·권한) — 쓰지 않고 이번 복원 중단(다음 시도에서 다시 읽음)" % _kind)
+            _emit_evt("agent.error", agent="phoenix", summary="%s 읽기 거부 — 복원 중단(덮지 않음)" % _kind)
+            out = {"phoenix_restore": "UNREADABLE", "unreadable_file": _kind, "path": _p,
+                   "note": "명부 파일을 못 읽어(다른 프로세스 점유·권한) 쓰지 않고 중단 — 손상 아님 · 격리 안 함"}
+            if print_result:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            return out
         if _rec["status"] == "unrecoverable":
             log("★C2 손상 감지: %s 파싱 실패·전 폴백(.bak/스냅샷) 불가 — 부활 중단(exit 6). 격리=%s"
                 % (_kind, _rec.get("isolated")))
@@ -4772,14 +4860,21 @@ def cmd_tombstone(args):
     name = args.role
     if is_dept:
         # 부서(dept)는 phoenix 소유 dept_roster.json 이 진실(데몬 topology 무관) — 기존 파일 경로 유지.
-        roster, tombstones = load_dept_roster(socket)
-        path = dept_roster_path(socket)
-        if args.remove:
-            tombstones.discard(name); action = "폐역 해제(재편입 가능)"
-        else:
-            # ★codex W2 BLOCKING(dept): 엔트리 보존(pop 금지) — 배제는 소비 시점 tombstones 대조. untomb 즉시 부활.
-            tombstones.add(name); action = "폐역(보호집합에서 제외 — 엔트리 보존·untomb 시 부활)"
-        _atomic_write_json(path, {"roster": roster, "tombstones": sorted(tombstones), "updated_at": _now()})
+        # ★1124 fix2 F2: 관측·영속(observe_and_persist_depts)과 같은 dept.lock 안에서 다시 읽고 쓴다 — 종전은 잠금 없는
+        #   RMW 라, 잠금을 쥔 관측 쪽의 윈 되풀이가 늦게 성공하면 이 묘비를 지워 닫은 부서가 되살아날 수 있었다.
+        _dlock = _acquire_roster_lock(socket, "dept")
+        try:
+            roster, tombstones = load_dept_roster(socket)
+            path = dept_roster_path(socket)
+            if args.remove:
+                tombstones.discard(name); action = "폐역 해제(재편입 가능)"
+            else:
+                # ★codex W2 BLOCKING(dept): 엔트리 보존(pop 금지) — 배제는 소비 시점 tombstones 대조. untomb 즉시 부활.
+                tombstones.add(name); action = "폐역(보호집합에서 제외 — 엔트리 보존·untomb 시 부활)"
+            _atomic_write_json(path, {"roster": roster, "tombstones": sorted(tombstones), "updated_at": _now()},
+                               retry=_roster_lock_held(_dlock))
+        finally:
+            _release_lease(_dlock)
         out = {"tombstone": name, "kind": "dept", "action": action, "via": "dept_roster",
                "tombstones": sorted(tombstones),
                "remaining": sorted(r for r in roster.keys() if r not in tombstones)}

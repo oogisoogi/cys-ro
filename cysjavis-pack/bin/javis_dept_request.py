@@ -2037,8 +2037,21 @@ def promote_state_path():
     return os.path.join(root_dir(), "promote-cooldown.json")
 
 
+class PromoteStateUnreadable(Exception):
+    """promote-cooldown.json 이 있는데 지금 못 읽음(1124 readerr) — 「없음」 으로 접으면 사용자의
+    「2주 동안 묻지 마」(declined_until)와 하루 1회 상한(last_ask_day)이 빈 상태로 덮인다."""
+
+
 def _promote_state():
-    st = load_json(promote_state_path(), None)
+    try:
+        with open(promote_state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = None
+    except ValueError:
+        st = None                                           # 깨진 JSON = 종전 그대로 새 상태
+    except OSError as e:
+        raise PromoteStateUnreadable(type(e).__name__)
     if not isinstance(st, dict) or st.get("v") != 1 or not isinstance(st.get("teams"), dict):
         st = {"v": 1, "teams": {}, "last_ask_day": None}
     return st
@@ -2112,7 +2125,13 @@ def cmd_promote_check(a):
     if not team:
         return _refuse("팀 이름이 필요합니다(--team).", code=2, reason="no_team")
     now = time.time()
-    res, new = promote_judge(team, _team_stats(a.stats_file), _promote_state(), now)
+    try:
+        st = _promote_state()
+    except PromoteStateUnreadable as e:
+        # 쉼·하루 1회 기록을 못 읽음 = 묻지 않는 쪽(안전 쪽) · 아무것도 쓰지 않음
+        out({"team": team, "ask": False, "reason": "state_unreadable", "error": str(e)})
+        return 0
+    res, new = promote_judge(team, _team_stats(a.stats_file), st, now)
     try:
         atomic_write_json(promote_state_path(), new)
     except OSError as e:
@@ -2137,7 +2156,11 @@ def cmd_promote_decline(a):
     if not team:
         return _refuse("팀 이름이 필요합니다(--team).", code=2, reason="no_team")
     now = time.time()
-    st = _promote_state()
+    try:
+        st = _promote_state()
+    except PromoteStateUnreadable as e:
+        return _refuse("지금 기록 파일을 읽을 수 없어 「다시 묻지 않기」를 저장하지 못했어요. 잠시 뒤 다시 저장할게요.",
+                       code=1, reason="state_unreadable", error=str(e))
     tst = dict(st["teams"].get(team) or {})
     tst["declined_until"] = now + PROMOTE_COOLDOWN_SECS
     st["teams"][team] = tst

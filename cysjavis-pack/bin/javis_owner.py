@@ -37,6 +37,10 @@ import time
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+try:
+    import javis_lock as _lock        # 1124: 윈 일시 거부(5·32·33) 되풀이 공용 교체 · 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 RULE_PREFIX = "owner-rule-"
 RULE_TYPE = "feedback"
@@ -115,7 +119,7 @@ def _atomic_write(path, text):
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
     except BaseException:
         try:
             os.unlink(tmp)
@@ -166,10 +170,45 @@ def _load_json(path, default):
         return default
 
 
+class StateUnreadable(Exception):
+    """1124 readerr: 파일이 있는데 지금 못 읽음(윈 백신·동기화 점유 등) — 「없음」 과 다르다."""
+
+    def __init__(self, path, err):
+        Exception.__init__(self, "%s 를 읽을 수 없음(%s)" % (os.path.basename(path), type(err).__name__))
+        self.path = path
+
+
+EXIT_UNREADABLE = 3                                         # 훅: 원장 못 읽음 = 아무것도 안 씀(셸이 기록 1줄)
+
+
+def _load_json_for_write(path, default):
+    """되쓰기 앞 판독 — 없음 = default · 깨진 JSON = default(종전 그대로) · 있는데 못 읽음 = StateUnreadable.
+    못 읽은 것을 빈 값으로 접어 되쓰면 오너 할 일·설정·이월이 통째로 사라진다(1124 readerr)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except ValueError:
+        return default
+    except OSError as e:
+        raise StateUnreadable(path, e)
+
+
+def _note_skip(event, err):
+    """훅이 원장을 못 읽어 일부를 건너뛴 사실 1줄(사건 원장 · 이것마저 못 쓰면 stderr 만)."""
+    print("[owner-desk] 훅 일부 건너뜀(%s): %s" % (event, err), file=sys.stderr)
+    try:
+        log_event("hook.skip", event=event, why="state_unreadable", file=os.path.basename(getattr(err, "path", "") or ""))
+    except Exception:
+        pass
+
+
 def _update_json(path, default, fn):
-    """잠금 안에서 최신 값을 읽어 고친 뒤 원자 교체(읽기-수정-쓰기 경합으로 남의 변경을 지우지 않게)."""
+    """잠금 안에서 최신 값을 읽어 고친 뒤 원자 교체(읽기-수정-쓰기 경합으로 남의 변경을 지우지 않게).
+    못 읽으면 쓰지 않고 StateUnreadable(1124 readerr)."""
     with Lock(path):
-        data = _load_json(path, default)
+        data = _load_json_for_write(path, default)
         res = fn(data)
         _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
     return res
@@ -215,8 +254,10 @@ def _config_path():
     return os.path.join(owner_dir(), "config.json")
 
 
-def config():
-    c = _load_json(_config_path(), {})
+def config(for_write=False):
+    """for_write=True = 그 설정을 따라 원장을 쓰는 쪽(끝 표시의 알림 의무 · 이월 정산) — 못 읽으면 StateUnreadable
+    (기본값으로 접어 오너가 정한 알림·자기 점검 설정을 어긴 채 기록하지 않게 · 1124 readerr codex r1)."""
+    c = (_load_json_for_write if for_write else _load_json)(_config_path(), {})
     for k, v in CONFIG_DEFAULTS.items():
         c.setdefault(k, v)
     return c
@@ -410,7 +451,7 @@ def todo_done(tid, evidence):
     evidence = clean(evidence)
     if not evidence:
         return {"ok": False, "say": "끝 표시에는 근거 한 줄이 필요해요(무엇을 했는지)."}
-    c = config()
+    c = config(for_write=True)
     holder = {}
 
     def f(data):
@@ -799,8 +840,8 @@ def _fit(event, must, groups):
 
 
 # ── 턴 정산(이월) ─────────────────────────────────────────────────────────────
-def _load_carry():
-    c = _load_json(_carry_path(), {})
+def _load_carry(for_write=False):
+    c = (_load_json_for_write if for_write else _load_json)(_carry_path(), {})
     return c.get("items", []) if isinstance(c, dict) else []
 
 
@@ -830,14 +871,14 @@ def settle_turn(turn):
         return
     ev = events_since(turn.get("start_ts", 0), surface())
     ops = [e.get("op") for e in ev]
-    items = _load_carry()
+    items = _load_carry(for_write=True)                     # 못 읽으면 정산하지 않음(다음 입력이 다시)
     adds = [e.get("text", "") for e in ev if e.get("op") == "rule.add" and not e.get("duplicate")]
     if adds and not turn.get("saved_shown"):
         items += [{"k": "saved", "text": x} for x in adds]
     rms = [e.get("text", "") for e in ev if e.get("op") == "rule.remove"]
     if rms and not turn.get("removed_shown"):
         items += [{"k": "removed", "text": x} for x in rms]
-    if config()["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
+    if config(for_write=True)["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
         items.append({"k": "second", "text": turn.get("prompt_excerpt", "")})
     _save_carry(items)
     turn["settled"] = True
@@ -894,7 +935,10 @@ def hook_session(hin):
     # /clear·재개 = 직전 턴은 끝났다 → 정산해 새 대화에 싣는다. 압축(compact)은 턴 도중에도 일어난다(공식 hooks 문서) —
     #   진행 중 턴의 Stop 안전망을 풀지 않도록 정산하지 않고 문맥만 다시 싣는다(3R #1).
     if hin.get("source") != "compact":
-        settle_turn(_load_json(_turn_path(), {}))
+        try:
+            settle_turn(_load_json(_turn_path(), {}))
+        except StateUnreadable as e:                        # 이월을 못 읽음 = 정산만 건너뜀(규칙 싣기는 그대로 · 1124 readerr)
+            _note_skip("session", e)
     rules = list_rules()
     b = brief()
     tl = _tool_line()
@@ -916,7 +960,7 @@ def hook_prompt(hin):
         return None
     prompt = hin.get("prompt") or ""
     tp = _turn_path()
-    state = _load_json(tp, {})
+    state = _load_json_for_write(tp, {})                    # 못 읽으면 새 턴으로 덮지 않음(직전 턴 정산을 잃지 않게)
     settle_turn(state)                                      # 직전 오너 턴(끊긴 턴 포함) 정산 → 이월
     if not prompt.strip() or is_machine(prompt):
         # 기계 입력 턴은 오너 턴이 아니다 — 앞 오너 턴의 표지가 남아 이 턴 끝에서 대조되지 않게 내린다.
@@ -924,6 +968,7 @@ def hook_prompt(hin):
             state["owner"] = False
             _atomic_write(tp, json.dumps(state, ensure_ascii=False))
         return None
+    carry_items = _load_carry(for_write=True)               # 쓰기 전에 읽는다 — 못 읽으면 이 턴 훅은 아무것도 안 씀
     flush_app_notices()                                     # 보내다 실패한 앱 알림 재시도
     t = today().isoformat()
     b = brief()
@@ -937,7 +982,6 @@ def hook_prompt(hin):
                 "(여럿이면 순서를 정해 say 1줄로 알림) ⑶「끝나면 알려 줘」면 --notify(앞으로 늘 그렇게면 notify set "
                 "--all-done on 도) ⑷일을 끝내면 todo done <id> --evidence. 판단은 낱말이 아니라 뜻으로 한다 · 일회성 "
                 "부탁이나 잡담이면 아무것도 저장하지 않는다." % (tl, SAVED_MARK))
-    carry_items = _load_carry()
     expire_phone()
     phones = claim_phone()
     asks = b.get("ask", []) if brief_due else []
@@ -1092,7 +1136,8 @@ def main(argv=None):
 
     a = ap.parse_args(argv)
     if a.area == "hook":
-        # 훅 계약: 무슨 일이 있어도 exit 0 · stdout = 훅 JSON 한 개 또는 무출력.
+        # 훅 계약: exit 0 · stdout = 훅 JSON 한 개 또는 무출력. 예외 = 원장 파일을 못 읽음(StateUnreadable) →
+        #   아무것도 쓰지 않고 무출력 exit 3 — 셸(owner-desk.sh)이 rc≠0 을 hook-errors.log 1줄로 남기고 exit 0(1124 readerr).
         try:
             hin = _read_hook_in()
             ev = a.event
@@ -1104,6 +1149,9 @@ def main(argv=None):
                    "pretool": hook_pretool, "posttool": hook_posttool}[ev](hin)
             if out:
                 emit(out)
+        except StateUnreadable as e:
+            print("[owner-desk] 훅 건너뜀(%s): %s — 아무것도 쓰지 않음" % (a.event, e), file=sys.stderr)
+            return EXIT_UNREADABLE
         except Exception as e:  # fail-open
             print("[owner-desk] 훅 실패(%s): %s" % (a.event, e), file=sys.stderr)
         return 0
@@ -1155,6 +1203,9 @@ def main(argv=None):
             return 2
     except TimeoutError as e:
         res = {"ok": False, "error": str(e), "say": "원장이 잠겨 있어 잠시 뒤 다시 해 볼게요."}
+    except StateUnreadable as e:
+        res = {"ok": False, "error": str(e), "reason": "state_unreadable",
+               "say": "기록 파일을 지금 읽을 수 없어 아무것도 바꾸지 않았어요. 잠시 뒤 다시 해 볼게요."}
     emit(res)
     return 0 if res.get("ok") else 1
 

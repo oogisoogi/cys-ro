@@ -263,7 +263,10 @@ def seed_trust(cfg_path, keys):
     if not os.path.isfile(cfg_path):
         return "config-absent", cfg_path
     import tempfile
-    for _ in range(CAS_TRIES):
+    denials = 0                      # 1124(master#f11b0f44): 윈 교체 일시 거부 = 다시 읽기부터(CAS 시도로 세지 않음)
+    cas = 0
+    while cas < CAS_TRIES:
+        cas += 1
         try:
             with open(cfg_path, "rb") as f:
                 b0 = f.read()
@@ -293,13 +296,20 @@ def seed_trust(cfg_path, keys):
             if b1 != b0:
                 os.remove(tmp)
                 continue
-            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, cfg_path)   # 1124: .claude.json · 윈 일시 거부 되풀이
+            os.replace(tmp, cfg_path)       # 교체 1회 — 윈 일시 거부면 아래에서 기다린 뒤 다시 읽고 다시 계획(옛 tmp 재교체 금지)
         except OSError as e:
             if tmp:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
+            _d = getattr(_lock, "transient_retry_delay", None)
+            _d = _d(e, denials + 1) if _d is not None else None
+            if _d is not None:
+                denials += 1
+                cas -= 1
+                _lock._sleep(_d)
+                continue
             return "failed", "%s: %s" % (cfg_path, e)
         try:
             with open(cfg_path, "rb") as f:

@@ -64,6 +64,10 @@ if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
 import javis_scrub  # ★G2: 원장 기록 직전 비밀 마스킹(같은 폴더 형제 모듈 — 부재 시 즉시 실패=fail-closed)
+try:
+    import javis_lock as _lock  # 1124: 윈 일시 거부(5·32·33) 되풀이 공용 교체 · 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # 개인경로 하드코딩 금지(pack scan gate) — env 또는 CWD(워크스페이스 루트에서 호출)
 WK_DIR = os.path.join(ROOT, "_round", "wakeups")
@@ -161,11 +165,19 @@ def _ledger_append(event):
 def _write_json_atomic(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        # 1124: 교체가 끝내 안 되면 임시 파일을 남기지 않는다(원래 pending 은 그대로 · 예외는 호출부로 — 조용한 성공 0).
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class _FileLock:

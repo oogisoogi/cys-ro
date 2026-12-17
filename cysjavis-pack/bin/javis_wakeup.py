@@ -162,7 +162,8 @@ def _ledger_append(event):
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def _write_json_atomic(path, obj):
+def _write_json_atomic(path, obj, retry=True):
+    """retry=False = 슬롯 잠금 밖 RMW — 윈 되풀이(≈3초) 중 enqueue 가 병합한 레코드를 늦게 덮지 않게 종전 1회 교체(1124 fix2)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     try:
@@ -170,7 +171,7 @@ def _write_json_atomic(path, obj):
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
     except BaseException:
         # 1124: 교체가 끝내 안 되면 임시 파일을 남기지 않는다(원래 pending 은 그대로 · 예외는 호출부로 — 조용한 성공 0).
         try:
@@ -466,7 +467,7 @@ def _durable_verdict(cp):
 PARK_MARK = "delivered_unconfirmed_at"
 
 
-def _park_unconfirmed(path, rec):
+def _park_unconfirmed(path, rec, locked=False):
     """내구 미확정 배달의 원본을 처리한다. 반환 = `(상태, 경로)`.
 
     상태는 셋이며 **원장에 그대로 적힌다**(사실을 뭉개지 않는다):
@@ -496,7 +497,9 @@ def _park_unconfirmed(path, rec):
     try:
         marked = dict(rec)
         marked[PARK_MARK] = _now()
-        _write_json_atomic(path, marked)
+        # ★1124 fix2(F5): drain 은 슬롯 잠금 없이 이 표식을 쓴다 — 되풀이(≈3초) 중 enqueue 가 같은 슬롯에 병합하면
+        #   늦게 성공한 표식 쓰기가 그 병합을 덮어 그 깨우기 요청이 다시 안 간다. 잠금 안(enqueue 의 세대 분리)만 되풀이.
+        _write_json_atomic(path, marked, retry=locked)
         return ("marked", path)
     except OSError:
         return ("failed", path)
@@ -511,7 +514,7 @@ def _split_accepted_generation(path, rec):
          drain 은 여전히 건너뛰고 `list`/`cancel` 은 여전히 본다(사람이 처분할 수 있다).
       ③ 그것도 실패하면 `"failed"` — 호출자는 새 요청을 **성공 처리하지 않는다**.
     """
-    state, where = _park_unconfirmed(path, rec)
+    state, where = _park_unconfirmed(path, rec, locked=True)   # 호출자 = cmd_enqueue 슬롯 잠금 안
     if state == "parked":
         return state, where
     try:

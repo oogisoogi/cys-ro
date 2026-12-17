@@ -213,6 +213,37 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertEqual(json.loads(_read(p)), {"v": 1})
         self.assertEqual(_tmp_leftovers(self.root), [])
 
+    def test_w4_fix2_drain_mark_does_not_overwrite_coalesced_enqueue(self):
+        """fix2(검증 F5): drain 의 내구 미확정 표식 쓰기는 슬롯 잠금 밖 RMW — 되풀이하면 그 사이 enqueue 병합을 덮는다."""
+        rc, _ = self._enqueue("첫 사건", "k1")
+        self.assertEqual(rc, self.M.EXIT_OK)
+        path = self.M._pending_path("master", "t-d")
+        rec = self.M._load_pending(path)                 # drain 이 배달 전에 읽어 둔 스냅샷
+        L = sys.modules["javis_lock"]
+        seen = {"mark": 0, "hook": 0}
+
+        def fake(a, b):
+            if a == path:                                  # unconfirmed/ 로 옮기기 = 실패(표식 길로)
+                raise win_err(5)
+            if b == path and seen["mark"] == 0:            # 표식 쓰기의 첫 교체 = 일시 거부
+                seen["mark"] += 1
+                raise win_err(32)
+            return REAL_REPLACE(a, b)
+
+        def hook(_s):
+            if seen["hook"] == 0:                          # 되풀이 대기 중 enqueue 병합(슬롯 잠금 안 · drain 은 잠금 없음)
+                seen["hook"] += 1
+                self._enqueue("병합될 사건", "k2")
+
+        with mock.patch("os.replace", fake), mock.patch.object(L, "_os_replace", fake), \
+                mock.patch.object(L, "_IS_WINDOWS", True), mock.patch.object(L, "_sleep", hook):
+            state, _where = self.M._park_unconfirmed(path, rec)
+        if seen["hook"] == 0:
+            self._enqueue("병합될 사건", "k2")              # 되풀이가 없으면 병합은 표식 실패 뒤에 들어온다
+        final = self.M._load_pending(path)
+        self.assertIn("k2", final.get("idempotency_keys", []))   # 고치기 전 = 늦은 표식이 병합을 덮어 k2 사라짐
+        self.assertEqual(final.get("coalesced_count"), 1)
+        self.assertEqual(state, "failed")                        # 표식 실패는 그대로 적힌다(다음 drain 재전송 = 종전)
 
 if __name__ == "__main__":
     unittest.main()

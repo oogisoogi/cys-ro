@@ -63,6 +63,11 @@ class _Inject:
         return False
 
 
+def _ledger_events(p):
+    with open(p, encoding="utf-8") as f:
+        return [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+
+
 def _read(p):
     with open(p, encoding="utf-8") as f:
         return f.read()
@@ -343,6 +348,40 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertTrue(all(any(r in m for m in sent) for r in ("첫 사건", "둘째 사건")), sent)   # 두 건 다 보냄
         left = [p for p in (pa, pb) if self.M._load_pending(p) is not None]
         self.assertEqual(len(left), 1, "거부된 한 건만 남고 나머지는 정리돼야 한다")
+        evs = _ledger_events(self.M.LEDGER)
+        kept = [e for e in evs if e.get("pending_kept")]
+        self.assertEqual(len(kept), 1, evs)
+        self.assertIn("정리 실패", kept[0]["why"])                  # codex r2: 「병합」 으로 오기록하지 않음
+
+    def test_w9_readerr_park_lock_denied_is_park_failed(self):
+        """codex r2: 내구 미확정(durable=false) 보관 길에서 슬롯 잠금이 거부되면 「병합」 이 아니라 park_failed
+        (표식도 못 남김 · will_retransmit=True)로 사실대로 적는다."""
+        self._enqueue("첫 사건", "k1")
+        denied = []
+        real_lock = self.M._FileLock
+
+        class DenyOnce(real_lock):
+            def __enter__(self):
+                if not denied:
+                    denied.append(self.path)
+                    raise PermissionError(13, "액세스가 거부되었습니다(잠금 폴더 · 주입)", self.path)
+                return real_lock.__enter__(self)
+
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, b"queued \xc2\xb7 durable=false", b"")
+        ns = argparse.Namespace(target=None, deliver=True)
+        with mock.patch.object(self.M, "paused_evidence", lambda: (False, [])), \
+                mock.patch.object(self.M, "_target_alive", lambda t: "alive"), \
+                mock.patch.object(self.M.subprocess, "run", fake_run), \
+                mock.patch.object(self.M, "_FileLock", DenyOnce), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.M.cmd_drain(ns)
+        self.assertEqual(len(denied), 1)
+        evs = _ledger_events(self.M.LEDGER)
+        pf = [e for e in evs if e.get("event") == "park_failed"]
+        self.assertEqual(len(pf), 1, evs)
+        self.assertTrue(pf[0]["will_retransmit"])
+        self.assertIsNotNone(self.M._load_pending(self.M._pending_path("master", "t-d")))
 
 
 if __name__ == "__main__":

@@ -956,6 +956,24 @@ class R12ReadErr1124(Base):
         ev = _bytes(os.path.join(self._odir(), "events.jsonl")).decode("utf-8")
         self.assertIn('"hook.skip"', ev)                          # 기록 1줄
 
+    def test_settle_does_not_use_unreadable_config(self):
+        """codex r2 MINOR: 정산(settle_turn)이 설정을 못 읽으면 기본값(자기 점검 켬)으로 이월을 쓰지 않는다 —
+        SessionStart = 정산만 건너뜀(규칙 싣기 그대로) · UserPromptSubmit = 훅 전체 건너뜀(rc 3)."""
+        self.tool("notify", "set", "--selfcheck", "off")
+        turn = os.path.join(self._odir(), "turns", "7.json")
+        carry = os.path.join(self._odir(), "carry", "7.json")
+        cp = os.path.join(self._odir(), "config.json")
+        self._write(turn, {"start_ts": 1.0, "owner": True, "prompt_excerpt": "앞 오너 턴"})
+        self._write(carry, {"items": [{"k": "saved", "text": "규칙 하나"}]})
+        tb, cb = _bytes(turn), _bytes(carry)
+        rc, out = self._main(["hook", "session"], json.dumps({"source": "clear"}), deny=cp)
+        self.assertEqual(rc, 0)
+        self.assertIn("오너 책상", self.ctx(out))
+        self.assertEqual((_bytes(turn), _bytes(carry)), (tb, cb), "설정을 못 읽었는데 정산해 덮음")
+        rc, out = self._main(["hook", "prompt"], json.dumps({"prompt": "보고서 정리해 줘"}), deny=cp)
+        self.assertEqual((rc, out), (3, None))
+        self.assertEqual((_bytes(turn), _bytes(carry)), (tb, cb), "설정을 못 읽었는데 정산해 덮음")
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "posix 비-root(chmod 000)")
     def test_shell_hook_records_one_line_and_keeps_carry(self):
         carry = os.path.join(self._odir(), "carry", "7.json")

@@ -508,6 +508,9 @@ def _park_unconfirmed(path, rec, locked=False):
 FINISH_LOCK_WAIT_S = 0.5   # 1124 fix3(codex r2 MAJOR): 항목마다 잠금 5초면 바쁜 슬롯 6개로 drain 30초 제한을 넘는다 — 짧게 · 못 잡으면 남김
 
 
+_KEPT_WHY = {"error": "보낸 뒤 정리 실패(슬롯 잠금·판독·지우기 거부) — 남김 · 다음 drain 이 다시 보낼 수 있음(1124 readerr)"}
+
+
 def _finish_sent(path, rec, park=False):
     """보낸 뒤 pending 정리 — `(상태, 경로)`. ★1124 fix3(검증2 「깨우기 요청 소실」 · 바탕부터 · 맥에서도):
     drain 이 보내는 동안 같은 슬롯에 enqueue 가 새 요청을 병합하면(rc 0 「coalesced」) 종전엔 그 파일을 통째로 지워
@@ -525,8 +528,13 @@ def _finish_sent(path, rec, park=False):
                 return _park_unconfirmed(path, rec, locked=True)
             os.remove(path)
             return ("removed", path)
-    except OSError:   # TimeoutError(바쁨) 포함 · 1124 readerr: 윈 잠금 폴더 만들기·지우기 거부도 「남김」 — drain 을 깨지 않는다
+    except TimeoutError:
         return ("changed", path)
+    except OSError:
+        # 1124 readerr(master#654ee901 · codex r2): 윈 잠금 폴더 만들기·판독·지우기 거부 = drain 을 깨지 않고 남긴다.
+        #   「병합(changed)」 과 갈라 적는다 — 다음 drain 이 다시 보낼 수 있음(한 번 더 감 · 사라짐보다 낫다).
+        #   park=True 면 기존 계약의 "failed"(표식도 못 남김 → park_failed · will_retransmit) 로 돌려준다.
+        return ("failed" if park else "error", path)
 
 
 def _split_accepted_generation(path, rec):
@@ -735,9 +743,10 @@ def cmd_drain(a):
         if alive == "dead":
             # zombie 가드: 죽은 대상에 배달/병합 유지 금지 → skipped로 종결(pending 제거)
             for path, rec in items:
-                if _finish_sent(path, rec)[0] == "changed":   # 1124 fix3(codex r1): 사이에 병합된 새 요청은 지우지 않음
+                fin = _finish_sent(path, rec)[0]
+                if fin in ("changed", "error"):   # 1124 fix3(codex r1): 사이에 병합된 새 요청은 지우지 않음
                     _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
-                                    "why": "판정 중 같은 칸에 새 요청 병합 — 다음 drain 이 다시 판정"})
+                                    "why": _KEPT_WHY.get(fin, "판정 중 같은 칸에 새 요청 병합 — 다음 drain 이 다시 판정")})
                     continue
                 _ledger_append({"event": "skipped", "target": target, "wakeup_id": rec["id"],
                                 "why": "target_dead(zombie guard)"})
@@ -770,9 +779,10 @@ def cmd_drain(a):
                 if streak >= fastfail_max:
                     # ★G13 fast-fail: 임계 도달 — pending 종결(무한 재시도 차단)·카운터 리셋
                     for path, rec in items:
-                        if _finish_sent(path, rec)[0] == "changed":   # 1124 fix3(codex r1): 보내는 중 병합된 새 요청은 남김
+                        fin = _finish_sent(path, rec)[0]
+                        if fin in ("changed", "error"):   # 1124 fix3(codex r1): 보내는 중 병합된 새 요청은 남김
                             _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
-                                            "why": "배달 실패 중 같은 칸에 새 요청 병합 — 다음 drain 이 보냄"})
+                                            "why": _KEPT_WHY.get(fin, "배달 실패 중 같은 칸에 새 요청 병합 — 다음 drain 이 보냄")})
                             continue
                         _ledger_append({"event": "skipped", "target": target,
                                         "wakeup_id": rec["id"],
@@ -838,8 +848,8 @@ def cmd_drain(a):
             _ledger_append({"event": "delivered" if a.deliver else "delivered_dryrun",
                             "target": target, "wakeup_id": rec["id"],
                             **({"pending_kept": True,
-                                "why": "보내는 동안 같은 칸에 새 요청 병합 — 병합본을 남겨 다음 drain 이 보낸다"}
-                               if fin == "changed" else {})})
+                                "why": _KEPT_WHY.get(fin, "보내는 동안 같은 칸에 새 요청 병합 — 병합본을 남겨 다음 drain 이 보낸다")}
+                               if fin in ("changed", "error") else {})})
             delivered += 1
         if len(items) > 1:
             # 접힘 사실 자체를 원장에 남긴다(M1 계수의 근거 — "N건을 1 push 로 접었다").

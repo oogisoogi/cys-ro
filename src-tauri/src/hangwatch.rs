@@ -201,11 +201,16 @@ mod tests {
     #[test]
     fn message_is_conditional_and_honest() {
         let m = message(ONBOARD);
+        assert!(m.starts_with("cysr "), "화면 이름은 cysr: {m}");
         assert!(m.contains("20초째"), "{m}");
-        assert!(m.contains("확인 창이 떠 있으면"), "{m}");
-        assert!(m.contains("실행하지 않기"), "되돌리기 어려운 단추 경고: {m}");
+        // 다른 프로그램의 창을 허용하게 만들면 안 된다 — 허용 앞에 조건을 둔다.
+        let cond = m.find("창에 적힌 프로그램이 cys.exe 이면").unwrap_or_else(|| panic!("조건 글자 없음: {m}"));
+        let allow = m.find("허용").unwrap_or_else(|| panic!("허용 없음: {m}"));
+        assert!(cond < allow, "조건이 허용보다 앞: {m}");
         assert!(m.contains("저절로 사라집니다"), "{m}");
         assert!(!m.contains("파일 전송"), "다른 창의 단추 이름 금지: {m}");
+        assert_eq!(m.matches(". ").count() + usize::from(m.ends_with('.')), 2, "짧은 두 문장: {m}");
+        assert!(m.chars().count() <= 90, "어르신이 읽는다 — 짧게({}자): {m}", m.chars().count());
         assert!(message(RESTORE_HQ).contains("120초째"));
     }
 
@@ -230,6 +235,7 @@ mod tests {
         before("hangwatch::start(hangwatch::PACK_APPLY", "init_cmd");
         before("hangwatch::start(hangwatch::RESTORE_HQ", "run_sidecar_restore_judged(None).await");
         assert!(main_ts.contains("kind === \"hang-watch\""), "프런트 kind 분기");
+        assert!(main_ts.contains("\"cysr 실행을 기다리는 중\""), "토스트 제목의 화면 이름 = cysr");
         assert!(main_ts.contains("listen(\"hang-watch-clear\""), "프런트 걷기 리스너");
     }
 }

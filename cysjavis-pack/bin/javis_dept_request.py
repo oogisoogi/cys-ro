@@ -1273,8 +1273,10 @@ def cmd_kickoff(a):
     os.close(fd)
     # ★--queued 는 CR 을 포함해 배달한다 — Return 을 덧붙이지 않는다(이중 제출 · cys.rs 큐 배달 주석).
     try:
+        # 1.1.24(testleak-1218 ⓑ): 「가동 중」 판정 뒤 내려간 부서를 이 보내기가 깨우지 않는다(실패 = 아래 send_failed · 표식 풀림)
         p = subprocess.run([_cys_bin(), "--socket", sock, "send", "--queued", "--to", "master", body],
-                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, **NOWIN)
+                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, CYS_NO_AUTOSTART="1"), **NOWIN)
     except subprocess.TimeoutExpired:
         atomic_write_json(kp, {"uncertain": True, "at": now()})   # 2R(codex F11): 전해졌는지 모른다 — 재발송 금지
         return _refuse("부서장에게 전해졌는지 확인하지 못했습니다. 그 부서 화면에서 첫 일이 도착했는지 봐 주세요.",

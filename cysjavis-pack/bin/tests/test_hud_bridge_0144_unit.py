@@ -280,5 +280,55 @@ class PeekDoesNotWakeDept(unittest.TestCase):
         self.assertIsNone(seen["env"])
 
 
+
+class CommandDoesNotWakeDept(unittest.TestCase):
+    """1.1.24(testleak-1218 ⓒ): 화면에서 부서 좌석에 글 넣기(POST /command → send · send-key)는 꺼진 부서를 깨우지 않는다 ·
+    닿지 못하면 부른 쪽이 502(send_failed)로 안다 · 본부(socket=None)는 종전 그대로(env 를 건드리지 않음)."""
+
+    def _post(self, socket, rc=0):
+        calls, res = [], {}
+
+        class _R:
+            returncode = rc
+            stdout = ""
+            stderr = "connect failed" if rc else ""
+
+        def fake(argv, **kw):
+            calls.append((list(argv), kw.get("env")))
+            return _R()
+
+        h = object.__new__(HB.Handler)
+        raw = json.dumps({"key": "d@surface:3", "text": "hi"}).encode()
+        h.path, h.headers, h.rfile = "/command", {"Content-Length": str(len(raw))}, io.BytesIO(raw)
+        h.token, h.origins = "t", []
+        h.world = mock.Mock()
+        h.world.known_keys.return_value = {"d@surface:3"}
+        h.world.socket_for.return_value = (True, socket)
+        h._cmd_result = lambda code, ok, err, req: res.update(code=code, ok=ok, err=err)
+        with mock.patch.object(HB, "gate_command", return_value=(True, None, {"key": "d@surface:3", "text": "hi"})), \
+                mock.patch.object(HB.subprocess, "run", side_effect=fake):
+            h.do_POST()
+        return calls, res
+
+    def test_dept_send_and_return_turn_autostart_off(self):
+        calls, res = self._post("/tmp/cys-dept-dept-9/cys.sock")
+        self.assertEqual(res["code"], 200)
+        self.assertEqual(len(calls), 2, calls)
+        for argv, env in calls:
+            self.assertIn("--socket", argv)
+            self.assertIsNotNone(env, "부서 글 넣기 env 가 없다(자동 기동이 켜진 채): %r" % (argv,))
+            self.assertEqual(env.get("CYS_NO_AUTOSTART"), "1")
+
+    def test_down_dept_is_reported_not_silent(self):
+        calls, res = self._post("/tmp/cys-dept-dept-9/cys.sock", rc=1)
+        self.assertEqual((res["code"], res["ok"]), (502, False))
+        self.assertTrue(res["err"].startswith("send_failed"), res)
+        self.assertEqual(len(calls), 1, "보내기가 실패했는데 Return 까지 갔다")
+
+    def test_base_command_env_unchanged(self):
+        calls, _ = self._post(None)
+        self.assertTrue(all("--socket" not in a and e is None for a, e in calls), calls)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

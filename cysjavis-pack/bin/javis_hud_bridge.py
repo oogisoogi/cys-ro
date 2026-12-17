@@ -2153,16 +2153,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._cmd_result(403, False, "unknown_target", cleaned)
         bare = key.split("@", 1)[1]
         pre = [CYS] + (["--socket", socket] if socket else [])
+        env = dict(os.environ, CYS_NO_AUTOSTART="1") if socket else None   # 1.1.24(testleak-1218 ⓒ): 꺼진 부서를 깨우지 않음 · 실패 = 502
         # 동일화 경로: cys send(타이핑) → send-key Return(확정). argv 배열 직접
         # 전달이라 shell 해석 표면 없음. 주입은 surface.input_injected 이벤트로
         # 데몬→브리지→SSE로 되돌아와 화면에 배달 연출로 확인된다(동시성).
         r1 = subprocess.run(pre + ["send", "--surface", bare, "--", text],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **_nostdin(), **NOWIN)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r1.returncode != 0:
             return self._cmd_result(502, False,
                                     "send_failed: " + (r1.stderr or "")[:120], cleaned)
         r2 = subprocess.run(pre + ["send-key", "--surface", bare, "Return"],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **_nostdin(), **NOWIN)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r2.returncode != 0:
             return self._cmd_result(502, False,
                                     "return_failed: " + (r2.stderr or "")[:120], cleaned)

@@ -209,6 +209,7 @@ def default_runner(socket=None, timeout=12):
         env = dict(os.environ)
         if socket:
             env["CYS_SOCKET"] = socket
+            env["CYS_NO_AUTOSTART"] = "1"   # 1.1.24(testleak-1218 ⓐ): 꺼진 부서를 nudge 가 깨우지 않는다
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env, **NOWIN)
             return r.returncode, r.stdout.decode("utf-8", "replace")
@@ -411,7 +412,8 @@ def cmd_nudge(a):
         return 2
     row = surface_row(runner, role=a.role)
     if row is None:
-        print("[awaken] %s 좌석을 cys list 에서 찾지 못함" % a.role)
+        print("[awaken] %s 좌석을 cys list 에서 찾지 못함%s" % (
+            a.role, " — 부서 데몬이 꺼졌을 수 있다(깨우지 않는다 · 켜려면 부서를 먼저 켠다)" if a.socket else ""))
         return 2
     since = st["since"]
     cwd = row.get("cwd") or st.get("cwd")

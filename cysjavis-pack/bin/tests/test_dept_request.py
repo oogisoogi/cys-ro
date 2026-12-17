@@ -50,6 +50,14 @@ if cmd == "status":
         print(json.dumps({"surfaces": alive[sock]})); sys.exit(0)
     sys.exit(1)
 if cmd == "send":
+    # 1.1.24(testleak-1218): 꺼진 부서 소켓(FAKE_DOWN_SOCKS) = 연결 실패 — 진짜 cys 처럼 CYS_NO_AUTOSTART 가 "1" 이 아니면
+    #   그 부서 데몬을 띄우고(기록) 전한다 · "1" 이면 깨우지 않고 실패한다(src/bin/cys.rs connect()).
+    if sock is not None and sock in json.loads(os.environ.get("FAKE_DOWN_SOCKS", "[]")):
+        if os.environ.get("CYS_NO_AUTOSTART") != "1":
+            with open(os.path.join(home, "fake-autostart.log"), "a") as f:
+                f.write(sock + "\n")
+            sys.exit(0)
+        sys.exit(1)
     sys.exit(int(os.environ.get("FAKE_SEND_RC", "0")))
 if cmd == "tombstone":
     p = os.path.join(os.environ["CYS_BASE_STATE_DIR"], "dept_tombstones.json")
@@ -1159,6 +1167,26 @@ class TestReviewR2(TestReviewR1):
             self.assertEqual(self.req(rid)["state"], "created", "청소 항목 하나의 실패가 틱을 죽였다")
         finally:
             os.chmod(d, 0o700)
+
+    def test_kickoff_does_not_wake_a_dept_that_went_down_1124(self):
+        """1.1.24(testleak-1218 ⓑ): 「가동 중」 판정 뒤 부서 데몬이 내려간 틈 — 첫 일 보내기가 그 부서를 깨우지 않고,
+        부른 쪽이 「전하지 못함」(rc 1 · send_failed)을 안다 · 표식은 풀려 다시 보낼 수 있다 · 살아나면 정상 길(대조군)."""
+        rid = self.proposed_confirmed(first="본문 자료 모으기")
+        self.tick()
+        self.set_alive("dept-1")
+        self.set_formation("dept-1")
+        sock = self.reg()["dept-1"]["socket"]
+        os.environ["FAKE_DOWN_SOCKS"] = json.dumps([sock])
+        try:
+            rc, o = self.run_cmd("kickoff", rid)
+        finally:
+            del os.environ["FAKE_DOWN_SOCKS"]
+        self.assertFalse(os.path.exists(os.path.join(self.home, "fake-autostart.log")), "첫 일 보내기가 꺼진 부서를 깨웠다")
+        self.assertEqual((rc, o.get("ok"), o.get("reason")), (1, False, "send_failed"), o)
+        rc, o = self.run_cmd("kickoff", rid)          # 대조군: 부서를 막 켠 직후의 정상 길
+        self.assertEqual(rc, 0, o)
+        sent = [a for a in self.cys_log() if "send" in a and any("[부서시작 %s]" % rid in x for x in a)]
+        self.assertEqual(len(sent), 2, "두 번째(살아 있는 부서)는 전해져야 한다")
 
     def test_2r_f11_kickoff_unsent_releases_marker(self):
         rid = self.proposed_confirmed(first="본문 자료 모으기")

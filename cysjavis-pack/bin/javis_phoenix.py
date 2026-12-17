@@ -2700,14 +2700,29 @@ LAUNCH_LINE_DAMAGE_MARKS = ("launch_line_unverified", "기동 줄이 잘려", "�
 #   (cys.rs `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음). 진행 문구(「재연결…」·「재기동…」)는 기동 **전**에 찍혀 증거가 아니다 —
 #   「좌석 내 재연결 준비 실패 … 기동 글 0」·「writer journal refused … zero bytes」 를 온전한 시도로 셌다(codex 순수 함수 재현).
 RESTORE_LAUNCH_RETURNED_MARK = "원래 대화 기동 줄 Return 보냄"
+# ★(316 VERIFY D-1·D-2 · master#426f265d · TICKET=cysr-1124-integ1-1217) 보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만이다.
+#   그래서 아래 두 줄은 원래 대화의 Return 증거가 없어도 **시도로 센다**(1.1.23 셈법 = 소진 뒤 새 대화):
+#   ⑴ Rust 가 접미 없이(원래 대화 없이) 기동 명령을 친 좌석의 줄(cys.rs `RESTORE_FRESH_LAUNCH_MARK` 와 글자 같음) — 새로 띄워도 잃을 대화가 없다.
+#   ⑵ Rust 「이미 가동 중 — 건너뜀」(좌석 표시가 살아 있음) — 이 함수는 phoenix 가 죽음으로 본 역할(still)에만 불리므로, 에이전트가 죽은 좌석을
+#      Rust 가 건너뛴 회차다. 그 상태로는 다음 회차도 똑같이 건너뛰어 원래 대화 시도가 영영 오지 않는다(영구 보류 · 316 7f).
+RESTORE_FRESH_LAUNCH_MARK = "원래 대화 없이 새 대화로 기동"
+RESTORE_ALREADY_LIVE_MARK = "이미 가동 중 — 건너뜀"
+#   ⑶ (316 델타 7c · master#1e19c13c) Rust 「빈 좌석(surface:N)이 이 역할을 쥐고 있어 … — 기동 보류 · 회수 거절」 — 그 앞에서 좌석 내 재연결로
+#      원래 대화 시도가 이미 있었고(cys.rs 「좌석 내 재연결 실패 — fresh 기동으로 폴백」), Rust 는 phoenix 의 새 대화 강등이 빈 좌석을 회수한 뒤
+#      정확한 이름으로 띄우길 기대한다(cys.rs 주석 D-mac-2). 건너뜀으로 세면 그 길이 닫혀 영구 보류였다.
+RESTORE_RECLAIM_REFUSED_MARK = "기동 보류 · 회수 거절"
 
 
 def restore_attempt_kind(role_lines, launch_line_damaged):
     """(순수) 이번 `cys restore` 회차가 그 역할에 무엇을 했나 — "skipped"(원래 대화 기동 줄의 Return 0 · 시도 아님) ·
-    "damaged"(넣었으나 줄이 온전치 않음) · "intact"(원래 대화로 기동 줄이 들어가 Return 까지 간 시도).
+    "damaged"(넣었으나 줄이 온전치 않음) · "intact"(원래 대화로 기동 줄이 들어가 Return 까지 간 시도) ·
+    "attempt"(잃을 원래 대화가 없는 시도 — 접미 없는 기동 · Rust 가 「이미 가동 중」 으로 건너뛴 죽은 역할 · 316 D-1·D-2).
     근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지. 시도의 증거는 Rust 의 Return 증거 줄 하나뿐이다.
     훼손 표지는 역할 이름이 안 붙은 stderr 라 그 회차 전 역할에 보수적으로 건다(강등을 막는 쪽)."""
     text = " | ".join(role_lines or [])
+    if role_lines and (RESTORE_FRESH_LAUNCH_MARK in text or RESTORE_ALREADY_LIVE_MARK in text
+                       or RESTORE_RECLAIM_REFUSED_MARK in text):
+        return "attempt"
     if not role_lines or any(m in text for m in RESTORE_NOT_ATTEMPTED_MARKS):
         return "skipped"
     if launch_line_damaged:
@@ -4116,7 +4131,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                                               or (res.get("restore_role_lines") or {}).get(role) is not None):
                         _kinds[role] = _kind
                         kind_seen.add(role)
-                        if _kind == "intact":
+                        if _kind in ("intact", "attempt"):  # attempt = 잃을 원래 대화가 없는 시도(316 D-1·D-2) — ⓔ 강등 차단에 걸리지 않게
                             intact_tries[role] = intact_tries.get(role, 0) + 1
                     # ★(1.1.18 · cysr-1118u-debug) 판정은 위 그대로 — 왜 부활로 안 셌는지만 남긴다(로그 = phoenix-restore.log 전문 · 저널 = 300자).
                     miss_why[role] = "attempt %d · %s" % (attempt, spawn_miss_reason(
@@ -4131,7 +4146,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         #   건너뜀 상한에 닿은 역할은 시도로 넘기지 않고 보류로 끝낸다(원래 대화 시도 없이 새 대화로 내리는 길을 만들지 않는다).
         nxt = []
         for r in still:
-            if _kinds.get(r) == "skipped":
+            # ★(316 VERIFY D-3 · master#426f265d) 실제 시도가 한 번이라도 있은 역할의 건너뜀 회차는 시도로 센다 — 건너뜀·온전이 번갈아 오면
+            #   건너뜀 상한이 먼저 닿아 온전한 시도 뒤에도 보류로 끝나던 길(셈이 0 으로 돌아가는 꼴)을 막는다. 원래 대화 시도는 이미 있었다.
+            if _kinds.get(r) == "skipped" and role_tries.get(r, 0) == 0:
                 role_skips[r] = role_skips.get(r, 0) + 1
                 if role_skips[r] > SPAWN_RETRIES:
                     skip_held.append(r)

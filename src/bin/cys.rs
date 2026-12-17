@@ -18532,6 +18532,9 @@ fn boot_agent_on_surface(
     .map_err(tag_launch_write)?;
     // ★seatkeep-t1(codex 6R · 독립 재검 m10): 기동 명령 글이 **받아들여진 뒤**부터의 오류 = 결과 불명(거절 = 0바이트 = 기동 전) · 접미 없음 = 새 대화.
     lease_note_launch(sid, effective_resume);
+    if !effective_resume {
+        lease_note_fresh_launch(sid); // ★(316 D-1) 원래 대화 없이 친 기동 — 복원 회차의 「시도」 증거 줄 재료(Return 전 되돌림과 가르려고 따로)
+    }
     // ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) Return 전에 커서 왼쪽 글자로 기동 줄을 대조한다(새 좌석 = 셸 좌석 갈래만 ·
     //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
     //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
@@ -19112,7 +19115,7 @@ fn wait_input_ready(
 ) -> bool {
     let tick = std::time::Duration::from_millis(500);
     loop {
-        if read().map(|s| input_line_empty(&s) == Some(true)).unwrap_or(false) {
+        if read().map(|s| claude_input_ready_for_boot(&s)).unwrap_or(false) {
             return true;
         }
         if elapsed() >= cap {
@@ -19120,6 +19123,13 @@ fn wait_input_ready(
         }
         sleep(tick);
     }
+}
+
+/// 부트 주입 전 claude 입력 준비 — 빈 입력줄 · 또는 쌓인 글을 처리하는 중의 안내 줄(★master#66ffb9d2 ㉠ · 윈 1.1.23 16:19 실측:
+/// 되살아난 master 가 쌓인 글을 바로 처리해 입력줄에 「❯ Press up to edit queued messages」 → 종전 판정은 「글 있음」 → 30초 뒤
+/// claude_input_not_ready 관문 · 지시 미주입 · 대화 화면이 사용자 말을 붙잡음). 셸 에코·신뢰 창·로그인 창은 종전대로 준비 아님.
+fn claude_input_ready_for_boot(screen: &str) -> bool {
+    input_line_empty(screen) == Some(true) || cys::submit_probe::input_line_queued_notice(screen)
 }
 
 fn record_boot_submit_state(sid: u64, state: &str, resubmitted: bool) {
@@ -28179,10 +28189,25 @@ fn restore_inject_claim(sid: u64) -> bool {
 /// 「재기동…」)·준비 실패·0바이트 거절은 이 줄을 내지 않는다(javis_phoenix.py `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음).
 const RESTORE_LAUNCH_RETURNED_MARK: &str = "원래 대화 기동 줄 Return 보냄";
 
-/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면 역할별 증거 줄 1개.
+/// ★(316 VERIFY D-1 · master#426f265d) 접미 없이(원래 대화 없이) 기동 명령 글을 친 좌석의 줄 표지 — phoenix 는 이 회차를 시도로 센다
+/// (보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만 · javis_phoenix.py `RESTORE_FRESH_LAUNCH_MARK` 와 글자 같음).
+const RESTORE_FRESH_LAUNCH_MARK: &str = "원래 대화 없이 새 대화로 기동";
+
+/// (순수) 그 좌석의 이 회차 증거 줄 — 원래 대화를 잇는 기동 줄 Return(우선) · 아니면 접미 없는 기동 · 둘 다 아니면 없음.
+fn restore_launch_evidence(role: &str, sid: u64, resumed_returned: bool, fresh_sent: bool) -> Option<String> {
+    if resumed_returned {
+        Some(format!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})"))
+    } else if fresh_sent {
+        Some(format!("· {role}: {RESTORE_FRESH_LAUNCH_MARK}(surface:{sid})"))
+    } else {
+        None
+    }
+}
+
+/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면(또는 원래 대화 없이 기동 명령을 쳤으면) 역할별 증거 줄 1개.
 fn restore_print_launch_returned(role: &str, seat: Option<u64>) {
-    if let Some(sid) = seat.filter(|&s| launch_returned_resumed(s)) {
-        println!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})");
+    if let Some(line) = seat.and_then(|s| restore_launch_evidence(role, s, launch_returned_resumed(s), launch_sent_fresh(s))) {
+        println!("{line}");
     }
 }
 
@@ -34006,6 +34031,15 @@ mod cli_stack_budget_tests {
 
 #[cfg(test)]
 mod tests {
+    // ★316 VERIFY D-1(master#426f265d · TICKET=cysr-1124-integ1-1217): 접미 없는 기동도 증거 줄을 낸다(잇는 기동 Return 이 우선).
+    #[test]
+    fn restore_launch_evidence_marks_fresh_launch_and_prefers_resumed_return() {
+        assert_eq!(restore_launch_evidence("worker", 7, true, false).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, true).as_deref(), Some("· worker: 원래 대화 없이 새 대화로 기동(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, true, true).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, false), None, "Return 전 되돌린 잇는 기동 = 줄 없음(건너뜀 · 원래 대화 보호)");
+    }
+
     use super::*;
 
     /// ★T3(agora-t3-pack-collector): 업데이트 rc → 상담소 error_code 표(순수) · 0 = 신호 없음.
@@ -34224,6 +34258,30 @@ mod tests {
         assert!(!wait_input_ready(tick, || Some(claude_box("남은 글")), || clock.get(), Duration::from_secs(1)));
         clock.set(Duration::ZERO);
         assert!(!wait_input_ready(tick, || None, || clock.get(), Duration::from_secs(1)));
+    }
+
+    /// ★(master#66ffb9d2 ㉠ · 윈 1.1.23 16:19 실측 화면 바이트 그대로) 쌓인 글을 처리하는 claude = 준비 — 종전은 30초 뒤 거짓 관문.
+    #[test]
+    fn wait_input_ready_accepts_claude_working_through_queued_messages() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let raw = include_str!("../../tests/fixtures/win-false-gate-1217.txt");
+        let a = &raw[raw.find("--- 화면 꼬리 A").unwrap()..];
+        let a = &a[a.find('\n').unwrap() + 1..a.find("\n--- 화면 꼬리 B").unwrap()];
+        let clock = Cell::new(Duration::ZERO);
+        let tick = |d: Duration| clock.set(clock.get() + d);
+        assert!(wait_input_ready(tick, || Some(a.to_string()), || clock.get(), Duration::from_secs(30)), "쌓인 글 안내 화면에서 관문으로 갔다");
+        assert_eq!(clock.get(), Duration::ZERO, "첫 판독에서 준비여야 한다");
+        // 대조: 신뢰 창 · 로그인 창 · 셸 에코는 종전대로 준비 아님
+        let rule = "─".repeat(40);
+        for not_ready in [
+            format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit"),
+            format!("Select login method:\n{rule}\n❯ 1. Claude account with subscription"),
+            "user@mac w4 % echo '❯ Press up to edit queued messages'\n❯ Press up to edit queued messages\nuser@mac w4 % ".to_string(),
+        ] {
+            clock.set(Duration::ZERO);
+            assert!(!wait_input_ready(tick, || Some(not_ready.clone()), || clock.get(), Duration::from_secs(1)), "{not_ready}");
+        }
     }
 
     /// ④ rotate 종료코드 표 — 중단 코드가 아닌 둘(21 · 25)의 우선순위.

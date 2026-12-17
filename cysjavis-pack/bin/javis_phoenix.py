@@ -166,6 +166,8 @@ def restore_exit_code(result):
         return PHOENIX_EXIT_CORRUPT
     if verdict == "BREAKER_OPEN":
         return PHOENIX_EXIT_BREAKER
+    if verdict == "UNREADABLE":
+        return PHOENIX_EXIT_FAILED     # 1124 fix3(codex r2 BLOCK): 명부 못 읽어 중단 = 실패(데몬이 성공으로 확정하지 않고 다시 시도)
     # INCOMPLETE(readiness 기반 실 미부활)는 verdict 가 무엇이든 최우선 실패 신호 — 침묵 성공 금지.
     if verdict == "FAILED" or completeness == "INCOMPLETE":
         return PHOENIX_EXIT_FAILED
@@ -1271,8 +1273,16 @@ def _atomic_write_json(path, obj, keep_bak=False, retry=True):
         f.flush()
         os.fsync(f.fileno())
     if keep_bak and os.path.exists(path):
+        _st = _roster_file_status(path)
+        if _st == "unreadable":
+            # 1124 fix3(codex r2 MAJOR): 지금 명부를 못 읽으면 검증·백업 없이 덮지 않는다(그 내용이 마지막 유효본일 수 있다)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise PermissionError(13, "명부를 못 읽음(점유·권한) — 백업 없이 덮지 않음: %s" % path)
         try:
-            if _roster_file_status(path) == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
+            if _st == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
                 shutil.copy2(path, path + ".bak")
         except Exception:
             pass
@@ -1531,9 +1541,14 @@ def _recover_retention_file(socket, path, kind):
             return {"status": "degraded", "source": prov.get("source"), "pending": True, "isolated": None}
         return {"status": "valid"}
     # corrupt — 격리 후 폴백 체인
-    isolated = _isolate_corrupt(path)
     bak = path + ".bak"
-    if _roster_file_status(bak) == "valid":
+    bak_st = _roster_file_status(bak)
+    if bak_st == "unreadable":
+        # 1124 fix3(codex r2 BLOCK): 직전 유효본(.bak)을 지금 못 읽으면 격리·스냅샷/발견 폴백으로 넘어가지 않는다 —
+        #   .bak 에 있는 역할·묘비를 잃는다. 원본도 그대로 두고 이번 복원 중단(다음 시도에서 다시 읽음).
+        return {"status": "unreadable", "isolated": None}
+    isolated = _isolate_corrupt(path)
+    if bak_st == "valid":
         try:
             with open(bak, encoding="utf-8") as f:
                 bak_obj = json.load(f)

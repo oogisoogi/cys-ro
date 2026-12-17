@@ -505,6 +505,9 @@ def _park_unconfirmed(path, rec, locked=False):
         return ("failed", path)
 
 
+FINISH_LOCK_WAIT_S = 0.5   # 1124 fix3(codex r2 MAJOR): 항목마다 잠금 5초면 바쁜 슬롯 6개로 drain 30초 제한을 넘는다 — 짧게 · 못 잡으면 남김
+
+
 def _finish_sent(path, rec, park=False):
     """보낸 뒤 pending 정리 — `(상태, 경로)`. ★1124 fix3(검증2 「깨우기 요청 소실」 · 바탕부터 · 맥에서도):
     drain 이 보내는 동안 같은 슬롯에 enqueue 가 새 요청을 병합하면(rc 0 「coalesced」) 종전엔 그 파일을 통째로 지워
@@ -512,7 +515,7 @@ def _finish_sent(path, rec, park=False):
     사이에 바뀌었거나(changed) 잠금을 못 쥐어 확인을 못 하면 남긴다 → 다음 drain 이 병합본을 보낸다.
     그때 앞서 보낸 사유가 한 번 더 갈 수 있다 — 사라지는 것보다 한 번 더 가는 것이 낫다(원칙)."""
     try:
-        with _FileLock(path + ".lock"):
+        with _FileLock(path + ".lock", timeout=FINISH_LOCK_WAIT_S):
             cur = _load_pending(path)
             if cur is None:
                 return ("gone", path)

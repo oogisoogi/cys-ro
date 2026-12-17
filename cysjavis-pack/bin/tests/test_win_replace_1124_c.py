@@ -316,6 +316,28 @@ class R_Fix3ReadErrorNoWrite(_Inject):
         self.assertEqual([n for n in os.listdir(self.tmp) if "corrupt" in n], [])
         self.assertEqual(self._after(), self.orig)
 
+    def test_r2_unreadable_restore_is_failure_exit(self):
+        self.assertNotEqual(self.P.restore_exit_code({"phoenix_restore": "UNREADABLE"}), self.P.PHOENIX_EXIT_OK)
+
+    def test_r2_corrupt_with_unreadable_bak_does_not_isolate_or_fallback(self):
+        with open(self.dept, "w", encoding="utf-8") as f:
+            f.write("{깨짐")                                       # 원본 손상
+        with open(self.dept + ".bak", "w", encoding="utf-8") as f:
+            json.dump(self.orig, f)
+        _make_unreadable(self, self.dept + ".bak")
+        rec = self.P._recover_retention_file("s", self.dept, "dept_roster")
+        self.assertEqual(rec["status"], "unreadable")               # 고치기 전 = 격리 뒤 발견 폴백으로 재작성
+        with open(self.dept, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{깨짐")                       # 원본 그대로(격리 안 함)
+        self.assertEqual([n for n in os.listdir(self.tmp) if "corrupt" in n], [])
+
+    def test_r2_keep_bak_write_refuses_when_existing_unreadable(self):
+        _make_unreadable(self, self.dept)
+        with self.assertRaises(PermissionError):
+            self.P._atomic_write_json(self.dept, {"roster": {}, "tombstones": []}, keep_bak=True)
+        self.assertEqual(self._after(), self.orig)                  # 고치기 전 = 검증·백업 없이 덮임
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".tmp-")], [])
+
     def test_load_desired_roster_unreadable_raises_missing_is_empty(self):
         p = self.P.desired_roster_path("s")
         os.makedirs(os.path.dirname(p), exist_ok=True)

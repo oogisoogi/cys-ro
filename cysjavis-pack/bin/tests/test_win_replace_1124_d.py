@@ -294,5 +294,20 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertIsNotNone(left)                                 # 고치기 전 = fast-fail 이 통째로 지움
         self.assertIn("k2", left.get("idempotency_keys", []))
 
+    def test_w7_fix3_zombie_cleanup_does_not_wait_long_on_busy_slot(self):
+        """codex r2 MAJOR: 바쁜 슬롯 잠금을 항목마다 5초 기다리면 drain 제한(30초)을 넘는다 — 짧게 보고 못 잡으면 남김."""
+        import time as _t
+        rc, _ = self._enqueue("첫 사건", "k1")
+        path = self.M._pending_path("master", "t-d")
+        os.makedirs(path + ".lock")                                  # 남이 슬롯을 쥔 채
+        ns = argparse.Namespace(target=None, deliver=True)
+        t0 = _t.monotonic()
+        with mock.patch.object(self.M, "paused_evidence", lambda: (False, [])), \
+                mock.patch.object(self.M, "_target_alive", lambda t: "dead"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.M.cmd_drain(ns)
+        self.assertLess(_t.monotonic() - t0, 2.0)                    # 고치기 전(818e627d7) = 5초 대기
+        self.assertIsNotNone(self.M._load_pending(path))             # 확인 못 하면 남김(다음 drain)
+
 if __name__ == "__main__":
     unittest.main()

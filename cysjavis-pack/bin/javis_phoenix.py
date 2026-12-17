@@ -1592,6 +1592,23 @@ def _truncate_tombstone_intents(socket):
         pass
 
 
+def _cys_refusal(r):
+    """★1.1.24(TICKET=cysr-1124-caller-fix-1217 · F2) 데몬이 **답하고 거부**했는가 — `cys` 가 `error: <코드>_denied: …` 로 끝난 경우.
+    거부는 「데몬 미도달」 이 아니다: 저널에 적으면 다음 관측이 바깥 신분으로 다시 보내 관문을 우회한다(287 VERIFY F2 재현).
+    반환 = 거부 코드 문자열 또는 None."""
+    txt = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or ""))
+    m = re.search(r"\b([a-z][a-z_]*_denied)\b", txt)
+    return m.group(1) if m else None
+
+
+def _cys_unreachable(r):
+    """★F2 데몬에 닿지 못했는가(소켓 없음·연결 거부·시한 초과) — 이때만 intent 저널."""
+    if not hasattr(r, "returncode") or getattr(r, "returncode", None) is None:
+        return True  # 실행 자체 실패·시한 초과 대역 객체
+    txt = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or "")).lower()
+    return any(k in txt for k in ("cannot connect", "connection refused", "no such file", "timed out", "timeout", "broken pipe"))
+
+
 def _resync_intents_if_daemon_up(socket, intents):
     """★A-S3: 데몬 복귀 시 미소화 intent 를 RPC(cys tombstone) 로 재동기하고, topology.json 을 다시 로드해
     intent 효과가 **디스크에 영속**(add 역할이 topology 묘비에 존재·remove 역할이 부재)됐음을 확인한 후에만
@@ -1608,6 +1625,10 @@ def _resync_intents_if_daemon_up(socket, intents):
             args.append("--remove")
         r = cys(*args, socket=socket, timeout=12)
         if getattr(r, "returncode", 1) != 0:
+            if _cys_refusal(r):
+                # ★F2: 데몬이 거부한 의도는 버린다(다른 판이 저널에 남긴 거부분 · 다음 관측이 바깥 신분으로 우회 집행하지 않게).
+                it["_refused"] = True
+                continue
             return False  # 데몬 미도달/RPC 실패 — 다음 observe 에서 재시도(절단 보류)
     # ★영속 확인: topology.json 재로드 → intent 효과가 디스크에 반영됐는지.
     topo2 = read_topology(socket)
@@ -1616,7 +1637,7 @@ def _resync_intents_if_daemon_up(socket, intents):
     topo_tombs = set(t for t in topo2.get("tombstones", []) if isinstance(t, str))
     for it in intents:
         role = it.get("role")
-        if not role:
+        if not role or it.get("_refused"):
             continue
         if it.get("op") == "remove" and role in topo_tombs:
             return False  # remove 미반영
@@ -4599,6 +4620,14 @@ def cmd_tombstone(args):
         action = ("폐역 해제(RPC·데몬 topology)" if args.remove else "폐역(RPC·데몬 topology 묘비)")
         out = {"tombstone": name, "kind": "role", "action": action, "via": "daemon-rpc",
                "rpc_out": (getattr(r, "stdout", "") or "").strip()[:200]}
+    elif _cys_refusal(r) or not _cys_unreachable(r):
+        # ★1.1.24(F2) 데몬이 답하고 거부(tombstone_denied 등)했거나 미도달이 아닌 실패 = 저널에 적지 않고 rc≠0.
+        #   「데몬 미도달」 일 때만 저널 폴백 — 거부를 미도달로 읽으면 다음 관측이 바깥 신분으로 다시 심어 관문을 우회한다.
+        code = _cys_refusal(r) or "rpc_failed"
+        out = {"tombstone": name, "kind": "role", "action": "거부(데몬 답)", "via": "daemon-refused", "code": code,
+               "rpc_err": ((getattr(r, "stderr", "") or "") + (getattr(r, "stdout", "") or "")).strip()[:300]}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        sys.exit(3)
     else:
         _append_tombstone_intent(socket, name, args.remove)
         action = ("폐역 해제(intent 저널·데몬 down)" if args.remove else "폐역(intent 저널·데몬 down)")

@@ -287,8 +287,20 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     (rc 0 · 겹침 0 · 기준 대비 +78/-15 = low +8/-6 ∪ deliver +70/-9) · state.rs = restore 판과 바이트 같음(low·deliver 는 state.rs 무변 · restore 는 handlers.rs 무변).
   //   · 다른 변경 0 = 위 셋(근거 8~10 restore · 11 low · 12~14 deliver) 밖 바뀐 줄 0 · `"surface.send_text" => {` 갈래 55,500자 sha256 d8eb4147… · direct_agent_intent sha256 4665b62a…
   //     = 838f24421·de50011f7 바이트 동일(통합 머리에서 다시 잼) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 16(TICKET=cysr-1124-caller-session-impl-1216 · 1.1.24 A·A′·B·C · handlers 0f68e59e… → 4750c1d140b062cf… · state.rs 그대로):
+  //   · v1.1.23(f419c600d)..가지 handlers.rs = +164/-7 · 새 함수 = identify_peer · check_send_acl_seat_aware · check_send_acl_from(종전 check_send_acl 본체를
+  //     그대로 옮김 — check_send_acl 은 사슬 판정 뒤 이것을 부르는 4줄) · 핀 이사 1(a2_absorb_order_and_leaf_lock_source_pin 의 찾는 글자 = check_send_acl_seat_aware · 순서 판정 무변경) · 본문이 바뀐 기존 갈래 = surface.close(사슬 못 푼 발신만 caller_session) ·
+  //     tombstone.set(호출자 관문) · system.identify(by_peer 가산 칸) · 사라진 함수 0 · 쓰기 부름 0.
+  //   · ⚠사람 쓰기 길에 닿은 줄 1: `"surface.send_text" => {` 갈래(55,501자 · 기준 sha256 2f2a1c07… → 가지 41ea5570…)의 차이 = ACL 호출 이름 1줄
+  //     (`check_send_acl(` → `check_send_acl_seat_aware(`) 뿐. 앱의 모든 GUI 쓰기는 owner_token 을 싣고(src-tauri/src/main.rs surface.send_text 조립부),
+  //     check_send_acl_seat_aware 는 소유 토큰이 맞으면 새 판정을 건너뛰어 종전 check_send_acl 과 같은 입력으로 본체를 부른다 → 사람 입력의 판정 동일.
+  //     direct_agent_intent sha256 be390348… = 기준과 바이트 동일.
+  //   ★옮긴 근거 17(TICKET=cysr-1124-caller-fix-1217 · 287 VERIFY F1·F3·F4·F10·F11 · handlers 4750c1d1… → 0e36c613f5683394… · state.rs 그대로):
+  //   · 바뀐 곳 = surface.close(소유 토큰이면 판정 건너뜀 · EnvSeat 도 소유 게이트) · close_if_empty(사슬 못 푼 발신 판정 · params 인자 추가) ·
+  //     check_send_acl_seat_aware(EnvSeat = 종전 external ∧ 좌석 판정) · tombstone.set·identify_peer(EnvSeat) · identify 단위 시험 · 사라진 함수 0 · 쓰기 부름 0.
+  //   · `"surface.send_text" => {` 갈래 = 근거 16 과 바이트 동일(이번 회차는 그 갈래 무접촉) · 앱 GUI 쓰기 = owner_token → 새 판정 건너뜀(그대로).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "0f68e59e0384bd4148d7ef554c73e6894f084a12bb9d8639e09b39d617286fb3",
+    "src/bin/cysd/handlers.rs": "0e36c613f56833940d2b37556b91cf118383c18168aeab3007a6d688ef314002",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

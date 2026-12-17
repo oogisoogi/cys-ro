@@ -903,13 +903,27 @@ fn close_if_empty_late_children(surface: &crate::state::Surface) -> usize {
     governance::collect_descendants(&sys, surface.pid).len()
 }
 
-fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option<u32>) -> Value {
-    let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option<u32>, params: &Value) -> Value {
+    let mut caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    // ★1.1.24 F10(287 VERIFY) 빈 좌석 회수 갈래도 사슬로 못 푼 발신을 caller_session 으로 가른다(닫기 갈래 판정 앞에서 빠지던 입구):
+    //   좌석 꼴(EnvSeat 포함) = 그 좌석으로 아래 caller_ok 재평가 · 닫힌 좌석 잔여·남의 데몬 좌석 = 거부 · 바깥·판독 실패·윈도우·
+    //   소유 토큰·대상의 생성자 = 종전(익명 허용).
+    let mut refused = false;
+    if let (None, Some(p)) = (caller_sid, caller_pid) {
+        if !caller_is_owner(daemon, params, None) && !caller_is_creator(daemon, None, Some(p), sid) {
+            match crate::caller_session::classify_unresolved(daemon, p) {
+                crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s) => caller_sid = Some(s),
+                c if crate::caller_session::close_denies(c) => refused = true,
+                _ => {}
+            }
+        }
+    }
     let caller_role = caller_sid.and_then(|cs| daemon.get_surface(cs)).and_then(|s| s.role.lock().unwrap().clone());
-    let caller_ok = match caller_sid {
-        None => true,
-        Some(cs) => cs == sid || caller_role.as_deref().is_some_and(privileged_role),
-    };
+    let caller_ok = !refused
+        && match caller_sid {
+            None => true,
+            Some(cs) => cs == sid || caller_role.as_deref().is_some_and(privileged_role),
+        };
     let Some(surface) = daemon.get_surface(sid) else {
         return err_response(id, "not_found", &format!("surface {sid} not found"));
     };
@@ -2813,6 +2827,35 @@ fn eval_acl_rules(acl: &Value, from_role: &str, to_role: &str, from_exact: bool)
     None
 }
 
+/// ★1.1.24(C) `system.identify{by_peer:true}` 의 `peer` 칸 — {class, surface_id?, role?}.
+/// class = seat · dead_seat · foreign_seat · outside · unreadable · unsupported · internal(pid 없음).
+fn identify_peer(daemon: &Daemon, caller_pid: Option<u32>) -> Value {
+    use crate::caller_session::CallerClass as C;
+    let Some(p) = caller_pid else {
+        return json!({"class": "internal"});
+    };
+    let class = match resolve_caller_surface(daemon, p) {
+        Some(s) => C::Seat(s),
+        None => crate::caller_session::classify_unresolved(daemon, p),
+    };
+    match class {
+        C::Seat(s) => {
+            let role = daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone());
+            json!({"class": "seat", "surface_id": s, "role": role})
+        }
+        C::EnvSeat(s) => {
+            // ★F1 환경값으로만 얻은 좌석 — cys-dept 는 이것으로 **막기만** 한다(cso 라도 통과 근거가 아니다).
+            let role = daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone());
+            json!({"class": "seat_env", "surface_id": s, "role": role})
+        }
+        C::DeadSeat(n) => json!({"class": "dead_seat", "surface_id": n}),
+        C::ForeignSeat => json!({"class": "foreign_seat"}),
+        C::Outside => json!({"class": "outside"}),
+        C::Unreadable => json!({"class": "unreadable"}),
+        C::Unsupported => json!({"class": "unsupported"}),
+    }
+}
+
 /// T1-3 송신 ACL: ~/.cys/pack/acl.json 의 role→role 정책 평가 + from 신원 검증.
 /// 파일 부재 = 전부 허용 (하위 호환). 반환: 검증된 발신 surface id (해석 불가 시 None).
 ///
@@ -2827,6 +2870,58 @@ fn check_send_acl(
     params: &Value,
 ) -> Result<Option<u64>, String> {
     let from_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    check_send_acl_from(daemon, caller_pid, from_sid, target, params)
+}
+
+/// ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A′) `surface.send_text`·`surface.send_key` 전용 — 조상 사슬로 못 푼
+/// 발신자(pid 있음 · 오너 토큰 없음)를 `caller_session` 으로 한 번 더 가른다: 좌석에서 떨어져 나간 프로세스(이중 fork·도구 셸)는
+/// **그 좌석**으로 ACL 을 탄다(리뷰어 → 워커 금지가 이중 fork 로 풀리던 길) · 닫힌 좌석의 잔여는 거부 · 그 밖(다른 데몬 좌석·바깥·
+/// 판독 실패·윈도우)은 종전 `external` 그대로(원작자 ACL 표의 뜻을 바꾸지 않는다 — 다른 부서 좌석은 표의 `external` 규칙이 정한다).
+/// 다른 주입 동사(quiesce·cycle_*·inject_lock·queue.deliver …)는 이번 범위 밖 = 종전 `check_send_acl`.
+fn check_send_acl_seat_aware(
+    daemon: &Daemon,
+    caller_pid: Option<u32>,
+    target: &crate::state::Surface,
+    params: &Value,
+) -> Result<Option<u64>, String> {
+    let mut from_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    // 대상 좌석을 만든 바로 그 프로세스(결함8 창작자 등급)는 가르지 않는다 — 기동 주입이 종전 creator 등급을 그대로 탄다.
+    if from_sid.is_none() && !caller_is_owner(daemon, params, None) && !caller_is_creator(daemon, None, caller_pid, target.id) {
+        if let Some(p) = caller_pid {
+            match crate::caller_session::classify_unresolved(daemon, p) {
+                crate::caller_session::CallerClass::Seat(s) => from_sid = Some(s),
+                // ★F1(287 VERIFY) ⑤ 환경값 좌석 = 좁히는 데만: 종전(external) 판정과 그 좌석 판정을 **둘 다** 지나야 허용.
+                //   (환경값 좌석 번호는 다른 데몬의 번호일 수 있고 위조도 된다 — 어느 쪽이든 종전보다 넓어지지 않게.)
+                crate::caller_session::CallerClass::EnvSeat(s) => {
+                    check_send_acl_from(daemon, caller_pid, None, target, params)?;
+                    from_sid = Some(s);
+                }
+                crate::caller_session::CallerClass::DeadSeat(n) => {
+                    daemon.bus.publish(
+                        "acl.denied_dead_seat",
+                        "surface",
+                        Some(target.id),
+                        json!({"caller_pid": p, "closed_seat": n, "target": target.id}),
+                    );
+                    return Err(format!(
+                        "acl denied: caller is a leftover process of closed seat {n} — 닫힌 좌석에 남은 프로세스는 다른 좌석에 글을 넣을 수 없다(좌석 밖 셸이나 앱에서 보내라)"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    check_send_acl_from(daemon, caller_pid, from_sid, target, params)
+}
+
+/// 송신 ACL 본체 — 발신 좌석(`from_sid`)은 호출자가 정한다(종전 `check_send_acl` 은 조상 사슬 그대로 · 바이트 동일).
+fn check_send_acl_from(
+    daemon: &Daemon,
+    caller_pid: Option<u32>,
+    from_sid: Option<u64>,
+    target: &crate::state::Surface,
+    params: &Value,
+) -> Result<Option<u64>, String> {
     let acl_path = cys::pack::pack_dir().join("acl.json");
     let Ok(content) = std::fs::read_to_string(&acl_path) else {
         return Ok(from_sid); // 정책 파일 없음 — 허용 (from 검증만 수행)
@@ -7492,9 +7587,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .and_then(|v| v.as_u64())
                 .and_then(|sid| daemon.get_surface(sid))
                 .and_then(|s| s.display_no);
-            Reply::Single(ok_response(
-                &id,
-                json!({
+            let mut result = json!({
                     "socket_path": daemon.socket_path.to_string_lossy(),
                     "daemon_pid": std::process::id(),
                     "version": env!("CARGO_PKG_VERSION"),
@@ -7507,8 +7600,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "surface_count": daemon.surfaces.lock().unwrap().len(),
                     "caller": caller,
                     "caller_display_no": caller_display_no,
-                }),
-            ))
+            });
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) `by_peer:true` 일 때만 가산 키 `peer` — 자기신고(`caller`)가 아니라
+            //   커널 peer pid 로 본 호출자: 조상 사슬로 풀린 좌석 · 좌석에서 떨어져 나간 프로세스(caller_session) · 바깥 · 데몬 내부.
+            //   cys-dept 관문(`cys surface-role --by-peer`) 전용. 칸 없는 호출 = 응답 바이트 동일.
+            if params.get("by_peer").and_then(|v| v.as_bool()) == Some(true) {
+                result["peer"] = identify_peer(daemon, caller_pid);
+            }
+            Reply::Single(ok_response(&id, result))
         }
 
         // ★v116-num(T-NUM): 보이는 번호 → 내부 번호(읽기 전용 · 설계 §5). 사람의 `#N` 을 CLI 가 여기서
@@ -8249,7 +8348,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 가능) ACL 우회 신호로 쓰지 않는다. 타이핑 가드 시각 기록은 ACL 통과 후로
             // 미룬다 — 거부된 발신자가 임의 surface의 last_human_input을 갱신해 타이핑
             // 가드를 오염·교착시키지 못하게 한다.
-            let verified_from = match check_send_acl(daemon, caller_pid, &surface, &params) {
+            let verified_from = match check_send_acl_seat_aware(daemon, caller_pid, &surface, &params) {
                 Ok(v) => v,
                 Err(e) => {
                     return Reply::Single(reject_send(
@@ -9181,7 +9280,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             // T1-3 ACL + T3-13 타이핑 가드 — send_key는 전부 프로그램 경로 (UI는 send_text human)
-            let verified_from = match check_send_acl(daemon, caller_pid, &surface, &params) {
+            let verified_from = match check_send_acl_seat_aware(daemon, caller_pid, &surface, &params) {
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
@@ -10016,7 +10115,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // ★1.1.9 2판 ③(master#9343f472 결정 A): 빈 좌석 회수 갈래 — 아래 소유 게이트와 **별개 계약**이다.
             if params.get("only_if_empty").and_then(|v| v.as_bool()) == Some(true) {
-                return Reply::Single(close_if_empty(daemon, &id, sid, caller_pid));
+                return Reply::Single(close_if_empty(daemon, &id, sid, caller_pid, &params));
             }
             // 신원·소유 게이트: close_surface는 대상 surface의 자식 프로세스 트리 전체를 kill하고
             // 셸을 죽이며 roles 매핑·인플라이트 큐까지 정리하는 변경계 RPC 중 파괴력이 가장 크다.
@@ -10039,6 +10138,49 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 생애주기 축에서 상호 배타 — 두 예외가 한 게이트에 누적되지 않게 여기서 봉인한다.
             let cause = close_cause_from_params(&params);
             let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A) 위 「익명 통과」 의 전제(pane 은 익명을 위조할 수 없다)는
+            //   셸 한 줄 이중 fork 로 깨진다 — 부모가 launchd 로 떨어져 조상 사슬이 끊긴다(AUTHORITY-THREE §1 재현). 사슬로 못 푼
+            //   발신(pid 있음)만 `caller_session` 으로 한 번 더 가른다: 좌석에서 떨어져 나간 프로세스 = **그 좌석**(아래 소유 게이트를
+            //   그대로 탄다 · 생성자 예외 포함) · 닫힌 좌석의 잔여·다른 데몬의 좌석 = 거부 · 바깥(사람 셸·앱·setsid 부트·phoenix)·
+            //   판독 실패·윈도우 = 종전 통과. pid 없음(데몬 내부)은 부르지 않는다(`close_allows_anonymous` 그대로).
+            //   ★사고 방지 층이다 — 환경값을 지우고 스스로 setsid 하는 고의 우회는 막지 않는다(caller_session 머리말).
+            //   ★예외(⑵ 전수에서 나온 회귀 방지): 대상 좌석을 **만든 바로 그 프로세스**(create_caller 원장 · pid+start_time · 30분 —
+            //   결함8 창작자 등급과 같은 판정)는 가르지 않고 종전 길을 탄다 — 좌석에서 nohup·& 로 떨어진 `cys launch-agent` 가
+            //   기동 실패로 자기가 만든 좌석을 되돌리는(cause=reap) 길이 「그 좌석」 으로 바뀌어 거부되지 않게.
+            let detached = match (caller_sid, caller_pid) {
+                // ★F4(287 VERIFY) 앱 닫기 단추·시험 하네스처럼 소유/운영 토큰을 실은 발신은 send 와 같이 판정을 건너뛴다(같은 UID 한계 = 원작자 고지).
+                (None, Some(p)) if !caller_is_creator(daemon, None, Some(p), sid) && !caller_is_owner(daemon, &params, None) => {
+                    Some(crate::caller_session::classify_unresolved(daemon, p))
+                }
+                _ => None,
+            };
+            if let Some(class) = detached.filter(|c| crate::caller_session::close_denies(*c)) {
+                let (reason, closed_seat) = match class {
+                    crate::caller_session::CallerClass::DeadSeat(n) => ("dead_seat_leftover", Some(n)),
+                    _ => ("foreign_daemon_seat", None),
+                };
+                daemon.bus.publish(
+                    "surface.close_denied",
+                    "surface",
+                    Some(sid),
+                    json!({"requested_surface": sid, "caller_surface": Value::Null,
+                           "caller_pid": caller_pid, "reason": reason, "closed_seat": closed_seat}),
+                );
+                let why = match closed_seat {
+                    Some(n) => format!("caller is a leftover process of closed seat {n} — 닫힌 좌석에 남은 프로세스는 다른 좌석을 닫을 수 없다"),
+                    None => "caller is a seat of another cys daemon — 다른 부서(데몬)의 좌석은 이 데몬의 좌석을 닫을 수 없다".to_string(),
+                };
+                return Reply::Single(err_response(
+                    &id,
+                    "close_denied",
+                    &format!("surface.close denied: {why} (닫으려면 좌석 밖 셸이나 앱의 닫기 단추를 쓰라)"),
+                ));
+            }
+            let caller_sid = match detached {
+                // EnvSeat(⑤) 도 그 좌석의 소유 게이트로 — 종전 익명 통과보다 좁다(좁히는 데만 · F1).
+                Some(crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s)) => Some(s),
+                _ => caller_sid,
+            };
             if let Some(cs) = caller_sid {
                 // ★T-0147-4: 예외 하나 — "발신이 방금 만든 surface를, 롤백(reap)으로, TTL 안에" 닫는 것.
                 // pane 안에서 도는 launch-agent(cys boot·▶CEO·부트스트랩·노드 재기동)의 기동 실패 롤백이
@@ -10362,6 +10504,35 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(&id, "invalid_params", "missing role"));
             };
             let remove = params.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
+            // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · B) 종전 = 호출자 검사 0(워커 좌석이 master 묘비를 심고 걷음 —
+            //   AUTHORITY-THREE §1-10 재현). 좌석이면 특권(master·cso*) 또는 자기 역할만 · 좌석에서 떨어져 나간 프로세스도 그 좌석 ·
+            //   닫힌 좌석 잔여·남의 데몬 좌석·판독 실패 = 거부 · 바깥(사람 셸·cysd 가 띄운 phoenix 재동기·하네스)·윈도우 = 종전 통과.
+            //   데몬 내부(pid 없음) = 통과. 판정 정의처 = caller_session::tombstone_decision.
+            if let Some(p) = caller_pid {
+                let class = match resolve_caller_surface(daemon, p) {
+                    Some(s) => crate::caller_session::CallerClass::Seat(s),
+                    None => crate::caller_session::classify_unresolved(daemon, p),
+                };
+                let seat_role = match class {
+                    crate::caller_session::CallerClass::Seat(s) | crate::caller_session::CallerClass::EnvSeat(s) => {
+                        daemon.get_surface(s).and_then(|x| x.role.lock().unwrap().clone())
+                    }
+                    _ => None,
+                };
+                if let Err(why) = crate::caller_session::tombstone_decision(class, seat_role.as_deref(), &role, privileged_role) {
+                    daemon.bus.publish(
+                        "tombstone.denied",
+                        "surface",
+                        None,
+                        json!({"role": role, "remove": remove, "caller_pid": p, "caller_class": format!("{class:?}")}),
+                    );
+                    return Reply::Single(err_response(
+                        &id,
+                        "tombstone_denied",
+                        &format!("tombstone denied: {why} — master·CSO 좌석이나 좌석 밖 셸·앱에서 하라"),
+                    ));
+                }
+            }
             if remove {
                 daemon.remove_tombstone(&role);
             } else {
@@ -21430,7 +21601,8 @@ mod tests {
         let prod = &src[..src.find("#[cfg(test)]").expect("테스트 모듈 앵커 소실")];
         let arm = &prod[prod.find("\"surface.send_key\" =>").expect("send_key arm")..];
         let arm = &arm[..arm.find("\"surface.read_text\" =>").expect("다음 arm")];
-        let acl = arm.find("check_send_acl(daemon, caller_pid, &surface, &params)").expect("ACL");
+        // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · A′) 핀 이사: send_key 의 ACL 호출이 check_send_acl_seat_aware 로 바뀌었다(순서 판정 무변경).
+        let acl = arm.find("check_send_acl_seat_aware(daemon, caller_pid, &surface, &params)").expect("ACL");
         let verdict = arm.find("let verdict = return_absorb_verdict(").expect("1차 판정");
         let queued = arm.find("if queued_param {").expect("queued 팔");
         let guard = arm.find("let guard = typing_guard_secs();").expect("타이핑 가드");
@@ -38955,6 +39127,22 @@ mod v116_num_rpc_tests {
         assert_eq!(gone["error"]["last"]["surface_id"], json!(1049));
         let msg = gone["error"]["message"].as_str().unwrap();
         assert!(msg.contains("surface:1049") && msg.contains("다른 좌석으로 보내지 않습니다"), "{msg}");
+    }
+
+    /// ★1.1.24(C) `system.identify{by_peer:true}` = 커널 peer 로 본 호출자(자기신고 `caller` 무시) · 칸 없으면 `peer` 키 0(응답 그대로).
+    #[test]
+    fn identify_by_peer_ignores_self_report_and_is_additive() {
+        let d = iso();
+        let plain = call(&d, "system.identify", json!({"caller": {"surface_id": 1049}}));
+        assert!(plain["result"].get("peer").is_none(), "by_peer 없으면 응답에 peer 키가 없다: {plain}");
+        let peer = call(&d, "system.identify", json!({"caller": {"surface_id": 1049}, "by_peer": true}));
+        assert_eq!(peer["result"]["peer"]["class"], json!("internal"), "pid 없는 호출 = 데몬 내부(자기신고 1049 를 믿지 않는다): {peer}");
+        assert_eq!(identify_peer(&d, None)["class"], json!("internal"));
+        // 이 시험 프로세스 자신 = 좌석 아님 → outside(또는 윈도우 unsupported)
+        let me = identify_peer(&d, Some(std::process::id()));
+        // 시험이 cys 좌석 안에서 돌면(로컬 개발) 조상에 이 데몬이 아닌 cysd 가 있어 「남의 데몬 좌석」 이 맞다(F3 실행 파일 기준) · CI = 바깥.
+        let ok: &[&str] = if cfg!(windows) { &["unsupported"] } else { &["outside", "foreign_seat"] };
+        assert!(ok.contains(&me["class"].as_str().unwrap_or("")), "{me}");
     }
 
     /// ③ T6(데몬 호출부) — surface.create 가 짓는 역할 좌석 제목의 번호 = 보이는 번호(M15: 내부 번호를

@@ -7203,13 +7203,16 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
             } else {
                 fails += 1;
                 if fails >= 30 {
+                    // ★1.1.24: 죽은 데몬이 알린 붙잡힘은 released 가 영영 안 온다 — 이 소켓을 빼고 마지막이면 걷는다(codex R2).
+                    //   전달기 자리를 내놓기 **전에** 한다 — 뒤에 하면 같은 소켓의 새 전달기가 넣은 held 를 지운다(codex R3).
+                    {
+                        let mut held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+                        if hold_sources_update(&mut held, &source_socket, false) {
+                            clear_hang_watch_notice_now(&app);
+                        }
+                    }
                     if let Some(set) = FORWARDERS.get() {
                         set.lock().unwrap().remove(&socket);
-                    }
-                    // ★1.1.24: 죽은 데몬이 알린 붙잡힘은 released 가 영영 안 온다 — 이 소켓을 빼고 마지막이면 걷는다(codex R2).
-                    let mut held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-                    if hold_sources_update(&mut held, &source_socket, false) {
-                        clear_hang_watch_notice_now(&app);
                     }
                     return;
                 }
@@ -12065,6 +12068,8 @@ exit 0
         assert!(!hold_sources_update(&mut set, "/s/hq", false), "두 번 걷음");
         // 죽은 데몬의 소켓을 빼는 자리 · 부팅 감시의 걷기는 데몬 붙잡힘이 남아 있으면 안 걷는다.
         assert_eq!(fwd.matches("hold_sources_update(&mut held, &source_socket, false)").count(), 2, "released 와 죽은 소켓 정리 두 자리");
+        let dead = &fwd[fwd.find("if fails >= 30 {").unwrap()..];
+        assert!(dead.find("hold_sources_update(").unwrap() < dead.find("set.lock().unwrap().remove(&socket)").unwrap(), "전달기 자리를 내놓기 전에 붙잡힘을 정리해야 한다");
         let clr = &src[src.find("fn clear_hang_watch_notice(app: &AppHandle)").unwrap()..];
         let clr = &clr[..clr.find("\n}\n").unwrap()];
         assert!(clr.contains("held.is_empty()"), "부팅 감시 걷기가 데몬 붙잡힘을 안 본다");

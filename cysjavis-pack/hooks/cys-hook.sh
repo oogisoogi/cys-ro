@@ -45,13 +45,17 @@ if [ -n "$IN" ] && command -v cys >/dev/null 2>&1; then
     _rf="${CYS_STATE_DIR:-$HOME/.cys/state}/hook-cys-rest"; _n=$(date +%s 2>/dev/null); _e=
     [ -r "$_rf" ] && read -r _e _o < "$_rf" 2>/dev/null
     case "$_e$_n" in *[!0-9]*) _e= ;; esac
+    # 만료가 300초보다 먼 표지(시계 되돌림 · 옛 꼴)는 무시하고 걷는다 — 시계가 따라오면 붙잡힘 없이 쉬게 되므로(codex R3).
+    [ -n "$_e" ] && [ -n "$_n" ] && [ "$_e" -gt $((_n + 302)) ] && { rm -f "$_rf"; _e=; } 2>/dev/null
+    # 내 쉼만 걷기(주인 = 이 훅) · 늦은 완료(1초+)면 1초 뒤 한 번 더 — 시한 쪽이 표지를 다 쓰기 전에 끝난 경합을 걷는다(codex R3 · 뒤로 보낸 쪽이라 지연 0).
+    _own_rm() { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; }
     if [ -n "$_e" ] && [ -n "$_n" ] && [ "$_n" -lt "$_e" ] && [ "$_e" -le $((_n + 300)) ]; then
       : # 쉬는 중 — 이번 도구 기록은 남기지 않는다(사용량 통계·실시간 알림용 · 배달·승인에는 안 쓴다)
     else
       # cys 가 끝나면(늦게라도) 쉼 표지를 지운다 — 쉼 = 「cys 가 실제로 붙잡혀 있는 동안」(정상 PC 의 한 번 느린 실행으로 5분을 쉬지 않게 ·
       #   풀리면 바로 다시 부른다 · codex R1 2번). CYS_HOOK_AT = 부른 시각 — 30초 넘게 늦게 깨어난 cys 는 보내지 않는다(옛 기록이 새 기록과 엇갈리지 않게).
       #   끝 표지(echo)를 받을 이가 떠났으면 SIGPIPE 를 무시해 지우기까지 간다.
-      { ( printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-event-stdin >/dev/null; trap '' PIPE; echo; { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; } ) </dev/null 2>/dev/null & } |
+      { ( _s0=$SECONDS; printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-event-stdin >/dev/null; trap '' PIPE; echo; _own_rm; [ $((SECONDS - _s0)) -ge 1 ] && { sleep 1; _own_rm; } ) </dev/null 2>/dev/null & } |
         { IFS= read -t 2 -r _ || { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s %s\n' "$((_n + 300))" "$$" > "$_rf"; } 2>/dev/null; }; }
       # 위 read 는 echo(끝 표지) 한 줄을 받으면 성공 — 못 받으면 2초가 지난 것이다(bash 3.2 는 시한과 끝을 종료 값으로 못 가른다).
     fi

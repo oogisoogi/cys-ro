@@ -38,6 +38,7 @@ fails = []
 STUB_CYS = r'''#!/bin/sh
 echo "$*" >> "$XH/launches"
 echo "${CYS_HOOK_AT:-none}" >> "$XH/at"
+[ -n "${SLOW:-}" ] && sleep "$SLOW"
 if [ "${HOLD:-1}" = 1 ]; then
   while [ ! -e "$XH/go" ]; do [ -d "$XH" ] || exit 0; sleep 0.1; done
 fi
@@ -256,6 +257,17 @@ try:
     set_rest(env, int(time.time()) + 9 * 3600)
     ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
     check("CTL-R10 만료가 300초보다 멀면(시계 되돌림) 무시하고 부른다", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
+    check("RED-R20 무시한 먼 미래 표지는 걷는다(시계가 따라와 붙잡힘 없이 쉬지 않게)", rest_at(env) == 0, repr(rest_at(env)))
+
+    # 2초 경계 근처에서 끝나는 정상 cys — 시한 쪽이 표지를 다 쓰기 전에 끝나는 경합이 있어도 쉼이 남지 않는다(codex R3 · 늦은 완료 1초 뒤 재확인).
+    d, env = lab(root, "rest-edge")
+    left = []
+    for slow in ("1.9", "2.0", "2.05", "2.1", "2.3"):
+        ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0", SLOW=slow)
+        time.sleep(2.5)
+        left.append((slow, rest_at(env)))
+        set_rest(env, 0)
+    check("CTL-R21 2초 경계에서 끝난 정상 cys 뒤 쉼 표지가 남지 않는다(5번)", all(v == 0 for _, v in left), repr(left))
 
     d, env = lab(root, "rest-garbage")
     write(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest"), "x1\n")

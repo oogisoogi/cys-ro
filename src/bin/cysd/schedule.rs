@@ -3733,6 +3733,9 @@ fn prune_pace(jobs: &[Job]) {
         .collect();
     PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| match keep.get(id.as_str()) {
         Some(&one) => {
+            if p.one_min != one {
+                p.slow = 0; // 주기를 바꾸면 다른 주기의 느림 이력으로 붙잡힘을 알리지 않는다(codex R3)
+            }
             p.one_min = one;
             true
         }

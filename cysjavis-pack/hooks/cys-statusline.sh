@@ -16,17 +16,19 @@ if [ -n "${BASH_VERSION:-}" ] && command -v cygpath >/dev/null 2>&1; then
   _rf="${CYS_STATE_DIR:-$HOME/.cys/state}/hook-cys-rest"; _n=$(date +%s 2>/dev/null); _e=; _rest=
   [ -r "$_rf" ] && read -r _e _o < "$_rf" 2>/dev/null
   case "$_e$_n" in *[!0-9]*) _e= ;; esac
+  [ -n "$_e" ] && [ -n "$_n" ] && [ "$_e" -gt $((_n + 302)) ] && { rm -f "$_rf"; _e=; } 2>/dev/null
+  _own_rm() { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; }
   [ -n "$_e" ] && [ -n "$_n" ] && [ "$_n" -lt "$_e" ] && [ "$_e" -le $((_n + 300)) ] && _rest=1
   _late() { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s %s\n' "$((_n + 300))" "$$" > "$_rf"; } 2>/dev/null; }
   if [ -n "$CYS_PREV_STATUSLINE" ]; then
     [ -z "$_rest" ] && command -v cys >/dev/null 2>&1 &&
-      { { ( printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin --quiet >/dev/null; trap '' PIPE; echo; { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; } ) </dev/null 2>/dev/null & } |
+      { { ( _s0=$SECONDS; printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin --quiet >/dev/null; trap '' PIPE; echo; _own_rm; [ $((SECONDS - _s0)) -ge 1 ] && { sleep 1; _own_rm; } ) </dev/null 2>/dev/null & } |
           { IFS= read -t 2 -r _ || _late; }; }
     printf '%s' "$IN" | sh -c "$CYS_PREV_STATUSLINE"
   elif [ -z "$_rest" ] && command -v cys >/dev/null 2>&1; then
     # 끝 표지(\001 한 줄)를 늘 마지막에 낸다 — 2초 안에 첫 줄을 못 받으면 시한(쉼 표지) · 받으면 표지 앞까지가 사람용 글.
     #   cys 가 끝나면 쉼 표지를 지운다 · CYS_HOOK_AT = 부른 시각(cys-hook.sh 와 같은 규율).
-    { ( _l=$(printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin); trap '' PIPE; [ -n "$_l" ] && printf '%s\n' "$_l"; printf '\001\n'; { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; } ) </dev/null 2>/dev/null & } |
+    { ( _s0=$SECONDS; _l=$(printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-report-stdin); trap '' PIPE; [ -n "$_l" ] && printf '%s\n' "$_l"; printf '\001\n'; _own_rm; [ $((SECONDS - _s0)) -ge 1 ] && { sleep 1; _own_rm; } ) </dev/null 2>/dev/null & } |
       if IFS= read -t 2 -r _l; then
         _x=$(printf '\001')
         while [ "$_l" != "$_x" ]; do

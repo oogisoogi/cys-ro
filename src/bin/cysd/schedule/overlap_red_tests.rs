@@ -543,3 +543,20 @@ async fn new_period_change_reclassifies_the_pace() {
     scheduler_tick(&r.daemon);
     assert_eq!(r.events("schedule.released"), 1, "10분 잡으로 바꿨는데 1분 잡 붙잡힘이 남았다");
 }
+
+/// 10분 잡으로 두 번 느렸던 이력은 1분 잡으로 바꿔도 붙잡힘으로 세지 않는다(codex R3 · 1분 회차가 하나도 없음).
+#[tokio::test]
+async fn new_period_change_to_one_minute_resets_the_slow_history() {
+    let r = Rig::new("cys-p10", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    let cmd = format!("echo $$ >> '{0}/starts'; sleep 0.4; echo done", r.root.display());
+    r.job(json!({"id": r.id, "every_minutes": 10, "action": "command", "command": cmd}));
+    r.one_round(100_000, 1).await;
+    r.one_round(1_000, 2).await;
+    r.job(json!({"id": r.id, "every_minutes": 1, "action": "command", "command": cmd}));
+    std::fs::write(state_path(&r.daemon), json!({"last_fired": {r.id.as_str(): now_epoch() as i64}}).to_string()).unwrap();
+    mem_record(&r.id, now_epoch() as i64);
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 0, "10분 주기의 느림 이력으로 1분 잡 붙잡힘을 알렸다");
+}

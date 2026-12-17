@@ -121,6 +121,23 @@ class O_OrgAtomicWrite(_Inject):
         self.assertEqual(len(self.calls), 1 + len(javis_lock.WIN_REPLACE_DELAYS_S), "지연표대로 되풀이")
         self.assertEqual(self.tmp_residue(), [], "끝내 거부여도 mkstemp .tmp 잔재가 남으면 안 된다")
 
+    def test_f6_lock_failed_means_single_replace(self):
+        """fix2(검증 F6 같은 꼴): 윈 msvcrt 잠금 실패(≈10초 경합) = 무락 진행 — 그때 교체는 되풀이 0(늦은 성공이 잠금 쥔 쪽 기록을 덮지 않게)."""
+        self.put(self.cat, OLD_CAT)
+        self.inject(1)
+        with mock.patch.object(javis_org, "_flock", lambda f: False):
+            with self.assertRaises(PermissionError):
+                javis_org.catalog_upsert(self.cat, DEPT)
+        self.assertEqual(len(self.calls), 1)                  # 고치기 전 = 2(무락인데 되풀이)
+        self.assertEqual(self.get(self.cat), OLD_CAT)
+        self.put(self.depts, {"depts": {"dept-1": {"cwd": "/x/교육부", "socket": "/s"}}})
+        self.calls.clear()
+        self.inject(1)
+        with mock.patch.object(javis_org, "_flock", lambda f: False):
+            with self.assertRaises(PermissionError):
+                javis_org.backfill_mission_key(self.depts, "edu", "edu", "교육부")
+        self.assertEqual(len(self.calls), 1)
+
     def test_2b_depts_always_denied_raises_keeps_old_no_tmp(self):
         old = {"depts": {"dept-1": {"cwd": "/x/교육부", "socket": "/s"}}}
         self.put(self.depts, old)

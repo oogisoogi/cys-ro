@@ -72,17 +72,21 @@ def dept_cmd(cys_dept, args, windows=None, which=None, posix_bash=False):
 # RC-6: OS중립 파일락 — unix는 fcntl.flock(제로 회귀·파일 닫힐 때 자동 해제), Windows는 fcntl
 # 부재라 msvcrt 바이트락으로 폴백(과거 top-level `import fcntl`이 Windows에서 즉시 ModuleNotFoundError로
 # javis_org 전체 불능이던 P0 차단). 락 실패해도 최종 원자교체(os.replace)가 일관성 보장 → best-effort.
+# ★1124 fix2: _flock 은 잠금을 쥐었는가(bool)를 돌려준다 — 못 쥔 무락 진행이면 교체는 되풀이 0(_atomic_write retry=False ·
+#   잠금 없는 RMW 가 윈 되풀이(≈3초)로 늦게 성공하면 그 사이 잠금을 쥔 쪽이 쓴 기록을 덮는다).
 try:
     import fcntl as _fcntl
     def _flock(f):
         _fcntl.flock(f, _fcntl.LOCK_EX)
+        return True
 except ImportError:  # Windows
     import msvcrt as _msvcrt
     def _flock(f):
         try:
             _msvcrt.locking(f.fileno(), _msvcrt.LK_LOCK, 1)
+            return True
         except OSError:
-            pass
+            return False
 
 # ★형제 모듈 경로 가드(tests/test_import_guard.py 계약 · 선례 javis_bootstrap.py:127):
 #   Windows 번들 파이썬(embeddable)은 스크립트 폴더를 sys.path 에 넣지 않는다.
@@ -249,13 +253,13 @@ def v_schema(m):
             errs.append(f"tasks[{i}].to enum 위반: {t.get('to')}")
     return errs
 
-def _atomic_write(path, obj):
+def _atomic_write(path, obj, retry=True):
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
     except BaseException:
         # 끝내 거부·쓰기 실패 = 예외는 그대로 올리고(호출부가 실패로 다룬다) mkstemp 잔재만 치운다(1124 · 종전엔 .tmp 가 남았다)
         try:
@@ -268,12 +272,12 @@ def catalog_upsert(catalog_path, dept):
     """catalog 전용 .lock으로 직렬화 + 원자교체. mission_key=key 규약."""
     lock = catalog_path + ".lock"
     with open(lock, "w") as lf:
-        _flock(lf)
+        locked = _flock(lf)
         cat = load_json(catalog_path, {"version":1,"accounts":{},"departments":{}})
         cat.setdefault("departments", {})[dept["key"]] = {
             "display": dept["display"], "account": dept["account"],
             "mission_key": dept["key"], "cwd": dept["cwd"]}
-        _atomic_write(catalog_path, cat)
+        _atomic_write(catalog_path, cat, retry=locked)
 
 def write_mission(key, mission_md):
     os.makedirs(MISSIONS, exist_ok=True)
@@ -291,7 +295,7 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
     정확일치라 suffix-bleed(R1 BLOCK-1) 회귀 없음. expand()로 $HOME 토큰 정규화."""
     lock = depts_path + ".lock"
     with open(lock, "w") as lf:
-        _flock(lf)
+        locked = _flock(lf)
         reg = load_json(depts_path, {"depts":{}})
         changed = False
         for name, e in reg.get("depts", {}).items():
@@ -306,7 +310,7 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
                     e["mission_key"] = mission_key
                     changed = True
         if changed:   # 1124(master#15d51b68 ㉠): 바뀐 것 없으면 쓰지 않는다 — 대개 cys-dept 가 예약 때 이미 적어 둔다. 쓸 일 없는 교체가 윈에서
-            _atomic_write(depts_path, reg)   #   끝내 거부되면 _finish_create 가 살아 있는 부서를 「만들지 못했습니다 · 지우세요」 로 안내했다
+            _atomic_write(depts_path, reg, retry=locked)   #   끝내 거부되면 _finish_create 가 살아 있는 부서를 「만들지 못했습니다 · 지우세요」 로 안내했다
 
 def v_catalog_consistency(depts, catalog):
     """기존 catalog key의 recorded display/cwd ≠ manifest display/cwd면 거부 (R3-2 display drift 차단).

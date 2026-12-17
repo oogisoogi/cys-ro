@@ -525,7 +525,7 @@ def _finish_sent(path, rec, park=False):
                 return _park_unconfirmed(path, rec, locked=True)
             os.remove(path)
             return ("removed", path)
-    except TimeoutError:
+    except OSError:   # TimeoutError(바쁨) 포함 · 1124 readerr: 윈 잠금 폴더 만들기·지우기 거부도 「남김」 — drain 을 깨지 않는다
         return ("changed", path)
 
 

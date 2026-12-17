@@ -309,5 +309,41 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertLess(_t.monotonic() - t0, 2.0)                    # 고치기 전(818e627d7) = 5초 대기
         self.assertIsNotNone(self.M._load_pending(path))             # 확인 못 하면 남김(다음 drain)
 
+    def test_w8_readerr_finish_lock_denied_does_not_abort_drain(self):
+        """1124 readerr(master#654ee901): 보낸 뒤 정리의 슬롯 잠금 만들기(mkdir)가 윈에서 1번 거부(PermissionError)되면
+        종전엔 TimeoutError 만 받아 drain 이 예외로 끝났다 — 이미 보낸 묶음 전체가 정리 안 된 채 다음 drain 에 한 번 더 감.
+        이제 그 한 건만 「changed」(남김 · 다음 drain 이 다시 판정)로 보고 나머지는 정리한다."""
+        self._enqueue("첫 사건", "k1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.M.cmd_enqueue(argparse.Namespace(to="master", task="t-e", reason="둘째 사건", payload=None,
+                                                  idempotency_key="k2", severity="warn"))
+        pa, pb = self.M._pending_path("master", "t-d"), self.M._pending_path("master", "t-e")
+        sent, denied = [], []
+        real_lock = self.M._FileLock
+
+        class DenyOnce(real_lock):
+            def __enter__(self):
+                if not denied:
+                    denied.append(self.path)
+                    raise PermissionError(13, "액세스가 거부되었습니다(잠금 폴더 · 주입)", self.path)
+                return real_lock.__enter__(self)
+
+        def fake_run(cmd, **kw):
+            sent.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, b"queued \xc2\xb7 durable=true", b"")
+        ns = argparse.Namespace(target=None, deliver=True)
+        with mock.patch.object(self.M, "paused_evidence", lambda: (False, [])), \
+                mock.patch.object(self.M, "_target_alive", lambda t: "alive"), \
+                mock.patch.object(self.M.subprocess, "run", fake_run), \
+                mock.patch.object(self.M, "_FileLock", DenyOnce), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.M.cmd_drain(ns)                              # 고치기 전 = PermissionError 로 끝남
+        self.assertEqual(len(denied), 1)
+        self.assertTrue(sent)
+        self.assertTrue(all(any(r in m for m in sent) for r in ("첫 사건", "둘째 사건")), sent)   # 두 건 다 보냄
+        left = [p for p in (pa, pb) if self.M._load_pending(p) is not None]
+        self.assertEqual(len(left), 1, "거부된 한 건만 남고 나머지는 정리돼야 한다")
+
+
 if __name__ == "__main__":
     unittest.main()

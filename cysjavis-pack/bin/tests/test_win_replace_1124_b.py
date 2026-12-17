@@ -157,6 +157,16 @@ class R_RegInitList(_Base):
         self.assertEqual(self.tmp_left(), [], "끝내 거부 뒤 .tmp 잔재")
         self.assertGreaterEqual(len([c for c in self.reg_calls() if c.startswith("DENY")]), 2)
 
+    def test_r3_cwd_javis_lock_is_not_loaded(self):
+        """codex r1 BLOCK: `python3 -` 는 현재 폴더가 sys.path[0] — 그 폴더의 javis_lock.py 가 팩 것보다 먼저 실리면 안 된다."""
+        mark = os.path.join(self.tmp, "HIJACKED")
+        with open(os.path.join(self.tmp, "javis_lock.py"), "w", encoding="utf-8") as f:
+            f.write("open(%r, 'w').write('x')\ndef replace_with_retry(a, b):\n    pass\n" % mark)
+        rc, out = self.run_dept("transient2", "list")          # run_dept 의 cwd = self.tmp
+        self.assertFalse(os.path.exists(mark), "현재 폴더의 javis_lock.py 가 실렸다:\n" + out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.reg_bytes()), {"depts": {}}, "가짜 모듈 탓에 게시가 버려졌다")
+
     def test_r1b_symlinked_entry_finds_pack_lock(self):
         # ~/.local/bin/cys-dept = 팩 bin 을 가리키는 심링크(preflight C11b) — 링크 자리에서 불러도 팩의 javis_lock 을 써야 한다.
         link = os.path.join(self.tmp, "linkdir", "cys-dept")

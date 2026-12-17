@@ -131,7 +131,7 @@ def ensure_text(text):
     return text
 
 
-def _write_atomic(path, text):
+def _write_atomic(path, text, retry=True):
     """★G1(a): wakeup._write_json_atomic 동형 텍스트판 — tmp→flush→fsync→os.replace.
     SESSION_STATE는 재부팅 복원의 단일 진실이라 크래시 시점의 반쪽 파일이 곧 복원 실패다."""
     tmp = "%s.tmp.%d.%d" % (path, os.getpid(), time.time_ns())
@@ -140,7 +140,8 @@ def _write_atomic(path, text):
         f.flush()
         os.fsync(f.fileno())
     try:
-        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+        # 1124: 윈 일시 거부 되풀이 — 잠금 안(cmd_ensure)에서만. 잠금 없는 adopt 는 retry=False = 종전 1회(되풀이 대기 중 남이 쓴 정본을 옛 내용으로 덮지 않게 · codex r1 MAJOR)
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)
     except BaseException:
         # 끝내 거부 = 예외 그대로(cmd_ensure 는 rc 2 · adopt 는 예외) · 원래 파일 그대로 · 임시 파일 잔재 0
         try:
@@ -376,7 +377,7 @@ def adopt(legacy, canonical, retire=False, now=None):
             bak = "%s.bak-%s" % (canonical, stamp)
             shutil.copy2(canonical, bak)
             plan["backup"] = bak
-        _write_atomic(canonical, text)
+        _write_atomic(canonical, text, retry=False)   # 잠금 없음 → 되풀이 안 함(1124 codex r1)
         plan["bytes"] = len(text.encode("utf-8"))
     if retire and plan["action"] in ("adopt", "same"):
         moved = "%s%s-%s" % (legacy, LEGACY_MOVED_SUFFIX, stamp)

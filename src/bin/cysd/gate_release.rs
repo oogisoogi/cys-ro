@@ -67,7 +67,7 @@ pub(crate) enum Continuity {
     Continued,
     /// 기록은 읽었고 가장 이른 것이 좌석 탄생 **뒤** = 이 좌석에서 새로 시작한 대화(확인됨) — 풀지 않는다.
     Fresh,
-    /// 등록된 기록 없음·못 읽음·시각 없음 = 모름 — 푼다(A · 안 풀면 끝까지 막힘).
+    /// 등록된 기록 없음·못 읽음·시각 없음 = 모름 — 풀지 않는다(master#b549bf50 B' · 양성 증거만 푼다).
     Unknown,
 }
 
@@ -116,11 +116,31 @@ pub(crate) fn earliest_record_epoch(path: &std::path::Path) -> Option<f64> {
     earliest
 }
 
-/// 좌석의 옛 판 표지 이어짐 — 등록된 세션 기록과 좌석 탄생 시각으로.
-fn seat_legacy_continuity(s: &crate::state::Surface) -> Continuity {
-    let path = s.registered_transcript.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let earliest = path.and_then(|p| earliest_record_epoch(std::path::Path::new(&p)));
-    legacy_continuity(earliest, s.created_at)
+/// 좌석의 옛 판 표지 이어짐 — 등록된 세션 기록과 좌석 탄생 시각으로. 반환 = (판정, 까닭).
+fn seat_legacy_continuity(s: &crate::state::Surface) -> (Continuity, &'static str) {
+    let Some(path) = s.registered_transcript.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return (Continuity::Unknown, "no_registered_transcript");
+    };
+    let earliest = earliest_record_epoch(std::path::Path::new(&path));
+    let c = legacy_continuity(earliest, s.created_at);
+    let why = match c {
+        Continuity::Continued => "record_before_seat_born",
+        Continuity::Fresh => "records_after_seat_born",
+        Continuity::Unknown => "no_readable_timestamp",
+    };
+    (c, why)
+}
+
+/// 안 푼 옛 표지의 이벤트를 표지당 한 번만(좌석 · since) — 틱마다 되풀이 0(master#b549bf50 조건 2).
+fn held_once(sid: u64, since: f64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 4096 {
+        seen.clear(); // 상한(좌석·표지 수는 작다 — 넘치면 한 번 더 알리는 쪽으로)
+    }
+    seen.insert((sid, since.to_bits()))
 }
 
 /// 판정 때 본 표지 한 벌(관문 id · since · 복원 지시) — 회수는 이 셋이 그대로일 때만(codex 3R major).
@@ -168,11 +188,25 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
         if !release_verdict(&snap.gate, alive, &screen) {
             continue;
         }
-        // 옛 판 표지(master#ac9cdd46 결정 A): 새 대화로 **확인된** 것만 안 푼다 · 모르면 푼다.
-        let legacy = (snap.gate == cys::GATE_ID_INPUT_NOT_READY).then(|| seat_legacy_continuity(&s));
-        if legacy == Some(Continuity::Fresh) {
-            continue;
-        }
+        // 옛 판 표지(master#b549bf50 결정 B'): 이어짐 **양성 증거**(세션 기록에 좌석 탄생 앞선 기록)가 있을 때만 푼다 ·
+        //   새 대화 확인·모름 = 1.1.23 처럼 남김(전문 없는 master 를 정상처럼 보이게 하지 않는다 · 벗어날 길 = 작업 화면 직접 입력) · 이벤트 1줄.
+        let legacy = if snap.gate == cys::GATE_ID_INPUT_NOT_READY {
+            let (c, why) = seat_legacy_continuity(&s);
+            if c != Continuity::Continued {
+                if held_once(s.id, snap.since) {
+                    daemon.bus.publish(
+                        "surface.gate_release_held",
+                        "status",
+                        Some(s.id),
+                        json!({"gate": snap.gate, "since": snap.since, "legacy_mark": c.as_str(), "why": why}),
+                    );
+                }
+                continue;
+            }
+            Some(c)
+        } else {
+            None
+        };
         release_seat(daemon, &s, &snap, legacy);
     }
 }
@@ -240,7 +274,7 @@ pub(crate) fn release_seat(
         Some(s.id),
         json!({"role": role, "gate": snap.gate, "since": snap.since, "reason": "observed_ready",
                "followup_queued": entry.as_ref().map(|(e, _)| e.id.clone()),
-               // 옛 판 표지였는가(뒤에 셀 수 있게 · master#ac9cdd46) — 새 판 표지 = null · 옛 판 = 이어짐 사실(continued|unknown)
+               // 옛 판 표지였는가(뒤에 셀 수 있게 · master#ac9cdd46) — 새 판 표지 = null · 옛 판 = "continued"(B' — 그것만 푼다)
                "legacy_mark": legacy.map(Continuity::as_str)}),
     );
     true
@@ -333,6 +367,15 @@ mod tests {
         });
     }
 
+    /// 옛 판 표지에 이어짐 양성 증거(좌석 탄생 앞선 기록)를 붙인다 — B' 에서 윈 사례가 풀리는 조건.
+    fn continued(s: &crate::state::Surface) {
+        let dir = std::env::temp_dir().join(format!("cys-gr-cont-{}-{}", std::process::id(), s.id));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        std::fs::write(&p, "{\"type\":\"user\",\"timestamp\":\"2001-01-01T00:00:00Z\"}\n").unwrap();
+        *s.registered_transcript.lock().unwrap() = Some(p.display().to_string());
+    }
+
     fn queued(s: &crate::state::Surface) -> Vec<(String, String)> {
         s.pending_queue.lock().unwrap().iter().map(|e| (e.origin.clone(), e.text.clone())).collect()
     }
@@ -346,6 +389,7 @@ mod tests {
         let m = seat(&d, "master");
         alive(&m);
         paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        continued(&m);
         mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
         let mut rx = d.bus.subscribe();
         tick(&d);
@@ -374,6 +418,7 @@ mod tests {
         let m = seat(&d, "master");
         alive(&m);
         paint(&m, &win_fixture("--- 화면 꼬리 B"));
+        continued(&m);
         mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - cys::GATE_PENDING_TTL_SECS - 3600.0, None);
         assert_eq!(m.gate_pending_wire()["gate"], json!(cys::GATE_PENDING_STALE_GATE), "시험 전제: 표지가 stale 로 보인다");
         assert_eq!(m.gate_pending_wire()["stale_of"], json!(cys::GATE_ID_INPUT_NOT_READY), "㉢ stale 표지가 원래 관문 id 를 잃었다(화면이 「처음 켜지며」 를 못 가른다)");
@@ -502,7 +547,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_mark_confirmed_fresh_stays_and_continued_or_unknown_releases_with_a_count_field() {
+    fn legacy_mark_releases_only_on_continued_evidence_with_a_count_field() {
         let dir = std::env::temp_dir().join(format!("cys-gr-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ev = |d: &Arc<Daemon>, rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>| {
@@ -518,7 +563,8 @@ mod tests {
         for (why, stamps, want_release, want_field) in [
             ("새 대화 확인(기록이 모두 좌석 탄생 뒤)", vec!["2099-01-01T00:00:00Z"], false, None),
             ("이어진 대화(좌석 탄생 앞선 기록)", vec!["2099-01-01T00:00:00Z", "2001-01-01T00:00:00.123Z"], true, Some(json!("continued"))),
-            ("모름(시각 있는 기록 없음)", vec![], true, Some(json!("unknown"))),
+            // master#b549bf50 B': 모름은 안 푼다(이어짐 양성 증거가 있을 때만)
+            ("모름(시각 있는 기록 없음)", vec![], false, None),
         ] {
             let d = drill_daemon("legacy");
             let m = seat(&d, "master");
@@ -546,6 +592,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// master#b549bf50 조건 1: 윈 사례 — 윈도우 Claude 세션 기록 꼴(프로젝트 폴더 C--Users-<사용자>-w1123 · <세션 uuid>.jsonl · 레코드 꼴
+    /// type/uuid/sessionId/timestamp(Z))과 윈 시각(좌석 탄생 16:19:03 KST · 되살리기 전 오후 대화 기록 · 되살린 뒤 기록)으로 이어짐 = 풀림.
+    #[cfg(unix)]
+    #[test]
+    fn win_case_resumed_master_with_a_windows_shaped_transcript_is_released() {
+        let root = std::env::temp_dir().join(format!("cys-gr-win-{}", std::process::id()));
+        let proj = root.join(".claude").join("projects").join("C--Users-u-w1123");
+        std::fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("0f3c9a52-7d1e-4b8a-9c11-2e6f5a7b8c90.jsonl");
+        let rec = |kind: &str, ts: &str| format!(
+            "{{\"parentUuid\":null,\"isSidechain\":false,\"userType\":\"external\",\"sessionId\":\"0f3c9a52-7d1e-4b8a-9c11-2e6f5a7b8c90\",\"version\":\"2.1.261\",\"type\":\"{kind}\",\"uuid\":\"u-{ts}\",\"timestamp\":\"{ts}\"}}\r\n");
+        // 되살리기 전(15:02·16:05 KST) 대화 + 되살린 뒤(16:19:41 KST) — CRLF 줄끝(윈)
+        let body = format!("{}{}{}", rec("user", "2026-12-17T06:02:11.512Z"), rec("assistant", "2026-12-17T07:05:40.004Z"), rec("user", "2026-12-17T07:19:41.250Z"));
+        std::fs::write(&path, body).unwrap();
+        let born = chrono::DateTime::parse_from_rfc3339("2026-12-17T16:19:03+09:00").unwrap().timestamp() as f64;
+        assert_eq!(legacy_continuity(earliest_record_epoch(&path), born), Continuity::Continued, "윈 꼴 기록이 이어짐으로 안 읽힌다");
+        // 같은 꼴 · 좌석 탄생 뒤 기록만 = 새 대화 확인
+        let fresh = proj.join("fresh.jsonl");
+        std::fs::write(&fresh, rec("user", "2026-12-17T07:19:41.250Z")).unwrap();
+        assert_eq!(legacy_continuity(earliest_record_epoch(&fresh), born), Continuity::Fresh);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// master#b549bf50 조건 2: 안 푼 옛 표지(모름·새 대화 확인)는 이벤트 1줄(옛 표지 · 판정 · 까닭) — 틱마다 되풀이 0.
+    #[cfg(unix)]
+    #[test]
+    fn held_legacy_mark_emits_one_event_not_one_per_tick() {
+        let d = drill_daemon("heldonce");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        let mut rx = d.bus.subscribe();
+        for _ in 0..3 {
+            tick(&d);
+        }
+        assert!(m.gate_pending_wire().is_object(), "등록 기록 없음(모름)인데 풀었다");
+        let mut held = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e["name"] == json!("surface.gate_release_held") {
+                held.push(e["payload"].clone());
+            }
+        }
+        assert_eq!(held.len(), 1, "틱마다 되풀이: {held:?}");
+        assert_eq!(held[0]["legacy_mark"], json!("unknown"));
+        assert_eq!(held[0]["why"], json!("no_registered_transcript"));
+        assert_eq!(held[0]["gate"], json!(cys::GATE_ID_INPUT_NOT_READY));
+    }
+
     /// codex 2R minor: 큐가 가득이어도 같은 지시가 이미 큐에 있으면(넣을 것 없음) 푼다.
     #[cfg(unix)]
     #[test]
@@ -560,7 +655,7 @@ mod tests {
             let e = d.next_queue_entry(format!("other {i}"), None, "test");
             m.pending_queue.lock().unwrap().push_back(e);
         }
-        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY_RESUMED, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
         tick(&d);
         assert!(m.gate_pending_wire().is_null(), "넣을 것이 없는데 큐 가득으로 미뤘다");
         assert_eq!(m.pending_queue.lock().unwrap().len(), QUEUE_CAP, "큐에 더 넣었다");
@@ -576,7 +671,7 @@ mod tests {
         paint(&m, &win_fixture("--- 화면 꼬리 A"));
         let pre = d.next_queue_entry(cys::RESTORE_DIRECTIVE_MASTER.to_string(), Some("cysd-gate-release".into()), ORIGIN);
         m.pending_queue.lock().unwrap().push_back(pre);
-        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY_RESUMED, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
         tick(&d);
         assert!(m.gate_pending_wire().is_null(), "표지가 남았다");
         assert_eq!(queued(&m).len(), 1, "같은 복원 지시가 두 번 큐에 들었다");
@@ -589,7 +684,7 @@ mod tests {
             let e = d2.next_queue_entry(format!("other {i}"), None, "test");
             m2.pending_queue.lock().unwrap().push_back(e);
         }
-        mark(&m2, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, None);
+        mark(&m2, cys::GATE_ID_INPUT_NOT_READY_RESUMED, crate::state::now_epoch() - 5.0, None);
         tick(&d2);
         assert!(m2.gate_pending_wire().is_null(), "지시 없는 표지가 큐 가득 때문에 안 풀렸다");
     }

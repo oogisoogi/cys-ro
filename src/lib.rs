@@ -1222,6 +1222,7 @@ pub const GATE_ID_INPUT_NOT_READY_RESUMED: &str = "claude_input_not_ready_resume
 /// ★결정 지점(1.1.24 · codex 3R ↔ master#64bc85de 「이미 표지가 박힌 채 올라온 기기도 풀리는지」): 옛 판(1.1.22·1.1.23) CLI 가 찍은
 /// `claude_input_not_ready` 는 이어짐 구분이 없다. 참 = 데몬이 그것도 푼다(윈 실측 = 되살린 master · 종전 = 영영 막힘) ·
 /// 거짓 = 양성 증거(_resumed)만 푼다(옛 표지는 1.1.23 처럼 남는다).
+/// 참일 때도 데몬은 옛 표지를 좌석 세션 기록의 이어짐 양성 증거가 있을 때만 푼다(cysd gate_release · master#b549bf50 B').
 pub const GATE_LEGACY_INPUT_NOT_READY_RELEASABLE: bool = true;
 
 /// 데몬이 준비된 입력창을 보면 풀어도 되는 입력창 대기 표지인가(순수 · cysd gate_release 와 UI 문구가 같은 규칙 — UI 는 사본 judge/revive.ts).

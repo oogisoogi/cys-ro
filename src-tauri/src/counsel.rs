@@ -1,9 +1,11 @@
-//! 「자동 보고」 켜기/끄기·첫 안내의 Rust 쪽(1.1.10 · TICKET=cysr-1110-counsel-off → 1.1.19 · cysr-1119-s10b AG4·AG5).
+//! 「자동 보고」 켜기/끄기의 Rust 쪽(1.1.10 · TICKET=cysr-1110-counsel-off → 1.1.19 · cysr-1119-s10b AG4·AG5).
+//! ★(1.1.24 · TICKET=cysr-1124-testleak-1218 4번) 첫 안내 창을 뺐다 — 그 창만 부르던 `counsel_notice_seen` 명령도 뺐다
+//!   (팩 `notice-seen` 동사는 옛 앱 호환으로 팩에 남는다 · 이 앱은 부르지 않는다).
 //!
 //! ★(1.1.19 · DESIGN §8-3 AG4·AG5 · D-13) 상단 「상담소」 창의 글 목록(`counsel_room_list` = 아고라 클라이언트 `agora read`)·
 //!   배지(`counsel_unread` = `mailbox/unread.json`)·「아고라」 보기 창(`open_agora_window`)은 화면과 함께 뺐다 — 핀·명부 판독·읽기 하네스 포함.
 //!   (1.1.18 판 원문 = git `838f24421:src-tauri/src/counsel.rs`.)
-//! ★앱은 아고라 설정을 직접 쓰지 않는다 — 팩 `javis_counsel.py` 의 앱 동사(`auto-status` · `auto-set on|off` · `notice-seen`)를 부르고
+//! ★앱은 아고라 설정을 직접 쓰지 않는다 — 팩 `javis_counsel.py` 의 앱 동사(`auto-status` · `auto-set on|off`)를 부르고
 //!   그 JSON 한 줄만 받는다. 끄기 = 동봉 클라이언트 `agora counsel off` 그대로(1.1.18 set_auto).
 
 use crate::{inject_runtime_path, BOOT_PY_CANDIDATES};
@@ -99,7 +101,7 @@ async fn pack_verb(args: Vec<&'static str>) -> Value {
         .unwrap_or_else(|_| json!({"error": "join"}))
 }
 
-/// {auto, notice_seen, needs_notice} — 화면 설정 「자동 보고」 줄의 켜짐/꺼짐 · 첫 안내 창을 띄울지(1.1.19 · 옛 상담소 창 자리).
+/// {auto, notice_seen, needs_notice} — 화면 설정 「자동 보고」 줄의 켜짐/꺼짐(1.1.19 · 옛 상담소 창 자리 · 1.1.24 앱은 auto 만 읽는다).
 #[tauri::command]
 pub(crate) async fn counsel_auto_status() -> Value {
     pack_verb(vec!["auto-status"]).await
@@ -109,12 +111,6 @@ pub(crate) async fn counsel_auto_status() -> Value {
 #[tauri::command]
 pub(crate) async fn counsel_auto_set(on: bool) -> Value {
     pack_verb(vec!["auto-set", if on { "on" } else { "off" }]).await
-}
-
-/// 첫 안내 창을 닫았다(안내문이 이 기기 화면에 떴다) — 이 표식 전에는 팩이 보내지 않는다.
-#[tauri::command]
-pub(crate) async fn counsel_notice_seen() -> Value {
-    pack_verb(vec!["notice-seen"]).await
 }
 
 #[cfg(test)]

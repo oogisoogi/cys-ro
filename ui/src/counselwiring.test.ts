@@ -50,17 +50,19 @@ describe("AG4 · AG5 — 상담소·아고라 화면 0(단추·창·배지·명�
     for (const bad of ["btn-counsel", "btn-agora", "openCounselPanel", "pollCounselUnread", "counsel_room_list", "counsel_unread", "open_agora_window", "AGORA_COPY", "COUNSEL_COPY", "UNREAD_POLL_MS", "REPORT_NOTICE_POLL_MS"])
       expect({ bad, 있음: m.includes(bad) }).toEqual({ bad, 있음: false });
   });
-  it("45초·30분 반복 타이머 0 — 안내 확인을 setInterval 로 돌리지 않는다", () => {
+  it("45초·30분 반복 타이머 0 — 상담소 확인을 setInterval 로 돌리지 않는다", () => {
     const m = code(main);
-    expect(/setInterval\([^;]{0,80}(maybeShowReportNotice|pollCounsel)/.test(m)).toBe(false);
+    expect(/setInterval\([^;]{0,80}pollCounsel/.test(m)).toBe(false);
   });
   it("D-13 — Rust 명령 counsel_room_list·counsel_unread·open_agora_window 가 이름표(generate_handler!)와 counsel.rs 에서 사라졌다", () => {
     for (const n of ["counsel_room_list", "counsel_unread", "open_agora_window"]) {
       expect({ n, 이름표: code(tauriMain).includes(`counsel::${n}`) }).toEqual({ n, 이름표: false });
       expect({ n, 정의: counselRs.includes(`fn ${n}(`) }).toEqual({ n, 정의: false });
     }
-    // 남는 명령 셋 = 자동 보고 상태·켜기/끄기·안내 봤음
-    for (const n of ["counsel_auto_status", "counsel_auto_set", "counsel_notice_seen"]) expect(tauriMain).toContain(`counsel::${n},`);
+    // 남는 명령 둘 = 자동 보고 상태·켜기/끄기 · (1.1.24 · TICKET=cysr-1124-testleak-1218 4번) 안내 봤음(counsel_notice_seen)은 창과 함께 뺐다
+    for (const n of ["counsel_auto_status", "counsel_auto_set"]) expect(tauriMain).toContain(`counsel::${n},`);
+    expect(code(tauriMain).includes("counsel::counsel_notice_seen")).toBe(false);
+    expect(counselRs.includes("fn counsel_notice_seen(")).toBe(false);
   });
   it("저장 배치에 상담소·아고라 id 가 남은 기기도 단추가 보이지 않는다 — 단추 목록은 html 에서 읽고, 상단 단추 파서는 없는 id 를 버린다", () => {
     expect(main).toContain('const TOPBAR_DOM_IDS: readonly string[] = [...topbarEl.querySelectorAll<HTMLButtonElement>(":scope > button[id]")].map((b) => b.id);');
@@ -95,36 +97,31 @@ describe("AG5 — 「자동 보고」 켜기/끄기 = 화면 설정 한 줄", ()
   });
 });
 
-describe("AG5 · D-11 — 첫 안내 창과 안내 확인 계기(반복 타이머 0)", () => {
-  const notice = fnBody(main, "async function maybeShowReportNotice(");
+describe("1.1.24 · TICKET=cysr-1124-testleak-1218 4번 — 「자동 보고 안내」 창 없음(박사님 12-18 「보고서 생성을 묻지 말고 백그라운드에서 자동으로」)", () => {
   const load = fnBody(main, "async function loadReportAutoRow(");
-  it("첫 안내 = 팩이 원할 때만(needs_notice) · 문구 그대로 · 「자동 보고 끄기」 · 끈 게 확인된 뒤에만 「봤음」 표식", () => {
-    expect(notice).toContain('st = parseAutoStatus(await invoke("counsel_auto_status"));');
-    expect(notice).toContain("if (!st.needsNotice) return;");
-    expect(notice).toContain("confirmModal(AUTO_COPY.noticeTitle, REPORT_NOTICE, AUTO_COPY.turnOff, AUTO_COPY.ok)");
-    const off = notice.indexOf('invoke("counsel_auto_set", { on: false })');
-    const seen = notice.indexOf('invoke("counsel_notice_seen")');
-    expect(off).toBeGreaterThan(0);
-    expect(seen).toBeGreaterThan(off);
-    expect(notice).toContain("parseAutoStatus(res).auto !== false");
+  it("창 함수·계기 셋(앱 뜬 뒤 5초 · 화면 설정 열 때 · 대화/작업 화면 첫 진입)·「봤음」 표식 호출 0(원천 grep · 주석 제외)", () => {
+    const m = code(main);
+    for (const bad of ["maybeShowReportNotice", "REPORT_NOTICE_FIRST_MS", "reportNoticeOpen", "noteViewEntryForReportNotice", "reportNoticeViewsSeen",
+      "counsel_notice_seen", "AUTO_COPY.noticeTitle", "AUTO_COPY.ok", "needsNotice"])
+      expect({ bad, 있음: m.includes(bad) }).toEqual({ bad, 있음: false });
+    expect(m).toContain('onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); },');
   });
-  it("계기 ① 앱이 뜬 뒤 5초 1회(D-04 · 지우지 않음)", () => {
-    expect(main).toContain("const REPORT_NOTICE_FIRST_MS = 5_000;");
-    expect(main).toContain("setTimeout(() => void maybeShowReportNotice(), REPORT_NOTICE_FIRST_MS);");
+  it("화면 설정 줄은 그대로 — 상태 읽기·켜기/끄기·설명문(툴팁 = REPORT_NOTICE · 꺼짐이면 다시 켜는 법)", () => {
+    expect(load).toContain("row.title = autoNotice(st.auto);");
+    expect(load.includes("maybeShowReportNotice")).toBe(false);
+    expect(autoNoticeSrcOk()).toBe(true);
   });
-  it("계기 ② 화면 설정을 열 때 — 자동 보고 줄이 읽은 상태를 그대로 넘긴다(두 번 묻지 않음)", () => {
-    expect(load).toContain("if (next === undefined) void maybeShowReportNotice(st);");
-  });
-  it("계기 ③ 대화 화면·작업 화면 첫 진입마다 1회 — 화면마다 실행당 한 번(집합) · 대화 = #view-host 가 처음 보일 때 · 작업 = onWorkShown", () => {
-    const entry = fnBody(main, "function noteViewEntryForReportNotice(");
-    expect(entry).toContain("if (reportNoticeViewsSeen.has(view)) return;");
-    expect(entry).toContain("void maybeShowReportNotice();");
-    expect(main).toContain('noteViewEntryForReportNotice("chat");');
-    // (TICKET=cysr-1119-integ1 · S10b×S12 풀이) 작업 화면 진입 = S12 보기 칸 닫기 먼저 + S10b 안내 계기 — 두 조각 한 줄
-    expect(main).toContain('onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); noteViewEntryForReportNotice("work"); },');
-    expect(main).toContain('mo.observe(viewHost, { attributes: true, attributeFilter: ["hidden"] });');
+  it("창 전용 글(창 제목·확인)은 counsel.ts 에서도 사라졌다 · 켜기/끄기 단추 글은 남는다", () => {
+    const keys = Object.keys(AUTO_COPY);
+    expect(keys.includes("noticeTitle")).toBe(false);
+    expect(keys.includes("ok")).toBe(false);
+    expect([AUTO_COPY.turnOff, AUTO_COPY.turnOn]).toEqual(["자동 보고 끄기", "자동 보고 켜기"]);
   });
 });
+
+function autoNoticeSrcOk(): boolean {
+  return /export function autoNotice\(auto: boolean \| null\): string \{\s*return auto === false \? AUTO_COPY\.offNotice : REPORT_NOTICE;/.test(counselSrc);
+}
 
 describe("AG5n — 안내문 끝 문장 정본(DESIGN §8-3-1) · 단추 이름 = 자동 보고", () => {
   const pack = read("../../cysjavis-pack/bin/javis_counsel.py");
@@ -137,7 +134,7 @@ describe("AG5n — 안내문 끝 문장 정본(DESIGN §8-3-1) · 단추 이름 
     // (cysr-1119-s10b AG5n) 끝 문장 = DESIGN §8-3-1 정본 문자열 바이트 그대로(팩 HELP_NOTICE·모듈 설명과 같은 바이트 = 팩 시험) · 단추 이름 = 자동 보고.
     expect(REPORT_NOTICE.endsWith(NOTICE_TAIL)).toBe(true);
     expect(REPORT_NOTICE.includes("상담소")).toBe(false);
-    expect([AUTO_COPY.noticeTitle, AUTO_COPY.turnOff, AUTO_COPY.turnOn]).toEqual(["자동 보고 안내", "자동 보고 끄기", "자동 보고 켜기"]);
+    expect([AUTO_COPY.turnOff, AUTO_COPY.turnOn]).toEqual(["자동 보고 끄기", "자동 보고 켜기"]);
     expect(AUTO_COPY.offNotice).toBe("지금은 보내지 않습니다. 다시 켜려면 화면 설정 → ‘자동 보고’를 켜세요.");
   });
   it("원천 grep — 화면 글(counsel.ts 문자열·index.html 보이는 글)에 「상담소」 0 · 주석·옛 판 이행 설명은 제외(주석을 걷고 잰다)", () => {

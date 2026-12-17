@@ -4,11 +4,11 @@ import { describe, it, expect } from "bun:test";
 import { AUTO_COPY, REPORT_NOTICE, autoLine, autoNotice, autoToggle, parseAutoStatus } from "./counsel";
 
 describe("자동 보고 켜기/끄기 상태 판독(TICKET=cysr-1110-counsel-off · 1.1.19 이름 = 자동 보고)", () => {
-  it("auto 가 참/거짓일 때만 안다 · 안내는 켜짐이고 팩이 원할 때만", () => {
-    expect(parseAutoStatus({ auto: true, notice_seen: false, needs_notice: true })).toEqual({ auto: true, needsNotice: true });
-    expect(parseAutoStatus({ auto: false, needs_notice: true })).toEqual({ auto: false, needsNotice: false });
+  it("auto 가 참/거짓일 때만 안다 · (1.1.24) 안내 창 없음 — 옛 팩이 needs_notice 를 보내도 읽지 않는다", () => {
+    expect(parseAutoStatus({ auto: true, notice_seen: false, needs_notice: true })).toEqual({ auto: true });
+    expect(parseAutoStatus({ auto: false, needs_notice: true })).toEqual({ auto: false });
     for (const bad of [null, undefined, "x", { error: "no-python" }, { auto: "true" }]) {
-      expect(parseAutoStatus(bad)).toEqual({ auto: null, needsNotice: false });
+      expect(parseAutoStatus(bad)).toEqual({ auto: null });
     }
   });
   it("모를 때 단추 = 끄기(안전 쪽) · 줄 문구", () => {

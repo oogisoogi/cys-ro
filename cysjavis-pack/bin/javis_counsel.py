@@ -11,15 +11,17 @@
   facts          결정론 일일 사실 → `<설정>/counsel/facts.json`(원자 교체 · 못 잰 칸은 뺀다 · null 0 · `cutoff`·`since` = 오류 계수 창 `(since, cutoff]`)
   tick           미룬 지우기 → 신호 줄 정리(꺼짐이면 지우기) → 일일 사실(필요할 때) → help(스케줄 잡 `agora-counsel` · 30분 ·
                  잡 이름은 일정 원장·사용자 설정과 엮여 그대로) — 모든 기기가 갱신기 id(install_id)로 하루 신호 1통 + 일일 1통
-                 (id 없으면 안 보냄 · 끔이면 안 보냄 · 안내 창을 보기 전에는 안 보냄)
+                 (id 없으면 안 보냄 · 끔이면 안 보냄 · 1.1.24 = 안내 창 없음 — 켜짐이면 안내 표식과 무관하게 보낸다)
                  — 「cysr는 문제를 빨리 찾아 고치기 위해 하루 한 번 기기 상태(판 번호·운영체제·좌석 수와 종류·부서 수·
                  cysr를 켜 둔 시간)와 오류 기록(횟수·종류·생긴 시각·점검 결과와 항목 이름)을 개발팀에 보냅니다. 기기를 구분하는
                  무작위 번호가 함께 갑니다(사람 이름·파일·대화 내용은 보내지 않습니다). 끄려면 화면 설정 → ‘자동 보고’를 끄세요.」
 
-  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(화면 설정 「자동 보고」 줄 · 첫 안내 창)만 부르는 동사 셋:
-  auto-status    {auto, notice_seen, needs_notice} 한 줄 JSON
+  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(화면 설정 「자동 보고」 줄)만 부르는 동사 셋:
+  auto-status    {auto, notice_seen, needs_notice} 한 줄 JSON — 1.1.24: needs_notice 는 늘 false(칸 모양은 옛 앱 호환으로 그대로)
   auto-set on|off  「자동 보고 켜기/끄기」(1.1.19 = 화면 설정 한 줄) — 1.1.22 = 팩이 직접(옛 `agora counsel on|off` 와 같은 칸·순서)
-  notice-seen    안내문이 기기 화면에 떴다는 표식 — 이 표식 전에는 help 가 보내지 않는다
+  notice-seen    안내문이 기기 화면에 떴다는 표식 — 1.1.24: 보내기 관문이 아니다(옛 앱(≤1.1.23)이 부를 수 있어 동사만 남김)
+  ★1.1.24(TICKET=cysr-1124-testleak-1218 4번 · 박사님 12-18 「보고서 생성을 묻지 말고 백그라운드에서 자동으로」): 첫 안내 창을 없앴다 —
+    무엇을 보내는지는 화면 설정 「자동 보고」 줄의 설명문과 발행 노트가 알린다 · 끈 기기는 그대로 꺼짐(이 판은 설정을 쓰지 않는다).
 
 ★언제나 exit 0 · stdout 무출력(위 앱 동사 셋만 JSON 한 줄) — 훅·preflight·cys-dept·Rust 업데이트 경로가 부르므로 이 도구의
   실패가 호출자를 바꾸면 안 된다. 결과는 `<설정>/counsel/tick.log`(JSON 줄 · 256KB 넘으면 `.1`)에만 남긴다.
@@ -1287,7 +1289,8 @@ def _apply_signal_outcome(cfg, st, pend, code, err, today, fresh):
 def _help_report_locked(cfg, now=None):
     """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
     (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
-    off(끔) · notice-pending(안내 전) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
+    off(끔) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
+    ★1.1.24(4번): 안내 표식 관문(notice-pending)을 뺐다 — 켜짐이면 표식 없이도 보낸다(끔·지우기 표식·읽기 실패 관문은 그대로).
     ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0).
     ★1.1.22(cysr-help-retry-pin-1202): 신호 = _signal_step(보낸 문서 박기) · 장부 읽기 실패 = 신호 단계 건너뜀 + 이 판 장부 쓰기 0."""
     try:
@@ -1300,8 +1303,6 @@ def _help_report_locked(cfg, now=None):
         if gate == "purge":
             _drop_pending_when_off(cfg)
             return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
-        if not notice_seen(cfg):
-            return "notice-pending"            # 안내문이 아직 이 기기 화면에 안 떴다(앱 첫 안내 창 · cysr-1110-counsel-off) — 로그 0
         iid = read_install_id()
         if iid is None:
             return "no-id"                     # 로그 0 — 30분마다 같은 줄이 쌓일 뿐이다
@@ -1346,11 +1347,11 @@ def _help_report_locked(cfg, now=None):
 
 # ── 앱 단추 — 「상담소 끄기/켜기」·첫 안내(1.1.10 · TICKET=cysr-1110-counsel-off) ─────────────────────────
 # 앱은 아고라 설정을 직접 쓰지 않는다 — 이 동사들만 부른다(설정 파일 꼴의 주인 = 아고라 클라이언트 · 팩은 그 클라이언트를 부른다).
-NOTICE_FILE = "help-notice.json"       # {shown, notice, notice_version} — 앱이 안내문을 화면에 띄운 뒤 남긴다 · 없음·깨짐 = 안 뜸(help 가 보내지 않는다)
+NOTICE_FILE = "help-notice.json"       # {shown, notice, notice_version} — 옛 앱(≤1.1.23)이 안내 창을 띄운 뒤 남긴다 · 1.1.24 = 보내기 관문 아님(기록만)
 NOTICE_VERSION = 3                     # 안내문 판 — 1 = 2026-10-22 원문(「판번·운영체제·오류 횟수만」) · 2 = 11-12 보내는 칸에 맞춘 글 ·
                                        #   3 = 1.1.19 끝 문장(「화면 설정 → ‘자동 보고’」 · cysr-1119-s10b AG5n · DESIGN §8-3-1)
-                                       #   (TICKET=cysr-counsel-notice ⑤) · 본 판이 이보다 낮으면 앱이 고친 안내를 한 번 더 띄운다(needs_notice) ·
-                                       #   ★다시 띄우는 동안에도 보내기는 막지 않는다(help 게이트 = 아무 판이든 본 적 있음 · 이미 보내던 것을 끊지 않는다)
+                                       #   (TICKET=cysr-counsel-notice ⑤) · ~1.1.23: 본 판이 이보다 낮으면 앱이 고친 안내를 한 번 더 띄웠다(needs_notice) ·
+                                       #   ★1.1.24: 창 없음 · 보내기 관문 없음 — 이 값은 옛 앱이 남기는 표식(mark_notice_seen)에 적히기만 한다
 
 
 def notice_seen_version(cfg):
@@ -1364,10 +1365,6 @@ def notice_seen_version(cfg):
         return 0
     v = doc.get("notice_version", 1)
     return v if type(v) is int and v >= 1 else 1
-
-
-def notice_seen(cfg):
-    return notice_seen_version(cfg) > 0
 
 
 def mark_notice_seen(cfg, now=None):
@@ -1386,12 +1383,9 @@ def mark_notice_seen(cfg, now=None):
 
 
 def auto_status(cfg):
-    """needs_notice = help 가 보낼 기기(켬)인데 지금 판 안내가 아직 안 떴다(옛 판만 본 기기 포함 · ⑤).
-    ★1.1.22(cysr-1122-agora-path-1202): 「가입 없음」 조건을 지웠다 — 가입했던 기기도 이제 help 로 보내므로 안내를 한 번 본다
-      (안 지우면 그 기기는 안내 창이 영영 안 떠 help 가 notice-pending 으로 영영 안 보낸다 · 관문 면제 없음)."""
-    on = auto_enabled(cfg)
-    seen_v = notice_seen_version(cfg)
-    return {"auto": on, "notice_seen": seen_v > 0, "needs_notice": on and seen_v < NOTICE_VERSION}
+    """{auto, notice_seen, needs_notice} — ★1.1.24(4번): 안내 창 없음 → needs_notice 는 늘 false.
+    칸 모양은 그대로 둔다 — 옛 앱(≤1.1.23)은 needs_notice 가 참일 때만 창을 띄우므로 새 팩을 만나면 창이 뜨지 않는다(섞인 판 오류 0)."""
+    return {"auto": auto_enabled(cfg), "notice_seen": notice_seen_version(cfg) > 0, "needs_notice": False}
 
 
 # ── 신호 줄 정리·끄기 — 1.1.21 까지 동봉 아고라 클라이언트(collector.py 0.1.14)가 하던 일을 같은 규칙으로 옮겼다 ─────────────

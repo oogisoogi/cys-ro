@@ -12,10 +12,10 @@ export const REPORT_NOTICE =
   "끄려면 화면 설정 → ‘자동 보고’를 끄세요.";
 
 // ★(cysr-1119-s10b AG5n · DESIGN §8-3-1 · D-03) 1.1.19 = 「상담소」 단추가 없어지고 「자동 보고」 켜기/끄기가 화면 설정 한 줄로 옮겨 갔다 —
-//   안내문 끝 문장·창 제목·두 단추 이름·꺼짐 안내를 그 자리 이름에 맞췄다(팩 NOTICE_VERSION 3 → 판 2 를 본 미가입 기기에 한 번 더 뜬다).
+//   안내문 끝 문장·두 단추 이름·꺼짐 안내를 그 자리 이름에 맞췄다.
+// ★(1.1.24 · TICKET=cysr-1124-testleak-1218 4번 · 박사님 12-18 「보고서 생성을 묻지 말고 백그라운드에서 자동으로」) 첫 안내 창을 없앴다 —
+//   창 제목·확인 글도 함께 뺐다. 무엇을 보내는지 = 화면 설정 「자동 보고」 줄의 설명문(autoNotice · REPORT_NOTICE)과 발행 노트.
 export const AUTO_COPY = {
-  noticeTitle: "자동 보고 안내",
-  ok: "확인",
   turnOff: "자동 보고 끄기",
   turnOn: "자동 보고 켜기",
   on: "자동 보고: 켜짐",
@@ -28,12 +28,12 @@ export const AUTO_COPY = {
   offNotice: "지금은 보내지 않습니다. 다시 켜려면 화면 설정 → ‘자동 보고’를 켜세요.",
 } as const;
 
-/** Rust `counsel_auto_status`·`counsel_auto_set` 결과 판독 — auto 가 참/거짓이 아니면 모름(null). 안내 = 켜짐이고 팩이 원할 때만. */
-export type AutoStatus = { auto: boolean | null; needsNotice: boolean };
+/** Rust `counsel_auto_status`·`counsel_auto_set` 결과 판독 — auto 가 참/거짓이 아니면 모름(null).
+ *  (1.1.24) 옛 팩(≤1.1.23)이 보내는 needs_notice 는 읽지 않는다 — 안내 창이 없다. */
+export type AutoStatus = { auto: boolean | null };
 export function parseAutoStatus(res: unknown): AutoStatus {
   const r = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
-  const auto = typeof r.auto === "boolean" ? r.auto : null;
-  return { auto, needsNotice: auto === true && r.needs_notice === true };
+  return { auto: typeof r.auto === "boolean" ? r.auto : null };
 }
 
 export function autoLine(auto: boolean | null): string {

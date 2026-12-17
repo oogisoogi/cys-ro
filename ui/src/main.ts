@@ -174,15 +174,14 @@ import {
   type SurfaceLike,
 } from "./wsusage";
 import { masterAccountKey, seatKeyIsBase, type MasterMarkerLike } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
-// (1.1.19 · cysr-1119-s10b AG4·AG5) 상담소 창·배지·아고라 단추는 화면에서 뺐다 — 남은 것 = 「자동 보고」 켜기/끄기 줄(화면 설정) · 첫 안내 창.
+// (1.1.19 · cysr-1119-s10b AG4·AG5) 상담소 창·배지·아고라 단추는 화면에서 뺐다 — 남은 것 = 「자동 보고」 켜기/끄기 줄(화면 설정).
+//   (1.1.24 · cysr-1124-testleak-1218 4번) 첫 안내 창도 뺐다.
 import {
   AUTO_COPY,
-  REPORT_NOTICE,
   autoLine,
   autoNotice,
   autoToggle,
   parseAutoStatus,
-  type AutoStatus,
 } from "./counsel";
 import {
   ACCEPT_ATTR,
@@ -11391,7 +11390,7 @@ async function start() {
   // 여기까지 왔으면 저장본을 읽어 본 것이다(내용이 없거나 손상이어도 '읽었다'는 사실은 같다) —
   // 이제부터의 저장은 사용자의 배치를 덮는 것이 아니라 그 배치를 갱신하는 것이다.
   layoutLoaded = true;
-  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); noteViewEntryForReportNotice("work"); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000) }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
+  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000) }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
   for (const ws of workspaces) ws.socket = ws.socket ?? undefined; // 하위호환 마이그레이션(기본 데몬)
   // socket 1:1 수렴 + id 중복 제거(중복 탭 증식 차단) — 복원 적재 직후 단일 게이트.
   workspaces = normalizeWorkspaces(workspaces);
@@ -12390,60 +12389,12 @@ const FEEDBACK_FLUSH_MS = 10 * 60_000;
 setTimeout(() => void invoke("feedback_flush").catch(() => {}), 30_000);
 setInterval(() => void invoke("feedback_flush").catch(() => {}), FEEDBACK_FLUSH_MS);
 
-// ---------- 「자동 보고」 첫 안내(TICKET=cysr-1110-counsel-off ⓑ → 1.1.19 · cysr-1119-s10b AG5 · DESIGN §8-3) ----------
-// ★(1.1.19) 상단 「상담소」 창·45초 배지·「아고라」 단추·30분 반복 확인은 화면에서 뺐다(AG4·AG5). 남은 것 둘:
-//   ① 「자동 보고」 켜기/끄기 = 화면 설정 한 줄(screenSettingsAutoRow · Rust counsel_auto_set → 팩 javis_counsel.py auto-set 그대로 = 1.1.18 set_auto)
-//   ② 첫 안내 창 — 하루 1통을 보내기 전에 안내문을 한 번 띄운다. 팩은 「봤음」 표식(counsel_notice_seen) 전에는 보내지 않는다.
-//      「자동 보고 끄기」를 눌렀으면 꺼진 것이 확인된 뒤에만 표식을 남긴다(못 껐으면 표식 0 → 보내지 않은 채 다음 확인 때 다시 묻는다).
-//      Escape·바깥 클릭 = 「확인」(끄기는 명시 클릭으로만).
-// ★(D-11) 확인 계기 = 앱이 뜬 뒤 5초 1회 + 화면 설정을 열 때(자동 보고 줄이 읽은 상태를 그대로 넘김) + 대화 화면·작업 화면 첫 진입마다 1회.
-//   반복 타이머 0 — 30분 반복을 지운 뒤 첫 확인이 실패한 기기가 앱을 다시 켤 때까지 안내를 못 보는 길을 이 계기들이 막는다.
-const REPORT_NOTICE_FIRST_MS = 5_000;
-let reportNoticeOpen = false;
-async function maybeShowReportNotice(known?: AutoStatus) {
-  if (reportNoticeOpen) return;
-  let st = known;
-  if (st === undefined) {
-    try {
-      st = parseAutoStatus(await invoke("counsel_auto_status"));
-    } catch {
-      return;
-    }
-  }
-  if (!st.needsNotice) return;
-  reportNoticeOpen = true;
-  try {
-    if (await confirmModal(AUTO_COPY.noticeTitle, REPORT_NOTICE, AUTO_COPY.turnOff, AUTO_COPY.ok)) {
-      let res: unknown = null;
-      try {
-        res = await invoke("counsel_auto_set", { on: false });
-      } catch {}
-      if (parseAutoStatus(res).auto !== false) return;
-    }
-    await invoke("counsel_notice_seen").catch(() => {});
-  } finally {
-    reportNoticeOpen = false;
-  }
-}
-setTimeout(() => void maybeShowReportNotice(), REPORT_NOTICE_FIRST_MS);
-// (D-11) 화면 첫 진입 — 대화 화면(#view-host 가 처음 보일 때) · 작업 화면(숨김 → 보임 첫 번 = bootViews onWorkShown). 화면마다 실행당 1회.
-const reportNoticeViewsSeen = new Set<"chat" | "work">();
-function noteViewEntryForReportNotice(view: "chat" | "work") {
-  if (reportNoticeViewsSeen.has(view)) return;
-  reportNoticeViewsSeen.add(view);
-  void maybeShowReportNotice();
-}
-{
-  const viewHost = document.getElementById("view-host");
-  if (viewHost) {
-    const mo = new MutationObserver(() => {
-      if (viewHost.hidden) return;
-      mo.disconnect();
-      noteViewEntryForReportNotice("chat");
-    });
-    mo.observe(viewHost, { attributes: true, attributeFilter: ["hidden"] });
-  }
-}
+// ---------- 「자동 보고」(TICKET=cysr-1110-counsel-off ⓑ → 1.1.19 · cysr-1119-s10b AG5 · DESIGN §8-3 → 1.1.24) ----------
+// ★(1.1.19) 상단 「상담소」 창·45초 배지·「아고라」 단추·30분 반복 확인은 화면에서 뺐다(AG4·AG5).
+// ★(1.1.24 · TICKET=cysr-1124-testleak-1218 4번 · 박사님 12-18 「1.1.23부터는 보고서 생성을 묻지 말고 백그라운드에서 자동으로 실행하게 하라.」)
+//   첫 안내 창(「자동 보고 안내」 · 계기 = 앱 뜬 뒤 5초 · 화면 설정 열 때 · 대화/작업 화면 첫 진입)을 뺐다 — 팩은 「봤음」 표식 없이 켜짐이면 보낸다.
+//   남은 것 = 「자동 보고」 켜기/끄기 = 화면 설정 한 줄(screenSettingsAutoRow · Rust counsel_auto_set → 팩 javis_counsel.py auto-set) ·
+//   무엇을 보내는지 = 그 줄의 설명문(툴팁 · autoNotice). 끈 기기는 그대로 꺼짐(앱은 켜지 않는다).
 // 「자동 보고」 줄(화면 설정) — 상태 읽기 = 화면 설정을 열 때만(줄을 만들 때 1회) · 단추 = 지금 상태의 반대(모를 때는 끄기 = 보내지 않는 쪽).
 //   켜기 실패 = 1.1.18 글 AUTO_COPY.notTurnedOn · 안내문(개인정보) = 줄 툴팁(꺼짐이면 「다시 켜려면」).
 async function loadReportAutoRow(row: HTMLElement, state: HTMLElement, btn: HTMLButtonElement, next?: boolean) {
@@ -12464,7 +12415,6 @@ async function loadReportAutoRow(row: HTMLElement, state: HTMLElement, btn: HTML
   btn.textContent = t.label;
   btn.disabled = false;
   btn.onclick = () => void loadReportAutoRow(row, state, btn, t.next);
-  if (next === undefined) void maybeShowReportNotice(st); // (D-11) 화면 설정을 열 때 — 방금 읽은 상태로(두 번 묻지 않는다)
 }
 // 멀티마스터 F4 + ＋부서 자동화(패치5): 새 부서(독립 데몬) workspace 런칭. 부서 번호는 백엔드가 확정.
 const deptBtn = document.getElementById("btn-ws-dept") as HTMLButtonElement | null;

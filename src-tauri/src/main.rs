@@ -9359,7 +9359,7 @@ fn main() {
             // (1.1.19 · cysr-1119-s10b AG4·AG5 · D-13) counsel_room_list · counsel_unread · open_agora_window = 상담소·아고라 화면과 함께 삭제
             counsel::counsel_auto_status,
             counsel::counsel_auto_set,
-            counsel::counsel_notice_seen,
+            // (1.1.24 · cysr-1124-testleak-1218 4번) counsel_notice_seen = 첫 안내 창과 함께 삭제
             // ★U6(원작자 0.14.41) 피드백 1단계 명령 12개는 1.1.8 병합에서 **등록하지 않는다**(휴면 · 결정 대기 T3) —
             //   화면에 배선된 판은 위 우리 「피드백」 명령(2단계 업로드 · D-19 동등 = 우리 유지)이고, 원작자 코드·시험은
             //   feedback.rs 의 하위 모듈 `u6_local_bundle` 에 명령 표지 없이 보존돼 있다(같은 이름 feedback_submit·feedback_discard 충돌).

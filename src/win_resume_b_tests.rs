@@ -148,3 +148,14 @@ fn n3_launch_line_residue_after_clear() {
     let clr = fn_body(prod(), "fn clear_launch_line(");
     assert!(clr.contains(r#"["C-u", "Escape"]"#), "C-u 가 먼저여야(N4)");
 }
+
+/// ★(codex 1R MAJOR 1) 데몬이 「논리 줄 앞이 그리드 밖으로 잘림」 이라 하면 꼬리만 맞는 관측은 훼손이 아니라 「아직 모름」(= 아직 없음 쪽 ·
+/// 상한 뒤 종전대로 Return). 보낸 줄 전체가 보이면 잘림이어도 온전.
+#[test]
+fn m1_clipped_observation_is_not_mangled() {
+    use LaunchLineVerdict::*;
+    let tail_only: String = SENT.chars().skip(5).collect();
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true), Absent, "잘린 관측을 훼손으로 갈랐다");
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false), Mangled, "대조군: 잘림 아님이면 훼손");
+    assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true), Intact);
+}

@@ -17147,10 +17147,19 @@ enum LaunchLineVerdict {
 
 /// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
 fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
+    launch_line_verdict_observed(cursor_left, launch_line, false)
+}
+
+/// ★(codex 1R MAJOR 1) 위 + 데몬 잘림 표지(`cursor_left_clipped`). 잘린 관측(논리 줄 앞이 그리드 밖)에서 보낸 줄 전체가 안 보이면
+/// 훼손이 아니라 **아직 모름 = 아직 없음 쪽**(지우지 않고 기다리다 상한 뒤 종전대로 Return). 잘림이어도 전체가 보이면 온전.
+fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool) -> LaunchLineVerdict {
     let left = cursor_left.trim_end();
     let line = launch_line.trim();
     if line.is_empty() || left.ends_with(line) {
         return LaunchLineVerdict::Intact;
+    }
+    if clipped {
+        return LaunchLineVerdict::Absent;
     }
     let n = line.chars().count();
     let tail: String = line.chars().skip(n.saturating_sub(16)).collect();
@@ -17175,7 +17184,9 @@ fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), S
     loop {
         let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
         let Some(left) = r["cursor_left"].as_str() else { return Ok(()) }; // 옛 데몬 = 종전
-        match launch_line_verdict(left, launch_line) {
+        // ★(codex 1R MAJOR 1) 잘림 표지 — 없으면(이 칸 이전 데몬) 잘림 아님으로 본다(종전 판정)
+        let clipped = r["cursor_left_clipped"].as_bool().unwrap_or(false);
+        match launch_line_verdict_observed(left, launch_line, clipped) {
             LaunchLineVerdict::Intact => return Ok(()),
             LaunchLineVerdict::Absent => {
                 if std::time::Instant::now() >= deadline {

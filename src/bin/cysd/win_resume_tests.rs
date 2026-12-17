@@ -55,3 +55,28 @@ fn f5_only_the_cursor_logical_line() {
     let p = screen_after(5, 80, b"Loading profile...\r\nPS C:\\> cla");
     assert_eq!(crate::governance::cursor_left_text(p.screen()), "PS C:\\> cla");
 }
+
+/// ★(codex 1R MAJOR 1) 기동 줄이 화면 높이를 넘으면 논리 줄 앞이 스크롤백으로 밀린다 — 커서 왼쪽 재료는 꼬리뿐이므로
+/// 「잘림」 표지를 함께 준다(클라이언트가 훼손으로 오판해 지우고 Return 0 으로 끝내지 않게).
+#[test]
+fn m1_logical_line_clipped_above_the_grid_is_flagged() {
+    let mut p = vt100::Parser::new(3, 20, 100);
+    p.process(b"PS C:\\> ");
+    p.process(LAUNCH.as_bytes());
+    p.process(b" --model claude-opus-x-long-tail");
+    let (left, clipped) = crate::governance::cursor_left_view(p.screen());
+    assert!(!left.starts_with("PS C:\\>"), "전제: 앞이 그리드 밖으로 밀렸다 {left:?}");
+    assert!(clipped, "앞이 잘린 논리 줄을 온전한 관측으로 냈다: {left:?}");
+}
+
+/// 잘림 표지의 음성 대조: 앞선 출력이 스크롤됐어도 논리 줄이 그리드 안에서 시작하면 잘림 아님 · 새 화면도 잘림 아님.
+#[test]
+fn m1_line_starting_inside_the_grid_is_not_clipped() {
+    let mut p = vt100::Parser::new(3, 40, 100);
+    p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nPS C:\\> cla");
+    let (left, clipped) = crate::governance::cursor_left_view(p.screen());
+    assert_eq!(left, "PS C:\\> cla");
+    assert!(!clipped, "그리드 안에서 시작한 줄을 잘림으로 냈다");
+    let p2 = screen_after(5, 120, format!("% {LAUNCH}").as_bytes());
+    assert!(!crate::governance::cursor_left_view(p2.screen()).1);
+}

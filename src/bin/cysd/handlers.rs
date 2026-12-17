@@ -9864,7 +9864,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // Accurate visible screen, reconstructed by the vt100 grid.
                 let p = surface.parser.lock().unwrap_or_else(|e| e.into_inner());
                 layout_text = Some(crate::governance::screen_rows_text(p.screen()));
-                cursor_left = Some(crate::governance::cursor_left_text(p.screen()));
+                cursor_left = Some(crate::governance::cursor_left_view(p.screen()));
                 (p.screen().contents(), "grid")
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
@@ -9875,8 +9875,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if let Some(layout_text) = layout_text {
                 result["layout_text"] = json!(layout_text);
             }
-            if let Some(cursor_left) = cursor_left {
+            if let Some((cursor_left, clipped)) = cursor_left {
                 result["cursor_left"] = json!(cursor_left);
+                // ★(codex 1R MAJOR 1) 논리 줄 앞이 그리드 밖으로 잘렸는가 — 참이면 `cursor_left` 는 꼬리뿐(관측 불완전)
+                result["cursor_left_clipped"] = json!(clipped);
             }
             Reply::Single(ok_response(&id, result))
         }

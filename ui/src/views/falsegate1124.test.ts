@@ -43,6 +43,8 @@ describe("㉢ 첫 기동 관문 창을 본 적 없는 표지에는 「처음 켜
       expect(b!.key).toBe("gate");
       expect(b!.title).not.toContain("처음 켜지며");
       expect(b!.body).not.toContain("답해 주세요");
+      expect(b!.body).not.toContain("저절로"); // master#16e4baf5: 옛 표지 모름·fresh 는 데몬이 안 풂 — 약속하지 않는다
+      expect(b!.body).toContain("작업 화면의 마스터 창에 바로 써 주세요"); // 벗어날 길
       expect(b!.buttons).toEqual(["work"]);
     });
   }

@@ -131,16 +131,26 @@ fn seat_legacy_continuity(s: &crate::state::Surface) -> (Continuity, &'static st
     (c, why)
 }
 
-/// 안 푼 옛 표지의 이벤트를 표지당 한 번만(좌석 · since) — 틱마다 되풀이 0(master#b549bf50 조건 2).
-fn held_once(sid: u64, since: f64) -> bool {
-    use std::collections::HashSet;
+/// 안 푼 옛 표지 기억(좌석 · since → 판정) — 이벤트는 표지당 한 번(틱마다 되풀이 0 · master#b549bf50 조건 2) ·
+/// 새 대화 확인(fresh)은 다시 읽지 않는다(기록이 그 뒤에 앞선 시각을 얻을 수 없다 · master#16e4baf5) · 모름은 다음 틱에 다시 본다.
+fn held_memo() -> std::sync::MutexGuard<'static, std::collections::HashMap<(u64, u64), Continuity>> {
     use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-    let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() > 4096 {
-        seen.clear(); // 상한(좌석·표지 수는 작다 — 넘치면 한 번 더 알리는 쪽으로)
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<(u64, u64), Continuity>>> = OnceLock::new();
+    let mut m = SEEN.get_or_init(|| Mutex::new(Default::default())).lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 4096 {
+        m.clear(); // 상한(좌석·표지 수는 작다 — 넘치면 한 번 더 알리는 쪽으로)
     }
-    seen.insert((sid, since.to_bits()))
+    m
+}
+
+/// 처음 안 푼 표지면 참(이벤트를 낼 차례) — 판정을 기억한다.
+fn held_once(sid: u64, since: f64, c: Continuity) -> bool {
+    held_memo().insert((sid, since.to_bits()), c).is_none()
+}
+
+/// 이 표지를 이미 새 대화로 확인했는가(다시 읽지 않는다).
+fn held_fresh(sid: u64, since: f64) -> bool {
+    held_memo().get(&(sid, since.to_bits())) == Some(&Continuity::Fresh)
 }
 
 /// 판정 때 본 표지 한 벌(관문 id · since · 복원 지시) — 회수는 이 셋이 그대로일 때만(codex 3R major).
@@ -191,9 +201,12 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
         // 옛 판 표지(master#b549bf50 결정 B'): 이어짐 **양성 증거**(세션 기록에 좌석 탄생 앞선 기록)가 있을 때만 푼다 ·
         //   새 대화 확인·모름 = 1.1.23 처럼 남김(전문 없는 master 를 정상처럼 보이게 하지 않는다 · 벗어날 길 = 작업 화면 직접 입력) · 이벤트 1줄.
         let legacy = if snap.gate == cys::GATE_ID_INPUT_NOT_READY {
+            if held_fresh(s.id, snap.since) {
+                continue;
+            }
             let (c, why) = seat_legacy_continuity(&s);
             if c != Continuity::Continued {
-                if held_once(s.id, snap.since) {
+                if held_once(s.id, snap.since, c) {
                     daemon.bus.publish(
                         "surface.gate_release_held",
                         "status",
@@ -639,6 +652,44 @@ mod tests {
         assert_eq!(held[0]["legacy_mark"], json!("unknown"));
         assert_eq!(held[0]["why"], json!("no_registered_transcript"));
         assert_eq!(held[0]["gate"], json!(cys::GATE_ID_INPUT_NOT_READY));
+    }
+
+    /// master#16e4baf5 2: 새 대화로 확인한 옛 표지는 다시 읽지 않는다(그 뒤 기록이 바뀌어도 그대로) · 모름은 다음 틱에 다시 본다(이어짐 증거가 생기면 푼다).
+    #[cfg(unix)]
+    #[test]
+    fn fresh_held_mark_is_not_reread_but_unknown_is() {
+        let dir = std::env::temp_dir().join(format!("cys-gr-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |name: &str, ts: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("{{\"type\":\"user\",\"timestamp\":\"{ts}\"}}\n")).unwrap();
+            p.display().to_string()
+        };
+        // fresh → 다시 안 읽음
+        let d = drill_daemon("reread-fresh");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        let f = rec("fresh.jsonl", "2099-01-01T00:00:00Z");
+        *m.registered_transcript.lock().unwrap() = Some(f.clone());
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, None);
+        tick(&d);
+        assert!(m.gate_pending_wire().is_object());
+        std::fs::write(&f, "{\"type\":\"user\",\"timestamp\":\"2001-01-01T00:00:00Z\"}\n").unwrap();
+        tick(&d);
+        assert!(m.gate_pending_wire().is_object(), "새 대화로 확인한 표지를 다시 읽어 풀었다");
+        // 모름 → 다음 틱에 이어짐 증거가 생기면 푼다
+        let d2 = drill_daemon("reread-unknown");
+        let m2 = seat(&d2, "master");
+        alive(&m2);
+        paint(&m2, &win_fixture("--- 화면 꼬리 A"));
+        mark(&m2, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 7.0, None);
+        tick(&d2);
+        assert!(m2.gate_pending_wire().is_object(), "모름인데 풀었다");
+        *m2.registered_transcript.lock().unwrap() = Some(rec("cont.jsonl", "2001-01-01T00:00:00Z"));
+        tick(&d2);
+        assert!(m2.gate_pending_wire().is_null(), "모름 뒤 이어짐 증거가 생겼는데 안 풀었다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// codex 2R minor: 큐가 가득이어도 같은 지시가 이미 큐에 있으면(넣을 것 없음) 푼다.

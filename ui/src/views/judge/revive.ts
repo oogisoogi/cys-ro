@@ -338,8 +338,8 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
     case "rest":
       break;
   }
-  // (1.1.24 ㉢) 입력창 대기 표지 = 처음 켜짐도 아니고 사람이 답할 창도 없다 — 사실대로(데몬이 준비를 보면 스스로 풀고 붙잡힌 말이 나간다).
-  if (sit.kind === "gate" && sit.waiting === "input") return { key: "gate", tone: "wait", title: "마스터 입력창이 준비되기를 기다려요.", body: "준비되면 보낸 말이 저절로 전해져요. 급하면 작업 화면의 마스터 창에 바로 쓰셔도 돼요.", buttons: ["work"] };
+  // (1.1.24 ㉢) 입력창 대기 표지 = 처음 켜짐도 아니고 사람이 답할 창도 없다 — 사실대로. 「저절로」 는 약속하지 않는다(옛 표지 모름·새 대화 확인은 데몬이 안 풂 · master#16e4baf5).
+  if (sit.kind === "gate" && sit.waiting === "input") return { key: "gate", tone: "wait", title: "마스터 입력창이 준비되기를 기다려요.", body: "입력창이 준비되면 보낸 말이 전해져요. 오래 그대로면 작업 화면의 마스터 창에 바로 써 주세요.", buttons: ["work"] };
   if (sit.kind === "gate") return { key: "gate", tone: "wait", title: "마스터가 처음 켜지며 확인을 기다려요.", body: "작업 화면의 마스터 창에서 답해 주세요.", buttons: ["gate_answer"] };
   if (sit.kind === "login" || sit.kind === "limited") return stallBand(sit, now);
   if (sit.kind === "idle") return { key: "idle", tone: "err", title: "마스터가 한동안 조용해요.", body: "보낸 말은 깨어나면 차례대로 전달돼요.", buttons: ["wake"] };

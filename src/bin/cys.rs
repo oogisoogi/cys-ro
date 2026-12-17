@@ -26954,23 +26954,31 @@ impl CycleReserve {
     fn bind_arrival(&mut self, sid: u64) {
         let (Some(p), Some(f), true) = (self.path.clone(), self.facts.clone(), self.kept) else { return };
         let from = f.from_conversation.clone();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
-        let mut to = None;
-        if from.is_some() {
-            while std::time::Instant::now() < deadline {
-                if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
-                    if Some(&c) != from.as_ref() {
-                        to = Some(c);
-                        break;
+        // ★(codex A-5R MAJOR 1) 상한은 **벽시계**로 지킨다 — 관측(identify·surface.list RPC)은 따로 도는 스레드에서 하고, 여기서는 채널을 상한까지만 기다린다
+        //   (RPC 가 무응답 상한 40초·무제한으로 걸려도 재주입·quiescing 해제가 늦지 않게 · 남은 스레드는 결과를 버린다).
+        let to = from.clone().and_then(|from| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
+            std::thread::spawn(move || {
+                while std::time::Instant::now() < deadline {
+                    if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
+                        if c != from {
+                            let _ = tx.send(c);
+                            return;
+                        }
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-        }
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS)).ok()
+        });
         let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
         if !bound {
-            eprintln!("[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — 예약 삭제(임무 대장 대화 칸은 따라가지 않음 · 거절 쪽)");
-            let _ = std::fs::remove_file(&p);
+            let removed = std::fs::remove_file(&p).is_ok() || !p.exists();
+            eprintln!(
+                "[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
+                if removed { "예약 삭제" } else { "예약 삭제 실패 · 파일 남음" } // ★(codex A-5R MINOR) 고지 = 실제 상태
+            );
             self.path = None;
         }
     }

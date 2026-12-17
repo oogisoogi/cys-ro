@@ -143,12 +143,13 @@ export function emptySeatEvidence(m: MasterRow | null | undefined): boolean {
 /** (1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢) 표지가 「첫 기동 관문 창」 이 아니라 **claude 입력창 대기**인가(순수).
  *  부트가 30초 안에 빈 입력창을 못 봐 찍은 표지(claude_input_not_ready) — 이어진 대화(되살리기)에서 생긴다(윈 1.1.23 16:19: 쌓인 글을 처리하던 master).
  *  데몬이 준비된 입력창을 보면 스스로 지운다(cysd gate_release). 30분 뒤 wire 는 gate_pending_stale 이고 원래 id 는 stale_of 에 있다 — 없으면(옛 데몬) 모름 = 아님. */
-export const GATE_INPUT_WAIT = "claude_input_not_ready";
+export const GATE_INPUT_WAIT = "claude_input_not_ready"; // 옛 판(1.1.22·1.1.23) 표지 — 데몬이 푼다(lib GATE_LEGACY_INPUT_NOT_READY_RELEASABLE = 참 · 바꾸면 여기도)
+export const GATE_INPUT_WAIT_RESUMED = "claude_input_not_ready_resumed"; // 새 판 · 이어진 대화(codex 3R) · `_fresh`(새 대화)는 데몬이 안 풂 = 종전 문구
 export function gateIsInputWait(gp: unknown): boolean {
   if (!gp || typeof gp !== "object") return false;
   const g = gp as { gate?: unknown; stale_of?: unknown };
   const id = g.gate === "gate_pending_stale" ? g.stale_of : g.gate;
-  return id === GATE_INPUT_WAIT;
+  return id === GATE_INPUT_WAIT || id === GATE_INPUT_WAIT_RESUMED;
 }
 
 /** 지금 마스터 사정 하나(순수). 조건마다 한 줄 = 뮤턴트 시험 단위. */

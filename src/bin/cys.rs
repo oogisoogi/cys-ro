@@ -18976,7 +18976,8 @@ fn boot_agent_on_surface(
         gate_close_override,
         since_line,
         followup,
-        resume,
+        // codex 3R: 요청이 아니라 실제 이어짐(세션 없음·파일 없음이면 새 대화로 떨어진다 · 그때 지침도 전문이다).
+        effective_resume,
     )
 }
 
@@ -19027,13 +19028,12 @@ fn record_boot_submit(sid: u64, state: SubmitProbe, resubmitted: bool) {
 /// claude 입력창 대기 상한(초) — 근거는 호출부 주석(2-b).
 const BUDGET_INPUT_READY_SECS: u64 = 30;
 /// 입력창 미실측으로 주입을 보류한 좌석의 관문 id(표식·처방에 실린다).
-const GATE_ID_INPUT_NOT_READY: &str = cys::GATE_ID_INPUT_NOT_READY;
 
 /// 입력창 미실측 표지의 관문 id(순수) — 이어진 대화(`--resume`)면 데몬이 준비된 입력창을 보고 풀 수 있는 id,
 /// 새 대화면 `_fresh`(전문이 안 들어간 좌석 · 데몬이 풀지 않음 · cysd gate_release · codex 2R BLOCK).
 fn input_not_ready_gate_id(continued: bool) -> &'static str {
     if continued {
-        GATE_ID_INPUT_NOT_READY
+        cys::GATE_ID_INPUT_NOT_READY_RESUMED
     } else {
         cys::GATE_ID_INPUT_NOT_READY_FRESH
     }
@@ -34201,11 +34201,14 @@ mod tests {
     /// 데몬(cysd gate_release)은 이어진 대화 표지만 푼다(새 대화 = 전문 미주입 · 데몬이 대신할 수 없음). 부트 경로는 `resume` 을 넘긴다.
     #[test]
     fn input_not_ready_gate_id_separates_continued_from_fresh_seats() {
-        assert_eq!(input_not_ready_gate_id(true), cys::GATE_ID_INPUT_NOT_READY);
+        // codex 3R: 새 판 표지는 양성 증거를 남긴다 — 이어진 대화 = _resumed · 새 대화 = _fresh(옛 판 표지 claude_input_not_ready 와 구별).
+        assert_eq!(input_not_ready_gate_id(true), cys::GATE_ID_INPUT_NOT_READY_RESUMED);
         assert_eq!(input_not_ready_gate_id(false), cys::GATE_ID_INPUT_NOT_READY_FRESH);
+        assert_ne!(cys::GATE_ID_INPUT_NOT_READY_RESUMED, cys::GATE_ID_INPUT_NOT_READY, "새 판 이어짐 표지가 옛 판 모호 표지와 같은 id");
         let src = include_str!("cys.rs");
         let boot = refl_fn_body(src, "boot_agent_on_surface");
-        assert!(boot.contains("        followup,\n        resume,\n    )"), "부트 경로가 이어진 대화 여부(resume)를 주입 절반에 넘기지 않는다");
+        // codex 3R BLOCK: 요청값 resume 이 아니라 **실제로 이어졌는가**(세션 없음·파일 없음이면 새 대화로 떨어진다).
+        assert!(boot.contains("        followup,\n") && boot.contains("        effective_resume,\n    )\n}") && !boot.contains("        resume,\n    )"), "부트 경로가 실제 이어짐(effective_resume)을 주입 절반에 넘기지 않는다");
         let inj = refl_fn_body(src, "inject_directive_after_ready");
         assert!(inj.contains("input_not_ready_gate_id(continued)"), "입력창 미실측 표지가 이어진 대화 여부로 id 를 고르지 않는다");
     }

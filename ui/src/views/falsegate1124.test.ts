@@ -5,6 +5,7 @@
 //  ㉡ 데몬이 표지를 지우면(org.status 행 gate_pending = null) 붙잡힌 말이 **사람 손 없이** 문턱을 넘는다(sendGate).
 //  ㉢ 첫 기동 관문 창을 본 적 없는 표지(claude_input_not_ready · 30분 뒤 gate_pending_stale + stale_of)에는 「처음 켜지며」 라고 쓰지 않는다.
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import { ChatCore, HOLD_KEY, needsClick, RESTORED, type Deps } from "./core";
 import { sendGate, type MasterRow } from "./judge/gate";
 import { reviveBand, reviveSituation, type ReviveFacts } from "./judge/revive";
@@ -34,6 +35,7 @@ describe("㉢ 첫 기동 관문 창을 본 적 없는 표지에는 「처음 켜
   for (const [why, gp] of [
     ["윈 실측 표지(claude_input_not_ready)", WIN_MARK],
     ["30분 뒤 stale(stale_of = claude_input_not_ready)", WIN_STALE],
+    ["새 판 이어진 대화(_resumed · codex 3R)", { gate: "claude_input_not_ready_resumed", since: 1 }],
   ] as const) {
     it(`${why} → 띠는 있되 「처음 켜지며」·「답해 주세요」 가 아니다`, () => {
       const b = band(gp);
@@ -144,5 +146,14 @@ describe("표지가 풀린 뒤 이미 쌓인 말(master#7ab1e41f)", () => {
     h.st.gate = null;
     await h.core.poll();
     expect(h.writes()).toEqual(["다시 열기 전 말"]);
+  });
+});
+
+describe("규칙 사본 핀 — UI 와 lib 가 같은 id 를 본다", () => {
+  it("lib 상수 = UI 상수(옛 판 표지 · 새 판 이어짐 · 옛 판 풂 결정)", () => {
+    const lib = readFileSync(new URL("../../../src/lib.rs", import.meta.url), "utf8");
+    expect(lib).toContain('pub const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";');
+    expect(lib).toContain('pub const GATE_ID_INPUT_NOT_READY_RESUMED: &str = "claude_input_not_ready_resumed";');
+    expect(lib).toContain("pub const GATE_LEGACY_INPUT_NOT_READY_RELEASABLE: bool = true;"); // 거짓으로 바꾸면 UI GATE_INPUT_WAIT 도 걷는다
   });
 });

@@ -1,11 +1,11 @@
-//! ★1.1.24 붉은 시험(TICKET=win-v3-runner-design-1217 · master#d38cb98b) — 주기 잡 겹침 막기(DESIGN.md §4-4 · §6-1 의 1번).
+//! ★1.1.24 주기 잡 겹침 막기 시험(TICKET=win-v3-runner-design-1217 · cysr-1124-exec-hold-1217 · DESIGN.md §4-4 · §6-1 의 1번).
 //!
-//! 지금(169bd32e6): `scheduler_tick` 은 만기면 앞 회차가 살아 있는지 보지 않고 새로 띄운다 → 백신이 cys.exe 를 붙잡은 동안 1분에 하나씩 쌓인다.
+//! 고침 전(169bd32e6): `scheduler_tick` 은 만기면 앞 회차가 살아 있는지 보지 않고 새로 띄운다 → 백신이 cys.exe 를 붙잡은 동안 1분에 하나씩 쌓인다.
 //! 고침 뒤 계약:
 //!   · 명령(`command`·`text_command`)에 `cys` 가 든 주기 잡은 앞 회차의 **셸이 살아 있으면** 새로 안 띄운다.
 //!   · 기다림 시한(600초)이 지나도 셸이 살아 있으면 여전히 안 띄운다(`n4_relax` 켬·끔 둘 다) — 시간이 지났다고 자리를 풀지 않는다.
 //!   · 셸이 끝나면 다음 만기에 다시 돈다 · `cys` 가 안 든 사용자 잡과 `run-now` 는 지금처럼 겹쳐 돈다.
-//! 붉음 = `red_*` 4개 · 대조(지금도 초록 · 고침 뒤에도 초록이어야 함) = `ctl_*` 4개.
+//! `red_*` = 고침 전 붉었던 시험 · `ctl_*` = 고침 전에도 초록이던 겉동작 · `new_*` = 고침이 새로 약속한 것(깃발 · 손자 · 알림 1번).
 //! 판정 = 셸이 남긴 시작 표지의 **개수**(벽시계 문턱 0). 「더 안 뜸」 은 2개째를 SETTLE 동안 기다려 보고 정한다.
 //! 되살리기·데몬 재시작·붙잡힘 문은 이 파일 밖이다.
 #![cfg(unix)]
@@ -252,4 +252,65 @@ async fn ctl_run_now_passes_the_guard() {
     assert_eq!(r.wait_starts(1, GUARD).await, 1);
     run_now(&r.daemon, &r.id).expect("run-now 접수");
     assert_eq!(r.wait_starts(2, GUARD).await, 2, "run-now 가 막혔다");
+}
+
+/// 깃발 `CYS_SCHED_OVERLAP=1` = 종전 동작(겹쳐 띄움).
+#[tokio::test]
+async fn new_flag_restores_overlap() {
+    let r = Rig::new("cys-flag", false);
+    r.command_job();
+    std::env::set_var("CYS_SCHED_OVERLAP", "1");
+    r.due_tick();
+    let a = r.wait_starts(1, GUARD).await;
+    r.due_tick();
+    let b = r.wait_starts(2, GUARD).await;
+    std::env::remove_var("CYS_SCHED_OVERLAP");
+    assert_eq!((a, b), (1, 2), "깃발을 켜도 막혔다");
+}
+
+/// 셸이 끝났으면 손자가 출력 파이프를 쥐고 있어도 자리는 풀린다(손자는 이 막기의 대상이 아니다).
+async fn grandchild_does_not_hold_the_slot(tag: &str, relax: bool) {
+    let r = Rig::new(tag, relax);
+    let cmd = format!("echo $$ >> '{0}/starts'; (while [ ! -e '{0}/go' ]; do sleep 0.05; done) & exit 0", r.root.display());
+    r.job(json!({"id": r.id, "every_minutes": 1, "action": "command", "command": cmd}));
+    r.due_tick();
+    assert_eq!(r.wait_starts(1, GUARD).await, 1);
+    r.wait_all_gone().await;
+    let t = Instant::now();
+    while r.pids().len() < 2 {
+        assert!(t.elapsed() < GUARD, "손자가 파이프를 쥔 것만으로 다음 회차가 막혔다(n4_relax={relax})");
+        r.due_tick();
+        r.wait_starts(2, Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test]
+async fn new_grandchild_does_not_hold_the_slot_relax_off() {
+    grandchild_does_not_hold_the_slot("cys-gc-off", false).await;
+}
+
+#[tokio::test]
+async fn new_grandchild_does_not_hold_the_slot_relax_on() {
+    grandchild_does_not_hold_the_slot("cys-gc-on", true).await;
+}
+
+/// 건너뜀은 앞 회차마다 한 번만 알리고, 만기를 지우지 않는다(앞 셸이 끝난 다음 틱이 따로 만기를 만들지 않아도 돈다).
+#[tokio::test]
+async fn new_skip_is_told_once_and_stays_due() {
+    let r = Rig::new("cys-due", false);
+    r.command_job();
+    r.due_tick();
+    assert_eq!(r.wait_starts(1, GUARD).await, 1);
+    r.due_tick(); // 만기 · 건너뜀(알림)
+    scheduler_tick(&r.daemon); // 여전히 만기 · 건너뜀(알림 없음)
+    let told = r.daemon.bus.tail(5000).iter().filter(|e| e["name"] == "schedule.skipped" && e.to_string().contains(&r.id)).count();
+    assert_eq!(told, 1, "건너뜀 알림은 앞 회차마다 1번");
+    r.release();
+    r.wait_all_gone().await;
+    let t = Instant::now();
+    while r.pids().len() < 2 {
+        assert!(t.elapsed() < GUARD, "건너뛴 만기를 잃었다");
+        scheduler_tick(&r.daemon);
+        r.wait_starts(2, Duration::from_millis(500)).await;
+    }
 }

@@ -9,7 +9,7 @@ TICKET=win-v3-runner-design-1217 · DESIGN.md §4-4 「훅 시한」 · §6-1 �
 
 판정 = 순서(구조). 가짜 cys 는 `go` 파일이 생길 때까지 **입력도 안 읽고** 서 있다. 시험은 훅이 돌아온 **뒤에만** `go` 를 만든다
   → 「go 없이 돌아왔는가」 가 판정이다. WAIT_S(20초 = 상한 2초의 10배)는 멈춤 방지이지 성능 문턱이 아니다.
-이름: RED-* = 지금(169bd32e6) 붉음 · CTL-* = 지금도 초록이고 고침 뒤에도 초록이어야 함.
+이름: RED-* = 고침 전(169bd32e6) 붉었던 행 · CTL-* = 고침 전에도 초록이던 행(겉동작 보존).
 윈 갈래는 가짜 cygpath 로 켠다(실 Git Bash 증명 아님 — 윈 CI 점검표 A6 몫). 밀폐: 임시 폴더 · 가짜 cys · 라이브 데몬 무접촉.
 시안 훅으로 시험 자체를 확인할 때: CYS_TEST_HOOKS_DIR=<훅 폴더>.
 출력: PASS/FAIL 행 · 실패 시 exit 1 · 전부 통과 시 EXEC-HOLD-HOOKS-OK.
@@ -28,6 +28,8 @@ import time
 SELF = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.environ.get("CYS_TEST_HOOKS_DIR") or os.path.join(os.path.dirname(os.path.dirname(SELF)), "hooks")
 REAL_MSYS = shutil.which("cygpath") is not None
+# Git Bash 의 sh = bash(posix 모드). 우분투 러너의 sh 는 dash 라 윈 갈래를 재현하지 못한다 → bash 로 고정.
+SHELL = ["bash", "--posix"]
 WAIT_S = 20.0
 REAP_S = 30.0
 fails = []
@@ -36,11 +38,11 @@ fails = []
 STUB_CYS = r'''#!/bin/sh
 echo "$*" >> "$XH/launches"
 if [ "${HOLD:-1}" = 1 ]; then
-  while [ ! -e "$XH/go" ]; do sleep 0.1; done
+  while [ ! -e "$XH/go" ]; do [ -d "$XH" ] || exit 0; sleep 0.1; done
 fi
 /bin/cat > "$XH/got.part"
 mv "$XH/got.part" "$XH/got"
-case "$1" in usage-report-stdin) case " $* " in *" --quiet "*) ;; *) echo "CYS-LINE" ;; esac ;; esac
+case "$1" in usage-report-stdin) case " $* " in *" --quiet "*) ;; *) [ -n "${NOLINE:-}" ] || printf 'CYS-LINE\nCYS-LINE2\n' ;; esac ;; esac
 exit 0
 '''
 
@@ -84,7 +86,7 @@ def run(script, d, env, payload, **extra):
     제 프로세스 묶음으로 띄운다 — 못 돌아온 훅을 go 로 풀어도 안 끝나면 그 묶음만 거둔다."""
     e = dict(env)
     e.update(extra)
-    p = subprocess.Popen(["sh", os.path.join(HOOKS, script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    p = subprocess.Popen(SHELL + [os.path.join(HOOKS, script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=e, start_new_session=True)
     got = {}
 
@@ -151,12 +153,18 @@ try:
 
     d, env = lab(root, "sl-ok")
     ok, rc, out = run("cys-statusline.sh", d, env, sl, HOLD="0")
-    check("CTL-S3 정상 cys = 사람용 한 줄이 그대로 나온다", ok and rc == 0 and out.strip() == b"CYS-LINE" and wait_got(d) == sl,
+    check("CTL-S3 정상 cys = 사람용 글이 그대로 나온다", ok and rc == 0 and out == b"CYS-LINE\nCYS-LINE2\n" and wait_got(d) == sl,
           repr((ok, rc, out[:60])))
+
+    d, env = lab(root, "sl-empty")
+    ok, rc, out = run("cys-statusline.sh", d, env, sl, HOLD="0", NOLINE="1")
+    check("CTL-S5 cys 가 아무것도 안 내면 상태줄도 빈 채(빈 줄도 없음)", ok and rc == 0 and out == b"", repr((ok, rc, out[:60])))
 
     d, env = lab(root, "sl-prev")
     ok, rc, out = run("cys-statusline.sh", d, env, sl, CYS_PREV_STATUSLINE="cat >/dev/null; echo PREV-LINE")
     check("RED-S4 붙잡힌 cys 앞에서도 사용자의 옛 상태줄이 나온다", ok and out.strip() == b"PREV-LINE", repr((ok, out[:60])))
+    check("CTL-S6 그때도 cys 는 풀린 뒤 입력 전문을 받는다(--quiet)",
+          wait_got(d) == sl and launches(d) == ["usage-report-stdin --quiet"], repr(launches(d)))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

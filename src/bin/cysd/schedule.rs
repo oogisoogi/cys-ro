@@ -6,7 +6,7 @@ use crate::state::{now_epoch, state_dir, Daemon, HideConsole};
 use chrono::{Datelike, Local, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1563,13 +1563,27 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         if job.every_minutes.is_some() {
             let last = state.last_fired.get(&job.id).copied().unwrap_or(0);
             if interval_due(job.every_minutes, last, now_ts) {
+                // ★1.1.24 겹침 막기: 앞 회차의 셸이 살아 있으면 이번 틱은 지나간다. 발화 시각을 옮기기 **전**이라 만기는 남고,
+                //   앞 셸이 끝난 다음 틱이 한 번 돈다(밀린 회차를 세지 않으므로 몰아 돌지 않는다).
+                let slot = match claim_round(&job) {
+                    RoundClaim::Free => None,
+                    RoundClaim::Claimed(s) => Some(s),
+                    RoundClaim::Busy { first } => {
+                        if first {
+                            let why = "앞 회차의 셸이 아직 끝나지 않았다 — 끝날 때까지 새로 띄우지 않는다(지금 꼭 돌리려면 cys schedule run-now)";
+                            eprintln!("[cysd] schedule: {} 건너뜀 — {why}", job.id);
+                            daemon.bus.publish("schedule.skipped", "schedule", None, json!({"job_id": job.id, "why": why}));
+                        }
+                        continue;
+                    }
+                };
                 state.last_fired.insert(job.id.clone(), now_ts);
                 mem_record(&job.id, now_ts); // 디스크 실패해도 다음 tick 이 간격을 지킨다.
                 dirty = true;
                 let d = Arc::clone(daemon);
                 let j = job.clone();
                 let p = PendingGuard::new(run_ledger(), now_ts);
-                tokio::spawn(async move { let _p = p; fire(d, j).await });
+                tokio::spawn(ROUND.scope(std::cell::RefCell::new(slot), async move { let _p = p; fire(d, j).await }));
             }
             continue;
         }
@@ -3553,6 +3567,82 @@ impl Drop for RunningGuard {
     }
 }
 
+// ── ★1.1.24 주기 잡 겹침 막기(TICKET=cysr-1124-exec-hold-1217 · 설계 workers/win-v3-runner-design-1217/DESIGN.md §4-4) ──────────
+//
+// 왜: 틱은 만기면 앞 회차가 살아 있는지 보지 않고 새로 띄웠고, 시한(600초·30초)은 셸을 죽이지 않는다. 윈에서 백신이 cys.exe 를 붙잡으면
+// 1분 잡이 1분에 하나씩 쌓였다(2026-12-17 사무실 PC · 남은 cys.exe 136개).
+//   · 대상 = 명령(`command`·`text_command`)에 `cys` 가 든 **주기 잡**. 사용자의 다른 잡 · `at`·`time` 잡 · `run-now` 는 종전 그대로.
+//   · 자리 = 잡 id 마다 하나 · 놓는 때 = 데몬이 띄운 **셸이 끝난 것을 거둔 때**(시간이 지났다고 놓지 않는다) · 셸을 안 띄우고 끝난 회차는 그때.
+//   · 범위 밖: 셸은 끝났는데 손자만 남은 것 · 데몬 재시작(새 데몬은 옛 셸을 모른다 = 잡마다 최대 하나 더).
+//   · 되돌리기: `CYS_SCHED_OVERLAP=1` = 종전처럼 겹쳐 띄움.
+static ROUNDS: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+tokio::task_local! {
+    /// 틱이 잡은 자리 — `fire` 안에서 셸을 띄우는 곳(`spawn_tracked_at`)이 꺼내 간다. 안 꺼내 가면 회차가 끝날 때 놓인다.
+    static ROUND: std::cell::RefCell<Option<RoundSlot>>;
+}
+
+/// 잡 하나의 자리 — 떨어지면 놓인다(취소·패닉 포함).
+#[derive(Debug)]
+struct RoundSlot(String);
+
+impl Drop for RoundSlot {
+    fn drop(&mut self) {
+        ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+enum RoundClaim {
+    /// 막기 대상 아님(또는 깃발로 끔).
+    Free,
+    Claimed(RoundSlot),
+    /// 앞 회차가 살아 있다. `first` = 이 회차에서 처음 건너뛴다(알림 1번).
+    Busy { first: bool },
+}
+
+fn claim_round(job: &Job) -> RoundClaim {
+    let ours = [&job.command, &job.text_command].iter().any(|c| c.as_deref().is_some_and(|c| c.contains("cys")));
+    if !ours || cys::env_compat("CYS_SCHED_OVERLAP").as_deref() == Some("1") {
+        return RoundClaim::Free;
+    }
+    let mut g = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get_mut(&job.id) {
+        Some(told) => RoundClaim::Busy { first: !std::mem::replace(told, true) },
+        None => {
+            g.insert(job.id.clone(), false);
+            RoundClaim::Claimed(RoundSlot(job.id.clone()))
+        }
+    }
+}
+
+/// `Child::wait_with_output` 과 같다 — 다만 **셸이 끝나는 순간** 자리를 놓는다(손자가 출력 파이프를 쥐고 있어도).
+async fn output_freeing_round(child: &mut tokio::process::Child, slot: &mut Option<RoundSlot>) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let (so, se) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (a, b, status) = tokio::join!(
+        async {
+            match so {
+                Some(mut f) => f.read_to_end(&mut stdout).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            match se {
+                Some(mut f) => f.read_to_end(&mut stderr).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            let st = child.wait().await;
+            slot.take();
+            st
+        }
+    );
+    a?;
+    b?;
+    Ok(std::process::Output { status: status?, stdout, stderr })
+}
+
 /// 자식을 끝까지 기다리며 원장에 남긴다 — `limit` 이 지나면 Err(시한) 를 돌려주되 자식은 죽이지 않고 기다리는 태스크가 계속 쥔다
 /// (종전 `timeout(limit, c.output())` 과 같은 겉동작: 시한 = 오류 · 자식 완주).
 async fn spawn_tracked(
@@ -3572,11 +3662,29 @@ async fn spawn_tracked_at(
     command: &str,
     limit: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let mut slot = ROUND.try_with(|s| s.borrow_mut().take()).ok().flatten();
     if !l.on() {
-        return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        if slot.is_none() {
+            return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        }
+        // ★1.1.24: 자리를 쥔 회차 — 겉동작은 위와 같다(시한 = 오류 · 그때 출력 파이프가 닫힘 · 자식은 안 죽임). 다른 것은 하나:
+        //   시한 뒤에도 자식을 놓지 않고 끝나는 것을 본 뒤 자리를 놓는다.
+        c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return Ok(Err(e)),
+        };
+        let r = tokio::time::timeout(limit, output_freeing_round(&mut child, &mut slot)).await;
+        if slot.is_some() {
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = child.wait().await;
+            });
+        }
+        return r;
     }
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = match c.spawn() {
+    let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Ok(Err(e)),
     };
@@ -3594,7 +3702,7 @@ async fn spawn_tracked_at(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut guard = guard;
-        let r = child.wait_with_output().await;
+        let r = output_freeing_round(&mut child, &mut slot).await;
         if let Some(g) = guard.as_mut() {
             g.reaped = r.is_ok(); // Ok = 종료 상태를 거뒀다 = 자식은 끝났다
         }

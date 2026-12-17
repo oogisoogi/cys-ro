@@ -34,7 +34,15 @@ fi
 IN=$(cat)
 _T0=$(date +%s 2>/dev/null)
 if [ -n "$IN" ] && command -v cys >/dev/null 2>&1; then
-  printf '%s' "$IN" | cys usage-event-stdin >/dev/null 2>&1
+  if [ -n "${BASH_VERSION:-}" ] && command -v cygpath >/dev/null 2>&1; then
+    # ★1.1.24(TICKET=cysr-1124-exec-hold-1217) 윈(Git Bash): cys 를 뒤로 보내고 길어야 2초 기다린다. 백신이 cys.exe 를 붙잡으면
+    #   이 줄이 끝나지 않아 도구 호출 앞·뒤마다 Claude Code 기본 시한(600초)까지 섰다. 넘으면 훅만 먼저 돌아가고 cys 는 뒤에 남아
+    #   풀릴 때 입력 전문을 받는다(관측이라 순서가 늦어도 된다). 끝나면 echo 가 곧바로 깨운다 — 평소 더 기다리지 않는다.
+    #   뒤로 보낸 쪽은 훅의 stdout·stderr 를 쥐지 않는다(쥐면 훅이 끝나도 Claude Code 가 기다린다).
+    { ( printf '%s' "$IN" | cys usage-event-stdin >/dev/null; echo ) </dev/null 2>/dev/null & } | IFS= read -t 2 -r _
+  else
+    printf '%s' "$IN" | cys usage-event-stdin >/dev/null 2>&1
+  fi
 fi
 # ── 사용자 로컬 훅 오버레이(~/.cys/local/hooks/<이벤트>.d/*.sh) — 업데이트 불가침 확장점 ──
 # 팩 파일을 직접 고치지 않고 훅을 확장하는 공식 채널. OBSERVABILITY 클래스를 상속한다:

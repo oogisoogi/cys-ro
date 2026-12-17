@@ -13,6 +13,7 @@ SKIP = "· worker: 겹치는 복원 경로가 방금 이 좌석(surface:13)을 �
 GATE_HELD = "· worker: 관문 보류 — 좌석 보존 · 주입 0(사람 1회 조치 후 `cys boot`)"
 RELAUNCH = "· worker: claude 재기동…"
 INSEAT_FAIL = "· worker: 좌석 내 재연결 실패(agent 'claude' failed to start) — fresh 기동으로 폴백"
+RETURNED = "· worker: 원래 대화 기동 줄 Return 보냄(surface:13)"  # ★(codex 1R MAJOR 4) Rust 의 Return 증거 줄
 
 
 class AttemptKind(unittest.TestCase):
@@ -23,11 +24,27 @@ class AttemptKind(unittest.TestCase):
         self.assertEqual(ph.restore_attempt_kind(["· worker: 대화 4431464b — 작성자 생존 — 띄우지 않음"], False), "skipped")
 
     def test_typed_launch_is_an_attempt(self):
-        self.assertEqual(ph.restore_attempt_kind([RELAUNCH], False), "intact")
-        self.assertEqual(ph.restore_attempt_kind([INSEAT_FAIL, RELAUNCH], False), "intact")
+        self.assertEqual(ph.restore_attempt_kind([RELAUNCH, RETURNED], False), "intact")
+        self.assertEqual(ph.restore_attempt_kind([INSEAT_FAIL, RELAUNCH, RETURNED], False), "intact")
 
     def test_damaged_launch_is_not_intact(self):
-        self.assertEqual(ph.restore_attempt_kind([RELAUNCH], True), "damaged")
+        self.assertEqual(ph.restore_attempt_kind([RELAUNCH, RETURNED], True), "damaged")
+
+    def test_progress_lines_alone_are_not_attempts(self):
+        """★(codex 1R MAJOR 4) 진행 문구는 기동 **전**에 찍힌다 — 실제 출력 꼴 두 개(준비 실패 · 0바이트 거절)가 intact 로 셌다."""
+        prep_fail = ["· worker: claude 좌석 내 재연결(surface:13)…",
+                     "· worker: 좌석 내 재연결 준비 실패(spec 해석 실패) — 건너뜀(기동 글 0 · 좌석 보존 · fresh 폴백 0)"]
+        refused = ["· worker: claude 좌석 내 재연결(surface:13)…",
+                   "· worker: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat surface:13 kept"]
+        self.assertNotEqual(ph.restore_attempt_kind(prep_fail, False), "intact")
+        self.assertNotEqual(ph.restore_attempt_kind(refused, False), "intact")
+        self.assertEqual(ph.restore_attempt_kind([RELAUNCH], False), "skipped", "재기동 진행 문구만 = Return 증거 없음")
+        self.assertEqual(ph.restore_attempt_kind([INSEAT_FAIL], False), "skipped")
+
+    def test_return_mark_matches_the_rust_constant(self):
+        rs = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(ph.__file__)))),
+                               "src", "bin", "cys.rs"), encoding="utf-8").read()
+        self.assertIn('const RESTORE_LAUNCH_RETURNED_MARK: &str = "%s";' % ph.RESTORE_LAUNCH_RETURNED_MARK, rs)
 
     def test_damage_marks_cover_the_rust_messages(self):
         for m in ("launch_line_unverified: surface:13 기동 줄이 두 번 다", "[launch-agent] surface:13 기동 줄이 잘려 들어갔다",

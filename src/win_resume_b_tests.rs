@@ -55,6 +55,15 @@ fn prod() -> &'static str {
     include_str!("bin/cys.rs")
 }
 
+/// `src[i..]` 의 앞 `n` 바이트 안팎(글자 경계로 줄임) — 한글 소스를 바이트로 자를 때 경계 패닉 방지.
+fn win(src: &str, i: usize, n: usize) -> &str {
+    let mut e = (i + n).min(src.len());
+    while !src.is_char_boundary(e) {
+        e -= 1;
+    }
+    &src[i..e]
+}
+
 fn fn_body<'a>(src: &'a str, head: &str) -> &'a str {
     let i = src.find(head).unwrap_or_else(|| panic!("{head} 소실"));
     let rest = &src[i..];
@@ -175,4 +184,32 @@ fn m2_clear_counts_only_an_observed_empty_line() {
     let mut n = 0;
     assert!(clear_launch_line_with(|k| { n += 1; if k == "C-u" { Err("x".into()) } else { Ok(()) } }, prompt, SENT));
     assert_eq!(n, 2);
+}
+
+/// ★(codex 1R MAJOR 4) 「시도」 증거 = 원래 대화 기동 줄의 Return 이 받아들여진 좌석뿐 — 기록 없음·새 대화 기동·Return 전 되돌림은 아니다.
+#[test]
+fn m4_launch_returned_needs_a_resumed_launch_and_its_return() {
+    // 좌석 번호 9101·9102 = 이 시험 전용(다른 시험과 겹치지 않음 · 전역 기록을 비우지 않는다 — 병렬 시험 간섭 0)
+    assert!(!launch_returned_resumed(9101), "기록 없음");
+    lease_note_launch(9101, true);
+    assert!(!launch_returned_resumed(9101), "Return 전");
+    lease_note_return(9101);
+    assert!(launch_returned_resumed(9101));
+    lease_note_launch(9102, false);
+    lease_note_return(9102);
+    assert!(!launch_returned_resumed(9102), "새 대화 기동은 원래 대화 시도가 아니다");
+}
+
+/// ★(codex 1R MAJOR 4) 배선: Return 증거는 Return 요청 **뒤**에 적고, 복원 회차는 좌석 안·fresh 두 기동 뒤 그 줄을 찍는다(진행 문구 아님).
+#[test]
+fn m4_return_evidence_is_written_after_the_return_and_printed_per_role() {
+    let body = fn_body(prod(), "fn boot_agent_on_surface(");
+    let ret = body.find(r#"json!({"surface_id": sid, "key": "Return", "authoritative": true}),"#).expect("기동 Return");
+    let note = body.find("lease_note_return(sid);").expect("Return 증거 기록 없음");
+    assert!(ret < note);
+    let src = prod();
+    let ins = src.find("let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());").expect("좌석 안");
+    assert!(win(src, ins, 400).contains("restore_print_launch_returned(role, Some(sid));"));
+    let fr = src.find("let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));").expect("fresh");
+    assert!(win(src, fr, 300).contains("restore_print_launch_returned(role, made);"));
 }

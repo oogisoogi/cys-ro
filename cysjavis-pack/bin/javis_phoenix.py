@@ -2675,18 +2675,23 @@ def restore_role_lines(text):
 #   한 번은 있어야 한다(ⓔ · master#af4201de).
 RESTORE_NOT_ATTEMPTED_MARKS = ("건너뜀(주입 0", "기동 명령 0", "띄우지 않음")
 LAUNCH_LINE_DAMAGE_MARKS = ("launch_line_unverified", "기동 줄이 잘려", "기동 줄이 훼손")
+# ★(codex 1R MAJOR 4) Rust `cys restore` 가 그 역할 좌석에 원래 대화 기동 줄을 치고 **Return 까지 보낸 뒤에만** 내는 줄의 표지
+#   (cys.rs `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음). 진행 문구(「재연결…」·「재기동…」)는 기동 **전**에 찍혀 증거가 아니다 —
+#   「좌석 내 재연결 준비 실패 … 기동 글 0」·「writer journal refused … zero bytes」 를 온전한 시도로 셌다(codex 순수 함수 재현).
+RESTORE_LAUNCH_RETURNED_MARK = "원래 대화 기동 줄 Return 보냄"
 
 
 def restore_attempt_kind(role_lines, launch_line_damaged):
-    """(순수) 이번 `cys restore` 회차가 그 역할에 무엇을 했나 — "skipped"(기동 줄 0 · 시도 아님) · "damaged"(넣었으나 줄이 온전치 않음)
-    · "intact"(원래 대화로 기동 줄이 온전히 들어간 시도). 근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지.
+    """(순수) 이번 `cys restore` 회차가 그 역할에 무엇을 했나 — "skipped"(원래 대화 기동 줄의 Return 0 · 시도 아님) ·
+    "damaged"(넣었으나 줄이 온전치 않음) · "intact"(원래 대화로 기동 줄이 들어가 Return 까지 간 시도).
+    근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지. 시도의 증거는 Rust 의 Return 증거 줄 하나뿐이다.
     훼손 표지는 역할 이름이 안 붙은 stderr 라 그 회차 전 역할에 보수적으로 건다(강등을 막는 쪽)."""
     text = " | ".join(role_lines or [])
     if not role_lines or any(m in text for m in RESTORE_NOT_ATTEMPTED_MARKS):
         return "skipped"
     if launch_line_damaged:
         return "damaged"
-    if "재기동" in text or "재연결" in text or "기동 실패" in text:
+    if RESTORE_LAUNCH_RETURNED_MARK in text:
         return "intact"
     return "skipped"
 

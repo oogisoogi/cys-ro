@@ -18472,6 +18472,7 @@ fn boot_agent_on_surface(
         json!({"surface_id": sid, "key": "Return", "authoritative": true}),
     )
     .map_err(tag_launch_write)?;
+    lease_note_return(sid); // ★(codex 1R MAJOR 4) 기동 줄 Return 이 받아들여졌다 = 이 회차의 실제 기동 시도(복원 회차의 역할별 증거 줄 재료)
     // ★Phase 5 ①a: agent_meta를 기동 직후(readiness 폴링 前)에 등록한다. 등록이 폴링 뒤(step 5)에만
     // 있으면 readiness 미확인·restore 중 stall 시 meta=None으로 남아 → 사망감지 스킵(governance.rs)
     // → agent_seen 영원히 false → status 허위 DEAD → task-prompt 생존게이트가 '미기동' 오판(DRILL_LIVE_1).
@@ -27849,6 +27850,17 @@ fn restore_inject_claim(sid: u64) -> bool {
     }
 }
 
+/// ★(codex 1R MAJOR 4) phoenix 가 「원래 대화로 기동 줄이 들어간 시도」 로 세는 **유일한** 역할별 증거 줄의 표지 — 진행 문구(「재연결…」·
+/// 「재기동…」)·준비 실패·0바이트 거절은 이 줄을 내지 않는다(javis_phoenix.py `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음).
+const RESTORE_LAUNCH_RETURNED_MARK: &str = "원래 대화 기동 줄 Return 보냄";
+
+/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면 역할별 증거 줄 1개.
+fn restore_print_launch_returned(role: &str, seat: Option<u64>) {
+    if let Some(sid) = seat.filter(|&s| launch_returned_resumed(s)) {
+        println!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})");
+    }
+}
+
 /// ★(codex 1R MAJOR 3) 이 프로세스가 잡은 복원 1회 표식의 소유 토큰(좌석 → 토큰). 표식 파일 본문에 같은 토큰을 쓴다.
 static RESTORE_MARK_TOKENS: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
 
@@ -28454,7 +28466,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
-                let verdict = match launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref()) {
+                let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
+                restore_print_launch_returned(role, Some(sid));
+                let verdict = match verdict {
                     Ok(v) => v,
                     Err(e) => {
                         // 바깥 Err = 좌석에 아무것도 치지 않음(agent spec 해석 실패 · 입력줄 선정리 거부 — TICKET=cysr-1118-seat ②).
@@ -28567,6 +28581,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             }
             println!("· {role}: {agent} 재기동…");
             let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));
+            restore_print_launch_returned(role, made);
             if rc == 0 || rc == cys::EXIT_GATE_PENDING {
                 claim.commit(); // 대화를 잇는 좌석이 섰다(관문 보류 포함) — 그 밖 = 가드 drop = 되돌림
                 lease_finish_ready(lease_g.take(), made, sess.as_deref()); // 좌석 = 이 기동이 만든 좌석(codex 2R #2)

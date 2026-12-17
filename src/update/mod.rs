@@ -10,6 +10,7 @@ pub mod buildinfo;
 pub mod check;
 pub mod cli;
 pub mod clock;
+pub mod console;
 pub mod errors;
 pub mod failures;
 pub mod feed;

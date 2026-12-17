@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""test_win_replace_1124_a — TICKET=cysr-1124-win-replace-1217 (갈래 A).
+
+윈도우의 os.replace(tmp, 대상) 는 대상 파일을 다른 프로세스(데몬·자원 게이트·cys-dept·훅·백신)가 잠깐 열고 있으면
+PermissionError(WinError 5·32·33)로 거부된다 — 되풀이가 없으면 새 내용이 버려진다. 이 파일은 상태 파일을 쓰는 두 자리가
+공용 되풀이(javis_lock.replace_with_retry)를 지나는지 본다.
+  O  javis_org._atomic_write — 부서 카탈로그(catalog_upsert) · 부서 등록부 depts.json(backfill_mission_key)
+  F  javis_formation._replace_state_obj — 편성 상태 파일(_write_state·_touch_state·편성 알림 무장 공용)
+각 자리: ① 일시 거부 2회 → 결국 새 내용 ② 끝내 거부 → 예외(조용한 성공 아님) · 원래 내용 그대로 · .tmp 잔재 0
+③ 맥 경로(_IS_WINDOWS=False) = 교체 1회 · 동작 불변.
+
+고장 주입은 고치기 전·뒤 모두에 닿게 두 자리(전역 os.replace 와 javis_lock._os_replace)에 같은 가짜를 꽂는다.
+모의(주입)만 쓴다 — 실제 '한쪽이 열고 있는 동안 교체' 는 윈 러너에서 따로 재현한다.
+"""
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from unittest import mock
+
+BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BIN not in sys.path:
+    sys.path.insert(0, BIN)
+
+import javis_lock  # noqa: E402  — 대상 모듈이 import 하는 그 객체(sys.modules["javis_lock"])
+import javis_org  # noqa: E402
+import javis_formation  # noqa: E402
+
+REAL_REPLACE = os.replace      # 패치 전에 잡아 둔 진짜 교체
+
+
+def win_err(winerror, errno_=13):
+    e = PermissionError(errno_, "액세스가 거부되었습니다")
+    e.winerror = winerror          # posix 위 모의 — 윈 OSError 의 winerror 칸
+    return e
+
+
+class _Inject(unittest.TestCase):
+    """fails 회 win_err(5) 를 던지고 그 뒤 진짜 os.replace — 전역 os.replace 와 javis_lock._os_replace 양쪽에 같은 가짜."""
+    windows = True
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="w1124ra-")
+        self.L = sys.modules["javis_lock"]
+        self._saved = (self.L._IS_WINDOWS, self.L._os_replace, self.L._sleep)
+        self.calls = []
+        self.fails = 0
+
+    def tearDown(self):
+        self.L._IS_WINDOWS, self.L._os_replace, self.L._sleep = self._saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake(self, a, b):
+        self.calls.append((a, b))
+        if len(self.calls) <= self.fails:
+            raise win_err(5)
+        return REAL_REPLACE(a, b)
+
+    def inject(self, fails, windows=None):
+        self.fails = fails
+        self.L._IS_WINDOWS = self.windows if windows is None else windows
+        self.L._os_replace = self._fake
+        self.L._sleep = lambda s: None
+        p = mock.patch("os.replace", self._fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def put(self, path, obj):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+
+    def get(self, path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def tmp_residue(self):
+        return sorted(n for n in os.listdir(self.tmp) if n.endswith(".tmp"))
+
+
+DEPT = {"key": "edu", "display": "교육부", "account": "shared", "cwd": "$HOME/CYSjavis/교육부"}
+OLD_CAT = {"version": 1, "accounts": {}, "departments": {"old": {"display": "옛부", "account": "x",
+                                                                 "mission_key": "old", "cwd": "/o"}}}
+
+
+class O_OrgAtomicWrite(_Inject):
+    """javis_org._atomic_write (catalog_upsert · backfill_mission_key)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cat = os.path.join(self.tmp, "dept-catalog.json")
+        self.depts = os.path.join(self.tmp, "depts.json")
+
+    def test_1_catalog_transient_denial_twice_still_writes(self):
+        self.put(self.cat, OLD_CAT)
+        self.inject(2)
+        javis_org.catalog_upsert(self.cat, DEPT)
+        got = self.get(self.cat)
+        self.assertIn("edu", got["departments"], "일시 거부 2회 뒤에도 새 부서 항목이 디스크에 남아야 한다")
+        self.assertIn("old", got["departments"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_1b_depts_backfill_transient_denial_twice_still_writes(self):
+        self.put(self.depts, {"depts": {"dept-1": {"cwd": "/x/교육부", "socket": "/s"}}})
+        self.inject(2)
+        javis_org.backfill_mission_key(self.depts, "edu", "edu", "교육부")
+        self.assertEqual(self.get(self.depts)["depts"]["dept-1"].get("mission_key"), "edu",
+                         "부서 등록부 depts.json 의 mission_key 소급이 일시 거부에 버려지면 안 된다")
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_2_catalog_always_denied_raises_keeps_old_no_tmp(self):
+        self.put(self.cat, OLD_CAT)
+        self.inject(10 ** 6)
+        with self.assertRaises(PermissionError):      # ReplaceRetryExhausted 는 PermissionError 하위
+            javis_org.catalog_upsert(self.cat, DEPT)
+        self.assertEqual(self.get(self.cat), OLD_CAT, "끝내 거부 = 원래 내용 그대로")
+        self.assertEqual(len(self.calls), 1 + len(javis_lock.WIN_REPLACE_DELAYS_S), "지연표대로 되풀이")
+        self.assertEqual(self.tmp_residue(), [], "끝내 거부여도 mkstemp .tmp 잔재가 남으면 안 된다")
+
+    def test_2b_depts_always_denied_raises_keeps_old_no_tmp(self):
+        old = {"depts": {"dept-1": {"cwd": "/x/교육부", "socket": "/s"}}}
+        self.put(self.depts, old)
+        self.inject(10 ** 6)
+        with self.assertRaises(PermissionError):
+            javis_org.backfill_mission_key(self.depts, "edu", "edu", "교육부")
+        self.assertEqual(self.get(self.depts), old)
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_3_mac_path_single_replace_unchanged(self):
+        self.put(self.cat, OLD_CAT)
+        self.inject(0, windows=False)
+        javis_org.catalog_upsert(self.cat, DEPT)
+        self.assertIn("edu", self.get(self.cat)["departments"])
+        self.assertEqual(len(self.calls), 1, "맥·리눅스 = 교체 1회")
+
+    def test_3b_mac_path_denial_not_retried(self):
+        self.put(self.cat, OLD_CAT)
+        self.inject(1, windows=False)
+        with self.assertRaises(PermissionError):
+            javis_org.catalog_upsert(self.cat, DEPT)
+        self.assertEqual(len(self.calls), 1, "맥·리눅스 = 되풀이 없음(종전 그대로)")
+        self.assertEqual(self.get(self.cat), OLD_CAT)
+
+    def test_wiring_uses_shared_retry(self):
+        self.assertIs(getattr(javis_org, "_lock", None), sys.modules["javis_lock"],
+                      "javis_org 는 javis_lock 을 _lock 으로 들여야 한다(공용 되풀이 경유)")
+
+
+class F_FormationReplaceStateObj(_Inject):
+    """javis_formation._replace_state_obj (편성 상태 파일 공용 교체)."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.tmp, "sock.json")
+        self.old = {"state": "partial:booting", "socket": "/s"}
+
+    def test_1_transient_denial_twice_still_writes(self):
+        self.put(self.path, self.old)
+        self.inject(2)
+        javis_formation._replace_state_obj(self.path, {"state": "complete", "socket": "/s"})
+        self.assertEqual(self.get(self.path)["state"], "complete", "일시 거부 2회 뒤에도 새 판정이 디스크에 남아야 한다")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_2_always_denied_raises_keeps_old_no_tmp(self):
+        self.put(self.path, self.old)
+        self.inject(10 ** 6)
+        with self.assertRaises(PermissionError):
+            javis_formation._replace_state_obj(self.path, {"state": "complete"})
+        self.assertEqual(self.get(self.path), self.old)
+        self.assertEqual(len(self.calls), 1 + len(javis_lock.WIN_REPLACE_DELAYS_S))
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_2b_write_state_always_denied_is_not_silent_success(self):
+        """_write_state 는 끝내 거부를 None + stderr WARN 으로 돌려준다(경로 반환 = 성공 · None = 미영속)."""
+        st = os.path.join(self.tmp, "state")
+        with mock.patch.dict(os.environ, {"CYS_STATE_DIR": st}):
+            self.inject(10 ** 6)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                ret = javis_formation._write_state("/s", "complete", "d", set())
+        self.assertIsNone(ret, "끝내 거부인데 경로(성공)를 돌려주면 조용한 성공이다")
+        self.assertIn("영속 실패", err.getvalue())
+        root = os.path.join(st, "formation")
+        self.assertEqual([n for n in os.listdir(root) if n.endswith(".json") or n.endswith(".tmp")], [],
+                         "새 상태 파일도 tmp 잔재도 없어야 한다")
+
+    def test_2c_write_state_transient_persists(self):
+        st = os.path.join(self.tmp, "state")
+        with mock.patch.dict(os.environ, {"CYS_STATE_DIR": st}):
+            self.inject(2)
+            ret = javis_formation._write_state("/s", "complete", "d", set())
+        self.assertIsNotNone(ret)
+        self.assertEqual(self.get(ret)["state"], "complete")
+
+    def test_3_mac_path_single_replace_unchanged(self):
+        self.put(self.path, self.old)
+        self.inject(0, windows=False)
+        javis_formation._replace_state_obj(self.path, {"state": "complete"})
+        self.assertEqual(self.get(self.path), {"state": "complete"})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_3b_mac_path_denial_not_retried(self):
+        self.put(self.path, self.old)
+        self.inject(1, windows=False)
+        with self.assertRaises(PermissionError):
+            javis_formation._replace_state_obj(self.path, {"state": "complete"})
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.get(self.path), self.old)
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_wiring_uses_shared_retry(self):
+        self.assertIs(getattr(javis_formation, "_lock", None), sys.modules["javis_lock"])
+
+
+if __name__ == "__main__":
+    unittest.main()

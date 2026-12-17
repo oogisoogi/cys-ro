@@ -90,6 +90,14 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
+# ★1124(TICKET=cysr-1124-win-replace-1217): 상태 파일(dept-catalog.json · depts.json) 원자 교체는 공용 되풀이를 지난다 —
+#   윈도우는 데몬·자원 게이트·cys-dept·훅이 그 파일을 잠깐 열어 두면 os.replace 가 WinError 5·32·33 으로 거부한다.
+#   javis_lock 이 없으면(팩 스큐) os.replace 그대로(종전 동작).
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
+
 # 역할 해소 단일 소유(0.14.31 P6). import 실패는 이 도구를 죽이지 않는다 — 구 팩·부서 팩에
 # 아직 이 모듈이 없을 수 있고(`build.rs` 는 git 추적 파일만 임베드), 그때는 **종전 env 판정**만
 # 남는다(강등의 방향이 '더 허용'이 아니라 '현행 유지'라는 것이 이 배선의 요점이다).
@@ -244,9 +252,17 @@ def v_schema(m):
 def _atomic_write(path, obj):
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        # 끝내 거부·쓰기 실패 = 예외는 그대로 올리고(호출부가 실패로 다룬다) mkstemp 잔재만 치운다(1124 · 종전엔 .tmp 가 남았다)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def catalog_upsert(catalog_path, dept):
     """catalog 전용 .lock으로 직렬화 + 원자교체. mission_key=key 규약."""

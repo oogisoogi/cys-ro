@@ -80,6 +80,14 @@ SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if SELF_DIR not in sys.path:
     sys.path.insert(0, SELF_DIR)
 
+# ★1124(TICKET=cysr-1124-win-replace-1217): 편성 상태 파일 원자 교체(_replace_state_obj)는 공용 되풀이를 지난다 —
+#   윈도우는 다른 프로세스가 그 파일을 잠깐 열어 두면 os.replace 가 WinError 5·32·33 으로 거부한다.
+#   javis_lock 이 없으면(팩 스큐) os.replace 그대로(종전 동작).
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
+
 # ★로케일 비의존 I/O(W-A4 · 선례 javis_bootstrap.py R3/D-IMPL-3 · javis_detect.py G9): ANSI
 #   코드페이지가 UTF-8 이 아닌 Windows(한국어 cp949·서구 cp1252·일본 cp932)에서 stdout 이
 #   파이프로 캡처되면 `✓`·`—`·`↳` 류 특수문자나 한글 출력이 UnicodeEncodeError 로 즉사한다 —
@@ -983,7 +991,7 @@ def _replace_state_obj(path, obj):
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
             f.write("\n")
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
     finally:
         try:
             os.unlink(tmp)

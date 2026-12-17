@@ -11,7 +11,7 @@
 #![cfg(unix)]
 
 use super::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// 「새로 안 뜸」 을 정하기 전에 기다리는 실제 시간.
@@ -126,10 +126,6 @@ async fn breathe() {
     std::thread::sleep(Duration::from_millis(20));
 }
 
-fn python3_present(root: &Path) -> bool {
-    std::process::Command::new("python3").arg("-c").arg("pass").current_dir(root).status().map(|s| s.success()).unwrap_or(false)
-}
-
 /// 앞 회차 셸이 살아 있는 동안 만기가 세 번 와도 셸은 하나다.
 #[tokio::test]
 async fn red_live_round_blocks_the_next_rounds() {
@@ -178,7 +174,6 @@ async fn red_limit_passed_still_blocks_relax_on() {
 #[tokio::test]
 async fn red_text_command_round_blocks_too() {
     let mut r = Rig::new("cys-text", false);
-    assert!(python3_present(&r.root), "시험 전제: python3");
     let job = builtin_jobs().into_iter().find(|j| j["id"] == "learn-ttl-audit").expect("내장 text_command 잡");
     r.id = "learn-ttl-audit".into();
     let body = format!(
@@ -188,7 +183,7 @@ async fn red_text_command_round_blocks_too() {
     std::fs::write(r.root.join("pack/bin/javis_learn.py"), body).unwrap();
     r.job(job);
     r.due_tick();
-    assert_eq!(r.wait_starts(1, GUARD).await, 1, "첫 회차는 뜬다");
+    assert_eq!(r.wait_starts(1, GUARD).await, 1, "첫 회차는 뜬다(대역은 잡 명령의 python3 로 돈다)");
     r.due_tick();
     r.due_tick();
     assert_eq!(r.wait_starts(2, SETTLE).await, 1, "text_command 의 앞 회차가 살아 있는데 새로 띄웠다");

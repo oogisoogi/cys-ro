@@ -3634,7 +3634,9 @@ async fn output_freeing_round(child: &mut tokio::process::Child, slot: &mut Opti
         },
         async {
             let st = child.wait().await;
-            slot.take();
+            if st.is_ok() {
+                slot.take(); // 거두기에 실패하면 놓지 않는다 — 셸이 끝났다고 말할 수 없다
+            }
             st
         }
     );

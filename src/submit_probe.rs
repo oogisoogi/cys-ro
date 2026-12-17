@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(input_line_empty(&b), Some(true), "일하는 중 빈 입력줄(U+00A0) = 종전대로 빈 줄");
         // 대조 — 준비가 아니다
         let rule = "─".repeat(40);
-        let shell_echo = "PS C:\\Users\\u> echo 'x'\n❯ Press up to edit queued messages\nPS C:\\Users\\u> ";
+        let shell_echo = "PS C:\\work> echo 'x'\n❯ Press up to edit queued messages\nPS C:\\work> ";
         assert!(!input_line_queued_notice(shell_echo), "테두리 없는 셸 에코");
         let trust = format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit");
         assert!(!input_line_queued_notice(&trust), "폴더 신뢰 창");

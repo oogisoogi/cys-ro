@@ -145,7 +145,7 @@ fn n3_launch_line_residue_after_clear() {
     let body = fn_body(prod(), "fn verify_launch_line_before_return(");
     let m = body.find("LaunchLineVerdict::Mangled =>").unwrap();
     assert!(body[m..].contains("if !clear_launch_line(sid, launch_line)"));
-    let clr = fn_body(prod(), "fn clear_launch_line(");
+    let clr = fn_body(prod(), "fn clear_launch_line_with("); // codex 1R MAJOR 2 — 키 차례는 주입형 판정 함수에
     assert!(clr.contains(r#"["C-u", "Escape"]"#), "C-u 가 먼저여야(N4)");
 }
 
@@ -158,4 +158,21 @@ fn m1_clipped_observation_is_not_mangled() {
     assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true), Absent, "잘린 관측을 훼손으로 갈랐다");
     assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false), Mangled, "대조군: 잘림 아님이면 훼손");
     assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true), Intact);
+}
+
+/// ★(codex 1R MAJOR 2) 줄 지움은 **빈 입력줄을 실제로 본 경우만** 성공 — 키 거부·되읽기 실패는 성공이 아니다(그 위에 다시 치면 합쳐진 줄이
+/// 보낸 줄로 끝나 Intact 로 Return 될 수 있다).
+#[test]
+fn m2_clear_counts_only_an_observed_empty_line() {
+    let prompt = || Some("PS C:\\Users\\runner> ".to_string());
+    // 대조군: 키 수락 + 되읽기 빈 줄 = 성공
+    assert!(clear_launch_line_with(|_| Ok(()), prompt, SENT));
+    // 키 거부(C-u·Escape 둘 다) = 실패
+    assert!(!clear_launch_line_with(|_| Err("refused".into()), prompt, SENT), "키 거부를 지움 성공으로 셌다");
+    // 되읽기 실패 = 실패
+    assert!(!clear_launch_line_with(|_| Ok(()), || None, SENT), "되읽기 실패를 지움 성공으로 셌다");
+    // C-u 거부 · Escape 수락 뒤 빈 줄 = 성공(둘째 키가 지웠다)
+    let mut n = 0;
+    assert!(clear_launch_line_with(|k| { n += 1; if k == "C-u" { Err("x".into()) } else { Ok(()) } }, prompt, SENT));
+    assert_eq!(n, 2);
 }

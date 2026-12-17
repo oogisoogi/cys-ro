@@ -17236,20 +17236,36 @@ fn launch_line_residue(cursor_left: &str, launch_line: &str) -> bool {
     [tail, piece(0, 8), piece(1, 8)].iter().any(|p| !p.is_empty() && left.contains(p.as_str()))
 }
 
-/// ★(N3·N4) IO — 입력줄 지우기: C-u → 되읽기 → 남았으면 Escape → 되읽기. 참 = 비었음(또는 판정 재료 없음 = 옛 데몬) · 거짓 = 끝내 남음.
+/// ★(N3·N4) IO — 입력줄 지우기: C-u → 되읽기 → 남았으면 Escape → 되읽기. 참 = 빈 입력줄을 **실제로 봤다** · 거짓 = 끝내 남음 또는 확인 못 함.
 fn clear_launch_line(sid: u64, launch_line: &str) -> bool {
-    let left_now = || {
-        request("surface.read_text", json!({"surface_id": sid}))
-            .ok()
-            .and_then(|r| r["cursor_left"].as_str().map(String::from))
-    };
+    clear_launch_line_with(
+        |key| {
+            request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true})).map(|_| ())?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        },
+        || {
+            request("surface.read_text", json!({"surface_id": sid}))
+                .ok()
+                .and_then(|r| r["cursor_left"].as_str().map(String::from))
+        },
+        launch_line,
+    )
+}
+
+/// ★(codex 1R MAJOR 2) 줄 지움 판정(키 보내기·되읽기를 주입) — 키가 거부됐거나 되읽기가 실패한 회차는 **성공으로 세지 않는다**
+/// (종전: 키 오류를 버리고 되읽기 실패를 참으로 쳐 지워지지 않은 줄 위에 다시 쳤다). 참 = 수락된 키 뒤 되읽기에서 흔적 없는 줄을 봤다.
+fn clear_launch_line_with(
+    mut send_key: impl FnMut(&str) -> Result<(), String>,
+    mut left_now: impl FnMut() -> Option<String>,
+    launch_line: &str,
+) -> bool {
     for key in ["C-u", "Escape"] {
-        let _ = request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true}));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        match left_now() {
-            None => return true,
-            Some(l) if !launch_line_residue(&l, launch_line) => return true,
-            Some(_) => {}
+        if send_key(key).is_err() {
+            continue; // 거부된 키 = 지운 것이 아니다(다음 키로)
+        }
+        if left_now().is_some_and(|l| !launch_line_residue(&l, launch_line)) {
+            return true;
         }
     }
     false

@@ -11724,7 +11724,8 @@ def _self_test():
         check("C43(R4 리뷰 minor): _enable_mcp_server 는 시더와 같은 잠금(.claude.json.seed-lock) 아래에서만 읽기~쓰기 — 못 잡으면 무쓰기 사유 반환",
               "SEED_TRUST_LOCK_NAME" in mcp_src and "_try_lock_nb(lf)" in mcp_src and "_open_nofollow(lock_path" in mcp_src
               and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("_read_json_tolerant(config_path)")
-              and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("(tmp, config_path)   # 1124")   # 교체 = 1124 되풀이 경유(글자 재핀)
+              and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("os.replace(tmp, config_path)")   # 교체 1회(1124 · master#f11b0f44 재핀)
+              and "rmw_with_retry" in mcp_src   # 윈 일시 거부 되풀이 = 다시 읽기부터(옛 tmp 재교체 금지)
               # ★R5(리뷰 minor · 이 WP 의 R4 자기 핀 재핀): 잠금 아래 판독도 막히지 않는 가드 경유(무가드 open 0) —
               #   FIFO 에서 막히면 preflight --fix 가 **시드 잠금을 쥔 채** 영구 정지한다.
               and "json.load(open(" not in mcp_src and "_read_json_tolerant(config_path)" in mcp_src

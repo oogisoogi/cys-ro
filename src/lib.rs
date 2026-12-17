@@ -1210,8 +1210,24 @@ pub fn gate_followup_allowed(wire: &str) -> bool {
 pub const GATE_PENDING_STALE_GATE: &str = "gate_pending_stale";
 
 /// 부트가 claude 입력창을 상한 안에 못 봐 주입을 보류한 좌석의 관문 id — 사람이 답할 관문 창을 **본 적 없는** 표지다.
-/// 생산 = `cys.rs` 부트 입력 대기(30초) · 해제 = 데몬이 준비된 claude 입력창을 관측하면(`cysd gate_release` · 1.1.24 ㉡ A).
+/// ★1.1.24 부터 CLI 는 이 id 를 쓰지 않는다(이어짐 = `_resumed` · 새 대화 = `_fresh`). 이 값은 **옛 판(1.1.22·1.1.23)이 찍은 모호한 표지**다
+/// — 데몬이 풀지는 [`GATE_LEGACY_INPUT_NOT_READY_RELEASABLE`] 가 정한다.
 pub const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+/// 같은 표지인데 **새 대화**(이어진 대화 아님 · `--resume` 없이 띄움)로 기동한 좌석 — 전문 디렉티브가 한 번도 안 들어갔다.
+/// 데몬은 이 표지를 풀지 않는다(전문 주입·각성 래치를 대신할 수 없다 · codex 2R BLOCK) · 화면도 「처음 켜지며」 그대로(사실).
+pub const GATE_ID_INPUT_NOT_READY_FRESH: &str = "claude_input_not_ready_fresh";
+/// 새 판(1.1.24~) 표지 — **실제로 이어진 대화**(`effective_resume`)의 입력창 미실측. 데몬이 준비된 입력창을 보면 푼다(양성 증거).
+pub const GATE_ID_INPUT_NOT_READY_RESUMED: &str = "claude_input_not_ready_resumed";
+
+/// ★결정 지점(1.1.24 · codex 3R ↔ master#64bc85de 「이미 표지가 박힌 채 올라온 기기도 풀리는지」): 옛 판(1.1.22·1.1.23) CLI 가 찍은
+/// `claude_input_not_ready` 는 이어짐 구분이 없다. 참 = 데몬이 그것도 푼다(윈 실측 = 되살린 master · 종전 = 영영 막힘) ·
+/// 거짓 = 양성 증거(_resumed)만 푼다(옛 표지는 1.1.23 처럼 남는다).
+pub const GATE_LEGACY_INPUT_NOT_READY_RELEASABLE: bool = true;
+
+/// 데몬이 준비된 입력창을 보면 풀어도 되는 입력창 대기 표지인가(순수 · cysd gate_release 와 UI 문구가 같은 규칙 — UI 는 사본 judge/revive.ts).
+pub fn gate_input_wait_releasable(gate: &str) -> bool {
+    gate == GATE_ID_INPUT_NOT_READY_RESUMED || (GATE_LEGACY_INPUT_NOT_READY_RELEASABLE && gate == GATE_ID_INPUT_NOT_READY)
+}
 
 /// 표식이 아직 유효한가 — **순수 코어**(시계·env 비의존, 진리표 테스트 대상).
 ///

@@ -10,8 +10,8 @@
 //! ## 무엇을 하나
 //! 워치독 틱마다 **master 좌석**의 표지를 본다(master 만 `cys boot` 편성 밖 — 다른 역할은 `cys boot` 재관측 채택이 맡는다 · codex 1R).
 //! **세 가지가 함께** 참이면 표지를 지운다(= `surface.gate_pending clear` 와 같은 결과 · 이벤트 1줄):
-//! ⑴ 표지의 관문 id 가 `claude_input_not_ready`(사람이 답할 관문 창을 본 적 없는 표지 — 신뢰·로그인 같은 진짜 관문은 종전대로
-//!    `cys boot` 재관측이 맡는다) ⑵ 데몬이 그 좌석에서 에이전트 프로세스를 지금 보고 있다(`agent_alive == Some(true)`)
+//! ⑴ 표지의 관문 id 가 `claude_input_not_ready`(이어진 대화(`--resume`)에서 사람이 답할 관문 창을 본 적 없는 표지 — 새 대화는
+//!    `claude_input_not_ready_fresh` 라 풀지 않는다(전문 미주입 · codex 2R) · 신뢰·로그인 같은 진짜 관문은 종전대로 `cys boot` 재관측) ⑵ 데몬이 그 좌석에서 에이전트 프로세스를 지금 보고 있다(`agent_alive == Some(true)`)
 //! ⑶ 화면이 claude 입력창이고 사람 글 없이 입력을 받는다([`cys::submit_probe::claude_composer_idle`] — 빈 입력줄 또는 쌓인 글 안내).
 //! 표지에 실린 복원 지시(`followup` — [RESTORE]/[RECOVER] 고정 문안)는 **버리지 않고** 그 좌석의 기존 대기열(`pending_queue`)에
 //! 넣는다 — 배달은 기존 큐 배달자(`deliver_queued`)가 「입력줄이 빌 때 · 턴 경계 · 사람 타이핑 직후 금지」 를 지켜 맡는다.
@@ -36,7 +36,7 @@ const QUEUE_CAP: usize = 100;
 
 /// 풀어도 되는가 — 순수 판정(진리표 시험 대상).
 pub(crate) fn release_verdict(gate: &str, agent_alive: Option<bool>, screen: &str) -> bool {
-    gate == cys::GATE_ID_INPUT_NOT_READY && agent_alive == Some(true) && cys::submit_probe::claude_composer_idle(screen)
+    cys::gate_input_wait_releasable(gate) && agent_alive == Some(true) && cys::submit_probe::claude_composer_idle(screen)
 }
 
 /// 표지에 실린 복원 지시를 **좌석 역할에 맞는 고정 문안**으로 고른다(저장된 글을 그대로 보내지 않는다 —
@@ -60,26 +60,99 @@ pub(crate) fn followup_for_seat(stored: Option<&str>, role: Option<&str>) -> Opt
 }
 
 /// 워치독 틱 진입점.
+/// 옛 판 표지(이어짐 구분 없는 `claude_input_not_ready`)의 이어짐 사실(master#ac9cdd46 · 데몬이 이미 아는 것만 — 새 추론 장치 아님).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Continuity {
+    /// 좌석 세션 기록에 좌석이 태어나기 **앞선** 기록이 있다 = 이어진 대화.
+    Continued,
+    /// 기록은 읽었고 가장 이른 것이 좌석 탄생 **뒤** = 이 좌석에서 새로 시작한 대화(확인됨) — 풀지 않는다.
+    Fresh,
+    /// 등록된 기록 없음·못 읽음·시각 없음 = 모름 — 푼다(A · 안 풀면 끝까지 막힘).
+    Unknown,
+}
+
+impl Continuity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Continuity::Continued => "continued",
+            Continuity::Fresh => "fresh",
+            Continuity::Unknown => "unknown",
+        }
+    }
+}
+
+/// 순수 — 가장 이른 기록 시각(epoch 초) · 좌석 탄생 시각.
+pub(crate) fn legacy_continuity(earliest_record: Option<f64>, seat_born: f64) -> Continuity {
+    match earliest_record {
+        Some(t) if t.is_finite() && seat_born.is_finite() => {
+            if t < seat_born {
+                Continuity::Continued
+            } else {
+                Continuity::Fresh
+            }
+        }
+        _ => Continuity::Unknown,
+    }
+}
+
+/// 세션 기록(jsonl) 앞부분의 가장 이른 `timestamp`(RFC 3339) — 앞 256 KiB · 200줄만 본다(이어진 대화의 옛 기록은 파일 앞에 있다).
+pub(crate) fn earliest_record_epoch(path: &std::path::Path) -> Option<f64> {
+    use std::io::{BufRead, Read};
+    // ★(codex 4R major) 일반 파일만 — FIFO·장치 같은 특수 파일은 open/read 가 워치독 틱을 멈출 수 있다(모름으로 접는다 · 링크는 따라간 실물로 본다).
+    if !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(f.take(256 * 1024));
+    let mut earliest: Option<f64> = None;
+    for line in reader.lines().take(200) {
+        let Ok(line) = line else { break };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()) else { continue };
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) else { continue };
+        let e = dt.timestamp_millis() as f64 / 1000.0;
+        earliest = Some(earliest.map_or(e, |x: f64| x.min(e)));
+    }
+    earliest
+}
+
+/// 좌석의 옛 판 표지 이어짐 — 등록된 세션 기록과 좌석 탄생 시각으로.
+fn seat_legacy_continuity(s: &crate::state::Surface) -> Continuity {
+    let path = s.registered_transcript.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let earliest = path.and_then(|p| earliest_record_epoch(std::path::Path::new(&p)));
+    legacy_continuity(earliest, s.created_at)
+}
+
+/// 판정 때 본 표지 한 벌(관문 id · since · 복원 지시) — 회수는 이 셋이 그대로일 때만(codex 3R major).
+pub(crate) struct Snapshot {
+    pub gate: String,
+    pub since: f64,
+    pub followup: Option<String>,
+}
+
 ///
 /// ★락: `gate_pending`·`pending_queue`·`parser`·`agent_meta` 를 **하나씩만** 잡았다 놓는다(겹쳐 잡지 않음 = 새 락 순서 간선 0).
-/// 회수는 판정 때 본 표지와 같을 때만(관문 id·since) — 그 사이 CLI 가 다시 찍었으면 다음 틱이 새 표지로 본다.
 pub(crate) fn tick(daemon: &Arc<Daemon>) {
     let seats: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     for s in seats {
         if s.exited.load(Ordering::Relaxed) {
             continue;
         }
-        let Some((gate, since)) = s.gate_pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|g| (g.gate.clone(), g.since)) else {
+        let Some(snap) = s
+            .gate_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|g| Snapshot { gate: g.gate.clone(), since: g.since, followup: g.followup.clone() })
+        else {
             continue;
         };
         // 값싼 걸러내기 먼저(화면 렌더는 해당 표지에만).
-        if gate != cys::GATE_ID_INPUT_NOT_READY {
+        if !cys::gate_input_wait_releasable(&snap.gate) {
             continue;
         }
         // ★(codex 1R BLOCK ①② · 743f0c35b) master 좌석만 — master 는 `cys boot` 편성 밖이라 표지를 푸는 길이 이것뿐이다.
-        //   다른 역할은 `cys boot` 재관측 채택(전문 + 복원 지시 한 제출 + 각성 래치)이 맡는다: 데몬이 먼저 풀면 전문 없는 좌석이
-        //   생존추정으로 접히고, 채택과 겹치면 복원 지시가 두 번 간다. master 는 종전에도 표지가 박히면 전문이 영영 안 들어가고
-        //   대화가 막혔으므로(윈 1.1.23) 풀어 주는 쪽이 엄격히 낫다 — 지침은 SessionStart 각성 훅 · 각성 래치는 안 세운다(사실 아님).
+        //   다른 역할은 `cys boot` 재관측 채택(전문 + 복원 지시 한 제출 + 각성 래치)이 맡는다.
         if crate::watch_wake::role_held_now(daemon, &s).as_deref() != Some("master") {
             continue;
         }
@@ -92,62 +165,85 @@ pub(crate) fn tick(daemon: &Arc<Daemon>) {
             )
         };
         let screen = s.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents();
-        if !release_verdict(&gate, alive, &screen) {
+        if !release_verdict(&snap.gate, alive, &screen) {
             continue;
         }
-        let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // 지시를 잃지 않게 — 실을 지시가 있는데 대기열이 가득이면 이번 틱은 표지를 그대로 둔다(다음 틱 재시도 · 지시 없는 표지는 그냥 푼다).
-        let has_followup = s
-            .gate_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|g| followup_for_seat(g.followup.as_deref(), role.as_deref()).is_some());
-        if has_followup && s.pending_queue.lock().unwrap_or_else(|e| e.into_inner()).len() >= QUEUE_CAP {
-            daemon.bus.publish(
-                "surface.gate_release_deferred",
-                "status",
-                Some(s.id),
-                json!({"gate": gate, "reason": "queue_full"}),
-            );
+        // 옛 판 표지(master#ac9cdd46 결정 A): 새 대화로 **확인된** 것만 안 푼다 · 모르면 푼다.
+        let legacy = (snap.gate == cys::GATE_ID_INPUT_NOT_READY).then(|| seat_legacy_continuity(&s));
+        if legacy == Some(Continuity::Fresh) {
             continue;
         }
-        let taken = {
-            let mut slot = s.gate_pending.lock().unwrap_or_else(|e| e.into_inner());
-            match slot.as_ref() {
-                Some(g) if g.gate == gate && g.since == since => slot.take(),
-                _ => None, // 판정과 회수 사이에 표지가 바뀌었다 — 다음 틱이 새 표지로 다시 본다.
-            }
-        };
-        let Some(mark) = taken else { continue };
-        let followup = followup_for_seat(mark.followup.as_deref(), role.as_deref());
-        // 멱등: 같은 복원 지시가 이 경로로 이미 큐에 있으면 다시 넣지 않는다(재표식·재회수에도 지시 1건).
-        let entry = followup.and_then(|text| {
+        release_seat(daemon, &s, &snap, legacy);
+    }
+}
+
+/// 한 좌석 회수(판정은 끝났다) — 반환 = 표지를 지웠는가.
+/// 큐 한 임계영역(codex 2R minor): 같은 지시가 이 경로로 이미 있으면 넣을 것 없음(멱등 · 용량 무관) · 넣어야 하는데 가득이면 이번 틱은
+/// 표지를 그대로 둔다(지시를 잃지 않게 · 다음 틱 재시도) · 아니면 넣는다. 그 뒤 표지 회수는 스냅샷과 같을 때만(CAS).
+pub(crate) fn release_seat(
+    daemon: &Arc<Daemon>,
+    s: &Arc<crate::state::Surface>,
+    snap: &Snapshot,
+    legacy: Option<Continuity>,
+) -> bool {
+    let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let followup = followup_for_seat(snap.followup.as_deref(), role.as_deref());
+    let entry = match followup {
+        None => None,
+        Some(text) => {
             let mut q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.iter().any(|e| e.origin == ORIGIN && e.text == text) {
-                return None;
+                None
+            } else if q.len() >= QUEUE_CAP {
+                drop(q);
+                daemon.bus.publish(
+                    "surface.gate_release_deferred",
+                    "status",
+                    Some(s.id),
+                    json!({"gate": snap.gate, "reason": "queue_full"}),
+                );
+                return false;
+            } else {
+                let e = daemon.next_queue_entry(text.to_string(), Some(FROM.to_string()), ORIGIN);
+                q.push_back(e.clone());
+                Some((e, q.len()))
             }
-            let e = daemon.next_queue_entry(text.to_string(), Some(FROM.to_string()), ORIGIN);
-            q.push_back(e.clone());
-            Some((e, q.len()))
-        });
-        daemon.bus.publish(
-            "surface.gate_cleared",
-            "status",
-            Some(s.id),
-            json!({"role": role, "gate": gate, "since": since, "reason": "observed_ready",
-                   "followup_queued": entry.as_ref().map(|(e, _)| e.id.clone())}),
-        );
-        if let Some((e, depth)) = entry {
-            daemon.bus.publish(
-                "queue.enqueued",
-                "queue",
-                Some(s.id),
-                crate::state::queue_enqueued_payload(&e, depth, json!(FROM), None),
-            );
-            daemon.persist_queue_state();
         }
+    };
+    let taken = {
+        let mut slot = s.gate_pending.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(g) if g.gate == snap.gate && g.since == snap.since && g.followup == snap.followup => slot.take(),
+            _ => None,
+        }
+    };
+    if taken.is_none() {
+        // 판정과 회수 사이에 표지가 바뀌었다(진짜 관문·새 대화로 재표식 등) — 방금 넣은 복원 지시를 id 로 되돌린다(codex 3R major ·
+        //   남기면 그 뒤 정상 채택이 전문 + 지시를 직접 넣을 때 중복). 다음 틱이 새 표지로 다시 본다.
+        if let Some((e, _)) = &entry {
+            s.pending_queue.lock().unwrap_or_else(|x| x.into_inner()).retain(|q| q.id != e.id);
+        }
+        return false;
     }
+    if let Some((e, depth)) = &entry {
+        daemon.bus.publish(
+            "queue.enqueued",
+            "queue",
+            Some(s.id),
+            crate::state::queue_enqueued_payload(e, *depth, json!(FROM), None),
+        );
+        daemon.persist_queue_state();
+    }
+    daemon.bus.publish(
+        "surface.gate_cleared",
+        "status",
+        Some(s.id),
+        json!({"role": role, "gate": snap.gate, "since": snap.since, "reason": "observed_ready",
+               "followup_queued": entry.as_ref().map(|(e, _)| e.id.clone()),
+               // 옛 판 표지였는가(뒤에 셀 수 있게 · master#ac9cdd46) — 새 판 표지 = null · 옛 판 = 이어짐 사실(continued|unknown)
+               "legacy_mark": legacy.map(Continuity::as_str)}),
+    );
+    true
 }
 
 #[cfg(test)]
@@ -325,6 +421,149 @@ mod tests {
         tick(&d);
         assert!(w.gate_pending_wire().is_object(), "worker 표지를 데몬이 풀었다(cys boot 채택 몫)");
         assert!(queued(&w).is_empty());
+    }
+
+    /// codex 2R BLOCK: 새 대화(전문 미주입) master 의 표지(`_fresh`)는 같은 윈 화면이어도 풀지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_master_mark_is_not_released() {
+        let d = drill_daemon("fresh");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY_FRESH, crate::state::now_epoch() - 5.0, None);
+        tick(&d);
+        assert!(m.gate_pending_wire().is_object(), "새 대화 master 표지를 데몬이 풀었다(전문 미주입 좌석이 정상처럼 된다)");
+    }
+
+    /// codex 3R: 새 판 이어짐 표지(_resumed)도 같은 조건이면 푼다 · 회수 대조(CAS) 실패 = 방금 넣은 복원 지시를 되돌린다.
+    #[cfg(unix)]
+    #[test]
+    fn resumed_mark_releases_and_failed_take_rolls_back_the_queued_followup() {
+        let d = drill_daemon("resumed");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY_RESUMED, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        tick(&d);
+        assert!(m.gate_pending_wire().is_null(), "새 판 이어짐 표지가 안 풀렸다");
+        assert_eq!(queued(&m).len(), 1);
+        // 판정 뒤·회수 전에 표지가 바뀐 꼴(진짜 관문으로 재표식) — 순수 단계 함수로 재현: 넣은 항목은 회수 실패면 되돌린다.
+        let d2 = drill_daemon("rollback");
+        let m2 = seat(&d2, "master");
+        mark(&m2, "folder-trust", crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        let snap = Snapshot { gate: cys::GATE_ID_INPUT_NOT_READY.into(), since: 1.0, followup: Some(cys::RESTORE_DIRECTIVE_MASTER.into()) };
+        assert!(!release_seat(&d2, &m2, &snap, None), "바뀐 표지를 회수했다");
+        assert!(queued(&m2).is_empty(), "회수 실패인데 복원 지시가 큐에 남았다");
+        assert!(m2.gate_pending_wire().is_object(), "진짜 관문 표지를 지웠다");
+    }
+
+    /// master#ac9cdd46: 옛 판 표지 — 새 대화로 확인된 것만 안 풂 · 모르면 풂 · 이벤트에 legacy_mark.
+    #[test]
+    fn legacy_continuity_truth_table() {
+        assert_eq!(legacy_continuity(Some(100.0), 200.0), Continuity::Continued);
+        assert_eq!(legacy_continuity(Some(200.0), 200.0), Continuity::Fresh);
+        assert_eq!(legacy_continuity(Some(300.0), 200.0), Continuity::Fresh);
+        assert_eq!(legacy_continuity(None, 200.0), Continuity::Unknown);
+        assert_eq!(legacy_continuity(Some(f64::NAN), 200.0), Continuity::Unknown);
+    }
+
+    fn transcript(dir: &std::path::Path, stamps: &[&str]) -> String {
+        let p = dir.join("s.jsonl");
+        let body: String = stamps.iter().map(|t| format!("{{\"type\":\"user\",\"timestamp\":\"{t}\"}}\n")).collect();
+        std::fs::write(&p, format!("{{\"type\":\"summary\"}}\nnot json\n{body}")).unwrap();
+        p.display().to_string()
+    }
+
+    /// codex 4R major: 등록 경로가 FIFO 같은 특수 파일이면 워치독 틱이 open/read 에서 멈추면 안 된다 — 일반 파일만 읽고 나머지는 모름.
+    #[cfg(unix)]
+    #[test]
+    fn earliest_record_epoch_never_blocks_on_a_fifo() {
+        let dir = std::env::temp_dir().join(format!("cys-gr-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("s.jsonl");
+        let _ = std::fs::remove_file(&fifo);
+        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "시험 전제: mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(earliest_record_epoch(&p));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        // 막혔으면 쓰는 쪽을 열어 풀어 준다(시험 스레드 정리)
+        if got.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.ok(), Some(None), "FIFO 경로에서 판독이 3초 안에 「모름」 으로 돌아오지 않았다(워치독 틱 정지)");
+        assert_eq!(earliest_record_epoch(std::path::Path::new("/nonexistent/x.jsonl")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_mark_confirmed_fresh_stays_and_continued_or_unknown_releases_with_a_count_field() {
+        let dir = std::env::temp_dir().join(format!("cys-gr-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ev = |d: &Arc<Daemon>, rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>| {
+            let mut out = None;
+            while let Ok(e) = rx.try_recv() {
+                if e["name"] == json!("surface.gate_cleared") {
+                    out = Some(e["payload"]["legacy_mark"].clone());
+                }
+            }
+            let _ = d;
+            out
+        };
+        for (why, stamps, want_release, want_field) in [
+            ("새 대화 확인(기록이 모두 좌석 탄생 뒤)", vec!["2099-01-01T00:00:00Z"], false, None),
+            ("이어진 대화(좌석 탄생 앞선 기록)", vec!["2099-01-01T00:00:00Z", "2001-01-01T00:00:00.123Z"], true, Some(json!("continued"))),
+            ("모름(시각 있는 기록 없음)", vec![], true, Some(json!("unknown"))),
+        ] {
+            let d = drill_daemon("legacy");
+            let m = seat(&d, "master");
+            alive(&m);
+            paint(&m, &win_fixture("--- 화면 꼬리 A"));
+            *m.registered_transcript.lock().unwrap() = Some(transcript(&dir, &stamps));
+            mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+            let mut rx = d.bus.subscribe();
+            tick(&d);
+            assert_eq!(m.gate_pending_wire().is_null(), want_release, "{why}");
+            assert_eq!(ev(&d, &mut rx), want_field, "{why}: 이벤트 legacy_mark");
+            if !want_release {
+                assert!(queued(&m).is_empty(), "{why}: 안 풀었는데 지시를 넣었다");
+            }
+        }
+        // 새 판 표지 = legacy_mark null
+        let d = drill_daemon("newmark");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY_RESUMED, crate::state::now_epoch() - 5.0, None);
+        let mut rx = d.bus.subscribe();
+        tick(&d);
+        assert_eq!(ev(&d, &mut rx), Some(serde_json::Value::Null));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex 2R minor: 큐가 가득이어도 같은 지시가 이미 큐에 있으면(넣을 것 없음) 푼다.
+    #[cfg(unix)]
+    #[test]
+    fn full_queue_with_the_same_followup_already_queued_still_releases() {
+        let d = drill_daemon("fulldup");
+        let m = seat(&d, "master");
+        alive(&m);
+        paint(&m, &win_fixture("--- 화면 꼬리 A"));
+        let pre = d.next_queue_entry(cys::RESTORE_DIRECTIVE_MASTER.to_string(), Some("cysd-gate-release".into()), ORIGIN);
+        m.pending_queue.lock().unwrap().push_back(pre);
+        for i in 1..QUEUE_CAP {
+            let e = d.next_queue_entry(format!("other {i}"), None, "test");
+            m.pending_queue.lock().unwrap().push_back(e);
+        }
+        mark(&m, cys::GATE_ID_INPUT_NOT_READY, crate::state::now_epoch() - 5.0, Some(cys::RESTORE_DIRECTIVE_MASTER));
+        tick(&d);
+        assert!(m.gate_pending_wire().is_null(), "넣을 것이 없는데 큐 가득으로 미뤘다");
+        assert_eq!(m.pending_queue.lock().unwrap().len(), QUEUE_CAP, "큐에 더 넣었다");
     }
 
     /// 멱등 · 큐 용량: 같은 복원 지시가 이미 이 경로로 큐에 있으면 다시 넣지 않는다 · 지시 없는 표지는 큐가 가득이어도 푼다(minor).

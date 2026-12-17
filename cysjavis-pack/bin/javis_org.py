@@ -293,6 +293,7 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
     with open(lock, "w") as lf:
         _flock(lf)
         reg = load_json(depts_path, {"depts":{}})
+        changed = False
         for name, e in reg.get("depts", {}).items():
             cwd_base = os.path.basename(expand(e.get("cwd","")).rstrip("/"))
             # ★K2-06(2026-09-17 한글 사용자명 감사): macOS 에서 등재 cwd 는 커널 표기(NFD)일 수 있다 — cys-dept
@@ -303,7 +304,9 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
             if (display and nfc(cwd_base) == nfc(display)) or nfc(cwd_base) == nfc(key):  # 한글 display 1차·영문 key 레거시 2차
                 if not e.get("mission_key"):
                     e["mission_key"] = mission_key
-        _atomic_write(depts_path, reg)
+                    changed = True
+        if changed:   # 1124(master#15d51b68 ㉠): 바뀐 것 없으면 쓰지 않는다 — 대개 cys-dept 가 예약 때 이미 적어 둔다. 쓸 일 없는 교체가 윈에서
+            _atomic_write(depts_path, reg)   #   끝내 거부되면 _finish_create 가 살아 있는 부서를 「만들지 못했습니다 · 지우세요」 로 안내했다
 
 def v_catalog_consistency(depts, catalog):
     """기존 catalog key의 recorded display/cwd ≠ manifest display/cwd면 거부 (R3-2 display drift 차단).

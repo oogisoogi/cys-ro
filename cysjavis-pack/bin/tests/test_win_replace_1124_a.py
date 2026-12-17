@@ -130,6 +130,25 @@ class O_OrgAtomicWrite(_Inject):
         self.assertEqual(self.get(self.depts), old)
         self.assertEqual(self.tmp_residue(), [])
 
+    def test_2c_backfill_nothing_to_change_does_not_write(self):
+        """master#15d51b68 ㉠: mission_key 가 이미 있으면(cys-dept 가 예약 때 적는다) depts.json 을 다시 쓰지 않는다 —
+        끝내 거부여도 예외 0 = 부서 만들기가 「만들지 못했습니다 · 남은 것을 지우세요」 로 끝나지 않는다."""
+        old = {"depts": {"dept-1": {"cwd": "/x/교육부", "socket": "/s", "mission_key": "edu"}}}
+        self.put(self.depts, old)
+        self.inject(10 ** 6)
+        javis_org.backfill_mission_key(self.depts, "edu", "edu", "교육부")     # 예외 없음
+        self.assertEqual(self.get(self.depts), old)
+        self.assertEqual(self.calls, [], "바뀐 것 없으면 교체 0회")
+        self.assertEqual(self.tmp_residue(), [])
+
+    def test_2d_backfill_no_match_does_not_write(self):
+        old = {"depts": {"dept-9": {"cwd": "/x/다른부", "socket": "/s"}}}
+        self.put(self.depts, old)
+        self.inject(10 ** 6)
+        javis_org.backfill_mission_key(self.depts, "edu", "edu", "교육부")
+        self.assertEqual(self.get(self.depts), old)
+        self.assertEqual(self.calls, [])
+
     def test_3_mac_path_single_replace_unchanged(self):
         self.put(self.cat, OLD_CAT)
         self.inject(0, windows=False)

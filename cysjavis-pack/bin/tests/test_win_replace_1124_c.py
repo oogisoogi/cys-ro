@@ -308,6 +308,14 @@ class R_Fix3ReadErrorNoWrite(_Inject):
             self.P.cmd_tombstone(argparse.Namespace(socket="s", dept=True, role="b", remove=False))
         self.assertEqual(self._after(), self.orig)
 
+    def test_restore_precheck_unreadable_is_not_corrupt(self):
+        """codex r1 BLOCK: restore 전처리(_recover_retention_file)가 못 읽음을 손상으로 보고 격리·폴백 재작성하지 않는다."""
+        _make_unreadable(self, self.dept)
+        rec = self.P._recover_retention_file("s", self.dept, "dept_roster")
+        self.assertEqual(rec["status"], "unreadable")               # 고치기 전 = degraded/unrecoverable(격리됨)
+        self.assertEqual([n for n in os.listdir(self.tmp) if "corrupt" in n], [])
+        self.assertEqual(self._after(), self.orig)
+
     def test_load_desired_roster_unreadable_raises_missing_is_empty(self):
         p = self.P.desired_roster_path("s")
         os.makedirs(os.path.dirname(p), exist_ok=True)

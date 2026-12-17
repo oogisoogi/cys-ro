@@ -275,5 +275,24 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertIn("보내는 중 들어온 사건", sent[1])
         self.assertIsNone(self.M._load_pending(path))
 
+    def test_w6_fix3_fastfail_keeps_request_coalesced_during_failed_send(self):
+        """fix3 codex r1 BLOCK: fast-fail(연속 실패 상한) 정리도 보내는 중 병합된 새 요청은 지우지 않는다."""
+        rc, _ = self._enqueue("첫 사건", "k1")
+        path = self.M._pending_path("master", "t-d")
+
+        def failing_run(cmd, **kw):
+            self._enqueue("실패 중 들어온 사건", "k2")
+            raise subprocess.CalledProcessError(1, cmd)
+        ns = argparse.Namespace(target=None, deliver=True)
+        with mock.patch.dict(os.environ, {"JAVIS_FASTFAIL_MAX": "1"}), \
+                mock.patch.object(self.M, "paused_evidence", lambda: (False, [])), \
+                mock.patch.object(self.M, "_target_alive", lambda t: "alive"), \
+                mock.patch.object(self.M.subprocess, "run", failing_run), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.M.cmd_drain(ns)
+        left = self.M._load_pending(path)
+        self.assertIsNotNone(left)                                 # 고치기 전 = fast-fail 이 통째로 지움
+        self.assertIn("k2", left.get("idempotency_keys", []))
+
 if __name__ == "__main__":
     unittest.main()

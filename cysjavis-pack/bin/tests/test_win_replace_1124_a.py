@@ -343,6 +343,28 @@ class F4_Fix3FormationReadErrorNoWrite(unittest.TestCase):
             self.assertEqual(json.load(f), orig)                  # 고치기 전 = attempts 잃은 새 상태로 덮임
         self.assertIn("못 읽", err.getvalue())
 
+    def test_onboard_arm_first_read_denied_only(self):
+        """codex r1 MAJOR: 첫 판독만 거부되고 바로 풀려도 덮지 않는다(두 번째 열기 성공으로 판정을 뒤집지 않음)."""
+        import base64
+        import builtins
+        path = javis_formation._onboard_path("s")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        orig = {"proposal_id": "p0", "sent": {"k": 1}, "tries": {}}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(orig, f)
+        real_open, n = builtins.open, {"c": 0}
+
+        def flaky_open(p, *a, **k):
+            if p == path and n["c"] == 0 and "r" in (a[0] if a else k.get("mode", "r")):
+                n["c"] += 1
+                raise PermissionError(13, "일시 거부")
+            return real_open(p, *a, **k)
+        spec = base64.urlsafe_b64encode(json.dumps({"v": 1, "id": "p1", "display": "교육부"}).encode()).decode()
+        with mock.patch("builtins.open", flaky_open), redirect_stderr(io.StringIO()):
+            self.assertIsNone(javis_formation.onboard_arm("s", "edu", spec))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), orig)                  # 고치기 전(첫 수정) = 새 기록으로 덮임
+
     def test_onboard_arm_skips_when_existing_unreadable(self):
         import base64
         path = javis_formation._onboard_path("s")

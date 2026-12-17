@@ -1324,6 +1324,12 @@ def _roster_file_status(path):
         with open(path, encoding="utf-8") as f:
             json.load(f)
         return "valid"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        # ★1124 fix3 ①(codex r1 BLOCK): 있는데 못 읽음(점유·권한) ≠ 손상 — 손상으로 보면 격리(원본 이동)·폴백 재작성으로
+        #   역할·묘비를 잃는다. 호출부(restore 전처리)는 이 상태면 쓰지 않고 중단한다.
+        return "unreadable"
     except Exception:
         return "corrupt"
 
@@ -1516,6 +1522,8 @@ def _recover_retention_file(socket, path, kind):
     st = _roster_file_status(path)
     if st == "missing":
         return {"status": "missing"}
+    if st == "unreadable":
+        return {"status": "unreadable", "isolated": None}   # 1124 fix3: 격리·폴백 쓰기 안 함
     if st == "valid":
         # ★영속된 degraded: 유효 JSON 이어도 provenance 가 있으면 아직 보류 상태(전 auto-retry 지속).
         prov = _recovered_provenance(path)
@@ -1771,7 +1779,9 @@ def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
     try:
         _dp = desired_roster_path(socket)
         if os.path.exists(_dp):
-            prev = json.load(open(_dp, encoding="utf-8"))
+            prev = _read_roster_raw(_dp)
+    except OSError:
+        raise                          # 1124 fix3 ①: 두 번째 판독도 못 읽음 = 쓰지 않고 실패(보류 표지·축소 가드를 빈 값으로 건너뛰지 않게)
     except Exception:
         prev = {}
     last_seen_rev = prev.get("tombstones_rev")
@@ -1977,7 +1987,9 @@ def _observe_and_persist_depts_locked(socket, rebase=False, retry=True):
     try:
         _dp = dept_roster_path(socket)
         if os.path.exists(_dp):
-            _prev_prov = json.load(open(_dp, encoding="utf-8")).get("recovered_from")
+            _prev_prov = _read_roster_raw(_dp).get("recovered_from")
+    except OSError:
+        raise                          # 1124 fix3 ①: 못 읽으면 부활 보류 표지(recovered_from)를 떨군 채 쓰지 않음
     except Exception:
         _prev_prov = None
     for dept, info in discover_depts().items():
@@ -3563,6 +3575,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     for _p, _kind in ((desired_roster_path(socket), "desired_roster"),
                       (dept_roster_path(socket), "dept_roster")):
         _rec = _recover_retention_file(socket, _p, _kind)
+        if _rec["status"] == "unreadable":
+            # 1124 fix3 ①: 못 읽는 명부로 부활·영속을 진행하면 빈 명부로 묘비·역할을 덮는다 — 아무것도 쓰지 않고 이번 복원 중단
+            log("★1124 fix3: %s 를 못 읽음(점유·권한) — 쓰지 않고 이번 복원 중단(다음 시도에서 다시 읽음)" % _kind)
+            _emit_evt("agent.error", agent="phoenix", summary="%s 읽기 거부 — 복원 중단(덮지 않음)" % _kind)
+            out = {"phoenix_restore": "UNREADABLE", "unreadable_file": _kind, "path": _p,
+                   "note": "명부 파일을 못 읽어(다른 프로세스 점유·권한) 쓰지 않고 중단 — 손상 아님 · 격리 안 함"}
+            if print_result:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            return out
         if _rec["status"] == "unrecoverable":
             log("★C2 손상 감지: %s 파싱 실패·전 폴백(.bak/스냅샷) 불가 — 부활 중단(exit 6). 격리=%s"
                 % (_kind, _rec.get("isolated")))

@@ -1275,14 +1275,19 @@ def onboard_arm(socket, dept, spec_b64, now=None):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _state_write_lock(path):
-            cur = _onboard_read(path)
-            if cur is None and os.path.exists(path):
-                try:
-                    with open(path, "rb"):
-                        pass
-                except OSError as e:     # 1124 fix3 ①: 있는데 못 읽음 — 새 기록으로 덮으면 「보냄」 표지(sent)가 지워져 1회성이 되돌아간다
-                    sys.stderr.write("[formation] 편성 알림 무장 보류 — 기록 파일을 못 읽음(%s) · 덮지 않음\n" % e)
-                    return None
+            # 1124 fix3 ①(codex r1 MAJOR): 첫 판독의 OSError 를 그대로 판정에 쓴다(있는데 못 읽음 = 덮지 않음 ·
+            #   새 기록으로 덮으면 「보냄」 표지(sent)가 지워져 1회성이 되돌아간다). 손상(JSON)·부재는 종전대로 새로 씀.
+            try:
+                with open(path, encoding="utf-8") as f:
+                    cur = json.load(f)
+                cur = cur if isinstance(cur, dict) else None
+            except FileNotFoundError:
+                cur = None
+            except ValueError:
+                cur = None
+            except OSError as e:
+                sys.stderr.write("[formation] 편성 알림 무장 보류 — 기록 파일을 못 읽음(%s) · 덮지 않음\n" % e)
+                return None
             if cur and cur.get("proposal_id") == pid:
                 return path
             _replace_state_obj(path, {

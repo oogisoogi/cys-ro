@@ -732,7 +732,10 @@ def cmd_drain(a):
         if alive == "dead":
             # zombie 가드: 죽은 대상에 배달/병합 유지 금지 → skipped로 종결(pending 제거)
             for path, rec in items:
-                os.remove(path)
+                if _finish_sent(path, rec)[0] == "changed":   # 1124 fix3(codex r1): 사이에 병합된 새 요청은 지우지 않음
+                    _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
+                                    "why": "판정 중 같은 칸에 새 요청 병합 — 다음 drain 이 다시 판정"})
+                    continue
                 _ledger_append({"event": "skipped", "target": target, "wakeup_id": rec["id"],
                                 "why": "target_dead(zombie guard)"})
                 print(f"skipped (대상 사망): {rec['id']} → {target}")
@@ -764,7 +767,10 @@ def cmd_drain(a):
                 if streak >= fastfail_max:
                     # ★G13 fast-fail: 임계 도달 — pending 종결(무한 재시도 차단)·카운터 리셋
                     for path, rec in items:
-                        os.remove(path)
+                        if _finish_sent(path, rec)[0] == "changed":   # 1124 fix3(codex r1): 보내는 중 병합된 새 요청은 남김
+                            _ledger_append({"event": "pending_kept", "target": target, "wakeup_id": rec["id"],
+                                            "why": "배달 실패 중 같은 칸에 새 요청 병합 — 다음 drain 이 보냄"})
+                            continue
                         _ledger_append({"event": "skipped", "target": target,
                                         "wakeup_id": rec["id"],
                                         "why": f"fast-fail(연속 {streak}회 배달실패)"})

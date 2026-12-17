@@ -9443,6 +9443,9 @@ fn main() {
                 // loop, daemon-ready below, then the UI's degraded mode (ui/src/main.ts "handler 가 먹통" block).
                 // 이 기동이 팩을 반영한다면(판 변경 · rc 24 재시도) 자동 복원과 겹치면 실패한다 — 판정은 팩 반영과 같은 답을 쓴다.
                 let boot_hold = if pending_update_plan() == PendingUpdatePlan::Apply { hold_auto_restore() } else { None };
+                // ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 2) 데몬 기동 멈춤 알림 — 시계는 기동 **전에** 켠다(spawn 이 백신에 붙잡혀도 잡는다).
+                let (hw1, hw2) = (handle.clone(), handle.clone());
+                let hw_daemon = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
                 let mut result = boot_first_daemon_step(
                     &default_socket(),
                     launchd_owns,
@@ -9453,6 +9456,7 @@ fn main() {
                     },
                 )
                 .await;
+                drop(hw_daemon);
                 if result.is_err() {
                     for attempt in 1..=20u32 {
                         // ★P1-3: 완전 초기화가 진행 중이면 데몬은 **일부러** 없는 것이다.
@@ -9475,6 +9479,9 @@ fn main() {
                             let _ = handle.emit("daemon-retry-hint", ());
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        // (1.1.24 · master#64bc85de 2) 재시도 회차마다 — 15초 쉼은 멈춤이 아니라 감시 밖, 기동만 잰다(회차 끝 = drop).
+                        let (hw1, hw2) = (handle.clone(), handle.clone());
+                        let _hw = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
                         match ensure_daemon().await {
                             Ok(()) => {
                                 result = Ok(());

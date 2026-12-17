@@ -25,6 +25,9 @@ pub const ONBOARD: Site = Site { id: "onboard", after: Duration::from_secs(20) }
 pub const PACK_APPLY: Site = Site { id: "pack-apply", after: Duration::from_secs(20) };
 /// A4 — 조직 복원 본부 첫 회차(`cys restore --include-master`) — 좌석 수에 비례해 원래 길다.
 pub const RESTORE_HQ: Site = Site { id: "restore-hq", after: Duration::from_secs(120) };
+/// A0 — 데몬 기동(`ensure_daemon_on` · 1.1.24 TICKET=cysr-1124-integ2-1217 · master#64bc85de 2). 윈 작업 경유 기동은 정상에서도
+/// 8+4+4초 대기라 20초면 헛알림 — 30초. 붙잡히는 파일은 형제 기동의 cysd.exe.
+pub const DAEMON_START: Site = Site { id: "daemon-start", after: Duration::from_secs(30) };
 
 /// 깃발 판정(순수): 값이 정확히 "0" 일 때만 끈다.
 pub fn enabled_from(v: Option<&str>) -> bool {
@@ -38,8 +41,10 @@ pub fn enabled() -> bool {
 /// 사람 말(순수). 단추 이름은 넣지 않는다 — 실제 창 화면을 확인하기 전.
 pub fn message(site: Site) -> String {
     // 화면 이름 = cysr(파일 이름을 말할 때만 cys.exe) · 허용 앞에 조건 — 다른 프로그램의 창을 허용하게 만들지 않는다.
+    // 붙잡히는 파일 = 데몬 기동 자리는 형제 기동의 cysd.exe · 나머지는 cys.exe(1.1.24 · master#64bc85de 2).
+    let exe = if site.id == DAEMON_START.id { "cysd.exe" } else { "cys.exe" };
     format!(
-        "cysr 실행이 {}초째 멈춰 있습니다. 백신 확인 창에 적힌 프로그램이 cys.exe 이면 허용해 주세요 — 풀리면 이 안내는 저절로 사라집니다.",
+        "cysr 실행이 {}초째 멈춰 있습니다. 백신 확인 창에 적힌 프로그램이 {exe} 이면 허용해 주세요 — 풀리면 이 안내는 저절로 사라집니다.",
         site.after.as_secs()
     )
 }
@@ -213,11 +218,22 @@ mod tests {
         assert!(message(RESTORE_HQ).contains("120초째"));
     }
 
+    /// (1.1.24 · master#64bc85de 2) 데몬 기동 자리 = 붙잡히는 파일 이름이 cysd.exe(cys.exe 로 쓰면 사용자가 엉뚱한 창을 찾는다).
+    #[test]
+    fn daemon_start_message_names_cysd_exe() {
+        let m = message(DAEMON_START);
+        assert!(m.contains("30초째"), "{m}");
+        assert!(m.contains("창에 적힌 프로그램이 cysd.exe 이면"), "데몬 자리는 cysd.exe: {m}");
+        assert!(message(ONBOARD).contains("프로그램이 cys.exe 이면"), "다른 자리는 그대로: {}", message(ONBOARD));
+        assert!(m.chars().count() <= 90, "짧게({}자): {m}", m.chars().count());
+    }
+
     #[test]
     fn site_thresholds() {
         assert_eq!(ONBOARD.after, Duration::from_secs(20));
         assert_eq!(PACK_APPLY.after, Duration::from_secs(20));
         assert_eq!(RESTORE_HQ.after, Duration::from_secs(120));
+        assert_eq!(DAEMON_START.after, Duration::from_secs(30));
     }
 
     /// 배선 핀(문자열) — 부팅 사슬 세 호출점에서 감시가 **실행보다 앞에** 켜지고, 프런트가 kind·걷기를 듣는다.
@@ -233,6 +249,13 @@ mod tests {
         before("hangwatch::start(hangwatch::ONBOARD", "maybe_windows_onboard()");
         before("hangwatch::start(hangwatch::PACK_APPLY", "init_cmd");
         before("hangwatch::start(hangwatch::RESTORE_HQ", "run_sidecar_restore_judged(None).await");
+        // (1.1.24 · master#64bc85de 2) 데몬 기동 — 부팅 첫 단계와 15초 재시도 각 회차(PC 재기동 뒤 백신이 cysd.exe 를 붙잡으면 알림 0 이던 자리).
+        let boot = main_rs.find("let mut result = boot_first_daemon_step(").expect("부팅 첫 데몬 단계");
+        let w = main_rs[..boot].rfind("hangwatch::start(hangwatch::DAEMON_START").expect("첫 데몬 단계 앞 감시 없음");
+        assert!(boot - w < 400, "감시와 첫 데몬 단계 사이가 너무 멂({})", boot - w);
+        let retry = main_rs[boot..].find("match ensure_daemon().await {").map(|i| i + boot).expect("재시도 ensure_daemon");
+        let w2 = main_rs[..retry].rfind("hangwatch::start(hangwatch::DAEMON_START").expect("재시도 앞 감시 없음");
+        assert!(w2 > boot && retry - w2 < 400, "재시도 회차 감시가 그 회차 바로 앞에 없음");
         assert!(main_ts.contains("kind === \"hang-watch\""), "프런트 kind 분기");
         assert!(main_ts.contains("\"cysr 실행을 기다리는 중\""), "토스트 제목의 화면 이름 = cysr");
         assert!(main_ts.contains("listen(\"hang-watch-clear\""), "프런트 걷기 리스너");

@@ -2031,9 +2031,101 @@ pub struct LedgerRecord {
     pub anomalies: Vec<Anomaly>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub prompt_chars: Option<usize>,
+    /// ★A2(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 1) 기록 당시 대화 id(훅 입력 `session_id` · norm) — 이어받기 ㉠㉢.
+    /// 옛 레코드 = 없음 = 이어받기 불가(R7).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub conversation: Option<String>,
+    /// ★A2 기록 당시 좌석의 **데몬 역할**(env 아님 · hook.decide 의 role) — 이어받기 ㉤.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub role: Option<String>,
+    /// ★A2(규칙 3 · N5) 이어받기 보류 표지 — 오너의 짧은 말(잔여 1~2자) 뒤 재시작 이어받기를 막는다(같은 데몬 안 판정은 무변경).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub carry_hold: Option<CarryHold>,
+    /// ★A4(규칙 4) 이어받기 이력(옛 좌석·옛 표식·시각·대화 · 최근 [`CARRIED_KEEP`] 건).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub carried: Vec<Carried>,
     /// 스키마 1 밖의 필드 전량(보존 전용 · 판정 입력 아님). 위 docstring 참조.
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// ★A2 이어받기 보류 표지 — 언제(초) · 어느 프롬프트(sha256 앞 12자 · 원문 없음).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CarryHold {
+    pub at: f64,
+    pub prompt_sha12: String,
+}
+
+/// ★A4 이어받기 1건의 기록.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Carried {
+    pub from_surface: String,
+    pub from_boot_epoch: Option<f64>,
+    pub at: f64,
+    pub conversation: String,
+}
+
+/// ★A4 이어받기 증거 — 훅 대화의 임대 칸(via_restore 가 지금 좌석·세대인가 · follow 시각 `at`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaseFacts {
+    pub via_restore_here: bool,
+    pub at: u64,
+}
+
+/// ★A3·A4 이 좌석의 순환 예약(`cycle-reserve-<lane>-<좌석>.json`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReserveFacts {
+    pub surface: String,
+    pub boot_epoch: Option<f64>,
+    pub at: u64,
+}
+
+/// ★A4 `carried[]` 보존 상한(최근 것부터 남긴다).
+pub const CARRIED_KEEP: usize = 10;
+
+/// ★A2(DESIGN §1-2 규칙 3 · N5) **이어받기 보류 표지를 세울 말인가**(순수) — 오너 유래 프롬프트에서 선언·질의·ack 절을 뗀 잔여문이
+/// 1~2자(`MISSION_MIN_CHARS` 미만이고 비어 있지 않음)일 때 참. **이 판정에서만** 각 절 끝의 경계 부호(`.!?;…。！？`)·물결·공백을 떼고
+/// ack 비교와 길이 판정을 다시 한다 — 「응.」 = 맞장구(거짓) · 「그만.」·「멈춰!」·「그만」 = 참 · 「그만할까?」 = 질의(거짓) ·
+/// 「그만해」 = 3자(거짓 · 그 말이 임무로 적힌다). 임무 추출([`extract_mission`])은 무변경.
+pub fn carry_hold_wanted(prompt: &str) -> bool {
+    let strip = |c: &str| -> String {
+        c.trim_end_matches(|ch: char| ".!?;…。！？~～".contains(ch) || is_py_space(ch)).trim_matches(is_py_space).to_string()
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for c in split_clauses(drop_client_autocont_line(prompt)) {
+        if crate::declaration::is_declaration_clause(&c) || crate::declaration::is_question_clause(&c) {
+            continue;
+        }
+        let t = strip(&c);
+        if t.is_empty() || is_ack_clause(&t) {
+            continue;
+        }
+        kept.push(t);
+    }
+    let n = collapse_ws(&kept.join(" ")).chars().count();
+    n > 0 && n < MISSION_MIN_CHARS
+}
+
+/// ★A2(규칙 1·3) 훅이 이번 기록에 얹는 대화·역할·보류 표지(순수 · [`apply_plan`] 결과에 적용).
+/// · 새 레코드(Write = 새 임무 상향 또는 선언 재개장) = 대화·역할을 적고 **보류 표지를 푼다** → 그 뒤 이 프롬프트가 보류 말이면 다시 세운다.
+/// · 그 밖(이상징후만 · 무쓰기) = 판정 필드·대화·역할은 그대로 · 이 프롬프트가 보류 말이고 대장에 임무가 있으면 표지만 세운다.
+/// `owner` = 오너 유래 폴드(선언·임무·임무 없음)일 때만 참 — 기계·harness·기동문은 표지를 세우지 않는다.
+pub fn stamp_carry_fields(rec: &mut LedgerRecord, plan_wrote: bool, owner: bool, prompt: &str, conversation: Option<&str>, role: &str, now: f64) {
+    if plan_wrote {
+        rec.conversation = conversation.and_then(norm_conversation);
+        rec.role = (!role.is_empty()).then(|| role.to_string());
+        rec.carry_hold = None;
+    }
+    if owner && carry_hold_wanted(prompt) && rec.mission.as_deref().is_some_and(|m| !m.is_empty()) {
+        use sha2::Digest as _;
+        let sha = format!("{:x}", sha2::Sha256::digest(prompt.as_bytes()));
+        rec.carry_hold = Some(CarryHold { at: now, prompt_sha12: sha[..12].to_string() });
+    }
+}
+
+/// 대화 id 정규화(임대 `norm_id` 와 같은 규약 — 앞뒤 공백 제거 + 소문자 · 빈 값 = None).
+pub fn norm_conversation(id: &str) -> Option<String> {
+    crate::session_lease::norm_id(id)
 }
 
 impl LedgerRecord {
@@ -2121,6 +2213,10 @@ pub fn build_record(
         ledger_status: ledger_status.map(|s| s.as_str().to_string()),
         anomalies: anomalies.iter().map(|(c, d)| Anomaly::new(c, d)).collect(),
         prompt_chars,
+        conversation: None,
+        role: None,
+        carry_hold: None,
+        carried: Vec::new(),
         extra: Default::default(),
     }
 }
@@ -3444,5 +3540,66 @@ mod tests {
         let second = "Your claude.ai usage is available again before the usage-limit reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
         assert!(harness_origin(second).is_none(), "r2: the second phrase is not in the table (no observed inflow)");
         assert!(extract_mission(second).mission.is_some());
+    }
+}
+
+#[cfg(test)]
+mod win_resume_a2_tests {
+    //! TICKET=cysr-1124-win-resume-A-1217 · A2 — 대장 칸(대화·역할) · 이어받기 보류 표지(N5).
+    use super::*;
+
+    /// N5 · 규칙 3 표: 부호를 뗀 뒤 ack 이면 표지 없음 · 1~2자면 표지 · 질의 꼴·3자 이상은 표지 없음.
+    #[test]
+    fn a2_n5_carry_hold_table() {
+        for (p, want) in [
+            ("그만", true), ("그만.", true), ("멈춰!", true), ("중지", true), ("1", true), ("A", true), ("그만 !", true),
+            ("응", false), ("응.", false), ("네!", false), ("ㅇㅋ~", false), ("ok.", false),
+            ("그만할까?", false), ("멈출까?", false), ("그만해", false), ("릴리스 게이트를 통과시켜라", false), ("", false),
+            ("너는 마스터다.", false), ("너는 마스터다. 그만", true),
+        ] {
+            assert_eq!(carry_hold_wanted(p), want, "{p:?}");
+        }
+        // 임무 추출 자체는 무변경(「그만.」 은 3자 = 임무 · 같은 데몬 안 동작 그대로)
+        assert_eq!(extract_mission("그만.").mission.as_deref(), Some("그만."));
+    }
+
+    fn rec(mission: Option<&str>) -> LedgerRecord {
+        build_record(mission, SOURCE_PROMPT, "r", "7", 100.0, Some(5.0), Some(LedgerStatus::Ok), &[], None)
+    }
+
+    /// 규칙 1: 새 레코드에 대화(norm)·역할 · 보류 표지는 새 레코드에서 풀리고, 짧은 말은 임무가 있을 때만 표지를 세운다 · 기계 폴드는 안 세움.
+    #[test]
+    fn a2_stamp_fields_and_hold_lifecycle() {
+        let mut r = rec(Some("일"));
+        stamp_carry_fields(&mut r, true, true, "릴리스 해라", Some(" ABC-1 "), "master", 200.0);
+        assert_eq!((r.conversation.as_deref(), r.role.as_deref(), r.carry_hold.is_none()), (Some("abc-1"), Some("master"), true));
+        // 짧은 말(이상징후만 경로) → 표지만 · 대화·역할 무변경
+        stamp_carry_fields(&mut r, false, true, "그만", Some("zzz"), "worker", 300.0);
+        assert_eq!(r.conversation.as_deref(), Some("abc-1"));
+        assert_eq!(r.carry_hold.as_ref().map(|h| (h.at, h.prompt_sha12.len())), Some((300.0, 12)));
+        // 기계 폴드(owner=false)는 표지를 세우지도 풀지도 않는다
+        let mut m = r.clone();
+        stamp_carry_fields(&mut m, false, false, "그만", None, "", 400.0);
+        assert_eq!(m.carry_hold, r.carry_hold);
+        // 새 임무(Write) = 풂
+        stamp_carry_fields(&mut r, true, true, "새 임무를 해라", Some("abc-2"), "master", 500.0);
+        assert!(r.carry_hold.is_none());
+        // 임무 없는 대장엔 표지 안 섬
+        let mut n = rec(None);
+        stamp_carry_fields(&mut n, false, true, "그만", None, "", 1.0);
+        assert!(n.carry_hold.is_none());
+    }
+
+    /// 옛 대장(칸 없음)도 읽히고 · 새 칸은 왕복 보존된다(python 판독자는 모르는 칸을 dict 로 그대로 둔다).
+    #[test]
+    fn a2_new_fields_round_trip_and_old_records_parse() {
+        let old = br#"{"schema":1,"mission":"x","source":"prompt","reason":"r","surface":"7","ts":"","ts_epoch":1.0,"boot_epoch":2.0,"ledger_status":"ok","anomalies":[]}"#;
+        let LedgerRead::Ok(o) = parse_ledger(Some(old)) else { panic!("옛 대장 판독") };
+        assert!(o.conversation.is_none() && o.role.is_none() && o.carry_hold.is_none() && o.carried.is_empty());
+        assert!(!o.to_json().contains("conversation"), "옛 레코드에 빈 칸을 새로 쓰지 않는다");
+        let mut r = rec(Some("일"));
+        stamp_carry_fields(&mut r, true, true, "그만.", Some("c1"), "master", 9.0);
+        let LedgerRead::Ok(back) = parse_ledger(Some(r.to_json().as_bytes())) else { panic!() };
+        assert_eq!(*back, r);
     }
 }

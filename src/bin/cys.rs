@@ -20921,13 +20921,14 @@ fn hook_prompt_axis(
             &format!("층1 판정 위임 불가({why}) — 셸 종전 게이트로 반환{ack_note}"),
         );
     };
-    let rec = hook_record_mission(
+    let rec = hook_record_mission_with(
         &cys::lane::mission_path(socket),
         &cys::lane::epoch_path(socket),
         &inp.prompt,
         &origin,
         cys::mission_gate::LedgerStatus::from_wire(&facts.ledger_status),
         &facts.anomalies,
+        &CarryIn { conversation: Some(inp.session_id.as_str()).filter(|s| !s.trim().is_empty()), role, evidence: None },
     );
     let machine = fold_machine_reason(&rec.decision.fold);
     // ── f. 선언 감지 — 오너 프롬프트의 판정은 이미 났다(`record_fold_from_origin` 안의
@@ -21378,6 +21379,36 @@ fn hook_record_mission(
     ledger_status: cys::mission_gate::LedgerStatus,
     read_anomalies: &[(String, String)],
 ) -> MissionRecord {
+    hook_record_mission_with(mission_p, epoch_p, prompt, origin, ledger_status, read_anomalies, &CarryIn::default())
+}
+
+/// ★A2·A4(TICKET=cysr-1124-win-resume-A-1217) 대장 기록에 얹는 이어받기 재료 — 훅 입력 대화 id · 데몬 역할(hook.decide) ·
+/// 이어받기 증거 조회(A4 · 없으면 이어받기 평가 안 함 = 시험·구 호출부).
+#[derive(Default)]
+struct CarryIn<'a> {
+    conversation: Option<&'a str>,
+    role: &'a str,
+    evidence: Option<&'a dyn Fn(&cys::mission_gate::LedgerRecord) -> CarryWorld>,
+}
+
+/// ★A4 이어받기 증거(훅이 IO 로 모은 것) — [`cys::mission_gate::CarryEvidence`] 의 소유판.
+struct CarryWorld {
+    seat_conversation: Result<Option<String>, String>,
+    lease: Option<cys::mission_gate::LeaseFacts>,
+    reserve: Option<cys::mission_gate::ReserveFacts>,
+    reserve_path: Option<std::path::PathBuf>,
+}
+
+/// [`hook_record_mission`] + 이어받기 재료([`CarryIn`]).
+fn hook_record_mission_with(
+    mission_p: &std::path::Path,
+    epoch_p: &std::path::Path,
+    prompt: &str,
+    origin: &cys::mission_gate::OriginVerdict,
+    ledger_status: cys::mission_gate::LedgerStatus,
+    read_anomalies: &[(String, String)],
+    carry: &CarryIn,
+) -> MissionRecord {
     use cys::mission_gate as mg;
     let mut notes: Vec<String> = Vec::new();
 
@@ -21419,7 +21450,7 @@ fn hook_record_mission(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    if let Some(rec) = mg::apply_plan(
+    let mut out = mg::apply_plan(
         &decision.plan,
         &ledger,
         &surface,
@@ -21429,7 +21460,22 @@ fn hook_record_mission(
         &decision.anomalies,
         Some(prompt.chars().count()),
         Some(prompt), // ★D15: 이상징후 출처(프롬프트 해시 앞 12자 · 원문은 싣지 않는다)
-    ) {
+    );
+    // ★A2(규칙 1·3) 새 레코드엔 대화·역할을 적고 보류 표지를 풀며, 오너의 짧은 말(잔여 1~2자)은 표지만 세운다(임무·출처·시각 무변경).
+    let owner = matches!(
+        decision.fold,
+        mg::RecordFold::DeclarationResidual(_) | mg::RecordFold::Prompt(_) | mg::RecordFold::NoMission(_)
+    );
+    let plan_wrote = matches!(decision.plan, mg::LedgerPlan::Write { .. });
+    if out.is_none() && owner && mg::carry_hold_wanted(prompt) {
+        if let mg::LedgerRead::Ok(r) = &ledger {
+            out = Some((**r).clone()); // 이상징후 없는 임무 없음 프롬프트 = 무쓰기였다 — 표지를 세우려 사본을 쓴다
+        }
+    }
+    if let Some(r) = out.as_mut() {
+        mg::stamp_carry_fields(r, plan_wrote, owner, prompt, carry.conversation, carry.role, now);
+    }
+    if let Some(rec) = out {
         if let Err(e) = cys::atomic_write_json(mission_p, &rec) {
             notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향"));
         }
@@ -35338,6 +35384,28 @@ mod tests {
 
         // ⑤ 이상징후는 이 매핑이 나르지 않는다(관측자는 데몬 하나 · 이중 계상 방지).
         assert!(m.anomalies.is_empty() && u.anomalies.is_empty());
+    }
+
+    /// ★A2(TICKET=cysr-1124-win-resume-A-1217 · 규칙 1·3) 훅 기록이 대화(norm)·데몬 역할을 적고, 오너의 짧은 말은 임무를 바꾸지 않고
+    /// 보류 표지만 세운다(이상징후 없는 「임무 없음」 프롬프트도 표지는 쓴다) · 새 임무가 표지를 푼다.
+    #[test]
+    fn a2_hook_record_stamps_conversation_role_and_carry_hold() {
+        let (td, mission, epoch) = mission_fixture("a2");
+        let ci = |c: &'static str| CarryIn { conversation: Some(c), role: "master", evidence: None };
+        let read = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&mission).unwrap()).unwrap() };
+        hook_record_mission_with(&mission, &epoch, "릴리스 게이트를 통과시켜라", &human_origin(),
+                                 cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!((v["conversation"].as_str(), v["role"].as_str()), (Some("conv-a"), Some("master")), "{v}");
+        let ts = v["ts_epoch"].clone();
+        hook_record_mission_with(&mission, &epoch, "그만", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!(v["mission"].as_str(), Some("릴리스 게이트를 통과시켜라"), "짧은 말이 임무를 바꿨다");
+        assert_eq!(v["ts_epoch"], ts, "짧은 말이 시각을 바꿨다");
+        assert!(v["carry_hold"]["prompt_sha12"].as_str().is_some_and(|s| s.len() == 12), "보류 표지 없음: {v}");
+        hook_record_mission_with(&mission, &epoch, "새 일을 해라", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        assert!(read().get("carry_hold").is_none(), "새 임무가 표지를 풀지 않았다");
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// ★H-MISSION-REC-1(B2-c · 명세 §2-2 e): **오너 선언이 대장에 기록된다.**

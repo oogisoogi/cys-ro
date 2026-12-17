@@ -655,6 +655,14 @@ SOCKET_PROBE_TIMEOUT = 0.3   # ★A3-c: 리스너 유무만 보는 연결 프로
 _ERRNO_DEAD = (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK)
 
 
+def _no_autostart_env():
+    """부서 소켓으로 **읽기만** 하는 cys 호출의 env — 연결이 안 되면 그 부서 데몬을 띄우지 않는다
+    (1.1.24 · TICKET=cysr-1124-testleak-1218 3번 · src/bin/cys.rs connect() 의 CYS_NO_AUTOSTART=1 옵트아웃)."""
+    env = dict(os.environ)
+    env["CYS_NO_AUTOSTART"] = "1"
+    return env
+
+
 def _socket_listening(path):
     """unix 소켓에 **리스너가 있는가**(스폰 0 · 밀리초). 판정 불가는 True(종전 경로로 진행).
 
@@ -764,9 +772,10 @@ def _dept_roster(override=None, status_sink=None):
             roster["errors"].append("dept(%s)" % name)
             continue
         try:
+            # 1.1.24(testleak-1218 3번): 읽기만 — 꺼진 부서를 깨우지 않는다(윈은 위 프로브가 늘 True 라 여기까지 온다).
             p = subprocess.run(["cys", "status", "--json", "--socket", sock], stdin=subprocess.DEVNULL,
                                capture_output=True, encoding="utf-8", errors="replace",
-                               timeout=DEPT_STATUS_TIMEOUT, **NOWIN)
+                               timeout=DEPT_STATUS_TIMEOUT, env=_no_autostart_env(), **NOWIN)
             if p.returncode != 0:
                 raise ValueError("rc=%d" % p.returncode)
             doc = json.loads(p.stdout)
@@ -2812,9 +2821,9 @@ def _ledger_servers(override=None, socket_path=None):
             if any(r.search(cmd) for r in regs) and not any(r.search(cmd) for r in excl):
                 seen[pid] = cmd
 
-    def _run_ps(argv):
+    def _run_ps(argv, env=None):
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                           errors="replace", timeout=LEDGER_TIMEOUT, **NOWIN)
+                           errors="replace", timeout=LEDGER_TIMEOUT, env=env, **NOWIN)
         if p.returncode != 0:
             raise ValueError("rc=%d" % p.returncode)
         return p.stdout
@@ -2840,7 +2849,7 @@ def _ledger_servers(override=None, socket_path=None):
             errors.append("servers-ledger(%s)" % name)
             continue
         try:
-            _consume(_run_ps(["cys", "ps", "--socket", sock]))
+            _consume(_run_ps(["cys", "ps", "--socket", sock], env=_no_autostart_env()))   # 1.1.24: 꺼진 부서를 깨우지 않음
         except (subprocess.SubprocessError, OSError, ValueError):
             errors.append("servers-ledger(%s)" % name)
     return len(seen), errors

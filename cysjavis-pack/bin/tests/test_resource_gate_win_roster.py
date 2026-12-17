@@ -139,5 +139,40 @@ finally:
 check("W12 ★본부 좌석 조회 env 에 CYS_SOCKET 없음 · 자동 기동 끔 · 비-exited 1",
       n == 1 and seen.get("env") is not None and "CYS_SOCKET" not in seen["env"]
       and seen["env"].get("CYS_NO_AUTOSTART") == "1", (n, sorted((seen.get("env") or {}).keys())[:5]))
+# W13·W14(1.1.24 · TICKET=cysr-1124-testleak-1218 3번): 부서 소켓으로 묻는 읽기(로스터 status · 서버 원장 ps)는 꺼진 부서를 깨우지 않는다.
+#   윈은 리스너 프로브가 늘 True(named pipe)라 꺼진 부서도 `cys status --socket` 까지 간다 — 거기서 자동 기동이 꺼져 있어야 한다.
+#   현재 레인 `cys ps`(소켓 없음)는 이 조항 밖이라 그대로다(W14b).
+runs = []
+
+
+def _fake_run2(argv, **kw):
+    runs.append((list(argv), kw.get("env")))
+    p = _P()
+    p.stdout = json.dumps({"surfaces": []}) if "status" in argv else "(ledger empty)"
+    return p
+
+
+G2.subprocess.run = _fake_run2
+_orig_sockets, _orig_listen = G2._dept_sockets, G2._socket_listening
+G2._dept_sockets = lambda *a, **k: [("dept-9", "/tmp/cys-dept-dept-9/cys.sock")]
+G2._socket_listening = lambda path: True
+_orig_glob = G2.glob.glob
+G2.glob.glob = lambda pat: ["/tmp/cys-dept-dept-9/cys.sock"] if "cys-dept" in pat else _orig_glob(pat)
+try:
+    G2._dept_roster()
+    st = [e for a, e in runs if "status" in a]
+    check("W13 ★부서 로스터 status = 자동 기동 끔(CYS_NO_AUTOSTART=1)",
+          len(st) == 1 and st[0] is not None and st[0].get("CYS_NO_AUTOSTART") == "1", [(a, (e or {}).get("CYS_NO_AUTOSTART")) for a, e in runs])
+    runs[:] = []
+    G2._ledger_servers()
+    dps = [e for a, e in runs if "ps" in a and "--socket" in a]
+    lps = [e for a, e in runs if "ps" in a and "--socket" not in a]
+    check("W14 ★부서 서버 원장 ps --socket = 자동 기동 끔",
+          len(dps) == 1 and dps[0] is not None and dps[0].get("CYS_NO_AUTOSTART") == "1", [(a, (e or {}).get("CYS_NO_AUTOSTART")) for a, e in runs])
+    check("W14b 현재 레인 ps(소켓 없음)는 종전 그대로(env 를 건드리지 않음)", len(lps) == 1 and lps[0] is None, [(a, e is None) for a, e in runs])
+finally:
+    G2.subprocess.run = _orig_run
+    G2._dept_sockets, G2._socket_listening = _orig_sockets, _orig_listen
+    G2.glob.glob = _orig_glob
 print("\n=== %s ===" % ("ALL PASS" if not fails else "FAIL %d: %s" % (len(fails), fails)))
 sys.exit(1 if fails else 0)

@@ -25,6 +25,12 @@ owner-local, not in this pack (the shipped soul.md and directives carry no such 
   exit 0 : 발견된 전 Claude 노드 cwd 가 해당 설정에 탑재돼 있다
   exit 1 : 미탑재 cwd 가 1개 이상 있다 (--fix 로 메울 수 있다)
   exit 2 : 설정·데몬을 판독할 수 없어 **판정 불가** — 0 으로 보고하지 말라
+  exit 64: 모르는 인자 — 아무것도 재지 않았다(1.1.24 · 예전엔 `--self-test` 가 조용히 실제 감사로 떨어졌다)
+  쓰는 법: javis_computer_use.py [--fix]   (-h/--help = 이 안내 · exit 0)
+
+★읽기만 한다 — 데몬을 깨우지 않는다(1.1.24 · TICKET=cysr-1124-testleak-1218): 부서 레인의 `cys list` 는
+`CYS_NO_AUTOSTART=1` 로 부른다. 없으면 cys 가 연결 실패 때 그 부서 데몬을 띄우고(src/bin/cys.rs connect()),
+깨어난 데몬이 좌석을 되살려 토큰을 쓴다(12-17 dept-1 실사고). 꺼진 부서는 지금처럼 판정불가(2)로 남는다.
 
 ★계측의 유효 범위: 이 도구는 **디스크의 설정**과 **지금 살아 있는 데몬의 좌석 목록**을 본다.
 살아 있는 노드 프로세스가 그 설정을 실제로 적재했는지는 보지 않는다 — 적재는 프로세스 기동
@@ -93,6 +99,7 @@ def claude_node_cwds(sock):
         env.pop(k, None)
     if sock:
         env["CYS_SOCKET"] = sock
+        env["CYS_NO_AUTOSTART"] = "1"   # 1.1.24: 감사는 꺼진 부서를 깨우지 않는다(머리말 「읽기만 한다」)
     try:
         p = subprocess.run(["cys", "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=25, env=env, **NOWIN)
@@ -158,8 +165,19 @@ def mount(path, cwds):
         return "원자적 쓰기 실패: %s" % e
 
 
+USAGE = "쓰는 법: python3 javis_computer_use.py [--fix]   (기본 = 감사만 · --fix = 미탑재 cwd 를 메움 · 자기시험 인자는 없다)"
+
+
 def main():
-    do_fix = "--fix" in sys.argv[1:]
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        return 0
+    unknown = [a for a in args if a != "--fix"]
+    if unknown:   # 1.1.24: 모르는 인자가 조용히 실제 감사로 떨어지지 않는다
+        print("모르는 인자 %s — 아무것도 재지 않았다(exit 64)\n%s" % (" ".join(unknown), USAGE), file=sys.stderr)
+        return 64
+    do_fix = "--fix" in args
     gaps, unreadable, ok_n = [], [], 0
 
     print("[computer-use audit] 탑재 = projects[<cwd>].enabledMcpServers 에 %r" % SRV)

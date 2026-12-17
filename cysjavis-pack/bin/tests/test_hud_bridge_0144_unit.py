@@ -249,5 +249,36 @@ class LogAndHealth(unittest.TestCase):
         self.assertNotIn("sys.stdin.buffer", body)
 
 
+class PeekDoesNotWakeDept(unittest.TestCase):
+    """1.1.24(TICKET=cysr-1124-testleak-1218 3번): 부서 좌석 화면 엿보기(read-screen)는 읽기만 — 꺼진 부서 데몬을 깨우지 않는다.
+    본부(socket=None)는 종전 그대로(env 를 건드리지 않음)."""
+
+    def _peek(self, socket):
+        seen = {}
+
+        class _R:
+            returncode = 0
+            stdout = "a\nb\n"
+
+        def fake(argv, **kw):
+            seen["argv"], seen["env"] = list(argv), kw.get("env")
+            return _R()
+
+        with mock.patch.object(HB.subprocess, "run", side_effect=fake):
+            HB.peek_surface("w@surface:3", socket=socket)
+        return seen
+
+    def test_dept_peek_turns_autostart_off(self):
+        seen = self._peek("/tmp/cys-dept-dept-9/cys.sock")
+        self.assertIn("--socket", seen["argv"])
+        self.assertIsNotNone(seen["env"], "부서 엿보기 env 가 없다(자동 기동이 켜진 채)")
+        self.assertEqual(seen["env"].get("CYS_NO_AUTOSTART"), "1")
+
+    def test_base_peek_env_unchanged(self):
+        seen = self._peek(None)
+        self.assertNotIn("--socket", seen["argv"])
+        self.assertIsNone(seen["env"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

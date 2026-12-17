@@ -1695,7 +1695,8 @@ if recent and now-recent < GRACE:
 # RC-6 잔여(T2.1·codex CONFIRMED): AF_UNIX surface.list → `cys status --json`(OS중립·named pipe 대응).
 # result에 surfaces[{role,agent,exited}] 포함(handlers 2320·2324·2328·request가 result 언랩). 판정 로직 동일.
 try:
-    r=subprocess.run([os.environ.get("CYS_BIN","cys"),"status","--json"], env={**os.environ,"CYS_SOCKET":sk},
+    # 1.1.24(testleak-1218 3번): 판정은 읽기만 — ping 뒤 내려간 틈에 이 조회가 부서 데몬을 다시 띄우지 않게 CYS_NO_AUTOSTART=1.
+    r=subprocess.run([os.environ.get("CYS_BIN","cys"),"status","--json"], env={**os.environ,"CYS_SOCKET":sk,"CYS_NO_AUTOSTART":"1"},
                      capture_output=True, timeout=5)
     if r.returncode!=0: raise RuntimeError("cys status rc=%d"%r.returncode)
     surfaces=(json.loads(r.stdout.decode("utf-8","replace")) or {}).get("surfaces",[])

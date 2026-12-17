@@ -1580,11 +1580,13 @@ def peek_surface(key, socket=None, lines=12):
     """
     bare = key.split("@", 1)[1] if "@" in key else key
     args = [CYS]
+    env = None
     if socket:
         args += ["--socket", socket]
+        env = dict(os.environ, CYS_NO_AUTOSTART="1")   # 1.1.24(testleak-1218 3번): 엿보기는 꺼진 부서를 깨우지 않는다
     args += ["read-screen", "--surface", bare, "--lines", "40"]
     try:
-        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **_nostdin(), **NOWIN)
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r.returncode != 0:
             return None
         txt = ANSI_RE.sub("", r.stdout)

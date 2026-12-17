@@ -129,16 +129,23 @@ impl Rig {
 
     /// `fast` 표지가 없으면 0.4초 걸리는 회차(느림 문턱은 시험에서 0.2초).
     fn paced_job(&self) {
-        let cmd = format!("echo $$ >> '{0}/starts'; [ -e '{0}/fast' ] || sleep 0.4; echo done", self.root.display());
+        self.paced_job_with("0.4");
+    }
+
+    /// `fast` 표지가 없으면 `slow` 초 걸리는 회차.
+    fn paced_job_with(&self, slow: &str) {
+        let cmd = format!("echo $$ >> '{0}/starts'; [ -e '{0}/fast' ] || sleep {slow}; echo done", self.root.display());
         self.job(json!({"id": self.id, "every_minutes": 1, "action": "command", "command": cmd}));
     }
 
-    /// 회차 하나를 띄우고 끝날 때까지.
-    async fn one_round(&self, age: i64, want: usize) {
+    /// 회차 하나를 띄우고 끝날 때까지 — 돌려주는 값 = 틱부터 자리가 놓일 때까지(데몬이 잰 회차 길이의 위쪽 경계 · 진단용).
+    async fn one_round(&self, age: i64, want: usize) -> Duration {
+        let t = Instant::now();
         self.tick_at_age(age);
         assert_eq!(self.wait_starts(want, GUARD).await, want, "회차 {want} 이 떠야 한다");
         self.wait_all_gone().await;
         self.wait_slot_free().await;
+        t.elapsed()
     }
 
     fn events(&self, name: &str) -> usize {
@@ -448,17 +455,26 @@ async fn ctl_one_slow_round_keeps_the_interval() {
 }
 
 /// 한 번 제때 끝나면 바로 원래 간격.
+/// ★testleak-1218(master#4447d8a8): 회차 길이 = 자리 잡기~셸을 거둔 뒤 놓기(셸 기동·거두기 포함)라 부하 때 「빠른」 회차가 0.2초 문턱을
+/// 넘어 느림으로 세어질 수 있었다(부하 6 대에서 1/16 붉음 · 4번째가 안 떠 GUARD 만큼 기다림). 이 시험만 문턱 1초 · 느린 회차 1.5초로
+/// 벌려 빠른 회차와의 틈을 넓힌다(뜻 = 「두 번 느린 뒤 한 번 제때 끝나면 원래 간격」 그대로) · 붉을 때 잰 값을 문구에 남긴다.
 #[tokio::test]
 async fn new_fast_round_resets_the_interval() {
     let r = Rig::new("cys-reset", false);
-    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
-    r.paced_job();
-    r.one_round(100_000, 1).await;
-    r.one_round(70, 2).await;
+    let slow_th = Duration::from_secs(1);
+    *TEST_TIMES.lock().unwrap() = Some((slow_th, Duration::from_secs(600)));
+    r.paced_job_with("1.5");
+    let s1 = r.one_round(100_000, 1).await;
+    let s2 = r.one_round(70, 2).await;
     std::fs::write(r.root.join("fast"), b"").unwrap();
-    r.one_round(130, 3).await;
+    let f3 = r.one_round(130, 3).await;
+    let slow_n = PACE.lock().unwrap_or_else(|e| e.into_inner()).get(&r.id).map(|p| p.slow);
     r.tick_at_age(70);
-    assert_eq!(r.wait_starts(4, GUARD).await, 4, "제때 끝났는데 벌린 간격이 남았다");
+    let n = r.wait_starts(4, GUARD).await;
+    assert_eq!(
+        n, 4,
+        "제때 끝났는데 벌린 간격이 남았다 — 잰 값: 느린 회차 {s1:?}·{s2:?} · 빠른 회차 {f3:?}(문턱 {slow_th:?}) · 빠른 회차 뒤 느림으로 센 수 {slow_n:?}(0 이어야) · 시작 수 {n}"
+    );
 }
 
 /// 깃발 `CYS_SCHED_BACKOFF=0` = 벌리기만 끔(겹침 막기는 그대로).

@@ -2690,6 +2690,33 @@ def restore_role_lines(text):
     return found
 
 
+# ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓓⓔ) 윈 12-17 좌석 13: 다시 시도 1·2·3 회차가 「겹치는 복원 경로가 방금 이 좌석을 복원했다 —
+#   건너뜀(주입 0)」 이었는데 「부활 미달」 로 세어져 소진 → 독약 강등(새 대화). 원래 대화로 실제 기동된 것은 첫 글자 빠진 1번뿐이었다.
+#   시도로 세려면 그 회차가 실제로 기동 줄을 넣고 결과를 본 것이어야 하고(ⓓ), 새 대화로 내리기 전에 원래 대화로 **온전한** 시도가
+#   한 번은 있어야 한다(ⓔ · master#af4201de).
+RESTORE_NOT_ATTEMPTED_MARKS = ("건너뜀(주입 0", "기동 명령 0", "띄우지 않음")
+LAUNCH_LINE_DAMAGE_MARKS = ("launch_line_unverified", "기동 줄이 잘려", "기동 줄이 훼손")
+# ★(codex 1R MAJOR 4) Rust `cys restore` 가 그 역할 좌석에 원래 대화 기동 줄을 치고 **Return 까지 보낸 뒤에만** 내는 줄의 표지
+#   (cys.rs `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음). 진행 문구(「재연결…」·「재기동…」)는 기동 **전**에 찍혀 증거가 아니다 —
+#   「좌석 내 재연결 준비 실패 … 기동 글 0」·「writer journal refused … zero bytes」 를 온전한 시도로 셌다(codex 순수 함수 재현).
+RESTORE_LAUNCH_RETURNED_MARK = "원래 대화 기동 줄 Return 보냄"
+
+
+def restore_attempt_kind(role_lines, launch_line_damaged):
+    """(순수) 이번 `cys restore` 회차가 그 역할에 무엇을 했나 — "skipped"(원래 대화 기동 줄의 Return 0 · 시도 아님) ·
+    "damaged"(넣었으나 줄이 온전치 않음) · "intact"(원래 대화로 기동 줄이 들어가 Return 까지 간 시도).
+    근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지. 시도의 증거는 Rust 의 Return 증거 줄 하나뿐이다.
+    훼손 표지는 역할 이름이 안 붙은 stderr 라 그 회차 전 역할에 보수적으로 건다(강등을 막는 쪽)."""
+    text = " | ".join(role_lines or [])
+    if not role_lines or any(m in text for m in RESTORE_NOT_ATTEMPTED_MARKS):
+        return "skipped"
+    if launch_line_damaged:
+        return "damaged"
+    if RESTORE_LAUNCH_RETURNED_MARK in text:
+        return "intact"
+    return "skipped"
+
+
 def spawn_miss_reason(role, failed_now, rows, role_lines, rc):
     """★(1.1.18 · TICKET=cysr-1118u-debug · 윈 실기 1.1.17 관찰 ③) 이번 resume 회차(`cys restore`)가 role 을 부활로 **세지 않은 까닭** 1줄
     (순수 · 관측 전용 — 판정은 호출부 그대로). 종전엔 이 까닭이 어디에도 안 남아 「독약 강등」(Phase 11)이 왜 일어났는지
@@ -2772,6 +2799,11 @@ def spawn_production(socket, pending_roles, include_master=False, cwd=None, unit
             "fresh_observed": sorted(cli_fresh_roles(streams)),
             # ★(1.1.18 · cysr-1118u-debug) 역할별 「· 역할: …」 줄도 절단 **전** stdout 전량에서 — 부활 미달 사유의 원문.
             "restore_role_lines": restore_role_lines(streams),
+            # ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓓⓔ) 기동 줄이 온전히 들어가지 않은 표지(Rust B1 ② · ②′ 의 stderr) — 절단 전 전량에서.
+            "launch_line_damaged": any(m in streams for m in LAUNCH_LINE_DAMAGE_MARKS),
+            # ★(codex 1R MAJOR 5) 이 결과는 운영 `cys restore` 의 출력을 실제로 읽은 것이다 — 그 역할 줄이 없으면(그 역할 전에 시간초과)
+            #   「미확인」 이지 「판정 재료 없음 = 종전 셈법」 이 아니다. 이 표지가 없는 결과(시험 대역 · 스텁)만 종전 셈법을 쓴다.
+            "restore_lines_observed": True,
             # ★seatkeep-t1(codex 1R M1): 대화 임대 거절 줄도 `out` 800자 절단 **전** 전량에서 뽑는다.
             "lease_refused": _lease_refusals(streams)}
 
@@ -2855,6 +2887,32 @@ def restore_supports_per_entry_cwd(socket=None):
     except Exception:
         ok = False
     _PER_ENTRY_CACHE[key] = ok
+    return ok
+
+
+# ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) `cys restore --help` 의 능력 토큰 — 이 바이너리가 원래 대화 기동 줄 Return 뒤
+#   역할별 증거 줄(RESTORE_LAUNCH_RETURNED_MARK)을 **찍을 줄 아는가**. 앱≠팩 기기(실측: 앱 1.1.16 · 팩 1.1.21)에서 옛 바이너리는 그 줄을 안 찍으므로,
+#   새 셈법(B2 ⓓⓔ · codex 1R MAJOR 4·5)을 그대로 쓰면 강등이 늘 보류돼 좌석이 영영 안 돌아온다 → 토큰 없으면 1.1.23 셈법.
+RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark"
+_LAUNCH_MARK_CACHE = {}
+
+
+def restore_emits_launch_mark(socket=None):
+    """이 기계의 `cys restore` 가 역할별 Return 증거 줄을 찍는가 — `--help` 능력 토큰 실측(판 번호 비교 아님). 세 값:
+    True = 토큰 있음(새 셈법) · False = **도움말을 성공적으로 읽었는데 토큰 없음**(옛 바이너리 = 1.1.23 셈법) ·
+    None = 조회 불가(cys 부재·타임아웃·예외·rc≠0) — 옛 바이너리로 **확정하지 않는다**(★codex A-1R MAJOR 3: 시간초과 한 번이 M4·M5 보호를
+    풀어 온전한 시도 0회로 강등됐다) · 캐시도 하지 않는다(일시 실패를 굳히지 않음). 확정 값(True/False)만 1회 캐시."""
+    key = socket or ""
+    if key in _LAUNCH_MARK_CACHE:
+        return _LAUNCH_MARK_CACHE[key]
+    try:
+        r = cys("restore", "--help", socket=socket, timeout=10)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    ok = RESTORE_LAUNCH_MARK_TOKEN in ((r.stdout or "") + (r.stderr or ""))
+    _LAUNCH_MARK_CACHE[key] = ok
     return ok
 
 
@@ -3886,13 +3944,29 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     forced_fresh = [r for r in need if (j["roles"].get(r) or {}).get("force_fresh")]
     session_lease_held = {}  # ★seatkeep-t1: 역할 → 대화 임대 거절 사유(재시도·fresh 폴백 제외)
     need = [r for r in need if r not in forced_fresh]
-    attempt = 0
+    attempt = 0         # 회차 번호(표시·백오프·스텁 대역) — ★codex 1R MINOR 6: 시도 수는 역할별(role_tries)
+    intact_tries = {}   # ★B2 ⓔ 역할 → 원래 대화로 온전히 기동된 회차 수
+    role_tries = {}     # ★MINOR 6 역할 → 실제 시도 회차 수(skipped 아님) · 상한 = SPAWN_RETRIES+1 회(종전 attempt 0..SPAWN_RETRIES 와 같음)
+    role_skips = {}     # ★MINOR 6 역할 → 기동 0 회차 수(B2 ⓓ · 시도로 세지 않음) · 상한 넘으면 그 역할은 보류로 끝(시도로 넘기지 않음)
+    exhausted = []      # 시도 소진 역할(독약 강등 후보 — 아래 Phase 11)
+    skip_held = []      # 건너뜀 상한 역할(새 대화로 내리지 않음 · 복원 보류)
+    kind_seen = set()   # ★B2 ⓔ 운영 `cys restore` 출력으로 회차 종류를 본 역할(★codex 1R MAJOR 5: 줄 결측도 운영이면 봄 · 운영 표지 없는 스텁만 ⓔ 미적용)
     # ★R3-2: `cys restore` 상한의 재료 — 회차마다 직전 생존 관측으로 단위 수를 다시 센다(재시도 회차는 침식된
     #   topology 를 읽으므로 단위가 준다). 한 번이라도 상한에 걸리면(rc=124) 이후 회차는 종전 90s(행 의심).
     _units_view = live
     _restore_hang = False
     miss_why = {}  # ★(1.1.18 · cysr-1118u-debug) 역할 → 마지막 부활 미달 사유(관측 전용 · fresh 강등 줄·저널에 싣는다)
-    while need and attempt <= SPAWN_RETRIES:
+    # ★(master#62a0cb79) 증거 줄 능력 토큰이 없는 바이너리 = 1.1.23 셈법(회차 종류를 보지 않음 · 매 회차 시도 · ⓔ 보류 없음 · 소진 뒤 강등).
+    _failed_now = set()  # 회차마다 덮어씀 — 루프 뒤 늦은 부활 재관측이 마지막 회차 값을 본다
+    _legacy_kinds = (not stub) and restore_emits_launch_mark(socket) is False   # 조회 불가(None) = 옛 바이너리 아님(codex A-1R MAJOR 3)
+    if _legacy_kinds:
+        log("★옛 바이너리(cys restore --help 에 %r 토큰 없음 · 역할별 Return 증거 줄을 안 찍음) — 1.1.23 셈법(B2 ⓓⓔ 미적용) · 강등 판정은 종전"
+            % RESTORE_LAUNCH_MARK_TOKEN)
+        jevent(j, "*", "spawn", "legacy_attempt_counting",
+               "증거 줄 능력 토큰 없음 — 1.1.23 셈법(B2 ⓓⓔ 미적용 · master#62a0cb79)")
+    # 회차 상한 = 역할마다 시도·건너뜀이 각각 SPAWN_RETRIES+1 회까지 → 2(SPAWN_RETRIES+1) 회차면 모두 끝난다(무한 대기 없음).
+    while need and attempt < 2 * (SPAWN_RETRIES + 1):
+        _kinds = {}
         need = _drop_tombstoned(need, "resume %d회차" % attempt)
         if not need:
             break
@@ -3976,7 +4050,12 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 live2 = live_role_surfaces(socket)
             _units_view = live2
             still = []
-            for role in need:
+            # ★(codex A-1R MAJOR 2 · A-3R MAJOR 2·3) 소진·건너뜀 상한으로 빠진 역할도 회차마다 **같은 관측 경로**로 본다(관측만 · 셈·재시도 없음) —
+            #   운영 `cys restore` 는 역할 필터 없이 돌아 그 역할이 다른 역할의 뒤 회차에서 살아날 수 있다. 살아나면 아래 정상 채택(임대 판정·
+            #   resume 모드·fresh 증거 그대로)으로 들어가고, 임대 보류도 같은 갈래가 적는다(따로 덧댄 「늦은 부활」 블록 없음).
+            _observe_only = [r for r in exhausted + skip_held if r not in need]
+            for role in need + _observe_only:
+                _obs = role in _observe_only
                 # ★skt1(독립 검증 V2): 「작성자 살아 있음」(92) 인데 그 역할 좌석이 이미 섰다 = 겹친 다른 복원 경로(콜드부트 사이드카 등)가
                 #   그 대화로 살렸다 — 보류(INCOMPLETE)로 세지 않고 아래 생존 판정으로 간다. 판정 불가(93)는 그대로 보류(사람 단계).
                 if (role in session_lease_held and session_lease_held[role].startswith("writer_live")
@@ -4021,8 +4100,24 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                         log("★F-1 fresh 예상(expected · 결과 아님): role=%s reason=%s → %s" % (role, why, ref))
                     j["roles"][role].pop("poison_why", None)  # ★(1.1.18 · cysr-1118u-debug) 이번엔 resume 로 섰다 — 앞 강등 까닭을 새 verify 에 붙이지 않는다(codex 1R minor)
                     mark_stage(j, role, "spawn", True, "cys restore → %s (attempt %d)" % (ref, attempt))
+                    if _obs:  # 소진·상한 뒤 다른 역할 회차에서 살아나 정상 채택됨
+                        exhausted = [x for x in exhausted if x != role]
+                        skip_held = [x for x in skip_held if x != role]
+                        jevent(j, role, "spawn", "late_revival", "소진·상한 뒤 부활 — 정상 채택(새 대화 강등 없음 · codex A-1R MAJOR 2)")
+                        log("★늦은 부활 %s: %s — 정상 채택" % (role, ref))
+                elif _obs:
+                    continue  # 관측만 — 셈·재시도 없음
                 else:
                     still.append(role)
+                    _kind = restore_attempt_kind((res.get("restore_role_lines") or {}).get(role), res.get("launch_line_damaged"))
+                    # ★B2 ⓓⓔ 판정 재료 = 운영 `cys restore` 출력(★codex 1R MAJOR 5: 그 역할 줄이 없어도 = 미확인 · 기동 0 회차로 본다) ·
+                    #   스텁 예외 = 운영 표지(restore_lines_observed)도 그 역할 줄도 없는 대역만 종전 셈법.
+                    if not _legacy_kinds and (res.get("restore_lines_observed")
+                                              or (res.get("restore_role_lines") or {}).get(role) is not None):
+                        _kinds[role] = _kind
+                        kind_seen.add(role)
+                        if _kind == "intact":
+                            intact_tries[role] = intact_tries.get(role, 0) + 1
                     # ★(1.1.18 · cysr-1118u-debug) 판정은 위 그대로 — 왜 부활로 안 셌는지만 남긴다(로그 = phoenix-restore.log 전문 · 저널 = 300자).
                     miss_why[role] = "attempt %d · %s" % (attempt, spawn_miss_reason(
                         role, _failed_now, live2.get(role, []), res.get("restore_role_lines"), res.get("rc")))
@@ -4031,12 +4126,40 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         if not still:
             need = []
             break
+        # ★codex 1R MINOR 6: 역할별로 센다 — 그 역할에 기동 줄을 넣지 않은 회차(skipped · B2 ⓓ)는 그 역할의 시도를 줄이지 않는다
+        #   (종전: 전 역할이 skipped 일 때만 안 셌고, 일부 역할만 skipped 여도 · 건너뜀 상한 뒤 회차도 모두 시도로 차감했다).
+        #   건너뜀 상한에 닿은 역할은 시도로 넘기지 않고 보류로 끝낸다(원래 대화 시도 없이 새 대화로 내리는 길을 만들지 않는다).
+        nxt = []
+        for r in still:
+            if _kinds.get(r) == "skipped":
+                role_skips[r] = role_skips.get(r, 0) + 1
+                if role_skips[r] > SPAWN_RETRIES:
+                    skip_held.append(r)
+                    continue
+                log("★B2 ⓓ %s: 기동 0 회차(건너뜀·주입 0) — 시도로 세지 않음(%d/%d)" % (r, role_skips[r], SPAWN_RETRIES + 1))
+            else:
+                role_tries[r] = role_tries.get(r, 0) + 1
+                if role_tries[r] > SPAWN_RETRIES:
+                    exhausted.append(r)
+                    continue
+            nxt.append(r)
         attempt += 1
-        need = still
-        if attempt <= SPAWN_RETRIES:
-            backoff = SPAWN_BACKOFF * attempt  # 회차마다 증가(경합 완화)
-            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (still, attempt, backoff))
+        need = nxt
+        if need:
+            backoff = SPAWN_BACKOFF * min(attempt, SPAWN_RETRIES + 1)  # 회차마다 증가(경합 완화 · 상한)
+            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (need, attempt, backoff))
             time.sleep(backoff)
+    # ★(codex A-3R MAJOR 2) 대화 임대로 보류된 역할은 소진·상한 목록에서 뺀다(임대 보류 = 새 대화 강등 금지 · 보류 표지는 관측 갈래가 이미 적음).
+    exhausted = [r for r in exhausted if r not in session_lease_held]
+    skip_held = [r for r in skip_held if r not in session_lease_held]
+    # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)
+    need = exhausted + [r for r in need if r not in exhausted]
+    for _r in skip_held:
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_launch_rounds_exhausted"
+        mark_stage(j, _r, "spawn", False,
+                   "복원 보류 — 기동 0 회차(건너뜀·주입 0)만 %d회 · 원래 대화 시도 없이 새 대화로 내리지 않음" % (SPAWN_RETRIES + 1))
+        jevent(j, _r, "spawn", "no_launch_rounds", "건너뜀 상한 — 독약 강등 보류(codex 1R MINOR 6)")
+        log("★B2 ⓓ %s: 건너뜀 상한(%d회) → 새 대화 강등 안 함(복원 보류)" % (_r, SPAWN_RETRIES + 1))
 
     # ── ★Phase 11: 독약 세션 fresh-spawn fallback(§15 · DRILL_LIVE_4 수리) ──
     #    resume(세션핀) 재시도가 소진됐는데도 미스폰인 역할 = 세션이 독약(resume 불가)일 개연. 무한 재시도로
@@ -4046,6 +4169,16 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     # ★(1.1.21 D4) 역할마다 기동하는 길(fresh 강등 루프 · 아래 `for role in need`)의 순서를 여기서 정한다 = master 먼저.
     #   force_fresh 역할은 위에서 빠졌다가 여기서 **뒤에** 붙으므로(master 가 force_fresh 면 끝으로 밀림) 합친 결과를 정렬한다.
     #   이 뒤 거르기(_hold_profile_refused · 빈 좌석 재사용 · 사람 입력 보류)는 순서를 보존한다. resume 회차는 일괄 `cys restore`(Rust D2 가 순서).
+    # ★B2 ⓔ 원래 대화로 온전한 기동이 한 번도 없었던 역할은 새 대화로 내리지 않는다 — 복원 보류 + 사유(사람이 보는 저널·로그).
+    _no_intact = [r for r in need if r in kind_seen and intact_tries.get(r, 0) == 0]
+    for _r in _no_intact:
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_intact_resume_attempt"
+        mark_stage(j, _r, "spawn", False,
+                   "복원 보류 — 원래 대화로 기동 줄이 온전히 들어간 시도 0회(건너뜀·훼손뿐) · 새 대화로 내리지 않음")
+        jevent(j, _r, "spawn", "no_intact_attempt",
+               "독약 강등 보류 — 원래 대화 시도가 실제로 0회(B2 ⓔ · 윈 12-17 좌석 13)")
+        log("★B2 ⓔ %s: 원래 대화로 온전한 시도 0회 → 새 대화 강등 안 함(복원 보류)" % _r)
+    need = [r for r in need if r not in _no_intact]
     need = restore_order(need + [r for r in forced_fresh if r not in need and r not in session_lease_held])
 
     def _hold_profile_refused(roles):

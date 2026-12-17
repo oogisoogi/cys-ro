@@ -299,8 +299,17 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · 바뀐 곳 = surface.close(소유 토큰이면 판정 건너뜀 · EnvSeat 도 소유 게이트) · close_if_empty(사슬 못 푼 발신 판정 · params 인자 추가) ·
   //     check_send_acl_seat_aware(EnvSeat = 종전 external ∧ 좌석 판정) · tombstone.set·identify_peer(EnvSeat) · identify 단위 시험 · 사라진 함수 0 · 쓰기 부름 0.
   //   · `"surface.send_text" => {` 갈래 = 근거 16 과 바이트 동일(이번 회차는 그 갈래 무접촉) · 앱 GUI 쓰기 = owner_token → 새 판정 건너뜀(그대로).
+  //   ★옮긴 근거 18(TICKET=cysr-1124-win-resume-1217 · C1·F5 · handlers 0f68e59e… → ed8d5459e2cf3ce9… · state.rs 그대로 · 기준 v1.1.23 대비 +29/-0):
+  //   · 더한 것 = DirectSettle.submit_check 칸(묶인 본문 결판 WrittenSubmitted 뒤 arm_queue_submit_check · 다른 직접 쓰기 = None) ·
+  //     DirectSubmitCheck 구조체 · surface.read_text 전체 화면 응답의 cursor_left 칸(읽기 전용) · 사라진 함수 0 · 쓰기 부름 0(제출 확인 재시도는 기존 틱).
+  //   · 사람 쓰기 길 무접촉: direct_agent_intent sha256 f699e029… · residue_owner 027ea1f2… = v1.1.23 과 바이트 동일 · note_body 규칙 무변(잔여 소유 등급 있을 때만).
+  //   ★옮긴 근거 19(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 1 b2410b405 · handlers ed8d5459… → bdd9c667c35289a4… · state.rs 그대로 · e423723b4 대비 +4/-2):
+  //   · 바뀐 것 = surface.read_text 전체 화면 응답이 cursor_left_view(커서 왼쪽 글자 + 논리 줄 잘림 표지)를 써서 `cursor_left_clipped` 칸을 더 싣는다(읽기 전용) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `git diff e423723b4 HEAD -- handlers.rs` = 그 6줄뿐 → 사람 쓰기 길(direct_agent_intent · surface.send_text 갈래) 무접촉.
+  //   ★옮긴 근거 20(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 16·17(caller-session 76f01994a) ∪ 근거 18·19(win-resume 4b2247435) · handlers → 4a17c8add630727e… · state.rs 그대로):
+  //   · v1.1.23 대비 +234/-15 = caller +203/-15 ∪ resume +31/-0 · `git diff -U0 76f01994a <통합> -- handlers.rs` 의 +/- 줄 = `git diff -U0 f419c600d 4b2247435 -- handlers.rs` 와 같음(겹친 덩이 0 · 손으로 고친 줄 0).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "0e36c613f56833940d2b37556b91cf118383c18168aeab3007a6d688ef314002",
+    "src/bin/cysd/handlers.rs": "4a17c8add630727efc708265b7939035b84ed43191c173fc881e586b4307a300",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

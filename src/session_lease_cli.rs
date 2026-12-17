@@ -400,10 +400,25 @@ pub(crate) fn lease_note_launch(surface_id: u64, resumed: bool) {
 #[cfg(test)]
 pub(crate) fn lease_forget_launches() {
     *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn launched(surface_id: u64) -> Option<bool> {
     LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&surface_id).copied())
+}
+
+/// ★(codex 1R MAJOR 4) 기동 줄의 Return 까지 **실제로 보낸** 좌석(이 프로세스 안) — 진행 문구(「재연결…」·「재기동…」)가 아니라 이것이
+/// 「그 회차에 기동을 시도했다」 의 증거다. `boot_agent_on_surface` 가 Return 요청이 받아들여진 직후에 적는다.
+static LAUNCH_RETURNED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_return(surface_id: u64) {
+    LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+/// 그 좌석에 **저장 대화를 잇는** 기동 줄을 치고 Return 까지 보냈는가(Return 전 대조 실패로 「기동 전」 으로 되돌린 좌석은 아니다).
+pub(crate) fn launch_returned_resumed(surface_id: u64) -> bool {
+    lease_launch_sent(surface_id)
+        && LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
 }
 
 /// 이 프로세스가 그 좌석에 **저장 대화를 잇는**(접미 부착) 기동 명령 글을 보냈는가(보낸 뒤의 오류 = 결과 불명).
@@ -878,7 +893,7 @@ pub(crate) fn inject_claim_or_lease(sid: u64, sess: Option<&str>) -> bool {
         return false;
     }
     let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
-    let _ = std::fs::write(&path, b""); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음
+    let _ = std::fs::write(&path, restore_mark_token_take(sid).as_bytes()); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음(소유 토큰 · codex 1R MAJOR 3)
     true
 }
 

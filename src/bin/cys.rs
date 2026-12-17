@@ -296,7 +296,10 @@ enum Command {
         #[arg(long)]
         role: Option<String>,
     },
-    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단)
+    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단 · launch-returned-mark)
+    // ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) 위 줄의 `launch-returned-mark` 도 **능력 토큰**이다: 이 바이너리는 원래 대화
+    //   기동 줄 Return 뒤 「· 역할: 원래 대화 기동 줄 Return 보냄(surface:N)」 을 찍는다 — 팩(javis_phoenix `restore_emits_launch_mark`)이
+    //   토큰이 있을 때만 그 줄로 회차를 가르고(B2 ⓓⓔ), 없으면 1.1.23 셈법으로 물러선다(옛 바이너리에서 강등이 늘 보류되지 않게). 지우지 마라.
     Restore {
         // ★도움말 문자열의 `per-entry-cwd` 는 **능력 토큰**이다: 팩(javis_phoenix)이
         // `cys restore --help` 에서 이 토큰을 찾아 구 바이너리(전역 override)와 신 바이너리
@@ -17208,6 +17211,185 @@ fn launch_failure_streak(prev: u32, confirmed_now: bool) -> u32 {
     }
 }
 
+/// ★(B1 ② · F5) Return 전 기동 줄 판정 셋.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchLineVerdict {
+    /// 커서 왼쪽이 보낸 줄 전체로 끝난다 → Return.
+    Intact,
+    /// 보낸 줄의 꼬리조차 아직 없다(셸이 아직 안 그림 · 시작 파일 도는 중) → 지우지 않고 기다린다.
+    Absent,
+    /// 꼬리는 맞는데 전체가 아니다(앞 글자 빠짐 · 끼어듦) → 지우고 1회 다시.
+    Mangled,
+}
+
+/// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
+fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
+    launch_line_verdict_observed(cursor_left, launch_line, false)
+}
+
+/// ★(codex 1R MAJOR 1) 위 + 데몬 잘림 표지(`cursor_left_clipped`). 잘린 관측(논리 줄 앞이 그리드 밖)에서 보낸 줄 전체가 안 보이면
+/// 훼손이 아니라 **아직 모름 = 아직 없음 쪽**(지우지 않고 기다리다 상한 뒤 종전대로 Return). 잘림이어도 전체가 보이면 온전.
+fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool) -> LaunchLineVerdict {
+    let left = cursor_left.trim_end();
+    let line = launch_line.trim();
+    if line.is_empty() || left.ends_with(line) {
+        return LaunchLineVerdict::Intact;
+    }
+    if clipped {
+        return LaunchLineVerdict::Absent;
+    }
+    let n = line.chars().count();
+    let tail: String = line.chars().skip(n.saturating_sub(16)).collect();
+    if left.ends_with(&tail) {
+        LaunchLineVerdict::Mangled
+    } else {
+        LaunchLineVerdict::Absent
+    }
+}
+
+/// ★(B1 ② · F5) 「아직 없음」 을 기다리는 상한(밀리초) — 넘으면 오늘처럼 Return(맥 tty 에 쌓였다 늦게 그려지는 줄을 오늘보다 나쁘게 만들지 않는다).
+const LAUNCH_LINE_ABSENT_BUDGET_MS: u64 = if cfg!(windows) { 15_000 } else { 10_000 };
+
+/// ★(B1 ② · F5) Return 전 기동 줄 대조(IO). Ok = Return 을 쳐도 된다(온전 · 상한 · 판정 재료 없음) · Err = `launch_line_unverified`(줄은 지웠다).
+/// 에이전트 메타가 있는 좌석(좌석 안 복원 · node-recover)은 본문이 Return 까지 묶여 화면에 없으므로 대조하지 않는다(Return 뒤 ②′ 가 맡는다).
+fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), String> {
+    if surface_entry(sid).is_ok_and(|e| e["agent"].as_str().is_some_and(|a| !a.is_empty())) {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(LAUNCH_LINE_ABSENT_BUDGET_MS);
+    let mut retyped = false;
+    loop {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
+        let Some(left) = r["cursor_left"].as_str() else { return Ok(()) }; // 옛 데몬 = 종전
+        // ★(codex 1R MAJOR 1) 잘림 표지 — 없으면(이 칸 이전 데몬) 잘림 아님으로 본다(종전 판정)
+        let clipped = r["cursor_left_clipped"].as_bool().unwrap_or(false);
+        match launch_line_verdict_observed(left, launch_line, clipped) {
+            LaunchLineVerdict::Intact => return Ok(()),
+            LaunchLineVerdict::Absent => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "[launch-agent] {} 기동 줄이 {}ms 안에 화면에 안 그려졌다 — 종전대로 Return",
+                        surface_ref(sid),
+                        LAUNCH_LINE_ABSENT_BUDGET_MS
+                    );
+                    return Ok(());
+                }
+            }
+            LaunchLineVerdict::Mangled => {
+                // 줄 지움 + 되읽기(298 재검 N3·N4) — 망가진 줄을 입력줄에 남기지 않는다(유닉스 `LAUDE_CONFIG_DIR=… claude` 는 사람 Enter
+                //   한 번으로 기본 계정 claude 를 띄운다). 윈에서도 Escape 단독은 쓰지 않는다(PSReadLine Emacs 모드 = Meta 접두가 되어 다음
+                //   글자를 먹는다): C-u → 되읽어 남았으면 Escape → 되읽기. 끝내 못 지우면 다시 치지 않고 끝낸다(Return 0).
+                if !clear_launch_line(sid, launch_line) {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 훼손된 기동 줄을 지우지 못했다(C-u·Escape 뒤에도 남음) — Return 0 · 기동 0 · \
+                         그 좌석 입력줄을 사람이 비우기 전에는 Enter 금지"
+                    ));
+                }
+                if retyped {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 기동 줄이 두 번 다 온전히 들어가지 않았다(줄은 지웠다 · Return 0 · 기동 0) — \
+                         같은 대화로 다시 띄우면 된다(새 대화로 내리지 않는다)"
+                    ));
+                }
+                retyped = true;
+                eprintln!("[launch-agent] {} 기동 줄이 훼손돼 들어갔다 — 지우고 같은 줄을 1회 다시 친다", surface_ref(sid));
+                authoritative_paste_settled(
+                    |p| request("surface.send_text", p),
+                    json!({"surface_id": sid, "text": launch_line, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+                )
+                .map_err(tag_launch_write)?;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+}
+
+/// ★(B1 ② · 298 재검 N3·N4) 순수 — 줄 지움 뒤 커서 왼쪽에 보낸 줄의 흔적(꼬리 16자 · 앞 8자 · 앞 1자 뺀 8자)이 남았는가.
+fn launch_line_residue(cursor_left: &str, launch_line: &str) -> bool {
+    let left = cursor_left.trim_end();
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let piece = |from: usize, n: usize| -> String { line.iter().skip(from).take(n).collect() };
+    let tail = piece(line.len().saturating_sub(16), 16);
+    [tail, piece(0, 8), piece(1, 8)].iter().any(|p| !p.is_empty() && left.contains(p.as_str()))
+}
+
+/// ★(N3·N4) IO — 입력줄 지우기: C-u → 되읽기 → 남았으면 Escape → 되읽기. 참 = 빈 입력줄을 **실제로 봤다** · 거짓 = 끝내 남음 또는 확인 못 함.
+fn clear_launch_line(sid: u64, launch_line: &str) -> bool {
+    clear_launch_line_with(
+        |key| {
+            request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true})).map(|_| ())?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        },
+        || {
+            request("surface.read_text", json!({"surface_id": sid}))
+                .ok()
+                .and_then(|r| r["cursor_left"].as_str().map(String::from))
+        },
+        launch_line,
+    )
+}
+
+/// ★(codex 1R MAJOR 2) 줄 지움 판정(키 보내기·되읽기를 주입) — 키가 거부됐거나 되읽기가 실패한 회차는 **성공으로 세지 않는다**
+/// (종전: 키 오류를 버리고 되읽기 실패를 참으로 쳐 지워지지 않은 줄 위에 다시 쳤다). 참 = 수락된 키 뒤 되읽기에서 흔적 없는 줄을 봤다.
+fn clear_launch_line_with(
+    mut send_key: impl FnMut(&str) -> Result<(), String>,
+    mut left_now: impl FnMut() -> Option<String>,
+    launch_line: &str,
+) -> bool {
+    for key in ["C-u", "Escape"] {
+        if send_key(key).is_err() {
+            continue; // 거부된 키 = 지운 것이 아니다(다음 키로)
+        }
+        if left_now().is_some_and(|l| !launch_line_residue(&l, launch_line)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// ★(B1 ②) 잘린 기동 줄을 다시 치는 상한(같은 좌석 · 같은 줄).
+const LAUNCH_RETYPE_MAX: u32 = 1;
+/// ★(B1 ②) 앞에서 빠졌다고 볼 글자 수 상한 — 실물 = 1자(「laude」). 더 많이 빠진 줄은 다른 이름일 수 있어 다시 치지 않는다.
+const LAUNCH_MANGLE_MAX_DROP: usize = 3;
+/// ★(B1 ①) 셸 프롬프트 정착 대기 상한(밀리초) · 폴링 간격.
+const SHELL_SETTLE_BUDGET_MS: u64 = if cfg!(windows) { 10_000 } else { 5_000 };
+const SHELL_SETTLE_TICK_MS: u64 = 250;
+
+/// ★(B1 ②) 순수 — 화면의 마지막 기동 에코가 **보낸 줄의 앞 1~[`LAUNCH_MANGLE_MAX_DROP`]자가 빠진 꼴**인가.
+/// 온전한 에코(앞 16자)가 화면 어디에든 있으면 거짓(잘림이 아니다) · 잘린 꼴의 앞 16자가 줄바꿈을 무시하고 나오면 참.
+/// 셸 오류(명령 없음)와 함께 쓰인다 — 잘린 이름은 셸이 모르는 이름이라 아무것도 실행되지 않았다.
+fn launch_echo_mangled(screen: &str, launch_line: &str) -> bool {
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let joined: String = screen.chars().filter(|&c| c != '\n').collect();
+    let has = |from: usize| {
+        let probe: String = line.iter().skip(from).take(16).collect();
+        probe.chars().count() == 16 && joined.contains(&probe)
+    };
+    if line.len() < 16 + LAUNCH_MANGLE_MAX_DROP || has(0) {
+        return false;
+    }
+    (1..=LAUNCH_MANGLE_MAX_DROP).any(has)
+}
+
+/// ★(B1 ①) 셸 프롬프트가 보이고 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 [`SHELL_SETTLE_BUDGET_MS`]).
+/// 판정 = [`screen_tail_is_shell_prompt_on`](끝문자 규칙 · 윈 `PS …>`) ∧ 직전 틱과 같은 화면. 화면을 못 읽거나 상한이면 그대로 돌아간다
+/// (종전 동작 = 즉시 침 · 잘린 줄은 ②가 다시 친다).
+fn wait_shell_prompt_settled(sid: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(SHELL_SETTLE_BUDGET_MS);
+    let mut prev: Option<String> = None;
+    while std::time::Instant::now() < deadline {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return };
+        let text = r["text"].as_str().unwrap_or("").to_string();
+        if screen_tail_is_shell_prompt_on(&text, cfg!(windows)) && prev.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        prev = Some(text);
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+    eprintln!("[launch-agent] {} 셸 프롬프트 정착 미관측({}ms) — 종전대로 기동 줄을 친다", surface_ref(sid), SHELL_SETTLE_BUDGET_MS);
+}
+
 /// (T2) 화면에서 기동 명령 에코(보낸 줄의 앞 16자)가 **마지막으로** 나온 줄의 다음 줄부터 — 없으면 화면 전체.
 /// 에코 위 = 기동 이전 화면(재사용 좌석의 옛 TUI 잔상). 에코가 화면 밖으로 밀렸으면 잔상도 함께 밀렸다.
 /// 탐색은 **줄바꿈을 무시**한다(agy 3R #2): 긴 프롬프트 뒤 에코가 그리드 폭에서 접히면 16자가 두 행에 걸친다.
@@ -18309,6 +18491,10 @@ fn boot_agent_on_surface(
         }
     }
     let (send, _send_env) = render_launch(&cmd, &env_pairs);
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ①) 셸이 입력 줄을 준비하기 전에 기동 줄을 치지 않는다 — 윈 12-17 08:24 좌석 13:
+    //   새 PowerShell 에 친 「claude …」 의 첫 글자가 빠져 「laude …」 로 실행됐다(잘 뜬 좌석에도 명령 다시 그려짐 흔적 = PSReadLine 초기화).
+    //   셸 프롬프트 모양 ∧ 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 = 윈 10초 · 그 밖 5초 · 넘으면 종전대로 진행 — ②가 지킨다).
+    wait_shell_prompt_settled(sid);
     // ★(W2 · B4) **기동 send 직전 line_count 스냅샷** — readiness 판정의 시간 귀속 기준선.
     //
     // 종전 판정은 화면 **전체**를 봤다. claude 의 ready_marker 는 `❯`(agents.json)이고 그건
@@ -18324,6 +18510,8 @@ fn boot_agent_on_surface(
         .find(|s| s["surface_id"].as_u64() == Some(sid))
         .and_then(|s| s["line_count"].as_u64())
         .unwrap_or(0);
+    // ★(B1 ②′) 잘린 줄을 다시 친 뒤에는 델타 기준선을 그 시점으로 옮긴다(재기준) — 첫 스냅샷 자리·이름은 그대로(H-PRED-8 핀).
+    let mut since_line = since_line;
     // ★v116-seat X-4: `agent_launch` = 「이 본문은 좌석 에이전트의 기동 줄이다」 표지. node-recover·in-seat
     //   복원은 에이전트 메타가 남은 빈 셸에 이 줄을 친다 — 표지가 없으면 데몬 빈 셸 가드가 지시문으로 보고
     //   큐에 보류해(rc=1 · 좌석 복구 0) run_boot 이 reclaim(kill)으로 번진다. 데몬은 표지 + 첫 낱말 =
@@ -18344,6 +18532,14 @@ fn boot_agent_on_surface(
     .map_err(tag_launch_write)?;
     // ★seatkeep-t1(codex 6R · 독립 재검 m10): 기동 명령 글이 **받아들여진 뒤**부터의 오류 = 결과 불명(거절 = 0바이트 = 기동 전) · 접미 없음 = 새 대화.
     lease_note_launch(sid, effective_resume);
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) Return 전에 커서 왼쪽 글자로 기동 줄을 대조한다(새 좌석 = 셸 좌석 갈래만 ·
+    //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
+    //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
+    if let Err(e) = verify_launch_line_before_return(sid, &send) {
+        lease_note_launch(sid, false);
+        restore_inject_mark_release(sid); // ★(298 VERIFY F4) 임대와 함께 그 좌석의 300초 복원 표식도 되돌린다(B2 ⓒ 와 같은 함수)
+        return Err(e);
+    }
     // ★skt1(codex 2R #2): 확정 뒤 · Return 전에 다른 좌석이 이 대화로 들어왔으면(follow 충돌 표식) 또는 같은 역할 좌석을 다시 확인 못 하면 Return 0.
     if effective_resume {
         lease_confirm_enter(role, agent, session_id, sid)?;
@@ -18353,6 +18549,7 @@ fn boot_agent_on_surface(
         json!({"surface_id": sid, "key": "Return", "authoritative": true}),
     )
     .map_err(tag_launch_write)?;
+    lease_note_return(sid); // ★(codex 1R MAJOR 4) 기동 줄 Return 이 받아들여졌다 = 이 회차의 실제 기동 시도(복원 회차의 역할별 증거 줄 재료)
     // ★Phase 5 ①a: agent_meta를 기동 직후(readiness 폴링 前)에 등록한다. 등록이 폴링 뒤(step 5)에만
     // 있으면 readiness 미확인·restore 중 stall 시 meta=None으로 남아 → 사망감지 스킵(governance.rs)
     // → agent_seen 영원히 false → status 허위 DEAD → task-prompt 생존게이트가 '미기동' 오판(DRILL_LIVE_1).
@@ -18511,6 +18708,8 @@ fn boot_agent_on_surface(
     let trust_re: Option<regex::Regex> = trust_prompt_regex(&spec);
     // (T2 · agy 3R #1) 기동 실패 확증이 연속으로 선 틱 수 — `LAUNCH_FAILURE_CONFIRM_TICKS` 에 닿아야 닫는다.
     let mut failure_streak: u32 = 0;
+    // ★(B1 ②) 잘린 기동 줄을 같은 좌석·같은 대화로 다시 친 횟수(상한 [`LAUNCH_RETYPE_MAX`]).
+    let mut retyped: u32 = 0;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(BUDGET_TICK_MS));
         // 화면(vt100 그리드) — 사람이 보는 현재 상태. 잔존 프롬프트도 여기 남는다.
@@ -18543,6 +18742,34 @@ fn boot_agent_on_surface(
         let confirmed_now = screen_shows_launch_failure(&delta_flat)
             && launch_failure_confirmed(text, &send, surface_agent_alive(sid));
         failure_streak = launch_failure_streak(failure_streak, confirmed_now);
+        if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS && retyped < LAUNCH_RETYPE_MAX && launch_echo_mangled(text, &send) {
+            // ★(B1 ②) 실패의 정체가 「앞 글자가 빠진 기동 줄」(셸이 그 이름을 모른다 = 아무것도 실행되지 않았다)이면 좌석을 닫지 않고
+            //   **같은 줄(같은 --resume id)** 을 한 번 더 친다. 새 대화로 내리기 전에 원래 대화로 온전한 시도를 한 번은 한다(master#af4201de).
+            //   잘린 줄이 아닌 실패(진짜 명령 오류·claude 사망)는 종전대로 아래 LaunchFailed.
+            retyped += 1;
+            eprintln!(
+                "[launch-agent] {} 기동 줄이 잘려 들어갔다(셸: 명령 없음) — 같은 줄을 다시 친다({retyped}/{LAUNCH_RETYPE_MAX})",
+                surface_ref(sid)
+            );
+            wait_shell_prompt_settled(sid);
+            since_line = fetch_surfaces()
+                .iter()
+                .find(|s| s["surface_id"].as_u64() == Some(sid))
+                .and_then(|s| s["line_count"].as_u64())
+                .unwrap_or(since_line);
+            if effective_resume {
+                lease_confirm_enter(role, agent, session_id, sid)?;
+            }
+            authoritative_paste_settled(
+                |p| request("surface.send_text", p),
+                json!({"surface_id": sid, "text": send, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+            )
+            .map_err(tag_launch_write)?;
+            request("surface.send_key", json!({"surface_id": sid, "key": "Return", "authoritative": true}))
+                .map_err(tag_launch_write)?;
+            failure_streak = 0;
+            continue;
+        }
         if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS {
             // ★(U-11) 화면이 기동 실패를 **확증**한 유일한 지점 — 종전 귀결(close)을 그대로
             //   유지한다. 보류로 흐르면 안 된다: 여기서 보류하면 진짜 실패 좌석이 역할을 쥔 채
@@ -19005,6 +19232,18 @@ fn inject_directive_after_ready(
             || started.elapsed(),
             std::time::Duration::from_secs(BUDGET_INPUT_READY_SECS),
         );
+        if !ready && surface_agent_alive(sid) == Some(false) {
+            // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓑ) 입력창이 끝내 안 보였는데 좌석에 에이전트 프로세스도 없다 = 관문이 아니라
+            //   **기동 실패**다. 윈 12-17 08:24 좌석 13: 잘린 기동 줄(「laude …」)이 화면에 남아 「맨 셸 아님」으로 준비 판정을 지났고,
+            //   한국어 PowerShell 오류문은 실패 문구에 안 걸려 여기서 관문 보류가 됐다 → 복원기가 claim·임대를 「살아 있음」으로 확정 →
+            //   다음 회차 3번이 「방금 복원했다 — 건너뜀(주입 0)」 → 독약 강등(새 대화). 기동 실패로 돌려 좌석·임대를 되돌리고
+            //   호출부의 종전 실패 귀결(같은 대화로 다시)을 탄다. 생존 판정 불가(None)·살아 있음은 종전(관문 보류 · 좌석 보존).
+            return Ok(BootVerdict::LaunchFailed {
+                evidence: format!(
+                    "claude 입력창 미도달({BUDGET_INPUT_READY_SECS}s) ∧ 좌석에 에이전트 프로세스 없음 — 기동 실패(관문 아님)"
+                ),
+            });
+        }
         if !ready {
             let tail = screen_tail_lines(&gate_guard_screen(sid).unwrap_or_default(), 5);
             eprintln!(
@@ -20787,13 +21026,18 @@ fn hook_prompt_axis(
             &format!("층1 판정 위임 불가({why}) — 셸 종전 게이트로 반환{ack_note}"),
         );
     };
-    let rec = hook_record_mission(
+    let rec = hook_record_mission_with(
         &cys::lane::mission_path(socket),
         &cys::lane::epoch_path(socket),
         &inp.prompt,
         &origin,
         cys::mission_gate::LedgerStatus::from_wire(&facts.ledger_status),
         &facts.anomalies,
+        &CarryIn {
+            conversation: Some(inp.session_id.as_str()).filter(|s| !s.trim().is_empty()),
+            role,
+            evidence: Some(&|_rec: &cys::mission_gate::LedgerRecord| carry_world(socket, &inp.session_id)),
+        },
     );
     let machine = fold_machine_reason(&rec.decision.fold);
     // ── f. 선언 감지 — 오너 프롬프트의 판정은 이미 났다(`record_fold_from_origin` 안의
@@ -21244,6 +21488,60 @@ fn hook_record_mission(
     ledger_status: cys::mission_gate::LedgerStatus,
     read_anomalies: &[(String, String)],
 ) -> MissionRecord {
+    hook_record_mission_with(mission_p, epoch_p, prompt, origin, ledger_status, read_anomalies, &CarryIn::default())
+}
+
+/// ★A2·A4(TICKET=cysr-1124-win-resume-A-1217) 대장 기록에 얹는 이어받기 재료 — 훅 입력 대화 id · 데몬 역할(hook.decide) ·
+/// 이어받기 증거 조회(A4 · 없으면 이어받기 평가 안 함 = 시험·구 호출부).
+#[derive(Default)]
+struct CarryIn<'a> {
+    conversation: Option<&'a str>,
+    role: &'a str,
+    evidence: Option<&'a dyn Fn(&cys::mission_gate::LedgerRecord) -> CarryWorld>,
+}
+
+/// ★A4 이어받기 증거(훅이 IO 로 모은 것) — [`cys::mission_gate::CarryEvidence`] 의 소유판.
+struct CarryWorld {
+    seat_conversation: Result<Option<String>, String>,
+    lease: Option<cys::mission_gate::LeaseFacts>,
+    reserve: Option<cys::mission_gate::ReserveFacts>,
+    reserve_path: Option<std::path::PathBuf>,
+}
+
+/// ★A4 이어받기 증거 수집(IO) — 지금 좌석(env)·데몬 세대(system.identify)로 ⑴ 좌석의 산 claude 가 쥔 대화(`seat_conversation_now`)
+/// ⑵ 훅 대화의 임대 칸(via_restore 가 **지금 좌석·세대** 인가 · follow 시각) ⑶ 이 좌석의 순환 예약. 못 읽은 것은 None·Err(= 거절 쪽).
+fn carry_world(socket: &std::path::Path, session_id: &str) -> CarryWorld {
+    let surface = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+    let sid = surface.trim().parse::<u64>().ok();
+    let gen = restore_daemon_gen();
+    let seat_conversation = match (sid, gen.as_deref()) {
+        (Some(s), Some(g)) => seat_conversation_now(s, g),
+        _ => Err("seat-or-daemon-gen-unknown".into()),
+    };
+    let lease = cys::session_lease::norm_id(session_id).and_then(|n| {
+        let store = lease_store().ok()?;
+        let l = store.peek(&n).ok()??;
+        let here = l.via_restore.is_some() && sid.is_some() && l.surface_id == sid && gen.is_some() && l.daemon_gen == gen;
+        Some(cys::mission_gate::LeaseFacts { via_restore_here: here, at: l.at })
+    });
+    let reserve_path = (!surface.trim().is_empty()).then(|| cys::lane::cycle_reserve_path(socket, surface.trim()));
+    let reserve = reserve_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<cys::mission_gate::ReserveFacts>(&b).ok());
+    CarryWorld { seat_conversation, lease, reserve, reserve_path }
+}
+
+/// [`hook_record_mission`] + 이어받기 재료([`CarryIn`]).
+fn hook_record_mission_with(
+    mission_p: &std::path::Path,
+    epoch_p: &std::path::Path,
+    prompt: &str,
+    origin: &cys::mission_gate::OriginVerdict,
+    ledger_status: cys::mission_gate::LedgerStatus,
+    read_anomalies: &[(String, String)],
+    carry: &CarryIn,
+) -> MissionRecord {
     use cys::mission_gate as mg;
     let mut notes: Vec<String> = Vec::new();
 
@@ -21270,11 +21568,6 @@ fn hook_record_mission(
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v["daemon_epoch"].as_f64());
 
-    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, read_anomalies);
-    if let Some(n) = &decision.notice {
-        notes.push(n.clone());
-    }
-
     // surface 결박 — python `javis_mission._surface()`(= `javis_bootstrap.my_surface_id`)와 **같은
     // 값**이어야 한다. 게이트가 `rec["surface"] != _surface()` 로 남의 임무를 거르기 때문이다.
     // (`env_compat` 은 구 `AITERM_`·`JAVIS_` 접두까지 본다 — python 은 앞의 둘만 보므로 이쪽이
@@ -21285,7 +21578,57 @@ fn hook_record_mission(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    if let Some(rec) = mg::apply_plan(
+    // ★A4(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2·4 · 결재 PROPOSED-0C 3판) 이어받기 — 프롬프트 글이 아니라 예약·임대·역할
+    //   증거로만 열린다(기계 유래 프롬프트에서도 돈다 · 임무·출처·시각은 바꾸지 않는다). 판정 = mission_gate::carry_step(순수).
+    let mut read_anoms: Vec<(String, String)> = read_anomalies.to_vec();
+    let mut carried_changed = false;
+    let mut consume_reserve: Option<std::path::PathBuf> = None;
+    let mut ledger = ledger;
+    if let (Some(evf), mg::LedgerRead::Ok(rec)) = (carry.evidence, &ledger) {
+        if mg::carry_needs_evidence(rec, &surface, boot_epoch, carry.conversation) {
+            let w = evf(rec);
+            let ev = mg::CarryEvidence {
+                surface: &surface,
+                boot_epoch,
+                session_id: carry.conversation,
+                role: carry.role,
+                seat_conversation: &w.seat_conversation,
+                lease: w.lease.as_ref(),
+                reserve: w.reserve.as_ref(),
+                now,
+                ttl_s: mg::mission_ttl_s(),
+                ledger_now: ledger_status,
+            };
+            let step = mg::carry_step(rec, &ev);
+            let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
+            if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
+                // 도착 대화 결속은 순환 도구가 이미 적었다(CycleReserve::bind_arrival · codex A-4R) — 훅은 쓰지 않고, 저장 성공 뒤에만 지운다
+                consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
+            }
+            match &step {
+                mg::CarryStep::Follow { to } => notes.push(format!("임무 대장 대화 칸 = 기계 순환 새 대화({to})")),
+                mg::CarryStep::Carry => notes.push("임무 이어받기(재시작·갱신 뒤 같은 대화·같은 역할 좌석)".into()),
+                _ => {}
+            }
+            // N6 — 대장에 같은 (코드, 상세)가 이미 있으면 다시 쓰지 않는다(프롬프트마다 쌓이지 않게)
+            if let Some((c, d)) = anom {
+                if !rec.anomalies.iter().any(|a| a.code == c && a.detail == d) {
+                    read_anoms.push((c, d));
+                }
+            }
+            if let Some(r) = newrec {
+                ledger = mg::LedgerRead::Ok(Box::new(r));
+                carried_changed = true;
+            }
+        }
+    }
+
+    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, &read_anoms);
+    if let Some(n) = &decision.notice {
+        notes.push(n.clone());
+    }
+
+    let mut out = mg::apply_plan(
         &decision.plan,
         &ledger,
         &surface,
@@ -21295,9 +21638,32 @@ fn hook_record_mission(
         &decision.anomalies,
         Some(prompt.chars().count()),
         Some(prompt), // ★D15: 이상징후 출처(프롬프트 해시 앞 12자 · 원문은 싣지 않는다)
-    ) {
-        if let Err(e) = cys::atomic_write_json(mission_p, &rec) {
-            notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향"));
+    );
+    // ★A2(규칙 1·3) 새 레코드엔 대화·역할을 적고 보류 표지를 풀며, 오너의 짧은 말(잔여 1~2자)은 표지만 세운다(임무·출처·시각 무변경).
+    let owner = matches!(
+        decision.fold,
+        mg::RecordFold::DeclarationResidual(_) | mg::RecordFold::Prompt(_) | mg::RecordFold::NoMission(_)
+    );
+    let plan_wrote = matches!(decision.plan, mg::LedgerPlan::Write { .. });
+    if out.is_none() && (carried_changed || (owner && mg::carry_hold_wanted(prompt))) {
+        if let mg::LedgerRead::Ok(r) = &ledger {
+            out = Some((**r).clone()); // 무쓰기 계획이었다 — 이어받기 결과·보류 표지를 남기려 사본을 쓴다
+        }
+    }
+    if let Some(r) = out.as_mut() {
+        mg::stamp_carry_fields(r, plan_wrote, owner, prompt, carry.conversation, carry.role, now);
+    }
+    if let Some(rec) = out {
+        match cys::atomic_write_json(mission_p, &rec) {
+            Ok(()) => {
+                if let Some(p) = consume_reserve.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            Err(e) => notes.push(format!(
+                "대장 쓰기 실패({e}) — 판정 무영향{}",
+                if consume_reserve.as_ref().is_some_and(|p| p.exists()) { " · 순환 예약(도착 대화 결속)은 남김 — 다음 훅이 같은 대화로만 다시 따라간다" } else { "" }
+            )),
         }
     }
     MissionRecord { decision, notes }
@@ -26648,6 +27014,91 @@ impl Drop for InjectLock {
     }
 }
 
+/// ★A3(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2 ⓐ · N1·N2) 기계 순환 /clear 의 좌석별 1회용 예약 — `keep()` 하지 않고 버려지면
+/// (clear 가 확실히 안 들어간 갈래) 지운다. 내용 = {surface, boot_epoch(이 레인 데몬 표식), at(초)} · 대화 번호는 적지 않는다(N1 · 한 번 놓쳐도 다음 순환에서 붙음).
+struct CycleReserve {
+    path: Option<std::path::PathBuf>,
+    kept: bool,
+    facts: Option<cys::mission_gate::ReserveFacts>,
+}
+
+impl CycleReserve {
+    fn write(sid: u64) -> Self {
+        let socket = cys::socket_path();
+        let path = cys::lane::cycle_reserve_path(&socket, &sid.to_string());
+        let boot_epoch = std::fs::read(cys::lane::epoch_path(&socket))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["daemon_epoch"].as_f64());
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
+        let from_conversation = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten());
+        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation, to_conversation: None };
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        match cys::atomic_write_json(&path, &facts) {
+            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts) },
+            Err(e) => {
+                eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
+                Self { path: None, kept: false, facts: None }
+            }
+        }
+    }
+
+    fn keep(&mut self) {
+        self.kept = true;
+    }
+
+    /// ★(codex A-4R MAJOR 1) **도착 대화 결속은 순환 도구가 한다**(훅 아님) — /clear 송신 뒤 이 좌석 claude 가 쥔 대화(임대)가 출발 대화와 달라질 때까지
+    /// 짧게 기다려 `to_conversation` 을 적는다. 훅은 이 결속이 있는 예약으로만 따라간다(결속 = 기계 순환이 만든 바로 그 전이의 독립 증거 ·
+    /// 대장·예약 쓰기 실패가 겹쳐도 뒤 사람 /clear 대화로 번지지 않음). 못 보거나 못 적으면 예약을 지운다(거짓 거절 쪽).
+    fn bind_arrival(&mut self, sid: u64) {
+        let (Some(p), Some(f), true) = (self.path.clone(), self.facts.clone(), self.kept) else { return };
+        let from = f.from_conversation.clone();
+        // ★(codex A-5R MAJOR 1) 상한은 **벽시계**로 지킨다 — 관측(identify·surface.list RPC)은 따로 도는 스레드에서 하고, 여기서는 채널을 상한까지만 기다린다
+        //   (RPC 가 무응답 상한 40초·무제한으로 걸려도 재주입·quiescing 해제가 늦지 않게 · 남은 스레드는 결과를 버린다).
+        let to = from.clone().and_then(|from| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
+            std::thread::spawn(move || {
+                while std::time::Instant::now() < deadline {
+                    if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
+                        if c != from {
+                            let _ = tx.send(c);
+                            return;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS)).ok()
+        });
+        let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
+        if !bound {
+            let removed = std::fs::remove_file(&p).is_ok() || !p.exists();
+            eprintln!(
+                "[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
+                if removed { "예약 삭제" } else { "예약 삭제 실패 · 파일 남음" } // ★(codex A-5R MINOR) 고지 = 실제 상태
+            );
+            self.path = None;
+        }
+    }
+}
+
+/// ★(codex A-4R MAJOR 1) /clear 뒤 새 대화 임대가 서기를 기다리는 상한(초) — 실측 follow 6~8초.
+const CYCLE_RESERVE_BIND_SECS: u64 = 20;
+
+impl Drop for CycleReserve {
+    fn drop(&mut self) {
+        if !self.kept {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 fn run_cycle_agent(
     role: Option<String>,
     surface: Option<String>,
@@ -27047,6 +27498,10 @@ fn run_cycle_agent(
                 "[cycle] residual_window={:.1}s (검증자 allow→clear · 이 구간은 kill-switch 회수 불가)",
                 allow_at.elapsed().as_secs_f64()
             );
+            // ★A3(TICKET=cysr-1124-win-resume-A-1217 · 규칙 2 ⓐ · N1·N2) /clear 송신 **직전** 이 좌석의 1회용 순환 예약 — 임무 대장의 대화 칸이
+            //   이 기계 순환의 새 대화를 따라가게 하는 유일한 증거(사람 /clear 에는 없다). 효과 확인(statusline · rc=81) **앞**이라 윈에서도 선다.
+            //   clear 가 확실히 안 들어간 갈래(거부·0바이트)는 가드가 지운다 · 결과 불명·송신됨은 남긴다(훅이 300초 안에 쓰고 지운다).
+            let mut reserve = CycleReserve::write(sid);
             match request(
                 "surface.send_text",
                 json!({"surface_id": sid, "text": clear, "clear_first": true, "quiet": true, "refuse_on_approval": true}),
@@ -27058,6 +27513,7 @@ fn run_cycle_agent(
                     if r.get("submitted") == Some(&json!(false)) {
                         return Err(cycle_clear_refused_msg(&r));
                     }
+                    reserve.keep(); // ★A3 원자 송신 성공(제출 거부 아님) — 예약을 남긴다
                     // autopilot KEYS_SENT_MARKERS는 성공 응답 뒤에만 찍는다(송신 0건 오기록 금지).
                     eprintln!("[cycle 5/7] 입력 버퍼 정리 + '{clear}' (원자 송신)");
                 }
@@ -27097,11 +27553,13 @@ fn run_cycle_agent(
                             e
                         }
                     })?;
+                    reserve.keep(); // ★A3 3분할 폴백의 Return 까지 들어감
                 }
                 Err(e) => {
                     if is_write_outcome_unknown(&e) {
                         // ★(B-360 R2) never re-sent; the session_file check below sees a late landing
                         eprintln!("[cycle 5/7] '{clear}' outcome unknown (may still be typed — not re-sent) — the effect check decides");
+                        reserve.keep(); // ★A3 늦게 들어갈 수 있다 — 예약을 남긴다(쓰는 쪽 = 훅 · 300초 창)
                         clear_unknown = Some(e);
                     } else {
                         // ★(B-360 R2) zero bytes at the writer journal: the clear was never typed — the guard hears not_cleared
@@ -27117,6 +27575,7 @@ fn run_cycle_agent(
                 }
             }
 
+            reserve.bind_arrival(sid); // ★(codex A-4R MAJOR 1) 재주입([RESUME] = 훅) 전에 도착 대화를 결속
             // 6) 실효를 먼저 확인한다. 키 송신만으로는 디렉티브·RESUME 재주입 자격이 없다.
             let clear_verify_window = clear_verify_secs();
             eprintln!("[cycle 6/7] clear 실효 확인 (statusline session_file 교체, 최대 {clear_verify_window}s)");
@@ -27692,10 +28151,16 @@ fn restore_inject_claim(sid: u64) -> bool {
     //   낡은 표식을 갈아 끼우는 경우는 그 창이 TTL 만큼 넓어 경합이 사실상 없고, 설령 겹쳐도
     //   귀결은 「말이 두 번」이라 위 fail-open 원칙과 같은 방향이다.
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(_) => true,
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let tok = restore_mark_token_take(sid);
+            let _ = f.write_all(tok.as_bytes()); // ★(codex 1R MAJOR 3) 소유 토큰 — 해제는 이 토큰일 때만
+            true
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // 낡은 표식 → 시각을 전진시키고 내가 넣는다(위 is_duplicate 가 이미 낡았다고 판정했다).
-            std::fs::write(&path, b"").is_ok() || true
+            let tok = restore_mark_token_take(sid);
+            std::fs::write(&path, tok.as_bytes()).is_ok() || true
         }
         Err(e) => {
             // ★(v112-restore) fail-open 은 유지하되 **조용히 열지 않는다** — 윈에서 이 분기가 매번 열려
@@ -27707,6 +28172,41 @@ fn restore_inject_claim(sid: u64) -> bool {
             );
             true
         }
+    }
+}
+
+/// ★(codex 1R MAJOR 4) phoenix 가 「원래 대화로 기동 줄이 들어간 시도」 로 세는 **유일한** 역할별 증거 줄의 표지 — 진행 문구(「재연결…」·
+/// 「재기동…」)·준비 실패·0바이트 거절은 이 줄을 내지 않는다(javis_phoenix.py `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음).
+const RESTORE_LAUNCH_RETURNED_MARK: &str = "원래 대화 기동 줄 Return 보냄";
+
+/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면 역할별 증거 줄 1개.
+fn restore_print_launch_returned(role: &str, seat: Option<u64>) {
+    if let Some(sid) = seat.filter(|&s| launch_returned_resumed(s)) {
+        println!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})");
+    }
+}
+
+/// ★(codex 1R MAJOR 3) 이 프로세스가 잡은 복원 1회 표식의 소유 토큰(좌석 → 토큰). 표식 파일 본문에 같은 토큰을 쓴다.
+static RESTORE_MARK_TOKENS: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
+
+/// 새 소유 토큰을 만들어 이 좌석의 것으로 기록하고 돌려준다(pid · 나노초 · 좌석).
+fn restore_mark_token_take(sid: u64) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tok = format!("cys-restore-mark {} {nanos} {sid}", std::process::id());
+    RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(sid, tok.clone());
+    tok
+}
+
+/// ★(B2 ⓒ) 복원 1회 표식 해제 — 이 회차가 그 좌석에 넣으려던 기동이 **실패로 확정**됐을 때만 부른다(표식 = 「넣었다」 의 기록).
+/// ★(codex 1R MAJOR 3) **이 프로세스가 잡은 표식만**(파일 본문 = 내 소유 토큰) 지운다 — 그 사이 다른 복원 프로세스가 다시 잡은 표식·
+/// 옛 판의 빈 표식·잡은 적 없는 좌석(launch-agent 가 부른 경우)은 그대로 둔다. 없거나 못 지우면 조용히 둔다(TTL 이 푼다 = 종전).
+fn restore_inject_mark_release(sid: u64) {
+    let Some(tok) = RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&sid)) else {
+        return;
+    };
+    let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
+    if std::fs::read(&path).is_ok_and(|b| b == tok.as_bytes()) && std::fs::remove_file(&path).is_ok() {
+        eprintln!("[restore] 기동 실패 좌석 surface:{sid} 의 복원 1회 표식을 풀었다(다음 회차가 건너뛰지 않게)");
     }
 }
 
@@ -28291,10 +28791,14 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
-                let verdict = match launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref()) {
+                let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
+                restore_print_launch_returned(role, Some(sid));
+                let verdict = match verdict {
                     Ok(v) => v,
                     Err(e) => {
                         // 바깥 Err = 좌석에 아무것도 치지 않음(agent spec 해석 실패 · 입력줄 선정리 거부 — TICKET=cysr-1118-seat ②).
+                        // ★(codex 1R MAJOR 3) 기동 글 0 = 「방금 복원됨」 이 아니다 — 이 회차가 잡은 300초 표식을 푼다(원인이 풀리면 다음 회차가 바로 잇는다).
+                        restore_inject_mark_release(sid);
                         println!("· {role}: 좌석 내 재연결 준비 실패({e}) — 건너뜀(기동 글 0 · 좌석 보존 · fresh 폴백 0)");
                         fail += 1;
                         continue;
@@ -28327,6 +28831,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         continue;
                     }
                     Ok(BootVerdict::LaunchFailed { evidence }) => {
+                        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓒ) 이 회차가 방금 잡은 복원 1회 표식을 푼다 — 기동이 실패한 좌석은
+                        //   「방금 복원된 좌석」이 아니다. 풀지 않으면 TTL(300초) 안의 다음 복원 회차가 이 좌석을 「겹치는 복원 경로가
+                        //   방금 복원했다 — 건너뜀(주입 0)」 으로 넘기고, 그 회차가 시도로 세어진다(윈 12-17 좌석 13 · 3회 전부).
+                        restore_inject_mark_release(sid);
                         // in-seat 실패는 치명이 아니다 — fresh 폴백이 가용성을 지킨다(정직히 알린다).
                         println!("· {role}: 좌석 내 재연결 실패({evidence}) — fresh 기동으로 폴백");
                     }
@@ -28335,6 +28843,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   second directive). Keep the seat, like launch-agent's 90/91.
                     Err(e) if is_journal_refusal(&e) => {
                         refused += 1;
+                        if is_launch_write_err(&e) {
+                            restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
+                        }
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), false) } // ⑪·codex 1R C2: 잇는 기동 글 수락 뒤(주입 거절)만 유지 · 기동 글 0바이트 거절·새 대화 = 되돌림
                         println!(
                             "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \
@@ -28395,6 +28906,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             }
             println!("· {role}: {agent} 재기동…");
             let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));
+            restore_print_launch_returned(role, made);
             if rc == 0 || rc == cys::EXIT_GATE_PENDING {
                 claim.commit(); // 대화를 잇는 좌석이 섰다(관문 보류 포함) — 그 밖 = 가드 drop = 되돌림
                 lease_finish_ready(lease_g.take(), made, sess.as_deref()); // 좌석 = 이 기동이 만든 좌석(codex 2R #2)
@@ -35173,6 +35685,109 @@ mod tests {
         assert!(m.anomalies.is_empty() && u.anomalies.is_empty());
     }
 
+    /// ★A4(TICKET=cysr-1124-win-resume-A-1217) 훅 실물 경로 — 재시작 뒤 첫 프롬프트(기계 유래 [RESUME] 포함)에서 증거가 맞으면 좌석·표식만
+    /// 옮기고(임무·시각 그대로 · carried 1 · mission_carried 1) · 다음 프롬프트는 같은 좌석이라 다시 평가하지 않는다. 거절은 (좌석·세대·사유)당 1건(N6).
+    #[test]
+    fn a4_hook_carries_once_and_refusal_is_recorded_once() {
+        let (td, mission, epoch) = mission_fixture("a4");
+        let mut rec = cys::mission_gate::build_record(Some("릴리스 게이트"), "prompt", "r", "old-seat", 1.0e12 - 10.0, Some(1.0), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("conv-a".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let ok_world = |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("CONV-A".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: true, at: 1 }),
+            reserve: None,
+            reserve_path: None,
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("conv-a"), role: "master", evidence: Some(&ok_world) };
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        let v = read_ledger_json(&mission);
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        assert_eq!(v["surface"].as_str(), Some(here.as_str()), "{v}");
+        assert_eq!(v["boot_epoch"].as_f64(), Some(1725400000.5));
+        assert_eq!((v["mission"].as_str(), v["ts_epoch"].as_f64()), (Some("릴리스 게이트"), Some(rec.ts_epoch)), "임무·시각이 바뀌었다");
+        assert_eq!(v["carried"].as_array().map(|a| a.len()), Some(1));
+        let n_carried = |v: &serde_json::Value| v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carried").count();
+        assert_eq!(n_carried(&v), 1);
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(n_carried(&read_ledger_json(&mission)), 1, "같은 좌석에서 다시 이어받았다");
+        // 거절(역할 다름) — 두 번 프롬프트에 1건
+        let mut r2 = rec.clone();
+        r2.surface = "old-seat-2".into();
+        std::fs::write(&mission, r2.to_json()).unwrap();
+        let ci2 = CarryIn { conversation: Some("conv-a"), role: "worker-3", evidence: Some(&ok_world) };
+        for _ in 0..2 {
+            hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci2);
+        }
+        let v = read_ledger_json(&mission);
+        assert_eq!(v["surface"].as_str(), Some("old-seat-2"), "거절인데 좌석을 옮겼다");
+        let refused: Vec<_> = v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carry_refused").collect();
+        assert_eq!(refused.len(), 1, "같은 거절이 프롬프트마다 쌓였다(N6): {refused:?}");
+        assert!(refused[0]["detail"].as_str().unwrap().contains("role_mismatch"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★(codex A-1R MAJOR 4) 기계 순환 따라가기 — 순환 예약은 대장 저장이 **성공한 뒤에만** 지운다(저장 실패 = 예약 남음 → 다음 훅이 다시 따라감).
+    #[cfg(unix)]
+    #[test]
+    fn a4_follow_consumes_the_reserve_only_after_the_ledger_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (td, mission, epoch) = mission_fixture("a4m4");
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        let mut rec = cys::mission_gate::build_record(Some("일"), "prompt", "r", &here, 1.0, Some(1725400000.5), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("c1".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let rdir = td.join("rsv");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let rp = rdir.join("r.json");
+        std::fs::write(&rp, b"{}").unwrap();
+        let rp2 = rp.clone();
+        let world = move |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("c2".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: false, at: 1_010 }),
+            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()), to_conversation: Some("c2".into()) }),
+            reserve_path: Some(rp2.clone()),
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("c2"), role: "master", evidence: Some(&world) };
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o555)).unwrap(); // 대장 쓰기 실패
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(rp.exists(), "대장 저장 실패인데 예약을 지웠다");
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c1"));
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c2"), "다음 훅이 다시 따라가지 않았다");
+        assert!(!rp.exists(), "저장 성공 뒤 예약이 남았다");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★A2(TICKET=cysr-1124-win-resume-A-1217 · 규칙 1·3) 훅 기록이 대화(norm)·데몬 역할을 적고, 오너의 짧은 말은 임무를 바꾸지 않고
+    /// 보류 표지만 세운다(이상징후 없는 「임무 없음」 프롬프트도 표지는 쓴다) · 새 임무가 표지를 푼다.
+    #[test]
+    fn a2_hook_record_stamps_conversation_role_and_carry_hold() {
+        let (td, mission, epoch) = mission_fixture("a2");
+        let ci = |c: &'static str| CarryIn { conversation: Some(c), role: "master", evidence: None };
+        let read = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&mission).unwrap()).unwrap() };
+        hook_record_mission_with(&mission, &epoch, "릴리스 게이트를 통과시켜라", &human_origin(),
+                                 cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!((v["conversation"].as_str(), v["role"].as_str()), (Some("conv-a"), Some("master")), "{v}");
+        let ts = v["ts_epoch"].clone();
+        hook_record_mission_with(&mission, &epoch, "그만", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!(v["mission"].as_str(), Some("릴리스 게이트를 통과시켜라"), "짧은 말이 임무를 바꿨다");
+        assert_eq!(v["ts_epoch"], ts, "짧은 말이 시각을 바꿨다");
+        assert!(v["carry_hold"]["prompt_sha12"].as_str().is_some_and(|s| s.len() == 12), "보류 표지 없음: {v}");
+        hook_record_mission_with(&mission, &epoch, "새 일을 해라", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        assert!(read().get("carry_hold").is_none(), "새 임무가 표지를 풀지 않았다");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     /// ★H-MISSION-REC-1(B2-c · 명세 §2-2 e): **오너 선언이 대장에 기록된다.**
     ///
     /// 이 검체가 지키는 것: 훅(Rust)이 python `write_ledger` 와 **같은 자리에 같은 스키마**를
@@ -37000,6 +37615,17 @@ mod tests {
     }
 
     // ★도움말 능력 토큰이 살아 있는가 — 지워지면 팩이 조용히 보수 모드로 굳는다(회귀 핀).
+    /// ★(master#62a0cb79) `cys restore --help` 가 증거 줄 능력 토큰을 싣고, 팩 상수와 글자가 같다.
+    #[test]
+    fn restore_help_carries_the_launch_returned_mark_token() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("restore").expect("restore").render_help().to_string();
+        assert!(help.contains("launch-returned-mark"), "{help}");
+        let pack = include_str!("../../cysjavis-pack/bin/javis_phoenix.py");
+        assert!(pack.contains(r#"RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark""#));
+    }
+
     #[test]
     fn restore_cwd_help_carries_capability_token() {
         let src = include_str!("cys.rs");
@@ -41652,11 +42278,18 @@ mod tests {
 claude : The term 'claude' is not recognized as the name of a cmdlet, function, script file, or operable program.\n\
 At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo          : ObjectNotFound: (claude:String) [], CommandNotFoundException\n\
     + FullyQualifiedErrorId : CommandNotFoundException\n\nPS C:\\Users\\runner>";
-        assert!(
-            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))),
-            "전제: 인식 문면이 꼬리 창 밖"
-        );
+        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓐ) 대소문자 무시 뒤로는 꼬리의 `CommandNotFoundException` 이 글자로도 잡힌다(더 나아짐).
+        //   「글자 없이 에코 아래 TUI 없음으로 확증」 길은 등재 문면에 안 걸리는 PowerShell 7 문면(「as a name of」)으로 전제를 옮겨 지킨다.
+        assert!(screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))));
         assert!(launch_failure_confirmed(ps, ps_launch, None), "PowerShell 새 좌석 실패가 확증되지 않음");
+        let ps7 = "PS C:\\Users\\runner> claude --model claude-opus-5-5\n\
+claude: The term 'claude' is not recognized as a name of a cmdlet, function, script file, or executable program.\n\
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.\n\nPS C:\\Users\\runner>";
+        assert!(
+            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps7, LAUNCH_FAILURE_TAIL_LINES))),
+            "전제: PowerShell 7 문면은 등재 글자 밖"
+        );
+        assert!(launch_failure_confirmed(ps7, ps_launch, None), "글자 없이 에코 아래 TUI 없음으로 확증되지 않음");
         // agy 1R #3-①: 재사용 좌석 — 옛 TUI 잔상(에코 위) + PowerShell 긴 오류. 잔상은 증거에서 빠진다.
         let reused_ps = format!("{}\n{ps}", t2_resume_grid());
         assert!(launch_failure_confirmed(&reused_ps, ps_launch, None), "재사용 좌석 PowerShell 실패가 확증되지 않음");
@@ -52282,6 +52915,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(call.ends_with("}else{e}})?;"), "타이핑 가드 밖 오류는 원형대로 전파해야 한다");
     }
 
+    /// ★A3(TICKET=cysr-1124-win-resume-A-1217 · N1·N2) 순환 예약은 /clear 원자 송신 **앞**에서 쓰고(효과 확인 rc=81 판정보다 앞),
+    /// 송신 성공·폴백 Return·결과 불명에서만 남긴다(그 밖 거부 = 가드 drop 이 지움).
+    #[test]
+    fn a3_cycle_reserve_is_written_before_the_clear_and_kept_only_when_it_may_land() {
+        let src = include_str!("cys.rs");
+        let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
+        let w = body.find("let mut reserve = CycleReserve::write(sid);").expect("예약 쓰기 없음");
+        let send = body.find("\"clear_first\": true").expect("원자 clear");
+        let unmeasurable = body.find("ClearEffect::Unmeasurable").expect("rc=81 판정");
+        assert!(w < send && send < unmeasurable, "예약이 clear 송신 앞·측정 불능 판정 앞이 아니다");
+        assert_eq!(body[w..unmeasurable].matches("reserve.keep();").count(), 3, "keep = 원자 성공·폴백 Return·결과 불명 셋");
+        let bind = body.find("reserve.bind_arrival(sid);").expect("도착 대화 결속(codex A-4R) 없음");
+        let reinject = body[w..].find("// 6) 실효를 먼저 확인한다").map(|i| i + w).expect("6단계");
+        assert!(bind < reinject, "도착 결속이 재주입(효과 확인) 뒤에 있다 — 훅이 결속 없는 예약을 본다");
+        let refused = body.find("return Err(cycle_clear_refused_msg(&r));").unwrap();
+        let keep1 = w + body[w..].find("reserve.keep();").unwrap();
+        assert!(refused < keep1, "제출 거부 앞에서 예약을 남겼다");
+    }
+
     #[test]
     fn d16_keys_sent_marker_only_after_cu_success() {
         // 원자 성공 팔·폴백 C-u 성공 뒤에만 마커를 찍어 송신 0건의 오기록을 막는다.
@@ -62731,3 +63383,8 @@ use session_lease_cli::*;
 #[cfg(test)]
 #[path = "../session_lease_cli_tests.rs"]
 mod session_lease_cli_tests;
+
+// TICKET=cysr-1124-win-resume-1217: B1·B2 시험(별도 파일).
+#[cfg(test)]
+#[path = "../win_resume_b_tests.rs"]
+mod win_resume_b_tests;

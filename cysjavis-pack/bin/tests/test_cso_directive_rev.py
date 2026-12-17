@@ -2481,8 +2481,11 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (+1,065 B 씩 = 원작자 0.15.2 편입 카드 8·9·10 — rc 꼴 6줄 · §12 「종료코드·출력」 1항목 · §1-A 「나누기·합치기·완료」 1항목 ·
         #     처음 +1,580 B → 두 항목 합치기·§1-A 겹침 빼기 +1,188 B → 독립 검토 R3·R4 문장 좁히기(master#466070a3) +1,065 B · 승인 = 필요한 만큼만 ·
         #     더 줄이려면 다른 절 뜻을 건드림 · 시작 주입은 +65자뿐).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 89192, "MASTER_DIRECTIVE.md 바이트 예산(89,192) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 104678, "CEO_TEMPLATE.md 바이트 예산(104,678) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑫ 2026-12-17 상향(1.1.24 · TICKET=cysr-1124-win-resume-A-1217 · 박사님 12-17 09:37 「허락한다」 = PROPOSED-0C 3판 문안 승인): MASTER 89,192 → 92,291 · CEO 104,678 → 107,777
+        #     (+3,099 B 씩 = §0-C ② 「이어받기」 블록(결재 문안 글자 그대로 · 줄이면 승인 문안이 바뀜) + 대장 기록 불변식 1항목(「같이 고칠 한 줄」) + 이상징후 표 2줄
+        #     (mission_carried · mission_carry_refused · 등재소 1:1 의무) · 기준 크기 = e423723b4 의 MASTER 89,189 · 승인 확인 = 【확인요청】 에 올림).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 92291, "MASTER_DIRECTIVE.md 바이트 예산(92,291) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 107777, "CEO_TEMPLATE.md 바이트 예산(107,777) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

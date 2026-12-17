@@ -5049,6 +5049,16 @@ struct DirectSettle {
     handed_at: std::time::Instant,
     /// `surface.input_injected` payload (None = quiet caller).
     input_event: Option<Value>,
+    /// ★(TICKET=cysr-1124-win-resume-1217 · C1) 묶인 본문+Return 결판(WrittenSubmitted) 뒤 세울 제출 확인 재료 — 큐 배달과 같은
+    /// [`crate::governance::arm_queue_submit_check`]. None = 세우지 않음(묶인 본문 경로만 Some).
+    submit_check: Option<DirectSubmitCheck>,
+}
+
+/// ★(C1) 직접 경로 제출 확인 재료 — 본문 원문 · 발신 좌석 · 인계 순간 세션 기록 스냅숏(`transcript_snapshot`).
+struct DirectSubmitCheck {
+    body: String,
+    from: Option<u64>,
+    transcript: Option<(String, u64)>,
 }
 
 impl DirectSettle {
@@ -5113,6 +5123,11 @@ impl DirectSettle {
         if let Some(p) = self.input_event {
             daemon.bus.publish("surface.input_injected", "surface", Some(self.sid), p);
         }
+        // ★(C1) 본문과 그 Return 을 다 썼다 — 받는 TUI 가 붙여넣기를 늦게 끝내 Return 이 먹혔을 수 있다(벤더 #28137 · 윈 12-17 순환
+        //   재주입 접힘). 큐 배달과 같은 제출 확인 기록을 세운다(판정·간격·상한·경보는 그 장치 그대로 · 새 판정 0).
+        if let (T::WrittenSubmitted { .. }, Some(c)) = (t, self.submit_check.as_ref()) {
+            crate::governance::arm_queue_submit_check(&s, &c.body, c.from, &self.request_id, "send", false, c.transcript.clone());
+        }
         if let T::PartialExact { envelope, reason, .. } | T::PartialUnknown { envelope, reason, .. } = t {
             if !reason.ends_with(SUBMIT_WITHHELD) {
                 daemon.bus.publish(
@@ -5157,6 +5172,9 @@ fn hand_off_direct_job(
         resume: None,
         settle: Some(Box::new(move |t: &crate::agent_write::Terminal| settle.run(t))),
         guard: None,
+        // ★(C1 · 게이트 고침) 기계 본문 기록은 종전대로 잔여 소유 등급이 있을 때만 — 오너 토큰 호출자의 잔여를 기계 잔여로 보지 않는
+        //   불변식(h0_cross_socket_residue_is_not_a_draft)을 지킨다. 그래서 오너 토큰 묶인 본문에는 제출 확인이 서지 않는다
+        //   (arm 은 기계 본문 기록이 있을 때만 · 알려진 빈칸 = HANDOFF「C1 오너 토큰」).
         note_body: body_owner.is_some(),
         body_owner,
     };
@@ -5321,6 +5339,11 @@ fn bind_held_and_write(
                 None => (params.get("from").cloned().unwrap_or(Value::Null), false),
             };
             json!({"bytes": body.text.len(), "from": from, "from_verified": from_verified, "request_id": body.request_id})
+        }),
+        submit_check: Some(DirectSubmitCheck {
+            body: body.text.clone(),
+            from: verified_from.or_else(|| claimed_from_sid(params)),
+            transcript: crate::governance::transcript_snapshot(surface),
         }),
     };
     let plan = crate::agent_write::Plan::raw(&written).with_submit(cr_min_gap_ms(), 0);
@@ -9007,6 +9030,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             json!({"bytes": text.len(), "from": from, "from_verified": from_verified,
                                    "request_id": request.id})
                         }),
+                        submit_check: None, // ★(C1) 제출 확인은 묶인 본문 경로만(본문 안 CR·clear_first 직접 쓰기는 종전)
                     };
                     Some((request, plan, proof, daemon.agent_journal(), settle))
                 }
@@ -9912,6 +9936,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   부트 관문 증거 이월(`cys.rs gate_carry_ok`)은 composer 를 행 모양으로 읽으므로 이 재료를 쓴다(구 데몬 = 키 부재 → `text` 폴백).
             //   `text` 는 그대로다(모달·관문 판독과 사람용 출력 무변경) · 둘은 같은 파서 락 안에서 뜬다(한 프레임).
             let mut layout_text = None;
+            let mut cursor_left = None; // ★(B1 ② · F5) 전체 화면 응답에만 — 같은 파서 락 안(한 프레임)
             let (text, source) = if let Some(lines) = param_u64(&params, "lines") {
                 if stale {
                     // ★(⑴ 수리) scrollback 이 정지한 pane 에서 그 버퍼를 돌려주면 **기동 직후
@@ -9938,6 +9963,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // Accurate visible screen, reconstructed by the vt100 grid.
                 let p = surface.parser.lock().unwrap_or_else(|e| e.into_inner());
                 layout_text = Some(crate::governance::screen_rows_text(p.screen()));
+                cursor_left = Some(crate::governance::cursor_left_view(p.screen()));
                 (p.screen().contents(), "grid")
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
@@ -9947,6 +9973,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                    "source": source, "scrollback_stale": stale, "quiet_secs": quiet_secs});
             if let Some(layout_text) = layout_text {
                 result["layout_text"] = json!(layout_text);
+            }
+            if let Some((cursor_left, clipped)) = cursor_left {
+                result["cursor_left"] = json!(cursor_left);
+                // ★(codex 1R MAJOR 1) 논리 줄 앞이 그리드 밖으로 잘렸는가 — 참이면 `cursor_left` 는 꼬리뿐(관측 불완전)
+                result["cursor_left_clipped"] = json!(clipped);
             }
             Reply::Single(ok_response(&id, result))
         }

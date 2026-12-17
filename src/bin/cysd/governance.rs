@@ -8227,6 +8227,26 @@ pub(crate) fn transcript_snapshot(s: &crate::state::Surface) -> Option<(String, 
     Some((p, len))
 }
 
+/// ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) 커서가 든 **논리 줄**에서 커서 **왼쪽** 글자만(순수 · vt100 판독).
+/// 위로 접힌 행(`row_wrapped`)은 이어 붙이고 넓은 글자 패딩은 `contents_between` 가 뺀다. 커서 오른쪽(zsh RPROMPT · oh-my-posh 오른쪽 칸 ·
+/// PSReadLine 예측 유령 글자)은 들어가지 않는다 — 기동 줄 대조가 「줄 끝」 이 아니라 「커서까지」 를 보게 하는 재료.
+pub(crate) fn cursor_left_text(screen: &vt100::Screen) -> String {
+    cursor_left_view(screen).0
+}
+
+/// ★(codex 1R MAJOR 1) [`cursor_left_text`] + **잘림 표지** — 논리 줄의 앞이 그리드 위(스크롤백)로 밀려 이 재료가 꼬리뿐인가.
+/// 참 = 그리드 0행까지 접힘이 이어지고 그 위 스크롤백 마지막 행도 접혀 이어진다 · 또는 그 위를 알 수 없다(스크롤백 버림·보기 위치 이동).
+/// 거짓 = 논리 줄이 그리드 안에서 시작한다(위 행이 접힘 아님 · 스크롤된 적 없음 · ED 3 으로 지워짐).
+pub(crate) fn cursor_left_view(screen: &vt100::Screen) -> (String, bool) {
+    let (row, col) = screen.cursor_position();
+    let mut start = row;
+    while start > 0 && screen.row_wrapped(start - 1) {
+        start -= 1;
+    }
+    let clipped = start == 0 && screen.line_continues_from_scrollback() != Some(false);
+    (screen.contents_between(start, 0, row, col), clipped)
+}
+
 /// 큐 결판(WrittenSubmitted · writer 스레드)이 부른다: 이 좌석에 제출 확인 기록을 세운다. 노브 꺼짐·기계 본문 기록 없음이면 세우지 않는다.
 /// `transcript` = 인계 순간의 세션 기록 스냅숏([`HandoffStamp`]) — 결판에서 다시 재지 않는다(codex 1R QPS-1 · writer 스레드 IO 0).
 pub(crate) fn arm_queue_submit_check(

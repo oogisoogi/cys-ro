@@ -112,7 +112,8 @@
 
 exit: 0 ok · 2 usage/전이 위반/JAVIS_ROOT 미설정 거부 · 3 not found · 5 nothing-to-do
       6 invalid(미지 class·severity·id 형식·rid 클래스 충돌·schema_version 미지값·
-        상태 소실 복원 불가·내부 예외 통제 강등) · self-test: 0 통과 · 1 실패.
+        상태 소실 복원 불가·내부 예외 통제 강등) · 7 retry(approve/deny 가 항목 잠금을 못 쥠 = 결정 안 씀 · 다시 시도) ·
+      self-test: 0 통과 · 1 실패.
 
 env 노브:
   JAVIS_ROOT                      큐 루트(**미설정 시 배달성 서브커맨드 거부** — S11e)
@@ -178,6 +179,7 @@ WAKEUP_LEDGER = os.path.join(ROOT, "_round", "wakeups", "queue.jsonl")
 WAKEUP_PENDING = os.path.join(ROOT, "_round", "wakeups", "pending")
 
 EXIT_OK, EXIT_USAGE, EXIT_NOTFOUND, EXIT_EMPTY, EXIT_INVALID = 0, 2, 3, 5, 6
+EXIT_RETRY = 7   # 1124 fix3 ②: 승인·거부가 항목 잠금을 못 쥠(다른 쪽이 그 항목을 쓰는 중) — 아무것도 안 씀 · 다시 시도
 
 CLASSES = ("approval", "self-healing", "escalation")
 RISKS = ("high", "normal")
@@ -2564,6 +2566,14 @@ def _decide(a, new_state, event):
     #   1124 fix2 F1: 재읽기~쓰기를 같은 rid 잠금 안에서 — 윈 되풀이(≈3초)로 늦게 성공한 쓰기가 그 사이 형제의
     #   결정을 덮지 않게(잠금을 못 쥐면 되풀이 0 = 종전 1회).
     with _item_lock(a.request_id) as locked:
+        if not locked and not _NO_WRITE:
+            # 1124 fix3 ②(검증2 잔가지 1): 잠금 없이 쓰면 그 사이 병합·형제 결정의 늦은 교체가 이 결정을 덮을 수 있다(rc 0 인데
+            #   파일은 pending = 조용한 성공). 결정을 쓰지 않고 「다시 시도」 로 끝낸다 — 소리 나는 실패가 조용한 소실보다 낫다.
+            _ledger_append({"event": "decide_lock_busy", "request_id": a.request_id, "by": a.by,
+                            "wanted": new_state, "note": "항목 잠금 획득 실패 — 결정 미기록 · 다시 시도"})
+            print("다시 시도: %s 항목을 다른 쪽이 쓰는 중이라 %s 을(를) 기록하지 않았습니다(잠금 %.0f초 대기 초과) — "
+                  "잠시 뒤 같은 명령을 다시 실행하세요" % (a.request_id, new_state, ITEM_LOCK_WAIT_S), file=sys.stderr)
+            return EXIT_RETRY
         fresh, _e2 = _item_read(a.request_id)
         if fresh is None:
             print("not found: %s (판정 직전 소멸)" % a.request_id, file=sys.stderr)

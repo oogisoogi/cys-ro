@@ -358,6 +358,24 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
         self.assertEqual(self._item()["state"], "expired")               # 고치기 전 = 매 tick 건너뛰어 pending 그대로
         self.assertIn("item 잠금 획득 실패", err.getvalue())
 
+    def test_fix3_decide_without_item_lock_is_retry_not_success(self):
+        """fix3 ②(검증2 잔가지 1): 오너 승인이 rid 잠금을 못 쥐면 조용히 무락 성공하지 않고 「다시 시도」 로 끝난다."""
+        lock = os.path.join(self.Q.APPROVALS_DIR, "item-locks", os.path.basename(self.item_path) + ".lock")
+        os.makedirs(lock)                                                 # 남이 쥔 채(신선)
+        with mock.patch.object(self.Q, "ITEM_LOCK_WAIT_S", 0.1, create=True):
+            rc, out, err = self._approve()
+        self.assertNotEqual(rc, 0)                                        # 고치기 전 = 0(무락으로 approved)
+        self.assertEqual(rc, getattr(self.Q, "EXIT_RETRY", -1))
+        self.assertIn("다시 시도", err)
+        self.assertNotIn('"result": "approved"', out)
+        self.assertEqual(self._item()["state"], "pending")
+        self.assertEqual(self._ledger_events("approved"), [])
+        self.assertTrue(self._ledger_events("decide_lock_busy"))
+        os.rmdir(lock)
+        rc2, _o, _e = self._approve()                                      # 잠금이 풀리면 다시 시도 = 성공
+        self.assertEqual(rc2, 0, _e)
+        self.assertEqual(self._item()["state"], "approved")
+
     def test_lock_wait_exceeds_retry_sum(self):
         total = sum(javis_lock.WIN_REPLACE_DELAYS_S)
         self.assertGreater(self.Q.ITEM_LOCK_WAIT_S, total + 1.0)

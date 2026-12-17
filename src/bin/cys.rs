@@ -18401,11 +18401,13 @@ fn boot_agent_on_surface(
     // ★개수 비교 구현 금지(브리프 명문): "마커 개수가 늘었나"로 구현하면 TUI 재드로우가 개수를
     //   흔들어 **영구 오부정**이 되고, T-0147-4 이후 롤백 close 가 실제로 성공하므로 그 오부정은
     //   **건강한 surface 를 실제로 닫는다**. 그래서 개수가 아니라 '커서 이후 출현'으로 판정한다.
-    let mut since_line: u64 = fetch_surfaces()
+    let since_line: u64 = fetch_surfaces()
         .iter()
         .find(|s| s["surface_id"].as_u64() == Some(sid))
         .and_then(|s| s["line_count"].as_u64())
         .unwrap_or(0);
+    // ★(B1 ②′) 잘린 줄을 다시 친 뒤에는 델타 기준선을 그 시점으로 옮긴다(재기준) — 첫 스냅샷 자리·이름은 그대로(H-PRED-8 핀).
+    let mut since_line = since_line;
     // ★v116-seat X-4: `agent_launch` = 「이 본문은 좌석 에이전트의 기동 줄이다」 표지. node-recover·in-seat
     //   복원은 에이전트 메타가 남은 빈 셸에 이 줄을 친다 — 표지가 없으면 데몬 빈 셸 가드가 지시문으로 보고
     //   큐에 보류해(rc=1 · 좌석 복구 0) run_boot 이 reclaim(kill)으로 번진다. 데몬은 표지 + 첫 낱말 =

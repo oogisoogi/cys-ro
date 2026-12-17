@@ -846,13 +846,13 @@ fn c1_a_bound_body_and_return_arms_the_submit_check() {
     assert_eq!(c.from, Some(900));
 }
 
-/// 적색→녹색: 오너 토큰 호출자(순환 재주입 · `inject_text_opts`)도 같다 — 기계 본문 기록 + 제출 확인 기록.
+/// 오너 토큰 호출자(좌석 밖 순환 도구)의 묶인 본문 — 잔여를 기계 잔여로 보지 않는 불변식(h0_cross_socket_residue_is_not_a_draft)이
+/// 우선이라 기계 본문 기록도 제출 확인도 서지 않는다(C1 의 알려진 빈칸 · 좌석 안 호출자 = Verified 는 위 갈래로 덮인다).
 #[test]
-fn c1_an_owner_token_bound_body_is_recorded_and_checked() {
+fn c1_an_owner_token_bound_body_keeps_the_residue_invariant() {
     let fx = fx("c1-owner");
     let s = seat(&fx, true);
     let tok = fx.daemon.operator_token.clone().expect("데몬 토큰");
-    // 좌석 밖 CLI(순환 도구) = 커널 peer 의 부모 프로세스로 호출자를 가른다(`CallerKey::Process`) — 살아 있는 pid 여야 풀린다.
     let me = Some(std::process::id());
     let call = |method: &str, params: Value| {
         let crate::handlers::Reply::Single(v) = dispatch(&fx.daemon, Request { id: json!(1), method: method.into(), params }, me) else { panic!("single reply") };
@@ -862,10 +862,8 @@ fn c1_an_owner_token_bound_body_is_recorded_and_checked() {
     assert_eq!(r["result"]["held"], "awaiting_submit", "{r}");
     let k = call("surface.send_key", json!({"surface_id": s.id, "key": "Return", "authoritative": true, "owner_token": tok}));
     assert!(k["result"]["bound"].is_string(), "{k}");
-    let b = s.inject_track.last_body().expect("오너 토큰 묶인 본문이 기계 본문으로 기록되지 않았다(C1)");
-    assert!(b.owner.is_none(), "각인(소유) 등급은 바꾸지 않는다: {:?}", b.owner);
-    let c = s.inject_track.submit_check().expect("오너 토큰 묶인 본문 결판 뒤 제출 확인 기록이 없다(C1)");
-    assert_eq!(c.body_at, b.at);
+    assert!(s.inject_track.last_body().is_none(), "오너 토큰 잔여가 기계 본문으로 적혔다(불변식 깨짐)");
+    assert!(s.inject_track.submit_check().is_none());
 }
 
 /// 대조군: 본문만 쓰이고 Return 을 잃은 결판(PartialExact)에는 기록을 세우지 않는다(제출 Return 을 안 쓴 것은 재시도 대상이 아니다).

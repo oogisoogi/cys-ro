@@ -5064,7 +5064,6 @@ fn hand_off_direct_job(
     settle.gen_at_handoff = surface.input_gen.load(Ordering::Acquire);
     settle.planned = plan.planned_bytes();
     settle.handed_at = std::time::Instant::now();
-    let note_bound_body = settle.submit_check.is_some();
     let handed = settle.submit_handed;
     if handed {
         surface.inject_track.submit_handed();
@@ -5078,9 +5077,10 @@ fn hand_off_direct_job(
         resume: None,
         settle: Some(Box::new(move |t: &crate::agent_write::Terminal| settle.run(t))),
         guard: None,
-        // ★(C1) 묶인 본문(제출 확인 대상)은 소유 각인이 없어도(오너 토큰 · 순환 재주입) 기계 본문으로 적는다 — 큐 배달이 모든 본문을
-        //   소유 결측으로 적는 것과 같은 규칙(제출 확인의 「입력줄 = 그 본문」 판정 재료 · 각인 등급은 그대로).
-        note_body: body_owner.is_some() || note_bound_body,
+        // ★(C1 · 게이트 고침) 기계 본문 기록은 종전대로 잔여 소유 등급이 있을 때만 — 오너 토큰 호출자의 잔여를 기계 잔여로 보지 않는
+        //   불변식(h0_cross_socket_residue_is_not_a_draft)을 지킨다. 그래서 오너 토큰 묶인 본문에는 제출 확인이 서지 않는다
+        //   (arm 은 기계 본문 기록이 있을 때만 · 알려진 빈칸 = HANDOFF「C1 오너 토큰」).
+        note_body: body_owner.is_some(),
         body_owner,
     };
     let err = try_write(surface, crate::state::WriteReq::Agent(Box::new(job)), id);

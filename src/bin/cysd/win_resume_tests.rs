@@ -27,7 +27,7 @@ fn f5_rprompt_is_right_of_the_cursor_and_left_out() {
 #[test]
 fn f5_psreadline_ghost_text_is_left_out() {
     let mut b = Vec::new();
-    b.extend_from_slice(b"PS C:\\Users\\o> ");
+    b.extend_from_slice(b"PS C:\\Users\\runner> ");
     b.extend_from_slice(LAUNCH.as_bytes());
     b.extend_from_slice(b"\x1b[90m-0000-1111 --model x\x1b[0m");
     b.extend_from_slice(format!("\x1b[{}D", "-0000-1111 --model x".len()).as_bytes());
@@ -41,12 +41,12 @@ fn f5_psreadline_ghost_text_is_left_out() {
 #[test]
 fn f5_wrapped_line_after_a_wide_korean_prompt_is_joined() {
     let mut b = Vec::new();
-    b.extend_from_slice("PS C:\\Users\\교역자실_2> ".as_bytes());
+    b.extend_from_slice("PS C:\\교역자실_2> ".as_bytes());
     b.extend_from_slice(LAUNCH.as_bytes());
     let p = screen_after(8, 30, &b);
     let left = crate::governance::cursor_left_text(p.screen());
     assert!(left.ends_with(LAUNCH), "접힌 줄이 이어지지 않았다: {left:?}");
-    assert!(left.starts_with("PS C:\\Users\\교역자실_2>"), "{left:?}");
+    assert!(left.starts_with("PS C:\\교역자실_2>"), "{left:?}");
 }
 
 /// 앞 줄(이전 출력)은 들어가지 않는다 — 커서 논리 줄만.

@@ -8,31 +8,31 @@ use super::*;
 const SENT: &str = "claude --dangerously-skip-permissions --resume 4431464b-1111-2222-3333-444455556666";
 const KO_PS_ERR: &str = "laude : 'laude' 용어가 cmdlet, 함수, 스크립트 파일 또는 실행할 수 있는 프로그램 이름으로 인식되지 않습니다.\n\
     + CategoryInfo          : ObjectNotFound: (laude:String) [], CommandNotFoundException\n\
-    + FullyQualifiedErrorId : CommandNotFoundException\nPS C:\\Users\\o> ";
+    + FullyQualifiedErrorId : CommandNotFoundException\nPS C:\\Users\\runner> ";
 
 /// B1 ②: 앞 1자가 빠진 기동 에코 = 잘림(같은 줄 다시 치기 대상).
 #[test]
 fn b1_mangled_echo_is_detected() {
-    let screen = format!("PS C:\\Users\\o> laude --dangerously-skip-permissions --resume 4431464b-1111-2222-3333-444455556666\n{KO_PS_ERR}");
+    let screen = format!("PS C:\\Users\\runner> laude --dangerously-skip-permissions --resume 4431464b-1111-2222-3333-444455556666\n{KO_PS_ERR}");
     assert!(launch_echo_mangled(&screen, SENT));
 }
 
 /// B1 ②: 그리드 폭에서 접힌 잘린 에코도(줄바꿈 무시).
 #[test]
 fn b1_mangled_echo_wrapped_is_detected() {
-    let screen = "PS C:\\Users\\o> laude --dangerou\nsly-skip-permissions --resume 4431464b\nPS C:\\Users\\o> ";
+    let screen = "PS C:\\Users\\runner> laude --dangerou\nsly-skip-permissions --resume 4431464b\nPS C:\\Users\\runner> ";
     assert!(launch_echo_mangled(screen, SENT));
 }
 
 /// B1 ② 대조군: 온전한 에코가 있으면 잘림이 아니다(진짜 명령 오류 · claude 사망은 종전 LaunchFailed).
 #[test]
 fn b1_intact_echo_is_not_mangled() {
-    let screen = format!("PS C:\\Users\\o> {SENT}\nclaude : 'claude' 용어가 cmdlet ... 인식되지 않습니다.\nPS C:\\Users\\o> ");
+    let screen = format!("PS C:\\Users\\runner> {SENT}\nclaude : 'claude' 용어가 cmdlet ... 인식되지 않습니다.\nPS C:\\Users\\runner> ");
     assert!(!launch_echo_mangled(&screen, SENT));
     // 앞에서 4자 이상 빠진 줄은 다른 이름일 수 있어 다시 치지 않는다.
     assert!(!launch_echo_mangled("PS> de --dangerously-skip-permissions --resume 4431\n", SENT));
     // 에코가 아예 없으면(화면 밖) 잘림으로 단정하지 않는다.
-    assert!(!launch_echo_mangled("PS C:\\Users\\o> ", SENT));
+    assert!(!launch_echo_mangled("PS C:\\Users\\runner> ", SENT));
 }
 
 /// B2 ⓐ: 한국어 PowerShell · cmd 오류문과 대소문자 다른 CommandNotFoundException 을 기동 실패로 본다(종전 = 놓침).
@@ -107,18 +107,18 @@ fn f5_launch_line_verdict_table() {
     let v = |left: &str| launch_line_verdict(left, SENT);
     // 온전: 프롬프트(zsh · PowerShell · 한글 경로 · 접혀 이어진 줄) + 보낸 줄 · 끝 공백 무시
     assert_eq!(v(&format!("user@mac ~ % {SENT}")), Intact);
-    assert_eq!(v(&format!("PS C:\\Users\\교역자실_2> {SENT}  ")), Intact);
+    assert_eq!(v(&format!("PS C:\\교역자실_2> {SENT}  ")), Intact);
     // 아직 없음: 셸이 아직 안 그림 · 시작 파일 도는 중 · 일부만 그려지는 중
     assert_eq!(v(""), Absent);
     assert_eq!(v("Loading personal and system profiles took 2310ms."), Absent);
-    assert_eq!(v("PS C:\\Users\\o> claude --dangerously"), Absent);
+    assert_eq!(v("PS C:\\Users\\runner> claude --dangerously"), Absent);
     // 훼손 — 첫 글자 빠진 실물 꼴 5개
-    let real13 = format!("PS C:\\Users\\o> {}", &SENT[1..]); // 윈 12-17 좌석 13 「laude …」
+    let real13 = format!("PS C:\\Users\\runner> {}", &SENT[1..]); // 윈 12-17 좌석 13 「laude …」
     assert_eq!(v(&real13), Mangled, "좌석 13 실물");
-    assert_eq!(v(&format!("PS C:\\Users\\o> {}", &SENT[2..])), Mangled, "두 글자 빠짐");
-    assert_eq!(v(&format!("PS C:\\Users\\o> {}", SENT.replacen("dangerously", "dangerusly", 1))), Mangled, "가운데 한 글자 빠짐");
-    assert_eq!(v(&format!("PS C:\\Users\\o> c{}", &SENT[2..])), Mangled, "두째 글자 빠짐");
-    let unix = "CLAUDE_CONFIG_DIR=\"/Users/o/.cys/claude\" claude --resume 4431464b-1111-2222-3333-444455556666";
+    assert_eq!(v(&format!("PS C:\\Users\\runner> {}", &SENT[2..])), Mangled, "두 글자 빠짐");
+    assert_eq!(v(&format!("PS C:\\Users\\runner> {}", SENT.replacen("dangerously", "dangerusly", 1))), Mangled, "가운데 한 글자 빠짐");
+    assert_eq!(v(&format!("PS C:\\Users\\runner> c{}", &SENT[2..])), Mangled, "두째 글자 빠짐");
+    let unix = "CLAUDE_CONFIG_DIR=\"/Users/runner/.cys/claude\" claude --resume 4431464b-1111-2222-3333-444455556666";
     assert_eq!(launch_line_verdict(&format!("o@mac % {}", &unix[1..]), unix), Mangled, "유닉스 환경값 앞머리 빠짐 = LAUDE_CONFIG_DIR 유효 명령 직전");
 }
 
@@ -137,9 +137,9 @@ fn f5_verify_sits_between_the_launch_write_and_its_return() {
 /// N3·N4: 줄 지움 뒤 흔적 판정 — 프롬프트만 남으면 빈 줄 · 줄 조각이 남으면 흔적(다시 지움/끝냄).
 #[test]
 fn n3_launch_line_residue_after_clear() {
-    assert!(!launch_line_residue("PS C:\\Users\\o> ", SENT), "프롬프트만 = 빈 줄");
+    assert!(!launch_line_residue("PS C:\\Users\\runner> ", SENT), "프롬프트만 = 빈 줄");
     assert!(!launch_line_residue("user@mac ~ % ", SENT));
-    assert!(launch_line_residue(&format!("PS C:\\Users\\o> {}", &SENT[1..]), SENT), "잘린 줄이 그대로");
+    assert!(launch_line_residue(&format!("PS C:\\Users\\runner> {}", &SENT[1..]), SENT), "잘린 줄이 그대로");
     assert!(launch_line_residue("o@mac % claude --", SENT), "앞부분이 남음");
     // 배선: 훼손 갈래는 지우기 성공 확인 뒤에만 다시 치거나 끝낸다 · 윈 Escape 단독 금지(C-u 먼저).
     let body = fn_body(prod(), "fn verify_launch_line_before_return(");

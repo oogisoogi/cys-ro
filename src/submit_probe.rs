@@ -85,6 +85,27 @@ pub fn input_line_empty(screen: &str) -> Option<bool> {
     Some(content.is_empty())
 }
 
+/// ★(TICKET=cysr-1124-integ1-1217 · master#66ffb9d2 ㉠) claude 가 쌓인 글을 처리하는 동안 빈 입력줄 자리에 띄우는 안내(입력 내용이 아니다).
+pub const QUEUED_NOTICE: &str = "Press up to edit queued messages";
+
+/// 입력줄이 **쌓인 글 안내만** 보이는가 — claude 가 살아 일하는 중이고 입력을 받는 상태다(빈 입력줄과 같은 준비).
+/// 오탐 막이: ⑴ 앵커가 `❯` 줄 ⑵ 그 줄 내용(앵커·공백(U+00A0 포함)·테두리 뺀 것)이 안내 글자와 **정확히** 같음
+/// ⑶ 바로 위 줄이 claude 입력창 테두리(가로줄 `─` 20자 이상만) — 셸 에코·신뢰 창·로그인 창은 이 셋을 함께 갖지 않는다.
+pub fn input_line_queued_notice(screen: &str) -> bool {
+    let (region, anchored) = input_region_anchored(screen);
+    if !anchored || !region.starts_with(CHEVRON_ANCHOR) {
+        return false;
+    }
+    let first = region.lines().next().unwrap_or("");
+    let content: String = first.chars().filter(|c| !c.is_whitespace() && *c != CHEVRON_ANCHOR).collect();
+    if content != flat(QUEUED_NOTICE) {
+        return false;
+    }
+    let above = screen[..screen.len() - region.len()].trim_end_matches('\n');
+    let rule = above.rsplit('\n').next().unwrap_or("").trim();
+    rule.chars().count() >= 20 && rule.chars().all(|c| c == '─')
+}
+
 fn flat(t: &str) -> String {
     t.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -92,6 +113,36 @@ fn flat(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★(master#66ffb9d2 ㉠) 윈 1.1.23 실측 화면(16:19 · 픽스처 바이트 그대로): 쌓인 글 안내 = 준비 · 대조 = 셸 에코·신뢰 창·로그인 창·글 있음 = 준비 아님.
+    fn win_fixture(section: &str) -> String {
+        let raw = include_str!("../tests/fixtures/win-false-gate-1217.txt");
+        let start = raw.find(section).expect("픽스처 절");
+        let body = &raw[start + section.len()..];
+        let body = &body[body.find('\n').unwrap() + 1..];
+        body[..body.find("\n--- ").unwrap_or(body.len())].to_string()
+    }
+
+    #[test]
+    fn queued_notice_on_a_claude_input_line_is_ready() {
+        let a = win_fixture("--- 화면 꼬리 A");
+        assert_eq!(input_line_empty(&a), Some(false), "전제: 종전 판정은 글이 있다고 본다(거짓 관문의 원인)");
+        assert!(input_line_queued_notice(&a), "쌓인 글 안내 화면 = 준비된 claude: {a:?}");
+        let b = win_fixture("--- 화면 꼬리 B");
+        assert_eq!(input_line_empty(&b), Some(true), "일하는 중 빈 입력줄(U+00A0) = 종전대로 빈 줄");
+        // 대조 — 준비가 아니다
+        let rule = "─".repeat(40);
+        let shell_echo = "PS C:\\Users\\u> echo 'x'\n❯ Press up to edit queued messages\nPS C:\\Users\\u> ";
+        assert!(!input_line_queued_notice(shell_echo), "테두리 없는 셸 에코");
+        let trust = format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit");
+        assert!(!input_line_queued_notice(&trust), "폴더 신뢰 창");
+        let login = format!("Select login method:\n{rule}\n❯ 1. Claude account with subscription\n  2. Anthropic Console account");
+        assert!(!input_line_queued_notice(&login), "로그인 창");
+        let typed = format!("대화\n{rule}\n❯ Press up to edit queued messages 그리고 사람이 친 글\n{rule}");
+        assert!(!input_line_queued_notice(&typed), "안내 뒤에 글이 더 있음");
+        let gt = format!("대화\n{rule}\n> Press up to edit queued messages\n{rule}");
+        assert!(!input_line_queued_notice(&gt), "앵커가 `❯` 가 아님(옛 `>` 박스 · 셸 프롬프트 꼴)");
+    }
 
     const LINE: &str = "[cys-감시] surface:47(worker) 확인하라";
 

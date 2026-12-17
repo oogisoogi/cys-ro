@@ -96,12 +96,20 @@ pub fn screen_is_bare_shell_on(text: &str, windows: bool) -> bool {
 }
 
 pub fn screen_shows_launch_failure(flat: &str) -> bool {
+    // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓐ) 대소문자를 가리지 않는다 — PowerShell 은 어느 언어판이든
+    //   `CommandNotFoundException`(FullyQualifiedErrorId)을 찍는데 종전 `commandnotfound` 소문자 대조는 그것을 놓쳤다.
+    //   한국어 윈도우(12-17 사무실 데스크톱)의 오류문도 등재한다 — 영어 문장만 있어 잘린 기동 줄 실패가 「관문 보류」로 흘렀다.
+    let lower = flat.to_lowercase();
     // Unix: sh/zsh/bash "command not found" / 직접 실행 시 "No such file or directory" / "not found in PATH"
-    flat.contains("commandnotfound")
-        || flat.contains("notfoundinPATH")
-        || flat.contains("Nosuchfileordirectory")
+    lower.contains("commandnotfound")
+        || lower.contains("notfoundinpath")
+        || lower.contains("nosuchfileordirectory")
         // Windows PowerShell: "... is not recognized as the name of a cmdlet, function, ..."
-        || flat.contains("isnotrecognizedasthenameofacmdlet")
+        || lower.contains("isnotrecognizedasthenameofacmdlet")
         // Windows cmd.exe: "... is not recognized as an internal or external command, ..."
-        || flat.contains("isnotrecognizedasaninternalorexternalcommand")
+        || lower.contains("isnotrecognizedasaninternalorexternalcommand")
+        // 한국어 PowerShell: "'x' 용어가 cmdlet, 함수, 스크립트 파일 또는 실행할 수 있는 프로그램 이름으로 인식되지 않습니다."
+        || flat.contains("프로그램이름으로인식되지않습니다")
+        // 한국어 cmd.exe: "'x'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는 배치 파일이 아닙니다."
+        || flat.contains("내부또는외부명령,실행할수있는프로그램,또는배치파일이아닙니다")
 }

@@ -19007,6 +19007,18 @@ fn inject_directive_after_ready(
             || started.elapsed(),
             std::time::Duration::from_secs(BUDGET_INPUT_READY_SECS),
         );
+        if !ready && surface_agent_alive(sid) == Some(false) {
+            // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓑ) 입력창이 끝내 안 보였는데 좌석에 에이전트 프로세스도 없다 = 관문이 아니라
+            //   **기동 실패**다. 윈 12-17 08:24 좌석 13: 잘린 기동 줄(「laude …」)이 화면에 남아 「맨 셸 아님」으로 준비 판정을 지났고,
+            //   한국어 PowerShell 오류문은 실패 문구에 안 걸려 여기서 관문 보류가 됐다 → 복원기가 claim·임대를 「살아 있음」으로 확정 →
+            //   다음 회차 3번이 「방금 복원했다 — 건너뜀(주입 0)」 → 독약 강등(새 대화). 기동 실패로 돌려 좌석·임대를 되돌리고
+            //   호출부의 종전 실패 귀결(같은 대화로 다시)을 탄다. 생존 판정 불가(None)·살아 있음은 종전(관문 보류 · 좌석 보존).
+            return Ok(BootVerdict::LaunchFailed {
+                evidence: format!(
+                    "claude 입력창 미도달({BUDGET_INPUT_READY_SECS}s) ∧ 좌석에 에이전트 프로세스 없음 — 기동 실패(관문 아님)"
+                ),
+            });
+        }
         if !ready {
             let tail = screen_tail_lines(&gate_guard_screen(sid).unwrap_or_default(), 5);
             eprintln!(
@@ -27684,6 +27696,15 @@ fn restore_inject_claim(sid: u64) -> bool {
     }
 }
 
+/// ★(B2 ⓒ) 복원 1회 표식 해제 — 이 회차가 그 좌석에 넣으려던 기동이 **실패로 확정**됐을 때만 부른다(표식 = 「넣었다」 의 기록).
+/// 없거나 못 지우면 조용히 둔다(TTL 이 푼다 · 지우지 못해 생기는 결과 = 종전).
+fn restore_inject_mark_release(sid: u64) {
+    let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
+    if std::fs::remove_file(&path).is_ok() {
+        eprintln!("[restore] 기동 실패 좌석 surface:{sid} 의 복원 1회 표식을 풀었다(다음 회차가 건너뛰지 않게)");
+    }
+}
+
 /// node-recover 의 복원 연속 지시 — Ready 면 즉시 주입하고, 보류면 표식 `followup` 으로 이월된다(리뷰 R2 ·
 /// `restore_directive` 와 같은 이유로 함수 하나에 둔다: 인라인 사본은 한쪽만 고쳐지는 드리프트).
 fn recover_directive() -> &'static str {
@@ -28301,6 +28322,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         continue;
                     }
                     Ok(BootVerdict::LaunchFailed { evidence }) => {
+                        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓒ) 이 회차가 방금 잡은 복원 1회 표식을 푼다 — 기동이 실패한 좌석은
+                        //   「방금 복원된 좌석」이 아니다. 풀지 않으면 TTL(300초) 안의 다음 복원 회차가 이 좌석을 「겹치는 복원 경로가
+                        //   방금 복원했다 — 건너뜀(주입 0)」 으로 넘기고, 그 회차가 시도로 세어진다(윈 12-17 좌석 13 · 3회 전부).
+                        restore_inject_mark_release(sid);
                         // in-seat 실패는 치명이 아니다 — fresh 폴백이 가용성을 지킨다(정직히 알린다).
                         println!("· {role}: 좌석 내 재연결 실패({evidence}) — fresh 기동으로 폴백");
                     }
@@ -41606,11 +41631,18 @@ mod tests {
 claude : The term 'claude' is not recognized as the name of a cmdlet, function, script file, or operable program.\n\
 At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo          : ObjectNotFound: (claude:String) [], CommandNotFoundException\n\
     + FullyQualifiedErrorId : CommandNotFoundException\n\nPS C:\\Users\\runner>";
-        assert!(
-            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))),
-            "전제: 인식 문면이 꼬리 창 밖"
-        );
+        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓐ) 대소문자 무시 뒤로는 꼬리의 `CommandNotFoundException` 이 글자로도 잡힌다(더 나아짐).
+        //   「글자 없이 에코 아래 TUI 없음으로 확증」 길은 등재 문면에 안 걸리는 PowerShell 7 문면(「as a name of」)으로 전제를 옮겨 지킨다.
+        assert!(screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))));
         assert!(launch_failure_confirmed(ps, ps_launch, None), "PowerShell 새 좌석 실패가 확증되지 않음");
+        let ps7 = "PS C:\\Users\\runner> claude --model claude-opus-5-5\n\
+claude: The term 'claude' is not recognized as a name of a cmdlet, function, script file, or executable program.\n\
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.\n\nPS C:\\Users\\runner>";
+        assert!(
+            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps7, LAUNCH_FAILURE_TAIL_LINES))),
+            "전제: PowerShell 7 문면은 등재 글자 밖"
+        );
+        assert!(launch_failure_confirmed(ps7, ps_launch, None), "글자 없이 에코 아래 TUI 없음으로 확증되지 않음");
         // agy 1R #3-①: 재사용 좌석 — 옛 TUI 잔상(에코 위) + PowerShell 긴 오류. 잔상은 증거에서 빠진다.
         let reused_ps = format!("{}\n{ps}", t2_resume_grid());
         assert!(launch_failure_confirmed(&reused_ps, ps_launch, None), "재사용 좌석 PowerShell 실패가 확증되지 않음");

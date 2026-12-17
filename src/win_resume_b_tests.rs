@@ -1,4 +1,4 @@
-//! TICKET=cysr-1124-win-resume-1217 · B1 시험(B2 는 다음 커밋)(별도 파일 — 기존 시험 모듈 무수정).
+//! TICKET=cysr-1124-win-resume-1217 · B1·B2 시험(별도 파일 — 기존 시험 모듈 무수정).
 //! 실물(윈 12-17 08:24 · 사무실 데스크톱 · 1.1.23 둘째 재시작): 새 PowerShell 좌석 13 에 친 기동 줄의 첫 글자가 빠져
 //! 「laude --dangerously-skip-permissions --resume 4431464b…」 로 실행됨 → 한국어 오류문 · CommandNotFoundException →
 //! 관문 보류로 오판 → 다음 3회 「건너뜀(주입 0)」 → 독약 강등(새 대화). WIN-RESUME-DATA-1·2.
@@ -35,6 +35,22 @@ fn b1_intact_echo_is_not_mangled() {
     assert!(!launch_echo_mangled("PS C:\\Users\\o> ", SENT));
 }
 
+/// B2 ⓐ: 한국어 PowerShell · cmd 오류문과 대소문자 다른 CommandNotFoundException 을 기동 실패로 본다(종전 = 놓침).
+#[test]
+fn b2a_korean_and_mixed_case_launch_failures_are_recognized() {
+    let flat = |s: &str| cys::first_run_gates::flatten(s);
+    assert!(cys::terminal_screen::screen_shows_launch_failure(&flat(KO_PS_ERR)), "한국어 PowerShell 오류문");
+    assert!(cys::terminal_screen::screen_shows_launch_failure(&flat("+ FullyQualifiedErrorId : CommandNotFoundException")));
+    assert!(cys::terminal_screen::screen_shows_launch_failure(&flat(
+        "'laude'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는 배치 파일이 아닙니다."
+    )));
+    // 종전 등재분은 그대로.
+    assert!(cys::terminal_screen::screen_shows_launch_failure(&flat("zsh: command not found: laude")));
+    assert!(cys::terminal_screen::screen_shows_launch_failure(&flat("bash: x: No such file or directory")));
+    // 대조군: 평범한 claude 화면은 아니다.
+    assert!(!cys::terminal_screen::screen_shows_launch_failure(&flat("╭──╮\n│ ❯ │\n╰──╯ ? for shortcuts")));
+}
+
 fn prod() -> &'static str {
     include_str!("bin/cys.rs")
 }
@@ -63,4 +79,23 @@ fn b1_retype_branch_precedes_launch_failed() {
     let failed = body.find("failed to start (command error in new output)").expect("LaunchFailed 귀결");
     assert!(retype < failed);
     assert!(body[retype..failed].contains("\"text\": send"), "다시 치는 글이 보낸 줄과 다르다(같은 --resume id 여야)");
+}
+
+/// B2 ⓑ 배선: 입력창 미도달 ∧ 에이전트 없음 = 기동 실패가 관문 보류(`claude_input_not_ready`)보다 **앞**.
+#[test]
+fn b2b_input_not_ready_without_agent_is_a_launch_failure() {
+    let src = prod();
+    let a = src.find("if !ready && surface_agent_alive(sid) == Some(false) {").expect("B2 ⓑ 갈래 없음");
+    let g = src.find("GATE_ID_INPUT_NOT_READY,\n").expect("관문 보류 귀결");
+    assert!(a < g);
+    assert!(src[a..g].contains("BootVerdict::LaunchFailed"));
+}
+
+/// B2 ⓒ 배선: 좌석 내 재연결이 기동 실패로 끝나면 그 회차가 잡은 복원 1회 표식을 푼다.
+#[test]
+fn b2c_in_seat_launch_failure_releases_the_restore_mark() {
+    let src = prod();
+    let arm = src.find("Ok(BootVerdict::LaunchFailed { evidence }) => {\n                        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓒ)")
+        .expect("B2 ⓒ 갈래 없음");
+    assert!(src[arm..arm + 900].contains("restore_inject_mark_release(sid);"));
 }

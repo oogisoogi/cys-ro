@@ -711,10 +711,15 @@ impl Guard {
     /// 내 임대일 때만 고친다(잠금 안). Err = 못 고침 — `not-mine`(그 사이 정상 승계 · follow) 과 잠금·판독·쓰기 실패를 가른다.
     /// 어느 쪽이든 사건 1줄을 남긴다(codex 2R·3R minor — 마무리 실패가 조용히 사라지지 않게).
     fn update(&self, ev: &str, f: impl FnOnce(&mut Lease)) -> Result<(), String> {
+        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓕ) not-mine 인데 지금 임대에 작성자가 있다 = 좌석 claude 가 SessionStart 에서
+        //   이어받았다(정상 승계). 종전엔 이것도 `<ev>_failed` 로 적혀 윈 12-17 장부가 「성공 8번 = 실패 · 실패 1번 = 성공」 으로
+        //   거꾸로 읽혔다(WIN-RESUME-DATA-2 ①). 이름만 `<ev>_followed` 로 가른다 — 반환값·판정은 그대로(`not-mine`).
+        let mut followed = false;
         let r = (|| {
             let _g = self.store.lock()?;
             let mut l = self.store.read(&self.file)?.ok_or_else(|| "lease:gone".to_string())?;
             if !self.is_mine(&l) {
+                followed = l.writer.is_some();
                 return Err("not-mine".to_string());
             }
             f(&mut l);
@@ -726,7 +731,8 @@ impl Guard {
                 Ok(())
             }
             Err(why) => {
-                self.store.event(&format!("{ev}_failed"), None, &self.norm, &why, now_secs());
+                let tail = if followed && why == "not-mine" { "followed" } else { "failed" };
+                self.store.event(&format!("{ev}_{tail}"), None, &self.norm, &why, now_secs());
                 Err(why)
             }
         }
@@ -2824,6 +2830,30 @@ mod tests {
         assert_eq!(s.read(&s.file_of("g")).unwrap().unwrap().writer, None, "임대가 바뀌었다");
         // 같은 세대 같은 좌석 = 승계.
         assert_eq!(follow(&s, "G", &h(62), Some(1), g_a, &w), Follow::Held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓕ) 장부 이름 — 복원기 임대를 같은 좌석·세대의 claude 가 이어받은 뒤(정상 승계) 복원기의 마무리는
+    /// `commit_seat_followed`, 아무도 이어받지 않은 마무리는 종전 `commit_seat`(윈 12-17 = 성공 8번이 `_failed` · 실패 1번이 `commit_seat` 로 거꾸로 보였다).
+    /// 반환값은 둘 다 Ok(종전 계약).
+    #[test]
+    fn b2f_a_followed_restore_is_logged_as_followed_not_failed() {
+        let d = tmp("b2f");
+        let s = Store::open(&d).unwrap();
+        let w = Fake::new();
+        let gen = Some("77-2.5".to_string());
+        let Decision::Granted(g) = acquire(&s, "BF", &AcquireCtx { surface_id: Some(9), daemon_gen: gen.clone(), ..cx(h(10), &w) }) else { panic!() };
+        assert_eq!(follow(&s, "BF", &h(50), Some(9), gen.clone(), &w), Follow::Held, "같은 좌석·세대 승계");
+        assert_eq!(g.hold(None), Ok(()), "승계 뒤 마무리는 종전대로 Ok");
+        let log = std::fs::read_to_string(d.join("events.log")).unwrap();
+        let evs: Vec<String> = log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| v["ev"].as_str().unwrap_or("").to_string()).collect();
+        assert!(evs.iter().any(|e| e == "commit_seat_followed"), "승계 뒤 마무리가 followed 로 적히지 않았다: {evs:?}");
+        assert!(!evs.iter().any(|e| e.ends_with("_failed")), "정상 승계가 _failed 로 적혔다: {evs:?}");
+        // 대조군: 아무도 이어받지 않은 마무리 = commit_seat(종전).
+        let Decision::Granted(g2) = acquire(&s, "BG", &AcquireCtx { surface_id: Some(13), daemon_gen: gen, ..cx(h(10), &w) }) else { panic!() };
+        assert_eq!(g2.hold(None), Ok(()));
+        let log = std::fs::read_to_string(d.join("events.log")).unwrap();
+        assert!(log.lines().any(|l| l.contains("\"ev\":\"commit_seat\"")), "{log}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

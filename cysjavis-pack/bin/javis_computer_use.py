@@ -41,6 +41,16 @@ import platform
 import subprocess
 import sys
 import tempfile
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1124 · 첫 형제 import)
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_guard_register.py:613).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
 # 숨김 없이 낳으면 자식마다 새 콘솔 창이 뜬다(TICKET=cysr-console-flicker-r2). 캡처하는 subprocess 호출에
@@ -134,7 +144,7 @@ def mount(path, cwds):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: .claude.json · 윈 일시 거부 되풀이
     except OSError as e:
         if os.path.exists(tmp):
             os.unlink(tmp)

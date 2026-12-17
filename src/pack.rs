@@ -4638,7 +4638,8 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
         //   (임시 파일의 권한 = rename 뒤 그 이름의 권한)을 한 줄로 확정한다(그 밖 = 무동작 · 실패 = 바꾸지 않음).
         let placed_mode = f.metadata().ok().and_then(|m| file_mode_of(&m));
         placement_announce(path, Placed::Bytes(bytes, placed_mode))?;
-        std::fs::rename(&tmp, path)?; // 원자 교체
+        // ★1.1.24(TICKET=cysr-1124-win-firstboot-1217): 윈 일시 거부(5·32·33)만 짧게 되풀이 — 팩 `javis_lock.replace_with_retry` 의 짝.
+        file_replace_with_retry(&tmp, path, cfg!(windows), &mut |a, b| std::fs::rename(a, b), &mut std::thread::sleep)?; // 원자 교체
         Ok(())
     })();
     match res {
@@ -4652,6 +4653,52 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
+        }
+    }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-win-firstboot-1217) 윈 원자 교체 일시 거부 되풀이 지연표(ms) — 팩 `javis_lock.WIN_REPLACE_DELAYS_S` 와
+/// **같은 값**이어야 한다(두 언어가 같은 settings.json 을 쓴다 · 시험이 파이썬 원문과 대조). 합 3.05초 · 7회.
+pub const WIN_REPLACE_DELAYS_MS: [u64; 6] = [50, 100, 200, 400, 800, 1500];
+
+/// (팩 폴더 교체용 `rename_with_retry`(25×200ms) 와 다른 함수 — 이것은 settings 같은 **파일** 원자 교체용 · 상한이 짧다.)
+/// 윈도우는 교체 대상을 다른 프로세스가 **어떤 방식으로든** 열고 있으면 rename 을 5(ACCESS_DENIED)로 거부한다(윈 러너 실측 ·
+/// 지우기 공유를 준 열기·러스트·node·bun 열기 모두). 32·33 도 같은 계급. 그 셋만 지연표대로 되풀이하고, 끝내 안 되면 몇 번·몇 초를
+/// 적은 PermissionDenied 로 실패한다. 윈이 아니거나 다른 오류 = 1회 그대로(종전 동작). 순수 코어 — rename·sleep 주입.
+pub fn file_replace_with_retry(
+    from: &Path,
+    to: &Path,
+    windows: bool,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    if !windows {
+        return rename(from, to);
+    }
+    let mut waited_ms = 0u64;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) => {
+                if attempt > WIN_REPLACE_DELAYS_MS.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "원자 교체 거부 {attempt}회·약 {:.1}초 되풀이 뒤에도 실패({e}) — 다른 프로세스가 대상 파일을 잡고 있거나(누군지 모름: \
+                             claude·백신·편집기 등) 읽기 전용이다: {} -> {}",
+                            waited_ms as f64 / 1000.0,
+                            from.display(),
+                            to.display()
+                        ),
+                    ));
+                }
+                let d = WIN_REPLACE_DELAYS_MS[attempt - 1];
+                sleep(std::time::Duration::from_millis(d));
+                waited_ms += d;
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -13454,6 +13501,50 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         assert!(!remote_is_newer("garbage", "0.4.1"), "malformed remote=false");
         assert!(!remote_is_newer("0.5.0", "garbage"), "malformed disk=false");
         assert!(!remote_is_newer("", "0.4.1"), "빈 remote=false");
+    }
+
+    /// ★1.1.24(1124) 윈 원자 교체 일시 거부 되풀이 — 상한·또렷한 실패·맥 1회·두 언어 같은 지연표.
+    #[test]
+    fn win_rename_retry_bounded_loud_and_posix_single() {
+        use std::cell::Cell;
+        let p = Path::new("t");
+        let q = Path::new("settings.json");
+        let denied = |code: i32| std::io::Error::from_raw_os_error(code);
+        // 윈 · 두 번 거부 뒤 성공 = 3회 · 잠 2번
+        let n = Cell::new(0);
+        let mut slept = Vec::new();
+        let r = file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); if n.get() <= 2 { Err(denied(5)) } else { Ok(()) } },
+                                  &mut |d| slept.push(d));
+        assert!(r.is_ok() && n.get() == 3 && slept.len() == 2);
+        // 32·33 도 같은 계급
+        for c in [32, 33] {
+            let n = Cell::new(0);
+            assert!(file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); if n.get() == 1 { Err(denied(c)) } else { Ok(()) } }, &mut |_| {}).is_ok());
+            assert_eq!(n.get(), 2, "{c}");
+        }
+        // 끝내 거부 = 지연표+1 회 · 잠 합 3.05초 · 또렷한 실패
+        let n = Cell::new(0);
+        let mut total = 0u128;
+        let e = file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); Err(denied(5)) }, &mut |d| total += d.as_millis()).unwrap_err();
+        assert_eq!(n.get(), WIN_REPLACE_DELAYS_MS.len() + 1);
+        assert_eq!(total, 3050);
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("7회"), "{e}");
+        // 다른 오류 = 1회 · 윈 아님 = 1회
+        let n = Cell::new(0);
+        assert!(file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); Err(denied(2)) }, &mut |_| {}).is_err());
+        assert_eq!(n.get(), 1);
+        let n = Cell::new(0);
+        assert!(file_replace_with_retry(p, q, false, &mut |_, _| { n.set(n.get() + 1); Err(denied(5)) }, &mut |_| {}).is_err());
+        assert_eq!(n.get(), 1, "맥·리눅스 = 종전 1회");
+        // 두 언어 같은 지연표(파이썬 원문 대조)
+        let py = include_str!("../cysjavis-pack/bin/javis_lock.py");
+        assert!(py.contains("WIN_REPLACE_DELAYS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5)"), "파이썬 지연표가 바뀌면 러스트도 같이");
+        assert_eq!(WIN_REPLACE_DELAYS_MS, [50, 100, 200, 400, 800, 1500]);
+        // 배선: write_atomic_mode 가 이것을 지난다
+        let src = include_str!("pack.rs");
+        let at = src.find("pub fn write_atomic_mode(").unwrap();
+        assert!(src[at..at + 6000].contains("file_replace_with_retry(&tmp, path, cfg!(windows)"));
     }
 
     /// write_atomic: 쓰고 읽어 일치 + 기존 파일 원자 교체.

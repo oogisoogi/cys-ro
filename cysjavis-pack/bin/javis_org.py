@@ -19,14 +19,24 @@ class BashNotFound(OSError):
     """윈도우에서 cys-dept(bash 스크립트)를 돌릴 bash 를 찾지 못했다 — crash 가 아니라 이름 붙은 실패."""
 
 
-def win_bash(path=None, sysroot=None, isfile=os.path.isfile):
-    r"""윈도우 bash.exe 전체 경로 — PATH 를 차례로 훑되 WSL 스텁을 건너뛴다(precut-fix3 보강 · master#2cf69fdb).
+def win_bash(path=None, sysroot=None, isfile=os.path.isfile, localappdata=None):
+    r"""윈도우 bash.exe 전체 경로 — cys 번들 PortableGit 을 먼저 보고, 없으면 PATH 를 차례로 훑되 WSL 스텁을 건너뛴다(precut-fix3 보강 · master#2cf69fdb).
+
+    ★번들 먼저(TICKET=cysr-1124-win-firstboot-1217): 작업 스케줄러로 뜬 cysd 는 레지스트리 PATH(시스템+사용자)만 물려받아
+    번들 bash 폴더가 PATH 에 없다 — 그 cysd 가 감독한 부트의 ⑦ promote-request 가 BashNotFound(127)로 끝났다(윈 실물 ·
+    레지스트리 PATH 로 재현). 번들 `%LOCALAPPDATA%\cys\runtime\git\bin\bash.exe`(설치 폴더 고정 · preflight
+    `_win_bash_candidates` 첫 후보와 같은 자리 · Claude Code 훅 런처와 같은 파일)를 PATH 보다 먼저 본다.
 
     윈 기본 시스템 PATH 의 머리가 %SystemRoot%\System32 라, WSL 이 깔린 기계에서 shutil.which("bash") 는
     System32\bash.exe(WSL 스텁)를 집는다 — 틱은 bash 의 자식이라 PATH 머리에 그 bash 폴더가 오지만, 부서 다시 켜기
     (formation 심박)·bootstrap ⑦ 처럼 bash 를 거치지 않는 길은 보장이 없다. 그래서 System32·SysWOW64·WindowsApps 아래
     후보는 버리고 첫 남는 것을 쓴다. 남는 것이 없으면 None(호출부 = BashNotFound · 스텁을 쓰느니 이름 붙은 실패)."""
     import ntpath
+    la = os.environ.get("LOCALAPPDATA") if localappdata is None else localappdata
+    if la:
+        bundle = ntpath.join(la, "cys", "runtime", "git", "bin", "bash.exe")
+        if isfile(bundle):
+            return bundle
     path = os.environ.get("PATH", "") if path is None else path
     sysroot = sysroot or os.environ.get("SystemRoot") or r"C:\Windows"
     stubs = {ntpath.normcase(ntpath.join(sysroot, d)) for d in ("System32", "SysWOW64")}

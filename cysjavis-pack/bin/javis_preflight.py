@@ -3762,7 +3762,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -3892,7 +3892,7 @@ class Preflight:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, indent=2, ensure_ascii=False)
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -4621,7 +4621,7 @@ class Preflight:
         tmp = mcp_path + ".tmp"
         open(tmp, "w", encoding="utf-8").write(
             json.dumps(data, ensure_ascii=False, indent=2))
-        os.replace(tmp, mcp_path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, mcp_path)   # 1124: 윈 일시 거부 되풀이
         return None
 
     @staticmethod
@@ -4733,7 +4733,7 @@ class Preflight:
             tmp = config_path + ".tmp"
             open(tmp, "w", encoding="utf-8").write(
                 json.dumps(data, ensure_ascii=False, indent=2))
-            os.replace(tmp, config_path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, config_path)   # 1124: 윈 일시 거부 되풀이(claude 가 늘 다시 쓰는 파일)
             return None
         finally:
             try:
@@ -8719,10 +8719,7 @@ class Preflight:
         # --fix/dry/safe 는 공유 상태(repair_via_init_pack 메모이즈·settings.json 원자적
         # 쓰기·planned 버퍼)를 갖는 변이 경로라 전면 직렬 유지. report 모드만 병렬화한다.
         if self.mode != "report":
-
-            for check in checks:
-                check()
-            return self.results
+            return self._run_serial(checks)
         # report 모드: 부작용0·공유 가변상태0(Phase 0 증명)인 독립 self-test 를 bounded pool
         # 로 병렬 실행하고, 각 결과를 원래 인덱스에 되꽂아 run() 호출 순서로 재조립한다
         # (출력 바이트 = 직렬과 동일). bounded=부팅 시점 자원 경합·resource_gate trip 방지.
@@ -8738,6 +8735,23 @@ class Preflight:
                 bufs[fut_index[fut]] = fut.result()
         for buf in bufs:
             self.results.extend(buf)
+        return self.results
+
+    def _run_serial(self, checks):
+        """변이 모드(fix·dry·safe) 직렬 실행 — **한 검사의 예외가 뒤 검사를 죽이지 않는다**(TICKET=cysr-1124-win-firstboot-1217).
+
+        윈 1.1.22 첫 켜기 실물: C28 의 settings.json 교체가 WinError 5 로 죽자 이 루프 밖으로 예외가 새어 preflight 전체가
+        traceback 으로 끝났고, C28 뒤 검사(훅 등록 다수)가 한 번도 돌지 않았다. 죽은 검사는 `<가족>.crash` FAIL 행으로 남긴다
+        (--only 표적 재측정에서도 보이게 거르기를 거치지 않는다) · 순서는 그대로 · KeyboardInterrupt·SystemExit 는 잡지 않는다."""
+        for check in checks:
+            try:
+                check()
+            except Exception as e:      # noqa: BLE001 — 한 검사의 고장이 등록 전체를 막지 않는다
+                fam = self._check_family(check) or (getattr(check, "__name__", "") or "C??")
+                self.results.append({
+                    "id": "%s.crash" % fam, "status": "FAIL",
+                    "detail": "검사 중 예외로 멈춤 — %s: %s · 뒤 검사는 계속 돌았다 · 같은 판의 다음 부트가 preflight 를 다시 돈다"
+                              % (type(e).__name__, str(e)[:400])})
         return self.results
 
     def _run_check_isolated(self, check):
@@ -11699,7 +11713,7 @@ def _self_test():
         check("C43(R4 리뷰 minor): _enable_mcp_server 는 시더와 같은 잠금(.claude.json.seed-lock) 아래에서만 읽기~쓰기 — 못 잡으면 무쓰기 사유 반환",
               "SEED_TRUST_LOCK_NAME" in mcp_src and "_try_lock_nb(lf)" in mcp_src and "_open_nofollow(lock_path" in mcp_src
               and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("_read_json_tolerant(config_path)")
-              and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("os.replace(tmp, config_path)")
+              and mcp_src.index("_try_lock_nb(lf)") < mcp_src.index("(tmp, config_path)   # 1124")   # 교체 = 1124 되풀이 경유(글자 재핀)
               # ★R5(리뷰 minor · 이 WP 의 R4 자기 핀 재핀): 잠금 아래 판독도 막히지 않는 가드 경유(무가드 open 0) —
               #   FIFO 에서 막히면 preflight --fix 가 **시드 잠금을 쥔 채** 영구 정지한다.
               and "json.load(open(" not in mcp_src and "_read_json_tolerant(config_path)" in mcp_src

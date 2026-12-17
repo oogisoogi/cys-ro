@@ -54,9 +54,20 @@ impl Rig {
         Rig { root, daemon, id, saved, _env: env }
     }
 
+    /// `go` 가 생길 때까지 도는 셸 되풀이. ★testleak-1218: 격리 폴더가 지워졌거나 이 시험 프로세스가 사라져도 끝난다 —
+    /// 떨어질 때 `go` 를 쓰고 곧바로 폴더를 지우면 아직 `go` 를 못 본 손자(`&` 로 뗀 되풀이 · 시작 표지에 pid 가 없다)가
+    /// 영영 돌았다(12-18 실측 ppid 1 로 29개 · 통과한 시험에서도). 셸 내장(`[`·`kill`)만 써서 프로세스 수는 그대로다.
+    fn hold_loop(&self) -> String {
+        format!(
+            "while [ ! -e '{0}/go' ] && [ -d '{0}' ] && kill -0 {1} 2>/dev/null; do sleep 0.05; done",
+            self.root.display(),
+            std::process::id()
+        )
+    }
+
     /// 시작을 한 줄 남기고 `go` 가 생길 때까지 안 끝나는 셸 명령.
     fn stuck_cmd(&self) -> String {
-        format!("echo $$ >> '{0}/starts'; while [ ! -e '{0}/go' ]; do sleep 0.05; done; echo done", self.root.display())
+        format!("echo $$ >> '{0}/starts'; {1}; echo done", self.root.display(), self.hold_loop())
     }
 
     fn job(&self, job: serde_json::Value) {
@@ -143,6 +154,13 @@ impl Drop for Rig {
             std::thread::sleep(Duration::from_millis(20));
         }
         run_ledger().set_on(false);
+        // ★testleak-1218: 원장은 프로세스에 하나라 처음 연 시험 폴더 자리를 계속 쥔다 → 뒤 시험의 기록이 지운 폴더(`run/schedule_running.json`)를
+        // 되살렸다(12-18 실측 /tmp/xh24-cys-*-on-* 13개 · 켬 시험만). 자리를 놓아 다음 켬 틱이 제 폴더로 다시 열게 한다.
+        {
+            let mut m = run_ledger().lock();
+            m.path = None;
+            m.opened = false;
+        }
         TEST_GUARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| !i.starts_with("xh24-"));
         *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
         PACE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
@@ -223,8 +241,9 @@ async fn red_text_command_round_blocks_too() {
     let job = builtin_jobs().into_iter().find(|j| j["id"] == "learn-ttl-audit").expect("내장 text_command 잡");
     r.id = "learn-ttl-audit".into();
     let body = format!(
-        "import os, time\nopen({0:?} + '/starts', 'a').write('%d\\n' % os.getpid())\nwhile not os.path.exists({0:?} + '/go'):\n    time.sleep(0.05)\nprint('ok')\n",
-        r.root.display().to_string()
+        "import os, time\nopen({0:?} + '/starts', 'a').write('%d\\n' % os.getpid())\ndef up():\n    try:\n        os.kill({1}, 0)\n    except OSError:\n        return False\n    return os.path.isdir({0:?})\nwhile up() and not os.path.exists({0:?} + '/go'):\n    time.sleep(0.05)\nprint('ok')\n",
+        r.root.display().to_string(),
+        std::process::id()
     );
     std::fs::write(r.root.join("pack/bin/javis_learn.py"), body).unwrap();
     r.job(job);
@@ -312,7 +331,7 @@ async fn new_flag_restores_overlap() {
 /// 셸이 끝났으면 손자가 출력 파이프를 쥐고 있어도 자리는 풀린다(손자는 이 막기의 대상이 아니다).
 async fn grandchild_does_not_hold_the_slot(tag: &str, relax: bool) {
     let r = Rig::new(tag, relax);
-    let cmd = format!("echo $$ >> '{0}/starts'; (while [ ! -e '{0}/go' ]; do sleep 0.05; done) & exit 0", r.root.display());
+    let cmd = format!("echo $$ >> '{0}/starts'; ({1}) & exit 0", r.root.display(), r.hold_loop());
     r.job(json!({"id": r.id, "every_minutes": 1, "action": "command", "command": cmd}));
     r.due_tick();
     assert_eq!(r.wait_starts(1, GUARD).await, 1);

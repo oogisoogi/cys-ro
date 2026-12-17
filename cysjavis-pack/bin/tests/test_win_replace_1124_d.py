@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -244,6 +245,35 @@ class W_WakeupAtomicWrite(unittest.TestCase):
         self.assertIn("k2", final.get("idempotency_keys", []))   # 고치기 전 = 늦은 표식이 병합을 덮어 k2 사라짐
         self.assertEqual(final.get("coalesced_count"), 1)
         self.assertEqual(state, "failed")                        # 표식 실패는 그대로 적힌다(다음 drain 재전송 = 종전)
+
+    def test_w5_fix3_drain_keeps_request_coalesced_during_send(self):
+        """fix3(검증2 「깨우기 요청 소실」 · 맥에서도 · 바탕부터): drain 이 보내는 동안 같은 칸에 병합된 새 요청은
+        rc 0 을 받았으니 지워지면 안 된다 — 보낸 그 판본만 지우고, 바뀌었으면 남겨 다음 drain 이 보낸다."""
+        rc, _ = self._enqueue("첫 사건", "k1")
+        self.assertEqual(rc, self.M.EXIT_OK)
+        path = self.M._pending_path("master", "t-d")
+        sent = []
+
+        def fake_run(cmd, **kw):
+            sent.append(cmd[-1])
+            if len(sent) == 1:                                # 보내는 도중 새 요청이 같은 칸에 병합
+                rc2, out2 = self._enqueue("보내는 중 들어온 사건", "k2")
+                self.assertEqual(rc2, self.M.EXIT_OK)
+                self.assertIn("coalesced", out2)
+            return subprocess.CompletedProcess(cmd, 0, b"queued \xc2\xb7 durable=true", b"")
+        ns = argparse.Namespace(target=None, deliver=True)
+        with mock.patch.object(self.M, "paused_evidence", lambda: (False, [])), \
+                mock.patch.object(self.M, "_target_alive", lambda t: "alive"), \
+                mock.patch.object(self.M.subprocess, "run", fake_run), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.M.cmd_drain(ns)
+            left = self.M._load_pending(path)
+            self.assertIsNotNone(left, "보내는 중 병합된 요청이 rc 0 을 받고 지워졌다")   # 고치기 전 = None
+            self.assertIn("k2", left.get("idempotency_keys", []))
+            self.M.cmd_drain(ns)                              # 다음 drain 이 그것을 보낸다
+        self.assertEqual(len(sent), 2)
+        self.assertIn("보내는 중 들어온 사건", sent[1])
+        self.assertIsNone(self.M._load_pending(path))
 
 if __name__ == "__main__":
     unittest.main()

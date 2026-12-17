@@ -505,6 +505,27 @@ def _park_unconfirmed(path, rec, locked=False):
         return ("failed", path)
 
 
+def _finish_sent(path, rec, park=False):
+    """보낸 뒤 pending 정리 — `(상태, 경로)`. ★1124 fix3(검증2 「깨우기 요청 소실」 · 바탕부터 · 맥에서도):
+    drain 이 보내는 동안 같은 슬롯에 enqueue 가 새 요청을 병합하면(rc 0 「coalesced」) 종전엔 그 파일을 통째로 지워
+    새 요청이 영영 안 갔다. 슬롯 잠금 안에서 다시 읽어 **보낸 그 판본 그대로일 때만** 지운다(park=True 면 보관).
+    사이에 바뀌었거나(changed) 잠금을 못 쥐어 확인을 못 하면 남긴다 → 다음 drain 이 병합본을 보낸다.
+    그때 앞서 보낸 사유가 한 번 더 갈 수 있다 — 사라지는 것보다 한 번 더 가는 것이 낫다(원칙)."""
+    try:
+        with _FileLock(path + ".lock"):
+            cur = _load_pending(path)
+            if cur is None:
+                return ("gone", path)
+            if cur != rec:
+                return ("changed", path)
+            if park:
+                return _park_unconfirmed(path, rec, locked=True)
+            os.remove(path)
+            return ("removed", path)
+    except TimeoutError:
+        return ("changed", path)
+
+
 def _split_accepted_generation(path, rec):
     """★(0.14.31 · 성찰 Q4) 수락 세대(표식 레코드)를 pending **슬롯** 밖으로 — `(상태, 경로)`.
 
@@ -773,7 +794,15 @@ def cmd_drain(a):
                 # 다음 drain 이 다시 보내면 큐에 멱등 키가 없어 중복 배달이 된다).
                 # ★(수렴 R2) 보관이 실패하면 그 사실을 `delivered_unconfirmed` 로 덮지 않는다 —
                 #   `park_failed` 로 갈라 적고, 재전송이 예정돼 있는지까지 한 줄에 남긴다.
-                state, parked = _park_unconfirmed(path, rec)
+                state, parked = _finish_sent(path, rec, park=True)   # 1124 fix3: 보낸 판본 그대로일 때만 보관
+                if state in ("changed", "gone"):
+                    _ledger_append({"event": "delivered_unconfirmed", "target": target,
+                                    "wakeup_id": rec["id"], "durable": False, "queue_entry_id": None,
+                                    "parked": None, "pending_kept": state == "changed",
+                                    "why": "보내는 동안 같은 칸에 새 요청이 병합됨 — 병합본을 남겨 다음 drain 이 보낸다"
+                                           if state == "changed" else "보낸 뒤 pending 이 이미 없음"})
+                    delivered += 1
+                    continue
                 if state == "parked":
                     _ledger_append({"event": "delivered_unconfirmed", "target": target,
                                     "wakeup_id": rec["id"], "durable": False,
@@ -796,9 +825,12 @@ def cmd_drain(a):
                           file=sys.stderr)
                 delivered += 1
                 continue
-            os.remove(path)
+            fin, _w = _finish_sent(path, rec)   # 1124 fix3: 보낸 판본 그대로일 때만 지움 · 바뀌었으면 남김
             _ledger_append({"event": "delivered" if a.deliver else "delivered_dryrun",
-                            "target": target, "wakeup_id": rec["id"]})
+                            "target": target, "wakeup_id": rec["id"],
+                            **({"pending_kept": True,
+                                "why": "보내는 동안 같은 칸에 새 요청 병합 — 병합본을 남겨 다음 drain 이 보낸다"}
+                               if fin == "changed" else {})})
             delivered += 1
         if len(items) > 1:
             # 접힘 사실 자체를 원장에 남긴다(M1 계수의 근거 — "N건을 1 push 로 접었다").

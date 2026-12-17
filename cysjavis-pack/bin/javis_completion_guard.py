@@ -158,6 +158,13 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
+# 1124(TICKET=cysr-1124-win-replace-1217): guard 상태 JSON 원자 교체는 공용 되풀이를 지난다
+#   (윈 일시 거부 5·32·33 만 짧게 되풀이 · 맥·리눅스 = os.replace 1회 그대로). 형제 부재(팩 스큐) = os.replace.
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
+
 ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # javis_task ROOT 관례와 동일
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 BUDGET_DIR = os.path.join(ROOT, "_round", "verify-budget")
@@ -428,11 +435,16 @@ def _bundle_path(task_id):
 def _write_json_atomic(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = "%s.tmp.%s.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        with contextlib.suppress(OSError):   # 끝내 실패 = 예외 그대로 · .tmp 잔재 0(1124)
+            os.remove(tmp)
+        raise
 
 
 def _read_json(path):

@@ -269,6 +269,8 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
   | `delivery_anchor_capped` | 부분 일치 탐색이 예산 도달 — 못 본 구간이 있어 **판정을 접었다**(fail-closed) |
   | `delivery_prompt_within_delivery` | 프롬프트가 더 긴 기계 배달의 한 조각과 겹침(멀티라인 행 분할 정황 · 근거는 preview 평문이며 해시 확증이 아니다) |
   | `env_not_int` / `env_below_floor` / `env_above_cap` | 창·TTL env 오버라이드가 비정수·하한 미만(거부)·상한 초과(절단) |
+  | `mission_carried` | 재시작·갱신 뒤 임무 대장을 새 좌석으로 옮김(같은 대화·같은 역할·복원기 승계 임대 · 수명 불변) — 아래 ② 이어받기 |
+  | `mission_carry_refused` | 임무 이어받기 거절(사유 · 좌석·세대·사유당 1회) — 종전처럼 임무 없음 |
   ★**이상징후가 아닌 것과 헷갈리지 마라**: 0바이트 절단·표식有 원장無·스캔상한 초과·원장 자리가
   디렉터리는 **이상징후가 아니라 판정 그 자체**(fail-closed)이며 `ledger_status=unreadable` 과
   `reason` 으로 보고된다. 둘을 섞으면 "무엇이 판정을 바꾸고 무엇이 보고 전용인가"가 흐려진다.

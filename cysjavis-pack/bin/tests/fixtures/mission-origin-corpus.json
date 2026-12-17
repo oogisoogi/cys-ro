@@ -38,7 +38,9 @@
   "ledger_absent",
   "ledger_bad_lines",
   "ledger_rotated",
-  "ledger_schema_skew"
+  "ledger_schema_skew",
+  "mission_carried",
+  "mission_carry_refused"
  ],
  "harness_markers": {
   "notify": [

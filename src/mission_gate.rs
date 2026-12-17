@@ -93,7 +93,7 @@ pub fn digest_text(text: &str) -> String {
 ///
 /// ★이것이 아닌 것: 판정 **자체**(예: 원장이 판독 불가라 게이트를 닫았다)는 이상징후가 아니라
 /// 결과다. 그것은 `ledger_status`·`reason` 이 나른다.
-pub const ANOMALY_CODES: [(&str, &str); 13] = [
+pub const ANOMALY_CODES: [(&str, &str); 15] = [
     // ── 원장 상태 유래 — 매 판독마다 재관측된다 ──
     ("ledger_absent", "배달 원장 부재 — 층1(원장 대조) 근거 없이 층2(라벨)로만 판별 중"),
     ("ledger_rotated", "원장 회전 — 소실 구간의 기계 push 는 층1 로 대조 불가"),
@@ -122,6 +122,9 @@ pub const ANOMALY_CODES: [(&str, &str); 13] = [
     ("env_not_int", "정수 아닌 env 오버라이드 — 기본값 적용"),
     ("env_below_floor", "하한 미만 env 오버라이드 — 거부하고 기본값 적용"),
     ("env_above_cap", "상한 초과 env 오버라이드 — 상한으로 절단"),
+    // ── 임무 이어받기 유래(TICKET=cysr-1124-win-resume-A-1217 · §0-C 이어받기) — 판정 무영향 · 보고 의무 ──
+    ("mission_carried", "재시작·갱신 뒤 임무 대장을 새 좌석으로 옮김(같은 대화·같은 역할·복원기 승계 임대 · 수명 불변)"),
+    ("mission_carry_refused", "임무 이어받기 거절(사유 · 좌석·세대·사유당 1회) — 종전처럼 임무 없음"),
 ];
 
 /// 등재 여부(순수). 미등재 코드는 **버리지 않고** 통과시키되, 검체가 등재소 정합을 잰다 —

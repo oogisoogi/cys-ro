@@ -307,7 +307,15 @@ ANOMALY_CODES = {
     "env_not_int": "정수 아닌 env 오버라이드 — 기본값 적용",
     "env_below_floor": "하한 미만 env 오버라이드 — 거부하고 기본값 적용",
     "env_above_cap": "상한 초과 env 오버라이드 — 상한으로 절단",
+    # ── 임무 이어받기 유래(TICKET=cysr-1124-win-resume-A-1217 · §0-C 이어받기 · 발행 = 훅 Rust `hook_record_mission`) — 판정 무영향 ──
+    "mission_carried": "재시작·갱신 뒤 임무 대장을 새 좌석으로 옮김(같은 대화·같은 역할·복원기 승계 임대 · 수명 불변)",
+    "mission_carry_refused": "임무 이어받기 거절(사유 · 좌석·세대·사유당 1회) — 종전처럼 임무 없음",
 }
+
+
+# ★(TICKET=cysr-1124-win-resume-A-1217) 이 모듈이 아니라 **훅 Rust**(`hook_record_mission` · `mission_gate::carry_apply`)가 발행하는 코드 —
+#   등재소·문서 열거에는 있고 이 소스의 발행 리터럴에는 없다(죽은 항목 아님 · self-test 가 Rust 발행 상수를 대조).
+RUST_EMITTED_ANOMALY_CODES = frozenset(("mission_carried", "mission_carry_refused"))
 
 
 def _push_anomaly(code, detail):
@@ -2940,9 +2948,19 @@ def _selftest_anomaly_registry(fails):
     for code in sorted(emitted - set(ANOMALY_CODES)):
         fails.append("이상징후 %r 를 발행하는데 ANOMALY_CODES 등재소에 없다 — 등재소가 SOT 다"
                      % code)
-    for code in sorted(set(ANOMALY_CODES) - emitted):
+    for code in sorted(set(ANOMALY_CODES) - emitted - RUST_EMITTED_ANOMALY_CODES):
         fails.append("이상징후 %r 가 등재소에만 있고 발행 지점이 없다(죽은 항목 — 문서에 "
                      "허수 보고 대상이 생긴다)" % code)
+    # ★(TICKET=cysr-1124-win-resume-A-1217) 훅(Rust)만 발행하는 코드 — 저장소 안이면 Rust 발행 상수가 실제로 있는지 잰다(배포 팩 = src 부재 → NOTE).
+    rs = os.path.join(os.path.dirname(os.path.dirname(_SELF_DIR)), "src", "mission_gate.rs")
+    if os.path.isfile(rs):
+        with open(rs, encoding="utf-8") as f:
+            rsrc = f.read()
+        for code in sorted(RUST_EMITTED_ANOMALY_CODES):
+            if ('pub const ANOMALY_MISSION_' not in rsrc) or ('"%s"' % code) not in rsrc:
+                fails.append("이상징후 %r 를 Rust 가 발행한다고 적었는데 src/mission_gate.rs 에 발행 상수가 없다" % code)
+    else:
+        print("javis_mission self-test NOTE: src/mission_gate.rs 부재(배포 팩) — Rust 발행 코드 대조는 건너뛴다", file=sys.stderr)
     doc = os.path.join(os.path.dirname(_SELF_DIR), "directives", "MASTER_DIRECTIVE.md")
     if not os.path.isdir(os.path.dirname(doc)):
         print("javis_mission self-test NOTE: directives/ 부재 — 문서 열거 대조는 건너뛴다",

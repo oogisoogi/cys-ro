@@ -161,6 +161,29 @@ def main():
           fr == ["master"] and n == m.SPAWN_RETRIES + 1 and not held(j, "master"), "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
     check("L 옛 바이너리 셈법을 쓴 사실이 로그·저널에 1줄", sum("1.1.23 셈법" in x for x in logs) == 1
           and any(e.get("status") == "legacy_attempt_counting" for e in (j or {}).get("events", [])))
+    # ── 316 VERIFY D-1·D-2·D-3(master#426f265d · TICKET=cysr-1124-integ1-1217): 보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만.
+    # D1 — 원래 대화가 없어 접미 없이 띄운 기동(Rust 「원래 대화 없이 새 대화로 기동」 줄)이 계속 실패 → 1.1.23 처럼 시도로 셈 · 소진 뒤 새 대화(316 1b)
+    nomark = ("· master: claude 재기동…\n· master: 원래 대화 없이 새 대화로 기동(surface:7)\n"
+              "· master: 기동 실패 — 나머지 역할 계속 진행")
+    n, fr, j, logs, m = run(tmp, "d1", [nomark])
+    check("D1 원래 대화 없는 기동 실패 = 시도로 셈 · 소진 뒤 새 대화(보류 아님 · 316 1b)",
+          fr == ["master"] and n == m.SPAWN_RETRIES + 1 and not held(j, "master"),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # D1c 대조군 — 그 줄이 없는 기동 실패(원래 대화가 있었을 수 있음 · Return 0)는 종전처럼 건너뜀 = 보류(원래 대화를 잃지 않게)
+    bare = "· master: claude 재기동…\n· master: 기동 실패 — 나머지 역할 계속 진행"
+    n, fr, j, logs, m = run(tmp, "d1c", [bare])
+    check("D1c 대조군: 원래 대화 여부를 모르는 Return 0 실패 = 보류 그대로", fr == [] and held(j, "master"),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # D2 — Rust 「이미 가동 중 — 건너뜀」 인데 phoenix 는 죽음으로 봄(에이전트만 죽음) → 시도로 셈 · 소진 뒤 새 대화(316 7f)
+    n, fr, j, logs, m = run(tmp, "d2", ["· worker: 이미 가동 중 — 건너뜀"], roles=("worker",))
+    check("D2 이미 가동 중인데 에이전트가 죽은 역할 = 시도로 셈 · 소진 뒤 새 대화(316 7f)",
+          fr == ["worker"] and n == m.SPAWN_RETRIES + 1 and not held(j, "worker"),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "worker")))
+    # D3 — 건너뜀·온전한 시도가 번갈아 와도 셈이 0 으로 돌아가지 않는다 → 온전한 시도 뒤 소진 = 새 대화(316 6b)
+    n, fr, j, logs, m = run(tmp, "d3", [skipped("master"), returned("master")] * 4)
+    check("D3 건너뜀·온전 번갈아 = 셈 유지 · 소진 뒤 새 대화(보류 아님 · 316 6b)",
+          fr == ["master"] and not held(j, "master") and n <= 2 * (m.SPAWN_RETRIES + 1),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
     if fails:
         print("FAIL 합계 %d: %s" % (len(fails), fails))
         sys.exit(1)

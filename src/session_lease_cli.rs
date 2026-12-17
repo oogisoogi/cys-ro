@@ -401,6 +401,7 @@ pub(crate) fn lease_note_launch(surface_id: u64, resumed: bool) {
 pub(crate) fn lease_forget_launches() {
     *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn launched(surface_id: u64) -> Option<bool> {
@@ -413,6 +414,19 @@ static LAUNCH_RETURNED: std::sync::Mutex<Option<std::collections::HashSet<u64>>>
 
 pub(crate) fn lease_note_return(surface_id: u64) {
     LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+/// ★(316 VERIFY D-1 · master#426f265d · TICKET=cysr-1124-integ1-1217) 이 프로세스가 그 좌석에 **접미 없이(원래 대화 없이)** 기동 명령 글을
+/// 보냈고 데몬이 받아들였다 — 그 역할은 새로 띄워도 잃을 원래 대화가 없다(phoenix 가 이 회차를 시도로 센다 · 1.1.23 셈법).
+/// `LAUNCHED` 의 false 는 「잇는 기동을 Return 전에 되돌림」 도 뜻해 이것과 가를 수 없어 따로 적는다.
+static FRESH_LAUNCH_SENT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_fresh_launch(surface_id: u64) {
+    FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+pub(crate) fn launch_sent_fresh(surface_id: u64) -> bool {
+    FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
 }
 
 /// 그 좌석에 **저장 대화를 잇는** 기동 줄을 치고 Return 까지 보냈는가(Return 전 대조 실패로 「기동 전」 으로 되돌린 좌석은 아니다).

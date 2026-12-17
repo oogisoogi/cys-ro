@@ -46,6 +46,18 @@ class AttemptKind(unittest.TestCase):
                                "src", "bin", "cys.rs"), encoding="utf-8").read()
         self.assertIn('const RESTORE_LAUNCH_RETURNED_MARK: &str = "%s";' % ph.RESTORE_LAUNCH_RETURNED_MARK, rs)
 
+    def test_no_original_conversation_marks_match_rust(self):
+        """316 VERIFY D-1·D-2(master#426f265d): 시도로 세는 두 줄의 글자가 Rust 출력과 같다."""
+        rs = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(ph.__file__)))),
+                               "src", "bin", "cys.rs"), encoding="utf-8").read()
+        self.assertIn('const RESTORE_FRESH_LAUNCH_MARK: &str = "%s";' % ph.RESTORE_FRESH_LAUNCH_MARK, rs)
+        self.assertIn('println!("· {role}: %s");' % ph.RESTORE_ALREADY_LIVE_MARK, rs)
+        self.assertEqual(ph.restore_attempt_kind(["· worker: 원래 대화 없이 새 대화로 기동(surface:13)",
+                                                  "· worker: 기동 실패 — 나머지 역할 계속 진행"], False), "attempt")
+        self.assertEqual(ph.restore_attempt_kind(["· worker: 이미 가동 중 — 건너뜀"], False), "attempt")
+        self.assertEqual(ph.restore_attempt_kind(["· worker: 원래 대화 없이 새 대화로 기동(surface:13)"], True), "attempt",
+                         "잃을 원래 대화가 없으면 훼손 표지가 있어도 시도(강등해도 잃는 것 없음)")
+
     def test_damage_marks_cover_the_rust_messages(self):
         for m in ("launch_line_unverified: surface:13 기동 줄이 두 번 다", "[launch-agent] surface:13 기동 줄이 잘려 들어갔다",
                   "[launch-agent] surface:13 기동 줄이 훼손돼 들어갔다"):
@@ -61,7 +73,8 @@ class Wiring(unittest.TestCase):
 
     def test_skip_round_is_not_counted_before_attempt_increment(self):
         # ★(codex 1R MINOR 6) 역할별 셈 — 건너뜀 회차는 그 역할의 시도(role_tries)로 가지 않는다(행동 시험 = test_win_resume_a_phoenix_loop.py)
-        i = self.src.index('            if _kinds.get(r) == "skipped":\n                role_skips[r] = role_skips.get(r, 0) + 1')
+        # (316 D-3 · master#426f265d) 실제 시도가 있은 역할의 건너뜀은 시도로 간다 — 그 조건이 건너뜀 갈래 머리에 있어야 한다.
+        i = self.src.index('            if _kinds.get(r) == "skipped" and role_tries.get(r, 0) == 0:\n                role_skips[r] = role_skips.get(r, 0) + 1')
         j = self.src.index("                role_tries[r] = role_tries.get(r, 0) + 1")
         self.assertLess(i, j)
 

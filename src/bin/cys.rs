@@ -18458,6 +18458,9 @@ fn boot_agent_on_surface(
     .map_err(tag_launch_write)?;
     // ★seatkeep-t1(codex 6R · 독립 재검 m10): 기동 명령 글이 **받아들여진 뒤**부터의 오류 = 결과 불명(거절 = 0바이트 = 기동 전) · 접미 없음 = 새 대화.
     lease_note_launch(sid, effective_resume);
+    if !effective_resume {
+        lease_note_fresh_launch(sid); // ★(316 D-1) 원래 대화 없이 친 기동 — 복원 회차의 「시도」 증거 줄 재료(Return 전 되돌림과 가르려고 따로)
+    }
     // ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) Return 전에 커서 왼쪽 글자로 기동 줄을 대조한다(새 좌석 = 셸 좌석 갈래만 ·
     //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
     //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
@@ -28077,10 +28080,25 @@ fn restore_inject_claim(sid: u64) -> bool {
 /// 「재기동…」)·준비 실패·0바이트 거절은 이 줄을 내지 않는다(javis_phoenix.py `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음).
 const RESTORE_LAUNCH_RETURNED_MARK: &str = "원래 대화 기동 줄 Return 보냄";
 
-/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면 역할별 증거 줄 1개.
+/// ★(316 VERIFY D-1 · master#426f265d) 접미 없이(원래 대화 없이) 기동 명령 글을 친 좌석의 줄 표지 — phoenix 는 이 회차를 시도로 센다
+/// (보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만 · javis_phoenix.py `RESTORE_FRESH_LAUNCH_MARK` 와 글자 같음).
+const RESTORE_FRESH_LAUNCH_MARK: &str = "원래 대화 없이 새 대화로 기동";
+
+/// (순수) 그 좌석의 이 회차 증거 줄 — 원래 대화를 잇는 기동 줄 Return(우선) · 아니면 접미 없는 기동 · 둘 다 아니면 없음.
+fn restore_launch_evidence(role: &str, sid: u64, resumed_returned: bool, fresh_sent: bool) -> Option<String> {
+    if resumed_returned {
+        Some(format!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})"))
+    } else if fresh_sent {
+        Some(format!("· {role}: {RESTORE_FRESH_LAUNCH_MARK}(surface:{sid})"))
+    } else {
+        None
+    }
+}
+
+/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면(또는 원래 대화 없이 기동 명령을 쳤으면) 역할별 증거 줄 1개.
 fn restore_print_launch_returned(role: &str, seat: Option<u64>) {
-    if let Some(sid) = seat.filter(|&s| launch_returned_resumed(s)) {
-        println!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})");
+    if let Some(line) = seat.and_then(|s| restore_launch_evidence(role, s, launch_returned_resumed(s), launch_sent_fresh(s))) {
+        println!("{line}");
     }
 }
 
@@ -33904,6 +33922,15 @@ mod cli_stack_budget_tests {
 
 #[cfg(test)]
 mod tests {
+    // ★316 VERIFY D-1(master#426f265d · TICKET=cysr-1124-integ1-1217): 접미 없는 기동도 증거 줄을 낸다(잇는 기동 Return 이 우선).
+    #[test]
+    fn restore_launch_evidence_marks_fresh_launch_and_prefers_resumed_return() {
+        assert_eq!(restore_launch_evidence("worker", 7, true, false).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, true).as_deref(), Some("· worker: 원래 대화 없이 새 대화로 기동(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, true, true).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, false), None, "Return 전 되돌린 잇는 기동 = 줄 없음(건너뜀 · 원래 대화 보호)");
+    }
+
     use super::*;
 
     /// ★T3(agora-t3-pack-collector): 업데이트 rc → 상담소 error_code 표(순수) · 0 = 신호 없음.

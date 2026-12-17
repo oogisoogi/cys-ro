@@ -6937,10 +6937,18 @@ fn run(command: Command) -> i32 {
         }
 
         Command::UsageReportStdin { surface, quiet, agy } => {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
+                return 0;
+            }
             return run_usage_report_stdin(&surface, quiet, agy)
         }
 
-        Command::UsageEventStdin { surface } => return run_usage_event_stdin(&surface),
+        Command::UsageEventStdin { surface } => {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
+                return 0;
+            }
+            return run_usage_event_stdin(&surface);
+        }
 
         Command::UsageAccounts { json: as_json } => request("usage.accounts", json!({})).map(|r| {
             // ★0.14.43(B6): 출력 전체는 순수 함수가 만든다(stdout = 계정 행뿐 · 텍스트 모드의 안내 한 줄은 stderr).
@@ -23777,6 +23785,25 @@ fn hook_to_event_params(v: &Value) -> Option<Value> {
 
 /// cys-hook.sh 전용 — hook stdin을 읽어 usage.event로 push. ★불변: 절대 에이전트를 막지 않는다
 /// (빈 입력·파싱 실패·관심 없는 hook·surface 미해결·데몬 부재 전부 exit 0).
+/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · codex R1 1·7번): 윈(Git Bash) 훅·상태줄은 cys 를 뒤로 보내고 2초만 기다린다 — 백신이 cys.exe 를
+/// 붙잡았다 풀면 몇 분 전 관측이 **지금 시각으로** 도착해 최신 ctx·rate 를 덮고(10%p 낮으면 압축으로 오판 → 60% 순환 지연) 다른 도구 호출의
+/// PRE/POST 와 짝지어진다. 훅이 부른 시각(`CYS_HOOK_AT` · epoch 초)보다 30초 넘게 늦게 깨어났으면 보내지 않는다(관측은 버려도 되는 값).
+/// 값이 없거나 깨졌거나 미래(시계 되돌림)면 종전대로 보낸다.
+/// 미래(시계가 되돌아감 · 5초 넘게 앞)도 버린다 — 얼마나 늦었는지 모르는 보고다(codex R2).
+const HOOK_STALE_SECS: u64 = 30;
+fn hook_call_is_stale(at: Option<&str>, now: u64) -> bool {
+    at.and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|t| now.saturating_sub(t) > HOOK_STALE_SECS || t > now + 5)
+}
+
+/// `CYS_HOOK_AT` 을 읽고 **곧바로 지운다** — 이 cys 가 데몬을 자동 기동하면 그 데몬·좌석 자손이 옛 시각을 물려받아 정상 보고를 버린다(codex R2).
+fn take_hook_at() -> Option<String> {
+    let v = std::env::var("CYS_HOOK_AT").ok();
+    if v.is_some() {
+        std::env::remove_var("CYS_HOOK_AT");
+    }
+    v
+}
+
 fn run_usage_event_stdin(surface: &Option<String>) -> i32 {
     let mut buf = String::new();
     if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
@@ -63477,3 +63504,39 @@ mod session_lease_cli_tests;
 #[cfg(test)]
 #[path = "../win_resume_b_tests.rs"]
 mod win_resume_b_tests;
+
+#[cfg(test)]
+mod hook_stale_tests {
+    use super::*;
+
+    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · codex R1 1·7번): 훅이 부른 뒤 30초 넘게 늦게 깨어난 보고는 버린다 · 값이 없거나 깨졌거나 미래면 종전.
+    #[test]
+    fn stale_hook_call_is_dropped_only_past_30s() {
+        let now = 1_800_000_000u64;
+        let got: Vec<bool> = [None, Some(""), Some("x1"), Some("1800000000"), Some("1799999970"), Some("1799999969"), Some("1799990000"), Some("1800000005"), Some("1800000006"), Some("1800009999")]
+            .iter()
+            .map(|v| hook_call_is_stale(*v, now))
+            .collect();
+        assert_eq!(got, vec![false, false, false, false, false, true, true, false, true, true], "30초 넘게 늦음 · 5초 넘게 미래 = 버림");
+    }
+
+    /// 배선: 두 사용량 명령 모두 보내기 전에 본다.
+    #[test]
+    fn both_usage_stdin_commands_check_staleness_first() {
+        let src = include_str!("cys.rs");
+        for arm in ["Command::UsageReportStdin { surface, quiet, agy } => {", "Command::UsageEventStdin { surface } => {"] {
+            let a = src.find(arm).unwrap_or_else(|| panic!("{arm} 없음"));
+            let body = &src[a..a + 300];
+            assert!(body.contains("hook_call_is_stale(take_hook_at().as_deref()"), "{arm} 가 늦은 보고를 안 본다");
+        }
+    }
+
+    /// 읽으면 지운다 — 자동 기동된 데몬·자손에 옛 시각이 새지 않게.
+    #[test]
+    fn hook_at_is_taken_once() {
+        std::env::set_var("CYS_HOOK_AT", "123");
+        assert_eq!(take_hook_at().as_deref(), Some("123"));
+        assert!(std::env::var_os("CYS_HOOK_AT").is_none(), "읽은 뒤에도 남았다");
+        assert_eq!(take_hook_at(), None);
+    }
+}

@@ -6,7 +6,7 @@ use crate::state::{now_epoch, state_dir, Daemon, HideConsole};
 use chrono::{Datelike, Local, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1470,6 +1470,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         }
         run_ledger().retry_persist(now_epoch() as i64, &crate::state::pid_alive);
     }
+    held_watch(daemon); // ★1.1.24: 일시정지·정비 중에도 붙잡힘은 본다(셸은 그 사이에도 살아 있다)
     // T4-15 kill-switch: pause 중에는 발화 동결 (재개 후 600초 초과분은 missed 처리)
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -1481,6 +1482,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         return;
     };
     let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
+    prune_pace(&jobs); // ★1.1.24: 지워졌거나 꺼졌거나 대상에서 빠진 잡의 느림 기록을 걷는다(붙잡힘 알림이 영영 안 걷히지 않게 · codex R1 6번)
     if jobs.is_empty() {
         return;
     }
@@ -1562,14 +1564,28 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         // 중복 발화를 허용한다(누락이 더 해롭다 — '보고가 한 번 더'는 무해).
         if job.every_minutes.is_some() {
             let last = state.last_fired.get(&job.id).copied().unwrap_or(0);
-            if interval_due(job.every_minutes, last, now_ts) {
+            if interval_due(paced_every(&job), last, now_ts) {
+                // ★1.1.24 겹침 막기: 앞 회차의 셸이 살아 있으면 이번 틱은 지나간다. 발화 시각을 옮기기 **전**이라 만기는 남고,
+                //   앞 셸이 끝난 다음 틱이 한 번 돈다(밀린 회차를 세지 않으므로 몰아 돌지 않는다).
+                let slot = match claim_round(&job) {
+                    RoundClaim::Free => None,
+                    RoundClaim::Claimed(s) => Some(s),
+                    RoundClaim::Busy { first } => {
+                        if first {
+                            let why = "앞 회차의 셸이 아직 끝나지 않았다 — 끝날 때까지 새로 띄우지 않는다(지금 꼭 돌리려면 cys schedule run-now)";
+                            eprintln!("[cysd] schedule: {} 건너뜀 — {why}", job.id);
+                            daemon.bus.publish("schedule.skipped", "schedule", None, json!({"job_id": job.id, "why": why}));
+                        }
+                        continue;
+                    }
+                };
                 state.last_fired.insert(job.id.clone(), now_ts);
                 mem_record(&job.id, now_ts); // 디스크 실패해도 다음 tick 이 간격을 지킨다.
                 dirty = true;
                 let d = Arc::clone(daemon);
                 let j = job.clone();
                 let p = PendingGuard::new(run_ledger(), now_ts);
-                tokio::spawn(async move { let _p = p; fire(d, j).await });
+                tokio::spawn(ROUND.scope(std::cell::RefCell::new(slot), async move { let _p = p; fire(d, j).await }));
             }
             continue;
         }
@@ -3553,6 +3569,262 @@ impl Drop for RunningGuard {
     }
 }
 
+// ── ★1.1.24 주기 잡 겹침 막기 · 간격 벌리기 · 실행 중 붙잡힘 알림(TICKET=cysr-1124-exec-hold-1217 · 설계 workers/win-v3-runner-design-1217/DESIGN.md §4-4 ·
+//    재검증 workers/win-v3-design-verify-1217/VERIFY.md C · master#fa13b858 · master#34d9675b) ──────────
+//
+// 왜: 틱은 만기면 앞 회차가 살아 있는지 보지 않고 새로 띄웠고, 시한(600초·30초)은 셸을 죽이지 않는다. 윈에서 백신이 cys.exe 를 붙잡으면
+// 1분 잡이 1분에 하나씩 쌓였다(2026-12-17 사무실 PC · 남은 cys.exe 136개).
+//   · 대상 = **내장 주기 잡이고 id 와 명령이 둘 다 코드 정의와 같을 때만**(VERIFY A4 — 글자로 고르면 `~/.cys` 를 쓰는 사용자 잡도 걸린다).
+//     사용자 잡 · 운영자가 명령을 고친 내장 잡 · `at`·`time` 잡 · `run-now` 는 종전 그대로.
+//   · 자리 = 잡 id 마다 하나 · 놓는 때 = 데몬이 띄운 **셸이 끝난 것을 거둔 때**(시간이 지났다고 놓지 않는다) · 셸을 안 띄우고 끝난 회차는 그때.
+//   · 벌리기: 회차(자리를 잡은 때 → 놓은 때)가 **두 번 잇달아** 20초를 넘기면 간격을 2 → 5 → 10분으로(원래 간격보다 짧게는 안 함) ·
+//     한 번 20초 안에 끝나면 바로 원래대로. 1분 틱은 cys 가 붙잡혀도 안에서 실패를 삼키고 0 으로 끝나므로 「느림」 만 본다(VERIFY C-3).
+//   · 알림: 1분 잡의 회차가 60초 넘게 안 끝나거나 두 번 잇달아 느리면 `schedule.held` 1건 · 풀리면 `schedule.released` 1건
+//     (앱이 hang-watch 와 같은 안내 kind·문구로 띄우고 걷는다 · 이 길에 cys.exe 없음).
+//   · 범위 밖: 셸은 끝났는데 손자만 남은 것 · 데몬 재시작(새 데몬은 옛 셸·느린 회차를 모른다 = 잡마다 최대 하나 더 · 벌림은 처음부터).
+//   · 되돌리기: `CYS_SCHED_OVERLAP=1` = 종전(겹쳐 띄움 · 벌림·알림 없음) · `CYS_SCHED_BACKOFF=0` = 벌리기만 끔.
+static ROUNDS: std::sync::Mutex<BTreeMap<String, Round>> = std::sync::Mutex::new(BTreeMap::new());
+/// 잡마다 잇달아 느렸던 회차 수 — 데몬 메모리에만(재시작 = 처음부터).
+static PACE: std::sync::Mutex<BTreeMap<String, Pace>> = std::sync::Mutex::new(BTreeMap::new());
+/// `schedule.held` 를 냈고 아직 `schedule.released` 를 안 냈다. **처음 값 = 참** — 다시 켜진 데몬은 옛 데몬이 낸 held 를 모르므로
+/// 첫 틱에 붙잡힘이 없으면 released 를 한 번 내 앱의 안내를 걷게 한다(앱은 그 소켓이 held 를 낸 적이 없으면 아무것도 안 한다).
+static HELD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+tokio::task_local! {
+    /// 틱이 잡은 자리 — `fire` 안에서 셸을 띄우는 곳(`spawn_tracked_at`)이 꺼내 간다. 안 꺼내 가면 회차가 끝날 때 놓인다.
+    static ROUND: std::cell::RefCell<Option<RoundSlot>>;
+}
+
+/// 살아 있는 회차 하나.
+#[derive(Debug)]
+struct Round {
+    /// 이 회차에서 건너뜀을 이미 알렸다.
+    told: bool,
+    start: std::time::Instant,
+    /// 1분 잡 — 붙잡힘 알림을 보는 잡.
+    one_min: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Pace {
+    /// 잇달아 느렸던 회차 수(20초 안에 끝나면 0).
+    slow: u32,
+    one_min: bool,
+    /// 마지막 회차가 걸린 초(알림 문구).
+    last_secs: u64,
+}
+
+/// 느린 회차 — 이보다 길면 「느림」(VERIFY C-1 규칙).
+const SLOW_ROUND: Duration = Duration::from_secs(20);
+/// 1분 잡의 회차가 이만큼 안 끝나면 붙잡힘 알림(VERIFY C-2 의 2번).
+const HELD_ROUND: Duration = Duration::from_secs(60);
+/// 붙잡힌 동안 held 를 다시 내는 간격.
+const HELD_REPEAT: Duration = Duration::from_secs(300);
+/// 벌린 간격(분) — 잇달아 느린 회차 2·3·4번째부터(master#34d9675b Q1 = 상한 10분).
+const WIDEN_MINUTES: [u64; 3] = [2, 5, 10];
+
+#[cfg(test)]
+pub(super) static TEST_GUARDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// 시험만: (느림 문턱, 붙잡힘 문턱).
+#[cfg(test)]
+pub(super) static TEST_TIMES: std::sync::Mutex<Option<(Duration, Duration)>> = std::sync::Mutex::new(None);
+
+fn slow_round() -> Duration {
+    #[cfg(test)]
+    if let Some((s, _)) = *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) {
+        return s;
+    }
+    SLOW_ROUND
+}
+
+fn held_round() -> Duration {
+    #[cfg(test)]
+    if let Some((_, h)) = *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) {
+        return h;
+    }
+    HELD_ROUND
+}
+
+/// 잡 하나의 자리 — 떨어지면 놓인다(취소·패닉 포함). 놓을 때 회차 길이를 벌리기에 남긴다.
+#[derive(Debug)]
+struct RoundSlot(String);
+
+impl Drop for RoundSlot {
+    fn drop(&mut self) {
+        let r = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        if let Some(r) = r {
+            note_round_end(&self.0, r.start.elapsed(), r.one_min);
+        }
+    }
+}
+
+/// 끝난 회차 하나를 벌리기에 남긴다.
+fn note_round_end(id: &str, took: Duration, one_min: bool) {
+    let mut g = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.entry(id.to_string()).or_default();
+    p.one_min = one_min;
+    p.last_secs = took.as_secs();
+    if took > slow_round() {
+        p.slow = p.slow.saturating_add(1);
+        if p.slow >= 2 {
+            eprintln!("[cysd] schedule: {id} 회차가 {}번 잇달아 {}초를 넘김({}초) — 간격을 벌린다", p.slow, slow_round().as_secs(), took.as_secs());
+        }
+    } else {
+        p.slow = 0;
+    }
+}
+
+enum RoundClaim {
+    /// 막기 대상 아님(또는 깃발로 끔).
+    Free,
+    Claimed(RoundSlot),
+    /// 앞 회차가 살아 있다. `first` = 이 회차에서 처음 건너뛴다(알림 1번).
+    Busy { first: bool },
+}
+
+fn overlap_off() -> bool {
+    cys::env_compat("CYS_SCHED_OVERLAP").as_deref() == Some("1")
+}
+
+/// 막기·벌리기 대상인가 — 내장 잡 정의와 id·`command`·`text_command` 가 모두 같다.
+fn guarded(job: &Job) -> bool {
+    type Def = (String, Option<String>, Option<String>);
+    static DEFS: std::sync::OnceLock<Vec<Def>> = std::sync::OnceLock::new();
+    let defs = DEFS.get_or_init(|| {
+        builtin_jobs()
+            .iter()
+            .filter_map(|j| {
+                let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let (c, t) = (s("command"), s("text_command"));
+                // 셸을 안 띄우는 내장 잡(글만 보내는 push)은 겹칠 것이 없다 — 대상 아님.
+                (c.is_some() || t.is_some()).then_some(())?;
+                Some((s("id")?, c, t))
+            })
+            .collect()
+    });
+    let hit = defs.iter().any(|(i, c, t)| *i == job.id && *c == job.command && *t == job.text_command);
+    #[cfg(test)]
+    if !hit {
+        return TEST_GUARDED.lock().unwrap_or_else(|e| e.into_inner()).contains(&job.id);
+    }
+    hit
+}
+
+fn claim_round(job: &Job) -> RoundClaim {
+    if !guarded(job) || overlap_off() {
+        return RoundClaim::Free;
+    }
+    let mut g = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get_mut(&job.id) {
+        Some(r) => RoundClaim::Busy { first: !std::mem::replace(&mut r.told, true) },
+        None => {
+            g.insert(job.id.clone(), Round { told: false, start: std::time::Instant::now(), one_min: job.every_minutes == Some(1) });
+            RoundClaim::Claimed(RoundSlot(job.id.clone()))
+        }
+    }
+}
+
+/// 지금 잡 표에서 막기 대상인 켜진 주기 잡만 느림 기록을 남긴다.
+/// 주기를 바꾼 잡은 「1분 잡」 분류도 지금 값으로(codex R2).
+fn prune_pace(jobs: &[Job]) {
+    let keep: BTreeMap<&str, bool> = jobs
+        .iter()
+        .filter(|j| j.every_minutes.is_some_and(|m| m > 0) && guarded(j))
+        .map(|j| (j.id.as_str(), j.every_minutes == Some(1)))
+        .collect();
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| match keep.get(id.as_str()) {
+        Some(&one) => {
+            if p.one_min != one {
+                p.slow = 0; // 주기를 바꾸면 다른 주기의 느림 이력으로 붙잡힘을 알리지 않는다(codex R3)
+            }
+            p.one_min = one;
+            true
+        }
+        None => false,
+    });
+}
+
+/// 벌린 간격(순수) — 잇달아 느린 회차가 2번째부터 2 → 5 → 10분 · 원래 간격보다 짧게는 안 함 · 0(꺼진 잡)은 그대로.
+fn widened_minutes(every: u64, slow: u32) -> u64 {
+    if every == 0 || slow < 2 {
+        return every;
+    }
+    every.max(WIDEN_MINUTES[(slow as usize - 2).min(WIDEN_MINUTES.len() - 1)])
+}
+
+/// 틱이 만기를 볼 간격 — 대상 잡만 벌린다.
+fn paced_every(job: &Job) -> Option<u64> {
+    let every = job.every_minutes?;
+    if cys::env_compat("CYS_SCHED_BACKOFF").as_deref() == Some("0") || overlap_off() || !guarded(job) {
+        return Some(every);
+    }
+    let slow = PACE.lock().unwrap_or_else(|e| e.into_inner()).get(&job.id).map_or(0, |p| p.slow);
+    Some(widened_minutes(every, slow))
+}
+
+/// 붙잡힘 판정(순수) — 1분 잡의 살아 있는 회차가 `held` 넘게 · 또는 1분 잡이 두 번 잇달아 느림 → 알릴 초.
+fn held_secs(live_one_min: Option<Duration>, held: Duration, slow_one_min: Option<u64>) -> Option<u64> {
+    live_one_min.filter(|d| *d >= held).map(|d| d.as_secs()).or(slow_one_min)
+}
+
+/// 틱마다: 붙잡힘이 새로 보이면 `schedule.held` 1건 · 사라지면 `schedule.released` 1건.
+fn held_watch(daemon: &Daemon) {
+    if overlap_off() {
+        return;
+    }
+    let live = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|r| r.one_min).map(|r| r.start.elapsed()).max();
+    let slow = PACE.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|p| p.one_min && p.slow >= 2).map(|p| p.last_secs).max();
+    use std::sync::atomic::Ordering::SeqCst;
+    // 붙잡힌 동안 5분마다 다시 낸다 — 붙잡힌 뒤 처음 연결한 앱(다시 연 창)은 지난 사건을 못 받는다(codex R2 · 앱은 같은 안내 칸을 덮어쓴다).
+    static HELD_PUBLISHED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = HELD_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    match held_secs(live, held_round(), slow) {
+        Some(secs) if !HELD_TOLD.swap(true, SeqCst) || last.is_none_or(|t| t.elapsed() >= HELD_REPEAT) => {
+            if last.is_none() {
+                eprintln!("[cysd] schedule: 1분 잡 회차가 {secs}초째 안 끝남 — 붙잡힘 알림");
+            }
+            *last = Some(std::time::Instant::now());
+            daemon.bus.publish("schedule.held", "schedule", None, json!({"secs": secs}));
+        }
+        None if HELD_TOLD.swap(false, SeqCst) => {
+            *last = None;
+            eprintln!("[cysd] schedule: 1분 잡이 다시 제때 끝남 — 붙잡힘 알림 걷음");
+            daemon.bus.publish("schedule.released", "schedule", None, json!({}));
+        }
+        _ => {}
+    }
+}
+
+/// `Child::wait_with_output` 과 같다 — 다만 **셸이 끝나는 순간** 자리를 놓는다(손자가 출력 파이프를 쥐고 있어도).
+async fn output_freeing_round(child: &mut tokio::process::Child, slot: &mut Option<RoundSlot>) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let (so, se) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (a, b, status) = tokio::join!(
+        async {
+            match so {
+                Some(mut f) => f.read_to_end(&mut stdout).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            match se {
+                Some(mut f) => f.read_to_end(&mut stderr).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            let st = child.wait().await;
+            if st.is_ok() {
+                slot.take(); // 거두기에 실패하면 놓지 않는다 — 셸이 끝났다고 말할 수 없다
+            }
+            st
+        }
+    );
+    a?;
+    b?;
+    Ok(std::process::Output { status: status?, stdout, stderr })
+}
+
 /// 자식을 끝까지 기다리며 원장에 남긴다 — `limit` 이 지나면 Err(시한) 를 돌려주되 자식은 죽이지 않고 기다리는 태스크가 계속 쥔다
 /// (종전 `timeout(limit, c.output())` 과 같은 겉동작: 시한 = 오류 · 자식 완주).
 async fn spawn_tracked(
@@ -3572,11 +3844,30 @@ async fn spawn_tracked_at(
     command: &str,
     limit: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let mut slot = ROUND.try_with(|s| s.borrow_mut().take()).ok().flatten();
     if !l.on() {
-        return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        if slot.is_none() {
+            return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        }
+        // ★1.1.24: 자리를 쥔 회차 — 겉동작은 위와 같다(시한 = 오류 · 그때 출력 파이프가 닫힘 · 자식은 안 죽임). 다른 것은 하나:
+        //   시한 뒤에도 자식을 놓지 않고 끝나는 것을 본 뒤 자리를 놓는다.
+        // `output()` 처럼 stdin 은 닫는다(spawn 의 기본은 물려받기라 데몬 stdin 을 자식에 넘긴다).
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return Ok(Err(e)),
+        };
+        let r = tokio::time::timeout(limit, output_freeing_round(&mut child, &mut slot)).await;
+        if slot.is_some() {
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = child.wait().await;
+            });
+        }
+        return r;
     }
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = match c.spawn() {
+    let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Ok(Err(e)),
     };
@@ -3594,7 +3885,7 @@ async fn spawn_tracked_at(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut guard = guard;
-        let r = child.wait_with_output().await;
+        let r = output_freeing_round(&mut child, &mut slot).await;
         if let Some(g) = guard.as_mut() {
             g.reaped = r.is_ok(); // Ok = 종료 상태를 거뒀다 = 자식은 끝났다
         }
@@ -8951,3 +9242,6 @@ mod s_a_push_tests {
         done(&s);
     }
 }
+
+#[cfg(test)]
+mod overlap_red_tests;

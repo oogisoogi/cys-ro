@@ -471,3 +471,46 @@ fn c2_env_seat_number_collision_cannot_widen_send() {
     let scr = b.rpc(hq, "surface.read_text", json!({"surface_id": h1, "lines": 15}))["result"]["text"].as_str().unwrap_or("").to_string();
     assert!(r.contains("acl_denied"), "F1 환경값 좌석 번호 겹침으로 부서 워커에 글이 들어갔다: {r} · 좌석 화면: {scr}");
 }
+
+// ───────────────── m-1(TICKET=cysr-1124-integ1-1217 · master#9bba2406) · 환경값 좌석은 타이핑 가드 면제를 넓히지 않는다 ─────────────────
+/// 좌석 밖(진짜 바깥 · 조상 사슬로 좌석이 안 풀림) 프로세스가 `CYS_SURFACE_ID=<master 좌석>` 만 붙여 authoritative 쓰기를 하면,
+/// v1.1.23 에서는 발신 = 익명(None)이라 사람이 막 친 좌석에서 typing_guard 로 거부됐다. caller-session 의 EnvSeat 갈래가 그 좌석을
+/// `verified_from` 으로 돌려주면 authoritative_caller_ok 의 master·cso 조건이 참이 되어 면제가 넓어진다(통합 D6d ↔ D6e 실측).
+/// 머리말 약속(caller_session.rs 「환경값은 좁히는 데만」) = 환경값이 있든 없든 같은 거부여야 한다.
+#[test]
+fn m1_env_seat_does_not_widen_typing_guard_exemption() {
+    let mut b = Box_::new("m1");
+    let hq = b.start();
+    let m = b.seat(hq, "master");
+    let cat = |b: &Box_, role: &str| -> u64 {
+        let r = b.rpc(hq, "surface.create", json!({"cwd": b.base.join("home"), "rows": 30, "cols": 160, "cmd": "/bin/cat", "role": role}));
+        r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("surface.create {role}: {r}"))
+    };
+    let (v1, v2) = (cat(&b, "worker-v1"), cat(&b, "worker-v2"));
+    std::thread::sleep(Duration::from_millis(800));
+    // 바깥 프로세스 = 사람 줄 제출(human) → 0.3초 뒤 authoritative 기동 줄 · 두 번째 쓰기만 env 로 환경값 좌석을 싣는다.
+    let script = |sid: u64, envseat: Option<u64>| -> String {
+        let sock = b.daemons[hq].sock.display().to_string();
+        let rpc = format!(
+            "import json,socket,sys\ndef r(m,p):\n s=socket.socket(socket.AF_UNIX); s.connect({sock:?}); s.sendall((json.dumps({{'id':1,'method':m,'params':p}})+'\\n').encode()); b=b''\n while not b.endswith(b'\\n'):\n  c=s.recv(65536)\n  if not c: break\n  b+=c\n return json.loads(b)\nprint(json.dumps(r(sys.argv[1],json.loads(sys.argv[2]))))\n"
+        );
+        let h = serde_json::to_string(&json!({"surface_id": sid, "text": "h\r", "human": true})).unwrap();
+        let a = serde_json::to_string(&json!({"surface_id": sid, "text": "claude --resume x", "quiet": true, "authoritative": true})).unwrap();
+        let env = envseat.map(|s| format!("/usr/bin/env CYS_SURFACE_ID={s} ")).unwrap_or_default();
+        format!(
+            "/usr/bin/python3 -c {rpc} surface.send_text {h}; sleep 0.3; {env}/usr/bin/python3 -c {rpc} surface.send_text {a}",
+            rpc = shell_quote(&rpc), h = shell_quote(&h), a = shell_quote(&a)
+        )
+    };
+    let (_, plain) = b.outside(hq, "/bin/sh", &["-c", &script(v1, None)]);
+    let (_, envd) = b.outside(hq, "/bin/sh", &["-c", &script(v2, Some(m))]);
+    // 대조: 환경값 없는 바깥 = 종전 그대로 typing_guard(이 칸이 초록이 아니면 시험 전제가 깨진 것).
+    assert!(plain.contains("typing_guard"), "대조 칸(환경값 없음)이 typing_guard 가 아니다 — 전제 깨짐: {plain}");
+    assert!(envd.contains("typing_guard"), "m-1: CYS_SURFACE_ID=<master> 만으로 타이핑 가드 면제가 넓어졌다: {envd}");
+    let scr = b.rpc(hq, "surface.read_text", json!({"surface_id": v2, "lines": 5}))["result"]["text"].as_str().unwrap_or("").to_string();
+    assert!(!scr.contains("claude --resume x"), "m-1: 거부여야 할 기동 줄이 사람이 친 좌석에 들어갔다: {scr}");
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}

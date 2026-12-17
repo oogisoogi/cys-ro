@@ -299,8 +299,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · 바뀐 곳 = surface.close(소유 토큰이면 판정 건너뜀 · EnvSeat 도 소유 게이트) · close_if_empty(사슬 못 푼 발신 판정 · params 인자 추가) ·
   //     check_send_acl_seat_aware(EnvSeat = 종전 external ∧ 좌석 판정) · tombstone.set·identify_peer(EnvSeat) · identify 단위 시험 · 사라진 함수 0 · 쓰기 부름 0.
   //   · `"surface.send_text" => {` 갈래 = 근거 16 과 바이트 동일(이번 회차는 그 갈래 무접촉) · 앱 GUI 쓰기 = owner_token → 새 판정 건너뜀(그대로).
+  //   ★옮긴 근거 21(TICKET=cysr-1124-integ1-1217 · master#9bba2406 m-1 · handlers 0e36c613… → 1c11b70abedff565… · state.rs 그대로 · 번호 18~20 = win-resume·통합이 씀):
+  //   · 바뀐 것 = check_send_acl_seat_aware 의 EnvSeat 갈래 하나 — 두 ACL 판정은 그대로 둘 다 통과해야 하고, 돌려주는 발신 좌석만 종전(external) 판정 값으로
+  //     (환경값 좌석을 verified_from 으로 돌려주면 authoritative 타이핑 가드 면제가 넓어지던 것 · e2e m1_env_seat_does_not_widen_typing_guard_exemption) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 본문 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "0e36c613f56833940d2b37556b91cf118383c18168aeab3007a6d688ef314002",
+    "src/bin/cysd/handlers.rs": "1c11b70abedff56503678f5600491beba34ad3928efca5992d3778b4e704e0db",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

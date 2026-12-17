@@ -1719,7 +1719,7 @@ def _run_jobs(jobs):
 
 _SUPPRESS_FIELDS = ("rate_overflow", "grace_held", "deferred_to_digest", "notified_at",
                     "notified_slack_at", "slack_tier", "routed_to", "delivery_ok",
-                    "delivery_verdict", "submit_pid")
+                    "delivery_verdict")
 
 
 def _item_merge_write(rid, fields, bypass=False):
@@ -2096,12 +2096,6 @@ def _bad_id(kind, value):
     return EXIT_INVALID
 
 
-def _unnotified_orphan(cur, check_pid=True):   # 1124: claim 뒤 판정·배달 전에 끝난 submit(rc 6)의 항목 = 등록됐는데 알림 0(만든 프로세스가 살아 있으면 배달 중일 수 있어 아니다)
-    return bool(cur and cur.get("state") == "pending" and not cur.get("notified_at") and not cur.get("bypass")
-                and not any(cur.get(k) for k in ("deferred_to_digest", "rate_overflow", "grace_held"))
-                and (not check_pid or (_lock is not None and cur.get("submit_pid") and not _lock.pid_alive(cur["submit_pid"]))))
-
-
 def cmd_submit(a):
     if a.cls not in CLASSES:
         print("invalid(6): class=%s (%s)" % (a.cls, "|".join(CLASSES)), file=sys.stderr)
@@ -2125,8 +2119,7 @@ def cmd_submit(a):
     cur, _err = _item_read(rid)
     bypass_actions, allow_meta = _self_heal_allowlist()
     bypass_candidate = (a.cls == "self-healing" and a.action and a.action in bypass_actions)
-    redo = cur is not None and cur.get("class") == a.cls and not bypass_candidate and _unnotified_orphan(cur)
-    if cur is not None and not redo:
+    if cur is not None:
         if cur.get("class") != a.cls or bypass_candidate:
             _ledger_append({"event": "rid_conflict", "request_id": rid,
                             "existing_class": cur.get("class"), "existing_state": cur.get("state"),
@@ -2181,17 +2174,7 @@ def cmd_submit(a):
         return _abort_state_lost(plan, "submit")
     risk, why = classify_risk(a.risk_class, a.cmd, a.risk)
     item = _new_item(rid, a.cls, a.source, a.severity, risk, a.payload_ref, a.summary, why)
-    item["submit_pid"] = os.getpid()             # 1124: 판정·배달 전에 끝난 submit 을 재제출이 알아보는 표
-    if redo:   # 1124: 재배달 주인 = `<항목>.redo.<죽은 pid>` 를 O_EXCL 로 만든 쪽만 · 진 쪽 = 아래 claim 실패 → duplicate
-        try:
-            os.close(os.open("%s.redo.%s" % (_item_file(rid), cur["submit_pid"]), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            cur, redo_why = _item_merge_write(rid, {"submit_pid": os.getpid()})   # 내가 또 죽으면 다음 재제출이 새 이름으로 잡는다
-        except FileExistsError:   cur, redo_why = None, "redo-claimed"   # 동시 재제출의 진 쪽
-        redo = redo_why is None and _unnotified_orphan(cur, check_pid=False)
-        if redo:
-            item, risk, why = cur, cur.get("risk"), cur.get("risk_why")
-            _ledger_append({"event": "redeliver_unnotified", "request_id": rid, "note": "등록됨인데 알림 0 — 재제출이 배달 재시도"})
-    claimed, _path = (True, None) if redo else _item_claim(item)
+    claimed, _path = _item_claim(item)
     if not claimed:
         # 경합 패자 — O_EXCL 이 정확 1건을 보장한다(스냅샷 판정이면 둘 다 통과했을 자리).
         other, _e = _item_read(rid)

@@ -150,14 +150,26 @@ def _iso(t=None):
     return datetime.datetime.fromtimestamp(t or _now()).astimezone().isoformat(timespec="seconds")
 
 
-def _read_json(path):
-    """작은 JSON 만 읽는다(상한 · 실패 = None). 내용은 호출부가 필요한 칸만 꺼낸다."""
+class StateUnreadable(Exception):
+    """1124 readerr: 장부·결정 파일이 있는데 지금 못 읽음(윈 백신·동기화 점유 등) — 「없음」 과 다르다."""
+
+
+def _read_json(path, for_write=False):
+    """작은 JSON 만 읽는다(상한 · 실패 = None). 내용은 호출부가 필요한 칸만 꺼낸다.
+    for_write=True(그 값으로 되쓰거나 사용자 결정을 따르는 쪽) = 있는데 못 읽으면 StateUnreadable —
+    빈 값으로 접어 되쓰면 위임 기록·「다시 묻지 않기」 결정이 통째로 사라진다. 없음·깨짐·상한 초과는 종전 그대로 None."""
     try:
         if os.path.getsize(path) > MAX_JSON_BYTES:
             return None
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return None
+    except OSError as e:
+        if for_write:
+            raise StateUnreadable("%s(%s)" % (os.path.basename(path), type(e).__name__))
         return None
 
 
@@ -808,9 +820,9 @@ def member_ids(iid):
     return [iid]
 
 
-def load_grants():
+def load_grants(for_write=False):
     """장부 — 키는 언제나 구성원 ID 다(codex 1R #2). 옛 합친 키는 읽을 때 구성원으로 펼친다(active 가 이긴다)."""
-    g = _read_json(_p("grants.json"))
+    g = _read_json(_p("grants.json"), for_write)
     if not isinstance(g, dict) or not isinstance(g.get("items"), dict):
         return {"items": {}}
     items = {}
@@ -919,7 +931,8 @@ def cmd_grant(a):
     unknown_n = [n for n in picks if n not in by_n]
     if unknown_n:
         return fail("목록에 없는 번호가 있습니다: %s" % ", ".join(map(str, unknown_n)), "not_found", 4)
-    g = load_grants()
+    g = load_grants(for_write=True)
+    d = load_decisions(for_write=True)                  # 쓰기 전에 둘 다 읽는다(못 읽으면 아무것도 안 바꿈)
     said, granted, pending, refused = [], [], [], []
     for n in sorted(set(picks)):
         it = by_n[n]
@@ -941,8 +954,7 @@ def cmd_grant(a):
         said.append("폴더 %s — %s" % (os.path.basename(fp) or fp, r))
     if not granted and not pending and not a.folder:
         return fail("\n".join(said), "not_now", 5)
-    # 사용자가 직접 고른 것 = 전에 「빼라」 한 상시 기록을 푼다
-    d = load_decisions()
+    # 사용자가 직접 고른 것 = 전에 「빼라」 한 상시 기록을 푼다(d = 위에서 읽음)
     lift = [k for it in granted + pending for m, _t in (it.get("members") or [[it["id"], it["title"]]])
             for k in ["take:%s" % m] if k in d["items"]]
     # ★codex 1R #3: 감사 기록이 먼저다 — 기록이 실패하면(예외) 장부는 바뀌지 않는다(기록 없는 active 0)
@@ -1018,7 +1030,7 @@ def cmd_recheck(a):
     it = _scan_item(a.id)
     if it is None:
         return fail("그 항목을 찾지 못했습니다.", "not_found", 4)
-    g = load_grants()
+    g = load_grants(for_write=True)
     titles = {mid: (t or mid).split("(")[0].strip() for mid, t in (it.get("members") or [[it["id"], it["title"]]])}
     # ★codex R2: 합친 줄의 상태를 첫 구성원으로 대표하지 않는다 — 구성원마다 장부에 실제로 있는지·상태를 따로 본다
     held = [m for m in member_ids(a.id) if m in g["items"]]
@@ -1051,7 +1063,7 @@ def _revoke_unledgered_chrome():
     """★chrome-preset: 설치가 미리 켠 크롬은 장부에 없다 — 「크롬은 빼 줘」가 「맡고 있지 않습니다」로 끝나면 켜진 채 남고, 이미 꺼져 있어도
     기록이 없으면 다음 adopt 가 다시 가져간다. 거부 기록이 먼저다(키를 못 꺼도 adopt 가 다시 가져오지 않는다).
     말은 쓴 값이 아니라 다시 읽은 키를 따른다 — 옛 기록의 원래 값이 true 면 켜진 채다."""
-    d = load_decisions()
+    d = load_decisions(for_write=True)
     d["items"]["take:chrome"] = {"meaning": "deny", "condition": "", "at": _iso(), "by": "revoke"}
     _write_json(_p(DECISIONS), d)
     _ledger({"event": "revoke", "ids": ["chrome"], "preset": True})
@@ -1067,7 +1079,7 @@ def _revoke_unledgered_chrome():
 
 
 def cmd_revoke(a):
-    g = load_grants()
+    g = load_grants(for_write=True)
     mids = [m for m in member_ids(a.id) if m in g["items"]]   # ★codex 1R #2: 합친 ID 면 구성원 전부를 거둔다
     if not mids and a.id == "chrome":
         return _revoke_unledgered_chrome()
@@ -1079,10 +1091,10 @@ def cmd_revoke(a):
     else:
         g["folders"].pop(a.id, None)
         title, hint = "폴더 " + (os.path.basename(a.id) or a.id), REVOKE_HINT["files"]
+    d = load_decisions(for_write=True) if mids else None   # 쓰기 전에 읽는다(못 읽으면 장부도 안 바꿈)
     save_grants(g)   # 거둠은 저장이 먼저다 — 기록이 실패해도 남는 쪽이 안전한 상태(맡지 않음)
     _ledger({"event": "revoke", "ids": mids or ["folder"]})
     if mids:          # 상시 기록 — adopt 가 다음에 다시 가져오지 않는다(사용자가 고르면 grant 가 지운다)
-        d = load_decisions()
         for m in mids:
             d["items"]["take:%s" % m] = {"meaning": "deny", "condition": "", "at": _iso(), "by": "revoke"}
         _write_json(_p(DECISIONS), d)
@@ -1592,8 +1604,8 @@ def _lookup(decisions, cat, subject):
     return r or None
 
 
-def load_decisions():
-    d = _read_json(_p(DECISIONS))
+def load_decisions(for_write=False):
+    d = _read_json(_p(DECISIONS), for_write)
     return d if isinstance(d, dict) and isinstance(d.get("items"), dict) else {"items": {}}
 
 
@@ -1750,7 +1762,7 @@ def judge(cat, subject="", in_use=None, usage=None, decisions=None, condition_me
 
 def cmd_decide(a):
     """유형 판정 1회 — 쓰기 0. do 면 마스터가 하고 report 를 말한다 · ask 면 ask 를 그대로 묻고 답을 remember 로 기록."""
-    dec = load_decisions()["items"]
+    dec = load_decisions(for_write=True)["items"]     # 못 읽으면 다시 묻지 않고 사실대로 실패(정해 둔 결정을 따라야 하므로)
     in_use = {"yes": True, "no": False}.get(a.in_use)
     usage = usage_pattern() if a.cat == "login" and in_use is None else {}
     cm = {"yes": True, "no": False}.get(a.condition_met)
@@ -1796,7 +1808,7 @@ def cmd_remember(a):
         # ★codex R3: 조건을 잘라 저장하면 끝에 붙은 제한(「외부 수신자 금지」 등)이 조용히 사라진다 — 자르지 않고 거절
         return fail("붙이신 조건이 너무 길어(%d자 · 한도 %d자) 기록하지 않았습니다 — 조건을 줄여 다시 말씀해 주세요."
                     % (len(cond), MAX_CONDITION), "condition_too_long", 2)
-    d = load_decisions()
+    d = load_decisions(for_write=True)
     key = decision_key(a.cat, a.subject)
     prev = d["items"].get(key)
     supp = _cut(prev) and not a.user_changed         # 잘린 옛 조건 다시 적기(보완) — 그 기록 자리에서 바꾼다(codex R5·R6)
@@ -1834,8 +1846,8 @@ def cmd_adopt(a):
     scan_id = "s" + os.urandom(4).hex()
     _write_json(_p("scan.json"), {"ts": _now(), "at": _iso(), "platform": plat, "measured_on": MEASURED_ON,
                                   "scan_id": scan_id, "project": os.path.realpath(_project()), "items": items})
-    dec = load_decisions()["items"]
-    g = load_grants()
+    dec = load_decisions(for_write=True)["items"]      # 못 읽으면 「빼라」 한 항목을 다시 가져가지 않게 실패
+    g = load_grants(for_write=True)
     took, skipped, hand, nope, auto = [], [], [], [], False
     for it in items:
         mids = [m for m, _t in (it.get("members") or [[it["id"], it["title"]]])]
@@ -2030,6 +2042,9 @@ def main(argv=None):
         return 2
     try:
         return fn(a)
+    except StateUnreadable as e:   # 1124 readerr: 못 읽으면 아무것도 바꾸지 않고 사실대로 실패
+        return fail("기록 파일을 지금 읽을 수 없어 아무것도 바꾸지 않았습니다(%s). 잠시 뒤 다시 하겠습니다." % e,
+                    "state_unreadable", 1)
     except Exception as e:   # 4군③ — 내부 오류도 JSON 한 줄(마스터가 정적 안내로 폴백)
         return fail("제가 확인하다가 막혔습니다. 대신 「처음 한 번 준비」 안내를 따라 직접 확인해 주세요.",
                     "internal:%s" % type(e).__name__, 1)

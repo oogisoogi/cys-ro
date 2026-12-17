@@ -82,5 +82,80 @@ class G_AdoptFailureIsLogged(unittest.TestCase):
         self.assertNotIn("javis_session:adopt", self._log())
 
 
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): grill 세션 마커가 있는데 읽기 1회 거부 → begin 이 덮지 않음 ──────
+#   고치기 전 = 「없음」 으로 접어 새 마커(axes []·raw_count 0)로 덮음 = 사용자가 답한 결정 축이 0 으로 돌아가 다시 물음.
+import builtins as _bi_re
+import contextlib as _ctx_re
+import importlib.util as _iu_re
+import io as _io_re
+from unittest import mock as _mock_re
+
+_MARK = {"session_id": "s1", "surface": "7", "floor": 20, "complexity": "simple", "complexity_signals": [],
+         "started_at": 9e9, "ttl_secs": 3600, "status": "collecting", "axes": ["데이터", "권한"], "raw_count": 2,
+         "request_excerpt": "앞 인터뷰"}
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = _bi_re.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with _mock_re.patch("builtins.open", fake):
+        yield hit
+
+
+class R_GrillBeginReadErr(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="w1124re-")
+        self.mk = os.path.join(self.base, "_round", ".grill_session.7.json")
+        write(self.mk, json.dumps(_MARK, ensure_ascii=False))
+        with open(self.mk, "rb") as f:
+            self.before = f.read()
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _same(self):
+        with open(self.mk, "rb") as f:
+            self.assertEqual(f.read(), self.before, "못 읽은 grill 마커를 새 마커로 덮음")
+
+    def test_begin_does_not_overwrite_unreadable_marker(self):
+        spec = _iu_re.spec_from_file_location("grill_gate_re1124", os.path.join(BIN, "grill_gate.py"))
+        m = _iu_re.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        with _mock_re.patch.dict(os.environ, {"GRILL_MARKER": self.mk, "CYS_SURFACE_ID": "7"}), \
+                _deny_read_once(self.mk) as hit, _ctx_re.redirect_stdout(_io_re.StringIO()) as out, \
+                _ctx_re.redirect_stderr(_io_re.StringIO()):
+            rc = m.cmd_begin("grill-me 다시")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(rc, 3)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "marker_unreadable")
+        self._same()
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "posix 비-root(chmod 000)")
+    def test_arm_hook_records_one_line(self):
+        st = os.path.join(self.base, "state")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "CMUX_"))}
+        env.update(GRILL_MARKER=self.mk, CYS_SURFACE_ID="7", CYS_STATE_DIR=st, CYS_PY=sys.executable,
+                   HOME=self.base, CYS_HOOK_SIGNAL_TIMEOUT_S="1")
+        os.chmod(self.mk, 0)
+        try:
+            p = subprocess.run([BASH, os.path.join(HOOKS, "grill-arm.sh")], input=json.dumps(
+                {"tool_name": "Skill", "tool_input": {"skill": "grill-me", "args": "다시"}}),
+                capture_output=True, text=True, env=env, timeout=60)
+        finally:
+            os.chmod(self.mk, 0o600)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self._same()
+        with open(os.path.join(st, "hook-errors.log"), encoding="utf-8") as f:
+            rows = [ln for ln in f.read().splitlines() if " grill-arm " in ln and "rc=3" in ln]
+        self.assertEqual(len(rows), 1, rows)
+
+
 if __name__ == "__main__":
     unittest.main()

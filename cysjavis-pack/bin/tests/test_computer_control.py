@@ -2013,5 +2013,77 @@ class TestSkillDoc(unittest.TestCase):
         self.assertEqual(lines[i + 1], self.QUOTE, "제목 바로 아래 첫 줄 = 박사님 원문 인용(뜻 보존)")
 
 
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 위임 장부·결정 파일이 있는데 읽기 1회 거부 → 아무것도 안 바꿈 ──────
+#   고치기 전 = 「없음」 으로 접어 되씀 → 「다시 묻지 않기」 결정·위임 기록이 사라지고, 「빼라」 한 크롬을 다시 가져감.
+import contextlib as _ctx_re
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = builtins.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with mock.patch("builtins.open", fake):
+        yield hit
+
+
+class TestReadErr1124(Base):
+    def setUp(self):
+        super().setUp()
+        self.make_chrome()
+
+    def _put_re(self, name, obj):
+        os.makedirs(self.state, exist_ok=True)
+        p = os.path.join(self.state, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        with open(p, "rb") as f:
+            return p, f.read()
+
+    def _same(self, p, before):
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), before, "못 읽은 %s 를 덮음" % os.path.basename(p))
+
+    def _dec(self):
+        return self._put_re("decisions.json", {"items": {
+            "take:chrome": {"meaning": "deny", "condition": "", "at": "2026-12-01T00:00:00+09:00", "by": "revoke"},
+            "login:hosting.kr": {"meaning": "allow", "condition": "", "at": "2026-12-01T00:00:00+09:00"}}})
+
+    def test_remember_keeps_unreadable_decisions(self):
+        p, before = self._dec()
+        with _deny_read_once(p) as hit:
+            rc, r, _ = self.run_cli("remember", "login", "--subject", "gmail", "--answer-file",
+                                    self.answer("응 맡아"), "--meaning", "allow")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, r.get("reason")), (1, "state_unreadable"), r)
+        self._same(p, before)
+
+    def test_adopt_does_not_retake_denied_when_decisions_unreadable(self):
+        self.set_probes(sc=False)
+        p, before = self._dec()
+        with _deny_read_once(p) as hit:
+            rc, d, _ = self.run_cli("adopt")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
+        self._same(p, before)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "grants.json")), "「빼라」 한 결정을 못 읽고 가져감")
+
+    def test_adopt_keeps_unreadable_grants(self):
+        self.set_probes(sc=False)
+        fp = os.path.realpath(self.proj)
+        g, before = self._put_re("grants.json", {"items": {"mail": {"state": "active", "title": "메일", "at": "x"}},
+                                              "folders": {fp: {"state": "active", "at": "x"}}})
+        with _deny_read_once(g) as hit:
+            rc, d, _ = self.run_cli("adopt")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
+        self._same(g, before)
+
+
 if __name__ == "__main__":
     unittest.main()

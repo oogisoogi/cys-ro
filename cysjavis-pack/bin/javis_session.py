@@ -27,7 +27,17 @@ import posixpath
 import re
 import shutil
 import sys
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1124 · 첫 형제 import)
 import time
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_seat.py:36).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 RESERVED_SENTINEL = "__CYS__RESERVED__"
 FIELDS = ("restore_pointer", "open_gates")
@@ -129,7 +139,15 @@ def _write_atomic(path, text):
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        # 끝내 거부 = 예외 그대로(cmd_ensure 는 rc 2 · adopt 는 예외) · 원래 파일 그대로 · 임시 파일 잔재 0
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class _FileLock:

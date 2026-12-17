@@ -140,6 +140,10 @@ def main():
               + [returned("master") + "\n" + ok_w])
     n, fr, j, logs, m = run(tmp, "r2", rounds, roles=("master", "worker"), revive_at={"worker": 5})
     check("R2 소진 뒤 늦게 살아난 역할은 fresh 하지 않는다(master 만)", fr == ["master"], "restore=%d fresh=%s" % (n, fr))
+    _w = (j or {}).get("roles", {}).get("worker") or {}
+    check("R2 늦은 부활은 채택(spawn 성공·좌석 결속)이 아니라 보류 late_revival — 임대·증거 경로 우회 없음(codex A-2R)",
+          _w.get("restore_held") == "late_revival" and not ((_w.get("stages") or {}).get("spawn") or {}).get("done") and "surface" not in _w,
+          {k: _w.get(k) for k in ("restore_held", "surface", "stages")})
     # R3 — (codex A-1R MAJOR 3) 능력 조회 불가(None) 는 옛 바이너리가 아니다 = 새 셈법(건너뜀 상한 = 보류)
     n, fr, j, logs, m = run(tmp, "r3", [skipped("master")], newbin=None)
     check("R3 능력 조회 불가 = 새 셈법(보류 · fresh 0)", fr == [] and held(j, "master"), "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))

@@ -21499,7 +21499,12 @@ fn hook_record_mission_with(
             };
             let step = mg::carry_step(rec, &ev);
             let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
-            if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
+            if let (mg::CarryStep::Follow { to }, Some(p), Some(r)) = (&step, &w.reserve_path, &w.reserve) {
+                // ★(codex A-2R MAJOR 1) 저장 전에 예약을 이 도착 대화에 결속 — 저장이 실패해 남아도 재시도는 같은 대화로만
+                if r.to_conversation.is_none() {
+                    let bound = mg::ReserveFacts { to_conversation: Some(to.clone()), ..r.clone() };
+                    let _ = cys::atomic_write_json(p, &bound);
+                }
                 consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
             }
             match &step {
@@ -26925,7 +26930,7 @@ impl CycleReserve {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
         let from_conversation = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten());
-        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation };
+        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation, to_conversation: None };
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -35581,7 +35586,7 @@ mod tests {
         let world = move |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
             seat_conversation: Ok(Some("c2".into())),
             lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: false, at: 1_010 }),
-            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()) }),
+            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()), to_conversation: None }),
             reserve_path: Some(rp2.clone()),
         };
         let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };

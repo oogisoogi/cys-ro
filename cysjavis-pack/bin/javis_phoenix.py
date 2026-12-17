@@ -4116,25 +4116,23 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             backoff = SPAWN_BACKOFF * min(attempt, SPAWN_RETRIES + 1)  # 회차마다 증가(경합 완화 · 상한)
             log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (need, attempt, backoff))
             time.sleep(backoff)
-    # ★(codex A-1R MAJOR 2) 운영 `cys restore` 는 역할 필터 없이 돈다 — 먼저 소진·건너뜀 상한으로 빠진 역할이 **다른 역할의 뒤 회차**에서 살아났을 수 있다.
-    #   새 대화로 내리거나 보류로 적기 **직전**에 최신 생존을 다시 보고, 살아난 좌석은 그대로 채택한다(새 대화 강등 0).
+    # ★(codex A-1R MAJOR 2 · A-2R MAJOR 2·3) 운영 `cys restore` 는 역할 필터 없이 돈다 — 먼저 소진·건너뜀 상한으로 빠진 역할이 **다른 역할의 뒤 회차**에서
+    #   살아났을 수 있다. 새 대화로 내리기 **직전** 최신 생존을 다시 보고, 살아난 좌석이 있으면 **새 대화 강등만 막는다**(보류 late_revival).
+    #   이 자리에서 채택(spawn 성공·재주입)은 하지 않는다 — 정상 채택 경로의 임대 판정·resume 모드·fresh 증거를 다시 만들지 않기 위해서다(A-2R).
+    #   대화 임대로 보류된 역할(session_lease_held)은 건드리지 않는다 · 마지막 회차 「기동 실패」 줄 역할은 살아난 것으로 보지 않는다(v115 A4).
     if (exhausted or skip_held) and not stub:
         _late = live_role_surfaces(socket)
         for _r in list(exhausted) + list(skip_held):
-            if _r in _failed_now:
-                continue  # 마지막 회차 출력에 그 역할 「기동 실패」 = 다른 경로가 만든 빈 좌석일 수 있다(루프 안 부활 판정과 같은 조건 · v115 A4)
+            if _r in _failed_now or _r in session_lease_held:
+                continue
             _alive = [x for x in _late.get(_r, []) if (not x["exited"]) and x.get("agent_alive") is True and x.get("seat") != "empty"]
             if not _alive:
                 continue
-            _ref = _alive[0]["surface"]
-            role_surface[_r] = _ref
-            j["roles"].setdefault(_r, {"stages": {}})["surface"] = _ref
-            j["roles"][_r]["expected_sid"] = entries.get(_r, {}).get("session_id", "")
-            for _k in ("fresh_expected", "fresh_reason", "fresh_fallback", "fresh_pre_dir", "fresh_pre_sids", "fresh_evidence", "poison_why"):
-                j["roles"][_r].pop(_k, None)
-            mark_stage(j, _r, "spawn", True, "cys restore → %s (소진·상한 뒤 다른 역할 회차에서 부활 · 늦은 채택)" % _ref)
-            jevent(j, _r, "spawn", "late_revival", "소진·상한 뒤 부활 관측 — 새 대화 강등 없이 채택(codex A-1R MAJOR 2)")
-            log("★늦은 부활 %s: %s — 새 대화로 내리지 않고 채택" % (_r, _ref))
+            j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "late_revival"
+            mark_stage(j, _r, "spawn", False,
+                       "복원 보류 — 소진·상한 뒤 다른 역할 회차에서 좌석이 살아남(%s) · 새 대화로 내리지 않음 · 채택·검증은 다음 실행" % _alive[0]["surface"])
+            jevent(j, _r, "spawn", "late_revival", "소진·상한 뒤 부활 관측 — 새 대화 강등 보류(codex A-1R MAJOR 2 · A-2R)")
+            log("★늦은 부활 %s: %s — 새 대화로 내리지 않음(보류 · 채택은 다음 실행)" % (_r, _alive[0]["surface"]))
             exhausted = [x for x in exhausted if x != _r]
             skip_held = [x for x in skip_held if x != _r]
     # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)

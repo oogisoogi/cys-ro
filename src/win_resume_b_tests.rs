@@ -90,12 +90,13 @@ fn b1_retype_branch_precedes_launch_failed() {
     assert!(body[retype..failed].contains("\"text\": send"), "다시 치는 글이 보낸 줄과 다르다(같은 --resume id 여야)");
 }
 
-/// B2 ⓑ 배선: 입력창 미도달 ∧ 에이전트 없음 = 기동 실패가 관문 보류(`claude_input_not_ready`)보다 **앞**.
+/// B2 ⓑ 배선: 입력창 미도달 ∧ 에이전트 없음 = 기동 실패가 관문 보류(`claude_input_not_ready_resumed`/`_fresh`)보다 **앞**.
 #[test]
 fn b2b_input_not_ready_without_agent_is_a_launch_failure() {
     let src = prod();
     let a = src.find("if !ready && surface_agent_alive(sid) == Some(false) {").expect("B2 ⓑ 갈래 없음");
-    let g = src.find("GATE_ID_INPUT_NOT_READY,\n").expect("관문 보류 귀결");
+    // 1.1.24(TICKET=cysr-1124-integ2-1217 · codex 3R): 관문 id 는 이어짐에 따라 고른다(input_not_ready_gate_id) — 같은 보류 귀결 자리.
+    let g = src.find("input_not_ready_gate_id(continued),\n").expect("관문 보류 귀결");
     assert!(a < g);
     assert!(src[a..g].contains("BootVerdict::LaunchFailed"));
 }

@@ -680,7 +680,12 @@ class BootstrapHealthStructure(unittest.TestCase):
         self.assertEqual(step.get("env"), {"BH_OUTCOME": "${{ steps.bootstrap_health.outcome }}"})
         self.assertIn('readm "$d/rc"', step["run"])
         self.assertIn('readm "$d/category"', step["run"])
-        names = [line.strip()[len("- name: "):] for line in read_text(WINDOWS_HEALTH).split("\n")
+        # 1.1.24(TICKET=cysr-1124-integ1-1217 · master#1ff2fffc): 잡이 셋으로 나뉘었다 — 「판정 뒤 차단 스텝 없음」 은 **같은 잡**(win-health)
+        #   안의 순서다. 다른 잡(win-health-cysd · win-health-verdict)은 앞 잡의 실패로 건너뛰어지지 않으므로 이 순서 규칙 밖이다.
+        text = read_text(WINDOWS_HEALTH)
+        cut = text.find("\n  win-health-cysd:")
+        main_job = text if cut < 0 else text[:cut]
+        names = [line.strip()[len("- name: "):] for line in main_job.split("\n")
                  if line.startswith("      - name: ")]
         at = names.index(BH_VERDICT)
         self.assertLess(names.index("결과 업로드 (기계 판독 JSON)"), at, "the verdict step comes after the artifact upload")

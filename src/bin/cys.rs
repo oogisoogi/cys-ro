@@ -26828,6 +26828,47 @@ impl Drop for InjectLock {
     }
 }
 
+/// ★A3(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2 ⓐ · N1·N2) 기계 순환 /clear 의 좌석별 1회용 예약 — `keep()` 하지 않고 버려지면
+/// (clear 가 확실히 안 들어간 갈래) 지운다. 내용 = {surface, boot_epoch(이 레인 데몬 표식), at(초)} · 대화 번호는 적지 않는다(N1 · 한 번 놓쳐도 다음 순환에서 붙음).
+struct CycleReserve {
+    path: Option<std::path::PathBuf>,
+}
+
+impl CycleReserve {
+    fn write(sid: u64) -> Self {
+        let socket = cys::socket_path();
+        let path = cys::lane::cycle_reserve_path(&socket, &sid.to_string());
+        let boot_epoch = std::fs::read(cys::lane::epoch_path(&socket))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["daemon_epoch"].as_f64());
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at };
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        match cys::atomic_write_json(&path, &facts) {
+            Ok(()) => Self { path: Some(path) },
+            Err(e) => {
+                eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
+                Self { path: None }
+            }
+        }
+    }
+
+    fn keep(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CycleReserve {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn run_cycle_agent(
     role: Option<String>,
     surface: Option<String>,
@@ -27227,6 +27268,10 @@ fn run_cycle_agent(
                 "[cycle] residual_window={:.1}s (검증자 allow→clear · 이 구간은 kill-switch 회수 불가)",
                 allow_at.elapsed().as_secs_f64()
             );
+            // ★A3(TICKET=cysr-1124-win-resume-A-1217 · 규칙 2 ⓐ · N1·N2) /clear 송신 **직전** 이 좌석의 1회용 순환 예약 — 임무 대장의 대화 칸이
+            //   이 기계 순환의 새 대화를 따라가게 하는 유일한 증거(사람 /clear 에는 없다). 효과 확인(statusline · rc=81) **앞**이라 윈에서도 선다.
+            //   clear 가 확실히 안 들어간 갈래(거부·0바이트)는 가드가 지운다 · 결과 불명·송신됨은 남긴다(훅이 300초 안에 쓰고 지운다).
+            let mut reserve = CycleReserve::write(sid);
             match request(
                 "surface.send_text",
                 json!({"surface_id": sid, "text": clear, "clear_first": true, "quiet": true, "refuse_on_approval": true}),
@@ -27238,6 +27283,7 @@ fn run_cycle_agent(
                     if r.get("submitted") == Some(&json!(false)) {
                         return Err(cycle_clear_refused_msg(&r));
                     }
+                    reserve.keep(); // ★A3 원자 송신 성공(제출 거부 아님) — 예약을 남긴다
                     // autopilot KEYS_SENT_MARKERS는 성공 응답 뒤에만 찍는다(송신 0건 오기록 금지).
                     eprintln!("[cycle 5/7] 입력 버퍼 정리 + '{clear}' (원자 송신)");
                 }
@@ -27277,11 +27323,13 @@ fn run_cycle_agent(
                             e
                         }
                     })?;
+                    reserve.keep(); // ★A3 3분할 폴백의 Return 까지 들어감
                 }
                 Err(e) => {
                     if is_write_outcome_unknown(&e) {
                         // ★(B-360 R2) never re-sent; the session_file check below sees a late landing
                         eprintln!("[cycle 5/7] '{clear}' outcome unknown (may still be typed — not re-sent) — the effect check decides");
+                        reserve.keep(); // ★A3 늦게 들어갈 수 있다 — 예약을 남긴다(쓰는 쪽 = 훅 · 300초 창)
                         clear_unknown = Some(e);
                     } else {
                         // ★(B-360 R2) zero bytes at the writer journal: the clear was never typed — the guard hears not_cleared
@@ -52494,6 +52542,22 @@ Check the spelling of the name, or if a path was included, verify that the path 
             "Return 타이핑 가드 거부가 사람 초안 토큰으로 접히지 않는다"
         );
         assert!(call.ends_with("}else{e}})?;"), "타이핑 가드 밖 오류는 원형대로 전파해야 한다");
+    }
+
+    /// ★A3(TICKET=cysr-1124-win-resume-A-1217 · N1·N2) 순환 예약은 /clear 원자 송신 **앞**에서 쓰고(효과 확인 rc=81 판정보다 앞),
+    /// 송신 성공·폴백 Return·결과 불명에서만 남긴다(그 밖 거부 = 가드 drop 이 지움).
+    #[test]
+    fn a3_cycle_reserve_is_written_before_the_clear_and_kept_only_when_it_may_land() {
+        let src = include_str!("cys.rs");
+        let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
+        let w = body.find("let mut reserve = CycleReserve::write(sid);").expect("예약 쓰기 없음");
+        let send = body.find("\"clear_first\": true").expect("원자 clear");
+        let unmeasurable = body.find("ClearEffect::Unmeasurable").expect("rc=81 판정");
+        assert!(w < send && send < unmeasurable, "예약이 clear 송신 앞·측정 불능 판정 앞이 아니다");
+        assert_eq!(body[w..unmeasurable].matches("reserve.keep();").count(), 3, "keep = 원자 성공·폴백 Return·결과 불명 셋");
+        let refused = body.find("return Err(cycle_clear_refused_msg(&r));").unwrap();
+        let keep1 = w + body[w..].find("reserve.keep();").unwrap();
+        assert!(refused < keep1, "제출 거부 앞에서 예약을 남겼다");
     }
 
     #[test]

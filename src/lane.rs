@@ -227,9 +227,33 @@ pub fn epoch_path(socket_path: &Path) -> PathBuf {
     epoch_path_in(&state_dir(), socket_path)
 }
 
+/// ★A3(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2 ⓐ · N1) 기계 순환 /clear 의 **좌석별** 1회용 예약 —
+/// `cycle-reserve-<lane>-<좌석>.json`(항상 레인 접미 · 대장과 다른 파일 = 대장 writer 단일 유지 · 워커 순환이 master 예약을 덮지 않는다).
+pub fn cycle_reserve_path_in(dir: &Path, socket_path: &Path, surface: &str) -> PathBuf {
+    let safe: String = surface.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    dir.join(format!("cycle-reserve-{}-{}.json", lane_key(socket_path), safe))
+}
+
+/// [`cycle_reserve_path_in`] + [`state_dir`].
+pub fn cycle_reserve_path(socket_path: &Path, surface: &str) -> PathBuf {
+    cycle_reserve_path_in(&state_dir(), socket_path, surface)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★A3(N1) 예약은 좌석마다 다른 파일 · 레인 접미 · 경로 문자 무해화.
+    #[test]
+    fn a3_cycle_reserve_path_is_per_seat_and_lane() {
+        let d = Path::new("/st");
+        let sock = Path::new("/x/cys.sock");
+        let a = cycle_reserve_path_in(d, sock, "12");
+        let b = cycle_reserve_path_in(d, sock, "13");
+        assert_ne!(a, b, "좌석이 달라도 같은 예약 파일(N1)");
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with(&format!("cycle-reserve-{}-", lane_key(sock))));
+        assert_eq!(cycle_reserve_path_in(d, sock, "../../etc").parent(), Some(d), "경로 탈출");
+    }
 
     // ── 아래 두 검체는 `cysd/delivery.rs` 에서 **코드와 함께 옮겨왔다**(B2-c e-1 · 단언 무변경).
     //    주체(sha1 슬러그·긴 경로 키)가 이 모듈로 이사했으므로 검체도 같이 온다.

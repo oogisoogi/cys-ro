@@ -4715,26 +4715,37 @@ class Preflight:
             # ★R5(리뷰 minor): 이 판독은 **시드 잠금을 쥔 채** 일어난다 — 무가드 `open` 이 FIFO 에서 막히면
             #   preflight --fix 가 잠금을 든 채로 영구 정지한다(같은 라운드가 시더에서 닫은 결함과 같은 계급).
             #   `_read_json_tolerant` 는 O_NONBLOCK + fstat 정규 재확인이라 막히지 않고, 판독 실패는 무쓰기 사유다.
-            data = _read_json_tolerant(config_path)
-            if not isinstance(data, dict):
-                return "판독/파싱 실패 — 거부(비정규 파일·손상·IO): %s" % config_path
-            pr = data.setdefault("projects", {}).setdefault(project_root, {})
-            ml = pr.setdefault("enabledMcpjsonServers", [])
-            changed = False
-            if name not in ml:
-                ml.append(name); changed = True
-            if set_trust and not pr.get("hasTrustDialogAccepted"):
-                pr["hasTrustDialogAccepted"] = True; changed = True
-            if not changed:
+            def attempt():
+                # 1124(master#f11b0f44): claude 가 늘 다시 쓰는 파일 — 되풀이마다 다시 읽고 우리 칸만 다시 합쳐 교체 1회
+                data = _read_json_tolerant(config_path)
+                if not isinstance(data, dict):
+                    return "판독/파싱 실패 — 거부(비정규 파일·손상·IO): %s" % config_path
+                pr = data.setdefault("projects", {}).setdefault(project_root, {})
+                ml = pr.setdefault("enabledMcpjsonServers", [])
+                changed = False
+                if name not in ml:
+                    ml.append(name); changed = True
+                if set_trust and not pr.get("hasTrustDialogAccepted"):
+                    pr["hasTrustDialogAccepted"] = True; changed = True
+                if not changed:
+                    return None
+                backup = config_path + ".bak-preflight"
+                if not os.path.exists(backup):
+                    shutil.copy2(config_path, backup)
+                tmp = config_path + ".tmp"
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(json.dumps(data, ensure_ascii=False, indent=2))
+                    os.replace(tmp, config_path)
+                except BaseException:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    raise
                 return None
-            backup = config_path + ".bak-preflight"
-            if not os.path.exists(backup):
-                shutil.copy2(config_path, backup)
-            tmp = config_path + ".tmp"
-            open(tmp, "w", encoding="utf-8").write(
-                json.dumps(data, ensure_ascii=False, indent=2))
-            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, config_path)   # 1124: 윈 일시 거부 되풀이(claude 가 늘 다시 쓰는 파일)
-            return None
+            rmw = getattr(_lock, "rmw_with_retry", None)
+            return rmw(attempt) if rmw is not None else attempt()   # 팩 스큐 = 되풀이 0
         finally:
             try:
                 lf.close()

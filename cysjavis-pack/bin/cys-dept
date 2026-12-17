@@ -93,6 +93,11 @@ fi
 # 값은 반드시 비어 있지 않아야 한다(CPython 은 빈 문자열을 '끔'으로 읽는다) — Rust 정본은
 # src/lib.rs ENV_PY_NO_BYTECODE, 대안(PYTHONPYCACHEPREFIX) 비교 근거도 그 주석에 있다.
 export PYTHONDONTWRITEBYTECODE=1
+# 1124(윈 원자 교체 일시 거부 되풀이): heredoc 파이썬이 형제 javis_lock 을 찾는 자리 = 이 스크립트 **실물**이 놓인 bin.
+#   ~/.local/bin/cys-dept 는 팩 bin 을 가리키는 심링크(javis_preflight C11b)라 링크를 끝까지 따라간다. 윈 = `pwd -W`
+#   (C:/… — 네이티브 파이썬이 읽는 꼴 · MSYS 는 env 값을 바꿔 주지 않는다). 못 찾으면 heredoc 은 os.replace 그대로(_lock=None).
+_cys_self="$0"; while [ -L "$_cys_self" ]; do _cys_l="$(readlink "$_cys_self")" || break; case "$_cys_l" in /*) _cys_self="$_cys_l" ;; *) _cys_self="$(dirname "$_cys_self")/$_cys_l" ;; esac; done
+export _CYS_DEPT_SELF_BIN="$(cd -P -- "$(dirname -- "$_cys_self")" 2>/dev/null && { pwd -W 2>/dev/null || pwd -P; })"
 
 # RC-4: 부서 소켓 규약 — Windows(MSYS/Git-Bash)는 named pipe `\\.\pipe\cys-dept-<n>`
 # (cysd가 CYS_SOCKET을 named pipe로 바인드·Rust cys::dept_socket_path와 정합), 그 외는 unix .sock.
@@ -629,6 +634,8 @@ USAGE
 #   0바이트 초기화만 stderr 로 알린다(목록 초기화 ≠ 부서 복구). stdout 무출력 — `$(reg_init; …)` 캡처 소비자가 있다.
 reg_init(){ [ -s "$REG" ] && return 0; mkdir -p "$(dirname "$REG")"; python3 - "$REG" <<'PY'
 import os,sys
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -646,7 +653,7 @@ try:
             tmp=p+'.tmp.%d'%os.getpid()         # 프로세스마다 새 파이썬 = pid 로 유일
             try:
                 with open(tmp,'w',encoding='utf-8') as f: f.write('{"depts":{}}\n'); f.flush(); os.fsync(f.fileno())
-                os.replace(tmp,p)
+                (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
             finally:
                 if os.path.exists(tmp): os.remove(tmp)
             if raw==b'':
@@ -711,6 +718,8 @@ dept_warn_unregistered_socks(){
 # temp+os.replace 원자 교체(읽는 쪽이 부분 파일을 보지 않음). macOS엔 flock(1) CLI가 없어 python fcntl 사용.
 reg_upsert(){ reject_slug_collision "$1"; reg_init; python3 - "$REG" "$1" "$2" "$3" <<'PY' || return $?
 import json,sys,os
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -741,12 +750,14 @@ try:
     e.update({'socket':s,'pack_dir':k,'role':'dept-master'})
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
 finally: _ulk(lf)
 PY
 }
 reg_remove(){ reg_init; python3 - "$REG" "$1" <<'PY' || return $?
 import json,sys,os
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -774,7 +785,7 @@ try:
     d.setdefault('depts',{}).pop(n,None)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
 finally: _ulk(lf)
 PY
 }
@@ -794,6 +805,8 @@ self_os_pid(){
 }
 reg_fence_close(){ reg_init; CYS_DEPT_EXPECT_GEN="${CYS_DEPT_EXPECT_GEN:-}" python3 - "$REG" "$1" "$2" <<'PY'
 import json,sys,os,time
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -852,7 +865,7 @@ try:
     e['closing']={'pid':int(me),'at':time.time()}
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
 finally: _ulk(lf)
 PY
 }
@@ -860,6 +873,8 @@ PY
 # reg_upsert 시그니처 불변(launch 회귀0) — ＋부서 자동화(cys-dept create)용 신설. flock RMW·원자교체.
 reg_set_meta(){ reg_init; python3 - "$REG" "$1" "$2" "$3" <<'PY' || return $?
 import json,sys,os
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -890,7 +905,7 @@ try:
     e['display_name']=disp; e['account']=acct   # mission_key는 예약시 원자기록(중복 set 제거)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
 finally: _ulk(lf)
 PY
 }
@@ -971,6 +986,8 @@ acl_migrate_owner(){
   # heredoc 관례는 이 파일 기존 형태(resolve_default_base)와 동일 — 닫는 `)` 는 PY 종단 뒤에 온다.
   out="$(python3 - "$f" 2>&1 <<'PY'
 import json,os,re,stat,sys,tempfile
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 p=sys.argv[1]
 try:
     with open(p,encoding="utf-8") as fh: text=fh.read()
@@ -1008,7 +1025,7 @@ try:
         fh.write(new); fh.flush(); os.fsync(fh.fileno())
     try: os.chmod(tmp, stat.S_IMODE(os.stat(p).st_mode))       # 원본 퍼미션 승계
     except OSError: pass
-    os.replace(tmp,p)                                          # 원자 교체
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이 · 원자 교체
 except Exception as e:
     try: os.unlink(tmp)
     except OSError: pass
@@ -1042,6 +1059,8 @@ seed_agents_account(){
   mkdir -p "$pk"
   python3 - "$src" "$pk/agents.json" "$acct_dir" <<'PY'
 import json,sys,os,re,shutil
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 src,dst,acct=sys.argv[1:4]
 d=json.load(open(src,encoding="utf-8"))                 # RC-6(T3): Windows cp1252 기본 회피(한글 UTF-8)
 claude=d.get("claude") or {}
@@ -1063,7 +1082,7 @@ if os.path.exists(dst) and open(dst,"rb").read()!=open(tmp,"rb").read():  # 0.15
     side,n=dst+".before-seed",1
     while os.path.lexists(side): n+=1; side="%s.before-seed.%d"%(dst,n)
     shutil.copy2(dst,side)
-os.replace(tmp,dst)
+(_lock.replace_with_retry if _lock is not None else os.replace)(tmp,dst)   # 1124: 윈 일시 거부 되풀이
 PY
 }
 
@@ -1107,6 +1126,8 @@ dept_seat_cwd(){
 # Python 실패를 조건식으로 소비해도 exit 12(판독 실패 · 1.1.8 병합: 우리 번호)는 삼킬 수 없게 이 RMW 경계에서 확정한다.
 reg_set_field(){ reg_init; python3 - "$REG" "$1" "$2" "$3" <<'PY' || { _rc=$?; [ "$_rc" != 12 ] || exit 12; return "$_rc"; }
 import json,sys,os
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -1135,7 +1156,7 @@ try:
     e[k]=v
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
 finally: _ulk(lf)
 PY
 }
@@ -1153,6 +1174,8 @@ reg_restamp(){
   local _rs_out
   _rs_out="$(reg_init; python3 - "$REG" "$1" "restamp:$2" "${3:-}" <<'PY' | tr -d '\r'
 import json,sys,os,time
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -1185,7 +1208,7 @@ def main():
         e['reserved_at']=time.time()
         tmp=p+'.tmp.%d'%os.getpid()
         with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp,p)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
         return "OK"
     finally: _ulk(lf)
 try: print(main())
@@ -2687,6 +2710,8 @@ PY
 team_intro_write(){  # $1=pack $2=name $3=b64
   python3 - "$1" "$2" "$3" <<'PY'
 import sys, os, json, base64, time
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 pack, name, b = sys.argv[1:4]
 try:
     d = json.loads(base64.urlsafe_b64decode(b.encode("ascii")).decode("utf-8"))
@@ -2704,7 +2729,7 @@ p = os.path.join(pack, "TEAM.md")
 tmp = p + ".tmp.%d" % os.getpid()
 with open(tmp, "w", encoding="utf-8", newline="\n") as f:
     f.write(body); f.flush(); os.fsync(f.fileno())
-os.replace(tmp, p)
+(_lock.replace_with_retry if _lock is not None else os.replace)(tmp, p)   # 1124: 윈 일시 거부 되풀이
 PY
 }
 
@@ -2744,6 +2769,8 @@ allocate_dept(){
     # 시나리오2: 레지스트리엔 빠졌어도 소켓을 점유 중인(죽어가는) 데몬 번호는 alive() probe로 skip.
     name=$(reg_init; python3 - "$REG" "$TEAM_B64" "$_tp_pack" "$_tp_state" "$_tp_acct" <<'PY'
 import json,sys,os,re,time,socket as S
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -2815,7 +2842,7 @@ try:
         depts[name]['team_proposal_id']=spec['id']
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
     print(name)
 finally: _ulk(lf)
 PY
@@ -3123,6 +3150,8 @@ PY
     #   근거와 남는 한계(윈도우 기본 실패 경로의 약 3초)는 dept_ready_secs·dept_reserve_grace 주석). 노브가 기본이면 종전 값 그대로다(25 · 명시한 낮은 값도 그대로). 파이썬 GRACE 판독부는 무변경.
     res=$(reg_init; CYS_GRACE="$(dept_reserve_grace)" python3 - "$REG" "$mkey" "$cwd" "$acctdir" <<'PY'
 import json,sys,os,re,time,socket as S
+try: sys.dont_write_bytecode=True; _b=os.environ.get("_CYS_DEPT_SELF_BIN"); (_b and _b not in sys.path and sys.path.append(_b)); import javis_lock as _lock   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
+except Exception: _lock=None
 try:
     import fcntl
     def _lk(f): fcntl.flock(f, fcntl.LOCK_EX)
@@ -3169,7 +3198,7 @@ try:
         e['reserved_at']=now; e['cwd']=cwd; e['account_dir']=acctdir
         tmp=p+'.tmp.%d'%os.getpid()
         with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp,p)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
         print("REUSE_DEAD "+n); sys.exit(0)
     # ★v113(2026-09-21 · 오너 결정): 구 live 부서 수 고정 상한(CYS_DEPT_CAP=8 · exit 8) 삭제 — 자원 게이트만 판정.
     # 신규 예약(lowest-unused·소켓 점유 번호 skip) — mission_key+reserved_at+메타 즉시 원자기록
@@ -3183,7 +3212,7 @@ try:
                  'gen':os.urandom(8).hex()}  # ★B11: 세대 ID(allocate 와 같은 규약)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp,p)
+    (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
     print("NEW "+name)
 finally: _ulk(lf)
 PY

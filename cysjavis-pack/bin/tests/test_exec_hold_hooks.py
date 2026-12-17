@@ -165,6 +165,81 @@ try:
     check("RED-S4 붙잡힌 cys 앞에서도 사용자의 옛 상태줄이 나온다", ok and out.strip() == b"PREV-LINE", repr((ok, out[:60])))
     check("CTL-S6 그때도 cys 는 풀린 뒤 입력 전문을 받는다(--quiet)",
           wait_got(d) == sl and launches(d) == ["usage-report-stdin --quiet"], repr(launches(d)))
+
+    # ── ★1.1.24 스스로 쉬기(master#fa13b858 · VERIFY C-2 의 1·7번): 2초를 넘기면 쉼 표지(지금+300초) · 쉬는 동안 cys 를 안 부른다 ──
+    # RED-R* = 쉬기 전(2초 상한만) 붉었던 행 · CTL-R* = 그때도 초록이던 행.
+    def rest_at(env):
+        try:
+            return int(read(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest")).strip() or b"0")
+        except ValueError:
+            return -1
+
+    def set_rest(env, v):
+        write(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest"), "%d\n" % v)
+
+    def timed(script, d, env, payload, **extra):
+        t = time.monotonic()
+        r = run(script, d, env, payload, **extra)
+        return r + (time.monotonic() - t,)
+
+    d, env = lab(root, "rest-hook")
+    t0 = int(time.time())
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev)
+    exp = rest_at(env)
+    check("RED-R1 붙잡혀 2초를 넘긴 훅이 쉼 표지를 남긴다(지금+300초)", ok and t0 + 295 <= exp <= int(time.time()) + 300, repr((ok, exp, t0)))
+    wait_got(d)
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev)
+    check("RED-R2 쉬는 동안 다음 훅은 cys 를 안 띄우고 곧바로 돌아온다", ok and rc == 0 and launches(d) == ["usage-event-stdin"] and sec < 1.5,
+          repr((ok, rc, launches(d), round(sec, 2))))
+    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl)
+    check("RED-R3 쉬는 동안 상태줄도 cys 를 안 띄운다(빈 줄)", ok and rc == 0 and out == b"" and launches(d) == ["usage-event-stdin"] and sec < 1.5,
+          repr((ok, out[:40], launches(d), round(sec, 2))))
+    ok, rc, out, sec = timed("cys-statusline.sh", d, env, sl, CYS_PREV_STATUSLINE="cat >/dev/null; echo PREV-LINE")
+    check("RED-R4 쉬는 동안 옛 상태줄은 그대로 나온다 · cys 는 안 띄움", ok and out.strip() == b"PREV-LINE" and launches(d) == ["usage-event-stdin"],
+          repr((ok, out[:40], launches(d))))
+
+    d, env = lab(root, "rest-sl")
+    ok, rc, out, _s = timed("cys-statusline.sh", d, env, sl)
+    check("RED-R5 상태줄이 2초를 넘겨도 쉼 표지를 남긴다", ok and rest_at(env) > int(time.time()), repr((ok, rest_at(env))))
+    wait_got(d)
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev)
+    check("RED-R6 상태줄이 남긴 쉼을 도구 훅도 따른다", ok and launches(d) == ["usage-report-stdin"] and sec < 1.5, repr((launches(d), round(sec, 2))))
+
+    d, env = lab(root, "rest-ok")
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    check("CTL-R7 정상 cys 면 쉼 표지를 안 남긴다", ok and wait_got(d) == ev and rest_at(env) == 0, repr((ok, rest_at(env))))
+    ok, rc, out, _s = timed("cys-statusline.sh", d, env, sl, HOLD="0", NOLINE="1")
+    check("CTL-R8 정상 cys 가 빈 줄을 내도 쉼 표지를 안 남긴다", ok and out == b"" and rest_at(env) == 0, repr((ok, out[:40], rest_at(env))))
+
+    d, env = lab(root, "rest-expired")
+    set_rest(env, int(time.time()) - 1)
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    check("CTL-R9 쉼이 끝났으면 다시 cys 를 부른다", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
+
+    d, env = lab(root, "rest-clock")
+    set_rest(env, int(time.time()) + 9 * 3600)
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    check("CTL-R10 만료가 300초보다 멀면(시계 되돌림) 무시하고 부른다", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
+
+    d, env = lab(root, "rest-garbage")
+    write(os.path.join(env["CYS_STATE_DIR"], "hook-cys-rest"), "x1\n")
+    ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+    check("CTL-R11 깨진 표지는 무시하고 부른다", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
+
+    d, env = lab(root, "rest-unwritable")
+    write(os.path.join(d, "afile"), "")
+    env["CYS_STATE_DIR"] = os.path.join(d, "afile", "state")  # 파일 밑 = 못 만든다
+    ok, rc, out, sec = timed("cys-hook.sh", d, env, ev)
+    check("CTL-R12 표지를 못 쓰면 종전대로(2초 남짓에 돌아옴 · exit 0 · stdout 0)", ok and rc == 0 and out == b"" and sec < 6, repr((ok, rc, out[:40], round(sec, 2))))
+
+    d, env = lab(root, "rest-nomsys")
+    if not REAL_MSYS:
+        os.remove(os.path.join(d, "bin", "cygpath"))
+        set_rest(env, int(time.time()) + 200)
+        ok, rc, out, _s = timed("cys-hook.sh", d, env, ev, HOLD="0")
+        check("CTL-R13 윈(Git Bash) 밖에서는 쉼 표지를 안 본다(맥·리눅스 종전)", ok and wait_got(d) == ev and launches(d) == ["usage-event-stdin"], repr(launches(d)))
+        ok, rc, out, _s = timed("cys-statusline.sh", d, env, sl, HOLD="0")
+        check("CTL-R14 윈 밖 상태줄도 종전(사람용 글)", ok and out.startswith(b"CYS-LINE"), repr(out[:40]))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

@@ -39,7 +39,19 @@ if [ -n "$IN" ] && command -v cys >/dev/null 2>&1; then
     #   이 줄이 끝나지 않아 도구 호출 앞·뒤마다 Claude Code 기본 시한(600초)까지 섰다. 넘으면 훅만 먼저 돌아가고 cys 는 뒤에 남아
     #   풀릴 때 입력 전문을 받는다(관측이라 순서가 늦어도 된다). 끝나면 echo 가 곧바로 깨운다 — 평소 더 기다리지 않는다.
     #   뒤로 보낸 쪽은 훅의 stdout·stderr 를 쥐지 않는다(쥐면 훅이 끝나도 Claude Code 가 기다린다).
-    { ( printf '%s' "$IN" | cys usage-event-stdin >/dev/null; echo ) </dev/null 2>/dev/null & } | IFS= read -t 2 -r _
+    # ★1.1.24 스스로 쉬기(master#fa13b858 · VERIFY C-2 의 1번): 2초를 넘기면 이 PC 의 쉼 표지에 「지금+300초」 를 남기고 그때까지 cys 를
+    #   안 부른다 — 붙잡힌 동안 AI 가 계속 일하며 도구마다 cys 를 새로 띄워 창이 쌓였다(모형 17 → 878). 좌석 여럿이 한 표지를 본다 ·
+    #   상태줄도 같은 표지를 보고 쓴다. 만료가 300초보다 멀면(시계 되돌림) 무시 · 표지를 못 쓰면 종전대로(매번 2초) · 정상 때 비용 = 파일 읽기 하나.
+    _rf="${CYS_STATE_DIR:-$HOME/.cys/state}/hook-cys-rest"; _n=$(date +%s 2>/dev/null); _e=
+    [ -r "$_rf" ] && read -r _e < "$_rf" 2>/dev/null
+    case "$_e$_n" in *[!0-9]*) _e= ;; esac
+    if [ -n "$_e" ] && [ -n "$_n" ] && [ "$_n" -lt "$_e" ] && [ "$_e" -le $((_n + 300)) ]; then
+      : # 쉬는 중 — 이번 도구 기록은 남기지 않는다(사용량 통계·실시간 알림용 · 배달·승인에는 안 쓴다)
+    else
+      { ( printf '%s' "$IN" | cys usage-event-stdin >/dev/null; echo ) </dev/null 2>/dev/null & } |
+        { IFS= read -t 2 -r _ || { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s\n' "$((_n + 300))" > "$_rf"; } 2>/dev/null; }; }
+      # 위 read 는 echo(끝 표지) 한 줄을 받으면 성공 — 못 받으면 2초가 지난 것이다(bash 3.2 는 시한과 끝을 종료 값으로 못 가른다).
+    fi
   else
     printf '%s' "$IN" | cys usage-event-stdin >/dev/null 2>&1
   fi

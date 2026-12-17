@@ -45,7 +45,13 @@ impl Rig {
         }
         let daemon = Daemon::new(root.join("run/cysd.sock"));
         assert_eq!(relax_flag(), relax, "시험 전제: 격리한 갱신 설정을 읽는다");
-        Rig { root, daemon, id: format!("xh24-{tag}"), saved, _env: env }
+        let id = format!("xh24-{tag}");
+        // ★Q3(master#34d9675b): 막기 대상 = 내장 잡 id+명령 일치 — 시험 잡은 `cys` 가 든 이름일 때 내장 잡으로 등록해 대역한다.
+        if tag.contains("cys") {
+            TEST_GUARDED.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
+        }
+        HELD_TOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+        Rig { root, daemon, id, saved, _env: env }
     }
 
     /// 시작을 한 줄 남기고 `go` 가 생길 때까지 안 끝나는 셸 명령.
@@ -92,6 +98,41 @@ impl Rig {
     fn release(&self) {
         std::fs::write(self.root.join("go"), b"").unwrap();
     }
+
+    /// 마지막 발화가 `age` 초 전이었던 것으로 놓고 틱 본문을 한 번 돌린다.
+    fn tick_at_age(&self, age: i64) {
+        let t = now_epoch() as i64 - age;
+        mem_record(&self.id, t);
+        std::fs::write(state_path(&self.daemon), json!({"last_fired": {self.id.as_str(): t}}).to_string()).unwrap();
+        scheduler_tick(&self.daemon);
+    }
+
+    /// 자리가 놓일 때까지(셸을 거둔 뒤 놓는다 — ps 의 「끝남」 보다 조금 늦다).
+    async fn wait_slot_free(&self) {
+        let t = Instant::now();
+        while ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&self.id) {
+            assert!(t.elapsed() < GUARD, "자리가 놓이지 않음");
+            breathe().await;
+        }
+    }
+
+    /// `fast` 표지가 없으면 0.4초 걸리는 회차(느림 문턱은 시험에서 0.2초).
+    fn paced_job(&self) {
+        let cmd = format!("echo $$ >> '{0}/starts'; [ -e '{0}/fast' ] || sleep 0.4; echo done", self.root.display());
+        self.job(json!({"id": self.id, "every_minutes": 1, "action": "command", "command": cmd}));
+    }
+
+    /// 회차 하나를 띄우고 끝날 때까지.
+    async fn one_round(&self, age: i64, want: usize) {
+        self.tick_at_age(age);
+        assert_eq!(self.wait_starts(want, GUARD).await, want, "회차 {want} 이 떠야 한다");
+        self.wait_all_gone().await;
+        self.wait_slot_free().await;
+    }
+
+    fn events(&self, name: &str) -> usize {
+        self.daemon.bus.tail(5000).iter().filter(|e| e["name"] == name).count()
+    }
 }
 
 impl Drop for Rig {
@@ -102,6 +143,11 @@ impl Drop for Rig {
             std::thread::sleep(Duration::from_millis(20));
         }
         run_ledger().set_on(false);
+        TEST_GUARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| !i.starts_with("xh24-"));
+        *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        PACE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        HELD_TOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::env::remove_var("CYS_SCHED_BACKOFF");
         for (k, v) in &self.saved {
             match v {
                 Some(v) => std::env::set_var(k, v),
@@ -308,4 +354,147 @@ async fn new_skip_is_told_once_and_stays_due() {
         scheduler_tick(&r.daemon);
         r.wait_starts(2, Duration::from_millis(500)).await;
     }
+}
+
+// ── ★1.1.24 범위 넓힘(master#fa13b858 · #34d9675b · VERIFY C): 대상 좁히기 · 간격 벌리기 · 실행 중 붙잡힘 알림 ─────────────
+
+/// Q3: 내장 잡 id 를 쓰더라도 명령을 고친 잡(= 사용자 몫)은 명령에 `cys` 가 들어도 지금처럼 겹쳐 돈다.
+#[tokio::test]
+async fn red_edited_builtin_with_cys_text_keeps_overlapping() {
+    let mut r = Rig::new("user2", false);
+    r.id = "cycle-autopilot-tick".into();
+    let cmd = format!("{}; : cys", r.stuck_cmd());
+    r.job(json!({"id": r.id, "every_minutes": 1, "action": "command", "command": cmd}));
+    r.due_tick();
+    assert_eq!(r.wait_starts(1, GUARD).await, 1);
+    r.due_tick();
+    assert_eq!(r.wait_starts(2, GUARD).await, 2, "내장 정의와 명령이 다른 잡까지 막았다(글자 `cys` 로 골랐다)");
+}
+
+/// 대조: 코드 정의 그대로인 내장 잡은 막는다(실제 정의 글자 · 대역 등록 없음).
+#[test]
+fn ctl_guarded_is_exactly_the_builtin_definition() {
+    let mut seen = 0;
+    for j in builtin_jobs() {
+        let job: Job = serde_json::from_value(j.clone()).expect("내장 잡 꼴");
+        if job.command.is_none() && job.text_command.is_none() {
+            assert!(!guarded(&job), "셸을 안 띄우는 내장 잡 {} 이 대상이다", job.id);
+            continue;
+        }
+        seen += 1;
+        assert!(guarded(&job), "내장 잡 {} 이 대상이 아니다", job.id);
+        let mut edited = job.clone();
+        edited.command = edited.command.map(|c| format!("{c} "));
+        edited.text_command = edited.text_command.map(|c| format!("{c} "));
+        assert!(!guarded(&edited), "명령을 고친 {} 까지 대상이다", job.id);
+    }
+    assert!(seen >= 10, "시험 전제: 셸을 띄우는 내장 잡을 충분히 봤다({seen})");
+    let user: Job = serde_json::from_value(json!({"id": "my-job", "every_minutes": 1, "action": "command", "command": "cys list"})).unwrap();
+    assert!(!guarded(&user), "사용자 잡이 대상이다");
+}
+
+#[test]
+fn new_widened_minutes_ladder() {
+    let got: Vec<(u64, u32, u64)> = [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (1, 9), (5, 2), (5, 3), (5, 4), (10, 9), (360, 9), (0, 9)]
+        .iter()
+        .map(|&(e, s)| (e, s, widened_minutes(e, s)))
+        .collect();
+    let want = vec![(1, 0, 1), (1, 1, 1), (1, 2, 2), (1, 3, 5), (1, 4, 10), (1, 9, 10), (5, 2, 5), (5, 3, 5), (5, 4, 10), (10, 9, 10), (360, 9, 360), (0, 9, 0)];
+    assert_eq!(got, want, "두 번 잇달아 느릴 때부터 2→5→10분 · 원래보다 짧게 안 함 · 꺼진 잡 그대로");
+}
+
+/// 두 번 잇달아 20초(시험 0.2초)를 넘기면 1분 잡이 2분 간격이 된다.
+#[tokio::test]
+async fn red_two_slow_rounds_widen_the_interval() {
+    let r = Rig::new("cys-wide", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    r.tick_at_age(70);
+    assert_eq!(r.wait_starts(3, SETTLE).await, 2, "두 번 잇달아 느렸는데 1분 만에 또 띄웠다(벌리지 않음)");
+    r.tick_at_age(130);
+    assert_eq!(r.wait_starts(3, GUARD).await, 3, "2분이 지났는데 안 띄웠다");
+}
+
+/// 대조: 한 번만 느리면 벌리지 않는다(Q2 = 두 번 잇달아).
+#[tokio::test]
+async fn ctl_one_slow_round_keeps_the_interval() {
+    let r = Rig::new("cys-once", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.tick_at_age(70);
+    assert_eq!(r.wait_starts(2, GUARD).await, 2, "한 번 느렸다고 벌렸다");
+}
+
+/// 한 번 제때 끝나면 바로 원래 간격.
+#[tokio::test]
+async fn new_fast_round_resets_the_interval() {
+    let r = Rig::new("cys-reset", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    std::fs::write(r.root.join("fast"), b"").unwrap();
+    r.one_round(130, 3).await;
+    r.tick_at_age(70);
+    assert_eq!(r.wait_starts(4, GUARD).await, 4, "제때 끝났는데 벌린 간격이 남았다");
+}
+
+/// 깃발 `CYS_SCHED_BACKOFF=0` = 벌리기만 끔(겹침 막기는 그대로).
+#[tokio::test]
+async fn new_backoff_flag_off_keeps_the_interval() {
+    let r = Rig::new("cys-boff", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_millis(200), Duration::from_secs(600)));
+    r.paced_job();
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    std::env::set_var("CYS_SCHED_BACKOFF", "0");
+    r.tick_at_age(70);
+    assert_eq!(r.wait_starts(3, GUARD).await, 3, "깃발을 껐는데 벌렸다");
+}
+
+/// 1분 잡의 회차가 붙잡힘 문턱(시험 0.3초)을 넘기면 `schedule.held` 1건 · 풀리면 `schedule.released` 1건.
+#[tokio::test]
+async fn red_held_one_minute_round_is_told_once_then_released() {
+    let r = Rig::new("cys-held", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_secs(20), Duration::from_millis(300)));
+    r.command_job();
+    r.due_tick();
+    assert_eq!(r.wait_starts(1, GUARD).await, 1);
+    std::thread::sleep(Duration::from_millis(400));
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 1, "붙잡힘 알림은 1건");
+    assert_eq!(r.events("schedule.released"), 0);
+    r.release();
+    r.wait_all_gone().await;
+    r.wait_slot_free().await;
+    scheduler_tick(&r.daemon);
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.released"), 1, "풀림 알림은 1건");
+    assert_eq!(r.events("schedule.held"), 1);
+}
+
+/// 대조: 1분 잡이 아니면 오래 걸려도 알리지 않는다(10분 잡은 원래 20초를 넘기기도 한다).
+#[tokio::test]
+async fn ctl_slow_non_one_minute_round_is_not_told() {
+    let r = Rig::new("cys-ten", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_secs(20), Duration::from_millis(300)));
+    r.job(json!({"id": r.id, "every_minutes": 10, "action": "command", "command": r.stuck_cmd()}));
+    r.due_tick();
+    assert_eq!(r.wait_starts(1, GUARD).await, 1);
+    std::thread::sleep(Duration::from_millis(400));
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 0, "10분 잡에 붙잡힘 알림");
+}
+
+#[test]
+fn new_held_secs_rule() {
+    let h = Duration::from_secs(60);
+    assert_eq!(held_secs(None, h, None), None);
+    assert_eq!(held_secs(Some(Duration::from_secs(59)), h, None), None);
+    assert_eq!(held_secs(Some(Duration::from_secs(61)), h, None), Some(61));
+    assert_eq!(held_secs(Some(Duration::from_secs(5)), h, Some(25)), Some(25), "두 번 잇달아 느림");
 }

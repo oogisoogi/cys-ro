@@ -3822,6 +3822,23 @@ fn push_onboard_notice(app: &AppHandle, kind: &'static str, message: String) {
 /// hang-watch 안내 kind — 프런트 `showOnboardNotice` 가 같은 문자열로 분기한다(배선 핀 `hang_watch_is_wired_at_boot_chain`).
 const HANG_WATCH_KIND: &str = "hang-watch";
 
+/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 2번): 데몬 사건 → hang-watch 안내(순수).
+/// `schedule.held`(1분 잡 회차가 안 끝남) = 띄울 문구 · `schedule.released` = 걷기 · 그 밖·깃발 끔(`CYS_HANG_WATCH=0`) = None.
+/// 문구는 hang-watch 와 같은 함수 — 초만 데몬이 잰 값.
+fn schedule_hold_notice(ev: &Value, on: bool) -> Option<Option<String>> {
+    if !on {
+        return None;
+    }
+    match ev["name"].as_str()? {
+        "schedule.held" => {
+            let secs = ev["payload"]["secs"].as_u64().unwrap_or(60);
+            Some(Some(hangwatch::message(hangwatch::Site { id: "running", after: std::time::Duration::from_secs(secs) })))
+        }
+        "schedule.released" => Some(None),
+        _ => None,
+    }
+}
+
 /// hang-watch 안내 걷기 — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
 fn clear_hang_watch_notice(app: &AppHandle) {
     if let Ok(mut v) = ONBOARD_NOTICES.lock() {
@@ -7129,6 +7146,12 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                             if let Some(obj) = v.as_object_mut() {
                                 obj.insert("socket_slug".into(), json!(slug));
                                 obj.insert("source_socket".into(), json!(source_socket));
+                            }
+                            // ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 붙잡힘 = hang-watch 와 같은 안내(kind·문구) · cys.exe 를 안 띄우는 길.
+                            match schedule_hold_notice(&v, hangwatch::enabled()) {
+                                Some(Some(msg)) => push_onboard_notice(&app, HANG_WATCH_KIND, msg),
+                                Some(None) => clear_hang_watch_notice(&app),
+                                None => {}
                             }
                             let _ = app.emit("daemon-event", v);
                         }
@@ -11973,6 +11996,25 @@ exit 0
             .unwrap_or_else(|e| panic!("resetconfirm.ts 를 읽지 못했다({}): {e}", ui.display()));
         let want = format!("export const BOOT_GATE_REFUSAL_LEAD = \"{BOOT_GATE_REFUSAL_LEAD}\";");
         assert!(ui_src.contains(&want), "프런트 거부 머리 문구가 백엔드와 다르다 — 기대: {want}");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 붙잡힘 사건 → hang-watch 와 같은 kind·문구 · 풀림 → 걷기 · 그 밖 무시 · 깃발 끔 = 무시.
+    #[test]
+    fn schedule_hold_event_maps_to_the_hang_watch_notice() {
+        let held = json!({"type": "event", "name": "schedule.held", "payload": {"secs": 75}});
+        let msg = schedule_hold_notice(&held, true).expect("붙잡힘 사건").expect("띄울 문구");
+        assert_eq!(msg, hangwatch::message(hangwatch::Site { id: "running", after: std::time::Duration::from_secs(75) }), "hang-watch 와 같은 문구");
+        assert!(msg.contains("75초째"));
+        assert_eq!(schedule_hold_notice(&json!({"name": "schedule.released", "payload": {}}), true), Some(None), "풀림 = 걷기");
+        assert_eq!(schedule_hold_notice(&json!({"name": "schedule.skipped", "payload": {}}), true), None);
+        assert_eq!(schedule_hold_notice(&held, false), None, "CYS_HANG_WATCH=0 = 종전");
+        // 배선: 사건 전달 고리에서 같은 kind 로 띄우고 같은 걷기를 부른다.
+        let src = include_str!("main.rs");
+        let fwd = &src[src.find("fn spawn_event_forwarder(").expect("forwarder")..];
+        let fwd = &fwd[..fwd.find("\n}\n").expect("끝")];
+        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, HANG_WATCH_KIND, msg)", "clear_hang_watch_notice(&app)"] {
+            assert!(fwd.contains(needle), "사건 전달 고리에 {needle} 없음");
+        }
     }
 
     #[test]

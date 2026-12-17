@@ -489,23 +489,26 @@ def _state_lock():  # yield = 잠금을 실제로 쥐었는가(1124 fix2 · 못 
 
 
 @contextlib.contextmanager
-def _item_lock(rid, bypass=False):
+def _item_lock(rid, bypass=False, wait=None):
     """같은 rid 항목 파일의 읽기-고치기-쓰기 직렬화(1124 fix2 F1) — yield = 잠금을 실제로 쥐었는가.
 
     항목 생성은 os.link 원자 생성이라 잠금이 필요 없지만, 결정(_decide)·만료(sweep)·배달 플래그 병합
     (_item_merge_write)은 다시 읽고 고쳐 쓴다. 윈 교체 되풀이(≈3초)가 잠금 밖에서 돌면 그 사이 남이 쓴 결정을
     늦게 덮는다(검증 F1: 오너 approve 가 pending 으로 되돌아감). 원자 mkdir 잠금(_state_lock 과 같은 기구)을
-    상한 ITEM_LOCK_WAIT_S 로 잡고, 못 잡으면 경고 1줄 뒤 무락 진행 — 그때 호출자는 되풀이 0 으로 쓴다."""
+    상한 ITEM_LOCK_WAIT_S 로 잡고, 못 잡으면 경고 1줄 뒤 무락 진행 — 그때 호출자는 되풀이 0 으로 쓴다.
+    wait=0.0 = 바쁘면 바로 False(경고 없음) — state 잠금을 쥔 채 부르는 만료 sweep 용(보유 시간을 늘리지 않게)."""
     lk = None
     if not _NO_WRITE:
         try:
             from javis_wakeup import _FileLock as _WkLock
             name = os.path.basename(_item_file(rid, bypass)) + ".lock"
-            lk = _WkLock(os.path.join(ITEM_LOCKS_DIR, name), timeout=ITEM_LOCK_WAIT_S, stale_sec=30.0)
+            lk = _WkLock(os.path.join(ITEM_LOCKS_DIR, name),
+                         timeout=ITEM_LOCK_WAIT_S if wait is None else wait, stale_sec=30.0)
             lk.__enter__()
         except Exception as e:  # noqa: BLE001 — import 실패·타임아웃 전부 무락 진행(되풀이 0)
             lk = None
-            sys.stderr.write("[approval-queue] item 잠금 획득 실패 — 무락·되풀이 0 진행: %s\n" % e)
+            if wait is None:
+                sys.stderr.write("[approval-queue] item 잠금 획득 실패 — 무락·되풀이 0 진행: %s\n" % e)
     try:
         yield lk is not None
     finally:
@@ -1601,7 +1604,12 @@ def _plan_tick(state, fp, items):
             born = it.get("created_epoch") or 0
             if not (born and _epoch() - born > ttl):
                 continue
-            with _item_lock(it["request_id"], bool(it.get("bypass"))) as locked:
+            # 1124 fix2(codex r1 BLOCK): 이 sweep 은 state 잠금 안이다 — item 잠금을 기다리거나 교체를 되풀이하면 state 보유가
+            #   5초 상한을 넘어 다른 호출이 무락 저장으로 떨어지고 이 쪽의 늦은 state 교체가 그것을 덮는다. 그래서 바쁜 항목은
+            #   이번 tick 에 건너뛰고(만료는 멱등 — 다음 tick 이 이어받음) 쓰기는 되풀이 0.
+            with _item_lock(it["request_id"], bool(it.get("bypass")), wait=0.0) as locked:
+                if not locked:
+                    continue
                 cur, _e = _item_read(it["request_id"], bool(it.get("bypass")))
                 if cur is None or cur.get("state") != "pending":
                     # 스캔 이후 누가 승인·거부했다 — 만료로 덮지 않는다(결정 보존).
@@ -1609,7 +1617,11 @@ def _plan_tick(state, fp, items):
                         items[key] = cur
                     continue
                 cur.update({"state": "expired", "decided_at": _now(), "decided_epoch": _epoch()})
-                _item_write(cur, retry=locked)
+                try:
+                    _item_write(cur, retry=False)
+                except OSError:
+                    continue                    # 이번 tick 미기록(원본 pending 그대로) — 다음 tick 이 다시 만료시킨다
+
             items[key] = cur
             _ledger_append({"event": "expired", "request_id": cur["request_id"],
                             "decided_epoch": cur["decided_epoch"],
@@ -1695,7 +1707,8 @@ def _retention_sweep(state, items, ttl):
     marker_ttl = MARKER_TTL_DAYS * 86400
     for pat in (".digest-sent-*", "digest-*.md", "*.tmp.*", "*.corrupt-*", "*.lock.stale.*"):
         for p in glob.glob(os.path.join(APPROVALS_DIR, pat)) + \
-                glob.glob(os.path.join(ITEMS_DIR, pat)):
+                glob.glob(os.path.join(ITEMS_DIR, pat)) + \
+                glob.glob(os.path.join(ITEM_LOCKS_DIR, pat)):   # 1124 fix2: rid 잠금의 stale 회수 잔재
             with contextlib.suppress(OSError):
                 age = time.time() - os.path.getmtime(p)
                 limit = 3600 if ".tmp." in os.path.basename(p) else marker_ttl

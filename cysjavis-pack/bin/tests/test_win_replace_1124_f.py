@@ -231,13 +231,13 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
         return argparse.Namespace(request_id=self.RID, by=by, reason=None)
 
     def _race(self, first, sibling_state):
-        """first() 의 첫 교체를 1회 거부 · 되풀이 sleep 동안 형제 결정 스레드 → (first 결과, 형제 rc, inj)."""
+        """first() 의 첫 교체를 1회 거부 · 되풀이 sleep 동안 형제 결정 스레드 → (first 결과, 형제 rc, inj).
+        stdout/stderr 바꾸기는 주 스레드에서 형제 스레드가 끝날 때까지 한 번만(스레드에서 전역을 바꾸지 않는다)."""
         import threading
         box = {}
 
         def sibling():
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                box["rc"] = self.Q._decide(self._decide_args("sibling"), sibling_state, sibling_state)
+            box["rc"] = self.Q._decide(self._decide_args("sibling"), sibling_state, sibling_state)
 
         th = threading.Thread(target=sibling)
         inj = _Inject(1, lambda d: d == self.item_path)
@@ -247,11 +247,12 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
                 th.start()
                 th.join(1.0)          # 잠금이 없으면 형제가 이 사이에 쓰고 끝난다
 
-        with inj.on():
-            with mock.patch.object(javis_lock, "_sleep", sleep_hook):
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with inj.on():
+                with mock.patch.object(javis_lock, "_sleep", sleep_hook):
                     res = first()
-            th.join(10.0)
+                th.join(10.0)
+        self.assertFalse(th.is_alive(), "형제 스레드가 끝나지 않았다")
         return res, box.get("rc"), inj
 
     def _item(self):
@@ -275,9 +276,9 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
         self.assertEqual(self._item()["state"], decided[0]["event"])     # 원장 = 파일
 
     def test_f1_lock_degraded_means_single_replace(self):
-        lock = os.path.join(self.Q.ITEM_LOCKS_DIR, os.path.basename(self.item_path) + ".lock")
+        lock = os.path.join(self.Q.APPROVALS_DIR, "item-locks", os.path.basename(self.item_path) + ".lock")
         os.makedirs(lock)                                                 # 남이 쥔 채(신선 · stale 아님)
-        with mock.patch.object(self.Q, "ITEM_LOCK_WAIT_S", 0.1):
+        with mock.patch.object(self.Q, "ITEM_LOCK_WAIT_S", 0.1, create=True):   # create = 고치기 전 코드에서도 행동으로 붉게
             with _Inject(1, lambda d: d == self.item_path).on() as inj:
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     with self.assertRaises(PermissionError):
@@ -288,12 +289,42 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
 
     def test_f6_state_lock_degraded_means_single_replace(self):
         os.makedirs(self.Q.STATE_PATH + ".lock", exist_ok=True)
-        with mock.patch.object(self.Q, "STATE_LOCK_WAIT_S", 0.1):
+        with mock.patch.object(self.Q, "STATE_LOCK_WAIT_S", 0.1, create=True):
             with _Inject(1, lambda d: d == self.Q.STATE_PATH).on() as inj:
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(PermissionError):
                         self.Q._state_update(lambda st: None)
         self.assertEqual(len(inj.hits), 1)
+
+    def _make_expirable(self):
+        with open(self.item_path, encoding="utf-8") as f:
+            it = json.load(f)
+        it["created_epoch"] = 1                                           # TTL 훨씬 지남
+        with open(self.item_path, "w", encoding="utf-8") as f:
+            json.dump(it, f)
+
+    def test_sweep_skips_busy_item_without_waiting(self):
+        """codex r1 BLOCK: 만료 sweep 은 state 잠금 안 — 바쁜 항목의 item 잠금을 기다리지 않고 다음 tick 으로 넘긴다."""
+        import time
+        self._make_expirable()
+        os.makedirs(os.path.join(self.Q.APPROVALS_DIR, "item-locks",
+                                 os.path.basename(self.item_path) + ".lock"))
+        t0 = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.Q._maintenance()
+        self.assertLess(time.monotonic() - t0, 2.0)                     # 5초 대기 없음
+        self.assertEqual(self._item()["state"], "pending")              # 이번 tick 은 건너뜀
+
+    def test_sweep_write_no_retry_and_not_fatal(self):
+        self._make_expirable()
+        with _Inject(1, lambda d: d == self.item_path).on() as inj:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.Q._maintenance()                                     # 예외로 끝나지 않는다
+        self.assertEqual(len(inj.hits), 1)                                # state 잠금 안 = 되풀이 0
+        self.assertEqual(self._item()["state"], "pending")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.Q._maintenance()                                         # 다음 tick 이 만료시킨다
+        self.assertEqual(self._item()["state"], "expired")
 
     def test_lock_wait_exceeds_retry_sum(self):
         total = sum(javis_lock.WIN_REPLACE_DELAYS_S)

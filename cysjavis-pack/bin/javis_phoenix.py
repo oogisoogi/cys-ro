@@ -2370,14 +2370,16 @@ def breaker_check_and_record(socket):
             attempts = []
     attempts = [t for t in attempts if now - t <= BREAKER_T]  # 창 밖 제거
     attempts.append(now)
-    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T})
+    # ★1124 fix2(codex r1 MAJOR): restore(lease 안)과 deploy(잠금 없음)가 같은 breaker.json 을 RMW 한다 — 공용 잠금이 없으므로
+    #   윈 되풀이(≈3초)로 늦게 성공한 쓰기가 그 사이 다른 쪽이 센 시도를 지우지 않게 종전 1회 교체.
+    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T}, retry=False)
     return (len(attempts) >= BREAKER_N, attempts)
 
 
 def breaker_reset(socket):
     p = breaker_file(socket)
     if os.path.exists(p):
-        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T})
+        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T}, retry=False)   # 1124 fix2: 위와 같은 이유
 
 
 # ★R4-2(TICKET=restore-impl-A2-2): 같은 부트 세대(epoch) 안 역할별 재스폰 상한.

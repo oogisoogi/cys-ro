@@ -374,6 +374,26 @@ class F_TaskWlockDegradedNoRetry(_Base):
             T._write_json_atomic(self.p, {"id": "T1", "status": "done"})
         self.assertEqual(len(self.calls), 3)
 
+    def test_degraded_in_other_thread_does_not_leak(self):
+        """codex r1 MINOR: 한 스레드의 무락 구간이 다른 스레드의 잠금 쥔 쓰기에서 되풀이를 끄지 않는다."""
+        import threading
+        os.makedirs(T._wlock_dir("T2"))                       # T2 는 남이 쥔 채 → 그 스레드는 무락
+        entered, release = threading.Event(), threading.Event()
+
+        def other():
+            with T._wlock("T2", timeout=0.05):              # stderr 에 「무락 진행」 경고 1줄(정상)
+                entered.set()
+                release.wait(10)
+        th = threading.Thread(target=other)
+        th.start()
+        self.addCleanup(th.join, 10)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(10))
+        self.inject(2)
+        with T._wlock("T1", timeout=0.1):
+            T._write_json_atomic(self.p, {"id": "T1", "status": "done"})
+        self.assertEqual(len(self.calls), 3)                   # 전역 계수였다면 1(되풀이 꺼짐)
+
     def test_wlock_default_wait_exceeds_retry_sum(self):
         import inspect
         dflt = inspect.signature(T._wlock).parameters["timeout"].default

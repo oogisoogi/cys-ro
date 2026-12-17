@@ -339,7 +339,7 @@ class Q_PhoenixDeptRosterLateRetry(_Inject):
         holder = open(os.path.join(self.home, "dept.lock"), "a+")
         self.addCleanup(holder.close)
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)      # 남이 쥔 채
-        with mock.patch.object(self.P, "ROSTER_LOCK_WAIT_S", 0.1):
+        with mock.patch.object(self.P, "ROSTER_LOCK_WAIT_S", 0.1, create=True):   # create = 고치기 전 코드에서도 행동으로 붉게
             with self._arm(1):
                 with self.assertRaises(PermissionError):
                     self._quiet_tombstone("a")
@@ -351,6 +351,17 @@ class Q_PhoenixDeptRosterLateRetry(_Inject):
             self._quiet_tombstone("a")
         self.assertEqual(self._read()["tombstones"], ["a"])
         self.assertEqual(len(self.calls), 3)
+
+    def test_breaker_record_is_single_replace(self):
+        """codex r1 MAJOR: breaker.json 은 restore(lease)·deploy(잠금 없음)가 함께 RMW — 공용 잠금이 없으니 되풀이 0."""
+        bp = self.P.breaker_file("s")
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        with open(bp, "w", encoding="utf-8") as f:
+            json.dump({"attempts": []}, f)
+        with self._arm(1):
+            with self.assertRaises(PermissionError):
+                self.P.breaker_check_and_record("s")
+        self.assertEqual(len(self.calls), 1)                  # 고치기 전 윈 = 2(늦은 성공)
 
     def test_f3_roster_lock_wait_exceeds_retry_sum(self):
         self.assertGreater(self.P.ROSTER_LOCK_WAIT_S, sum(self.L.WIN_REPLACE_DELAYS_S) + 1.0)

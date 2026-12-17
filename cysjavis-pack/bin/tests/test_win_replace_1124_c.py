@@ -363,6 +363,25 @@ class Q_PhoenixDeptRosterLateRetry(_Inject):
                 self.P.breaker_check_and_record("s")
         self.assertEqual(len(self.calls), 1)                  # 고치기 전 윈 = 2(늦은 성공)
 
+    def test_fix3_roster_lock_wait_is_wall_clock(self):
+        """fix3 ③(검증2 잔가지 3): 대기 상한은 횟수(100×0.05)가 아니라 시각 — 잠이 늘어지면(맥 실측 17.4초) 부르는 쪽 20초에 닿았다."""
+        if self.P.IS_WINDOWS:
+            self.skipTest("fcntl 전용 보유 흉내")
+        import fcntl
+        import time as _t
+        holder = open(os.path.join(self.home, "dept.lock"), "a+")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        real_sleep = _t.sleep
+        with mock.patch.object(self.P, "ROSTER_LOCK_WAIT_S", 0.5), \
+                mock.patch.object(self.P.time, "sleep", lambda d: real_sleep(d * 4)):   # 잠이 4배로 늘어지는 기계
+            t0 = _t.monotonic()
+            h = self.P._acquire_roster_lock("s", "dept")
+            took = _t.monotonic() - t0
+        self.P._release_lease(h)
+        self.assertFalse(self.P._roster_lock_held(h))
+        self.assertLess(took, 1.2, took)                          # 고치기 전 = 10회×0.2 = 2.0초
+
     def test_f3_roster_lock_wait_exceeds_retry_sum(self):
         self.assertGreater(self.P.ROSTER_LOCK_WAIT_S, sum(self.L.WIN_REPLACE_DELAYS_S) + 1.0)
 

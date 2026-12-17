@@ -1711,14 +1711,17 @@ def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
     desired/dept 를 RMW 하면 lost update 가 난다 — `<phoenix_home>/<tag>.lock` 에 비차단 배타 락을 tries×sleep
     동안 재시도해 직렬화한다. ★D2(W5): unix flock·Windows msvcrt 통합(_try_lock_nb) — 과거 Windows fail-open
     (P1-8)을 제거. 끝내 못 잡거나 락 기구 미가용이면 fail-open(핸들 보유·경고) — 무한 블록/행 금지. 반환 handle|None."""
-    if tries is None:
-        tries = int(round(ROSTER_LOCK_WAIT_S / sleep))
+    # 1124 fix3 ③(검증2 잔가지 3): 상한은 **시각**(time.monotonic) — 종전 횟수(100×0.05)는 잠이 늘어지면 길어졌다(맥 실측 17.4초 ·
+    #   부르는 쪽 javis_dept_request 제한 20초에 근접). tries 를 넘기면 종전 횟수 기준(명시 호출부용).
+    deadline = time.monotonic() + ROSTER_LOCK_WAIT_S if tries is None else None
     try:
         p = os.path.join(phoenix_home(socket), "%s.lock" % tag)
         f = open(p, "a+", encoding="utf-8")  # 무truncate·생성·byte0 락 대상(Windows msvcrt 영역 일치)
     except Exception:
         return None
-    for _ in range(max(1, tries)):
+    n = 0
+    while True:
+        n += 1
         r = _try_lock_nb(f)
         if r is True:
             f._cys_locked = True
@@ -1726,7 +1729,9 @@ def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
         if r is None:
             f._cys_locked = False
             return f  # 락 기구 미가용 → fail-open(가용성)
-        time.sleep(sleep)  # r is False(다른 보유) → 재시도
+        if (time.monotonic() >= deadline) if deadline is not None else (n >= max(1, tries)):
+            break
+        time.sleep(sleep if deadline is None else max(0.0, min(sleep, deadline - time.monotonic())))  # r is False → 재시도
     log("★P1-7: roster RMW lock(%s) 확보 실패(경합 지속) — fail-open 진행(가용성 · 쓰기는 되풀이 0)." % tag)
     f._cys_locked = False
     return f  # 못 잡아도 핸들 보유(fail-open·무한 블록 금지)

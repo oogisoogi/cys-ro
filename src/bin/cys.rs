@@ -21503,7 +21503,11 @@ fn hook_record_mission_with(
                 // ★(codex A-2R MAJOR 1) 저장 전에 예약을 이 도착 대화에 결속 — 저장이 실패해 남아도 재시도는 같은 대화로만
                 if r.to_conversation.is_none() {
                     let bound = mg::ReserveFacts { to_conversation: Some(to.clone()), ..r.clone() };
-                    let _ = cys::atomic_write_json(p, &bound);
+                    if cys::atomic_write_json(p, &bound).is_err() {
+                        // ★(codex A-3R MAJOR 1) 결속을 못 적었으면 미결속 예약을 남기지 않는다(대장 저장도 실패하면 뒤 사람 /clear 를 따라갈 수 있다) —
+                        //   이번 Follow 는 그대로 쓰되, 저장 실패 때 재시도 증거는 버린다(거짓 거절 쪽).
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
                 consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
             }

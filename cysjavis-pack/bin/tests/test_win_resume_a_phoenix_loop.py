@@ -141,9 +141,17 @@ def main():
     n, fr, j, logs, m = run(tmp, "r2", rounds, roles=("master", "worker"), revive_at={"worker": 5})
     check("R2 소진 뒤 늦게 살아난 역할은 fresh 하지 않는다(master 만)", fr == ["master"], "restore=%d fresh=%s" % (n, fr))
     _w = (j or {}).get("roles", {}).get("worker") or {}
-    check("R2 늦은 부활은 채택(spawn 성공·좌석 결속)이 아니라 보류 late_revival — 임대·증거 경로 우회 없음(codex A-2R)",
-          _w.get("restore_held") == "late_revival" and not ((_w.get("stages") or {}).get("spawn") or {}).get("done") and "surface" not in _w,
+    check("R2 늦은 부활은 정상 관측 경로로 채택(spawn 완료·좌석 결속 · 다음 단계 검증으로 이어짐 · codex A-3R MAJOR 3)",
+          ((_w.get("stages") or {}).get("spawn") or {}).get("done") is True and _w.get("surface") == "surface:75",
           {k: _w.get(k) for k in ("restore_held", "surface", "stages")})
+    # R4 — (codex A-3R MAJOR 2) 소진 뒤 다른 역할 회차에서 대화 임대 판정 불가로 보류된 역할은 새 대화로 내리지 않는다
+    held_w = "· worker: 대화 abc 작성자 생존 판정 불가(probe:x) — 띄우지 않음"
+    rounds = ([skipped("master") + "\n" + returned("worker")] * 2 + [returned("master") + "\n" + returned("worker")] * 2
+              + [returned("master") + "\n" + held_w])
+    n, fr, j, logs, m = run(tmp, "r4", rounds, roles=("master", "worker"))
+    check("R4 소진 뒤 임대 보류 역할은 강등하지 않는다(fresh master 만)", fr == ["master"]
+          and (((j or {}).get("roles", {}).get("worker") or {}).get("restore_held") or "").startswith("liveness_unknown"),
+          "fresh=%s held=%s" % (fr, ((j or {}).get("roles", {}).get("worker") or {}).get("restore_held")))
     # R3 — (codex A-1R MAJOR 3) 능력 조회 불가(None) 는 옛 바이너리가 아니다 = 새 셈법(건너뜀 상한 = 보류)
     n, fr, j, logs, m = run(tmp, "r3", [skipped("master")], newbin=None)
     check("R3 능력 조회 불가 = 새 셈법(보류 · fresh 0)", fr == [] and held(j, "master"), "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))

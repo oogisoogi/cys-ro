@@ -155,6 +155,10 @@ if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
 import javis_scrub  # ★G2: 원장·항목 기록 직전 비밀 마스킹(형제 모듈 — 부재 시 즉시 실패)
+try:
+    import javis_lock as _lock   # 1124: 원자 교체의 윈 일시 거부 되풀이(replace_with_retry) — 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 _ROOT_FROM_ENV = bool((os.environ.get("JAVIS_ROOT") or "").strip())
 ROOT = (os.environ.get("JAVIS_ROOT") or "").strip() or os.getcwd()
@@ -324,11 +328,16 @@ def _write_json_atomic(path, obj):
         return                                  # R5c — JAVIS_ROOT 미설정 시 cwd 무오염
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = "%s.tmp.%s.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)                      # 교체 실패 = 원본 그대로 · .tmp 잔재 0 · 예외는 그대로 올린다
+        raise
 
 
 def _read_json(path):
@@ -2292,11 +2301,16 @@ def _write_digest_file(date, body):
             os.chmod(path, 0o644)
     # 본문은 마크다운(JSON 아님)이라 `_write_json_atomic` 대신 동형 temp+os.replace 를 쓴다.
     tmp = "%s.tmp.%s.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(body)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)                      # 교체 실패 = 원본 그대로 · .tmp 잔재 0 · 예외는 그대로 올린다
+        raise
     with contextlib.suppress(OSError):
         os.chmod(path, 0o444)
     return path

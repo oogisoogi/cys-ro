@@ -21480,6 +21480,7 @@ fn hook_record_mission_with(
     //   증거로만 열린다(기계 유래 프롬프트에서도 돈다 · 임무·출처·시각은 바꾸지 않는다). 판정 = mission_gate::carry_step(순수).
     let mut read_anoms: Vec<(String, String)> = read_anomalies.to_vec();
     let mut carried_changed = false;
+    let mut consume_reserve: Option<std::path::PathBuf> = None;
     let mut ledger = ledger;
     if let (Some(evf), mg::LedgerRead::Ok(rec)) = (carry.evidence, &ledger) {
         if mg::carry_needs_evidence(rec, &surface, boot_epoch, carry.conversation) {
@@ -21499,7 +21500,7 @@ fn hook_record_mission_with(
             let step = mg::carry_step(rec, &ev);
             let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
             if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
-                let _ = std::fs::remove_file(p); // 1회용 예약 — 쓰는 즉시 지운다
+                consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
             }
             match &step {
                 mg::CarryStep::Follow { to } => notes.push(format!("임무 대장 대화 칸 = 기계 순환 새 대화({to})")),
@@ -21550,8 +21551,13 @@ fn hook_record_mission_with(
         mg::stamp_carry_fields(r, plan_wrote, owner, prompt, carry.conversation, carry.role, now);
     }
     if let Some(rec) = out {
-        if let Err(e) = cys::atomic_write_json(mission_p, &rec) {
-            notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향"));
+        match cys::atomic_write_json(mission_p, &rec) {
+            Ok(()) => {
+                if let Some(p) = consume_reserve.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            Err(e) => notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향 · 순환 예약은 남김(다음 훅이 다시 따라간다)")),
         }
     }
     MissionRecord { decision, notes }
@@ -26917,7 +26923,9 @@ impl CycleReserve {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["daemon_epoch"].as_f64());
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at };
+        // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
+        let from_conversation = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten());
+        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation };
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -35550,6 +35558,42 @@ mod tests {
         let refused: Vec<_> = v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carry_refused").collect();
         assert_eq!(refused.len(), 1, "같은 거절이 프롬프트마다 쌓였다(N6): {refused:?}");
         assert!(refused[0]["detail"].as_str().unwrap().contains("role_mismatch"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★(codex A-1R MAJOR 4) 기계 순환 따라가기 — 순환 예약은 대장 저장이 **성공한 뒤에만** 지운다(저장 실패 = 예약 남음 → 다음 훅이 다시 따라감).
+    #[cfg(unix)]
+    #[test]
+    fn a4_follow_consumes_the_reserve_only_after_the_ledger_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (td, mission, epoch) = mission_fixture("a4m4");
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        let mut rec = cys::mission_gate::build_record(Some("일"), "prompt", "r", &here, 1.0, Some(1725400000.5), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("c1".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let rdir = td.join("rsv");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let rp = rdir.join("r.json");
+        std::fs::write(&rp, b"{}").unwrap();
+        let rp2 = rp.clone();
+        let world = move |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("c2".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: false, at: 1_010 }),
+            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()) }),
+            reserve_path: Some(rp2.clone()),
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("c2"), role: "master", evidence: Some(&world) };
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o555)).unwrap(); // 대장 쓰기 실패
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(rp.exists(), "대장 저장 실패인데 예약을 지웠다");
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c1"));
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c2"), "다음 훅이 다시 따라가지 않았다");
+        assert!(!rp.exists(), "저장 성공 뒤 예약이 남았다");
         let _ = std::fs::remove_dir_all(&td);
     }
 

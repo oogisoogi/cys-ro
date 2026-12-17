@@ -2081,6 +2081,10 @@ pub struct ReserveFacts {
     pub surface: String,
     pub boot_epoch: Option<f64>,
     pub at: u64,
+    /// ★(codex A-1R MAJOR 1) 순환 /clear **직전** 이 좌석 claude 가 쥔 대화(임대 · statusline 아님) — 대장 대화가 이것과 같을 때만 따라간다
+    /// (사람 /clear 로 끊긴 뒤의 기계 순환이 옛 임무를 새 대화로 잇지 못하게). 못 읽었으면 None = 따라가지 않음.
+    #[serde(default)]
+    pub from_conversation: Option<String>,
 }
 
 /// ★A4 `carried[]` 보존 상한(최근 것부터 남긴다).
@@ -2149,7 +2153,8 @@ pub fn carry_step(rec: &LedgerRecord, ev: &CarryEvidence) -> CarryStep {
             return CarryStep::Stay;
         }
         let (Some(r), Some(l)) = (ev.reserve, ev.lease) else { return CarryStep::Stay };
-        let reserve_here = r.surface == ev.surface && r.boot_epoch == ev.boot_epoch;
+        let reserve_here = r.surface == ev.surface && r.boot_epoch == ev.boot_epoch
+            && r.from_conversation.as_deref().and_then(norm_conversation).as_deref() == Some(rc.as_str());
         let in_window = l.at >= r.at && l.at - r.at <= CYCLE_RESERVE_WINDOW_SECS;
         return if reserve_here && in_window && seat_has_sess { CarryStep::Follow { to: s } } else { CarryStep::Stay };
     }
@@ -2582,7 +2587,12 @@ pub fn record_fold_from_origin(
     }
 
     // ── 4. 선언 감지 → 임무 추출 ───────────────────────────────────────────────────
-    let ex = extract_mission(prompt);
+    let mut ex = extract_mission(prompt);
+    // ★(TICKET=cysr-1124-win-resume-A-1217 · codex A-1R MINOR · §0-C ② 문안) 오너의 짧은 말(부호 뗀 잔여 1~2자 — 「그만.」·「멈춰!」)은 **임무를 바꾸지 않는다**
+    //   (이어받기 보류 표지만 · 훅 `stamp_carry_fields`). 종전엔 부호 포함 3자라 「그만.」 자체가 새 임무로 적혔다 — 「그만」 과 같게 맞춘다.
+    if ex.mission.is_some() && carry_hold_wanted(prompt) {
+        ex = MissionExtract { mission: None, reason: format!("짧은 정지 말(부호 뗀 잔여 1~2자) — 임무 아님 · 이어받기 보류 표지({})", ex.reason) };
+    }
     if crate::declaration::detect(prompt).fire() {
         // 선언 = 세션 재개장. 잔여문이 없으면 **명시적으로 mission=null 을 박아** 직전 세션의
         // 임무가 새 부팅으로 새어 들어오지 않게 한다.
@@ -3714,8 +3724,15 @@ mod win_resume_a2_tests {
         ] {
             assert_eq!(carry_hold_wanted(p), want, "{p:?}");
         }
-        // 임무 추출 자체는 무변경(「그만.」 은 3자 = 임무 · 같은 데몬 안 동작 그대로)
+        // 임무 추출 함수 자체는 무변경 · 대장 기록 폴드는 짧은 정지 말을 임무로 적지 않는다(codex A-1R MINOR · §0-C 문안 「임무를 바꾸지 않되」)
         assert_eq!(extract_mission("그만.").mission.as_deref(), Some("그만."));
+        let o = OriginVerdict { machine: false, layer: None, reason: String::new(), anomalies: Vec::new() };
+        for p in ["그만.", "멈춰!", "그만"] {
+            let d = record_fold_from_origin(p, &o, &LedgerRead::Absent, &[]);
+            assert!(matches!(d.plan, LedgerPlan::AnomaliesOnly), "{p:?} 가 임무를 바꿨다: {:?}", d.plan);
+        }
+        let d = record_fold_from_origin("그만해", &o, &LedgerRead::Absent, &[]);
+        assert!(matches!(d.plan, LedgerPlan::Write { mission: Some(_), .. }), "3자 정지 말은 종전처럼 임무");
     }
 
     fn rec(mission: Option<&str>) -> LedgerRecord {
@@ -3833,7 +3850,7 @@ mod win_resume_a4_tests {
         w.lease = Some(LeaseFacts { via_restore_here: false, at: 1_010 });
         assert_eq!(step(&base(), &w, "7", 5.0, "c2", "master", 200.0), CarryStep::Stay, "R6 예약 없음");
         assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c2", "master", 200.0), CarryStep::Refuse("conversation_mismatch"), "R6 재시작 뒤");
-        w.reserve = Some(ReserveFacts { surface: "7".into(), boot_epoch: Some(5.0), at: 1_000 });
+        w.reserve = Some(ReserveFacts { surface: "7".into(), boot_epoch: Some(5.0), at: 1_000, from_conversation: Some("c1".into()) });
         let st = step(&base(), &w, "7", 5.0, "c2", "master", 200.0);
         assert_eq!(st, CarryStep::Follow { to: "c2".into() }, "R6b 기계 순환");
         let ev = CarryEvidence { surface: "7", boot_epoch: Some(5.0), session_id: Some("c2"), role: "master", seat_conversation: &w.seat,
@@ -3853,13 +3870,19 @@ mod win_resume_a4_tests {
         let mk = |rs: &str, ra: u64, la: u64, seat: &str| W {
             seat: Ok(Some(seat.into())),
             lease: Some(LeaseFacts { via_restore_here: false, at: la }),
-            reserve: Some(ReserveFacts { surface: rs.into(), boot_epoch: Some(5.0), at: ra }),
+            reserve: Some(ReserveFacts { surface: rs.into(), boot_epoch: Some(5.0), at: ra, from_conversation: Some("c1".into()) }),
         };
         assert_eq!(step(&base(), &mk("8", 1_000, 1_010, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "N1 다른 좌석 예약");
         assert_eq!(step(&base(), &mk("7", 1_000, 1_300, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Follow { to: "c2".into() }, "300초 경계 안");
         assert_eq!(step(&base(), &mk("7", 1_000, 1_301, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "301초 = 만료");
         assert_eq!(step(&base(), &mk("7", 1_000, 999, "c2"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "예약보다 먼저 생긴 임대");
         assert_eq!(step(&base(), &mk("7", 1_000, 1_010, "c1"), "7", 5.0, "c2", "master", 0.0), CarryStep::Stay, "F3 좌석 claude 대화 ≠ 훅 대화");
+        // ★codex A-1R MAJOR 1: 대장 c1 → 사람 /clear c2 → 기계 순환 c3 = 예약의 출발 대화(c2) ≠ 대장(c1) → 따라가지 않음 · 출발 대화 모름도 따라가지 않음
+        let mut w = mk("7", 1_000, 1_010, "c3");
+        w.reserve.as_mut().unwrap().from_conversation = Some("c2".into());
+        assert_eq!(step(&base(), &w, "7", 5.0, "c3", "master", 0.0), CarryStep::Stay, "사람 /clear 뒤의 기계 순환이 옛 임무를 이었다");
+        w.reserve.as_mut().unwrap().from_conversation = None;
+        assert_eq!(step(&base(), &w, "7", 5.0, "c3", "master", 0.0), CarryStep::Stay);
     }
 
     #[test]

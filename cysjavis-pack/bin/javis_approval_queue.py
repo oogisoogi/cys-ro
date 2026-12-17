@@ -496,8 +496,11 @@ def _item_lock(rid, bypass=False, wait=None):
     (_item_merge_write)은 다시 읽고 고쳐 쓴다. 윈 교체 되풀이(≈3초)가 잠금 밖에서 돌면 그 사이 남이 쓴 결정을
     늦게 덮는다(검증 F1: 오너 approve 가 pending 으로 되돌아감). 원자 mkdir 잠금(_state_lock 과 같은 기구)을
     상한 ITEM_LOCK_WAIT_S 로 잡고, 못 잡으면 경고 1줄 뒤 무락 진행 — 그때 호출자는 되풀이 0 으로 쓴다.
-    wait=0.0 = 바쁘면 바로 False(경고 없음) — state 잠금을 쥔 채 부르는 만료 sweep 용(보유 시간을 늘리지 않게)."""
+    wait=0.0 = state 잠금을 쥔 채 부르는 만료 sweep 용(보유 시간을 늘리지 않게) — 남이 쥔 채(바쁨 = TimeoutError)면
+    None(호출자는 이번 tick 건너뜀) · 그 밖 획득 오류(import·권한·폴더 생성 실패 = 영구일 수 있음)는 경고 뒤 False
+    (무락·되풀이 0 으로 진행 — 매 tick 건너뛰어 만료가 영영 안 되는 길을 막는다 · codex r2 MAJOR)."""
     lk = None
+    busy = False
     if not _NO_WRITE:
         try:
             from javis_wakeup import _FileLock as _WkLock
@@ -507,10 +510,11 @@ def _item_lock(rid, bypass=False, wait=None):
             lk.__enter__()
         except Exception as e:  # noqa: BLE001 — import 실패·타임아웃 전부 무락 진행(되풀이 0)
             lk = None
-            if wait is None:
+            busy = (wait is not None and isinstance(e, TimeoutError))
+            if not busy:
                 sys.stderr.write("[approval-queue] item 잠금 획득 실패 — 무락·되풀이 0 진행: %s\n" % e)
     try:
-        yield lk is not None
+        yield None if busy else (lk is not None)
     finally:
         if lk is not None:
             with contextlib.suppress(Exception):
@@ -1595,8 +1599,9 @@ def _plan_tick(state, fp, items):
     #   남은 만료분은 다음 tick 이 이어받는다(멱등 — 만료는 조건이지 사건이 아니다).
     sweep_max = _int_env("JAVIS_APPROVAL_SWEEP_MAX", SWEEP_MAX_DEFAULT) or SWEEP_MAX_DEFAULT
     if ttl > 0:
+        tried = 0   # 1124 fix2(codex r2 BLOCK): 상한은 성공 건수가 아니라 「만료 시도」 수로 — 바쁨·실패로 건너뛴 항목도 센다
         for key, it in list(items.items()):
-            if plan["expired"] >= sweep_max:
+            if plan["expired"] >= sweep_max or tried >= sweep_max:
                 plan["sweep_capped"] = True
                 break
             if it.get("state") != "pending":
@@ -1607,8 +1612,9 @@ def _plan_tick(state, fp, items):
             # 1124 fix2(codex r1 BLOCK): 이 sweep 은 state 잠금 안이다 — item 잠금을 기다리거나 교체를 되풀이하면 state 보유가
             #   5초 상한을 넘어 다른 호출이 무락 저장으로 떨어지고 이 쪽의 늦은 state 교체가 그것을 덮는다. 그래서 바쁜 항목은
             #   이번 tick 에 건너뛰고(만료는 멱등 — 다음 tick 이 이어받음) 쓰기는 되풀이 0.
+            tried += 1
             with _item_lock(it["request_id"], bool(it.get("bypass")), wait=0.0) as locked:
-                if not locked:
+                if locked is None:              # 남이 쥔 채 = 이번 tick 건너뜀(그 쪽이 결정·병합 중)
                     continue
                 cur, _e = _item_read(it["request_id"], bool(it.get("bypass")))
                 if cur is None or cur.get("state") != "pending":

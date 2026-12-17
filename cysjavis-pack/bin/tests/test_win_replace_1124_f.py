@@ -326,6 +326,38 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
             self.Q._maintenance()                                         # 다음 tick 이 만료시킨다
         self.assertEqual(self._item()["state"], "expired")
 
+    def test_sweep_cap_counts_skipped_busy_items(self):
+        """codex r2 BLOCK: 바쁜 항목으로 건너뛴 것도 sweep 상한(JAVIS_APPROVAL_SWEEP_MAX)에 센다 — state 잠금 안 O(N) 막기."""
+        Q = self.Q
+        rids = ["req-1124f-cap-%d" % i for i in range(5)]
+        for r in rids:
+            it = Q._new_item(r, "approval", "worker-t", "info", "normal", None, "cap", "test")
+            it["created_epoch"] = 1
+            ok, p = Q._item_claim(it)
+            self.assertTrue(ok)
+            os.makedirs(os.path.join(Q.APPROVALS_DIR, "item-locks", os.path.basename(p) + ".lock"))
+        calls = []
+        real = Q._item_lock
+
+        def spy(rid, bypass=False, wait=None):
+            calls.append(rid)
+            return real(rid, bypass, wait)
+        with mock.patch.dict(os.environ, {"JAVIS_APPROVAL_SWEEP_MAX": "2"}), \
+                mock.patch.object(Q, "_item_lock", spy), contextlib.redirect_stderr(io.StringIO()):
+            Q._maintenance()
+        self.assertLessEqual(len(calls), 2, calls)                        # 고치기 전 = 바쁜 5개 전부 시도
+
+    def test_sweep_lock_error_not_busy_still_expires(self):
+        """codex r2 MAJOR: 바쁨이 아닌 잠금 획득 오류(폴더 생성 실패 등)는 건너뛰지 않고 무락·되풀이 0 으로 만료한다."""
+        self._make_expirable()
+        locks = os.path.join(self.Q.APPROVALS_DIR, "item-locks")
+        with open(locks, "w") as f:                                       # 폴더 자리에 파일 = 잠금 만들기 영구 실패
+            f.write("x")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.Q._maintenance()
+        self.assertEqual(self._item()["state"], "expired")               # 고치기 전 = 매 tick 건너뛰어 pending 그대로
+        self.assertIn("item 잠금 획득 실패", err.getvalue())
+
     def test_lock_wait_exceeds_retry_sum(self):
         total = sum(javis_lock.WIN_REPLACE_DELAYS_S)
         self.assertGreater(self.Q.ITEM_LOCK_WAIT_S, total + 1.0)

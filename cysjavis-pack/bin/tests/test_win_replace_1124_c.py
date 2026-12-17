@@ -263,5 +263,111 @@ class S_SessionMacPath(S_SessionWriteAtomic):
         pass
 
 
+# ─────────── Q: fix2(TICKET=cysr-1124-win-replace-fix2-1217 · 검증 F2) — 부서 명부의 늦은 되풀이가 묘비를 지우는가 ───────────
+class Q_PhoenixDeptRosterLateRetry(_Inject):
+    """A = 부서 명부 관측·영속(dept.lock 안 RMW) · B = `phoenix tombstone --dept`(형제 · 스레드).
+    A 의 첫 교체가 거부돼 되풀이 sleep 에 든 순간 B 를 띄우고 1초까지 기다린다. B 가 잠금 없이(또는 대기 상한
+    2.0초 < 되풀이 합 3.05초로 fail-open 해) 먼저 묘비를 쓰면 A 의 늦은 성공이 그 묘비를 지운다(고치기 전 = 붉음)."""
+
+    def setUp(self):
+        super().setUp()
+        self.P = javis_phoenix
+        self.home = self.tmp
+        self.path = os.path.join(self.home, "dept_roster.json")
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"roster": {"a": {}}, "tombstones": []}, f)
+        for name, val in (("phoenix_home", lambda s: self.home),
+                          ("discover_depts", lambda: {"b_from_A": {}}),
+                          ("log", lambda *a, **k: None),
+                          ("_emit_evt", lambda *a, **k: None)):
+            pt = mock.patch.object(self.P, name, val)
+            pt.start()
+            self.addCleanup(pt.stop)
+
+    def _read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _tomb_args(self, name):
+        import argparse
+        return argparse.Namespace(socket="s", dept=True, role=name, remove=False)
+
+    def _quiet_tombstone(self, name):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.P.cmd_tombstone(self._tomb_args(name))
+
+    _B_SCRIPT = (
+        "import sys, json, io, contextlib, argparse\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import javis_phoenix as P\n"
+        "P.phoenix_home = lambda s: sys.argv[2]\n"
+        "P.log = lambda *a, **k: None\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        "    P.cmd_tombstone(argparse.Namespace(socket='s', dept=True, role='a', remove=False))\n"
+        "print('B_DONE')\n")
+
+    def test_f2_late_roster_write_keeps_concurrent_tombstone(self):
+        # B = 다른 프로세스(임시 파일 이름이 pid 별이라 같은 프로세스 스레드로는 흉내가 어긋난다)
+        import subprocess
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "CMUX_"))}
+        box = {}
+
+        def sleep_hook(s):
+            if "p" not in box:
+                box["p"] = subprocess.Popen([sys.executable, "-I", "-c", self._B_SCRIPT, BIN, self.home],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                try:
+                    box["p"].wait(1.5)    # 잠금이 없으면 B 가 이 사이에 묘비를 쓰고 끝난다
+                except subprocess.TimeoutExpired:
+                    pass
+
+        with self._arm(1):
+            self.L._sleep = sleep_hook
+            self.P.observe_and_persist_depts("s")
+        out, err = box["p"].communicate(timeout=20)
+        self.assertIn("B_DONE", out, err)
+        final = self._read()
+        self.assertEqual(final["tombstones"], ["a"])          # 고치기 전 = [] (B 의 묘비가 지워짐)
+        self.assertIn("b_from_A", final["roster"])            # A 의 관측도 남는다(B 가 잠금 안에서 다시 읽음)
+
+    def test_f2_tombstone_lock_degraded_means_single_replace(self):
+        if self.P.IS_WINDOWS:
+            self.skipTest("fcntl 전용 보유 흉내")
+        import fcntl
+        holder = open(os.path.join(self.home, "dept.lock"), "a+")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)      # 남이 쥔 채
+        with mock.patch.object(self.P, "ROSTER_LOCK_WAIT_S", 0.1):
+            with self._arm(1):
+                with self.assertRaises(PermissionError):
+                    self._quiet_tombstone("a")
+        self.assertEqual(len(self.calls), 1)                  # 잠금 없음 = 되풀이 0(종전 1회)
+        self.assertEqual(self._read()["tombstones"], [])
+
+    def test_f2_tombstone_under_lock_retries_on_windows(self):
+        with self._arm(2):
+            self._quiet_tombstone("a")
+        self.assertEqual(self._read()["tombstones"], ["a"])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_f3_roster_lock_wait_exceeds_retry_sum(self):
+        self.assertGreater(self.P.ROSTER_LOCK_WAIT_S, sum(self.L.WIN_REPLACE_DELAYS_S) + 1.0)
+
+
+class Q_PhoenixDeptRosterMacPath(Q_PhoenixDeptRosterLateRetry):
+    windows = False
+
+    def test_f2_late_roster_write_keeps_concurrent_tombstone(self):
+        self.skipTest("맥·리눅스 = 되풀이 없음(첫 거부에서 끝) — 경합 창 자체가 없다")
+
+    def test_f2_tombstone_under_lock_retries_on_windows(self):
+        with self._arm(0):
+            self._quiet_tombstone("a")
+        self.assertEqual(self._read()["tombstones"], ["a"])
+        self.assertEqual(len(self.calls), 1)                  # 맥 = 교체 1회 그대로
+
+
 if __name__ == "__main__":
     unittest.main()

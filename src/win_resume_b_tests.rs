@@ -133,3 +133,18 @@ fn f5_verify_sits_between_the_launch_write_and_its_return() {
     assert!(body[verify..enter].contains("lease_note_launch(sid, false);"), "실패 때 임대를 「기동 전」 으로 되돌리지 않는다");
     assert!(body[verify..enter].contains("restore_inject_mark_release(sid);"), "실패 때 300초 복원 표식을 되돌리지 않는다(F4)");
 }
+
+/// N3·N4: 줄 지움 뒤 흔적 판정 — 프롬프트만 남으면 빈 줄 · 줄 조각이 남으면 흔적(다시 지움/끝냄).
+#[test]
+fn n3_launch_line_residue_after_clear() {
+    assert!(!launch_line_residue("PS C:\\Users\\o> ", SENT), "프롬프트만 = 빈 줄");
+    assert!(!launch_line_residue("user@mac ~ % ", SENT));
+    assert!(launch_line_residue(&format!("PS C:\\Users\\o> {}", &SENT[1..]), SENT), "잘린 줄이 그대로");
+    assert!(launch_line_residue("o@mac % claude --", SENT), "앞부분이 남음");
+    // 배선: 훼손 갈래는 지우기 성공 확인 뒤에만 다시 치거나 끝낸다 · 윈 Escape 단독 금지(C-u 먼저).
+    let body = fn_body(prod(), "fn verify_launch_line_before_return(");
+    let m = body.find("LaunchLineVerdict::Mangled =>").unwrap();
+    assert!(body[m..].contains("if !clear_launch_line(sid, launch_line)"));
+    let clr = fn_body(prod(), "fn clear_launch_line(");
+    assert!(clr.contains(r#"["C-u", "Escape"]"#), "C-u 가 먼저여야(N4)");
+}

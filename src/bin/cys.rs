@@ -17188,10 +17188,15 @@ fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), S
                 }
             }
             LaunchLineVerdict::Mangled => {
-                // 줄 지움 — 윈 PowerShell(PSReadLine) = Escape(RevertLine) · 그 밖 = C-u. 지운 뒤에야 다시 치거나 끝낸다.
-                let key = if cfg!(windows) { "Escape" } else { "C-u" };
-                let _ = request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true}));
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                // 줄 지움 + 되읽기(298 재검 N3·N4) — 망가진 줄을 입력줄에 남기지 않는다(유닉스 `LAUDE_CONFIG_DIR=… claude` 는 사람 Enter
+                //   한 번으로 기본 계정 claude 를 띄운다). 윈에서도 Escape 단독은 쓰지 않는다(PSReadLine Emacs 모드 = Meta 접두가 되어 다음
+                //   글자를 먹는다): C-u → 되읽어 남았으면 Escape → 되읽기. 끝내 못 지우면 다시 치지 않고 끝낸다(Return 0).
+                if !clear_launch_line(sid, launch_line) {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 훼손된 기동 줄을 지우지 못했다(C-u·Escape 뒤에도 남음) — Return 0 · 기동 0 · \
+                         그 좌석 입력줄을 사람이 비우기 전에는 Enter 금지"
+                    ));
+                }
                 if retyped {
                     return Err(format!(
                         "launch_line_unverified: surface:{sid} 기동 줄이 두 번 다 온전히 들어가지 않았다(줄은 지웠다 · Return 0 · 기동 0) — \
@@ -17209,6 +17214,34 @@ fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), S
         }
         std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
     }
+}
+
+/// ★(B1 ② · 298 재검 N3·N4) 순수 — 줄 지움 뒤 커서 왼쪽에 보낸 줄의 흔적(꼬리 16자 · 앞 8자 · 앞 1자 뺀 8자)이 남았는가.
+fn launch_line_residue(cursor_left: &str, launch_line: &str) -> bool {
+    let left = cursor_left.trim_end();
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let piece = |from: usize, n: usize| -> String { line.iter().skip(from).take(n).collect() };
+    let tail = piece(line.len().saturating_sub(16), 16);
+    [tail, piece(0, 8), piece(1, 8)].iter().any(|p| !p.is_empty() && left.contains(p.as_str()))
+}
+
+/// ★(N3·N4) IO — 입력줄 지우기: C-u → 되읽기 → 남았으면 Escape → 되읽기. 참 = 비었음(또는 판정 재료 없음 = 옛 데몬) · 거짓 = 끝내 남음.
+fn clear_launch_line(sid: u64, launch_line: &str) -> bool {
+    let left_now = || {
+        request("surface.read_text", json!({"surface_id": sid}))
+            .ok()
+            .and_then(|r| r["cursor_left"].as_str().map(String::from))
+    };
+    for key in ["C-u", "Escape"] {
+        let _ = request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true}));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        match left_now() {
+            None => return true,
+            Some(l) if !launch_line_residue(&l, launch_line) => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 /// ★(B1 ②) 잘린 기동 줄을 다시 치는 상한(같은 좌석 · 같은 줄).

@@ -52,6 +52,7 @@ class AttemptKind(unittest.TestCase):
                                "src", "bin", "cys.rs"), encoding="utf-8").read()
         self.assertIn('const RESTORE_FRESH_LAUNCH_MARK: &str = "%s";' % ph.RESTORE_FRESH_LAUNCH_MARK, rs)
         self.assertIn('println!("· {role}: %s");' % ph.RESTORE_ALREADY_LIVE_MARK, rs)
+        self.assertIn("— %s: {why}" % ph.RESTORE_RECLAIM_REFUSED_MARK, rs, "7c 줄 글자(cys.rs 빈 좌석 회수 거절)")
         self.assertEqual(ph.restore_attempt_kind(["· worker: 원래 대화 없이 새 대화로 기동(surface:13)",
                                                   "· worker: 기동 실패 — 나머지 역할 계속 진행"], False), "attempt")
         self.assertEqual(ph.restore_attempt_kind(["· worker: 이미 가동 중 — 건너뜀"], False), "attempt")

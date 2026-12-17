@@ -184,6 +184,14 @@ def main():
     check("D3 건너뜀·온전 번갈아 = 셈 유지 · 소진 뒤 새 대화(보류 아님 · 316 6b)",
           fr == ["master"] and not held(j, "master") and n <= 2 * (m.SPAWN_RETRIES + 1),
           "restore=%d fresh=%s held=%s" % (n, fr, held(j, "master")))
+    # D7c — (316 델타 · master#1e19c13c) worker 「빈 좌석 … 기동 보류 · 회수 거절」(cys.rs) = 앞 회차 좌석 내 재연결로 원래 대화 시도가 이미 있음 ·
+    #   Rust 는 phoenix 의 새 대화 강등이 빈 좌석을 회수하길 기대 → 시도로 셈 · 소진 뒤 새 대화(1.1.23 과 같음 · 종전 = 영구 보류)
+    reclaim = ("· worker: 좌석 내 재연결 실패(x) — fresh 기동으로 폴백\n"
+               "· worker: 빈 좌석(surface:7)이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다 — 기동 보류 · 회수 거절: busy")
+    n, fr, j, logs, m = run(tmp, "d7c", [reclaim], roles=("worker",))
+    check("D7c 빈 좌석 회수 거절로 기동 보류 = 시도로 셈 · 소진 뒤 새 대화(316 7c)",
+          fr == ["worker"] and n == m.SPAWN_RETRIES + 1 and not held(j, "worker"),
+          "restore=%d fresh=%s held=%s" % (n, fr, held(j, "worker")))
     if fails:
         print("FAIL 합계 %d: %s" % (len(fails), fails))
         sys.exit(1)

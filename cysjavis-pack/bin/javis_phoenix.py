@@ -2686,6 +2686,10 @@ RESTORE_LAUNCH_RETURNED_MARK = "원래 대화 기동 줄 Return 보냄"
 #      Rust 가 건너뛴 회차다. 그 상태로는 다음 회차도 똑같이 건너뛰어 원래 대화 시도가 영영 오지 않는다(영구 보류 · 316 7f).
 RESTORE_FRESH_LAUNCH_MARK = "원래 대화 없이 새 대화로 기동"
 RESTORE_ALREADY_LIVE_MARK = "이미 가동 중 — 건너뜀"
+#   ⑶ (316 델타 7c · master#1e19c13c) Rust 「빈 좌석(surface:N)이 이 역할을 쥐고 있어 … — 기동 보류 · 회수 거절」 — 그 앞에서 좌석 내 재연결로
+#      원래 대화 시도가 이미 있었고(cys.rs 「좌석 내 재연결 실패 — fresh 기동으로 폴백」), Rust 는 phoenix 의 새 대화 강등이 빈 좌석을 회수한 뒤
+#      정확한 이름으로 띄우길 기대한다(cys.rs 주석 D-mac-2). 건너뜀으로 세면 그 길이 닫혀 영구 보류였다.
+RESTORE_RECLAIM_REFUSED_MARK = "기동 보류 · 회수 거절"
 
 
 def restore_attempt_kind(role_lines, launch_line_damaged):
@@ -2695,7 +2699,8 @@ def restore_attempt_kind(role_lines, launch_line_damaged):
     근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지. 시도의 증거는 Rust 의 Return 증거 줄 하나뿐이다.
     훼손 표지는 역할 이름이 안 붙은 stderr 라 그 회차 전 역할에 보수적으로 건다(강등을 막는 쪽)."""
     text = " | ".join(role_lines or [])
-    if role_lines and (RESTORE_FRESH_LAUNCH_MARK in text or RESTORE_ALREADY_LIVE_MARK in text):
+    if role_lines and (RESTORE_FRESH_LAUNCH_MARK in text or RESTORE_ALREADY_LIVE_MARK in text
+                       or RESTORE_RECLAIM_REFUSED_MARK in text):
         return "attempt"
     if not role_lines or any(m in text for m in RESTORE_NOT_ATTEMPTED_MARKS):
         return "skipped"

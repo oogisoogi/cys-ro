@@ -450,7 +450,7 @@ fn stale_argv_stays_evidence_even_if_recorded_as_writing_elsewhere() {
             let id = cys::process_observation::identity(child.id()).unwrap();
             let store = lease_store().unwrap();
             let l = Lease { v: sl::LEASE_VERSION, id: "sess-m4-b".into(), fence: 1, token: "t".into(), state: State::Held,
-                writer: Some(sl::holder_of(&id)), restorer: None, surface_id: Some(3), daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false };
+                writer: Some(sl::holder_of(&id)), restorer: None, surface_id: Some(3), daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of("sess-m4-b"), serde_json::to_string(&l).unwrap()).unwrap();
             assert!(matches!(w.evidence("sess-m4-a"), Evidence::Seen(_)), "다른 대화 작성자 기록으로 argv 증거를 지웠다(작성자 둘의 창)");
             let _ = child.kill();
@@ -503,7 +503,7 @@ fn old_claim_tie_holds_over_an_existing_lease_and_claim_errors_are_undecided() {
             let store = lease_store().unwrap();
             let dead = cys::session_lease::Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 };
             let l = cys::session_lease::Lease { v: cys::session_lease::LEASE_VERSION, id: id.into(), fence: 3, token: "t".into(),
-                state: cys::session_lease::State::Held, writer: Some(dead), restorer: None, surface_id: None, daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false };
+                state: cys::session_lease::State::Held, writer: Some(dead), restorer: None, surface_id: None, daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of(id), serde_json::to_string(&l).unwrap()).unwrap();
             std::fs::write(claims.join(restore_claim_file_name(id)), format!("123-456-0 {} 9-1.5\n", restore_now_secs())).unwrap();
             assert!(matches!(lease_gate("w", Some(id), None, None, Some(&claims)), LeaseGate::Refuse { rc: EXIT_SESSION_WRITER_LIVE, .. }),
@@ -594,7 +594,7 @@ fn crashed_restorer_launching_lease_is_not_released_by_an_empty_looking_seat() {
         |_| {
             let store = lease_store().unwrap();
             let l = Lease { v: sl::LEASE_VERSION, id: "sess-crash".into(), fence: 1, token: "t".into(), state: State::Launching, writer: None,
-                restorer: Some(Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 }), surface_id: Some(61), daemon_gen: Some("77-1.5".into()), cfg: None, at: 1, launch_sent: false, contested: false };
+                restorer: Some(Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 }), surface_id: Some(61), daemon_gen: Some("77-1.5".into()), cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of("sess-crash"), serde_json::to_string(&l).unwrap()).unwrap();
             match lease_gate("w", Some("sess-crash"), None, None, None) {
                 LeaseGate::Refuse { rc, line } => {

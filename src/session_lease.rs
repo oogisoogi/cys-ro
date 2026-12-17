@@ -101,6 +101,29 @@ pub struct Lease {
     /// 확정 **뒤** 다른 좌석 최상위 훅의 등록이 이 대화로 들어왔다(skt1 · codex 2R #2) — 복원기는 Return 직전 [`confirm_launch`] 에서 보고 멈춘다.
     #[serde(default)]
     pub contested: bool,
+    /// ★A1(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-1 · F8) 복원기가 기동 글을 확정한 시각([`mark_launch_sent`] 만 적음 · 실시계 초).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_sent_at: Option<u64>,
+    /// ★A1(DESIGN §1-1 · F2·F8) 이 임대가 **복원기가 바로 이 좌석에 이 대화를 이어 띄운 뒤 120초 안**에 그 좌석 claude 의 follow 로 생겼다는 표지 —
+    /// 임무 이어받기(§0-C ㉣)의 판정 재료는 이 칸뿐(사건 기록·복원기 마무리 결과는 쓰지 않는다). 같은 작성자의 재follow 는 옮겨 적는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_restore: Option<ViaRestore>,
+}
+
+/// ★A1 복원기 승계 표지 — 누가(restorer) 언제 기동 글을 확정했고(launch_sent_at) 언제 이어받았나(at · follow 시각).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViaRestore {
+    pub restorer: Holder,
+    pub launch_sent_at: u64,
+    pub at: u64,
+}
+
+/// ★A1(F8) 기동 글 확정 뒤 이 시간(초) 안의 follow 만 복원기 승계로 본다(실측 follow 6~8초 · B② 대기 최대 15초 + 다시 치기).
+pub const VIA_RESTORE_WINDOW_SECS: u64 = 120;
+
+/// ★A1 `launch_sent_at` 이 `now` 기준 창 안인가(시계 앞섬 5초 허용 · 창 밖·없음 = 아님).
+fn within_restore_window(launch_sent_at: Option<u64>, now: u64) -> Option<u64> {
+    launch_sent_at.filter(|&t| t <= now + 5 && now.saturating_sub(t) <= VIA_RESTORE_WINDOW_SECS)
 }
 
 /// 보유자 하나의 생존 판정.
@@ -652,6 +675,8 @@ pub fn acquire(store: &Store, id: &str, cx: &AcquireCtx) -> Decision {
             at: now,
             launch_sent: false,
             contested: false,
+            launch_sent_at: None,
+            via_restore: None,
         };
         if let Err(r) = store.write(&f, &l) {
             return fill_next(undecided(r), &norm, &f);
@@ -876,6 +901,27 @@ pub fn follow(store: &Store, id: &str, writer: &Holder, surface_id: Option<u64>,
             Err(_) => Err(Follow::Undecided("lease:judge".into())),
         },
     };
+    // ★A1(DESIGN §1-1) 복원기 승계 표지 — ⑴ 복원기 갈래(작성자 없음 ∧ 같은 좌석 ∧ 같은 세대) ⑵ 같은 작성자 갈래: 있던 표지는 옮겨 적고,
+    //   없으면 지금 임대에 restorer 가 있고 같은 좌석·세대일 때 새로 세운다(hold 가 follow 보다 먼저 온 순서). 둘 다 확정 뒤 120초 안만(F8).
+    //   그 밖의 갈래(확정 전 다른 좌석 등록 · judge 인수)는 세우지 않는다.
+    let via_restore = match &existing {
+        Some(l) if take.is_ok() => {
+            let same_seat = surface_id.is_some() && l.surface_id == surface_id && l.daemon_gen.is_some() && l.daemon_gen == daemon_gen;
+            let fresh = || {
+                within_restore_window(l.launch_sent_at, now).and_then(|t| {
+                    l.restorer.clone().map(|r| ViaRestore { restorer: r, launch_sent_at: t, at: now })
+                })
+            };
+            if l.writer.as_ref() == Some(writer) {
+                l.via_restore.clone().or_else(|| if same_seat { fresh() } else { None })
+            } else if l.writer.is_none() && same_seat {
+                fresh()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let out = match take {
         Ok(prev) => {
             let l = Lease {
@@ -892,6 +938,8 @@ pub fn follow(store: &Store, id: &str, writer: &Holder, surface_id: Option<u64>,
                 at: now,
                 launch_sent: false,
                 contested: false,
+                launch_sent_at: None,
+                via_restore,
             };
             match store.write(&f, &l) {
                 Ok(()) => {
@@ -1032,6 +1080,7 @@ pub fn mark_launch_sent(store: &Store, norm: &str, recheck: &mut dyn FnMut() -> 
         return Err(r);
     }
     l.launch_sent = true;
+    l.launch_sent_at = Some(now_secs()); // ★A1(F8) 복원기 승계 창의 기준 시각
     store.write(&f, &l)?;
     store.event("launch_sent", Some(&l), norm, "", now_secs());
     Ok(())
@@ -2861,6 +2910,82 @@ mod tests {
         assert_eq!(g2.hold(None), Ok(()));
         let log = std::fs::read_to_string(d.join("events.log")).unwrap();
         assert!(log.lines().any(|l| l.contains("\"ev\":\"commit_seat\"")), "{log}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 시험 도우미 — 임대 파일의 `launch_sent_at` 을 Fake 시계(1_000) 기준 값으로 고친다(운영 `mark_launch_sent` 는 실시계를 적는다).
+    fn set_launch_sent_at(s: &Store, norm: &str, at: Option<u64>) {
+        let f = s.file_of(norm);
+        let mut l = s.read(&f).unwrap().unwrap();
+        l.launch_sent_at = at;
+        s.write(&f, &l).unwrap();
+    }
+
+    /// ★A1(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-1 · F8) 복원기 갈래 follow 는 기동 글 확정 뒤 **120초 안**일 때만 `via_restore` 를 세운다 —
+    /// 121초 · 확정 없음(launching 으로 굳은 임대)은 세우지 않는다(R12).
+    #[test]
+    fn a1_via_restore_only_within_120s_of_the_launch_commit() {
+        let d = tmp("a1");
+        let s = Store::open(&d).unwrap();
+        let w = Fake::new();
+        let gen = Some("77-9.5".to_string());
+        for (id, at, want) in [("A1A", Some(1_000 - 120), true), ("A1B", Some(1_000 - 121), false), ("A1C", None, false)] {
+            let Decision::Granted(g) = acquire(&s, id, &AcquireCtx { surface_id: Some(9), daemon_gen: gen.clone(), ..cx(h(10), &w) }) else { panic!() };
+            let norm = id.to_lowercase();
+            if at.is_some() {
+                mark_launch_sent(&s, &norm, &mut || Ok(())).unwrap();
+            }
+            set_launch_sent_at(&s, &norm, at);
+            assert_eq!(follow(&s, id, &h(50), Some(9), gen.clone(), &w), Follow::Held);
+            let l = s.read(&s.file_of(&norm)).unwrap().unwrap();
+            assert_eq!(l.via_restore.is_some(), want, "{id}: {:?}", l.via_restore);
+            if want {
+                let v = l.via_restore.unwrap();
+                assert_eq!((v.restorer, v.launch_sent_at, v.at), (h(10), 1_000 - 120, 1_000));
+            }
+            drop(g);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★A1(F2 · agy 3-2 · R13) 같은 작성자의 두 번째 follow(compact·좌석 안 /resume 재발화)는 `via_restore` 를 지우지 않고 옮겨 적는다 ·
+    /// 다른 좌석의 판정 갈래(judge)는 세우지 않는다(R2).
+    #[test]
+    fn a1_second_follow_keeps_via_restore_and_other_seats_never_get_it() {
+        let d = tmp("a1b");
+        let s = Store::open(&d).unwrap();
+        let w = Fake::new();
+        let gen = Some("77-9.6".to_string());
+        let Decision::Granted(g) = acquire(&s, "A1D", &AcquireCtx { surface_id: Some(9), daemon_gen: gen.clone(), ..cx(h(10), &w) }) else { panic!() };
+        mark_launch_sent(&s, "a1d", &mut || Ok(())).unwrap();
+        set_launch_sent_at(&s, "a1d", Some(995));
+        assert_eq!(follow(&s, "A1D", &h(50), Some(9), gen.clone(), &w), Follow::Held);
+        let first = s.read(&s.file_of("a1d")).unwrap().unwrap().via_restore.clone();
+        assert!(first.is_some());
+        assert_eq!(follow(&s, "A1D", &h(50), Some(9), gen.clone(), &w), Follow::Held, "같은 작성자 재follow");
+        assert_eq!(s.read(&s.file_of("a1d")).unwrap().unwrap().via_restore, first, "두 번째 follow 가 via_restore 를 지웠다(F2)");
+        drop(g);
+        // 다른 좌석(작성자 죽음 → judge 인수)은 세우지 않는다
+        assert_eq!(follow(&s, "A1D", &h(60), Some(11), gen.clone(), &w), Follow::Held, "전제: 죽은 작성자의 임대 인수");
+        assert_eq!(s.read(&s.file_of("a1d")).unwrap().unwrap().via_restore, None, "다른 좌석이 via_restore 를 물려받았다");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★A1(DESIGN §1-1 ⑵) 복원기 hold(작성자 기록)가 follow 보다 먼저 온 순서 — 같은 작성자 갈래에서 restorer·120초·같은 좌석·세대면 새로 세운다.
+    #[test]
+    fn a1_hold_before_follow_still_sets_via_restore() {
+        let d = tmp("a1c");
+        let s = Store::open(&d).unwrap();
+        let w = Fake::new();
+        let gen = Some("77-9.7".to_string());
+        let Decision::Granted(g) = acquire(&s, "A1E", &AcquireCtx { surface_id: Some(9), daemon_gen: gen.clone(), ..cx(h(10), &w) }) else { panic!() };
+        mark_launch_sent(&s, "a1e", &mut || Ok(())).unwrap();
+        set_launch_sent_at(&s, "a1e", Some(990));
+        g.hold(Some(h(50))).unwrap();
+        assert_eq!(follow(&s, "A1E", &h(50), Some(9), gen.clone(), &w), Follow::Held);
+        let v = s.read(&s.file_of("a1e")).unwrap().unwrap().via_restore.expect("hold 먼저 순서에서 via_restore 없음");
+        assert_eq!((v.restorer, v.launch_sent_at), (h(10), 990));
+        // 다른 세대의 같은 작성자 follow = 세우지 않는다(옮겨 적기는 하되 새로 세우는 조건 아님 — 여기서는 이미 있어 유지)
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -2085,6 +2085,47 @@ class TestReadErr1124(Base):
         self.assertEqual((rc, d.get("reason")), (1, "state_unreadable"), d)
         self._same(g, before)
 
+    # 크롬 끄기 = 켜기 전 값으로 되돌리기. 되돌리기 기록(chrome-enable.json)이나 설정(.claude.json)을 못 읽으면
+    #   되돌리지도 지우지도 않고 다음에 다시(master#663f1c7b). 고치기 전 = 「기록 없음」 으로 보고 키만 끈 뒤 기록까지 지움.
+    def _chrome_on_with_prior_absent(self):
+        rec, rb0 = self._put_re("chrome-enable.json", {"prior_key": {"present": False, "value": None}})
+        cj = os.path.join(self.ccd, ".claude.json")
+        self.assertIs(jload(cj)["claudeInChromeDefaultEnabled"], True)
+        with open(cj, "rb") as f:
+            return rec, rb0, cj, f.read()
+
+    def test_chrome_disable_keeps_prior_when_record_or_config_unreadable(self):
+        for which in ("record", "config"):
+            with self.subTest(which=which):
+                self.write_cfg()
+                rec, rb0, cj, cb0 = self._chrome_on_with_prior_absent()
+                with _deny_read_once(rec if which == "record" else cj) as hit:
+                    rc, d, _ = self.run_cli("chrome-disable")
+                self.assertEqual(len(hit), 1)
+                self.assertTrue(os.path.exists(rec), "못 읽은 되돌리기 기록을 지움")
+                self._same(rec, rb0)
+                self._same(cj, cb0)
+                self.assertEqual((rc, d["ok"]), (1, False), d)
+                rc, d, _ = self.run_cli("chrome-disable")              # 다음에 다시 = 원래 값(키 없음)으로 되돌아간다
+                self.assertEqual(rc, 0, d)
+                self.assertNotIn("claudeInChromeDefaultEnabled", jload(cj))
+                self.assertFalse(os.path.exists(rec))
+
+    def test_revoke_chrome_keeps_prior_when_record_unreadable(self):
+        rec, rb0, cj, cb0 = self._chrome_on_with_prior_absent()
+        with _deny_read_once(rec) as hit:
+            rc, d, _ = self.run_cli("revoke", "chrome")
+        self.assertEqual(len(hit), 1)
+        self.assertTrue(os.path.exists(rec), "못 읽은 되돌리기 기록을 지움")
+        self._same(rec, rb0)
+        self._same(cj, cb0)
+        self.assertEqual((rc, d["ok"]), (1, False), d)
+        self.assertNotIn("아무것도 바꾸지 않았", d["say"])              # 거부 기록은 이미 남았다 — 말이 사실과 맞아야 한다
+        self.assertEqual(jload(os.path.join(self.state, "decisions.json"))["items"]["take:chrome"]["meaning"], "deny")
+        rc, d, _ = self.run_cli("revoke", "chrome")
+        self.assertEqual(rc, 0, d)
+        self.assertNotIn("claudeInChromeDefaultEnabled", jload(cj))
+
 
 if __name__ == "__main__":
     unittest.main()

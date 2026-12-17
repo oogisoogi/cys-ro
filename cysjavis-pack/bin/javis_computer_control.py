@@ -1071,7 +1071,7 @@ def _revoke_unledgered_chrome():
     if read_chrome_key()[1] is False:
         return out({"ok": True, "say": said})
     if _chrome_key_off() is None:
-        return fail("크롬은 앞으로 맡지 않겠습니다. 다만 크롬 기본 켜기를 끄지 못했습니다(설정이 잠겨 있거나 그 사이 바뀌어 손대지 않았습니다) — 잠시 뒤 다시 하겠습니다.",
+        return fail("크롬은 앞으로 맡지 않겠습니다. 다만 크롬 기본 켜기를 끄지 못했습니다(설정이 잠겨 있거나 지금 읽을 수 없거나 그 사이 바뀌어 손대지 않았습니다) — 잠시 뒤 다시 하겠습니다.",
                     "write_failed", 1)
     if read_chrome_key()[1] is True:
         return out({"ok": True, "say": said + " 크롬 기본 켜기는 켜기 전 값대로 켜진 채입니다."})
@@ -1363,8 +1363,8 @@ def _cas_hook():
     return None
 
 
-def _load_chrome_state():
-    s = _read_json(_p(CHROME_STATE))
+def _load_chrome_state(for_write=False):
+    s = _read_json(_p(CHROME_STATE), for_write)
     return s if isinstance(s, dict) else {}
 
 
@@ -1432,9 +1432,14 @@ def cmd_chrome_enable(a):
 
 
 def _chrome_key_off():
-    """끝난 켜기의 기록이고 설정이 그 직후 그대로면 원래 값으로 되돌리고, 아니면 키만 끈다 · 기록을 지운다. 반환 = 되돌렸나 · 못 쓰면 None."""
-    st = _load_chrome_state()
-    cfg = _read_json(_claude_json())
+    """끝난 켜기의 기록이고 설정이 그 직후 그대로면 원래 값으로 되돌리고, 아니면 키만 끈다 · 기록을 지운다. 반환 = 되돌렸나 · 못 쓰면 None.
+    기록이나 설정이 있는데 못 읽으면 None(되돌리지도 지우지도 않음 = 다음에 다시) — 「기록 없음」 으로 접으면 켜기 전 값을 영영 잃는다(1124 readerr)."""
+    try:
+        st = _load_chrome_state(for_write=True)
+        cfg = _read_json(_claude_json(), for_write=True)
+    except StateUnreadable as e:
+        _ledger({"event": "chrome_disable_unreadable", "file": str(e)})
+        return None
     restoring = isinstance(cfg, dict) and _chrome_record_applies(st, cfg)
     prior = st.get("prior_key") if restoring else None
     target = (prior["value"] if prior.get("present") else None) if restoring else False
@@ -1460,7 +1465,7 @@ def cmd_chrome_disable(a):
     쓴다. 키가 꺼진 좌석은 크롬 연동을 시작하지 않으므로 파일이 남아 있어도 도구가 켜지지 않는다."""
     had_prior = _chrome_key_off()
     if had_prior is None:
-        return fail("크롬 기본 켜기를 되돌리지 못했습니다(설정이 잠겨 있거나 그 사이 바뀌어 손대지 않았습니다).", "write_failed", 1)
+        return fail("크롬 기본 켜기를 되돌리지 못했습니다(설정이 잠겨 있거나 지금 읽을 수 없거나 그 사이 바뀌어 손대지 않았습니다) — 잠시 뒤 다시 하겠습니다.", "write_failed", 1)
     head = "크롬 연결을 처음 상태로 되돌렸습니다." if had_prior else "크롬 기본 켜기를 껐습니다."
     return out({"ok": True, "say": head + CHROME_OFF_SAY})
 

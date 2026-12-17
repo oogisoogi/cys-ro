@@ -308,8 +308,14 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     사라진 함수 0 · 쓰기 부름 0 · `git diff e423723b4 HEAD -- handlers.rs` = 그 6줄뿐 → 사람 쓰기 길(direct_agent_intent · surface.send_text 갈래) 무접촉.
   //   ★옮긴 근거 20(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 16·17(caller-session 76f01994a) ∪ 근거 18·19(win-resume 4b2247435) · handlers → 4a17c8add630727e… · state.rs 그대로):
   //   · v1.1.23 대비 +234/-15 = caller +203/-15 ∪ resume +31/-0 · `git diff -U0 76f01994a <통합> -- handlers.rs` 의 +/- 줄 = `git diff -U0 f419c600d 4b2247435 -- handlers.rs` 와 같음(겹친 덩이 0 · 손으로 고친 줄 0).
+  //   ★옮긴 근거 21(TICKET=cysr-1124-integ1-1217 · master#9bba2406 m-1 · handlers 0e36c613… → 1c11b70abedff565… · state.rs 그대로 · 번호 18~20 = win-resume·통합이 씀):
+  //   · 바뀐 것 = check_send_acl_seat_aware 의 EnvSeat 갈래 하나 — 두 ACL 판정은 그대로 둘 다 통과해야 하고, 돌려주는 발신 좌석만 종전(external) 판정 값으로
+  //     (환경값 좌석을 verified_from 으로 돌려주면 authoritative 타이핑 가드 면제가 넓어지던 것 · e2e m1_env_seat_does_not_widen_typing_guard_exemption) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 본문 무접촉.
+  //   ★옮긴 근거 22(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 20 ∪ 근거 21(m-1 · 31232dae1) · handlers 4a17c8ad… → 97d1e92def41ea86… · state.rs 그대로):
+  //   · 통합 쪽 handlers 변화 = `git diff -U0 76f01994a 31232dae1 -- handlers.rs` 의 +/- 줄과 같음(EnvSeat 갈래 하나 · 손으로 고친 줄 0).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "4a17c8add630727efc708265b7939035b84ed43191c173fc881e586b4307a300",
+    "src/bin/cysd/handlers.rs": "97d1e92def41ea8613e0d049b6a896ac98e7c5c159b28e92728d24c2e2f0397e",
     "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

@@ -2893,8 +2893,12 @@ fn check_send_acl_seat_aware(
                 // ★F1(287 VERIFY) ⑤ 환경값 좌석 = 좁히는 데만: 종전(external) 판정과 그 좌석 판정을 **둘 다** 지나야 허용.
                 //   (환경값 좌석 번호는 다른 데몬의 번호일 수 있고 위조도 된다 — 어느 쪽이든 종전보다 넓어지지 않게.)
                 crate::caller_session::CallerClass::EnvSeat(s) => {
-                    check_send_acl_from(daemon, caller_pid, None, target, params)?;
-                    from_sid = Some(s);
+                    // ★m-1(TICKET=cysr-1124-integ1-1217 · master#9bba2406): 허용은 두 판정 모두 통과일 때만이고, **돌려주는 발신 좌석은
+                    //   종전(external) 판정의 값**이다 — 환경값 좌석을 verified_from 으로 돌려주면 하류(authoritative_caller_ok 의
+                    //   master·cso 타이핑 가드 면제 · 제출 보류 탐침 · 팀 경로)가 v1.1.23 보다 넓어진다(통합 D6d ↔ D6e 실측).
+                    let legacy = check_send_acl_from(daemon, caller_pid, None, target, params)?;
+                    check_send_acl_from(daemon, caller_pid, Some(s), target, params)?;
+                    return Ok(legacy);
                 }
                 crate::caller_session::CallerClass::DeadSeat(n) => {
                     daemon.bus.publish(

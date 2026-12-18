@@ -2033,7 +2033,13 @@ fn local_json_with(daemon: &Arc<Daemon>, now: f64, keychain_source: bool) -> Val
     let mut rows: Vec<Value> = {
         let st = daemon.accounts.lock().unwrap();
         let mut views: Vec<&AccountView> = st.views.values().collect();
-        views.sort_by(|a, b| a.key.cmp(&b.key));
+        // ★1.1.24(TICKET=cysr-1124-acctorder-1218) 사람이 읽는 차례 — 종전 `a.key.cmp(&b.key)` = (provider, 계정 번호 UUID) 라 차례가 우연(1-3-2).
+        views.sort_by(|a, b| {
+            cys::account_order::cmp(
+                (&a.key.provider, &a.label, &a.key.account_id),
+                (&b.key.provider, &b.label, &b.key.account_id),
+            )
+        });
         views
             .into_iter()
             .map(|v| {
@@ -3822,6 +3828,55 @@ mod tests {
         assert!(row["source_error"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-계정3-계정2이다. 계정1-2-3 순서여야」) — 행 차례 = 사람이 읽는 차례
+    /// ([`cys::account_order`]: provider → 라벨 @ 앞부분 자연 차례 → 라벨 → 계정 번호). 종전 = (provider, 계정 번호 UUID) 라
+    /// 박사님 기기의 UUID 차례(66e877cb · 73de8b48 · d1599af5)대로 1-3-2 가 나왔다 — 같은 UUID 꼴로 재현한다.
+    #[test]
+    fn local_json_rows_follow_the_human_account_order_not_the_uuid() {
+        let dir = tmp("daemon-acctorder");
+        let d = crate::state::Daemon::new(dir.join("cysd.sock"));
+        {
+            let mut st = d.accounts.lock().unwrap();
+            for (id, label) in [
+                ("66e877cb-0000-4000-8000-000000000001", "user@example.com"),
+                ("73de8b48-0000-4000-8000-000000000003", "user3@example.com"),
+                ("d1599af5-0000-4000-8000-000000000002", "user2@example.com"),
+                ("default", "OpenAI Codex"),
+            ] {
+                let provider = if id == "default" { "codex" } else { "claude" };
+                let key = AccountKey { provider: provider.into(), account_id: id.into() };
+                st.views.insert(
+                    key.clone(),
+                    AccountView {
+                        key,
+                        label: label.into(),
+                        plan: None,
+                        profiles: BTreeSet::new(),
+                        rate: Vec::new(),
+                        updated_at: 0.0,
+                        source: String::new(),
+                        adapter: true,
+                        scoped: Vec::new(),
+                        source_error: None,
+                    },
+                );
+            }
+        }
+        let rows = local_json(&d, crate::state::now_epoch());
+        let got: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}:{}", r["provider"].as_str().unwrap(), r["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            ["claude:user@example.com", "claude:user2@example.com", "claude:user3@example.com", "codex:OpenAI Codex"],
+            "계정 행이 사람이 읽는 차례(1-2-3)가 아니다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ★1.1.22 D⑥(TICKET=cysr-1122-win-1202 · master#a1d30f37 약속) — 맥 밖(키체인 원천 없음)에서는 **값 없는 claude 행에만**

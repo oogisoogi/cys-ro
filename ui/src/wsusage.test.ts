@@ -449,12 +449,13 @@ describe("accountRates — 페인이 없어도 계정 사용량은 있다", () =
   test("같은 provider라도 계정이 둘이면 두 블록 — 계정별로 묶여 나온다", () => {
     const second: AccountLike = { ...ACCT_CLAUDE, account_id: "zz-second", label: "work@example.com" };
     const rows = accountRates([second, ACCT_CLAUDE], ANOW);
-    // 계정 id 순으로 묶인다 — 한 계정의 5h·7d가 붙어 있어야 머리표가 매 줄 뒤집히지 않는다.
+    // 계정별로 묶인다 — 한 계정의 5h·7d가 붙어 있어야 머리표가 매 줄 뒤집히지 않는다.
+    // (cysr-1124-acctorder) 블록 차례 = 받은 차례(병합이 사람 차례로 정해 보낸다) · 종전 = 계정 id 사전순.
     expect(rows.map((r) => `${r.accountId}/${r.label}`)).toEqual([
-      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/5h",
-      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/7d",
       "zz-second/5h",
       "zz-second/7d",
+      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/5h",
+      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/7d",
     ]);
   });
 });
@@ -998,5 +999,40 @@ describe("원천별 신선 한도 — 데몬 fresh_limit_secs 를 따른다", ()
     const m = src.match(/pub const FRESH_LIMIT_STATUSLINE_SECS: f64 = ([0-9.]+);/);
     expect(m).not.toBeNull();
     expect(Number(m![1])).toBe(USAGE_STALE_SECS);
+  });
+});
+
+// (TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「지금 cysr 상태창에 보면 순서가 계정1-계정3-계정2이다. 계정1-2-3 순서여야 되지 않는가?」)
+//   사이드바 사용량 줄(accountRates·scopedRates → mergeRates)의 계정 블록 차례 = 받은 계정 목록의 차례(앱 병합이 `cys::account_order` 로 정한 1-2-3).
+//   종전 = 계정 번호(UUID) 사전순 — 박사님 기기의 UUID(66e877cb · 73de8b48 · d1599af5)라 1-3-2 였다.
+describe("계정 블록 차례 = 받은 차례(계정 번호 사전순 아님)", () => {
+  const now = 2_000_000_000;
+  const acct = (id: string, label: string, p: number) => ({
+    provider: "claude",
+    account_id: id,
+    label,
+    updated_at: now - 5,
+    source: "oauth",
+    rate: [
+      { label: "7d", used_pct: p, resets_at: now + 3600 },
+      { label: "5h", used_pct: p / 2, resets_at: now + 600 },
+    ],
+    scoped: [{ model: "Fable", used_pct: p, resets_at: now + 3600, updated_at: now - 5, source: "oauth" }],
+  });
+  const ordered = [
+    acct("66e877cb", "user@example.com", 7),
+    acct("d1599af5", "user2@example.com", 19),
+    acct("73de8b48", "user3@example.com", 68),
+    { provider: "codex", account_id: "default", label: "OpenAI Codex", updated_at: now - 5, source: "rollout", rate: [{ label: "7d", used_pct: 1, resets_at: null }] },
+  ];
+  const blocks = (rows: { agent: string; accountId: string }[]) =>
+    rows.map((r) => `${r.agent}:${r.accountId}`).filter((k, i, a) => a.indexOf(k) === i);
+  test("accountRates · scopedRates · mergeRates 모두 1-2-3 (같은 계정 안 창 차례는 종전 그대로 5h → 7d)", () => {
+    const want = ["claude:66e877cb", "claude:d1599af5", "claude:73de8b48", "codex:default"];
+    const ar = accountRates(ordered as never, now);
+    expect(blocks(ar)).toEqual(want);
+    expect(ar.filter((r) => r.accountId === "d1599af5").map((r) => r.label)).toEqual(["5h", "7d"]);
+    expect(blocks(scopedRates(ordered as never, now))).toEqual(want.slice(0, 3));
+    expect(blocks(mergeRates([...ar, ...scopedRates(ordered as never, now)], []))).toEqual(want);
   });
 });

@@ -184,16 +184,35 @@ const labelRank = (l: string) => {
   const i = RATE_LABEL_ORDER.indexOf(l);
   return i < 0 ? RATE_LABEL_ORDER.length : i;
 };
-function sortRates(rows: RateRow[]): RateRow[] {
+// ★(TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-계정3-계정2이다. 계정1-2-3 순서여야」) 계정 블록의 차례 = **받은 계정 목록의 차례**
+//   (usage_accounts_all = 데몬과 같은 `cys::account_order` · 사람 차례 1-2-3). 종전엔 계정 번호(UUID) 사전순이라 차례가 우연이었다(1-3-2).
+//   `order` = 계정 키(agent·accountId) → 받은 차례. 두 행 모두 차례가 있을 때만 그것으로 가르고, 없으면(surface 행 등) 종전대로 계정 번호.
+function sortRates(rows: RateRow[], order?: ReadonlyMap<string, number>): RateRow[] {
+  const ord = (r: RateRow) => order?.get(JSON.stringify([r.agent, r.accountId]));
+  const byOrder = (a: RateRow, b: RateRow) => {
+    const oa = ord(a);
+    const ob = ord(b);
+    return oa !== undefined && ob !== undefined ? oa - ob : 0;
+  };
   rows.sort(
     (a, b) =>
       a.socket.localeCompare(b.socket) ||
       a.agent.localeCompare(b.agent) ||
+      byOrder(a, b) ||
       a.accountId.localeCompare(b.accountId) ||
       labelRank(a.label) - labelRank(b.label) ||
       a.label.localeCompare(b.label),
   );
   return rows;
+}
+/** 계정 키(agent·accountId) → 처음 나온 차례(받은 차례). 계정 유래 행을 만들 때·합칠 때 sortRates 에 넘긴다. */
+function acctOrderOf(rows: readonly RateRow[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const r of rows) {
+    const k = JSON.stringify([r.agent, r.accountId]);
+    if (!m.has(k)) m.set(k, m.size);
+  }
+  return m;
 }
 
 // ── 계정 저장소 유래 rate (오너 육안 판정 2026-08-07 09:27 수리)
@@ -275,7 +294,7 @@ export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs
       });
     }
   }
-  return sortRates(rows);
+  return sortRates(rows, acctOrderOf(rows)); // 계정 받은 차례(rows 는 계정 차례대로 쌓였다)
 }
 
 // 모델 스코프 게이지 → rate 행 (티켓⑤ · 오너 승인 2026-08-07).
@@ -320,7 +339,7 @@ export function scopedRates(accounts: AccountLike[] | null | undefined, nowSecs:
       });
     }
   }
-  return sortRates(rows);
+  return sortRates(rows, acctOrderOf(rows)); // 계정 받은 차례(rows 는 계정 차례대로 쌓였다)
 }
 
 // 화면에 내보내기 직전 걸러내기 — 실시간 원천이 없는 에이전트의 행을 뺀다(RATE_HIDDEN_AGENTS 주석).
@@ -347,7 +366,7 @@ export function mergeRates(accountRows: RateRow[], surfaceRows: RateRow[]): Rate
     if (covered.has(JSON.stringify([r.agent, r.label]))) continue;
     merged.push(r);
   }
-  return sortRates(merged);
+  return sortRates(merged, acctOrderOf(accountRows)); // 계정 행은 받은 차례(accountRows 가 이미 그 차례) · surface 행은 종전대로
 }
 
 export interface CtxRow {

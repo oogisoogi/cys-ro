@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// 계정 행의 사람이 읽는 차례(잎 · 데몬 usage.accounts 와 앱 병합 usage_accounts_all 이 같이 쓴다 · TICKET=cysr-1124-acctorder-1218).
+pub mod account_order;
 pub mod action_catalog;
 /// agy(Antigravity CLI) 좌석 문 — 구글 개인 요금제 약관 때문에 기본 닫힘 · 사람이 앱 화면에서만 연다(TICKET=cysr-agy-policy-exposure).
 pub mod agy_door;

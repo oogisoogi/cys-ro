@@ -5570,9 +5570,18 @@ fn merge_account_rows(resps: &[Value]) -> Vec<Value> {
         }
     }
     let mut accounts: Vec<Value> = merged.into_values().collect();
+    // ★1.1.24(TICKET=cysr-1124-acctorder-1218) 데몬(`usage.accounts`)과 같은 함수 — 사람이 읽는 차례(1-2-3).
+    //   종전 (provider, label) 사전순은 `user2@` < `user@` 라 2-3-1 이었다. ui 는 이 차례를 그대로 그린다.
+    let row_key = |r: &Value| {
+        (
+            r["provider"].as_str().unwrap_or("").to_string(),
+            r["label"].as_str().unwrap_or("").to_string(),
+            r["account_id"].as_str().unwrap_or("").to_string(),
+        )
+    };
     accounts.sort_by(|x, y| {
-        (x["provider"].as_str().unwrap_or(""), x["label"].as_str().unwrap_or(""))
-            .cmp(&(y["provider"].as_str().unwrap_or(""), y["label"].as_str().unwrap_or("")))
+        let (a, b) = (row_key(x), row_key(y));
+        cys::account_order::cmp((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2))
     });
     accounts
 }
@@ -14037,6 +14046,33 @@ exit 0
             {"provider": "claude", "account_id": "u-2", "label": "b", "profiles": [".claude-2"], "updated_at": null}
         ]});
         assert_eq!(merge_account_rows(&[two]).len(), 2);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-2-3 순서여야」) — 병합 결과 차례 = 데몬과 **같은 함수**
+    /// (`cys::account_order`). 종전 = 라벨 사전순이라 `user2@` < `user3@` < `user@`(숫자가 `@` 앞) = 2-3-1 이었다.
+    /// 본부·부서 응답이 각자 다른 차례(데몬 종전 UUID 차례 포함)로 와도 결과는 1-2-3 → 그 밖 provider.
+    #[test]
+    fn merge_rows_follow_the_human_account_order() {
+        let hq = json!({"accounts": [
+            {"provider": "claude", "account_id": "66e877cb", "label": "user@example.com", "profiles": [".claude"], "updated_at": 10.0},
+            {"provider": "claude", "account_id": "73de8b48", "label": "user3@example.com", "profiles": [".claude-acct3"], "updated_at": 10.0},
+            {"provider": "codex", "account_id": "default", "label": "OpenAI Codex", "profiles": [".codex"], "updated_at": null}
+        ]});
+        let dept = json!({"accounts": [
+            {"provider": "claude", "account_id": "d1599af5", "label": "user2@example.com", "profiles": [".claude-acct2"], "updated_at": 10.0},
+            {"provider": "claude", "account_id": "66e877cb", "label": "user@example.com", "profiles": [".cys/claude-default-dept-1"], "updated_at": 11.0}
+        ]});
+        for resps in [[hq.clone(), dept.clone()], [dept.clone(), hq.clone()]] {
+            let got: Vec<String> = merge_account_rows(&resps)
+                .iter()
+                .map(|r| format!("{}:{}", r["provider"].as_str().unwrap(), r["label"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                got,
+                ["claude:user@example.com", "claude:user2@example.com", "claude:user3@example.com", "codex:OpenAI Codex"],
+                "병합 결과가 사람이 읽는 차례(1-2-3)가 아니다"
+            );
+        }
     }
 
     // ── 0.14.43 계정 병합 가산 키(current_profiles · in_use · alias) 검체 ──────────────

@@ -167,7 +167,9 @@ export interface AcctLimitRow {
 /** (A · 12-01 실측 OAuth five_hour=null · limits[] 에 session 없음 · statusline 도 7d 만) 5h 를 그리지 않는 까닭 한 줄. */
 export const FIVE_HOUR_ABSENT_NOTE = "5시간 한도: 출처가 현재 제공하지 않음";
 /** (TICKET=cysr-1118-ui ② · 박사님 11-22 19:4x 「계정도 하나밖에 안 보인다」) 계정마다 7d 최고 한 줄(관측 전·7d 없는 계정은 빠짐 = accountRates 와 같은 거르기).
- *  차례 = 이름순(값이 바뀌어도 줄이 자리를 바꾸지 않게) · 같은 이름이면 뒤에 번호. 짧은 줄 = 「43% · 금 06:00」(216px 에 이름과 함께 들도록 「초기화」 낱말은 툴팁으로). */
+ *  차례 = **받은 차례 그대로**(값이 바뀌어도 줄이 자리를 바꾸지 않게) — 받는 목록(usage_accounts_all)이 데몬과 같은 함수(`cys::account_order` · 계정1-2-3 사람 차례)로
+ *  이미 정렬돼 온다(TICKET=cysr-1124-acctorder-1218 · 종전 = 폴더 라벨·별명 사전순이라 다른 화면(설정 숨기기 목록 = 받은 차례)과 어긋날 수 있었다) · 같은 이름이면 뒤에 번호.
+ *  짧은 줄 = 「43% · 금 06:00」(216px 에 이름과 함께 들도록 「초기화」 낱말은 툴팁으로). */
 export function accountLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): AcctLimitRow[] {
   const byKey = new Map<string, AcctRow>();
   for (const a of accounts ?? []) if (a) byKey.set(acctKey(a as unknown as AcctRow), a as unknown as AcctRow); // 같은 행 · 라벨 함수(usagebar)가 받는 꼴로
@@ -197,7 +199,7 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     const a = byKey.get(key);
     return { key, base: a ? accountShortLabel(a) : "계정", r };
   });
-  rows.sort((x, y) => (x.base === y.base ? (x.key < y.key ? -1 : x.key > y.key ? 1 : 0) : x.base < y.base ? -1 : 1));
+  // (cysr-1124-acctorder) 다시 정렬하지 않는다 — best 는 accountRates 가 계정을 받은 차례대로 넣은 Map(삽입 차례 = 받은 차례)이다.
   const seen = new Map<string, number>();
   return rows.map(({ key, base, r }) => {
     const n = (seen.get(base) ?? 0) + 1;

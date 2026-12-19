@@ -1,0 +1,447 @@
+//! ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 순환 관문 — **사람 줄 판정(순수)**. 설계 = 워커 폴더
+//! `DESIGN-cycle-deadlock-1219.md` 5.7판 5-0 (3).
+//!
+//! 【위협 모델】 막는 것 = 우연·사고(사람이 이야기 중인 좌석이 기계 판정 착오로 비워지는 것) · 막지 않는 것 = 같은
+//!   사용자 계정의 사람이 일부러 기계 글을 흉내 내는 것. 같은 사용자 계정 안의 사고 방지 층이지 보안 경계가 아니다
+//!   (`caller_session.rs` 머리말과 같은 고지). **틀리는 방향은 늦어짐** — 모르는 꼴·못 읽은 것은 전부 사람 쪽이다.
+//!
+//! 【불변식 하나】 세지 않는 줄은 기계임이 **양성으로 확인된** 줄뿐이다:
+//!   ① 배달 장부와 맞고 **그 글을 넣은 쪽이 확인됨**([`Injector`]) ② `isMeta` — 단 출처 칸이 `peer`·`human` 이면 사람 쪽
+//!   ③ `isCompactSummary` ④ 출처 칸이 작업 알림 ⑤ 걷는 하네스 마커 블록([`WALKED_MARKERS`])만으로 된 줄. 그 밖은 전부 사람 쪽.
+//!   이 정의 하나를 사람 있음 판정 · 답 끝 시각 · 놓친 글 알림이 같이 쓴다(자리마다 따로 적지 않는다).
+//!
+//! 기준 커밋의 `mission_gate::harness_origin`·`harness_strip` 을 부르지 않는 까닭: 그쪽은 「이 프롬프트를 오너 임무로 등록할까」
+//! 를 묻는 판정이라 사람이 친 슬래시 명령·`!` 명령·`<summary>` 를 기계 쪽에 두고, 짝 맞는 태그를 이름과 무관하게 걷고, 긴 글은
+//! 앞부분만 본다 — 「사람이 지금 여기 있는가」 를 묻는 이 자리에서는 셋 다 사람 글을 빼는 쪽으로 틀린다(설계 5.4판 D26).
+
+use serde_json::Value;
+
+/// ⑤ 에서 걷는 하네스 마커 — `mission_gate.rs` 의 17개 가운데 「기계임이 양성으로 확인된」 일곱(설계 5-0 (3) 표).
+/// 사람이 친 명령의 자국(`command-*`·`bash-input`·`ide_selection`)과 일상 낱말(`summary`·`status` 등)은 걷지 않는다.
+pub(crate) const WALKED_MARKERS: [&str; 7] = [
+    "task-notification",
+    "system-reminder",
+    "local-command-caveat",
+    "local-command-stdout",
+    "local-command-stderr",
+    "bash-stdout",
+    "bash-stderr",
+];
+
+/// ① 의 「넣은 쪽이 확인됨」 네 갈래(설계 5-0 (3) ㉮~㉱). 모름 = `None` = 사람 쪽.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Injector {
+    /// ㉮ 사슬이 그 좌석의 에이전트 홉(실행 이미지)을 거친 보냄.
+    Seat,
+    /// ㉯ 데몬이 띄운 것(스케줄 잡 자식 · 위임 표에서 시작 시각까지 맞은 순환 작업 자식).
+    DaemonChild,
+    /// ㉰ 그 좌석의 살아 있는 점유를 쥔 순환 도구(pid ∧ 시작 시각 ∧ 실행 이미지 = cys ∧ `cycle-agent`).
+    ClaimHolder,
+    /// ㉱ 데몬 안에서 만든 글 · 앱이 토큰으로 낸 자동 글.
+    DaemonInternal,
+}
+
+/// 대화 기록의 「들어온 글」 줄 꼴(설계 5-0 (3) 입구 ㉡ — ⓐ 사용자 글 줄 ⓑ 대기열 기록).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineKind {
+    /// `type:user` · 내용이 글(도구 결과 줄은 빼고).
+    UserText,
+    /// `queue-operation` 의 넣기.
+    QueueEnqueue,
+    /// `attachment: queued_command`(턴 도중 꺼냄).
+    QueuedCommand,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InputLine {
+    pub(crate) kind: LineKind,
+    pub(crate) text: String,
+    /// 글 아닌 내용(그림 등)이 있다 — 마커만 걷어 비어도 사람 쪽이다.
+    pub(crate) has_media: bool,
+    pub(crate) is_meta: bool,
+    pub(crate) compact: bool,
+    pub(crate) origin: Option<String>,
+    pub(crate) ts: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotCounted {
+    Ledger,
+    Meta,
+    CompactSummary,
+    TaskNotification,
+    MarkersOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Human,
+    NotCounted(NotCounted),
+}
+
+/// RFC3339(대화 기록 `timestamp`) → epoch 초. 못 읽으면 None.
+pub(crate) fn parse_ts(s: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp() as f64 + f64::from(d.timestamp_subsec_millis()) / 1000.0)
+}
+
+fn origin_kind(v: &Value) -> Option<String> {
+    v.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str).map(str::to_string)
+}
+
+/// 대화 기록 한 줄 → 「들어온 글」 이면 Some. 도구 결과 줄 · 응답 · 그 밖 붙임 · 넣기 아닌 대기열 기록 = None.
+pub(crate) fn input_line(rec: &Value) -> Option<InputLine> {
+    let ts = rec.get("timestamp").and_then(Value::as_str).and_then(parse_ts);
+    match rec.get("type").and_then(Value::as_str)? {
+        "user" => {
+            let content = rec.get("message")?.get("content")?;
+            let (text, has_media) = match content {
+                Value::String(s) => (s.clone(), false),
+                Value::Array(parts) => {
+                    if parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("tool_result")) {
+                        return None;
+                    }
+                    let mut t = String::new();
+                    let mut media = false;
+                    for p in parts {
+                        match p.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if !t.is_empty() {
+                                    t.push('\n');
+                                }
+                                t.push_str(p.get("text").and_then(Value::as_str).unwrap_or(""));
+                            }
+                            _ => media = true,
+                        }
+                    }
+                    (t, media)
+                }
+                _ => return None,
+            };
+            Some(InputLine {
+                kind: LineKind::UserText,
+                text,
+                has_media,
+                is_meta: rec.get("isMeta").and_then(Value::as_bool).unwrap_or(false),
+                compact: rec.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false),
+                origin: origin_kind(rec),
+                ts,
+            })
+        }
+        "queue-operation" if rec.get("operation").and_then(Value::as_str) == Some("enqueue") => Some(InputLine {
+            kind: LineKind::QueueEnqueue,
+            text: rec.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+            has_media: false,
+            is_meta: false,
+            compact: false,
+            origin: None,
+            ts,
+        }),
+        "attachment" => {
+            let a = rec.get("attachment")?;
+            if a.get("type").and_then(Value::as_str) != Some("queued_command") {
+                return None;
+            }
+            Some(InputLine {
+                kind: LineKind::QueuedCommand,
+                text: a.get("prompt").and_then(Value::as_str).unwrap_or("").to_string(),
+                has_media: false,
+                is_meta: false,
+                compact: false,
+                origin: origin_kind(a),
+                ts,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 짝 맞는 블록 하나를 찾는다 — `<name>` 또는 `<name …>` 로 열고 `</name>` 로 닫힌 것만(짝 없는 태그는 손대지 않는다 —
+/// 기준 커밋도 짝 없는 태그에서 끝까지 자르던 폴백을 「오너 지시를 통째로 삼켰다」 며 없앴다 `mission_gate.rs:380-385`).
+fn find_block(s: &str, name: &str, from: usize) -> Option<(usize, usize)> {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut at = from;
+    while let Some(rel) = s[at..].find(&open) {
+        let start = at + rel;
+        let after = start + open.len();
+        let next = s[after..].chars().next();
+        if matches!(next, Some('>') | Some(' ') | Some('\n') | Some('\t')) {
+            if let Some(gt) = s[after..].find('>') {
+                let body_from = after + gt + 1;
+                if let Some(c) = s[body_from..].find(&close) {
+                    return Some((start, body_from + c + close.len()));
+                }
+            }
+            return None; // 짝 없음 — 이 이름의 뒤쪽 블록도 보지 않는다(보수적으로 사람 쪽)
+        }
+        at = after;
+    }
+    None
+}
+
+/// ⑤ — 걷는 일곱 이름의 짝 맞는 블록만 **줄 전문에서** 걷어 낸 나머지(앞부분 상한 없음).
+pub(crate) fn strip_known_markers(text: &str) -> String {
+    text.to_string() // 붉은 시험용 껍데기
+}
+
+/// 장부 대조 전에 대화 기록 쪽 붙여넣기 감싸기(`<pasted_content id="…">` … `</pasted_content id="…">`)를 벗긴다(설계 F1 · K6).
+pub(crate) fn unwrap_pasted(text: &str) -> String {
+    text.to_string() // 붉은 시험용 껍데기
+}
+
+/// 슬래시 명령 줄(`<command-name>…</command-name>` · `<command-args>…</command-args>`)에서 명령 글자(이름 + 인자)를 꺼낸다 —
+/// 데몬·순환 도구가 넣은 명령(순환 자신의 비우기)은 이 글자로 장부와 맞춘다(설계 5-0 (3) 표 `command-*` 줄).
+pub(crate) fn command_text(text: &str) -> Option<String> {
+    let _ = text; None // 붉은 시험용 껍데기
+}
+
+/// 배달 장부 대조 — 그 좌석 장부 줄만 넣는다. 장부 줄 하나가 덮는 대화 줄 = **넣기 1줄 + 꺼냄 1줄**(설계 F1).
+#[derive(Debug, Default)]
+pub(crate) struct LedgerMatcher {
+    entries: Vec<LedgerEntry>,
+}
+
+#[derive(Debug)]
+struct LedgerEntry {
+    digest: String,
+    injector: Option<Injector>,
+    ts: Option<f64>,
+    enqueue_used: bool,
+    take_used: bool,
+}
+
+/// 장부 시각과 대화 기록 시각의 허용 차(초) — 장부는 넣기 전에 쓰이므로 대화 줄이 장부보다 앞이면 그 글이 아니다.
+const LEDGER_SKEW_SECS: f64 = 2.0;
+
+impl LedgerMatcher {
+    pub(crate) fn push(&mut self, digest: &str, injector: Option<Injector>, ts: Option<f64>) {
+        self.entries.push(LedgerEntry { digest: digest.to_string(), injector, ts, enqueue_used: false, take_used: false });
+    }
+
+    /// 맞는 장부 줄을 하나 소비하고 그 줄의 넣은 쪽을 돌려준다. 장부에 없음 = None · 있되 넣은 쪽 모름 = Some(None).
+    fn take(&mut self, kind: LineKind, digest: &str, line_ts: Option<f64>) -> Option<Option<Injector>> {
+        let e = self.entries.iter_mut().find(|e| {
+            e.digest == digest
+                && match kind {
+                    LineKind::QueueEnqueue => !e.enqueue_used,
+                    _ => !e.take_used,
+                }
+                && match (e.ts, line_ts) {
+                    (Some(l), Some(t)) => t + LEDGER_SKEW_SECS >= l,
+                    _ => true,
+                }
+        })?;
+        match kind {
+            LineKind::QueueEnqueue => e.enqueue_used = true,
+            _ => e.take_used = true,
+        }
+        Some(e.injector)
+    }
+}
+
+/// 한 줄의 판정 — 불변식 ①~⑤(모듈 머리말). 장부 대조는 맞은 장부 줄을 소비한다(같은 글의 둘째 넣기·꺼냄은 사람 쪽).
+pub(crate) fn classify(line: &InputLine, ledger: &mut LedgerMatcher) -> Verdict {
+    let _ = (line, ledger); Verdict::Human // 붉은 시험용 껍데기
+}
+
+#[cfg(test)]
+mod tests {
+    //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.
+    //! 본문은 지어낸 글이고, 줄 꼴(칸 이름)은 실좌석 대화 기록에서 뜬 꼴이다(5-0 (3) · VERIFY-v4 §3-2).
+    use super::*;
+    use serde_json::json;
+
+    fn user(text: &str) -> Value {
+        json!({"type": "user", "timestamp": "2026-12-19T02:00:10.000Z", "message": {"role": "user", "content": text}})
+    }
+    fn user_with(text: &str, extra: Value) -> Value {
+        let mut v = user(text);
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+    fn enqueue(text: &str) -> Value {
+        json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-19T02:00:10.000Z", "content": text})
+    }
+    fn queued_command(text: &str, origin_kind: &str) -> Value {
+        json!({"type": "attachment", "timestamp": "2026-12-19T02:00:11.000Z",
+               "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt", "origin": {"kind": origin_kind}}})
+    }
+    fn verdict(rec: &Value, ledger: &mut LedgerMatcher) -> Option<Verdict> {
+        input_line(rec).map(|l| classify(&l, ledger))
+    }
+    fn none() -> LedgerMatcher {
+        LedgerMatcher::default()
+    }
+    /// 장부 줄 — 글 · 넣은 쪽(None = 모름) · 시각(02:00:09 = 대화 줄보다 1초 앞).
+    fn ledger_of(entries: &[(&str, Option<Injector>)]) -> LedgerMatcher {
+        let mut m = LedgerMatcher::default();
+        for (t, inj) in entries {
+            m.push(&crate::delivery::digest_text(t), *inj, Some(epoch("2026-12-19T02:00:09.000Z")));
+        }
+        m
+    }
+    fn epoch(s: &str) -> f64 {
+        parse_ts(s).expect("시각")
+    }
+    const HUMAN: Option<Verdict> = Some(Verdict::Human);
+    fn nc(w: NotCounted) -> Option<Verdict> {
+        Some(Verdict::NotCounted(w))
+    }
+
+    #[test]
+    fn h9_tool_result_and_other_records_are_not_input() {
+        let tr = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]}});
+        assert_eq!(input_line(&tr), None);
+        let asst = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}});
+        assert_eq!(input_line(&asst), None);
+        let deq = json!({"type": "queue-operation", "operation": "dequeue"});
+        assert_eq!(input_line(&deq), None);
+        let att = json!({"type": "attachment", "attachment": {"type": "date", "date": "x"}});
+        assert_eq!(input_line(&att), None);
+    }
+
+    #[test]
+    fn h9_53_marker_block_plus_human_text_is_human() {
+        // ⓐ 블록 + 줄바꿈 + 사람 글 · ⓑ 블록 + 「네」 · ⓒ 블록뿐
+        let a = user("<system-reminder>\nctx\n</system-reminder>\n지금 순환하지 마");
+        let b = user("<system-reminder>ctx</system-reminder>\n네");
+        let c = user("<system-reminder>ctx</system-reminder>\n");
+        assert_eq!(verdict(&a, &mut none()), HUMAN);
+        assert_eq!(verdict(&b, &mut none()), HUMAN);
+        assert_eq!(verdict(&c, &mut none()), nc(NotCounted::MarkersOnly));
+    }
+
+    #[test]
+    fn h9_53_meta_line_and_pasted_only_human() {
+        // ⓓ isMeta 글 줄(출처 없음) = 세지 않음 · ⓔ 붙여넣기 감싸기만으로 된 사람 글(장부에 없음) = 사람 쪽
+        let d = user_with("Continue from where you left off.", json!({"isMeta": true}));
+        assert_eq!(verdict(&d, &mut none()), nc(NotCounted::Meta));
+        let e = user("<pasted_content id=\"ab12\">\n긴 지시 글\n</pasted_content id=\"ab12\">");
+        assert_eq!(verdict(&e, &mut none()), HUMAN);
+    }
+
+    #[test]
+    fn h9_53_enqueue_task_notification_only() {
+        // ⓕ 넣기 줄 · 작업 알림 블록뿐(출처 칸 없음 — F2)
+        let f = enqueue("<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>");
+        assert_eq!(verdict(&f, &mut none()), nc(NotCounted::MarkersOnly));
+    }
+
+    #[test]
+    fn h9_54_unknown_tag_summary_long_tail_compact() {
+        // ⓖ 모르는 태그로 감싼 사람 글 · ⓗ isCompactSummary · ⓘ 긴 글 뒤쪽에만 사람 글 · ⓙ <summary> 로 감싼 사람 글
+        assert_eq!(verdict(&user("<request>지금 비우지 마</request>"), &mut none()), HUMAN);
+        let h = user_with("This session is being continued…", json!({"isCompactSummary": true}));
+        assert_eq!(verdict(&h, &mut none()), nc(NotCounted::CompactSummary));
+        let long = format!("<system-reminder>{}</system-reminder>\n이건 사람 말", "가".repeat(20_000));
+        assert_eq!(verdict(&user(&long), &mut none()), HUMAN);
+        assert_eq!(verdict(&user("<summary>이 요약대로 해</summary>"), &mut none()), HUMAN);
+    }
+
+    #[test]
+    fn h9_54_command_lines() {
+        // ⓚ 장부에 없는 슬래시 명령 = 사람 쪽 / 장부의 명령 글자와 맞음(순환 자신의 비우기 · 넣은 쪽 확인) = 세지 않음
+        let cmd = user("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>");
+        assert_eq!(verdict(&cmd, &mut none()), HUMAN);
+        let mut l = ledger_of(&[("/clear", Some(Injector::ClaimHolder))]);
+        assert_eq!(verdict(&cmd, &mut l), nc(NotCounted::Ledger));
+        // ⓛ `!` 명령 자체 = 사람 쪽 · ⓜ 슬래시 명령의 출력뿐 = 세지 않음
+        assert_eq!(verdict(&user("<bash-input>ls</bash-input>"), &mut none()), HUMAN);
+        assert_eq!(verdict(&user("<local-command-stdout>done</local-command-stdout>"), &mut none()), nc(NotCounted::MarkersOnly));
+    }
+
+    #[test]
+    fn h9_55_injector_must_be_confirmed() {
+        // ⓝⓡⓢ 장부와 맞지만 넣은 쪽 모름 = 사람 쪽 · ⓞⓟⓠ 확인됨 = 세지 않음
+        let t = "[보고] 끝났다";
+        assert_eq!(verdict(&user(t), &mut ledger_of(&[(t, None)])), HUMAN);
+        for inj in [Injector::Seat, Injector::DaemonChild, Injector::ClaimHolder, Injector::DaemonInternal] {
+            assert_eq!(verdict(&user(t), &mut ledger_of(&[(t, Some(inj))])), nc(NotCounted::Ledger), "{inj:?}");
+        }
+    }
+
+    #[test]
+    fn h9_55_origin_beats_is_meta() {
+        // ⓣ isMeta + 출처 peer = 사람 쪽 · ⓤ isMeta + 출처 human = 사람 쪽 · ⓥ isMeta + 출처 없음 = 세지 않음
+        let p = user_with("다리로 온 글", json!({"isMeta": true, "origin": {"kind": "peer"}}));
+        let h = user_with("사람 글", json!({"isMeta": true, "origin": {"kind": "human"}}));
+        let n = user_with("훅 되먹임", json!({"isMeta": true}));
+        assert_eq!(verdict(&p, &mut none()), HUMAN);
+        assert_eq!(verdict(&h, &mut none()), HUMAN);
+        assert_eq!(verdict(&n, &mut none()), nc(NotCounted::Meta));
+    }
+
+    #[test]
+    fn h9_origin_task_notification_and_queued_command() {
+        let tn = user_with("<task-notification>x</task-notification> 덧말", json!({"origin": {"kind": "task-notification"}}));
+        assert_eq!(verdict(&tn, &mut none()), nc(NotCounted::TaskNotification));
+        assert_eq!(verdict(&queued_command("알림", "task-notification"), &mut none()), nc(NotCounted::TaskNotification));
+        assert_eq!(verdict(&queued_command("사람이 턴 도중 친 글", "human"), &mut none()), HUMAN);
+    }
+
+    #[test]
+    fn h9_56_wake_line_needs_confirmed_injector() {
+        // ㉥ 데몬 스케줄 잡 자식이 넣은 깨우기 줄(origin human 으로 적혀도) = 세지 않음 · ㉦ 넣은 쪽 모름 = 사람 쪽(R19)
+        let w = user_with("[wake#507a6c] 인박스 1건", json!({"origin": {"kind": "human"}}));
+        assert_eq!(verdict(&w, &mut ledger_of(&[("[wake#507a6c] 인박스 1건", Some(Injector::DaemonChild))])), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&w, &mut ledger_of(&[("[wake#507a6c] 인박스 1건", None)])), HUMAN);
+    }
+
+    #[test]
+    fn h9_image_only_human_line_is_human() {
+        let img = json!({"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "x"}}]}, "origin": {"kind": "human"}});
+        assert_eq!(verdict(&img, &mut none()), HUMAN);
+    }
+
+    #[test]
+    fn k6_pasted_wrapped_daemon_text_matches_ledger() {
+        let body = "[CYCLE-PRE] 저장하라";
+        let wrapped = format!("<pasted_content id=\"9f\">\n{body}\n</pasted_content id=\"9f\">");
+        assert_eq!(verdict(&user(&wrapped), &mut ledger_of(&[(body, Some(Injector::ClaimHolder))])), nc(NotCounted::Ledger));
+    }
+
+    #[test]
+    fn k6_one_ledger_line_covers_enqueue_and_dequeue_once() {
+        // 턴 도중 데몬 글 = 넣기 1줄 + 꺼냄 1줄(queued_command 또는 사용자 줄) · 같은 글의 둘째 넣기(사람이 다시 보냄) = 사람 쪽
+        let t = "[보고] 워커 끝";
+        let mut l = ledger_of(&[(t, Some(Injector::Seat))]);
+        assert_eq!(verdict(&enqueue(t), &mut l), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&queued_command(t, "human"), &mut l), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&enqueue(t), &mut l), HUMAN, "둘째 넣기는 장부 줄이 없다");
+        let mut l2 = ledger_of(&[(t, Some(Injector::Seat))]);
+        assert_eq!(verdict(&enqueue(t), &mut l2), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&user(t), &mut l2), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&user(t), &mut l2), HUMAN, "둘째 꺼냄은 사람 쪽");
+    }
+
+    #[test]
+    fn k6_ledger_line_after_transcript_line_does_not_cover() {
+        // 장부 줄 시각이 대화 줄보다 한참 뒤 = 그 글이 아니다(같은 글을 사람이 먼저 보냈다)
+        let t = "같은 말";
+        let mut m = LedgerMatcher::default();
+        m.push(&crate::delivery::digest_text(t), Some(Injector::Seat), Some(epoch("2026-12-19T02:05:00.000Z")));
+        assert_eq!(verdict(&user(t), &mut m), HUMAN);
+    }
+
+    #[test]
+    fn k13_cycle_save_instruction_from_claim_holder_not_counted() {
+        // 순환 자신의 저장 지시 — ⓐ 한가한 좌석 = 사용자 줄 하나 · ⓑ 턴 도중 = 넣기 + 꺼냄
+        let t = "[CYCLE-PRE] 지금 하던 일을 저장 파일에 적어라";
+        assert_eq!(verdict(&user(t), &mut ledger_of(&[(t, Some(Injector::ClaimHolder))])), nc(NotCounted::Ledger));
+        let mut l = ledger_of(&[(t, Some(Injector::ClaimHolder))]);
+        assert_eq!(verdict(&enqueue(t), &mut l), nc(NotCounted::Ledger));
+        assert_eq!(verdict(&queued_command(t, "human"), &mut l), nc(NotCounted::Ledger));
+    }
+
+    #[test]
+    fn strip_keeps_unpaired_and_unknown() {
+        assert_eq!(strip_known_markers("<system-reminder>열림만 있음"), "<system-reminder>열림만 있음");
+        assert_eq!(strip_known_markers("<x>a</x>"), "<x>a</x>");
+        assert_eq!(strip_known_markers("앞<bash-stdout>o</bash-stdout>뒤").trim(), "앞뒤");
+        assert_eq!(strip_known_markers("<system-reminder a=\"1\">z</system-reminder>").trim(), "");
+    }
+}

@@ -41,6 +41,7 @@ mod caller_session; // ★1.1.24 좌석에서 떨어져 나간 호출자 판정(
 mod close_auth;
 mod cost;
 mod cwd_probe;
+mod cycle_guarantor; // ★1.1.24 순환 관문 — 사람 줄 판정(TICKET=cysr-1124-cycle-deadlock)
 mod cycle_jobs;
 mod deadman;
 mod delivery;

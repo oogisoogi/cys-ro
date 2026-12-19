@@ -2023,7 +2023,7 @@ v0.14.42 가산분(additive):
 - (1.1.24) 순환 관문·자기 맡김·보증인: 좌석이 자기를 `--detach` 로 맡길 수 있다(데몬 발 작업 — 요청 좌석 신원을 빌리지 않음 · 오너 토큰). 관문 답
   `gate` = `no_live_fire`(살아 있는 문턱 통보 없음) · `held_human`·`held_unjudged`(지금은 아님 — 끝 코드 96 · 데몬이 적어 두고 조용해지면 대신 누른다 ·
   다시 맡기지 않는다) · `self_sync_denied`(자기 순환은 `--detach` 로) · 답에 `text`(보증인을 끄면 「한 고비 끝난 뒤 다시 맡겨라」). 깃발
-  `CYS_CYCLE_GATE`·`CYS_CYCLE_GUARANTOR`·`CYS_CYCLE_ROLE_SAVE_MASTER`(끄는 값 `0` · 환경값 또는 `~/.cys/policy.json`). 좌석 행 `ctx_guard.held`·
+  `CYS_CYCLE_GATE`(**기본 끔** · 켜는 값 `1` 만 · 환경값이 정하고 없으면 `~/.cys/policy.json` — 데몬과 CLI 가 각자 읽으니 끄고 켤 때는 정책 파일 하나로)·`CYS_CYCLE_GUARANTOR`·`CYS_CYCLE_ROLE_SAVE_MASTER`(관문 깃발 뒤 · 끄는 값 `0`). 오너 정지 파일 `AUTOPILOT_PAUSED`(팩 · 좌석 `_round`)가 있으면 보증인·자기 맡김도 쉰다. 좌석 행 `ctx_guard.held`·
   `ctx_guard.guarantee`·`ctx_guard.window_estimated`. 이벤트 `cycle.gate_observed`·`cycle.held`·`cycle.held_cleared`·`cycle.guarantee_waiting`·
   `cycle.guarantee_started`·`cycle.guarantee_panic`·`cycle.arrived`·`cycle.arrival_failed`(가산 키 `retried`·`untouched`)·`cycle.arrival_retry`(`how` =
   `reinject_check` 입력칸이 비어 `reinject --check` 한 번 | `clear_reput` 입력칸에 남은 그 본문을 비우고 다시 넣기 한 번)·`queue.guarantee_hold_released`

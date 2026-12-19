@@ -249,6 +249,7 @@ enum Command {
     /// 88=진행 중(송신 0건): 다른 집행자의 사이클이 진행 중이다(--fire 가 있으면 단일 전체 시한이 남기는 만큼 — 기본 --timeout 120 에서 최대 30초 — 끝나기를 기다린 뒤) — 이미 처리됨이 아니다. 턴 안에서 기다리거나 곧바로 재집행하지 말고 끝낸다: 그 사이클이 clear 전에 끝나면 데몬이 같은 통보를 한 번 재배달하고(redelivery) 그때 같은 --fire 로 다시 집행해도 된다(데몬이 판정 · 끝났으면 87).
     /// 1콜 최악 시간 = 단일 전체 시한 570초(점유 대기 포함 · Claude Code Bash 도구 상한 600초 − 여유 30 · 데몬이 응답하는 가정 — RPC 왕복·clear 송신·재주입 붙여넣기는 각 무진행 상한 40초로 따로 묶이며 예산 밖이라, 데몬이 굳으면 그만큼 넘을 수 있다): clear 전 단계(0~4)는 570 − clear 뒤 몫(2×75 + 30)까지만 기다리므로 clear 가 나갔으면 clear 실효 확인·재주입 몫이 늘 남는다.
     /// 89=접수(--detach): 데몬이 이 1콜을 대신 띄워 끝까지 붙든다(요청 좌석 신원 · 일반 좌석 동시 2 · 우선 좌석 master·CEO·CSO 는 따로 칸이 있어 기다리지 않고 먼저 · 좌석당 단일 비행) — 이 1콜은 곧바로 돌아온다(턴 안 대기 없음). 결과(위 종료코드와 사유 1줄)는 끝나면 요청 좌석의 큐로 한 번 온다(`[cycle-result] … rc=N`). --detach 에서 87 은 이미 끝난 통보 또는 이 좌석이 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝났다(재집행 금지) · 88 은 다른 집행자의 사이클·작업이 진행 중이다(기다리지 않고 곧바로 — 재배달을 기다린다).
+    /// 96=지금은 아님(송신 0건 · 1.1.24): 데몬 관문이 대상 좌석(master·ceo)을 사람과 대화 중이거나 판정이 서지 않음으로 읽었다 — 실패가 아니다. 다시 맡기지 않는다: 대화가 10분쯤 조용해지면 데몬이 대신 누른다.
     CycleAgent {
         #[arg(long)]
         role: Option<String>,
@@ -1775,7 +1776,7 @@ const EXIT_DIRECTIVE_REFUSED: i32 = 90;
 /// Family: the direct-write OUTCOME codes of B-360 - 90 (`EXIT_DIRECTIVE_REFUSED`, launch-agent: zero bytes, pane kept)
 /// and 91 (any command: outcome unknown); passed = 0 and refused = 1 elsewhere. It sits right after 90 because it is the
 /// third outcome of the same write path. Neighbours for a reader scanning 80..91: 80-81 clear verification, 82-83
-/// verifier, 84-89 cycle-agent, then this family. 95-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
+/// verifier, 84-89 cycle-agent, then this family. 95 = `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent) · 96 = `EXIT_CYCLE_HELD`(cycle-agent 「지금은 아님」 · 1.1.24) · 97-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
 /// `EXIT_SESSION_LIVENESS_UNKNOWN` — both 「held, no new conversation」 · session_lease_cli · 94 = `EXIT_REUSE_DRAFT_HELD`). Outside sysexits 64-78.
 const EXIT_WRITE_OUTCOME_UNKNOWN: i32 = 91;
 
@@ -1866,6 +1867,12 @@ const CYCLE_SKIPPED_TOKEN: &str = "cycle-skipped:";
 /// 데몬이 그 통보를 한 번 재배달한다(`context.threshold` · 같은 fire_id · redelivery) — 그 재배달이 다시 집행할 계기다.
 const EXIT_CYCLE_BUSY: i32 = 88;
 const CYCLE_BUSY_TOKEN: &str = "cycle-busy:";
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 「지금은 아님 — 데몬이 다시 본다」: 데몬 관문이 대상 좌석을 사람과 대화
+/// 중(held_human)이거나 판정이 서지 않음(held_unjudged)으로 읽었다. 아무것도 보내지 않았다(저장 지시·clear 0건) · 실패가 아니고
+/// 다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다. 옛 데몬은 이 답을 내지 않는다(88 로 읽던 자리).
+/// 번호: 설계는 95 였으나 95 는 이미 `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent · lib.rs)가 쓴다 → 비어 있는 첫 번호 96.
+const EXIT_CYCLE_HELD: i32 = 96;
+const CYCLE_HELD_TOKEN: &str = "cycle-held:";
 /// 유휴 대기 만료 머리표. 대상 턴 종료 뒤 재시도 또는 --timeout 연장.
 /// 자동 경로(javis_cycle_autopilot)는 84/85 를 `held_noop` 으로 종결하고
 /// held_cooldown_secs(지수 · 300→600→1200s 상한) 뒤 자동 재시도한다 · 구조적(구 데몬
@@ -2382,6 +2389,7 @@ fn cycle_agent_exit(result: &Result<(), String>) -> i32 {
         Err(e) if e.starts_with(CYCLE_REINJECT_HELD_TOKEN) => EXIT_CYCLE_REINJECT_HELD,
         Err(e) if e.starts_with(CYCLE_SKIPPED_TOKEN) => EXIT_CYCLE_SKIPPED,
         Err(e) if e.starts_with(CYCLE_BUSY_TOKEN) => EXIT_CYCLE_BUSY,
+        Err(e) if e.starts_with(CYCLE_HELD_TOKEN) => EXIT_CYCLE_HELD,
         Err(e) if e.starts_with(VERIFIER_COLLISION_TOKEN) => EXIT_VERIFIER_COLLISION,
         Err(e) if e.starts_with(VERIFIER_UNRESOLVED_TOKEN) => EXIT_VERIFIER_UNRESOLVED,
         // ★(B-360 R2) a write of the cycle has an unknown outcome (it may still land): stop, and do not let it read as 1
@@ -26984,6 +26992,13 @@ impl CycleClaim {
                     return Ok(CycleClaim { sid, held: false });
                 }
             };
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 95(데몬이 다시 본다).
+            if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+                return Err(format!(
+                    "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(사람과 대화 중이거나 판정이 서지 않았다). 저장 지시·clear \
+                     송신 0건 · 다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다"
+                ));
+            }
             return match r["claim"].as_str() {
                 Some("busy") => {
                     let now = std::time::Instant::now();
@@ -27014,6 +27029,10 @@ impl CycleClaim {
                         },
                     ))
                 }
+                Some("stale") if r["gate"].as_str() == Some("no_live_fire") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 \
+                     때만 맡긴다(저장 지시·clear 송신 0건)"
+                )),
                 Some("stale") => Err(format!(
                     "{CYCLE_SKIPPED_TOKEN} 통보 {} 뒤 surface:{sid} 의 사이클이 이미 끝났다 — 같은 통보를 다시 집행하지 않는다(저장 지시·clear \
                      송신 0건 · 재집행 금지)",
@@ -52131,6 +52150,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             (VERIFIER_UNRESOLVED_TOKEN, EXIT_VERIFIER_UNRESOLVED),
             (CYCLE_SKIPPED_TOKEN, EXIT_CYCLE_SKIPPED),
             (CYCLE_BUSY_TOKEN, EXIT_CYCLE_BUSY),
+            (CYCLE_HELD_TOKEN, EXIT_CYCLE_HELD),
             (token, code),
         ];
         for &(prefix, expected) in &contracts {
@@ -52166,6 +52186,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             EXIT_CYCLE_SKIPPED,
             EXIT_CYCLE_BUSY,
             EXIT_CYCLE_DETACHED,
+            EXIT_CYCLE_HELD,
         ] {
             assert!(doc.contains(&format!("{code}=")), "help 에 exit {code} 설명 없음");
         }
@@ -53311,7 +53332,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "claim": verdict, "holder_pid": 4242})
+                        // ★1.1.24 「답+덧칸」 꼴(`busy+held_human`) = 관문의 덧칸 gate 를 싣는다.
+                        let (claim, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(c, g)| (c, Some(g)));
+                        json!({"surface_id": 7, "claim": claim, "holder_pid": 4242, "gate": gate})
                     }
                     // ★(V42R-1) 비동기 접수 — 검체가 CYS_TEST_FAKE_DETACH 로 답을 고른다("method_not_found" = 구 데몬).
                     "surface.cycle_detach" => {
@@ -53487,6 +53510,32 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert_eq!(sent, 0, "{verdict}: 건너뛴 사이클이 송신했다 {calls:?}");
             assert_eq!(calls.iter().filter(|(m, _)| m == "surface.cycle_claim").count(), 1, "{verdict}: 점유 질의 1회(해제 없음)");
         }
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 관문의 덧칸 gate — held_human·held_unjudged = 96(「지금은 아님」 ·
+    /// `--fire` 가 있어도 기다리지 않는다) · no_live_fire = 87 · 덧칸 없는 busy 는 종전 88. 어느 갈래도 저장 지시·clear·표지 송신 0건.
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_gate_held_exits_96_without_sending() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (verdict, want) in [
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("busy+held_unjudged", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
+            ("busy", EXIT_CYCLE_BUSY),
+        ] {
+            std::env::set_var("CYS_TEST_FAKE_CLAIM", verdict);
+            let (exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+            std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+            assert_eq!(exit, want, "{verdict}");
+            let sent = calls
+                .iter()
+                .filter(|(m, _)| m == "surface.send_text" || m == "surface.send_key" || m == "surface.quiesce")
+                .count();
+            assert_eq!(sent, 0, "{verdict}: 송신 {calls:?}");
+        }
+        assert_eq!(cycle_agent_exit(&Err(format!("{CYCLE_HELD_TOKEN} x"))), 96);
+        assert_ne!(EXIT_CYCLE_HELD, cys::EXIT_RESTORE_IN_PROGRESS, "launch-agent 의 95 와 겹치지 않는다");
     }
 
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) `--detach` 는 **접수만** 한다 — 사전검사(대상 해소 · 호출자==검증자) 뒤 `surface.cycle_detach`

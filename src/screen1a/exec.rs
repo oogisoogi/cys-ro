@@ -79,6 +79,38 @@ struct Pending {
     win_no: u32,
     texts: Vec<String>,
     at: Instant,
+    snap: Snap,
+}
+
+/// 카드 때 묶인 창 모습(설계 2-㉤ 「확인 뒤 다시 읽기」 · VERIFY-IMPL-1 M6) — 제목 · 본문 해시 · 선택 범위(위치·길이). 못 읽은 칸 = None.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snap {
+    pub title: String,
+    pub body: Option<u64>,
+    pub range: Option<(isize, isize)>,
+}
+
+/// 카드 수락 판정(순수) — 카드 때와 지금이 제목·본문·커서 모두 같아야. 하나라도 못 읽었거나 다르면 Err(승인 폐기).
+pub fn card_valid(at_card: &Snap, now: &Snap) -> Result<(), String> {
+    if at_card.body.is_none() || at_card.range.is_none() || now.body.is_none() || now.range.is_none() {
+        return Err("본문·커서를 못 읽어".into());
+    }
+    if at_card.title != now.title {
+        return Err(format!("창 제목이 바뀌어(「{}」→「{}」)", at_card.title, now.title));
+    }
+    if at_card.body != now.body {
+        return Err("본문이 바뀌어".into());
+    }
+    if at_card.range != now.range {
+        return Err("커서 자리가 바뀌어".into());
+    }
+    Ok(())
+}
+
+/// 지금 묶인 창 모습 — precheck(창 신원·㉠1·㉠4)를 지난 뒤에만.
+fn snap_of(pid: i32, win_no: u32) -> Result<Snap, String> {
+    let (_, b, title) = precheck(pid, win_no)?;
+    Ok(Snap { title, body: b.str("AXValue").map(|v| hash(&v)), range: b.range("AXSelectedTextRange").map(|r| (r.location, r.length)) })
 }
 
 /// 실행기 상태(앱 안 하나).
@@ -559,9 +591,16 @@ impl Engine {
                 r
             }
             Verdict::Card { where_, what, why } => {
+                let snap = match snap_of(pid, bound) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.ledger(Some(&out), wins.len(), 0, "stop");
+                        return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
+                    }
+                };
                 self.seq += 1;
                 let token = format!("c{}-{}", bound, self.seq);
-                self.pending = Some(Pending { token: token.clone(), pid, win_no: bound, texts: vec![what.clone()], at: Instant::now() });
+                self.pending = Some(Pending { token: token.clone(), pid, win_no: bound, texts: vec![what.clone()], at: Instant::now(), snap });
                 self.ledger(Some(&out), wins.len(), 1, "card");
                 Outcome::Card { token, where_, what, why: why.to_string() }
             }
@@ -588,6 +627,13 @@ impl Engine {
         }
         if p.texts.iter().any(|t| t.is_empty() || policy::has_control(t)) {
             return (Outcome::Stop { line: "글에 줄바꿈·탭·제어 문자가 있어 넣지 않았어요.".into() }, tm);
+        }
+        // 수락 직전 다시 읽기 — 소유 인스턴스·창 신원·㉠1·㉠4 + 카드 때 제목·본문·커서 그대로(M6)
+        if self.owned_pid != Some(p.pid) {
+            return (Outcome::Stop { line: "카드 뒤 실행기 인스턴스가 바뀌어 넣지 않았어요.".into() }, tm);
+        }
+        if let Err(e) = snap_of(p.pid, p.win_no).and_then(|now| card_valid(&p.snap, &now)) {
+            return (Outcome::Stop { line: format!("카드 뒤 {e} — 넣지 않았어요.") }, tm);
         }
         let r = self.put(p.pid, p.win_no, &p.texts, stop, &mut tm);
         tm.total_ms = t0.elapsed().as_millis() as u64;
@@ -721,6 +767,18 @@ mod pure {
         let wins = [wv(Some(2), Some("무제 2"), None), WinVals { no: Some(1), title: Some("품목 목록".into()), doc: Err(-25204) }];
         let e = pick_read("품목 목록 창에서 품목-17 찾아 적어", 2, &wins, &mut |_| panic!("본문을 읽음")).unwrap_err();
         assert!(e.contains("「품목 목록」") && e.contains("저장 여부"), "{e}");
+    }
+
+    // ── M6 카드 수락 = 카드 때와 제목·본문·커서가 같을 때만
+    #[test]
+    fn m6_card_is_void_if_anything_changed() {
+        let a = Snap { title: "무제 2".into(), body: Some(7), range: Some((3, 0)) };
+        assert_eq!(card_valid(&a, &a.clone()), Ok(()));
+        assert!(card_valid(&a, &Snap { body: Some(8), ..a.clone() }).unwrap_err().contains("본문"));
+        assert!(card_valid(&a, &Snap { range: Some((0, 0)), ..a.clone() }).unwrap_err().contains("커서"));
+        assert!(card_valid(&a, &Snap { title: "무제 3".into(), ..a.clone() }).unwrap_err().contains("제목"));
+        assert!(card_valid(&a, &Snap { body: None, ..a.clone() }).unwrap_err().contains("못 읽"));
+        assert!(card_valid(&Snap { range: None, ..a.clone() }, &a).unwrap_err().contains("못 읽"));
     }
 
     // ── ㉡4 저장된 문서 · ㉡6 같은 제목 둘 = 코드 조건(실기에서 텍스트 편집기가 만들지 않음)
@@ -1104,6 +1162,43 @@ mod live {
         let summary = serde_json::json!({"n": rows.len(), "worst_stop_to_return_ms": worst, "changes": ch.len(), "wins0": wins0, "wins_end": wins_end, "pre_stop": format!("{op:?}"), "rows": rows});
         std::fs::write(dir().join("stop.json"), summary.to_string()).unwrap();
         println!("STOP worst={worst:?} changes={} wins_same={}", ch.len(), wins_end == wins0);
+    }
+
+    /// M6 실기: 카드 → 본문 바꿈 → 수락 = 실행 0 · 카드 → 커서 옮김 → 수락 = 실행 0 · 카드 → 그대로 → 수락 = 묶인 창만 1.
+    #[test]
+    #[ignore]
+    fn live_card_reread() {
+        let stop = AtomicBool::new(false);
+        let mut e = Engine::new(Box::new(Fixed(vec![plan1("W1", "본문", "가나다")], 0)), Some(dir().join("ledger-card.jsonl")));
+        let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
+        let b = open_window(pid).unwrap();
+        body_set(pid, b, "처음");
+        e.last = Some((b, hash("처음")));
+        let (mut w, log) = watch(pid, "card", 60);
+        let card = |e: &mut Engine| match e.run("화면: 메모 입력칸에 「가나다」 적어", &stop).0 { Outcome::Card { token, .. } => token, o => panic!("카드 아님 {o:?}") };
+        let mut out = serde_json::Map::new();
+        let t1 = card(&mut e);
+        body_set(pid, b, "처음 고침");
+        e.last = Some((b, hash("처음 고침")));
+        out.insert("body_changed".into(), format!("{:?}", e.confirm(&t1, true, &stop).0).into());
+        let t2 = card(&mut e);
+        let bd = body_of(&windows(pid).into_iter().find(|x| x.0 == b).unwrap().1).unwrap();
+        bd.set_range("AXSelectedTextRange", super::super::ax::CFRange { location: 0, length: 0 });
+        out.insert("cursor_moved".into(), format!("{:?}", e.confirm(&t2, true, &stop).0).into());
+        std::thread::sleep(Duration::from_millis(400));
+        let before_ok = changes(&log).len();
+        let t3 = card(&mut e);
+        out.insert("unchanged".into(), format!("{:?}", e.confirm(&t3, true, &stop).0).into());
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = w.kill();
+        let ch = changes(&log);
+        out.insert("changes_before_ok".into(), before_ok.into());
+        out.insert("changes_after_ok".into(), serde_json::json!(ch.iter().skip(before_ok).map(|c| (c.1, c.2.clone())).collect::<Vec<_>>()));
+        out.insert("bound".into(), b.into());
+        cleanup(pid);
+        std::fs::write(dir().join("card.json"), serde_json::Value::Object(out.clone()).to_string()).unwrap();
+        println!("CARD {}", serde_json::Value::Object(out));
     }
 
     /// 진단: e2e 와 같은 준비 뒤 read() 가 무엇을 넘기는가(모델 호출 0).

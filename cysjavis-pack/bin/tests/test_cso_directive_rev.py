@@ -461,8 +461,16 @@ SAFETY_CLAUSES = {
         ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
-                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
+                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))"),
+        # ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 1 · 의식적 재핀) 옛 문면 「master self-clear는 **절대 금지**」 는
+        #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
+        #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
+        ("직접 /clear 절대 금지", "네가 `/clear` 를 직접 치는 것은 **절대 금지**(자기참조 = 자기 전원 차단)"),
+        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 데몬 맡김만 · verifier 필수)"),
+        ("저장 없이 clear 금지 = 코드 강제", "**저장 없이 clear 금지는 코드가 강제한다.**"),
+        ("오너 실시간 입력 중 = clear 보류", "AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
         ("사이클 결과 수신·rc 판정", "결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · "
+                              "96 = 지금은 아님(대상이 사람과 대화 중이거나 판정이 서지 않음 · 데몬이 적어 두고 조용해지면 대신 누른다 — 다시 맡기지 않는다) · "
                               "그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인)"),
         ("사이클 결과 전 금지 행동", "그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다"),
         ("detach 사이클은 보류 사유 아님", "detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다"),
@@ -488,8 +496,16 @@ SAFETY_CLAUSES = {
         ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
-                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
+                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))"),
+        # ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 1 · 의식적 재핀) 옛 문면 「master self-clear는 **절대 금지**」 는
+        #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
+        #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
+        ("직접 /clear 절대 금지", "네가 `/clear` 를 직접 치는 것은 **절대 금지**(자기참조 = 자기 전원 차단)"),
+        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 데몬 맡김만 · verifier 필수)"),
+        ("저장 없이 clear 금지 = 코드 강제", "**저장 없이 clear 금지는 코드가 강제한다.**"),
+        ("오너 실시간 입력 중 = clear 보류", "AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
         ("사이클 결과 수신·rc 판정", "결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · "
+                              "96 = 지금은 아님(대상이 사람과 대화 중이거나 판정이 서지 않음 · 데몬이 적어 두고 조용해지면 대신 누른다 — 다시 맡기지 않는다) · "
                               "그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인)"),
         ("사이클 결과 전 금지 행동", "그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다"),
         ("detach 사이클은 보류 사유 아님", "detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다"),
@@ -2468,7 +2484,9 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     원작자 0.15.2 카드 8 — CSO 5줄(111·127·258·299·316) 명령 끝 `; echo "rc=$?"` · 짝 = 관문 print_rc_core(f484b05ea) 뒤에만).
         #   ⑪ 2026-12-07 하향(1.1.22 · TICKET=cysr-1122-v0154-low · N4 · 원작자 0.15.3 U4-FIX1): CSO 57,757 → 57,756(−1 B = 한도 경보 읽기 문장
         #     `in_use=0` → `in_use≠1`(+2 B) · 「또는」 → 「∨」(−3 B) · 래칫).
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 57756, "CSO_DIRECTIVE.md 바이트 예산(57,756) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        #   ⑫ 2026-12-19 상향(1.1.24 · TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 3): CSO 57,756 → 58,706(+950 B =
+        #   자기 순환 한 줄 · 96 판정 · self_clear_denied 가 깃발 0 일 때만임 — 늘어난 만큼만).
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 58706, "CSO_DIRECTIVE.md 바이트 예산(58,706) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         #   ⑥ 2026-11-20 상향(1.1.16 · TICKET=cysr-1116-borrow23-1119 · 차용 ③ 가벼운 시작 손잡이 1줄): ④ 문단을 433 → 501 B 로 줄여 쓴 뒤 남는 +68 B — MASTER 86,625 → 86,693 · CEO 102,111 → 102,179
         #   ⑥ 2026-11-20 상향(같은 티켓 · 독립 검증 V-3 · master#afc55645): light 일 때 빠지는 것 4가지 + CSO 여는 명령 + 진실원 = 데몬 — ④ 줄 수 유지(§2 줄 번호 핀) · MASTER 86,949 · CEO 102,435
         #   ⑧ 2026-11-20 통합(TICKET=cysr-1116-integ-1120): b23 ⑥(86,949 / 102,435) + s6 「★ 대화 화면 표식」 +1,185 B(s6 갈래 86,625 → 87,810 · 103,296) —
@@ -2484,8 +2502,10 @@ class CsoDirectiveRevision(unittest.TestCase):
         #   ⑫ 2026-12-17 상향(1.1.24 · TICKET=cysr-1124-win-resume-A-1217 · 박사님 12-17 09:37 「허락한다」 = PROPOSED-0C 3판 문안 승인): MASTER 89,192 → 92,291 · CEO 104,678 → 107,777
         #     (+3,099 B 씩 = §0-C ② 「이어받기」 블록(결재 문안 글자 그대로 · 줄이면 승인 문안이 바뀜) + 대장 기록 불변식 1항목(「같이 고칠 한 줄」) + 이상징후 표 2줄
         #     (mission_carried · mission_carry_refused · 등재소 1:1 의무) · 기준 크기 = e423723b4 의 MASTER 89,189 · 승인 확인 = 【확인요청】 에 올림).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 92291, "MASTER_DIRECTIVE.md 바이트 예산(92,291) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 107777, "CEO_TEMPLATE.md 바이트 예산(107,777) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑬ 2026-12-19 상향(1.1.24 · TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 3): MASTER 92,291 → 93,301 · CEO 107,777 → 108,787
+        #     (+1,010 B 씩 = 직접 /clear 금지로 좁힌 안전 조항 + 데몬 맡김 문장 · 96 판정 · CSO 부재 = 스스로 맡김 · 늘어난 만큼만).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93301, "MASTER_DIRECTIVE.md 바이트 예산(93,301) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108787, "CEO_TEMPLATE.md 바이트 예산(108,787) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""
@@ -3196,6 +3216,8 @@ class ClearGuardFireWiring(unittest.TestCase):
     옛 문면('87 = 이미 처리됨(같은 좌석 사이클 진행 중 …)')이 남으면 점유자가 clear 전에 실패한 통보를 아무도 다시 보지 않는다(②)."""
 
     CALL_RE = re.compile(r"`(cys cycle-agent[^`]*)`")
+    # ★1.1.24 자기 맡김 호출 예(닫힌 목록 · master#e39700e4 조건 2).
+    SELF_DETACH_EXAMPLES = ("cys cycle-agent --role cso --detach", "cys cycle-agent --role master --verifier worker --detach")
     FILES = ("CSO_DIRECTIVE.md", "MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md")
     OLD_BUSY_AS_DONE = (
         "exit 87 = 이미 처리됨(재집행 금지)",
@@ -3214,7 +3236,14 @@ class ClearGuardFireWiring(unittest.TestCase):
             with self.subTest(directive=name):
                 self.assertTrue(calls, "%s 에 cycle-agent 역할 호출 예가 없다(검사가 공허)" % name)
                 for call in calls:
+                    # ★1.1.24(설계 5.7.1판 5-A · master#e39700e4 조건 2) 자기 맡김 예는 --fire 가 없다(데몬이 그 좌석의 통보 번호를 채운다) —
+                    #   예외는 글자 그대로의 닫힌 목록뿐 · 그 밖 --fire 없는 예는 붉음.
+                    if call in self.SELF_DETACH_EXAMPLES:
+                        continue
                     self.assertIn("--fire", call, "%s 의 호출 예에 --fire 가 없다: %r" % (name, call))
+        # 음성 대조 — 목록 밖의 --fire 없는 예(글자 하나 다름)는 예외가 아니다.
+        self.assertNotIn("cys cycle-agent --role cso --verifier worker --detach", self.SELF_DETACH_EXAMPLES)
+        self.assertEqual(len(self.SELF_DETACH_EXAMPLES), 2)
 
     def test_fire_is_kept_from_step_one(self):
         """6단계 ①(경보 수신)에서 fire=<id> 를 보관해 ④(집행)에 넘긴다 — 핸드셰이크 동안 잃지 않는다."""
@@ -3283,7 +3312,7 @@ class ClearGuardFireWiring(unittest.TestCase):
                 hi = body.index(squash("**백그라운드로 실행한다**"))
                 sect = body[lo:hi]
                 self.assertIn(squash("master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다"), sect)
-                self.assertIn(squash("CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다"), sect)
+                self.assertIn(squash("CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다"), sect)
                 self.assertIn(squash("일반 좌석은 동시 2"), sect, "%s: 일반 몫(폭주 봉인)이 문면에서 사라졌다" % name)
                 for old in OLD_CAP:
                     self.assertNotIn(squash(old), sect, "%s: 종전 상한 문면(CSO 좌석 = 일반 칸)이 남았다: %s" % (name, old))
@@ -3295,7 +3324,7 @@ class ClearGuardFireWiring(unittest.TestCase):
         # ★(0.14.43 · H1) 문단 축소 — 뜻 불변 · 의식적 재핀: 문면에서 내력 표기(`게이트 수정 2회차 GRR1-1`)와 `CSO 에게` 를 뺐다 —
         #   치환 대상(new_frag)을 새 문면에 맞춘다. 치환 뒤 문면은 종전 그대로(`동시 상한 3` · GRR1-1 이전 문면)라 음성 대조의 뜻은 같다.
         new_frag = ("(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 "
-                    "따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))")
+                    "따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))")
         self.assertEqual(master.count(new_frag), 1, "음성 대조 치환 대상이 정확히 하나가 아니다")
         old = master.replace(new_frag, "(신원 = 너 · 동시 상한 3 · 좌석당 단일 비행 — 네가 CSO 에게 clear 돼도 끊기지 않는다)", 1)
         o = squash(strip_html_comments(old))

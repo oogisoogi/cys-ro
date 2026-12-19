@@ -2372,6 +2372,9 @@ pub struct CycleClaim {
     pub mono: f64,
     /// 집행 중인 통보(`context.threshold` 의 `fire_id`) — 없으면 수동 사이클.
     pub fire_id: Option<String>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · D30) 점유자 pid 의 시작 시각(`peer_start_time`) — 장부의 「점유를 쥔 순환 도구가 넣은 글」
+    /// (`claim_holder`) 판정이 pid 재사용을 가르는 데에만 쓴다(만료 판정은 그대로 pid 만 본다 — 거기서 틀리면 늦어짐 쪽).
+    pub start_time: Option<u64>,
 }
 
 /// 사이클 점유 상한(초) — cycle-agent 한 사이클(단일 전체 시한 570초 · 약 9.5분)보다 넉넉하게. 넘긴 점유는 버린다(점유가 굳어 사이클이 영구히
@@ -4817,6 +4820,9 @@ pub struct Daemon {
     /// 권위 주입의 타이핑 가드 면제 · 점유·표지 소유)가 요청 좌석(CSO)이 손으로 부른 1콜과 같은 신원이다. 등록은 자식이 첫 RPC 를
     /// 내기 전(stdin `go` 신호 전) · 해제는 자식을 거둔 직후(`cycle_jobs::monitor`). 말단 락.
     pub delegated_callers: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 ㉯) 위임 자식 pid → 등록 때 시작 시각. 장부 가산 키 `daemon_child` 를 채울 때만
+    /// 대조한다(거둔 뒤 표에서 지우기 전 같은 pid 를 받은 사람 프로세스를 가른다) — `delegated_callers` 의 기존 쓰임(신원 위임·ACL)은 무변경.
+    pub delegated_starts: Mutex<HashMap<u32, u64>>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클 작업표(`cycle_jobs`) — 진행·대기·최근 끝난 작업. 말단 락.
     pub cycle_jobs: Mutex<crate::cycle_jobs::CycleJobs>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석별 주입 잠금(`surface.inject_lock`) — 좌석 번호 → (점유자 peer pid · 시각 = 데몬 **단조**
@@ -7319,6 +7325,7 @@ impl Daemon {
             caller_cache: Mutex::new(HashMap::new()),
             caller_gen: AtomicU64::new(0),
             delegated_callers: Mutex::new(HashMap::new()),
+            delegated_starts: Mutex::new(HashMap::new()),
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),

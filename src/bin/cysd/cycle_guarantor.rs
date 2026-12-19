@@ -41,6 +41,18 @@ pub(crate) enum Injector {
     DaemonInternal,
 }
 
+impl Injector {
+    /// 장부 가산 키 `injector` 의 값(설계 5-K). 앱 자동 글(㉱ `gui_auto`)은 장부 출처 칸이 이미 말하므로 이 키를 쓰지 않는다.
+    pub(crate) fn ledger_key(self) -> &'static str {
+        match self {
+            Injector::Seat => "seat",
+            Injector::DaemonChild => "daemon_child",
+            Injector::ClaimHolder => "claim_holder",
+            Injector::DaemonInternal => "daemon",
+        }
+    }
+}
+
 /// 대화 기록의 「들어온 글」 줄 꼴(설계 5-0 (3) 입구 ㉡ — ⓐ 사용자 글 줄 ⓑ 대기열 기록).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineKind {
@@ -391,6 +403,100 @@ pub(crate) fn is_claim_holder(
         .as_ref()
         .and_then(|a| a.iter().skip(1).find(|w| !w.starts_with('-')))
         .is_some_and(|w| w == "cycle-agent")
+}
+
+// ── 넣은 쪽 확인 — 데몬 쪽 판독(프로세스 표 · 좌석 · 점유 · 위임 표) ─────────────────────────────────────────────────
+
+/// 사람 있음 판정을 받는 좌석(설계 5-0 (2) ㉢) — 역할 맵이 master·ceo 로 그 좌석을 가리킬 때만(정확 일치 · `cycle_jobs::is_priority_seat` 꼴).
+pub(crate) fn presence_judged_seat(daemon: &crate::state::Daemon, sid: u64) -> bool {
+    let roles = daemon.roles.lock().unwrap_or_else(|e| e.into_inner());
+    ["master", "ceo"].iter().any(|r| roles.get(*r) == Some(&sid))
+}
+
+/// 장부 가산 키 — 보냄 프로세스(`caller_pid`)가 넣은 글의 「확인된 넣은 쪽」. (None, 까닭) = 모름 = 사람 쪽.
+/// 순서: ㉰ 대상 좌석 점유를 쥔 순환 도구 → ㉯ 위임 표(시작 시각까지) → 부모 사슬(좌석 뿌리에 먼저 닿으면 ㉮ 판정 ·
+/// 좌석을 거치지 않고 데몬 자신에 닿으면 ㉯). 프로세스 표는 한 번 뜬다(실행 이미지 + argv · 관문 대상 좌석으로 가는 보냄에만 부른다).
+pub(crate) fn confirmed_injector(
+    daemon: &crate::state::Daemon,
+    caller_pid: u32,
+    target: &crate::state::Surface,
+) -> (Option<Injector>, Option<&'static str>) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always).with_cmd(UpdateKind::Always),
+    );
+    let hop_of = |pid: u32| -> Hop {
+        match sys.process(Pid::from_u32(pid)) {
+            Some(pr) => Hop {
+                image: pr.exe().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty()),
+                argv: Some(pr.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()).filter(|a| !a.is_empty()),
+            },
+            None => Hop { image: None, argv: None },
+        }
+    };
+    let caller_start = crate::state::peer_start_time(caller_pid);
+    // ㉰
+    let claim = target.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| (c.pid, c.start_time));
+    if is_claim_holder(claim, caller_pid, caller_start, &hop_of(caller_pid), &crate::state::sibling_cli_path()) {
+        return (Some(Injector::ClaimHolder), None);
+    }
+    // ㉯ 위임 표 — 시작 시각까지 맞을 때만
+    if daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&caller_pid) {
+        let rec = daemon.delegated_starts.lock().unwrap_or_else(|e| e.into_inner()).get(&caller_pid).copied();
+        if start_time_matches(rec, caller_start) {
+            return (Some(Injector::DaemonChild), None);
+        }
+    }
+    // 부모 사슬 — 좌석 뿌리 표(pid → (좌석, agent_meta))
+    // 좌석 표 락은 목록만 뜨고 놓는다 — 좌석별 `agent_meta` 락은 그 뒤 따로(락 순서 섞지 않음).
+    let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let roots: std::collections::HashMap<u32, Option<(String, String)>> = seats
+        .iter()
+        .map(|s| (s.pid, s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+        .collect();
+    let me = std::process::id();
+    let mut hops: Vec<Hop> = Vec::new();
+    let mut cur = caller_pid;
+    for _ in 0..32 {
+        let Some(parent) = sys.process(Pid::from_u32(cur)).and_then(|p| p.parent()).map(|p| p.as_u32()) else {
+            break;
+        };
+        if parent == cur || parent <= 1 {
+            break;
+        }
+        if let Some(meta) = roots.get(&parent) {
+            // ㉮ — 좌석 뿌리까지의 홉(뿌리 포함)에 그 좌석 에이전트의 실행 자리가 있는가
+            hops.push(hop_of(parent));
+            let specs = seat_agent_specs(meta.as_ref());
+            return match chain_agent_hop(&hops, &specs) {
+                AgentHop::Passed => (Some(Injector::Seat), None),
+                AgentHop::NotPassed => (None, None),
+                AgentHop::ImageUnreadable => (None, Some("image_unreadable")),
+            };
+        }
+        if parent == me {
+            return (Some(Injector::DaemonChild), None); // ㉯ 좌석을 거치지 않고 데몬 자신에 닿음(스케줄 잡 자식 등)
+        }
+        hops.push(hop_of(parent));
+        cur = parent;
+    }
+    (None, None)
+}
+
+/// 좌석 `agent_meta`(이름, 실행 파일) → 자리 매처 스펙 하나. 팩 표(`known_agent_root_specs`)에 같은 이름이 있으면 그 엔트리를 쓴다.
+fn seat_agent_specs(meta: Option<&(String, String)>) -> Vec<(String, crate::governance::RootAgentSpec)> {
+    let Some((name, bin)) = meta else {
+        return Vec::new(); // 맨 셸 칸 = 에이전트를 모른다 = 사람 쪽
+    };
+    let known = crate::governance::known_agent_root_specs();
+    if let Some(hit) = known.into_iter().find(|(n, _)| n == name) {
+        return vec![hit];
+    }
+    let bin_base = bin.rsplit(['/', '\\']).next().unwrap_or(bin).to_string();
+    vec![(name.clone(), crate::governance::RootAgentSpec { bin_base, entry: None })]
 }
 
 #[cfg(test)]

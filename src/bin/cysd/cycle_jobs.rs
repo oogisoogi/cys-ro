@@ -445,6 +445,9 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
     let pid = child.id();
     // 신원 위임 — 자식이 첫 RPC 를 내기 전에(아직 stdin 신호 전) 등록하고 음성 캐시를 무효화한다.
     daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, job.spec.requester);
+    if let Some(st) = crate::state::peer_start_time(pid) {
+        daemon.delegated_starts.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, st);
+    }
     daemon.caller_gen.fetch_add(1, Ordering::Relaxed);
     {
         let mut j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,6 +498,7 @@ fn monitor(daemon: Arc<Daemon>, job: Job, mut child: std::process::Child, starte
     };
     let status = status.or_else(|| child.wait().ok());
     daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).remove(&child.id());
+    daemon.delegated_starts.lock().unwrap_or_else(|e| e.into_inner()).remove(&child.id());
     let lines = reader.and_then(|h| h.join().ok()).unwrap_or_default();
     let mut summary = summarize_stderr(&lines);
     if killed {

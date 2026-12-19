@@ -8899,6 +8899,19 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 if agy_token_unverified_pass {
                     extra.insert("agy_door".into(), json!("토큰 미확인 통과"));
                 }
+                // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3) ①) 관문 대상 좌석(master·ceo)으로 가는 보냄에만 「확인된 넣은 쪽」 가산 키 —
+                //   사람 줄 판정이 장부와 맞은 줄을 기계로 빼는 것은 이 키가 있을 때뿐이다(없음 = 넣은 쪽 모름 = 사람 쪽). 기존 칸·판정 무변경.
+                if !machine_origin && crate::cycle_guarantor::presence_judged_seat(daemon, sid) {
+                    if let Some(p) = caller_pid {
+                        let (inj, why) = crate::cycle_guarantor::confirmed_injector(daemon, p, &surface);
+                        if let Some(k) = inj.map(crate::cycle_guarantor::Injector::ledger_key) {
+                            extra.insert("injector".into(), json!(k));
+                        }
+                        if let Some(w) = why {
+                            extra.insert("injector_why".into(), json!(w));
+                        }
+                    }
+                }
                 if extra.is_empty() {
                     crate::delivery::record_audited(daemon, sid, &text, ledger_origin, from_sid);
                 } else {
@@ -14052,7 +14065,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if stale {
                 return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "stale", "fire_id": fire_id})));
             }
-            *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone() });
+            let start_time = caller_pid.and_then(crate::state::peer_start_time);
+            *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone(), start_time });
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "claimed", "fire_id": fire_id})))
         }
 
@@ -21506,6 +21520,68 @@ mod tests {
         let rec = j3_full_row(&daemon, "J3 from 없는 본문");
         assert!(rec["from"].is_null(), "{rec}");
         assert!(rec.get("from_label").is_none(), "라벨 없는 행에 키가 늘었다(종전 바이트 훼손): {rec}");
+        d12_cleanup(&daemon, &dir);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3) ① · H9 ⓝ㉫㉬ · ㉯) 관문 대상 좌석(master)으로 가는 직접 보냄의 장부 줄에만
+    /// 「확인된 넣은 쪽」 가산 키 — 좌석 밖 프로세스 = 키 없음(사람 쪽) · 위임 표에서 시작 시각까지 맞음 = `daemon_child` · 시작 시각이
+    /// 다름(거둔 뒤 같은 pid) = 키 없음 · 점유 pid·시작 시각은 맞지만 실행 이미지가 cys 가 아님 = 키 없음 · 워커 좌석 대상 = 키 없음(종전 바이트).
+    #[test]
+    fn cycle_gate_ledger_injector_key_only_when_confirmed() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-injector", r#"{"default":"allow","rules":[]}"#);
+        let send = |pid: Option<u32>, target: u64, text: &str| {
+            let Reply::Single(r) = dispatch(
+                &daemon,
+                Request { id: json!(1), method: "surface.send_text".into(), params: json!({"surface_id": target, "text": text}) },
+                pid,
+            ) else {
+                panic!("single reply")
+            };
+            assert_eq!(r["ok"], json!(true), "{r}");
+        };
+        let me = std::process::id();
+        // 보낸 글이 입력칸에 남아 다음 보냄을 타이핑 가드가 막으므로 보냄마다 새 master 좌석(역할 맵은 가장 최근 좌석).
+        let mut n = 999_650u32;
+        let mut fresh_master = || {
+            n += 1;
+            v7_pane(&daemon, "master", n)
+        };
+        let master = fresh_master();
+        let worker = v7_pane(&daemon, "worker-9", 999_641);
+        // ⓝ 좌석에도 데몬에도 안 닿는 보냄(이 시험 프로세스) = 키 없음
+        send(Some(me), master.id, "CG 좌석 밖 보냄");
+        let rec = j3_full_row(&daemon, "CG 좌석 밖 보냄");
+        assert!(rec.get("injector").is_none(), "넣은 쪽 모름은 키가 없다: {rec}");
+        // ㉯ 위임 표 + 시작 시각 맞음 = daemon_child
+        daemon.delegated_callers.lock().unwrap().insert(me, worker.id);
+        daemon.delegated_starts.lock().unwrap().insert(me, crate::state::peer_start_time(me).expect("시작 시각"));
+        let master = fresh_master();
+        send(Some(me), master.id, "CG 위임 자식 보냄");
+        assert_eq!(j3_full_row(&daemon, "CG 위임 자식 보냄")["injector"], json!("daemon_child"));
+        // ㉫ 시작 시각 다름(거둔 뒤 같은 pid 를 받은 프로세스) = 키 없음
+        daemon.delegated_starts.lock().unwrap().insert(me, 1);
+        let master = fresh_master();
+        send(Some(me), master.id, "CG 물려받은 pid 보냄");
+        assert!(j3_full_row(&daemon, "CG 물려받은 pid 보냄").get("injector").is_none());
+        // 워커 대상 = 키 없음(관문 대상 좌석만)
+        daemon.delegated_starts.lock().unwrap().insert(me, crate::state::peer_start_time(me).unwrap());
+        send(Some(me), worker.id, "CG 워커 대상 보냄");
+        assert!(j3_full_row(&daemon, "CG 워커 대상 보냄").get("injector").is_none());
+        daemon.delegated_callers.lock().unwrap().remove(&me);
+        daemon.delegated_starts.lock().unwrap().remove(&me);
+        // ㉬ 점유 pid·시작 시각은 맞지만 실행 이미지가 cys 가 아님(이 시험 바이너리) = 키 없음
+        let master = fresh_master();
+        *master.cycle_claim.lock().unwrap() = Some(crate::state::CycleClaim {
+            pid: Some(me),
+            since: 0.0,
+            mono: crate::usage::ctx_guard_now(&daemon),
+            fire_id: None,
+            start_time: crate::state::peer_start_time(me),
+        });
+        let master = fresh_master();
+        send(Some(me), master.id, "CG 점유 흉내 보냄");
+        assert!(j3_full_row(&daemon, "CG 점유 흉내 보냄").get("injector").is_none());
         d12_cleanup(&daemon, &dir);
     }
 

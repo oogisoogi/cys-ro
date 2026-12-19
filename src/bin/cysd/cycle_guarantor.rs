@@ -603,6 +603,116 @@ pub(crate) fn judge_presence(now: f64, window: f64, inp: &PresenceInputs, ledger
     }
 }
 
+// ── 판정 입력 읽기 — 데몬 상태 · 대화 기록 꼬리 · 배달 장부 꼬리(설계 5-0 (3) 입구 ㉠~㉣ · m1) ───────────────────────────
+
+/// 꼬리로 읽는 최대 바이트 — 600초 창과 답 끝 시각 ㉥ 을 덮기에 넉넉한 크기(넘는 앞부분은 보지 않는다 · 첫 조각 줄은 버린다).
+const TAIL_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 파일 끝에서 최대 `max` 바이트를 줄 단위로 읽는다(앞이 잘렸으면 첫 줄은 버린다). 못 읽으면 None.
+pub(crate) fn read_tail_lines(path: &std::path::Path, max: u64) -> Option<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if from > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    Some(lines)
+}
+
+/// 장부 줄의 출처·가산 키 → 확인된 넣은 쪽. 데몬이 스스로 만든 배달(예약·부트·감독·좌석 넘겨받기·앱 자동 글) = ㉱.
+/// `send`·`queue` 는 가산 키 `injector` 가 있을 때만 · `feed`·`channel`(바깥 사람 글일 수 있다)과 모르는 출처 = 모름(사람 쪽).
+pub(crate) fn ledger_injector(rec: &Value) -> Option<Injector> {
+    match rec.get("origin").and_then(Value::as_str)? {
+        "schedule" | "boot" | "supervisor" | "seat_takeover" | "gui_auto" => Some(Injector::DaemonInternal),
+        "send" | "queue" => match rec.get("injector").and_then(Value::as_str)? {
+            "seat" => Some(Injector::Seat),
+            "daemon_child" => Some(Injector::DaemonChild),
+            "claim_holder" => Some(Injector::ClaimHolder),
+            "daemon" => Some(Injector::DaemonInternal),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 그 좌석 장부 줄만으로 대조기를 채운다(`since` 이후 · 회전 전 파일 `.1` 은 보지 않는다 — 창보다 오래된 줄은 쓸모가 없다).
+pub(crate) fn ledger_for_seat(ledger_path: &std::path::Path, sid: u64, since: f64) -> LedgerMatcher {
+    let mut m = LedgerMatcher::default();
+    let key = sid.to_string();
+    for line in read_tail_lines(ledger_path, TAIL_READ_BYTES).unwrap_or_default() {
+        let Ok(rec) = serde_json::from_str::<Value>(&line) else { continue };
+        if rec.get("surface").and_then(Value::as_str) != Some(key.as_str()) {
+            continue;
+        }
+        let ts = rec.get("ts_epoch").and_then(Value::as_f64);
+        if ts.is_some_and(|t| t < since) {
+            continue;
+        }
+        if let Some(sha) = rec.get("sha256").and_then(Value::as_str) {
+            m.push(sha, ledger_injector(&rec), ts);
+        }
+    }
+    m
+}
+
+/// 좌석 하나의 판정 입력 + 장부 대조기 — 관문·held 다시 보기·보증인이 부를 때마다 대화 기록 꼬리를 **그 자리에서** 다시 읽는다(m1).
+pub(crate) fn presence_inputs(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    s: &std::sync::Arc<crate::state::Surface>,
+    now: f64,
+) -> (PresenceInputs, LedgerMatcher) {
+    let last_key = s
+        .last_human_input
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|i| now - i.elapsed().as_secs_f64());
+    let has_transcript = s
+        .agent_meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(a, _)| cys::is_claude_agent(a));
+    let tail = s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let transcript = if has_transcript {
+        tail.and_then(|p| read_tail_lines(&p, TAIL_READ_BYTES))
+            .map(|ls| ls.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>())
+    } else {
+        None
+    };
+    let queue_human = s
+        .pending_queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|e| e.origin == crate::governance::AGY_ORIGIN_HUMAN);
+    // ㉣ 입력칸의 사람 글 = 사람 초안 바이트 계수 축(화면 축을 보지 않는 CancelKey 판정 — 데몬이 늘 셀 수 있는 값)
+    let input_box_human = Some(crate::governance::draft_gate(daemon, s, crate::governance::DirectSendKind::CancelKey).is_some());
+    // 장부는 대화 기록 꼬리의 가장 이른 줄보다 조금 앞부터(넣기가 대화 줄보다 먼저 적힌다)
+    let earliest = transcript
+        .as_ref()
+        .and_then(|ls| ls.iter().filter_map(|r| r.get("timestamp").and_then(Value::as_str).and_then(parse_ts)).reduce(f64::min))
+        .unwrap_or(now - QUIET_SECS * 2.0);
+    let ledger = ledger_for_seat(&crate::delivery::ledger_path(&daemon.socket_path), s.id, earliest - 60.0);
+    (
+        PresenceInputs {
+            last_key,
+            transcript,
+            has_transcript,
+            queue_human,
+            input_box_human,
+            seat_created: s.created_at,
+            daemon_started: daemon.started_at,
+        },
+        ledger,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.
@@ -980,5 +1090,44 @@ mod presence_tests {
         assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Positive("daemon_recent"));
         // 가장자리 위 창 180초
         assert_eq!(judge_presence(NOW, QUIET_SECS_EDGE, &inputs(vec![user(NOW - 300.0, "말")]), &mut LedgerMatcher::default()), Presence::Negative);
+    }
+}
+
+#[cfg(test)]
+mod ledger_injector_tests {
+    //! 장부 출처 → 확인된 넣은 쪽(설계 5-0 (3) ①) — 바깥 사람 글일 수 있는 출처(feed·channel)와 키 없는 send·queue 는 모름.
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_origin_mapping() {
+        for o in ["schedule", "boot", "supervisor", "seat_takeover", "gui_auto"] {
+            assert_eq!(ledger_injector(&json!({"origin": o})), Some(Injector::DaemonInternal), "{o}");
+        }
+        for o in ["send", "queue", "feed", "channel", "mystery"] {
+            assert_eq!(ledger_injector(&json!({"origin": o})), None, "{o}");
+        }
+        assert_eq!(ledger_injector(&json!({"origin": "send", "injector": "seat"})), Some(Injector::Seat));
+        assert_eq!(ledger_injector(&json!({"origin": "queue", "injector": "claim_holder"})), Some(Injector::ClaimHolder));
+        assert_eq!(ledger_injector(&json!({"origin": "channel", "injector": "seat"})), None, "channel 은 키가 있어도 모름");
+    }
+
+    #[test]
+    fn ledger_for_seat_reads_only_that_seat_after_since() {
+        let dir = std::env::temp_dir().join(format!("cg-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("delivery.jsonl");
+        let sha = crate::delivery::digest_text("저장하라");
+        let rows = [
+            json!({"surface": "7", "ts_epoch": 100.0, "sha256": sha, "origin": "send", "injector": "claim_holder"}),
+            json!({"surface": "8", "ts_epoch": 100.0, "sha256": sha, "origin": "schedule"}),
+            json!({"surface": "7", "ts_epoch": 10.0, "sha256": sha, "origin": "schedule"}),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+        let mut m = ledger_for_seat(&p, 7, 50.0);
+        let line = InputLine { kind: LineKind::UserText, text: "저장하라".into(), has_media: false, is_meta: false, compact: false, origin: None, ts: Some(101.0) };
+        assert_eq!(classify(&line, &mut m), Verdict::NotCounted(NotCounted::Ledger));
+        assert_eq!(classify(&line, &mut m), Verdict::Human, "좌석 8 줄·since 앞 줄은 들지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

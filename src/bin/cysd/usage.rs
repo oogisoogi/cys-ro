@@ -1875,6 +1875,11 @@ fn reattach_tail(daemon: &Arc<Daemon>, tails: &mut HashMap<u64, TailState>, sid:
         t.deferred_pct = pct;
     }
     t.grace_memo = memo;
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 순환 관문이 꼬리를 그 자리에서 다시 읽도록 경로만 내보낸다(가드 판정 무변경).
+    let seat = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
+    if let Some(s) = seat {
+        *s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.path.clone());
+    }
     tails.insert(sid, t);
 }
 

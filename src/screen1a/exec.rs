@@ -277,7 +277,7 @@ impl Engine {
         for (n, w) in windows(pid) {
             let title = w.str("AXTitle").unwrap_or_default();
             if n == bound {
-                out.push(ReadWin { id: format!("W{n}"), title, lines: Vec::new() });
+                out.insert(0, ReadWin { id: "W1".into(), title, lines: Vec::new() }); // 계획기에 주는 id = 짧은 번호(묶인 창 = 늘 W1 · 실제 창 번호는 실행기만 앎 — 긴 번호에서 모델이 출처 창을 고름 · 12-19 실기)
                 continue;
             }
             // 다른 창 = 명령에 그 창 제목이 나올 때만 · 저장 안 한 새 문서만
@@ -286,7 +286,10 @@ impl Engine {
                 continue;
             }
             let lines = body_of(&w).ok().and_then(|b| b.str("AXValue")).map(|v| v.lines().take(300).map(|s| s.to_string()).collect()).unwrap_or_default();
-            out.push(ReadWin { id: format!("W{n}"), title, lines });
+            out.push(ReadWin { id: String::new(), title, lines });
+        }
+        for (i, w) in out.iter_mut().enumerate().skip(1) {
+            w.id = format!("W{}", i + 1);
         }
         out
     }
@@ -349,7 +352,7 @@ impl Engine {
             return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
         }
         let wins = self.read(pid, bound, cmd);
-        let bid = format!("W{bound}");
+        let bid = "W1".to_string();
         let t_plan = Instant::now();
         let out = match self.planner.plan(&plan::user_json(cmd, &wins, &bid), stop) {
             Ok(o) => o,
@@ -549,7 +552,7 @@ mod live {
             let bound = e.last.map(|l| l.0);
             // 계획의 BOUND 자리 = 이번에 묶일 창(첫 회는 아직 모름 → 열린 뒤 다시 씀): 고정 계획기는 run 안에서 불리므로 묶음 뒤 번호를 알 수 없다 → 미리 연 창을 last 로 둔다
             let b = match bound { Some(b) => b, None => { let b = open_window(pid).unwrap(); e.last = Some((b, hash(""))); b } };
-            e.planner = Box::new(Fixed(vec![p.replace("BOUND", &format!("W{b}"))], 0));
+            e.planner = Box::new(Fixed(vec![p.replace("BOUND", "W1")], 0));
             let (o, _) = e.run(cmd, &stop);
             if matches!(o, Outcome::Card { .. }) { last_card = Some(o.clone()); }
             res.push(serde_json::json!({"i": i, "outcome": format!("{o:?}")}));
@@ -566,7 +569,7 @@ mod live {
         }
         e.planner = Box::new(Fixed(vec![plan1("BOUND", "본문", "가나다")], 0));
         let b = e.last.unwrap().0;
-        e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "가나다")], 0));
+        e.planner = Box::new(Fixed(vec![plan1("W1", "본문", "가나다")], 0));
         let (oc, _) = e.run("화면: 메모 입력칸에 「가나다」 적어", &stop);
         let accept = if let Outcome::Card { token, .. } = &oc { format!("{:?}", e.confirm(token, true, &stop).0) } else { format!("card 아님 {oc:?}") };
         std::thread::sleep(Duration::from_millis(600));
@@ -601,14 +604,14 @@ mod live {
         let mut sel = Vec::new();
         for _ in 0..3 {
             body.set_range("AXSelectedTextRange", super::super::ax::CFRange { location: 1, length: 2 });
-            e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "XY")], 0));
+            e.planner = Box::new(Fixed(vec![plan1("W1", "본문", "XY")], 0));
             sel.push(format!("{:?}", e.run("화면: 「XY」 라고 적어", &stop).0));
         }
         out.insert("selection".into(), serde_json::json!(sel));
         // 2 멈춤
         body.set_range("AXSelectedTextRange", super::super::ax::CFRange { location: 0, length: 0 });
         let s2 = AtomicBool::new(true);
-        e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "XY")], 0));
+        e.planner = Box::new(Fixed(vec![plan1("W1", "본문", "XY")], 0));
         out.insert("stop".into(), format!("{:?}", e.run("화면: 「XY」 라고 적어", &s2).0).into());
         std::thread::sleep(Duration::from_millis(400));
         let ch_guard = changes(&log).len();
@@ -617,7 +620,7 @@ mod live {
         e.last = None;
         let nb = open_window(pid).unwrap();
         e.last = Some((nb, hash("")));
-        e.planner = Box::new(Fixed(vec![plan1(&format!("W{nb}"), "본문", "가나다")], 0));
+        e.planner = Box::new(Fixed(vec![plan1("W1", "본문", "가나다")], 0));
         let (oc, _) = e.run("화면: 메모 입력칸에 「가나다」 적어", &stop);
         let nbw = windows(pid).into_iter().find(|x| x.0 == nb).unwrap().1;
         let closed = nbw.el("AXCloseButton").map(|c| c.press());
@@ -629,12 +632,12 @@ mod live {
         for i in 0..n() {
             let t = format!("가{i}");
             let cur = e.last.map(|l| l.0).unwrap_or(0);
-            e.planner = Box::new(Fixed(vec![plan1(&format!("W{cur}"), "본문", &t)], 0));
+            e.planner = Box::new(Fixed(vec![plan1("W1", "본문", &t)], 0));
             let (o, _) = e.run(&format!("화면: 「{t}」 라고 적어"), &stop);
             if matches!(o, Outcome::Stop { .. }) && e.last.is_none() {
                 // 첫 회는 묶을 창이 새로 열려 계획 창 번호가 어긋남 → 그 번호로 다시
                 let cur = windows(pid).into_iter().map(|w| w.0).max().unwrap_or(0);
-                e.planner = Box::new(Fixed(vec![plan1(&format!("W{cur}"), "본문", &t)], 0));
+                e.planner = Box::new(Fixed(vec![plan1("W1", "본문", &t)], 0));
                 kinds.push(format!("{:?}", e.run(&format!("화면: 「{t}」 라고 적어"), &stop).0));
             } else {
                 kinds.push(format!("{o:?}"));
@@ -678,8 +681,9 @@ mod live {
             if only.as_deref().is_some_and(|o| o != *name) { continue; }
             for i in 0..n() {
                 let t0 = epoch();
+                let seen: Vec<String> = e.last.map(|l| e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or("")).iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect()).unwrap_or_default();
                 let (o, tm) = e.run(cmd, &stop);
-                rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}")}));
+                rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}"), "seen": seen, "cmd": cmd}));
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
@@ -688,6 +692,24 @@ mod live {
         cleanup(pid);
         std::fs::write(dir().join("e2e.json"), serde_json::json!({"src": src, "rows": rows, "watch": log}).to_string()).unwrap();
         println!("E2E rows={}", rows.len());
+    }
+
+    /// 진단: e2e 와 같은 준비 뒤 read() 가 무엇을 넘기는가(모델 호출 0).
+    #[test]
+    #[ignore]
+    fn live_read_debug() {
+        let mut e = Engine::new(Box::new(Fixed(vec![], 0)), None);
+        let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
+        let src = open_window(pid).unwrap();
+        body_set(pid, src, "품목-17: 35623\n품목-18: 43542");
+        let st = title(pid, src);
+        let b = e.bind(pid).unwrap();
+        let cmd = format!("{st} 창에서 품목-17 찾아 적어");
+        for w in e.read(pid, b, &cmd) { println!("READ id={} title={:?} lines={:?}", w.id, w.title, w.lines); }
+        for (n, w) in windows(pid) { println!("WIN {n} title={:?} doc={:?} body={:?}", w.str("AXTitle"), w.str("AXDocument"), body_of(&w).ok().and_then(|x| x.str("AXValue"))); }
+        println!("src={src} bound={b} st={st:?} cmd={cmd:?}");
+        cleanup(pid);
     }
 
     /// 과금 환경 = 부르기 전에 꺼짐(호출 0).

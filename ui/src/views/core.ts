@@ -194,6 +194,28 @@ export interface Deps {
   compat1118?(): boolean;
   /** (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — main.ts 가 그 좌석 터미널을 보기 칸에 옮겨 붙인다(읽기 전용 · 크기 변경 0). 없으면 카드 누름 0. */
   peek?: PeekPort;
+  /** (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a — 없으면 기능 없음(1.1.23 그대로). 깃발(~/.cys/screen-1a)이 켜져 있을 때만 「화면:」 말을 마스터에 보내지 않고 여기로. */
+  screen1a?: ScreenPort;
+}
+
+/** (1.1.24 · skydive-1a) 화면 조작 입구 — Tauri screen_1a_enabled · screen_1a_run · screen_1a_confirm. */
+export interface ScreenReply {
+  kind: "done" | "card" | "stop" | "off";
+  line?: string;
+  token?: string;
+  where?: string;
+  what?: string;
+  why?: string;
+}
+export interface ScreenPort {
+  enabled(): Promise<boolean>;
+  run(text: string): Promise<ScreenReply>;
+  confirm(token: string, accept: boolean): Promise<ScreenReply>;
+}
+
+/** 「화면:」 으로 시작하는 말인가(앞 공백 허용 · 제품 Rust policy::strip_prefix 와 같은 머리). */
+export function isScreenCmd(raw: string): boolean {
+  return raw.trimStart().startsWith("화면:");
 }
 
 /** (TICKET=cysr-1119-s12 · DESIGN §4-3) 보기 칸 입구 — 열기·닫기(한 함수)·작업 화면에서 크게·지금 열린 좌석. */
@@ -807,6 +829,7 @@ export class ChatCore {
   }
 
   private applyFresh(f: { master: MasterRow | null | undefined; approvals: number[] | null; obsAt: number; feed?: unknown; org?: unknown }): void {
+    if (this.d.screen1a) void this.d.screen1a.enabled().then((v) => (this.screenOn = v === true), () => (this.screenOn = false)); // (skydive-1a) 깃발은 조회마다 다시 봄
     const m = f.master;
     this.confirm.observe(f.feed, f.org, m);
     this.revive.observe(m, f.org); // (조각 5)
@@ -827,10 +850,66 @@ export class ChatCore {
 
   /** (TICKET=cysr-1119-s11 · TC3) 입력칸 보내기 전용 — 칩이 있으면 글 끝에 펼쳐 보냄. 빠른 답 등 「그 글 그대로」 길은 submit(칩 무관 · 칩 그대로). */
   submitInput(raw: string, isWin: boolean): boolean {
+    // (1.1.24 · skydive-1a) 깃발이 켜져 있을 때만 — 꺼져 있으면 아래 종전 길 그대로(마스터에게 보냄)
+    if (this.d.screen1a && this.screenCard && raw.trim() === "") {
+      void this.screenAnswer(true); // 카드 = Enter 한 번으로 수락
+      return true;
+    }
+    if (this.d.screen1a && this.screenOn && isScreenCmd(raw) && this.s.files.length === 0) {
+      void this.screenGo(raw);
+      return true;
+    }
     const text = this.admitWithFiles(raw, isWin);
     if (text === null) return false;
     void this.accept(text);
     return true;
+  }
+
+  // ---------- (1.1.24 · skydive-1a) 화면 조작 1a ----------
+  private screenOn = false;
+  private screenCard: { token: string } | null = null;
+
+  /** 확인 카드가 떠 있나(빈 입력 Enter = 수락). */
+  get screenPending(): boolean {
+    return this.screenCard !== null;
+  }
+
+  /** Esc = 카드 거절(실행 0) — 카드가 없으면 false. */
+  screenEscape(): boolean {
+    if (!this.screenCard) return false;
+    void this.screenAnswer(false);
+    return true;
+  }
+
+  private screenShow(r: ScreenReply): void {
+    if (r.kind === "card" && r.token) {
+      this.screenCard = { token: r.token };
+      this.set({ notice: `화면: 확인해 주세요 — 어디에: ${r.where ?? ""} · 무엇을: ${r.what ?? ""} · 맞나요? (Enter = 넣기 · Esc = 안 넣기 · ${r.why ?? ""})` });
+      return;
+    }
+    this.screenCard = null;
+    this.set({ notice: `화면: ${r.line ?? ""}` });
+  }
+
+  private async screenGo(raw: string): Promise<void> {
+    this.screenCard = null; // 새 명령 = 앞 카드 폐기(무응답 ≠ 동의)
+    this.set({ notice: "화면: 하는 중…" });
+    try {
+      this.screenShow(await this.d.screen1a!.run(raw));
+    } catch {
+      this.screenShow({ kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." });
+    }
+  }
+
+  private async screenAnswer(accept: boolean): Promise<void> {
+    const c = this.screenCard;
+    this.screenCard = null;
+    if (!c) return;
+    try {
+      this.screenShow(await this.d.screen1a!.confirm(c.token, accept));
+    } catch {
+      this.screenShow({ kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." });
+    }
   }
 
   /** submit 과 같되 끝까지 기다린다(시험·내부용). */

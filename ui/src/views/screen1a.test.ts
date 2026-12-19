@@ -1,0 +1,98 @@
+// (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a 가로채기 — 깃발 꺼짐·입구 없음 = 1.1.23 그대로(「화면:」 도 마스터에게) · 켜짐 = 마스터에게 안 보냄 · 카드 = 빈 Enter 수락 · Esc 거절.
+import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { Sim } from "./testkit";
+import type { ScreenPort, ScreenReply } from "./core";
+
+async function ready(sim: Sim): Promise<void> {
+  sim.core.attach();
+  await sim.flush();
+  await sim.core.poll();
+  await sim.flush();
+}
+const sent = (sim: Sim) => sim.calls.filter((c) => c.cmd === "chat_send").map((c) => c.args?.text);
+
+function port(on: boolean, replies: ScreenReply[]): ScreenPort & { log: string[] } {
+  const log: string[] = [];
+  return {
+    log,
+    enabled: async () => (log.push("enabled"), on),
+    run: async (t) => (log.push(`run:${t}`), replies.shift() ?? { kind: "stop", line: "x" }),
+    confirm: async (tok, acc) => (log.push(`confirm:${tok}:${acc}`), replies.shift() ?? { kind: "stop", line: "x" }),
+  };
+}
+
+describe("screen1a 가로채기", () => {
+  it("입구가 없으면(1.1.23 판·시험 기본) 「화면:」 도 마스터에게 그대로 — 조회 0", async () => {
+    const sim = new Sim();
+    await ready(sim);
+    expect(sim.core.submitInput("화면: 「가나다」 적어", false)).toBe(true);
+    await sim.flush();
+    expect(sent(sim)).toEqual(["화면: 「가나다」 적어"]);
+    expect(sim.calls.some((c) => c.cmd.startsWith("screen_"))).toBe(false);
+  });
+
+  it("깃발 꺼짐 = 마스터에게 그대로 · 실행기 안 부름", async () => {
+    const sim = new Sim();
+    const p = port(false, []);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual(["화면: 「가나다」 적어"]);
+    expect(p.log.filter((l) => l.startsWith("run"))).toEqual([]);
+    expect(p.log).toContain("enabled"); // 조회는 함
+  });
+
+  it("깃발 켜짐 = 「화면:」 은 마스터에게 안 보내고 실행기로 · 한 줄 보고 · 다른 말은 그대로", async () => {
+    const sim = new Sim();
+    const p = port(true, [{ kind: "done", line: "「무제」 창에 「가나다」 를 넣었어요(확인함)" }]);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("  화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual([]);
+    expect(p.log).toContain("run:  화면: 「가나다」 적어");
+    expect(sim.core.state.notice).toBe("화면: 「무제」 창에 「가나다」 를 넣었어요(확인함)");
+    sim.core.submitInput("화면 없이 보통 말", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual(["화면 없이 보통 말"]);
+  });
+
+  it("카드 = 어디에·무엇을 미리 채움 · 빈 Enter 한 번 = 수락 · Esc = 거절 · 새 명령 = 앞 카드 버림", async () => {
+    const sim = new Sim();
+    const card: ScreenReply = { kind: "card", token: "c1", where: "「무제」 창 본문", what: "가나다", why: "넣을 곳을 명령에서 확정하지 못했어요" };
+    const p = port(true, [card, { kind: "done", line: "넣었어요" }, { ...card, token: "c2" }, { kind: "stop", line: "넣지 않았어요." }]);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 제목 칸에 「가나다」 적어", false);
+    await sim.flush();
+    expect(sim.core.screenPending).toBe(true);
+    expect(sim.core.state.notice).toContain("어디에: 「무제」 창 본문 · 무엇을: 가나다");
+    expect(sim.core.submitInput("", false)).toBe(true);
+    await sim.flush();
+    expect(p.log).toContain("confirm:c1:true");
+    expect(sim.core.screenPending).toBe(false);
+    sim.core.submitInput("화면: 제목 칸에 「가나다」 적어", false);
+    await sim.flush();
+    expect(sim.core.screenEscape()).toBe(true);
+    await sim.flush();
+    expect(p.log).toContain("confirm:c2:false");
+    expect(sim.core.screenEscape()).toBe(false); // 카드 없음
+    expect(sent(sim)).toEqual([]);
+  });
+
+  it("빈 Enter 는 카드가 없으면 종전대로 아무것도 안 보냄", async () => {
+    const sim = new Sim();
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = port(true, []);
+    await ready(sim);
+    expect(sim.core.submitInput("", false)).toBe(false);
+  });
+
+  it("설정 화면·도움말·사용 설명서에 켜는 길이 드러나지 않음(파일 이름 글자 grep)", () => {
+    for (const f of ["../../../USER-MANUAL.md", "../../../README.md"]) {
+      const t = readFileSync(new URL(f, import.meta.url), "utf8");
+      expect(t.includes("screen-1a")).toBe(false);
+    }
+  });
+});

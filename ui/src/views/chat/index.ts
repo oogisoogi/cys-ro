@@ -229,7 +229,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
 
     const submit = () => {
       const text = input.value;
-      if (!text.trim() && act.state.files.length === 0) return;
+      if (!text.trim() && act.state.files.length === 0 && !act.screenPending) return; // (skydive-1a) 카드가 떠 있으면 빈 Enter = 수락
       forceBottom = true; // 사람이 보내면 맨 아래(받아들인 말만 · 아래에서 되돌림)
       if (act.submitInput(text, win)) { // (TC3) 칩이 있으면 core 가 글 끝에 @경로를 펼쳐 보내고 비움(빠른 답 = act.submit · 칩 무관)
         input.value = ""; // 받아들인 말만 비운다 — 막힌 말(`/clear` 등)은 고칠 수 있게 남긴다
@@ -244,6 +244,10 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       syncSend();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && act.screenEscape()) { // (skydive-1a) 카드 거절
+        e.preventDefault();
+        return;
+      }
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 무시(§9-2)
       e.preventDefault();
       submit();

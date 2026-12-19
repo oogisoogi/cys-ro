@@ -1,7 +1,7 @@
 //! (1.1.24 · TICKET=skydive-1a-impl-1219) 「화면:」 명령 값·대상 뽑기 — 파이썬 참조판 `src/screen1a/extract_ref.py` 와 **글자까지 같은** 한 벌.
 //!
 //! 규칙 = 참조판 머리 설명 그대로(얼림 2 · 봉인 1 뒤 master 14:00 결정): 값 ⑴ 따옴표(자리 조사가 뒤따르면 칸 이름 후보) ⑵ 「X라고 적어」(경계 · 없으면 문장 머리 ㉮)
-//! ⑶ 「를 X로 바꿔」 ⑷ 「라고」 없는 「X 적어·X 써 줘·X 이렇게 써」 = 명령 전체가 X 일 때만(㉯) ⑸ 구간 없을 때만 숫자 홀로 ·
+//! ⑶ 「를 X로 바꿔」 ⑷ 「라고」 없는 「X 적어·X 써 줘·X 이렇게 써」 = 명령 전체가 X 일 때만(㉯ · 얼림 3: 두 낱말 이하 ∧ 서술 어미 없음이면 값 아님) ⑸ 구간 없을 때만 숫자 홀로 ·
 //! value_ok = 뽑은 값(따옴표 값 둘 이상이면 안 맞힘 ㉰) 또는 이름이 명령에 낱말 그대로 나오는 화면 줄 값(같은 이름 둘 이상 = 안 맞힘 ㉱) ·
 //! target_ok(1a) = 묶인 (창 번호, 요소)·계획 창 필수 · 칸 낱말이 하나라도 있으면 None(카드) · 없으면 "sole". 이름 대조·출처·읽기 동사 = 없음.
 //! 숫자 = 아스키 0-9 만 · 공백 = 파이썬 `str.isspace` 와 같은 집합.
@@ -405,6 +405,14 @@ fn words_fields(toks: &[C], win_titles: &[&str]) -> Vec<String> {
     out
 }
 
+const PRED: &[&str] = &["다", "요", "니다", "세요", "함", "음", "됨", "임"];
+
+/// 얼림 3: 「명령 전체 X」 로만 잡힌 X 가 두 낱말 이하 ∧ 서술 어미(마지막 낱말 끝) 없음 = 값을 가리키는 명사구 → 값 아님(카드).
+fn short_noun(x: &str) -> bool {
+    let w: Vec<&str> = x.split(is_space).filter(|s| !s.is_empty()).collect();
+    w.len() <= 2 && !w.last().is_some_and(|l| PRED.iter().any(|p| l.ends_with(p)))
+}
+
 /// ㉮·㉯ 의 X 로 받아도 되는가 — 칸 낱말·자리 조사 덩어리 없음.
 fn clean_x(x: &[char]) -> bool {
     let toks = tokens(x);
@@ -425,7 +433,7 @@ fn spans(c: &[char]) -> Vec<(usize, usize)> {
     out.extend(find_to(c));
     if out.is_empty() {
         if let Some((a, b)) = bare_at(c) {
-            if clean_x(&c[a..b]) && !st(&c[a..b]).ends_with("라고") {
+            if clean_x(&c[a..b]) && !st(&c[a..b]).ends_with("라고") && !short_noun(&st(&c[a..b])) {
                 out.push((a, b));
             }
         }

@@ -1858,7 +1858,7 @@ mod injector_tests {
         assert_eq!(chain_agent_hop(&[shell.clone()], &claude_spec()), AgentHop::NotPassed);
         // ⓨ 에이전트 도구 셸 — 홉 = [zsh(도구) · claude · zsh(뿌리)] = 세지 않음
         let tool = hop(Some("/bin/zsh"), &["/bin/zsh", "-c", "cys send"]);
-        let agent = hop(Some("/Users/u/.local/bin/claude"), &["claude", "--dangerously-skip-permissions"]);
+        let agent = hop(Some("/Users/user/.local/bin/claude"), &["claude", "--dangerously-skip-permissions"]);
         assert_eq!(chain_agent_hop(&[tool, agent.clone(), shell], &claude_spec()), AgentHop::Passed);
         // ⓩ 뿌리가 에이전트인 좌석 — 홉 = [zsh(도구) · claude(뿌리)]
         assert_eq!(chain_agent_hop(&[hop(Some("/bin/zsh"), &["zsh"]), agent], &claude_spec()), AgentHop::Passed);

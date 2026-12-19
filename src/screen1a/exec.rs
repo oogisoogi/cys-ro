@@ -1134,7 +1134,7 @@ mod live {
                 let seen: Vec<String> = e.last.map(|l| match e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or(""), &AtomicBool::new(false)) { Ok(v) => v.iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect(), Err(x) => vec![format!("ERR:{x}")] }).unwrap_or_default();
                 let (o, tm) = e.run(cmd, &stop);
                 rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}"), "seen": seen, "cmd": cmd}));
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(std::env::var("S1A_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(300))); // 명령 사이 틈(기본 0.3초 = 연달아 · 사람 틈은 S1A_GAP_MS)
             }
         }
         // 옛 제목으로 1회 = 계획 전 실행 0 + 까닭 한 줄(읽기 실패를 조용히 버리지 않음)

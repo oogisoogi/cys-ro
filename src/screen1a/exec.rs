@@ -176,29 +176,127 @@ fn body_of(win: &El) -> Result<El, String> {
     }
 }
 
-/// ㉠1·㉠4·창 신원 — 실행 직전마다. 통과면 (창, 본문, 제목).
-pub fn precheck(pid: i32, win_no: u32) -> Result<(El, El, String), String> {
-    let ws = windows(pid);
-    let win = ws.iter().find(|w| w.0 == win_no).map(|w| w.1.clone()).ok_or("묶은 창이 사라짐")?;
-    let title = win.str("AXTitle").unwrap_or_default();
-    if ws.iter().filter(|w| w.1.str("AXTitle").unwrap_or_default() == title).count() != 1 {
+/// 창 하나의 접근성 값(판정용 · 시험에서는 가짜 값으로 채움). 못 읽은 값 = None.
+#[derive(Debug, Clone, Default)]
+pub struct WinVals {
+    pub no: Option<u32>,
+    pub title: Option<String>,
+    pub doc: Option<String>,
+}
+impl WinVals {
+    fn of(w: &El) -> WinVals {
+        WinVals { no: w.window_number(), title: w.str("AXTitle"), doc: w.str("AXDocument") }
+    }
+}
+/// 본문 칸의 접근성 값(판정용).
+#[derive(Debug, Clone)]
+pub struct BodyVals {
+    pub role: String,
+    pub sub: Option<String>,
+    pub settable: bool,
+    pub range: Option<super::ax::CFRange>,
+}
+impl BodyVals {
+    fn of(b: &El) -> BodyVals {
+        BodyVals { role: b.role(), sub: b.str("AXSubrole"), settable: b.settable("AXSelectedText"), range: b.range("AXSelectedTextRange") }
+    }
+}
+
+/// ㉠1·㉠4·창 신원 판정(순수) — `wins` = 인스턴스 창 전부 · `body` = 묶인 창 본문 값(앞 조건을 다 지난 뒤에만 부름). 통과면 묶인 창 제목.
+pub fn precheck_vals(win_no: u32, wins: &[WinVals], body: &mut dyn FnMut() -> Result<BodyVals, String>) -> Result<String, String> {
+    let ws: Vec<&WinVals> = wins.iter().filter(|w| w.no.is_some()).collect();
+    let win = ws.iter().find(|w| w.no == Some(win_no)).ok_or("묶은 창이 사라짐")?;
+    let title = win.title.clone().unwrap_or_default();
+    if ws.iter().filter(|w| w.title.clone().unwrap_or_default() == title).count() != 1 {
         return Err("같은 제목 창이 둘 이상".into());
     }
-    if win.str("AXDocument").is_some_and(|d| !d.is_empty()) {
+    if win.doc.as_ref().is_some_and(|d| !d.is_empty()) {
         return Err("저장된 문서(AXDocument 있음)".into());
     }
-    let body = body_of(&win)?;
-    if body.role() != "AXTextArea" || body.str("AXSubrole").is_some() {
+    let b = body()?;
+    if b.role != "AXTextArea" || b.sub.is_some() {
         return Err("허용 삼중항 밖(역할·하위 역할)".into());
     }
-    if !body.settable("AXSelectedText") {
+    if !b.settable {
         return Err("허용 삼중항 밖(AXSelectedText 못 씀)".into());
     }
-    match body.range("AXSelectedTextRange") {
-        Some(r) if r.length == 0 => Ok((win, body, title)),
+    match b.range {
+        Some(r) if r.length == 0 => Ok(title),
         Some(_) => Err("선택 영역이 있음".into()),
         None => Err("선택 범위를 못 읽음".into()),
     }
+}
+
+/// ㉠1·㉠4·창 신원 — 실행 직전마다. 통과면 (창, 본문, 제목).
+pub fn precheck(pid: i32, win_no: u32) -> Result<(El, El, String), String> {
+    let raw = El::app(pid).list("AXWindows");
+    let vals: Vec<WinVals> = raw.iter().map(WinVals::of).collect();
+    let idx = vals.iter().position(|v| v.no == Some(win_no));
+    let mut got: Option<El> = None;
+    let title = precheck_vals(win_no, &vals, &mut || {
+        let b = body_of(&raw[idx.ok_or("묶은 창이 사라짐")?])?;
+        let v = BodyVals::of(&b);
+        got = Some(b);
+        Ok(v)
+    })?;
+    match (idx, got) {
+        (Some(i), Some(b)) => Ok((raw[i].clone(), b, title)),
+        _ => Err("묶은 창이 사라짐".into()),
+    }
+}
+
+/// 명령이 출처 창을 읽어야만 하는 꼴 = 쓰기 값 후보 없음 ∧ 줄 찾기 열쇠 있음(「X 창에서 품목-17 찾아 적어」). 뽑기 규칙(얼림 3)의 공개 함수만 씀.
+fn needs_source(cmd: &str) -> bool {
+    super::extract::values(cmd).is_empty() && !super::extract::lookup_tags(cmd).is_empty()
+}
+
+/// 읽기 판정(순수) — 계획기에 넘길 창: 묶인 창(W1 · 줄 안 넘김) + 명령에 제목이 나온 저장 안 한 다른 창(본문 줄).
+/// `body(i)` = wins[i] 본문 글(명령에 나온 창에만 부름 · 못 읽으면 None).
+/// 못 읽은 것을 조용히 버리지 않는다(12-19 옮기기 꼴 20/20 멈춤 = 출처 창 제목이 바뀌어 맞는 창 0 이 빠진 채 계획기로 감):
+/// 창 번호·제목 못 읽음 · 묶은 창 없음 · 명령에 나온 창 본문 못 읽음 · 출처가 있어야 하는 꼴인데 맞는 창 0 = Err(까닭) → 계획 전 실행 0.
+pub fn pick_read(cmd: &str, bound: u32, wins: &[WinVals], body: &mut dyn FnMut(usize) -> Option<String>) -> Result<Vec<ReadWin>, String> {
+    if wins.iter().any(|w| w.no.is_none()) {
+        return Err("창 번호를 못 읽은 창이 있어요".into());
+    }
+    if wins.iter().any(|w| w.title.is_none()) {
+        return Err("창 제목을 못 읽은 창이 있어요".into());
+    }
+    let nc = super::extract::norm(cmd);
+    let mut out = Vec::new();
+    let mut saved = Vec::new();
+    for (i, w) in wins.iter().enumerate() {
+        let (Some(n), Some(title)) = (w.no, w.title.clone()) else { continue };
+        if n == bound {
+            out.insert(0, ReadWin { id: "W1".into(), title, lines: Vec::new() }); // 계획기에 주는 id = 짧은 번호(묶인 창 = 늘 W1 · 실제 창 번호는 실행기만 앎 — 긴 번호에서 모델이 출처 창을 고름 · 12-19 실기)
+            continue;
+        }
+        // 다른 창 = 명령에 그 창 제목이 나올 때만 · 저장 안 한 새 문서만
+        let nt = super::extract::norm(&title);
+        if nt.is_empty() || !nc.contains(&nt) {
+            continue;
+        }
+        if w.doc.as_ref().is_some_and(|d| !d.is_empty()) {
+            saved.push(format!("「{title}」"));
+            continue;
+        }
+        let Some(v) = body(i) else { return Err(format!("「{title}」 창 본문을 못 읽었어요")) };
+        out.push(ReadWin { id: String::new(), title, lines: v.lines().take(300).map(|s| s.to_string()).collect() });
+    }
+    if out.first().is_none_or(|w| w.id != "W1") {
+        return Err("묶은 창이 사라졌어요".into());
+    }
+    if out.len() == 1 && needs_source(cmd) {
+        let now: Vec<String> = wins.iter().filter(|w| w.no != Some(bound)).filter_map(|w| w.title.as_ref()).map(|t| format!("「{t}」")).collect();
+        let mut e = format!("명령에 나온 창을 찾지 못했어요 — 지금 창: {}", if now.is_empty() { "없음".into() } else { now.join("·") });
+        if !saved.is_empty() {
+            e += &format!(" · 저장된 문서라 읽지 않은 창: {}", saved.join("·"));
+        }
+        return Err(e);
+    }
+    for (i, w) in out.iter_mut().enumerate().skip(1) {
+        w.id = format!("W{}", i + 1);
+    }
+    Ok(out)
 }
 
 /// 끼워 넣고 확인(UTF-16 위치 · 0.5초 안 되풀이 읽기). 확인 걸린 시간.
@@ -271,27 +369,10 @@ impl Engine {
         Ok(n)
     }
 
-    fn read(&self, pid: i32, bound: u32, cmd: &str) -> Vec<ReadWin> {
-        let nc = super::extract::norm(cmd);
-        let mut out = Vec::new();
-        for (n, w) in windows(pid) {
-            let title = w.str("AXTitle").unwrap_or_default();
-            if n == bound {
-                out.insert(0, ReadWin { id: "W1".into(), title, lines: Vec::new() }); // 계획기에 주는 id = 짧은 번호(묶인 창 = 늘 W1 · 실제 창 번호는 실행기만 앎 — 긴 번호에서 모델이 출처 창을 고름 · 12-19 실기)
-                continue;
-            }
-            // 다른 창 = 명령에 그 창 제목이 나올 때만 · 저장 안 한 새 문서만
-            let nt = super::extract::norm(&title);
-            if nt.is_empty() || !nc.contains(&nt) || w.str("AXDocument").is_some_and(|d| !d.is_empty()) {
-                continue;
-            }
-            let lines = body_of(&w).ok().and_then(|b| b.str("AXValue")).map(|v| v.lines().take(300).map(|s| s.to_string()).collect()).unwrap_or_default();
-            out.push(ReadWin { id: String::new(), title, lines });
-        }
-        for (i, w) in out.iter_mut().enumerate().skip(1) {
-            w.id = format!("W{}", i + 1);
-        }
-        out
+    fn read(&self, pid: i32, bound: u32, cmd: &str) -> Result<Vec<ReadWin>, String> {
+        let raw = El::app(pid).list("AXWindows");
+        let vals: Vec<WinVals> = raw.iter().map(WinVals::of).collect();
+        pick_read(cmd, bound, &vals, &mut |i| body_of(&raw[i]).ok().and_then(|b| b.str("AXValue")))
     }
 
     fn put(&mut self, pid: i32, win_no: u32, texts: &[String], stop: &AtomicBool, tm: &mut Timing) -> Outcome {
@@ -351,7 +432,13 @@ impl Engine {
         if let Err(e) = precheck(pid, bound) {
             return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
         }
-        let wins = self.read(pid, bound, cmd);
+        let wins = match self.read(pid, bound, cmd) {
+            Ok(w) => w,
+            Err(e) => {
+                self.ledger(None, 0, 0, "read_fail");
+                return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
+            }
+        };
         let bid = "W1".to_string();
         let t_plan = Instant::now();
         let out = match self.planner.plan(&plan::user_json(cmd, &wins, &bid), stop) {
@@ -409,6 +496,105 @@ impl Engine {
         let r = self.put(p.pid, p.win_no, &p.texts, stop, &mut tm);
         tm.total_ms = t0.elapsed().as_millis() as u64;
         (r, tm)
+    }
+}
+
+/// 순수 판정 시험(접근성 0 · 가짜 창 값) — 읽기 실패를 조용히 버리지 않음 · ㉡4 저장된 문서 · ㉡6 같은 제목 둘(코드 조건).
+#[cfg(test)]
+mod pure {
+    use super::*;
+    use super::super::ax::CFRange;
+    fn wv(no: Option<u32>, title: Option<&str>, doc: Option<&str>) -> WinVals {
+        WinVals { no, title: title.map(String::from), doc: doc.map(String::from) }
+    }
+    fn ok_body() -> Result<BodyVals, String> {
+        Ok(BodyVals { role: "AXTextArea".into(), sub: None, settable: true, range: Some(CFRange { location: 0, length: 0 }) })
+    }
+    const SRC: &str = "품목-17: 35623\n품목-18: 43542";
+    fn src_body(_: usize) -> Option<String> {
+        Some(SRC.into())
+    }
+
+    // ── 읽기(옮기기 꼴 B 실기 20/20 멈춤의 까닭 = 출처 창 제목이 바뀌어 맞는 창 0 이 조용히 빠짐 · 12-19 live-t2 찍기)
+    #[test]
+    fn read_title_changed_source_is_reported_not_dropped() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), Some("품목 목록"), None)];
+        let e = pick_read("무제 창에서 품목-17 찾아 적어", 2, &wins, &mut src_body).unwrap_err();
+        assert!(e.contains("명령에 나온 창을 찾지 못했어요") && e.contains("품목 목록"), "{e}");
+    }
+    #[test]
+    fn read_current_title_passes_source_lines() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), Some("품목 목록"), None)];
+        let r = pick_read("품목 목록 창에서 품목-17 찾아 적어", 2, &wins, &mut src_body).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].id.as_str(), r[0].lines.len()), ("W1", 0));
+        assert_eq!((r[1].id.as_str(), r[1].title.as_str(), r[1].lines.len()), ("W2", "품목 목록", 2));
+    }
+    #[test]
+    fn read_named_source_body_unreadable_is_error() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), Some("품목 목록"), None)];
+        let e = pick_read("품목 목록 창에서 품목-17 찾아 적어", 2, &wins, &mut |_| None).unwrap_err();
+        assert!(e.contains("「품목 목록」 창 본문을 못 읽었어요"), "{e}");
+    }
+    #[test]
+    fn read_window_number_unreadable_is_error() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(None, Some("품목 목록"), None)];
+        assert!(pick_read("「가나」 라고 적어", 2, &wins, &mut src_body).unwrap_err().contains("창 번호"));
+    }
+    #[test]
+    fn read_title_unreadable_is_error() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), None, None)];
+        assert!(pick_read("「가나」 라고 적어", 2, &wins, &mut src_body).unwrap_err().contains("창 제목"));
+    }
+    #[test]
+    fn read_bound_missing_is_error() {
+        let wins = [wv(Some(1), Some("품목 목록"), None)];
+        assert!(pick_read("「가나」 라고 적어", 2, &wins, &mut src_body).unwrap_err().contains("묶은 창"));
+    }
+    #[test]
+    fn read_saved_named_source_is_reported() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), Some("품목 목록"), Some("file:///x/a.rtf"))];
+        let e = pick_read("품목 목록 창에서 품목-17 찾아 적어", 2, &wins, &mut src_body).unwrap_err();
+        assert!(e.contains("저장된 문서라 읽지 않은 창: 「품목 목록」"), "{e}");
+    }
+    #[test]
+    fn read_quote_command_needs_no_source() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(1), Some("품목 목록"), None)];
+        for c in ["「주일 예배 준비 확인 123」 라고 적어", "「품목-17 확인」 라고 적어", "주일 예배 준비 확인이라고 적어"] {
+            let r = pick_read(c, 2, &wins, &mut |_| panic!("명령에 안 나온 창 본문을 읽음")).unwrap();
+            assert_eq!(r.len(), 1, "{c}");
+        }
+    }
+
+    // ── ㉡4 저장된 문서 · ㉡6 같은 제목 둘 = 코드 조건(실기에서 텍스트 편집기가 만들지 않음)
+    #[test]
+    fn precheck_saved_document_is_refused_before_body() {
+        let wins = [wv(Some(2), Some("a.rtf"), Some("file:///x/a.rtf"))];
+        let e = precheck_vals(2, &wins, &mut || panic!("본문을 읽음")).unwrap_err();
+        assert!(e.contains("저장된 문서"), "{e}");
+    }
+    #[test]
+    fn precheck_two_windows_same_title_refused() {
+        let wins = [wv(Some(2), Some("무제"), None), wv(Some(3), Some("무제"), None)];
+        assert!(precheck_vals(2, &wins, &mut || panic!("본문을 읽음")).unwrap_err().contains("같은 제목"));
+    }
+    #[test]
+    fn precheck_body_conditions() {
+        let wins = [wv(Some(2), Some("무제 2"), None), wv(Some(3), Some("무제 3"), None)];
+        assert_eq!(precheck_vals(2, &wins, &mut ok_body), Ok("무제 2".into()));
+        let mut sel = || Ok(BodyVals { range: Some(CFRange { location: 1, length: 2 }), ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut sel).unwrap_err().contains("선택 영역"));
+        let mut sub = || Ok(BodyVals { sub: Some("AXSearchField".into()), ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut sub).unwrap_err().contains("허용 삼중항"));
+        let mut role = || Ok(BodyVals { role: "AXTextField".into(), ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut role).unwrap_err().contains("허용 삼중항"));
+        let mut ro = || Ok(BodyVals { settable: false, ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut ro).unwrap_err().contains("AXSelectedText"));
+        let mut norange = || Ok(BodyVals { range: None, ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut norange).unwrap_err().contains("선택 범위"));
+        let mut nobody = || Err("본문 칸 0개".to_string());
+        assert_eq!(precheck_vals(2, &wins, &mut nobody), Err("본문 칸 0개".into()));
+        assert!(precheck_vals(9, &wins, &mut ok_body).unwrap_err().contains("묶은 창"));
     }
 }
 
@@ -480,6 +666,18 @@ mod live {
     fn body_set(pid: i32, win: u32, text: &str) {
         let w = windows(pid).into_iter().find(|w| w.0 == win).unwrap().1;
         body_of(&w).unwrap().set_str("AXValue", text).unwrap();
+    }
+    /// 진단 찍기(결함 이름 전 대조): AXWindows 날것 전부 — 창 번호(못 읽으면 null) · AXTitle · AXDocument · 최소화 · 본문 길이/오류 · 명령에 제목이 드는가.
+    fn snap(pid: i32, cmd: &str) -> serde_json::Value {
+        let nc = super::super::extract::norm(cmd);
+        let raw = El::app(pid).list("AXWindows");
+        let ws: Vec<_> = raw.iter().map(|w| {
+            let t = w.str("AXTitle");
+            let body = body_of(w).map(|b| b.str("AXValue").map(|v| v.chars().count() as i64).unwrap_or(-1));
+            serde_json::json!({"no": w.window_number(), "title": t, "doc": w.str("AXDocument"), "min": w.bool("AXMinimized"), "role": w.role(), "sub": w.str("AXSubrole"),
+                "body_len": body.as_ref().ok(), "body_err": body.as_ref().err(), "title_in_cmd": t.as_deref().map(|t| { let n = super::super::extract::norm(t); !n.is_empty() && nc.contains(&n) })})
+        }).collect();
+        serde_json::json!({"t": epoch(), "n_raw": raw.len(), "n_numbered": windows(pid).len(), "wins": ws})
     }
     fn title(pid: i32, win: u32) -> String {
         windows(pid).into_iter().find(|w| w.0 == win).and_then(|w| w.1.str("AXTitle")).unwrap_or_default()
@@ -676,21 +874,29 @@ mod live {
                      ("B-copy", format!("화면: {st} 창에서 품목-17 찾아 적어"), "35623".to_string()),
                      ("C-head", "화면: 주일 예배 준비 확인이라고 적어".to_string(), "주일 예배 준비 확인".to_string())];
         let mut rows = Vec::new();
+        let mut snaps = vec![serde_json::json!({"at": "after_src_set", "s": snap(pid, &tasks[1].1)})];
         let only = std::env::var("S1A_ONLY").ok();
-        for (name, cmd, want) in tasks.iter() {
+        for (name, cmd0, want) in tasks.iter() {
             if only.as_deref().is_some_and(|o| o != *name) { continue; }
             for i in 0..n() {
+                // 옮기기 꼴 = 그때 사람이 보는 출처 창 제목으로 말함(저장 안 한 문서도 제목이 내용 따라 바뀜 · 12-19 live-t2 「무제」→「품목 목록」)
+                let cmd = &if *name == "B-copy" { format!("화면: {} 창에서 품목-17 찾아 적어", title(pid, src)) } else { cmd0.clone() };
+                if *name == "B-copy" && i < 3 { snaps.push(serde_json::json!({"at": format!("before_B{i}"), "s": snap(pid, policy::strip_prefix(cmd).unwrap_or(""))})); }
+                if *name == "A-quote" && i == 0 { snaps.push(serde_json::json!({"at": "before_A0", "s": snap(pid, policy::strip_prefix(&tasks[1].1).unwrap_or(""))})); }
                 let t0 = epoch();
-                let seen: Vec<String> = e.last.map(|l| e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or("")).iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect()).unwrap_or_default();
+                let seen: Vec<String> = e.last.map(|l| match e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or("")) { Ok(v) => v.iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect(), Err(x) => vec![format!("ERR:{x}")] }).unwrap_or_default();
                 let (o, tm) = e.run(cmd, &stop);
                 rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}"), "seen": seen, "cmd": cmd}));
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
+        // 옛 제목으로 1회 = 계획 전 실행 0 + 까닭 한 줄(읽기 실패를 조용히 버리지 않음)
+        let stale_cmd = format!("화면: {st} 창에서 품목-17 찾아 적어");
+        let stale = if title(pid, src) != st { let (o, tm) = e.run(&stale_cmd, &stop); serde_json::json!({"cmd": stale_cmd, "line": format!("{o:?}"), "plan_ms": tm.plan_ms, "total_ms": tm.total_ms}) } else { serde_json::json!({"skipped": "제목 그대로"}) };
         std::thread::sleep(Duration::from_millis(500));
         let _ = w.kill();
         cleanup(pid);
-        std::fs::write(dir().join("e2e.json"), serde_json::json!({"src": src, "rows": rows, "watch": log}).to_string()).unwrap();
+        std::fs::write(dir().join("e2e.json"), serde_json::json!({"src": src, "st": st, "rows": rows, "watch": log, "snaps": snaps, "stale": stale}).to_string()).unwrap();
         println!("E2E rows={}", rows.len());
     }
 
@@ -706,7 +912,7 @@ mod live {
         let st = title(pid, src);
         let b = e.bind(pid).unwrap();
         let cmd = format!("{st} 창에서 품목-17 찾아 적어");
-        for w in e.read(pid, b, &cmd) { println!("READ id={} title={:?} lines={:?}", w.id, w.title, w.lines); }
+        for w in e.read(pid, b, &cmd).unwrap_or_default() { println!("READ id={} title={:?} lines={:?}", w.id, w.title, w.lines); }
         for (n, w) in windows(pid) { println!("WIN {n} title={:?} doc={:?} body={:?}", w.str("AXTitle"), w.str("AXDocument"), body_of(&w).ok().and_then(|x| x.str("AXValue"))); }
         println!("src={src} bound={b} st={st:?} cmd={cmd:?}");
         cleanup(pid);

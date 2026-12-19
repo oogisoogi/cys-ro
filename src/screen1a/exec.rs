@@ -1242,6 +1242,34 @@ mod live {
         println!("CARD {}", serde_json::Value::Object(out));
     }
 
+    /// 냉시작 첫 명령(그날 첫 「화면:」 = 제품이 엔진을 처음 만들고 곧바로 run · 예비 관문을 기다리는 회) — 회마다 엔진·인스턴스를 새로.
+    /// 잰 값 = run 반환까지(total_ms · 인스턴스 띄우기·새 문서·관문·계획·끼워 넣기·확인 포함) · 판정 = Done + 끝난 뒤 묶인 창 본문 다시 읽기.
+    #[test]
+    #[ignore]
+    fn live_cold_first() {
+        let bin = ["/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"].iter().map(|p| if p.starts_with("/.") { crate::home_dir().join(&p[1..]) } else { PathBuf::from(p) }).find(|p| p.exists()).expect("claude");
+        let work = dir().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let stop = AtomicBool::new(false);
+        let want = "주일 예배 준비 확인 123";
+        let mut rows = Vec::new();
+        for i in 0..n() {
+            let mut e = Engine::new(Box::new(Claude::new(bin.clone(), work.clone(), crate::resolve_claude_config_dir())), Some(dir().join("ledger-cold.jsonl")));
+            let (o, tm) = e.run(&format!("화면: 「{want}」 라고 적어"), &stop);
+            let pid = e.owned_pid;
+            let body = pid.zip(e.last.map(|l| l.0)).and_then(|(p, b)| windows(p).into_iter().find(|w| w.0 == b)).and_then(|w| body_of(&w.1).ok()).and_then(|b| b.str("AXValue"));
+            rows.push(serde_json::json!({"i": i, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "total_ms": tm.total_ms, "plan_ms": tm.plan_ms, "body_ok": body.as_deref() == Some(want), "pid": pid}));
+            if let Some(p) = pid {
+                { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{p}").unwrap(); }
+                cleanup(p);
+            }
+            drop(e);
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        std::fs::write(dir().join("cold.json"), serde_json::json!({"rows": rows}).to_string()).unwrap();
+        println!("COLD {}", serde_json::json!(rows));
+    }
+
     /// 진단: e2e 와 같은 준비 뒤 read() 가 무엇을 넘기는가(모델 호출 0).
     #[test]
     #[ignore]

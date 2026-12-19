@@ -15,6 +15,7 @@ mod counsel;
 mod feedback;
 mod hangwatch; // (1.1.24 후보 · TICKET=win-v3-block-1217) 부팅 사슬 cys.exe 멈춤 → 사람 말 알림
 mod updnotice;
+mod screen1a_cmd; // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 ~/.cys/screen-1a · 기본 꺼짐)
 mod viewcore; // (cysr-ui-slice1) 대화 화면 Tauri 명령 — 우리 새 파일(chat_send · chat_transcript)
 
 type Stream = Box<dyn AsyncReadWrite>;
@@ -9292,6 +9293,10 @@ fn main() {
         .manage(viewcore::StreamGens::default()) // (cysr-1116-s2 · codex 4R) 좌석 스트림 세대
         .invoke_handler(tauri::generate_handler![
             viewcore::chat_send, // (cysr-ui-slice1)
+            screen1a_cmd::screen_1a_enabled, // (1.1.24 · skydive-1a) 깃발 조회
+            screen1a_cmd::screen_1a_run,
+            screen1a_cmd::screen_1a_confirm,
+            screen1a_cmd::screen_1a_stop,
             viewcore::chat_transcript, // (cysr-ui-slice1)
             viewcore::chat_transcript_watch, // (1.1.19 · cysr-1119-s3 · CH-C) 결속 파일 쥐고 0.25초 경로 stat
             viewcore::chat_transcript_unwatch, // (1.1.19 · cysr-1119-s3)

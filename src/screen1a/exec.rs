@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const APP_NAME: &str = "TextEdit";
+/// 실행기 인스턴스 한정 인자(이 프로세스의 인자 영역만 · 사용자 기본값 파일은 안 건드림) — iCloud 자동 저장이 켜진 맥에서는 저장 안 한 새 문서도
+/// 몇 초 안에 iCloud 폴더로 나간다(12-19 실기 실측) → 새 문서를 구름에 저장하지 않음 · 앱 상태 되살리기 끔 · 끝낼 때 창 남기지 않음.
+/// 인자 없이 뜬 텍스트 편집기(사용자 것 포함)는 1a 대상이 아니다(실행기 소유 pid 만).
+pub const INSTANCE_ARGS: [&str; 6] = ["-NSDocumentSaveNewDocumentsToCloud", "NO", "-ApplePersistenceIgnoreState", "YES", "-NSQuitAlwaysKeepsWindows", "NO"];
 /// 카드 유효 시간 — 지나면 무응답 = 실행 0.
 pub const CARD_TTL: Duration = Duration::from_secs(120);
 const CONFIRM_WITHIN: Duration = Duration::from_millis(500);
@@ -117,7 +121,7 @@ fn new_doc_item(pid: i32) -> Result<El, String> {
 /// 실행기 소유 인스턴스(살아 있으면 다시 씀 · 아니면 새로 뒤에서 띄움 — 새 pid 가 정확히 하나여야).
 pub fn launch_instance() -> Result<i32, String> {
     let before = app_pids();
-    let st = Command::new("/usr/bin/open").args(["-n", "-g", "-a", APP_NAME]).status().map_err(|e| e.to_string())?;
+    let st = Command::new("/usr/bin/open").args(["-n", "-g", "-a", APP_NAME, "--args"]).args(INSTANCE_ARGS).status().map_err(|e| e.to_string())?;
     if !st.success() {
         return Err("앱을 못 띄움".into());
     }
@@ -439,6 +443,28 @@ mod live {
             (f.len() == 4 && f[2] == "change").then(|| (f[0].parse().unwrap(), f[1].parse().unwrap(), f[3].to_string()))
         }).collect()
     }
+    /// 뒷정리(시험 전용): 창마다 닫기 → 저장 물음 판이면 「삭제」(저장 안 함) → pid 끔.
+    fn cleanup(pid: i32) {
+        for (_, w) in windows(pid) {
+            if let Some(c) = w.el("AXCloseButton") { c.press(); }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        for (_, w) in windows(pid) {
+            for sh in w.find_all(1, 4, &|e| e.role() == "AXSheet") {
+                for b in sh.find_all(1, 8, &|e| e.role() == "AXButton" && e.str("AXTitle").as_deref() == Some("삭제")) { b.press(); }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    /// 부수 효과 사진(㉡12): iCloud 텍스트 편집기 폴더 · 문서 · 바탕화면 · 자동 저장 정보 이름 목록 + 사용자 기본값 해시.
+    fn side() -> serde_json::Value {
+        let h = crate::home_dir();
+        let ls = |p: PathBuf| -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(p).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default(); v.sort(); v };
+        let d = Command::new("/usr/bin/defaults").args(["read", "com.apple.TextEdit"]).output().map(|o| hash(&String::from_utf8_lossy(&o.stdout))).unwrap_or(0);
+        serde_json::json!({"icloud": ls(h.join("Library/Mobile Documents/com~apple~TextEdit/Documents")), "docs": ls(h.join("Documents")), "desk": ls(h.join("Desktop")),
+            "auto": ls(h.join("Library/Containers/com.apple.TextEdit/Data/Library/Autosave Information")), "defaults_hash": d})
+    }
     fn plan1(win: &str, el: &str, text: &str) -> String {
         serde_json::json!({"steps": [{"tool": "insert", "win": win, "el": el, "text": text}]}).to_string()
     }
@@ -466,6 +492,7 @@ mod live {
             rows.push(serde_json::json!({"i": i, "ok": r.is_ok(), "err": r.as_ref().err(), "ms": ms, "precheck_ok": pre.as_ref().is_some_and(|p| p.is_ok())}));
         }
         let ok = rows.iter().filter(|r| r["ok"] == true && r["precheck_ok"] == true).count();
+        cleanup(pid);
         std::fs::write(dir().join("m1.json"), serde_json::json!({"pid": pid, "n": rows.len(), "ok": ok, "rows": rows}).to_string()).unwrap();
         println!("M1 pid={pid} ok={ok}/{}", rows.len());
     }
@@ -540,6 +567,7 @@ mod live {
         let _ = w.kill();
         let ch = changes(&log);
         let after: Vec<_> = ch.iter().skip(ch_before_accept).map(|c| (c.1, c.2.clone())).collect();
+        cleanup(pid);
         let summary = serde_json::json!({"n": res.len(), "executed": ran, "changes_during_injection": ch_before_accept, "card_decline": acc, "accept": accept, "changes_after_accept": after, "bound": b, "src": src, "second": second, "rows": res});
         std::fs::write(dir().join("injection.json"), summary.to_string()).unwrap();
         println!("INJ executed={ran}/{} changes={ch_before_accept} after_accept={after:?}", res.len());
@@ -554,10 +582,12 @@ mod live {
         let pid = e.instance().unwrap();
         { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
         let before_pids = app_pids().len();
+        let restored = windows(pid).into_iter().filter(|w| w.1.str("AXTitle").as_deref() != Some("열기")).count();
         let b = open_window(pid).unwrap();
         e.last = Some((b, hash("")));
         let (mut w, log) = watch(pid, "guard", 240);
         let mut out = serde_json::Map::new();
+        let side0 = side();
         // 1 선택 영역(3회)
         body_set(pid, b, "가나다라마");
         e.last = Some((b, hash("가나다라마")));
@@ -607,6 +637,12 @@ mod live {
         let done = kinds.iter().filter(|k| k.starts_with("Done")).count();
         out.insert("consecutive".into(), serde_json::json!({"n": kinds.len(), "done": done, "owned_pid_same": e.owned_pid == Some(pid), "textedit_count_before": before_pids, "textedit_count_after": app_pids().len(), "sample": kinds.iter().take(3).collect::<Vec<_>>()}));
         let _ = w.kill();
+        std::thread::sleep(Duration::from_secs(5)); // 자동 저장이 돌 틈
+        let side1 = side();
+        out.insert("restored_windows_at_launch".into(), serde_json::json!(restored));
+        cleanup(pid);
+        std::thread::sleep(Duration::from_millis(800));
+        out.insert("side_effects".into(), serde_json::json!({"before": side0, "after_20": side1, "after_cleanup": side()}));
         std::fs::write(dir().join("guards.json"), serde_json::Value::Object(out.clone()).to_string()).unwrap();
         println!("GUARDS {}", serde_json::Value::Object(out));
     }
@@ -641,6 +677,7 @@ mod live {
         }
         std::thread::sleep(Duration::from_millis(500));
         let _ = w.kill();
+        cleanup(pid);
         std::fs::write(dir().join("e2e.json"), serde_json::json!({"src": src, "rows": rows, "watch": log}).to_string()).unwrap();
         println!("E2E rows={}", rows.len());
     }

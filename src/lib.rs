@@ -69,6 +69,8 @@ pub mod restore_mark;
 /// 좌석별 폴더(cso/·workers/wN/) — 폴더 생성·얇은 CLAUDE.md·폴더 신뢰 시드. python `javis_seat.py`
 /// 와 같은 규칙이며 두 구현이 골든 표 `cysjavis-pack/templates/seat-layout.json` 을 공유한다.
 pub mod seat;
+// (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 기본 꺼짐) — 뽑기·정책·계획 = 기판 공통 · 접근성 실행기 = 맥
+pub mod screen1a;
 pub mod submit_probe;
 pub mod terminal_screen;
 pub mod agent_markers;

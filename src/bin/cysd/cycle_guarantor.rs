@@ -312,6 +312,49 @@ pub(crate) fn classify(line: &InputLine, ledger: &mut LedgerMatcher) -> Verdict 
     Verdict::Human
 }
 
+// ── 넣은 쪽 확인(설계 5.7판 5-0 (3) ㉮㉯㉰) — 순수 판정. 프로세스 판독은 호출부(handlers) 몫 ──────────────────────────
+
+/// 사슬의 한 홉 — 실행 이미지 경로(맥 `proc_pidpath` · 그 밖 sysinfo `exe()` · 못 읽음 = None)와 인자 경계 argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hop {
+    pub(crate) image: Option<String>,
+    pub(crate) argv: Option<Vec<String>>,
+}
+
+/// ㉮ 판정 결과. `ImageUnreadable` 은 사람 쪽이되 held 집계의 까닭(`image_unreadable`)으로 남는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentHop {
+    Passed,
+    NotPassed,
+    ImageUnreadable,
+}
+
+/// ㉮ — 호출자 자신을 뺀 홉들(부모 → … → 좌석 뿌리 포함) 가운데 **실행 자리가 그 좌석 에이전트**인 홉이 있는가.
+/// 실행 자리 = argv[0] 이 아니라 **실행 이미지 경로**(argv[0] 은 띄우는 쪽이 마음대로 적는 값 · codex 5.6R-2 ㉮). 이미지가
+/// 인터프리터면 엔트리는 argv 에서 읽는다 — 매처는 뿌리 존재 판정의 자리 매처(`governance::root_cmd_is_agent`) 그대로다.
+/// 호출자 자신의 argv 는 보지 않는다(본문에 실행 이름 낱말을 넣은 사람 send 가 에이전트로 읽히지 않게 · codex 5.6R-1 ㉮).
+pub(crate) fn chain_agent_hop(hops: &[Hop], specs: &[(String, crate::governance::RootAgentSpec)]) -> AgentHop {
+    let _ = (hops, specs); AgentHop::Passed // 붉은 시험용 껍데기 = 옛 동작(좌석이면 기계)
+}
+
+/// 시작 시각 대조(D30 · ㉯) — 적어 둔 값과 지금 값이 **Some==Some** 이고 0 이 아닐 때만(0 = 맥 경량 판독의 타 사용자 값 = 모름).
+/// 꼴은 창작자 원장의 `creator_matches` 와 같다(pid 재사용·관측 실패 fail-closed).
+pub(crate) fn start_time_matches(recorded: Option<u64>, now: Option<u64>) -> bool {
+    let _ = (recorded, now); true // 붉은 시험용 껍데기 = 옛 동작(pid 만)
+}
+
+/// ㉰ — 보냄 프로세스가 그 좌석 점유를 쥔 **순환 도구 자체**인가: pid ∧ 시작 시각 ∧ 실행 이미지 = 데몬이 아는 `cys` ∧ 첫 하위
+/// 명령 `cycle-agent`. 시작 시각은 초 단위라(같은 초 pid 재사용) 이미지·하위 명령까지 본다(codex 5.6R-1·R-2 ㉰).
+pub(crate) fn is_claim_holder(
+    claim: Option<(Option<u32>, Option<u64>)>,
+    caller_pid: u32,
+    caller_start_now: Option<u64>,
+    caller: &Hop,
+    cys_image: &std::path::Path,
+) -> bool {
+    let _ = (caller_start_now, caller, cys_image); matches!(claim, Some((Some(p), _)) if p == caller_pid) // 붉은 시험용 껍데기 = 옛 동작(pid 만)
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.
@@ -509,5 +552,88 @@ mod tests {
         assert_eq!(strip_known_markers("<x>a</x>"), "<x>a</x>");
         assert_eq!(strip_known_markers("앞<bash-stdout>o</bash-stdout>뒤").trim(), "앞뒤");
         assert_eq!(strip_known_markers("<system-reminder a=\"1\">z</system-reminder>").trim(), "");
+    }
+}
+
+#[cfg(test)]
+mod injector_tests {
+    //! 설계 5.7판 H9 갈래 ⓦ~㉭ 가운데 넣은 쪽 판정(순수) 몫 — ㉮ 에이전트 홉 · ㉯ 위임 표 시작 시각 · ㉰ 점유자.
+    use super::*;
+    use crate::governance::RootAgentSpec;
+
+    fn claude_spec() -> Vec<(String, RootAgentSpec)> {
+        vec![("claude".into(), RootAgentSpec { bin_base: "claude".into(), entry: None })]
+    }
+    fn hop(image: Option<&str>, argv: &[&str]) -> Hop {
+        Hop { image: image.map(str::to_string), argv: Some(argv.iter().map(|s| s.to_string()).collect()) }
+    }
+
+    #[test]
+    fn agent_hop_shell_seat_vs_agent_tool_shell() {
+        // ⓧ 좌석 칸 셸(뿌리 zsh)에서 친 send — 홉 = [zsh(뿌리)] = 사람 쪽
+        let shell = hop(Some("/bin/zsh"), &["-zsh"]);
+        assert_eq!(chain_agent_hop(&[shell.clone()], &claude_spec()), AgentHop::NotPassed);
+        // ⓨ 에이전트 도구 셸 — 홉 = [zsh(도구) · claude · zsh(뿌리)] = 세지 않음
+        let tool = hop(Some("/bin/zsh"), &["/bin/zsh", "-c", "cys send"]);
+        let agent = hop(Some("/Users/u/.local/bin/claude"), &["claude", "--dangerously-skip-permissions"]);
+        assert_eq!(chain_agent_hop(&[tool, agent.clone(), shell], &claude_spec()), AgentHop::Passed);
+        // ⓩ 뿌리가 에이전트인 좌석 — 홉 = [zsh(도구) · claude(뿌리)]
+        assert_eq!(chain_agent_hop(&[hop(Some("/bin/zsh"), &["zsh"]), agent], &claude_spec()), AgentHop::Passed);
+    }
+
+    #[test]
+    fn agent_hop_bare_shell_seat_and_unknown_agent() {
+        // ⓦ 맨 셸 칸(agent_meta 없음 → 스펙 0) = 사람 쪽
+        assert_eq!(chain_agent_hop(&[hop(Some("/bin/zsh"), &["zsh"])], &[]), AgentHop::NotPassed);
+    }
+
+    #[test]
+    fn agent_hop_argv0_spoof_and_unreadable() {
+        // ㉪ 부모가 argv[0] 만 claude 로 적음(이미지는 셸) = 사람 쪽
+        let spoof = hop(Some("/bin/bash"), &["claude", "-c", "cys send --to master x"]);
+        assert_eq!(chain_agent_hop(&[spoof, hop(Some("/bin/zsh"), &["zsh"])], &claude_spec()), AgentHop::NotPassed);
+        // ㉭ 홉 이미지를 못 읽음 = 사람 쪽(까닭 image_unreadable)
+        let blind = Hop { image: None, argv: Some(vec!["claude".into()]) };
+        assert_eq!(chain_agent_hop(&[blind, hop(Some("/bin/zsh"), &["zsh"])], &claude_spec()), AgentHop::ImageUnreadable);
+    }
+
+    #[test]
+    fn agent_hop_node_wrapped_agent() {
+        let spec = vec![("claude".into(), RootAgentSpec { bin_base: "claude".into(), entry: None })];
+        let node = hop(Some("/usr/local/bin/node"), &["node", "/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js"]);
+        assert_eq!(chain_agent_hop(&[node], &spec), AgentHop::Passed);
+    }
+
+    #[test]
+    fn start_time_fail_closed() {
+        assert!(start_time_matches(Some(100), Some(100)));
+        assert!(!start_time_matches(Some(100), Some(101)), "㉢㉫ pid 물려받은 새 프로세스");
+        assert!(!start_time_matches(None, Some(100)), "㉣ 적을 때 못 읽음");
+        assert!(!start_time_matches(Some(100), None));
+        assert!(!start_time_matches(Some(0), Some(0)), "0 = 모름");
+    }
+
+    #[test]
+    fn claim_holder_requires_image_and_subcommand() {
+        let dir = std::env::temp_dir().join(format!("cg-holder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cys = dir.join("cys");
+        std::fs::write(&cys, b"x").unwrap();
+        let cys_s = cys.to_string_lossy().into_owned();
+        let tool = hop(Some(&cys_s), &["cys", "cycle-agent", "--surface", "surface:1"]);
+        // ㉤ 산 순환 도구 = 점유자
+        assert!(is_claim_holder(Some((Some(42), Some(9))), 42, Some(9), &tool, &cys));
+        // ㉨ 같은 초에 pid 를 물려받은 사람 `cys send`(pid·시작 시각 모두 맞음) = 아님
+        let send = hop(Some(&cys_s), &["cys", "send", "--to", "master", "x"]);
+        assert!(!is_claim_holder(Some((Some(42), Some(9))), 42, Some(9), &send, &cys));
+        // ㉬·㉩ argv 를 cycle-agent 로 꾸민 다른 실행 파일 = 아님
+        let fake = hop(Some("/usr/bin/python3"), &["cys", "cycle-agent"]);
+        assert!(!is_claim_holder(Some((Some(42), Some(9))), 42, Some(9), &fake, &cys));
+        // ㉢ 시작 시각 다름 · 다른 pid · 점유 없음 · 이미지 못 읽음
+        assert!(!is_claim_holder(Some((Some(42), Some(9))), 42, Some(10), &tool, &cys));
+        assert!(!is_claim_holder(Some((Some(42), Some(9))), 43, Some(9), &tool, &cys));
+        assert!(!is_claim_holder(None, 42, Some(9), &tool, &cys));
+        assert!(!is_claim_holder(Some((Some(42), Some(9))), 42, Some(9), &Hop { image: None, argv: tool.argv.clone() }, &cys));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

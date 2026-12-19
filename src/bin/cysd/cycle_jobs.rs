@@ -186,7 +186,9 @@ impl CycleJobs {
                     && d.fire.as_deref() == Some(f)
                     && now - d.at <= REPEAT_WINDOW_SECS
             }) {
-                if d.rc != Some(88) {
+                // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 5-K m4) 96(관문 held — 「지금은 아님」)도 88 처럼 같은 통보 재접수를 막지 않는다
+                //   (막으면 「이미 집행됨」 으로 답이 나간다). held 다시 보기는 데몬이 한다 — 재접수는 같은 held 답을 받을 뿐이다.
+                if !matches!(d.rc, Some(88) | Some(CYCLE_HELD_RC)) {
                     return Admit::Repeat { job: d.id, rc: d.rc };
                 }
             }
@@ -269,6 +271,9 @@ pub fn admit(jobs: &[Job], paused: bool) -> Vec<u64> {
     out
 }
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) cycle-agent 의 관문 held 끝 코드(cys.rs `EXIT_CYCLE_HELD` 와 같은 값 · 95 는 launch-agent 가 쓴다).
+pub const CYCLE_HELD_RC: i32 = 96;
+
 /// cycle-agent 종료코드의 뜻(결과 문구 · 발행 재료). 판정은 CSO 지침의 표가 한다.
 pub fn rc_meaning(rc: Option<i32>) -> &'static str {
     match rc {
@@ -282,6 +287,7 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
         Some(86) => "clear 발효 · 재주입 보류(손으로 다시 clear 하지 마라)",
         Some(87) => "건너뜀 — 그 통보 뒤 사이클이 이미 끝났다(송신 0건)",
         Some(88) => "다른 집행자의 사이클이 진행 중(송신 0건 · 재배달을 기다린다)",
+        Some(CYCLE_HELD_RC) => "지금은 아님 — 사람과 대화 중이거나 판정이 서지 않음(송신 0건 · 다시 맡기지 않는다 · 조용해지면 데몬이 대신 누른다)",
         Some(1) => "실패(저장 검증 실패·검증자 응답 없음 등 — clear 미실행 여부는 사유 참조)",
         Some(_) => "실패(사유 참조)",
         None => "시한 초과·신호로 종료 또는 띄우지 못함(사유 참조)",
@@ -727,6 +733,15 @@ mod tests {
         let g = match j.submit(spec(42, false, 1, Some(41)), 6.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
         let m2 = match j.submit(spec(40, true, 2, Some(41)), 7.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
         assert_eq!(admit(&j.jobs, false), vec![m2], "일반 작업 {g} 이 비워지는 검증자에 기댔거나 master 가 기다렸다");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문 held 끝 코드 96 — 결과 글 · cys.rs 와 값 파리티.
+    #[test]
+    fn cycle_held_rc_meaning_and_repeat_exception() {
+        // 결과 글이 「실패(사유 참조)」 로 떨어지지 않는다 · cys.rs EXIT_CYCLE_HELD 와 같은 값(파리티)
+        assert!(rc_meaning(Some(CYCLE_HELD_RC)).starts_with("지금은 아님"));
+        let src = include_str!("../cys.rs");
+        assert!(src.contains("const EXIT_CYCLE_HELD: i32 = 96;"), "cys.rs 와 값이 갈렸다");
     }
 
     /// 자식 인자 — 대상 좌석 번호 고정 · 검증자 · 시한 · 통보 · 저장 파일 · 재개 문안 · 작업 번호. 검증 생략·임의 clear 명령은 싣지

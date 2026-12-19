@@ -490,7 +490,29 @@ pub(crate) fn confirmed_injector(
         hops.push(hop_of(parent));
         cur = parent;
     }
+    // 사슬이 좌석 뿌리에 닿기 전에 끊김(떨어져 나간 프로세스) — caller_session ② 갈래(세션 리더의 바로 위 부모 = 좌석 pid)이고
+    // 그 좌석 뿌리 자신이 에이전트일 때만 ㉮(리더 = 에이전트의 도구 셸) · 그 밖 갈래 = 사람 쪽(설계 5-0 (3) 「못 가르는 꼴」 예외 하나).
+    if cfg!(unix) {
+        let seat_pids: std::collections::HashMap<u32, u64> = seats.iter().map(|s| (s.pid, s.id)).collect();
+        let lp = crate::caller_session::leader_parent_seat_pid(caller_pid, &seat_pids, &crate::caller_session::OsProcView);
+        return detached_agent_seat(lp, &roots, &hop_of);
+    }
     (None, None)
+}
+
+/// caller_session ② 예외(순수) — 리더 부모 좌석 pid 가 있고 그 좌석 뿌리 홉 자신이 그 좌석 에이전트면 ㉮ · 뿌리 이미지 못 읽음 = 사람 쪽 + image_unreadable.
+pub(crate) fn detached_agent_seat(
+    leader_parent: Option<u32>,
+    roots: &std::collections::HashMap<u32, Option<(String, String)>>,
+    hop_of: &dyn Fn(u32) -> Hop,
+) -> (Option<Injector>, Option<&'static str>) {
+    let Some(root) = leader_parent else { return (None, None) };
+    let Some(meta) = roots.get(&root) else { return (None, None) };
+    match chain_agent_hop(&[hop_of(root)], &seat_agent_specs(meta.as_ref())) {
+        AgentHop::Passed => (Some(Injector::Seat), None),
+        AgentHop::NotPassed => (None, None),
+        AgentHop::ImageUnreadable => (None, Some("image_unreadable")),
+    }
 }
 
 /// 좌석 `agent_meta`(이름, 실행 파일) → 자리 매처 스펙 하나. 팩 표(`known_agent_root_specs`)에 같은 이름이 있으면 그 엔트리를 쓴다.
@@ -2347,6 +2369,29 @@ mod guarantee_tests {
         assert!(wait_alert_text("cso", "no_idle_verifier", true).1.contains("다 바빠요"));
         assert!(wait_alert_text("master", "busy", false).1.contains("시스템 관리 창이 꺼져"));
         assert!(held_alert_text("master").1.contains("10분쯤 조용해지면"));
+    }
+}
+
+#[cfg(test)]
+mod detached_seat_tests {
+    use super::{detached_agent_seat, Hop, Injector};
+
+    /// caller_session ② 예외 — 좌석 뿌리 자신이 에이전트(실행 이미지)일 때만 ㉮ · 뿌리가 셸 = 사람 쪽 · 뿌리 이미지 못 읽음 = 사람 쪽 + image_unreadable ·
+    /// 맨 셸 칸(agent_meta 없음) · ② 아님 = 사람 쪽. 고치기 전 = 끊긴 사슬은 늘 사람 쪽(붉음 = 첫 줄).
+    #[test]
+    fn detached_agent_seat_table() {
+        let roots = std::collections::HashMap::from([
+            (500u32, Some(("claude".to_string(), "claude".to_string()))),
+            (600u32, None),
+        ]);
+        let agent = |_: u32| Hop { image: Some("/opt/bin/claude".into()), argv: Some(vec!["claude".into()]) };
+        let shell = |_: u32| Hop { image: Some("/bin/zsh".into()), argv: Some(vec!["-zsh".into()]) };
+        let blind = |_: u32| Hop { image: None, argv: Some(vec!["claude".into()]) };
+        assert_eq!(detached_agent_seat(Some(500), &roots, &agent), (Some(Injector::Seat), None));
+        assert_eq!(detached_agent_seat(Some(500), &roots, &shell), (None, None));
+        assert_eq!(detached_agent_seat(Some(500), &roots, &blind), (None, Some("image_unreadable")));
+        assert_eq!(detached_agent_seat(Some(600), &roots, &agent), (None, None), "맨 셸 칸");
+        assert_eq!(detached_agent_seat(None, &roots, &agent), (None, None), "② 아님");
     }
 }
 

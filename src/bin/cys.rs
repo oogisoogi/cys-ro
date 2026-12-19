@@ -27050,6 +27050,10 @@ impl CycleClaim {
                         },
                     ))
                 }
+                Some("stale") if r["gate"].as_str() == Some("self_sync_denied") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 는 이 1콜을 낸 좌석 자신이다(관문 self_sync_denied) — 자기 순환은 동기 1콜이 아니라 \
+                     맡김(--detach)으로만 한다(저장 지시·clear 송신 0건)"
+                )),
                 Some("stale") if r["gate"].as_str() == Some("no_live_fire") => Err(format!(
                     "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 \
                      때만 맡긴다(저장 지시·clear 송신 0건)"

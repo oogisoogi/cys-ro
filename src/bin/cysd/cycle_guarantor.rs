@@ -729,11 +729,16 @@ pub(crate) fn claim_gate(
     daemon: &std::sync::Arc<crate::state::Daemon>,
     s: &std::sync::Arc<crate::state::Surface>,
     requester: Option<u64>,
+    delegated: bool,
 ) -> ClaimGate {
     if !crate::knobs::cycle_gate_enabled() || !crate::cycle_jobs::is_priority_seat(daemon, s.id) {
         return ClaimGate::Pass;
     }
     let new_path = requester == Some(s.id);
+    // 새 길의 동기 꼴(좌석이 자기를 동기 1콜로 비움) = 거부 — 자기 순환은 맡김(데몬이 띄운 자식)으로만(5.1판 g4).
+    if new_path && !delegated {
+        return ClaimGate::Refuse { claim: "stale", gate: "self_sync_denied" };
+    }
     let refuse = {
         let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
         (g.seq <= g.resolved_through).then_some(("stale", "no_live_fire"))

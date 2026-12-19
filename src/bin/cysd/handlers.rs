@@ -14042,8 +14042,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0) 한 관문 — 점유 락을 잡기 전에(판정이 파일을 읽는다).
             if !release {
                 let requester = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+                let delegated = caller_pid.is_some_and(|p| daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&p));
                 if let crate::cycle_guarantor::ClaimGate::Refuse { claim, gate } =
-                    crate::cycle_guarantor::claim_gate(daemon, &surface, requester)
+                    crate::cycle_guarantor::claim_gate(daemon, &surface, requester, delegated)
                 {
                     return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": claim, "gate": gate, "fire_id": fire_id})));
                 }
@@ -14149,8 +14150,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         &format!("대상 surface:{sid} 가 요청 좌석 자신이다 — self-clear 금지(clear 는 master↔CSO 상호 집행)"),
                     ));
                 }
+                // 접수 미리 보기 = 띄울 자식(위임)의 판정과 같게 — 동기 꼴 거부는 여기서 걸지 않는다.
                 if let crate::cycle_guarantor::ClaimGate::Refuse { claim, gate } =
-                    crate::cycle_guarantor::claim_gate(daemon, &surface, Some(requester))
+                    crate::cycle_guarantor::claim_gate(daemon, &surface, Some(requester), true)
                 {
                     return Reply::Single(ok_response(&id, json!({"surface_id": sid, "detach": claim, "gate": gate})));
                 }
@@ -21650,7 +21652,12 @@ mod tests {
         let r = claim(master.id);
         assert_eq!(r["claim"], json!("claimed"), "기존 길은 재기만: {r}");
         assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["why"], json!("held_human"));
+        // 새 길의 동기 꼴(위임 자식이 아닌 좌석 자신의 1콜) = stale/self_sync_denied
         daemon.delegated_callers.lock().unwrap().remove(&me);
+        daemon.caller_cache.lock().unwrap().clear();
+        let selfseat = v7_pane(&daemon, "master", me); // bind_caller = 이 pid → 그 좌석(좌석 자신의 1콜)
+        let r = claim(selfseat.id);
+        assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("stale"), json!("self_sync_denied")), "{r}");
         d12_cleanup(&daemon, &dir);
     }
 

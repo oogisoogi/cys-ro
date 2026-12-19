@@ -22085,6 +22085,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 5-F — 막 생긴 cso 의 보류가 이어지는 동안(작업 끝 → 도착 구간)은 cso 도 도착 대기를 둔다(놓친 글 재료 = 없음 · 판정 좌석 전용) ·
+    /// 보류가 없는 cso(평범한 순환) = 종전처럼 도착 대기 없음. 고치기 전 = cso 는 판정 좌석이 아니라 도착 구간 보류가 서지 않음(붉음).
+    #[cfg(unix)]
+    #[test]
+    fn fresh_cso_hold_continues_into_arrival_wait() {
+        let _pack = crate::governance::HOutsidePack::new();
+        let daemon = isolated_daemon();
+        let (cso, _w) = cg_seats(&daemon);
+        let done = crate::cycle_jobs::Done {
+            id: 7, target: cso.id, requester: crate::cycle_jobs::Origin::Daemon { notify: None, kind: crate::cycle_jobs::DaemonKind::Guarantor },
+            fire: None, rc: Some(0), at: 0.0, secs: 1.0, summary: String::new(), delivered: false,
+        };
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done);
+        assert!(cso.cycle_arrival.lock().unwrap().is_none(), "보류 없는 cso 에 도착 대기를 만들었다");
+        cso.cycle_guarantee.lock().unwrap().fresh_hold =
+            Some(crate::cycle_guarantor::FreshHold { stage: crate::cycle_guarantor::HoldStage::Job, since: 0.0, released: false });
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done);
+        let w = cso.cycle_arrival.lock().unwrap().clone().expect("막 생긴 cso 보류 뒤 도착 대기가 없다");
+        assert!(w.mark.is_none(), "판정 좌석이 아닌 cso 에 놓친 글 재료를 적었다");
+        // 그 도착 대기 동안 큐 보류 구간 = 도착
+        assert!(crate::cycle_guarantor::guarantee_hold(&daemon, &cso), "도착 구간인데 붙잡지 않았다");
+        assert_eq!(cso.cycle_guarantee.lock().unwrap().fresh_hold.as_ref().map(|h| h.stage), Some(crate::cycle_guarantor::HoldStage::Arrival));
+    }
+
     /// H9 ⓡ · 5-D ⓖ — 대기열 배달의 넣은 쪽: 데몬이 만든 글(놓친 글 알림 · 순환 결과 · 경보)은 injector daemon · 관문 대상 좌석으로 `--queued` 로
     /// 실은 보통 글은 실을 때 확인한 쪽(위임 자식 = daemon_child · 좌석 밖 = 없음) · 섞이면 키 없음(사람 쪽). 고치기 전 = 큐 배달에 키가 없어
     /// 데몬 알림 줄이 다음 판정에서 사람 줄로 세어졌다(붉음 = 알림이 held 를 부름).

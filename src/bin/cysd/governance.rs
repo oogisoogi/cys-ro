@@ -10775,6 +10775,9 @@ pub(crate) const BLOCKED_INTERVAL: &str = "delivery_interval(배달 최소 간�
 /// 배달을 상한([`queue_quiesce_hold_secs`] · 기본 600s) 안에서만 보류한다. 운영자 강제 배달(`queue.deliver`)과
 /// 직접 send 는 이 사유로 막히지 않는다.
 pub(crate) const BLOCKED_QUIESCING: &str = "quiescing(사이클 진행 중 · /clear~RESUME 창)";
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-F) 막 생긴 cso 좌석의 순환 보증 구간(보증인 지연 300초 · 순환 630초 · 도착 600초 상한) —
+/// 지침 없는 새 대화에 보통 글이 먼저 떨어지지 않게 큐 **틱** 배달을 붙잡는다(`cycle_guarantor::guarantee_hold` · 상한 뒤 풀고 `queue.guarantee_hold_released`).
+pub(crate) const BLOCKED_GUARANTEE_HOLD: &str = "guarantee_hold(막 생긴 cso 의 순환 보증 구간 · 상한 뒤 스스로 풀림)";
 /// ★(0.14.31 · triage 2026-09-08 · #7 의 값싼 부분) 이 틱의 인계 결판 예산이 바닥났다 —
 /// **원장 선기록·writer 인계를 시작하기 전에** 건너뛴다. 종전에는 예산이 0 이어도 좌석마다
 /// 선기록(fsync 동반)과 `try_send` 가 먼저 돌고 `settle` 단계에서야 예산을 봤다 = 영수증 없는
@@ -11549,11 +11552,13 @@ pub(crate) use cys::GHOST_CTRL_U_SUFFIX;
 /// 막힘 사유 → `wait`(일시 보류 · 스스로 풀린다) 접두 목록. `queue_paused` 는 좌석 pause 가 **이미 만료된** 경우(진단 시점 `paused=false`)다.
 /// ★1.1.8 병합: 우리 좌석 보류 사유 2종(v115r3-d7 — `seat_unknown` 생성 직후 첫 틱 전 · `seat_no_agent` 부서 좌석 부팅 유예 안)은
 /// 스스로 풀리는 보류라 `wait` 행에 든다(종전 병합판에선 처방 표 밖 = `unknown` · `c5_blocked_by_reasons_map_to_the_documented_rows` 가 적발).
-const REMEDY_WAIT_PREFIXES: [&str; 9] = [
+const REMEDY_WAIT_PREFIXES: [&str; 10] = [
     "busy",
     "delivery_interval",
     "settle",
     "quiescing",
+    // ★1.1.24(설계 5-F) 막 생긴 cso 의 순환 보증 구간 — 구간 상한 뒤 스스로 풀린다.
+    "guarantee_hold",
     "prompt_not_ready",
     "human_typing",
     "queue_paused",
@@ -15989,6 +15994,11 @@ fn deliver_queued(
                            "note": "quiescing 이 보류 상한을 넘겼다(사이클 해제 누락 의심) — 무시하고 배달한다"}),
                 );
             }
+        }
+        // ★1.1.24(설계 5-F) 막 생긴 cso 의 순환 보증 구간 — 사이클 창 보류 옆 · 깃발 뒤 · 기아 경보에는 이 까닭이 실린다(m4).
+        if crate::cycle_guarantor::guarantee_hold(daemon, &s) {
+            block(BLOCKED_GUARANTEE_HOLD);
+            continue;
         }
         // ★(0.14.31 · WP-5) surface 당 배달 최소 간격 — 프롬프트 관측보다 **앞**(직전 배달의 에코·
         //   처리 화면을 초안·바쁨으로 오라벨하지 않는다). 선판정은 사유 라벨용 · 권위는 임계영역.
@@ -33893,6 +33903,7 @@ mod tests {
             BLOCKED_BUSY,
             BLOCKED_INTERVAL,
             super::BLOCKED_QUIESCING,
+            super::BLOCKED_GUARANTEE_HOLD,
             super::BLOCKED_SETTLE_BUDGET,
             super::BLOCKED_PROMPT_NOT_READY,
             "human_typing(사람 입력 직후)",
@@ -33998,7 +34009,7 @@ mod tests {
         ks.paused = true;
         ks.kill_switch = true;
         // (상수 이름, 값, d0 에서의 code) — 소스의 `const BLOCKED_*` 선언과 **이름 집합이 같아야** 한다(아래 전수 가드).
-        let consts: [(&str, &str, &str); 14] = [
+        let consts: [(&str, &str, &str); 15] = [
             ("BLOCKED_APPROVAL", BLOCKED_APPROVAL, "approval"),
             ("BLOCKED_MODAL", BLOCKED_MODAL, "answer_modal"),
             ("BLOCKED_BUSY", BLOCKED_BUSY, "wait"),
@@ -34008,6 +34019,7 @@ mod tests {
             ("BLOCKED_ALT_SCREEN", BLOCKED_ALT_SCREEN, "alt_screen"),
             ("BLOCKED_INTERVAL", BLOCKED_INTERVAL, "wait"),
             ("BLOCKED_QUIESCING", super::BLOCKED_QUIESCING, "wait"),
+            ("BLOCKED_GUARANTEE_HOLD", super::BLOCKED_GUARANTEE_HOLD, "wait"),
             ("BLOCKED_SETTLE_BUDGET", super::BLOCKED_SETTLE_BUDGET, "wait"),
             ("BLOCKED_RECEIVER_HELD", super::BLOCKED_RECEIVER_HELD, "wait"),
             ("BLOCKED_PARTIAL_WRITE", super::BLOCKED_PARTIAL_WRITE, "wait"),
@@ -39042,6 +39054,61 @@ mod h1_queue_quiesce_tests {
         }
         assert!(s.pending_queue.lock().unwrap().is_empty(), "노브 0 인데 보류했다");
         assert_eq!(events(&d, "queue.quiesce_stale"), 1, "노브 0 은 stale 통지 대상이 아니다");
+        let _ = s.child.lock().unwrap().kill();
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-F · §6 D6) 막 생긴 cso 좌석(생긴 뒤 120초 안 통보 · 문턱 위)은 보증 구간 동안 큐 틱 배달을
+    /// 붙잡는다(guarantee_hold · 기아 경보 까닭에 실림) → 발화 전 구간 상한 300초를 넘기면 풀고 `queue.guarantee_hold_released` 1건 · 배달.
+    /// master 좌석·막 생기지 않은 cso(통보가 생긴 뒤 120초 넘어)·깃발 0 = 붙잡지 않음(1.1.23). 고치기 전 = 곧바로 배달(붉음).
+    #[test]
+    fn guarantee_hold_fresh_cso_queue_then_release() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ReapEnvGuard::set(&[("CYS_QUEUE_STARVE_ALERT_SECS", "0"), ("CYS_QUEUE_MIN_INTERVAL_SECS", "0")]);
+        let mut depth = HashMap::new();
+        let mut starve = HashMap::new();
+        let mut stale = HashMap::new();
+        let arm = |d: &Arc<Daemon>, s: &Arc<crate::state::Surface>, role: &str, fire_ago: f64| {
+            d.roles.lock().unwrap().insert(role.into(), s.id);
+            let now = crate::usage::ctx_guard_now(d);
+            s.ctx_loop_guard.lock().unwrap().test_set_fire(1, now - fire_ago);
+            s.ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 72, 60);
+            s.pending_queue.lock().unwrap().push_back(d.next_queue_entry("막 생긴 좌석 항목".into(), None, "test"));
+        };
+        let blocked = |s: &Arc<crate::state::Surface>| s.queue_blocked.lock().unwrap().as_ref().map(|(w, _)| w.clone());
+        // ① 막 생긴 cso — 붙잡음
+        let (d, s) = rig("gh-cso");
+        arm(&d, &s, "cso", 0.0);
+        quiet(&s);
+        deliver_queued(&d, &mut depth, &mut starve, &mut stale);
+        assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "막 생긴 cso 의 보증 구간에 배달이 나갔다");
+        assert_eq!(blocked(&s), Some(BLOCKED_GUARANTEE_HOLD.to_string()));
+        assert_eq!(h_ledger_count(&d, "queue"), 0);
+        // ② 발화 전 구간 상한(300초) 넘김 — 풀고 이벤트 1건 · 배달
+        let now = crate::usage::ctx_guard_now(&d);
+        if let Some(h) = s.cycle_guarantee.lock().unwrap().fresh_hold.as_mut() {
+            h.since = now - 301.0;
+        }
+        quiet(&s);
+        deliver_queued(&d, &mut depth, &mut starve, &mut stale);
+        assert!(s.pending_queue.lock().unwrap().is_empty(), "상한 뒤에도 붙잡았다");
+        assert_eq!(events(&d, "queue.guarantee_hold_released"), 1);
+        let _ = s.child.lock().unwrap().kill();
+        // ③ master 좌석 — 붙잡지 않음
+        let (d, s) = rig("gh-master");
+        arm(&d, &s, "master", 0.0);
+        quiet(&s);
+        deliver_queued(&d, &mut depth, &mut starve, &mut stale);
+        assert!(s.pending_queue.lock().unwrap().is_empty(), "master 를 붙잡았다");
+        let _ = s.child.lock().unwrap().kill();
+        // ④ 깃발 0 — 막 생긴 cso 라도 붙잡지 않음(1.1.23)
+        let (d, s) = rig("gh-flag0");
+        arm(&d, &s, "cso", 0.0);
+        quiet(&s);
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        deliver_queued(&d, &mut depth, &mut starve, &mut stale);
+        std::env::remove_var("CYS_CYCLE_GATE");
+        assert!(s.pending_queue.lock().unwrap().is_empty(), "깃발 0 인데 붙잡았다");
+        assert!(s.cycle_guarantee.lock().unwrap().fresh_hold.is_none());
         let _ = s.child.lock().unwrap().kill();
     }
 

@@ -995,6 +995,95 @@ pub(crate) struct Guarantee {
     pub(crate) verifier_miss: u32,
     /// cso 자기 통보 한 줄을 넣은 통보 번호(통보당 1회 · 5-A).
     pub(crate) self_notice_seq: Option<u64>,
+    /// 5-F 막 생긴 cso 의 대기열 보류(구간 · 시작 · 상한 넘겨 풀었음).
+    pub(crate) fresh_hold: Option<FreshHold>,
+}
+
+// ── 5-F 다시 뜬 직후 — cso 만: 보증인 지연 300초 · 순환 · 도착 구간 동안 그 좌석 대기열 배달을 붙잡는다 ─────────────
+
+/// 보류 구간 — 차례는 발화 전 → 작업 → 도착.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HoldStage {
+    Pre,
+    Job,
+    Arrival,
+}
+
+/// 구간별 상한(초) — 300 · 630 · 600(설계 5-F). 넘기면 풀고 이벤트 1건.
+pub(crate) fn hold_cap(stage: HoldStage) -> f64 {
+    match stage {
+        HoldStage::Pre => GUARANTEE_DELAY_EDGE_SECS,
+        HoldStage::Job => 630.0,
+        HoldStage::Arrival => ARRIVAL_WAIT_SECS,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FreshHold {
+    pub(crate) stage: HoldStage,
+    pub(crate) since: f64,
+    pub(crate) released: bool,
+}
+
+/// 보류 판정(순수) — (앞 보류, 지금 구간, 지금 구간의 시작 시각, 발화 전 구간이 막 생긴 cso 통보인가, 지금) → (새 보류, 붙잡나, 막 풀었나).
+/// 보류는 「막 생긴 cso 통보의 발화 전」 에서만 새로 열리고 작업 → 도착으로만 이어진다(평범한 순환은 사이클 창 보류만 탄다).
+/// 구간이 뒤로 가면(새 통보 등) 처음부터 다시 판정한다.
+pub(crate) fn hold_next(prev: Option<&FreshHold>, stage: Option<HoldStage>, stage_start: f64, fresh_pre: bool, now: f64) -> (Option<FreshHold>, bool, bool) {
+    let Some(stage) = stage else { return (None, false, false) };
+    let mut h = match prev {
+        Some(p) if p.stage == stage => p.clone(),
+        Some(p) if p.stage < stage => FreshHold { stage, since: stage_start, released: false },
+        _ if stage == HoldStage::Pre && fresh_pre => FreshHold { stage, since: stage_start, released: false },
+        _ => return (None, false, false),
+    };
+    if now - h.since < hold_cap(stage) {
+        return (Some(h), true, false);
+    }
+    let first = !h.released;
+    h.released = true;
+    (Some(h), false, first)
+}
+
+/// 큐 틱(`deliver_queued` 사이클 창 보류 옆)이 부른다 — 이 좌석 배달을 지금 붙잡나. cso 만 · 깃발 뒤(GATE ∧ GUARANTOR) · 깃발 끔 = 지움.
+pub(crate) fn guarantee_hold(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>) -> bool {
+    let is_cso = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).get("cso") == Some(&s.id);
+    if !is_cso || !crate::knobs::cycle_gate_enabled() || !crate::knobs::cycle_guarantor_enabled() {
+        s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).fresh_hold = None;
+        return false;
+    }
+    let now = crate::usage::ctx_guard_now(daemon);
+    let arrival = s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.since);
+    let job = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.spec.target == s.id);
+    let (seq, resolved, above_base, fire_at) = {
+        let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+        (g.seq, g.resolved_through, g.above_base_now(), g.fire.as_ref().filter(|f| f.seq == g.seq).map(|f| f.at))
+    };
+    let (stage, start) = match (arrival, job, fire_at) {
+        (Some(since), _, _) => (Some(HoldStage::Arrival), since),
+        (None, true, _) => (Some(HoldStage::Job), now),
+        (None, false, Some(at)) if seq > resolved && above_base == Some(true) => (Some(HoldStage::Pre), at),
+        _ => (None, now),
+    };
+    let fresh_pre = stage == Some(HoldStage::Pre) && {
+        let wall = crate::state::now_epoch();
+        fresh_seat_fire(crate::usage::awaiting_since_epoch(wall, now, start) - s.created_at)
+    };
+    let (hold, released) = {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, hold, released) = hold_next(g.fresh_hold.as_ref(), stage, start, fresh_pre, now);
+        g.fresh_hold = h;
+        (hold, released)
+    };
+    if released {
+        daemon.bus.publish(
+            "queue.guarantee_hold_released",
+            "queue",
+            Some(s.id),
+            serde_json::json!({"surface_id": s.id, "stage": format!("{:?}", stage.unwrap_or(HoldStage::Pre)).to_lowercase(), "seq": seq}),
+        );
+    }
+    hold
 }
 
 /// 좌석 행 `ctx_guard.held`·`ctx_guard.guarantee`·`ctx_guard.window_estimated`(5-K) — 남은 초는 데몬 단조 시각으로.
@@ -1501,10 +1590,13 @@ pub(crate) fn begin_arrival_wait(daemon: &std::sync::Arc<crate::state::Daemon>, 
         return;
     }
     let Some(s) = daemon.get_surface(done.target) else { return };
-    if !presence_judged_seat(daemon, s.id) {
+    let judged = presence_judged_seat(daemon, s.id);
+    // 5-F — 막 생긴 cso 의 보류가 이어지는 동안은 cso 도 도착 구간을 둔다(놓친 글 알림 재료 = 없음 · 그것은 판정 좌석의 일).
+    let fresh_cso = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).fresh_hold.is_some();
+    if !judged && !fresh_cso {
         return;
     }
-    let mark = s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mark = if judged { s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
     *s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(ArrivalWait { mark, since: crate::usage::ctx_guard_now(daemon), job: done.id });
 }
@@ -2173,6 +2265,43 @@ mod guarantee_tests {
         assert!(wait_alert_text("cso", "no_idle_verifier", true).1.contains("다 바빠요"));
         assert!(wait_alert_text("master", "busy", false).1.contains("시스템 관리 창이 꺼져"));
         assert!(held_alert_text("master").1.contains("10분쯤 조용해지면"));
+    }
+}
+
+#[cfg(test)]
+mod fresh_hold_tests {
+    use super::{hold_next, FreshHold, HoldStage};
+
+    /// 5-F 보류 판정표 — 막 생긴 cso 의 발화 전에서만 열림 · 작업·도착으로 이어짐 · 구간 상한 300·630·600 · 풀림 이벤트 1회 · 뒤로 가면 다시.
+    #[test]
+    fn hold_next_table() {
+        // 막 생기지 않은 통보 = 열지 않음
+        assert_eq!(hold_next(None, Some(HoldStage::Pre), 0.0, false, 10.0), (None, false, false));
+        // 작업·도착 구간에서 새로 열지 않음(평범한 순환)
+        assert_eq!(hold_next(None, Some(HoldStage::Job), 0.0, true, 10.0), (None, false, false));
+        let (h, hold, ev) = hold_next(None, Some(HoldStage::Pre), 0.0, true, 10.0);
+        assert!(hold && !ev);
+        let h = h.unwrap();
+        // 발화 전 상한 300
+        let (h2, hold, ev) = hold_next(Some(&h), Some(HoldStage::Pre), 0.0, true, 300.0);
+        assert!(!hold && ev);
+        let (_, hold, ev) = hold_next(h2.as_ref(), Some(HoldStage::Pre), 0.0, true, 301.0);
+        assert!(!hold && !ev, "풀림 이벤트는 한 번");
+        // 작업으로 이어짐(새 시작) · 상한 630
+        let (j, hold, _) = hold_next(Some(&h), Some(HoldStage::Job), 100.0, false, 100.0);
+        assert!(hold);
+        assert_eq!(j.as_ref().map(|x| (x.stage, x.since)), Some((HoldStage::Job, 100.0)));
+        assert!(hold_next(j.as_ref(), Some(HoldStage::Job), 0.0, false, 729.0).1);
+        assert!(!hold_next(j.as_ref(), Some(HoldStage::Job), 0.0, false, 730.0).1);
+        // 도착 · 상한 600
+        let (a, hold, _) = hold_next(j.as_ref(), Some(HoldStage::Arrival), 200.0, false, 200.0);
+        assert!(hold);
+        assert!(!hold_next(a.as_ref(), Some(HoldStage::Arrival), 0.0, false, 800.0).1);
+        // 구간 없음 = 지움
+        assert_eq!(hold_next(a.as_ref(), None, 0.0, false, 300.0), (None, false, false));
+        // 뒤로 감(도착 → 발화 전 · 새 통보) — 막 생긴 통보가 아니면 열지 않음
+        let back = FreshHold { stage: HoldStage::Arrival, since: 0.0, released: false };
+        assert_eq!(hold_next(Some(&back), Some(HoldStage::Pre), 0.0, false, 10.0), (None, false, false));
     }
 }
 

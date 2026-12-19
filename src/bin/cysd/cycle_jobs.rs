@@ -606,6 +606,7 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
     );
     pump(daemon);
     crate::cycle_guarantor::job_finished(daemon, &done, job.spec.verifier_sid);
+    crate::cycle_guarantor::begin_arrival_wait(daemon, &done);
     // ★1.1.24(5-A N4) 데몬 발 작업 = 비우지 못한 끝에만 한 줄(받을 좌석이 있을 때) · 비워진 끝은 새 대화 첫 글이 [cycle-result] 가 되지 않게 0줄.
     let to = match done.requester {
         Origin::Seat(s) => Some(s),

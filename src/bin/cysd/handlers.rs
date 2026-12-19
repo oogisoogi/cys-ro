@@ -22029,6 +22029,53 @@ mod tests {
         d12_cleanup(&daemon, &dir);
     }
 
+    /// 5-D — 데몬이 붙든 순환이 0 으로 끝난 뒤: 좌석 대화가 바뀌고 새 대화에 사용자 줄이 생기면 cycle.arrived + 놓친 글 한 줄(옛 대화의 적어 둔 자리 뒤
+    /// 사람 줄 1건) · 600초 안에 도착이 없으면 cycle.arrival_failed + 알림 1건. 고치기 전 = 도착 대기 자체가 없다(붉음).
+    #[cfg(unix)]
+    #[test]
+    fn arrival_watch_arrived_and_failed_with_missed_line() {
+        let _pack = crate::governance::HOutsidePack::new();
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        daemon.roles.lock().unwrap().insert("master".into(), master);
+        let m = daemon.get_surface(master).unwrap();
+        let dir = std::env::temp_dir().join(format!("cg-arrival-{}-{}", std::process::id(), crate::state::now_epoch() as u64));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.jsonl"), dir.join("new.jsonl"));
+        let u = |t: &str| json!({"type": "user", "timestamp": "2026-12-19T02:00:10.000Z", "message": {"role": "user", "content": t}}).to_string();
+        std::fs::write(&old, format!("{}\n", u("앞"))).unwrap();
+        *m.cycle_tail_path.lock().unwrap() = Some(old.clone());
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        std::fs::write(&old, format!("{}\n{}\n", u("앞"), u("틈에 든 사람 글"))).unwrap();
+        let done = |rc: Option<i32>| crate::cycle_jobs::Done {
+            id: 5, target: master, requester: crate::cycle_jobs::Origin::Daemon { notify: None, kind: crate::cycle_jobs::DaemonKind::Guarantor },
+            fire: None, rc, at: 0.0, secs: 1.0, summary: String::new(), delivered: false,
+        };
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(0)));
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        assert!(m.cycle_arrival.lock().unwrap().is_some(), "대화가 안 바뀌었는데 도착으로 셌다");
+        std::fs::write(&new, format!("{}\n", u("[RESUME] 다시 넣기"))).unwrap();
+        *m.cycle_tail_path.lock().unwrap() = Some(new.clone());
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        assert!(m.cycle_arrival.lock().unwrap().is_none());
+        j3_last_event(&daemon, "cycle.arrived");
+        let q: Vec<String> = m.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect();
+        assert_eq!(q.iter().filter(|t| t.contains("글 1건")).count(), 1, "{q:?}");
+        assert!(q.iter().all(|t| !t.contains("틈에 든 사람 글")), "본문이 들어갔다");
+        // 실패 꼴 — 대화가 안 바뀐 채 600초
+        *m.cycle_tail_path.lock().unwrap() = Some(old.clone());
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(86)));
+        m.cycle_arrival.lock().unwrap().as_mut().unwrap().since -= 601.0;
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        j3_last_event(&daemon, "cycle.arrival_failed");
+        assert_eq!(cg_feed_count(&daemon, master, "새 대화가 시작되지 않았어요"), 1);
+        // 비우지 못한 끝(1)은 도착 대기를 만들지 않는다
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(1)));
+        assert!(m.cycle_arrival.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D9 — 보증인 틱이 패닉해도 삼킨다(같은 틱의 큐 배달이 돈다 · 이벤트 1건).
     #[test]
     fn guarantor_tick_panic_is_contained() {

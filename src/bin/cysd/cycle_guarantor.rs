@@ -802,7 +802,10 @@ pub(crate) fn quiesce_gate(
     }))
     .unwrap_or(Presence::Unjudged("panic"));
     let why = match judged {
-        Presence::Negative => return None,
+        Presence::Negative => {
+            record_arrival_mark(s);
+            return None;
+        }
         Presence::Positive(_) => "held_human",
         Presence::Unjudged(r) => {
             if new_path == Some(true) {
@@ -814,7 +817,8 @@ pub(crate) fn quiesce_gate(
     if new_path == Some(true) {
         return Some(why);
     }
-    // 기존 길 또는 길을 못 읽음(g5 — 점유 없이 진행한 옛 CLI 등) = 재기만
+    // 기존 길 또는 길을 못 읽음(g5 — 점유 없이 진행한 옛 CLI 등) = 재기만 — 표지를 켜므로 놓친 글 창의 자리도 적는다(G1 ⓒ).
+    record_arrival_mark(s);
     daemon.bus.publish(
         "cycle.gate_observed",
         "system",
@@ -1225,10 +1229,11 @@ fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
     }
     let gate_on = crate::knobs::cycle_gate_enabled() && crate::knobs::cycle_guarantor_enabled();
     if !gate_on {
-        // 깃발 끔 = held 기록을 그 자리에서 지운다(5-0 (5) 지우는 때).
+        // 깃발 끔 = held 기록·도착 대기를 그 자리에서 지운다(5-0 (5) 지우는 때 · 5-H 도는 중 깃발 끔).
         let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for s in seats {
             s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         return;
     }
@@ -1240,6 +1245,11 @@ fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
         let roles = daemon.roles.lock().unwrap_or_else(|e| e.into_inner());
         ["cso", "master", "ceo"].iter().filter_map(|r| roles.get(*r).map(|s| (r.to_string(), *s))).collect()
     };
+    for (_, sid) in &order {
+        if let Some(s) = daemon.get_surface(*sid) {
+            arrival_tick(daemon, &s);
+        }
+    }
     for (role, sid) in order {
         let Some(s) = daemon.get_surface(sid) else { continue };
         if step_seat(daemon, &s, &role) {
@@ -1451,6 +1461,129 @@ pub(crate) fn job_finished(daemon: &std::sync::Arc<crate::state::Daemon>, done: 
             &format!("{role} 대화 정리를 미뤘어요"),
             &format!("{role} 대화 정리를 확인해 줄 작업 창이 답하지 않아요. 다른 창으로 다시 해 볼게요."),
             Some(s.id),
+        );
+    }
+}
+
+// ── 도착 확인 · 놓친 글 알림(설계 5.7.1판 5-D · 5.3판 결정 2 — 본문 0 · 알림 한 줄) ───────────────────────────────
+
+/// 두 번째 판정이 읽은 옛 대화 꼬리의 자리(g6) — 경로 · 그때 읽은 끝 바이트 자리 · 적은 시각(epoch · 장부 대조 시작점).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrivalMark {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) offset: u64,
+    pub(crate) at: f64,
+}
+
+/// 도착 대기(좌석당 하나) — 데몬이 붙든 순환이 0·81·86 으로 끝난 뒤.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrivalWait {
+    pub(crate) mark: Option<ArrivalMark>,
+    pub(crate) since: f64,
+    pub(crate) job: u64,
+}
+
+/// 도착 대기 상한 = 큐 보류와 같은 600초(M8).
+pub(crate) const ARRIVAL_WAIT_SECS: f64 = 600.0;
+
+/// 두 번째 판정이 통과(또는 재기만)한 그 자리에서 읽은 꼬리의 자리를 적는다 — 창 = 「표지 켬 때 읽은 자리 뒤」 하나(G1 ⓒ).
+pub(crate) fn record_arrival_mark(s: &crate::state::Surface) {
+    let path = s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mark = path.and_then(|p| std::fs::metadata(&p).ok().map(|m| ArrivalMark { path: p, offset: m.len(), at: crate::state::now_epoch() }));
+    *s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()) = mark;
+}
+
+/// 작업 끝(0·81·86) → 도착 대기로(관문 대상 좌석만 — 놓친 글 알림은 사람 줄 판정 좌석의 일이다).
+pub(crate) fn begin_arrival_wait(daemon: &std::sync::Arc<crate::state::Daemon>, done: &crate::cycle_jobs::Done) {
+    if !matches!(done.rc, Some(0) | Some(81) | Some(86)) || !crate::knobs::cycle_gate_enabled() || !crate::knobs::cycle_guarantor_enabled() {
+        return;
+    }
+    let Some(s) = daemon.get_surface(done.target) else { return };
+    if !presence_judged_seat(daemon, s.id) {
+        return;
+    }
+    let mark = s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(ArrivalWait { mark, since: crate::usage::ctx_guard_now(daemon), job: done.id });
+}
+
+/// 놓친 글 알림 줄(순수) — None = 넣지 않음(0건). `Err` = 「확인하지 못했다」(파일이 적어 둔 자리보다 작다 · 못 읽음).
+pub(crate) fn missed_line_text(path: &str, offset: u64, size: Option<u64>, count: Option<usize>) -> Option<String> {
+    match (size, count) {
+        (Some(sz), Some(n)) if sz >= offset => (n > 0).then(|| {
+            format!("[순환 직전에 글 {n}건이 있었다 — 저장에 없다 · 이미 처리됐을 수 있으니 옛 대화에서 답·도구 호출 여부를 먼저 본다 · 원문은 {path}(자리 {offset} · 크기 {sz})]")
+        }),
+        _ => Some(format!("[순환 직전에 들어온 글이 있었는지 확인하지 못했다 — 옛 대화 파일 {path}]")),
+    }
+}
+
+/// 옛 대화 파일을 적어 둔 자리 뒤부터 읽어 사람 줄을 센다(5-0 (3) 의 사람 줄 정의 · 장부 대조). (크기, 건수) — 못 읽으면 None.
+pub(crate) fn count_missed(daemon: &crate::state::Daemon, sid: u64, mark: &ArrivalMark) -> (Option<u64>, Option<usize>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(&mark.path) else { return (None, None) };
+    let Some(size) = f.metadata().ok().map(|m| m.len()) else { return (None, None) };
+    if size < mark.offset {
+        return (Some(size), None);
+    }
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(mark.offset)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return (Some(size), None);
+    }
+    let mut ledger = ledger_for_seat(&crate::delivery::ledger_path(&daemon.socket_path), sid, mark.at - 60.0);
+    let n = String::from_utf8_lossy(&buf)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|rec| input_line(&rec))
+        .filter(|line| classify(line, &mut ledger) == Verdict::Human)
+        .count();
+    (Some(size), Some(n))
+}
+
+/// 도착 확인 틱(보증인 틱이 부른다) — 도착 = 좌석이 쥔 대화가 바뀌었고 새 대화에 사용자 글 줄이 생김(보류 창 = 사이클 표지 · 그 사이 든 글은 다시 넣기뿐).
+/// 600초 안에 없으면 `cycle.arrival_failed` + 알림 1건. 어느 쪽이든 끝날 때 놓친 글 알림을 한 번(본문 0).
+pub(crate) fn arrival_tick(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>) {
+    let Some(w) = s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let now = crate::usage::ctx_guard_now(daemon);
+    let cur = s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let changed = match (&cur, &w.mark) {
+        (Some(c), Some(m)) => *c != m.path,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let arrived = changed
+        && cur
+            .as_ref()
+            .and_then(|p| read_tail_lines(p, TAIL_READ_BYTES))
+            .is_some_and(|ls| ls.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|r| input_line(&r).is_some_and(|x| x.kind == LineKind::UserText)));
+    if !arrived && now - w.since < ARRIVAL_WAIT_SECS {
+        return;
+    }
+    s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if arrived {
+        daemon.bus.publish("cycle.arrived", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job}));
+    } else {
+        daemon.bus.publish("cycle.arrival_failed", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job}));
+        let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| cys::surface_ref(s.id));
+        daemon.push_feed_notification(
+            "error",
+            &format!("{role} 새 대화가 시작되지 않았어요"),
+            &format!("{role} 대화를 정리했는데 새 대화가 시작되지 않았어요. {role} 창의 입력칸을 한번 봐 주세요."),
+            Some(s.id),
+        );
+    }
+    let Some(m) = w.mark else { return };
+    let (size, count) = count_missed(daemon, s.id, &m);
+    if let Some(text) = missed_line_text(&m.path.to_string_lossy(), m.offset, size, count) {
+        let _ = crate::alert_route::enqueue_into_seat(
+            daemon,
+            s.id,
+            text,
+            Some("cycle-guarantor".to_string()),
+            "cycle_missed_notice",
+            100,
+            None,
+            crate::alert_route::FreezeGuard::Daemon,
+            None,
         );
     }
 }
@@ -1990,5 +2123,48 @@ mod guarantee_tests {
         assert!(wait_alert_text("cso", "no_idle_verifier", true).1.contains("다 바빠요"));
         assert!(wait_alert_text("master", "busy", false).1.contains("시스템 관리 창이 꺼져"));
         assert!(held_alert_text("master").1.contains("10분쯤 조용해지면"));
+    }
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    /// K1c ⓐⓑⓒ ⓓ ⓔ — 같은 한 줄(본문 0 · 건수·경로·자리·크기) · 0건 = 0줄 · 크기가 적어 둔 자리보다 작음/못 읽음 = 「확인하지 못했다」.
+    #[test]
+    fn missed_line_text_body_free() {
+        let t = missed_line_text("/x/a.jsonl", 100, Some(150), Some(2)).unwrap();
+        assert!(t.contains("글 2건") && t.contains("/x/a.jsonl") && t.contains("자리 100") && t.contains("크기 150"), "{t}");
+        assert_eq!(missed_line_text("/x/a.jsonl", 100, Some(150), Some(0)), None);
+        assert!(missed_line_text("/x/a.jsonl", 100, Some(90), None).unwrap().contains("확인하지 못했다"));
+        assert!(missed_line_text("/x/a.jsonl", 100, None, None).unwrap().contains("확인하지 못했다"));
+    }
+
+    fn user(text: &str) -> String {
+        serde_json::json!({"type": "user", "timestamp": "2026-12-19T02:00:10.000Z", "message": {"role": "user", "content": text}}).to_string()
+    }
+
+    /// K1c ⓕ·ⓑ — 자리로 가른다(적어 둔 자리 앞의 사람 줄은 세지 않음 · 뒤의 사람 줄만) · 응답 줄은 세지 않음 · 본문이 알림에 안 들어감.
+    #[test]
+    fn count_missed_by_offset() {
+        let daemon = crate::state::Daemon::new(std::env::temp_dir().join(format!("cg-arr-{}.sock", std::process::id())));
+        let p = std::env::temp_dir().join(format!("cg-arr-{}.jsonl", std::process::id()));
+        let before = format!("{}\n", user("앞의 사람 글 비밀"));
+        std::fs::write(&p, &before).unwrap();
+        let mark = ArrivalMark { path: p.clone(), offset: before.len() as u64, at: crate::state::now_epoch() };
+        let after = format!(
+            "{}\n{}\n",
+            user("뒤의 사람 글 비밀"),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-19T02:00:11.000Z", "message": {"role": "assistant", "content": "네"}})
+        );
+        std::fs::write(&p, format!("{before}{after}")).unwrap();
+        let (size, n) = count_missed(&daemon, 7, &mark);
+        assert_eq!(n, Some(1));
+        let t = missed_line_text(&p.to_string_lossy(), mark.offset, size, n).unwrap();
+        assert!(!t.contains("비밀"), "본문이 알림에 들어갔다: {t}");
+        // ⓔ 파일이 줄어듦
+        std::fs::write(&p, "x").unwrap();
+        assert_eq!(count_missed(&daemon, 7, &mark).1, None);
+        let _ = std::fs::remove_file(&p);
     }
 }

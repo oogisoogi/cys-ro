@@ -2712,6 +2712,10 @@ pub struct Surface {
     pub cycle_guarantee: Mutex<crate::cycle_guarantor::Guarantee>,
     /// ★1.1.24(5-B (1)) 사용량 수집기의 창 크기가 가정값인가(`usage.window_estimated`) — None = 관측 없음. 쓰는 곳 = 수집기 하나.
     pub usage_window_estimated: Mutex<Option<bool>>,
+    /// ★1.1.24(5-D g6) 두 번째 판정이 읽은 옛 대화 꼬리의 자리(경로 · 끝 바이트 · 시각) — 작업이 끝나면 도착 대기로 옮긴다.
+    pub cycle_arrival_mark: Mutex<Option<crate::cycle_guarantor::ArrivalMark>>,
+    /// ★1.1.24(5-D) 도착 대기(데몬이 붙든 순환이 0·81·86 으로 끝난 뒤 · 600초 · 메모리뿐 — 데몬이 다시 뜨면 0번).
+    pub cycle_arrival: Mutex<Option<crate::cycle_guarantor::ArrivalWait>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -8803,6 +8807,8 @@ impl Daemon {
             cycle_held: Mutex::new(None),
             cycle_guarantee: Mutex::new(Default::default()),
             usage_window_estimated: Mutex::new(None),
+            cycle_arrival_mark: Mutex::new(None),
+            cycle_arrival: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),

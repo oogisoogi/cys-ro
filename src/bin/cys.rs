@@ -26993,6 +26993,9 @@ fn cycle_cleared_reinject_err(e: String, sid: u64, role: &str) -> String {
 struct CycleClaim {
     sid: u64,
     held: bool,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의 자체가 실패했다(RPC 오류) — 우선 좌석 대상이면
+    /// 부르는 쪽이 진행하지 않는다(관문 없이 가는 길을 남기지 않는다). 모르는 답(구 데몬)은 실패가 아니다.
+    query_failed: bool,
 }
 
 impl CycleClaim {
@@ -27010,7 +27013,7 @@ impl CycleClaim {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[cycle 0/7] 단일 비행 점유 질의 불가({e}) — 종전처럼 진행한다(중복 집행 차단만 빠진다)");
-                    return Ok(CycleClaim { sid, held: false });
+                    return Ok(CycleClaim { sid, held: false, query_failed: true });
                 }
             };
             // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 95(데몬이 다시 본다).
@@ -27063,8 +27066,8 @@ impl CycleClaim {
                      송신 0건 · 재집행 금지)",
                     fire.unwrap_or("-"),
                 )),
-                Some("claimed") => Ok(CycleClaim { sid, held: true }),
-                _ => Ok(CycleClaim { sid, held: false }),
+                Some("claimed") => Ok(CycleClaim { sid, held: true, query_failed: false }),
+                _ => Ok(CycleClaim { sid, held: false, query_failed: false }),
             };
         }
     }
@@ -27076,6 +27079,11 @@ impl Drop for CycleClaim {
             let _ = request("surface.cycle_claim", json!({"surface_id": self.sid, "release": true}));
         }
     }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문 대상 우선 좌석(데몬 `cycle_jobs::CYCLE_PRIORITY_ROLES` 와 같은 셋).
+fn cycle_gate_priority_role(role: &str) -> bool {
+    matches!(role, "master" | "ceo" | "cso")
 }
 
 /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 검증자 좌석 주입 직렬화(`surface.inject_lock`). 비동기 사이클(`--detach` · 데몬 동시 상한 5 = 일반 2 + 우선 3)이
@@ -27224,6 +27232,11 @@ fn run_cycle_agent(
         let budget = CycleBudget::new(timeout);
         // ★(0.14.42 · clear 가드 v3) 0단계 — 사이클 단일 비행 점유(저장 지시 전 · 송신 0건에서 건너뛴다). 끝날 때(모든 경로) 놓는다.
         let _claim = CycleClaim::acquire(sid, fire.as_deref(), budget.claim_wait)?;
+        if _claim.query_failed && cycle_gate_priority_role(&role_name) {
+            return Err(format!(
+                "surface:{sid}({role_name}) 우선 좌석인데 점유 질의(관문)가 실패했다 — 관문 없이 비우지 않는다(저장 지시·clear 송신 0건 · 데몬 상태를 확인하고 다시)"
+            ));
+        }
         // clear 명령 선확정 — 저장만 시키고 clear 못하는 어정쩡한 상태 방지
         let agent = entry["agent"].as_str().map(String::from);
         let spec = cycle_spec_or_explicit_clear(
@@ -53536,6 +53549,23 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert_eq!(sent, 0, "{verdict}: 건너뛴 사이클이 송신했다 {calls:?}");
             assert_eq!(calls.iter().filter(|(m, _)| m == "surface.cycle_claim").count(), 1, "{verdict}: 점유 질의 1회(해제 없음)");
         }
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의(관문)가 실패하면 우선 좌석(master·ceo·cso)
+    /// 대상은 진행하지 않는다 — 판정 셋은 데몬 CYCLE_PRIORITY_ROLES 와 같다(진리표) · 우선 좌석이 아닌 좌석(이 고정물 = worker)은
+    /// 종전처럼 진행한다(질의 실패가 워커 순환을 막지 않는다). master 고정물 끝에서 끝 갈래는 아직 없다(HANDOFF).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_claim_query_failure_stops_only_priority_seats() {
+        assert!(cycle_gate_priority_role("master") && cycle_gate_priority_role("ceo") && cycle_gate_priority_role("cso"));
+        assert!(!cycle_gate_priority_role("worker") && !cycle_gate_priority_role("worker-2") && !cycle_gate_priority_role(""));
+        let daemon_src = include_str!("cysd/cycle_jobs.rs");
+        assert!(daemon_src.contains(r#"pub const CYCLE_PRIORITY_ROLES: [&str; 3] = ["master", "ceo", "cso"];"#), "데몬 셋과 갈렸다");
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CYS_TEST_FAKE_CLAIM", "method_not_found");
+        let (_exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+        std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+        assert!(calls.iter().any(|(m, _)| m == "surface.send_text"), "워커 좌석은 질의 실패에도 종전처럼 진행: {calls:?}");
     }
 
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 두 번째 관문 거부 → 96 · 그 밖 오류는 그대로.

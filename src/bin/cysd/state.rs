@@ -4845,6 +4845,9 @@ pub struct Daemon {
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C) 데몬 발 순환 작업 자식 pid → (대상 좌석, 등록 때 시작 시각). 신원 위임은 없다 —
     /// 관문이 「새 길」(데몬이 집행하는 순환)으로 세는 표지이고, 시작 시각이 Some==Some 일 때만 믿는다. 등록 = 자식 첫 RPC 전 · 해제 = 거둔 직후. 말단 락.
     pub daemon_job_children: Mutex<HashMap<u32, (u64, Option<u64>)>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) `--queued` 로 실은 글의 확인된 넣은 쪽 — 큐 항목 id → 장부 가산 키.
+    /// 관문 대상 좌석으로 실을 때만 적고 배달 때 꺼내 쓴다(메모리뿐 · 재기동·상한 넘침 = 키 없음 = 사람 쪽). 말단 락.
+    pub queue_injectors: Mutex<HashMap<String, &'static str>>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클 작업표(`cycle_jobs`) — 진행·대기·최근 끝난 작업. 말단 락.
     pub cycle_jobs: Mutex<crate::cycle_jobs::CycleJobs>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석별 주입 잠금(`surface.inject_lock`) — 좌석 번호 → (점유자 peer pid · 시각 = 데몬 **단조**
@@ -7349,6 +7352,7 @@ impl Daemon {
             delegated_callers: Mutex::new(HashMap::new()),
             delegated_starts: Mutex::new(HashMap::new()),
             daemon_job_children: Mutex::new(HashMap::new()),
+            queue_injectors: Mutex::new(HashMap::new()),
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),

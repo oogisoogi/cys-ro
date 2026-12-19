@@ -13741,7 +13741,7 @@ pub(crate) fn deliver_head_locked(
         //   임의 문자열은 `from_label`(§8). `delivered_at` 은 선기록에선 아직 모른다(null) —
         //   writer 인계 성공 시각은 **영수증 줄**(origin `queue_receipt`)이 따로 남긴다(codex Q8).
         let (from_surface, from_label) = crate::delivery::split_queue_from(entry.from.as_deref());
-        let extra = json!({
+        let mut extra = json!({
             "queue_entry_id": entry.id,
             "queue_seq": entry.seq,
             "enqueued_at": entry.enqueued_at,
@@ -13758,6 +13758,11 @@ pub(crate) fn deliver_head_locked(
                 || crate::delivery::split_queue_from(e.from.as_deref()).0.is_some_and(|fs| daemon.surface_is_cso_try(fs))
         });
         daemon.note_injected_quote(s.id, &body, alert_relay);
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) 실린 항목이 **모두** 넣은 쪽이 확인된 것(데몬이 만든 글 · 실을 때 확인한 보냄)일 때만
+        //   장부 가산 키 injector — 하나라도 모르면 키 없음(사람 쪽). 기존 칸 무변경.
+        if let Some(k) = crate::cycle_guarantor::queue_delivery_injector(daemon, &merged) {
+            extra["injector"] = json!(k);
+        }
         crate::delivery::record_audited_with(
             daemon,
             s.id,

@@ -8530,6 +8530,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     (entry, q.len())
                 };
+                // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) 관문 대상 좌석으로 실은 보통 글의 「실은 쪽」 — 직접 보냄과 같은
+                //   판정(confirmed_injector)을 큐 락 밖에서 한 번 · 배달 장부 줄의 injector 로 간다. 못 정하면 적지 않는다(사람 쪽).
+                if entry.origin == "send" && crate::cycle_guarantor::presence_judged_seat(daemon, sid) {
+                    if let (Some(p), Some(target)) = (caller_pid, daemon.get_surface(sid)) {
+                        if let (Some(inj), _) = crate::cycle_guarantor::confirmed_injector(daemon, p, &target) {
+                            crate::cycle_guarantor::note_queue_injector(daemon, &entry.id, inj.ledger_key());
+                        }
+                    }
+                }
                 if let Some(p) = &team_plan {
                     crate::team::note_enqueued(&daemon.teams, entry.enqueued_at, p);
                 }
@@ -22074,6 +22083,41 @@ mod tests {
         crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(1)));
         assert!(m.cycle_arrival.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H9 ⓡ · 5-D ⓖ — 대기열 배달의 넣은 쪽: 데몬이 만든 글(놓친 글 알림 · 순환 결과 · 경보)은 injector daemon · 관문 대상 좌석으로 `--queued` 로
+    /// 실은 보통 글은 실을 때 확인한 쪽(위임 자식 = daemon_child · 좌석 밖 = 없음) · 섞이면 키 없음(사람 쪽). 고치기 전 = 큐 배달에 키가 없어
+    /// 데몬 알림 줄이 다음 판정에서 사람 줄로 세어졌다(붉음 = 알림이 held 를 부름).
+    #[test]
+    fn queue_delivery_injector_daemon_and_queued_send() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-qinj", r#"{"default":"allow","rules":[]}"#);
+        use crate::cycle_guarantor::queue_delivery_injector as qi;
+        let missed = daemon.next_queue_entry("[순환 직전에 글 1건]".into(), None, "cycle_missed_notice");
+        let result = daemon.next_queue_entry("[cycle-result]".into(), None, crate::cycle_jobs::RESULT_ORIGIN);
+        let plain = daemon.next_queue_entry("보통".into(), None, "send");
+        assert_eq!(qi(&daemon, &[missed.clone(), result.clone()]), Some("daemon"));
+        assert_eq!(qi(&daemon, &[missed.clone(), plain.clone()]), None, "모르는 항목이 섞이면 사람 쪽");
+        crate::cycle_guarantor::note_queue_injector(&daemon, &plain.id, "daemon_child");
+        assert_eq!(qi(&daemon, &[plain.clone()]), Some("daemon_child"));
+        assert_eq!(qi(&daemon, &[plain.clone()]), None, "한 번 쓰면 지운다");
+        // 실을 때 — 위임 자식이 master 로 --queued = 적힘 · 좌석 밖 = 안 적힘
+        let me = std::process::id();
+        let master = v7_pane(&daemon, "master", 999_690);
+        let worker = v7_pane(&daemon, "worker-9", 999_691);
+        let queued = |text: &str| -> String {
+            let r = rpc_call(&daemon, "surface.send_text", json!({"surface_id": master.id, "text": text, "queued": true}), Some(me));
+            r["result"]["queue_entry_id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+        };
+        let id = queued("좌석 밖 큐");
+        assert!(!daemon.queue_injectors.lock().unwrap().contains_key(&id), "좌석 밖 보냄에 넣은 쪽을 적었다");
+        daemon.delegated_callers.lock().unwrap().insert(me, worker.id);
+        daemon.delegated_starts.lock().unwrap().insert(me, crate::state::peer_start_time(me).unwrap());
+        let id = queued("위임 자식 큐");
+        assert_eq!(daemon.queue_injectors.lock().unwrap().get(&id).copied(), Some("daemon_child"));
+        daemon.delegated_callers.lock().unwrap().remove(&me);
+        daemon.delegated_starts.lock().unwrap().remove(&me);
+        d12_cleanup(&daemon, &dir);
     }
 
     /// D9 — 보증인 틱이 패닉해도 삼킨다(같은 틱의 큐 배달이 돈다 · 이벤트 1건).

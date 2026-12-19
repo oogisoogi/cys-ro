@@ -1588,6 +1588,54 @@ pub(crate) fn arrival_tick(daemon: &std::sync::Arc<crate::state::Daemon>, s: &st
     }
 }
 
+
+// ── 대기열 배달의 넣은 쪽(설계 5-K · H9 ⓡ · 5-D 「알림 줄은 데몬이 넣은 글이라 다음 판정에서 기계 글로 빠진다」) ───────────────
+
+/// 데몬이 스스로 만들어 싣는 큐 출처 — 경보 중계 · 순환 결과 · 자기 통보 · 놓친 글 알림 · 표지 풀기 복원 지시 · RC 지킴 · 만료 요약 · 예약 잡.
+pub(crate) fn daemon_queue_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        crate::alert_route::ALERT_ORIGIN
+            | crate::cycle_jobs::RESULT_ORIGIN
+            | "cycle_self_notice"
+            | "cycle_missed_notice"
+            | crate::gate_release::ORIGIN
+            | "rc-guard"
+            | crate::handlers::PARKED_EXPIRED_DIGEST_ORIGIN
+            | crate::schedule::SCHEDULE_QUEUE_ORIGIN
+    )
+}
+
+/// 큐 항목 id 상한(넘치면 적지 않는다 = 사람 쪽).
+const QUEUE_INJECTORS_CAP: usize = 1024;
+
+pub(crate) fn note_queue_injector(daemon: &crate::state::Daemon, id: &str, key: &'static str) {
+    let mut m = daemon.queue_injectors.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() < QUEUE_INJECTORS_CAP {
+        m.insert(id.to_string(), key);
+    }
+}
+
+/// 한 번의 배달에 실린 항목들의 넣은 쪽 — 모두 확인됐을 때만 Some(첫 키) · 꺼낸 항목의 표 줄은 지운다.
+pub(crate) fn queue_delivery_injector(daemon: &crate::state::Daemon, entries: &[crate::state::QueueEntry]) -> Option<&'static str> {
+    let mut m = daemon.queue_injectors.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<Option<&'static str>> = entries
+        .iter()
+        .map(|e| {
+            let noted = m.remove(&e.id);
+            if daemon_queue_origin(&e.origin) {
+                Some("daemon")
+            } else {
+                noted
+            }
+        })
+        .collect();
+    if keys.is_empty() || keys.iter().any(Option::is_none) {
+        return None;
+    }
+    keys[0]
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.

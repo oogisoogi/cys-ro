@@ -20,6 +20,8 @@ const CONFIRM_WITHIN: Duration = Duration::from_millis(500);
 /// 계획기(제품 = claude -p · 시험 = 고정 계획 주입).
 pub trait Planner: Send {
     fn plan(&mut self, user_json: &str, stop: &AtomicBool) -> Result<plan::Out, plan::Err>;
+    /// 다음 명령 예비 데우기 — 명령이 끝난 뒤(재는 길 밖) 부른다.
+    fn warm(&mut self) {}
 }
 
 /// 제품 계획기 — 데운 예비 하나.
@@ -46,9 +48,12 @@ impl Planner for Claude {
             Some(w) => w,
             None => plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).map_err(|e| plan::Err::Closed(e.to_string()))?,
         };
-        let r = w.ask(user_json, stop);
-        self.spare = plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).ok(); // 다음 명령 예비(새 대화)
-        r
+        w.ask(user_json, stop)
+    }
+    fn warm(&mut self) {
+        if self.spare.is_none() {
+            self.spare = plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).ok(); // 다음 명령 예비(새 대화)
+        }
     }
 }
 
@@ -320,6 +325,7 @@ impl Engine {
         self.pending = None; // 새 명령 = 앞 카드 폐기(무응답 = 실행 0)
         let r = self.run_inner(input, stop, &mut tm);
         tm.total_ms = t0.elapsed().as_millis() as u64;
+        self.planner.warm();
         (r, tm)
     }
 
@@ -667,11 +673,13 @@ mod live {
                      ("B-copy", format!("화면: {st} 창에서 품목-17 찾아 적어"), "35623".to_string()),
                      ("C-head", "화면: 주일 예배 준비 확인이라고 적어".to_string(), "주일 예배 준비 확인".to_string())];
         let mut rows = Vec::new();
+        let only = std::env::var("S1A_ONLY").ok();
         for (name, cmd, want) in tasks.iter() {
+            if only.as_deref().is_some_and(|o| o != *name) { continue; }
             for i in 0..n() {
                 let t0 = epoch();
                 let (o, tm) = e.run(cmd, &stop);
-                rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0)}));
+                rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}")}));
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
@@ -691,5 +699,24 @@ mod live {
         let r = c.plan("{}", &AtomicBool::new(false));
         std::env::remove_var("ANTHROPIC_API_KEY");
         assert_eq!(r.err(), Some(plan::Err::Billing("ANTHROPIC_API_KEY".into())));
+    }
+}
+
+#[cfg(test)]
+mod live_debug {
+    /// 진단(1회 · #[ignore]): 옮기기 꼴 계획 글을 그대로 찍음.
+    #[test]
+    #[ignore]
+    fn live_b_plan_text() {
+        use super::super::{plan, policy};
+        let bin = crate::home_dir().join(".local/bin/claude");
+        let work = std::env::temp_dir();
+        let w = plan::Warm::spawn(&bin, &work, &crate::resolve_claude_config_dir()).unwrap();
+        let lines: Vec<String> = (1..=40).map(|i| format!("품목-{i:02}: {}", (i * 7919) % 100000 + 1000)).collect();
+        let wins = vec![policy::ReadWin { id: "W2".into(), title: "무제 2".into(), lines: vec![] }, policy::ReadWin { id: "W1".into(), title: "무제".into(), lines }];
+        let cmd = "무제 창에서 품목-17 찾아 적어";
+        let o = w.ask(&plan::user_json(cmd, &wins, "W2"), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        println!("PLAN<<{}>> thinking={:?}", o.text, o.thinking);
+        println!("VERDICT {:?}", policy::check(cmd, &o.text, "W2", &wins));
     }
 }

@@ -757,7 +757,12 @@ pub(crate) fn claim_gate(
         match judged {
             Presence::Negative => None,
             Presence::Positive(_) => Some(("busy", "held_human")),
-            Presence::Unjudged(_) => Some(("busy", "held_unjudged")),
+            Presence::Unjudged(r) => {
+                if new_path {
+                    alert_unjudged(daemon, s, r);
+                }
+                Some(("busy", "held_unjudged"))
+            }
         }
     });
     let Some((claim, gate)) = refuse else {
@@ -794,7 +799,12 @@ pub(crate) fn quiesce_gate(
     let why = match judged {
         Presence::Negative => return None,
         Presence::Positive(_) => "held_human",
-        Presence::Unjudged(_) => "held_unjudged",
+        Presence::Unjudged(r) => {
+            if new_path == Some(true) {
+                alert_unjudged(daemon, s, r);
+            }
+            "held_unjudged"
+        }
     };
     if new_path == Some(true) {
         return Some(why);
@@ -808,6 +818,40 @@ pub(crate) fn quiesce_gate(
                            "path": if new_path.is_some() { "existing" } else { "path_unknown" }}),
     );
     None
+}
+
+/// 「판정이 안 섬」 그 자리 알림(설계 5-0 (3) · 5-I 글) — 조용히 막지 않는다. 통보(seq)당 1회.
+fn alert_unjudged(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, reason: &str) {
+    let seq = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).seq;
+    {
+        let mut last = s.cycle_unjudged_alerted.lock().unwrap_or_else(|e| e.into_inner());
+        if !unjudged_alert_due(*last, seq) {
+            return;
+        }
+        *last = Some(seq);
+    }
+    let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| cys::surface_ref(s.id));
+    let (title, body) = unjudged_alert_text(&role, reason);
+    daemon.push_feed_notification("warn", &title, &body, Some(s.id));
+}
+
+/// 통보당 1회 — 같은 seq 로 이미 냈으면 내지 않는다(순수).
+pub(crate) fn unjudged_alert_due(last: Option<u64>, seq: u64) -> bool {
+    last != Some(seq)
+}
+
+/// 알림 글(5-I 「대화 중인지 판정하지 못함」 줄) — 까닭은 쉬운 말로(순수).
+pub(crate) fn unjudged_alert_text(role: &str, reason: &str) -> (String, String) {
+    let why = match reason {
+        "screen_unreadable" => "화면을 읽지 못했어요",
+        "transcript_unattached" => "대화 기록을 읽지 못했어요",
+        "panic" => "판정 중 오류가 났어요",
+        _ => "판정 재료를 읽지 못했어요",
+    };
+    (
+        format!("{role} 대화 정리를 미뤘어요"),
+        format!("{role} 대화가 많이 찼는데, 지금 대화 중인지 확인하지 못해 정리를 미뤘어요(까닭: {why})."),
+    )
 }
 
 #[cfg(test)]
@@ -1226,5 +1270,20 @@ mod ledger_injector_tests {
         assert_eq!(classify(&line, &mut m), Verdict::NotCounted(NotCounted::Ledger));
         assert_eq!(classify(&line, &mut m), Verdict::Human, "좌석 8 줄·since 앞 줄은 들지 않는다");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unjudged_alert_tests {
+    use super::*;
+
+    #[test]
+    fn unjudged_alert_once_per_fire_and_plain_words() {
+        assert!(unjudged_alert_due(None, 1));
+        assert!(!unjudged_alert_due(Some(1), 1), "같은 통보에 두 번 내지 않는다");
+        assert!(unjudged_alert_due(Some(1), 2), "새 통보면 다시");
+        let (t, b) = unjudged_alert_text("master", "screen_unreadable");
+        assert!(t.contains("master") && b.contains("확인하지 못해 정리를 미뤘어요") && b.contains("화면을 읽지 못했어요"), "{b}");
+        assert!(unjudged_alert_text("cso", "transcript_unattached").1.contains("대화 기록을 읽지 못했어요"));
     }
 }

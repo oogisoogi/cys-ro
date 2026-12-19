@@ -2703,6 +2703,8 @@ pub struct Surface {
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3) m1) 사용량 수집기가 지금 붙어 있는 대화 기록 파일 — 순환 관문이 그 자리에서
     /// 꼬리를 다시 읽는 재료(쓰는 곳 = `usage::reattach_tail` 하나 · 읽기 전용 소비).
     pub cycle_tail_path: Mutex<Option<std::path::PathBuf>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 「판정이 안 섬」 알림을 마지막으로 낸 통보 번호(seq) — 통보당 1회.
+    pub cycle_unjudged_alerted: Mutex<Option<u64>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -8786,6 +8788,7 @@ impl Daemon {
             os_config_dir_failures: std::sync::atomic::AtomicU8::new(0),
             registered_transcript: Mutex::new(None),
             cycle_tail_path: Mutex::new(None),
+            cycle_unjudged_alerted: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),

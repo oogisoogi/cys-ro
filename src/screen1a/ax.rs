@@ -29,6 +29,7 @@ extern "C" {
     fn AXUIElementSetMessagingTimeout(e: CFTypeRef, t: f32) -> AXError;
     fn AXValueGetValue(v: CFTypeRef, ty: u32, out: *mut c_void) -> u8;
     fn _AXUIElementGetWindow(e: CFTypeRef, id: *mut u32) -> AXError;
+    fn AXValueCreate(ty: u32, p: *const c_void) -> CFTypeRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -156,6 +157,12 @@ impl El {
             0 => Ok(()),
             e => Err(e),
         }
+    }
+    /// 시험 준비용(선택 영역 만들기) — 제품 실행 길에서는 쓰지 않는다.
+    pub fn set_range(&self, attr: &str, r: CFRange) -> i32 {
+        let a = cfstr(attr);
+        let v = Cf(unsafe { AXValueCreate(AX_VALUE_CFRANGE, &r as *const CFRange as *const c_void) });
+        unsafe { AXUIElementSetAttributeValue(self.0, a.0, v.0) }
     }
     pub fn press(&self) -> i32 {
         let a = cfstr("AXPress");

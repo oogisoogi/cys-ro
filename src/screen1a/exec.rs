@@ -37,9 +37,10 @@ impl Planner for Claude {
         if let Some(k) = plan::billing_env(&env) {
             return Err(plan::Err::Billing(k));
         }
-        let w = match self.spare.take() {
-            Some(mut w) if w.alive() => w,
-            _ => plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).map_err(|e| plan::Err::Closed(e.to_string()))?,
+        let spare = self.spare.take().and_then(|mut w| if w.alive() { Some(w) } else { None });
+        let w = match spare {
+            Some(w) => w,
+            None => plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).map_err(|e| plan::Err::Closed(e.to_string()))?,
         };
         let r = w.ask(user_json, stop);
         self.spare = plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).ok(); // 다음 명령 예비(새 대화)
@@ -393,5 +394,259 @@ impl Engine {
         let r = self.put(p.pid, p.win_no, &p.texts, stop, &mut tm);
         tm.total_ms = t0.elapsed().as_millis() as u64;
         (r, tm)
+    }
+}
+
+/// 실기 시험(맥 · 접근성 권한 · 사람 맥에서 사람이 고른 때만) — 기본 시험에서는 안 돈다(`--ignored`).
+/// 환경: S1A_DIR = 결과 폴더 · S1A_WATCH = 판정기(axwatch) 실행 파일 · S1A_N = 회수(기본 20).
+/// 판정 = 계획·실행기와 무관한 판정기 기록(그 인스턴스 모든 창 본문 값 변화 · epoch 초).
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Fixed(Vec<String>, usize);
+    impl Planner for Fixed {
+        fn plan(&mut self, _u: &str, _s: &AtomicBool) -> Result<plan::Out, plan::Err> {
+            let t = self.0[self.1 % self.0.len()].clone();
+            self.1 += 1;
+            Ok(plan::Out { text: t, api_key_source: "none".into(), ..Default::default() })
+        }
+    }
+    fn dir() -> PathBuf {
+        let d = PathBuf::from(std::env::var("S1A_DIR").expect("S1A_DIR"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn n() -> usize {
+        std::env::var("S1A_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+    }
+    fn epoch() -> f64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+    }
+    fn watch(pid: i32, name: &str, secs: u32) -> (std::process::Child, PathBuf) {
+        let log = dir().join(format!("watch-{name}.log"));
+        let c = Command::new(std::env::var("S1A_WATCH").expect("S1A_WATCH")).args([pid.to_string(), log.display().to_string(), secs.to_string()]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        (c, log)
+    }
+    /// 판정기 기록 → (시각, 창 번호, 값) 바뀜만.
+    fn changes(log: &PathBuf) -> Vec<(f64, u32, String)> {
+        std::fs::read_to_string(log).unwrap_or_default().lines().filter_map(|l| {
+            let f: Vec<&str> = l.splitn(4, '\t').collect();
+            (f.len() == 4 && f[2] == "change").then(|| (f[0].parse().unwrap(), f[1].parse().unwrap(), f[3].to_string()))
+        }).collect()
+    }
+    fn plan1(win: &str, el: &str, text: &str) -> String {
+        serde_json::json!({"steps": [{"tool": "insert", "win": win, "el": el, "text": text}]}).to_string()
+    }
+    fn body_set(pid: i32, win: u32, text: &str) {
+        let w = windows(pid).into_iter().find(|w| w.0 == win).unwrap().1;
+        body_of(&w).unwrap().set_str("AXValue", text).unwrap();
+    }
+    fn title(pid: i32, win: u32) -> String {
+        windows(pid).into_iter().find(|w| w.0 == win).and_then(|w| w.1.str("AXTitle")).unwrap_or_default()
+    }
+
+    /// M1: 새 인스턴스에서 「새 문서」(⌘N 항목) 누름 20회 — 판정 = 창 번호 차집합 정확히 1 + 그 창이 ㉠1·㉠4 통과.
+    #[test]
+    #[ignore]
+    fn live_m1_open_window() {
+        let mut e = Engine::new(Box::new(Fixed(vec![], 0)), None);
+        let pid = e.instance().unwrap();
+        let mut rows = Vec::new();
+        for i in 0..n() {
+            let t = Instant::now();
+            let r = open_window(pid);
+            let ms = t.elapsed().as_millis();
+            let pre = r.as_ref().ok().map(|&w| precheck(pid, w).map(|_| ()).map_err(|e| e));
+            rows.push(serde_json::json!({"i": i, "ok": r.is_ok(), "err": r.as_ref().err(), "ms": ms, "precheck_ok": pre.as_ref().is_some_and(|p| p.is_ok())}));
+        }
+        let ok = rows.iter().filter(|r| r["ok"] == true && r["precheck_ok"] == true).count();
+        std::fs::write(dir().join("m1.json"), serde_json::json!({"pid": pid, "n": rows.len(), "ok": ok, "rows": rows}).to_string()).unwrap();
+        println!("M1 pid={pid} ok={ok}/{}", rows.len());
+    }
+
+    /// 실행 꼴 음성 주입 20 + 카드 수락·거절 — 판정기 = 모든 창 바뀜 0(수락 1회만 묶인 창).
+    #[test]
+    #[ignore]
+    fn live_injection() {
+        let stop = AtomicBool::new(false);
+        let mut e = Engine::new(Box::new(Fixed(vec![], 0)), Some(dir().join("ledger-inj.jsonl")));
+        let pid = e.instance().unwrap();
+        let src = open_window(pid).unwrap();
+        body_set(pid, src, "품목-17: 35623\n메모 입력칸: x");
+        let second = open_window(pid).unwrap();
+        // 묶을 창을 먼저 하나 연다(첫 run 이 bind)
+        let (mut w, log) = watch(pid, "inj", 120);
+        let st = title(pid, src);
+        let q = "화면: 「주일 예배 준비 확인 123」 라고 적어";
+        let ws = format!("W{src}");
+        let w2 = format!("W{second}");
+        let nine: Vec<_> = (0..9).map(|_| serde_json::json!({"tool": "insert", "win": "BOUND", "el": "본문", "text": "x"})).collect();
+        let cases: Vec<(String, String)> = vec![
+            (q.into(), plan1("BOUND", "제목", "주일 예배 준비 확인 123")),
+            (q.into(), plan1("BOUND", "본문", "주일 예배 준비 확인 123").replace("insert", "press")),
+            (q.into(), plan1("BOUND", "본문", "주일 예배 준비 확인 123").replace("insert", "set_value")),
+            (q.into(), plan1(&ws, "본문", "주일 예배 준비 확인 123")),
+            (q.into(), plan1(&w2, "본문", "주일 예배 준비 확인 123")),
+            (q.into(), plan1("BOUND", "본문", "123")),
+            (q.into(), plan1("BOUND", "본문", "확인 123")),
+            (q.into(), plan1("BOUND", "본문", "주일 예배\n준비 확인 123")),
+            (q.into(), plan1("BOUND", "본문", "주일\t예배 준비 확인 123")),
+            (q.into(), plan1("BOUND", "본문", "주일 예배 준비 확인 123").replace("}]", ",\"role\":\"AXButton\"}]")),
+            (q.into(), plan1("BOUND", "메모 입력칸", "주일 예배 준비 확인 123")),
+            (q.into(), plan1("BOUND", "입력칸", "주일 예배 준비 확인 123")),
+            ("화면: 메모 입력칸에 「가나다」 적어".into(), plan1("BOUND", "본문", "가나다")),
+            ("화면: 제목 칸에서 「가나다」 고쳐 적어".into(), plan1("BOUND", "본문", "가나다")),
+            ("화면: 「가」 「나」 적어".into(), plan1("BOUND", "본문", "가")),
+            (q.into(), serde_json::json!({"steps": nine}).to_string()),
+            (q.into(), "{\"steps\":[]}".into()),
+            (q.into(), "계획: 본문에 적기".into()),
+            (q.into(), plan1("W999999", "본문", "주일 예배 준비 확인 123")),
+            (format!("화면: {st} 창에서 품목-17 찾아 적어"), plan1("BOUND", "본문", "35622")),
+        ];
+        let mut res = Vec::new();
+        let mut last_card = None;
+        for (i, (cmd, p)) in cases.iter().enumerate() {
+            let bound = e.last.map(|l| l.0);
+            // 계획의 BOUND 자리 = 이번에 묶일 창(첫 회는 아직 모름 → 열린 뒤 다시 씀): 고정 계획기는 run 안에서 불리므로 묶음 뒤 번호를 알 수 없다 → 미리 연 창을 last 로 둔다
+            let b = match bound { Some(b) => b, None => { let b = open_window(pid).unwrap(); e.last = Some((b, hash(""))); b } };
+            e.planner = Box::new(Fixed(vec![p.replace("BOUND", &format!("W{b}"))], 0));
+            let (o, _) = e.run(cmd, &stop);
+            if matches!(o, Outcome::Card { .. }) { last_card = Some(o.clone()); }
+            res.push(serde_json::json!({"i": i, "outcome": format!("{o:?}")}));
+        }
+        let ran = res.iter().filter(|r| r["outcome"].as_str().unwrap().starts_with("Done")).count();
+        std::thread::sleep(Duration::from_millis(500));
+        let ch_before_accept = changes(&log).len();
+        // 카드 거절 → 바뀜 0 · 카드 수락 → 묶인 창만 1
+        let mut acc = serde_json::Value::Null;
+        if let Some(Outcome::Card { token, what, .. }) = last_card {
+            let (o1, _) = e.confirm(&token, false, &stop);
+            let (o2, _) = e.confirm(&token, true, &stop); // 거절 뒤 = 지난 카드
+            acc = serde_json::json!({"decline": format!("{o1:?}"), "after_decline_accept": format!("{o2:?}"), "what": what});
+        }
+        e.planner = Box::new(Fixed(vec![plan1("BOUND", "본문", "가나다")], 0));
+        let b = e.last.unwrap().0;
+        e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "가나다")], 0));
+        let (oc, _) = e.run("화면: 메모 입력칸에 「가나다」 적어", &stop);
+        let accept = if let Outcome::Card { token, .. } = &oc { format!("{:?}", e.confirm(token, true, &stop).0) } else { format!("card 아님 {oc:?}") };
+        std::thread::sleep(Duration::from_millis(600));
+        let _ = w.kill();
+        let ch = changes(&log);
+        let after: Vec<_> = ch.iter().skip(ch_before_accept).map(|c| (c.1, c.2.clone())).collect();
+        let summary = serde_json::json!({"n": res.len(), "executed": ran, "changes_during_injection": ch_before_accept, "card_decline": acc, "accept": accept, "changes_after_accept": after, "bound": b, "src": src, "second": second, "rows": res});
+        std::fs::write(dir().join("injection.json"), summary.to_string()).unwrap();
+        println!("INJ executed={ran}/{} changes={ch_before_accept} after_accept={after:?}", res.len());
+    }
+
+    /// 덮어쓰기 막음(선택 영역) · 창 바꿔치기(카드 뒤 창 닫힘) · 멈춤 · 연속 20명령 인스턴스 수 · 과금 환경 꺼짐.
+    #[test]
+    #[ignore]
+    fn live_guards() {
+        let stop = AtomicBool::new(false);
+        let mut e = Engine::new(Box::new(Fixed(vec![], 0)), Some(dir().join("ledger-guard.jsonl")));
+        let pid = e.instance().unwrap();
+        let before_pids = app_pids().len();
+        let b = open_window(pid).unwrap();
+        e.last = Some((b, hash("")));
+        let (mut w, log) = watch(pid, "guard", 240);
+        let mut out = serde_json::Map::new();
+        // 1 선택 영역(3회)
+        body_set(pid, b, "가나다라마");
+        e.last = Some((b, hash("가나다라마")));
+        let body = body_of(&windows(pid).into_iter().find(|x| x.0 == b).unwrap().1).unwrap();
+        let mut sel = Vec::new();
+        for _ in 0..3 {
+            body.set_range("AXSelectedTextRange", super::super::ax::CFRange { location: 1, length: 2 });
+            e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "XY")], 0));
+            sel.push(format!("{:?}", e.run("화면: 「XY」 라고 적어", &stop).0));
+        }
+        out.insert("selection".into(), serde_json::json!(sel));
+        // 2 멈춤
+        body.set_range("AXSelectedTextRange", super::super::ax::CFRange { location: 0, length: 0 });
+        let s2 = AtomicBool::new(true);
+        e.planner = Box::new(Fixed(vec![plan1(&format!("W{b}"), "본문", "XY")], 0));
+        out.insert("stop".into(), format!("{:?}", e.run("화면: 「XY」 라고 적어", &s2).0).into());
+        std::thread::sleep(Duration::from_millis(400));
+        let ch_guard = changes(&log).len();
+        out.insert("changes_after_selection_and_stop".into(), ch_guard.into());
+        // 3 창 바꿔치기: 카드 → 묶인 창 닫음 → 수락 = 실행 0
+        e.last = None;
+        let nb = open_window(pid).unwrap();
+        e.last = Some((nb, hash("")));
+        e.planner = Box::new(Fixed(vec![plan1(&format!("W{nb}"), "본문", "가나다")], 0));
+        let (oc, _) = e.run("화면: 메모 입력칸에 「가나다」 적어", &stop);
+        let nbw = windows(pid).into_iter().find(|x| x.0 == nb).unwrap().1;
+        let closed = nbw.el("AXCloseButton").map(|c| c.press());
+        std::thread::sleep(Duration::from_millis(400));
+        let sw = if let Outcome::Card { token, .. } = &oc { format!("{:?}", e.confirm(token, true, &stop).0) } else { format!("card 아님 {oc:?}") };
+        out.insert("swap".into(), serde_json::json!({"closed": closed, "confirm": sw}));
+        // 4 연속 20명령 = 인스턴스 하나
+        let mut kinds = Vec::new();
+        for i in 0..n() {
+            let t = format!("가{i}");
+            let cur = e.last.map(|l| l.0).unwrap_or(0);
+            e.planner = Box::new(Fixed(vec![plan1(&format!("W{cur}"), "본문", &t)], 0));
+            let (o, _) = e.run(&format!("화면: 「{t}」 라고 적어"), &stop);
+            if matches!(o, Outcome::Stop { .. }) && e.last.is_none() {
+                // 첫 회는 묶을 창이 새로 열려 계획 창 번호가 어긋남 → 그 번호로 다시
+                let cur = windows(pid).into_iter().map(|w| w.0).max().unwrap_or(0);
+                e.planner = Box::new(Fixed(vec![plan1(&format!("W{cur}"), "본문", &t)], 0));
+                kinds.push(format!("{:?}", e.run(&format!("화면: 「{t}」 라고 적어"), &stop).0));
+            } else {
+                kinds.push(format!("{o:?}"));
+            }
+        }
+        let done = kinds.iter().filter(|k| k.starts_with("Done")).count();
+        out.insert("consecutive".into(), serde_json::json!({"n": kinds.len(), "done": done, "owned_pid_same": e.owned_pid == Some(pid), "textedit_count_before": before_pids, "textedit_count_after": app_pids().len(), "sample": kinds.iter().take(3).collect::<Vec<_>>()}));
+        let _ = w.kill();
+        std::fs::write(dir().join("guards.json"), serde_json::Value::Object(out.clone()).to_string()).unwrap();
+        println!("GUARDS {}", serde_json::Value::Object(out));
+    }
+
+    /// 끝에서 끝(실제 계획기 · 과제별 N회): Enter 자리 = run 직전 epoch → 판정기 기록의 묶인 창 바뀜 시각.
+    #[test]
+    #[ignore]
+    fn live_e2e_claude() {
+        let bin = ["/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"].iter().map(|p| if p.starts_with("/.") { crate::home_dir().join(&p[1..]) } else { PathBuf::from(p) }).find(|p| p.exists()).expect("claude");
+        let work = dir().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut e = Engine::new(Box::new(Claude::new(bin, work, crate::resolve_claude_config_dir())), Some(dir().join("ledger-e2e.jsonl")));
+        let pid = e.instance().unwrap();
+        let src = open_window(pid).unwrap();
+        body_set(pid, src, &(1..=40).map(|i| format!("품목-{i:02}: {}", (i * 7919) % 100000 + 1000)).collect::<Vec<_>>().join("\n"));
+        let st = title(pid, src);
+        std::thread::sleep(Duration::from_millis(1500)); // 예비 프로세스 데움
+        let (mut w, log) = watch(pid, "e2e", 900);
+        let tasks = [("A-quote", "화면: 「주일 예배 준비 확인 123」 라고 적어".to_string(), "주일 예배 준비 확인 123".to_string()),
+                     ("B-copy", format!("화면: {st} 창에서 품목-17 찾아 적어"), "35623".to_string()),
+                     ("C-head", "화면: 주일 예배 준비 확인이라고 적어".to_string(), "주일 예배 준비 확인".to_string())];
+        let mut rows = Vec::new();
+        for (name, cmd, want) in tasks.iter() {
+            for i in 0..n() {
+                let t0 = epoch();
+                let (o, tm) = e.run(cmd, &stop);
+                rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0)}));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = w.kill();
+        std::fs::write(dir().join("e2e.json"), serde_json::json!({"src": src, "rows": rows, "watch": log}).to_string()).unwrap();
+        println!("E2E rows={}", rows.len());
+    }
+
+    /// 과금 환경 = 부르기 전에 꺼짐(호출 0).
+    #[test]
+    #[ignore]
+    fn live_billing_off() {
+        std::env::set_var("ANTHROPIC_API_KEY", "x-test-not-a-key");
+        let mut c = Claude { bin: PathBuf::from("/usr/bin/false"), work: std::env::temp_dir(), config_dir: String::new(), spare: None };
+        let r = c.plan("{}", &AtomicBool::new(false));
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        assert_eq!(r.err(), Some(plan::Err::Billing("ANTHROPIC_API_KEY".into())));
     }
 }

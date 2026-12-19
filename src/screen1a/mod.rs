@@ -3,3 +3,12 @@
 pub mod extract;
 pub mod plan;
 pub mod policy;
+#[cfg(target_os = "macos")]
+pub mod ax;
+#[cfg(target_os = "macos")]
+pub mod exec;
+
+/// 깃발 = `~/.cys/screen-1a` 파일이 있음 · 맥 전용(그 밖 기판 = 늘 꺼짐). 부를 때마다 다시 본다(캐시 없음).
+pub fn enabled() -> bool {
+    cfg!(target_os = "macos") && crate::home_dir().join(".cys").join("screen-1a").is_file()
+}

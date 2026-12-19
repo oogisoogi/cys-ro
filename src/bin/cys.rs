@@ -5013,9 +5013,23 @@ fn knob_on_unless_zero(name: &str, env: Option<&str>, policy_text: &str) -> bool
     })
 }
 
-/// `CYS_CYCLE_GATE`(CLI 판 · 데몬 knobs 와 같은 규칙 — 끄는 값 0 만).
+/// 켜는 값(환경값 1 · policy 1/"1"/true)만 받는 깃발(순수 · 데몬 knobs `on_only_if_one_from` 과 같은 규칙) — 환경값이 있으면 그것이 정한다.
+fn knob_on_only_if_one(name: &str, env: Option<&str>, policy_text: &str) -> bool {
+    if let Some(e) = env.map(str::trim).filter(|e| !e.is_empty()) {
+        return e == "1";
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(1.0),
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim() == "1",
+        _ => false,
+    })
+}
+
+/// `CYS_CYCLE_GATE`(CLI 판 · 데몬 knobs 와 같은 규칙 — **기본 끔 · 1 만 켬** · VERIFY-CDL-1 M1).
 fn cycle_gate_enabled_cli() -> bool {
-    knob_on_unless_zero(
+    knob_on_only_if_one(
         "CYS_CYCLE_GATE",
         std::env::var("CYS_CYCLE_GATE").ok().as_deref(),
         &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
@@ -27365,7 +27379,8 @@ fn run_cycle_agent(
         let budget = CycleBudget::new(timeout);
         // ★(0.14.42 · clear 가드 v3) 0단계 — 사이클 단일 비행 점유(저장 지시 전 · 송신 0건에서 건너뛴다). 끝날 때(모든 경로) 놓는다.
         let _claim = CycleClaim::acquire(sid, fire.as_deref(), budget.claim_wait)?;
-        if _claim.query_failed && cycle_gate_priority_role(&role_name) {
+        // (VERIFY-CDL-1 m1 ①) 깃발 끔 = 1.1.23(경고 뒤 진행) — 멈춤은 깃발 켬에서만.
+        if _claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli() {
             return Err(format!(
                 "surface:{sid}({role_name}) 우선 좌석인데 점유 질의(관문)가 실패했다 — 관문 없이 비우지 않는다(저장 지시·clear 송신 0건 · 데몬 상태를 확인하고 다시)"
             ));
@@ -54056,6 +54071,8 @@ Check the spelling of the name, or if a path was included, verify that the path 
     #[test]
     fn cycle_clear_effect_falls_back_to_seat_conversation() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_gate = std::env::var_os("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "1"); // 깃발 기본 끔(VERIFY-CDL-1 M1) — 켬 갈래를 잰다
         let run = |script: Option<Vec<Option<&str>>>| {
             *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) =
                 script.map(|v| v.into_iter().map(|x| x.map(String::from)).collect());
@@ -54078,14 +54095,16 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let (exit, _) = run(Some(vec![Some("A"), None]));
         assert_eq!(exit, 81, "뒤 값을 못 읽었는데 81 이 아니다");
         // 깃발 0(master#0a67bddd) — C1 꼴이어도 81 그대로(1.1.23)
-        let prev = std::env::var_os("CYS_CYCLE_GATE");
         std::env::set_var("CYS_CYCLE_GATE", "0");
-        let (exit, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
-        match prev {
+        let (exit0, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        std::env::remove_var("CYS_CYCLE_GATE"); // 기본(끔)
+        let (exit_default, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        match prev_gate {
             Some(v) => std::env::set_var("CYS_CYCLE_GATE", v),
             None => std::env::remove_var("CYS_CYCLE_GATE"),
         }
-        assert_eq!(exit, 81, "깃발 0 인데 좌석 대화로 실효를 판정했다(1.1.23 과 다름)");
+        assert_eq!(exit0, 81, "깃발 0 인데 좌석 대화로 실효를 판정했다(1.1.23 과 다름)");
+        assert_eq!(exit_default, 81, "깃발 기본(끔)인데 좌석 대화로 실효를 판정했다");
     }
 
     /// 좌석별 미등록·읽기 실패·파싱 실패는 공용 설정의 등록 사실로 덮지 않는다.
@@ -63893,12 +63912,19 @@ mod role_save_tests {
     }
 
     /// master#e39700e4 — CYS_CYCLE_GATE=0 이면 역할 전용 목록을 안 쓴다(1.1.23 목록) · 깃발 규칙은 같은 함수.
+    fn src_has_query_failed_gate() -> bool {
+        include_str!("cys.rs").contains("_claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli()")
+    }
+
     #[test]
     fn gate_knob_cli_rules() {
-        assert!(knob_on_unless_zero("CYS_CYCLE_GATE", None, ""));
-        assert!(!knob_on_unless_zero("CYS_CYCLE_GATE", Some("0"), ""));
-        assert!(!knob_on_unless_zero("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_GATE": "0"}"#));
-        assert!(knob_on_unless_zero("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 0}"#), "다른 깃발 값을 읽었다");
+        // (VERIFY-CDL-1 M1) 기본 끔 · 1 만 켬 · 환경값이 정한다
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, ""), "기본 끔");
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", Some("1"), ""));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", Some("2"), "") && !knob_on_only_if_one("CYS_CYCLE_GATE", Some("0"), r#"{"CYS_CYCLE_GATE": 1}"#));
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_GATE": "1"}"#));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 1}"#), "다른 깃발 값을 읽었다");
+        assert!(src_has_query_failed_gate(), "점유 질의 실패 멈춤이 깃발 뒤에 없다(m1 ①)");
         let src = include_str!("cys.rs");
         assert!(src.contains("role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli())"), "저장 목록이 관문 깃발 뒤에 없다");
     }

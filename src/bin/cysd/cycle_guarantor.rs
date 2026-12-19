@@ -551,6 +551,8 @@ pub(crate) struct PresenceInputs {
     pub(crate) input_box_human: Option<bool>,
     pub(crate) seat_created: f64,
     pub(crate) daemon_started: f64,
+    /// (VERIFY-CDL-1 M3 ⓑⓒ) 꼬리를 믿을 수 없는 까닭 — 앞이 잘렸는데 사용자 글 줄이 0 · 마지막 줄을 못 읽음(쓰는 중). Some = 판정 안 섬.
+    pub(crate) tail_damage: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,14 +617,19 @@ pub(crate) fn judge_presence(now: f64, window: f64, inp: &PresenceInputs, ledger
     lift(Some(inp.seat_created), "seat_recent");
     lift(inp.last_key, "key");
     if inp.has_transcript {
+        if let Some(d) = inp.tail_damage {
+            return Presence::Unjudged(d);
+        }
         match &inp.transcript {
             Some(lines) => {
                 let (h, r) = human_marks(lines, ledger);
                 lift(h, "human_line");
                 lift(r, "reply_end");
             }
-            None if now - inp.seat_created >= TAIL_ATTACH_GRACE_SECS => return Presence::Unjudged("transcript_unattached"),
-            None => {}
+            // (VERIFY-CDL-1 M3 ⓐ) 꼬리가 아직 없으면 창 안의 막 생긴 좌석일 때만 양성(seat_recent) · 그 밖은 늘 안 섬 —
+            //   종전 「좌석 600초 전엔 seat_created 만 올림」 은 가장자리 위 창 180초에서 좌석 181~599초를 음성으로 냈다.
+            None if now - inp.seat_created < window => return Presence::Positive("seat_recent"),
+            None => return Presence::Unjudged("transcript_unattached"),
         }
     }
     if now - base < window {
@@ -639,6 +646,11 @@ const TAIL_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 파일 끝에서 최대 `max` 바이트를 줄 단위로 읽는다(앞이 잘렸으면 첫 줄은 버린다). 못 읽으면 None.
 pub(crate) fn read_tail_lines(path: &std::path::Path, max: u64) -> Option<Vec<String>> {
+    read_tail_lines_cut(path, max).map(|(ls, _)| ls)
+}
+
+/// [`read_tail_lines`] + 앞이 잘렸는가.
+pub(crate) fn read_tail_lines_cut(path: &std::path::Path, max: u64) -> Option<(Vec<String>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -651,7 +663,21 @@ pub(crate) fn read_tail_lines(path: &std::path::Path, max: u64) -> Option<Vec<St
     if from > 0 && !lines.is_empty() {
         lines.remove(0);
     }
-    Some(lines)
+    Some((lines, from > 0))
+}
+
+/// (VERIFY-CDL-1 M3 ⓑⓒ · 순수) 꼬리 줄 → (읽은 레코드, 믿을 수 없는 까닭). 마지막 비지 않은 줄이 JSON 이 아니면 쓰는 중 = `tail_last_line_unreadable` ·
+/// 앞이 잘렸는데 사용자 글 줄이 하나도 없으면(사람 줄·그 턴 시작이 잘린 앞쪽일 수 있다) = `tail_truncated`.
+pub(crate) fn parse_tail(lines: &[String], truncated: bool) -> (Vec<Value>, Option<&'static str>) {
+    let last_bad = lines.iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| serde_json::from_str::<Value>(l).is_err());
+    let recs: Vec<Value> = lines.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    if last_bad {
+        return (recs, Some("tail_last_line_unreadable"));
+    }
+    if truncated && !recs.iter().any(|r| input_line(r).is_some_and(|x| x.kind == LineKind::UserText)) {
+        return (recs, Some("tail_truncated"));
+    }
+    (recs, None)
 }
 
 /// 장부 줄의 출처·가산 키 → 확인된 넣은 쪽. 데몬이 스스로 만든 배달(예약·부트·감독·좌석 넘겨받기·앱 자동 글) = ㉱.
@@ -708,11 +734,12 @@ pub(crate) fn presence_inputs(
         .as_ref()
         .is_some_and(|(a, _)| cys::is_claude_agent(a));
     let tail = s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let transcript = if has_transcript {
-        tail.and_then(|p| read_tail_lines(&p, TAIL_READ_BYTES))
-            .map(|ls| ls.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>())
-    } else {
-        None
+    let (transcript, tail_damage) = match tail.filter(|_| has_transcript).and_then(|p| read_tail_lines_cut(&p, TAIL_READ_BYTES)) {
+        Some((ls, cut)) => {
+            let (recs, damage) = parse_tail(&ls, cut);
+            (Some(recs), damage)
+        }
+        None => (None, None),
     };
     let queue_human = s
         .pending_queue
@@ -737,6 +764,7 @@ pub(crate) fn presence_inputs(
             input_box_human,
             seat_created: s.created_at,
             daemon_started: daemon.started_at,
+            tail_damage,
         },
         ledger,
     )
@@ -1353,6 +1381,10 @@ fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    // (VERIFY-CDL-1 B1) 오너 정지 파일 — 팩 `AUTOPILOT_PAUSED` 가 있으면 `daemon.paused` 와 같이(작업 0 · held·도착 대기 유지 · 이벤트는 바뀔 때 1건).
+    if pack_paused_note(daemon) {
+        return;
+    }
     // 한 틱에 한 좌석만 넣는다 — cso 먼저(5-B (6)).
     let order: Vec<(String, u64)> = {
         let roles = daemon.roles.lock().unwrap_or_else(|e| e.into_inner());
@@ -1371,9 +1403,49 @@ fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
     }
 }
 
+/// 정지 파일 이름 — 팩 자동 집행기(javis_cycle_autopilot.py PAUSED_BASENAME)와 같은 두 자리: `<팩>/AUTOPILOT_PAUSED` · `<좌석 작업 폴더>/_round/AUTOPILOT_PAUSED`.
+pub(crate) const PAUSED_BASENAME: &str = "AUTOPILOT_PAUSED";
+
+/// 팩 정지 파일이 있는가(파일 시스템 판독 실패 = 없음으로 읽지 않는다 — `exists` 는 실패를 거짓으로 접으므로 `try_exists` 의 오류 = 있음).
+pub(crate) fn pack_paused() -> bool {
+    std::fs::exists(cys::pack::pack_dir().join(PAUSED_BASENAME)).unwrap_or(true)
+}
+
+/// 좌석 작업 폴더 `_round` 정지 파일이 있는가(같은 판독 규칙).
+pub(crate) fn seat_paused(s: &crate::state::Surface) -> bool {
+    std::fs::exists(std::path::Path::new(&s.cwd).join("_round").join(PAUSED_BASENAME)).unwrap_or(true)
+}
+
+static PACK_PAUSED_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 팩 정지 파일을 보고 바뀔 때만 이벤트 1건(`cycle.guarantee_waiting{why: paused_file}`). 있으면 true.
+fn pack_paused_note(daemon: &std::sync::Arc<crate::state::Daemon>) -> bool {
+    let on = pack_paused();
+    if PACK_PAUSED_NOTED.swap(on, std::sync::atomic::Ordering::Relaxed) != on && on {
+        daemon.bus.publish("cycle.guarantee_waiting", "system", None, serde_json::json!({"why": "paused_file", "scope": "pack"}));
+    }
+    on
+}
+
 /// 좌석 하나 — held 다시 보기(있으면) 또는 스스로 시작. 작업을 냈으면 true.
 fn step_seat(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, role: &str) -> bool {
     let now = crate::usage::ctx_guard_now(daemon);
+    // (VERIFY-CDL-1 B1) 그 좌석 `_round` 정지 파일 = 작업 0(held 유지 · 까닭이 바뀔 때만 이벤트).
+    let _ = now;
+    if seat_paused(s) {
+        let seq = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).seq;
+        let ev = {
+            let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+            let ev = g.waiting != Some("paused_file");
+            g.waiting = Some("paused_file");
+            ev
+        };
+        if ev {
+            daemon.bus.publish("cycle.guarantee_waiting", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "why": "paused_file", "scope": "seat", "seq": seq}));
+        }
+        let _ = role;
+        return false;
+    }
     let marker = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.spec.target == s.id);
     let (seq, resolved, above_base, above_edge, fire_at) = {
@@ -1624,6 +1696,12 @@ pub(crate) fn reput_machine_body(daemon: &std::sync::Arc<crate::state::Daemon>, 
     let Some(raw) = s.cycle_reinject_raw.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
     let Some(body) = s.inject_track.last_body() else { return false };
     if !crate::state::normalize_input_text(&raw).ends_with(body.norm.as_str()) {
+        return false;
+    }
+    // 표준 H 판정(데몬 내부 직접 주입) — 동결·사이클 창·맨 셸·사람 입력 30초·창. 초안 축은 끈다: 입력칸의 그 본문이 초안으로 읽히기 때문
+    //   (그 본문 = 데몬이 넣은 것임은 위 composer_now 의 본문 대조가 이미 확인했다 · 사람 계수·시각은 human 축이 다시 본다).
+    let axes = crate::governance::MachineHoldAxes { pause: true, quiescing: true, shell: true, human: true, modal: true, draft: false, human_window_secs: 30 };
+    if crate::governance::machine_direct_hold(daemon, s, axes).is_some() {
         return false;
     }
     let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -2211,6 +2289,31 @@ mod presence_tests {
         assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Positive("daemon_recent"));
         // 가장자리 위 창 180초
         assert_eq!(judge_presence(NOW, QUIET_SECS_EDGE, &inputs(vec![user(NOW - 300.0, "말")]), &mut LedgerMatcher::default()), Presence::Negative);
+    }
+    /// VERIFY-CDL-1 M3 — 「비움」 으로 떨어지던 칸 셋이 이제 안 섬(늦어짐 방향). 고치기 전 = 셋 다 Negative(붉음).
+    #[test]
+    fn m3_unreliable_tail_is_unjudged() {
+        // ⓐ 꼬리 없음 · 좌석 생긴 지 200초 · 가장자리 위 창 180초 — 종전 = seat_created 만 올려 음성
+        let mut i = inputs(vec![]);
+        i.transcript = None;
+        i.seat_created = NOW - 200.0;
+        assert_eq!(judge_presence(NOW, QUIET_SECS_EDGE, &i, &mut LedgerMatcher::default()), Presence::Unjudged("transcript_unattached"));
+        // 창 안의 막 생긴 좌석은 양성(seat_recent)
+        i.seat_created = NOW - 100.0;
+        assert_eq!(judge_presence(NOW, QUIET_SECS_EDGE, &i, &mut LedgerMatcher::default()), Presence::Positive("seat_recent"));
+        // ⓑ 앞이 잘렸는데 사용자 글 줄 0 = tail_truncated
+        let lines = vec![asst(NOW - 1000.0).to_string(), asst(NOW - 900.0).to_string()];
+        let (recs, d) = parse_tail(&lines, true);
+        assert_eq!(d, Some("tail_truncated"));
+        let mut i = inputs(recs);
+        i.tail_damage = d;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Unjudged("tail_truncated"));
+        // 잘렸어도 사용자 글 줄이 있으면 그대로 판정 · 안 잘렸으면 까닭 없음
+        assert_eq!(parse_tail(&[user(NOW - 900.0, "말").to_string()], true).1, None);
+        assert_eq!(parse_tail(&lines, false).1, None);
+        // ⓒ 마지막 줄 쓰는 중(JSON 깨짐) = tail_last_line_unreadable
+        let broken = vec![user(NOW - 900.0, "말").to_string(), "{\"type\":\"user\",\"mess".to_string()];
+        assert_eq!(parse_tail(&broken, false).1, Some("tail_last_line_unreadable"));
     }
 }
 

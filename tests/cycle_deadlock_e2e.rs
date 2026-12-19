@@ -163,6 +163,12 @@ fn self_detach(b: &Box_, fire: bool) -> (String, String, u64) {
 /// 단위 시험의 데몬에는 형제 `cys` 가 없어 「띄우지 못했다」 로 곧바로 끝났다(410·411 HANDOFF) — 이 시험이 실 스폰 사슬(no_autostart · 오너 토큰 · 좌석 값 지움)을 지난다.
 #[test]
 fn e1_self_detach_flag_off_is_1123_and_on_spawns_daemon_job() {
+    // 깃발 기본(끔 · VERIFY-CDL-1 M1) — 환경값 없음 = 1.1.23
+    let b = Box_::start("default", None);
+    let (rc, screen, _) = self_detach(&b, true);
+    assert_ne!(rc, "D_RC=89", "깃발 기본인데 자기 맡김을 받았다:\n{screen}");
+    assert!(screen.contains("self_clear_denied"), "깃발 기본 거부 글이 1.1.23 과 다르다:\n{screen}");
+    drop(b);
     // 깃발 0
     let b = Box_::start("off", Some("0"));
     let (rc, screen, _) = self_detach(&b, true);
@@ -173,7 +179,7 @@ fn e1_self_detach_flag_off_is_1123_and_on_spawns_daemon_job() {
     assert!(st["cycle_jobs"]["recent"].as_array().map_or(true, |a| a.is_empty()), "깃발 0 인데 작업: {}", st["cycle_jobs"]);
     drop(b);
     // 깃발 켬(기본)
-    let b = Box_::start("on", None);
+    let b = Box_::start("on", Some("1"));
     let (rc, screen, cso) = self_detach(&b, true);
     eprintln!("[e1 깃발 켬] {rc}\n{screen}");
     assert_eq!(rc, "D_RC=89", "깃발 켬 자기 맡김이 접수되지 않았다:\n{screen}");

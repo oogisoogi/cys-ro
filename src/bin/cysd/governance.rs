@@ -13802,7 +13802,7 @@ pub(crate) fn deliver_head_locked(
         daemon.note_injected_quote(s.id, &body, alert_relay);
         // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) 실린 항목이 **모두** 넣은 쪽이 확인된 것(데몬이 만든 글 · 실을 때 확인한 보냄)일 때만
         //   장부 가산 키 injector — 하나라도 모르면 키 없음(사람 쪽). 기존 칸 무변경.
-        if let Some(k) = crate::cycle_guarantor::queue_delivery_injector(daemon, &merged) {
+        if let Some(k) = crate::cycle_guarantor::queue_delivery_injector(daemon, &merged).filter(|_| crate::knobs::cycle_gate_enabled()) {
             extra["injector"] = json!(k);
         }
         crate::delivery::record_audited_with(
@@ -38590,6 +38590,7 @@ mod h_machine_hold_tests {
             ("approval", include_str!("approval.rs")),
             ("boot_supervisor", include_str!("boot_supervisor.rs")),
             ("channels", include_str!("channels.rs")),
+            ("cycle_guarantor", include_str!("cycle_guarantor.rs")),
             ("delivery", include_str!("delivery.rs")),
             ("governance", include_str!("governance.rs")),
             ("handlers", include_str!("handlers.rs")),
@@ -38650,6 +38651,9 @@ mod h_machine_hold_tests {
             //   self-submitting / clear-first jobs and a Return bound to its held body): the same admission as
             //   `send_text_write_req` (ACL, typing guard, D-12 draft gate, S21 settle hold) runs before the hand-off.
             "handlers::hand_off_direct_job",
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-D M3 2번) 도착 확인의 「비우고 다시 넣기」 한 번 — 입력칸 = 데몬이 마지막으로 넣은 그 본문(본문 대조)일 때만 ·
+            //   H 판정(machine_direct_hold · 초안 축 끔 — 그 본문이 초안으로 읽힌다)이 주입보다 앞(아래 순서 핀).
+            "cycle_guarantor::reput_machine_body",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -38673,6 +38677,8 @@ mod h_machine_hold_tests {
         );
         // 판정 → 주입 순서(설계 H2~H5 에서 켠다): (파일, 판정이 사는 함수, 판정 토큰, 주입 토큰).
         let order: Vec<(&str, &str, &str, &str, &str)> = vec![
+            // 1.1.24 M3 2번 — 표준 H 판정이 비우고 다시 넣기보다 앞.
+            ("cycle_guarantor", include_str!("cycle_guarantor.rs"), "reput_machine_body", "machine_direct_hold(", "write_tx"),
             // H2 — 스케줄 직접 push: 하드축 판정이 직접 주입보다 앞.
             //   ★(0.14.52 · S-a C6a) the push path is `deliver_push_with` (the fire task then waits for the writer's verdict).
             ("schedule", include_str!("schedule.rs"), "deliver_push_with", "machine_direct_hold(", "inject_on(daemon, &surface, text, Some(origin))"),
@@ -39100,6 +39106,7 @@ mod h1_queue_quiesce_tests {
     #[test]
     fn guarantee_hold_fresh_cso_queue_then_release() {
         let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let _env = ReapEnvGuard::set(&[("CYS_QUEUE_STARVE_ALERT_SECS", "0"), ("CYS_QUEUE_MIN_INTERVAL_SECS", "0")]);
         let mut depth = HashMap::new();
         let mut starve = HashMap::new();
@@ -39143,7 +39150,7 @@ mod h1_queue_quiesce_tests {
         quiet(&s);
         std::env::set_var("CYS_CYCLE_GATE", "0");
         deliver_queued(&d, &mut depth, &mut starve, &mut stale);
-        std::env::remove_var("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "1");
         assert!(s.pending_queue.lock().unwrap().is_empty(), "깃발 0 인데 붙잡았다");
         assert!(s.cycle_guarantee.lock().unwrap().fresh_hold.is_none());
         let _ = s.child.lock().unwrap().kill();

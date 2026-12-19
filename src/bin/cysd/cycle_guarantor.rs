@@ -183,18 +183,61 @@ fn find_block(s: &str, name: &str, from: usize) -> Option<(usize, usize)> {
 
 /// ⑤ — 걷는 일곱 이름의 짝 맞는 블록만 **줄 전문에서** 걷어 낸 나머지(앞부분 상한 없음).
 pub(crate) fn strip_known_markers(text: &str) -> String {
-    text.to_string() // 붉은 시험용 껍데기
+    let mut s = text.to_string();
+    loop {
+        let mut hit: Option<(usize, usize)> = None;
+        for name in WALKED_MARKERS {
+            if let Some(b) = find_block(&s, name, 0) {
+                if hit.is_none_or(|h| b.0 < h.0) {
+                    hit = Some(b);
+                }
+            }
+        }
+        match hit {
+            Some((a, b)) => s.replace_range(a..b, ""),
+            None => return s,
+        }
+    }
 }
 
 /// 장부 대조 전에 대화 기록 쪽 붙여넣기 감싸기(`<pasted_content id="…">` … `</pasted_content id="…">`)를 벗긴다(설계 F1 · K6).
 pub(crate) fn unwrap_pasted(text: &str) -> String {
-    text.to_string() // 붉은 시험용 껍데기
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("<pasted_content id=") {
+        let Some(gt) = rest[i..].find('>') else { break };
+        out.push_str(&rest[..i]);
+        rest = &rest[i + gt + 1..];
+        let body = rest.strip_prefix('\n').unwrap_or(rest);
+        let Some(c) = body.find("</pasted_content id=") else {
+            out.push_str(body);
+            return out;
+        };
+        let inner = &body[..c];
+        out.push_str(inner.strip_suffix('\n').unwrap_or(inner));
+        let after = &body[c..];
+        rest = match after.find('>') {
+            Some(g) => &after[g + 1..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 슬래시 명령 줄(`<command-name>…</command-name>` · `<command-args>…</command-args>`)에서 명령 글자(이름 + 인자)를 꺼낸다 —
 /// 데몬·순환 도구가 넣은 명령(순환 자신의 비우기)은 이 글자로 장부와 맞춘다(설계 5-0 (3) 표 `command-*` 줄).
 pub(crate) fn command_text(text: &str) -> Option<String> {
-    let _ = text; None // 붉은 시험용 껍데기
+    let inner = |name: &str| -> Option<String> {
+        let (a, b) = find_block(text, name, 0)?;
+        let block = &text[a..b];
+        let gt = block.find('>')?;
+        let close = format!("</{name}>");
+        Some(block[gt + 1..block.len() - close.len()].trim().to_string())
+    };
+    let name = inner("command-name")?;
+    let args = inner("command-args").unwrap_or_default();
+    Some(if args.is_empty() { name } else { format!("{name} {args}") })
 }
 
 /// 배달 장부 대조 — 그 좌석 장부 줄만 넣는다. 장부 줄 하나가 덮는 대화 줄 = **넣기 1줄 + 꺼냄 1줄**(설계 F1).
@@ -243,7 +286,30 @@ impl LedgerMatcher {
 
 /// 한 줄의 판정 — 불변식 ①~⑤(모듈 머리말). 장부 대조는 맞은 장부 줄을 소비한다(같은 글의 둘째 넣기·꺼냄은 사람 쪽).
 pub(crate) fn classify(line: &InputLine, ledger: &mut LedgerMatcher) -> Verdict {
-    let _ = (line, ledger); Verdict::Human // 붉은 시험용 껍데기
+    // ① 장부와 맞고 넣은 쪽 확인 — 명령 줄은 명령 글자로, 그 밖은 붙여넣기 감싸기를 벗긴 글로.
+    let key = command_text(&line.text).unwrap_or_else(|| unwrap_pasted(&line.text));
+    let digest = crate::delivery::digest_text(&key);
+    if let Some(Some(_)) = ledger.take(line.kind, &digest, line.ts) {
+        return Verdict::NotCounted(NotCounted::Ledger);
+    }
+    let human_origin = matches!(line.origin.as_deref(), Some("peer") | Some("human"));
+    // ② isMeta — 출처 칸이 사람 쪽이면 사람 쪽이 이긴다(5.5판 B2).
+    if line.is_meta && !human_origin {
+        return Verdict::NotCounted(NotCounted::Meta);
+    }
+    // ③
+    if line.compact {
+        return Verdict::NotCounted(NotCounted::CompactSummary);
+    }
+    // ④
+    if line.origin.as_deref() == Some("task-notification") {
+        return Verdict::NotCounted(NotCounted::TaskNotification);
+    }
+    // ⑤ 걷는 일곱 블록만으로 된 줄(남는 글 0 — 3자 미만이 아니라 0) · 글 아닌 내용이 있으면 사람 쪽.
+    if !line.has_media && strip_known_markers(&line.text).trim().is_empty() {
+        return Verdict::NotCounted(NotCounted::MarkersOnly);
+    }
+    Verdict::Human
 }
 
 #[cfg(test)]

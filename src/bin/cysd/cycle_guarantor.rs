@@ -751,7 +751,7 @@ pub(crate) fn claim_gate(
         let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let now = crate::state::now_epoch();
             let (inp, mut ledger) = presence_inputs(daemon, s, now);
-            judge_presence(now, QUIET_SECS, &inp, &mut ledger)
+            judge_presence(now, quiet_window(s), &inp, &mut ledger)
         }))
         .unwrap_or(Presence::Unjudged("panic"));
         match judged {
@@ -793,7 +793,7 @@ pub(crate) fn quiesce_gate(
     let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let now = crate::state::now_epoch();
         let (inp, mut ledger) = presence_inputs(daemon, s, now);
-        judge_presence(now, QUIET_SECS, &inp, &mut ledger)
+        judge_presence(now, quiet_window(s), &inp, &mut ledger)
     }))
     .unwrap_or(Presence::Unjudged("panic"));
     let why = match judged {
@@ -852,6 +852,19 @@ pub(crate) fn unjudged_alert_text(role: &str, reason: &str) -> (String, String) 
         format!("{role} 대화 정리를 미뤘어요"),
         format!("{role} 대화가 많이 찼는데, 지금 대화 중인지 확인하지 못해 정리를 미뤘어요(까닭: {why})."),
     )
+}
+
+/// 조용함 창 — 가장자리 위(가드 마지막 관측 ≥ S)면 180초 · 아니면 600초(설계 5-0 (3)).
+fn quiet_window(s: &crate::state::Surface) -> f64 {
+    window_for(s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).above_edge_now())
+}
+
+pub(crate) fn window_for(above_edge: bool) -> f64 {
+    if above_edge {
+        QUIET_SECS_EDGE
+    } else {
+        QUIET_SECS
+    }
 }
 
 #[cfg(test)]
@@ -1285,5 +1298,17 @@ mod unjudged_alert_tests {
         let (t, b) = unjudged_alert_text("master", "screen_unreadable");
         assert!(t.contains("master") && b.contains("확인하지 못해 정리를 미뤘어요") && b.contains("화면을 읽지 못했어요"), "{b}");
         assert!(unjudged_alert_text("cso", "transcript_unattached").1.contains("대화 기록을 읽지 못했어요"));
+    }
+
+    #[test]
+    fn edge_window_180_else_600() {
+        assert_eq!(window_for(true), 180.0);
+        assert_eq!(window_for(false), 600.0);
+        let mut g = crate::usage::clear_guard::ClearGuard::default();
+        assert!(!g.above_edge_now(), "관측 없음 = 600초");
+        g.test_set_last_obs(0, 84, 60);
+        assert!(!g.above_edge_now(), "창 미상 S = 85 — 84 는 아래");
+        g.test_set_last_obs(0, 85, 60);
+        assert!(g.above_edge_now());
     }
 }

@@ -910,6 +910,12 @@ pub(crate) mod clear_guard {
             seen.then_some(false)
         }
 
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 가장자리 위 — 축별 가장 최근 관측 가운데 하나라도 그 창의 S(`stop_cap`)
+        /// 이상인가. 그때 관문의 조용함 창은 600초가 아니라 180초다. 관측 없음 = false(600초 = 늦어짐 쪽).
+        pub fn above_edge_now(&self) -> bool {
+            self.last_obs.iter().flatten().any(|o| o.pct >= stop_cap(o.window))
+        }
+
         /// 시험 전용 — 축 하나의 가장 최근 관측을 심는다(관문 시험이 「지금도 문턱 위」 를 세운다).
         #[cfg(test)]
         pub fn test_set_last_obs(&mut self, axis: usize, pct: u8, base: u8) {

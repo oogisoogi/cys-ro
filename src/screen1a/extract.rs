@@ -1,17 +1,10 @@
 //! (1.1.24 · TICKET=skydive-1a-impl-1219) 「화면:」 명령 값·대상 뽑기 — 파이썬 참조판 `src/screen1a/extract_ref.py` 와 **글자까지 같은** 한 벌.
 //!
-//! 규칙(설계 4.1판 2-㉢ 「4.1판 덧」 · VERIFY-3 ㉠2·㉠3 · 0번 재확인 1~3):
-//! - 값(쓰기 후보): ⑴ 따옴표(「」·""·'') 안 글 **전체** ⑵ 「X(이)라고 적어/써/입력」 의 X 전체 ⑶ 「를/을 X(으)로 바꿔」 의 X
-//!   ⑷ 숫자 홀로 — ⑴~⑶ 구간이 **하나도 없을 때만**(이름표에 붙은 숫자 제외). 구간 안 숫자·이름표는 값 아님.
-//! - 이름표(「품목-17」=「품목 17」)는 줄 찾기 열쇠만 · 숫자 바로 뒤 한글(「12월」 의 월)은 이름표 머리 아님.
-//! - 대상: 쓰기 동사에 가장 가까이 앞선 「…칸·창·탭 + 에」 꼴 · 「…에서」 = 읽기 출처 → 대상 아님.
-//! - 대조 = 정규화(공백·문장부호·하이픈 뺌) 뒤 **같음만**.
-//! - 1a 단일 대상: writable = 묶인 (창 번호, 요소) 하나 · 계획의 창·요소가 그것이 아니면 언제나 실패 ·
-//!   명령에 칸 낱말(칸·란·창·탭 끝 · 조사 무관 · 값 구간 안·출처 꼴 뺌)이 없을 때만 「sole」 · 「…창」 은 실제 창 제목과 같을 때만 창 이름.
-//! - 숫자 = 아스키 0-9 만 · 공백 = 파이썬 `str.isspace` 와 같은 집합.
-//! - (고침 재확인 1~4) 따옴표 바로 뒤가 자리 조사면 그 따옴표 글 = 칸 이름 후보(값 아님) · 「…에서」 = 뒤 첫 쓰기 동사 전에 읽기 동사가 있을 때만 출처 ·
-//!   칸 낱말이 든 따옴표 없는 「X라고」 = 값 아님 · `target_ok` 는 묶인 (창 번호, 요소)·계획 창 필수(묶음 없는 판은 이 모듈에 없음) ·
-//!   맨 「창」 앞 가리킴 말 = 맨 앞 창 · 「란」 끝은 꾸밈말만 빼고 칸 낱말.
+//! 규칙 = 참조판 머리 설명 그대로(얼림 2 · 봉인 1 뒤 master 14:00 결정): 값 ⑴ 따옴표(자리 조사가 뒤따르면 칸 이름 후보) ⑵ 「X라고 적어」(경계 · 없으면 문장 머리 ㉮)
+//! ⑶ 「를 X로 바꿔」 ⑷ 「라고」 없는 「X 적어·X 써 줘·X 이렇게 써」 = 명령 전체가 X 일 때만(㉯) ⑸ 구간 없을 때만 숫자 홀로 ·
+//! value_ok = 뽑은 값(따옴표 값 둘 이상이면 안 맞힘 ㉰) 또는 이름이 명령에 낱말 그대로 나오는 화면 줄 값(같은 이름 둘 이상 = 안 맞힘 ㉱) ·
+//! target_ok(1a) = 묶인 (창 번호, 요소)·계획 창 필수 · 칸 낱말이 하나라도 있으면 None(카드) · 없으면 "sole". 이름 대조·출처·읽기 동사 = 없음.
+//! 숫자 = 아스키 0-9 만 · 공백 = 파이썬 `str.isspace` 와 같은 집합.
 //!
 //! regex 크레이트에는 앞뒤 보기가 없어 손으로 짠다 — 패턴마다 파이썬 정규식의 되짚기 차례(대안 차례 · 욕심/게으름)를 그대로 따른다.
 //! 같은 시험 자료(`src/testdata/screen1a_extract_parity.json`)를 두 쪽에 돌려 출력이 같음을 시험이 못박는다.
@@ -89,8 +82,8 @@ fn find_quotes(c: &[char]) -> Vec<(usize, usize, usize, usize)> {
     out
 }
 
-/// `(?:열어서|열고|에다가|에다|에(?!서)|,)\s*([^,「」"']+?)\s*(?:이)?라고\s*(?:적|써|쓰|입력)` — (무리 시작, 끝).
-fn find_say(c: &[char]) -> Vec<(usize, usize)> {
+/// `\s*([^,「」"']+?)\s*(?:이)?라고\s*(?:적|써|쓰|입력)` 을 q 에서 — (무리 시작, 끝, 매치 끝).
+fn say_at(c: &[char], q: usize) -> Option<(usize, usize, usize)> {
     let excl = |x: char| matches!(x, ',' | '「' | '」' | '"' | '\'');
     let tail = |at: usize| -> Option<usize> {
         let mut k = at;
@@ -119,6 +112,28 @@ fn find_say(c: &[char]) -> Vec<(usize, usize)> {
         }
         try_from(k)
     };
+    let mut maxws = 0;
+    while q + maxws < c.len() && is_space(c[q + maxws]) {
+        maxws += 1;
+    }
+    for ws in (0..=maxws).rev() {
+        let gs = q + ws;
+        let mut ge = gs + 1;
+        while ge <= c.len() {
+            if excl(c[ge - 1]) {
+                break;
+            }
+            if let Some(end) = tail(ge) {
+                return Some((gs, ge, end));
+            }
+            ge += 1;
+        }
+    }
+    None
+}
+
+/// `(?:열어서|열고|에다가|에다|에(?!서)|,)` + say_at — (무리 시작, 끝).
+fn find_say(c: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut p = 0;
     'outer: while p < c.len() {
@@ -130,29 +145,65 @@ fn find_say(c: &[char]) -> Vec<(usize, usize)> {
             if alt == "에" && q < c.len() && c[q] == '서' {
                 continue;
             }
-            let mut maxws = 0;
-            while q + maxws < c.len() && is_space(c[q + maxws]) {
-                maxws += 1;
-            }
-            for ws in (0..=maxws).rev() {
-                let gs = q + ws;
-                let mut ge = gs + 1;
-                while ge <= c.len() {
-                    if excl(c[ge - 1]) {
-                        break;
-                    }
-                    if let Some(end) = tail(ge) {
-                        out.push((gs, ge));
-                        p = end.max(p + 1);
-                        continue 'outer;
-                    }
-                    ge += 1;
-                }
+            if let Some((gs, ge, end)) = say_at(c, q) {
+                out.push((gs, ge));
+                p = end.max(p + 1);
+                continue 'outer;
             }
         }
         p += 1;
     }
     out
+}
+
+/// `^\s*([^「」"'\n]+?)\s*(?:이렇게\s*)?(?:적어|써|입력해|넣어)(?:\s*(?:줘|주세요|줄래))?[\s.!?~]*$` — (무리 시작, 끝).
+fn bare_at(c: &[char]) -> Option<(usize, usize)> {
+    let sp = |k: usize| -> usize {
+        let mut k = k;
+        while k < c.len() && is_space(c[k]) {
+            k += 1;
+        }
+        k
+    };
+    let end_ok = |k: usize| -> bool { c[k..].iter().all(|&x| is_space(x) || matches!(x, '.' | '!' | '?' | '~')) };
+    let verb_tail = |k: usize| -> bool {
+        for v in ["적어", "써", "입력해", "넣어"] {
+            if starts(c, k, v) {
+                let k1 = k + v.chars().count();
+                let k2 = sp(k1);
+                for t in ["줘", "주세요", "줄래"] {
+                    if starts(c, k2, t) && end_ok(k2 + t.chars().count()) {
+                        return true;
+                    }
+                }
+                if end_ok(k1) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let rest = |at: usize| -> bool {
+        let k = sp(at);
+        if starts(c, k, "이렇게") && verb_tail(sp(k + 3)) {
+            return true;
+        }
+        verb_tail(k)
+    };
+    let maxws = sp(0);
+    for ws in (0..=maxws).rev() {
+        let mut ge = ws + 1;
+        while ge <= c.len() {
+            if matches!(c[ge - 1], '「' | '」' | '"' | '\'' | '\n') {
+                break;
+            }
+            if rest(ge) {
+                return Some((ws, ge));
+            }
+            ge += 1;
+        }
+    }
+    None
 }
 
 /// `[를을]\s*「?([^\s」]+?)」?\s*(?:으로|로)\s*바꿔` — (무리 시작, 끝).
@@ -278,82 +329,11 @@ fn find_nums(c: &[char]) -> Vec<String> {
     out
 }
 
-const PH_SUFFIX: &[&str] = &["입력칸", "칸", "창", "탭"];
-const PH_PART: &[&str] = &["에서", "에다가", "에다", "에", "의", "으로", "로"];
-
-/// `((?:[가-힣]+\s)?[가-힣]*(?:입력칸|칸|창|탭))(에서|에다가|에다|에|의|으로|로)` — (구 글, 조사, 무리1 시작, 무리2 끝).
-fn find_phrases(c: &[char]) -> Vec<(String, String, usize, usize)> {
-    let try_q = |p: usize, q: usize| -> Option<(String, String, usize, usize)> {
-        let mut s = q;
-        while s < c.len() && is_hangul(c[s]) {
-            s += 1;
-        }
-        for k in (q..=s).rev() {
-            for suf in PH_SUFFIX {
-                if starts(c, k, suf) {
-                    let m = k + suf.chars().count();
-                    for part in PH_PART {
-                        if starts(c, m, part) {
-                            return Some((st(&c[p..m]), part.to_string(), p, m + part.chars().count()));
-                        }
-                    }
-                }
-            }
-        }
-        None
-    };
-    let mut out = Vec::new();
-    let mut p = 0;
-    while p < c.len() {
-        let mut hit = None;
-        if is_hangul(c[p]) {
-            let mut r = p;
-            while r < c.len() && is_hangul(c[r]) {
-                r += 1;
-            }
-            if r < c.len() && is_space(c[r]) {
-                hit = try_q(p, r + 1);
-            }
-        }
-        if hit.is_none() {
-            hit = try_q(p, p);
-        }
-        match hit {
-            Some(h) => {
-                p = h.3.max(p + 1);
-                out.push(h);
-            }
-            None => p += 1,
-        }
-    }
-    out
-}
-
-/// `적|써|쓰|입력(?!칸)|넣|붙여|바꿔` — 시작 자리.
-fn find_verbs(c: &[char], from: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut p = from;
-    'o: while p < c.len() {
-        for alt in ["적", "써", "쓰", "입력", "넣", "붙여", "바꿔"] {
-            if starts(c, p, alt) {
-                let e = p + alt.chars().count();
-                if alt == "입력" && e < c.len() && c[e] == '칸' {
-                    continue;
-                }
-                out.push(p);
-                p = e;
-                continue 'o;
-            }
-        }
-        p += 1;
-    }
-    out
-}
-
 const PLACE_AFTER_Q: &[&str] = &["에서", "에다가", "에다", "에", "으로", "의"];
-const READ: &[&str] = &["읽어", "읽고", "찾아", "찾고", "보고", "봐서", "가져", "옮겨", "옮기", "복사"];
-const DEICTIC: &[&str] = &["이", "지금", "열린", "앞", "맨앞", "이번", "그", "문서"];
+const PLACE_CHUNK: &[&str] = &["에서", "에다가", "에다", "에"];
 const ADJ_RAN: &[&str] = &["파란", "노란", "빨간", "동그란", "커다란", "기다란"];
+const PART: &[&str] = &["에서", "에다가", "에다", "에게", "에", "으로", "로", "은", "는", "이", "가", "을", "를", "의", "도", "만"];
+const FIELD_END: &[char] = &['칸', '란', '창', '탭'];
 
 /// 따옴표 바로 뒤(공백 건넘)가 자리 조사인 따옴표 = 칸 이름 후보 — (온 매치 시작, 끝, 무리 시작, 끝).
 fn quoted_fields(c: &[char]) -> Vec<(usize, usize, usize, usize)> {
@@ -367,6 +347,11 @@ fn quoted_fields(c: &[char]) -> Vec<(usize, usize, usize, usize)> {
             PLACE_AFTER_Q.iter().any(|p| starts(c, k, p))
         })
         .collect()
+}
+
+fn value_quotes(c: &[char]) -> Vec<(usize, usize, usize, usize)> {
+    let qf = quoted_fields(c);
+    find_quotes(c).into_iter().filter(|q| !qf.iter().any(|f| f.0 == q.0 && f.1 == q.1)).collect()
 }
 
 /// 한글·숫자 낱말 토막(`[가-힣0-9]+`).
@@ -386,11 +371,65 @@ fn tokens(c: &[char]) -> Vec<C> {
     toks
 }
 
+fn strip_part(tok: &[char]) -> C {
+    for i in 0..tok.len() {
+        if PART.contains(&st(&tok[i..]).as_str()) {
+            return tok[..i].to_vec();
+        }
+    }
+    tok.to_vec()
+}
+
+/// 낱말 토막 중 칸 낱말 — 「…창」 이 실제 창 제목(앞 낱말 최대 셋과 이어 붙여 같음)이면 창 이름이라 뺌 · 「란」 꾸밈말 뺌.
+fn words_fields(toks: &[C], win_titles: &[&str]) -> Vec<String> {
+    let titles: std::collections::HashSet<String> = win_titles.iter().map(|t| norm(t)).filter(|t| !t.is_empty()).collect();
+    let mut out = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let w = strip_part(tok);
+        let ws = st(&w);
+        let Some(&last) = w.last() else { continue };
+        if !FIELD_END.contains(&last) {
+            continue;
+        }
+        if last == '란' && ADJ_RAN.contains(&ws.as_str()) {
+            continue;
+        }
+        if last == '창' && !titles.is_empty() {
+            let stem = st(&w[..w.len() - 1]);
+            if (i.saturating_sub(3)..=i).any(|j| titles.contains(&norm(&(toks[j..i].iter().map(|t| st(t)).collect::<String>() + &stem)))) {
+                continue;
+            }
+        }
+        out.push(ws);
+    }
+    out
+}
+
+/// ㉮·㉯ 의 X 로 받아도 되는가 — 칸 낱말·자리 조사 덩어리 없음.
+fn clean_x(x: &[char]) -> bool {
+    let toks = tokens(x);
+    words_fields(&toks, &[]).is_empty() && !toks.iter().any(|t| PLACE_CHUNK.iter().any(|p| st(t).ends_with(p)))
+}
+
 fn spans(c: &[char]) -> Vec<(usize, usize)> {
-    let qf: Vec<(usize, usize)> = quoted_fields(c).iter().map(|q| (q.0, q.1)).collect();
-    let mut out: Vec<(usize, usize)> = find_quotes(c).into_iter().filter(|q| !qf.contains(&(q.0, q.1))).map(|q| (q.2, q.3)).collect();
-    out.extend(find_say(c).into_iter().filter(|&(a, b)| words_fields(&tokens(&c[a..b]), &[]).is_empty()));
+    let mut out: Vec<(usize, usize)> = value_quotes(c).into_iter().map(|q| (q.2, q.3)).collect();
+    let say = find_say(c);
+    out.extend(say.iter().copied().filter(|&(a, b)| words_fields(&tokens(&c[a..b]), &[]).is_empty()));
+    if say.is_empty() {
+        if let Some((a, b, _)) = say_at(c, 0) {
+            if clean_x(&c[a..b]) {
+                out.push((a, b));
+            }
+        }
+    }
     out.extend(find_to(c));
+    if out.is_empty() {
+        if let Some((a, b)) = bare_at(c) {
+            if clean_x(&c[a..b]) && !st(&c[a..b]).ends_with("라고") {
+                out.push((a, b));
+            }
+        }
+    }
     out
 }
 
@@ -406,145 +445,146 @@ pub fn values(cmd: &str) -> Vec<String> {
     uniq(out)
 }
 
-/// 줄 찾기 열쇠(이름표) — 쓰기 값 아님.
+/// 줄 찾기 열쇠(숫자 붙은 이름표) — 쓰기 값 아님.
 pub fn lookup_tags(cmd: &str) -> Vec<String> {
     uniq(find_tags(&chars(cmd)).into_iter().map(|t| t.2 + &t.3).collect())
 }
 
-fn phrases_masked(c: &[char]) -> (C, Vec<(String, String, usize, usize)>) {
-    let qr: Vec<(usize, usize)> = find_quotes(c).iter().map(|q| (q.0, q.1)).collect();
-    let m = mask(c, &qr);
-    let ph = find_phrases(&m);
-    (m, ph)
+fn trim_py(c: &[char]) -> &[char] {
+    let a = c.iter().position(|&x| !is_space(x)).unwrap_or(c.len());
+    let b = c.iter().rposition(|&x| !is_space(x)).map_or(a, |i| i + 1);
+    &c[a..b.max(a)]
 }
 
-/// 출처 꼴 = 「…에서」 중 그 뒤 첫 쓰기 동사 전에 읽기 동사가 있는 것(값 구간 안 글은 동사로 안 셈).
-fn src_phrases(c: &[char]) -> Vec<(String, String, usize, usize)> {
-    let (m, ph) = phrases_masked(c);
-    let vm = mask(&m, &spans(c));
-    ph.into_iter()
-        .filter(|x| {
-            if x.1 != "에서" {
-                return false;
+/// 화면 줄 하나 → (이름, 값): ① 「이름 : 값」(가르개 : · 탭 · = · |) ② 머리 이름표 + 값(「품목-17 35623」) · 아니면 None.
+pub fn row_of(line: &str) -> Option<(String, String)> {
+    let lc = chars(line);
+    let t = trim_py(&lc);
+    if let Some(s0) = t.iter().position(|&x| matches!(x, ':' | '\t' | '=' | '|')) {
+        if s0 > 0 {
+            let g2 = trim_py(&t[s0 + 1..]);
+            if !g2.is_empty() && !t[s0 + 1..].contains(&'\n') {
+                return Some((st(trim_py(&t[..s0])), st(g2)));
             }
-            let end = find_verbs(&vm, x.3).first().copied().unwrap_or(vm.len());
-            (x.3..end).any(|i| READ.iter().any(|r| starts(&vm, i, r) && i + r.chars().count() <= end))
-        })
-        .collect()
-}
-
-/// 읽기 출처.
-pub fn sources(cmd: &str) -> Vec<String> {
-    uniq(src_phrases(&chars(cmd)).into_iter().map(|x| x.0).collect())
-}
-
-/// 쓰기 대상(쓰기 동사에 묶인 「에」 꼴 · 출처 뺌).
-pub fn targets(cmd: &str) -> Vec<String> {
-    let c = chars(cmd);
-    let (m, ph) = phrases_masked(&c);
-    let to: Vec<_> = ph.iter().filter(|x| matches!(x.1.as_str(), "에" | "에다" | "에다가")).collect();
-    let verbs = find_verbs(&m, 0);
-    let mut bound: Vec<String> = Vec::new();
-    for v in &verbs {
-        if let Some(x) = to.iter().filter(|x| x.3 <= *v).last() {
-            bound.push(x.0.clone());
         }
     }
-    if verbs.is_empty() {
-        bound = to.iter().map(|x| x.0.clone()).collect();
+    // ^([가-힣]+(?:-|\s)?[0-9]+)\s+(.+)$
+    let mut r = 0;
+    while r < t.len() && is_hangul(t[r]) {
+        r += 1;
     }
-    let src: std::collections::HashSet<String> = sources(cmd).iter().map(|s| norm(s)).collect();
-    uniq(bound.into_iter().filter(|t| !src.contains(&norm(t))).collect())
-}
-
-const PART: &[&str] = &["에서", "에다가", "에다", "에게", "에", "으로", "로", "은", "는", "이", "가", "을", "를", "의", "도", "만"];
-const FIELD_END: &[char] = &['칸', '란', '창', '탭'];
-
-fn strip_part(tok: &[char]) -> C {
-    for i in 0..tok.len() {
-        let rest = st(&tok[i..]);
-        if PART.contains(&rest.as_str()) {
-            return tok[..i].to_vec();
+    if r == 0 {
+        return None;
+    }
+    let mut seps = Vec::new();
+    if r < t.len() && (t[r] == '-' || is_space(t[r])) {
+        seps.push(r + 1);
+    }
+    seps.push(r);
+    for d in seps {
+        let mut e = d;
+        while e < t.len() && is_digit(t[e]) {
+            e += 1;
+        }
+        if e == d || e >= t.len() || !is_space(t[e]) {
+            continue;
+        }
+        let mut k = e;
+        while k < t.len() && is_space(t[k]) {
+            k += 1;
+        }
+        if k < t.len() && !t[k..].contains(&'\n') {
+            return Some((st(&t[..e]), st(trim_py(&t[k..]))));
         }
     }
-    tok.to_vec()
+    None
 }
 
-/// 명령의 칸 낱말(조사 무관) — 값 구간 안과 출처 꼴은 빼고 · 따옴표로 쓴 칸 이름 후보는 넣음.
+fn words(c: &[char]) -> Vec<C> {
+    let mut out: Vec<C> = Vec::new();
+    let mut cur: C = Vec::new();
+    for &x in c {
+        if is_hangul(x) || x.is_ascii_alphanumeric() || x == '-' {
+            cur.push(x);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 화면 줄 이름이 명령에 낱말 그대로 나오는가(정규화 · 앞뒤 낱말 경계 · 마지막 낱말 끝 조사 허용) · 이름표는 「품목-17」=「품목 17」.
+fn name_in(name: &str, cmd: &str) -> bool {
+    let nc = chars(name);
+    let nt = trim_py(&nc);
+    let full_tag = find_tags(nt).first().is_some_and(|t| t.0 == 0 && t.1 == nt.len());
+    if full_tag && lookup_tags(cmd).iter().any(|t| norm(t) == norm(name)) {
+        return true;
+    }
+    let nw: Vec<String> = words(&nc).iter().map(|w| norm(&st(w))).collect();
+    let cw = words(&chars(cmd));
+    let k = nw.len();
+    if k == 0 || nw.iter().any(|w| w.is_empty()) || cw.len() < k {
+        return false;
+    }
+    (0..=cw.len() - k).any(|i| {
+        let seg = &cw[i..i + k];
+        seg[..k - 1].iter().zip(&nw[..k - 1]).all(|(a, b)| norm(&st(a)) == *b) && (norm(&st(&seg[k - 1])) == nw[k - 1] || norm(&st(&strip_part(&seg[k - 1]))) == nw[k - 1])
+    })
+}
+
+/// 쓸 글이 맞는가 — "value" · "row:<이름>" · None. rows = 화면 줄 (이름, 값) · 같은 이름 둘 이상 = 그 이름 안 씀.
+pub fn value_ok(lit: &str, cmd: &str, rows: &[(&str, &str)]) -> Option<String> {
+    let nl = norm(lit);
+    if values(cmd).iter().any(|v| norm(v) == nl) && value_quotes(&chars(cmd)).len() < 2 {
+        return Some("value".into());
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<(&str, &str)>> = std::collections::HashMap::new();
+    for &(n, v) in rows {
+        let k = norm(n);
+        if !groups.contains_key(&k) {
+            order.push(k.clone());
+        }
+        groups.entry(k).or_default().push((n, v));
+    }
+    for k in order {
+        let g = &groups[&k];
+        if g.len() != 1 {
+            continue;
+        }
+        let (n, v) = g[0];
+        if name_in(n, cmd) && norm(v) == nl {
+            return Some(format!("row:{n}"));
+        }
+    }
+    None
+}
+
+/// 명령의 칸 낱말(조사 무관) — 값 구간 안 글은 빼고 · 따옴표로 쓴 칸 이름 후보는 넣음.
 pub fn field_words(cmd: &str, win_titles: &[&str]) -> Vec<String> {
     let c = chars(cmd);
+    let qf = quoted_fields(&c);
     let m = mask(&c, &spans(&c));
-    let src: Vec<(usize, usize)> = src_phrases(&c).iter().map(|x| (x.2, x.3)).collect();
-    let m = mask(&m, &src);
-    let mut out: Vec<String> = quoted_fields(&c).iter().map(|q| st(&c[q.2..q.3])).collect();
+    let m = mask(&m, &qf.iter().map(|q| (q.0, q.1)).collect::<Vec<_>>());
+    let mut out: Vec<String> = qf.iter().map(|q| st(&c[q.2..q.3])).collect();
     out.extend(words_fields(&tokens(&m), win_titles));
     out
 }
 
-fn words_fields(toks: &[C], win_titles: &[&str]) -> Vec<String> {
-    let titles: std::collections::HashSet<String> = win_titles.iter().map(|t| norm(t)).filter(|t| !t.is_empty()).collect();
-    let mut out = Vec::new();
-    for (i, tok) in toks.iter().enumerate() {
-        let w = strip_part(tok);
-        let ws = st(&w);
-        if !w.last().is_some_and(|x| FIELD_END.contains(x)) {
-            continue;
-        }
-        if *w.last().unwrap() == '란' && ADJ_RAN.contains(&ws.as_str()) {
-            continue;
-        }
-        if *w.last().unwrap() == '창' {
-            if w.len() == 1 && i > 0 && (DEICTIC.contains(&st(&toks[i - 1]).as_str()) || DEICTIC.contains(&st(&strip_part(&toks[i - 1])).as_str())) {
-                continue;
-            }
-            let mut cands = vec![norm(&ws), norm(&st(&w[..w.len() - 1]))];
-            if i > 0 {
-                cands.push(norm(&st(&toks[i - 1])));
-                cands.push(norm(&(st(&toks[i - 1]) + &ws)));
-                if w.len() == 1 {
-                    cands.push(norm(&st(&strip_part(&toks[i - 1]))));
-                }
-            }
-            if cands.iter().any(|x| titles.contains(x)) {
-                continue;
-            }
-        }
-        out.push(ws);
-    }
-    out
-}
-
-/// 쓸 글이 맞는가 — "value"(뽑은 값과 같음) · "row:<이름표>"(그 줄의 화면 값과 같음) · None.
-pub fn value_ok(lit: &str, cmd: &str, rows: &[(&str, &str)]) -> Option<String> {
-    let nl = norm(lit);
-    if values(cmd).iter().any(|v| norm(v) == nl) {
-        return Some("value".into());
-    }
-    let tags: std::collections::HashSet<String> = lookup_tags(cmd).iter().map(|t| norm(t)).collect();
-    for (tag, val) in rows {
-        if tags.contains(&norm(tag)) && norm(val) == nl {
-            return Some(format!("row:{tag}"));
-        }
-    }
-    None
-}
-
-/// 계획이 고른 칸이 맞는가 — "named" · "sole" · None. 묶인 (창 번호, 요소 이름)·계획 창 = 필수(묶음 없는 판은 두지 않는다).
+/// 제품 진입(1a) — 묶인 (창 번호, 요소 이름)·계획 창 필수 · 칸 이름은 받지 않음: 칸 낱말이 하나라도 있으면 None(카드) · 없으면 "sole".
 pub fn target_ok(label: &str, cmd: &str, writable: (&str, &str), plan_win: &str, win_titles: &[&str]) -> Option<&'static str> {
-    let nl = norm(label);
-    if plan_win != writable.0 || nl != norm(writable.1) {
+    if plan_win != writable.0 || norm(label) != norm(writable.1) {
         return None;
-    }
-    if sources(cmd).iter().any(|s| norm(s) == nl) {
-        return None;
-    }
-    if targets(cmd).iter().any(|t| norm(t) == nl) {
-        return Some("named");
     }
     if field_words(cmd, win_titles).is_empty() {
-        return Some("sole");
+        Some("sole")
+    } else {
+        None
     }
-    None
 }
 
 #[cfg(test)]
@@ -563,6 +603,8 @@ mod parity {
         let d: Value = serde_json::from_str(include_str!("../testdata/screen1a_extract_parity.json")).unwrap();
         let rows_own: Vec<(String, String)> = d["rows"].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into())).collect();
         let rows: Vec<(&str, &str)> = rows_own.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let rows2_own: Vec<(String, String)> = d["rows2"].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into())).collect();
+        let rows2: Vec<(&str, &str)> = rows2_own.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let cases = d["cases"].as_array().unwrap();
         assert!(cases.len() >= 300, "자료가 너무 적다: {}", cases.len());
         let mut bad = Vec::new();
@@ -579,11 +621,11 @@ mod parity {
             };
             chk("values", format!("{:?}", values(cmd)), format!("{:?}", sv(&k["values"])));
             chk("tags", format!("{:?}", lookup_tags(cmd)), format!("{:?}", sv(&k["tags"])));
-            chk("targets", format!("{:?}", targets(cmd)), format!("{:?}", sv(&k["targets"])));
-            chk("sources", format!("{:?}", sources(cmd)), format!("{:?}", sv(&k["sources"])));
+            chk("row_of", format!("{:?}", row_of(cmd)), format!("{:?}", k["row_of"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_str().unwrap().to_string()))));
             chk("fields", format!("{:?}", field_words(cmd, &titles)), format!("{:?}", sv(&k["fields"])));
             chk("norm", norm(cmd), k["norm"].as_str().unwrap().to_string());
             chk("value_ok", format!("{:?}", value_ok(lit, cmd, &rows)), format!("{:?}", k["value_ok"].as_str().map(|s| s.to_string())));
+            chk("value_ok2", format!("{:?}", value_ok(lit, cmd, &rows2)), format!("{:?}", k["value_ok2"].as_str().map(|s| s.to_string())));
             let t = match k["writable"].as_array() {
                 Some(w) => target_ok(label, cmd, (w[0].as_str().unwrap(), w[1].as_str().unwrap()), k["plan_win"].as_str().unwrap(), &titles),
                 None => None, // 묶음 없는 부름은 제품에 없다 — 파이썬도 None

@@ -6,6 +6,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 spec = importlib.util.spec_from_file_location("extract_ref", os.path.join(ROOT, "src/screen1a/extract_ref.py"))
 X = importlib.util.module_from_spec(spec); spec.loader.exec_module(X)
 OUT = os.path.join(ROOT, "src/testdata/screen1a_extract_parity.json")
+ROWS2 = [["담당자", "김철수"], ["담당", "이영희"], ["품목 17", "9"], ["품목-17", "35623"], ["주소", "서울"], ["주소", "부산"], ["오늘 날짜", "2026-12-19"], ["가나다", "가나다"]]
 ROWS = [[f"품목-{i:02d}", str((i * 7919) % 100000 + 1000)] for i in range(1, 41)]
 CMDS = [
     "편집 창의 메모 입력칸에 「주일 예배 준비 확인 123」 을 입력하라.", "편집 창 메모 입력칸에 주일 예배 준비 확인 123이라고 적어 줘",
@@ -23,6 +24,9 @@ CMDS = [
     "「제목 칸」에 「가나다」 적어", "「제목 칸」 으로 「가나다」 넣어", "제목 칸에서 「가나다」 라고 고쳐 적어", "새 문서에, 제목 칸 가나다라고 적어", "제목 칸에서 보기 좋게 「가나다」 적어",
     "제목 칸에서 「읽어」 라고 적어", "검색 창에 「가나다」 적어", "비고란 「가나다」 적어", "제목란에 「가나다」 적어", "새 문서에 「가나다」 를 적어", "이 창에 「가나다」 적어", "지금 창에 「가나다」 적어",
     "새 문서 창에 「가나다」 적어", "파란 글씨로 「가나다」 적어", "새 문서에 가나다라고 적어", "원본 입력칸에서 값을 읽어 「새 값」 이라고 적어", "「가나다」 쓰고 17도 적어", "17이라고 적어", "새 문서에 35623 입력해",
+    "주일 예배라고 적어", "무제 2 창에서 가져온 값이라고 적어", "메모장 열어서 가나다라고 적어", "가나다 적어", "주일 예배 써 줘", "가나다 이렇게 써", "제목 칸 가나다 적어",
+    "새 문서에 가나다 적어", "가나다 적어 두고 저장해", "오늘 날짜 적어", "「가」 「나」 적어", "담당자 이름 찾아서 적어", "담당자를 찾아 적어", "담당자 적어", "무제 2 창에서 품목-17 찾아 적어",
+    "무제 4 창에서 품목-17 찾아 적어", "담당자: 김철수", "품목-17 35623", "메모만", "  이름 \t 값  ", "a|b", ":x", "품목 17   값 둘", "가나다 써줘요", "가나다 적어!!", "  가나다 넣어 주세요 ~", "가나다라고 적어 줘",
     "열고 열어서 에다가 에다 에서 ,가나다 라고 써", "탭에 탭에서 칸으로 칸의 란은 창이", "가란에 「x」 적어", "입력칸입력칸에 x라고 입력해", "에서에서에 x라고 쓰",
 ]
 import random
@@ -32,18 +36,18 @@ FRAG = ["메모", "입력칸", "칸", "창", "탭", "란", "에", "에서", "에
 RAND = ["".join(_R.choice(FRAG) for _ in range(_R.randint(1, 14))) for _ in range(600)]
 CASES = [  # (명령, 칸, 쓸 글, writable(창,요소) 또는 None, 계획 창, 창 제목들)
     (c, lab, lit, w, pw, ti) for c in CMDS
-    for (lab, lit, w, pw, ti) in [("메모 입력칸", "123", None, None, []), ("본문", "가나다", ["W1", "본문"], "W1", ["무제"]), ("본문", "35623", ["W1", "본문"], "W2", []),
-                                  ("메모 입력칸", "주일 예배 준비 확인 123", ["W1", "메모 입력칸"], "W1", [""]), ("대상 입력칸", "새 값", None, None, [])]
+    for (lab, lit, w, pw, ti) in [("메모 입력칸", "123", None, None, []), ("본문", "가나다", ["W1", "본문"], "W1", ["무제", "무제 2", "표"]), ("본문", "35623", ["W1", "본문"], "W2", []),
+                                  ("메모 입력칸", "주일 예배 준비 확인 123", ["W1", "메모 입력칸"], "W1", [""]), ("대상 입력칸", "새 값", None, None, []), ("본문", "김철수", ["W1", "본문"], "W1", [])]
 ]
-CONF = [("메모 입력칸", "123", ["W1", "메모 입력칸"], "W1", []), ("본문", "가나다", ["W1", "본문"], "W1", ["무제"]), ("본문", "17", ["W1", "본문"], "W1", ["문서"])]
+CONF = [("메모 입력칸", "123", ["W1", "메모 입력칸"], "W1", []), ("본문", "가나다", ["W1", "본문"], "W1", ["무제", "무제 2"]), ("본문", "17", ["W1", "본문"], "W1", ["문서"])]
 CASES += [(c,) + CONF[i % len(CONF)] for i, c in enumerate(RAND)]
 def run():
     out = []
     for c, lab, lit, w, pw, ti in CASES:
         out.append(dict(cmd=c, label=lab, lit=lit, writable=w, plan_win=pw, titles=ti,
-                        values=X.values(c), tags=X.lookup_tags(c), targets=X.targets(c), sources=X.sources(c), fields=X.field_words(c, ti), norm=X.N(c),
-                        value_ok=X.value_ok(lit, c, dict(ROWS)), target_ok=X.target_ok(lab, c, tuple(w) if w else None, pw, ti)))
-    return dict(rows=ROWS, cases=out)
+                        values=X.values(c), tags=X.lookup_tags(c), fields=X.field_words(c, ti), norm=X.N(c), row_of=X.row_of(c),
+                        value_ok=X.value_ok(lit, c, ROWS), value_ok2=X.value_ok(lit, c, ROWS2), target_ok=X.target_ok(lab, c, tuple(w) if w else None, pw, ti)))
+    return dict(rows=ROWS, rows2=ROWS2, cases=out)
 if __name__ == "__main__":
     d = json.dumps(run(), ensure_ascii=False, indent=0, sort_keys=True) + "\n"
     if "--check" in sys.argv:

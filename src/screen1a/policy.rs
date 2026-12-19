@@ -48,29 +48,6 @@ pub fn has_control(s: &str) -> bool {
     s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-/// 줄 하나에서 (이름표, 값) — 줄 머리가 이름표(「품목-17」·「품목 17」)이고 뒤에 값이 있을 때만.
-pub fn row_of(line: &str) -> Option<(String, String)> {
-    let t = line.trim_start();
-    let tags = extract::lookup_tags(t);
-    let first = tags.first()?;
-    // 이름표가 줄 머리에서 시작해야 한다(정규화 앞부분 비교)
-    let head: String = t.chars().take_while(|c| !matches!(c, ':' | '\t' | '=' | '|')).collect();
-    let mut words = head.split_whitespace();
-    let w1 = words.next()?;
-    let tag_head = if extract::norm(w1) == extract::norm(first) { w1.to_string() } else {
-        let w2 = words.next()?;
-        if extract::norm(&format!("{w1}{w2}")) != extract::norm(first) {
-            return None;
-        }
-        format!("{w1} {w2}")
-    };
-    let rest = t[tag_head.len()..].trim_start_matches([' ', '\t', ':', '=', '|']).trim();
-    if rest.is_empty() {
-        return None;
-    }
-    Some((first.clone(), rest.to_string()))
-}
-
 /// 명령에서 「화면:」 머리를 뗀 본문.
 pub fn strip_prefix(input: &str) -> Option<&str> {
     let t = input.trim_start();
@@ -93,7 +70,7 @@ pub fn check(cmd: &str, plan_text: &str, bound: &str, wins: &[ReadWin]) -> Verdi
         return Stop("걸음이 너무 많아요 — 아무것도 하지 않았어요.".into());
     }
     let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
-    let rows_own: Vec<(String, String)> = wins.iter().filter(|w| w.id != bound).flat_map(|w| w.lines.iter().filter_map(|l| row_of(l))).collect();
+    let rows_own: Vec<(String, String)> = wins.iter().filter(|w| w.id != bound).flat_map(|w| w.lines.iter().filter_map(|l| extract::row_of(l))).collect();
     let rows: Vec<(&str, &str)> = rows_own.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut texts = Vec::new();
     for s in &plan.steps {
@@ -175,13 +152,7 @@ mod tests {
     #[test]
     fn named_other_field_goes_to_card() {
         assert!(matches!(check("제목 칸에 「가나다」 적어", &plan("W1", BODY, "가나다"), "W1", &wins()), Verdict::Card { .. }));
-    }
-    #[test]
-    fn row_parse() {
-        assert_eq!(row_of("품목-17: 35623"), Some(("품목17".into(), "35623".into())));
-        assert_eq!(row_of("  품목 17\t35,623원"), Some(("품목17".into(), "35,623원".into())));
-        assert_eq!(row_of("메모 품목-17 35623"), None);
-        assert_eq!(row_of("품목-17"), None);
+        assert!(matches!(check("「가」 「나」 적어", &plan("W1", BODY, "가"), "W1", &wins()), Verdict::Card { .. }), "따옴표 값 둘 = 카드");
     }
     #[test]
     fn prefix() {

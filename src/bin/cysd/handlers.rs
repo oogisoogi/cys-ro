@@ -14038,7 +14038,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(&id, "acl_denied", &e));
             }
             let release = params.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
-            let fire_id = param_str(&params, "fire_id").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+            let mut fire_id = param_str(&params, "fire_id").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
             // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0) 한 관문 — 점유 락을 잡기 전에(판정이 파일을 읽는다).
             if !release {
                 let requester = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
@@ -14047,6 +14047,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     crate::cycle_guarantor::claim_gate(daemon, &surface, requester, delegated)
                 {
                     return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": claim, "gate": gate, "fire_id": fire_id})));
+                }
+                // 통보 번호는 데몬이 고른다(5-0 (2) ㉠㉡) — 새 길이 --fire 없이 왔으면 지금 풀리지 않은 통보를 점유에 채운다(그 순환이 끝나면
+                //   그 통보가 풀린다). 기존 길은 지금 그대로(재기만 — 바꾸지 않는다).
+                if fire_id.is_none() && requester == Some(sid) && crate::knobs::cycle_gate_enabled() {
+                    let g = surface.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.seq > g.resolved_through {
+                        fire_id = Some(format!("{}:{}:{}", daemon.started_at as u64, sid, g.seq));
+                    }
                 }
             }
             // 표시 시각은 벽시계 · 상한 판정은 데몬 단조 초(게이트 수정 1회차 R1R3-1·R4W-1).
@@ -21663,6 +21671,17 @@ mod tests {
         let selfseat = v7_pane(&daemon, "master", me); // bind_caller = 이 pid → 그 좌석(좌석 자신의 1콜)
         let r = claim(selfseat.id);
         assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("stale"), json!("self_sync_denied")), "{r}");
+        // 새 길(cso 위임 자식 · 사람 있음 판정 밖) + 산 통보 + --fire 없음 = 점유에 지금 통보 번호를 채운다
+        cso.ctx_loop_guard.lock().unwrap().seq = 3;
+        cso.ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 72, 60);
+        daemon.delegated_callers.lock().unwrap().insert(me, cso.id);
+        daemon.caller_cache.lock().unwrap().clear();
+        let r = claim(cso.id);
+        assert_eq!(r["claim"], json!("claimed"), "{r}");
+        let want = format!("{}:{}:3", daemon.started_at as u64, cso.id);
+        assert_eq!(r["fire_id"], json!(want), "{r}");
+        assert_eq!(cso.cycle_claim.lock().unwrap().as_ref().and_then(|c| c.fire_id.clone()), Some(want));
+        daemon.delegated_callers.lock().unwrap().remove(&me);
         d12_cleanup(&daemon, &dir);
     }
 

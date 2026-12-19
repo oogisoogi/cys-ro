@@ -10939,9 +10939,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": null
 },
 {
@@ -10961,9 +10959,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -10982,9 +10978,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -11005,9 +10999,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": [
 "W1",
 "메모 입력칸"
@@ -11026,9 +11018,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": null
 },
 {
@@ -11044,9 +11034,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": "row:담당자",
-"values": [
-"담당자 이름 찾아서"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13499,9 +13487,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": null
 },
 {
@@ -13521,9 +13507,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13542,9 +13526,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13565,9 +13547,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": [
 "W1",
 "메모 입력칸"
@@ -13586,9 +13566,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": null
 },
 {
@@ -13604,9 +13582,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"주일 예배 준비"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13625,9 +13601,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": null
 },
 {
@@ -13647,9 +13621,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13668,9 +13640,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"
@@ -13691,9 +13661,7 @@
 ],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": [
 "W1",
 "메모 입력칸"
@@ -13712,9 +13680,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": null
 },
 {
@@ -13730,9 +13696,7 @@
 "titles": [],
 "value_ok": null,
 "value_ok2": null,
-"values": [
-"회의는 취소됨"
-],
+"values": [],
 "writable": [
 "W1",
 "본문"

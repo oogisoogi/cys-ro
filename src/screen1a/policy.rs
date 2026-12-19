@@ -84,7 +84,7 @@ pub fn check(cmd: &str, plan_text: &str, bound: &str, wins: &[ReadWin]) -> Verdi
             return Card { where_, what: s.text.clone(), why: "넣을 곳을 명령에서 확정하지 못했어요" };
         }
         if extract::value_ok(&s.text, cmd, &rows).is_none() {
-            return Card { where_, what: s.text.clone(), why: "넣을 글을 명령에서 확정하지 못했어요" };
+            return Card { where_, what: s.text.clone(), why: "넣을 글을 명령에서 확정하지 못했어요 · 따옴표로 묶어 말하면 바로 적습니다" };
         }
         texts.push(s.text.clone());
     }

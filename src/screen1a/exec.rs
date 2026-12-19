@@ -344,7 +344,7 @@ pub fn precheck(pid: i32, win_no: u32) -> Result<(El, El, String), String> {
     }
 }
 
-/// 명령이 출처 창을 읽어야만 하는 꼴 = 쓰기 값 후보 없음 ∧ 줄 찾기 열쇠 있음(「X 창에서 품목-17 찾아 적어」). 뽑기 규칙(얼림 3)의 공개 함수만 씀.
+/// 명령이 출처 창을 읽어야만 하는 꼴 = 쓰기 값 후보 없음 ∧ 줄 찾기 열쇠 있음(「X 창에서 품목-17 찾아 적어」). 뽑기 규칙의 공개 함수만 씀.
 fn needs_source(cmd: &str) -> bool {
     super::extract::values(cmd).is_empty() && !super::extract::lookup_tags(cmd).is_empty()
 }

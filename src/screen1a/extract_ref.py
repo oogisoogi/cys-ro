@@ -2,7 +2,7 @@
 값(쓰기 후보 · 결정론):
 ⑴ 따옴표(「」·""·'') 안 글 전체 — 단 따옴표 바로 뒤(공백 건넘)가 자리 조사(에서·에다가·에다·에·으로·의)면 칸 이름 후보(값 아님)
 ⑵ 「X(이)라고 적어/써/쓰/입력」 의 X 전체(앞 경계 = 「열어서·열고·에다가·에다·에(서 아님)·,」 뒤) — 경계로 못 잡았으면 문장 머리부터(㉮)
-⑶ 「를/을 X(으)로 바꿔」 의 X ⑷ 「라고」 없는 「X 적어 / X 써 줘 / X 이렇게 써」 — 명령 처음부터 맨 끝 쓰기 동사 앞까지 전체가 X 일 때만(㉯) · 얼림 3: 그 X 가 두 낱말 이하 ∧ 서술 어미 없음이면 값 아님(가리키는 명사구 → 카드)
+⑶ 「를/을 X(으)로 바꿔」 의 X ⑷ 「라고」 없는 「X 적어 / X 써 줘 / X 이렇게 써」 — 명령 처음부터 맨 끝 쓰기 동사 앞까지 전체가 X 일 때만(㉯) · 얼림 4: 그 X 가 서술 어미(다·요·니다·세요)로 끝나는 온전한 문장일 때만 값(그 밖 = 카드)
 ⑵㉮·⑷ 의 X 안에 칸 낱말이나 자리 조사 덩어리(…에·…에다·…에다가·…에서)가 있으면 값 아님 · 경계 ⑵ 의 X 안에 칸 낱말이 있어도 값 아님.
 ⑸ 숫자 홀로 — 위 구간이 하나도 없을 때만(이름표에 붙은 숫자 제외).
 값 맞음(value_ok): 쓸 글 = 뽑은 값과 같음(정규화 뒤) · 단 따옴표 값이 둘 이상이면 값으로 맞히지 않음(㉰ — 카드) ·
@@ -59,12 +59,12 @@ def _clean_x(x):
     toks = _TOK.findall(x)
     return not _words_fields(toks) and not any(_PLACE_CHUNK.search(t) for t in toks)
 
-_PRED = ("다", "요", "니다", "세요", "함", "음", "됨", "임")
+_PRED = ("다", "요", "니다", "세요")
 
-def _short_noun(x):
-    """얼림 3: 「명령 전체 X」 로만 잡힌 X 가 두 낱말 이하 ∧ 서술 어미(마지막 낱말 끝 …다·요·니다·세요·함·음·됨·임) 없음 = 값을 가리키는 명사구 → 값 아님(카드)."""
+def _full_sentence(x):
+    """얼림 4(VERIFY-IMPL-1 M3 · 안전 0 쪽): 「명령 전체 X」 로만 잡힌 X 는 길이와 무관하게 마지막 낱말이 서술 어미(다·요·니다·세요)로 끝나는 온전한 문장일 때만 값."""
     w = x.split()
-    return len(w) <= 2 and not (w and w[-1].endswith(_PRED))
+    return bool(w) and w[-1].endswith(_PRED)
 
 def _quoted_fields(cmd):
     """따옴표 바로 뒤가 자리 조사인 따옴표 = 칸 이름 후보(값 아님) — [(시작, 끝, 글)]."""
@@ -87,7 +87,7 @@ def _spans(cmd):
         out.append((m.start(1), m.end(1), m.group(1)))
     if not out:
         m = _BARE.match(cmd)
-        if m and _clean_x(m.group(1)) and not m.group(1).endswith("라고") and not _short_noun(m.group(1)): out.append((m.start(1), m.end(1), m.group(1)))
+        if m and _clean_x(m.group(1)) and not m.group(1).endswith("라고") and _full_sentence(m.group(1)): out.append((m.start(1), m.end(1), m.group(1)))
     return out
 
 def values(cmd):

@@ -2375,6 +2375,9 @@ pub struct CycleClaim {
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · D30) 점유자 pid 의 시작 시각(`peer_start_time`) — 장부의 「점유를 쥔 순환 도구가 넣은 글」
     /// (`claim_holder`) 판정이 pid 재사용을 가르는 데에만 쓴다(만료 판정은 그대로 pid 만 본다 — 거기서 틀리면 늦어짐 쪽).
     pub start_time: Option<u64>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) g5) 이 점유가 새 길(요청 좌석 = 대상)인가 — 두 번째 판정(비우기 직전)이
+    /// 집행할지 재기만할지를 여기서 읽는다(호출자 사슬을 다시 걷지 않는다).
+    pub new_path: bool,
 }
 
 /// 사이클 점유 상한(초) — cycle-agent 한 사이클(단일 전체 시한 570초 · 약 9.5분)보다 넉넉하게. 넘긴 점유는 버린다(점유가 굳어 사이클이 영구히

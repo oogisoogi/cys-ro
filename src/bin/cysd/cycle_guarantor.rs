@@ -776,11 +776,11 @@ pub(crate) fn claim_gate(
 }
 
 /// 두 번째 — 비우기 바로 앞(`surface.quiesce` 켬 · `bind_owner`) · 대상이 master·ceo 일 때 ㉢ 만 다시 본다(설계 5-0 (4)).
-/// 새 길(요청 좌석 = 대상)은 거부 이유를 돌려주고(표지 안 켬 = 비우기 송신 0건) · 기존 길은 이벤트만 남기고 None.
+/// 새 길(점유 기록의 `new_path` — g5)은 거부 이유를 돌려주고(표지 안 켬 = 비우기 송신 0건) · 기존 길·길 모름(`path_unknown`)은 이벤트만 남기고 None.
 pub(crate) fn quiesce_gate(
     daemon: &std::sync::Arc<crate::state::Daemon>,
     s: &std::sync::Arc<crate::state::Surface>,
-    requester: Option<u64>,
+    new_path: Option<bool>,
 ) -> Option<&'static str> {
     if !crate::knobs::cycle_gate_enabled() || !presence_judged_seat(daemon, s.id) {
         return None;
@@ -796,14 +796,16 @@ pub(crate) fn quiesce_gate(
         Presence::Positive(_) => "held_human",
         Presence::Unjudged(_) => "held_unjudged",
     };
-    if requester == Some(s.id) {
+    if new_path == Some(true) {
         return Some(why);
     }
+    // 기존 길 또는 길을 못 읽음(g5 — 점유 없이 진행한 옛 CLI 등) = 재기만
     daemon.bus.publish(
         "cycle.gate_observed",
         "system",
         Some(s.id),
-        serde_json::json!({"surface_id": s.id, "would": "busy", "why": why, "path": "existing", "stage": "quiesce", "requester": requester}),
+        serde_json::json!({"surface_id": s.id, "would": "busy", "why": why, "stage": "quiesce",
+                           "path": if new_path.is_some() { "existing" } else { "path_unknown" }}),
     );
     None
 }

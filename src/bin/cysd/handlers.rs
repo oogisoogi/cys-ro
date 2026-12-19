@@ -13939,8 +13939,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let on = params.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
             // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문 — 순환 도구가 낸 켬(bind_owner)만 · 표지를 켜기 전에.
             if on && params.get("bind_owner").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let requester = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
-                if let Some(why) = crate::cycle_guarantor::quiesce_gate(daemon, &surface, requester) {
+                // g5 — 길은 점유 기록에서(그 점유를 쥔 이 호출자의 것일 때만) · 못 읽으면 None = 재기만 + path_unknown.
+                let path = surface
+                    .cycle_claim
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|c| c.pid.is_some() && c.pid == caller_pid)
+                    .map(|c| c.new_path);
+                if let Some(why) = crate::cycle_guarantor::quiesce_gate(daemon, &surface, path) {
                     return Reply::Single(err_response(
                         &id,
                         why,
@@ -14095,7 +14102,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "stale", "fire_id": fire_id})));
             }
             let start_time = caller_pid.and_then(crate::state::peer_start_time);
-            *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone(), start_time });
+            let new_path = caller_pid.and_then(|p| resolve_caller_surface(daemon, p)) == Some(sid);
+            *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone(), start_time, new_path });
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "claimed", "fire_id": fire_id})))
         }
 
@@ -21617,6 +21625,7 @@ mod tests {
             mono: crate::usage::ctx_guard_now(&daemon),
             fire_id: None,
             start_time: crate::state::peer_start_time(me),
+            new_path: false,
         });
         let master = fresh_master();
         send(Some(me), master.id, "CG 점유 흉내 보냄");
@@ -21703,20 +21712,35 @@ mod tests {
             r
         };
         let master = v7_pane(&daemon, "master", 999_670);
-        let cso = v7_pane(&daemon, "cso", 999_671);
-        daemon.delegated_callers.lock().unwrap().insert(me, master.id);
-        daemon.caller_cache.lock().unwrap().clear();
+        let set_claim = |new_path: bool| {
+            *master.cycle_claim.lock().unwrap() = Some(crate::state::CycleClaim {
+                pid: Some(me),
+                since: 0.0,
+                mono: crate::usage::ctx_guard_now(&daemon),
+                fire_id: None,
+                start_time: crate::state::peer_start_time(me),
+                new_path,
+            });
+        };
+        // 새 길 점유(g5 — 점유 기록이 말함) + 막 생긴 좌석 = 보류창 → held_human · 표지 안 켬
+        set_claim(true);
         let r = q(master.id, true);
-        assert_eq!(r["error"]["code"], json!("held_human"), "새 길 · 막 생긴 좌석 = 보류창: {r}");
+        assert_eq!(r["error"]["code"], json!("held_human"), "새 길: {r}");
         assert_ne!(master.agent_status.lock().unwrap().as_ref().map(|s| s.state.clone()), Some("quiescing".to_string()));
+        // bind_owner 없는 손 켬은 판정하지 않는다
         let r = q(master.id, false);
-        assert_eq!(r["ok"], json!(true), "bind_owner 없는 켬은 판정하지 않는다: {r}");
-        daemon.delegated_callers.lock().unwrap().insert(me, cso.id);
-        daemon.caller_cache.lock().unwrap().clear();
+        assert_eq!(r["ok"], json!(true), "{r}");
+        // 기존 길 점유 = 켜고 이벤트(existing)
+        set_claim(false);
         let r = q(master.id, true);
         assert_eq!(r["ok"], json!(true), "기존 길 = 재기만: {r}");
-        assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["stage"], json!("quiesce"));
-        daemon.delegated_callers.lock().unwrap().remove(&me);
+        let ev = j3_last_event(&daemon, "cycle.gate_observed");
+        assert_eq!((ev["stage"].clone(), ev["path"].clone()), (json!("quiesce"), json!("existing")), "{ev}");
+        // 점유 없음(옛 CLI 가 점유 없이 진행) = 길을 못 읽음 → 재기만 + path_unknown
+        *master.cycle_claim.lock().unwrap() = None;
+        let r = q(master.id, true);
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["path"], json!("path_unknown"));
         *master.quiesce_owner.lock().unwrap() = None;
         d12_cleanup(&daemon, &dir);
     }

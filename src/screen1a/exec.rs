@@ -316,7 +316,10 @@ impl BodyVals {
 
 /// ㉠1·㉠4·창 신원 판정(순수) — `wins` = 인스턴스 창 전부 · `body` = 묶인 창 본문 값(앞 조건을 다 지난 뒤에만 부름). 통과면 묶인 창 제목.
 pub fn precheck_vals(win_no: u32, wins: &[WinVals], body: &mut dyn FnMut() -> Result<BodyVals, String>) -> Result<String, String> {
-    let ws: Vec<&WinVals> = wins.iter().filter(|w| w.no.is_some()).collect();
+    if wins.iter().any(|w| w.no.is_none()) {
+        return Err("창 번호를 못 읽은 창이 있음(같은 제목 셈을 못 믿음)".into()); // (N2) 카드 수락 길도 읽기와 같은 쪽으로
+    }
+    let ws: Vec<&WinVals> = wins.iter().collect();
     let win = ws.iter().find(|w| w.no == Some(win_no)).ok_or("묶은 창이 사라짐")?;
     let title = win.title.clone().unwrap_or_default();
     if ws.iter().filter(|w| w.title.clone().unwrap_or_default() == title).count() != 1 {
@@ -819,6 +822,12 @@ mod pure {
         let wins = [wv(Some(2), Some("a.rtf"), Some("file:///x/a.rtf"))];
         let e = precheck_vals(2, &wins, &mut || panic!("본문을 읽음")).unwrap_err();
         assert!(e.contains("저장된 문서"), "{e}");
+    }
+    #[test]
+    fn n2_precheck_window_number_unreadable_is_refused() {
+        // 카드 수락 길(confirm → snap_of → precheck)은 read 를 거치지 않음 — 번호 못 읽은 창이 같은 제목 셈에서 빠지면 안 됨
+        let wins = [wv(Some(2), Some("무제"), None), wv(None, Some("무제"), None)];
+        assert!(precheck_vals(2, &wins, &mut || panic!("본문을 읽음")).unwrap_err().contains("창 번호"));
     }
     #[test]
     fn precheck_two_windows_same_title_refused() {

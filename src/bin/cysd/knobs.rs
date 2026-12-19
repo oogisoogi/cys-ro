@@ -197,3 +197,61 @@ pub fn desc_start_guard_enabled_from(env: Option<&str>, policy: Option<&Value>) 
 pub fn desc_start_guard_enabled() -> bool {
     desc_start_guard_enabled_from(env_value("CYS_DESC_START_GUARD").as_deref(), read_policy().as_ref())
 }
+
+// ── 순환 관문 손잡이(1.1.24 · TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-H) ─────────────────────────────
+
+/// 끄는 값(`0`)만 받는 켬 손잡이 — 환경 `0` 또는 정책 파일의 같은 이름 `0` 이면 꺼짐, 그 밖은 켬(`feed_orphan_sweep` 와 같은 규칙).
+fn on_unless_zero_from(name: &str, env: Option<&str>, policy: Option<&Value>) -> bool {
+    if env.map(|e| e.trim() == "0").unwrap_or(false) {
+        return false;
+    }
+    !policy.and_then(|p| p.get(name)).is_some_and(policy_is_zero)
+}
+
+/// `CYS_CYCLE_GATE` — `0` = 관문·자기 맡김 함께 끔(1.1.23 동작) · 그 밖(`1`·모르는 값·`2`) = 켬(새 길 집행 · 기존 길 재기만).
+/// 값 `2`(전부 집행)는 1.1.24 범위 밖이라 받지 않는다 — `1` 로 읽는다(설계 「미룸」 절).
+pub fn cycle_gate_enabled_from(env: Option<&str>, policy: Option<&Value>) -> bool {
+    on_unless_zero_from("CYS_CYCLE_GATE", env, policy)
+}
+
+pub fn cycle_gate_enabled() -> bool {
+    cycle_gate_enabled_from(env_value("CYS_CYCLE_GATE").as_deref(), read_policy().as_ref())
+}
+
+/// `CYS_CYCLE_GUARANTOR` — `0` = 뒷받침·held 다시 보기·도착 확인·보류 끔.
+pub fn cycle_guarantor_enabled_from(env: Option<&str>, policy: Option<&Value>) -> bool {
+    on_unless_zero_from("CYS_CYCLE_GUARANTOR", env, policy)
+}
+
+pub fn cycle_guarantor_enabled() -> bool {
+    cycle_guarantor_enabled_from(env_value("CYS_CYCLE_GUARANTOR").as_deref(), read_policy().as_ref())
+}
+
+/// `CYS_CYCLE_ROLE_SAVE_MASTER` — `0` = master 대상 저장 확인이 지금 목록으로(R12).
+pub fn cycle_role_save_master_enabled_from(env: Option<&str>, policy: Option<&Value>) -> bool {
+    on_unless_zero_from("CYS_CYCLE_ROLE_SAVE_MASTER", env, policy)
+}
+
+pub fn cycle_role_save_master_enabled() -> bool {
+    cycle_role_save_master_enabled_from(env_value("CYS_CYCLE_ROLE_SAVE_MASTER").as_deref(), read_policy().as_ref())
+}
+
+#[cfg(test)]
+mod cycle_gate_knob_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cycle_knobs_only_zero_turns_off() {
+        for f in [cycle_gate_enabled_from, cycle_guarantor_enabled_from, cycle_role_save_master_enabled_from] {
+            assert!(f(None, None), "기본 켬");
+            assert!(!f(Some("0"), None));
+            assert!(f(Some("1"), None));
+            assert!(f(Some("2"), None), "값 2 는 1.1.24 에서 받지 않는다 = 켬(1)");
+            assert!(f(Some("x"), None), "모르는 값 = 켬");
+        }
+        assert!(!cycle_gate_enabled_from(None, Some(&json!({"CYS_CYCLE_GATE": 0}))));
+        assert!(cycle_gate_enabled_from(None, Some(&json!({"CYS_CYCLE_GATE": 1}))), "파일은 끄는 값만 받는다");
+        assert!(!cycle_guarantor_enabled_from(None, Some(&json!({"CYS_CYCLE_GUARANTOR": "0"}))));
+    }
+}

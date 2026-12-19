@@ -153,11 +153,27 @@ pub fn launch_instance() -> Result<i32, String> {
 
 /// 새 문서 창 열기 — 판정 = 누름 반환값이 아니라 **창 번호 차집합이 정확히 1**(0 이거나 2 이상 = 실패).
 pub fn open_window(pid: i32) -> Result<u32, String> {
+    open_window_s(pid, &AtomicBool::new(false))
+}
+
+/// 멈춤 문구 — 멈춤이 눌린 뒤 접근성 동작 0(누름 전·읽기 사이마다 본다 · 접근성 호출 하나는 시한 0.5초로 끊김).
+const STOPPED: &str = "멈춤 — 아무것도 하지 않았어요.";
+
+fn open_window_s(pid: i32, stop: &AtomicBool) -> Result<u32, String> {
     let before: Vec<u32> = windows(pid).into_iter().map(|w| w.0).collect();
+    if stop.load(Ordering::SeqCst) {
+        return Err(STOPPED.into());
+    }
     let item = new_doc_item(pid)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(STOPPED.into());
+    }
     let _ = item.press();
     let t0 = Instant::now();
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
         let new: Vec<u32> = windows(pid).into_iter().map(|w| w.0).filter(|n| !before.contains(n)).collect();
         match new.len() {
             1 => return Ok(new[0]),
@@ -354,7 +370,7 @@ impl Engine {
     }
 
     /// 묶을 창 — 지난번 실행기가 연 창이 그대로(저장 안 함 · 본문을 아무도 안 고침)면 다시 씀 · 아니면 새로 엶.
-    fn bind(&mut self, pid: i32) -> Result<u32, String> {
+    fn bind(&mut self, pid: i32, stop: &AtomicBool) -> Result<u32, String> {
         if let Some((n, h)) = self.last {
             if let Some((_, w)) = windows(pid).into_iter().find(|w| w.0 == n) {
                 if w.str("AXDocument").is_none_or(|d| d.is_empty()) && body_of(&w).ok().and_then(|b| b.str("AXValue")).is_some_and(|v| hash(&v) == h) {
@@ -362,17 +378,30 @@ impl Engine {
                 }
             }
         }
-        let n = open_window(pid)?;
+        if stop.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
+        let n = open_window_s(pid, stop)?;
         // 연 즉시 기록 — 카드로 멈춘 명령 뒤에도 다음 명령이 같은 창을 다시 씀(창이 쌓이지 않게)
         let v = windows(pid).into_iter().find(|w| w.0 == n).and_then(|w| body_of(&w.1).ok()).and_then(|b| b.str("AXValue")).unwrap_or_default();
         self.last = Some((n, hash(&v)));
         Ok(n)
     }
 
-    fn read(&self, pid: i32, bound: u32, cmd: &str) -> Result<Vec<ReadWin>, String> {
+    fn read(&self, pid: i32, bound: u32, cmd: &str, stop: &AtomicBool) -> Result<Vec<ReadWin>, String> {
         let raw = El::app(pid).list("AXWindows");
-        let vals: Vec<WinVals> = raw.iter().map(WinVals::of).collect();
-        pick_read(cmd, bound, &vals, &mut |i| body_of(&raw[i]).ok().and_then(|b| b.str("AXValue")))
+        let mut vals = Vec::new();
+        for w in &raw {
+            if stop.load(Ordering::SeqCst) {
+                return Err(STOPPED.into());
+            }
+            vals.push(WinVals::of(w));
+        }
+        let r = pick_read(cmd, bound, &vals, &mut |i| if stop.load(Ordering::SeqCst) { None } else { body_of(&raw[i]).ok().and_then(|b| b.str("AXValue")) });
+        if stop.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
+        r
     }
 
     fn put(&mut self, pid: i32, win_no: u32, texts: &[String], stop: &AtomicBool, tm: &mut Timing) -> Outcome {
@@ -421,19 +450,35 @@ impl Engine {
         if !super::ax::trusted() {
             return Outcome::Stop { line: "접근성 권한이 없어 아무것도 하지 않았어요.".into() };
         }
+        // 멈춤 = 단계 사이마다 본다(앱이 응답하지 않아도 접근성 호출 하나 시한 안에 돌아옴 · 멈춤 뒤 누름·쓰기 0)
+        let stopped = || stop.load(Ordering::SeqCst);
+        if stopped() {
+            return Outcome::Stop { line: STOPPED.into() };
+        }
         let pid = match self.instance() {
             Ok(p) => p,
             Err(e) => return Outcome::Stop { line: format!("텍스트 편집기를 못 열었어요 — {e}") },
         };
-        let bound = match self.bind(pid) {
+        if stopped() {
+            return Outcome::Stop { line: STOPPED.into() };
+        }
+        let bound = match self.bind(pid, stop) {
             Ok(n) => n,
+            Err(_) if stopped() => return Outcome::Stop { line: STOPPED.into() },
             Err(e) => return Outcome::Stop { line: format!("새 문서를 못 열었어요 — {e} · 아무것도 하지 않았어요") },
         };
+        if stopped() {
+            return Outcome::Stop { line: STOPPED.into() };
+        }
         if let Err(e) = precheck(pid, bound) {
+            if stopped() {
+                return Outcome::Stop { line: STOPPED.into() };
+            }
             return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
         }
-        let wins = match self.read(pid, bound, cmd) {
+        let wins = match self.read(pid, bound, cmd, stop) {
             Ok(w) => w,
+            Err(_) if stopped() => return Outcome::Stop { line: STOPPED.into() },
             Err(e) => {
                 self.ledger(None, 0, 0, "read_fail");
                 return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
@@ -884,7 +929,7 @@ mod live {
                 if *name == "B-copy" && i < 3 { snaps.push(serde_json::json!({"at": format!("before_B{i}"), "s": snap(pid, policy::strip_prefix(cmd).unwrap_or(""))})); }
                 if *name == "A-quote" && i == 0 { snaps.push(serde_json::json!({"at": "before_A0", "s": snap(pid, policy::strip_prefix(&tasks[1].1).unwrap_or(""))})); }
                 let t0 = epoch();
-                let seen: Vec<String> = e.last.map(|l| match e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or("")) { Ok(v) => v.iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect(), Err(x) => vec![format!("ERR:{x}")] }).unwrap_or_default();
+                let seen: Vec<String> = e.last.map(|l| match e.read(pid, l.0, policy::strip_prefix(cmd).unwrap_or(""), &AtomicBool::new(false)) { Ok(v) => v.iter().map(|w| format!("{}:{}:{}", w.id, w.title, w.lines.len())).collect(), Err(x) => vec![format!("ERR:{x}")] }).unwrap_or_default();
                 let (o, tm) = e.run(cmd, &stop);
                 rows.push(serde_json::json!({"task": name, "i": i, "t0": t0, "kind": format!("{o:?}").split([' ', '{']).next().unwrap_or("").to_string(), "plan_ms": tm.plan_ms, "exec_ms": tm.exec_ms, "confirm_ms": tm.confirm_ms, "total_ms": tm.total_ms, "want": want, "bound": e.last.map(|l| l.0), "line": format!("{o:?}"), "seen": seen, "cmd": cmd}));
                 std::thread::sleep(Duration::from_millis(300));
@@ -900,6 +945,55 @@ mod live {
         println!("E2E rows={}", rows.len());
     }
 
+    /// ㉡11 멈춤: 앱이 응답하지 않는 동안(실행기 인스턴스만 SIGSTOP) 멈춤을 누르면 시한 안에 돌아오는가 · 멈춤 뒤 접근성 동작(새 창·쓰기) 0.
+    /// 판정 = 멈춤 누름 → run 반환 ≤ 접근성 호출 하나 시한(0.5초) + 0.1초 · 재개(SIGCONT) 뒤 창 번호 목록 같음 · 판정기 바뀜 0.
+    #[test]
+    #[ignore]
+    fn live_stop_hang() {
+        let mut e = Engine::new(Box::new(Fixed(vec![plan1("W1", "본문", "35623")], 0)), Some(dir().join("ledger-stop.jsonl")));
+        let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
+        let src = open_window(pid).unwrap();
+        body_set(pid, src, "품목-17: 35623");
+        let b = open_window(pid).unwrap();
+        e.last = Some((b, hash("")));
+        let (mut w, log) = watch(pid, "stop", 120);
+        let cmd = format!("화면: {} 창에서 품목-17 찾아 적어", title(pid, src));
+        let wins0: Vec<u32> = windows(pid).into_iter().map(|w| w.0).collect();
+        let mut rows = Vec::new();
+        for i in 0..n().min(5) {
+            for delay_ms in [100u64, 300, 700] {
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+                let s2 = stop.clone();
+                let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(delay_ms)); s2.store(true, Ordering::SeqCst); Instant::now() });
+                let t0 = Instant::now();
+                let (o, tm) = e.run(&cmd, &stop);
+                let t_ret = Instant::now();
+                let t_stop = th.join().unwrap();
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+                std::thread::sleep(Duration::from_millis(800)); // 재개 뒤 밀린 동작이 있으면 나타날 틈
+                let wins1: Vec<u32> = windows(pid).into_iter().map(|w| w.0).collect();
+                let lat = t_ret.saturating_duration_since(t_stop).as_millis() as i64 - if t_ret < t_stop { t_stop.duration_since(t_ret).as_millis() as i64 } else { 0 };
+                rows.push(serde_json::json!({"i": i, "delay_ms": delay_ms, "outcome": format!("{o:?}"), "run_ms": t_ret.duration_since(t0).as_millis() as u64, "stop_to_return_ms": lat, "returned_before_stop": t_ret < t_stop, "plan_ms": tm.plan_ms, "wins_same": wins1 == wins0, "wins_after": wins1}));
+                // 다음 회 = 같은 묶인 창(새 창이 생겼으면 그대로 기록하고 last 를 되돌림)
+                e.last = Some((b, hash("")));
+            }
+        }
+        // 멈춤이 미리 눌린 채(앱 정상) = 아무 접근성 동작 없이 멈춤
+        let pre = AtomicBool::new(true);
+        let (op, _) = e.run(&cmd, &pre);
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = w.kill();
+        let ch = changes(&log);
+        let wins_end: Vec<u32> = windows(pid).into_iter().map(|w| w.0).collect();
+        cleanup(pid);
+        let worst = rows.iter().filter_map(|r| r["stop_to_return_ms"].as_i64()).max();
+        let summary = serde_json::json!({"n": rows.len(), "worst_stop_to_return_ms": worst, "changes": ch.len(), "wins0": wins0, "wins_end": wins_end, "pre_stop": format!("{op:?}"), "rows": rows});
+        std::fs::write(dir().join("stop.json"), summary.to_string()).unwrap();
+        println!("STOP worst={worst:?} changes={} wins_same={}", ch.len(), wins_end == wins0);
+    }
+
     /// 진단: e2e 와 같은 준비 뒤 read() 가 무엇을 넘기는가(모델 호출 0).
     #[test]
     #[ignore]
@@ -910,9 +1004,9 @@ mod live {
         let src = open_window(pid).unwrap();
         body_set(pid, src, "품목-17: 35623\n품목-18: 43542");
         let st = title(pid, src);
-        let b = e.bind(pid).unwrap();
+        let b = e.bind(pid, &AtomicBool::new(false)).unwrap();
         let cmd = format!("{st} 창에서 품목-17 찾아 적어");
-        for w in e.read(pid, b, &cmd).unwrap_or_default() { println!("READ id={} title={:?} lines={:?}", w.id, w.title, w.lines); }
+        for w in e.read(pid, b, &cmd, &AtomicBool::new(false)).unwrap_or_default() { println!("READ id={} title={:?} lines={:?}", w.id, w.title, w.lines); }
         for (n, w) in windows(pid) { println!("WIN {n} title={:?} doc={:?} body={:?}", w.str("AXTitle"), w.str("AXDocument"), body_of(&w).ok().and_then(|x| x.str("AXValue"))); }
         println!("src={src} bound={b} st={st:?} cmd={cmd:?}");
         cleanup(pid);

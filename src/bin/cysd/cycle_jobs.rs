@@ -484,15 +484,11 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
     // 벽시계 시각은 표시(`since`)용 · 시한·경과는 단조 시각으로만(R1R3-1·R4W-1).
     let started = crate::state::now_epoch();
     let started_mono = std::time::Instant::now();
-    let mut cmd = std::process::Command::new(crate::state::sibling_cli_path());
-    cmd.args(child_args(&job.spec, job.id)).env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref());
-    for (k, v) in child_env(job.spec.requester, daemon.operator_token.as_deref()) {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
-    }
-    let spawned = cmd
+    let spawned = std::process::Command::new(crate::state::sibling_cli_path())
+        .args(child_args(&job.spec, job.id))
+        .env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref())
+        // 자식 신원 환경(요청 좌석 = 종전 · 데몬 발 = 좌석 값 지움 + 오너 토큰 · [`child_env`]).
+        .child_env(child_env(job.spec.requester, daemon.operator_token.as_deref()))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -617,6 +613,23 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
     let d = daemon.clone();
     let id = done.id;
     std::thread::spawn(move || deliver(d, id, requester, text));
+}
+
+/// [`child_env`] 를 한 줄짜리 스폰 사슬에 싣는다(형제 CLI 스폰은 한 사슬이어야 봉인 검체가 본다 — lib.rs spawn_policy_tests).
+trait ChildEnvExt {
+    fn child_env(&mut self, env: Vec<(&'static str, Option<String>)>) -> &mut Self;
+}
+
+impl ChildEnvExt for std::process::Command {
+    fn child_env(&mut self, env: Vec<(&'static str, Option<String>)>) -> &mut Self {
+        for (k, v) in env {
+            match v {
+                Some(v) => self.env(k, v),
+                None => self.env_remove(k),
+            };
+        }
+        self
+    }
 }
 
 /// 자식 환경(순수 — 회귀 핀 대상). 요청 좌석 작업 = 자식의 검증자 사전검사(호출자==검증자 · 82)가 요청 좌석을 호출자로 본다(종전).

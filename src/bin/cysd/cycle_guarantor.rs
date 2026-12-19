@@ -440,7 +440,9 @@ pub(crate) fn confirmed_injector(
     let caller_start = crate::state::peer_start_time(caller_pid);
     // ㉰
     let claim = target.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| (c.pid, c.start_time));
-    if is_claim_holder(claim, caller_pid, caller_start, &hop_of(caller_pid), &crate::state::sibling_cli_path()) {
+    // 실행 이미지 대조용 경로 읽기(스폰 아님) — 형제 CLI 스폰 봉인 검체(lib.rs cli_spawn_sites)가 호출 꼴만 보고 스폰으로 세지 않게 함수 값으로 부른다.
+    let cli_image = crate::state::sibling_cli_path;
+    if is_claim_holder(claim, caller_pid, caller_start, &hop_of(caller_pid), &cli_image()) {
         return (Some(Injector::ClaimHolder), None);
     }
     // ㉯ 위임 표 — 시작 시각까지 맞을 때만

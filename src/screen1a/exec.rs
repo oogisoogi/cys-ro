@@ -184,6 +184,16 @@ pub fn windows(pid: i32) -> Vec<(u32, El)> {
     El::app(pid).list("AXWindows").into_iter().filter_map(|w| w.window_number().map(|n| (n, w))).collect()
 }
 
+/// 창 번호 목록(엄격) — 번호를 못 읽은 창이 하나라도 있으면 Err(조용히 빠진 창을 「새 창」 으로 오인하지 않음 · m8).
+fn windows_strict(pid: i32) -> Result<Vec<u32>, String> {
+    let raw = El::app(pid).list("AXWindows");
+    let nos: Vec<u32> = raw.iter().filter_map(|w| w.window_number()).collect();
+    if nos.len() != raw.len() {
+        return Err(format!("창 번호를 못 읽은 창이 있음({}/{})", nos.len(), raw.len()));
+    }
+    Ok(nos)
+}
+
 /// 새 문서 메뉴 항목 = 단축 글자 N · 수식키 ⌘ 만(AXMenuItemCmdModifiers 0) — 제목 글자(언어마다 다름)로 찾지 않는다 · 정확히 하나여야.
 fn new_doc_item(pid: i32) -> Result<El, String> {
     let bar = El::app(pid).el("AXMenuBar").ok_or("메뉴 막대를 못 읽음")?;
@@ -236,7 +246,7 @@ pub fn open_window(pid: i32) -> Result<u32, String> {
 const STOPPED: &str = "멈춤 — 아무것도 하지 않았어요.";
 
 fn open_window_s(pid: i32, stop: &AtomicBool) -> Result<u32, String> {
-    let before: Vec<u32> = windows(pid).into_iter().map(|w| w.0).collect();
+    let before: Vec<u32> = windows_strict(pid)?;
     if stop.load(Ordering::SeqCst) {
         return Err(STOPPED.into());
     }
@@ -250,7 +260,15 @@ fn open_window_s(pid: i32, stop: &AtomicBool) -> Result<u32, String> {
         if stop.load(Ordering::SeqCst) {
             return Err(STOPPED.into());
         }
-        let new: Vec<u32> = windows(pid).into_iter().map(|w| w.0).filter(|n| !before.contains(n)).collect();
+        let now = match windows_strict(pid) {
+            Ok(v) => v,
+            Err(_) if t0.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(30)); // 막 생기는 창의 번호가 아직 없을 수 있음 — 시한 안에서만 기다림
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let new: Vec<u32> = now.into_iter().filter(|n| !before.contains(n)).collect();
         match new.len() {
             1 => return Ok(new[0]),
             0 if t0.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(30)),

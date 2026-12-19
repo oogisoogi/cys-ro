@@ -69,6 +69,10 @@ pub fn check(cmd: &str, plan_text: &str, bound: &str, wins: &[ReadWin]) -> Verdi
     if plan.steps.len() > MAX_STEPS {
         return Stop("걸음이 너무 많아요 — 아무것도 하지 않았어요.".into());
     }
+    // (m1) 1a = 걸음 하나(같은 글 되풀이·중간 실패 뒤 앞 글이 남는 길 없앰) · 걸음과 되물음이 같이 오면 계획이 확정이 아님
+    if plan.steps.len() > 1 || plan.ask.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+        return Stop("1a 는 한 번에 글 하나만 넣어요(계획이 여러 걸음이거나 되물음이 함께 옴) — 아무것도 하지 않았어요.".into());
+    }
     let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
     let rows_own: Vec<(String, String)> = wins.iter().filter(|w| w.id != bound).flat_map(|w| w.lines.iter().filter_map(|l| extract::row_of(l))).collect();
     let rows: Vec<(&str, &str)> = rows_own.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
@@ -143,6 +147,13 @@ mod tests {
         for b in bad {
             assert!(matches!(check("「x」 적어", b, "W1", &wins()), Verdict::Stop(_)), "{b}");
         }
+    }
+    #[test]
+    fn m1_one_step_only_and_no_ask_with_steps() {
+        let two = serde_json::json!({"steps": [{"tool": "insert", "win": "W1", "el": BODY, "text": "가나다"}, {"tool": "insert", "win": "W1", "el": BODY, "text": "가나다"}]}).to_string();
+        assert!(matches!(check("「가나다」 적어", &two, "W1", &wins()), Verdict::Stop(_)), "같은 글 두 걸음");
+        let ask = serde_json::json!({"steps": [{"tool": "insert", "win": "W1", "el": BODY, "text": "가나다"}], "ask": "맞나요?"}).to_string();
+        assert!(matches!(check("「가나다」 적어", &ask, "W1", &wins()), Verdict::Stop(_)), "걸음 + 되물음");
     }
     #[test]
     fn too_many_steps_stop() {

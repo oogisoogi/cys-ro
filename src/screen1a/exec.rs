@@ -403,7 +403,7 @@ pub fn pick_read(cmd: &str, bound: u32, wins: &[WinVals], body: &mut dyn FnMut(u
 
 /// 끼워 넣고 확인(UTF-16 위치 · 0.5초 안 되풀이 읽기). 확인 걸린 시간.
 pub fn insert(body: &El, text: &str) -> Result<Duration, String> {
-    let before = body.str("AXValue").unwrap_or_default();
+    let before = body.str("AXValue").ok_or("본문을 못 읽어 넣지 않았어요")?; // (m7) 못 읽으면 빈 글로 보지 않음 = 실행 0
     let r = body.range("AXSelectedTextRange").ok_or("선택 범위를 못 읽음")?;
     let u: Vec<u16> = before.encode_utf16().collect();
     let at = (r.location.max(0) as usize).min(u.len());

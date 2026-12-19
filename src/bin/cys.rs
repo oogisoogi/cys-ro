@@ -4996,16 +4996,30 @@ fn role_save_files(role_name: &str, pack_round: &std::path::Path, master_on: boo
 
 /// `CYS_CYCLE_ROLE_SAVE_MASTER`(순수) — 환경값 `0` 또는 `~/.cys/policy.json` 의 같은 이름이 0·"0"·false 면 끔 · 그 밖 켬(데몬 knobs 와 같은 규칙).
 fn role_save_master_enabled_from(env: Option<&str>, policy_text: &str) -> bool {
+    knob_on_unless_zero("CYS_CYCLE_ROLE_SAVE_MASTER", env, policy_text)
+}
+
+/// 끄는 값(환경값 0 · policy 0/"0"/false)만 받는 깃발(순수).
+fn knob_on_unless_zero(name: &str, env: Option<&str>, policy_text: &str) -> bool {
     if env.is_some_and(|e| e.trim() == "0") {
         return false;
     }
     let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
-    !v.as_ref().and_then(|p| p.get("CYS_CYCLE_ROLE_SAVE_MASTER")).is_some_and(|x| match x {
+    !v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
         Value::Number(n) => n.as_f64() == Some(0.0),
         Value::Bool(b) => !*b,
         Value::String(s) => s.trim() == "0",
         _ => false,
     })
+}
+
+/// `CYS_CYCLE_GATE`(CLI 판 · 데몬 knobs 와 같은 규칙 — 끄는 값 0 만).
+fn cycle_gate_enabled_cli() -> bool {
+    knob_on_unless_zero(
+        "CYS_CYCLE_GATE",
+        std::env::var("CYS_CYCLE_GATE").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
 }
 
 fn role_save_master_enabled() -> bool {
@@ -27377,7 +27391,9 @@ fn run_cycle_agent(
         let role_todo = format!("{}_TODO.md", role_name.to_uppercase().replace('-', "_"));
         // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9) 역할 전용 저장 목록 — cso = 자기 TODO 하나(깃발 없음) ·
         //   master = 팩 MASTER_TODO·SESSION_STATE(CYS_CYCLE_ROLE_SAVE_MASTER=0 이면 아래 종전 목록 · R12). 호출자가 --save-file 을 주면 그것이 이긴다.
-        let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled());
+        //   ★(master#e39700e4) CYS_CYCLE_GATE=0 이면 역할 전용 목록도 쓰지 않는다(1.1.23 그대로) — cso 복원이 <cwd>/_round/SESSION_STATE.md 를 읽어서
+        //   (아래 resume 줄 `let ss = if role.starts_with("cso") … cwd_round.join("SESSION_STATE.md")`) 깃발 0 에서 그 파일을 저장 검사에서 빼면 해가 없다고 할 수 없다.
+        let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli());
         let files: Vec<String> = if !save_files.is_empty() {
             save_files
         } else if let Some(v) = role_files {
@@ -63746,6 +63762,17 @@ mod role_save_tests {
         assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": false}"#));
         assert!(role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 2}"#));
         assert!(role_save_master_enabled_from(None, "{깨짐"));
+    }
+
+    /// master#e39700e4 — CYS_CYCLE_GATE=0 이면 역할 전용 목록을 안 쓴다(1.1.23 목록) · 깃발 규칙은 같은 함수.
+    #[test]
+    fn gate_knob_cli_rules() {
+        assert!(knob_on_unless_zero("CYS_CYCLE_GATE", None, ""));
+        assert!(!knob_on_unless_zero("CYS_CYCLE_GATE", Some("0"), ""));
+        assert!(!knob_on_unless_zero("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_GATE": "0"}"#));
+        assert!(knob_on_unless_zero("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 0}"#), "다른 깃발 값을 읽었다");
+        let src = include_str!("cys.rs");
+        assert!(src.contains("role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli())"), "저장 목록이 관문 깃발 뒤에 없다");
     }
 
     /// 관문 답 글 — 데몬이 실은 text 가 이긴다 · 없으면 옛 글(옛 데몬).

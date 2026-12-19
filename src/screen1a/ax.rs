@@ -154,12 +154,20 @@ impl El {
             if CFGetTypeID(v.0) != CFArrayGetTypeID() {
                 return Vec::new();
             }
-            (0..CFArrayGetCount(v.0)).map(|i| El(CFRetain(CFArrayGetValueAtIndex(v.0, i)))).collect()
+            (0..CFArrayGetCount(v.0)).map(|i| El::timed(CFRetain(CFArrayGetValueAtIndex(v.0, i)))).collect()
         }
     }
     pub fn el(&self, attr: &str) -> Option<El> {
         let v = self.raw(attr)?;
-        Some(El(unsafe { CFRetain(v.0) }))
+        Some(El::timed(unsafe { CFRetain(v.0) }))
+    }
+    /// 꺼낸 요소에도 시한(0.5초)을 건다 — 앱 요소에만 걸면 창·본문 요소 호출의 시한이 보장되지 않음(m5).
+    fn timed(r: CFTypeRef) -> El {
+        let e = El(r);
+        if !e.0.is_null() {
+            unsafe { AXUIElementSetMessagingTimeout(e.0, TIMEOUT_S) };
+        }
+        e
     }
     pub fn settable(&self, attr: &str) -> bool {
         let a = cfstr(attr);

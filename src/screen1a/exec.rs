@@ -590,6 +590,11 @@ impl Engine {
                 return Outcome::Stop { line: format!("넣지 않았어요 — {e}") };
             }
         };
+        // (m9) 계획 전 묶인 창 모습 — 계획을 기다리는 동안 사용자가 본문·커서를 바꾸면 실행 0
+        let snap0 = match snap_of(pid, bound) {
+            Ok(s) => s,
+            Err(e) => return Outcome::Stop { line: format!("넣지 않았어요 — {e}") },
+        };
         let bid = "W1".to_string();
         let t_plan = Instant::now();
         let out = match self.planner.plan(&plan::user_json(cmd, &wins, &bid), stop) {
@@ -609,6 +614,10 @@ impl Engine {
         tm.plan_ms = t_plan.elapsed().as_millis() as u64;
         match policy::check(cmd, &out.text, &bid, &wins) {
             Verdict::Run(texts) => {
+                if let Err(e) = snap_of(pid, bound).and_then(|now| card_valid(&snap0, &now)) {
+                    self.ledger(Some(&out), wins.len(), 0, "stop");
+                    return Outcome::Stop { line: format!("계획을 기다리는 동안 {e} — 넣지 않았어요.") };
+                }
                 let r = self.put(pid, bound, &texts, stop, tm);
                 self.ledger(Some(&out), wins.len(), texts.len(), if matches!(r, Outcome::Done { .. }) { "done" } else { "stop" });
                 r

@@ -369,7 +369,7 @@ pub fn insert(body: &El, text: &str) -> Result<Duration, String> {
     body.set_str("AXSelectedText", text).map_err(|e| format!("끼워 넣기 실패({e})"))?;
     let t0 = Instant::now();
     loop {
-        if body.str("AXValue").is_some_and(|v| v == want || super::extract::norm(&v) == super::extract::norm(&want)) {
+        if body.str("AXValue").is_some_and(|v| v == want) {  // 확인 = 글자 그대로(M5 · norm 대체 비교 없음)
             return Ok(t0.elapsed());
         }
         if t0.elapsed() > CONFIRM_WITHIN {

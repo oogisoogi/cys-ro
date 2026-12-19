@@ -545,9 +545,14 @@ fn name_in(name: &str, cmd: &str) -> bool {
 }
 
 /// 쓸 글이 맞는가 — "value" · "row:<이름>" · None. rows = 화면 줄 (이름, 값) · 같은 이름 둘 이상 = 그 이름 안 씀.
+/// 값 대조용 다듬기 = 앞뒤 공백만(파이썬 str.strip 과 같은 공백 집합) — 값·줄 값·확인은 글자 그대로(VERIFY-IMPL-1 M5 · 「2.5」≠「25」).
+pub fn lit_trim(s: &str) -> &str {
+    s.trim_matches(is_space)
+}
+
 pub fn value_ok(lit: &str, cmd: &str, rows: &[(&str, &str)]) -> Option<String> {
-    let nl = norm(lit);
-    if values(cmd).iter().any(|v| norm(v) == nl) && value_quotes(&chars(cmd)).len() < 2 {
+    let nl = lit_trim(lit);
+    if values(cmd).iter().any(|v| lit_trim(v) == nl) && value_quotes(&chars(cmd)).len() < 2 {
         return Some("value".into());
     }
     let mut order: Vec<String> = Vec::new();
@@ -565,7 +570,7 @@ pub fn value_ok(lit: &str, cmd: &str, rows: &[(&str, &str)]) -> Option<String> {
             continue;
         }
         let (n, v) = g[0];
-        if name_in(n, cmd) && norm(v) == nl {
+        if name_in(n, cmd) && lit_trim(v) == nl {
             return Some(format!("row:{n}"));
         }
     }
@@ -592,6 +597,23 @@ pub fn target_ok(label: &str, cmd: &str, writable: (&str, &str), plan_win: &str,
         Some("sole")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod m5 {
+    use super::*;
+    /// M5(VERIFY-IMPL-1): 값·줄 값 대조 = 글자 그대로(앞뒤 공백만 다듬음) · norm 은 이름 대조에만.
+    #[test]
+    fn m5_value_compare_is_literal() {
+        assert_eq!(value_ok("25", "「2.5」 적어", &[]), None);
+        assert_eq!(value_ok("AB", "「A-B」라고 적어", &[]), None);
+        assert_eq!(value_ok("1000", "「1,000」 적어", &[]), None);
+        assert_eq!(value_ok("2.5", "「2.5」 적어", &[]).as_deref(), Some("value"));
+        assert_eq!(value_ok(" 1,000 ", "「1,000」 적어", &[]).as_deref(), Some("value"));
+        assert_eq!(value_ok("35", "품목-17 찾아 적어", &[("품목-17", "3.5")]), None);
+        assert_eq!(value_ok("3.5", "품목-17 찾아 적어", &[("품목-17", "3.5")]).as_deref(), Some("row:품목-17"));
+        assert_eq!(value_ok("3.5", "품목 17 찾아 적어", &[("품목-17", "3.5")]).as_deref(), Some("row:품목-17"), "이름 대조는 그대로 norm");
     }
 }
 

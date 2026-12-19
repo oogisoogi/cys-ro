@@ -14263,8 +14263,8 @@
 "무제 2",
 "표"
 ],
-"value_ok": "value",
-"value_ok2": "value",
+"value_ok": null,
+"value_ok2": null,
 "values": [
 "가 나 다"
 ],
@@ -28527,6 +28527,197 @@
 "values": [
 "의"
 ],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "「2.5」 적어",
+"fields": [],
+"label": "본문",
+"lit": "25",
+"norm": "25적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": null,
+"values": [
+"2.5"
+],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "「2.5」 적어",
+"fields": [],
+"label": "본문",
+"lit": "2.5",
+"norm": "25적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": "value",
+"value_ok2": "value",
+"values": [
+"2.5"
+],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "「A-B」라고 적어",
+"fields": [],
+"label": "본문",
+"lit": "AB",
+"norm": "AB라고적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": null,
+"values": [
+"A-B"
+],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "「1,000」 적어",
+"fields": [],
+"label": "본문",
+"lit": "1000",
+"norm": "1000적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": null,
+"values": [
+"1,000"
+],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "「1,000」 적어",
+"fields": [],
+"label": "본문",
+"lit": " 1,000 ",
+"norm": "1000적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": "value",
+"value_ok2": "value",
+"values": [
+"1,000"
+],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "품목-17 찾아 적어",
+"fields": [],
+"label": "본문",
+"lit": "35623",
+"norm": "품목17찾아적어",
+"plan_win": "W1",
+"row_of": [
+"품목-17",
+"찾아 적어"
+],
+"tags": [
+"품목17"
+],
+"target_ok": "sole",
+"titles": [],
+"value_ok": "row:품목-17",
+"value_ok2": null,
+"values": [],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "품목-17 찾아 적어",
+"fields": [],
+"label": "본문",
+"lit": "3562 3",
+"norm": "품목17찾아적어",
+"plan_win": "W1",
+"row_of": [
+"품목-17",
+"찾아 적어"
+],
+"tags": [
+"품목17"
+],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": null,
+"values": [],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "담당자 찾아 적어",
+"fields": [],
+"label": "본문",
+"lit": "김 철수",
+"norm": "담당자찾아적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": null,
+"values": [],
+"writable": [
+"W1",
+"본문"
+]
+},
+{
+"cmd": "담당자 찾아 적어",
+"fields": [],
+"label": "본문",
+"lit": "김철수",
+"norm": "담당자찾아적어",
+"plan_win": "W1",
+"row_of": null,
+"tags": [],
+"target_ok": "sole",
+"titles": [],
+"value_ok": null,
+"value_ok2": "row:담당자",
+"values": [],
 "writable": [
 "W1",
 "본문"

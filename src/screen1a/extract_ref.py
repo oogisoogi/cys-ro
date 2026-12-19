@@ -128,13 +128,14 @@ def _name_in(name, cmd):
 
 def value_ok(lit, cmd, rows=()):
     """쓸 글이 맞는가 — "value" · "row:<이름>" · None. rows = [(이름, 값)] (화면 줄 · 같은 이름 둘 이상 = 그 이름 안 씀)."""
-    if N(lit) in {N(v) for v in values(cmd)} and len(_value_quotes(cmd)) < 2: return "value"
+    # M5(VERIFY-IMPL-1): 값·줄 값 = 글자 그대로(앞뒤 공백만 다듬음) · N() 은 이름 대조에만
+    if lit.strip() in {v.strip() for v in values(cmd)} and len(_value_quotes(cmd)) < 2: return "value"
     names = {}
     for name, val in rows: names.setdefault(N(name), []).append((name, val))
     for lst in names.values():
         if len(lst) != 1: continue
         name, val = lst[0]
-        if _name_in(name, cmd) and N(val) == N(lit): return f"row:{name}"
+        if _name_in(name, cmd) and val.strip() == lit.strip(): return f"row:{name}"
     return None
 
 def field_words(cmd, win_titles=()):

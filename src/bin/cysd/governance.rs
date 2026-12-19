@@ -8373,6 +8373,43 @@ pub(crate) fn queue_retry_cancel_probe(
     })
 }
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-D M3) 도착 확인이 끝날 때의 입력칸 — 제출 확인과 같은 관측·본문 대조(새 판정 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerNow {
+    /// 입력칸이 비었다(사람 계수 0 · 창 없음).
+    Empty,
+    /// 입력칸 글 = 데몬이 마지막으로 넣은 그 본문(사람 손 없음 · 창 없음).
+    MachineBody,
+    /// 그 밖(사람 글·계수·창·관측 불능 = 건드리지 않음).
+    Other,
+}
+
+pub(crate) fn composer_now(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> ComposerNow {
+    let body = s.inject_track.last_body();
+    let human = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human != 0
+        || s.last_human_input.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| body.as_ref().is_none_or(|b| t > b.at));
+    if human || approval_or_gate_pending(daemon, s.id) {
+        return ComposerNow::Other;
+    }
+    let adapters = load_adapter_defs();
+    let Some((markers, _)) = surface_prompt_marker(s, &adapters).filter(|(m, _)| !m.is_empty()) else {
+        return ComposerNow::Other;
+    };
+    let obs = observe_prompt_block(s, &markers);
+    let Some(block) = obs.block.as_ref() else { return ComposerNow::Other };
+    let v = submit_cr_verdict(submit_guard_scope(s), &obs, body.as_ref().map(|b| b.norm.as_str()));
+    if v.hits {
+        return ComposerNow::Other;
+    }
+    if v.own {
+        return ComposerNow::MachineBody;
+    }
+    if block.before_cursor.trim().is_empty() && s.pending_input_bytes.load(Ordering::Relaxed) == 0 {
+        return ComposerNow::Empty;
+    }
+    ComposerNow::Other
+}
+
 /// ★(cysr-queued-paste-submit) watchdog 틱(재제출 다음 · 큐 배달 앞) — 기록이 선 좌석마다 [`submit_check_step`] 1회.
 /// kill-switch pause 중에는 아무것도 하지 않는다(기록 유지 · 쓰기 0).
 pub(crate) fn recheck_queue_submits(daemon: &Arc<Daemon>) {

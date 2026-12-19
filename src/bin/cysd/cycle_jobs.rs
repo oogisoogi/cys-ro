@@ -615,6 +615,32 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
     std::thread::spawn(move || deliver(d, id, requester, text));
 }
 
+/// ★1.1.24(설계 5-D M3 1번 · master#0a67bddd 판단 1) 도착 확인이 입력칸이 빈 채 끝나면 기존 `cys reinject --check`(각성 핑 뒤 필요할 때만 전문)를
+/// 데몬 발 자식으로 한 번 부른다 — 새 판정 0. 자식 환경 = 데몬 발 작업과 같음(좌석 값 지움 + 오너 토큰) · 유계 자식(끝날 때까지 거둠).
+pub(crate) fn spawn_daemon_reinject_check(daemon: &Arc<Daemon>, sid: u64) -> bool {
+    use cys::SpawnPolicy;
+    let requester = Origin::Daemon { notify: None, kind: DaemonKind::Guarantor };
+    // 유계 자식(Attached = hidden_command) · 라이벌 데몬 autostart 봉인.
+    let spawned = cys::hidden_command(crate::state::sibling_cli_path())
+        .args(["reinject", "--surface", &cys::surface_ref(sid), "--check"])
+        .env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref())
+        .child_env(child_env(requester, daemon.operator_token.as_deref()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .no_autostart()
+        .spawn();
+    match spawned {
+        Ok(mut c) => {
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// [`child_env`] 를 한 줄짜리 스폰 사슬에 싣는다(형제 CLI 스폰은 한 사슬이어야 봉인 검체가 본다 — lib.rs spawn_policy_tests).
 trait ChildEnvExt {
     fn child_env(&mut self, env: Vec<(&'static str, Option<String>)>) -> &mut Self;

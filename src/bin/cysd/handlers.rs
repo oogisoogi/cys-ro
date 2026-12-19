@@ -8921,6 +8921,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         }
                     }
                 }
+                // ★1.1.24(설계 5-D M3 2번) 순환 점유자(pid 일치)의 권위 본문 = 다시 넣기 재료 — 마지막 것이 남는다(저장 지시 뒤 재주입).
+                let by_claim_holder = caller_pid.is_some()
+                    && surface.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.pid) == caller_pid;
+                if by_claim_holder && authoritative {
+                    *surface.cycle_reinject_raw.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (text.len() <= crate::cycle_guarantor::REINJECT_RAW_CAP).then(|| text.clone());
+                }
+                // K1c ⓔ — 점유자의 비우기 송신(clear_first · 슬래시 명령) 순간의 대화 파일.
+                if by_claim_holder && clear_first && text.trim_start().starts_with('/') {
+                    *surface.cycle_tail_at_clear.lock().unwrap_or_else(|e| e.into_inner()) =
+                        surface.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                }
                 if extra.is_empty() {
                     crate::delivery::record_audited(daemon, sid, &text, ledger_origin, from_sid);
                 } else {
@@ -22083,6 +22095,126 @@ mod tests {
         crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(1)));
         assert!(m.cycle_arrival.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 5-D M3 · M8 경계 · K1c ⓔ — ① 원문을 아는 순환은 새 대화의 「그 본문」 줄만 도착(보통 글 줄은 아님) ② 창이 끝났는데 입력칸이 「그 밖」(관측 불능)
+    /// = 건드리지 않고 실패(untouched · retried 없음) ③ 이미 한 번 다시 넣었으면 다시 안 넣고 실패 ④ 비우기 순간의 대화 파일이 두 번째 판정 때와 다르면
+    /// 놓친 글을 세지 않고 「확인하지 못했다」 한 줄. 고치기 전 = 아무 사용자 줄이나 도착 · 실패 전 다시 넣기 칸 없음 · ⓔ 갈래 없음(붉음).
+    #[cfg(unix)]
+    #[test]
+    fn arrival_m3_body_match_untouched_and_moved_before_clear() {
+        let _pack = crate::governance::HOutsidePack::new();
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        daemon.roles.lock().unwrap().insert("master".into(), master);
+        let m = daemon.get_surface(master).unwrap();
+        let dir = std::env::temp_dir().join(format!("cg-m3-{}-{}", std::process::id(), crate::state::now_epoch() as u64));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.jsonl"), dir.join("new.jsonl"));
+        let u = |t: &str| json!({"type": "user", "timestamp": "2026-12-19T02:00:10.000Z", "message": {"role": "user", "content": t}}).to_string();
+        std::fs::write(&old, format!("{}\n{}\n", u("앞"), u("틈에 든 사람 글"))).unwrap();
+        let done = |rc: Option<i32>| crate::cycle_jobs::Done {
+            id: 9, target: master, requester: crate::cycle_jobs::Origin::Daemon { notify: None, kind: crate::cycle_jobs::DaemonKind::Guarantor },
+            fire: None, rc, at: 0.0, secs: 1.0, summary: String::new(), delivered: false,
+        };
+        let raw = "[RESUME] 다시 넣은 지침 본문 — 이어서 일한다";
+        *m.cycle_reinject_raw.lock().unwrap() = Some(raw.into());
+        // ① 보통 글 줄만 있는 새 대화 = 도착 아님 → 그 본문 줄이 생기면 도착
+        *m.cycle_tail_path.lock().unwrap() = Some(old.clone());
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(0)));
+        std::fs::write(&new, format!("{}\n", u("보통 대기열 글"))).unwrap();
+        *m.cycle_tail_path.lock().unwrap() = Some(new.clone());
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        assert!(m.cycle_arrival.lock().unwrap().is_some(), "다시 넣은 본문이 아닌 줄을 도착으로 셌다");
+        std::fs::write(&new, format!("{}\n{}\n", u("보통 대기열 글"), u(raw))).unwrap();
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        assert!(m.cycle_arrival.lock().unwrap().is_none(), "그 본문 줄이 있는데 도착이 아니다");
+        assert_eq!(j3_last_event(&daemon, "cycle.arrived")["job"], json!(9));
+        // ② 창 끝 · 입력칸 관측 불능(시험 좌석 = 마커 없음) = 건드리지 않고 실패
+        *m.cycle_tail_path.lock().unwrap() = Some(old.clone());
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(0)));
+        m.cycle_arrival.lock().unwrap().as_mut().unwrap().since -= 601.0;
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        let ev = j3_last_event(&daemon, "cycle.arrival_failed");
+        assert_eq!((ev["untouched"].clone(), ev["retried"].clone()), (json!(true), Value::Null), "{ev}");
+        // ③ 이미 다시 넣은 대기 = 다시 안 넣고 실패(retried 그대로)
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(0)));
+        {
+            let mut g = m.cycle_arrival.lock().unwrap();
+            let w = g.as_mut().unwrap();
+            w.retried = Some("clear_reput");
+            w.since -= 601.0;
+        }
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        let ev = j3_last_event(&daemon, "cycle.arrival_failed");
+        assert_eq!((ev["retried"].clone(), ev["untouched"].clone()), (json!("clear_reput"), Value::Null), "{ev}");
+        // ④ 비우기 순간의 대화 파일 ≠ 두 번째 판정 때 파일 = 세지 않고 「확인하지 못했다」
+        let before = m.pending_queue.lock().unwrap().len();
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        *m.cycle_tail_at_clear.lock().unwrap() = Some(dir.join("other.jsonl"));
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &done(Some(0)));
+        m.cycle_arrival.lock().unwrap().as_mut().unwrap().retried = Some("reinject_check");
+        m.cycle_arrival.lock().unwrap().as_mut().unwrap().since -= 601.0;
+        crate::cycle_guarantor::arrival_tick(&daemon, &m);
+        let q: Vec<String> = m.pending_queue.lock().unwrap().iter().skip(before).map(|e| e.text.clone()).collect();
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert!(q[0].contains("확인하지 못했다"), "{q:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 5-D M3 2번 재료 — 순환 점유자(pid 일치)의 권위 본문만 원문으로 적는다 · 점유자가 아니면 안 적음 · 비우기 순간의 대화 파일도 점유자의 clear_first 에서만.
+    /// 다시 넣기(reput_machine_body)는 원문이 마지막 기계 본문과 맞을 때만 쓰고 장부에 injector daemon 을 남긴다.
+    #[test]
+    fn cycle_reinject_raw_recorded_from_claim_holder_only() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-raw", r#"{"default":"allow","rules":[]}"#);
+        let me = std::process::id();
+        // 보냄마다 새 좌석(같은 좌석 두 번째 보냄은 입력칸 잔여로 타이핑 가드에 막힌다 — 410 HANDOFF 함정)
+        let pane = |pid: u32, claimed: bool| {
+            let p = v7_pane(&daemon, "master", pid);
+            *p.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+            if claimed {
+                *p.cycle_claim.lock().unwrap() = Some(crate::state::CycleClaim {
+                    pid: Some(me), since: 0.0, mono: crate::usage::ctx_guard_now(&daemon), fire_id: None,
+                    start_time: crate::state::peer_start_time(me), new_path: true,
+                });
+            }
+            p
+        };
+        let send = |sid: u64, text: &str, extra: Value| {
+            let mut p = json!({"surface_id": sid, "text": text, "quiet": true});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(1), method: "surface.send_text".into(), params: p }, Some(me)) else {
+                panic!("single reply")
+            };
+            r
+        };
+        let a = pane(999_671, false);
+        let r = send(a.id, "CG 점유 없는 권위 본문", json!({"authoritative": true}));
+        assert!(a.cycle_reinject_raw.lock().unwrap().is_none(), "점유자가 아닌데 원문을 적었다: {r}");
+        let b = pane(999_672, true);
+        let r = send(b.id, "CG 점유자 권위 본문", json!({"authoritative": true}));
+        assert_eq!(b.cycle_reinject_raw.lock().unwrap().as_deref(), Some("CG 점유자 권위 본문"), "{r}");
+        let c = pane(999_673, true);
+        *c.cycle_tail_path.lock().unwrap() = Some(dir.join("t.jsonl"));
+        let r = send(c.id, "/clear", json!({"clear_first": true}));
+        assert_eq!(c.cycle_tail_at_clear.lock().unwrap().clone(), Some(dir.join("t.jsonl")), "{r}");
+        // 다시 넣기 — 마지막 기계 본문과 안 맞으면 쓰지 않음 · 맞으면 쓰고 장부 injector daemon
+        b.inject_track.note_body("다른 본문", None);
+        assert!(!crate::cycle_guarantor::reput_machine_body(&daemon, &b), "다른 기계 본문인데 다시 넣었다");
+        b.inject_track.note_body("CG 점유자 권위 본문", None);
+        assert!(crate::cycle_guarantor::reput_machine_body(&daemon, &b));
+        let rows: Vec<Value> = j3_ledger_rows(&daemon).into_iter().filter(|r| r["sha256"] == json!(crate::delivery::digest("CG 점유자 권위 본문"))).collect();
+        assert!(rows.iter().any(|r| r["injector"] == json!("daemon")), "{rows:?}");
+        for p in [&b, &c] {
+            *p.cycle_claim.lock().unwrap() = None;
+        }
+        d12_cleanup(&daemon, &dir);
     }
 
     /// 5-F — 막 생긴 cso 의 보류가 이어지는 동안(작업 끝 → 도착 구간)은 cso 도 도착 대기를 둔다(놓친 글 재료 = 없음 · 판정 좌석 전용) ·

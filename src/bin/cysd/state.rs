@@ -2716,6 +2716,10 @@ pub struct Surface {
     pub cycle_arrival_mark: Mutex<Option<crate::cycle_guarantor::ArrivalMark>>,
     /// ★1.1.24(5-D) 도착 대기(데몬이 붙든 순환이 0·81·86 으로 끝난 뒤 · 600초 · 메모리뿐 — 데몬이 다시 뜨면 0번).
     pub cycle_arrival: Mutex<Option<crate::cycle_guarantor::ArrivalWait>>,
+    /// ★1.1.24(5-D M3 2번) 순환 점유자가 이 좌석에 마지막으로 넣은 권위 본문 원문(다시 넣기 재료 · 상한 [`crate::cycle_guarantor::REINJECT_RAW_CAP`] · 메모리뿐).
+    pub cycle_reinject_raw: Mutex<Option<String>>,
+    /// ★1.1.24(5-D K1c ⓔ) 순환 점유자가 비우기(clear_first `/…`)를 보낸 순간 좌석이 쥔 대화 파일 — 두 번째 판정 때 자리와 다르면 그 사이 바뀐 것.
+    pub cycle_tail_at_clear: Mutex<Option<std::path::PathBuf>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -8813,6 +8817,8 @@ impl Daemon {
             usage_window_estimated: Mutex::new(None),
             cycle_arrival_mark: Mutex::new(None),
             cycle_arrival: Mutex::new(None),
+            cycle_reinject_raw: Mutex::new(None),
+            cycle_tail_at_clear: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),

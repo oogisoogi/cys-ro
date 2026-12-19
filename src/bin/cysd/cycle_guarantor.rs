@@ -1572,6 +1572,55 @@ pub(crate) struct ArrivalWait {
     pub(crate) mark: Option<ArrivalMark>,
     pub(crate) since: f64,
     pub(crate) job: u64,
+    /// M3 — 한 번 다시 넣었나(`reinject_check` · `clear_reput`). 다시 넣은 뒤 한 창 더 기다리고 그래도 없으면 실패.
+    pub(crate) retried: Option<&'static str>,
+    /// K1c ⓔ — 비우기를 보낸 순간 좌석이 쥔 대화 파일(두 번째 판정 때 자리와 다르면 놓친 글을 세지 않는다 · 모름 = None = 종전).
+    pub(crate) tail_at_clear: Option<std::path::PathBuf>,
+}
+
+/// 다시 넣기 원문 상한(바이트) — 넘으면 적지 않는다(= 2번 갈래 없음 · 알림으로).
+pub(crate) const REINJECT_RAW_CAP: usize = 512 * 1024;
+
+/// 도착 ㉯ 본문 대조 열쇠 — 공백을 모두 지운 원문의 꼬리 256자(감싸기·머리 덧붙임에 흔들리지 않게 꼬리로 본다).
+pub(crate) fn reinject_needle(raw: &str) -> Option<String> {
+    let squeezed: Vec<char> = crate::state::normalize_input_text(raw).chars().filter(|c| !c.is_whitespace()).collect();
+    (!squeezed.is_empty()).then(|| squeezed[squeezed.len().saturating_sub(256)..].iter().collect())
+}
+
+/// 그 줄이 다시 넣은 본문인가(순수) — 열쇠가 없으면(원문 모름) 사용자 글 줄이면 된다(종전 규칙).
+pub(crate) fn line_is_reinject(line: &InputLine, needle: Option<&str>) -> bool {
+    if line.kind != LineKind::UserText {
+        return false;
+    }
+    let Some(n) = needle else { return true };
+    let body: String = crate::state::normalize_input_text(&unwrap_pasted(&line.text)).chars().filter(|c| !c.is_whitespace()).collect();
+    body.contains(n)
+}
+
+/// M3 2번 — 입력칸을 비우고 그 본문을 다시 넣는다(데몬 안 Inject clear_first · 한 번). 원문이 마지막 기계 본문과 맞을 때만.
+pub(crate) fn reput_machine_body(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>) -> bool {
+    let Some(raw) = s.cycle_reinject_raw.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+    let Some(body) = s.inject_track.last_body() else { return false };
+    if !crate::state::normalize_input_text(&raw).ends_with(body.norm.as_str()) {
+        return false;
+    }
+    let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = s
+        .write_tx
+        .try_send(crate::state::WriteReq::Inject { text: raw.clone(), cr_delay_ms: 400, clear_first: true, guard: None })
+        .is_ok();
+    if ok {
+        s.inject_track.note_body(&raw, None);
+        crate::delivery::record_audited_with(
+            daemon,
+            s.id,
+            &raw,
+            crate::delivery::Origin::Send,
+            None,
+            &serde_json::json!({"injector": Injector::DaemonInternal.ledger_key()}),
+        );
+    }
+    ok
 }
 
 /// 도착 대기 상한 = 큐 보류와 같은 600초(M8).
@@ -1582,6 +1631,7 @@ pub(crate) fn record_arrival_mark(s: &crate::state::Surface) {
     let path = s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mark = path.and_then(|p| std::fs::metadata(&p).ok().map(|m| ArrivalMark { path: p, offset: m.len(), at: crate::state::now_epoch() }));
     *s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()) = mark;
+    s.cycle_tail_at_clear.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 /// 작업 끝(0·81·86) → 도착 대기로(관문 대상 좌석만 — 놓친 글 알림은 사람 줄 판정 좌석의 일이다).
@@ -1597,8 +1647,9 @@ pub(crate) fn begin_arrival_wait(daemon: &std::sync::Arc<crate::state::Daemon>, 
         return;
     }
     let mark = if judged { s.cycle_arrival_mark.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    let tail_at_clear = s.cycle_tail_at_clear.lock().unwrap_or_else(|e| e.into_inner()).take();
     *s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(ArrivalWait { mark, since: crate::usage::ctx_guard_now(daemon), job: done.id });
+        Some(ArrivalWait { mark, since: crate::usage::ctx_guard_now(daemon), job: done.id, retried: None, tail_at_clear });
 }
 
 /// 놓친 글 알림 줄(순수) — None = 넣지 않음(0건). `Err` = 「확인하지 못했다」(파일이 적어 둔 자리보다 작다 · 못 읽음).
@@ -1644,19 +1695,47 @@ pub(crate) fn arrival_tick(daemon: &std::sync::Arc<crate::state::Daemon>, s: &st
         (Some(_), None) => true,
         _ => false,
     };
+    // ㉯ 를 다시 넣은 본문으로 좁힌다(M8 경계 · 원문을 모르면 종전 = 사용자 글 줄이면 도착).
+    let needle = s.cycle_reinject_raw.lock().unwrap_or_else(|e| e.into_inner()).as_deref().and_then(reinject_needle);
     let arrived = changed
         && cur
             .as_ref()
             .and_then(|p| read_tail_lines(p, TAIL_READ_BYTES))
-            .is_some_and(|ls| ls.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|r| input_line(&r).is_some_and(|x| x.kind == LineKind::UserText)));
+            .is_some_and(|ls| ls.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|r| input_line(&r).is_some_and(|x| line_is_reinject(&x, needle.as_deref()))));
     if !arrived && now - w.since < ARRIVAL_WAIT_SECS {
         return;
     }
+    // M3 — 도착 없이 창이 끝났고 아직 다시 넣지 않았으면 한 번만: 입력칸 빔 = `cys reinject --check` · 입력칸 = 그 본문 = 비우고 다시 넣기 ·
+    //   그 밖(사람 글·계수·창·관측 불능) = 건드리지 않고 아래 실패 알림.
+    let mut composer = None;
+    if !arrived && w.retried.is_none() {
+        let c = crate::governance::composer_now(daemon, s);
+        composer = Some(c);
+        let how = match c {
+            crate::governance::ComposerNow::Empty => crate::cycle_jobs::spawn_daemon_reinject_check(daemon, s.id).then_some("reinject_check"),
+            crate::governance::ComposerNow::MachineBody => reput_machine_body(daemon, s).then_some("clear_reput"),
+            crate::governance::ComposerNow::Other => None,
+        };
+        if let Some(how) = how {
+            if let Some(x) = s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                x.retried = Some(how);
+                x.since = now;
+            }
+            daemon.bus.publish("cycle.arrival_retry", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job, "how": how}));
+            return;
+        }
+    }
     s.cycle_arrival.lock().unwrap_or_else(|e| e.into_inner()).take();
     if arrived {
-        daemon.bus.publish("cycle.arrived", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job}));
+        daemon.bus.publish("cycle.arrived", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job, "retried": w.retried}));
     } else {
-        daemon.bus.publish("cycle.arrival_failed", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "job": w.job}));
+        let untouched = composer.map(|c| c == crate::governance::ComposerNow::Other);
+        daemon.bus.publish(
+            "cycle.arrival_failed",
+            "system",
+            Some(s.id),
+            serde_json::json!({"surface_id": s.id, "job": w.job, "retried": w.retried, "untouched": untouched}),
+        );
         let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| cys::surface_ref(s.id));
         daemon.push_feed_notification(
             "error",
@@ -1666,7 +1745,10 @@ pub(crate) fn arrival_tick(daemon: &std::sync::Arc<crate::state::Daemon>, s: &st
         );
     }
     let Some(m) = w.mark else { return };
-    let (size, count) = count_missed(daemon, s.id, &m);
+    // K1c ⓔ(5.2판 C-3 ⓑ) — 두 번째 판정 뒤·비우기 앞에 좌석이 쥔 대화가 바뀌었으면 세지 않고 「확인하지 못했다」 한 줄.
+    //   비우기를 보낸 순간의 대화 파일(점유자 clear_first 송신 때 적음)이 두 번째 판정 때 적은 파일과 다르면 그 사이 바뀐 것.
+    let moved_before_clear = w.tail_at_clear.as_ref().is_some_and(|t| *t != m.path);
+    let (size, count) = if moved_before_clear { (None, None) } else { count_missed(daemon, s.id, &m) };
     if let Some(text) = missed_line_text(&m.path.to_string_lossy(), m.offset, size, count) {
         let _ = crate::alert_route::enqueue_into_seat(
             daemon,
@@ -2265,6 +2347,28 @@ mod guarantee_tests {
         assert!(wait_alert_text("cso", "no_idle_verifier", true).1.contains("다 바빠요"));
         assert!(wait_alert_text("master", "busy", false).1.contains("시스템 관리 창이 꺼져"));
         assert!(held_alert_text("master").1.contains("10분쯤 조용해지면"));
+    }
+}
+
+#[cfg(test)]
+mod reinject_match_tests {
+    use super::{line_is_reinject, reinject_needle, InputLine, LineKind};
+
+    fn line(kind: LineKind, text: &str) -> InputLine {
+        InputLine { kind, text: text.into(), has_media: false, is_meta: false, compact: false, origin: None, ts: None }
+    }
+
+    /// M8 경계 — 다시 넣은 본문 꼬리(공백 무시 · 붙여넣기 감싸기 벗김)가 든 사용자 글 줄만 도착 · 원문 모름 = 사용자 글 줄이면 도착(종전).
+    #[test]
+    fn reinject_line_match_table() {
+        let raw = "[RESUME]  다시 넣은\n지침 본문";
+        let n = reinject_needle(raw);
+        assert!(line_is_reinject(&line(LineKind::UserText, "[RESUME] 다시 넣은 지침 본문"), n.as_deref()));
+        assert!(line_is_reinject(&line(LineKind::UserText, "<pasted_content id=\"a1\">\n[RESUME] 다시 넣은 지침 본문\n</pasted_content id=\"a1\">"), n.as_deref()));
+        assert!(!line_is_reinject(&line(LineKind::UserText, "보통 글"), n.as_deref()));
+        assert!(!line_is_reinject(&line(LineKind::QueueEnqueue, "[RESUME] 다시 넣은 지침 본문"), n.as_deref()));
+        assert!(line_is_reinject(&line(LineKind::UserText, "보통 글"), None));
+        assert_eq!(reinject_needle("   "), None);
     }
 }
 

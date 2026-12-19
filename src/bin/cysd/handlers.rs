@@ -21981,6 +21981,32 @@ mod tests {
         assert_eq!(cg_feed_count(&daemon, cso.id, "대화"), 0, "깃발 0 인데 알림");
     }
 
+    /// S10 — cso 자기 문턱 통보: 라우터가 버리던 자리에서 cso 자기 대기열에 한 줄(통보당 1회) · 가정 창 cso = 0줄 · 깃발 0 = 0줄.
+    /// 고치기 전 = 버리기만 한다(cso 가 자기가 문턱을 넘은 것을 알 길이 없다 · 붉음).
+    #[cfg(unix)]
+    #[test]
+    fn cso_self_notice_once_per_fire_true_gauge_only() {
+        use crate::alert_route::{route_once, AlertItem, AlertKey, Now};
+        let _pack = crate::governance::HOutsidePack::new();
+        let daemon = isolated_daemon();
+        let (cso, _w) = cg_seats(&daemon);
+        let item = AlertItem { key: AlertKey { name: "context.threshold".into(), surface: Some(cso.id), detail: None }, summary: "75%".into() };
+        let lines = |d: &Arc<Daemon>| d.get_surface(cso.id).unwrap().pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("[cycle-self]")).count();
+        route_once(&daemon, &item, Now::live(&daemon));
+        assert_eq!(lines(&daemon), 0, "가정 창(모름) cso 에 넣었다");
+        *cso.usage_window_estimated.lock().unwrap() = Some(false);
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        route_once(&daemon, &item, Now::live(&daemon));
+        std::env::remove_var("CYS_CYCLE_GATE");
+        assert_eq!(lines(&daemon), 0, "깃발 0 인데 넣었다");
+        route_once(&daemon, &item, Now::live(&daemon));
+        route_once(&daemon, &item, Now::live(&daemon));
+        assert_eq!(lines(&daemon), 1, "통보당 1회");
+        cso.ctx_loop_guard.lock().unwrap().test_set_fire(2, 0.0);
+        route_once(&daemon, &item, Now::live(&daemon));
+        assert_eq!(lines(&daemon), 2, "새 통보면 한 줄 더");
+    }
+
     /// D9 — 보증인 틱이 패닉해도 삼킨다(같은 틱의 큐 배달이 돈다 · 이벤트 1건).
     #[test]
     fn guarantor_tick_panic_is_contained() {

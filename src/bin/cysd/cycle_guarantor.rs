@@ -986,6 +986,72 @@ pub(crate) struct Guarantee {
     /// 다음 한 번 건너뛸 확인 좌석(무응답·82·83 · 5-B (7)).
     pub(crate) skip_verifier: Option<u64>,
     pub(crate) verifier_miss: u32,
+    /// cso 자기 통보 한 줄을 넣은 통보 번호(통보당 1회 · 5-A).
+    pub(crate) self_notice_seq: Option<u64>,
+}
+
+/// 좌석 행 `ctx_guard.held`·`ctx_guard.guarantee`·`ctx_guard.window_estimated`(5-K) — 남은 초는 데몬 단조 시각으로.
+pub(crate) fn seat_wire(daemon: &crate::state::Daemon, s: &crate::state::Surface) -> (Value, Value, Value) {
+    let now = crate::usage::ctx_guard_now(daemon);
+    let held = s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Value::Null, |h| {
+        serde_json::json!({"seq": h.seq, "why": h.why, "verifier": h.verifier, "age_secs": (now - h.at).max(0.0).round() as u64, "alerted": h.alerted})
+    });
+    let g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let guarantee = serde_json::json!({
+        "waiting": g.waiting,
+        "attempts_1h": g.attempts.iter().filter(|t| now - **t < 3600.0).count(),
+        "backoff_secs": (g.backoff_until - now).max(0.0).round() as u64,
+        "backoff_level": g.backoff_level,
+    });
+    let est = (*s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner())).map_or(Value::Null, Value::Bool);
+    (held, guarantee, est)
+}
+
+/// cso 자기 통보 한 줄 텍스트(5-A · 순수).
+pub(crate) fn cso_self_notice_text(pct: Option<u8>) -> String {
+    let p = pct.map(|p| format!(" {p}%")).unwrap_or_default();
+    format!("[cycle-self] 컨텍스트{p} — cys cycle-agent --role cso --detach 한 번이면 데몬이 순환을 맡는다(저장 지시가 오면 그때 저장). master 에게 부탁하지 않는다.")
+}
+
+/// cso 자기 통보 — 라우터가 cso 자기 경보를 버리던 자리에서 부른다(5-A). 참 계기 cso 좌석 · 깃발 켬 · 풀리지 않은 통보 · 통보당 1회.
+/// master·ceo 에는 넣지 않는다(턴 경계 배달 = 사람이 답을 읽는 중에 스스로 비우게 된다 · N1) · 가정 창 좌석에도 넣지 않는다(B3).
+pub(crate) fn cso_self_notice(daemon: &std::sync::Arc<crate::state::Daemon>, sid: u64) {
+    if !crate::knobs::cycle_gate_enabled() {
+        return;
+    }
+    if daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).get("cso") != Some(&sid) {
+        return;
+    }
+    let Some(s) = daemon.get_surface(sid) else { return };
+    if *s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner()) != Some(false) {
+        return;
+    }
+    let (seq, live) = {
+        let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+        (g.seq, g.seq > g.resolved_through)
+    };
+    if !live {
+        return;
+    }
+    {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        if g.self_notice_seq == Some(seq) {
+            return;
+        }
+        g.self_notice_seq = Some(seq);
+    }
+    let pct = s.observed_usage.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|u| u.ctx_pct);
+    let _ = crate::alert_route::enqueue_into_seat(
+        daemon,
+        sid,
+        cso_self_notice_text(pct),
+        Some("cycle-guarantor".to_string()),
+        "cycle_self_notice",
+        100,
+        None,
+        crate::alert_route::FreezeGuard::Daemon,
+        None,
+    );
 }
 
 /// 시도 예산(순수) — 물러남 · 직전 시도 뒤 120초 · 1시간 6회.

@@ -1354,6 +1354,8 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
     use clear_guard::Phase;
     // ★(수정 6회차 V42R-1) 비동기 사이클 작업(`cys cycle-agent --detach`) — 작업 락은 가드 락 전에 따로(중첩 없음).
     let job = crate::cycle_jobs::seat_job(daemon, s.id);
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K) held 기록 · 보증인 상태 · 가정 창 표지 — 각 락은 따로(가드 락 전 · 중첩 없음).
+    let (held, guarantee, window_estimated) = crate::cycle_guarantor::seat_wire(daemon, s);
     // 점유 락과 가드 락은 따로 잡는다(중첩 없음).
     let claim = {
         let c = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,6 +1383,9 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         "resolved_through": g.resolved_through,
         "claim": claim,
         "job": job,
+        "held": held,
+        "guarantee": guarantee,
+        "window_estimated": window_estimated,
         "edge_run": g.edge_run,
         // ★(수정 5회차 · R1V4-1) 고리 회차(24시간 공백 뒤 새로 셈 · feed 는 2의 거듭제곱 번째) · 24시간 복귀 발화 수.
         "edge_episode": g.edge_episode,

@@ -334,13 +334,34 @@ pub(crate) enum AgentHop {
 /// 인터프리터면 엔트리는 argv 에서 읽는다 — 매처는 뿌리 존재 판정의 자리 매처(`governance::root_cmd_is_agent`) 그대로다.
 /// 호출자 자신의 argv 는 보지 않는다(본문에 실행 이름 낱말을 넣은 사람 send 가 에이전트로 읽히지 않게 · codex 5.6R-1 ㉮).
 pub(crate) fn chain_agent_hop(hops: &[Hop], specs: &[(String, crate::governance::RootAgentSpec)]) -> AgentHop {
-    let _ = (hops, specs); AgentHop::Passed // 붉은 시험용 껍데기 = 옛 동작(좌석이면 기계)
+    if specs.is_empty() {
+        return AgentHop::NotPassed; // 좌석 에이전트를 모른다(맨 셸 칸) = 사람 쪽
+    }
+    let mut unreadable = false;
+    for h in hops {
+        let Some(image) = &h.image else {
+            unreadable = true;
+            continue;
+        };
+        let mut argv = vec![image.clone()];
+        if let Some(a) = &h.argv {
+            argv.extend(a.iter().skip(1).cloned());
+        }
+        if crate::governance::root_cmd_is_agent(&argv, specs) {
+            return AgentHop::Passed;
+        }
+    }
+    if unreadable {
+        AgentHop::ImageUnreadable
+    } else {
+        AgentHop::NotPassed
+    }
 }
 
 /// 시작 시각 대조(D30 · ㉯) — 적어 둔 값과 지금 값이 **Some==Some** 이고 0 이 아닐 때만(0 = 맥 경량 판독의 타 사용자 값 = 모름).
 /// 꼴은 창작자 원장의 `creator_matches` 와 같다(pid 재사용·관측 실패 fail-closed).
 pub(crate) fn start_time_matches(recorded: Option<u64>, now: Option<u64>) -> bool {
-    let _ = (recorded, now); true // 붉은 시험용 껍데기 = 옛 동작(pid 만)
+    matches!((recorded, now), (Some(r), Some(n)) if r != 0 && r == n)
 }
 
 /// ㉰ — 보냄 프로세스가 그 좌석 점유를 쥔 **순환 도구 자체**인가: pid ∧ 시작 시각 ∧ 실행 이미지 = 데몬이 아는 `cys` ∧ 첫 하위
@@ -352,7 +373,24 @@ pub(crate) fn is_claim_holder(
     caller: &Hop,
     cys_image: &std::path::Path,
 ) -> bool {
-    let _ = (caller_start_now, caller, cys_image); matches!(claim, Some((Some(p), _)) if p == caller_pid) // 붉은 시험용 껍데기 = 옛 동작(pid 만)
+    let Some((Some(pid), recorded_start)) = claim else {
+        return false;
+    };
+    if pid != caller_pid || !start_time_matches(recorded_start, caller_start_now) {
+        return false;
+    }
+    let Some(image) = &caller.image else {
+        return false;
+    };
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon(std::path::Path::new(image)) != canon(cys_image) {
+        return false;
+    }
+    caller
+        .argv
+        .as_ref()
+        .and_then(|a| a.iter().skip(1).find(|w| !w.starts_with('-')))
+        .is_some_and(|w| w == "cycle-agent")
 }
 
 #[cfg(test)]

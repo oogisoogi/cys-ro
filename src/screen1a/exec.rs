@@ -33,7 +33,9 @@ pub struct Claude {
 }
 impl Claude {
     pub fn new(bin: std::path::PathBuf, work: std::path::PathBuf, config_dir: String) -> Claude {
-        let spare = plan::Warm::spawn(&bin, &work, &config_dir).ok();
+        // 환경 검사를 예비를 띄우기 전에(과금 길이면 프로세스 0)
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let spare = if plan::billing_env(&env).is_some() { None } else { plan::Warm::spawn(&bin, &work, &config_dir).ok() };
         Claude { bin, work, config_dir, spare }
     }
 }
@@ -51,7 +53,8 @@ impl Planner for Claude {
         w.ask(user_json, stop)
     }
     fn warm(&mut self) {
-        if self.spare.is_none() {
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        if self.spare.is_none() && plan::billing_env(&env).is_none() {
             self.spare = plan::Warm::spawn(&self.bin, &self.work, &self.config_dir).ok(); // 다음 명령 예비(새 대화)
         }
     }
@@ -521,7 +524,9 @@ impl Engine {
         self.pending = None; // 새 명령 = 앞 카드 폐기(무응답 = 실행 0)
         let r = self.run_inner(input, stop, &mut tm);
         tm.total_ms = t0.elapsed().as_millis() as u64;
-        self.planner.warm();
+        if self.off.is_none() {
+            self.planner.warm(); // 꺼진 뒤에는 예비를 띄우지 않음(m3)
+        }
         (r, tm)
     }
 

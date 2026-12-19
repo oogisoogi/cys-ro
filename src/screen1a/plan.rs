@@ -11,6 +11,8 @@ pub const MODEL: &str = "claude-haiku-5-5";
 /// 바꾸면 안 되는 다섯 깃발(설계 2-㉢ 호출 꼴) — 빠지면 화면 글이 대화 기록 파일로 남고 사용자 훅·MCP·CLAUDE.md 가 실린다.
 pub const FIVE_FLAGS: [&str; 5] = ["--setting-sources", "--strict-mcp-config", "--tools", "--no-session-persistence", "--system-prompt"];
 /// 계획 시한(설계 2-㉢ 시한·끊기): 8초 넘으면 그 프로세스를 끊는다.
+/// 관문용 고정 글(화면 글 0) — 예비 프로세스 첫 말 · 그 init 의 apiKeySource 가 "none" 일 때만 화면 글을 보낸다(VERIFY-IMPL-1 M7).
+pub const PROBE_TEXT: &str = "{\"명령\":\"(점검 · 할 일 없음)\",\"창\":[]}";
 pub const PLAN_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub const SYSTEM_PROMPT: &str = "너는 맥 텍스트 편집기 조작 계획기다. 생각하지 말고 곧바로 JSON 한 줄만 답한다(설명 금지). \
@@ -58,6 +60,8 @@ pub struct Out {
     /// `usage.output_tokens_details.thinking_tokens` — 없으면 None(장부에 「미측정」).
     pub thinking: Option<u64>,
     pub api_key_source: String,
+    /// ask 안에서 관문(고정 글 결과)을 기다린 시간 — 예비가 다 데워졌으면 ≈0.
+    pub gate_ms: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,7 +115,13 @@ impl Warm {
         cmd.args(args()).current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         cmd.env_remove("NODE_OPTIONS").env("CLAUDE_CONFIG_DIR", config_dir).env("DISABLE_AUTOUPDATER", "1");
         let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
+        // 관문 고정 글(화면 글 0)을 띄우자마자 보냄 — init(apiKeySource)은 첫 말 뒤에만 나온다(검증 좌석 실측)
+        if let Some(w) = stdin.as_mut() {
+            let probe = serde_json::json!({"type": "user", "message": {"role": "user", "content": PROBE_TEXT}}).to_string();
+            writeln!(w, "{probe}")?;
+            w.flush()?;
+        }
         let stdout = child.stdout.take().expect("stdout");
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -133,9 +143,28 @@ impl Warm {
         let t0 = Instant::now();
         let msg = serde_json::json!({"type": "user", "message": {"role": "user", "content": user_json}}).to_string();
         let r = (|| {
+            // ① 관문: 고정 글의 init·result 를 먼저 받는다 — apiKeySource ≠ none 이거나 init 없이 결과 = 끔(화면 글 0 인 채)
+            let mut gate = Out::default();
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(Err::Stopped);
+                }
+                let left = PLAN_TIMEOUT.checked_sub(t0.elapsed()).ok_or(Err::Timeout)?;
+                match self.lines.recv_timeout(left.min(Duration::from_millis(100))) {
+                    Ok(l) => {
+                        if absorb(&l, &mut gate)? {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Err(Err::Closed("stdout".into())),
+                }
+            }
+            let gate_ms = t0.elapsed().as_millis() as u64;
+            // ② 관문을 지난 프로세스에만 화면 글
             let w = self.stdin.as_mut().ok_or(Err::Closed("stdin".into()))?;
             writeln!(w, "{msg}").and_then(|_| w.flush()).map_err(|e| Err::Closed(e.to_string()))?;
-            let mut out = Out::default();
+            let mut out = Out { api_key_source: gate.api_key_source.clone(), gate_ms, ..Default::default() };
             loop {
                 if stop.load(Ordering::SeqCst) {
                     return Err(Err::Stopped);
@@ -188,6 +217,7 @@ pub fn ledger_line(o: Option<&Out>, n_wins: usize, n_steps: usize, outcome: &str
     let mut v = serde_json::json!({"ts": ts, "n_wins": n_wins, "n_steps": n_steps, "outcome": outcome});
     if let Some(o) = o {
         v["ms"] = o.ms.into();
+        v["gate_ms"] = o.gate_ms.into();
         v["input_tokens"] = o.input_tokens.into();
         v["cache_read"] = o.cache_read.into();
         v["cache_creation"] = o.cache_creation.into();
@@ -200,6 +230,55 @@ pub fn ledger_line(o: Option<&Out>, n_wins: usize, n_steps: usize, outcome: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M7: 가짜 claude — 받은 stdin 줄을 $CLAUDE_CONFIG_DIR/stdin.log 에 적고, 말마다 init(apiKeySource=$1) + result 를 낸다(init 은 첫 말 뒤에만 = 실측 꼴).
+    fn fake(dir: &std::path::Path, src: &str) -> std::path::PathBuf {
+        let p = dir.join(format!("fake-claude-{src}"));
+        std::fs::write(&p, format!("#!/bin/sh\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> \"$CLAUDE_CONFIG_DIR/stdin.log\"; echo '{{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"{src}\"}}'; echo '{{\"type\":\"result\",\"result\":\"{{}}\",\"usage\":{{}}}}'; done\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    struct TDir(std::path::PathBuf);
+    impl TDir {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn tdir(tag: &str) -> TDir {
+        let p = std::env::temp_dir().join(format!("s1a-m7-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TDir(p)
+    }
+    const SCREEN: &str = "SCREEN-TEXT-품목-17-35623";
+    #[cfg(unix)]
+    #[test]
+    fn m7_screen_text_never_sent_before_subscription_gate() {
+        let d = tdir("key");
+        let w = Warm::spawn(&fake(d.path(), "ANTHROPIC_API_KEY"), d.path(), &d.path().display().to_string()).unwrap();
+        let r = w.ask(SCREEN, &AtomicBool::new(false));
+        assert!(matches!(r, Err(Err::Billing(_))), "{r:?}");
+        let log = std::fs::read_to_string(d.path().join("stdin.log")).unwrap_or_default();
+        assert!(!log.contains(SCREEN), "관문 전에 화면 글이 나감: {log}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn m7_gate_passed_then_screen_text_goes() {
+        let d = tdir("none");
+        let w = Warm::spawn(&fake(d.path(), "none"), d.path(), &d.path().display().to_string()).unwrap();
+        let r = w.ask(SCREEN, &AtomicBool::new(false));
+        assert!(r.is_ok(), "{r:?}");
+        let log = std::fs::read_to_string(d.path().join("stdin.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains("점검 · 할 일 없음") && !lines[0].contains(SCREEN) && lines[1].contains(SCREEN), "{log}");
+    }
 
     #[test]
     fn five_flags_exact_and_model() {

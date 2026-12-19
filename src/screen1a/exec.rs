@@ -100,12 +100,48 @@ fn hash(s: &str) -> u64 {
 }
 
 pub fn app_pids() -> Vec<i32> {
-    let out = crate::hidden_command("/usr/bin/pgrep").args(["-x", APP_NAME]).output();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().filter_map(|s| s.parse().ok()).collect()).unwrap_or_default()
+    pgrep_pids().unwrap_or_default()
 }
 
-fn is_app(pid: i32) -> bool {
-    crate::hidden_command("/bin/ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with(&format!("/{APP_NAME}"))).unwrap_or(false)
+/// pgrep 결과 해석(순수) — 종료 코드 1 = 없음(빈 목록) · 0 = 목록 · 그 밖(오류·신호) = Err. 오류를 「없음」 으로 읽지 않는다(VERIFY-IMPL-1 B1).
+pub fn parse_pgrep(code: Option<i32>, stdout: &str) -> Result<Vec<i32>, String> {
+    let pids: Vec<i32> = stdout.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+    match code {
+        Some(1) if pids.is_empty() => Ok(pids),
+        Some(0) if !pids.is_empty() => Ok(pids),
+        c => Err(format!("pgrep 결과를 못 믿음(종료 코드 {c:?} · pid {}개)", pids.len())),
+    }
+}
+
+fn pgrep_pids() -> Result<Vec<i32>, String> {
+    let o = crate::hidden_command("/usr/bin/pgrep").args(["-x", APP_NAME]).output().map_err(|e| format!("pgrep 실패({e})"))?;
+    parse_pgrep(o.status.code(), &String::from_utf8_lossy(&o.stdout))
+}
+
+/// 실행기 소유 인스턴스의 명령줄인가(순수) — 실행 파일이 텍스트 편집기 ∧ INSTANCE_ARGS 여섯(쌍 셋)이 그대로 다 있음.
+pub fn args_owned(args: &str) -> bool {
+    let t: Vec<&str> = args.split_whitespace().collect();
+    t.first().is_some_and(|exe| exe.ends_with(&format!("/{APP_NAME}"))) && INSTANCE_ARGS.chunks(2).all(|kv| t.windows(2).any(|w| w == kv))
+}
+
+fn ps_args(pid: i32) -> Option<String> {
+    let o = crate::hidden_command("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// 소유로 삼아도 되는 pid 인가(채택·재사용 모두) — 명령줄을 못 읽거나 인자가 하나라도 없으면 아니다.
+fn is_owned(pid: i32) -> bool {
+    ps_args(pid).is_some_and(|a| args_owned(&a))
+}
+
+/// 띄운 뒤 새 pid 고르기(순수) — 열기 전 집합과의 차집합 ∧ 명령줄에 INSTANCE_ARGS. 0 = 아직(기다림) · 1 = 그것 · 2 이상 = Err.
+pub fn pick_new(before: &[i32], after: &[i32], args_of: &dyn Fn(i32) -> Option<String>) -> Result<Option<i32>, String> {
+    let new: Vec<i32> = after.iter().copied().filter(|p| !before.contains(p)).filter(|&p| args_of(p).is_some_and(|a| args_owned(&a))).collect();
+    match new.len() {
+        0 => Ok(None),
+        1 => Ok(Some(new[0])),
+        _ => Err("새 인스턴스가 둘 이상".into()),
+    }
 }
 
 /// 창 번호 목록.
@@ -125,27 +161,32 @@ fn new_doc_item(pid: i32) -> Result<El, String> {
 
 /// 실행기 소유 인스턴스(살아 있으면 다시 씀 · 아니면 새로 뒤에서 띄움 — 새 pid 가 정확히 하나여야).
 pub fn launch_instance() -> Result<i32, String> {
-    let before = app_pids();
+    let before = pgrep_pids().map_err(|e| format!("{e} — 띄우지 않음"))?;
     let st = crate::hidden_command("/usr/bin/open").args(["-n", "-g", "-a", APP_NAME, "--args"]).args(INSTANCE_ARGS).status().map_err(|e| e.to_string())?;
     if !st.success() {
         return Err("앱을 못 띄움".into());
     }
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(6) {
-        let new: Vec<i32> = app_pids().into_iter().filter(|p| !before.contains(p)).collect();
-        match new.len() {
-            0 => std::thread::sleep(Duration::from_millis(50)),
-            1 => {
+        let after = match pgrep_pids() {
+            Ok(a) => a,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        match pick_new(&before, &after, &ps_args)? {
+            None => std::thread::sleep(Duration::from_millis(50)),
+            Some(p) => {
                 // 메뉴 막대가 접근성에 뜰 때까지
                 while t0.elapsed() < Duration::from_secs(6) {
-                    if new_doc_item(new[0]).is_ok() {
-                        return Ok(new[0]);
+                    if new_doc_item(p).is_ok() {
+                        return Ok(p);
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 return Err("새 인스턴스 메뉴를 못 읽음".into());
             }
-            _ => return Err("새 인스턴스가 둘 이상".into()),
         }
     }
     Err("새 인스턴스가 안 뜸".into())
@@ -359,7 +400,7 @@ impl Engine {
     /// 소유 인스턴스 pid(살아 있으면 다시 씀).
     pub fn instance(&mut self) -> Result<i32, String> {
         if let Some(p) = self.owned_pid {
-            if is_app(p) {
+            if is_owned(p) {
                 return Ok(p);
             }
             self.last = None;
@@ -558,6 +599,48 @@ mod pure {
     const SRC: &str = "품목-17: 35623\n품목-18: 43542";
     fn src_body(_: usize) -> Option<String> {
         Some(SRC.into())
+    }
+
+    // ── B1 소유 인스턴스 채택(사용자 텍스트 편집기 = 구름 저장 켜짐 → 채택 0)
+    const EXE: &str = "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit";
+    fn ours() -> String {
+        format!("{EXE} {}", INSTANCE_ARGS.join(" "))
+    }
+    #[test]
+    fn b1_pgrep_error_is_not_empty() {
+        assert_eq!(parse_pgrep(Some(1), ""), Ok(vec![]));
+        assert_eq!(parse_pgrep(Some(0), "38243\n38400\n"), Ok(vec![38243, 38400]));
+        assert!(parse_pgrep(Some(2), "").is_err());
+        assert!(parse_pgrep(Some(3), "").is_err());
+        assert!(parse_pgrep(None, "").is_err());
+        assert!(parse_pgrep(Some(0), "").is_err(), "0 인데 목록 빔 = 어긋남");
+    }
+    #[test]
+    fn b1_args_must_hold_every_instance_arg() {
+        assert!(args_owned(&ours()));
+        assert!(!args_owned(EXE), "사용자 인스턴스(인자 없음)");
+        assert!(!args_owned(&format!("{EXE} -NSDocumentSaveNewDocumentsToCloud NO -ApplePersistenceIgnoreState YES")), "인자 일부만");
+        assert!(!args_owned(&format!("{EXE} -NSDocumentSaveNewDocumentsToCloud YES -ApplePersistenceIgnoreState YES -NSQuitAlwaysKeepsWindows NO")), "값이 다름");
+        assert!(!args_owned(&format!("/tmp/Other {}", INSTANCE_ARGS.join(" "))), "다른 실행 파일");
+        assert!(!args_owned(&format!("{EXE} -NSDocumentSaveNewDocumentsToCloud -ApplePersistenceIgnoreState NO YES -NSQuitAlwaysKeepsWindows NO")), "쌍이 어긋남");
+    }
+    #[test]
+    fn b1_user_instance_is_never_adopted() {
+        let user = |_p: i32| Some(EXE.to_string());
+        // pgrep 이 한 번 빈 목록(before=[])이었고 첫 조회에 사용자 pid 만 보임 = 채택 0(기다림)
+        assert_eq!(pick_new(&[], &[38243], &user), Ok(None));
+        // 사용자 인스턴스만 있음(새 pid 없음)
+        assert_eq!(pick_new(&[38243], &[38243], &user), Ok(None));
+        // 인자 일부만 맞는 새 pid
+        let part = |_p: i32| Some(format!("{EXE} -NSDocumentSaveNewDocumentsToCloud NO"));
+        assert_eq!(pick_new(&[], &[500], &part), Ok(None));
+        // 명령줄 못 읽음 = 채택 0
+        assert_eq!(pick_new(&[], &[500], &|_| None), Ok(None));
+        // 사용자 것 + 우리 것 = 우리 것만
+        let mix = |p: i32| Some(if p == 500 { ours() } else { EXE.to_string() });
+        assert_eq!(pick_new(&[], &[38243, 500], &mix), Ok(Some(500)));
+        // 인자 맞는 새 pid 둘 = Err
+        assert!(pick_new(&[], &[500, 501], &|_| Some(ours())).is_err());
     }
 
     // ── 읽기(옮기기 꼴 B 실기 20/20 멈춤의 까닭 = 출처 창 제목이 바뀌어 맞는 창 0 이 조용히 빠짐 · 12-19 live-t2 찍기)

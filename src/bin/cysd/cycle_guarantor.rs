@@ -534,7 +534,26 @@ pub(crate) enum Presence {
 /// 대화 기록에서 ㉡(사람 쪽으로 센 마지막 들어온 글 시각)과 ㉥(사람 글에서 시작된 턴의 답이 끝난 시각)을 뽑는다.
 /// 끊는 줄 = 새 턴을 여는 사용자 글 줄만(세지 않는 줄도 끊는다) · 도구 결과 줄·`queued_command`·넣기 줄은 끊지 않는다.
 pub(crate) fn human_marks(lines: &[Value], ledger: &mut LedgerMatcher) -> (Option<f64>, Option<f64>) {
-    let _ = (lines, ledger); (None, None) // 붉은 시험용 껍데기
+    let mut last_human: Option<f64> = None;
+    let mut reply_end: Option<f64> = None;
+    let mut turn_is_human = false;
+    for rec in lines {
+        if let Some(line) = input_line(rec) {
+            let human = classify(&line, ledger) == Verdict::Human;
+            if human {
+                last_human = max_opt(last_human, line.ts);
+            }
+            if line.kind == LineKind::UserText {
+                turn_is_human = human; // 새 턴
+            }
+            continue;
+        }
+        if turn_is_human && rec.get("type").and_then(Value::as_str) == Some("assistant") {
+            let ts = rec.get("timestamp").and_then(Value::as_str).and_then(parse_ts);
+            reply_end = max_opt(reply_end, ts);
+        }
+    }
+    (last_human, reply_end)
 }
 
 fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -547,7 +566,41 @@ fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 /// 사람 있음 판정 — 양성 증거가 `window` 초 동안 0 이면 음성. 못 읽은 입구가 있으면 안 섬(틀리는 방향 = 늦어짐).
 pub(crate) fn judge_presence(now: f64, window: f64, inp: &PresenceInputs, ledger: &mut LedgerMatcher) -> Presence {
-    let _ = (now, window, inp, ledger); Presence::Negative // 붉은 시험용 껍데기 = 옛 동작(관문 없음)
+    if inp.queue_human {
+        return Presence::Positive("queue_human");
+    }
+    match inp.input_box_human {
+        Some(true) => return Presence::Positive("input_box"),
+        None => return Presence::Unjudged("screen_unreadable"),
+        Some(false) => {}
+    }
+    let (mut base, mut why) = (inp.daemon_started, "daemon_recent");
+    let mut lift = |t: Option<f64>, w: &'static str| {
+        if let Some(t) = t {
+            if t > base {
+                base = t;
+                why = w;
+            }
+        }
+    };
+    lift(Some(inp.seat_created), "seat_recent");
+    lift(inp.last_key, "key");
+    if inp.has_transcript {
+        match &inp.transcript {
+            Some(lines) => {
+                let (h, r) = human_marks(lines, ledger);
+                lift(h, "human_line");
+                lift(r, "reply_end");
+            }
+            None if now - inp.seat_created >= TAIL_ATTACH_GRACE_SECS => return Presence::Unjudged("transcript_unattached"),
+            None => {}
+        }
+    }
+    if now - base < window {
+        Presence::Positive(why)
+    } else {
+        Presence::Negative
+    }
 }
 
 #[cfg(test)]

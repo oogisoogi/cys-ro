@@ -2025,7 +2025,10 @@ v0.14.42 가산분(additive):
   다시 맡기지 않는다) · `self_sync_denied`(자기 순환은 `--detach` 로) · 답에 `text`(보증인을 끄면 「한 고비 끝난 뒤 다시 맡겨라」). 깃발
   `CYS_CYCLE_GATE`·`CYS_CYCLE_GUARANTOR`·`CYS_CYCLE_ROLE_SAVE_MASTER`(끄는 값 `0` · 환경값 또는 `~/.cys/policy.json`). 좌석 행 `ctx_guard.held`·
   `ctx_guard.guarantee`·`ctx_guard.window_estimated`. 이벤트 `cycle.gate_observed`·`cycle.held`·`cycle.held_cleared`·`cycle.guarantee_waiting`·
-  `cycle.guarantee_started`·`cycle.guarantee_panic`·`cycle.arrived`·`cycle.arrival_failed`. 큐 출처 `cycle_self_notice`(cso 자기 통보 한 줄)·
+  `cycle.guarantee_started`·`cycle.guarantee_panic`·`cycle.arrived`·`cycle.arrival_failed`(가산 키 `retried`·`untouched`)·`cycle.arrival_retry`(`how` =
+  `reinject_check` 입력칸이 비어 `reinject --check` 한 번 | `clear_reput` 입력칸에 남은 그 본문을 비우고 다시 넣기 한 번)·`queue.guarantee_hold_released`
+  (막 생긴 cso 의 대기열 보류 `guarantee_hold` 가 구간 상한 300·630·600초를 넘겨 풀림). 순환 6단계는 상태줄이 없으면 좌석이 쥔 대화로 비워짐을
+  확인한다(깃발 켬). 큐 출처 `cycle_self_notice`(cso 자기 통보 한 줄)·
   `cycle_missed_notice`(순환 직전 글 N건 알림 · 본문 없음). 알아 둘 것:
   · 대화 정리는 10분쯤 조용할 때 시작해요. 정리가 시작되는 바로 그 1~2초에 폰(Remote Control)으로 보낸 글은 정리와 겹칠 수 있어요. 그 글은 새 대화에
     「글이 있었다」 는 알림만 남으니 한 번 더 보내 주세요.

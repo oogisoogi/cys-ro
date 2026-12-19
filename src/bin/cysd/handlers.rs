@@ -13937,6 +13937,17 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(&id, "acl_denied", &e));
             }
             let on = params.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문 — 순환 도구가 낸 켬(bind_owner)만 · 표지를 켜기 전에.
+            if on && params.get("bind_owner").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let requester = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+                if let Some(why) = crate::cycle_guarantor::quiesce_gate(daemon, &surface, requester) {
+                    return Reply::Single(err_response(
+                        &id,
+                        why,
+                        "cycle gate: 지금은 아님 — 사람과 대화 중이거나 판정이 서지 않았다(표지 안 켬 · 비우기 송신 0건 · 데몬이 다시 본다)",
+                    ));
+                }
+            }
             {
                 let mut cur = surface.agent_status.lock().unwrap();
                 // context_pct·task는 보존하고 state만 전환한다.
@@ -21631,6 +21642,42 @@ mod tests {
         assert_eq!(r["claim"], json!("claimed"), "기존 길은 재기만: {r}");
         assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["why"], json!("held_human"));
         daemon.delegated_callers.lock().unwrap().remove(&me);
+        d12_cleanup(&daemon, &dir);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문 — 순환 도구의 표지 켬(bind_owner)이 새 길이고 사람 있음이면
+    /// 오류 held_human + 표지 안 켬 · 기존 길은 켜고 이벤트만 · bind_owner 없는 켬(손 `cys quiesce`)은 판정하지 않는다.
+    #[test]
+    fn cycle_gate_quiesce_second_judgment() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-quiesce", r#"{"default":"allow","rules":[]}"#);
+        let me = std::process::id();
+        let q = |target: u64, bind: bool| -> Value {
+            let Reply::Single(r) = dispatch(
+                &daemon,
+                Request { id: json!(1), method: "surface.quiesce".into(), params: json!({"surface_id": target, "on": true, "bind_owner": bind}) },
+                Some(me),
+            ) else {
+                panic!("single reply")
+            };
+            r
+        };
+        let master = v7_pane(&daemon, "master", 999_670);
+        let cso = v7_pane(&daemon, "cso", 999_671);
+        daemon.delegated_callers.lock().unwrap().insert(me, master.id);
+        daemon.caller_cache.lock().unwrap().clear();
+        let r = q(master.id, true);
+        assert_eq!(r["error"]["code"], json!("held_human"), "새 길 · 막 생긴 좌석 = 보류창: {r}");
+        assert_ne!(master.agent_status.lock().unwrap().as_ref().map(|s| s.state.clone()), Some("quiescing".to_string()));
+        let r = q(master.id, false);
+        assert_eq!(r["ok"], json!(true), "bind_owner 없는 켬은 판정하지 않는다: {r}");
+        daemon.delegated_callers.lock().unwrap().insert(me, cso.id);
+        daemon.caller_cache.lock().unwrap().clear();
+        let r = q(master.id, true);
+        assert_eq!(r["ok"], json!(true), "기존 길 = 재기만: {r}");
+        assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["stage"], json!("quiesce"));
+        daemon.delegated_callers.lock().unwrap().remove(&me);
+        *master.quiesce_owner.lock().unwrap() = None;
         d12_cleanup(&daemon, &dir);
     }
 

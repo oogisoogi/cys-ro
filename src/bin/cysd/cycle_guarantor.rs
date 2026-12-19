@@ -769,6 +769,39 @@ pub(crate) fn claim_gate(
     ClaimGate::Pass
 }
 
+/// 두 번째 — 비우기 바로 앞(`surface.quiesce` 켬 · `bind_owner`) · 대상이 master·ceo 일 때 ㉢ 만 다시 본다(설계 5-0 (4)).
+/// 새 길(요청 좌석 = 대상)은 거부 이유를 돌려주고(표지 안 켬 = 비우기 송신 0건) · 기존 길은 이벤트만 남기고 None.
+pub(crate) fn quiesce_gate(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    s: &std::sync::Arc<crate::state::Surface>,
+    requester: Option<u64>,
+) -> Option<&'static str> {
+    if !crate::knobs::cycle_gate_enabled() || !presence_judged_seat(daemon, s.id) {
+        return None;
+    }
+    let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let now = crate::state::now_epoch();
+        let (inp, mut ledger) = presence_inputs(daemon, s, now);
+        judge_presence(now, QUIET_SECS, &inp, &mut ledger)
+    }))
+    .unwrap_or(Presence::Unjudged("panic"));
+    let why = match judged {
+        Presence::Negative => return None,
+        Presence::Positive(_) => "held_human",
+        Presence::Unjudged(_) => "held_unjudged",
+    };
+    if requester == Some(s.id) {
+        return Some(why);
+    }
+    daemon.bus.publish(
+        "cycle.gate_observed",
+        "system",
+        Some(s.id),
+        serde_json::json!({"surface_id": s.id, "would": "busy", "why": why, "path": "existing", "stage": "quiesce", "requester": requester}),
+    );
+    None
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.

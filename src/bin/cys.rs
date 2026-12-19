@@ -26172,7 +26172,17 @@ fn resolve_role_or_surface(
 /// cycle-agent가 대상 surface를 quiescing(=채널 inbox 주입 보류)으로 마킹/해제한다(§2.2 S5).
 /// clear 직전 on, resume 후(또는 실패해도) off로 호출해 clear·복원 구간의 채널 주입을 봉한다.
 fn set_surface_quiescing(sid: u64, on: bool) -> Result<(), String> {
-    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ())
+    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ()).map_err(quiesce_gate_err)
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문의 거부(held_human·held_unjudged)를 96(「지금은 아님」)으로 —
+/// 그 밖 오류는 그대로(종전 끝 코드).
+fn quiesce_gate_err(e: String) -> String {
+    if e.contains("held_human") || e.contains("held_unjudged") {
+        format!("{CYCLE_HELD_TOKEN} 비우기 직전 관문 — {e}")
+    } else {
+        e
+    }
 }
 
 /// ★(0.14.42 · RR1-ROLE-1) 사이클 표지 끔이 싣는 결과 — 데몬 clear 가드는 이것으로 '사이클 끝'을 판정한다(추측하지 않는다).
@@ -53510,6 +53520,14 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert_eq!(sent, 0, "{verdict}: 건너뛴 사이클이 송신했다 {calls:?}");
             assert_eq!(calls.iter().filter(|(m, _)| m == "surface.cycle_claim").count(), 1, "{verdict}: 점유 질의 1회(해제 없음)");
         }
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 두 번째 관문 거부 → 96 · 그 밖 오류는 그대로.
+    #[test]
+    fn quiesce_gate_err_maps_held_to_96() {
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_human: cycle gate".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_unjudged: x".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(quiesce_gate_err("acl_denied: x".into()), "acl_denied: x");
     }
 
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 관문의 덧칸 gate — held_human·held_unjudged = 96(「지금은 아님」 ·

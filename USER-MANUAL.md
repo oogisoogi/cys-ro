@@ -2018,8 +2018,20 @@ v0.14.42 가산분(additive):
   `observed_age_secs`·`redelivery`
 - 비동기 사이클(수정 6회차 · `cysr cycle-agent --detach`): `surface.cycle_detach` {surface_id, verifier?, timeout?, fire_id?,
   save_files?, resume_text?} → `detach` = accepted(`job`·`state` running|pending·`position`·`requester`) | stale | busy
-  (`holder_pid`·`holder_fire_id` 또는 `job`) | repeat(`job`·`rc`) · 오류 `detach_requires_seat`·`self_clear_denied`·`paused`·
-  `pending_full` · 인가는 `surface.quiesce` 와 같다. `surface.inject_lock` {surface_id, release?} → `lock` = locked | busy |
+  (`holder_pid`·`holder_fire_id` 또는 `job`) | repeat(`job`·`rc`) · 오류 `detach_requires_seat`·`self_clear_denied`(깃발 `CYS_CYCLE_GATE=0` 일 때만)·`paused`·
+  `pending_full` · 인가는 `surface.quiesce` 와 같다.
+- (1.1.24) 순환 관문·자기 맡김·보증인: 좌석이 자기를 `--detach` 로 맡길 수 있다(데몬 발 작업 — 요청 좌석 신원을 빌리지 않음 · 오너 토큰). 관문 답
+  `gate` = `no_live_fire`(살아 있는 문턱 통보 없음) · `held_human`·`held_unjudged`(지금은 아님 — 끝 코드 96 · 데몬이 적어 두고 조용해지면 대신 누른다 ·
+  다시 맡기지 않는다) · `self_sync_denied`(자기 순환은 `--detach` 로) · 답에 `text`(보증인을 끄면 「한 고비 끝난 뒤 다시 맡겨라」). 깃발
+  `CYS_CYCLE_GATE`·`CYS_CYCLE_GUARANTOR`·`CYS_CYCLE_ROLE_SAVE_MASTER`(끄는 값 `0` · 환경값 또는 `~/.cys/policy.json`). 좌석 행 `ctx_guard.held`·
+  `ctx_guard.guarantee`·`ctx_guard.window_estimated`. 이벤트 `cycle.gate_observed`·`cycle.held`·`cycle.held_cleared`·`cycle.guarantee_waiting`·
+  `cycle.guarantee_started`·`cycle.guarantee_panic`·`cycle.arrived`·`cycle.arrival_failed`. 큐 출처 `cycle_self_notice`(cso 자기 통보 한 줄)·
+  `cycle_missed_notice`(순환 직전 글 N건 알림 · 본문 없음). 알아 둘 것:
+  · 대화 정리는 10분쯤 조용할 때 시작해요. 정리가 시작되는 바로 그 1~2초에 폰(Remote Control)으로 보낸 글은 정리와 겹칠 수 있어요. 그 글은 새 대화에
+    「글이 있었다」 는 알림만 남으니 한 번 더 보내 주세요.
+  · `<system-reminder>` 같은 시스템 표식으로 글 전체를 감싸 보내면 사람이 보낸 글로 세지 않아요. 평소처럼 그냥 적어 보내 주세요.
+  · 에이전트 창 안에서 `!` 로 `cys send` 를 치면 에이전트가 보낸 글로 세어져요. 대화 중임을 알리려면 그 창에 그냥 글로 적어 주세요.
+  · 대화 정리 관문은 실수와 우연을 막는 장치예요. 같은 컴퓨터 계정에서 일부러 에이전트나 cys 를 흉내 낸 프로그램까지 가려내는 보안 장치는 아니에요. `surface.inject_lock` {surface_id, release?} → `lock` = locked | busy |
   released | not_holder(검증자 좌석 `[CYCLE-VERIFY]` 붙여넣기~Return 직렬화 · 15초 상한 · 데몬 단조 시계). `org.status` 의 `cycle_jobs`
   (max_running·max_running_general·max_running_priority·priority_roles·running·pending·recent) · 좌석 행 `ctx_guard.job`. 이벤트 `cycle.detach_accepted`·
   `cycle.detach_started`·`cycle.detach_done`(rc·meaning·summary)·`cycle.detach_result_undelivered`. 큐 항목 출처

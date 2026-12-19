@@ -2338,6 +2338,17 @@ fn run_cycle_agent_detach(
                 e
             }
         })?;
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-A) 자기 맡김의 접수 판정 — held 는 96 · no_live_fire 는 87(작업 0).
+        if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+            return Err(format!(
+                "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(작업 0 · 송신 0건). 다시 맡기지 마라 — 대화가 조용해지면 데몬이 대신 누른다"
+            ));
+        }
+        if r["gate"].as_str() == Some("no_live_fire") {
+            return Err(format!(
+                "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 때만 맡긴다(작업 0)"
+            ));
+        }
         match r["detach"].as_str() {
             Some("accepted") => {
                 let state = r["state"].as_str().unwrap_or("?");
@@ -53354,8 +53365,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "detach": verdict, "job": 5, "state": "running", "position": 0, "rc": 1,
-                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2"})
+                        let (detach, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(d, g)| (d, Some(g)));
+                        json!({"surface_id": 7, "detach": detach, "job": 5, "state": "running", "position": 0, "rc": 1,
+                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2", "gate": gate})
                     }
                     _ => json!({"ok": true}),
                 };
@@ -53571,6 +53583,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
             ("repeat", EXIT_CYCLE_SKIPPED),
             ("busy", EXIT_CYCLE_BUSY),
             ("method_not_found", 1),
+            // ★1.1.24(설계 5.7판 5-A) 자기 맡김의 접수 판정 덧칸 — held = 96 · no_live_fire = 87(작업 0)
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
         ] {
             let fixture = D16CycleFixture::new();
             let rows = json!([{

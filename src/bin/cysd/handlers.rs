@@ -14139,12 +14139,21 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                      동기 1콜(--detach 없이)로 집행하라",
                 ));
             };
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-A) 자기 맡김 — 관문이 켜져 있으면 받는다(관문이 있어야만 안전하다 ·
+            //   한 깃발 CYS_CYCLE_GATE 로 함께 켜고 끈다). 접수 때 같은 판정을 미리 한 번 — 뻔한 stale·held 는 작업을 만들지 않는다.
             if requester == sid {
-                return Reply::Single(err_response(
-                    &id,
-                    "self_clear_denied",
-                    &format!("대상 surface:{sid} 가 요청 좌석 자신이다 — self-clear 금지(clear 는 master↔CSO 상호 집행)"),
-                ));
+                if !crate::knobs::cycle_gate_enabled() {
+                    return Reply::Single(err_response(
+                        &id,
+                        "self_clear_denied",
+                        &format!("대상 surface:{sid} 가 요청 좌석 자신이다 — self-clear 금지(clear 는 master↔CSO 상호 집행)"),
+                    ));
+                }
+                if let crate::cycle_guarantor::ClaimGate::Refuse { claim, gate } =
+                    crate::cycle_guarantor::claim_gate(daemon, &surface, Some(requester))
+                {
+                    return Reply::Single(ok_response(&id, json!({"surface_id": sid, "detach": claim, "gate": gate})));
+                }
             }
             if daemon.paused.load(Ordering::Relaxed) {
                 return Reply::Single(err_response(
@@ -28885,7 +28894,15 @@ mod tests {
         let code = |r: &Value| r["error"]["code"].as_str().unwrap_or("").to_string();
         // 좌석 밖 호출자(결과 받을 곳 없음) · self-clear · 동결 — 거부(작업 0).
         assert_eq!(code(&detach(None, master, json!({}))), "detach_requires_seat");
-        assert_eq!(code(&detach(Some(cso_pid), cso, json!({}))), "self_clear_denied");
+        // ★1.1.24(설계 5.7판 5-A) 자기 맡김은 관문이 판정한다 — 풀리지 않은 통보가 없으면 stale/no_live_fire(작업 0 · 오류 아님).
+        let r = detach(Some(cso_pid), cso, json!({}));
+        assert_eq!((r["result"]["detach"].clone(), r["result"]["gate"].clone()), (json!("stale"), json!("no_live_fire")), "{r}");
+        //   풀리지 않은 통보가 있으면 cso 자기 맡김을 접수한다(cso 는 사람 있음 판정 밖 — ㉢ 은 master·ceo 만).
+        daemon.get_surface(cso).unwrap().ctx_loop_guard.lock().unwrap().seq = 1;
+        let r = detach(Some(cso_pid), cso, json!({"verifier": "worker"}));
+        assert_eq!(r["result"]["detach"], json!("accepted"), "자기 맡김 접수: {r}");
+        daemon.cycle_jobs.lock().unwrap().jobs.clear();
+        daemon.get_surface(cso).unwrap().ctx_loop_guard.lock().unwrap().seq = 0;
         daemon.paused.store(true, Ordering::Relaxed);
         assert_eq!(code(&detach(Some(cso_pid), master, json!({}))), "paused");
         daemon.paused.store(false, Ordering::Relaxed);

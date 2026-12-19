@@ -4982,6 +4982,39 @@ fn gate_hold_message(sid: u64, hit: &cys::inject_guard::GateHit, stage: &str) ->
 /// 이 env 를 가져도 오너가 되지 않는다.
 const ENV_OWNER_TOKEN: &str = "CYS_OWNER_TOKEN";
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · 순수) 역할 전용 저장 확인 목록 — 그 역할만 쓰는 파일이라 남의 저장이 문을 열지 못한다(B2).
+/// cso = `<팩>/round/CSO_TODO.md` · master(깃발 켬) = `<팩>/round/MASTER_TODO.md`·`SESSION_STATE.md`(둘 중 하나만 바뀌어도 통과 — 종전 ANY-match) ·
+/// 그 밖(ceo·워커·master 깃발 끔) = None(종전 목록). `<cwd>/_round/SESSION_STATE.md` 는 넣지 않는다(한 폴더 편성의 master·cso 가 같이 쓴다).
+fn role_save_files(role_name: &str, pack_round: &std::path::Path, master_on: bool) -> Option<Vec<String>> {
+    let names: &[&str] = match role_name {
+        "cso" => &["CSO_TODO.md"],
+        "master" if master_on => &["MASTER_TODO.md", "SESSION_STATE.md"],
+        _ => return None,
+    };
+    Some(names.iter().map(|n| pack_round.join(n).to_string_lossy().into_owned()).collect())
+}
+
+/// `CYS_CYCLE_ROLE_SAVE_MASTER`(순수) — 환경값 `0` 또는 `~/.cys/policy.json` 의 같은 이름이 0·"0"·false 면 끔 · 그 밖 켬(데몬 knobs 와 같은 규칙).
+fn role_save_master_enabled_from(env: Option<&str>, policy_text: &str) -> bool {
+    if env.is_some_and(|e| e.trim() == "0") {
+        return false;
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    !v.as_ref().and_then(|p| p.get("CYS_CYCLE_ROLE_SAVE_MASTER")).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Bool(b) => !*b,
+        Value::String(s) => s.trim() == "0",
+        _ => false,
+    })
+}
+
+fn role_save_master_enabled() -> bool {
+    role_save_master_enabled_from(
+        std::env::var("CYS_CYCLE_ROLE_SAVE_MASTER").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
+}
+
 /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-H) 관문 답의 글 — 데몬이 `text` 를 실었으면 그것(보증인 깃발에 따라 다르다) · 아니면 옛 글.
 fn gate_text_or(r: &Value, fallback: &str) -> String {
     r["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(fallback).to_string()
@@ -27105,7 +27138,8 @@ struct InjectLock {
 impl InjectLock {
     fn acquire(sid: u64, deadline: std::time::Instant) -> Self {
         loop {
-            match request("surface.inject_lock", json!({"surface_id": sid})) {
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · T2) 데몬 발 작업 자식은 오너 토큰을 싣는다 — 부서 인가표에서 잠금이 조용히 빠지지 않게.
+            match request("surface.inject_lock", with_owner_token(json!({"surface_id": sid}))) {
                 Ok(r) if r["lock"].as_str() == Some("locked") => return InjectLock { sid, held: true },
                 Ok(r) if r["lock"].as_str() == Some("busy") && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -27119,7 +27153,7 @@ impl InjectLock {
 impl Drop for InjectLock {
     fn drop(&mut self) {
         if self.held {
-            let _ = request("surface.inject_lock", json!({"surface_id": self.sid, "release": true}));
+            let _ = request("surface.inject_lock", with_owner_token(json!({"surface_id": self.sid, "release": true})));
         }
     }
 }
@@ -27341,8 +27375,13 @@ fn run_cycle_agent(
         let cwd_round = std::path::PathBuf::from(format!("{cwd}/_round"));
         let pack_round = cys::pack::pack_dir().join("round");
         let role_todo = format!("{}_TODO.md", role_name.to_uppercase().replace('-', "_"));
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9) 역할 전용 저장 목록 — cso = 자기 TODO 하나(깃발 없음) ·
+        //   master = 팩 MASTER_TODO·SESSION_STATE(CYS_CYCLE_ROLE_SAVE_MASTER=0 이면 아래 종전 목록 · R12). 호출자가 --save-file 을 주면 그것이 이긴다.
+        let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled());
         let files: Vec<String> = if !save_files.is_empty() {
             save_files
+        } else if let Some(v) = role_files {
+            v
         } else {
             // 기본 탐지: <cwd>/_round 전체 + pack/round의 '대상 역할 소유분'만 — 절대지침이
             // todo·SESSION_STATE 정본을 pack/round로 통일했으므로(앵커5·6) 거기 저장분도
@@ -52663,7 +52702,16 @@ Check the spelling of the name, or if a path was included, verify that the path 
             .expect("BUSY_RC 정수");
         assert_eq!(busy, EXIT_CYCLE_BUSY);
         assert!(![EXIT_CYCLE_TARGET_BUSY, EXIT_CYCLE_HUMAN_DRAFT, EXIT_CYCLE_REINJECT_HELD, EXIT_CYCLE_SKIPPED].contains(&EXIT_CYCLE_BUSY));
-        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC):"), "autopilot 이 rc 87·88 을 따로 받지 않는다");
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 622e391bd) 96(관문 held)도 같은 「실패 아님 · 레인 안 잠금」 갈래에 든다.
+        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):"), "autopilot 이 rc 87·88·96 을 따로 받지 않는다");
+        let held: i32 = autopilot
+            .lines()
+            .find_map(|line| line.strip_prefix("GATE_HELD_RC = "))
+            .expect("파이썬 GATE_HELD_RC 줄")
+            .trim()
+            .parse()
+            .expect("GATE_HELD_RC 정수");
+        assert_eq!(held, EXIT_CYCLE_HELD);
     }
 
     #[test]
@@ -63660,5 +63708,51 @@ mod hook_stale_tests {
         assert_eq!(take_hook_at().as_deref(), Some("123"));
         assert!(std::env::var_os("CYS_HOOK_AT").is_none(), "읽은 뒤에도 남았다");
         assert_eq!(take_hook_at(), None);
+    }
+}
+
+#[cfg(test)]
+mod role_save_tests {
+    use super::*;
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · F2·F3·F4 목록 몫) 역할 전용 저장 목록 — cso = 자기 TODO 하나 ·
+    /// master(깃발 켬) = 팩 MASTER_TODO·SESSION_STATE · 깃발 끔·ceo·워커 = None(종전 목록) · `<cwd>/_round` 갈래는 어느 쪽에도 없다.
+    /// 고치기 전 = 역할 전용 목록이 없어 cso 목록에 `<cwd>/_round/SESSION_STATE.md` 가 들어 남의 저장이 문을 열었다(VERIFY 실험 B · 붉음).
+    #[test]
+    fn role_save_list_cso_master_and_flag() {
+        let pr = std::path::Path::new("/p/round");
+        assert_eq!(role_save_files("cso", pr, true), Some(vec!["/p/round/CSO_TODO.md".to_string()]));
+        assert_eq!(role_save_files("cso", pr, false), Some(vec!["/p/round/CSO_TODO.md".to_string()]), "cso 는 깃발 없이");
+        assert_eq!(
+            role_save_files("master", pr, true),
+            Some(vec!["/p/round/MASTER_TODO.md".to_string(), "/p/round/SESSION_STATE.md".to_string()])
+        );
+        assert_eq!(role_save_files("master", pr, false), None, "깃발 끔 = 종전 목록(R12)");
+        assert_eq!(role_save_files("ceo", pr, true), None);
+        assert_eq!(role_save_files("worker-2", pr, true), None);
+        for r in ["cso", "master"] {
+            assert!(role_save_files(r, pr, true).unwrap().iter().all(|f| !f.contains("_round")), "{r}");
+        }
+    }
+
+    /// 깃발 규칙 — 환경값 0 · policy 0/"0"/false = 끔 · 그 밖(없음·1·2·깨진 파일) = 켬.
+    #[test]
+    fn role_save_master_flag_rules() {
+        assert!(role_save_master_enabled_from(None, ""));
+        assert!(!role_save_master_enabled_from(Some(" 0 "), ""));
+        assert!(role_save_master_enabled_from(Some("1"), ""));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 0}"#));
+        assert!(!role_save_master_enabled_from(None, "\u{feff}{\"CYS_CYCLE_ROLE_SAVE_MASTER\": \"0\"}"));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": false}"#));
+        assert!(role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 2}"#));
+        assert!(role_save_master_enabled_from(None, "{깨짐"));
+    }
+
+    /// 관문 답 글 — 데몬이 실은 text 가 이긴다 · 없으면 옛 글(옛 데몬).
+    #[test]
+    fn gate_text_prefers_daemon_text() {
+        assert_eq!(gate_text_or(&json!({"text": "한 고비 끝난 뒤 다시 맡겨라"}), "옛"), "한 고비 끝난 뒤 다시 맡겨라");
+        assert_eq!(gate_text_or(&json!({"text": " "}), "옛"), "옛");
+        assert_eq!(gate_text_or(&json!({}), "옛"), "옛");
     }
 }

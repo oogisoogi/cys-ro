@@ -832,7 +832,7 @@ export class ChatCore {
   }
 
   private applyFresh(f: { master: MasterRow | null | undefined; approvals: number[] | null; obsAt: number; feed?: unknown; org?: unknown }): void {
-    if (this.d.screen1a) void this.d.screen1a.enabled().then((v) => (this.screenOn = v === true), () => (this.screenOn = false)); // (skydive-1a) 깃발은 조회마다 다시 봄
+    if (this.d.screen1a) void this.d.screen1a.enabled().then((v) => this.screenFlag(v === true), () => this.screenFlag(false)); // (skydive-1a) 깃발은 조회마다 다시 봄
     const m = f.master;
     this.confirm.observe(f.feed, f.org, m);
     this.revive.observe(m, f.org); // (조각 5)
@@ -889,6 +889,12 @@ export class ChatCore {
 
   private screenWorking = 0;
 
+  /** 깃발 값을 받음 — 꺼짐을 보면 남은 카드는 바로 거절(Enter·Esc 를 더 가로채지 않음 · m11). */
+  private screenFlag(on: boolean): void {
+    this.screenOn = on;
+    if (!on) this.screenDrop();
+  }
+
   /** 「하는 중…」 인가 — 이때만 멈춤 단추가 보임(VERIFY-IMPL-1 M2). */
   get screenBusy(): boolean {
     return this.screenWorking > 0;
@@ -930,6 +936,12 @@ export class ChatCore {
       r = { kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." };
     }
     this.screenWorking--;
+    // (m11) 켰다 끈 직후(조회 3초 틈) — 실행기가 off 이고 깃발도 꺼졌으면 같은 원문을 종전 길(마스터)로
+    if (r.kind === "off" && !(await this.d.screen1a!.enabled().catch(() => false))) {
+      this.screenOn = false;
+      await this.accept(raw);
+      return;
+    }
     this.screenShow(r);
   }
 

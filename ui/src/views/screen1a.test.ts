@@ -146,6 +146,47 @@ describe("screen1a 가로채기", () => {
     expect(sim.core.state.notice).toBe("화면: 멈춤 — 아무것도 하지 않았어요.");
   });
 
+  // (m11) 켰다 끈 직후 — 실행기가 off 면 같은 원문을 마스터에게 · 깃발 꺼짐을 보면 남은 카드 거절
+  it("켰다 끈 직후(조회 전) — 실행기가 off · 깃발도 꺼짐 = 같은 원문을 마스터에게", async () => {
+    const sim = new Sim();
+    let on = true;
+    const p: ScreenPort = { enabled: async () => on, run: async () => ({ kind: "off", line: "화면 조작이 꺼져 있어요." }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    on = false; // 다음 조회(3초) 전
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual(["화면: 「가나다」 적어"]);
+  });
+
+  it("깃발 켜진 채 실행기가 off(구독 아님) = 알림만 · 마스터에게 안 보냄", async () => {
+    const sim = new Sim();
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = port(true, [{ kind: "off", line: "화면 조작을 껐어요 — 구독 로그인이 아닌 길(API 열쇠 등)이 보여요." }]);
+    await ready(sim);
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual([]);
+    expect(sim.core.state.notice).toContain("구독 로그인이 아닌 길");
+  });
+
+  it("깃발 꺼짐을 보면 남은 카드는 바로 거절(Enter·Esc 를 더 가로채지 않음)", async () => {
+    const sim = new Sim();
+    let on = true;
+    const log: string[] = [];
+    const p: ScreenPort = { enabled: async () => on, run: async () => ({ kind: "card", token: "c1", where: "w", what: "가나다", why: "x" }), confirm: async (t, a) => (log.push(`confirm:${t}:${a}`), { kind: "stop", line: "x" }), stop: async () => {} };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 제목 칸에 「가나다」 적어", false);
+    await sim.flush();
+    expect(sim.core.screenPending).toBe(true);
+    on = false;
+    await sim.core.poll();
+    await sim.flush();
+    expect(sim.core.screenPending).toBe(false);
+    expect(log).toEqual(["confirm:c1:false"]);
+    expect(sim.core.screenEscape()).toBe(false);
+  });
+
   it("설정 화면·도움말·사용 설명서에 켜는 길이 드러나지 않음(파일 이름 글자 grep)", () => {
     for (const f of ["../../../USER-MANUAL.md", "../../../README.md"]) {
       const t = readFileSync(new URL(f, import.meta.url), "utf8");

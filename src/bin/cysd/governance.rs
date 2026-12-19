@@ -215,6 +215,9 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 // ★(1.1.24 · master#64bc85de ㉡ A) 거짓 「시작 확인」 표지(claude_input_not_ready)를 화면·프로세스 관측으로 풀고
                 //   복원 지시는 이 좌석 큐로 — 큐 배달 **앞**(같은 틱에 배달 차례를 탄다).
                 crate::gate_release::tick(&daemon);
+                // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-B) 순환 보증인 — held 다시 보기 · 스스로 시작(자기 catch_unwind ·
+                //   패닉해도 이 틱의 큐 배달은 돈다 M6) · 큐 배달 **앞**(같은 틱에 저장 지시가 배달 차례를 탄다).
+                crate::cycle_guarantor::tick(&daemon);
                 deliver_queued(
                     &daemon,
                     &mut queue_depth_alerted,

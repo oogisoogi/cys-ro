@@ -2705,6 +2705,13 @@ pub struct Surface {
     pub cycle_tail_path: Mutex<Option<std::path::PathBuf>>,
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 「판정이 안 섬」 알림을 마지막으로 낸 통보 번호(seq) — 통보당 1회.
     pub cycle_unjudged_alerted: Mutex<Option<u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-0 (5)) held 기록 — 새 길 순환이 관문에서 held 로 끝났다(좌석당 하나 · 메모리뿐).
+    /// 보증인 틱이 다시 보고, 풀림·문턱 아래·순환 시작·깃발 끔에서 지운다.
+    pub cycle_held: Mutex<Option<crate::cycle_guarantor::HeldRec>>,
+    /// ★1.1.24(5-B) 보증인 상태 — 기다리는 까닭 · 시도 예산 · 물러남 · 알림 1회 표지(메모리뿐).
+    pub cycle_guarantee: Mutex<crate::cycle_guarantor::Guarantee>,
+    /// ★1.1.24(5-B (1)) 사용량 수집기의 창 크기가 가정값인가(`usage.window_estimated`) — None = 관측 없음. 쓰는 곳 = 수집기 하나.
+    pub usage_window_estimated: Mutex<Option<bool>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -4831,6 +4838,9 @@ pub struct Daemon {
     /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 ㉯) 위임 자식 pid → 등록 때 시작 시각. 장부 가산 키 `daemon_child` 를 채울 때만
     /// 대조한다(거둔 뒤 표에서 지우기 전 같은 pid 를 받은 사람 프로세스를 가른다) — `delegated_callers` 의 기존 쓰임(신원 위임·ACL)은 무변경.
     pub delegated_starts: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C) 데몬 발 순환 작업 자식 pid → (대상 좌석, 등록 때 시작 시각). 신원 위임은 없다 —
+    /// 관문이 「새 길」(데몬이 집행하는 순환)으로 세는 표지이고, 시작 시각이 Some==Some 일 때만 믿는다. 등록 = 자식 첫 RPC 전 · 해제 = 거둔 직후. 말단 락.
+    pub daemon_job_children: Mutex<HashMap<u32, (u64, Option<u64>)>>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클 작업표(`cycle_jobs`) — 진행·대기·최근 끝난 작업. 말단 락.
     pub cycle_jobs: Mutex<crate::cycle_jobs::CycleJobs>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석별 주입 잠금(`surface.inject_lock`) — 좌석 번호 → (점유자 peer pid · 시각 = 데몬 **단조**
@@ -7334,6 +7344,7 @@ impl Daemon {
             caller_gen: AtomicU64::new(0),
             delegated_callers: Mutex::new(HashMap::new()),
             delegated_starts: Mutex::new(HashMap::new()),
+            daemon_job_children: Mutex::new(HashMap::new()),
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
@@ -8789,6 +8800,9 @@ impl Daemon {
             registered_transcript: Mutex::new(None),
             cycle_tail_path: Mutex::new(None),
             cycle_unjudged_alerted: Mutex::new(None),
+            cycle_held: Mutex::new(None),
+            cycle_guarantee: Mutex::new(Default::default()),
+            usage_window_estimated: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),

@@ -450,6 +450,11 @@ pub(crate) fn confirmed_injector(
             return (Some(Injector::DaemonChild), None);
         }
     }
+    // ㉯ 데몬 발 작업 자식(1.1.24 · 5-C) — 시작 시각까지 맞을 때만
+    let djc = daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).get(&caller_pid).copied();
+    if djc.is_some_and(|(_, st)| start_time_matches(st, caller_start)) {
+        return (Some(Injector::DaemonChild), None);
+    }
     // 부모 사슬 — 좌석 뿌리 표(pid → (좌석, agent_meta))
     // 좌석 표 락은 목록만 뜨고 놓는다 — 좌석별 `agent_meta` 락은 그 뒤 따로(락 순서 섞지 않음).
     let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
@@ -864,6 +869,522 @@ pub(crate) fn window_for(above_edge: bool) -> f64 {
         QUIET_SECS_EDGE
     } else {
         QUIET_SECS
+    }
+}
+
+// ── held 기록 · 데몬 발 작업 표지 · 보증인(설계 5.7.1판 5-0 (5) · 5-B · 5-C) ─────────────────────────────────────
+
+/// 데몬 발 순환 작업 자식인가 — 그 대상 좌석 · 시작 시각 Some==Some(거둔 뒤 같은 pid 를 받은 프로세스는 아니다).
+pub(crate) fn daemon_job_child_for(daemon: &crate::state::Daemon, pid: u32, sid: u64) -> bool {
+    let rec = daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).get(&pid).copied();
+    rec.is_some_and(|(t, st)| t == sid && start_time_matches(st, crate::state::peer_start_time(pid)))
+}
+
+/// 도는 작업 자식 pid 의 확인 좌석 이름(held 기록에 적는다).
+pub(crate) fn job_verifier_of(daemon: &crate::state::Daemon, pid: u32) -> Option<String> {
+    let j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
+    j.jobs
+        .iter()
+        .find(|x| matches!(x.state, crate::cycle_jobs::JobState::Running { pid: p, .. } if p == pid))
+        .and_then(|x| x.spec.verifier.clone())
+}
+
+/// held 로 적힌 지 이만큼 지나면 알림 1건(통보당 1회 · 5-0 (5)).
+pub(crate) const HELD_ALERT_SECS: f64 = 1200.0;
+/// 보증인 지연 — 가드가 통보 뒤 표지를 기다리는 시한 그대로(5-B (2) · `usage::CTX_GUARD_CLEAR_WAIT_SECS`) · 가장자리 S 이상 = 300초.
+pub(crate) const GUARANTEE_DELAY_SECS: f64 = crate::usage::CTX_GUARD_CLEAR_WAIT_SECS;
+pub(crate) const GUARANTEE_DELAY_EDGE_SECS: f64 = 300.0;
+/// 5-F — 생긴 지 이만큼 안에 통보가 난 cso 는 가장자리와 같은 지연.
+pub(crate) const FRESH_SEAT_SECS: f64 = 120.0;
+/// 같은 통보로 이만큼 넘게 기다리면 알림 1건(5-B (3) M5).
+pub(crate) const WAIT_ALERT_SECS: f64 = 1200.0;
+/// 시도 예산(5-B (5)) — 좌석당 1시간 6회 · 직전 시도 끝난 뒤 120초 · 다 쓰면 15→30→60→120분.
+pub(crate) const BUDGET_PER_HOUR: usize = 6;
+pub(crate) const BUDGET_GAP_SECS: f64 = 120.0;
+pub(crate) const BACKOFF_SECS: [f64; 4] = [900.0, 1800.0, 3600.0, 7200.0];
+
+/// held 기록(좌석당 하나) — 통보 번호 · 확인 좌석 이름 · 적은 시각(데몬 단조) · 까닭 · 알림 냄.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldRec {
+    pub(crate) seq: u64,
+    pub(crate) verifier: Option<String>,
+    pub(crate) at: f64,
+    pub(crate) why: &'static str,
+    pub(crate) alerted: bool,
+}
+
+/// 다음 held 기록(순수) — 같은 통보면 적은 시각·알림 표지를 잇고(1,200초는 처음 적은 때부터) 까닭만 바꾼다. 둘째 값 = 이벤트(까닭이 바뀌었거나 새 기록).
+pub(crate) fn held_next(prev: Option<&HeldRec>, seq: u64, verifier: Option<String>, why: &'static str, now: f64) -> (HeldRec, bool) {
+    match prev {
+        Some(p) if p.seq == seq => (
+            HeldRec { seq, verifier: verifier.or_else(|| p.verifier.clone()), at: p.at, why, alerted: p.alerted },
+            p.why != why,
+        ),
+        _ => (HeldRec { seq, verifier, at: now, why, alerted: false }, true),
+    }
+}
+
+/// held 기록이 아직 살아 있는가(순수) — 지우는 때: 그 통보가 풀림 · 문턱 아래 · 순환이 시작됨(점유·작업).
+pub(crate) fn held_still_live(held_seq: u64, resolved_through: u64, above_base: Option<bool>, cycle_marker: bool) -> bool {
+    resolved_through < held_seq && above_base != Some(false) && !cycle_marker
+}
+
+/// 관문이 새 길에서 held 로 답할 때 적는다(held_human · held_unjudged 만 — 거부는 적지 않는다).
+pub(crate) fn record_held(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    s: &std::sync::Arc<crate::state::Surface>,
+    why: &'static str,
+    verifier: Option<String>,
+) {
+    if !why.starts_with("held_") {
+        return;
+    }
+    let seq = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).seq;
+    let now = crate::usage::ctx_guard_now(daemon);
+    let ev = {
+        let mut h = s.cycle_held.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, ev) = held_next(h.as_ref(), seq, verifier, why, now);
+        *h = Some(next);
+        ev
+    };
+    if ev {
+        daemon.bus.publish("cycle.held", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "why": why, "seq": seq}));
+    }
+}
+
+/// 관문 답의 글(5-G · 5-0 (5) · 순수) — 보증인을 끈 동안은 다시 볼 주체가 없으므로 「한 고비 끝난 뒤 다시 맡겨라」(5-H).
+pub(crate) fn gate_answer_text_for(gate: &str, guarantor_on: bool) -> String {
+    match (gate, guarantor_on) {
+        ("held_human", true) => "사람과 대화가 이어지는 중으로 보인다 — 데몬이 적어 두었고 조용해지면 대신 누른다. 다시 맡기지 마라.".into(),
+        ("held_unjudged", true) => "지금 대화 중인지 확인하지 못했다 — 데몬이 적어 두었고 사용자에게 알렸다. 다시 맡기지 마라.".into(),
+        ("held_human", false) => "사람과 대화가 이어지는 중으로 보인다 — 대화가 한 고비 끝난 뒤 다시 맡겨라.".into(),
+        ("held_unjudged", false) => "지금 대화 중인지 확인하지 못했다 — 대화가 한 고비 끝난 뒤 다시 맡겨라.".into(),
+        ("no_live_fire", _) => "이 좌석에는 살아 있는 문턱 통보가 없다(통보가 없거나 이미 문턱 아래다) — 지금은 순환 대상이 아니다. 통보가 다시 나면 그때 맡겨라 — 스스로 되풀이해 보내지 않는다. 다른 좌석에 부탁하는 글도 보내지 마라.".into(),
+        ("self_sync_denied", _) => "자기 순환은 --detach 로 맡겨라.".into(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn gate_answer_text(gate: &str) -> String {
+    gate_answer_text_for(gate, crate::knobs::cycle_guarantor_enabled())
+}
+
+/// 보증인 상태(좌석당 · 메모리뿐).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Guarantee {
+    /// 마지막으로 이벤트를 낸 기다림 까닭(까닭이 바뀔 때만 이벤트).
+    pub(crate) waiting: Option<&'static str>,
+    /// (통보 번호, 처음 기다린 시각) — 1,200초 알림 재료.
+    pub(crate) waiting_since: Option<(u64, f64)>,
+    pub(crate) wait_alerted_seq: Option<u64>,
+    pub(crate) gauge_evented_seq: Option<u64>,
+    /// 최근 1시간 시도 시각.
+    pub(crate) attempts: std::collections::VecDeque<f64>,
+    pub(crate) last_end: Option<f64>,
+    pub(crate) backoff_level: usize,
+    pub(crate) backoff_until: f64,
+    /// 다음 한 번 건너뛸 확인 좌석(무응답·82·83 · 5-B (7)).
+    pub(crate) skip_verifier: Option<u64>,
+    pub(crate) verifier_miss: u32,
+}
+
+/// 시도 예산(순수) — 물러남 · 직전 시도 뒤 120초 · 1시간 6회.
+pub(crate) fn budget_check(g: &Guarantee, now: f64) -> Result<(), &'static str> {
+    if now < g.backoff_until {
+        return Err("backoff");
+    }
+    if g.last_end.is_some_and(|e| now - e < BUDGET_GAP_SECS) {
+        return Err("cooldown");
+    }
+    if g.attempts.iter().filter(|t| now - **t < 3600.0).count() >= BUDGET_PER_HOUR {
+        return Err("budget");
+    }
+    Ok(())
+}
+
+pub(crate) fn budget_on_start(g: &mut Guarantee, now: f64) {
+    g.attempts.retain(|t| now - *t < 3600.0);
+    g.attempts.push_back(now);
+}
+
+/// 시도 끝(순수) — 0·86 이면 되돌림 · 1시간 6회를 다 썼으면 물러남 단계를 올리고 true(알림 1건).
+pub(crate) fn budget_on_end(g: &mut Guarantee, rc: Option<i32>, now: f64) -> bool {
+    g.last_end = Some(now);
+    if matches!(rc, Some(0) | Some(86)) {
+        g.attempts.clear();
+        g.backoff_level = 0;
+        g.backoff_until = 0.0;
+        return false;
+    }
+    if g.attempts.iter().filter(|t| now - **t < 3600.0).count() >= BUDGET_PER_HOUR {
+        g.backoff_until = now + BACKOFF_SECS[g.backoff_level.min(BACKOFF_SECS.len() - 1)];
+        g.backoff_level += 1;
+        g.attempts.clear();
+        return true;
+    }
+    false
+}
+
+/// 5-F(순수) — 통보가 좌석이 생긴 뒤 0~120초 안에 났는가(생기기 전 시각은 아니다).
+pub(crate) fn fresh_seat_fire(fire_after_created: f64) -> bool {
+    (0.0..=FRESH_SEAT_SECS).contains(&fire_after_created)
+}
+
+/// 지연(순수) — 가장자리 위 또는 막 생긴 cso = 300초 · 그 밖 1,200초.
+pub(crate) fn guarantee_delay(above_edge: bool, fresh_cso: bool) -> f64 {
+    if above_edge || fresh_cso {
+        GUARANTEE_DELAY_EDGE_SECS
+    } else {
+        GUARANTEE_DELAY_SECS
+    }
+}
+
+/// 확인 좌석 고르기(순수 · 5-B (4)) — 후보 = (좌석, 역할, 한가함). 대상 아님 · cso 계열 아님 · 한가함 · 건너뛸 좌석 아님.
+/// 순서 = `cycle-verifier` → `worker` → `worker-*`(좌석 번호 순) · 그 밖 역할은 후보가 아니다. 답 = `--verifier` 에 줄 역할 이름.
+pub(crate) fn pick_verifier(cands: &[(u64, String, bool)], target: u64, skip: Option<u64>) -> Result<String, &'static str> {
+    let rank = |r: &str| match r {
+        "cycle-verifier" => Some(0u8),
+        "worker" => Some(1),
+        r if r.starts_with("worker-") => Some(2),
+        _ => None,
+    };
+    let mut eligible: Vec<&(u64, String, bool)> =
+        cands.iter().filter(|(sid, role, _)| *sid != target && !role.starts_with("cso") && rank(role).is_some()).collect();
+    if eligible.is_empty() {
+        return Err("no_verifier");
+    }
+    eligible.retain(|(sid, _, idle)| *idle && Some(*sid) != skip);
+    eligible.sort_by_key(|(sid, role, _)| (rank(role), *sid));
+    eligible.first().map(|(_, r, _)| r.clone()).ok_or("no_idle_verifier")
+}
+
+/// 「모든 대상」 줄(5-B (3)) — 일하는 중 아님(cso 가 가장자리 위면 뺀다) · 선택 창·허락 창 없음 · 입력칸 빔. None = 눌러도 됨.
+fn seat_not_ready(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, skip_working: bool) -> Option<&'static str> {
+    if s.exited.load(std::sync::atomic::Ordering::Relaxed) || s.agent_exit_notified.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some("agent_dead");
+    }
+    if !skip_working && crate::activity::wire(daemon, s).get("state").and_then(Value::as_str) == Some("working") {
+        return Some("busy");
+    }
+    if crate::governance::approval_or_gate_pending(daemon, s.id)
+        || crate::governance::approval_screen_now(s)
+        || crate::governance::seat_modal_foreground(s)
+    {
+        return Some("dialog");
+    }
+    if crate::governance::draft_gate(daemon, s, crate::governance::DirectSendKind::Text).is_some() {
+        return Some("input");
+    }
+    None
+}
+
+/// 확인 좌석 후보를 데몬 상태에서 모아 고른다.
+fn choose_verifier(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    target: u64,
+    preferred: Option<&str>,
+    skip: Option<u64>,
+) -> Result<(String, u64), &'static str> {
+    let roles: Vec<(String, u64)> = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(r, s)| (r.clone(), *s)).collect();
+    let busy_targets: Vec<u64> = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().map(|j| j.spec.target).collect();
+    let idle_of = |sid: u64| -> Option<bool> {
+        let s = daemon.get_surface(sid)?;
+        Some(!busy_targets.contains(&sid) && s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).is_none() && seat_not_ready(daemon, &s, false).is_none())
+    };
+    if let Some(p) = preferred {
+        if let Some((_, sid)) = roles.iter().find(|(r, _)| r == p) {
+            if *sid != target && Some(*sid) != skip && idle_of(*sid) == Some(true) {
+                return Ok((p.to_string(), *sid));
+            }
+        }
+    }
+    let cands: Vec<(u64, String, bool)> = roles.iter().filter_map(|(r, sid)| idle_of(*sid).map(|idle| (*sid, r.clone(), idle))).collect();
+    let r = pick_verifier(&cands, target, skip)?;
+    let sid = roles.iter().find(|(x, _)| *x == r).map(|(_, s)| *s).ok_or("no_verifier")?;
+    Ok((r, sid))
+}
+
+/// 기다림 까닭 → 알림 글(5-I · 순수).
+pub(crate) fn wait_alert_text(role: &str, why: &str, cso_alive: bool) -> (String, String) {
+    if !cso_alive && matches!(role, "master" | "ceo") {
+        return (
+            format!("{role} 대화 정리를 미뤘어요"),
+            "마스터 대화가 많이 찼어요. 시스템 관리 창이 꺼져 있어 아직 정리하지 못했어요. 마스터가 한가해지면 스스로 정리해요.".into(),
+        );
+    }
+    let reason = match why {
+        "dialog" => "창에 물음이 떠 있어요",
+        "no_idle_verifier" => "확인해 줄 작업 창이 다 바빠요",
+        "no_verifier" => "확인해 줄 작업 창이 없어요",
+        "busy" => "지금 일하는 중이에요",
+        "input" => "입력칸에 글이 있어요",
+        "held_human" => "지금 대화가 이어지는 중이에요",
+        "held_unjudged" => "지금 대화 중인지 확인하지 못했어요",
+        "backoff" | "budget" | "cooldown" => "여러 번 시도했지만 끝내지 못했어요",
+        _ => "정리를 시작할 조건이 아직 안 맞아요",
+    };
+    (
+        format!("{role} 대화 정리를 미뤘어요"),
+        format!("{role} 대화가 많이 찼는데 정리를 시작하지 못하고 있어요(까닭: {reason})."),
+    )
+}
+
+/// held 20분 알림 글(5-I · 순수).
+pub(crate) fn held_alert_text(role: &str) -> (String, String) {
+    (
+        format!("{role} 대화 정리를 미뤘어요"),
+        format!("{role} 대화가 많이 찼어요. 지금 대화가 이어지는 중이라 정리를 미루고 있어요. 10분쯤 조용해지면 스스로 정리해요."),
+    )
+}
+
+/// 보증인 틱 — 5초 감시 틱(`gate_release::tick` 뒤 · `deliver_queued` 앞)에서 부른다. 자기 `catch_unwind`(M6 · 패닉해도 그 틱의 큐 배달은 돈다).
+pub(crate) fn tick(daemon: &std::sync::Arc<crate::state::Daemon>) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick_inner(daemon)));
+    if r.is_err() {
+        daemon.bus.publish("cycle.guarantee_panic", "system", None, serde_json::json!({}));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 시험 전용 — 보증인 틱을 일부러 패닉시킨다(D9).
+    pub(crate) static TEST_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
+    #[cfg(test)]
+    if TEST_PANIC.with(|c| c.get()) {
+        panic!("guarantor test panic");
+    }
+    let gate_on = crate::knobs::cycle_gate_enabled() && crate::knobs::cycle_guarantor_enabled();
+    if !gate_on {
+        // 깃발 끔 = held 기록을 그 자리에서 지운다(5-0 (5) 지우는 때).
+        let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for s in seats {
+            s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        return;
+    }
+    if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // 한 틱에 한 좌석만 넣는다 — cso 먼저(5-B (6)).
+    let order: Vec<(String, u64)> = {
+        let roles = daemon.roles.lock().unwrap_or_else(|e| e.into_inner());
+        ["cso", "master", "ceo"].iter().filter_map(|r| roles.get(*r).map(|s| (r.to_string(), *s))).collect()
+    };
+    for (role, sid) in order {
+        let Some(s) = daemon.get_surface(sid) else { continue };
+        if step_seat(daemon, &s, &role) {
+            return;
+        }
+    }
+}
+
+/// 좌석 하나 — held 다시 보기(있으면) 또는 스스로 시작. 작업을 냈으면 true.
+fn step_seat(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, role: &str) -> bool {
+    let now = crate::usage::ctx_guard_now(daemon);
+    let marker = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.spec.target == s.id);
+    let (seq, resolved, above_base, above_edge, fire_at) = {
+        let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let fire_at = g.fire.as_ref().filter(|f| f.seq == g.seq).map(|f| f.at);
+        (g.seq, g.resolved_through, g.above_base_now(), g.above_edge_now(), fire_at)
+    };
+    let judged = presence_judged_seat(daemon, s.id);
+    let held = s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(h) = held {
+        if !held_still_live(h.seq, resolved, above_base, marker) {
+            s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            daemon.bus.publish("cycle.held_cleared", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "seq": h.seq}));
+            return false;
+        }
+        if now - h.at >= HELD_ALERT_SECS && !h.alerted {
+            if let Some(x) = s.cycle_held.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                x.alerted = true;
+            }
+            let (t, b) = held_alert_text(role);
+            daemon.push_feed_notification("warn", &t, &b, Some(s.id));
+        }
+        // 가정 창 좌석에도 한다(누군가 맡긴 것을 다시 보는 일 · 5-0 (5)).
+        let ready = seat_not_ready(daemon, s, false).map(Err).unwrap_or(Ok(()));
+        let go = ready.and_then(|_| presence_ok(daemon, s, judged)).and_then(|_| {
+            budget_check(&s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()), now)
+        });
+        if go.is_err() {
+            return false;
+        }
+        return launch(daemon, s, role, seq, crate::cycle_jobs::DaemonKind::Held, h.verifier.as_deref(), judged, now);
+    }
+    // 스스로 시작(5-B) — 풀리지 않은 통보 · 문턱 위 · 표지 없음.
+    if seq <= resolved || marker || above_base != Some(true) {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiting = None;
+        g.waiting_since = None;
+        return false;
+    }
+    // (1) 참 계기만.
+    if *s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner()) != Some(false) {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        if g.gauge_evented_seq != Some(seq) {
+            g.gauge_evented_seq = Some(seq);
+            drop(g);
+            daemon.bus.publish("cycle.guarantee_waiting", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "why": "gauge_estimated", "seq": seq}));
+        }
+        return false;
+    }
+    let Some(fire_at) = fire_at else { return false };
+    let fresh_cso = role == "cso" && {
+        let wall = crate::state::now_epoch();
+        fresh_seat_fire(crate::usage::awaiting_since_epoch(wall, now, fire_at) - s.created_at)
+    };
+    if now - fire_at < guarantee_delay(above_edge, fresh_cso) {
+        return false;
+    }
+    // (3) 지금 눌러도 되는가.
+    let skip_working = role == "cso" && above_edge;
+    let check = seat_not_ready(daemon, s, skip_working)
+        .map(Err)
+        .unwrap_or(Ok(()))
+        .and_then(|_| presence_ok(daemon, s, judged))
+        .and_then(|_| budget_check(&s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()), now));
+    if let Err(why) = check {
+        note_waiting(daemon, s, role, seq, why, now);
+        return false;
+    }
+    launch(daemon, s, role, seq, crate::cycle_jobs::DaemonKind::Guarantor, None, judged, now)
+}
+
+/// master·ceo 만 — 사람 있음 판정이 음성이어야 한다(관문을 **미리** 불러 안 될 작업을 띄우지 않는다).
+fn presence_ok(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, judged: bool) -> Result<(), &'static str> {
+    if !judged {
+        return Ok(());
+    }
+    let now = crate::state::now_epoch();
+    let (inp, mut ledger) = presence_inputs(daemon, s, now);
+    match judge_presence(now, quiet_window(s), &inp, &mut ledger) {
+        Presence::Negative => Ok(()),
+        Presence::Positive(_) => Err("held_human"),
+        Presence::Unjudged(_) => Err("held_unjudged"),
+    }
+}
+
+/// 기다림 — 까닭이 바뀔 때만 이벤트 · 같은 통보로 1,200초 넘으면 알림 1건.
+fn note_waiting(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, role: &str, seq: u64, why: &'static str, now: f64) {
+    let (ev, alert) = {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        let since = match g.waiting_since {
+            Some((q, t)) if q == seq => t,
+            _ => {
+                g.waiting_since = Some((seq, now));
+                now
+            }
+        };
+        let ev = g.waiting != Some(why);
+        g.waiting = Some(why);
+        let alert = now - since >= WAIT_ALERT_SECS && g.wait_alerted_seq != Some(seq);
+        if alert {
+            g.wait_alerted_seq = Some(seq);
+        }
+        (ev, alert)
+    };
+    if ev {
+        daemon.bus.publish("cycle.guarantee_waiting", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "why": why, "seq": seq}));
+    }
+    if alert {
+        let cso_alive = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).get("cso").copied().and_then(|c| daemon.get_surface(c)).is_some_and(|c| !c.exited.load(std::sync::atomic::Ordering::Relaxed));
+        let (t, b) = wait_alert_text(role, why, cso_alive);
+        daemon.push_feed_notification("warn", &t, &b, Some(s.id));
+    }
+}
+
+/// 데몬 발 작업 하나를 낸다 — master·ceo 는 확인 좌석(적힌 이름이 한가하면 그것 · 아니면 고르기).
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    s: &std::sync::Arc<crate::state::Surface>,
+    role: &str,
+    seq: u64,
+    kind: crate::cycle_jobs::DaemonKind,
+    preferred: Option<&str>,
+    judged: bool,
+    now: f64,
+) -> bool {
+    let skip = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).skip_verifier;
+    let verifier = if judged || preferred.is_some() {
+        match choose_verifier(daemon, s.id, preferred, skip) {
+            Ok(v) => Some(v),
+            Err(why) if judged => {
+                note_waiting(daemon, s, role, seq, why, now);
+                return false;
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let spec = crate::cycle_jobs::Spec {
+        target: s.id,
+        target_role: Some(role.to_string()),
+        requester: crate::cycle_jobs::Origin::Daemon { notify: None, kind },
+        fire: Some(format!("{}:{}:{}", daemon.started_at as u64, s.id, seq)),
+        verifier: verifier.as_ref().map(|(r, _)| r.clone()),
+        verifier_sid: verifier.as_ref().map(|(_, sid)| *sid),
+        timeout: 120,
+        save_files: vec![],
+        resume_text: None,
+        priority: crate::cycle_jobs::is_priority_seat(daemon, s.id),
+        headroom: i32::MAX,
+    };
+    let (a, _, _) = crate::cycle_jobs::submit(daemon, spec);
+    let crate::cycle_jobs::Admit::Accepted { job } = a else { return false };
+    {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        budget_on_start(&mut g, now);
+        g.waiting = None;
+        g.waiting_since = None;
+    }
+    daemon.bus.publish(
+        "cycle.guarantee_started",
+        "system",
+        Some(s.id),
+        serde_json::json!({"surface_id": s.id, "job": job, "kind": kind.as_str(), "seq": seq, "verifier": verifier.map(|(r, _)| r)}),
+    );
+    true
+}
+
+/// 데몬 발 작업이 끝났다(`cycle_jobs::finish`) — 예산·물러남 · 확인 좌석 건너뛰기(5-B (5)(7)).
+pub(crate) fn job_finished(daemon: &std::sync::Arc<crate::state::Daemon>, done: &crate::cycle_jobs::Done, verifier_sid: Option<u64>) {
+    if !matches!(done.requester, crate::cycle_jobs::Origin::Daemon { .. }) {
+        return;
+    }
+    let Some(s) = daemon.get_surface(done.target) else { return };
+    let now = crate::usage::ctx_guard_now(daemon);
+    let (budget_alert, miss_alert) = {
+        let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+        let b = budget_on_end(&mut g, done.rc, now);
+        let miss = matches!(done.rc, Some(1) | Some(82) | Some(83));
+        g.verifier_miss = if miss { g.verifier_miss + 1 } else { 0 };
+        g.skip_verifier = if miss { verifier_sid } else { None };
+        (b, miss && g.verifier_miss == 2)
+    };
+    let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| cys::surface_ref(s.id));
+    if budget_alert {
+        let mins = (s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).backoff_until - now).max(0.0) / 60.0;
+        daemon.push_feed_notification(
+            "warn",
+            &format!("{role} 대화 정리를 미뤘어요"),
+            &format!("{role} 대화 정리를 여러 번 시도했지만 끝내지 못했어요(마지막 까닭: {}). {}분 뒤 다시 해요.", crate::cycle_jobs::rc_meaning(done.rc), mins.round() as u64),
+            Some(s.id),
+        );
+    }
+    if miss_alert {
+        daemon.push_feed_notification(
+            "warn",
+            &format!("{role} 대화 정리를 미뤘어요"),
+            &format!("{role} 대화 정리를 확인해 줄 작업 창이 답하지 않아요. 다른 창으로 다시 해 볼게요."),
+            Some(s.id),
+        );
     }
 }
 
@@ -1310,5 +1831,97 @@ mod unjudged_alert_tests {
         assert!(!g.above_edge_now(), "창 미상 S = 85 — 84 는 아래");
         g.test_set_last_obs(0, 85, 60);
         assert!(g.above_edge_now());
+    }
+}
+
+#[cfg(test)]
+mod guarantee_tests {
+    use super::*;
+
+    /// G1·G2·G5·5-F — 지연 1,200초 · 가장자리 또는 막 생긴 cso = 300초 · 생기기 전 시각은 막 생긴 것이 아니다.
+    #[test]
+    fn delay_and_fresh_seat() {
+        assert_eq!(guarantee_delay(false, false), 1200.0);
+        assert_eq!(guarantee_delay(true, false), 300.0);
+        assert_eq!(guarantee_delay(false, true), 300.0);
+        assert!(fresh_seat_fire(0.0) && fresh_seat_fire(120.0));
+        assert!(!fresh_seat_fire(120.5) && !fresh_seat_fire(-1.0));
+    }
+
+    /// G15 · B1 — 1시간 6회 뒤 7번째는 예산 밖 · 직전 끝 뒤 120초 · 6번째 실패 끝에 물러남 15분(알림 1) → 다음 30분 · 0·86 은 되돌림.
+    #[test]
+    fn budget_and_backoff() {
+        let mut g = Guarantee::default();
+        for i in 0..6 {
+            let t = i as f64 * 200.0;
+            assert_eq!(budget_check(&g, t), Ok(()), "{i}");
+            budget_on_start(&mut g, t);
+            let alert = budget_on_end(&mut g, Some(1), t + 10.0);
+            assert_eq!(alert, i == 5, "{i}");
+            if i < 5 {
+                assert_eq!(budget_check(&g, t + 100.0), Err("cooldown"));
+            }
+        }
+        assert_eq!(budget_check(&g, 1010.0 + 899.0), Err("backoff"));
+        assert_eq!(budget_check(&g, 1010.0 + 901.0), Ok(()));
+        assert_eq!(g.backoff_level, 1);
+        let mut h = Guarantee { backoff_level: 1, ..Default::default() };
+        for i in 0..6 {
+            budget_on_start(&mut h, i as f64);
+        }
+        assert!(budget_on_end(&mut h, Some(84), 10.0));
+        assert_eq!(h.backoff_until, 10.0 + 1800.0, "두 번째 물러남 = 30분");
+        budget_on_end(&mut h, Some(0), 20.0);
+        assert_eq!((h.backoff_level, h.backoff_until, h.attempts.len()), (0, 0.0, 0), "0 으로 끝나면 되돌림");
+        let mut k = Guarantee::default();
+        for i in 0..6 {
+            budget_on_start(&mut k, i as f64);
+        }
+        assert_eq!(budget_check(&k, 3000.0), Err("budget"));
+        assert_eq!(budget_check(&k, 3606.0), Ok(()), "1시간 지난 시도는 세지 않는다");
+    }
+
+    /// G16 — 순서 cycle-verifier → worker → worker-*(좌석 번호) · cso 계열·그 밖 역할 제외 · 바쁜 후보 제외 · 건너뛸 좌석 제외.
+    #[test]
+    fn pick_verifier_order_and_idle_only() {
+        let c = |v: &[(u64, &str, bool)]| v.iter().map(|(s, r, i)| (*s, r.to_string(), *i)).collect::<Vec<_>>();
+        let all = c(&[(5, "worker-2", true), (4, "worker", true), (6, "cycle-verifier", true), (1, "master", true)]);
+        assert_eq!(pick_verifier(&all, 1, None), Ok("cycle-verifier".into()));
+        assert_eq!(pick_verifier(&all, 1, Some(6)), Ok("worker".into()), "건너뛸 좌석");
+        assert_eq!(pick_verifier(&c(&[(4, "worker", true)]), 1, None), Ok("worker".into()));
+        assert_eq!(pick_verifier(&c(&[(2, "cso", true)]), 1, None), Err("no_verifier"));
+        assert_eq!(pick_verifier(&c(&[]), 1, None), Err("no_verifier"));
+        assert_eq!(pick_verifier(&c(&[(4, "worker", false), (9, "worker-3", false)]), 1, None), Err("no_idle_verifier"));
+        assert_eq!(pick_verifier(&c(&[(9, "worker-3", true), (7, "worker-9", true)]), 1, None), Ok("worker-9".into()), "좌석 번호 순");
+        assert_eq!(pick_verifier(&c(&[(1, "worker", true)]), 1, None), Err("no_verifier"), "대상 자신은 후보 아님");
+    }
+
+    /// held 기록 — 같은 통보면 적은 시각·알림 표지를 잇고(이벤트는 까닭이 바뀔 때만) · 새 통보면 새로 · 지우는 때 넷.
+    #[test]
+    fn held_record_next_and_liveness() {
+        let (a, ev) = held_next(None, 3, Some("worker".into()), "held_human", 100.0);
+        assert!(ev);
+        let mut a2 = a.clone();
+        a2.alerted = true;
+        let (b, ev) = held_next(Some(&a2), 3, None, "held_human", 500.0);
+        assert_eq!((b.at, b.alerted, b.verifier.as_deref(), ev), (100.0, true, Some("worker"), false));
+        let (c, ev) = held_next(Some(&b), 3, None, "held_unjudged", 600.0);
+        assert_eq!((c.at, ev), (100.0, true));
+        let (d, ev) = held_next(Some(&c), 4, None, "held_human", 700.0);
+        assert_eq!((d.at, d.alerted, ev), (700.0, false, true));
+        assert!(held_still_live(3, 2, Some(true), false));
+        assert!(held_still_live(3, 2, None, false), "관측 없음 = 모름 = 남김");
+        assert!(!held_still_live(3, 3, Some(true), false), "풀림");
+        assert!(!held_still_live(3, 2, Some(false), false), "문턱 아래");
+        assert!(!held_still_live(3, 2, Some(true), true), "순환 시작");
+    }
+
+    /// 5-I 글 — 까닭은 쉬운 말 · cso 가 꺼진 master 는 그 글.
+    #[test]
+    fn alert_texts() {
+        assert!(wait_alert_text("worker", "dialog", true).1.contains("창에 물음이 떠 있어요"));
+        assert!(wait_alert_text("cso", "no_idle_verifier", true).1.contains("다 바빠요"));
+        assert!(wait_alert_text("master", "busy", false).1.contains("시스템 관리 창이 꺼져"));
+        assert!(held_alert_text("master").1.contains("10분쯤 조용해지면"));
     }
 }

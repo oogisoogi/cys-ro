@@ -922,6 +922,23 @@ pub(crate) mod clear_guard {
             self.last_obs[axis] = Some(LastObs { scope: 0, pct, window: None, base, at: 0.0 });
         }
 
+        /// 시험 전용 — 풀리지 않은 통보 하나를 심는다(보증인 시험이 통보 시각 `at`(데몬 단조)을 세운다).
+        #[cfg(test)]
+        pub fn test_set_fire(&mut self, seq: u64, at: f64) {
+            self.seq = seq;
+            self.fire = Some(FireRec {
+                seq,
+                at,
+                axis: Axis::Measured,
+                cleared: false,
+                evaluated: false,
+                tentative_until: None,
+                scope: 0,
+                notice: Verdict::Quiet,
+                redelivered: false,
+            });
+        }
+
         /// 보류 재판정이 판정할 관측(그 축의 가장 최근 관측) — (범위 지문, 퍼센트). 검체·성질 오라클 전용 조회.
         #[cfg(test)]
         pub fn retry_obs(&self, axis: Axis) -> Option<(u64, u8)> {
@@ -1868,6 +1885,10 @@ fn collect_for(
     // cycle-agent를 이중 집행한다. payload source:"observed"로 자기보고 발화와 구분.
     // (T2) 창 크기 미확정 유예 안의 추정치는 발화하지 않는다 — 에지 무장 상태도 건드리지 않는다
     //   (유예 뒤 첫 관측·statusline 발화가 같은 에지로 정상 판정한다).
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-B (1)) 보증인의 「참 계기」 재료 — 이 틱이 퍼센트를 냈을 때만 적는다(가드 판정 무변경).
+    if new.ctx_pct.is_some() {
+        *s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner()) = Some(window_estimated);
+    }
     let defer = defer_estimated_threshold(window_estimated, now - state.grace_from);
     state.threshold_deferred = defer && new.ctx_pct.is_some();
     state.deferred_pct = if defer { new.ctx_pct } else { None };

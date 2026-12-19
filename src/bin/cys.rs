@@ -2340,9 +2340,9 @@ fn run_cycle_agent_detach(
         })?;
         // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-A) 자기 맡김의 접수 판정 — held 는 96 · no_live_fire 는 87(작업 0).
         if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
-            return Err(format!(
-                "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(작업 0 · 송신 0건). 다시 맡기지 마라 — 대화가 조용해지면 데몬이 대신 누른다"
-            ));
+            // 답 글은 데몬이 싣는다(보증인을 끈 데몬은 「한 고비 끝난 뒤 다시 맡겨라」 · 5-H) — 옛 데몬이면 종전 글.
+            let tail = gate_text_or(&r, "다시 맡기지 마라 — 대화가 조용해지면 데몬이 대신 누른다");
+            return Err(format!("{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(작업 0 · 송신 0건). {tail}"));
         }
         if r["gate"].as_str() == Some("no_live_fire") {
             return Err(format!(
@@ -4981,6 +4981,11 @@ fn gate_hold_message(sid: u64, hit: &cys::inject_guard::GateHit, stage: &str) ->
 /// 데몬은 토큰 일치 ∧ pane 무귀속일 때만 오너로 본다(handlers caller_is_owner) — 좌석 안 프로세스는
 /// 이 env 를 가져도 오너가 되지 않는다.
 const ENV_OWNER_TOKEN: &str = "CYS_OWNER_TOKEN";
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-H) 관문 답의 글 — 데몬이 `text` 를 실었으면 그것(보증인 깃발에 따라 다르다) · 아니면 옛 글.
+fn gate_text_or(r: &Value, fallback: &str) -> String {
+    r["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(fallback).to_string()
+}
 
 fn with_owner_token_from(mut params: Value, token: Option<&str>) -> Value {
     if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -27016,11 +27021,12 @@ impl CycleClaim {
                     return Ok(CycleClaim { sid, held: false, query_failed: true });
                 }
             };
-            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 95(데몬이 다시 본다).
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 96(데몬이 다시 본다 · 답 글은 데몬이 싣는다).
             if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+                let tail = gate_text_or(&r, "다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다");
                 return Err(format!(
                     "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(사람과 대화 중이거나 판정이 서지 않았다). 저장 지시·clear \
-                     송신 0건 · 다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다"
+                     송신 0건 · {tail}"
                 ));
             }
             return match r["claim"].as_str() {

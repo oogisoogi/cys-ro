@@ -21930,6 +21930,7 @@ mod tests {
     #[test]
     fn held_alert_after_1200s_once_per_fire() {
         let _pack = crate::governance::HOutsidePack::new();
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let daemon = isolated_daemon();
         let (cso, _w) = cg_seats(&daemon);
         // 다시 보기 작업은 막아 둔다(물러남 중) — 알림만 본다.
@@ -21950,6 +21951,7 @@ mod tests {
     #[test]
     fn held_redetach_same_fire_answers_held_no_new_job() {
         let _pack = crate::governance::HOutsidePack::new();
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let daemon = isolated_daemon();
         let master = make_surface(&daemon, Some("master"));
         let worker = make_surface(&daemon, Some("worker"));
@@ -21988,6 +21990,7 @@ mod tests {
         assert_eq!(d.wire()["requester"], Value::Null);
         // 자기 맡김 접수 = 데몬 발(notify = 그 좌석)
         let _pack = crate::governance::HOutsidePack::new();
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let daemon = isolated_daemon();
         let (cso, _w) = cg_seats(&daemon);
         let r = rpc_call(&daemon, "surface.cycle_detach", json!({"surface_id": cso.id}), Some(cso.pid));
@@ -22093,6 +22096,7 @@ mod tests {
     #[test]
     fn daemon_job_child_claim_is_new_path_even_without_start_time() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let (daemon, dir) = daemon_with_acl("cg-djc", r#"{"default":"allow","rules":[]}"#);
         let me = std::process::id();
         let master = v7_pane(&daemon, "master", 999_680);

@@ -324,7 +324,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     사람 쓰기 길(human_verified Data) 무접촉.
   //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "8704845e367f28a81a777297a7e5cf33d40af1b8c9745d29e05950442aaf475a",
+    "src/bin/cysd/handlers.rs": "390f7fc8bc5e486ba3f80b68dc94bbbcce4f8da8ae898c9fa78b66735f3b78f8",
     "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

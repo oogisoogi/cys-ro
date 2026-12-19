@@ -499,6 +499,57 @@ fn seat_agent_specs(meta: Option<&(String, String)>) -> Vec<(String, crate::gove
     vec![(name.clone(), crate::governance::RootAgentSpec { bin_base, entry: None })]
 }
 
+// ── 사람 있음 판정(설계 5.7판 5-0 (3)) — 순수. 입구를 읽는 일은 호출부 몫 ──────────────────────────────────────────
+
+/// 조용함 창(초) — 기본 600 · 가장자리 위 180(설계 5-0 (3)).
+pub(crate) const QUIET_SECS: f64 = 600.0;
+pub(crate) const QUIET_SECS_EDGE: f64 = 180.0;
+/// claude 좌석이 생긴 뒤 이만큼 지나도 대화 기록 꼬리가 안 붙으면 판정이 안 선다(F9).
+pub(crate) const TAIL_ATTACH_GRACE_SECS: f64 = 600.0;
+
+/// 입구 값들. `None` = 그 입구를 읽지 못함.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PresenceInputs {
+    /// ㉠ 마지막 화면 자판 시각.
+    pub(crate) last_key: Option<f64>,
+    /// ㉡ 대화 기록 줄(그 자리에서 다시 읽은 꼬리) — claude 좌석이 아니면 `None` 이고 `has_transcript=false`.
+    pub(crate) transcript: Option<Vec<Value>>,
+    /// 이 좌석이 대화 기록을 갖는 에이전트(claude)인가.
+    pub(crate) has_transcript: bool,
+    /// ㉢ 대기열에 사람 자판 항목(`send_human`)이 있다.
+    pub(crate) queue_human: bool,
+    /// ㉣ 입력칸에 사람 글이 있다 — `None` = 화면 판독 실패.
+    pub(crate) input_box_human: Option<bool>,
+    pub(crate) seat_created: f64,
+    pub(crate) daemon_started: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    Negative,
+    Positive(&'static str),
+    Unjudged(&'static str),
+}
+
+/// 대화 기록에서 ㉡(사람 쪽으로 센 마지막 들어온 글 시각)과 ㉥(사람 글에서 시작된 턴의 답이 끝난 시각)을 뽑는다.
+/// 끊는 줄 = 새 턴을 여는 사용자 글 줄만(세지 않는 줄도 끊는다) · 도구 결과 줄·`queued_command`·넣기 줄은 끊지 않는다.
+pub(crate) fn human_marks(lines: &[Value], ledger: &mut LedgerMatcher) -> (Option<f64>, Option<f64>) {
+    let _ = (lines, ledger); (None, None) // 붉은 시험용 껍데기
+}
+
+fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// 사람 있음 판정 — 양성 증거가 `window` 초 동안 0 이면 음성. 못 읽은 입구가 있으면 안 섬(틀리는 방향 = 늦어짐).
+pub(crate) fn judge_presence(now: f64, window: f64, inp: &PresenceInputs, ledger: &mut LedgerMatcher) -> Presence {
+    let _ = (now, window, inp, ledger); Presence::Negative // 붉은 시험용 껍데기 = 옛 동작(관문 없음)
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.
@@ -779,5 +830,102 @@ mod injector_tests {
         assert!(!is_claim_holder(None, 42, Some(9), &tool, &cys));
         assert!(!is_claim_holder(Some((Some(42), Some(9))), 42, Some(9), &Hop { image: None, argv: tool.argv.clone() }, &cys));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    //! 설계 5.7판 §6-0 K17(답 끝 시각 ㉥) · F9(꼬리 미부착) · ㉢㉣ · 600초 창.
+    use super::*;
+    use serde_json::json;
+
+    const NOW: f64 = 1_000_000.0;
+    fn iso(t: f64) -> String {
+        chrono::DateTime::from_timestamp(t as i64, 0).unwrap().to_rfc3339()
+    }
+    fn user(t: f64, text: &str) -> Value {
+        json!({"type": "user", "timestamp": iso(t), "message": {"content": text}, "origin": {"kind": "human"}})
+    }
+    fn meta(t: f64, text: &str) -> Value {
+        json!({"type": "user", "timestamp": iso(t), "message": {"content": text}, "isMeta": true})
+    }
+    fn asst(t: f64) -> Value {
+        json!({"type": "assistant", "timestamp": iso(t), "message": {"content": [{"type": "text", "text": "답"}]}})
+    }
+    fn tool_result(t: f64) -> Value {
+        json!({"type": "user", "timestamp": iso(t), "message": {"content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]}})
+    }
+    fn qcmd(t: f64, text: &str) -> Value {
+        json!({"type": "attachment", "timestamp": iso(t), "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": "task-notification"}}})
+    }
+    fn inputs(lines: Vec<Value>) -> PresenceInputs {
+        PresenceInputs {
+            transcript: Some(lines),
+            has_transcript: true,
+            input_box_human: Some(false),
+            seat_created: NOW - 50_000.0,
+            daemon_started: NOW - 50_000.0,
+            ..Default::default()
+        }
+    }
+    fn judge(lines: Vec<Value>) -> Presence {
+        judge_presence(NOW, QUIET_SECS, &inputs(lines), &mut LedgerMatcher::default())
+    }
+
+    #[test]
+    fn k17_abc_reply_end_after_human_turn_is_positive() {
+        // ⓐ 사람 글 900초 전 · 응답만 · 마지막 응답 100초 전
+        assert_eq!(judge(vec![user(NOW - 900.0, "긴 일 해 줘"), asst(NOW - 500.0), asst(NOW - 100.0)]), Presence::Positive("reply_end"));
+        // ⓑ 그 턴 안에 도구 결과 줄 여럿(끊지 않는다)
+        let b = vec![user(NOW - 900.0, "긴 일"), asst(NOW - 800.0), tool_result(NOW - 790.0), asst(NOW - 400.0), tool_result(NOW - 390.0), asst(NOW - 100.0)];
+        assert_eq!(judge(b), Presence::Positive("reply_end"));
+        // ⓒ 턴 도중 queued_command 붙임(워커 보고)이 끼어듦(끊지 않는다)
+        let c = vec![user(NOW - 900.0, "긴 일"), asst(NOW - 800.0), qcmd(NOW - 700.0, "<task-notification>x</task-notification>"), asst(NOW - 100.0)];
+        assert_eq!(judge(c), Presence::Positive("reply_end"));
+    }
+
+    #[test]
+    fn k17_d_machine_opened_turn_does_not_extend() {
+        // ⓓ 사람 턴의 답은 700초 전에 끝남 · 그 뒤 기계 글(메타)이 새 턴을 열어 10초 전 답 = 음성
+        let d = vec![user(NOW - 900.0, "일"), asst(NOW - 700.0), meta(NOW - 20.0, "<system-reminder>x</system-reminder>"), asst(NOW - 10.0)];
+        assert_eq!(judge(d), Presence::Negative);
+    }
+
+    #[test]
+    fn k17_f_block_plus_human_opener_counts() {
+        // ⓕ 턴을 연 줄이 「블록 + 사람 글」 · 답 100초 전
+        let f = vec![user(NOW - 900.0, "<system-reminder>c</system-reminder>\n지금 해"), asst(NOW - 100.0)];
+        assert_eq!(judge(f), Presence::Positive("reply_end"));
+    }
+
+    #[test]
+    fn quiet_and_recent_human_line() {
+        assert_eq!(judge(vec![user(NOW - 900.0, "옛 말"), asst(NOW - 800.0)]), Presence::Negative);
+        assert_eq!(judge(vec![user(NOW - 30.0, "방금 말")]), Presence::Positive("human_line"));
+    }
+
+    #[test]
+    fn other_inputs_and_unjudged() {
+        let mut i = inputs(vec![]);
+        i.queue_human = true;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Positive("queue_human"));
+        let mut i = inputs(vec![]);
+        i.input_box_human = None;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Unjudged("screen_unreadable"));
+        let mut i = inputs(vec![]);
+        i.last_key = Some(NOW - 10.0);
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Positive("key"));
+        // F9 claude 좌석 · 생긴 지 600초 넘게 꼬리 없음 = 안 섬 · 대화 기록이 본디 없는 좌석 = 나머지로 판정
+        let mut i = inputs(vec![]);
+        i.transcript = None;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Unjudged("transcript_unattached"));
+        i.has_transcript = false;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Negative);
+        // 데몬이 막 떴음 = 600초 보류
+        let mut i = inputs(vec![]);
+        i.daemon_started = NOW - 30.0;
+        assert_eq!(judge_presence(NOW, QUIET_SECS, &i, &mut LedgerMatcher::default()), Presence::Positive("daemon_recent"));
+        // 가장자리 위 창 180초
+        assert_eq!(judge_presence(NOW, QUIET_SECS_EDGE, &inputs(vec![user(NOW - 300.0, "말")]), &mut LedgerMatcher::default()), Presence::Negative);
     }
 }

@@ -22007,6 +22007,28 @@ mod tests {
         assert_eq!(lines(&daemon), 2, "새 통보면 한 줄 더");
     }
 
+    /// 5-C 관문 — 데몬 발 작업 자식(표에 든 pid)의 점유 질의는 새 길(집행)이다. 시작 시각을 못 읽어도(표에 None) 새 길 — 재기만으로 떨어지면
+    /// 사람과 대화 중인 master 를 비운다. 다른 대상 좌석의 자식이면 새 길이 아니다.
+    #[test]
+    fn daemon_job_child_claim_is_new_path_even_without_start_time() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-djc", r#"{"default":"allow","rules":[]}"#);
+        let me = std::process::id();
+        let master = v7_pane(&daemon, "master", 999_680);
+        master.ctx_loop_guard.lock().unwrap().seq = 1;
+        master.ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 72, 60);
+        let claim = || rpc_call(&daemon, "surface.cycle_claim", json!({"surface_id": master.id}), Some(me));
+        daemon.daemon_job_children.lock().unwrap().insert(me, (master.id, None));
+        let r = claim();
+        assert_eq!(r["result"]["gate"], json!("held_human"), "시작 시각 없는 데몬 자식이 재기만으로 떨어졌다: {r}");
+        assert!(master.cycle_held.lock().unwrap().is_some(), "held 를 적지 않았다");
+        daemon.daemon_job_children.lock().unwrap().insert(me, (master.id + 1, None));
+        let r = claim();
+        assert_eq!(r["result"]["claim"], json!("claimed"), "남의 대상 자식 = 기존 길(재기만): {r}");
+        daemon.daemon_job_children.lock().unwrap().remove(&me);
+        d12_cleanup(&daemon, &dir);
+    }
+
     /// D9 — 보증인 틱이 패닉해도 삼킨다(같은 틱의 큐 배달이 돈다 · 이벤트 1건).
     #[test]
     fn guarantor_tick_panic_is_contained() {

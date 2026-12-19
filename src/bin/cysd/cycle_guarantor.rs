@@ -874,10 +874,11 @@ pub(crate) fn window_for(above_edge: bool) -> f64 {
 
 // ── held 기록 · 데몬 발 작업 표지 · 보증인(설계 5.7.1판 5-0 (5) · 5-B · 5-C) ─────────────────────────────────────
 
-/// 데몬 발 순환 작업 자식인가 — 그 대상 좌석 · 시작 시각 Some==Some(거둔 뒤 같은 pid 를 받은 프로세스는 아니다).
+/// 관문용 — 그 대상 좌석의 데몬 발 순환 작업 자식 표에 든 pid 인가. **시작 시각은 보지 않는다**: 관문에서 이 판정이 틀리는 방향은
+/// 「새 길(집행)로 읽음」 = 더 막는 쪽이다(시작 시각을 못 읽어 기존 길 = 재기만으로 떨어지면 사람이 있는 master 를 비울 수 있다).
+/// 장부 가산 키(㉯ — 기계 쪽으로 빼는 방향)는 [`confirmed_injector`] 가 시작 시각 Some==Some 까지 본다.
 pub(crate) fn daemon_job_child_for(daemon: &crate::state::Daemon, pid: u32, sid: u64) -> bool {
-    let rec = daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).get(&pid).copied();
-    rec.is_some_and(|(t, st)| t == sid && start_time_matches(st, crate::state::peer_start_time(pid)))
+    daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).get(&pid).is_some_and(|(t, _)| *t == sid)
 }
 
 /// 도는 작업 자식 pid 의 확인 좌석 이름(held 기록에 적는다).

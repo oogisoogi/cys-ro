@@ -100,12 +100,12 @@ fn hash(s: &str) -> u64 {
 }
 
 pub fn app_pids() -> Vec<i32> {
-    let out = Command::new("/usr/bin/pgrep").args(["-x", APP_NAME]).output();
+    let out = crate::hidden_command("/usr/bin/pgrep").args(["-x", APP_NAME]).output();
     out.map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().filter_map(|s| s.parse().ok()).collect()).unwrap_or_default()
 }
 
 fn is_app(pid: i32) -> bool {
-    Command::new("/bin/ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with(&format!("/{APP_NAME}"))).unwrap_or(false)
+    crate::hidden_command("/bin/ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with(&format!("/{APP_NAME}"))).unwrap_or(false)
 }
 
 /// 창 번호 목록.
@@ -126,7 +126,7 @@ fn new_doc_item(pid: i32) -> Result<El, String> {
 /// 실행기 소유 인스턴스(살아 있으면 다시 씀 · 아니면 새로 뒤에서 띄움 — 새 pid 가 정확히 하나여야).
 pub fn launch_instance() -> Result<i32, String> {
     let before = app_pids();
-    let st = Command::new("/usr/bin/open").args(["-n", "-g", "-a", APP_NAME, "--args"]).args(INSTANCE_ARGS).status().map_err(|e| e.to_string())?;
+    let st = crate::hidden_command("/usr/bin/open").args(["-n", "-g", "-a", APP_NAME, "--args"]).args(INSTANCE_ARGS).status().map_err(|e| e.to_string())?;
     if !st.success() {
         return Err("앱을 못 띄움".into());
     }

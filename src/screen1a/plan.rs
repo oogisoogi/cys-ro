@@ -2,7 +2,7 @@
 //! 구독 로그인만: 환경에 API 열쇠·다른 공급자 스위치가 있으면 부르기 전에 끔 · 시작 기록 `apiKeySource` 가 "none" 이 아니면 결과를 버리고 끔.
 //! 장부(`~/.cys/screen1a/ledger.jsonl`)에는 숫자만(글 0): 걸린 시간 · 입력/캐시/출력/생각 토큰 · 창 수 · 걸음 수 · 결과 꼴.
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -107,7 +107,7 @@ pub struct Warm {
 
 impl Warm {
     pub fn spawn(bin: &std::path::Path, work: &std::path::Path, config_dir: &str) -> std::io::Result<Warm> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = crate::hidden_command(bin);
         cmd.args(args()).current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         cmd.env_remove("NODE_OPTIONS").env("CLAUDE_CONFIG_DIR", config_dir).env("DISABLE_AUTOUPDATER", "1");
         let mut child = cmd.spawn()?;

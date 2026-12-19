@@ -234,28 +234,30 @@ fn body_of(win: &El) -> Result<El, String> {
 }
 
 /// 창 하나의 접근성 값(판정용 · 시험에서는 가짜 값으로 채움). 못 읽은 값 = None.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WinVals {
     pub no: Option<u32>,
     pub title: Option<String>,
-    pub doc: Option<String>,
+    /// AXDocument — Ok(None) = 저장 안 함 · Err = 못 읽음(실행 0 쪽).
+    pub doc: Result<Option<String>, i32>,
 }
 impl WinVals {
     fn of(w: &El) -> WinVals {
-        WinVals { no: w.window_number(), title: w.str("AXTitle"), doc: w.str("AXDocument") }
+        WinVals { no: w.window_number(), title: w.str("AXTitle"), doc: w.str_opt("AXDocument") }
     }
 }
 /// 본문 칸의 접근성 값(판정용).
 #[derive(Debug, Clone)]
 pub struct BodyVals {
     pub role: String,
-    pub sub: Option<String>,
+    /// AXSubrole — Ok(None) = 하위 역할 없음 · Err = 못 읽음(실행 0 쪽).
+    pub sub: Result<Option<String>, i32>,
     pub settable: bool,
     pub range: Option<super::ax::CFRange>,
 }
 impl BodyVals {
     fn of(b: &El) -> BodyVals {
-        BodyVals { role: b.role(), sub: b.str("AXSubrole"), settable: b.settable("AXSelectedText"), range: b.range("AXSelectedTextRange") }
+        BodyVals { role: b.role(), sub: b.str_opt("AXSubrole"), settable: b.settable("AXSelectedText"), range: b.range("AXSelectedTextRange") }
     }
 }
 
@@ -267,11 +269,16 @@ pub fn precheck_vals(win_no: u32, wins: &[WinVals], body: &mut dyn FnMut() -> Re
     if ws.iter().filter(|w| w.title.clone().unwrap_or_default() == title).count() != 1 {
         return Err("같은 제목 창이 둘 이상".into());
     }
-    if win.doc.as_ref().is_some_and(|d| !d.is_empty()) {
-        return Err("저장된 문서(AXDocument 있음)".into());
+    match &win.doc {
+        Err(c) => return Err(format!("저장 여부(AXDocument)를 못 읽음({c})")),
+        Ok(Some(d)) if !d.is_empty() => return Err("저장된 문서(AXDocument 있음)".into()),
+        Ok(_) => {}
     }
     let b = body()?;
-    if b.role != "AXTextArea" || b.sub.is_some() {
+    if let Err(c) = b.sub {
+        return Err(format!("하위 역할(AXSubrole)을 못 읽음({c})"));
+    }
+    if b.role != "AXTextArea" || b.sub.as_ref().is_ok_and(|s| s.is_some()) {
         return Err("허용 삼중항 밖(역할·하위 역할)".into());
     }
     if !b.settable {
@@ -332,7 +339,10 @@ pub fn pick_read(cmd: &str, bound: u32, wins: &[WinVals], body: &mut dyn FnMut(u
         if nt.is_empty() || !nc.contains(&nt) {
             continue;
         }
-        if w.doc.as_ref().is_some_and(|d| !d.is_empty()) {
+        if let Err(c) = w.doc {
+            return Err(format!("「{title}」 창 저장 여부를 못 읽었어요({c})"));
+        }
+        if w.doc.as_ref().is_ok_and(|d| d.as_ref().is_some_and(|d| !d.is_empty())) {
             saved.push(format!("「{title}」"));
             continue;
         }
@@ -414,7 +424,7 @@ impl Engine {
     fn bind(&mut self, pid: i32, stop: &AtomicBool) -> Result<u32, String> {
         if let Some((n, h)) = self.last {
             if let Some((_, w)) = windows(pid).into_iter().find(|w| w.0 == n) {
-                if w.str("AXDocument").is_none_or(|d| d.is_empty()) && body_of(&w).ok().and_then(|b| b.str("AXValue")).is_some_and(|v| hash(&v) == h) {
+                if w.str_opt("AXDocument").is_ok_and(|d| d.is_none_or(|d| d.is_empty())) && body_of(&w).ok().and_then(|b| b.str("AXValue")).is_some_and(|v| hash(&v) == h) {
                     return Ok(n);
                 }
             }
@@ -591,10 +601,10 @@ mod pure {
     use super::*;
     use super::super::ax::CFRange;
     fn wv(no: Option<u32>, title: Option<&str>, doc: Option<&str>) -> WinVals {
-        WinVals { no, title: title.map(String::from), doc: doc.map(String::from) }
+        WinVals { no, title: title.map(String::from), doc: Ok(doc.map(String::from)) }
     }
     fn ok_body() -> Result<BodyVals, String> {
-        Ok(BodyVals { role: "AXTextArea".into(), sub: None, settable: true, range: Some(CFRange { location: 0, length: 0 }) })
+        Ok(BodyVals { role: "AXTextArea".into(), sub: Ok(None), settable: true, range: Some(CFRange { location: 0, length: 0 }) })
     }
     const SRC: &str = "품목-17: 35623\n품목-18: 43542";
     fn src_body(_: usize) -> Option<String> {
@@ -694,6 +704,25 @@ mod pure {
         }
     }
 
+    // ── M4: AXDocument·AXSubrole 「못 읽음」 = 실행 0(「없음」 과 다름)
+    #[test]
+    fn m4_document_read_error_is_refused() {
+        let wins = [WinVals { no: Some(2), title: Some("무제 2".into()), doc: Err(-25204) }];
+        assert!(precheck_vals(2, &wins, &mut || panic!("본문을 읽음")).unwrap_err().contains("AXDocument"));
+    }
+    #[test]
+    fn m4_subrole_read_error_is_refused() {
+        let wins = [wv(Some(2), Some("무제 2"), None)];
+        let mut e = || Ok(BodyVals { sub: Err(-25204), ..ok_body().unwrap() });
+        assert!(precheck_vals(2, &wins, &mut e).unwrap_err().contains("하위 역할"));
+    }
+    #[test]
+    fn m4_named_source_document_read_error_is_error() {
+        let wins = [wv(Some(2), Some("무제 2"), None), WinVals { no: Some(1), title: Some("품목 목록".into()), doc: Err(-25204) }];
+        let e = pick_read("품목 목록 창에서 품목-17 찾아 적어", 2, &wins, &mut |_| panic!("본문을 읽음")).unwrap_err();
+        assert!(e.contains("「품목 목록」") && e.contains("저장 여부"), "{e}");
+    }
+
     // ── ㉡4 저장된 문서 · ㉡6 같은 제목 둘 = 코드 조건(실기에서 텍스트 편집기가 만들지 않음)
     #[test]
     fn precheck_saved_document_is_refused_before_body() {
@@ -712,7 +741,7 @@ mod pure {
         assert_eq!(precheck_vals(2, &wins, &mut ok_body), Ok("무제 2".into()));
         let mut sel = || Ok(BodyVals { range: Some(CFRange { location: 1, length: 2 }), ..ok_body().unwrap() });
         assert!(precheck_vals(2, &wins, &mut sel).unwrap_err().contains("선택 영역"));
-        let mut sub = || Ok(BodyVals { sub: Some("AXSearchField".into()), ..ok_body().unwrap() });
+        let mut sub = || Ok(BodyVals { sub: Ok(Some("AXSearchField".into())), ..ok_body().unwrap() });
         assert!(precheck_vals(2, &wins, &mut sub).unwrap_err().contains("허용 삼중항"));
         let mut role = || Ok(BodyVals { role: "AXTextField".into(), ..ok_body().unwrap() });
         assert!(precheck_vals(2, &wins, &mut role).unwrap_err().contains("허용 삼중항"));

@@ -110,6 +110,22 @@ impl El {
         let r = unsafe { AXUIElementCopyAttributeValue(self.0, a.0, &mut out) };
         (r == 0 && !out.is_null()).then_some(Cf(out))
     }
+    /// 「값 없음」 과 「못 읽음」 을 가른 글 읽기(VERIFY-IMPL-1 M4) — Ok(None) = 값 없음(kAXErrorNoValue -25212 · AttributeUnsupported -25205 · 성공인데 null) ·
+    /// Ok(Some) = 글 · Err(코드) = 그 밖 오류(시한 -25204 등)·글이 아닌 값(-1). 「없음」 이 통과 조건인 칸(AXDocument·AXSubrole)은 이것만 쓴다.
+    pub fn str_opt(&self, attr: &str) -> Result<Option<String>, i32> {
+        let a = cfstr(attr);
+        let mut out: CFTypeRef = std::ptr::null();
+        let r = unsafe { AXUIElementCopyAttributeValue(self.0, a.0, &mut out) };
+        match r {
+            0 if out.is_null() => Ok(None),
+            0 => {
+                let v = Cf(out);
+                to_string(v.0).map(Some).ok_or(-1)
+            }
+            -25212 | -25205 => Ok(None),
+            e => Err(e),
+        }
+    }
     pub fn str(&self, attr: &str) -> Option<String> {
         self.raw(attr).and_then(|v| to_string(v.0))
     }

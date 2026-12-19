@@ -461,7 +461,7 @@ SAFETY_CLAUSES = {
         ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
-                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))"),
+                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24 · 관문 깃발 켬))"),
         # ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 1 · 의식적 재핀) 옛 문면 「master self-clear는 **절대 금지**」 는
         #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
         #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
@@ -496,7 +496,7 @@ SAFETY_CLAUSES = {
         ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
-                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))"),
+                           "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24 · 관문 깃발 켬))"),
         # ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 1 · 의식적 재핀) 옛 문면 「master self-clear는 **절대 금지**」 는
         #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
         #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
@@ -2504,8 +2504,10 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (mission_carried · mission_carry_refused · 등재소 1:1 의무) · 기준 크기 = e423723b4 의 MASTER 89,189 · 승인 확인 = 【확인요청】 에 올림).
         #   ⑬ 2026-12-19 상향(1.1.24 · TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 3): MASTER 92,291 → 93,301 · CEO 107,777 → 108,787
         #     (+1,010 B 씩 = 직접 /clear 금지로 좁힌 안전 조항 + 데몬 맡김 문장 · 96 판정 · CSO 부재 = 스스로 맡김 · 늘어난 만큼만).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93301, "MASTER_DIRECTIVE.md 바이트 예산(93,301) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108787, "CEO_TEMPLATE.md 바이트 예산(108,787) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑭ 2026-12-19 상향(1.1.24 · VERIFY-CDL-1 M2 · master#8397df87 — 깃발 끈 채 실을 때 사실과 어긋나지 않게): MASTER 93,301 → 93,383 · CEO 108,787 → 108,869
+        #     (+82 B 씩 = 「관문 깃발을 켠 1.1.24 데몬(`CYS_CYCLE_GATE=1`)」 · 「관문 깃발 켬」 두 조건 구절만).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93383, "MASTER_DIRECTIVE.md 바이트 예산(93,383) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108869, "CEO_TEMPLATE.md 바이트 예산(108,869) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""
@@ -3324,7 +3326,7 @@ class ClearGuardFireWiring(unittest.TestCase):
         # ★(0.14.43 · H1) 문단 축소 — 뜻 불변 · 의식적 재핀: 문면에서 내력 표기(`게이트 수정 2회차 GRR1-1`)와 `CSO 에게` 를 뺐다 —
         #   치환 대상(new_frag)을 새 문면에 맞춘다. 치환 뒤 문면은 종전 그대로(`동시 상한 3` · GRR1-1 이전 문면)라 음성 대조의 뜻은 같다.
         new_frag = ("(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 "
-                    "따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24))")
+                    "따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 자기 순환을 스스로 맡길 수 있다 · 네가 내도 된다 · 둘 다 안 내면 데몬이 낸다 — 1.1.24 · 관문 깃발 켬))")
         self.assertEqual(master.count(new_frag), 1, "음성 대조 치환 대상이 정확히 하나가 아니다")
         old = master.replace(new_frag, "(신원 = 너 · 동시 상한 3 · 좌석당 단일 비행 — 네가 CSO 에게 clear 돼도 끊기지 않는다)", 1)
         o = squash(strip_html_comments(old))

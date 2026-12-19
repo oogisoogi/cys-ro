@@ -27178,6 +27178,9 @@ struct CycleReserve {
     path: Option<std::path::PathBuf>,
     kept: bool,
     facts: Option<cys::mission_gate::ReserveFacts>,
+    /// ★1.1.24(설계 5-E) /clear 직전 좌석이 쥔 대화(예약 파일 쓰기 성패와 무관) · 결속 창의 관측.
+    seat_from: Option<String>,
+    seat_seen: SeatConvSeen,
 }
 
 impl CycleReserve {
@@ -27190,16 +27193,17 @@ impl CycleReserve {
             .and_then(|v| v["daemon_epoch"].as_f64());
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
-        let from_conversation = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten());
+        let from_conversation = seat_conversation_probe(sid);
+        let seat_from = from_conversation.clone();
         let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation, to_conversation: None };
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         match cys::atomic_write_json(&path, &facts) {
-            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts) },
+            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts), seat_from, seat_seen: SeatConvSeen::Unread },
             Err(e) => {
                 eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
-                Self { path: None, kept: false, facts: None }
+                Self { path: None, kept: false, facts: None, seat_from, seat_seen: SeatConvSeen::Unread }
             }
         }
     }
@@ -27212,31 +27216,53 @@ impl CycleReserve {
     /// 짧게 기다려 `to_conversation` 을 적는다. 훅은 이 결속이 있는 예약으로만 따라간다(결속 = 기계 순환이 만든 바로 그 전이의 독립 증거 ·
     /// 대장·예약 쓰기 실패가 겹쳐도 뒤 사람 /clear 대화로 번지지 않음). 못 보거나 못 적으면 예약을 지운다(거짓 거절 쪽).
     fn bind_arrival(&mut self, sid: u64) {
-        let (Some(p), Some(f), true) = (self.path.clone(), self.facts.clone(), self.kept) else { return };
-        let from = f.from_conversation.clone();
+        // 깃발 0 = 예약 파일이 없으면 종전처럼 아무것도 보지 않는다(1.1.23 그대로 · master#0a67bddd).
+        if !self.kept || (self.path.is_none() && !cycle_gate_enabled_cli()) {
+            return;
+        }
+        let from = self.seat_from.clone();
+        let bind_secs = cycle_reserve_bind_secs();
         // ★(codex A-5R MAJOR 1) 상한은 **벽시계**로 지킨다 — 관측(identify·surface.list RPC)은 따로 도는 스레드에서 하고, 여기서는 채널을 상한까지만 기다린다
         //   (RPC 가 무응답 상한 40초·무제한으로 걸려도 재주입·quiescing 해제가 늦지 않게 · 남은 스레드는 결과를 버린다).
-        let to = from.clone().and_then(|from| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
+        // ★1.1.24(설계 5-E) 읽을 때마다 보낸다 — 같은 대화를 한 번이라도 읽었는가(80) 와 한 번도 못 읽었는가(81) 를 가른다.
+        let mut seen = SeatConvSeen::Unread;
+        if let Some(from) = from.clone() {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(bind_secs);
+            let from_t = from.clone();
             std::thread::spawn(move || {
                 while std::time::Instant::now() < deadline {
-                    if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
-                        if c != from {
-                            let _ = tx.send(c);
+                    if let Some(c) = seat_conversation_probe(sid) {
+                        let moved = c != from_t;
+                        if tx.send(c).is_err() || moved {
                             return;
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             });
-            rx.recv_timeout(std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS)).ok()
-        });
+            while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(c) if c != from => {
+                        seen = SeatConvSeen::Moved(c);
+                        break;
+                    }
+                    Ok(_) => seen = SeatConvSeen::Same,
+                    Err(_) => break,
+                }
+            }
+        }
+        self.seat_seen = seen.clone();
+        let (Some(p), Some(f)) = (self.path.clone(), self.facts.clone()) else { return };
+        let to = match seen {
+            SeatConvSeen::Moved(c) => Some(c),
+            _ => None,
+        };
         let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
         if !bound {
             let removed = std::fs::remove_file(&p).is_ok() || !p.exists();
             eprintln!(
-                "[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
+                "[cycle] 순환 예약 도착 대화 결속 못 함({bind_secs}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
                 if removed { "예약 삭제" } else { "예약 삭제 실패 · 파일 남음" } // ★(codex A-5R MINOR) 고지 = 실제 상태
             );
             self.path = None;
@@ -27246,6 +27272,59 @@ impl CycleReserve {
 
 /// ★(codex A-4R MAJOR 1) /clear 뒤 새 대화 임대가 서기를 기다리는 상한(초) — 실측 follow 6~8초.
 const CYCLE_RESERVE_BIND_SECS: u64 = 20;
+
+/// 시험 전용 — 좌석 대화 읽기 대본(차례로 답 · 마지막 값 되풀이). None = 실제 판독.
+#[cfg(test)]
+static SEAT_CONV_TEST_SCRIPT: std::sync::Mutex<Option<std::collections::VecDeque<Option<String>>>> = std::sync::Mutex::new(None);
+
+/// 좌석 `sid` 가 지금 쥔 대화(못 읽음 = None) — 순환 예약의 앞 값 · 결속의 뒤 값이 같은 판독을 쓴다.
+fn seat_conversation_probe(sid: u64) -> Option<String> {
+    #[cfg(test)]
+    {
+        let mut g = SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.as_mut() {
+            return if q.len() > 1 { q.pop_front().flatten() } else { q.front().cloned().flatten() };
+        }
+    }
+    restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten())
+}
+
+/// 결속 대기 상한(시험은 clear 확인 창 덮개를 같이 쓴다 — 제품 값 무변경).
+fn cycle_reserve_bind_secs() -> u64 {
+    #[cfg(test)]
+    {
+        let o = CLEAR_VERIFY_SECS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if o != 0 {
+            return o.min(CYCLE_RESERVE_BIND_SECS);
+        }
+    }
+    CYCLE_RESERVE_BIND_SECS
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E) /clear 뒤 좌석이 쥔 대화의 관측.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeatConvSeen {
+    /// 창 안에 한 번도 못 읽음(또는 결속을 돌리지 않음).
+    Unread,
+    /// 읽었고 앞 값과 같았다.
+    Same,
+    /// 앞 값과 다른 대화를 읽었다.
+    Moved(String),
+}
+
+/// 6단계 실효 판정(순수) — 상태줄 앞 값이 있으면 그것(지금 그대로 · 좌석 대화는 보지 않음) · 없으면 좌석이 쥔 대화(앞 = /clear 직전 · 뒤 = 결속 관측).
+/// 못 읽음은 「안 바뀜」 이 아니다 = 측정 불능(81 · 화면 유휴 재주입) 쪽.
+/// ★(master#0a67bddd · 설계 D5 와 다름) 둘째 증거는 `CYS_CYCLE_GATE` 뒤 — 깃발 0 = 1.1.23 그대로(상태줄 없으면 81).
+fn clear_effect_with_seat(gate_on: bool, status_pre: Option<&str>, status_post: Option<&str>, seat_from: Option<&str>, seat: &SeatConvSeen) -> (ClearEffect, &'static str) {
+    if status_pre.is_some() || !gate_on {
+        return (clear_effect_verdict(status_pre, status_post), "session_file 교체");
+    }
+    match (seat_from, seat) {
+        (Some(_), SeatConvSeen::Moved(_)) => (ClearEffect::Verified, "좌석 대화 교체"),
+        (Some(_), SeatConvSeen::Same) => (ClearEffect::Unverified, "좌석 대화 교체"),
+        _ => (clear_effect_verdict(None, None), "session_file 교체"),
+    }
+}
 
 impl Drop for CycleReserve {
     fn drop(&mut self) {
@@ -27749,8 +27828,17 @@ fn run_cycle_agent(
             // 6) 실효를 먼저 확인한다. 키 송신만으로는 디렉티브·RESUME 재주입 자격이 없다.
             let clear_verify_window = clear_verify_secs();
             eprintln!("[cycle 6/7] clear 실효 확인 (statusline session_file 교체, 최대 {clear_verify_window}s)");
+            let mut seat_basis = false;
             let effect = match pre_session_file.as_deref() {
-                None => clear_effect_verdict(None, None),
+                // ★1.1.24(설계 5-E · C1 · 깃발 뒤 master#0a67bddd) 상태줄 앞 값이 없으면 좌석이 쥔 대화(결속 관측)를 둘째 증거로.
+                None => {
+                    let (v, basis) = clear_effect_with_seat(cycle_gate_enabled_cli(), None, None, reserve.seat_from.as_deref(), &reserve.seat_seen);
+                    if v != ClearEffect::Unmeasurable {
+                        seat_basis = true;
+                        eprintln!("[cycle 6/7] 상태줄 없음 — {basis} 로 판정: {}", if v == ClearEffect::Verified { "비워짐 확인" } else { "교체 관측 안 됨" });
+                    }
+                    v
+                }
                 Some(pre) => {
                     let deadline = budget.post_clear(clear_verify_window);
                     loop {
@@ -27826,9 +27914,10 @@ fn run_cycle_agent(
                     // 가드는 이 통보를 풀지 않는다(같은 --fire 재집행 · autopilot 재시도 가능) — 늦게 발효한 clear 는 재주입이 없으므로
                     // 재집행이 지침·재개 포인터를 넣는다.
                     outcome = CycleOutcome::NotCleared;
+                    let (window, what) = if seat_basis { (cycle_reserve_bind_secs(), "좌석 대화") } else { (clear_verify_window, "session_file") };
                     Err(format!(
-                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {clear_verify_window}s 안에 \
-                         session_file 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
+                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {window}s 안에 \
+                         {what} 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
                          중이었다면 /clear 가 대기 메시지로 들어갔을 수 있다). \
                          디렉티브·RESUME 을 재주입하지 않았다. 성공으로 읽지 마라"
                     ))
@@ -53958,6 +54047,45 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert_eq!(counts.1, 1);
         assert_eq!(counts.2, 0, "claude 훅 선언과 실제 등록이 있으면 디렉티브 생략");
         assert_eq!(counts.3, 2, "authoritative는 저장 지시·RESUME 각 1건");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E · §6-3 C1·C2·C4) 상태줄 앞 값이 없을 때 둘째 증거 = 좌석이 쥔 대화.
+    /// C1 바뀜 = 비워짐 확인 0(재주입 · 고치기 전 81) · C4 앞 값만 있고 그대로 = 80(재주입 0) · C2 둘 다 없음 = 81 그대로.
+    /// 실패 방향: 붉어지면 상태줄 없는 기기(윈)의 모든 순환이 다시 81(실효 미확인) 이 된다(C1) · 안 바뀐 대화를 비워짐으로 읽는다(C4).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_clear_effect_falls_back_to_seat_conversation() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |script: Option<Vec<Option<&str>>>| {
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) =
+                script.map(|v| v.into_iter().map(|x| x.map(String::from)).collect());
+            let r = d16_cycle_fixture_scenario(vec![(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0)], vec!["S1"], false, false);
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            r
+        };
+        // C1 — 앞 값 A(예약 쓸 때) · 비운 뒤 B
+        let (exit, calls) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        assert_eq!(exit, 0, "C1 좌석 대화가 바뀌었는데 비워짐 확인이 아니다");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 1, "C1 RESUME 재주입 1건");
+        // C4 — 앞 값 A · 뒤도 A
+        let (exit, calls) = run(Some(vec![Some("A")]));
+        assert_eq!(exit, 80, "C4 좌석 대화가 안 바뀌었으면 80");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 0, "C4 재주입 0");
+        // C2 — 앞 값 없음(좌석 대화 못 읽음)
+        let (exit, _) = run(Some(vec![None]));
+        assert_eq!(exit, 81, "C2 둘 다 없으면 81 그대로");
+        // 앞 값은 있었으나 뒤에 한 번도 못 읽음 = 모름(81 쪽 · 80 이 아니다 — 못 읽음을 「안 바뀜」 으로 읽지 않는다)
+        let (exit, _) = run(Some(vec![Some("A"), None]));
+        assert_eq!(exit, 81, "뒤 값을 못 읽었는데 81 이 아니다");
+        // 깃발 0(master#0a67bddd) — C1 꼴이어도 81 그대로(1.1.23)
+        let prev = std::env::var_os("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        let (exit, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        match prev {
+            Some(v) => std::env::set_var("CYS_CYCLE_GATE", v),
+            None => std::env::remove_var("CYS_CYCLE_GATE"),
+        }
+        assert_eq!(exit, 81, "깃발 0 인데 좌석 대화로 실효를 판정했다(1.1.23 과 다름)");
     }
 
     /// 좌석별 미등록·읽기 실패·파싱 실패는 공용 설정의 등록 사실로 덮지 않는다.

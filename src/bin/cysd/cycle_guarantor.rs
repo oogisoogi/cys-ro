@@ -741,7 +741,8 @@ pub(crate) fn claim_gate(
     }
     let refuse = {
         let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
-        (g.seq <= g.resolved_through).then_some(("stale", "no_live_fire"))
+        // ㉠ 풀리지 않은 통보 ∧ ㉡ 지금도 기본 문턱 위(관측 없음 = 모름 = 살아 있는 통보로 치지 않음)
+        (g.seq <= g.resolved_through || g.above_base_now() != Some(true)).then_some(("stale", "no_live_fire"))
     }
     .or_else(|| {
         if !presence_judged_seat(daemon, s.id) {

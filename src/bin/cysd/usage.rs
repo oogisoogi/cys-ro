@@ -897,6 +897,25 @@ pub(crate) mod clear_guard {
             Out { notes, verdict }
         }
 
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2) ㉠㉡) 「지금도 문턱 위」 — 축별 가장 최근 관측 가운데 하나라도 그
+        /// 관측의 기본 문턱 이상인가. 관측이 없으면 None(모름 — 관문은 살아 있는 통보로 치지 않는다 = 늦어짐 쪽). 읽기 전용 · 판정 무변경.
+        pub fn above_base_now(&self) -> Option<bool> {
+            let mut seen = false;
+            for o in self.last_obs.iter().flatten() {
+                seen = true;
+                if o.pct >= o.base {
+                    return Some(true);
+                }
+            }
+            seen.then_some(false)
+        }
+
+        /// 시험 전용 — 축 하나의 가장 최근 관측을 심는다(관문 시험이 「지금도 문턱 위」 를 세운다).
+        #[cfg(test)]
+        pub fn test_set_last_obs(&mut self, axis: usize, pct: u8, base: u8) {
+            self.last_obs[axis] = Some(LastObs { scope: 0, pct, window: None, base, at: 0.0 });
+        }
+
         /// 보류 재판정이 판정할 관측(그 축의 가장 최근 관측) — (범위 지문, 퍼센트). 검체·성질 오라클 전용 조회.
         #[cfg(test)]
         pub fn retry_obs(&self, axis: Axis) -> Option<(u64, u8)> {

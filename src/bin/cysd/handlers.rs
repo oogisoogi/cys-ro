@@ -21643,6 +21643,11 @@ mod tests {
         let r = claim(master.id);
         assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("stale"), json!("no_live_fire")), "{r}");
         master.ctx_loop_guard.lock().unwrap().seq = 1; // 풀리지 않은 통보 하나
+        // ㉡ 지금도 문턱 아래(관측 50% < 기본 60%) = 아직 no_live_fire
+        master.ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 50, 60);
+        let r = claim(master.id);
+        assert_eq!(r["gate"], json!("no_live_fire"), "문턱 아래로 내려온 좌석: {r}");
+        master.ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 72, 60);
         let r = claim(master.id);
         assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("busy"), json!("held_human")), "막 생긴 좌석 = 보류창: {r}");
         assert!(master.cycle_claim.lock().unwrap().is_none(), "거부면 점유를 적지 않는다");
@@ -28906,6 +28911,7 @@ mod tests {
         assert_eq!((r["result"]["detach"].clone(), r["result"]["gate"].clone()), (json!("stale"), json!("no_live_fire")), "{r}");
         //   풀리지 않은 통보가 있으면 cso 자기 맡김을 접수한다(cso 는 사람 있음 판정 밖 — ㉢ 은 master·ceo 만).
         daemon.get_surface(cso).unwrap().ctx_loop_guard.lock().unwrap().seq = 1;
+        daemon.get_surface(cso).unwrap().ctx_loop_guard.lock().unwrap().test_set_last_obs(0, 72, 60);
         let r = detach(Some(cso_pid), cso, json!({"verifier": "worker"}));
         assert_eq!(r["result"]["detach"], json!("accepted"), "자기 맡김 접수: {r}");
         daemon.cycle_jobs.lock().unwrap().jobs.clear();

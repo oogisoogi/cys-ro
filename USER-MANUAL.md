@@ -2030,7 +2030,7 @@ v0.14.42 가산분(additive):
   · 대화 정리는 10분쯤 조용할 때 시작해요. 정리가 시작되는 바로 그 1~2초에 폰(Remote Control)으로 보낸 글은 정리와 겹칠 수 있어요. 그 글은 새 대화에
     「글이 있었다」 는 알림만 남으니 한 번 더 보내 주세요.
   · `<system-reminder>` 같은 시스템 표식으로 글 전체를 감싸 보내면 사람이 보낸 글로 세지 않아요. 평소처럼 그냥 적어 보내 주세요.
-  · 에이전트 창 안에서 `!` 로 `cys send` 를 치면 에이전트가 보낸 글로 세어져요. 대화 중임을 알리려면 그 창에 그냥 글로 적어 주세요.
+  · 에이전트 창 안에서 `!` 로 `cysr send` 를 치면 에이전트가 보낸 글로 세어져요. 대화 중임을 알리려면 그 창에 그냥 글로 적어 주세요.
   · 대화 정리 관문은 실수와 우연을 막는 장치예요. 같은 컴퓨터 계정에서 일부러 에이전트나 `cys` 를 흉내 낸 프로그램까지 가려내는 보안 장치는 아니에요. `surface.inject_lock` {surface_id, release?} → `lock` = locked | busy |
   released | not_holder(검증자 좌석 `[CYCLE-VERIFY]` 붙여넣기~Return 직렬화 · 15초 상한 · 데몬 단조 시계). `org.status` 의 `cycle_jobs`
   (max_running·max_running_general·max_running_priority·priority_roles·running·pending·recent) · 좌석 행 `ctx_guard.job`. 이벤트 `cycle.detach_accepted`·

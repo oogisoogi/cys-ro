@@ -19,6 +19,7 @@ function port(on: boolean, replies: ScreenReply[]): ScreenPort & { log: string[]
     enabled: async () => (log.push("enabled"), on),
     run: async (t) => (log.push(`run:${t}`), replies.shift() ?? { kind: "stop", line: "x" }),
     confirm: async (tok, acc) => (log.push(`confirm:${tok}:${acc}`), replies.shift() ?? { kind: "stop", line: "x" }),
+    stop: async () => void log.push("stop"),
   };
 }
 
@@ -87,6 +88,41 @@ describe("screen1a 가로채기", () => {
     (sim.deps as { screen1a?: ScreenPort }).screen1a = port(true, []);
     await ready(sim);
     expect(sim.core.submitInput("", false)).toBe(false);
+  });
+
+  // (TICKET=skydive-1a-impl2-1219 · VERIFY-IMPL-1 M1) 보이지 않는 카드는 수락되지 않는다 — 알림이 사라지면 카드 = 거절(양쪽 지움)
+  it("카드 → 다른 말 입력·마스터에게 보냄 → 빈 Enter = 수락 아님 · 카드는 거절로 지움", async () => {
+    const sim = new Sim();
+    const p = port(true, [{ kind: "card", token: "c1", where: "「무제」 창 본문", what: "담당자 이름", why: "x" }]);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 담당자 이름 적어", false);
+    await sim.flush();
+    expect(sim.core.screenPending).toBe(true);
+    sim.core.setDraft("목사님 오늘 일정 알려 줘");
+    sim.core.submitInput("목사님 오늘 일정 알려 줘", false);
+    await sim.flush();
+    expect(sim.core.screenPending).toBe(false);
+    expect(sim.core.submitInput("", false)).toBe(false);
+    await sim.flush();
+    expect(p.log).not.toContain("confirm:c1:true");
+    expect(p.log).toContain("confirm:c1:false");
+    expect(sent(sim)).toEqual(["목사님 오늘 일정 알려 줘"]);
+  });
+
+  it("카드 → 초안을 쳤다 지움 → 빈 Enter = 수락 아님(카드 거절)", async () => {
+    const sim = new Sim();
+    const p = port(true, [{ kind: "card", token: "c1", where: "「무제」 창 본문", what: "가나다", why: "x" }]);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 제목 칸에 「가나다」 적어", false);
+    await sim.flush();
+    sim.core.setDraft("가");
+    sim.core.setDraft("");
+    expect(sim.core.submitInput("", false)).toBe(false);
+    await sim.flush();
+    expect(p.log).not.toContain("confirm:c1:true");
+    expect(p.log).toContain("confirm:c1:false");
   });
 
   it("설정 화면·도움말·사용 설명서에 켜는 길이 드러나지 않음(파일 이름 글자 grep)", () => {

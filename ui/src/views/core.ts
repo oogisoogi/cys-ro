@@ -463,6 +463,7 @@ export class ChatCore {
 
   setDraft(text: string): void {
     if (text === this.s.draft) return;
+    this.screenDrop(); // (skydive-1a M1) 카드가 떠 있을 때 초안이 바뀌면 = 카드 거절
     this.s = { ...this.s, draft: text, notice: null, rev: this.s.rev + 1 }; // 초안은 알림 없이(입력 중 다시 그리기 0)
   }
 
@@ -852,8 +853,11 @@ export class ChatCore {
   submitInput(raw: string, isWin: boolean): boolean {
     // (1.1.24 · skydive-1a) 깃발이 켜져 있을 때만 — 꺼져 있으면 아래 종전 길 그대로(마스터에게 보냄)
     if (this.d.screen1a && this.screenCard && raw.trim() === "") {
-      void this.screenAnswer(true); // 카드 = Enter 한 번으로 수락
-      return true;
+      if (this.screenPending) {
+        void this.screenAnswer(true); // 카드 = 보이는 동안의 Enter 한 번으로 수락
+        return true;
+      }
+      this.screenDrop(); // 알림이 사라진 카드 = 거절(보이지 않는 카드는 수락하지 않음 · VERIFY-IMPL-1 M1)
     }
     if (this.d.screen1a && this.screenOn && isScreenCmd(raw) && this.s.files.length === 0) {
       void this.screenGo(raw);
@@ -867,11 +871,18 @@ export class ChatCore {
 
   // ---------- (1.1.24 · skydive-1a) 화면 조작 1a ----------
   private screenOn = false;
-  private screenCard: { token: string } | null = null;
+  private screenCard: { token: string; notice: string } | null = null;
 
-  /** 확인 카드가 떠 있나(빈 입력 Enter = 수락). */
+  /** 확인 카드가 **화면에 보이나**(빈 입력 Enter = 수락) — 카드 알림이 그대로 떠 있을 때만. */
   get screenPending(): boolean {
-    return this.screenCard !== null;
+    return this.screenCard !== null && this.s.notice === this.screenCard.notice;
+  }
+
+  /** 카드를 거절로 버림(양쪽 상태 함께 — Rust pending 도 지움) · 카드가 없으면 아무것도 안 함. */
+  private screenDrop(): void {
+    const c = this.screenCard;
+    this.screenCard = null;
+    if (c) void this.d.screen1a?.confirm(c.token, false).catch(() => undefined);
   }
 
   /** Esc = 카드 거절(실행 0) — 카드가 없으면 false. */
@@ -883,8 +894,9 @@ export class ChatCore {
 
   private screenShow(r: ScreenReply): void {
     if (r.kind === "card" && r.token) {
-      this.screenCard = { token: r.token };
-      this.set({ notice: `화면: 확인해 주세요 — 어디에: ${r.where ?? ""} · 무엇을: ${r.what ?? ""} · 맞나요? (Enter = 넣기 · Esc = 안 넣기 · ${r.why ?? ""})` });
+      const notice = `화면: 확인해 주세요 — 어디에: ${r.where ?? ""} · 무엇을: ${r.what ?? ""} · 맞나요? (Enter = 넣기 · Esc = 안 넣기 · ${r.why ?? ""})`;
+      this.screenCard = { token: r.token, notice };
+      this.set({ notice });
       return;
     }
     this.screenCard = null;
@@ -941,6 +953,7 @@ export class ChatCore {
   }
 
   private async accept(text: string): Promise<void> {
+    this.screenDrop(); // (skydive-1a M1) 마스터에게 말을 보내면 남은 카드 = 거절
     // (조각 3) 같은 글의 앞 말이 아직 끝나지 않았으면 이 말은 자동으로 보내지 않는다(사람이 같은 말을 다시 친 경우 · 불명 응답 뒤 다시 누름 포함).
     if (dupPending(this.s.msgs, text)) {
       const dup: Msg = { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: DUP, note: dupByUnsure(this.s.msgs, text) ? DUP_UNSURE_NOTE : DUP_NOTE, thread: [], replies: [] };

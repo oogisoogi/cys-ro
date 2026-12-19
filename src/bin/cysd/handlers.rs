@@ -14028,6 +14028,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             let release = params.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
             let fire_id = param_str(&params, "fire_id").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0) 한 관문 — 점유 락을 잡기 전에(판정이 파일을 읽는다).
+            if !release {
+                let requester = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+                if let crate::cycle_guarantor::ClaimGate::Refuse { claim, gate } =
+                    crate::cycle_guarantor::claim_gate(daemon, &surface, requester)
+                {
+                    return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": claim, "gate": gate, "fire_id": fire_id})));
+                }
+            }
             // 표시 시각은 벽시계 · 상한 판정은 데몬 단조 초(게이트 수정 1회차 R1R3-1·R4W-1).
             let now = crate::state::now_epoch();
             let mono = crate::usage::ctx_guard_now(daemon);
@@ -21582,6 +21591,46 @@ mod tests {
         let master = fresh_master();
         send(Some(me), master.id, "CG 점유 흉내 보냄");
         assert!(j3_full_row(&daemon, "CG 점유 흉내 보냄").get("injector").is_none());
+        d12_cleanup(&daemon, &dir);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2) · §6-0 S·K 줄의 관문 몫) `surface.cycle_claim` 관문 —
+    /// 새 길(요청 좌석 = 대상)은 집행: 풀린 통보뿐 = stale/no_live_fire · 산 통보 + 사람 있음(막 생긴 좌석 = 보류창) = busy/held_human.
+    /// 기존 길(다른 좌석이 부름)은 같은 판정을 이벤트로만 남기고 점유를 준다 · 워커 대상은 관문 밖.
+    #[test]
+    fn cycle_gate_claim_new_path_enforced_existing_observed() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("cg-claim", r#"{"default":"allow","rules":[]}"#);
+        let me = std::process::id();
+        let claim = |target: u64| -> Value {
+            let Reply::Single(r) = dispatch(
+                &daemon,
+                Request { id: json!(1), method: "surface.cycle_claim".into(), params: json!({"surface_id": target}) },
+                Some(me),
+            ) else {
+                panic!("single reply")
+            };
+            assert_eq!(r["ok"], json!(true), "{r}");
+            r["result"].clone()
+        };
+        let master = v7_pane(&daemon, "master", 999_660);
+        let cso = v7_pane(&daemon, "cso", 999_661);
+        // 새 길: 이 프로세스를 master 의 위임 자식으로(요청 좌석 = 대상)
+        daemon.delegated_callers.lock().unwrap().insert(me, master.id);
+        daemon.caller_cache.lock().unwrap().clear();
+        let r = claim(master.id);
+        assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("stale"), json!("no_live_fire")), "{r}");
+        master.ctx_loop_guard.lock().unwrap().seq = 1; // 풀리지 않은 통보 하나
+        let r = claim(master.id);
+        assert_eq!((r["claim"].clone(), r["gate"].clone()), (json!("busy"), json!("held_human")), "막 생긴 좌석 = 보류창: {r}");
+        assert!(master.cycle_claim.lock().unwrap().is_none(), "거부면 점유를 적지 않는다");
+        // 기존 길: 요청 좌석 = cso(다른 좌석) → 점유를 준다 · 이벤트 cycle.gate_observed
+        daemon.delegated_callers.lock().unwrap().insert(me, cso.id);
+        daemon.caller_cache.lock().unwrap().clear();
+        let r = claim(master.id);
+        assert_eq!(r["claim"], json!("claimed"), "기존 길은 재기만: {r}");
+        assert_eq!(j3_last_event(&daemon, "cycle.gate_observed")["why"], json!("held_human"));
+        daemon.delegated_callers.lock().unwrap().remove(&me);
         d12_cleanup(&daemon, &dir);
     }
 

@@ -713,6 +713,62 @@ pub(crate) fn presence_inputs(
     )
 }
 
+// ── 관문(첫 번째 · `surface.cycle_claim`) — 설계 5.7판 5-0 (1)(2) ───────────────────────────────────────────────
+
+/// 관문의 답. `Refuse` 는 옛 CLI 가 아는 낱말(`stale`·`busy`)에 덧칸 `gate` 를 싣는다(5-0 (2) 표).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimGate {
+    Pass,
+    Refuse { claim: &'static str, gate: &'static str },
+}
+
+/// 우선 좌석(master·ceo·cso) 대상 순환의 관문 판정 — **새 길**(요청 좌석 = 대상)은 집행, **기존 길**은 재기만(`cycle.gate_observed`).
+/// ㉠㉡ 풀리지 않은 통보가 있어야 하고(`seq > resolved_through`) ㉢ 대상이 master·ceo 면 사람 있음 판정이 음성이어야 한다.
+/// 판정 중 패닉 = `held_unjudged`(틀리는 방향 = 늦어짐). 깃발 `CYS_CYCLE_GATE=0` 이면 판정하지 않는다(1.1.23 동작).
+pub(crate) fn claim_gate(
+    daemon: &std::sync::Arc<crate::state::Daemon>,
+    s: &std::sync::Arc<crate::state::Surface>,
+    requester: Option<u64>,
+) -> ClaimGate {
+    if !crate::knobs::cycle_gate_enabled() || !crate::cycle_jobs::is_priority_seat(daemon, s.id) {
+        return ClaimGate::Pass;
+    }
+    let new_path = requester == Some(s.id);
+    let refuse = {
+        let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+        (g.seq <= g.resolved_through).then_some(("stale", "no_live_fire"))
+    }
+    .or_else(|| {
+        if !presence_judged_seat(daemon, s.id) {
+            return None;
+        }
+        let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let now = crate::state::now_epoch();
+            let (inp, mut ledger) = presence_inputs(daemon, s, now);
+            judge_presence(now, QUIET_SECS, &inp, &mut ledger)
+        }))
+        .unwrap_or(Presence::Unjudged("panic"));
+        match judged {
+            Presence::Negative => None,
+            Presence::Positive(_) => Some(("busy", "held_human")),
+            Presence::Unjudged(_) => Some(("busy", "held_unjudged")),
+        }
+    });
+    let Some((claim, gate)) = refuse else {
+        return ClaimGate::Pass;
+    };
+    if new_path {
+        return ClaimGate::Refuse { claim, gate };
+    }
+    daemon.bus.publish(
+        "cycle.gate_observed",
+        "system",
+        Some(s.id),
+        serde_json::json!({"surface_id": s.id, "would": claim, "why": gate, "path": "existing", "requester": requester}),
+    );
+    ClaimGate::Pass
+}
+
 #[cfg(test)]
 mod tests {
     //! 설계 5.7판 §6-0 — H9(사람 줄 판정) · K6(장부 대조 · 넣기+꺼냄) · F2·F3 · K1c ⓖ · K13.

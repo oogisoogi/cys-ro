@@ -256,7 +256,9 @@ impl Engine {
             }
         }
         let n = open_window(pid)?;
-        self.last = None;
+        // 연 즉시 기록 — 카드로 멈춘 명령 뒤에도 다음 명령이 같은 창을 다시 씀(창이 쌓이지 않게)
+        let v = windows(pid).into_iter().find(|w| w.0 == n).and_then(|w| body_of(&w.1).ok()).and_then(|b| b.str("AXValue")).unwrap_or_default();
+        self.last = Some((n, hash(&v)));
         Ok(n)
     }
 
@@ -454,6 +456,7 @@ mod live {
     fn live_m1_open_window() {
         let mut e = Engine::new(Box::new(Fixed(vec![], 0)), None);
         let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
         let mut rows = Vec::new();
         for i in 0..n() {
             let t = Instant::now();
@@ -474,6 +477,7 @@ mod live {
         let stop = AtomicBool::new(false);
         let mut e = Engine::new(Box::new(Fixed(vec![], 0)), Some(dir().join("ledger-inj.jsonl")));
         let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
         let src = open_window(pid).unwrap();
         body_set(pid, src, "품목-17: 35623\n메모 입력칸: x");
         let second = open_window(pid).unwrap();
@@ -548,6 +552,7 @@ mod live {
         let stop = AtomicBool::new(false);
         let mut e = Engine::new(Box::new(Fixed(vec![], 0)), Some(dir().join("ledger-guard.jsonl")));
         let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
         let before_pids = app_pids().len();
         let b = open_window(pid).unwrap();
         e.last = Some((b, hash("")));
@@ -616,6 +621,7 @@ mod live {
         let stop = AtomicBool::new(false);
         let mut e = Engine::new(Box::new(Claude::new(bin, work, crate::resolve_claude_config_dir())), Some(dir().join("ledger-e2e.jsonl")));
         let pid = e.instance().unwrap();
+        { use std::io::Write; let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir().join("pids.txt")).unwrap(); writeln!(f, "{pid}").unwrap(); }
         let src = open_window(pid).unwrap();
         body_set(pid, src, &(1..=40).map(|i| format!("품목-{i:02}: {}", (i * 7919) % 100000 + 1000)).collect::<Vec<_>>().join("\n"));
         let st = title(pid, src);

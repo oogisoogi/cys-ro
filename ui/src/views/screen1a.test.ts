@@ -125,6 +125,27 @@ describe("screen1a 가로채기", () => {
     expect(p.log).toContain("confirm:c1:false");
   });
 
+  // (M2) 멈춤 단추 = 「하는 중」 동안만 · 누르면 실행기 멈춤
+  it("하는 중 동안만 멈춤(screenBusy) · screenStop = port.stop · 끝나면 사라짐", async () => {
+    const sim = new Sim();
+    let done: (r: ScreenReply) => void = () => {};
+    const log: string[] = [];
+    const p: ScreenPort = { enabled: async () => true, run: () => new Promise((r) => (done = r)), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => void log.push("stop") };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    expect(sim.core.screenBusy).toBe(false);
+    expect(sim.core.screenStop()).toBe(false);
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sim.core.screenBusy).toBe(true);
+    expect(sim.core.screenStop()).toBe(true);
+    expect(log).toEqual(["stop"]);
+    done({ kind: "stop", line: "멈춤 — 아무것도 하지 않았어요." });
+    await sim.flush();
+    expect(sim.core.screenBusy).toBe(false);
+    expect(sim.core.state.notice).toBe("화면: 멈춤 — 아무것도 하지 않았어요.");
+  });
+
   it("설정 화면·도움말·사용 설명서에 켜는 길이 드러나지 않음(파일 이름 글자 grep)", () => {
     for (const f of ["../../../USER-MANUAL.md", "../../../README.md"]) {
       const t = readFileSync(new URL(f, import.meta.url), "utf8");

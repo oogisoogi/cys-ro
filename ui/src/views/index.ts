@@ -109,6 +109,7 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
       enabled: async () => (await deps.invoke("screen_1a_enabled")) === true,
       run: async (text) => (await deps.invoke("screen_1a_run", { text })) as ScreenReply,
       confirm: async (token, accept) => (await deps.invoke("screen_1a_confirm", { token, accept })) as ScreenReply,
+      stop: async () => void (await deps.invoke("screen_1a_stop")), // (skydive-1a M2) 입력칸 멈춤 단추
     },
     workHint: (text) => paintWorkHint(switchHost, text, () => void booted?.registry.choose("chat")),
   });

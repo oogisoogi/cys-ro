@@ -1,9 +1,35 @@
 // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a Tauri 명령 — 깃발(~/.cys/screen-1a · 맥만)이 꺼져 있으면 아무것도 하지 않는다.
-// 실행기 상태는 앱 안 하나(소유 텍스트 편집기 인스턴스 · 카드 · 장부) · 멈춤은 따로 둔 원자 깃발(실행 중에도 바로 닿음).
+// 실행기 상태는 앱 안 하나(소유 텍스트 편집기 인스턴스 · 카드 · 장부) · 멈춤은 명령마다 따로 둔 원자 깃발(실행 중에도 바로 닿음).
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-static STOP: AtomicBool = AtomicBool::new(false);
+/// 명령 단위 멈춤판(VERIFY-IMPL-1 M2) — 명령마다 세대 번호와 제 깃발을 잠금 **전에** 올림 · 멈춤 = 그때 올라 있는 명령(도는 것·잠금 기다리는 것)만 ·
+/// 뒤에 시작한 명령은 새 깃발(앞 멈춤이 새지 않음) · 뒤 명령이 앞 명령의 멈춤을 지우지 않음(전역 bool 을 false 로 되돌리던 것 걷음).
+pub struct StopBoard {
+    gen: AtomicU64,
+    live: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+}
+impl StopBoard {
+    pub const fn new() -> StopBoard {
+        StopBoard { gen: AtomicU64::new(0), live: Mutex::new(Vec::new()) }
+    }
+    pub fn begin(&self) -> (u64, Arc<AtomicBool>) {
+        let g = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let f = Arc::new(AtomicBool::new(false));
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).push((g, f.clone()));
+        (g, f)
+    }
+    pub fn end(&self, g: u64) {
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| x.0 != g);
+    }
+    pub fn stop_all(&self) {
+        for (_, f) in self.live.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+}
+static STOPS: StopBoard = StopBoard::new();
 
 #[cfg(target_os = "macos")]
 static ENGINE: std::sync::Mutex<Option<cys::screen1a::exec::Engine>> = std::sync::Mutex::new(None);
@@ -51,15 +77,17 @@ pub async fn screen_1a_run(text: String) -> Value {
     if !cys::screen1a::enabled() {
         return json!({"kind": "off", "line": "화면 조작이 꺼져 있어요."});
     }
-    STOP.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
-        tauri::async_runtime::spawn_blocking(move || with_engine(|e| {
-            let (o, tm) = e.run(&text, &STOP);
+        let (g, stop) = STOPS.begin(); // 잠금 전에 올림 — 기다리는 동안 눌린 멈춤도 닿음
+        let r = tauri::async_runtime::spawn_blocking(move || with_engine(|e| {
+            let (o, tm) = e.run(&text, &stop);
             outcome_json(o, tm)
         }))
         .await
-        .unwrap_or_else(|_| json!({"kind": "stop", "line": "실행기가 멈췄어요 — 아무것도 하지 않았어요."}))
+        .unwrap_or_else(|_| json!({"kind": "stop", "line": "실행기가 멈췄어요 — 아무것도 하지 않았어요."}));
+        STOPS.end(g);
+        r
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -74,15 +102,17 @@ pub async fn screen_1a_confirm(token: String, accept: bool) -> Value {
     if !cys::screen1a::enabled() {
         return json!({"kind": "off", "line": "화면 조작이 꺼져 있어요."});
     }
-    STOP.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
-        tauri::async_runtime::spawn_blocking(move || with_engine(|e| {
-            let (o, tm) = e.confirm(&token, accept, &STOP);
+        let (g, stop) = STOPS.begin();
+        let r = tauri::async_runtime::spawn_blocking(move || with_engine(|e| {
+            let (o, tm) = e.confirm(&token, accept, &stop);
             outcome_json(o, tm)
         }))
         .await
-        .unwrap_or_else(|_| json!({"kind": "stop", "line": "실행기가 멈췄어요 — 아무것도 하지 않았어요."}))
+        .unwrap_or_else(|_| json!({"kind": "stop", "line": "실행기가 멈췄어요 — 아무것도 하지 않았어요."}));
+        STOPS.end(g);
+        r
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -91,8 +121,32 @@ pub async fn screen_1a_confirm(token: String, accept: bool) -> Value {
     }
 }
 
-/// 멈춤 — 다음 걸음 앞·계획 대기 중에 끊음.
+/// 멈춤(입력칸 멈춤 단추 · 하는 중 Esc) — 그때 올라 있는 명령만 끊음(단계 사이·계획 대기 중 · 접근성 호출 하나 시한 안).
 #[tauri::command]
 pub fn screen_1a_stop() {
-    STOP.store(true, Ordering::SeqCst);
+    STOPS.stop_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// M2: 앞 명령의 멈춤이 뒤 명령에 새지 않고 · 뒤 명령이 앞 멈춤을 지우지 않음 · 기다리는 명령도 멈춤.
+    #[test]
+    fn stop_is_per_command_generation() {
+        let b = StopBoard::new();
+        let (ga, a) = b.begin(); // A 도는 중
+        let (gb, bb) = b.begin(); // B 잠금 기다리는 중
+        b.stop_all();
+        assert!(a.load(Ordering::SeqCst) && bb.load(Ordering::SeqCst));
+        let (gc, c) = b.begin(); // 멈춤 뒤에 들어온 C
+        assert!(!c.load(Ordering::SeqCst), "앞 멈춤이 뒤 명령에 샘");
+        assert!(a.load(Ordering::SeqCst), "뒤 명령이 앞 멈춤을 지움");
+        b.end(ga);
+        b.end(gb);
+        b.stop_all();
+        assert!(c.load(Ordering::SeqCst));
+        b.end(gc);
+        let (_, d) = b.begin();
+        assert!(!d.load(Ordering::SeqCst));
+    }
 }

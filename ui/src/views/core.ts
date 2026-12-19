@@ -211,6 +211,8 @@ export interface ScreenPort {
   enabled(): Promise<boolean>;
   run(text: string): Promise<ScreenReply>;
   confirm(token: string, accept: boolean): Promise<ScreenReply>;
+  /** 멈춤 — 지금 돌고 있는 명령(들)만 끊음(명령마다 따로 둔 멈춤 · 뒤 명령에 새지 않음). */
+  stop(): Promise<void>;
 }
 
 /** 「화면:」 으로 시작하는 말인가(앞 공백 허용 · 제품 Rust policy::strip_prefix 와 같은 머리). */
@@ -885,6 +887,20 @@ export class ChatCore {
     if (c) void this.d.screen1a?.confirm(c.token, false).catch(() => undefined);
   }
 
+  private screenWorking = 0;
+
+  /** 「하는 중…」 인가 — 이때만 멈춤 단추가 보임(VERIFY-IMPL-1 M2). */
+  get screenBusy(): boolean {
+    return this.screenWorking > 0;
+  }
+
+  /** 멈춤 단추(또는 하는 중 Esc) — 하는 중이 아니면 false. */
+  screenStop(): boolean {
+    if (!this.screenBusy || !this.d.screen1a) return false;
+    void this.d.screen1a.stop().catch(() => undefined);
+    return true;
+  }
+
   /** Esc = 카드 거절(실행 0) — 카드가 없으면 false. */
   screenEscape(): boolean {
     if (!this.screenCard) return false;
@@ -905,23 +921,31 @@ export class ChatCore {
 
   private async screenGo(raw: string): Promise<void> {
     this.screenCard = null; // 새 명령 = 앞 카드 폐기(무응답 ≠ 동의)
+    this.screenWorking++;
     this.set({ notice: "화면: 하는 중…" });
+    let r: ScreenReply;
     try {
-      this.screenShow(await this.d.screen1a!.run(raw));
+      r = await this.d.screen1a!.run(raw);
     } catch {
-      this.screenShow({ kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." });
+      r = { kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." };
     }
+    this.screenWorking--;
+    this.screenShow(r);
   }
 
   private async screenAnswer(accept: boolean): Promise<void> {
     const c = this.screenCard;
     this.screenCard = null;
     if (!c) return;
+    if (accept) this.screenWorking++;
+    let r: ScreenReply;
     try {
-      this.screenShow(await this.d.screen1a!.confirm(c.token, accept));
+      r = await this.d.screen1a!.confirm(c.token, accept);
     } catch {
-      this.screenShow({ kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." });
+      r = { kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." };
     }
+    if (accept) this.screenWorking--;
+    this.screenShow(r);
   }
 
   /** submit 과 같되 끝까지 기다린다(시험·내부용). */

@@ -67,12 +67,19 @@ DROP_OP = "counsel.dropped"            # 「버린 쓰기 N」 신호 — error_
 DROP_N_MAX = 99999
 LOCK_RETRY_S = 0.05
 DOCTOR_TIMEOUT_S = 60                  # 맥·리눅스 — fleet daily 수집~도착 중앙 3.3초(분석 2026-11-27 §10-1 · 237/237 실림)
-DOCTOR_TIMEOUT_NT_S = 240              # ★1.1.21(TICKET=cysr-1121-pack · TODO 76) 윈 — 60초에서 doctor 칸이 빠진 윈 daily 328건 중 300건이
+DOCTOR_TIMEOUT_NT_S = 360              # ★1.1.21(TICKET=cysr-1121-pack · TODO 76) 윈 — 60초에서 doctor 칸이 빠진 윈 daily 328건 중 300건이
 #   60초 이상(중앙 63.2초 · 실림 77/404) = 시간 초과가 주 원인(분석 §10-2 ⑵). 값은 틱 예산이 정한다: 한 판 500(= TICK_CAP_S − 끝내기 몫)
 #   안에서 ensure_client 잠금 60 + version 20 + seats 20 + doctor 끝내기 40 + help 6 + agora 최소 30 을 빼면 위끝 ≈324 → 그 안쪽 240.
 #   (1.1.22 = 아고라 길을 빼 ensure_client 잠금·agora 몫이 없어졌다 → 예산은 더 넉넉하다 · 값은 그대로 · 불변식 = 시험)
 #   상한이 커서 드는 비용은 「정말 느린 기기에서만 그만큼 기다림」뿐(빠른 기기는 끝나는 즉시 돌아온다). 불변식 = 시험 test_counsel_doctor_timeout.
 #   우리 윈 노트북 실측(WIN-QUERY-1121-E · 1.1.20 · 고치기 전)이 이 안인지 확인한 뒤 확정한다.
+#   ★1.1.24(TICKET=cysr-1124-close-1222 · T-D) 240 → 360 + 봉인 대조만 따로 상한: 윈 daily 의 doctor 칸 결손(12-08~12-22 · 1.1.21 50/135 ·
+#   1.1.22 2/15 · 1.1.23 2/11)은 모두 수집~도착이 235초 이상이었다(= 240초 상한에 걸린 꼴). 상한만 올리면 더 느린 기기는 또 통째로 빠지므로, 파일을 전수로 여는
+#   봉인 대조(runtime-seal)에는 이 상한에서 DOCTOR_REST_* 를 뺀 몫만 준다(윈 240 · 그 밖 40) — 넘기면 그 항목만 SKIP 이고 나머지는 실린다.
+#   어느 항목이 느린지 사용자 기기에서 잰 적은 없다(코드 읽기 + 여는 파일 수로 본 추정).
+DOCTOR_REST_S = 20                     # 봉인 대조를 뺀 나머지 항목 몫 — 맥·리눅스
+DOCTOR_REST_NT_S = 120                 # 같은 몫 — 윈
+DOCTOR_SEAL_CAP_ENV = "CYS_DOCTOR_SEAL_CAP_SEC"   # cys.rs ENV_DOCTOR_SEAL_CAP 과 같은 이름(시험이 대조)
 CLI_TIMEOUT_S = 20
 TICK_CAP_S = 540                       # 한 판 전체 상한 — cysd command 잡 600초 안쪽(cysd 는 시간 초과 자식을 안 죽인다)
 TASKKILL_TIMEOUT_S = 30                # 시간 초과 뒤 윈 taskkill /T /F 상한
@@ -356,14 +363,14 @@ def _run(argv, timeout):
     return r.returncode, r.stdout.decode("utf-8", errors="replace")
 
 
-def _run_tree(argv, timeout):
+def _run_tree(argv, timeout, env=None):
     """`_run` 과 같은 반환 · ★시간 초과 때 **자손째** 끝낸다(_kill_group 재사용 · 1.1.21 TODO 76 ②).
-    `subprocess.run(timeout=)` 은 직계 자식만 끝낸다 — `cys doctor` 의 runtime-seal 검사가 띄운 파이썬 손자(상한 없음 ·
+    `subprocess.run(timeout=)` 은 직계 자식만 끝낸다 — `cys doctor` 의 runtime-seal 검사가 띄운 파이썬 손자(1.1.24 전에는 상한 없음 ·
     cys.rs diag_runtime_seal)가 남을 수 있고, 윈 `run()` 은 끝낸 뒤 상한 없는 communicate() 로 파이프 끝을 기다린다.
     여기서는 끝낸 뒤 회수도 REAP_TIMEOUT_S 로 묶는다(이 판 한 번의 최대 = timeout + KILL_BUDGET_S)."""
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                start_new_session=(os.name != "nt"), **NOWIN)
+                                start_new_session=(os.name != "nt"), env=env, **NOWIN)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, None
     try:
@@ -438,9 +445,14 @@ def doctor_timeout_s():
     return DOCTOR_TIMEOUT_NT_S if os.name == "nt" else DOCTOR_TIMEOUT_S
 
 
+def doctor_seal_cap_s():
+    """doctor 안의 봉인 대조 상한(초) = 바깥 상한 − 나머지 항목 몫."""
+    return doctor_timeout_s() - (DOCTOR_REST_NT_S if os.name == "nt" else DOCTOR_REST_S)
+
+
 # ★(1.1.22 · TICKET=cysr-1122-integ3 3g · master#e416d93b · 분석 cysr-lowmem-regress-1204/REPORT.md A1-2) 윈은 데몬이 켜진 지
 #   DAILY_WARMUP_NT_S 가 안 됐으면 그 판의 일일 측정(doctor 포함)을 미룬다 — 다음 30분 판이 다시 보고 그날 한 번은 잰다.
-#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
+#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(그때 윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
 #   fail-open: 기동 시각을 못 읽음·미래 시각 = 종전대로 잰다 · 맥·리눅스 = 0(동작 무변).
 DAILY_WARMUP_NT_S = 600
 # ★(1.1.22 integ4 · codex r6 BLOCK) 미룸은 유한하다 — 그날 첫 미룸 뒤 DAILY_WARMUP_CAP_S 가 지나면 기동 직후여도 잰다.
@@ -512,7 +524,8 @@ def probe_doctor():
     exe = cys_bin()
     if not exe:
         return None
-    _rc, text = _run_tree([exe, "doctor", "--json"], doctor_timeout_s())   # FAIL 이 있으면 rc≠0 일 수 있다 — JSON 으로 판정
+    env = dict(os.environ, **{DOCTOR_SEAL_CAP_ENV: str(int(doctor_seal_cap_s()))})
+    _rc, text = _run_tree([exe, "doctor", "--json"], doctor_timeout_s(), env)   # FAIL 이 있으면 rc≠0 일 수 있다 — JSON 으로 판정
     if not text:
         return None
     try:
@@ -688,7 +701,7 @@ def _daily_due(cfg, now=None):
     (서버가 404·5xx 인 날에도 하루 1회만 잰다).
     ★1.1.22(TICKET=cysr-1122-agora-path-1202): 아고라 길을 뺐다 — 사실의 소비자는 모든 기기에서 help 하나뿐이다. 가입 기기
       (participant.json) 갈래와 아고라 `state.json`(`daily_day`·`daily_pending`) 판정을 지웠다: 아고라가 더는 돌지 않아 그 파일은
-      마지막 값으로 얼어붙고, 그대로 두면 가입 기기가 30분마다 doctor(≤60초·윈 ≤240초)째 다시 쟀다."""
+      마지막 값으로 얼어붙고, 그대로 두면 가입 기기가 30분마다 doctor(≤60초·윈 ≤360초)째 다시 쟀다."""
     if not auto_enabled(cfg):
         return False
     if read_install_id() is None:

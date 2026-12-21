@@ -12030,6 +12030,61 @@ const RUNTIME_MANIFEST_BASENAME: &str = "runtime-manifest.json";
 /// 등급: Ok(무결) · Warn(봉인 탑재 버전인데 매니페스트가 없다 = 감지축 소실) ·
 ///       Fail(확증된 파손) · Skip(대상 없음·구버전·판정 불가). 읽기 전용 — `--fix` 무관.
 fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
+    diag_runtime_seal_capped(ctx, doctor_seal_cap(std::env::var(ENV_DOCTOR_SEAL_CAP).ok().as_deref()))
+}
+
+/// 봉인 대조(동봉 런타임 전수 해시)의 상한(초)을 부르는 쪽이 정하는 env — 상담소 daily(`javis_counsel.py` probe_doctor)가
+/// 자기 상한에서 나머지 항목 몫을 뺀 값을 싣는다. 1~3600 밖·숫자 아님 = 기본값.
+const ENV_DOCTOR_SEAL_CAP: &str = "CYS_DOCTOR_SEAL_CAP_SEC";
+/// 사람이 직접 부른 `cys doctor` 의 봉인 대조 상한 기본값(초).
+const DOCTOR_SEAL_CAP_DEFAULT_S: u64 = 240;
+
+fn doctor_seal_cap(env: Option<&str>) -> std::time::Duration {
+    let v = env.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=3600).contains(n));
+    std::time::Duration::from_secs(v.unwrap_or(DOCTOR_SEAL_CAP_DEFAULT_S))
+}
+
+/// 자식을 상한 안에서만 기다린다 — 끝나면 `Ok(Some(출력))` · 넘기면 자식을 끝내고 `Ok(None)` · 못 띄우면 `Err`.
+/// 출력은 읽기 실에서 비운다(파이프가 차서 자식이 멈추면 시간 초과로 오인된다). 넘긴 뒤에는 읽기 실을 기다리지 않는다
+/// (파이프를 물려받은 손자가 있으면 거기서 다시 상한 없이 멈춘다).
+fn output_capped(mut cmd: std::process::Command, cap: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut b);
+            }
+            b
+        })
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Some(std::process::Output {
+                    status,
+                    stdout: out.join().unwrap_or_default(),
+                    stderr: err.join().unwrap_or_default(),
+                }))
+            }
+            Ok(None) if t0.elapsed() < cap => std::thread::sleep(std::time::Duration::from_millis(20)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return other.map(|_| None);
+            }
+        }
+    }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-close-1222 · T-D): 대조에 상한이 없어, 파일 하나를 열 때마다 백신이 붙잡는 윈 기기에서는 이 한 항목이
+/// doctor 전체를 상담소 상한(240초) 밖으로 끌고 갔고 나머지 항목까지 daily 에서 통째로 빠졌다. 상한을 넘기면 이 항목만
+/// 「판정 불가」(SKIP — 통과가 아니다)로 두고 나머지는 그대로 낸다.
+fn diag_runtime_seal_capped(ctx: &DoctorCtx, cap: std::time::Duration) -> DiagItem {
     let name = "runtime-seal";
     let skip = |detail: String| DiagItem {
         name,
@@ -12119,8 +12174,8 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
     let mut last_err = String::new();
     let mut spawned = None;
     for py in &pys {
-        match cys::python_command(py)
-            .arg(&tool)
+        let mut cmd = cys::python_command(py);
+        cmd.arg(&tool)
             .arg("verify")
             .arg("--root")
             .arg(root)
@@ -12128,12 +12183,19 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
             .arg(manifest)
             .arg("--json")
             .arg("--max-list")
-            .arg("3")
-            .output()
-        {
-            Ok(o) => {
+            .arg("3");
+        match output_capped(cmd, cap) {
+            Ok(Some(o)) => {
                 spawned = Some(o);
                 break;
+            }
+            // 느린 기기다 — 다음 후보 파이썬으로 다시 재지 않는다(상한이 두 배가 된다).
+            Ok(None) => {
+                return skip(format!(
+                    "봉인 대조가 {}초 안에 끝나지 않아 멈췄다 — 판정 불가(통과가 아니다) · 트리: {}",
+                    cap.as_secs(),
+                    root.display()
+                ))
             }
             Err(e) => last_err = format!("{}: {e}", py.to_string_lossy()),
         }
@@ -45024,6 +45086,63 @@ Check the spelling of the name, or if a path was included, verify that the path 
             "runtime-seal 이 doctor 진단 목록에 없다"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// T-D(1.1.24): 봉인 대조가 안 끝나는 기기에서도 doctor 는 상한 안에 답하고, 그 항목만 SKIP(통과 아님)이다.
+    /// 대조군 = 같은 배선에 바로 끝나는 판독기 → OK(배선이 틀려 늘 SKIP 인 공허한 초록이 아님을 보인다).
+    #[test]
+    fn diag_runtime_seal_is_bounded_and_skips_on_timeout() {
+        let base = std::env::temp_dir().join(format!("cys-doc-sealcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("runtime")).unwrap();
+        std::fs::write(install.join("runtime-manifest.json"), "{}").unwrap();
+        let mut ctx = doctor_ctx_at(&base);
+        ctx.exe_dir = Some(install.clone());
+        let tool = ctx.pack_dir.join("bin/javis_runtime_seal.py");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        let py_ok = cys::python_command("python3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+        if !py_ok {
+            let _ = std::fs::remove_dir_all(&base);
+            return; // python3 없는 기계 — 배선 검증 불가
+        }
+
+        std::fs::write(&tool, "print('{}')\n").unwrap();
+        let it = diag_runtime_seal_capped(&ctx, std::time::Duration::from_secs(60));
+        assert_eq!(it.status, DiagStatus::Ok, "대조군: {}", it.detail);
+
+        // 끝나지 않는 판독기 — 먼저 파이프 버퍼(64KiB)보다 많이 써서 「출력이 막혀 멈춤」 도 같이 지난다.
+        let pidf = base.join("pid");
+        std::fs::write(
+            &tool,
+            format!(
+                "import os,sys,time\nopen({:?},'w').write(str(os.getpid()))\nsys.stdout.write('x'*200000)\nsys.stdout.flush()\nopen({:?},'w').write('1')\ntime.sleep(120)\n",
+                pidf.to_string_lossy(),
+                base.join("drained").to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let it = diag_runtime_seal_capped(&ctx, std::time::Duration::from_secs(5));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "상한이 안 듣는다: {:?}", t0.elapsed());
+        assert_eq!(it.status, DiagStatus::Skip, "{}", it.detail);
+        assert!(it.detail.contains("5초 안에 끝나지 않아"), "{}", it.detail);
+        assert!(base.join("drained").is_file(), "출력을 비우지 않아 자식이 쓰기에서 멈췄다");
+        #[cfg(unix)]
+        {
+            let pid: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "상한을 넘긴 판독기(pid {pid})가 남았다");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_seal_cap_reads_env_value_and_falls_back() {
+        let s = |v| doctor_seal_cap(v).as_secs();
+        assert_eq!(s(Some("40")), 40);
+        for bad in [None, Some(""), Some("0"), Some("3601"), Some("-1"), Some("abc")] {
+            assert_eq!(s(bad), DOCTOR_SEAL_CAP_DEFAULT_S, "{bad:?}");
+        }
     }
 
     #[test]

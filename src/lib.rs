@@ -2913,8 +2913,8 @@ pub fn is_claude_agent(agent: &str) -> bool {
     agent == "claude" || agent.starts_with("claude-")
 }
 
-/// v116-seat N-4 — Claude 좌석의 effort 값(박사님 정책 2026-09-23 「effort 는 high 로 고정」). Opus 5.5 의
-/// 기본값이 medium 이고, `/effort` 피커가 프로필 전역 설정(effortLevel)을 바꿔 좌석이 조용히 medium 으로 뜬
+/// v116-seat N-4 — Claude 좌석의 effort 값(박사님 정책 2026-09-23 「effort 는 high 로 고정」). Opus·Sonnet 5.5 와 5.6 의
+/// 기본값이 medium 이고(5.5 에 저장한 값은 5.6 으로 이어지지 않는다 · CHANGELOG 2.1.354), `/effort` 피커가 프로필 전역 설정(effortLevel)을 바꿔 좌석이 조용히 medium 으로 뜬
 /// 실증(09-23 09:14)이 있다.
 pub const CLAUDE_SEAT_EFFORT: &str = "high";
 
@@ -3418,6 +3418,27 @@ mod claude_effort_tests {
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         inject_claude_effort_env(&mut v, agent, bin);
         v
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-close-1222 · master#22db6844): 배포 팩의 claude 어댑터는 모델을 적지 않는다 — 그 Claude Code 가 고르는
+    /// 기본 모델을 따라간다. 실측(2026-12-22 · 모델 안 적음): 2.1.349 = Opus 5.5 · 2.1.354 = Opus 5.6 · Enterprise 는 공식 문서상 5.5.
+    /// id 를 박으면 그 모델을 못 쓰는 계정은 「There's an issue with the selected model」 로 첫 답부터 멈춘다.
+    /// 노력은 모델과 무관하게 env 로 high — 5.6 은 저장값이 이어지지 않고 medium 에서 시작한다(env 있음 = high · 없음 = medium 실측).
+    #[test]
+    fn shipped_claude_adapter_names_no_model_and_seat_effort_is_high() {
+        let agents: serde_json::Value = serde_json::from_str(include_str!("../cysjavis-pack/agents.json")).unwrap();
+        let spec = &agents["claude"];
+        let cmd = spec["cmd"].as_str().expect("claude cmd");
+        assert!(!cmd.contains("--model"), "배포 팩이 모델을 고정했다: {cmd}");
+        let env = spec["env"].as_object().expect("claude env");
+        for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL"] {
+            assert!(!env.contains_key(k), "배포 팩이 env 로 모델을 고정했다: {k}");
+        }
+        let mut pairs: Vec<(String, String)> =
+            env.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect();
+        inject_claude_effort_env(&mut pairs, "claude", "claude");
+        let got: Vec<&str> = pairs.iter().filter(|(k, _)| k == ENV_CLAUDE_EFFORT_LEVEL).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(got, ["high"]);
     }
 
     #[test]

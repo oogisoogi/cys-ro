@@ -96,18 +96,35 @@ impl Box_ {
         self.read(rel)
     }
 
-    /// 제품 기동 길(`cys launch-agent`)로 claude 좌석을 띄우고, 그 claude 가 **실제로 받은** `--settings` 파일의 내용을 돌려준다.
-    fn launch(&self, role: &str) -> Value {
+    /// `cys …` 한 번 → (끝 코드, stdout, stderr).
+    fn cys(&self, args: &[&str]) -> (Option<i32>, String, String) {
         let mut c = Command::new(CYS);
         self.env(&mut c);
-        let o = c.args(["launch-agent", "--role", role, "--agent", "claude", "--cwd"]).arg(self.base.join("proj")).output().unwrap();
-        let log = self.wait("home/fake.log", &format!(" role={role} "), 60);
-        let line = log.lines().find(|l| l.contains(&format!(" role={role} "))).unwrap_or_else(|| {
-            panic!("{role} 좌석의 claude 가 뜨지 않았다: rc={:?}\n{}{}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-        });
+        let o = c.args(args).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    }
+
+    /// 역할 `role` 로 뜬 가짜 claude 가 적은 argv 한 줄.
+    fn argv(&self, role: &str) -> Option<String> {
+        self.wait("home/fake.log", &format!(" role={role} "), 60).lines().find(|l| l.contains(&format!(" role={role} "))).map(String::from)
+    }
+
+    /// 제품 기동 길(`cys launch-agent`)로 claude 좌석을 띄우고, 그 claude 가 **실제로 받은** `--settings` 파일의 내용을 돌려준다(파일 자리 = `folder`).
+    fn launch(&self, role: &str, folder: &str) -> Value {
+        let (rc, out, err) = self.cys(&["launch-agent", "--role", role, "--agent", "claude", "--cwd", self.base.join("proj").to_str().unwrap()]);
+        assert_eq!(rc, Some(0), "{role} 기동이 실패했다\n{out}{err}");
+        let line = self.argv(role).unwrap_or_else(|| panic!("{role} 좌석의 claude 가 뜨지 않았다\n{out}{err}"));
         let file = line.split(" --settings ").nth(1).unwrap_or_else(|| panic!("--settings 가 없다: {line}"));
-        assert!(file.starts_with(&*self.base.join("home/.cys/seat-settings").to_string_lossy()), "우리 설정 파일이 아니다: {line}");
+        assert!(file.starts_with(&*self.base.join(folder).to_string_lossy()), "{folder} 의 설정 파일이 아니다: {line}");
         serde_json::from_str(&std::fs::read_to_string(file.trim()).unwrap()).unwrap()
+    }
+
+    /// master 역할의 bash 좌석.
+    fn boss(&self) -> u64 {
+        let v = self.rpc("surface.create", json!({"cwd": self.base.join("proj"), "rows": 30, "cols": 160, "cmd": "/bin/bash", "role": "master"}));
+        std::thread::sleep(Duration::from_millis(800));
+        v["surface_id"].as_u64().expect("master 좌석")
     }
 
     /// 역할 `from` 의 좌석 셸 안에서 워커에게 평소처럼 보낸다(`cys send` → `cys send-key Return`) — 두 명령의 출력과 rc.
@@ -162,11 +179,9 @@ impl Drop for Box_ {
 /// 그 워커에게 그대로 제출된다 ③ master 좌석의 claude 는 거부 설정을 받지 않는다.
 fn worker_refuses_other_sessions_but_master_still_reaches_it(tag: &str, run: &str, pack: &str) {
     let b = Box_::up(tag, run, pack);
-    let boss = b.rpc("surface.create", json!({"cwd": b.base.join("proj"), "rows": 30, "cols": 160, "cmd": "/bin/bash", "role": "master"}));
-    let boss = boss["surface_id"].as_u64().expect("master 좌석");
-    std::thread::sleep(Duration::from_millis(800));
+    let boss = b.boss();
 
-    let settings = b.launch("worker");
+    let settings = b.launch("worker", "home/.cys/seat-settings");
     assert_eq!(settings["crossSessionInbound"], "refuse", "{tag}: 워커 좌석이 받은 설정에 거부가 없다: {settings}");
 
     let token = format!("inbound-e2e-{tag}");
@@ -177,13 +192,43 @@ fn worker_refuses_other_sessions_but_master_still_reaches_it(tag: &str, run: &st
 
     // 같은 데몬의 master 급 좌석은 종전 그대로 — bash 좌석을 비우고 claude 로 다시 띄운다.
     b.rpc("surface.close", json!({"surface_id": boss}));
-    let settings = b.launch("master");
+    let settings = b.launch("master", "home/.cys/seat-settings");
     assert!(settings.get("crossSessionInbound").is_none(), "{tag}: master 급 좌석에 거부가 실렸다: {settings}");
 }
 
 #[test]
 fn hq_master_reaches_a_worker_that_refuses_other_sessions() {
     worker_refuses_other_sessions_but_master_still_reaches_it("hq", "run", "pack");
+}
+
+/// 막기가 빠지는 길마다 실물로: ① 설정 폴더에 못 써도 워커는 거부 설정을 받는다(데몬 상태 폴더) ② `new-surface --cmd` 로 바로 띄운 좌석은 명령이
+/// 그대로이고, 막기가 안 걸렸다는 알림이 사람이 보는 stderr 에 나온다(stdout 은 좌석 번호 한 줄 그대로) ③ 좌석 안 Claude 가 역할을 바꾸면 알림이 나온다.
+#[test]
+fn a_seat_that_misses_the_block_says_so() {
+    let b = Box_::up("gap", "run", "pack");
+    std::fs::write(b.base.join("home/.cys/seat-settings"), "").unwrap();
+    let settings = b.launch("worker", "run/seat-settings");
+    assert_eq!(settings["crossSessionInbound"], "refuse", "설정 폴더에 못 쓴다고 거부가 빠졌다: {settings}");
+
+    let proj = b.base.join("proj");
+    let raw = |role: &str, cmd: &str| b.cys(&["new-surface", "--role", role, "--agent", "claude", "--cwd", proj.to_str().unwrap(), "--cmd", cmd]);
+    let says = "메시지 막기가 걸리지 않는다";
+    let (rc, out, err) = raw("reviewer-raw", "claude --dangerously-skip-permissions");
+    assert_eq!(rc, Some(0), "{out}{err}");
+    assert!(out.strip_prefix("surface:").is_some_and(|n| n.trim_end().parse::<u64>().is_ok()), "stdout 이 좌석 번호 한 줄이 아니다: {out:?}");
+    assert!(err.contains(says) && err.contains("reviewer-raw"), "알림이 보이지 않는다: {err:?}");
+    let argv = b.argv("reviewer-raw").expect("바로 띄운 claude 가 뜨지 않았다");
+    assert!(argv.trim_end().ends_with("argv: --dangerously-skip-permissions"), "준 명령을 바꿨다: {argv}");
+    let (rc, out, err) = raw("reviewer-own", "claude --settings /mine.json");
+    assert!(rc == Some(0) && !err.contains(says), "제 설정을 준 좌석에도 알린다: {out}{err}");
+
+    let boss = b.boss();
+    let out = b.base.join("claim.out");
+    let line = format!("{{ CLAUDECODE=1 {CYS} claim-role reviewer-late; echo rc=$?; }} > {o}.t 2>&1; mv {o}.t {o}\r", o = out.display());
+    b.rpc("surface.send_text", json!({"surface_id": boss, "text": line}));
+    let said = b.wait("claim.out", "rc=", 60);
+    assert!(said.contains("registered: reviewer-late") && said.contains("rc=0"), "역할 바꾸기가 실패했다: {said}");
+    assert!(said.contains("막기가 걸리지 않은 채"), "역할이 바뀐 좌석에 알림이 없다: {said}");
 }
 
 #[test]

@@ -1866,6 +1866,17 @@ jobs:
           set -euo pipefail
           cargo test --test session_lease_e2e -- --test-threads=2
 
+      # ★1.1.24: 좌석 경계 끝-끝 둘 — 격리 HOME 의 실 cysd · 실 PTY. caller_session = 좌석에서 떨어져 나간 프로세스가 남의 좌석을 닫거나 글을 넣지
+      #   못한다. cross_session_inbound = 워커 좌석의 claude 가 다른 Claude 세션의 메시지를 거부하는 설정을 실제로 받고, 우리 발신은 그대로 닿는다.
+      #   둘 다 단위 시험이 못 재는 것(기동 줄·PTY·데몬 판정)이다. 상한 20분 = 걸린 데몬이 잡을 붙잡지 않게(CI 실측 뒤 다시 잡는다).
+      - name: cargo test --test caller_session_e2e · cross_session_inbound_e2e (좌석 경계 끝-끝 · macOS)
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cargo test --test caller_session_e2e -- --test-threads=1
+          cargo test --test cross_session_inbound_e2e -- --test-threads=2
+
       # ★1.1.21(cysr-1121-restore D5 · codex·Fable 코드 1R major): 「자동 복원 중 보통 launch-agent 거절(rc 95)」 운영 배선 끝-끝 — 실 `cys` 바이너리 ·
       #   격리 HOME · 가짜 데몬 소켓(받은 RPC 를 적는다)으로 명령줄 → 갈래 → env 두 키 → org.status·system.topology → rc 95 · 기동 RPC 0 을 잰다.
       #   갈래 rc 버림 · 래퍼 None · 「1」 판정 늘 참 · 응답 칸 오타 · 호출 줄 주석 변이는 이 시험만 잡는다(단위 시험은 주입 함수만 부른다).

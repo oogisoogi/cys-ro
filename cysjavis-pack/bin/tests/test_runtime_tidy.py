@@ -134,10 +134,20 @@ class TidyTests(unittest.TestCase):
             with open(self.at(*rel.split("/")), "wb") as f:
                 f.write(data)
 
-    def test_empty_or_half_package_in_the_user_folder_does_not_count_as_installed(self):
-        os.makedirs(self.at("demo-1.0.dist-info"))
-        self.in_user_folder("demo-0.9.dist-info", {"demo/old.py": b"o\n"})
+    def test_half_package_in_the_user_folder_is_never_overwritten_or_removed(self):
+        self.in_user_folder("demo-1.0.dist-info", {"demo/old.py": b"o\n"})
         os.remove(self.at("demo", "old.py"))
+        with open(self.at("demo-1.0.dist-info", "RECORD"), "rb") as f:
+            theirs = f.read()
+        self.dist()
+        before = rs.walk_entries(self.rt)
+        self.assertIn("온전하지 않은", self.run_tidy()["skipped"][0][1])
+        self.assertEqual(before, rs.walk_entries(self.rt))
+        with open(self.at("demo-1.0.dist-info", "RECORD"), "rb") as f:
+            self.assertEqual(theirs, f.read())
+
+    def test_empty_folder_in_the_user_folder_does_not_count_as_installed(self):
+        os.makedirs(self.at("demo-1.0.dist-info"))
         self.dist()
         self.assertEqual(["demo-1.0"], self.run_tidy()["moved"])
         self.assertTrue(os.path.isfile(self.at("demo", "__init__.py")))
@@ -183,6 +193,15 @@ class TidyTests(unittest.TestCase):
         self.dist(extra=["demo/unhashed.py"])
         self.refused("해시 없음")
 
+    def test_metadata_without_a_hash_is_left_alone(self):
+        self.dist(extra=["demo-1.0.dist-info/entry_points.txt"])
+        self.refused("해시 없음")
+
+    def test_package_folder_holding_an_unlisted_file_is_left_alone(self):
+        self.dist()
+        self.put(SP + "demo/helper.py", b"h\n")
+        self.refused("목록 밖 파일")
+
     def test_package_that_overwrote_our_file_is_left_alone(self):
         self.dist(files={"demo.py": b"d\n", "pip/_vendor/a.py": b"new\n"})
         self.refused("우리 파일을 덮음")
@@ -223,7 +242,13 @@ class TidyTests(unittest.TestCase):
         self.put(SP + "pip/_vendor/foreign.py", b"f\n")
         self.put(SP + "pip/_vendor/__pycache__/foreign.cpython-312.pyc", b"pyc")
         with mock.patch.object(td, "PIP_KNOWN", known):
-            r = self.run_tidy()
+            self.put(SP + "pip/__init__.py", b"v=2\n")
+            self.assertEqual(0, self.run_tidy()["leftovers"], "새 pip 가 쓰는 중인 파일을 뺐다")
+            self.put(SP + "pip/__init__.py", b"v=1\n")
+            real, order = os.replace, []
+            with mock.patch.object(td.os, "replace", lambda a, b: (order.append(a), real(a, b))[1]):
+                r = self.run_tidy()
+        self.assertTrue(order[0].endswith(".pyc") and order[-1].endswith("new.py"), "원본이 바이트코드보다 먼저 빠졌다")
         self.assertEqual(2, r["leftovers"])
         self.assertEqual([SP + "pip/_vendor/__pycache__/foreign.cpython-312.pyc", SP + "pip/_vendor/changed.py",
                           SP + "pip/_vendor/foreign.py"], self.diff()["added"])

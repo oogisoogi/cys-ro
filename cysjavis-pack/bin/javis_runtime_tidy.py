@@ -16,7 +16,7 @@
   보관 폴더 = 설치 폴더의 `runtime-leftovers/<시각>/`.
 
 무엇을 건드리지 않나 (= 봉인이 계속 알린다)
-  바뀌거나 빠진 우리 파일 · RECORD 에 없는 끼어든 파일(우리 pip 폴더 안의 낯선 파일 포함) · 해시가 다른 꾸러미 ·
+  바뀌거나 빠진 우리 파일 · RECORD 에 없는 끼어든 파일(우리 pip 폴더 안의 낯선 파일 포함)과 그것이 섞인 꾸러미 · 해시가 다르거나 없는 꾸러미 ·
   우리 파일이나 우리 꾸러미 폴더에 쓴 꾸러미 · 그런 꾸러미와 폴더를 나눠 쓰는 꾸러미 · git/·node/ 아래 전부.
 
 중간에 꺼져도 된다: 사용자 site 의 RECORD 를 **맨 끝에** 쓰고, 그것이 있어야 「다 베꼈다」 로 읽는다. 그 앞에서 꺼지면 runtime 이
@@ -144,7 +144,7 @@ def _check(root, info, claims, added, want_low, our_tops, resumed):
         if spec:
             if spec != "sha256=" + _digest(_abs(root, rel)):
                 raise _Refuse("해시 다름: %s" % rel)
-        elif not rel.startswith(SP + info + "/"):
+        else:
             raise _Refuse("해시 없음: %s" % rel)
         files.append((rel, row))
     return files
@@ -161,7 +161,8 @@ def _user_target(site_dir, rel):
 
 
 def _installed_there(site_dir, key):
-    """사용자 site 에 같은 이름의 **온전한** 꾸러미가 있으면 그 dist-info 이름(빈 폴더·반쪽은 없는 것으로 본다)."""
+    """사용자 site 에 같은 이름의 온전한 꾸러미가 있으면 그 dist-info 이름(빈 폴더는 없는 것으로 본다). 반쪽이 있으면 _Refuse —
+    그 RECORD 는 사용자의 것이라 덮지도 지우지도 않는다."""
     try:
         names = [n for n in os.listdir(site_dir) if n.lower().endswith(".dist-info") and _key(n) == key]
     except OSError:
@@ -169,12 +170,15 @@ def _installed_there(site_dir, key):
     for n in names:
         try:
             rows = _rows(os.path.join(site_dir, n, "RECORD"))
-        except (OSError, UnicodeError, csv.Error):
+        except FileNotFoundError:
             continue
+        except (OSError, UnicodeError, csv.Error) as e:
+            raise _Refuse("사용자 폴더의 %s 를 읽지 못함: %s" % (n, e))
         paths = [os.path.normpath(os.path.join(site_dir, *r[0].replace("\\", "/").split("/")))
                  for r in rows if not r[0].lower().endswith(".pyc")]
-        if paths and all(os.path.isfile(p) for p in paths):
-            return n
+        if not paths or not all(os.path.isfile(p) for p in paths):
+            raise _Refuse("사용자 폴더에 온전하지 않은 꾸러미가 있음: %s" % n)
+        return n
     return None
 
 
@@ -284,11 +288,11 @@ def _only_one(folder):
 
 
 def tidy(manifest, root, diff, site_dir=None):
-    """봉인 대조 결과(diff)를 받아 옮긴다. 돌려주는 것 = {"moved","stored","skipped","leftovers","folder"}.
+    """봉인 대조 결과(diff)를 받아 옮긴다. 돌려주는 것 = {"moved","stored","skipped","leftovers","caches","folder"}.
 
     moved = 사용자 site 로 간 꾸러미 · stored = 보관 폴더로 간 꾸러미 · leftovers = 보관한 pip 잔재 파일 수(바이트코드 포함) ·
-    skipped = [(이름, 까닭)] (손대지 않았거나 다 못 뺀 것 — 봉인이 계속 알린다)."""
-    res = {"moved": [], "stored": [], "skipped": [], "leftovers": 0, "folder": ""}
+    caches = 보관한 꾸러미 바이트코드 수 ·     skipped = [(이름, 까닭)] (손대지 않았거나 다 못 뺀 것 — 봉인이 계속 알린다)."""
+    res = {"moved": [], "stored": [], "skipped": [], "leftovers": 0, "caches": 0, "folder": ""}
     root = os.path.abspath(root)
     want, added = manifest.get("entries") or {}, set(diff.get("added") or ())
     if not applies(root) or not any(r.startswith(PY) for r in added):
@@ -296,13 +300,15 @@ def tidy(manifest, root, diff, site_dir=None):
     folder = os.path.join(os.path.dirname(root), LEFTOVERS)
     with _only_one(folder) as mine:
         if mine:
-            _tidy(root, want, added, site_dir, os.path.join(folder, time.strftime("%Y%m%d-%H%M%S")), res)
+            pip_intact = not any(r.startswith((SP + "pip/", SP + "pip-")) for k in ("changed", "missing")
+                                 for r in diff.get(k) or ())
+            _tidy(root, want, added, site_dir, os.path.join(folder, time.strftime("%Y%m%d-%H%M%S")), res, pip_intact)
         else:
             res["skipped"].append(("전체", "다른 실행이 옮기는 중"))
     return res
 
 
-def _tidy(root, want, added, site_dir, store, res):
+def _tidy(root, want, added, site_dir, store, res, pip_intact):
     want_low = {r.lower() for r in want}
     our_tops = {t.lower() for t in map(_top, want) if t and t != "__pycache__"}
     shipped = {_key(d) for d in map(_dist_dir, want) if d}
@@ -328,11 +334,17 @@ def _tidy(root, want, added, site_dir, store, res):
         if not site_dir:
             refused[info] = "사용자 폴더를 확인하지 못함"
             continue
-        there[info] = _installed_there(site_dir, _key(info))
         try:
+            there[info] = _installed_there(site_dir, _key(info))
             plans[info] = _check(root, info, claims[info], added, want_low, our_tops, there[info])
         except (OSError, _Refuse) as e:
             refused[info] = str(e)
+    # 꾸러미 폴더에 아무도 적지 않은 파일이 섞여 있으면 그 폴더째 둔다(반만 옮기면 남은 쪽을 import 하지 못한다)
+    listed = {r for c in claims.values() for r, _ in c}
+    for rel in sorted(added - listed):
+        if not rel.lower().endswith(".pyc"):
+            for i in owners.get((_top(rel) or "").lower(), ()):
+                refused.setdefault(i, "꾸러미 폴더에 목록 밖 파일이 있음: %s" % rel)
     # 폴더나 파일을 나눠 쓰는 꾸러미는 함께 가거나 함께 남는다(갈라지면 import 가 깨진다)
     spread = True
     while spread:
@@ -370,7 +382,8 @@ def _tidy(root, want, added, site_dir, store, res):
             gone = []
             try:
                 for rel in _caches_of([r for r, _ in claims[info]], added):
-                    res["folder"] = store if _store(root, store, rel) else res["folder"]
+                    if _store(root, store, rel):
+                        res["folder"], res["caches"] = store, res["caches"] + 1
                     gone.append(rel)
                 for rel in files + [SP + info + "/RECORD"]:            # RECORD 가 맨 끝 = 꺼져도 다음 실행이 이어간다
                     dst = _user_target(site_dir, rel)
@@ -387,8 +400,9 @@ def _tidy(root, want, added, site_dir, store, res):
             res["stored" if there[info] else "moved"].append(info[:-len(".dist-info")])
 
     # ② 다른 판 pip 가 남긴 파일 — 공식 배포본과 경로·해시가 같은 것과 그 바이트코드만
+    #    우리 pip 가 온전할 때만: 새 pip 로 바뀐 채라면(덮어 깔기 전) 이 파일들은 지금 쓰는 pip 의 것이다
     left = []
-    for rel in sorted(added):
+    for rel in sorted(added) if pip_intact else ():
         if rel.startswith(SP + "pip/") and rel[len(SP):] in PIP_KNOWN:
             try:
                 if _digest(_abs(root, rel)) in PIP_KNOWN[rel[len(SP):]]:
@@ -397,7 +411,7 @@ def _tidy(root, want, added, site_dir, store, res):
                 pass
     done = []
     try:
-        for rel in left + _caches_of(left, added):
+        for rel in _caches_of(left, added) + left:                     # 원본이 맨 끝 — 꺼져도 다음 실행이 짝을 찾는다
             if _store(root, store, rel):
                 done.append(rel)
     except OSError as e:

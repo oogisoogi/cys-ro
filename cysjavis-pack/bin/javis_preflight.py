@@ -8574,7 +8574,7 @@ class Preflight:
                 import javis_runtime_tidy as _tidy
                 t = _tidy.tidy(m, root, d)
                 tidied = self._runtime_tidy_text(t)
-                if t["moved"] or t["stored"] or t["leftovers"]:
+                if t["moved"] or t["stored"] or t["leftovers"]:   # caches 는 moved·stored 에 딸려 온다
                     d = _seal.classify(m, root)
             except Exception as e:  # noqa: BLE001 — 옮기기 실패가 봉인 판정을 가리면 안 된다
                 tidied = " · 꾸러미 옮기기 실패(%s)" % e
@@ -8605,6 +8605,8 @@ class Preflight:
                          % (len(t["moved"]), ", ".join(t["moved"][:5])))
         if t["stored"]:
             parts.append("사용자 폴더에 이미 있는 꾸러미 %d개를 보관함: %s" % (len(t["stored"]), ", ".join(t["stored"][:5])))
+        if t["caches"]:
+            parts.append("내용을 확인하지 못한 바이트코드 %d개를 보관함(새로 구움)" % t["caches"])
         if t["leftovers"]:
             parts.append("다른 판이 남긴 파일 %d개를 보관함" % t["leftovers"])
         if t["folder"]:

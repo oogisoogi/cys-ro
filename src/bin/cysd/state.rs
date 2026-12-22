@@ -2372,6 +2372,12 @@ pub struct CycleClaim {
     pub mono: f64,
     /// 집행 중인 통보(`context.threshold` 의 `fire_id`) — 없으면 수동 사이클.
     pub fire_id: Option<String>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · D30) 점유자 pid 의 시작 시각(`peer_start_time`) — 장부의 「점유를 쥔 순환 도구가 넣은 글」
+    /// (`claim_holder`) 판정이 pid 재사용을 가르는 데에만 쓴다(만료 판정은 그대로 pid 만 본다 — 거기서 틀리면 늦어짐 쪽).
+    pub start_time: Option<u64>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) g5) 이 점유가 새 길(요청 좌석 = 대상)인가 — 두 번째 판정(비우기 직전)이
+    /// 집행할지 재기만할지를 여기서 읽는다(호출자 사슬을 다시 걷지 않는다).
+    pub new_path: bool,
 }
 
 /// 사이클 점유 상한(초) — cycle-agent 한 사이클(단일 전체 시한 570초 · 약 9.5분)보다 넉넉하게. 넘긴 점유는 버린다(점유가 굳어 사이클이 영구히
@@ -2694,6 +2700,26 @@ pub struct Surface {
     pub os_config_dir_failures: std::sync::atomic::AtomicU8,
     /// T5 세션 트랜스크립트 등록 (`usage.register` — SessionStart hook의 결정론 매핑)
     pub registered_transcript: Mutex<Option<String>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3) m1) 사용량 수집기가 지금 붙어 있는 대화 기록 파일 — 순환 관문이 그 자리에서
+    /// 꼬리를 다시 읽는 재료(쓰는 곳 = `usage::reattach_tail` 하나 · 읽기 전용 소비).
+    pub cycle_tail_path: Mutex<Option<std::path::PathBuf>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 「판정이 안 섬」 알림을 마지막으로 낸 통보 번호(seq) — 통보당 1회.
+    pub cycle_unjudged_alerted: Mutex<Option<u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-0 (5)) held 기록 — 새 길 순환이 관문에서 held 로 끝났다(좌석당 하나 · 메모리뿐).
+    /// 보증인 틱이 다시 보고, 풀림·문턱 아래·순환 시작·깃발 끔에서 지운다.
+    pub cycle_held: Mutex<Option<crate::cycle_guarantor::HeldRec>>,
+    /// ★1.1.24(5-B) 보증인 상태 — 기다리는 까닭 · 시도 예산 · 물러남 · 알림 1회 표지(메모리뿐).
+    pub cycle_guarantee: Mutex<crate::cycle_guarantor::Guarantee>,
+    /// ★1.1.24(5-B (1)) 사용량 수집기의 창 크기가 가정값인가(`usage.window_estimated`) — None = 관측 없음. 쓰는 곳 = 수집기 하나.
+    pub usage_window_estimated: Mutex<Option<bool>>,
+    /// ★1.1.24(5-D g6) 두 번째 판정이 읽은 옛 대화 꼬리의 자리(경로 · 끝 바이트 · 시각) — 작업이 끝나면 도착 대기로 옮긴다.
+    pub cycle_arrival_mark: Mutex<Option<crate::cycle_guarantor::ArrivalMark>>,
+    /// ★1.1.24(5-D) 도착 대기(데몬이 붙든 순환이 0·81·86 으로 끝난 뒤 · 600초 · 메모리뿐 — 데몬이 다시 뜨면 0번).
+    pub cycle_arrival: Mutex<Option<crate::cycle_guarantor::ArrivalWait>>,
+    /// ★1.1.24(5-D M3 2번) 순환 점유자가 이 좌석에 마지막으로 넣은 권위 본문 원문(다시 넣기 재료 · 상한 [`crate::cycle_guarantor::REINJECT_RAW_CAP`] · 메모리뿐).
+    pub cycle_reinject_raw: Mutex<Option<String>>,
+    /// ★1.1.24(5-D K1c ⓔ) 순환 점유자가 비우기(clear_first `/…`)를 보낸 순간 좌석이 쥔 대화 파일 — 두 번째 판정 때 자리와 다르면 그 사이 바뀐 것.
+    pub cycle_tail_at_clear: Mutex<Option<std::path::PathBuf>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -4817,6 +4843,15 @@ pub struct Daemon {
     /// 권위 주입의 타이핑 가드 면제 · 점유·표지 소유)가 요청 좌석(CSO)이 손으로 부른 1콜과 같은 신원이다. 등록은 자식이 첫 RPC 를
     /// 내기 전(stdin `go` 신호 전) · 해제는 자식을 거둔 직후(`cycle_jobs::monitor`). 말단 락.
     pub delegated_callers: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 ㉯) 위임 자식 pid → 등록 때 시작 시각. 장부 가산 키 `daemon_child` 를 채울 때만
+    /// 대조한다(거둔 뒤 표에서 지우기 전 같은 pid 를 받은 사람 프로세스를 가른다) — `delegated_callers` 의 기존 쓰임(신원 위임·ACL)은 무변경.
+    pub delegated_starts: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C) 데몬 발 순환 작업 자식 pid → (대상 좌석, 등록 때 시작 시각). 신원 위임은 없다 —
+    /// 관문이 「새 길」(데몬이 집행하는 순환)으로 세는 표지이고, 시작 시각이 Some==Some 일 때만 믿는다. 등록 = 자식 첫 RPC 전 · 해제 = 거둔 직후. 말단 락.
+    pub daemon_job_children: Mutex<HashMap<u32, (u64, Option<u64>)>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) `--queued` 로 실은 글의 확인된 넣은 쪽 — 큐 항목 id → 장부 가산 키.
+    /// 관문 대상 좌석으로 실을 때만 적고 배달 때 꺼내 쓴다(메모리뿐 · 재기동·상한 넘침 = 키 없음 = 사람 쪽). 말단 락.
+    pub queue_injectors: Mutex<HashMap<String, &'static str>>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클 작업표(`cycle_jobs`) — 진행·대기·최근 끝난 작업. 말단 락.
     pub cycle_jobs: Mutex<crate::cycle_jobs::CycleJobs>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석별 주입 잠금(`surface.inject_lock`) — 좌석 번호 → (점유자 peer pid · 시각 = 데몬 **단조**
@@ -7319,6 +7354,9 @@ impl Daemon {
             caller_cache: Mutex::new(HashMap::new()),
             caller_gen: AtomicU64::new(0),
             delegated_callers: Mutex::new(HashMap::new()),
+            delegated_starts: Mutex::new(HashMap::new()),
+            daemon_job_children: Mutex::new(HashMap::new()),
+            queue_injectors: Mutex::new(HashMap::new()),
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
@@ -8772,6 +8810,15 @@ impl Daemon {
             os_config_dir: Mutex::new(None),
             os_config_dir_failures: std::sync::atomic::AtomicU8::new(0),
             registered_transcript: Mutex::new(None),
+            cycle_tail_path: Mutex::new(None),
+            cycle_unjudged_alerted: Mutex::new(None),
+            cycle_held: Mutex::new(None),
+            cycle_guarantee: Mutex::new(Default::default()),
+            usage_window_estimated: Mutex::new(None),
+            cycle_arrival_mark: Mutex::new(None),
+            cycle_arrival: Mutex::new(None),
+            cycle_reinject_raw: Mutex::new(None),
+            cycle_tail_at_clear: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),

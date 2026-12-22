@@ -180,8 +180,9 @@ describe("★R2F-UI(A3 m1) 코드가 아예 없는 payload(0.14.42 데몬) — �
     expect(starvedHumanNeeded("phantom_count", "busy")).toBe(true);
   });
   // (1.1.8 병합) 데몬 REMEDY_WAIT_PREFIXES 가 우리 좌석 보류 사유 2종(seat_unknown·seat_no_agent · v115r3-d7)을 wait 로 더했다(governance.rs) — 목록도 따라간다(9 → 11).
-  it("접두 목록(STARVED_LEGACY_CALM_PREFIXES)은 정확히 11개 — 데몬 wait 9(원작자 7 + 우리 좌석 보류 2) + approval_pending + paused · 서로 겹치지 않는다(어느 접두도 다른 접두의 접두가 아니다)", () => {
-    expect([...STARVED_LEGACY_CALM_PREFIXES].sort()).toEqual(["approval_pending", "busy", "delivery_interval", "human_typing", "paused", "prompt_not_ready", "queue_paused", "quiescing", "seat_no_agent", "seat_unknown", "settle"]);
+  // (1.1.24 · 설계 5-F) 막 생긴 cso 의 순환 보증 구간 guarantee_hold 가 wait 에 더해졌다(11 → 12).
+  it("접두 목록(STARVED_LEGACY_CALM_PREFIXES)은 정확히 12개 — 데몬 wait 10(원작자 7 + 우리 좌석 보류 2 + 순환 보증 1) + approval_pending + paused · 서로 겹치지 않는다(어느 접두도 다른 접두의 접두가 아니다)", () => {
+    expect([...STARVED_LEGACY_CALM_PREFIXES].sort()).toEqual(["approval_pending", "busy", "delivery_interval", "guarantee_hold", "human_typing", "paused", "prompt_not_ready", "queue_paused", "quiescing", "seat_no_agent", "seat_unknown", "settle"]);
     for (const a of STARVED_LEGACY_CALM_PREFIXES) for (const b of STARVED_LEGACY_CALM_PREFIXES) if (a !== b) expect({ a, b, 겹침: b.startsWith(a) }).toEqual({ a, b, 겹침: false });
   });
   it("calm 사유는 대기 제목·대체 문장·idle 로 뜨고 id 는 그대로다(OS 배너는 없다)", () => {
@@ -212,6 +213,7 @@ describe("★R2F-UI(A3 m1) 데몬 어휘 핀 — 접두 목록은 데몬 소스�
       BLOCKED_ALT_SCREEN: true, // alt_screen
       BLOCKED_INTERVAL: false, // wait
       BLOCKED_QUIESCING: false, // wait
+      BLOCKED_GUARANTEE_HOLD: false, // wait(1.1.24 · 막 생긴 cso 의 순환 보증 구간 — 상한 뒤 스스로 풀림)
       BLOCKED_SETTLE_BUDGET: false, // wait(settle — 다음 틱에 스스로 풀린다)
       BLOCKED_PAUSED_KILL_SWITCH: false, // paused
       BLOCKED_QUEUE_PAUSED: false, // wait(queue_paused)

@@ -183,6 +183,17 @@ pub(crate) fn classify(
     }
 }
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-0 (3) 「못 가르는 꼴」 의 예외) ② 갈래만 — 세션 리더가 살아 있고 그 **바로 위 부모**가
+/// 좌석 pid 이면 그 좌석 pid. ①(세션 = 좌석 pid)·③~⑥ 은 None(세션 번호로 댄 좌석은 에이전트를 거쳤는지 모른다 = 사람 쪽).
+#[cfg_attr(not(unix), allow(dead_code))] // 부르는 자리(cycle_guarantor)가 유닉스에만 있다
+pub(crate) fn leader_parent_seat_pid(caller_pid: u32, seat_pids: &HashMap<u32, u64>, v: &impl ProcView) -> Option<u32> {
+    let sid = v.sid_of(caller_pid)?;
+    if seat_pids.contains_key(&sid) || sid <= 1 || !v.alive(sid) {
+        return None;
+    }
+    v.parent_of(sid).filter(|p| seat_pids.contains_key(p))
+}
+
 /// 실제 OS 판독기(macOS·Linux).
 #[cfg(unix)]
 pub(crate) struct OsProcView;
@@ -326,6 +337,32 @@ mod tests {
     fn env(surface: &str, socket: &str) -> Option<SeatEnv> {
         Some(SeatEnv { surface: Some(surface.into()), socket: Some(socket.into()) })
     }
+    /// ② 만 좌석 pid 를 준다 — ① 세션 = 좌석 pid · 리더 죽음 · 리더 부모가 좌석 아님 · 세션 못 읽음 = None.
+    #[test]
+    fn leader_parent_seat_pid_only_branch_two() {
+        let mut f = Fake::default();
+        // ② 호출자 900 · 세션 리더 800(산) · 800 의 부모 = 좌석 pid 500
+        f.sid.insert(900, 800);
+        f.alive.push(800);
+        f.parent.insert(800, 500);
+        assert_eq!(leader_parent_seat_pid(900, &seats(), &f), Some(500));
+        // ① 세션 = 좌석 pid
+        f.sid.insert(901, 500);
+        f.alive.push(500);
+        assert_eq!(leader_parent_seat_pid(901, &seats(), &f), None);
+        // 리더 죽음
+        f.sid.insert(902, 801);
+        f.parent.insert(801, 500);
+        assert_eq!(leader_parent_seat_pid(902, &seats(), &f), None);
+        // 리더 부모가 좌석 아님
+        f.sid.insert(903, 802);
+        f.alive.push(802);
+        f.parent.insert(802, 1);
+        assert_eq!(leader_parent_seat_pid(903, &seats(), &f), None);
+        // 세션 못 읽음
+        assert_eq!(leader_parent_seat_pid(904, &seats(), &f), None);
+    }
+
     fn run(f: &Fake, pid: u32) -> CallerClass {
         classify(pid, &seats(), live, Path::new(OWN), OWN_PID, f)
     }

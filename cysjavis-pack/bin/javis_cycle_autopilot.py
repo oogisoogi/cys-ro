@@ -439,6 +439,11 @@ SKIPPED_RC = 87
 #   fire_id 로 다시 집행한다(보류 종결은 '집행됨'이 아니다) · 끝났으면 게이트 3 이 닫혀 있다.
 #   ★러스트 src/bin/cys.rs 의 EXIT_CYCLE_BUSY 와 같은 값이어야 한다(cargo 검체가 파싱 대조).
 BUSY_RC = 88
+# ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-K m5) cycle-agent rc 96 = 데몬 관문 「지금은 아님」(사람과 대화 중이거나 판정이
+#   서지 않음 · 송신 0건) — 실패가 아니고 레인을 잠그지 않는다(87·88 과 같은 held_noop 종결 · 다시 보는 것은 데몬). 자동 집행기는 좌석 밖
+#   = 기존 길이라 1.1.24(관문 값 1)에서는 이 코드를 받지 않는다 — 값 2 로 올리는 판의 대비. 95 는 launch-agent 가 쓴다.
+#   ★러스트 src/bin/cys.rs 의 EXIT_CYCLE_HELD 와 같은 값이어야 한다.
+GATE_HELD_RC = 96
 
 
 # ── ★T-0147-2 층1 I3 — escalation 발행 경로를 javis_wakeup 큐로 수렴 ─────────────────
@@ -1828,7 +1833,7 @@ def cmd_execute(args):
     _set_phase(cid, role, surface, "executor_exited",
                {"child_rc": rc, "tail": tail[-800:], "started_at": start_ts,
                 "residual_window_secs": sink["residual"]})
-    if rc in (SKIPPED_RC, BUSY_RC):
+    if rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):
         # ★(0.14.42 · clear 가드 v3) 단일 비행 건너뜀 — 0단계라 저장 지시·clear·quiescing 모두 0건이다(quiesce 해제 불필요).
         #   실패가 아니고 통지하지 않는다. held_noop 으로 종결해 레인을 잠그지 않는다 — 87(그 통보 뒤 사이클이 이미 끝남)이면 다음
         #   통보는 데몬 가드의 새 발화(새 fire_id)가 게이트 3 을 다시 연다 · 88(다른 집행자의 사이클 진행 중)이면 그 통보가 아직
@@ -1836,6 +1841,7 @@ def cmd_execute(args):
         _finalize(cid, role, surface, HELD_PHASE,
                   {"child_rc": rc, "tail": tail[-800:], "skipped": True,
                    "reason": ("단일 비행 건너뜀(송신 0건 · 그 통보 뒤 사이클이 이미 끝남)" if rc == SKIPPED_RC else
+                              "관문 지금은 아님(송신 0건 · 사람과 대화 중이거나 판정이 서지 않음 — 데몬이 다시 본다)" if rc == GATE_HELD_RC else
                               "단일 비행 진행 중(송신 0건 · 다른 집행자의 사이클 진행 중 — 통보가 미해결이면 쿨다운 뒤 재집행)"),
                    "clear_sent": False, "structural": False, "fire_id": lease.get("fire_id"),
                    "residual_window_secs": sink["residual"]})
@@ -3847,6 +3853,14 @@ def cmd_self_test(args):
             and not fixture["post"].called and not fixture["qrunner"].called
             and "lease" not in fixture["state"], str(fixture["detail"]))
     t.check("rc88 은 87·86·보류 코드와 다르다", BUSY_RC == 88 and BUSY_RC not in HELD_RCS + (SKIPPED_RC, 86))
+    # ★1.1.24 rc 96(관문 지금은 아님) — 87·88 과 같은 held_noop 종결 · 통지·재촉 0회.
+    fixture = execute_fixture(GATE_HELD_RC)
+    t.check("rc96: held_noop 종결(skipped · 관문) · EXIT_OK · 통지 0회",
+            fixture["terminal"].get("phase") == HELD_PHASE and fixture["detail"].get("skipped") is True
+            and fixture["result"] == EXIT_OK and "관문" in (fixture["detail"].get("reason") or "")
+            and not fixture["notifier"].called, str(fixture["detail"]))
+    t.check("rc96 은 95(launch-agent)·87·88·보류 코드와 다르다",
+            GATE_HELD_RC == 96 and GATE_HELD_RC not in HELD_RCS + (SKIPPED_RC, BUSY_RC, 86, 95))
 
     held_notify_every = globals().get("HELD_NOTIFY_EVERY")
     for streak in (2, 3, 4, 5, 6, 7):

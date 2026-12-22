@@ -319,9 +319,13 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     술어 "object 인가" 그대로 · 쓰기 부름 0) · `git diff -- state.rs` = 그 덩이뿐 → 사람 쓰기 길 무접촉.
   //   ★옮긴 근거 24(TICKET=cysr-1124-integ2-1217 · 통합 integ/1124-a = 근거 22 ∪ 근거 23 · handlers 97d1e92d… 그대로 · state.rs aee5637d… → b68e6614f0980699…):
   //   · 통합 state.rs = fix/1124-win-resume 5b923927a 의 state.rs 와 바이트 같음(sha256 b68e6614… · 근거 23 덩이 하나) · handlers.rs 는 근거 22 값 그대로(이 합침이 안 건드림).
+  //   · ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 의식적 재핀) 순환 교착 가지가 handlers.rs(관문·held·큐 injector)·state.rs(held·보증인·도착 대기 칸)를 바꿨다 — 새 바이트.
+  //   · ★1.1.24(구현 3차 · 의식적 재핀) handlers.rs = 기계 송신 갈래(!human_verified)의 순환 점유자 원문·비우기 순간 대화 파일 적기 · state.rs = 그 두 칸 —
+  //     사람 쓰기 길(human_verified Data) 무접촉.
+  //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "97d1e92def41ea8613e0d049b6a896ac98e7c5c159b28e92728d24c2e2f0397e",
-    "src/bin/cysd/state.rs": "b68e6614f09806999f2f0ecd4f9c7ed97b3b3d77511d857023e0bdf45f5cdda6",
+    "src/bin/cysd/handlers.rs": "b7fa341775a9b24447d9c1ea1d4e56e577024b0038a0ed0fd892892716d04213",
+    "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

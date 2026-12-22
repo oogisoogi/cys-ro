@@ -249,6 +249,7 @@ enum Command {
     /// 88=진행 중(송신 0건): 다른 집행자의 사이클이 진행 중이다(--fire 가 있으면 단일 전체 시한이 남기는 만큼 — 기본 --timeout 120 에서 최대 30초 — 끝나기를 기다린 뒤) — 이미 처리됨이 아니다. 턴 안에서 기다리거나 곧바로 재집행하지 말고 끝낸다: 그 사이클이 clear 전에 끝나면 데몬이 같은 통보를 한 번 재배달하고(redelivery) 그때 같은 --fire 로 다시 집행해도 된다(데몬이 판정 · 끝났으면 87).
     /// 1콜 최악 시간 = 단일 전체 시한 570초(점유 대기 포함 · Claude Code Bash 도구 상한 600초 − 여유 30 · 데몬이 응답하는 가정 — RPC 왕복·clear 송신·재주입 붙여넣기는 각 무진행 상한 40초로 따로 묶이며 예산 밖이라, 데몬이 굳으면 그만큼 넘을 수 있다): clear 전 단계(0~4)는 570 − clear 뒤 몫(2×75 + 30)까지만 기다리므로 clear 가 나갔으면 clear 실효 확인·재주입 몫이 늘 남는다.
     /// 89=접수(--detach): 데몬이 이 1콜을 대신 띄워 끝까지 붙든다(요청 좌석 신원 · 일반 좌석 동시 2 · 우선 좌석 master·CEO·CSO 는 따로 칸이 있어 기다리지 않고 먼저 · 좌석당 단일 비행) — 이 1콜은 곧바로 돌아온다(턴 안 대기 없음). 결과(위 종료코드와 사유 1줄)는 끝나면 요청 좌석의 큐로 한 번 온다(`[cycle-result] … rc=N`). --detach 에서 87 은 이미 끝난 통보 또는 이 좌석이 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝났다(재집행 금지) · 88 은 다른 집행자의 사이클·작업이 진행 중이다(기다리지 않고 곧바로 — 재배달을 기다린다).
+    /// 96=지금은 아님(송신 0건 · 1.1.24): 데몬 관문이 대상 좌석(master·ceo)을 사람과 대화 중이거나 판정이 서지 않음으로 읽었다 — 실패가 아니다. 다시 맡기지 않는다: 대화가 10분쯤 조용해지면 데몬이 대신 누른다.
     CycleAgent {
         #[arg(long)]
         role: Option<String>,
@@ -1775,7 +1776,7 @@ const EXIT_DIRECTIVE_REFUSED: i32 = 90;
 /// Family: the direct-write OUTCOME codes of B-360 - 90 (`EXIT_DIRECTIVE_REFUSED`, launch-agent: zero bytes, pane kept)
 /// and 91 (any command: outcome unknown); passed = 0 and refused = 1 elsewhere. It sits right after 90 because it is the
 /// third outcome of the same write path. Neighbours for a reader scanning 80..91: 80-81 clear verification, 82-83
-/// verifier, 84-89 cycle-agent, then this family. 95-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
+/// verifier, 84-89 cycle-agent, then this family. 95 = `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent) · 96 = `EXIT_CYCLE_HELD`(cycle-agent 「지금은 아님」 · 1.1.24) · 97-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
 /// `EXIT_SESSION_LIVENESS_UNKNOWN` — both 「held, no new conversation」 · session_lease_cli · 94 = `EXIT_REUSE_DRAFT_HELD`). Outside sysexits 64-78.
 const EXIT_WRITE_OUTCOME_UNKNOWN: i32 = 91;
 
@@ -1866,6 +1867,12 @@ const CYCLE_SKIPPED_TOKEN: &str = "cycle-skipped:";
 /// 데몬이 그 통보를 한 번 재배달한다(`context.threshold` · 같은 fire_id · redelivery) — 그 재배달이 다시 집행할 계기다.
 const EXIT_CYCLE_BUSY: i32 = 88;
 const CYCLE_BUSY_TOKEN: &str = "cycle-busy:";
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 「지금은 아님 — 데몬이 다시 본다」: 데몬 관문이 대상 좌석을 사람과 대화
+/// 중(held_human)이거나 판정이 서지 않음(held_unjudged)으로 읽었다. 아무것도 보내지 않았다(저장 지시·clear 0건) · 실패가 아니고
+/// 다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다. 옛 데몬은 이 답을 내지 않는다(88 로 읽던 자리).
+/// 번호: 설계는 95 였으나 95 는 이미 `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent · lib.rs)가 쓴다 → 비어 있는 첫 번호 96.
+const EXIT_CYCLE_HELD: i32 = 96;
+const CYCLE_HELD_TOKEN: &str = "cycle-held:";
 /// 유휴 대기 만료 머리표. 대상 턴 종료 뒤 재시도 또는 --timeout 연장.
 /// 자동 경로(javis_cycle_autopilot)는 84/85 를 `held_noop` 으로 종결하고
 /// held_cooldown_secs(지수 · 300→600→1200s 상한) 뒤 자동 재시도한다 · 구조적(구 데몬
@@ -2331,6 +2338,17 @@ fn run_cycle_agent_detach(
                 e
             }
         })?;
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-A) 자기 맡김의 접수 판정 — held 는 96 · no_live_fire 는 87(작업 0).
+        if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+            // 답 글은 데몬이 싣는다(보증인을 끈 데몬은 「한 고비 끝난 뒤 다시 맡겨라」 · 5-H) — 옛 데몬이면 종전 글.
+            let tail = gate_text_or(&r, "다시 맡기지 마라 — 대화가 조용해지면 데몬이 대신 누른다");
+            return Err(format!("{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(작업 0 · 송신 0건). {tail}"));
+        }
+        if r["gate"].as_str() == Some("no_live_fire") {
+            return Err(format!(
+                "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 때만 맡긴다(작업 0)"
+            ));
+        }
         match r["detach"].as_str() {
             Some("accepted") => {
                 let state = r["state"].as_str().unwrap_or("?");
@@ -2382,6 +2400,7 @@ fn cycle_agent_exit(result: &Result<(), String>) -> i32 {
         Err(e) if e.starts_with(CYCLE_REINJECT_HELD_TOKEN) => EXIT_CYCLE_REINJECT_HELD,
         Err(e) if e.starts_with(CYCLE_SKIPPED_TOKEN) => EXIT_CYCLE_SKIPPED,
         Err(e) if e.starts_with(CYCLE_BUSY_TOKEN) => EXIT_CYCLE_BUSY,
+        Err(e) if e.starts_with(CYCLE_HELD_TOKEN) => EXIT_CYCLE_HELD,
         Err(e) if e.starts_with(VERIFIER_COLLISION_TOKEN) => EXIT_VERIFIER_COLLISION,
         Err(e) if e.starts_with(VERIFIER_UNRESOLVED_TOKEN) => EXIT_VERIFIER_UNRESOLVED,
         // ★(B-360 R2) a write of the cycle has an unknown outcome (it may still land): stop, and do not let it read as 1
@@ -4962,6 +4981,72 @@ fn gate_hold_message(sid: u64, hit: &cys::inject_guard::GateHit, stage: &str) ->
 /// 데몬은 토큰 일치 ∧ pane 무귀속일 때만 오너로 본다(handlers caller_is_owner) — 좌석 안 프로세스는
 /// 이 env 를 가져도 오너가 되지 않는다.
 const ENV_OWNER_TOKEN: &str = "CYS_OWNER_TOKEN";
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · 순수) 역할 전용 저장 확인 목록 — 그 역할만 쓰는 파일이라 남의 저장이 문을 열지 못한다(B2).
+/// cso = `<팩>/round/CSO_TODO.md` · master(깃발 켬) = `<팩>/round/MASTER_TODO.md`·`SESSION_STATE.md`(둘 중 하나만 바뀌어도 통과 — 종전 ANY-match) ·
+/// 그 밖(ceo·워커·master 깃발 끔) = None(종전 목록). `<cwd>/_round/SESSION_STATE.md` 는 넣지 않는다(한 폴더 편성의 master·cso 가 같이 쓴다).
+fn role_save_files(role_name: &str, pack_round: &std::path::Path, master_on: bool) -> Option<Vec<String>> {
+    let names: &[&str] = match role_name {
+        "cso" => &["CSO_TODO.md"],
+        "master" if master_on => &["MASTER_TODO.md", "SESSION_STATE.md"],
+        _ => return None,
+    };
+    Some(names.iter().map(|n| pack_round.join(n).to_string_lossy().into_owned()).collect())
+}
+
+/// `CYS_CYCLE_ROLE_SAVE_MASTER`(순수) — 환경값 `0` 또는 `~/.cys/policy.json` 의 같은 이름이 0·"0"·false 면 끔 · 그 밖 켬(데몬 knobs 와 같은 규칙).
+fn role_save_master_enabled_from(env: Option<&str>, policy_text: &str) -> bool {
+    knob_on_unless_zero("CYS_CYCLE_ROLE_SAVE_MASTER", env, policy_text)
+}
+
+/// 끄는 값(환경값 0 · policy 0/"0"/false)만 받는 깃발(순수).
+fn knob_on_unless_zero(name: &str, env: Option<&str>, policy_text: &str) -> bool {
+    if env.is_some_and(|e| e.trim() == "0") {
+        return false;
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    !v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Bool(b) => !*b,
+        Value::String(s) => s.trim() == "0",
+        _ => false,
+    })
+}
+
+/// 켜는 값(환경값 1 · policy 1/"1"/true)만 받는 깃발(순수 · 데몬 knobs `on_only_if_one_from` 과 같은 규칙) — 환경값이 있으면 그것이 정한다.
+fn knob_on_only_if_one(name: &str, env: Option<&str>, policy_text: &str) -> bool {
+    if let Some(e) = env.map(str::trim).filter(|e| !e.is_empty()) {
+        return e == "1";
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(1.0),
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim() == "1",
+        _ => false,
+    })
+}
+
+/// `CYS_CYCLE_GATE`(CLI 판 · 데몬 knobs 와 같은 규칙 — **기본 끔 · 1 만 켬** · VERIFY-CDL-1 M1).
+fn cycle_gate_enabled_cli() -> bool {
+    knob_on_only_if_one(
+        "CYS_CYCLE_GATE",
+        std::env::var("CYS_CYCLE_GATE").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
+}
+
+fn role_save_master_enabled() -> bool {
+    role_save_master_enabled_from(
+        std::env::var("CYS_CYCLE_ROLE_SAVE_MASTER").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-H) 관문 답의 글 — 데몬이 `text` 를 실었으면 그것(보증인 깃발에 따라 다르다) · 아니면 옛 글.
+fn gate_text_or(r: &Value, fallback: &str) -> String {
+    r["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(fallback).to_string()
+}
 
 fn with_owner_token_from(mut params: Value, token: Option<&str>) -> Value {
     if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -26312,7 +26397,17 @@ fn resolve_role_or_surface(
 /// cycle-agent가 대상 surface를 quiescing(=채널 inbox 주입 보류)으로 마킹/해제한다(§2.2 S5).
 /// clear 직전 on, resume 후(또는 실패해도) off로 호출해 clear·복원 구간의 채널 주입을 봉한다.
 fn set_surface_quiescing(sid: u64, on: bool) -> Result<(), String> {
-    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ())
+    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ()).map_err(quiesce_gate_err)
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문의 거부(held_human·held_unjudged)를 96(「지금은 아님」)으로 —
+/// 그 밖 오류는 그대로(종전 끝 코드).
+fn quiesce_gate_err(e: String) -> String {
+    if e.contains("held_human") || e.contains("held_unjudged") {
+        format!("{CYCLE_HELD_TOKEN} 비우기 직전 관문 — {e}")
+    } else {
+        e
+    }
 }
 
 /// ★(0.14.42 · RR1-ROLE-1) 사이클 표지 끔이 싣는 결과 — 데몬 clear 가드는 이것으로 '사이클 끝'을 판정한다(추측하지 않는다).
@@ -27112,6 +27207,9 @@ fn cycle_cleared_reinject_err(e: String, sid: u64, role: &str) -> String {
 struct CycleClaim {
     sid: u64,
     held: bool,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의 자체가 실패했다(RPC 오류) — 우선 좌석 대상이면
+    /// 부르는 쪽이 진행하지 않는다(관문 없이 가는 길을 남기지 않는다). 모르는 답(구 데몬)은 실패가 아니다.
+    query_failed: bool,
 }
 
 impl CycleClaim {
@@ -27129,9 +27227,17 @@ impl CycleClaim {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[cycle 0/7] 단일 비행 점유 질의 불가({e}) — 종전처럼 진행한다(중복 집행 차단만 빠진다)");
-                    return Ok(CycleClaim { sid, held: false });
+                    return Ok(CycleClaim { sid, held: false, query_failed: true });
                 }
             };
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 96(데몬이 다시 본다 · 답 글은 데몬이 싣는다).
+            if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+                let tail = gate_text_or(&r, "다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다");
+                return Err(format!(
+                    "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(사람과 대화 중이거나 판정이 서지 않았다). 저장 지시·clear \
+                     송신 0건 · {tail}"
+                ));
+            }
             return match r["claim"].as_str() {
                 Some("busy") => {
                     let now = std::time::Instant::now();
@@ -27162,13 +27268,21 @@ impl CycleClaim {
                         },
                     ))
                 }
+                Some("stale") if r["gate"].as_str() == Some("self_sync_denied") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 는 이 1콜을 낸 좌석 자신이다(관문 self_sync_denied) — 자기 순환은 동기 1콜이 아니라 \
+                     맡김(--detach)으로만 한다(저장 지시·clear 송신 0건)"
+                )),
+                Some("stale") if r["gate"].as_str() == Some("no_live_fire") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 \
+                     때만 맡긴다(저장 지시·clear 송신 0건)"
+                )),
                 Some("stale") => Err(format!(
                     "{CYCLE_SKIPPED_TOKEN} 통보 {} 뒤 surface:{sid} 의 사이클이 이미 끝났다 — 같은 통보를 다시 집행하지 않는다(저장 지시·clear \
                      송신 0건 · 재집행 금지)",
                     fire.unwrap_or("-"),
                 )),
-                Some("claimed") => Ok(CycleClaim { sid, held: true }),
-                _ => Ok(CycleClaim { sid, held: false }),
+                Some("claimed") => Ok(CycleClaim { sid, held: true, query_failed: false }),
+                _ => Ok(CycleClaim { sid, held: false, query_failed: false }),
             };
         }
     }
@@ -27180,6 +27294,11 @@ impl Drop for CycleClaim {
             let _ = request("surface.cycle_claim", json!({"surface_id": self.sid, "release": true}));
         }
     }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문 대상 우선 좌석(데몬 `cycle_jobs::CYCLE_PRIORITY_ROLES` 와 같은 셋).
+fn cycle_gate_priority_role(role: &str) -> bool {
+    matches!(role, "master" | "ceo" | "cso")
 }
 
 /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 검증자 좌석 주입 직렬화(`surface.inject_lock`). 비동기 사이클(`--detach` · 데몬 동시 상한 5 = 일반 2 + 우선 3)이
@@ -27195,7 +27314,8 @@ struct InjectLock {
 impl InjectLock {
     fn acquire(sid: u64, deadline: std::time::Instant) -> Self {
         loop {
-            match request("surface.inject_lock", json!({"surface_id": sid})) {
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · T2) 데몬 발 작업 자식은 오너 토큰을 싣는다 — 부서 인가표에서 잠금이 조용히 빠지지 않게.
+            match request("surface.inject_lock", with_owner_token(json!({"surface_id": sid}))) {
                 Ok(r) if r["lock"].as_str() == Some("locked") => return InjectLock { sid, held: true },
                 Ok(r) if r["lock"].as_str() == Some("busy") && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -27209,7 +27329,7 @@ impl InjectLock {
 impl Drop for InjectLock {
     fn drop(&mut self) {
         if self.held {
-            let _ = request("surface.inject_lock", json!({"surface_id": self.sid, "release": true}));
+            let _ = request("surface.inject_lock", with_owner_token(json!({"surface_id": self.sid, "release": true})));
         }
     }
 }
@@ -27220,6 +27340,9 @@ struct CycleReserve {
     path: Option<std::path::PathBuf>,
     kept: bool,
     facts: Option<cys::mission_gate::ReserveFacts>,
+    /// ★1.1.24(설계 5-E) /clear 직전 좌석이 쥔 대화(예약 파일 쓰기 성패와 무관) · 결속 창의 관측.
+    seat_from: Option<String>,
+    seat_seen: SeatConvSeen,
 }
 
 impl CycleReserve {
@@ -27232,16 +27355,17 @@ impl CycleReserve {
             .and_then(|v| v["daemon_epoch"].as_f64());
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
-        let from_conversation = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten());
+        let from_conversation = seat_conversation_probe(sid);
+        let seat_from = from_conversation.clone();
         let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation, to_conversation: None };
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         match cys::atomic_write_json(&path, &facts) {
-            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts) },
+            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts), seat_from, seat_seen: SeatConvSeen::Unread },
             Err(e) => {
                 eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
-                Self { path: None, kept: false, facts: None }
+                Self { path: None, kept: false, facts: None, seat_from, seat_seen: SeatConvSeen::Unread }
             }
         }
     }
@@ -27254,31 +27378,53 @@ impl CycleReserve {
     /// 짧게 기다려 `to_conversation` 을 적는다. 훅은 이 결속이 있는 예약으로만 따라간다(결속 = 기계 순환이 만든 바로 그 전이의 독립 증거 ·
     /// 대장·예약 쓰기 실패가 겹쳐도 뒤 사람 /clear 대화로 번지지 않음). 못 보거나 못 적으면 예약을 지운다(거짓 거절 쪽).
     fn bind_arrival(&mut self, sid: u64) {
-        let (Some(p), Some(f), true) = (self.path.clone(), self.facts.clone(), self.kept) else { return };
-        let from = f.from_conversation.clone();
+        // 깃발 0 = 예약 파일이 없으면 종전처럼 아무것도 보지 않는다(1.1.23 그대로 · master#0a67bddd).
+        if !self.kept || (self.path.is_none() && !cycle_gate_enabled_cli()) {
+            return;
+        }
+        let from = self.seat_from.clone();
+        let bind_secs = cycle_reserve_bind_secs();
         // ★(codex A-5R MAJOR 1) 상한은 **벽시계**로 지킨다 — 관측(identify·surface.list RPC)은 따로 도는 스레드에서 하고, 여기서는 채널을 상한까지만 기다린다
         //   (RPC 가 무응답 상한 40초·무제한으로 걸려도 재주입·quiescing 해제가 늦지 않게 · 남은 스레드는 결과를 버린다).
-        let to = from.clone().and_then(|from| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS);
+        // ★1.1.24(설계 5-E) 읽을 때마다 보낸다 — 같은 대화를 한 번이라도 읽었는가(80) 와 한 번도 못 읽었는가(81) 를 가른다.
+        let mut seen = SeatConvSeen::Unread;
+        if let Some(from) = from.clone() {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(bind_secs);
+            let from_t = from.clone();
             std::thread::spawn(move || {
                 while std::time::Instant::now() < deadline {
-                    if let Some(c) = restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten()) {
-                        if c != from {
-                            let _ = tx.send(c);
+                    if let Some(c) = seat_conversation_probe(sid) {
+                        let moved = c != from_t;
+                        if tx.send(c).is_err() || moved {
                             return;
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             });
-            rx.recv_timeout(std::time::Duration::from_secs(CYCLE_RESERVE_BIND_SECS)).ok()
-        });
+            while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(c) if c != from => {
+                        seen = SeatConvSeen::Moved(c);
+                        break;
+                    }
+                    Ok(_) => seen = SeatConvSeen::Same,
+                    Err(_) => break,
+                }
+            }
+        }
+        self.seat_seen = seen.clone();
+        let (Some(p), Some(f)) = (self.path.clone(), self.facts.clone()) else { return };
+        let to = match seen {
+            SeatConvSeen::Moved(c) => Some(c),
+            _ => None,
+        };
         let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
         if !bound {
             let removed = std::fs::remove_file(&p).is_ok() || !p.exists();
             eprintln!(
-                "[cycle] 순환 예약 도착 대화 결속 못 함({CYCLE_RESERVE_BIND_SECS}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
+                "[cycle] 순환 예약 도착 대화 결속 못 함({bind_secs}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
                 if removed { "예약 삭제" } else { "예약 삭제 실패 · 파일 남음" } // ★(codex A-5R MINOR) 고지 = 실제 상태
             );
             self.path = None;
@@ -27288,6 +27434,59 @@ impl CycleReserve {
 
 /// ★(codex A-4R MAJOR 1) /clear 뒤 새 대화 임대가 서기를 기다리는 상한(초) — 실측 follow 6~8초.
 const CYCLE_RESERVE_BIND_SECS: u64 = 20;
+
+/// 시험 전용 — 좌석 대화 읽기 대본(차례로 답 · 마지막 값 되풀이). None = 실제 판독.
+#[cfg(test)]
+static SEAT_CONV_TEST_SCRIPT: std::sync::Mutex<Option<std::collections::VecDeque<Option<String>>>> = std::sync::Mutex::new(None);
+
+/// 좌석 `sid` 가 지금 쥔 대화(못 읽음 = None) — 순환 예약의 앞 값 · 결속의 뒤 값이 같은 판독을 쓴다.
+fn seat_conversation_probe(sid: u64) -> Option<String> {
+    #[cfg(test)]
+    {
+        let mut g = SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.as_mut() {
+            return if q.len() > 1 { q.pop_front().flatten() } else { q.front().cloned().flatten() };
+        }
+    }
+    restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten())
+}
+
+/// 결속 대기 상한(시험은 clear 확인 창 덮개를 같이 쓴다 — 제품 값 무변경).
+fn cycle_reserve_bind_secs() -> u64 {
+    #[cfg(test)]
+    {
+        let o = CLEAR_VERIFY_SECS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if o != 0 {
+            return o.min(CYCLE_RESERVE_BIND_SECS);
+        }
+    }
+    CYCLE_RESERVE_BIND_SECS
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E) /clear 뒤 좌석이 쥔 대화의 관측.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeatConvSeen {
+    /// 창 안에 한 번도 못 읽음(또는 결속을 돌리지 않음).
+    Unread,
+    /// 읽었고 앞 값과 같았다.
+    Same,
+    /// 앞 값과 다른 대화를 읽었다.
+    Moved(String),
+}
+
+/// 6단계 실효 판정(순수) — 상태줄 앞 값이 있으면 그것(지금 그대로 · 좌석 대화는 보지 않음) · 없으면 좌석이 쥔 대화(앞 = /clear 직전 · 뒤 = 결속 관측).
+/// 못 읽음은 「안 바뀜」 이 아니다 = 측정 불능(81 · 화면 유휴 재주입) 쪽.
+/// ★(master#0a67bddd · 설계 D5 와 다름) 둘째 증거는 `CYS_CYCLE_GATE` 뒤 — 깃발 0 = 1.1.23 그대로(상태줄 없으면 81).
+fn clear_effect_with_seat(gate_on: bool, status_pre: Option<&str>, status_post: Option<&str>, seat_from: Option<&str>, seat: &SeatConvSeen) -> (ClearEffect, &'static str) {
+    if status_pre.is_some() || !gate_on {
+        return (clear_effect_verdict(status_pre, status_post), "session_file 교체");
+    }
+    match (seat_from, seat) {
+        (Some(_), SeatConvSeen::Moved(_)) => (ClearEffect::Verified, "좌석 대화 교체"),
+        (Some(_), SeatConvSeen::Same) => (ClearEffect::Unverified, "좌석 대화 교체"),
+        _ => (clear_effect_verdict(None, None), "session_file 교체"),
+    }
+}
 
 impl Drop for CycleReserve {
     fn drop(&mut self) {
@@ -27328,6 +27527,12 @@ fn run_cycle_agent(
         let budget = CycleBudget::new(timeout);
         // ★(0.14.42 · clear 가드 v3) 0단계 — 사이클 단일 비행 점유(저장 지시 전 · 송신 0건에서 건너뛴다). 끝날 때(모든 경로) 놓는다.
         let _claim = CycleClaim::acquire(sid, fire.as_deref(), budget.claim_wait)?;
+        // (VERIFY-CDL-1 m1 ①) 깃발 끔 = 1.1.23(경고 뒤 진행) — 멈춤은 깃발 켬에서만.
+        if _claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli() {
+            return Err(format!(
+                "surface:{sid}({role_name}) 우선 좌석인데 점유 질의(관문)가 실패했다 — 관문 없이 비우지 않는다(저장 지시·clear 송신 0건 · 데몬 상태를 확인하고 다시)"
+            ));
+        }
         // clear 명령 선확정 — 저장만 시키고 clear 못하는 어정쩡한 상태 방지
         let agent = entry["agent"].as_str().map(String::from);
         let spec = cycle_spec_or_explicit_clear(
@@ -27426,8 +27631,15 @@ fn run_cycle_agent(
         let cwd_round = std::path::PathBuf::from(format!("{cwd}/_round"));
         let pack_round = cys::pack::pack_dir().join("round");
         let role_todo = format!("{}_TODO.md", role_name.to_uppercase().replace('-', "_"));
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9) 역할 전용 저장 목록 — cso = 자기 TODO 하나(깃발 없음) ·
+        //   master = 팩 MASTER_TODO·SESSION_STATE(CYS_CYCLE_ROLE_SAVE_MASTER=0 이면 아래 종전 목록 · R12). 호출자가 --save-file 을 주면 그것이 이긴다.
+        //   ★(master#e39700e4) CYS_CYCLE_GATE=0 이면 역할 전용 목록도 쓰지 않는다(1.1.23 그대로) — cso 복원이 <cwd>/_round/SESSION_STATE.md 를 읽어서
+        //   (아래 resume 줄 `let ss = if role.starts_with("cso") … cwd_round.join("SESSION_STATE.md")`) 깃발 0 에서 그 파일을 저장 검사에서 빼면 해가 없다고 할 수 없다.
+        let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli());
         let files: Vec<String> = if !save_files.is_empty() {
             save_files
+        } else if let Some(v) = role_files {
+            v
         } else {
             // 기본 탐지: <cwd>/_round 전체 + pack/round의 '대상 역할 소유분'만 — 절대지침이
             // todo·SESSION_STATE 정본을 pack/round로 통일했으므로(앵커5·6) 거기 저장분도
@@ -27779,8 +27991,17 @@ fn run_cycle_agent(
             // 6) 실효를 먼저 확인한다. 키 송신만으로는 디렉티브·RESUME 재주입 자격이 없다.
             let clear_verify_window = clear_verify_secs();
             eprintln!("[cycle 6/7] clear 실효 확인 (statusline session_file 교체, 최대 {clear_verify_window}s)");
+            let mut seat_basis = false;
             let effect = match pre_session_file.as_deref() {
-                None => clear_effect_verdict(None, None),
+                // ★1.1.24(설계 5-E · C1 · 깃발 뒤 master#0a67bddd) 상태줄 앞 값이 없으면 좌석이 쥔 대화(결속 관측)를 둘째 증거로.
+                None => {
+                    let (v, basis) = clear_effect_with_seat(cycle_gate_enabled_cli(), None, None, reserve.seat_from.as_deref(), &reserve.seat_seen);
+                    if v != ClearEffect::Unmeasurable {
+                        seat_basis = true;
+                        eprintln!("[cycle 6/7] 상태줄 없음 — {basis} 로 판정: {}", if v == ClearEffect::Verified { "비워짐 확인" } else { "교체 관측 안 됨" });
+                    }
+                    v
+                }
                 Some(pre) => {
                     let deadline = budget.post_clear(clear_verify_window);
                     loop {
@@ -27856,9 +28077,10 @@ fn run_cycle_agent(
                     // 가드는 이 통보를 풀지 않는다(같은 --fire 재집행 · autopilot 재시도 가능) — 늦게 발효한 clear 는 재주입이 없으므로
                     // 재집행이 지침·재개 포인터를 넣는다.
                     outcome = CycleOutcome::NotCleared;
+                    let (window, what) = if seat_basis { (cycle_reserve_bind_secs(), "좌석 대화") } else { (clear_verify_window, "session_file") };
                     Err(format!(
-                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {clear_verify_window}s 안에 \
-                         session_file 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
+                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {window}s 안에 \
+                         {what} 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
                          중이었다면 /clear 가 대기 메시지로 들어갔을 수 있다). \
                          디렉티브·RESUME 을 재주입하지 않았다. 성공으로 읽지 마라"
                     ))
@@ -52355,6 +52577,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             (VERIFIER_UNRESOLVED_TOKEN, EXIT_VERIFIER_UNRESOLVED),
             (CYCLE_SKIPPED_TOKEN, EXIT_CYCLE_SKIPPED),
             (CYCLE_BUSY_TOKEN, EXIT_CYCLE_BUSY),
+            (CYCLE_HELD_TOKEN, EXIT_CYCLE_HELD),
             (token, code),
         ];
         for &(prefix, expected) in &contracts {
@@ -52390,6 +52613,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             EXIT_CYCLE_SKIPPED,
             EXIT_CYCLE_BUSY,
             EXIT_CYCLE_DETACHED,
+            EXIT_CYCLE_HELD,
         ] {
             assert!(doc.contains(&format!("{code}=")), "help 에 exit {code} 설명 없음");
         }
@@ -52822,7 +53046,16 @@ Check the spelling of the name, or if a path was included, verify that the path 
             .expect("BUSY_RC 정수");
         assert_eq!(busy, EXIT_CYCLE_BUSY);
         assert!(![EXIT_CYCLE_TARGET_BUSY, EXIT_CYCLE_HUMAN_DRAFT, EXIT_CYCLE_REINJECT_HELD, EXIT_CYCLE_SKIPPED].contains(&EXIT_CYCLE_BUSY));
-        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC):"), "autopilot 이 rc 87·88 을 따로 받지 않는다");
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 622e391bd) 96(관문 held)도 같은 「실패 아님 · 레인 안 잠금」 갈래에 든다.
+        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):"), "autopilot 이 rc 87·88·96 을 따로 받지 않는다");
+        let held: i32 = autopilot
+            .lines()
+            .find_map(|line| line.strip_prefix("GATE_HELD_RC = "))
+            .expect("파이썬 GATE_HELD_RC 줄")
+            .trim()
+            .parse()
+            .expect("GATE_HELD_RC 정수");
+        assert_eq!(held, EXIT_CYCLE_HELD);
     }
 
     #[test]
@@ -53535,7 +53768,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "claim": verdict, "holder_pid": 4242})
+                        // ★1.1.24 「답+덧칸」 꼴(`busy+held_human`) = 관문의 덧칸 gate 를 싣는다.
+                        let (claim, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(c, g)| (c, Some(g)));
+                        json!({"surface_id": 7, "claim": claim, "holder_pid": 4242, "gate": gate})
                     }
                     // ★(V42R-1) 비동기 접수 — 검체가 CYS_TEST_FAKE_DETACH 로 답을 고른다("method_not_found" = 구 데몬).
                     "surface.cycle_detach" => {
@@ -53545,8 +53780,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "detach": verdict, "job": 5, "state": "running", "position": 0, "rc": 1,
-                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2"})
+                        let (detach, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(d, g)| (d, Some(g)));
+                        json!({"surface_id": 7, "detach": detach, "job": 5, "state": "running", "position": 0, "rc": 1,
+                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2", "gate": gate})
                     }
                     _ => json!({"ok": true}),
                 };
@@ -53713,6 +53949,57 @@ Check the spelling of the name, or if a path was included, verify that the path 
         }
     }
 
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의(관문)가 실패하면 우선 좌석(master·ceo·cso)
+    /// 대상은 진행하지 않는다 — 판정 셋은 데몬 CYCLE_PRIORITY_ROLES 와 같다(진리표) · 우선 좌석이 아닌 좌석(이 고정물 = worker)은
+    /// 종전처럼 진행한다(질의 실패가 워커 순환을 막지 않는다). master 고정물 끝에서 끝 갈래는 아직 없다(HANDOFF).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_claim_query_failure_stops_only_priority_seats() {
+        assert!(cycle_gate_priority_role("master") && cycle_gate_priority_role("ceo") && cycle_gate_priority_role("cso"));
+        assert!(!cycle_gate_priority_role("worker") && !cycle_gate_priority_role("worker-2") && !cycle_gate_priority_role(""));
+        let daemon_src = include_str!("cysd/cycle_jobs.rs");
+        assert!(daemon_src.contains(r#"pub const CYCLE_PRIORITY_ROLES: [&str; 3] = ["master", "ceo", "cso"];"#), "데몬 셋과 갈렸다");
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CYS_TEST_FAKE_CLAIM", "method_not_found");
+        let (_exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+        std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+        assert!(calls.iter().any(|(m, _)| m == "surface.send_text"), "워커 좌석은 질의 실패에도 종전처럼 진행: {calls:?}");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 두 번째 관문 거부 → 96 · 그 밖 오류는 그대로.
+    #[test]
+    fn quiesce_gate_err_maps_held_to_96() {
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_human: cycle gate".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_unjudged: x".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(quiesce_gate_err("acl_denied: x".into()), "acl_denied: x");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 관문의 덧칸 gate — held_human·held_unjudged = 96(「지금은 아님」 ·
+    /// `--fire` 가 있어도 기다리지 않는다) · no_live_fire = 87 · 덧칸 없는 busy 는 종전 88. 어느 갈래도 저장 지시·clear·표지 송신 0건.
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_gate_held_exits_96_without_sending() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (verdict, want) in [
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("busy+held_unjudged", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
+            ("busy", EXIT_CYCLE_BUSY),
+        ] {
+            std::env::set_var("CYS_TEST_FAKE_CLAIM", verdict);
+            let (exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+            std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+            assert_eq!(exit, want, "{verdict}");
+            let sent = calls
+                .iter()
+                .filter(|(m, _)| m == "surface.send_text" || m == "surface.send_key" || m == "surface.quiesce")
+                .count();
+            assert_eq!(sent, 0, "{verdict}: 송신 {calls:?}");
+        }
+        assert_eq!(cycle_agent_exit(&Err(format!("{CYCLE_HELD_TOKEN} x"))), 96);
+        assert_ne!(EXIT_CYCLE_HELD, cys::EXIT_RESTORE_IN_PROGRESS, "launch-agent 의 95 와 겹치지 않는다");
+    }
+
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) `--detach` 는 **접수만** 한다 — 사전검사(대상 해소 · 호출자==검증자) 뒤 `surface.cycle_detach`
     /// 한 번 · 저장 지시·clear·표지·점유 송신 0건 · 곧바로 돌아온다(89 접수 · 87 끝난 통보/내 집행 반복 · 88 진행 중). 구 데몬(RPC 없음)은
     /// 동기 1콜로 **자동 전환하지 않는다**(rc 1 · 송신 0건 — 요청자의 도구 시한이 짧으면 clear 뒤·재주입 전에 끊길 수 있다 · ③).
@@ -53728,6 +54015,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
             ("repeat", EXIT_CYCLE_SKIPPED),
             ("busy", EXIT_CYCLE_BUSY),
             ("method_not_found", 1),
+            // ★1.1.24(설계 5.7판 5-A) 자기 맡김의 접수 판정 덧칸 — held = 96 · no_live_fire = 87(작업 0)
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
         ] {
             let fixture = D16CycleFixture::new();
             let rows = json!([{
@@ -53996,6 +54286,49 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert_eq!(counts.1, 1);
         assert_eq!(counts.2, 0, "claude 훅 선언과 실제 등록이 있으면 디렉티브 생략");
         assert_eq!(counts.3, 2, "authoritative는 저장 지시·RESUME 각 1건");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E · §6-3 C1·C2·C4) 상태줄 앞 값이 없을 때 둘째 증거 = 좌석이 쥔 대화.
+    /// C1 바뀜 = 비워짐 확인 0(재주입 · 고치기 전 81) · C4 앞 값만 있고 그대로 = 80(재주입 0) · C2 둘 다 없음 = 81 그대로.
+    /// 실패 방향: 붉어지면 상태줄 없는 기기(윈)의 모든 순환이 다시 81(실효 미확인) 이 된다(C1) · 안 바뀐 대화를 비워짐으로 읽는다(C4).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_clear_effect_falls_back_to_seat_conversation() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_gate = std::env::var_os("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "1"); // 깃발 기본 끔(VERIFY-CDL-1 M1) — 켬 갈래를 잰다
+        let run = |script: Option<Vec<Option<&str>>>| {
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) =
+                script.map(|v| v.into_iter().map(|x| x.map(String::from)).collect());
+            let r = d16_cycle_fixture_scenario(vec![(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0)], vec!["S1"], false, false);
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            r
+        };
+        // C1 — 앞 값 A(예약 쓸 때) · 비운 뒤 B
+        let (exit, calls) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        assert_eq!(exit, 0, "C1 좌석 대화가 바뀌었는데 비워짐 확인이 아니다");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 1, "C1 RESUME 재주입 1건");
+        // C4 — 앞 값 A · 뒤도 A
+        let (exit, calls) = run(Some(vec![Some("A")]));
+        assert_eq!(exit, 80, "C4 좌석 대화가 안 바뀌었으면 80");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 0, "C4 재주입 0");
+        // C2 — 앞 값 없음(좌석 대화 못 읽음)
+        let (exit, _) = run(Some(vec![None]));
+        assert_eq!(exit, 81, "C2 둘 다 없으면 81 그대로");
+        // 앞 값은 있었으나 뒤에 한 번도 못 읽음 = 모름(81 쪽 · 80 이 아니다 — 못 읽음을 「안 바뀜」 으로 읽지 않는다)
+        let (exit, _) = run(Some(vec![Some("A"), None]));
+        assert_eq!(exit, 81, "뒤 값을 못 읽었는데 81 이 아니다");
+        // 깃발 0(master#0a67bddd) — C1 꼴이어도 81 그대로(1.1.23)
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        let (exit0, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        std::env::remove_var("CYS_CYCLE_GATE"); // 기본(끔)
+        let (exit_default, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        match prev_gate {
+            Some(v) => std::env::set_var("CYS_CYCLE_GATE", v),
+            None => std::env::remove_var("CYS_CYCLE_GATE"),
+        }
+        assert_eq!(exit0, 81, "깃발 0 인데 좌석 대화로 실효를 판정했다(1.1.23 과 다름)");
+        assert_eq!(exit_default, 81, "깃발 기본(끔)인데 좌석 대화로 실효를 판정했다");
     }
 
     /// 좌석별 미등록·읽기 실패·파싱 실패는 공용 설정의 등록 사실로 덮지 않는다.
@@ -63889,5 +64222,69 @@ mod hook_stale_tests {
         assert_eq!(take_hook_at().as_deref(), Some("123"));
         assert!(std::env::var_os("CYS_HOOK_AT").is_none(), "읽은 뒤에도 남았다");
         assert_eq!(take_hook_at(), None);
+    }
+}
+
+#[cfg(test)]
+mod role_save_tests {
+    use super::*;
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · F2·F3·F4 목록 몫) 역할 전용 저장 목록 — cso = 자기 TODO 하나 ·
+    /// master(깃발 켬) = 팩 MASTER_TODO·SESSION_STATE · 깃발 끔·ceo·워커 = None(종전 목록) · `<cwd>/_round` 갈래는 어느 쪽에도 없다.
+    /// 고치기 전 = 역할 전용 목록이 없어 cso 목록에 `<cwd>/_round/SESSION_STATE.md` 가 들어 남의 저장이 문을 열었다(VERIFY 실험 B · 붉음).
+    #[test]
+    fn role_save_list_cso_master_and_flag() {
+        let pr = std::path::Path::new("/p/round");
+        assert_eq!(role_save_files("cso", pr, true), Some(vec!["/p/round/CSO_TODO.md".to_string()]));
+        assert_eq!(role_save_files("cso", pr, false), Some(vec!["/p/round/CSO_TODO.md".to_string()]), "cso 는 깃발 없이");
+        assert_eq!(
+            role_save_files("master", pr, true),
+            Some(vec!["/p/round/MASTER_TODO.md".to_string(), "/p/round/SESSION_STATE.md".to_string()])
+        );
+        assert_eq!(role_save_files("master", pr, false), None, "깃발 끔 = 종전 목록(R12)");
+        assert_eq!(role_save_files("ceo", pr, true), None);
+        assert_eq!(role_save_files("worker-2", pr, true), None);
+        for r in ["cso", "master"] {
+            assert!(role_save_files(r, pr, true).unwrap().iter().all(|f| !f.contains("_round")), "{r}");
+        }
+    }
+
+    /// 깃발 규칙 — 환경값 0 · policy 0/"0"/false = 끔 · 그 밖(없음·1·2·깨진 파일) = 켬.
+    #[test]
+    fn role_save_master_flag_rules() {
+        assert!(role_save_master_enabled_from(None, ""));
+        assert!(!role_save_master_enabled_from(Some(" 0 "), ""));
+        assert!(role_save_master_enabled_from(Some("1"), ""));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 0}"#));
+        assert!(!role_save_master_enabled_from(None, "\u{feff}{\"CYS_CYCLE_ROLE_SAVE_MASTER\": \"0\"}"));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": false}"#));
+        assert!(role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 2}"#));
+        assert!(role_save_master_enabled_from(None, "{깨짐"));
+    }
+
+    /// master#e39700e4 — CYS_CYCLE_GATE=0 이면 역할 전용 목록을 안 쓴다(1.1.23 목록) · 깃발 규칙은 같은 함수.
+    fn src_has_query_failed_gate() -> bool {
+        include_str!("cys.rs").contains("_claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli()")
+    }
+
+    #[test]
+    fn gate_knob_cli_rules() {
+        // (VERIFY-CDL-1 M1) 기본 끔 · 1 만 켬 · 환경값이 정한다
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, ""), "기본 끔");
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", Some("1"), ""));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", Some("2"), "") && !knob_on_only_if_one("CYS_CYCLE_GATE", Some("0"), r#"{"CYS_CYCLE_GATE": 1}"#));
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_GATE": "1"}"#));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 1}"#), "다른 깃발 값을 읽었다");
+        assert!(src_has_query_failed_gate(), "점유 질의 실패 멈춤이 깃발 뒤에 없다(m1 ①)");
+        let src = include_str!("cys.rs");
+        assert!(src.contains("role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli())"), "저장 목록이 관문 깃발 뒤에 없다");
+    }
+
+    /// 관문 답 글 — 데몬이 실은 text 가 이긴다 · 없으면 옛 글(옛 데몬).
+    #[test]
+    fn gate_text_prefers_daemon_text() {
+        assert_eq!(gate_text_or(&json!({"text": "한 고비 끝난 뒤 다시 맡겨라"}), "옛"), "한 고비 끝난 뒤 다시 맡겨라");
+        assert_eq!(gate_text_or(&json!({"text": " "}), "옛"), "옛");
+        assert_eq!(gate_text_or(&json!({}), "옛"), "옛");
     }
 }

@@ -897,6 +897,48 @@ pub(crate) mod clear_guard {
             Out { notes, verdict }
         }
 
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2) ㉠㉡) 「지금도 문턱 위」 — 축별 가장 최근 관측 가운데 하나라도 그
+        /// 관측의 기본 문턱 이상인가. 관측이 없으면 None(모름 — 관문은 살아 있는 통보로 치지 않는다 = 늦어짐 쪽). 읽기 전용 · 판정 무변경.
+        pub fn above_base_now(&self) -> Option<bool> {
+            let mut seen = false;
+            for o in self.last_obs.iter().flatten() {
+                seen = true;
+                if o.pct >= o.base {
+                    return Some(true);
+                }
+            }
+            seen.then_some(false)
+        }
+
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 가장자리 위 — 축별 가장 최근 관측 가운데 하나라도 그 창의 S(`stop_cap`)
+        /// 이상인가. 그때 관문의 조용함 창은 600초가 아니라 180초다. 관측 없음 = false(600초 = 늦어짐 쪽).
+        pub fn above_edge_now(&self) -> bool {
+            self.last_obs.iter().flatten().any(|o| o.pct >= stop_cap(o.window))
+        }
+
+        /// 시험 전용 — 축 하나의 가장 최근 관측을 심는다(관문 시험이 「지금도 문턱 위」 를 세운다).
+        #[cfg(test)]
+        pub fn test_set_last_obs(&mut self, axis: usize, pct: u8, base: u8) {
+            self.last_obs[axis] = Some(LastObs { scope: 0, pct, window: None, base, at: 0.0 });
+        }
+
+        /// 시험 전용 — 풀리지 않은 통보 하나를 심는다(보증인 시험이 통보 시각 `at`(데몬 단조)을 세운다).
+        #[cfg(test)]
+        pub fn test_set_fire(&mut self, seq: u64, at: f64) {
+            self.seq = seq;
+            self.fire = Some(FireRec {
+                seq,
+                at,
+                axis: Axis::Measured,
+                cleared: false,
+                evaluated: false,
+                tentative_until: None,
+                scope: 0,
+                notice: Verdict::Quiet,
+                redelivered: false,
+            });
+        }
+
         /// 보류 재판정이 판정할 관측(그 축의 가장 최근 관측) — (범위 지문, 퍼센트). 검체·성질 오라클 전용 조회.
         #[cfg(test)]
         pub fn retry_obs(&self, axis: Axis) -> Option<(u64, u8)> {
@@ -1308,10 +1350,13 @@ pub(crate) fn ctx_guard_claim_ended(daemon: &Daemon, s: &Surface) {
 /// · ★(수정 4회차 · R3V3-1 ②) `edge_run`(연속 가장자리·C 띠 복귀 발화 수 — 성장으로 난 발화가 0 으로) · `clears_24h`(24시간 끝난
 /// cys 사이클 수) · `confirmed_clears_24h`(그중 clear 실효 확인). 막대는 싣지 않는다 — 기본 임계가 역할 오버라이드 파일이라 상태 조회마다 좌석 수만큼 파일을 열게 된다(막대는
 /// `context.threshold`·`context.level_measured` 에 있다).
-pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+/// `gate_on` = 순환 관문 깃발 — 부르는 쪽이 상태 조회마다 한 번 읽어 넘긴다(좌석 수만큼 정책 파일을 열지 않는다). 끔이면 1.1.24 가산 칸이 없다(1.1.23 그대로).
+pub(crate) fn ctx_guard_wire_with(daemon: &Daemon, s: &Surface, gate_on: bool) -> Value {
     use clear_guard::Phase;
     // ★(수정 6회차 V42R-1) 비동기 사이클 작업(`cys cycle-agent --detach`) — 작업 락은 가드 락 전에 따로(중첩 없음).
-    let job = crate::cycle_jobs::seat_job(daemon, s.id);
+    let job = crate::cycle_jobs::seat_job(daemon, s.id, gate_on);
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K) held 기록 · 보증인 상태 · 가정 창 표지 — 각 락은 따로(가드 락 전 · 중첩 없음).
+    let seat_wire = gate_on.then(|| crate::cycle_guarantor::seat_wire(daemon, s));
     // 점유 락과 가드 락은 따로 잡는다(중첩 없음).
     let claim = {
         let c = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1329,7 +1374,7 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         _ => None,
     };
     let (clears_24h, confirmed_24h) = g.cycles_within(now, 86_400.0);
-    json!({
+    let mut row = json!({
         "phase": g.phase.as_str(),
         "fire_id": g.fire.map(|f| crate::handlers::ctx_guard_fire_id(daemon, s.id, f.seq)),
         "awaiting_since": awaiting_since,
@@ -1351,7 +1396,19 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         // ★(통합 minor 정리 · V42R-3) 위 회차·24시간 수가 세어진 시작 = 이 데몬 세대의 기동 시각(epoch) — 가드 상태는 휘발이라 재기동
         //   뒤 0 부터 센다(24시간 수는 min(24시간, 이 시각 뒤)치).
         "counts_since": daemon.started_at,
-    })
+    });
+    if let Some((held, guarantee, window_estimated)) = seat_wire {
+        row["held"] = held;
+        row["guarantee"] = guarantee;
+        row["window_estimated"] = window_estimated;
+    }
+    row
+}
+
+/// 시험 전용 — 깃발을 그 자리에서 읽는 꼴.
+#[cfg(test)]
+pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+    ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())
 }
 
 /// surface별 tail 진행 상태 (수집기 태스크 로컬 — 데몬 상태 오염 없음)
@@ -1843,6 +1900,10 @@ fn collect_for(
     // cycle-agent를 이중 집행한다. payload source:"observed"로 자기보고 발화와 구분.
     // (T2) 창 크기 미확정 유예 안의 추정치는 발화하지 않는다 — 에지 무장 상태도 건드리지 않는다
     //   (유예 뒤 첫 관측·statusline 발화가 같은 에지로 정상 판정한다).
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-B (1)) 보증인의 「참 계기」 재료 — 이 틱이 퍼센트를 냈을 때만 적는다(가드 판정 무변경).
+    if new.ctx_pct.is_some() {
+        *s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner()) = Some(window_estimated);
+    }
     let defer = defer_estimated_threshold(window_estimated, now - state.grace_from);
     state.threshold_deferred = defer && new.ctx_pct.is_some();
     state.deferred_pct = if defer { new.ctx_pct } else { None };
@@ -1875,6 +1936,11 @@ fn reattach_tail(daemon: &Arc<Daemon>, tails: &mut HashMap<u64, TailState>, sid:
         t.deferred_pct = pct;
     }
     t.grace_memo = memo;
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 순환 관문이 꼬리를 그 자리에서 다시 읽도록 경로만 내보낸다(가드 판정 무변경).
+    let seat = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
+    if let Some(s) = seat {
+        *s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.path.clone());
+    }
     tails.insert(sid, t);
 }
 

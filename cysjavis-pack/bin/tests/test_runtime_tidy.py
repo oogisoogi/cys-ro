@@ -7,8 +7,8 @@
   ② 빈 폴더가 남지 않는다(빈 dist-info = pip 가 「이미 깔림」 으로 읽음).
   ③ 반대 표본 — 바뀐·빠진 우리 파일 · RECORD 에 없는 파일 · 해시가 다른 꾸러미 · 우리 파일을 덮은 꾸러미 ·
      node/git 아래는 손대지 않고 봉인이 계속 알린다.
-  ④ 다른 판 pip 가 남긴 파일은 우리 pip 가 온전할 때만 보관한다.
-  ⑤ 중간에 막히면 하나도 안 옮긴다. ⑥ 맥 꼴 트리는 무행동. ⑦ C80 --fix 만 옮기고 보고만 하는 실행은 안 옮긴다.
+  ④ pip 잔재는 공식 배포본과 경로·해시가 같은 것만 보관한다 — 우리 pip 폴더 안의 낯선 파일은 계속 알린다.
+  ⑤ 막히면 사용자 폴더에 반쪽이 없고, 다시 하면 된다 · 어느 단계에서 프로세스가 죽어도 다음 실행이 끝낸다. ⑥ 맥 꼴 트리는 무행동. ⑦ C80 --fix 만 옮기고 보고만 하는 실행은 안 옮긴다.
 
     python3 cysjavis-pack/bin/tests/test_runtime_tidy.py
 """
@@ -95,16 +95,16 @@ class TidyTests(unittest.TestCase):
         self.assertEqual((["demo-1.0"], [], [], 0), (r["moved"], r["stored"], r["skipped"], r["leftovers"]))
         self.assertTrue(self.clean(), self.diff())
         self.assertTrue(os.path.isfile(self.at("demo", "__init__.py")))
-        self.assertTrue(os.path.isfile(self.at("demo", "__pycache__", "__init__.cpython-312.opt-1.pyc")))
+        self.assertFalse(os.path.exists(self.at("demo", "__pycache__")), "확인하지 못한 바이트코드가 사용자 폴더로 갔다")
+        self.assertTrue(os.path.isfile(os.path.join(r["folder"], *(SP + "demo/__pycache__/__init__.cpython-312.opt-1.pyc").split("/"))))
         self.assertTrue(os.path.isfile(self.at("..", "Scripts", "demo.exe")))
         for gone in ("demo", "demo-1.0.dist-info"):
             self.assertFalse(os.path.lexists(os.path.join(self.rt, *(SP + gone).split("/"))), gone + " 빈 폴더가 남았다")
         with open(self.at("demo-1.0.dist-info", "RECORD"), encoding="utf-8") as f:
-            names = [l.split(",")[0] for l in f.read().splitlines()]
+            names = [n for n in (l.split(",")[0] for l in f.read().splitlines()) if not n.endswith(".pyc")]
         self.assertIn("../Scripts/demo.exe", names)
         for n in names:                                        # pip uninstall 이 따라갈 자리가 실제로 있다
             self.assertTrue(os.path.isfile(os.path.normpath(self.at(*n.split("/")))), n)
-        self.assertFalse(os.path.exists(os.path.join(self.inst, td.LEFTOVERS)))
 
     def test_second_run_does_nothing(self):
         self.dist()
@@ -119,13 +119,38 @@ class TidyTests(unittest.TestCase):
         self.assertTrue(self.clean())
 
     def test_package_already_in_the_user_folder_is_stored_not_overwritten(self):
-        os.makedirs(self.at("demo-2.0.dist-info"))
+        self.in_user_folder("demo-2.0.dist-info", {"demo/__init__.py": b"x=2\n"})
         self.dist()
         r = self.run_tidy()
         self.assertEqual(([], ["demo-1.0"]), (r["moved"], r["stored"]))
         self.assertTrue(self.clean())
-        self.assertFalse(os.path.exists(self.at("demo")))
+        with open(self.at("demo", "__init__.py"), "rb") as f:
+            self.assertEqual(b"x=2\n", f.read())
         self.assertTrue(os.path.isfile(os.path.join(r["folder"], *(SP + "demo/__init__.py").split("/"))))
+
+    def in_user_folder(self, info, files):
+        for rel, data in dict(files, **{info + "/RECORD": "".join("%s,%s,\n" % (n, h(d)) for n, d in files.items()).encode()}).items():
+            os.makedirs(os.path.dirname(self.at(*rel.split("/"))), exist_ok=True)
+            with open(self.at(*rel.split("/")), "wb") as f:
+                f.write(data)
+
+    def test_empty_or_half_package_in_the_user_folder_does_not_count_as_installed(self):
+        os.makedirs(self.at("demo-1.0.dist-info"))
+        self.in_user_folder("demo-0.9.dist-info", {"demo/old.py": b"o\n"})
+        os.remove(self.at("demo", "old.py"))
+        self.dist()
+        self.assertEqual(["demo-1.0"], self.run_tidy()["moved"])
+        self.assertTrue(os.path.isfile(self.at("demo", "__init__.py")))
+
+    def test_record_spelled_in_another_case_still_moves(self):
+        self.dist(files={"demo/__init__.py": b"x\n"})
+        p = os.path.join(self.rt, *(SP + "demo-1.0.dist-info/RECORD").split("/"))
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text.replace("demo/__init__.py", "DEMO/__init__.py"))
+        self.assertEqual(["demo-1.0"], self.run_tidy()["moved"])
+        self.assertTrue(self.clean(), self.diff())
 
     # ③
     def test_changed_missing_and_stray_files_are_still_reported(self):
@@ -146,7 +171,7 @@ class TidyTests(unittest.TestCase):
         before = rs.walk_entries(self.rt)
         r = self.run_tidy()
         self.assertEqual(([], []), (r["moved"], r["stored"]))
-        self.assertIn(why, r["skipped"][0][1])
+        self.assertIn(why, " / ".join(x[1] for x in r["skipped"]))
         self.assertEqual(before, rs.walk_entries(self.rt), "거부한 꾸러미의 파일이 움직였다")
         self.assertFalse(os.path.exists(self.site))
 
@@ -162,15 +187,25 @@ class TidyTests(unittest.TestCase):
         self.dist(files={"demo.py": b"d\n", "pip/_vendor/a.py": b"new\n"})
         self.refused("우리 파일을 덮음")
 
+    def test_package_that_wrote_into_our_package_folder_is_left_alone(self):
+        self.dist(files={"demo.py": b"d\n", "pip/_vendor/extra.py": b"new\n"})
+        self.refused("우리 꾸러미 폴더에 씀")
+
     def test_record_pointing_outside_python_is_left_alone(self):
         self.dist(files={"demo.py": b"d\n", "../../../node/x.js": b"n\n"})
         self.refused("파이썬 폴더 밖")
 
-    def test_file_claimed_by_two_packages_is_left_alone(self):
-        both = {"shared/__init__.py": b"s\n"}
-        self.dist("one", files=both)
-        self.dist("two", files=both)
-        self.refused("두 꾸러미")
+    def test_packages_sharing_a_folder_move_together(self):
+        self.dist("one", files={"ns/__init__.py": b"s\n", "ns/one.py": b"1\n"})
+        self.dist("two", files={"ns/two.py": b"2\n"})
+        self.assertEqual(["one-1.0", "two-1.0"], self.run_tidy()["moved"])
+        self.assertTrue(self.clean(), self.diff())
+
+    def test_packages_sharing_a_folder_with_a_refused_one_stay_together(self):
+        self.dist("one", files={"ns/one.py": b"1\n"})
+        self.dist("two", files={"ns/__init__.py": b"s\n", "bad.py": b"b\n"}, bad="bad.py")
+        self.dist("three", files={"bad.py": b"b\n", "three.py": b"3\n"})
+        self.refused("나눠 쓰는 꾸러미가 남음")
 
     def test_unknown_user_folder_moves_nothing(self):
         self.dist()
@@ -180,32 +215,105 @@ class TidyTests(unittest.TestCase):
         self.assertFalse(self.clean())
 
     # ④
-    def test_other_pip_leftovers_are_stored_only_when_ours_is_intact(self):
-        self.put(SP + "pip/_vendor/new.py", b"n\n")
-        self.put(SP + "pip-26.3.1.dist-info/METADATA", b"m\n")
-        self.put(SP + "pip/__init__.py", b"v=2\n")
-        self.assertEqual(0, self.run_tidy()["leftovers"], "우리 pip 가 바뀐 채인데 남은 파일로 봤다")
-        self.put(SP + "pip/__init__.py", b"v=1\n")
-        r = self.run_tidy()
+    def test_official_pip_leftovers_are_stored_but_a_foreign_file_is_still_reported(self):
+        known = {"pip/_internal/new.py": {h(b"n\n")[len("sha256="):]}, "pip/_vendor/changed.py": {"0" * 43}}
+        self.put(SP + "pip/_internal/new.py", b"n\n")
+        self.put(SP + "pip/_internal/__pycache__/new.cpython-312.pyc", b"pyc")
+        self.put(SP + "pip/_vendor/changed.py", b"not the official bytes\n")
+        self.put(SP + "pip/_vendor/foreign.py", b"f\n")
+        self.put(SP + "pip/_vendor/__pycache__/foreign.cpython-312.pyc", b"pyc")
+        with mock.patch.object(td, "PIP_KNOWN", known):
+            r = self.run_tidy()
         self.assertEqual(2, r["leftovers"])
-        self.assertTrue(self.clean(), self.diff())
-        self.assertTrue(os.path.isfile(os.path.join(r["folder"], *(SP + "pip/_vendor/new.py").split("/"))))
+        self.assertEqual([SP + "pip/_vendor/__pycache__/foreign.cpython-312.pyc", SP + "pip/_vendor/changed.py",
+                          SP + "pip/_vendor/foreign.py"], self.diff()["added"])
+        self.assertTrue(os.path.isfile(os.path.join(r["folder"], *(SP + "pip/_internal/new.py").split("/"))))
+
+    def test_official_pip_table_is_well_formed(self):
+        self.assertGreater(len(td.PIP_KNOWN), 50)
+        for path, hashes in td.PIP_KNOWN.items():
+            self.assertTrue(path.startswith("pip/") and ".." not in path, path)
+            for x in hashes:
+                self.assertRegex(x, r"\A[A-Za-z0-9_-]{43}\Z")
 
     # ⑤
-    def test_a_blocked_move_puts_everything_back(self):
+    def test_a_blocked_copy_leaves_nothing_behind_and_the_retry_works(self):
         self.dist()
-        before, real, n = rs.walk_entries(self.rt), os.rename, []
+        before, real, n = rs.walk_entries(self.rt), td.shutil.copy2, []
 
         def flaky(a, b):
             n.append(a)
             if len(n) == 3:
                 raise PermissionError(13, "in use", a)
-            real(a, b)
-        with mock.patch.object(td.os, "rename", flaky):
+            return real(a, b)
+        with mock.patch.object(td.shutil, "copy2", flaky):
             r = self.run_tidy()
         self.assertIn("되돌림", r["skipped"][0][1])
         self.assertEqual(before, rs.walk_entries(self.rt))
         self.assertFalse(any(f for _d, _s, f in os.walk(self.site)), "사용자 폴더에 반쪽이 남았다")
+        r = self.run_tidy()
+        self.assertEqual((["demo-1.0"], []), (r["moved"], r["stored"]))
+        self.assertTrue(os.path.isfile(self.at("demo", "__init__.py")))
+
+    def test_an_original_in_use_is_finished_next_time(self):
+        self.dist()
+        real = os.remove
+
+        def busy(p):
+            if p.startswith(self.rt) and p.endswith("demo.exe"):
+                raise PermissionError(13, "in use", p)
+            real(p)
+        with mock.patch.object(td.os, "remove", busy):
+            r = self.run_tidy()
+        self.assertIn("다음에 이어서", r["skipped"][0][1])
+        self.assertFalse(self.clean(), "다 못 뺐는데 봉인이 조용하다")
+        self.run_tidy()
+        self.assertTrue(self.clean(), self.diff())
+        self.assertTrue(os.path.isfile(self.at("..", "Scripts", "demo.exe")))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "fork 없음(윈도우) — 유닉스 레인에서 잰다")
+    def test_killed_at_any_step_the_next_run_finishes(self):
+        files = {"demo/__init__.py": b"x=1\n", "demo/b.py": b"y\n", "../../Scripts/demo.exe": b"MZ", "demo-1.0.dist-info/METADATA": b"m\n"}
+        for step in range(1, 60):
+            shutil.rmtree(os.path.join(self.tmp, "Roaming"), True)
+            self.dist(files=files, extra=["demo/__pycache__/b.cpython-312.pyc"])
+            pid = os.fork()
+            if not pid:
+                left = [step]
+
+                def dying(real):
+                    def f(*a, **k):
+                        left[0] -= 1
+                        if left[0] == 0:
+                            os._exit(9)
+                        return real(*a, **k)
+                    return f
+                td.os.replace, td.os.remove, td.shutil.copy2 = map(dying, (os.replace, os.remove, shutil.copy2))
+                try:
+                    self.run_tidy()
+                finally:
+                    os._exit(0)
+            died = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+            self.run_tidy()
+            self.assertTrue(self.clean(), "%d 단계에서 죽은 뒤: %r" % (step, self.diff()))
+            for rel, data in files.items():
+                with open(td._user_target(self.site, td.posixpath.normpath(SP + rel)), "rb") as f:
+                    self.assertEqual(data, f.read(), "%d 단계에서 죽은 뒤 %s" % (step, rel))
+            self.assertEqual("demo-1.0.dist-info", td._installed_there(self.site, "demo"))
+            if not died:
+                self.assertGreater(step, 10, "죽여 본 단계가 너무 적다")
+                return
+        self.fail("끝까지 도는 단계를 못 만났다")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "flock 갈래")
+    def test_only_one_run_at_a_time(self):
+        self.dist()
+        with td._only_one(os.path.join(self.inst, td.LEFTOVERS)) as mine:
+            self.assertTrue(mine)
+            r = self.run_tidy()
+        self.assertIn("다른 실행", r["skipped"][0][1])
+        self.assertFalse(self.clean())
+        self.assertEqual(["demo-1.0"], self.run_tidy()["moved"])
 
     # ⑥
     def test_mac_shaped_tree_is_never_touched(self):

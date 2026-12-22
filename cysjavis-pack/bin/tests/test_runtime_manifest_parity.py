@@ -317,6 +317,10 @@ class ManifestSchemaParityTests(unittest.TestCase):
             pip = max(i for i, l in enumerate(code) if re.search(r"python3?\.exe\S*\s+\S*get-pip\.py", l))
             seal = min(i for i, l in enumerate(code) if re.search(EMIT_CALL_RE, l))
             self.assertTrue(pip < min(at.values()) and max(at.values()) < seal, "%s: 자리가 어긋났다 %r" % (name, (pip, at, seal)))
+            bake = [i for i, l in enumerate(code) if "-m compileall" in l and "--invalidation-mode unchecked-hash" in l]
+            self.assertEqual(1, len(bake), "%s: .pyc 를 시각과 무관하게 굽는 줄이 하나가 아니다" % name)
+            self.assertTrue(pip < bake[0] < seal, "%s: 굽는 자리가 어긋났다" % name)
+            lines.setdefault("compileall", set()).add(code[bake[0]])
         for tail, seen in lines.items():
             self.assertEqual(1, len(seen), "두 레인의 줄이 다르다(%s): %r" % (tail, seen))
         ini = next(iter(lines['"$RT/python/pip.ini"']))

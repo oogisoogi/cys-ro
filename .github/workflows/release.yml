@@ -867,6 +867,10 @@ jobs:
           7z x node.zip -o"$RT" -y >/dev/null
           mv "$RT/node-v22.17.1-win-x64" "$RT/node"
           ls -la "$RT/node/node.exe" "$RT/node/npm.cmd"
+          # ★1.1.25(win-seal-1222) 실어 보내는 .pyc 를 원본 시각과 무관하게(unchecked-hash) 굽는다 — 맥 precompile-bundled-python.sh 와 같은 뜻.
+          #   러너 실측: 시각으로 확인하는 .pyc 는 설치를 거치며 시각이 어긋날 수 있다(공개 1.1.21 = 404개 전부 어긋남 · 1.1.23 = 0). 어긋난
+          #   판에서는 창 밖에서 pip 가 한 번만 돌아도 우리 .pyc 를 다시 써 봉인이 「변경 147~319」. 봉인(emit) 앞 · 두 레인 같은 줄.
+          "$RT/python/python.exe" -m compileall -q -f -o 0 -o 1 -o 2 --invalidation-mode unchecked-hash "$RT/python/Lib" "$RT/node/node_modules"
           mkdir -p "$RT/LICENSES"
           printf 'Bundled runtimes and their licenses:\n- Git for Windows (git): GPLv2 (https://github.com/git-for-windows/git)\n- MSYS2 bash + GNU coreutils: GPLv3\n- CPython (embeddable): PSF License (https://www.python.org)\n- pip (get-pip bootstrap): MIT\n- uv (astral-sh): Apache-2.0 OR MIT (https://github.com/astral-sh/uv)\n- Node.js (+npm/npx): MIT (https://nodejs.org)\nWritten offer for corresponding source: contact the distributor.\n' > "$RT/LICENSES/BUNDLED-RUNTIMES.txt"
           ls -la "$RT/git/usr/bin/bash.exe" "$RT/git/cmd/git.exe" "$RT/python/python3.exe"

@@ -1405,12 +1405,6 @@ pub(crate) fn ctx_guard_wire_with(daemon: &Daemon, s: &Surface, gate_on: bool) -
     row
 }
 
-/// 시험 전용 — 깃발을 그 자리에서 읽는 꼴.
-#[cfg(test)]
-pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
-    ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())
-}
-
 /// surface별 tail 진행 상태 (수집기 태스크 로컬 — 데몬 상태 오염 없음)
 struct TailState {
     path: PathBuf,
@@ -2435,6 +2429,12 @@ pub(crate) fn extract_session_id(agent: &str, path: &Path) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 시험 전용 — 깃발을 그 자리에서 읽는 꼴(`ctx_guard_wire_with` 의 짝). 여기 두는 까닭: 소스 핀들이 줄머리의 첫 cfg(test) 앞만 제품 코드로 본다 — 파일 중간에 두면 그 뒤 제품 코드가 핀에서 사라진다.
+#[cfg(test)]
+pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+    ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())
 }
 
 /// ★R3-1 검체 이음매(테스트 전용) — 계통 판독(`clear_lineage_depth`) 결과를 **이 스레드에서만** 대체한다.

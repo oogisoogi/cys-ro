@@ -232,6 +232,7 @@ mod tests {
     use super::*;
 
     /// M7: 가짜 claude — 받은 stdin 줄을 $CLAUDE_CONFIG_DIR/stdin.log 에 적고, 말마다 init(apiKeySource=$1) + result 를 낸다(init 은 첫 말 뒤에만 = 실측 꼴).
+    #[cfg(unix)]
     fn fake(dir: &std::path::Path, src: &str) -> std::path::PathBuf {
         let p = dir.join(format!("fake-claude-{src}"));
         std::fs::write(&p, format!("#!/bin/sh\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> \"$CLAUDE_CONFIG_DIR/stdin.log\"; echo '{{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"{src}\"}}'; echo '{{\"type\":\"result\",\"result\":\"{{}}\",\"usage\":{{}}}}'; done\n")).unwrap();

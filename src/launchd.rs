@@ -8,6 +8,18 @@ use std::path::{Path, PathBuf};
 
 pub const LAUNCHD_LABEL: &str = "com.cysjavis.cysd";
 
+/// launchd 작업 등급(`ProcessType`) — 맥이 cysd 와 그 자식(= 좌석 전부)에게 CPU 를 얼마나 내줄지를 정한다.
+///
+/// 【무엇이 틀렸었나 · 2026-12-22 실측 · M4 Max · 부하 240~350】 이 키가 없으면 launchd 는 Standard 로 띄운다
+/// (launchd.plist(5): "light resource limits … throttling its CPU usage and I/O bandwidth"). 그 상한(우선순위 20 ·
+/// utility QoS)은 셸·claude·빌드까지 자식 전부에 물려지고 자식이 스스로 풀 수 없다. 한 작업 안의 24 줄기가 받은 CPU 는
+/// 합쳐서 3.9 코어였는데 그때 성능 코어의 절반이 놀고 있었다. Interactive 는 14.4 코어 = 처리량 7.0 배.
+/// 터미널 앱이 띄운 셸에는 이 상한이 없다 — Interactive 는 특혜가 아니라 보통 터미널과 같은 대우다.
+///
+/// 【기각한 값】 Adaptive 는 XPC 활동이 있을 때만 올라가는데 cysd 는 XPC 를 쓰지 않는다 — 실측에서 cysd 자리의 작업은
+/// 우선순위 4 에 머물러 5 초 동안 일의 5% 를 했다. Background 는 13 초 안에 끝난 것이 없었다.
+pub const LAUNCHD_PROCESS_TYPE: &str = "Interactive";
+
 /// ~/Library/LaunchAgents/com.cysjavis.cysd.plist
 pub fn plist_path() -> PathBuf {
     dirs::home_dir()
@@ -122,20 +134,32 @@ fn extract_user_env(content: &str) -> Vec<(String, String)> {
     out
 }
 
+/// 기존 plist 에 적힌 작업 등급. launchd 가 아는 네 값일 때만 돌려준다 — 키가 없거나(1.1.23 이하가 쓴 plist)
+/// 모르는 값이면 None = 다시 써서 [`LAUNCHD_PROCESS_TYPE`] 을 채운다.
+///
+/// 사람이 적은 등급은 **보존**한다(사용자 env 와 같은 규칙): 배터리를 아끼려고 `Standard` 로 둔 기계를
+/// 앱이 켜질 때마다 되돌리지 않는다.
+fn extract_process_type(content: &str) -> Option<&str> {
+    let after = content.split("<key>ProcessType</key>").nth(1)?;
+    let value = after.trim_start().strip_prefix("<string>")?.split("</string>").next()?;
+    ["Interactive", "Standard", "Adaptive", "Background"].contains(&value).then_some(value)
+}
+
 /// launchd plist 본문 — RunAtLoad(로그인 자동 기동) + KeepAlive(사망 시 재기동).
 /// 사용자 env 를 싣지 않는 형태(새 등록). 다시 쓰는 경로는 [`render_plist_preserving`] 을 쓴다.
 pub fn render_plist(daemon: &Path, log: &Path) -> String {
-    render_plist_with_env(daemon, log, &[])
+    render_plist_with_env(daemon, log, &[], LAUNCHD_PROCESS_TYPE)
 }
 
-/// 기존 plist 본문(`existing`)의 사용자 env(PATH 밖 `EnvironmentVariables` 키)를 **보존**한 채 plist 를
+/// 기존 plist 본문(`existing`)의 사용자 env(PATH 밖 `EnvironmentVariables` 키)와 작업 등급을 **보존**한 채 plist 를
 /// 렌더한다. `existing = None`(첫 등록)이면 [`render_plist`] 와 같은 바이트다. PATH 는 언제나 cys 관리 값.
 pub fn render_plist_preserving(daemon: &Path, log: &Path, existing: Option<&str>) -> String {
     let extra = existing.map(extract_user_env).unwrap_or_default();
-    render_plist_with_env(daemon, log, &extra)
+    let process_type = existing.and_then(extract_process_type).unwrap_or(LAUNCHD_PROCESS_TYPE);
+    render_plist_with_env(daemon, log, &extra, process_type)
 }
 
-fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)]) -> String {
+fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)], process_type: &str) -> String {
     let extra: String = extra
         .iter()
         .map(|(k, v)| {
@@ -157,6 +181,7 @@ fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)]) 
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>{process_type}</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
@@ -222,19 +247,22 @@ fn extract_env_path(content: &str) -> Option<String> {
     Some(s.split("</string>").next()?.to_string())
 }
 
-/// 현재 기록된 plist가 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env** 둘 다.
+/// 현재 기록된 plist가 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env ∧ 작업 등급** 모두.
 /// plist가 없거나 파싱 실패 시 false(=불일치로 간주 → 재기록 유도).
 fn plist_path_matches(daemon: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(plist_path()) else {
-        return false;
-    };
-    let path_ok = extract_program_path(&content).as_deref()
+    std::fs::read_to_string(plist_path()).is_ok_and(|content| plist_content_matches(&content, daemon))
+}
+
+/// [`plist_path_matches`] 의 판정부(파일을 읽지 않는다 — 시험이 실제 `~/Library/LaunchAgents` 에 닿지 않게).
+fn plist_content_matches(content: &str, daemon: &Path) -> bool {
+    let path_ok = extract_program_path(content).as_deref()
         == Some(xml_escape(&daemon.display().to_string()).as_str());
     // ★B3(#6): PATH 결손·드리프트도 stale 이다. 이 항이 없으면 구형 plist 가 '신선'으로
     //   판정돼 재기록되지 않고, 결손이 그 기계에 영구 잔존한다.
-    let env_ok = extract_env_path(&content).as_deref()
+    let env_ok = extract_env_path(content).as_deref()
         == Some(xml_escape(&launchd_env_path(&crate::home_dir())).as_str());
-    path_ok && env_ok
+    // 등급이 없는 plist(1.1.23 이하가 쓴 것)도 stale 이다 — 이 항이 없으면 이미 등록된 기계는 영원히 상한에 묶인다.
+    path_ok && env_ok && extract_process_type(content).is_some()
 }
 
 /// 이 결과에서 launchd가 cysd 기동을 책임지는가 — 앱 setup이 **수동 spawn을 건너뛰고**
@@ -478,6 +506,7 @@ mod tests {
                 ("CYS_MAX_ACTIVE_WORKERS".into(), "64".into()),
                 ("CYS_NOTE".into(), "a&b<c>\"d'".into()),
             ],
+            LAUNCHD_PROCESS_TYPE,
         )
         .replace(&xml_escape(&launchd_env_path(&crate::home_dir())), "/usr/bin:/bin");
         std::fs::write(&path, &old).unwrap();
@@ -545,6 +574,73 @@ mod tests {
         );
         assert!(extract_user_env("<key>EnvironmentVariables</key><string>x</string>").is_empty());
         assert!(extract_user_env(&render_plist(Path::new("/a/cysd"), Path::new("/a/l"))).is_empty());
+    }
+
+    /// plist 의 한 값을 launchd 와 같은 눈(plutil)으로 꺼낸다 — 문자열 검색은 엉뚱한 dict 안의 키도 맞다고 한다.
+    fn plutil_raw(path: &Path, key: &str) -> String {
+        let v = std::process::Command::new("plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(v.status.success(), "plutil -extract {key} 실패: {}", String::from_utf8_lossy(&v.stdout));
+        String::from_utf8_lossy(&v.stdout).trim().to_string()
+    }
+
+    /// ★cysd-qos-1222: 1.1.23 이하가 쓴 plist(등급 없음)는 stale 이다 — 다시 쓰면 맨 위 dict 에 등급이 채워지고,
+    /// 운영자 env 는 남고, 그 다음부터는 신선하다(켤 때마다 다시 쓰지 않는다).
+    #[test]
+    fn plist_without_a_class_is_stale_and_rewrite_adds_interactive() {
+        let daemon = Path::new("/Applications/cys.app/Contents/MacOS/cysd");
+        let log = Path::new("/tmp/cysd.log");
+        let env = [("CYS_MAX_ACTIVE_WORKERS".to_string(), "64".to_string())];
+        let current = render_plist_with_env(daemon, log, &env, LAUNCHD_PROCESS_TYPE);
+        let old = current.replace("  <key>ProcessType</key><string>Interactive</string>\n", "");
+        assert_ne!(old, current, "대조군(1.1.23 모양)이 만들어지지 않았다");
+        assert!(plist_content_matches(&current, daemon));
+        assert!(
+            !plist_content_matches(&old, daemon),
+            "등급 없는 plist 를 신선으로 보면 이미 깔린 기계는 영원히 상한에 묶인다"
+        );
+
+        let path = scratch_plist("class");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        write_plist_at(&path, daemon, log).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive");
+        assert_eq!(plutil_raw(&path, "EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS"), "64");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// ★cysd-qos-1222: 사람이 고른 등급(배터리를 아끼려는 Standard)은 앱이 되돌리지 않는다. plutil 이 다시 저장한
+    /// 여러 줄 모양에서도 같다. launchd 가 모르는 값은 고른 것으로 치지 않는다.
+    #[test]
+    fn a_class_chosen_by_the_user_survives_rewrites() {
+        let daemon = Path::new("/Applications/cys.app/Contents/MacOS/cysd");
+        let log = Path::new("/tmp/cysd.log");
+        let path = scratch_plist("userclass");
+        write_plist_at(&path, daemon, log).unwrap();
+        let edit = std::process::Command::new("plutil")
+            .args(["-replace", "ProcessType", "-string", "Standard"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(edit.status.success());
+        assert!(
+            plist_content_matches(&std::fs::read_to_string(&path).unwrap(), daemon),
+            "사람이 고른 등급을 stale 로 보면 앱이 켜질 때마다 되돌린다"
+        );
+        // 앱 이동 등 다른 까닭으로 다시 써도 고른 등급은 남는다.
+        write_plist_at(&path, Path::new("/Users/x/Applications/cys.app/Contents/MacOS/cysd"), log).unwrap();
+        assert_eq!(plutil_raw(&path, "ProcessType"), "Standard");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+
+        for unknown in ["interactive", "Fast", ""] {
+            let p = render_plist_with_env(daemon, log, &[], unknown);
+            assert!(!plist_content_matches(&p, daemon), "모르는 값 {unknown:?} 을 신선으로 봤다");
+            assert_eq!(render_plist_preserving(daemon, log, Some(&p)), render_plist(daemon, log));
+        }
     }
 
     #[test]

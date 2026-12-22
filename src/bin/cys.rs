@@ -6634,7 +6634,12 @@ fn run(command: Command) -> i32 {
                 json!({"cwd": cwd, "cmd": cmd, "title": title, "role": role, "agent": agent,
                        "rows": rows, "cols": cols}),
             )
-            .map(|r| println!("{}", r["surface_ref"].as_str().unwrap_or("?")))
+            .map(|r| {
+                println!("{}", r["surface_ref"].as_str().unwrap_or("?"));
+                if let Some(n) = raw_cmd_seat_notice(role.as_deref(), agent.as_deref(), cmd.as_deref()).filter(|_| cys::seat_cross_session_refuse()) {
+                    eprintln!("{n}");
+                }
+            })
         }
 
         // ★D5: 본문은 줄 밖 함수로(이 거대 match 의 디버그 스택 프레임을 키우지 않는다 — j3 시험이 기본 스레드 스택에서 이 fn 을 돈다).
@@ -18335,7 +18340,7 @@ fn resume_guard_yields_to_followup(directive: String, effective_resume: bool, fo
 
 /// ★D25·D24ⓒ(1.1.8 · master 결정 [master#7f82e8c4] · [master#99924a73]) claude 좌석이면 기동 설정을 파일로 쓰고
 /// `--settings <파일>` 를 cmd 끝에 붙인다. 내용 = `cys::claude_seat_settings`(빈 객체면 붙이지 않음 = 종전 바이트).
-/// 파일 쓰기 실패 = 붙이지 않고 경고 1줄(기동은 막지 않는다 · 기동 뒤 rc 감시가 남는다).
+/// 파일을 어디에도 못 쓰면 = 붙이지 않고 경고 1줄(기동은 막지 않는다 · 기동 뒤 rc 감시가 남는다) — [`write_seat_settings`].
 fn apply_seat_settings_arg(cmd: &mut String, role: &str, agent: &str) {
     if !cys::is_claude_seat(agent, extract_bin(cmd, agent)) || cys::cmd_has_settings_flag(cmd) {
         return;
@@ -18346,21 +18351,87 @@ fn apply_seat_settings_arg(cmd: &mut String, role: &str, agent: &str) {
         &cys::seat_policy_permissions_allow(),
         &cys::rc_allowed_roles(),
         cys::rc_master_autostart(),
+        cys::seat_cross_session_refuse(),
     );
     if settings.as_object().is_some_and(|o| o.is_empty()) {
         return;
     }
+    match write_seat_settings(role, &settings) {
+        Ok(path) => cmd.push_str(&cys::seat_settings_arg(&path, cfg!(windows))),
+        Err(warning) => eprintln!("{warning}"),
+    }
+}
+
+/// 좌석 기동 설정을 파일로 쓰고 그 경로를 돌려준다. 첫 자리 = `~/.cys/seat-settings` · 거기에 못 쓰면 데몬 상태 폴더(데몬이 지금 로그를 쓰는
+/// 곳)에 쓴다 — 폴더 하나의 권한 때문에 워커가 다른 세션의 메시지 막기 없이 뜨지 않게(1.1.24). 둘 다 안 되면 `Err` = 무엇이 안 걸렸는지 적은 경고.
+fn write_seat_settings(role: &str, settings: &Value) -> Result<std::path::PathBuf, String> {
     // ★TICKET=cysr-1118-seat ④(codex 1R): 경로 = 역할 + 내용 해시 — 같은 HOME 의 본부 master(RC 켬)와 부서 master(끄기 두 키)가 한 파일을
     //   번갈아 덮으면 claude 가 읽기 전에 남의 설정을 집을 수 있다(boot 락은 소켓별). 내용이 다르면 파일도 다르다 = 덮어쓰기 경합 0.
-    let path = cys::seat_settings_path(&cys::seat_settings_stem(role, &settings));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| cys::atomic_write_json(&path, &settings));
-    match written {
-        Ok(()) => cmd.push_str(&cys::seat_settings_arg(&path, cfg!(windows))),
-        Err(e) => eprintln!("[launch-agent] 좌석 기동 설정 파일 쓰기 실패({}: {e}) — --settings 없이 기동(RC 감시는 유지)", path.display()),
+    let first = cys::seat_settings_path(&cys::seat_settings_stem(role, settings));
+    let second = cys::daemon_state_dir(&cys::socket_path()).join("seat-settings").join(first.file_name().unwrap_or_default());
+    let mut failed = Vec::new();
+    for path in [first, second] {
+        match cys::atomic_write_json(&path, settings) {
+            Ok(()) => return Ok(path),
+            Err(e) => failed.push(format!("{}: {e}", path.display())),
+        }
     }
+    let mut lost = String::new();
+    if settings.get(cys::CLAUDE_CROSS_SESSION_INBOUND).is_some() {
+        lost.push_str(" 다른 Claude 세션의 메시지 막기가 걸리지 않는다.");
+    }
+    if settings["disableRemoteControl"] == true {
+        lost.push_str(" Remote Control 은 기동 뒤 감시로만 끈다.");
+    } else if settings["remoteControlAtStartup"] == true {
+        lost.push_str(" Remote Control 이 저절로 켜지지 않는다.");
+    }
+    Err(format!(
+        "[launch-agent] ⚠ 좌석 기동 설정을 쓰지 못해 {role} 좌석이 설정 없이 뜬다({}).{lost} 폴더 권한과 남은 용량을 확인한 뒤 이 좌석을 다시 띄워라.",
+        failed.join(" · ")
+    ))
+}
+
+/// `new-surface --cmd` 로 띄우는 Claude 좌석은 [`apply_seat_settings_arg`] 를 지나지 않는다(순수). 준 명령은 바꾸지 않고, 막기가 필요한 역할이면
+/// 걸리지 않았다고 알린다. `--settings` 를 준 명령은 그 내용을 모르므로 말하지 않는다(launch-agent 가 그 인자를 존중하는 것과 같은 규칙).
+fn raw_cmd_seat_notice(role: Option<&str>, agent: Option<&str>, cmd: Option<&str>) -> Option<String> {
+    let (role, cmd) = (role?, cmd?);
+    let word = |w: &str| cys::is_claude_seat("", w.trim_matches(|c| matches!(c, '\'' | '"' | ';')));
+    let claude = cys::is_claude_seat(agent.unwrap_or(""), "") || cmd.split_whitespace().any(word);
+    if !claude || !cys::cross_session_inbound_refused_for(role) || cys::cmd_has_settings_flag(cmd) {
+        return None;
+    }
+    Some(format!(
+        "[new-surface] 이 {role} 좌석에는 다른 Claude 세션의 메시지 막기가 걸리지 않는다 — `--cmd` 로 준 명령은 그대로 띄운다. \
+         막으려면 `cysr launch-agent --role {role}` 로 띄우거나, 명령에 `--settings <\"crossSessionInbound\": \"refuse\" 가 든 파일>` 을 더하라."
+    ))
+}
+
+/// 떠 있는 Claude 의 설정은 띄울 때 한 번 정해진다 — 역할이 바뀌어 「다른 세션의 메시지를 막는 좌석인가」 가 달라지면 알린다(순수).
+/// `before` = 바뀌기 앞 역할(빈 글 = 역할 없이 연 창 = 설정도 없다).
+fn role_change_settings_notice(before: &str, after: &str) -> Option<String> {
+    let refused = |r: &str| !r.is_empty() && cys::cross_session_inbound_refused_for(r);
+    let state = match (refused(before), refused(after)) {
+        (false, true) => "걸리지 않은",
+        (true, false) => "걸린",
+        _ => return None,
+    };
+    Some(format!(
+        "[claim-role] 이 좌석의 Claude 는 띄울 때의 설정을 그대로 쓴다 — 다른 Claude 세션의 메시지 막기가 {state} 채다. \
+         새 역할({after})에 맞추려면 이 좌석을 다시 띄워라."
+    ))
+}
+
+/// 이 claim 을 부른 것이 그 좌석 안의 Claude 면 바뀌기 앞 역할, 아니면 `None`(설정이 굳은 Claude 가 없다 = 알릴 것도 없다).
+fn claude_seat_role_before_claim(sid: u64) -> Option<String> {
+    std::env::var_os("CLAUDECODE")?;
+    let own = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s))?;
+    let socket = cys::socket_path();
+    if own != sid || !socket.exists() || !cys::seat_cross_session_refuse() {
+        return None;
+    }
+    let r = request_on_timeout(&socket, "surface.list", json!({}), std::time::Duration::from_millis(BUDGET_TICK_MS * 4)).ok()?;
+    let seat = r["surfaces"].as_array()?.iter().find(|s| s["surface_id"].as_u64() == Some(sid))?;
+    Some(seat["role"].as_str().unwrap_or("").to_string())
 }
 
 /// ★D5(1.1.8 · 윈 결함 보고 D5) 부서 상태 읽기 전용 조회의 사전 판정(순수) — 이름 형식 · 레지스트리 상태.
@@ -20282,6 +20353,7 @@ fn run_claim_role(
             params["seat_token"] = json!(tok);
         }
     }
+    let before = if opts.print_ok { claude_seat_role_before_claim(sid) } else { None };
     let resp = match opts.deadline {
         Some(d) => request_on_timeout(&cys::socket_path(), "system.claim_role", params, d),
         None => request("system.claim_role", params),
@@ -20294,6 +20366,9 @@ fn run_claim_role(
                     r["role"].as_str().unwrap_or("?"),
                     sid
                 );
+            }
+            if let Some(n) = before.and_then(|b| role_change_settings_notice(&b, r["role"].as_str().unwrap_or(role))) {
+                eprintln!("{n}");
             }
             0
         }
@@ -36555,6 +36630,7 @@ mod tests {
     /// 키 부재·빈 값·타 에이전트는 None(추측한 폴더에 쓰지 않는다).
     #[test]
     fn seat_claude_config_dir_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 두 번 읽는다 — 그 사이 다른 시험이 바꾸지 않게
         let pairs = |v: &str| vec![("CLAUDE_CONFIG_DIR".to_string(), v.to_string())];
         assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "claude").as_deref(), Some("/x/acct"));
         assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "codex"), None, "claude 한정");
@@ -36573,6 +36649,7 @@ mod tests {
     // ★루트 cwd 교정(2026-07-15 실사고): 루트류는 home으로, 정상 경로는 불변.
     #[test]
     fn sanitize_launch_cwd_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // 위와 같은 까닭
         let home = cys::home_dir().to_string_lossy().into_owned();
         assert_eq!(sanitize_launch_cwd("/".into()), home);
         assert_eq!(sanitize_launch_cwd("\\".into()), home);
@@ -57200,6 +57277,133 @@ mod team_token_cli_tests {
             let mut c = cmd.to_string();
             apply_seat_settings_arg(&mut c, "worker-2", agent);
             assert_eq!(c, cmd, "{agent}: 무변경");
+        }
+    }
+
+    /// 1.1.24 — 기동 줄에 **실제로 붙는 파일**을 읽어 잰다: 워커·CSO·리뷰어(본부·부서) = `crossSessionInbound:"refuse"` · master·부서장·CEO = 키 없음 ·
+    /// 1.1.23 이 남긴 설정 파일이 있어도 새 기동은 새 내용을 쓴다 · 정책 노브 끔 = 종전 파일 그대로 · 사용자 `--settings` = 역할·노브와 무관하게 줄 무변경 ·
+    /// 첫 자리에 못 쓰면 데몬 상태 폴더의 같은 내용을 쓰고, 둘 다 못 쓰면 무엇이 안 걸렸는지 경고에 적는다.
+    #[cfg(unix)]
+    #[test]
+    fn cross_session_refuse_reaches_the_seat_settings_file() {
+        let _g = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::path::PathBuf::from(format!("/tmp/csi-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        let seats = home.join(".cys/seat-settings");
+        std::fs::create_dir_all(&seats).unwrap();
+        let saved: Vec<_> = ["HOME", "CYS_SOCKET"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        std::env::set_var("HOME", &home);
+        let hq = home.join("cys/cys.sock");
+        let dept = home.join("cys-dept-sales/cys.sock");
+        // 기동 한 번 → (붙은 파일 경로, 내용). 안 붙으면 None.
+        let boot = |sock: &std::path::Path, role: &str| -> Option<(std::path::PathBuf, Value)> {
+            std::env::set_var("CYS_SOCKET", sock);
+            let mut c = "claude --dangerously-skip-permissions".to_string();
+            apply_seat_settings_arg(&mut c, role, "claude");
+            let p = std::path::PathBuf::from(c.strip_prefix("claude --dangerously-skip-permissions --settings '")?.strip_suffix('\'')?);
+            let v = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            Some((p, v))
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 1.1.23 이 워커에 남긴 파일(내용·이름 모두 그 판 그대로 — 이 기기의 실물과 같은 이름).
+            let old = seats.join("worker-ebd5719f.json");
+            let old_body = "{\n \"disableRemoteControl\": true,\n \"env\": {\n  \"CLAUDE_CODE_ENABLE_CFC\": \"false\"\n },\n \"remoteControlAtStartup\": false\n}\n";
+            std::fs::write(&old, old_body).unwrap();
+            for sock in [&hq, &dept] {
+                for role in ["worker", "worker-2", "cso", "cso-sales", "reviewer-codex"] {
+                    let (p, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert_eq!(v["crossSessionInbound"], "refuse", "{role} · {}: {v}", sock.display());
+                    assert_ne!(p, old, "{role}: 1.1.23 이 남긴 파일을 그대로 썼다");
+                    assert_eq!(boot(sock, role).unwrap(), (p, v), "{role}: 다시 띄우면 같은 파일·같은 내용");
+                }
+                for role in ["master", "ceo"] {
+                    let (_, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert!(v.get("crossSessionInbound").is_none(), "{role} · {}: {v}", sock.display());
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), old_body, "옛 파일은 건드리지 않는다(그 파일로 떠 있는 좌석이 있다)");
+            // 노브 끔 = 1.1.23 과 같은 파일·같은 바이트.
+            std::fs::write(home.join(".cys/policy.json"), r#"{"seat_cross_session_refuse": false}"#).unwrap();
+            let (p, v) = boot(&hq, "worker").unwrap();
+            assert!(v.get("crossSessionInbound").is_none(), "노브 끔인데 실렸다: {v}");
+            assert_eq!((p, std::fs::read_to_string(&old).unwrap()), (old.clone(), old_body.to_string()), "노브 끔 = 종전 파일");
+            // 사용자가 준 `--settings` 는 어느 역할에서도, 노브가 켬이든 끔이든 덮지 않는다(claude 는 마지막 --settings 만 읽는다).
+            for policy in [r#"{"seat_cross_session_refuse": false}"#, "{}"] {
+                std::fs::write(home.join(".cys/policy.json"), policy).unwrap();
+                for role in ["master", "ceo", "worker", "cso", "reviewer-codex"] {
+                    for cmd in ["claude --settings /mine.json", "claude --settings=/mine.json --dangerously-skip-permissions"] {
+                        let mut c = cmd.to_string();
+                        apply_seat_settings_arg(&mut c, role, "claude");
+                        assert_eq!(c, cmd, "{role} · 정책 {policy}: 사용자 --settings 를 건드렸다");
+                    }
+                }
+            }
+            // 설정 폴더 자리에 파일이 있어 못 쓰는 기기 — 본부·부서 모두 제 데몬의 상태 폴더에 쓰고 막기는 그대로 걸린다.
+            std::fs::remove_dir_all(&seats).unwrap();
+            std::fs::write(&seats, "").unwrap();
+            for sock in [&hq, &dept] {
+                let state = sock.parent().unwrap().join("seat-settings");
+                let (p, v) = boot(sock, "worker").expect("첫 자리에 못 쓴다고 설정이 빠졌다");
+                assert_eq!((p.parent(), &v["crossSessionInbound"]), (Some(state.as_path()), &json!("refuse")), "{}: {v}", sock.display());
+                // 그 자리도 못 쓰면 줄은 그대로 두고 경고를 돌려준다(조용히 열리지 않는다).
+                std::fs::remove_dir_all(&state).unwrap();
+                std::fs::write(&state, "").unwrap();
+                assert!(boot(sock, "worker").is_none(), "못 쓴 파일을 기동 줄에 붙였다");
+            }
+            let w = write_seat_settings("worker", &json!({"crossSessionInbound": "refuse", "disableRemoteControl": true})).unwrap_err();
+            for want in ["worker 좌석이 설정 없이 뜬다", "메시지 막기가 걸리지 않는다", "Remote Control 은", &*seats.to_string_lossy(), "cys-dept-sales/seat-settings"] {
+                assert!(w.contains(want), "경고에 {want:?} 가 없다: {w}");
+            }
+            let w = write_seat_settings("master", &json!({"remoteControlAtStartup": true})).unwrap_err();
+            assert!(w.contains("저절로 켜지지 않는다") && !w.contains("막기"), "master 좌석이 잃은 것을 잘못 말한다: {w}");
+        }));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        if let Err(e) = r {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// 1.1.24 — `new-surface --cmd` 로 바로 띄운 Claude 좌석: 막기가 필요한 역할이고 `--settings` 를 안 준 때만 알린다.
+    #[test]
+    fn raw_cmd_seat_notice_speaks_only_for_an_unprotected_claude_seat() {
+        let says = |role, agent, cmd| raw_cmd_seat_notice(role, agent, cmd).is_some();
+        for role in ["worker", "worker-2", "cso", "reviewer-codex"] {
+            assert!(says(Some(role), Some("claude"), Some("claude --dangerously-skip-permissions")), "{role}");
+        }
+        // --agent 를 안 적었거나 셸로 감싼 명령도 claude 면 알린다.
+        for cmd in ["claude", "/Users/x/.local/bin/claude -c", "A=1 claude", "bash -lc 'cd /w && claude; exec $SHELL'", "C:\\bin\\claude.exe"] {
+            assert!(says(Some("worker"), None, Some(cmd)), "{cmd}");
+        }
+        for (role, agent, cmd) in [
+            (Some("master"), Some("claude"), Some("claude")), // master 급 = 막지 않는 좌석
+            (Some("ceo"), Some("claude"), Some("claude")),
+            (None, Some("claude"), Some("claude")), // 역할 없는 창 = 사람이 쓰는 창
+            (Some("worker"), Some("claude"), None), // 명령 없음 = 빈 셸
+            (Some("worker"), Some("codex"), Some("codex")),
+            (Some("worker"), None, Some("sleep 1800")),
+            (Some("worker"), Some("claude"), Some("claude --settings /mine.json")),
+        ] {
+            assert!(!says(role, agent, cmd), "{role:?} {agent:?} {cmd:?}");
+        }
+    }
+
+    /// 1.1.24 — 떠 있는 Claude 의 설정은 역할을 따라 바뀌지 않는다: 막는 좌석인가가 달라질 때만 알리고, 어느 쪽으로 어긋났는지 맞게 말한다.
+    #[test]
+    fn role_change_notice_names_the_direction() {
+        for before in ["", "master", "ceo"] {
+            let n = role_change_settings_notice(before, "worker-3").unwrap_or_else(|| panic!("{before:?} → worker-3"));
+            assert!(n.contains("막기가 걸리지 않은 채") && n.contains("worker-3"), "{n}");
+        }
+        let n = role_change_settings_notice("worker", "master").unwrap();
+        assert!(n.contains("막기가 걸린 채"), "{n}");
+        for (before, after) in [("worker", "worker-2"), ("worker", "cso"), ("master", "master"), ("master", "ceo"), ("", "master")] {
+            assert_eq!(role_change_settings_notice(before, after), None, "{before:?} → {after}");
         }
     }
 

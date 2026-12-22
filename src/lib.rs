@@ -2990,13 +2990,25 @@ pub fn win_input_guards_legacy_for(windows: bool, env: Option<&str>) -> bool {
 ///   사용자 설정(`~/.claude/settings.json` · 윈 설치기가 false 를 써 둠)보다 위다(공식 문서 settings 「managed > command line > … > user ·
 ///   A key set at a higher level overrides the same key set lower down」). 끄는 길 = 정책 `rc_master_autostart: false`(`rc_autostart` 인자).
 ///   허용 목록의 다른 역할(예: relay)은 종전 그대로(허용만 · 켜지 않음).
-pub fn claude_seat_settings(role: &str, dept_socket: bool, policy_allow: &[String], rc_allowed: &[String], rc_autostart: bool) -> serde_json::Value {
+/// * ★1.1.24 `crossSessionInbound:"refuse"` — master 급이 아닌 좌석([`cross_session_inbound_refused_for`])은 다른 Claude 세션이 보내는 메시지를
+///   받지 않는다. 끄는 길 = 정책 `seat_cross_session_refuse: false`(`cross_session_refuse` 인자 · 끔 = 키를 싣지 않음 = 종전).
+pub fn claude_seat_settings(
+    role: &str,
+    dept_socket: bool,
+    policy_allow: &[String],
+    rc_allowed: &[String],
+    rc_autostart: bool,
+    cross_session_refuse: bool,
+) -> serde_json::Value {
     let mut v = serde_json::Map::new();
     if !rc_allowed_for(role, dept_socket, rc_allowed) {
         v.insert("remoteControlAtStartup".into(), serde_json::Value::Bool(false));
         v.insert("disableRemoteControl".into(), serde_json::Value::Bool(true));
     } else if rc_autostart && role == "master" {
         v.insert("remoteControlAtStartup".into(), serde_json::Value::Bool(true));
+    }
+    if cross_session_refuse && cross_session_inbound_refused_for(role) {
+        v.insert(CLAUDE_CROSS_SESSION_INBOUND.into(), serde_json::json!("refuse"));
     }
     if !policy_allow.is_empty() {
         v.insert("permissions".into(), serde_json::json!({ "allow": policy_allow }));
@@ -3005,6 +3017,20 @@ pub fn claude_seat_settings(role: &str, dept_socket: bool, policy_allow: &[Strin
         v.insert("env".into(), serde_json::json!({ ENV_CLAUDE_CHROME: "false" }));
     }
     serde_json::Value::Object(v)
+}
+
+/// Claude Code 설정 키 — 이 세션이 **다른 Claude 세션이 보낸 메시지**(SendMessage)를 어떻게 다루는가(`accept`·`hold`·`refuse`).
+/// 근거(2026-12-22 확인) = code.claude.com/docs/en/settings-reference#crosssessioninbound · cross-session-messaging:
+/// * 값이 없으면 메시지마다 정하는데, 받는 쪽과 보내는 쪽이 둘 다 권한 확인을 건너뛰는 모드면 **묻지 않고 전달**한다 — 좌석끼리가 바로 그 짝이다.
+/// * 순서 = managed → `--settings`(우리 파일) → 사용자 설정에서 처음 찾은 값 · project·local 값은 더 엄격할 때만 이긴다 → 폴더 설정의 `accept` 가 이것을 풀지 못한다.
+/// * 키와 기능 = 2.1.224(윈도우 2.1.234)부터. 키를 모르는 구판은 이 줄을 건너뛴다(그 판에서는 막지 못한다).
+/// pane 입력(`cys send`·큐 배달·각성 주입)은 이 길이 아니라 영향이 없다(`tests/cross_session_inbound_e2e.rs`).
+pub const CLAUDE_CROSS_SESSION_INBOUND: &str = "crossSessionInbound";
+
+/// 이 좌석이 다른 Claude 세션의 메시지를 거부해야 하는가(순수) — master 급이 아닌 역할 전부(이름 모를 역할 포함).
+/// 예외는 정확히 둘: `master`(본부 master · 부서 데몬의 부서장 — 다른 기기 master 와 이 길로 통신한다) · `ceo`. 이름이 비슷한 역할(`master-2`)은 예외가 아니다.
+pub fn cross_session_inbound_refused_for(role: &str) -> bool {
+    !matches!(role, "master" | "ceo")
 }
 
 /// Claude Code 크롬 연동 스위치 — 시작 판정 `--chrome` → 이 env → 설정 키(`claudeInChromeDefaultEnabled`) 순이라 키보다 앞선다(2.1.316 판독 `wvt`).
@@ -3136,6 +3162,20 @@ pub fn rc_master_autostart_from(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
         .ok()
         .and_then(|v| v.get("rc_master_autostart").and_then(|b| b.as_bool()))
+        != Some(false)
+}
+
+/// `~/.cys/policy.json` 의 `seat_cross_session_refuse`(1.1.24) — master 급이 아닌 좌석의 `crossSessionInbound:"refuse"`. 기본 = 켬 ·
+/// 값이 `false` 일 때만 끔([`rc_master_autostart`] 와 같은 해석 · 파일·키 부재·형식 오류 = 켬).
+pub fn seat_cross_session_refuse() -> bool {
+    seat_cross_session_refuse_from(&std::fs::read_to_string(home_dir().join(".cys").join("policy.json")).unwrap_or_default())
+}
+
+/// [`seat_cross_session_refuse`] 의 순수 판(정책 파일 본문 → 켬/끔).
+pub fn seat_cross_session_refuse_from(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        .ok()
+        .and_then(|v| v.get("seat_cross_session_refuse").and_then(|b| b.as_bool()))
         != Some(false)
 }
 
@@ -5920,15 +5960,15 @@ mod tests {
         let allowed = vec!["master".to_string(), "worker-5".to_string()];
         let chrome_off = serde_json::json!({ENV_CLAUDE_CHROME: "false"});
         let off = serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true, "env": chrome_off});
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, true), serde_json::json!({"remoteControlAtStartup": true}), "본부 master = 켬");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, true, false), serde_json::json!({"remoteControlAtStartup": true}), "본부 master = 켬");
         for role in ["cso", "worker", "worker-2", "worker-4", "reviewer-codex", ""] {
-            assert_eq!(claude_seat_settings(role, false, &[], &allowed, true), off, "{role}: 끄기 두 키 그대로");
+            assert_eq!(claude_seat_settings(role, false, &[], &allowed, true, false), off, "{role}: 끄기 두 키 그대로");
         }
-        assert_eq!(claude_seat_settings("master", true, &[], &allowed, true), off, "부서 데몬 master = 꺼짐 강제");
-        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, true), serde_json::json!({"env": chrome_off}), "허용 목록의 다른 역할 = 켜지 않음");
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false), serde_json::json!({}), "노브 끔 = 종전 키 0");
+        assert_eq!(claude_seat_settings("master", true, &[], &allowed, true, false), off, "부서 데몬 master = 꺼짐 강제");
+        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, true, false), serde_json::json!({"env": chrome_off}), "허용 목록의 다른 역할 = 켜지 않음");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false, false), serde_json::json!({}), "노브 끔 = 종전 키 0");
         assert_eq!(
-            claude_seat_settings("master", false, &[], &[], true),
+            claude_seat_settings("master", false, &[], &[], true, false),
             serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true}),
             "허용 목록에서 master 를 뺀 정책 = 꺼짐(노브보다 허용 목록이 먼저 · 크롬은 master 라 켬 유지)"
         );
@@ -5947,14 +5987,14 @@ mod tests {
         let chrome_off = serde_json::json!({ENV_CLAUDE_CHROME: "false"});
         let off = serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true, "env": chrome_off});
         for role in ["worker", "worker-2", "cso", "reviewer-codex", "reviewer-claude-1", "terminal", ""] {
-            assert_eq!(claude_seat_settings(role, false, &[], &allowed, false), off, "{role}: 허용 목록 밖 = 두 키 + 크롬 끔");
+            assert_eq!(claude_seat_settings(role, false, &[], &allowed, false, false), off, "{role}: 허용 목록 밖 = 두 키 + 크롬 끔");
         }
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false), serde_json::json!({}), "master = 키 0");
-        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, false), serde_json::json!({"env": chrome_off}), "relay(RC 허용) = 크롬만 끔");
-        assert_eq!(claude_seat_settings("master", true, &[], &allowed, false), off, "부서 데몬 좌석 = RC 0 · 크롬 끔");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false, false), serde_json::json!({}), "master = 키 0");
+        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, false, false), serde_json::json!({"env": chrome_off}), "relay(RC 허용) = 크롬만 끔");
+        assert_eq!(claude_seat_settings("master", true, &[], &allowed, false, false), off, "부서 데몬 좌석 = RC 0 · 크롬 끔");
         let allow = vec!["Bash(ls:*)".to_string()];
         assert_eq!(
-            claude_seat_settings("master", false, &allow, &allowed, false),
+            claude_seat_settings("master", false, &allow, &allowed, false, false),
             serde_json::json!({"permissions": {"allow": ["Bash(ls:*)"]}}),
             "정책 allow 목록은 역할 무관하게 실린다"
         );
@@ -5975,13 +6015,50 @@ mod tests {
         assert!(seat_settings_path("worker-2").ends_with("seat-settings/worker-2.json"));
         assert!(seat_settings_path("../x").ends_with("seat-settings/x.json"), "역할명 경로 탈출 차단");
         // ★cysr-1118-seat ④: 내용별 줄기 — 본부 master(켬)와 부서 master(끄기)는 다른 파일 · 같은 내용은 같은 파일.
-        let hq = claude_seat_settings("master", false, &[], &["master".to_string()], true);
-        let dept = claude_seat_settings("master", true, &[], &["master".to_string()], true);
+        let hq = claude_seat_settings("master", false, &[], &["master".to_string()], true, true);
+        let dept = claude_seat_settings("master", true, &[], &["master".to_string()], true, true);
         assert_ne!(seat_settings_stem("master", &hq), seat_settings_stem("master", &dept));
         assert_eq!(seat_settings_stem("master", &hq), seat_settings_stem("master", &hq.clone()));
         assert!(seat_settings_stem("master", &hq).starts_with("master-") && seat_settings_stem("master", &hq).len() == "master-".len() + 8);
         // BOM 정책 = 허용 목록도 같은 해석(빈 목록 = master 도 꺼짐).
         assert!(rc_allowed_roles_from("\u{feff}{\"rc_allowed_roles\": []}").is_empty());
+    }
+
+    /// 1.1.24 — 다른 Claude 세션의 메시지 거부는 **master 급이 아닌 좌석에만** 실린다(본부·부서 데몬 같은 표) · 더하는 것은 그 키 하나뿐 ·
+    /// 노브 끔 = 키 0 = 위 두 표의 바이트 그대로. 키·값은 상수가 아니라 글자로 박는다 — Claude Code 는 모르는 키를 조용히 지나쳐 오타가 드러나지 않는다.
+    #[test]
+    fn cross_session_inbound_is_refused_outside_master_class_seats() {
+        let allowed = vec!["master".to_string(), "worker-5".to_string()];
+        for dept in [false, true] {
+            // 본부 master · 부서장(부서 데몬의 master) · CEO = 지금 그대로(노브와 무관하게 같은 내용).
+            for role in ["master", "ceo"] {
+                let on = claude_seat_settings(role, dept, &[], &allowed, true, true);
+                assert!(on.get("crossSessionInbound").is_none(), "{role}(부서={dept}): master 급에 거부가 실렸다 {on}");
+                assert_eq!(on, claude_seat_settings(role, dept, &[], &allowed, true, false), "{role}(부서={dept}): 종전 내용과 다르다");
+            }
+            // 그 밖 전부 = 거부 — RC 허용 목록의 워커(worker-5)·이름만 비슷한 역할·모르는 이름·빈 이름 포함.
+            for role in [
+                "worker", "worker-2", "worker-5", "worker-eduscan", "cso", "cso-2", "cso-sales", "cso-홍보", "reviewer-codex", "reviewer-claude-1",
+                "planner-x", "terminal", "master-2", "ceo-2", "dept-master", "Master", "master ", "",
+            ] {
+                let on = claude_seat_settings(role, dept, &[], &allowed, true, true);
+                assert_eq!(on["crossSessionInbound"], "refuse", "{role:?}(부서={dept}): 거부가 빠졌다 {on}");
+                let off = claude_seat_settings(role, dept, &[], &allowed, true, false);
+                assert!(off.get("crossSessionInbound").is_none(), "{role:?}(부서={dept}): 노브 끔인데 실렸다 {off}");
+                let mut rest = on.clone();
+                rest.as_object_mut().unwrap().remove("crossSessionInbound");
+                assert_eq!(rest, off, "{role:?}(부서={dept}): 거부 키 말고 다른 것이 바뀌었다");
+                // 내용이 바뀌면 파일 이름도 바뀐다 → 옛 판이 만든 설정 파일이 새 기동에 쓰이지 않는다.
+                assert_ne!(seat_settings_stem(role, &on), seat_settings_stem(role, &off), "{role:?}: 옛 파일과 같은 이름");
+            }
+        }
+        // 정책 노브 해석 — JSON `false` 일 때만 끔(그 밖 = 켬 · 좁히는 쪽이 기본).
+        for (text, want) in [("", true), ("{}", true), ("not json", true), (r#"{"seat_cross_session_refuse": true}"#, true),
+                             (r#"{"seat_cross_session_refuse": "false"}"#, true), (r#"{"seat_cross_session_refuse": 0}"#, true),
+                             (r#"{"seat_cross_session_refuse": null}"#, true), (r#"{"seat_cross_session_refuse": false}"#, false),
+                             ("\u{feff}{\"seat_cross_session_refuse\": false}", false)] {
+            assert_eq!(seat_cross_session_refuse_from(text), want, "{text:?}");
+        }
     }
 
     #[test]

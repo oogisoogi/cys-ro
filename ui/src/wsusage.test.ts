@@ -17,6 +17,7 @@ import {
   ageText,
   ageAt,
   aggregateRates,
+  agentFamily,
   oldestFootText,
   CTX_NAME_ORDER,
   filterDisplayRates,
@@ -556,6 +557,85 @@ describe("mergeRates — 계정이 이긴다(중복 줄 = 가짜 계정)", () =>
 
   test("양쪽 다 비면 빈 배열 — 패널이 숨는 조건이 그대로 유지된다", () => {
     expect(mergeRates(accountRates([], ANOW), aggregateRates([], ANOW))).toEqual([]);
+  });
+});
+
+// ── 어댑터 변종 좌석(claude-sonnet·claude-fable·claude-opus) — 오너 재지적 2026-11-17 08:0x
+//
+// 결함: surface 관측의 agent 는 데몬 agent_meta 첫 칸 = agents.json **어댑터 키**(claude-sonnet)이고,
+// 계정 행의 agent 는 **provider**("claude")다. mergeRates 가 (agent, 창) 으로 겹침을 거르니 키가 안 맞아
+// Sonnet 좌석의 7d 가 「claude-sonnet 7d 95%」 라는 **없는 계정 줄**로 올라왔다(실물 = 그 좌석이 쓰는 계정1 의 7d).
+describe("agentFamily — 어댑터 변종은 제공자 갈래로 합친다", () => {
+  test("claude·claude-* 는 claude · 그 밖은 그대로", () => {
+    for (const a of ["claude", "claude-sonnet", "claude-fable", "claude-opus"]) expect(agentFamily(a)).toBe("claude");
+    for (const a of ["codex", "gemini", "grok", "?", "", "claudex", "my-claude"]) expect(agentFamily(a)).toBe(a);
+  });
+
+  test("★★계정 행(provider claude) + claude-sonnet 좌석 관측(같은 7d) → 한 줄(재현 · 오너 캡처의 정본)", () => {
+    const surface = aggregateRates(
+      [sf(1838, { usage: mkUsage({ agent: "claude-sonnet", updated_at: ANOW, rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.filter((r) => r.agent === "claude-sonnet")).toHaveLength(0);
+    const sevenD = rows.filter((r) => r.label === "7d");
+    expect(sevenD).toHaveLength(1);
+    expect(sevenD[0].accountId).toBe(ACCT_CLAUDE.account_id); // 이긴 쪽 = 계정
+  });
+
+  test("★claude-fable·claude-opus 좌석도 같은 병 — 형제 변종 모두 한 줄", () => {
+    const surface = aggregateRates(
+      [
+        sf(1, { usage: mkUsage({ agent: "claude-fable", updated_at: ANOW, rate: [{ label: "5h", used_pct: 40, resets_at: null }] }) }),
+        sf(2, { usage: mkUsage({ agent: "claude-opus", updated_at: ANOW, rate: [{ label: "7d", used_pct: 11, resets_at: null }] }) }),
+      ],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.map((r) => `${r.agent}/${r.label}`)).toEqual(["claude/5h", "claude/7d"]);
+    expect(rows.every((r) => r.accountId === ACCT_CLAUDE.account_id)).toBe(true);
+  });
+
+  test("대조군: 계정 행이 그 창을 모르면 변종 좌석 관측은 남는다 — 이름은 변종이 아니라 갈래", () => {
+    const surface = aggregateRates(
+      [sf(1838, { usage: mkUsage({ agent: "claude-sonnet", updated_at: ANOW, rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([], ANOW), surface);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].agent).toBe("claude");
+    expect(rows[0].usedPct).toBe(95);
+    expect(rows[0].accountId).toBe(""); // 계정 신원은 지어내지 않는다
+  });
+
+  test("대조군: 갈래가 다르면(codex 좌석) 합치지 않는다", () => {
+    const surface = aggregateRates(
+      [sf(1, { usage: mkUsage({ agent: "gemini", updated_at: ANOW, rate: [{ label: "7d", used_pct: 3, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.filter((r) => r.agent === "gemini")).toHaveLength(1);
+  });
+
+  test("claude 좌석과 claude-sonnet 좌석의 관측은 한 갈래로 모인다(같은 창 = 최댓값 한 줄)", () => {
+    const rows = aggregateRates(
+      [
+        sf(1, { usage: fresh({ agent: "claude", rate: [{ label: "7d", used_pct: 68, resets_at: null }] }) }),
+        sf(2, { usage: fresh({ agent: "claude-sonnet", rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) }),
+      ],
+      NOW,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].agent).toBe("claude");
+    expect(rows[0].usedPct).toBe(95);
+  });
+
+  test("mergeRates 는 입력 행의 agent 가 변종이어도 갈래로 맞춰 거른다(aggregateRates 를 거치지 않은 행)", () => {
+    const raw = aggregateRates([], ANOW);
+    const variant = { ...accountRates([ACCT_CLAUDE], ANOW)[1], agent: "claude-sonnet", accountId: "", accountLabel: "" };
+    raw.push(variant);
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), raw);
+    expect(rows.filter((r) => r.label === "7d")).toHaveLength(1);
   });
 });
 

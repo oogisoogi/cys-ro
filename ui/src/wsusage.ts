@@ -112,6 +112,24 @@ export interface RateRow {
 // (codex [Blocker]의 숨은 2차 원인). JSON.stringify는 제어문자 없이 충돌 없는 키를 만든다.
 const scopeKey = (socket: string, agent: string) => JSON.stringify([socket, agent]);
 
+// 에이전트 이름 → **제공자 갈래**(계정이 걸리는 단위). 사용량 패널의 겹침 판정·표시가 쓰는 단 하나의 정규화.
+//
+// ★왜 필요한가(오너 재지적 2026-11-17 「소넷 토큰량은 왜 자꾸 나오는가」): surface 관측의 agent 는 데몬
+//   agent_meta 첫 칸 = agents.json **어댑터 키**(claude-sonnet·claude-fable …)이고, 계정 행의 agent 는
+//   **provider**("claude")다. 같은 계정의 같은 창인데 이름이 달라 mergeRates 를 빠져나와
+//   「claude-sonnet 7d 95%」 라는 없는 계정 줄이 됐다.
+// ★왜 이 규칙인가: agents.json 에는 어댑터 → provider 칸이 없다(실측 키: cmd·env·notes … · provider 없음).
+//   claude 계열 어댑터는 전부 같은 `claude` 실행 파일 + 같은 CLAUDE_CONFIG_DIR 로 뜨고 `--model` 만 다르다 —
+//   한도는 모델이 아니라 계정에 걸린다(모델별 한도는 「7d·<모델>」 스코프 게이지가 따로 진다).
+//   데몬도 프로필 폴더를 같은 꼴(`claude` | `claude-` 접두)로 가른다(src/profile_gate.rs is_profile_dir_name).
+// ⛔다른 제공자로 넓히지 않는다(`gemini-*` 등) — 그런 어댑터가 같은 계정을 쓰는지 근거가 없다.
+//   근거 없이 합치면 정말 다른 계정 두 개가 한 줄로 뭉개진다(경계 혼합 = codex 1R [High] 와 같은 병).
+// ★데몬 쪽에서 같은 정규화가 필요하면(어댑터 키 → 갈래) **이 이름·이 규칙 그대로** 옮긴다
+//   (`agent_family`: "claude" | "claude-" 접두 → "claude" · 그 밖은 그대로) — 두 층의 규칙이 갈리면 같은 좌석이 갈래가 둘이 된다.
+export function agentFamily(agent: string): string {
+  return agent === "claude" || agent.startsWith("claude-") ? "claude" : agent;
+}
+
 // rate 집계 — ★계정 경계를 넘어 섞지 않는다.
 //
 // 결함 이력(codex 이종검증 2026-08-07 [High]): 초판은 label만 키로 최댓값을 취해서
@@ -141,7 +159,8 @@ export function aggregateRates(surfaces: SurfaceLike[], nowSecs: number): RateRo
     const u = s.usage;
     const age = Math.max(0, Math.round(nowSecs - u.updated_at));
     const isStale = age > USAGE_STALE_SECS;
-    const agent = u.agent || "?";
+    // ★갈래로 정규화한다 — 키(집계 경계)와 표시 이름 양쪽(agentFamily 주석).
+    const agent = agentFamily(u.agent || "?");
     for (const w of u.rate ?? []) {
       const used = usedPctOf(w.used_pct);
       if (!Number.isFinite(used)) continue;
@@ -355,15 +374,20 @@ export function filterDisplayRates(rows: RateRow[]): RateRow[] {
 //
 // ★중복 금지가 이 함수의 존재 이유다. 두 원천은 같은 관측을 담고 있으므로 그냥 이어 붙이면
 // 「claude 5h」가 두 줄 나온다. 사용자는 그것을 두 계정으로 읽는다 — 없는 계정을 만들어 보이는 것이다.
-// ⇒ (에이전트 × 창 라벨)이 계정 쪽에 이미 있으면 surface 행은 버린다.
+// ⇒ (에이전트 갈래 × 창 라벨)이 계정 쪽에 이미 있으면 surface 행은 버린다.
 //
 // ★키에 소켓을 넣지 않는 이유: 계정 행에는 소켓 축이 없다(위 주석). 소켓까지 키로 삼으면
 // 계정 행과 surface 행이 영원히 안 만나 중복이 그대로 남는다.
+//
+// ★키의 에이전트는 **갈래**(agentFamily)다 — 계정 행은 provider("claude"), surface 행은 어댑터 키
+// ("claude-sonnet")라 이름 그대로 비교하면 같은 계정이 영원히 안 만난다(오너 재지적 2026-11-17).
+// 양쪽에 같은 함수를 건다: 입력이 aggregateRates 를 거쳤는지에 기대지 않는다.
 export function mergeRates(accountRows: RateRow[], surfaceRows: RateRow[]): RateRow[] {
-  const covered = new Set(accountRows.map((r) => JSON.stringify([r.agent, r.label])));
+  const key = (r: RateRow) => JSON.stringify([agentFamily(r.agent), r.label]);
+  const covered = new Set(accountRows.map(key));
   const merged = accountRows.slice();
   for (const r of surfaceRows) {
-    if (covered.has(JSON.stringify([r.agent, r.label]))) continue;
+    if (covered.has(key(r))) continue;
     merged.push(r);
   }
   return sortRates(merged, acctOrderOf(accountRows)); // 계정 행은 받은 차례(accountRows 가 이미 그 차례) · surface 행은 종전대로

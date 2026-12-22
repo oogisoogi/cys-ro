@@ -536,6 +536,8 @@ SAFETY_CLAUSES = {
 #   템플릿 자신의 충돌 규칙("정본은 각 `*_DIRECTIVE.md` 다")대로면 정본이 이겨 라벨이 무효였다.
 READ_DIRECTIVES = ("CSO_DIRECTIVE.md", "REVIEWER_DIRECTIVE.md", "MASTER_DIRECTIVE.md",
                    "WORKER_DIRECTIVE.md", "CEO_TEMPLATE.md")
+# 배포되는 요지 셋(1.1.24 cdl4 ㉡) — 절 구조가 원문과 달라 위 목록의 조항 검사에는 넣지 않는다. 사본으로 전체를 다시 도는 검체는 이것도 복사한다.
+CORE_DIRECTIVES = ("MASTER_CORE.md", "CEO_CORE.md", "CORE-MIN.md")
 # 템플릿의 'master 전용' 블록이 실행 대상에서 **제외**한 역할 ↔ 그 역할의 정본 파일.
 EXCLUDED_ROLE_CANON = {
     "CSO": "CSO_DIRECTIVE.md",
@@ -1819,6 +1821,23 @@ class CsoDirectiveRevision(unittest.TestCase):
             else:
                 cls.missing_templates.append(name)
 
+    # ★1.1.24(cdl4 ㉡ · codex 2R M2) 요지 셋은 원문과 따로 배포된다 — 원문만 붙들면 요지가 옛 뜻으로 돌아가도 초록이었다.
+    CORE_CLEAR_RULE = (
+        "4. 컨텍스트 60%(§11): `cys set-status --context <추정%>`로 자기보고. `/clear` 직접 입력은 절대 금지 — 관문 깃발 켠 데몬은 "
+        "`cys cycle-agent --role master --verifier worker --detach`(저장 지시가 오면 그때 저장 · rc 96 = 다시 맡기지 않음) · "
+        "끈 데몬은 CSO 통보 뒤 상태 파일 갱신·로컬 커밋 후 「clear 준비 완료」 push(CSO 집행).")
+    CORE_NO_ANSWER_RULE = "(관문 깃발 켬이면 CSO 부재 때 데몬이 낸다 · AUTOPILOT_PAUSED·오너 실시간 입력 중 = 보류)."
+    CORE_OLD_CLEAR_RULE = "master self-clear는 절대 금지"
+
+    def test_core_texts_carry_new_clear_rule(self):
+        for name in CORE_DIRECTIVES:
+            with self.subTest(name=name):
+                with open(os.path.join(DIRECTIVES_DIR, name), encoding="utf-8") as source:
+                    text = source.read()
+                self.assertEqual(text.splitlines().count(self.CORE_CLEAR_RULE), 1, "요지 4 새 문구")
+                self.assertNotIn(self.CORE_OLD_CLEAR_RULE, text, "옛 문구가 남았다")
+                self.assertEqual(text.count(self.CORE_NO_ANSWER_RULE), 0 if name == "CORE-MIN.md" else 1, "clear 무응답 문구")
+
     def test_revision_marker(self):
         """Pack P2 가 신판으로 판정할 정확한 표지는 첫 20행 안에 정확 행으로 있어야 한다."""
         self.assertTrue(marker_within_first_20(self.cso),
@@ -2486,7 +2505,9 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     `in_use=0` → `in_use≠1`(+2 B) · 「또는」 → 「∨」(−3 B) · 래칫).
         #   ⑫ 2026-12-19 상향(1.1.24 · TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-G · master#e39700e4 조건 3): CSO 57,756 → 58,706(+950 B =
         #   자기 순환 한 줄 · 96 판정 · self_clear_denied 가 깃발 0 일 때만임 — 늘어난 만큼만).
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 58706, "CSO_DIRECTIVE.md 바이트 예산(58,706) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        #   ⑬ 2026-12-22 하향(1.1.24 · TICKET=cysr-1124-cdl4-1222 · 543 독립 검증 2): CSO 58,706 → 58,665(깃발 기본 끔에 맞게 두 줄에 켬 조건 ·
+        #     끈 데몬 절차 = 1.1.23 · 래칫).
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 58665, "CSO_DIRECTIVE.md 바이트 예산(58,665) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         #   ⑥ 2026-11-20 상향(1.1.16 · TICKET=cysr-1116-borrow23-1119 · 차용 ③ 가벼운 시작 손잡이 1줄): ④ 문단을 433 → 501 B 로 줄여 쓴 뒤 남는 +68 B — MASTER 86,625 → 86,693 · CEO 102,111 → 102,179
         #   ⑥ 2026-11-20 상향(같은 티켓 · 독립 검증 V-3 · master#afc55645): light 일 때 빠지는 것 4가지 + CSO 여는 명령 + 진실원 = 데몬 — ④ 줄 수 유지(§2 줄 번호 핀) · MASTER 86,949 · CEO 102,435
         #   ⑧ 2026-11-20 통합(TICKET=cysr-1116-integ-1120): b23 ⑥(86,949 / 102,435) + s6 「★ 대화 화면 표식」 +1,185 B(s6 갈래 86,625 → 87,810 · 103,296) —
@@ -2836,7 +2857,7 @@ class TriageRemainingIssues(unittest.TestCase):
             try:
                 directives = os.path.join(tmp, "directives")
                 os.makedirs(directives)
-                for name in READ_DIRECTIVES:
+                for name in READ_DIRECTIVES + CORE_DIRECTIVES:
                     shutil.copyfile(os.path.join(DIRECTIVES_DIR, name),
                                     os.path.join(directives, name))
                 # ★D7(반성 라운드 2026-09-10): 형제 지침(MASTER 와 그 생성물 CEO)의 정당한 편집도
@@ -3358,6 +3379,25 @@ class ClearGuardFireWiring(unittest.TestCase):
             "`quiescing` 인 좌석이 있거나", 1)
         self.assertNotEqual(old, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         self.assertIn(squash(OLD_BROAD_HOLD), squash(strip_html_comments(old)))
+
+    # ★1.1.24(cdl4 · 543 독립 검증 2) 관문 깃발 기본 = 끔 — 자기 맡김을 시키는 글은 켠 데몬 조건이 붙어야 하고, 끈 데몬의 절차는 1.1.23 글 그대로여야 한다.
+    CSO_SELF_DETACH_ON = ("★자기 순환(관문 깃발을 켠 데몬 `CYS_CYCLE_GATE=1` 에서만 · 기본은 끔 · `[cycle-self]` 줄은 켠 데몬만 보낸다): "
+                          "그 줄이 오면 `cys cycle-agent --role cso --detach` 한 번")
+    CSO_SELF_DETACH_OFF = "끈 데몬에서는 부르지 않는다 — 네 좌석의 사이클은 종전대로 master 가 낸다."
+    CSO_SELF_DENIED = ("`self_clear_denied`(대상이 너 자신 — self-clear 금지 · 관문 깃발을 켠 데몬만 자기 맡김을 받는다 — 아래 ★자기 순환)")
+
+    @classmethod
+    def _cso_self_detach_violations(cls, raw):
+        bad = [c for c in (cls.CSO_SELF_DETACH_ON, cls.CSO_SELF_DETACH_OFF, cls.CSO_SELF_DENIED) if raw.count(c) != 1]
+        bad += [ln[:60] for ln in raw.splitlines() if cls.SELF_DETACH_EXAMPLES[0] in ln and "관문 깃발을 켠 데몬" not in ln]
+        return bad + [w for w in ("기본 데몬은 자기 맡김을 받는다",) if w in raw]
+
+    def test_cso_self_detach_only_when_gate_on(self):
+        raw = self.raw["CSO_DIRECTIVE.md"]
+        self.assertEqual(self._cso_self_detach_violations(raw), [])
+        # 음성 대조 — 조건을 떼면 잡는다
+        self.assertTrue(self._cso_self_detach_violations(raw.replace("관문 깃발을 켠 데몬 `CYS_CYCLE_GATE=1` 에서만 · 기본은 끔", "1.1.24", 1)))
+        self.assertTrue(self._cso_self_detach_violations(raw.replace(self.CSO_SELF_DETACH_OFF, "", 1)))
 
     def test_negative_control_catches_a_dropped_fire(self):
         """음성 대조 — 호출 예 하나에서 --fire 를 지우면 위 검사가 잡는다(검사기가 공허하지 않다)."""

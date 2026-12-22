@@ -466,9 +466,10 @@ SAFETY_CLAUSES = {
         #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
         #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
         ("직접 /clear 절대 금지", "네가 `/clear` 를 직접 치는 것은 **절대 금지**(자기참조 = 자기 전원 차단)"),
-        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 데몬 맡김만 · verifier 필수)"),
+        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 깃발 켠 데몬에 맡김만 · verifier 필수)"),
         ("저장 없이 clear 금지 = 코드 강제", "**저장 없이 clear 금지는 코드가 강제한다.**"),
-        ("오너 실시간 입력 중 = clear 보류", "AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
+        # ★(cdl4 · 543 독립 검증 3) 깃발 끈 데몬에서는 CSO 부재도 1.1.23 처럼 보류다 — 스스로 맡기기는 켬에서만.
+        ("CSO 부재·오너 실시간 입력 중 = clear 보류", "**CSO 부재(깃발 켜면 스스로 맡기거나 데몬이 냄) / AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
         ("사이클 결과 수신·rc 판정", "결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · "
                               "96 = 지금은 아님(대상이 사람과 대화 중이거나 판정이 서지 않음 · 데몬이 적어 두고 조용해지면 대신 누른다 — 다시 맡기지 않는다) · "
                               "그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인)"),
@@ -501,9 +502,10 @@ SAFETY_CLAUSES = {
         #   「네가 /clear 를 직접 치는 것은 **절대 금지**」 로 뜻을 좁혀 남는다(데몬 맡김은 된다) — 새 글자를 그대로 붙든다 · 저장 없이 clear 금지 ·
         #   verifier 필수 · 오너 실시간 입력 중 보류는 한 글자도 안 바뀜을 같은 검체로 붙든다.
         ("직접 /clear 절대 금지", "네가 `/clear` 를 직접 치는 것은 **절대 금지**(자기참조 = 자기 전원 차단)"),
-        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 데몬 맡김만 · verifier 필수)"),
+        ("master 직접 /clear 절대 금지·verifier 필수", "master 가 `/clear` 를 직접 치는 것은 절대 금지(코드·규칙 이중 차단 — 자기 순환은 깃발 켠 데몬에 맡김만 · verifier 필수)"),
         ("저장 없이 clear 금지 = 코드 강제", "**저장 없이 clear 금지는 코드가 강제한다.**"),
-        ("오너 실시간 입력 중 = clear 보류", "AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
+        # ★(cdl4 · 543 독립 검증 3) 깃발 끈 데몬에서는 CSO 부재도 1.1.23 처럼 보류다 — 스스로 맡기기는 켬에서만.
+        ("CSO 부재·오너 실시간 입력 중 = clear 보류", "**CSO 부재(깃발 켜면 스스로 맡기거나 데몬이 냄) / AUTOPILOT_PAUSED / 오너 실시간 입력 중 =\n     clear 보류."),
         ("사이클 결과 수신·rc 판정", "결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · "
                               "96 = 지금은 아님(대상이 사람과 대화 중이거나 판정이 서지 않음 · 데몬이 적어 두고 조용해지면 대신 누른다 — 다시 맡기지 않는다) · "
                               "그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인)"),
@@ -1823,9 +1825,9 @@ class CsoDirectiveRevision(unittest.TestCase):
 
     # ★1.1.24(cdl4 ㉡ · codex 2R M2) 요지 셋은 원문과 따로 배포된다 — 원문만 붙들면 요지가 옛 뜻으로 돌아가도 초록이었다.
     CORE_CLEAR_RULE = (
-        "4. 컨텍스트 60%(§11): `cys set-status --context <추정%>`로 자기보고. `/clear` 직접 입력은 절대 금지 — 관문 깃발 켠 데몬은 "
-        "`cys cycle-agent --role master --verifier worker --detach`(저장 지시가 오면 그때 저장 · rc 96 = 다시 맡기지 않음) · "
-        "끈 데몬은 CSO 통보 뒤 상태 파일 갱신·로컬 커밋 후 「clear 준비 완료」 push(CSO 집행).")
+        "4. 컨텍스트 60%(§11): 작업 단위마다 `cys set-status --context <추정%>` 자기보고. `/clear` 직접 입력 절대 금지 — CSO 통보 뒤 "
+        "SESSION_STATE·MASTER_TODO 갱신·로컬 커밋(push 금지)·checksum 후 CSO에 「clear 준비 완료」 push(CSO 집행). 관문 깃발 켠 데몬만 "
+        "`cys cycle-agent --role master --verifier worker --detach`.")
     CORE_NO_ANSWER_RULE = "(관문 깃발 켬이면 CSO 부재 때 데몬이 낸다 · AUTOPILOT_PAUSED·오너 실시간 입력 중 = 보류)."
     CORE_OLD_CLEAR_RULE = "master self-clear는 절대 금지"
 
@@ -2527,8 +2529,10 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (+1,010 B 씩 = 직접 /clear 금지로 좁힌 안전 조항 + 데몬 맡김 문장 · 96 판정 · CSO 부재 = 스스로 맡김 · 늘어난 만큼만).
         #   ⑭ 2026-12-19 상향(1.1.24 · VERIFY-CDL-1 M2 · master#8397df87 — 깃발 끈 채 실을 때 사실과 어긋나지 않게): MASTER 93,301 → 93,383 · CEO 108,787 → 108,869
         #     (+82 B 씩 = 「관문 깃발을 켠 1.1.24 데몬(`CYS_CYCLE_GATE=1`)」 · 「관문 깃발 켬」 두 조건 구절만).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93383, "MASTER_DIRECTIVE.md 바이트 예산(93,383) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108869, "CEO_TEMPLATE.md 바이트 예산(108,869) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑮ 2026-12-22 하향(1.1.24 · TICKET=cysr-1124-cdl4-1222 · 543 독립 검증 3): MASTER 93,383 → 93,381 · CEO 108,869 → 108,867
+        #     (−2 B 씩 = CSO 부재 = 보류로 되돌리고 스스로 맡김은 깃발 켬에서만 · 자기 순환 = 깃발 켠 데몬에 맡김만 · 래칫).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93381, "MASTER_DIRECTIVE.md 바이트 예산(93,381) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108867, "CEO_TEMPLATE.md 바이트 예산(108,867) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

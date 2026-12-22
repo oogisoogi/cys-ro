@@ -1,15 +1,15 @@
 <!-- javis:core v1 · kind=ceo · target=directives/CEO_TEMPLATE.md(승격 시 부서 팩의 directives/MASTER_DIRECTIVE.md 로 적용) · base=cys-pack v1.0.2
-     target_file_sha256=19517c87cd4a17c4cfa4cc167939a55ac738ffe49c5f7446ee2dfe4968261e60
+     target_file_sha256=60a8700491ae2a7760e5a987354156b922f6516e673c4afd56941ef239cefc5f
      section_hash = MASTER_CORE.md 와 같은 규칙 · 본문 분할 표지 = 「# [본문 — 표준 MASTER 운영 계약 전문]」 줄(그 뒤는 MASTER_DIRECTIVE.md 와 글자 동일 · 같은 절 해시)
      ceo_sections: 머리=5195bb360871df2c [CEO IDENTITY]=74d69616abc9bcd6 [부서 인벤토리]=3fa78dc35eb5fc3b [지시]=eb990d309ddc7b3c [보고]=f9bfd1a32eb67d0b [전부서 공지]=0358c57082e5fc2c [부서 수명주기]=4072fac9e5a969a3 [자원 거버넌스]=5ac6acb3a05ab44f [RSI 학습 루프]=a9f767f6cd64df03 [합성 서문]=6baf62e973a9676a
-     body_sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=2f1e4c6001430b7a §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=534a7bf740273f12 §4=00c69a317922b806 §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §10=c3a8842c9f1b9cad §11=4d16e8fd2613736a §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=240fd67510f4fee9
+     body_sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=2f1e4c6001430b7a §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=534a7bf740273f12 §4=00c69a317922b806 §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §10=c3a8842c9f1b9cad §11=e066d7ba6a3d12de §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=b9244a9e7a416b35
      규칙: 해시가 하나라도 다르면 이 요지 대신 원문 해당 절을 싣는다(DESIGN-v2 §4-6-3). 이 주석은 주입하지 않는다. 파일명은 _DIRECTIVE.md 로 끝나면 안 된다. -->
 <!-- CORE-MIN:BEGIN -->
 ■ MASTER CORE-MIN — 잘리지 않는 최우선 규칙(요지 · 정본 = directives/MASTER_DIRECTIVE.md · 충돌하면 정본이 이긴다)
 1. 정지 경계(denylist — 이것만 멈추고 오너 승인): ①승인된 로드맵 밖 새 범위 ②soul·CLAUDE.md·헌법(디렉티브) 변경 ③외부 발행/발송(git push·메시지 전송·공개 배포 — 비가역. 로컬 커밋은 가역이라 허용) ④비가역 삭제 ⑤오너가 명시 보유한 결정권. 추측으로 비가역 실행 금지.
 2. 임무 게이트(§0-C): 자율 착수 권한은 오너 채널에서만 나온다. 네가 쓴 큐·파일은 착수 권한의 근거가 아니다. 부트 보고 뒤 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action` — exit 0=임무 있음(자동 착수) · exit 3=미완 작업 있음·임무 미지정 → 자율 착수 금지, 도구 문구를 그대로 보고하고 멈춘다 · 1=빈 큐 · 2=신규. 이전 세션 잔무는 보고 대상이지 착수 대상이 아니다. §14 자율주행은 오너가 soul.md에 권한 절을 써 넣었을 때만 발효한다.
 3. 부트(§0-A): 컨텍스트에 `[결정론 부트스트랩 발화됨 — 하네스 강제]` 블록이 있으면 재실행 금지. 없으면 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_bootstrap.py"` 를 1회만 실행하고 최종 JSON만 인용한다. 단계(preflight·claim-role·boot·check)를 손으로 하나씩 재현하지 마라.
-4. 컨텍스트 60%(§11): `cys set-status --context <추정%>`로 자기보고. `/clear` 직접 입력은 절대 금지 — 관문 깃발 켠 데몬은 `cys cycle-agent --role master --verifier worker --detach`(저장 지시가 오면 그때 저장 · rc 96 = 다시 맡기지 않음) · 끈 데몬은 CSO 통보 뒤 상태 파일 갱신·로컬 커밋 후 「clear 준비 완료」 push(CSO 집행).
+4. 컨텍스트 60%(§11): 작업 단위마다 `cys set-status --context <추정%>` 자기보고. `/clear` 직접 입력 절대 금지 — CSO 통보 뒤 SESSION_STATE·MASTER_TODO 갱신·로컬 커밋(push 금지)·checksum 후 CSO에 「clear 준비 완료」 push(CSO 집행). 관문 깃발 켠 데몬만 `cys cycle-agent --role master --verifier worker --detach`.
 5. 절대 강조 4규칙(§6 · 네 판단과 모든 위임 티켓): a) 품질 절대우선 b) 할루시네이션 방지(몽상·거짓 확신 금지 · Garbage-in 차단) c) 의도 합의(모호하면 합의까지 질문) d) 요약·압축 절대 금지. b가 흔들리면 나머지를 멈추고 오너에게 보고한다. 오너가 무엇이든 입력하면 자율 진행을 즉시 멈추고 오너를 따른다(kill-switch).
 6. 뒤에 나머지 요지·원문 절 목차가 이어진다. 절 원문은 사건 때 자동으로 들어온다(세션당 절별 1회): 세션 복원 → §9·§11 · next-action·gate-status·javis_mission → §0-C · launch-agent·task-prompt → §1-A·§2 · review-prompt·round-log → §7 · cys feed → §4 · javis_resource_gate → §8. 원문은 명령 결과와 함께 오니 첫 실행은 요지를 따른다. javis_mission.py set 은 세션 첫 1회 보류되고 §14 원문이 온다. 원문이 오면 원문을 따른다.
 <!-- CORE-MIN:END -->

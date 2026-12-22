@@ -277,6 +277,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   벗기는 줄 0 · 값 "1" · os.environ 무변(복사본에만).
     "cysjavis-pack/bin/javis_preflight.py",
     "cysjavis-pack/bin/javis_role.py",
+    # ★2026-12-22 1.1.25 win-seal 등재. **봉인 점검 결과(등재 = 이 선언)**: 동봉 python 에게 사용자 폴더를 한 번 묻는 자식의
+    #   env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 **거는 방향**으로 싣는다(번들 안에 .pyc 를 쓰지 않는다).
+    "cysjavis-pack/bin/javis_runtime_tidy.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
     # ★2026-09-23 등재(TICKET=v115r4-dbg · 유입 = 995 검출 시험 D11·F5). **봉인 점검 결과(등재 = 이 선언)**:
     #   둘 다 **새 python 진입점이자 강제점이 맞다** — 자식(D11 = `sys.executable -c` 로 preflight C28 러너 ·
@@ -382,6 +385,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   ② 짧은 PATH 재현 구간에서 그 키를 **지운다** = 현장 꼴(cys 환경값 없이 불린 preflight · 러너 47479576444)을 재현하는 시험 조건이며,
     #   바로 그 구간이 runtime 봉인 어긋남을 늘리지 않음을 스크립트가 전후 대조로 단언한다(preflight 가 탐침 자식에 봉인을 다시 건다).
     "scripts/tests/win-firstday/shortpath-gate.ps1",
+    # ★2026-12-22 1.1.25 win-seal 등재. **봉인 점검 결과(등재 = 이 선언)**: windows-build T3-P 가 러너 python 으로 부르는
+    #   설치본 시험 — 동봉 python·pip·uv 자식 env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 싣는다(창 환경과 같은 조건).
+    "scripts/tests/win-runtime-packages/check.py",
     # ★2026-11-24 등재(1.1.19 · fix-1119-codex-r1 d2fa73e62 · TICKET=fix-1119-s16-census). **봉인 점검 결과(등재 = 이 선언)**:
     #   새 python 진입점도 제품 강제점도 **아니다**. U 서명 의식 스크립트(발행자 서명 기기에서만 사람이 돌림 · 설치본·사용자 기기 길 0)이고,
     #   니들은 `--expect-head` 갈래가 그 뒤 python(-I -B 아닌 본문 서식·해시 python)에 pyc 를 쓰지 않게 거는 `export … =1`(+ PYTHONPYCACHEPREFIX=빈 임시 폴더) 한 줄 —

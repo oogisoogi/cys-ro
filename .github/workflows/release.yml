@@ -661,7 +661,7 @@ jobs:
                    test_phoenix_g2_ack_only \
                    test_py_resolver_clt_stub test_v115_dept \
                    test_preflight_c62_c68_ledger \
-                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_runtime_seal test_runtime_tidy test_preflight_c80_runtime_seal test_runtime_manifest_parity \
                    test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity test_win_resume_a_phoenix_loop test_win_resume_b2_phoenix \
                    test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
                    test_capgate_surrogate_deny \
@@ -851,6 +851,12 @@ jobs:
           curl -fL -o "$RT/python/get-pip.py" "https://bootstrap.pypa.io/get-pip.py"
           "$RT/python/python.exe" "$RT/python/get-pip.py" --no-warn-script-location "pip==26.2.1"
           rm -f "$RT/python/get-pip.py"
+          # ★1.1.25(win-seal-1222) 새로 까는 꾸러미는 사용자 폴더로 — 맥의 pip.conf(SEAL-3)와 같은 뜻. 러너 실측: 이 두 파일이 없으면
+          #   `pip install six` 하나로 봉인 「추가 9」 · 있으면 0 이고 import 도 된다. 표식(EXTERNALLY-MANAGED)은 pip 설정을 읽지 않는
+          #   `uv pip install --system` 을 막고 바른 명령을 알려 준다(pip 는 break-system-packages 로 그대로 지나간다).
+          #   get-pip 뒤에 둔다(앞에 두면 pip 자신이 러너의 사용자 폴더로 간다) · 두 레인 같은 줄(test_runtime_manifest_parity).
+          printf '[global]\nbreak-system-packages = true\n[install]\nuser = true\n' > "$RT/python/pip.ini"
+          printf '[externally-managed]\nError=Use: python -m pip install <package>  (it goes to your user folder and survives updates).\n' > "$RT/python/Lib/EXTERNALLY-MANAGED"
           # ── uv/uvx 동봉 (serena·nlm-mcp-cli가 uvx 전제 → C20/C43 FAIL 방지). runtime/python은 cysd가 PATH 주입. ──
           curl -fL -o uv.zip "https://github.com/astral-sh/uv/releases/download/0.11.26/uv-x86_64-pc-windows-msvc.zip"
           7z x uv.zip -o"$RT/python" -y >/dev/null
@@ -1813,7 +1819,7 @@ jobs:
                    test_phoenix_g2_ack_only \
                    test_py_resolver_clt_stub test_v115_dept \
                    test_preflight_c62_c68_ledger \
-                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_runtime_seal test_runtime_tidy test_preflight_c80_runtime_seal test_runtime_manifest_parity \
                    test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity test_win_resume_a_phoenix_loop test_win_resume_b2_phoenix \
                    test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
                    test_capgate_surrogate_deny \

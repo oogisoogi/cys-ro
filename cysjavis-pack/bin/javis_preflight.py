@@ -8421,8 +8421,10 @@ class Preflight:
     #   C76 이 같은 판단을 이미 문서화했다(:5275 "이미 파손된 기계가 READY→NOT READY 로
     #   뒤집혀 부팅 자체가 막힌다"). 실제로 2026-09-04 오너 머신이 파손 상태였다 — FAIL 등급이면
     #   그 기계가 그날로 부팅 불능 판정을 받았을 것이다.
-    # ★자동 수정 0: C76 과 같다. 번들 안 파일 삭제는 App Management(TCC)에 막힐 수 있고,
+    # ★자동 삭제 0: C76 과 같다. 번들 안 파일 삭제는 App Management(TCC)에 막힐 수 있고,
     #   무엇인지 모르는 파일을 지우는 자동화가 더 위험하다. 처방만 말한다.
+    #   ★1.1.25 예외 하나(윈 · --fix · 삭제 아님): 동봉 파이썬에 사용자가 pip 로 깐 꾸러미는 RECORD 해시가 맞을 때만
+    #   사용자 폴더로 **옮긴다**(javis_runtime_tidy.py) — 덮어 설치로는 안 풀리고 제거 뒤 재설치는 그 꾸러미를 잃는다.
     # ★구버전은 SKIP: 매니페스트는 v0.14.30 부터 실린다. 그 이전 설치본에 없는 것은 정상이며
     #   경고할 일이 아니다(거짓 경보 금지 — C76 의 '판정 불가는 SKIP' 규율과 동형).
     #   ★단 "부재=무조건 SKIP" 은 틀렸다(R1 codex #6): 0.14.30 **이상** 설치본에서 매니페스트만
@@ -8441,7 +8443,8 @@ class Preflight:
         True: ("복구는 지금 쓰는 판의 설치 파일로 재설치 — 윈도우 설치기는 파일을 덮어쓰기만 하므로, 바뀌거나 빠진 "
                "파일은 돌아오지만 더해진 파일은 남는다. 더해진 파일까지 없애려면 Windows 설정 → 앱에서 cysr 을 제거한 뒤 "
                "다시 설치하라(떠 있는 좌석이 모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 "
-               "남는다). 부분 삭제는 권장하지 않음. 상세 진단은 `cys doctor`"),
+               "남는다). 단 pip 로 깐 파이썬 꾸러미는 지울 필요 없이 `javis_preflight.py --fix` 가 사용자 폴더로 옮긴다. "
+               "부분 삭제는 권장하지 않음. 상세 진단은 `cys doctor`"),
     }
 
     # 이 봉인(runtime-manifest)이 실리기 시작한 버전. 이보다 낮은 설치본에 없는 것은 정상이다.
@@ -8565,10 +8568,20 @@ class Preflight:
         except Exception as e:  # noqa: BLE001
             self.add(cid, SKIP, "봉인 대조 실패(%s) — 판정 불가" % e, unmeasured=True)
             return
+        tidied = ""
+        if self.fix and d["added"]:
+            try:
+                import javis_runtime_tidy as _tidy
+                t = _tidy.tidy(m, root, d)
+                tidied = self._runtime_tidy_text(t)
+                if t["moved"] or t["stored"] or t["leftovers"]:
+                    d = _seal.classify(m, root)
+            except Exception as e:  # noqa: BLE001 — 옮기기 실패가 봉인 판정을 가리면 안 된다
+                tidied = " · 꾸러미 옮기기 실패(%s)" % e
         total = len(d["missing"]) + len(d["added"]) + len(d["changed"])
         if total == 0:
-            self.add(cid, PASS, "동봉 런타임 봉인 무결 — 항목 %d개 일치(%s)"
-                     % (len(m.get("entries") or {}), root))
+            self.add(cid, FIXED if tidied else PASS, "동봉 런타임 봉인 무결 — 항목 %d개 일치(%s)%s"
+                     % (len(m.get("entries") or {}), root, tidied))
             return
         # 원인 파일을 말한다 — "손상되었습니다" 한 줄은 안내가 아니다(C76 과 같은 규율).
         sample = (d["added"] + d["changed"] + d["missing"])[:3]
@@ -8578,10 +8591,27 @@ class Preflight:
             npm_hint = (" ★node_modules 오염 — `npm i -g <패키지>` 가 동봉 node 의 기본 prefix"
                         "(=번들 안)로 설치된 흔적이다. 전역 설치는 번들 밖 prefix 로 하라")
         self.add(cid, WARN,
-                 "동봉 런타임 봉인 파손 — 추가 %d건·변경 %d건·누락 %d건(예: %s)%s · 이 설치본을 "
+                 "동봉 런타임 봉인 파손 — 추가 %d건·변경 %d건·누락 %d건(예: %s)%s%s · 이 설치본을 "
                  "그대로 재배포하면 받는 쪽에서 무결성 검증이 깨진다 · %s"
                  % (len(d["added"]), len(d["changed"]), len(d["missing"]),
-                    ", ".join(sample), npm_hint, self.RUNTIME_SEAL_RECOVERY[os.name == "nt"]))
+                    ", ".join(sample), npm_hint, tidied, self.RUNTIME_SEAL_RECOVERY[os.name == "nt"]))
+
+    @staticmethod
+    def _runtime_tidy_text(t):
+        """javis_runtime_tidy 결과 → 결과 줄 꼬리(한 일이 없으면 빈 문자열)."""
+        parts = []
+        if t["moved"]:
+            parts.append("직접 깐 파이썬 꾸러미 %d개를 사용자 폴더로 옮김(그대로 쓸 수 있음): %s"
+                         % (len(t["moved"]), ", ".join(t["moved"][:5])))
+        if t["stored"]:
+            parts.append("사용자 폴더에 이미 있는 꾸러미 %d개를 보관함: %s" % (len(t["stored"]), ", ".join(t["stored"][:5])))
+        if t["leftovers"]:
+            parts.append("다른 판이 남긴 파일 %d개를 보관함" % t["leftovers"])
+        if t["folder"]:
+            parts.append("보관 폴더 %s" % t["folder"])
+        if t["skipped"]:
+            parts.append("손대지 않은 꾸러미 %d개(예: %s — %s)" % ((len(t["skipped"]),) + tuple(t["skipped"][0])))
+        return "".join(" · " + p for p in parts)
 
     def c83_lane_guard_tripped(self):
         """레인 훅 조기 종료 표식과 좌석의 SessionStart 설정을 읽기 전용으로 대조한다."""

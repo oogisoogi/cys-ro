@@ -8,6 +8,22 @@ use std::path::{Path, PathBuf};
 
 pub const LAUNCHD_LABEL: &str = "com.cysjavis.cysd";
 
+/// launchd 작업 등급(`ProcessType`) — 맥이 cysd 와 그 자식(= 좌석 전부)에게 CPU 를 얼마나 내줄지를 정한다.
+///
+/// 【무엇이 틀렸었나 · 2026-12-22 실측 · M4 Max · 부하 240~350】 이 키가 없으면 launchd 는 Standard 로 띄운다
+/// (launchd.plist(5): "light resource limits … throttling its CPU usage and I/O bandwidth"). 그 상한(우선순위 20 ·
+/// utility QoS)은 셸·claude·빌드까지 자식 전부에 물려지고 자식이 스스로 풀 수 없다. 한 작업 안의 24 줄기가 받은 CPU 는
+/// 합쳐서 3.9 코어였는데 그때 성능 코어의 절반이 놀고 있었다. Interactive 는 14.4 코어 = 처리량 7.0 배.
+/// 터미널 앱이 띄운 셸에는 이 상한이 없다 — Interactive 는 특혜가 아니라 보통 터미널과 같은 대우다.
+/// 대가는 같은 일에 드는 CPU 전력량 2.0~3.1 배(실측)다.
+///
+/// 애플은 Interactive 를 「반응 속도가 거기에 달려 있고 Adaptive 로는 안 될 때만」 쓰라고 한다(같은 설명서). cysd 는 사람이
+/// 글을 치는 터미널을 품고 있고, 아래 까닭으로 Adaptive 가 될 수 없다.
+///
+/// 【기각한 값】 Adaptive 는 XPC 활동이 있을 때만 올라가는데 cysd 는 XPC 를 쓰지 않는다 — 실측에서 cysd 자리의 작업은
+/// 우선순위 4 에 머물러 5 초 동안 일의 5% 를 했다. Background 는 13 초 안에 끝난 것이 없었다.
+pub const LAUNCHD_PROCESS_TYPE: &str = "Interactive";
+
 /// ~/Library/LaunchAgents/com.cysjavis.cysd.plist
 pub fn plist_path() -> PathBuf {
     dirs::home_dir()
@@ -79,7 +95,8 @@ fn xml_unescape(s: &str) -> String {
 /// `<string/>` 이 오는 쌍만 잡는다. launchd 환경값은 문자열뿐이라 그 밖의 형태는 버린다(추측 변환 금지).
 /// XML plist 가 아니거나(바이너리 plist 등) 키가 없으면 빈 목록 = 종전 동작.
 fn extract_user_env(content: &str) -> Vec<(String, String)> {
-    let Some(after) = content.split("<key>EnvironmentVariables</key>").nth(1) else {
+    let plain = blank_comments(content);
+    let Some(after) = plain.split("<key>EnvironmentVariables</key>").nth(1) else {
         return Vec::new();
     };
     let Some(open) = after.find("<dict>") else {
@@ -122,20 +139,90 @@ fn extract_user_env(content: &str) -> Vec<(String, String)> {
     out
 }
 
+/// XML 주석을 같은 길이의 빈칸으로 지운다 — 바이트 자리가 원문과 그대로 맞는다. 닫히지 않은 주석은 끝까지 지운다.
+/// 주석 안의 키를 진짜로 읽으면 사람이 꺼 둔 설정이 되살아난다(`CYS_NO_AUTORESTORE` · 2026-12-22 재현).
+fn blank_comments(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find("<!--") {
+        let end = rest[start + 4..].find("-->").map_or(rest.len(), |e| start + 4 + e + 3);
+        out.push_str(&rest[..start]);
+        out.push_str(&" ".repeat(end - start));
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// `at` 앞까지 열려 있는 dict 의 수(주석을 지운 본문). 1 = 맨 위 dict 안.
+fn dict_depth(plain: &str, at: usize) -> usize {
+    let before = &plain[..at];
+    before.matches("<dict>").count().saturating_sub(before.matches("</dict>").count())
+}
+
+/// 맨 위 dict 의 `ProcessType` 키 바로 뒤 자리(주석을 지운 본문). 같은 이름의 환경값은 등급이 아니다.
+/// 키가 여럿이면 맥처럼 **마지막** 것.
+fn class_value_at(plain: &str) -> Option<usize> {
+    const KEY: &str = "<key>ProcessType</key>";
+    plain.rmatch_indices(KEY).find(|(at, _)| dict_depth(plain, *at) == 1).map(|(at, _)| at + KEY.len())
+}
+
+/// 기존 plist 에 적힌 작업 등급. launchd 가 아는 네 값일 때만 돌려준다(launchd 처럼 대소문자는 가리지 않는다).
+///
+/// 사람이 적은 등급은 **보존**한다(사용자 env 와 같은 규칙): 배터리를 아끼려고 `Standard` 로 둔 기계를
+/// 앱이 켜질 때마다 되돌리지 않는다.
+fn extract_process_type(content: &str) -> Option<String> {
+    let plain = blank_comments(content);
+    let value = plain[class_value_at(&plain)?..].trim_start().strip_prefix("<string>")?.split("</string>").next()?;
+    ["Interactive", "Standard", "Adaptive", "Background"]
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(value))
+        .then(|| value.to_string())
+}
+
+/// 등급이 없는 파일(1.1.23 이하가 씀)에 등급 **한 줄만** 끼운다 — 나머지 바이트는 그대로다. 끼웠으면 true.
+///
+/// 통째로 다시 쓰지 않는 까닭: 서식에 없는 것(사람이 넣은 `Nice`·`SoftResourceLimits`·주석)이 사라진다. 맨 위에 키가 있으면
+/// 값이 무엇이든 사람이 적은 것으로 보고 두고, 끝이 `</dict></plist>` 로 온전하지 않은 파일에는 손대지 않는다.
+///
+/// 새 파일을 만들어 바꿔치기한다(쓰다가 끊겨도 옛 파일이 남는다). 이름 바꾸기는 쓰기 금지 파일도 조용히 갈아치우고 링크를
+/// 끊으므로, 링크는 먼저 풀고 쓸 수 있는 파일인지 열어서 확인한다.
+fn add_missing_class(path: &Path, content: &str) -> std::io::Result<bool> {
+    let plain = blank_comments(content);
+    if class_value_at(&plain).is_some() {
+        return Ok(false);
+    }
+    let end = plain
+        .rfind("</dict>")
+        .filter(|at| dict_depth(&plain, *at) == 1)
+        .filter(|at| plain[at + "</dict>".len()..].split_whitespace().eq(["</plist>"]))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "plist 의 끝을 찾지 못했다"))?;
+    let body = format!(
+        "{}  <key>ProcessType</key><string>{LAUNCHD_PROCESS_TYPE}</string>\n{}",
+        &content[..end],
+        &content[end..]
+    );
+    let real = std::fs::canonicalize(path)?;
+    let mode = std::fs::OpenOptions::new().write(true).open(&real)?.metadata()?.permissions();
+    crate::atomic_write_bytes(&real, body.as_bytes())?;
+    std::fs::set_permissions(&real, mode)?;
+    Ok(true)
+}
+
 /// launchd plist 본문 — RunAtLoad(로그인 자동 기동) + KeepAlive(사망 시 재기동).
 /// 사용자 env 를 싣지 않는 형태(새 등록). 다시 쓰는 경로는 [`render_plist_preserving`] 을 쓴다.
 pub fn render_plist(daemon: &Path, log: &Path) -> String {
-    render_plist_with_env(daemon, log, &[])
+    render_plist_with_env(daemon, log, &[], LAUNCHD_PROCESS_TYPE)
 }
 
-/// 기존 plist 본문(`existing`)의 사용자 env(PATH 밖 `EnvironmentVariables` 키)를 **보존**한 채 plist 를
+/// 기존 plist 본문(`existing`)의 사용자 env(PATH 밖 `EnvironmentVariables` 키)와 작업 등급을 **보존**한 채 plist 를
 /// 렌더한다. `existing = None`(첫 등록)이면 [`render_plist`] 와 같은 바이트다. PATH 는 언제나 cys 관리 값.
 pub fn render_plist_preserving(daemon: &Path, log: &Path, existing: Option<&str>) -> String {
     let extra = existing.map(extract_user_env).unwrap_or_default();
-    render_plist_with_env(daemon, log, &extra)
+    let process_type = existing.and_then(extract_process_type);
+    render_plist_with_env(daemon, log, &extra, process_type.as_deref().unwrap_or(LAUNCHD_PROCESS_TYPE))
 }
 
-fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)]) -> String {
+fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)], process_type: &str) -> String {
     let extra: String = extra
         .iter()
         .map(|(k, v)| {
@@ -157,6 +244,7 @@ fn render_plist_with_env(daemon: &Path, log: &Path, extra: &[(String, String)]) 
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>{process_type}</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
@@ -222,17 +310,14 @@ fn extract_env_path(content: &str) -> Option<String> {
     Some(s.split("</string>").next()?.to_string())
 }
 
-/// 현재 기록된 plist가 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env** 둘 다.
-/// plist가 없거나 파싱 실패 시 false(=불일치로 간주 → 재기록 유도).
-fn plist_path_matches(daemon: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(plist_path()) else {
-        return false;
-    };
-    let path_ok = extract_program_path(&content).as_deref()
+/// plist 본문이 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env** 둘 다. 파싱 실패 시 false(→ 재기록 유도).
+/// 작업 등급은 여기서 보지 않는다([`register_at`]).
+fn plist_content_matches(content: &str, daemon: &Path) -> bool {
+    let path_ok = extract_program_path(content).as_deref()
         == Some(xml_escape(&daemon.display().to_string()).as_str());
     // ★B3(#6): PATH 결손·드리프트도 stale 이다. 이 항이 없으면 구형 plist 가 '신선'으로
     //   판정돼 재기록되지 않고, 결손이 그 기계에 영구 잔존한다.
-    let env_ok = extract_env_path(&content).as_deref()
+    let env_ok = extract_env_path(content).as_deref()
         == Some(xml_escape(&launchd_env_path(&crate::home_dir())).as_str());
     path_ok && env_ok
 }
@@ -246,14 +331,6 @@ pub fn launchd_will_serve(outcome: RegisterOutcome) -> bool {
         outcome,
         RegisterOutcome::Registered | RegisterOutcome::AlreadyRegistered
     )
-}
-
-/// plist를 ~/Library/LaunchAgents에 기록(부모 디렉터리 생성 포함). 기록한 경로 반환.
-/// 기존 plist 의 사용자 env 는 보존한다([`write_plist_at`]).
-pub fn write_plist(daemon: &Path) -> std::io::Result<PathBuf> {
-    let path = plist_path();
-    write_plist_at(&path, daemon, &log_path())?;
-    Ok(path)
 }
 
 /// `path` 에 plist 를 기록한다 — 그 자리에 이미 plist 가 있으면 사용자 env(PATH 밖 키)를 읽어 새 본문에
@@ -316,43 +393,70 @@ fn plan(fresh: bool, loaded: bool, daemon_running: bool) -> Plan {
 /// - 데몬 가동 중: plist만 보장(load 보류) → 현 세션 flock 단일소유 비파괴
 /// - fresh AND 적재 중: 무동작
 pub fn register_if_absent(daemon: &Path, daemon_running: bool) -> std::io::Result<RegisterOutcome> {
-    // fresh = plist 존재 AND 경로 일치(stale drift 아님).
-    let fresh = plist_path().exists() && plist_path_matches(daemon);
-    let p = plan(fresh, is_loaded(), daemon_running);
+    register_at(&plist_path(), daemon, is_loaded(), daemon_running, reload_job)
+}
+
+/// [`register_if_absent`] 의 몸통 — 경로·적재 여부·적재 명령을 인자로 받아 시험이 실제 launchd 와
+/// `~/Library/LaunchAgents` 를 건드리지 않게 한다.
+///
+/// 결정은 경로·PATH 만 보는 [`plan`] 이 1.1.23 과 똑같이 내린다. 작업 등급이 없는 것은 **재적재 사유가 아니다** — 앱만 바꿔
+/// 넣은 기계는 첫 실행 때 모두 이 상태인데, 그때 바쁜 데몬이 접속을 한 번 거절하면 `daemon_running` 이 거짓으로 읽힌다.
+/// 등급을 stale 로 치면 그 한 번에 `launchctl unload` 가 살아 있는 데몬과 좌석을 모두 끊는다. 등급을 적지 못한 것도
+/// 기록만 하고 넘어간다(좌석이 느릴 뿐 데몬은 떠야 한다). 새 등급은 다음 적재(로그인·갱신) 때 발효한다.
+fn register_at(
+    path: &Path,
+    daemon: &Path,
+    loaded: bool,
+    daemon_running: bool,
+    reload: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<RegisterOutcome> {
+    let existing = std::fs::read_to_string(path).ok();
+    let fresh = existing.as_deref().is_some_and(|c| plist_content_matches(c, daemon));
+    let p = plan(fresh, loaded, daemon_running);
+    let mut wrote = p.write;
     if p.write {
-        write_plist(daemon)?;
-        if !p.load {
-            // ★B3(#6): launchd 는 **적재 시점**의 plist 를 읽는다 — 파일만 갱신하면 가동 중인
-            //   잡의 env 는 그대로다. 사용자가 "고쳤는데 그대로"로 오인하지 않게 1줄 고지한다
-            //   (가동 중 데몬을 여기서 재적재하지 않는 것은 종전 계약 — 세션 단일 소유 비파괴).
-            eprintln!(
-                "[launchd] plist 갱신(PATH 등) — 가동 중 데몬에는 미적용 · 다음 로그인 또는 \
-                 재적재(launchctl unload/load) 시 발효"
-            );
-        }
+        write_plist_at(path, daemon, &log_path())?;
+    } else if let Some(content) = &existing {
+        wrote = add_missing_class(path, content).unwrap_or_else(|e| {
+            eprintln!("[launchd] 작업 등급(ProcessType)을 적지 못함: {e} — 파일은 그대로 두고 계속한다");
+            false
+        });
+    }
+    if wrote && !p.load {
+        // ★B3(#6): launchd 는 **적재 시점**의 plist 를 읽는다 — 파일만 갱신하면 가동 중인
+        //   잡의 env 는 그대로다. 사용자가 "고쳤는데 그대로"로 오인하지 않게 1줄 고지한다
+        //   (가동 중 데몬을 여기서 재적재하지 않는 것은 종전 계약 — 세션 단일 소유 비파괴).
+        eprintln!(
+            "[launchd] plist 갱신(PATH 등) — 가동 중 데몬에는 미적용 · 다음 로그인 또는 \
+             재적재(launchctl unload/load) 시 발효"
+        );
     }
     if p.load {
-        let path = plist_path();
-        // 재등록 대비 unload(실패 무시) 후 load.
-        let _ = std::process::Command::new("launchctl")
-            .args(["unload", "-w"])
-            .arg(&path)
-            .output();
-        let out = std::process::Command::new("launchctl")
-            .args(["load", "-w"])
-            .arg(&path)
-            .output()?;
-        if !out.status.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "launchctl load failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            ));
-        }
+        reload(path)?;
     }
     Ok(p.outcome)
+}
+
+/// 재등록 대비 unload(실패 무시) 후 load.
+fn reload_job(path: &Path) -> std::io::Result<()> {
+    let _ = std::process::Command::new("launchctl")
+        .args(["unload", "-w"])
+        .arg(path)
+        .output();
+    let out = std::process::Command::new("launchctl")
+        .args(["load", "-w"])
+        .arg(path)
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!(
+                "launchctl load failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -478,6 +582,7 @@ mod tests {
                 ("CYS_MAX_ACTIVE_WORKERS".into(), "64".into()),
                 ("CYS_NOTE".into(), "a&b<c>\"d'".into()),
             ],
+            LAUNCHD_PROCESS_TYPE,
         )
         .replace(&xml_escape(&launchd_env_path(&crate::home_dir())), "/usr/bin:/bin");
         std::fs::write(&path, &old).unwrap();
@@ -547,6 +652,302 @@ mod tests {
         assert!(extract_user_env(&render_plist(Path::new("/a/cysd"), Path::new("/a/l"))).is_empty());
     }
 
+    /// plist 의 한 값을 launchd 와 같은 눈(plutil)으로 꺼낸다 — 문자열 검색은 엉뚱한 dict 안의 키도 맞다고 한다.
+    fn plutil_raw(path: &Path, key: &str) -> String {
+        let v = std::process::Command::new("plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(v.status.success(), "plutil -extract {key} 실패: {}", String::from_utf8_lossy(&v.stdout));
+        String::from_utf8_lossy(&v.stdout).trim().to_string()
+    }
+
+    /// 1.1.23 이 쓴 plist 모양 = 지금 렌더에서 등급 줄만 뺀 것.
+    fn without_class(current: &str) -> String {
+        let old = current.replace("  <key>ProcessType</key><string>Interactive</string>\n", "");
+        assert_ne!(old, current, "대조군(1.1.23 모양)이 만들어지지 않았다");
+        old
+    }
+
+    /// ★cysd-qos-1222: 등급이 없으면 파일은 고치되 **다시 싣지는 않는다**. 앱만 바꿔 넣은 기계는 첫 실행 때 모두 이 상태라,
+    /// 등급을 재적재 사유로 삼으면 접속 한 번 거절(`daemon_running` = 거짓)이 살아 있는 좌석 전멸이 된다.
+    #[test]
+    fn a_missing_class_never_changes_the_1_1_23_decision() {
+        let moved = "/Users/x/Applications/";
+        for (what, body, fresh) in [
+            ("등급 없음", v1123_file("", ""), true),
+            ("등급 있음", render_plist(Path::new(APP_DAEMON), &log_path()), true),
+            ("등급 없음 · 옛 경로", v1123_file("/Applications/", moved), false),
+        ] {
+            for loaded in [true, false] {
+                for running in [true, false] {
+                    let (path, out, reloaded) = start_app_once("decide", &body, loaded, running);
+                    let want = plan(fresh, loaded, running);
+                    let at = format!("{what} loaded={loaded} running={running}");
+                    assert_eq!((out.unwrap(), reloaded), (want.outcome, want.load), "{at}");
+                    assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive", "{at}");
+                    sweep(&path);
+                }
+            }
+        }
+    }
+
+    /// ★cysd-qos-1222: 다시 쓰면 맨 위 dict 에 등급이 채워지고 운영자 env 는 남는다.
+    #[test]
+    fn rewrite_adds_the_interactive_class_and_keeps_user_env() {
+        let daemon = Path::new("/Applications/cys.app/Contents/MacOS/cysd");
+        let log = Path::new("/tmp/cysd.log");
+        let env = [("CYS_MAX_ACTIVE_WORKERS".to_string(), "64".to_string())];
+        let current = render_plist_with_env(daemon, log, &env, LAUNCHD_PROCESS_TYPE);
+        let path = scratch_plist("class");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, without_class(&current)).unwrap();
+        write_plist_at(&path, daemon, log).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive");
+        assert_eq!(plutil_raw(&path, "EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS"), "64");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// ★cysd-qos-1222: 사람이 고른 등급(배터리를 아끼려는 Standard)은 앱이 켜질 때 되돌리지 않는다. plutil 이 다시 저장한
+    /// 여러 줄 모양에서도 같다. launchd 가 모르는 값은 고른 것으로 치지 않는다.
+    #[test]
+    fn a_class_chosen_by_the_user_survives_rewrites() {
+        let daemon = Path::new("/Applications/cys.app/Contents/MacOS/cysd");
+        let log = Path::new("/tmp/cysd.log");
+        let path = scratch_plist("userclass");
+        write_plist_at(&path, daemon, log).unwrap();
+        let edit = std::process::Command::new("plutil")
+            .args(["-replace", "ProcessType", "-string", "Standard"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(edit.status.success());
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert!(!add_missing_class(&path, &edited).unwrap(), "사람이 고른 등급을 앱이 켜질 때마다 되돌린다");
+        // 앱 이동 등 다른 까닭으로 다시 써도 고른 등급은 남는다.
+        write_plist_at(&path, Path::new("/Users/x/Applications/cys.app/Contents/MacOS/cysd"), log).unwrap();
+        assert_eq!(plutil_raw(&path, "ProcessType"), "Standard");
+
+        // launchd 는 등급 이름의 대소문자를 가리지 않는다(실측: `interactive` → spawn type = interactive).
+        assert_eq!(extract_process_type(&render_plist_with_env(daemon, log, &[], "standard")), Some("standard".to_string()));
+        // 다른 까닭으로 통째로 다시 쓸 때, 모르는 값은 기본값이 된다.
+        for unknown in ["Fast", ""] {
+            let p = render_plist_with_env(daemon, log, &[], unknown);
+            assert_eq!(render_plist_preserving(daemon, log, Some(&p)), render_plist(daemon, log));
+        }
+
+        // 같은 키가 여럿 보여도 맥이 읽는 것과 같은 값을 읽는다(정답 = plutil).
+        let line = "  <key>ProcessType</key><string>Interactive</string>\n";
+        let std_line = line.replace("Interactive", "Standard");
+        let base = render_plist_with_env(daemon, log, &[("ProcessType".to_string(), "x".to_string())], "Interactive");
+        for (what, body) in [
+            ("옛 줄을 주석으로 남김", base.replace(line, &format!("  <!--{}-->\n{std_line}", line.trim()))),
+            ("옛 줄을 뒤에 주석으로 남김", base.replace(line, &format!("{std_line}  <!--{}-->\n", line.trim()))),
+            ("키 두 번", base.replace(line, &format!("{line}{std_line}"))),
+            ("같은 이름의 env", base.replace(line, &std_line)),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            assert_eq!(extract_process_type(&body), Some(plutil_raw(&path, "ProcessType")), "{what}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    const APP_DAEMON: &str = "/Applications/cys.app/Contents/MacOS/cysd";
+    const CLASS_LINE: &str = "  <key>ProcessType</key><string>Interactive</string>\n";
+
+    /// 1.1.23 이 쓴 파일(등급만 없음)에 `from` → `to` 로 사람이 손댄 것.
+    fn v1123_file(from: &str, to: &str) -> String {
+        let body = without_class(&render_plist(Path::new(APP_DAEMON), &log_path()));
+        let edited = body.replacen(from, to, 1);
+        assert!(from == to || edited != body, "대조군이 만들어지지 않았다: {from}");
+        edited
+    }
+
+    /// `body` 를 새 자리에 두고 앱이 한 번 켜진 것처럼 등록한다 → (파일 자리, 결과, 다시 실었는가).
+    fn start_app_once(tag: &str, body: &str, loaded: bool, running: bool) -> (PathBuf, std::io::Result<RegisterOutcome>, bool) {
+        let path = scratch_plist(tag);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        let (out, reloaded) = start_app_at(&path, loaded, running);
+        (path, out, reloaded)
+    }
+
+    fn start_app_at(path: &Path, loaded: bool, running: bool) -> (std::io::Result<RegisterOutcome>, bool) {
+        let reloaded = std::cell::Cell::new(false);
+        let out = register_at(path, Path::new(APP_DAEMON), loaded, running, |_| {
+            reloaded.set(true);
+            Ok(())
+        });
+        (out, reloaded.get())
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn sweep(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// ★cysd-qos-fix-1222: 등급만 없는 파일에는 그 한 줄만 는다 — 사람이 넣은 Nice·SoftResourceLimits·주석·환경값이 그대로다.
+    #[test]
+    fn a_missing_class_adds_one_line_and_changes_nothing_else() {
+        let extra = "  <!-- 내 메모 -->\n  <key>Nice</key><integer>5</integer>\n  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>\n  <key>ThrottleInterval</key><integer>30</integer>";
+        let old = v1123_file("  <key>ThrottleInterval</key><integer>10</integer>", extra);
+        let (path, out, reloaded) = start_app_once("oneline", &old, true, false);
+        assert_eq!(out.unwrap(), RegisterOutcome::AlreadyRegistered);
+        assert!(!reloaded, "등급 때문에 데몬을 다시 실었다");
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(got.replacen(CLASS_LINE, "", 1), old, "등급 한 줄 말고 다른 것이 바뀌었다");
+        for (key, want) in [("ProcessType", "Interactive"), ("Nice", "5"), ("SoftResourceLimits.NumberOfFiles", "65536"), ("ThrottleInterval", "30")] {
+            assert_eq!(plutil_raw(&path, key), want, "{key}");
+        }
+        // 다음에 켤 때는 더 쓸 것이 없다.
+        start_app_at(&path, true, true).0.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), got, "켤 때마다 줄이 는다");
+        sweep(&path);
+    }
+
+    /// ★cysd-qos-fix-1222: 주석으로 꺼 둔 환경값은 꺼진 채로 남는다 — 되살아나면 다음 로그인부터 좌석 자동 복원이 꺼진다.
+    /// 앱을 옮겨 파일을 통째로 다시 쓸 때도 같다.
+    #[test]
+    fn a_commented_out_env_stays_off() {
+        let off = "<dict><!-- <key>CYS_NO_AUTORESTORE</key><string>1</string> --><key>PATH</key>";
+        let old = v1123_file("<dict><key>PATH</key>", off);
+        for body in [old.clone(), old.replace("/Applications/", "/Users/x/Applications/")] {
+            let (path, out, _) = start_app_once("envoff", &body, true, true);
+            out.unwrap();
+            let v = std::process::Command::new("plutil")
+                .args(["-extract", "EnvironmentVariables", "json", "-o", "-"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let env = String::from_utf8_lossy(&v.stdout);
+            assert!(v.status.success() && env.contains("PATH"), "{env}");
+            assert!(!env.contains("CYS_NO_AUTORESTORE"), "주석으로 꺼 둔 값이 되살아났다: {env}");
+            assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive");
+            sweep(&path);
+        }
+    }
+
+    /// ★cysd-qos-fix-1222: 있던 파일을 그 자리에서 고쳐 쓰지 않는다. 먼저 열어 둔 손잡이로 옛 내용이 끝까지 읽혀야
+    /// 쓰다가 끊겨도 옛 파일이 남는다(그 자리에서 고쳐 쓰면 0 바이트가 남고, 다음 실행이 데몬을 내렸다 싣는다).
+    #[test]
+    fn the_old_file_is_replaced_whole_never_truncated() {
+        use std::io::Read;
+        let old = v1123_file("", "");
+        let path = scratch_plist("swap");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        start_app_at(&path, true, true).0.unwrap();
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, old, "옛 파일을 그 자리에서 고쳐 썼다");
+        assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "임시 파일이 남았다");
+        sweep(&path);
+    }
+
+    /// ★cysd-qos-fix-1222: 등급을 못 적어도 판정과 적재는 1.1.23 과 같다 — 사람이 잠근 파일은 잠긴 채 그대로 둔다.
+    #[test]
+    fn an_unwritable_file_still_gets_the_1_1_23_decision() {
+        let old = v1123_file("", "");
+        for (what, file_mode, dir_mode) in [("쓰기 금지 파일", 0o444, 0o755), ("쓰기 금지 폴더", 0o644, 0o555)] {
+            for loaded in [true, false] {
+                for running in [true, false] {
+                    let path = scratch_plist("locked");
+                    let dir = path.parent().unwrap();
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(&path, &old).unwrap();
+                    set_mode(&path, file_mode);
+                    set_mode(dir, dir_mode);
+                    let (out, reloaded) = start_app_at(&path, loaded, running);
+                    let at = format!("{what} loaded={loaded} running={running}");
+                    set_mode(dir, 0o755);
+                    let want = plan(true, loaded, running);
+                    assert_eq!(out.unwrap_or_else(|e| panic!("{at}: {e}")), want.outcome, "{at}");
+                    assert_eq!(reloaded, want.load, "{at}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "{at}");
+                    assert_eq!(mode_of(&path), file_mode, "{at}");
+                    sweep(&path);
+                }
+            }
+        }
+    }
+
+    /// ★cysd-qos-fix-1222: 바꿔치기가 파일 권한을 넓히지 않고, 심볼릭 링크는 링크로 남긴 채 가리키는 파일을 고친다.
+    #[test]
+    fn mode_and_symlink_survive_the_swap() {
+        let old = v1123_file("", "");
+        for mode in [0o600, 0o644] {
+            let path = scratch_plist("mode");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &old).unwrap();
+            set_mode(&path, mode);
+            start_app_at(&path, true, true).0.unwrap();
+            assert_eq!(mode_of(&path), mode);
+            assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive");
+            sweep(&path);
+        }
+        let path = scratch_plist("link");
+        let real = path.parent().unwrap().parent().unwrap().join("dotfiles").join("cysd.plist");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&real, &old).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/cysd.plist", &path).unwrap();
+        start_app_at(&path, true, true).0.unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), Path::new("../dotfiles/cysd.plist"), "링크가 보통 파일로 바뀌었다");
+        assert_eq!(plutil_raw(&real, "ProcessType"), "Interactive");
+        sweep(&path);
+    }
+
+    /// ★cysd-qos-fix-1222: 등급은 맨 위 dict 의 진짜 키만 친다. 주석 안이나 환경값 이름의 ProcessType 은 등급이 아니고(채운다),
+    /// 맨 위에 키가 있으면 값이 무엇이든 두 번째 줄을 더하지 않는다. 끝이 온전하지 않은 파일에는 손대지 않는다.
+    #[test]
+    fn only_a_real_top_level_class_counts() {
+        let throttle = "  <key>ThrottleInterval</key>";
+        for (what, body) in [
+            ("주석 안에만", v1123_file(throttle, &format!("  <!-- <key>ProcessType</key><string>Standard</string> -->\n{throttle}"))),
+            ("환경값 이름", v1123_file("<dict><key>PATH</key>", "<dict><key>ProcessType</key><string>Standard</string><key>PATH</key>")),
+            ("끝 주석 안의 </dict>", v1123_file("</dict>\n</plist>", "<!-- </dict> --></dict>\n<!-- </dict> -->\n</plist>")),
+            ("한 줄로 붙은 끝", v1123_file("\n</dict>\n</plist>\n", "</dict></plist>")),
+        ] {
+            let (path, out, _) = start_app_once("top", &body, true, true);
+            out.unwrap();
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(plutil_raw(&path, "ProcessType"), "Interactive", "{what}");
+            assert_eq!(got.replacen(CLASS_LINE, "", 1), body, "{what}");
+            sweep(&path);
+        }
+        let with = |value: &str| v1123_file(throttle, &format!("  <key>ProcessType</key>{value}\n{throttle}"));
+        let whole = v1123_file("", "");
+        for (what, body) in [
+            ("키와 값 사이 주석", with("<!-- 내 값 --><string>Standard</string>")),
+            ("모르는 값", with("<string>Fast</string>")),
+            ("CDATA", with("<string><![CDATA[Standard]]></string>")),
+            ("뒤가 잘린 파일", whole[..whole.find("  <key>RunAtLoad").unwrap()].to_string()),
+            ("닫히지 않은 주석", v1123_file("</dict>\n</plist>", "<!-- </dict>\n</plist>")),
+            ("마지막 줄이 잘린 파일", v1123_file("</plist>\n", "")),
+            ("값 안의 </dict> 글자", with("<string>Standard</string>").replacen("<dict><key>PATH</key>", "<dict><key>N</key><string><![CDATA[</dict>]]></string><key>PATH</key>", 1)),
+        ] {
+            let (path, out, reloaded) = start_app_once("keep", &body, true, false);
+            assert_eq!(out.unwrap(), RegisterOutcome::AlreadyRegistered, "{what}");
+            assert!(!reloaded, "{what}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{what}");
+            sweep(&path);
+        }
+        assert_eq!(extract_process_type(&with("<!-- 내 값 --><string>Standard</string>")), Some("Standard".to_string()));
+    }
+
     #[test]
     fn plan_outcomes_with_fresh_loaded_running() {
         use RegisterOutcome::*;
@@ -563,6 +964,9 @@ mod tests {
         assert_eq!(tup(plan(false, false, false)), (true, true, Registered));
         // 데몬 가동 중(非fresh) → plist write·load 보류.
         assert_eq!(tup(plan(false, false, true)), (true, false, DeferredDaemonRunning));
+        // 적재 중인데 stale: 데몬이 살아 있으면 파일만, 없을 때만 다시 싣는다.
+        assert_eq!(tup(plan(false, true, true)), (true, false, DeferredDaemonRunning));
+        assert_eq!(tup(plan(false, true, false)), (true, true, Registered));
         // 데몬 가동 중(fresh·미적재) → load 보류(flock 충돌 회피·write 불요).
         assert_eq!(tup(plan(true, false, true)), (false, false, DeferredDaemonRunning));
     }
@@ -580,7 +984,7 @@ mod tests {
             extract_program_path(&plist).as_deref(),
             Some("/Applications/cys.app/Contents/MacOS/cysd")
         );
-        // 이스케이프 경로도 그대로(이스케이프된 형태로) 추출 — plist_path_matches는 동일 형태끼리 비교.
+        // 이스케이프 경로도 그대로(이스케이프된 형태로) 추출 — plist_content_matches는 동일 형태끼리 비교.
         let weird = Path::new("/Users/x/a&b/MacOS/cysd");
         let plist = render_plist(weird, Path::new("/tmp/cysd.log"));
         assert_eq!(extract_program_path(&plist).as_deref(), Some("/Users/x/a&amp;b/MacOS/cysd"));

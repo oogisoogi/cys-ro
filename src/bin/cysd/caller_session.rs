@@ -183,10 +183,9 @@ pub(crate) fn classify(
     }
 }
 
-/// 실제 OS 판독기(macOS·Linux).
-#[cfg(unix)]
 /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-0 (3) 「못 가르는 꼴」 의 예외) ② 갈래만 — 세션 리더가 살아 있고 그 **바로 위 부모**가
 /// 좌석 pid 이면 그 좌석 pid. ①(세션 = 좌석 pid)·③~⑥ 은 None(세션 번호로 댄 좌석은 에이전트를 거쳤는지 모른다 = 사람 쪽).
+#[cfg_attr(not(unix), allow(dead_code))] // 부르는 자리(cycle_guarantor)가 유닉스에만 있다
 pub(crate) fn leader_parent_seat_pid(caller_pid: u32, seat_pids: &HashMap<u32, u64>, v: &impl ProcView) -> Option<u32> {
     let sid = v.sid_of(caller_pid)?;
     if seat_pids.contains_key(&sid) || sid <= 1 || !v.alive(sid) {
@@ -195,6 +194,8 @@ pub(crate) fn leader_parent_seat_pid(caller_pid: u32, seat_pids: &HashMap<u32, u
     v.parent_of(sid).filter(|p| seat_pids.contains_key(p))
 }
 
+/// 실제 OS 판독기(macOS·Linux).
+#[cfg(unix)]
 pub(crate) struct OsProcView;
 
 #[cfg(unix)]

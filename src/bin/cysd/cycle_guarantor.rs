@@ -492,15 +492,20 @@ pub(crate) fn confirmed_injector(
     }
     // 사슬이 좌석 뿌리에 닿기 전에 끊김(떨어져 나간 프로세스) — caller_session ② 갈래(세션 리더의 바로 위 부모 = 좌석 pid)이고
     // 그 좌석 뿌리 자신이 에이전트일 때만 ㉮(리더 = 에이전트의 도구 셸) · 그 밖 갈래 = 사람 쪽(설계 5-0 (3) 「못 가르는 꼴」 예외 하나).
-    if cfg!(unix) {
+    //   세션 판독기(OsProcView)는 유닉스에만 있다 — `if cfg!(unix)` 는 윈도우에서도 컴파일되므로 `#[cfg]` 로 뺀다.
+    #[cfg(unix)]
+    let detached = {
         let seat_pids: std::collections::HashMap<u32, u64> = seats.iter().map(|s| (s.pid, s.id)).collect();
         let lp = crate::caller_session::leader_parent_seat_pid(caller_pid, &seat_pids, &crate::caller_session::OsProcView);
-        return detached_agent_seat(lp, &roots, &hop_of);
-    }
-    (None, None)
+        detached_agent_seat(lp, &roots, &hop_of)
+    };
+    #[cfg(not(unix))]
+    let detached = (None, None);
+    detached
 }
 
 /// caller_session ② 예외(순수) — 리더 부모 좌석 pid 가 있고 그 좌석 뿌리 홉 자신이 그 좌석 에이전트면 ㉮ · 뿌리 이미지 못 읽음 = 사람 쪽 + image_unreadable.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn detached_agent_seat(
     leader_parent: Option<u32>,
     roots: &std::collections::HashMap<u32, Option<(String, String)>>,

@@ -1127,6 +1127,70 @@ def h_asset_1():
     return " · ".join(notes)
 
 
+@specimen("H-BRANCH-1", "W0",
+          "가지 빠짐 방지 — 로컬 가지가 더한 줄이 이 나무에 문턱만큼 없는데 판정표(docs/BRANCH-LEDGER.md)에 줄이 없으면 적색"
+          " · 머리가 바뀐 판정·까닭 없는 판정 = 적색 · 판 후보에서는 「진행 중」 도 적색 · 가지 없는 기계는 「건너뜀」(초록 아님)",
+          ["cysr-1124-close-1222", "판 누락(검증 끝난 가지가 48일 동안 어느 판에도 안 실림)", "CI-only-게이트"])
+def h_branch_1():
+    """검증까지 끝난 가지 하나(새 파일 없이 고치기만 한 가지)가 판 번호가 밀리는 사이 범위표 어느 칸에도 오르지 못한 채 여러 판이 나갔다
+    (12-22 실측). 「통합 때 전수 대조」 라는 글은 아무도 돌리지 않았다 — 그래서 기계가 센다.
+
+      ⓐ 산 판정 — 이 저장소의 로컬 가지 전부로 `scripts/branch_ledger_check.py` rc 0(본부 = 「초록」 · CI = 「건너뜀」).
+         판 후보(판 번호에 태그가 아직 없음)면 검사기가 스스로 엄격 모드로 잰다 · 태그 직전 최종 관문 = scripts/pre-tag-ci-check.py.
+      ⓑ 양성 대조 — 임시 저장소에서 고치기만 한 빠진 가지 하나를 두면 rc 1 이고 그 이름이 나온다(뭉쳐 실린 가지는 이름이 안 나온다).
+      ⓒ 측정 불능 대조 — 가지가 하나뿐인 저장소에서 「건너뜀」 이라 말하고 「초록」 이라 말하지 않는다."""
+    chk = os.path.join(REPO_DIR, "scripts", "branch_ledger_check.py")
+    if not os.path.isfile(chk):
+        if _is_git_checkout():
+            raise Fail("레포 체크아웃인데 가지 판정표 검사기가 없다: %s" % chk)
+        raise Skip("레포 체크아웃이 아니다(배포 팩 실행) — 가지 판정표 검사기 부재")
+    if not _is_git_checkout():
+        raise Skip("git 체크아웃이 아니다 — 잴 가지가 없다")
+    notes = []
+    r = _run([sys.executable, chk], timeout=900)
+    need(r.returncode == 0, "ⓐ 산 판정 적색(exit=%d)\n%s%s" % (r.returncode, r.stdout[-3500:], r.stderr[-800:]))
+    notes.append("ⓐ " + (r.stdout.strip().splitlines() or [""])[-1][:200])
+    tmp = tempfile.mkdtemp(prefix="cys-branch-ledger-")
+    try:
+        repo = os.path.join(tmp, "r")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+
+        def g(*args):
+            p = _run(["git", "-C", repo] + list(args), env=env, timeout=60)
+            need(p.returncode == 0, "대조 저장소 준비 실패(git %s): %s" % (" ".join(args), (p.stdout + p.stderr)[-300:]))
+
+        def lines(tag, n):
+            return "".join("let %s_%02d = compute_%s(%d, 0);\n" % (tag, i, tag, i) for i in range(n))
+        _w(os.path.join(repo, "src", "a.rs"), lines("alpha", 40), 0o644)
+        _w(os.path.join(repo, "docs", "BRANCH-LEDGER.md"),
+           "<!-- branch-ledger:begin -->\n| 가지 | 머리 | 판정 | 까닭 |\n|---|---|---|---|\n<!-- branch-ledger:end -->\n", 0o644)
+        g("init", "-q", "-b", "main")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+        r = _run([sys.executable, chk, "--repo", repo], timeout=120)
+        need(r.returncode == 0 and "건너뜀" in r.stdout and "초록" not in r.stdout,
+             "ⓒ 가지 하나뿐인 저장소 판정이 계약과 다르다(exit=%d): %s" % (r.returncode, r.stdout[-400:]))
+        notes.append("ⓒ 건너뜀 표시 OK")
+        for i in range(10):
+            g("branch", "old/%d" % i)
+        for name, tag in (("fix/zz-lost-edit", "lost"), ("feat/zz-shipped", "ship")):
+            g("checkout", "-q", "-b", name, "main")
+            _w(os.path.join(repo, "src", "a.rs"), lines("alpha", 25) + lines(tag, 15), 0o644)   # 새 파일 없이 고치기만
+            g("commit", "-qam", name)
+            g("checkout", "-q", "main")
+        g("merge", "-q", "--squash", "feat/zz-shipped")
+        g("commit", "-qm", "squash")
+        r = _run([sys.executable, chk, "--repo", repo], timeout=120)
+        need(r.returncode == 1 and "fix/zz-lost-edit" in r.stdout and "feat/zz-shipped" not in r.stdout,
+             "ⓑ 고치기만 한 빠진 가지를 못 잡았거나 실린 가지를 빠졌다고 했다(exit=%d): %s" % (r.returncode, r.stdout[-600:]))
+        notes.append("ⓑ 고치기만 한 빠진 가지 적발 OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return " · ".join(notes)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 0. 베이스라인 (결정론 회귀 — 재감사 부채 V3)
 # ═══════════════════════════════════════════════════════════════════════════

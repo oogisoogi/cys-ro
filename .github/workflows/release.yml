@@ -1018,6 +1018,17 @@ jobs:
           [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
           python3 "$f"
 
+      # (cysr 1.1.24 · TICKET=cysr-1124-close-1222) 가지 빠짐 방지 게이트 시험 — ci-branch 와 같은 커밋 편입 · pack-release 미편입 사유 = ci-branch 레인 대조 ALLOWED.
+      #   타깃 무관 파이썬 시험이라 맥 두 레그 중 aarch64 1회만(위 4종 스텝과 같은 관례).
+      - name: 가지 빠짐 방지 게이트 (test_branch_ledger_check · macOS 전용)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_branch_ledger_check.py"
+          [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+          python3 "$f"
+
       # (cysr 1.1.8 U3) 발행 쪽 스크립트 시험 — ci-branch·pack-release 와 같은 커밋 3레인 대칭(게이트 소비 레인이 셋 다).
       #   타깃 무관 파이썬 시험이라 맥 두 레그 중 aarch64 1회만(위 4종 스텝과 같은 관례).
       #   ★2판(codex 1R #17): 디버그 cys(update-verify)를 U1 왕복 검증기로 주입 + CYS_U3_REQUIRE_ALL=1(건너뜀 = 실패) ·

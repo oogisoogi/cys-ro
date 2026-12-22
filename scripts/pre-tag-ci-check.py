@@ -8,6 +8,9 @@
 
 ★gh 불필요: 공개 저장소의 Actions 런·잡 목록은 인증 없이 조회된다(익명 한도 시간당 60회 · --wait 는 60초 간격).
   실패한 런은 잡·스텝 이름과 check-run annotation(익명으로 읽히는 유일한 실패 사유 채널)을 함께 보여 준다.
+★가지 빠짐도 여기서 막는다(1.1.24 · TICKET=cysr-1124-close-1222): 태그할 커밋에 안 실린 로컬 가지가 판정표 docs/BRANCH-LEDGER.md 에 「실림 / 뺌 + 까닭」
+  으로 다 적혀 있는지 `scripts/branch_ledger_check.py --strict --base <SHA>` 를 먼저 돌린다. 건강 관문의 H-BRANCH-1 이 같은 것을 재지만, 그 관문의
+  붉음은 「기준판과 같은 붉음」 으로 면제되곤 했다(H-ASSET-1 이 1.1.22·1.1.23 에서 그랬다) — 태그 직전의 이 자리는 종료 코드 하나로 막는다.
 ★성공한 런도 그 잡의 check-run annotation 가운데 `failure`·`warning` 수준이 있으면 **제목을 요약해 보여 준다**(0.14.43 성찰 R2F-PK · A4 m1):
   `continue-on-error` 스텝(예 windows-health 의 cysd 전량 · hwmon 스텝)의 실패는 런·잡 결론이 success 라 이 판정이 볼 수 없고, 진짜 결과는 annotation 에만 있다 —
   요약은 **종료 코드를 바꾸지 않는다**(비차단 실패가 태그 전에 사람 눈에 들어오게 할 뿐). 못 읽으면 "annotation 을 읽지 못했다" 한 줄(판정은 그대로).
@@ -16,11 +19,12 @@
 사용: python3 scripts/pre-tag-ci-check.py [<SHA 또는 ref>] [--wait <분>] [--repo <owner/name>]
       python3 scripts/pre-tag-ci-check.py --self-test      # 판정 규칙 자기 검체(네트워크 0)
   SHA 기본 = HEAD · repo 기본 = git remote origin. --wait N 은 진행 중·런 없음 상태를 최대 N분 다시 본다.
-exit 0 = 필수 워크플로(ci-branch · windows-build · windows-health) 셋 다 같은 SHA 에서 success → 태그해도 된다
-     1 = 하나라도 실패·취소·진행 중·런 없음 → 태그 금지(fail-closed)
-     2 = 판정 불가(네트워크·API 한도·응답 형식·인자) → 태그 금지(통과가 아니다)
+exit 0 = 필수 워크플로(ci-branch · windows-build · windows-health) 셋 다 같은 SHA 에서 success ∧ 가지 판정표 초록 → 태그해도 된다
+     1 = 하나라도 실패·취소·진행 중·런 없음 · 판정 없는 가지가 남음 → 태그 금지(fail-closed)
+     2 = 판정 불가(네트워크·API 한도·응답 형식·인자 · 가지를 재지 못함) → 태그 금지(통과가 아니다)
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -162,6 +166,23 @@ def explain_warnings(run, getter=None, out=print):
         out("     annotation 점검: failure·warning 없음(잡 %d개)" % len(jobs))
 
 
+def branch_ledger(sha):
+    """안 실린 가지가 판정표에 다 적혀 있는가 — 엄격 모드로 재고 그 출력을 그대로 보인 뒤 종료 코드(0·1·2)를 돌려준다."""
+    chk = os.path.join(os.path.dirname(os.path.abspath(__file__)), "branch_ledger_check.py")
+    if not os.path.isfile(chk):
+        print("  가지 판정표: 재지 못함 — 검사기가 옆에 없다(%s). 이 도구는 판 후보의 작업나무에서 부른다" % chk)
+        return 2
+    print("  가지 판정표(엄격):", flush=True)
+    r = subprocess.run([sys.executable, chk, "--strict", "--rows", "--base", sha], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    print("\n".join("     " + l for l in (r.stdout + r.stderr).strip().splitlines()), flush=True)
+    return r.returncode if r.returncode in (0, 1) else 2
+
+
+def combine(ci, ledger):
+    """두 판정을 한 종료 코드로 — 0 은 둘 다 0 일 때뿐이고, 붉음(1)이 판정 불가(2)보다 앞선다."""
+    return 1 if 1 in (ci, ledger) else 2 if (ci or ledger) else 0
+
+
 def check(repo, sha):
     data = get("%s/repos/%s/actions/runs?head_sha=%s&per_page=100" % (API, repo, sha))
     runs = data.get("workflow_runs")
@@ -255,6 +276,10 @@ def self_test():
     for name, okk in checks:
         print("%s | %s" % ("PASS" if okk else "FAIL", name))
         bad += not okk
+    for ci, bl, want in ((0, 0, 0), (0, 1, 1), (0, 2, 2), (1, 0, 1), (1, 2, 1), (2, 1, 1), (2, 0, 2)):
+        got = combine(ci, bl)
+        print("%s | CI %d · 가지 판정표 %d | 기대 %d · 실제 %d" % ("PASS" if got == want else "FAIL", ci, bl, want, got))
+        bad += got != want
     print("== 자기 검체: FAIL %d건" % bad)
     return 1 if bad else 0
 
@@ -280,6 +305,7 @@ def main(argv):
         print("판정 불가(2) — 인자·저장소: %s" % e)
         return 2
     print("태그 전 CI 점검: %s @ %s (%s)" % (repo, sha, ref))
+    ledger = branch_ledger(sha)     # 네트워크를 기다리기 전에 — 붉으면 표를 채우는 동안 CI 가 끝난다
     deadline = time.time() + wait_min * 60
     while True:
         try:
@@ -287,10 +313,10 @@ def main(argv):
         except urllib.error.HTTPError as e:
             left = e.headers.get("X-RateLimit-Remaining") if e.headers else None
             print("판정 불가(2) — GitHub API HTTP %s%s" % (e.code, " · 남은 익명 한도 %s" % left if left is not None else ""))
-            return 2
+            return combine(2, ledger)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             print("판정 불가(2) — %s" % e)
-            return 2
+            return combine(2, ledger)
         if code == 0 or not waitable or time.time() >= deadline:
             break
         pending = [r[0] for r in rows if r[1] != "success"]
@@ -304,11 +330,13 @@ def main(argv):
                 explain_failure(run)
             elif run.get("status") == "completed":
                 explain_warnings(run)   # 성공한 런의 failure·warning annotation — 비차단 실패가 태그 전에 눈에 들어오게(종료 코드 불변)
-    if code == 0:
+    if code == 0 and ledger:
+        print("판정: %d — 태그 금지(CI 는 초록이지만 위 가지 판정표가 %s)" % (ledger, "붉다 — docs/BRANCH-LEDGER.md 에 줄을 적고 다시 부른다" if ledger == 1 else "재지 못했다"))
+    elif code == 0:
         print("판정: 0 — 같은 SHA 의 필수 워크플로가 모두 success 다(태그해도 된다 · 위 annotation 요약에 failure 가 있으면 비차단 실패이니 눈으로 확인하라)")
     else:
         print("판정: 1 — 태그 금지(초록이 아니다 · 진행 중이면 --wait 로 기다렸다 다시 확인하라)")
-    return code
+    return combine(code, ledger)
 
 
 if __name__ == "__main__":

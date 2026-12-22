@@ -226,6 +226,9 @@ replay 로 거부한다(`src/packsig.rs` ⓔ). 벤더 팩을 받은 기계는 �
      이 **모두 success** 여야 한다(0.14.43 부터 `windows-health` 포함 — 태그 레인의 `windows-health-gate` 가 같은 SHA 의
      windows-health 완주 런을 요구하므로, 이 워크플로를 안 보면 4종이 rc=0 이어도 태그 레인이 죽는다).
      진행 중·런 없음·실패·취소는 전부 rc=1(태그 금지), 네트워크·API 한도는 rc=2(판정 불가 — 통과 아님).
+   - **안 실린 가지도 여기서 막는다**(1.1.24): 이 도구는 CI 를 보기 전에 `scripts/branch_ledger_check.py --strict --base <SHA>` 를 돌린다 —
+     로컬 가지 가운데 이 커밋에 안 실린 것이 `docs/BRANCH-LEDGER.md` 에 「실림 / 뺌 + 까닭」 으로 다 적혀 있지 않으면 CI 가 초록이어도 rc=1 이다.
+     판 후보의 작업나무에서 부른다. 붉으면 붙일 줄이 함께 나온다 — 까닭을 적고 다시 부른다(표는 작업나무의 것을 읽으므로 후보를 다시 만들지 않는다).
    - (0.14.52 · W-GATE) `windows-build` now runs the packaged `cys.exe --help` dry run (step `Packaged cys.exe --help gate (default stack · blocking · before upload)`) with the SAME run body as the blocking `release.yml` Windows step, so this check makes it a tag condition; it is a SEPARATE build instance (built without `--target`) and does NOT replace the in-release step (CEO ruling 2026-10-22).
    - **gh 불필요**: 공개 저장소의 Actions 런·잡 목록은 인증 없이 조회된다(익명 한도 시간당 60회).
      `--wait N` 은 진행 중인 런을 60초 간격으로 최대 N분 기다리고, 실패한 런은 잡·스텝·annotation 을 보여 준다.
@@ -393,7 +396,7 @@ bash scripts/check-no-ioreport-link.sh <cysd 바이너리 경로>
 - [ ] 배포 zip(`cysr-macos-arm64-v<판>.zip` 등)을 풀어 나온 `cysr.app` 설치 → 앱 실행 → `cysr status` 동작
 - [ ] 버전 문자열 **8곳(수동 6 + `Cargo.lock` 2패키지)** 일치 — `sh scripts/version-check.sh vX.Y.Z` rc=0
 - [ ] **★태그 전 사전 게이트 4종 rc=0 — §0-C** (version-check · `sh scripts/win-typecheck.sh` ·
-      `python3 scripts/pre-tag-ci-check.py --wait 60` = 같은 SHA 의 ci-branch·windows-build·windows-health success ·
+      `python3 scripts/pre-tag-ci-check.py --wait 60` = 같은 SHA 의 ci-branch·windows-build·windows-health success ∧ 안 실린 가지 판정표 초록 ·
       `bash scripts/scan-pack-secrets.sh` = 팩 콘텐츠 clean)
       (범프 후 `cargo` 가 lock 을 다시 쓰게 하고 그 결과를
       범프 커밋에 함께 담아라. 손편집 금지 · S23)

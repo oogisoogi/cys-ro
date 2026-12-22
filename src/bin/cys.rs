@@ -18335,6 +18335,7 @@ fn apply_seat_settings_arg(cmd: &mut String, role: &str, agent: &str) {
         &cys::seat_policy_permissions_allow(),
         &cys::rc_allowed_roles(),
         cys::rc_master_autostart(),
+        cys::seat_cross_session_refuse(),
     );
     if settings.as_object().is_some_and(|o| o.is_empty()) {
         return;
@@ -57172,6 +57173,76 @@ mod team_token_cli_tests {
             let mut c = cmd.to_string();
             apply_seat_settings_arg(&mut c, "worker-2", agent);
             assert_eq!(c, cmd, "{agent}: 무변경");
+        }
+    }
+
+    /// 1.1.24 — 기동 줄에 **실제로 붙는 파일**을 읽어 잰다: 워커·CSO·리뷰어(본부·부서) = `crossSessionInbound:"refuse"` · master·부서장·CEO = 키 없음 ·
+    /// 1.1.23 이 남긴 설정 파일이 있어도 새 기동은 새 내용을 쓴다 · 정책 노브 끔 = 종전 파일 그대로 · 사용자 `--settings` = 역할·노브와 무관하게 줄 무변경.
+    #[cfg(unix)]
+    #[test]
+    fn cross_session_refuse_reaches_the_seat_settings_file() {
+        let _g = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::path::PathBuf::from(format!("/tmp/csi-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        let seats = home.join(".cys/seat-settings");
+        std::fs::create_dir_all(&seats).unwrap();
+        let saved: Vec<_> = ["HOME", "CYS_SOCKET"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        std::env::set_var("HOME", &home);
+        let hq = home.join("cys/cys.sock");
+        let dept = home.join("cys-dept-sales/cys.sock");
+        // 기동 한 번 → (붙은 파일 경로, 내용). 안 붙으면 None.
+        let boot = |sock: &std::path::Path, role: &str| -> Option<(std::path::PathBuf, Value)> {
+            std::env::set_var("CYS_SOCKET", sock);
+            let mut c = "claude --dangerously-skip-permissions".to_string();
+            apply_seat_settings_arg(&mut c, role, "claude");
+            let p = std::path::PathBuf::from(c.strip_prefix("claude --dangerously-skip-permissions --settings '")?.strip_suffix('\'')?);
+            let v = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            Some((p, v))
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 1.1.23 이 워커에 남긴 파일(내용·이름 모두 그 판 그대로 — 이 기기의 실물과 같은 이름).
+            let old = seats.join("worker-ebd5719f.json");
+            let old_body = "{\n \"disableRemoteControl\": true,\n \"env\": {\n  \"CLAUDE_CODE_ENABLE_CFC\": \"false\"\n },\n \"remoteControlAtStartup\": false\n}\n";
+            std::fs::write(&old, old_body).unwrap();
+            for sock in [&hq, &dept] {
+                for role in ["worker", "worker-2", "cso", "cso-sales", "reviewer-codex"] {
+                    let (p, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert_eq!(v["crossSessionInbound"], "refuse", "{role} · {}: {v}", sock.display());
+                    assert_ne!(p, old, "{role}: 1.1.23 이 남긴 파일을 그대로 썼다");
+                    assert_eq!(boot(sock, role).unwrap(), (p, v), "{role}: 다시 띄우면 같은 파일·같은 내용");
+                }
+                for role in ["master", "ceo"] {
+                    let (_, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert!(v.get("crossSessionInbound").is_none(), "{role} · {}: {v}", sock.display());
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), old_body, "옛 파일은 건드리지 않는다(그 파일로 떠 있는 좌석이 있다)");
+            // 노브 끔 = 1.1.23 과 같은 파일·같은 바이트.
+            std::fs::write(home.join(".cys/policy.json"), r#"{"seat_cross_session_refuse": false}"#).unwrap();
+            let (p, v) = boot(&hq, "worker").unwrap();
+            assert!(v.get("crossSessionInbound").is_none(), "노브 끔인데 실렸다: {v}");
+            assert_eq!((p, std::fs::read_to_string(&old).unwrap()), (old.clone(), old_body.to_string()), "노브 끔 = 종전 파일");
+            // 사용자가 준 `--settings` 는 어느 역할에서도, 노브가 켬이든 끔이든 덮지 않는다(claude 는 마지막 --settings 만 읽는다).
+            for policy in [r#"{"seat_cross_session_refuse": false}"#, "{}"] {
+                std::fs::write(home.join(".cys/policy.json"), policy).unwrap();
+                for role in ["master", "ceo", "worker", "cso", "reviewer-codex"] {
+                    for cmd in ["claude --settings /mine.json", "claude --settings=/mine.json --dangerously-skip-permissions"] {
+                        let mut c = cmd.to_string();
+                        apply_seat_settings_arg(&mut c, role, "claude");
+                        assert_eq!(c, cmd, "{role} · 정책 {policy}: 사용자 --settings 를 건드렸다");
+                    }
+                }
+            }
+        }));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        if let Err(e) = r {
+            std::panic::resume_unwind(e);
         }
     }
 

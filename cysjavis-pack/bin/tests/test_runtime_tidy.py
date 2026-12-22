@@ -202,6 +202,18 @@ class TidyTests(unittest.TestCase):
         self.put(SP + "demo/helper.py", b"h\n")
         self.refused("목록 밖 파일")
 
+    def test_unlisted_bytecode_without_a_source_keeps_the_package_in_place(self):
+        for spot in ("demo/helper.pyc", "demo/__pycache__/gone.cpython-312.pyc"):
+            with self.subTest(spot):
+                self.dist()
+                p = self.put(SP + spot, b"pyc")
+                self.refused("목록 밖 파일")
+                os.remove(p)
+
+    def test_listed_bytecode_without_a_source_keeps_the_package_in_place(self):
+        self.dist(files={"demo/__init__.py": b"x\n", "demo/helper.pyc": b"body"})
+        self.refused("원본 없는 바이트코드")
+
     def test_package_that_overwrote_our_file_is_left_alone(self):
         self.dist(files={"demo.py": b"d\n", "pip/_vendor/a.py": b"new\n"})
         self.refused("우리 파일을 덮음")

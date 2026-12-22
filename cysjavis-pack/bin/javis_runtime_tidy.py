@@ -16,7 +16,7 @@
   보관 폴더 = 설치 폴더의 `runtime-leftovers/<시각>/`.
 
 무엇을 건드리지 않나 (= 봉인이 계속 알린다)
-  바뀌거나 빠진 우리 파일 · RECORD 에 없는 끼어든 파일(우리 pip 폴더 안의 낯선 파일 포함)과 그것이 섞인 꾸러미 · 해시가 다르거나 없는 꾸러미 ·
+  바뀌거나 빠진 우리 파일 · RECORD 에 없는 끼어든 파일(우리 pip 폴더 안의 낯선 파일 포함)과 그것이 섞인 꾸러미 · 해시가 다르거나 없는 꾸러미 · 원본 없이 .pyc 만 싣는 꾸러미 ·
   우리 파일이나 우리 꾸러미 폴더에 쓴 꾸러미 · 그런 꾸러미와 폴더를 나눠 쓰는 꾸러미 · git/·node/ 아래 전부.
 
 중간에 꺼져도 된다: 사용자 site 의 RECORD 를 **맨 끝에** 쓰고, 그것이 있어야 「다 베꼈다」 로 읽는다. 그 앞에서 꺼지면 runtime 이
@@ -339,12 +339,17 @@ def _tidy(root, want, added, site_dir, store, res, pip_intact):
             plans[info] = _check(root, info, claims[info], added, want_low, our_tops, there[info])
         except (OSError, _Refuse) as e:
             refused[info] = str(e)
-    # 꾸러미 폴더에 아무도 적지 않은 파일이 섞여 있으면 그 폴더째 둔다(반만 옮기면 남은 쪽을 import 하지 못한다)
+    # 꾸러미 폴더에 아무도 적지 않은 파일(원본과 짝이 맞는 바이트코드는 빼고)이 섞여 있으면 그 폴더째 둔다(반만 옮기면 남은 쪽을 import 하지 못한다)
     listed = {r for c in claims.values() for r, _ in c}
-    for rel in sorted(added - listed):
-        if not rel.lower().endswith(".pyc"):
-            for i in owners.get((_top(rel) or "").lower(), ()):
-                refused.setdefault(i, "꾸러미 폴더에 목록 밖 파일이 있음: %s" % rel)
+    caches = set(_caches_of(listed, added))
+    for rel in sorted(added - listed - caches):
+        for i in owners.get((_top(rel) or "").lower(), ()):
+            refused.setdefault(i, "꾸러미 폴더에 목록 밖 파일이 있음: %s" % rel)
+    # 원본 없이 .pyc 만 싣는 꾸러미도 둔다 — 그 .pyc 는 다시 구울 수 없는 본체다
+    for i in infos:
+        for rel, _ in claims[i]:
+            if rel.lower().endswith(".pyc") and rel in added and rel not in caches:
+                refused.setdefault(i, "원본 없는 바이트코드가 있음: %s" % rel)
     # 폴더나 파일을 나눠 쓰는 꾸러미는 함께 가거나 함께 남는다(갈라지면 import 가 깨진다)
     spread = True
     while spread:

@@ -551,9 +551,12 @@ cysr daemon uninstall          # 해제
 - 이미 데몬이 떠 있으면 `cysr daemon install`은 안전을 위해 거부합니다(flock 충돌 방지).
   기존 세션을 정리하고 launchd로 소유권을 넘기려면 `cysr daemon install --takeover`
   **🚧 [BOUNDARY INST-DENY-01] ⚠ 가동 중인 세션이 소멸합니다(비가역) — 워커 자율 실행 금지·정지·오너 보고. 사람은 `cysr list`로 먼저 확인.**
-- 데몬과 그 안의 좌석은 보통 터미널 앱과 같은 등급(`ProcessType` = `Interactive`)으로 돕니다. 1.1.23 이하에서
-  올라온 맥은 앱이 등록 파일을 고쳐 두고, **맥에 다시 로그인한 뒤부터** 새 등급이 적용됩니다.
-- 배터리를 더 아끼고 싶으면(좌석은 느려집니다) 아래처럼 바꾸고 다시 로그인하세요. 앱은 직접 고른 값을 되돌리지 않습니다.
+- 데몬과 그 안의 좌석은 보통 터미널 앱과 같은 등급(`ProcessType` = `Interactive`)으로 돕니다. 여러 좌석이 함께 바쁠 때
+  빨라지는 대신, 같은 일에 CPU 전력을 2~3배 씁니다.
+- 1.1.23 이하에서 자동 업데이트나 `cysr rotate` 로 올라온 맥은 바로 적용됩니다. 앱만 새로 바꿔 넣은 맥은 맥에 다시 로그인한
+  뒤부터입니다(로그아웃하면 좌석이 모두 끝나니 먼저 저장하세요).
+- 배터리를 더 아끼고 싶으면 아래처럼 `Standard` 로 바꾸고 다시 로그인하세요. 자동 업데이트나 완전 초기화를 하면 기본값으로
+  돌아가므로 그때 다시 바꿔야 합니다. `Background` 와 `Adaptive` 는 좌석이 멈추니 쓰지 마세요.
   `plutil -replace ProcessType -string Standard ~/Library/LaunchAgents/com.cysjavis.cysd.plist`
 
 ## Windows

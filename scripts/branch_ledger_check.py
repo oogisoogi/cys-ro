@@ -11,7 +11,8 @@
 빼지 않으면 남의 4만 줄에 묻혀 제 230줄이 통째로 빠져도 99% 로 보인다. 안 실린 가지를 품었으면 빼지 않는다 — 검증용 사본 한 줄에
 「뺌」 을 적은 것으로 그 사본을 품은 본 가지까지 지나가면 안 된다.
 
-모드: --strict = 판을 낼 때 — 「진행 중」 도 붉다. --loose = 개발 중 — 「진행 중」 은 이름만 찍는다.
+모드: --strict = 판을 낼 때 — 「진행 중」 도 붉다. --loose = 개발 중 — 「진행 중」 은 이름만 찍고 머리도 대조하지 않는다
+      (아직 움직이는 가지라, 옆 작업나무가 커밋할 때마다 모두의 관문이 붉어진다). 다른 판정은 두 모드 모두 머리를 대조한다.
       둘 다 없으면 스스로 정한다: 기준 나무의 Cargo.toml 판 번호에 태그(v<판>)가 아직 없으면 판 후보 = 엄격.
 쓰임: python3 scripts/branch_ledger_check.py [--strict|--loose] [--base REF] [--rows] [--list] [--json]
 exit: 0 = 초록(또는 건너뜀 — 까닭을 찍는다) · 1 = 붉음 · 2 = 재지 못함(통과 아님)
@@ -266,6 +267,8 @@ def judge(name, head, rows, strict):
     if row is None:
         return "판정표에 없다", None
     _, sha, verdict, _ = row
+    if verdict == "진행 중" and not strict:
+        return None, verdict
     if not head.startswith(sha):
         return "머리가 바뀌었다(적힌 %s → 지금 %s) — 옛 판정은 무효" % (sha[:MIN_SHA], head[:MIN_SHA]), verdict
     if verdict == "미정":

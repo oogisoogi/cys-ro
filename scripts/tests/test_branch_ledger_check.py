@@ -160,20 +160,38 @@ class T(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn("까닭이 없거나 너무 짧다", out)
 
-    # ── ⑥ 머리가 바뀌면 옛 판정은 무효 ──
-    def test_6_moved_head_invalidates_verdict(self):
-        rows = self.both()
+    def move_edit_only(self):
+        """`fix/edit-only` 에 커밋 하나를 더하고 옛 머리를 돌려준다."""
         old = self.sha("fix/edit-only")
         git(self.r, "checkout", "-q", "fix/edit-only")
         (self.r / "src/b.rs").write_text("\n".join(body("more", 5)) + "\n", encoding="utf-8")
         git(self.r, "add", "-A")
         git(self.r, "commit", "-qm", "more")
         git(self.r, "checkout", "-q", "main")
-        rc, out = self.check(rows)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("머리가 바뀌었다(적힌 %s → 지금 %s)" % (old, self.sha("fix/edit-only")), out)
-        rc, out = self.check(self.both())
+        return old
+
+    # ── ⑥ 머리가 바뀌면 옛 판정은 무효(개발 중에도) ──
+    def test_6_moved_head_invalidates_verdict(self):
+        rows = self.both()
+        old = self.move_edit_only()
+        for mode in ("--strict", "--loose"):
+            with self.subTest(mode=mode):
+                rc, out = self.check(rows, mode)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("머리가 바뀌었다(적힌 %s → 지금 %s)" % (old, self.sha("fix/edit-only")), out)
+                rc, out = self.check(self.both(), mode)
+                self.assertEqual(rc, 0, out)
+
+    # ── ⑥-2 「진행 중」 은 개발 중에 머리를 대조하지 않는다 — 판을 낼 때는 어느 쪽이든 붉다 ──
+    def test_6b_moved_head_of_a_branch_in_progress(self):
+        rows = self.row("feat/lost", "뺌") + self.row("fix/edit-only", "진행 중")
+        old = self.move_edit_only()
+        rc, out = self.check(rows, "--loose")
         self.assertEqual(rc, 0, out)
+        self.assertIn("진행 중 1개", out)
+        rc, out = self.check(rows, "--strict")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("머리가 바뀌었다(적힌 %s" % old, out)
 
     # ── ⑦ 판을 낼 때(엄격) 「진행 중」 = 붉음 ──
     def test_7_in_progress_is_red_only_when_strict(self):

@@ -260,6 +260,12 @@ impl CycleGateForTest {
         std::env::set_var("CYS_CYCLE_GATE", "1");
         Self(prev)
     }
+    /// 끔을 못박는다(이 맥의 정책 파일 값과 무관하게 · 놓을 때 되돌림).
+    pub(crate) fn off() -> Self {
+        let prev = std::env::var_os("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        Self(prev)
+    }
 }
 
 #[cfg(test)]

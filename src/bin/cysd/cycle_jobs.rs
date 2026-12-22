@@ -150,6 +150,14 @@ impl Origin {
     }
 }
 
+/// 작업 줄·이벤트에 `origin` 칸을 싣는다 — 관문 깃발 켬이거나 데몬 발 작업일 때만. 깃발 끔 + 좌석이 낸 작업 = 1.1.23 의 칸 그대로(cdl4 ㉢).
+fn with_origin(mut row: Value, origin: Origin, gate_on: bool) -> Value {
+    if gate_on || origin.seat().is_none() {
+        row["origin"] = origin.wire();
+    }
+    row
+}
+
 /// 데몬 발 작업 끝에서 결과 한 줄을 넣는가(5-A N4 · 순수) — 비워진 끝(0·81·86)과 80(늦게 든 비우기일 수 있다 — 5-B (7) 이 본다)은 0줄 ·
 /// 옛 대화가 그대로인 끝(그 밖 · 신호 종료 포함)만 한 줄.
 pub fn daemon_result_line_due(rc: Option<i32>) -> bool {
@@ -408,16 +416,16 @@ pub fn child_args(spec: &Spec, job: u64) -> Vec<String> {
 }
 
 /// 상태 조회(`org.status` · 좌석 행) — 진행·대기·최근 끝난 작업.
-pub fn status_json(daemon: &Daemon) -> Value {
+pub fn status_json(daemon: &Daemon, gate_on: bool) -> Value {
     let j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
     let row = |x: &Job| {
-        json!({"job": x.id, "surface_id": x.spec.target, "role": x.spec.target_role, "requester": x.spec.requester.seat(), "origin": x.spec.requester.wire(),
+        with_origin(json!({"job": x.id, "surface_id": x.spec.target, "role": x.spec.target_role, "requester": x.spec.requester.seat(),
                "fire_id": x.spec.fire, "verifier": x.spec.verifier, "priority": x.spec.priority,
                "headroom": (x.spec.headroom != i32::MAX).then_some(x.spec.headroom),
                "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" },
                "pid": match x.state { JobState::Running { pid, .. } if pid != 0 => Some(pid), _ => None },
                "since": match x.state { JobState::Running { since, .. } => Some(since), _ => None },
-               "accepted_at": x.accepted_at})
+               "accepted_at": x.accepted_at}), x.spec.requester, gate_on)
     };
     json!({
         "max_running": MAX_RUNNING,
@@ -426,18 +434,18 @@ pub fn status_json(daemon: &Daemon) -> Value {
         "priority_roles": CYCLE_PRIORITY_ROLES,
         "running": j.jobs.iter().filter(|x| matches!(x.state, JobState::Running { .. })).map(row).collect::<Vec<_>>(),
         "pending": j.jobs.iter().filter(|x| x.state == JobState::Pending).map(row).collect::<Vec<_>>(),
-        "recent": j.recent.iter().rev().take(8).map(|d| json!({"job": d.id, "surface_id": d.target, "requester": d.requester.seat(), "origin": d.requester.wire(),
+        "recent": j.recent.iter().rev().take(8).map(|d| with_origin(json!({"job": d.id, "surface_id": d.target, "requester": d.requester.seat(),
             "fire_id": d.fire, "rc": d.rc, "at": d.at, "secs": d.secs.round() as u64, "delivered": d.delivered,
-            "summary": d.summary})).collect::<Vec<_>>(),
+            "summary": d.summary}), d.requester, gate_on)).collect::<Vec<_>>(),
     })
 }
 
 /// 좌석 행(`ctx_guard.job`) — 그 좌석을 대상으로 한 진행·대기 작업.
-pub fn seat_job(daemon: &Daemon, sid: u64) -> Value {
+pub fn seat_job(daemon: &Daemon, sid: u64, gate_on: bool) -> Value {
     let j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
     j.jobs.iter().find(|x| x.spec.target == sid).map_or(Value::Null, |x| {
-        json!({"job": x.id, "requester": x.spec.requester.seat(), "origin": x.spec.requester.wire(), "fire_id": x.spec.fire,
-               "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" }})
+        with_origin(json!({"job": x.id, "requester": x.spec.requester.seat(), "fire_id": x.spec.fire,
+               "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" }}), x.spec.requester, gate_on)
     })
 }
 
@@ -529,7 +537,8 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
         "cycle.detach_started",
         "usage",
         Some(job.spec.target),
-        json!({"job": job.id, "pid": pid, "requester": job.spec.requester.seat(), "origin": job.spec.requester.wire(), "fire_id": job.spec.fire, "priority": job.spec.priority}),
+        with_origin(json!({"job": job.id, "pid": pid, "requester": job.spec.requester.seat(), "fire_id": job.spec.fire, "priority": job.spec.priority}),
+            job.spec.requester, crate::knobs::cycle_gate_enabled()),
     );
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{GO_TOKEN}");
@@ -597,8 +606,9 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
         "cycle.detach_done",
         "usage",
         Some(job.spec.target),
-        json!({"job": done.id, "requester": done.requester.seat(), "origin": done.requester.wire(), "fire_id": done.fire, "rc": done.rc,
+        with_origin(json!({"job": done.id, "requester": done.requester.seat(), "fire_id": done.fire, "rc": done.rc,
                "meaning": rc_meaning(done.rc), "secs": done.secs.round() as u64, "summary": done.summary}),
+            done.requester, crate::knobs::cycle_gate_enabled()),
     );
     pump(daemon);
     crate::cycle_guarantor::job_finished(daemon, &done, job.spec.verifier_sid);

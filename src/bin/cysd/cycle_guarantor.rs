@@ -1396,7 +1396,8 @@ fn tick_inner(daemon: &std::sync::Arc<crate::state::Daemon>) {
         ["cso", "master", "ceo"].iter().filter_map(|r| roles.get(*r).map(|s| (r.to_string(), *s))).collect()
     };
     for (_, sid) in &order {
-        if let Some(s) = daemon.get_surface(*sid) {
+        // (codex 2R B1) 그 좌석 `_round` 정지 파일이 있으면 도착 확인도 하지 않는다(다시 넣기·실패 알림·놓친 글 줄 0 · 대기 기록은 그대로) — 까닭 이벤트는 step_seat 가 낸다.
+        if let Some(s) = daemon.get_surface(*sid).filter(|s| !seat_paused(s)) {
             arrival_tick(daemon, &s);
         }
     }

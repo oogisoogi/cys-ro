@@ -8925,6 +8925,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // ★1.1.24(설계 5-D M3 2번) 순환 점유자(pid 일치)의 권위 본문 = 다시 넣기 재료 — 마지막 것이 남는다(저장 지시 뒤 재주입).
                 let by_claim_holder = caller_pid.is_some()
                     && surface.cycle_claim.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.pid) == caller_pid;
+                //   깃발 끔 = 적지 않는다(1.1.23) · 점유자를 먼저 봐서 보통 보냄은 정책 파일을 읽지 않는다(점유 락을 놓은 뒤).
+                let by_claim_holder = by_claim_holder && crate::knobs::cycle_gate_enabled();
                 if by_claim_holder && authoritative {
                     *surface.cycle_reinject_raw.lock().unwrap_or_else(|e| e.into_inner()) =
                         (text.len() <= crate::cycle_guarantor::REINJECT_RAW_CAP).then(|| text.clone());
@@ -13187,6 +13189,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let usage_stale_secs = crate::accounts::account_alert_stale_secs();
             // ★0.14.45 좌석별 계정(`account`) — 같은 신원 표에서 만든다(추가 파일 IO 0 · surfaces 락 밖). 사이드바 부서 카드·사용량 패널의 역매핑이 소비한다.
             let seat_accounts = crate::accounts::seat_account_map(daemon, &usage_view);
+            // ★1.1.24(cdl4 ㉢) 순환 관문 깃발 — 이 조회에서 한 번만 읽는다(surfaces 락 밖 · 끔이면 가산 칸 없음).
+            let cycle_gate_on = crate::knobs::cycle_gate_enabled();
             let surfaces = daemon.surfaces.lock().unwrap();
             // ★(0.14.43 · C5) 막힌 좌석(이 순회에서 사유를 읽은 좌석)의 조치 코드는 `surfaces` 가드를 **놓은 뒤** 계산한다 — 진단이 파서·어댑터를
             //   읽기 때문이다(좌석 맵 락을 쥔 채 파서 락을 잡지 않는다).
@@ -13231,7 +13235,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     //   (`ctx_guard_wire`)은 손대지 않는다 — 여기서만 얹으므로 다른 소비자의 모양은 불변이다.
                     //   ★macro 안에서 블록으로 계산하면 `json!` 재귀 한도를 넘긴다(실측) — 바깥에서 만든다.
                     let ctx_guard = {
-                        let mut g = crate::usage::ctx_guard_wire(daemon, s);
+                        let mut g = crate::usage::ctx_guard_wire_with(daemon, s, cycle_gate_on);
                         let labelled = s
                             .agent_status
                             .lock()
@@ -13565,7 +13569,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "todo": todo,
                     "alert_route": alert_route,
                     // ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클(`cys cycle-agent --detach`) — 동시 상한·진행·대기·최근 결과.
-                    "cycle_jobs": crate::cycle_jobs::status_json(daemon),
+                    "cycle_jobs": crate::cycle_jobs::status_json(daemon, cycle_gate_on),
                     // F-01 (0.14.52) display activity observer counters — diagnostics/measurement only.
                     "display_activity_observer": crate::activity::stats_wire(daemon),
                 });
@@ -14070,10 +14074,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let release = params.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut fire_id = param_str(&params, "fire_id").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
             // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0) 한 관문 — 점유 락을 잡기 전에(판정이 파일을 읽는다).
+            // 새 길(이 1콜을 낸 좌석 = 대상) — 점유에 적는다. 점유 락을 잡기 **전에** 정한다: 호출자 풀기는 캐시를 놓치면 `surfaces` 를 잡고,
+            //   `org.status` 는 `surfaces` 를 쥔 채 점유 락을 잡는다(락 안에서 풀면 역순 = 데몬이 멈출 수 있다 · cdl4).
+            let mut new_path = false;
             if !release {
                 // ★1.1.24(5-C) 데몬 발 작업 자식(그 대상 좌석 · 시작 시각까지) = 새 길 · 맡긴 자식 — 신원 위임이 없어 요청 좌석이 안 잡히므로 따로 센다.
                 let daemon_child = caller_pid.is_some_and(|p| crate::cycle_guarantor::daemon_job_child_for(daemon, p, sid));
                 let requester = if daemon_child { Some(sid) } else { caller_pid.and_then(|p| resolve_caller_surface(daemon, p)) };
+                new_path = requester == Some(sid);
                 let delegated = daemon_child
                     || caller_pid.is_some_and(|p| daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&p));
                 if let crate::cycle_guarantor::ClaimGate::Refuse { claim, gate } =
@@ -14133,8 +14141,6 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "stale", "fire_id": fire_id})));
             }
             let start_time = caller_pid.and_then(crate::state::peer_start_time);
-            let new_path = caller_pid.is_some_and(|p| crate::cycle_guarantor::daemon_job_child_for(daemon, p, sid))
-                || caller_pid.and_then(|p| resolve_caller_surface(daemon, p)) == Some(sid);
             *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone(), start_time, new_path });
             Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "claimed", "fire_id": fire_id})))
         }
@@ -21889,10 +21895,129 @@ mod tests {
         std::fs::write(&seat_file, "").unwrap();
         crate::cycle_guarantor::tick(&daemon);
         assert!(cg_jobs_for(&daemon, cso.id).is_empty(), "좌석 정지 파일이 있는데 작업");
+        // 자기 맡김 접수 = 팩 파일 없이 좌석 파일만으로도 paused 거부(접수에서 seat_paused 만 빼면 붉다)
+        assert!(!pack_file.exists());
+        let Reply::Single(r) = dispatch(
+            &daemon,
+            Request { id: json!(2), method: "surface.cycle_detach".into(), params: json!({"surface_id": cso.id}) },
+            Some(me),
+        ) else {
+            panic!("single reply")
+        };
+        assert_eq!(r["error"]["code"], json!("paused"), "좌석 정지 파일만 있을 때 자기 맡김을 받았다: {r}");
         std::fs::remove_file(&seat_file).unwrap();
         // ③ 치우면 다시 낸다
         crate::cycle_guarantor::tick(&daemon);
         assert_eq!(cg_jobs_for(&daemon, cso.id).len(), 1, "정지 파일을 치웠는데 작업이 없다");
+    }
+
+    /// codex 2R B1(cdl4 ㉠) — 도착 대기 중인 좌석에 `_round/AUTOPILOT_PAUSED` 가 있으면 틱이 도착 확인도 하지 않는다: 큐 줄·알림·도착 이벤트·입력칸 쓰기 0 ·
+    /// 대기 기록은 그대로 남고, 파일을 치우면 이어서 판정한다. 고치기 전 = 정지 파일은 작업 시작만 막고 도착 확인(실패 알림·놓친 글 줄)은 나갔다(붉음).
+    #[cfg(unix)]
+    #[test]
+    fn seat_paused_file_holds_arrival_wait() {
+        let _pack = crate::governance::HOutsidePack::new();
+        let _gate_on = crate::knobs::CycleGateForTest::on();
+        let daemon = isolated_daemon();
+        let master = make_surface(&daemon, Some("master"));
+        daemon.roles.lock().unwrap().insert("master".into(), master);
+        let m = daemon.get_surface(master).unwrap();
+        let dir = std::env::temp_dir().join(format!("cg-pause-arr-{}-{}", std::process::id(), crate::state::now_epoch() as u64));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.jsonl");
+        let u = |t: &str| json!({"type": "user", "timestamp": "2026-12-19T02:00:10.000Z", "message": {"role": "user", "content": t}}).to_string();
+        std::fs::write(&old, format!("{}\n", u("앞"))).unwrap();
+        *m.cycle_tail_path.lock().unwrap() = Some(old.clone());
+        crate::cycle_guarantor::record_arrival_mark(&m);
+        std::fs::write(&old, format!("{}\n{}\n", u("앞"), u("틈에 든 사람 글"))).unwrap();
+        crate::cycle_guarantor::begin_arrival_wait(&daemon, &crate::cycle_jobs::Done {
+            id: 11, target: master, requester: crate::cycle_jobs::Origin::Daemon { notify: None, kind: crate::cycle_jobs::DaemonKind::Guarantor },
+            fire: None, rc: Some(0), at: 0.0, secs: 1.0, summary: String::new(), delivered: false,
+        });
+        m.cycle_arrival.lock().unwrap().as_mut().unwrap().since -= 601.0; // 창이 끝난 대기 = 다음 확인에서 곧바로 다시 넣기·실패 알림
+        let since = m.cycle_arrival.lock().unwrap().as_ref().unwrap().since;
+        let round = std::path::Path::new(&m.cwd).join("_round");
+        std::fs::create_dir_all(&round).unwrap();
+        let seat_file = round.join(crate::cycle_guarantor::PAUSED_BASENAME);
+        std::fs::write(&seat_file, "").unwrap();
+        let arrival_events = || daemon.bus.tail(400).iter().filter(|e| e["name"].as_str().is_some_and(|n| n.starts_with("cycle.arriv"))).count();
+        let written = m.pending_input_bytes.load(Ordering::Relaxed);
+        crate::cycle_guarantor::tick(&daemon);
+        crate::cycle_guarantor::tick(&daemon);
+        assert_eq!(arrival_events(), 0, "좌석 정지 파일이 있는데 도착 확인 이벤트가 나갔다");
+        assert!(m.pending_queue.lock().unwrap().is_empty(), "좌석 정지 파일이 있는데 놓친 글 줄을 큐에 넣었다");
+        assert_eq!(cg_feed_count(&daemon, master, "새 대화가 시작되지 않았어요"), 0, "좌석 정지 파일이 있는데 실패 알림");
+        assert_eq!(m.pending_input_bytes.load(Ordering::Relaxed), written, "좌석 정지 파일이 있는데 입력칸에 썼다");
+        assert!(cg_jobs_for(&daemon, master).is_empty(), "좌석 정지 파일이 있는데 작업");
+        {
+            let g = m.cycle_arrival.lock().unwrap();
+            let w = g.as_ref().expect("정지 파일이 도착 대기를 지웠다");
+            assert_eq!((w.since, w.retried), (since, None), "멈춘 동안 다시 넣기를 셌다");
+        }
+        // 대조 — 파일을 치우면 같은 틱이 판정을 잇는다(이 시험이 빈 초록이 아님)
+        std::fs::remove_file(&seat_file).unwrap();
+        crate::cycle_guarantor::tick(&daemon);
+        assert_eq!(arrival_events(), 1, "파일을 치웠는데 도착 확인이 돌지 않았다");
+        assert_eq!(cg_feed_count(&daemon, master, "새 대화가 시작되지 않았어요"), 1);
+        assert_eq!(m.pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("글 1건")).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cdl4 ㉢ — 깃발 끔이면 `org.status` 좌석 행·순환 작업 줄·끝 이벤트가 1.1.23 과 같은 칸만 갖는다(ctx_guard 의 held·guarantee·window_estimated 없음 ·
+    /// 좌석이 낸 작업의 origin 없음 · requester 는 종전 숫자). 켬 = 네 칸이 다 있다(대조). 고치기 전 = 끔에도 네 칸이 실렸다(붉음).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_gate_off_wire_has_no_new_keys() {
+        let _pack = crate::governance::HOutsidePack::new();
+        for on in [false, true] {
+            let _gate = if on { crate::knobs::CycleGateForTest::on() } else { crate::knobs::CycleGateForTest::off() };
+            let daemon = isolated_daemon();
+            let (cso, worker) = cg_seats(&daemon);
+            let r = rpc_call(&daemon, "surface.cycle_detach", json!({"surface_id": worker.id, "verifier": "cso"}), Some(cso.pid));
+            assert_eq!(r["ok"], json!(true), "{r}");
+            let t = std::time::Instant::now();
+            while daemon.cycle_jobs.lock().unwrap().recent.is_empty() && t.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // 끝난 작업(시험 데몬에는 형제 cys 가 없어 곧바로 끝난다) + 도는 작업 하나를 손으로 세워 seat_job·running 줄도 본다
+            daemon.cycle_jobs.lock().unwrap().jobs.push(crate::cycle_jobs::Job {
+                id: 900,
+                spec: crate::cycle_jobs::Spec {
+                    target: worker.id, target_role: Some("worker".into()), requester: crate::cycle_jobs::Origin::Seat(cso.id), fire: None,
+                    verifier: None, verifier_sid: None, timeout: 120, save_files: vec![], resume_text: None, priority: false, headroom: 1,
+                },
+                state: crate::cycle_jobs::JobState::Running { pid: 0, since: crate::state::now_epoch() },
+                accepted_at: crate::state::now_epoch(),
+            });
+            let st = rpc_call(&daemon, "org.status", json!({}), Some(cso.pid))["result"].clone();
+            let row = st["surfaces"].as_array().unwrap().iter().find(|s| s["surface_id"] == json!(worker.id)).unwrap()["ctx_guard"].clone();
+            for k in ["held", "guarantee", "window_estimated"] {
+                assert_eq!(row.get(k).is_some(), on, "깃발 켬={on} · ctx_guard.{k}: {row}");
+            }
+            let done = j3_last_event(&daemon, "cycle.detach_done");
+            for (what, v) in [
+                ("ctx_guard.job", &row["job"]),
+                ("cycle_jobs.running", &st["cycle_jobs"]["running"][0]),
+                ("cycle_jobs.recent", &st["cycle_jobs"]["recent"][0]),
+                ("cycle.detach_done", &done),
+            ] {
+                assert_eq!(v["requester"], json!(cso.id), "{what}: {v}");
+                assert_eq!(v.get("origin").is_some(), on, "깃발 켬={on} · {what}.origin: {v}");
+            }
+        }
+    }
+
+    /// cdl4 — `surface.cycle_claim` 은 점유 락을 쥔 채 호출자 좌석을 풀지 않는다: 풀기가 캐시를 놓치면 `surfaces` 를 잡는데, `org.status` 는
+    /// `surfaces` 를 쥔 채 점유 락을 잡는다(역순 = 데몬 전체가 멈춤 · 깃발과 무관). 고치기 전 = 점유를 적는 줄이 락 안에서 풀었다(붉음).
+    #[test]
+    fn cycle_claim_resolves_caller_before_claim_lock() {
+        let src = include_str!("handlers.rs");
+        let arm = &src[src.find("\"surface.cycle_claim\" => {").expect("점유 메서드")..];
+        let arm = &arm[..arm.find("\"surface.inject_lock\" => {").expect("다음 메서드")];
+        let held = &arm[arm.find("let mut claim = surface.cycle_claim.lock()").expect("점유 락")..];
+        for call in ["resolve_caller_surface(", "daemon_job_child_for(", "daemon.get_surface("] {
+            assert!(!held.contains(call), "점유 락을 쥔 채 {call} 를 부른다");
+        }
     }
 
     /// 지우는 때 — 통보가 풀림 · 문턱 아래 · 깃발 끔. 지워진 뒤에는 작업이 생기지 않는다.
@@ -22236,6 +22361,7 @@ mod tests {
     #[test]
     fn cycle_reinject_raw_recorded_from_claim_holder_only() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate_on = crate::knobs::CycleGateForTest::on();
         let (daemon, dir) = daemon_with_acl("cg-raw", r#"{"default":"allow","rules":[]}"#);
         let me = std::process::id();
         // 보냄마다 새 좌석(같은 좌석 두 번째 보냄은 입력칸 잔여로 타이핑 가드에 막힌다 — 410 HANDOFF 함정)
@@ -22270,6 +22396,20 @@ mod tests {
         *c.cycle_tail_path.lock().unwrap() = Some(dir.join("t.jsonl"));
         let r = send(c.id, "/clear", json!({"clear_first": true}));
         assert_eq!(c.cycle_tail_at_clear.lock().unwrap().clone(), Some(dir.join("t.jsonl")), "{r}");
+        // 깃발 끔 = 점유자의 보냄도 적지 않는다(1.1.23 · 좌석마다 최대 512KiB 를 쥐지 않음)
+        {
+            let _off = crate::knobs::CycleGateForTest::off();
+            let e = pane(999_674, true);
+            let r = send(e.id, "CG 끔 권위 본문", json!({"authoritative": true}));
+            assert!(e.cycle_reinject_raw.lock().unwrap().is_none(), "깃발 끔인데 원문을 적었다: {r}");
+            let f = pane(999_675, true);
+            *f.cycle_tail_path.lock().unwrap() = Some(dir.join("t.jsonl"));
+            let r = send(f.id, "/clear", json!({"clear_first": true}));
+            assert!(f.cycle_tail_at_clear.lock().unwrap().is_none(), "깃발 끔인데 비우기 순간 파일을 적었다: {r}");
+            for p in [&e, &f] {
+                *p.cycle_claim.lock().unwrap() = None;
+            }
+        }
         // 다시 넣기 — 마지막 기계 본문과 안 맞으면 쓰지 않음 · 맞으면 쓰고 장부 injector daemon
         b.inject_track.note_body("다른 본문", None);
         assert!(!crate::cycle_guarantor::reput_machine_body(&daemon, &b), "다른 기계 본문인데 다시 넣었다");

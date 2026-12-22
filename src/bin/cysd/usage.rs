@@ -1350,12 +1350,13 @@ pub(crate) fn ctx_guard_claim_ended(daemon: &Daemon, s: &Surface) {
 /// · ★(수정 4회차 · R3V3-1 ②) `edge_run`(연속 가장자리·C 띠 복귀 발화 수 — 성장으로 난 발화가 0 으로) · `clears_24h`(24시간 끝난
 /// cys 사이클 수) · `confirmed_clears_24h`(그중 clear 실효 확인). 막대는 싣지 않는다 — 기본 임계가 역할 오버라이드 파일이라 상태 조회마다 좌석 수만큼 파일을 열게 된다(막대는
 /// `context.threshold`·`context.level_measured` 에 있다).
-pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+/// `gate_on` = 순환 관문 깃발 — 부르는 쪽이 상태 조회마다 한 번 읽어 넘긴다(좌석 수만큼 정책 파일을 열지 않는다). 끔이면 1.1.24 가산 칸이 없다(1.1.23 그대로).
+pub(crate) fn ctx_guard_wire_with(daemon: &Daemon, s: &Surface, gate_on: bool) -> Value {
     use clear_guard::Phase;
     // ★(수정 6회차 V42R-1) 비동기 사이클 작업(`cys cycle-agent --detach`) — 작업 락은 가드 락 전에 따로(중첩 없음).
-    let job = crate::cycle_jobs::seat_job(daemon, s.id);
+    let job = crate::cycle_jobs::seat_job(daemon, s.id, gate_on);
     // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K) held 기록 · 보증인 상태 · 가정 창 표지 — 각 락은 따로(가드 락 전 · 중첩 없음).
-    let (held, guarantee, window_estimated) = crate::cycle_guarantor::seat_wire(daemon, s);
+    let seat_wire = gate_on.then(|| crate::cycle_guarantor::seat_wire(daemon, s));
     // 점유 락과 가드 락은 따로 잡는다(중첩 없음).
     let claim = {
         let c = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1373,7 +1374,7 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         _ => None,
     };
     let (clears_24h, confirmed_24h) = g.cycles_within(now, 86_400.0);
-    json!({
+    let mut row = json!({
         "phase": g.phase.as_str(),
         "fire_id": g.fire.map(|f| crate::handlers::ctx_guard_fire_id(daemon, s.id, f.seq)),
         "awaiting_since": awaiting_since,
@@ -1383,9 +1384,6 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         "resolved_through": g.resolved_through,
         "claim": claim,
         "job": job,
-        "held": held,
-        "guarantee": guarantee,
-        "window_estimated": window_estimated,
         "edge_run": g.edge_run,
         // ★(수정 5회차 · R1V4-1) 고리 회차(24시간 공백 뒤 새로 셈 · feed 는 2의 거듭제곱 번째) · 24시간 복귀 발화 수.
         "edge_episode": g.edge_episode,
@@ -1398,7 +1396,19 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         // ★(통합 minor 정리 · V42R-3) 위 회차·24시간 수가 세어진 시작 = 이 데몬 세대의 기동 시각(epoch) — 가드 상태는 휘발이라 재기동
         //   뒤 0 부터 센다(24시간 수는 min(24시간, 이 시각 뒤)치).
         "counts_since": daemon.started_at,
-    })
+    });
+    if let Some((held, guarantee, window_estimated)) = seat_wire {
+        row["held"] = held;
+        row["guarantee"] = guarantee;
+        row["window_estimated"] = window_estimated;
+    }
+    row
+}
+
+/// 시험 전용 — 깃발을 그 자리에서 읽는 꼴.
+#[cfg(test)]
+pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+    ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())
 }
 
 /// surface별 tail 진행 상태 (수집기 태스크 로컬 — 데몬 상태 오염 없음)

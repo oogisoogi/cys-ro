@@ -134,15 +134,18 @@ fn extract_user_env(content: &str) -> Vec<(String, String)> {
     out
 }
 
-/// 기존 plist 에 적힌 작업 등급. launchd 가 아는 네 값일 때만 돌려준다 — 키가 없거나(1.1.23 이하가 쓴 plist)
-/// 모르는 값이면 None = 다시 써서 [`LAUNCHD_PROCESS_TYPE`] 을 채운다.
+/// 기존 plist 에 적힌 작업 등급. launchd 가 아는 네 값일 때만 돌려준다(launchd 처럼 대소문자는 가리지 않는다) —
+/// 키가 없거나(1.1.23 이하가 쓴 plist) 모르는 값이면 None = 다시 써서 [`LAUNCHD_PROCESS_TYPE`] 을 채운다.
 ///
 /// 사람이 적은 등급은 **보존**한다(사용자 env 와 같은 규칙): 배터리를 아끼려고 `Standard` 로 둔 기계를
 /// 앱이 켜질 때마다 되돌리지 않는다.
 fn extract_process_type(content: &str) -> Option<&str> {
     let after = content.split("<key>ProcessType</key>").nth(1)?;
     let value = after.trim_start().strip_prefix("<string>")?.split("</string>").next()?;
-    ["Interactive", "Standard", "Adaptive", "Background"].contains(&value).then_some(value)
+    ["Interactive", "Standard", "Adaptive", "Background"]
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(value))
+        .then_some(value)
 }
 
 /// launchd plist 본문 — RunAtLoad(로그인 자동 기동) + KeepAlive(사망 시 재기동).
@@ -636,7 +639,12 @@ mod tests {
         assert_eq!(plutil_raw(&path, "ProcessType"), "Standard");
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 
-        for unknown in ["interactive", "Fast", ""] {
+        // launchd 는 등급 이름의 대소문자를 가리지 않는다(실측: `interactive` → spawn type = interactive).
+        let lower = render_plist_with_env(daemon, log, &[], "standard");
+        assert!(plist_content_matches(&lower, daemon));
+        assert_eq!(render_plist_preserving(daemon, log, Some(&lower)), lower);
+
+        for unknown in ["Fast", ""] {
             let p = render_plist_with_env(daemon, log, &[], unknown);
             assert!(!plist_content_matches(&p, daemon), "모르는 값 {unknown:?} 을 신선으로 봤다");
             assert_eq!(render_plist_preserving(daemon, log, Some(&p)), render_plist(daemon, log));

@@ -194,6 +194,30 @@ export interface Deps {
   compat1118?(): boolean;
   /** (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — main.ts 가 그 좌석 터미널을 보기 칸에 옮겨 붙인다(읽기 전용 · 크기 변경 0). 없으면 카드 누름 0. */
   peek?: PeekPort;
+  /** (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a — 없으면 기능 없음(1.1.23 그대로). 깃발(~/.cys/screen-1a)이 켜져 있을 때만 「화면:」 말을 마스터에 보내지 않고 여기로. */
+  screen1a?: ScreenPort;
+}
+
+/** (1.1.24 · skydive-1a) 화면 조작 입구 — Tauri screen_1a_enabled · screen_1a_run · screen_1a_confirm. */
+export interface ScreenReply {
+  kind: "done" | "card" | "stop" | "off";
+  line?: string;
+  token?: string;
+  where?: string;
+  what?: string;
+  why?: string;
+}
+export interface ScreenPort {
+  enabled(): Promise<boolean>;
+  run(text: string): Promise<ScreenReply>;
+  confirm(token: string, accept: boolean): Promise<ScreenReply>;
+  /** 멈춤 — 지금 돌고 있는 명령(들)만 끊음(명령마다 따로 둔 멈춤 · 뒤 명령에 새지 않음). */
+  stop(): Promise<void>;
+}
+
+/** 「화면:」 으로 시작하는 말인가(앞 공백 허용 · 제품 Rust policy::strip_prefix 와 같은 머리). */
+export function isScreenCmd(raw: string): boolean {
+  return raw.trimStart().startsWith("화면:");
 }
 
 /** (TICKET=cysr-1119-s12 · DESIGN §4-3) 보기 칸 입구 — 열기·닫기(한 함수)·작업 화면에서 크게·지금 열린 좌석. */
@@ -441,6 +465,7 @@ export class ChatCore {
 
   setDraft(text: string): void {
     if (text === this.s.draft) return;
+    this.screenDrop(); // (skydive-1a M1) 카드가 떠 있을 때 초안이 바뀌면 = 카드 거절
     this.s = { ...this.s, draft: text, notice: null, rev: this.s.rev + 1 }; // 초안은 알림 없이(입력 중 다시 그리기 0)
   }
 
@@ -807,6 +832,7 @@ export class ChatCore {
   }
 
   private applyFresh(f: { master: MasterRow | null | undefined; approvals: number[] | null; obsAt: number; feed?: unknown; org?: unknown }): void {
+    if (this.d.screen1a) void this.d.screen1a.enabled().then((v) => this.screenFlag(v === true), () => this.screenFlag(false)); // (skydive-1a) 깃발은 조회마다 다시 봄
     const m = f.master;
     this.confirm.observe(f.feed, f.org, m);
     this.revive.observe(m, f.org); // (조각 5)
@@ -827,10 +853,111 @@ export class ChatCore {
 
   /** (TICKET=cysr-1119-s11 · TC3) 입력칸 보내기 전용 — 칩이 있으면 글 끝에 펼쳐 보냄. 빠른 답 등 「그 글 그대로」 길은 submit(칩 무관 · 칩 그대로). */
   submitInput(raw: string, isWin: boolean): boolean {
+    // (1.1.24 · skydive-1a) 깃발이 켜져 있을 때만 — 꺼져 있으면 아래 종전 길 그대로(마스터에게 보냄)
+    if (this.d.screen1a && this.screenCard && raw.trim() === "") {
+      if (this.screenPending) {
+        void this.screenAnswer(true); // 카드 = 보이는 동안의 Enter 한 번으로 수락
+        return true;
+      }
+      this.screenDrop(); // 알림이 사라진 카드 = 거절(보이지 않는 카드는 수락하지 않음 · VERIFY-IMPL-1 M1)
+    }
+    if (this.d.screen1a && this.screenOn && isScreenCmd(raw) && this.s.files.length === 0) {
+      void this.screenGo(raw);
+      return true;
+    }
     const text = this.admitWithFiles(raw, isWin);
     if (text === null) return false;
     void this.accept(text);
     return true;
+  }
+
+  // ---------- (1.1.24 · skydive-1a) 화면 조작 1a ----------
+  private screenOn = false;
+  private screenCard: { token: string; notice: string } | null = null;
+
+  /** 확인 카드가 **화면에 보이나**(빈 입력 Enter = 수락) — 카드 알림이 그대로 떠 있을 때만. */
+  get screenPending(): boolean {
+    return this.screenCard !== null && this.s.notice === this.screenCard.notice;
+  }
+
+  /** 카드를 거절로 버림(양쪽 상태 함께 — Rust pending 도 지움) · 카드가 없으면 아무것도 안 함. */
+  private screenDrop(): void {
+    const c = this.screenCard;
+    this.screenCard = null;
+    if (c) void this.d.screen1a?.confirm(c.token, false).catch(() => undefined);
+  }
+
+  private screenWorking = 0;
+
+  /** 깃발 값을 받음 — 꺼짐을 보면 남은 카드는 바로 거절(Enter·Esc 를 더 가로채지 않음 · m11). */
+  private screenFlag(on: boolean): void {
+    this.screenOn = on;
+    if (!on) this.screenDrop();
+  }
+
+  /** 「하는 중…」 인가 — 이때만 멈춤 단추가 보임(VERIFY-IMPL-1 M2). */
+  get screenBusy(): boolean {
+    return this.screenWorking > 0;
+  }
+
+  /** 멈춤 단추(또는 하는 중 Esc) — 하는 중이 아니면 false. */
+  screenStop(): boolean {
+    if (!this.screenBusy || !this.d.screen1a) return false;
+    void this.d.screen1a.stop().catch(() => undefined);
+    return true;
+  }
+
+  /** Esc = 카드 거절(실행 0) — 카드가 없으면 false. */
+  screenEscape(): boolean {
+    if (!this.screenCard) return false;
+    void this.screenAnswer(false);
+    return true;
+  }
+
+  private screenShow(r: ScreenReply): void {
+    if (r.kind === "card" && r.token) {
+      const notice = `화면: 확인해 주세요 — 어디에: ${r.where ?? ""} · 무엇을: ${r.what ?? ""} · 맞나요? (Enter = 넣기 · Esc = 안 넣기 · ${r.why ?? ""})`;
+      this.screenCard = { token: r.token, notice };
+      this.set({ notice });
+      return;
+    }
+    this.screenCard = null;
+    this.set({ notice: `화면: ${r.line ?? ""}` });
+  }
+
+  private async screenGo(raw: string): Promise<void> {
+    this.screenCard = null; // 새 명령 = 앞 카드 폐기(무응답 ≠ 동의)
+    this.screenWorking++;
+    this.set({ notice: "화면: 하는 중…" });
+    let r: ScreenReply;
+    try {
+      r = await this.d.screen1a!.run(raw);
+    } catch {
+      r = { kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." };
+    }
+    this.screenWorking--;
+    // (m11) 켰다 끈 직후(조회 3초 틈) — 실행기가 off 이고 깃발도 꺼졌으면 같은 원문을 종전 길(마스터)로
+    if (r.kind === "off" && !(await this.d.screen1a!.enabled().catch(() => false))) {
+      this.screenOn = false;
+      await this.accept(raw);
+      return;
+    }
+    this.screenShow(r);
+  }
+
+  private async screenAnswer(accept: boolean): Promise<void> {
+    const c = this.screenCard;
+    this.screenCard = null;
+    if (!c) return;
+    if (accept) this.screenWorking++;
+    let r: ScreenReply;
+    try {
+      r = await this.d.screen1a!.confirm(c.token, accept);
+    } catch {
+      r = { kind: "stop", line: "실행기를 부르지 못했어요 — 아무것도 하지 않았어요." };
+    }
+    if (accept) this.screenWorking--;
+    this.screenShow(r);
   }
 
   /** submit 과 같되 끝까지 기다린다(시험·내부용). */
@@ -862,6 +989,7 @@ export class ChatCore {
   }
 
   private async accept(text: string): Promise<void> {
+    this.screenDrop(); // (skydive-1a M1) 마스터에게 말을 보내면 남은 카드 = 거절
     // (조각 3) 같은 글의 앞 말이 아직 끝나지 않았으면 이 말은 자동으로 보내지 않는다(사람이 같은 말을 다시 친 경우 · 불명 응답 뒤 다시 누름 포함).
     if (dupPending(this.s.msgs, text)) {
       const dup: Msg = { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: DUP, note: dupByUnsure(this.s.msgs, text) ? DUP_UNSURE_NOTE : DUP_NOTE, thread: [], replies: [] };

@@ -71,7 +71,13 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     sendBtn.setAttribute("aria-label", "보내기");
     sendBtn.title = "보내기";
     const foot = el("div", "cv-form-foot");
-    foot.append(el("div", "cv-hint", "Enter 보내기 · Shift+Enter 줄바꿈"), sendBtn);
+    // (1.1.24 · skydive-1a M2) 화면 조작 멈춤 — 「하는 중…」 동안만 보임
+    const stopBtn = el("button", "cv-screen-stop", "멈춤");
+    stopBtn.type = "button";
+    stopBtn.setAttribute("aria-label", "화면 조작 멈춤");
+    stopBtn.hidden = true;
+    stopBtn.addEventListener("click", () => void act.screenStop());
+    foot.append(el("div", "cv-hint", "Enter 보내기 · Shift+Enter 줄바꿈"), stopBtn, sendBtn);
     const notice = el("div", "cv-notice");
     notice.setAttribute("role", "status");
     // (TICKET=cysr-1119-s11 · TC3) 끌어 놓은 파일 칩 줄 = 입력칸 카드 맨 위(받는 자리 = main.ts 전역 drag-drop · 이 화면은 그리기·빼기만) · 칩 없으면 숨김
@@ -229,7 +235,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
 
     const submit = () => {
       const text = input.value;
-      if (!text.trim() && act.state.files.length === 0) return;
+      if (!text.trim() && act.state.files.length === 0 && !act.screenPending) return; // (skydive-1a) 카드가 떠 있으면 빈 Enter = 수락
       forceBottom = true; // 사람이 보내면 맨 아래(받아들인 말만 · 아래에서 되돌림)
       if (act.submitInput(text, win)) { // (TC3) 칩이 있으면 core 가 글 끝에 @경로를 펼쳐 보내고 비움(빠른 답 = act.submit · 칩 무관)
         input.value = ""; // 받아들인 말만 비운다 — 막힌 말(`/clear` 등)은 고칠 수 있게 남긴다
@@ -244,6 +250,10 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       syncSend();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && (act.screenEscape() || act.screenStop())) { // (skydive-1a) 카드 거절 · 하는 중이면 멈춤
+        e.preventDefault();
+        return;
+      }
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 무시(§9-2)
       e.preventDefault();
       submit();
@@ -424,6 +434,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       live.textContent = st ? `마지막 보낸 말: ${stepLabel(s.msgs[s.msgs.length - 1])}` : "아직 보낸 말 없음"; // (kfix ②) 말 이름과 같은 판정
       live.dataset.step = st ?? "";
       notice.textContent = s.notice ?? "";
+      stopBtn.hidden = !act.screenBusy;
       const prevTop = log.scrollTop;
       mdKept.beforeClear();
       const stuck = forceBottom || stickToBottom(log); // (V6) 48px 문턱(1.1.18 = 4px)

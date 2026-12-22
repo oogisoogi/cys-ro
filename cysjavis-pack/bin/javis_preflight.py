@@ -8432,9 +8432,17 @@ class Preflight:
     #   '판정 불가' SKIP(측정 불능은 통과가 아니다 · R1 codex #7 에서 세운 같은 규율).
     # ★D11-b(1.1.8): 종전 「v0.14.30 이상으로 재설치」는 원작자 판 체계 문구라 cysr(1.1.x)에서는 「이미 최신인데 파손」
     #   막다른 길이었다(윈 실기 11:00 적발). 판 번호 대신 「지금 판 설치 파일로 다시 설치」로 말한다.
-    RUNTIME_SEAL_RECOVERY = ("복구는 지금 쓰는 판의 설치 파일로 재설치 — 설치기가 .app(또는 설치 폴더)을 "
-                             "**통째로 교체**하므로 오염 파일이 함께 사라지고 봉인이 자연 복원된다"
-                             "(부분 삭제 불요·권장하지 않음). 상세 진단은 `cys doctor`")
+    # ★1.1.24: OS 마다 다르다 — 맥은 .app 을 통째로 교체하지만, 윈 설치기는 runtime\\ 을 비우지 않고 덮어 펼친다
+    #   (src-tauri/nsis-hooks.nsh). 더해진 파일은 다시 설치해도 남고, 제거 프로그램만 통째로 지운다. 문안 짝 =
+    #   src/bin/cys.rs `runtime_seal_recovery`.
+    RUNTIME_SEAL_RECOVERY = {
+        False: ("복구는 지금 쓰는 판의 설치 파일로 재설치 — 설치기가 앱을 **통째로 교체**하므로 오염 파일이 함께 "
+                "사라지고 봉인이 자연 복원된다(부분 삭제 불요·권장하지 않음). 상세 진단은 `cys doctor`"),
+        True: ("복구는 지금 쓰는 판의 설치 파일로 재설치 — 윈도우 설치기는 파일을 덮어쓰기만 하므로, 바뀌거나 빠진 "
+               "파일은 돌아오지만 더해진 파일은 남는다. 더해진 파일까지 없애려면 Windows 설정 → 앱에서 cysr 을 제거한 뒤 "
+               "다시 설치하라(떠 있는 좌석이 모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 "
+               "남는다). 부분 삭제는 권장하지 않음. 상세 진단은 `cys doctor`"),
+    }
 
     # 이 봉인(runtime-manifest)이 실리기 시작한 버전. 이보다 낮은 설치본에 없는 것은 정상이다.
     RUNTIME_SEAL_SINCE = "0.14.30"
@@ -8549,7 +8557,7 @@ class Preflight:
                      "runtime-manifest 부재 — 설치본 %s 는 봉인 탑재 버전(v%s 이상)인데 매니페스트가 "
                      "없다: 설치 후 runtime/** 변조를 잡을 축이 사라진 상태다(Windows 에는 코드서명 "
                      "봉인이 없어 이것이 유일한 축) · 판독처: %s · 트리: %s · %s"
-                     % (ver, self.RUNTIME_SEAL_SINCE, where, root, self.RUNTIME_SEAL_RECOVERY))
+                     % (ver, self.RUNTIME_SEAL_SINCE, where, root, self.RUNTIME_SEAL_RECOVERY[os.name == "nt"]))
             return
         try:
             m = _seal.load_manifest(man)
@@ -8573,7 +8581,7 @@ class Preflight:
                  "동봉 런타임 봉인 파손 — 추가 %d건·변경 %d건·누락 %d건(예: %s)%s · 이 설치본을 "
                  "그대로 재배포하면 받는 쪽에서 무결성 검증이 깨진다 · %s"
                  % (len(d["added"]), len(d["changed"]), len(d["missing"]),
-                    ", ".join(sample), npm_hint, self.RUNTIME_SEAL_RECOVERY))
+                    ", ".join(sample), npm_hint, self.RUNTIME_SEAL_RECOVERY[os.name == "nt"]))
 
     def c83_lane_guard_tripped(self):
         """레인 훅 조기 종료 표식과 좌석의 SessionStart 설정을 읽기 전용으로 대조한다."""

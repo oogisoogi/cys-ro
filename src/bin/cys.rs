@@ -12145,7 +12145,7 @@ fn diag_runtime_seal_capped(ctx: &DoctorCtx, cap: std::time::Duration) -> DiagIt
                 RUNTIME_SEAL_SINCE,
                 root.display()
             ),
-            action: RUNTIME_SEAL_RECOVERY.into(),
+            action: runtime_seal_recovery(cfg!(windows)).into(),
         };
     };
 
@@ -12255,7 +12255,7 @@ fn diag_runtime_seal_capped(ctx: &DoctorCtx, cap: std::time::Duration) -> DiagIt
                     if sample.is_empty() { "(목록 없음)".into() } else { sample.join(", ") },
                     npm_note
                 ),
-                action: RUNTIME_SEAL_RECOVERY.into(),
+                action: runtime_seal_recovery(cfg!(windows)).into(),
             }
         }
         // exit 2(판정 불가) 및 그 밖의 코드·시그널 종료 — 통과로 적지 않는다.
@@ -12268,11 +12268,22 @@ fn diag_runtime_seal_capped(ctx: &DoctorCtx, cap: std::time::Duration) -> DiagIt
 }
 
 /// 봉인 파손·부재 시의 복구 처방. preflight C80 의 문안과 같은 계약이다 — 부분 삭제를 권하지
-/// 않는다(무엇인지 모르는 파일을 지우는 자동화가 더 위험하고, 설치기가 통째로 교체하면 오염
-/// 파일이 함께 사라져 봉인이 자연 복원된다).
-const RUNTIME_SEAL_RECOVERY: &str = "복구는 v0.14.30 이상으로 재설치 — 설치기가 .app(또는 설치 \
-폴더)을 통째로 교체하므로 오염 파일이 함께 사라지고 봉인이 자연 복원된다(부분 삭제 불요·권장하지 \
-않음). 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라";
+/// 않는다(무엇인지 모르는 파일을 지우는 자동화가 더 위험하다).
+///
+/// ★OS 마다 다르다(1.1.24): 맥은 설치기가 `.app` 을 통째로 교체하지만, 윈 설치기는 `runtime\` 을 비우지 않고 파일 단위로 덮어 펼친다
+/// (`src-tauri/nsis-hooks.nsh` POSTINSTALL) — 더해진 파일은 다시 설치해도 남는다. 통째로 지우는 것은 제거 프로그램뿐이다(같은 파일 PREUNINSTALL ·
+/// 사용자 자료는 두고 데몬은 끈다). 종전 문구는 윈에서도 「통째로 교체」 라고 했다.
+fn runtime_seal_recovery(windows: bool) -> &'static str {
+    if windows {
+        "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 윈도우 설치기는 파일을 덮어쓰기만 하므로, 바뀌거나 빠진 파일은 \
+돌아오지만 더해진 파일은 남는다. 더해진 파일까지 없애려면 Windows 설정 → 앱에서 cysr 을 제거한 뒤 다시 설치하라(떠 있는 좌석이 \
+모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 남는다). 부분 삭제는 권장하지 않음. \
+전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라"
+    } else {
+        "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 설치기가 앱을 통째로 교체하므로 오염 파일이 함께 사라지고 \
+봉인이 자연 복원된다(부분 삭제 불요·권장하지 않음). 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라"
+    }
+}
 
 /// ★F10: `hooks/` 행 → doctor 상세 조각. 센 행(drift · drift+behind · missing · unreadable)은 이름과 세 해시(디스크·매니페스트·vendor 앞 8자)로,
 /// 안 센 행(behind · extra)은 이름만. 고친 훅(drift 계열)이 있으면 C3 안내 문장을 한 번 붙인다.
@@ -15365,8 +15376,8 @@ fn boot_seat_cwd(role: &str, cwd: &Option<String>) -> Option<String> {
 macro_rules! bundle_npm_recovery {
     () => {
         "이미 번들 안 npm 으로 설치해 앱 봉인이 깨졌다면 그 패키지를 번들 밖으로 옮긴 뒤 앱을 \
-재설치하십시오 — 설치기가 앱을 통째로 교체하므로 봉인이 자연 복원됩니다(부분 삭제는 권장하지 \
-않습니다 · 진단은 `cys doctor`)"
+재설치하십시오 — 맥은 설치기가 앱을 통째로 교체해 봉인이 자연 복원되고, 윈도우는 덮어쓰기만 하므로 \
+옮기지 않은 파일은 남습니다(부분 삭제는 권장하지 않습니다 · 진단은 `cys doctor`)"
     };
 }
 
@@ -38491,6 +38502,23 @@ mod tests {
                 "claude 힌트에 npm 복구 문장이 섞였다({os}) — 네이티브 설치기와 무관하다"
             );
         }
+    }
+
+    /// 1.1.24 — 봉인 복구 안내는 OS 마다 설치기가 실제로 하는 일을 말한다: 윈 설치기는 덮어쓰기만 한다(더해진 파일이 남음).
+    /// 근거 줄이 설치 훅에 그대로 있는지도 함께 본다 — 설치기가 바뀌면 이 안내도 다시 봐야 한다.
+    #[test]
+    fn runtime_seal_recovery_matches_what_each_installer_does() {
+        let (mac, win) = (runtime_seal_recovery(false), runtime_seal_recovery(true));
+        assert!(mac.contains("통째로 교체") && !mac.contains("윈도우"), "{mac}");
+        assert!(!win.contains("통째로 교체") && win.contains("덮어쓰기만") && win.contains("더해진 파일은 남는다") && win.contains("제거한 뒤 다시 설치"), "{win}");
+        for text in [mac, win] {
+            assert!(text.contains("지금 쓰는 판") && !text.contains("0.14.30") && text.contains("부분 삭제"), "{text}");
+        }
+        assert!(bundle_npm_recovery!().contains("윈도우는 덮어쓰기만"), "npm 복구 문장이 윈에서 틀린 말을 한다");
+        let nsis = include_str!("../../src-tauri/nsis-hooks.nsh");
+        let uninstall = nsis.find("!macro NSIS_HOOK_PREUNINSTALL").expect("제거 훅");
+        assert!(nsis[..uninstall].contains("runtime\\ 를 비우지 않고"), "설치기가 덮어쓰기만 한다는 근거 줄이 사라졌다");
+        assert_eq!(nsis.find("RMDir /r \"$INSTDIR\\runtime\"").map(|i| i > uninstall), Some(true), "runtime 을 통째로 지우는 자리가 제거 훅이 아니다");
     }
 
     /// ★(1.1.6 dbg-queue-approval) 포커스 확인 본체 — 2.1.280 신뢰 창은 아래키 1번 → 재독에서 목표 확인 → 참.

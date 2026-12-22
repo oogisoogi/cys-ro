@@ -146,6 +146,15 @@ class C80RuntimeSealTests(unittest.TestCase):
         self.assertIn("추가 1건", detail)
         self.assertIn("@openai", detail, "원인 파일을 지목해야 안내다")
         self.assertIn("재설치", detail, "처방(통째 교체로 봉인 자연 복원)이 있어야 한다")
+        self.assertIn(pf.Preflight.RUNTIME_SEAL_RECOVERY[os.name == "nt"], detail, "이 OS 의 설치기에 맞는 처방이어야 한다")
+
+    def test_recovery_text_matches_what_each_installer_does(self):
+        """윈 설치기는 runtime 을 비우지 않고 덮어쓰기만 한다 — 「통째로 교체」 는 맥에서만 참이다(1.1.24)."""
+        mac, win = (pf.Preflight.RUNTIME_SEAL_RECOVERY[k] for k in (False, True))
+        self.assertIn("통째로 교체", mac)
+        self.assertNotIn("통째로 교체", win)
+        for want in ("덮어쓰기만", "더해진 파일은 남는다", "제거한 뒤 다시 설치", "작업 자료는 남는다"):
+            self.assertIn(want, win)
 
     # ── ⑤ npm prefix 원인 안내 ─────────────────────────────────────────
     def test_node_modules_pollution_names_the_npm_prefix_cause(self):

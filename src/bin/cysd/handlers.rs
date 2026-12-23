@@ -28648,6 +28648,47 @@ mod tests {
         assert_eq!((&r["result"]["cursor_left"], &r["result"]["cursor_left_pads"]), (&json!("123456789 실_2"), &json!([9])), "{r}");
     }
 
+    /// ★1.1.26(TICKET=cysr-1126-seat-keep-1224 · 805 알림 5): 좌석 안에서 다른 계정 폴더로 claude 를 다시 띄우면, 좌석 기록에는 새 폴더와 **앞 대화의 번호**가
+    /// 함께 남는다(새 폴더에 훅이 없으면 계속). 그 폴더에는 앞 대화가 없어 되살릴 때 방식을 못 읽으므로, 폴더가 바뀌는 때에 적어 둔다.
+    #[test]
+    fn an_account_change_notes_the_mode_of_the_conversation_left_behind() {
+        let base = std::env::temp_dir().join(format!("cys-acctmode-{}", std::process::id()));
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\"}}\n");
+        // (대화 기록, 앞서 `/clear` 로 적힌 값, 바뀐 뒤의 값)
+        let cases = [
+            (pm("default"), None, json!("default")),
+            (pm("default"), Some("bypassPermissions"), json!("default")),
+            (pm("bypassPermissions"), None, json!("bypassPermissions")),
+            (pm("bypassPermissions"), Some("default"), json!("bypassPermissions")),
+            (String::new(), Some("default"), json!("default")),
+            (String::new(), None, Value::Null),
+        ];
+        for (n, (body, noted, want)) in cases.iter().enumerate() {
+            let (a, b) = (base.join(format!("{n}/a")), base.join(format!("{n}/b")));
+            let file = a.join("projects/-w").join(format!("{R3_A}.jsonl"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+            let daemon = isolated_daemon();
+            let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_180);
+            let s = daemon.surfaces.lock().unwrap()[&sid].clone();
+            *s.registered_transcript.lock().unwrap() = Some(file.to_string_lossy().into_owned());
+            if let Some(m) = noted {
+                daemon.permission_modes.lock().unwrap().insert(R3_A.into(), m.to_string());
+            }
+            let go = |pid: u32, dir: &std::path::Path| {
+                let dir = dir.to_string_lossy().into_owned();
+                crate::governance::observe_account_dir(&daemon, &s, Some(pid), |_| crate::governance::EnvRead::Observed(dir));
+                let saved = crate::governance::load_saved_topology(&daemon).0;
+                saved.as_array().unwrap().iter().find(|e| e["role"] == json!("worker-1")).cloned().unwrap()
+            };
+            assert_eq!(go(50, &a)["permission_mode"], json!(*noted), "제 폴더에서는 적지 않는다(대화 기록이 진실) · {n}");
+            let e = go(51, &b);
+            assert_eq!((&e["session_id"], &e["seat_profile"]), (&json!(R3_A), &json!(b.to_string_lossy())), "전제: 새 폴더와 앞 대화 번호가 함께 있다");
+            assert_eq!(e["permission_mode"], *want, "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.
     #[test]
     fn r3_1_clear_on_roleless_seat_repins_without_persist() {

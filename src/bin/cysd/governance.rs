@@ -1073,9 +1073,7 @@ fn check_agent_death_with_model(
             let pid = pick_agent_env_pid(s.pid, root_is_agent, &descendants, &bin_base);
             // ★2판 ⑧: 새 판독은 곧바로 topology 에 영속한다 — 「unobserved」 칸이 다음 영속 계기까지 남아 콜드부트가
             //   멀쩡한 좌석의 이어 기동을 막지 않게(surfaces 는 위에서 복제본 · 락 미보유 = 896 행과 같은 꼴).
-            if refresh_os_config_dir(&s, pid, |p| process_env_value(p, "CLAUDE_CONFIG_DIR")) {
-                persist_topology(daemon);
-            }
+            observe_account_dir(daemon, &s, pid, |p| process_env_value(p, "CLAUDE_CONFIG_DIR"));
         }
         if alive {
             s.agent_seen.store(true, Ordering::Relaxed);
@@ -3557,6 +3555,29 @@ pub(crate) fn refresh_os_config_dir(
     let changed = cur.as_ref().and_then(|(_, old)| old.clone()) != v;
     *cur = Some((pid, v));
     changed
+}
+
+/// 좌석의 계정 폴더를 관측하고, 바뀌었으면 곧바로 좌석 기록에 적는다.
+pub(crate) fn observe_account_dir(daemon: &Arc<Daemon>, s: &crate::state::Surface, agent_pid: Option<u32>, read: impl FnOnce(u32) -> EnvRead) {
+    if refresh_os_config_dir(s, agent_pid, read) {
+        note_mode_left_behind(daemon, s);
+        persist_topology(daemon);
+    }
+}
+
+/// 좌석의 대화 번호가 다른 계정 폴더의 것이면 그 대화의 승인 방식을 적어 둔다(TICKET=cysr-1126-seat-keep-1224). 좌석 안에서 다른 폴더로 claude 를
+/// 다시 띄운 때다: 새 대화가 등록될 때까지(그 폴더에 훅이 없으면 계속) 기록에는 새 폴더와 앞 번호가 함께 남고, 새 폴더에는 그 대화가 없다.
+fn note_mode_left_behind(daemon: &Daemon, s: &crate::state::Surface) {
+    let (Some(dir), Some(file)) = (s.os_observed_config_dir(), s.registered_transcript.lock().unwrap().clone()) else { return };
+    let file = std::path::Path::new(&file);
+    let Some(id) = crate::usage::extract_session_id("claude", file) else { return };
+    if file.starts_with(dir) || s.agent_session_id.lock().unwrap().as_ref() != Some(&id) {
+        return;
+    }
+    let noted = daemon.permission_modes.lock().unwrap().get(&id).cloned();
+    if let Some(mode) = cys::permission_mode::of_conversation(file, noted.as_deref()) {
+        daemon.permission_modes.lock().unwrap().insert(id, mode.into());
+    }
 }
 
 /// 좌석 기록의 칸 — `launch-agent` 가 띄우는 좌석이 에이전트를 등록하기 전까지, 그 역할의 앞 줄을 통째로 품는다(TICKET=cysr-1124-bootcso-1224).

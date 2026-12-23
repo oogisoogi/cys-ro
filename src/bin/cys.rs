@@ -4297,7 +4297,9 @@ fn send_guard_wait_retry(
         return attempt;
     }
     let deadline_ms = wait_secs.saturating_mul(1000);
-    while attempt.as_ref().err().map(|e| is_typing_guard_err(e)).unwrap_or(false) && elapsed_ms() < deadline_ms {
+    // ★1.1.25(처분 5) 창 때문에 거절된 글(`[draft_gate:modal]`)은 다시 직접 보내지 않는다 — 그 사이 창이 닫히면 큐 대신 보류(HELD)로 끝난다.
+    let modal = format!("[{}:modal]", cys::DRAFT_GATE_TAG);
+    while attempt.as_ref().err().is_some_and(|e| is_typing_guard_err(e) && !e.contains(&modal)) && elapsed_ms() < deadline_ms {
         sleep(SEND_GUARD_RETRY_STEP_MS);
         attempt = req();
     }

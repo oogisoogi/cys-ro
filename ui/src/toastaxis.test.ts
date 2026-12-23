@@ -23,7 +23,7 @@ import {
   alertsQuiet,
   coverageDeclaration,
 } from "./alertquiet";
-import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed } from "./feedemergency";
+import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, badgeText, masterCannotAnswer, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed } from "./feedemergency";
 import { FEED_TOAST_APPROVAL_TITLE, classifyPendingFeed, feedCreatedToastTitle, isConfirmableNotice, isEndedSeatRequest } from "./feedclass";
 // ★v0.14.51 편입(우리 main.ts): onDaemonEvent 가 쓰는 우리 순수 모듈 — 스텁이 아니라 **실물**을 샌드박스에 넣는다(문구·번호·큐 막힘 판정·출처 소켓 판정).
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
@@ -132,7 +132,7 @@ const transpiler = new (globalThis as unknown as { Bun: { Transpiler: new (o: { 
 
 const RENDERERS = ["refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "refreshControlCenter"];
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
-function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[] }): Sandbox {
+function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
   const toasts = fakeEl();
   const elements = new Map<string, ReturnType<typeof fakeEl>>([["toasts", toasts]]);
@@ -202,7 +202,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     taskSeatIsWorking: () => false,
     taskSeatView: () => ({}),
     taskRow: () => "<row/>",
-    invoke: getSpy("invoke", (cmd: unknown) => Promise.resolve(opts.feed && cmd === "feed_list_all" ? { sockets: [{ socket: "s", dept: null, ok: true, items: opts.feed }] } : { items: [], groups: [], total: 0 })),
+    invoke: getSpy("invoke", (cmd: unknown) => Promise.resolve(opts.feed && cmd === "feed_list_all" ? (opts.allFails ? null : { sockets: [{ socket: "s", dept: null, ok: true, items: opts.feed }, ...(opts.depts ?? [])] }) : { items: [], groups: [], total: 0 })),
     // ★v0.14.51 편입(우리 main.ts): 우리 onDaemonEvent 가 더 읽는 것 — 순수 함수는 실물, 상태는 빈 값(모르는 식별자 = 스파이 함수라 Map·배열·불리언 자리에 두면 죽거나 참이 된다).
     seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy,
     isMasterSeatSignal,
@@ -223,10 +223,11 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     defaultSocketSlug: null,
     // (1.1.25 ㉮) 승인 창 = 비상만 — 판정은 실물(feedemergency.ts) · 기본 = 출하 값(비상만)
     masterWatch: opts.watch ?? new MasterWatch(),
-    splitFeed, hiddenLine, emptyFeedText, FEED_NOTE, FEED_NOTE_ALL, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL,
+    splitFeed, hiddenLine, emptyFeedText, badgeText, masterCannotAnswer, FEED_NOTE, FEED_NOTE_ALL, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL,
     classifyPendingFeed, isConfirmableNotice, isEndedSeatRequest,
     feedOnlyEmergency: () => opts.feedAll !== true,
     feedShowAll: false,
+    feedDeptExpanded: new Set(),
     feedPendingExpanded: false,
   };
   const out: Record<string, (...a: any[]) => any> = {};
@@ -466,6 +467,8 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
   const draw = async (o: Record<string, unknown>) => {
     const q = build({ quiet: false, ccOpen: true, renderers: true, feed: FEED, ...o } as never);
     const box = fakeEl();
+    Object.defineProperty(box, "innerHTML", { set: () => void (box.children.length = 0), get: () => "" });
+    box.querySelector = (s: string) => box.children.find((c: any) => c.className === s.slice(1)) ?? null;
     const note = fakeEl();
     q.elements.set("cc-feed-items", box);
     q.elements.set("cc-feed-note", note);
@@ -475,7 +478,7 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
   test("㉮ 마스터가 살아 있으면 비어 있고, 숨긴 대기 건수와 볼 곳을 한 줄로 말한다(끝난 것은 안 셈)", async () => {
     const r = await draw({ watch: watchOf([{ surface_id: 5, role: "master", exited: false, agent_alive: true, idle_secs: 1 }]) });
     expect(r.note).toBe(FEED_NOTE);
-    expect(r.text).toBe(`${hiddenLine(2)}|${SHOW_ALL_LABEL}|${emptyFeedText(true)}`);
+    expect(r.text).toBe(`${hiddenLine(2)}|${SHOW_ALL_LABEL}|${emptyFeedText(true, true)}`);
   });
   test("㉮ 마스터가 없으면 결정 요청만 보인다(알림·끝난 것 0)", async () => {
     const r = await draw({ watch: watchOf([]) });
@@ -485,8 +488,34 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
   });
   test("㉮ 마스터 상태를 모르면 「비상이 없다」 고 말하지 않는다", async () => {
     const r = await draw({});
-    expect(r.text).toContain(emptyFeedText(false));
-    expect(r.text).not.toContain(emptyFeedText(true));
+    expect(r.text).toContain(emptyFeedText(false, true));
+    expect(r.text).not.toContain(emptyFeedText(true, true));
+  });
+  // codex REVISE(12-23) ①: 부서 목록 조회 실패(ok:false)를 버리고 「비상이 없습니다」 라고 하던 것
+  const alive = () => watchOf([{ surface_id: 5, role: "master", exited: false, agent_alive: true, idle_secs: 1 }]);
+  test("㉮ 답 없는 부서가 있으면 그 부서를 남기고 「비상이 없다」 고 말하지 않는다 · 숨긴 것 0이어도 「모두 보기」 가 있다", async () => {
+    for (const watch of [alive(), watchOf([])]) {
+      const r = await draw({ watch, feed: [], depts: [{ socket: "d1", dept: "design", display_name: "디자인부", ok: false, items: [] }] });
+      expect(r.text).not.toContain(emptyFeedText(true, true));
+      expect(r.text).toContain(emptyFeedText(true, false));
+      expect(r.text).toContain("디자인부 — 확인하지 못함");
+      expect(r.text).toContain("응답이 없습니다");
+      expect(r.text).toContain(SHOW_ALL_LABEL);
+    }
+  });
+  test("㉮ 전 부서 조회 자체가 실패(본부만 되물음) · 본부까지 실패해도 「비상이 없다」 가 남지 않는다", async () => {
+    const r = await draw({ watch: alive(), feed: [], allFails: true });
+    expect(r.text).toContain(emptyFeedText(true, false));
+    const q = await draw({ watch: alive(), feed: [] });
+    expect(q.text).toContain(emptyFeedText(true, true));
+    q.q.store.invoke = () => Promise.reject(new Error("x"));
+    await q.q.fn.refreshFeed();
+    expect(seen(q.box)).not.toContain(emptyFeedText(true, true));
+    expect(seen(q.box)).toContain(emptyFeedText(true, false));
+  });
+  test("㉮ 다 답했고 숨긴 것도 없으면 「비상이 없다」 + 「모두 보기」", async () => {
+    const r = await draw({ watch: alive(), feed: [] });
+    expect(r.text).toBe(`${hiddenLine(0)}|${SHOW_ALL_LABEL}|${emptyFeedText(true, true)}`);
   });
   test("㉮ 되돌림 값 = 종전 목록과 종전 글(숨김 줄 0)", async () => {
     const r = await draw({ feedAll: true });

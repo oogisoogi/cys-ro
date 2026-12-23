@@ -5,7 +5,7 @@
 // ★「마스터가 답할 수 없다」 의 판정은 새로 만들지 않는다 — 대화 화면이 쓰는 judge/confirms.ts(itemStall · masterSilenced)를 그대로 부른다.
 // ★이 파일은 **보이는 것**만 고른다: 요청 올리기·기다리기·이력·단추의 길은 안 바꾼다(692 승인 관문 설계와 겹치지 않음).
 // ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
-import { deadmanRevived, itemStall, type FeedApproval, type StallInput } from "./views/judge/confirms";
+import { ABSENT_GRACE_MS, DEADMAN_MAX_AGE_MS, deadmanRevived, itemStall, masterSilenced, type FeedApproval, type StallInput } from "./views/judge/confirms";
 import { isNoticeFeedKind } from "./feedclass";
 
 export interface FeedRow {
@@ -25,13 +25,36 @@ const APP_ONLY_KINDS: readonly string[] = ["ceo-promote-request"];
 /** 그 좌석의 화면이 사람 답을 기다리는 종류. */
 const WINDOW_KINDS: readonly string[] = ["approval", "first_run_gate"];
 
+/** 마스터 관측 = 대화 화면과 같은 재료 + 「좌석은 있는데 생존이 모름」 이 이어진 시작(없으면 null). */
+export interface MasterObs extends StallInput {
+  aliveUnknownSince: number | null;
+}
+
+/** 마스터가 답할 수 없는가 — 대화 화면의 판정(masterSilenced)에 하나를 더한다: 데몬이 무응답을 알렸고 생존이 30초 넘게 모름(처음부터 못 뜬 마스터 · codex 12-23 ②).
+ *  대화 화면은 생존 모름이면 그 알림을 근거로 안 쓴다(단추를 여는 판정이라 보수적) — 여기는 보일지 말지라 반대쪽이 안전하다.
+ *  막 띄운 직후의 모름이 깜빡이는 경보가 되지 않게 좌석 없음과 같은 유예(ABSENT_GRACE_MS)를 쓴다. 알림은 300초마다 다시 오므로 그 사이가 비지 않게 유예만큼 더 믿는다. */
+export function masterCannotAnswer(o: MasterObs): boolean {
+  if (masterSilenced(o) !== null) return true;
+  const d = o.deadman;
+  return (
+    typeof o.masterSid === "number" &&
+    o.masterAlive === null &&
+    o.aliveUnknownSince !== null &&
+    o.now - o.aliveUnknownSince >= ABSENT_GRACE_MS &&
+    d !== null &&
+    o.now - d.at <= DEADMAN_MAX_AGE_MS + ABSENT_GRACE_MS &&
+    !deadmanRevived(o)
+  );
+}
+
 /** 이 항목을 비상 창에 띄우는 까닭(없으면 null = 안 띄움). hq = 본부 데몬의 항목인가(좌석 번호는 데몬마다 따로다). */
-export function feedReason(i: FeedRow, stall: StallInput, hq: boolean): FeedReason | null {
+export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean): FeedReason | null {
   if (i.status !== "pending") return null;
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   if (hq && WINDOW_KINDS.includes(i.kind) && typeof stall.masterSid === "number" && i.surface_id === stall.masterSid) return "master_window";
+  if (masterCannotAnswer(stall)) return "master_silent";
   // screen = true: 「좌석이 직접 올린 요청에는 직접 단추를 안 둔다」 는 대화 화면의 단추 규칙이라 여기(보일지 말지)에는 걸지 않는다.
   const a: FeedApproval = { request_id: i.request_id, surface_id: i.surface_id ?? -1, created_at: i.created_at ?? stall.now / 1000, body: "", excerpt: "", command: "", readonly: null, truncated: false, screen: true, fingerprint: null };
   return itemStall(stall, a) !== null ? "master_silent" : null;
@@ -43,12 +66,12 @@ export interface FeedSplit<T> {
   emergencies: number;
   /** 안 띄운 **대기 중** 건수(끝난 것은 안 센다) */
   hidden: number;
-  /** 마스터 상태를 아는가 */
+  /** 마스터 상태를 아는가 — 좌석이 있는데 생존이 모름이면 모름이다 */
   known: boolean;
 }
 
-export function splitFeed<T extends FeedRow>(items: readonly T[], stall: StallInput, hq: boolean): FeedSplit<T> {
-  const out: FeedSplit<T> = { shown: [], emergencies: 0, hidden: 0, known: stall.masterSid !== undefined };
+export function splitFeed<T extends FeedRow>(items: readonly T[], stall: MasterObs, hq: boolean): FeedSplit<T> {
+  const out: FeedSplit<T> = { shown: [], emergencies: 0, hidden: 0, known: stall.masterSid === null || (stall.masterSid !== undefined && stall.masterAlive !== null) };
   for (const i of items) {
     const why = feedReason(i, stall, hq);
     if (why !== null) {
@@ -71,6 +94,7 @@ export class MasterWatch {
   private absentSince: number | null = null;
   private deadman: { at: number; sid: number | null } | null = null;
   private stalled = new Set<string>();
+  private aliveUnknownSince: number | null = null;
 
   observe(org: unknown, now: number): void {
     const rows = (org as { surfaces?: unknown } | null)?.surfaces;
@@ -78,7 +102,7 @@ export class MasterWatch {
     const ms = rows
       .filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.role === "master" && r.exited !== true && typeof r.surface_id === "number")
       .sort((a, b) => (a.surface_id as number) - (b.surface_id as number));
-    if (now - this.at > OBS_MAX_AGE_MS) this.absentSince = null; // 관측이 끊겼던 동안은 「이어진 없음」 으로 세지 않는다
+    if (now - this.at > OBS_MAX_AGE_MS) this.absentSince = this.aliveUnknownSince = null; // 관측이 끊겼던 동안은 「이어진 없음」 으로 세지 않는다
     const m = ms[0];
     this.sid = m ? (m.surface_id as number) : null;
     this.alive = m && typeof m.agent_alive === "boolean" ? m.agent_alive : null;
@@ -86,6 +110,7 @@ export class MasterWatch {
     this.at = now;
     const absent = this.sid === null || this.alive === false;
     this.absentSince = absent ? (this.absentSince ?? now) : null;
+    this.aliveUnknownSince = this.sid !== null && this.alive === null ? (this.aliveUnknownSince ?? now) : null;
     if (this.deadman && deadmanRevived(this.input(now))) this.deadman = null; // 걸쇠 — 살아난 것을 한 번 보면 지운다
   }
 
@@ -99,9 +124,9 @@ export class MasterWatch {
     if (this.stalled.size > 200) this.stalled.delete(this.stalled.values().next().value as string);
   }
 
-  input(now: number): StallInput {
+  input(now: number): MasterObs {
     const known = now - this.at <= OBS_MAX_AGE_MS;
-    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled };
+    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null };
   }
 }
 
@@ -110,12 +135,29 @@ export const FEED_NOTE_ALL = "노드·CSO·워커가 올린 승인 요청을 검
 export const SHOW_ALL_LABEL = "모두 보기";
 export const SHOW_EMERGENCY_LABEL = "비상만 보기";
 
-export function emptyFeedText(known: boolean): string {
-  return known ? "지금은 비상이 없습니다." : "마스터 상태를 아직 확인하지 못했습니다 — 자동으로 다시 확인합니다.";
+/** 띄울 것이 없을 때의 글 — 마스터 상태와 모든 부서의 목록을 다 확인했을 때만 「비상이 없다」 고 말한다(codex 12-23 ①). */
+export function emptyFeedText(masterKnown: boolean, listsKnown: boolean): string {
+  if (!masterKnown) return "마스터 상태를 아직 확인하지 못했습니다 — 자동으로 다시 확인합니다.";
+  if (!listsKnown) return "응답하지 않는 곳이 있어 비상이 있는지 다 확인하지 못했습니다 — 자동으로 다시 확인합니다.";
+  return "지금은 비상이 없습니다.";
 }
 
-export function hiddenLine(hidden: number): string | null {
-  return hidden > 0 ? `마스터가 맡은 요청 ${hidden}건은 여기 띄우지 않았습니다.` : null;
+export function hiddenLine(hidden: number): string {
+  return hidden > 0 ? `마스터가 맡은 요청 ${hidden}건은 여기 띄우지 않았습니다.` : "확인한 것 가운데 띄우지 않은 요청은 없습니다.";
+}
+
+/** 숫자 글 — 확인된 비상만 세고, 다 확인하지 못했으면 「?」 를 함께(null = 안 그림). */
+export function badgeText(n: number, unsure: boolean): string | null {
+  return n === 0 && !unsure ? null : `${n > 0 ? n : ""}${unsure ? "?" : ""}`;
+}
+
+/** 「다 확인하지 못함」 이 30초 넘게 이어질 때만 숫자에 표시한다 — 한 번 놓친 조회로 깜빡이지 않게. */
+export class UnsureClock {
+  private since: number | null = null;
+  step(unsure: boolean, now: number): boolean {
+    this.since = unsure ? (this.since ?? now) : null;
+    return this.since !== null && now - this.since >= ABSENT_GRACE_MS;
+  }
 }
 
 /** 되돌리는 손잡이 — 이 값이 정확히 "1" 이면 1.1.24 의 목록·배지 그대로. */

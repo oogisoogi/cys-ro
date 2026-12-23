@@ -175,6 +175,17 @@ describe("㉯ 닫은 경합 — 쓰기 직전에 온 신호", () => {
     await h.core.poll();
     expect(h.writes()).toHaveLength(1);
 
+    for (const act of ["discardHeld", "confirmHeld"] as const) {
+      const d = await agedHeld();
+      const i = d.core as unknown as { lastEventSize: number | null; agedRechecks: Map<string, number> };
+      i.lastEventSize = 99;
+      await d.core.poll();
+      expect(i.agedRechecks.size).toBe(1);
+      if (act === "confirmHeld") for (let k = 0; k < 2; k++) await d.core.poll(); // 셋째에 누르기로
+      await d.core[act](msg(d).id);
+      expect(i.agedRechecks.size).toBe(0); // 거두거나 누른 말의 셈은 남지 않는다(codex 작은 지적)
+    }
+
     const g = await agedHeld();
     (g.core as unknown as { lastEventSize: number | null }).lastEventSize = 99;
     for (let i = 0; i < 3; i++) {

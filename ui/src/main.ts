@@ -225,8 +225,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
-import { masterSilenced } from "./views/judge/confirms";
+import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -1861,6 +1860,8 @@ const seatSelf = new Map<string, { state: string | null; task: string | null }>(
 let approvalSeats = new Set<string>();
 let approvalAskMap = new Map<string, string>(); // (1122 E#3) 승인 창 좌석 툴팁 「묻는 것」(같은 feed_list_all 응답 · 가림 끝)
 const masterWatch = new MasterWatch(); // (1.1.25 ㉮) 본부 마스터가 답할 수 있는가 — 승인 창을 비상 통로로 거르는 재료
+const feedUnsureClock = new UnsureClock();
+let feedUnsure = false; // 숫자에 「?」 를 붙일까 — 답 없는 곳·모르는 마스터가 30초 넘게 이어짐
 let feedShowAll = false; // 승인 창 「모두 보기」 — 창을 닫거나 탭에 다시 들어오면 비상만으로 되돌린다
 const feedOnlyEmergency = () => feedEmergencyOnly((k) => localStorage.getItem(k));
 let approvalFeedAll: unknown = null; // (master#ec9c8b30 ③) 마지막 feed_list_all 응답 — 상황판 「승인 요청」 = 전체 − 좌석에 걸린 요청
@@ -5350,6 +5351,7 @@ async function actionEqualize() {
 async function refreshSidebarStatus() {
   const sockets = new Set(workspaces.map((w) => w.socket));
   let pend = 0;
+  let statusMissed = false; // (1.1.25 ㉮) 이번 바퀴에 답을 못 받은 데몬이 있다(앞 조회가 아직 안 끝난 곳 포함)
   // 사라진 소켓(워크스페이스 폐기·부서 삭제)의 잔재를 남기지 않는다 — 남기면 배너가 존재하지
   // 않는 부서의 대기를 영원히 보고한다.
   for (const key of [...pendingBySocket.keys()])
@@ -5360,7 +5362,10 @@ async function refreshSidebarStatus() {
     // 카운트가 통째로 얼어붙고(겉은 멀쩡해 보여 발견이 더 어렵다), 10초마다 같은 소켓에 요청이
     // 쌓인다. 3초 틱과 같은 규약으로 막는다.
     const sbKey = `org:${sock ?? ""}`;
-    if (!claimFlight(sbKey)) continue;
+    if (!claimFlight(sbKey)) {
+      statusMissed = true;
+      continue;
+    }
     try {
       const orgCall = invoke("org_status", { socket: sock });
       releaseFlightWhenSettled(sbKey, orgCall);
@@ -5401,7 +5406,7 @@ async function refreshSidebarStatus() {
         });
       }
     } catch {
-      /* 부서 데몬 일시 부재 */
+      statusMissed = true; /* 부서 데몬 일시 부재 */
     }
   }
   // ★배지 합계는 지역 누산기가 아니라 **소켓별 마지막 성공값 맵**에서 낸다(2026-09-16 성찰 2회).
@@ -5412,7 +5417,8 @@ async function refreshSidebarStatus() {
   // ★소비자도 같은 값을 써야 한다 — 위 한 줄만 고치고 여기에 지역 누산기를 넘기면
   // '합계는 맞는데 배지는 사라지는' 절반 수리가 된다(승인 도착 순간 배지가 깜빡 사라진다).
   await refreshApprovalSeats();
-  updatePendingBadges(feedBadgeCount()); // CC 버튼·승인 Feed 탭 배지 동기 — (1.1.25 ㉮) 비상만 센다(위 조회 결과로)
+  feedUnsure = feedOnlyEmergency() && feedUnsureClock.step(statusMissed || feedListsUnsure(), Date.now());
+  updatePendingBadges(feedBadgeCount(), feedUnsure); // CC 버튼·승인 Feed 탭 배지 동기 — (1.1.25 ㉮) 비상만 센다(위 조회 결과로)
   renderWsTabs(); // 신호 반영 재렌더
 }
 
@@ -5529,7 +5535,7 @@ function paintStatusBoard(): void {
   const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
   const open = boardOpen(localStorage.getItem(openKey));
   const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, approvalsTitle: feedOnlyEmergency() ? FEED_NOTE : undefined, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, approvalsUnsure: feedUnsure, approvalsTitle: feedOnlyEmergency() ? FEED_NOTE : undefined, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);
@@ -5737,18 +5743,27 @@ function feedBadgeCount(): number {
   if (pendingApprovals === 0) return 0;
   const stall = masterWatch.input(Date.now());
   const socks = (approvalFeedAll as { sockets?: { dept: string | null; ok: boolean; items?: FeedRow[] }[] } | null)?.sockets;
-  if (!Array.isArray(socks)) return masterSilenced(stall) !== null ? pendingApprovals : 0; // 목록을 못 받음 — 마스터가 멈춘 것이 확실할 때만 센다
+  if (!Array.isArray(socks)) return masterCannotAnswer(stall) ? pendingApprovals : 0; // 목록을 못 받음 — 마스터가 멈춘 것이 확실할 때만 센다
   return socks.reduce((a, x) => a + (x.ok && Array.isArray(x.items) ? splitFeed(x.items, stall, x.dept === null).emergencies : 0), 0);
 }
 
+// (1.1.25 ㉮ · codex ①②) 대기가 있는데 그 목록을 다 못 봤거나 마스터 상태를 모르는가 — 대기 0 이면 가려질 것이 없다(목록도 안 묻는다).
+function feedListsUnsure(): boolean {
+  if (pendingApprovals === 0) return false;
+  const socks = (approvalFeedAll as { sockets?: { ok: boolean }[] } | null)?.sockets;
+  return !Array.isArray(socks) || socks.some((x) => !x.ok) || !splitFeed([], masterWatch.input(Date.now()), true).known;
+}
+
 // 승인 대기 건수 배지 — 상단 Control Center 버튼 + 편입된 '승인 Feed' 탭 둘 다 갱신.
-function updatePendingBadges(n: number) {
+function updatePendingBadges(n: number, unsure = false) {
   if (alertsQuiet("pendingBadges")) return; // ★TOAST: Control Center 버튼·Feed 탭의 승인 대기 건수 배지는 경보 표시라 끈다(카드·버튼 면은 남는다)
   for (const id of ["cc-pending-badge", "cc-feed-tabbadge"]) {
     const b = document.getElementById(id);
     if (!b) continue;
-    b.hidden = n === 0;
-    b.textContent = String(n);
+    const text = badgeText(n, unsure);
+    b.hidden = text === null;
+    b.textContent = text ?? "0";
+    b.title = unsure ? "응답하지 않는 곳이 있어 다 확인하지 못했습니다" : "";
   }
 }
 
@@ -8177,7 +8192,14 @@ async function refreshFeed() {
   const r = sections
     ? { items: sections[0].items }
     : ((await invoke("feed_list", { status: null }).catch(() => null)) as { items: FeedItem[] } | null);
-  if (!r) return;
+  if (!r) {
+    // (1.1.25 ㉮ · codex ①) 본부 목록까지 못 받음 — 앞서 그린 「비상이 없습니다」 를 그대로 두지 않는다(그려 둔 요청은 남긴다).
+    if (feedOnlyEmergency() && ccOpen && ccTab === "feed" && myGen === feedRefreshGen) {
+      const e = document.getElementById("cc-feed-items")?.querySelector(".cc-empty");
+      if (e) e.textContent = emptyFeedText(true, false);
+    }
+    return;
+  }
   if (myGen !== feedRefreshGen) return; // 기다리는 사이 더 새 갱신이 시작됐다 — 이 응답은 버린다
   // (1.1.25 ㉮) 비상만 — 마스터가 답할 수 없는 것과 앱에서만 되는 것. 숨긴 대기 건수는 맨 위 한 줄로 말한다(master#fc6b093d).
   const only = feedOnlyEmergency() && !feedShowAll;
@@ -8185,7 +8207,8 @@ async function refreshFeed() {
   const headSplit = splitFeed(r.items, stall, true);
   const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false) }));
   const items = (only ? headSplit.shown : r.items).slice().reverse();
-  const deptSections = only ? deptSplits.filter((x) => x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
+  const listsKnown = sections !== null && sections.every((d) => d.ok); // 되물음(본부만)이면 부서는 못 본 것이다
+  const deptSections = only ? deptSplits.filter((x) => !x.d.ok || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
 
   // 대기 배지는 refreshSidebarStatus(전체 소켓 집계)가 단독 소유 — 여기선 목록만 렌더.
   // (feed_list는 기본 데몬 1개만 조회하므로 멀티부서 집계와 스코프가 달라 배지 구동에 부적합.)
@@ -8196,7 +8219,7 @@ async function refreshFeed() {
   if (note) note.textContent = feedOnlyEmergency() ? FEED_NOTE : FEED_NOTE_ALL;
   if (feedOnlyEmergency()) {
     const line = only ? hiddenLine(headSplit.hidden + deptSplits.reduce((a, x) => a + x.sp.hidden, 0)) : "";
-    if (line !== null) {
+    {
       const row = document.createElement("div");
       row.className = "feed-bulk";
       const sum = document.createElement("span");
@@ -8211,10 +8234,10 @@ async function refreshFeed() {
       row.append(sum, btn);
       box.appendChild(row);
     }
-    if (only && (!headSplit.known || (items.length === 0 && deptSections.length === 0))) {
+    if (only && (!headSplit.known || !listsKnown || (items.length === 0 && deptSections.length === 0))) {
       const empty = document.createElement("div");
       empty.className = "cc-empty";
-      empty.textContent = emptyFeedText(headSplit.known);
+      empty.textContent = emptyFeedText(headSplit.known, listsKnown);
       box.appendChild(empty);
       if (items.length === 0 && deptSections.length === 0) return;
     }
@@ -8542,7 +8565,7 @@ async function refreshFeed() {
     const sPending = sItems.filter((i) => i.status === "pending");
     const hh = document.createElement("div");
     hh.className = "feed-dept-head";
-    hh.textContent = `${sec.label} — 대기 ${sPending.length}건`;
+    hh.textContent = sec.ok ? `${sec.label} — 대기 ${sPending.length}건` : `${sec.label} — 확인하지 못함`; // 모름을 0 으로 말하지 않는다
     box.appendChild(hh);
     if (!sec.ok) {
       const down = document.createElement("div");

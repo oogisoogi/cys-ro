@@ -1111,6 +1111,7 @@ export class ChatCore {
       this.set({ notice: DISCARD_FAILED_NOTE });
       return;
     }
+    this.agedRechecks.delete(id);
     this.putMsgs(next);
   }
 
@@ -1137,6 +1138,7 @@ export class ChatCore {
       this.set({ notice: out.msg });
       return;
     }
+    this.agedRechecks.delete(id);
     this.putMsgs(this.s.msgs.filter((x) => x.id !== id));
     await this.accept(out.text);
   }

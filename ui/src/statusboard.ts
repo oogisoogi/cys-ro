@@ -4,6 +4,7 @@
 //   숫자를 누르면 그 상태의 좌석으로 차례로 옮겨 가게 좌석 목록을 준다. ★새 판정 없음 — seatrows.seatState 가 낸 줄 상태를 센다.
 // 노브 = localStorage `cys-status-board`(0 끔 · 1 (가) 상태 수만 · 2 (나) + 한도 한 줄) — 기본 (가). 떼어 낼 때는 노브 0 또는 이 커밋 되돌리기.
 // ★세지 않는 줄: 이름 보고자(화면 밖 master·cso — 앱 좌석이 아니다) · 끝난 좌석(끝남은 상태 4종 밖).
+import { badgeText } from "./feedemergency";
 import { SEAT_STATE_ACT, SEAT_STATE_LABEL, type SeatRowsModel, type SeatState } from "./seatrows";
 import { accountShortLabel, acctKey, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
 import { accountRates, scopedRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
@@ -277,6 +278,8 @@ export interface BoardPaintOpts {
   approvals?: number;
   /** (1.1.25 ㉮) 비상만 셀 때의 도움말 — 없으면 종전 글 */
   approvalsTitle?: string;
+  /** (1.1.25 ㉮) 다 확인하지 못함 — 숫자에 「?」 를 함께(0 이어도 그린다) */
+  approvalsUnsure?: boolean;
   onApprovals?: () => void;
   /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄(accountLimitRows) — **둘 이상일 때만** 계정마다 한 줄로 그린다(하나면 종전 한 줄 그대로). */
   accounts?: readonly AcctLimitRow[];
@@ -394,12 +397,13 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     line.appendChild(b);
   }
   frag.appendChild(line);
-  if (!o.compact && (o.approvals ?? 0) > 0) {
+  const apText = badgeText(o.approvals ?? 0, o.approvalsUnsure === true);
+  if (!o.compact && apText !== null) {
     const ap = document.createElement("button");
     ap.type = "button";
     ap.className = "ws-board-approvals";
     // (master#ec9c8b30 ③) 낱말을 가른다 — 좌석 화면에 뜬 「승인 창」은 ◆ 막힘 수에 이미 들어 있다 · 여기는 좌석에 걸리지 않은 「승인 요청」만.
-    ap.textContent = `승인 요청 ${o.approvals}`;
+    ap.textContent = `승인 요청 ${apText}`;
     ap.title = o.approvalsTitle ?? "좌석 화면 밖의 승인 요청 — 누르면 승인 목록(Control Center 승인 Feed). 좌석 화면에 뜬 승인 창은 ◆ 막힘 수에 들어 있습니다.";
     ap.addEventListener("click", (e) => {
       e.stopPropagation();

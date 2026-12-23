@@ -23437,6 +23437,36 @@ fn statusline_to_report_params(v: &Value) -> Value {
     params
 }
 
+/// 기록 끝에서 읽는 양 — 실물 좌석 19개에서 마지막 응답 줄은 끝에서 132KB 안에 있었다(12-23).
+const RATE_AT_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// ★1.1.25(TICKET=cysr-1125-usage-age-1223) 상태줄 사용량 값이 담긴 **응답을 받은 때**(epoch 초) — `usage.report` 의 `rate_at`.
+/// Claude Code 는 마지막 응답 때의 사용량을 쥐고 있다가 화면을 다시 그릴 때마다 상태줄에 다시 싣는다 — 12시간 쉰 좌석의 옛 값이 방금 잰
+/// 값으로 도착해 참값을 덮었다. 부른 때(`CYS_HOOK_AT` · [`hook_call_is_stale`])로는 못 가른다: 훅은 정말 지금 불렸다.
+/// 상태줄 입력에는 그 때가 없으므로 대화 기록의 마지막 응답 줄 `timestamp` 를 쓴다(파일 고친 때는 쉬는 동안에도 움직여 못 쓴다).
+/// `<synthetic>`(접속 실패 안내 등 서버 응답이 아닌 줄)은 건너뛴다. 응답 줄이 없으면(`/clear` 직후 — 값은 앞 대화의 것) 읽은 구간의 가장 이른 줄 때 =
+/// 「늦어도 그 앞」. 아무것도 못 읽으면 None(데몬은 종전대로 보고 시각을 쓴다).
+fn rate_response_at(transcript: &std::path::Path) -> Option<f64> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok().filter(|m| m.is_file())?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(RATE_AT_TAIL_BYTES))).ok()?;
+    let mut buf = Vec::new();
+    f.take(RATE_AT_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    let mut earliest = None;
+    // 잘린 첫 줄 · 쓰는 중인 끝 줄은 JSON 이 아니라 저절로 걸러진다.
+    for line in buf.split(|b| *b == b'\n').rev() {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
+        let Some(t) = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { continue };
+        let t = t.timestamp_millis() as f64 / 1000.0;
+        if v["type"] == "assistant" && v["message"]["model"] != "<synthetic>" {
+            return Some(t);
+        }
+        earliest = Some(t);
+    }
+    earliest
+}
+
 /// statusline JSON → surface 없는 보고자용 파라미터. cwd로 데몬이 이름을 판별한다.
 /// ★판별은 데몬이 한다(매핑을 한 곳에 둔다) — CLI는 관측과 cwd만 싣고 이름을 짓지 않는다.
 fn statusline_to_named_params(v: &Value) -> Value {
@@ -23930,6 +23960,10 @@ fn run_usage_report_stdin(surface: &Option<String>, quiet: bool, agy_only: bool)
             Ok(sid) => {
                 let mut params = statusline_to_report_params(&v);
                 params["surface_id"] = json!(sid);
+                let has_rate = params["rate"].as_array().is_some_and(|a| !a.is_empty());
+                if let Some(t) = params["session_file"].as_str().filter(|_| has_rate).and_then(|p| rate_response_at(p.as_ref())) {
+                    params["rate_at"] = json!(t);
+                }
                 (statusline_human_line(&v), Some(("usage.report", params, SEAT_STATUSLINE_PUSH_BUDGET_MS)), None)
             }
             // ★surface가 없다고 관측을 버리지 않는다(오너 2026-08-07 티켓④).
@@ -40860,6 +40894,37 @@ mod tests {
             p["session_file"],
             json!("/Users/x/.claude/projects/-a/s.jsonl")
         );
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-usage-age-1223) 사용량 값이 담긴 응답을 받은 때 = 대화 기록의 마지막 진짜 응답 줄.
+    #[test]
+    fn ua1125_rate_response_time_is_the_last_real_answer_in_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("cys-ua-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.jsonl");
+        let at = |body: &str| {
+            std::fs::write(&f, body).unwrap();
+            rate_response_at(&f)
+        };
+        let user = |t: &str| format!(r#"{{"type":"user","timestamp":"{t}","message":{{"content":"\"type\":\"assistant\""}}}}"#);
+        let asst = |t: &str, m: &str| format!(r#"{{"type":"assistant","timestamp":"{t}","message":{{"model":"{m}"}}}}"#);
+        // 1767225600 = 2026-01-01T00:00:00Z
+        let (t0, t1, t2) = ("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:10.500Z", "2026-01-01T12:00:00.000Z");
+        // 쉬는 좌석 — 마지막 응답 뒤에 상태 줄·때 없는 줄·12시간 뒤 새 입력·접속 실패 안내가 붙어도 마지막 응답의 때다(파일 고친 때 = 지금).
+        let idle = [user(t0), asst(t1, "claude-x"), r#"{"type":"mode"}"#.into(), format!(r#"{{"type":"system","timestamp":"{t2}"}}"#), user(t2), asst(t2, "<synthetic>")].join("\n");
+        assert_eq!(at(&(idle.clone() + "\n")), Some(1_767_225_610.5));
+        assert_eq!(at(&(idle.clone() + "\n{\"type\":\"assistant\",\"timest")), Some(1_767_225_610.5), "쓰는 중인 끝 줄");
+        // /clear 직후 — 응답 줄이 없다: 값은 이 대화보다 앞의 것이므로 가장 이른 줄의 때.
+        assert_eq!(at(&[r#"{"type":"mode"}"#.to_string(), user(t0), user(t2)].join("\n")), Some(1_767_225_600.0));
+        // 응답 뒤에 1MB 를 넘는 도구 결과가 붙은 채 도는 중 — 읽은 구간의 가장 이른 줄.
+        let big = format!(r#"{{"type":"user","timestamp":"{t0}","x":"{}"}}"#, "a".repeat(RATE_AT_TAIL_BYTES as usize));
+        assert_eq!(at(&[asst(t0, "claude-x"), big, user(t1)].join("\n")), Some(1_767_225_610.5));
+        // 못 읽음 — 값을 지어내지 않는다.
+        assert_eq!(at(""), None);
+        assert_eq!(at("{}\n"), None);
+        assert_eq!(rate_response_at(&dir.join("none.jsonl")), None);
+        assert_eq!(rate_response_at(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 사람용 statusline 한 줄 — **아무것도 출력하지 않는다**(오너 2026-08-07 2차: 모델은 제목으로 이관).

@@ -582,6 +582,26 @@ fn resolve_at(
     }
 }
 
+/// ★1.1.25(TICKET=cysr-1125-usage-age-1223) 좌석 상태줄 사용량 값의 관측 때 = 그 값이 담긴 **응답을 받은 때**(순수). 쉬는 좌석은 마지막 응답의
+/// 값을 화면이 다시 그려질 때마다 보내므로 보고 시각을 관측 때로 쓰면 12시간 전 값이 최신 승자가 된다(resets_at 은 초기화권을 써도 그대로라 못 가른다).
+/// `claimed` = cys 가 대화 기록에서 읽어 실은 `rate_at`(없음 = 1.1.24 이하 cys → 종전대로 보고 시각). `prev` = 같은 좌석·**같은 대화**의 직전 보고
+/// (rate, 관측 때): 아직 살아 있는 창의 값이 바뀌었으면 그 사이 응답이 온 것이라 지금이다 — 보조 에이전트만 도는 동안 큰 대화의 마지막 응답 때는
+/// 멈춰 있다. 값이 그대로면 앞서 안 때보다 뒤로 물리지 않는다. 미래는 지금으로 자른다.
+pub fn rate_received_at(prev: Option<(&[RateWindow], f64)>, rate: &[RateWindow], claimed: Option<f64>, now: f64) -> f64 {
+    let claimed = claimed.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(now);
+    let pairs = || {
+        let old = prev.map_or(&[][..], |(r, _)| r);
+        rate.iter().filter_map(move |w| old.iter().find(|o| o.label == w.label).map(|o| (o, w)))
+    };
+    if pairs().any(|(o, w)| o != w && !o.resets_at.is_some_and(|r| r <= now)) {
+        return now;
+    }
+    match prev {
+        Some((_, seen)) if pairs().next().is_some() => claimed.max(seen).min(now),
+        _ => claimed.min(now),
+    }
+}
+
 /// 신선 생산된 rate 관측을 계정에 귀속·병합하고 스냅샷을 영속한다(스로틀·prune 포함).
 /// **호출 계약: rate는 이번 관측이 실제 생산한 값만** — 이월(carryover) 금지(모듈 헤더 참조).
 pub fn note_rate(
@@ -604,8 +624,9 @@ pub fn note_rate_resolved(
     rate: &[RateWindow],
     source: &str,
     now: f64,
+    at: f64,
 ) -> Option<String> {
-    note_rate_at_resolved(daemon, dirs::home_dir().as_deref(), agent, session_file, rate, source, now)
+    note_rate_at_resolved(daemon, dirs::home_dir().as_deref(), agent, session_file, rate, source, now, at)
 }
 
 /// 홈을 인자로 받는 시험 이음매(동작은 `note_rate` 와 같다). 반환: 계정에 **귀속됐는가**
@@ -620,7 +641,7 @@ fn note_rate_at(
     source: &str,
     now: f64,
 ) -> bool {
-    note_rate_at_resolved(daemon, home, agent, session_file, rate, source, now).is_some()
+    note_rate_at_resolved(daemon, home, agent, session_file, rate, source, now, now).is_some()
 }
 
 /// [`note_rate_at`] 의 본체 — 귀속된 account_id 를 돌려준다(None = 미귀속).
@@ -632,6 +653,7 @@ fn note_rate_at_resolved(
     rate: &[RateWindow],
     source: &str,
     now: f64,
+    at: f64,
 ) -> Option<String> {
     if rate.is_empty() {
         return None;
@@ -653,7 +675,7 @@ fn note_rate_at_resolved(
         return None; // 미귀속(신원 불명) — 유령 계정을 만들지 않는다
     };
     let account_id = resolved.0.account_id.clone();
-    note_resolved(daemon, resolved, rate, source, now);
+    note_resolved(daemon, resolved, rate, source, now, at);
     Some(account_id)
 }
 
@@ -673,8 +695,9 @@ pub fn note_rate_for_profile_resolved(
     rate: &[RateWindow],
     source: &str,
     now: f64,
+    at: f64,
 ) -> Option<String> {
-    note_rate_for_profile_at_resolved(daemon, dirs::home_dir().as_deref(), profile_dir, rate, source, now)
+    note_rate_for_profile_at_resolved(daemon, dirs::home_dir().as_deref(), profile_dir, rate, source, now, at)
 }
 
 /// 홈을 인자로 받는 시험 이음매.
@@ -687,7 +710,7 @@ fn note_rate_for_profile_at(
     source: &str,
     now: f64,
 ) -> bool {
-    note_rate_for_profile_at_resolved(daemon, home, profile_dir, rate, source, now).is_some()
+    note_rate_for_profile_at_resolved(daemon, home, profile_dir, rate, source, now, now).is_some()
 }
 
 /// [`note_rate_for_profile_at`] 의 본체 — 귀속된 account_id 를 돌려준다(None = 미귀속).
@@ -698,6 +721,7 @@ fn note_rate_for_profile_at_resolved(
     rate: &[RateWindow],
     source: &str,
     now: f64,
+    at: f64,
 ) -> Option<String> {
     if rate.is_empty() {
         return None;
@@ -709,12 +733,13 @@ fn note_rate_for_profile_at_resolved(
     }
     let resolved = claude_resolution(home, profile_dir, ident);
     let account_id = resolved.0.account_id.clone();
-    note_resolved(daemon, resolved, rate, source, now);
+    note_resolved(daemon, resolved, rate, source, now, at);
     Some(account_id)
 }
 
 /// 귀속이 정해진 관측을 계정 뷰·경보 입력·스냅샷에 싣는다(락 안은 메모리 연산뿐 · 파일 IO 없음).
-fn note_resolved(daemon: &Arc<Daemon>, resolved: Resolution, rate: &[RateWindow], source: &str, now: f64) -> bool {
+/// `now` = 지금(창의 생사 · 정리 주기) · `at` = 그 값이 관측된 때(최신 승자 판정 · 기록 시각) — 쉬는 좌석의 상태줄만 둘이 다르다([`rate_received_at`]).
+fn note_resolved(daemon: &Arc<Daemon>, resolved: Resolution, rate: &[RateWindow], source: &str, now: f64, at: f64) -> bool {
     let (key, label, plan, profile) = resolved;
     // 1) accounts 락 안에서 병합 + 영속 대상 수집 (analytics 락은 여기서 잡지 않는다 — 잠금 순서)
     let mut to_persist: Vec<(AccountKey, String, String, f64, Option<f64>)> = Vec::new();
@@ -748,24 +773,25 @@ fn note_resolved(daemon: &Arc<Daemon>, resolved: Resolution, rate: &[RateWindow]
         //   돌아온다(깜빡임). 받아들인 창이 하나도 없으면 표시 갱신 자체를 하지 않는다.
         //   기각된 창은 스냅샷에도 영속하지 않는다 — 영속하면 재부팅 예열이 죽은 행을 올린다.
         //   (1.1.8 합성) 경보는 원작자 B3 의 별도 경보 입력(note_alert_input)이 맡는다 — 표시 병합과 독립.
-        let accepted: Vec<bool> = if now >= view.updated_at {
+        let accepted: Vec<bool> = if at >= view.updated_at {
             let (merged, accepted) = merge_rate_windows(&view.rate, view.updated_at, rate, now);
             // ★1.1.8 📌5 B(a): 창 밖 보고는 창 밖이 아닌 신선한 표시값을 덮지 못한다(그 밖 출처끼리는 최신 승자).
             //   (스냅샷 영속 판정 `accepted` 는 그대로 — 예측 표본은 analytics::rate_series 가 창 밖을 걸러 쓴다.)
             let outranked = display_outranked(&view.source, view.updated_at, source, now);
             if !outranked && accepted.iter().any(|a| *a) {
                 view.rate = merged;
-                view.updated_at = now;
+                view.updated_at = at;
                 view.source = source.into();
             }
             accepted
         } else {
-            vec![true; rate.len()]
+            // 이미 더 새 값이 있다 — 기록부에도 안 쓴다(쉬는 좌석이 다시 그릴 때마다 옛 줄이 쌓이고, 그 값이 스로틀 기준을 흔든다).
+            vec![false; rate.len()]
         };
         // 신선 관측이 왔다 = 그 경로는 지금 동작한다 — 경로 고장 표기를 지운다.
         view.source_error = None;
         // 경보 입력은 따로 — 창 밖 값은 여기 들어오지 않고, 들어와 있던 좌석 값·라벨을 지우거나 바꾸지도 않는다.
-        note_alert_input(&mut st, &key, &label, rate, source, now);
+        note_alert_input(&mut st, &key, &label, rate, source, at);
         // 스냅샷 스로틀은 두 기준 중 하나라도 1%p 이상 움직이면 기록한다: ① 출처 무관 마지막 기록(표시 복원이
         // 고르는 최신 행) ② 경보 입력 출처의 마지막 기록(경보 복원이 고르는 최신 행). ①만 보면 창 밖 값 바로 뒤에
         // 1%p 안으로 붙어 온 좌석 값이 버려져 재시작 뒤 경보 입력이 그보다 옛 좌석 값으로 복원된다.
@@ -802,7 +828,7 @@ fn note_resolved(daemon: &Arc<Daemon>, resolved: Resolution, rate: &[RateWindow]
     if let Some(conn) = guard.as_ref() {
         for (key, label, win, pct, resets) in &to_persist {
             crate::analytics::record_rate_snapshot(
-                conn, now, &key.provider, &key.account_id, label, win, *pct, *resets, source,
+                conn, at, &key.provider, &key.account_id, label, win, *pct, *resets, source,
             );
         }
         if do_prune {
@@ -5394,26 +5420,26 @@ mod tests {
             let sess = fa.join("projects/-w/s.jsonl").to_string_lossy().into_owned();
             write(&fa.join("projects/-w/s.jsonl"), "{}\n");
             assert_eq!(
-                note_rate_for_profile_at_resolved(&d, Some(&home), &fa, &[rw("5h", 50.0, None)], "statusline", t0),
+                note_rate_for_profile_at_resolved(&d, Some(&home), &fa, &[rw("5h", 50.0, None)], "statusline", t0, t0),
                 Some("u-b3-a".to_string())
             );
             assert!(note_rate_for_profile_at(&d, Some(&home), &fa, &[rw("5h", 50.0, None)], "statusline", t0 + 1.0), "bool 판은 귀속되면 true");
             // 공개 래퍼(실제 홈 · 지금 시각) — `_at` 판과 같은 의미: bool 판 · 귀속 계정 반환판
             assert!(note_rate_for_profile(&d, &fa, &[rw("5h", 51.0, None)], "statusline", crate::state::now_epoch()), "공개 bool 판은 귀속되면 true");
             assert_eq!(
-                note_rate_for_profile_resolved(&d, &fa, &[rw("5h", 52.0, None)], "statusline", crate::state::now_epoch()),
+                note_rate_for_profile_resolved(&d, &fa, &[rw("5h", 52.0, None)], "statusline", crate::state::now_epoch(), crate::state::now_epoch()),
                 Some("u-b3-a".to_string()),
                 "공개 귀속 계정 반환판"
             );
-            assert_eq!(note_rate_at_resolved(&d, Some(&home), "claude", &sess, &[rw("5h", 50.0, None)], "statusline", t0 + 2.0), Some("u-b3-a".to_string()));
-            assert_eq!(note_rate_at_resolved(&d, Some(&home), "codex", "", &[rw("7d", 50.0, None)], "rollout", t0 + 3.0), Some("default".to_string()));
+            assert_eq!(note_rate_at_resolved(&d, Some(&home), "claude", &sess, &[rw("5h", 50.0, None)], "statusline", t0 + 2.0, t0 + 2.0), Some("u-b3-a".to_string()));
+            assert_eq!(note_rate_at_resolved(&d, Some(&home), "codex", "", &[rw("7d", 50.0, None)], "rollout", t0 + 3.0, t0 + 3.0), Some("default".to_string()));
             // 귀속 불가: 빈 rate · 신원 판독 불가 폴더 · 모르는 agent
-            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &fa, &[], "statusline", t0), None);
+            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &fa, &[], "statusline", t0, t0), None);
             assert!(!note_rate_for_profile_at(&d, Some(&home), &fa, &[], "statusline", t0), "bool 판은 빈 rate 면 false");
             let nofolder = home.join(".cys/claude-b3-none");
-            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &nofolder, &[rw("5h", 50.0, None)], "statusline", t0), None);
+            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &nofolder, &[rw("5h", 50.0, None)], "statusline", t0, t0), None);
             assert!(!note_rate_for_profile_at(&d, Some(&home), &nofolder, &[rw("5h", 50.0, None)], "statusline", t0));
-            assert_eq!(note_rate_at_resolved(&d, Some(&home), "nope", "", &[rw("5h", 50.0, None)], "statusline", t0), None);
+            assert_eq!(note_rate_at_resolved(&d, Some(&home), "nope", "", &[rw("5h", 50.0, None)], "statusline", t0, t0), None);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
         }
@@ -7627,7 +7653,7 @@ mod tests {
             let seat = b3_seat(&d, "worker", "claude", Some(&recorded));
             let now = 1061.0;
             let rate = vec![rw("5h", 97.0, Some(now + 3600.0))];
-            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &recorded, &rate, "statusline", now), Some("u-rec".into()));
+            assert_eq!(note_rate_for_profile_at_resolved(&d, Some(&home), &recorded, &rate, "statusline", now, now), Some("u-rec".into()));
             for (case, uuid, warm_at) in [
                 ("cold", "u-other", None),
                 ("fresh same", "u-rec", Some(now)),

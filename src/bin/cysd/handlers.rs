@@ -12947,8 +12947,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     p.rate == rate && p.source == "statusline" && p.ctx_pct == ctx_pct
                 });
             // ★0.14.43(B3): 계정 귀속(아래 블록)을 **좌석 스냅샷을 쓰기 전에** 끝낸다 — 귀속된 계정 id 를 `rate_account`(이 rate 를 보고한 시점의 로그인)로 한 번에 싣는다
-            //   (쓰고 나서 덧붙이면 그 사이 도착한 다음 보고의 값에 잘못 얹힌다). `rate_observed_at` = 이 보고의 시각 — 상태줄 보고가 rate 의 유일한 생산 경로다.
+            //   (쓰고 나서 덧붙이면 그 사이 도착한 다음 보고의 값에 잘못 얹힌다). `rate_observed_at` = 이 값이 담긴 응답을 받은 때(모르면 보고 시각 · 1.1.25) — 상태줄 보고가 rate 의 유일한 생산 경로다.
             let report_now = crate::state::now_epoch();
+            let rate_at = {
+                let sf = param_str(&params, "session_file").unwrap_or_default();
+                let prev = surface.observed_usage.lock().unwrap();
+                let prev = prev.as_ref().filter(|p| p.session_file == sf).map(|p| (p.rate.as_slice(), p.rate_observed_at));
+                crate::accounts::rate_received_at(prev, &rate, param_f64(&params, "rate_at"), report_now)
+            };
             let mut rate_account: Option<String> = None;
             // CC v2 WS-A: statusline은 claude rate의 유일한 생산자 — 계정 귀속(신선 생산분).
             // ★fatal-fix (a) · RV-SP-1 · R3-4 · W2 · ROLE-2: 계정 **경보 입력**은 transcript 가 **이 좌석의 설정 폴더**
@@ -12967,13 +12973,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   입력이 아니다(RV-SP-1 그대로). 좌석 안 `CLAUDE_CONFIG_DIR=<계정2>` 로 뜬 좌석이 계정1 로 귀속되던 결함의 수리.
                 let cfg = surface.authoritative_config_dir();
                 rate_account = match cfg {
-                    None => crate::accounts::note_rate_resolved(daemon, "claude", &session_file, &rate, "statusline", now),
+                    None => crate::accounts::note_rate_resolved(daemon, "claude", &session_file, &rate, "statusline", now, rate_at),
                     Some(c) if crate::accounts::session_in_profile(&session_file, &c) => {
-                        crate::accounts::note_rate_for_profile_resolved(daemon, std::path::Path::new(&c), &rate, "statusline", now)
+                        crate::accounts::note_rate_for_profile_resolved(daemon, std::path::Path::new(&c), &rate, "statusline", now, rate_at)
                     }
                     Some(_) => {
                         // 창 밖 프로필의 값은 표시용 강등 — 이 좌석의 로그인에 귀속된 rate 가 아니다(귀속 계정 없음 = 판정 불가 · 경보는 상한 안일 때만 사용 중 · 1.1.22 N4).
-                        if crate::accounts::outside_prethrottle(daemon, &session_file, now) {
+                        //   늦은 값은 싣지 않는다 — 이 입구는 관측 때를 따로 받지 않아 지금 값으로 찍힌다(1.1.25).
+                        if now - rate_at <= crate::accounts::FRESH_LIMIT_STATUSLINE_SECS && crate::accounts::outside_prethrottle(daemon, &session_file, now) {
                             let _ = crate::accounts::report_outside(daemon, &session_file, &rate, now);
                         }
                         None
@@ -12989,7 +12996,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 source: "statusline".into(),
                 session_file: param_str(&params, "session_file").unwrap_or_default(),
                 updated_at: crate::state::now_epoch(),
-                rate_observed_at: report_now,
+                rate_observed_at: rate_at,
                 rate_account,
             });
             // agy 상태줄 = agy 쿼터의 주 경로(언어 서버 RPC 는 CSRF 필수라 막혔다 — usage.rs 머리 주석).
@@ -39805,6 +39812,129 @@ mod tests {
             let ua = b3_observed(&daemon, agy);
             assert_eq!(ua.rate_account, None);
             assert!(ua.rate_observed_at >= t1, "agy 보고의 rate_observed_at 이 비었다");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // ───────── ★1.1.25(TICKET=cysr-1125-usage-age-1223) 쉬는 좌석이 옛 사용량을 새 값처럼 올리는 것 ─────────
+        // 실물(12-22 23:32:31): 12시간 쉰 좌석의 화면이 다시 그려지며 주간 98 을 올려 oauth 참값 44 를 덮었다. 초기화권은 resets_at 을 안 바꿔 창으로는 못 가른다.
+
+        /// 계정 A 폴더를 함께 쓰는 claude 좌석 `n` 개 — (데몬, home, 폴더, 좌석마다 (id, pid, transcript)).
+        #[allow(clippy::type_complexity)]
+        fn ua_seats(tag: &str, pid0: u32, n: u32) -> (Arc<Daemon>, std::path::PathBuf, std::path::PathBuf, Vec<(u64, u32, String)>) {
+            let daemon = claim_daemon();
+            let home = std::env::temp_dir().join(format!("cys-ua-{tag}-{}-{pid0}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let own = seat_profile(&home, ".cys/claude-ua", &format!("u-ua-{tag}"), "ua@example.test", true);
+            let folder = home.join(".cys/claude-ua");
+            let seats = (0..n)
+                .map(|i| {
+                    let sid = make_surface(&daemon, Some(&format!("worker-ua-{tag}-{i}")));
+                    set_agent(&daemon, sid, "claude", "claude");
+                    set_config_dir(&daemon, sid, &folder);
+                    bind_caller(&daemon, pid0 + i, sid);
+                    (sid, pid0 + i, own.replace("s.jsonl", &format!("s{i}.jsonl")))
+                })
+                .collect();
+            (daemon, home, folder, seats)
+        }
+
+        /// 상태줄 보고 한 건(주간 창 하나) — `at` = 그 값이 담긴 응답을 받은 때(None = 옛 cys 가 보낸 보고).
+        fn ua_report(daemon: &Arc<Daemon>, seat: &(u64, u32, String), pct: f64, resets_at: f64, at: Option<f64>) {
+            let mut p = json!({"ctx_pct": 20, "session_file": seat.2, "rate": [{"label": "7d", "used_pct": pct, "resets_at": resets_at}]});
+            if let Some(t) = at {
+                p["rate_at"] = json!(t);
+            }
+            assert_eq!(usage_report(daemon, seat.0, p, Some(seat.1))["ok"], json!(true));
+        }
+
+        fn ua_oauth(daemon: &Arc<Daemon>, folder: &std::path::Path, pct: f64, resets_at: f64, at: f64) {
+            let w = crate::usage::RateWindow { label: "7d".into(), used_pct: pct, resets_at: Some(resets_at) };
+            assert!(crate::accounts::note_rate_for_profile(daemon, folder, &[w], "oauth", at));
+        }
+
+        /// `cys usage-accounts --json` 이 보여 주는 그 계정의 (주간 값, 원천, 관측 때).
+        fn ua_shown(daemon: &Arc<Daemon>) -> (f64, String, f64) {
+            let v = crate::accounts::local_json(daemon, crate::state::now_epoch());
+            let a = v.as_array().unwrap().iter().find(|a| a["label"] == "ua@example.test").expect("계정 행").clone();
+            (a["rate"][0]["used_pct"].as_f64().unwrap(), a["source"].as_str().unwrap().to_string(), a["updated_at"].as_f64().unwrap())
+        }
+
+        const UA_IDLE: f64 = 12.0 * 3600.0;
+
+        /// 12시간 쉰 좌석이 화면을 다시 그리며 옛 값을 보낸다 → 새 oauth 값을 덮지 않고, 좌석의 관측 때도 응답 받은 때다. 여러 번 다시 그려도 같다.
+        #[test]
+        fn ua1125_idle_seat_redraw_does_not_cover_the_newer_oauth_value() {
+            let (d, home, folder, s) = ua_seats("idle", 995_301, 1);
+            let now = crate::state::now_epoch();
+            let reset = now + 2.0 * 86400.0;
+            ua_oauth(&d, &folder, 44.0, reset, now - 60.0);
+            for _ in 0..3 {
+                ua_report(&d, &s[0], 98.0, reset, Some(now - UA_IDLE));
+                assert_eq!(ua_shown(&d), (44.0, "oauth".to_string(), now - 60.0), "쉬는 좌석의 옛 값이 새 oauth 값을 덮었다");
+            }
+            assert_eq!(b3_observed(&d, s[0].0).rate_observed_at, now - UA_IDLE, "좌석의 관측 때가 보낸 때로 찍혔다");
+            assert!(b3_observed(&d, s[0].0).updated_at >= now, "ctx 관측 때는 종전대로 보고 시각이다");
+            assert_eq!(b3_observed(&d, s[0].0).rate_account.as_deref(), Some("u-ua-idle"), "늦은 값이어도 귀속은 종전대로다");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        /// 방금 응답을 받은 좌석의 상태줄 값은 oauth 보다 새것이므로 받는다(내려간 값이어도).
+        #[test]
+        fn ua1125_a_fresh_statusline_value_is_accepted() {
+            let (d, home, folder, s) = ua_seats("fresh", 995_311, 1);
+            let now = crate::state::now_epoch();
+            let reset = now + 2.0 * 86400.0;
+            ua_oauth(&d, &folder, 44.0, reset, now - 60.0);
+            ua_report(&d, &s[0], 45.0, reset, Some(now - 2.0));
+            assert_eq!(ua_shown(&d), (45.0, "statusline".to_string(), now - 2.0), "진짜 새 상태줄 값을 받지 않았다");
+            // 같은 대화에서 값이 바뀌었으면 그 사이 응답이 온 것이다 — 보조 에이전트만 도는 동안 큰 대화의 마지막 응답 때는 그대로다.
+            ua_report(&d, &s[0], 47.0, reset, Some(now - 2.0));
+            let (pct, src, at) = ua_shown(&d);
+            assert_eq!((pct, src.as_str()), (47.0, "statusline"));
+            assert!(at >= now, "값이 바뀐 보고의 관측 때가 옛 응답 때에 묶였다: {at} < {now}");
+            // 옛 cys(1.1.24 이하)가 보낸 보고에는 응답 때가 없다 — 종전대로 보고 시각으로 받는다.
+            ua_report(&d, &s[0], 48.0, reset, None);
+            assert_eq!(ua_shown(&d).0, 48.0, "응답 때가 없는 보고를 버렸다");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        /// 초기화권을 쓴 날 — resets_at 이 앞뒤로 같다. 초기화 전 98 은 다시 올라오지 못하고, 초기화 뒤 응답의 낮은 값은 받는다.
+        #[test]
+        fn ua1125_reset_ticket_day_with_the_same_resets_at() {
+            let (d, home, folder, s) = ua_seats("ticket", 995_321, 2);
+            let now = crate::state::now_epoch();
+            let reset = now + 2.0 * 86400.0;
+            ua_oauth(&d, &folder, 98.0, reset, now - 7200.0);
+            ua_oauth(&d, &folder, 0.0, reset, now - 60.0); // 초기화권 사용 뒤
+            ua_report(&d, &s[0], 98.0, reset, Some(now - UA_IDLE));
+            assert_eq!(ua_shown(&d).0, 0.0, "초기화 전 값이 초기화 뒤 값을 덮었다");
+            ua_report(&d, &s[1], 3.0, reset, Some(now - 1.0));
+            assert_eq!(ua_shown(&d), (3.0, "statusline".to_string(), now - 1.0));
+            ua_report(&d, &s[0], 98.0, reset, Some(now - UA_IDLE));
+            assert_eq!(ua_shown(&d).0, 3.0, "초기화 전 값이 일하는 좌석의 값을 덮었다");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        /// oauth 가 없는 기기(윈·리눅스)에서 쉬는 좌석과 일하는 좌석이 같은 계정을 번갈아 보고한다 — 늘 나중 응답의 값이고, 옛 값은 기록부에 줄을 만들지 않는다.
+        #[test]
+        fn ua1125_two_seats_reporting_the_same_account_in_turn() {
+            let (d, home, _folder, s) = ua_seats("turn", 995_331, 2);
+            let now = crate::state::now_epoch();
+            let reset = now + 2.0 * 86400.0;
+            ua_report(&d, &s[0], 98.0, reset, Some(now - UA_IDLE));
+            assert_eq!(ua_shown(&d).0, 98.0, "다른 값이 없으면 옛 값이라도 보여 준다(관측 때와 함께)");
+            for i in 0..4 {
+                ua_report(&d, &s[1], 40.0 + f64::from(i), reset, Some(now - 10.0 + f64::from(i)));
+                assert_eq!(ua_shown(&d).0, 40.0 + f64::from(i), "일하는 좌석의 값이 안 보인다({i})");
+                ua_report(&d, &s[0], 98.0, reset, Some(now - UA_IDLE));
+                assert_eq!(ua_shown(&d).0, 40.0 + f64::from(i), "쉬는 좌석의 옛 값이 덮었다({i})");
+            }
+            if let Some(c) = d.analytics.lock().unwrap().as_ref() {
+                let n: i64 = c
+                    .query_row("SELECT count(*) FROM rate_snapshots WHERE account='u-ua-turn' AND used_pct=98.0", [], |r| r.get(0))
+                    .unwrap();
+                assert!(n <= 1, "쉬는 좌석의 옛 값이 되풀이해 기록됐다: {n}줄");
+            }
             let _ = std::fs::remove_dir_all(&home);
         }
 

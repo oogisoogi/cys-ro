@@ -8905,12 +8905,14 @@ pub(crate) fn machine_direct_hold_masked(
     mask: MachineHoldAxes,
 ) -> Option<MachineHold> {
     let axes = want.masked(mask);
-    let probe =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine_hold_probe(daemon, s, &axes)));
+    // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문 — 옛 축·마스크와 독립이다: 축이 꺼져 있거나 글 길 판독이 못 보는 창이어도 창 위에는
+    //   쓰지 않는다. 초안 판정보다도 앞(초안은 몇 회차 뒤 직접 주입으로 풀린다 — schedule 의 유계 폴백). 다른 사유의 보류는 그대로 둔다.
+    //   창 판독의 패닉도 관측 패닉과 같이 접는다(처분 10) — 밖에 두면 생산자 스레드로 샌다.
+    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match machine_hold_probe(daemon, s, &axes) {
+        None | Some(MachineHold::Draft) if crate::answer_gate::dialog_on(daemon, s) => Some(MachineHold::Modal),
+        v => v,
+    }));
     match probe {
-        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문 — 옛 축·마스크와 독립이다: 축이 꺼져 있거나 글 길 판독이 못 보는 창이어도 창 위에는
-        //   쓰지 않는다. 초안 판정보다도 앞(초안은 몇 회차 뒤 직접 주입으로 풀린다 — schedule 의 유계 폴백). 다른 사유의 보류는 그대로 둔다.
-        Ok(None | Some(MachineHold::Draft)) if crate::answer_gate::dialog_on(daemon, s) => Some(MachineHold::Modal),
         Ok(v) => v,
         Err(_) => {
             // 보고도 격리한다(watchdog 틱 패닉 보고와 같은 규율) — 보고의 패닉이 생산자를 죽이면 안 된다.

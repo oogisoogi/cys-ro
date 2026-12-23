@@ -9409,14 +9409,15 @@ fn screen_is_first_run_gate(
 fn obs_modal_foreground(obs: &PromptObs) -> bool {
     obs.selector_row
         || (!obs.marker.is_empty()
-            && cys::readiness::modal_foreground(&obs.screen, Some(obs.marker.as_str())).is_some())
+            && cys::readiness::modal_foreground(&obs.screen, Some(obs.marker.as_str()))
+                .is_some_and(|sig| !(quoted_footer_only(&obs.screen, &obs.marker, &sig) && crate::knobs::answer_gate_enabled())))
         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) codex 권유 창 — 관문 스위치가 꺼지면 이 문구도 없다(1.1.24 그대로). 문구가 맞을 때만 스위치를 읽는다.
         || (codex_offer_dialog(&obs.screen, obs.marker.as_str()) && crate::knobs::answer_gate_enabled())
 }
 
 /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 실측 codex 0.179.0 「Your 2026 Codex Recap」) 입력칸 위에 뜨는 codex 권유 창인가(순수).
-/// 입력칸·커서가 그대로 남아 있어 다른 판독이 못 본다. 조건 셋을 모두 본다: 화살표(`↑↓ choose`)로 시작하는 **한 줄**에 `enter select` 와 `esc dismiss` 가 있고 · 그 아래 첫 글
-/// 줄이 입력칸 윗 가로줄(또는 화면 끝)이며 · 바로 위 6줄 안에 선택 표시로 시작하는 줄이 있다 — 답 본문이 이 문구를 인용한 화면을 창으로 읽지 않게.
+/// 입력칸·커서가 그대로 남아 있어 다른 판독이 못 본다. 화살표(`↑↓ choose`)로 시작하는 **한 줄**에 `enter select` 와 `esc dismiss` 가 있고 · 그 아래 첫 글
+/// 줄이 입력칸 윗 가로줄(또는 화면 끝)이며 · **바로 위 덩이가 선택지 묶음**([`choice_block_above`])일 때만 — 답 본문이 이 줄을 설명한 화면을 창으로 읽지 않게.
 fn codex_offer_dialog(screen: &str, marker: &str) -> bool {
     if marker.is_empty() || !screen.contains("enter select") {
         return false;
@@ -9426,8 +9427,29 @@ fn codex_offer_dialog(screen: &str, marker: &str) -> bool {
         r.trim_start().starts_with('↑')
             && r.find("enter select").is_some_and(|at| r[at..].contains("esc dismiss"))
             && rows[i + 1..].iter().find(|x| !x.trim().is_empty()).is_none_or(|x| is_rule_row(x))
-            && rows[i.saturating_sub(6)..i].iter().any(|x| x.trim_start().starts_with(marker))
+            && choice_block_above(&rows, i, marker)
     })
+}
+
+/// ★1.1.25(처분 3) `i` 줄(안내 줄) 바로 위 덩이(빈 줄 건너뜀 · 다음 빈 줄까지 · 많아야 12줄)가 선택지 묶음인가 — 두 줄 이상이고 그 가운데 선택 표시로 시작하는
+/// 줄이 있다. 더 위에 있는 사용자의 옛 질문(`› …`)이나 인용은 빈 줄로 떨어져 있어 세지 않는다.
+fn choice_block_above(rows: &[&str], i: usize, marker: &str) -> bool {
+    let block: Vec<&str> =
+        rows[..i].iter().rev().map(|r| r.trim_start()).skip_while(|r| r.is_empty()).take_while(|r| !r.is_empty()).take(12).collect();
+    block.len() >= 2 && block.iter().any(|r| r.starts_with(marker))
+}
+
+/// ★1.1.25(처분 3 · 독립 검증 알림 5) 전경 모달의 근거가 확인/취소 안내 줄 **하나뿐**이고, 그 줄이 화면 맨 아래도 선택지 묶음 바로 아래도 아닌가(= 답 본문의
+/// 인용). 옛 대문자 꼴은 화면 어디에 있어도 서명이라 codex 좌석과 쓰다 만 글이 있는 좌석이 막혔다. 줄을 못 찾으면(접힘) 창으로 둔다.
+fn quoted_footer_only(screen: &str, marker: &str, sig: &cys::readiness::ModalSignature) -> bool {
+    if sig.kinds != ["confirm-cancel-footer"] || cys::first_run_gates::bottom_hint(screen, &cys::readiness::MODAL_FOOTER).is_some() {
+        return false;
+    }
+    let rows: Vec<&str> = screen.lines().collect();
+    let Some(i) = rows.iter().rposition(|r| cys::readiness::MODAL_FOOTER.iter().all(|w| r.contains(w))) else {
+        return false;
+    };
+    !choice_block_above(&rows, i, marker)
 }
 
 /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문의 화면 판독 — **있는 두 판독의 합집합**(새 규칙 없음): 키 길([`seat_approval_pending`]) ∨

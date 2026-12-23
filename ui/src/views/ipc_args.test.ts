@@ -323,8 +323,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.24(구현 3차 · 의식적 재핀) handlers.rs = 기계 송신 갈래(!human_verified)의 순환 점유자 원문·비우기 순간 대화 파일 적기 · state.rs = 그 두 칸 —
   //     사람 쓰기 길(human_verified Data) 무접촉.
   //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 승인 창 관문 S2 · 의식적 재핀 · handlers b7fa3417… → 8080e971176f7aad…) surface.send_text·send_key 에 관문을 더했다.
+  //     사람이 앱에서 치는 글쇠(human:true + 운영자 표 · clear_first 아님)는 `answer_gate::human_keystroke` 가 먼저 참이라 화면도 읽지 않고 종전 길로 간다
+  //     (시험 r10_app_keystrokes_reach_the_dialog = 허락·질문 창에서 Return·숫자·화살표·Ctrl-U 바이트 그대로). 사람 길에서 달라진 것 하나 = 대화 화면의 말(clear_first)이
+  //     승인·질문 창 위에서 거절되고 앱이 붙잡는다(뜻한 변경 · 시험 r11_…). 스위치 CYS_ANSWER_GATE=0 이면 종전 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "b7fa341775a9b24447d9c1ea1d4e56e577024b0038a0ed0fd892892716d04213",
+    "src/bin/cysd/handlers.rs": "8080e971176f7aad3580c71de53e740249c38b8045b3688e2ab6e51d2dedb5d7",
     "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

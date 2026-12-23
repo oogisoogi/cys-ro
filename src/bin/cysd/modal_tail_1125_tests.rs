@@ -34,14 +34,22 @@ const WINDOWS: &[(&str, u16, u16, &str)] = &[
     screen!("ask_120x40", 40, 120),
     screen!("ask_120x12", 12, 120),
     screen!("ask_120x8", 8, 120),
+    screen!("auto_check_120x40", 40, 120),
+    screen!("auto_check_80x24", 24, 80),
+    screen!("auto_check_120x12", 12, 120),
+    screen!("auto_check_44x12", 12, 44),
+    screen!("auto_check_120x6", 6, 120),
+    screen!("auto_check_then_permission_120x40", 40, 120),
 ];
 
 /// 그 크기의 좌석에 그대로 그린다. 커서 = 마지막 선택 줄(`❯`) — 실물의 커서도 그 줄에 있다.
 fn show_sized(t: &Arc<Surface>, rows: u16, cols: u16, text: &str) {
     t.parser.lock().unwrap_or_else(|e| e.into_inner()).set_size(rows, cols);
     let lines: Vec<&str> = text.lines().take(rows as usize).collect();
-    let cur = lines.iter().rposition(|r| r.trim_start().starts_with('❯')).unwrap_or(lines.len() - 1);
-    paint(t, &lines, cur as u16, 1);
+    // 자동 모드 확인 창은 선택지가 없고 커서가 화면 맨 아래 줄 첫 칸에 있다(실측).
+    let bare = text.contains("Auto mode's safety check runs") || rows == 6;
+    let cur = lines.iter().rposition(|r| r.trim_start().starts_with('❯')).filter(|_| !bare).unwrap_or(rows as usize - 1);
+    paint(t, &lines, cur as u16, if bare { 0 } else { 1 });
 }
 
 /// 적색→녹색: 어느 높이에서도 창은 창으로 읽히고, 「창이면 쓰지 마라」 Return·글은 한 글자도 쓰지 않는다.
@@ -90,13 +98,23 @@ fn modaltail_short_ordinary_screens_are_not_windows() {
         // 꼬리 아래가 `Trusting:` 이 아닌 다른 글이면 꼬리는 맨 아래가 아니다.
         ("not-bottom".into(), 12, "❯ No, exit\n  enter to confirm · esc to cancel\n  Trust 는 신뢰라는 뜻이다".into()),
     ];
+    // 자동 모드 확인 창의 글을 말할 뿐인 화면 — 답 본문 · 가로줄(`---`) 아래 인용 · 지난 창이 남긴 안내 줄 · 닫은 뒤 화면.
+    let auto = include_str!("testdata/claude_2_1_357_auto_check_120x40.txt");
+    let window: Vec<&str> = auto.lines().skip_while(|l| !l.starts_with('─')).collect();
+    let title = "Auto mode can't check actions in this session";
+    screens.push(("quotes-auto-check".into(), 40, format!("● 이렇게 생겼다:\n{}\n{composer}", window.join("\n"))));
+    screens.push(("quotes-auto-check-short".into(), 12, format!("● 제목은 이렇다\n{rule}\n  {title}\n{composer}")));
+    screens.push(("says-auto-check".into(), 12, format!("● {title} 라는 창이 떴다.\n{composer}")));
+    screens.push(("after-rule-longer".into(), 12, format!("{rule}\n  {title}. 이런 글이 뜬다\n  Showing detailed transcript · ctrl+o to toggle")));
+    screens.push(("typed-auto-check".into(), 12, format!("{rule}\n❯ {title}\n{rule}\n  ⏵⏵ auto mode on")));
+    screens.push(("auto-check-dismissed".into(), 40, include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt").into()));
     for (agent_row, foot) in [("tab to amend · esc to cancel", "perm-new"), ("Esc to cancel · Tab to amend", "perm-old")] {
         screens.push((format!("quotes-{foot}"), 12, format!("● 안내의 뜻:\n  {agent_row}\n{composer}")));
     }
     let mut wrong: Vec<String> = Vec::new();
     for (name, rows, text) in &screens {
         show_sized(&t, *rows, 120, text);
-        if crate::governance::seat_approval_pending(&fx.daemon, &t) {
+        if crate::governance::seat_approval_pending(&fx.daemon, &t) || (name.contains("auto-check") && cys::readiness::modal_foreground(text, Some("❯")).is_some()) {
             wrong.push(name.clone());
         }
     }
@@ -108,7 +126,7 @@ fn modaltail_short_ordinary_screens_are_not_windows() {
 fn modaltail_operator_actuation_does_not_reach_short_confirm_windows() {
     let fx = fx("modaltail-actuate");
     let t = agent_pane_settled(&fx, "worker-1", P + 3502);
-    for (name, rows, cols, text) in WINDOWS.iter().filter(|w| ["bypass", "trust", "api_k"].iter().any(|p| w.0.starts_with(p))) {
+    for (name, rows, cols, text) in WINDOWS.iter().filter(|w| ["bypass", "trust", "api_k", "auto_check_1", "auto_check_4", "auto_check_8"].iter().any(|p| w.0.starts_with(p))) {
         show_sized(&t, *rows, *cols, text);
         for allow in [true, false] {
             let w0 = t.inject_track.wrote();
@@ -193,6 +211,64 @@ fn modaltail_decorative_block_line_in_an_answer_is_not_a_boundary() {
         if crate::governance::approval_screen_now(&t) {
             wrong.push(agent);
         }
+        // 같은 꼴 — 답이 `---` 줄 아래에 자동 모드 확인 창의 제목만 한 문단으로 적었다(이 좌석들의 입력창에는 가로줄이 없다).
+        let hr = "─".repeat(12);
+        let rows = ["● 이런 창이 뜬다", hr.as_str(), "Auto mode can't check actions in this session", "", input, "  상태줄"];
+        paint(&t, &rows, 4, 2);
+        if crate::governance::approval_screen_now(&t) || cys::readiness::modal_foreground(&rows.join("\n"), Some(input)).is_some() {
+            wrong.push(if agent == "codex" { "codex-auto-check" } else { "gemini-auto-check" });
+        }
     }
     assert!(wrong.is_empty(), "답 본문을 허락 창으로 읽었다: {wrong:?}");
+}
+
+/// 자동 모드 확인 창 = 실물 크기 다섯.
+fn auto_check() -> impl Iterator<Item = &'static (&'static str, u16, u16, &'static str)> {
+    WINDOWS.iter().filter(|w| w.0.starts_with("auto_check_") && !w.0.contains("then"))
+}
+
+/// ★(master#4adc0ef8) 자동 모드 확인 창(`Auto mode can't check actions in this session`) 위에는 옵션 없는 길로도 쓰지 않는다 — 직접 쓰기·부팅 주입이 보는 전경 판독이 창으로
+/// 읽고, 본문 뒤에 그 창이 뜨면 우리 제출 Return 은 보류된다(Return = 「자동 모드에 머묾」 을 대신 고름).
+#[test]
+#[cfg_attr(not(unix), ignore = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)")]
+fn modaltail_auto_check_window_gets_no_submit_return() {
+    for (i, (name, rows, cols, text)) in auto_check().enumerate() {
+        let fx = fx(&format!("modaltail-auto-{i}"));
+        let pid = P + 3510 + 2 * i as u32;
+        let t = agent_pane_settled(&fx, "worker-1", pid);
+        let _x = pane(&fx, "worker-2", pid + 1);
+        t.parser.lock().unwrap_or_else(|e| e.into_inner()).set_size(*rows, *cols);
+        let lines: Vec<&str> = text.lines().collect();
+        paint_at_submit(&t, &lines, rows - 1, 0);
+        assert_eq!(direct(&fx, Some(pid + 1), &t, "M|x|AAA")["ok"], json!(true));
+        pair_return(&fx, Some(pid + 1), &t);
+        let o = wait_submit_consumed(&t);
+        assert_eq!(o.since_written_ms, None, "{name}: 창 위에 제출 Return 을 썼다: {o:?}");
+        assert_eq!(withheld(&fx).len(), 1, "{name}: 보류 1건");
+        assert!(cys::readiness::modal_foreground(text, Some("❯")).is_some(), "{name}: 전경 판독이 창으로 못 읽었다");
+    }
+}
+
+/// ★(master#4adc0ef8) 그 창이 뜨면 master 에게 **한 번** 알린다. 승인 카드는 세우지 않는다 — 답하면 곧바로 진짜 권한 창이 뜨므로(실측) 남은 카드의 「허용」 이 그 창을 누르게 된다.
+/// 앞 창의 카드는 닫히고, 다음 권한 창의 카드는 60초 억제에 막히지 않는다.
+#[test]
+fn modaltail_auto_check_window_wakes_the_master_once_without_a_card() {
+    let fx = fx("modaltail-auto-wake");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    let master = pane(&fx, "master", P + 3520);
+    let t = agent_pane_settled(&fx, "worker-1", P + 3521);
+    let mut debounce = std::collections::HashMap::new();
+    let mut scan = |name: &str| {
+        let (_, rows, cols, text) = WINDOWS.iter().find(|w| w.0 == name).unwrap();
+        show_sized(&t, *rows, *cols, text);
+        crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+        let told = master.pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("자동 모드 확인 창")).count();
+        (told, fx.daemon.pending_daemon_approvals(t.id).len())
+    };
+    assert_eq!(scan("bash_120x40"), (0, 1), "앞 권한 창의 카드");
+    assert_eq!(scan("auto_check_120x40"), (1, 0), "알림 1 · 앞 카드는 닫힘 · 새 카드 없음");
+    assert_eq!(scan("auto_check_120x40"), (1, 0), "떠 있는 동안 되풀이하지 않는다");
+    assert_eq!(scan("auto_check_120x12"), (1, 0), "크기만 바뀐 같은 창");
+    assert_eq!(scan("auto_check_then_permission_120x40"), (1, 1), "뒤따른 진짜 권한 창에는 카드가 선다");
 }

@@ -2570,7 +2570,9 @@ fn check_approvals(
         let mut tail_text: Option<Option<String>> = None; // 첫 tail 패턴에서 한 번만 만든다
         let mut any_match = false;
         // ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 2R ①) 질문 창이면 승인 패턴을 찾지 않는다(카드 0 · 각성 0). 아래 정리와 관문 스캔은 그대로.
-        let question = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
+        //   ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창도 같다 — 답하면 바로 진짜 권한 창이 뜨므로 카드를 남기지 않는다(알림은 아래에서 1회).
+        let auto_check = cys::first_run_gates::auto_check_window(&rows.join("\n"));
+        let question = auto_check || merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
         for p in patterns.iter().filter(|_| !question) {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
@@ -2674,6 +2676,20 @@ fn check_approvals(
                     debounce.retain(|(sid, _), _| *sid != s.id);
                 }
             }
+        }
+        // ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창 = 떠 있는 동안 master 각성 1회(카드 없음 → 「허용」 이 누를 대상도 없음). 창이 사라지면 기록을 지운다.
+        let auto_key = (s.id, "auto-check-window".to_string());
+        if !auto_check {
+            debounce.remove(&auto_key);
+        } else if debounce.insert(auto_key, now).is_none() {
+            enqueue_master_wakeup(
+                daemon,
+                s.id,
+                &format!(
+                    "[승인감지] {agent} {}에 자동 모드 확인 창 대기 — 안전 검사가 서버에 닿지 않아 결정이 필요하다(Enter = 자동 모드에 머묾 · shift+tab = 편집 자동 수락 모드로 나감 · esc = 이번 일 멈춤). read-screen 으로 보고 정하라",
+                    cys::surface_ref(s.id)
+                ),
+            );
         }
         // ─────────────────────────────────────────────────────────────────────
         // ★(U-16) 두 번째 스캐너 — 첫기동 관문. 위 approval 블록과 상태를 공유하지 않는다.
@@ -10278,6 +10294,10 @@ const API_KEY_QUESTION: &str = "Do you want to use this API key?";
 fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
     if marker.is_empty() {
         return false;
+    }
+    // ★1.1.25 자동 모드 확인 창 — 선택지는 없지만 Return 이 곧 결정이라 같은 갈래다. 이 자리에 두면 승인 창 관문(710 · `seat_dialog_visible`)도 `seat_approval_pending` 을 거쳐 함께 본다.
+    if cys::first_run_gates::auto_check_window(&rows.join("\n")) {
+        return true;
     }
     let rule = rows.iter().rposition(|r| is_rule_row(r));
     let region: Vec<&str> =

@@ -1196,6 +1196,8 @@ fn f3_late_pair_return_does_not_answer_a_limit_window_under_old_approval_text() 
         ("question", with(&["● Do you want to proceed?"]), false),
         ("window", with(&["  Do you want to proceed?", "  ❯ 1. Yes", "    2. No"]), false),
         ("real-approval", real, true),
+        // 자동 모드 확인 창(master#4adc0ef8) — 선택지가 없고 Return 이 곧 결정이다.
+        ("auto-check", include_str!("testdata/claude_2_1_357_auto_check_120x40.txt").to_string(), false),
     ];
     for (i, (name, screen, written)) in screens.into_iter().enumerate() {
         let fx = fx(&format!("f3-{name}"));

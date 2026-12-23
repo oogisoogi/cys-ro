@@ -4861,6 +4861,9 @@ pub struct Daemon {
     /// (E-c) idempotencyKey → (surface_id, epoch초). 클라이언트 재시도가 같은 key면 기존 surface
     /// 재반환(추가 spawn 0). TTL(CREATE_IDEM_TTL_SECS) 만료 엔트리는 조회 시 lazy 제거.
     pub create_idem: Mutex<HashMap<String, (u64, f64)>>,
+    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224): `launch-agent` 가 마지막으로 좌석을 만든 역할 — 에이전트를 등록하기 전에 닫히면 앞 기록을
+    /// 되살리게 한다(`governance::RESUMING_KEY`). 말단 락.
+    pub launching_roles: Mutex<std::collections::HashSet<String>>,
     /// ★D7⑵ — 역할 이름 → 주차된 미배달 큐(`ParkedQueue`). 역할 좌석이 승계를 받기 전에 스스로
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
@@ -7360,6 +7363,7 @@ impl Daemon {
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
+            launching_roles: Mutex::new(std::collections::HashSet::new()),
             parked_queues: Mutex::new(HashMap::new()),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),

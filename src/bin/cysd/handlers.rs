@@ -7984,6 +7984,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // (W1) restore가 원 계정 dir을 넘기면 재해소 대신 그대로 고정한다(데몬 env 변동 시 오염 방지).
             // 부재 시 데몬이 자기 env로 결정론 해소해 기록한다(신규 기동). 응답에 기록값을 되돌려준다.
             let cfg_override = param_str(&params, "claude_config_dir");
+            // 좌석을 만들며 곧바로 저장하므로 그 앞에 적는다 — `title_agent` 는 launch-agent 만 싣는다.
+            if let Some(role) = param_str(&params, "role") {
+                let mut launching = daemon.launching_roles.lock().unwrap();
+                match param_str(&params, "title_agent") {
+                    Some(_) => launching.insert(role),
+                    None => launching.remove(&role),
+                };
+            }
             match daemon.create_surface_with_env(
                 param_str(&params, "cwd"),
                 param_str(&params, "cmd"),
@@ -27754,6 +27762,68 @@ mod tests {
         let p = &repinned[0];
         assert_eq!((p["from"].clone(), p["to"].clone()), (json!(R3_A), json!(R3_B)), "{p}");
         assert_eq!(p["persisted"], json!(true), "역할 좌석인데 영속 표시가 없다: {p}");
+    }
+
+    /// bootcso 시험의 상자: 저장된 cso 줄 하나 + `params` 로 막 만든 좌석.
+    fn bootcso_seat(session: Value, params: Value) -> (Arc<Daemon>, u64, Value) {
+        let daemon = isolated_daemon();
+        let old = json!({"role": "cso", "agent": "claude", "agent_bin": "claude", "cwd": "/w", "title": "69 · cso", "session_id": session,
+                         "seat_profile": "/acct", "config_dir_authority": "os"});
+        let file = crate::state::state_dir(&daemon.socket_path).join("topology.json");
+        std::fs::write(file, json!({"entries": [old.clone()], "tombstones": []}).to_string()).unwrap();
+        let r = create_rpc(&daemon, params);
+        let sid = r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        (daemon, sid, old)
+    }
+
+    /// 파일에 적힌 cso 줄(phoenix 가 읽는다)과 `system.topology` 가 주는 cso 줄(`cys restore` 가 읽는다).
+    fn bootcso_rows(daemon: &Arc<Daemon>) -> (Value, Value) {
+        let of = |v: &Value| v.as_array().unwrap().iter().find(|e| e["role"] == json!("cso")).cloned().unwrap_or(Value::Null);
+        let raw = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join("topology.json")).unwrap();
+        (of(&serde_json::from_str::<Value>(&raw).unwrap()["entries"]), of(&crate::governance::load_saved_topology(daemon).0))
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 윈 12-24 07:31 좌석 73): 다시 띄우던 좌석이 에이전트를 등록하기 앞에 실패해 닫혀도 앞 기록(에이전트 · 대화)이
+    /// 남는다. 종전: 새 좌석의 빈 줄이 앞 줄을 덮고 닫힌 뒤에도 그 빈 줄이 남아, 다음 `cys restore` 가 모두 「agent 미상 — 건너뜀」 으로 헛돌았다.
+    #[test]
+    fn a_failed_relaunch_keeps_the_row_it_was_restoring() {
+        for session in [json!(R3_A), Value::Null] {
+            let (d, sid, old) = bootcso_seat(session.clone(), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+            assert_eq!(bootcso_rows(&d).0["session_id"], Value::Null, "아직 등록하지 않은 대화를 이어졌다고 적었다");
+            crate::governance::close_surface(&d, sid, crate::governance::CloseCause::Reap).unwrap();
+            assert_eq!(bootcso_rows(&d), (old.clone(), old), "저장된 대화 = {session}");
+        }
+    }
+
+    /// 같은 틈에 데몬이 꺼진 경우 — 다음 데몬이 뜰 때 앞 줄로 되돌려 적는다.
+    #[test]
+    fn a_daemon_that_dies_during_a_relaunch_keeps_the_row() {
+        let (d, _, old) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+        let next = Daemon::new(d.socket_path.clone());
+        crate::governance::settle_resuming_rows(&next);
+        assert_eq!(bootcso_rows(&next), (old.clone(), old));
+    }
+
+    /// 대조: 에이전트나 대화를 등록한 좌석 · launch-agent 가 아닌 좌석 · 사람이 닫은 좌석은 종전 그대로다.
+    #[test]
+    fn only_an_unregistered_launch_keeps_the_row() {
+        use crate::governance::{close_surface, persist_topology, CloseCause};
+        let launch = json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"});
+        let after = |params: Value, agent: Option<&str>, session: Option<&str>, cause| {
+            let (d, sid, _) = bootcso_seat(json!(R3_A), params);
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            *s.agent_meta.lock().unwrap() = agent.map(|a| (a.into(), a.into()));
+            *s.agent_session_id.lock().unwrap() = session.map(String::from);
+            persist_topology(&d);
+            close_surface(&d, sid, cause).unwrap();
+            let row = bootcso_rows(&d).1;
+            (row["agent"].clone(), row["session_id"].clone())
+        };
+        assert_eq!(after(launch.clone(), Some("claude"), None, CloseCause::Reap), (json!("claude"), Value::Null), "에이전트를 등록한 좌석");
+        assert_eq!(after(launch.clone(), Some("codex"), None, CloseCause::Reap), (json!("codex"), Value::Null), "다른 에이전트가 앉은 좌석");
+        assert_eq!(after(launch.clone(), None, Some(R3_B), CloseCause::Reap), (Value::Null, json!(R3_B)), "다른 대화를 등록한 좌석");
+        assert_eq!(after(json!({"cmd": "sleep 30", "role": "cso"}), None, None, CloseCause::Reap), (Value::Null, Value::Null), "사람이 연 창");
+        assert_eq!(after(launch, None, None, CloseCause::OwnerClose), (Value::Null, Value::Null), "사람이 닫은 좌석은 되살릴 목록에 없다");
     }
 
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.

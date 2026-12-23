@@ -327,9 +327,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     시험 모듈 앞(제품 구간)은 e1ef848dd 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
   //   · ★1.1.25(TICKET=cysr-1125-usage-age-1223 · 의식적 재핀) handlers.rs = `"usage.report" => {` 갈래에서 사용량 값의 관측 때를 응답 받은 때로 바꿈 + 시험 넷 —
   //     `"surface.send_text" => {`(58,453자)·`"surface.send_key" => {`(32,474자) 갈래 = c2e4e90c2 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-permfix-1224 · 의식적 재핀) handlers.rs = `"usage.register" => {` 갈래에서 `/clear` 때 승인 방식을 새 대화로 넘김 ·
+  //     `"system.topology" => {` 응답에 `permission_modes` 칸 + 시험 둘 · state.rs = Daemon 에 그 값을 두는 칸 하나 —
+  //     `"surface.send_text" => {`(58,454자)·`"surface.send_key" => {`(32,475자) 갈래 = a364f8978 과 바이트 같음 → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "3a56f540bbf20bd4d0c70920d8dd8f56eecf65a1a1c8a0c28c1ee977290cc04a",
-    "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
+    "src/bin/cysd/handlers.rs": "773cbaf3ea44ff9a5e55598862746520ddcbb431fe9a9282850ce048c17f4d99",
+    "src/bin/cysd/state.rs": "b7beeb5d08213e1a7cae1143711bd5deb61d629718870803d2bd9b5867d6c64f",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

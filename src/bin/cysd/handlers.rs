@@ -12747,6 +12747,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "transcript must be an absolute .jsonl path (no '..')",
                 ));
             }
+            // ★1.1.25(TICKET=cysr-1125-permfix-1224): 앞 대화의 승인 방식을 새 대화로 넘긴다. 아래 재핀이 거부돼도 수집기가 등록 경로를 따라
+            //   핀을 옮기므로(`usage::collect_for`) 판정과 상관없이, 등록 값을 바꾸기 앞에 한다. 값은 새 대화 번호에만 묶인다.
+            if param_str(&params, "source").as_deref() == Some("clear") {
+                let from = surface.repin_anchor.lock().unwrap().clone().or_else(|| surface.registered_transcript.lock().unwrap().clone());
+                if let Some(from) = from {
+                    crate::governance::hand_over_permission_mode(daemon, std::path::Path::new(&from), &pb);
+                }
+            }
             // ★R3-1: 덮어쓰기는 종전과 같다 — 직전 값을 함께 꺼내 clear 연속성 판정(ⓐ)에 쓴다.
             let prev_registered = std::mem::replace(
                 &mut *surface.registered_transcript.lock().unwrap(),
@@ -14993,6 +15001,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         "system.topology" => {
             // ★조각 1: 못 읽은 저장 목록을 빈 목록과 구별해 준다(`saved_unreadable`) — 빈 목록은 「핀 없음」으로 읽힌다.
             let (saved, saved_unreadable) = crate::governance::load_saved_topology(daemon);
+            let permission_modes = crate::governance::saved_permission_modes(daemon, &saved);
             let live: Vec<Value> = daemon
                 .surfaces
                 .lock()
@@ -15034,7 +15043,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             };
             Reply::Single(ok_response(
                 &id,
-                json!({"saved": saved, "saved_unreadable": saved_unreadable, "live": live, "tombstones": tombstones}),
+                json!({"saved": saved, "saved_unreadable": saved_unreadable, "live": live, "tombstones": tombstones,
+                       // 되살리는 쪽이 대화 기록에서 승인 방식을 못 찾을 때 쓴다(대화 번호 → 방식 · 1.1.25).
+                       "permission_modes": permission_modes}),
             ))
         }
 
@@ -27761,6 +27772,83 @@ mod tests {
         let p = &repinned[0];
         assert_eq!((p["from"].clone(), p["to"].clone()), (json!(R3_A), json!(R3_B)), "{p}");
         assert_eq!(p["persisted"], json!(true), "역할 좌석인데 영속 표시가 없다: {p}");
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-permfix-1224): claude 는 `/clear` 뒤 새 대화 기록에 승인 방식을 적지 않는다(실측 2.1.357). 앞 대화의 마지막
+    /// 방식을 좌석 기록으로 넘기지 않으면, 말을 걸기 전에 재시작한 수동 승인 좌석이 자동 승인으로 뜬다.
+    #[test]
+    fn clear_hands_the_permission_mode_to_the_new_conversation() {
+        let dir = std::env::temp_dir().join(format!("cys-clearmode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |stem: &str| dir.join(format!("{stem}.jsonl")).to_string_lossy().into_owned();
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\"}}\n");
+        let entry = |d: &Arc<Daemon>, role: &str| -> Value {
+            let f = crate::state::state_dir(&d.socket_path).join("topology.json");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+            v["entries"].as_array().unwrap().iter().find(|e| e["role"] == json!(role)).cloned().unwrap()
+        };
+        let id = |n: u32, k: u32| format!("{n:08x}-1111-4111-8111-{k:012x}");
+        // (앞 대화 기록, 넘겨받아야 하는 값)
+        let cases = [
+            (pm("default"), json!("default")),
+            (pm("bypassPermissions") + &pm("acceptEdits"), json!("acceptEdits")),
+            (pm("bypassPermissions"), json!("bypassPermissions")),
+            (pm("bypassPermissions") + &pm("plan"), json!("bypassPermissions")),
+            (pm("plan"), json!("default")),
+            (pm("askAlways; rm -rf x"), json!("default")),
+            (String::new(), Value::Null),
+        ];
+        for (n, (body, want)) in cases.iter().enumerate() {
+            let n = n as u32;
+            let daemon = isolated_daemon();
+            let own = r3_1_seat(&daemon, "worker-1", &id(n, 0), 994_160);
+            let (a, b, c) = (file(&id(n, 0)), file(&id(n, 1)), file(&id(n, 2)));
+            std::fs::write(&a, body).unwrap();
+            *daemon.surfaces.lock().unwrap()[&own].registered_transcript.lock().unwrap() = Some(a);
+            std::fs::write(&b, "{\"type\":\"mode\",\"mode\":\"normal\"}\n").unwrap();
+            assert_eq!(usage_register_src(&daemon, own, &b, Some("clear"), Some(994_160))["ok"], json!(true));
+            let e = entry(&daemon, "worker-1");
+            assert_eq!((&e["session_id"], &e["permission_mode"]), (&json!(id(n, 1)), want), "{body}");
+            // 말 없이 한 번 더 비워도 이어진다(가운데 대화에는 방식 줄이 없다).
+            assert_eq!(usage_register_src(&daemon, own, &c, Some("clear"), Some(994_160))["ok"], json!(true));
+            let e = entry(&daemon, "worker-1");
+            assert_eq!((&e["session_id"], &e["permission_mode"]), (&json!(id(n, 2)), want), "두 번째 /clear · {body}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 값은 좌석이 아니라 대화에 묶인다 — 되살리는 새 좌석이 역할을 쥐며 줄을 비워도 잃지 않고, 다른 대화로 뜬 좌석에는 묻지 않는다.
+    #[test]
+    fn a_saved_permission_mode_follows_its_conversation_only() {
+        let daemon = isolated_daemon();
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = json!({"entries": [
+            {"role": "worker-1", "agent": "claude", "cwd": "/w", "session_id": R3_A, "permission_mode": "default"},
+            {"role": "worker-2", "agent": "claude", "cwd": "/w", "session_id": R3_B}], "tombstones": []});
+        std::fs::write(dir.join("topology.json"), old.to_string()).unwrap();
+        let modes = || {
+            let req = Request { id: json!(1), method: "system.topology".into(), params: json!({}) };
+            let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("단일 응답") };
+            r["result"]["permission_modes"].clone()
+        };
+        let saved = |role: &str| -> Value {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("topology.json")).unwrap()).unwrap();
+            v["entries"].as_array().unwrap().iter().find(|e| e["role"] == json!(role)).unwrap()["permission_mode"].clone()
+        };
+        assert_eq!(modes(), json!({R3_A: "default"}), "파일에만 있을 때");
+        let sid = make_surface(&daemon, Some("worker-1"));
+        crate::governance::persist_topology(&daemon);
+        assert_eq!(saved("worker-1"), Value::Null, "아직 대화를 모르는 새 좌석");
+        assert_eq!(modes(), json!({R3_A: "default"}), "줄이 비워진 동안에도 남는다");
+        let pin = |id: &str| *daemon.surfaces.lock().unwrap()[&sid].agent_session_id.lock().unwrap() = Some(id.into());
+        pin(R3_A);
+        crate::governance::persist_topology(&daemon);
+        assert_eq!(saved("worker-1"), json!("default"), "같은 대화를 이어받은 좌석");
+        pin("33333333-3333-4333-8333-333333333333");
+        crate::governance::persist_topology(&daemon);
+        assert_eq!(saved("worker-1"), Value::Null, "다른 대화에 남의 값이 묻었다");
+        assert_eq!(saved("worker-2"), Value::Null, "옛 기록의 빈칸은 빈칸 그대로");
     }
 
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.

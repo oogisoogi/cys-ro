@@ -3445,6 +3445,11 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         daemon.tombstones_rev.fetch_max(*tombstones_rev, Ordering::SeqCst);
     }
     adopt_unread_tombstones(daemon, &prev_topology);
+    // 아래에서 줄을 새로 짜기 앞에 직전 파일의 승인 방식을 이어받는다 — 되살린 좌석은 대화 번호를 알기 전에 역할부터 쥐어 줄을 비운다.
+    if let PrevTopology::Valid { entries, .. } = &prev_topology {
+        adopt_saved_permission_modes(daemon, entries);
+    }
+    let permission_modes = daemon.permission_modes.lock().unwrap().clone();
     let entries: Vec<serde_json::Value> = daemon
         .surfaces
         .lock()
@@ -3455,10 +3460,12 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
             s.role.lock().unwrap().clone().map(|role| {
                 let meta = s.agent_meta.lock().unwrap().clone();
                 let cfg_authority = config_dir_authority_of(s, meta.as_ref().map(|(n, _)| n.as_str()));
+                let session = s.agent_session_id.lock().unwrap().clone();
                 json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
                        "agent_bin": meta.map(|(_, b)| b),
                        "cwd": s.cwd, "title": s.title.lock().unwrap().clone(),
-                       "session_id": s.agent_session_id.lock().unwrap().clone(),
+                       (cys::permission_mode::SEAT_KEY): session.as_ref().and_then(|id| permission_modes.get(id)),
+                       "session_id": session,
                        // (W1) 원 계정 config_dir 영속 — restore가 이 값을 launch 문자열에 인라인해
                        // 데몬 env 변동에도 원 대화(.jsonl)로 정확히 재개한다. 구 topology(필드 없음)는
                        // 로드 시 None → 기존 동작(템플릿 전개)으로 하위호환.
@@ -3677,6 +3684,36 @@ pub(crate) fn write_json_atomic(dir: &std::path::Path, name: &str, content: &str
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+/// 저장 목록의 승인 방식을 대화 번호별로 이어받는다. 메모리의 값이 더 새것이라 덮지 않는다.
+fn adopt_saved_permission_modes(daemon: &Daemon, saved: &[serde_json::Value]) {
+    let mut modes = daemon.permission_modes.lock().unwrap();
+    for e in saved {
+        if let (Some(id), Some(mode)) = (e["session_id"].as_str(), e[cys::permission_mode::SEAT_KEY].as_str()) {
+            modes.entry(id.into()).or_insert_with(|| mode.into());
+        }
+    }
+}
+
+/// `system.topology` 의 `permission_modes` — 대화 번호 → 좌석 기록에 적힌 승인 방식(`saved` = 방금 읽은 저장 목록).
+pub fn saved_permission_modes(daemon: &Daemon, saved: &serde_json::Value) -> serde_json::Value {
+    adopt_saved_permission_modes(daemon, saved.as_array().map_or(&[], Vec::as_slice));
+    json!(*daemon.permission_modes.lock().unwrap())
+}
+
+/// `/clear` 로 대화가 `from` 에서 `to` 로 바뀔 때 승인 방식을 넘긴다 — claude 는 새 대화의 기록에 첫 말을 걸 때까지 방식을 적지 않는다.
+/// 새 번호가 좌석에 붙기 **앞에** 부른다(붙은 뒤 넘기면 그 사이의 저장에 빈칸이 남는다).
+pub(crate) fn hand_over_permission_mode(daemon: &Arc<Daemon>, from: &std::path::Path, to: &std::path::Path) {
+    let id = |p| crate::usage::extract_session_id("claude", p);
+    let (Some(old), Some(new)) = (id(from), id(to)) else { return };
+    if old == new {
+        return;
+    }
+    let noted = saved_permission_modes(daemon, &load_saved_topology(daemon).0)[&old].as_str().map(String::from);
+    if let Some(mode) = cys::permission_mode::of_conversation(from, noted.as_deref()) {
+        daemon.permission_modes.lock().unwrap().insert(new, mode.into());
     }
 }
 

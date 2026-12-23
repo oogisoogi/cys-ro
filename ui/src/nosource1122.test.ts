@@ -62,8 +62,10 @@ describe("D⑥ 상황판 「원천 없음」", () => {
 describe("D⑥ 사용량 칸(usagebar) 사유 1줄", () => {
   test("관측 전 계정 + 코드 = 탓하지 않는 짧은 말 · 자세한 말에 까닭", () => {
     const s = unobservedStatus({ provider: "claude", account_id: "a", label: "", rate: [], updated_at: null, source_error: NO_SOURCE_CODE } as never);
-    expect(s.text).toBe("관측 실패 · 이 컴퓨터엔 사용량 원천 없음");
-    expect(s.detail).toContain("맥(키체인)에서만");
+    // (master#6e531609 · 12-24) 「맥에서만 읽습니다」 는 사실이 아니었다 — 클로드가 답하면 상태줄 값이 들어온다. 고장이 아니므로 「관측 실패」 도 코드도 적지 않는다.
+    expect(s.text).toBe("클로드가 한 번 답하면 숫자가 채워져요");
+    expect(s.detail).toContain("클로드가 한 번 답하면");
+    expect(/맥|키체인|원천|관측|oauth/.test(s.text + s.detail)).toBe(false);
   });
 });
 

@@ -57,7 +57,8 @@ impl Iso {
         let me = Self { child: c.spawn().expect("cysd 기동"), base, sock };
         let t = Instant::now();
         while UnixStream::connect(&me.sock).is_err() {
-            assert!(t.elapsed() < Duration::from_secs(60), "cysd 가 안 떴다");
+            // 준비 단계(제품 판정 아님) — 부하 60~80 에서 60초를 넘겨 소켓을 연 것을 봤다(CPU 는 4초 남짓).
+            assert!(t.elapsed() < Duration::from_secs(180), "cysd 가 안 떴다");
             std::thread::sleep(Duration::from_millis(50));
         }
         let pid = me.rpc("system.identify", json!({}))["result"]["daemon_pid"].as_u64();
@@ -136,9 +137,25 @@ impl Iso {
                     return s;
                 }
             }
-            assert!(t.elapsed() < Duration::from_secs(40), "{name}: 명령이 돌지 않았다");
+            assert!(t.elapsed() < Duration::from_secs(40), "{name}: 명령이 돌지 않았다\n{}", self.scene(name));
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+    /// 기다리다 끊긴 자리의 기록 — 명령이 **안 뜬 것**(걸음 없음 · 프로세스가 아직 도는 중)과 **떴는데 막힌 것**(데몬의 답)을 가른다.
+    fn scene(&self, name: &str) -> String {
+        let run = |cmd: &str| Command::new("/bin/sh").args(["-c", cmd]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let rpc = |m: &str, p: Value| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rpc(m, p)["result"].clone())).unwrap_or(json!("답 없음"));
+        let out = self.base.join("out");
+        let mut r = format!("걸음({name}) · 지금 {}{}", run("date +%s; uptime"), std::fs::read_to_string(out.join(format!("{name}.steps"))).unwrap_or("걸음 없음(파이썬이 띄우는 명령이면 = 아직 안 떴다)\n".into()));
+        r += &format!("도는 프로세스:\n{}", run(&format!("ps -axo pid,ppid,stat,etime,command | grep -F '{}' | grep -v grep | cut -c1-220", self.base.display())));
+        for f in std::fs::read_dir(&out).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| !f.extension().is_some_and(|x| x == "scr" || x == "py" || x == "sh")) {
+            r += &format!("{}: {:?}\n", f.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()));
+        }
+        for s in rpc("surface.list", json!({}))["surfaces"].as_array().into_iter().flatten() {
+            let id = &s["surface_id"];
+            r += &format!("{} {id} · 큐 {} · 화면 {}\n", s["role"], rpc("queue.list", json!({"surface_id": id}))["entries"], rpc("surface.read_text", json!({"surface_id": id}))["text"]);
+        }
+        r
     }
     /// 좌석 셸에 한 줄을 친다(사람 자판 꼴 · 셸 좌석이라 관문 대상이 아니다).
     fn type_in(&self, seat: u64, line: &str) {
@@ -154,7 +171,7 @@ impl Iso {
         std::fs::write(
             &py,
             format!(
-                "import os,subprocess,time\nif os.fork(): os._exit(0)\nos.setsid()\ntime.sleep(0.5)\nassert os.getppid()==1\nr=subprocess.run({},capture_output=True,text=True)\nopen({o:?}+'.t','w').write(r.stdout+r.stderr+'rc=%d\\n'%r.returncode)\nos.rename({o:?}+'.t',{o:?})\n",
+                "import os,subprocess,time\ndef step(x): open({o:?}+'.steps','a').write('%s %.1f\\n'%(x,time.time()))\nstep('뜸')\nif os.fork(): os._exit(0)\nos.setsid()\ntime.sleep(0.5)\nassert os.getppid()==1\nstep('부름')\nr=subprocess.run({},capture_output=True,text=True)\nstep('끝')\nopen({o:?}+'.t','w').write(r.stdout+r.stderr+'rc=%d\\n'%r.returncode)\nos.rename({o:?}+'.t',{o:?})\n",
                 serde_json::to_string(&argv).unwrap(),
                 o = o.display().to_string()
             ),
@@ -167,7 +184,7 @@ impl Iso {
     fn outside(&self, name: &str, script: &str) -> String {
         let o = self.base.join("out").join(name);
         let py = format!(
-            "import os,subprocess\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\nr=subprocess.run(['/bin/bash','-c',{script}],capture_output=True,text=True)\nopen({o:?}+'.t','w').write(r.stdout+r.stderr+'rc=%d\\n'%r.returncode)\nos.rename({o:?}+'.t',{o:?})\n",
+            "import os,subprocess,time\ndef step(x): open({o:?}+'.steps','a').write('%s %.1f\\n'%(x,time.time()))\nstep('뜸')\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\nstep('부름')\nr=subprocess.run(['/bin/bash','-c',{script}],capture_output=True,text=True)\nstep('끝')\nopen({o:?}+'.t','w').write(r.stdout+r.stderr+'rc=%d\\n'%r.returncode)\nos.rename({o:?}+'.t',{o:?})\n",
             script = serde_json::to_string(script).unwrap(),
             o = o.display().to_string()
         );

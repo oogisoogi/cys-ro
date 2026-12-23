@@ -407,6 +407,36 @@ fn r4_machine_writes_see_the_dialog_even_with_the_old_axes_off() {
     }
 }
 
+/// (처분 10 · agy 1) 빈 좌석(`ShellOnly`)에는 창이 있을 수 없다(두 판정이 같은 값을 반대로 요구) · 관측 패닉(`ProbeFailed`)은 창 판독도 같은 자물쇠에서 죽어
+/// 창을 볼 수 없다. 고칠 것 하나 = 옛 축을 끈 채 창 판독이 패닉하면 생산자 스레드로 새지 않고 `ProbeFailed` 로 접힌다.
+#[test]
+fn r4_a_panicking_dialog_reader_is_folded_not_leaked() {
+    use crate::governance::{machine_direct_hold, MachineHold, MachineHoldAxes, SeatState};
+    let fx = fx("r4panic");
+    let t = fx.seat("worker-1", "claude", T);
+    paint(&t, BASH);
+    let was = t.seat_cache.swap(SeatState::Empty as u8, Ordering::Relaxed);
+    assert_eq!(machine_direct_hold(&fx.daemon, &t, MachineHoldAxes { shell: true, ..MachineHoldAxes::NONE }), Some(MachineHold::ShellOnly));
+    assert!(!crate::answer_gate::dialog_on(&fx.daemon, &t), "빈 좌석의 옛 화면은 창이 아니다");
+    t.seat_cache.store(was, Ordering::Relaxed);
+    let t2 = t.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = t2.agent_meta.lock().unwrap();
+        panic!("검체: agent_meta 독살");
+    })
+    .join();
+    let on = MachineHoldAxes { modal: true, ..MachineHoldAxes::NONE };
+    for axes in [None, Some("0")] {
+        match axes {
+            Some(v) => std::env::set_var("CYS_MACHINE_INJECT_HOLD_AXES", v),
+            None => std::env::remove_var("CYS_MACHINE_INJECT_HOLD_AXES"),
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine_direct_hold(&fx.daemon, &t, on)));
+        assert_eq!(r.ok(), Some(Some(MachineHold::ProbeFailed)), "옛 축 {axes:?}: 패닉이 부른 쪽으로 샜다");
+    }
+    t.agent_meta.clear_poison();
+}
+
 // ───────────────────────────── R5 ─────────────────────────────
 
 /// 자격 있는 `--operator` 키는 짝 맞출 글·삼키기 표가 남아 있어도 창에 닿는다 · 글은 그대로 남는다.

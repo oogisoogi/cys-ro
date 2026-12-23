@@ -42699,6 +42699,23 @@ mod tests {
         }
     }
 
+    /// (처분 6 · 독립 검증 고침 1) Return 을 거절하는 글은 글이 어디 있는지와 다시 보내는 명령을 먼저 말한다 — 창을 누르는 명령은 맨 뒤 · 다른 키에는 없다.
+    #[test]
+    fn refused_return_says_where_the_text_is_before_the_answer_command() {
+        for sock in [None, Some("/tmp/d.sock")] {
+            let pre = sock.map_or("cys".to_string(), |s| format!("cys --socket {s}"));
+            for can in [true, false] {
+                let m = cys::approval_gate_refusal(7, Some("Return"), can, sock);
+                let last = if can { format!("{pre} send-key --operator --surface surface:7 Return") } else { "master 에게 알리세요".to_string() };
+                let at: Vec<Option<usize>> = ["QUEUED", "HELD", "배달되지 않았", &format!("{pre} send --queued --surface surface:7 "), &last].iter().map(|s| m.find(s)).collect();
+                assert!(at.iter().all(Option::is_some) && at.windows(2).all(|w| w[0] < w[1]), "{at:?}\n{m}");
+            }
+        }
+        assert!(!cys::approval_gate_refusal(7, Some("Down"), true, None).contains("send --queued"));
+        let t = cys::approval_gate_refusal(7, None, true, None);
+        assert!(t.find("배달되지 않았").is_some_and(|a| t.find("--operator").is_some_and(|b| a < b)), "{t}");
+    }
+
     /// (처분 4 · codex r1 5) 직접 보낸 글의 답이 `queued=true`(갱신 정비 중 보류 로그)면 `OK` 가 아니라 `QUEUED` — 뒤에 Return 을 더 보내지 않게.
     #[test]
     fn direct_send_answered_with_queued_is_printed_as_queued() {
@@ -59455,10 +59472,21 @@ mod b360_tests {
     /// with the fake agent `b360agent`. Paste 1 is the launch command (ok); `directive` answers paste 2, the directive.
     #[cfg(unix)]
     fn r2c_restore(directive: Value) -> (i32, String, Vec<(String, Value)>) {
+        r2c_restore_keys(directive, cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, r2c_ok(json!({})))
+    }
+
+    /// [`r2c_restore`] + `screen` = the screen between the launch command and the directive · `ret` = the reply to every Return after the launch's own.
+    #[cfg(unix)]
+    fn r2c_restore_keys(directive: Value, screen: &'static str, ret: Value) -> (i32, String, Vec<(String, Value)>) {
         let pack = R2cPack::new();
         let cwd = pack.dir.clone();
-        let (mut pastes, mut acked) = (0, false);
-        let daemon = R2cDaemon::start(move |method, _| match method {
+        let (mut pastes, mut acked, mut returns) = (0, false, 0);
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.send_key" if pastes > 0 && p["key"] == "Return" => {
+                returns += 1;
+                if returns == 1 { r2c_ok(json!({})) } else { ret.clone() }
+            }
+            "surface.read_text" if pastes == 1 => r2c_ok(json!({"text": screen, "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
             "system.topology" => r2c_ok(json!({
                 "live": [{"role": "worker", "seat": "empty", "surface_id": 7, "env_injected": true}],
                 "saved": [{"role": "worker", "agent": "b360agent", "cwd": cwd}],
@@ -62422,6 +62450,12 @@ mod b360_tests {
     /// directive paste. Returns (exit, report, stderr, requests, records).
     #[cfg(unix)]
     fn r2b_boot_launch(launch: Value, directive: Value) -> (i32, Value, String, Vec<(String, Value)>, Vec<Value>) {
+        r2b_boot_launch_keys(launch, directive, cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, r2c_ok(json!({})))
+    }
+
+    /// [`r2b_boot_launch`] + `screen` · `ret` as in [`r2c_restore_keys`].
+    #[cfg(unix)]
+    fn r2b_boot_launch_keys(launch: Value, directive: Value, screen: &'static str, ret: Value) -> (i32, Value, String, Vec<(String, Value)>, Vec<Value>) {
         let pack = R2cPack::new();
         let mut agents: Value =
             serde_json::from_str(&std::fs::read_to_string(pack.dir.join("pack/agents.json")).unwrap()).unwrap();
@@ -62434,9 +62468,14 @@ mod b360_tests {
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
-        let mut pastes = 0usize;
+        let (mut pastes, mut returns) = (0usize, 0usize);
         let mut created = false;
         let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.send_key" if pastes > 0 && p["key"] == "Return" => {
+                returns += 1;
+                if returns == 1 { r2c_ok(json!({})) } else { ret.clone() }
+            }
+            "surface.read_text" if pastes == 1 => r2c_ok(json!({"text": screen, "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
             "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": []})),
             "surface.list" => {
                 let mut rows = vec![json!({"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude",
@@ -62506,6 +62545,39 @@ mod b360_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// (처분 9 · 독립 검증 고침 5) 기동 중 승인 창 거절(지침의 Return · 신뢰 확인 Return)은 보류다 — 새 기동은 산 좌석을 닫지 않고, 좌석 안 되살리기는 같은
+    /// 역할의 둘째 좌석을 만들지 않는다. 거절 글(까닭·바른 길)은 화면에 그대로 나온다.
+    #[cfg(unix)]
+    fn dialog_refusal_case(name: &str, screen: &'static str) -> Vec<String> {
+        let dialog = r2c_reply(&format!("{}: {}", cys::ERR_APPROVAL_SCREEN, cys::approval_gate_refusal(9, Some("Return"), false, None)));
+        let returns = |c: &[(String, Value)]| c.iter().filter(|(m, p)| m == "surface.send_key" && p["key"] == "Return").count();
+        let mut bad = Vec::new();
+        let (rc, out, calls) = r2c_restore_keys(r2c_ok(json!({})), screen, dialog.clone());
+        if r2c_count(&calls, "surface.create") + r2c_count(&calls, "surface.close") != 0 || !out.contains("보류") || returns(&calls) != 2 {
+            bad.push(format!("{name} · 좌석 안: rc {rc} · create {} · Return {}\n{out}", r2c_count(&calls, "surface.create"), returns(&calls)));
+        }
+        let (rc, report, err, calls, _) = r2b_boot_launch_keys(r2c_ok(json!({})), r2c_ok(json!({})), screen, dialog);
+        let w = r2c_role(&report, "worker").clone();
+        if r2c_count(&calls, "surface.close") != 0 || w["outcome"] == "failed" || !err.contains("master 에게 알리세요") || returns(&calls) != 2 {
+            bad.push(format!("{name} · 새 기동: rc {rc} · close {} · Return {} · {w}\n{err}", r2c_count(&calls, "surface.close"), returns(&calls)));
+        }
+        bad
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_refusal_of_the_directive_return_keeps_the_seat_and_starts_no_second_agent() {
+        let bad = dialog_refusal_case("지침의 Return", cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_refusal_of_the_trust_confirm_keeps_the_seat_and_starts_no_second_agent() {
+        let bad = dialog_refusal_case("신뢰 확인", cys::first_run_gates::fixtures::FOLDER_TRUST);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// Area B · S60 + S22 (same commit, fatal risk 4): node-recover's write is UNKNOWN → node-recover exits 91 (distinct

@@ -60,7 +60,7 @@ const leadSid = (o: MasterObs | null): number | null => (o && typeof o.masterSid
 export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: MasterObs | null = null): FeedReason | null {
   if (i.status !== "pending") return null;
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
-  if (i.kind === MASTER_WINDOW_KIND) return "master_window"; // 데몬이 그 데몬의 마스터 자신의 창에만 낸다(카드가 없는 창이라 위 승인·첫 실행 카드와 겹치지 않는다)
+  if (i.kind === MASTER_WINDOW_KIND) return "master_window"; // 데몬이 깨울 마스터가 없는 창에만 낸다(카드가 없는 창이라 위 승인·첫 실행 카드와 겹치지 않는다)
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   const isWindow = WINDOW_KINDS.includes(i.kind);

@@ -31,7 +31,7 @@
 //   같이 고쳐야 한다(샷건 서저리). import 로 단일화.
 import { TEAM_CREATE_KIND } from "./teamproposal";
 
-/** (TICKET=cysr-1125-seamfix-1224) 데몬이 마스터 자신의 확인 창을 사람에게 알리는 한 줄(governance.rs MASTER_WINDOW_FEED_KIND) — 답은 그 창에서만 하므로 누르는 단추가 없고, 창이 닫히면 데몬이 걷는다. */
+/** (TICKET=cysr-1125-seamfix-1224) 데몬이 깨울 마스터가 없는 확인 창(마스터 자신의 창 · 마스터가 없을 때의 워커 창)을 사람에게 알리는 한 줄(governance.rs MASTER_WINDOW_FEED_KIND) — 답은 그 창에서만 하므로 누르는 단추가 없고, 창이 닫히면 데몬이 걷는다. */
 export const MASTER_WINDOW_KIND = "master-window";
 
 export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "master-window" | "standard";

@@ -368,3 +368,56 @@ fn modaltail_auto_check_on_the_master_itself_tells_the_person_once() {
     m.exited.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(scan(&w, "dismissed"), (0, 3), "좌석이 끝나면 걷힌다");
 }
+
+/// ★(codex 1.1.25 1R 4절) 워커에게 그 창이 떴는데 깨울 마스터가 없거나 큐가 차서 못 넣었으면 「알렸음」 으로 적지 않는다 — 마스터가 없는 동안은 사람에게 알림 하나,
+/// 마스터가 돌아오거나 큐가 비면 그때 한 번 깨우고 사람 알림은 걷는다.
+#[test]
+fn modaltail_auto_check_notice_is_not_lost_without_a_master() {
+    let _window = cys::pack::EnvGuard::set("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", "1");
+    let fx = fx("modaltail-auto-nomaster");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    // 같은 글 억제는 프로세스 전역이다 — 좌석 번호를 이웃 시험과 비켜 둔다.
+    fx.daemon.next_id.fetch_max(3570, std::sync::atomic::Ordering::SeqCst);
+    let w = agent_pane_settled(&fx, "worker-1", P + 3571);
+    let mut debounce = std::collections::HashMap::new();
+    let mut scan = |name: &str| {
+        let (rows, cols, text) = WINDOWS.iter().find(|x| x.0 == name).map_or((40, 120, include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt")), |x| (x.1, x.2, x.3));
+        show_sized(&w, rows, cols, text);
+        crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+        let items = fx.daemon.feed_items.lock().unwrap();
+        items.iter().filter(|i| i.kind == "master-window" && i.status == "pending" && i.surface_id == Some(w.id)).count()
+    };
+    let told = |m: &Arc<Surface>| m.pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("자동 모드 확인 창")).count();
+    assert_eq!(scan("auto_check_120x40"), 1, "마스터 없음 = 사람에게 알림 하나");
+    assert_eq!(scan("auto_check_120x12"), 1, "같은 창에 한 번");
+    {
+        let items = fx.daemon.feed_items.lock().unwrap();
+        let i = items.iter().find(|i| i.kind == "master-window").unwrap();
+        let text = format!("{}{}", i.title, i.body);
+        assert!(text.contains("마스터가 없") && !text.contains("마스터 창"), "남의 창을 마스터 창이라 했다: {text}");
+        assert!(!["surface", "send-key", "read-screen", "데몬", "좌석"].iter().any(|x| text.contains(x)), "내부 말: {text}");
+    }
+    // 마스터가 돌아왔지만 큐가 가득 참 — 아직 못 알렸다.
+    let m = pane(&fx, "master", P + 3570);
+    let filler: Vec<_> = (0..100).map(|i| fx.daemon.next_queue_entry(format!("채움 {i}"), None, "test")).collect();
+    m.pending_queue.lock().unwrap().extend(filler);
+    scan("auto_check_120x40");
+    assert_eq!(told(&m), 0);
+    m.pending_queue.lock().unwrap().clear();
+    assert_eq!((scan("auto_check_120x40"), told(&m)), (0, 1), "(사람 알림은 걷힘, 마스터를 깨움)");
+    scan("auto_check_120x40");
+    assert_eq!(told(&m), 1, "같은 창에 한 번");
+    // 닫혔다 곧바로 다시 뜬 창은 같은 글이라 억제된다 — 억제 시간이 지나면 알린다.
+    m.pending_queue.lock().unwrap().clear();
+    scan("dismissed");
+    scan("auto_check_120x40");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    scan("auto_check_120x40");
+    assert_eq!(told(&m), 1, "억제된 알림이 영영 사라졌다");
+    // 마스터 좌석이 끝난 채 새로 뜬 창도 사람에게 간다.
+    scan("dismissed");
+    m.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(scan("auto_check_120x40"), 1, "끝난 마스터");
+    assert_eq!(scan("dismissed"), 0, "창이 닫히면 걷힌다");
+}

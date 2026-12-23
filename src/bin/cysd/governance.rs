@@ -2253,7 +2253,7 @@ fn gate_escalation_text(surface_ref: &str, hit: &GateSighting) -> String {
     )
 }
 
-/// ★1.1.25(TICKET=cysr-1125-seamfix-1224) 마스터 **자신**의 자동 모드 확인 창을 사람에게 알리는 feed 종류 — 깨울 마스터가 없는 창이라 사람이 봐야 한다. 알리기만 한다(누르는 단추 0 ·
+/// ★1.1.25(TICKET=cysr-1125-seamfix-1224) 깨울 마스터가 없는 자동 모드 확인 창(마스터 **자신**의 창 · 마스터가 없을 때의 워커 창)을 사람에게 알리는 feed 종류 — 사람이 봐야 한다. 알리기만 한다(누르는 단추 0 ·
 /// 화면 쪽 짝 = `ui/src/feedclass.ts` MASTER_WINDOW_KIND). 승인 카드가 아니므로 재발행 억제·방치 스캔·지문과 얽히지 않는다.
 const MASTER_WINDOW_FEED_KIND: &str = "master-window";
 
@@ -2264,10 +2264,15 @@ fn seat_is_the_master(daemon: &Arc<Daemon>, surface_id: u64) -> bool {
 
 fn notify_master_window(daemon: &Arc<Daemon>, surface_id: u64) {
     let whose = cys::dept_name_from_socket(&daemon.socket_path).map_or(String::new(), |d| format!("{d} 부서의 "));
+    let (window, more) = if seat_is_the_master(daemon, surface_id) {
+        ("마스터 창", "그 창에서 고르시면")
+    } else {
+        ("작업 창", "지금 대신 골라 줄 마스터가 없습니다. 그 창에서 고르시거나 마스터를 켜시면")
+    };
     daemon.push_feed_notification(
         MASTER_WINDOW_FEED_KIND,
-        &format!("{whose}마스터 창에 확인할 것이 떠 있어 일이 멈춰 있습니다"),
-        &format!("{whose}마스터 창을 봐 주세요. 자동 모드의 안전 검사가 서버에 닿지 않아, 어떻게 이어 갈지 사람이 골라야 합니다. 그 창에서 고르시면 이 알림은 사라집니다."),
+        &format!("{whose}{window}에 확인할 것이 떠 있어 일이 멈춰 있습니다"),
+        &format!("{whose}{window}을 봐 주세요. 자동 모드의 안전 검사가 서버에 닿지 않아, 어떻게 이어 갈지 사람이 골라야 합니다. {more} 이 알림은 사라집니다."),
         Some(surface_id),
     );
 }
@@ -2727,16 +2732,19 @@ fn check_approvals(
         //   ★(TICKET=cysr-1125-seamfix-1224) 그 좌석이 마스터 자신이면 깨울 곳이 없다([`enqueue_master_wakeup`] 이 말없이 돌아온다) → 사람에게 알림 하나. 같은 창에 한 번(사람이 치워도 다시 안 냄).
         let auto_key = (s.id, "auto-check-window".to_string());
         let self_key = (s.id, "auto-check-window-self".to_string());
+        //   ★(codex 1.1.25 1R 4절) 「알렸음」 은 마스터 큐에 **실린 때에만** 적는다. 마스터가 없으면 그동안 사람에게 알림 하나 · 큐가 찼으면 다음 주기에 · 같은 글이라 억제됐으면 억제 시간 뒤에 다시.
+        let again_key = (s.id, "auto-check-window-again".to_string());
         if !auto_check {
             debounce.remove(&auto_key);
             debounce.remove(&self_key);
+            debounce.remove(&again_key);
         } else if seat_is_the_master(daemon, s.id) {
             master_window.insert(s.id);
             if debounce.insert(self_key, now).is_none() {
                 notify_master_window(daemon, s.id);
             }
-        } else if debounce.insert(auto_key, now).is_none() {
-            enqueue_master_wakeup(
+        } else if !debounce.contains_key(&auto_key) && debounce.get(&again_key).is_none_or(|at| now - at >= approval_wakeup_window()) {
+            let woken = enqueue_master_wakeup(
                 daemon,
                 s.id,
                 &format!(
@@ -2750,6 +2758,24 @@ fn check_approvals(
                     }
                 ),
             );
+            match woken {
+                MasterWoken::Loaded => {
+                    debounce.remove(&self_key);
+                    debounce.insert(auto_key, now);
+                }
+                MasterWoken::Duplicate => {
+                    debounce.remove(&self_key);
+                    debounce.insert(again_key, now);
+                }
+                // 아직 못 알렸다 — 사람에게 낸 알림이 있으면 그대로 둔다.
+                MasterWoken::Full => master_window.extend(debounce.contains_key(&self_key).then_some(s.id)),
+                MasterWoken::NoMaster => {
+                    master_window.insert(s.id);
+                    if debounce.insert(self_key, now).is_none() {
+                        notify_master_window(daemon, s.id);
+                    }
+                }
+            }
         }
         // ─────────────────────────────────────────────────────────────────────
         // ★(U-16) 두 번째 스캐너 — 첫기동 관문. 위 approval 블록과 상태를 공유하지 않는다.
@@ -2919,27 +2945,42 @@ fn approval_wakeup_suppressed(
         .is_some_and(|t| now - t < window_secs)
 }
 
+fn approval_wakeup_window() -> f64 {
+    env_u64("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", 300) as f64
+}
+
+/// 마스터 깨우기의 결과 — 카드가 따로 서는 창(승인·첫기동 관문)은 보지 않아도 된다. 카드 없는 창은 이것으로 다시 할지 정한다.
+#[derive(Clone, Copy, PartialEq)]
+enum MasterWoken {
+    Loaded,
+    /// 같은 글을 방금 실었다.
+    Duplicate,
+    Full,
+    /// 없음 · 끝남 · 그 창이 마스터 자신의 것.
+    NoMaster,
+}
+
 /// L2 방치 차단(2026-07-07 feed 폭주 재발방지): master role surface의 pending_queue에
 /// 텍스트 1건을 직접 적재한다 — 승인 감지가 이벤트 bus에만 실려 master stdin에 닿지 않던
 /// 갭의 봉인. cap(100)·배달 규약(deliver_queued 조용시점·typing-guard)은 큐 기존 계약을
-/// 그대로 따른다. master 부재·종료·큐 포화면 조용히 무시하고, 감지 대상이 master 자신이면
+/// 그대로 따른다. master 부재·종료·큐 포화면 싣지 않고 그렇다고 돌려주고([`MasterWoken`]), 감지 대상이 master 자신이면
 /// 적재하지 않는다(자기 프롬프트에 큐 배달 시 다이얼로그 오입력 위험 — 승인·관문 카드는 화면의 비상 목록과 stalled escalation 이,
 /// 카드 없는 자동 모드 확인 창은 [`notify_master_window`] 가 사람에게 알린다).
-fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
+fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) -> MasterWoken {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
-        return;
+        return MasterWoken::NoMaster;
     };
     if master_sid == detected_sid {
-        return;
+        return MasterWoken::NoMaster;
     }
     let Some(s) = daemon.get_surface(master_sid) else {
-        return;
+        return MasterWoken::NoMaster;
     };
     if s.exited.load(Ordering::Relaxed) {
-        return;
+        return MasterWoken::NoMaster;
     }
     // ★T-0147-2 층1 I4: pending_queue 삽입 **전** 문구 dedupe(기본 창 5분, 0=비활성).
-    let window = env_u64("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", 300) as f64;
+    let window = approval_wakeup_window();
     let now = now_epoch();
     let mut suppressed = false;
     let enqueued = {
@@ -2978,12 +3019,12 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
             json!({"from": "governance-approval", "reason": "dup_within_window",
                    "window_secs": window}),
         );
-        return;
+        return MasterWoken::Duplicate;
     }
     // 적재 성공 시에만 queue.enqueued — 기존 발행 경로 무회귀(수락 증거의 의미 불변).
     // ★G1(W2-B): payload는 enqueue 3경로 공용 빌더(기존 키 bytes/depth/from 불변 + additive).
     let Some((entry, depth)) = enqueued else {
-        return;
+        return MasterWoken::Full;
     };
     daemon.bus.publish(
         "queue.enqueued",
@@ -2992,6 +3033,7 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
         crate::state::queue_enqueued_payload(&entry, depth, json!("governance-approval"), None),
     );
     daemon.persist_queue_state();
+    MasterWoken::Loaded
 }
 
 /// L2 escalation(2026-07-07 재발방지): 데몬 감지(approval) 항목이 stall 임계

@@ -12367,7 +12367,8 @@ fn runtime_seal_recovery(windows: bool) -> &'static str {
     if windows {
         "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 윈도우 설치기는 파일을 덮어쓰기만 하므로, 바뀌거나 빠진 파일은 \
 돌아오지만 더해진 파일은 남는다. 더해진 파일까지 없애려면 Windows 설정 → 앱에서 cysr 을 제거한 뒤 다시 설치하라(떠 있는 좌석이 \
-모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 남는다). 부분 삭제는 권장하지 않음. \
+모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 남는다). 단 pip 로 깐 파이썬 꾸러미는 지울 필요 없이 \
+`javis_preflight.py --fix` 가 사용자 폴더로 옮긴다. 부분 삭제는 권장하지 않음. \
 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라"
     } else {
         "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 설치기가 앱을 통째로 교체하므로 오염 파일이 함께 사라지고 \
@@ -38811,7 +38812,7 @@ mod tests {
     fn runtime_seal_recovery_matches_what_each_installer_does() {
         let (mac, win) = (runtime_seal_recovery(false), runtime_seal_recovery(true));
         assert!(mac.contains("통째로 교체") && !mac.contains("윈도우"), "{mac}");
-        assert!(!win.contains("통째로 교체") && win.contains("덮어쓰기만") && win.contains("더해진 파일은 남는다") && win.contains("제거한 뒤 다시 설치"), "{win}");
+        assert!(!win.contains("통째로 교체") && win.contains("덮어쓰기만") && win.contains("더해진 파일은 남는다") && win.contains("제거한 뒤 다시 설치") && win.contains("사용자 폴더로 옮긴다"), "{win}");
         for text in [mac, win] {
             assert!(text.contains("지금 쓰는 판") && !text.contains("0.14.30") && text.contains("부분 삭제"), "{text}");
         }

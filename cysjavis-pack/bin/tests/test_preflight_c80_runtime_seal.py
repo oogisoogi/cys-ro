@@ -23,7 +23,7 @@
      판독처는 설치 형태가 정한다: macOS 는 Info.plist 의 CFBundleShortVersionString, Windows·
      비번들은 설치 루트의 `cys-installed-version.txt`(NSIS 훅이 전 게이트 통과 후에만 쓰는 마커).
   ⑤ node_modules 오염이면 npm prefix 원인 문구를 함께 낸다(실사고의 직접 원인 안내).
-  ⑥ 자동 수정 0 — --fix 에서도 파일을 지우지 않는다(C76 과 같은 규율).
+  ⑥ 자동 삭제 0 — --fix 에서도 파일을 지우지 않는다(C76 과 같은 규율 · 윈 꾸러미 옮기기 = test_runtime_tidy.py).
   ⑦ 판정 불가(대조 실패)는 통과가 아니라 SKIP.
   ⑧ 한 체크는 결과 행을 정확히 1개만 낸다(집의 규약).
 

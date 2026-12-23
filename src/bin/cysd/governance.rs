@@ -2569,7 +2569,9 @@ fn check_approvals(
         };
         let mut tail_text: Option<Option<String>> = None; // 첫 tail 패턴에서 한 번만 만든다
         let mut any_match = false;
-        for p in patterns {
+        // ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 2R ①) 질문 창이면 승인 패턴을 찾지 않는다(카드 0 · 각성 0). 아래 정리와 관문 스캔은 그대로.
+        let question = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
+        for p in patterns.iter().filter(|_| !question) {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
             };
@@ -2692,6 +2694,12 @@ fn check_approvals(
         }
     }
     caches.prune_pass(&seen_patterns, &seen_agents);
+}
+
+/// 시험용 — 감지 주기 한 번([`check_approvals`] · 억제·캐시 없이).
+#[cfg(test)]
+pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>) {
+    check_approvals(daemon, &mut HashMap::new(), &mut ScanCaches::default());
 }
 
 /// 관문 스캐너 입력의 전량(창 개폐는 호출부가 이미 판정했다 — 여기서 다시 열지 않는다).
@@ -10163,7 +10171,22 @@ pub(crate) fn approval_in_prompt_tail(
     //   낸다 · U-16 분리). 판독 범위 = 마지막 가로줄 아래, 가로줄이 없으면(창이 높아 밀려남) **화면 맨 아래 비지 않은
     //   3행** — 꼬리는 늘 창의 맨 아래다(codex 1R: 가로줄·커서 조건에 묶이면 높은 창에서 못 본다). 좁은 창에서 꼬리가
     //   두 행으로 접혀도 잡히게 행을 이어 붙여 본다.
-    if is_choice_dialog(rows, marker) {
+    let choice_tail: Vec<&str> = match rows.iter().rposition(|r| is_rule_row(r)) {
+        Some(last_rule) => rows[last_rule + 1..].iter().map(String::as_str).collect(),
+        None => {
+            let mut t: Vec<&str> =
+                rows.iter().rev().filter(|r| !r.trim().is_empty()).take(3).map(String::as_str).collect();
+            t.reverse();
+            t
+        }
+    };
+    // ★codex 2R: 꼬리 문구만으로는 본문(이 창을 설명한 답 · 가로줄 없는 어댑터 화면)에 속는다 — 화면에 이 어댑터의
+    //   준비 마커로 시작하는 **번호 선택지 행**(`❯ 1. …` · 선택지는 늘 보이게 스크롤된다)이 함께 있어야 창이다.
+    //   ★codex 3R: 준비 마커를 모르는 어댑터("")는 이 축을 세우지 않는다 — 빈 마커면 아무 번호 목록이나 선택지로 읽힌다.
+    if !marker.is_empty()
+        && is_choice_dialog_footer(&choice_tail)
+        && rows.iter().any(|r| is_numbered_choice_row(r, marker))
+    {
         return true;
     }
     // ⑴ 어댑터 패턴 — 가로줄이 없으면 커서 행이 번호 선택지일 때만 전량(흔한 낱말 기아 방지 · 위 doc).
@@ -10184,23 +10207,15 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
     }
 }
 
-/// 질문·선택 창(AskUserQuestion)이 화면에 있는가(순수 · **막기 전용** · [`approval_in_prompt_tail`] ⑶ 의 본체).
-/// ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex F1) 오퍼레이터 집행(D24ⓐ)과 승인 창 지문은 이 창을 뺀다([`approval_screen_with`]) —
-/// 앞 승인 카드에 대한 결정이 그사이 뜬 새 질문에 Esc·Return 으로 들어가면 안 된다. 질문의 답은 창에 직접 치는 키가 맡는다.
-fn is_choice_dialog(rows: &[String], marker: &str) -> bool {
-    let choice_tail: Vec<&str> = match rows.iter().rposition(|r| is_rule_row(r)) {
-        Some(last_rule) => rows[last_rule + 1..].iter().map(String::as_str).collect(),
-        None => {
-            let mut t: Vec<&str> =
-                rows.iter().rev().filter(|r| !r.trim().is_empty()).take(3).map(String::as_str).collect();
-            t.reverse();
-            t
-        }
-    };
-    // ★codex 2R: 꼬리 문구만으로는 본문(이 창을 설명한 답 · 가로줄 없는 어댑터 화면)에 속는다 — 화면에 이 어댑터의
-    //   준비 마커로 시작하는 **번호 선택지 행**(`❯ 1. …` · 선택지는 늘 보이게 스크롤된다)이 함께 있어야 창이다.
-    //   ★codex 3R: 준비 마커를 모르는 어댑터("")는 이 축을 세우지 않는다 — 빈 마커면 아무 번호 목록이나 선택지로 읽힌다.
-    !marker.is_empty() && is_choice_dialog_footer(&choice_tail) && rows.iter().any(|r| is_numbered_choice_row(r, marker))
+/// 화면이 질문·선택 창(AskUserQuestion)인가(순수) — **승인 카드 내기**([`check_approvals`])와 **오퍼레이터 집행·지문**([`approval_screen_with`])이
+/// 그 창을 빼는 데 쓴다. ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 1R F1 · 2R) 앞 승인 카드의 결정이 그사이 뜬 질문에 Esc·Return 으로
+/// 들어가면 안 되고, 질문 창이 카드를 내면 그 카드가 다음에 뜬 진짜 허락 창을 누른다. 질문의 답은 창에 직접 치는 키가 맡는다.
+/// 꼬리는 화면의 **마지막 글 줄**(접히면 두 줄)이어야 한다 — 바뀐 내용에 그 글자가 든 진짜 Edit 허락 창을 질문으로 읽으면 카드도 허용도
+/// 사라진다. 글 배달을 막는 판독([`approval_in_prompt_tail`] ⑶)은 넓은 꼬리 그대로다(놓치면 창에 쓴다).
+fn is_question_window(rows: &[String], marker: &str) -> bool {
+    !marker.is_empty()
+        && cys::first_run_gates::bottom_hint(&rows.join("\n"), &["enter to select", "esc to cancel"]).is_some()
+        && rows.iter().any(|r| is_numbered_choice_row(r, marker))
 }
 
 /// 선택지 창의 꼬리 행인가(순수 · 1.1.7 precut ㉮) — claude 의 AskUserQuestion·선택 메뉴 꼬리
@@ -10358,7 +10373,7 @@ pub(crate) fn approval_screen_now(s: &Arc<crate::state::Surface>) -> bool {
 /// [`approval_screen_now`] 본체 — `with_gates=false` 면 첫기동 관문 축(⑵)을 빼고 어댑터 승인 창만 본다
 /// (D24ⓐ 집행은 관문 창을 누르지 않는다 · 관문 통과는 부트 경로 소관 = `scan_first_run_gate` doc).
 /// ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) `with_block_only=false` 면 막기 전용 패턴([`approval_pattern_block_only`] ·
-///   계획 승인 창)과 막기 전용 서명([`is_confirm_dialog`] · 질문 창 [`is_choice_dialog`])을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
+///   계획 승인 창)과 막기 전용 서명([`is_confirm_dialog`] · 질문 창 [`is_question_window`])을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
 fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates: bool, with_block_only: bool) -> bool {
     let agent = agent.to_string();
     let disk = std::fs::read_to_string(cys::pack::pack_dir().join("agents.json"))
@@ -10390,10 +10405,15 @@ fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates:
         Some(m) => (m.as_str(), cursor_row),
         None => ("", usize::MAX),
     };
-    if !with_block_only && is_choice_dialog(&rows, marker) {
-        return false; // 질문 글에 허락 창 문구가 있어도(`Do you want to proceed?` · `❯ 1. Yes`) 허락 창이 아니다
+    if !with_block_only {
+        // 집행 = 어댑터 승인 패턴만(막기 전용 서명 ⑶ 은 보지 않는다). 질문 글에 허락 창 문구가 있어도 질문 창은 허락 창이 아니다.
+        return !is_question_window(&rows, marker)
+            && approval_prompt_region(&rows, cursor_row, marker).is_some_and(|r| {
+                let text = r.join("\n");
+                res.iter().any(|re| re.is_match(&text))
+            });
     }
-    approval_in_prompt_tail(&rows, cursor_row, marker, &res, gates) || (with_block_only && is_confirm_dialog(&rows, marker))
+    approval_in_prompt_tail(&rows, cursor_row, marker, &res, gates) || is_confirm_dialog(&rows, marker)
 }
 
 // ─── ★D24ⓐⓑ(1.1.8 · BACKLOG D24) 데몬 감지 승인 창 — 오퍼레이터 결정의 실제 집행 + 명령 원문·읽기 전용 추정 ───

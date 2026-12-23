@@ -66,7 +66,17 @@ def test_command_names_the_python_that_runs_the_engine():
         cli.shutil.which = lambda n: sys.executable
         assert ": python3 -m pip install" in _run("absent")[2]          # 지금 파이썬이 곧 python3
         cli.shutil.which = lambda n: os.path.join(os.sep, "elsewhere", n)
-        assert f': "{sys.executable}" -m pip install' in _run("absent")[2]   # python3 은 다른 파이썬 = 거기 깔아도 엔진은 못 본다
+        err = _run("absent")[2]
+        assert f': "{sys.executable}" -m pip install' in err            # python3 은 다른 파이썬 = 거기 깔아도 엔진은 못 본다
+        assert "PowerShell" not in err or os.name == "nt"
+        cli.os.name, name = "nt", cli.os.name                           # 윈: 따옴표로 시작하면 PowerShell 은 글자로만 읽는다 → `&` 줄을 함께
+        try:
+            err = _run("absent")[2]
+        finally:
+            cli.os.name = name
+        line = [l for l in err.splitlines() if "PowerShell" in l]
+        assert len(line) == 1 and f'& "{sys.executable}" -m pip install --user -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml' in line[0], err
+        assert f': "{sys.executable}" -m pip install' in err            # cmd 용 줄은 그대로
     finally:
         cli.shutil.which = keep
 

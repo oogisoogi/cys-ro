@@ -1162,7 +1162,7 @@ fn recover_refusal_from_input_guard(e: String) -> String {
             "{RECOVER_REFUSED_TOKEN} 좌석 입력줄에 사람 활동(초안·타이핑) 관측 — 선정리·재기동 보류 \
              (회수·파괴 0 · 사람이 그 pane 에서 줄을 비운 뒤(Ctrl-U) 재부트): {e}"
         )
-    } else if e.starts_with(&format!("{}: ", cys::ERR_APPROVAL_SCREEN)) {
+    } else if is_dialog_refusal(&e) {
         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인·질문 창이 떠 있고 에이전트가 살아 있다는 관측 = 파괴 근거가 아니다(바이트 0).
         format!("{RECOVER_REFUSED_TOKEN} 살아 있는 에이전트의 승인·질문 창 관측 — 선정리·재기동 보류(회수·파괴 0): {e}")
     } else if is_journal_refusal(&e) && !is_recover_refusal(&e) {
@@ -1176,6 +1176,11 @@ fn recover_refusal_from_input_guard(e: String) -> String {
         //   the non-destructive `recover_unknown` — no reclaim, no kill, no re-send.
         e
     }
+}
+
+/// ★1.1.25 데몬의 승인 창 거절인가(바이트 0 · 순수) — 살아 있는 에이전트의 창이 떠 있다는 관측이라 파괴 근거가 아니다.
+fn is_dialog_refusal(e: &str) -> bool {
+    e.starts_with(&format!("{}: ", cys::ERR_APPROVAL_SCREEN))
 }
 
 /// ★(B-360) Did the daemon refuse this direct write at the writer journal (zero bytes typed)? Pure; the code is
@@ -19125,8 +19130,17 @@ fn boot_agent_on_surface(
             });
             // ★(1.1.6 dbg-queue-approval) 기본 포커스를 가정하지 않는다 — 목표 라벨 포커스를 화면으로
             //   확인한 뒤에만 Return(못 고르면 보류 · 다음 틱 재계획 · 아래키 총상한).
-            let focused =
-                send && trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses)?;
+            // ★1.1.25(처분 9) 이 좌석을 만들지 않은 쪽(워커의 `cys restore` 등)의 확인 키는 데몬이 거절한다 — 오류로 올리면 새 기동은 산 좌석을 닫고
+            //   좌석 안 되살리기는 둘째 좌석을 띄운다. 관문 보류로 끝낸다(좌석 보존 · 까닭은 거절 글 그대로).
+            let refused = |e: &str| {
+                eprintln!("[launch-agent] folder-trust 확인 키를 데몬이 거절 — 보류(좌석 보존): {e}");
+                settle_gate_pending(sid, cys::inject_guard::GATE_FOLDER_TRUST, screen_tail_lines(text, 5), gate_close_override, followup)
+            };
+            let focused = match send.then(|| trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses)) {
+                Some(Err(e)) if is_dialog_refusal(&e) => return Ok(refused(&e)),
+                Some(r) => r?,
+                None => false,
+            };
             if send && !focused && !trust_hold_logged {
                 trust_hold_logged = true;
                 eprintln!(
@@ -19141,11 +19155,14 @@ fn boot_agent_on_surface(
                     trust_sends + 1,
                     if trust_v1 { BUDGET_TRUST_MAX_SENDS } else { 1 }
                 );
-                request(
+                let sent = request(
                     "surface.send_key",
                     with_answer_token(json!({"surface_id": sid, "key": "Return", "authoritative": true})),
-                )
-                .map_err(tag_launch_write)?; // ★(B-360 R2 revise) the folder-trust confirm is a launch write too
+                );
+                if let Some(e) = sent.as_ref().err().filter(|e| is_dialog_refusal(e)) {
+                    return Ok(refused(e));
+                }
+                sent.map_err(tag_launch_write)?; // ★(B-360 R2 revise) the folder-trust confirm is a launch write too
                 trust_sends += 1;
                 trust_seen_at = Some(delta_cursor);
                 std::thread::sleep(std::time::Duration::from_secs(BUDGET_TRUST_SETTLE_SECS));
@@ -19622,6 +19639,9 @@ fn inject_directive_after_ready(
             );
             write_unknown = Some(e);
             Ok(())
+        } else if is_dialog_refusal(&e) {
+            // ★1.1.25(처분 9) 붙여넣기와 Return 사이에 뜬 승인·질문 창 — 아래 보류로 접는다(닫기·둘째 좌석 0).
+            Err(format!("{} {e}", cys::inject_guard::HOLD_TOKEN))
         } else {
             Err(e)
         }

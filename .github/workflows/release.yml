@@ -1611,7 +1611,10 @@ jobs:
       #      정상 61% 에도 순환을 열지 않는다(격리 재현: 옛 본체 Quiet·measuring ↔ 새 본체 Fire·awaiting).
       #   ② 임무 이어받기 보류·거절 기록 — 새 지침(MASTER·CEO)이 약속한 mission_carry_refused 와 보류 표지는 1.1.24 본체의 훅만 남긴다.
       #   → 1.1.22 → 1.1.24. pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
-      PACK_MIN_BINARY: '1.1.24'
+      # ★1.1.25 상향(TICKET=cysr-1125-merge-1223 · master#76bf70a6) — 1.1.25 지침(MASTER·CEO)은 승인 창에 `cys send-key --operator` 로 답하라고 시키는데, 1.1.24 이하
+      #   명령줄의 send-key 는 그 깃발을 모른다(c2e4e90c2:src/bin/cys.rs 의 SendKey 에 없음) → 새 팩만 받은 옛 본체에서는 마스터가 승인 창에 답하지 못한다 → 1.1.24 → 1.1.25.
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.25'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 

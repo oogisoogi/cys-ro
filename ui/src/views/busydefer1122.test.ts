@@ -152,12 +152,12 @@ describe("넘김을 켜도 다른 문턱은 그대로 — 바쁨만 풀린다(�
     await h.core.poll();
     expect(h.writes()).toEqual(["문턱 시험"]);
   });
-  it("B7 (까닭 ㉠ ① 그대로 끔) 승인 창으로 10분 넘게 붙잡힌 말 = 넘김을 켜도 자동 0 · 「이 말 보내기」 클릭", async () => {
+  it("B7 (1.1.25 ㉯ 에서 뜻이 바뀜) 승인 창으로 10분 넘게 붙잡힌 말 = 마스터가 답하는 중이면 자동 0 · 쉬기를 기다림(보통 말은 넘어감)", async () => {
     const h = await heldBy((x) => void (x.st.approvals = [5]));
     h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
     h.st.approvals = [];
     for (let i = 0; i < 3; i++) await h.core.poll();
     expect(h.writes()).toEqual([]);
-    expect(h.core.state.msgs[0].code).toBe(STALE);
+    expect(h.core.state.msgs[0].code).toBe("aged_rest");
   });
 });

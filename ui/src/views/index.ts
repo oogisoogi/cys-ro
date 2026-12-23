@@ -86,6 +86,7 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
   };
   const core = new ChatCore({
     invoke: deps.invoke,
+    agedAutoSend: store.get("cys-chat-aged-click") === "1" ? false : undefined, // (1.1.25 ㉯) 되돌림 — 10분 넘은 말은 늘 눌러야 보냄(앱을 다시 켜면 듣는다)
     compat1118,
     now: () => Date.now(),
     setTimeout: (fn, ms) => setTimeout(fn, ms),

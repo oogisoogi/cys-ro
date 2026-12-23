@@ -59,11 +59,11 @@ export const STATUS_TIMEOUT = "status_timeout";
 export const RESTORED = "restored";
 /** 붙잡은 지 이만큼 지난 말은 자동으로 보내지 않는다 — 사람 클릭 1회로만(master 결정 11-17 23:2x · 10분 · VERIFY 지적 5). */
 export const HELD_MAX_AGE_MS = 600_000;
-/** (1.1.21 B안 · master#8a44f2aa · 통합 codex K 4R 남은 ①) 10분 넘은 말 「(N분 전에 쓰신 말)」 자동 보냄(K-2) — **끔**(늘 사람 클릭 = K 이전 동작).
- *  켜면 쓰기 직전 대기 중 기록 reset 을 보고도 옛 offset·연속 시각으로 재검사를 통과해, 남의 입력을 확인 못 한 오래된 말이 저절로 갈 길이 남는다
+/** (1.1.21 B안 · master#8a44f2aa · 통합 codex K 4R 남은 ①) 10분 넘은 말 「(N분 전에 쓰신 말)」 자동 보냄(K-2) — **켬**(1.1.25 · codex 와 독립 검증 뒤 · 끄기 = 이 기기 저장값 `cys-chat-aged-click` = "1" 또는 이 값 false → 늘 사람 클릭).
+ *  (1.1.21~1.1.24 는 끔이었다) 그때는 쓰기 직전 대기 중 기록 reset 을 보고도 옛 offset·연속 시각으로 재검사를 통과해, 남의 입력을 확인 못 한 오래된 말이 저절로 갈 길이 남는다
  *  (r4 ① · core.ts deliver aged 갈래). ★1.1.25(㉯)에서 그 경합을 닫았다(신호가 온 순간 근거를 거둠 · 쓰기 바로 앞에서 안 읽은 것 0 확인 · k2aged1125.test.ts).
- *  켜기는 codex 와 독립 검증 뒤 이 값 한 줄(master#fc6b093d). */
-export const AGED_AUTO_SEND: boolean = false;
+ */
+export const AGED_AUTO_SEND: boolean = true;
 export const STALE = "stale";
 /** (K-1) 10분 넘어 사람 클릭을 기다리는 말의 안내 — 첫 마디 = 「아직 안 보냈어요」(11-26 윈 제보 「보냈다고 여김」). */
 export const STALE_NOTE = "아직 안 보냈어요 · 오래 기다린 말이라 보낼지 여쭤요 — 「이 말 보내기」를 누르면 지금 보내요.";

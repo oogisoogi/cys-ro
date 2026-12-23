@@ -2,6 +2,7 @@
 //   끈 까닭 = 1.1.21 통합 codex K 4R 남은 major ①(~/.cys/pack/round/_reviews/cysr-1121-integ-K-r4-codex.json): 기록을 읽는 중에 온 되감김·결속 바뀜은
 //   잠금 때문에 미뤄지는데, 그 사이 「끊김 없이 읽었다」 는 근거가 살아 있어 남의 입력을 놓친 채 나갈 수 있었다.
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import * as C from "./core";
 import type { Deps } from "./core";
 
@@ -519,5 +520,12 @@ describe("㉯ 끄면 1.1.24 와 같다", () => {
       expect(h.writes()).toHaveLength(0);
       expect(msg(h).code).toBe(STALE);
     }
+  });
+});
+
+describe("㉯ 출하 값", () => {
+  it("켬 · 되돌림 저장값이 배선돼 있다", () => {
+    expect(C.AGED_AUTO_SEND).toBe(true);
+    expect(readFileSync(new URL("./index.ts", import.meta.url), "utf8")).toContain('store.get("cys-chat-aged-click") === "1" ? false : undefined');
   });
 });

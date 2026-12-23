@@ -182,9 +182,10 @@ describe("① 10분 넘은 말 — 건너뛴 기록 구간이 있으면 온전 �
   });
 });
 
-describe("신규 — 10분 넘은 말의 기록 확인이 끝나지 않음 → 그 말만 클릭 · 뒤 말은 막히지 않음", () => {
-  it("기록 RPC 가 끝나지 않음 → 상한 뒤 클릭 대기 · 뒤에 친 말은 바로 나감", async () => {
-    const h = harness({ approvals: [5] });
+// (1.1.25 ㉯) 켠 판 = 상한 뒤 「한 번 더 살핌」(1분까지) · 새 말을 보내면 그 자리에서 클릭으로 바뀌고 새 말은 바로 나간다. 되돌림 값 = 1.1.24 처럼 바로 클릭.
+for (const on of [true, false]) describe(`신규 — 10분 넘은 말의 기록 확인이 끝나지 않음 → 뒤 말은 막히지 않음(저절로 보내기 ${on ? "켬" : "끔"})`, () => {
+  it("기록 RPC 가 끝나지 않음 → 상한 뒤 쓰기 0 · 뒤에 친 말은 바로 나감", async () => {
+    const h = harness({ agedAutoSend: on, approvals: [5] });
     await h.core.poll();
     await h.core.send(ORIG);
     h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
@@ -194,14 +195,15 @@ describe("신규 — 10분 넘은 말의 기록 확인이 끝나지 않음 → �
     await ticks();
     h.fire(AGED_READ_MAX_MS);
     await ticks();
-    expect(h.core.state.msgs[0].code).toBe(STALE);
+    expect(h.core.state.msgs[0].code).toBe(on ? "aged_recheck" : STALE);
     expect(h.writes()).toHaveLength(0);
     void h.core.send("다른 말");
     await ticks();
     expect(h.writes().map((c) => c.args?.text)).toEqual(["다른 말"]);
+    expect(h.core.state.msgs[0].code).toBe(STALE);
   });
-  it("앞서 시작한 읽기가 끝나지 않음(겹친 읽기) → 상한 뒤 클릭 대기 · 뒤 말 나감", async () => {
-    const h = harness({ approvals: [5] });
+  it("앞서 시작한 읽기가 끝나지 않음(겹친 읽기) → 상한 뒤 쓰기 0 · 뒤 말 나감", async () => {
+    const h = harness({ agedAutoSend: on, approvals: [5] });
     await h.core.poll();
     await h.core.send(ORIG);
     h.st.hang = true;
@@ -213,10 +215,11 @@ describe("신규 — 10분 넘은 말의 기록 확인이 끝나지 않음 → �
     await ticks();
     h.fire(AGED_READ_MAX_MS);
     await ticks();
-    expect(h.core.state.msgs[0].code).toBe(STALE);
+    expect(h.core.state.msgs[0].code).toBe(on ? "aged_recheck" : STALE);
     void h.core.send("다른 말");
     await ticks();
     expect(h.writes().map((c) => c.args?.text)).toEqual(["다른 말"]);
+    expect(h.core.state.msgs[0].code).toBe(STALE);
   });
 });
 

@@ -5,7 +5,7 @@
 // 노브 = localStorage `cys-status-board`(0 끔 · 1 (가) 상태 수만 · 2 (나) + 한도 한 줄) — 기본 (가). 떼어 낼 때는 노브 0 또는 이 커밋 되돌리기.
 // ★세지 않는 줄: 이름 보고자(화면 밖 master·cso — 앱 좌석이 아니다) · 끝난 좌석(끝남은 상태 4종 밖).
 import { SEAT_STATE_ACT, SEAT_STATE_LABEL, type SeatRowsModel, type SeatState } from "./seatrows";
-import { accountShortLabel, acctKey, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
+import { accountShortLabel, acctKey, isPreviousLogin, unobservedStatus, USAGE_STALE_SECS as RAIL_STALE_SECS, type AcctRow } from "./usagebar";
 import { accountRates, scopedRates, type AccountLike, type RateRow as WsRateRow } from "./wsusage";
 import { calmSev, modelHeader } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208)
 import { MASTER_ACCT_NOTE } from "./masteracct"; // (TICKET=cysr-master-account-badge-1212)
@@ -244,6 +244,32 @@ export function boardAcctTitle(r: AcctLimitRow): string {
   return [...(r.master ? [MASTER_ACCT_NOTE] : []), r.title, ...(r.scoped ? [r.scoped.title] : []), ...(r.no5h ? [FIVE_HOUR_ABSENT_NOTE] : [])].join("\n");
 }
 
+/** (TICKET=cysr-1124-winusage-1224) 값이 아직 없는 Claude 계정 한 줄 — 이름 · 요금제 · 쉬운 말. 윈도우는 상태줄이 유일한 원천이라 첫 대답 전엔
+ *  값이 없는 것이 정상인데, 상황판이 값 있는 계정만 그려 칸이 통째로 사라졌다(12-24 박사님 「계정 정보가 뜨지 않는다」). */
+export interface WaitingAcct { key: string; master: boolean; name: string; plan: string; note: string; title: string }
+export const WAITING_NOTE = "첫 대답 뒤에 숫자가 나와요";
+/** 요금제 등급 원문(「default_claude_max_20x」) → 짧은 말. 모르는 등급은 "" (원문은 말풍선). */
+function planShort(plan: unknown): string {
+  const m = typeof plan === "string" ? /(?:^|_)(max|pro)(?:_(\d+x))?$/.exec(plan) : null;
+  return m ? `${m[1] === "max" ? "Max" : "Pro"}${m[2] ? ` ${m[2]}` : ""}` : "";
+}
+/** 그릴 계정 = 지금 쓰는(in_use) 값 없는 계정 · 값 있는 계정이 하나도 없으면 쓰는지 모르는 계정까지(칸이 통째로 비지 않게) · 이전 로그인은 뺀다. */
+export function waitingAccounts(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): WaitingAcct[] {
+  const all = [...(accounts ?? [])].filter(Boolean);
+  const valued = accountRates(all, nowSecs).length > 0;
+  return (all as unknown as AcctRow[])
+    .filter((a) => a.provider === "claude" && !a.rate?.length && !isPreviousLogin(a) && (a.in_use === true || !valued))
+    .map((a) => {
+      const key = acctKey(a);
+      const name = accountShortLabel(a);
+      const plan = planShort(a.plan);
+      const err = a.source_error && a.source_error !== NO_SOURCE_CODE ? unobservedStatus(a) : null; // 원천 없음 = 고장이 아니라 「아직」
+      const master = masterKey != null && key === masterKey;
+      const title = [...(master ? [MASTER_ACCT_NOTE] : []), name, ...(a.plan ? [`요금제: ${a.plan}`] : []), err?.detail ?? "이 계정으로 첫 대답을 받으면 5시간 · 7일 사용량이 여기에 나와요."].join("\n");
+      return { key, master, name, plan, note: err?.text ?? WAITING_NOTE, title };
+    });
+}
+
 /** (TICKET=cysr-1118u-chat ①) 대화 화면 머리의 한도 줄 — 작업 화면 상황판(paintBoard)과 **같은 판정**:
  *  계정 둘 이상 = accountLimitRows 그대로(계정마다 이름 + 「% · 요일 시각」) · 하나 이하 = limitLine 한 줄(이름 없음 · 전문 = limitTitle).
  *  7d 관측이 없으면 빈 목록(줄을 그리지 않음). 이름은 accountShortLabel(별명·폴더 라벨) = 이메일 0. 새 조회 0 — 작업 화면 15초 캐시를 그대로 받는다. */
@@ -278,6 +304,8 @@ export interface BoardPaintOpts {
   onApprovals?: () => void;
   /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄(accountLimitRows) — **둘 이상일 때만** 계정마다 한 줄로 그린다(하나면 종전 한 줄 그대로). */
   accounts?: readonly AcctLimitRow[];
+  /** (TICKET=cysr-1124-winusage-1224) 값이 아직 없는 계정 줄(waitingAccounts). */
+  waiting?: readonly WaitingAcct[];
   /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면(sidebarcalm.ts) — 「상황판」 머리 없음 · 0 인 수 숨김(말풍선) · 계정 사용량 = 표 한 곳. */
   calm?: boolean;
 }
@@ -490,6 +518,19 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
       o.onToggle?.();
     });
     frag.appendChild(lim);
+  }
+  for (const a of o.compact ? [] : (o.waiting ?? [])) {
+    const w = document.createElement("div");
+    w.className = "ws-board-wait";
+    w.title = a.title;
+    const nm = document.createElement("span");
+    nm.className = `ws-board-acct-name${a.master ? " master" : ""}`;
+    nm.textContent = a.plan ? `${a.name} · ${a.plan}` : a.name;
+    const note = document.createElement("span");
+    note.className = "ws-board-wait-note";
+    note.textContent = a.note;
+    w.append(nm, note);
+    frag.appendChild(w);
   }
   if (o.acctWarn && !o.compact) {
     const w = document.createElement("div");

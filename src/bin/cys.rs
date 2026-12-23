@@ -4174,7 +4174,7 @@ fn report_return_absorbed(r: &serde_json::Value, tag: &str) {
 fn absorbed_stderr_line() -> &'static str {
     "[send-key] ⚠ Return 을 보내지 않았다(흡수) — 방금 `cys send` 본문의 짝 Return 이었다면 다시 보내지 \
      마라(본문은 큐 배달이 CR 까지 제출한다). 승인·선택 창에 답하려던 것이면 `cys read-screen` 으로 창을 \
-     확인한 뒤 `cys send-key --operator … Return` 으로 보내라(깃발 없는 Return 은 창에 닿지 않는다). 단 첫기동 관문 \
+     확인한 뒤 `cys send-key --operator … Return` 으로 보내라(깃발 없는 Return 은 거절된다 · 관문을 끈 데몬·옛 데몬에서는 그 Return 이 창을 누른다). 단 첫기동 관문 \
      창(폴더신뢰·면책·신기능 안내)이면 맨 Return 을 다시 보내지 마라 — 기본 선택지가 `No, exit`(노드 종료)· \
      `Yes, try it` 이다(라벨로 확인하고 방향키로 통과 선택지에 옮긴 뒤 Return)"
 }
@@ -4198,7 +4198,7 @@ fn modal_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] (보조 안전망: 창이 떠 있는 동안 데몬은 {}초 안의 반사 Return 1회만 흡수한다 — 그래도 \
-             보내지 마라. 그보다 늦은 Return 은 거절된다(창에 답하려던 것이면 `cys read-screen` \
+             보내지 마라. 그보다 늦은 Return 은 거절된다(관문을 끈 데몬·옛 데몬에서는 창을 누른다 · 창에 답하려던 것이면 `cys read-screen` \
              으로 창을 확인한 뒤 `cys send-key --operator … Return`). 단 첫기동 관문 창(폴더신뢰·면책·신기능 안내)은 맨 Return 이 \
              `No, exit` 등 기본 선택지를 누르므로 {ttl_secs}초 안 첫 Return 을 늦어도 흡수한다)",
             absorb_reflex_secs_text(ms)
@@ -4215,7 +4215,7 @@ fn plain_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다(대상에 승인·선택 \
-             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 거절된다 · 창에 답하려면 `cys send-key --operator … Return` · 첫기동 관문 창 제외)",
+             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 거절된다 · 관문을 끈 데몬·옛 데몬에서는 창을 누른다 · 창에 답하려면 `cys send-key --operator … Return` · 첫기동 관문 창 제외)",
             absorb_reflex_secs_text(ms)
         ),
         None => format!("[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다"),

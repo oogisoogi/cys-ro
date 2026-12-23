@@ -214,6 +214,8 @@ export interface Deps {
   restoring?(): boolean;
   /** (TICKET=cysr-1118u-chat ①) 계정 한도 줄(main.ts 상황판과 같은 판정 statusboard.chatLimitRows · 작업 화면 15초 캐시) — 없으면 줄 없음 · 새 조회 0. */
   limits?(): readonly LimitView[];
+  /** 계정별 사용량 행(같은 캐시 · 새 조회 0) — 마스터의 한도 띠가 초기화권 뒤 걷히는 근거(revive). */
+  accounts?(): readonly unknown[];
   /** (TICKET=cysr-1119-s2 · CH-E · F38) 되돌리기 — 환경 변수 `CYS_CHAT_COMPAT_1118=1` 의 값(앱 시작 때 읽은 것 · 원천 = Tauri `chat_compat_env` · S3 가 `views/index.ts` 에서 배선). 없거나 던지면 꺼짐.
    *  저장 키는 두지 않는다(F38 · 쓰는 주체 0). 켜면 C(watch)·D(과정 요약)를 1.1.18 꼴로 — 그 끄기 지점은 `ChatCore.compat1118` 한 값만 본다. */
   compat1118?(): boolean;
@@ -464,6 +466,7 @@ export class ChatCore {
       changed: () => this.set({}),
       pollSoon: () => void this.poll(),
       restoring: () => this.d.restoring?.() === true,
+      accounts: () => this.d.accounts?.() ?? [],
     });
   }
 

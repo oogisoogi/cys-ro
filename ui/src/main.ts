@@ -5464,7 +5464,7 @@ function refreshSeatRows(): void {
       const p = projectActivity(roleActivity.get(paneKey(sid, sock)), nowMs, T_ACTIVITY);
       const self = seatSelf.get(`${sock}#${sid}`);
       const dotView = seatDot(p.view, surfaceWorking(sid, sock), approvalSeats.has(`${sock}#${sid}`));
-      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null);
+      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null, accountsCache);
       inp.ageSecs = stateAgeSecs(roleActivity.get(paneKey(sid, sock)), nowMs, dotView); // (cysr-1119-s7 BA5) 이 상태가 된 지
       // (cysr-1119-s7 W5) 막힌 창 머리줄 알약 — 좌석 줄 「막힘」·역할 점 ◆ 와 같은 판정(seatDot = input) · 같은 나이
       const prt = panes.get(paneKey(sid, sock));
@@ -11469,7 +11469,7 @@ async function start() {
   // 여기까지 왔으면 저장본을 읽어 본 것이다(내용이 없거나 손상이어도 '읽었다'는 사실은 같다) —
   // 이제부터의 저장은 사용자의 배치를 덮는 것이 아니라 그 배치를 갱신하는 것이다.
   layoutLoaded = true;
-  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000) }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
+  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000), accounts: () => accountsCache }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
   for (const ws of workspaces) ws.socket = ws.socket ?? undefined; // 하위호환 마이그레이션(기본 데몬)
   // socket 1:1 수렴 + id 중복 제거(중복 탭 증식 차단) — 복원 적재 직후 단일 게이트.
   workspaces = normalizeWorkspaces(workspaces);

@@ -65,18 +65,21 @@ export const LIMIT_LOGIN_BANDS = true;
 export const AUTH_RULES: readonly string[] = ["not_logged_in", "auth_401", "token_expired", "login_required"];
 /** 사건 근거 창 = 데몬 AUTH_INTERLOCK_WINDOW_SECS(300초)와 같은 값. */
 export const STALL_EVENT_MS = 300_000;
-/** 한도 수치가 이보다 낡았으면(또는 나이 모름) 한도 판정 안 함 = usagebar USAGE_STALE_SECS(30분 · 거짓 띠 0). */
+/** 한도 수치가 이보다 낡았으면(또는 나이 모름) 한도 판정 안 함 = usagebar USAGE_STALE_SECS(30분 · 거짓 띠 0) — 예외 = 리셋이 앞에 있는 100%(usageLimit). */
 export const LIMIT_STALE_SECS = 1800;
 
 export type Stall = { why: "limit"; resetsAt: number | null } | { why: "login"; rule: string } | null;
 
 /** 좌석 행 `usage`(accounts.rs seat_usage_wire) → 한도 읽기(순수 · 시각 ms). limited = 100% 이상 창이 있고 리셋 전(리셋 = 그 창들 중 가장 늦은 것 · 모름 = null)
- *  · fresh = 신선한 수치가 있으나 한도 아님 · none = 수치 없음·낡음·나이 모름(판정 안 함). */
+ *  · fresh = 신선한 수치가 있으나 한도 아님 · none = 수치 없음·낡음·나이 모름(판정 안 함).
+ *  ★(TICKET=cysr-1125-seamfix-1224) 한도에 걸린 좌석은 새 응답이 없어 나이가 계속 는다 — 리셋 시각이 앞에 있는 100% 는 나이와 상관없이 한도다(한 리셋 안에서 사용률은 줄지 않는다).
+ *   예외 둘: ① 그 계정의 더 새 값(newer)이 100 아래 = 초기화권을 썼다 → 그 창은 한도가 아니다 ② 로그인을 바꾼 좌석(rate_in_use=false)의 값은 옛 계정 것 → 종전대로 30분까지만. */
 export type LimitRead = { state: "limited"; resetsAt: number | null } | { state: "fresh" } | { state: "none" };
-export function usageLimit(usage: unknown, nowMs: number): LimitRead {
-  const u = usage as { rate?: unknown; rate_age_secs?: unknown } | null | undefined;
+export function usageLimit(usage: unknown, nowMs: number, newer: readonly unknown[] = []): LimitRead {
+  const u = usage as { rate?: unknown; rate_age_secs?: unknown; rate_in_use?: unknown } | null | undefined;
   const age = u?.rate_age_secs;
-  if (!u || !Array.isArray(u.rate) || typeof age !== "number" || !Number.isFinite(age) || age > LIMIT_STALE_SECS) return { state: "none" };
+  if (!u || !Array.isArray(u.rate) || typeof age !== "number" || !Number.isFinite(age)) return { state: "none" };
+  const stale = age > LIMIT_STALE_SECS;
   let hit = false;
   let any = false;
   let resetsAt: number | null = null;
@@ -86,14 +89,40 @@ export function usageLimit(usage: unknown, nowMs: number): LimitRead {
     if (!r || typeof r.used_pct !== "number" || !Number.isFinite(r.used_pct)) continue;
     const at = typeof r.resets_at === "number" && Number.isFinite(r.resets_at) ? r.resets_at * 1000 : null;
     if (at !== null && at <= nowMs) continue; // 이미 리셋된 창 = 지금 값이 아니다
+    if (stale && (r.used_pct < 100 || at === null || u.rate_in_use === false)) continue; // 낡은 값 가운데 아직 참인 것 = 리셋이 앞에 있는 100%
     any = true;
-    if (r.used_pct < 100) continue;
+    if (r.used_pct < 100 || droppedBelow(newer, (r as { label?: unknown }).label)) continue;
     hit = true;
     if (at === null) unknownReset = true;
     else if (resetsAt === null || at > resetsAt) resetsAt = at;
   }
   if (hit) return { state: "limited", resetsAt: unknownReset ? null : resetsAt };
   return any ? { state: "fresh" } : { state: "none" };
+}
+
+/** 더 새 값에서 같은 이름의 창이 100 아래인가. */
+function droppedBelow(newer: readonly unknown[], label: unknown): boolean {
+  return typeof label === "string" && newer.some((x) => {
+    const w = x as { label?: unknown; used_pct?: unknown } | null;
+    return !!w && w.label === label && typeof w.used_pct === "number" && w.used_pct < 100;
+  });
+}
+
+/** 좌석 행(surface.list · org.status) + 계정별 사용량(usage_accounts_all · 이미 받는 15초 캐시) → 한도 읽기(순수). 계정은 좌석 행의 `account` 가 확정(known)일 때만 맞춘다 —
+ *  다른 계정의 새 값으로 띠를 걷지 않는다. 그 계정의 값이 이 좌석의 값보다 **뒤에** 잰 것일 때만 「더 새 값」 이다. */
+export function seatLimit(row: unknown, accounts: readonly unknown[], nowMs: number): LimitRead {
+  const r = row as { usage?: { rate_observed_at?: unknown } | null; account?: { provider?: unknown; account_id?: unknown; state?: unknown } | null } | null | undefined;
+  const a = r?.account;
+  const seen = r?.usage?.rate_observed_at;
+  let newer: readonly unknown[] = [];
+  if (a && a.state === "known" && typeof a.account_id === "string" && typeof seen === "number") {
+    const mine = accounts.find((x) => {
+      const v = x as { provider?: unknown; account_id?: unknown } | null;
+      return !!v && v.provider === a.provider && v.account_id === a.account_id;
+    }) as { updated_at?: unknown; rate?: unknown } | undefined;
+    if (mine && typeof mine.updated_at === "number" && mine.updated_at > seen && Array.isArray(mine.rate)) newer = mine.rate;
+  }
+  return usageLimit(r?.usage, nowMs, newer);
 }
 
 /** 까닭 하나 고르기(순수) — 로그인 > 한도(로그인은 리셋으로 안 풀림) · 한도 1차 근거 = 수치 · rate_limited 사건은 수치가 없을 때만(리셋 모름). */

@@ -4,6 +4,7 @@
 // 「옛 사람 입력줄 바이트 변화 0」 = 다시 켜기 동안 기존 좌석에 쓰는 호출(chat_send·send_input·send_text·send_key) 계수 0 — PTY 쓰기는 이 호출로만 난다.
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
+import { seatInputOf } from "../seatrows";
 import { ReviveBook, GONE_KEY, SEEN_KEY, type ReviveDeps } from "./revive";
 import { masterRowOf, sendGate, ownLastHumanInput, type MasterRow } from "./judge/gate";
 import {
@@ -28,6 +29,7 @@ import {
   STALL_EVENT_MS,
   pickStall,
   resetClock,
+  seatLimit,
   usageLimit,
   type ReviveFacts,
 } from "./judge/revive";
@@ -69,6 +71,8 @@ class Env {
   calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
   tracked: Array<[string, number]> = [];
   hold = 0;
+  /** 계정별 사용량 행(main.ts accountsCache 대역) */
+  accounts: unknown[] = [];
   views: string[] = [];
   focused: number[] = [];
   hints: Array<string | null> = [];
@@ -105,6 +109,7 @@ class Env {
       workHint: (t) => void this.hints.push(t),
       openHelp: () => void this.helps++,
       changed: () => void this.changes++,
+      accounts: () => this.accounts,
     };
     this.book = new ReviveBook(d);
   }
@@ -909,11 +914,12 @@ describe("BA1 멈춘 까닭 — 진리표(judge/revive · 순수)", () => {
   const lim = (pct: number, r: number | null, age: number | null = 10) => usageLimit(use(pct, r, age), T);
   const login = { rule: "not_logged_in", at: T - 1000 };
 
-  it("한도 읽기 — 100%∧리셋 미래 = limited · 리셋 지남 = 아님 · 99% = 아님 · 30분 넘게 낡음/나이 모름 = 판정 안 함", () => {
+  it("한도 읽기 — 100%∧리셋 미래 = limited(나이 무관) · 리셋 지남 = 아님 · 99% = 아님 · 리셋을 모르는 채 30분 넘게 낡음/나이 모름 = 판정 안 함", () => {
     expect(lim(100, T + 3_600_000)).toEqual({ state: "limited", resetsAt: T + 3_600_000 });
     expect(lim(100, T - 1)).toEqual({ state: "fresh" }); // 5h 는 이미 리셋 · 7d 40% 만 남음
     expect(lim(99, T + 3_600_000)).toEqual({ state: "fresh" });
-    expect(lim(100, T + 3_600_000, LIMIT_STALE_SECS + 1)).toEqual({ state: "none" }); // 거짓 띠 0
+    expect(lim(100, null, LIMIT_STALE_SECS + 1)).toEqual({ state: "none" }); // 언제 풀리는지 모르는 낡은 값 = 거짓 띠 0
+    expect(lim(99, T + 3_600_000, LIMIT_STALE_SECS + 1)).toEqual({ state: "none" });
     expect(lim(100, T + 3_600_000, LIMIT_STALE_SECS)).toEqual({ state: "limited", resetsAt: T + 3_600_000 }); // 문턱 = 30분 포함
     expect(lim(100, T + 3_600_000, null)).toEqual({ state: "none" });
     expect(usageLimit(null, T)).toEqual({ state: "none" });
@@ -921,6 +927,50 @@ describe("BA1 멈춘 까닭 — 진리표(judge/revive · 순수)", () => {
     expect(lim(100, null)).toEqual({ state: "limited", resetsAt: null }); // 리셋 모름
     // 둘 다 100% = 늦은 리셋(그때까지 못 움직임)
     expect(usageLimit({ rate: [{ used_pct: 100, resets_at: (T + 3_600_000) / 1000 }, { used_pct: 100, resets_at: (T + 2 * 86_400_000) / 1000 }], rate_age_secs: 1 }, T)).toEqual({ state: "limited", resetsAt: T + 2 * 86_400_000 });
+  });
+
+  // (TICKET=cysr-1125-seamfix-1224 · 고침 2) 한도에 걸린 좌석은 새 응답이 없어 값의 나이가 계속 는다 — 리셋이 앞에 있으면 나이와 상관없이 한도다.
+  describe("한도에 걸려 멈춘 좌석 — 나이 · 초기화권 · 다른 계정", () => {
+    const H = 3_600_000;
+    const seat = (agoSecs: number, over: { reset?: number; pct?: number; in_use?: boolean | null; account?: unknown } = {}) => ({
+      usage: {
+        rate: [{ label: "5h", used_pct: over.pct ?? 100, resets_at: (T + (over.reset ?? 3 * H)) / 1000 }],
+        rate_age_secs: agoSecs, rate_observed_at: T / 1000 - agoSecs, rate_in_use: "in_use" in over ? over.in_use : true,
+      },
+      account: "account" in over ? over.account : { provider: "claude", agent: "claude", account_id: "u-a", profile: "~/.claude", state: "known" },
+    });
+    const acct = (id: string, agoSecs: number, pct: number, over: Record<string, unknown> = {}) => ({ provider: "claude", account_id: id, updated_at: T / 1000 - agoSecs, rate: [{ label: "5h", used_pct: pct, resets_at: (T + 4 * H) / 1000 }], ...over });
+    const limited = { state: "limited", resetsAt: T + 3 * H };
+    it("10분 · 31분 · 2시간 = 띠 · 리셋이 지나면 걷힘", () => {
+      for (const ago of [600, 1860, 7200]) expect([ago, seatLimit(seat(ago), [], T)]).toEqual([ago, limited]);
+      expect(seatLimit(seat(7200, { reset: -1 }), [], T).state).not.toBe("limited");
+      expect(seatLimit(seat(7200, { reset: 0 }), [], T).state).not.toBe("limited");
+    });
+    it("초기화권 뒤 — 같은 계정의 더 새 값이 100 아래면 걷힘 · 더 새 값도 100 이면 그대로 · 더 옛 값은 안 봄", () => {
+      for (const ago of [600, 7200]) {
+        expect([ago, seatLimit(seat(ago), [acct("u-a", 60, 3)], T)]).toEqual([ago, { state: "fresh" }]);
+        expect([ago, seatLimit(seat(ago), [acct("u-a", 60, 100)], T)]).toEqual([ago, limited]);
+        expect([ago, seatLimit(seat(ago), [acct("u-a", ago + 1, 97)], T)]).toEqual([ago, limited]);
+      }
+    });
+    it("다른 계정 · 다른 회사 · 다른 창 · 모르는 계정의 새 값에 속지 않는다", () => {
+      const others = [acct("u-b", 60, 3), acct("u-a", 60, 3, { provider: "codex" }), acct("u-a", 60, 100, { rate: [{ label: "7d", used_pct: 3, resets_at: (T + 9 * H) / 1000 }] }), acct("u-a", 60, 3, { updated_at: null }), null, 7];
+      expect(seatLimit(seat(7200), others, T)).toEqual(limited);
+      for (const account of [null, undefined, { provider: "claude", account_id: null, state: "pending" }, { provider: "claude", account_id: "u-a", state: "mismatch" }]) {
+        expect(seatLimit(seat(7200, { account }), [acct("u-a", 60, 3)], T)).toEqual(limited);
+      }
+    });
+    it("로그인을 다른 계정으로 바꾼 좌석의 옛 값은 30분까지만(그 뒤는 지금 계정의 사실이 아니다)", () => {
+      expect(seatLimit(seat(600, { in_use: false }), [], T)).toEqual(limited);
+      expect(seatLimit(seat(1860, { in_use: false }), [], T)).toEqual({ state: "none" });
+      expect(seatLimit(seat(7200, { in_use: null }), [], T)).toEqual(limited); // 모름 = 바뀌었다는 근거 없음
+    });
+    it("좌석 줄도 같은 판정 — 2시간 전 멈춤 = 「한도 · 시각」 · 초기화권 뒤 = 없음", () => {
+      const tag = (accounts: unknown[]) => seatInputOf(1, { ...seat(7200), role: "worker", exited: false }, null, undefined, false, false, null, accounts).stall?.limit ?? null;
+      expect(tag([])).toBe(`한도 · ${resetClock(T + 3 * H, T)}`);
+      expect(tag([acct("u-a", 60, 3)])).toBe(null);
+      expect(tag([acct("u-b", 60, 3)])).toBe(`한도 · ${resetClock(T + 3 * H, T)}`);
+    });
   });
 
   it("까닭 고르기 — 로그인 300초 안/밖 · 로그인 > 한도 · rate_limited 사건은 수치가 없을 때만", () => {
@@ -1014,11 +1064,16 @@ describe("BA1 멈춘 까닭 — 장부(대역 데몬 · org.status usage · heal
     e.observe();
     expect(e.band()?.key).toBe("idle");
   });
-  it("알고 남긴 것(ADV D-05) — 한도로 멈춘 마스터는 수치 갱신이 끊겨 30분 뒤 판정 안 함 → 조용함 띠로 돌아감(값으로 고정 · 고치지 않음)", () => {
+  it("(1.1.25 고침 2 · 종전 ADV D-05) 한도로 멈춘 마스터는 수치 갱신이 끊겨도 리셋까지 한도 띠 · 그 계정의 더 새 값이 100 아래면 조용함 띠", () => {
     const e = new Env(withUsage(100, 3 * 3_600_000, LIMIT_STALE_SECS + 1));
+    e.rows[0].account = { provider: "claude", account_id: "u-a", state: "known" };
     e.observe();
     e.emit("master.idle", 5, { role: "master" });
+    expect(e.band()?.key).toBe("limited");
+    e.accounts = [{ provider: "claude", account_id: "u-a", updated_at: e.now / 1000, rate: [{ label: "5h", used_pct: 2 }] }];
     expect(e.band()?.key).toBe("idle");
+    e.accounts = [{ provider: "claude", account_id: "u-b", updated_at: e.now / 1000, rate: [{ label: "5h", used_pct: 2 }] }];
+    expect(e.band()?.key).toBe("limited");
   });
   it("health.alert 로그인 룰(마스터 좌석) → 로그인 띠 · 300초 뒤 사라짐 · 다른 좌석·다른 룰 = 무관", async () => {
     const e = new Env(base);

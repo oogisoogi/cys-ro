@@ -61,13 +61,21 @@ export const RESTORED = "restored";
 export const HELD_MAX_AGE_MS = 600_000;
 /** (1.1.21 B안 · master#8a44f2aa · 통합 codex K 4R 남은 ①) 10분 넘은 말 「(N분 전에 쓰신 말)」 자동 보냄(K-2) — **끔**(늘 사람 클릭 = K 이전 동작).
  *  켜면 쓰기 직전 대기 중 기록 reset 을 보고도 옛 offset·연속 시각으로 재검사를 통과해, 남의 입력을 확인 못 한 오래된 말이 저절로 갈 길이 남는다
- *  (r4 ① · core.ts deliver aged 갈래). 길은 코드에 남김(시험이 Deps.agedAutoSend=true 로 고정) · 다시 켜기 = 다음 판에서 그 경합을 닫은 뒤. */
+ *  (r4 ① · core.ts deliver aged 갈래). ★1.1.25(㉯)에서 그 경합을 닫았다(신호가 온 순간 근거를 거둠 · 쓰기 바로 앞에서 안 읽은 것 0 확인 · k2aged1125.test.ts).
+ *  켜기는 codex 와 독립 검증 뒤 이 값 한 줄(master#fc6b093d). */
 export const AGED_AUTO_SEND: boolean = false;
 export const STALE = "stale";
 /** (K-1) 10분 넘어 사람 클릭을 기다리는 말의 안내 — 첫 마디 = 「아직 안 보냈어요」(11-26 윈 제보 「보냈다고 여김」). */
 export const STALE_NOTE = "아직 안 보냈어요 · 오래 기다린 말이라 보낼지 여쭤요 — 「이 말 보내기」를 누르면 지금 보내요.";
 /** (TICKET=cysr-1121-ui K R1) 「보내지 않기」를 저장소에 남기지 못했을 때 — 말을 지우지 않는다(다시 켜면 RESTORED 로 되살아나는 길 막음). */
 export const DISCARD_FAILED_NOTE = "거두지 못했어요 — 앱 저장소에 쓸 수 없어요. 잠시 뒤 다시 눌러 주세요.";
+/** (1.1.25 ㉯) 10분 넘은 말이 마스터가 쉬기를 기다리는 중 — 저절로 나간다(누를 것 없음). 새 말은 이 말을 앞질러 간다. */
+export const AGED_REST = "aged_rest";
+export const AGED_REST_NOTE = "오래 기다린 말이에요 — 마스터가 답을 마치고 쉬면 저절로 보낼게요. 지금 보내시려면 「이 말 보내기」, 그만두시려면 「보내지 않기」를 눌러 주세요.";
+/** (1.1.25 ㉯) 보내기 바로 앞에서 세션 기록에 아직 안 읽은 것이 남아 있었다 — 다음 조회에 다시 본다(연속 AGED_RECHECK_MAX 회면 누르기). */
+export const AGED_RECHECK = "aged_recheck";
+export const AGED_RECHECK_NOTE = "오래 기다린 말이라 마스터 기록을 한 번 더 살펴보고 있어요 — 확인되면 저절로 보낼게요.";
+export const AGED_RECHECK_MAX = 3;
 /** (K-2) 10분 넘게 기다렸다가 자동으로 나가는 말 앞에 붙이는 표지 — 마스터와 사람 모두 「옛 말」임을 안다. */
 export function agedPrefix(ageMs: number): string {
   return `(${Math.max(1, Math.floor(ageMs / 60_000))}분 전에 쓰신 말) `;
@@ -110,6 +118,10 @@ export function shownNote(msgs: readonly Msg[], m: Msg): string | undefined {
   return m.note;
 }
 /** 문턱이 열리면 자동으로 나갈 붙잡은 말. */
+/** (1.1.25 ㉯) 「이 말 보내기」 를 누를 수 있는가 — 눌러야만 나가는 말 + 마스터가 쉬기를 기다리는 말(오래 바쁜 마스터에게 지금 보내고 싶을 때). */
+export function canSendNow(m: Msg): boolean {
+  return needsClick(m) || (m.step === "held" && m.code === AGED_REST);
+}
 function autoHeld(m: Msg): boolean {
   return m.step === "held" && !needsClick(m);
 }
@@ -387,6 +399,8 @@ export class ChatCore {
   /** (TICKET=cysr-1121-ui-kfix2 ①) 기록을 끊김 없이 이어 읽어 온 구간의 시작(이 기기 시각 · 시작점 조회가 끝난 때) — 시작점을 파일 끝으로 다시 잡음(첫 결속·none→ok·reset·rebind·세션 바뀜)·
    *  큰 줄 건너뜀(skipped_bytes) 때 새로 시작하고, 시작점이 없는 동안은 null. 이 시각보다 앞서 받아들인 말만 「그 뒤 남의 차례를 빠짐없이 봤다」고 말할 수 있다. */
   private contSince: number | null = null;
+  /** (1.1.25 ㉯) 보내기 바로 앞 확인이 「아직 안 읽은 것 있음」 으로 끝난 연속 횟수(말 id → 횟수). */
+  private agedRechecks = new Map<string, number>();
   /** (kfix ①) 지금 도는 기록 읽기가 끝나면 풀리는 약속(겹친 계기는 readAgain 으로 한 번 더 · 기다릴 수 있게). */
   private readDone: Promise<void> | null = null;
 
@@ -998,7 +1012,8 @@ export class ChatCore {
       return;
     }
     // 앞 말을 쓰는 중이거나 **앞서 붙잡힌(자동으로 나갈) 말이 있으면** 이 말은 그 뒤에 줄 선다 — 사람 지시의 앞뒤가 뒤집히지 않게(VERIFY 지적 1).
-    const behind = this.writing || this.s.msgs.some(autoHeld);
+    //   ★(1.1.25 ㉯) 단 마스터가 쉬기를 기다리는 10분 넘은 말은 새 말을 막지 않는다 — 바쁜 마스터에게 급히 하는 말(「멈춰」)이 옛 말 뒤에 서면 안 된다.
+    const behind = this.writing || this.nextHeld(this.s.master) !== undefined;
     const msg: Msg = behind
       ? { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: AFTER_PREV, note: "앞 말이 전해진 뒤 이어서 보낼게요 — 그대로 두시면 돼요.", thread: [], replies: [], ...this.holdBase() }
       : { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "sending", thread: [], replies: [], ...this.holdBase() };
@@ -1013,9 +1028,25 @@ export class ChatCore {
     if (this.writing) return;
     if (this.watchOnly) return; // (s79 · codex 1R major) 앞 말 전달 중에 작업 화면으로 옮겼으면 다음 붙잡은 말은 대화 화면으로 돌아온 뒤에(사람이 마스터 창에 칠 수 있음)
     this.markStale();
-    const first = this.s.msgs.find(autoHeld);
+    const first = this.nextHeld(this.s.master);
     if (!first || (first.notBefore !== undefined && this.d.now() < first.notBefore)) return;
     await this.deliver(first.id);
+  }
+
+  /** (1.1.25 ㉯) 이 말이 「마스터가 쉬는 때」 를 기다리는가 — 10분 넘은 자동 말 ∧ 마스터가 답하는 중. 끔이면 늘 아니오(10분 넘은 말은 누르기). */
+  private waitsForRest(m: Msg, master: MasterRow | null | undefined): boolean {
+    return (this.d.agedAutoSend ?? AGED_AUTO_SEND) && master?.working === true && this.d.now() - m.createdAt > HELD_MAX_AGE_MS;
+  }
+
+  /** 다음에 문턱에 걸 붙잡은 말 = 가장 오래된 자동 말. 마스터가 쉬기를 기다리는 말은 건너뛴다(뒤 말을 막지 않음). */
+  private nextHeld(master: MasterRow | null | undefined): Msg | undefined {
+    return this.s.msgs.find((m) => autoHeld(m) && !this.waitsForRest(m, master));
+  }
+
+  /** (1.1.25 ㉯) 보내기 바로 앞(이 판정과 쓰기 사이에 기다림 없음) — 세션 기록에 아직 모르는 것이 남았는가.
+   *  읽는 중 · 미뤄 둔 읽기·되감김·결속 바뀜 · 사건이 알려 준 길이보다 덜 읽음. */
+  private recordUnread(): boolean {
+    return this.reading || this.readAgain || this.resetWanted || this.rebindWanted || this.offset === null || (this.lastEventSize !== null && this.offset < this.lastEventSize);
   }
 
   /** (K-2) 10분 넘은 말이라도 자동으로 보내도 되는가 — 받아들일 때의 좌석과 같고, 그 뒤 그 좌석에 다른 길 사람 입력이 없었다(마지막 관측 기준).
@@ -1065,8 +1096,9 @@ export class ChatCore {
   private markStale(): void {
     const now = this.d.now();
     const stale = (m: Msg) => autoHeld(m) && now - m.createdAt > HELD_MAX_AGE_MS && !this.agedAutoOk(m, this.s.master);
-    if (!this.s.msgs.some(stale)) return;
-    this.putMsgs(this.s.msgs.map((m) => (stale(m) ? { ...m, code: STALE, notBefore: undefined, note: STALE_NOTE } : m)));
+    const rest = (m: Msg) => autoHeld(m) && m.code !== AGED_REST && !stale(m) && this.waitsForRest(m, this.s.master);
+    if (!this.s.msgs.some((m) => stale(m) || rest(m))) return;
+    this.putMsgs(this.s.msgs.map((m) => (stale(m) ? { ...m, code: STALE, notBefore: undefined, note: STALE_NOTE } : rest(m) ? { ...m, code: AGED_REST, notBefore: undefined, note: AGED_REST_NOTE, slowHolds: undefined } : m)));
   }
 
   /** (K-2) 사람이 붙잡은 말을 거둔다(「보내지 않기」) — 붙잡은 말(자동·클릭 대기 모두)만 · 쓰기 0 · 저장소에서도 지움. 같은 id 가 둘 이상이면 고르지 않는다. */
@@ -1094,7 +1126,7 @@ export class ChatCore {
     const hits = this.s.msgs.filter((x) => x.id === id);
     if (hits.length !== 1) return; // 같은 id 가 둘 이상이면 고르지 않는다
     const m = hits[0];
-    if (!needsClick(m)) return;
+    if (!canSendNow(m)) return;
     if (m.code === DUP && dupPending(this.s.msgs, m.text, m.id)) {
       this.set({ notice: dupByUnsure(this.s.msgs, m.text, m.id) ? DUP_UNSURE_NOTICE : "같은 말이 아직 확인 중이에요 — 앞 말이 끝나면 보낼 수 있어요." }); // 불명·확인 중인 앞 말이 있는 동안은 사람 클릭으로도 다시 보내지 않는다
       return;
@@ -1169,6 +1201,15 @@ export class ChatCore {
         this.patchMsg(id, { step: "held", code: g.code, note: g.msg, slowHolds: undefined });
         return;
       }
+      // (1.1.25 ㉯) 10분 넘은 말은 마스터가 쉬는 때만 — 재조회 값으로 다시 잰다.
+      const cur0 = this.s.msgs.find((x) => x.id === id);
+      if (cur0 && this.waitsForRest(cur0, fresh.master)) {
+        this.patchMsg(id, { step: "held", sentAt: null, code: AGED_REST, note: AGED_REST_NOTE, notBefore: undefined, slowHolds: undefined });
+        return;
+      }
+      // (1.1.25 ㉯) 재조회를 기다리는 사이 기록에만 보이는 남의 입력(폰 원격 등)이 들어왔을 수 있다 → 한 번 더 끝까지 읽는다(로컬 읽기 · 첫 확인이 된 말만).
+      //   읽는 시간은 관측 나이에 든다 — 오래 걸리면 아래 status_stale 이 막는다.
+      const agedSettled2 = agedSettled && cur0 !== undefined && (this.d.agedAutoSend ?? AGED_AUTO_SEND) ? await this.readSettled(cur0.createdAt) : false;
       // (s79 · 독립 검증 V3) 재조회를 기다리는 사이 작업 화면으로 옮겼으면 쓰지 않는다 — 작업 화면에선 사람이 마스터 창에 직접 칠 수 있다(쓰기 0).
       //   대화 화면으로 돌아오면 poll 이 다시 문턱에 건다.
       if (!this.onChatScreen()) {
@@ -1185,7 +1226,16 @@ export class ChatCore {
         //   ★(K-2 · master 10:2x) 단 받아들인 뒤 같은 좌석에 다른 길 사람 입력이 없었으면(재조회 값으로 다시 잼) 「(N분 전에 쓰신 말)」 표지를 붙여 보낸다.
         //   ★(K R1) 표지는 매 시도 **원문**에서 한 번만 만든다(msg.text 는 바꾸지 않음 · 보낸 글 = sentText · 짝짓기만 sentText 로).
         const pre = composeOutbound(agedPrefix(age) + msg.text);
-        if (!agedSettled || !this.continuousSince(msg.createdAt) || !this.agedAutoOk(msg, m) || !pre.ok) { // (kfix2 ①) 확인 뒤 재조회 사이에 시작점이 다시 잡혔어도 클릭
+        // ★(1.1.25 ㉯) 근거(끊김 없음 · 남의 입력 없음)는 그대로인데 아직 안 읽은 것이 남았을 뿐 → 다음 조회에 다시 본다(연속 상한까지).
+        const unread = this.recordUnread();
+        const rechecks = (this.agedRechecks.get(id) ?? 0) + 1;
+        if (agedSettled && agedSettled2 && unread && this.continuousSince(msg.createdAt) && this.agedAutoOk(msg, m) && rechecks < AGED_RECHECK_MAX) {
+          this.agedRechecks.set(id, rechecks);
+          this.patchMsg(id, { step: "held", sentAt: null, code: AGED_RECHECK, note: AGED_RECHECK_NOTE, notBefore: undefined });
+          return;
+        }
+        this.agedRechecks.delete(id);
+        if (!agedSettled || !agedSettled2 || unread || !this.continuousSince(msg.createdAt) || !this.agedAutoOk(msg, m) || !pre.ok) { // (kfix2 ①) 확인 뒤 재조회 사이에 시작점이 다시 잡혔어도 클릭
           this.patchMsg(id, { step: "held", code: STALE, notBefore: undefined, note: STALE_NOTE });
           return;
         }
@@ -1313,7 +1363,7 @@ export class ChatCore {
       this.applyFresh(fresh);
       this.reviewSlowHeld(fresh);
       this.markStale();
-      const held = this.s.msgs.find(autoHeld);
+      const held = this.nextHeld(fresh.master);
       if (!this.watchOnly && held && (held.notBefore === undefined || this.d.now() >= held.notBefore) && this.gateOf(fresh).ok) heldId = held.id;
     } finally {
       this.polling = false;
@@ -1355,7 +1405,7 @@ export class ChatCore {
       else if (this.pendingFile && this.d.now() >= this.pendingNextAt) void this.readTranscript("poll"); // (검증 고침3 N5) 파일 아직 없음 — 문이 지났으면 스스로 한 번 묻는다(되돌리기 켬은 pendingFile 0 = 1.1.18 그대로) // (1.1.19 · 검증 V4·V5) 놓친 사건·Tauri 쪽에서 사라진 watch 를 되찾는 안전망 — tail = RPC 0(없어졌으면 not_watching → 1.1.18 길)
       const now = this.d.now();
       this.markStale();
-      const held = this.s.msgs.find(autoHeld); // 가장 오래된 자동 말 하나 — 쉼 중이면 이번 틱은 아무것도 안 보냄
+      const held = this.nextHeld(fresh.master); // 가장 오래된 자동 말 하나(쉬기를 기다리는 10분 넘은 말은 건너뜀) — 쉼 중이면 이번 틱은 아무것도 안 보냄
       if (!this.watchOnly && held && (held.notBefore === undefined || now >= held.notBefore) && this.gateOf(fresh).ok) heldId = held.id; // (s79 조각 9) 작업 화면에서 살피는 중엔 보내지 않음
     } finally {
       this.polling = false;
@@ -1527,6 +1577,8 @@ export class ChatCore {
   async readTranscript(reason: ReadReason = "poll"): Promise<void> {
     if (reason === "reset") this.resetWanted = true;
     if (reason === "rebind") this.rebindWanted = true;
+    // ★(1.1.25 ㉯ · 1.1.21 codex K 4R ①) 처리는 읽기 잠금 뒤로 미뤄져도 「끊김 없이 읽어 왔다」 는 근거는 신호가 온 이 순간 거둔다.
+    if (reason === "reset" || reason === "rebind") this.contSince = null;
     if (this.reading) {
       this.readAgain = true; // (조각 3 · 하네스 seed 49) 읽는 중에 온 계기(활동 바뀜 등)를 버리지 않는다 — 끝난 뒤 1회 더
       return;

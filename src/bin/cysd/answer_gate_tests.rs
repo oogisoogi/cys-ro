@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const BASH: &str = include_str!("testdata/answer_gate/claude_bash.txt");
 const ASK: &str = include_str!("testdata/answer_gate/claude_ask.txt");
 const TRUST: &str = include_str!("testdata/answer_gate/claude_trust.txt");
-/// 폴더 신뢰 창(2.1.280 · 첫기동 관문 목록이 이름으로 아는 꼴). 2.1.356 의 새 질문 `Trust this folder?`(위 TRUST)는 1.1.24 cysr-1124-modalread-1223 이 목록에 넣는다.
+/// 폴더 신뢰 창(2.1.280 · 첫기동 관문 목록이 이름으로 아는 옛 꼴). 2.1.356 의 새 질문 `Trust this folder?` = 위 TRUST.
 const TRUST_KNOWN: &[u8] = include_bytes!("testdata/claude_2_1_280_folder_trust.raw");
 const WRITE: &str = include_str!("testdata/answer_gate/claude_write.txt");
 const PLAN: &str = include_str!("testdata/answer_gate/claude_plan.txt");
@@ -519,30 +519,32 @@ fn r6_screens_without_a_dialog_are_untouched() {
     }
 }
 
-/// 대화 본문이 창의 확인·취소 문구를 말할 뿐인 보통 화면 = 창이 아니다(빈 입력칸 · 쓰다 만 글이 있는 입력칸 · 일하는 중 · codex).
+/// 대화 본문이 창의 안내 줄(claude 2.1.356 · codex 허락 창)을 말할 뿐인 보통 화면 = 창이 아니다(빈 입력칸 · 쓰다 만 글이 있는 입력칸 · 일하는 중 · codex).
 #[test]
 fn r6_a_chat_body_that_mentions_the_footer_is_not_a_dialog() {
     let fx = fx("r6foot");
     let _c = cast(&fx);
-    let say = "⏺ 창 맨 아래에는 Enter to confirm · Esc to cancel 이라고 적혀 있습니다.";
-    let ko = |draft: &str| {
-        let (scr, cur) = composer(draft);
-        (scr.replace("⏺ 끝났습니다.", say), Some(cur))
-    };
     let mut bad = Vec::new();
-    for (name, agent, (scr, cur)) in [
-        ("빈 입력칸", "claude", ko("")),
-        ("쓰다 만 글이 있는 입력칸", "claude", ko("다음 작업")),
-        ("일하는 중", "claude", (format!("{say}\n\n✻ Working… (3s · esc to interrupt)\n\n{RULE}\n❯ \n{RULE}\n"), Some((6, 3)))),
-        ("codex 대기", "codex", (CODEX_READY.replace("• I’ll run that exact command.", "• 창 아래에 Enter to confirm · Esc to cancel 이라고 적혀 있습니다."), Some((37, 3)))),
-    ] {
-        assert!(scr.contains("Enter to confirm"), "{name}: 전제");
-        let t = fx.seat("worker-1", agent, T);
-        paint_at(&t, &scr, cur);
-        let r = fx.key(W, &t, "Down");
-        let got = fx.bytes(&t);
-        if r["ok"] != json!(true) || got != b"\x1b[B" {
-            bad.push(format!("{name}: 바이트 {got:?} · {}", r["error"]["code"]));
+    for foot in ["enter to confirm · esc to cancel", "enter to select · ↑/↓ to navigate · esc to cancel"] {
+        let say = format!("⏺ 창 맨 아래에는 이렇게 적혀 있습니다.\n  {foot}");
+        let ko = |draft: &str| {
+            let (scr, (r, c)) = composer(draft);
+            (scr.replace("⏺ 끝났습니다.", &say), Some((r + 1, c)))
+        };
+        for (name, agent, (scr, cur)) in [
+            ("빈 입력칸", "claude", ko("")),
+            ("쓰다 만 글이 있는 입력칸", "claude", ko("다음 작업")),
+            ("일하는 중", "claude", (format!("{say}\n\n✻ Working… (3s · esc to interrupt)\n\n{RULE}\n❯ \n{RULE}\n"), Some((7, 3)))),
+            ("codex 대기", "codex", (CODEX_READY.replace("• I’ll run that exact command.", &format!("• 창 아래에 {foot} 이라고 적혀 있습니다.")), Some((37, 3)))),
+        ] {
+            assert!(scr.contains(foot), "{name}: 전제");
+            let t = fx.seat("worker-1", agent, T);
+            paint_at(&t, &scr, cur);
+            let r = fx.key(W, &t, "Down");
+            let got = fx.bytes(&t);
+            if r["ok"] != json!(true) || got != b"\x1b[B" {
+                bad.push(format!("{foot} · {name}: 바이트 {got:?} · {}", r["error"]["code"]));
+            }
         }
     }
     assert!(bad.is_empty(), "보통 화면을 창으로 읽었다 {} 건\n{}", bad.len(), bad.join("\n"));
@@ -724,6 +726,12 @@ fn r9_r21_the_creator_passes_only_the_boot_trust_dialog() {
         paint(&t, "");
         t.parser.lock().unwrap().process(TRUST_KNOWN);
     };
+    paint(&t, TRUST);
+    for (key, want) in [("Down", &b"\x1b[B"[..]), ("Return", b"\r")] {
+        let r = fx.rpc(me, "surface.send_key", json!({"surface_id": t.id, "key": key, "authoritative": true}));
+        assert_eq!(r["ok"], json!(true), "2.1.356 신뢰 창 · {key}: {r}");
+        assert_eq!(fx.bytes(&t), want, "{key}");
+    }
     trust();
     for (key, want) in [("Down", &b"\x1b[B"[..]), ("Return", b"\r")] {
         let r = fx.rpc(me, "surface.send_key", json!({"surface_id": t.id, "key": key, "authoritative": true}));

@@ -30,6 +30,7 @@ function harness(o: { approvals?: number[]; working?: boolean; stampKey?: boolea
   const row = () => {
     const r: Record<string, unknown> = { surface_id: st.sid, role: "master", exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: st.working };
     if (o.stampKey !== false) r.human_input_stamp = stamp();
+    r.registered_session_id = "s-k";
     return r;
   };
   const deps: Deps = {

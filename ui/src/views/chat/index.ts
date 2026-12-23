@@ -4,7 +4,7 @@
 // 최소 계약 4칸 = [data-min=confirms|lastSendStep|masterHealth|errors] · 화면 바꾸기는 공통 자리(#view-switch).
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
-import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
+import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
 import { absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
@@ -331,7 +331,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       if (m.step === "slow") li.append(el("div", "cv-note cv-slow-health", `마스터 상태: ${HEALTH_LABEL[s.health]} — 다시 보내지 않고 계속 확인해요.`));
       // (조각 3) 같은 말 겹침: 앞 말이 끝나기 전에는 누를 단추가 없다(불명·확인 중 = 다시 보내기 0).
       const dupBlocked = m.code === DUP && dupPending(s.msgs, m.text, m.id);
-      if (needsClick(m) && !dupBlocked) {
+      if (canSendNow(m) && !dupBlocked) {
         const b = el("button", "cv-retry cv-confirm", m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
         b.type = "button";
         b.addEventListener("click", (e) => {

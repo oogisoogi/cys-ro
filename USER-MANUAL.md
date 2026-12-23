@@ -46,7 +46,7 @@
 
 ## 2. 설치
 
-[설치 사이트](https://jarvis-install.godmeyou.kr)의 링크 한 줄로 설치합니다(우리 릴리스 [`oogisoogi/cys-ro`](https://github.com/oogisoogi/cys-ro/releases/latest)).
+[설치 사이트](https://jarvis.godmeyou.kr/get)의 링크 한 줄로 설치합니다(우리 릴리스 [`oogisoogi/cys-ro`](https://github.com/oogisoogi/cys-ro/releases/latest)).
 **데몬을 따로 설치할 필요가 없습니다** — 앱이 자동 기동하고 팩도 자동 설치됩니다.
 단 하나의 예외: **AI 노드 CLI `claude`(Claude Code)는 동봉되지 않아 별도 설치**가
 필요합니다(§2.2 Windows 항목·미설치 시 앱이 안내 카드를 띄웁니다).
@@ -808,7 +808,7 @@ Control Center Live 의 계정 표가 "지금 어느 계정이 쓰이는가"를 
 ### 4.11 피드백 보내기 (v0.14.41)
 
 > ⚠**cysr(우리 판) 1.1.8 주의**: 이 절은 원작자 0.14.41 판(로컬 묶음 · 메일 전달)의 설명이다. 우리 판의 「피드백」은
-> 앱 안 작성 창에서 우리 도움 서버(`https://jarvis-install.godmeyou.kr`)로 접수한 뒤 첨부를 따로 올리는 2단계 판이고
+> 앱 안 작성 창에서 우리 도움 서버(`https://jarvis.godmeyou.kr/api/`)로 접수한 뒤 첨부를 따로 올리는 2단계 판이고
 > (`src-tauri/src/feedback.rs` 머리 주석), 보내지 못한 건은 `~/.cys/feedback-outbox/` 에 남아 다시 보낸다. 두 설명이
 > 다르면 우리 판이 맞다(1.1.8 병합 판정 갈림 · 결정 전 잠정 표기).
 

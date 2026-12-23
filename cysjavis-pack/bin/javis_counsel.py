@@ -727,7 +727,7 @@ HELP_SIGNAL_COUNT_MAX = 100000          # 서버·아고라 SIGNAL_COUNT_MAX
 # 도움 서버 주소 = 앱 「피드백」과 같은 값·같은 덮어쓰기(`src-tauri/src/feedback.rs` FEEDBACK_BASE_DEFAULT · `CYS_FEEDBACK_BASE`)
 #   — 파이썬이 러스트 상수를 읽을 수 없어 글자를 옮겨 두고, 시험이 그 파일과 글자 대조한다(한쪽만 바뀌면 적).
 HELP_BASE_ENV = "CYS_FEEDBACK_BASE"
-HELP_BASE_DEFAULT = "https://jarvis-install.godmeyou.kr"
+HELP_BASE_DEFAULT = "https://jarvis.godmeyou.kr"
 UPDATE_STATE_ENV = "CYS_UPDATE_STATE_DIR"   # 갱신기 상태 폴더 덮어쓰기(src/update/buildinfo.rs 와 같은 이름 · 시험 격리용)
 INSTALL_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)   # buildinfo.rs ensure_install_id 꼴(소문자 16진 32자) = 서버 §12-2 가 받는 꼴만
 HELP_ERROR_RE = re.compile(r"^[a-z_]{1,40}\Z", re.ASCII)     # 서버 오류 이름(`daily_cap` 등) — 로그에 옮길 때 이 꼴만

@@ -852,8 +852,8 @@ fn url_host_allowed(url: &str) -> Result<(), String> {
 /// 순수 판정(테스트 핀) — 기본 allowlist + 사용자 확장 도메인, 정확일치 또는 서브도메인.
 fn host_in_allowlist(host: &str, extras: &[String]) -> bool {
     const ALLOW: &[&str] = &["notebooklm.google.com", "github.com", "cysinsight.com"];
-    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 2곳 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
-    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis-install.godmeyou.kr"];
+    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
+    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis.godmeyou.kr", "jarvis-install.godmeyou.kr"]; // (1.1.25) 새 주소 더함 · 옛 주소 링크도 계속 열린다
     if EXACT.contains(&host) {
         return true;
     }
@@ -5781,22 +5781,39 @@ fn feed_reply_socket_allowed_with(
 
 /// 부서 등록부(depts.json)의 소켓 목록 — `(이름, 소켓 경로, 표시명)`. 소켓이 비어 있는 등재는 canonical 경로로 채워져 있다(list_depts).
 fn registered_dept_sockets() -> Vec<(String, std::path::PathBuf, Option<String>)> {
+    dept_sockets_of(list_depts()).unwrap_or_default()
+}
+
+/// 등록부 → 부서 소켓 목록(순수). None = 등록부를 읽지 못했거나 `depts` 칸의 꼴이 틀림 — 「부서 없음」(빈 목록)과 다르다
+/// (TICKET=owner-asks-2-1223 · codex r1 5: 이 둘을 섞어 부서를 하나도 못 물어보고 「지금은 비상이 없습니다」 라고 하던 길).
+fn dept_sockets_of(reg: Result<Value, String>) -> Option<Vec<(String, std::path::PathBuf, Option<String>)>> {
+    let reg = reg.ok()?;
+    let depts = match reg.get("depts") {
+        None => return Some(Vec::new()),
+        Some(d) => d.as_object()?,
+    };
     let mut out = Vec::new();
-    if let Ok(reg) = list_depts() {
-        if let Some(depts) = reg.get("depts").and_then(|d| d.as_object()) {
-            for (name, meta) in depts {
-                let sock = meta
-                    .get("socket")
-                    .and_then(|s| s.as_str())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| dept_socket_path(name));
-                let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
-                out.push((name.clone(), sock, display));
-            }
-        }
+    for (name, meta) in depts {
+        let sock = meta
+            .get("socket")
+            .and_then(|s| s.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dept_socket_path(name));
+        let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
+        out.push((name.clone(), sock, display));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Some(out)
+}
+
+/// 답하지 않은 부서 행에 「닫은 기록이 있는가」(`closed`)를 적는다(순수). tombs = 본부 데몬의 부서 닫음 기록 이름들 · None = 못 읽음 → 근거 없음(false).
+/// (codex r1 6) 연결이 거부된 것만으로는 고장과 닫음을 가를 수 없다 — 사람이 닫은 기록이 있을 때만 화면이 「꺼 둠」 이라 말한다.
+fn mark_closed_depts(rows: &mut [Value], tombs: Option<&[String]>) {
+    for r in rows.iter_mut() {
+        let closed = r["ok"] == json!(false)
+            && r["dept"].as_str().is_some_and(|d| tombs.is_some_and(|t| t.iter().any(|x| x == d)));
+        r["closed"] = json!(closed);
+    }
 }
 
 /// 파이프 이름의 마지막 요소가 슬러그 허용 글자(영숫자 · `-` · `_`)로만 이루어졌는가(순수).
@@ -5824,7 +5841,9 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
     use std::time::Duration;
     let head = default_socket();
     let mut targets: Vec<(Option<String>, std::path::PathBuf, Option<String>)> = vec![(None, head.clone(), None)];
-    let depts = registered_dept_sockets();
+    let read = dept_sockets_of(list_depts());
+    let depts_read = read.is_some();
+    let depts = read.unwrap_or_default();
     let registered: Vec<std::path::PathBuf> = depts.iter().map(|(_, p, _)| p.clone()).collect();
     for (name, sock, display) in depts {
         targets.push((Some(name), sock, display));
@@ -5858,7 +5877,14 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
             "replyable": replyable,
         }));
     }
-    Ok(json!({"sockets": rows}))
+    // 닫음 기록은 답하지 않은 부서가 있을 때만 묻는다(평소 비용 0).
+    let tombs = if rows.iter().any(|r| r["dept"].is_string() && r["ok"] == json!(false)) {
+        tokio::time::timeout(Duration::from_secs(2), dept_tombstones()).await.ok().and_then(|r| r.ok())
+    } else {
+        None
+    };
+    mark_closed_depts(&mut rows, tombs.as_deref());
+    Ok(json!({"sockets": rows, "depts_read": depts_read}))
 }
 
 // ─── S8 휴지통(번들 S8-UI 의 백엔드 절반) ─────────────────────────────────────────────────────
@@ -18864,6 +18890,31 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
         let reply = &cys_rs[reply_at..];
         let r_op = reply.find("if operator {").expect("feed reply --operator 갈래");
         assert!(r_op < reply.find("params[\"operator_token\"]").unwrap() && reply.find("params[\"operator_token\"]").unwrap() < reply.find("request(\"feed.reply\"").unwrap(), "feed reply 의 토큰 싣기가 --operator 갈래 밖이다");
+    }
+    /// (TICKET=owner-asks-2-1223 · codex r1 5·6) 등록부를 못 읽음 ≠ 부서 없음 · 「꺼 둠」 의 근거 = 사람이 닫은 기록.
+    #[test]
+    fn feed_all_says_unread_registry_and_marks_only_recorded_closures() {
+        assert!(dept_sockets_of(Err("depts.json 판독 실패".into())).is_none(), "못 읽음을 부서 없음으로 접었다");
+        assert!(dept_sockets_of(Ok(json!({"depts": []}))).is_none(), "꼴이 틀린 등록부를 부서 없음으로 접었다");
+        assert_eq!(dept_sockets_of(Ok(json!({}))).map(|v| v.len()), Some(0));
+        assert_eq!(dept_sockets_of(Ok(json!({"depts": {}}))).map(|v| v.len()), Some(0));
+        let two = dept_sockets_of(Ok(json!({"depts": {"b": {"socket": "/x/b.sock", "display_name": "나"}, "a": {"socket": "/x/a.sock"}}}))).unwrap();
+        assert_eq!(two.iter().map(|x| (x.0.as_str(), x.2.as_deref())).collect::<Vec<_>>(), [("a", None), ("b", Some("나"))]);
+        let row = |dept: Value, ok: bool| json!({"dept": dept, "ok": ok});
+        let rows = || vec![row(Value::Null, false), row(json!("a"), false), row(json!("b"), false), row(json!("c"), true)];
+        let closed = |tombs: Option<&[String]>| {
+            let mut r = rows();
+            mark_closed_depts(&mut r, tombs);
+            r.iter().map(|x| x["closed"].as_bool().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(closed(Some(&["a".into(), "c".into()])), [false, true, false, false], "닫은 기록이 있고 답이 없는 부서만");
+        assert_eq!(closed(None), [false; 4], "닫음 기록을 못 읽었으면 근거 없음");
+        let src = include_str!("main.rs");
+        let body = &src[src.find("async fn feed_list_all(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for s in ["dept_sockets_of(list_depts())", "mark_closed_depts(&mut rows, tombs.as_deref())", "\"depts_read\": depts_read"] {
+            assert!(body.contains(s), "{s} 배선 소실");
+        }
     }
     /// ★S8 12.G — 휴지통 명령의 등재와 **토큰을 붙이는 명령의 목록**을 잠근다.
     ///

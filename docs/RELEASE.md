@@ -31,6 +31,7 @@
 **순서**(각 단계 실패 = 그 자리에서 멈춤 · 외부 발행 단계는 master 만):
 1. **판 번호·범프** — 판 규약 = `docs/RELEASE-ROLLBACK.md` §0. 버전 SOT 8곳 범프(아래 §0) + **태그 전 사전 게이트 4종 rc=0**(아래 §0-C).
 2. **저장소 변수 `CYSR_RELEASE_SEQ` = 보관소 최댓값 + 1**(첫 판 = 1) — 비거나 0 이면 `release.yml` 이 빌드 전에 멈춘다(`docs/update/HANDOFF-U3.md` §1 ③ 1번).
+   - **도움 서버 주소** — `python3 scripts/check-help-api-host.py` rc=0. 앱이 부르는 주소가 우리 서버로 답하는지 읽기 한 번으로 본다. 붉으면 태그를 달지 않는다(앱의 피드백과 하루 보고가 끊긴다).
 3. **태그 push** → `release.yml` 이 **draft** 릴리스를 만든다(윈 NSIS · 팩 자산 · `latest.json`). 공개가 아니다.
 4. **맥 zip 2종 = 로컬 자체서명 빌드 → draft 에 손 업로드** — 경로 = `prep-mac-runtime.sh <triple>` → `precompile-bundled-python.sh` →
    `tauri build --target <triple> --bundles app` → `dedup-git-core.sh` → `restore-runtime-symlinks.sh` →

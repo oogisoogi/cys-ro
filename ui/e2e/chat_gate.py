@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""대화 화면 조각 1 게이트 — TICKET=cysr-ui-slice1-1117 · P2-DESIGN §11 조각 1 (수동 실행 — CI 미배선).
+"""대화 화면 조각 1 게이트 — TICKET=cysr-ui-slice1-1117 · P2-DESIGN §11 조각 1 (ci-branch ui-check 잡 · 1.1.25).
 
 실제 번들 + __TAURI__ 대역(tickrec_gate.py 의 SHIM 위에 대화 화면 명령 대역을 덧씌움) + 가짜 시계(멈춘 시계 · 실제 기다림 0).
 판정 단위: 「PTY 쓰기 = chat_send 호출」(원자 제출 1요청 = 쓰기 1 · 데몬 승인 창 거부는 바이트 0 = 쓰기 0 으로 셈).
@@ -253,13 +253,11 @@ def main() -> int:
         # (integ-1120 · s2 × s79 의미 충돌) 작업 화면으로 돌아온 순간 s2 의 onWorkShown → render() 가 좌석을 한 번 맞춘다(resize_surface · 크기 그대로 · 좌석당 1회).
         #   그 한 바퀴 때문에 주기 맞춤의 위상이 밀려 30초 창에 한 바퀴가 더 든다 → 허용 폭 = 「전환 순간 한 바퀴 = 그려진 좌석 수」 만큼만(그 밖 증가는 그대로 붉음).
         n_panes = pg.evaluate("() => document.querySelectorAll('.pane').length")
-        # (1.1.19 · S10b AG5 · DESIGN §8-3 D-11 · TICKET=fix-1119-e2e-red3) 작업 화면 첫 진입 = 「자동 보고」 안내 확인 1회(counsel_auto_status · 화면마다 실행당 1회 · main.ts noteViewEntryForReportNotice).
-        #   이 실행에서 작업 화면이 처음 보이는 순간이 이 창 안이므로 기대 = **정확히 1**(0 = 계기 빠짐 · 2↑ = 진입 한 번에 여러 번 확인 · 둘 다 붉음).
-        #   ⚠ 이 창은 기준 창(대화 화면 켜기 전 30초)을 빼고 세므로 주기 호출(반복 타이머)은 여기서 안 보인다 — 반복 타이머 0 = counselwiring.test.ts 「D-11」 몫.
+        # (1.1.25 · TICKET=cysr-1125-small3-1223) 작업 화면 첫 진입의 「자동 보고」 안내 확인은 1.1.24 에서 없앴다(00f8d2199) — 기대 1 → 0.
         counsel_n = extra.get("counsel_auto_status", 0)
-        bad_kinds = {k: v for k, v in extra.items() if v > 0 and k not in ("feed_list", "org_status", "chat_transcript", "counsel_auto_status") and not (k == "resize_surface" and v <= n_panes)}
-        check(not bad_kinds and all(v <= 11 for v in extra.values()), f"★작업 화면 30초 = 모든 invoke 종류 대조(기준 창 뺌) · 허용 3종 밖 증가 0(resize_surface = 전환 순간 좌석 {n_panes} 한 바퀴까지 · counsel_auto_status = 아래 줄) · 종류마다 ≤ 11 {dict((k, v) for k, v in extra.items() if v)} · 밖 {bad_kinds}")
-        check(counsel_n == 1, f"작업 화면 첫 진입 = 안내 확인 counsel_auto_status 정확히 1(D-11 · 화면마다 실행당 1회) ({counsel_n})")
+        bad_kinds = {k: v for k, v in extra.items() if v > 0 and k not in ("feed_list", "org_status", "chat_transcript") and not (k == "resize_surface" and v <= n_panes)}
+        check(not bad_kinds and all(v <= 11 for v in extra.values()), f"★작업 화면 30초 = 모든 invoke 종류 대조(기준 창 뺌) · 허용 3종 밖 증가 0(resize_surface = 전환 순간 좌석 {n_panes} 한 바퀴까지) · 종류마다 ≤ 11 {dict((k, v) for k, v in extra.items() if v)} · 밖 {bad_kinds}")
+        check(counsel_n == 0, f"작업 화면 첫 진입 = 안내 확인 counsel_auto_status 0 ({counsel_n})")
         org_views = pg.evaluate("() => window.__CHAT.org ?? 0") - org0 - org_base
         check(org_views <= 11, f"작업 화면 30초 org_status(공통층 몫 = 전체 − 기준 창) ≤ 11 ({org_views})")
         c1 = pg.evaluate("() => window.__CHAT.calls.length")

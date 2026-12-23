@@ -153,6 +153,8 @@ describe("screen1a 가로채기", () => {
     const p: ScreenPort = { enabled: async () => on, run: async () => ({ kind: "off", line: "화면 조작이 꺼져 있어요." }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };
     (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
     await ready(sim);
+    sim.core.setDraft("화면: 「가나다」 적어"); // 쓰는 동안 켜짐을 봄
+    await sim.flush();
     on = false; // 다음 조회(3초) 전
     sim.core.submitInput("화면: 「가나다」 적어", false);
     await sim.flush();
@@ -185,6 +187,82 @@ describe("screen1a 가로채기", () => {
     expect(sim.core.screenPending).toBe(false);
     expect(log).toEqual(["confirm:c1:false"]);
     expect(sim.core.screenEscape()).toBe(false);
+  });
+
+  // (1.1.25 · TICKET=cysr-1125-small3-1223) 깃발은 「화면:」 말을 쓰는 동안과 켜진 동안에만 묻는다 — 1.1.24 는 꺼진 기기에서도 3초마다 물었다(30초 11번)
+  const asks = (p: { log: string[] }) => p.log.filter((l) => l === "enabled").length;
+  const polls = async (sim: Sim, n: number) => {
+    for (let i = 0; i < n; i++) {
+      await sim.core.poll();
+      await sim.flush();
+    }
+  };
+
+  it("꺼진 기기 = 조회를 거듭해도 · 보통 말을 쓰고 보내도 깃발을 안 물음", async () => {
+    const sim = new Sim();
+    const p = port(false, []);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    await polls(sim, 10);
+    sim.core.setDraft("화면이 이상해요");
+    sim.core.submitInput("화면이 이상해요", false);
+    await sim.flush();
+    await polls(sim, 3);
+    expect(asks(p)).toBe(0);
+    expect(sent(sim)).toEqual(["화면이 이상해요"]);
+  });
+
+  it("「화면:」 을 쓰기 시작할 때 1번 · 이어 쓰는 글자마다 묻지 않음 · 지우면 그침", async () => {
+    const sim = new Sim();
+    const p = port(false, []);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    for (const t of ["화", "화면", "화면:", "화면: 가", "화면: 가나"]) sim.core.setDraft(t);
+    await sim.flush();
+    expect(asks(p)).toBe(1);
+    sim.core.setDraft("");
+    await polls(sim, 5);
+    expect(asks(p)).toBe(1);
+  });
+
+  it("켜진 동안 = 조회마다 다시 물음 · 꺼짐을 보면 그침", async () => {
+    const sim = new Sim();
+    let on = true;
+    let n = 0;
+    const p: ScreenPort = { enabled: async () => (n++, on), run: async () => ({ kind: "done", line: "넣었어요" }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    n = 0;
+    await polls(sim, 4);
+    expect(n).toBe(4);
+    on = false;
+    await polls(sim, 4);
+    expect(n).toBe(5); // 꺼짐을 본 1번 뒤로 0
+  });
+
+  it("붙여 넣고 바로 Enter(초안 알림 없이) = 물어본 뒤 켜져 있으면 실행기로 · 마스터 0", async () => {
+    const sim = new Sim();
+    const p = port(true, [{ kind: "done", line: "넣었어요" }]);
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    expect(sim.core.submitInput("화면: 「가나다」 적어", false)).toBe(true);
+    await sim.flush();
+    expect(p.log).toEqual(["enabled", "run:화면: 「가나다」 적어"]);
+    expect(sent(sim)).toEqual([]);
+  });
+
+  it("깃발 물음에 답이 없으면 = 기다리다 마스터에게(말이 사라지지 않음)", async () => {
+    const sim = new Sim();
+    const p: ScreenPort = { enabled: () => new Promise(() => {}), run: async () => ({ kind: "stop", line: "x" }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.submitInput("화면: 「가나다」 적어", false);
+    await sim.flush();
+    expect(sent(sim)).toEqual([]);
+    await sim.advance(60_000);
+    expect(sent(sim)).toEqual(["화면: 「가나다」 적어"]);
   });
 
   it("설정 화면·도움말·사용 설명서에 켜는 길이 드러나지 않음(파일 이름 글자 grep)", () => {

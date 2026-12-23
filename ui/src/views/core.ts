@@ -466,6 +466,7 @@ export class ChatCore {
   setDraft(text: string): void {
     if (text === this.s.draft) return;
     this.screenDrop(); // (skydive-1a M1) 카드가 떠 있을 때 초안이 바뀌면 = 카드 거절
+    if (!this.screenOn && isScreenCmd(text) && !isScreenCmd(this.s.draft)) void this.screenAsk(); // (1.1.25) 쓰기 시작할 때 1번
     this.s = { ...this.s, draft: text, notice: null, rev: this.s.rev + 1 }; // 초안은 알림 없이(입력 중 다시 그리기 0)
   }
 
@@ -832,7 +833,7 @@ export class ChatCore {
   }
 
   private applyFresh(f: { master: MasterRow | null | undefined; approvals: number[] | null; obsAt: number; feed?: unknown; org?: unknown }): void {
-    if (this.d.screen1a) void this.d.screen1a.enabled().then((v) => this.screenFlag(v === true), () => this.screenFlag(false)); // (skydive-1a) 깃발은 조회마다 다시 봄
+    if (this.screenOn || isScreenCmd(this.s.draft)) void this.screenAsk(); // (skydive-1a) 켜진 동안·「화면:」 을 쓰는 동안만 조회마다 다시 봄(1.1.25 · 꺼진 기기 = 0번)
     const m = f.master;
     this.confirm.observe(f.feed, f.org, m);
     this.revive.observe(m, f.org); // (조각 5)
@@ -861,8 +862,14 @@ export class ChatCore {
       }
       this.screenDrop(); // 알림이 사라진 카드 = 거절(보이지 않는 카드는 수락하지 않음 · VERIFY-IMPL-1 M1)
     }
-    if (this.d.screen1a && this.screenOn && isScreenCmd(raw) && this.s.files.length === 0) {
-      void this.screenGo(raw);
+    if (this.d.screen1a && isScreenCmd(raw) && this.s.files.length === 0) {
+      if (this.screenOn) {
+        void this.screenGo(raw);
+        return true;
+      }
+      const text = this.admit(raw);
+      if (text === null) return false;
+      void this.screenAsk().then((on) => (on ? this.screenGo(raw) : this.accept(text))); // (1.1.25) 깃발을 아직 못 봤을 수 있음(붙여 넣고 바로 Enter) — 물어보고 가른다
       return true;
     }
     const text = this.admitWithFiles(raw, isWin);
@@ -888,6 +895,14 @@ export class ChatCore {
   }
 
   private screenWorking = 0;
+
+  /** 깃발을 물어 반영 — 답이 없거나 실패하면 꺼짐(마스터에게 가는 종전 길). */
+  private async screenAsk(): Promise<boolean> {
+    if (!this.d.screen1a) return false;
+    const on = (await this.bounded(this.d.screen1a.enabled())) === true;
+    this.screenFlag(on);
+    return on;
+  }
 
   /** 깃발 값을 받음 — 꺼짐을 보면 남은 카드는 바로 거절(Enter·Esc 를 더 가로채지 않음 · m11). */
   private screenFlag(on: boolean): void {

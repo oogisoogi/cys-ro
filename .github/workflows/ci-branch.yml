@@ -194,6 +194,9 @@ jobs:
                       "대화 화면 첫 장면 누를 것 상한 게이트(S5 P0-L3 · view-host ≤ 7) — 지워지면 단추 늘어남 회귀가 안 잡힌다.",
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/topbar_count_gate.py':
                       "상단 첫 화면 누를 것 계수 게이트(S10b 화면 다이어트) — 지워지면 상단 단추 되살아남 회귀가 안 잡힌다.",
+                  # ★TICKET=cysr-1125-small3-1223: 대화 화면 전체 게이트(1.1.25 편입 · 그 전 수동 실행).
+                  '"$RUNNER_TEMP/pw/bin/python" ui/e2e/chat_gate.py':
+                      "대화 화면 전체 게이트(보내기·문턱·전환·작업 화면 30초 호출 대조) — 지워지면 꺼진 기능이 3초마다 묻는 것 같은 늘어난 호출(1.1.24 screen_1a_enabled 30초 11번)이 판이 나간 뒤에야 보인다.",
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/counsel_notice_gate.py':
                       "자동 보고 안내 창 0 · 켜기/끄기 게이트(S10b AG5 → 1.1.24 창 없앰) — 지워지면 안내 창 되살아남·켜기/끄기 줄 회귀가 안 잡힌다.",
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/chatdrop_gate.py':
@@ -2457,3 +2460,5 @@ jobs:
           "$RUNNER_TEMP/pw/bin/python" ui/e2e/chatdrop_gate.py
           # ★TICKET=cysr-1120-integ2(1.1.20 #30): 대화 화면 마크다운(S6 V1) — 같은 번들·같은 venv · 그림은 러너 임시 폴더로.
           MD_SHOTS="$RUNNER_TEMP/md-gate-shots" "$RUNNER_TEMP/pw/bin/python" ui/e2e/md_gate.py
+          # ★TICKET=cysr-1125-small3-1223(1.1.25): 대화 화면 전체 게이트 — 그동안 손으로만 돌려 낡은 기대값과 늘어난 조회가 판이 나간 뒤에야 보였다. 같은 번들·같은 venv.
+          "$RUNNER_TEMP/pw/bin/python" ui/e2e/chat_gate.py

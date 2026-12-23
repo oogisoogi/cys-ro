@@ -10198,9 +10198,40 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
 /// 1번을 골랐다. 꼬리 글에 「Enter to select」 뒤 「Esc to cancel」 이 있어야 한다(허락 창 꼬리
 /// `Esc to cancel · Tab to amend` · 신뢰 창 `Enter to confirm · Esc to cancel` 은 아니다 — 각자 ⑴·⑵ 몫).
 /// 공백은 접어서 본다(좁은 창에서 행이 접혀 이어 붙인 글 · 칸 맞춤 공백).
+/// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 대소문자를 가리지 않는다 — claude 2.1.356 은 `↑/↓ to navigate · enter to select · esc to cancel`.
 fn is_choice_dialog_footer(tail: &str) -> bool {
-    let t = tail.split_whitespace().collect::<Vec<_>>().join(" ");
-    t.find("Enter to select").is_some_and(|i| t[i..].contains("Esc to cancel"))
+    let t = tail.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    t.find("enter to select").is_some_and(|i| t[i..].contains("esc to cancel"))
+}
+
+/// 「확인」 선택 창이 화면에 있는가(순수 · **막기 전용** · 1.1.24 · TICKET=cysr-1124-modalread-1223) — 꼬리가 `Enter to confirm · Esc to cancel`
+/// (2.1.356 은 소문자)인 창: 한도 창 · 요약 이어받기 창 · API 키 확인 창. 질문 창 서명([`is_choice_dialog_footer`])·관문
+/// 코퍼스·어댑터 패턴 어디에도 없어 「창이면 쓰지 마라」 가 듣지 않았다. 판독 범위 = 마지막 가로줄 아래(없으면 화면 전량).
+///   ⑴ 꼬리는 그 범위의 **맨 아래 비지 않은 행**(좁은 창에서 접히면 두 행)이고, `·` 로 나눈 조각에 두 힌트가 **그 자체로** 있어야
+///      한다 — 문장 속 인용·대화 기록 보기(맨 아래 = `Showing detailed transcript …`)·한도 대기 상태줄은 아니다. 실측: 사용자
+///      상태줄(statusLine)을 켜도 창이 떠 있는 동안 꼬리 아래에는 아무것도 그려지지 않는다.
+///   ⑵ 꼬리 위에 마커로 시작하는 선택 줄이 있어야 한다. 번호 없는 선택 줄(`❯ No (recommended)`)은 가로줄 아래에서만 인정한다 —
+///      가로줄이 없으면 셸 프롬프트(`❯ cat …`)와 갈리지 않는다.
+/// 오퍼레이터 집행(D24ⓐ)·승인 스캔은 이 서명을 보지 않는다(그 창에 Esc·Return 을 대신 누르지 않는다).
+fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
+    if marker.is_empty() {
+        return false;
+    }
+    let rule = rows.iter().rposition(|r| is_rule_row(r));
+    let region: Vec<&str> =
+        rows[rule.map_or(0, |i| i + 1)..].iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    let is_hint = |from: usize| {
+        let line = region[from..].join(" ");
+        let has = |want: &str| line.split('·').any(|c| c.split_whitespace().collect::<Vec<_>>().join(" ").eq_ignore_ascii_case(want));
+        has("enter to confirm") && has("esc to cancel")
+    };
+    let Some(foot) = (1..=2).filter_map(|n| region.len().checked_sub(n)).find(|&from| is_hint(from)) else {
+        return false;
+    };
+    region[..foot].iter().any(|r| {
+        r.strip_prefix(marker)
+            .is_some_and(|label| is_numbered_choice_row(r, marker) || (rule.is_some() && !label.trim().is_empty()))
+    })
 }
 
 /// 승인 축 ⑵ 재료 — 이 어댑터의 관문 코퍼스 해소본 **전 관문**(`approval_in_prompt_tail` doc 의 두 출처
@@ -10298,7 +10329,7 @@ pub(crate) fn approval_screen_now(s: &Arc<crate::state::Surface>) -> bool {
 /// [`approval_screen_now`] 본체 — `with_gates=false` 면 첫기동 관문 축(⑵)을 빼고 어댑터 승인 창만 본다
 /// (D24ⓐ 집행은 관문 창을 누르지 않는다 · 관문 통과는 부트 경로 소관 = `scan_first_run_gate` doc).
 /// ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) `with_block_only=false` 면 막기 전용 패턴([`approval_pattern_block_only`] ·
-///   계획 승인 창)을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
+///   계획 승인 창)과 막기 전용 서명([`is_confirm_dialog`])을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
 fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates: bool, with_block_only: bool) -> bool {
     let agent = agent.to_string();
     let disk = std::fs::read_to_string(cys::pack::pack_dir().join("agents.json"))
@@ -10326,10 +10357,11 @@ fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates:
         let rows: Vec<String> = screen.rows(0, cols).collect();
         (rows, usize::from(screen.cursor_position().0))
     };
-    match marker {
-        Some(m) => approval_in_prompt_tail(&rows, cursor_row, &m, &res, gates),
-        None => approval_in_prompt_tail(&rows, usize::MAX, "", &res, gates),
-    }
+    let (marker, cursor_row) = match &marker {
+        Some(m) => (m.as_str(), cursor_row),
+        None => ("", usize::MAX),
+    };
+    approval_in_prompt_tail(&rows, cursor_row, marker, &res, gates) || (with_block_only && is_confirm_dialog(&rows, marker))
 }
 
 // ─── ★D24ⓐⓑ(1.1.8 · BACKLOG D24) 데몬 감지 승인 창 — 오퍼레이터 결정의 실제 집행 + 명령 원문·읽기 전용 추정 ───

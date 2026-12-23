@@ -1040,8 +1040,18 @@ impl Grammar for ClaudeR1 {
         let active = matches!(glyph, Some('◐' | '◑'));
         let resting = glyph == Some('✳');
         let trimmed = || v.rows.iter().map(|(_, l)| l.trim());
-        let permission = trimmed().any(|l| l.starts_with("Esc to cancel · Tab to amend") || l == "Do you want to proceed?");
-        let question = trimmed().any(|l| l.starts_with("Enter to select · ↑/↓ to navigate · Esc to cancel"));
+        // 2.1.356 draws the same footers in lower case and in another order (`… · enter to select · esc to cancel`), so a
+        // footer is also a row whose `·` chunks include both hints, letter case ignored (1.1.24 · TICKET=cysr-1124-modalread-1223).
+        let hints = |l: &str, a: &str, b: &str| {
+            let has = |want: &str| l.split('·').any(|c| c.trim().eq_ignore_ascii_case(want));
+            has(a) && has(b)
+        };
+        let permission = trimmed().any(|l| {
+            l.starts_with("Esc to cancel · Tab to amend") || l == "Do you want to proceed?" || hints(l, "esc to cancel", "tab to amend")
+        });
+        let question = trimmed().any(|l| {
+            l.starts_with("Enter to select · ↑/↓ to navigate · Esc to cancel") || hints(l, "enter to select", "esc to cancel")
+        });
         if active && (permission || question) {
             return Verdict::Conflict;
         }

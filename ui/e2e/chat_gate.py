@@ -254,6 +254,7 @@ def main() -> int:
         #   그 한 바퀴 때문에 주기 맞춤의 위상이 밀려 30초 창에 한 바퀴가 더 든다 → 허용 폭 = 「전환 순간 한 바퀴 = 그려진 좌석 수」 만큼만(그 밖 증가는 그대로 붉음).
         n_panes = pg.evaluate("() => document.querySelectorAll('.pane').length")
         # (1.1.25 · TICKET=cysr-1125-small3-1223) 작업 화면 첫 진입의 「자동 보고」 안내 확인은 1.1.24 에서 없앴다(00f8d2199) — 기대 1 → 0.
+        #   ⚠ 이 창은 기준 창(대화 화면 켜기 전 30초)을 빼고 세므로 주기 호출(반복 타이머)은 여기서 안 보인다 — 반복 타이머 0 = counselwiring.test.ts 「D-11」 몫.
         counsel_n = extra.get("counsel_auto_status", 0)
         bad_kinds = {k: v for k, v in extra.items() if v > 0 and k not in ("feed_list", "org_status", "chat_transcript") and not (k == "resize_surface" and v <= n_panes)}
         check(not bad_kinds and all(v <= 11 for v in extra.values()), f"★작업 화면 30초 = 모든 invoke 종류 대조(기준 창 뺌) · 허용 3종 밖 증가 0(resize_surface = 전환 순간 좌석 {n_panes} 한 바퀴까지) · 종류마다 ≤ 11 {dict((k, v) for k, v in extra.items() if v)} · 밖 {bad_kinds}")

@@ -123,6 +123,9 @@ enum Command {
         /// Queue the key for quiet-time delivery (Return/Enter only) — typing-guard safe
         #[arg(long)]
         queued: bool,
+        /// Answer the approval/question dialog on that surface (master·cso seats or a person outside the seats) — read it first with `cys read-screen`
+        #[arg(long, conflicts_with = "queued")]
+        operator: bool,
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -1159,6 +1162,9 @@ fn recover_refusal_from_input_guard(e: String) -> String {
             "{RECOVER_REFUSED_TOKEN} 좌석 입력줄에 사람 활동(초안·타이핑) 관측 — 선정리·재기동 보류 \
              (회수·파괴 0 · 사람이 그 pane 에서 줄을 비운 뒤(Ctrl-U) 재부트): {e}"
         )
+    } else if e.starts_with(&format!("{}: ", cys::ERR_APPROVAL_SCREEN)) {
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인·질문 창이 떠 있고 에이전트가 살아 있다는 관측 = 파괴 근거가 아니다(바이트 0).
+        format!("{RECOVER_REFUSED_TOKEN} 살아 있는 에이전트의 승인·질문 창 관측 — 선정리·재기동 보류(회수·파괴 0): {e}")
     } else if is_journal_refusal(&e) && !is_recover_refusal(&e) {
         format!(
             "{RECOVER_REFUSED_TOKEN} writer journal refused the recovery write (zero bytes) — no reclaim, no kill; \
@@ -4009,6 +4015,23 @@ fn send_key_request_params(
     p
 }
 
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 요청에 **답하기 표**(`answer_token`)를 싣는다 — 「이 키는 떠 있는 승인·질문 창에
+/// 답하려는 것」 이라는 표시다. 값은 그 데몬의 `operator.token`(못 읽으면 빈 글 — master·cso 좌석은 역할로 인정되므로 그래도 된다).
+/// 송신 ACL 을 여는 `owner_token`·`operator_token` 과 이름이 다르다: 데몬은 이 이름을 승인 창 관문에서만 읽는다(옛 데몬은 무시한다).
+fn with_answer_token(mut params: Value) -> Value {
+    params["answer_token"] = json!(owner_token_for_socket(&cys::socket_path()).unwrap_or_default());
+    params
+}
+
+/// `--operator` 키가 사람 자판·사람 초안에 막혔을 때의 한 줄(순수) — 큐에 넣지 않았다는 사실과 다시 할 일을 말한다(종료 1).
+fn operator_key_not_sent(e: &str, key: &str, sid: u64) -> String {
+    format!(
+        "키를 넣지 않았습니다(큐에도 넣지 않음) — 사람이 그 좌석에서 방금 자판을 썼거나 쓰던 글이 있습니다. \
+         몇 초 뒤 `cys read-screen --surface surface:{sid}` 으로 창을 다시 읽고 `cys send-key --operator --surface surface:{sid} {key}` 을 다시 치세요. [{}]",
+        e.replace(cys::MSG_TYPING_GUARD, "사람 입력 보호")
+    )
+}
+
 /// ★(0.14.43 · J3) 검증되지 않은 발신자(pane 밖 — 사람 터미널·스크립트·GUI 가 띄운 `cys`)가 요청 `from` 에 싣는 **표시용 라벨**을 덧붙이는
 /// 선택 env 키. 값은 [`unverified_sender_label`] 이 살균한다(없으면 명령 종류만 쓴다). 라벨은 표시·원장용이다 — 좌석·역할 판정에 쓰이지 않는다.
 const ENV_SENDER_LABEL: &str = "CYS_SENDER_LABEL";
@@ -4139,8 +4162,8 @@ fn report_return_absorbed(r: &serde_json::Value, tag: &str) {
 /// "한 번 더 보내라" 를 그대로 따르면 맨 Return 이 기본 선택지(`No, exit` = 노드 종료)를 누른다.
 fn absorbed_stderr_line() -> &'static str {
     "[send-key] ⚠ Return 을 보내지 않았다(흡수) — 방금 `cys send` 본문의 짝 Return 이었다면 다시 보내지 \
-     마라(본문은 큐 배달이 CR 까지 제출한다). 승인·선택 창을 누르려던 것이면 `cys read-screen` 으로 창을 \
-     확인한 뒤 한 번 더 보내라 · 다음 Return 은 흡수되지 않는다(사이에 새 큐 전환이 없으면). 단 첫기동 관문 \
+     마라(본문은 큐 배달이 CR 까지 제출한다). 승인·선택 창에 답하려던 것이면 `cys read-screen` 으로 창을 \
+     확인한 뒤 `cys send-key --operator … Return` 으로 보내라(깃발 없는 Return 은 창에 닿지 않는다). 단 첫기동 관문 \
      창(폴더신뢰·면책·신기능 안내)이면 맨 Return 을 다시 보내지 마라 — 기본 선택지가 `No, exit`(노드 종료)· \
      `Yes, try it` 이다(라벨로 확인하고 방향키로 통과 선택지에 옮긴 뒤 Return)"
 }
@@ -4164,8 +4187,8 @@ fn modal_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] (보조 안전망: 창이 떠 있는 동안 데몬은 {}초 안의 반사 Return 1회만 흡수한다 — 그래도 \
-             보내지 마라. 그보다 늦은 Return 은 흡수되지 않고 창을 누른다(승인하려던 것이면 `cys read-screen` \
-             으로 창을 확인한 뒤 보내라). 단 첫기동 관문 창(폴더신뢰·면책·신기능 안내)은 맨 Return 이 \
+             보내지 마라. 그보다 늦은 Return 은 거절된다(창에 답하려던 것이면 `cys read-screen` \
+             으로 창을 확인한 뒤 `cys send-key --operator … Return`). 단 첫기동 관문 창(폴더신뢰·면책·신기능 안내)은 맨 Return 이 \
              `No, exit` 등 기본 선택지를 누르므로 {ttl_secs}초 안 첫 Return 을 늦어도 흡수한다)",
             absorb_reflex_secs_text(ms)
         ),
@@ -4181,7 +4204,7 @@ fn plain_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다(대상에 승인·선택 \
-             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 창을 누른다 · 첫기동 관문 창 제외)",
+             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 거절된다 · 창에 답하려면 `cys send-key --operator … Return` · 첫기동 관문 창 제외)",
             absorb_reflex_secs_text(ms)
         ),
         None => format!("[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다"),
@@ -5136,6 +5159,9 @@ fn inject_text_opts(sid: u64, text: &str, refuse_on_approval: bool) -> Result<()
             refuse_on_approval,
         ),
     ) {
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · codex 3회차 1) 데몬이 글을 큐에 넣었다고 답하면 여기서 성공이다 — 큐 배달이 CR 을 포함하므로
+        //   Return 을 따로 보내지 않는다(창이 떠 있으면 그 Return 은 거절되고, 실패로 읽은 쪽의 재시도가 같은 글을 두 번 배달한다).
+        Ok(r) if r["queued"].as_bool() == Some(true) => return Ok(()),
         Ok(_) => {}
         Err(e) if is_typing_guard_err(&e) => {
             eprintln!(
@@ -6844,11 +6870,11 @@ fn run(command: Command) -> i32 {
                             //   send-key 는 애초에 불필요하다는 것까지 명시한다.
                             if is_modal_draft_gate_err(&e) {
                                 eprintln!(
-                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `cys send-key {} Return` 을 \
-                                     보내지 마라. 그 Return 은 빈 프롬프트의 Enter 가 아니라 이 화면의 질문·선택 \
-                                     창의 **기본 선택지를 그대로 누른다**(SubmitKey 는 모달 축 밖 · 설계상 무변경). \
-                                     큐 배달이 이미 CR 을 포함하므로 모달이 닫힌 뒤 자동 제출된다 — 추가 Return 은 \
-                                     불필요하다.",
+                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `cys send-key {0} Return` 을 \
+                                     보내지 마라(거절된다 · 관문을 끈 데몬·옛 데몬에서는 이 화면의 질문·선택 창의 \
+                                     **기본 선택지를 그대로 누른다**). 큐 배달이 이미 CR 을 포함하므로 모달이 닫힌 뒤 \
+                                     자동 제출된다 — 추가 Return 은 불필요하다. 그 창에 답하려던 것이면 `cys read-screen` \
+                                     으로 읽은 뒤 `cys send-key --operator --surface {0} Return`.",
                                     surface_ref(sid)
                                 );
                                 // ★(0.14.42 · A2 C1) 흡수는 **보조** 안전망이다 — 주 문구('보내지 마라')를
@@ -6880,7 +6906,7 @@ fn run(command: Command) -> i32 {
             })
         }
 
-        Command::SendKey { surface, to, queued, keys } => {
+        Command::SendKey { surface, to, queued, operator, keys } => {
             resolve_targets(&surface, &to).and_then(|sids| {
                 for key in &keys {
                     if key_to_bytes(key).is_none() {
@@ -6899,7 +6925,7 @@ fn run(command: Command) -> i32 {
                 // ★(0.14.42 · A2 C2) 짝 Return 표식 — 단일 `Return|Enter` 만(다중 키·별칭은 원시 요청).
                 //   데몬은 이 발신자의 `cys send` 가 방금 큐로 자동 전환됐을 때만 이 Return 1회를
                 //   흡수한다(쓰기 0). 기계 본문 위 Return 은 표식이 있어도 종전처럼 제출된다.
-                let pair = send_key_pair_return(&keys);
+                let pair = !operator && send_key_pair_return(&keys);
                 // ★B3: 큐로 전환된 키가 하나라도 있으면 이 실행의 결론은 "QUEUED" 다 —
                 //   뒤에 "OK" 를 덧붙이면 첫 줄만 읽는 소비 스크립트가 직접 제출로 오독한다.
                 let mut any_fallback = false;
@@ -6910,11 +6936,12 @@ fn run(command: Command) -> i32 {
                     let mut sid_absorbed = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     for key in &keys {
-                        let r = match request(
-                            "surface.send_key",
-                            send_key_request_params(sid, key, queued, pair, from),
-                        ) {
+                        let params = send_key_request_params(sid, key, queued, pair, from);
+                        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) `--operator` = 창에 답하는 키 — 답하기 표를 싣고 큐로는 절대 바꾸지 않는다.
+                        let params = if operator { with_answer_token(params) } else { params };
+                        let r = match request("surface.send_key", params) {
                             Ok(r) => r,
+                            Err(e) if operator && is_typing_guard_err(&e) => return Err(operator_key_not_sent(&e, key, sid)),
                             // ★B3: 제출 Return 이 타이핑 가드에 막히면 소실시키지 않고 큐로
                             //   1회 전환한다(inject_text T-0147-6 동형 · 데몬 계약상
                             //   send_key --queued 는 Return/Enter 전용이라 안전).
@@ -16830,7 +16857,7 @@ fn trust_focus_confirm(
         || {
             request(
                 "surface.send_key",
-                json!({"surface_id": sid, "key": "Down", "authoritative": true}),
+                with_answer_token(json!({"surface_id": sid, "key": "Down", "authoritative": true})),
             )
             .map(|_| ())
         },
@@ -19090,7 +19117,7 @@ fn boot_agent_on_surface(
                 );
                 request(
                     "surface.send_key",
-                    json!({"surface_id": sid, "key": "Return", "authoritative": true}),
+                    with_answer_token(json!({"surface_id": sid, "key": "Return", "authoritative": true})),
                 )
                 .map_err(tag_launch_write)?; // ★(B-360 R2 revise) the folder-trust confirm is a launch write too
                 trust_sends += 1;
@@ -20044,7 +20071,7 @@ fn gate_pending_reobserve(sid: u64, agent: &str, marked_gate: Option<&str>) -> G
             );
             if let Err(e) = request(
                 "surface.send_key",
-                json!({"surface_id": sid, "key": "Return", "authoritative": true}),
+                with_answer_token(json!({"surface_id": sid, "key": "Return", "authoritative": true})),
             ) {
                 eprintln!(
                     "[boot] 관문 보류 재관측({}): Return 전송 실패({e}) — 보류 유지",
@@ -42299,13 +42326,13 @@ mod tests {
     }
 
     /// ★A2-F1 안내 문구 핀 — ① 반사 창을 아는 데몬이면 모달·비모달 안내가 **실제 흡수 범위**(창이 떠 있으면
-    /// 반사 창 안만 · 그 뒤 Return 은 창을 누른다)를 말한다 ② 구 데몬(키 없음)이면 종전 문구 그대로 ③ 흡수
+    /// 반사 창 안만 · 그 뒤 Return 은 거절된다(1.1.25 승인 창 관문) · 답하려면 `--operator`)를 말한다 ② 구 데몬(키 없음)이면 종전 문구 그대로 ③ 흡수
     /// stderr 는 재전송을 **조건부**로 말한다(짝 Return 이었다면 다시 보내지 않는다 — S22 역방향 차단).
     #[test]
     fn a2f1_absorb_guidance_states_reflex_scope_and_conditional_resend() {
         let m = modal_absorb_aux_line(30, Some(2000));
         assert!(m.contains("2초 안의 반사 Return 1회만"), "{m}");
-        assert!(m.contains("창을 누른다") && m.contains("cys read-screen"), "{m}");
+        assert!(m.contains("거절된다") && m.contains("cys read-screen") && m.contains("send-key --operator"), "{m}");
         // 승인 창의 흡수 범위로 TTL 30초를 약속하면 안 된다 — 30초는 **첫기동 관문 예외** 절에만 나온다.
         let (approval_part, gate_part) = m.split_once("단 첫기동 관문 창").expect("관문 예외 절(RF1)");
         assert!(!approval_part.contains("30초"), "창이 떠 있는 동안 TTL 30초를 흡수 범위로 약속하면 안 된다: {m}");
@@ -42326,7 +42353,7 @@ mod tests {
         );
         let e = absorbed_stderr_line();
         assert!(e.contains("짝 Return 이었다면 다시 보내지") && e.contains("cys read-screen"), "{e}");
-        assert!(e.contains("한 번 더 보내라"), "의도적 승인의 회복 경로는 남는다: {e}");
+        assert!(e.contains("send-key --operator"), "의도적 승인의 회복 경로는 남는다: {e}");
         // ★RF1: 재전송 안내는 첫기동 관문 창에서 맨 Return 재전송을 금한다(기본 선택지 `No, exit` = 노드 종료).
         assert!(
             e.contains("첫기동 관문") && e.contains("맨 Return 을 다시 보내지 마라") && e.contains("No, exit"),
@@ -42367,7 +42394,7 @@ mod tests {
         assert!(!send_key_pair_return(&k(&[])));
         // 배선 핀: 첫 요청과 폴백 r2 모두 pair_return 을 싣는다(★B5: 첫 요청은 `send_key_request_params` 헬퍼).
         let src = include_str!("cys.rs");
-        let arm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey");
+        let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
         assert_eq!(arm.matches("\"pair_return\": pair").count(), 1, "폴백 r2(인라인)");
         assert!(arm.contains("send_key_request_params(sid, key, queued, pair, from)"), "첫 요청(헬퍼)");
@@ -42593,7 +42620,7 @@ mod tests {
         assert_eq!(ser(&send_key_request_params(5, "Down", false, false, None)), ser(&legacy));
         // 배선 핀: 첫 요청은 헬퍼(from 포함) · 폴백 r2 는 종전 인라인(from 없음) · from 은 Send 와 같은 해석.
         let src = include_str!("cys.rs");
-        let arm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey");
+        let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
         assert!(arm.contains("send_key_request_params(sid, key, queued, pair, from)"), "첫 요청은 헬퍼 경유");
         assert!(
@@ -42604,6 +42631,46 @@ mod tests {
         let r2 = &r2[..r2.find(")?;").expect("r2 끝")];
         assert!(r2.contains("\"queued\": true, \"pair_return\": pair}"), "폴백 r2 종전 바이트: {r2}");
         assert!(!r2.contains("from"), "폴백 r2 에 from 금지(종전 페이로드 유지): {r2}");
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · S1) `send-key --operator` — 답하기 표만 싣는다(송신 ACL 을 여는 두 이름은 안 싣는다) ·
+    /// `--queued` 와 함께 못 쓴다 · 사람 입력 보호에 막히면 큐로 바꾸지 않고 종료 1.
+    #[test]
+    fn s1_operator_flag_carries_only_the_answer_token_and_never_queues() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["cys", "send-key", "--operator", "--surface", "surface:7", "Return"]).is_ok());
+        assert!(Cli::try_parse_from(["cys", "send-key", "--operator", "--queued", "--surface", "surface:7", "Return"]).is_err());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-s1-op-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, dir.join("cysd.sock"));
+        let base = json!({"surface_id": 7, "key": "Return"});
+        assert_eq!(with_answer_token(base.clone()), json!({"surface_id": 7, "key": "Return", "answer_token": ""}), "표를 못 읽어도 표시는 싣는다");
+        std::fs::write(cys::daemon_state_dir(&cys::socket_path()).join("operator.token"), "tok\n").unwrap();
+        assert_eq!(with_answer_token(base), json!({"surface_id": 7, "key": "Return", "answer_token": "tok"}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = operator_key_not_sent(&format!("{}: {}", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD), "Down", 7);
+        assert!(e.contains("큐에도 넣지 않음") && e.contains("cys send-key --operator --surface surface:7 Down") && !e.contains("--queued"), "{e}");
+        // 배선: 큐 전환 갈래보다 앞에서 끝난다 · 신뢰 자동 확인 세 곳이 같은 표를 싣는다.
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        let arm = prod.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).unwrap().split("Command::SetStatus").next().unwrap();
+        assert!(arm.find("Err(e) if operator && is_typing_guard_err(&e)").unwrap() < arm.find("Err(e) if should_queue_fallback_send_key(").unwrap());
+        assert_eq!(prod.matches("with_answer_token(json!({\"surface_id\": sid, \"key\": \"Return\", \"authoritative\": true}))").count(), 2, "신뢰 확인 Return 두 곳");
+        assert_eq!(prod.matches("with_answer_token(json!({\"surface_id\": sid, \"key\": \"Down\", \"authoritative\": true}))").count(), 1, "신뢰 확인 아래키 한 곳");
+    }
+
+    /// ★1.1.25(R13) 새 데몬의 거절은 큐로 갈아타지 않는다 — 옛 도구의 판정 함수(문구 = `MSG_TYPING_GUARD`·`typing_guard`)로 잰다.
+    /// 되살리기는 그 거절을 「좌석이 살아 있다」 로 읽어 비파괴로 접는다.
+    #[test]
+    fn r13_the_gate_refusal_never_falls_back_to_the_queue() {
+        for can in [true, false] {
+            for text in [true, false] {
+                let e = format!("{}: {}", cys::ERR_APPROVAL_SCREEN, cys::approval_gate_refusal(7, (!text).then_some("Return"), can, None));
+                assert!(!is_typing_guard_err(&e) && !should_queue_fallback_send_key(false, "Return", &e) && !should_queue_fallback_send(false, false, &e), "{e}");
+                assert!(is_recover_refusal(&recover_refusal_from_input_guard(e.clone())), "{e}");
+            }
+        }
     }
 
     /// ★(0.14.42 · A2 C2) ABSORBED 포맷터 — OK·QUEUED 로 시작하지 않고, 본문 상태 3문구 · 다중 대상 접미.
@@ -49568,7 +49635,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let inject = &rv[..rv.find("fn read_screen(").expect("read_screen")];
         assert!(inject.contains("inject_text_on(socket, sid, text, timeout, \"drain\")"), "drain --verify 경로의 kind 가 drain 이 아니다");
         // send-key: 라벨 코드 없음.
-        let karm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey arm");
+        let karm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey arm");
         let karm = karm.split("Command::SetStatus").next().unwrap();
         let helper = item_body(src, "\nfn send_key_request_params(");
         let helper = &helper[..helper.find("\n}\n").expect("함수 끝")]; // 뒤따르는 라벨 함수의 문서 주석은 제외
@@ -58550,7 +58617,7 @@ mod b360_tests {
         let saved = std::env::var_os(cys::ENV_SOCKET);
         let (sock, calls, stop) = send_key_daemon(reply);
         std::env::set_var(cys::ENV_SOCKET, &sock);
-        let rc = run(Command::SendKey { surface: Some("surface:7".into()), to: None, queued: false, keys: vec!["Return".into()] });
+        let rc = run(Command::SendKey { surface: Some("surface:7".into()), to: None, queued: false, operator: false, keys: vec!["Return".into()] });
         stop();
         match &saved {
             Some(v) => std::env::set_var(cys::ENV_SOCKET, v),

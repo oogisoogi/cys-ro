@@ -17896,7 +17896,9 @@ fn apply_resumed_permission_mode(
     let jsonl = std::path::PathBuf::from(format!("{cfg}/projects/{comp}/{id}.jsonl"));
     let mode = cys::permission_mode::of_conversation(&jsonl, noted(id).as_deref());
     let Some(mode) = mode.filter(|m| *m != cys::permission_mode::BYPASS) else { return };
-    let kept = format!("--permission-mode {mode}");
+    // 원래 줄에 자동 승인 인자가 있던 좌석이다 — 되살아난 뒤 사용자가 Shift+Tab 으로 거기 돌아갈 길은 남긴다(TICKET=cysr-1125-permfix-1224).
+    let allow = cys::permission_mode::can_allow_bypass(&jsonl, std::path::Path::new(&cfg));
+    let kept = if allow { format!("{} --permission-mode {mode}", cys::permission_mode::ALLOW_BYPASS_ARG) } else { format!("--permission-mode {mode}") };
     *cmd = cmd.split(' ').map(|t| if t == BYPASS { kept.as_str() } else { t }).collect::<Vec<_>>().join(" ");
     eprintln!("[launch-agent] 승인 방식 유지: 이 대화는 `{mode}` 로 쓰던 것이라 자동 승인 인자를 붙이지 않는다");
 }
@@ -34591,6 +34593,23 @@ mod tests {
         assert_eq!(noted(Some(pm("default")), Some("bypassPermissions")), kept("default"), "적힌 값이 권한을 늘리지 못한다");
         assert_eq!(noted(Some(pm("plan")), Some("bypassPermissions")), base, "자동 승인 좌석이 /clear 뒤 계획만 하다 꺼짐");
         assert_eq!(noted(Some(pm("plan")), Some("auto")), kept("auto"));
+        // 자동 승인으로 돌아갈 길(Shift+Tab): 그 인자를 아는 claude 로 쓰던 대화 + 경고 창에 동의한 설정 폴더에서만. 모르는 판이면 좌석이 안 뜬다.
+        let ver = |v: &str| pm("default") + &format!("{{\"type\":\"user\",\"version\":\"{v}\"}}\n");
+        let both = "claude --allow-dangerously-skip-permissions --permission-mode default --resume s";
+        assert_eq!(run(ver("2.1.357"), base), kept("default"), "동의한 적 없음");
+        for (file, body) in [("settings.json", "{\"skipDangerousModePermissionPrompt\":true}"), (".claude.json", "{\"bypassPermissionsModeAccepted\":true}")] {
+            std::fs::write(dir.join(file), body).unwrap();
+            for v in ["2.0.26", "2.1.0", "2.1.357", "3.0.0-beta.1"] {
+                assert_eq!(run(ver(v), base), both, "{v} · {file}");
+            }
+            for v in ["2.0.25", "1.0.128", "", "x"] {
+                assert_eq!(run(ver(v), base), kept("default"), "{v} · {file}");
+            }
+            assert_eq!(run(pm("default"), base), kept("default"), "판을 모름");
+            assert_eq!(run(ver("2.1.357") + &pm("bypassPermissions"), base), base, "자동 승인 좌석의 줄은 그대로");
+            assert_eq!(run(ver("2.1.357"), "claude --resume s"), "claude --resume s", "없던 좌석에 새 힘을 주지 않는다");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
         // 인자가 없으면 묻지도 않는다
         apply_resumed_permission_mode(&mut "claude --resume n".to_string(), Some("n"), Some(&cfg), Some(cwd), |_| unreachable!());
         // 줄이기만 한다: 사용자가 자동 승인 인자를 뺀 어댑터에는 아무것도 더하지 않는다

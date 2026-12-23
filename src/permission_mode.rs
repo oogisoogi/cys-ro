@@ -58,3 +58,28 @@ pub fn of_conversation(jsonl: &Path, noted: Option<&str>) -> Option<&'static str
     });
     written.or(noted.map(known)).or(planned.then_some("default"))
 }
+
+/// 다른 방식으로 띄운 좌석에서도 Shift+Tab 으로 자동 승인에 돌아갈 수 있게 하는 claude 인자. 방식 자체는 바꾸지 않는다.
+pub const ALLOW_BYPASS_ARG: &str = "--allow-dangerously-skip-permissions";
+
+/// [`ALLOW_BYPASS_ARG`] 를 아는 첫 claude(공개 꾸러미 대조: 2.0.25 까지 없고 2.0.26 부터 있다).
+const ALLOW_BYPASS_SINCE: (u32, u32, u32) = (2, 0, 26);
+
+/// 되살리는 줄에 [`ALLOW_BYPASS_ARG`] 를 붙여도 좌석이 뜨는가. 둘 다 확인된 때만 붙인다:
+/// ⑴ 이 대화를 마지막으로 쓴 claude 가 그 인자를 안다 — 모르는 판은 오류를 내고 끝나 좌석이 아예 안 뜬다.
+/// ⑵ 사용자가 자동 승인 방식의 경고 창에 이미 동의했다 — 아니면 claude 가 그 창(기본값 「아니요, 끝내기」)에서 멈춘다.
+pub fn can_allow_bypass(jsonl: &Path, config_dir: &Path) -> bool {
+    let knows = last_line(jsonl, "version", |v| parse_version(v["version"].as_str()?)).is_some_and(|v| v >= ALLOW_BYPASS_SINCE);
+    let agreed = |file: &str, key: &str| {
+        let text = std::fs::read_to_string(config_dir.join(file)).ok()?;
+        serde_json::from_str::<Value>(&text).ok()?[key].as_bool()
+    };
+    knows
+        && (agreed("settings.json", "skipDangerousModePermissionPrompt") == Some(true)
+            || agreed(".claude.json", "bypassPermissionsModeAccepted") == Some(true))
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut n = text.split(['.', '-', '+']).map(|p| p.parse().ok());
+    Some((n.next()??, n.next()??, n.next()??))
+}

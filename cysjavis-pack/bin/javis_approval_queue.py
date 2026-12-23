@@ -1045,9 +1045,10 @@ def _load_state():
     obj, err = _read_json(STATE_PATH, unreadable=True)
     if obj is None and err == "unreadable":
         # 1124 fix3 ①(검증2 잔가지 2): 있는데 못 읽음(점유·권한) = 손상이 아니다 — 격리·새 상태로 덮으면 시간창·이월·다이제스트
-        #   기록을 잃는다. 쓰지 않고 사실대로 실패(호출 명령이 소리 나게 끝남 · 다음 호출이 다시 읽음).
+        #   기록을 잃는다. 쓰지 않고 사실대로 실패(호출 명령이 소리 나게 끝남 · 다음 호출이 다시 읽음 · 항목 등재 뒤의
+        #   _dispatch 만 받아서 계수 없이 배달).
         _ledger_append({"event": "state_unreadable", "path": _relativize(STATE_PATH),
-                        "note": "읽기 거부 — 덮지 않음 · 이번 명령 실패"})
+                        "note": "읽기 거부 — 덮지 않음"})
         raise PermissionError(13, "state.json 을 못 읽음(점유·권한) — 덮지 않고 실패: %s" % STATE_PATH)
     if obj is None:
         if err == "corrupt":
@@ -2098,7 +2099,20 @@ def _dispatch(item, target=None, task_key=None, reason=None, fallback=None):
     """
     if fallback is None:
         _t, fallback = _route_for(item["class"])
-    dec = _state_update(lambda s: _route_decision(s, item))
+    try:
+        dec = _state_update(lambda s: _route_decision(s, item))
+    except OSError as e:
+        # 1124(TICKET=cysr-1124-notify-1223): 여기는 항목 등재(claim) 뒤다 — state.json 을 못 읽거나(fix3 ①) 못 썼다고 명령을 끝내면
+        #   항목은 pending·notified_at 빔으로 남고 같은 rid 재제출은 duplicate 라 알림이 영영 안 나간다. state 는 건드리지 않고(원본 보존)
+        #   이 1건만 계수 없이 바로 배달한다. 저장 못 한 판정의 억제 표식도 지운다(묶어 보낼 목록에 없는 항목이 억제만 된다).
+        #   계속 막힌 상태면 다음 명령은 등재 앞의 첫 읽기(_maintenance)에서 멈춘다 — 상한을 안 거치는 것은 이 명령 안의 항목뿐이다.
+        item.update({"rate_overflow": False, "deferred_to_digest": False, "grace_held": False})
+        dec = {"route": "delivered"}
+        _ledger_append({"event": "route_state_unavailable", "request_id": item["request_id"],
+                        "why": _oneline("%s: %s" % (type(e).__name__, e), 200),
+                        "note": "경로 판정 불가 — state 는 그대로 · 계수 없이 즉시 배달"})
+        sys.stderr.write("[approval-queue] 경로 판정 불가(state.json) — %s 계수 없이 즉시 배달: %s\n"
+                         % (item["request_id"], e))
     route = dec["route"]
     if dec.get("crossed"):
         _emit("resource.soft", {"metric": "approval_queue_source_rate",

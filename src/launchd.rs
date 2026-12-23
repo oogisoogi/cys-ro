@@ -463,20 +463,36 @@ fn remove_if_there(path: &Path) -> std::io::Result<()> {
 }
 
 /// 등록 파일을 지우기 앞에 사본을 뜬다. 등록 파일이 없으면 앞서 뜬 사본을 그대로 둔다(중간에 죽었다 다시 도는 경우).
-/// 못 떠도 업데이트는 간다 — 이때 앞 사본도 치운다(남기면 다시 등록할 때 낡은 값이 얹힌다). 오류 = 앞 사본마저 못 치웠다.
+/// 오류 = 사본이 없으니 등록 파일을 지우지 않는다. 읽히는 파일이면 다음 등록이 거기서 값을 그대로 잇는다(등록 파일이 사본을 이긴다).
+/// **읽을 수 없는** 파일은 그 자리에 두면 다음 등록이 막혀 데몬이 뜨지 않는다 → 통째로 옮겨 둔다. 링크면 링크만 지워도 원본이 남는다.
 fn keep_copy(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
-    let copied = match std::fs::read(path) {
+    let raw = match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        read => read.and_then(|raw| write_private(kept, KEPT_COPY, &raw)),
+        raw => raw,
     };
-    let Err(why) = copied else { return Ok(()) };
-    // 사본 폴더 자리에 다른 파일이 있으면(ENOTDIR) 앞 사본도 없다.
-    let cleared = remove_if_there(&kept.join(KEPT_COPY)).or_else(|e| if kept.is_dir() { Err(e) } else { Ok(()) });
-    match &cleared {
-        Ok(()) => note(log, &format!("등록 파일의 사본을 뜨지 못했다 — 직접 넣은 설정이 이번 갱신에서 처음 상태로 돌아간다: {why}")),
-        Err(e) => note(log, &format!("등록 파일의 사본을 뜨지도 낡은 사본을 치우지도 못했다 — 등록 파일을 지우지 않는다: {why} · {e}")),
-    }
-    cleared
+    let why = match raw {
+        Ok(raw) => match write_private(kept, KEPT_COPY, &raw) {
+            Ok(()) => return Ok(()),
+            Err(why) => why,
+        },
+        Err(why) => {
+            let aside = match std::fs::read_link(path) {
+                Ok(to) => Ok(path.parent().unwrap_or(Path::new("/")).join(to)),
+                Err(_) => set_aside(kept, path),
+            };
+            // 앞서 뜬 낡은 사본이 남으면 다시 등록할 때 그 값이 얹힌다. 사본 폴더 자리에 다른 파일이 있으면 앞 사본도 없다.
+            let cleared = remove_if_there(&kept.join(KEPT_COPY)).or_else(|e| if kept.is_dir() { Err(e) } else { Ok(()) });
+            match aside.and_then(|at| cleared.map(|()| at)) {
+                Ok(at) => {
+                    note(log, &format!("등록 파일을 읽지 못해 사본을 뜨지 못했다 — 원본은 {} 에 두고 처음 설정으로 등록한다: {why}", at.display()));
+                    return Ok(());
+                }
+                Err(e) => std::io::Error::other(format!("{why} · {e}")),
+            }
+        }
+    };
+    note(log, &format!("등록 파일의 사본을 뜨지 못했다 — 등록 파일을 지우지 않고 그대로 둔다: {why}"));
+    Err(why)
 }
 
 /// 원본을 번호 붙은 이름으로 남긴다. 앞서 남긴 것을 덮지 않는다(같은 바이트면 하나면 된다).
@@ -521,7 +537,7 @@ pub fn unregister_for_update() -> std::io::Result<()> {
     Ok(())
 }
 
-/// [`unregister_for_update`] 의 파일 몫. 낡은 사본을 못 치웠으면 등록 파일을 남긴다(다시 등록할 때 등록 파일이 이긴다).
+/// [`unregister_for_update`] 의 파일 몫. 사본을 못 떴으면 등록 파일을 남긴다(다시 등록할 때 등록 파일이 이긴다).
 fn unregister_at(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
     keep_copy(path, kept, log)?;
     if let (false, Ok(to)) = (path.exists(), std::fs::read_link(path)) {
@@ -1462,15 +1478,33 @@ mod tests {
         write_plist_at(&path, daemon, &log).unwrap();
         assert_eq!((plutil_raw(&path, "ProcessType"), plutil_raw(&path, "ThrottleInterval")), ("Interactive".into(), "33".into()));
         assert!(!copy.exists(), "낡은 사본이 남았다");
-        // 못 뜨면 한 줄 적고, 앞서 뜬 낡은 사본도 남기지 않는다.
+        // 읽을 수 없으면 한 줄 적고 원본을 통째로 옮겨 둔다. 앞서 뜬 낡은 사본은 남기지 않는다.
         keep_copy(&path, &kept, &log).unwrap();
         set_mode(&path, 0o000);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
         keep_copy(&path, &kept, &log).unwrap();
         assert!(!copy.exists() && std::fs::read_to_string(&log).unwrap().contains("사본을 뜨지 못했다"));
-        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists() && kept.join(format!("{UNMOVED}1")).exists(), "하나뿐인 원본을 지웠다");
         write_plist_at(&path, daemon, &log).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(daemon, &log));
+        sweep(&path);
+    }
+
+    /// ★codex 1.1.25 1R ⑥: 읽을 수 없는 파일을 가리키는 링크는 링크만 지운다 — 그대로 두면 다음 등록이 막히고, 원본은 가리키던 자리에 남는다.
+    #[test]
+    fn a_link_to_an_unreadable_file_never_blocks_the_next_register() {
+        let (kept, log, path) = user_file("linknoread", APP_DAEMON);
+        let real = kept.with_file_name("dotfiles.plist");
+        std::fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let old = std::fs::read(&real).unwrap();
+        set_mode(&real, 0o000);
+        unregister_at(&path, &kept, &log).unwrap();
+        write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(Path::new(APP_DAEMON), &log));
+        set_mode(&real, 0o600);
+        assert_eq!(std::fs::read(&real).unwrap(), old);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("dotfiles.plist"), "원본의 자리를 말하지 않았다");
         sweep(&path);
     }
 

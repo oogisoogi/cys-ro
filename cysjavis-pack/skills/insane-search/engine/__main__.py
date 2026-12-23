@@ -114,6 +114,14 @@ def main(argv: list[str] | None = None) -> int:
             print("   ➜ must_invoke_playwright_mcp = TRUE — drive MCP Playwright from the agent session.", file=sys.stderr)
         print("════════════════════════════════════════════════════════════════", file=sys.stderr)
 
+    # curl_cffi 가 없어 못 가져온 것이면 까닭과 설치 명령을 한 줄 말한다(stderr · 스스로 깔지 않는다).
+    # 명령은 cmd·PowerShell·bash 에서 모두 도는 겹따옴표 · 가상환경에서는 pip 가 --user 를 거절하므로 뺀다.
+    if (not result.ok and (result.dep_signals.get("curl_cffi") or {}).get("avail") == "absent"
+            and any(a.executor == "curl_cffi" for a in result.trace)):
+        user = "" if sys.prefix != sys.base_prefix else " --user"
+        print("[engine] curl_cffi 가 없어 가져오지 못했습니다. 사용자가 설치를 원하면: "
+              f'python3 -m pip install{user} -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml', file=sys.stderr)
+
     if args.json:
         payload = result.to_dict()
         print(json.dumps(payload, ensure_ascii=False, indent=2))

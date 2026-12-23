@@ -245,7 +245,8 @@ export function boardAcctTitle(r: AcctLimitRow): string {
 }
 
 /** (TICKET=cysr-1124-winusage-1224) 값이 아직 없는 Claude 계정 한 줄 — 이름 · 요금제 · 쉬운 말. 윈도우는 상태줄이 유일한 원천이라 첫 대답 전엔
- *  값이 없는 것이 정상인데, 상황판이 값 있는 계정만 그려 칸이 통째로 사라졌다(12-24 박사님 「계정 정보가 뜨지 않는다」). */
+ *  값이 없는 것이 정상인데, 상황판이 값 있는 계정만 그려 칸이 통째로 사라졌다(12-24 박사님 「계정 정보가 뜨지 않는다」).
+ *  값이 온 계정이 **하나뿐**이면 막대 줄에 이름이 없으므로 그 이름 줄도 여기서 낸다(note "" · 막대 앞에 그린다). */
 export interface WaitingAcct { key: string; master: boolean; name: string; plan: string; note: string; title: string }
 export const WAITING_NOTE = "첫 대답 뒤에 숫자가 나와요";
 /** 요금제 등급 원문(「default_claude_max_20x」) → 짧은 말. 모르는 등급은 "" (원문은 말풍선). */
@@ -256,9 +257,9 @@ function planShort(plan: unknown): string {
 /** 그릴 계정 = 지금 쓰는(in_use) 값 없는 계정 · 값 있는 계정이 하나도 없으면 쓰는지 모르는 계정까지(칸이 통째로 비지 않게) · 이전 로그인은 뺀다. */
 export function waitingAccounts(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): WaitingAcct[] {
   const all = [...(accounts ?? [])].filter(Boolean);
-  const valued = accountRates(all, nowSecs).length > 0;
+  const barred = accountLimitRows(all, nowSecs).map((r) => r.key);
   return (all as unknown as AcctRow[])
-    .filter((a) => a.provider === "claude" && !a.rate?.length && !isPreviousLogin(a) && (a.in_use === true || !valued))
+    .filter((a) => (barred.length === 1 && barred[0] === acctKey(a)) || (a.provider === "claude" && !a.rate?.length && !isPreviousLogin(a) && (a.in_use === true || !barred.length)))
     .map((a) => {
       const key = acctKey(a);
       const name = accountShortLabel(a);
@@ -266,6 +267,7 @@ export function waitingAccounts(accounts: readonly AccountLike[] | null | undefi
       const err = a.source_error && a.source_error !== NO_SOURCE_CODE ? unobservedStatus(a) : null; // 원천 없음 = 고장이 아니라 「아직」
       const master = masterKey != null && key === masterKey;
       const title = [...(master ? [MASTER_ACCT_NOTE] : []), name, ...(a.plan ? [`요금제: ${a.plan}`] : []), err?.detail ?? "이 계정으로 첫 대답을 받으면 5시간 · 7일 사용량이 여기에 나와요."].join("\n");
+      if (barred.includes(key)) return { key, master, name, plan, note: "", title: title.slice(0, title.lastIndexOf("\n")) };
       return { key, master, name, plan, note: err?.text ?? WAITING_NOTE, title };
     });
 }
@@ -379,6 +381,24 @@ function calmUsageTable(rows: readonly AcctLimitRow[], o: BoardPaintOpts): HTMLE
   return t;
 }
 
+/** 값 없는 계정 줄(이름 · 요금제 / 쉬운 말) — 막대 하나짜리 계정은 이름만(note ""). */
+function waitLine(a: WaitingAcct): HTMLElement {
+  const w = document.createElement("div");
+  w.className = "ws-board-wait";
+  w.title = a.title;
+  const nm = document.createElement("span");
+  nm.className = `ws-board-acct-name${a.master ? " master" : ""}`;
+  nm.textContent = a.plan ? `${a.name} · ${a.plan}` : a.name;
+  w.appendChild(nm);
+  if (a.note) {
+    const note = document.createElement("span");
+    note.className = "ws-board-wait-note";
+    note.textContent = a.note;
+    w.appendChild(note);
+  }
+  return w;
+}
+
 export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts): void {
   const frag = document.createDocumentFragment();
   const calm = !!o.calm && !o.compact;
@@ -436,6 +456,7 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
   const calmAccts = calm && (o.accounts?.length ?? 0) >= 1 ? (o.accounts as readonly AcctLimitRow[]) : null;
   if (calmAccts) frag.appendChild(calmUsageTable(calmAccts, o));
   if (o.limit && !o.compact && !calmAccts) {
+    for (const a of o.waiting ?? []) if (!a.note) frag.appendChild(waitLine(a)); // 막대 하나 = 누구 것인지 이름 먼저
     // (1g) 둘째 줄 = 가장 높은 한도의 막대 + % + 초기화까지 · 누르면 아래 사용량 칸(모델별 7d · 5h · 가장 낡음)을 펼친다.
     const lim = document.createElement("button");
     lim.type = "button";
@@ -519,19 +540,7 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     });
     frag.appendChild(lim);
   }
-  for (const a of o.compact ? [] : (o.waiting ?? [])) {
-    const w = document.createElement("div");
-    w.className = "ws-board-wait";
-    w.title = a.title;
-    const nm = document.createElement("span");
-    nm.className = `ws-board-acct-name${a.master ? " master" : ""}`;
-    nm.textContent = a.plan ? `${a.name} · ${a.plan}` : a.name;
-    const note = document.createElement("span");
-    note.className = "ws-board-wait-note";
-    note.textContent = a.note;
-    w.append(nm, note);
-    frag.appendChild(w);
-  }
+  for (const a of o.compact ? [] : (o.waiting ?? [])) if (a.note) frag.appendChild(waitLine(a));
   if (o.acctWarn && !o.compact) {
     const w = document.createElement("div");
     w.className = "ws-board-acct";

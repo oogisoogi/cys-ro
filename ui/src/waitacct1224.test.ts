@@ -63,12 +63,19 @@ describe("실물 장면 — 계정 하나 · 값 없음", () => {
 
 describe("누구를 그리나", () => {
   const names = (l: unknown[]) => waitingAccounts(l as never, now).map((w) => w.key);
-  test("값이 온 계정은 빠진다 — 값이 오면 종전 줄로 바뀐다", () => {
-    expect(names([seen("a1")])).toEqual([]);
-    expect(waits(draw([seen("a1")], { limit: "40%" })).length).toBe(0);
+  test("값이 온 계정이 하나 = 막대 앞에 이름 줄만(쉬운 말 없음) · 간결 표는 이름이 이미 있어 안 그린다", () => {
+    const h = draw([seen("a1")], { limit: "40%" });
+    expect(waits(h).map((w) => w.textContent)).toEqual(["claude · Max 20x"]);
+    const order = h.children.map((c) => c.className.split(" ")[0]);
+    expect(order.indexOf("ws-board-wait")).toBe(order.indexOf("ws-board-limit") - 1);
+    expect(waits(draw([seen("a1")], { limit: "40%", calm: true })).length).toBe(0);
+  });
+  test("값이 온 계정이 둘 이상 = 계정마다 이름이 이미 있어 덧붙이지 않는다", () => {
+    expect(names([seen("a1"), seen("a2")])).toEqual([]);
   });
   test("다른 계정에 값이 있으면 지금 쓰는 계정만 덧붙인다(안 쓰는 로그인으로 줄이 늘지 않게)", () => {
-    expect(names([seen("a1"), acct("a2"), acct("a3", { in_use: false }), acct("a4", { in_use: null })])).toEqual(["claude:a2"]);
+    expect(names([seen("a1"), acct("a2"), acct("a3", { in_use: false }), acct("a4", { in_use: null })])).toEqual(["claude:a1", "claude:a2"]);
+    expect(waitingAccounts([seen("a1"), acct("a2")], now).map((w) => w.note)).toEqual(["", WAITING_NOTE]);
   });
   test("값이 하나도 없으면 쓰는지 모르는 계정도 보인다 · 이전 로그인은 빼고", () => {
     expect(names([acct("a1", { in_use: null }), acct("a2", { in_use: false, current_profiles: [] })])).toEqual(["claude:a1"]);

@@ -305,3 +305,43 @@ fn a_codex_offer_holds_the_queue_only_while_it_is_up() {
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(String::from_utf8_lossy(&b.got("worker-t")).matches("report one").count(), 1, "한 번만 배달");
 }
+
+/// (처분 1 · 독립 검증 막음 1) 글(HELD)과 Return 사이에 창이 뜬 때 — 다른 소켓의 좌석 · 같은 데몬의 좌석 · 좌석 밖 셋 다: 창에 0 · 큐로 갔다고 답함 ·
+/// 창이 닫히면 딱 한 번 제출 · 빈 Return 이 하나 더 들어가지 않음.
+#[test]
+fn a_held_body_caught_by_a_dialog_is_submitted_once_for_every_caller() {
+    let b = Iso::new("held");
+    let m = b.shell("master");
+    let who = ["other-socket", "seat", "outside"];
+    let seats: Vec<(u64, String)> = who.iter().map(|w| (b.agent(&format!("worker-{w}"), READY), format!("worker-{w}"))).collect();
+    let run = |i: usize, step: &str, args: &str| -> String {
+        let cys = format!("{CYS} --socket {}", b.sock.display());
+        let name = format!("{}-{step}", who[i]);
+        if i == 1 {
+            let o = b.base.join("out").join(&name);
+            b.type_in(m, &format!("( {cys} {args} ) > {o} 2>&1; echo rc=$? >> {o}", o = o.display()));
+            return b.wait_out(&name);
+        }
+        let env = if i == 0 { "export CYS_SOCKET=/tmp/no-such-hq.sock CYS_SURFACE_ID=surface:9 CYS_ROLE=master; " } else { "" };
+        b.outside(&name, &format!("{env}{cys} {args}"))
+    };
+    for (i, (t, role)) in seats.iter().enumerate() {
+        let r = run(i, "send", &format!("send --surface {t} 'report one'"));
+        assert!(r.contains("HELD") && r.contains("rc=0"), "{}: 전제: {r}", who[i]);
+        b.show(role, &ask_dialog());
+        let r = run(i, "ret", &format!("send-key --surface {t} Return"));
+        assert!(r.contains("rc=0") && r.contains("QUEUED (depth 1)") && !r.contains("\nOK") && !r.starts_with("OK"), "{}: 큐로 갔다고 말하지 않는다: {r}", who[i]);
+        assert_eq!(b.got(role), b"", "{}: 창에 닿았다", who[i]);
+        b.show(role, READY);
+    }
+    let end = Instant::now() + Duration::from_secs(60);
+    while seats.iter().any(|(_, r)| !b.got(r).ends_with(b"\r")) {
+        assert!(Instant::now() < end, "배달되지 않은 좌석이 있다: {:?}", seats.iter().map(|(_, r)| String::from_utf8_lossy(&b.got(r)).into_owned()).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(7)); // 큐 배달 주기 한 번 더 — 빈 Return 이 뒤따르는지
+    for (i, (_, role)) in seats.iter().enumerate() {
+        let g = String::from_utf8_lossy(&b.got(role)).into_owned();
+        assert_eq!((g.matches("report one").count(), g.matches('\r').count()), (1, 1), "{}: {g:?}", who[i]);
+    }
+}

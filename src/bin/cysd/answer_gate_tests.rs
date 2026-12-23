@@ -525,7 +525,13 @@ fn r6_a_chat_body_that_mentions_the_footer_is_not_a_dialog() {
     let fx = fx("r6foot");
     let _c = cast(&fx);
     let mut bad = Vec::new();
-    for foot in ["enter to confirm · esc to cancel", "enter to select · ↑/↓ to navigate · esc to cancel"] {
+    for foot in [
+        "enter to confirm · esc to cancel",
+        "enter to select · ↑/↓ to navigate · esc to cancel",
+        // ★틈 4(REPORT §4-4 · master#2ae1010d) 옛 대문자 안내 줄 — 지금 붉음: 글이 있는 입력칸 · codex 대기.
+        "Enter to confirm · Esc to cancel",
+        "Enter to select · ↑/↓ to navigate · Esc to cancel",
+    ] {
         let say = format!("⏺ 창 맨 아래에는 이렇게 적혀 있습니다.\n  {foot}");
         let ko = |draft: &str| {
             let (scr, (r, c)) = composer(draft);
@@ -547,7 +553,34 @@ fn r6_a_chat_body_that_mentions_the_footer_is_not_a_dialog() {
             }
         }
     }
+    // (처분 3 · codex r1 4) codex 권유 창의 안내 줄을 답 끝에서 설명한 화면 — 위쪽 `›` 는 사용자의 옛 질문이다.
+    for body in [
+        "› 창 안내 줄이 뭐예요?\n\n• 맨 아래에는 이렇게 적혀 있습니다.\n\n  ↑↓ choose · enter select · esc dismiss",
+        "› 창 안내 줄이 뭐예요?\n\n• 맨 아래에는 이렇게 적혀 있습니다.\n  ↑↓ choose · enter select · esc dismiss",
+    ] {
+        let t = fx.seat("worker-1", "codex", T);
+        let scr = format!("{body}\n\n{RULE}\n› Ask Codex to do anything\n{RULE}\n  GPT-6.1-Sol high · ~/w\n");
+        let row = scr.lines().position(|l| l.starts_with("› Ask")).unwrap() as u16 + 1;
+        paint_at(&t, &scr, Some((row, 3)));
+        let r = fx.key(W, &t, "Down");
+        if r["ok"] != json!(true) || fx.bytes(&t) != b"\x1b[B" {
+            bad.push(format!("권유 줄 인용: {}", r["error"]["code"]));
+        }
+    }
     assert!(bad.is_empty(), "보통 화면을 창으로 읽었다 {} 건\n{}", bad.len(), bad.join("\n"));
+}
+
+/// 틈 4 의 반대쪽 — 대문자 안내 줄이 **맨 아래**에 있는 진짜 창(옛 판 Claude)은 고친 뒤에도 창이다(초록 유지).
+#[test]
+fn r6_an_old_dialog_with_the_uppercase_footer_at_the_bottom_is_still_a_dialog() {
+    let fx = fx("r6upper");
+    let _c = cast(&fx);
+    let t = fx.seat("worker-1", "claude", T);
+    for foot in ["Enter to confirm · Esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel"] {
+        paint(&t, &format!("⏺ 작업\n{RULE}\n Which one?\n\n ❯ 1. First\n   2. Second\n\n {foot}\n"));
+        let r = fx.key(M, &t, "Return");
+        refused_clean(&fx, &t, &r, foot);
+    }
 }
 
 /// 죽은 좌석(창 그림 아래 셸)과 살았는지 모르는 좌석은 막지 않는다 — 되살리기의 입력줄 정리 키가 닿는다.
@@ -681,36 +714,53 @@ fn r14_r18_our_own_numbered_draft_is_not_a_dialog_but_a_real_one_below_is() {
 
 // ───────────────────────────── R20 ─────────────────────────────
 
-/// 창이 없을 때 보류된 글 → 창이 뜬 뒤의 Return: 창에 바이트 0 · 글은 한 번만 남는다(보류 또는 큐).
+/// (처분 1 · codex r1 1) 창이 없을 때 보류된 글 → 창이 뜬 뒤의 Return: 창에 바이트 0 · 글은 **그 요청 안에서** 큐로 한 번. 보류 기한(60초) 직전에
+/// 와도 같다. 옛 명령줄이 `--queued Return` 을 다시 보내도 늘지 않는다.
 #[test]
-fn r20_a_body_held_before_the_dialog_never_lands_on_it() {
+fn r20_a_body_held_before_the_dialog_goes_to_the_queue_in_the_same_request() {
     for (name, agent, screen) in dialogs() {
-        for authoritative in [false, true] {
+        for (authoritative, held_ms) in [(false, 0), (true, 0), (false, 59_500)] {
             let fx = fx("r20");
             let _c = cast(&fx);
             let t = fx.seat("worker-1", agent, T);
-            let what = format!("{name} · 권위 {authoritative}");
+            let what = format!("{name} · 권위 {authoritative} · 보류 {held_ms}ms");
             if agent == "codex" { paint_at(&t, CODEX_READY, Some((37, 3))) } else { show_composer(&t, "") }
             let h = fx.text(M, &t, "보류된 글", json!({"authoritative": authoritative}));
             assert_eq!(h["result"]["held"], json!("awaiting_submit"), "{what}: 전제: {h}");
+            t.submit_assoc.lock().unwrap().backdate(Duration::from_millis(held_ms));
             paint(&t, &screen);
             let r = fx.rpc(M, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "authoritative": authoritative}));
-            assert_eq!(r["ok"], json!(false), "{what}: {r}");
+            assert_eq!((&r["ok"], &r["result"]["queued"], &r["result"]["queued_reason"]), (&json!(true), &json!(true), &json!("dialog")), "{what}: {r}");
             assert_eq!(fx.bytes(&t), b"", "{what}: 창에 바이트가 닿았다");
-            assert_eq!((t.submit_assoc.lock().unwrap().len(), queue(&t).len()), (1, 0), "{what}: 글은 보류에 한 번");
-            // 자격 있는 답하기 키 = 글을 꺼내지 않고 키만.
+            assert_eq!((t.submit_assoc.lock().unwrap().len(), queue(&t)), (0, vec!["보류된 글".to_string()]), "{what}: 글은 큐에 한 번");
+            // 옛 명령줄의 재전송 · 자격 있는 답하기 키 — 큐는 그대로 하나.
+            let r = fx.rpc(M, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "queued": true}));
+            refused(&r, &what);
             let r = fx.answer(M, &t, "Return", "");
             assert_eq!(r["ok"], json!(true), "{what}: {r}");
-            assert_eq!(fx.bytes(&t), b"\r", "{what}");
-            assert_eq!(t.submit_assoc.lock().unwrap().len(), 1, "{what}: 답하기 키가 글을 꺼냈다");
-            // 명령줄 도구의 전환(--queued Return) = 큐에 한 번.
-            paint(&t, &screen);
-            let r = fx.rpc(M, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "queued": true}));
-            assert_eq!(r["result"]["bound"], json!("legacy"), "{what}: {r}");
-            assert_eq!(fx.bytes(&t), b"", "{what}");
-            assert_eq!((t.submit_assoc.lock().unwrap().len(), queue(&t)), (0, vec!["보류된 글".to_string()]), "{what}");
+            assert_eq!((fx.bytes(&t), queue(&t).len()), (b"\r".to_vec(), 1), "{what}");
         }
     }
+}
+
+/// (처분 2 · codex r1 2) 「창이면 쓰지 마라」 를 실은 Return 이 거절되면 짝 맞춘 글은 미배달로 끝난다 — 되살아나 다음 Return 에 실리지 않는다.
+#[test]
+fn r20_a_refused_cycle_body_ends_undelivered_and_is_not_revived() {
+    let fx = fx("r20c");
+    let _c = cast(&fx);
+    let t = fx.seat("worker-1", "claude", T);
+    show_composer(&t, "");
+    let h = fx.text(M, &t, "[CYCLE] 저장", json!({"authoritative": true}));
+    assert_eq!(h["result"]["held"], json!("awaiting_submit"), "전제: {h}");
+    paint(&t, ASK);
+    let r = fx.rpc(M, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "authoritative": true, "refuse_on_approval": true}));
+    refused_clean(&fx, &t, &r, "순환 Return");
+    assert_eq!(t.submit_assoc.lock().unwrap().len(), 0, "거절된 순환 글이 보류로 되살아났다");
+    let gone = fx.events("surface.submit_undelivered");
+    assert_eq!(gone.iter().filter(|e| e["payload"]["reason"] == json!("refused_on_approval")).count(), 1, "{gone:?}");
+    show_composer(&t, "");
+    fx.key(M, &t, "Return");
+    assert!(!String::from_utf8_lossy(&fx.bytes(&t)).contains("CYCLE"), "뒤의 Return 이 거절된 글을 실었다");
 }
 
 // ───────────────────────────── R9 · R21 ─────────────────────────────

@@ -42673,6 +42673,27 @@ mod tests {
         }
     }
 
+    /// (처분 4 · codex r1 5) 직접 보낸 글의 답이 `queued=true`(갱신 정비 중 보류 로그)면 `OK` 가 아니라 `QUEUED` — 뒤에 Return 을 더 보내지 않게.
+    #[test]
+    fn direct_send_answered_with_queued_is_printed_as_queued() {
+        let hold = json!({"surface_id": 3, "held": true, "hold_seq": 7, "queued": true});
+        assert!(send_direct_result_line(&hold, 3, "").starts_with("QUEUED"), "{}", send_direct_result_line(&hold, 3, ""));
+        assert!(send_direct_result_line(&json!({"queued": true, "depth": 2}), 3, " → surface:3").starts_with("QUEUED (depth 2)"));
+        assert_eq!(send_direct_result_line(&json!({"sent": true}), 3, ""), "OK");
+    }
+
+    /// (처분 5 · codex r1 6) 윈도우 안전망 재시도는 창 때문에 거절된 글을 직접 다시 보내지 않는다(바로 큐로) — 다른 거절은 종전대로 재시도.
+    #[test]
+    fn windows_retry_leaves_a_dialog_refusal_to_the_queue() {
+        for (tag, want) in [("modal", 0), ("pending_input", 1)] {
+            let (calls, clock) = (std::cell::Cell::new(0), std::cell::Cell::new(0u64));
+            let first = Err(format!("{} [{}:{tag}]", cys::MSG_TYPING_GUARD, cys::DRAFT_GATE_TAG));
+            let r = send_guard_wait_retry(first, true, false, 6, || { calls.set(calls.get() + 1); Ok(json!({"held": "awaiting_submit"})) },
+                |ms| clock.set(clock.get() + ms), || clock.get());
+            assert_eq!((calls.get(), r.is_err()), (want, want == 0), "{tag}");
+        }
+    }
+
     /// ★(0.14.42 · A2 C2) ABSORBED 포맷터 — OK·QUEUED 로 시작하지 않고, 본문 상태 3문구 · 다중 대상 접미.
     #[test]
     fn a2_absorbed_formatter_three_states_and_tag() {

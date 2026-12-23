@@ -3,7 +3,8 @@
 
 이 스캐너는 팩 발행을 막는 보안 관문이다. 빠르게 고치면서 **잡는 것이 달라지면 안 된다.**
 그래서 고치기 전 판(1.1.24)을 글자 그대로 fixtures/scan-pack-secrets-1124/ 에 얼려 두고,
-일부러 심은 묶음에서 두 판의 표준출력·표준오류·끝 코드를 통째로 맞춰 본다.
+일부러 심은 묶음에서 두 판의 표준출력·표준오류·끝 코드를 통째로 맞춰 본다(두 판 모두 LC_ALL=C 로).
+옛 판이 놓치던 것(못 읽는 파일 · git 실패 · 줄바꿈 이름 · 깨진 글자 줄 · 우분투의 이진 파일)은 BaselineGaps 가 따로 잰다.
 둘이 같이 눈먼 경우를 막으려고, 심은 것마다 「정말 잡혔는가」 도 따로 묻는다.
 
 심는 글자는 모두 조각으로 만든다 — 이 파일이 다른 비밀 검사(secret-scan.sh --all)에 걸리지 않게.
@@ -37,7 +38,6 @@ PLANTED = [
     ("a/tok-bearer.md", "Authorization: " + "Bearer " + "abc.def-" * 3, "Bearer " + "abc.def-" * 3),
     ("a/key-dq.py", "api" + '_key" = "' + "Q1w2" * 4 + '"', "api" + '_key" = "' + "Q1w2" * 4),
     ("a/key-sq.py", "api" + "-key = '" + "Q1w2" * 4 + "'", "api" + "-key = '" + "Q1w2" * 4),
-    ("a/key-bracket.py", 'd["' + "api" + '_key"] = "' + "Q1w2" * 4 + '"', None),  # 옛 판도 못 잡는 꼴(그대로 둠)
     ("a/key-plain.py", "api" + "key='" + "Q1w2" * 4 + "'", "api" + "key='" + "Q1w2" * 4),
     ("b/빈칸 든 이름.md", f"x {U}spaceuser", f"{U}spaceuser"),
     ("b/한글이름.md", f"x {U}hanguser", f"{U}hanguser"),
@@ -96,17 +96,31 @@ class Repo:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-class ScanPackSecrets(unittest.TestCase):
+class Base(unittest.TestCase):
     def repo(self, files):
         r = Repo(files)
         self.addCleanup(r.close)
         return r.dir
 
     def same(self, d, env=None):
+        env = {"LC_ALL": "C", **(env or {})}
         old, new = run_both(d, env)
         self.assertEqual(old, new, "옛 판과 새 판의 출력·끝 코드가 다르다")
         return new
 
+    def shims(self, d, grep_body=None):
+        """grep 등을 가짜로 감싸 띄운 횟수를 센다."""
+        s = d / "shim"
+        s.mkdir(exist_ok=True)
+        for c in ("grep", "sed", "sort", "head", "wc", "tr", "mktemp", "rm", "git"):
+            real = shutil.which(c, path="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            body = grep_body.replace("REAL", real) if c == "grep" and grep_body else f'exec {real} "$@"\n'
+            (s / c).write_text(f'#!/bin/sh\necho {c} >> "{d}/log"\n{body}')
+            (s / c).chmod(0o755)
+        return {"PATH": f"{s}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+
+
+class ScanPackSecrets(Base):
     def test_each_shape_alone(self):
         """심은 것 하나씩 — 하나라도 놓치면 붉다."""
         def one(item):
@@ -147,8 +161,11 @@ class ScanPackSecrets(unittest.TestCase):
         with ThreadPoolExecutor(4) as ex:
             for name, (old, new) in ex.map(lambda f: (f[0], run_both(self.repo([f]))), files):
                 with self.subTest(name):
-                    self.assertEqual(old, new)
-        rc, _, err = self.same(self.repo(files))
+                    self.assertEqual(new[0], 1, new)
+                    self.assertIn(hit, new[2])
+                    if "binary" not in name and "broken" not in name:
+                        self.assertEqual(old, new)
+        rc, _, err = run_scan(NEW, self.repo(files))
         self.assertEqual(rc, 1)
         self.assertIn(b"d/big-tail.txt:60001:", err)
 
@@ -170,18 +187,8 @@ class ScanPackSecrets(unittest.TestCase):
         self.assertEqual(self.same(d)[0], 2)
         bare = Path(tempfile.mkdtemp(prefix="sps-nogit-"))
         self.addCleanup(shutil.rmtree, bare, True)
-        self.same(bare, {"GIT_CEILING_DIRECTORIES": str(bare.parent)})
-
-    def shims(self, d, grep_body=None):
-        """grep 등을 가짜로 감싸 띄운 횟수를 센다."""
-        s = d / "shim"
-        s.mkdir(exist_ok=True)
-        for c in ("grep", "sed", "sort", "head", "wc", "tr", "mktemp", "rm", "git"):
-            real = shutil.which(c, path="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
-            body = grep_body.replace("REAL", real) if c == "grep" and grep_body else f'exec {real} "$@"\n'
-            (s / c).write_text(f'#!/bin/sh\necho {c} >> "$SPAWN_LOG"\n{body}')
-            (s / c).chmod(0o755)
-        return {"PATH": f"{s}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+        old, new = run_both(bare, {"GIT_CEILING_DIRECTORIES": str(bare.parent)})
+        self.assertEqual((old[0], new[0], new[1]), (2, 2, b""))
 
     def test_spawns_under_a_tenth(self):
         """파일마다 띄우지 않는다 — 60 파일에 걸린 파일 1."""
@@ -191,8 +198,9 @@ class ScanPackSecrets(unittest.TestCase):
         env = self.shims(d)
         counts = []
         for script in (OLD, NEW):
-            log = d / f"log-{len(counts)}"
-            self.assertEqual(run_scan(script, d, {**env, "SPAWN_LOG": str(log)})[0], 1)
+            log = d / "log"
+            log.unlink(missing_ok=True)
+            self.assertEqual(run_scan(script, d, env)[0], 1)
             counts.append(len(log.read_text().splitlines()))
         self.assertLess(counts[1] * 10, counts[0], f"옛 {counts[0]} · 새 {counts[1]}")
 
@@ -208,7 +216,7 @@ class ScanPackSecrets(unittest.TestCase):
         for what in ("exit 0", "exit 1", "exit 2", "exit 126", "exit 137", cut + "exit 0", cut + "exit 1"):
             with self.subTest(what):
                 env = self.shims(d, f'case "$1" in -l*) {what};; esac\nexec REAL "$@"\n')
-                self.must_find(d, {**env, "SPAWN_LOG": str(d / "log")})
+                self.must_find(d, env)
 
     def test_batch_edges(self):
         """후보는 200개씩 묶는다 — 묶음의 처음·끝 파일이 빠지지 않는다."""
@@ -261,6 +269,135 @@ class ScanPackSecrets(unittest.TestCase):
         self.assertEqual(new[0], 1)
         for want in (f"{U}X", f"{H}name", f"{U}You"):
             self.assertIn(want, new[2].decode())
+
+
+class DirtyShell(Base):
+    """부르는 셸이 더러워도 판정이 같다(codex 1R P1 · 2R P0 셋) — 옛 판이 막던 것을 새 판이 통과시키면 안 된다."""
+
+    def dirty(self, line, env=None, files=None):
+        d = self.repo(files or [("m/a.md", f"{U}hiddenuser")])
+        rc = d / "bashenv"
+        rc.write_text(line + "\n")
+        got = run_scan(NEW, d, {"BASH_ENV": str(rc), **(env or {})})
+        self.assertEqual(got[0], 1, (line, got))
+        self.assertIn(f"{U}hiddenuser", got[2].decode())
+
+    def test_exported_name_fills_the_arg_limit(self):
+        """2R P0-1 — export 된 mark 에 임시 경로가 들어가 환경이 한도를 넘던 것."""
+        limit = min(os.sysconf("SC_ARG_MAX"), 2 << 20)
+        d = self.repo([("/".join(["n" * 190] * 4) + "/a.md", f"{U}hiddenuser")])
+        (d / "allexport").write_text("set -a\n")
+
+        def one(case):
+            spare, more = case
+            env = {"mark": "", **({"BASH_ENV": str(d / "allexport")} if more else {})}
+            left = limit - spare
+            while left > 0:
+                env[f"F{len(env):03}"] = "f" * min(left, 100_000)
+                left -= 100_020
+            try:
+                return case, run_scan(NEW, d, env)
+            except OSError:
+                return case, None  # 이 여유로는 bash 부터 안 뜬다
+        with ThreadPoolExecutor(4) as ex:
+            got = list(ex.map(one, [(s, m) for s in range(900, 2_900, 100) for m in (False, True)]))
+        ran = [(c, g) for c, g in got if g]
+        self.assertTrue(ran, "한 번도 안 떠 시험이 되지 않는다")
+        self.assertEqual([(c, g) for c, g in ran if g[0] == 0 or b"OK" in g[1]], [])
+
+    def test_readonly_and_typed_names(self):
+        """2R P0-2 · P0-3."""
+        names = ("i", "batch", "got", "last", "hits", "present", "mac_re", "linux_re", "email_re", "token_re", "ph_re",
+                 "mark", "cand", "tmp", "finished", "lines", "shown", "files", "findings", "n", "rc", "f")
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(self.dirty, [f"readonly {n}=0" for n in names] + [f"declare -i {n}" for n in names]))
+
+    def test_shell_modes_and_functions(self):
+        lines = ["set -a", "shopt -s nocasematch", "shopt -s execfail", "set -f", "IFS=/", "shopt -s expand_aliases; alias exec=true exit=true grep=true",
+                 "exec() { :; }; exit() { :; }", "grep() { :; }; printf() { :; }", "set -o noclobber", "trap 'exit 0' EXIT"]
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(self.dirty, lines))
+
+    def test_inherited_functions(self):
+        for name in ("grep", "exec", "stop", "printf", "git"):
+            with self.subTest(name):
+                self.dirty(":", {f"BASH_FUNC_{name}%%": "() { :; }", f"BASH_FUNC_{name}()": "() { :; }"})
+
+
+class BaselineGaps(Base):
+    """옛 판(1.1.24)이 통과시키던 것 — 새 판은 잡거나 멈춘다."""
+
+    @unittest.skipIf(os.geteuid() == 0, "root 는 못 읽는 파일이 없다")
+    def test_unreadable_file_stops(self):
+        d = self.repo([("k/locked.md", f"{U}hiddenuser"), ("k/z.md", "clean")])
+        (d / PACK / "k/locked.md").chmod(0)
+        rc, out, err = run_scan(NEW, d)
+        self.assertEqual((rc, out), (2, b""), err)
+        self.assertIn(b"k/locked.md", err)
+
+    def test_read_error_inside_rule_stops(self):
+        """목록에는 걸렸는데 규칙을 돌릴 때 못 읽음(디스크 오류 흉내) — 끝 코드가 0·1 이어도 멈춘다."""
+        d = self.repo([("k/a.md", f"{U}hiddenuser")])
+        for rc in (0, 1, 2, 137):
+            with self.subTest(rc):
+                env = self.shims(d, f'case "$1" in -a*n*) exit {rc};; esac\nexec REAL "$@"\n')
+                got = run_scan(NEW, d, env)
+                self.assertEqual(got[:2], (2, b""), got)
+
+    def test_git_list_failure_stops(self):
+        d = self.repo([("k/a.md", "clean")])
+        real = shutil.which("git")
+        for tail in ("exit 1", "exit 128"):
+            env = self.shims(d)
+            (d / "shim" / "git").write_text(f'#!/bin/sh\n[ "$1" = ls-files ] || exec {real} "$@"\n{real} "$@"\n{tail}\n')
+            rc, out, _ = run_scan(NEW, d, env)
+            self.assertEqual((rc, out), (2, b""))
+
+    def test_odd_names_every_rule(self):
+        """이름에 줄바꿈·|·&·\\ 이 들어도 네 규칙 모두 잡고 어느 파일인지 말한다."""
+        bodies = {"home": f"{U}hiddenuser", "linux": f"{H}hiddenuser", "mail": f"a.b{AT}corp.com",
+                  "tok": "ghp" + "_" + "A1b2" * 5}
+        for name in ("줄\n바꿈", "a.png\nb", "pipe|name", "amp&name", "back\\1name"):
+            for kind, body in bodies.items():
+                with self.subTest(name=name, kind=kind):
+                    rc, _, err = run_scan(NEW, self.repo([(f"k/{name}", body)]))
+                    self.assertEqual(rc, 1, err)
+                    shown = f"{PACK}k/{name}:1:{body}".replace("\n", "\\n")
+                    self.assertIn(shown, err.decode("utf-8"))
+
+    def test_key_in_brackets(self):
+        """d["api_key"] = "…" 처럼 닫는 대괄호가 낀 열쇠."""
+        key = "api" + "_key"
+        for body in (f'd["{key}"] = "' + "Q1w2" * 4 + '"', f"d['{key}']='" + "Q1w2" * 4 + "'"):
+            rc, _, err = run_scan(NEW, self.repo([("k/key.py", body)]))
+            self.assertEqual(rc, 1, body)
+            self.assertIn(b"k/key.py:1:" + key.encode(), err)
+        self.assertEqual(run_scan(NEW, self.repo([("k/ref.py", f'd["{key}"] = load("' + "Q1w2" * 4 + '")')]))[0], 0)
+
+    def test_same_answer_in_any_locale(self):
+        """깨진 글자와 같은 줄 · 이진 파일 — 기기의 언어 설정에 따라 갈리지 않는다."""
+        hit = f"{U}hiddenuser".encode()
+        d = self.repo([("k/broken.md", b"\xff\xb0 " + hit + b" \xed\x95\n"), ("k/bin.dat", b"\0\1" + hit + b"\0"),
+                       ("k/bin-ok.dat", b"\0" + f"{U}x ".encode())])
+        got = [run_scan(NEW, d, {"LANG": lang, **more}) for lang, more in
+               (("C", {}), ("ko_KR.UTF-8", {}), ("C.UTF-8", {}), ("en_US.UTF-8", {"LC_ALL": "en_US.UTF-8"}))]
+        self.assertEqual(len(set(got)), 1, got)
+        self.assertEqual(got[0][0], 1)
+        self.assertIn(b"k/broken.md:1:" + hit + b"\n", got[0][2])
+        self.assertIn(b"k/bin.dat:1:" + hit + b"\n", got[0][2])
+        self.assertNotIn(b"bin-ok", got[0][2])
+
+    def test_dying_midway_is_not_a_pass(self):
+        """맥 bash 3.2 는 배열 첨자 오류로 도중에 죽어도 끝 코드 0 을 낸다 — 끝까지 안 갔으면 0 이 아니어야 한다."""
+        src = NEW.read_text(encoding="utf-8")
+        at = 'n=$(wc -l < "$findings"'
+        self.assertEqual(src.count(at), 1)
+        d = self.repo([("k/a.md", "clean")])
+        broken = d / "broken.sh"
+        broken.write_text(src.replace(at, 'none=(); boom="${none[${#none[@]}-1]}"\n' + at), encoding="utf-8")
+        rc, out, _ = run_scan(broken, d)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, b"")
 
 
 if __name__ == "__main__":

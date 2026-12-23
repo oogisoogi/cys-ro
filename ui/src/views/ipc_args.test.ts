@@ -325,8 +325,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
   //   · ★1.1.24(TICKET=cysr-1124-merge-1223 · 합친 머리 codex 2R·3R · 의식적 재핀) handlers.rs = 시험 모듈 안에 m24 시험 넷과 그 도우미만 더함(+171/-0) —
   //     시험 모듈 앞(제품 구간)은 e1ef848dd 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-usage-age-1223 · 의식적 재핀) handlers.rs = `"usage.report" => {` 갈래에서 사용량 값의 관측 때를 응답 받은 때로 바꿈 + 시험 넷 —
+  //     `"surface.send_text" => {`(58,453자)·`"surface.send_key" => {`(32,474자) 갈래 = c2e4e90c2 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "9f1e0b7f680cdf13478a6a2c3cff7036c73f570fdf33c5163db891649579f0b4",
+    "src/bin/cysd/handlers.rs": "3a56f540bbf20bd4d0c70920d8dd8f56eecf65a1a1c8a0c28c1ee977290cc04a",
     "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

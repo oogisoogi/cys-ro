@@ -151,6 +151,53 @@ pub fn run_level_of(xml: &str) -> Option<&'static str> {
     }
 }
 
+/// 업데이트가 cysd 작업을 지우기 앞에 권한을 적어 두는 파일(`~/.cys` 바로 밑 · 값 한 낱말). 갱신 스냅샷·재구성 대상이 아닌 자리다.
+/// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 적지 않으면 뒤이은 등록이 「작업 없음」 을 보고 관리자 권한 작업을 보통 권한으로 되돌린다.
+pub const KEPT_RUN_LEVEL: &str = "cysd-task-runlevel";
+
+pub fn kept_run_level_path() -> std::path::PathBuf {
+    crate::home_dir().join(".cys").join(KEPT_RUN_LEVEL)
+}
+
+/// 작업을 지우기 앞에 부른다(`task` = 작업 XML 질의 결과). 작업이 없으면 앞 기록을 둔다(멈춘 채 죽었다 다시 도는 경우).
+/// 권한을 모르거나 못 적으면 앞 기록도 지운다 — 남기면 다음 등록에 낡은 값이 쓰인다. 이때 등록은 기본값으로 간다.
+pub fn keep_run_level(kept: &Path, task: &Result<Option<String>, String>) -> Result<(), String> {
+    let level = match task {
+        Ok(None) => return Ok(()),
+        Ok(Some(xml)) => run_level_of(xml).ok_or_else(|| "작업의 RunLevel 을 알아보지 못했다".to_string()),
+        Err(e) => Err(e.clone()),
+    };
+    let kept_now = level.and_then(|l| crate::atomic_write_bytes(kept, l.as_bytes()).map_err(|e| e.to_string()));
+    if kept_now.is_err() {
+        let _ = std::fs::remove_file(kept);
+    }
+    kept_now
+}
+
+/// 작업이 없을 때 등록할 권한 — 적어 둔 것이 없거나 알아볼 수 없으면 기본값.
+pub fn kept_run_level(kept: &Path) -> &'static str {
+    match std::fs::read_to_string(kept).as_deref().map(str::trim) {
+        Ok(RUN_LEVEL_HIGHEST) => RUN_LEVEL_HIGHEST,
+        _ => RUN_LEVEL_LEAST,
+    }
+}
+
+/// `level` 로 등록한다. 기록에서 읽은 관리자 권한으로 등록하지 못하면(관리자가 아닌 창) 보통 권한으로 등록하고 그 까닭을 돌려준다.
+/// 작업이 이미 있으면(`from_record` 거짓) 낮추지 않는다 — 사용자가 정한 권한을 덮는다.
+pub fn register_or_lower(level: &str, from_record: bool, mut register: impl FnMut(&str) -> Result<(), String>) -> Result<Option<String>, String> {
+    match register(level) {
+        Err(why) if from_record && level == RUN_LEVEL_HIGHEST => register(RUN_LEVEL_LEAST).map(|()| Some(why)),
+        done => done.map(|()| None),
+    }
+}
+
+/// cysd 작업 지우기(윈도우).
+#[cfg(windows)]
+pub fn delete_cysd_task() -> Result<(), String> {
+    let out = crate::hidden_command("schtasks").args(["/Delete", "/TN", CYSD_TASK, "/F"]).output().map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
 /// ★1.1.16(codex 1R blocking) 작업 파일이 **확실히 없는가**(순수 판독) — `<SystemRoot>\System32\Tasks\<작업>` 이 NotFound 일 때만 참.
 /// 뿌리 모름·있음·판독 불가(권한 등)는 거짓(= 「없다」 고 단정하지 않음).
 pub fn task_file_absent_at(system_root: Option<&Path>, task: &str) -> bool {

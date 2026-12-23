@@ -333,7 +333,7 @@ fn a_job_behind_an_unreadable_file_is_really_stopped() {
 fn a_job_loaded_from_elsewhere_is_left_alone() {
     let mac = Mac::with_user_values("elsewhere");
     std::fs::remove_file(&mac.plist).unwrap();
-    std::fs::write(mac.home.join("loaded"), "/Users/other/Library/LaunchAgents/com.cysjavis.cysd.plist").unwrap();
+    std::fs::write(mac.home.join("loaded"), "/private/tmp/다른 홈/com.cysjavis.cysd.plist").unwrap();
     mac.stop();
     assert!(mac.loaded(), "남의 작업을 내렸다");
 }

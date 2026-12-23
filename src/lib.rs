@@ -8170,7 +8170,8 @@ mod spawn_policy_tests {
         ("src/factory_reset.rs", 7),
         // 1.1.25(cysr-1125-launchd-keep-1223) 4 → 6: `cys daemon uninstall` 의 `launchctl unload` 를 cys.rs 에서 옮겨 옴 1 · 등록 파일을 맥의 눈으로
         //   읽는 `plutil` 1 — 이 모듈은 맥에만 있다(`#![cfg(target_os = "macos")]`).
-        ("src/launchd.rs", 6),
+        // 6 → 8(cysr-1125-daemon-stop-1223): 멈춘 작업이 정말 없는지 묻는 `launchctl print` 1 · 이름표로 내리는 `launchctl bootout` 1.
+        ("src/launchd.rs", 8),
         ("src/lib.rs", 6),
         // 1.1.16 통합(cysr-1116-integ-1120 · skt1 b03d1cd70): 좌석 에이전트 rollout 찾기 `lsof -p` 1곳 — ⓐ윈에서 안 돈다
         //   (seat_agent_open_rollout 머리 `cfg!(windows)` → Err 조기 반환) — 갈래 머리에서 이 칸이 빠져 있었다.
@@ -8244,8 +8245,9 @@ mod spawn_policy_tests {
             // 1.1.16(TICKET=cysr-1116-debt-d-1119 · 추가2 fa789ffde) 4 → 7: 작업 RunLevel 조회(daemon install 보존) · 기본 소켓 작업 경유
             //   기동(schtasks /Run) · 등록자 상승 판정 — 셋 다 숨김 헬퍼 경유. → 6(0461f82aa · codex 1R): daemon install 의 작업 질의는
             //   lib `update::win_task::query_task_xml`(crate::hidden_command 경유) 로 옮겼다. → 5(debt-d3 ②): 작업 경유 기동(schtasks /Run)은
-            //   앱과 같이 쓰려고 lib `update::win_task::run_cysd_task`(crate::hidden_command 경유) 로 옮겼다.
-            ("cys::hidden_command(\"schtasks\")", 5),
+            //   앱과 같이 쓰려고 lib `update::win_task::run_cysd_task`(crate::hidden_command 경유) 로 옮겼다. → 4(cysr-1125-daemon-stop-1223):
+            //   작업 지우기를 멈추기와 해제가 같이 쓰려고 lib `update::win_task::delete_cysd_task` 로 옮겼다.
+            ("cys::hidden_command(\"schtasks\")", 4),
             ("cys::hidden_command(prog)", 1),
         ] {
             assert_eq!(cli.matches(needle).count(), n, "cys.rs `{needle}` 편입 계수");

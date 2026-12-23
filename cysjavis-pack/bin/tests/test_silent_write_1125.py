@@ -146,6 +146,57 @@ class O_OwnerDeskTurnMarker(unittest.TestCase):
         rc, out = self.hook("prompt", {"prompt": "다음 일"})
         self.assertEqual(self.ctx(out).count("직전 턴 확인 줄 누락"), 1, self.ctx(out))
 
+    def test_parallel_settle_is_not_undone_by_a_refused_marker(self):
+        """(codex 1R 9) 세션 훅이 이월을 적고 표지를 적기 직전에 기계 입력 훅이 정산을 끝냈다 — 세션 훅의 표지가 거부돼도 그 이월은 남는다."""
+        self.owner_turn()
+        self.M.log_event("rule.add", text="결과는 표로")
+        ran = []
+
+        def refuse_after_other_hook(p):
+            if p != self.turn or ran:
+                return False
+            ran.append(1)
+            self.hook("prompt", {"prompt": "[wakeup] 점검"})
+            return True
+        with mock.patch.object(self.M, "_read_hook_in", lambda: {"source": "clear"}), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), deny(refuse_after_other_hook):
+            self.assertEqual(self.M.main(["hook", "session"]), 0)
+        self.assertEqual(ran, [1])
+        _, out = self.hook("prompt", {"prompt": "다음 일"})
+        self.assertEqual(self.ctx(out).count("직전 턴 확인 줄 누락"), 1, "정산된 이월이 사라졌다(또는 겹쳤다)")
+
+    def test_phone_reminders_are_counted_even_when_the_marker_is_refused(self):
+        """(codex 1R 10) 실제로 실어 보낸 폰 안내의 셈은 턴 표지와 따로다 — 표지가 계속 거부돼도 안내 상한이 산다."""
+        for ready in (False, True):                                         # 앞 턴 정산 실패 갈래 · 새 표지 실패 갈래
+            with self.subTest(unsettled=ready):
+                if ready:
+                    self.owner_turn()
+                calls = []
+                with mock.patch.object(self.M, "claim_phone", lambda: [{"id": 1, "message": "끝 (#1)"}]), \
+                        mock.patch.object(self.M, "phone_to_tell", lambda: [(2, "못 보냄")]), \
+                        mock.patch.object(self.M, "bump_phone_reminders", lambda ids: calls.append(("bump", ids))), \
+                        mock.patch.object(self.M, "mark_phone_told", lambda ids: calls.append(("told", ids))):
+                    _, out = self.hook("prompt", {"prompt": "보고서"}, denied=(self.turn,))
+                self.assertIn("못 보냄", self.ctx(out))
+                self.assertEqual(calls, [("bump", {1}), ("told", {2})])
+
+    def test_carry_that_cannot_be_deleted_is_noted(self):
+        """(codex 1R 12) 빈 이월을 지우지 못하면 그 사실을 남긴다 · 원래 없던 것은 조용하다."""
+        self.M._save_carry([])
+        self.assertEqual(self.noted(), [])
+        self.M._save_carry([{"k": "saved", "text": "가"}])
+        real = os.unlink
+
+        def busy(p, *a, **k):
+            if str(p) == self.carry:
+                raise PermissionError(13, "사용 중", str(p))
+            return real(p, *a, **k)
+        with mock.patch("os.unlink", busy):
+            rc, out = self.hook("prompt", {"prompt": "보고서"})
+        self.assertEqual(rc, 0)
+        self.assertIn("오너 지시 점검", self.ctx(out))
+        self.assertEqual(len(self.noted()), 1)
+
     def test_machine_prompt_with_refused_marker_is_quiet(self):
         self.owner_turn()
         rc, out = self.hook("prompt", {"prompt": "[wakeup] 점검"}, denied=(self.turn,))
@@ -226,13 +277,26 @@ class G_GuardSidecars(unittest.TestCase):
     def write_alerts(self):
         return [f["summary"] for t, f in self.emits if t == "agent.error" and "쓰지 못" in f.get("summary", "")]
 
-    def test_block_count_refused_escalates_once_then_passes(self):
+    def test_block_count_refused_keeps_blocking_and_says_so_once(self):
+        """횟수를 못 적으면 앞 판처럼 계속 막는다 — 통과 길을 만들지 않는다. 못 적었다는 사실만 stderr(매번)와 경보(1회)로 알린다(codex 1R 5~8)."""
         guard = lambda p: p.endswith("T1.guard.json")  # noqa: E731
-        rcs = [self.stop(guard) for _ in range(self.G._esc_n() + 2)]
-        self.assertEqual(rcs[0], self.G.EXIT_BLOCK)
-        self.assertEqual(len(self.enqueued()), 1, "횟수가 안 쌓여 막힘이 master 로 안 올라갔다(또는 되풀이해 올라갔다)")
-        self.assertEqual(set(rcs[1:]), {self.G.EXIT_PASS}, "master 에 올린 뒤에도 끝없이 막는다: %s" % rcs)
+        for _ in range(self.G._esc_n() + 3):
+            self.assertEqual(self.stop(guard), self.G.EXIT_BLOCK)
+            self.assertIn("쓰지 못했다", self.err)
+        self.assertEqual(self.enqueued(), [])
         self.assertEqual(len(self.write_alerts()), 1, self.emits)
+
+    def test_refused_count_never_opens_a_pass_after_recovery(self):
+        """한 번 못 적은 뒤 복구 · 정상 검증 뒤의 새 실패 — 어느 차례에서도 실패한 검증이 통과하지 않고, 상위 전달은 임계에서 한 번이다."""
+        guard = lambda p: p.endswith("T1.guard.json")  # noqa: E731
+        n = self.G._esc_n()
+        rcs = [self.stop(guard)] + [self.stop() for _ in range(n)]
+        self.assertEqual(rcs, [self.G.EXIT_BLOCK] * (n + 1))
+        self.assertEqual(len(self.enqueued()), 1)
+        fail, self.verdict = self.verdict, {"verdict": "PASS", "rc": 0, "out": ""}
+        self.assertEqual(self.stop(), self.G.EXIT_PASS)
+        self.verdict = fail
+        self.assertEqual(self.stop(guard), self.G.EXIT_BLOCK)
 
     def test_control_writable_counts_to_the_threshold(self):
         n = self.G._esc_n()

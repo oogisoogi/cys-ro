@@ -858,8 +858,10 @@ def _save_carry(items):
     else:
         try:
             os.unlink(cp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as e:                                # 못 지우면 다음 입력에 같은 이월이 또 실린다 — 그 사실을 남긴다(1125)
+            _note_skip("carry", e)
 
 
 def settle_turn(turn):
@@ -873,7 +875,6 @@ def settle_turn(turn):
     ev = events_since(turn.get("start_ts", 0), surface())
     ops = [e.get("op") for e in ev]
     items = _load_carry(for_write=True)                     # 못 읽으면 정산하지 않음(다음 입력이 다시)
-    before = list(items)
     adds = [e.get("text", "") for e in ev if e.get("op") == "rule.add" and not e.get("duplicate")]
     if adds and not turn.get("saved_shown"):
         items += [{"k": "saved", "text": x} for x in adds]
@@ -882,14 +883,15 @@ def settle_turn(turn):
         items += [{"k": "removed", "text": x} for x in rms]
     if config(for_write=True)["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
         items.append({"k": "second", "text": turn.get("prompt_excerpt", "")})
-    _save_carry(items)
+    # 같은 항목(k·text)은 한 번만 — 아래 「정산함」 을 못 적으면 다음 훅이 다시 정산하므로, 그때 같은 이월이 늘지 않게(1125).
+    #   이미 적은 이월을 되돌리지는 않는다: 그사이 다른 훅이 정산을 끝냈으면 그 이월까지 지운다(codex 1R 9).
+    uniq = []
+    for x in items:
+        if not any((x.get("k"), x.get("text")) == (y.get("k"), y.get("text")) for y in uniq):
+            uniq.append(x)
+    _save_carry(uniq)
     turn["settled"] = True
-    try:
-        _atomic_write(_turn_path(), json.dumps(turn, ensure_ascii=False))
-    except OSError:                                         # 「정산함」 을 못 적으면 이월도 되돌린다 — 안 그러면 입력마다 같은 이월이 는다(1125)
-        turn["settled"] = False
-        _save_carry(before)
-        raise
+    _atomic_write(_turn_path(), json.dumps(turn, ensure_ascii=False))
 
 
 def _carry_line(item, tl):
@@ -1012,15 +1014,18 @@ def hook_prompt(hin):
             "carried_saved": [carry_items[i].get("text", "") for i in shown if carry_items[i].get("k") == "saved"],
             "prompt_excerpt": clean(prompt, 300),
             "prompt_sha": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]}
-    # 표지를 먼저 적고 그 뒤에 소비한다(1125). 못 적으면 아무것도 소비하지 않고 점검 줄은 그대로 싣는다 — 종전에는 이월을
+    for f, tag in ((bump_phone_reminders, "phone"), (mark_phone_told, "phone_told")):
+        try:                                                # 실제로 실은 폰 안내만 센다 — 턴 표지와 따로(표지가 거부돼도 안내 상한이 산다 · codex 1R 10)
+            f(set(emitted[tag]))
+        except OSError as e:
+            _note_skip("prompt", e)
+    # 표지를 먼저 적고 그 뒤에 이월을 소비한다(1125). 못 적으면 이월을 소비하지 않고 점검 줄은 그대로 싣는다 — 종전에는 이월을
     #   지운 뒤 여기서 실패해, 오너에게 다시 알릴 기회와 이 입력의 점검 줄이 함께 사라졌다.
     if not settled:
         return out
     try:
         _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
         _save_carry([x for i, x in enumerate(carry_items) if i not in shown])
-        bump_phone_reminders(set(emitted["phone"]))         # 실제로 일러 준 폰 알림만 센다
-        mark_phone_told(set(emitted["phone_told"]))
     except OSError as e:                                    # 못 적은 뒤는 소비되지 않은 채 남는다(다음 입력에 한 번 더 실림)
         _note_skip("prompt", e)
     return out

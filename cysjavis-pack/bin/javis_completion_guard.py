@@ -502,13 +502,9 @@ def _emit(evt_type, fields):
         subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, env=env, **NOWIN)
 
 
-def _alert_mark(sid, kind):
-    return os.path.join(TASKS_DIR, ".guard-alert.%s.%s" % (sid or "nosid", kind))
-
-
 def _alert_once(sid, kind, evt_type, fields):
     """세션 코얼레싱 경보 — `.guard-alert.<surface>.<kind>` 마커(TTL 6h) 내 재발화 억제."""
-    mark = _alert_mark(sid, kind)
+    mark = os.path.join(TASKS_DIR, ".guard-alert.%s.%s" % (sid or "nosid", kind))
     try:
         if time.time() - os.stat(mark).st_mtime < ALERT_TTL_SEC:
             return False
@@ -662,8 +658,8 @@ def _load_guard_state(task_id):
 
 
 def _save_guard_state(state):
-    """반환 = 적혔는가(False = 이 태스크의 실패 횟수가 다음 Stop 에 안 이어진다)."""
-    return _sidecar_write("guard-state-%s" % state["task_id"], lambda: _write_json_atomic(_guard_state_path(state["task_id"]), state))
+    """못 적으면 이 태스크의 실패 횟수가 다음 Stop 에 안 이어진다 — 판정은 그대로(계속 막음)이고 그 사실만 알린다."""
+    _sidecar_write("guard-state-%s" % state["task_id"], lambda: _write_json_atomic(_guard_state_path(state["task_id"]), state))
 
 
 # ── ctx% 선확인(§2-2 3단 — D5 statusline 체인 단일) ──────────────────────────
@@ -1681,8 +1677,6 @@ def _hook_main():
         state.update({"block_count": 0, "infra_count": 0, "last_verdict": "PASS",
                       "last_sig": None, "escalated_at": None, "deferred": False})
         _save_guard_state(state)
-        with contextlib.suppress(OSError):
-            os.remove(_alert_mark(sid, "uncounted-%s" % task_id))  # 다음 막힘은 다시 1회 올린다
         return EXIT_PASS
     if verdict == "INFRA_ERROR":
         _emit("run.failed", {"agent": _role(), "task": task_id,
@@ -1712,17 +1706,12 @@ def _hook_main():
         return EXIT_PASS
     if attempt >= esc_n:
         state["escalated_at"] = _now()
-    # 1.1.25: 횟수를 못 적으면 다음 Stop 도 같은 횟수라 임계에 영영 안 닿는다 → 첫 번째에 바로 올리고, 이미 올렸으면 통과한다(사후-escalation 과 같은 규칙).
-    saved = _save_guard_state(state)
-    if not saved and not _alert_once(sid, "uncounted-%s" % task_id, "run.failed",
-                                     {"agent": _role(), "task": task_id, "summary": "실패 횟수를 적지 못해 임계를 기다리지 않고 바로 올린다"}):
-        print("[completion-guard] task=%s verdict=VERIFY_FAIL(횟수 미기록 · 이미 escalation) sig=%s — 통과" % (task_id, sig), file=sys.stderr)
-        return EXIT_PASS
-    if attempt >= esc_n or not saved:
-        _escalate(task_id, sig, res.get("rc"), attempt, log_path)
-    state["last_blocked_at"] = _now()
-    if saved:
         _save_guard_state(state)
+        _escalate(task_id, sig, res.get("rc"), attempt, log_path)
+    else:
+        _save_guard_state(state)
+    state["last_blocked_at"] = _now()
+    _save_guard_state(state)
     # 블록 — 기계 접두(조건 19②) + 4KB 캡 재주입 + 전문 경로.
     sys.stderr.write(
         "[completion-guard] task=%s verdict=VERIFY_FAIL attempt=%d/%d cmd=%s — "

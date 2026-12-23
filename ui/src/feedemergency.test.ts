@@ -13,6 +13,9 @@ const alive = (idle = 2) => {
   w.observe(org({ idle_secs: idle }), T);
   return w.input(T);
 };
+/** main.ts 가 org_status 를 부르는 자리 수(고침 4 앞과 같음 — 새로 묻는 길을 만들지 않는다). */
+const ORG_STATUS_CALLS = 2;
+const leadObs = (o: unknown, at = T) => { const w = new MasterWatch(); w.observe(o, at); return w.input(T); };
 const DECISIONS = ["approval", "permission", "question", "first_run_gate", "learn_proposal", "mission-set", "처음 보는 종류"];
 const NOTICES = ["warn", "error", "hook-missing", "formation", "formation-complete", "ceo-notice"];
 
@@ -23,7 +26,7 @@ describe("마스터가 살아 있을 때 — 비어 있다", () => {
   test("마스터 자신의 창이 멈춤 = 띄움(마스터는 자기 창에 답할 수 없다) · 부서의 같은 번호 좌석은 아님", () => {
     for (const k of ["approval", "first_run_gate"]) {
       expect(feedReason(row(k, { surface_id: 5 }), alive(), true)).toBe("master_window");
-      expect(feedReason(row(k, { surface_id: 5 }), alive(), false)).toBeNull();
+      expect(feedReason(row(k, { surface_id: 5 }), alive(), false, leadObs({ surfaces: [{ surface_id: 9, role: "master", exited: false, agent_alive: true, idle_secs: 2 }] }))).toBeNull(); // 그 부서의 부서장은 9번
     }
     expect(feedReason(row("warn", { surface_id: 5 }), alive(), true)).toBeNull();
   });
@@ -31,6 +34,46 @@ describe("마스터가 살아 있을 때 — 비어 있다", () => {
     const s = splitFeed([row("ceo-promote-request"), row("approval")], alive(), true);
     expect(s.shown).toHaveLength(1);
     expect([s.emergencies, s.hidden]).toEqual([0, 1]);
+  });
+});
+
+// (TICKET=cysr-1125-seamfix-1224 · 고침 4) 부서 데몬은 부서장 자신을 깨우지 않는다 — 부서장 자신의 창은 맡아 줄 마스터가 없다.
+describe("부서장 자신의 창", () => {
+  const dept = (o: Record<string, unknown> = {}) => ({ surfaces: [{ surface_id: 2, role: "master", exited: false, agent_alive: true, idle_secs: 2, ...o }, { surface_id: 3, role: "worker", exited: false, agent_alive: true }] });
+  const items = [row("approval", { surface_id: 2 }), row("first_run_gate", { surface_id: 2 }), row("approval", { surface_id: 3 }), row("first_run_gate", { surface_id: 3 }), row("question", { surface_id: 2 }), row("warn", { surface_id: 2 })];
+  const kinds = (l: ReturnType<typeof leadObs> | null) => { const s = splitFeed(items, alive(), false, l); return [s.shown.map((i) => `${i.kind}#${i.surface_id}`), s.emergencies, s.hidden]; };
+  test("허락 창 · 첫 실행 창 = 바로 보임(배지에 셈) · 워커의 창 = 수만", () => {
+    expect(kinds(leadObs(dept()))).toEqual([["approval#2", "first_run_gate#2"], 2, 4]);
+  });
+  test("번호를 모르면 그 부서의 창 종류를 보인다 — 못 봄 · 오래됨 · 좌석 없음 · 부서장이 끝남 · 죽음", () => {
+    const all = [["approval#2", "first_run_gate#2", "approval#3", "first_run_gate#3"], 4, 2];
+    expect(kinds(leadObs(dept({ agent_alive: null })))).toEqual(kinds(leadObs(dept()))); // 막 띄운 부서장 — 번호는 안다
+    for (const l of [null, leadObs(undefined), leadObs(dept(), T - OBS_MAX_AGE_MS - 1), leadObs({ surfaces: [] }), leadObs(dept({ exited: true })), leadObs(dept({ agent_alive: false }))]) expect(kinds(l)).toEqual(all);
+  });
+  // (master#d5d08195) 본부 마스터가 멀쩡해도 부서장이 답할 수 없으면 그 부서의 요청을 맡은 쪽이 없다 — 판정은 본부 마스터와 같은 함수.
+  test("부서장이 답할 수 없으면 그 부서 워커의 요청도 보인다 — 30초 넘게 없음 · 꺼짐 = 바로 · 답 없음 = 요청도 부서장도 5분 · 알림은 그대로 안 보임", () => {
+    const lasting = (o: unknown) => { const w = new MasterWatch(); w.observe(o, T - ABSENT_GRACE_MS); w.observe(o, T); return w.input(T); };
+    for (const l of [lasting({ surfaces: [] }), lasting(dept({ agent_alive: false }))]) {
+      const s = splitFeed([row("approval", { surface_id: 3 }), row("question", { surface_id: 3 }), row("warn", { surface_id: 3 })], alive(), false, l);
+      expect([s.shown.map((i) => i.kind), s.emergencies, s.hidden]).toEqual([["approval", "question"], 2, 1]);
+    }
+    const old = { surface_id: 3, created_at: (T - CONFIRM_STALL_MS) / 1000 };
+    const quiet = leadObs(dept({ idle_secs: CONFIRM_STALL_MS / 1000 }));
+    expect(splitFeed([row("approval", old)], alive(), false, quiet).shown).toHaveLength(1);
+    expect(splitFeed([row("approval", { surface_id: 3 })], alive(), false, quiet).shown).toHaveLength(0); // 요청이 막 생김
+    expect(splitFeed([row("approval", old)], alive(), false, leadObs(dept())).shown).toHaveLength(0); // 부서장이 일하는 중
+  });
+  test("본부 창의 답은 앞과 같다 — 부서장 번호를 넘겨도 안 본다 · 본부 마스터를 모를 때 본부의 창을 더 보이지 않는다", () => {
+    for (const l of [null, leadObs(dept()), leadObs(dept({ surface_id: 7 })), leadObs({ surfaces: [] }, T - ABSENT_GRACE_MS)]) {
+      const s = splitFeed([row("approval", { surface_id: 5 }), row("approval", { surface_id: 7 })], alive(), true, l);
+      expect([s.shown.map((i) => i.surface_id), s.emergencies, s.hidden]).toEqual([[5], 1, 1]);
+      expect(splitFeed([row("approval")], new MasterWatch().input(T), true, l).shown).toHaveLength(0);
+    }
+  });
+  test("main.ts — 부서 상태도 같은 고리에서 관측하고(새 조회 0) 목록과 배지가 같은 번호를 쓴다", () => {
+    const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    for (const s of ["else deptWatchOf(sock!).observe(r, Date.now())", "splitFeed(d.items, stall, false, deptLead(d.socket))", "splitFeed(x.items, stall, x.dept === null, deptLead(x.socket))"]) expect([s, src.includes(s)]).toEqual([s, true]);
+    expect(src.match(/invoke\("org_status"/g)?.length).toBe(ORG_STATUS_CALLS);
   });
 });
 

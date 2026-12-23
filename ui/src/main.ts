@@ -225,7 +225,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
+import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -1860,6 +1860,16 @@ const seatSelf = new Map<string, { state: string | null; task: string | null }>(
 let approvalSeats = new Set<string>();
 let approvalAskMap = new Map<string, string>(); // (1122 E#3) 승인 창 좌석 툴팁 「묻는 것」(같은 feed_list_all 응답 · 가림 끝)
 const masterWatch = new MasterWatch(); // (1.1.25 ㉮) 본부 마스터가 답할 수 있는가 — 승인 창을 비상 통로로 거르는 재료
+const deptWatches = new Map<string, MasterWatch>(); // (TICKET=cysr-1125-seamfix-1224) 부서 소켓 → 그 부서장의 관측 — 부서장 자신의 창과 「부서장이 답할 수 없음」 을 가르는 재료(본부 항목에는 안 쓴다)
+function deptWatchOf(sock: string): MasterWatch {
+  let w = deptWatches.get(sock);
+  if (!w) deptWatches.set(sock, (w = new MasterWatch()));
+  return w;
+}
+/** 그 부서장의 관측 — 아직 못 봤으면(탭이 없는 부서 포함) null = 모름. */
+function deptLead(sock: string | undefined): MasterObs | null {
+  return (sock !== undefined && deptWatches.get(sock)?.input(Date.now())) || null;
+}
 const feedUnsureClock = new UnsureClock();
 let feedUnsure = false; // 숫자에 「?」 를 붙일까 — 답 없는 곳·모르는 마스터가 30초 넘게 이어짐
 let feedShowAll = false; // 승인 창 「모두 보기」 — 창을 닫거나 탭에 다시 들어오면 비상만으로 되돌린다
@@ -5375,6 +5385,7 @@ async function refreshSidebarStatus() {
       };
       pend += r.feed?.pending ?? 0;
       if ((sock ?? DEFAULT_SOCKET_KEY) === DEFAULT_SOCKET_KEY) masterWatch.observe(r, Date.now()); // (1.1.25 ㉮) 본부 마스터만 — 새 조회 0
+      else deptWatchOf(sock!).observe(r, Date.now()); // 같은 응답에서 부서장의 번호도(새 조회 0)
       // 성공 조회만 기록한다. 실패(catch)는 **덮어쓰지 않는다** — 직전 성공값을 유지하는 편이
       // 0으로 접는 것보다 낫다(일시 미응답으로 배너가 사라지지 않는다). 그 대신 배지 합계
       // pend 는 종전대로 그 소켓을 0으로 세므로, 두 값이 잠시 어긋날 수 있다(배지=보수적 하한).
@@ -5741,9 +5752,9 @@ function feedBadgeCount(): number {
   if (!feedOnlyEmergency()) return pendingApprovals; // 되돌림 = 1.1.24(모든 대기)
   if (pendingApprovals === 0) return 0;
   const stall = masterWatch.input(Date.now());
-  const socks = (approvalFeedAll as { sockets?: { dept: string | null; ok: boolean; items?: FeedRow[] }[] } | null)?.sockets;
+  const socks = (approvalFeedAll as { sockets?: { socket?: string; dept: string | null; ok: boolean; items?: FeedRow[] }[] } | null)?.sockets;
   if (!Array.isArray(socks)) return masterCannotAnswer(stall) ? pendingApprovals : 0; // 목록을 못 받음 — 마스터가 멈춘 것이 확실할 때만 센다
-  return socks.reduce((a, x) => a + (x.ok && Array.isArray(x.items) ? splitFeed(x.items, stall, x.dept === null).emergencies : 0), 0);
+  return socks.reduce((a, x) => a + (x.ok && Array.isArray(x.items) ? splitFeed(x.items, stall, x.dept === null, deptLead(x.socket)).emergencies : 0), 0);
 }
 
 // (1.1.25 ㉮ · codex ①②) 대기가 있는데 그 목록을 다 못 봤거나 마스터 상태를 모르는가 — 대기 0 이면 가려질 것이 없다(목록도 안 묻는다).
@@ -8207,7 +8218,7 @@ async function refreshFeed() {
   const only = feedOnlyEmergency() && !feedShowAll;
   const stall = masterWatch.input(Date.now());
   const headSplit = splitFeed(r.items, stall, true);
-  const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false) }));
+  const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false, deptLead(d.socket)) }));
   const items = (only ? headSplit.shown : r.items).slice().reverse();
   const listsKnown = sections !== null && all?.depts_read === true && sections.every((d) => d.ok || d.off); // 되물음(본부만)이면 부서는 못 본 것이다
   const deptSections = only ? deptSplits.filter((x) => (!x.d.ok && !x.d.off) || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);

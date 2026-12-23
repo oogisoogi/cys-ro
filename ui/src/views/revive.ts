@@ -33,7 +33,7 @@ import {
   AUTH_RULES,
   LIMIT_LOGIN_BANDS,
   pickStall,
-  usageLimit,
+  seatLimit,
   type LimitRead,
   type DeadAxis,
   type Denial,
@@ -76,6 +76,8 @@ export interface ReviveDeps {
   changed(): void;
   /** 앱 수명 전체의 복원 진행 중 여부(main.ts briefGate · 대화 화면을 끈 동안 온 restore-progress 도 · codex 1R major) */
   restoring?(): boolean;
+  /** 계정별 사용량 행(main.ts accountsCache · 새 조회 0) — 초기화권을 쓴 뒤 한도 띠를 걷는 근거. 없으면 좌석 자신의 값만 본다. */
+  accounts?(): readonly unknown[];
   /** 빨리 다시 조회(성공 신호 보조) */
   pollSoon?(): void;
 }
@@ -261,8 +263,8 @@ export class ReviveBook {
     if (!LIMIT_LOGIN_BANDS || !m) return null;
     const now = this.d.now();
     const rows = (this.org as { surfaces?: unknown } | null | undefined)?.surfaces;
-    const r = Array.isArray(rows) ? (rows.find((x) => !!x && typeof x === "object" && (x as { surface_id?: unknown }).surface_id === m.surface_id) as { usage?: unknown } | undefined) : undefined;
-    const lim: LimitRead = usageLimit(r?.usage, now);
+    const r = Array.isArray(rows) ? rows.find((x) => !!x && typeof x === "object" && (x as { surface_id?: unknown }).surface_id === m.surface_id) : undefined;
+    const lim: LimitRead = seatLimit(r, this.d.accounts?.() ?? [], now);
     const login = this.login && this.login.sid === m.surface_id ? this.login : null;
     const rate = this.rateHit && this.rateHit.sid === m.surface_id ? this.rateHit.at : null;
     return pickStall(login, lim, rate, now);

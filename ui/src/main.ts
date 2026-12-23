@@ -225,7 +225,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
+import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -1860,6 +1860,16 @@ const seatSelf = new Map<string, { state: string | null; task: string | null }>(
 let approvalSeats = new Set<string>();
 let approvalAskMap = new Map<string, string>(); // (1122 E#3) 승인 창 좌석 툴팁 「묻는 것」(같은 feed_list_all 응답 · 가림 끝)
 const masterWatch = new MasterWatch(); // (1.1.25 ㉮) 본부 마스터가 답할 수 있는가 — 승인 창을 비상 통로로 거르는 재료
+const deptWatches = new Map<string, MasterWatch>(); // (TICKET=cysr-1125-seamfix-1224) 부서 소켓 → 그 부서장의 관측 — 부서장 자신의 창과 「부서장이 답할 수 없음」 을 가르는 재료(본부 항목에는 안 쓴다)
+function deptWatchOf(sock: string): MasterWatch {
+  let w = deptWatches.get(sock);
+  if (!w) deptWatches.set(sock, (w = new MasterWatch()));
+  return w;
+}
+/** 그 부서장의 관측 — 아직 못 봤으면(탭이 없는 부서 포함) null = 모름. */
+function deptLead(sock: string | undefined): MasterObs | null {
+  return (sock !== undefined && deptWatches.get(sock)?.input(Date.now())) || null;
+}
 const feedUnsureClock = new UnsureClock();
 let feedUnsure = false; // 숫자에 「?」 를 붙일까 — 답 없는 곳·모르는 마스터가 30초 넘게 이어짐
 let feedShowAll = false; // 승인 창 「모두 보기」 — 창을 닫거나 탭에 다시 들어오면 비상만으로 되돌린다
@@ -5375,6 +5385,7 @@ async function refreshSidebarStatus() {
       };
       pend += r.feed?.pending ?? 0;
       if ((sock ?? DEFAULT_SOCKET_KEY) === DEFAULT_SOCKET_KEY) masterWatch.observe(r, Date.now()); // (1.1.25 ㉮) 본부 마스터만 — 새 조회 0
+      else deptWatchOf(sock!).observe(r, Date.now()); // 같은 응답에서 부서장의 번호도(새 조회 0)
       // 성공 조회만 기록한다. 실패(catch)는 **덮어쓰지 않는다** — 직전 성공값을 유지하는 편이
       // 0으로 접는 것보다 낫다(일시 미응답으로 배너가 사라지지 않는다). 그 대신 배지 합계
       // pend 는 종전대로 그 소켓을 0으로 세므로, 두 값이 잠시 어긋날 수 있다(배지=보수적 하한).
@@ -5464,7 +5475,7 @@ function refreshSeatRows(): void {
       const p = projectActivity(roleActivity.get(paneKey(sid, sock)), nowMs, T_ACTIVITY);
       const self = seatSelf.get(`${sock}#${sid}`);
       const dotView = seatDot(p.view, surfaceWorking(sid, sock), approvalSeats.has(`${sock}#${sid}`));
-      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null);
+      const inp = seatInputOf(sid, list?.get(sid), dotView, self, approvalSeats.has(`${sock}#${sid}`), nowMs - (seatLoginAt.get(paneKey(sid, sock)) ?? -Infinity) < STALL_EVENT_MS, approvalAskMap.get(`${sock}#${sid}`) ?? null, accountsCache);
       inp.ageSecs = stateAgeSecs(roleActivity.get(paneKey(sid, sock)), nowMs, dotView); // (cysr-1119-s7 BA5) 이 상태가 된 지
       // (cysr-1119-s7 W5) 막힌 창 머리줄 알약 — 좌석 줄 「막힘」·역할 점 ◆ 와 같은 판정(seatDot = input) · 같은 나이
       const prt = panes.get(paneKey(sid, sock));
@@ -5741,9 +5752,9 @@ function feedBadgeCount(): number {
   if (!feedOnlyEmergency()) return pendingApprovals; // 되돌림 = 1.1.24(모든 대기)
   if (pendingApprovals === 0) return 0;
   const stall = masterWatch.input(Date.now());
-  const socks = (approvalFeedAll as { sockets?: { dept: string | null; ok: boolean; items?: FeedRow[] }[] } | null)?.sockets;
+  const socks = (approvalFeedAll as { sockets?: { socket?: string; dept: string | null; ok: boolean; items?: FeedRow[] }[] } | null)?.sockets;
   if (!Array.isArray(socks)) return masterCannotAnswer(stall) ? pendingApprovals : 0; // 목록을 못 받음 — 마스터가 멈춘 것이 확실할 때만 센다
-  return socks.reduce((a, x) => a + (x.ok && Array.isArray(x.items) ? splitFeed(x.items, stall, x.dept === null).emergencies : 0), 0);
+  return socks.reduce((a, x) => a + (x.ok && Array.isArray(x.items) ? splitFeed(x.items, stall, x.dept === null, deptLead(x.socket)).emergencies : 0), 0);
 }
 
 // (1.1.25 ㉮ · codex ①②) 대기가 있는데 그 목록을 다 못 봤거나 마스터 상태를 모르는가 — 대기 0 이면 가려질 것이 없다(목록도 안 묻는다).
@@ -8207,7 +8218,7 @@ async function refreshFeed() {
   const only = feedOnlyEmergency() && !feedShowAll;
   const stall = masterWatch.input(Date.now());
   const headSplit = splitFeed(r.items, stall, true);
-  const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false) }));
+  const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false, deptLead(d.socket)) }));
   const items = (only ? headSplit.shown : r.items).slice().reverse();
   const listsKnown = sections !== null && all?.depts_read === true && sections.every((d) => d.ok || d.off); // 되물음(본부만)이면 부서는 못 본 것이다
   const deptSections = only ? deptSplits.filter((x) => (!x.d.ok && !x.d.off) || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
@@ -8448,6 +8459,8 @@ async function refreshFeed() {
       wireFeedDismiss(dismiss, item.request_id, sock);
       actions.append(dismiss);
       el.append(note, actions);
+    } else if (item.status === "pending" && classifyPendingFeed(item) === "master-window") {
+      // (TICKET=cysr-1125-seamfix-1224) 마스터 자신의 확인 창 알림 = 글만. 답은 그 창에서만 할 수 있어 여기 단추를 두면 누른 사람이 답한 줄 안다. 창이 닫히면 데몬이 걷는다.
     } else if (item.status === "pending" && sock && isHeadOnlyProcedureKind(item.kind)) {
       // ★0.14.44 C2 — 본부 전용 절차가 붙은 두 종류(팀 만들기 제안 · CEO 승격 요청)가 부서 소켓에서 보이면 Allow 를 두지 않고 「그 부서로 이동」만.
       const note = document.createElement("div");
@@ -11469,7 +11482,7 @@ async function start() {
   // 여기까지 왔으면 저장본을 읽어 본 것이다(내용이 없거나 손상이어도 '읽었다'는 사실은 같다) —
   // 이제부터의 저장은 사용자의 배치를 덮는 것이 아니라 그 배치를 갱신하는 것이다.
   layoutLoaded = true;
-  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000) }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
+  viewsBoot = bootViews({ invoke, working: (n) => nodeWorking(n.status as Parameters<typeof nodeWorking>[0], n.idle_secs as number | null | undefined, n.exited === true), focusSeat: (sid) => jumpToSurface(sid), onWorkShown: () => { closePeek("leave"); retryFailedRuntimes(); render(); }, peek: { open: (sid, host, onClosed) => openPeek(sid, host, onClosed), close: (r) => closePeek(r), big: (sid) => peekBig(sid), openSid: () => peekSid }, openHelp: () => void openFeedbackModal(), restoring: () => briefGate.restoreStarted && !briefGate.restoreFinished, limits: () => chatLimitRows(accountsCache, Date.now() / 1000), accounts: () => accountsCache }); // (cysr-ui-slice1 · 조각 5 focusSeat·openHelp·restoring · s2 onWorkShown) 전환 단추 + 고른 화면(기본 = 작업 화면 · 대화 화면을 안 고르면 invoke·저장소·타이머 0)
   for (const ws of workspaces) ws.socket = ws.socket ?? undefined; // 하위호환 마이그레이션(기본 데몬)
   // socket 1:1 수렴 + id 중복 제거(중복 탭 증식 차단) — 복원 적재 직후 단일 게이트.
   workspaces = normalizeWorkspaces(workspaces);

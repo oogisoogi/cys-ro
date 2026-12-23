@@ -6,7 +6,7 @@
 // ★이 파일은 **보이는 것**만 고른다: 요청 올리기·기다리기·이력·단추의 길은 안 바꾼다(692 승인 관문 설계와 겹치지 않음).
 // ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
 import { ABSENT_GRACE_MS, DEADMAN_MAX_AGE_MS, deadmanRevived, itemStall, masterSilenced, type FeedApproval, type StallInput } from "./views/judge/confirms";
-import { isNoticeFeedKind } from "./feedclass";
+import { MASTER_WINDOW_KIND, isNoticeFeedKind } from "./feedclass";
 
 export interface FeedRow {
   request_id: string;
@@ -17,7 +17,7 @@ export interface FeedRow {
   created_at?: number;
 }
 
-/** master_window = 마스터 자신의 창이 멈춤 · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
+/** master_window = 마스터(본부 마스터 · 그 부서의 부서장) 자신의 창이 멈춤 · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
 export type FeedReason = "master_window" | "master_silent" | "app_only";
 
 /** 앱의 「허용」 만 실제 일을 하는 종류 — `feed reply` 로는 승격되지 않는다(main.ts approve_ceo_promotion). */
@@ -47,17 +47,27 @@ export function masterCannotAnswer(o: MasterObs): boolean {
   );
 }
 
-/** 이 항목을 비상 창에 띄우는 까닭(없으면 null = 안 띄움). hq = 본부 데몬의 항목인가(좌석 번호는 데몬마다 따로다). */
-export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean): FeedReason | null {
+/** 부서장의 좌석 번호 — 모르면 null(못 봄 · 오래됨 · 좌석 없음 · 죽음 = 낡은 번호). */
+const leadSid = (o: MasterObs | null): number | null => (o && typeof o.masterSid === "number" && o.masterAlive !== false ? o.masterSid : null);
+
+/** 이 항목을 비상 창에 띄우는 까닭(없으면 null = 안 띄움). hq = 본부 데몬의 항목인가(좌석 번호는 데몬마다 따로다) · lead = 부서 항목이면 그 부서장의 관측(못 봤으면 null).
+ *  ★(TICKET=cysr-1125-seamfix-1224) 부서 데몬은 부서장 자신을 깨우지 않는다 → 부서장 자신의 창은 맡은 마스터가 없으니 바로 띄운다. 번호를 모르면 가를 수 없으므로 그 부서의 창 종류를 숨기지 않는다.
+ *   부서장이 답할 수 없으면(본부 마스터와 같은 판정) 그 부서의 요청도 맡은 쪽이 없다 → 띄운다. */
+export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: MasterObs | null = null): FeedReason | null {
   if (i.status !== "pending") return null;
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
+  if (i.kind === MASTER_WINDOW_KIND) return "master_window"; // 데몬이 그 데몬의 마스터 자신의 창에만 낸다(카드가 없는 창이라 위 승인·첫 실행 카드와 겹치지 않는다)
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
-  if (hq && WINDOW_KINDS.includes(i.kind) && typeof stall.masterSid === "number" && i.surface_id === stall.masterSid) return "master_window";
-  if (masterCannotAnswer(stall)) return "master_silent";
+  const isWindow = WINDOW_KINDS.includes(i.kind);
+  const own = hq ? stall.masterSid : leadSid(lead);
+  if (isWindow && typeof own === "number" && i.surface_id === own) return "master_window";
+  const keepers = hq || !lead ? [stall] : [stall, lead];
+  if (keepers.some(masterCannotAnswer)) return "master_silent";
   // screen = true: 「좌석이 직접 올린 요청에는 직접 단추를 안 둔다」 는 대화 화면의 단추 규칙이라 여기(보일지 말지)에는 걸지 않는다.
   const a: FeedApproval = { request_id: i.request_id, surface_id: i.surface_id ?? -1, created_at: i.created_at ?? stall.now / 1000, body: "", excerpt: "", command: "", readonly: null, truncated: false, screen: true, fingerprint: null };
-  return itemStall(stall, a) !== null ? "master_silent" : null;
+  if (keepers.some((k) => itemStall(k, a) !== null)) return "master_silent";
+  return isWindow && !hq && own === null ? "master_window" : null; // 부서장의 번호를 모름 = 부서장 자신의 창일 수 있다
 }
 
 export interface FeedSplit<T> {
@@ -70,10 +80,10 @@ export interface FeedSplit<T> {
   known: boolean;
 }
 
-export function splitFeed<T extends FeedRow>(items: readonly T[], stall: MasterObs, hq: boolean): FeedSplit<T> {
+export function splitFeed<T extends FeedRow>(items: readonly T[], stall: MasterObs, hq: boolean, lead: MasterObs | null = null): FeedSplit<T> {
   const out: FeedSplit<T> = { shown: [], emergencies: 0, hidden: 0, known: stall.masterSid === null || (stall.masterSid !== undefined && stall.masterAlive !== null) };
   for (const i of items) {
-    const why = feedReason(i, stall, hq);
+    const why = feedReason(i, stall, hq, lead);
     if (why !== null) {
       out.shown.push(i);
       if (why !== "app_only") out.emergencies++;
@@ -85,7 +95,7 @@ export function splitFeed<T extends FeedRow>(items: readonly T[], stall: MasterO
 /** 마지막 관측이 이보다 오래되면 모름(좌석 조회 = 10초 고리 · 여섯 번 놓침). */
 export const OBS_MAX_AGE_MS = 60_000;
 
-/** 본부 마스터 관측 장부 — 재료는 이미 도는 조회(refreshSidebarStatus 의 org_status)와 데몬 사건뿐(새 조회 0). */
+/** 마스터 관측 장부(본부 하나 · 부서마다 하나) — 재료는 이미 도는 조회(refreshSidebarStatus 의 org_status)와 데몬 사건뿐(새 조회 0). */
 export class MasterWatch {
   private sid: number | null | undefined = undefined;
   private alive: boolean | null = null;

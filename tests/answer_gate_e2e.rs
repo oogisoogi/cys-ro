@@ -292,7 +292,9 @@ fn a_codex_offer_holds_the_queue_only_while_it_is_up() {
     let b = Iso::new("offer");
     let mut ready = raw(include_str!("../src/bin/cysd/testdata/answer_gate/codex_ready.txt"));
     ready.extend_from_slice(b"\x1b[37;3H");
-    let offer = raw(include_str!("../src/bin/cysd/testdata/answer_gate/codex_recap.txt"));
+    // 실물의 권유 창은 커서를 입력칸에 그대로 둔다 — 안 놓으면 창이 아니라 「입력칸을 못 찾음」 으로 막혀 시험이 거짓으로 초록이다(1.1.25 이음매 읽기).
+    let mut offer = raw(include_str!("../src/bin/cysd/testdata/answer_gate/codex_recap.txt"));
+    offer.extend_from_slice(b"\x1b[37;3H");
     let wait = |role: &str, from: Instant| {
         while !b.got(role).ends_with(b"\r") {
             assert!(from.elapsed() < Duration::from_secs(60), "{role}: 큐가 배달하지 않았다: {:?}", String::from_utf8_lossy(&b.got(role)));
@@ -314,6 +316,8 @@ fn a_codex_offer_holds_the_queue_only_while_it_is_up() {
     send(t, "t");
     std::thread::sleep(usual + Duration::from_secs(6));
     assert_eq!(b.got("worker-t"), b"", "권유 창이 떠 있는데 큐가 썼다");
+    let why = b.rpc("queue.list", json!({"surface_id": t}))["result"].to_string();
+    assert!(why.contains("modal_pending"), "막힌 까닭이 창이 아니다: {why}");
     let from = Instant::now();
     b.show("worker-t", &ready);
     let after = wait("worker-t", from);

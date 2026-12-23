@@ -26,6 +26,8 @@ export interface BootDeps {
   restoring?(): boolean;
   /** (TICKET=cysr-1118u-chat ①) 대화 화면 머리 한도 줄 — main.ts 가 상황판과 같은 캐시·판정(statusboard.chatLimitRows)으로. 없으면 줄 없음. */
   limits?(): readonly LimitView[];
+  /** 계정별 사용량 행(main.ts accountsCache) — 한도 띠 판정 재료. */
+  accounts?(): readonly unknown[];
   /** (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — main.ts 가 그 좌석 터미널을 옮겨 붙인다. 없으면 카드 누름 0. */
   peek?: PeekPort;
 }
@@ -103,6 +105,7 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
     openHelp: () => deps.openHelp?.(),
     restoring: () => deps.restoring?.() === true,
     limits: () => deps.limits?.() ?? [], // (TICKET=cysr-1118u-chat ①)
+    accounts: () => deps.accounts?.() ?? [],
     peek: deps.peek, // (TICKET=cysr-1119-s12 · CV-PEEK)
     // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a — 깃발(~/.cys/screen-1a)은 Rust 가 부를 때마다 다시 봄 · 꺼져 있으면 「화면:」 도 마스터에게 그대로
     screen1a: {

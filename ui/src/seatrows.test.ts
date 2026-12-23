@@ -297,7 +297,7 @@ test("W5 알약 문구 = 「승인 기다림 · N분」 · 반올림 = agoText �
 });
 
 // (BA1 · TICKET=cysr-1119-s8) 좌석 줄 멈춘 까닭 꼬리표 — 대화 화면 띠와 같은 판정(judge/revive usageLimit · 로그인 300초 = main.ts 가 넘김).
-test("BA1 좌석 꼬리표 — 「한도 · HH:MM」(행 usage · 데몬 시각) · 「로그인 필요」 > 한도 · 승인 창이 먼저 · 끝난 좌석 0 · 99%·낡음 = 없음", async () => {
+test("BA1 좌석 꼬리표 — 「한도 · HH:MM」(행 usage · 데몬 시각) · 「로그인 필요」 > 한도 · 승인 창이 먼저 · 끝난 좌석 0 · 99%·리셋 모르는 낡음 = 없음", async () => {
   const { seatInputOf } = await import("./seatrows");
   const { resetClock } = await import("./views/judge/revive");
   const obs = 1_800_000_000; // 데몬 관측 시각(초)
@@ -309,7 +309,9 @@ test("BA1 좌석 꼬리표 — 「한도 · HH:MM」(행 usage · 데몬 시각)
   expect(tagOf(seatInputOf(5, row(u(100, null)), "waiting", undefined, false))).toBe("한도");
   expect(tagOf(seatInputOf(5, row(u(99, 3600)), "waiting", undefined, false))).toBe(null);
   expect(tagOf(seatInputOf(5, row(u(100, -1)), "waiting", undefined, false))).toBe(null); // 리셋 지남
-  expect(tagOf(seatInputOf(5, row(u(100, 3600, 1801)), "waiting", undefined, false))).toBe(null); // 30분 넘게 낡음 = 판정 안 함
+  // (1.1.25 고침 2) 멈춘 좌석은 값이 낡는다 — 리셋이 앞에 있으면 그대로 한도 · 리셋을 모르는 낡은 값 = 판정 안 함
+  expect(tagOf(seatInputOf(5, row(u(100, 3600, 1801)), "waiting", undefined, false))).toBe(`한도 · ${resetClock((obs + 1801 + 3600) * 1000, (obs + 1801) * 1000)}`);
+  expect(tagOf(seatInputOf(5, row(u(100, null, 1801)), "waiting", undefined, false))).toBe(null);
   expect(tagOf(seatInputOf(5, row(u(100, 3600)), "waiting", undefined, false, true))).toBe("로그인 필요"); // 로그인 > 한도
   expect(tagOf(seatInputOf(5, row({ ctx_pct: 30 }), "working", undefined, false, true))).toBe("로그인 필요");
   expect(tagOf(seatInputOf(5, row(u(100, 3600)), "input", undefined, true, true))).toBe("승인 창"); // 막힘이 먼저

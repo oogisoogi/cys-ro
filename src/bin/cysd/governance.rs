@@ -2253,6 +2253,45 @@ fn gate_escalation_text(surface_ref: &str, hit: &GateSighting) -> String {
     )
 }
 
+/// ★1.1.25(TICKET=cysr-1125-seamfix-1224) 마스터 **자신**의 자동 모드 확인 창을 사람에게 알리는 feed 종류 — 깨울 마스터가 없는 창이라 사람이 봐야 한다. 알리기만 한다(누르는 단추 0 ·
+/// 화면 쪽 짝 = `ui/src/feedclass.ts` MASTER_WINDOW_KIND). 승인 카드가 아니므로 재발행 억제·방치 스캔·지문과 얽히지 않는다.
+const MASTER_WINDOW_FEED_KIND: &str = "master-window";
+
+/// 이 좌석이 이 데몬의 마스터인가 — 부서 데몬이면 부서장.
+fn seat_is_the_master(daemon: &Arc<Daemon>, surface_id: u64) -> bool {
+    daemon.roles.lock().unwrap().get("master").copied() == Some(surface_id)
+}
+
+fn notify_master_window(daemon: &Arc<Daemon>, surface_id: u64) {
+    let whose = cys::dept_name_from_socket(&daemon.socket_path).map_or(String::new(), |d| format!("{d} 부서의 "));
+    daemon.push_feed_notification(
+        MASTER_WINDOW_FEED_KIND,
+        &format!("{whose}마스터 창에 확인할 것이 떠 있어 일이 멈춰 있습니다"),
+        &format!("{whose}마스터 창을 봐 주세요. 자동 모드의 안전 검사가 서버에 닿지 않아, 어떻게 이어 갈지 사람이 골라야 합니다. 그 창에서 고르시면 이 알림은 사라집니다."),
+        Some(surface_id),
+    );
+}
+
+/// 이번 주기에 그 창을 못 본 좌석의 알림을 걷는다 — 창이 닫힘 · 좌석이 끝남 · 앞 데몬이 남긴 것이 모두 이 한 길이다.
+fn clear_master_window_notices(daemon: &Arc<Daemon>, showing: &std::collections::HashSet<u64>) {
+    let gone: Vec<String> = daemon
+        .feed_items
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|i| {
+            i.status == "pending"
+                && i.kind == MASTER_WINDOW_FEED_KIND
+                && crate::state::is_daemon_issued(&i.request_id)
+                && !i.surface_id.is_some_and(|s| showing.contains(&s))
+        })
+        .map(|i| i.request_id.clone())
+        .collect();
+    for rid in gone {
+        daemon.resolve_feed_item(&rid, "stale-cleared");
+    }
+}
+
 /// 데몬이 발행한 이 좌석의 **관문** feed 항목 id 스냅샷. `kind` 가 approval 과 다르므로
 /// `Daemon::pending_daemon_approvals`(kind=="approval")와 서로 간섭하지 않는다 — 두 스캐너의
 /// 생명주기 분리는 이 한 글자 차이가 집행한다.
@@ -2506,6 +2545,7 @@ fn check_approvals(
     let override_on = cys::first_run_gates::override_enabled();
     let mut seen_patterns: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_agents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut master_window: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let surfaces: Vec<Arc<crate::state::Surface>> =
         daemon.surfaces.lock().unwrap().values().cloned().collect();
     for s in surfaces {
@@ -2684,9 +2724,17 @@ fn check_approvals(
             }
         }
         // ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창 = 떠 있는 동안 master 각성 1회(카드 없음 → 「허용」 이 누를 대상도 없음). 창이 사라지면 기록을 지운다.
+        //   ★(TICKET=cysr-1125-seamfix-1224) 그 좌석이 마스터 자신이면 깨울 곳이 없다([`enqueue_master_wakeup`] 이 말없이 돌아온다) → 사람에게 알림 하나. 같은 창에 한 번(사람이 치워도 다시 안 냄).
         let auto_key = (s.id, "auto-check-window".to_string());
+        let self_key = (s.id, "auto-check-window-self".to_string());
         if !auto_check {
             debounce.remove(&auto_key);
+            debounce.remove(&self_key);
+        } else if seat_is_the_master(daemon, s.id) {
+            master_window.insert(s.id);
+            if debounce.insert(self_key, now).is_none() {
+                notify_master_window(daemon, s.id);
+            }
         } else if debounce.insert(auto_key, now).is_none() {
             enqueue_master_wakeup(
                 daemon,
@@ -2725,6 +2773,7 @@ fn check_approvals(
             );
         }
     }
+    clear_master_window_notices(daemon, &master_window);
     caches.prune_pass(&seen_patterns, &seen_agents);
 }
 
@@ -2874,7 +2923,8 @@ fn approval_wakeup_suppressed(
 /// 텍스트 1건을 직접 적재한다 — 승인 감지가 이벤트 bus에만 실려 master stdin에 닿지 않던
 /// 갭의 봉인. cap(100)·배달 규약(deliver_queued 조용시점·typing-guard)은 큐 기존 계약을
 /// 그대로 따른다. master 부재·종료·큐 포화면 조용히 무시하고, 감지 대상이 master 자신이면
-/// 적재하지 않는다(자기 프롬프트에 큐 배달 시 다이얼로그 오입력 위험 — stalled escalation이 커버).
+/// 적재하지 않는다(자기 프롬프트에 큐 배달 시 다이얼로그 오입력 위험 — 승인·관문 카드는 화면의 비상 목록과 stalled escalation 이,
+/// 카드 없는 자동 모드 확인 창은 [`notify_master_window`] 가 사람에게 알린다).
 fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
         return;
@@ -11038,7 +11088,7 @@ fn observe_tail(s: &Arc<crate::state::Surface>) -> (u64, bool, u64) {
 ///
 /// 규칙(첫 거부가 사유):
 ///   ① `approval_pending`(관문 feed ∨ 승인 feed) → `approval_pending`
-///   ② `modal_foreground` ∨ `selector_row` → `modal_pending`
+///   ② `modal_foreground`([`obs_modal_foreground`] = 승인 창 관문과 같은 판독) ∨ `selector_row` → `modal_pending`
 ///   ③ `busy_near_cursor` → `busy` (스피너가 화면에 남아 있으면 출력이 멎었어도 턴 중)
 ///   ④ `!alt_screen` → 종전 4축 AND([`prompt_boundary_verdict`] · 핀 불변) — 마커 보임 ∧ 입력줄
 ///      비어 있음. 출력 quiet 는 요구하지 않는다(B1 — 벤더 문서상 처리 중 제출은 큐잉).
@@ -11309,7 +11359,9 @@ fn prompt_gate_input_with_approval(
         input,
         alt_screen,
         approval_pending,
-        modal_foreground: cys::readiness::modal_foreground(&obs.screen, Some(marker)).is_some(),
+        // ★1.1.25(TICKET=cysr-1125-seamfix-1224) 승인 창 관문과 **같은 판독** — 종전엔 옛 판독을 바로 불러, 관문이 막는 codex 권유 창 위로 큐가 글과 Return 을 넣었고
+        //   관문이 지나가게 하는 「안내 줄을 인용한 답」 에서는 큐만 섰다.
+        modal_foreground: obs_modal_foreground(obs),
         selector_row: obs.selector_row,
         busy_near_cursor: obs.busy_near_cursor,
         // ★(0.14.31 · 리뷰 R1(R6회차) · claude 적대) **엄격판**이다(관대판 아님). vt100 화면은 후행
@@ -16572,7 +16624,7 @@ fn maybe_reset_stale_pending_input(
         //   부재). claude 는 두 값이 같아 거동 불변.
         // ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R 항목 1) 화면 전체 서명이 아니라 **전경** 판독(큐 배달 게이트 ②와 같은 술어)으로 본다 —
         //   창 안내를 설명한 답이 위에 보이는 것만으로 빈 입력창의 계수 되돌리기가 막혀 큐가 멈췄다.
-        && cys::readiness::modal_foreground(&obs.screen, Some(marker)).is_none();
+        && !obs_modal_foreground(obs);
     let mut slot = s.pending_input_stale.lock().unwrap();
     if !contradiction {
         *slot = None;
@@ -38242,6 +38294,15 @@ impl Drop for HKnobGuard {
 #[cfg(test)]
 pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>, debounce: &mut HashMap<(u64, String), f64>) {
     check_approvals(daemon, debounce, &mut ScanCaches::default());
+}
+
+/// 시험용 — 큐 배달 게이트가 지금 이 좌석을 「창이 떠 있음」 으로 막는가(틱과 같은 조립 · 같은 판정).
+#[cfg(test)]
+pub(crate) fn queue_modal_blocked_now(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> bool {
+    let (markers, placeholder) = surface_prompt_marker(s, &load_adapter_defs()).expect("마커 좌석");
+    let obs = observe_prompt(s, &markers);
+    let input = prompt_gate_input(daemon, s, obs.marker.as_str(), placeholder.as_deref(), &obs);
+    prompt_gate_verdict(&input) == PromptGate::Blocked(BLOCKED_MODAL)
 }
 
 /// 검체 공용(H 생산자 검체들이 함께 쓴다) — 좌석 화면을 **이 문면**으로 다시 그린다. 커서는 문면 끝에 남는다

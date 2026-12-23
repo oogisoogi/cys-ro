@@ -329,7 +329,7 @@ fn a_held_body_caught_by_a_dialog_is_submitted_once_for_every_caller() {
                 if i == 1 {
                     b.type_in(m, &format!("/bin/bash {sh}"));
                 } else {
-                    b.outside(&format!("{}-all", who[i]), &format!("/bin/bash {sh} & sleep 0.2; echo rc=0"));
+                    b.outside(&format!("{}-all", who[i]), &format!("/bin/bash {sh} < /dev/null > /dev/null 2>&1 & echo rc=0"));
                 }
                 let r = b.wait_out(&format!("{}-send", who[i]));
                 assert!(r.contains("HELD") && r.contains("rc=0"), "{}: 전제: {r}", who[i]);

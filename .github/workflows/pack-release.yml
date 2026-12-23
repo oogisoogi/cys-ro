@@ -98,7 +98,9 @@ jobs:
       #   ⚠하한 검증기는 태그 v1.1.16 을 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
       # ★1.1.22 상향(S3 · TICKET=cysr-1122-v0154-low) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
       #   ⚠하한 검증기는 태그 v1.1.22 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
-      PACK_MIN_BINARY_OVERRIDE: '1.1.22'
+      # ★1.1.24 상향(TICKET=cysr-1124-floor-1223 · master#fac11e51) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
+      #   ⚠하한 검증기는 태그 v1.1.24 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
+      PACK_MIN_BINARY_OVERRIDE: '1.1.24'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 

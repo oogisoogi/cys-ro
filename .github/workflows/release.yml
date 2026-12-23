@@ -1599,7 +1599,13 @@ jobs:
       #   병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 빈칸 경로에 죽은 줄을 다시 붙인다 → 1.1.16 → 1.1.22. 실측: 우리 저장소 pack-v* 태그·
       #   pack-release 런·팩 릴리스 0건 · 1.1.21 업데이트 러너는 binary-too-old 를 「본체 대기(정상)」로 읽는다(v1.1.21:src/update/realops.rs:1550).
       #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
-      PACK_MIN_BINARY: '1.1.22'
+      # ★1.1.24 상향(TICKET=cysr-1124-floor-1223 · master#fac11e51 · codex 하한 검토 = RAISE) — 1.1.24 팩을 1.1.23 이하 본체가 받으면 오류 없이 거동만 달라지는 자리가 둘:
+      #   ① 늦은 상태줄 보고가 순환 개시를 막는다 — 새 팩 hooks/cys-statusline.sh 는 윈(Git Bash)에서 보고를 뒤로 돌려 보내고 부른 때를 CYS_HOOK_AT 으로 싣는데,
+      #      30초 넘게 늦은 보고를 버리는 쪽은 1.1.24 본체(cys.rs hook_call_is_stale)다. 옛 본체는 늦은 낮은 값을 압축으로 읽어 measuring 에 들고
+      #      정상 61% 에도 순환을 열지 않는다(격리 재현: 옛 본체 Quiet·measuring ↔ 새 본체 Fire·awaiting).
+      #   ② 임무 이어받기 보류·거절 기록 — 새 지침(MASTER·CEO)이 약속한 mission_carry_refused 와 보류 표지는 1.1.24 본체의 훅만 남긴다.
+      #   → 1.1.22 → 1.1.24. pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.24'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 

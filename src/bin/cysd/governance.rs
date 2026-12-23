@@ -2700,12 +2700,6 @@ fn check_approvals(
     caches.prune_pass(&seen_patterns, &seen_agents);
 }
 
-/// 시험용 — 감지 주기 한 번([`check_approvals`]). `debounce` 를 주기 사이에 이어 주면 실제 틱과 같다.
-#[cfg(test)]
-pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>, debounce: &mut HashMap<(u64, String), f64>) {
-    check_approvals(daemon, debounce, &mut ScanCaches::default());
-}
-
 /// 관문 스캐너 입력의 전량(창 개폐는 호출부가 이미 판정했다 — 여기서 다시 열지 않는다).
 struct GateScanCtx<'a> {
     daemon: &'a Arc<Daemon>,
@@ -38027,6 +38021,13 @@ impl Drop for HKnobGuard {
             });
         }
     }
+}
+
+/// 시험용 — 감지 주기 한 번([`check_approvals`]). `debounce` 를 주기 사이에 이어 주면 실제 틱과 같다.
+/// (파일 끝에 둔다 — 소스 핀 시험들이 첫 `#[cfg(test)]` 앞을 제품 구간으로 자른다.)
+#[cfg(test)]
+pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>, debounce: &mut HashMap<(u64, String), f64>) {
+    check_approvals(daemon, debounce, &mut ScanCaches::default());
 }
 
 /// 검체 공용(H 생산자 검체들이 함께 쓴다) — 좌석 화면을 **이 문면**으로 다시 그린다. 커서는 문면 끝에 남는다

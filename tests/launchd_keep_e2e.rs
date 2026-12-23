@@ -18,10 +18,10 @@ const USER: &[(&str, &str)] = &[("ProcessType", "Standard"), ("EnvironmentVariab
 const SHIM: &str = r#"#!/bin/sh
 case "$1" in
   list) [ -e "$KEEP_BOX/loaded" ] || exit 113;;
-  load) /usr/bin/readlink -f "$3" > "$KEEP_BOX/loaded";;
+  load) /usr/bin/readlink -f "$3" > "$KEEP_BOX/loaded"; /usr/bin/plutil -extract StandardOutPath raw -o "$KEEP_BOX/out" "$3";;
   unload) /usr/bin/plutil -lint -s "$3" >/dev/null 2>&1 && rm -f "$KEEP_BOX/loaded"; exit 0;;
   bootout) case "$2" in gui/*/com.cysjavis.cysd) rm -f "$KEEP_BOX/loaded";; esac;;
-  print) [ -e "$KEEP_BOX/loaded" ] || exit 113; printf 'x = {\n\tpath = %s\n\texit timeout = 5\n}\n' "$(cat "$KEEP_BOX/loaded")";;
+  print) [ -e "$KEEP_BOX/loaded" ] || exit 113; printf 'x = {\n\tpath = %s\n\tstdout path = %s\n\texit timeout = 5\n}\n' "$(cat "$KEEP_BOX/loaded")" "$(cat "$KEEP_BOX/out")";;
 esac
 "#;
 
@@ -147,7 +147,7 @@ fn values_survive_an_update_that_died_midway() {
     assert!(!mac.kept().join("cysd.plist").exists(), "쓴 사본이 남았다");
 }
 
-/// 사본을 못 뜨면 업데이트는 가고(값은 지금처럼 처음 상태) 데몬 로그에 한 줄 남는다.
+/// 사본을 못 뜨면 등록 파일을 지우지 않는다(codex 1.1.25 1R ⑥) — 업데이트는 가고, 값은 그 파일에서 그대로 이어지고, 데몬 로그에 한 줄 남는다.
 #[test]
 fn a_failed_copy_never_blocks_the_update() {
     let mac = Mac::with_user_values("nocopy");
@@ -157,10 +157,32 @@ fn a_failed_copy_never_blocks_the_update() {
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     std::fs::write(&log, "").unwrap();
     mac.stop();
+    assert!(!mac.loaded() && mac.plist.exists(), "사본도 없이 원본을 지웠다");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("사본을 뜨지 못했다"));
     mac.start();
     assert!(mac.loaded());
-    mac.expect("업데이트 1회 뒤", &[("ProcessType", "Interactive"), ("ProgramArguments.0", &daemon())]);
-    assert!(std::fs::read_to_string(&log).unwrap().contains("사본을 뜨지 못했다"));
+    mac.expect("업데이트 1회 뒤", USER);
+    mac.expect("업데이트 1회 뒤", &[("ProgramArguments.0", &daemon())]);
+}
+
+/// 읽을 수 없는 등록 파일(codex 1.1.25 1R ⑥) — 업데이트 뒤 데몬은 다시 실리고, 하나뿐인 원본은 바이트까지 남는다.
+#[test]
+fn an_unreadable_file_survives_an_update() {
+    let mac = Mac::with_user_values("noread");
+    let old = std::fs::read(&mac.plist).unwrap();
+    std::fs::set_permissions(&mac.plist, std::fs::Permissions::from_mode(0o000)).unwrap();
+    mac.stop();
+    mac.start();
+    assert!(mac.loaded(), "다시 실리지 않았다");
+    mac.expect("업데이트 1회 뒤", &[("ProgramArguments.0", &daemon())]);
+    let left: Vec<_> = std::fs::read_dir(mac.kept()).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+    assert_eq!(left.len(), 1, "원본이 남지 않았다: {left:?}");
+    std::fs::set_permissions(&left[0], std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(&left[0]).unwrap(), old);
+    // 다음 업데이트도 하나뿐인 원본을 지우지 않는다.
+    mac.stop();
+    mac.start();
+    assert_eq!(std::fs::read(&left[0]).unwrap(), old);
 }
 
 /// 사본이 남은 채 등록 파일이 새로 생기면(사람이 고침 · 사본을 모르는 옛 판이 등록) 등록 파일이 이긴다.
@@ -350,4 +372,33 @@ fn asking_after_the_stop_never_starts_a_daemon() {
     let o = mac.command(&bin.join("cys"), &["rotate", "--stop-only", "--skip-drain"]).env_remove("CYS_NO_AUTOSTART").output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!ran.exists(), "멈춘 뒤 데몬을 다시 띄웠다: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// 링크를 거쳐 등록한 뒤 그 **링크 자체**를 없애도 작업은 남아 있다(codex 1.1.25 1R ③) — 등록 파일 자리로는 우리 것인지 모르지만 로그 자리가
+/// 우리 것이다. 멈췄다고 답하면 정말 내려가 있어야 한다.
+#[test]
+fn a_job_whose_link_was_removed_is_really_stopped() {
+    for (how, args) in [("멈추기", ["rotate", "--stop-only", "--skip-drain"].as_slice()), ("해제", ["daemon", "uninstall"].as_slice())] {
+        let mac = Mac::with_user_values("linkgone");
+        let real = mac.home.join("dotfiles.plist");
+        std::fs::rename(&mac.plist, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &mac.plist).unwrap();
+        mac.start();
+        std::fs::remove_file(&mac.plist).unwrap();
+        assert!(mac.loaded());
+        mac.ok(args);
+        assert!(!mac.loaded(), "{how}: 작업이 남았는데 멈췄다고 했다");
+        assert!(real.exists(), "{how}: 사용자의 파일을 지웠다");
+    }
+}
+
+/// 이름표는 같지만 다른 홈의 데몬이 실은 작업은 건드리지 않는다 — 홈을 갈라 돌리는 시험에서 이 맥의 진짜 데몬이 그렇게 보인다. 막지도 않는다.
+#[test]
+fn a_job_of_another_home_is_left_alone() {
+    let mac = Mac::with_user_values("other");
+    std::fs::write(mac.home.join("loaded"), "/Users/다른/Library/LaunchAgents/com.cysjavis.cysd.plist\n").unwrap();
+    std::fs::write(mac.home.join("out"), "/Users/다른/.local/state/cys/cysd.log\n").unwrap();
+    std::fs::remove_file(&mac.plist).unwrap();
+    mac.stop();
+    assert!(mac.loaded(), "남의 데몬을 내렸다");
 }

@@ -527,7 +527,7 @@ pub fn unmoved_originals(kept: &Path) -> Vec<PathBuf> {
 /// 오류 = 작업이 내려가지 않았다(등록 파일은 그대로 둔다). 파일을 못 지운 것은 알리기만 한다 — 데몬은 이미 멈췄다.
 pub fn unregister_for_update() -> std::io::Result<()> {
     let path = plist_path();
-    if let Err(e) = stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path) {
+    if let Err(e) = stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path, &log_path()) {
         note(&log_path(), &format!("업데이트를 멈춘다: {e}")); // 업데이터의 기록에는 끝 코드만 남는다
         return Err(e);
     }
@@ -549,7 +549,7 @@ fn unregister_at(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
 /// 사람이 부른 해제 — 떠 둔 사본과 깨진 원본까지 지운다.
 pub fn uninstall() -> std::io::Result<()> {
     let path = plist_path();
-    stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path)?;
+    stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path, &log_path())?;
     remove_if_there(&path)?;
     forget_kept(&kept_dir())
 }
@@ -558,7 +558,7 @@ pub fn uninstall() -> std::io::Result<()> {
 #[derive(Debug, PartialEq)]
 enum Job {
     Absent,
-    /// 우리 등록 파일로 실렸다. `exit_timeout` = 종료 신호 뒤 launchd 가 강제로 끝내기까지의 초.
+    /// 우리 등록 파일로 실렸거나 우리 로그에 쓴다. `exit_timeout` = 종료 신호 뒤 launchd 가 강제로 끝내기까지의 초.
     Ours { exit_timeout: u64 },
     /// 다른 자리의 파일로 실렸다 — 홈을 갈라 돌리는 시험에서 보이는 이 맥의 진짜 데몬이 이것이다.
     Elsewhere,
@@ -573,7 +573,11 @@ const NO_SUCH_JOB: i32 = 113;
 
 /// 작업이 있는지 launchd 에게 묻는다. 없다는 답은 끝 코드 113 하나뿐이다. 다른 실패(입출력 오류 5 · 도메인 없음 112 · 신호로 죽음)나
 /// 읽을 수 없는 답은 오류다 — 멈춘 증거가 아니라서 없다고 치지 않는다(TICKET=cysr-1125-permfix-1224).
-fn job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
+///
+/// 우리 것인지는 등록 파일의 자리로 보고, 안 맞으면 로그의 자리(`log`)로 한 번 더 본다: 링크로 걸어 둔 파일의 링크를 없애면 launchd 가
+/// 기억하는 자리에서 우리 이름이 사라지지만 작업은 남아 데몬을 되살린다(codex 1.1.25 1R ③). 이름표만으로 가르지 않는다 — 홈을 갈라
+/// 돌릴 때 이 맥의 진짜 데몬을 내리게 된다.
+fn job(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std::io::Result<Job> {
     let out = std::process::Command::new(launchctl).args(["print", &job_target(label)]).output()?;
     match out.status.code() {
         Some(0) => {}
@@ -586,21 +590,26 @@ fn job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |name: &str| text.lines().find_map(|l| l.strip_prefix('\t')?.strip_prefix(name)?.strip_prefix(" = "));
     let loaded = field("path").ok_or_else(|| std::io::Error::other("답에 등록 파일 자리(path)가 없음"))?;
-    if !is_our_file(path, Path::new(loaded)) {
+    let our_log = || field("stdout path").is_some_and(|at| in_real_dir(Path::new(at)) == in_real_dir(log));
+    if !is_our_file(path, Path::new(loaded)) && !our_log() {
         return Ok(Job::Elsewhere);
     }
     Ok(Job::Ours { exit_timeout: field("exit timeout").and_then(|n| n.parse().ok()).unwrap_or(20) })
 }
 
-/// launchd 가 기억하는 경로(링크를 푼 것)가 등록 파일 자리거나 그 링크가 가리키는 자리인가. 끊어진 링크도 따라간다.
-fn is_our_file(path: &Path, loaded: &Path) -> bool {
-    let real = |p: &Path| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
+/// 폴더까지만 링크를 푼 자리 — 파일이 없어도 된다.
+fn in_real_dir(p: &Path) -> PathBuf {
+    match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
         (Some(dir), Some(name)) => dir.join(name),
         _ => p.to_path_buf(),
-    };
+    }
+}
+
+/// launchd 가 기억하는 경로(링크를 푼 것)가 등록 파일 자리거나 그 링크가 가리키는 자리인가. 끊어진 링크도 따라간다.
+fn is_our_file(path: &Path, loaded: &Path) -> bool {
     let mut at = path.to_path_buf();
     for _ in 0..8 {
-        if real(&at) == real(loaded) {
+        if in_real_dir(&at) == in_real_dir(loaded) {
             return true;
         }
         let Ok(to) = std::fs::read_link(&at) else { return false };
@@ -610,10 +619,10 @@ fn is_our_file(path: &Path, loaded: &Path) -> bool {
 }
 
 /// [`job`] 을 네 번까지(1.5초) 다시 묻는다 — 한 번의 삐끗함이 업데이트를 막지 않게. 끝내 모르면 사용자가 할 일을 담은 오류다.
-fn job_or_advice(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
+fn job_or_advice(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std::io::Result<Job> {
     let mut tries = 0;
     loop {
-        match job(launchctl, label, path) {
+        match job(launchctl, label, path, log) {
             Err(e) if e.kind() == std::io::ErrorKind::Other && tries < 3 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -633,14 +642,14 @@ fn job_or_advice(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<
 ///
 /// `unload` 는 깨진 파일이나 끊어진 링크를 받으면 아무것도 내리지 않으면서 끝 코드 0 을 낸다. 작업이 남으면 launchd 가 데몬을 되살린다.
 /// 그때만 이름표로 `bootout` 한다. `bootout` 은 프로세스가 끝나기 전에 돌아올 수 있어 사라질 때까지 기다린다(실측 5.7초).
-/// 이름표는 홈과 상관없이 사용자마다 하나라서, 우리 파일로 실린 작업에만 `bootout` 을 쓴다.
-fn stop_job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<()> {
+/// 이름표는 홈과 상관없이 사용자마다 하나라서, 우리 작업([`job`])에만 `bootout` 을 쓴다.
+fn stop_job(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std::io::Result<()> {
     use std::time::{Duration, Instant};
     // 파일이 읽히면 이것으로 끝나고, 다음 로그인에도 뜨지 않게 하는 표시까지 남는다.
     let _ = std::process::Command::new(launchctl).args(["unload", "-w"]).arg(path).output();
     let mut until = None;
     loop {
-        let Job::Ours { exit_timeout } = job_or_advice(launchctl, label, path)? else { return Ok(()) };
+        let Job::Ours { exit_timeout } = job_or_advice(launchctl, label, path, log)? else { return Ok(()) };
         match until {
             None => {
                 let _ = std::process::Command::new(launchctl).args(["bootout", &job_target(label)]).output();
@@ -1621,11 +1630,11 @@ mod tests {
         let path = scratch_plist("stopjob");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let (slow, loaded) = fake_launchctl(&path, "(sleep 1; rm -f 'LOADED') >/dev/null 2>&1 &");
-        stop_job(&slow, "x", &path).unwrap();
+        stop_job(&slow, "x", &path, &log_path()).unwrap();
         assert!(!loaded.exists(), "아직 있는데 멈췄다고 했다");
         let (stuck, _) = fake_launchctl(&path, ":");
-        assert!(stop_job(&stuck, "x", &path).unwrap_err().to_string().contains("내려가지 않는다"));
-        assert!(stop_job(Path::new("/없는/launchctl"), "x", &path).is_err(), "물어보지 못한 것을 없다고 쳤다");
+        assert!(stop_job(&stuck, "x", &path, &log_path()).unwrap_err().to_string().contains("내려가지 않는다"));
+        assert!(stop_job(Path::new("/없는/launchctl"), "x", &path, &log_path()).is_err(), "물어보지 못한 것을 없다고 쳤다");
         sweep(&path);
     }
 
@@ -1640,7 +1649,7 @@ mod tests {
             let _ = std::fs::remove_file(&tries);
             std::fs::write(&exe, format!("#!/bin/sh\n[ \"$1\" = print ] || exit 0\necho x >> '{}'\n{print}\n", tries.display())).unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-            stop_job(&exe, "x", &path).map_err(|e| e.to_string())
+            stop_job(&exe, "x", &path, &log_path()).map_err(|e| e.to_string())
         };
         assert_eq!(run("exit 113"), Ok(()));
         // 잠깐 못 답한 것은 다시 물어 넘긴다 — 한 번의 삐끗함이 업데이트를 막지 않는다.
@@ -1662,25 +1671,27 @@ mod tests {
     #[ignore = "실제 launchd 에 시험용 작업을 싣는다"]
     fn real_launchd_really_drops_a_job_behind_an_unreadable_file() {
         let sh = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).output().unwrap().status.success();
-        for (case, program) in [("broken", "exec sleep 999"), ("dangling", "exec sleep 999"), ("slow", "trap '' TERM; while :; do sleep 0.1; done"), ("respawning", "exit 0")] {
+        for (case, program) in [("broken", "exec sleep 999"), ("dangling", "exec sleep 999"), ("linkgone", "exec sleep 999"), ("slow", "trap '' TERM; while :; do sleep 0.1; done"), ("respawning", "exit 0")] {
             let label = format!("com.jarvis.test.stop-1125.rust-{case}");
             let path = scratch_plist("real");
-            let (real, runs) = (kept_of(&path).with_file_name("real.plist"), kept_of(&path).with_file_name("runs"));
+            let [real, runs, log] = ["real.plist", "runs", "cysd.log"].map(|name| kept_of(&path).with_file_name(name));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let body = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string><string>echo x &gt;&gt; '{}'; {program}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>1</integer></dict></plist>\n",
-                runs.display()
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string><string>echo x &gt;&gt; '{}'; {program}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>1</integer><key>StandardOutPath</key><string>{}</string></dict></plist>\n",
+                runs.display(),
+                log.display()
             );
-            let at = if case == "dangling" { &real } else { &path };
+            let linked = ["dangling", "linkgone"].contains(&case);
+            let at = if linked { &real } else { &path };
             std::fs::write(at, &body).unwrap();
-            if case == "dangling" {
+            if linked {
                 std::os::unix::fs::symlink(&real, &path).unwrap();
             }
             assert!(sh("launchctl", &["load", "-w", path.to_str().unwrap()]));
             std::thread::sleep(std::time::Duration::from_secs(1));
             assert!(sh("launchctl", &["list", &label]), "{case}: 실리지 않았다");
-            if case == "dangling" { std::fs::remove_file(&real).unwrap() } else { std::fs::write(&path, body.replace("</plist>", "")).unwrap() }
-            let stopped = stop_job(Path::new("launchctl"), &label, &path);
+            if linked { std::fs::remove_file(if case == "linkgone" { &path } else { &real }).unwrap() } else { std::fs::write(&path, body.replace("</plist>", "")).unwrap() }
+            let stopped = stop_job(Path::new("launchctl"), &label, &path, &log);
             let listed = sh("launchctl", &["list", &label]);
             let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
             let before = count();

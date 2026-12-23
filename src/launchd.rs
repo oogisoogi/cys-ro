@@ -498,7 +498,10 @@ fn keep_broken(kept: &Path, raw: &[u8]) -> std::io::Result<PathBuf> {
 /// 오류 = 작업이 내려가지 않았다(등록 파일은 그대로 둔다). 파일을 못 지운 것은 알리기만 한다 — 데몬은 이미 멈췄다.
 pub fn unregister_for_update() -> std::io::Result<()> {
     let path = plist_path();
-    stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path)?;
+    if let Err(e) = stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path) {
+        note(&log_path(), &format!("업데이트를 멈춘다: {e}")); // 업데이터의 기록에는 끝 코드만 남는다
+        return Err(e);
+    }
     if let Err(e) = unregister_at(&path, &kept_dir(), &log_path()) {
         eprintln!("[launchd] 작업은 내렸으나 등록 파일을 지우지 못했다: {e}");
     }
@@ -536,15 +539,25 @@ fn job_target(label: &str) -> String {
     format!("gui/{}/{label}", unsafe { libc::getuid() })
 }
 
-/// 작업이 있는지 launchd 에게 묻는다. 없는 이름표는 실패로 답한다(실측 113). 물어보지 못한 것은 오류다 — 없다고 치지 않는다.
+/// `launchctl print` 가 「그런 작업이 없다」 고 답하는 끝 코드(실측).
+const NO_SUCH_JOB: i32 = 113;
+
+/// 작업이 있는지 launchd 에게 묻는다. 없다는 답은 끝 코드 113 하나뿐이다. 다른 실패(입출력 오류 5 · 도메인 없음 112 · 신호로 죽음)나
+/// 읽을 수 없는 답은 오류다 — 멈춘 증거가 아니라서 없다고 치지 않는다(TICKET=cysr-1125-permfix-1224).
 fn job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
     let out = std::process::Command::new(launchctl).args(["print", &job_target(label)]).output()?;
-    if !out.status.success() {
-        return Ok(Job::Absent);
+    match out.status.code() {
+        Some(0) => {}
+        Some(NO_SUCH_JOB) => return Ok(Job::Absent),
+        code => {
+            let how = code.map_or("신호로 끝남".to_string(), |c| format!("끝 코드 {c}"));
+            return Err(std::io::Error::other(format!("{how} {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |name: &str| text.lines().find_map(|l| l.strip_prefix('\t')?.strip_prefix(name)?.strip_prefix(" = "));
-    if !field("path").is_some_and(|loaded| is_our_file(path, Path::new(loaded))) {
+    let loaded = field("path").ok_or_else(|| std::io::Error::other("답에 등록 파일 자리(path)가 없음"))?;
+    if !is_our_file(path, Path::new(loaded)) {
         return Ok(Job::Elsewhere);
     }
     Ok(Job::Ours { exit_timeout: field("exit timeout").and_then(|n| n.parse().ok()).unwrap_or(20) })
@@ -567,6 +580,26 @@ fn is_our_file(path: &Path, loaded: &Path) -> bool {
     false
 }
 
+/// [`job`] 을 네 번까지(1.5초) 다시 묻는다 — 한 번의 삐끗함이 업데이트를 막지 않게. 끝내 모르면 사용자가 할 일을 담은 오류다.
+fn job_or_advice(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
+    let mut tries = 0;
+    loop {
+        match job(launchctl, label, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::Other && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "데몬이 멈췄는지 launchd 에게 확인하지 못했다({}) — 이 맥의 화면에 로그인한 채 다시 해 보고, 그래도 같으면 맥을 다시 켠 뒤 다시 한다",
+                    e.to_string().trim()
+                )))
+            }
+            job => return job,
+        }
+    }
+}
+
 /// 작업을 내리고 **launchd 에서 정말 없어질 때까지** 본다(TICKET=cysr-1125-daemon-stop-1223).
 ///
 /// `unload` 는 깨진 파일이나 끊어진 링크를 받으면 아무것도 내리지 않으면서 끝 코드 0 을 낸다. 작업이 남으면 launchd 가 데몬을 되살린다.
@@ -578,7 +611,7 @@ fn stop_job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<()> {
     let _ = std::process::Command::new(launchctl).args(["unload", "-w"]).arg(path).output();
     let mut until = None;
     loop {
-        let Job::Ours { exit_timeout } = job(launchctl, label, path)? else { return Ok(()) };
+        let Job::Ours { exit_timeout } = job_or_advice(launchctl, label, path)? else { return Ok(()) };
         match until {
             None => {
                 let _ = std::process::Command::new(launchctl).args(["bootout", &job_target(label)]).output();
@@ -1508,6 +1541,34 @@ mod tests {
         let (stuck, _) = fake_launchctl(&path, ":");
         assert!(stop_job(&stuck, "x", &path).unwrap_err().to_string().contains("내려가지 않는다"));
         assert!(stop_job(Path::new("/없는/launchctl"), "x", &path).is_err(), "물어보지 못한 것을 없다고 쳤다");
+        sweep(&path);
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-permfix-1224): 「없음」 은 끝 코드 113 뿐이다. 다른 실패 · 신호로 죽음 · 읽을 수 없는 답은 멈춘 증거가 아니다.
+    #[test]
+    fn only_code_113_means_the_job_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch_plist("job113");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (exe, tries) = (path.with_file_name("launchctl"), path.with_file_name("tries"));
+        let mut run = |print: &str| {
+            let _ = std::fs::remove_file(&tries);
+            std::fs::write(&exe, format!("#!/bin/sh\n[ \"$1\" = print ] || exit 0\necho x >> '{}'\n{print}\n", tries.display())).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stop_job(&exe, "x", &path).map_err(|e| e.to_string())
+        };
+        assert_eq!(run("exit 113"), Ok(()));
+        // 잠깐 못 답한 것은 다시 물어 넘긴다 — 한 번의 삐끗함이 업데이트를 막지 않는다.
+        assert_eq!(run(&format!("[ $(wc -l < '{}') -gt 2 ] && exit 113; exit 5", tries.display())), Ok(()));
+        for (print, says) in [
+            ("echo 'Could not print service: 5: Input/output error' >&2; exit 5", "Input/output error"),
+            ("exit 112", "112"),
+            ("kill -9 $$", "신호"),
+            ("printf 'x = {\\n\\tstate = running\\n}\\n'", "path"),
+        ] {
+            let why = run(print).expect_err(print);
+            assert!(why.contains(says) && why.contains("다시"), "{print}: {why}");
+        }
         sweep(&path);
     }
 

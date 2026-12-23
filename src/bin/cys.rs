@@ -4086,6 +4086,14 @@ fn held_send_warning(r: &Value, sid: u64, in_pane: bool) -> Option<String> {
     ))
 }
 
+/// 직접(깃발 없이) 보낸 요청의 답이 `queued=true` 일 때의 stdout 한 줄 — 첫 낱말 `QUEUED`(뒤에 Return 을 더 보내지 않는다).
+fn direct_queued_line(r: &Value, tag: &str) -> String {
+    match r["depth"].as_u64() {
+        Some(d) => format!("QUEUED (depth {d}){}{tag}", queue_durable_suffix(r)),
+        None => format!("QUEUED (정비가 끝나면 나감){tag}"), // 갱신 정비 중 보류 로그 — 깊이가 없다
+    }
+}
+
 /// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ① · 원작자 0.15.3 `8cc3a8e81` 의 `held_send_line` 뜻) 직접 `cys send` 의 stdout 한 줄(순수).
 /// 데몬이 본문을 치지 않고 잡아 뒀으면(`held:"awaiting_submit"`) `OK` 를 찍지 않는다 — 보낸 쪽이 배달된 줄 알고 끝내는 것이 결함이었다.
 /// 첫 낱말 `HELD` · 한 줄 · pane 안·밖 모두 · rc 는 호출부가 0 그대로. 큐 배달로 읽히는 낱말(대문자 Q 로 시작하는 큐 줄 머리)은 쓰지 않는다.
@@ -6978,6 +6986,19 @@ fn run(command: Command) -> i32 {
                             report_return_absorbed(&r, &tag);
                             sid_absorbed = true;
                             any_absorbed = true;
+                            continue;
+                        }
+                        if !queued && r["queued"].as_bool() == Some(true) {
+                            // ★1.1.25(처분 1) 창이 떠 있어 앞의 글(과 그 Return)이 큐로 갔다 — `OK` 로 읽히면 다시 보낸다.
+                            if r["queued_reason"].as_str() == Some("dialog") {
+                                eprintln!(
+                                    "[send-key] {} 에 승인·질문 창이 떠 있어 앞의 글을 큐로 넘겼다 — 창이 닫히면 Return 까지 한 번 나간다. 다시 보내지 마라.",
+                                    surface_ref(sid)
+                                );
+                            }
+                            println!("{}", direct_queued_line(&r, &tag));
+                            sid_fallback = true;
+                            any_fallback = true;
                             continue;
                         }
                         if queued {

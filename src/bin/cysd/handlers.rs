@@ -9454,15 +9454,19 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         enqueue_bound_body(daemon, &surface, &id, &key, body, how, verified_from, &params)
                     } else {
                         if let (true, Some(caller)) = (dialog, gate_caller.as_ref()) {
-                            // ★1.1.25(codex 3회차 4) 창이 없을 때 보류된 글 — 창이 떠 있으면 글의 판정을 받는다: 보류로 되돌리고(수신 기한 그대로 · 한 번만
-                            //   남는다) 「모달」 거부로 답한다 → 명령줄 도구가 `--queued Return` 으로 그 글을 큐에 한 번 넣는다. 권위 Return 도 같다.
-                            restore_held_body(daemon, &surface, body);
+                            // ★1.1.25(처분 1·2 · codex r1 1·2 · 독립 검증 막음 1) 창이 없을 때 보류된 글 — 창이 떠 있으면 그 글은 **이 요청 안에서** 끝을 낸다:
+                            //   보통 = 큐로 한 번(보류로 되돌리고 도구의 재전송에 기대면, 그 사이 기한이 지나거나 부른 쪽을 다시 못 알아봐 글이 사라진다) ·
+                            //   「창이면 쓰지 마라」 = 미배달로 끝냄(되살리면 실패로 보고된 순환 지시가 뒤의 Return 에 실린다). 권위 Return 도 같다.
                             if params.get("refuse_on_approval").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                dispose_held_bodies(daemon, sid, vec![body], "refused_on_approval", None, std::time::Instant::now());
+                                sync_held_bodies(daemon); // 곧 재시작해도 같은 글에 `daemon_restart` 증거가 한 줄 더 남지 않게
                                 crate::answer_gate::refuse(daemon, &surface, &id, caller, Some(&key), "refuse_on_approval")
                             } else {
-                                draft_gate_denied_response(
-                                    daemon, &surface, &id, DirectSendKind::Text, DraftGateDenied::Modal, verified_from, None, None,
-                                )
+                                let mut r = enqueue_bound_body(daemon, &surface, &id, &key, body, how, verified_from, &params);
+                                if r["ok"] == json!(true) {
+                                    r["result"]["queued_reason"] = json!("dialog");
+                                }
+                                r
                             }
                         } else {
                             bind_held_and_write(daemon, &surface, &id, &key, body, how, verified_from, caller_pid, &params)

@@ -27826,6 +27826,51 @@ mod tests {
         assert_eq!(after(launch, None, None, CloseCause::OwnerClose), (Value::Null, Value::Null), "사람이 닫은 좌석은 되살릴 목록에 없다");
     }
 
+    /// 이미 지워진 좌석을 앞 세대 사본에서 되찾는다(윈 12-24 의 그 PC 꼴) · 대조 = 사람이 닫은 자리 · 다른 폴더 · 남이 쓰는 대화 · 대화가 있는 줄.
+    #[test]
+    fn an_erased_seat_row_comes_back_from_an_older_copy() {
+        let blank = json!({"role": "cso", "agent": null, "agent_bin": null, "cwd": "/w/cso", "title": "69 · cso", "session_id": null});
+        let old = json!({"role": "cso", "agent": "claude", "agent_bin": "claude", "cwd": "/w/cso", "title": "59 · cso", "session_id": R3_A});
+        let other = json!({"role": "worker", "agent": "claude", "cwd": "/w/w1", "session_id": R3_B});
+        // copies = 옛것부터 (줄, 묘비)
+        let run = |now: Vec<Value>, tombs: Value, copies: Vec<(Value, Value)>| {
+            let daemon = isolated_daemon();
+            let dir = crate::state::state_dir(&daemon.socket_path);
+            std::fs::write(dir.join("topology.json"), json!({"entries": now, "tombstones": tombs, "tombstones_rev": 7}).to_string()).unwrap();
+            let gens = dir.join("gens");
+            for (i, (row, tombs)) in copies.into_iter().enumerate() {
+                let g = gens.join(format!("2026122{i}T000000Z"));
+                std::fs::create_dir_all(&g).unwrap();
+                std::fs::write(g.join("topology.json"), json!({"entries": [row], "tombstones": tombs}).to_string()).unwrap();
+            }
+            let back = crate::governance::recover_erased_rows(&daemon, &gens);
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("topology.json")).unwrap()).unwrap();
+            assert_eq!(v["tombstones_rev"], json!(7), "다른 칸은 그대로");
+            (back, v["entries"].clone())
+        };
+        let none = || json!([]);
+        let mut older = old.clone();
+        older["session_id"] = json!(R3_B);
+        let (back, rows) = run(vec![other.clone(), blank.clone()], none(), vec![(older, none()), (old.clone(), none()), (blank.clone(), none())]);
+        assert_eq!((back, rows), (vec!["cso".to_string()], json!([other, old])), "가장 새 온전한 사본");
+        let same = |now: Vec<Value>, tombs, copies| {
+            let (back, rows) = run(now.clone(), tombs, copies);
+            assert_eq!((back, rows), (vec![], json!(now)));
+        };
+        same(vec![blank.clone()], json!(["cso"]), vec![(old.clone(), none())]);
+        same(vec![blank.clone()], none(), vec![(old.clone(), none()), (other.clone(), json!(["cso"]))]);
+        let mut moved = old.clone();
+        moved["cwd"] = json!("/elsewhere");
+        same(vec![blank.clone()], none(), vec![(moved, none())]);
+        let mut taken = other.clone();
+        taken["session_id"] = json!(R3_A);
+        same(vec![blank.clone(), taken], none(), vec![(old.clone(), none())]);
+        let mut talking = blank.clone();
+        talking["session_id"] = json!(R3_B);
+        same(vec![talking], none(), vec![(old, none())]);
+        same(vec![blank], none(), vec![]);
+    }
+
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.
     #[test]
     fn r3_1_clear_on_roleless_seat_repins_without_persist() {

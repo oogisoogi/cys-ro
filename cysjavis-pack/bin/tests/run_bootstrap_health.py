@@ -3517,7 +3517,7 @@ def h_conc_3():
     need('settings_path + ".tmp"' not in code, "고정 .tmp 재구현이 남아 있다(교차 파손 경로)")
     need("def _settings_rmw(" in code, "settings RMW 단일 소유자가 없다")
     for fn in ("_register_hook", "_register_statusline", "_register_event_hook",
-               "_register_appbuild_hook"):
+               "_register_appbuild_hook", "c32_seat_register"):
         i = code.find("def %s(" % fn)
         need(i > 0, "%s 를 못 찾았다" % fn)
         body = code[i:code.find("\n    def ", i + 10)]

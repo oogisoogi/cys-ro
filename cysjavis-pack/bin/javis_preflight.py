@@ -3544,7 +3544,9 @@ class Preflight:
                 cmd = base
             data["statusLine"] = {"type": "command", "command": cmd}
 
-        return (writer or _settings_rmw)(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
+        if writer is not None:   # 좌석 앞 배선 — 변이만 모은다(쓰기는 c32_seat_register 가 같은 소유자로 1회)
+            return writer(settings_path, _mutate)
+        return _settings_rmw(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
 
     def c32_statusline(self):
         cid = "C32.statusline"
@@ -5836,7 +5838,9 @@ class Preflight:
                 kept.append(entry)
             arr[:] = kept
 
-        return (writer or _settings_rmw)(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
+        if writer is not None:   # 좌석 앞 배선 — 변이만 모은다(쓰기는 c32_seat_register 가 같은 소유자로 1회)
+            return writer(settings_path, _mutate)
+        return _settings_rmw(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
 
     def _unregister_event_hook(self, settings_path, event, script_name):
         """event 에서 **우리 팩의** script_name 훅을 제거한다. 성공=None(제거 0건도 성공) / 실패=사유.

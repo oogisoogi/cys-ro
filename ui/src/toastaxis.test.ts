@@ -23,7 +23,7 @@ import {
   alertsQuiet,
   coverageDeclaration,
 } from "./alertquiet";
-import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, badgeText, masterCannotAnswer, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed } from "./feedemergency";
+import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed } from "./feedemergency";
 import { FEED_TOAST_APPROVAL_TITLE, classifyPendingFeed, feedCreatedToastTitle, isConfirmableNotice, isEndedSeatRequest } from "./feedclass";
 // ★v0.14.51 편입(우리 main.ts): onDaemonEvent 가 쓰는 우리 순수 모듈 — 스텁이 아니라 **실물**을 샌드박스에 넣는다(문구·번호·큐 막힘 판정·출처 소켓 판정).
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
@@ -79,6 +79,7 @@ const FN_NAMES = [
   "renderBulkConfirm",
   "renderOtherWorkspacePending",
   "updatePendingBadges",
+  "feedListsUnsure",
   "refreshControlCenter",
 ] as const;
 
@@ -132,7 +133,7 @@ const transpiler = new (globalThis as unknown as { Bun: { Transpiler: new (o: { 
 
 const RENDERERS = ["refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "refreshControlCenter"];
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
-function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean }): Sandbox {
+function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean; open?: string[] }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
   const toasts = fakeEl();
   const elements = new Map<string, ReturnType<typeof fakeEl>>([["toasts", toasts]]);
@@ -219,11 +220,11 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     starvedLastKey: new Map(),
     factoryResetting: false,
     resetCompleted: false,
-    workspaces: [],
+    workspaces: (opts.open ?? []).map((socket) => ({ socket })),
     defaultSocketSlug: null,
     // (1.1.25 ㉮) 승인 창 = 비상만 — 판정은 실물(feedemergency.ts) · 기본 = 출하 값(비상만)
     masterWatch: opts.watch ?? new MasterWatch(),
-    splitFeed, hiddenLine, emptyFeedText, badgeText, masterCannotAnswer, FEED_NOTE, FEED_NOTE_ALL, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL,
+    splitFeed, hiddenLine, emptyFeedText, badgeText, masterCannotAnswer, deptOff, FEED_NOTE, FEED_NOTE_ALL, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL,
     classifyPendingFeed, isConfirmableNotice, isEndedSeatRequest,
     feedOnlyEmergency: () => opts.feedAll !== true,
     feedShowAll: false,
@@ -501,6 +502,21 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
       expect(r.text).toContain("디자인부 — 확인하지 못함");
       expect(r.text).toContain("응답이 없습니다");
       expect(r.text).toContain(SHOW_ALL_LABEL);
+    }
+  });
+  // (1.1.25 ㉮ 덤 · TICKET=owner-asks-2-1223) 등록만 되어 있고 꺼 둔 부서
+  test("㉮ 꺼 둔 부서만 있으면 「비상이 없다」 + 숫자에 ? 없음 · 켜져 있는데 답이 없으면 그대로 「확인하지 못함」", async () => {
+    const dept = (error: unknown) => ({ socket: "/x/cys-dept-design/cys.sock", dept: "design", display_name: "디자인부", ok: false, items: [], error });
+    const gone = "cannot connect to cysd at /x/cys-dept-design/cys.sock: No such file or directory (os error 2)";
+    for (const [error, open, off] of [[gone, [], true], [gone, ["/x/cys-dept-design/cys.sock"], false], ["timeout", [], false]] as const) {
+      const d = [dept(error)];
+      const r = await draw({ watch: alive(), feed: [], depts: d, open: [...open] });
+      expect([r.text.includes("디자인부"), r.text.includes(emptyFeedText(true, true)), r.text.includes("확인하지 못함")]).toEqual([!off, off, !off]);
+      r.q.store.pendingApprovals = 1;
+      r.q.store.approvalFeedAll = { sockets: [{ socket: "s", dept: null, ok: true, items: [] }, ...d] };
+      expect(r.q.fn.feedListsUnsure()).toBe(!off);
+      const all = await draw({ watch: alive(), feed: [], depts: d, open: [...open], feedAll: true });
+      expect(all.text).toContain(off ? "디자인부 — 꺼 둠" : "디자인부 — 확인하지 못함");
     }
   });
   test("㉮ 전 부서 조회 자체가 실패(본부만 되물음) · 본부까지 실패해도 「비상이 없다」 가 남지 않는다", async () => {

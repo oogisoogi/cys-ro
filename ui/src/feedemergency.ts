@@ -135,6 +135,13 @@ export const FEED_NOTE_ALL = "노드·CSO·워커가 올린 승인 요청을 검
 export const SHOW_ALL_LABEL = "모두 보기";
 export const SHOW_EMERGENCY_LABEL = "비상만 보기";
 
+/** 등록만 되어 있고 꺼 둔 부서인가(= 확인됨 · 물어볼 데몬이 없다) — 이 앱에 그 부서 칸이 열려 있지 않고, 그 소켓을 듣는 쪽이 아예 없을 때만.
+ *  시간 초과·연결 뒤 끊김·권한 오류 = 켜져 있는데 답이 없는 것일 수 있다 → 아님(「?」 그대로). 칸이 열려 있는데 듣는 쪽이 없으면 = 죽은 것 → 아님.
+ *  글은 앱의 connect_to 가 낸 것(src-tauri/src/main.rs) · 번호 = 소켓 없음 2 · 거부 61(맥)·111(리눅스) · 윈도 파이프 없음 2. */
+export function deptOff(x: { dept: string | null; ok: boolean; error?: unknown }, open: boolean): boolean {
+  return x.dept !== null && !x.ok && !open && typeof x.error === "string" && /^cannot connect to cysd.*\(os error (2|61|111)\)/s.test(x.error);
+}
+
 /** 띄울 것이 없을 때의 글 — 마스터 상태와 모든 부서의 목록을 다 확인했을 때만 「비상이 없다」 고 말한다(codex 12-23 ①). */
 export function emptyFeedText(masterKnown: boolean, listsKnown: boolean): string {
   if (!masterKnown) return "마스터 상태를 아직 확인하지 못했습니다 — 자동으로 다시 확인합니다.";

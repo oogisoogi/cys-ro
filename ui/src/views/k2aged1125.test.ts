@@ -21,14 +21,15 @@ function harness(o: { approvals?: number[]; outcomes?: string[]; none?: boolean;
   let seq = 3;
   let hid = 0;
   const timers = new Map<number, { fn: () => void; ms: number }>();
-  const st = { approvals: o.approvals ?? [], sid: 5, file: [] as Array<Record<string, unknown>>, none: o.none ?? false, skipNext: false, hang: false, working: false, orgHook: null as null | (() => Promise<void>) };
+  const st = { approvals: o.approvals ?? [], sid: 5, file: [] as Array<Record<string, unknown>>, none: o.none ?? false, skipNext: false, hang: false, working: false, sess: "s-k" as string | null, orgFail: false, fileSess: "s-k", orgHook: null as null | (() => Promise<void>) };
   const stamp = () => `1795:${seq}`;
-  const row = () => ({ surface_id: st.sid, role: "master", exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: st.working, human_input_stamp: stamp() });
+  const row = () => ({ surface_id: st.sid, role: "master", exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: st.working, human_input_stamp: stamp(), registered_session_id: st.sess });
   const deps: Deps = {
     agedAutoSend: o.agedAutoSend ?? true,
     invoke: async (cmd, args) => {
       calls.push({ cmd, args });
       if (cmd === "org_status") {
+        if (st.orgFail) throw new Error("응답 없음");
         if (st.orgHook) {
           const f = st.orgHook;
           st.orgHook = null;
@@ -46,13 +47,13 @@ function harness(o: { approvals?: number[]; outcomes?: string[]; none?: boolean;
       if (cmd === "chat_transcript") {
         const a = (args ?? {}) as { afterOffset?: number; fromEnd?: boolean };
         if (st.none) return { status: "none" };
-        if (a.fromEnd) return { status: "ok", session_id: "s-k", next_offset: st.file.length, size: st.file.length, records: [] };
+        if (a.fromEnd) return { status: "ok", session_id: st.fileSess, next_offset: st.file.length, size: st.file.length, records: [] };
         if (st.hang) return new Promise(() => {}); // 끝나지 않는 기록 RPC
         if (st.skipNext) {
           st.skipNext = false; // 2 MiB 넘는 줄을 건너뛰었다(그 줄 = 남의 차례일 수 있음)
-          return { status: "ok", session_id: "s-k", next_offset: st.file.length, size: st.file.length, records: [], skipped_bytes: 4096 };
+          return { status: "ok", session_id: st.fileSess, next_offset: st.file.length, size: st.file.length, records: [], skipped_bytes: 4096 };
         }
-        return { status: "ok", session_id: "s-k", next_offset: st.file.length, size: st.file.length, records: st.file.slice(a.afterOffset ?? 0) };
+        return { status: "ok", session_id: st.fileSess, next_offset: st.file.length, size: st.file.length, records: st.file.slice(a.afterOffset ?? 0) };
       }
       return null;
     },
@@ -163,37 +164,39 @@ describe("㉯ 닫은 경합 — 쓰기 직전에 온 신호", () => {
     expect(msg(h).code).toBe(STALE);
   });
 
-  it("아직 안 읽은 바이트가 남았을 뿐이면 누르기로 떨어뜨리지 않고 다음에 다시 본다 · 세 번이면 누르기", async () => {
+  it("아직 안 읽은 바이트가 남았을 뿐이면 누르기로 떨어뜨리지 않고 다음에 다시 본다 · 1분 넘게 이어지면 누르기", async () => {
     const h = await agedHeld();
     const inner = h.core as unknown as { lastEventSize: number | null };
     inner.lastEventSize = 99;
-    await h.core.poll();
+    for (let i = 0; i < 5; i++) {
+      await h.core.poll();
+      h.setNow(h.getNow() + 5_000);
+    }
     expect(h.writes()).toHaveLength(0);
-    expect(msg(h).code).toBe("aged_recheck");
+    expect([msg(h).code, C.canSendNow(msg(h))]).toEqual(["aged_recheck", true]); // 기다리는 동안에도 지금 보낼 수 있다
     inner.lastEventSize = null;
-    h.setNow(h.getNow() + 5_000);
     await h.core.poll();
     expect(h.writes()).toHaveLength(1);
 
     for (const act of ["discardHeld", "confirmHeld"] as const) {
       const d = await agedHeld();
-      const i = d.core as unknown as { lastEventSize: number | null; agedRechecks: Map<string, number> };
+      const i = d.core as unknown as { lastEventSize: number | null; agedRechecks: Map<string, unknown> };
       i.lastEventSize = 99;
       await d.core.poll();
       expect(i.agedRechecks.size).toBe(1);
-      if (act === "confirmHeld") for (let k = 0; k < 2; k++) await d.core.poll(); // 셋째에 누르기로
       await d.core[act](msg(d).id);
       expect(i.agedRechecks.size).toBe(0); // 거두거나 누른 말의 셈은 남지 않는다(codex 작은 지적)
     }
 
     const g = await agedHeld();
     (g.core as unknown as { lastEventSize: number | null }).lastEventSize = 99;
-    for (let i = 0; i < 3; i++) {
+    const t0 = g.getNow();
+    while (msg(g).code !== STALE && g.getNow() - t0 < 200_000) {
       await g.core.poll();
       g.setNow(g.getNow() + 5_000);
     }
-    expect(g.writes()).toHaveLength(0);
-    expect(msg(g).code).toBe(STALE);
+    expect(g.getNow() - t0 - 5_000).toBe(65_000); // 60초를 넘긴 첫 조회
+    expect([g.writes().length, msg(g).note]).toEqual([0, C.AGED_LOSS_NOTE.unknown]);
   });
 });
 
@@ -208,18 +211,6 @@ describe("㉯ 「쉬는 때」 — 마스터가 답하는 중에는 넣지 않�
     h.st.working = false;
     await h.core.poll();
     expect(texts(h)).toEqual([`(10분 전에 쓰신 말) ${ORIG}`]);
-  });
-
-  it("그 사이 친 새 말은 막히지 않는다(급한 말이 옛 말 뒤에 줄 서지 않음) · 새 말은 우리 화면의 말이라 옛 말도 쉬면 나감", async () => {
-    const h = await agedHeld();
-    h.st.working = true;
-    await h.core.poll();
-    await h.core.send("멈춰");
-    expect(texts(h)).toEqual(["멈춰"]);
-    expect(msg(h).code).toBe("aged_rest");
-    h.st.working = false;
-    await h.core.poll();
-    expect(texts(h)).toEqual(["멈춰", `(10분 전에 쓰신 말) ${ORIG}`]);
   });
 
   it("쉬기를 기다리는 동안에도 「이 말 보내기」 로 지금 보낼 수 있다 · 한 번만 간다(오래 바쁜 마스터)", async () => {
@@ -244,6 +235,7 @@ describe("㉯ 「쉬는 때」 — 마스터가 답하는 중에는 넣지 않�
     h.st.approvals = [];
     await h.core.poll();
     expect(texts(h)).toEqual(["멈춰"]);
+    expect(msg(h).note).toBe(C.AGED_LOSS_NOTE.newer);
   });
 
   it("10분이 안 된 말은 종전대로 답하는 중에도 넘긴다(K-3 그대로)", async () => {
@@ -255,6 +247,266 @@ describe("㉯ 「쉬는 때」 — 마스터가 답하는 중에는 넣지 않�
     h.st.working = true;
     await h.core.poll();
     expect(texts(h)).toEqual([ORIG]);
+  });
+});
+
+// 독립 검증(VERIFY-k2.md · 12-23) 굵은 것 1 — 세션 바뀜은 3초 조회보다 1초 조회·쓰기 직전 재조회에 먼저 실려 온다.
+describe("㉯ 마스터 세션이 바뀌었거나 모르면 저절로 보내지 않는다", () => {
+  for (const [name, sess] of [["다른 세션", "s-new"], ["비어 있음", null]] as const) {
+    it(`쓰기 직전 재조회에만 실려 온 바뀜(${name}) → 쓰기 0 · 까닭을 말함`, async () => {
+      const h = await agedHeld();
+      h.st.orgHook = async () => {
+        h.st.orgHook = async () => void (h.st.sess = sess); // 첫 조회(poll)는 옛 세션 · 재조회에서 바뀜
+      };
+      await h.core.poll();
+      expect(h.st.sess).toBe(sess);
+      expect([h.writes().length, msg(h).code, msg(h).note]).toEqual([0, STALE, C.AGED_LOSS_NOTE.session]);
+    });
+    it(`마스터가 일하는 사이 바뀜(${name}) → 쉬기를 기다리던 말이 그 조회에서 바로 누르기로 · 옛 세션으로 돌아와도 그대로`, async () => {
+      const h = await agedHeld();
+      h.st.working = true;
+      await h.core.poll();
+      expect(msg(h).code).toBe("aged_rest");
+      h.st.sess = sess;
+      h.st.working = false;
+      await (h.core as unknown as { heldPoll(): Promise<void> }).heldPoll();
+      expect([h.writes().length, msg(h).note]).toEqual([0, C.AGED_LOSS_NOTE.session]);
+      h.st.sess = "s-k";
+      for (let i = 0; i < 3; i++) await h.core.poll();
+      expect(h.writes()).toHaveLength(0);
+    });
+  }
+  it("받아들일 때 세션을 몰랐던 말 → 누르기 · 10분 안의 말은 세션이 바뀌어도 종전대로 나감", async () => {
+    const h = harness({ approvals: [5] });
+    h.st.sess = null;
+    await ticks();
+    await h.core.poll();
+    await h.core.send(ORIG);
+    h.st.sess = "s-k";
+    await h.core.poll();
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+    h.st.approvals = [];
+    for (let i = 0; i < 3; i++) await h.core.poll();
+    expect([h.writes().length, msg(h).code]).toEqual([0, STALE]);
+
+    const y = harness({ approvals: [5] });
+    await ticks();
+    await y.core.poll();
+    await y.core.send(ORIG);
+    y.st.sess = "s-new";
+    y.st.approvals = [];
+    await y.core.poll();
+    expect(texts(y)).toEqual([ORIG]);
+  });
+  it("화면이 읽어 온 기록의 세션이 결속과 다르면 → 쓰기 0", async () => {
+    const h = harness({ approvals: [5] });
+    h.st.fileSess = "s-other";
+    (h.core as unknown as { watchBinding(): void }).watchBinding = () => {}; // 3초 조회가 아직 못 알아챈 때
+    await ticks();
+    await h.core.poll();
+    await ticks();
+    await h.core.send(ORIG);
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+    h.st.approvals = [];
+    await h.core.poll();
+    expect([h.writes().length, msg(h).note]).toEqual([0, C.AGED_LOSS_NOTE.session]);
+  });
+});
+
+// 굵은 것 2 — 새 말의 뜻은 알아맞히지 않는다(낱말 사전 0). 새 말을 보냈다는 사실만 본다.
+describe("㉯ 새 말을 보냈으면 앞선 옛 말은 저절로 보내지 않는다", () => {
+  for (const word of ["멈춰", "표도 하나 만들어 줘"]) {
+    it(`쉬기를 기다리는 동안 새 말(${word}) → 새 말은 곧바로 · 옛 말은 누르기 + 까닭 + 단추`, async () => {
+      const h = await agedHeld();
+      h.st.working = true;
+      await h.core.poll();
+      await h.core.send(word);
+      expect(texts(h)).toEqual([word]);
+      h.st.working = false;
+      for (let i = 0; i < 4; i++) await h.core.poll();
+      expect(texts(h)).toEqual([word]);
+      expect([msg(h).code, msg(h).note, C.canSendNow(msg(h))]).toEqual([STALE, C.AGED_LOSS_NOTE.newer, true]);
+      await h.core.confirmHeld(msg(h).id); // 사람이 누르면 원래 글로 한 번
+      expect(texts(h)).toEqual([word, ORIG]);
+    });
+  }
+  it("새 말을 할 때는 10분 안이었는데 그 뒤 앞질러짐 → 누르기", async () => {
+    const h = harness({ approvals: [5] });
+    await ticks();
+    await h.core.poll();
+    await h.core.send(ORIG);
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS - 5_000);
+    await h.core.send("멈춰");
+    h.setNow(h.getNow() + 6_000);
+    h.st.approvals = [];
+    h.st.working = true;
+    await h.core.poll();
+    expect(texts(h)).toEqual(["멈춰"]);
+    h.st.working = false;
+    for (let i = 0; i < 3; i++) await h.core.poll();
+    expect([texts(h), msg(h).note]).toEqual([["멈춰"], C.AGED_LOSS_NOTE.newer]);
+  });
+  it("옛 말이 막 나가려는 사이(쓰기 직전 재조회) 새 말 → 옛 말은 안 나가고 새 말이 곧바로 나감", async () => {
+    for (const fail of [false, true]) {
+      const h = await agedHeld();
+      h.st.orgHook = async () => {
+        h.st.orgHook = async () => {
+          void h.core.send("멈춰");
+          await ticks(3);
+          if (fail) throw new Error("응답 없음"); // 조회가 실패해 돌아가는 갈래도 누르기를 되돌리지 않는다
+        };
+      };
+      await h.core.poll();
+      await ticks();
+      expect([msg(h).code, texts(h)]).toEqual([STALE, ["멈춰"]]); // 그 자리에서 — 다음 조회를 기다리지 않는다
+      for (let i = 0; i < 3; i++) await h.core.poll();
+      expect([texts(h), msg(h).note]).toEqual([["멈춰"], C.AGED_LOSS_NOTE.newer]);
+    }
+  });
+  it("쓰는 중에 새 말을 보냈는데 옛 말이 거절돼 돌아옴 → 누르기", async () => {
+    const h = await agedHeld({ outcomes: ["held"] });
+    const set = h.core as unknown as { patchMsg(id: string, p: { step?: string }): boolean };
+    const orig = set.patchMsg.bind(h.core);
+    let once = false;
+    set.patchMsg = (id, p) => {
+      const r = orig(id, p);
+      if (p.step === "sending" && !once) {
+        once = true;
+        void h.core.send("멈춰");
+      }
+      return r;
+    };
+    await h.core.poll();
+    h.setNow(h.getNow() + 60_000);
+    for (let i = 0; i < 4; i++) await h.core.poll();
+    expect(texts(h)).toEqual([`(10분 전에 쓰신 말) ${ORIG}`, "멈춰"]); // 첫째 = 거절된 시도(바이트 0)
+    expect(msg(h).note).toBe(C.AGED_LOSS_NOTE.newer);
+  });
+  it("같은 글을 다시 치면 새 글이 지금 나가고(겹침으로 붙잡지 않음) 옛 글은 누르기 = 한 번만 감", async () => {
+    const h = await agedHeld();
+    h.st.working = true;
+    await h.core.poll();
+    await h.core.send(ORIG);
+    h.st.working = false;
+    for (let i = 0; i < 3; i++) await h.core.poll();
+    expect(texts(h)).toEqual([ORIG]);
+    expect(msg(h).code).toBe(STALE);
+  });
+  it("실패한 말 다시 보내기 · 다른 옛 말의 「이 말 보내기」 도 새 말이다", async () => {
+    for (const how of ["retry", "click"] as const) {
+      const h = harness({ outcomes: ["failed"] });
+      await ticks();
+      await h.core.poll();
+      await h.core.send("앞서 실패한 말");
+      expect(h.core.state.msgs[0].step).toBe("failed");
+      h.st.approvals = [5];
+      await h.core.poll();
+      await h.core.send(ORIG);
+      await h.core.send("둘째");
+      h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+      h.st.approvals = [];
+      h.st.working = true;
+      await h.core.poll();
+      expect(msg(h).code).toBe("aged_rest");
+      if (how === "retry") await h.core.retry(h.core.state.msgs[0].id);
+      else await h.core.confirmHeld(msg(h, "둘째").id);
+      h.st.working = false;
+      for (let i = 0; i < 3; i++) await h.core.poll();
+      expect(texts(h)).toEqual(["앞서 실패한 말", how === "retry" ? "앞서 실패한 말" : "둘째"]);
+      expect(msg(h).note).toBe(C.AGED_LOSS_NOTE.newer);
+    }
+  });
+  it("10분 안에 이어 보낸 말 셋은 차례대로 저절로(그대로)", async () => {
+    const h = harness({ approvals: [5] });
+    await ticks();
+    await h.core.poll();
+    for (const t of ["첫째", "둘째", "셋째"]) await h.core.send(t);
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+    h.st.approvals = [];
+    for (let i = 0; i < 3; i++) await h.core.poll();
+    expect(texts(h)).toEqual(["첫째", "둘째", "셋째"].map((t) => `(10분 전에 쓰신 말) ${t}`));
+  });
+});
+
+describe("㉯ 조회가 늦은 것은 자격을 잃는 까닭이 아니다", () => {
+  for (const [name, code] of [["쉬기를 기다리는 중", true], ["문턱을 기다리는 중", false]] as const) {
+    it(`한 번 늦음(${name}) → 다음 조회에서 다시 판정해 나감 · 61초 이어지면 누르기`, async () => {
+      for (const secs of [6, 61]) {
+        const h = await agedHeld();
+        h.st.working = code;
+        if (code) await h.core.poll();
+        h.st.orgFail = true;
+        for (let t = 0; t <= secs; t += secs === 6 ? 3 : 1) {
+          await h.core.poll();
+          h.setNow(h.getNow() + (secs === 6 ? 3_000 : 1_000));
+        }
+        expect(msg(h).code === STALE).toBe(secs === 61);
+        h.st.orgFail = false;
+        h.st.working = false;
+        for (let i = 0; i < 3; i++) await h.core.poll();
+        expect(h.writes()).toHaveLength(secs === 6 ? 1 : 0);
+        if (secs === 61) expect(msg(h).note).toBe(C.AGED_LOSS_NOTE.unknown);
+      }
+    });
+  }
+  it("쓰기 직전 재조회만 늦음 → 세 번을 넘겨도 누르기로 안 떨어짐", async () => {
+    const h = await agedHeld();
+    for (let i = 0; i < 5; i++) {
+      h.st.orgHook = async () => {
+        h.st.orgFail = true;
+      };
+      await h.core.poll();
+      h.st.orgFail = false;
+      h.setNow(h.getNow() + 3_000);
+    }
+    expect(msg(h).step).toBe("held");
+    expect(msg(h).code).not.toBe(STALE);
+    await h.core.poll();
+    expect(h.writes()).toHaveLength(1);
+  });
+  it("쓰기 직전 재조회가 시간 상한을 넘김 → 세 번을 넘겨도 다시 살핌(횟수로 누르기가 되지 않음) · 다음에 제때 오면 나감", async () => {
+    const h = await agedHeld();
+    for (let i = 0; i < 5; i++) {
+      h.st.orgHook = async () => {
+        h.st.orgHook = () => new Promise<void>(() => {}); // 재조회 = 끝나지 않음
+      };
+      const p = h.core.poll();
+      await ticks();
+      h.fire(C.OBS_MAX_MS);
+      await p;
+      expect([i, msg(h).code]).toEqual([i, "aged_recheck"]);
+      h.setNow(h.getNow() + 3_000);
+    }
+    await h.core.poll();
+    expect(h.writes()).toHaveLength(1);
+  });
+  it("떨어진 두 번의 늦음은 이어진 모름으로 세지 않는다", async () => {
+    const h = await agedHeld();
+    const inner = h.core as unknown as { lastEventSize: number | null };
+    for (let i = 0; i < 3; i++) {
+      inner.lastEventSize = 99;
+      await h.core.poll();
+      h.st.approvals = [5]; // 그 사이 문턱이 2분 막힘
+      h.setNow(h.getNow() + 120_000);
+      await h.core.poll();
+      expect(msg(h).code).toBe("approval"); // 안내도 지금 까닭으로
+      h.st.approvals = [];
+    }
+    inner.lastEventSize = null;
+    await h.core.poll();
+    expect(h.writes()).toHaveLength(1);
+  });
+  it("기다리는 동안 1초 조회를 켜지 않는다(이미 도는 3초 조회의 답을 씀) · 10분 안 말은 종전대로 1초", async () => {
+    const h = await agedHeld();
+    const fast = () => (h.core as unknown as { fastWanted(t: number): boolean }).fastWanted(h.getNow());
+    h.st.working = true;
+    await h.core.poll();
+    expect(fast()).toBe(false);
+    h.st.approvals = [5];
+    await h.core.poll();
+    expect(fast()).toBe(false);
+    await h.core.send("새 말");
+    expect(fast()).toBe(true);
   });
 });
 

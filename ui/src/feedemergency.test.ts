@@ -1,7 +1,7 @@
 // (TICKET=cysr-1125-owner-asks-1223 ㉮) 승인 창 = 비상만 — 박사님 10-31 「마스터 손이 닿을 수 없는 것만 띄운다. 처리가 끝난 것도 띄우지 않는다.」
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
+import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, deptOff, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
 import { ABSENT_GRACE_MS, CONFIRM_STALL_MS } from "./views/judge/confirms";
 
 const T = 1_800_000_000_000;
@@ -129,6 +129,27 @@ describe("마스터 좌석은 있는데 생존이 모름", () => {
     w.observe(org({ idle_secs: 1 }), T - 10_000);
     w.observe(nul, T);
     expect(masterCannotAnswer(w.input(T))).toBe(false);
+  });
+});
+
+describe("꺼 둔 부서와 답 없는 부서", () => {
+  const d = (error: unknown, over = {}) => ({ dept: "design", ok: false, error, ...over });
+  const conn = (e: string) => `cannot connect to cysd at /x/cys-dept-design/cys.sock: ${e}`;
+  test("듣는 쪽이 아예 없고 칸도 안 열려 있을 때만 꺼 둠", () => {
+    for (const e of [conn("No such file or directory (os error 2)"), conn("Connection refused (os error 61)"), conn("Connection refused (os error 111)"), "cannot connect to cysd pipe: 지정된 파일을 찾을 수 없습니다. (os error 2)"]) {
+      expect(deptOff(d(e), false)).toBe(true);
+      expect(deptOff(d(e), true)).toBe(false); // 칸이 열려 있다 = 켜져 있어야 할 부서
+    }
+  });
+  test("시간 초과 · 끊김 · 권한 · 파이프 바쁨 · 까닭 없음 · 본부 · 답한 부서 = 꺼 둠 아님", () => {
+    for (const e of ["timeout", "connection closed", conn("Permission denied (os error 13)"), "cannot connect to cysd pipe: 모든 파이프 인스턴스가 사용 중입니다. (os error 231)", "읽기 실패 (os error 2)", null, undefined, 2]) expect(deptOff(d(e), false)).toBe(false);
+    const gone = conn("No such file or directory (os error 2)");
+    expect(deptOff(d(gone, { dept: null }), false)).toBe(false);
+    expect(deptOff(d(null, { ok: true }), false)).toBe(false);
+  });
+  test("앱이 내는 글과 짝이 맞는다(글이 바뀌면 붉음)", () => {
+    const rs = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf8");
+    for (const s of ['format!("cannot connect to cysd at {}: {e}", socket.display())', 'format!("cannot connect to cysd pipe: {e}")']) expect([s, rs.includes(s)]).toEqual([s, true]);
   });
 });
 

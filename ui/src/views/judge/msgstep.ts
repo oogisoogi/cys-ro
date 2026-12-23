@@ -94,6 +94,8 @@ export interface Msg {
    *  없음(그때 마스터 상태를 몰랐음 · 옛 저장본) = 종전대로 10분 뒤 사람 클릭. */
   heldSeat?: number;
   heldStamp?: string;
+  /** (1.1.25 ㉯ · TICKET=owner-asks-2-1223) 받아들일 때 마스터 좌석의 결속 세션(org.status `registered_session_id`) — 10분 넘은 말은 이 값이 그대로일 때만 저절로 간다 · 없음 = 몰랐음(누르기). */
+  heldSession?: string;
   /** (TICKET=cysr-1121-ui K R1) 이번 시도에 실제로 보낸 글(10분 넘은 말 = 「(N분 전에 쓰신 말) 」 + 원문 · 그 밖 = 원문) — 세션 기록 짝짓기에만 씀.
    *  `text`(원문)는 끝까지 바꾸지 않는다: 같은 말 겹침·붙잡음 저장·다시 보내기·「이 말 보내기」는 원문으로 판단 · 붙잡음으로 돌아가면 지운다(다음 시도가 원문에서 표지를 새로 만듦 · 겹침 0). */
   sentText?: string;

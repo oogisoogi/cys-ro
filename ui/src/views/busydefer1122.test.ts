@@ -27,7 +27,7 @@ function harness(o: { working?: boolean } = {}) {
     file: [] as Array<Record<string, unknown>>,
   };
   const stamp = () => `1795:${seq}`;
-  const row = () => ({ surface_id: 5, role: "master", exited: false, agent_alive: true, pending_input_bytes: st.draft, pending_input_human_bytes: st.draft, input_paste_open: false, gate_pending: st.gate, human_idle_secs: st.humanIdle, working: st.working, human_input_stamp: stamp() });
+  const row = () => ({ surface_id: 5, role: "master", exited: false, agent_alive: true, pending_input_bytes: st.draft, pending_input_human_bytes: st.draft, input_paste_open: false, gate_pending: st.gate, human_idle_secs: st.humanIdle, working: st.working, human_input_stamp: stamp(), registered_session_id: "s-b" });
   const deps: Deps = {
     invoke: async (cmd, args) => {
       calls.push({ cmd, args });

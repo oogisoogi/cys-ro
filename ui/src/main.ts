@@ -225,7 +225,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
+import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -5750,8 +5750,8 @@ function feedBadgeCount(): number {
 // (1.1.25 ㉮ · codex ①②) 대기가 있는데 그 목록을 다 못 봤거나 마스터 상태를 모르는가 — 대기 0 이면 가려질 것이 없다(목록도 안 묻는다).
 function feedListsUnsure(): boolean {
   if (pendingApprovals === 0) return false;
-  const socks = (approvalFeedAll as { sockets?: { ok: boolean }[] } | null)?.sockets;
-  return !Array.isArray(socks) || socks.some((x) => !x.ok) || !splitFeed([], masterWatch.input(Date.now()), true).known;
+  const socks = (approvalFeedAll as { sockets?: { socket: string; dept: string | null; ok: boolean; error?: unknown }[] } | null)?.sockets;
+  return !Array.isArray(socks) || socks.some((x) => !x.ok && !deptOff(x, workspaces.some((w) => w.socket === x.socket))) || !splitFeed([], masterWatch.input(Date.now()), true).known;
 }
 
 // 승인 대기 건수 배지 — 상단 Control Center 버튼 + 편입된 '승인 Feed' 탭 둘 다 갱신.
@@ -8160,6 +8160,7 @@ function renderBulkConfirm(box: HTMLElement, items: FeedItem[], socket?: string)
 interface FeedSection {
   socket?: string;
   label: string;
+  off: boolean; // 등록만 되어 있고 꺼 둔 부서(답 없음이 아니다)
   ok: boolean;
   replyable: boolean;
   items: FeedItem[]; // 최신순
@@ -8176,7 +8177,7 @@ async function refreshFeed() {
   // ★0.14.44 C2: 본부 + 등록된 부서를 한꺼번에(feed_list_all) — 이 목록을 그리는 **이 한 곳**만 바꿨다(다른 feed_list 호출처는 본부 전용 그대로).
   //   호출 실패(옛 백엔드 등)이거나 본부 행이 실패면 종전 경로(feed_list + 부서 이동 띠)로 돌아간다.
   const all = (await invoke("feed_list_all", { status: null }).catch(() => null)) as
-    | { sockets?: { socket: string; dept: string | null; display_name?: string | null; ok: boolean; items?: FeedItem[]; replyable?: boolean }[] }
+    | { sockets?: { socket: string; dept: string | null; display_name?: string | null; ok: boolean; items?: FeedItem[]; replyable?: boolean; error?: unknown }[] }
     | null;
   let sections: FeedSection[] | null = null;
   if (all && Array.isArray(all.sockets) && all.sockets.length > 0 && all.sockets[0].dept === null && all.sockets[0].ok) {
@@ -8184,6 +8185,7 @@ async function refreshFeed() {
       socket: x.dept === null ? undefined : x.socket,
       label: x.dept === null ? "본부" : x.display_name || x.dept,
       ok: x.ok,
+      off: deptOff(x, workspaces.some((w) => w.socket === x.socket)),
       replyable: x.dept === null ? true : x.replyable === true,
       items: Array.isArray(x.items) ? x.items : [], // 데몬 순서(오래된 것 먼저) — 그릴 때 뒤집는다
     }));
@@ -8207,8 +8209,8 @@ async function refreshFeed() {
   const headSplit = splitFeed(r.items, stall, true);
   const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false) }));
   const items = (only ? headSplit.shown : r.items).slice().reverse();
-  const listsKnown = sections !== null && sections.every((d) => d.ok); // 되물음(본부만)이면 부서는 못 본 것이다
-  const deptSections = only ? deptSplits.filter((x) => !x.d.ok || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
+  const listsKnown = sections !== null && sections.every((d) => d.ok || d.off); // 되물음(본부만)이면 부서는 못 본 것이다
+  const deptSections = only ? deptSplits.filter((x) => (!x.d.ok && !x.d.off) || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
 
   // 대기 배지는 refreshSidebarStatus(전체 소켓 집계)가 단독 소유 — 여기선 목록만 렌더.
   // (feed_list는 기본 데몬 1개만 조회하므로 멀티부서 집계와 스코프가 달라 배지 구동에 부적합.)
@@ -8565,12 +8567,12 @@ async function refreshFeed() {
     const sPending = sItems.filter((i) => i.status === "pending");
     const hh = document.createElement("div");
     hh.className = "feed-dept-head";
-    hh.textContent = sec.ok ? `${sec.label} — 대기 ${sPending.length}건` : `${sec.label} — 확인하지 못함`; // 모름을 0 으로 말하지 않는다
+    hh.textContent = sec.ok ? `${sec.label} — 대기 ${sPending.length}건` : `${sec.label} — ${sec.off ? "꺼 둠" : "확인하지 못함"}`; // 모름을 0 으로 말하지 않는다
     box.appendChild(hh);
     if (!sec.ok) {
       const down = document.createElement("div");
       down.className = "cc-empty";
-      down.textContent = "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
+      down.textContent = sec.off ? "꺼 둔 부서입니다 — 켜면 이 부서의 요청도 여기에 보입니다" : "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
       box.appendChild(down);
       continue;
     }

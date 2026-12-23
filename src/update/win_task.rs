@@ -159,28 +159,127 @@ pub fn kept_run_level_path() -> std::path::PathBuf {
     crate::home_dir().join(".cys").join(KEPT_RUN_LEVEL)
 }
 
+/// 기록이 참이라는 표(★1.1.25 · TICKET=cysr-1125-winpriv-1224) — 기록 파일은 보통 권한 프로세스도 쓸 수 있어서, 파일만 믿으면 거기에 적힌 거짓
+/// `HighestAvailable` 이 다음 관리자 창의 등록을 관리자 권한으로 올린다. 표는 관리자 프로세스만 쓰는 자리(HKLM)에 두고, 표가 없으면 보통 권한이다.
+pub trait LevelSeal {
+    fn read(&self) -> Option<String>;
+    /// `None` = 지움. 관리자가 아니면 실패한다.
+    fn write(&self, value: Option<&str>) -> Result<(), String>;
+}
+
+/// 표가 듣는 기간 — 업데이트가 멈춘 채 죽고 며칠 꺼 둔 PC 까지. 지나면 낡은 것 = 보통 권한.
+pub const LEVEL_SEAL_SECS: u64 = 7 * 86400;
+/// 보통 권한으로 낮춰 등록했다는 덧말(기록 파일의 둘째 낱말) — 이것이 있을 때만 이미 있는 보통 작업을 관리자 창이 되돌린다.
+const LOWERED: &str = "lowered";
+
+/// 표가 지금 듣는가 — 「HighestAvailable <유닉스 초>」 · 앞날(시계 차 5분 넘음)이나 기간 지난 것은 거짓.
+pub fn sealed(seal: &dyn LevelSeal, now: u64) -> bool {
+    let v = seal.read().unwrap_or_default();
+    let mut w = v.split_whitespace();
+    let (level, at) = (w.next(), w.next().and_then(|t| t.parse::<u64>().ok()));
+    level == Some(RUN_LEVEL_HIGHEST) && at.is_some_and(|t| t <= now + 300 && now.saturating_sub(t) <= LEVEL_SEAL_SECS)
+}
+
 /// 작업을 지우기 앞에 부른다(`task` = 작업 XML 질의 결과). 작업이 없으면 앞 기록을 둔다(멈춘 채 죽었다 다시 도는 경우).
-/// 권한을 모르거나 못 적으면 앞 기록도 지운다 — 남기면 다음 등록에 낡은 값이 쓰인다. 이때 등록은 기본값으로 간다.
-pub fn keep_run_level(kept: &Path, task: &Result<Option<String>, String>) -> Result<(), String> {
+/// 우리가 낮춰 둔 보통 작업이면 그 기록도 둔다. 권한을 모르거나 못 적으면 앞 기록도 지운다 — 이때 등록은 기본값으로 간다.
+pub fn keep_run_level(kept: &Path, seal: &dyn LevelSeal, now: u64, task: &Result<Option<String>, String>) -> Result<(), String> {
     let level = match task {
         Ok(None) => return Ok(()),
         Ok(Some(xml)) => run_level_of(xml).ok_or_else(|| "작업의 RunLevel 을 알아보지 못했다".to_string()),
         Err(e) => Err(e.clone()),
     };
-    let kept_now = level.and_then(|l| crate::atomic_write_bytes(kept, l.as_bytes()).map_err(|e| e.to_string()));
+    if level == Ok(RUN_LEVEL_LEAST) && lowered_before(kept, sealed(seal, now)) {
+        return Ok(());
+    }
+    let kept_now = level.and_then(|l| {
+        crate::atomic_write_bytes(kept, l.as_bytes()).map_err(|e| e.to_string())?;
+        if l == RUN_LEVEL_HIGHEST { seal.write(Some(&format!("{l} {now}"))) } else { let _ = seal.write(None); Ok(()) }
+    });
     if kept_now.is_err() {
-        let _ = std::fs::remove_file(kept);
+        forget_run_level(kept, seal);
     }
     kept_now
 }
 
-/// 작업이 없을 때 등록할 권한 — 적어 둔 것이 없거나 알아볼 수 없으면 기본값.
-pub fn kept_run_level(kept: &Path) -> &'static str {
-    match std::fs::read_to_string(kept).as_deref().map(str::trim) {
-        Ok(RUN_LEVEL_HIGHEST) => RUN_LEVEL_HIGHEST,
+/// 기록과 표를 지운다. 보통 권한이면 표는 못 지우지만 기록이 없으면 표만으로는 아무것도 올리지 않는다.
+pub fn forget_run_level(kept: &Path, seal: &dyn LevelSeal) {
+    let _ = std::fs::remove_file(kept);
+    let _ = seal.write(None);
+}
+
+/// 작업이 없을 때 등록할 권한 — 기록과 표가 둘 다 관리자 권한일 때만 관리자 권한. 하나라도 없거나 깨졌거나 낡았으면 기본값.
+pub fn kept_run_level(kept: &Path, sealed: bool) -> &'static str {
+    match std::fs::read_to_string(kept).unwrap_or_default().split_whitespace().next() {
+        Some(RUN_LEVEL_HIGHEST) if sealed => RUN_LEVEL_HIGHEST,
         _ => RUN_LEVEL_LEAST,
     }
 }
+
+/// 지금 있는 보통 작업이 「관리자 권한이던 것을 우리가 낮춰 등록한 것」 인가.
+fn lowered_before(kept: &Path, sealed: bool) -> bool {
+    kept_run_level(kept, sealed) == RUN_LEVEL_HIGHEST && std::fs::read_to_string(kept).is_ok_and(|t| t.split_whitespace().nth(1) == Some(LOWERED))
+}
+
+/// 등록할 권한과 「기록에서 읽은 것인가」. 작업이 있으면 그 권한이 이긴다(`now_level`) — 다만 우리가 낮춰 둔 작업은 관리자 창이 되돌린다:
+/// 업데이트가 멈춘 채 죽으면 보통 권한 앱이 관리자 복구기보다 먼저 등록할 수 있다.
+pub fn pick_run_level(now_level: Option<&'static str>, kept: &Path, sealed: bool, elevated: Option<bool>) -> (&'static str, bool) {
+    match now_level {
+        None => (kept_run_level(kept, sealed), true),
+        Some(RUN_LEVEL_LEAST) if elevated == Some(true) && lowered_before(kept, sealed) => (RUN_LEVEL_HIGHEST, true),
+        Some(l) => (l, false),
+    }
+}
+
+/// 등록한 뒤 기록을 정리한다. 낮춰 등록했으면(또는 낮춰 둔 것이 그대로면) 낮췄다고 적어 두고, 아니면 기록과 표를 지운다.
+pub fn settle_run_level(kept: &Path, seal: &dyn LevelSeal, sealed: bool, level: &str, lowered: bool) {
+    if lowered {
+        let _ = crate::atomic_write_bytes(kept, format!("{RUN_LEVEL_HIGHEST} {LOWERED}").as_bytes());
+    } else if level != RUN_LEVEL_LEAST || !lowered_before(kept, sealed) {
+        forget_run_level(kept, seal);
+    }
+}
+
+/// 표의 실물(윈도우) = `HKLM\SOFTWARE\cysr\cysd-task-runlevel` · 값 이름 = 이 사용자의 SID.
+#[cfg(windows)]
+pub struct HklmSeal;
+
+#[cfg(windows)]
+impl LevelSeal for HklmSeal {
+    fn read(&self) -> Option<String> {
+        let sid = crate::update::current_user_sid_pub().ok()?;
+        crate::read_registry_string(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, LEVEL_SEAL_KEY, &sid)
+    }
+    fn write(&self, value: Option<&str>) -> Result<(), String> {
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (sub, name) = (w(LEVEL_SEAL_KEY), w(&crate::update::current_user_sid_pub()?));
+        let Some(value) = value else {
+            // SAFETY: 널종단 와이드 문자열.
+            return match unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, sub.as_ptr(), name.as_ptr()) } {
+                0 | 2 => Ok(()), // 2 = 없음
+                e => Err(format!("표 지우기 {e}")),
+            };
+        };
+        let (data, mut key): (Vec<u16>, HKEY) = (w(value), std::ptr::null_mut());
+        // SAFETY: 널종단 와이드 문자열 · key 는 성공했을 때만 쓰고 닫는다.
+        let mut rc = unsafe {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, std::ptr::null(), &mut key, std::ptr::null_mut())
+        };
+        if rc == 0 {
+            // SAFETY: data 는 널까지 든 와이드 문자열이고 길이는 바이트 수다.
+            unsafe {
+                rc = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32);
+                RegCloseKey(key);
+            }
+        }
+        if rc == 0 { Ok(()) } else { Err(format!("표 쓰기 {rc}(5 = 관리자 창이 아님)")) }
+    }
+}
+
+#[cfg(windows)]
+const LEVEL_SEAL_KEY: &str = r"SOFTWARE\cysr\cysd-task-runlevel";
 
 /// `level` 로 등록한다. 기록에서 읽은 관리자 권한으로 등록하지 못하면(관리자가 아닌 창) 보통 권한으로 등록하고 그 까닭을 돌려준다.
 /// 작업이 이미 있으면(`from_record` 거짓) 낮추지 않는다 — 사용자가 정한 권한을 덮는다.
@@ -251,6 +350,12 @@ pub fn runner_run_level(cysd_task_xml: Option<&str>, registrar_elevated: Option<
                   못 읽어 멈춘다(J-UPD-03) · 관리자 창(관리자 권한으로 실행)에서 같은 명령을 다시 실행하라"
             .into()),
     }
+}
+
+/// [`runner_run_level`] + 작업이 없을 때는 업데이트가 적어 둔 권한(`kept`) — 멈춘 채 죽은 동안 만드는 러너도 관리자 기기의 러너다.
+pub fn runner_run_level_or_kept(cysd_task_xml: Option<&str>, kept: &str, registrar_elevated: Option<bool>) -> Result<&'static str, String> {
+    let kept = format!("<RunLevel>{kept}</RunLevel>");
+    runner_run_level(Some(cysd_task_xml.unwrap_or(&kept)), registrar_elevated)
 }
 
 // ═══════════ ★1.1.16(TICKET=cysr-1116-debt-d-1119 ② · [master#c0262f9c]·[master#c9343dbb]) cysd 작업 경유 기동 — 재시도 · 형제 폴백 표식 ═══════════
@@ -1043,7 +1148,8 @@ mod com {
         // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ③): 관리자 모드 기기(cysd 작업 Highest) + 상승 토큰 등록 = 러너도 Highest.
         // ★codex 1R: 질의 실패를 「작업 없음」 으로 접지 않는다(query_task_xml) · 관리자 모드 기기 + 일반 토큰 = 등록 거부(안내).
         let cysd_xml = query_task_xml("cysd")?;
-        let level = runner_run_level(cysd_xml.as_deref(), crate::process_token_elevated())?;
+        let kept = kept_run_level(&kept_run_level_path(), sealed(&HklmSeal, now_unix()));
+        let level = runner_run_level_or_kept(cysd_xml.as_deref(), kept, crate::process_token_elevated())?;
         install_at(&mut ComSched { dir, folder: &folder, runner, args, logon }, name, runner, args, &me, logon, level)?;
         if run_now {
             let task = get_task(&folder, name)?;
@@ -1122,43 +1228,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// (붉은 시험 · TICKET=cysr-1125-winpriv-1224) 기록 파일은 보통 권한 프로세스도 쓴다 — 거짓 기록이 권한을 올리면 안 된다.
-    #[test]
-    fn winpriv_red_forged_record_does_not_raise() {
-        let d = d3_dir("forged");
-        let kept = d.join(KEPT_RUN_LEVEL);
-        std::fs::write(&kept, RUN_LEVEL_HIGHEST).unwrap(); // 관리자 작업이 있던 적 없는 기기
-        assert_eq!(kept_run_level(&kept), RUN_LEVEL_LEAST);
-    }
+    // ── TICKET=cysr-1125-winpriv-1224 — 작업 스케줄러와 HKLM 의 대역 위에서 제품 함수를 그대로 돌린다 ──
 
-    /// (붉은 시험) 멈춘 채 죽은 뒤 보통 권한 앱이 먼저 등록해도, 뒤이은 관리자 복구기가 관리자 권한을 되찾는다.
-    #[test]
-    fn winpriv_red_plain_app_first_then_elevated_recovery() {
-        let d = d3_dir("race");
-        let kept = d.join(KEPT_RUN_LEVEL);
-        let xml = |l: &str| format!("<RunLevel>{l}</RunLevel>");
-        let mut task = Some(xml(RUN_LEVEL_HIGHEST));
-        keep_run_level(&kept, &Ok(task.take())).unwrap();
-        for admin in [false, true] {
-            // = cys.rs `daemon install` 의 윈 갈래
-            let want = match task.as_deref() { None => kept_run_level(&kept), Some(x) => run_level_of(x).unwrap() };
-            register_or_lower(want, task.is_none(), |l| {
-                if l == RUN_LEVEL_HIGHEST && !admin { return Err("거부".into()) }
-                task = Some(xml(l));
-                Ok(())
-            }).unwrap();
-            let _ = std::fs::remove_file(&kept);
+    const NOW: u64 = 1_800_000_000;
+
+    /// 윈도우 PC 한 대의 대역: cysd 작업 한 장 · 기록 파일 · HKLM 표. `admin` = 지금 도는 프로세스가 관리자인가.
+    struct Pc {
+        kept: std::path::PathBuf,
+        task: Option<String>,
+        hklm: std::cell::RefCell<Option<String>>,
+        admin: std::cell::Cell<bool>,
+        now: u64,
+    }
+    impl LevelSeal for Pc {
+        fn read(&self) -> Option<String> {
+            self.hklm.borrow().clone()
         }
-        assert_eq!(run_level_of(task.as_deref().unwrap()), Some(RUN_LEVEL_HIGHEST));
+        fn write(&self, v: Option<&str>) -> Result<(), String> {
+            if !self.admin.get() {
+                return Err("5".into());
+            }
+            *self.hklm.borrow_mut() = v.map(String::from);
+            Ok(())
+        }
+    }
+    impl Pc {
+        fn new(tag: &str, level: &str) -> Pc {
+            let kept = d3_dir(tag).join(KEPT_RUN_LEVEL);
+            Pc { kept, task: Some(format!("<RunLevel>{level}</RunLevel>")), hklm: Default::default(), admin: true.into(), now: NOW }
+        }
+        /// `rotate --stop-only` 의 윈 갈래. 관리자 작업은 관리자만 지운다.
+        fn stop(&mut self, admin: bool) {
+            self.admin.set(admin);
+            let _ = keep_run_level(&self.kept, self, self.now, &Ok(self.task.clone()));
+            if admin || self.level() == Some(RUN_LEVEL_LEAST) {
+                self.task = None;
+            }
+        }
+        /// `daemon install` 의 윈 갈래. 관리자 작업은 관리자만 만든다.
+        fn install(&mut self, admin: bool) -> Option<String> {
+            self.admin.set(admin);
+            let ok = sealed(self, self.now);
+            let (level, from_record) = pick_run_level(self.level(), &self.kept, ok, Some(admin));
+            let mut made = self.task.clone();
+            let lowered = register_or_lower(level, from_record, |l| {
+                if l == RUN_LEVEL_HIGHEST && !admin {
+                    return Err("거부".into());
+                }
+                made = Some(format!("<RunLevel>{l}</RunLevel>"));
+                Ok(())
+            })
+            .unwrap();
+            self.task = made;
+            settle_run_level(&self.kept, self, ok, level, lowered.is_some());
+            lowered
+        }
+        fn level(&self) -> Option<&'static str> {
+            self.task.as_deref().and_then(run_level_of)
+        }
     }
 
-    /// (붉은 시험) 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다 — 등록이 기록을 본다.
+    /// 해소 판정: 관리자 작업은 업데이트와 되돌리기를 지나도 관리자 · 보통 작업은 보통(관리자 창에서 돌려도) · 기록과 표가 남지 않는다.
     #[test]
-    fn winpriv_red_runner_reads_the_record_when_the_task_is_gone() {
+    fn winpriv_update_keeps_the_level_both_ways() {
+        for level in [RUN_LEVEL_HIGHEST, RUN_LEVEL_LEAST] {
+            let mut pc = Pc::new(&format!("keep-{level}"), level);
+            for _ in 0..3 {
+                pc.stop(true);
+                assert_eq!(pc.level(), None);
+                assert_eq!(pc.install(true), None);
+                assert_eq!(pc.level(), Some(level));
+                assert!(!pc.kept.exists() && pc.hklm.borrow().is_none(), "{level}: 다 쓴 기록이 남았다");
+            }
+        }
+    }
+
+    /// 기록 파일은 보통 권한 프로세스도 쓴다 — 거짓 기록으로는 어떤 꼴로도 권한이 오르지 않는다(작업이 없을 때 · 있을 때).
+    #[test]
+    fn winpriv_forged_record_never_raises() {
+        for forged in [RUN_LEVEL_HIGHEST, "HighestAvailable lowered"] {
+            let mut pc = Pc::new("forged", RUN_LEVEL_LEAST);
+            std::fs::write(&pc.kept, forged).unwrap();
+            assert_eq!(pc.install(true), None);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST), "작업 있음 · {forged}");
+            pc.task = None;
+            std::fs::write(&pc.kept, forged).unwrap();
+            pc.install(true);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST), "작업 없음 · {forged}");
+        }
+    }
+
+    /// 낡은 표 · 앞날의 표 · 깨진 표 · 표만 있고 기록이 없는 것 = 보통 권한.
+    #[test]
+    fn winpriv_stale_or_broken_seal_is_plain() {
+        let mut pc = Pc::new("stale", RUN_LEVEL_HIGHEST);
+        pc.stop(true);
+        for (later, want) in [(LEVEL_SEAL_SECS, RUN_LEVEL_HIGHEST), (LEVEL_SEAL_SECS + 1, RUN_LEVEL_LEAST)] {
+            assert_eq!(kept_run_level(&pc.kept, sealed(&pc, NOW + later)), want, "{later}초 뒤");
+        }
+        for bad in ["", "HighestAvailable", "HighestAvailable x", "LeastPrivilege 1800000000", "HighestAvailable 1800000301"] {
+            *pc.hklm.borrow_mut() = Some(bad.into());
+            assert!(!sealed(&pc, NOW), "{bad:?}");
+        }
+        *pc.hklm.borrow_mut() = Some(format!("HighestAvailable {NOW}"));
+        std::fs::remove_file(&pc.kept).unwrap();
+        pc.install(true);
+        assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+    }
+
+    /// 업데이트가 멈춘 채 죽음 → 보통 권한 앱이 먼저 등록(낮춰짐) → 관리자 복구기가 되찾는다. 그 사이 보통 권한 멈추기가 끼어도 같다.
+    #[test]
+    fn winpriv_interrupted_update_is_regained_by_the_elevated_recovery() {
+        for plain_stop_between in [false, true] {
+            let mut pc = Pc::new("race", RUN_LEVEL_HIGHEST);
+            pc.stop(true);
+            assert!(pc.install(false).is_some(), "낮춰 등록한 것을 말하지 않았다");
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+            assert_eq!(pc.install(false), None);
+            if plain_stop_between {
+                pc.stop(false);
+                pc.install(false);
+            }
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+            assert_eq!(pc.install(true), None);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_HIGHEST));
+            assert!(!pc.kept.exists() && pc.hklm.borrow().is_none());
+        }
+    }
+
+    /// 사용자가 손으로 보통으로 바꾼 작업은 올리지 않는다 · 사람이 부른 해제 뒤 = 기본값.
+    #[test]
+    fn winpriv_the_owner_choice_wins() {
+        let mut pc = Pc::new("owner", RUN_LEVEL_HIGHEST);
+        pc.stop(true);
+        pc.task = Some(format!("<RunLevel>{RUN_LEVEL_LEAST}</RunLevel>")); // 기록이 남은 채 사용자(또는 옛 판)가 보통으로 등록
+        pc.install(true);
+        assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+        let mut pc = Pc::new("owner2", RUN_LEVEL_HIGHEST);
+        pc.stop(true);
+        forget_run_level(&pc.kept, &pc);
+        pc.install(true);
+        assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+    }
+
+    /// 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다. 기록이 없으면 종전대로 보통.
+    #[test]
+    fn winpriv_runner_reads_the_record_when_the_task_is_gone() {
+        let (hi, lo) = (RUN_LEVEL_HIGHEST, RUN_LEVEL_LEAST);
+        assert_eq!(runner_run_level_or_kept(None, hi, Some(true)), Ok(hi));
+        assert!(runner_run_level_or_kept(None, hi, Some(false)).is_err(), "보통 권한 러너는 관리자 소유 갱신 폴더를 못 읽는다");
+        assert_eq!(runner_run_level_or_kept(None, lo, Some(true)), Ok(lo));
+        assert_eq!(runner_run_level_or_kept(Some("<RunLevel>LeastPrivilege</RunLevel>"), hi, Some(true)), Ok(lo), "작업이 있으면 작업이 이긴다");
         let me = include_str!("win_task.rs");
         let com = &me[me.find("mod com {").unwrap()..];
         let rv = &com[com.find("pub fn register_and_verify(").unwrap()..];
-        assert!(rv[..rv.find("install_at(").unwrap()].contains("kept_run_level"));
+        assert!(rv[..rv.find("install_at(").unwrap()].contains("runner_run_level_or_kept(cysd_xml.as_deref(), kept, "));
     }
 
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · codex 1R blocking) RunLevel 요소 판독 · 질의 실패 ≠ 작업 없음.

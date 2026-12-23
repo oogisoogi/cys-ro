@@ -344,7 +344,7 @@ import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_
 import type { SeatRowsModel } from "./seatrows";
 import { PEEK_AUTOREPLY_PASS, PEEK_HISTORY_REPLAY, PEEK_MEASURE_TRIES, PEEK_SCALE, peekPasses, peekScale, type PeekCloseReason, type PeekDropKind } from "./peek"; // (TICKET=cysr-1119-s12 · CV-PEEK) 워커 창 보기 — 순수 판정·갈래 상수
 import { CALM_KEY, CALM_USAGE_OPEN_KEY, sidebarCalm } from "./sidebarcalm"; // (TICKET=cysr-sidebar-a-plus-1208) 왼쪽 목록 간결하게(시안 A+) 깃발
-import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitLine, limitPct, limitStale, limitTitle, nextSeat, paintBoard, railRateRow, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
+import { accountLimitRows, accountNeedsAction, chatLimitRows, BOARD_KEY, BOARD_OPEN_KEY, BOARD_POS_KEY, boardCounts, boardOpen, boardPos, boardVariant, limitOrWaiting, nextSeat, paintBoard, type BoardState } from "./statusboard"; // (tabs-sidebar 1d) 상황판 시안
 
 declare global {
   interface Window {
@@ -5509,8 +5509,7 @@ function paintStatusBoard(): void {
   const counts = boardCounts(models);
   const nowSecs = Date.now() / 1000;
   const masterKey = currentMasterAccountKey(); // 상황판은 매번 그린다(서명 캐시 없음). (TICKET=cysr-master-account-badge-1212)
-  const rateRows = accountRates(accountsCache, nowSecs).map(railRateRow); // (J) 관측 나이·죽은 창 표지를 함께 넘긴다(오래된 값 = 「오래됨」)
-  const limit = limitLine(rateRows, nowSecs);
+  const lim = limitOrWaiting(accountsCache, nowSecs); // (J) 오래된 값 = 「오래됨」 · 아직 안 들어옴 = 「자료 기다리는 중」
   // (1f) 계정 줄(역할 목록)은 빼고, 손써야 할 계정 문제만 한 낱말로(accountNeedsAction).
   const acctWarn = accountNeedsAction(live.flatMap((w) => wsSeatAccts(w).flatMap((x) => (x.sig ? [parseSeatAccount(x.sig, Date.now(), SIG_STALE_MS_UI).state] : []))));
   const onGo = (st: BoardState) => {
@@ -5535,7 +5534,7 @@ function paintStatusBoard(): void {
   const openKey = calm ? CALM_USAGE_OPEN_KEY : BOARD_OPEN_KEY;
   const open = boardOpen(localStorage.getItem(openKey));
   const onToggle = () => { localStorage.setItem(openKey, open ? "0" : "1"); paintStatusBoard(); };
-  paintBoard(board, counts, { variant: statusBoard, limit, limitTitle: limitTitle(rateRows, nowSecs), limitPct: limitPct(rateRows), limitStale: limitStale(rateRows), open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, approvalsUnsure: feedUnsure, approvalsTitle: feedOnlyEmergency() ? FEED_NOTE : undefined, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
+  paintBoard(board, counts, { variant: statusBoard, limit: lim?.line ?? null, limitTitle: lim?.title, limitPct: lim?.pct, limitStale: lim?.stale, open, onToggle, acctWarn, onGo, approvals: offSeatApprovals, approvalsUnsure: feedUnsure, approvalsTitle: feedOnlyEmergency() ? FEED_NOTE : undefined, onApprovals, accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm }); // (TICKET=cysr-1118-ui ②) 계정 둘 이상 = 계정마다 한 줄
   boardMore.hidden = !open;
   if (usageEl) boardMore.appendChild(usageEl);
   board.appendChild(boardMore);

@@ -23279,20 +23279,24 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         .ok_or("현재 사용자(whoami/USERNAME) 확인 실패 — 태스크 XML principal 생성 불가")?;
                     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ①): 기존 작업의 RunLevel 보존(task_run_level_to_keep 머리 주석).
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
-                    let kept_level = cys::update::win_task::kept_run_level_path();
+                    use cys::update::win_task as wt;
+                    let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
+                    let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
-                    let run_level = match existing.as_deref() {
-                        // ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 업데이트가 지우기 앞에 적어 둔 권한 — 없으면 종전대로 기본값.
-                        None => cys::update::win_task::kept_run_level(&kept_level),
-                        Some(x) => cys::update::win_task::run_level_of(x).ok_or(
+                    let now_level = match existing.as_deref() {
+                        None => None,
+                        Some(x) => Some(cys::update::win_task::run_level_of(x).ok_or(
                             "작업 스케줄러 cysd 작업의 RunLevel 을 알아보지 못했다 — 사용자가 정한 값일 수 있어 덮어 다시 등록하지 않는다(작업 스케줄러에서 확인)",
-                        )?,
+                        )?),
                     };
+                    // ★1.1.25(TICKET=cysr-1125-daemon-stop-1223 · cysr-1125-winpriv-1224): 작업이 없으면 업데이트가 지우기 앞에 적어 둔 권한 — 없거나 믿을 수 없으면 기본값.
+                    let (run_level, from_record) = wt::pick_run_level(now_level, &kept_level, sealed, elevated);
                     if !task_reregister_needed(existing.as_deref(), &xml_escape(&daemon.display().to_string())) {
                         println!("작업 스케줄러 cysd 작업이 이미 이 데몬을 가리킨다 — RunLevel {run_level} 그대로 둔다(다시 등록하지 않음).");
+                        wt::settle_run_level(&kept_level, &wt::HklmSeal, sealed, run_level, false);
                         return Ok(());
                     }
-                    let lowered = cys::update::win_task::register_or_lower(run_level, existing.is_none(), |run_level| {
+                    let lowered = wt::register_or_lower(run_level, from_record, |run_level| {
                         let xml = cysd_task_xml_at(&daemon, &user, run_level);
                         let xml_path = std::env::temp_dir().join("cysd-task.xml");
                         write_utf16le_bom(&xml_path, &xml).map_err(|e| format!("태스크 XML 기록 실패: {e}"))?;
@@ -23305,9 +23309,9 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         let _ = std::fs::remove_file(&xml_path); // 임시 XML 정리
                         if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
                     })?;
-                    let _ = std::fs::remove_file(&kept_level); // 등록했으니 기록은 할 일을 다 했다
+                    wt::settle_run_level(&kept_level, &wt::HklmSeal, sealed, run_level, lowered.is_some());
                     if let Some(why) = lowered {
-                        println!("{TASK_LOWERED_MARK} 관리자 권한이던 cysd 작업을 관리자 권한으로 등록하지 못해 보통 권한으로 등록했다({why}). 되돌리려면 작업 스케줄러에서 cysd 를 열고 「가장 높은 수준의 권한으로 실행」 을 켠다.");
+                        println!("{TASK_LOWERED_MARK} 관리자 권한이던 cysd 작업을 관리자 권한으로 등록하지 못해 보통 권한으로 등록했다({why}). 되돌리려면 7일 안에 관리자 창에서 `cysr daemon install` 을 한 번 부르거나, 작업 스케줄러에서 cysd 를 열고 「가장 높은 수준의 권한으로 실행」 을 켠다.");
                     }
                     // ★문구 정직화(P4 · 2026-09-10 참가자 기계 실측): 이 태스크의 Action 은
                     //   **cysd.exe 하나**다 — 로그온 시 뜨는 것은 데몬이지 cys 앱 창이 아니다.
@@ -23321,8 +23325,9 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                 }
                 DaemonAction::Uninstall => {
                     // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다.
-                    let _ = std::fs::remove_file(cys::update::win_task::kept_run_level_path());
-                    cys::update::win_task::delete_cysd_task()?;
+                    use cys::update::win_task as wt;
+                    wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
                     Ok(())
                 }
@@ -25117,7 +25122,7 @@ fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
     #[cfg(windows)]
     if base {
         use cys::update::win_task as wt;
-        if let Err(e) = wt::keep_run_level(&wt::kept_run_level_path(), &wt::query_task_xml(wt::CYSD_TASK)) {
+        if let Err(e) = wt::keep_run_level(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(wt::CYSD_TASK)) {
             eprintln!("[rotate --stop-only] ② 작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
         }
         let _ = wt::delete_cysd_task();
@@ -34807,20 +34812,30 @@ mod tests {
     /// XML 한 장을 둔다(`grant` = 관리자 창인가). 권한을 적고·고르고·낮추는 것은 제품 함수다. 실제 스케줄러는 윈 실기가 잰다.
     #[test]
     fn the_task_run_level_survives_stop_and_register() {
+        /// HKLM 자리의 대역(관리자 창이 멈춘 경우 = 늘 써진다).
+        #[derive(Default)]
+        struct AdminOnly(std::cell::RefCell<Option<String>>);
+        impl cys::update::win_task::LevelSeal for AdminOnly {
+            fn read(&self) -> Option<String> { self.0.borrow().clone() }
+            fn write(&self, v: Option<&str>) -> Result<(), String> { *self.0.borrow_mut() = v.map(String::from); Ok(()) }
+        }
         use cys::update::win_task as wt;
         let (hi, lo) = (wt::RUN_LEVEL_HIGHEST, wt::RUN_LEVEL_LEAST);
         let xml = |level: &str| cysd_task_xml_at(std::path::Path::new(r"C:\cys\cysd.exe"), r"PC\u", level);
         let dir = std::env::temp_dir().join(format!("cys-runlevel-{}", std::process::id()));
         let kept = dir.join(".cys").join(wt::KEPT_RUN_LEVEL);
         let level_of = |task: &Option<String>| wt::run_level_of(task.as_deref().unwrap()).unwrap();
-        let stop = |task: &mut Option<String>| wt::keep_run_level(&kept, &Ok(task.take()));
+        let (seal, now) = (AdminOnly::default(), 1_800_000_000);
+        let stop = |task: &mut Option<String>| wt::keep_run_level(&kept, &seal, now, &Ok(task.take()));
         let start = |task: &mut Option<String>, grant: bool| {
-            let got = wt::register_or_lower(wt::kept_run_level(&kept), task.is_none(), |level| {
+            let sealed = wt::sealed(&seal, now);
+            let (level, from_record) = wt::pick_run_level(task.as_deref().map(|x| wt::run_level_of(x).unwrap()), &kept, sealed, Some(grant));
+            let got = wt::register_or_lower(level, from_record, |level| {
                 if level == hi && !grant { return Err("액세스가 거부되었습니다.".into()) }
                 *task = Some(xml(level));
                 Ok(())
             });
-            let _ = std::fs::remove_file(&kept);
+            wt::settle_run_level(&kept, &seal, sealed, level, got.as_ref().is_ok_and(|l| l.is_some()));
             got
         };
         for level in [hi, lo] {
@@ -34837,6 +34852,7 @@ mod tests {
         stop(&mut task).unwrap();
         assert!(start(&mut task, false).unwrap().is_some_and(|why| why.contains("거부")));
         assert_eq!(level_of(&task), lo);
+        let _ = std::fs::remove_file(&kept);
         // 이미 있는 작업은 낮추지 않는다.
         assert!(wt::register_or_lower(hi, false, |_| Err("거부".into())).is_err());
         // 기록을 모르는 옛 판이 보통 권한으로 등록한 뒤에는 지금 작업이 이긴다.
@@ -34849,11 +34865,11 @@ mod tests {
         // 권한을 못 읽었으면 낡은 기록을 남기지 않는다 · 깨진 기록 = 기본값.
         for unknown in [Err("질의 실패".to_string()), Ok(Some("<RunLevel>Odd</RunLevel>".to_string()))] {
             std::fs::write(&kept, hi).unwrap();
-            assert!(wt::keep_run_level(&kept, &unknown).is_err());
+            assert!(wt::keep_run_level(&kept, &seal, now, &unknown).is_err());
             assert!(!kept.exists());
         }
         std::fs::write(&kept, "HighestAvail").unwrap();
-        assert_eq!(wt::kept_run_level(&kept), lo);
+        assert_eq!(wt::kept_run_level(&kept, true), lo);
         let _ = std::fs::remove_dir_all(&dir);
         // 배선 핀(윈도우 갈래는 여기서 돌지 않는다): 멈추기 = 적고 나서 지운다 · 등록 = 작업이 없을 때만 기록을 읽는다 · 해제 = 기록도 지운다.
         let src = include_str!("cys.rs");
@@ -34861,8 +34877,8 @@ mod tests {
         assert!(stop.find("wt::keep_run_level(&wt::kept_run_level_path()").unwrap() < stop.find("wt::delete_cysd_task()").unwrap());
         assert!(!stop.contains(" request(\"system.identify\""), "멈춘 뒤 자동 기동하는 request 로 묻는다");
         let cmd = item_body(src, "\nfn run_daemon_cmd(");
-        assert!(cmd.contains("None => cys::update::win_task::kept_run_level(&kept_level),") && cmd.contains("register_or_lower(run_level, existing.is_none(), "));
-        assert!(cmd.contains("remove_file(cys::update::win_task::kept_run_level_path())"));
+        assert!(cmd.contains("wt::pick_run_level(now_level, &kept_level, sealed, elevated);") && cmd.contains("register_or_lower(run_level, from_record, "));
+        assert!(cmd.contains("wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);"));
     }
 
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · [master#1a7e7b90] ②): 데몬 권한 ↔ 작업 RunLevel 갈림 = doctor 경고.

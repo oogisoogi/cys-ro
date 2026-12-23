@@ -134,6 +134,17 @@ export function limitTitle(rows: readonly RateRow[], nowSecs: number): string | 
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화(${d > 0 ? `${d}일 ${h}시간` : `${h}시간 ${m}분`} 남음)${staleNote(top)}`;
 }
 
+/** (TICKET=cysr-1125-winpriv-1224) 상황판 한도 한 줄 — 값이 있으면 종전 그대로(limitLine · limitTitle · limitPct · limitStale).
+ *  값이 하나도 없는데 쓰는 claude 계정이 상태줄 값을 기다리는 중이면(맥 밖 · 다시 켠 직후) 줄을 숨기지 않고 그렇게 말한다.
+ *  ★로그인과는 다른 일이다 — 「로그인 필요」 는 좌석 화면의 글(health.alert)에서만 온다. */
+export function limitOrWaiting(accounts: readonly AccountLike[] | null | undefined, nowSecs: number): { line: string; title: string; pct: number | null; stale: boolean } | null {
+  const rows = accountRates([...(accounts ?? [])], nowSecs).map(railRateRow);
+  const line = limitLine(rows, nowSecs);
+  if (line !== null) return { line, title: limitTitle(rows, nowSecs) ?? line, pct: limitPct(rows), stale: limitStale(rows) };
+  const waiting = (accounts ?? []).some((a) => a?.source_error === NO_SOURCE_CODE && a.in_use !== false && !a.rate?.length && !a.scoped?.length);
+  return waiting ? { line: "자료 기다리는 중", title: "사용량 숫자가 아직 들어오지 않았어요 — 이 컴퓨터에서는 클로드가 한 번 답한 뒤에 들어옵니다", pct: null, stale: true } : null;
+}
+
 /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄 하나 — 이름(폴더 라벨·별명 · 이메일 0) · 7d % · 짧은 줄 · 전문(툴팁). */
 export interface AcctLimitRow {
   key: string;

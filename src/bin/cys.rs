@@ -35012,6 +35012,11 @@ mod tests {
         assert!(!task_reregister_needed(Some(hi), "C:\\a\\cysd.exe"), "같은 데몬 + Highest = 다시 등록하지 않음");
         assert!(task_reregister_needed(Some(hi), "C:\\b\\cysd.exe"), "다른 자리 = 다시 등록(Highest 로)");
         assert!(task_reregister_needed(Some(lo), "C:\\a\\cysd.exe"), "종전 동작 유지");
+        // (agy 1.1.25 검토 1 = 틀린 지적 · 확인) 우리가 낮춰 등록해 둔 같은 자리의 작업도 관리자 창에서는 Highest 로 다시 등록된다.
+        let kept = std::env::temp_dir().join(format!("cys-lowered-{}", std::process::id()));
+        std::fs::write(&kept, "HighestAvailable lowered").unwrap();
+        assert_eq!(cys::update::win_task::pick_run_level(Some("LeastPrivilege"), &kept, true, Some(true)), ("HighestAvailable", true));
+        let _ = std::fs::remove_file(&kept);
         assert!(task_reregister_needed(None, "C:\\a\\cysd.exe"));
         // ★1.1.24(1124): 옛 판이 남긴 verbatim <Command> — Highest 는 「같은 데몬」(다시 등록 = 관리자 요구 없음) · Least 는 종전처럼 다시 등록(관리자 불요).
         let hi_v = hi.replace("<Command>C:\\a", "<Command>\\\\?\\C:\\a");

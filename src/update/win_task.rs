@@ -352,10 +352,15 @@ pub fn runner_run_level(cysd_task_xml: Option<&str>, registrar_elevated: Option<
     }
 }
 
-/// [`runner_run_level`] + 작업이 없을 때는 업데이트가 적어 둔 권한(`kept`) — 멈춘 채 죽은 동안 만드는 러너도 관리자 기기의 러너다.
-pub fn runner_run_level_or_kept(cysd_task_xml: Option<&str>, kept: &str, registrar_elevated: Option<bool>) -> Result<&'static str, String> {
-    let kept = format!("<RunLevel>{kept}</RunLevel>");
-    runner_run_level(Some(cysd_task_xml.unwrap_or(&kept)), registrar_elevated)
+/// [`runner_run_level`] + 작업이 없거나 **우리가 낮춰 등록해 둔 것**이면 업데이트가 적어 둔 권한 — 멈춘 채 죽은 동안 만드는 러너도 관리자 기기의
+/// 러너다(agy 1.1.25 검토 2: 낮춘 작업을 그대로 따른 보통 러너가 관리자 소유 갱신 폴더에서 멈췄다).
+pub fn runner_run_level_or_kept(cysd_task_xml: Option<&str>, kept: &Path, sealed: bool, registrar_elevated: Option<bool>) -> Result<&'static str, String> {
+    let by_record = match cysd_task_xml {
+        None => true,
+        Some(xml) => run_level_of(xml) == Some(RUN_LEVEL_LEAST) && lowered_before(kept, sealed),
+    };
+    let recorded = format!("<RunLevel>{}</RunLevel>", kept_run_level(kept, sealed));
+    runner_run_level(if by_record { Some(&recorded) } else { cysd_task_xml }, registrar_elevated)
 }
 
 // ═══════════ ★1.1.16(TICKET=cysr-1116-debt-d-1119 ② · [master#c0262f9c]·[master#c9343dbb]) cysd 작업 경유 기동 — 재시도 · 형제 폴백 표식 ═══════════
@@ -1148,8 +1153,7 @@ mod com {
         // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ③): 관리자 모드 기기(cysd 작업 Highest) + 상승 토큰 등록 = 러너도 Highest.
         // ★codex 1R: 질의 실패를 「작업 없음」 으로 접지 않는다(query_task_xml) · 관리자 모드 기기 + 일반 토큰 = 등록 거부(안내).
         let cysd_xml = query_task_xml("cysd")?;
-        let kept = kept_run_level(&kept_run_level_path(), sealed(&HklmSeal, now_unix()));
-        let level = runner_run_level_or_kept(cysd_xml.as_deref(), kept, crate::process_token_elevated())?;
+        let level = runner_run_level_or_kept(cysd_xml.as_deref(), &kept_run_level_path(), sealed(&HklmSeal, now_unix()), crate::process_token_elevated())?;
         install_at(&mut ComSched { dir, folder: &folder, runner, args, logon }, name, runner, args, &me, logon, level)?;
         if run_now {
             let task = get_task(&folder, name)?;
@@ -1375,14 +1379,28 @@ mod tests {
     #[test]
     fn winpriv_runner_reads_the_record_when_the_task_is_gone() {
         let (hi, lo) = (RUN_LEVEL_HIGHEST, RUN_LEVEL_LEAST);
-        assert_eq!(runner_run_level_or_kept(None, hi, Some(true)), Ok(hi));
-        assert!(runner_run_level_or_kept(None, hi, Some(false)).is_err(), "보통 권한 러너는 관리자 소유 갱신 폴더를 못 읽는다");
-        assert_eq!(runner_run_level_or_kept(None, lo, Some(true)), Ok(lo));
-        assert_eq!(runner_run_level_or_kept(Some("<RunLevel>LeastPrivilege</RunLevel>"), hi, Some(true)), Ok(lo), "작업이 있으면 작업이 이긴다");
+        let kept = std::env::temp_dir().join(format!("cys-runnerlevel-{}", std::process::id()));
+        let runner = |xml: Option<&str>, record: &str, sealed: bool, elevated: bool| {
+            std::fs::write(&kept, record).unwrap();
+            runner_run_level_or_kept(xml, &kept, sealed, Some(elevated))
+        };
+        let (task_lo, task_hi) = ("<RunLevel>LeastPrivilege</RunLevel>", "<RunLevel>HighestAvailable</RunLevel>");
+        assert_eq!(runner(None, hi, true, true), Ok(hi));
+        assert!(runner(None, hi, true, false).is_err(), "보통 권한 러너는 관리자 소유 갱신 폴더를 못 읽는다");
+        for (record, sealed) in [(lo, true), (hi, false), ("", true)] {
+            assert_eq!(runner(None, record, sealed, true), Ok(lo), "{record} · 표 {sealed}");
+        }
+        assert_eq!(runner(Some(task_lo), hi, true, true), Ok(lo), "작업이 있으면 작업이 이긴다");
+        assert_eq!(runner(Some(task_hi), lo, false, true), Ok(hi));
+        // ★(agy 1.1.25 검토 2) 우리가 낮춰 등록해 둔 작업이면 기록을 따른다 — 보통 권한 러너는 관리자 소유 갱신 폴더에서 멈춘다. 표가 없으면 믿지 않는다.
+        assert_eq!(runner(Some(task_lo), "HighestAvailable lowered", true, true), Ok(hi));
+        assert!(runner(Some(task_lo), "HighestAvailable lowered", true, false).unwrap_err().contains("관리자 창"));
+        assert_eq!(runner(Some(task_lo), "HighestAvailable lowered", false, true), Ok(lo));
+        let _ = std::fs::remove_file(&kept);
         let me = include_str!("win_task.rs");
         let com = &me[me.find("mod com {").unwrap()..];
         let rv = &com[com.find("pub fn register_and_verify(").unwrap()..];
-        assert!(rv[..rv.find("install_at(").unwrap()].contains("runner_run_level_or_kept(cysd_xml.as_deref(), kept, "));
+        assert!(rv[..rv.find("install_at(").unwrap()].contains("runner_run_level_or_kept(cysd_xml.as_deref(), &kept_run_level_path(), "));
     }
 
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · codex 1R blocking) RunLevel 요소 판독 · 질의 실패 ≠ 작업 없음.

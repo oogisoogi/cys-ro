@@ -2669,6 +2669,10 @@ fn check_approvals(
         if !any_match && !patterns.is_empty() {
             for rid in daemon.pending_daemon_approvals(s.id) {
                 daemon.resolve_feed_item(&rid, "stale-cleared");
+                if question {
+                    // (codex 3R 2) 질문 창 때문에 닫은 것 — 답한 뒤 바로 뜨는 진짜 허락 창은 새 창이다(60초 억제에 막히지 않는다).
+                    debounce.retain(|(sid, _), _| *sid != s.id);
+                }
             }
         }
         // ─────────────────────────────────────────────────────────────────────
@@ -2696,10 +2700,10 @@ fn check_approvals(
     caches.prune_pass(&seen_patterns, &seen_agents);
 }
 
-/// 시험용 — 감지 주기 한 번([`check_approvals`] · 억제·캐시 없이).
+/// 시험용 — 감지 주기 한 번([`check_approvals`]). `debounce` 를 주기 사이에 이어 주면 실제 틱과 같다.
 #[cfg(test)]
-pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>) {
-    check_approvals(daemon, &mut HashMap::new(), &mut ScanCaches::default());
+pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>, debounce: &mut HashMap<(u64, String), f64>) {
+    check_approvals(daemon, debounce, &mut ScanCaches::default());
 }
 
 /// 관문 스캐너 입력의 전량(창 개폐는 호출부가 이미 판정했다 — 여기서 다시 열지 않는다).
@@ -10210,12 +10214,23 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
 /// 화면이 질문·선택 창(AskUserQuestion)인가(순수) — **승인 카드 내기**([`check_approvals`])와 **오퍼레이터 집행·지문**([`approval_screen_with`])이
 /// 그 창을 빼는 데 쓴다. ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 1R F1 · 2R) 앞 승인 카드의 결정이 그사이 뜬 질문에 Esc·Return 으로
 /// 들어가면 안 되고, 질문 창이 카드를 내면 그 카드가 다음에 뜬 진짜 허락 창을 누른다. 질문의 답은 창에 직접 치는 키가 맡는다.
-/// 꼬리는 화면의 **마지막 글 줄**(접히면 두 줄)이어야 한다 — 바뀐 내용에 그 글자가 든 진짜 Edit 허락 창을 질문으로 읽으면 카드도 허용도
-/// 사라진다. 글 배달을 막는 판독([`approval_in_prompt_tail`] ⑶)은 넓은 꼬리 그대로다(놓치면 창에 쓴다).
+/// 꼬리는 화면의 **맨 끝 문단**(마지막 빈 줄 뒤 · 가로줄·번호 선택지 줄 아래 · 많아야 6줄)이어야 한다 — 좁은 창에서는 세 줄 넘게 접힌다(codex 3R).
+/// 바뀐 내용에 그 글자가 든 진짜 Edit 허락 창을 질문으로 읽으면 카드도 허용도 사라진다. 글 배달을 막는 판독([`approval_in_prompt_tail`] ⑶)은 넓은 꼬리 그대로다(놓치면 창에 쓴다).
 fn is_question_window(rows: &[String], marker: &str) -> bool {
-    !marker.is_empty()
-        && cys::first_run_gates::bottom_hint(&rows.join("\n"), &["enter to select", "esc to cancel"]).is_some()
-        && rows.iter().any(|r| is_numbered_choice_row(r, marker))
+    if marker.is_empty() || !rows.iter().any(|r| is_numbered_choice_row(r, marker)) {
+        return false;
+    }
+    let ends = |r: &str| r.is_empty() || is_rule_row(r) || is_numbered_choice_row(r, marker) || cys::readiness::numbered_item_row(r);
+    let mut foot: Vec<&str> =
+        rows.iter().rev().map(|r| r.trim()).skip_while(|r| r.is_empty()).take_while(|r| !ends(r)).take(6).collect();
+    foot.reverse();
+    // 꼬리 위에 선택지 글의 이어진 줄이 붙어 있을 수 있어 끝에서 한 줄씩 늘려 가며 본다(조각은 그 문구 **자체**여야 한다).
+    (0..foot.len()).any(|i| {
+        let line = foot[i..].join(" ");
+        ["enter to select", "esc to cancel"]
+            .iter()
+            .all(|w| line.split('·').any(|c| cys::first_run_gates::normalize(c).eq_ignore_ascii_case(w)))
+    })
 }
 
 /// 선택지 창의 꼬리 행인가(순수 · 1.1.7 precut ㉮) — claude 의 AskUserQuestion·선택 메뉴 꼬리

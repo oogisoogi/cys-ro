@@ -30,13 +30,22 @@ def _run(avail, *, ok=False, executor="curl_cffi", flags=(), prefix=None):
 
 
 def test_missing_says_one_line_and_changes_nothing_else():
-    for flags in ((), ("--trace",), ("--json",)):
-        rc, out, err = _run("absent", flags=flags)
-        rc0, out0, err0 = _run("ready_dormant", flags=flags)
-        said = [l for l in err.splitlines(True) if CMD in l]
-        assert len(said) == 1 and "curl_cffi 가 없어" in said[0] and "pip install --user -U" in said[0], (flags, err)
-        assert err.replace(said[0], "") == err0 and CMD not in err0, (flags, err0)
-        assert rc == rc0 == 1 and out.replace('"absent"', '"ready_dormant"') == out0, flags
+    # 두 꼴 다 이 기계에서 돌린다: 보통 = 한 줄 · 윈에서 python3 이 다른 파이썬 = cmd 줄 + PowerShell 줄(codex 3R).
+    keep = cli.os.name, cli.shutil.which
+    for name, which, want in (("posix", lambda n: sys.executable, 1), ("nt", lambda n: "elsewhere-" + n, 2)):
+        for flags in ((), ("--trace",), ("--json",)):
+            cli.os.name, cli.shutil.which = name, which
+            try:
+                rc, out, err = _run("absent", flags=flags)
+                rc0, out0, err0 = _run("ready_dormant", flags=flags)
+            finally:
+                cli.os.name, cli.shutil.which = keep
+            said = [l for l in err.splitlines(True) if CMD in l]
+            assert len(said) == want and "curl_cffi 가 없어" in said[0] and all("pip install --user -U" in l for l in said), (name, flags, err)
+            for l in said:
+                err = err.replace(l, "", 1)
+            assert err == err0 and CMD not in err0, (name, flags, err0)
+            assert rc == rc0 == 1 and out.replace('"absent"', '"ready_dormant"') == out0, (name, flags)
 
 
 def test_quiet_when_not_the_cause():

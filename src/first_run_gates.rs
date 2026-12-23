@@ -445,14 +445,37 @@ pub enum FocusPlan {
 /// 왜 맨 아래인가: 창이 떠 있는 동안 꼬리는 화면의 마지막 글 줄이다(claude 2.1.356 실제 창 13장 · 상태줄을 켜도 아래에 줄이
 /// 안 붙는다). 그 글을 설명한 **답 본문**은 아래에 입력창·상태줄이 있어 걸리지 않는다 — 마커를 몰라도 성립하므로
 /// codex·agy 좌석과 마커 없는 판독(`readiness::modal_signature` · 주입 가드)도 같은 규칙으로 갈린다.
+/// 예외 하나(2.1.357 실측 · TICKET=cysr-1125-modal-tail-1223): 10행 이하 좌석의 신뢰 창은 꼬리 아래에 `Trusting: <경로>` 한 줄을 붙인다 — 그 줄은 꼬리에 딸린 것으로 센다.
 pub fn bottom_hint(screen: &str, wants: &[&str]) -> Option<usize> {
-    let rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
-    (1..=2).find(|&n| {
-        rows.len() >= n && {
-            let line = rows[rows.len() - n..].join(" ");
-            wants.iter().all(|w| line.split('·').any(|c| normalize(c).eq_ignore_ascii_case(&normalize(w))))
-        }
-    })
+    let mut rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    let below = usize::from(rows.last().is_some_and(|r| r.starts_with("Trusting: ")));
+    rows.truncate(rows.len() - below);
+    (1..=2)
+        .find(|&n| {
+            rows.len() >= n && {
+                let line = rows[rows.len() - n..].join(" ");
+                wants.iter().all(|w| line.split('·').any(|c| normalize(c).eq_ignore_ascii_case(&normalize(w))))
+            }
+        })
+        .map(|n| n + below)
+}
+
+/// ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223 · master#4adc0ef8) 자동 모드 확인 창(순수 · **막기 전용** · 2.1.357 실측 6·12·24·40행) — 서버의 안전 검사가 닿지 않을 때
+/// `Auto mode can't check actions in this session` 을 제목으로 뜬다. 선택지가 없고 Enter = 자동 모드에 머묾 · shift+tab = 편집 자동 수락 모드로 나감 · esc = 이번 일 멈춤.
+/// 꼬리(`enter to stay in auto mode · … · esc to cancel`)는 세 행으로 접히거나 낮은 좌석에서 잘려 믿을 수 없다 → **마지막 가로줄 바로 아래 첫 문단이 제목 그 자체**일 때만
+/// 창이다. 제목을 말하는 답은 입력창 가로줄 위에 있고, 그 창 뒤의 안내 줄·권한 창은 제목 뒤에 글이 더 이어진다. 가로줄 아래에
+/// 입력 표시(`❯`·`›`·`>`)가 있으면 창이 아니다 — 테두리 없는 codex 입력창 위의 답이 `---` 아래에 제목을 적은 꼴(이 창에는 선택지도 입력줄도 없다).
+pub fn auto_check_window(screen: &str) -> bool {
+    let rows: Vec<&str> = screen.lines().map(str::trim).collect();
+    let Some(rule) = rows.iter().rposition(|r| r.chars().count() >= 8 && r.chars().all(|c| c == '─')) else {
+        return false;
+    };
+    let body = &rows[rule + 1..];
+    if body.iter().any(|r| r.starts_with(['❯', '›', '>'])) {
+        return false;
+    }
+    let title: Vec<&str> = body.iter().copied().skip_while(|r| r.is_empty()).take_while(|r| !r.is_empty()).collect();
+    normalize(&title.join(" ")).replace('’', "'") == "Auto mode can't check actions in this session"
 }
 
 /// 공백을 1칸으로 접는다(줄바꿈·들여쓰기 흡수).

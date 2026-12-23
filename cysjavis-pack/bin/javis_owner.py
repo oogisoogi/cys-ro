@@ -196,10 +196,11 @@ def _load_json_for_write(path, default):
 
 
 def _note_skip(event, err):
-    """훅이 원장을 못 읽어 일부를 건너뛴 사실 1줄(사건 원장 · 이것마저 못 쓰면 stderr 만)."""
+    """훅이 원장을 못 읽거나(StateUnreadable) 못 써서(OSError · 1125) 일부를 건너뛴 사실 1줄(사건 원장 · 이것마저 못 쓰면 stderr 만)."""
     print("[owner-desk] 훅 일부 건너뜀(%s): %s" % (event, err), file=sys.stderr)
     try:
-        log_event("hook.skip", event=event, why="state_unreadable", file=os.path.basename(getattr(err, "path", "") or ""))
+        log_event("hook.skip", event=event, why="state_unreadable" if isinstance(err, StateUnreadable) else "state_unwritable",
+                  file=os.path.basename(getattr(err, "path", "") or getattr(err, "filename", "") or ""))
     except Exception:
         pass
 
@@ -857,8 +858,10 @@ def _save_carry(items):
     else:
         try:
             os.unlink(cp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as e:                                # 못 지우면 다음 입력에 같은 이월이 또 실린다 — 그 사실을 남긴다(1125)
+            _note_skip("carry", e)
 
 
 def settle_turn(turn):
@@ -880,7 +883,13 @@ def settle_turn(turn):
         items += [{"k": "removed", "text": x} for x in rms]
     if config(for_write=True)["selfcheck"] and not any(o and (o.startswith("rule.") or o.startswith("todo.")) for o in ops):
         items.append({"k": "second", "text": turn.get("prompt_excerpt", "")})
-    _save_carry(items)
+    # 같은 항목(k·text)은 한 번만 — 아래 「정산함」 을 못 적으면 다음 훅이 다시 정산하므로, 그때 같은 이월이 늘지 않게(1125).
+    #   이미 적은 이월을 되돌리지는 않는다: 그사이 다른 훅이 정산을 끝냈으면 그 이월까지 지운다(codex 1R 9).
+    uniq = []
+    for x in items:
+        if not any((x.get("k"), x.get("text")) == (y.get("k"), y.get("text")) for y in uniq):
+            uniq.append(x)
+    _save_carry(uniq)
     turn["settled"] = True
     _atomic_write(_turn_path(), json.dumps(turn, ensure_ascii=False))
 
@@ -937,7 +946,7 @@ def hook_session(hin):
     if hin.get("source") != "compact":
         try:
             settle_turn(_load_json(_turn_path(), {}))
-        except StateUnreadable as e:                        # 이월을 못 읽음 = 정산만 건너뜀(규칙 싣기는 그대로 · 1124 readerr)
+        except (StateUnreadable, OSError) as e:             # 이월을 못 읽음·표지를 못 씀 = 정산만 건너뜀(규칙 싣기는 그대로 · 1124 readerr · 1125)
             _note_skip("session", e)
     rules = list_rules()
     b = brief()
@@ -961,10 +970,15 @@ def hook_prompt(hin):
     prompt = hin.get("prompt") or ""
     tp = _turn_path()
     state = _load_json_for_write(tp, {})                    # 못 읽으면 새 턴으로 덮지 않음(직전 턴 정산을 잃지 않게)
-    settle_turn(state)                                      # 직전 오너 턴(끊긴 턴 포함) 정산 → 이월
+    settled = True
+    try:
+        settle_turn(state)                                  # 직전 오너 턴(끊긴 턴 포함) 정산 → 이월
+    except OSError as e:                                    # 못 씀(1125) = 앞 턴 표지를 덮지 않고 남긴다(다음 입력이 다시 정산)
+        settled = False
+        _note_skip("prompt", e)
     if not prompt.strip() or is_machine(prompt):
         # 기계 입력 턴은 오너 턴이 아니다 — 앞 오너 턴의 표지가 남아 이 턴 끝에서 대조되지 않게 내린다.
-        if state.get("owner"):
+        if state.get("owner") and settled:
             state["owner"] = False
             _atomic_write(tp, json.dumps(state, ensure_ascii=False))
         return None
@@ -996,14 +1010,24 @@ def hook_prompt(hin):
         out["hookSpecificOutput"]["additionalContext"] += \
             "\n【사흘 넘은 일 %d건 더 — 오늘은 위 것부터 · todo brief】" % (len(asks) - MAX_ASKS)
     shown = set(emitted["carry"])                           # 실린 이월만 소비한다
-    _save_carry([x for i, x in enumerate(carry_items) if i not in shown])
-    bump_phone_reminders(set(emitted["phone"]))             # 실제로 일러 준 폰 알림만 센다
-    mark_phone_told(set(emitted["phone_told"]))
     turn = {"start_ts": time.time(), "owner": True, "brief_due": brief_due, "brief_day": t,
             "carried_saved": [carry_items[i].get("text", "") for i in shown if carry_items[i].get("k") == "saved"],
             "prompt_excerpt": clean(prompt, 300),
             "prompt_sha": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]}
-    _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
+    for f, tag in ((bump_phone_reminders, "phone"), (mark_phone_told, "phone_told")):
+        try:                                                # 실제로 실은 폰 안내만 센다 — 턴 표지와 따로(표지가 거부돼도 안내 상한이 산다 · codex 1R 10)
+            f(set(emitted[tag]))
+        except OSError as e:
+            _note_skip("prompt", e)
+    # 표지를 먼저 적고 그 뒤에 이월을 소비한다(1125). 못 적으면 이월을 소비하지 않고 점검 줄은 그대로 싣는다 — 종전에는 이월을
+    #   지운 뒤 여기서 실패해, 오너에게 다시 알릴 기회와 이 입력의 점검 줄이 함께 사라졌다.
+    if not settled:
+        return out
+    try:
+        _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
+        _save_carry([x for i, x in enumerate(carry_items) if i not in shown])
+    except OSError as e:                                    # 못 적은 뒤는 소비되지 않은 채 남는다(다음 입력에 한 번 더 실림)
+        _note_skip("prompt", e)
     return out
 
 
@@ -1050,7 +1074,12 @@ def hook_stop(hin):
                            % " · ".join("「%s」" % clean(p["message"], ITEM_CAP) for p in mine[:3]))
     if reasons:
         turn["blocks"] = turn.get("blocks", 0) + 1
-    _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
+    try:
+        _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
+    except OSError as e:                                    # 못 적어도 거짓 확인은 막는다(1125) — 다만 횟수를 못 세므로 이미 막혀 이어진 턴이면 보낸다(고리 0)
+        _note_skip("stop", e)
+        if hin.get("stop_hook_active"):
+            return None
     return _block("【owner-desk 대조】" + " / ".join(reasons)) if reasons else None
 
 

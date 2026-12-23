@@ -2126,3 +2126,7 @@ mod b16_fix2;
 // ★(1.1.24 · TICKET=cysr-1124-modalread-1223) Claude Code 2.1.356 새 창 글 — 창 판독의 놓침·헛막음 표(같은 픽스처를 쓰는 자식 모듈).
 #[path = "modal_read_1124_tests.rs"]
 mod modal_read_1124;
+
+// ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 낮은 좌석에서 윗부분이 밀려난 창 — 2.1.357 실제 화면(같은 픽스처를 쓰는 자식 모듈).
+#[path = "modal_tail_1125_tests.rs"]
+mod modal_tail_1125;

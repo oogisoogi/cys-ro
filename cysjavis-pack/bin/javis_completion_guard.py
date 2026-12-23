@@ -518,6 +518,19 @@ def _alert_once(sid, kind, evt_type, fields):
     return True
 
 
+def _sidecar_write(what, write, sid=None):
+    """사이드카 쓰기 — 끝내 실패해도 훅은 죽지 않되 조용히 넘기지 않는다(1.1.25 · TICKET=cysr-1125-modal-tail-1223).
+    반환 = 적혔는가. 실패 = stderr 1줄 + 종류마다 1회 경보(_alert_once 코얼레싱)."""
+    try:
+        write()
+        return True
+    except OSError as e:
+        msg = "[completion-guard] %s 파일을 쓰지 못했다(%s)" % (what, e)
+        print(msg, file=sys.stderr)
+        _alert_once(sid or _DEADLINE_CTX.get("sid"), "unwritable-%s" % what, "agent.error", {"agent": _role(), "summary": msg})
+        return False
+
+
 # ── E2-1(a): claim 생존 판정 — pid 는 보조 신호, 태스크 레코드 상태가 1차 ──────
 def _claim_liveness(claim, claim_p, task_id):
     """(live: bool, why: str) — claim 이 아직 살아 있는가.
@@ -607,8 +620,7 @@ def _silence_note(sid, reason, task_id=None):
                         % (rec["streak"], reason, task_id or "-")})
         if fired:
             rec["alerted_at"] = _now()
-    with contextlib.suppress(OSError):
-        _write_json_atomic(path, rec)
+    _sidecar_write("silence", lambda: _write_json_atomic(path, rec), sid)
     return rec["streak"]
 
 
@@ -646,8 +658,8 @@ def _load_guard_state(task_id):
 
 
 def _save_guard_state(state):
-    with contextlib.suppress(OSError):
-        _write_json_atomic(_guard_state_path(state["task_id"]), state)
+    """못 적으면 이 태스크의 실패 횟수가 다음 Stop 에 안 이어진다 — 판정은 그대로(계속 막음)이고 그 사실만 알린다."""
+    _sidecar_write("guard-state-%s" % state["task_id"], lambda: _write_json_atomic(_guard_state_path(state["task_id"]), state))
 
 
 # ── ctx% 선확인(§2-2 3단 — D5 statusline 체인 단일) ──────────────────────────
@@ -882,8 +894,7 @@ def _budget_record(sid, secs):
     with contextlib.suppress(TypeError, ValueError):
         shard["runs"] = int(shard.get("runs", 0)) + 1
         shard["secs"] = float(shard.get("secs", 0.0)) + float(secs)
-    with contextlib.suppress(OSError):
-        _write_json_atomic(path, shard)
+    _sidecar_write("budget", lambda: _write_json_atomic(path, shard), sid)
 
 
 def budget_state():
@@ -1389,15 +1400,20 @@ def _write_verify_log(task_id, spec, rc, out, verdict):
     body = out or ""
     if len(body.encode("utf-8", errors="replace")) > VERIFY_LOG_MAX:
         body = body[:VERIFY_LOG_MAX] + "\n…[전문 로그 상한 절단]…\n"
-    with contextlib.suppress(OSError):
+    tmp = "%s.tmp.%s" % (path, os.getpid())
+    try:
         os.makedirs(TASKS_DIR, exist_ok=True)
-        tmp = "%s.tmp.%s" % (path, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("# completion-guard verify 전문 로그\n")
             f.write("# ts=%s task=%s verdict=%s exit=%s\n" % (_now(), task_id, verdict, rc))
             f.write("# cmd=%s\n\n" % _spec_cmd_repr(spec))
             f.write(body)
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
+    except OSError as e:                       # 1.1.25: 없는(또는 지난번) 로그를 「전문」 이라고 가리키지 않는다
+        print("[completion-guard] 전문 로그를 쓰지 못했다(%s)" % e, file=sys.stderr)
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        return None
     return path
 
 
@@ -1428,11 +1444,10 @@ def _escalate(task_id, sig, rc, attempt, log_path):
     bundle = {"schema_version": 1, "task": task_id, "sig": sig,
               "verify_out": log_path, "exit": rc, "attempt": attempt,
               "ts": _now(), "request_id": idem}
-    with contextlib.suppress(OSError):
-        _write_json_atomic(_bundle_path(task_id), bundle)  # 로컬 SOT — 전달 실패와 무관(조건 19①)
+    ok = _sidecar_write("esc-bundle-%s" % task_id, lambda: _write_json_atomic(_bundle_path(task_id), bundle))  # 로컬 SOT — 전달 실패와 무관(조건 19①)
     reason = ("completion-guard escalation: task=%s 동일 실패 %d회(sig=%s exit=%s) — "
               "verify 전문 %s · esc-bundle %s"
-              % (task_id, attempt, sig, rc, log_path, _bundle_path(task_id)))
+              % (task_id, attempt, sig, rc, log_path or "쓰지 못함", _bundle_path(task_id) if ok else "쓰지 못함"))
     _wakeup(["enqueue", "--to", "master", "--task", "guard-esc-%s" % task_id,
              "--reason", reason, "--idempotency-key", idem, "--severity", "critical"])
     _wakeup(["drain", "--deliver", "--target", "master"])
@@ -1703,7 +1718,8 @@ def _hook_main():
         "이 블록은 검증 실패이며 인프라 오류가 아님\n"
         % (task_id, attempt, esc_n, _spec_cmd_repr(spec)[:200]))
     sys.stderr.write(_cap_output(res.get("out")) + "\n")
-    sys.stderr.write("전문: %s\n" % log_path)
+    if log_path:
+        sys.stderr.write("전문: %s\n" % log_path)
     sys.stderr.write("검증을 통과시킨 뒤 종료하라 — 검증 명령을 직접 실행해 고쳐라"
                      "(도구 실행 턴은 하네스 블록 카운터를 리셋한다 · D2).\n")
     return EXIT_BLOCK
@@ -1727,11 +1743,13 @@ def _finish_infra(state, sid, detail):
     state["last_verdict"] = "INFRA_ERROR"
     if state["infra_count"] >= 3 and not os.path.isfile(_disarm_path(state["task_id"])):
         state["disarm_reason"] = "infra_count %d회 연속(마지막: %s)" % (state["infra_count"], detail)
-        with contextlib.suppress(OSError):
+        def _mark():
             os.makedirs(TASKS_DIR, exist_ok=True)
             with open(_disarm_path(state["task_id"]), "w", encoding="utf-8") as f:
                 f.write("%s %s\n재무장: master 가 이 마커 파일을 삭제(명시 명령)\n"
                         % (_now(), state["disarm_reason"]))
+        if not _sidecar_write("disarm-%s" % state["task_id"], _mark, sid):
+            state["disarm_reason"] += " · 마커를 쓰지 못함(가드가 다음 Stop 에도 돈다)"
         _emit("agent.error",
               {"agent": _role(),
                "summary": "[completion-guard] task=%s 회로차단기 개방 — guard-disarmed(%s)"

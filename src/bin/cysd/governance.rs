@@ -2570,7 +2570,9 @@ fn check_approvals(
         let mut tail_text: Option<Option<String>> = None; // 첫 tail 패턴에서 한 번만 만든다
         let mut any_match = false;
         // ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 2R ①) 질문 창이면 승인 패턴을 찾지 않는다(카드 0 · 각성 0). 아래 정리와 관문 스캔은 그대로.
-        let question = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
+        //   ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창도 같다 — 답하면 바로 진짜 권한 창이 뜨므로 카드를 남기지 않는다(알림은 아래에서 1회).
+        let auto_check = cys::first_run_gates::auto_check_window(&rows.join("\n"));
+        let question = auto_check || merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
         for p in patterns.iter().filter(|_| !question) {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
@@ -2674,6 +2676,20 @@ fn check_approvals(
                     debounce.retain(|(sid, _), _| *sid != s.id);
                 }
             }
+        }
+        // ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창 = 떠 있는 동안 master 각성 1회(카드 없음 → 「허용」 이 누를 대상도 없음). 창이 사라지면 기록을 지운다.
+        let auto_key = (s.id, "auto-check-window".to_string());
+        if !auto_check {
+            debounce.remove(&auto_key);
+        } else if debounce.insert(auto_key, now).is_none() {
+            enqueue_master_wakeup(
+                daemon,
+                s.id,
+                &format!(
+                    "[승인감지] {agent} {}에 자동 모드 확인 창 대기 — 안전 검사가 서버에 닿지 않아 결정이 필요하다(Enter = 자동 모드에 머묾 · shift+tab = 편집 자동 수락 모드로 나감 · esc = 이번 일 멈춤). read-screen 으로 보고 정하라",
+                    cys::surface_ref(s.id)
+                ),
+            );
         }
         // ─────────────────────────────────────────────────────────────────────
         // ★(U-16) 두 번째 스캐너 — 첫기동 관문. 위 approval 블록과 상태를 공유하지 않는다.
@@ -10114,6 +10130,22 @@ pub(crate) fn is_rule_row(row: &str) -> bool {
     t.chars().count() >= 8 && t.chars().all(|c| c == '─')
 }
 
+/// 한도 창이 시작하는 행(순수 · 1.1.25 · TICKET=cysr-1125-modal-tail-1223) — 이 창은 윗 테두리를 `─` 가 아니라 `▔` 로 그려(2.1.356 실측), 못 알아보면 그 위 본문에
+/// 남은 옛 허락 글까지 창으로 읽는다. ★`▔` 줄 하나만으로는 경계가 아니다(codex 1R 1·2 — 명령 본문·답의 장식선이 그 위 명령을 판독에서 지웠다): 마지막 `▔` 줄
+/// 아래가 **이 창 그대로**(제목 `What do you want to do?` · 번호 선택지만 · 맨 아래 확인 꼬리)일 때만 그 아래 행 번호를 낸다.
+fn limit_panel_start(rows: &[String], marker: &str) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let top = rows.iter().rposition(|r| r.trim().chars().count() >= 8 && r.trim().chars().all(|c| c == '▔'))?;
+    let body: Vec<&str> = rows[top + 1..].iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    let foot = cys::first_run_gates::bottom_hint(&body.join("\n"), &["enter to confirm", "esc to cancel"])?;
+    let (title, choices) = body[..body.len() - foot].split_first()?;
+    let numbered = |r: &&str| cys::readiness::numbered_item_row(r.strip_prefix(marker).unwrap_or(r));
+    (*title == "What do you want to do?" && choices.iter().all(numbered) && choices.iter().any(|r| r.starts_with(marker)))
+        .then_some(top + 1)
+}
+
 /// 승인 대기 화면 판독(순수) — 어댑터 `approval_patterns` 를 화면 **마지막 가로줄 아래 꼬리**에서만
 /// 찾는다. TICKET=dbg-queue-approval.
 ///
@@ -10198,6 +10230,9 @@ pub(crate) fn approval_in_prompt_tail(
 /// 어댑터 승인 패턴의 판독 범위(순수) — 마지막 가로줄 아래, 가로줄이 없으면 커서 행이 번호 선택지일 때만 화면 전량, 아니면 `None`.
 /// 쓰기 직전 술어([`approval_in_prompt_tail`] ⑴)와 데몬 승인 스캔의 `scope:"prompt_tail"` 패턴(`check_approvals`)이 같은 정의를 쓴다.
 pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, marker: &str) -> Option<&'a [String]> {
+    if let Some(start) = limit_panel_start(rows, marker) {
+        return Some(&rows[start..]);
+    }
     match rows.iter().rposition(|r| is_rule_row(r)) {
         Some(last_rule) => Some(&rows[last_rule + 1..]),
         None if rows.get(cursor_row).is_some_and(|r| is_numbered_choice_row(r, marker)) => Some(rows),
@@ -10241,6 +10276,11 @@ fn is_choice_dialog_footer(tail: &[&str]) -> bool {
         || cys::first_run_gates::bottom_hint(&tail.join("\n"), &["enter to select", "esc to cancel"]).is_some()
 }
 
+/// API 키 확인 창의 선택지(2.1.356·357 실측) — 8행 좌석에서는 가로줄이 밀려난다([`is_confirm_dialog`] ⑵).
+/// 낱말이 흔해서(`Yes`) 질문 글이 함께 보일 때만 인정한다(8행 실물에도 남아 있다 · codex 1R 3).
+const API_KEY_CHOICES: [&str; 2] = ["Yes", "No (recommended)"];
+const API_KEY_QUESTION: &str = "Do you want to use this API key?";
+
 /// 「확인」 선택 창이 화면에 있는가(순수 · **막기 전용** · 1.1.24 · TICKET=cysr-1124-modalread-1223) — 꼬리가 `Enter to confirm · Esc to cancel`
 /// (2.1.356 은 소문자)인 창: 한도 창 · 요약 이어받기 창 · API 키 확인 창. 질문 창 서명([`is_choice_dialog_footer`])·관문
 /// 코퍼스·어댑터 패턴 어디에도 없어 「창이면 쓰지 마라」 가 듣지 않았다. 판독 범위 = 마지막 가로줄 아래(없으면 화면 전량).
@@ -10248,11 +10288,16 @@ fn is_choice_dialog_footer(tail: &[&str]) -> bool {
 ///      한다 — 문장 속 인용·대화 기록 보기(맨 아래 = `Showing detailed transcript …`)·한도 대기 상태줄은 아니다. 실측: 사용자
 ///      상태줄(statusLine)을 켜도 창이 떠 있는 동안 꼬리 아래에는 아무것도 그려지지 않는다.
 ///   ⑵ 꼬리 위에 마커로 시작하는 선택 줄이 있어야 한다. 번호 없는 선택 줄(`❯ No (recommended)`)은 가로줄 아래에서만 인정한다 —
-///      가로줄이 없으면 셸 프롬프트(`❯ cat …`)와 갈리지 않는다.
+///      가로줄이 없으면 셸 프롬프트(`❯ cat …`)와 갈리지 않는다. ★1.1.25(TICKET=cysr-1125-modal-tail-1223) 단, 글이 **아는 선택지 그 자체**면
+///      가로줄 없이도 인정한다 — 12행 좌석의 면책 창은 가로줄과 경고 문장이 밀려나 `❯ No, exit` 와 꼬리만 남고(2.1.357 실측), Return 이 좌석을 끝낸다.
 /// 오퍼레이터 집행(D24ⓐ)·승인 스캔은 이 서명을 보지 않는다(그 창에 Esc·Return 을 대신 누르지 않는다).
 fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
     if marker.is_empty() {
         return false;
+    }
+    // ★1.1.25 자동 모드 확인 창 — 선택지는 없지만 Return 이 곧 결정이라 같은 갈래다. 이 자리에 두면 승인 창 관문(710 · `seat_dialog_visible`)도 `seat_approval_pending` 을 거쳐 함께 본다.
+    if cys::first_run_gates::auto_check_window(&rows.join("\n")) {
+        return true;
     }
     let rule = rows.iter().rposition(|r| is_rule_row(r));
     let region: Vec<&str> =
@@ -10262,7 +10307,13 @@ fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
     };
     region[..region.len() - foot].iter().any(|r| {
         r.strip_prefix(marker)
-            .is_some_and(|label| is_numbered_choice_row(r, marker) || (rule.is_some() && !label.trim().is_empty()))
+            .is_some_and(|label| {
+                let label = label.trim();
+                is_numbered_choice_row(r, marker)
+                    || (rule.is_some() && !label.is_empty())
+                    || cys::readiness::MODAL_CHOICE_LABELS.contains(&label)
+                    || (API_KEY_CHOICES.contains(&label) && region.iter().any(|r| r.contains(API_KEY_QUESTION)))
+            })
     })
 }
 
@@ -10278,7 +10329,8 @@ fn is_block_only_confirm(
         return false;
     }
     let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(a, _)| a).unwrap_or_default();
-    let text = rows[rows.iter().rposition(|r| is_rule_row(r)).map_or(0, |i| i + 1)..].join("\n");
+    let start = limit_panel_start(rows, marker).or_else(|| rows.iter().rposition(|r| is_rule_row(r)).map(|i| i + 1));
+    let text = rows[start.unwrap_or(0)..].join("\n");
     !merged_approval_patterns(&adapters.0, &adapters.1, &agent)
         .iter()
         .filter(|p| !approval_pattern_block_only(p))
@@ -10809,9 +10861,9 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
     let near = screen.contents_between(lo, 0, hi, cols).to_lowercase();
     // ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R 항목 1) 선택 창의 꼬리 힌트 줄(`enter to … · esc to cancel`)은 작업 중
     //   어휘가 아니다 — 그 줄을 인용한 답이 입력창 바로 위에 있으면 유휴 좌석이 답이 밀려날 때까지 「작업 중」으로 막혔다. 실제 창은
-    //   앞 축(승인·모달·선택기 행)이 잡는다. gemini 작업 줄(`… (esc to cancel, 12s)`)·한도 대기 상태줄은 힌트 쌍이 아니라 그대로다.
+    //   앞 축(승인·모달·선택기 행)이 잡는다. ★1.1.25(TICKET=cysr-1125-modal-tail-1223) 권한 창 꼬리(`tab to amend · … · esc to cancel`)도 같다. gemini 작업 줄(`… (esc to cancel, 12s)`)·한도 대기 상태줄은 힌트 쌍이 아니라 그대로다.
     let is_dialog_hint = |l: &str| {
-        ["enter to confirm", "enter to select"].iter().any(|h| cys::first_run_gates::bottom_hint(l, &[h, "esc to cancel"]).is_some())
+        ["enter to confirm", "enter to select", "tab to amend"].iter().any(|h| cys::first_run_gates::bottom_hint(l, &[h, "esc to cancel"]).is_some())
     };
     let busy_near_cursor = near.lines().any(|l| PROMPT_BUSY_TOKENS.iter().any(|t| l.contains(t)) && !is_dialog_hint(l));
     let block = if want_block {
@@ -35551,6 +35603,7 @@ mod tests {
             ("near-lower", "enter to confirm · esc to cancel", 0),
             ("far-lower", "enter to confirm · esc to cancel", 4),
             ("far-upper", "Enter to confirm · Esc to cancel", 4),
+            ("near-permission", "tab to amend · esc to cancel", 0), // 1.1.25 · TICKET=cysr-1125-modal-tail-1223
         ] {
             let (daemon, s) = emptydraft_seat(&format!("modalread-reset-{name}"));
             let left = crate::state::test_until_no_pty_output(&s, "modalread reset", || {
@@ -35577,6 +35630,42 @@ mod tests {
             }
         }
         assert!(stuck.is_empty(), "빈 입력창인데 입력 계수가 남았다: {stuck:?}");
+    }
+
+    /// ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 권한 창 안내를 인용한 답이 입력창 바로 위에 남은 좌석 — 유휴다(큐가 나가고 입력 계수도 되돌아온다).
+    /// 종전: `esc to cancel` 이 작업 중 낱말로 읽혀 답이 밀려날 때까지 둘 다 막혔다. 대조 = 진짜 작업 중 줄·한도 대기 줄은 그대로 작업 중이다.
+    #[test]
+    fn modaltail_quoted_permission_footer_is_not_a_working_row() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("modaltail-busy");
+        let mut wrong = Vec::new();
+        for (i, (hint, idle)) in [
+            ("tab to amend · ctrl+x r to report unwanted prompt · esc to cancel", true), // 2.1.356
+            ("tab to amend · esc to cancel", true),                                      // 2.1.357
+            ("Esc to cancel · Tab to amend", true),                                      // 옛 판
+            ("✻ Thinking… (esc to interrupt)", false),
+            ("✻ tab to amend · Working… (esc to interrupt)", false),
+            ("⠧ Working... (esc to cancel, 12s)", false),
+            ("Usage limit reached · continuing automatically at 6am · esc to cancel", false),
+            ("tab to amend 를 보며 기다리는 중 · esc to cancel", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (daemon, s) = wp5_seat(&format!("modaltail-busy-{i}"), "claude");
+            let e = daemon.next_queue_entry("[보고] 본문".into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(e);
+            let quoted = format!("  {hint}");
+            paint_screen(&s, &["● 안내의 뜻:", quoted.as_str(), RULE, "❯ ", RULE, STATUS2], 3, 2, true);
+            quiet_since(&s, 5);
+            let busy = super::observe_prompt(&s, &["❯".to_string()]).busy_near_cursor;
+            tick(&daemon);
+            let sent = s.pending_queue.lock().unwrap().is_empty();
+            if busy == idle || sent != idle {
+                wrong.push(format!("{hint}: 작업 중={busy} · 배달={sent} · 사유 {:?}", blocked_reason(&s)));
+            }
+        }
+        assert!(wrong.is_empty(), "잘못 읽었다:\n{}", wrong.join("\n"));
     }
 
     /// ★r2(codex 1R 항목 2) 지운 틱은 그 좌석의 나머지를 건너뛴다(큐 길과 같은 규칙) — 호출부 모양 핀(같은 틱 안의 enqueue 를 결정론으로

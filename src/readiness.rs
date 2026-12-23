@@ -1268,6 +1268,9 @@ pub fn modal_signature_with_marker(screen: &str, marker: Option<&str>) -> Option
     } else if first_run_gates::bottom_hint(screen, &MODAL_FOOTER).is_some() {
         sig.note("confirm-cancel-footer", flat.len()); // 맨 아래 줄 = 문면의 끝
     }
+    if first_run_gates::auto_check_window(screen) {
+        sig.note("auto-check-window", flat.len()); // 선택지도 확인 푸터도 없는 창(1.1.25)
+    }
 
     (!sig.kinds.is_empty()).then_some(sig)
 }

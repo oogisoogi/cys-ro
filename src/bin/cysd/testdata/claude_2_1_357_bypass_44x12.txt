@@ -1,0 +1,11 @@
+
+  By proceeding, you accept all
+  responsibility for actions taken while
+  running in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  enter to confirm · esc to cancel

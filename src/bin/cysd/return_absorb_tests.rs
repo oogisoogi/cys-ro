@@ -1179,6 +1179,49 @@ fn f2_late_pair_return_does_not_answer_a_confirm_window() {
     }
 }
 
+/// ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223 · master#a96f30c6 · codex 2R 3번) 대화 본문에 옛 허락 창 글이 남아 있고 그 아래 한도 창이 떴다 — 늦은 짝 Return 이
+/// `Stop and wait …` 를 대신 누르지 않는다. 종전: 한도 창의 윗 테두리 `▔` 를 구분선으로 못 알아봐 본문의 옛 글까지 창으로 읽고 「허락 창」 이라며 Return 을 보냈다.
+/// 대조 = 같은 자리의 진짜 허락 창(옛 꼬리 · 위에 `▔` 판이 남은 화면)은 종전대로 Return 이 간다.
+#[test]
+fn f3_late_pair_return_does_not_answer_a_limit_window_under_old_approval_text() {
+    let limit = include_str!("testdata/claude_2_1_356_limit.txt");
+    let with = |old: &[&str]| {
+        let mut l: Vec<&str> = limit.lines().collect();
+        l.splice(12..12 + old.len(), old.iter().copied());
+        l.join("\n")
+    };
+    let panel = "▔".repeat(120);
+    let real = format!("● 앞 창\n{panel}\n  지난 판\n{}\n Bash command\n   ls\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Enter to confirm · Esc to cancel", "─".repeat(120));
+    let screens = [
+        ("question", with(&["● Do you want to proceed?"]), false),
+        ("window", with(&["  Do you want to proceed?", "  ❯ 1. Yes", "    2. No"]), false),
+        ("real-approval", real, true),
+        // 자동 모드 확인 창(master#4adc0ef8) — 선택지가 없고 Return 이 곧 결정이다.
+        ("auto-check", include_str!("testdata/claude_2_1_357_auto_check_120x40.txt").to_string(), false),
+    ];
+    for (i, (name, screen, written)) in screens.into_iter().enumerate() {
+        let fx = fx(&format!("f3-{name}"));
+        let (a, b) = (P + 480 + 2 * i as u32, P + 481 + 2 * i as u32);
+        let t = pane(&fx, "worker-1", a);
+        let x = pane(&fx, "master", b);
+        typing_on(&t);
+        send_fallback(&fx, Some(b), &t, "[보고] 완료");
+        typing_off(&t);
+        t.parser.lock().unwrap().set_size(60, 120);
+        paint_screen(&t, screen.trim());
+        age_ticket(&t, x.id, 5_600);
+        let before = counts(&t);
+        assert_eq!(crate::governance::seat_approval_live(&fx.daemon, &t), written, "{name}: 승인이 살아 있는가");
+        let resp = pair_return(&fx, Some(b), &t);
+        if written {
+            assert_sent(&resp);
+        } else {
+            assert_absorbed(&resp, "pair", "queued");
+            assert_eq!(counts(&t), before, "{name}: 쓰기 0");
+        }
+    }
+}
+
 // ─────── ★B(0.14.42) 교차 소켓 Claimed 키 — 검증 신원이 없을 때만 자기신고 `from` 으로 표를 연다 ───────
 //
 // 설계 B(design-B-final · A2 표 구조 재사용): A2 표는 **검증 신원**(커널 peer pid → 이 데몬의 좌석)만 키로 썼다.

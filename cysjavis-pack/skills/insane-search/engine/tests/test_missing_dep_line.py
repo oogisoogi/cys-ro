@@ -1,0 +1,57 @@
+"""curl_cffi 가 없어 실패하면 까닭과 설치 명령을 한 줄 말하고, 그 밖의 출력·끝 코드는 그대로인가(망 0 · 설치 0).
+
+Run:  python3 engine/tests/test_missing_dep_line.py
+"""
+import contextlib
+import io
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from engine import __main__ as cli  # noqa: E402
+from engine.fetch_chain import Attempt, FetchResult  # noqa: E402
+
+CMD = '-U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml'
+
+
+def _run(avail, *, ok=False, executor="curl_cffi", flags=(), prefix=None):
+    att = Attempt(phase="probe", executor=executor, url="https://example.com/", url_transform="original",
+                  impersonate="safari", referer="self_root")
+    res = FetchResult(ok=ok, content="<p>본문</p>" if ok else "", verdict="weak_ok" if ok else "unknown", trace=[att],
+                      dep_signals={"curl_cffi": {"avail": avail}}, untried_routes=["r"], stop_reason="exhausted")
+    out, err, keep = io.StringIO(), io.StringIO(), (cli.fetch, sys.prefix)
+    cli.fetch, sys.prefix = (lambda *a, **k: res), prefix or sys.base_prefix
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["https://example.com/", *flags])
+    finally:
+        cli.fetch, sys.prefix = keep
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_missing_says_one_line_and_changes_nothing_else():
+    for flags in ((), ("--trace",), ("--json",)):
+        rc, out, err = _run("absent", flags=flags)
+        rc0, out0, err0 = _run("ready_dormant", flags=flags)
+        said = [l for l in err.splitlines(True) if CMD in l]
+        assert len(said) == 1 and "curl_cffi 가 없어" in said[0] and "pip install --user -U" in said[0], (flags, err)
+        assert err.replace(said[0], "") == err0 and CMD not in err0, (flags, err0)
+        assert rc == rc0 == 1 and out.replace('"absent"', '"ready_dormant"') == out0, flags
+
+
+def test_quiet_when_not_the_cause():
+    assert CMD not in _run("absent", ok=True)[2]              # 가져왔으면 말하지 않는다
+    assert CMD not in _run("unknown")[2]                      # 있는지 모르면 단정하지 않는다
+    assert CMD not in _run("absent", executor="safety")[2]    # curl_cffi 까지 가지 않은 실패(막은 주소 등)
+
+
+def test_venv_drops_user_flag():
+    err = _run("absent", prefix=os.path.join(sys.base_prefix, "venv"))[2]
+    assert "pip install -U" in err and "--user" not in err, err
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

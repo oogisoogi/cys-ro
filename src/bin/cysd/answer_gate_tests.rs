@@ -834,3 +834,61 @@ fn r9_r21_the_creator_passes_only_the_boot_trust_dialog() {
     let r = fx.key(me, &t, "Return");
     refused_clean(&fx, &t, &r, "기동이 끝난 좌석");
 }
+
+// ───────────────────────────── 이음매(TICKET=cysr-1125-seamfix-1224) ─────────────────────────────
+
+/// 큐와 관문이 같은 눈으로 창을 본다 — 권유 창(커서 = 입력칸 · 실물 꼴)에서는 둘 다 서고, 창의 안내 줄을 인용한 답에서는 둘 다 지나간다.
+/// 관문 스위치를 끄면 둘 다 1.1.24 의 판독이다.
+#[test]
+fn seam_the_queue_reads_a_dialog_with_the_same_eyes_as_the_gate() {
+    let fx = fx("seam-eyes");
+    let quoted = |foot: &str| CODEX_READY.replace("• I’ll run that exact command.", &format!("• 창 아래에 {foot} 이라고 적혀 있습니다."));
+    let mut bad = Vec::new();
+    for (name, scr, gate, want) in [
+        ("권유 창", CODEX_RECAP.to_string(), "1", true),
+        ("평소 화면", CODEX_READY.to_string(), "1", false),
+        ("안내 줄 인용(옛 대문자)", quoted("Enter to confirm · Esc to cancel"), "1", false),
+        ("안내 줄 인용(새 소문자)", quoted("enter to confirm · esc to cancel"), "1", false),
+        ("권유 창 · 스위치 끔", CODEX_RECAP.to_string(), "0", false),
+        ("안내 줄 인용(옛 대문자) · 스위치 끔", quoted("Enter to confirm · Esc to cancel"), "0", true),
+    ] {
+        let _sw = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
+        let t = fx.seat("worker-1", "codex", T);
+        paint_at(&t, &scr, Some((37, 3)));
+        let queue = crate::governance::queue_modal_blocked_now(&fx.daemon, &t);
+        let eyes = crate::governance::seat_modal_foreground(&t);
+        if queue != want || eyes != want {
+            bad.push(format!("{name}: 큐 {queue} · 관문 {eyes} · 바라는 값 {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 창을 읽는 함수는 하나다 — 데몬 제품 코드에서 옛 판독(`readiness::modal_foreground`)을 바로 부르는 곳은 둘뿐: 그 하나(`obs_modal_foreground`)의 안과,
+/// 마커를 모르는 좌석(`no_marker_gate` · 관측할 입력칸이 없어 그 함수를 못 쓴다). 새 자리가 생기면 붉다 → 그 자리도 `obs_modal_foreground` 를 부르게 고친다.
+#[test]
+fn seam_only_one_reader_calls_the_old_dialog_check() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
+    let mut got = Vec::new();
+    for f in std::fs::read_dir(dir).unwrap() {
+        let f = f.unwrap();
+        let name = f.file_name().into_string().unwrap();
+        if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(f.path()).unwrap().replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
+        let mut owner = String::new();
+        for l in prod.lines() {
+            let head = l.trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+            if let Some(rest) = head.strip_prefix("fn ") {
+                owner = rest.split(['(', '<']).next().unwrap().to_string();
+            }
+            if !l.trim_start().starts_with("//") && l.contains("readiness::modal_foreground(") {
+                got.push(format!("{name}:{owner}"));
+            }
+        }
+    }
+    got.sort();
+    assert_eq!(got, ["governance.rs:no_marker_gate", "governance.rs:obs_modal_foreground"]);
+}

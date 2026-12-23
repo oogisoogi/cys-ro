@@ -11001,7 +11001,7 @@ fn observe_tail(s: &Arc<crate::state::Surface>) -> (u64, bool, u64) {
 ///
 /// 규칙(첫 거부가 사유):
 ///   ① `approval_pending`(관문 feed ∨ 승인 feed) → `approval_pending`
-///   ② `modal_foreground` ∨ `selector_row` → `modal_pending`
+///   ② `modal_foreground`([`obs_modal_foreground`] = 승인 창 관문과 같은 판독) ∨ `selector_row` → `modal_pending`
 ///   ③ `busy_near_cursor` → `busy` (스피너가 화면에 남아 있으면 출력이 멎었어도 턴 중)
 ///   ④ `!alt_screen` → 종전 4축 AND([`prompt_boundary_verdict`] · 핀 불변) — 마커 보임 ∧ 입력줄
 ///      비어 있음. 출력 quiet 는 요구하지 않는다(B1 — 벤더 문서상 처리 중 제출은 큐잉).
@@ -11272,7 +11272,9 @@ fn prompt_gate_input_with_approval(
         input,
         alt_screen,
         approval_pending,
-        modal_foreground: cys::readiness::modal_foreground(&obs.screen, Some(marker)).is_some(),
+        // ★1.1.25(TICKET=cysr-1125-seamfix-1224) 승인 창 관문과 **같은 판독** — 종전엔 옛 판독을 바로 불러, 관문이 막는 codex 권유 창 위로 큐가 글과 Return 을 넣었고
+        //   관문이 지나가게 하는 「안내 줄을 인용한 답」 에서는 큐만 섰다.
+        modal_foreground: obs_modal_foreground(obs),
         selector_row: obs.selector_row,
         busy_near_cursor: obs.busy_near_cursor,
         // ★(0.14.31 · 리뷰 R1(R6회차) · claude 적대) **엄격판**이다(관대판 아님). vt100 화면은 후행
@@ -16535,7 +16537,7 @@ fn maybe_reset_stale_pending_input(
         //   부재). claude 는 두 값이 같아 거동 불변.
         // ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R 항목 1) 화면 전체 서명이 아니라 **전경** 판독(큐 배달 게이트 ②와 같은 술어)으로 본다 —
         //   창 안내를 설명한 답이 위에 보이는 것만으로 빈 입력창의 계수 되돌리기가 막혀 큐가 멈췄다.
-        && cys::readiness::modal_foreground(&obs.screen, Some(marker)).is_none();
+        && !obs_modal_foreground(obs);
     let mut slot = s.pending_input_stale.lock().unwrap();
     if !contradiction {
         *slot = None;
@@ -38205,6 +38207,15 @@ impl Drop for HKnobGuard {
 #[cfg(test)]
 pub(crate) fn scan_approvals_once(daemon: &Arc<Daemon>, debounce: &mut HashMap<(u64, String), f64>) {
     check_approvals(daemon, debounce, &mut ScanCaches::default());
+}
+
+/// 시험용 — 큐 배달 게이트가 지금 이 좌석을 「창이 떠 있음」 으로 막는가(틱과 같은 조립 · 같은 판정).
+#[cfg(test)]
+pub(crate) fn queue_modal_blocked_now(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> bool {
+    let (markers, placeholder) = surface_prompt_marker(s, &load_adapter_defs()).expect("마커 좌석");
+    let obs = observe_prompt(s, &markers);
+    let input = prompt_gate_input(daemon, s, obs.marker.as_str(), placeholder.as_deref(), &obs);
+    prompt_gate_verdict(&input) == PromptGate::Blocked(BLOCKED_MODAL)
 }
 
 /// 검체 공용(H 생산자 검체들이 함께 쓴다) — 좌석 화면을 **이 문면**으로 다시 그린다. 커서는 문면 끝에 남는다

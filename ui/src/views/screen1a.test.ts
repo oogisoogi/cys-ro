@@ -253,6 +253,31 @@ describe("screen1a 가로채기", () => {
     expect(sent(sim)).toEqual([]);
   });
 
+  it("앱을 켠 뒤 다른 길(파일 · 뒷날의 단축키·메뉴)로 깃발을 켜도 = 쓰는 중이면 다음 조회에, 아니면 다음 「화면:」 말에 알아챔", async () => {
+    const sim = new Sim();
+    let on = false;
+    const log: string[] = [];
+    const p: ScreenPort = { enabled: async () => on, run: async (t) => (log.push(t), { kind: "done", line: "넣었어요" }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };
+    (sim.deps as { screen1a?: ScreenPort }).screen1a = p;
+    await ready(sim);
+    sim.core.setDraft("화면: 하나");
+    await sim.flush();
+    on = true;
+    await polls(sim, 1);
+    sim.core.submitInput("화면: 하나", false);
+    await sim.flush();
+    on = false;
+    await polls(sim, 1);
+    on = true;
+    sim.core.setDraft("");
+    sim.core.setDraft("화면: 둘");
+    await sim.flush();
+    sim.core.submitInput("화면: 둘", false);
+    await sim.flush();
+    expect(log).toEqual(["화면: 하나", "화면: 둘"]);
+    expect(sent(sim)).toEqual([]);
+  });
+
   it("깃발 물음에 답이 없으면 = 기다리다 마스터에게(말이 사라지지 않음)", async () => {
     const sim = new Sim();
     const p: ScreenPort = { enabled: () => new Promise(() => {}), run: async () => ({ kind: "stop", line: "x" }), confirm: async () => ({ kind: "stop", line: "x" }), stop: async () => {} };

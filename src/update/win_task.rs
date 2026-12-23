@@ -1122,6 +1122,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// (붉은 시험 · TICKET=cysr-1125-winpriv-1224) 기록 파일은 보통 권한 프로세스도 쓴다 — 거짓 기록이 권한을 올리면 안 된다.
+    #[test]
+    fn winpriv_red_forged_record_does_not_raise() {
+        let d = d3_dir("forged");
+        let kept = d.join(KEPT_RUN_LEVEL);
+        std::fs::write(&kept, RUN_LEVEL_HIGHEST).unwrap(); // 관리자 작업이 있던 적 없는 기기
+        assert_eq!(kept_run_level(&kept), RUN_LEVEL_LEAST);
+    }
+
+    /// (붉은 시험) 멈춘 채 죽은 뒤 보통 권한 앱이 먼저 등록해도, 뒤이은 관리자 복구기가 관리자 권한을 되찾는다.
+    #[test]
+    fn winpriv_red_plain_app_first_then_elevated_recovery() {
+        let d = d3_dir("race");
+        let kept = d.join(KEPT_RUN_LEVEL);
+        let xml = |l: &str| format!("<RunLevel>{l}</RunLevel>");
+        let mut task = Some(xml(RUN_LEVEL_HIGHEST));
+        keep_run_level(&kept, &Ok(task.take())).unwrap();
+        for admin in [false, true] {
+            // = cys.rs `daemon install` 의 윈 갈래
+            let want = match task.as_deref() { None => kept_run_level(&kept), Some(x) => run_level_of(x).unwrap() };
+            register_or_lower(want, task.is_none(), |l| {
+                if l == RUN_LEVEL_HIGHEST && !admin { return Err("거부".into()) }
+                task = Some(xml(l));
+                Ok(())
+            }).unwrap();
+            let _ = std::fs::remove_file(&kept);
+        }
+        assert_eq!(run_level_of(task.as_deref().unwrap()), Some(RUN_LEVEL_HIGHEST));
+    }
+
+    /// (붉은 시험) 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다 — 등록이 기록을 본다.
+    #[test]
+    fn winpriv_red_runner_reads_the_record_when_the_task_is_gone() {
+        let me = include_str!("win_task.rs");
+        let com = &me[me.find("mod com {").unwrap()..];
+        let rv = &com[com.find("pub fn register_and_verify(").unwrap()..];
+        assert!(rv[..rv.find("install_at(").unwrap()].contains("kept_run_level"));
+    }
+
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · codex 1R blocking) RunLevel 요소 판독 · 질의 실패 ≠ 작업 없음.
     #[test]
     fn debt_d_run_level_is_read_as_an_element_and_query_failure_is_not_absence() {

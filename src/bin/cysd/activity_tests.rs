@@ -1315,6 +1315,37 @@ fn claude_permission_and_question_panels_are_waiting_for_input() {
     assert_eq!(prod(Family::Claude, &q, 80), Sample::Decision(DecisionKind::Question));
 }
 
+/// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) claude 2.1.356 footers (measured): lower case, new order. The write dialog has no
+/// `Do you want to proceed?` row, so its footer is the only evidence. Control: an idle frame whose body quotes the footers mid-row.
+#[test]
+fn claude_2_1_356_panels_are_waiting_for_input() {
+    let write = frame_of(
+        &[(16, " Do you want to create probe_new.txt?"), (17, " ❯ 1. Yes"), (19, "   3. No"), (21, " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel")],
+        (17, 1),
+        "✳ Claude Code",
+    );
+    assert_eq!(prod(Family::Claude, &write, 120), Sample::Decision(DecisionKind::Permission));
+    let q = frame_of(&[(11, "  Which color?"), (12, "  ❯ 1. Red"), (14, "    2. Blue"), (18, "  ↑/↓ to navigate · enter to select · esc to cancel")], (12, 2), "✳ Claude Code");
+    assert_eq!(prod(Family::Claude, &q, 120), Sample::Decision(DecisionKind::Question));
+    let quoted = frame_of(
+        &[(3, "  꼬리는 enter to select · esc to cancel 이다"), (4, "  tab to amend · esc to cancel 도 있다"), (5, RULE), (6, "❯"), (7, RULE), (8, "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents")],
+        (6, 2),
+        "✳ Claude Code",
+    );
+    assert_eq!(prod(Family::Claude, &quoted, 120), Sample::Idle);
+}
+
+/// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R item 3) an answer whose last rows are the new footers verbatim, right above an intact composer:
+/// idle stays idle and a working seat stays working (it was `Decision` / `Conflict`).
+#[test]
+fn claude_2_1_356_footer_quoted_above_the_composer_is_body_text() {
+    for hint in ["  ↑/↓ to navigate · enter to select · esc to cancel", "  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"] {
+        let rows = |title: &str| frame_of(&[(4, "● 질문 창의 안내:"), (5, hint), (6, RULE), (7, "❯"), (8, RULE)], (7, 2), title);
+        assert_eq!(prod(Family::Claude, &rows("✳ Claude Code"), 120), Sample::Idle, "{hint}");
+        assert!(matches!(prod(Family::Claude, &rows("◐ Claude Code"), 120), Sample::Active { .. }), "{hint}");
+    }
+}
+
 /// U4-1 on the real grammar: a working title over a frame whose composer is mid-redraw (rule row not yet
 /// painted) is an incomplete frame — transient, not a contradiction.
 #[test]

@@ -499,6 +499,11 @@ fn gate_block_left_behind(g: &Gate, screen: &str, marker: Option<&str>) -> bool 
     }
     // 축 ② — 관문 블록의 끝 = 이 화면에서 관측된 needle·위젯 문면 중 **가장 뒤**의 끝 위치.
     let mut block_end: Option<usize> = None;
+    // ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 이 관문의 꼬리가 화면 맨 아래 힌트 줄이면 창이 떠 있는 것이다(소문자 꼴은 아래의
+    //   글자 그대로 찾기에 안 걸려 블록 끝이 앞당겨진다 — 식별 [`Gate::matches`] 와 같은 재료로 먼저 막는다).
+    if g.widget.iter().any(|w| first_run_gates::bottom_hint(screen, &[w]).is_some()) {
+        return false;
+    }
     for s in g.needles.iter().chain(g.widget.iter()) {
         let f = first_run_gates::flatten(s);
         if f.is_empty() {
@@ -586,7 +591,8 @@ pub fn idle_quiet_from(quiet_secs: Option<f64>) -> Option<bool> {
         .map(|q| q >= BOOT_VALVE_QUIET_SECS)
 }
 
-/// 확인/취소 푸터 — 두 조각이 **모두** 있어야 한다(AND · 코퍼스 `widget` 의 부분집합).
+/// 확인/취소 푸터 — 두 조각이 **모두** 있어야 한다(AND · 코퍼스 `widget` 의 부분집합). claude 2.1.356 의 소문자 꼴은 화면
+/// **맨 아래 힌트 줄**일 때만 푸터다([`first_run_gates::bottom_hint`] · ★1.1.24 · TICKET=cysr-1124-modalread-1223).
 pub const MODAL_FOOTER: [&str; 2] = ["Enter to confirm", "Esc to cancel"];
 /// 종료 선택지 라벨 — 커서가 이 위에 있으면 Return 한 발이 좌석을 죽인다(면책 창의 기본 포커스).
 pub const MODAL_EXIT_LABEL: &str = "No, exit";
@@ -1159,7 +1165,8 @@ fn clipped_choice_cursor(
 ///
 /// 규칙(하나라도 걸리면 `Some`):
 ///   ⓐ `cursor-on-exit`        — `❯` 뒤(선택 번호 `N.` 이 있어도 좋다)에 `No, exit`.
-///   ⓑ `confirm-cancel-footer` — 평탄화 화면에 `Enter to confirm` ∧ `Esc to cancel`.
+///   ⓑ `confirm-cancel-footer` — 평탄화 화면에 `Enter to confirm` ∧ `Esc to cancel`. 소문자 꼴은
+///                               화면 맨 아래 힌트 줄일 때만(그 글을 설명한 답 본문은 서명이 아니다).
 ///   ⓒ `choice-row`            — `N.` 바로 뒤에 선택지 라벨([`MODAL_CHOICE_LABELS`]) · `N` 앞은
 ///                               경계(문두·공백·`❯`)여야 한다(에코·본문 안의 우연한 `2.` 배제).
 ///   ⓓ `cursor-on-numbered-item` — `❯ N.`(뒤가 공백/문말) — 선택기의 커서 행 그 자체. 잘린
@@ -1258,6 +1265,8 @@ pub fn modal_signature_with_marker(screen: &str, marker: Option<&str>) -> Option
         .collect();
     if footer_ends.len() == MODAL_FOOTER.len() {
         sig.note("confirm-cancel-footer", footer_ends.into_iter().max().unwrap_or(0));
+    } else if first_run_gates::bottom_hint(screen, &MODAL_FOOTER).is_some() {
+        sig.note("confirm-cancel-footer", flat.len()); // 맨 아래 줄 = 문면의 끝
     }
 
     (!sig.kinds.is_empty()).then_some(sig)
@@ -4913,7 +4922,7 @@ mod tests {
             //   `Enter to confirm` ∧ `Esc to cancel` 푸터가 전경이라 모달이다.
             let expect_modal = matches!(
                 id,
-                "audit-log-line" | "live-permission-prompt" | "custom-api-key-modal-2.1.261"
+                "audit-log-line" | "live-permission-prompt" | "custom-api-key-modal-2.1.261" | "custom-api-key-modal-2.1.356"
             );
             assert_eq!(
                 modal_signature(screen).is_some(),
@@ -5699,6 +5708,46 @@ mod tests {
         assert!(MODAL_CHOICE_LABELS.contains(&MODAL_EXIT_LABEL));
     }
 
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 확인/취소 푸터는 대소문자를 가리지 않는다 — claude 2.1.356 은
+    /// `enter to confirm · esc to cancel` 로 그린다. 번호도 아는 라벨도 없는 창(API 키 확인)은 이 푸터가 유일한 그물이다.
+    /// 대조: 반쪽 푸터(gemini 작업 중 `esc to cancel` · 한도 대기 상태줄)는 서명이 아니고, 본문 인용은 빈 입력창이 아래에 있으면 전경이 아니다.
+    #[test]
+    fn modal_footer_reads_both_letter_cases_and_ignores_half_or_quoted_footers() {
+        for screen in [first_run_gates::fixtures::CUSTOM_API_KEY_MODAL_2_1_261, first_run_gates::fixtures::CUSTOM_API_KEY_MODAL_2_1_356] {
+            let sig = modal_foreground(screen, Some("❯")).expect("API 키 창을 창으로 못 읽었다");
+            assert!(sig.kinds.contains(&"confirm-cancel-footer"), "{:?}", sig.kinds);
+        }
+        let rule = "─".repeat(60);
+        let idle = format!("{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n");
+        for half in ["⠧ Working... (esc to cancel, 12s)", "Usage limit reached · continuing automatically at 6am · esc to cancel"] {
+            assert_eq!(modal_signature(&format!("{half}\n{idle}")), None, "{half}");
+        }
+        for foot in ["Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel"] {
+            let quoted = format!("● 그 창 꼬리는 이렇다\n  {foot}\n\n{idle}");
+            assert_eq!(modal_foreground(&quoted, Some("❯")), None, "본문 인용을 전경 창으로 읽었다: {foot}");
+        }
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R 항목 2) 창 안내를 **설명한 답**이 마지막 대화인 세션을 복원해도 부팅이 멈추지 않는다 — 새 소문자 꼬리는
+    /// 입력창 위 본문에 있으면 서명이 아니다(claude·codex·agy). 대조: 실제 창(API 키 · 한도 · 신뢰)은 부팅에서 그대로 보류다.
+    #[test]
+    fn boot_is_not_held_by_an_answer_that_quotes_the_new_footer() {
+        let gates = first_run_gates::builtin();
+        for (&(agent, below), marker) in first_run_gates::fixtures::IDLE_INPUT_BOXES.iter().zip(["❯", "›", ">"]) {
+            for hint in ["enter to confirm · esc to cancel", "Trust this folder? 뒤에\n  enter to confirm · esc to cancel"] {
+                let screen = format!("● 창 안내의 뜻:\n  {hint}\n{below}");
+                let mut o = boot_all_open(&screen, &gates);
+                o.marker = Some(marker);
+                assert!(judge(&o).is_ready(), "{agent}: 답변 본문 때문에 부팅이 보류됐다: {:?}", judge(&o));
+                assert_eq!(modal_signature(&screen), None, "{agent}: 마커 없는 서명");
+            }
+        }
+        let limit = "▔▔▔▔▔▔▔▔▔▔▔▔\n  What do you want to do?\n\n  ❯ 1. Stop and wait for limit to reset\n\n  enter to confirm · esc to cancel\n";
+        for window in [first_run_gates::fixtures::CUSTOM_API_KEY_MODAL_2_1_356, first_run_gates::fixtures::FOLDER_TRUST_2_1_356, limit] {
+            assert!(!judge(&boot_all_open(window, &gates)).is_ready(), "실제 창인데 부팅이 통과했다:\n{window}");
+        }
+    }
+
     #[test]
     fn idle_quiet_from_folds_missing_and_non_finite_to_unobserved() {
         assert_eq!(idle_quiet_from(None), None);
@@ -5725,7 +5774,7 @@ mod tests {
                 // ★(0.14.31 · WP-1 H-2) 실측 벤더 모달(2.1.261 커스텀 API 키 확인창)은 코퍼스 밖이지만
                 //   `Enter to confirm` ∧ `Esc to cancel` 푸터가 전경이라 H-1 의 모달 축이 보류한다 —
                 //   그 보류가 곧 "코퍼스에 없는 새 관문에 Return 이 나가지 않는다" 의 실측 증거다.
-                "live-permission-prompt" | "audit-log-line" | "custom-api-key-modal-2.1.261" => assert!(
+                "live-permission-prompt" | "audit-log-line" | "custom-api-key-modal-2.1.261" | "custom-api-key-modal-2.1.356" => assert!(
                     held_as(&v, MODAL_UNKNOWN_ID),
                     "{id}: 모달 어휘가 전경인데 보류가 아니다: {v:?}"
                 ),

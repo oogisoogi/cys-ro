@@ -17875,6 +17875,48 @@ fn apply_resume_suffix(cmd: &mut String, resolved: Option<&str>) -> bool {
     !suffix.trim().is_empty()
 }
 
+/// 이어받는 대화에서 사용자가 마지막으로 고른 승인 방식(TICKET=guard-kill-1223) — 대화 기록의 `permissionMode`. 읽지 못하면 `None`.
+/// `plan` 은 건너뛰고 그 앞의 방식을 읽는다: 계획 모드는 잠깐 거치는 상태이고, 자동 승인 좌석이 계획 중에 꺼졌다고 수동 승인으로 떨어지면 안 된다.
+/// 기록은 수백 MB 일 수 있어 끝에서부터 넓혀 읽는다(잘린 첫 줄은 JSON 이 아니라 걸러진다).
+fn resumed_permission_mode(jsonl: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(jsonl).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut span = 4u64 << 20;
+    loop {
+        let from = len.saturating_sub(span);
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let mut buf = Vec::new();
+        Read::take(&mut f, len - from).read_to_end(&mut buf).ok()?;
+        let found = String::from_utf8_lossy(&buf).lines().rev().filter(|l| l.contains("\"permissionMode\"")).find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            if v["isSidechain"].as_bool() == Some(true) || !matches!(v["type"].as_str(), Some("permission-mode" | "user")) {
+                return None;
+            }
+            v["permissionMode"].as_str().filter(|m| *m != "plan").map(String::from)
+        });
+        if found.is_some() || from == 0 {
+            return found;
+        }
+        span = span.saturating_mul(8);
+    }
+}
+
+/// 재기동 줄의 자동 승인 인자를 그 대화의 방식으로 바꾼다 — 어댑터 cmd 가 늘 `--dangerously-skip-permissions` 라, 사용자가 수동 승인으로 둔
+/// 좌석이 앱·데몬 재시작 뒤 자동 승인으로 떴다(권한 상승). **줄이기만 한다**: 인자가 없으면(사용자가 어댑터를 바꾼 경우) 손대지 않고,
+/// 아는 방식이 아니거나 기록을 못 읽으면 종전 그대로다. 값은 아래 목록의 글자만 셸 줄에 실린다.
+fn apply_resumed_permission_mode(cmd: &mut String, session_id: Option<&str>, config_dir: Option<&str>, cwd: Option<&str>) {
+    const BYPASS: &str = "--dangerously-skip-permissions";
+    let Some(id) = session_id.filter(|_| cmd.split(' ').any(|t| t == BYPASS)) else { return };
+    let cfg = config_dir.map(String::from).unwrap_or_else(cys::resolve_claude_config_dir);
+    let comp = cys::claude_project_component(cwd.unwrap_or(""));
+    let mode = resumed_permission_mode(std::path::Path::new(&format!("{cfg}/projects/{comp}/{id}.jsonl")));
+    let Some(mode) = mode.filter(|m| matches!(m.as_str(), "default" | "manual" | "acceptEdits" | "auto" | "dontAsk")) else { return };
+    let kept = format!("--permission-mode {mode}");
+    *cmd = cmd.split(' ').map(|t| if t == BYPASS { kept.as_str() } else { t }).collect::<Vec<_>>().join(" ");
+    eprintln!("[launch-agent] 승인 방식 유지: 이 대화는 `{mode}` 로 쓰던 것이라 자동 승인 인자를 붙이지 않는다");
+}
+
 /// ★(0.14.31 · F-1) 기동 디렉티브 선택의 **단일 함수** — 근거는 의도(`resume` 요청)가 아니라 사실
 /// (`effective_resume` = 접미가 실제로 붙었는가)이다.
 ///
@@ -18644,6 +18686,9 @@ fn boot_agent_on_surface(
             //   `apply_resume_suffix` 는 왼쪽이라 항상 실행된다(문자열 부착은 무조건 · 하위호환).
             effective_resume = apply_resume_suffix(&mut cmd, resolved.as_deref())
                 && resume_suffix_is_precise(agent, arg, session_id);
+            if effective_resume {
+                apply_resumed_permission_mode(&mut cmd, session_id, config_dir, cwd);
+            }
         }
     }
     // ★v116-seat N-4: effort 는 명령줄 인자가 아니라 좌석 env(CLAUDE_CODE_EFFORT_LEVEL)로 싣는다 —
@@ -34478,6 +34523,55 @@ mod cli_stack_budget_tests {
 #[cfg(test)]
 mod tests {
     // ★316 VERIFY D-1(master#426f265d · TICKET=cysr-1124-integ1-1217): 접미 없는 기동도 증거 줄을 낸다(잇는 기동 Return 이 우선).
+    #[test]
+    fn resumed_seat_keeps_the_permission_mode_the_user_chose() {
+        // TICKET=guard-kill-1223: 수동 승인 좌석이 재시작 뒤 `--dangerously-skip-permissions` 로 되살아났다.
+        let dir = std::env::temp_dir().join(format!("cys-pmode-{}", std::process::id()));
+        let cwd = "/w/seat";
+        let pd = dir.join("projects").join(cys::claude_project_component(cwd));
+        std::fs::create_dir_all(&pd).unwrap();
+        let cfg = dir.to_string_lossy().to_string();
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\",\"sessionId\":\"s\"}}\n");
+        let user = |m: &str| format!("{{\"type\":\"user\",\"permissionMode\":\"{m}\",\"message\":{{}}}}\n");
+        let base = "claude --dangerously-skip-permissions --resume s";
+        let run = |body: String, cmd: &str| {
+            std::fs::write(pd.join("s.jsonl"), body).unwrap();
+            let mut c = cmd.to_string();
+            apply_resumed_permission_mode(&mut c, Some("s"), Some(&cfg), Some(cwd));
+            c
+        };
+        let kept = |m: &str| format!("claude --permission-mode {m} --resume s");
+        assert_eq!(run(user("default"), base), kept("default"), "처음부터 수동 승인");
+        assert_eq!(run(user("bypassPermissions") + &pm("default"), base), kept("default"), "쓰다가 수동으로 바꿈");
+        for m in ["auto", "acceptEdits", "dontAsk"] {
+            assert_eq!(run(pm(m), base), kept(m));
+        }
+        // 대조: 자동 승인은 그대로 · 마지막으로 고른 것이 이긴다 · 계획 모드는 그 앞의 방식
+        assert_eq!(run(pm("bypassPermissions"), base), base);
+        assert_eq!(run(pm("default") + &pm("bypassPermissions"), base), base, "다시 자동으로 돌린 좌석");
+        assert_eq!(run(pm("bypassPermissions") + &pm("plan"), base), base, "자동 승인 좌석이 계획 중에 꺼짐");
+        assert_eq!(run(pm("default") + &pm("plan"), base), kept("default"));
+        // 하위 에이전트 줄·글 속 인용·모르는 값·기록 없음은 바꾸지 않는다
+        let side = "{\"type\":\"user\",\"isSidechain\":true,\"permissionMode\":\"default\"}\n";
+        let quoted = "{\"type\":\"user\",\"message\":\"{\\\"permissionMode\\\":\\\"default\\\"}\"}\n";
+        assert_eq!(run(pm("bypassPermissions") + side + quoted, base), base);
+        assert_eq!(run(pm("default; rm -rf x"), base), base, "모르는 값은 셸 줄에 싣지 않는다");
+        assert_eq!(run(String::new(), base), base);
+        let mut c = base.to_string();
+        apply_resumed_permission_mode(&mut c, Some("없음"), Some(&cfg), Some(cwd));
+        assert_eq!(c, base);
+        // 줄이기만 한다: 사용자가 자동 승인 인자를 뺀 어댑터에는 아무것도 더하지 않는다
+        assert_eq!(run(pm("bypassPermissions"), "claude --resume s"), "claude --resume s");
+        // 큰 기록: 방식이 끝 4MB 밖에 있어도 찾는다(잘린 줄은 건너뜀)
+        let filler = format!("{{\"type\":\"assistant\",\"x\":\"{}\"}}\n", "가".repeat(3000));
+        assert_eq!(run(pm("default") + &filler.repeat(700), base), kept("default"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 배선: 되살리는 모든 길(restore · node-recover · launch-agent)이 지나는 한 곳에서, 이어받기가 실제로 붙었을 때만
+        let body = refl_fn_body(include_str!("cys.rs"), "boot_agent_on_surface");
+        let at = body.find("apply_resumed_permission_mode(&mut cmd").expect("승인 방식 유지 배선 소실");
+        assert!(body[..at].trim_end().ends_with("if effective_resume {") && at < body.find("render_launch(&cmd").unwrap());
+    }
+
     #[test]
     fn restore_launch_evidence_marks_fresh_launch_and_prefers_resumed_return() {
         assert_eq!(restore_launch_evidence("worker", 7, true, false).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));

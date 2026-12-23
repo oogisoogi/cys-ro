@@ -69,9 +69,9 @@ export function nextSeat(xs: readonly SeatRef[], prev: number): { seat: SeatRef;
 type RateRow = { label: string; usedPct: number; resetsAt: number | null; old?: boolean; dead?: boolean; ageSecs?: number; noSource?: boolean };
 /** (TICKET=cysr-1122-ui-board-1202 D⑥ · master#23378bed) 「이 기기에 사용량 원천 없음」 약속 코드 — ⑤ win 좌석(cysd accounts)이 claude 행에 단다. */
 export const NO_SOURCE_CODE = "oauth_no_source";
-/** (D⑥) 툴팁 까닭 한 줄(속말 = 여기만 · 줄 글은 「원천 없음」). */
-const NO_SOURCE_NOTE = "이 컴퓨터에서는 사용량을 읽어 올 곳이 없어요(사용량 숫자는 맥 키체인에서만 읽습니다)";
-/** (D⑥) 「원천 없음」으로 그릴 행 — 코드가 있고 숫자가 없을 때만(죽은 창). 숫자가 보이는 행은 값이 이긴다. */
+/** (D⑥ → 1.1.25 · master#1e466da4) 툴팁 까닭 한 줄 — 맥 밖에서도 클로드가 답하면 상태줄로 새 숫자가 들어온다. */
+const NO_SOURCE_NOTE = "지난 숫자는 지난 기간의 것이에요. 클로드가 한 번 답하면 새 숫자로 바뀌어요";
+/** (D⑥) 위 말을 붙일 행 — 코드가 있고 숫자가 없을 때만(죽은 창). 숫자가 보이는 행은 값이 이긴다. */
 const noSrc = (r: RateRow): boolean => r.noSource === true && r.dead === true;
 /** (J · 11-26 윈 제보 「claude 86% · 금 06:00」 = 51시간 전 값이 표시 없이 붉게) 상황판·대화 머리 한도 줄의 「오래됨」 판정 —
  *  펼침 사용량 칸(usagebar freshness)과 **같은 30분 선**(wsusage 의 120초 stale 를 쓰면 가끔만 보고하는 계정이 수 분마다 깜빡인다) +
@@ -114,7 +114,7 @@ export function limitLine(rows: readonly RateRow[], _nowSecs: number): string | 
   const top = top7d(rows);
   if (!top) return null;
   // (J) 오래된 값 = 초기화 시각 대신 「오래됨」(시각·나이 = 툴팁) — 216px 에 같은 너비로 든다.
-  if (top.old) return noSrc(top) ? "원천 없음" : `${railPct(top)} · 오래됨`; // (D⑥) 원천 없음 = 숫자 없는 까닭이 「오래됨」이 아니다
+  if (top.old) return `${railPct(top)} · 오래됨`;
   const pct = `${Math.round(top.usedPct)}%`;
   if (top.resetsAt == null || !Number.isFinite(top.resetsAt)) return pct;
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화`;
@@ -164,10 +164,10 @@ export interface AcctLimitRow {
   /** (A) 그 계정에 5h 창 관측이 없으면 참 — 상황판 툴팁에 FIVE_HOUR_ABSENT_NOTE 한 줄(그리지는 않는다). */
   no5h: boolean;
   /** (TICKET=cysr-sidebar-a-plus-1208) 간결 화면 사용량 표 칸 — line 을 만드는 같은 자리에서 나눠 준다(표가 글을 다시 쪼개지 않게).
-   *  week = 「78%」(오래됨이면 값만 · 원천 없음이면 「원천 없음」) · reset = 「금 06:00」 · 오래됨이면 「오래됨」 · 모르면 「」. */
+   *  week = 「78%」(오래됨이면 값만) · reset = 「금 06:00」 · 오래됨이면 「오래됨」 · 모르면 「」. */
   week: string;
   reset: string;
-  /** (codex 1R ②) 7일 값이 오래됨(원천 없음은 아님) — 표는 그 칸 안에 「오래됨」을 붙이고 그 칸만 흐린다. */
+  /** (codex 1R ②) 7일 값이 오래됨 — 표는 그 칸 안에 「오래됨」을 붙이고 그 칸만 흐린다. */
   weekOld: boolean;
   /** 모델 게이지 값이 오래됨 — 같은 규칙(칸별). */
   scopedOld: boolean;
@@ -218,10 +218,10 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
     seen.set(base, n);
     const name = n === 1 ? base : `${base} ${n}`;
     const pct = Math.round(r.usedPct);
-    const line = r.old ? (noSrc(r) ? "원천 없음" : `${railPct(r)} · 오래됨`) : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
+    const line = r.old ? `${railPct(r)} · 오래됨` : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? `${pct}%` : `${pct}% · ${resetDayTime(r.resetsAt)}`;
     // (codex 1R ②) 오래된 값의 「오래됨」은 초기화 칸이 아니라 값 칸 안에(weekOld) — 초기화 칸은 좁으면 숨는다.
     const reset = r.old ? "" : r.resetsAt == null || !Number.isFinite(r.resetsAt) ? "" : resetDayTime(r.resetsAt);
-    const week = r.old ? (noSrc(r) ? "원천 없음" : railPct(r)) : `${pct}%`;
+    const week = r.old ? railPct(r) : `${pct}%`;
     const sg = scopedBest.get(key);
     const scoped = sg
       ? {
@@ -246,7 +246,7 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
       scopedModel: sg ? sg.model : null,
       scopedValue: sg ? (sg.r.old ? railPct(sg.r) : `${Math.round(sg.r.usedPct)}%`) : null,
       scopedPct: sg && !sg.r.old ? Math.round(sg.r.usedPct) : null,
-      weekOld: r.old === true && !noSrc(r),
+      weekOld: r.old === true,
       scopedOld: sg ? sg.r.old === true : false,
     };
   });
@@ -303,7 +303,7 @@ export interface BoardPaintOpts {
  *  값 = accountLimitRows 그대로(새 판정 0) · 누르면 종전 펼침 칸(모델별 7d · 출처 · 관측 나이)을 열고 닫는다(o.onToggle). */
 function calmUsageTable(rows: readonly AcctLimitRow[], o: BoardPaintOpts): HTMLElement {
   // (codex 1R ①②) 바깥 = 누름·컨테이너 · 안 = 격자(칸 폭 = 그 칸에서 가장 긴 글 · 이름 칸만 줄고 말줄임) ·
-  //   숫자·「원천 없음」·「오래됨」은 말줄임하지 않는다 · 오래됨 = 그 칸 안 표시(좁아도 남음) + 그 칸만 흐림.
+  //   숫자·「오래됨」은 말줄임하지 않는다 · 오래됨 = 그 칸 안 표시(좁아도 남음) + 그 칸만 흐림.
   const t = document.createElement("div");
   t.className = "ws-board-utable";
   t.setAttribute("role", "button");

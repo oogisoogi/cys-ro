@@ -169,10 +169,11 @@ print('{\"auto\": false, \"notice_seen\": true, \"needs_notice\": false}' if ok 
     }
 
     #[test]
-    fn open_url_allows_our_two_hosts_exactly_not_subdomains() {
+    fn open_url_allows_our_hosts_exactly_not_subdomains() {
         assert!(crate::host_in_allowlist("agora.godmeyou.kr", &[]));
-        assert!(crate::host_in_allowlist("jarvis-install.godmeyou.kr", &[]));
-        for bad in ["godmeyou.kr", "evil.agora.godmeyou.kr", "agora.godmeyou.kr.evil.com", "x.jarvis-install.godmeyou.kr", "agora.godmeyou.krx"] {
+        assert!(crate::host_in_allowlist("jarvis-install.godmeyou.kr", &[]), "옛 주소의 링크도 계속 열린다");
+        assert!(crate::host_in_allowlist("jarvis.godmeyou.kr", &[]));
+        for bad in ["godmeyou.kr", "evil.agora.godmeyou.kr", "agora.godmeyou.kr.evil.com", "x.jarvis-install.godmeyou.kr", "x.jarvis.godmeyou.kr", "jarvis.godmeyou.kr.evil.com", "agora.godmeyou.krx"] {
             assert!(!crate::host_in_allowlist(bad, &[]), "{bad}");
         }
         // 사용자정보(@) 위장 = 실제 호스트 evil.invalid 로 판정된다.

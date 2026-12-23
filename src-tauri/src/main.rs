@@ -852,8 +852,8 @@ fn url_host_allowed(url: &str) -> Result<(), String> {
 /// 순수 판정(테스트 핀) — 기본 allowlist + 사용자 확장 도메인, 정확일치 또는 서브도메인.
 fn host_in_allowlist(host: &str, extras: &[String]) -> bool {
     const ALLOW: &[&str] = &["notebooklm.google.com", "github.com", "cysinsight.com"];
-    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 2곳 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
-    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis-install.godmeyou.kr"];
+    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
+    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis.godmeyou.kr", "jarvis-install.godmeyou.kr"]; // (1.1.25) 새 주소 더함 · 옛 주소 링크도 계속 열린다
     if EXACT.contains(&host) {
         return true;
     }

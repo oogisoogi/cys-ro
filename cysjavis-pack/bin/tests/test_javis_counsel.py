@@ -1418,6 +1418,13 @@ class HelpReport(HelpFixture):
         self.assertEqual(m.group(1), jc.HELP_BASE_DEFAULT)
         self.assertIn('std::env::var("%s")' % jc.HELP_BASE_ENV, rd(rs, encoding="utf-8"))
 
+    def test_help_base_is_the_unified_host(self):
+        """(1.1.25 · 주소 통일) 기본 받는 곳 = 사이트와 같은 주소 · 되돌리는 손잡이(CYS_FEEDBACK_BASE)로 옛 주소에 돌아갈 수 있다."""
+        with envset(CYS_FEEDBACK_BASE=None):
+            self.assertEqual(jc.help_url(), "https://jarvis.godmeyou.kr/api/report")
+        with envset(CYS_FEEDBACK_BASE="https://jarvis-install.godmeyou.kr/"):
+            self.assertEqual(jc.help_url(), "https://jarvis-install.godmeyou.kr/api/report")
+
     def test_signature_matches_old_agora_client(self):
         """신호 서명 = 옛 아고라 `mail.signal_signature` 와 같은 값 — 판 이동 앞뒤로 같은 오류가 같은 서명(받는 곳 묶음 연속).
         (1.1.22) 동봉본을 뺐으므로 v1.1.21 동봉 zip 의 git 개체로 잰다."""

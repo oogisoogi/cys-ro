@@ -19136,11 +19136,17 @@ fn boot_agent_on_surface(
                 eprintln!("[launch-agent] folder-trust 확인 키를 데몬이 거절 — 보류(좌석 보존): {e}");
                 settle_gate_pending(sid, cys::inject_guard::GATE_FOLDER_TRUST, screen_tail_lines(text, 5), gate_close_override, followup)
             };
-            let focused = match send.then(|| trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses)) {
-                Some(Err(e)) if is_dialog_refusal(&e) => return Ok(refused(&e)),
-                Some(r) => r?,
-                None => false,
-            };
+            let mut held = None;
+            let focused = send && trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses).or_else(|e| {
+                if !is_dialog_refusal(&e) {
+                    return Err(e);
+                }
+                held = Some(refused(&e));
+                Ok(false)
+            })?;
+            if let Some(v) = held {
+                return Ok(v);
+            }
             if send && !focused && !trust_hold_logged {
                 trust_hold_logged = true;
                 eprintln!(

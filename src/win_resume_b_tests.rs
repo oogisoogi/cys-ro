@@ -214,3 +214,60 @@ fn m4_return_evidence_is_written_after_the_return_and_printed_per_role() {
     let fr = src.find("let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));").expect("fresh");
     assert!(win(src, fr, 300).contains("restore_print_launch_returned(role, made);"));
 }
+
+/// ★TICKET=cysr-1124-bootcso-1224(윈 12-24 07:31 좌석 73): 줄 끝 한 칸에 한글이 안 들어가면 터미널이 빈칸을 채우고 다음 줄에 쓴다. 그 빈칸은 훼손이 아니다.
+/// 윈 실기의 좌석 넷 줄을 폭마다 넣어 본다 · 대조 = 첫 글자가 정말 빠진 줄(12-17 「laude」)은 모든 폭에서 훼손이다.
+#[test]
+fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
+    let user = "C:\\Users\\교역자실_2"; // secret-scan: 가짜 이름
+    let left = |text: &str, cols: u16| {
+        let mut p = vt100::Parser::new(40, cols, 0);
+        let mut col = 0;
+        for c in text.chars() {
+            let w = if c.is_ascii() { 1 } else { 2 };
+            if col + w > cols {
+                if col < cols {
+                    p.process(b" "); // 윈 콘솔은 모자란 한 칸에 빈칸을 실제로 보낸다
+                }
+                col = 0;
+            }
+            p.process(c.to_string().as_bytes());
+            col += w;
+        }
+        let (row, col) = p.screen().cursor_position();
+        p.screen().contents_between(0, 0, row, col)
+    };
+    let mut padded = 0;
+    for (cwd, id, file) in [
+        ("", "dae10ded-2036-449b-b342-59e8315c95a9", "master-6558e297"),
+        ("\\cso", "5345c5bb-e8c2-4b44-ad29-9b9ae2bef159", "cso-d27fc7bf"),
+        ("\\workers\\w1", "b0466b3a-df48-40e8-9bd9-78615ef4a4bd", "worker-d27fc7bf"),
+        ("\\workers\\w2", "d4bfc796-c16c-4c5d-86dc-1e45f93d82a3", "worker-2-d27fc7bf"),
+    ] {
+        let line = format!("claude --dangerously-skip-permissions --resume {id} --settings \"{user}\\.cys\\seat-settings\\{file}.json\"");
+        let prompt = format!("PS {user}\\install-jarvis{cwd}> ");
+        for cols in 24..=240 {
+            let seen = left(&format!("{prompt}{line}"), cols);
+            padded += usize::from(!seen.ends_with(&line));
+            assert_eq!(launch_line_verdict(&seen, &line), LaunchLineVerdict::Intact, "{file} · 폭 {cols} · {seen}");
+            let cut = left(&format!("{prompt}{}", &line[1..]), cols);
+            assert_eq!(launch_line_verdict(&cut, &line), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols} · {cut}");
+        }
+    }
+    assert!(padded > 0, "전제: 채움 칸이 든 폭이 없다");
+}
+
+/// 대조: 넘겨 주는 빈칸은 한글 바로 앞의 한 칸뿐이다.
+#[test]
+fn only_one_blank_before_a_wide_character_is_forgiven() {
+    use LaunchLineVerdict::*;
+    let line = "claude --resume 4431464b --settings \"/교회 자료/교역자실/seat-settings-cso.json\"";
+    let v = |seen: &str| launch_line_verdict(&format!("$ {seen}"), line);
+    assert_eq!(v(line), Intact);
+    assert_eq!(v(&line.replace("교역자실", "교역 자실")), Intact, "채움 칸 하나");
+    assert_eq!(v(&line.replace("교회 자료", "교회  자료")), Intact, "원래 있던 빈칸 뒤의 채움 칸");
+    assert_eq!(v(&line.replace("교역자실", "교역  자실")), Mangled, "두 칸");
+    assert_eq!(v(&line.replace("4431464b", "4431 464b")), Mangled, "한글 앞이 아닌 빈칸");
+    assert_eq!(v(&line.replace("교회 자료", "교회자료")), Mangled, "빈칸이 빠짐");
+    assert_eq!(v(&line.replace("교역자실", "교역실")), Mangled, "한글이 빠짐");
+}

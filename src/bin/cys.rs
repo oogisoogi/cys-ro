@@ -17393,6 +17393,26 @@ enum LaunchLineVerdict {
     Mangled,
 }
 
+/// 순수 — 화면에서 읽은 글이 `sent` 로 끝나는가. 줄 끝 한 칸에 한글처럼 두 칸짜리 글자가 안 들어가면 터미널이 빈칸을 채우고 다음 줄에 쓴다 —
+/// 그 채움 칸(한글 바로 앞 한 칸)만 넘긴다. 종전에는 이것을 훼손으로 읽어 한글 이름 폴더의 좌석이 폭에 따라 늘 기동에 실패했다
+/// (TICKET=cysr-1124-bootcso-1224 · 윈 12-24 좌석 73 「교역자 실_2」).
+fn ends_with_drawn(seen: &str, sent: &str) -> bool {
+    let mut seen = seen.chars().rev();
+    let mut pad_ok = false; // 바로 오른쪽(원래 있던 빈칸은 건너뛰고)이 한글이고 아직 채움 칸을 넘기지 않았다
+    for c in sent.chars().rev() {
+        let mut s = seen.next();
+        if s != Some(c) && s == Some(' ') && pad_ok {
+            pad_ok = false;
+            s = seen.next();
+        }
+        if s != Some(c) {
+            return false;
+        }
+        pad_ok = !c.is_ascii() || (c == ' ' && pad_ok);
+    }
+    true
+}
+
 /// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
 fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
     launch_line_verdict_observed(cursor_left, launch_line, false)
@@ -17403,7 +17423,7 @@ fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdic
 fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool) -> LaunchLineVerdict {
     let left = cursor_left.trim_end();
     let line = launch_line.trim();
-    if line.is_empty() || left.ends_with(line) {
+    if line.is_empty() || ends_with_drawn(left, line) {
         return LaunchLineVerdict::Intact;
     }
     if clipped {
@@ -17411,7 +17431,7 @@ fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: b
     }
     let n = line.chars().count();
     let tail: String = line.chars().skip(n.saturating_sub(16)).collect();
-    if left.ends_with(&tail) {
+    if ends_with_drawn(left, &tail) {
         LaunchLineVerdict::Mangled
     } else {
         LaunchLineVerdict::Absent

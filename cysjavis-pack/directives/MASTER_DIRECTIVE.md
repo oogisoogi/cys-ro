@@ -19,7 +19,7 @@
 | `list-workspaces` | `cys list` |
 | `new-workspace` · `new-split right/down` | `cys new-surface` 또는 `cys launch-agent --role <r> --agent <cli>` |
 | `send --surface <ID> "..."` | `cys send --surface <ref> "..."` (역할 주소는 `--to master`) |
-| `send-key --surface <ID> Return` | `cys send-key --surface <ref>` 또는 `--to <role>` `Return` |
+| `send-key --surface <ID> Return` | `cys send-key --surface <ref>` 또는 `--to <role>` `Return`(승인·질문 창에 답할 때 `--operator`) |
 | `notify` | `cys send --to master "[보고] ..."` + `cys send-key --to master Return` |
 | `capture-pane`/화면 폴링 | `cys events --reconnect` 구독(push) · 보조 `cys read-screen` |
 
@@ -417,7 +417,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
   중단·보고할 의무다 — WORKER §7. 금지선이 의심되는 요청만 예외적으로 오너에게 격상한다.)
 - **bash command 승인은 즉각 '가장 좋은 옵션'으로**: 워커·CSO·리뷰어의 bash/도구 승인 요청
   (`approval.request` 격상 포함)이 오면 master(최고 시스템 관리자)가 선택지 중 **가장 좋은
-  옵션을 확인하고 즉시 자동 승인**한다 — 무지성 승인이 아니라 최선 옵션 확인 후 승인이다.
+  옵션을 확인하고 즉시 자동 승인**한다 — 무지성 승인이 아니라 최선 옵션 확인 후 승인이다. 창에 답하는 키 = `cys read-screen` 으로 읽고 `cys send-key --operator --surface <ref> Return`(숫자·Down·Esc 도 같다). 깃발이 없으면 거절되고 글로는 답할 수 없다.
 - **②등급(자원 점유) 승인은 사전 자원 게이트 선행 의무(제6조·계약 §5-1)**: 서버 기동·노드 추가·
   팀 기동처럼 자원을 새로 점유하는 등급의 요청은 allow 전에
   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check; echo "rc=$?"` 판정을 선행한다 —

@@ -2334,7 +2334,7 @@ fn deliver_push_with(
                 }
                 Some(H::ShellOnly | H::ProbeFailed) | None => {}
             }
-        } else if crate::governance::seat_modal_foreground(&surface) {
+        } else if crate::governance::seat_modal_foreground(&surface) || crate::answer_gate::dialog_on(daemon, &surface) {
             // ★(0.14.41 · U8 P1 · 노브로 복원한 종전 경로) 모달 전경이면 좌석 큐로 우회(상한 100 · 데몬 기본 TTL).
             return enqueue_schedule_push(daemon, job, sid, text, role_guard, SCHEDULE_QUEUE_CAP, None)
                 .map(|_| "queued(modal)");
@@ -7565,6 +7565,29 @@ mod h2_schedule_hold_tests {
             d.paused.store(false, Ordering::Relaxed);
             settle();
         }
+        done(&s);
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · R4) 옛 스위치(생산자·축)를 끈 채여도 예약 글은 창 위에 쓰지 않고 큐로 간다 —
+    /// 글 길 판독이 못 보는 창(선택 표시가 아직 안 그려진 허락 창)과 codex 권유 창까지.
+    #[test]
+    fn r4_schedule_push_never_types_on_a_dialog_with_the_old_knobs_off() {
+        let (d, s) = rig("r4-gate");
+        s.seat_cache.store(crate::governance::SeatState::Occupied.as_u8(), Ordering::Relaxed);
+        let j = periodic("hb", 5);
+        let bash = include_str!("testdata/answer_gate/claude_bash.txt");
+        let key_only = bash.replace("❯ 1. Yes", "  1. Yes");
+        for (i, scr) in [bash, key_only.as_str()].iter().enumerate() {
+            for (k, v) in [("CYS_MACHINE_INJECT_HOLD", "0"), ("CYS_MACHINE_INJECT_HOLD_AXES", "0"), ("CYS_MACHINE_INJECT_HOLD", "1")] {
+                let _k = HKnobGuard::set(&[(k, v)]);
+                h_paint(&s, scr);
+                s.pending_queue.lock().unwrap().clear(); // 같은 예약의 앞 글이 남아 있으면 중복으로 합친다
+                let r = deliver_push(&d, &j, s.id, &format!("[heartbeat] {i}{k}{v}"), None);
+                assert_eq!(r, Ok("queued(modal)"), "화면 {i} · {k}={v}");
+                assert_eq!(queue(&s).len(), 1);
+            }
+        }
+        assert_eq!(h_ledger_count(&d, "schedule"), 0, "창 위에 직접 쓴 글이 있다");
         done(&s);
     }
 }

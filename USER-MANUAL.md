@@ -930,6 +930,13 @@ cysr send --queued --to worker "..."    # followup 큐: 대상이 조용해지�
     곧바로 `--queued` 로 넘어가고(= resume 까지 동결), 기다리던 중에 pause 가 걸리면 다음 재요청이 빈 줄을 만나도
     쓰이지 않고(`[draft_gate:paused]` · 쓰기 0) 큐로 넘어갑니다(stderr `[send] 데몬 pause(kill-switch) 중 — 정착
     재시도를 멈추고 큐로 전환`). pause 중 **첫** 직접 `send`(보고)는 종전 그대로 곧바로 들어갑니다.
+  - **승인·질문 창에 답하는 키는 따로 표시합니다(1.1.25)**: 살아 있는 에이전트 좌석에 승인·질문 창이 떠 있으면 표시 없는 키
+    (Return·숫자·화살표·Esc·C-u·C-c)는 누가 보내도 들어가지 않습니다(종료 1 · 오류 `approval_screen` · 큐에도 넣지 않음). 창에
+    답하려면 `cysr read-screen --surface surface:N` 으로 읽은 뒤 `cysr send-key --operator --surface surface:N Return` 을 씁니다.
+    master·cso 좌석과 좌석 밖의 사람만 쓸 수 있고(자기 좌석의 창은 빼고), 워커·리뷰어 좌석은 쓸 수 없습니다. 보통 글은 전처럼 큐로 가서
+    창이 닫히면 나갑니다. `--clear-first` 글과 제출·취소 바이트가 섞인 글은 거절합니다. 앱에서 사람이 치는 글쇠와
+    `cysr feed reply` 는 그대로입니다. 되돌리기 = `CYS_ANSWER_GATE=0`(§ 환경 변수 표) — 되돌아가는 것은
+    **데몬이 막는 일**뿐입니다. 명령줄 도구의 안내 문구와 팩의 보내기 방식(답이 `QUEUED` 면 Return 을 더 보내지 않음)은 그대로입니다.
   - **제출 Return 이 나중에 뜬 창을 누르지 않습니다**: `send-key Return` 의 CR 은 데몬이 최소 간격 뒤에 쓰는데,
     쓰기 직전에 질문·권한·선택 창이 새로 떠 있으면(커서가 든 입력 상자가 우리가 보낸 본문이 아니면 — 긴 줄이 접히거나
     여러 줄이어서 커서가 둘째 줄 이하에 있어도, Claude 가 긴 붙여넣기를 `[Pasted text #N +M lines]` 로 접어 그려도 입력
@@ -1835,6 +1842,7 @@ claude       a-b1@example.test                5h 12% · 7d 40% | ● 사용 중 
 | `CYS_TYPING_GUARD_SECS` | 3 (0=off) | 사람 타이핑 보호 |
 | `CYS_RETURN_ABSORB_SECS` | 30 (0=off) | 짝 Return 흡수 창(0.14.42 · §5.3) — `send` 가 큐로 자동 전환된 뒤 같은 발신자의 첫 단일 `send-key Return` 1회를 쓰지 않고 흡수하는 시간. `0` 은 발급·흡수·보상 전부 끔(종전 동작). 흡수·만료는 `queue.return_absorbed`·`queue.return_absorb_expired` 이벤트의 `ticket_age_ms` 로 관측 |
 | `CYS_RETURN_ABSORB_REFLEX_MS` | 2000 | 승인이 살아 있는 좌석의 흡수 반사 창(0.14.42 · A2-F1 · §5.3) — 대상에 질문·권한 창(모달)이 전경이거나 승인 feed 가 대기 중이면, 표 나이가 이 값 **이상**인 Return 은 흡수하지 않고 쓴다(창을 누른다 · 워커 hang 방지). `0` = 승인이 살아 있으면 흡수 안 함. **첫기동 관문 창은 예외** — 이 노브와 무관하게 `CYS_RETURN_ABSORB_SECS` 안 첫 Return 을 흡수한다(맨 Return 이 `No, exit` 등을 누른다 · RF1). 재조정 근거는 `queue.return_absorbed`·`queue.return_absorb_bypassed` 의 `ticket_age_ms`(샌드박스 실측 같은 셸 체인 짝 Return: p50 551ms · 최대 777ms) |
+| `CYS_ANSWER_GATE` | 1 (0=off) | 승인 창 관문(1.1.25 · §5.3) — 승인·질문 창이 떠 있는 좌석에는 `cysr send-key --operator` 키만 들어간다. `0` = 1.1.24 동작. 환경값 또는 `~/.cys/policy.json` 의 같은 이름 — 정책 파일은 데몬을 다시 띄우지 않아도 듣는다. 관측 = `approval_gate.refused`·`approval_gate.answered` |
 | `CYS_MACHINE_INJECT_HOLD` | 전부 | 데몬 내부 주입의 화면 판정(0.14.42 · H · §5.3) — 미설정·`1`·`all` = 다섯 경로 전부 · `0`·`off` = 전부 종전 동작 · 목록(`schedule,channel,ceo,supervisor,takeover`) = 그 경로만. 재기동하면 적용 |
 | `CYS_MACHINE_INJECT_HOLD_AXES` | unix 전 축 · Windows draft 제외 | 판정 축(`pause,quiescing,shell,human,modal,draft`) — 빼면 그 축을 안 본다. `all` = 전 축(Windows draft 포함 · 명시 선택). Windows 기본에서 초안 축을 끈 이유는 ConPTY 입력줄 판정이 가장 약해서다(실측 전까지) |
 | `CYS_SCHEDULE_PUSH_COUNTS_SUBMIT` | 켬 (`0`=끔) | 스케줄 직접 push 의 입력줄 계수 계상(0.14.43 · §5.3) — 켜져 있으면 스케줄 push(하트비트·wakeup)가 좌석의 쓰기 대기열에 성공적으로 넘겨진 직후 같은 입력 게이트 안에서 미제출 계수(와 사람 몫)를 0 으로 되돌리고, 계수가 0 이 아니던 좌석이면 이벤트 `schedule.push_cleared_pending`(§17)을 1건 냅니다. 앞뒤 공백을 걷은 값이 `0` 이면(` 0`·`0 ` 포함) 게이트·계수를 건드리지 않는 종전 동작이고, 그 밖의 값(`false`·`off`·`0 0`·빈 값 포함)과 미설정은 켠 채입니다. 데몬 환경변수 — push 때마다 읽지만 실행 중인 데몬의 환경은 바뀌지 않으므로 값을 바꾸면 **데몬을 다시 띄워야** 적용됩니다 |

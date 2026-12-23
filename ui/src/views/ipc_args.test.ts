@@ -327,8 +327,16 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     시험 모듈 앞(제품 구간)은 e1ef848dd 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
   //   · ★1.1.25(TICKET=cysr-1125-usage-age-1223 · 의식적 재핀) handlers.rs = `"usage.report" => {` 갈래에서 사용량 값의 관측 때를 응답 받은 때로 바꿈 + 시험 넷 —
   //     `"surface.send_text" => {`(58,453자)·`"surface.send_key" => {`(32,474자) 갈래 = c2e4e90c2 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 승인 창 관문 S2 · 의식적 재핀 · handlers b7fa3417… → 8080e971176f7aad…) surface.send_text·send_key 에 관문을 더했다.
+  //     사람이 앱에서 치는 글쇠(human:true + 운영자 표 · clear_first 아님)는 `answer_gate::human_keystroke` 가 먼저 참이라 화면도 읽지 않고 종전 길로 간다
+  //     (시험 r10_app_keystrokes_reach_the_dialog = 허락·질문 창에서 Return·숫자·화살표·Ctrl-U 바이트 그대로). 사람 길에서 달라진 것 하나 = 대화 화면의 말(clear_first)이
+  //     승인·질문 창 위에서 거절되고 앱이 붙잡는다(뜻한 변경 · 시험 r11_…). 스위치 CYS_ANSWER_GATE=0 이면 종전 그대로.
+  //   · ★1.1.25 ← 1.1.24 낼 머리 05e96ad92 합침(의식적 재핀 · handlers → 443d447d3248b6f8…) = 바로 위 둘의 합(관문 S2 ∪ m24 시험 넷) · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 처분 1·2 · 의식적 재핀 · handlers 443d447d… → 6b6ddfcce3327db0…) send_key 의 「보류된 글 + 창」 갈래만 바뀜(큐로 한 번 · 순환 글은
+  //     미배달로 끝냄). surface.send_text 갈래와 앱 글쇠 길은 그대로.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 92b93327dedb81f1…) = 바로 위 두 묶음의 합 · 손으로 고친 줄 0 · send_text·send_key 갈래 = 관문 묶음과 글자 같음(tools/armcmp.py).
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "3a56f540bbf20bd4d0c70920d8dd8f56eecf65a1a1c8a0c28c1ee977290cc04a",
+    "src/bin/cysd/handlers.rs": "92b93327dedb81f1054dfd94086661a13c529bf945975ffc5b1c2dab122150b4",
     "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

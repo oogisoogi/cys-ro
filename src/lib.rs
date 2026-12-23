@@ -1449,6 +1449,33 @@ pub const LAUNCH_RESTORE_ENV_KEYS: [&str; 2] = [ENV_AUTO_RESTORE_SELF, ENV_LAUNC
 /// 순환의 무확인 `C-u`→`/clear`→Return 이 그 창의 선택지를 사람 대신 누르지 않게 한다(쓰기 0).
 pub const ERR_APPROVAL_SCREEN: &str = "approval_screen";
 
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 승인 창 관문의 거절 글 — 코드는 [`ERR_APPROVAL_SCREEN`].
+/// `key` = 부른 쪽이 친 키 이름(글이면 `None`) · `can_answer` = `--operator` 를 실으면 답할 수 있는 쪽인가 · `socket` = 다른 데몬 좌석이 부른 경우 그 명령에
+/// 넣을 소켓. ★타이핑 가드 문구([`MSG_TYPING_GUARD`])를 넣지 않는다 — 넣으면 옛 도구가 이 거절을 `--queued` 로 갈아탄다.
+pub fn approval_gate_refusal(sid: u64, key: Option<&str>, can_answer: bool, socket: Option<&str>) -> String {
+    let cys = socket.map_or("cys".to_string(), |s| format!("cys --socket {s}"));
+    let what = if key.is_some() { "키를" } else { "글을" };
+    let head = format!("{what} 넣지 않았습니다. surface:{sid} 에 승인·질문 창이 떠 있습니다.");
+    // 글을 보내려던 쪽이 먼저다(처분 6): 짝 맞춘 글은 데몬이 이미 큐로 옮겼으므로, 여기까지 온 Return 은 짝 맞출 글이 없던 것이다.
+    let sent = match key {
+        None => "\n이 글은 배달되지 않았고 큐에도 없습니다(입력줄을 비우거나 키가 섞인 글). 창이 닫힌 뒤 다시 보내세요.".to_string(),
+        Some("Return" | "Enter") => format!(
+            "\n글을 보내려던 것이면 창을 누르지 마세요. 앞의 답이 QUEUED 였으면 이미 큐에 있습니다(다시 보내지 마세요). HELD 였으면 배달되지 않았습니다\
+             (다른 셸에서 Return 을 쳤거나 60초가 지남) → `{cys} send --queued --surface surface:{sid} '<글>'` 로 다시 보내세요."
+        ),
+        Some(_) => String::new(),
+    };
+    let answer = if can_answer {
+        format!(
+            "창에 답하려면: `{cys} read-screen --surface surface:{sid}` 으로 읽은 뒤 `{cys} send-key --operator --surface surface:{sid} {}`",
+            key.unwrap_or("Return")
+        )
+    } else {
+        "이 창에는 답할 수 없습니다. master 에게 알리세요(자기 좌석의 창이면 다른 master·cso 좌석이나 사람이 답합니다).".to_string()
+    };
+    format!("{head}{sent}\n{answer}")
+}
+
 /// ★④(1.1.7 · 원작자 C-05 EXIT_RECOVER_REFUSED 의 우리 판) `cys node-recover` 가 **사람 입력 보호**
 /// (타이핑 가드·초안 게이트)에 거부됐을 때의 종료코드 — 좌석은 살아 있고 사람이 그 입력줄을 쓰는
 /// 중이다. 소비부(`run_boot`)는 이 값을 회수·파괴·스폰 없이 보류로 접는다(종전엔 rc 1 →

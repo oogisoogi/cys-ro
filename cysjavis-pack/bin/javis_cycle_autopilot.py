@@ -396,13 +396,22 @@ def read_ledger(path=None):
     return records, bad
 
 
+def went_to_queue(send_out):
+    """`cys send` 의 답이 모두 `QUEUED …` 인가 — 큐 배달이 Return 까지 넣으므로 Return 을 따로 보내지 않는다.
+    (1.1.25 승인 창 관문: 창이 뜬 좌석에서는 그 Return 이 거절되고, 실패로 읽어 다시 보내면 같은 글이 두 번 간다.)"""
+    lines = [ln for ln in (send_out or "").splitlines() if ln.strip()]
+    return bool(lines) and all(ln.startswith("QUEUED") for ln in lines)
+
+
 def push_line(target_role, text, runner=run):
-    """cys send + send-key Return 1세트. no_send() 이면 봉인(주입 0)."""
+    """cys send + send-key Return 1세트(큐로 갔으면 Return 없이 끝). no_send() 이면 봉인(주입 0)."""
     if no_send():
         return False, "no_send"
-    rc, _o, e = runner([CYS, "send", "--to", target_role, text])
+    rc, o, e = runner([CYS, "send", "--to", target_role, text])
     if rc != 0:
         return False, "send rc=%d %s" % (rc, e.strip()[:120])
+    if went_to_queue(o):
+        return True, ""
     rc2, _o2, e2 = runner([CYS, "send-key", "--to", target_role, "Return"])
     if rc2 != 0:
         return False, "send-key rc=%d %s" % (rc2, e2.strip()[:120])
@@ -2384,8 +2393,10 @@ def cmd_bootstrap_verifier(args):
         row = surface_row(fetch_status(), VERIFIER_ROLE)
         if row is not None:
             ref = row.get("surface_ref")
-            rc1, _o, e1 = run([CYS, "send", "--surface", str(ref), cmdline])
-            rc2, _o2, e2 = run([CYS, "send-key", "--surface", str(ref), "Return"])
+            rc1, o1, e1 = run([CYS, "send", "--surface", str(ref), cmdline])
+            rc2, e2 = 0, ""
+            if rc1 != 0 or not went_to_queue(o1):  # 큐로 갔으면 큐가 Return 까지 넣는다
+                rc2, _o2, e2 = run([CYS, "send-key", "--surface", str(ref), "Return"])
             ok = rc1 == 0 and rc2 == 0
             log_append({"ts": time.time(), "cycle_id": None, "phase": "bootstrap",
                         "role": VERIFIER_ROLE, "surface": ref,

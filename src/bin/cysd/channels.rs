@@ -1640,6 +1640,8 @@ fn master_hold(daemon: &Arc<Daemon>, sid: u64) -> Result<Arc<crate::state::Surfa
         if let Some(h) = crate::governance::machine_direct_hold(daemon, &surface, axes) {
             return Err(InboxHold::Gate(h));
         }
+    } else if crate::answer_gate::dialog_on(daemon, &surface) {
+        return Err(InboxHold::Gate(crate::governance::MachineHold::Modal)); // ★1.1.25 옛 스위치와 독립 — 승인·질문 창 위에는 쓰지 않는다
     }
     Ok(surface)
 }

@@ -131,6 +131,16 @@ def run_cases(mod, verbose=True):
         chk("A 보고 없음", not fa.reports())
         chk("A 근거 = jsonl user 1", ra["evidence"]["user_records"] == 1 and ra["evidence"]["source"] == "slug")
 
+        # (처분 8) 승인·질문 창 거절(approval_screen) → 한 번에 멈춤 · --queued 재시도 0 · 처방은 읽고 --operator
+        class DialogCys(FakeCys):
+            def __call__(self, args):
+                self.calls.append(list(args))
+                return (1, "error: approval_screen: 키를 넣지 않았습니다.") if args and args[0] == "send-key" else (0, "")
+        fd = DialogCys()
+        rd = ensure(cfgdir=os.path.join(root, "claude-dialog"), runner=fd)
+        chk("창 거절 → Return 1회로 멈춤", len(fd.returns()) == 1, str(fd.returns()))
+        chk("창 거절 → 보고에 --operator 처방", "--operator" in str([c for c in fd.calls if c and c[0] == "send"]), str(fd.calls))
+
         # B — 이미 각성 → 무동작
         cfg_b = os.path.join(root, "claude-b")
         since = time.time()
@@ -369,7 +379,7 @@ MUTANTS = [
     ("M13 레코드 시각에 여유 재도입(재시작 틈)", "if t is None or t >= rec_floor:",
      "if t is None or t >= since - SINCE_SLACK_S:"),
     ("M2 이미 각성이어도 Return", 'if m["user"] == 0 and may_return:', "if may_return:"),
-    ("M3 Return 미전송", "            send_return(runner, surface)\n", "            pass\n"),
+    ("M3 Return 미전송", "            if send_return(runner, surface) == DIALOG_REFUSED:\n", "            if False:\n"),
     ("M4 master 보고 제거", 'if awaken == AWAKEN_UNCONFIRMED and report and role != "master":', "if False:"),
     ("M5 입양 좌석에도 Return", 'if m["user"] == 0 and may_return:', 'if m["user"] == 0:'),
     ("M6 파일 mtime 신선도 제거", 'if os.path.getmtime(p) >= floor and (p, "slug") not in found:',

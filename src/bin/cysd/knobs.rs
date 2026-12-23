@@ -221,6 +221,16 @@ fn on_only_if_one_from(name: &str, env: Option<&str>, policy: Option<&Value>) ->
     })
 }
 
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223) `CYS_ANSWER_GATE` — 승인 창 관문. `0`(환경값 또는 정책 파일)이면 1.1.24 그대로. 요청마다 읽는다
+/// (데몬을 다시 띄우지 않아도 듣는다) — 창이 보일 수 있는 요청에서만 부르므로 보통 요청에 파일 판독을 얹지 않는다.
+pub fn answer_gate_enabled_from(env: Option<&str>, policy: Option<&Value>) -> bool {
+    on_unless_zero_from("CYS_ANSWER_GATE", env, policy)
+}
+
+pub fn answer_gate_enabled() -> bool {
+    answer_gate_enabled_from(env_value("CYS_ANSWER_GATE").as_deref(), read_policy().as_ref())
+}
+
 /// `CYS_CYCLE_GATE` — **기본 끔**(VERIFY-CDL-1 M1 · master#8397df87 — 1.1.24 는 꺼진 채 싣는다 = 1.1.23 동작) · `1` 만 켬(새 길 집행 · 기존 길 재기만) ·
 /// 모르는 값·`2` = 끔(값 `2` 전부 집행은 1.1.24 범위 밖 · 설계 「미룸」 절).
 pub fn cycle_gate_enabled_from(env: Option<&str>, policy: Option<&Value>) -> bool {
@@ -285,7 +295,7 @@ mod cycle_gate_knob_tests {
 
     #[test]
     fn cycle_knobs_only_zero_turns_off() {
-        for f in [cycle_guarantor_enabled_from, cycle_role_save_master_enabled_from] {
+        for f in [cycle_guarantor_enabled_from, cycle_role_save_master_enabled_from, answer_gate_enabled_from] {
             assert!(f(None, None), "기본 켬(관문 깃발 뒤에서만 읽힌다)");
             assert!(!f(Some("0"), None));
             assert!(f(Some("1"), None));
@@ -300,5 +310,6 @@ mod cycle_gate_knob_tests {
         assert!(!g(None, Some(&json!({"CYS_CYCLE_GATE": 0}))) && !g(None, Some(&json!({"CYS_CYCLE_GATE": "2"}))));
         assert!(!g(Some("0"), Some(&json!({"CYS_CYCLE_GATE": 1}))), "환경값이 정한다");
         assert!(!cycle_guarantor_enabled_from(None, Some(&json!({"CYS_CYCLE_GUARANTOR": "0"}))));
+        assert!(!answer_gate_enabled_from(None, Some(&json!({"CYS_ANSWER_GATE": "0"}))) && !answer_gate_enabled_from(None, Some(&json!({"CYS_ANSWER_GATE": 0}))));
     }
 }

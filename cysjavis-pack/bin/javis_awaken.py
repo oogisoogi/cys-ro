@@ -212,7 +212,8 @@ def default_runner(socket=None, timeout=12):
             env["CYS_NO_AUTOSTART"] = "1"   # 1.1.24(testleak-1218 ⓐ): 꺼진 부서를 nudge 가 깨우지 않는다
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env, **NOWIN)
-            return r.returncode, r.stdout.decode("utf-8", "replace")
+            out = r.stdout + (r.stderr if r.returncode else b"")   # 실패면 까닭(표준 오류)도 넘긴다
+            return r.returncode, out.decode("utf-8", "replace")
         except Exception:
             return 255, ""
     return _run
@@ -269,15 +270,23 @@ def input_has_fold(runner, surface):
     return any(PASTED_FOLD_MARK in ln for ln in tail)
 
 
+DIALOG_REFUSED = "approval_screen"   # 1.1.25 승인 창 관문의 거절 — 다시 쳐도 같다(큐로도 안 간다)
+
+
 def send_return(runner, surface):
-    rc, _ = runner(["send-key", "--surface", surface, "Return"])
+    rc, out = runner(["send-key", "--surface", surface, "Return"])
+    if rc != 0 and DIALOG_REFUSED in (out or ""):
+        return DIALOG_REFUSED
     if rc != 0:
         # 타이핑 가드 등으로 직접 전송이 거부되면 Return 한정 큐로 1회 전환(send-key --queued = Return 전용).
         rc, _ = runner(["send-key", "--queued", "--surface", surface, "Return"])
     return rc
 
 
-def report_line(role, surface):
+def report_line(role, surface, dialog=False):
+    if dialog:
+        return ("[awaken] %s 자리(%s) 각성 미확인 — 승인·질문 창이 떠 있다. `cys read-screen --surface %s` 으로 읽고 "
+                "`cys send-key --operator --surface %s Return` 으로 답하라(맨 Return 은 거절된다)" % (role, surface, surface, surface))
     return ("[awaken] %s 자리(%s) 각성 미확인 — 수동 Enter 필요 · 확인·재시도: "
             "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_awaken.py\" nudge --role %s"
             % (role, surface, role))
@@ -327,10 +336,13 @@ def ensure_awake(role, surface, cwd, since, runner, pid=None, may_return=True, s
     m = measure(cwd, since, dirs, sf)
     returns = 0
     fold_seen = None
+    dialog = False
     if m["user"] == 0 and may_return:
         plan = list(waits)
         while returns < len(plan):
-            send_return(runner, surface)
+            if send_return(runner, surface) == DIALOG_REFUSED:
+                dialog = True
+                break
             sleep(plan[returns])
             returns += 1
             sf = sf or seat_session_file(runner, surface, since)
@@ -352,7 +364,7 @@ def ensure_awake(role, surface, cwd, since, runner, pid=None, may_return=True, s
     }
     result["reported"] = False
     if awaken == AWAKEN_UNCONFIRMED and report and role != "master":
-        rc, _ = runner(["send", "--queued", "--to", "master", report_line(role, surface)])
+        rc, _ = runner(["send", "--queued", "--to", "master", report_line(role, surface, dialog)])
         result["reported"] = rc == 0
     _write_state(result, socket)
     return result

@@ -2773,7 +2773,7 @@ fn loop_auto_restore(
         delay,
     );
     // rotate 는 복원이 끝나기 전에 rc 0 으로 돌아올 수 있다 — 이 복원이 끝내 실패하면 받아 줄 곳이 없으므로 여기서 알린다(794 r3).
-    if let Some(body) = restore_final_notice(last) {
+    if let Some(body) = restore_final_notice(last, &roles_not_back(&daemon)) {
         daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, None);
     }
     // ★1.1.24 마지막 한 번(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 3번): 켤 때 cys.exe 가 붙잡혀 두 번을 다 쓰면 풀려도 좌석이 안 섰다.
@@ -2870,12 +2870,41 @@ fn wait_restore_run_free(held: impl Fn() -> bool, cap: std::time::Duration, poll
     true
 }
 
+/// 저장된 목록에는 있는데 지금 살아 있지 않은 역할(사람이 닫은 자리 제외 · 이름순).
+fn roles_not_back(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
+    let live = daemon.roles.lock().unwrap().clone();
+    let closed = daemon.tombstones.lock().unwrap().clone();
+    let saved = governance::load_saved_topology(daemon).0;
+    let mut out: Vec<String> = saved.as_array().into_iter().flatten().filter_map(|e| e["role"].as_str()).filter(|r| !live.contains_key(*r) && !closed.contains(*r)).map(String::from).collect();
+    out.sort();
+    out
+}
+
 /// 자동 복원의 마지막 결과 알림(순수) — 0 은 알리지 않는다 · 재시도 소진 · 5·6 · 스폰 실패는 1건.
-fn restore_final_notice(code: Option<i32>) -> Option<String> {
+/// 1.1.24(TICKET=cysr-1124-bootcso-1224): `missing` = 못 돌아온 자리의 역할 — 있으면 어느 자리인지 먼저 말한다(종전에는 어디에도 안 보였다).
+fn restore_final_notice(code: Option<i32>, missing: &[String]) -> Option<String> {
     if code == Some(0) {
         return None;
     }
     let exit = code.map_or("실행 실패".to_string(), |c| format!("exit {c}"));
+    // 화면의 복원 카드와 같은 이름(ui/src/restorebrief.ts friendlyRole).
+    let mut names: Vec<&str> = missing
+        .iter()
+        .map(|r| match r.as_str() {
+            "master" => "총괄",
+            "cso" => "운영 관리",
+            r if r.starts_with("worker") => "작업",
+            r if r.starts_with("reviewer") => "검토",
+            _ => "도우미",
+        })
+        .collect();
+    names.dedup();
+    if !names.is_empty() {
+        return Some(format!(
+            "{} 창이 아직 돌아오지 않았습니다({exit}). 그 창에서 나눈 대화 파일은 지우지 않았습니다. ↻ 재시작을 누르면 다시 띄워 봅니다.",
+            names.join(" · ")
+        ));
+    }
     Some(format!("자동 복원이 좌석을 다 확인하지 못하고 끝났습니다({exit}) — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요."))
 }
 
@@ -6325,13 +6354,32 @@ mod auto_restore_tests {
         assert_eq!(runs, 1);
     }
 
+    /// 못 돌아온 자리 = 저장된 목록에는 있는데 살아 있지 않은 역할 · 사람이 닫은 자리는 뺀다.
+    #[test]
+    fn roles_not_back_lists_saved_seats_that_are_not_live() {
+        let dir = std::env::temp_dir().join(format!("cys_notback_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows: Vec<_> = ["worker", "cso", "master"].iter().map(|r| serde_json::json!({"role": r, "agent": "claude"})).collect();
+        std::fs::write(dir.join("topology.json"), serde_json::json!({"entries": rows, "tombstones": ["worker"]}).to_string()).unwrap();
+        let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
+        assert_eq!(super::roles_not_back(&daemon), ["cso", "master"]);
+        daemon.roles.lock().unwrap().insert("master".into(), 1);
+        assert_eq!(super::roles_not_back(&daemon), ["cso"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 794 r3 — 자동 복원의 끝이 비0 이면 알린다 · 0 은 조용하다 · 멈춘 앞선 복원은 상한에서 놓는다.
     #[test]
     fn restore_final_notice_and_foreign_wait() {
-        assert_eq!(restore_final_notice(Some(0)), None);
+        let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(restore_final_notice(Some(0), &roles(&["cso"])), None);
         for code in [Some(1), Some(3), Some(5), Some(6), None] {
-            assert!(restore_final_notice(code).is_some(), "{code:?}");
+            assert!(restore_final_notice(code, &[]).unwrap().contains("좌석을 확인"), "{code:?}");
         }
+        // 1.1.24(bootcso-1224): 못 돌아온 자리를 카드와 같은 이름으로 말한다 · 같은 이름은 한 번 · 코드 이름은 안 낸다.
+        let body = restore_final_notice(Some(1), &roles(&["cso", "worker", "worker-2"])).unwrap();
+        assert!(body.starts_with("운영 관리 · 작업 창이 아직 돌아오지 않았습니다"), "{body}");
+        assert!(!body.contains("cso") && !body.contains("worker"), "{body}");
         assert_eq!(FOREIGN_RESTORE_WAIT, Duration::from_secs(960));
         let left = std::cell::Cell::new(3);
         let held = || {

@@ -11,6 +11,9 @@
   B  _write_digest_file: 같은 셋
   C  approve(결정 기록) 끝까지: 일시 거부 → 결정이 디스크·원장에 남음 · 끝내 거부 → rc≠0 · 항목 pending 그대로 ·
      원장에 approved 없음 · 결과 JSON 없음(「결정됨」 으로 보이지 않는다) · 맥 = 1회
+  E  넣기(submit·collect-escalations) 끝까지: 등재 뒤 state.json 을 못 읽거나 못 쓰거나 모르는 판이어도 알림 정확히 1회 · 원본 그대로 ·
+     첫째 읽기부터 막히면 흔적 0 으로 실패하고 다시 넣으면 나감 (TICKET=cysr-1124-notify-1223)
+  F  routing.json 이 모르는 판: 새 넣기는 등재 앞에서 거부 · 등재 뒤와 묶음·유예 요약은 내장 표로 정확히 1회 · 표 파일 그대로
 """
 import contextlib
 import importlib.util
@@ -397,6 +400,311 @@ class D_LateRetryMustNotOverwrite(_ItemBase):
         total = sum(javis_lock.WIN_REPLACE_DELAYS_S)
         self.assertGreater(self.Q.ITEM_LOCK_WAIT_S, total + 1.0)
         self.assertGreater(self.Q.STATE_LOCK_WAIT_S, total + 1.0)
+
+
+class _AlertBase(_Base):
+    """넣기 → 다시 넣기 → tick 을 끝까지 돌리고 알림을 세는 바탕(E·F 공용 · 시험 메서드 없음)."""
+
+    RID = "req-1124n-a"
+
+    def setUp(self):
+        super().setUp()
+        Q = self.Q
+        self.pend, self.sent = [], []
+        env = {"JAVIS_APPROVAL_NOW": "1800000060", "JAVIS_APPROVAL_CONFIRM_SEC": "0"}
+        for p in (mock.patch.object(Q, "_daemon_fingerprint", lambda: None),
+                  mock.patch.object(Q, "_emit", lambda *a, **k: False),
+                  mock.patch.object(Q, "_run_wakeup", self._postman),
+                  mock.patch.dict(os.environ, env)):
+            p.start()
+            self.addCleanup(p.stop)
+        for k in ("JAVIS_APPROVAL_URGENT_CAP", "JAVIS_APPROVAL_SOURCE_CAP", "JAVIS_APPROVAL_ROUTING",
+                  "JAVIS_APPROVAL_ALLOWLIST"):
+            os.environ.pop(k, None)
+        rc, _o, err = self._run(self._submit("seed-0"))          # state.json 이 이미 있는 큐
+        self.assertEqual(rc, 0, err)
+        self.sent.clear()
+
+    def _postman(self, args, timeout=20):
+        def done(rc, d):
+            return mock.Mock(returncode=rc, stdout=json.dumps(d), stderr="")
+        if args[0] == "enqueue":
+            o = dict(zip(args[1::2], args[2::2]))
+            wid = "W-%d" % (len(self.pend) + len(self.sent) + 1)
+            self.pend.append((wid, o["--to"], o["--idempotency-key"], o["--reason"]))
+            return done(0, {"id": wid, "result": "queued"})
+        to = args[args.index("--target") + 1]
+        mine = [x for x in self.pend if x[1] == to]
+        self.pend = [x for x in self.pend if x[1] != to]
+        self.sent += mine
+        os.makedirs(os.path.dirname(self.Q.WAKEUP_LEDGER), exist_ok=True)
+        with open(self.Q.WAKEUP_LEDGER, "a", encoding="utf-8") as f:
+            for x in mine:
+                f.write(json.dumps({"wakeup_id": x[0], "event": "delivered"}) + "\n")
+        return done(0 if mine else 5, {"delivered": len(mine)})
+
+    @staticmethod
+    def _submit(rid, cls="approval", sev="warn"):
+        return ["submit", "--request-id", rid, "--class", cls, "--source", "w-1124n",
+                "--severity", sev, "--summary", "s"]
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = self.Q.guarded_main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _state_raw(self):
+        with open(self.Q.STATE_PATH, encoding="utf-8") as f:
+            return f.read()
+
+    @contextlib.contextmanager
+    def _deny_state_read(self, *nth, sticky=False):
+        """state.json 의 nth 번째 읽기만 PermissionError(sticky = 그 뒤로 계속) — yield = 그때의 파일 내용들."""
+        real, seen, before = open, [0], []
+
+        def fake(file, mode="r", *a, **k):
+            if file == self.Q.STATE_PATH and mode == "r":
+                seen[0] += 1
+                if seen[0] in nth or (sticky and seen[0] > min(nth)):
+                    with real(file, encoding="utf-8") as f:
+                        before.append(f.read())
+                    raise win_err(32)
+            return real(file, mode, *a, **k)
+
+        with mock.patch("builtins.open", fake):
+            yield before
+
+    def _item(self, rid=None):
+        return self.Q._item_read(rid or self.RID)[0]
+
+    def _alerts(self, rid=None):
+        return [x for x in self.sent if x[2] == (rid or self.RID)]
+
+    def _events(self, ev):
+        with open(self.Q.LEDGER, encoding="utf-8") as f:
+            return [d for d in map(json.loads, f) if d.get("event") == ev]
+
+    def _assert_state_kept(self, raw):
+        self.assertEqual(self._state_raw(), raw)                 # 못 읽은 원본을 덮지 않음(fix3 ① 그대로)
+        self.assertEqual([n for n in os.listdir(self.Q.APPROVALS_DIR) if ".corrupt-" in n], [])
+
+    def _assert_once_through_resubmit_and_tick(self):
+        """다시 넣기 → tick 뒤 알림이 정확히 1회 나갔고 notified_at 이 찍혔다."""
+        rc, out, err = self._run(self._submit(self.RID))
+        self.assertEqual(rc, 0, err)
+        rc, _o, err = self._run(["tick"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self._alerts()), 1, "알림 횟수")
+        it = self._item()
+        self.assertEqual(it["state"], "pending")
+        self.assertTrue(it["notified_at"], "tick 뒤에도 notified_at 이 비었다")
+        return json.loads(out)
+
+
+class E_FailedRouteMustNotStrandAlert(_AlertBase):
+    """TICKET=cysr-1124-notify-1223 — 항목을 등재한 뒤 경로 판정이 state.json 을 못 읽거나 못 써도 알림은 나간다.
+
+    fix3 ① 뒤로 「못 읽음」 은 실패가 됐는데, 넣기의 둘째 읽기는 항목 등재(claim) 뒤라 실패하면 pending·notified_at 빔이 남고
+    같은 rid 를 다시 넣어도 duplicate 라 아무에게도 알림이 가지 않았다. 배달은 가짜 배달부로 센다(자식 프로세스 0).
+    """
+
+    def test_second_state_read_denied_alert_still_goes_out(self):
+        with self._deny_state_read(2) as before:
+            rc, out, err = self._run(self._submit(self.RID))
+        self.assertEqual(len(before), 1)                         # 주입이 실제로 걸렸다
+        self.assertEqual(rc, 0, err)                             # 고치기 전 = 6
+        self.assertTrue(json.loads(out)["delivery_ok"])
+        self.assertEqual(len(self._alerts()), 1)
+        self._assert_state_kept(before[0])
+        self.assertEqual(len(self._events("route_state_unavailable")), 1)
+        again = self._assert_once_through_resubmit_and_tick()
+        self.assertEqual(again["result"], "duplicate")
+        self.assertTrue(again["notified_at"])
+
+    def test_first_state_read_denied_leaves_nothing_and_resubmit_delivers(self):
+        raw = self._state_raw()
+        with self._deny_state_read(1) as before:
+            rc, _o, _e = self._run(self._submit(self.RID))
+        self.assertEqual(len(before), 1)
+        self.assertNotEqual(rc, 0)
+        self.assertIsNone(self._item())                          # 실패한 넣기의 흔적 0 → 다시 넣기를 막지 않음
+        self.assertEqual(self._alerts(), [])
+        self._assert_state_kept(raw)
+        self.assertEqual(self._assert_once_through_resubmit_and_tick()["result"], "delivered")
+
+    def test_state_unreadable_throughout_fails_clean_then_recovers(self):
+        raw = self._state_raw()
+        with self._deny_state_read(1, sticky=True):
+            for argv in (self._submit(self.RID), self._submit(self.RID), ["tick"]):
+                rc, _o, _e = self._run(argv)
+                self.assertNotEqual(rc, 0)
+        self.assertIsNone(self._item())
+        self._assert_state_kept(raw)
+        self.assertEqual(self._assert_once_through_resubmit_and_tick()["result"], "delivered")
+
+    def test_state_unreadable_from_second_read_on(self):
+        with self._deny_state_read(2, sticky=True) as before:
+            rc, _o, err = self._run(self._submit(self.RID))
+        self.assertEqual(rc, 0, err)
+        self._assert_state_kept(before[0])
+        self._assert_once_through_resubmit_and_tick()
+
+    def test_route_state_write_denied_is_delivered_not_held(self):
+        """같은 줄의 쓰기 실패 — 상한 넘침 판정이 저장되지 못했으면 「나중에 묶어 보냄」 표식을 남기지 않고 바로 보낸다."""
+        with mock.patch.dict(os.environ, {"JAVIS_APPROVAL_URGENT_CAP": "1"}):
+            rc, _o, err = self._run(self._submit("crit-0", sev="critical"))
+            self.assertEqual(rc, 0, err)
+            saves, state = [0], self.Q.STATE_PATH
+
+            def second_save_on(dst):
+                saves[0] += dst == state
+                return dst == state and saves[0] >= 2
+
+            with _Inject(None, second_save_on).on() as inj:
+                rc, out, err = self._run(self._submit(self.RID, sev="critical"))
+            self.assertTrue(inj.denied)
+            self.assertEqual(rc, 0, err)                         # 고치기 전 = 6(바탕부터)
+            self.assertEqual(json.loads(out)["result"], "delivered")
+            self.assertFalse(self._item()["rate_overflow"])
+            self.assertEqual(_tmp_residue(self.Q.APPROVALS_DIR), [])
+            self._assert_once_through_resubmit_and_tick()
+
+    def test_state_schema_turning_unknown_after_claim_still_delivers_once(self):
+        """등재 직후 state.json 이 모르는 판이 된 경우(codex r1 ②) — 그 항목은 나가고, 원본은 그대로이며, 새 넣기는 등재 앞에서 거부된다."""
+        real, unknown = self.Q._item_claim, '{"schema_version": 9, "rate": {"count": 7}}'
+        good = self._state_raw()
+
+        def claim_then_change(item):
+            got = real(item)
+            with open(self.Q.STATE_PATH, "w", encoding="utf-8") as f:
+                f.write(unknown)
+            return got
+
+        with mock.patch.object(self.Q, "_item_claim", claim_then_change):
+            rc, out, err = self._run(self._submit(self.RID, "escalation", "critical"))
+        self.assertEqual(rc, 0, err)                             # 고치기 전 = 6(바탕부터)
+        self.assertTrue(json.loads(out)["delivery_ok"])
+        self._assert_state_kept(unknown)
+        rc, _o, _e = self._run(self._submit("req-1124n-late"))
+        self.assertEqual(rc, self.Q.EXIT_INVALID)                # 모르는 판의 거부는 등재 앞에 그대로 있다
+        self.assertIsNone(self._item("req-1124n-late"))
+        self._assert_state_kept(unknown)
+        with open(self.Q.STATE_PATH, "w", encoding="utf-8") as f:
+            f.write(good)
+        rc, out, err = self._run(self._submit(self.RID, "escalation", "critical"))
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "duplicate"), err)
+        self.assertEqual(self._run(["tick"])[0], 0)
+        self.assertEqual(len({x[0] for x in self._alerts()}), 1, "알림 횟수")
+        self.assertTrue(self._item()["notified_at"])
+
+    def test_collect_continues_past_denied_state_read(self):
+        """esc-bundle 수거 — 둘째 묶음의 판정 읽기가 막혀도 셋 다 나간다(고치기 전 = 둘째는 영영 · 셋째는 이번 회 누락)."""
+        tasks = os.path.join(self.td, "_round", "tasks")
+        os.makedirs(tasks)
+        rids = ["esc-1", "esc-2", "esc-3"]
+        for r in rids:
+            with open(os.path.join(tasks, r + ".esc-bundle.json"), "w", encoding="utf-8") as f:
+                json.dump({"task": r, "sig": "x", "request_id": r}, f)
+        with self._deny_state_read(3) as before:                 # 1 = tick · 2·3·4 = 묶음 셋
+            rc, out, err = self._run(["collect-escalations"])
+        self.assertEqual(len(before), 1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["collected"], 3)
+        self._run(["collect-escalations"])
+        self._run(["tick"])
+        self.assertEqual([len(self._alerts(r)) for r in rids], [1, 1, 1])
+        self.assertTrue(all(self._item(r)["notified_at"] for r in rids))
+
+
+class F_UnknownRoutingTableMustNotLoseAlert(_AlertBase):
+    """TICKET=cysr-1124-notify-1223(결정 B) — routing.json 이 모르는 판(schema_version)이어도 알림을 잃지 않는다.
+
+    새 넣기는 등재 **앞**에서 거부(exit 6 · 흔적 0)하고, 이미 등재했거나 묶음을 state 에서 뺀 뒤에는 내장 표로 내보낸다.
+    표 파일은 어느 경우에도 건드리지 않는다.
+    """
+
+    UNKNOWN = '{"schema_version": 9, "routes": {"approval": {"target": "someone-new"}}}'
+
+    def setUp(self):
+        super().setUp()
+        self.table = os.path.join(self.Q.APPROVALS_DIR, "routing.json")
+
+    def _break_table(self):
+        with open(self.table, "w", encoding="utf-8") as f:
+            f.write(self.UNKNOWN)
+
+    def _mend_table(self):
+        with open(self.table, encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.UNKNOWN, "모르는 판의 표를 고쳐 썼다")
+        self.assertEqual([n for n in os.listdir(self.Q.APPROVALS_DIR) if n.startswith("routing.json.")], [])
+        os.remove(self.table)
+
+    def _tick_at(self, sec):
+        with mock.patch.dict(os.environ, {"JAVIS_APPROVAL_NOW": str(1800000060 + sec)}):
+            return self._run(["tick"])
+
+    def _merged(self):
+        """묶음·요약 배달 가운데 이 항목을 실은 것 — [(받은 대상, 멱등키)]."""
+        return [(x[1], x[2]) for x in self.sent if x[2] != self.RID and self.RID in x[3]]
+
+    def test_submit_refused_before_claim_then_resubmit_delivers(self):
+        self._break_table()
+        for _ in range(2):
+            rc, _o, err = self._run(self._submit(self.RID))
+            self.assertEqual(rc, self.Q.EXIT_INVALID, err)
+            self.assertIsNone(self._item(), "거부한 넣기가 항목을 남겼다")      # 고치기 전 = pending·notified_at 빔
+        self.assertEqual(self._alerts(), [])
+        self._mend_table()
+        self.assertEqual(self._assert_once_through_resubmit_and_tick()["result"], "delivered")
+
+    def test_table_turning_unknown_after_claim_still_delivers_once(self):
+        """명령 도중에 표가 바뀐 경우 — 등재 뒤의 읽기(둘째·셋째)가 모르는 판을 만나도 그 항목은 나간다."""
+        real = open
+        for nth in (2, 3):
+            self.RID, seen = "req-1124n-t%d" % nth, [0]
+
+            def fake(file, mode="r", *a, **k):
+                if file == self.table and mode == "r":
+                    seen[0] += 1
+                    if seen[0] >= nth:
+                        return io.StringIO(self.UNKNOWN)
+                return real(file, mode, *a, **k)
+
+            with self.subTest(nth=nth):
+                with mock.patch("builtins.open", fake):
+                    rc, _o, err = self._run(self._submit(self.RID))
+                self.assertGreaterEqual(seen[0], nth)                    # 주입이 실제로 걸렸다
+                self.assertEqual(rc, 0, err)
+                self._assert_once_through_resubmit_and_tick()
+
+    def test_overflow_merge_is_not_lost(self):
+        with mock.patch.dict(os.environ, {"JAVIS_APPROVAL_URGENT_CAP": "1"}):
+            self._run(self._submit("crit-0", sev="critical"))
+            rc, out, err = self._run(self._submit(self.RID, sev="critical"))
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "overflow"), err)
+        self._break_table()
+        self._tick_at(3700)                                              # 묶음 배달 차례에 표가 모르는 판
+        self._mend_table()
+        for sec in (3800, 7400, 11000):
+            self.assertEqual(self._tick_at(sec)[0], 0)
+        self.assertEqual([t for t, _k in self._merged()], ["master"])    # 고치기 전 = [] · 두 번도 아님
+        self.assertTrue(self._item()["notified_at"])
+
+    def test_grace_summary_is_not_lost(self):
+        fp = {"started_at": 1, "build_id": "a", "version": "1"}
+        with mock.patch.object(self.Q, "_daemon_fingerprint", lambda: dict(fp)):
+            self._tick_at(1)
+            fp["started_at"] = 2                                         # 데몬 재기동
+            rc, out, err = self._run(self._submit(self.RID))
+            self.assertEqual((rc, json.loads(out)["result"]), (0, "grace_held"), err)
+            self._break_table()
+            self._tick_at(3700)
+            self._mend_table()
+            for sec in (3800, 7400):
+                self.assertEqual(self._tick_at(sec)[0], 0)
+        self.assertEqual([t for t, _k in self._merged()], ["master"])
+        self.assertTrue(self._item()["notified_at"])
 
 
 if __name__ == "__main__":

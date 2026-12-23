@@ -1045,9 +1045,10 @@ def _load_state():
     obj, err = _read_json(STATE_PATH, unreadable=True)
     if obj is None and err == "unreadable":
         # 1124 fix3 ①(검증2 잔가지 2): 있는데 못 읽음(점유·권한) = 손상이 아니다 — 격리·새 상태로 덮으면 시간창·이월·다이제스트
-        #   기록을 잃는다. 쓰지 않고 사실대로 실패(호출 명령이 소리 나게 끝남 · 다음 호출이 다시 읽음).
+        #   기록을 잃는다. 쓰지 않고 사실대로 실패(호출 명령이 소리 나게 끝남 · 다음 호출이 다시 읽음 · 항목 등재 뒤의
+        #   _dispatch 만 받아서 계수 없이 배달).
         _ledger_append({"event": "state_unreadable", "path": _relativize(STATE_PATH),
-                        "note": "읽기 거부 — 덮지 않음 · 이번 명령 실패"})
+                        "note": "읽기 거부 — 덮지 않음"})
         raise PermissionError(13, "state.json 을 못 읽음(점유·권한) — 덮지 않고 실패: %s" % STATE_PATH)
     if obj is None:
         if err == "corrupt":
@@ -1284,7 +1285,7 @@ _VERDICT_EVENT = {"delivered": "delivered", "no_deliver": "enqueued_no_deliver",
 
 def _notify(item, target=None, task_key=None, reason=None):
     """항목 1건의 개별 알림 — 락 밖 실행. 항목당 1회(원장 `notified_at` 결정론 집행)."""
-    tgt = target or _route_for(item["class"], notify_unbound=True)[0]
+    tgt = target or _route_committed(item["class"], notify_unbound=True)[0]
     tk = task_key or _task_key(item["request_id"])          # H3 — rid 해시 포함
     why = reason or _item_reason(item)
     ok, detail, verdict = _deliver(tgt, tk, why, item["request_id"], item["severity"],
@@ -1451,6 +1452,22 @@ def _route_for(cls, notify_unbound=False):
         with contextlib.suppress(Exception):   # 고지 실패가 배달을 막지 않는다(부수 채널)
             _unbound_notice(cls, target, fallback)
     return target, fallback
+
+
+def _route_committed(cls, notify_unbound=False):
+    """되돌릴 수 없는 기록 **뒤**의 `_route_for` — 모르는 판의 표여도 거부하지 않고 내장 표로 보낸다(TICKET=cysr-1124-notify-1223).
+
+    항목을 등재했거나 묶음을 state 에서 뺀 뒤의 거부는 곧 영구 소실이다(재제출 = duplicate · 다음 tick = 묶음 없음).
+    새 넣기의 거부(exit 6)는 등재 앞의 `_route_for` 가 맡는다. 표 파일은 읽기만 한다.
+    """
+    try:
+        return _route_for(cls, notify_unbound)
+    except SchemaError as e:
+        _ledger_append({"event": "contract_fallback", "path": "routing.json",
+                        "why": _oneline("%s — 이미 확정된 알림이라 내장 표로 배달(class=%s)" % (e, cls), 300)})
+        sys.stderr.write("[approval-queue] %s — 이미 확정된 알림은 내장 표로 배달\n" % e)
+        r = ROUTING_FALLBACK["routes"][cls]
+        return tuple(_resolve_label(r[k], ROUTING_FALLBACK)[0] for k in ("target", "fallback"))
 
 
 def _meta_target():
@@ -1745,7 +1762,7 @@ def _run_jobs(jobs):
                       "병합 — 다이제스트 이월 금지(조건 17②)·request_ids=%s%s"
                       % (job["window"], len(rids), ",".join(shown),
                          (" 외 %d건" % more) if more else ""))
-            meta = _meta_target()
+            meta = _route_committed("queue-meta")[0]   # 묶음은 이미 state 에서 빠졌다 — 여기서 거부하면 소실
             ok, detail, verdict = _deliver(meta, "approval-rate-merge", reason,
                                            "approval-rate-merge:%s" % job["window"], "critical",
                                            payload={"merged": len(rids),
@@ -1765,7 +1782,7 @@ def _run_jobs(jobs):
                       "(창 중첩 시 이월 누적 · critical 은 창 중에도 즉시 배달)"
                       "·request_ids=%s%s"
                       % (len(rids), ",".join(shown), (" 외 %d건" % more) if more else ""))
-            meta = _meta_target()
+            meta = _route_committed("queue-meta")[0]   # 묶음은 이미 state 에서 빠졌다 — 여기서 거부하면 소실
             ok, detail, verdict = _deliver(meta, "approval-restart-summary", reason,
                                            "approval-restart:%s" % job.get("observed_at", ""),
                                            "warn", payload={"held": len(rids)})
@@ -2097,8 +2114,22 @@ def _dispatch(item, target=None, task_key=None, reason=None, fallback=None):
     것뿐이라 approval·self-healing(fallback=None)에는 부작용이 없다.
     """
     if fallback is None:
-        _t, fallback = _route_for(item["class"])
-    dec = _state_update(lambda s: _route_decision(s, item))
+        _t, fallback = _route_committed(item["class"])
+    try:
+        dec = _state_update(lambda s: _route_decision(s, item))
+    except (OSError, SchemaError) as e:
+        # 1124(TICKET=cysr-1124-notify-1223): 여기는 항목 등재(claim) 뒤다 — state.json 을 못 읽거나(fix3 ①) 못 쓰거나 모르는 판이라고 명령을 끝내면
+        #   항목은 pending·notified_at 빔으로 남고 같은 rid 재제출은 duplicate 라 알림이 영영 안 나간다. state 는 건드리지 않고(원본 보존)
+        #   이 1건만 계수 없이 바로 배달한다. 저장 못 한 판정의 억제 표식도 지운다(묶어 보낼 목록에 없는 항목이 억제만 된다).
+        #   읽기가 계속 막히면 다음 명령은 등재 앞의 첫 읽기(_maintenance)에서 멈춘다. ⚠한계: 디스크가 꽉 차 유지보수의 작은 저장은 되고
+        #   항목이 더해져 커지는 저장만 막히면, 여러 명령에 걸쳐 상한 없이 나간다(알림이 사라지지 않고 많아지는 쪽 · 1.1.25 목록).
+        item.update({"rate_overflow": False, "deferred_to_digest": False, "grace_held": False})
+        dec = {"route": "delivered"}
+        _ledger_append({"event": "route_state_unavailable", "request_id": item["request_id"],
+                        "why": _oneline("%s: %s" % (type(e).__name__, e), 200),
+                        "note": "경로 판정 불가 — state 는 그대로 · 계수 없이 즉시 배달"})
+        sys.stderr.write("[approval-queue] 경로 판정 불가(state.json) — %s 계수 없이 즉시 배달: %s\n"
+                         % (item["request_id"], e))
     route = dec["route"]
     if dec.get("crossed"):
         _emit("resource.soft", {"metric": "approval_queue_source_rate",
@@ -2239,6 +2270,7 @@ def cmd_submit(a):
         return _abort_state_lost(plan, "submit")
     risk, why = classify_risk(a.risk_class, a.cmd, a.risk)
     item = _new_item(rid, a.cls, a.source, a.severity, risk, a.payload_ref, a.summary, why)
+    _route_for(a.cls)   # 모르는 판의 routing.json = 등재 **앞**에서 거부(exit 6) — 뒤에서 거부하면 항목만 남아 재제출이 duplicate
     claimed, _path = _item_claim(item)
     if not claimed:
         # 경합 패자 — O_EXCL 이 정확 1건을 보장한다(스냅샷 판정이면 둘 다 통과했을 자리).

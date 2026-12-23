@@ -4090,6 +4090,22 @@ mod tests {
         assert!(!kept.exists());
     }
 
+    /// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 끊어진 링크인 등록 파일도 초기화가 지운다.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reset_removes_a_dangling_launchd_link() {
+        let td = test_home("launchdlink");
+        let mut roots = fake_roots(&td);
+        roots.library = Some(roots.cys_base.with_file_name("Library"));
+        let plist = roots.library.as_ref().unwrap().join("LaunchAgents/com.cysjavis.cysd.plist");
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&plist);
+        std::os::unix::fs::symlink("/없는 디스크/my.plist", &plist).unwrap();
+        let plan = build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        assert_eq!(finalize_launchd_removal(&plan), None);
+        assert!(std::fs::symlink_metadata(&plist).is_err(), "끊어진 링크가 남았다");
+    }
+
     /// ★P0-1 트립와이어: 센티널 **배선 누락**을 CI 가 잡는다.
     /// 이 결함(arm() 호출부가 테스트뿐)이 시뮬레이션에서 발견된 방식 그대로를 기계 단언으로 굳힌다:
     /// ①실행 경로 두 곳(CLI·GUI)이 `ResetSentinel::arm()` 을 부른다 ②stop 단계는 센티널을

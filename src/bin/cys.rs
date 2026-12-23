@@ -4099,6 +4099,9 @@ fn direct_queued_line(r: &Value, tag: &str) -> String {
 /// 첫 낱말 `HELD` · 한 줄 · pane 안·밖 모두 · rc 는 호출부가 0 그대로. 큐 배달로 읽히는 낱말(대문자 Q 로 시작하는 큐 줄 머리)은 쓰지 않는다.
 /// held 가 아니면(셸 좌석 · 키 없는 옛 데몬) 종전 `OK{tag}` 바이트 그대로. 기존 stderr 경고([`held_send_warning`] · pane 밖)는 따로 그대로 나간다.
 fn send_direct_result_line(r: &Value, sid: u64, tag: &str) -> String {
+    if r["queued"].as_bool() == Some(true) {
+        return direct_queued_line(r, tag); // ★1.1.25(처분 4) 갱신 정비 중 보류 로그 — `OK` 로 찍으면 뒤에 Return 을 더 보내 빈 제출이 하나 늘었다
+    }
     if r["held"].as_str() != Some("awaiting_submit") {
         return format!("OK{tag}");
     }

@@ -519,6 +519,35 @@ fn r6_screens_without_a_dialog_are_untouched() {
     }
 }
 
+/// 대화 본문이 창의 확인·취소 문구를 말할 뿐인 보통 화면 = 창이 아니다(빈 입력칸 · 쓰다 만 글이 있는 입력칸 · 일하는 중 · codex).
+#[test]
+fn r6_a_chat_body_that_mentions_the_footer_is_not_a_dialog() {
+    let fx = fx("r6foot");
+    let _c = cast(&fx);
+    let say = "⏺ 창 맨 아래에는 Enter to confirm · Esc to cancel 이라고 적혀 있습니다.";
+    let ko = |draft: &str| {
+        let (scr, cur) = composer(draft);
+        (scr.replace("⏺ 끝났습니다.", say), Some(cur))
+    };
+    let mut bad = Vec::new();
+    for (name, agent, (scr, cur)) in [
+        ("빈 입력칸", "claude", ko("")),
+        ("쓰다 만 글이 있는 입력칸", "claude", ko("다음 작업")),
+        ("일하는 중", "claude", (format!("{say}\n\n✻ Working… (3s · esc to interrupt)\n\n{RULE}\n❯ \n{RULE}\n"), Some((6, 3)))),
+        ("codex 대기", "codex", (CODEX_READY.replace("• I’ll run that exact command.", "• 창 아래에 Enter to confirm · Esc to cancel 이라고 적혀 있습니다."), Some((37, 3)))),
+    ] {
+        assert!(scr.contains("Enter to confirm"), "{name}: 전제");
+        let t = fx.seat("worker-1", agent, T);
+        paint_at(&t, &scr, cur);
+        let r = fx.key(W, &t, "Down");
+        let got = fx.bytes(&t);
+        if r["ok"] != json!(true) || got != b"\x1b[B" {
+            bad.push(format!("{name}: 바이트 {got:?} · {}", r["error"]["code"]));
+        }
+    }
+    assert!(bad.is_empty(), "보통 화면을 창으로 읽었다 {} 건\n{}", bad.len(), bad.join("\n"));
+}
+
 /// 죽은 좌석(창 그림 아래 셸)과 살았는지 모르는 좌석은 막지 않는다 — 되살리기의 입력줄 정리 키가 닿는다.
 #[test]
 fn r7_r8_dead_or_unknown_seats_are_not_gated() {

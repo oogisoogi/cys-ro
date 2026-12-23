@@ -23165,6 +23165,177 @@ mod tests {
         d12_cleanup(&daemon, &dir);
     }
 
+    /// 감지 주기는 팩의 agents.json 이 있어야 돈다 — 임베드 판을 그대로 둔다.
+    fn m24_agents(dir: &std::path::Path) {
+        let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+        std::fs::write(dir.join("agents.json"), embed).unwrap();
+    }
+
+    /// 화면을 새로 그린다(60×120 · 커서 = 선택 줄).
+    fn m24_show(seat: &crate::state::Surface, text: &str) {
+        m24_show_cols(seat, text, 120);
+    }
+
+    fn m24_show_cols(seat: &crate::state::Surface, text: &str, cols: u16) {
+        let row = text.lines().position(|l| l.trim_start().starts_with("❯ 1.")).expect("선택 줄") + 1;
+        let mut p = seat.parser.lock().unwrap();
+        p.set_size(60, cols);
+        p.process(format!("\x1b[2J\x1b[H{}\x1b[{row};1H", text.replace('\n', "\r\n")).as_bytes());
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex 2R ①) 질문 창은 승인 카드를 내지 않는다 — 질문 글에 허락 창 문구가 있으면 감지가
+    /// 지문 없는 카드를 세웠고, 사람이 질문에 답한 뒤 뜬 **진짜** Bash 허락 창을 그 옛 카드의 허용이 눌렀다(지문이 없어 교체도 안 됨).
+    #[test]
+    fn m24_question_window_raises_no_card_that_could_allow_the_next_tool() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("m24-ask-card", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_860;
+        let _master = v7_pane(&daemon, "master", pid);
+        let bash = include_str!("testdata/claude_2_1_356_bash.txt");
+        let foots = ["↑/↓ to navigate · enter to select · esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel"];
+        let mut bad: Vec<String> = Vec::new();
+        for (i, foot) in foots.iter().enumerate() {
+            let (seat, sink) = d24_seat(&daemon, &dir, &format!("ask{i}"), pid + 1 + i as u32, false);
+            let ask = format!("● 작업\n{}\n  Ask · Deploy\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  {foot}", "─".repeat(120));
+            m24_show(&seat, &ask);
+            crate::governance::scan_approvals_once(&daemon, &mut Default::default());
+            let old = daemon.pending_daemon_approvals(seat.id);
+            if !old.is_empty() {
+                bad.push(format!("꼬리 {i}: 질문 창에 승인 카드를 냈다"));
+            }
+            m24_show(&seat, bash);
+            crate::governance::scan_approvals_once(&daemon, &mut Default::default());
+            for rid in &old {
+                let r = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": "allow"}));
+                if r["result"]["actuated"] == json!("return") || !d24_sink_bytes(&sink, false).is_empty() {
+                    bad.push(format!("꼬리 {i}: 질문 때의 카드가 다음 Bash 창을 허락했다 {r}"));
+                }
+            }
+            // 진짜 창의 카드는 지문을 달고 새로 선다.
+            let now = daemon.pending_daemon_approvals(seat.id);
+            if now.len() != 1 || !daemon.approval_fps.lock().unwrap().contains_key(&now[0]) {
+                bad.push(format!("꼬리 {i}: 진짜 허락 창의 카드 {now:?}(지문 있는 하나여야 함)"));
+            }
+            // 허락 창의 카드가 남은 채 질문 창으로 바뀌면 그 카드는 닫힌다(정리는 계속).
+            m24_show(&seat, &ask);
+            crate::governance::scan_approvals_once(&daemon, &mut Default::default());
+            if !daemon.pending_daemon_approvals(seat.id).is_empty() {
+                bad.push(format!("꼬리 {i}: 질문 창인데 앞 카드가 남았다"));
+            }
+        }
+        d12_cleanup(&daemon, &dir);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// ★(codex 3R 1) 좁은 창에서 꼬리가 세 줄·네 줄·다섯 줄로 접혀도 질문 창이다 — 카드 0 · 앞 카드의 허용·거부 0.
+    /// (종전 = 마지막 두 줄까지만 이어 봐서 25열 화면이 허락 창으로 읽혔고 Return 이 들어갔다.)
+    #[test]
+    fn m24_narrow_question_window_is_neither_a_card_nor_a_target() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("m24-narrow", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_875;
+        let _master = v7_pane(&daemon, "master", pid);
+        let ask25 = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n";
+        let ask16 = "  Do you want to\n  create a.rs?\n  ❯ 1. Yes\n    2. No\n";
+        let screens = [
+            ("25열 옛 꼬리", 25usize, ask25, "  Enter to select · ↑/↓\n  to navigate · Esc to\n  cancel"),
+            ("25열 새 꼬리", 25, ask25, "  ↑/↓ to navigate ·\n  enter to select · esc\n  to cancel"),
+            ("16열 옛 꼬리", 16, ask16, "  Enter to\n  select · ↑/↓\n  to navigate ·\n  Esc to cancel"),
+            ("16열 새 꼬리", 16, ask16, "  ↑/↓ to\n  navigate ·\n  enter to\n  select · esc\n  to cancel"),
+        ];
+        let mut bad: Vec<String> = Vec::new();
+        for (i, (name, cols, body, foot)) in screens.iter().enumerate() {
+            let text = format!("{}\n  Ask · Deploy\n\n{body}\n{foot}", "─".repeat(*cols));
+            for (j, decision) in ["allow", "deny"].iter().enumerate() {
+                let (seat, sink) = d24_seat(&daemon, &dir, &format!("nw{i}{j}"), pid + 1 + (2 * i + j) as u32, true);
+                let old = d24_item(&daemon, seat.id); // 앞 Bash 창의 카드가 남은 채
+                m24_show_cols(&seat, &text, *cols as u16);
+                let r = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": old, "decision": decision}));
+                let got = d24_sink_bytes(&sink, false);
+                if !got.is_empty() || r["error"]["code"] != json!("approval_screen_gone") {
+                    bad.push(format!("{name}/{decision}: 앞 카드의 결정이 질문에 들어갔다 PTY {got:02x?} · {r}"));
+                }
+                crate::governance::scan_approvals_once(&daemon, &mut Default::default());
+                if !daemon.pending_daemon_approvals(seat.id).is_empty() {
+                    bad.push(format!("{name}/{decision}: 질문 창에 승인 카드를 냈다"));
+                }
+            }
+        }
+        d12_cleanup(&daemon, &dir);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// ★(codex 3R 2) 질문 창 때문에 앞 카드를 닫았으면 그 좌석의 60초 억제도 푼다 — Bash 카드 → 질문 → 진짜 Edit 창이 60초 안에 이어지면
+    /// Edit 카드가 그 주기에 나간다(종전 = 60초까지 카드도 master 각성도 없음). 억제 기록은 실제 틱처럼 주기 사이에 이어 준다.
+    #[test]
+    fn m24_next_permission_after_a_question_is_not_held_by_the_debounce() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("m24-debounce", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_890;
+        let _master = v7_pane(&daemon, "master", pid);
+        let (seat, _sink) = d24_seat(&daemon, &dir, "db", pid + 1, false);
+        let (other, _sink2) = d24_seat(&daemon, &dir, "db2", pid + 2, false);
+        let mut debounce = std::collections::HashMap::new();
+        let mut cards = |s: &Arc<crate::state::Surface>, text: &str| {
+            m24_show(s, text);
+            crate::governance::scan_approvals_once(&daemon, &mut debounce);
+            daemon.pending_daemon_approvals(s.id)
+        };
+        let bash = include_str!("testdata/claude_2_1_356_bash.txt");
+        let ask = format!("{}\n  Ask · Deploy\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  ↑/↓ to navigate · enter to select · esc to cancel", "─".repeat(120));
+        let first = cards(&seat, bash);
+        let far = cards(&other, bash);
+        let during = cards(&seat, &ask);
+        let after = cards(&seat, include_str!("testdata/claude_2_1_356_edit.txt"));
+        let far_after = daemon.pending_daemon_approvals(other.id);
+        // 대조: 질문을 거치지 않고 창이 사라졌다 다시 뜬 좌석의 60초 억제는 그대로다.
+        let gone = cards(&other, "● 끝\n  ❯ 1. 목록");
+        let again = cards(&other, bash);
+        d12_cleanup(&daemon, &dir);
+        assert_eq!((first.len(), during.len()), (1, 0), "Bash 카드 1 → 질문 0");
+        assert_eq!(after.len(), 1, "질문 뒤 진짜 Edit 창의 카드가 억제에 막혔다");
+        assert_ne!(after, first);
+        assert_eq!(far, far_after, "다른 좌석의 카드는 그대로");
+        assert_eq!((gone.len(), again.len()), (0, 0), "질문이 아닌 갈래의 억제는 종전 그대로");
+    }
+
+    /// ★(codex 2R ②) 바뀐 내용에 질문 꼬리 글자가 든 **진짜** Edit 허락 창은 질문 창이 아니다 — 카드가 나가고 허용·거부가 들어간다.
+    /// 질문 창인지는 꼬리가 화면의 맨 끝 문단일 때만 정한다.
+    #[test]
+    fn m24_edit_window_quoting_a_question_footer_still_gets_a_card_and_a_key() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("m24-edit-quote", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_865;
+        let _master = v7_pane(&daemon, "master", pid);
+        let edit = include_str!("testdata/claude_2_1_356_edit.txt");
+        assert_eq!(edit.matches(" 1 +new").count(), 1);
+        let quotes = ["Enter to select · ↑/↓ to navigate · Esc to cancel", "↑/↓ to navigate · enter to select · esc to cancel"];
+        let mut bad: Vec<String> = Vec::new();
+        for (i, (quote, decision, key, bytes)) in
+            quotes.iter().flat_map(|q| [(q, "allow", "return", &b"\r"[..]), (q, "deny", "escape", &b"\x1b"[..])]).enumerate()
+        {
+            let (seat, sink) = d24_seat(&daemon, &dir, &format!("eq{i}"), pid + 1 + i as u32, false);
+            m24_show(&seat, &edit.replace(" 1 +new", &format!(" 1 +{quote}")));
+            crate::governance::scan_approvals_once(&daemon, &mut Default::default());
+            let cards = daemon.pending_daemon_approvals(seat.id);
+            let [rid] = cards.as_slice() else {
+                bad.push(format!("{quote}/{decision}: 카드 {}장", cards.len()));
+                continue;
+            };
+            let r = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": decision}));
+            let got = d24_sink_bytes(&sink, true);
+            if r["result"]["actuated"] != json!(key) || got != bytes {
+                bad.push(format!("{quote}/{decision}: {r} · PTY {got:02x?}"));
+            }
+        }
+        d12_cleanup(&daemon, &dir);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     fn d2_paint(seat: &crate::state::Surface, cmd: &str) {
         let mut parser = seat.parser.lock().unwrap();
         parser.process(b"\x1b[2J\x1b[H");

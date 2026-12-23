@@ -5733,8 +5733,12 @@ mod tests {
     #[test]
     fn boot_is_not_held_by_an_answer_that_quotes_the_new_footer() {
         let gates = first_run_gates::builtin();
+        // 관문 문면은 베끼지 않고 원천에서 읽는다(H-READY-13 — 이 파일에 문면 사본 금지).
+        let question = first_run_gates::fixtures::FOLDER_TRUST_2_1_356.lines().nth(1).expect("질문 줄").trim();
+        assert!(question.ends_with('?'), "{question}");
+        let after_question = format!("{question} 뒤에\n  enter to confirm · esc to cancel");
         for (&(agent, below), marker) in first_run_gates::fixtures::IDLE_INPUT_BOXES.iter().zip(["❯", "›", ">"]) {
-            for hint in ["enter to confirm · esc to cancel", "Trust this folder? 뒤에\n  enter to confirm · esc to cancel"] {
+            for hint in ["enter to confirm · esc to cancel", after_question.as_str()] {
                 let screen = format!("● 창 안내의 뜻:\n  {hint}\n{below}");
                 let mut o = boot_all_open(&screen, &gates);
                 o.marker = Some(marker);

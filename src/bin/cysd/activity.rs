@@ -1043,10 +1043,12 @@ impl Grammar for ClaudeR1 {
         // 2.1.356 draws the same footers in lower case and in another order (`… · enter to select · esc to cancel`), so a
         // footer is also a row whose `·` chunks include both hints, letter case ignored (1.1.24 · TICKET=cysr-1124-modalread-1223).
         // A dialog replaces the composer, so with an intact composer such a row is body text (an answer explaining it · codex 1R).
+        // The transcript view has no composer either, so the row must also be the last written one (codex F3 · cysr-1124-merge-1223).
         let composer = Self::composer_intact(v);
+        let bottom = v.rows.iter().rev().map(|(_, l)| l.trim()).find(|l| !l.is_empty());
         let hints = |l: &str, a: &str, b: &str| {
             let has = |want: &str| l.split('·').any(|c| c.trim().eq_ignore_ascii_case(want));
-            !composer && has(a) && has(b)
+            !composer && bottom == Some(l) && has(a) && has(b)
         };
         let permission = trimmed().any(|l| {
             l.starts_with("Esc to cancel · Tab to amend") || l == "Do you want to proceed?" || hints(l, "esc to cancel", "tab to amend")

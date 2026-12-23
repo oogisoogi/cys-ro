@@ -107,18 +107,70 @@ fn modalread_refuse_on_approval_writes_nothing_over_the_new_windows() {
 }
 
 /// 오퍼레이터 집행(D24ⓐ `feed reply`)은 새로 읽히게 된 창을 「도구 허락 창」으로 넓혀 읽지 않는다 — 허용도 거부(Esc)도 키 0.
+/// 질문 창도 같다(합친 머리 codex F1): 앞 승인 카드가 남은 사이 새 질문 창이 뜨면 카드의 「거부」 가 그 질문에 Esc 를 넣었다. 질문 글에
+/// 허락 창 문구(`Do you want to proceed?`)가 있고 1번이 `Yes` 인 창 = 「허용」 의 Return 까지 들어가던 꼴.
 #[test]
 fn modalread_operator_actuation_does_not_reach_confirm_windows() {
     let fx = fx("modalread-actuate");
     let t = agent_pane_settled(&fx, "worker-1", P + 3402);
-    for name in ["trust", "bypass", "limit", "api-key"] {
-        let text = NEW_WINDOWS.iter().find(|(n, _)| *n == name).unwrap().1;
+    let ask_yes = |foot: &str| format!("● 작업\n{RULE}\n  Ask · Deploy\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  {foot}");
+    let mut screens: Vec<(&str, String)> = ["trust", "bypass", "limit", "api-key", "ask"]
+        .iter()
+        .map(|name| (*name, NEW_WINDOWS.iter().find(|(n, _)| n == name).unwrap().1.to_string()))
+        .collect();
+    screens.push(("ask-old-vm1", include_str!("testdata/claude_askuserquestion_vm_r1001.txt").to_string()));
+    screens.push(("ask-says-proceed", ask_yes("↑/↓ to navigate · enter to select · esc to cancel")));
+    screens.push(("ask-says-proceed-old", ask_yes("Enter to select · ↑/↓ to navigate · Esc to cancel")));
+    let mut bad: Vec<String> = Vec::new();
+    for (name, text) in &screens {
         show(&t, text);
+        assert!(crate::governance::seat_approval_pending(&fx.daemon, &t), "{name}: 쓰기 직전 판독은 창으로 읽어야 한다");
         for allow in [true, false] {
             let w0 = t.inject_track.wrote();
-            assert_eq!(crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow), Err("gone"), "{name} allow={allow}");
-            assert_eq!(t.inject_track.wrote() - w0, 0, "{name} allow={allow}: 키를 썼다");
+            let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+            let wrote = t.inject_track.wrote() - w0;
+            if got != Err("gone") || wrote != 0 {
+                bad.push(format!("{name} allow={allow}: {got:?} · 쓰기 +{wrote}"));
+            }
         }
+        if let Some(fp) = crate::governance::approval_fingerprint_now(&t) {
+            bad.push(format!("{name}: 승인 창 지문을 만들었다({fp})"));
+        }
+    }
+    assert!(bad.is_empty(), "허락 창이 아닌 창에 집행했다:\n{}", bad.join("\n"));
+    // 대조: 진짜 허락 창은 그대로 누른다.
+    for (allow, key) in [(true, "return"), (false, "escape")] {
+        show(&t, NEW_WINDOWS[0].1);
+        let w0 = t.inject_track.wrote();
+        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        assert!(got.is_ok(), "허락 창 {key}: {got:?}");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(t.inject_track.wrote() > w0, "허락 창 {key}: 키가 안 갔다");
+    }
+}
+
+/// 질문 창에 답하는 정상 길은 그대로다 — 화면 터미널에서 친 키(`human`)와 다른 좌석이 보낸 화살표·Return 은 「창이면 쓰지 마라」 를
+/// 달지 않으므로 창에 들어간다. (대화 화면·폰에서 보낸 **글**은 전부터 창 위에 쓰지 않는다 = 위 refuse 시험.)
+#[test]
+fn modalread_answering_a_question_by_key_still_reaches_the_window() {
+    let fx = fx("modalread-answer");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3404);
+    let ask = NEW_WINDOWS.iter().find(|(n, _)| *n == "ask").unwrap().1;
+    let ways = [
+        // 키 보내기가 먼저 — 사람이 친 직후에는 타이핑 보호가 프로그램의 키를 막는다(창과 무관한 종전 동작).
+        ("키 보내기 Down", "surface.send_key", json!({"key": "Down"})),
+        ("키 보내기 Return", "surface.send_key", json!({"key": "Return"})),
+        ("터미널에서 친 화살표", "surface.send_text", json!({"text": "\u{1b}[B", "human": true})),
+        ("터미널에서 친 Enter", "surface.send_text", json!({"text": "\r", "human": true})),
+    ];
+    for (name, method, mut params) in ways {
+        show(&t, ask);
+        let w0 = t.inject_track.wrote();
+        params["surface_id"] = json!(t.id);
+        let r = rpc(&fx, None, method, params);
+        assert_eq!(r["ok"], json!(true), "{name}: {r}");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(t.inject_track.wrote() > w0, "{name}: 키가 창에 안 갔다");
     }
 }
 

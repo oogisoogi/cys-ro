@@ -1145,6 +1145,40 @@ fn rf1_seat_approval_live_truth_table() {
     assert!(!live(&bare), "마커 없는 좌석도 관문 화면이면 false");
 }
 
+/// ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex F2) 늦은 짝 Return 이 「확인」 창(API 키 · 한도)의 기본 선택을 대신 누르지 않는다 —
+/// 큐로 넘어간 본문의 표가 살아 있는 동안 그 창이 뜨고, 같은 발신자의 Return 이 반사 창(2초) 뒤에 왔다. 질문 창은 종전대로 쓴다(U8-P1).
+#[test]
+fn f2_late_pair_return_does_not_answer_a_confirm_window() {
+    let screens = [
+        ("api-key", include_str!("testdata/claude_2_1_356_api_key.txt"), false),
+        ("limit", include_str!("testdata/claude_2_1_356_limit.txt"), false),
+        ("ask", include_str!("testdata/claude_2_1_356_ask.txt"), true),
+    ];
+    for (i, (name, screen, written)) in screens.into_iter().enumerate() {
+        let fx = fx(&format!("f2-{name}"));
+        let (a, b) = (P + 470 + 2 * i as u32, P + 471 + 2 * i as u32);
+        let t = pane(&fx, "worker-1", a);
+        let x = pane(&fx, "master", b);
+        typing_on(&t);
+        send_fallback(&fx, Some(b), &t, "[보고] 완료");
+        typing_off(&t);
+        t.parser.lock().unwrap().set_size(60, 120);
+        paint_screen(&t, screen.trim());
+        age_ticket(&t, x.id, 5_600);
+        let before = counts(&t);
+        assert_eq!(crate::governance::seat_approval_live(&fx.daemon, &t), written, "{name}: 승인이 살아 있는가");
+        let resp = pair_return(&fx, Some(b), &t);
+        if written {
+            assert_sent(&resp);
+        } else {
+            assert_absorbed(&resp, "pair", "queued");
+            assert_eq!(counts(&t), before, "{name}: 쓰기 0");
+            // 창을 정말 누르려는 다음 Return 은 간다(표는 1회).
+            assert_sent(&pair_return(&fx, Some(b), &t));
+        }
+    }
+}
+
 // ─────── ★B(0.14.42) 교차 소켓 Claimed 키 — 검증 신원이 없을 때만 자기신고 `from` 으로 표를 연다 ───────
 //
 // 설계 B(design-B-final · A2 표 구조 재사용): A2 표는 **검증 신원**(커널 peer pid → 이 데몬의 좌석)만 키로 썼다.

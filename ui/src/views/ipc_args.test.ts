@@ -343,8 +343,9 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     `"surface.send_text" => {`(60,377자)·`"surface.send_key" => {`(36,750자) 갈래 = c15b6ba9f 와 바이트 같음 → 사람 쓰기 길 무접촉.
   //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · codex 1R b 2절 · 의식적 재핀) handlers.rs = `surface.send_text` 의 「사람이 아닌 입력」 갈래(`if !human`) 안에서만 —
   //     정비 중의 순환 `/clear` 를 보류하지 않고 거절. 사람 표지가 있는 글은 이 갈래에 들어오지 않는다 · `surface.send_key` 갈래와 state.rs 는 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · agy 검토 3 · 의식적 재핀) handlers.rs = `usage.register` 갈래(승인 방식 넘기기)와 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 바이트 같음.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "246fb626c812afd949e93f9439970692af16cbc10e5ab17349501ae84e672616",
+    "src/bin/cysd/handlers.rs": "d572491679c5b5a533bd99a0b42a091d9907a34c75aba8f94b04902be7887b12",
     "src/bin/cysd/state.rs": "b7beeb5d08213e1a7cae1143711bd5deb61d629718870803d2bd9b5867d6c64f",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

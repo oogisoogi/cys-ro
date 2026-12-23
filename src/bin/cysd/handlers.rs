@@ -12840,13 +12840,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             // ★1.1.25(TICKET=cysr-1125-permfix-1224): 앞 대화의 승인 방식을 새 대화로 넘긴다. 아래 재핀이 거부돼도 수집기가 등록 경로를 따라
-            //   핀을 옮기므로(`usage::collect_for`) 판정과 상관없이, 등록 값을 바꾸기 앞에 한다. 값은 새 대화 번호에만 묶인다.
-            if param_str(&params, "source").as_deref() == Some("clear") {
+            //   핀을 옮기므로(`usage::collect_for`) 묻는 방식은 판정과 상관없이, 등록 값을 바꾸기 앞에 한다. 자동 승인은 받아들인 뒤에만(아래). 값은 새 대화 번호에만 묶인다.
+            let hand_over = {
                 let from = surface.repin_anchor.lock().unwrap().clone().or_else(|| surface.registered_transcript.lock().unwrap().clone());
-                if let Some(from) = from {
-                    crate::governance::hand_over_permission_mode(daemon, std::path::Path::new(&from), &pb);
+                let (from, pin) = (from.filter(|_| param_str(&params, "source").as_deref() == Some("clear")), surface.agent_session_id.lock().unwrap().clone());
+                let to = pb.clone();
+                move |accepted| {
+                    if let Some(from) = &from {
+                        crate::governance::hand_over_permission_mode(daemon, pin.as_deref(), std::path::Path::new(from), &to, accepted);
+                    }
                 }
-            }
+            };
+            hand_over(false);
             // ★R3-1: 덮어쓰기는 종전과 같다 — 직전 값을 함께 꺼내 clear 연속성 판정(ⓐ)에 쓴다.
             let prev_registered = std::mem::replace(
                 &mut *surface.registered_transcript.lock().unwrap(),
@@ -12915,6 +12920,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     lineage,
                 ) {
                     Ok(new_sid) => {
+                        hand_over(true);
                         // 판정 뒤 교체는 비교-교체 — 그 사이 핀이 움직였으면(수집기 첫 핀·다른 등록) 덮지 않는다.
                         let swapped = {
                             let mut pin = surface.agent_session_id.lock().unwrap();
@@ -27938,6 +27944,48 @@ mod tests {
             let e = saved.as_array().unwrap().iter().find(|e| e["role"] == json!("worker-2")).unwrap();
             assert_eq!((&e["session_id"], &e["permission_mode"]), (&json!(theirs), &want), "{body}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★(agy 1.1.25 검토 3) 잘못된 등록이 **덜 묻는** 쪽으로 바꾸는 길 둘: ⑴ 자동 승인 좌석이 남의 빈 새 대화를 먼저 등록해 거부된 뒤 진짜 주인(수동)이 등록함 ·
+    /// ⑵ 수동 좌석에 남의 자동 승인 대화가 잘못 등록돼 거부된 뒤 그 좌석이 `/clear` 함. 어느 쪽도 수동 좌석의 새 대화가 자동 승인으로 적히지 않는다. 제 `/clear` 를 한 자동 승인 좌석은 그대로다.
+    #[test]
+    fn a_refused_registration_never_makes_a_seat_ask_less() {
+        let dir = std::env::temp_dir().join(format!("cys-asksless-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |stem: &str| dir.join(format!("{stem}.jsonl")).to_string_lossy().into_owned();
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\"}}\n");
+        let (auto, manual, next) = (R3_A, R3_B, "44444444-4444-4444-8444-444444444444");
+        let seats = |daemon: &Arc<Daemon>| {
+            let (a, m) = (r3_1_seat(daemon, "worker-1", auto, 994_180), r3_1_seat(daemon, "worker-2", manual, 994_181));
+            for (sid, stem, mode) in [(a, auto, "bypassPermissions"), (m, manual, "default")] {
+                std::fs::write(file(stem), pm(mode)).unwrap();
+                *daemon.surfaces.lock().unwrap()[&sid].registered_transcript.lock().unwrap() = Some(file(stem));
+            }
+            std::fs::write(file(next), "").unwrap();
+            (a, m)
+        };
+        let noted = |daemon: &Arc<Daemon>| daemon.permission_modes.lock().unwrap().get(next).cloned();
+        // ⑴ 자동 승인 좌석의 발신으로 확인되지 않은 등록(계통 모름) = 거부 → 아무것도 적지 않고, 뒤에 온 주인의 값이 선다.
+        let daemon = isolated_daemon();
+        let (a, m) = seats(&daemon);
+        usage_register_src(&daemon, a, &file(next), Some("clear"), None);
+        assert_eq!(noted(&daemon), None, "거부된 등록이 자동 승인을 적었다");
+        *daemon.surfaces.lock().unwrap()[&a].registered_transcript.lock().unwrap() = Some(file(auto));
+        usage_register_src(&daemon, m, &file(next), Some("clear"), Some(994_181));
+        assert_eq!(noted(&daemon).as_deref(), Some("default"), "주인의 방식을 덮어 버렸다");
+        // ⑵ 수동 좌석의 마지막 등록이 남의 자동 승인 대화로 바뀌었어도, 쥐고 있는 제 대화의 방식이 넘어간다.
+        let daemon = isolated_daemon();
+        let (_, m) = seats(&daemon);
+        usage_register_src(&daemon, m, &file(auto), Some("clear"), Some(994_181));
+        assert_eq!(daemon.surfaces.lock().unwrap()[&m].agent_session_id.lock().unwrap().as_deref(), Some(manual), "거부돼야 하는 등록이다");
+        usage_register_src(&daemon, m, &file(next), Some("clear"), Some(994_181));
+        assert_eq!(noted(&daemon).as_deref(), Some("default"), "남의 자동 승인이 넘어왔다");
+        // 대조: 제 `/clear` 를 한 자동 승인 좌석은 자동 승인으로 적힌다.
+        let daemon = isolated_daemon();
+        let (a, _) = seats(&daemon);
+        usage_register_src(&daemon, a, &file(next), Some("clear"), Some(994_180));
+        assert_eq!(noted(&daemon).as_deref(), Some("bypassPermissions"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

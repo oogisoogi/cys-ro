@@ -5,7 +5,8 @@
 ## 의존성
 
 ```bash
-python3 -c "import feedparser" 2>/dev/null || pip install feedparser -q
+python3 -c "import feedparser"                    # 확인
+python3 -m pip install --user feedparser        # 사용자가 설치를 원할 때만(스스로 깔지 않는다)
 ```
 
 ## RSS 자동 발견

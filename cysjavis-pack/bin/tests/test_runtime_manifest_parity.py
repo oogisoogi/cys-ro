@@ -301,6 +301,22 @@ class ManifestSchemaParityTests(unittest.TestCase):
         got = set().union(*pins.values())
         self.assertEqual(1, len(got), "두 Windows 레인의 pip 고정 판이 갈렸다: %r" % pins)
 
+    def test_both_windows_lanes_send_new_packages_to_the_user_folder(self):
+        """1.1.24(cysr-1124-pipini-1223) — 동봉 파이썬의 pip.ini 는 두 레인이 같은 줄로, get-pip 뒤 · 봉인 앞에 놓는다.
+        뒤바뀌면 pip 자신이 사용자 폴더로 가거나(앞), pip.ini 가 봉인 「추가」 로 잡힌다(뒤)."""
+        seen = set()
+        for p in WIN_WIRING:
+            code = [l.strip() for l in read(p).split("\n") if not l.lstrip().startswith("#")]
+            name = os.path.basename(p)
+            ini = [i for i, l in enumerate(code) if l.startswith("printf ") and l.endswith('> "$RT/python/pip.ini"')]
+            self.assertEqual(1, len(ini), "%s: pip.ini 를 쓰는 줄이 하나가 아니다" % name)
+            pip = max(i for i, l in enumerate(code) if re.search(r"python3?\.exe\S*\s+\S*get-pip\.py", l))
+            seal = min(i for i, l in enumerate(code) if re.search(EMIT_CALL_RE, l))
+            self.assertTrue(pip < ini[0] < seal, "%s: 자리가 어긋났다 %r" % (name, (pip, ini[0], seal)))
+            seen.add(code[ini[0]])
+        self.assertEqual(1, len(seen), "두 Windows 레인의 pip.ini 줄이 다르다: %r" % seen)
+        self.assertIn("[install]\\nuser = true", seen.pop())
+
     def test_windows_lane_ships_the_manifest_as_a_bundle_resource(self):
         conf = os.path.join(REPO, "src-tauri", "tauri.windows.conf.json")
         self.assertTrue(os.path.isfile(conf))

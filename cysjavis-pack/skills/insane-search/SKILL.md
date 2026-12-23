@@ -241,17 +241,17 @@ result = fetch(
 
 힌트는 **현재 호출 1회에만** 적용되며 저장되지 않는다.
 
-## 의존성 자동 설치
+## 의존성 (스스로 깔지 않는다)
 
-최초 호출 시 필요 패키지를 자동 설치한다. **curl_cffi는 0.15.0 이상**을 요구한다 — 0.15부터
+없으면 그 경로만 건너뛰고 무엇이 없는지 결과에 적는다. **curl_cffi는 0.15.0 이상**을 요구한다 — 0.15부터
 `impersonate="chrome"`이 최신 Chrome(146+) 지문으로 갱신되고(0.14는 chrome142에 고정), HTTP/3 지문과
-SSRF-safe redirect 기본값이 추가됐다. 아래 가드는 **미설치뿐 아니라 0.15 미만이면 업그레이드**한다:
+SSRF-safe redirect 기본값이 추가됐다. 첫 줄은 확인이고, 둘째 줄은 **사용자가 설치를 원할 때만** 쓰는 명령이다:
 ```bash
-python3 -c "import curl_cffi,bs4,yaml; v=curl_cffi.__version__.split('.'); assert (int(v[0]),int(v[1]))>=(0,15)" 2>/dev/null \
-  || pip install -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml -q
+python3 -c "import curl_cffi,bs4,yaml; v=curl_cffi.__version__.split('.'); assert (int(v[0]),int(v[1]))>=(0,15)"
+python3 -m pip install --user -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml
 ```
 
-Playwright 로컬 경로 사용 시 Node가 필요:
+Playwright 로컬 경로는 Node가 필요하다. 이것도 사용자가 설치를 원할 때만:
 ```bash
 npm i -g playwright playwright-extra puppeteer-extra-plugin-stealth
 npx playwright install chrome

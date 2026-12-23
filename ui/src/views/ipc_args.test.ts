@@ -339,8 +339,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     `"system.topology" => {` 응답에 `permission_modes` 칸 + 시험 둘 · state.rs = Daemon 에 그 값을 두는 칸 하나 —
   //     `"surface.send_text" => {`(58,454자)·`"surface.send_key" => {`(32,475자) 갈래 = a364f8978 과 바이트 같음 → 사람 쓰기 길 무접촉.
   //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → bfe350e449b5a9fe… · state → b7beeb5d08213e1a…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-permfix-1224 · 790 VERIFY 7-1 · 의식적 재핀) handlers.rs = 시험 하나만 더함(고침은 governance.rs) · state.rs 그대로 —
+  //     `"surface.send_text" => {`(60,377자)·`"surface.send_key" => {`(36,750자) 갈래 = c15b6ba9f 와 바이트 같음 → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "bfe350e449b5a9fe75b464348ad8e8492662c0c6fa3c98df1cd6de53b2ef3bfb",
+    "src/bin/cysd/handlers.rs": "9d6b0e192aae4e6e091fcc37bea65a39830dda998986c84d8d59790f6c958a72",
     "src/bin/cysd/state.rs": "b7beeb5d08213e1a7cae1143711bd5deb61d629718870803d2bd9b5867d6c64f",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

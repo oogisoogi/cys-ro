@@ -3767,14 +3767,19 @@ pub fn saved_permission_modes(daemon: &Daemon, saved: &serde_json::Value) -> ser
 
 /// `/clear` 로 대화가 `from` 에서 `to` 로 바뀔 때 승인 방식을 넘긴다 — claude 는 새 대화의 기록에 첫 말을 걸 때까지 방식을 적지 않는다.
 /// 새 번호가 좌석에 붙기 **앞에** 부른다(붙은 뒤 넘기면 그 사이의 저장에 빈칸이 남는다).
+/// 재핀 판정을 기다리지 않는다 — 거부돼도 수집기가 번호를 옮긴다(발신 계통을 못 읽는 기계에서는 제 `/clear` 도 거부된다). 그래서 남의 대화를 잘못 등록한 때를 여기서
+/// 거른다: `/clear` 는 늘 빈 새 대화를 만들므로, 승인 방식을 이미 아는 대화는 덮지 않는다.
 pub(crate) fn hand_over_permission_mode(daemon: &Arc<Daemon>, from: &std::path::Path, to: &std::path::Path) {
     let id = |p| crate::usage::extract_session_id("claude", p);
     let (Some(old), Some(new)) = (id(from), id(to)) else { return };
     if old == new {
         return;
     }
-    let noted = saved_permission_modes(daemon, &load_saved_topology(daemon).0)[&old].as_str().map(String::from);
-    if let Some(mode) = cys::permission_mode::of_conversation(from, noted.as_deref()) {
+    let known = saved_permission_modes(daemon, &load_saved_topology(daemon).0);
+    if cys::permission_mode::of_conversation(to, known[&new].as_str()).is_some() {
+        return;
+    }
+    if let Some(mode) = cys::permission_mode::of_conversation(from, known[&old].as_str()) {
         daemon.permission_modes.lock().unwrap().insert(new, mode.into());
     }
 }

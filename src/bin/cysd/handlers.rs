@@ -27904,6 +27904,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// ★1.1.25(790 VERIFY 7-1): 남의 대화를 `/clear` 로 잘못 등록해 재핀이 거부돼도, 그 대화에 이미 있는 승인 방식은 덮이지 않는다.
+    #[test]
+    fn a_refused_clear_never_overwrites_another_conversations_mode() {
+        let dir = std::env::temp_dir().join(format!("cys-refusedmode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |stem: &str| dir.join(format!("{stem}.jsonl")).to_string_lossy().into_owned();
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\"}}\n");
+        let (auto, manual, theirs) = (R3_A, R3_B, "33333333-3333-4333-8333-333333333333");
+        // (남의 대화 기록, 앞서 `/clear` 로 넘겨받았나, 등록 뒤 좌석 기록의 값)
+        for (body, handed, want) in [(String::new(), true, json!("default")), (pm("plan"), false, Value::Null), (pm("default"), false, Value::Null)] {
+            let daemon = isolated_daemon();
+            let (mine, other) = (r3_1_seat(&daemon, "worker-1", auto, 994_170), r3_1_seat(&daemon, "worker-2", manual, 994_171));
+            for (sid, stem, mode) in [(mine, auto, "bypassPermissions"), (other, manual, "default")] {
+                std::fs::write(file(stem), pm(mode)).unwrap();
+                *daemon.surfaces.lock().unwrap()[&sid].registered_transcript.lock().unwrap() = Some(file(stem));
+            }
+            std::fs::write(file(theirs), &body).unwrap();
+            if handed {
+                usage_register_src(&daemon, other, &file(theirs), Some("clear"), Some(994_171));
+            }
+            *daemon.surfaces.lock().unwrap()[&other].agent_session_id.lock().unwrap() = Some(theirs.into());
+            let mut rx = daemon.bus.subscribe();
+            usage_register_src(&daemon, mine, &file(theirs), Some("clear"), Some(994_170));
+            assert_eq!(r3_1_repin_events(&mut rx), vec![("usage.session_repin_skipped".to_string(), Some("held_by_other_seat".to_string()))]);
+            crate::governance::persist_topology(&daemon);
+            let saved = crate::governance::load_saved_topology(&daemon).0;
+            let e = saved.as_array().unwrap().iter().find(|e| e["role"] == json!("worker-2")).unwrap();
+            assert_eq!((&e["session_id"], &e["permission_mode"]), (&json!(theirs), &want), "{body}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 값은 좌석이 아니라 대화에 묶인다 — 되살리는 새 좌석이 역할을 쥐며 줄을 비워도 잃지 않고, 다른 대화로 뜬 좌석에는 묻지 않는다.
     #[test]
     fn a_saved_permission_mode_follows_its_conversation_only() {

@@ -121,6 +121,21 @@ class O_OwnerDeskTurnMarker(unittest.TestCase):
         self.assertIsNone(load(self.carry))
         self.assertTrue(load(self.turn)["owner"])
 
+    def test_prompt_still_reminds_when_only_the_carry_is_refused(self):
+        """표지는 적혔는데 뒤이은 소비(남길 이월 · 폰 알림 횟수)가 거부됐다 — 그 입력의 점검 줄은 그대로 싣고 사실을 남긴다."""
+        self.M._save_carry([{"k": "saved", "text": "가"}, {"k": "saved", "text": "나"}])
+        real = self.M._fit
+
+        def one_carry(event, must, groups):                               # 이월 하나만 실린 판(하나는 남아 다시 적어야 한다)
+            return real(event, must, [(t, items[:1] if t == "carry" else items, n) for t, items, n in groups])
+        with mock.patch.object(self.M, "_fit", one_carry):
+            rc, out = self.hook("prompt", {"prompt": "보고서 정리해 줘"}, denied=(self.carry,))
+        self.assertEqual(rc, 0)
+        self.assertIn("오너 지시 점검", self.ctx(out))
+        self.assertEqual(len(load(self.carry)["items"]), 2)
+        self.assertTrue(load(self.turn)["owner"])
+        self.assertTrue(self.noted())
+
     def test_settling_twice_does_not_double_the_carry(self):
         """앞 턴 정산: 이월은 적혔는데 「정산함」 표지가 거부되면 입력마다 같은 이월이 하나씩 늘었다."""
         self.owner_turn()

@@ -1018,12 +1018,11 @@ def hook_prompt(hin):
         return out
     try:
         _atomic_write(tp, json.dumps(turn, ensure_ascii=False))
-    except OSError as e:
+        _save_carry([x for i, x in enumerate(carry_items) if i not in shown])
+        bump_phone_reminders(set(emitted["phone"]))         # 실제로 일러 준 폰 알림만 센다
+        mark_phone_told(set(emitted["phone_told"]))
+    except OSError as e:                                    # 못 적은 뒤는 소비되지 않은 채 남는다(다음 입력에 한 번 더 실림)
         _note_skip("prompt", e)
-        return out
-    _save_carry([x for i, x in enumerate(carry_items) if i not in shown])
-    bump_phone_reminders(set(emitted["phone"]))             # 실제로 일러 준 폰 알림만 센다
-    mark_phone_told(set(emitted["phone_told"]))
     return out
 
 

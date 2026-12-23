@@ -58389,7 +58389,8 @@ mod update_repair_c_row7 {
             capability_census(&cmd),
             // (1.1.11 편입) 우리 판 run_daemon_cmd 의 원시 Command::new 는 7(원작자 base 4ed79fdd 는 10) — 우리 포크가 그 셋을 헬퍼로 옮긴 차이다.
             //   이 핀의 뜻(행 7 수리가 능력을 늘리지 않는다)은 우리 판 기준값으로 지킨다.
-            vec![("killwords", 2), ("Command::new", 7), ("launchctl", 7), ("request(", 1), ("\"system.", 1)],
+            //   1.1.25(cysr-1125-launchd-keep-1223): 해제의 `launchctl unload` 가 launchd.rs 로 옮겨 가 둘 다 7 → 6(능력은 늘지 않았다).
+            vec![("killwords", 2), ("Command::new", 6), ("launchctl", 6), ("request(", 1), ("\"system.", 1)],
             "run_daemon_cmd capability census changed from base 4ed79fdd"
         );
         assert!(cmd.contains("let up = daemon_answers_within(&socket_path(), std::time::Duration::from_secs(4));"), "row 7");

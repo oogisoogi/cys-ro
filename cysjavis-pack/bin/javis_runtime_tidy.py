@@ -68,7 +68,7 @@ def applies(root):
 def _bundled(root, args, **kw):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
     return subprocess.run([os.path.join(root, "python", "python.exe")] + args, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, **dict(NOWIN, **kw))
+                          stderr=subprocess.DEVNULL, **NOWIN, **kw)
 
 
 def user_site(root):

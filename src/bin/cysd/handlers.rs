@@ -8391,7 +8391,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             };
             // ★1.1.8 U2(AUTO-UPDATE-118 §3-3): 자동 갱신 정비 모드 동안 사람이 아닌 입력은 배달하지 않고 영속 보류 로그에
             //   fsync 뒤 ACK(`held:true`) — 갱신 뒤 새 데몬이 정확히 한 번 재생한다(사람 키보드 = 막지 않음 · S5 재검사가 잡는다).
+            //   ★(codex 1.1.25 1R 2절) 순환의 `/clear`(비우고 제출 + 창이면 거절)는 보류하지 않고 거절한다 — 늦게 들어가면 그 사이의 대화를 비운다.
             if !human {
+                let on = |k: &str| params.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+                if on("clear_first") && on("refuse_on_approval") && crate::update_hold::quiesced() {
+                    return Reply::Single(err_response(&id, "update_quiesced", "자동 갱신 정비 모드 — 비우는 지시는 보류하지 않습니다. 끝난 뒤 다시 보내 주세요"));
+                }
                 if let Some(r) = crate::update_hold::divert(&surface, "send", &text) {
                     return Reply::Single(match r {
                         Ok(v) => ok_response(&id, v),

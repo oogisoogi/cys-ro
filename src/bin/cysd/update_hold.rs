@@ -455,6 +455,40 @@ mod tests {
         *QUIESCE.lock().unwrap() = None;
     }
 
+    /// ★codex 1.1.25 1R 2절: 순환의 `/clear`(비우고 제출 + 창이면 거절)는 정비 중에 보류하지 않고 거절한다 — 정비가 끝난 뒤 늦게 들어가면 그 사이의
+    /// 대화를 비운다. 거절만 붙은 글(비운 뒤의 지침 재주입 · 저장 지시)과 보통 글은 지금처럼 보류했다 전한다.
+    #[test]
+    fn a_cycle_clear_is_refused_not_held_during_maintenance() {
+        with_dir("clear", |dir| {
+            let sock = dir.join("d");
+            std::fs::create_dir_all(&sock).unwrap();
+            let daemon = Daemon::new(sock.join("cysd.sock"));
+            let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("surface");
+            daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+            let g = cys::update::lock::acquire(dir, "runner").unwrap();
+            let t = g.token().render();
+            rpc(&daemon, "update.quiesce", &json!({"txn": t, "ttl_secs": 600})).unwrap();
+            let send = |text: &str, flags: &[&str]| {
+                let mut params = json!({"surface_id": s.id, "text": text, "quiet": true});
+                flags.iter().for_each(|k| params[*k] = json!(true));
+                let req = cys::Request { id: json!(1), method: "surface.send_text".into(), params };
+                let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&daemon, req, None) else { panic!("single") };
+                r
+            };
+            let r = send("/clear", &["clear_first", "refuse_on_approval"]);
+            assert_eq!((&r["ok"], &r["error"]["code"]), (&json!(false), &json!("update_quiesced")), "{r}");
+            for (seq, flags) in [(1, &["refuse_on_approval"][..]), (2, &["clear_first"][..]), (3, &[][..])] {
+                let r = send("글", flags);
+                assert_eq!((&r["result"]["held"], &r["result"]["hold_seq"]), (&json!(true), &json!(seq)), "{flags:?}: {r}");
+            }
+            rpc(&daemon, "update.release", &json!({"txn": t})).unwrap();
+            tick(&daemon);
+            assert!(!s.pending_queue.lock().unwrap().iter().any(|e| e.text.contains("/clear")), "늦은 /clear 가 큐에 들어갔다");
+            drop(g);
+        });
+        *QUIESCE.lock().unwrap() = None;
+    }
+
     /// ★1.1.22 R3-4: 임대 갱신 = 만료 전·같은 세대만 · 만료(스스로 해제)·세대 다름·정비 모드 없음(데몬 재시작) = quiesce_lost · 갱신하면 기한이 다시 잡힘.
     #[test]
     fn quiesce_renew_only_while_held_same_gen_1122() {

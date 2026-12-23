@@ -28313,9 +28313,9 @@ fn run_cycle_agent(
         // 재개 성공/실패와 무관하게 quiescing 해제 — 실패로 master가 quiescing에 갇혀 채널이
         // 영구 보류되는 것을 막는다(master 자기보고 안전망과 별개의 결정론 해제). 결과를 싣는다(RR1-ROLE-1).
         // 사람 초안 거부(rc 85 머리표)는 표지 켬 뒤 어느 단계든 clear 가 제출되지 않았다(원자 거부 송신 0건 · 3분할 C-u·본문·Return 거부).
-        // ★⑯(1.1.7 · 합성) 승인·질문 창 거부(`approval_screen` · 쓰기 전 거부 = 바이트 0)도 clear 미제출이다 — 같은 접기.
+        // ★⑯(1.1.7 · 합성) 승인·질문 창 거부(`approval_screen` · 쓰기 전 거부 = 바이트 0)도 clear 미제출이다 — 같은 접기. 정비 중 거절(`update_quiesced`)도 같다.
         if clear_result.as_ref().is_err_and(|e| {
-            e.starts_with(CYCLE_HUMAN_DRAFT_TOKEN) || e.starts_with(&format!("{}:", cys::ERR_APPROVAL_SCREEN))
+            e.starts_with(CYCLE_HUMAN_DRAFT_TOKEN) || e.starts_with(&format!("{}:", cys::ERR_APPROVAL_SCREEN)) || e.starts_with("update_quiesced:")
         }) {
             outcome = CycleOutcome::NotCleared;
         }

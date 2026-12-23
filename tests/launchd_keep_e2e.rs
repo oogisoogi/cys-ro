@@ -15,11 +15,11 @@ const NAME: &str = "com.cysjavis.cysd.plist";
 /// 사용자가 바꿔 넣은 값 — 등급과 환경값.
 const USER: &[(&str, &str)] = &[("ProcessType", "Standard"), ("EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS", "64")];
 const SHIM: &str = r#"#!/bin/sh
-echo "$@" >> "$KEEP_BOX/launchctl.log"
 case "$1" in
   list) [ -e "$KEEP_BOX/loaded" ];;
   load) : > "$KEEP_BOX/loaded";;
-  unload|bootout) rm -f "$KEEP_BOX/loaded";;
+  unload) /usr/bin/plutil -lint -s "$3" >/dev/null 2>&1 && rm -f "$KEEP_BOX/loaded";; # 맥은 못 읽는 파일로는 내리지 않는다
+  bootout) rm -f "$KEEP_BOX/loaded";;
 esac
 "#;
 
@@ -88,9 +88,9 @@ impl Mac {
         assert_eq!(got, want, "{when}");
     }
 
-    fn calls(&self) -> Vec<String> {
-        let log = std::fs::read_to_string(self.home.join("launchctl.log")).unwrap();
-        log.lines().map(str::to_string).collect()
+    /// 업데이트가 지우기 앞에 떠 둔 사본의 폴더.
+    fn kept(&self) -> PathBuf {
+        self.home.join(".cys/launchd-kept")
     }
 
     fn loaded(&self) -> bool {
@@ -127,17 +127,50 @@ fn values_survive_an_update_and_a_rollback() {
     mac.expect("업데이트 1회 + 되돌리기 1회 뒤", USER);
 }
 
-/// 멈춘 채 업데이터가 죽어도 값은 디스크에 있다. 작업은 내려가 있고, 다음 로그인에도 저절로 뜨지 않게 `-w` 로 꺼 둔다.
+/// 멈춘 채 업데이터가 죽어도 값은 사본에 있다. 등록 파일은 지워져 있어 다시 로그인해도 옛 데몬이 뜨지 않는다. 처음부터 다시 돌아도 같다.
 #[test]
-fn values_stay_on_disk_while_the_daemon_is_down() {
+fn values_survive_an_update_that_died_midway() {
     let mac = Mac::with_user_values("midway");
-    let before = mac.calls().len();
+    for _ in ["죽은 업데이트", "다시 돈 업데이트"] {
+        mac.stop();
+        assert!(!mac.loaded() && !mac.plist.exists());
+        let mode = std::fs::metadata(mac.kept().join("cysd.plist")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    mac.start();
+    mac.expect("다시 돈 업데이트 뒤", USER);
+    assert!(!mac.kept().join("cysd.plist").exists(), "쓴 사본이 남았다");
+}
+
+/// 사본을 못 뜨면 업데이트는 가고(값은 지금처럼 처음 상태) 데몬 로그에 한 줄 남는다.
+#[test]
+fn a_failed_copy_never_blocks_the_update() {
+    let mac = Mac::with_user_values("nocopy");
+    std::fs::create_dir_all(mac.kept().parent().unwrap()).unwrap();
+    std::fs::write(mac.kept(), "폴더가 아니다").unwrap();
+    let log = PathBuf::from(mac.get("StandardOutPath"));
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "").unwrap();
     mac.stop();
-    let calls = mac.calls()[before..].to_vec();
-    assert!(!mac.loaded(), "작업이 내려가지 않았다: {calls:?}");
-    assert!(calls.contains(&format!("unload -w {}", mac.plist.display())), "{calls:?}");
-    assert!(!calls.iter().any(|c| c.starts_with("load")), "{calls:?}");
-    mac.expect("멈춘 채 끝난 뒤", USER);
+    mac.start();
+    assert!(mac.loaded());
+    mac.expect("업데이트 1회 뒤", &[("ProcessType", "Interactive"), ("ProgramArguments.0", &daemon())]);
+    assert!(std::fs::read_to_string(&log).unwrap().contains("사본을 뜨지 못했다"));
+}
+
+/// 사본이 남은 채 등록 파일이 새로 생기면(사람이 고침 · 사본을 모르는 옛 판이 등록) 등록 파일이 이긴다.
+#[test]
+fn a_registered_file_beats_an_old_copy() {
+    let mac = Mac::with_user_values("oldcopy");
+    let newer = std::fs::read_to_string(&mac.plist).unwrap().replace("<string>64</string>", "<string>8</string>");
+    mac.stop();
+    std::fs::write(&mac.plist, newer).unwrap();
+    let want = [("ProcessType", "Standard"), ("EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS", "8")];
+    mac.start();
+    mac.expect("다시 등록한 뒤", &want);
+    mac.stop();
+    mac.start();
+    mac.expect("그 뒤의 업데이트", &want);
 }
 
 /// 등급·환경값 밖에 사용자가 넣은 설정도 남는다.
@@ -162,7 +195,7 @@ fn values_survive_in_a_binary_plist() {
     mac.expect("업데이트 1회 뒤", USER);
 }
 
-/// 깨진 파일은 새로 쓰되, 읽히는 값은 옮기고 깨진 원본을 옆에 남긴다.
+/// 깨진 파일은 새로 쓰되, 읽히는 값은 옮기고 깨진 원본을 남긴다.
 #[test]
 fn a_broken_file_is_rewritten_and_kept_aside() {
     let mac = Mac::with_user_values("broken");
@@ -171,12 +204,8 @@ fn a_broken_file_is_rewritten_and_kept_aside() {
     mac.stop();
     mac.start();
     mac.expect("업데이트 1회 뒤", USER);
-    let aside = std::fs::read_dir(mac.plist.parent().unwrap())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| *p != mac.plist && std::fs::read_to_string(p).unwrap() == broken)
-        .expect("깨진 원본이 남지 않았다");
-    assert_ne!(aside.extension().unwrap(), "plist", "launchd 가 읽는 이름으로 남겼다");
+    let left: Vec<_> = std::fs::read_dir(mac.kept()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    assert_eq!(left, [broken]);
 }
 
 /// 그 자리에서 고쳐 쓰면 쓰다가 끊겼을 때 빈 파일이 남는다. 먼저 열어 둔 손잡이로 옛 내용이 끝까지 읽혀야 한다.
@@ -193,17 +222,18 @@ fn the_file_is_swapped_never_truncated() {
     mac.expect("다시 등록한 뒤", &[("ProgramArguments.0", &daemon())]);
 }
 
-/// 설정 파일을 한곳에 모아 두고 링크를 건 사람의 링크를 끊지 않는다.
+/// 링크로 걸어 둔 파일도 값은 남는다. 링크는 지금처럼 보통 파일이 되고, 가리키던 원본은 건드리지 않는다.
 #[test]
-fn a_symlink_survives_one_update() {
+fn values_behind_a_symlink_survive() {
     let mac = Mac::with_user_values("link");
     let real = mac.home.join("dotfiles.plist");
     std::fs::rename(&mac.plist, &real).unwrap();
     std::os::unix::fs::symlink(&real, &mac.plist).unwrap();
+    let before = std::fs::read(&real).unwrap();
     mac.stop();
     mac.start();
     mac.expect("업데이트 1회 뒤", USER);
-    assert_eq!(std::fs::read_link(&mac.plist).ok(), Some(real), "링크가 끊겼다");
+    assert_eq!(std::fs::read(&real).unwrap(), before);
 }
 
 // ── 대조군: 지금도 초록이고 고친 뒤에도 초록이어야 한다 ──
@@ -236,10 +266,14 @@ fn managed_values_are_refreshed() {
     mac.expect("업데이트 1회 뒤", &[("ProgramArguments.0", &daemon()), ("EnvironmentVariables.PATH", &path)]);
 }
 
-/// 사람이 부른 해제는 파일까지 지운다.
+/// 사람이 부른 해제는 등록 파일도, 떠 둔 사본과 깨진 원본도 지운다.
 #[test]
 fn an_explicit_uninstall_still_removes_the_file() {
     let mac = Mac::with_user_values("uninstall");
+    std::fs::create_dir_all(mac.kept()).unwrap();
+    for name in ["cysd.plist", "cysd.plist.broken.1"] {
+        std::fs::write(mac.kept().join(name), "x").unwrap();
+    }
     mac.ok(&["daemon", "uninstall"]);
-    assert!(!mac.plist.exists() && !mac.loaded());
+    assert!(!mac.plist.exists() && !mac.loaded() && !mac.kept().exists());
 }

@@ -393,6 +393,9 @@ pub struct PlanItem {
     pub parent_id: Option<(u64, u64)>,
 }
 
+/// `~/.cys` 안의 등록 파일 사본 폴더 이름 = launchd.rs `KEPT_DIR`(그 모듈은 맥에만 있다 · 시험이 같음을 잠근다).
+const LAUNCHD_KEPT: &str = "launchd-kept";
+
 pub struct ResetPlan {
     pub stamp: String,
     pub trash_dir: PathBuf,
@@ -413,6 +416,8 @@ pub struct ResetPlan {
     pub temp_sweep: Vec<PathBuf>,
     /// launchd plist(존재 시에만 등록 해제 수행 — 테스트 temp 홈에선 자연히 스킵).
     pub launchd_plist: Option<PathBuf>,
+    /// 업데이트가 떠 둔 등록 파일 사본·깨진 원본의 폴더(launchd.rs `KEPT_DIR`) — 등록 파일과 함께 지운다.
+    pub launchd_kept: PathBuf,
     pub purge_license: bool,
     /// strip 범위 결정에도 쓰인다 — local 을 격리했으면 local 을 가리키는 훅도 함께 해제해야
     /// dangling 이 안 남고, 보존했으면 그 훅은 **유효하므로 건드리지 않는다**(대칭 계약).
@@ -702,6 +707,9 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
+            if name == LAUNCHD_KEPT {
+                continue; // 격리하지도 보존하지도 않는다 — finalize_launchd_removal 이 지운다
+            }
             let is_license = LICENSE_FILES.contains(&name.as_str());
             let is_local = name == LOCAL_OVERLAY;
             // ★P2-2 ④: `claude-` 접두는 **계정 격리 디렉토리**(claude-<슬러그>)를 겨냥한 규칙이다.
@@ -1072,6 +1080,7 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         claude_tui_entries,
         temp_sweep,
         launchd_plist,
+        launchd_kept: roots.cys_base.join(LAUNCHD_KEPT),
         purge_license: opts.purge_license,
         purge_local: opts.purge_local,
         purge_round: opts.purge_round,
@@ -1336,8 +1345,11 @@ pub fn stop_side_effects_note() -> &'static str {
 /// bootout 은 이미 stop 단계에서 끝났으므로 여기서는 파일 정리뿐이다.
 fn finalize_launchd_removal(plan: &ResetPlan) {
     #[cfg(target_os = "macos")]
-    if let Some(plist) = &plan.launchd_plist {
-        let _ = std::fs::remove_file(plist);
+    {
+        if let Some(plist) = &plan.launchd_plist {
+            let _ = std::fs::remove_file(plist);
+        }
+        let _ = crate::launchd::forget_kept(&plan.launchd_kept);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = plan;
@@ -4036,6 +4048,23 @@ mod tests {
         assert!(interrupted_prior_resets(&r.trash_root)
             .iter()
             .any(|p| p == &rep.trash_dir));
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 업데이트가 떠 둔 등록 파일 사본·깨진 원본은 격리도 보존도 아니고, 격리가 끝난 뒤
+    /// 등록 파일과 함께 지운다(사용자 환경값이 들어 있다).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reset_forgets_the_kept_launchd_copy() {
+        assert_eq!(LAUNCHD_KEPT, crate::launchd::KEPT_DIR);
+        let td = test_home("launchdkept");
+        let roots = fake_roots(&td);
+        let kept = roots.cys_base.join(LAUNCHD_KEPT);
+        touch(&kept.join("cysd.plist"), "x");
+        touch(&kept.join("cysd.plist.broken.1"), "y");
+        let plan = build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        assert!(plan.quarantine.iter().chain(&plan.keep).all(|i| i.path != kept), "미리보기에 엉뚱하게 나온다");
+        finalize_launchd_removal(&plan);
+        assert!(!kept.exists());
     }
 
     /// ★P0-1 트립와이어: 센티널 **배선 누락**을 CI 가 잡는다.

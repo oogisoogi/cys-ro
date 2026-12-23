@@ -556,9 +556,13 @@ cysr daemon uninstall          # 해제
 - 1.1.23 이하에서 자동 갱신이나 `cysr rotate` 로 올라온 맥은 바로 적용됩니다. 앱만 새로 바꿔 넣은 맥은 앱을 한 번 연 다음
   맥에 다시 로그인한 뒤부터입니다(로그아웃하면 좌석이 모두 끝나니 먼저 저장하세요). 이때 등록 파일에는 등급 한 줄만
   더해지고 직접 넣은 다른 설정은 그대로 남습니다. 쓰기 금지해 둔 파일은 건드리지 않으니 아래 명령처럼 직접 적으세요.
-- 배터리를 더 아끼고 싶으면 아래처럼 `Standard` 로 바꾸고 다시 로그인하세요. 자동 갱신이나 완전 초기화를 하면 기본값으로
-  돌아가므로 그때 다시 바꿔야 합니다. `Background` 와 `Adaptive` 는 좌석이 멈추니 쓰지 마세요.
+- 배터리를 더 아끼고 싶으면 아래처럼 `Standard` 로 바꾸고 다시 로그인하세요. `Background` 와 `Adaptive` 는 좌석이 멈추니
+  쓰지 마세요.
   `plutil -replace ProcessType -string Standard ~/Library/LaunchAgents/com.cysjavis.cysd.plist`
+- 이 파일에 직접 넣은 설정(등급 · 환경값 · `Nice` 등)은 자동 갱신과 `cysr rotate` 뒤에도 남습니다. 새 판이 덮는 것은 데몬
+  경로, `PATH`, 로그 자리, 자동 기동 설정뿐입니다. 소켓 자리(`CYS_SOCKET`)와 `LaunchOnlyOnce`, `LimitLoadToSessionType` 은
+  자동 기동과 부딪혀 옮기지 않습니다. 주석은 남지 않고, 완전 초기화나 `cysr daemon uninstall` 을 하면 모두 지워집니다.
+  1.1.24 이하에서 올라올 때는 옛 판이 값을 지우므로 한 번 더 넣어야 할 수 있습니다.
 
 ## Windows
 

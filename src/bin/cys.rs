@@ -23142,10 +23142,10 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                                 .into(),
                         );
                     }
-                    // ★cysd-worker-cap-unlimited: 기존 plist 의 사용자 env(PATH 밖 키 — 예 CYS_MAX_ACTIVE_WORKERS)를
-                    //   보존하며 다시 쓴다. 종전 render_plist 직기록은 재설치마다 그 키를 지웠다.
+                    // ★cysd-worker-cap-unlimited: 사용자가 넣은 값(예 CYS_MAX_ACTIVE_WORKERS)을 보존하며 다시 쓴다. 종전 render_plist
+                    //   직기록은 재설치마다 지웠다.
                     let path = cys::launchd::plist_path();
-                    cys::launchd::write_plist_at(&path, &daemon, &cys::launchd::log_path())
+                    cys::launchd::write_plist_at(&path, &cys::launchd::kept_dir(), &daemon, &cys::launchd::log_path())
                         .map_err(|e| e.to_string())?;
                     if running && takeover {
                         // 소유권 이관: 기존 데몬 정상 종료 (SIGTERM — scoped 정리·소켓 제거).
@@ -23219,14 +23219,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     Ok(())
                 }
                 DaemonAction::Uninstall => {
-                    let path = cys::launchd::plist_path();
-                    let _ = std::process::Command::new("launchctl")
-                        .args(["unload", "-w"])
-                        .arg(&path)
-                        .output();
-                    if path.exists() {
-                        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-                    }
+                    cys::launchd::uninstall().map_err(|e| e.to_string())?;
                     println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
                     Ok(())
                 }
@@ -25104,7 +25097,13 @@ fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
         }
     }
     let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
-    if base && (cfg!(target_os = "macos") || cfg!(windows)) {
+    // ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 맥은 지우기 앞에 등록 파일의 사본을 뜬다 — 그냥 지우면 사용자가 넣은 등급·환경값이
+    //   업데이트마다 사라졌다.
+    #[cfg(target_os = "macos")]
+    if base {
+        let _ = cys::launchd::unregister_for_update();
+    }
+    if base && cfg!(windows) {
         let _ = run(&["daemon", "uninstall"]);
     }
     let pid = request("system.identify", json!({})).ok().and_then(|v| v["daemon_pid"].as_u64());

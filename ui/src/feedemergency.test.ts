@@ -2,6 +2,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, deptOff, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
+import * as FE from "./feedemergency";
+import { eventSock } from "./evsock";
 import { ABSENT_GRACE_MS, CONFIRM_STALL_MS } from "./views/judge/confirms";
 import { FEED_TOAST_NOTICE_TITLE, classifyPendingFeed, feedCreatedToastTitle, isConfirmableNotice } from "./feedclass";
 
@@ -75,6 +77,41 @@ describe("부서장 자신의 창", () => {
     const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
     for (const s of ["else deptWatchOf(sock!).observe(r, Date.now())", "splitFeed(d.items, stall, false, deptLead(d.socket))", "splitFeed(x.items, stall, x.dept === null, deptLead(x.socket))"]) expect([s, src.includes(s)]).toEqual([s, true]);
     expect(src.match(/invoke\("org_status"/g)?.length).toBe(ORG_STATUS_CALLS);
+  });
+});
+
+// (codex 1.1.25 1R 5절) 좌석 번호도 요청 번호도 데몬마다 따로다 — 사건은 그 사건을 낸 데몬의 장부에만 적는다.
+describe("사건을 낸 데몬의 장부", () => {
+  const A = "/x/a/cys.sock", B = "/x/b/cys.sock";
+  const book = () => {
+    const hq = new MasterWatch(), depts = new Map<string, MasterWatch>();
+    const dept = (s: string) => depts.get(s) ?? depts.set(s, new MasterWatch()).get(s)!;
+    hq.observe(org(), T);
+    // 전달기가 싣는 꼴 — 본부도 식별표가 있고, 탭이 없는 부서(b)는 식별표를 못 풀어 출처 소켓만 안다
+    const of = (slug: string, source: string) => FE.watchOfEvent(eventSock(slug, new Map([["sa", A]]), "hq", source, [A]), source, hq, dept);
+    return { hq, dept, of };
+  };
+  const unknownLead = { surfaces: [{ surface_id: 2, role: "master", exited: false, agent_alive: null, idle_secs: 40 }] };
+  test("처음부터 못 뜬 부서장의 무응답 → 그 부서의 요청이 보인다 · 본부와 다른 부서는 그대로", () => {
+    const { hq, dept, of } = book();
+    for (const s of [A, B]) { dept(s).observe(unknownLead, T - ABSENT_GRACE_MS); dept(s).observe(unknownLead, T); }
+    of("sa", A)!.onDeadman(2, T - 1_000);
+    const items = [row("question", { surface_id: 3 }), row("approval", { surface_id: 3 })];
+    const shown = (sock: string | null) => splitFeed(items, hq.input(T), sock === null, sock === null ? null : dept(sock).input(T)).shown.length;
+    expect([shown(A), shown(B), shown(null)]).toEqual([2, 0, 0]);
+  });
+  test("방치 사건 → 그 데몬의 그 요청만 · 같은 번호의 다른 데몬 요청은 아님 · 탭이 없는 부서도 놓치지 않는다", () => {
+    const same = row("question", { request_id: "daemon-1-1", surface_id: 3 });
+    const lead = { surfaces: [{ surface_id: 2, role: "master", exited: false, agent_alive: true, idle_secs: 2 }] };
+    for (const [slug, source, want] of [["hq", "/x/hq.sock", [1, 0, 0]], ["sa", A, [0, 1, 0]], ["sb", B, [0, 0, 1]]] as const) {
+      const { hq, dept, of } = book();
+      dept(A).observe(lead, T);
+      of(slug, source)!.onStalled("daemon-1-1");
+      expect([slug, ...[null, A, B].map((s) => splitFeed([same], hq.input(T), s === null, s === null ? null : dept(s).input(T)).shown.length)]).toEqual([slug, ...want]);
+    }
+  });
+  test("어느 데몬인지 모르면 아무 장부에도 적지 않는다", () => {
+    expect(FE.watchOfEvent({ ok: false }, undefined, new MasterWatch(), () => new MasterWatch())).toBeNull();
   });
 });
 
@@ -258,7 +295,7 @@ describe("설명문 · 끄기 · 배선", () => {
   });
   test("main.ts — 배지는 비상 수 · 목록은 거른 것 · 마스터 관측과 두 사건이 이어져 있다", () => {
     const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
-    for (const s of ["updatePendingBadges(feedBadgeCount(), feedUnsure)", "approvalsUnsure: feedUnsure", "const offSeatApprovals = feedOnlyEmergency() ? feedBadgeCount() :", "masterWatch.observe(r, Date.now())", "masterWatch.onDeadman(", "masterWatch.onStalled(", "splitFeed("]) expect([s, src.includes(s)]).toEqual([s, true]);
+    for (const s of ["updatePendingBadges(feedBadgeCount(), feedUnsure)", "approvalsUnsure: feedUnsure", "const offSeatApprovals = feedOnlyEmergency() ? feedBadgeCount() :", "masterWatch.observe(r, Date.now())", "evWatch?.onDeadman(sid, Date.now())", "(evWatch ?? masterWatch).onStalled(payload.request_id)", "splitFeed("]) expect([s, src.includes(s)]).toEqual([s, true]);
     expect(src).not.toContain("updatePendingBadges(pendingApprovals)");
   });
 });

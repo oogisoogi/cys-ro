@@ -225,7 +225,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
+import { MasterWatch, watchOfEvent, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -10527,6 +10527,8 @@ function onDaemonEvent(event: Record<string, unknown>) {
   // ★(v116-ui-close-r2 · D4 #8) 경보 문구 = alertcopy.ts(「N번 <역할 이름> 창」 · 역할 코드·surface:N·내부 지침 문구 0 · 세기 그대로).
   // (Fable MINOR-3) 부서 데몬 이벤트면 부서 이름을 싣는다(본부·부서 창 번호 겹침) — 기본 데몬은 「본부」를 붙이지 않는다.
   const evSock = event.socket_slug ? socketForSlug.get(String(event.socket_slug)) : undefined;
+  // (codex 1.1.25 1R 5절) 비상 목록의 사건을 적을 장부 = 그 사건을 낸 데몬의 것. 본부 식별표를 아직 못 받았으면 본부와 부서를 가를 수 없다 → null.
+  const evWatch = defaultSocketSlug === null ? null : watchOfEvent(eventSock(event.socket_slug, socketForSlug, defaultSocketSlug, event.source_socket, workspaces.map((w) => w.socket)), event.source_socket, masterWatch, deptWatchOf);
   // (v116-num) 알림의 번호 = 창 머리와 같은 보이는 번호(그 이벤트를 낸 데몬의 번호표로 푼다).
   const shown = (n: number | null) => visibleNo(n, (id) => displayNoByKey.get(paneKey(id, evSock)));
   if (name === "health.alert" && typeof sid === "number" && AUTH_RULES.includes(String(payload.rule))) seatLoginAt.set(paneKey(sid, evSock), performance.now()); // (BA1)
@@ -10577,7 +10579,7 @@ function onDaemonEvent(event: Record<string, unknown>) {
     const c = approvalStalledCopy(shown(seatNo(null, payload.surface_ref)), ap);
     toast("approval", c.title, c.body);
     osBanner(c.title, c.body);
-    masterWatch.onStalled(payload.request_id); // (1.1.25 ㉮) 방치된 이 요청은 비상 — 아래에서 여는 창에 보인다
+    (evWatch ?? masterWatch).onStalled(payload.request_id); // (1.1.25 ㉮) 방치된 이 요청은 비상 — 아래에서 여는 창에 보인다
     openFeed("approval.stalled");
     refreshFeed();
     refreshSidebarStatus();
@@ -10667,7 +10669,7 @@ function onDaemonEvent(event: Record<string, unknown>) {
     return;
   }
   if (name === "master.deadman") {
-    if ((payload.role === undefined || payload.role === "master") && defaultSocketSlug !== null && event.socket_slug === defaultSocketSlug) masterWatch.onDeadman(sid, Date.now()); // (1.1.25 ㉮)
+    if (payload.role === undefined || payload.role === "master") evWatch?.onDeadman(sid, Date.now()); // (1.1.25 ㉮) 부서 사건은 그 부서장의 장부에
     // v2(G2)는 role·axis 등 additive 필드를 싣고, v1 은 {reason,idle_secs}뿐 — payload.role
     // 폴백이 양 버전을 모두 흡수한다(governance.rs). reason 은 verbatim 표시라 신규값
     // ("shell process dead"/"agent process dead" 등)도 자연 수용 — 핸들러 무변경(W3-B).

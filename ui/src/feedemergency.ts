@@ -7,6 +7,7 @@
 // ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
 import { ABSENT_GRACE_MS, DEADMAN_MAX_AGE_MS, deadmanRevived, itemStall, masterSilenced, type FeedApproval, type StallInput } from "./views/judge/confirms";
 import { MASTER_WINDOW_KIND, isNoticeFeedKind } from "./feedclass";
+import type { EventSock } from "./evsock";
 
 export interface FeedRow {
   request_id: string;
@@ -47,12 +48,15 @@ export function masterCannotAnswer(o: MasterObs): boolean {
   );
 }
 
+const NONE: ReadonlySet<string> = new Set();
+
 /** 부서장의 좌석 번호 — 모르면 null(못 봄 · 오래됨 · 좌석 없음 · 죽음 = 낡은 번호). */
 const leadSid = (o: MasterObs | null): number | null => (o && typeof o.masterSid === "number" && o.masterAlive !== false ? o.masterSid : null);
 
 /** 이 항목을 비상 창에 띄우는 까닭(없으면 null = 안 띄움). hq = 본부 데몬의 항목인가(좌석 번호는 데몬마다 따로다) · lead = 부서 항목이면 그 부서장의 관측(못 봤으면 null).
  *  ★(TICKET=cysr-1125-seamfix-1224) 부서 데몬은 부서장 자신을 깨우지 않는다 → 부서장 자신의 창은 맡은 마스터가 없으니 바로 띄운다. 번호를 모르면 가를 수 없으므로 그 부서의 창 종류를 숨기지 않는다.
- *   부서장이 답할 수 없으면(본부 마스터와 같은 판정) 그 부서의 요청도 맡은 쪽이 없다 → 띄운다. */
+ *   부서장이 답할 수 없으면(본부 마스터와 같은 판정) 그 부서의 요청도 맡은 쪽이 없다 → 띄운다.
+ *   방치 사건의 요청 번호는 데몬마다 따로라 그 데몬의 장부만 본다(codex 1.1.25 1R 5절). */
 export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: MasterObs | null = null): FeedReason | null {
   if (i.status !== "pending") return null;
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
@@ -62,11 +66,12 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   const isWindow = WINDOW_KINDS.includes(i.kind);
   const own = hq ? stall.masterSid : leadSid(lead);
   if (isWindow && typeof own === "number" && i.surface_id === own) return "master_window";
-  const keepers = hq || !lead ? [stall] : [stall, lead];
+  const head = hq ? stall : { ...stall, stalledIds: NONE };
+  const keepers = hq || !lead ? [head] : [head, lead];
   if (keepers.some(masterCannotAnswer)) return "master_silent";
   // screen = true: 「좌석이 직접 올린 요청에는 직접 단추를 안 둔다」 는 대화 화면의 단추 규칙이라 여기(보일지 말지)에는 걸지 않는다.
   const a: FeedApproval = { request_id: i.request_id, surface_id: i.surface_id ?? -1, created_at: i.created_at ?? stall.now / 1000, body: "", excerpt: "", command: "", readonly: null, truncated: false, screen: true, fingerprint: null };
-  if (keepers.some((k) => itemStall(k, a) !== null)) return "master_silent";
+  if (keepers.some((k) => itemStall(k, a) !== null) || (!hq && lead?.stalledIds.has(i.request_id))) return "master_silent"; // 뒤 = 탭이 없어 부서장을 못 보는 부서도
   return isWindow && !hq && own === null ? "master_window" : null; // 부서장의 번호를 모름 = 부서장 자신의 창일 수 있다
 }
 
@@ -138,6 +143,13 @@ export class MasterWatch {
     const known = now - this.at <= OBS_MAX_AGE_MS;
     return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null };
   }
+}
+
+/** 사건을 낸 데몬의 장부 — 본부면 본부 마스터, 부서면 그 부서장. 식별표를 못 푼 부서(탭 없음)는 전달기가 실은 출처 소켓으로 적는다(승인 목록이 쓰는 소켓과 같은 글자).
+ *  null = 어느 데몬인지 모름. */
+export function watchOfEvent(src: EventSock, sourceSocket: unknown, hq: MasterWatch, dept: (sock: string) => MasterWatch): MasterWatch | null {
+  if (src.ok) return src.socket === undefined ? hq : dept(src.socket);
+  return typeof sourceSocket === "string" && sourceSocket !== "" ? dept(sourceSocket) : null;
 }
 
 export const FEED_NOTE = "이 창은 비상 통로입니다. 평소에는 마스터가 알아서 처리하므로 비어 있습니다. 마스터가 멈췄거나 대답이 없을 때만 여기에 나타납니다. 숫자가 보이면 비상이니 눌러서 확인해 주세요.";

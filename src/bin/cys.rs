@@ -12647,6 +12647,16 @@ fn run_doctor_diagnostics(ctx: &DoctorCtx, fix: bool) -> Vec<DiagItem> {
     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ②): 윈 전용 행 — 맥·리눅스 요약 수(판정 못 함 포함)는 바뀌지 않는다.
     #[cfg(windows)]
     items.push(diag_daemon_integrity(ctx));
+    // ★1.1.25(codex 1R ⑦) 맥 — 등록 파일에 직접 넣은 설정 가운데 못 옮긴 것이 남았을 때만 한 줄(없으면 요약 수는 그대로).
+    #[cfg(target_os = "macos")]
+    if let Some(at) = cys::launchd::unmoved_originals(&ctx.state_base.join(cys::launchd::KEPT_DIR)).first() {
+        items.push(DiagItem {
+            name: "launchd-kept",
+            status: DiagStatus::Warn,
+            detail: format!("데몬 등록 파일에 직접 넣은 설정 가운데 새 파일로 옮기지 못한 것이 있습니다 — 원본: {}", at.display()),
+            action: "원본을 보고 필요한 설정을 ~/Library/LaunchAgents/com.cysjavis.cysd.plist 에 다시 넣은 뒤 원본을 지우면 이 줄이 사라집니다".into(),
+        });
+    }
     items
 }
 
@@ -46169,6 +46179,25 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let mut ctx2 = doctor_ctx_at(&base);
         ctx2.app_bundle = Some(base.join("Gone.app"));
         assert_eq!(diag_app_seal(&ctx2).status, DiagStatus::Skip, "경로 소멸은 Skip");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.25(codex 1R ⑦) 다 옮기지 못한 등록 파일의 원본이 남았을 때만 한 줄 — 없으면 행 자체가 없다. 업데이트의 보통 사본은 세지 않는다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn doctor_tells_about_settings_left_in_an_old_plist() {
+        let base = std::env::temp_dir().join(format!("cys-doc-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ctx = doctor_ctx_at(&base);
+        let kept = ctx.state_base.join(cys::launchd::KEPT_DIR);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("cysd.plist"), "x").unwrap();
+        let row = || run_doctor_diagnostics(&ctx, false).into_iter().find(|i| i.name == "launchd-kept").map(|i| (i.status, i.detail));
+        assert!(row().is_none());
+        std::fs::write(kept.join("cysd.plist.unmoved.1"), "x").unwrap();
+        let (status, detail) = row().expect("알림 행");
+        assert!(status == DiagStatus::Warn && detail.contains("cysd.plist.unmoved.1"), "{detail}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

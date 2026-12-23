@@ -432,6 +432,9 @@ pub fn launchd_will_serve(outcome: RegisterOutcome) -> bool {
 /// 갱신 스냅샷·재구성·초기화의 격리 대상이 아니다 — 해제와 초기화가 폴더째 지운다.
 pub const KEPT_DIR: &str = "launchd-kept";
 const KEPT_COPY: &str = "cysd.plist";
+/// 맥이 못 읽는 원본 · 다 옮기지 못한 원본의 이름 — 뒤에 번호가 붙는다. 둘 다 사람이 부른 해제만 지운다(뒤엣것은 doctor 가 알린다).
+const BROKEN: &str = "cysd.plist.broken.";
+const UNMOVED: &str = "cysd.plist.unmoved.";
 
 pub fn kept_dir() -> PathBuf {
     crate::home_dir().join(".cys").join(KEPT_DIR)
@@ -476,21 +479,31 @@ fn keep_copy(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
     cleared
 }
 
-/// 맥이 못 읽는 등록 파일의 원본을 남긴다. 앞서 남긴 것을 덮지 않는다(같은 바이트면 하나면 된다).
-fn keep_broken(kept: &Path, raw: &[u8]) -> std::io::Result<PathBuf> {
+/// 원본을 번호 붙은 이름으로 남긴다. 앞서 남긴 것을 덮지 않는다(같은 바이트면 하나면 된다).
+fn keep_numbered(kept: &Path, prefix: &str, raw: &[u8]) -> std::io::Result<PathBuf> {
     let mut n = 1;
     loop {
-        let name = format!("cysd.plist.broken.{n}");
-        match std::fs::read(kept.join(&name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_private(kept, &name, raw)?;
-                return Ok(kept.join(name));
-            }
-            Err(e) => return Err(e),
-            Ok(same) if same == raw => return Ok(kept.join(name)),
-            Ok(_) => n += 1,
+        let name = format!("{prefix}{n}");
+        let at = kept.join(&name);
+        match std::fs::read(&at) {
+            Ok(same) if same == raw => return Ok(at),
+            Err(_) if std::fs::symlink_metadata(&at).is_err() => return write_private(kept, &name, raw).map(|()| at),
+            _ => n += 1,
         }
     }
+}
+
+/// 읽지 못한 파일을 통째로 「다 옮기지 못한 원본」 자리로 옮긴다 — 이름 바꾸기는 읽기 권한이 없어도 된다.
+fn set_aside(kept: &Path, from: &Path) -> std::io::Result<PathBuf> {
+    crate::update::ensure_private_dir(kept).map_err(std::io::Error::other)?;
+    let at = (1..).map(|n| kept.join(format!("{UNMOVED}{n}"))).find(|at| std::fs::symlink_metadata(at).is_err()).expect("빈 번호");
+    std::fs::rename(from, &at).map(|()| at)
+}
+
+/// 다 옮기지 못한 채 남긴 원본들 — 여기 든 설정은 사람이 다시 넣어야 한다(doctor 가 읽는다).
+pub fn unmoved_originals(kept: &Path) -> Vec<PathBuf> {
+    let left = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(UNMOVED));
+    kept_entries(kept).unwrap_or_default().into_iter().filter(left).collect()
 }
 
 /// 업데이트가 데몬을 멈출 때의 등록 해제 — 지우기 앞에 사본을 뜨고, 다시 등록할 때 [`write_plist_at`] 이 거기서 사용자 값을 읽는다.
@@ -625,10 +638,10 @@ fn stop_job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 사본 폴더에서 우리가 만든 이름인가 — 사본 · 번호 붙은 깨진 원본 · 쓰다 끊긴 임시 파일.
+/// 사본 폴더에서 우리가 만든 이름인가 — 사본 · 번호 붙은 원본(깨진 것 · 다 옮기지 못한 것) · 쓰다 끊긴 임시 파일.
 fn is_kept_name(name: &str) -> bool {
     let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-    name == KEPT_COPY || name.strip_prefix("cysd.plist.broken.").is_some_and(numbered) || name.starts_with(".tmp-cysd.plist")
+    name == KEPT_COPY || [BROKEN, UNMOVED].iter().any(|kind| name.strip_prefix(kind).is_some_and(numbered)) || name.starts_with(".tmp-cysd.plist")
 }
 
 fn kept_entries(kept: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -677,8 +690,11 @@ fn write_plist_with(plutil: &Path, path: &Path, kept: &Path, daemon: &Path, log:
             Ok(raw) => (false, raw),
             Err(e) if e.kind() == NotFound || !kept.is_dir() => (false, Vec::new()),
             Err(e) => {
-                note(log, &format!("떠 둔 사본을 읽지 못했다 — 직접 넣은 설정 없이 등록하고 사본은 {} 에 둔다: {e}", copy.display()));
-                copy_is_spent = false;
+                let at = set_aside(kept, &copy).unwrap_or_else(|_| {
+                    copy_is_spent = false;
+                    copy.clone()
+                });
+                note(log, &format!("떠 둔 사본을 읽지 못했다 — 직접 넣은 설정 없이 등록하고 사본은 {} 에 둔다: {e}", at.display()));
                 (false, Vec::new())
             }
         },
@@ -693,18 +709,22 @@ fn write_plist_with(plutil: &Path, path: &Path, kept: &Path, daemon: &Path, log:
         if !raw.is_empty() {
             match &read {
                 Ok(Some(_)) => {}
-                Ok(None) => match keep_broken(kept, &raw) {
+                Ok(None) => match keep_numbered(kept, BROKEN, &raw) {
                     Ok(at) => note(log, &format!("맥이 읽지 못하는 등록 파일 — 원본을 {} 에 남기고 새로 쓴다", at.display())),
                     Err(e) if registered => return Err(e), // 하나뿐인 원본을 덮지 않는다
                     Err(_) => copy_is_spent = false,
                 },
                 Err(why) => {
-                    // 파일이 깨진 것이 아니라 볼 수 없는 것이다 — 원본을 사본으로 남긴다.
-                    if registered {
-                        write_private(kept, KEPT_COPY, &raw)?;
-                    }
-                    copy_is_spent = false;
-                    note(log, &format!("plutil 을 부르지 못해 환경값과 등급만 옮긴다 — 원본은 {} 에 둔다: {why}", copy.display()));
+                    // 파일이 깨진 것이 아니라 볼 수 없는 것이다 — 원본을 번호 붙은 이름으로 남긴다. 다음 등록도 지우지 않는다(codex 1.1.25 1R ⑦).
+                    let at = match keep_numbered(kept, UNMOVED, &raw) {
+                        Ok(at) => at,
+                        Err(e) if registered => return Err(e),
+                        Err(_) => {
+                            copy_is_spent = false;
+                            copy.clone()
+                        }
+                    };
+                    note(log, &format!("plutil 을 부르지 못해 환경값과 등급만 옮긴다 — 원본은 {} 에 둔다: {why}", at.display()));
                 }
             }
         }
@@ -1290,9 +1310,35 @@ mod tests {
             assert_eq!((std::fs::read(&path).unwrap(), kept.exists()), (old.clone(), false));
             write_plist_with(none, &path, &kept, Path::new("/new/cysd"), &log).unwrap();
             assert_eq!((plutil_raw(&path, "ProgramArguments.0"), plutil_raw(&path, "ProcessType")), ("/new/cysd".into(), "Standard".into()));
-            assert_eq!(std::fs::read(kept.join(KEPT_COPY)).unwrap(), old);
+            assert_eq!(std::fs::read(kept.join(format!("{UNMOVED}1"))).unwrap(), old);
             assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1, "깨진 원본으로 남겼다");
             assert!(std::fs::read_to_string(&log).unwrap().contains("plutil"));
+            sweep(&path);
+        }
+    }
+
+    /// ★codex 1.1.25 1R ⑦: plutil 을 잠깐 못 불러 다 옮기지 못한 원본은 그 뒤 몇 번을 다시 등록하고 업데이트해도 바이트까지 남는다.
+    /// 길 셋 = 등록 파일을 고쳐 쓰다가 · 사본에서 다시 등록하다가 · 그 뒤 업데이트가 한 번 더 돌고 나서.
+    #[test]
+    fn an_original_not_fully_moved_is_never_deleted() {
+        let none = Path::new("/없는/plutil");
+        for case in ["고쳐 쓰기", "사본에서", "사이에 업데이트"] {
+            let (kept, log, path) = user_file("away", "/old/cysd");
+            add_top(&path, "<key>Nice</key><integer>3</integer>");
+            let old = std::fs::read(&path).unwrap();
+            if case != "고쳐 쓰기" {
+                unregister_at(&path, &kept, &log).unwrap();
+            }
+            write_plist_with(none, &path, &kept, Path::new(APP_DAEMON), &log).unwrap();
+            let half = std::fs::read_to_string(&path).unwrap();
+            assert!(!half.contains("Nice") && half.contains("Standard"), "{case}: {half}");
+            write_plist_with(none, &path, &kept, Path::new("/new/cysd"), &log).unwrap();
+            if case == "사이에 업데이트" {
+                unregister_at(&path, &kept, &log).unwrap();
+            }
+            write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+            let left: Vec<_> = std::fs::read_dir(&kept).map(|d| d.map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect()).unwrap_or_default();
+            assert!(left.contains(&old), "{case}: 다 옮기지 못한 원본을 지웠다");
             sweep(&path);
         }
     }
@@ -1300,8 +1346,8 @@ mod tests {
     /// ★cysr-1125-launchd-keep-1223(codex r2 B7): 우리가 만든 이름의 파일만 지운다. 폴더는 비었을 때만 없앤다.
     #[test]
     fn forgetting_never_touches_foreign_files() {
-        let ours = ["cysd.plist", "cysd.plist.broken.1", "cysd.plist.broken.12", ".tmp-cysd.plist-x1"];
-        let foreign = ["notes.txt", "backup.plist", "cysd.plist.bak", "cysd.plist.broken", "cysd.plist.broken.1.bak", "cysd.plist.broken.x", "cysd.plist.broken."];
+        let ours = ["cysd.plist", "cysd.plist.broken.1", "cysd.plist.broken.12", "cysd.plist.unmoved.1", ".tmp-cysd.plist-x1"];
+        let foreign = ["notes.txt", "backup.plist", "cysd.plist.bak", "cysd.plist.broken", "cysd.plist.broken.1.bak", "cysd.plist.broken.x", "cysd.plist.broken.", "cysd.plist.unmoved", "cysd.plist.unmoved.x"];
         let path = scratch_plist("foreign");
         let kept = kept_of(&path);
         std::fs::create_dir_all(kept.join("folder")).unwrap();
@@ -1457,10 +1503,15 @@ mod tests {
         set_mode(&copy, 0o000);
         write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(Path::new(APP_DAEMON), &log));
-        assert!(copy.exists(), "읽지 못한 하나뿐인 사본을 지웠다");
-        set_mode(&copy, 0o600);
-        assert_eq!(std::fs::read(&copy).unwrap(), old);
+        let left = kept.join(format!("{UNMOVED}1"));
+        // 등록 파일이 있는 다음 등록도 하나뿐인 원본을 지우지 않는다.
+        write_plist_at(&path, Path::new("/new/cysd"), &log).unwrap();
+        assert!(left.exists(), "읽지 못한 하나뿐인 사본을 지웠다");
+        set_mode(&left, 0o600);
+        assert_eq!(std::fs::read(&left).unwrap(), old);
         assert!(std::fs::read_to_string(&log).unwrap().contains("사본"));
+        write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+        assert_eq!((left.exists(), unmoved_originals(&kept)), (true, vec![left.clone()]));
         sweep(&path);
     }
 

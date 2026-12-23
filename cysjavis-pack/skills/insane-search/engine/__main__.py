@@ -2,13 +2,13 @@
 """CLI entrypoint for the insane-search engine.
 
 Usage:
-    python3 -m engine URL [--selector CSS] [--device auto|desktop|mobile]
+    python3 engine URL [--selector CSS] [--device auto|desktop|mobile]
                           [--timeout N] [--max-attempts N] [--json] [--trace]
 
 Examples:
-    python3 -m engine "https://example.com/" --selector "h1"
-    python3 -m engine "https://example.com/" --json
-    python3 -m engine "https://example.com/" --device mobile --trace
+    python3 engine "https://example.com/" --selector "h1"
+    python3 engine "https://example.com/" --json
+    python3 engine "https://example.com/" --device mobile --trace
 
 Exit codes:
     0   strong_ok or weak_ok
@@ -21,11 +21,16 @@ import argparse
 import json
 import sys
 
-from . import fetch
+if __package__:
+    from . import fetch
+else:   # 폴더째 부름(python3 engine URL) — 윈 동봉 파이썬(._pth)은 현재 폴더를 경로에 넣지 않아 `-m engine` 이 안 켜진다
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from engine import fetch
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python3 -m engine",
+    p = argparse.ArgumentParser(prog="python3 engine",
                                 description="Generic WAF-profile fetch chain.")
     p.add_argument("url", help="URL to fetch.")
     p.add_argument("--selector", "-s", action="append", default=None,

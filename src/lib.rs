@@ -8130,7 +8130,8 @@ mod spawn_policy_tests {
         //   걷어 내 운영 코드만 센다 — 이 파일에 새 칸이 생기면 그것은 운영 스폰이다.
         // seatkeep T6a(2b741e0c6 · cysr-1116-seatkeep-1119): takeover 폴백 후보 `takeover_fallback_candidates` 의 `pgrep -f MacOS/cysd` +1 — launchd 경로 = 맥 전용 · 윈 도달 0.
         //   (통합 cysr-1116-integ-1120 bfb52cbd2 가 갈래 머리 9b591371b 기준으로 같은 값 16 을 먼저 넣었다 — 이 병합으로 주석만 갈래 정본으로 합침 · 값 무변경)
-        ("src/bin/cys.rs", 16),
+        // 1.1.25(cysr-1125-launchd-keep-1223) 16 → 15: 맥 등록 해제의 `launchctl unload` 를 launchd.rs 로 옮김.
+        ("src/bin/cys.rs", 15),
         ("src/bin/cysd/accounts.rs", 2),
         // 1.1.11 편입(원작자 0.14.52 시험 파일 3개 · 전부 #[cfg(test)] 격리 고정물 — 제품 스폰 0): F-01 U4-3 계측 하네스 2 ·
         //   native publication 격리 감독자 2 · PTY 할당 입장 검체 1. 새 제품 스폰이 아니라 원작자 시험의 자식 프로세스다.
@@ -8167,7 +8168,9 @@ mod spawn_policy_tests {
         ("src/bin/cysd/state.rs", 3),
         ("src/bin/cysd/usage.rs", 3),
         ("src/factory_reset.rs", 7),
-        ("src/launchd.rs", 4),
+        // 1.1.25(cysr-1125-launchd-keep-1223) 4 → 6: `cys daemon uninstall` 의 `launchctl unload` 를 cys.rs 에서 옮겨 옴 1 · 등록 파일을 맥의 눈으로
+        //   읽는 `plutil` 1 — 이 모듈은 맥에만 있다(`#![cfg(target_os = "macos")]`).
+        ("src/launchd.rs", 6),
         ("src/lib.rs", 6),
         // 1.1.16 통합(cysr-1116-integ-1120 · skt1 b03d1cd70): 좌석 에이전트 rollout 찾기 `lsof -p` 1곳 — ⓐ윈에서 안 돈다
         //   (seat_agent_open_rollout 머리 `cfg!(windows)` → Err 조기 반환) — 갈래 머리에서 이 칸이 빠져 있었다.

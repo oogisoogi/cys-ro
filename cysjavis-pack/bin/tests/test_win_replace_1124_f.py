@@ -11,7 +11,7 @@
   B  _write_digest_file: 같은 셋
   C  approve(결정 기록) 끝까지: 일시 거부 → 결정이 디스크·원장에 남음 · 끝내 거부 → rc≠0 · 항목 pending 그대로 ·
      원장에 approved 없음 · 결과 JSON 없음(「결정됨」 으로 보이지 않는다) · 맥 = 1회
-  E  넣기(submit·collect-escalations) 끝까지: 등재 뒤 state.json 을 못 읽거나 못 써도 알림 정확히 1회 · 원본 그대로 ·
+  E  넣기(submit·collect-escalations) 끝까지: 등재 뒤 state.json 을 못 읽거나 못 쓰거나 모르는 판이어도 알림 정확히 1회 · 원본 그대로 ·
      첫째 읽기부터 막히면 흔적 0 으로 실패하고 다시 넣으면 나감 (TICKET=cysr-1124-notify-1223)
   F  routing.json 이 모르는 판: 새 넣기는 등재 앞에서 거부 · 등재 뒤와 묶음·유예 요약은 내장 표로 정확히 1회 · 표 파일 그대로
 """
@@ -569,6 +569,34 @@ class E_FailedRouteMustNotStrandAlert(_AlertBase):
             self.assertFalse(self._item()["rate_overflow"])
             self.assertEqual(_tmp_residue(self.Q.APPROVALS_DIR), [])
             self._assert_once_through_resubmit_and_tick()
+
+    def test_state_schema_turning_unknown_after_claim_still_delivers_once(self):
+        """등재 직후 state.json 이 모르는 판이 된 경우(codex r1 ②) — 그 항목은 나가고, 원본은 그대로이며, 새 넣기는 등재 앞에서 거부된다."""
+        real, unknown = self.Q._item_claim, '{"schema_version": 9, "rate": {"count": 7}}'
+        good = self._state_raw()
+
+        def claim_then_change(item):
+            got = real(item)
+            with open(self.Q.STATE_PATH, "w", encoding="utf-8") as f:
+                f.write(unknown)
+            return got
+
+        with mock.patch.object(self.Q, "_item_claim", claim_then_change):
+            rc, out, err = self._run(self._submit(self.RID, "escalation", "critical"))
+        self.assertEqual(rc, 0, err)                             # 고치기 전 = 6(바탕부터)
+        self.assertTrue(json.loads(out)["delivery_ok"])
+        self._assert_state_kept(unknown)
+        rc, _o, _e = self._run(self._submit("req-1124n-late"))
+        self.assertEqual(rc, self.Q.EXIT_INVALID)                # 모르는 판의 거부는 등재 앞에 그대로 있다
+        self.assertIsNone(self._item("req-1124n-late"))
+        self._assert_state_kept(unknown)
+        with open(self.Q.STATE_PATH, "w", encoding="utf-8") as f:
+            f.write(good)
+        rc, out, err = self._run(self._submit(self.RID, "escalation", "critical"))
+        self.assertEqual((rc, json.loads(out)["result"]), (0, "duplicate"), err)
+        self.assertEqual(self._run(["tick"])[0], 0)
+        self.assertEqual(len({x[0] for x in self._alerts()}), 1, "알림 횟수")
+        self.assertTrue(self._item()["notified_at"])
 
     def test_collect_continues_past_denied_state_read(self):
         """esc-bundle 수거 — 둘째 묶음의 판정 읽기가 막혀도 셋 다 나간다(고치기 전 = 둘째는 영영 · 셋째는 이번 회 누락)."""

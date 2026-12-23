@@ -2117,11 +2117,12 @@ def _dispatch(item, target=None, task_key=None, reason=None, fallback=None):
         _t, fallback = _route_committed(item["class"])
     try:
         dec = _state_update(lambda s: _route_decision(s, item))
-    except OSError as e:
-        # 1124(TICKET=cysr-1124-notify-1223): 여기는 항목 등재(claim) 뒤다 — state.json 을 못 읽거나(fix3 ①) 못 썼다고 명령을 끝내면
+    except (OSError, SchemaError) as e:
+        # 1124(TICKET=cysr-1124-notify-1223): 여기는 항목 등재(claim) 뒤다 — state.json 을 못 읽거나(fix3 ①) 못 쓰거나 모르는 판이라고 명령을 끝내면
         #   항목은 pending·notified_at 빔으로 남고 같은 rid 재제출은 duplicate 라 알림이 영영 안 나간다. state 는 건드리지 않고(원본 보존)
         #   이 1건만 계수 없이 바로 배달한다. 저장 못 한 판정의 억제 표식도 지운다(묶어 보낼 목록에 없는 항목이 억제만 된다).
-        #   계속 막힌 상태면 다음 명령은 등재 앞의 첫 읽기(_maintenance)에서 멈춘다 — 상한을 안 거치는 것은 이 명령 안의 항목뿐이다.
+        #   읽기가 계속 막히면 다음 명령은 등재 앞의 첫 읽기(_maintenance)에서 멈춘다. ⚠한계: 디스크가 꽉 차 유지보수의 작은 저장은 되고
+        #   항목이 더해져 커지는 저장만 막히면, 여러 명령에 걸쳐 상한 없이 나간다(알림이 사라지지 않고 많아지는 쪽 · 1.1.25 목록).
         item.update({"rate_overflow": False, "deferred_to_digest": False, "grace_held": False})
         dec = {"route": "delivered"}
         _ledger_append({"event": "route_state_unavailable", "request_id": item["request_id"],

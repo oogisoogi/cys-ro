@@ -2048,7 +2048,8 @@ const MAX_DEFERRED_PANE_NOTICES: usize = 16;
 /// ★(R3SH-3) pane 통보 줄의 하드축 판정(공용 H0 · 노브에서 supervisor 를 빼면 None = 종전 동작).
 fn pane_notice_hold(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Option<crate::governance::MachineHold> {
     if !crate::governance::machine_hold_enabled(crate::governance::MachineInjector::Supervisor) {
-        return None;
+        // ★1.1.25 옛 스위치와 독립 — 승인·질문 창 위에는 쓰지 않는다.
+        return crate::answer_gate::dialog_on(daemon, s).then_some(crate::governance::MachineHold::Modal);
     }
     let axes = crate::governance::MachineHoldAxes {
         pause: true,

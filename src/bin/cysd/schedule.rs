@@ -2334,7 +2334,7 @@ fn deliver_push_with(
                 }
                 Some(H::ShellOnly | H::ProbeFailed) | None => {}
             }
-        } else if crate::governance::seat_modal_foreground(&surface) {
+        } else if crate::governance::seat_modal_foreground(&surface) || crate::answer_gate::dialog_on(daemon, &surface) {
             // ★(0.14.41 · U8 P1 · 노브로 복원한 종전 경로) 모달 전경이면 좌석 큐로 우회(상한 100 · 데몬 기본 TTL).
             return enqueue_schedule_push(daemon, job, sid, text, role_guard, SCHEDULE_QUEUE_CAP, None)
                 .map(|_| "queued(modal)");
@@ -7581,10 +7581,10 @@ mod h2_schedule_hold_tests {
             for (k, v) in [("CYS_MACHINE_INJECT_HOLD", "0"), ("CYS_MACHINE_INJECT_HOLD_AXES", "0"), ("CYS_MACHINE_INJECT_HOLD", "1")] {
                 let _k = HKnobGuard::set(&[(k, v)]);
                 h_paint(&s, scr);
-                let n = queue(&s).len();
+                s.pending_queue.lock().unwrap().clear(); // 같은 예약의 앞 글이 남아 있으면 중복으로 합친다
                 let r = deliver_push(&d, &j, s.id, &format!("[heartbeat] {i}{k}{v}"), None);
                 assert_eq!(r, Ok("queued(modal)"), "화면 {i} · {k}={v}");
-                assert_eq!(queue(&s).len(), n + 1);
+                assert_eq!(queue(&s).len(), 1);
             }
         }
         assert_eq!(h_ledger_count(&d, "schedule"), 0, "창 위에 직접 쓴 글이 있다");

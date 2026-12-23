@@ -183,6 +183,29 @@ pub(crate) fn classify(
     }
 }
 
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · codex 3회차 3) **승인 창에 답할 자격**만의 좁히기(순수) — 「바깥」 으로 떨어진 부른 쪽의 환경값이
+/// 이 데몬의 **산 좌석**을 말하면 그 좌석의 뒷일로 본다. 워커가 별도 세션으로 띄운 일(중간 부모는 끝나고 세션 리더는 살아 있음)은 위 [`classify`] 의
+/// ④ 가 환경값을 보기 전에 바깥으로 답한다 — 닫기·송신 ACL 에서는 그것이 맞지만(setsid 부트 보존), 자격에서는 워커의 뒷일이 바깥 사람이 된다.
+/// 다른 자리의 [`classify_unresolved`] 뜻은 바꾸지 않는다. 산 좌석이 아니면(닫힌 번호) 그대로 바깥이다. 다른 소켓을 말하는 환경값은 ③ 이 먼저 걸렀다.
+#[cfg_attr(not(unix), allow(dead_code))] // 부르는 자리(classify_answerer)가 유닉스에서만 부른다
+fn narrow_outside(c: CallerClass, caller_pid: u32, is_live_id: impl Fn(u64) -> bool, v: &impl ProcView) -> CallerClass {
+    if c != CallerClass::Outside {
+        return c;
+    }
+    match v.env_of(caller_pid).and_then(|e| e.surface).as_deref().and_then(parse_surface_env) {
+        Some(id) if is_live_id(id) => CallerClass::EnvSeat(id),
+        _ => c,
+    }
+}
+
+/// [`classify_unresolved`] + [`narrow_outside`] — 승인 창 관문(`answer_gate`)만 부른다.
+pub(crate) fn classify_answerer(daemon: &crate::state::Daemon, caller_pid: u32) -> CallerClass {
+    let c = classify_unresolved(daemon, caller_pid);
+    #[cfg(unix)]
+    let c = narrow_outside(c, caller_pid, |id| daemon.surfaces.lock().unwrap().contains_key(&id), &OsProcView);
+    c
+}
+
 /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-0 (3) 「못 가르는 꼴」 의 예외) ② 갈래만 — 세션 리더가 살아 있고 그 **바로 위 부모**가
 /// 좌석 pid 이면 그 좌석 pid. ①(세션 = 좌석 pid)·③~⑥ 은 None(세션 번호로 댄 좌석은 에이전트를 거쳤는지 모른다 = 사람 쪽).
 #[cfg_attr(not(unix), allow(dead_code))] // 부르는 자리(cycle_guarantor)가 유닉스에만 있다
@@ -411,6 +434,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(run(&f, 904), CallerClass::ForeignSeat);
+    }
+
+    /// ★1.1.25(R19 · codex 3회차 3) 세션 리더가 살아 있는 뒷일(중간 부모는 끝남) — 승인 창에 답할 자격에서는 환경값이 말하는 **산 좌석**의 뒷일이다.
+    /// 다른 자리의 판정(`classify`)은 그대로 바깥이다(바로 아래 시험).
+    #[test]
+    fn answerer_class_binds_a_detached_job_with_a_live_leader_to_its_seat() {
+        let mut f = Fake::default();
+        f.sid.insert(900, 899);
+        f.alive = vec![899];
+        f.parent.insert(899, 1);
+        let env = |s: Option<&str>, k: Option<&str>| Some(SeatEnv { surface: s.map(Into::into), socket: k.map(Into::into) });
+        for (surface, socket, want) in [
+            (Some("surface:7"), Some(OWN), CallerClass::EnvSeat(7)),
+            (Some("7"), None, CallerClass::EnvSeat(7)),
+            (Some("surface:99"), Some(OWN), CallerClass::Outside), // 닫힌 번호
+            (None, Some(OWN), CallerClass::Outside),
+            (Some("7"), Some("/tmp/other.sock"), CallerClass::ForeignSeat),
+        ] {
+            f.env.insert(900, env(surface, socket));
+            let c = classify(900, &HashMap::from([(70, 7)]), |id| id == 7, Path::new(OWN), OWN_PID, &f);
+            assert_eq!(narrow_outside(c, 900, |id| id == 7, &f), want, "{surface:?} · {socket:?}");
+            if want == CallerClass::EnvSeat(7) {
+                assert_eq!(c, CallerClass::Outside, "다른 자리의 뜻이 바뀌었다");
+            }
+        }
+        // 이미 풀린 등급은 건드리지 않는다.
+        for c in [CallerClass::Seat(3), CallerClass::DeadSeat(4), CallerClass::Unreadable, CallerClass::Unsupported] {
+            assert_eq!(narrow_outside(c, 900, |_| true, &f), c);
+        }
     }
 
     #[test]

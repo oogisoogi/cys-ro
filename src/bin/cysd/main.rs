@@ -24,6 +24,7 @@ macro_rules! eprint {
 }
 
 mod accounts;
+mod answer_gate;
 mod activity;
 mod agent_write;
 mod input_intent;

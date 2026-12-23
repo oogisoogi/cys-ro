@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const BASH: &str = include_str!("testdata/answer_gate/claude_bash.txt");
 const ASK: &str = include_str!("testdata/answer_gate/claude_ask.txt");
 const TRUST: &str = include_str!("testdata/answer_gate/claude_trust.txt");
+/// 폴더 신뢰 창(2.1.280 · 첫기동 관문 목록이 이름으로 아는 꼴). 2.1.356 의 새 질문 `Trust this folder?`(위 TRUST)는 1.1.24 cysr-1124-modalread-1223 이 목록에 넣는다.
+const TRUST_KNOWN: &[u8] = include_bytes!("testdata/claude_2_1_280_folder_trust.raw");
 const WRITE: &str = include_str!("testdata/answer_gate/claude_write.txt");
 const PLAN: &str = include_str!("testdata/answer_gate/claude_plan.txt");
 const MCP: &str = include_str!("testdata/answer_gate/claude_mcp.txt");
@@ -416,7 +418,8 @@ fn r5_operator_keys_reach_the_dialog_past_held_bodies_and_absorb_tickets() {
     for (who, pid, token) in [("master", M, ""), ("cso", C, ""), ("좌석 밖 + 표", OUT, tok.as_str())] {
         let t = fx.seat("worker-1", "claude", T);
         show_composer(&t, "");
-        let h = fx.text(pid, &t, "보류된 글", json!({}));
+        // launchd(pid 1)는 시작 시각을 못 읽어 글을 보류할 수 없다 → 좌석 밖 줄의 보류 글은 master 가 남긴다.
+        let h = fx.text(if pid == OUT { M } else { pid }, &t, "보류된 글", json!({}));
         assert_eq!(h["result"]["held"], json!("awaiting_submit"), "{who}: 전제: {h}");
         paint(&t, BASH);
         fx.text(pid, &t, "큐로 간 글", json!({"queued": true, "absorb_return": true}));
@@ -502,6 +505,7 @@ fn r6_screens_without_a_dialog_are_untouched() {
         ("평소", "claude", composer("").0, Some(composer("").1)),
         ("답 본문에 창 인용", "claude", quote, Some((8, 3))),
         ("codex 대기", "codex", CODEX_READY.to_string(), Some((37, 3))),
+        ("codex 답 본문에 권유 문구 인용", "codex", CODEX_READY.replace("• I’ll run that exact command.", "• 창 아래에 enter select · esc dismiss 라고 적혀 있습니다."), Some((37, 3))),
         ("일하는 중", "claude", format!("✻ Working… (3s · esc to interrupt)\n\n{RULE}\n❯ \n{RULE}\n"), Some((4, 3))),
     ] {
         let t = fx.seat("worker-1", agent, T);
@@ -687,7 +691,11 @@ fn r9_r21_the_creator_passes_only_the_boot_trust_dialog() {
     let me = std::process::id();
     let t = fx.seat("worker-1", "claude", T);
     fx.daemon.create_caller.lock().unwrap().insert(t.id, (me, crate::state::peer_start_time(me), crate::state::now_epoch()));
-    paint(&t, TRUST);
+    let trust = || {
+        paint(&t, "");
+        t.parser.lock().unwrap().process(TRUST_KNOWN);
+    };
+    trust();
     for (key, want) in [("Down", &b"\x1b[B"[..]), ("Return", b"\r")] {
         let r = fx.rpc(me, "surface.send_key", json!({"surface_id": t.id, "key": key, "authoritative": true}));
         assert_eq!(r["ok"], json!(true), "신뢰 창 · {key}: {r}");
@@ -705,7 +713,7 @@ fn r9_r21_the_creator_passes_only_the_boot_trust_dialog() {
     }
     // 첫 각성이 끝난 좌석 = 기동 끝 → 신뢰 창 그림이 떠도 안 된다.
     *t.awakened_at.lock().unwrap() = Some(crate::state::now_epoch());
-    paint(&t, TRUST);
+    trust();
     let r = fx.key(me, &t, "Return");
     refused_clean(&fx, &t, &r, "기동이 끝난 좌석");
 }

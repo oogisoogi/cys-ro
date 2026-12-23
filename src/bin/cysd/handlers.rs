@@ -2422,7 +2422,7 @@ fn npm_prefix_polluted_field(verdict: &cys::NpmPrefixVerdict) -> bool {
 
 /// T1-3 발신자 소속 surface 해석: peer pid의 조상 체인에서 surface 루트 pid를 찾는다.
 /// (cys CLI 프로세스는 pane 셸의 자손이므로 조상 추적으로 소속 pane이 확정된다)
-fn resolve_caller_surface(daemon: &Daemon, caller_pid: u32) -> Option<u64> {
+pub(crate) fn resolve_caller_surface(daemon: &Daemon, caller_pid: u32) -> Option<u64> {
     // ★(D-3 · 0.14.42) 히트 판독은 **복사 한 문장** — 락 가드는 임시값이라 이 문장 끝에서 풀린다.
     // 아래 음성 세대·TTL·start_time 비교는 락 밖에서 한다(판정식 무변경). 종전에는 start_time
     // 재판독(syscall)을 전역 caller_cache 락 안에서 해 캐시 히트끼리 직렬화됐다. 복사 시점이
@@ -2754,7 +2754,7 @@ const ACL_ROLE_CREATOR: &str = "creator";
 /// deny-by-default — **부재는 무증명이다**: 원장 항목 없음·pid 불일치·기록 시점 start_time
 /// 부재(`None`)·현재 start_time 관측실패(`None`)·불일치·TTL 경과는 전부 `false`.
 /// `Some(a) == Some(b)` 만이 허용이다.
-fn creator_matches(
+pub(crate) fn creator_matches(
     entry: Option<crate::state::CreateCallerEntry>,
     caller_pid: u32,
     now: f64,
@@ -3168,7 +3168,7 @@ fn check_caps_gate(
 
 /// ★D24ⓐ(1.1.8) 호출 좌석이 **오퍼레이터 역할**(master·cso — 무인 교착 해소 집행자 · master 결정 [master#7f82e8c4])인가.
 /// 부서 데몬의 master 도 그 데몬 안에서는 master 다. 워커·리뷰어·무귀속(None) = false.
-fn seat_is_operator(daemon: &Daemon, caller_sid: Option<u64>) -> bool {
+pub(crate) fn seat_is_operator(daemon: &Daemon, caller_sid: Option<u64>) -> bool {
     caller_sid
         .and_then(|sid| daemon.get_surface(sid))
         .and_then(|s| s.role.lock().unwrap().clone())
@@ -3189,7 +3189,7 @@ fn seat_is_operator(daemon: &Daemon, caller_sid: Option<u64>) -> bool {
 /// 감사(`delivery.operator_token_from_pane` 이벤트)로 다룬다.
 ///
 /// 토큰이 없거나(구 GUI·CLI) 데몬이 토큰 발급에 실패했으면 false = **기록한다**(fail-closed).
-fn operator_token_ok(daemon: &Daemon, params: &Value) -> bool {
+pub(crate) fn operator_token_ok(daemon: &Daemon, params: &Value) -> bool {
     daemon_token_matches(daemon, params, PARAM_OPERATOR_TOKEN)
 }
 
@@ -3206,7 +3206,7 @@ const PARAM_OWNER_TOKEN: &str = "owner_token";
 /// 요청에 실린 `key` 파라미터가 **이 데몬이 기동 시 발급한 토큰**과 일치하는가.
 /// 부재·불일치·데몬 미발급(빈 값) 전부 false = fail-closed. `operator_token_ok`(R4)와
 /// `caller_is_owner`(#6-b)의 **공통 비교부** — 두 곳이 비교 규칙에서 갈라지지 않게 한 곳에 둔다.
-fn daemon_token_matches(daemon: &Daemon, params: &Value, key: &str) -> bool {
+pub(crate) fn daemon_token_matches(daemon: &Daemon, params: &Value, key: &str) -> bool {
     param_str(params, key)
         .zip(daemon.operator_token.as_deref())
         .map(|(t, d)| !d.is_empty() && ct_eq(&t, d))
@@ -8399,6 +8399,37 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     });
                 }
             }
+            // ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 승인 창 관문 — 글은 창에 답하지 않는다. Ctrl-U 선정리·사람 시각 찍기·원장보다
+            //   **앞**이다(거절 = 바이트 0 · 흔적 0). 한 요청으로 비우고 제출하는 글과 키가 섞인 글은 거절 · 보통 글은 지금처럼 「모달」 거부로 답한다 →
+            //   명령줄 도구가 `--queued` 로 한 번 넘기고, 창이 닫힌 뒤 큐가 배달한다(권위 주입도 같다 — 종전엔 권위면 판정을 건너뛰어 Return 이 본문을 창에 썼다).
+            //   「창이면 쓰지 마라」(`refuse_on_approval`)를 실은 글은 큐로 넘기지 않는다: 창이 닫힌 뒤 낡은 순환 지시가 배달되지 않게(master#a26d62b8).
+            //   큐 요청(바이트 0)과 앱에서 사람이 치는 글쇠는 대상이 아니다 — 사람 글쇠는 화면도 읽지 않는다.
+            let to_queue = params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !to_queue
+                && !crate::answer_gate::human_keystroke(daemon, &params, caller_pid, &text)
+                && crate::answer_gate::dialog_on(daemon, &surface)
+            {
+                let on = |k: &str| params.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+                let why = if on("clear_first") {
+                    Some("clear_first")
+                } else if on("refuse_on_approval") {
+                    Some("refuse_on_approval")
+                } else if crate::answer_gate::text_carries_keys(&text) {
+                    Some("text_carries_keys")
+                } else {
+                    None
+                };
+                return Reply::Single(match why {
+                    Some(why) => {
+                        let token = daemon.operator_token.as_deref().is_some_and(|t| !t.is_empty());
+                        let caller = crate::answer_gate::Caller::read(daemon, caller_pid, sid, token);
+                        crate::answer_gate::refuse(daemon, &surface, &id, &caller, None, why)
+                    }
+                    None => draft_gate_denied_response(
+                        daemon, &surface, &id, DirectSendKind::Text, DraftGateDenied::Modal, verified_from, None, None,
+                    ),
+                });
+            }
             // ★A9(v4 수리 · D4 DoD "데몬측 예외 1건"): GUI 는 mac 에서 비-휠 마우스 보고를
             // 앱에 forward 하는데 그 경로가 send_input(human=true)라 보고가 사람 타이핑으로
             // 위장된다 — 오너가 pane 을 스크롤해 읽는 동안 --queued 배달이 무기 연기되고
@@ -9363,10 +9394,31 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     return Reply::Single(err_response(&id, "update_quiesced", "자동 갱신 정비 모드 — 끝난 뒤 다시 보내 주세요"));
                 }
             }
+            // ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 승인 창 관문 — 화면은 여기서 한 번 읽는다(`input_gate` 밖).
+            //   · 창에 답하는 키(`answering`): 자격 있는 쪽의 `--operator`(답하기 표 · 창이 안 보여도 같다) 또는 좌석을 만든 프로세스의 기동 중 신뢰 확인.
+            //     보류된 글과의 짝 맞추기·삼키기를 **건너뛴다**(글을 꺼내지 않고 키만) · 큐로 가지 않는다.
+            //   · 창이 보이는데 답하는 키가 아니면: 짝 맞추기(글 → 보류 유지 또는 큐)와 삼키기가 먼저 돌고, 거기서 안 잡힌 맨 키는 아래에서 거절한다.
+            //   자격 없는 쪽이 표시를 실으면 표시가 없는 것과 같다. 스위치가 꺼지면 표시도 읽지 않는다(1.1.24 그대로).
+            let flagged = params.get(crate::answer_gate::PARAM_ANSWER_TOKEN).is_some() && crate::knobs::answer_gate_enabled();
+            let dialog = crate::answer_gate::dialog_on(daemon, &surface);
+            let gate_caller = (flagged || dialog).then(|| {
+                // 표시를 안 실었으면 「실었다면 답할 수 있나」 를 본다(거절 글이 바로 칠 명령을 줄지) — 데몬에 표가 있어야 실을 수 있다.
+                let token = if flagged {
+                    crate::answer_gate::token_ok(daemon, &params)
+                } else {
+                    daemon.operator_token.as_deref().is_some_and(|t| !t.is_empty())
+                };
+                crate::answer_gate::Caller::read(daemon, caller_pid, sid, token)
+            });
+            let operator_key = flagged && gate_caller.as_ref().is_some_and(|c| c.could_answer);
+            let answering = operator_key || (dialog && crate::answer_gate::boot_trust_key(daemon, &surface, caller_pid, &key));
+            if operator_key && params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Reply::Single(err_response(&id, "invalid_params", "an answering key (--operator) is never queued"));
+            }
             // ★(0.14.52 · S-a C5b) A Return to an agent seat first binds its caller's held body (S4-3; token, else the
             //   same caller and agent epoch inside 60,000 ms of receipt) - before the Return-absorb check, which would
             //   read the held (untyped) body's empty line as nothing to submit. No associable body = the paths below.
-            if bytes.as_slice() == b"\r" && surface.agent_meta.lock().unwrap().is_some() {
+            if !answering && bytes.as_slice() == b"\r" && surface.agent_meta.lock().unwrap().is_some() {
                 let now = received.at;
                 sweep_held_submits_on(daemon, &surface, std::time::Instant::now());
                 let epoch = surface.agent_epoch.load(Ordering::Acquire);
@@ -9401,7 +9453,20 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     return Reply::Single(if queued {
                         enqueue_bound_body(daemon, &surface, &id, &key, body, how, verified_from, &params)
                     } else {
-                        bind_held_and_write(daemon, &surface, &id, &key, body, how, verified_from, caller_pid, &params)
+                        if let (true, Some(caller)) = (dialog, gate_caller.as_ref()) {
+                            // ★1.1.25(codex 3회차 4) 창이 없을 때 보류된 글 — 창이 떠 있으면 글의 판정을 받는다: 보류로 되돌리고(수신 기한 그대로 · 한 번만
+                            //   남는다) 「모달」 거부로 답한다 → 명령줄 도구가 `--queued Return` 으로 그 글을 큐에 한 번 넣는다. 권위 Return 도 같다.
+                            restore_held_body(daemon, &surface, body);
+                            if params.get("refuse_on_approval").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                crate::answer_gate::refuse(daemon, &surface, &id, caller, Some(&key), "refuse_on_approval")
+                            } else {
+                                draft_gate_denied_response(
+                                    daemon, &surface, &id, DirectSendKind::Text, DraftGateDenied::Modal, verified_from, None, None,
+                                )
+                            }
+                        } else {
+                            bind_held_and_write(daemon, &surface, &id, &key, body, how, verified_from, caller_pid, &params)
+                        }
                     });
                 }
             }
@@ -9423,12 +9488,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let pair_return = params
                 .get("pair_return")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && !answering;
             let absorb_ttl = return_absorb_ttl_secs();
             let absorb_reflex = return_absorb_reflex();
             // ★(0.14.42 · B) 발신자 키 — 검증 신원 우선, 없을 때만 자기신고 from(Claimed · 신 CLI 는 비큐
             //   send-key 에 from 을 싣는다). 흡수 판정·게이트 안 재확인·쓰기 뒤 정산이 모두 이 키 하나를 쓴다.
-            let caller_key = request_pair_key(daemon, verified_from, &params);
+            //   ★1.1.25 창에 답하는 키는 삼키기 표를 쓰지도 정산하지도 않는다(키 없음 = 아래 흡수·정산이 모두 무동작).
+            let caller_key = if answering { None } else { request_pair_key(daemon, verified_from, &params) };
             // (verdict, 판정에 쓴 표의 발급 시각) — pair_return 없는 요청은 표·계수를 읽지 않는다.
             let mut absorb: Option<(AbsorbVerdict, Option<std::time::Instant>)> = None;
             if pair_return {
@@ -9509,6 +9576,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         absorb = Some((verdict, issued));
                     }
                     _ => absorb = Some((verdict, issued)),
+                }
+            }
+            // ★1.1.25(DESIGN-v3 §2) 창이 떠 있는데 짝 맞추기·삼키기에 안 잡힌 맨 키 — 누가 보냈든(master·cso 도) 거절한다: 바이트 0 · 큐 0.
+            //   큐 적재(`--queued Return`)와 타이핑 가드보다 앞이다(가드 문구로 답하면 도구가 큐로 갈아탄다).
+            if let (true, false, Some(caller)) = (dialog, answering, gate_caller.as_ref()) {
+                if !crate::answer_gate::tokenless_outside_passes(daemon, caller.class) {
+                    let why = if flagged { "not_eligible" } else { "unflagged_key" };
+                    return Reply::Single(crate::answer_gate::refuse(daemon, &surface, &id, caller, Some(&key), why));
                 }
             }
             // queued Return: 대상이 조용해질 때 배달자가 CR을 주입한다(빈 텍스트 Inject =
@@ -9621,8 +9696,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   (`cys send-key --surface X C-m`)으로 게이트가 통째로 우회돼, WP-C2 가 막으려던
             //   "오너의 미완성 초안이 기계에 의해 제출/삭제되는 사고"가 그대로 열린다(실측 확인).
             //   이름 목록이 늘어나도(키 표 확장) 게이트가 저절로 따라오게 하는 유일한 축이다.
+            //   ★1.1.25 보이는 창에 답하는 키는 사람 초안 축만 본다 — 커서행 글자는 초안이 아니라 창의 선택지다(제출 키의 화면 점유 축이 막지 않게).
             let gate_kind = if exempt {
                 None
+            } else if answering && dialog {
+                Some(DirectSendKind::CancelKey)
             } else if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
                 Some(DirectSendKind::SubmitKey)
             } else if bytes.iter().any(|b| matches!(b, 0x15 | 0x03)) {
@@ -9692,7 +9770,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   · 킬 스위치 꺼짐(`CYS_SEND_SETTLE=0`·`send-settle-off` 가 제출 정착 전체의 한 노브 롤백이다). 권위 Return(부트
             //   체인)은 `gate_kind` 가 None 이라 대상 밖 · 윈도우·셸은 무변경. 거는지는 게이트 안에서 줄 위 본문을 보고 정한다.
             // ★1.1.8 K17: 거부 모드(`refuse_on_approval`)에는 보류 탐침을 걸지 않는다(보류 = 재제출 · 거부 = 쓰지 않음 — 한 요청에 한 모드).
+            //   ★1.1.25 창에 답하는 키에도 걸지 않는다(줄에 기계 잔여가 남아 있으면 탐침이 그 Return 을 보류한다).
             let cr_guard_ctx = if gate_kind == Some(DirectSendKind::SubmitKey)
+                && !answering
                 && !refuse_on_approval
                 && matches!(write_req, crate::state::WriteReq::SubmitAfterGap { .. })
                 && !cys::win_input_guards_legacy() // ★J-📌1: 원작자 cfg!(unix) → 윈에서도 켬
@@ -9868,6 +9948,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         }
                     }
                 }
+            }
+            if let (true, true, Some(caller)) = (dialog, answering, gate_caller.as_ref()) {
+                crate::answer_gate::note_answered(daemon, &surface, caller, &key); // ★1.1.25 누가 창에 답했나
             }
             let mut result = json!({"surface_id": sid, "key": key, "sent": true});
             // ★(0.14.42 · A2-F1) 승인 창 좁힘으로 흡수하지 않고 쓴 사실 — 그 경우에만 추가형 키(그 밖의

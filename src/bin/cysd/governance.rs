@@ -2655,8 +2655,14 @@ fn check_approvals(
                 daemon,
                 s.id,
                 &format!(
-                    "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라: {excerpt}",
-                    cys::surface_ref(s.id)
+                    "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라{}: {excerpt}",
+                    cys::surface_ref(s.id),
+                    // ★1.1.25 바로 칠 명령(관문 스위치가 꺼지면 1.1.24 문구 그대로)
+                    if crate::knobs::answer_gate_enabled() {
+                        format!("(창에 답하는 키 = cys send-key --operator --surface {} Return · 숫자·Down·Esc 도 같다)", cys::surface_ref(s.id))
+                    } else {
+                        String::new()
+                    }
                 ),
             );
         }
@@ -8896,6 +8902,9 @@ pub(crate) fn machine_direct_hold_masked(
     let probe =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| machine_hold_probe(daemon, s, &axes)));
     match probe {
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문 — 옛 축·마스크와 독립이다: 축이 꺼져 있거나 글 길 판독이 못 보는 창이어도 창 위에는
+        //   쓰지 않는다. 초안 판정보다도 앞(초안은 몇 회차 뒤 직접 주입으로 풀린다 — schedule 의 유계 폴백). 다른 사유의 보류는 그대로 둔다.
+        Ok(None | Some(MachineHold::Draft)) if crate::answer_gate::dialog_on(daemon, s) => Some(MachineHold::Modal),
         Ok(v) => v,
         Err(_) => {
             // 보고도 격리한다(watchdog 틱 패닉 보고와 같은 규율) — 보고의 패닉이 생산자를 죽이면 안 된다.
@@ -9388,6 +9397,52 @@ fn obs_modal_foreground(obs: &PromptObs) -> bool {
     obs.selector_row
         || (!obs.marker.is_empty()
             && cys::readiness::modal_foreground(&obs.screen, Some(obs.marker.as_str())).is_some())
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) codex 권유 창 — 관문 스위치가 꺼지면 이 문구도 없다(1.1.24 그대로). 문구가 맞을 때만 스위치를 읽는다.
+        || (codex_offer_dialog(&obs.screen, obs.marker.as_str()) && crate::knobs::answer_gate_enabled())
+}
+
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 실측 codex 0.179.0 「Your 2026 Codex Recap」) 입력칸 위에 뜨는 codex 권유 창인가(순수).
+/// 입력칸·커서가 그대로 남아 있어 다른 판독이 못 본다. 조건 셋을 모두 본다: 화살표(`↑↓ choose`)로 시작하는 **한 줄**에 `enter select` 와 `esc dismiss` 가 있고 · 그 아래 첫 글
+/// 줄이 입력칸 윗 가로줄(또는 화면 끝)이며 · 바로 위 6줄 안에 선택 표시로 시작하는 줄이 있다 — 답 본문이 이 문구를 인용한 화면을 창으로 읽지 않게.
+fn codex_offer_dialog(screen: &str, marker: &str) -> bool {
+    if marker.is_empty() || !screen.contains("enter select") {
+        return false;
+    }
+    let rows: Vec<&str> = screen.lines().collect();
+    rows.iter().enumerate().any(|(i, r)| {
+        r.trim_start().starts_with('↑')
+            && r.find("enter select").is_some_and(|at| r[at..].contains("esc dismiss"))
+            && rows[i + 1..].iter().find(|x| !x.trim().is_empty()).is_none_or(|x| is_rule_row(x))
+            && rows[i.saturating_sub(6)..i].iter().any(|x| x.trim_start().starts_with(marker))
+    })
+}
+
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문의 화면 판독 — **있는 두 판독의 합집합**(새 규칙 없음): 키 길([`seat_approval_pending`]) ∨
+/// 글 길(전경 모달). 글 길은 입력칸에 데몬이 방금 넣은 「1. …」 글을 선택 창으로 읽는 자리가 하나 있어, 제출 CR 판정([`submit_cr_verdict`])을
+/// 그대로 쓴다: 커서가 든 입력 블록이 마지막 기계 본문이면 그 **아래**에 그려진 창만 창이다. 키 길이 따로 본 창은 그대로 막는다.
+pub(crate) fn seat_dialog_visible(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> bool {
+    if seat_approval_pending(daemon, s) {
+        return true;
+    }
+    let adapters = load_adapter_defs();
+    let Some((markers, _)) = surface_prompt_marker(s, &adapters) else {
+        return false;
+    };
+    let obs = observe_prompt_block(s, &markers);
+    let body = s.inject_track.last_body();
+    submit_cr_verdict(SubmitGuardScope::Full, &obs, body.as_ref().map(|b| b.norm.as_str())).hits
+}
+
+/// ★1.1.25 지금 화면이 첫기동 **폴더 신뢰** 창인가 — 관문 코퍼스의 식별 그대로(해소본 → 코드 정본).
+pub(crate) fn seat_shows_folder_trust(s: &Arc<crate::state::Surface>) -> bool {
+    let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(a, _)| a.clone());
+    let adapters = load_adapter_defs();
+    let envelope = agent.as_deref().and_then(|a| gate_envelope(&adapters.0, &adapters.1, a));
+    let resolved = cys::first_run_gates::resolve_with(envelope, cys::first_run_gates::override_enabled());
+    let screen = s.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents();
+    [&resolved.gates[..], &cys::first_run_gates::builtin()[..]]
+        .iter()
+        .any(|g| cys::first_run_gates::identify(g, &screen).is_some_and(|g| g.id == cys::inject_guard::GATE_FOLDER_TRUST))
 }
 
 /// D-12 순수 판정 — IO 없음.

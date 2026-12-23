@@ -325,7 +325,8 @@ pub(crate) fn tick_probes(daemon: &Arc<Daemon>) {
                 //   흔적 = watch_wakeup.submit verdict(withheld_*) · 다시 시도하지 않는다(재판정 결과가 바뀌면 다음 깨움이 새로 낸다).
                 if let Some(why) = wake_return_withheld(
                     crate::governance::agy_door_refuses_machine_cr(&s, false),
-                    crate::governance::approval_or_gate_pending(daemon, s.id) || crate::governance::approval_screen_now(&s),
+                    crate::governance::approval_or_gate_pending(daemon, s.id) || crate::governance::approval_screen_now(&s)
+                        || crate::answer_gate::dialog_on(daemon, &s), // ★1.1.25 질문 창·신뢰 창도(앞의 두 판독은 못 본다)
                 ) {
                     done.push((p, why));
                     continue;

@@ -1285,7 +1285,7 @@ _VERDICT_EVENT = {"delivered": "delivered", "no_deliver": "enqueued_no_deliver",
 
 def _notify(item, target=None, task_key=None, reason=None):
     """항목 1건의 개별 알림 — 락 밖 실행. 항목당 1회(원장 `notified_at` 결정론 집행)."""
-    tgt = target or _route_for(item["class"], notify_unbound=True)[0]
+    tgt = target or _route_committed(item["class"], notify_unbound=True)[0]
     tk = task_key or _task_key(item["request_id"])          # H3 — rid 해시 포함
     why = reason or _item_reason(item)
     ok, detail, verdict = _deliver(tgt, tk, why, item["request_id"], item["severity"],
@@ -1452,6 +1452,22 @@ def _route_for(cls, notify_unbound=False):
         with contextlib.suppress(Exception):   # 고지 실패가 배달을 막지 않는다(부수 채널)
             _unbound_notice(cls, target, fallback)
     return target, fallback
+
+
+def _route_committed(cls, notify_unbound=False):
+    """되돌릴 수 없는 기록 **뒤**의 `_route_for` — 모르는 판의 표여도 거부하지 않고 내장 표로 보낸다(TICKET=cysr-1124-notify-1223).
+
+    항목을 등재했거나 묶음을 state 에서 뺀 뒤의 거부는 곧 영구 소실이다(재제출 = duplicate · 다음 tick = 묶음 없음).
+    새 넣기의 거부(exit 6)는 등재 앞의 `_route_for` 가 맡는다. 표 파일은 읽기만 한다.
+    """
+    try:
+        return _route_for(cls, notify_unbound)
+    except SchemaError as e:
+        _ledger_append({"event": "contract_fallback", "path": "routing.json",
+                        "why": _oneline("%s — 이미 확정된 알림이라 내장 표로 배달(class=%s)" % (e, cls), 300)})
+        sys.stderr.write("[approval-queue] %s — 이미 확정된 알림은 내장 표로 배달\n" % e)
+        r = ROUTING_FALLBACK["routes"][cls]
+        return tuple(_resolve_label(r[k], ROUTING_FALLBACK)[0] for k in ("target", "fallback"))
 
 
 def _meta_target():
@@ -1746,7 +1762,7 @@ def _run_jobs(jobs):
                       "병합 — 다이제스트 이월 금지(조건 17②)·request_ids=%s%s"
                       % (job["window"], len(rids), ",".join(shown),
                          (" 외 %d건" % more) if more else ""))
-            meta = _meta_target()
+            meta = _route_committed("queue-meta")[0]   # 묶음은 이미 state 에서 빠졌다 — 여기서 거부하면 소실
             ok, detail, verdict = _deliver(meta, "approval-rate-merge", reason,
                                            "approval-rate-merge:%s" % job["window"], "critical",
                                            payload={"merged": len(rids),
@@ -1766,7 +1782,7 @@ def _run_jobs(jobs):
                       "(창 중첩 시 이월 누적 · critical 은 창 중에도 즉시 배달)"
                       "·request_ids=%s%s"
                       % (len(rids), ",".join(shown), (" 외 %d건" % more) if more else ""))
-            meta = _meta_target()
+            meta = _route_committed("queue-meta")[0]   # 묶음은 이미 state 에서 빠졌다 — 여기서 거부하면 소실
             ok, detail, verdict = _deliver(meta, "approval-restart-summary", reason,
                                            "approval-restart:%s" % job.get("observed_at", ""),
                                            "warn", payload={"held": len(rids)})
@@ -2098,7 +2114,7 @@ def _dispatch(item, target=None, task_key=None, reason=None, fallback=None):
     것뿐이라 approval·self-healing(fallback=None)에는 부작용이 없다.
     """
     if fallback is None:
-        _t, fallback = _route_for(item["class"])
+        _t, fallback = _route_committed(item["class"])
     try:
         dec = _state_update(lambda s: _route_decision(s, item))
     except OSError as e:
@@ -2253,6 +2269,7 @@ def cmd_submit(a):
         return _abort_state_lost(plan, "submit")
     risk, why = classify_risk(a.risk_class, a.cmd, a.risk)
     item = _new_item(rid, a.cls, a.source, a.severity, risk, a.payload_ref, a.summary, why)
+    _route_for(a.cls)   # 모르는 판의 routing.json = 등재 **앞**에서 거부(exit 6) — 뒤에서 거부하면 항목만 남아 재제출이 duplicate
     claimed, _path = _item_claim(item)
     if not claimed:
         # 경합 패자 — O_EXCL 이 정확 1건을 보장한다(스냅샷 판정이면 둘 다 통과했을 자리).

@@ -42708,6 +42708,14 @@ mod tests {
         assert_eq!(send_direct_result_line(&json!({"sent": true}), 3, ""), "OK");
     }
 
+    /// (처분 7 · 독립 검증 고침 3) 「거절된다」 는 관문이 켜진 새 데몬에서만 참이다 — 안내 세 문장 모두 조건을 단다.
+    #[test]
+    fn absorb_notes_say_older_daemons_still_press_the_dialog() {
+        for l in [absorbed_stderr_line().to_string(), modal_absorb_aux_line(30, Some(2000)), plain_absorb_aux_line(30, Some(2000))] {
+            assert!(l.contains("관문을 끈 데몬·옛 데몬에서는") && l.contains("창을 누른다"), "{l}");
+        }
+    }
+
     /// (처분 5 · codex r1 6) 윈도우 안전망 재시도는 창 때문에 거절된 글을 직접 다시 보내지 않는다(바로 큐로) — 다른 거절은 종전대로 재시도.
     #[test]
     fn windows_retry_leaves_a_dialog_refusal_to_the_queue() {

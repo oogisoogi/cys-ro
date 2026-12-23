@@ -185,6 +185,22 @@ fn other_user_settings_survive() {
     mac.expect("업데이트 1회 뒤", &[("Nice", "5"), ("ThrottleInterval", "30"), ("SoftResourceLimits.NumberOfFiles", "65536")]);
 }
 
+/// 데몬이 안 뜨게 하거나 다른 소켓에 서게 하는 설정은 업데이트도 되돌리기도 따라가지 않는다.
+#[test]
+fn settings_that_stop_the_daemon_are_left_behind() {
+    let mac = Mac::with_user_values("blocking");
+    mac.edit(&["-insert", "Nice", "-integer", "5"]);
+    mac.edit(&["-insert", "WaitForDebugger", "-bool", "true"]);
+    mac.edit(&["-insert", "LimitLoadToHardware", "-json", "{\"model\":[\"MacBookPro4,2\"]}"]);
+    mac.edit(&["-insert", "EnvironmentVariables.HOME", "-string", "/private/tmp/다른 홈"]);
+    for when in ["업데이트", "되돌리기"] {
+        mac.stop();
+        mac.start();
+        mac.expect(when, USER);
+        mac.expect(when, &[("Nice", "5"), ("WaitForDebugger", "(없음)"), ("LimitLoadToHardware", "(없음)"), ("EnvironmentVariables.HOME", "(없음)")]);
+    }
+}
+
 /// `defaults write` 로 고친 파일은 이진 형식이 된다.
 #[test]
 fn values_survive_in_a_binary_plist() {
@@ -266,7 +282,7 @@ fn managed_values_are_refreshed() {
     mac.expect("업데이트 1회 뒤", &[("ProgramArguments.0", &daemon()), ("EnvironmentVariables.PATH", &path)]);
 }
 
-/// 사람이 부른 해제는 등록 파일도, 떠 둔 사본과 깨진 원본도 지운다.
+/// 사람이 부른 해제는 등록 파일도, 떠 둔 사본과 깨진 원본도 지운다. 사용자가 그 폴더에 둔 파일은 남긴다.
 #[test]
 fn an_explicit_uninstall_still_removes_the_file() {
     let mac = Mac::with_user_values("uninstall");
@@ -274,6 +290,9 @@ fn an_explicit_uninstall_still_removes_the_file() {
     for name in ["cysd.plist", "cysd.plist.broken.1"] {
         std::fs::write(mac.kept().join(name), "x").unwrap();
     }
+    std::fs::write(mac.kept().join("notes.txt"), "사용자 것").unwrap();
     mac.ok(&["daemon", "uninstall"]);
-    assert!(!mac.plist.exists() && !mac.loaded() && !mac.kept().exists());
+    assert!(!mac.plist.exists() && !mac.loaded());
+    let left: Vec<_> = std::fs::read_dir(mac.kept()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
 }

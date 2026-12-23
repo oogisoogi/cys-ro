@@ -166,14 +166,15 @@ fn class_value_at(plain: &str) -> Option<usize> {
     plain.rmatch_indices(KEY).find(|(at, _)| dict_depth(plain, *at) == 1).map(|(at, _)| at + KEY.len())
 }
 
-/// 기존 plist 에 적힌 작업 등급. launchd 가 아는 네 값일 때만 돌려준다(launchd 처럼 대소문자는 가리지 않는다).
+/// 기존 plist 에 적힌 작업 등급. 데몬이 도는 두 값일 때만 돌려준다(launchd 처럼 대소문자는 가리지 않는다). 나머지 둘은 좌석이
+/// 멈춘다([`LAUNCHD_PROCESS_TYPE`] 의 기각한 값) — 갱신이 그 등급을 옮기면 새 판도 되돌아간 옛 판도 제시간에 뜨지 못한다.
 ///
 /// 사람이 적은 등급은 **보존**한다(사용자 env 와 같은 규칙): 배터리를 아끼려고 `Standard` 로 둔 기계를
 /// 앱이 켜질 때마다 되돌리지 않는다.
 fn extract_process_type(content: &str) -> Option<String> {
     let plain = blank_comments(content);
     let value = plain[class_value_at(&plain)?..].trim_start().strip_prefix("<string>")?.split("</string>").next()?;
-    ["Interactive", "Standard", "Adaptive", "Background"]
+    ["Interactive", "Standard"]
         .iter()
         .any(|known| known.eq_ignore_ascii_case(value))
         .then(|| value.to_string())
@@ -208,39 +209,59 @@ fn add_missing_class(path: &Path, content: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// 맨 위 dict 에서 cys 가 관리하는 칸 — 새 판이 덮는다. **여기 없는 칸은 모두 사용자 것이라 그대로 옮긴다**([`user_settings`]).
-/// `EnvironmentVariables`(PATH 만 우리 것)·`ProcessType`·`ThrottleInterval` 은 틀에 자리가 있어 이 목록에 두고 값만 따로 옮긴다.
-/// `Program` 은 `ProgramArguments` 를 이기는 칸이라 남기면 옛 데몬이 뜬다. `Disabled` 는 등록이 약속한 자동 기동을 끈다.
-const MANAGED_KEYS: &[&str] = &[
+/// 우리 틀에 자리가 있는 칸 — 늘 새로 쓴다. 이 가운데 `EnvironmentVariables`(PATH 와 [`SOCKET_ENV`] 밖)·`ThrottleInterval`·`ProcessType` 은
+/// 사용자 값을 따로 옮긴다([`user_settings`]).
+const TEMPLATE_KEYS: &[&str] = &[
     "Label",
-    "Program",
     "ProgramArguments",
     "EnvironmentVariables",
     "RunAtLoad",
     "KeepAlive",
-    "Disabled",
     "ThrottleInterval",
     "ProcessType",
     "StandardOutPath",
     "StandardErrorPath",
 ];
 
-/// 등록 파일의 바이트를 맥의 plutil 이 쓰는 표준 XML 로 바꾼다(이진 형식 포함). 맥이 못 읽는 것·dict 가 아닌 것 = None.
-/// 두 파일의 표준 XML 이 같으면 launchd 에게 같은 파일이다(키 차례·줄 모양·주석은 뜻이 없다).
-fn canonical_xml(raw: &[u8]) -> Option<String> {
+/// 틀에 없지만 옮겨도 되는 칸과 그 값의 꼴. **여기 없는 칸은 옮기지 않는다** — launchd 에는 작업을 안 띄우거나(기계·세션 가리기 ·
+/// `Disabled` · 디버거 기다리기) 다른 것을 띄우는(`Program`) 칸이 여럿이고, 하나라도 옮기면 새 판도 되돌아간 옛 판도 뜨지 못한다.
+/// 여기 든 것은 launchd.plist(5) 가 「뜬 작업을 어떻게 돌릴지」 로 적은 것뿐이다. `Umask` 는 뺐다: 십진수로 적어야 해서 `77` 을 적으면
+/// 0115 가 되고, 그러면 데몬이 만든 폴더에 데몬 자신이 못 들어간다.
+const CARRIED_KEYS: &[(&str, &[&str])] = &[
+    ("Nice", &["<integer>"]),
+    ("LowPriorityIO", &["<true/>", "<false/>"]),
+    ("LowPriorityBackgroundIO", &["<true/>", "<false/>"]),
+    ("SoftResourceLimits", &["<dict>"]),
+    ("HardResourceLimits", &["<dict>"]),
+    ("ExitTimeOut", &["<integer>"]),
+];
+
+/// 옮기지 않는 환경값 = 소켓 자리를 정하는 것 전부([`crate::socket_path`] 가 맥에서 읽는 값: [`crate::env_compat`] 의 세 이름과 홈).
+/// 옮기면 launchd 의 데몬과 CLI 가 띄운 데몬이 서로 다른 소켓에 둘로 선다.
+const SOCKET_ENV: &[&str] = &["CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET", "HOME"];
+
+const PLUTIL: &str = "/usr/bin/plutil";
+
+/// 등록 파일의 바이트를 맥의 plutil 이 쓰는 표준 XML 로 바꾼다(이진 형식 포함). `Ok(None)` = 맥이 못 읽는 것·dict 가 아닌 것(깨진 파일),
+/// `Err` = plutil 을 부르지 못함(파일이 어떤지 모른다). 두 파일의 표준 XML 이 같으면 launchd 에게 같은 파일이다(키 차례·줄 모양·주석은
+/// 뜻이 없다).
+fn canonical_xml(plutil: &Path, raw: &[u8]) -> std::io::Result<Option<String>> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut plutil = std::process::Command::new("/usr/bin/plutil")
+    let mut child = std::process::Command::new(plutil)
         .args(["-convert", "xml1", "-o", "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let fed = plutil.stdin.take()?.write_all(raw);
-    let out = plutil.wait_with_output().ok()?;
-    let text = (fed.is_ok() && out.status.success()).then(|| String::from_utf8(out.stdout).ok())??;
-    text.contains("<plist version=\"1.0\">\n<dict").then_some(text)
+        .spawn()?;
+    // 깨진 입력이면 plutil 이 다 읽지 않고 끝날 수 있다 — 쓰기 오류가 아니라 끝 코드로 가른다.
+    let _ = child.stdin.take().map(|mut to| to.write_all(raw));
+    let out = child.wait_with_output()?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8(out.stdout).ok().filter(|text| text.contains("<plist version=\"1.0\">\n<dict"))),
+        Some(1) => Ok(None),
+        _ => Err(std::io::Error::other(format!("plutil: {}", out.status))),
+    }
 }
 
 /// 표준 XML([`canonical_xml`])의 맨 위 칸들 → (이름, 값의 XML 원문). 이 형식에서 줄 머리의 탭 하나 + `<key>` 는 맨 위 칸뿐이다
@@ -254,40 +275,32 @@ fn top_level_entries(canonical: &str) -> Vec<(String, &str)> {
         .collect()
 }
 
-/// 사용자가 넣었어도 옮기지 않는 값. 소켓 자리를 바꾸는 환경값은 launchd 의 데몬과 CLI 가 띄운 데몬을 서로 다른 소켓에 둘로 세우고
-/// (이름 셋 = [`crate::env_compat`]), 두 칸은 죽으면 되살아난다·로그인하면 뜬다는 등록의 약속을 깬다.
-const DROPPED: &[&str] = &["CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET", "LaunchOnlyOnce", "LimitLoadToSessionType"];
-
 /// 다시 쓸 때 옮길 사용자 값.
 #[derive(Default)]
 struct UserSettings {
     env: Vec<(String, String)>,
     process_type: Option<String>,
     throttle: Option<String>,
-    /// [`MANAGED_KEYS`] 밖의 칸 — XML 원문 그대로.
+    /// [`CARRIED_KEYS`] 의 칸 — XML 원문 그대로.
     others: String,
-    /// 옮기지 않은 [`DROPPED`] 이름.
+    /// 옮기지 않은 것의 이름(값은 적지 않는다).
     dropped: Vec<String>,
 }
 
-/// 맥이 읽는 파일이면 사용자 값 전부, 깨진 파일이면(`canonical` = None) 글자로 읽히는 환경값·등급만.
+/// 맥이 읽는 파일이면 옮겨도 되는 사용자 값 전부, 아니면(`canonical` = None) 글자로 읽히는 환경값·등급만.
 fn user_settings(canonical: Option<&str>, raw: &str) -> UserSettings {
     let text = canonical.unwrap_or(raw);
-    let mut user = UserSettings { env: extract_user_env(text), process_type: extract_process_type(text), ..Default::default() };
-    user.env.retain(|(key, _)| {
-        let keep = !DROPPED.contains(&key.as_str());
-        if !keep {
-            user.dropped.push(key.clone());
-        }
-        keep
-    });
+    let (sockets, env): (Vec<_>, Vec<_>) = extract_user_env(text).into_iter().partition(|(key, _)| SOCKET_ENV.contains(&key.as_str()));
+    let mut user = UserSettings { env, process_type: extract_process_type(text), ..Default::default() };
+    user.dropped.extend(sockets.into_iter().map(|(key, _)| key));
     for (key, value) in canonical.map(top_level_entries).unwrap_or_default() {
-        if DROPPED.contains(&key.as_str()) {
-            user.dropped.push(key);
-        } else if key == "ThrottleInterval" {
+        let carried = CARRIED_KEYS.iter().any(|(name, shapes)| *name == key && shapes.iter().any(|shape| value.starts_with(shape)));
+        if key == "ThrottleInterval" && value.starts_with("<integer>") {
             user.throttle = Some(value.to_string());
-        } else if !MANAGED_KEYS.contains(&key.as_str()) {
-            user.others += &format!("\t<key>{}</key>\n\t{value}\n", xml_escape(&key));
+        } else if carried {
+            user.others += &format!("\t<key>{key}</key>\n\t{value}\n");
+        } else if key == "ThrottleInterval" || (key == "ProcessType" && user.process_type.is_none()) || !TEMPLATE_KEYS.contains(&key.as_str()) {
+            user.dropped.push(key);
         }
     }
     user
@@ -438,17 +451,29 @@ fn write_private(kept: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     crate::pack::write_atomic_mode(&kept.join(name), bytes, Some(0o600))
 }
 
+/// 있으면 지운다(없으면 할 일이 없다).
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// 등록 파일을 지우기 앞에 사본을 뜬다. 등록 파일이 없으면 앞서 뜬 사본을 그대로 둔다(중간에 죽었다 다시 도는 경우).
-/// 실패해도 업데이트는 간다 — 이때 앞 사본도 치운다(남기면 다시 등록할 때 낡은 값이 얹힌다).
-fn keep_copy(path: &Path, kept: &Path, log: &Path) {
+/// 못 떠도 업데이트는 간다 — 이때 앞 사본도 치운다(남기면 다시 등록할 때 낡은 값이 얹힌다). 오류 = 앞 사본마저 못 치웠다.
+fn keep_copy(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
     let copied = match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         read => read.and_then(|raw| write_private(kept, KEPT_COPY, &raw)),
     };
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(kept.join(KEPT_COPY));
-        note(log, &format!("등록 파일의 사본을 뜨지 못했다 — 직접 넣은 설정이 이번 갱신에서 처음 상태로 돌아간다: {e}"));
+    let Err(why) = copied else { return Ok(()) };
+    // 사본 폴더 자리에 다른 파일이 있으면(ENOTDIR) 앞 사본도 없다.
+    let cleared = remove_if_there(&kept.join(KEPT_COPY)).or_else(|e| if kept.is_dir() { Err(e) } else { Ok(()) });
+    match &cleared {
+        Ok(()) => note(log, &format!("등록 파일의 사본을 뜨지 못했다 — 직접 넣은 설정이 이번 갱신에서 처음 상태로 돌아간다: {why}")),
+        Err(e) => note(log, &format!("등록 파일의 사본을 뜨지도 낡은 사본을 치우지도 못했다 — 등록 파일을 지우지 않는다: {why} · {e}")),
     }
+    cleared
 }
 
 /// 맥이 못 읽는 등록 파일의 원본을 남긴다. 앞서 남긴 것을 덮지 않는다(같은 바이트면 하나면 된다).
@@ -471,79 +496,149 @@ fn keep_broken(kept: &Path, raw: &[u8]) -> std::io::Result<PathBuf> {
 /// 업데이트가 데몬을 멈출 때의 등록 해제 — 지우기 앞에 사본을 뜨고, 다시 등록할 때 [`write_plist_at`] 이 거기서 사용자 값을 읽는다.
 /// 파일을 남겨 두지 않는 까닭: 지워져 있어야 멈춘 사이 로그인해도 옛 데몬이 뜨지 않고, 옛 경로·쓰기 금지 파일이 다음 등록을 막지 않는다.
 pub fn unregister_for_update() -> std::io::Result<()> {
-    keep_copy(&plist_path(), &kept_dir(), &log_path());
-    unregister()
+    unload();
+    unregister_at(&plist_path(), &kept_dir(), &log_path())
+}
+
+/// [`unregister_for_update`] 의 파일 몫. 낡은 사본을 못 치웠으면 등록 파일을 남긴다(다시 등록할 때 등록 파일이 이긴다).
+fn unregister_at(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
+    keep_copy(path, kept, log)?;
+    remove_registered(path)
 }
 
 /// 사람이 부른 해제 — 떠 둔 사본과 깨진 원본까지 지운다.
 pub fn uninstall() -> std::io::Result<()> {
-    unregister()?;
+    unload();
+    remove_registered(&plist_path())?;
     forget_kept(&kept_dir())
 }
 
-pub fn forget_kept(kept: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(kept) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+fn unload() {
+    let _ = std::process::Command::new("launchctl").args(["unload", "-w"]).arg(plist_path()).output();
 }
 
-fn unregister() -> std::io::Result<()> {
-    let path = plist_path();
-    let _ = std::process::Command::new("launchctl").args(["unload", "-w"]).arg(&path).output();
+fn remove_registered(path: &Path) -> std::io::Result<()> {
     if path.exists() {
-        std::fs::remove_file(&path)?;
+        std::fs::remove_file(path)?;
     }
     Ok(())
 }
 
-/// `path` 에 plist 를 기록한다 — 앞 파일에서 cys 가 관리하는 칸([`MANAGED_KEYS`])만 새로 쓰고 사용자가 넣은 값은 옮긴다.
-/// 앞 파일 = 그 자리의 등록 파일, 없으면 업데이트가 떠 둔 사본(`kept`). 자동 등록(stale 재기록)과 `cys daemon install` 이 같은 함수를
-/// 쓴다(보존 규칙 단일 소스). 경로를 인자로 받는 것은 시험이 실제 홈을 건드리지 않게 하기 위해서다.
+/// 사본 폴더에서 우리가 만든 이름인가 — 사본 · 번호 붙은 깨진 원본 · 쓰다 끊긴 임시 파일.
+fn is_kept_name(name: &str) -> bool {
+    let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    name == KEPT_COPY || name.strip_prefix("cysd.plist.broken.").is_some_and(numbered) || name.starts_with(".tmp-cysd.plist")
+}
+
+fn kept_entries(kept: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match std::fs::read_dir(kept) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        entries => entries?.map(|e| e.map(|e| e.path())).collect(),
+    }
+}
+
+fn is_ours(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(is_kept_name)
+}
+
+/// 사본 폴더에 사용자가 둔 것이 있는가 — 초기화 미리보기가 보존 항목으로 보여 준다. 읽지 못하면 있다고 본다.
+pub fn kept_has_foreign_files(kept: &Path) -> bool {
+    kept_entries(kept).map_or(true, |entries| entries.iter().any(|p| !is_ours(p)))
+}
+
+/// 사본 폴더에서 **우리가 만든 파일만** 지우고, 폴더는 비었을 때만 없앤다 — 사용자가 거기 둔 것은 건드리지 않는다.
+pub fn forget_kept(kept: &Path) -> std::io::Result<()> {
+    for path in kept_entries(kept)?.iter().filter(|p| is_ours(p)) {
+        remove_if_there(path)?;
+    }
+    let _ = std::fs::remove_dir(kept); // 빈 폴더만 지워진다 — 남아도 값은 없다
+    Ok(())
+}
+
+/// `path` 에 plist 를 기록한다 — 앞 파일에서 옮겨도 되는 사용자 값([`user_settings`])만 우리 틀에 얹는다. 앞 파일 = 그 자리의 등록 파일,
+/// 없으면 업데이트가 떠 둔 사본(`kept`). 자동 등록(stale 재기록)과 `cys daemon install` 이 같은 함수를 쓴다(보존 규칙 단일 소스).
+/// 경로를 인자로 받는 것은 시험이 실제 홈을 건드리지 않게 하기 위해서다.
 ///
-/// 새 파일로 바꿔치기만 한다. 못 바꾸면 앞 파일이 온전히 남은 채 오류다. 고칠 것이 없으면 쓰지 않는다(잠가 둔 파일도 통과한다).
+/// 새 파일로 바꿔치기만 한다. 못 바꾸면 앞 파일이 온전히 남은 채 오류다. 고칠 것이 없으면 쓰지 않는다(잠가 둔 파일·이진 형식도 통과한다).
 pub fn write_plist_at(path: &Path, kept: &Path, daemon: &Path, log: &Path) -> std::io::Result<()> {
+    write_plist_with(Path::new(PLUTIL), path, kept, daemon, log)
+}
+
+fn write_plist_with(plutil: &Path, path: &Path, kept: &Path, daemon: &Path, log: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind::NotFound;
-    use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let copy = kept.join(KEPT_COPY);
+    let mut copy_is_spent = true; // 등록하고 나면 사본은 할 일을 다 했다 — 아래에서 값을 다 옮기지 못한 때만 남긴다
     let (registered, raw) = match std::fs::read(path) {
         Ok(raw) => (true, raw),
-        Err(e) if e.kind() == NotFound => (false, std::fs::read(&copy).unwrap_or_default()),
+        Err(e) if e.kind() == NotFound => match std::fs::read(&copy) {
+            Ok(raw) => (false, raw),
+            Err(e) if e.kind() == NotFound || !kept.is_dir() => (false, Vec::new()),
+            Err(e) => {
+                note(log, &format!("떠 둔 사본을 읽지 못했다 — 직접 넣은 설정 없이 등록하고 사본은 {} 에 둔다: {e}", copy.display()));
+                copy_is_spent = false;
+                (false, Vec::new())
+            }
+        },
         Err(e) => return Err(e),
     };
-    let canonical = canonical_xml(&raw);
-    let user = user_settings(canonical.as_deref(), &String::from_utf8_lossy(&raw));
+    let read = canonical_xml(plutil, &raw);
+    let canonical = read.as_ref().ok().and_then(|c| c.as_deref());
+    let user = user_settings(canonical, &String::from_utf8_lossy(&raw));
     let body = render_plist_with(daemon, log, &user);
-    // 이진 형식은 앱이 켜질 때 못 읽어 늘 낡은 파일로 보이므로 XML 로 바꿔 둔다.
-    let unchanged = registered && !raw.starts_with(b"bplist") && canonical.is_some() && canonical == canonical_xml(body.as_bytes());
-    let mut keep_copy_file = false;
-    if !unchanged {
-        if canonical.is_none() && !raw.is_empty() {
-            match keep_broken(kept, &raw) {
-                Ok(at) => note(log, &format!("맥이 읽지 못하는 등록 파일 — 원본을 {} 에 남기고 새로 쓴다", at.display())),
-                Err(e) if registered => return Err(e), // 하나뿐인 원본을 덮지 않는다
-                Err(_) => keep_copy_file = true,
+    let same = || canonical.is_some() && canonical_xml(plutil, body.as_bytes()).is_ok_and(|new| new.as_deref() == canonical);
+    if !registered || (raw != body.as_bytes() && !same()) {
+        if !raw.is_empty() {
+            match &read {
+                Ok(Some(_)) => {}
+                Ok(None) => match keep_broken(kept, &raw) {
+                    Ok(at) => note(log, &format!("맥이 읽지 못하는 등록 파일 — 원본을 {} 에 남기고 새로 쓴다", at.display())),
+                    Err(e) if registered => return Err(e), // 하나뿐인 원본을 덮지 않는다
+                    Err(_) => copy_is_spent = false,
+                },
+                Err(why) => {
+                    // 파일이 깨진 것이 아니라 볼 수 없는 것이다 — 원본을 사본으로 남긴다.
+                    if registered {
+                        write_private(kept, KEPT_COPY, &raw)?;
+                    }
+                    copy_is_spent = false;
+                    note(log, &format!("plutil 을 부르지 못해 환경값과 등급만 옮긴다 — 원본은 {} 에 둔다: {why}", copy.display()));
+                }
             }
         }
-        // 이름 바꾸기는 링크를 끊으므로 가리키는 파일에 쓴다. 끊어진 링크도 같다 — 그 폴더가 없으면(떼어 낸 디스크) 오류다.
-        let real = std::fs::canonicalize(path)
-            .or_else(|_| std::fs::read_link(path).map(|to| parent.join(to)))
-            .unwrap_or_else(|_| path.to_path_buf());
-        let mode = std::fs::metadata(&real).map(|m| m.permissions().mode());
-        std::fs::metadata(real.parent().unwrap_or(parent))?;
-        crate::atomic_write_bytes(&real, body.as_bytes())?;
-        if let Ok(mode) = mode {
-            // launchd 는 남이 쓸 수 있는 파일을 싣지 않는다.
-            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode & !0o022))?;
-        }
+        swap_in(path, parent, body.as_bytes())?;
         if !user.dropped.is_empty() {
-            note(log, &format!("등록과 부딪혀 옮기지 않은 설정: {}", user.dropped.join(" · ")));
+            note(log, &format!("옮기지 않은 설정: {}", user.dropped.join(" · ")));
         }
     }
-    if !keep_copy_file {
-        let _ = std::fs::remove_file(&copy); // 등록 파일이 있으니 사본은 할 일을 다 했다
+    if copy_is_spent {
+        let _ = std::fs::remove_file(&copy);
+    }
+    Ok(())
+}
+
+/// 임시 파일로 바꿔치기한다. 이름 바꾸기는 링크를 끊으므로 링크가 가리키는 파일에 쓴다. 끊어진 링크는 한 번만 풀어 그 자리에 만들고,
+/// 푼 자리도 끊어진 링크거나 그 폴더가 없으면(떼어 낸 디스크) 아무것도 바꾸지 않고 오류다.
+fn swap_in(path: &Path, parent: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let real = match (std::fs::canonicalize(path), std::fs::read_link(path)) {
+        (Ok(real), _) => real,
+        (Err(_), Ok(to)) => {
+            let to = parent.join(to);
+            if std::fs::symlink_metadata(&to).is_ok() {
+                return Err(std::io::Error::other(format!("등록 파일의 링크가 끊어져 있다: {} → {}", path.display(), to.display())));
+            }
+            to
+        }
+        _ => path.to_path_buf(),
+    };
+    std::fs::metadata(real.parent().unwrap_or(parent))?;
+    let mode = std::fs::metadata(&real).map(|m| m.permissions().mode());
+    crate::atomic_write_bytes(&real, body)?;
+    if let Ok(mode) = mode {
+        // launchd 는 남이 쓸 수 있는 파일을 싣지 않는다.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode & !0o022))?;
     }
     Ok(())
 }
@@ -612,7 +707,11 @@ fn register_at(
     daemon_running: bool,
     reload: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<RegisterOutcome> {
-    let existing = std::fs::read_to_string(path).ok();
+    // 이진 형식은 표준 XML 로 읽는다 — 못 읽으면 늘 낡은 파일로 보여, 접속 한 번 거절에 살아 있는 데몬을 내렸다 싣는다.
+    let existing = std::fs::read(path).ok().and_then(|raw| match raw.starts_with(b"bplist") {
+        true => canonical_xml(Path::new(PLUTIL), &raw).ok().flatten(),
+        false => String::from_utf8(raw).ok(),
+    });
     let fresh = existing.as_deref().is_some_and(|c| plist_content_matches(c, daemon));
     let p = plan(fresh, loaded, daemon_running);
     let mut wrote = p.write;
@@ -970,52 +1069,163 @@ mod tests {
 
     /// 파일 전체를 맥의 눈으로 읽은 것(키 차례·줄 모양 무관).
     fn as_mac_reads(path: &Path) -> String {
-        canonical_xml(&std::fs::read(path).unwrap()).unwrap_or_else(|| panic!("맥이 못 읽는다: {}", std::fs::read_to_string(path).unwrap_or_default()))
+        canonical_xml(Path::new(PLUTIL), &std::fs::read(path).unwrap()).unwrap().unwrap_or_else(|| panic!("맥이 못 읽는다: {}", std::fs::read_to_string(path).unwrap_or_default()))
     }
 
-    /// ★cysr-1125-launchd-keep-1223: 우리 칸 밖의 설정은 모양이 무엇이든 그대로 옮긴다 — 안쪽 dict·배열·데이터·여러 줄 글·
-    /// 키처럼 보이는 글. 두 번 다시 써도 같은 바이트다.
+    /// 맨 위 dict 끝에 칸들을 더한다.
+    fn add_top(path: &Path, entries: &str) {
+        let body = std::fs::read_to_string(path).unwrap();
+        let more = body.replace("</dict>\n</plist>", &format!("{entries}</dict>\n</plist>"));
+        assert_ne!(more, body, "대조군이 만들어지지 않았다");
+        std::fs::write(path, more).unwrap();
+        as_mac_reads(path);
+    }
+
+    fn to_binary(path: &Path) {
+        assert!(std::process::Command::new("plutil").args(["-convert", "binary1"]).arg(path).output().unwrap().status.success());
+        assert!(std::fs::read(path).unwrap().starts_with(b"bplist"));
+    }
+
+    /// ★cysr-1125-launchd-keep-1223(codex r2 B4·B5·R12): 옮겨도 되는 칸만 옮기고, 나머지는 이름만 로그 한 줄. 환경값은 소켓을 정하는 것만 뺀다 —
+    /// 두 목록은 따로라, 칸 이름과 같은 환경값은 남고 환경값 이름과 같은 칸은 안 남는다. 이진 형식도 같다. 두 번 다시 써도 같은 바이트다.
     #[test]
-    fn every_unmanaged_setting_survives_a_rewrite() {
-        let daemon = Path::new(APP_DAEMON);
-        let extra = "<key>Nice</key><integer>5</integer>\n<key>A&amp;B</key><string>첫 줄\n\t&lt;key&gt;Label&lt;/key&gt;\n</string>\n\
-             <key>Blob</key><data>AAECAw==</data>\n<key>Empty</key><dict/>\n\
-             <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer><key>Label</key><string>안쪽</string></dict>\n\
-             <key>WatchPaths</key><array><string>/a</string><string><![CDATA[</dict>]]></string></array>\n";
-        let path = scratch_plist("every");
-        write_plist_at(&path, Path::new("/old/cysd"), &log_path()).unwrap();
-        let old = std::fs::read_to_string(&path).unwrap();
-        let old = old.replace("<integer>10</integer>", "<integer>30</integer>").replace("</dict>\n</plist>", &format!("{extra}</dict>\n</plist>"));
-        std::fs::write(&path, &old).unwrap();
-        let want = as_mac_reads(&path).replace("/old/cysd", APP_DAEMON);
-        assert!(want.contains("65536") && want.contains("AAECAw=="), "대조군이 만들어지지 않았다: {want}");
-        for format in ["xml1", "binary1"] {
-            std::fs::write(&path, &old).unwrap();
-            let o = std::process::Command::new("plutil").args(["-convert", format]).arg(&path).output().unwrap();
-            assert!(o.status.success());
-            write_plist_at(&path, daemon, &log_path()).unwrap();
-            assert_eq!(as_mac_reads(&path), want, "{format}");
+    fn only_listed_settings_are_carried() {
+        let keep = "<key>Nice</key><integer>5</integer>\n<key>LowPriorityIO</key><true/>\n<key>LowPriorityBackgroundIO</key><false/>\n\
+             <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>\n\
+             <key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>ExitTimeOut</key><integer>9</integer>\n";
+        let lose = "<key>LimitLoadToHardware</key><dict><key>model</key><array><string>MacBookPro4,2</string></array></dict>\n\
+             <key>LimitLoadFromHardware</key><dict><key>model</key><array><string>x</string></array></dict>\n<key>WaitForDebugger</key><true/>\n\
+             <key>LaunchOnlyOnce</key><true/>\n<key>LimitLoadToSessionType</key><string>Background</string>\n<key>Program</key><string>/old/cysd</string>\n\
+             <key>Disabled</key><true/>\n<key>UserName</key><string>root</string>\n<key>WorkingDirectory</key><string>/없는 폴더</string>\n\
+             <key>Umask</key><integer>77</integer>\n<key>CYS_SOCKET</key><string>칸</string>\n<key>아무 칸</key><data>AAEC</data>\n";
+        let env = |keys: &[&str]| -> String { keys.iter().map(|k| format!("<key>{k}</key><string>/x</string>")).collect() };
+        let kept_env = ["CYS_MAX_ACTIVE_WORKERS", "LaunchOnlyOnce", "LimitLoadToSessionType"];
+        let socket_env = ["CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET", "HOME"];
+        for binary in [false, true] {
+            let (_, log, path) = user_file("listed", APP_DAEMON);
+            let with_env = |keys: &[&str]| {
+                let body = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, body.replace("</dict>\n  <key>RunAtLoad", &format!("{}</dict>\n  <key>RunAtLoad", env(keys)))).unwrap();
+            };
+            with_env(&kept_env);
+            add_top(&path, keep);
+            let want = as_mac_reads(&path);
+            with_env(&socket_env);
+            add_top(&path, lose);
+            if binary {
+                to_binary(&path);
+            }
+            write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+            assert_eq!(as_mac_reads(&path), want, "binary={binary}");
+            let said = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(said.lines().count(), 1, "{said}");
+            for name in socket_env.iter().chain(&["LimitLoadToHardware", "LimitLoadFromHardware", "WaitForDebugger", "LaunchOnlyOnce", "LimitLoadToSessionType", "Program", "Disabled", "UserName", "WorkingDirectory", "Umask", "아무 칸"]) {
+                assert!(said.contains(name), "{name}: {said}");
+            }
+            assert!(!said.contains("/x") && !said.contains("MacBookPro"), "값까지 적었다: {said}");
             let once = std::fs::read(&path).unwrap();
-            write_plist_at(&path, daemon, &log_path()).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), once, "{format}: 다시 쓸 때마다 바뀐다");
+            write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), once, "다시 쓸 때마다 바뀐다");
+            sweep(&path);
         }
-        // 고칠 값이 없어도 이진 형식은 XML 로 바꿔 둔다 — 앱이 켜질 때 이진 파일을 못 읽어 늘 낡은 것으로 본다.
-        assert!(std::process::Command::new("plutil").args(["-convert", "binary1"]).arg(&path).output().unwrap().status.success());
-        write_plist_at(&path, daemon, &log_path()).unwrap();
-        assert!(plist_content_matches(&std::fs::read_to_string(&path).unwrap(), daemon));
+    }
+
+    /// ★cysr-1125-launchd-keep-1223: 옮겨도 되는 칸이어도 launchd 가 정한 꼴이 아니면 안 옮긴다. 좌석이 멈추는 등급(Background·Adaptive)도 같다.
+    #[test]
+    fn malformed_or_stalling_values_are_not_carried() {
+        for (key, value) in [
+            ("Nice", "<string>5</string>"),
+            ("LowPriorityIO", "<integer>1</integer>"),
+            ("SoftResourceLimits", "<true/>"),
+            ("ThrottleInterval", "<string>10</string>"),
+            ("ProcessType", "<string>Background</string>"),
+            ("ProcessType", "<string>Adaptive</string>"),
+        ] {
+            let path = scratch_plist("malformed");
+            let log = kept_of(&path).with_file_name("cysd.log");
+            write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+            std::fs::write(&log, "").unwrap();
+            let plain = std::fs::read_to_string(&path).unwrap();
+            add_top(&path, &format!("<key>{key}</key>{value}\n"));
+            write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), plain, "{key} {value}");
+            assert!(std::fs::read_to_string(&log).unwrap().contains(key), "{key}");
+            sweep(&path);
+        }
+    }
+
+    /// ★cysr-1125-launchd-keep-1223(codex r2 B6): 내용이 같은 이진 파일은 쓰지 않는다 — 쓰기 금지 폴더에서도 등록된다. 앱이 켜질 때도 낡은 파일로
+    /// 보지 않는다(낡았다고 보면 접속 한 번 거절에 살아 있는 데몬을 내렸다 싣는다).
+    #[test]
+    fn an_equal_binary_file_is_left_alone() {
+        let (_, _, path) = user_file("binary", APP_DAEMON);
+        write_plist_at(&path, Path::new(APP_DAEMON), &log_path()).unwrap();
+        to_binary(&path);
+        let old = std::fs::read(&path).unwrap();
+        let dir = path.parent().unwrap();
+        set_mode(dir, 0o555);
+        let out = write_plist_at(&path, Path::new(APP_DAEMON), &log_path());
+        set_mode(dir, 0o755);
+        out.unwrap();
+        let (out, reloaded) = start_app_at(&path, true, false);
+        assert_eq!((out.unwrap(), reloaded), (RegisterOutcome::AlreadyRegistered, false));
+        assert_eq!(std::fs::read(&path).unwrap(), old);
         sweep(&path);
     }
 
-    /// ★cysr-1125-launchd-keep-1223: 옛 데몬을 띄우거나 자동 기동을 끄는 칸은 사용자 설정으로 치지 않는다.
+    /// ★cysr-1125-launchd-keep-1223(codex r2 B6): plutil 을 못 부른 것은 파일이 깨진 것이 아니다 — 고칠 것이 없으면 쓰기 금지 폴더에서도 통과하고,
+    /// 고쳐야 하면 읽히는 값만 옮기되 원본을 「깨진 원본」 이 아니라 사본으로 남긴다.
     #[test]
-    fn keys_that_defeat_the_registration_are_not_kept() {
-        let path = scratch_plist("defeat");
-        write_plist_at(&path, Path::new(APP_DAEMON), &log_path()).unwrap();
-        for args in [["-insert", "Program", "-string", "/old/cysd"], ["-insert", "Disabled", "-bool", "true"], ["-replace", "KeepAlive", "-bool", "false"]] {
-            assert!(std::process::Command::new("plutil").args(args).arg(&path).output().unwrap().status.success());
+    fn a_missing_plutil_is_not_a_broken_file() {
+        // 없는 것 · 있어도 제대로 못 도는 것(끝 코드 2).
+        for none in ["/없는/plutil", "/bin/test"].map(Path::new) {
+            let (kept, log, path) = user_file("noplutil", APP_DAEMON);
+            let dir = path.parent().unwrap();
+            let old = std::fs::read(&path).unwrap();
+            set_mode(dir, 0o555);
+            let out = write_plist_with(none, &path, &kept, Path::new(APP_DAEMON), &log);
+            set_mode(dir, 0o755);
+            out.unwrap();
+            assert_eq!((std::fs::read(&path).unwrap(), kept.exists()), (old.clone(), false));
+            write_plist_with(none, &path, &kept, Path::new("/new/cysd"), &log).unwrap();
+            assert_eq!((plutil_raw(&path, "ProgramArguments.0"), plutil_raw(&path, "ProcessType")), ("/new/cysd".into(), "Standard".into()));
+            assert_eq!(std::fs::read(kept.join(KEPT_COPY)).unwrap(), old);
+            assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1, "깨진 원본으로 남겼다");
+            assert!(std::fs::read_to_string(&log).unwrap().contains("plutil"));
+            sweep(&path);
         }
-        write_plist_at(&path, Path::new(APP_DAEMON), &log_path()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(Path::new(APP_DAEMON), &log_path()));
+    }
+
+    /// ★cysr-1125-launchd-keep-1223(codex r2 B7): 우리가 만든 이름의 파일만 지운다. 폴더는 비었을 때만 없앤다.
+    #[test]
+    fn forgetting_never_touches_foreign_files() {
+        let ours = ["cysd.plist", "cysd.plist.broken.1", "cysd.plist.broken.12", ".tmp-cysd.plist-x1"];
+        let foreign = ["notes.txt", "backup.plist", "cysd.plist.bak", "cysd.plist.broken", "cysd.plist.broken.1.bak", "cysd.plist.broken.x", "cysd.plist.broken."];
+        let path = scratch_plist("foreign");
+        let kept = kept_of(&path);
+        std::fs::create_dir_all(kept.join("folder")).unwrap();
+        for name in ours.iter().chain(&foreign) {
+            std::fs::write(kept.join(name), name).unwrap();
+        }
+        forget_kept(&kept).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut want: Vec<_> = foreign.iter().map(|s| s.to_string()).chain(["folder".to_string()]).collect();
+        want.sort();
+        assert_eq!(left, want);
+        for name in foreign {
+            assert_eq!(std::fs::read_to_string(kept.join(name)).unwrap(), name);
+        }
+        // 우리 것만 있으면 폴더까지, 폴더가 없으면 할 일이 없다. 못 지우면 말한다.
+        std::fs::remove_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join(ours[0]), "x").unwrap();
+        set_mode(&kept, 0o500);
+        assert!(forget_kept(&kept).is_err(), "못 지운 것을 숨겼다");
+        set_mode(&kept, 0o700);
+        forget_kept(&kept).unwrap();
+        assert!(!kept.exists());
+        forget_kept(&kept).unwrap();
         sweep(&path);
     }
 
@@ -1083,24 +1293,6 @@ mod tests {
         }
     }
 
-    /// ★cysr-1125-launchd-keep-1223: 소켓을 옮기는 환경값과 자동 기동을 막는 칸은 옮기지 않고, 뺀 것을 로그에 한 줄 적는다.
-    #[test]
-    fn conflicting_user_values_are_dropped_and_logged() {
-        let (_, log, path) = user_file("dropped", APP_DAEMON);
-        let want = as_mac_reads(&path);
-        let body = std::fs::read_to_string(&path).unwrap();
-        let env: String = ["CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET"].iter().map(|k| format!("<key>{k}</key><string>/x</string>")).collect();
-        let body = body.replace("</dict>\n  <key>RunAtLoad", &format!("{env}</dict>\n  <key>LaunchOnlyOnce</key><true/>\n  <key>LimitLoadToSessionType</key><string>Background</string>\n  <key>RunAtLoad"));
-        std::fs::write(&path, &body).unwrap();
-        assert!(as_mac_reads(&path).contains("AITERM_SOCKET") && as_mac_reads(&path).contains("LaunchOnlyOnce"));
-        write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
-        assert_eq!(as_mac_reads(&path), want);
-        let said = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(said.lines().count(), 1, "{said}");
-        assert!(DROPPED.iter().all(|k| said.contains(k)), "{said}");
-        sweep(&path);
-    }
-
     /// ★cysr-1125-launchd-keep-1223: 지우기 앞에 뜬 사본 — 600 · 다시 등록하면 값이 얹히고 사본은 사라진다. 중간에 죽어 두 번 돌아도,
     /// 등록 파일이 새로 생겨 사본이 낡아도, 사본을 못 떠도 규칙대로다.
     #[test]
@@ -1110,28 +1302,64 @@ mod tests {
         let copy = kept.join(KEPT_COPY);
         let standard = std::fs::read(&path).unwrap();
         // 뜨고 지운다. 다시 돌아도(등록 파일 없음) 사본은 그대로다.
-        keep_copy(&path, &kept, &log);
+        keep_copy(&path, &kept, &log).unwrap();
         std::fs::remove_file(&path).unwrap();
-        keep_copy(&path, &kept, &log);
+        keep_copy(&path, &kept, &log).unwrap();
         assert_eq!((std::fs::read(&copy).unwrap(), mode_of(&copy), mode_of(&kept)), (standard, 0o600, 0o700));
         write_plist_at(&path, daemon, &log).unwrap();
         assert_eq!((plutil_raw(&path, "ProcessType"), plutil_raw(&path, "ProgramArguments.0")), ("Standard".into(), APP_DAEMON.into()));
         assert!(!copy.exists(), "쓴 사본이 남았다");
         // 등록 파일이 있으면 그것이 이기고, 낡은 사본은 치운다.
-        keep_copy(&path, &kept, &log);
-        std::fs::write(&path, render_plist(daemon, &log).replace("Interactive", "Adaptive")).unwrap();
+        keep_copy(&path, &kept, &log).unwrap();
+        std::fs::write(&path, render_plist(daemon, &log).replace("<integer>10<", "<integer>33<")).unwrap();
         write_plist_at(&path, daemon, &log).unwrap();
-        assert_eq!(plutil_raw(&path, "ProcessType"), "Adaptive");
+        assert_eq!((plutil_raw(&path, "ProcessType"), plutil_raw(&path, "ThrottleInterval")), ("Interactive".into(), "33".into()));
         assert!(!copy.exists(), "낡은 사본이 남았다");
         // 못 뜨면 한 줄 적고, 앞서 뜬 낡은 사본도 남기지 않는다.
-        keep_copy(&path, &kept, &log);
+        keep_copy(&path, &kept, &log).unwrap();
         set_mode(&path, 0o000);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
-        keep_copy(&path, &kept, &log);
+        keep_copy(&path, &kept, &log).unwrap();
         assert!(!copy.exists() && std::fs::read_to_string(&log).unwrap().contains("사본을 뜨지 못했다"));
         std::fs::remove_file(&path).unwrap();
         write_plist_at(&path, daemon, &log).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(daemon, &log));
+        sweep(&path);
+    }
+
+    /// ★cysr-1125-launchd-keep-1223(codex r2 R10): 새 사본도 못 뜨고 낡은 사본도 못 지우면 등록 원본을 지우지 않는다 — 지우면 다시 등록할 때 낡은
+    /// 값이 되살아난다.
+    #[test]
+    fn a_stale_copy_that_cannot_be_replaced_keeps_the_original() {
+        let (kept, log, path) = user_file("stale", APP_DAEMON);
+        unregister_at(&path, &kept, &log).unwrap();
+        assert!(!path.exists() && kept.join(KEPT_COPY).exists());
+        let newer = render_plist(Path::new(APP_DAEMON), &log).replace("<integer>10<", "<integer>8<");
+        std::fs::write(&path, &newer).unwrap();
+        set_mode(&kept, 0o500);
+        let out = unregister_at(&path, &kept, &log);
+        assert!(out.is_err() && path.exists(), "낡은 사본만 남기고 원본을 지웠다");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("사본"));
+        write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        set_mode(&kept, 0o700);
+        sweep(&path);
+    }
+
+    /// ★cysr-1125-launchd-keep-1223(codex r2 R11): 사본을 읽지 못한 것은 사본이 없는 것이 아니다 — 등록은 하되 사본을 두고 한 줄 적는다.
+    #[test]
+    fn an_unreadable_copy_is_kept_and_logged() {
+        let (kept, log, path) = user_file("noread", APP_DAEMON);
+        let copy = kept.join(KEPT_COPY);
+        unregister_at(&path, &kept, &log).unwrap();
+        let old = std::fs::read(&copy).unwrap();
+        set_mode(&copy, 0o000);
+        write_plist_at(&path, Path::new(APP_DAEMON), &log).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), render_plist(Path::new(APP_DAEMON), &log));
+        assert!(copy.exists(), "읽지 못한 하나뿐인 사본을 지웠다");
+        set_mode(&copy, 0o600);
+        assert_eq!(std::fs::read(&copy).unwrap(), old);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("사본"));
         sweep(&path);
     }
 
@@ -1173,6 +1401,15 @@ mod tests {
             assert!(std::fs::read_link(&path).is_ok(), "링크를 갈아치웠다");
             sweep(&path);
         }
+        // 두 단계로 끊어진 링크 — 가운데 링크를 갈아치우지 않고 오류다(codex r2 R9).
+        let path = scratch_plist("dangling2");
+        let middle = kept_of(&path).with_file_name("my.plist");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/없는 디스크/my.plist", &middle).unwrap();
+        std::os::unix::fs::symlink(&middle, &path).unwrap();
+        assert!(write_plist_at(&path, Path::new(APP_DAEMON), &log_path()).is_err());
+        assert!(std::fs::read_link(&middle).is_ok() && std::fs::read_link(&path).is_ok(), "링크를 갈아치웠다");
+        sweep(&path);
     }
 
     const APP_DAEMON: &str = "/Applications/cys.app/Contents/MacOS/cysd";

@@ -393,9 +393,6 @@ pub struct PlanItem {
     pub parent_id: Option<(u64, u64)>,
 }
 
-/// `~/.cys` 안의 등록 파일 사본 폴더 이름 = launchd.rs `KEPT_DIR`(그 모듈은 맥에만 있다 · 시험이 같음을 잠근다).
-const LAUNCHD_KEPT: &str = "launchd-kept";
-
 pub struct ResetPlan {
     pub stamp: String,
     pub trash_dir: PathBuf,
@@ -416,8 +413,8 @@ pub struct ResetPlan {
     pub temp_sweep: Vec<PathBuf>,
     /// launchd plist(존재 시에만 등록 해제 수행 — 테스트 temp 홈에선 자연히 스킵).
     pub launchd_plist: Option<PathBuf>,
-    /// 업데이트가 떠 둔 등록 파일 사본·깨진 원본의 폴더(launchd.rs `KEPT_DIR`) — 등록 파일과 함께 지운다.
-    pub launchd_kept: PathBuf,
+    /// 업데이트가 떠 둔 등록 파일 사본·깨진 원본의 폴더(launchd.rs `KEPT_DIR`) — 등록 파일과 함께 우리 것만 지운다. 맥 밖 = 없음.
+    pub launchd_kept: Option<PathBuf>,
     pub purge_license: bool,
     /// strip 범위 결정에도 쓰인다 — local 을 격리했으면 local 을 가리키는 훅도 함께 해제해야
     /// dangling 이 안 남고, 보존했으면 그 훅은 **유효하므로 건드리지 않는다**(대칭 계약).
@@ -707,8 +704,10 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            if name == LAUNCHD_KEPT {
-                continue; // 격리하지도 보존하지도 않는다 — finalize_launchd_removal 이 지운다
+            // 우리 사본만 있으면 격리하지도 보존하지도 않는다 — finalize_launchd_removal 이 지운다. 사용자가 둔 것이 섞여 있으면 보존 항목이다.
+            #[cfg(target_os = "macos")]
+            if name == crate::launchd::KEPT_DIR && !crate::launchd::kept_has_foreign_files(&path) {
+                continue;
             }
             let is_license = LICENSE_FILES.contains(&name.as_str());
             let is_local = name == LOCAL_OVERLAY;
@@ -1080,7 +1079,10 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         claude_tui_entries,
         temp_sweep,
         launchd_plist,
-        launchd_kept: roots.cys_base.join(LAUNCHD_KEPT),
+        #[cfg(target_os = "macos")]
+        launchd_kept: Some(roots.cys_base.join(crate::launchd::KEPT_DIR)),
+        #[cfg(not(target_os = "macos"))]
+        launchd_kept: None,
         purge_license: opts.purge_license,
         purge_local: opts.purge_local,
         purge_round: opts.purge_round,
@@ -1343,16 +1345,22 @@ pub fn stop_side_effects_note() -> &'static str {
 
 /// 격리가 성공한 뒤에만 plist 파일을 지운다(P0-6 — 실패 시 자동시작을 잃지 않게).
 /// bootout 은 이미 stop 단계에서 끝났으므로 여기서는 파일 정리뿐이다.
-fn finalize_launchd_removal(plan: &ResetPlan) {
+/// 반환 = 못 지운 사본 폴더와 까닭(보고에 싣는다 — 남으면 다시 설치할 때 옛 값이 되살아난다).
+fn finalize_launchd_removal(plan: &ResetPlan) -> Option<(PathBuf, String)> {
     #[cfg(target_os = "macos")]
     {
         if let Some(plist) = &plan.launchd_plist {
             let _ = std::fs::remove_file(plist);
         }
-        let _ = crate::launchd::forget_kept(&plan.launchd_kept);
+        if let Some(kept) = &plan.launchd_kept {
+            if let Err(e) = crate::launchd::forget_kept(kept) {
+                return Some((kept.clone(), format!("launchd 등록 파일의 사본을 지우지 못했다({e}) — 이 폴더의 cysd.plist 를 직접 지우세요")));
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = plan;
+    None
 }
 
 /// launchd/schtasks 등록 해제 + cysd 전멸(TERM→대기→KILL→실측 확인).
@@ -2026,7 +2034,7 @@ pub fn execute_quarantine(
     }
 
     // ★P0-6: plist 파일 삭제는 **격리가 끝난 지금** 한다(정지 단계가 아니라).
-    finalize_launchd_removal(plan);
+    failed.extend(finalize_launchd_removal(plan));
 
     let report = ResetReport {
         trash_dir: plan.trash_dir.clone(),
@@ -4051,19 +4059,34 @@ mod tests {
     }
 
     /// ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 업데이트가 떠 둔 등록 파일 사본·깨진 원본은 격리도 보존도 아니고, 격리가 끝난 뒤
-    /// 등록 파일과 함께 지운다(사용자 환경값이 들어 있다).
+    /// 등록 파일과 함께 지운다(사용자 환경값이 들어 있다). 사용자가 그 폴더에 둔 것은 미리보기에 보존으로 나오고 실제로 남는다.
+    /// 못 지우면 보고에 실린다.
     #[test]
     #[cfg(target_os = "macos")]
-    fn reset_forgets_the_kept_launchd_copy() {
-        assert_eq!(LAUNCHD_KEPT, crate::launchd::KEPT_DIR);
+    fn reset_forgets_only_our_launchd_copies() {
+        use std::os::unix::fs::PermissionsExt;
         let td = test_home("launchdkept");
         let roots = fake_roots(&td);
-        let kept = roots.cys_base.join(LAUNCHD_KEPT);
+        let kept = roots.cys_base.join(crate::launchd::KEPT_DIR);
+        let plan = || build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        let shown = |p: &ResetPlan| (p.quarantine.iter().any(|i| i.path == kept), p.keep.iter().any(|i| i.path == kept));
         touch(&kept.join("cysd.plist"), "x");
         touch(&kept.join("cysd.plist.broken.1"), "y");
-        let plan = build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
-        assert!(plan.quarantine.iter().chain(&plan.keep).all(|i| i.path != kept), "미리보기에 엉뚱하게 나온다");
-        finalize_launchd_removal(&plan);
+        let ours = plan();
+        assert_eq!(shown(&ours), (false, false), "(격리, 보존)");
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let said = finalize_launchd_removal(&ours);
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(said.map(|(p, _)| p), Some(kept.clone()), "못 지운 것이 보고에 없다");
+        touch(&kept.join("notes.txt"), "사용자 것");
+        let mixed = plan();
+        assert_eq!(shown(&mixed), (false, true), "(격리, 보존)");
+        assert_eq!(finalize_launchd_removal(&mixed), None);
+        let left: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["notes.txt"]);
+        std::fs::remove_file(kept.join("notes.txt")).unwrap();
+        touch(&kept.join("cysd.plist"), "x");
+        assert_eq!(finalize_launchd_removal(&ours), None);
         assert!(!kept.exists());
     }
 

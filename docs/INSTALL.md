@@ -559,9 +559,10 @@ cysr daemon uninstall          # 해제
 - 배터리를 더 아끼고 싶으면 아래처럼 `Standard` 로 바꾸고 다시 로그인하세요. `Background` 와 `Adaptive` 는 좌석이 멈추니
   쓰지 마세요.
   `plutil -replace ProcessType -string Standard ~/Library/LaunchAgents/com.cysjavis.cysd.plist`
-- 이 파일에 직접 넣은 설정(등급 · 환경값 · `Nice` 등)은 자동 갱신과 `cysr rotate` 뒤에도 남습니다. 새 판이 덮는 것은 데몬
-  경로, `PATH`, 로그 자리, 자동 기동 설정뿐입니다. 소켓 자리(`CYS_SOCKET`)와 `LaunchOnlyOnce`, `LimitLoadToSessionType` 은
-  자동 기동과 부딪혀 옮기지 않습니다. 주석은 남지 않고, 완전 초기화나 `cysr daemon uninstall` 을 하면 모두 지워집니다.
+- 이 파일에 직접 넣은 설정 가운데 다음은 자동 갱신과 `cysr rotate` 뒤에도 남습니다: 등급(`Interactive` · `Standard`), 환경값,
+  `ThrottleInterval`, `Nice`, `LowPriorityIO`, `LowPriorityBackgroundIO`, `SoftResourceLimits`, `HardResourceLimits`, `ExitTimeOut`.
+  그 밖의 설정과 주석, `PATH`, 소켓 자리를 바꾸는 환경값(`CYS_SOCKET` · `HOME`)은 남지 않습니다. 옮기지 않은 설정의 이름은
+  데몬 로그(`cysd.log`)에 적힙니다. 완전 초기화나 `cysr daemon uninstall` 을 하면 모두 지워집니다.
   1.1.24 이하에서 올라올 때는 옛 판이 값을 지우므로 한 번 더 넣어야 할 수 있습니다.
 
 ## Windows

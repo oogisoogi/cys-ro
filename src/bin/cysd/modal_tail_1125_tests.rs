@@ -272,3 +272,49 @@ fn modaltail_auto_check_window_wakes_the_master_once_without_a_card() {
     assert_eq!(scan("auto_check_120x12"), (1, 0), "크기만 바뀐 같은 창");
     assert_eq!(scan("auto_check_then_permission_120x40"), (1, 1), "뒤따른 진짜 권한 창에는 카드가 선다");
 }
+
+/// ★(합침 · TICKET=cysr-1125-merge-1223 · master#b1350f50) 그 알림만 보고 답할 수 있어야 한다 — 승인 창 관문이 켜져 있으면 깃발 없는 키는 거절되므로 바로 칠 명령을 싣고,
+/// 꺼져 있으면 싣지 않는다. 글에 적힌 키 이름은 모두 `cys send-key` 가 아는 이름이다(`shift+tab` 은 모른다 → `BTab`).
+#[test]
+fn modaltail_auto_check_notice_names_keys_that_work() {
+    let fx = fx("modaltail-auto-keys");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    let master = pane(&fx, "master", P + 3530);
+    // 같은 글 억제(5분)는 프로세스 전역이다 — 좌석 번호가 이웃 시험과 같으면 글까지 같아져 뒤에 도는 쪽의 알림이 억제된다. 번호를 비켜 둔다.
+    let _apart: Vec<_> = (0..6).map(|i| pane(&fx, &format!("spare-{i}"), P + 3550 + i)).collect();
+    let (_, rows, cols, text) = WINDOWS.iter().find(|w| w.0 == "auto_check_120x40").unwrap();
+    for (i, gate) in ["1", "0"].into_iter().enumerate() {
+        let _gate = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 3531 + i as u32);
+        show_sized(&t, *rows, *cols, text);
+        crate::governance::scan_approvals_once(&fx.daemon, &mut std::collections::HashMap::new());
+        let seat = cys::surface_ref(t.id);
+        let told: Vec<String> = master.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).filter(|x| x.contains(&format!("{seat}에 자동 모드 확인 창"))).collect();
+        assert_eq!(told.len(), 1, "관문 {gate}: 알림 1건이어야 한다: {told:?}");
+        let command = format!("(창에 답하는 키 = cys send-key --operator --surface {seat} Return · BTab·Escape 도 같다)");
+        assert_eq!(told[0].contains(&command), gate == "1", "관문 {gate}: {}", told[0]);
+        assert_eq!(told[0].contains("--operator"), gate == "1", "관문 {gate}: {}", told[0]);
+        // 「<키> = 뜻」 셋의 이름
+        let list = told[0].split("필요하다(").nth(1).and_then(|x| x.split("). ").next()).expect("키 설명");
+        let names: Vec<&str> = list.split(" · ").map(|x| x.split(" = ").next().unwrap()).collect();
+        assert_eq!(names.len(), 3, "{list}");
+        for k in names.into_iter().chain(["Return", "BTab", "Escape"]) {
+            assert!(cys::key_to_bytes(k).is_some(), "관문 {gate}: send-key 가 모르는 키 이름 「{k}」");
+        }
+    }
+}
+
+/// ★(합침 · TICKET=cysr-1125-merge-1223 · master#65f31412) 승인 창 관문도 자동 모드 확인 창을 창으로 본다 — `seat_dialog_visible` → `seat_approval_pending` → `is_confirm_dialog`.
+/// 못 보면 깃발 없는 Return 이 「자동 모드에 머묾」 을 대신 고른다. 창이 사라진 화면은 창이 아니다.
+#[test]
+fn modaltail_answer_gate_sees_the_auto_check_window() {
+    let fx = fx("modaltail-auto-gate");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3540);
+    for (name, rows, cols, text) in auto_check() {
+        show_sized(&t, *rows, *cols, text);
+        assert!(crate::governance::seat_dialog_visible(&fx.daemon, &t), "{name}: 관문이 창으로 못 본다");
+    }
+    show_sized(&t, 40, 120, include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt"));
+    assert!(!crate::governance::seat_dialog_visible(&fx.daemon, &t), "닫힌 뒤의 화면을 창으로 본다");
+}

@@ -2692,8 +2692,14 @@ fn check_approvals(
                 daemon,
                 s.id,
                 &format!(
-                    "[승인감지] {agent} {}에 자동 모드 확인 창 대기 — 안전 검사가 서버에 닿지 않아 결정이 필요하다(Enter = 자동 모드에 머묾 · shift+tab = 편집 자동 수락 모드로 나감 · esc = 이번 일 멈춤). read-screen 으로 보고 정하라",
-                    cys::surface_ref(s.id)
+                    "[승인감지] {agent} {}에 자동 모드 확인 창 대기 — 안전 검사가 서버에 닿지 않아 결정이 필요하다(Enter = 자동 모드에 머묾 · BTab = 편집 자동 수락 모드로 나감 · Esc = 이번 일 멈춤). read-screen 으로 보고 정하라{}",
+                    cys::surface_ref(s.id),
+                    // ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · master#b1350f50) 바로 칠 명령 — 승인 창 관문이 켜져 있으면 깃발 없는 키는 거절된다(위 승인 알림과 같은 꼴).
+                    if crate::knobs::answer_gate_enabled() {
+                        format!("(창에 답하는 키 = cys send-key --operator --surface {} Return · BTab·Escape 도 같다)", cys::surface_ref(s.id))
+                    } else {
+                        String::new()
+                    }
                 ),
             );
         }

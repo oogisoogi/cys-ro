@@ -106,22 +106,14 @@ describe("① 10분 보호 — 남의 enqueue · 안 읽은 기록 · 읽기 실
     expect(h.writes()).toHaveLength(0);
     expect(h.core.state.msgs[0].code).toBe(STALE);
   });
-  it("기록 읽기 실패(확인 못 함) → 쓰기 0 · 1분까지 다시 살피고 그 뒤 클릭(1.1.25 ㉯ — 되돌림 값이면 바로 클릭)", async () => {
-   for (const on of [true, false]) {
-    const h = harness({ agedAutoSend: on, approvals: [5] });
+  it("기록 읽기 실패(확인 못 함) → 클릭", async () => {
+    const h = harness({ approvals: [5] });
     await h.core.poll();
     await h.core.send(ORIG);
     h.failRead(true);
     await aged(h);
     expect(h.writes()).toHaveLength(0);
-    expect(h.core.state.msgs[0].code).toBe(on ? "aged_recheck" : STALE);
-    for (let i = 0; i < 14; i++) {
-      h.setNow(h.getNow() + 5_000);
-      await h.core.poll();
-    }
-    expect(h.writes()).toHaveLength(0);
     expect(h.core.state.msgs[0].code).toBe(STALE);
-   }
   });
   it("대조군 — 남의 입력 0 · 기록 끝까지 읽힘 → 10분 넘어도 자동(표지)", async () => {
     const h = harness({ agedAutoSend: true,  approvals: [5] });

@@ -520,8 +520,8 @@ describe("K R1 minor 「보내지 않기」 저장 실패 = 말을 지우지 않
 });
 
 describe("K 마지막(1.1.21 B안 · master#8a44f2aa) — 10분 넘은 말 자동 보냄 끔 · 정리 판정 = viewStep", () => {
-  it("되돌림 값(끔): 10분 넘게 붙잡힘 · 그 사이 다른 길 입력 0 이어도 자동 0 → 클릭 대기(「아직 안 보냈어요」) · 누르면 원래 글로", async () => {
-    const h = harness({ agedAutoSend: false, approvals: [5] });
+  it("기본값: 10분 넘게 붙잡힘 · 그 사이 다른 길 입력 0 이어도 자동 0 → 클릭 대기(「아직 안 보냈어요」) · 누르면 원래 글로", async () => {
+    const h = harness({ approvals: [5] });
     await h.core.poll();
     await h.core.send("그 파일 지워 줘");
     h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);

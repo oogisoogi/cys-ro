@@ -133,7 +133,7 @@ const transpiler = new (globalThis as unknown as { Bun: { Transpiler: new (o: { 
 
 const RENDERERS = ["refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "refreshControlCenter"];
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
-function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean; open?: string[] }): Sandbox {
+function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean; deptsRead?: boolean }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
   const toasts = fakeEl();
   const elements = new Map<string, ReturnType<typeof fakeEl>>([["toasts", toasts]]);
@@ -203,7 +203,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     taskSeatIsWorking: () => false,
     taskSeatView: () => ({}),
     taskRow: () => "<row/>",
-    invoke: getSpy("invoke", (cmd: unknown) => Promise.resolve(opts.feed && cmd === "feed_list_all" ? (opts.allFails ? null : { sockets: [{ socket: "s", dept: null, ok: true, items: opts.feed }, ...(opts.depts ?? [])] }) : { items: [], groups: [], total: 0 })),
+    invoke: getSpy("invoke", (cmd: unknown) => Promise.resolve(opts.feed && cmd === "feed_list_all" ? (opts.allFails ? null : { depts_read: "deptsRead" in opts ? opts.deptsRead : true, sockets: [{ socket: "s", dept: null, ok: true, items: opts.feed }, ...(opts.depts ?? [])] }) : { items: [], groups: [], total: 0 })),
     // ★v0.14.51 편입(우리 main.ts): 우리 onDaemonEvent 가 더 읽는 것 — 순수 함수는 실물, 상태는 빈 값(모르는 식별자 = 스파이 함수라 Map·배열·불리언 자리에 두면 죽거나 참이 된다).
     seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy,
     isMasterSeatSignal,
@@ -220,7 +220,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     starvedLastKey: new Map(),
     factoryResetting: false,
     resetCompleted: false,
-    workspaces: (opts.open ?? []).map((socket) => ({ socket })),
+    workspaces: [],
     defaultSocketSlug: null,
     // (1.1.25 ㉮) 승인 창 = 비상만 — 판정은 실물(feedemergency.ts) · 기본 = 출하 값(비상만)
     masterWatch: opts.watch ?? new MasterWatch(),
@@ -504,18 +504,31 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
       expect(r.text).toContain(SHOW_ALL_LABEL);
     }
   });
+  // codex r1 5 — 부서 등록부를 못 읽으면 본부 행만 온다: 「다 확인했다」 가 아니다
+  test("㉮ 부서 등록부를 못 읽었으면(또는 읽었는지 모르면) 「비상이 없다」 고 말하지 않는다 · 숫자에 ?", async () => {
+    for (const read of [false, undefined]) {
+      const r = await draw({ watch: alive(), feed: [], deptsRead: read });
+      expect(r.text).not.toContain(emptyFeedText(true, true));
+      expect(r.text).toContain(emptyFeedText(true, false));
+      r.q.store.pendingApprovals = 1;
+      r.q.store.approvalFeedAll = { sockets: [{ socket: "s", dept: null, ok: true, items: [] }], depts_read: read };
+      expect(r.q.fn.feedListsUnsure()).toBe(true);
+      r.q.store.approvalFeedAll = { sockets: [{ socket: "s", dept: null, ok: true, items: [] }], depts_read: true };
+      expect(r.q.fn.feedListsUnsure()).toBe(false);
+    }
+  });
   // (1.1.25 ㉮ 덤 · TICKET=owner-asks-2-1223) 등록만 되어 있고 꺼 둔 부서
-  test("㉮ 꺼 둔 부서만 있으면 「비상이 없다」 + 숫자에 ? 없음 · 켜져 있는데 답이 없으면 그대로 「확인하지 못함」", async () => {
+  test("㉮ 닫은 기록이 있는 부서만 「꺼 둠」 · 연결이 거부돼도 닫은 기록이 없으면 「확인하지 못함」(고장 난 부서를 꺼 둠으로 부르지 않음 · codex r1 6)", async () => {
     const dept = (error: unknown) => ({ socket: "/x/cys-dept-design/cys.sock", dept: "design", display_name: "디자인부", ok: false, items: [], error });
     const gone = "cannot connect to cysd at /x/cys-dept-design/cys.sock: No such file or directory (os error 2)";
-    for (const [error, open, off] of [[gone, [], true], [gone, ["/x/cys-dept-design/cys.sock"], false], ["timeout", [], false]] as const) {
-      const d = [dept(error)];
-      const r = await draw({ watch: alive(), feed: [], depts: d, open: [...open] });
+    for (const [error, closed, off] of [[gone, true, true], [gone, false, false], [gone, undefined, false], ["timeout", true, false]] as const) {
+      const d = [{ ...dept(error), closed }];
+      const r = await draw({ watch: alive(), feed: [], depts: d });
       expect([r.text.includes("디자인부"), r.text.includes(emptyFeedText(true, true)), r.text.includes("확인하지 못함")]).toEqual([!off, off, !off]);
       r.q.store.pendingApprovals = 1;
-      r.q.store.approvalFeedAll = { sockets: [{ socket: "s", dept: null, ok: true, items: [] }, ...d] };
+      r.q.store.approvalFeedAll = { depts_read: true, sockets: [{ socket: "s", dept: null, ok: true, items: [] }, ...d] };
       expect(r.q.fn.feedListsUnsure()).toBe(!off);
-      const all = await draw({ watch: alive(), feed: [], depts: d, open: [...open], feedAll: true });
+      const all = await draw({ watch: alive(), feed: [], depts: d, feedAll: true });
       expect(all.text).toContain(off ? "디자인부 — 꺼 둠" : "디자인부 — 확인하지 못함");
     }
   });

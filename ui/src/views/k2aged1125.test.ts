@@ -4,8 +4,10 @@
 import { describe, expect, it } from "bun:test";
 import * as C from "./core";
 import type { Deps } from "./core";
+import * as MS from "./judge/msgstep";
 
 const { ChatCore, HELD_MAX_AGE_MS, STALE } = C;
+const { QUEUE_REMOVED } = MS;
 const iso = (ms: number) => new Date(ms).toISOString();
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 const ticks = async (n = 20) => {
@@ -72,6 +74,7 @@ function harness(o: { approvals?: number[]; outcomes?: string[]; none?: boolean;
   return {
     core,
     st,
+    calls,
     writes: () => calls.filter((c) => c.cmd === "chat_send"),
     setNow: (t: number) => void (now = t),
     getNow: () => now,
@@ -508,6 +511,114 @@ describe("㉯ 조회가 늦은 것은 자격을 잃는 까닭이 아니다", () 
     await h.core.send("새 말");
     expect(fast()).toBe(true);
   });
+});
+
+// codex r1(12-23) 2 — 과거의 말과 짝지은 사람 기록 = 이 화면이 썼다는 근거가 없으면 「다른 입력」 으로 센다.
+describe("㉯ 출처를 모르는 짝 = 다른 입력 있었음", () => {
+  const T = "배포 상태 알려 줘";
+  const at = (h: ReturnType<typeof harness>, o: Record<string, unknown>) => ({ parent: null, ts: iso(h.getNow() + 1_000), ...o });
+  it("대기에서 거둔 말과 같은 글이 나중에 폰에서 들어옴 → 새로 붙잡힌 같은 글은 저절로 안 나감", async () => {
+    const h = harness({});
+    await ticks();
+    await h.core.poll();
+    await ticks();
+    h.st.working = true;
+    await h.core.send(T);
+    h.st.file.push(at(h, { uuid: null, role: "queued", text: T }), at(h, { uuid: null, role: "queue_removed", text: T }));
+    await h.core.readTranscript("event");
+    expect(h.core.state.msgs[0].code).toBe(QUEUE_REMOVED);
+    h.st.approvals = [5];
+    h.setNow(h.getNow() + 60_000);
+    await h.core.poll();
+    await h.core.send(T);
+    expect(h.core.state.msgs[1].step).toBe("held");
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+    h.st.file.push(at(h, { uuid: "p1", role: "user", text: T })); // 폰에서 직접 보냄
+    h.st.approvals = [];
+    h.st.working = false;
+    h.setNow(h.getNow() + 2_000);
+    for (let i = 0; i < 4; i++) await h.core.poll();
+    expect(h.core.state.msgs[0].step).not.toBe("checking"); // 짝짓기 동작은 그대로
+    expect([h.writes().length, h.core.state.msgs[1].code]).toEqual([1, STALE]);
+  });
+  for (const [name, rec] of [["읽힌 기록", { uuid: "p2", role: "user" }], ["대기 들어감", { uuid: null, role: "queued" }]] as const) {
+    it(`썼는지 모르는 말과 같은 글이 폰에서 들어옴(${name}) → 다른 글로 기다리던 옛 말도 저절로 안 나감`, async () => {
+      const h = harness({ outcomes: ["uncertain"] });
+      await ticks();
+      await h.core.poll();
+      await ticks();
+      // 불명 제출이 사람 번호를 올리지 않은 경우(바이트가 안 닿음)를 만든다 — 번호 조건이 대신 막아 주지 않게
+      const inner = h.core as unknown as { d: Deps };
+      const inv = inner.d.invoke;
+      inner.d.invoke = async (c, a) => (c === "chat_send" && h.writes().length === 0 ? (void h.calls.push({ cmd: c, args: a }), { outcome: "uncertain", code: "transport_uncertain" }) : inv(c, a));
+      await h.core.send(T);
+      expect(h.core.state.msgs[0].step).toBe("checking");
+      h.st.approvals = [5];
+      await h.core.poll();
+      await h.core.send(ORIG);
+      h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+      h.st.file.push(at(h, { ...rec, text: T }));
+      h.st.approvals = [];
+      h.setNow(h.getNow() + 2_000);
+      for (let i = 0; i < 4; i++) await h.core.poll();
+      expect([h.writes().length, msg(h).code]).toEqual([1, STALE]);
+    });
+  }
+  it("이 화면이 쓴 말의 기록이 응답보다 먼저 와도 뒤에 줄 선 옛 말은 그대로 저절로(이어 보낸 말 셋)", async () => {
+    const h = harness({ approvals: [5] });
+    await ticks();
+    await h.core.poll();
+    for (const t of ["첫째", "둘째"]) await h.core.send(t);
+    h.setNow(h.getNow() + HELD_MAX_AGE_MS + 1);
+    h.st.approvals = [];
+    const inner = h.core as unknown as { d: Deps };
+    const inv = inner.d.invoke;
+    inner.d.invoke = async (c, a) => {
+      if (c === "chat_send") {
+        h.st.file.push({ uuid: `o${h.writes().length}`, parent: null, role: "user", text: a?.text, ts: iso(h.getNow() + 100) });
+        await h.core.readTranscript("event"); // 응답 전에 기록이 읽힘
+        await h.core.poll(); // 그 사이 3초 조회도 돈다
+      }
+      return inv(c, a);
+    };
+    for (let i = 0; i < 3; i++) await h.core.poll();
+    expect(texts(h)).toEqual(["첫째", "둘째"].map((t) => `(10분 전에 쓰신 말) ${t}`));
+  });
+});
+
+// codex r1 3 — 3초 조회는 되는데 쓰기 직전 조회만 계속 실패
+describe("㉯ 쓰기 직전 조회의 실패도 1분이면 누르기", () => {
+  for (const kind of ["상태 오류", "마스터 행 없음", "승인 대기 오류"] as const) {
+    it(`${kind} → 다시 살핌(지금 보낼 단추 있음) · 60초 넘으면 누르기 · 그 뒤 조회가 돼도 저절로 안 나감`, async () => {
+      const h = await agedHeld();
+      const inner = h.core as unknown as { d: Deps; writing: boolean };
+      const inv = inner.d.invoke;
+      let on = true;
+      inner.d.invoke = async (c, a) => {
+        if (on && inner.writing) {
+          if (c === "org_status") {
+            if (kind === "상태 오류") throw new Error("x");
+            if (kind === "마스터 행 없음") return { surfaces: [] };
+          }
+          if (c === "feed_list" && kind === "승인 대기 오류") throw new Error("x");
+        }
+        return inv(c, a);
+      };
+      for (let t = 0; t < 57; t += 3) {
+        await h.core.poll();
+        expect([t, msg(h).code, C.canSendNow(msg(h))]).toEqual([t, "aged_recheck", true]);
+        h.setNow(h.getNow() + 3_000);
+      }
+      for (let t = 0; t < 9; t += 3) {
+        await h.core.poll();
+        h.setNow(h.getNow() + 3_000);
+      }
+      expect([msg(h).code, msg(h).note]).toEqual([STALE, C.AGED_LOSS_NOTE.unknown]);
+      on = false;
+      for (let i = 0; i < 3; i++) await h.core.poll();
+      expect(h.writes()).toHaveLength(0);
+    });
+  }
 });
 
 describe("㉯ 끄면 1.1.24 와 같다", () => {

@@ -5750,8 +5750,9 @@ function feedBadgeCount(): number {
 // (1.1.25 ㉮ · codex ①②) 대기가 있는데 그 목록을 다 못 봤거나 마스터 상태를 모르는가 — 대기 0 이면 가려질 것이 없다(목록도 안 묻는다).
 function feedListsUnsure(): boolean {
   if (pendingApprovals === 0) return false;
-  const socks = (approvalFeedAll as { sockets?: { socket: string; dept: string | null; ok: boolean; error?: unknown }[] } | null)?.sockets;
-  return !Array.isArray(socks) || socks.some((x) => !x.ok && !deptOff(x, workspaces.some((w) => w.socket === x.socket))) || !splitFeed([], masterWatch.input(Date.now()), true).known;
+  const all = approvalFeedAll as { depts_read?: boolean; sockets?: { dept: string | null; ok: boolean; error?: unknown; closed?: unknown }[] } | null;
+  const socks = all?.sockets;
+  return !Array.isArray(socks) || all?.depts_read !== true || socks.some((x) => !x.ok && !deptOff(x)) || !splitFeed([], masterWatch.input(Date.now()), true).known;
 }
 
 // 승인 대기 건수 배지 — 상단 Control Center 버튼 + 편입된 '승인 Feed' 탭 둘 다 갱신.
@@ -8160,7 +8161,7 @@ function renderBulkConfirm(box: HTMLElement, items: FeedItem[], socket?: string)
 interface FeedSection {
   socket?: string;
   label: string;
-  off: boolean; // 등록만 되어 있고 꺼 둔 부서(답 없음이 아니다)
+  off: boolean; // 사람이 닫은 기록이 있고 데몬도 없는 부서(답 없음이 아니다)
   ok: boolean;
   replyable: boolean;
   items: FeedItem[]; // 최신순
@@ -8177,7 +8178,7 @@ async function refreshFeed() {
   // ★0.14.44 C2: 본부 + 등록된 부서를 한꺼번에(feed_list_all) — 이 목록을 그리는 **이 한 곳**만 바꿨다(다른 feed_list 호출처는 본부 전용 그대로).
   //   호출 실패(옛 백엔드 등)이거나 본부 행이 실패면 종전 경로(feed_list + 부서 이동 띠)로 돌아간다.
   const all = (await invoke("feed_list_all", { status: null }).catch(() => null)) as
-    | { sockets?: { socket: string; dept: string | null; display_name?: string | null; ok: boolean; items?: FeedItem[]; replyable?: boolean; error?: unknown }[] }
+    | { sockets?: { socket: string; dept: string | null; display_name?: string | null; ok: boolean; items?: FeedItem[]; replyable?: boolean; error?: unknown; closed?: unknown }[]; depts_read?: boolean }
     | null;
   let sections: FeedSection[] | null = null;
   if (all && Array.isArray(all.sockets) && all.sockets.length > 0 && all.sockets[0].dept === null && all.sockets[0].ok) {
@@ -8185,7 +8186,7 @@ async function refreshFeed() {
       socket: x.dept === null ? undefined : x.socket,
       label: x.dept === null ? "본부" : x.display_name || x.dept,
       ok: x.ok,
-      off: deptOff(x, workspaces.some((w) => w.socket === x.socket)),
+      off: deptOff(x),
       replyable: x.dept === null ? true : x.replyable === true,
       items: Array.isArray(x.items) ? x.items : [], // 데몬 순서(오래된 것 먼저) — 그릴 때 뒤집는다
     }));
@@ -8209,7 +8210,7 @@ async function refreshFeed() {
   const headSplit = splitFeed(r.items, stall, true);
   const deptSplits = (sections ? sections.slice(1) : []).map((d) => ({ d, sp: splitFeed(d.items, stall, false) }));
   const items = (only ? headSplit.shown : r.items).slice().reverse();
-  const listsKnown = sections !== null && sections.every((d) => d.ok || d.off); // 되물음(본부만)이면 부서는 못 본 것이다
+  const listsKnown = sections !== null && all?.depts_read === true && sections.every((d) => d.ok || d.off); // 되물음(본부만)이면 부서는 못 본 것이다
   const deptSections = only ? deptSplits.filter((x) => (!x.d.ok && !x.d.off) || x.sp.shown.length > 0).map((x) => ({ ...x.d, items: x.sp.shown })) : deptSplits.map((x) => x.d);
 
   // 대기 배지는 refreshSidebarStatus(전체 소켓 집계)가 단독 소유 — 여기선 목록만 렌더.
@@ -8572,7 +8573,7 @@ async function refreshFeed() {
     if (!sec.ok) {
       const down = document.createElement("div");
       down.className = "cc-empty";
-      down.textContent = sec.off ? "꺼 둔 부서입니다 — 켜면 이 부서의 요청도 여기에 보입니다" : "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
+      down.textContent = sec.off ? "닫으신 부서라 확인할 요청이 없습니다" : "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
       box.appendChild(down);
       continue;
     }

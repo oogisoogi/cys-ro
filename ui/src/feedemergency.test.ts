@@ -133,19 +133,19 @@ describe("마스터 좌석은 있는데 생존이 모름", () => {
 });
 
 describe("꺼 둔 부서와 답 없는 부서", () => {
-  const d = (error: unknown, over = {}) => ({ dept: "design", ok: false, error, ...over });
+  const d = (error: unknown, over = {}) => ({ dept: "design", ok: false, error, closed: true, ...over });
   const conn = (e: string) => `cannot connect to cysd at /x/cys-dept-design/cys.sock: ${e}`;
-  test("듣는 쪽이 아예 없고 칸도 안 열려 있을 때만 꺼 둠", () => {
+  test("닫은 기록이 있고 듣는 쪽이 아예 없을 때만 꺼 둠", () => {
     for (const e of [conn("No such file or directory (os error 2)"), conn("Connection refused (os error 61)"), conn("Connection refused (os error 111)"), "cannot connect to cysd pipe: 지정된 파일을 찾을 수 없습니다. (os error 2)"]) {
-      expect(deptOff(d(e), false)).toBe(true);
-      expect(deptOff(d(e), true)).toBe(false); // 칸이 열려 있다 = 켜져 있어야 할 부서
+      expect(deptOff(d(e))).toBe(true);
+      for (const closed of [false, undefined, "true", 1]) expect(deptOff(d(e, { closed }))).toBe(false); // 근거가 없으면 모름
     }
   });
   test("시간 초과 · 끊김 · 권한 · 파이프 바쁨 · 까닭 없음 · 본부 · 답한 부서 = 꺼 둠 아님", () => {
-    for (const e of ["timeout", "connection closed", conn("Permission denied (os error 13)"), "cannot connect to cysd pipe: 모든 파이프 인스턴스가 사용 중입니다. (os error 231)", "읽기 실패 (os error 2)", null, undefined, 2]) expect(deptOff(d(e), false)).toBe(false);
+    for (const e of ["timeout", "connection closed", conn("Permission denied (os error 13)"), "cannot connect to cysd pipe: 모든 파이프 인스턴스가 사용 중입니다. (os error 231)", "읽기 실패 (os error 2)", null, undefined, 2]) expect(deptOff(d(e))).toBe(false);
     const gone = conn("No such file or directory (os error 2)");
-    expect(deptOff(d(gone, { dept: null }), false)).toBe(false);
-    expect(deptOff(d(null, { ok: true }), false)).toBe(false);
+    expect(deptOff(d(gone, { dept: null }))).toBe(false);
+    expect(deptOff(d(null, { ok: true }))).toBe(false);
   });
   test("앱이 내는 글과 짝이 맞는다(글이 바뀌면 붉음)", () => {
     const rs = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf8");

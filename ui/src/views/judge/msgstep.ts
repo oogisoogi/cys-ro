@@ -266,6 +266,9 @@ export interface ApplyResult {
   unmatched: Rec[];
   /** (TICKET=cysr-1121-ui-kfix ①) 이 화면 말과 짝 안 된 대기 들어감(queue-operation enqueue) — 다른 길 사람 입력 근거(10분 넘은 말 자동 금지 · 아직 흡수 전이라 unmatched 에 안 잡힘). */
   foreignQueued: Rec[];
+  /** (1.1.25 ㉯ · codex r1 2) 말에 짝지었지만 이 화면이 쓴 것이라는 근거가 없는 기록 — 10분 넘은 말의 저절로 보내기에서는 「다른 입력」 으로 센다(짝짓기·답 연결은 그대로).
+   *  removed = 대기에서 거둔 말의 짝(늘 다른 입력) · 아니면 그 말의 응답이 「썼음」 으로 오면 풀린다. */
+  doubtful: { id: string; r: Rec; removed: boolean }[];
 }
 
 /** 새로 읽은 레코드들을 말 목록에 반영(순수 · 입력 불변 · 레코드 순서대로).
@@ -275,6 +278,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
   const stray: Reply[] = [];
   const unmatched: Rec[] = [];
   const foreignQueued: Rec[] = [];
+  const doubtful: ApplyResult["doubtful"] = [];
   // 한 레코드는 한 번만 근거가 된다(codex 1R major — 다시 읽은 기록으로 같은 uuid 를 두 말에 배정하던 길): 이미 짝지은 user·이미 이은 사슬 레코드는 건너뜀.
   const seen = new Set<string>(consumed);
   const used: string[] = [];
@@ -291,6 +295,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
         .sort((a, b) => (a.sentAt as number) - (b.sentAt as number))
         .find((m) => recordTextIs(r.text as string, wireText(m)));
       if (q) {
+        if (q.wrote !== true) doubtful.push({ id: q.id, r, removed: false });
         q.step = "accepted";
         q.code = undefined;
         q.queuedSeen = true; // (kfix ④) 단계가 「오래 걸려요」로 바뀌어도 대기에서 빠짐을 이 말에 잇는다
@@ -327,6 +332,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
         .sort(removedLast)
         .find((m) => userRecordMatches(m, r));
       if (cand) {
+        if (cand.code === QUEUE_REMOVED || cand.wrote !== true) doubtful.push({ id: cand.id, r, removed: cand.code === QUEUE_REMOVED });
         if (r.uuid !== null) {
           seen.add(r.uuid);
           used.push(r.uuid);
@@ -398,7 +404,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
       stray.push(Number.isNaN(at) ? { uuid: r.uuid, text: r.text } : { uuid: r.uuid, text: r.text, at });
     }
   }
-  return { msgs: out, stray, consumed: used, unmatched, foreignQueued };
+  return { msgs: out, stray, consumed: used, unmatched, foreignQueued, doubtful };
 }
 
 /** (조각 3 고침 · 검증 지적 C) 앞서 짝을 못 찾은 사람 레코드를 지금 말 목록에 다시 대어 본다(순수 · 짝만 · 사슬 닫기는 안 함).

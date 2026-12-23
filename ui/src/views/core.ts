@@ -407,6 +407,10 @@ export class ChatCore {
   /** (TICKET=cysr-1121-ui K R1) 결속 세션 기록에 나타난 남의 사람 차례(이 화면 말과 짝 안 된 글 있는 user 레코드) 가운데 가장 늦은 시각(ms · 기록 시각 · 못 읽으면 읽은 시각).
    *  RC·다른 기기 입력은 데몬 사람 입력 표지를 늘리지 않을 수 있어 표지 불변만으로는 「다른 입력 없음」이 증명되지 않는다 → 10분 넘은 말 자동의 둘째 조건. */
   private foreignHumanAt: number | null = null;
+  /** (1.1.25 ㉯ · codex r1 2) 썼는지 아직 모르는 말에 짝지은 사람 기록의 시각(말 id → 가장 늦은 시각) — 그 말의 응답이 「썼음」 이면 지운다. */
+  private doubtfulAt = new Map<string, number>();
+  /** 지금 쓰는 중인 말(응답을 기다림) — 그 말의 기록이 응답보다 먼저 읽힌 것은 「모름」 이지 다른 입력이 아니다. */
+  private writingId: string | null = null;
   /** (TICKET=cysr-1121-ui-kfix ①) 파일 끝까지 다 읽고 끝난 마지막 기록 읽기의 **시작** 시각 — 10분 넘은 말 자동은 쓰기 직전에 시작한 온전한 읽기가 있어야만(readSettled). */
   private lastFullRead: number | null = null;
   /** (TICKET=cysr-1121-ui-kfix2 ①) 기록을 끊김 없이 이어 읽어 온 구간의 시작(이 기기 시각 · 시작점 조회가 끝난 때) — 시작점을 파일 끝으로 다시 잡음(첫 결속·none→ok·reset·rebind·세션 바뀜)·
@@ -727,7 +731,7 @@ export class ChatCore {
       const o = JSON.parse(raw) as { v?: unknown; items?: unknown };
       if (o.v !== 1 || !Array.isArray(o.items)) return;
       const msgs: Msg[] = [];
-      for (const it of o.items.slice(0, HOLD_MAX)) {
+      for (const it of o.items) { // (codex r1 4) 상한을 넘겨 저장된 말도 조용히 버리지 않는다(새 말은 상한 아래로 내려올 때까지 안 받음)
         const x = it as { text?: unknown; at?: unknown };
         if (typeof x.text !== "string" || typeof x.at !== "number") continue;
         // ★저장소 글은 자동으로 보내지 않는다(codex 1R blocking — 저장소 변조·손상 글이 사람 표지를 달고 원장 무기록 오너 입력이 되는 길).
@@ -1010,7 +1014,9 @@ export class ChatCore {
       this.set({ notice: out.msg });
       return null;
     }
-    if (this.s.msgs.filter((m) => m.step === "held").length >= HOLD_MAX) {
+    // (codex r1 4 · TICKET=owner-asks-2-1223) 아직 응답이 없는 보내는 중인 말도 센다 — 데몬이 쓰기 전에 거절하면 붙잡음으로 돌아온다.
+    const mayHold = (m: Msg) => m.step === "held" || m.step === "sending" || (m.step === "checking" && m.code === "no_answer_yet");
+    if (this.s.msgs.filter(mayHold).length >= HOLD_MAX) {
       // (TICKET=cysr-1119-s2 · DESIGN §3-5 고침 ③ · K19) 사실대로 — 붙잡은 말 가운데 눌러야 나가는 말(needsClick)이 있을 수 있고, 거절된 이 말은 나중에 저절로 가지 않는다. 셈·꼴 = 1.1.18.
       this.set({ notice: `붙잡아 둔 말이 ${HOLD_MAX}개 이상이라 이 말은 받지 않았어요 — 위의 말이 보내지면 다시 보낼 수 있어요(『이 말 보내기』가 붙은 말은 눌러야 보내져요). 입력칸 글은 그대로 있어요.` });
       return null;
@@ -1118,6 +1124,7 @@ export class ChatCore {
     if (m.heldSeat !== master.surface_id || !m.heldSession || master.registered_session_id !== m.heldSession) return "session";
     // (TICKET=cysr-1121-ui K R1) 둘째 조건 — 이 말을 받아들인 뒤 결속 세션 기록에 남의 사람 차례가 나타났으면 표지가 같아도 클릭(RC·다른 기기 = 표지 안 늘 수 있음).
     if (this.foreignHumanAt !== null && this.foreignHumanAt >= m.createdAt - TS_SKEW_MS) return "stale"; // (kfix ①) 기록 시각 흔들림만큼 보수 쪽으로
+    for (const [id, at] of this.doubtfulAt) if (at >= m.createdAt - TS_SKEW_MS && id !== this.writingId) return "stale"; // (codex r1 2) 과거의 말과 글이 같아 짝지었을 뿐, 폰 등 다른 길의 말일 수 있다
     return noOtherHumanInputSince(m.heldStamp, master.human_input_stamp, this.ownStamps.get(master.surface_id) ?? new Set()) ? "ok" : "stale";
   }
 
@@ -1275,6 +1282,12 @@ export class ChatCore {
         this.holdSlow(id, STATUS_TIMEOUT, "마스터 상태 확인이 늦어져서 아직 쓰지 않았어요 — 다시 확인되면 보낼게요.");
         return;
       }
+      // (1.1.25 ㉯ · codex r1 3) 10분 넘은 말의 쓰기 직전 조회가 모름(상태·승인 대기 실패 · 마스터 행 없음) = 늦음과 같게 센다 — 3초 조회가 성공해도 여기만 계속 실패하면 1분 뒤 누르기.
+      const cur1 = this.s.msgs.find((x) => x.id === id);
+      if (cur1 && this.aged(cur1) && (!fresh.master || fresh.approvals === null)) {
+        this.agedAgain(id);
+        return;
+      }
       const g = this.gateOf(fresh);
       if (!g.ok) {
         this.patchMsg(id, { step: "held", code: g.code, note: g.msg, slowHolds: undefined });
@@ -1335,6 +1348,7 @@ export class ChatCore {
       }
       if (this.s.msgs.find((x) => x.id === id)?.slowHolds !== undefined) this.patchMsg(id, { slowHolds: undefined }); // 쓰기 직전까지 왔다 = 연속 끊김
       this.agedRechecks.delete(id);
+      this.writingId = id;
       let res: unknown;
       // (조각 3) 응답 없이 3초 = 「확인 중」(보내는 중이 끝없이 머물지 않게 · 다시 보내기 0). 응답이 오면 그 응답으로 바뀐다.
       const silent = this.d.setTimeout(() => {
@@ -1372,6 +1386,7 @@ export class ChatCore {
       if (r.outcome === "written") {
         const w = this.s.msgs.find((x) => x.id === id);
         if (w) this.patchMsg(id, confirmWritten(w));
+        this.doubtfulAt.delete(id); // (codex r1 2) 응답 전에 읽힌 그 기록은 이 화면이 쓴 것이다
       }
       const cur = this.s.msgs.find((x) => x.id === id);
       const merged = cur ? mergeOutcome(cur, step) : {};
@@ -1391,6 +1406,7 @@ export class ChatCore {
       }
     } finally {
       this.writing = false;
+      this.writingId = null;
       // ★(1.1.25 ㉯) 기다리는 사이 누르기로 바뀐 옛 말은 차례를 비켜 준다 — 그사이 보낸 새 말이 다음 3초 조회까지 서 있지 않게(위의 중간 return 도 여기를 지난다).
       if (this.lostMeanwhile(id)) await this.pump();
     }
@@ -1803,12 +1819,17 @@ export class ChatCore {
           for (const r of applied.unmatched) if (r.uuid === null || !pooled.has(r.uuid)) this.pendingUser.push({ r, seenAt: readAt });
           // (TICKET=cysr-1121-ui K R1) 이 화면 말과 짝 안 된 글 있는 user 레코드 = 남의 사람 차례(작업 화면·RC·다른 기기·중계 포함 · 뒤에 내 말로 짝지어져도 보수 쪽) — 가장 늦은 시각만 기억(agedAutoOk 둘째 조건).
           //   ★(kfix ①) 짝 없는 대기 들어감(enqueue)도 남의 사람 입력이다 — 흡수 전에는 user 레코드가 없어 위 unmatched 에 안 잡힌다.
-          for (const r of [...applied.unmatched, ...applied.foreignQueued]) {
-            if (r.text === null) continue;
+          //   ★(1.1.25 ㉯ · codex r1 2) 거둔 말·썼는지 모르는 말과 짝지은 기록도 이 화면의 입력이라는 근거가 없다(같은 글을 폰에서 보냈을 수 있음).
+          const timeOf = (r: Rec): number => {
             const t = r.ts === null ? NaN : Date.parse(r.ts);
-            const at = Number.isNaN(t) ? readAt : t;
+            return Number.isNaN(t) ? readAt : t;
+          };
+          for (const r of [...applied.unmatched, ...applied.foreignQueued, ...applied.doubtful.filter((d) => d.removed).map((d) => d.r)]) {
+            if (r.text === null) continue;
+            const at = timeOf(r);
             if (this.foreignHumanAt === null || at > this.foreignHumanAt) this.foreignHumanAt = at;
           }
+          for (const d of applied.doubtful) if (!d.removed) this.doubtfulAt.set(d.id, Math.max(this.doubtfulAt.get(d.id) ?? 0, timeOf(d.r)));
           if (this.pendingUser.length > PENDING_USER_MAX) this.pendingUser = this.pendingUser.slice(-PENDING_USER_MAX);
           // 「답함」은 여기서 칠하지 않는다(null) — 들고 있는 활동 값은 이 답보다 옛 관측일 수 있다. 다음 조회(poll)의 새 관측으로만.
           const known = new Set(this.s.stray.map((x) => x.uuid).filter((u): u is string => u !== null));

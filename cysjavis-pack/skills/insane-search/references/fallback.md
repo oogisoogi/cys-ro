@@ -70,7 +70,7 @@ Phase 1 → Phase 2 전환 조건:
 **의존성 확인** (스스로 깔지 않는다):
 ```bash
 python3 -c "import curl_cffi"                             # 확인
-python3 -m pip install --user -U "curl_cffi>=0.15.0"   # 사용자가 설치를 원할 때만
+python3 -m pip install --user -U "curl_cffi>=0.15.0"   # 사용자가 설치를 원할 때만 · 가상환경이면 --user 를 뺀다
 ```
 없으면 → 없다고 결과에 적고 즉시 Phase 3으로.
 

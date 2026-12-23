@@ -9344,21 +9344,28 @@ pub(crate) fn seat_approval_live(daemon: &Arc<Daemon>, s: &Arc<crate::state::Sur
     let approval_feed = !daemon.pending_daemon_approvals(s.id).is_empty();
     // ② 화면 1회 관측. 마커 좌석은 `observe_prompt`(모달 판정과 같은 프레임), 마커 없는 좌석은 원시 화면이다.
     let adapters = load_adapter_defs();
-    let (screen, modal) = match surface_prompt_marker(s, &adapters) {
+    let (screen, modal, confirm) = match surface_prompt_marker(s, &adapters) {
         Some((markers, _)) => {
             let obs = observe_prompt(s, &markers);
             let modal = obs_modal_foreground(&obs);
-            (obs.screen, modal)
+            let rows: Vec<String> = obs.layout_screen.lines().map(str::to_string).collect();
+            let confirm = is_block_only_confirm(s, &adapters, &rows, &obs.marker);
+            (obs.screen, modal, confirm)
         }
         None => {
             if !approval_feed {
                 return false;
             }
             let p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
-            (p.screen().contents(), false)
+            (p.screen().contents(), false, false)
         }
     };
     if !(approval_feed || modal) {
+        return false;
+    }
+    // ②′ (1.1.24 · TICKET=cysr-1124-merge-1223 · codex F2) 「확인」 창(API 키 · 한도 · 요약 이어받기)도 관문과 같다 — 기본 선택이
+    //   사람의 결정이라 늦게 온 짝 Return 이 대신 누르면 안 된다(1회 흡수 · 통지 + 재전송으로 회복). 질문·허락 창은 종전대로 쓴다.
+    if confirm {
         return false;
     }
     // ③ 관문 화면이면 좁히지 않는다(치명 방향 차단).
@@ -10156,22 +10163,7 @@ pub(crate) fn approval_in_prompt_tail(
     //   낸다 · U-16 분리). 판독 범위 = 마지막 가로줄 아래, 가로줄이 없으면(창이 높아 밀려남) **화면 맨 아래 비지 않은
     //   3행** — 꼬리는 늘 창의 맨 아래다(codex 1R: 가로줄·커서 조건에 묶이면 높은 창에서 못 본다). 좁은 창에서 꼬리가
     //   두 행으로 접혀도 잡히게 행을 이어 붙여 본다.
-    let choice_tail: Vec<&str> = match rows.iter().rposition(|r| is_rule_row(r)) {
-        Some(last_rule) => rows[last_rule + 1..].iter().map(String::as_str).collect(),
-        None => {
-            let mut t: Vec<&str> =
-                rows.iter().rev().filter(|r| !r.trim().is_empty()).take(3).map(String::as_str).collect();
-            t.reverse();
-            t
-        }
-    };
-    // ★codex 2R: 꼬리 문구만으로는 본문(이 창을 설명한 답 · 가로줄 없는 어댑터 화면)에 속는다 — 화면에 이 어댑터의
-    //   준비 마커로 시작하는 **번호 선택지 행**(`❯ 1. …` · 선택지는 늘 보이게 스크롤된다)이 함께 있어야 창이다.
-    //   ★codex 3R: 준비 마커를 모르는 어댑터("")는 이 축을 세우지 않는다 — 빈 마커면 아무 번호 목록이나 선택지로 읽힌다.
-    if !marker.is_empty()
-        && is_choice_dialog_footer(&choice_tail)
-        && rows.iter().any(|r| is_numbered_choice_row(r, marker))
-    {
+    if is_choice_dialog(rows, marker) {
         return true;
     }
     // ⑴ 어댑터 패턴 — 가로줄이 없으면 커서 행이 번호 선택지일 때만 전량(흔한 낱말 기아 방지 · 위 doc).
@@ -10190,6 +10182,25 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
         None if rows.get(cursor_row).is_some_and(|r| is_numbered_choice_row(r, marker)) => Some(rows),
         None => None,
     }
+}
+
+/// 질문·선택 창(AskUserQuestion)이 화면에 있는가(순수 · **막기 전용** · [`approval_in_prompt_tail`] ⑶ 의 본체).
+/// ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex F1) 오퍼레이터 집행(D24ⓐ)과 승인 창 지문은 이 창을 뺀다([`approval_screen_with`]) —
+/// 앞 승인 카드에 대한 결정이 그사이 뜬 새 질문에 Esc·Return 으로 들어가면 안 된다. 질문의 답은 창에 직접 치는 키가 맡는다.
+fn is_choice_dialog(rows: &[String], marker: &str) -> bool {
+    let choice_tail: Vec<&str> = match rows.iter().rposition(|r| is_rule_row(r)) {
+        Some(last_rule) => rows[last_rule + 1..].iter().map(String::as_str).collect(),
+        None => {
+            let mut t: Vec<&str> =
+                rows.iter().rev().filter(|r| !r.trim().is_empty()).take(3).map(String::as_str).collect();
+            t.reverse();
+            t
+        }
+    };
+    // ★codex 2R: 꼬리 문구만으로는 본문(이 창을 설명한 답 · 가로줄 없는 어댑터 화면)에 속는다 — 화면에 이 어댑터의
+    //   준비 마커로 시작하는 **번호 선택지 행**(`❯ 1. …` · 선택지는 늘 보이게 스크롤된다)이 함께 있어야 창이다.
+    //   ★codex 3R: 준비 마커를 모르는 어댑터("")는 이 축을 세우지 않는다 — 빈 마커면 아무 번호 목록이나 선택지로 읽힌다.
+    !marker.is_empty() && is_choice_dialog_footer(&choice_tail) && rows.iter().any(|r| is_numbered_choice_row(r, marker))
 }
 
 /// 선택지 창의 꼬리 행인가(순수 · 1.1.7 precut ㉮) — claude 의 AskUserQuestion·선택 메뉴 꼬리
@@ -10229,6 +10240,27 @@ fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
         r.strip_prefix(marker)
             .is_some_and(|label| is_numbered_choice_row(r, marker) || (rule.is_some() && !label.trim().is_empty()))
     })
+}
+
+/// 「확인」 창 가운데 **허락 창이 아닌 것**인가 — 옛 판의 허락 창은 꼬리가 같다(`Do you want to proceed? … Enter to confirm · Esc to cancel`).
+/// 허락 창의 늦은 Return 은 승인의 유일한 수단이라 삼키지 않는다([`seat_approval_live`]) → 어댑터 승인 패턴(막기 전용 제외)이 맞는 창은 뺀다.
+fn is_block_only_confirm(
+    s: &Arc<crate::state::Surface>,
+    adapters: &(serde_json::Value, serde_json::Value),
+    rows: &[String],
+    marker: &str,
+) -> bool {
+    if !is_confirm_dialog(rows, marker) {
+        return false;
+    }
+    let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(a, _)| a).unwrap_or_default();
+    let text = rows[rows.iter().rposition(|r| is_rule_row(r)).map_or(0, |i| i + 1)..].join("\n");
+    !merged_approval_patterns(&adapters.0, &adapters.1, &agent)
+        .iter()
+        .filter(|p| !approval_pattern_block_only(p))
+        .filter_map(|p| p["pattern"].as_str())
+        .filter_map(approval_regex_cached)
+        .any(|re| re.is_match(&text))
 }
 
 /// 승인 축 ⑵ 재료 — 이 어댑터의 관문 코퍼스 해소본 **전 관문**(`approval_in_prompt_tail` doc 의 두 출처
@@ -10326,7 +10358,7 @@ pub(crate) fn approval_screen_now(s: &Arc<crate::state::Surface>) -> bool {
 /// [`approval_screen_now`] 본체 — `with_gates=false` 면 첫기동 관문 축(⑵)을 빼고 어댑터 승인 창만 본다
 /// (D24ⓐ 집행은 관문 창을 누르지 않는다 · 관문 통과는 부트 경로 소관 = `scan_first_run_gate` doc).
 /// ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) `with_block_only=false` 면 막기 전용 패턴([`approval_pattern_block_only`] ·
-///   계획 승인 창)과 막기 전용 서명([`is_confirm_dialog`])을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
+///   계획 승인 창)과 막기 전용 서명([`is_confirm_dialog`] · 질문 창 [`is_choice_dialog`])을 뺀다 — D24ⓐ 집행은 그 창을 「승인 창」으로 읽지 않는다(쓰기 직전 술어는 `true` 로 그대로 막는다).
 fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates: bool, with_block_only: bool) -> bool {
     let agent = agent.to_string();
     let disk = std::fs::read_to_string(cys::pack::pack_dir().join("agents.json"))
@@ -10358,6 +10390,9 @@ fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates:
         Some(m) => (m.as_str(), cursor_row),
         None => ("", usize::MAX),
     };
+    if !with_block_only && is_choice_dialog(&rows, marker) {
+        return false; // 질문 글에 허락 창 문구가 있어도(`Do you want to proceed?` · `❯ 1. Yes`) 허락 창이 아니다
+    }
     approval_in_prompt_tail(&rows, cursor_row, marker, &res, gates) || (with_block_only && is_confirm_dialog(&rows, marker))
 }
 

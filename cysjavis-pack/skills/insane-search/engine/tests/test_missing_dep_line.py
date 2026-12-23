@@ -50,6 +50,27 @@ def test_venv_drops_user_flag():
     assert "pip install -U" in err and "--user" not in err, err
 
 
+def test_docs_and_engine_install_the_same_way():
+    # (codex F4) 문서의 설치 명령도 가상환경 갈래를 말한다 — 말없이 `--user` 만 적힌 줄은 가상환경에서 pip 가 거절한다.
+    import pathlib
+    skill = pathlib.Path(__file__).resolve().parents[2]
+    lines = [(p.name, l) for p in [skill / "SKILL.md", *sorted((skill / "references").glob("*.md"))]
+             for l in p.read_text(encoding="utf-8").splitlines() if "pip install --user" in l]
+    assert len(lines) >= 4, lines
+    assert [x for x in lines if "가상환경이면 --user 를 뺀다" not in x[1]] == []
+
+
+def test_command_names_the_python_that_runs_the_engine():
+    keep = cli.shutil.which
+    try:
+        cli.shutil.which = lambda n: sys.executable
+        assert ": python3 -m pip install" in _run("absent")[2]          # 지금 파이썬이 곧 python3
+        cli.shutil.which = lambda n: os.path.join(os.sep, "elsewhere", n)
+        assert f': "{sys.executable}" -m pip install' in _run("absent")[2]   # python3 은 다른 파이썬 = 거기 깔아도 엔진은 못 본다
+    finally:
+        cli.shutil.which = keep
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

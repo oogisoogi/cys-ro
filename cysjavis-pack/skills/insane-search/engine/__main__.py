@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 
 if __package__:
@@ -119,8 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     if (not result.ok and (result.dep_signals.get("curl_cffi") or {}).get("avail") == "absent"
             and any(a.executor == "curl_cffi" for a in result.trace)):
         user = "" if sys.prefix != sys.base_prefix else " --user"
+        # 엔진을 돌린 바로 그 파이썬에 깔아야 엔진이 본다 — PATH 의 python3 이 다른 파이썬이면 경로로 적는다.
+        py = "python3" if shutil.which("python3") == sys.executable else f'"{sys.executable}"'
         print("[engine] curl_cffi 가 없어 가져오지 못했습니다. 사용자가 설치를 원하면: "
-              f'python3 -m pip install{user} -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml', file=sys.stderr)
+              f'{py} -m pip install{user} -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml', file=sys.stderr)
 
     if args.json:
         payload = result.to_dict()

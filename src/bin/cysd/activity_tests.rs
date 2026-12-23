@@ -1346,6 +1346,21 @@ fn claude_2_1_356_footer_quoted_above_the_composer_is_body_text() {
     }
 }
 
+/// ★(1.1.24 · TICKET=cysr-1124-merge-1223 · codex F3) the transcript view has no composer, so an answer quoting the new footers there
+/// must be told apart by the bottom row (`Showing detailed transcript …`): a dialog's footer is always the last written row.
+#[test]
+fn claude_2_1_356_footer_quoted_in_the_transcript_view_is_not_a_dialog() {
+    for hint in ["  ↑/↓ to navigate · enter to select · esc to cancel", "  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"] {
+        let view = frame_of(
+            &[(3, "● 질문 창의 안내:"), (4, "  ❯ 1. Red"), (5, hint), (6, ""), (7, "  Showing detailed transcript · ctrl+o to toggle"), (8, "")],
+            (7, 0),
+            "✳ Claude Code",
+        );
+        let got = prod(Family::Claude, &view, 120);
+        assert!(!matches!(got, Sample::Decision(_)), "{hint}: {got:?}");
+    }
+}
+
 /// U4-1 on the real grammar: a working title over a frame whose composer is mid-redraw (rule row not yet
 /// painted) is an incomplete frame — transient, not a contradiction.
 #[test]

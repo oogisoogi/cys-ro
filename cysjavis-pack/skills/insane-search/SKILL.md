@@ -249,7 +249,7 @@ result = fetch(
 SSRF-safe redirect 기본값이 추가됐다. 첫 줄은 확인이고, 둘째 줄은 **사용자가 설치를 원할 때만** 쓰는 명령이다:
 ```bash
 python3 -c "import curl_cffi,bs4,yaml; v=curl_cffi.__version__.split('.'); assert (int(v[0]),int(v[1]))>=(0,15)"
-python3 -m pip install --user -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml
+python3 -m pip install --user -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml   # 가상환경이면 --user 를 뺀다
 ```
 
 Playwright 로컬 경로는 Node가 필요하다. 이것도 사용자가 설치를 원할 때만:

@@ -1335,6 +1335,17 @@ fn claude_2_1_356_panels_are_waiting_for_input() {
     assert_eq!(prod(Family::Claude, &quoted, 120), Sample::Idle);
 }
 
+/// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R item 3) an answer whose last rows are the new footers verbatim, right above an intact composer:
+/// idle stays idle and a working seat stays working (it was `Decision` / `Conflict`).
+#[test]
+fn claude_2_1_356_footer_quoted_above_the_composer_is_body_text() {
+    for hint in ["  ↑/↓ to navigate · enter to select · esc to cancel", "  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"] {
+        let rows = |title: &str| frame_of(&[(4, "● 질문 창의 안내:"), (5, hint), (6, RULE), (7, "❯"), (8, RULE)], (7, 2), title);
+        assert_eq!(prod(Family::Claude, &rows("✳ Claude Code"), 120), Sample::Idle, "{hint}");
+        assert!(matches!(prod(Family::Claude, &rows("◐ Claude Code"), 120), Sample::Active { .. }), "{hint}");
+    }
+}
+
 /// U4-1 on the real grammar: a working title over a frame whose composer is mid-redraw (rule row not yet
 /// painted) is an incomplete frame — transient, not a contradiction.
 #[test]

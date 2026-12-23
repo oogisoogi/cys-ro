@@ -335,9 +335,13 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 처분 1·2 · 의식적 재핀 · handlers 443d447d… → 6b6ddfcce3327db0…) send_key 의 「보류된 글 + 창」 갈래만 바뀜(큐로 한 번 · 순환 글은
   //     미배달로 끝냄). surface.send_text 갈래와 앱 글쇠 길은 그대로.
   //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 92b93327dedb81f1…) = 바로 위 두 묶음의 합 · 손으로 고친 줄 0 · send_text·send_key 갈래 = 관문 묶음과 글자 같음(tools/armcmp.py).
+  //   · ★1.1.25(TICKET=cysr-1125-permfix-1224 · 의식적 재핀) handlers.rs = `"usage.register" => {` 갈래에서 `/clear` 때 승인 방식을 새 대화로 넘김 ·
+  //     `"system.topology" => {` 응답에 `permission_modes` 칸 + 시험 둘 · state.rs = Daemon 에 그 값을 두는 칸 하나 —
+  //     `"surface.send_text" => {`(58,454자)·`"surface.send_key" => {`(32,475자) 갈래 = a364f8978 과 바이트 같음 → 사람 쓰기 길 무접촉.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → bfe350e449b5a9fe… · state → b7beeb5d08213e1a…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "92b93327dedb81f1054dfd94086661a13c529bf945975ffc5b1c2dab122150b4",
-    "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
+    "src/bin/cysd/handlers.rs": "bfe350e449b5a9fe75b464348ad8e8492662c0c6fa3c98df1cd6de53b2ef3bfb",
+    "src/bin/cysd/state.rs": "b7beeb5d08213e1a7cae1143711bd5deb61d629718870803d2bd9b5867d6c64f",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

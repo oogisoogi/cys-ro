@@ -4861,6 +4861,9 @@ pub struct Daemon {
     /// (E-c) idempotencyKey → (surface_id, epoch초). 클라이언트 재시도가 같은 key면 기존 surface
     /// 재반환(추가 spawn 0). TTL(CREATE_IDEM_TTL_SECS) 만료 엔트리는 조회 시 lazy 제거.
     pub create_idem: Mutex<HashMap<String, (u64, f64)>>,
+    /// ★1.1.25(TICKET=cysr-1125-permfix-1224) 대화 번호 → 승인 방식. 대화 기록에 방식 줄이 아직 없는 동안(`/clear` 뒤 첫 말 앞)의 값이다.
+    /// 좌석이 아니라 대화에 묶어 역할 넘김·좌석 재사용에서 남의 값이 묻지 않는다. 영속 = topology 의 `permission_mode` 칸. 말단 락.
+    pub permission_modes: Mutex<HashMap<String, String>>,
     /// ★D7⑵ — 역할 이름 → 주차된 미배달 큐(`ParkedQueue`). 역할 좌석이 승계를 받기 전에 스스로
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
@@ -7360,6 +7363,7 @@ impl Daemon {
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
+            permission_modes: Mutex::new(HashMap::new()),
             parked_queues: Mutex::new(HashMap::new()),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),

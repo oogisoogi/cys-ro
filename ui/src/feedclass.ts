@@ -31,7 +31,10 @@
 //   같이 고쳐야 한다(샷건 서저리). import 로 단일화.
 import { TEAM_CREATE_KIND } from "./teamproposal";
 
-export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "standard";
+/** (TICKET=cysr-1125-seamfix-1224) 데몬이 마스터 자신의 확인 창을 사람에게 알리는 한 줄(governance.rs MASTER_WINDOW_FEED_KIND) — 답은 그 창에서만 하므로 누르는 단추가 없고, 창이 닫히면 데몬이 걷는다. */
+export const MASTER_WINDOW_KIND = "master-window";
+
+export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "master-window" | "standard";
 
 export function classifyPendingFeed(i: {
   kind: string;
@@ -43,6 +46,7 @@ export function classifyPendingFeed(i: {
   // 순서가 안전 방향이다(오판이 Allow 를 살리는 쪽으로 나지 않게).
   if (i.kind === "cycle-verify") return "cycle-verify";
   if (i.kind === TEAM_CREATE_KIND) return "team-create";
+  if (i.kind === MASTER_WINDOW_KIND && (i.daemon_issued ?? i.request_id.startsWith("daemon-"))) return "master-window";
   if (i.kind === "approval" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")))
     return "daemon-detected";
   return "standard";
@@ -86,7 +90,7 @@ export const FEED_TOAST_NOTICE_TITLE = "ℹ 알림";
 export const FEED_TOAST_APPROVAL_TITLE = "📥 승인 요청";
 
 export function feedCreatedToastTitle(kind: unknown): string {
-  return isNoticeFeedKind(kind) ? FEED_TOAST_NOTICE_TITLE : FEED_TOAST_APPROVAL_TITLE;
+  return isNoticeFeedKind(kind) || kind === MASTER_WINDOW_KIND ? FEED_TOAST_NOTICE_TITLE : FEED_TOAST_APPROVAL_TITLE;
 }
 
 // ═════════ 0.14.44 C2·C3 — 부서 항목 · 끝난 좌석 표지 · 정보성 알림 「확인」 ═════════

@@ -318,3 +318,50 @@ fn modaltail_answer_gate_sees_the_auto_check_window() {
     show_sized(&t, 40, 120, include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt"));
     assert!(!crate::governance::seat_dialog_visible(&fx.daemon, &t), "닫힌 뒤의 화면을 창으로 본다");
 }
+
+/// ★(TICKET=cysr-1125-seamfix-1224 · 고침 3) 그 창이 **마스터 자신**에게 뜨면 깨울 마스터가 없다 — 사람에게 보이는 알림을 하나 낸다: 같은 창에 한 번 · 자기 큐에는 안 넣음 ·
+/// 창이 닫히거나 좌석이 끝나면 걷힘 · 사람이 치웠으면 그 창에는 다시 안 냄 · 승인 카드(허용 단추)는 여전히 없음. 워커의 창은 종전대로 마스터를 깨우고 이 알림은 없다.
+#[test]
+fn modaltail_auto_check_on_the_master_itself_tells_the_person_once() {
+    let fx = fx("modaltail-auto-self");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    let m = agent_pane_settled(&fx, "master", P + 3560);
+    // 같은 글 억제(5분)는 프로세스 전역이다 — 워커 번호가 이웃 시험(2 · 8 · 9번)과 같으면 그쪽 알림이 억제된다. 번호를 비켜 둔다.
+    fx.daemon.next_id.fetch_max(3560, std::sync::atomic::Ordering::SeqCst);
+    let w = agent_pane_settled(&fx, "worker-1", P + 3561);
+    let mut debounce = std::collections::HashMap::new();
+    let dismissed = include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt");
+    let screen = |name: &str| WINDOWS.iter().find(|x| x.0 == name).map_or((40, 120, dismissed), |x| (x.1, x.2, x.3));
+    let mut scan = |t: &Arc<Surface>, name: &str| {
+        let (rows, cols, text) = screen(name);
+        show_sized(t, rows, cols, text);
+        crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+        let items = fx.daemon.feed_items.lock().unwrap();
+        let mine: Vec<_> = items.iter().filter(|i| i.kind == "master-window").collect();
+        (mine.iter().filter(|i| i.status == "pending" && i.surface_id == Some(m.id)).count(), mine.len())
+    };
+    let queued = || m.pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("자동 모드 확인 창")).count();
+    assert_eq!(scan(&m, "auto_check_120x40"), (1, 1), "마스터 자신의 창 = 알림 하나");
+    assert_eq!(scan(&m, "auto_check_120x12"), (1, 1), "같은 창에 한 번");
+    assert_eq!(queued(), 0, "자기 입력칸으로 가는 글은 없다");
+    assert!(fx.daemon.pending_daemon_approvals(m.id).is_empty(), "허용 단추가 달린 카드는 없다");
+    {
+        let items = fx.daemon.feed_items.lock().unwrap();
+        let i = items.iter().find(|i| i.kind == "master-window").unwrap();
+        assert!(i.title.contains("마스터 창에 확인할 것이 떠 있") && i.body.contains("마스터 창을 봐 주세요"), "비전문가 말: {} / {}", i.title, i.body);
+        assert!(!["surface", "send-key", "read-screen", "데몬", "좌석"].iter().any(|x| format!("{}{}", i.title, i.body).contains(x)), "내부 말: {} / {}", i.title, i.body);
+    }
+    assert_eq!(scan(&m, "dismissed"), (0, 1), "창이 닫히면 걷힌다");
+    assert_eq!(scan(&m, "auto_check_120x40"), (1, 2), "다시 뜬 창은 새 알림");
+    let rid = fx.daemon.feed_items.lock().unwrap().iter().find(|i| i.kind == "master-window" && i.status == "pending").unwrap().request_id.clone();
+    fx.daemon.resolve_feed_item(&rid, "dismissed");
+    assert_eq!(scan(&m, "auto_check_120x40"), (0, 2), "사람이 치운 창에 다시 내지 않는다");
+    assert_eq!(scan(&m, "dismissed"), (0, 2));
+    assert_eq!(scan(&w, "auto_check_120x40"), (0, 2), "워커의 창에는 이 알림이 없다");
+    assert_eq!(queued(), 1, "워커의 창은 종전대로 마스터를 깨운다");
+    assert_eq!(scan(&w, "dismissed"), (0, 2));
+    assert_eq!(scan(&m, "auto_check_120x40"), (1, 3));
+    m.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(scan(&w, "dismissed"), (0, 3), "좌석이 끝나면 걷힌다");
+}

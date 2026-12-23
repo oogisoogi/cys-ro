@@ -6,7 +6,7 @@
 // ★이 파일은 **보이는 것**만 고른다: 요청 올리기·기다리기·이력·단추의 길은 안 바꾼다(692 승인 관문 설계와 겹치지 않음).
 // ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
 import { ABSENT_GRACE_MS, DEADMAN_MAX_AGE_MS, deadmanRevived, itemStall, masterSilenced, type FeedApproval, type StallInput } from "./views/judge/confirms";
-import { isNoticeFeedKind } from "./feedclass";
+import { MASTER_WINDOW_KIND, isNoticeFeedKind } from "./feedclass";
 
 export interface FeedRow {
   request_id: string;
@@ -56,6 +56,7 @@ const leadSid = (o: MasterObs | null): number | null => (o && typeof o.masterSid
 export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: MasterObs | null = null): FeedReason | null {
   if (i.status !== "pending") return null;
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
+  if (i.kind === MASTER_WINDOW_KIND) return "master_window"; // 데몬이 그 데몬의 마스터 자신의 창에만 낸다(카드가 없는 창이라 위 승인·첫 실행 카드와 겹치지 않는다)
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   const isWindow = WINDOW_KINDS.includes(i.kind);

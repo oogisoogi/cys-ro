@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, deptOff, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
 import { ABSENT_GRACE_MS, CONFIRM_STALL_MS } from "./views/judge/confirms";
+import { FEED_TOAST_NOTICE_TITLE, classifyPendingFeed, feedCreatedToastTitle, isConfirmableNotice } from "./feedclass";
 
 const T = 1_800_000_000_000;
 let n = 0;
@@ -74,6 +75,33 @@ describe("부서장 자신의 창", () => {
     const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
     for (const s of ["else deptWatchOf(sock!).observe(r, Date.now())", "splitFeed(d.items, stall, false, deptLead(d.socket))", "splitFeed(x.items, stall, x.dept === null, deptLead(x.socket))"]) expect([s, src.includes(s)]).toEqual([s, true]);
     expect(src.match(/invoke\("org_status"/g)?.length).toBe(ORG_STATUS_CALLS);
+  });
+});
+
+// (TICKET=cysr-1125-seamfix-1224 · 고침 3) 데몬이 마스터 자신의 자동 모드 확인 창을 사람에게 알리는 한 줄 — 알리기만 하고 누르는 단추는 없다.
+describe("「마스터 창에 확인할 것이 떠 있습니다」", () => {
+  test("본부 · 부서 모두 비상으로 보이고 배지에 하나로 센다 · 걷히면 사라진다", () => {
+    for (const [hq, l] of [[true, null], [false, leadObs(org({ surface_id: 2 }))], [false, null]] as const) {
+      const s = splitFeed([row("master-window", { surface_id: hq ? 5 : 2 })], alive(), hq, l);
+      expect([s.shown.length, s.emergencies, s.hidden]).toEqual([1, 1, 0]);
+      expect(splitFeed([row("master-window", { status: "resolved" })], alive(), hq, l).shown).toHaveLength(0);
+    }
+  });
+  test("승인 요청이 아니다 — 알림 제목 · 팔레트의 승인 대상 아님 · 단추 0", () => {
+    expect(feedCreatedToastTitle("master-window")).toBe(FEED_TOAST_NOTICE_TITLE);
+    const item = { kind: "master-window", request_id: "daemon-1", daemon_issued: true, waiter: false };
+    expect(classifyPendingFeed(item)).toBe("master-window");
+    expect(isConfirmableNotice(item)).toBe(false);
+    const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    const at = src.indexOf('classifyPendingFeed(item) === "master-window"');
+    expect(at).toBeGreaterThan(0);
+    const arm = src.slice(at, src.indexOf("} else if", at));
+    for (const s of ["createElement", "addEventListener", "invoke("]) expect([s, arm.includes(s)]).toEqual([s, false]);
+    expect(at).toBeLessThan(src.indexOf('["Allow", "allow", "allow"]'));
+  });
+  test("데몬이 내는 종류 이름과 짝이 맞는다", () => {
+    const rs = readFileSync(new URL("../../src/bin/cysd/governance.rs", import.meta.url), "utf8");
+    expect(rs).toContain('const MASTER_WINDOW_FEED_KIND: &str = "master-window";');
   });
 });
 

@@ -8459,6 +8459,8 @@ async function refreshFeed() {
       wireFeedDismiss(dismiss, item.request_id, sock);
       actions.append(dismiss);
       el.append(note, actions);
+    } else if (item.status === "pending" && classifyPendingFeed(item) === "master-window") {
+      // (TICKET=cysr-1125-seamfix-1224) 마스터 자신의 확인 창 알림 = 글만. 답은 그 창에서만 할 수 있어 여기 단추를 두면 누른 사람이 답한 줄 안다. 창이 닫히면 데몬이 걷는다.
     } else if (item.status === "pending" && sock && isHeadOnlyProcedureKind(item.kind)) {
       // ★0.14.44 C2 — 본부 전용 절차가 붙은 두 종류(팀 만들기 제안 · CEO 승격 요청)가 부서 소켓에서 보이면 Allow 를 두지 않고 「그 부서로 이동」만.
       const note = document.createElement("div");

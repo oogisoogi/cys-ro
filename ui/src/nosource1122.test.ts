@@ -20,35 +20,36 @@ const acct = (id: string, o: { dead?: boolean; err?: string | null; omit?: boole
   ...(o.omit ? {} : { source_error: o.err ?? null }),
 });
 
-describe("D⑥ 상황판 「원천 없음」", () => {
+describe("D⑥ 상황판 — 맥 밖에서 지난 숫자만 남은 계정", () => {
   test("약속 코드 이름", () => expect(NO_SOURCE_CODE).toBe("oauth_no_source"));
-  test("① 코드 있음 + 숫자 없음(죽은 창) = 「원천 없음」 · 흐림 · 툴팁에 까닭(속말은 툴팁에만)", () => {
+  // (master#1e466da4 · 12-24) 종전 「원천 없음」 · 「맥 키체인에서만 읽습니다」 는 사실이 아니었다 — 클로드가 답하면 새 숫자가 들어온다.
+  test("① 코드 있음 + 숫자 없음(죽은 창) = 「— · 오래됨」 · 흐림 · 툴팁이 어떻게 새 숫자가 되는지 말한다", () => {
     const [a] = accountLimitRows([acct("a1", { dead: true, err: NO_SOURCE_CODE }), acct("a2")], now);
-    expect(a.line).toBe("원천 없음");
+    expect(a.line).toBe("— · 오래됨");
+    expect([a.week, a.weekOld]).toEqual(["—", true]);
     expect(a.stale).toBe(true);
-    expect(a.title).toContain("이 컴퓨터에서는 사용량을 읽어 올 곳이 없어요");
-    expect(a.title).toContain("키체인");
-    expect(a.line.includes("키체인")).toBe(false);
+    expect(a.title).toContain("클로드가 한 번 답하면 새 숫자로 바뀌어요");
+    expect(/맥|키체인|원천/.test(a.line + a.week + a.title)).toBe(false);
   });
   test("② 코드 없음 + 죽은 창 = 지금 그대로 「— · 오래됨」(필드 없음 · null 둘 다)", () => {
     for (const o of [{ dead: true, omit: true }, { dead: true, err: null }]) {
       const [a] = accountLimitRows([acct("a1", o), acct("a2")], now);
       expect(a.line).toBe("— · 오래됨");
-      expect(a.title.includes("읽어 올 곳이 없어요")).toBe(false);
+      expect(a.title.includes("한 번 답하면")).toBe(false);
     }
   });
-  test("③ 값 있음 + 코드 있음 = 값이 이김(숫자 그대로 · 「원천 없음」 0)", () => {
+  test("③ 값 있음 + 코드 있음 = 값이 이김(숫자 그대로 · 지난 숫자 말 0)", () => {
     const [a] = accountLimitRows([acct("a1", { err: NO_SOURCE_CODE }), acct("a2")], now);
     expect(a.line).toBe("44% · 금 06:00");
-    expect(a.title.includes("읽어 올 곳이 없어요")).toBe(false);
+    expect(a.title.includes("한 번 답하면")).toBe(false);
   });
   test("③-2 오래됐지만 숫자 있음 + 코드 = 값이 이김(「44% · 오래됨」)", () => {
     const [a] = accountLimitRows([acct("a1", { err: NO_SOURCE_CODE, age: 3 * 3600 }), acct("a2")], now);
     expect(a.line).toBe("44% · 오래됨");
-    expect(a.title.includes("읽어 올 곳이 없어요")).toBe(false);
+    expect(a.title.includes("한 번 답하면")).toBe(false);
   });
   test("계정 하나(한 줄 길 chatLimitRows · limitLine)도 같은 판정", () => {
-    expect(chatLimitRows([acct("a1", { dead: true, err: NO_SOURCE_CODE })], now)[0].line).toBe("원천 없음");
+    expect(chatLimitRows([acct("a1", { dead: true, err: NO_SOURCE_CODE })], now)[0].line).toBe("— · 오래됨");
     expect(chatLimitRows([acct("a1", { dead: true, omit: true })], now)[0].line).toBe("— · 오래됨");
     expect(chatLimitRows([acct("a1", { err: NO_SOURCE_CODE })], now)[0].line).toBe("44% · 금 06:00 초기화");
   });
@@ -62,8 +63,10 @@ describe("D⑥ 상황판 「원천 없음」", () => {
 describe("D⑥ 사용량 칸(usagebar) 사유 1줄", () => {
   test("관측 전 계정 + 코드 = 탓하지 않는 짧은 말 · 자세한 말에 까닭", () => {
     const s = unobservedStatus({ provider: "claude", account_id: "a", label: "", rate: [], updated_at: null, source_error: NO_SOURCE_CODE } as never);
-    expect(s.text).toBe("관측 실패 · 이 컴퓨터엔 사용량 원천 없음");
-    expect(s.detail).toContain("맥(키체인)에서만");
+    // (master#6e531609 · 12-24) 「맥에서만 읽습니다」 는 사실이 아니었다 — 클로드가 답하면 상태줄 값이 들어온다. 고장이 아니므로 「관측 실패」 도 코드도 적지 않는다.
+    expect(s.text).toBe("클로드가 한 번 답하면 숫자가 채워져요");
+    expect(s.detail).toContain("클로드가 한 번 답하면");
+    expect(/맥|키체인|원천|관측|oauth/.test(s.text + s.detail)).toBe(false);
   });
 });
 

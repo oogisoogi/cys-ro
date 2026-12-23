@@ -445,14 +445,19 @@ pub enum FocusPlan {
 /// 왜 맨 아래인가: 창이 떠 있는 동안 꼬리는 화면의 마지막 글 줄이다(claude 2.1.356 실제 창 13장 · 상태줄을 켜도 아래에 줄이
 /// 안 붙는다). 그 글을 설명한 **답 본문**은 아래에 입력창·상태줄이 있어 걸리지 않는다 — 마커를 몰라도 성립하므로
 /// codex·agy 좌석과 마커 없는 판독(`readiness::modal_signature` · 주입 가드)도 같은 규칙으로 갈린다.
+/// 예외 하나(2.1.357 실측 · TICKET=cysr-1125-modal-tail-1223): 10행 이하 좌석의 신뢰 창은 꼬리 아래에 `Trusting: <경로>` 한 줄을 붙인다 — 그 줄은 꼬리에 딸린 것으로 센다.
 pub fn bottom_hint(screen: &str, wants: &[&str]) -> Option<usize> {
-    let rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
-    (1..=2).find(|&n| {
-        rows.len() >= n && {
-            let line = rows[rows.len() - n..].join(" ");
-            wants.iter().all(|w| line.split('·').any(|c| normalize(c).eq_ignore_ascii_case(&normalize(w))))
-        }
-    })
+    let mut rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    let below = usize::from(rows.last().is_some_and(|r| r.starts_with("Trusting: ")));
+    rows.truncate(rows.len() - below);
+    (1..=2)
+        .find(|&n| {
+            rows.len() >= n && {
+                let line = rows[rows.len() - n..].join(" ");
+                wants.iter().all(|w| line.split('·').any(|c| normalize(c).eq_ignore_ascii_case(&normalize(w))))
+            }
+        })
+        .map(|n| n + below)
 }
 
 /// 공백을 1칸으로 접는다(줄바꿈·들여쓰기 흡수).

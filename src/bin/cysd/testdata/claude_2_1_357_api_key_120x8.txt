@@ -1,0 +1,7 @@
+  ANTHROPIC_API_KEY: sk-ant-...00000000000000000000
+
+  Do you want to use this API key?
+
+  ❯ No (recommended)
+
+  enter to confirm · esc to cancel

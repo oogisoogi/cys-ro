@@ -1,0 +1,8 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color?
+  ❯ 1. Red
+       warm
+  +2 more options
+  ↑/↓ to navigate · enter to select · esc to cancel

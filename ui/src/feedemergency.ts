@@ -1,0 +1,129 @@
+// (TICKET=cysr-1125-owner-asks-1223 ㉮) 승인 창(Control Center 「승인 Feed」)은 비상 통로 — 무엇을 띄울지의 순수 판정.
+//
+// 말씀(박사님 10-31) 「대부분은 마스터가 처리하는 것이니 마스터 손이 닿을 수 없는 것만 띄운다. 처리가 끝난 것도 띄우지 않는다.」
+//   · 「사람 손 필요는 마스터를 통해」 — 마스터가 살아 있으면 마스터가 대화로 여쭙는다. 그래서 이 창은 비어 있는 것이 정상이다.
+// ★「마스터가 답할 수 없다」 의 판정은 새로 만들지 않는다 — 대화 화면이 쓰는 judge/confirms.ts(itemStall · masterSilenced)를 그대로 부른다.
+// ★이 파일은 **보이는 것**만 고른다: 요청 올리기·기다리기·이력·단추의 길은 안 바꾼다(692 승인 관문 설계와 겹치지 않음).
+// ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
+import { deadmanRevived, itemStall, type FeedApproval, type StallInput } from "./views/judge/confirms";
+import { isNoticeFeedKind } from "./feedclass";
+
+export interface FeedRow {
+  request_id: string;
+  kind: string;
+  surface_id: number | null;
+  status: string;
+  /** 데몬 epoch 초 */
+  created_at?: number;
+}
+
+/** master_window = 마스터 자신의 창이 멈춤 · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
+export type FeedReason = "master_window" | "master_silent" | "app_only";
+
+/** 앱의 「허용」 만 실제 일을 하는 종류 — `feed reply` 로는 승격되지 않는다(main.ts approve_ceo_promotion). */
+const APP_ONLY_KINDS: readonly string[] = ["ceo-promote-request"];
+/** 그 좌석의 화면이 사람 답을 기다리는 종류. */
+const WINDOW_KINDS: readonly string[] = ["approval", "first_run_gate"];
+
+/** 이 항목을 비상 창에 띄우는 까닭(없으면 null = 안 띄움). hq = 본부 데몬의 항목인가(좌석 번호는 데몬마다 따로다). */
+export function feedReason(i: FeedRow, stall: StallInput, hq: boolean): FeedReason | null {
+  if (i.status !== "pending") return null;
+  if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
+  if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
+  if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
+  if (hq && WINDOW_KINDS.includes(i.kind) && typeof stall.masterSid === "number" && i.surface_id === stall.masterSid) return "master_window";
+  // screen = true: 「좌석이 직접 올린 요청에는 직접 단추를 안 둔다」 는 대화 화면의 단추 규칙이라 여기(보일지 말지)에는 걸지 않는다.
+  const a: FeedApproval = { request_id: i.request_id, surface_id: i.surface_id ?? -1, created_at: i.created_at ?? stall.now / 1000, body: "", excerpt: "", command: "", readonly: null, truncated: false, screen: true, fingerprint: null };
+  return itemStall(stall, a) !== null ? "master_silent" : null;
+}
+
+export interface FeedSplit<T> {
+  shown: T[];
+  /** 배지 숫자 = 비상만(앱에서만 되는 일은 안 센다) */
+  emergencies: number;
+  /** 안 띄운 **대기 중** 건수(끝난 것은 안 센다) */
+  hidden: number;
+  /** 마스터 상태를 아는가 */
+  known: boolean;
+}
+
+export function splitFeed<T extends FeedRow>(items: readonly T[], stall: StallInput, hq: boolean): FeedSplit<T> {
+  const out: FeedSplit<T> = { shown: [], emergencies: 0, hidden: 0, known: stall.masterSid !== undefined };
+  for (const i of items) {
+    const why = feedReason(i, stall, hq);
+    if (why !== null) {
+      out.shown.push(i);
+      if (why !== "app_only") out.emergencies++;
+    } else if (i.status === "pending") out.hidden++;
+  }
+  return out;
+}
+
+/** 마지막 관측이 이보다 오래되면 모름(좌석 조회 = 10초 고리 · 여섯 번 놓침). */
+export const OBS_MAX_AGE_MS = 60_000;
+
+/** 본부 마스터 관측 장부 — 재료는 이미 도는 조회(refreshSidebarStatus 의 org_status)와 데몬 사건뿐(새 조회 0). */
+export class MasterWatch {
+  private sid: number | null | undefined = undefined;
+  private alive: boolean | null = null;
+  private idle: number | null = null;
+  private at = -Infinity;
+  private absentSince: number | null = null;
+  private deadman: { at: number; sid: number | null } | null = null;
+  private stalled = new Set<string>();
+
+  observe(org: unknown, now: number): void {
+    const rows = (org as { surfaces?: unknown } | null)?.surfaces;
+    if (!Array.isArray(rows)) return; // 꼴이 틀림 = 못 봄(직전 값 · 오래되면 모름)
+    const ms = rows
+      .filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.role === "master" && r.exited !== true && typeof r.surface_id === "number")
+      .sort((a, b) => (a.surface_id as number) - (b.surface_id as number));
+    if (now - this.at > OBS_MAX_AGE_MS) this.absentSince = null; // 관측이 끊겼던 동안은 「이어진 없음」 으로 세지 않는다
+    const m = ms[0];
+    this.sid = m ? (m.surface_id as number) : null;
+    this.alive = m && typeof m.agent_alive === "boolean" ? m.agent_alive : null;
+    this.idle = m && typeof m.idle_secs === "number" && Number.isFinite(m.idle_secs) ? m.idle_secs : null;
+    this.at = now;
+    const absent = this.sid === null || this.alive === false;
+    this.absentSince = absent ? (this.absentSince ?? now) : null;
+    if (this.deadman && deadmanRevived(this.input(now))) this.deadman = null; // 걸쇠 — 살아난 것을 한 번 보면 지운다
+  }
+
+  onDeadman(sid: unknown, now: number): void {
+    this.deadman = { at: now, sid: typeof sid === "number" ? sid : null };
+  }
+
+  onStalled(requestId: unknown): void {
+    if (typeof requestId !== "string" || !requestId) return;
+    this.stalled.add(requestId);
+    if (this.stalled.size > 200) this.stalled.delete(this.stalled.values().next().value as string);
+  }
+
+  input(now: number): StallInput {
+    const known = now - this.at <= OBS_MAX_AGE_MS;
+    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled };
+  }
+}
+
+export const FEED_NOTE = "이 창은 비상 통로입니다. 평소에는 마스터가 알아서 처리하므로 비어 있습니다. 마스터가 멈췄거나 대답이 없을 때만 여기에 나타납니다. 숫자가 보이면 비상이니 눌러서 확인해 주세요.";
+export const FEED_NOTE_ALL = "노드·CSO·워커가 올린 승인 요청을 검토하고 Allow/Deny 합니다. 대기 건수는 상단 Control Center 버튼과 이 탭에 표시됩니다.";
+export const SHOW_ALL_LABEL = "모두 보기";
+export const SHOW_EMERGENCY_LABEL = "비상만 보기";
+
+export function emptyFeedText(known: boolean): string {
+  return known ? "지금은 비상이 없습니다." : "마스터 상태를 아직 확인하지 못했습니다 — 자동으로 다시 확인합니다.";
+}
+
+export function hiddenLine(hidden: number): string | null {
+  return hidden > 0 ? `마스터가 맡은 요청 ${hidden}건은 여기 띄우지 않았습니다.` : null;
+}
+
+/** 되돌리는 손잡이 — 이 값이 정확히 "1" 이면 1.1.24 의 목록·배지 그대로. */
+export const FEED_ALL_KEY = "cys-feed-all";
+export function feedEmergencyOnly(get: (k: string) => string | null): boolean {
+  try {
+    return get(FEED_ALL_KEY) !== "1";
+  } catch {
+    return true;
+  }
+}

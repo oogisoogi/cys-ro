@@ -1,0 +1,122 @@
+// (TICKET=cysr-1125-owner-asks-1223 ㉮) 승인 창 = 비상만 — 박사님 10-31 「마스터 손이 닿을 수 없는 것만 띄운다. 처리가 끝난 것도 띄우지 않는다.」
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, splitFeed, type FeedRow } from "./feedemergency";
+import { ABSENT_GRACE_MS, CONFIRM_STALL_MS } from "./views/judge/confirms";
+
+const T = 1_800_000_000_000;
+let n = 0;
+const row = (kind: string, o: Partial<FeedRow> = {}): FeedRow => ({ request_id: `r${++n}`, kind, surface_id: 7, status: "pending", created_at: T / 1000 - 10, ...o });
+const org = (o: Record<string, unknown> = {}) => ({ surfaces: [{ surface_id: 5, role: "master", exited: false, agent_alive: true, idle_secs: 2, ...o }, { surface_id: 7, role: "worker", exited: false, agent_alive: true, idle_secs: 900 }] });
+const alive = (idle = 2) => {
+  const w = new MasterWatch();
+  w.observe(org({ idle_secs: idle }), T);
+  return w.input(T);
+};
+const DECISIONS = ["approval", "permission", "question", "first_run_gate", "learn_proposal", "mission-set", "처음 보는 종류"];
+const NOTICES = ["warn", "error", "hook-missing", "formation", "formation-complete", "ceo-notice"];
+
+describe("마스터가 살아 있을 때 — 비어 있다", () => {
+  test("결정 요청·알림·순환 검증·끝난 것 = 안 띄움", () => {
+    for (const k of [...DECISIONS, ...NOTICES, "bootstrap-fail", "cycle-verify"]) expect([k, feedReason(row(k), alive(), true)]).toEqual([k, null]);
+  });
+  test("마스터 자신의 창이 멈춤 = 띄움(마스터는 자기 창에 답할 수 없다) · 부서의 같은 번호 좌석은 아님", () => {
+    for (const k of ["approval", "first_run_gate"]) {
+      expect(feedReason(row(k, { surface_id: 5 }), alive(), true)).toBe("master_window");
+      expect(feedReason(row(k, { surface_id: 5 }), alive(), false)).toBeNull();
+    }
+    expect(feedReason(row("warn", { surface_id: 5 }), alive(), true)).toBeNull();
+  });
+  test("부서장 승격 = 앱에서만 되므로 띄우되 비상으로 세지 않는다", () => {
+    const s = splitFeed([row("ceo-promote-request"), row("approval")], alive(), true);
+    expect(s.shown).toHaveLength(1);
+    expect([s.emergencies, s.hidden]).toEqual([0, 1]);
+  });
+});
+
+describe("마스터가 답할 수 없을 때", () => {
+  const cases: [string, () => ReturnType<MasterWatch["input"]>][] = [
+    ["좌석 없음(30초 넘게)", () => { const w = new MasterWatch(); w.observe({ surfaces: [] }, T - ABSENT_GRACE_MS); w.observe({ surfaces: [] }, T); return w.input(T); }],
+    ["꺼짐 확정(30초 넘게)", () => { const w = new MasterWatch(); w.observe(org({ agent_alive: false }), T - ABSENT_GRACE_MS); w.observe(org({ agent_alive: false }), T); return w.input(T); }],
+    ["데몬이 무응답을 알림", () => { const w = new MasterWatch(); w.observe(org({ idle_secs: 400 }), T); w.onDeadman(5, T - 1_000); return w.input(T); }],
+  ];
+  for (const [name, mk] of cases) {
+    test(`${name} → 결정 요청 전부와 기동 실패를 띄움 · 알림·순환 검증은 그대로 안 띄움`, () => {
+      for (const k of [...DECISIONS, "bootstrap-fail"]) for (const hq of [true, false]) expect([k, feedReason(row(k), mk(), hq)]).toEqual([k, "master_silent"]);
+      for (const k of [...NOTICES, "cycle-verify"]) expect([k, feedReason(row(k), mk(), true)]).toEqual([k, null]);
+    });
+  }
+  test("30초가 안 된 없음(다시 켜는 중) = 아직 비상 아님", () => {
+    const w = new MasterWatch();
+    w.observe({ surfaces: [] }, T - ABSENT_GRACE_MS + 1);
+    expect(feedReason(row("approval"), w.input(T), true)).toBeNull();
+  });
+  test("무응답 = 생긴 지 5분 ∧ 마스터 소식 5분 없음 — 하나만이면 아님(바쁜 마스터를 멈춤으로 읽지 않음)", () => {
+    const old = { created_at: (T - CONFIRM_STALL_MS) / 1000 };
+    expect(feedReason(row("approval", old), alive(CONFIRM_STALL_MS / 1000), true)).toBe("master_silent");
+    expect(feedReason(row("approval", old), alive(10), true)).toBeNull();
+    expect(feedReason(row("approval"), alive(CONFIRM_STALL_MS / 1000), true)).toBeNull();
+  });
+  test("데몬이 그 요청이 방치됐다고 알림 → 그 요청만", () => {
+    const w = new MasterWatch();
+    w.observe(org(), T);
+    w.onStalled("r-x");
+    expect(feedReason(row("approval", { request_id: "r-x" }), w.input(T), true)).toBe("master_silent");
+    expect(feedReason(row("approval"), w.input(T), true)).toBeNull();
+  });
+  test("끝난 것은 비상이어도 안 띄움", () => {
+    for (const status of ["resolved", "expired", "timeout"]) expect(feedReason(row("approval", { status }), cases[0][1](), true)).toBeNull();
+  });
+  test("무응답 알림 뒤 마스터가 다시 움직이면 비상이 풀리고, 그 뒤 모름이 와도 되살아나지 않는다", () => {
+    const w = new MasterWatch();
+    w.onDeadman(5, T - 5_000);
+    w.observe(org({ idle_secs: 1 }), T);
+    expect(feedReason(row("approval"), w.input(T), true)).toBeNull();
+    w.observe(org({ agent_alive: null, idle_secs: 500 }), T + 1_000);
+    expect(feedReason(row("approval"), w.input(T + 1_000), true)).toBeNull();
+  });
+});
+
+describe("모름을 「비었다」 고 말하지 않는다", () => {
+  test("아직 못 봄 · 조회가 끊겨 오래됨 · 꼴이 틀림 = 모름", () => {
+    const w = new MasterWatch();
+    expect(splitFeed([row("approval")], w.input(T), true).known).toBe(false);
+    w.observe({ nope: 1 }, T);
+    expect(splitFeed([row("approval")], w.input(T), true).known).toBe(false);
+    w.observe(org(), T);
+    expect(splitFeed([], w.input(T), true).known).toBe(true);
+    expect(splitFeed([], w.input(T + OBS_MAX_AGE_MS + 1), true).known).toBe(false);
+  });
+  test("빈 창 글 — 알 때와 모를 때가 다르다", () => {
+    expect(emptyFeedText(true)).toContain("비상이 없");
+    expect(emptyFeedText(false)).toContain("확인하지 못");
+  });
+});
+
+describe("숨긴 것은 말한다(master#fc6b093d)", () => {
+  test("숨긴 수 = 대기 중인 것만(끝난 것은 안 셈) · 0이면 줄 없음", () => {
+    const s = splitFeed([row("warn"), row("approval"), row("approval", { status: "resolved" })], alive(), true);
+    expect(s.hidden).toBe(2);
+    expect(hiddenLine(2)).toContain("2건");
+    expect(hiddenLine(0)).toBeNull();
+  });
+});
+
+describe("설명문 · 끄기 · 배선", () => {
+  test("설명문 = 10-31 초안 그대로", () => {
+    expect(FEED_NOTE).toBe("이 창은 비상 통로입니다. 평소에는 마스터가 알아서 처리하므로 비어 있습니다. 마스터가 멈췄거나 대답이 없을 때만 여기에 나타납니다. 숫자가 보이면 비상이니 눌러서 확인해 주세요.");
+    expect(readFileSync(new URL("../index.html", import.meta.url), "utf8")).toContain(`<div class="cc-board-note" id="cc-feed-note">${FEED_NOTE}</div>`);
+    expect(FEED_NOTE_ALL).toContain("Allow/Deny");
+  });
+  test("끄는 값이 정확히 \"1\" 일 때만 옛 목록 · 저장소를 못 읽으면 비상만", () => {
+    expect(feedEmergencyOnly(() => null)).toBe(true);
+    expect(feedEmergencyOnly(() => "0")).toBe(true);
+    expect(feedEmergencyOnly(() => "1")).toBe(false);
+    expect(feedEmergencyOnly(() => { throw new Error("x"); })).toBe(true);
+  });
+  test("main.ts — 배지는 비상 수 · 목록은 거른 것 · 마스터 관측과 두 사건이 이어져 있다", () => {
+    const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    for (const s of ["updatePendingBadges(feedBadgeCount())", "const offSeatApprovals = feedOnlyEmergency() ? feedBadgeCount() :", "masterWatch.observe(r, Date.now())", "masterWatch.onDeadman(", "masterWatch.onStalled(", "splitFeed("]) expect([s, src.includes(s)]).toEqual([s, true]);
+    expect(src).not.toContain("updatePendingBadges(pendingApprovals)");
+  });
+});

@@ -275,6 +275,8 @@ export interface BoardPaintOpts {
   compact?: boolean;
   /** (1e) 좌석 밖 승인 요청 수(전 부서 feed.pending 합 − 좌석에 걸린 요청 · ◆ 막힘에 이미 든 것은 빼고) — 0 이면 그리지 않는다. */
   approvals?: number;
+  /** (1.1.25 ㉮) 비상만 셀 때의 도움말 — 없으면 종전 글 */
+  approvalsTitle?: string;
   onApprovals?: () => void;
   /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄(accountLimitRows) — **둘 이상일 때만** 계정마다 한 줄로 그린다(하나면 종전 한 줄 그대로). */
   accounts?: readonly AcctLimitRow[];
@@ -398,7 +400,7 @@ export function paintBoard(host: HTMLElement, c: BoardCounts, o: BoardPaintOpts)
     ap.className = "ws-board-approvals";
     // (master#ec9c8b30 ③) 낱말을 가른다 — 좌석 화면에 뜬 「승인 창」은 ◆ 막힘 수에 이미 들어 있다 · 여기는 좌석에 걸리지 않은 「승인 요청」만.
     ap.textContent = `승인 요청 ${o.approvals}`;
-    ap.title = "좌석 화면 밖의 승인 요청 — 누르면 승인 목록(Control Center 승인 Feed). 좌석 화면에 뜬 승인 창은 ◆ 막힘 수에 들어 있습니다.";
+    ap.title = o.approvalsTitle ?? "좌석 화면 밖의 승인 요청 — 누르면 승인 목록(Control Center 승인 Feed). 좌석 화면에 뜬 승인 창은 ◆ 막힘 수에 들어 있습니다.";
     ap.addEventListener("click", (e) => {
       e.stopPropagation();
       o.onApprovals?.();

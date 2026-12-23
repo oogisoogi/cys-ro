@@ -2531,8 +2531,11 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     (+82 B 씩 = 「관문 깃발을 켠 1.1.24 데몬(`CYS_CYCLE_GATE=1`)」 · 「관문 깃발 켬」 두 조건 구절만).
         #   ⑮ 2026-12-22 하향(1.1.24 · TICKET=cysr-1124-cdl4-1222 · 543 독립 검증 3): MASTER 93,383 → 93,381 · CEO 108,869 → 108,867
         #     (−2 B 씩 = CSO 부재 = 보류로 되돌리고 스스로 맡김은 깃발 켬에서만 · 자기 순환 = 깃발 켠 데몬에 맡김만 · 래칫).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93381, "MASTER_DIRECTIVE.md 바이트 예산(93,381) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 108867, "CEO_TEMPLATE.md 바이트 예산(108,867) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑯ 2026-12-23 상향(1.1.25 · TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §3 = master#134efbdd·#25048b8b 가 받은 지침 글): MASTER 93,381 → 93,625 ·
+        #     CEO 108,867 → 109,228(+244 B = 창에 답하는 키의 명령 1문장 + 치환표 한 칸 · 처음 +378 B 를 있는 줄 안의 한 문장으로 줄인 뒤 남는 몫 ·
+        #     CEO 머리글 +117 B = 부서장 창의 명령 주석 1개). 이 명령을 모르면 새 데몬이 master 의 승인 Return 을 거절한다.
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 93625, "MASTER_DIRECTIVE.md 바이트 예산(93,625) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 109228, "CEO_TEMPLATE.md 바이트 예산(109,228) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

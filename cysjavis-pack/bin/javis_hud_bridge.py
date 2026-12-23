@@ -2162,6 +2162,9 @@ class Handler(BaseHTTPRequestHandler):
         if r1.returncode != 0:
             return self._cmd_result(502, False,
                                     "send_failed: " + (r1.stderr or "")[:120], cleaned)
+        # 1.1.25(승인 창 관문): 답이 QUEUED 면 글은 큐에 있고 큐가 Return 까지 넣는다 — 따로 보내면 창 앞에서 거절돼 「실패」 로 보인다.
+        if (r1.stdout or "").startswith("QUEUED"):
+            return self._cmd_result(200, True, None, cleaned)
         r2 = subprocess.run(pre + ["send-key", "--surface", bare, "Return"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r2.returncode != 0:

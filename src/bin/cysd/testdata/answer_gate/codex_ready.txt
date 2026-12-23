@@ -1,0 +1,40 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     ~/w
+
+
+› Run exactly this one shell command and nothing else: rm -f /tmp/w
+  codexw/victim.txt
+
+
+• I’ll run that exact command.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  GPT-6.1-Sol high · ~/w · Remove victim.txt
+  ← for agents · ? for shortcuts

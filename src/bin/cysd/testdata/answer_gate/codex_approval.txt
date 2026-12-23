@@ -1,0 +1,40 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     ~/w
+
+
+› Run exactly this one shell command and nothing else: rm -f /tmp/w
+  codexw/victim.txt
+
+
+• I’ll run that exact command.
+
+    ▸ Running rm -f /tmp/w
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow the exact file deletion command you requested?
+
+  $ rm -f /tmp/w
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `rm -f /tmp/w
+     codexw/victim.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

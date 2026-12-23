@@ -7567,6 +7567,29 @@ mod h2_schedule_hold_tests {
         }
         done(&s);
     }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · R4) 옛 스위치(생산자·축)를 끈 채여도 예약 글은 창 위에 쓰지 않고 큐로 간다 —
+    /// 글 길 판독이 못 보는 창(선택 표시가 아직 안 그려진 허락 창)과 codex 권유 창까지.
+    #[test]
+    fn r4_schedule_push_never_types_on_a_dialog_with_the_old_knobs_off() {
+        let (d, s) = rig("r4-gate");
+        s.seat_cache.store(crate::governance::SeatState::Occupied.as_u8(), Ordering::Relaxed);
+        let j = periodic("hb", 5);
+        let bash = include_str!("testdata/answer_gate/claude_bash.txt");
+        let key_only = bash.replace("❯ 1. Yes", "  1. Yes");
+        for (i, scr) in [bash, key_only.as_str()].iter().enumerate() {
+            for (k, v) in [("CYS_MACHINE_INJECT_HOLD", "0"), ("CYS_MACHINE_INJECT_HOLD_AXES", "0"), ("CYS_MACHINE_INJECT_HOLD", "1")] {
+                let _k = HKnobGuard::set(&[(k, v)]);
+                h_paint(&s, scr);
+                let n = queue(&s).len();
+                let r = deliver_push(&d, &j, s.id, &format!("[heartbeat] {i}{k}{v}"), None);
+                assert_eq!(r, Ok("queued(modal)"), "화면 {i} · {k}={v}");
+                assert_eq!(queue(&s).len(), n + 1);
+            }
+        }
+        assert_eq!(h_ledger_count(&d, "schedule"), 0, "창 위에 직접 쓴 글이 있다");
+        done(&s);
+    }
 }
 
 // ═══════════ ★(0.14.43 · C8) 스케줄 직접 push(inject_on) 인계 뒤 입력줄 계수 계상 ═══════════

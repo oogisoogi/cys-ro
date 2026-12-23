@@ -49109,6 +49109,16 @@ Check the spelling of the name, or if a path was included, verify that the path 
         refusals: usize,
         refusal: String,
     ) -> (std::path::PathBuf, std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>, impl FnOnce()) {
+        scripted_settle_daemon_with(refusals, refusal, json!({"ok": true}))
+    }
+
+    /// 위와 같되 받아들인 직접 글(`queued` 없는 `send_text`)의 답을 정한다.
+    #[cfg(unix)]
+    fn scripted_settle_daemon_with(
+        refusals: usize,
+        refusal: String,
+        direct_reply: Value,
+    ) -> (std::path::PathBuf, std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>, impl FnOnce()) {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
@@ -49152,6 +49162,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
                     "surface.read_text" => json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
                                                   "quiet_secs": 5.0, "line_count": 40}),
                     "surface.send_text" if req["params"]["queued"] == true => json!({"queued": true, "depth": 1}),
+                    "surface.send_text" => direct_reply.clone(),
                     _ => json!({"ok": true}),
                 };
                 let _ = writeln!(w, "{}", json!({"id": req["id"], "ok": true, "result": result}));
@@ -49242,6 +49253,29 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(sends.iter().all(|p| p["queued"] != true), "정착 창 거부가 큐로 밀렸다: {sends:?}");
         assert_eq!(sends[1]["settle_retry"], json!(true), "{sends:?}");
         assert!(calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"), "직접 제출 Return: {calls:?}");
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · R17 · codex 3회차 1) 공용 주입은 글이 **큐로 갔다는 답**을 받으면 성공으로 끝내고 Return 을
+    /// 따로 보내지 않는다 — 창이 떠 있으면 그 Return 은 거절되고, 실패로 읽은 쪽이 다시 보내 같은 글이 두 번 배달된다.
+    #[cfg(unix)]
+    #[test]
+    fn r17_inject_text_ends_in_success_when_the_body_was_queued() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("CYS_SEND_SETTLE");
+        std::env::remove_var("CYS_SEND_SETTLE_BUDGET_MS");
+        let modal = format!("{} [{}:modal]", cys::MSG_TYPING_GUARD, cys::DRAFT_GATE_TAG);
+        // ㉠ 데몬이 직접 요청을 스스로 큐에 넣고 답함 ㉡ 데몬이 창이라 거절 → 도구가 큐로 한 번 전환
+        for (what, refusals, reply) in [("데몬이 큐에 넣음", 0, json!({"queued": true, "depth": 1})), ("창 거절 → 큐 전환", 1, json!({"ok": true}))] {
+            let (sock, calls, stop) = scripted_settle_daemon_with(refusals, modal.clone(), reply);
+            let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, sock.to_str().unwrap());
+            let r = inject_text(7, "기동 지침");
+            stop();
+            let calls = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert!(r.is_ok(), "{what}: {r:?}");
+            assert_eq!(calls.iter().filter(|(m, _)| m == "surface.send_key").count(), 0, "{what}: 큐로 간 글 뒤에 Return 을 따로 보냈다: {calls:?}");
+            let bodies = calls.iter().filter(|(m, p)| m == "surface.send_text" && (refusals == 0 || p["queued"] == true)).count();
+            assert_eq!(bodies, 1, "{what}: 글이 한 번이 아니다: {calls:?}");
+        }
     }
 
     // ───────── ★(0.14.43 · J3) pane 밖에서 보낸 메시지의 발신자 표기(`from=null` · "발신 unknown") ─────────

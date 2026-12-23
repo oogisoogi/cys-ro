@@ -495,33 +495,101 @@ fn keep_broken(kept: &Path, raw: &[u8]) -> std::io::Result<PathBuf> {
 
 /// 업데이트가 데몬을 멈출 때의 등록 해제 — 지우기 앞에 사본을 뜨고, 다시 등록할 때 [`write_plist_at`] 이 거기서 사용자 값을 읽는다.
 /// 파일을 남겨 두지 않는 까닭: 지워져 있어야 멈춘 사이 로그인해도 옛 데몬이 뜨지 않고, 옛 경로·쓰기 금지 파일이 다음 등록을 막지 않는다.
+/// 오류 = 작업이 내려가지 않았다(등록 파일은 그대로 둔다). 파일을 못 지운 것은 알리기만 한다 — 데몬은 이미 멈췄다.
 pub fn unregister_for_update() -> std::io::Result<()> {
-    unload();
-    unregister_at(&plist_path(), &kept_dir(), &log_path())
+    let path = plist_path();
+    stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path)?;
+    if let Err(e) = unregister_at(&path, &kept_dir(), &log_path()) {
+        eprintln!("[launchd] 작업은 내렸으나 등록 파일을 지우지 못했다: {e}");
+    }
+    Ok(())
 }
 
 /// [`unregister_for_update`] 의 파일 몫. 낡은 사본을 못 치웠으면 등록 파일을 남긴다(다시 등록할 때 등록 파일이 이긴다).
 fn unregister_at(path: &Path, kept: &Path, log: &Path) -> std::io::Result<()> {
     keep_copy(path, kept, log)?;
-    remove_registered(path)
+    if let (false, Ok(to)) = (path.exists(), std::fs::read_link(path)) {
+        note(log, &format!("등록 파일이 끊어진 링크였다(→ {}) — 링크를 지우고 새 파일로 등록한다", to.display()));
+    }
+    remove_if_there(path)
 }
 
 /// 사람이 부른 해제 — 떠 둔 사본과 깨진 원본까지 지운다.
 pub fn uninstall() -> std::io::Result<()> {
-    unload();
-    remove_registered(&plist_path())?;
+    let path = plist_path();
+    stop_job(Path::new("launchctl"), LAUNCHD_LABEL, &path)?;
+    remove_if_there(&path)?;
     forget_kept(&kept_dir())
 }
 
-fn unload() {
-    let _ = std::process::Command::new("launchctl").args(["unload", "-w"]).arg(plist_path()).output();
+/// launchd 가 지금 쥐고 있는 이 이름표의 작업.
+#[derive(Debug, PartialEq)]
+enum Job {
+    Absent,
+    /// 우리 등록 파일로 실렸다. `exit_timeout` = 종료 신호 뒤 launchd 가 강제로 끝내기까지의 초.
+    Ours { exit_timeout: u64 },
+    /// 다른 자리의 파일로 실렸다 — 홈을 갈라 돌리는 시험에서 보이는 이 맥의 진짜 데몬이 이것이다.
+    Elsewhere,
 }
 
-fn remove_registered(path: &Path) -> std::io::Result<()> {
-    if path.exists() {
-        std::fs::remove_file(path)?;
+fn job_target(label: &str) -> String {
+    format!("gui/{}/{label}", unsafe { libc::getuid() })
+}
+
+/// 작업이 있는지 launchd 에게 묻는다. 없는 이름표는 실패로 답한다(실측 113). 물어보지 못한 것은 오류다 — 없다고 치지 않는다.
+fn job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<Job> {
+    let out = std::process::Command::new(launchctl).args(["print", &job_target(label)]).output()?;
+    if !out.status.success() {
+        return Ok(Job::Absent);
     }
-    Ok(())
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix('\t')?.strip_prefix(name)?.strip_prefix(" = "));
+    if !field("path").is_some_and(|loaded| is_our_file(path, Path::new(loaded))) {
+        return Ok(Job::Elsewhere);
+    }
+    Ok(Job::Ours { exit_timeout: field("exit timeout").and_then(|n| n.parse().ok()).unwrap_or(20) })
+}
+
+/// launchd 가 기억하는 경로(링크를 푼 것)가 등록 파일 자리거나 그 링크가 가리키는 자리인가. 끊어진 링크도 따라간다.
+fn is_our_file(path: &Path, loaded: &Path) -> bool {
+    let real = |p: &Path| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => p.to_path_buf(),
+    };
+    let mut at = path.to_path_buf();
+    for _ in 0..8 {
+        if real(&at) == real(loaded) {
+            return true;
+        }
+        let Ok(to) = std::fs::read_link(&at) else { return false };
+        at = at.parent().unwrap_or(Path::new("/")).join(to);
+    }
+    false
+}
+
+/// 작업을 내리고 **launchd 에서 정말 없어질 때까지** 본다(TICKET=cysr-1125-daemon-stop-1223).
+///
+/// `unload` 는 깨진 파일이나 끊어진 링크를 받으면 아무것도 내리지 않으면서 끝 코드 0 을 낸다. 작업이 남으면 launchd 가 데몬을 되살린다.
+/// 그때만 이름표로 `bootout` 한다. `bootout` 은 프로세스가 끝나기 전에 돌아올 수 있어 사라질 때까지 기다린다(실측 5.7초).
+/// 이름표는 홈과 상관없이 사용자마다 하나라서, 우리 파일로 실린 작업에만 `bootout` 을 쓴다.
+fn stop_job(launchctl: &Path, label: &str, path: &Path) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    // 파일이 읽히면 이것으로 끝나고, 다음 로그인에도 뜨지 않게 하는 표시까지 남는다.
+    let _ = std::process::Command::new(launchctl).args(["unload", "-w"]).arg(path).output();
+    let mut until = None;
+    loop {
+        let Job::Ours { exit_timeout } = job(launchctl, label, path)? else { return Ok(()) };
+        match until {
+            None => {
+                let _ = std::process::Command::new(launchctl).args(["bootout", &job_target(label)]).output();
+                until = Some(Instant::now() + Duration::from_secs(exit_timeout.saturating_add(5).min(60)));
+            }
+            Some(until) if Instant::now() >= until => {
+                return Err(std::io::Error::other(format!("launchd 작업이 내려가지 않는다 — 직접 내리려면: launchctl bootout {}", job_target(label))));
+            }
+            Some(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// 사본 폴더에서 우리가 만든 이름인가 — 사본 · 번호 붙은 깨진 원본 · 쓰다 끊긴 임시 파일.
@@ -1410,6 +1478,73 @@ mod tests {
         assert!(write_plist_at(&path, Path::new(APP_DAEMON), &log_path()).is_err());
         assert!(std::fs::read_link(&middle).is_ok() && std::fs::read_link(&path).is_ok(), "링크를 갈아치웠다");
         sweep(&path);
+    }
+
+    /// 가짜 launchctl — `print` 가 `loaded` 파일이 있는 동안 `path` 로 실렸다고 답하고, 나머지 동작은 `on_bootout` 뿐이다.
+    fn fake_launchctl(path: &Path, on_bootout: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = kept_of(path).with_file_name("fake");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, loaded) = (dir.join("launchctl"), dir.join("loaded"));
+        std::fs::write(&loaded, "").unwrap();
+        let body = format!(
+            "#!/bin/sh\ncase \"$1\" in\n print) [ -e '{l}' ] || exit 113; printf 'x = {{\\n\\tpath = {p}\\n\\texit timeout = 0\\n}}\\n';;\n bootout) {on_bootout};;\nesac\nexit 0\n",
+            l = loaded.display(),
+            p = path.display()
+        );
+        std::fs::write(&exe, body.replace("LOADED", &loaded.display().to_string())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (exe, loaded)
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 멈춤 = launchd 에서 없어진 것. 늦게 없어지면 기다리고, 안 없어지거나 물어볼 수 없으면 오류다.
+    #[test]
+    fn a_job_is_stopped_only_when_launchd_no_longer_has_it() {
+        let path = scratch_plist("stopjob");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (slow, loaded) = fake_launchctl(&path, "(sleep 1; rm -f 'LOADED') >/dev/null 2>&1 &");
+        stop_job(&slow, "x", &path).unwrap();
+        assert!(!loaded.exists(), "아직 있는데 멈췄다고 했다");
+        let (stuck, _) = fake_launchctl(&path, ":");
+        assert!(stop_job(&stuck, "x", &path).unwrap_err().to_string().contains("내려가지 않는다"));
+        assert!(stop_job(Path::new("/없는/launchctl"), "x", &path).is_err(), "물어보지 못한 것을 없다고 쳤다");
+        sweep(&path);
+    }
+
+    /// 실제 launchd 로 잰다. 이름표는 시험용뿐이다. 사람이 부를 때만 돈다: `cargo test --lib -- --ignored real_launchd`
+    #[test]
+    #[ignore = "실제 launchd 에 시험용 작업을 싣는다"]
+    fn real_launchd_really_drops_a_job_behind_an_unreadable_file() {
+        let sh = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).output().unwrap().status.success();
+        for (case, program) in [("broken", "exec sleep 999"), ("dangling", "exec sleep 999"), ("slow", "trap '' TERM; while :; do sleep 0.1; done"), ("respawning", "exit 0")] {
+            let label = format!("com.jarvis.test.stop-1125.rust-{case}");
+            let path = scratch_plist("real");
+            let (real, runs) = (kept_of(&path).with_file_name("real.plist"), kept_of(&path).with_file_name("runs"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string><string>echo x &gt;&gt; '{}'; {program}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>1</integer></dict></plist>\n",
+                runs.display()
+            );
+            let at = if case == "dangling" { &real } else { &path };
+            std::fs::write(at, &body).unwrap();
+            if case == "dangling" {
+                std::os::unix::fs::symlink(&real, &path).unwrap();
+            }
+            assert!(sh("launchctl", &["load", "-w", path.to_str().unwrap()]));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(sh("launchctl", &["list", &label]), "{case}: 실리지 않았다");
+            if case == "dangling" { std::fs::remove_file(&real).unwrap() } else { std::fs::write(&path, body.replace("</plist>", "")).unwrap() }
+            let stopped = stop_job(Path::new("launchctl"), &label, &path);
+            let listed = sh("launchctl", &["list", &label]);
+            let count = || std::fs::read_to_string(&runs).unwrap().lines().count();
+            let before = count();
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let after = count();
+            let _ = sh("launchctl", &["bootout", &job_target(&label)]);
+            sweep(&path);
+            assert!(stopped.is_ok(), "{case}: {stopped:?}");
+            assert_eq!((listed, after), (false, before), "{case}: (목록에 남음, 멈춘 뒤 뜬 횟수)");
+        }
     }
 
     const APP_DAEMON: &str = "/Applications/cys.app/Contents/MacOS/cysd";

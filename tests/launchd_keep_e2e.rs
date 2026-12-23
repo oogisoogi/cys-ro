@@ -14,12 +14,14 @@ const CYS: &str = env!("CARGO_BIN_EXE_cys");
 const NAME: &str = "com.cysjavis.cysd.plist";
 /// 사용자가 바꿔 넣은 값 — 등급과 환경값.
 const USER: &[(&str, &str)] = &[("ProcessType", "Standard"), ("EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS", "64")];
+/// 실제 launchctl 이 답하는 대로다(2026-12-23 실측): 못 읽는 파일·끊어진 링크로는 내리지 않으면서 끝 코드 0 · 실은 작업의 경로는 링크를 푼 것 · 없는 이름표 = 113.
 const SHIM: &str = r#"#!/bin/sh
 case "$1" in
-  list) [ -e "$KEEP_BOX/loaded" ];;
-  load) : > "$KEEP_BOX/loaded";;
-  unload) /usr/bin/plutil -lint -s "$3" >/dev/null 2>&1 && rm -f "$KEEP_BOX/loaded";; # 맥은 못 읽는 파일로는 내리지 않는다
-  bootout) rm -f "$KEEP_BOX/loaded";;
+  list) [ -e "$KEEP_BOX/loaded" ] || exit 113;;
+  load) /usr/bin/readlink -f "$3" > "$KEEP_BOX/loaded";;
+  unload) /usr/bin/plutil -lint -s "$3" >/dev/null 2>&1 && rm -f "$KEEP_BOX/loaded"; exit 0;;
+  bootout) case "$2" in gui/*/com.cysjavis.cysd) rm -f "$KEEP_BOX/loaded";; esac;;
+  print) [ -e "$KEEP_BOX/loaded" ] || exit 113; printf 'x = {\n\tpath = %s\n\texit timeout = 5\n}\n' "$(cat "$KEEP_BOX/loaded")";;
 esac
 "#;
 
@@ -44,17 +46,20 @@ impl Mac {
         mac
     }
 
-    fn cys(&self, args: &[&str]) -> Output {
-        Command::new(CYS)
-            .args(args)
+    fn command(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
+        c.args(args)
             .env_clear()
             .env("HOME", &self.home)
             .env("KEEP_BOX", &self.home)
             .env("TMPDIR", &self.home)
             .env("PATH", format!("{}/shim:/usr/bin:/bin:/usr/sbin:/sbin", self.home.display()))
-            .env("CYS_NO_AUTOSTART", "1")
-            .output()
-            .unwrap()
+            .env("CYS_NO_AUTOSTART", "1");
+        c
+    }
+
+    fn cys(&self, args: &[&str]) -> Output {
+        self.command(Path::new(CYS), args).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) {
@@ -295,4 +300,54 @@ fn an_explicit_uninstall_still_removes_the_file() {
     assert!(!mac.plist.exists() && !mac.loaded());
     let left: Vec<_> = std::fs::read_dir(mac.kept()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["notes.txt"]);
+}
+
+// ── 멈추기와 해제가 정말 내렸는가(TICKET=cysr-1125-daemon-stop-1223) ──
+
+/// 등록 파일이 깨졌거나 끊어진 링크면 `launchctl unload` 는 끝 코드 0 으로 아무것도 내리지 않는다. 작업이 남으면 launchd 가 데몬을 되살린다.
+#[test]
+fn a_job_behind_an_unreadable_file_is_really_stopped() {
+    for (how, args) in [("멈추기", ["rotate", "--stop-only", "--skip-drain"].as_slice()), ("해제", ["daemon", "uninstall"].as_slice())] {
+        for case in ["깨진 파일", "끊어진 링크"] {
+            let mac = Mac::with_user_values("unreadable");
+            if case == "깨진 파일" {
+                let broken = std::fs::read_to_string(&mac.plist).unwrap().replace("</plist>", "");
+                std::fs::write(&mac.plist, broken).unwrap();
+            } else {
+                let real = mac.home.join("dotfiles.plist");
+                std::fs::rename(&mac.plist, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &mac.plist).unwrap();
+                mac.start(); // 링크를 거쳐 다시 실린 작업 — launchd 는 푼 경로를 기억한다
+                std::fs::remove_file(&real).unwrap();
+            }
+            assert!(mac.loaded());
+            mac.ok(args);
+            let left = std::fs::symlink_metadata(&mac.plist).is_ok();
+            assert_eq!((mac.loaded(), left), (false, false), "{how} · {case}: (작업이 남음, 파일이 남음)");
+        }
+    }
+}
+
+/// 다른 경로의 파일로 실린 작업은 우리 것이 아니다 — 홈을 갈라 돌리는 시험이 이 맥의 진짜 데몬을 내리면 안 된다.
+#[test]
+fn a_job_loaded_from_elsewhere_is_left_alone() {
+    let mac = Mac::with_user_values("elsewhere");
+    std::fs::remove_file(&mac.plist).unwrap();
+    std::fs::write(mac.home.join("loaded"), "/private/tmp/다른 홈/com.cysjavis.cysd.plist").unwrap();
+    mac.stop();
+    assert!(mac.loaded(), "남의 작업을 내렸다");
+}
+
+/// 멈춘 뒤 「아직 있나」 를 묻는 말이 데몬을 다시 띄우면 안 된다. 자동 기동을 막는 환경값 없이 돌린다.
+#[test]
+fn asking_after_the_stop_never_starts_a_daemon() {
+    let mac = Mac::with_user_values("noask");
+    let (bin, ran) = (mac.home.join("bin"), mac.home.join("cysd-ran"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(CYS, bin.join("cys")).unwrap();
+    std::fs::write(bin.join("cysd"), format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(bin.join("cysd"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = mac.command(&bin.join("cys"), &["rotate", "--stop-only", "--skip-drain"]).env_remove("CYS_NO_AUTOSTART").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!ran.exists(), "멈춘 뒤 데몬을 다시 띄웠다: {}", String::from_utf8_lossy(&o.stderr));
 }

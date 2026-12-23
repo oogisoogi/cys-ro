@@ -452,6 +452,16 @@ impl RealOps {
     }
 
     /// 새 판 `cys` 경로.
+    /// 되감기를 시작하지 않는다 — 새 판 데몬을 다시 띄워(산 seatkeep 입양) 좌석을 살리고 RB_FAILED(사람 필요)로 정직하게 남긴다(무한 대기 아님).
+    fn refuse_rollback(&mut self, why: &str) -> Fail {
+        let r = match self.rotate(&self.new_cys(), false) {
+            Ok(()) => "새 판 데몬 복원됨".to_string(),
+            Err(f) => format!("새 판 데몬 복원 실패({})", f.detail),
+        };
+        eprintln!("[update] RB_PREPARED: 되감기 멈춤 · {r} · {why}");
+        fail(ErrCode::RollbackBlocked, "RB_PREPARED", format!("{why} — 되감기 안 함 · {r}"))
+    }
+
     fn new_cys(&self) -> PathBuf {
         match self.env.os {
             Os::Mac => self.env.canonical_app.join("Contents/MacOS/cys"),
@@ -1364,18 +1374,17 @@ impl Ops for RealOps {
         // ★T6b(T6-DESIGN 2-4): 되돌아갈 옛 판이 입양을 모르면 멈춘 뒤 지금 판 cysd 로 산 seatkeep 을 먼저 끝낸다(옛 판 = 고아·작성자 둘 방지).
         let end_needed = self.env.os == Os::Mac && self.old_unaware_for_rollback(j);
         let _ = self.child(&self.new_cys(), &["drain", "--verify", "--timeout", "60"]);
-        let _ = self.rotate(&self.new_cys(), true);
+        // ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 멈춤 실패를 버리지 않는다 — 산 데몬 밑에서 번들과 상태를 갈아 끼우게 된다.
+        //   새 판이 아예 안 돌아 되감는 중이면 러너 사본(옛 cys)이 멈춘다.
+        let runs = self.child(&self.new_cys(), &["--version"]).is_ok_and(|o| o.status.success());
+        let stopper = if runs { self.new_cys() } else { self.env.old_cys.clone() };
+        if let Err(f) = self.rotate(&stopper, true) {
+            return Err(self.refuse_rollback(&format!("데몬이 멈춘 것을 확인하지 못함({})", f.detail)));
+        }
         if end_needed {
             if let Err(why) = self.end_keepers_confirmed() {
                 // ★codex skt6a-r1 #2: 끝남을 확인 못 하면 입양 모르는 옛 판으로 되감지 않는다(살아남은 seatkeep = 고아 · phoenix 복원과 작성자 둘).
-                //   새 판 데몬을 다시 띄워(산 seatkeep 입양) 좌석을 살리고 RB_FAILED(사람 필요)로 정직하게 남긴다 — 무한 대기 아님.
-                let restored = self.rotate(&self.new_cys(), false);
-                let r = match &restored {
-                    Ok(()) => "새 판 데몬 복원됨".to_string(),
-                    Err(f) => format!("새 판 데몬 복원 실패({})", f.detail),
-                };
-                eprintln!("[update] RB_PREPARED: seatkeep 관리용 종료 확인 불가 — 되감기 멈춤 · {r} · {why}");
-                return Err(fail(ErrCode::RollbackBlocked, "RB_PREPARED", format!("seatkeep 관리용 종료 확인 불가({why}) — 되감기 안 함 · {r}")));
+                return Err(self.refuse_rollback(&format!("seatkeep 관리용 종료 확인 불가({why})")));
             }
         }
         Ok(())
@@ -2273,6 +2282,32 @@ mod tests {
         std::fs::write(d.join("restart.fail"), "1").unwrap();
         let e = ops.rb_prepare(&j).unwrap_err();
         assert!(e.detail.contains("새 판 데몬 복원 실패"), "복원 실패도 정직하게: {}", e.detail);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 멈추지 못했으면 되감지 않는다 — 산 데몬 밑에서 번들과 상태를 갈아 끼우게 된다.
+    #[cfg(unix)]
+    #[test]
+    fn rb_prepare_refuses_rollback_when_the_daemon_did_not_stop() {
+        let (d, mut ops, j) = rb_rig("rbstop");
+        std::fs::write(d.join("stop.fail"), "1").unwrap();
+        let e = ops.rb_prepare(&j).expect_err("멈추기 실패를 버렸다");
+        assert_eq!((e.code, e.step.as_str()), (ErrCode::RollbackBlocked, "RB_PREPARED"), "{e:?}");
+        assert!(e.detail.contains("되감기 안 함") && e.detail.contains("새 판 데몬 복원됨"), "{}", e.detail);
+        let c = calls(&d);
+        assert!(!c.iter().any(|l| l.contains("--end-keepers")), "산 데몬의 좌석을 끝내려 했다: {c:?}");
+        assert!(d.join("daemon.up").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 새 판 `cys` 가 아예 안 돌아 되감는 것이면 러너 사본(옛 `cys`)이 멈춘다 — 못 도는 판 때문에 되감기가 막히지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn rb_prepare_stops_with_the_runner_copy_when_the_new_cys_cannot_run() {
+        let (d, mut ops, j) = rb_rig("rbnorun");
+        std::fs::remove_file(d.join("app/Contents/MacOS/cys")).unwrap();
+        ops.rb_prepare(&j).expect("옛 cys 로 멈추고 진행");
+        assert!(!d.join("daemon.up").exists(), "데몬이 산 채로 되감기에 들어갔다");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -3295,7 +3330,7 @@ mod tests {
         let up = d.join("daemon.up");
         std::fs::write(&up, "1").unwrap();
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in\n  *--stop-only*) rm -f '{up}';;\n  rotate*) [ -e '{d}/restart.fail' ] && exit 1; touch '{up}';;\nesac\nexit 0\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in\n  *--stop-only*) [ -e '{d}/stop.fail' ] && exit 21; rm -f '{up}';;\n  rotate*) [ -e '{d}/restart.fail' ] && exit 1; touch '{up}';;\nesac\nexit 0\n",
             log.display(),
             up = up.display(),
             d = d.display()

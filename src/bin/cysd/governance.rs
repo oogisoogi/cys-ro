@@ -9431,11 +9431,14 @@ fn codex_offer_dialog(screen: &str, marker: &str) -> bool {
     })
 }
 
-/// ★1.1.25(처분 3) `i` 줄(안내 줄) 바로 위 덩이(빈 줄 건너뜀 · 다음 빈 줄까지 · 많아야 12줄)가 선택지 묶음인가 — 두 줄 이상이고 그 가운데 선택 표시로 시작하는
-/// 줄이 있다. 더 위에 있는 사용자의 옛 질문(`› …`)이나 인용은 빈 줄로 떨어져 있어 세지 않는다.
+/// ★1.1.25(처분 3) `i` 줄(안내 줄) 바로 위 덩이(사이의 빈 줄은 하나까지 · 다음 빈 줄까지 · 많아야 12줄)가 선택지 묶음인가 — 두 줄 이상이고 그 가운데 선택 표시로
+/// 시작하는 줄이 있다. 더 위에 있는 사용자의 옛 질문(`› …` · 두 줄로 접힌 것도)은 세지 않는다. 답 머리표로 시작하는 줄은 안내 줄이 아니라 글이다.
 fn choice_block_above(rows: &[&str], i: usize, marker: &str) -> bool {
-    let block: Vec<&str> =
-        rows[..i].iter().rev().map(|r| r.trim_start()).skip_while(|r| r.is_empty()).take_while(|r| !r.is_empty()).take(12).collect();
+    if rows[i].trim_start().starts_with(['•', '⏺', '●']) {
+        return false;
+    }
+    let gap = usize::from(i > 0 && rows[i - 1].trim().is_empty());
+    let block: Vec<&str> = rows[..i - gap].iter().rev().map(|r| r.trim_start()).take_while(|r| !r.is_empty()).take(12).collect();
     block.len() >= 2 && block.iter().any(|r| r.starts_with(marker))
 }
 

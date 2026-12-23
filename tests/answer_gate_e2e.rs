@@ -314,26 +314,34 @@ fn a_held_body_caught_by_a_dialog_is_submitted_once_for_every_caller() {
     let m = b.shell("master");
     let who = ["other-socket", "seat", "outside"];
     let seats: Vec<(u64, String)> = who.iter().map(|w| (b.agent(&format!("worker-{w}"), READY), format!("worker-{w}"))).collect();
-    let run = |i: usize, step: &str, args: &str| -> String {
-        let cys = format!("{CYS} --socket {}", b.sock.display());
-        let name = format!("{}-{step}", who[i]);
-        if i == 1 {
-            let o = b.base.join("out").join(&name);
-            b.type_in(m, &format!("( {cys} {args} ) > {o} 2>&1; echo rc=$? >> {o}", o = o.display()));
-            return b.wait_out(&name);
+    let cys = format!("{CYS} --socket {}", b.sock.display());
+    // 부른 쪽 하나 = 셸 하나(글과 Return 이 같은 셸에서 나가야 데몬이 짝으로 본다): 글을 보내고 → 창이 뜰 때까지 기다렸다가 → Return.
+    std::thread::scope(|sc| {
+        for (i, (t, role)) in seats.iter().enumerate() {
+            let (b, cys) = (&b, &cys);
+            sc.spawn(move || {
+                let f = |x: &str| b.base.join("out").join(format!("{}-{x}", who[i])).display().to_string();
+                let env = if i == 0 { "export CYS_SOCKET=/tmp/no-such-hq.sock CYS_SURFACE_ID=surface:9 CYS_ROLE=master\n" } else { "" };
+                let sh = f("run.sh");
+                std::fs::write(&sh, format!(
+                    "{env}{cys} send --surface {t} 'report one' > {s} 2>&1; echo rc=$? >> {s}\nfor i in $(seq 200); do [ -e {go} ] && break; sleep 0.1; done\n{cys} send-key --surface {t} Return > {r}.t 2>&1; echo rc=$? >> {r}.t; mv {r}.t {r}\n",
+                    s = f("send"), go = f("go"), r = f("ret"))).unwrap();
+                if i == 1 {
+                    b.type_in(m, &format!("/bin/bash {sh}"));
+                } else {
+                    b.outside(&format!("{}-all", who[i]), &format!("/bin/bash {sh} & sleep 0.2; echo rc=0"));
+                }
+                let r = b.wait_out(&format!("{}-send", who[i]));
+                assert!(r.contains("HELD") && r.contains("rc=0"), "{}: 전제: {r}", who[i]);
+                b.show(role, &ask_dialog());
+                std::fs::write(f("go"), "").unwrap();
+                let r = b.wait_out(&format!("{}-ret", who[i]));
+                assert!(r.contains("rc=0") && r.contains("QUEUED (depth 1)") && !r.contains("\nOK") && !r.starts_with("OK"), "{}: 큐로 갔다고 말하지 않는다: {r}", who[i]);
+                assert_eq!(b.got(role), b"", "{}: 창에 닿았다", who[i]);
+                b.show(role, READY);
+            });
         }
-        let env = if i == 0 { "export CYS_SOCKET=/tmp/no-such-hq.sock CYS_SURFACE_ID=surface:9 CYS_ROLE=master; " } else { "" };
-        b.outside(&name, &format!("{env}{cys} {args}"))
-    };
-    for (i, (t, role)) in seats.iter().enumerate() {
-        let r = run(i, "send", &format!("send --surface {t} 'report one'"));
-        assert!(r.contains("HELD") && r.contains("rc=0"), "{}: 전제: {r}", who[i]);
-        b.show(role, &ask_dialog());
-        let r = run(i, "ret", &format!("send-key --surface {t} Return"));
-        assert!(r.contains("rc=0") && r.contains("QUEUED (depth 1)") && !r.contains("\nOK") && !r.starts_with("OK"), "{}: 큐로 갔다고 말하지 않는다: {r}", who[i]);
-        assert_eq!(b.got(role), b"", "{}: 창에 닿았다", who[i]);
-        b.show(role, READY);
-    }
+    });
     let end = Instant::now() + Duration::from_secs(60);
     while seats.iter().any(|(_, r)| !b.got(r).ends_with(b"\r")) {
         assert!(Instant::now() < end, "배달되지 않은 좌석이 있다: {:?}", seats.iter().map(|(_, r)| String::from_utf8_lossy(&b.got(r)).into_owned()).collect::<Vec<_>>());

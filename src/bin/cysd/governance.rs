@@ -10109,10 +10109,25 @@ fn observe_prompt(s: &Arc<crate::state::Surface>, markers: &[String]) -> PromptO
 /// 가로줄 행인가 — 공백을 걷은 내용이 전부 `─` 이고 8칸 이상(순수). TICKET=v113-restore.
 /// Claude Code 입력창은 가로줄(────) 사이의 「❯ 」 한 줄이다(`cys::submit_probe` 모듈 doc · 09-21 실기).
 /// 선택 메뉴(`❯ 1. Yes`)·승인 창은 이 모양이 아니다.
-/// ★1.1.25(TICKET=cysr-1125-modal-tail-1223) 한도 창 등은 윗 테두리를 `▔` 로 그린다(2.1.356 실측) — 못 알아보면 그 위 본문의 옛 허락 글까지 창으로 읽는다.
 pub(crate) fn is_rule_row(row: &str) -> bool {
     let t = row.trim();
-    t.chars().count() >= 8 && (t.chars().all(|c| c == '─') || t.chars().all(|c| c == '▔'))
+    t.chars().count() >= 8 && t.chars().all(|c| c == '─')
+}
+
+/// 한도 창이 시작하는 행(순수 · 1.1.25 · TICKET=cysr-1125-modal-tail-1223) — 이 창은 윗 테두리를 `─` 가 아니라 `▔` 로 그려(2.1.356 실측), 못 알아보면 그 위 본문에
+/// 남은 옛 허락 글까지 창으로 읽는다. ★`▔` 줄 하나만으로는 경계가 아니다(codex 1R 1·2 — 명령 본문·답의 장식선이 그 위 명령을 판독에서 지웠다): 마지막 `▔` 줄
+/// 아래가 **이 창 그대로**(제목 `What do you want to do?` · 번호 선택지만 · 맨 아래 확인 꼬리)일 때만 그 아래 행 번호를 낸다.
+fn limit_panel_start(rows: &[String], marker: &str) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let top = rows.iter().rposition(|r| r.trim().chars().count() >= 8 && r.trim().chars().all(|c| c == '▔'))?;
+    let body: Vec<&str> = rows[top + 1..].iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    let foot = cys::first_run_gates::bottom_hint(&body.join("\n"), &["enter to confirm", "esc to cancel"])?;
+    let (title, choices) = body[..body.len() - foot].split_first()?;
+    let numbered = |r: &&str| cys::readiness::numbered_item_row(r.strip_prefix(marker).unwrap_or(r));
+    (*title == "What do you want to do?" && choices.iter().all(numbered) && choices.iter().any(|r| r.starts_with(marker)))
+        .then_some(top + 1)
 }
 
 /// 승인 대기 화면 판독(순수) — 어댑터 `approval_patterns` 를 화면 **마지막 가로줄 아래 꼬리**에서만
@@ -10199,6 +10214,9 @@ pub(crate) fn approval_in_prompt_tail(
 /// 어댑터 승인 패턴의 판독 범위(순수) — 마지막 가로줄 아래, 가로줄이 없으면 커서 행이 번호 선택지일 때만 화면 전량, 아니면 `None`.
 /// 쓰기 직전 술어([`approval_in_prompt_tail`] ⑴)와 데몬 승인 스캔의 `scope:"prompt_tail"` 패턴(`check_approvals`)이 같은 정의를 쓴다.
 pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, marker: &str) -> Option<&'a [String]> {
+    if let Some(start) = limit_panel_start(rows, marker) {
+        return Some(&rows[start..]);
+    }
     match rows.iter().rposition(|r| is_rule_row(r)) {
         Some(last_rule) => Some(&rows[last_rule + 1..]),
         None if rows.get(cursor_row).is_some_and(|r| is_numbered_choice_row(r, marker)) => Some(rows),
@@ -10243,7 +10261,9 @@ fn is_choice_dialog_footer(tail: &[&str]) -> bool {
 }
 
 /// API 키 확인 창의 선택지(2.1.356·357 실측) — 8행 좌석에서는 가로줄이 밀려난다([`is_confirm_dialog`] ⑵).
+/// 낱말이 흔해서(`Yes`) 질문 글이 함께 보일 때만 인정한다(8행 실물에도 남아 있다 · codex 1R 3).
 const API_KEY_CHOICES: [&str; 2] = ["Yes", "No (recommended)"];
+const API_KEY_QUESTION: &str = "Do you want to use this API key?";
 
 /// 「확인」 선택 창이 화면에 있는가(순수 · **막기 전용** · 1.1.24 · TICKET=cysr-1124-modalread-1223) — 꼬리가 `Enter to confirm · Esc to cancel`
 /// (2.1.356 은 소문자)인 창: 한도 창 · 요약 이어받기 창 · API 키 확인 창. 질문 창 서명([`is_choice_dialog_footer`])·관문
@@ -10272,7 +10292,7 @@ fn is_confirm_dialog(rows: &[String], marker: &str) -> bool {
                 is_numbered_choice_row(r, marker)
                     || (rule.is_some() && !label.is_empty())
                     || cys::readiness::MODAL_CHOICE_LABELS.contains(&label)
-                    || API_KEY_CHOICES.contains(&label)
+                    || (API_KEY_CHOICES.contains(&label) && region.iter().any(|r| r.contains(API_KEY_QUESTION)))
             })
     })
 }
@@ -10289,7 +10309,8 @@ fn is_block_only_confirm(
         return false;
     }
     let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(a, _)| a).unwrap_or_default();
-    let text = rows[rows.iter().rposition(|r| is_rule_row(r)).map_or(0, |i| i + 1)..].join("\n");
+    let start = limit_panel_start(rows, marker).or_else(|| rows.iter().rposition(|r| is_rule_row(r)).map(|i| i + 1));
+    let text = rows[start.unwrap_or(0)..].join("\n");
     !merged_approval_patterns(&adapters.0, &adapters.1, &agent)
         .iter()
         .filter(|p| !approval_pattern_block_only(p))

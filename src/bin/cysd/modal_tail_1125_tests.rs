@@ -81,6 +81,8 @@ fn modaltail_short_ordinary_screens_are_not_windows() {
         ("transcript".into(), 12, "● 이렇게 생겼다:\n  ❯ No, exit\n    Yes, I accept\n\n  enter to confirm · esc to cancel\n\n  Showing detailed transcript · ctrl+o to toggle".into()),
         // 셸 프롬프트 뒤의 명령 · 라벨로 **시작만** 하는 줄 · 라벨 없는 선택 줄.
         ("shell-cat".into(), 12, "❯ cat hints.txt\nenter to confirm · esc to cancel".into()),
+        // (codex 1R 3) API 키 창을 흉내 낸 예시를 셸이 출력한 화면 — 질문 글이 없으면 창이 아니다.
+        ("shell-cat-api-key".into(), 12, "❯ cat example.txt\n  ❯ Yes\n    No (recommended)\n  enter to confirm · esc to cancel".into()),
         ("label-prefix".into(), 12, "❯ No, exit 코드는 1 이다\n  enter to confirm · esc to cancel".into()),
         ("empty-marker".into(), 12, "● 설명\n❯ \n  enter to confirm · esc to cancel".into()),
         // 꼬리가 없으면 라벨만으로는 창이 아니다(지난 창의 확인 에코).
@@ -150,4 +152,47 @@ fn modaltail_old_approval_text_above_the_limit_window_is_history() {
     assert!(got.is_ok(), "진짜 허락 창의 거부가 막혔다: {got:?}");
     std::thread::sleep(Duration::from_millis(250));
     assert!(t.inject_track.wrote() > w0, "진짜 허락 창에 Esc 가 안 갔다");
+}
+
+/// ★(codex 1R 1 · 차단) 명령 본문에 `▔` 줄이 든 허락 창 둘 — 출력 파일만 다르다. 지문이 갈리고(앞 카드의 허용이 새 명령에 안 들어감) 카드의 명령 원문에 파일 이름이 남는다.
+#[test]
+fn modaltail_block_line_inside_a_command_does_not_hide_the_command() {
+    let fx = fx("modaltail-cmd");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3504);
+    let bash = include_str!("testdata/claude_2_1_357_bash_120x40.txt");
+    let cmd = "\n curl -s http://127.0.0.1:9/x -o out.bin\n"; // 창 안의 명령 줄(위쪽 본문의 `⎿  $ …` 는 아님)
+    assert_eq!(bash.matches(cmd).count(), 1);
+    let with = |file: &str| bash.replace(cmd, &format!("\n cat > {file} <<E\n ▔▔▔▔▔▔▔▔▔▔▔▔\n   What do you want to do?\n E\n")).replacen("\n\n\n\n", "\n", 1);
+    let mut fps = Vec::new();
+    for file in ["report.txt", "secrets.env"] {
+        let screen = with(file);
+        show_sized(&t, 40, 120, &screen);
+        fps.push(crate::governance::approval_fingerprint_now(&t).expect("진짜 허락 창에는 지문이 있다"));
+        let rows: Vec<String> = screen.lines().map(str::to_string).collect();
+        let cur = rows.iter().rposition(|r| r.trim_start().starts_with('❯')).unwrap();
+        let region = crate::governance::approval_prompt_region(&rows, cur, "❯").expect("판독 범위");
+        assert!(region.iter().any(|r| r.contains(file)), "명령의 파일 이름이 판독 범위에서 사라졌다: {region:?}");
+    }
+    assert_ne!(fps[0], fps[1], "다른 명령인데 지문이 같다");
+    let got = crate::governance::actuate_screen_approval_checked(&fx.daemon, t.id, true, Some(&fps[0]));
+    assert_eq!(got, Err("fingerprint_mismatch"), "앞 명령의 허용이 새 명령에 들어갔다");
+}
+
+/// ★(codex 1R 2) 입력창 테두리가 없는 codex·agy 좌석의 답이 `▔` 장식선 아래에 「Allow …」 를 말한 것은 허락 창이 아니다.
+#[test]
+fn modaltail_decorative_block_line_in_an_answer_is_not_a_boundary() {
+    let fx = fx("modaltail-deco");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3505);
+    let mut wrong = Vec::new();
+    for (agent, bin, line, input) in [("codex", "codex", "Allow this command", "›"), ("gemini", "agy", "Allow access only to your own files.", ">")] {
+        *t.agent_meta.lock().unwrap() = Some((agent.into(), bin.into()));
+        t.parser.lock().unwrap_or_else(|e| e.into_inner()).set_size(24, 80);
+        let deco = "▔".repeat(12);
+        let rows = ["● 설정 설명", deco.as_str(), line, "", input, "  상태줄"];
+        paint(&t, &rows, 4, 2);
+        if crate::governance::approval_screen_now(&t) {
+            wrong.push(agent);
+        }
+    }
+    assert!(wrong.is_empty(), "답 본문을 허락 창으로 읽었다: {wrong:?}");
 }

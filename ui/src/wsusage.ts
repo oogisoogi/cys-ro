@@ -275,6 +275,8 @@ export interface AccountLike {
   scoped?: ScopedGaugeLike[] | null;
   /** (D⑥) 관측 경로 코드 — 예 "oauth_no_source"(이 기기에 사용량 원천 없음 · ⑤ cysd 가 닮). */
   source_error?: string | null;
+  /** 지금 이 계정으로 도는 좌석이 있는가(데몬 판정 · null = 모름). */
+  in_use?: boolean | null;
 }
 
 export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs: number): RateRow[] {

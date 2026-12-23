@@ -3,7 +3,7 @@
 // 약속: ⑤ win 좌석(cysd)이 맥 밖에서 키체인 조회를 건너뛸 때 claude 행에 source_error "oauth_no_source" 를 단다(값이 들어온 행에는 안 단다).
 // 화면 = 그 코드만 본다(운영체제 추측 0) · 숫자가 보이는 행이면 값이 이긴다 · 필드가 없으면(옛 데몬 · ⑤ 합침 전) 지금 동작 그대로.
 import { describe, expect, test } from "bun:test";
-import { accountLimitRows, chatLimitRows, NO_SOURCE_CODE } from "./statusboard";
+import { accountLimitRows, chatLimitRows, limitOrWaiting, NO_SOURCE_CODE } from "./statusboard";
 import { unobservedStatus } from "./usagebar";
 
 const reset = new Date(2026, 11, 4, 6, 0, 0).getTime() / 1000;
@@ -64,5 +64,23 @@ describe("D⑥ 사용량 칸(usagebar) 사유 1줄", () => {
     const s = unobservedStatus({ provider: "claude", account_id: "a", label: "", rate: [], updated_at: null, source_error: NO_SOURCE_CODE } as never);
     expect(s.text).toBe("관측 실패 · 이 컴퓨터엔 사용량 원천 없음");
     expect(s.detail).toContain("맥(키체인)에서만");
+  });
+});
+
+// (TICKET=cysr-1125-winpriv-1224) 윈 실기 12-19 07:02: 다시 켠 직후 rate 0개 · updated_at 없음 · source_error=oauth_no_source → 한도 줄이 통째로 사라졌다.
+describe("상황판 한도 줄 — 아직 한 번도 안 들어온 사용량", () => {
+  const waiting = { ...acct("w", { err: NO_SOURCE_CODE }), source: "", updated_at: null, rate: [], in_use: true };
+  test("값이 없고 원천을 기다리는 중 = 줄을 숨기지 않고 그렇게 말한다(로그인 말은 하지 않는다)", () => {
+    const r = limitOrWaiting([waiting], now)!;
+    expect(r.line).toBe("자료 기다리는 중");
+    expect(r.pct).toBe(null);
+    expect(r.stale).toBe(true);
+    expect(r.title.includes("로그인")).toBe(false);
+  });
+  test("값이 하나라도 있으면 값이 이긴다 · 기다릴 까닭이 없으면(코드 없음 · 안 쓰는 계정) 종전대로 줄 없음", () => {
+    expect(limitOrWaiting([waiting, acct("a1")], now)!.line).toBe("44% · 금 06:00 초기화");
+    expect(limitOrWaiting([{ ...waiting, source_error: null }], now)).toBe(null);
+    expect(limitOrWaiting([{ ...waiting, in_use: false }], now)).toBe(null);
+    expect(limitOrWaiting([], now)).toBe(null);
   });
 });

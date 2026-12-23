@@ -402,6 +402,10 @@ impl Gate {
     /// 원문 매칭이 깨지고(그 대가가 '노드 0 + 고아 좌석'이다), 박스 렌더는 공백을 임의로 넣는다.
     /// 공백 제거본이 위험해지는 것은 needle 이 **짧고 에코에 포함될 때**뿐인데, 그 조건은
     /// `no_needle_is_contained_in_any_confirm_echo` 불변식이 원천 차단한다.
+    ///
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) **위젯만** 대소문자를 가리지 않는다 — claude 2.1.356 은 꼬리를
+    /// `enter to confirm · esc to cancel` 로 그린다(신뢰·면책 창 실측). 위젯은 needle 뒤의 AND 가드라 풀어도 혼자
+    /// 관문을 세우지 못한다. needle 은 글자 그대로 본다.
     pub fn matches(&self, screen: &str) -> bool {
         let norm = normalize(screen);
         let flat = flatten(screen);
@@ -420,7 +424,11 @@ impl Gate {
         if !self.needles.iter().any(hit) {
             return false;
         }
-        self.widget.iter().all(hit)
+        let (norm_lc, flat_lc) = (norm.to_ascii_lowercase(), flat.to_ascii_lowercase());
+        self.widget.iter().all(|s| {
+            let (n, f) = (normalize(s).to_ascii_lowercase(), flatten(s).to_ascii_lowercase());
+            (!n.is_empty() && norm_lc.contains(&n)) || (!f.is_empty() && flat_lc.contains(&f))
+        })
     }
 }
 
@@ -572,6 +580,8 @@ const DEFS: &[Def] = &[
             // 구 문면 — agents.json trust-prompt 선언과 같은 문면(하위호환).
             "Do you trust the files in this folder",
             "Do you trust this folder",
+            // 2.1.356 실측 문면(질문형 한 줄 · 창 제목 자리). 확인 에코 `Yes, I trust this folder` 와는 첫 글자·물음표가 갈린다.
+            "Trust this folder?",
         ],
         widget: &["Enter to confirm", "Esc to cancel"],
         // ★2026-07-29 킬체인의 실체: 이 에코가 구 needle `trustthisfolder` 에 재매칭됐다.
@@ -2488,6 +2498,51 @@ pub mod fixtures {
         \n\
         \x20Enter to confirm · Esc to cancel\n";
 
+    /// ★claude 2.1.356 실측(2026-12-23 · 빈 HOME · tmux 화면 · 경로만 치환 · TICKET=cysr-1124-modalread-1223) — 질문이 `Trust this folder?`
+    /// 한 줄로 줄었고 꼬리가 소문자다. 선택지 라벨·순서·기본 포커스(`No, exit`)는 2.1.280 과 같다.
+    pub const FOLDER_TRUST_2_1_356: &str = "────────────────────────────────────────\n\
+        \x20Trust this folder?\n\
+        \n\
+        \x20<cwd>\n\
+        \n\
+        \x20Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions\n\
+        \n\
+        \x20❯ No, exit\n\
+        \x20  Yes, I trust this folder\n\
+        \n\
+        \x20enter to confirm · esc to cancel\n";
+
+    /// ★claude 2.1.356 실측(위와 같은 회차 · `--dangerously-skip-permissions`) — 질문 문면은 그대로, 번호가 없고 꼬리가 소문자다.
+    pub const BYPASS_DISCLAIMER_2_1_356: &str = "────────────────────────────────────────\n\
+        \x20 WARNING: Claude Code running in Bypass Permissions mode\n\
+        \n\
+        \x20 In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous\n\
+        \x20 commands.\n\
+        \x20 This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be\n\
+        \x20 restored if damaged.\n\
+        \n\
+        \x20 By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.\n\
+        \n\
+        \x20 https://code.claude.com/docs/en/security\n\
+        \n\
+        \x20 ❯ No, exit\n\
+        \x20   Yes, I accept\n\
+        \n\
+        \x20 enter to confirm · esc to cancel\n";
+
+    /// ★claude 2.1.356 실측(위와 같은 회차 · 지어낸 `ANTHROPIC_API_KEY`) — 코퍼스 밖 모달([`CUSTOM_API_KEY_MODAL_2_1_261`] 의 새 글).
+    pub const CUSTOM_API_KEY_MODAL_2_1_356: &str = "────────────────────────────────────────\n\
+        \x20 Detected a custom API key in your environment\n\
+        \n\
+        \x20 ANTHROPIC_API_KEY: sk-ant-...00000000000000000000\n\
+        \n\
+        \x20 Do you want to use this API key?\n\
+        \n\
+        \x20   Yes\n\
+        \x20 ❯ No (recommended)\n\
+        \n\
+        \x20 enter to confirm · esc to cancel\n";
+
     pub const TRUST_ECHO_THEN_DISCLAIMER: &str = "Yes, I trust this folder ✔\n\
         ─────────────────────────────────────────\n\
         WARNING: Claude Code running in Bypass Permissions mode\n\
@@ -2811,6 +2866,7 @@ pub mod fixtures {
     /// 두 표의 id 는 겹치지 않는다(`the_two_screen_tables_are_disjoint` 가 집행).
     pub const MEASURED_NON_CORPUS_MODALS: &[(&str, &str)] = &[
         ("custom-api-key-modal-2.1.261", CUSTOM_API_KEY_MODAL_2_1_261),
+        ("custom-api-key-modal-2.1.356", CUSTOM_API_KEY_MODAL_2_1_356),
     ];
 
     /// ★정본 소스 열람 — needle 이 **본문으로** 실린 화면(`cat src/first_run_gates.rs`).
@@ -5166,6 +5222,34 @@ mod tests {
             envelope_for(&disk2, &embed2, "vendor-claude-x").map(|v| v["tag"].clone()),
             Some(json!("embed-claude"))
         );
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) claude 2.1.356 의 새 글(실측) — 신뢰 창·면책 창을 그 관문으로 알아본다. 종전: 신뢰 창은 질문 문면이,
+    /// 두 창 모두 꼬리 대소문자(`Enter to confirm` ↔ `enter to confirm`)가 어긋나 미식별이었다. 대조: 옛 글은 그대로 · 새 문면은
+    /// 확인 에코·본문 인용(꼬리 없음)에 걸리지 않는다 · 자동 확인은 라벨을 읽어 `Down(1)`(Return 아님)이다.
+    #[test]
+    fn claude_2_1_356_gate_wording_is_identified_and_old_wording_still_is() {
+        let gs = builtin();
+        let id = |s: &str| identify(&gs, s).map(|g| g.id.clone());
+        for (name, screen, want) in [
+            ("trust-356", fixtures::FOLDER_TRUST_2_1_356, "folder-trust"),
+            ("bypass-356", fixtures::BYPASS_DISCLAIMER_2_1_356, "bypass-disclaimer"),
+            ("trust-280", fixtures::FOLDER_TRUST_2_1_280, "folder-trust"),
+            ("trust-241", fixtures::FOLDER_TRUST, "folder-trust"),
+            ("feature", fixtures::FEATURE_FULLSCREEN, "feature-announce-fullscreen"),
+        ] {
+            assert_eq!(id(screen).as_deref(), Some(want), "{name}");
+            // 꼬리 대소문자만 바뀐 판도 같은 관문이다(벤더가 어느 쪽으로 되돌려도).
+            let flipped = screen
+                .replace("Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel");
+            assert_eq!(id(&flipped).as_deref(), Some(want), "{name}: 소문자 꼬리");
+        }
+        assert_eq!(id("Yes, I trust this folder ✔\nenter to confirm · esc to cancel\n"), None, "확인 에코를 신뢰 창으로 읽었다");
+        assert_eq!(id("● 새 판은 「Trust this folder?」 라고 묻는다.\n❯ \n"), None, "꼬리 없는 본문 인용을 신뢰 창으로 읽었다");
+        // 질문 문면은 대소문자를 그대로 본다 — 풀어 준 것은 꼬리(위젯)뿐이다.
+        assert_eq!(id("warning: claude code running in bypass permissions mode\nenter to confirm · esc to cancel\n"), None);
+        let trust = gs.iter().find(|g| g.id == "folder-trust").unwrap();
+        assert_eq!(trust.focus_plan(fixtures::FOLDER_TRUST_2_1_356), FocusPlan::Down(1), "기본 포커스는 No, exit 다");
     }
 
     /// ★(1.1.6 dbg-queue-approval) 폴더신뢰 이동 계획 — 기본 포커스 가정이 아니라 화면 라벨로 고른다.

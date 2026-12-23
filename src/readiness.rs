@@ -499,12 +499,15 @@ fn gate_block_left_behind(g: &Gate, screen: &str, marker: Option<&str>) -> bool 
     }
     // 축 ② — 관문 블록의 끝 = 이 화면에서 관측된 needle·위젯 문면 중 **가장 뒤**의 끝 위치.
     let mut block_end: Option<usize> = None;
-    for s in g.needles.iter().chain(g.widget.iter()) {
-        let f = first_run_gates::flatten(s);
+    // ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 위젯은 식별([`Gate::matches`])과 같이 대소문자를 가리지 않고 찾는다(소문자 꼬리를
+    //   놓치면 블록 끝이 앞당겨져 창이 떠 있는데 「지나갔다」 로 기운다). ASCII 만 바꾸므로 바이트 자리는 같다.
+    let fs_lc = fs.to_ascii_lowercase();
+    let widgets = g.widget.iter().map(|w| (&fs_lc, first_run_gates::flatten(w).to_ascii_lowercase()));
+    for (hay, f) in g.needles.iter().map(|n| (&fs, first_run_gates::flatten(n))).chain(widgets) {
         if f.is_empty() {
             continue;
         }
-        if let Some(i) = fs.rfind(f.as_str()) {
+        if let Some(i) = hay.rfind(f.as_str()) {
             let end = i + f.len();
             block_end = Some(block_end.map_or(end, |b| b.max(end)));
         }
@@ -586,7 +589,8 @@ pub fn idle_quiet_from(quiet_secs: Option<f64>) -> Option<bool> {
         .map(|q| q >= BOOT_VALVE_QUIET_SECS)
 }
 
-/// 확인/취소 푸터 — 두 조각이 **모두** 있어야 한다(AND · 코퍼스 `widget` 의 부분집합).
+/// 확인/취소 푸터 — 두 조각이 **모두** 있어야 한다(AND · 코퍼스 `widget` 의 부분집합). 대조는 ASCII 대소문자 무시
+/// (★1.1.24 · TICKET=cysr-1124-modalread-1223 — claude 2.1.356 은 `enter to confirm · esc to cancel`).
 pub const MODAL_FOOTER: [&str; 2] = ["Enter to confirm", "Esc to cancel"];
 /// 종료 선택지 라벨 — 커서가 이 위에 있으면 Return 한 발이 좌석을 죽인다(면책 창의 기본 포커스).
 pub const MODAL_EXIT_LABEL: &str = "No, exit";
@@ -1159,7 +1163,7 @@ fn clipped_choice_cursor(
 ///
 /// 규칙(하나라도 걸리면 `Some`):
 ///   ⓐ `cursor-on-exit`        — `❯` 뒤(선택 번호 `N.` 이 있어도 좋다)에 `No, exit`.
-///   ⓑ `confirm-cancel-footer` — 평탄화 화면에 `Enter to confirm` ∧ `Esc to cancel`.
+///   ⓑ `confirm-cancel-footer` — 평탄화 화면에 `Enter to confirm` ∧ `Esc to cancel`(대소문자 무시).
 ///   ⓒ `choice-row`            — `N.` 바로 뒤에 선택지 라벨([`MODAL_CHOICE_LABELS`]) · `N` 앞은
 ///                               경계(문두·공백·`❯`)여야 한다(에코·본문 안의 우연한 `2.` 배제).
 ///   ⓓ `cursor-on-numbered-item` — `❯ N.`(뒤가 공백/문말) — 선택기의 커서 행 그 자체. 잘린
@@ -1249,11 +1253,12 @@ pub fn modal_signature_with_marker(screen: &str, marker: Option<&str>) -> Option
     }
 
     // ⓑ — 확인/취소 푸터(평탄화 공간 · 화면 단위 AND).
+    let flat_lc: Vec<char> = flat.iter().map(char::to_ascii_lowercase).collect();
     let footer_ends: Vec<usize> = MODAL_FOOTER
         .iter()
         .filter_map(|f| {
-            let ff: Vec<char> = first_run_gates::flatten(f).chars().collect();
-            rfind_chars(&flat, &ff).map(|i| i + ff.len())
+            let ff: Vec<char> = first_run_gates::flatten(f).to_ascii_lowercase().chars().collect();
+            rfind_chars(&flat_lc, &ff).map(|i| i + ff.len())
         })
         .collect();
     if footer_ends.len() == MODAL_FOOTER.len() {
@@ -4913,7 +4918,7 @@ mod tests {
             //   `Enter to confirm` ∧ `Esc to cancel` 푸터가 전경이라 모달이다.
             let expect_modal = matches!(
                 id,
-                "audit-log-line" | "live-permission-prompt" | "custom-api-key-modal-2.1.261"
+                "audit-log-line" | "live-permission-prompt" | "custom-api-key-modal-2.1.261" | "custom-api-key-modal-2.1.356"
             );
             assert_eq!(
                 modal_signature(screen).is_some(),
@@ -5699,6 +5704,26 @@ mod tests {
         assert!(MODAL_CHOICE_LABELS.contains(&MODAL_EXIT_LABEL));
     }
 
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 확인/취소 푸터는 대소문자를 가리지 않는다 — claude 2.1.356 은
+    /// `enter to confirm · esc to cancel` 로 그린다. 번호도 아는 라벨도 없는 창(API 키 확인)은 이 푸터가 유일한 그물이다.
+    /// 대조: 반쪽 푸터(gemini 작업 중 `esc to cancel` · 한도 대기 상태줄)는 서명이 아니고, 본문 인용은 빈 입력창이 아래에 있으면 전경이 아니다.
+    #[test]
+    fn modal_footer_reads_both_letter_cases_and_ignores_half_or_quoted_footers() {
+        for screen in [first_run_gates::fixtures::CUSTOM_API_KEY_MODAL_2_1_261, first_run_gates::fixtures::CUSTOM_API_KEY_MODAL_2_1_356] {
+            let sig = modal_foreground(screen, Some("❯")).expect("API 키 창을 창으로 못 읽었다");
+            assert!(sig.kinds.contains(&"confirm-cancel-footer"), "{:?}", sig.kinds);
+        }
+        let rule = "─".repeat(60);
+        let idle = format!("{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n");
+        for half in ["⠧ Working... (esc to cancel, 12s)", "Usage limit reached · continuing automatically at 6am · esc to cancel"] {
+            assert_eq!(modal_signature(&format!("{half}\n{idle}")), None, "{half}");
+        }
+        for foot in ["Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel"] {
+            let quoted = format!("● 그 창 꼬리는 이렇다\n  {foot}\n\n{idle}");
+            assert_eq!(modal_foreground(&quoted, Some("❯")), None, "본문 인용을 전경 창으로 읽었다: {foot}");
+        }
+    }
+
     #[test]
     fn idle_quiet_from_folds_missing_and_non_finite_to_unobserved() {
         assert_eq!(idle_quiet_from(None), None);
@@ -5725,7 +5750,7 @@ mod tests {
                 // ★(0.14.31 · WP-1 H-2) 실측 벤더 모달(2.1.261 커스텀 API 키 확인창)은 코퍼스 밖이지만
                 //   `Enter to confirm` ∧ `Esc to cancel` 푸터가 전경이라 H-1 의 모달 축이 보류한다 —
                 //   그 보류가 곧 "코퍼스에 없는 새 관문에 Return 이 나가지 않는다" 의 실측 증거다.
-                "live-permission-prompt" | "audit-log-line" | "custom-api-key-modal-2.1.261" => assert!(
+                "live-permission-prompt" | "audit-log-line" | "custom-api-key-modal-2.1.261" | "custom-api-key-modal-2.1.356" => assert!(
                     held_as(&v, MODAL_UNKNOWN_ID),
                     "{id}: 모달 어휘가 전경인데 보류가 아니다: {v:?}"
                 ),

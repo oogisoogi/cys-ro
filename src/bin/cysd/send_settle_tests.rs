@@ -2122,3 +2122,7 @@ mod b16_fix;
 // ★(1.1.16 · TICKET=cysr-1116-backlog-fix2-1118) 재검 R1~R3 재현 → 단언 시험(같은 픽스처를 쓰는 자식 모듈).
 #[path = "b16_fix2_tests.rs"]
 mod b16_fix2;
+
+// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) Claude Code 2.1.356 새 창 글 — 창 판독의 놓침·헛막음 표(같은 픽스처를 쓰는 자식 모듈).
+#[path = "modal_read_1124_tests.rs"]
+mod modal_read_1124;

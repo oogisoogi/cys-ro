@@ -330,8 +330,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     (시험 r10_app_keystrokes_reach_the_dialog = 허락·질문 창에서 Return·숫자·화살표·Ctrl-U 바이트 그대로). 사람 길에서 달라진 것 하나 = 대화 화면의 말(clear_first)이
   //     승인·질문 창 위에서 거절되고 앱이 붙잡는다(뜻한 변경 · 시험 r11_…). 스위치 CYS_ANSWER_GATE=0 이면 종전 그대로.
   //   · ★1.1.25 ← 1.1.24 낼 머리 05e96ad92 합침(의식적 재핀 · handlers → 443d447d3248b6f8…) = 바로 위 둘의 합(관문 S2 ∪ m24 시험 넷) · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 처분 1·2 · 의식적 재핀 · handlers 443d447d… → 6b6ddfcce3327db0…) send_key 의 「보류된 글 + 창」 갈래만 바뀜(큐로 한 번 · 순환 글은
+  //     미배달로 끝냄). surface.send_text 갈래와 앱 글쇠 길은 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "443d447d3248b6f89284460cdfdeaf8d979eb573074b0dadb30a707be50d85d4",
+    "src/bin/cysd/handlers.rs": "6b6ddfcce3327db02604d4ea9f6cdff092aaf201b42ce1d51e2c3e00c7dbc4a4",
     "src/bin/cysd/state.rs": "671715e01a5bdd20ddbfa267d488085f6c85411c7c7d07a932484d23fe5421c5",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

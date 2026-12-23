@@ -305,7 +305,8 @@ fn modaltail_auto_check_notice_names_keys_that_work() {
     }
 }
 
-/// ★(합침 · TICKET=cysr-1125-merge-1223 · master#65f31412) 승인 창 관문도 자동 모드 확인 창을 창으로 본다 — `seat_dialog_visible` → `seat_approval_pending` → `is_confirm_dialog`.
+/// ★(합침 · TICKET=cysr-1125-merge-1223 · master#65f31412) 승인 창 관문도 자동 모드 확인 창을 창으로 본다. 관문은 두 길로 본다 — 키 길(`seat_approval_pending` → `is_confirm_dialog`)과
+/// 글 길(`readiness::modal_foreground`). 하나가 빠져도 관문은 다른 길로 막으므로, 순환 `/clear` 와 초안 게이트가 혼자 쓰는 키 길은 따로 잰다.
 /// 못 보면 깃발 없는 Return 이 「자동 모드에 머묾」 을 대신 고른다. 창이 사라진 화면은 창이 아니다.
 #[test]
 fn modaltail_answer_gate_sees_the_auto_check_window() {
@@ -314,9 +315,11 @@ fn modaltail_answer_gate_sees_the_auto_check_window() {
     for (name, rows, cols, text) in auto_check() {
         show_sized(&t, *rows, *cols, text);
         assert!(crate::governance::seat_dialog_visible(&fx.daemon, &t), "{name}: 관문이 창으로 못 본다");
+        assert!(crate::governance::seat_approval_pending(&fx.daemon, &t), "{name}: 키 길이 창으로 못 본다");
     }
     show_sized(&t, 40, 120, include_str!("testdata/claude_2_1_357_auto_check_dismissed_120x40.txt"));
     assert!(!crate::governance::seat_dialog_visible(&fx.daemon, &t), "닫힌 뒤의 화면을 창으로 본다");
+    assert!(!crate::governance::seat_approval_pending(&fx.daemon, &t), "닫힌 뒤의 화면을 키 길이 창으로 본다");
 }
 
 /// ★(TICKET=cysr-1125-seamfix-1224 · 고침 3) 그 창이 **마스터 자신**에게 뜨면 깨울 마스터가 없다 — 사람에게 보이는 알림을 하나 낸다: 같은 창에 한 번 · 자기 큐에는 안 넣음 ·

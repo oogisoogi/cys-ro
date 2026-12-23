@@ -33,28 +33,33 @@ email_allow_re='example\.com|noreply|anthropic'
 #   api_key 류는 *따옴표 친 리터럴 값*(>=12자)만 매칭 → 함수호출·변수참조 오탐 제외.
 token_re='sk-ant-[A-Za-z0-9]|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{16,}|Bearer [A-Za-z0-9._-]{16,}|(api[_-]?key)["'"'"' ]*=[ ]*["'"'"'][A-Za-z0-9/+=_-]{12,}'
 
-findings="$(mktemp)"; cand="$(mktemp)"; trap 'rm -f "$findings" "$cand"' EXIT
+findings="$(mktemp)"; cand="$(mktemp)"; mark="$(mktemp)"; trap 'rm -f "$findings" "$cand" "$mark"' EXIT
 
 # 후보 고르기(1.1.25) — 아래 네 규칙과 같은 무늬를 grep 한 번에 넘겨 「하나라도 걸리는 파일」 만 추린다.
 #   판정은 하지 않는다: 허용 목록·건너뛰기·줄 출력은 모두 아래 고리가 종전 그대로 한다(잡는 것이 같다).
 #   무늬를 하나로 잇지 않고 -e 로 따로 넘긴다(깨진 글자가 든 줄에서도 규칙마다 따로 돌 때와 같게).
-#   grep 이 0·1 이 아닌 값으로 끝나면 추린 목록을 믿지 않고 전부 훑는다(느려질 뿐 놓치지 않는다).
+#   ★추린 목록은 증거가 있을 때만 믿는다: 200개씩 나눠 부르고, 묶음마다 맨 끝에 반드시 걸리는 표식 파일을 붙인다.
+#   「끝 코드 0 이고 마지막 이름이 표식」 이 아니면 그 묶음은 전부 훑는다(느려질 뿐 놓치지 않는다).
+#   끝 코드만으로는 모른다 — 인자가 너무 길어 grep 이 안 뜨거나 후보 파일을 못 열어도 맥 bash 3.2 는 1(안 걸림)을 낸다.
 mac_re='/Users/[A-Za-z0-9._-]+'
 linux_re='/home/[A-Za-z0-9._-]+'
 email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+printf '/Users/x\n' > "$mark" || true
 present=()
 for f in "${files[@]}"; do if [ -f "$f" ]; then present+=("$f"); fi; done
 hits=()
-if [ "${#present[@]}" -gt 0 ]; then
-  rc=0
-  grep -lE --null -e "$mac_re" -e "$linux_re" -e "$email_re" -e "$token_re" -- "${present[@]}" > "$cand" 2>/dev/null || rc=$?
-  if [ "$rc" -le 1 ]; then
-    while IFS= read -r -d '' f; do hits+=("$f"); done < "$cand"
-  else
-    echo "scan-pack-secrets: 후보 고르기 실패(grep 끝 코드 $rc) — 파일 전부를 하나씩 훑는다" >&2
-    hits=("${present[@]}")
+for ((i = 0; i < ${#present[@]}; i += 200)); do
+  batch=("${present[@]:i:200}"); got=(); last=""; rc=0
+  grep -lE --null -e "$mac_re" -e "$linux_re" -e "$email_re" -e "$token_re" -- "${batch[@]}" "$mark" > "$cand" 2>/dev/null || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    while IFS= read -r -d '' f; do got+=("$f"); last="$f"; done < "$cand"
   fi
-fi
+  if [ "$rc" -eq 0 ] && [ "$last" = "$mark" ]; then
+    for f in "${got[@]}"; do if [ "$f" != "$mark" ]; then hits+=("$f"); fi; done
+  else
+    hits+=("${batch[@]}")
+  fi
+done
 
 for f in ${hits[@]+"${hits[@]}"}; do
   [ -f "$f" ] || continue
@@ -64,7 +69,7 @@ for f in ${hits[@]+"${hits[@]}"}; do
   while IFS=: read -r ln m; do
     [ -n "$ln" ] || continue
     name=${m#/Users/}
-    if [[ "$name" =~ $ph_re ]]; then continue; fi
+    if printf '%s' "$name" | grep -qE "$ph_re"; then continue; fi
     printf '%s:%s:%s\n' "$f" "$ln" "$m" >> "$findings"
   done < <(grep -noE "$mac_re" "$f" 2>/dev/null || true)
 
@@ -72,7 +77,7 @@ for f in ${hits[@]+"${hits[@]}"}; do
   while IFS=: read -r ln m; do
     [ -n "$ln" ] || continue
     name=${m#/home/}
-    if [[ "$name" =~ $ph_re ]]; then continue; fi
+    if printf '%s' "$name" | grep -qE "$ph_re"; then continue; fi
     printf '%s:%s:%s\n' "$f" "$ln" "$m" >> "$findings"
   done < <(grep -noE "$linux_re" "$f" 2>/dev/null || true)
 

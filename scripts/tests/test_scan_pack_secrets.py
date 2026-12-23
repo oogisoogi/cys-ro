@@ -196,15 +196,71 @@ class ScanPackSecrets(unittest.TestCase):
             counts.append(len(log.read_text().splitlines()))
         self.assertLess(counts[1] * 10, counts[0], f"옛 {counts[0]} · 새 {counts[1]}")
 
+    def must_find(self, d, env=None, want="hiddenuser"):
+        got = run_scan(NEW, d, env)
+        self.assertEqual(got[0], 1, got)
+        self.assertIn(want, got[2].decode("utf-8", "replace"))
+
     def test_prefilter_failure_is_not_a_pass(self):
-        """후보를 고르는 grep(-l)이 망가지면 「깨끗함」 이 아니라 전부 훑어야 한다."""
-        d = self.repo([("h/a.md", "clean"), ("h/b.md", f"{U}hiddenuser")])
-        for rc in (2, 126, 137):
-            with self.subTest(rc):
-                env = self.shims(d, f'case "$1" in -l*) exit {rc};; esac\nexec REAL "$@"\n')
-                got = run_scan(NEW, d, {**env, "SPAWN_LOG": str(d / "log")})
-                self.assertEqual(got[0], 1, got)
-                self.assertIn(f"{U}hiddenuser", got[2].decode())
+        """후보를 고르는 grep(-l)이 망가지면 「깨끗함」 이 아니라 전부 훑어야 한다 — 끝 코드가 멀쩡해 보여도."""
+        d = self.repo([("h/a.md", f"{U}firstuser"), ("h/b.md", f"{U}hiddenuser"), ("h/c.md", "clean")])
+        cut = "printf 'cysjavis-pack/h/a.md\\0'; "  # 첫 이름만 주고 잘림
+        for what in ("exit 0", "exit 1", "exit 2", "exit 126", "exit 137", cut + "exit 0", cut + "exit 1"):
+            with self.subTest(what):
+                env = self.shims(d, f'case "$1" in -l*) {what};; esac\nexec REAL "$@"\n')
+                self.must_find(d, {**env, "SPAWN_LOG": str(d / "log")})
+
+    def test_batch_edges(self):
+        """후보는 200개씩 묶는다 — 묶음의 처음·끝 파일이 빠지지 않는다."""
+        edges = (0, 199, 200, 201, 399, 400)
+        d = self.repo([(f"j/{k:03}.md", f"{U}edge{k:03}" if k in edges else "") for k in range(401)])
+        rc, _, err = run_scan(NEW, d)
+        self.assertEqual(rc, 1)
+        for k in edges:
+            self.assertIn(f"{U}edge{k:03}", err.decode())
+
+    LONG = "/".join(["n" * 200] * 4)  # 경로 하나 800바이트 남짓
+
+    def test_real_arg_limit_long_list(self):
+        """(codex 1R P0) 추적 경로 합계가 운영체제 인자 한도를 넘는 팩."""
+        n = os.sysconf("SC_ARG_MAX") // 800 + 50
+        d = self.repo([(f"i/{self.LONG}/{k}.png", "") for k in range(n)] + [("i/tail.md", f"{U}hiddenuser")])
+        self.must_find(d)
+
+    def test_real_arg_limit_inside_one_batch(self):
+        """환경값이 커서 묶음 하나도 못 띄우는 때 — grep 이 진짜로 안 뜬다."""
+        d = self.repo([(f"i/{self.LONG}/{k}.png", "") for k in range(190)] + [("i/tail.md", f"{U}hiddenuser")])
+        room = min(os.sysconf("SC_ARG_MAX"), 2 << 20) - 110_000
+        env = {f"FILL{k}": "f" * 100_000 for k in range(room // 100_100)}
+        self.assertNotEqual(self.batch_rc(d, env), 0, "이 환경에서 묶음이 떠 버려 시험이 되지 않는다")
+        self.must_find(d, env)
+
+    def batch_rc(self, d, env):
+        names = subprocess.run(["git", "ls-files", "-z", "cysjavis-pack"], cwd=d, capture_output=True).stdout.split(b"\0")[:-1]
+        try:
+            return subprocess.run([b"/usr/bin/grep", b"-l", b"x", b"--", *names], cwd=d, env={"PATH": "/usr/bin:/bin", **env}).returncode and 1
+        except OSError:
+            return 126
+
+    def test_candidate_file_cannot_be_opened(self):
+        """(codex 1R P0) 임시 파일을 못 여는 때."""
+        d = self.repo([("h/b.md", f"{U}hiddenuser")])
+        p = subprocess.run(["bash", "-c", 'umask 0200; exec bash "$0"', str(NEW)], cwd=d, capture_output=True,
+                           env={"PATH": "/usr/bin:/bin", "HOME": str(d)})
+        if os.geteuid() == 0:
+            self.assertEqual(p.returncode, 1, p)  # root 는 열려 버린다 — 그래도 잡아야 한다
+        self.assertNotEqual(p.returncode, 0, p)
+        self.assertNotIn(b"OK", p.stdout)
+
+    def test_shell_options_do_not_change_verdict(self):
+        """(codex 1R P1) BASH_ENV 의 nocasematch 가 허용 이름(x·you·NAME)을 넓히지 않는다."""
+        d = self.repo([("h/case.md", f"{U}X {H}name {U}You")])
+        rc = d / "bashenv"
+        rc.write_text("shopt -s nocasematch\n")
+        new = self.same(d, {"BASH_ENV": str(rc)})
+        self.assertEqual(new[0], 1)
+        for want in (f"{U}X", f"{H}name", f"{U}You"):
+            self.assertIn(want, new[2].decode())
 
 
 if __name__ == "__main__":

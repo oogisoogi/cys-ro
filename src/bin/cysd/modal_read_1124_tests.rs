@@ -165,6 +165,16 @@ fn modalread_ordinary_screens_are_not_windows() {
             }
         }
     }
+    // codex·agy 좌석의 답 본문에 같은 꼬리가 있는 꼴.
+    for (agent, bin) in [("codex", "codex"), ("gemini", "agy")] {
+        *t.agent_meta.lock().unwrap() = Some((agent.into(), bin.into()));
+        let below = cys::first_run_gates::fixtures::IDLE_INPUT_BOXES.iter().find(|(n, _)| *n == bin).unwrap().1;
+        show(&t, &format!("● 창 안내의 뜻:\n  ❯ 1. Red\n  ↑/↓ to navigate · enter to select · esc to cancel\n  enter to confirm · esc to cancel\n{below}"));
+        if crate::governance::seat_approval_pending(&fx.daemon, &t) {
+            wrong.push(format!("{agent}-body"));
+        }
+    }
+    *t.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
     // 실제 함대 좌석의 정상 화면 표본(글자 가림판) — 창 서명 전 축이 0.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd/testdata/fleet_normal_screens");
     let mut n = 0;

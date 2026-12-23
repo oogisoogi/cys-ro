@@ -403,9 +403,9 @@ impl Gate {
     /// 공백 제거본이 위험해지는 것은 needle 이 **짧고 에코에 포함될 때**뿐인데, 그 조건은
     /// `no_needle_is_contained_in_any_confirm_echo` 불변식이 원천 차단한다.
     ///
-    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) **위젯만** 대소문자를 가리지 않는다 — claude 2.1.356 은 꼬리를
-    /// `enter to confirm · esc to cancel` 로 그린다(신뢰·면책 창 실측). 위젯은 needle 뒤의 AND 가드라 풀어도 혼자
-    /// 관문을 세우지 못한다. needle 은 글자 그대로 본다.
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 위젯은 화면 **맨 아래 힌트 줄**([`bottom_hint`])에서만 대소문자를 가리지
+    /// 않는다 — claude 2.1.356 은 꼬리를 `enter to confirm · esc to cancel` 로 그린다(신뢰·면책 창 실측). 화면 전체에서
+    /// 풀면 그 창을 설명한 답 본문이 관문으로 읽힌다(codex 1R). needle 은 글자 그대로 본다.
     pub fn matches(&self, screen: &str) -> bool {
         let norm = normalize(screen);
         let flat = flatten(screen);
@@ -424,11 +424,7 @@ impl Gate {
         if !self.needles.iter().any(hit) {
             return false;
         }
-        let (norm_lc, flat_lc) = (norm.to_ascii_lowercase(), flat.to_ascii_lowercase());
-        self.widget.iter().all(|s| {
-            let (n, f) = (normalize(s).to_ascii_lowercase(), flatten(s).to_ascii_lowercase());
-            (!n.is_empty() && norm_lc.contains(&n)) || (!f.is_empty() && flat_lc.contains(&f))
-        })
+        self.widget.iter().all(|w| hit(w) || bottom_hint(screen, &[w]).is_some())
     }
 }
 
@@ -441,6 +437,22 @@ pub enum FocusPlan {
     Down(u8),
     /// 판정 불가 — 아무 키도 보내지 않는다(fail-closed).
     Hold,
+}
+
+/// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R) 화면 **맨 아래 힌트 줄**에 `wants` 가 다 있는가 — 비지 않은 마지막 행(좁은 창에서 접히면 두 행)을
+/// `·` 로 나눈 조각이 그 문구 **자체**여야 한다(대소문자 무시). 반환 = 힌트 줄이 차지한 행 수.
+///
+/// 왜 맨 아래인가: 창이 떠 있는 동안 꼬리는 화면의 마지막 글 줄이다(claude 2.1.356 실제 창 13장 · 상태줄을 켜도 아래에 줄이
+/// 안 붙는다). 그 글을 설명한 **답 본문**은 아래에 입력창·상태줄이 있어 걸리지 않는다 — 마커를 몰라도 성립하므로
+/// codex·agy 좌석과 마커 없는 판독(`readiness::modal_signature` · 주입 가드)도 같은 규칙으로 갈린다.
+pub fn bottom_hint(screen: &str, wants: &[&str]) -> Option<usize> {
+    let rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    (1..=2).find(|&n| {
+        rows.len() >= n && {
+            let line = rows[rows.len() - n..].join(" ");
+            wants.iter().all(|w| line.split('·').any(|c| normalize(c).eq_ignore_ascii_case(&normalize(w))))
+        }
+    })
 }
 
 /// 공백을 1칸으로 접는다(줄바꿈·들여쓰기 흡수).
@@ -2529,6 +2541,14 @@ pub mod fixtures {
         \x20   Yes, I accept\n\
         \n\
         \x20 enter to confirm · esc to cancel\n";
+
+    /// 빈 입력창 아랫부분(에이전트별 꼴 · 본문 아래에 이어 붙이는 검체 재료 · TICKET=cysr-1124-modalread-1223 · codex 1R). claude = 2.1.356 실측 줄이기 ·
+    /// codex·agy = 이 저장소의 기존 검체 꼴을 따라 지은 것(실화면 아님).
+    pub const IDLE_INPUT_BOXES: &[(&str, &str)] = &[
+        ("claude", "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents\n"),
+        ("codex", "\n› Ask Codex to do anything\n\n  gpt-6-astra medium · ~/work\n"),
+        ("agy", "────────────────────────────────────────\n> \n────────────────────────────────────────\n  ? for shortcuts                                        Gemini 3.8 Flash\n"),
+    ];
 
     /// ★claude 2.1.356 실측(위와 같은 회차 · 지어낸 `ANTHROPIC_API_KEY`) — 코퍼스 밖 모달([`CUSTOM_API_KEY_MODAL_2_1_261`] 의 새 글).
     pub const CUSTOM_API_KEY_MODAL_2_1_356: &str = "────────────────────────────────────────\n\
@@ -5250,6 +5270,20 @@ mod tests {
         assert_eq!(id("warning: claude code running in bypass permissions mode\nenter to confirm · esc to cancel\n"), None);
         let trust = gs.iter().find(|g| g.id == "folder-trust").unwrap();
         assert_eq!(trust.focus_plan(fixtures::FOLDER_TRUST_2_1_356), FocusPlan::Down(1), "기본 포커스는 No, exit 다");
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R) 새 소문자 꼬리는 **화면 맨 아래 힌트 줄**일 때만 관문의 근거다 — 신뢰·면책 창 글을 통째로
+    /// 인용한 답이 입력창 위에 있어도(claude·codex·agy) 그 관문으로 읽지 않는다. 대조 = 같은 글이 맨 아래면 관문이다.
+    #[test]
+    fn quoted_2_1_356_gate_text_above_an_input_box_is_not_a_gate() {
+        let gs = builtin();
+        for (gate, text) in [("folder-trust", fixtures::FOLDER_TRUST_2_1_356), ("bypass-disclaimer", fixtures::BYPASS_DISCLAIMER_2_1_356)] {
+            assert_eq!(identify(&gs, text).map(|g| g.id.as_str()), Some(gate));
+            for &(agent, below) in fixtures::IDLE_INPUT_BOXES {
+                let quoted = format!("● 그 창은 이렇게 묻는다:\n{text}\n{below}");
+                assert_eq!(identify(&gs, &quoted).map(|g| g.id.as_str()), None, "{gate}/{agent}: 본문 인용을 관문으로 읽었다");
+            }
+        }
     }
 
     /// ★(1.1.6 dbg-queue-approval) 폴더신뢰 이동 계획 — 기본 포커스 가정이 아니라 화면 라벨로 고른다.

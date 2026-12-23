@@ -1688,6 +1688,18 @@ mod tests {
         assert!(confirm_allowed(&obs(fixtures::FOLDER_TRUST, &base), GATE_FOLDER_TRUST));
     }
 
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R) 부팅 판독만 풀면 지침 주입이 같은 본문에 또 막힌다 — 주입 가드도 새 꼬리를 인용한 답 위에서는
+    /// 보내고, 실제 창에서는 그대로 보류한다.
+    #[test]
+    fn injection_is_not_held_by_an_answer_that_quotes_the_new_footer() {
+        let gs = gates();
+        for &(agent, below) in fixtures::IDLE_INPUT_BOXES {
+            let screen = format!("● 창 안내의 뜻:\n  enter to confirm · esc to cancel\n{below}");
+            assert!(!decide(&obs(&screen, &gs)).blocks(), "{agent}: 답변 본문 때문에 주입이 보류됐다");
+        }
+        assert!(decide(&obs(fixtures::CUSTOM_API_KEY_MODAL_2_1_356, &gs)).blocks());
+    }
+
     /// ★(0.14.31 · WP-1 H-2 · **실측**) 2026-09-08 격리 계측에서 claude 2.1.261 이 실제로 그린
     /// **코퍼스 밖 모달**(커스텀 API 키 확인창 · 기본 포커스가 `No (recommended)` · 번호 없음)이
     /// 주입 가드에서도 보류된다.

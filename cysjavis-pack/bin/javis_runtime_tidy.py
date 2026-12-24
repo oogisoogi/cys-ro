@@ -65,17 +65,17 @@ def applies(root):
         return False
 
 
-def _bundled(root, args, **kw):
+def _bundled(root, args, feed, timeout):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
     return subprocess.run([os.path.join(root, "python", "python.exe")] + args, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, **NOWIN, **kw)
+                          stderr=subprocess.DEVNULL, input=feed, timeout=timeout, **NOWIN)
 
 
 def user_site(root):
     """동봉 파이썬이 스스로 답한 사용자 site. 꺼져 있거나 못 물으면 None(= 옮기지 않는다)."""
     try:
         r = _bundled(root, ["-c", "import site;print(site.getusersitepackages() if site.ENABLE_USER_SITE else '')"],
-                     stdin=subprocess.DEVNULL, timeout=30)
+                     b"", 30)
     except (OSError, subprocess.SubprocessError):
         return None
     out = r.stdout.decode("utf-8", "replace").strip()
@@ -85,7 +85,7 @@ def user_site(root):
 def compile_sources(root, paths):
     """새 자리에서 바이트코드를 다시 굽는다(창에서는 .pyc 를 안 쓰므로 없으면 매번 느리다). 실패해도 꾸러미는 쓸 수 있다."""
     try:
-        _bundled(root, ["-m", "compileall", "-q", "-i", "-"], input="\n".join(paths).encode("utf-8"), timeout=60)
+        _bundled(root, ["-m", "compileall", "-q", "-i", "-"], "\n".join(paths).encode("utf-8"), 60)
     except (OSError, subprocess.SubprocessError):
         pass
 

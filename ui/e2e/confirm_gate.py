@@ -284,6 +284,18 @@ def main() -> int:
             check(n == 1 and errs == [], f"그 뒤 입력칸에서 새로 누른 Enter → 보냄 1 ({n} · {errs[:2]})")
             ctx.close()
 
+        print("== 말로 연 컨트롤 센터 뒤로 Enter 가 새지 않음")
+        ctx, pg, errs = page()
+        pg.click(".cv-input"); pg.keyboard.type("draft text")
+        pg.evaluate("() => window.__emit('daemon-event', { name: 'ui.open_panel', socket_slug: 'base', surface_id: null, payload: { panel: 'control-center' } })")
+        pg.clock.run_for(300)
+        check(pg.evaluate("() => !document.getElementById('cc-panel').hidden && document.activeElement !== document.querySelector('.cv-input')"), "패널 열림 · 자판 뗌")
+        pg.keyboard.press("Enter"); pg.clock.run_for(300)
+        pg.click("#btn-cc-close"); pg.clock.run_for(300)
+        st = pg.evaluate("() => { const i = document.querySelector('.cv-input'); return [document.activeElement === i, i.value, window.__CHAT.writes.length]; }")
+        check(st == [True, "draft text", 0] and not errs, f"닫으면 자판 복귀 · 글 그대로 · 보냄 0 {st} {errs[:2]}")
+        ctx.close()
+
         # (1.1.25 · sweep-cysui-1224 F12 · ui-voice-1224 묶음 1·3) 어두운 모양 칸 — 칠해진 색의 대비 4.5 이상 · 낮은 창에서 입력칸이 화면 안 · 물음이 잘리지 않음 · 알림이 보내기를 덮지 않음
         for w, hgt in ((1280, 640), (1093, 534)):
             print(f"== H 어두운 모양 {w}×{hgt}")

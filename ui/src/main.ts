@@ -10615,9 +10615,19 @@ function onDaemonEvent(event: Record<string, unknown>) {
     }
     return;
   }
+  // (1.1.25 · sweep-cysui-1224 F6) 저절로 연 패널 뒤로 Enter 가 새지 않게 자판을 뗀다. 쓰던 글은 그대로 남긴다.
+  function blurCoveredInput() {
+    const typing = document.activeElement as HTMLElement | null;
+    if (typing && document.getElementById("view-host")?.contains(typing)) {
+      if ((typing as HTMLTextAreaElement).value) ccReturnFocus = typing;
+      typing.blur();
+    }
+  }
   // (tabs-sidebar 2d · master#b1b8d7df) 말로 열기 — `cys open-control-center` → 데몬 이벤트 → 컨트롤 센터 열기(단추가 숨어 있어도).
   if (name === "ui.open_panel") {
     if (payload.panel === "control-center") setCcOpen(true, "ui.open_panel");
+    else return;
+    blurCoveredInput();
     return;
   }
   if (name === "approval.stalled") {
@@ -10630,12 +10640,7 @@ function onDaemonEvent(event: Record<string, unknown>) {
     (evWatch ?? masterWatch).onStalled(payload.request_id); // (1.1.25 ㉮) 방치된 이 요청은 비상 — 아래에서 여는 창에 보인다
     openFeed("approval.stalled");
     refreshFeed();
-    // (1.1.25 · sweep-cysui-1224 F6) 저절로 연 패널이 쓰던 대화 입력칸을 덮는다 — 보이지 않는 칸의 Enter 가 마스터에게 나가지 않게 자판을 뗀다(쓰던 글은 그대로 남는다).
-    const typing = document.activeElement as HTMLElement | null;
-    if (typing && document.getElementById("view-host")?.contains(typing)) {
-      if ((typing as HTMLTextAreaElement).value) ccReturnFocus = typing;
-      typing.blur();
-    }
+    blurCoveredInput();
     refreshSidebarStatus();
     return;
   }

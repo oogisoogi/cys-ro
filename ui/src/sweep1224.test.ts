@@ -188,7 +188,7 @@ describe("F6 — 저절로 열린 승인 창이 덮은 대화 입력칸에서 �
 // (TICKET=cysr-1125-final-1224) 위에서 뗀 자판을 패널을 닫을 때 돌려준다.
 describe("저절로 열린 승인 창을 닫으면 쓰던 대화 입력칸으로 자판이 돌아온다", () => {
   /** 경보 → (그사이 active 가 바뀜) → 닫기. 돌아온 횟수. */
-  const run = (o: { value?: string; active?: Any; gone?: boolean; twice?: boolean; byHand?: boolean } = {}) => {
+  const run = (o: { value?: string; active?: Any; gone?: boolean; twice?: boolean; byHand?: boolean; byVoice?: boolean } = {}) => {
     let back = 0;
     const field: Any = { value: o.value ?? "쓰던 글", isConnected: !o.gone, matches: () => true, blur: () => void (d.activeElement = d.body), focus: () => void back++ };
     const inPanel = { matches: () => true };
@@ -197,6 +197,10 @@ describe("저절로 열린 승인 창을 닫으면 쓰던 대화 입력칸으로
     const f = load(["onDaemonEvent", "setCcOpen"], w);
     w.openFeed = () => f.setCcOpen(true, "approval.stalled");
     if (o.byHand) f.setCcOpen(true, "user.button");
+    else if (o.byVoice) {
+      f.onDaemonEvent({ name: "ui.open_panel", socket_slug: "base", payload: { panel: "control-center" } });
+      expect([w.ccOpen, d.activeElement === field, field.value]).toEqual([true, false, "쓰던 글"]);
+    }
     else for (let i = 0; i < (o.twice ? 2 : 1); i++) f.onDaemonEvent({ name: "approval.stalled", socket_slug: "base", payload: {} });
     if (o.active) d.activeElement = o.active === "panel" ? inPanel : o.active;
     f.setCcOpen(false);
@@ -204,6 +208,9 @@ describe("저절로 열린 승인 창을 닫으면 쓰던 대화 입력칸으로
     f.setCcOpen(false); // 사람이 다시 열고 닫음 = 되풀이하지 않는다
     return back;
   };
+  test("ui.open_panel 도 자판을 떼고 쓰던 글을 남긴 뒤 닫으면 한 번 돌려준다", () => {
+    expect(run({ byVoice: true })).toBe(1);
+  });
   test("글이 있으면 한 번 돌아옴 · 경보가 두 번 와도 · 닫기 단추나 패널 안 칸에 자판이 있어도", () => {
     expect([run(), run({ twice: true }), run({ active: { matches: () => false } }), run({ active: "panel" })]).toEqual([1, 1, 1, 1]);
   });

@@ -4749,6 +4749,11 @@ function peekTick(): void {
   }
   for (const rt of panes.values()) if (rt.peek && peekState?.rt !== rt) rt.setPeek(false);
 }
+/** (1.1.25 · sweep-cysui-1224 F6) 작업 화면의 창으로 데려가는 단추 — 대화 화면이면 먼저 작업 화면으로 바꾼 뒤에 한다(숨은 화면의 창은 보이지도 포커스를 받지도 못한다). 작업 화면이면 종전 그대로. */
+function onWorkView(go: () => void): void {
+  if (viewsBoot?.registry.current !== "chat") return go();
+  void viewsBoot.registry.choose("work").then(go);
+}
 /** 「작업 화면에서 크게」(C-06) = 닫기 → 작업 화면 → 좌석 줄 누름과 같은 길 pickSeat(묶음 탭·넓게 보기를 바르게) · jumpToSurface 는 쓰지 않음. */
 function peekBig(sid: number): void {
   closePeek("big");
@@ -8103,7 +8108,7 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
     go.title = here
       ? "이미 이 부서 워크스페이스입니다 — 패널을 닫아 pane 을 봅니다(승인은 그 pane 에서 직접)."
       : "해당 워크스페이스로 전환합니다 — 승인은 그 pane 에서 직접 처리하세요.";
-    go.addEventListener("click", () => {
+    go.addEventListener("click", () => onWorkView(() => {
       // 전환에 성공하면 패널을 닫아 그 부서 pane 이 바로 보이게 한다(목록은 기본 데몬 것이라
       // 열어 둬도 내용이 바뀌지 않는다 — 열린 채면 '이동했는데 화면이 그대로'로 읽힌다).
       switch (switchToWorkspaceBySocket(r.socket)) {
@@ -8121,7 +8126,7 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
           toast("feed", "이동 불가", `${r.label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
           break;
       }
-    });
+    }));
     row.append(title, meta, go);
     box.appendChild(row);
   }
@@ -8130,22 +8135,24 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
 
 // ★0.14.44 C2 「그 화면으로 이동」 — 부서 워크스페이스로 바꾸고 그 좌석을 띄워 잠깐 강조한다(기존 inject-flash 재사용). 이미 닫힌 탭이면 사실대로 알린다.
 function jumpToDeptSurface(socket: string, sid: number | null, label: string) {
-  const out = switchToWorkspaceBySocket(socket);
-  if (out === "missing") {
-    toast("feed", "이동 불가", `${label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
-    return;
-  }
-  if (out === "pending") {
-    toast("feed", "부서 데몬 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
-  } else if (sid != null) {
-    jumpToSurface(sid, socket);
-    const rt = panes.get(paneKey(sid, socket));
-    if (rt) {
-      rt.el.classList.add("inject-flash");
-      setTimeout(() => rt.el.classList.remove("inject-flash"), 700);
+  onWorkView(() => {
+    const out = switchToWorkspaceBySocket(socket);
+    if (out === "missing") {
+      toast("feed", "이동 불가", `${label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
+      return;
     }
-  }
-  setCcOpen(false); // CC 패널이 pane 을 가리므로 닫는다
+    if (out === "pending") {
+      toast("feed", "부서 데몬 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
+    } else if (sid != null) {
+      jumpToSurface(sid, socket);
+      const rt = panes.get(paneKey(sid, socket));
+      if (rt) {
+        rt.el.classList.add("inject-flash");
+        setTimeout(() => rt.el.classList.remove("inject-flash"), 700);
+      }
+    }
+    setCcOpen(false); // CC 패널이 pane 을 가리므로 닫는다
+  });
 }
 
 // ★0.14.44 C3 「정보성 알림 N건 모두 확인」 — 정보성 종류 ∧ 기다리는 연결 없음 ∧ 데몬이 올린 것 아님 만(판정 = feedclass.ts isBulkConfirmable). 소켓별 · 한 번에 최대 BULK_CONFIRM_MAX.
@@ -8446,8 +8453,10 @@ async function refreshFeed() {
             return;
           }
           // 본부 항목 — socket 미지정 = 기본 데몬 ws(종전).
-          jumpToSurface(target);
-          setCcOpen(false); // CC 패널이 pane을 가리므로 닫는다 — 프롬프트를 바로 보고 답하게.
+          onWorkView(() => {
+            jumpToSurface(target);
+            setCcOpen(false); // CC 패널이 pane을 가리므로 닫는다 — 프롬프트를 바로 보고 답하게.
+          });
         });
       }
       const dismiss = document.createElement("button");

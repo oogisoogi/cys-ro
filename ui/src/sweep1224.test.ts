@@ -140,6 +140,31 @@ describe("F6 — 컨트롤 센터가 대화 화면에서도 보이는 자리에 
   });
 });
 
+describe("F6 — 대화 화면에서 연 컨트롤 센터의 「이동」 은 작업 화면으로 데려간 뒤 그 창을 연다(독립 검증 큼 3)", () => {
+  const world = (view: "chat" | "work", over: Record<string, Any> = {}) => {
+    const log: string[] = [];
+    const registry = { current: view, choose: async (id: string) => { log.push(`화면 ${id}`); registry.current = id as "work"; } };
+    const f = load(["onWorkView", "jumpToDeptSurface"], {
+      viewsBoot: { registry }, panes: new Map(), paneKey, switchToWorkspaceBySocket: () => (log.push("부서"), "switched"), jumpToSurface: (n: number) => void log.push(`창 ${n}`), setCcOpen: (o: boolean) => void log.push(`패널 ${o}`), toast: () => {}, ...over,
+    });
+    return { f, log };
+  };
+  test("부서 「이동」 = 대화 화면이면 화면부터 · 작업 화면이면 종전 그대로(바로)", async () => {
+    const c = world("chat");
+    c.f.jumpToDeptSurface("/t/dept", 3, "기획부");
+    expect(c.log).toEqual(["화면 work"]); // 숨은 화면에서 먼저 움직이지 않는다
+    await flush();
+    expect(c.log).toEqual(["화면 work", "부서", "창 3", "패널 false"]);
+    const w = world("work");
+    w.f.jumpToDeptSurface("/t/dept", 3, "기획부");
+    expect(w.log).toEqual(["부서", "창 3", "패널 false"]);
+  });
+  test("승인 항목의 「이 pane에서 직접 응답」 과 부서 줄의 「이 부서로 이동」 도 같은 문을 지난다", () => {
+    expect(SRC).toContain("          onWorkView(() => {\n            jumpToSurface(target);\n            setCcOpen(false);");
+    expect(SRC).toContain('    go.addEventListener("click", () => onWorkView(() => {\n');
+  });
+});
+
 describe("F7 — 앱을 켤 때 이미 살아 있던 부서의 알림에 부서 이름이 붙는다", () => {
   const run = (event: Any) => {
     const got: Any[] = [];

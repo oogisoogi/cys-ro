@@ -2277,18 +2277,18 @@ fn command_points_into_quarantined(command: &str, cys_base: &Path, include_local
     false
 }
 
-/// `shlex.quote` 단일따옴표 출력의 역변환(CYS_PREV_STATUSLINE 원복용).
-/// 형식 밖 입력은 None — 호출부는 안전 기본값(제거)으로 처리한다.
-fn shell_unquote_single(s: &str) -> Option<String> {
-    let t = s.trim();
-    if !t.starts_with('\'') || !t.ends_with('\'') || t.len() < 2 {
-        // 따옴표 불필요 토큰(공백·특수문자 없음)은 shlex.quote 가 그대로 내보낸다.
-        if !t.is_empty() && !t.contains('\'') && !t.contains(' ') {
-            return Some(t.to_string());
+/// 명령 줄 맨 앞의 셸 낱말 하나를 따옴표를 풀어 읽는다(`shlex.quote` 가 낸 꼴 · CYS_PREV_STATUSLINE 원복용). 낱말이 안 끝나면 None.
+fn shell_first_word(s: &str) -> Option<String> {
+    let (mut word, mut quote) = (String::new(), None);
+    for c in s.chars() {
+        match quote {
+            None if c == ' ' => return Some(word).filter(|w| !w.is_empty()),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some(q) if q == c => quote = None,
+            _ => word.push(c),
         }
-        return None;
     }
-    Some(t[1..t.len() - 1].replace("'\"'\"'", "'"))
+    None
 }
 
 /// settings.json 에서 **cys 팩을 가리키는 훅·statusLine 만** 제거한다.
@@ -2604,32 +2604,13 @@ fn strip_settings_matching(
         .filter(|_| strip_statusline)
     {
         if matcher(&cmd) {
-            // ★W1(성찰 확정): 구분자는 OS별 훅 명령 형식과 1:1 이다 —
-            // unix `sh <abs>` / Windows `bash "<정슬래시 abs>"`(javis_preflight._cys_hook_cmd·
-            // pack::hook_command_for). `" sh "` 만 찾으면 Windows 에서 항상 원복 실패 →
-            // 사용자의 기존 statusLine 이 무음 삭제된다. 두 형식을 모두 인식한다.
-            let restored = cmd
-                .strip_prefix("CYS_PREV_STATUSLINE=")
-                .and_then(|rest| {
-                    rest.rfind(" sh ")
-                        .or_else(|| rest.rfind(" bash "))
-                        // win-hooks-no-bash 폴백 형식: ` <절대경로>/bash.exe "<script>"`
-                        .or_else(|| {
-                            // 따옴표 런처(공백 경로)면 여는 따옴표 앞 공백, 맨 경로면 직전 공백.
-                            let head = &rest[..rest.rfind("/bash.exe")?];
-                            match head.rfind(" \"") {
-                                Some(q) if !head[q + 2..].contains('"') => Some(q),
-                                _ => head.rfind(' '),
-                            }
-                        })
-                        .map(|i| rest[..i].to_string())
-                })
-                .and_then(|q| shell_unquote_single(&q));
-            match restored {
-                Some(prev) => {
+            // 감싼 사람 줄은 맨 앞의 인용된 한 낱말이다(런처 글자를 찾지 않는다 — 사람 줄 안의 ` sh ` 에 속아 객체를 지웠다 · codex 2R B1).
+            match cmd.strip_prefix("CYS_PREV_STATUSLINE=").map(shell_first_word) {
+                Some(Some(prev)) => {
                     obj["statusLine"]["command"] = prev.into(); // 사용자의 다른 칸(padding 등)은 그대로
                     removed.push("statusLine(이전 값 원복)".into());
                 }
+                Some(None) => {} // 못 읽음 — 사용자 것이 들었으니 지우지 않는다
                 None => {
                     obj.remove("statusLine");
                     removed.push("statusLine".into());
@@ -3528,6 +3509,34 @@ mod tests {
         assert_eq!(root["statusLine"]["command"], "my status");
     }
 
+    /// codex 2R B1 — 사용자의 상태줄이 셸로 스크립트를 부르는 꼴이어도 객체가 그대로 돌아온다(글자 찾기가 아니라 인용된 한 낱말을 읽는다).
+    #[test]
+    fn strip_restores_a_user_statusline_that_calls_a_shell_itself() {
+        let td = test_home("statusword");
+        let cys_base = td.join(".cys");
+        let s = td.join(".claude/settings.json");
+        let script = format!("\"{}/pack/hooks/cys-statusline.sh\"", cys_base.to_string_lossy().replace('\\', "/"));
+        let after = |cmd: String| {
+            touch(&s, &serde_json::json!({"statusLine": {"type": "command", "command": cmd, "padding": 4}}).to_string());
+            strip_cys_from_settings(&s, &cys_base).unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&s).unwrap()).unwrap()["statusLine"].clone()
+        };
+        for launcher in ["bash", "C:/Users/u/AppData/Local/cys/runtime/git/bin/bash.exe", "\"C:/Program Files/Git/bin/bash.exe\""] {
+            for (mine, quoted) in [
+                ("my-status", "my-status"),
+                ("env sh ~/status.sh", "'env sh ~/status.sh'"),
+                ("env bash ~/status.sh", "'env bash ~/status.sh'"),
+                ("sh -c 'a b' | bash", "'sh -c '\"'\"'a b'\"'\"' | bash'"),
+            ] {
+                let got = after(format!("CYS_PREV_STATUSLINE={quoted} {launcher} {script}"));
+                assert_eq!(got, serde_json::json!({"type": "command", "command": mine, "padding": 4}), "{launcher}");
+            }
+        }
+        let broken = format!("CYS_PREV_STATUSLINE='open bash {script}");
+        assert_eq!(after(broken.clone())["command"], broken, "못 읽으면 지우지 않는다");
+        assert!(after(format!("bash {script}")).is_null(), "감싼 것이 없으면 우리 줄은 걷는다");
+    }
+
     /// win-hooks-no-bash 회귀: bash 가 PATH 에 없어 절대경로 런처로 등록된 형식(맨 경로 · 공백
     /// 따옴표 경로)에서도 이전 statusLine 이 원복된다 — 이전 값 안의 따옴표·공백에 속지 않는다.
     #[test]
@@ -4373,14 +4382,12 @@ mod tests {
     }
 
     #[test]
-    fn shell_unquote_single_variants() {
-        assert_eq!(shell_unquote_single("'my status'").as_deref(), Some("my status"));
-        assert_eq!(shell_unquote_single("plain").as_deref(), Some("plain"));
-        assert_eq!(
-            shell_unquote_single("'it'\"'\"'s ok'").as_deref(),
-            Some("it's ok")
-        );
-        assert_eq!(shell_unquote_single(""), None);
+    fn shell_first_word_variants() {
+        assert_eq!(shell_first_word("'my status' sh x").as_deref(), Some("my status"));
+        assert_eq!(shell_first_word("plain sh x").as_deref(), Some("plain"));
+        assert_eq!(shell_first_word("'it'\"'\"'s ok' sh x").as_deref(), Some("it's ok"));
+        assert_eq!(shell_first_word(""), None);
+        assert_eq!(shell_first_word("'open sh x"), None);
     }
 }
 

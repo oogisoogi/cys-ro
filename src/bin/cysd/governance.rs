@@ -3448,11 +3448,10 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         daemon.tombstones_rev.fetch_max(*tombstones_rev, Ordering::SeqCst);
     }
     adopt_unread_tombstones(daemon, &prev_topology);
-    let launching = daemon.launching_roles.lock().unwrap().clone();
-    let row_before_launch = |role: &str| {
+    let row_before_launch = |role: &str, agent: &str| {
         let PrevTopology::Valid { entries, .. } = &prev_topology else { return None };
         let row = row_to_resume(entries.iter().find(|e| e["role"].as_str() == Some(role))?);
-        (launching.contains(role) && row["agent"].is_string()).then(|| row.clone())
+        (row["agent"].as_str() == Some(agent)).then(|| row.clone())
     };
     let entries: Vec<serde_json::Value> = daemon
         .surfaces
@@ -3465,7 +3464,8 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                 let meta = s.agent_meta.lock().unwrap().clone();
                 let cfg_authority = config_dir_authority_of(s, meta.as_ref().map(|(n, _)| n.as_str()));
                 let session = s.agent_session_id.lock().unwrap().clone();
-                let before = if meta.is_none() && session.is_none() { row_before_launch(&role) } else { None };
+                let unregistered = meta.is_none() && session.is_none();
+                let before = s.launch_agent.as_deref().filter(|_| unregistered).and_then(|a| row_before_launch(&role, a));
                 let mut row = json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
                        "agent_bin": meta.map(|(_, b)| b),
                        "cwd": s.cwd, "title": s.title.lock().unwrap().clone(),

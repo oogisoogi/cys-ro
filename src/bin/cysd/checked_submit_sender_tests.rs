@@ -189,7 +189,7 @@ mod checked_submit_sender_witness {
                 ];
                 let surface = self.daemon.create_surface_with_env(
                     Some(root.to_string_lossy().into_owned()), Some("ignored".into()),
-                    None, None, 24, 80, &env, None, None).expect("isolated Surface fixture");
+                    None, None, 24, 80, &env, None, None, None).expect("isolated Surface fixture");
                 self.surfaces.push(surface.clone());
                 // The fixture script execs cat once. Wait for that fixed image before
                 // testing positive capture; a transient exec Changed is correctly not proof.

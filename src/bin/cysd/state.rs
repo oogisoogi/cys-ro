@@ -2493,6 +2493,9 @@ pub struct Surface {
     pub quiesce_owner: Mutex<Option<(u32, f64, f64)>>,
     /// T2-5 에이전트 메타: launch-agent가 등록한 (agent 이름, 실행 바이너리)
     pub agent_meta: Mutex<Option<(String, String)>>,
+    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224): `launch-agent` 가 이 좌석에 띄우려는 에이전트(생성 때 확정 · 그 밖의 좌석 = None) — 등록하기 전에
+    /// 닫히면 그 에이전트의 앞 기록을 되살리게 한다(`governance::RESUMING_KEY`).
+    pub launch_agent: Option<String>,
     /// ★agy 좌석 문(TICKET=cysr-agy-door-r6 · codex 5R blocking 3): **생성 때 확정한** 좌석 종류 — 선언 agent·cmd 가 agy 를 가리키는가
     ///   (`cys::agy_door::seat_kind_is_agy` · 문 상태와 무관 · 낱말 검사). 자동 지시 대상 식별의 1순위 — 저장된 cmd 를 실행 자리 검사로
     ///   다시 읽지 않는다(치환 괄호 오인). 휘발(영속 안 함 · restore 는 surface.create 로 다시 확정).
@@ -4861,9 +4864,6 @@ pub struct Daemon {
     /// (E-c) idempotencyKey → (surface_id, epoch초). 클라이언트 재시도가 같은 key면 기존 surface
     /// 재반환(추가 spawn 0). TTL(CREATE_IDEM_TTL_SECS) 만료 엔트리는 조회 시 lazy 제거.
     pub create_idem: Mutex<HashMap<String, (u64, f64)>>,
-    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224): `launch-agent` 가 마지막으로 좌석을 만든 역할 — 에이전트를 등록하기 전에 닫히면 앞 기록을
-    /// 되살리게 한다(`governance::RESUMING_KEY`). 말단 락.
-    pub launching_roles: Mutex<std::collections::HashSet<String>>,
     /// ★D7⑵ — 역할 이름 → 주차된 미배달 큐(`ParkedQueue`). 역할 좌석이 승계를 받기 전에 스스로
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
@@ -7363,7 +7363,6 @@ impl Daemon {
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
-            launching_roles: Mutex::new(std::collections::HashSet::new()),
             parked_queues: Mutex::new(HashMap::new()),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),
@@ -8282,7 +8281,7 @@ impl Daemon {
         rows: u16,
         cols: u16,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_with_env(cwd, cmd, title, role, rows, cols, &[], None, None)
+        self.create_surface_with_env(cwd, cmd, title, role, rows, cols, &[], None, None, None)
     }
 
     /// ★검체 전용 — 호출자 오버라이드 계정 dir 로 좌석을 만든다(`config_dir_trusted=false` · 복원 좌석·수동 CLAUDE_CONFIG_DIR 과 같은 꼴).
@@ -8294,7 +8293,7 @@ impl Daemon {
         role: Option<String>,
         config_dir: String,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_with_env(None, cmd, None, role, 24, 80, &[], Some(config_dir), None)
+        self.create_surface_with_env(None, cmd, None, role, 24, 80, &[], Some(config_dir), None, None)
     }
 
     /// create_surface + PTY env 주입(RC-3 B′). `env`의 (k,v)를 builder.env로 실어 pane에 직접 전달한다
@@ -8319,8 +8318,10 @@ impl Daemon {
         //   그 창에서 죽으면 restore 가 그 역할을 "agent 미상 — 건너뜀" 으로 영구 제외한다
         //   (= 이 티켓이 고치는 결함 그 자체의 축소판).
         agent: Option<String>,
+        // `launch-agent` 가 이 좌석에 띄우려는 에이전트(`Surface::launch_agent`).
+        launch_agent: Option<String>,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_core(cwd, cmd, title, role, rows, cols, env, claude_config_dir_override, agent, None)
+        self.create_surface_core(cwd, cmd, title, role, rows, cols, env, claude_config_dir_override, agent, launch_agent, None)
     }
 
     /// 좌석 생성 본체. `adopt` = None 이면 위 `create_surface_with_env` 와 같다(새 자식 기동). Some 이면 **입양**(T4 · `seat_adopt`):
@@ -8338,6 +8339,7 @@ impl Daemon {
         env: &[(String, String)],
         claude_config_dir_override: Option<String>,
         agent: Option<String>,
+        launch_agent: Option<String>,
         adopt: Option<crate::seat_adopt::AdoptSeat>,
     ) -> Result<Arc<Surface>, String> {
         let (adopt_rec, adopt_spawned, mut adopt_token) = match adopt {
@@ -8766,6 +8768,7 @@ impl Daemon {
             //   ⚠관측이 아니라 **선언**이므로 Windows 2-표본 확정(claim_role 의 pending_agent_obs)
             //   대상이 아니다 — 스폰한 쪽이 무엇을 띄우는지 아는 것은 추정이 아니다.
             agent_meta: Mutex::new(agent.clone().map(|a| (a.clone(), a))),
+            launch_agent,
             agy_kind: cys::agy_door::seat_kind_is_agy(agent.as_deref(), cmd_for_kind.as_deref()),
             agent_seen: AtomicBool::new(false),
             agent_exit_notified: AtomicBool::new(false),
@@ -11070,14 +11073,14 @@ mod tests {
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80,
                 &[("CLAUDE_CONFIG_DIR".to_string(), "/x/.cys/claude".to_string())],
-                None, None,
+                None, None, None,
             )
             .unwrap();
         assert!(s1.env_injected, "env 주입 surface는 env_injected=true여야 node-recover 허용");
         let s2 = daemon
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-2".into()), 24, 80, &[], None,
-                None,
+                None, None,
             )
             .unwrap();
         assert!(!s2.env_injected, "env 미주입 surface는 env_injected=false → Windows node-recover fail-closed");
@@ -11097,7 +11100,7 @@ mod tests {
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-3".into()), 24, 80,
                 &[(cys::ENV_CLAUDE_NO_ALT_SCREEN.to_string(), "1".to_string())],
-                None, None,
+                None, None, None,
             )
             .unwrap();
         assert!(
@@ -11139,12 +11142,12 @@ mod tests {
         assert!(daemon.master_claimed_at.lock().unwrap().is_none(), "기동 직후 None");
         // 비-master → 스탬프 없음
         daemon
-            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker".into()), 24, 80, &[], None, None)
+            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker".into()), 24, 80, &[], None, None, None)
             .unwrap();
         assert!(daemon.master_claimed_at.lock().unwrap().is_none(), "worker 생성은 master_claimed_at 무영향");
         // master 부활 → 스탬프(approval.sign 동결 해제)
         daemon
-            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80, &[], None, None)
+            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80, &[], None, None, None)
             .unwrap();
         assert!(daemon.master_claimed_at.lock().unwrap().is_some(),
                 "master 부활 시 master_claimed_at 스탬프돼야 approval.sign 가능(P1-2)");
@@ -11161,7 +11164,7 @@ mod tests {
         let mk = |role: &str| {
             daemon
                 .create_surface_with_env(Some("/home/x/wf".into()), Some("sleep 30".into()), None,
-                                         Some(role.into()), 24, 80, &[], None, None)
+                                         Some(role.into()), 24, 80, &[], None, None, None)
                 .unwrap()
         };
         let acct2 = mk("worker-2");
@@ -11214,7 +11217,7 @@ mod tests {
         let daemon = Daemon::new(sock);
         let s = daemon
             .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker-6".into()), 24, 80, &[],
-                                     Some("/rec".into()), None)
+                                     Some("/rec".into()), None, None)
             .unwrap();
         assert_eq!(s.authoritative_config_dir().as_deref(), Some("/rec"), "OS 관측 없음 = 기록값");
         *s.observed_usage.lock().unwrap() = Some(crate::usage::ObservedUsage {
@@ -11246,7 +11249,7 @@ mod tests {
                 80,
                 &[],
                 Some(recorded.to_string()),
-                None,
+                None, None,
             )
             .unwrap();
         assert_eq!(
@@ -15577,7 +15580,7 @@ mod tests {
                 &env,
                 // 복원 = topology 가 기록한 원 config dir 을 override 로 넘긴다(restore 경로 모사).
                 if update_lane_restore { Some(p(&ccd)) } else { None },
-                if update_lane_restore { Some("claude".to_string()) } else { None },
+                if update_lane_restore { Some("claude".to_string()) } else { None }, None,
             )
             .expect("create surface");
         let t0 = Instant::now();

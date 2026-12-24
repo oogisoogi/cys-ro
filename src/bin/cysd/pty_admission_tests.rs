@@ -183,7 +183,7 @@ async fn isolated_real_allocator_admission_child() {
     let mut factory = tokio::task::spawn_blocking(move || {
         factory_daemon.create_surface_with_env(
             Some(factory_root.join("cwd").to_string_lossy().into_owned()),
-            None, None, None, 24, 80, &[], None, None,
+            None, None, None, 24, 80, &[], None, None, None,
         )
     });
     let factory_waited = waiter_seen(factory_waiters + 1).await;

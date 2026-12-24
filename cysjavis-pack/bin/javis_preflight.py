@@ -1843,6 +1843,20 @@ def _statusline_prev_of_ours(cmd):
     return wrapped
 
 
+def _statusline_runs_ours(cmd):
+    """어느 경로든 cys-statusline.sh 를 **실행하는** 상태줄이면 (감싼 사람 줄, 그 스크립트와 런처가 지금 있는가), 아니면 None(글에 이름만 든 줄)."""
+    try:
+        toks = shlex.split(cmd)
+    except (ValueError, AttributeError):
+        return None
+    head = "CYS_PREV_STATUSLINE="
+    prev = toks.pop(0)[len(head):] if toks and toks[0].startswith(head) else ""
+    names = [t.replace("\\", "/").rsplit("/", 1)[-1] for t in toks]
+    if names[-1:] != ["cys-statusline.sh"] or not set(names[:-1]) <= {"env", "sh", "bash", "bash.exe"}:
+        return None
+    return prev, all(os.path.isfile(os.path.expanduser(t)) for t in toks if "/" in t or "\\" in t)
+
+
 def _prune_stale_hook_entries(arr, script_name, desired):
     """event hook 배열에서 **우리 팩의** script_name 훅을 참조하되 desired 와 다른(구·파손) **hook 객체**를 지운다.
     return (정리된 리스트, desired 존재 여부).
@@ -3608,7 +3622,10 @@ class Preflight:
                 muts.append(m)
             line = data.get("statusLine")
             line = line.get("command", "") if isinstance(line, dict) else ""
-            if have["cys-statusline.sh"] and "cys-statusline.sh" not in str(line):   # 어떤 경로로든 우리 스크립트가 실렸으면 둔다(옛 팩 · 사라진 런처)
+            ran = _statusline_runs_ours(line)
+            if have["cys-statusline.sh"] and _statusline_prev_of_ours(line) is False and not (ran and ran[1]):
+                if ran:   # 죽은 우리 줄 — 감싸지 않고 새 줄로 바꾼다(감쌌던 사람 줄은 잇는다)
+                    muts.append(lambda d: d["statusLine"].update(command=ran[0]))
                 errs.append(self._register_statusline(t, writer=take))
             for h, ev, m, to in hooks:
                 if have[h] and not self._event_hook_present_any(t, ev, h):

@@ -102,6 +102,7 @@ class W_Fill(Home):
 
     def test_second_run_does_not_touch_the_files(self):
         self.wire()
+        self.expect_full(self.get(self.files[0]))   # 전제: 첫 회가 정말 채웠다
         before = [(os.stat(f).st_mtime_ns, os.stat(f).st_ino, self.raw(f)) for f in self.files]
         time.sleep(0.02)
         self.wire()
@@ -133,12 +134,33 @@ class W_Fill(Home):
             self.assertEqual({k: v for k, v in got.items() if k != "command"}, {k: v for k, v in mine.items() if k != "command"})
 
     def test_a_line_that_already_calls_our_script_is_left_alone(self):
-        """옛 팩 경로 · 사라진 런처의 우리 줄을 사람 줄로 보고 다시 감싸지 않는다(감싸면 옛 스크립트가 저를 또 부른다)."""
-        for cmd in ('bash "/old/.cys/pack/hooks/cys-statusline.sh"', '"D:/gone/bash.exe" "C:/Users/x/.cys/pack/hooks/cys-statusline.sh"',
-                    "CYS_PREV_STATUSLINE='my-line' sh /old/.cys/pack/hooks/cys-statusline.sh"):
+        """살아 있는 다른 팩의 우리 스크립트를 실행하는 줄은 다시 감싸지 않는다(감싸면 그 스크립트가 저를 또 부른다) · 훅은 채운다."""
+        old = os.path.join(self.root, "old pack", "cys-statusline.sh")
+        os.makedirs(os.path.dirname(old))
+        shutil.copy(os.path.join(PACK, "hooks", "cys-statusline.sh"), old)
+        for cmd in ('bash "%s"' % old, "'%s'" % old, "CYS_PREV_STATUSLINE='my-line' env sh '%s'" % old):
             self.put(self.files[0], {"statusLine": {"type": "command", "command": cmd}})
             self.wire()
-            self.assertEqual(self.get(self.files[0])["statusLine"]["command"], cmd)
+            d = self.get(self.files[0])
+            self.assertEqual(d["statusLine"]["command"], cmd)
+            self.assertTrue(ours(d, self.pf.SELFCORR_HOOKS[0][0]), "상태줄만 두고 훅은 채운다")
+
+    def test_a_dead_line_of_ours_is_replaced_not_wrapped(self):
+        """스크립트나 런처가 사라진 우리 줄은 값이 영영 안 온다 — 새 줄로 바꾸고 감쌌던 사람 줄은 잇는다."""
+        live = os.path.join(self.pack, "hooks", "cys-statusline.sh")
+        for cmd, prev in (('bash "/old/.cys/pack/hooks/cys-statusline.sh"', None), ('"/gone/bash.exe" "%s"' % live, None),
+                          ("CYS_PREV_STATUSLINE='my-line -x' sh /old/.cys/pack/hooks/cys-statusline.sh", "my-line -x")):
+            self.put(self.files[0], {"statusLine": {"type": "command", "command": cmd, "padding": 4}})
+            self.wire()
+            got = self.get(self.files[0])["statusLine"]
+            self.assertEqual((self.pf._statusline_prev_of_ours(got["command"]), got["padding"]), (prev, 4), cmd)
+
+    def test_a_line_that_only_mentions_our_script_is_registered(self):
+        """codex 2R M7 — 글에 파일 이름이 들어 있을 뿐 실행하지 않는 사용자 줄은 종전대로 감싸 등록한다."""
+        for cmd in ("my-status # cys-statusline.sh", "cat /x/cys-statusline.sh", "my-status --not 'sh cys-statusline.sh'"):
+            self.put(self.files[0], {"statusLine": {"type": "command", "command": cmd}})
+            self.wire()
+            self.assertEqual(self.pf._statusline_prev_of_ours(self.get(self.files[0])["statusLine"]["command"]), cmd)
 
     def test_a_misshapen_profile_does_not_stop_the_next_one(self):
         for bad, good in (self.files, self.files[::-1]):

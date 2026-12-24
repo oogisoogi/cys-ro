@@ -1827,12 +1827,22 @@ pub const ACK_CLAUSES: [&str; 30] = [
 /// `to_ascii_lowercase` 는 ASCII 만 건드린다. 현재 목록은 전부 ASCII·한글이라 두 답이 같지만,
 /// 목록에 한 줄만 추가되면 갈린다 — **오늘 같다는 이유로 다른 술어를 쓰지 않는다**.
 pub fn is_ack_clause(clause: &str) -> bool {
-    let squeezed: String = clause
+    ACK_CLAUSES.contains(&ack_key(clause).as_str())
+}
+
+fn ack_key(clause: &str) -> String {
+    clause
         .chars()
         .filter(|&c| !is_py_space(c))
         .collect::<String>()
-        .to_lowercase();
-    ACK_CLAUSES.iter().any(|a| *a == squeezed)
+        .to_lowercase()
+}
+
+// javis_mission.extract_mission 의 rstrip 어휘. 공백을 사이에 둔 부호도 함께 뗀다.
+fn strip_ack_tail(c: &str) -> &str {
+    c.trim_end_matches(|ch: char| {
+        crate::declaration::CLAUSE_BOUNDARY.contains(ch) || "~～,，、:：".contains(ch) || is_py_space(ch)
+    })
 }
 
 /// 절 경계로 분해(python `split_clauses`). 경계 어휘는 [`crate::declaration::CLAUSE_BOUNDARY`]
@@ -1887,9 +1897,7 @@ pub fn extract_mission(prompt: &str) -> MissionExtract {
             continue;
         }
         // 파이썬 extract_mission 과 같은 규칙: 질의 판정 뒤 비교용으로만 끝 부호를 뗀다(부호뿐인 절은 버림 · 지시문은 그대로).
-        let ack = c.trim_end_matches(|ch: char| {
-            crate::declaration::CLAUSE_BOUNDARY.contains(ch) || "~～,，、:：".contains(ch) || is_py_space(ch)
-        });
+        let ack = strip_ack_tail(&c);
         if ack.is_empty() || is_ack_clause(ack) {
             dropped.push("ack절");
             continue;
@@ -2247,31 +2255,31 @@ pub fn carry_apply(rec: &LedgerRecord, step: &CarryStep, ev: &CarryEvidence) -> 
             (Some(r), Some((ANOMALY_MISSION_CARRIED.to_string(), d)))
         }
         CarryStep::Refuse(why) => {
-            let d = format!("임무 이어받기 거절 — 좌석 {} · 데몬 표식 {} · 사유 {why}(임무 없음과 같게 판정)", ev.surface, ep(ev.boot_epoch));
+            let hint = if *why == "carry_hold" { " · 다시 시작하려면 이 창에 임무를 새로 적어 주세요." } else { "" };
+            let d = format!("임무 이어받기 거절 — 좌석 {} · 데몬 표식 {} · 사유 {why}(임무 없음과 같게 판정){hint}", ev.surface, ep(ev.boot_epoch));
             (None, Some((ANOMALY_MISSION_CARRY_REFUSED.to_string(), d)))
         }
     }
 }
 
 /// ★A2(DESIGN §1-2 규칙 3 · N5) **이어받기 보류 표지를 세울 말인가**(순수) — 오너 유래 프롬프트에서 선언·질의·ack 절을 뗀 잔여문이
-/// 1~2자(`MISSION_MIN_CHARS` 미만이고 비어 있지 않음)일 때 참. **이 판정에서만** 각 절 끝의 경계 부호(`.!?;…。！？`)·물결·공백을 떼고
+/// 1~2자(`MISSION_MIN_CHARS` 미만이고 비어 있지 않음)일 때 참. 임무 추출의 ack 비교와 같은 끝 부호를 떼고
 /// ack 비교와 길이 판정을 다시 한다 — 「응.」 = 맞장구(거짓) · 「그만.」·「멈춰!」·「그만」 = 참 · 「그만할까?」 = 질의(거짓) ·
 /// 「그만해」 = 3자(거짓 · 그 말이 임무로 적힌다). 임무 추출([`extract_mission`])은 무변경.
 pub fn carry_hold_wanted(prompt: &str) -> bool {
-    let strip = |c: &str| -> String {
-        c.trim_end_matches(|ch: char| ".!?;…。！？~～".contains(ch) || is_py_space(ch)).trim_matches(is_py_space).to_string()
-    };
     let mut kept: Vec<String> = Vec::new();
     for c in split_clauses(drop_client_autocont_line(prompt)) {
         if crate::declaration::is_declaration_clause(&c) || crate::declaration::is_question_clause(&c) {
             continue;
         }
-        let t = strip(&c);
+        let t = strip_ack_tail(&c);
+        let ack = ack_key(t);
         // 「대기」·「잠깐」 은 임무는 아니지만 맞장구도 아니다 — 멈추라는 말이므로 재시작 때 앞 임무를 이어받지 않게 표지를 세운다.
-        if t.is_empty() || (is_ack_clause(&t) && !matches!(t.as_str(), "대기" | "잠깐")) {
-            continue;
+        if matches!(ack.as_str(), "대기" | "잠깐") {
+            kept.push(ack);
+        } else if !t.is_empty() && !ACK_CLAUSES.contains(&ack.as_str()) {
+            kept.push(t.to_string());
         }
-        kept.push(t);
     }
     let n = collapse_ws(&kept.join(" ")).chars().count();
     n > 0 && n < MISSION_MIN_CHARS
@@ -3816,6 +3824,25 @@ mod win_resume_a4_tests {
     #[test]
     fn a4_carry_happy_path_after_restart() {
         assert_eq!(step(&base(), &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Carry);
+    }
+
+    // TICKET=cx-cysr-fix-i4-1225
+    #[test]
+    fn cx_cysr_i4_pause_punctuation_blocks_restart() {
+        let owner = OriginVerdict { machine: false, layer: None, reason: String::new(), anomalies: Vec::new() };
+        for p in ["잠깐,", "잠깐!", "대기，", "대기、", "잠깐:", "대 기 ：～"] {
+            let mut r = base();
+            let d = record_fold_from_origin(p, &owner, &LedgerRead::Ok(Box::new(r.clone())), &[]);
+            assert!(matches!(d.fold, RecordFold::NoMission(_)), "{p}");
+            assert!(matches!(d.plan, LedgerPlan::AnomaliesOnly));
+            stamp_carry_fields(&mut r, false, true, p, Some("c1"), "master", 150.0);
+            let LedgerRead::Ok(saved) = parse_ledger(Some(r.to_json().as_bytes())) else {
+                panic!("대장 판독 실패");
+            };
+            assert_eq!(step(&saved, &w_ok(), "9", 6.0, "c1", "master", 200.0), CarryStep::Refuse("carry_hold"), "{p}");
+        }
+        assert!(!carry_hold_wanted("네，"));
+        assert_eq!(extract_mission("이 일부터 해줘,").mission.as_deref(), Some("이 일부터 해줘,"));
     }
 
     #[test]

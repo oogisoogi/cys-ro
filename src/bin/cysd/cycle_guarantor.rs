@@ -1302,7 +1302,10 @@ fn choose_verifier(
     preferred: Option<&str>,
     skip: Option<u64>,
 ) -> Result<(String, u64), &'static str> {
-    let roles: Vec<(String, u64)> = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(r, s)| (r.clone(), *s)).collect();
+    // 데몬 발 작업에는 전자동 순환의 lease·baseline 이 없다. 전용 창은 무응답이므로 맡겨 둔 이름에서도 뺀다.
+    let roles: Vec<(String, u64)> = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|(r, _)| r.as_str() != "cycle-verifier")
+        .map(|(r, s)| (r.clone(), *s)).collect();
     let busy_targets: Vec<u64> = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().map(|j| j.spec.target).collect();
     let idle_of = |sid: u64| -> Option<bool> {
         let s = daemon.get_surface(sid)?;
@@ -1323,7 +1326,7 @@ fn choose_verifier(
 
 /// 기다림 까닭 → 알림 글(5-I · 순수).
 pub(crate) fn wait_alert_text(role: &str, why: &str, cso_alive: bool) -> (String, String) {
-    if !cso_alive && matches!(role, "master" | "ceo") {
+    if !cso_alive && matches!(role, "master" | "ceo") && !matches!(why, "no_verifier" | "no_idle_verifier") {
         return (
             format!("{role} 대화 정리를 미뤘어요"),
             "마스터 대화가 많이 찼어요. 시스템 관리 창이 꺼져 있어 아직 정리하지 못했어요. 마스터가 한가해지면 스스로 정리해요.".into(),
@@ -1331,8 +1334,8 @@ pub(crate) fn wait_alert_text(role: &str, why: &str, cso_alive: bool) -> (String
     }
     let reason = match why {
         "dialog" => "창에 물음이 떠 있어요",
-        "no_idle_verifier" => "확인해 줄 작업 창이 다 바빠요",
-        "no_verifier" => "확인해 줄 작업 창이 없어요",
+        "no_idle_verifier" => "확인해 줄 작업 창이 다 바빠요. 한가해지면 다시 시도해요. 필요하면 다른 worker-* 창을 열어 주세요",
+        "no_verifier" => "확인해 줄 작업 창이 없어요. worker 또는 worker-* 창을 열어 주세요",
         "busy" => "지금 일하는 중이에요",
         "input" => "입력칸에 글이 있어요",
         "held_human" => "지금 대화가 이어지는 중이에요",
@@ -1578,8 +1581,9 @@ fn launch(
     judged: bool,
     now: f64,
 ) -> bool {
-    let skip = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).skip_verifier;
     let verifier = if judged || preferred.is_some() {
+        // 다음 선택 한 번만 건너뛴다. 다른 작업 창이 없더라도 다음 틱에는 다시 고를 수 있어야 한다.
+        let skip = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).skip_verifier.take();
         match choose_verifier(daemon, s.id, preferred, skip) {
             Ok(v) => Some(v),
             Err(why) if judged => {
@@ -2434,6 +2438,55 @@ mod guarantee_tests {
         }
         assert_eq!(budget_check(&k, 3000.0), Err("budget"));
         assert_eq!(budget_check(&k, 3606.0), Ok(()), "1시간 지난 시도는 세지 않는다");
+    }
+
+    // TICKET=cx-cysr-fix-i4-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_i4_daemon_launch_uses_worker_without_python_baseline() {
+        use crate::governance::{close_surface, CloseCause, HOutsidePack, ReapEnvGuard, REAP_ENV_LOCK};
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = HOutsidePack::new();
+        let dir = cys::pack::pack_dir();
+        let h = dir.to_str().unwrap();
+        let _env = ReapEnvGuard::set(&[
+            ("HOME", h), ("CYS_CONFIG_DIR", h), ("CYS_LOCAL_DIR", h), ("CYS_ACCOUNT_DIR", h), ("CLAUDE_CONFIG_DIR", h),
+        ]);
+        let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
+        let seat = |role: &str| {
+            let s = crate::pty_test_support::retry_on_pty_exhaustion("i4", || {
+                daemon.create_surface(Some(h.into()), Some("sleep 30".into()), None, Some(role.into()), 24, 80)
+            }).unwrap();
+            daemon.roles.lock().unwrap().insert(role.into(), s.id);
+            daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+            s
+        };
+        let master = seat("master");
+        let dedicated = seat("cycle-verifier");
+        let worker = seat("worker");
+        // 실제 자식은 띄우지 않고 접수한 인자를 본다.
+        daemon.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        let start = || launch(&daemon, &master, "master", 1, crate::cycle_jobs::DaemonKind::Guarantor, None, true, 500.0);
+        assert!(start());
+        {
+            let mut queue = daemon.cycle_jobs.lock().unwrap();
+            let job = queue.jobs.pop().unwrap();
+            assert_eq!(job.spec.verifier.as_deref(), Some("worker"));
+            assert_eq!(job.spec.verifier_sid, Some(worker.id));
+            let args = crate::cycle_jobs::child_args(&job.spec, job.id);
+            assert!(args.windows(2).any(|a| a[0] == "--verifier" && a[1] == "worker"));
+        }
+        assert_eq!(choose_verifier(&daemon, master.id, Some("cycle-verifier"), None), Ok(("worker".into(), worker.id)));
+        master.cycle_guarantee.lock().unwrap().skip_verifier = Some(worker.id);
+        assert!(!start());
+        assert!(start(), "유일한 작업 좌석을 계속 건너뛴다");
+        close_surface(&daemon, worker.id, CloseCause::Reap).unwrap();
+        assert_eq!(choose_verifier(&daemon, master.id, None, None), Err("no_verifier"));
+        note_waiting(&daemon, &master, "master", 1, "no_verifier", 600.0);
+        note_waiting(&daemon, &master, "master", 1, "no_verifier", 600.0 + WAIT_ALERT_SECS);
+        assert!(daemon.feed_items.lock().unwrap().iter().any(|f| f.body.contains("열어")));
+        close_surface(&daemon, dedicated.id, CloseCause::Reap).unwrap();
+        close_surface(&daemon, master.id, CloseCause::Reap).unwrap();
     }
 
     /// G16 — 순서 cycle-verifier → worker → worker-*(좌석 번호) · cso 계열·그 밖 역할 제외 · 바쁜 후보 제외 · 건너뛸 좌석 제외.

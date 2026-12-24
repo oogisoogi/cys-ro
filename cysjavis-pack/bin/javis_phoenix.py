@@ -2762,7 +2762,7 @@ def restore_workload_units(topo, live_view, include_master=False):
         rows = [s for s in (live_view.get(role) or []) if isinstance(s, dict) and not s.get("exited")]
         if any(s.get("seat") != "empty" for s in rows):
             continue                      # Rust live = seat != "empty"(키 부재 포함) — 이미 가동 중
-        if not isinstance(e.get("agent"), str):
+        if not isinstance(e.get("agent"), str) or not e["agent"].strip():
             continue                      # Rust: agent 미상 — 건너뜀
         units += 1
         if any(s.get("seat") == "empty" for s in rows):
@@ -4165,6 +4165,24 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     launch_unknown = set()  # 시간초과 등으로 기동 여부가 미확인이면 선기록한 발주를 지키기
     reclaim_zero = {}  # 이번 회차 Return 없이 회수 거절된 역할 → 빈 좌석
     held_notes = {}    # 이번 실행의 조치만 알린다(옛 저널의 보류 사유 제외).
+    forced_lines = {}  # 다른 역할의 묶음 복원에서 본 force_fresh 역할의 마지막 판정
+
+    def _unknown_agent(role, rows):
+        # Rust 는 명부가 아니라 데몬 saved 를 읽는다. 옛 agent 로 추측 기동하지 않는다.
+        return (not str((entries.get(role) or {}).get("agent") or "").strip()
+                or any("agent 미상 — 건너뜀" in line for line in rows))
+
+    def _hold_unknown_agent(role):
+        agent_unknown.add(role)
+        msg = "복원 보류 — 에이전트 미상. 원래 계정·폴더와 대화 사용 여부를 확인하고 해당 창에서 원래 프로그램을 직접 실행해 등록하세요."
+        held_notes[role] = msg
+        j["roles"].setdefault(role, {"stages": {}})["restore_held"] = "agent_unknown"
+        mark_stage(j, role, "spawn", False, msg)
+        if stage_done(j, role, "ready"):  # 앞 verify 가 spawn 만 내린 경우 옛 ready 로 안내가 가려지지 않게
+            mark_stage(j, role, "ready", False, msg)
+        jevent(j, role, "spawn", "agent_unknown", msg)
+        log("★%s: %s" % (role, msg))
+
     need = [r for r in need if r not in forced_fresh]
     attempt = 0         # 회차 번호(표시·백오프·스텁 대역) — ★codex 1R MINOR 6: 시도 수는 역할별(role_tries)
     intact_tries = {}   # ★B2 ⓔ 역할 → 원래 대화로 온전히 기동된 회차 수
@@ -4247,6 +4265,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             _restore_hang = _restore_hang or res.get("rc") == 124
             _lines = res.get("restore_role_lines") or {}
             for _r, _rows in _lines.items():
+                if _r in forced_fresh:
+                    forced_lines[_r] = _rows
                 if any(RESTORE_LAUNCH_RETURNED_MARK in x or RESTORE_FRESH_LAUNCH_MARK in x for x in _rows):
                     launched.add(_r)
             # 관측은 회차를 넘어 누적한다 — 1회차에 fresh 로 뜬 역할이 2회차에야 살아 있는 것으로 관측될 수 있다.
@@ -4337,16 +4357,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                         skip_held = [x for x in skip_held if x != role]
                         jevent(j, role, "spawn", "late_revival", "소진·상한 뒤 부활 — 정상 채택(새 대화 강등 없음 · codex A-1R MAJOR 2)")
                         log("★늦은 부활 %s: %s — 정상 채택" % (role, ref))
-                elif (not str((entries.get(role) or {}).get("agent") or "").strip()
-                      or any("agent 미상 — 건너뜀" in line for line in _lines.get(role, []))):
-                    # Rust 는 명부가 아니라 데몬 saved 를 읽는다. 옛 agent 로 추측 기동하지 않는다.
-                    agent_unknown.add(role)
-                    msg = "복원 보류 — 에이전트 미상. 원래 계정·폴더와 대화 사용 여부를 확인하고 해당 창에서 원래 프로그램을 직접 실행해 등록하세요."
-                    held_notes[role] = msg
-                    j["roles"].setdefault(role, {"stages": {}})["restore_held"] = "agent_unknown"
-                    mark_stage(j, role, "spawn", False, msg)
-                    jevent(j, role, "spawn", "agent_unknown", msg)
-                    log("★%s: %s" % (role, msg))
+                elif _unknown_agent(role, _lines.get(role, [])):
+                    _hold_unknown_agent(role)
                 elif _obs:
                     continue  # 관측만 — 셈·재시도 없음
                 else:
@@ -4437,6 +4449,11 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         log("★B2 ⓔ %s: 원래 대화로 온전한 시도 0회 → 새 대화 강등 안 함(복원 보류)" % _r)
     need = [r for r in need if r not in _no_intact]
     need = restore_order(need + [r for r in forced_fresh if r not in need and r not in session_lease_held])
+    if not stub:
+        for _r in forced_fresh:
+            if _r in need and _unknown_agent(_r, forced_lines.get(_r, [])):
+                _hold_unknown_agent(_r)
+                need.remove(_r)
 
     def _hold_profile_refused(roles):
         """★dbg-119 ①(master#7a176ca4): Rust `cys restore` 가 계정 프로필 거부(unobserved · seat_profile 검증 실패)로
@@ -4609,6 +4626,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
                 rr.pop("force_fresh", None)          # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
+                if rr.get("restore_held") == "agent_unknown":
+                    rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.
                 rr["fresh_reason"] = "poison"

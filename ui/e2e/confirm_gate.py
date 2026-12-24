@@ -266,6 +266,24 @@ def main() -> int:
         check(not errs, f"페이지 오류 0 {errs[:2]}")
         ctx.close()
 
+        # (TICKET=cysr-1125-final-1224 · master#3a978684) 저절로 열린 승인 창을 Enter 로 닫으면 자판이 쓰던 입력칸으로 돌아온다 — 누르고 있던 Enter 가 그 글을 보내지 않는다
+        print("== I 승인 창을 Enter 로 닫기")
+        for hold in (False, True):
+            ctx, pg, errs = page()
+            pg.click(".cv-input"); pg.keyboard.type("draft text")
+            pg.evaluate("() => window.__emit('daemon-event', { name: 'approval.stalled', socket_slug: 'base', surface_id: null, payload: { request_id: 'q1', surface_ref: 'surface:2' } })")
+            pg.clock.run_for(3_500)
+            opened = pg.evaluate("() => !document.getElementById('cc-panel').hidden")
+            pg.evaluate("() => document.getElementById('btn-cc-close').focus()")
+            for _ in range(3 if hold else 1): pg.keyboard.down("Enter")  # 둘째부터 = 되풀이 글쇠
+            pg.keyboard.up("Enter"); pg.clock.run_for(300)
+            st = pg.evaluate("() => { const i = document.querySelector('.cv-input'); return { open: !document.getElementById('cc-panel').hidden, focus: document.activeElement === i, text: i.value, sent: window.__CHAT.writes.length }; }")
+            check(opened and st == {"open": False, "focus": True, "text": "draft text", "sent": 0}, f"Enter {'길게' if hold else '한 번'} → 창만 닫힘 · 자판이 돌아옴 · 글 그대로 · 보냄 0 ({st})")
+            pg.keyboard.press("Enter"); pg.clock.run_for(300)
+            n = pg.evaluate("() => window.__CHAT.writes.length")
+            check(n == 1 and errs == [], f"그 뒤 입력칸에서 새로 누른 Enter → 보냄 1 ({n} · {errs[:2]})")
+            ctx.close()
+
         # (1.1.25 · sweep-cysui-1224 F12 · ui-voice-1224 묶음 1·3) 어두운 모양 칸 — 칠해진 색의 대비 4.5 이상 · 낮은 창에서 입력칸이 화면 안 · 물음이 잘리지 않음 · 알림이 보내기를 덮지 않음
         for w, hgt in ((1280, 640), (1093, 534)):
             print(f"== H 어두운 모양 {w}×{hgt}")

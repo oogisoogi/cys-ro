@@ -256,6 +256,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       }
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 무시(§9-2)
       e.preventDefault();
+      if (e.repeat) return; // 누르고 있는 Enter — 승인 창을 닫은 Enter 가 자판을 돌려받은 이 칸의 글을 보내지 않게
       submit();
     };
     const onSubmit = (e: Event) => {

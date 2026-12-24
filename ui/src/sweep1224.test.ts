@@ -212,6 +212,25 @@ describe("저절로 열린 승인 창을 닫으면 쓰던 대화 입력칸으로
   });
 });
 
+// (TICKET=cysr-1125-final-1224 · master#3a978684) 창을 닫은 Enter 를 길게 누르면 되풀이 글쇠가 자판을 돌려받은 입력칸에 떨어진다.
+describe("대화 입력칸의 Enter — 길게 누른 되풀이는 보내지 않는다", () => {
+  const CHAT = read("./views/chat/index.ts");
+  const key = (o: Any = {}) => ({ key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, repeat: false, prevented: 0, preventDefault() { this.prevented++; }, ...o });
+  const press = (...es: Any[]) => {
+    let sent = 0;
+    const at = CHAT.indexOf("const onKey = (e: KeyboardEvent) => {");
+    const js = tr.transformSync(CHAT.slice(at, CHAT.indexOf("\n    };\n", at) + 7)).replace("const onKey =", "return");
+    const onKey = new Function("act", "submit", js)({ screenEscape: () => false, screenStop: () => false }, () => void sent++);
+    for (const e of es) onKey(e);
+    return [sent, ...es.map((e) => e.prevented)];
+  };
+  test("되풀이만 옴(창을 닫은 Enter 를 누른 채) = 보냄 0 · 줄바꿈도 안 들어감", () => expect(press(key({ repeat: true }), key({ repeat: true }))).toEqual([0, 1, 1]));
+  test("입력칸에서 처음 누른 Enter = 보냄 1 · 그대로 누르고 있어도 1", () => expect([press(key())[0], press(key(), key({ repeat: true }), key({ repeat: true }))[0]]).toEqual([1, 1]));
+  test("한글 조합 중 Enter · Shift+Enter = 앞과 같음(보냄 0 · 글쇠를 막지 않음)", () => {
+    for (const o of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) for (const repeat of [false, true]) expect(press(key({ ...o, repeat }))).toEqual([0, 0]);
+  });
+});
+
 describe("F7 둘째 조각 — AI 가 갑자기 죽으면 본부와 부서 좌석 모두 마우스 표시를 끈다", () => {
   const run = (event: Any, key: string) => {
     const wrote: string[] = [];

@@ -9169,7 +9169,7 @@ function jumpToSurface(sid: number, socket?: string) {
     (w) => (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid),
   );
   if (wsIdx >= 0) return gotoSeat(workspaces[wsIdx], sid); // (1.1.25 · sweep-cysui-1224 F8) 묶음 탭 뒤에 숨은 좌석이면 그 탭도 연다(상황판 이동과 같은 함수)
-  setFocus(sid); // 현재 활성 ws의 pane만 잡으므로 전환 후 호출
+  if (current() && sameSocket(current().socket ?? undefined, socket ?? undefined)) setFocus(sid);
 }
 
 // ★#4-b: 부서 워크스페이스(socket)로 전환한다 — surface 를 특정하지 않는 판(jumpToSurface 형제).

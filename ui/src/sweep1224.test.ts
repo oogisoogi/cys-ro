@@ -4,6 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { eventSock } from "./evsock";
+import { sameSocket } from "./wsreconcile";
 import { emptyFeedText } from "./feedemergency";
 import { strayCloseKey } from "./viewkeys";
 import { mdKeeper } from "./views/chat/md";
@@ -274,6 +275,17 @@ describe("F7 — 앱을 켤 때 이미 살아 있던 부서의 알림에 부서 
 });
 
 describe("F8 — 「이동」 이 묶음 탭 뒤에 숨은 좌석을 연다", () => {
+  test("본부 3번이 사라져도 부서 3번을 잡지 않는다 · 같은 소켓의 폴백만 허용", () => {
+    const dept: Any = { socket: "/t/dept", tree: { type: "pane", sid: 3 } };
+    const focus: number[] = [];
+    const f = load(["jumpToSurface"], { workspaces: [{ tree: null }, dept], activeWs: 1, current: () => dept, sameSocket, collectSids: sids, setFocus: (s: number) => void focus.push(s) });
+    f.jumpToSurface(3);
+    expect(focus).toEqual([]);
+    dept.tree = null; // 같은 소켓도 트리에 없어서 마지막 setFocus 로 간다
+    f.jumpToSurface(3, dept.socket);
+    expect(focus).toEqual([3]);
+  });
+
   test("같은 작업공간의 2번 탭 좌석 → 그 탭이 열리고 포커스", () => {
     const ws: Any = { id: 1, socket: undefined, tree: { type: "split", a: { type: "pane", sid: 5 }, b: { type: "pane", sid: 6 } }, tabs: { active: "a", zoom: null } };
     const focus: number[] = [];

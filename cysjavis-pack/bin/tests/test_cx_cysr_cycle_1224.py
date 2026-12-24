@@ -228,7 +228,9 @@ class M1(Sandbox):
                 self.log.write_bytes(b'{"event":"queued","request_id":"r"}\n'
                                      b'{"event":"approved","request_id":"r","by":"\xed\x95' + suffix)
                 items, info = aq._replay_ledger()
-                self.assertEqual(items[aq._item_key("r")]["state"], "pending")
+                self.assertFalse(info["damaged"])
+                self.assertIn(aq._item_key("r"), info["held"])
+                self.assertNotIn(aq._item_key("r"), items)
                 self.assertEqual(info["torn_lines"], 1)
                 self.assertIsNone(aq._ledger_open_keys())
 

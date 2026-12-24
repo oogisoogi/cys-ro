@@ -1702,7 +1702,7 @@ fn path_with_exe_dir_first(exe_dir: &Path, current: Option<std::ffi::OsString>) 
 /// 마스터 부트마다 셔임(설치 창 + 비0)을 불렀다. 그 기계에서만 `py_dir`(동봉 python 디렉터리)를 exe_dir
 /// **바로 뒤**에 둔다(python 만 — 동봉 git 은 올리지 않는다: GIT_EXEC_PATH 결함 RC5 · 설계 §2 Phase B 제외).
 /// `py_dir == None`(윈도우·리눅스·CLT 있는 맥·롤백)이면 [`path_with_exe_dir_first`] 와 **바이트 동일**하다.
-fn boot_child_path(
+pub(crate) fn boot_child_path(
     exe_dir: &Path,
     py_dir: Option<&Path>,
     current: Option<std::ffi::OsString>,

@@ -646,6 +646,7 @@ BUNDLED_RESOLVER_FILES = (  # 2026-09-27 실측 · 정렬 key=str · 추가 = "�
     "src/bin/cysd/state.rs",            # ★1.1.8 병합 등재(우리 1.1.7 좌석 exec 전 배선 · javis_preflight.py --wire-seat) — python_command 팩토리
                                         #   (봉인 점검: 해소 결과를 `cys::python_command(&python)` 로만 띄운다 · 원작자 census 가 우리 판을 처음 봄)
     "src/bin/cysd/teamtoken.rs",        # ★0.14.42 javis_teamtoken.py 판정 자식 — python_command 팩토리
+    "src/bin/cysd/upgrade_check.rs",    # ★1.1.25 판을 올린 뒤 연결 점검(javis_preflight.py --fix · TICKET=cysr-1125-final-1224) — python_command 팩토리
 )
 SEAL_MEANS = ("python_command(", "ENV_PY_NO_BYTECODE")
 

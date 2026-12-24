@@ -81,6 +81,7 @@ mod team;
 mod teamtoken;
 mod trash;
 mod undo;
+mod upgrade_check; // ★1.1.25 판을 올린 뒤 연결 점검 한 번(TICKET=cysr-1125-final-1224)
 // ★(1.1.21 · TICKET=cysr-win-cysd-stderr-1126) 윈도우 표준 오류가 버려지는 기동(작업 스케줄러·null)이면 상태 폴더 cysd.log 로 붙는다 — 맥은 무동작.
 mod winlog;
 mod update_hold;
@@ -2434,6 +2435,7 @@ fn post_listen_boot(socket_path: &std::path::Path, daemon: &Arc<Daemon>) {
     prune_stale_phoenix_embed(&state_dir);
     spawn_auto_restore(&state_dir, socket_path, daemon);
     spawn_deferred_agy_statusline_reconcile();
+    upgrade_check::spawn(socket_path, state_dir, daemon);
 }
 
 /// ★(0.14.45 · B1) agy 상태줄 조정(윈도우 실연 검사 포함)을 **소켓 바인드 뒤** 별도 스레드에서 매 부트 한 번 한다 —

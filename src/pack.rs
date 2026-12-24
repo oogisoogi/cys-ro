@@ -3129,6 +3129,8 @@ fn existing_file_mode(_path: &Path) -> Option<u32> {
 /// 설치한 그대로인가(=사용자 비수정)"를 판정하는 유일한 근거다.
 pub const INSTALL_MANIFEST: &str = ".install-manifest.json";
 const PACK_VERSION_FILE: &str = ".pack-version";
+/// 1.1.25(TICKET=cysr-1125-final-1224): 판을 올린 뒤 데몬이 뒤에서 도는 연결 점검의 표지(`~/.cys` 직하 · 쓰는 쪽 = cysd upgrade_check.rs) — 이 판에서 돌렸는가 · 몇 번째인가.
+pub const UPGRADE_CHECK_FILE: &str = ".upgrade-check.json";
 /// ★W-a(1.1.8 · D1 triage 파생) 내장 팩 설치 지문 — 비트랜잭션(내장) 설치가 쓴 항목 집합의 sha256(`pack_items_sha256`).
 /// 같은 판 번호로 다시 빌드한 바이너리(시험 기기 교체)는 `.pack-version` 이 같아 부트 스윕이 「판 같음 = 스킵」으로 닫혀
 /// 팩이 옛 내용에 정체했다(윈 10-02 실측: cys-dept 수리 전 166,425B 그대로 → WinError 193). 판이 같을 때 이 지문이

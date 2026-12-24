@@ -35,7 +35,10 @@ OWNER_SCOPE = frozenset({
     "content-channel-health-watch",
 })
 
-# 레인 지역 기계장치 — 부서마다 자기 것이 돌아야 한다(결재 13 의 보존 대상).
+# 레인 지역 기계장치 — 부서 일정에서 빼지 않는다(결재 13 의 보존 대상).
+# 다만 cycle 두 잡은 남아 있어도 지금은 부서에서 일을 하지 않는다: 부르는 javis_cycle_autopilot.py 가 부서 데몬이면 바로 끝난다
+#   (본부와 장부를 함께 써 서로 잠그던 것의 막이 · e9ff64313). 그래서 부서 좌석은 문맥이 차도 저절로 비워지지 않는다.
+#   부서마다 장부를 따로 두고 다시 돌리는 것은 1.1.27 거리(master#89df36d4).
 LANE_LOCAL = ("cso-alert-inbox-check-60m", "cycle-autopilot-tick",
               "cycle-verifier-watchdog", "phoenix-snapshot-6h")
 

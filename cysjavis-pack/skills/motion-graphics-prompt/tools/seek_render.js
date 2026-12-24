@@ -98,7 +98,7 @@ function scratchMake(dir) {
   if (o.audio && !fs.existsSync(o.audio)) bad(`배경음 파일이 없다: ${o.audio}`);
   if (o.duration) {
     scratchCheck(path.join(o.out, "frames"));   // 브라우저를 띄우기 전에 「남의 폴더를 지우게 되는가」부터 본다
-    const miss = ["ffmpeg", "ffprobe"].filter(b => !hasBin(b));
+    const miss = (o.audio ? ["ffmpeg"] : ["ffmpeg", "ffprobe"]).filter(b => !hasBin(b));
     if (miss.length) need([
       `없음 ${miss.join("·")} — 영상(--duration)을 만들려면 필요하다(스틸만이면 없어도 된다).`,
       "  맥: brew install ffmpeg · 리눅스: sudo apt install ffmpeg · 윈도: winget install Gyan.FFmpeg",
@@ -182,10 +182,24 @@ function scratchMake(dir) {
     const ff = ["-y", "-loglevel", "error", "-framerate", String(rate), "-i", path.join(fdir, "%06d.png")];
     if (o.audio) ff.push("-i", o.audio);
     ff.push("-vf", vf.join(","), "-r", String(o.fps), "-c:v", "libx264", "-crf", "18");
-    if (o.audio) ff.push("-c:a", "aac", "-shortest");
+    if (o.audio) ff.push("-af", "apad", "-c:a", "aac", "-t", String(o.duration));
     ff.push(mp4);
     execFileSync("ffmpeg", ff, { stdio: "inherit" });
-    const probe = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "csv=p=0", mp4]).toString().trim().replace(/\n/g, " | ");
+    let probe;
+    try {
+      const rows = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "csv=p=0", mp4]).toString().trim().split(/\r?\n/);
+      probe = rows.join(" | ");
+      if (o.audio) {
+        const seconds = Number(rows.at(-1)); // 스트림들 뒤의 format.duration(초 · 소수 여섯 자리)
+        if (!(seconds > 0) || !Number.isFinite(seconds) || Math.abs(seconds - o.duration) > 1 / o.fps + 0.0000005) {
+          console.error(`실패 영상 길이 요청 ${o.duration}초 · 결과 ${rows.at(-1)}초 · 허용 1프레임(${o.fps}fps)`);
+          fail++;
+        }
+      }
+    } catch (e) {
+      if (!o.audio || e.code !== "ENOENT") throw e;
+      probe = "없음 — 영상 길이 못 쟀음";
+    }
     console.log(`영상 ${mp4} 프레임 ${n}장(${rate}fps 촬영 → ${o.fps}fps${o.subframes > 1 ? " · 모션블러 " + o.subframes + "장 합성" : ""}) · ffprobe ${probe}`);
   }
 

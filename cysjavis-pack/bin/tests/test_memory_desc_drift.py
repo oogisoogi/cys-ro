@@ -195,6 +195,41 @@ try:
     check("10c 색인 무변경", read(os.path.join(m8, "MEMORY.md")) == before_index)
     dp, rc8 = desc_problems(m8)
     check("10d 롤백 후 정합", dp == [] and rc8 == 0, repr(dp))
+
+    # ── 11. sweep-pack Q1-1(2026-12-24): UTF-8 이 아닌 색인·본문을 깨진 글자로 바꿔 읽고 원본을 덮었다 ──
+    def _bytes(p):
+        with open(p, "rb") as f:
+            return f.read()
+
+    INDEX11 = "# 기억\n\n## 색인\n\n- [r1](feedback_r1.md) - 옛 설명 가나다\n"
+    BODY11 = "---\nname: r1\ndescription: 옛 설명 가나다\nmetadata:\n  type: feedback\n---\n본문 가나다\n"
+
+    class _Add:
+        type, name, desc, body, outcome = "feedback", "r2", "새 설명", "새 본문", None
+
+    class _Upd:
+        name, desc, body = "r1", "고친 설명", "고친 본문"
+
+    class _Ret:
+        name, reason = "r1", "그만"
+
+    for enc in ("cp949", "utf-16"):
+        for which in ("색인", "본문"):
+            for label, fn, arg in (("더하기", M.cmd_add, _Add), ("고치기", M.cmd_update, _Upd), ("지우기", M.cmd_retire, _Ret)):
+                if which == "본문" and (label == "더하기" or enc == "utf-16"):
+                    continue          # 더하기는 남의 본문을 안 쓴다 · UTF-16 본문은 이름을 못 읽어 대상에서 빠진다(쓰지 않음)
+                m11 = tempfile.mkdtemp(dir=root)
+                ip, bp = os.path.join(m11, "MEMORY.md"), os.path.join(m11, "feedback_r1.md")
+                with open(ip, "wb") as f:
+                    f.write(INDEX11.encode(enc if which == "색인" else "utf-8"))
+                with open(bp, "wb") as f:
+                    f.write(BODY11.encode(enc if which == "본문" else "utf-8"))
+                before = (_bytes(ip), _bytes(bp))
+                rc11 = fn(m11, arg())
+                same = os.path.isfile(bp) and (_bytes(ip), _bytes(bp)) == before
+                check("11 %s %s %s: 멈추고 원본 그대로" % (enc, which, label),
+                      rc11 != 0 and same and sorted(os.listdir(m11))[:2] == ["MEMORY.md", "feedback_r1.md"]
+                      and not os.path.exists(os.path.join(m11, "feedback_r2.md")), "rc=%s 원본그대로=%s" % (rc11, same))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

@@ -173,6 +173,36 @@ describe("F6 — 대화 화면에서 연 컨트롤 센터의 「이동」 은 �
   });
 });
 
+describe("F6 — 저절로 열린 승인 창이 덮은 대화 입력칸에서 글이 나가지 않는다", () => {
+  test("방치 경보 = 대화 화면 안의 칸이면 자판을 뗌 · 그 밖의 칸(피드백 창 등)은 그대로", () => {
+    for (const inside of [true, false]) {
+      const order: string[] = [];
+      const d: Any = { ...doc(), activeElement: { blur: () => void order.push("뗌") }, getElementById: (id: string) => (id === "view-host" ? { contains: () => inside } : null) };
+      load(["onDaemonEvent"], { document: d, workspaces: [], socketForSlug: new Map(), defaultSocketSlug: "base", eventSock, AUTH_RULES: [], approvalStalledCopy: () => ({ title: "", body: "" }), isMasterSeatSignal: () => false, openFeed: () => void order.push("엶") })
+        .onDaemonEvent({ name: "approval.stalled", socket_slug: "base", payload: {} });
+      expect(order).toEqual(inside ? ["엶", "뗌"] : ["엶"]);
+    }
+  });
+});
+
+describe("F7 둘째 조각 — AI 가 갑자기 죽으면 본부와 부서 좌석 모두 마우스 표시를 끈다", () => {
+  const run = (event: Any, key: string) => {
+    const wrote: string[] = [];
+    const rt = { trackFilter: { generation: () => 1, clearLedgerIfGeneration: () => void wrote.push("장부") }, term: { write: (s: string) => void wrote.push(s) } };
+    load(["onDaemonEvent"], {
+      document: doc(), workspaces: [{ socket: undefined }, { socket: "/t/dept/cys.sock" }], socketForSlug: new Map(), defaultSocketSlug: "base", eventSock, paneKey, panes: new Map([[key, rt]]), AUTH_RULES: [],
+      agentExitedCopy: () => ({ title: "", body: "" }), isMasterSeatSignal: () => false, MOUSE_ALL_OFF: "끔", window: { setTimeout: (f: () => void) => f() },
+    }).onDaemonEvent({ name: "agent.exited", surface_id: 3, payload: {}, ...event });
+    return wrote;
+  };
+  test("본부 · 시작 때 이미 살아 있던 부서 = 끔 / 식별표 없음 · 모르는 식별표 = 건드리지 않음(남의 같은 번호 창)", () => {
+    expect(run({ socket_slug: "base" }, paneKey(3))).toEqual(["장부", "끔"]);
+    expect(run({ socket_slug: "dept", source_socket: "/t/dept/cys.sock" }, paneKey(3, "/t/dept/cys.sock"))).toEqual(["장부", "끔"]);
+    expect(run({}, paneKey(3))).toEqual([]);
+    expect(run({ socket_slug: "x", source_socket: "/t/x.sock" }, paneKey(3))).toEqual([]);
+  });
+});
+
 describe("F7 — 앱을 켤 때 이미 살아 있던 부서의 알림에 부서 이름이 붙는다", () => {
   const run = (event: Any) => {
     const got: Any[] = [];

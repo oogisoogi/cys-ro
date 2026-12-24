@@ -254,12 +254,13 @@ function planShort(plan: unknown): string {
   const m = typeof plan === "string" ? /(?:^|_)(max|pro)(?:_(\d+x))?$/.exec(plan) : null;
   return m ? `${m[1] === "max" ? "Max" : "Pro"}${m[2] ? ` ${m[2]}` : ""}` : "";
 }
-/** 그릴 계정 = 지금 쓰는(in_use) 값 없는 계정 · 값 있는 계정이 하나도 없으면 쓰는지 모르는 계정까지(칸이 통째로 비지 않게) · 이전 로그인은 뺀다. */
+/** 그릴 계정 = 지금 쓰는(in_use) 값 없는 계정 · 값 있는 계정이 하나도 없으면 쓰는지 모르는 계정까지(칸이 통째로 비지 않게) · 안 쓰는 것이 확실한 계정과 이전 로그인은 늘 뺀다. */
 export function waitingAccounts(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): WaitingAcct[] {
   const all = [...(accounts ?? [])].filter(Boolean);
   const barred = accountLimitRows(all, nowSecs).map((r) => r.key);
   return (all as unknown as AcctRow[])
-    .filter((a) => (barred.length === 1 && barred[0] === acctKey(a)) || (a.provider === "claude" && !a.rate?.length && !isPreviousLogin(a) && (a.in_use === true || !barred.length)))
+    .filter((a) => a.in_use !== false && !isPreviousLogin(a))
+    .filter((a) => (barred.length === 1 && barred[0] === acctKey(a)) || (a.provider === "claude" && !a.rate?.length && (a.in_use === true || !barred.length)))
     .map((a) => {
       const key = acctKey(a);
       const name = accountShortLabel(a);

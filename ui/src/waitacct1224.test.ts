@@ -80,6 +80,12 @@ describe("누구를 그리나", () => {
   test("값이 하나도 없으면 쓰는지 모르는 계정도 보인다 · 이전 로그인은 빼고", () => {
     expect(names([acct("a1", { in_use: null }), acct("a2", { in_use: false, current_profiles: [] })])).toEqual(["claude:a1"]);
   });
+  test("지금 안 쓰는 것이 확실한 계정 · 이전 로그인은 어느 줄에도 이름이 안 나온다(codex 1R)", () => {
+    expect(names([acct("a1", { in_use: false, current_profiles: [".claude"] })])).toEqual([]);
+    const old = seen("a1", { in_use: false, current_profiles: [], alias: "옛별명" });
+    expect(names([old, acct("a2")])).toEqual(["claude:a2"]);
+    expect(names([{ ...old, in_use: null }, acct("a2")])).toEqual(["claude:a2"]); // 쓰는지 모름 + 어느 폴더에도 로그인 안 됨 = 이전 로그인
+  });
   test("claude 밖 계정(codex · agy)은 이 줄을 만들지 않는다", () => {
     expect(names([acct("c", { provider: "codex" }), acct("g", { provider: "antigravity" })])).toEqual([]);
   });

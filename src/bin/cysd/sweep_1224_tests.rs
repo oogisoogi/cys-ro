@@ -1,4 +1,4 @@
-//! ★1.1.25(TICKET=sweep-cysd-1224) 넓은 읽기에서 찾아 고친 것의 시험 — F8 · F9 · F11. F4 = modal_tail_1125_tests · F5 F6 = schedule/sweep_1224_tests · F7 = direct_agent_tests.
+//! ★1.1.25(TICKET=sweep-cysd-1224) 넓은 읽기에서 찾아 고친 것의 시험 — F8 · F9 · F11 · F23. F4 = modal_tail_1125_tests · F5 F6 = schedule/sweep_1224_tests · F7 = direct_agent_tests.
 
 use crate::handlers::{dispatch, Reply};
 use crate::state::{Daemon, Surface};
@@ -65,4 +65,25 @@ fn sweep1224_f8_owned_return_guard_uses_the_same_os_switch_as_a_bare_return() {
     let body = &src[at..at + src[at..].find("\n}\n").expect("함수 끝")];
     assert!(body.contains("!cys::win_input_guards_legacy()"), "윈도우에서 Return 보류가 꺼져 있다");
     assert!(!body.contains("cfg!(unix)"), "옛 OS 조건이 남았다");
+}
+
+/// F23 적색→녹색: 역할이 없는(거둬진) 에이전트 좌석도 빈 셸이면 큐 배달을 보류한다 — `❯` 를 쓰는 셸 프롬프트는 빈 입력줄로 읽혀 글이 명령으로 실행됐다.
+/// 사람이 연 맨 셸(등록된 에이전트 없음)과, 아직 비었다고 확인되지 않은 좌석은 종전대로 나간다.
+#[test]
+fn sweep1224_f23_vacant_agent_seat_without_a_role_is_held() {
+    use crate::governance::{role_seat_hold, SeatState};
+    use std::sync::atomic::Ordering;
+    let (d, dir) = daemon("f23");
+    let s = d.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("create surface");
+    d.surfaces.lock().unwrap().insert(s.id, s.clone());
+    let at = |state: SeatState| {
+        s.seat_cache.store(state.as_u8(), Ordering::Relaxed);
+        role_seat_hold(&s, s.created_at + 0.5, None)
+    };
+    assert_eq!(at(SeatState::Empty), None, "맨 셸의 --queued 자동화는 그대로");
+    *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+    assert_eq!(at(SeatState::Empty), Some("empty_seat"), "에이전트가 꺼진 빈 셸에 글이 나간다");
+    assert_eq!(at(SeatState::Occupied), None, "되살아나면 풀린다");
+    assert_eq!(at(SeatState::Unknown), None, "확인되지 않은 좌석은 종전대로");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -51,7 +51,7 @@ pub const TEXT_OK: &str = "자비스가 새 판으로 바뀌었어요. 하던 �
 pub const TEXT_ROLLBACK_OK: &str = "새 판으로 바꾸다가 잘 안 돼서 원래 판으로 돌려 두었어요. 지금처럼 쓰시면 됩니다.";
 pub const TEXT_ROLLBACK_FAILED: &str =
     "자비스를 다시 설치하면 바로 쓸 수 있어요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣어 주세요.";
-pub const TEXT_INSTALLED_REVOKED: &str = "안전을 위해 새 판이 곧 들어올 예정이에요. 지금처럼 쓰시면 됩니다.";
+pub const TEXT_INSTALLED_REVOKED: &str = "안전을 위해 새 판으로 바꿔 주세요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 됩니다.";
 /// 📌18 좌석 0 상태 — 토스트가 아니라 창 안 고정 안내 1줄(닫기 단추 없음 · 상태가 풀리면 사라짐).
 pub const TEXT_SEATS_BLOCKED: &str =
     "자비스가 잠깐 쉬고 있어요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 바로 다시 쓸 수 있어요.";
@@ -765,6 +765,7 @@ mod tests {
             }
         }
         assert_eq!(TEXT_OK_WITH_VERSION.replace("{v}", "1.1.9"), "자비스가 새 판(1.1.9)으로 바뀌었어요. 하던 일은 그대로 이어집니다.");
+        assert_eq!(TEXT_INSTALLED_REVOKED, "안전을 위해 새 판으로 바꿔 주세요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 됩니다.");
     }
 
     /// 📌18 — 사유가 정확히 journal_unrecoverable 일 때만 · 판독 불가 = 무음(추측 금지).

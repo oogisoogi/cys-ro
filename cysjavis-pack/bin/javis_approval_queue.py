@@ -112,7 +112,7 @@
 
 exit: 0 ok · 2 usage/전이 위반/JAVIS_ROOT 미설정 거부 · 3 not found · 5 nothing-to-do
       6 invalid(미지 class·severity·id 형식·rid 클래스 충돌·schema_version 미지값·
-        상태 소실 복원 불가·내부 예외 통제 강등) · 7 retry(approve/deny 가 항목 잠금을 못 쥠 = 결정 안 씀 · 다시 시도) ·
+        상태 소실 복원 불가·내부 예외 통제 강등) · 7 retry(항목 잠금 실패·승인 전 원장 판독 실패 = 결정 안 씀 · 다시 시도) ·
       self-test: 0 통과 · 1 실패.
 
 env 노브:
@@ -782,6 +782,9 @@ def _replay_torn(items, held, ln, broken):
             rid = _RID_RE.search(ln, m.end(), nxt.start() if nxt else len(ln))
         else:                       # 스냅샷의 상태는 번호가 앞에 온다.
             rid = ([None] + list(_RID_RE.finditer(ln, 0, m.start())))[-1]
+            ev = _EV_RE.search(ln, ln.rfind("{", 0, m.start()), m.start())
+            if ev and ev.group(1) in ("duplicate", "item_restored", "commit_skipped_terminal", "item_reaped"):
+                continue  # 관측한 상태의 사본이지 결정·queued 스냅샷이 아니다.
         found.append((m.group(2), rid))
     if not hits and broken and ln.endswith("}") and '"request_id"' in ln and not _EV_RE.search(ln):
         found.append((None, _RID_RE.search(ln)))   # 사건 이름이 깨졌다
@@ -791,6 +794,8 @@ def _replay_torn(items, held, ln, broken):
             keys = [k for k, it in items.items() if it.get("state") == "pending"]
         else:
             keys = [_item_key(rid), _item_key(rid, True)]
+            if what == "approved" and (items.get(rid) or {}).get("state") == "approved":
+                continue
             if what == "denied":
                 _replay_apply(items, {"event": "denied", "request_id": rid})
         held.update(keys)
@@ -799,7 +804,18 @@ def _replay_torn(items, held, ln, broken):
                 items.pop(k, None)
 
 
-def _replay_ledger():
+def _decision_lines(f, rid):
+    # 항목 잠금 중에는 다른 번호의 정상 줄을 쌓거나 JSON 으로 풀지 않는다.
+    # 번호 불명·붙은 사건·이스케이프는 아래의 기존 판독기로 넘긴다.
+    for ln, broken in _ledger_lines(f):
+        if not broken and ln.endswith("}") and ln.count('"event"') == 1:
+            match = _RID_RE.search(ln)
+            if match and match.group(1) != rid and ln.count('"request_id"') == 1:
+                continue
+        yield ln, broken
+
+
+def _replay_ledger(only_rid=None):
     """({key: item}, info) — `queued` 스냅샷 + 후속 사건 재적용(전 세대 이어 읽기).
 
     결정이 파손된 요청은 되살리지 않는다(`held`). 세대를 못 읽으면 부분 결과로 항목을 만들지 않는다.
@@ -808,19 +824,19 @@ def _replay_ledger():
     `state_lost` 경보 + stdout/stderr/원장 3중 흔적 + 비영 exit 로 멈춘다.
     """
     items = {}
+    early = {}  # claim 뒤 queued 를 쓰기 전에 들어온 결정
     gens = _generations(LEDGER)
     info = {"present": bool(gens), "generations": len(gens), "bad_lines": 0,
             "torn_lines": 0, "foreign_lines": 0, "damaged": False, "why": None, "held": set()}
     for path in gens:
         try:
-            f = open(path, "rb")  # noqa: SIM115 — with 로 즉시 감싼다
+            with open(path, "rb") as f:
+                lines = list(_ledger_lines(f) if only_rid is None else _decision_lines(f, only_rid))
         except OSError as e:
             info["damaged"] = True
             info["why"] = "세대 판독 실패(%s): %s" % (_relativize(path), e)
             continue
-        with f:
-            lines = list(_ledger_lines(f))
-        for ln, broken in lines:
+        for lineno, (ln, broken) in enumerate(lines, 1):
             if not ln:
                 continue
             try:
@@ -839,9 +855,33 @@ def _replay_ledger():
                     info["damaged"] = True
                     info["why"] = "이물질 줄(JSON 객체가 아님) — 원장이 덮어써짐"
                 continue
-            if d.get("event") in ("queued", "self_heal_bypass", "item_reaped") and d.get("request_id"):
-                info["held"] -= {_item_key(d["request_id"]), _item_key(d["request_id"], True)}  # 새로 시작한 요청
+            ev, rid = d.get("event"), d.get("request_id")
+            if only_rid is not None and (rid != only_rid or ev not in (
+                    "queued", "approved", "denied", "expired", "item_reaped")):
+                continue
+            if "request_id" in d and (not isinstance(rid, str) or not rid):
+                info["bad_lines"] += 1
+                print("[approval-queue] %s:%d request_id 비문자열/빈값 — 이 줄만 제외"
+                      % (_relativize(path), lineno), file=sys.stderr)
+                continue
+            if rid and ev in ("approved", "denied") and rid not in items:
+                if ev == "denied" or rid not in early:
+                    early[rid] = d
+                continue
+            if rid and ev == "item_reaped" and not d.get("bypass"):
+                early.pop(rid, None)
+            if rid and ev in ("queued", "self_heal_bypass", "item_reaped"):
+                if ev == "item_reaped" and "bypass" not in d:
+                    info["held"].difference_update((rid, _item_key(rid, True)))
+                else:
+                    info["held"].discard(_item_key(rid, ev == "self_heal_bypass" or d.get("bypass")))
             _replay_apply(items, d)
+            if ev == "queued" and rid in early:
+                _replay_apply(items, early.pop(rid))
+    if only_rid in early:
+        items[only_rid] = {"state": early[only_rid]["event"]}
+    if only_rid is not None and gens != _generations(LEDGER):
+        info["damaged"] = True  # 대조 중 회전
     # ★원장 전멸 판정은 여기서 하지 않는다 — 판정 근거가 **디스크 항목 실재**이므로
     #   `_items_sync`(디스크를 아는 자리)로 옮겼다. 종전에 여기서 `os.path.isdir(ITEMS_DIR)` 를
     #   근거로 삼은 것이 콜드 스타트 오탐의 원인이었다(아래 `_items_sync` 주석).
@@ -953,6 +993,8 @@ def _replay_apply(items, d):
     if it is None:
         # 병합·요약 배달은 여러 rid 를 한 줄에 싣는다 — 그 줄로 개별 항목의 억제 표식을 푼다.
         for one in (d.get("request_ids") or []):
+            if not isinstance(one, str) or not one:
+                continue
             tgt = items.get(_item_key(one))
             if tgt is not None and ev in ("rate_merge_delivered", "grace_summary_delivered"):
                 tgt["rate_overflow"] = False
@@ -1027,7 +1069,10 @@ def _items_sync():
 
     # ② 경량 게이트 — 결손이 없으면 전수 리플레이 자체를 건너뛴다(R5b).
     if not corrupt:
-        open_keys = _ledger_open_keys()
+        try:
+            open_keys = _ledger_open_keys()
+        except OSError:
+            open_keys = None
         if open_keys is not None and open_keys.issubset(set(disk)):
             return disk, 0, None, set()
 
@@ -2705,8 +2750,14 @@ def cmd_tick(a):
 @_append_budget()
 def _decide(a, new_state, event):
     plan = _maintenance()
-    if plan["lost"]:
-        return _abort_state_lost(plan, "decide")
+    lost = plan["lost"]
+    if lost:
+        if lost["reason"] != "ledger_damaged" or lost["foreign_lines"] or not lost["generations"]:
+            return _abort_state_lost(plan, "decide")
+        # 세대 판독 실패라도 디스크에 남은 항목의 거부는 받는다.
+        if new_state == "approved":
+            print("원장 판독 실패 — 승인 보류, 잠시 뒤 다시 시도하세요", file=sys.stderr)
+            return EXIT_RETRY
     if not ID_RE.match(a.request_id or ""):
         return _bad_id("request_id", a.request_id)
     it, _err = _item_read(a.request_id)
@@ -2748,6 +2799,17 @@ def _decide(a, new_state, event):
             print("transition denied(2): %s 는 이미 %s(by=%s) — 재전이 금지"
                   % (a.request_id, fresh["state"], fresh.get("decided_by")), file=sys.stderr)
             return EXIT_USAGE
+        if new_state == "approved":
+            # 옛 pending 파일이 남으면 경량 게이트는 결손을 못 본다. 잠금 안에서 이 번호만 대조.
+            replay, info = _replay_ledger(only_rid=a.request_id)
+            if info["damaged"] or not info["present"]:
+                print("원장 판독 실패 — 승인 보류, 잠시 뒤 다시 시도하세요", file=sys.stderr)
+                return EXIT_RETRY
+            prior = replay.get(a.request_id, {}).get("state")
+            if prior in TERMINAL_STATES or a.request_id in info["held"]:
+                print("transition denied(2): %s 원장에 앞선 결정(%s) — 거부한 뒤 새 번호로 요청하세요"
+                      % (a.request_id, prior or "기록 불완전"), file=sys.stderr)
+                return EXIT_USAGE
         it = fresh
         it["state"] = new_state
         it["decided_at"] = _now()

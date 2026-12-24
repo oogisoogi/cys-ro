@@ -389,9 +389,18 @@ def log_append(record, path=None):
 
 
 def _append_line(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    flags = os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, os.O_RDWR | flags, 0o644)
+    except PermissionError:  # 쓰기만 허용된 원장도 종전처럼 기록한다.
+        fd = os.open(path, os.O_WRONLY | flags, 0o644)
+        data = b"\n" + data
     try:
         _lock_fd(fd, path)
+        if not data.startswith(b"\n") and os.fstat(fd).st_size:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) not in (b"\n", b"\r"):
+                data = b"\n" + data
         if os.write(fd, data) != len(data):
             raise OSError("원장 기록 중단: %s" % path)
     finally:
@@ -825,7 +834,8 @@ def self_verify_resolved(request_id, decision, runner=run, retries=SELF_VERIFY_R
 
 
 # ── 단발 심사 파이프라인 ──────────────────────────────────────────────
-def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, heartbeat=None):
+def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, heartbeat=None,
+                       retry_until=None):
     """1건 심사 전 과정. 반환 dict(원장 기록·표준출력용)."""
     started = time.time()
     rec = lookup_request(request_id)
@@ -842,8 +852,11 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, hear
     if created_at is None or not math.isfinite(created_at):
         return {"request_id": request_id, "verdict": "skip", "reason": "요청 시각 판독 불가"}
     age = max(0, time.time() - created_at)
-    deadline = now + ALLOW_RECHECK_MAX - age
-    reply_deadline = now + CYCLE_AGENT_TIMEOUT - POLL_SECS - age
+    start = now - age
+    if retry_until is not None:
+        start = min(start, retry_until - (CYCLE_AGENT_TIMEOUT - POLL_SECS))
+    deadline = start + ALLOW_RECHECK_MAX
+    reply_deadline = start + CYCLE_AGENT_TIMEOUT - POLL_SECS
 
     def bounded(cmd):
         if heartbeat:
@@ -853,6 +866,18 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, hear
         if left <= 0:
             return 127, "", "심사 시한 만료"
         return runner(cmd, timeout=min(RUN_TIMEOUT, left))
+
+    if retry_until is not None:
+        # CLI 실패가 곧 미착지는 아니다. 영수증 조회에서 아직 pending 일 때만 처음부터 재심사.
+        rows, err = list_feed(runner=bounded)
+        row = next((r for r in rows or [] if r["request_id"] == request_id), None)
+        if not row or row["status"] != "pending":
+            return {"request_id": request_id, "verdict": "skip",
+                    "reason": row["status"] if row else err or "영수증 확인 보류",
+                    "retry_until": None if row else reply_deadline}
+        if rec is None:
+            return {"request_id": request_id, "verdict": "skip", "reason": "재심사 자료 확인 보류",
+                    "retry_until": reply_deadline}
 
     if rec is None:
         res = {"request_id": request_id, "verdict": V_DENY_AMBIGUOUS,
@@ -871,7 +896,9 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, hear
     def refresh_lease():
         # 같은 실행권과 기준만 인정한다. 유휴를 기다린 사이에도 둘 다 바뀔 수 있다.
         current = (read_json_file(STATE_JSON) or {}).get("lease")
-        if (isinstance(current, dict) and current == lease and read_json_file(path) == bl):
+        keys = ("cycle_id", "role", "surface", "baseline_path", "save_files", "fire_id")
+        if (isinstance(current, dict) and isinstance(lease, dict) and current.get("phase") == "fired"
+                and all(current.get(k) == lease.get(k) for k in keys) and read_json_file(path) == bl):
             return current
         return None
 
@@ -962,6 +989,9 @@ def _allow_recheck(surface_id, runner=run, wait_idle=True, deadline=None):
         time.sleep(min(POLL_SECS, left))
 
 
+_ESCALATED = set()   # 재심사가 같은 요청의 경보를 되풀이하지 않게 한다(프로세스 안)
+
+
 def _finish(res, apply_reply, runner, escalate_it=False, deadline=None):
     decision = "allow" if res["verdict"] == V_ALLOW else "deny"
     res["decision"] = decision
@@ -975,6 +1005,8 @@ def _finish(res, apply_reply, runner, escalate_it=False, deadline=None):
             res["self_verify_detail"] = sv_why
             if not sv_ok:
                 escalate_it = True
+        if not res.get("self_verify") and why != "no_send":
+            res["retry_until"] = deadline
     else:
         res["replied"] = False
         res["reply_err"] = "dry-run(--apply 미지정)"
@@ -986,7 +1018,8 @@ def _finish(res, apply_reply, runner, escalate_it=False, deadline=None):
                            ("request_id", "cycle_id", "verdict", "decision", "reason",
                             "mapped", "map_reason", "evidence", "recheck", "replied",
                             "reply_err", "self_verify", "self_verify_detail", "files")}})
-    if escalate_it:
+    if escalate_it and res["request_id"] not in _ESCALATED:
+        _ESCALATED.add(res["request_id"])
         escalate("[CYCLE-VERIFY] %s 판정 %s — %s"
                  % (res["request_id"], res["verdict"], (res.get("reason") or "")[:160]),
                  runner=runner)
@@ -1033,6 +1066,7 @@ def cmd_watch(args):
             last_hb = now
 
     handled = set()
+    retries = {}
     print("[cycle-verifier] watch 시작 — heartbeat=%s poll=%.1fs" % (HEARTBEAT, POLL_SECS),
           flush=True)
     log_append({"ts": time.time(), "cycle_id": None, "phase": "verify", "role": VERIFIER_ROLE,
@@ -1047,10 +1081,19 @@ def cmd_watch(args):
             for it in items:
                 if it["kind"] != FEED_KIND or it["request_id"] in handled:
                     continue
-                handled.add(it["request_id"])
-                print("[cycle-verifier] 심사 %s %s" % (it["request_id"], it["title"]), flush=True)
-                res = adjudicate_request(it["request_id"], apply_reply=True, heartbeat=heartbeat)
-                print("[cycle-verifier]  → %s (%s)" % (res.get("decision"), res.get("reason")),
+                rid = it["request_id"]
+                until = retries.pop(rid, None)
+                if until is not None and time.monotonic() >= until:
+                    handled.add(rid)
+                    print("[cycle-verifier] %s 회신 시한 만료 — 자동 재시도 종료" % rid, flush=True)
+                    continue
+                print("[cycle-verifier] 심사 %s %s" % (rid, it["title"]), flush=True)
+                res = adjudicate_request(rid, apply_reply=True, heartbeat=heartbeat, retry_until=until)
+                if res.get("retry_until") is not None:
+                    retries[rid] = res["retry_until"]
+                else:
+                    handled.add(rid)
+                print("[cycle-verifier]  → %s (%s)" % (res.get("decision"), res.get("reply_err") or res.get("reason")),
                       flush=True)
         _STOP.wait(POLL_SECS)
     _touch_heartbeat()
@@ -1063,8 +1106,11 @@ def cmd_watch(args):
 def cmd_adjudicate(args):
     res = adjudicate_request(args.request_id, apply_reply=bool(args.apply),
                              wait_idle=not args.no_wait)
+    res.pop("retry_until", None)  # 상주 감시자 내부의 단조 시계
     print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
     if res["verdict"] == V_ALLOW:
+        if args.apply and not (res.get("replied") and res.get("self_verify")):
+            return EXIT_ERR
         return EXIT_OK
     return EXIT_GATE
 

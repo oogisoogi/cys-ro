@@ -346,7 +346,7 @@ jobs:
                    test_role_authority_triage \
                    test_hook_cmd_quote test_hook_win_variant \
                    test_slowhooks_caps test_exec_hold_hooks test_commit_nudge_early_exit \
-                   test_round_stop_reason test_cx_cysr_orch_1224 test_cx_cysr_mission_1224 test_cx_cysr_org_1224 test_cx_cysr_phoenix_1224 test_cx_cysr_skills_1224 test_cx_cysr_race_1224 test_cx_cysr_boot_1224 test_cx_cysr_js_1224 test_cx_cysr_gate_1224 test_cx_cysr_report_1224 test_cx_cysr_cycle_1224 test_cx_cysr_office_1224 test_cx_cysr_read_a_1224 test_cx_cysr_fix_e1_1224 test_cx_cysr_left_d2_1224 test_cx_cysr_left_d1_1224 test_cx_cysr_fix_c1_1224 test_cx_cysr_fix_c2_1224 test_cx_cysr_fix_c3_1224 test_cx_cysr_fix_b2_1224 test_cx_cysr_fix_b1_1224 test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_round_stop_reason test_cx_cysr_orch_1224 test_cx_cysr_mission_1224 test_cx_cysr_org_1224 test_cx_cysr_phoenix_1224 test_cx_cysr_skills_1224 test_cx_cysr_race_1224 test_cx_cysr_boot_1224 test_cx_cysr_js_1224 test_cx_cysr_gate_1224 test_cx_cysr_report_1224 test_cx_cysr_cycle_1224 test_cx_cysr_office_1224 test_cx_cysr_read_a_1224 test_cx_cysr_fix_f1_1224 test_cx_cysr_fix_e1_1224 test_cx_cysr_left_d2_1224 test_cx_cysr_left_d1_1224 test_cx_cysr_fix_c1_1224 test_cx_cysr_fix_c2_1224 test_cx_cysr_fix_c3_1224 test_cx_cysr_fix_b2_1224 test_cx_cysr_fix_b1_1224 test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
                    test_capgate_remeasure_order test_phoenix_p10_lease_split \

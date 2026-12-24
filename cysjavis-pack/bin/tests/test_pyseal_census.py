@@ -286,6 +286,8 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   F5 = 셸 훅 `dept-chat-inject.sh` → 그 안의 python)을 띄우며 자식 env 에 `PYTHONDONTWRITEBYTECODE="1"`
     #   을 직접 건다(D11 :58 · F5 :55). 자식이 팩 트리(D11 = 체크아웃 안 사본 팩 · F5 = 격리 팩)의 모듈을
     #   import 하므로 봉인이 없으면 그 트리에 __pycache__ 가 남는다(SEAL-1 계급) — 니들 보유는 정상.
+    # 시험이 cys-dept 를 자식으로 돌릴 때 봉인을 거는 방향 · 새 진입점·강제점 아님(TICKET=cx-cysr-fix-m1-1225).
+    "cysjavis-pack/bin/tests/test_cx_cysr_fix_m1_1225.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_d11_shared_profile_hooks.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_f5_dept_intent.py",
     # ★2026-12-07 1.1.22 N5 등재(TICKET=cysr-1122-v0154-low) — 부서 이주 도구 빈칸 HOME 검체. **봉인 점검 결과(등재 = 이 선언)**:

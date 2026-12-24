@@ -3283,6 +3283,9 @@ class Preflight:
             return
         if os.path.basename(path) != "schedule.json":
             return self._strip_bom_bytes(path)
+        return self._with_schedule_lock(path, self._strip_bom_bytes, bom=True)
+
+    def _with_schedule_lock(self, path, repair, bom=False):
         # cys·cysd 순서 그대로: mkdir → flock(윈은 LockFileEx 와 겹치는 byte 0) → 판독·교체.
         directory = path + ".lock"
         lock_path = path + ".cys-lock"
@@ -3293,12 +3296,14 @@ class Preflight:
                     raise OSError("잠금 파일이 링크임")
                 with open(lock_path, "a+b", opener=_open_nofollow) as f:
                     got = _try_lock_nb(f)
-                    if got is False or (got is None and os.name != "nt"):
+                    if got is False or (got is None and not (bom and os.name == "nt")):
                         raise OSError("예약 파일 잠금 불가")
-                    return self._strip_bom_bytes(path, compare=got is None)
+                    return repair(path, compare=got is None) if bom else repair(path)
             finally:
                 os.rmdir(directory)
         except OSError as e:
+            if not bom:
+                raise
             # 바쁜 정상 파일은 읽기만. BOM·판독 실패를 파손 복원으로 넘기지 않는다.
             try:
                 with open(path, encoding="utf-8") as f:
@@ -4448,6 +4453,27 @@ class Preflight:
         if self.skipped(cid):
             return
         p = os.path.join(pack_dir(), "schedule.json")
+        if self._report_schedule(p, cid):  # 수리가 필요할 때만 잠그고 처음부터 다시 판정
+            try:
+                self._with_schedule_lock(p, lambda path: self._report_schedule(path, cid, locked=True))
+            except OSError as e:
+                self.add(cid, WARN, "schedule.json 수리 보류(%s) — 다음 부트 전체 점검 때 재시도. "
+                         "계속되면 예약 저장 종료·잠금 경로 권한 확인 후 --fix --only C16.report-schedule 재실행" % e)
+
+    def _report_schedule(self, p, cid, locked=False):
+        def save():
+            if _is_link_like(p):
+                raise OSError("schedule.json이 링크임 — 원본 보관 후 일반 파일로 두세요")
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".tmp-schedule-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                shutil.copymode(p, tmp)
+                getattr(_lock, "replace_with_retry", os.replace)(tmp, p)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
         try:
             data = json.load(open(p, encoding="utf-8-sig"))
         except (OSError, ValueError) as e:
@@ -4493,11 +4519,12 @@ class Preflight:
             if unwired:
                 lane = gate_state_dir_for_pack()
                 if self.fix:
+                    if not locked:
+                        return True
                     for x in unwired:
                         x["command"] = gate_command_with_lane(x["command"], lane)
                     data["jobs"] = jobs
-                    open(p, "w", encoding="utf-8").write(
-                        json.dumps(data, ensure_ascii=False, indent=2))
+                    save()
                     self.add(cid, FIXED,
                              "게이트 잡 %d건에 레인 배선 삽입(%s=%s) — 데몬별 state 분리"
                              % (len(unwired), GATE_STATE_ENV, lane))
@@ -4527,6 +4554,8 @@ class Preflight:
                         " (부서 팩 — --fix 는 일정을 바꾸지 않음)" if dept_lane else ""))
             return
         if self.fix and not dept_lane:
+            if not locked:
+                return True
             # ★reviewer1 P1 교정: 보고 잡 전무 시 추가하는 잡은 구 push 보고 잡이 아니라 델타게이트
             #   잡(action:command)이다 — 구 push 잡 부활은 이 프로젝트가 제거하는 대상 그 자체다.
             jobs.append({
@@ -4540,8 +4569,7 @@ class Preflight:
                 "if_absent": "skip",
             })
             data["jobs"] = jobs
-            open(p, "w", encoding="utf-8").write(
-                json.dumps(data, ensure_ascii=False, indent=2))
+            save()
             self.add(cid, FIXED, "5분 보고 job(owner-progress-gate-5min·델타게이트) 추가")
         elif dept_lane:
             self.add(cid, FAIL, "부서 팩 — 보고 잡 주기 이상(1~5분 아님) · --fix 는 일정을 바꾸지 않음")

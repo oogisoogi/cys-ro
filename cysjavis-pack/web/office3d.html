@@ -2780,11 +2780,17 @@ const talkEl = document.getElementById('talk');
 const talkInput = document.getElementById('t-input');
 const talkStatus = document.getElementById('t-status');
 let talkKey = null, proxT = 0;
+const talkDrafts = new Map();
 const TALK_ENTER_D = 2.3, TALK_EXIT_D = 3.1;   // 히스테리시스 — 경계에서 깜빡임 방지
 function showTalk(ent){
+  hideTalk();
   talkKey = ent.data.key;
-  selected = talkKey;                            // 채팅창·selRing 대상 동기
-  document.getElementById('chat-target').textContent = '대상: ' + labelOf(talkKey);
+  talkInput.value = talkDrafts.get(talkKey) || '';
+  talkDrafts.delete(talkKey);
+  if (!document.getElementById('chat-input').value && !commandLines.has(selected)){
+    selected = talkKey;                          // 작성 중인 지시의 대상은 클릭으로만 변경
+    document.getElementById('chat-target').textContent = '대상: ' + labelOf(talkKey);
+  }
   document.getElementById('t-title').textContent =
     `💬 ${ent.deptId} · ${ent.data.role} — 근접 대화 (Enter로 입력)`;
   talkStatus.textContent = '실전달 모드: 입력 즉시 cysr send + Return';
@@ -2792,6 +2798,10 @@ function showTalk(ent){
 }
 function hideTalk(){
   if (!talkKey) return;
+  if (talkInput.value){
+    talkDrafts.set(talkKey, talkInput.value);
+    addChat('sy','시스템',labelOf(talkKey) + ' 근처로 돌아가면 작성 중인 글이 다시 보입니다');
+  }
   talkKey = null;
   if (document.activeElement === talkInput) talkInput.blur();
   talkEl.style.display = 'none';
@@ -2807,7 +2817,7 @@ function positionTalk(){
   talkEl.style.left = x + 'px'; talkEl.style.top = y + 'px';
 }
 function proximityTick(){
-  if (!owner || replay.mode){ hideTalk(); return; }
+  if (!owner || replay.mode || (owner.busy && !owner.manual)){ hideTalk(); return; }
   const op = owner.pr.grp.position;
   let best = null, bestD = 1e9;
   nodes.forEach(ent=>{
@@ -2848,7 +2858,7 @@ talkInput.addEventListener('keydown', e=>{
   if (e.key === 'Escape'){ talkInput.blur(); e.stopPropagation(); }
 });
 document.getElementById('t-send').onclick = talkSend;
-document.getElementById('t-peek').onclick = peekSelected;
+document.getElementById('t-peek').onclick = ()=>peekSelected(talkKey);
 addEventListener('keydown', e=>{                            // Enter = 말 걸기 (게임식)
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -2872,22 +2882,22 @@ document.getElementById('chat-input').addEventListener('keydown', async e=>{
   addChat('o','👑 주인',text);
   ownerDeliver(key, text);
 });
-async function peekSelected(){
-  if (!selected){ addChat('sy','시스템','대상 없음 — 직원을 클릭'); return; }
+async function peekSelected(key=selected){
+  if (!key){ addChat('sy','시스템','대상 없음 — 직원을 클릭'); return; }
   try {
     // 키는 불투명 토큰 — URL 삽입점(GET)은 반드시 encodeURIComponent (fragment/구분자 절단 방어·포맷 재변경 대비).
     // cf. /command(POST)는 JSON body 전송이라 인코딩 불요 — GET(URL) vs POST(body) 인코딩 요구 차이.
-    const r = await fetch('/peek?key=' + encodeURIComponent(selected), { headers: { 'X-HUD-Token': HUD_TOKEN } });
+    const r = await fetch('/peek?key=' + encodeURIComponent(key), { headers: { 'X-HUD-Token': HUD_TOKEN } });
     const j = await r.json();
     if (j.ok && j.lines.length){
       const tail = j.lines.slice(-3).join('  ⏎ ');
-      const ent = nodes.get(selected);
+      const ent = nodes.get(key);
       if (ent) sayAt(ent.group.position, tail, 6.5);
-      addChat('st', labelOf(selected), tail);
+      addChat('st', labelOf(key), tail);
     } else addChat('sy','시스템','응답 조회 실패');
   } catch(e){ addChat('sy','시스템','응답 조회 오류: ' + e.message); }
 }
-document.getElementById('chat-peek').onclick = peekSelected;
+document.getElementById('chat-peek').onclick = ()=>peekSelected();
 document.getElementById('chat-meet').onclick = convene;
 document.getElementById('b-dismiss').onclick = dismissMeeting;
 document.getElementById('b-shuffle').onclick = ()=>{

@@ -733,12 +733,15 @@ def _producer_mark(trash_dir, state, producer, create=False):
     except Exception as e:
         sys.stderr.write("[destroy] .producer 표식 기록 실패(격리는 그대로 계속한다): %s\n" % e)
 
+def _destroy_name_ok(name):
+    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+
 def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_state=False, expect_gen=None):
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
     # ★v0.14.51 편입 · codex 1R M2(우리 포크): 부서명·CYS_TRASH_STAMP 는 격리 목적지 `<TRASH_ROOT>/<name>-<ts>` 의
     #   경로 성분이다 — 경로 구분자·상위참조·빈 값을 어떤 동작(하위 down 호출·이동·표식)보다 먼저 거부한다
     #   (cys-dept purge-state F2 의 이름 규칙과 같고, 도장은 숫자만).
-    if not name or "/" in name or "\\" in name or ".." in name:
+    if not _destroy_name_ok(name):
         sys.stderr.write("[destroy] 부적격 부서명(%r) — 경로 구분자·상위참조 불허\n" % (name,))
         return [("invalid_name", 2)]
     _stamp = os.environ.get("CYS_TRASH_STAMP", "0")
@@ -882,16 +885,21 @@ def cmd_destroy(args):
         expect_gen = args.expect_gen
         if not args.all and args.dept and args.dept not in depts:
             targets = [n for n, e in depts.items() if e.get("mission_key") == args.dept]
-            if not targets:
-                sys.stderr.write(f"[destroy] 등록된 부서 없음: {args.dept}\n")
-                return 4
             if len(targets) > 1:
                 sys.stderr.write(f"[destroy] {args.dept}: --dept 로 하나를 고르세요: {', '.join(targets)}\n")
                 return 4
-            # 조회한 번호가 닫기 전에 재사용되면 기존 세대 울타리에서 거부한다.
-            expect_gen = expect_gen or depts[targets[0]].get("gen")
-            if not expect_gen:  # 옛 부서 — 대조할 세대가 없어 번호가 재사용됐는지 알 수 없다
-                sys.stderr.write(f"[destroy] {args.dept}: 세대 기록이 없는 옛 부서 — 확인한 뒤 번호로 닫으세요: --dept {targets[0]}\n")
+            if targets:
+                # 조회한 번호가 닫기 전에 재사용되면 기존 세대 울타리에서 거부한다.
+                expect_gen = expect_gen or depts[targets[0]].get("gen")
+                if not expect_gen:
+                    sys.stderr.write(f"[destroy] {args.dept}: 세대 기록이 없는 옛 부서 — 확인한 뒤 번호로 닫으세요: --dept {targets[0]}\n")
+                    return 4
+            elif _destroy_name_ok(args.dept) and (
+                    (args.purge_state and os.path.isdir(f"{HOME}/.local/state/cys-dept-{args.dept}")) or
+                    (args.purge and os.path.isdir(f"{HOME}/.cys/pack-dept-{args.dept}"))):
+                targets = [args.dept]  # down은 목록부터 지운다 — 미처 격리하지 못한 폴더 재시도
+            else:
+                sys.stderr.write(f"[destroy] 등록된 부서 없음: {args.dept}\n")
                 return 4
         if not targets: sys.stderr.write("[destroy] 대상 없음(--dept 또는 --all)\n"); return 4
         allres = {}

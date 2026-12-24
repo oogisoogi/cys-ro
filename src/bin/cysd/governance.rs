@@ -3940,7 +3940,11 @@ fn generation_topology_name<'a>(manifest: &'a Value, want: &str, windows: bool) 
     let mut rows = manifest["files"].as_array()?.iter().filter(|row| {
         row["source"].as_str().is_some_and(|source| key(source) == want)
     });
-    let name = rows.next()?["stored_as"].as_str()?;
+    // stored_as 가 없는 옛 줄 = 이름을 안 바꾼 단일 보관본.
+    let name = match rows.next()?.get("stored_as") {
+        None => "topology.json",
+        Some(v) => v.as_str()?,
+    };
     if rows.next().is_some() {
         return None;
     }
@@ -3986,6 +3990,34 @@ fn generation_json(dir: &std::path::Path, name: &str) -> Option<Value> {
     serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
+/// 같은 자리를 다르게 적은 경로(맥의 한글 꼴 · 링크 · 윈도우의 긴 경로 머리)를 견주려고 실제 이름으로 푼다. 파일이 없으면 폴더만 푼다.
+fn real_path_text(p: &std::path::Path) -> Option<String> {
+    let real = std::fs::canonicalize(p)
+        .ok()
+        .or_else(|| Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?)))?;
+    real.to_str().map(String::from)
+}
+
+/// 글자로 맞는 줄이 없을 때만: manifest 의 원본 경로를 모두 실제 이름으로 풀어 다시 찾는다.
+fn generation_topology_name_by_real_path(manifest: &Value, source: &std::path::Path) -> Option<String> {
+    let mut manifest = manifest.clone();
+    for row in manifest.get_mut("files").and_then(|f| f.as_array_mut())? {
+        let real = row.get("source").and_then(|s| s.as_str()).and_then(|s| real_path_text(std::path::Path::new(s)));
+        if let (Some(real), Some(slot)) = (real, row.get_mut("source")) {
+            *slot = Value::String(real);
+        }
+    }
+    generation_topology_name(&manifest, &real_path_text(source)?, cfg!(windows)).map(String::from)
+}
+
+/// 묘비 칸이 우리 꼴인가: 객체이고, 칸이 없거나(옛 판) 글자만 든 배열. 그 밖은 깨진 것이라 앞 세대로 내려간다.
+fn tombstones_well_formed(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| match o.get("tombstones") {
+        None => true,
+        Some(t) => t.as_array().is_some_and(|a| a.iter().all(|e| e.is_string())),
+    })
+}
+
 /// manifest 없는 옛 세대만 단일 이름을 쓴다. 읽기 실패·손상·타 부서뿐이면 앞 세대로.
 fn generation_topology(dir: &std::path::Path, source: &std::path::Path) -> Option<Value> {
     if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
@@ -3995,8 +4027,11 @@ fn generation_topology(dir: &std::path::Path, source: &std::path::Path) -> Optio
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => generation_json(dir, "topology.json"),
         Ok(meta) if meta.is_file() => {
             let manifest = generation_json(dir, "manifest.json")?;
-            let name = generation_topology_name(&manifest, source.to_str()?, cfg!(windows))?;
-            generation_json(dir, name)
+            let name = match generation_topology_name(&manifest, source.to_str()?, cfg!(windows)) {
+                Some(name) => name.to_string(),
+                None => generation_topology_name_by_real_path(&manifest, source)?,
+            };
+            generation_json(dir, &name)
         }
         _ => None,
     }
@@ -4020,7 +4055,7 @@ fn tombstones_from_latest_generation(state_dir: &std::path::Path) -> std::collec
     };
     gens.sort();
     for g in gens.iter().rev() {
-        if let Some(v) = generation_topology(&root.join(g), &source) {
+        if let Some(v) = generation_topology(&root.join(g), &source).filter(tombstones_well_formed) {
             return _tombs_from_value(&v);
         }
     }
@@ -32050,6 +32085,16 @@ mod tests {
         assert_eq!(recover(&dept), ["dept"], "깨진 manifest 를 부재로 봤다");
         std::fs::remove_file(dir.join("manifest.json")).unwrap();
         assert_eq!(recover(&main), ["legacy"]);
+        for (day, body) in [(5, "null"), (6, r#"{"tombstones":"closed"}"#), (7, r#"{"tombstones":[1]}"#)] {
+            let dir = snapshot(day, json!({"files":[entry(&dept,"topology.json")]}));
+            std::fs::write(dir.join("topology.json"), body).unwrap();
+            assert_eq!(recover(&dept), ["legacy"], "깨진 본문 {body} 를 닫은 것 없음으로 읽었다");
+        }
+        // 같은 자리를 링크로 적은 원본 · stored_as 없는 옛 줄
+        std::os::unix::fs::symlink(&dept, home.join("alias")).unwrap();
+        let dir = snapshot(8, json!({"files":[{"source":home.join("alias/topology.json")}]}));
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":["alias"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["alias"]);
         std::fs::remove_dir_all(home).unwrap();
     }
 

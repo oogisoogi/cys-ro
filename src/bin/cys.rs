@@ -22554,7 +22554,7 @@ fn restore_pending_for(topo: &Value, requested: &str) -> Option<String> {
     topo["saved"].as_array()?.iter().find_map(|e| {
         let r = e["role"].as_str()?;
         let occupied = live.iter().any(|l| l["role"].as_str() == Some(r) && l["seat"].as_str() != Some("empty"));
-        (restore_role_matches(requested, r) && e["agent"].as_str().is_some_and(|a| !a.is_empty()) && !tombs.contains(&r) && !occupied)
+        (restore_role_matches(requested, r) && e["agent"].as_str().is_some_and(|a| !a.trim().is_empty()) && !tombs.contains(&r) && !occupied)
             .then(|| r.to_string())
     })
 }
@@ -29329,7 +29329,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
         for entry in saved {
             // 구판의 빈 이름도 미상이다. resuming 앞 줄은 데몬이 이미 saved 로 돌려줬다.
             let mut entry = entry;
-            if entry["agent"] == "" {
+            if entry["agent"].as_str().is_some_and(|a| a.trim().is_empty()) {
                 entry["agent"] = Value::Null;
             }
             // ★seatkeep-t1: 이 항목이 잡은 대화 임대(없음 = 노브 끔 · 대화 없음 · 바깥 갈래가 쥠).
@@ -29416,6 +29416,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             let resume = !no_resume && !resume_dup;
             // ★항목별 override: 실재하는 작업 폴더는 지키고, 신뢰 관문에 갇히는 홈은 옮긴다.
             // 예외는 계정·임대 판정 뒤 그 홈의 대화 번호를 실제로 넘길 때뿐이다(두 기동 갈래 공통).
+            let mut home_pinned = false;
             let target_cwd = restore_target_cwd(
                 entry["cwd"].as_str(),
                 cwd.as_deref(),
@@ -29424,10 +29425,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 |saved| {
                     let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
                     let project = claude_project_dir(cfg.as_deref(), saved);
-                    std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                    home_pinned = std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
                         && load_agent_spec(agent).is_ok_and(|spec| {
                             spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
-                        })
+                        });
+                    home_pinned
                 },
             );
             // ★SEAT in-seat 연결(오너 의도: "최초로 만들어지는 surface에 클로드가 연결되고 마스터로
@@ -29442,7 +29444,12 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
                 let safe = cfg!(unix) || env_injected;
-                safe.then_some(sid)
+                // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
+                let same_dir = !home_pinned
+                    || live_entries
+                        .iter()
+                        .any(|e| e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str() == target_cwd.as_deref());
+                (safe && same_dir).then_some(sid)
             });
             if let Some(sid) = in_seat {
                 // ★(v111-restore ②) **겹치는 복원 경로의 중복 주입 차단**. 복원 경로는 설계상
@@ -38132,7 +38139,7 @@ mod tests {
             let cfg = home.join("account");
             let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
             std::fs::create_dir_all(&project).unwrap();
-            for id in ["a", "b", "busy"] {
+            for id in ["a", "b", "busy", "c"] {
                 std::fs::write(project.join(format!("{id}.jsonl")), "{}").unwrap();
             }
             std::fs::create_dir(dir.join("pack")).unwrap();
@@ -38141,17 +38148,19 @@ mod tests {
             let mut refused = row("a");
             refused["role"] = json!("refused");
             refused["config_dir_authority"] = json!("unobserved");
-            let saved = vec![refused, row("a"), row("b"), row("missing"), row("busy")];
-            let live = json!([{"role":"b","seat":"empty","surface_id":7,"env_injected":true},
-                              {"role":"other","seat":"live","session_id":"busy"}]);
+            let saved = vec![refused, row("a"), row("b"), row("missing"), row("busy"), row("c")];
             let other = dir.to_str().unwrap().to_string();
+            let live = json!([{"role":"b","seat":"empty","surface_id":7,"env_injected":true,"cwd":home},
+                              {"role":"c","seat":"empty","surface_id":8,"env_injected":true,"cwd":other},
+                              {"role":"other","seat":"live","session_id":"busy"}]);
             let _rig = restore_run_rig(dir, saved, live, json!([]), false);
             let mut rec = RestoreOrderRec::default();
             let _ = run_restore_with(Some(other.clone()), false, no_resume, &mut rec);
             assert_eq!(rec.calls, [("a".to_string(), "fresh", !no_resume), ("b".to_string(), "in-seat", !no_resume),
-                                   ("missing".to_string(), "fresh", !no_resume), ("busy".to_string(), "fresh", false)]);
+                                   ("missing".to_string(), "fresh", !no_resume), ("busy".to_string(), "fresh", false),
+                                   ("c".to_string(), if keep { "fresh" } else { "in-seat" }, !no_resume)]);
             let want = if keep { home.to_str().unwrap() } else { &other };
-            assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other)]);
+            assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other.clone()), Some(want.to_string())]);
             if keep {
                 let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue");
                 assert_eq!(suffix.as_deref(), Some("--resume a"));
@@ -38162,7 +38171,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rustseat_restore_skips_empty_agent_like_missing() {
-        let saved = vec![json!({"role":"blank","agent":""}), json!({"role":"missing"}), order_entry("ok", "s")];
+        let saved = vec![json!({"role":"blank","agent":""}), json!({"role":"space","agent":"  "}), json!({"role":"missing"}), order_entry("ok", "s")];
         let calls = restore_order_run(saved, json!([]), json!([]), false, None);
         assert_eq!(calls, [("ok".to_string(), "fresh", true)]);
     }

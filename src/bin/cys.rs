@@ -29200,6 +29200,7 @@ fn restore_launch_would_rename(role: &str, held_by_empty_seat: bool) -> bool {
 /// ★2판 ⑪(codex 1R): `run_restore` 의 기동 두 갈래 — 운영 = [`ProdRestoreLauncher`](종전 호출 그대로) ·
 /// 시험 = mock 데몬(topology) 위에서 **실제 루프**가 넘기는 인자(resume·sess·cfg)와 판정 뒤 처리를 잰다.
 trait RestoreLauncher {
+    fn windows_shell(&self) -> bool { cfg!(windows) }
     /// in-seat 재연결. 바깥 Err = 좌석에 0바이트(agent spec 해석 실패 · 입력줄 선정리 거부 — 건너뜀 · fresh 폴백 0) · 안 = `boot_agent_on_surface` 판정.
     #[allow(clippy::too_many_arguments)]
     fn in_seat(&mut self, sid: u64, role: &str, agent: &str, resume: bool, sess: Option<&str>,
@@ -29489,17 +29490,20 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // Windows 는 순수 cmd 를 보내므로 CLAUDE_CONFIG_DIR 이 실리지 않아 **계정 격리가 깨진다**
             // (node-recover 가 같은 이유로 fail-closed 하는 지점). 안전하지 않으면 in-seat 를 포기하고
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
+            // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 새 대화에는 기록된 계정만 쓴다.
+            let account = if resume { account } else { cfg.as_deref() };
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
-                let safe = cfg!(unix) || env_injected;
-                // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 대화를 찾은 계정과 다르면 fresh 로 간다.
-                let same_account = cfg!(unix) || agent != "claude" || !resume || account.is_none_or(|dir| {
+                let windows = launcher.windows_shell();
+                let safe = !windows || env_injected;
+                let same_account = !windows || agent != "claude" || account.is_none_or(|dir| {
                     live_entries.iter().any(|e| e["surface_id"].as_u64() == Some(sid) && windows_seat_account_matches(e, dir))
                 });
                 // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
-                let same_dir = !home_pinned
-                    || live_entries
-                        .iter()
-                        .any(|e| e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str() == target_cwd.as_deref());
+                let same_dir = !home_pinned || live_entries.iter().any(|e| {
+                    e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str().zip(target_cwd.as_deref()).is_some_and(|(a, b)| {
+                        if windows { pin_path_key(a, true) == pin_path_key(b, true) } else { a == b }
+                    })
+                });
                 (safe && same_account && same_dir).then_some(sid)
             });
             if let Some(sid) = in_seat {
@@ -29518,7 +29522,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
-                let cfg = if resume { account } else { cfg.as_deref() }.map(String::from);
+                let cfg = account.map(String::from);
                 let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
                 restore_print_launch_returned(role, Some(sid));
                 let verdict = match verdict {
@@ -29721,6 +29725,18 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             );
             if refused > 0 || unknown > 0 {
                 println!("restore: 좌석 보존 — journal refused {refused} · outcome unknown {unknown} (fresh 폴백 0)");
+                // 앱 재실측용 — phoenix 가 읽는 앞쪽 로그는 그대로 둔다.
+                KEPT_PANE_RUN.with(|run| {
+                    for r in run.borrow().iter().flat_map(|run| &run.records) {
+                        let what = match (r["write"].as_str(), r["outcome"].as_str()) {
+                            (Some("launch"), Some("unknown")) => "기동 결과 미확정",
+                            (Some("directive"), Some("unknown")) => "지시문 결과 미확정",
+                            (Some("directive"), Some("refused")) => "지시문 입력 거절",
+                            _ => continue,
+                        };
+                        println!("· {}: {what} surface:{}", r["role"].as_str().unwrap_or_default(), r["surface_id"]);
+                    }
+                });
             }
             restore_exit_code_lease(restore_exit_code(fail, gated, unknown, refused), fail + gated, unknown, lease_live, lease_unknown)
         }
@@ -33846,7 +33862,7 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
         matches!(line.trim(), "y" | "Y" | "yes")
     };
     // .user 는 pack-adopt 몫 — 현행본은 별도 세대에만 보존한다.
-    let backup = current.as_ref().map(|_| {
+    let backup_name = || {
         let ts = unix_now();
         let mut name = format!("{rel}.user.prev-{ts}");
         let mut n = 1u32;
@@ -33855,7 +33871,8 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
             name = format!("{rel}.user.prev-{ts}-{n}");
         }
         name
-    });
+    };
+    let backup = current.as_ref().map(|_| backup_name());
     let note = backup.as_ref().filter(|_| current.as_ref() != Some(&content))
         .map(|name| format!(" (현재본은 {name} 보존)")).unwrap_or_default();
     if !confirm(&format!("'{rel}' 을 보존본(팩 {})으로 복원?{note}", prev_ver.trim())) {
@@ -33870,7 +33887,7 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
             return 1;
         }
     };
-    let backup = backup.filter(|_| current.is_some());
+    let backup = current.as_ref().map(|_| backup.unwrap_or_else(backup_name));
     if let (Some(name), Some(bytes)) = (&backup, &current) {
         let path = dir.join(name);
         // 확인 중 다른 복원이 같은 이름을 썼다면 그 세대를 덮지 않는다.
@@ -51743,6 +51760,45 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
     }
 
+    // TICKET=cx-cysr-fix-k1-1225 — 실제 확인 문구가 나온 뒤에만 현재본을 만든다.
+    #[test]
+    fn cx_cysr_k1_rollback_backs_up_file_created_at_prompt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let rel = "schedule.json";
+        let key = "CYS_K1_ROLLBACK_CHILD";
+        if let Some(path) = std::env::var_os(key) {
+            let dir = std::path::PathBuf::from(path);
+            assert!(dir.starts_with(std::env::temp_dir()) && dir == cys::pack::pack_dir());
+            assert_eq!(run_pack_rollback(Some(rel.into()), false, false, false), 0);
+            return;
+        }
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("k1-rollback");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        std::fs::write(prev.join(rel), b"{}").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::cx_cysr_k1_rollback_backs_up_file_created_at_prompt", "--nocapture"])
+            .env(key, &td).env("HOME", &td).env("CYS_LOCAL_DIR", &td)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut prompt = Vec::new();
+        while !prompt.ends_with(b"[y/N]") {
+            assert_ne!(stdout.read_until(b']', &mut prompt).unwrap(), 0, "확인 문구 없음");
+        }
+        let late = b"late\r\n\xff";
+        std::fs::write(td.join(rel), late).unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read(td.join(rel)).unwrap(), b"{}");
+        let copies: Vec<_> = std::fs::read_dir(&td).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("schedule.json.user.prev-")).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(copies[0].path()).unwrap(), late);
+        std::fs::remove_dir_all(td.parent().unwrap()).unwrap();
+    }
+
     // TICKET=cx-cysr-last-1125b
     #[test]
     fn pack_rollback_preserves_schedule_bytes() {
@@ -61629,6 +61685,65 @@ mod b360_tests {
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
 
+    // TICKET=cx-cysr-fix-k1-1225 — 임시 소켓에서 윈도우 셸의 실제 복원 분기를 지난다.
+    #[cfg(unix)]
+    fn k1_windows_restore(no_resume: bool, recorded: bool, same_account: bool, same_dir: bool) -> (i32, usize, usize) {
+        struct Win(usize);
+        impl RestoreLauncher for Win {
+            fn windows_shell(&self) -> bool { true }
+            fn in_seat(&mut self, sid: u64, _: &str, _: &str, _: bool, _: Option<&str>, _: Option<&str>, _: Option<&str>)
+                -> Result<Result<BootVerdict, String>, String> {
+                assert_eq!(sid, 7);
+                self.0 += 1;
+                Ok(Ok(BootVerdict::Ready))
+            }
+            fn fresh(&mut self, _: &str, _: &str, _: Option<String>, _: bool, _: Option<String>, _: Option<String>, _: Option<String>)
+                -> (i32, Option<u64>) { panic!("대기열이 있는 좌석을 넘겼다") }
+        }
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let cfg = home.join("account");
+        let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("k1.jsonl"), "{}").unwrap();
+        std::fs::write(pack.dir.join("pack/agents.json"), r#"{"claude":{"resume_arg":"--resume {session_id}"}}"#).unwrap();
+        let mut row = json!({"role":"worker","agent":"claude","session_id":"k1","cwd":home,"daemon_default_config_dir":cfg});
+        if recorded { row["claude_config_dir"] = json!(cfg); }
+        let cwd = if same_dir { home.clone() } else { home.join("work") };
+        let spelling = format!("{}\\", cwd.to_string_lossy().to_uppercase().replace('/', "\\"));
+        let account = if same_account { cfg } else { home.join("other") };
+        let live = json!([{"role":"worker","seat":"empty","surface_id":7,"env_injected":true,"cwd":spelling,"claude_config_dir":account}]);
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |m, _| match m {
+            "system.topology" => r2c_ok(json!({"saved":[row],"live":live})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.close" => r2c_reply("empty_seat_busy: queued"),
+            _ => r2c_ok(json!({})),
+        });
+        let mut win = Win(0);
+        let rc = r2c_in_env(&daemon, &pack, || {
+            let _env = R2cEnv::set(vec![("HOME", home.into_os_string()), (cys::session_lease::KNOB, "off".into())]);
+            run_restore_with(None, false, no_resume, &mut win)
+        });
+        let calls = daemon.calls();
+        assert!(calls.iter().filter(|(m, _)| m == "surface.close").all(|(_, p)| p["only_if_empty"] == true));
+        (rc, win.0, r2c_count(&calls, "surface.close"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_windows_home_reuses_queued_worker() {
+        assert_eq!(k1_windows_restore(false, true, true, true), (0, 1, 0));
+        assert_eq!(k1_windows_restore(false, true, true, false), (1, 0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_windows_no_resume_checks_recorded_account() {
+        assert_eq!(k1_windows_restore(true, true, false, true), (1, 0, 1));
+        assert_eq!(k1_windows_restore(true, true, true, true), (0, 1, 0));
+        assert_eq!(k1_windows_restore(true, false, false, true), (0, 1, 0));
+    }
+
     /// TICKET=cx-cysr-fix-i3-1225 — 호출자는 A, 대화는 B의 홈에만 있다. 기동 줄까지 받아 보고 거절한다.
     #[cfg(unix)]
     fn i3_home_launch(individual: bool) {
@@ -61834,7 +61949,7 @@ mod b360_tests {
         let mut pastes: std::collections::HashMap<u64, usize> = Default::default();
         let mut acked: std::collections::HashSet<u64> = Default::default();
         let sids: Vec<u64> = modes.keys().copied().collect();
-        let daemon = R2cDaemon::start(move |method, p| {
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, p| {
             let sid = p["surface_id"].as_u64().unwrap_or(0);
             match method {
                 "system.topology" => r2c_ok(json!({"live": live, "saved": saved, "tombstones": []})),
@@ -61874,13 +61989,28 @@ mod b360_tests {
                 _ => r2c_ok(json!({})),
             }
         });
-        let (rc, out, err) = r2c_child("restore", &daemon, &pack.envs());
+        let mut envs = pack.envs();
+        envs.push(("HOME", pack.dir.clone().into_os_string()));
+        let (rc, out, err) = r2c_child("restore", &daemon, &envs);
         let records: Vec<Value> = std::fs::read_to_string(pack.dir.join(".kept-pane-records.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
         (rc, out, err, daemon.calls(), records)
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_restore_unknown_write_seats() {
+        let (rc, out, _, _, _) = r2r_restore(vec![
+            ("worker", R2rMode::Fresh { sid: 9, launch: r2c_reply(&pending_err()), directive: r2c_ok(json!({})) }),
+            ("cso", R2rMode::InSeat { sid: 7, launch: r2c_ok(json!({})), directive: r2c_reply(&pending_err()) }),
+        ]);
+        assert_eq!(rc, 91, "{out}");
+        assert!(out.contains("· worker: 기동 결과 미확정 surface:9"), "{out}");
+        assert!(out.contains("· cso: 지시문 결과 미확정 surface:7"), "{out}");
     }
 
     /// Checks one kept-pane record against the head's fields.
@@ -61922,6 +62052,9 @@ mod b360_tests {
             }
             if !out.contains(&format!("cys reinject --role worker")) {
                 failures.push(format!("{name}: the restore line does not name `cys reinject --role worker`:\n{out}"));
+            }
+            if want == 90 && !out.contains("· worker: 지시문 입력 거절 surface:9") {
+                failures.push(format!("지시문 거절 좌석 누락: {out}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));

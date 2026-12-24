@@ -4495,7 +4495,12 @@ async fn read_topology_live(socket: Option<std::path::PathBuf>) -> Option<Vec<Va
 }
 
 #[derive(Clone, Default)]
-struct RestoreUnknowns { refused93: Vec<(String, String)>, roles91: Vec<String> }
+struct RestoreUnknowns {
+    refused93: Vec<(String, String)>,
+    roles91: Vec<(String, u64, bool)>, // 역할, 좌석, 기동 글 여부
+    directive_refused: Vec<String>,
+    skipped: Vec<String>,
+}
 type RestoreReport = (bool, Option<RestoreSummary>, RestoreUnknowns);
 
 /// 사이드카 `cys restore` 출력의 판정 불가(93) 표준 거절 줄 → (역할, 대화 전체 id)(순수 · r5 → skt1 · r5c #3 「첫 거절의 전체 대화 ID 보존」).
@@ -4510,12 +4515,26 @@ fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
             (rest.starts_with("작성자 생존 판정 불가(") && rest.contains(") — 띄우지 않음")).then(|| (role.to_string(), sid.to_string()))
         })
         .collect();
-    let roles91 = stdout.lines().filter_map(|line| {
-        let (role, rest) = line.strip_prefix("· ")?.split_once(": ")?;
-        let reason = rest.strip_prefix("좌석 내 재연결 — ").or_else(|| rest.strip_prefix("재기동 — "))?;
-        (reason.starts_with("기동 명령을 보낸 뒤 오류(") || reason.starts_with("a write's outcome is unknown")).then(|| role.to_string())
-    }).collect();
-    RestoreUnknowns { refused93, roles91 }
+    let mut result = RestoreUnknowns { refused93, ..Default::default() };
+    for line in stdout.lines() {
+        let Some((role, rest)) = line.strip_prefix("· ").and_then(|s| s.split_once(": ")) else { continue };
+        if rest == "이미 가동 중 — 건너뜀" || rest.starts_with("겹치는 복원 경로가 방금 이 좌석(") {
+            result.skipped.push(role.to_string());
+            continue;
+        }
+        // 생존은 기동만 증명한다. 옛 판의 종류 불명 쓰기는 요약 수에 남긴다.
+        let (kind, seat) = if rest.starts_with("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(") {
+            let Some((id, _)) = rest.rsplit_once(" · 좌석 surface:").and_then(|(_, tail)| tail.split_once(" 유지")) else { continue };
+            ("기동 결과 미확정", id)
+        } else if let Some(pair) = rest.split_once(" surface:") { pair } else { continue };
+        let Ok(seat) = seat.parse::<u64>() else { continue };
+        match kind {
+            "기동 결과 미확정" | "지시문 결과 미확정" => result.roles91.push((role.to_string(), seat, kind == "기동 결과 미확정")),
+            "지시문 입력 거절" => result.directive_refused.push(role.to_string()),
+            _ => {}
+        }
+    }
+    result
 }
 
 /// 두 회차 판정(순수 · r5 · codex r4 #3 → skt1 · r5c #3) = [`restore_merge_retry`] + **풀리지 않은 첫 회차 93 유지**: 첫 회차가 판정 불가로
@@ -4525,17 +4544,26 @@ fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
 /// 그 역할 점유 좌석(`live`)일 때만 — topology `session_id`(휴리스틱 1회 핀 포함)·8자 접두는 증거가 아니다(r5c #3).
 /// `live`·`gen` None(판독 실패) = 확인 못 함. 재실측 요약이 없으면 합치기가 이미 첫 요약(93 포함)을 낸다 — 더하지 않는다.
 fn restore_judge_two(
-    mut first: RestoreReport, second: RestoreReport,
+    mut first: RestoreReport, mut second: RestoreReport,
     live: Option<&[Value]>,
     gen: Option<&str>,
     held: &dyn Fn(&str) -> Option<(u64, Option<String>)>,
 ) -> (bool, Option<RestoreSummary>) {
-    let confirmed = |role: &str| live.unwrap_or_default().iter().any(|e| {
-        e["role"].as_str() == Some(role) && e["seat"] == "occupied" && e["agent_alive"].as_bool() == Some(true)
+    let confirmed = |(role, seat, launch): &(String, u64, bool)| *launch && live.unwrap_or_default().iter().any(|e| {
+        e["surface_id"].as_u64() == Some(*seat) && e["role"].as_str() == Some(role.as_str())
+            && e["seat"] == "occupied" && e["agent_alive"].as_bool() == Some(true)
     });
     if let Some(s) = &mut first.1 {
         let repeated = !second.0 && second.1.is_some_and(|s| s.outcome_unknown > 0);
         s.outcome_unknown = s.outcome_unknown.saturating_sub(first.2.roles91.iter().filter(|r| confirmed(r) || repeated && second.2.roles91.contains(r)).count() as u64);
+    }
+    // 기동이 끝난 뒤 거절된 지시문은 재실측이 그 역할을 건너뛰면 여전히 0바이트다.
+    if let (Some(f), Some(s)) = (first.1, &mut second.1) {
+        let skipped = first.2.directive_refused.iter().filter(|r| second.2.skipped.contains(r)).count() as u64;
+        if skipped > 0 && f.journal_refused > 0 {
+            s.journal_refused = s.journal_refused.saturating_add(skipped.min(f.journal_refused));
+            second.0 = false;
+        }
     }
     let merged = restore_merge_retry(first.1, (second.0, second.1));
     let restored = |role: &str, sid: &str| {
@@ -4606,7 +4634,8 @@ struct RestoreSummary {
     live: u64,
     /// ★seatkeep-t1: 요약 꼬리 `생존 판정 불가 N`(rc 93 · 사람이 그 자리를 확인해야 함).
     unknown: u64,
-    outcome_unknown: u64, // 91 — 명령을 보냈지만 떴는지 모름
+    journal_refused: u64, // 90 — 거절된 쓰기는 0바이트
+    outcome_unknown: u64, // 91 — 기동 또는 지시문 전달 결과 미확정
     /// ★seatkeep-t1(codex 2R #4): 판정 층 재실측(2회차) 요약을 못 읽어 위 수가 **첫 회차 측정**이다 — 문안이 지금 값처럼 말하지 않는다.
     /// 요약 줄 판독(`parse_restore_summary`)은 언제나 false · [`restore_merge_retry`] 만 켠다.
     remeasure_failed: bool,
@@ -4618,7 +4647,7 @@ fn parse_restore_summary(stdout: &str) -> Option<RestoreSummary> {
         let i = line.find(key)? + key.len();
         line[i..].trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
     };
-    Some(RestoreSummary { ok: num("재기동")?, fail: num("실패")?, gated: num("관문 보류")?, live: num("대화 작성자 살아 있음").unwrap_or(0), unknown: num("생존 판정 불가").unwrap_or(0), outcome_unknown: num("outcome unknown").unwrap_or(0), remeasure_failed: false })
+    Some(RestoreSummary { ok: num("재기동")?, fail: num("실패")?, gated: num("관문 보류")?, live: num("대화 작성자 살아 있음").unwrap_or(0), unknown: num("생존 판정 불가").unwrap_or(0), journal_refused: num("journal refused").unwrap_or(0), outcome_unknown: num("outcome unknown").unwrap_or(0), remeasure_failed: false })
 }
 
 /// 복원이 끝내 성공으로 끝나지 않았을 때 사용자에게 보일 **실제** 사정(순수) — `place` = 「본부」·부서 이름.
@@ -4649,8 +4678,11 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
             s.unknown
         ));
     }
+    if s.journal_refused > 0 {
+        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다(0바이트). 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 ↻ 재시작으로 다시 시도하고, 지시문만 빠진 창은 `cys reinject --role 역할명`을 실행하세요.", s.journal_refused));
+    }
     if s.outcome_unknown > 0 {
-        parts.push(format!("자리 {}곳에서 에이전트가 떴는지 확인하지 못했습니다 — 그 창을 확인하고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요.", s.outcome_unknown));
+        parts.push(format!("자리 {}곳에서 기동 또는 지시문 전달을 확인하지 못했습니다 — 그 창을 확인하고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요. 지시문은 도착하지 않은 경우에만 다시 보내세요.", s.outcome_unknown));
     }
     let body = if parts.is_empty() {
         format!("{place} 복원이 끝났지만 확인되지 않은 자리가 있습니다 — 상태를 점검하세요.")
@@ -4668,7 +4700,7 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
 /// 사람이 할 일이 있는 원인(관문 보류 = 그 창에서 확인 한 번 · 92 살아 있는 작성자 · 93 판정 불가)이 남았을 때 그 부서의 사정 문안(`restore_note` = 있는 원인 모두).
 /// 실패뿐인 부서는 종전대로 집계 알림만(「⚠ 직원 복귀 일부 실패」). ⚠3R ③: 종전엔 92·93 만 봐서, 재실측에서 92·93 이 풀리고 실패가 남으면 합친 관문이 숨었다.
 fn dept_restore_lease_note(place: &str, ok: bool, summary: Option<RestoreSummary>) -> Option<String> {
-    (!ok && matches!(summary, Some(s) if s.gated > 0 || s.live > 0 || s.unknown > 0 || s.outcome_unknown > 0)).then(|| restore_note(place, summary))
+    (!ok && matches!(summary, Some(s) if s.gated > 0 || s.live > 0 || s.unknown > 0 || s.journal_refused > 0 || s.outcome_unknown > 0)).then(|| restore_note(place, summary))
 }
 
 /// ★seatkeep-t1(codex 2R #1): 다시 띄운 부서의 자동 복원이 상한(120초) 안에 끝나지 않아 판정 층을 돌리지 못했을 때의 문안(순수) —
@@ -4685,7 +4717,7 @@ fn dept_relaunch_unconfirmed_note(place: &str) -> String {
 /// 업데이트 직후 늦게 끝나는 옛 작성자를 기다려 그 자리를 세우는 것이 F2 재실측의 목적이다. 관문 알림은 재실행이 접어도
 /// [`restore_merge_retry`] 가 첫 결과의 관문 수를 최종 결과에 합쳐 지킨다(M1 을 되살리지 않는다).
 fn restore_should_retry(ok: bool, summary: Option<RestoreSummary>) -> bool {
-    !ok && !matches!(summary, Some(s) if s.fail == 0 && s.gated > 0 && s.live == 0 && s.unknown == 0 && s.outcome_unknown == 0)
+    !ok && !matches!(summary, Some(s) if s.fail == 0 && s.gated > 0 && s.live == 0 && s.unknown == 0 && s.journal_refused == 0 && s.outcome_unknown == 0)
 }
 
 /// 재실행 결과에 첫 결과의 관문 보류를 합친다(순수 · codex 1R C7). 재실행은 관문에 멈춘 자리를 「이미 가동 중 — 건너뜀」으로
@@ -4699,7 +4731,7 @@ fn restore_merge_retry(first: Option<RestoreSummary>, second: (bool, Option<Rest
         (ok, Some(s)) => (ok && first_gated == 0 && pending == 0,
             Some(RestoreSummary { gated: s.gated.max(first_gated), outcome_unknown: if ok { pending } else { pending.saturating_add(s.outcome_unknown) }, ..s })),
         (ok, None) => match first {
-            Some(f) if f.gated > 0 || f.live > 0 || f.unknown > 0 || pending > 0 => (false, Some(RestoreSummary { remeasure_failed: true, ..f })),
+            Some(f) if f.gated > 0 || f.live > 0 || f.unknown > 0 || f.journal_refused > 0 || pending > 0 => (false, Some(RestoreSummary { remeasure_failed: true, ..f })),
             _ => (ok, None),
         },
     }
@@ -10062,6 +10094,30 @@ mod tests {
         assert!(tok < out && cwd < out, "실행 뒤에 설정");
     }
 
+    // TICKET=cx-cysr-fix-k1-1225 — 별도 실행 파일인 cysd 시험의 dispatch 결과 그대로.
+    #[test]
+    #[ignore = "cx_cysr_k1_topology_replies 의 K1_TOPOLOGY 필요"]
+    fn cx_cysr_k1_judge_topology() {
+        let replies: Vec<Value> = serde_json::from_str(&std::env::var("K1_TOPOLOGY").unwrap()).unwrap();
+        assert_eq!(replies.len(), 4);
+        let sid = replies[0]["result"]["live"][0]["surface_id"].as_u64().unwrap();
+        let summary = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
+        let judge = |line: &str, response: &Value| {
+            let out = format!("· worker: {line}\n{summary} · outcome unknown 1");
+            let first = (false, parse_restore_summary(&out), parse_restore_unknown_refusals(&out));
+            let second = (true, parse_restore_summary(summary), RestoreUnknowns::default());
+            restore_judge_two(first, second, response["result"]["live"].as_array().map(Vec::as_slice), None, &|_| None).0
+        };
+        let launch = |id| format!("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 대화가 이미 이어졌을 수 있어 새 기동 0 · 좌석 surface:{id} 유지: 먼저 `cys read-screen --surface surface:{id}` 로 확인");
+        for (i, resp) in replies.iter().enumerate() {
+            assert_eq!(judge(&launch(sid), resp), i == 0);
+            assert_eq!(judge(&format!("기동 결과 미확정 surface:{sid}"), resp), i == 0);
+        }
+        assert!(!judge(&launch(sid + 1), &replies[0]));
+        assert!(!judge(&format!("좌석 내 재연결 — a write's outcome is unknown (it may still land) — seat surface:{sid} kept"), &replies[0]));
+        assert!(!judge("재기동 — a write's outcome is unknown (it may still land) — pane kept", &replies[0]));
+    }
+
     // TICKET=cx-cysr-fix-j1-1225 — 사이드카 두 회차와 데몬 응답만 주입한다.
     #[test]
     fn cx_cysr_fix_j1_first_91_survives_duplicate_skip() {
@@ -10074,13 +10130,13 @@ mod tests {
         let first = report(91, out);
         assert!(restore_should_retry(first.0, first.1));
         let judge = |live: Option<&[Value]>| restore_judge_two(first.clone(), report(0, skip), live, None, &|_| None);
-        let up = json!({"role":"w", "seat":"occupied", "agent_alive":true});
+        let up = json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":true});
         for seat in [
-            json!({"role":"w", "seat":"empty", "agent_alive":false}),
-            json!({"role":"w", "seat":"empty", "agent_alive":true}),
-            json!({"role":"w", "seat":"occupied", "agent_alive":null}),
-            json!({"role":"w", "seat":"occupied", "agent_alive":false}),
-            json!({"role":"x", "seat":"occupied", "agent_alive":true}),
+            json!({"role":"w", "surface_id":7, "seat":"empty", "agent_alive":false}),
+            json!({"role":"w", "surface_id":7, "seat":"empty", "agent_alive":true}),
+            json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":null}),
+            json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":false}),
+            json!({"role":"x", "surface_id":7, "seat":"occupied", "agent_alive":true}),
         ] {
             let (ok, sum) = judge(Some(&[seat]));
             assert!(!ok, "기동 0회의 성공이 첫 91을 지웠다");
@@ -10100,13 +10156,13 @@ mod tests {
         let tail = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 1";
         let old = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
         let report = |ok, text: &str| (ok, parse_restore_summary(text), parse_restore_unknown_refusals(text));
-        let live = [json!({"role":"w", "seat":"occupied", "agent_alive":true})];
+        let live = [json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":true})];
         let judge = |out: &str| restore_judge_two(report(false, out), report(true, old), Some(&live), None, &|_| None);
         assert!(!judge(tail).0, "역할을 못 가르는데 다른 자리로 확인했다");
         assert!(!restore_should_retry(true, parse_restore_summary(tail)));
         assert!(restore_judge_two(report(false, old), report(true, tail), None, None, &|_| None).0);
         for kind in ["좌석 내 재연결", "재기동"] {
-            let line = format!("· w: {kind} — a write's outcome is unknown (it may still land)");
+            let line = format!("· w: {kind} — a write's outcome is unknown (it may still land)\n· w: 기동 결과 미확정 surface:7");
             assert!(judge(&format!("{line}\n{tail}")).0);
             let two = format!("{line}\n{}", tail.replace("unknown 1", "unknown 2"));
             assert!(restore_note("본부", judge(&two).1).contains("1곳"));
@@ -10115,7 +10171,7 @@ mod tests {
         assert!(restore_should_retry(false, parse_restore_summary(&gate)));
         let note = restore_note("본부", judge(&gate).1);
         assert!(note.contains("확인을 한 번") && note.contains("비어 있으면"), "{note}");
-        let mixed = format!("· w: 좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return)\n\
+        let mixed = format!("· w: 좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 새 기동 0 · 좌석 surface:7 유지\n\
                              · v: 대화 sid 작성자 생존 판정 불가(probe) — 띄우지 않음\n{tail} · 생존 판정 불가 1");
         let (ok, sum) = judge(&mixed);
         let note = dept_restore_lease_note("부서", ok, sum).unwrap();
@@ -10123,11 +10179,39 @@ mod tests {
         let (ok, sum) = restore_judge_two(report(false, &mixed), report(true, old), None, None, &|_| None);
         let note = dept_restore_lease_note("부서", ok, sum).unwrap();
         assert!(note.contains("살아 있는지 판정하지 못해") && note.contains("비어 있으면"), "{note}");
-        let w = format!("· w: 재기동 — a write's outcome is unknown (it may still land)\n{tail}");
+        let w = format!("· w: 지시문 결과 미확정 surface:7\n{tail}");
+        assert!(!judge(&w).0, "기동으로 지시문 전달을 확인했다");
         for (retry, count) in [(w.clone(), "1곳"), (w.replace("· w:", "· x:"), "2곳")] {
             let (ok, sum) = restore_judge_two(report(false, &w), report(false, &retry), None, None, &|_| None);
             assert!(!ok && restore_note("본부", sum).contains(count));
         }
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225
+    #[test]
+    fn cx_cysr_k1_journal_refusal_names_safe_retry() {
+        let old = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
+        let out = format!("{old} · journal refused 2 · outcome unknown 0");
+        let refused = parse_restore_summary(&out);
+        let note = restore_note("본부", refused);
+        assert!(note.contains("2곳") && note.contains("0바이트") && note.contains("다시 시도") && note.contains("reinject"), "{note}");
+        assert!(!note.contains("5분") && !note.contains("확인되지 않은 자리"));
+        assert!(restore_should_retry(false, refused));
+        assert_eq!(dept_restore_lease_note("부서", false, refused), Some(note.replacen("본부", "부서", 1)));
+        let (_, missing) = restore_merge_retry(refused, (false, None));
+        assert!(restore_note("본부", missing).contains("처음 확인한 결과"));
+        // 지시문 거절 뒤 살아 있는 역할을 건너뛴 것은 재전송 성공이 아니다.
+        let first = format!("{old} · journal refused 1\n· w: 지시문 입력 거절 surface:7");
+        let judge = |retry: &str| restore_judge_two(
+            (false, parse_restore_summary(&first), parse_restore_unknown_refusals(&first)),
+            (true, parse_restore_summary(retry), parse_restore_unknown_refusals(retry)), None, None, &|_| None);
+        let (ok, sum) = judge(&format!("· w: 이미 가동 중 — 건너뜀\n{old}"));
+        assert!(!ok && restore_note("본부", sum).contains("1곳"));
+        assert!(judge(&old.replace("재기동 0", "재기동 1")).0);
+        let mixed = parse_restore_summary(&out.replace("unknown 0", "unknown 1").replace("보류 0", "보류 1"));
+        let note = restore_note("부서", mixed);
+        assert!(note.contains("2곳") && note.contains("5분") && note.contains("확인을 한 번"), "{note}");
+        assert!(!restore_note("본부", parse_restore_summary(old)).contains("0바이트"));
     }
 
     // ── TICKET=v113-restore 복원 정직 알림 ──
@@ -10136,16 +10220,16 @@ mod tests {
         let out = "· master: claude 재기동…\nrestore 완료: 재기동 2 · 실패 1 · 관문 보류 3 · 현황 `cys status`\n";
         assert_eq!(
             super::parse_restore_summary(out),
-            Some(super::RestoreSummary { ok: 2, fail: 1, gated: 3, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false })
+            Some(super::RestoreSummary { ok: 2, fail: 1, gated: 3, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false })
         );
         assert_eq!(super::parse_restore_summary("error: cannot connect"), None);
         // cysr 1.1.11: 원작자 0.14.52 가 요약 줄 뒤에 journal refused · outcome unknown 을 덧붙였다 — 앞 세 수는 그대로 읽힌다.
         let out = "restore 완료: 재기동 1 · 실패 0 · 관문 보류 0 · journal refused 2 · outcome unknown 1 · 현황 `cys status`\n";
-        assert_eq!(super::parse_restore_summary(out), Some(super::RestoreSummary { ok: 1, fail: 0, gated: 0, live: 0, unknown: 0, outcome_unknown: 1, remeasure_failed: false }));
+        assert_eq!(super::parse_restore_summary(out), Some(super::RestoreSummary { ok: 1, fail: 0, gated: 0, live: 0, unknown: 0, journal_refused: 2, outcome_unknown: 1, remeasure_failed: false }));
         // ★seatkeep-t1: 새 꼬리(대화 임대)가 붙어도 세 칸은 그대로 읽히고 `live` 를 읽는다 · 꼬리 없으면 live 0.
         let tail = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 0 · 현황 `cys status` · 대화 작성자 살아 있음 1 · 생존 판정 불가 0";
         let s = super::parse_restore_summary(tail);
-        assert_eq!(s, Some(super::RestoreSummary { ok: 0, fail: 0, gated: 0, live: 1, unknown: 0, outcome_unknown: 0, remeasure_failed: false }));
+        assert_eq!(s, Some(super::RestoreSummary { ok: 0, fail: 0, gated: 0, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }));
         // ★seatkeep-t1(독립 검증 F2): rc 92 만 난 회차는 성공이 아니다 → 판정 층이 대기 뒤 1회 다시 잰다(업데이트 직후 늦게 끝나는 옛 작성자).
         assert!(super::restore_should_retry(false, s), "92 만 난 회차를 다시 재지 않는다(역할이 빈 채 남음)");
         let src = include_str!("main.rs");
@@ -10156,7 +10240,7 @@ mod tests {
         // 다시 재도 남으면 그 사정을 알린다(「확인되지 않은 자리」 뭉뚱그림 아님).
         assert!(super::restore_note("행정부", s).contains("다른 프로세스(또는 같은 대화를 저장한 다른 역할)가 쓰는 중"), "92 잔여 문안");
         // 독립 재검 M1·m3: 관문·실패와 섞여도 살아 있는 작성자·판정 불가 자리를 빠뜨리지 않는다.
-        let mix = super::restore_note("행정부", Some(super::RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 2, outcome_unknown: 0, remeasure_failed: false }));
+        let mix = super::restore_note("행정부", Some(super::RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 2, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }));
         assert!(mix.contains("첫 실행 확인") && mix.contains("쓰는 중이라 띄우지 않았습니다") && mix.contains("2곳은 그 대화를 쓰는 프로세스가 살아 있는지"), "{mix}");
         // 형식 정본(cys.rs) 드리프트 핀 — 요약 문장이 바뀌면 여기서 적색.
         let cli = include_str!("../../src/bin/cys.rs");
@@ -10168,8 +10252,8 @@ mod tests {
         use super::{restore_note, RestoreSummary as S};
         let hq_restore_note = |s| restore_note("본부", s);
         assert!(hq_restore_note(None).contains("실행하지 못했습니다"));
-        assert!(hq_restore_note(Some(S { ok: 0, fail: 2, gated: 1, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false })).contains("본부 자리 2곳을 세우지 못했습니다"));
-        let g = hq_restore_note(Some(S { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false }));
+        assert!(hq_restore_note(Some(S { ok: 0, fail: 2, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false })).contains("본부 자리 2곳을 세우지 못했습니다"));
+        let g = hq_restore_note(Some(S { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }));
         assert!(g.contains("첫 실행 확인을 기다립니다") && !g.contains("못했습니다"), "관문 대기를 실패로 적었다: {g}");
     }
 
@@ -10194,7 +10278,7 @@ mod tests {
     /// ★Fable 1.1.3 M1: 관문 보류만 남으면 재실행하지 않는다(재실행이 보류를 「이미 가동 중」으로 접어 알림 0).
     #[test]
     fn v113_hq_restore_gated_only_is_reported_not_retried() {
-        let s = |ok, fail, gated| Some(RestoreSummary { ok, fail, gated, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false });
+        let s = |ok, fail, gated| Some(RestoreSummary { ok, fail, gated, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         assert!(!restore_should_retry(true, s(3, 0, 0)), "성공은 재실행 없음");
         assert!(!restore_should_retry(false, s(2, 0, 1)), "관문 보류만 = 재실행 금지(바로 알린다)");
         assert!(restore_should_retry(false, s(2, 1, 1)), "실패가 섞이면 재실행");
@@ -10207,7 +10291,7 @@ mod tests {
     /// 관문 알림은 첫 결과의 관문 수를 합쳐 지킨다(재실행이 관문을 「이미 가동 중」으로 접는 M1 을 되살리지 않는다).
     #[test]
     fn seatkeep_c7_gate_mixed_with_lease_seats_retries_and_keeps_the_gate() {
-        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, outcome_unknown: 0, remeasure_failed: false });
+        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         // 재실행 여부 진리표(첫 결과).
         assert!(!restore_should_retry(false, s(2, 0, 1, 0, 0)), "관문만 = 재실행 금지(M1)");
         assert!(restore_should_retry(false, s(1, 0, 1, 1, 0)), "관문 + 92 = 다시 잰다(C7)");
@@ -10244,7 +10328,7 @@ mod tests {
     /// ★seatkeep-t1(codex 1R C6): 조직 복원 부서 순회가 남은 92·93 자리를 알린다(UI 무수정 — dept 없는 skip = 토스트).
     #[test]
     fn seatkeep_c6_org_restore_names_dept_lease_seats() {
-        let s = |fail, gated, live, unknown| Some(RestoreSummary { ok: 1, fail, gated, live, unknown, outcome_unknown: 0, remeasure_failed: false });
+        let s = |fail, gated, live, unknown| Some(RestoreSummary { ok: 1, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         let n = dept_restore_lease_note("행정부", false, s(0, 0, 1, 0)).expect("92 자리를 알리지 않는다");
         assert!(n.starts_with("행정부") && n.contains("쓰는 중이라 띄우지 않았습니다"), "{n}");
         let n = dept_restore_lease_note("행정부", false, s(1, 1, 0, 2)).expect("93 자리를 알리지 않는다");
@@ -10273,7 +10357,7 @@ mod tests {
         let (fail_w, gate_w, live_w, unk_w) = ("세우지 못했습니다", "확인을 한 번 눌러 주세요", "쓰는 중이라 띄우지 않았습니다", "살아 있는지 판정하지 못해");
         for bits in 0u8..16 {
             let (f, g, l, u) = ((bits & 1) as u64, (bits >> 1 & 1) as u64, (bits >> 2 & 1) as u64, (bits >> 3 & 1) as u64);
-            let n = restore_note("본부", Some(RestoreSummary { ok: 1, fail: f, gated: g, live: l, unknown: u, outcome_unknown: 0, remeasure_failed: false }));
+            let n = restore_note("본부", Some(RestoreSummary { ok: 1, fail: f, gated: g, live: l, unknown: u, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }));
             assert!(n.starts_with("본부 "), "{bits:04b}: {n}");
             for (on, w) in [(f, fail_w), (g, gate_w), (l, live_w), (u, unk_w)] {
                 assert_eq!(n.contains(w), on == 1, "{bits:04b} (실패·관문·92·93 = {f}{g}{l}{u}) 「{w}」: {n}");
@@ -10281,8 +10365,8 @@ mod tests {
             assert_eq!(n.contains("확인되지 않은 자리가 있습니다"), bits == 0, "{bits:04b}: {n}");
         }
         // 판정문 재현(C7 합치기 → 문안).
-        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, outcome_unknown: 0, remeasure_failed: false });
-        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false })));
+        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
+        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false })));
         let n = restore_note("본부", merged);
         assert!(!ok && n.contains(fail_w) && n.contains(gate_w), "실패 + 관문 섞임에서 관문 알림이 빠졌다: {n}");
     }
@@ -10291,7 +10375,7 @@ mod tests {
     /// 「재확인 실패」를 따로 표시한다 — 본부 문안·부서 알림 둘 다. 오래된 수를 지금 값처럼 말하지 않는다.
     #[test]
     fn seatkeep_2r4_failed_remeasure_keeps_the_first_lease_measure() {
-        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, outcome_unknown: 0, remeasure_failed: false });
+        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         for (first, what) in [(s(1, 0, 0, 1, 0), "92"), (s(1, 0, 0, 0, 1), "93"), (s(0, 1, 0, 1, 1), "실패+92+93")] {
             let (ok, sum) = restore_merge_retry(first, (false, None));
             let f = first.unwrap();
@@ -10399,7 +10483,7 @@ mod tests {
                     async move {
                         jd.lock().unwrap().push(sock.clone());
                         if sock.is_none() {
-                            (false, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, outcome_unknown: 0, remeasure_failed: false }))
+                            (false, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }))
                         } else {
                             (true, None)
                         }
@@ -10528,7 +10612,7 @@ mod tests {
         let f93 = parse_restore_unknown_refusals(&first_out);
         assert_eq!(f93.refused93, vec![("w".to_string(), S.to_string())], "첫 거절의 전체 대화 id 를 보존한다(r5c #3)");
         assert!(parse_restore_unknown_refusals(&format!("· w: 대화 {S} — pid 1 가 이 대화를 쓰는 중 — 띄우지 않음(…)\n")).refused93.is_empty(), "92 줄은 93 이 아니다");
-        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, outcome_unknown: 0, remeasure_failed: false });
+        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         let first = (false, s(1, 1), f93.clone());
         let second_skip = (true, s(0, 0), RestoreUnknowns::default());
         let g = Some("100-1.5");
@@ -10579,7 +10663,7 @@ mod tests {
         const S: &str = "5e55aaaa-0000-4000-8000-000000000001";
         let p = |fence: u64, tok: &str, pid: u32| HeldProof { surface_id: 7, daemon_gen: Some("100-1.5".into()), fence, token: tok.into(), writer: Holder { pid, birth_s: 1, birth_us: 0 } };
         let first_out = format!("· w: 대화 {S} 작성자 생존 판정 불가(seat-unverified) — 띄우지 않음 · 확인: x\nrestore 완료: 재기동 1 · 실패 0 · 관문 보류 0 · 현황 `cys status` · 대화 작성자 살아 있음 0 · 생존 판정 불가 1\n");
-        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, outcome_unknown: 0, remeasure_failed: false });
+        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
         let first = (false, s(1, 1), parse_restore_unknown_refusals(&first_out));
         let second = (true, s(0, 0), RestoreUnknowns::default());
         let live = vec![json!({"surface_id": 7, "role": "w", "seat": "occupied", "session_id": null})];
@@ -10610,14 +10694,14 @@ mod tests {
     /// 진리표(성공 아님 × 실패·관문·92·93 16칸): 관문·92·93 중 하나라도 있으면 알림이 있고 그 원인 낱말이 모두 있다 · 실패뿐 = 종전(집계 알림만).
     #[test]
     fn seatkeep_3r3_dept_path_names_the_gate_even_when_the_lease_seats_resolved() {
-        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, outcome_unknown: 0, remeasure_failed: false });
-        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false })));
+        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false });
+        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false })));
         let n = dept_restore_lease_note("행정부", ok, merged).expect("부서 경로에서 관문 알림이 사라졌다(판정문 재현)");
         assert!(n.contains("확인을 한 번 눌러 주세요") && n.contains("세우지 못했습니다"), "{n}");
         let words = ["세우지 못했습니다", "확인을 한 번 눌러 주세요", "쓰는 중이라 띄우지 않았습니다", "살아 있는지 판정하지 못해"];
         for bits in 0u8..16 {
             let (f, g, l, u) = ((bits & 1) as u64, (bits >> 1 & 1) as u64, (bits >> 2 & 1) as u64, (bits >> 3 & 1) as u64);
-            let note = dept_restore_lease_note("행정부", false, Some(RestoreSummary { ok: 0, fail: f, gated: g, live: l, unknown: u, outcome_unknown: 0, remeasure_failed: false }));
+            let note = dept_restore_lease_note("행정부", false, Some(RestoreSummary { ok: 0, fail: f, gated: g, live: l, unknown: u, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }));
             match note {
                 None => assert!(g == 0 && l == 0 && u == 0, "{bits:04b}: 관문·92·93 이 있는데 부서 알림 0"),
                 Some(n) => {
@@ -10628,7 +10712,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(dept_restore_lease_note("행정부", true, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false })), None, "성공 = 알림 없음");
+        assert_eq!(dept_restore_lease_note("행정부", true, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false })), None, "성공 = 알림 없음");
     }
 
     /// ★seatkeep-t1(codex 3R ②⑤) 시험 도우미 — 가짜 데몬 소켓(유닉스): `mode` = "close"(연결 즉시 끊음) · "garbage"(깨진 줄) ·
@@ -10755,7 +10839,7 @@ mod tests {
         assert!(body.contains("restore_note(&place, summary)"), "부서 실패 사정 문안이 없다");
         assert!(!prod.contains("async fn run_sidecar_restore(socket"), "종료 코드 단독 판정 함수가 남았다");
         assert_eq!(prod.matches("tokio::time::sleep(RESTORE_RETRY_WAIT)").count(), 1, "재실측 규칙이 두 벌이다");
-        assert!(restore_note("행정부", Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, outcome_unknown: 0, remeasure_failed: false }))
+        assert!(restore_note("행정부", Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, remeasure_failed: false }))
             .starts_with("행정부 자리 1곳을 세우지 못했습니다"));
     }
 

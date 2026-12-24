@@ -1038,7 +1038,8 @@ pub(crate) struct Guarantee {
     pub(crate) waiting: Option<&'static str>,
     /// (통보 번호, 처음 기다린 시각) — 1,200초 알림 재료.
     pub(crate) waiting_since: Option<(u64, f64)>,
-    pub(crate) wait_alerted_seq: Option<u64>,
+    /// 마지막으로 실제 알린 (통보 번호, 까닭). 이벤트의 까닭과 구별한다.
+    pub(crate) wait_alerted: Option<(u64, &'static str)>,
     pub(crate) gauge_evented_seq: Option<u64>,
     /// 최근 1시간 시도 시각.
     pub(crate) attempts: std::collections::VecDeque<f64>,
@@ -1540,7 +1541,7 @@ fn presence_ok(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc
     }
 }
 
-/// 기다림 — 까닭이 바뀔 때만 이벤트 · 같은 통보로 1,200초 넘으면 알림 1건.
+/// 기다림 — 1,200초 뒤 한 번, 그 뒤 작업 창을 열어야 하면 같은 통보에서 한 번 더.
 fn note_waiting(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Arc<crate::state::Surface>, role: &str, seq: u64, why: &'static str, now: f64) {
     let (ev, alert) = {
         let mut g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
@@ -1553,9 +1554,12 @@ fn note_waiting(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Ar
         };
         let ev = g.waiting != Some(why);
         g.waiting = Some(why);
-        let alert = now - since >= WAIT_ALERT_SECS && g.wait_alerted_seq != Some(seq);
+        let alert = match g.wait_alerted {
+            Some((q, previous)) if q == seq => why == "no_verifier" && previous != "no_verifier",
+            _ => now - since >= WAIT_ALERT_SECS,
+        };
         if alert {
-            g.wait_alerted_seq = Some(seq);
+            g.wait_alerted = Some((seq, why));
         }
         (ev, alert)
     };
@@ -2438,6 +2442,46 @@ mod guarantee_tests {
         }
         assert_eq!(budget_check(&k, 3000.0), Err("budget"));
         assert_eq!(budget_check(&k, 3606.0), Ok(()), "1시간 지난 시도는 세지 않는다");
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_busy_then_no_verifier_alerts_once_more() {
+        use crate::governance::{close_surface, CloseCause, HOutsidePack, ReapEnvGuard, REAP_ENV_LOCK};
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = HOutsidePack::new();
+        let dir = cys::pack::pack_dir();
+        let h = dir.to_str().unwrap();
+        let _env = ReapEnvGuard::set(&[
+            ("HOME", h), ("CYS_CONFIG_DIR", h), ("CYS_LOCAL_DIR", h), ("CYS_ACCOUNT_DIR", h), ("CLAUDE_CONFIG_DIR", h),
+        ]);
+        let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
+        let s = crate::pty_test_support::retry_on_pty_exhaustion("k1", || {
+            daemon.create_surface(Some(h.into()), Some("sleep 30".into()), None, Some("master".into()), 24, 80)
+        }).unwrap();
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let wait = |seq, why, t| note_waiting(&daemon, &s, "master", seq, why, t);
+        let notes = || daemon.feed_items.lock().unwrap().iter()
+            .filter(|f| f.title == "master 대화 정리를 미뤘어요").map(|f| f.body.clone()).collect::<Vec<_>>();
+        wait(1, "busy", 0.0);
+        wait(1, "busy", WAIT_ALERT_SECS - 1.0);
+        assert!(notes().is_empty());
+        wait(1, "busy", WAIT_ALERT_SECS);
+        assert_eq!(notes().len(), 1);
+        assert!(notes()[0].contains("스스로 정리"));
+        wait(1, "no_verifier", WAIT_ALERT_SECS + 1.0);
+        assert_eq!(notes().len(), 2);
+        assert!(notes()[1].contains("worker") && notes()[1].contains("열어"));
+        for why in ["no_verifier", "busy", "no_idle_verifier", "no_verifier"] {
+            wait(1, why, WAIT_ALERT_SECS + 2.0);
+        }
+        assert_eq!(notes().len(), 2);
+        wait(2, "no_verifier", 2000.0);
+        assert_eq!(notes().len(), 2);
+        wait(2, "no_verifier", 2000.0 + WAIT_ALERT_SECS);
+        assert_eq!(notes().len(), 3);
+        close_surface(&daemon, s.id, CloseCause::Reap).unwrap();
     }
 
     // TICKET=cx-cysr-fix-i4-1225

@@ -1107,6 +1107,14 @@ pub fn agent_alive_tri(has_meta: bool, seen: bool, exit_notified: bool) -> Optio
     Some(!exit_notified)
 }
 
+// 이름·실행 파일·생존은 같은 메타 잠금에서 읽고 다른 좌석 잠금을 잡기 전에 놓는다.
+fn agent_snapshot(s: &crate::state::Surface) -> (Option<String>, Option<String>, Option<bool>) {
+    let meta = s.agent_meta.lock().unwrap();
+    let alive = agent_alive_tri(meta.is_some(), s.agent_seen.load(Ordering::Relaxed), s.agent_exit_notified.load(Ordering::Relaxed));
+    let (agent, bin) = meta.clone().unzip();
+    (agent, bin, alive)
+}
+
 /// ★(0.14.42 · perf R3-6) 좌석 셸 pid 들의 **지금** 작업 디렉터리(`live_cwd`) — surface.list · org.status ·
 /// 좌석 회수 호출자 축의 **단일 관측**이다(사본 금지: 셋이 갈리면 GUI 제목 · 진행% · 회수 판정이
 /// 서로 다른 사실을 본다 — 핀 `live_cwd_goes_through_single_helper`).
@@ -8217,21 +8225,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .values()
                 .map(|s| {
                     let live_cwd = live.get(&s.pid).cloned();
-                    // agent 이름과 agent_alive(presence)를 단일 락 1회로 함께 읽어 torn read 제거.
-                    // ★M1: 산출은 3값 순수 술어 `agent_alive_tri` 하나가 소유한다(사본 금지 —
-                    //   surface.list 와 org.status 가 갈리면 소비부가 좌석마다 다른 사실을 본다).
-                    let (agent, agent_bin, agent_alive) = {
-                        let meta = s.agent_meta.lock().unwrap();
-                        (
-                            meta.as_ref().map(|(name, _)| name.clone()),
-                            meta.as_ref().map(|(_, bin)| bin.clone()),
-                            agent_alive_tri(
-                                meta.is_some(),
-                                s.agent_seen.load(Ordering::Relaxed),
-                                s.agent_exit_notified.load(Ordering::Relaxed),
-                            ),
-                        )
-                    };
+                    let (agent, agent_bin, agent_alive) = agent_snapshot(s);
                     // ★(0.14.39 · WP-C-input · D-01 v2 6항) 종전엔 reset 이벤트 stale_bytes 로만 관측 가능했다 · 소비자(팩·GUI)는 부재(null)를 '모름' 으로 접는다.
                     let (pending_input_human_bytes, input_paste_open) = {
                         let input = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
@@ -15140,7 +15134,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .values()
                 .filter(|s| !s.exited.load(Ordering::Relaxed))
                 .filter_map(|s| {
-                    s.role.lock().unwrap().clone().map(|role| {
+                    let role = s.role.lock().unwrap().clone();
+                    role.map(|role| {
+                        let (agent, _, agent_alive) = agent_snapshot(s);
                         // ★SEAT: live 엔트리에 좌석 사실을 동봉한다(키 추가만·기존 키 불변).
                         // run_restore 가 "role 이 등록돼 있다"와 "그 좌석에 누가 앉아 있다"를 구분하는
                         // 유일한 근거 — 종전엔 전자만 보고 skip 해서 빈 셸이 부활을 영구 차단했다.
@@ -15160,7 +15156,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                // ★D-mac-2(1.1.9): 좌석이 잇고 있는 대화 id — run_restore 가 같은 id 의 두 번째
                                //   `--resume` 을 막는 입력(키 추가만 · 미관측 = null).
                                "session_id": s.agent_session_id.lock().unwrap().clone(),
-                               "agent": s.agent_meta.lock().unwrap().as_ref().map(|(n, _)| n.clone())})
+                               "agent": agent, "agent_alive": agent_alive})
                     })
                 })
                 .collect();
@@ -34065,6 +34061,43 @@ mod tests {
             .iter()
             .find(|v| v["surface_id"].as_u64() == Some(sid))
             .expect("surface entry present")
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225 — 앱의 cx_cysr_k1_judge_topology 에 실제 응답을 넘긴다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_topology_replies() {
+        use crate::governance::{close_surface, CloseCause, HOutsidePack, ReapEnvGuard, SeatState, REAP_ENV_LOCK};
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = HOutsidePack::new();
+        let dir = cys::pack::pack_dir();
+        let h = dir.to_str().unwrap();
+        let _env = ReapEnvGuard::set(&[
+            ("HOME", h), ("CYS_CONFIG_DIR", h), ("CYS_LOCAL_DIR", h), ("CYS_ACCOUNT_DIR", h), ("CLAUDE_CONFIG_DIR", h),
+        ]);
+        let daemon = Daemon::new(dir.join("cysd.sock"));
+        let sid = make_surface(&daemon, Some("worker"));
+        let s = daemon.get_surface(sid).unwrap();
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        let mut replies = Vec::new();
+        for (seat, seen, exited, expected) in [
+            (SeatState::Occupied, true, false, json!(true)),
+            (SeatState::Empty, true, false, json!(true)),
+            (SeatState::Occupied, false, false, Value::Null),
+            (SeatState::Occupied, true, true, json!(false)),
+        ] {
+            s.seat_cache.store(seat.as_u8(), Ordering::Relaxed);
+            s.agent_seen.store(seen, Ordering::Relaxed);
+            s.agent_exit_notified.store(exited, Ordering::Relaxed);
+            let req = Request { id: json!(1), method: "system.topology".into(), params: json!({}) };
+            let Reply::Single(resp) = dispatch(&daemon, req, None) else { panic!("topology") };
+            let row = surface_entry(&resp, "live", sid);
+            assert_eq!(row["agent"], "claude");
+            assert_eq!(row.get("agent_alive"), Some(&expected));
+            replies.push(resp);
+        }
+        close_surface(&daemon, sid, CloseCause::Reap).unwrap();
+        println!("\nK1_TOPOLOGY={}", json!(replies));
     }
 
     #[test]

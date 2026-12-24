@@ -891,6 +891,7 @@ fn sweep1224_f7_same_number_from_two_daemons_are_two_callers() {
     assert!(events(&fx, "surface.submit_undelivered").is_empty(), "다른 부서의 글이 앞 글을 밀어냈다");
     let k = enter("/d/edu/cysd.sock");
     assert_eq!(k["result"]["request_id"], json!(a), "앞 부서의 Return 이 남의 글을 제출했다: {k}");
+    std::thread::sleep(Duration::from_millis(300)); // S21 split hold after the written Return(위 시험과 같음)
     let k = enter("/d/ops/cysd.sock");
     assert_eq!(k["result"]["request_id"], json!(b), "{k}");
 }

@@ -90,3 +90,32 @@ fn sweep1224_f6_gate_pending_fresh_seat_is_reaped() {
     assert!(d.get_surface(left.id).is_none(), "관문에 걸린 fresh 좌석이 회수 없이 남았다");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F5 기다림의 경계(순수에 가까운 판정) — 제때 왔다가 기다린 회차는 10분이 지나도 놓침이 아니다 · 처음부터 늦은 회차와 30분 넘은 기다림은 종전 판정 ·
+/// 스스로 좌석을 띄우는 예약과 복원이 없는 데몬은 기다리지 않는다.
+#[test]
+fn sweep1224_f5_wait_has_edges() {
+    let (_g, _env, dir, d) = setup("f5-edges");
+    let mk = |id: &str, extra: serde_json::Value| -> Job {
+        let mut v = json!({"id": id, "at": 1000, "action": "push", "to": "master", "text": "[wakeup] x"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    };
+    let go = |waited| RestoreWait::Go { waited };
+    let phase = |p| d.auto_restore_phase.store(p, Ordering::Relaxed);
+    let a = mk("sweep-f5-a", json!({}));
+    assert_eq!(wait_for_restore(&d, &a, 1000, 1005), go(false), "복원 없는 데몬");
+    phase(crate::AUTO_RESTORE_RUNNING);
+    assert_eq!(wait_for_restore(&d, &a, 1000, 1005), RestoreWait::Wait);
+    assert_eq!(wait_for_restore(&d, &a, 1000, 1700), RestoreWait::Wait, "기다리던 회차는 10분을 넘겨도 기다린다");
+    phase(crate::AUTO_RESTORE_DONE);
+    assert_eq!(wait_for_restore(&d, &a, 1000, 1705), go(true), "기다린 회차는 놓침이 아니다");
+    phase(crate::AUTO_RESTORE_RETRY_WAIT);
+    assert_eq!(wait_for_restore(&d, &a, 1000, 1700), go(false), "처음부터 늦은 회차");
+    let b = mk("sweep-f5-b", json!({}));
+    assert_eq!(wait_for_restore(&d, &b, 1000, 1005), RestoreWait::Wait);
+    assert_eq!(wait_for_restore(&d, &b, 1000, 1000 + RESTORE_WAIT_MAX_SECS + 1), go(false), "상한");
+    assert_eq!(wait_for_restore(&d, &mk("sweep-f5-c", json!({"if_absent": " Launch "})), 1000, 1005), go(false));
+    assert_eq!(wait_for_restore(&d, &mk("sweep-f5-d", json!({"action": "command", "command": "true"})), 1000, 1005), go(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}

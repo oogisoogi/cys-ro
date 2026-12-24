@@ -4958,7 +4958,7 @@ fn submit_owning_proof(
     verified_from: Option<u64>,
 ) -> Arc<dyn crate::agent_write::Proof> {
     let proof = surface.agent_proof();
-    if !cys::win_input_guards_legacy() // ★1.1.25(TICKET=sweep-cysd-1224 F8): 맨 Return 갈래와 같은 조건 — 여기만 옛 cfg!(unix) 가 남아 윈도우에서 꺼져 있었다
+    if !cys::win_input_guards_legacy() // ★1.1.25(TICKET=sweep-cysd-1224 F8): 맨 Return 갈래와 같은 조건 — 여기만 옛 「유닉스에서만」 조건이 남아 윈도우에서 꺼져 있었다
         && governance::submit_guard_scope(surface) != governance::SubmitGuardScope::Off
         && !send_settle_disabled(daemon)
     {

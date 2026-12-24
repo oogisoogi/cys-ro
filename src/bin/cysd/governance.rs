@@ -4690,10 +4690,13 @@ pub(crate) fn role_seat_hold(
     now: f64,
     dept_grace: Option<f64>,
 ) -> Option<&'static str> {
-    if s.role.lock().unwrap().is_none() {
-        return None;
-    }
     let seat = SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed));
+    if s.role.lock().unwrap().is_none() {
+        // ★1.1.25(TICKET=sweep-cysd-1224 F23) 역할이 없어도(거둬졌거나 다른 좌석이 가져감) 에이전트로 등록된 좌석이 빈 셸이면 보류한다 — `❯` 를 쓰는
+        //   셸 프롬프트(starship 등)는 빈 입력줄로 읽혀, 큐의 글이 셸 명령으로 실행됐다. 사람이 연 맨 셸은 종전대로 통과한다.
+        let vacant_agent = seat == SeatState::Empty && s.agent_meta.lock().unwrap().is_some();
+        return vacant_agent.then_some("empty_seat");
+    }
     match seat {
         SeatState::Empty => return Some("empty_seat"),
         SeatState::Unknown if now - s.created_at < SEAT_UNKNOWN_HOLD_SECS => {

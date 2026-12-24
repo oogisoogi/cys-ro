@@ -50146,6 +50146,20 @@ Check the spelling of the name, or if a path was included, verify that the path 
         }
     }
 
+    /// ★(TICKET=sweep-cysd-1224 F7) 다른 데몬으로 가는 글과 Return 에만 보낸 쪽 소켓이 실린다 — 자기 데몬 · `--socket` 없음 · 좌석 밖 · 다른 명령은 바이트 그대로.
+    #[test]
+    fn sweep1224_f7_from_socket_goes_only_to_another_daemon() {
+        let p = json!({"surface_id": 1, "text": "x", "from": 3});
+        for m in ["surface.send_text", "surface.send_key"] {
+            assert_eq!(with_from_socket(m, p.clone(), Some("/d/edu.sock"), "/hq.sock")["from_socket"], json!("/d/edu.sock"), "{m}");
+        }
+        for (m, home) in [("surface.send_text", None), ("surface.send_text", Some("")), ("surface.send_text", Some("/hq.sock")), ("surface.list", Some("/d/edu.sock"))] {
+            assert_eq!(with_from_socket(m, p.clone(), home, "/hq.sock"), p, "{m} {home:?}");
+        }
+        let outside = json!({"surface_id": 1, "text": "x", "from": null});
+        assert_eq!(with_from_socket("surface.send_text", outside.clone(), Some("/d/edu.sock"), "/hq.sock"), outside);
+    }
+
     /// ★(0.14.42 · 통합 minor 정리) 소스 핀 — 비테스트 코드의 **모든 권위 직접 붙여넣기**(`"text": … "authoritative": true`)가
     /// `authoritative_paste_settled` 를 거친다(정착 증명 거부를 재시도 없이 받는 원시 호출자 0). 새 주입 경로가 원시
     /// `request("surface.send_text", …authoritative…)` 로 생기면 적색 — 좌석 밖 호출자에서 정착 창에 걸린 주입이 유실된다.

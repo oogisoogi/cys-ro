@@ -3464,10 +3464,11 @@ def evaluator_std(evaluator):
 def gate_verdicts(rows, rnd):
     """라운드 rnd의 평가자별 최종 verdict 승인 여부 — 순수 함수(self-test 박제).
 
-    같은 평가자가 같은 라운드에 여러 번 기록하면 마지막 기록이 이긴다(재평가 허용).
+    같은 **이름**이 같은 라운드에 여러 번 기록하면 마지막 기록이 이긴다(재평가 허용). 이름이 다른데 같은 칸으로
+    읽히는 기록(원래 검토자와 대체 검토자)은 서로 덮지 않는다 — 하나라도 거절이면 거절이다(sweep-pack G2).
     반환: {표준 평가자: bool|None}.
     """
-    out = {e: None for e in GATE_EVALUATORS}
+    by_name = {e: {} for e in GATE_EVALUATORS}
     for r in rows:
         if r["round"] != rnd:
             continue
@@ -3476,7 +3477,11 @@ def gate_verdicts(rows, rnd):
             # SKIP은 verdict_approved 호출 *전*에 가로챈다 — 안 그러면 'SKIPPED: x'가
             # 승인접두도 부정토큰도 아니라 False(미승인)로 조용히 삼켜진다(D5 핵심).
             sr = skip_reason(r["verdict"])
-            out[std] = Skip(sr) if sr is not None else verdict_approved(r["verdict"])
+            by_name[std][r["evaluator"].strip().lower()] = Skip(sr) if sr is not None else verdict_approved(r["verdict"])
+    out = {}
+    for e, named in by_name.items():
+        vs = list(named.values())
+        out[e] = False if any(v is False for v in vs) else True if any(v is True for v in vs) else (vs[-1] if vs else None)
     return out
 
 
@@ -5333,6 +5338,14 @@ def cmd_self_test(args):
             assert evaluator_std(_seat) == _std, "검토 좌석 이름 매핑 오류: %s" % _seat
         assert [evaluator_std(p[2]) for p in REVIEWER_SLOTS] == [evaluator_std(p[0]) for p in REVIEWER_SLOTS], \
             "대체 검토자와 원래 자리의 평가자가 다르다"
+        # sweep-pack G2 뒤(독립 검증 큼 1): 같은 칸으로 읽히는 **다른 이름**의 통과가 거절을 덮지 않는다.
+        def _gv(*pairs):
+            return gate_verdicts([{"round": 1, "evaluator": e, "verdict": v} for e, v in pairs], 1)["codex"]
+        assert _gv(("codex", "REVISE"), ("reviewer-claude-2", "ACCEPT")) is False, "대체 검토자의 통과가 codex 의 거절을 뒤집었다"
+        assert _gv(("reviewer-claude-2", "BLOCK"), ("codex", "ACCEPT")) is False, "다른 이름의 거절이 사라졌다"
+        assert _gv(("codex", "REVISE"), ("codex", "ACCEPT")) is True, "같은 이름의 재평가는 마지막이 이긴다"
+        assert _gv(("reviewer-claude-2", "ACCEPT")) is True, "codex 가 없던 라운드는 대체 검토자의 통과를 센다"
+        assert _gv(("reviewer-claude-2", "ACCEPT"), ("codex", "SKIPPED: 한도")) is True, "codex 건너뜀이 대체 검토자의 통과를 지웠다"
         # ★WP-6 종료 사유(stop_reason) 순수 배터리 — 정본 §4 WP-6 의 5값과 판정 규칙을 박제한다.
         assert STOP_REASONS == ("accepted", "stopped_budget", "stopped_stagnation",
                                 "needs_investigation", "open"), "stop_reason enum 변형"

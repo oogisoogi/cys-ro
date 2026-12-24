@@ -1121,3 +1121,21 @@ describe("BA1 멈춘 까닭 — 장부(대역 데몬 · org.status usage · heal
     expect(e.count("start_master")).toBe(0);
   });
 });
+
+describe("(1.1.25 · sweep-cysui-1224 F30) 관문 안내 — 로그인 방식 창에서 돈 내는 계정을 고르게 하지 않는다", () => {
+  const hintFor = (gate_pending: unknown): string | null | undefined => {
+    const e = new Env((x) => void x.spawnMaster({ agent_alive: null, agent_seen: false, gate_pending } as Partial<MasterRow>));
+    e.observe();
+    e.book.answerGate();
+    return e.hints.at(-1);
+  };
+  it("로그인 방식 · 그 앞 창(테마) · 모르는 표지 · 낡은 표지 = 「아래 방향키」 없음 · 첫째 줄(구독)을 말함", () => {
+    for (const g of [{ gate: "login-method" }, { gate: "theme" }, { gate: "oauth-code" }, { gate: "unknown-modal" }, { gate: "gate_pending_stale" }, { gate: "gate_pending_stale", stale_of: "login-method" }, true]) {
+      const t = hintFor(g) ?? "";
+      expect({ g, 방향키: t.includes("방향키"), 구독: t.includes("첫째 줄 「Claude account」(구독)"), 종료_경고: t.includes("No, exit") }).toEqual({ g, 방향키: false, 구독: true, 종료_경고: true });
+    }
+  });
+  it("폴더 신뢰 · 권한 창 = 종전 글 그대로", () => {
+    for (const g of [{ gate: "folder-trust" }, { gate: "bypass-disclaimer" }, { gate: "gate_pending_stale", stale_of: "folder-trust" }]) expect(hintFor(g)).toContain("아래 방향키를 한 번 누른 뒤 Enter");
+  });
+});

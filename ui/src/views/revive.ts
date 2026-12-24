@@ -17,7 +17,7 @@ import {
   vacantNoMetaEvidence,
   seatIdOf,
   type SeatId,
-  GATE_WORK_HINT,
+  gateWorkHint,
   leftoverShell,
   restartPlan,
   restartSucceeded,
@@ -498,10 +498,11 @@ export class ReviveBook {
   answerGate(): void {
     const sit = this.situation();
     if (sit.kind !== "gate") return;
+    const hint = gateWorkHint(this.master?.gate_pending); // (F30) 창 종류에 맞는 글
     this.d.workHint?.(null);
     this.d.goView?.("work");
     this.d.focusSeat?.(sit.sid);
-    this.d.workHint?.(GATE_WORK_HINT);
+    this.d.workHint?.(hint);
   }
 
   /** 띠를 닫음(restartfail·boot_degraded 확인). */

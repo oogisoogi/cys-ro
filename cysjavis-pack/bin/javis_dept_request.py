@@ -596,7 +596,7 @@ def trust_state(cwd, cfg_dir=None):
 def resource_check():
     """javis_resource_gate check --json. 좌석 계수는 그 출력(measured.nodes · dept_seats)을 재사용한다
     (2R ⑥ — 두 번째 계수기를 만들지 않는다). --formation-size 축은 프로덕션 무발화(CYS_FORMATION_BUDGET
-    생산자 0)라 hard/soft 는 일반 축(servers·nodes·load·context)에서만 나온다."""
+    생산자 0)와 별개로 새 부서를 세울 때만 남은 메모리도 본다."""
     ov = os.environ.get("CYS_DEPT_GATE_OVERRIDE")
     if ov:
         try:
@@ -606,6 +606,7 @@ def resource_check():
     gate = os.path.join(HERE, "javis_resource_gate.py")
     try:
         p = subprocess.run([sys.executable, gate, "check", "--json", "--formation-size", "3"],
+                           env=dict(os.environ, CYS_GATE_NEW_DEPT="1"),
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, **NOWIN)
         return json.loads(p.stdout)
     except Exception:
@@ -654,6 +655,7 @@ def render_create_card(r, gate, n_live):
         seats = "켜진 Claude 자리 지금 %d개 → 만들면 %d개" % (nodes, nodes + 3)
     else:
         seats = "켜진 Claude 자리는 세지 못했습니다"
+    seats += " · 남은 메모리 못 쟀음" if ((gate or {}).get("measured") or {}).get("available_mib", 0) is None else ""
     folder = r["cwd"]
     if not os.path.isdir(os.path.dirname(os.path.normpath(r["cwd"]))):
         folder += "  (이 위치는 아직 없어서 새로 만듭니다)"

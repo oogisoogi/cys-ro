@@ -1800,8 +1800,8 @@ def _write_hb(ticket, node, last_surfaced_ts, generation):
                                   "generation": generation})
 
 
-def _poll_signature(ticket, thread):
-    """A5-R03 — watcher 폴 무변경 판정용 서명. 스레드 세그먼트(mtime/size)·META·pause 상태의
+def _poll_signature(ticket, thread, node):
+    """A5-R03 — watcher 폴 무변경 판정용 서명. 스레드 세그먼트(mtime/size)·META·내 격리 대장·pause 상태의
     스냅샷. 무변경이면 전 스레드 재통독·전 아카이브 재-SHA256(verify_rotation)을 건너뛴다 —
     종전엔 신규가 0건이어도 매 5초 전량 재판독+재해시가 노드×티켓마다 8시간 지속됐다."""
     parts = []
@@ -1811,11 +1811,14 @@ def _poll_signature(ticket, thread):
             parts.append((os.path.basename(p), st.st_size, st.st_mtime_ns))
         except OSError:
             parts.append((os.path.basename(p), -1, -1))
-    try:
-        st = os.stat(meta_path(ticket))
-        parts.append(("META", st.st_size, st.st_mtime_ns))
-    except OSError:
-        parts.append(("META", -1, -1))
+    # 방류는 새 글 없이 대장에만 적힐 수 있다. 없는 대장은 매번 같은 값으로 둔다.
+    for key, p in (("META", meta_path(ticket)), ("pause", pause_ledger(ticket, node)),
+                   ("fence", fence_ledger(ticket, node))):
+        try:
+            st = os.stat(p)
+            parts.append((key, st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append((key, -1, -1))
     parts.append(("paused", paused_now()[0]))
     return tuple(parts)
 
@@ -1884,7 +1887,7 @@ def cmd_wait(a):
                 return EXIT_OK
 
             # ★A5-R03 — 세그먼트·META·pause 무변경이면 재판독·재해시·표면화를 통째로 건너뛴다.
-            sig = _poll_signature(ticket, thread)
+            sig = _poll_signature(ticket, thread, node)
             if sig != last_sig:
                 last_sig = sig
                 records, diag = read_thread(ticket, thread)

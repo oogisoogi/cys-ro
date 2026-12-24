@@ -639,6 +639,7 @@ DEFAULT_STATE_DIR = "~/.local/state/cys"
 #   파일이 아니라 glob 무매치 → depts 0(종전 동일) · 호출은 list argv(shell 0).
 NODES_HARD_DEFAULT = 18   # STEP A 정적 floor(구 12) — depts 0~1일 때도 이 완화는 유지
 NODES_HARD_BASE = 12      # STEP B 동적 base — 12 + Σ좌석 이 floor 18 을 넘으면 그 값이 hard
+NEW_DEPT_MIN_MIB = 256    # 새 부서만 — 8GiB 의 1/32 미만까지 빠듯할 때만 거부
 DEPT_SOCKET_GLOB = "~/.local/state/cys-dept-*/cys.sock"
 DEPT_STATUS_TIMEOUT = 5   # 부서 데몬 응답 대기(초) — 초과 = 그 부서 dept(<이름>) 오류(계상 제외)
 LEDGER_TIMEOUT = 5        # ★A3-b: `cys ps` 원장 조회 대기(초) — 초과 = 원장 신뢰 불가(패턴 폴백)
@@ -2209,6 +2210,42 @@ def _boot_elapsed(override=None, started_at_by_sock=None, now=None):
     return elapsed, "mtime_fallback"
 
 
+def _available_mib():
+    """남은 물리 메모리 근삿값. 0 은 실측값이고 못 잰 값은 None 이다."""
+    try:
+        import ctypes
+        if _is_windows_host():
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                            ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                            ("rest", ctypes.c_uint64 * 5)]
+
+            s = MEMORYSTATUSEX()
+            s.dwLength = ctypes.sizeof(s)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return None
+            if s.ullTotalPhys and s.ullAvailPhys <= s.ullTotalPhys:
+                return s.ullAvailPhys >> 20
+        elif sys.platform == "darwin":
+            # free 만 세면 파일 캐시가 찬 맥을 막는다. 회수 후보인 inactive 도 포함하되
+            # 이와 겹치는 File-backed pages·purgeable 은 따로 더하지 않는다.
+            lib = ctypes.CDLL(None)  # 이미 올라온 libSystem · 별도 명령 없이 vm_stat 과 같은 통계
+            task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
+            pages = (ctypes.c_uint32 * 15)()  # HOST_VM_INFO(2) · free, active, inactive, wired, …
+            count = ctypes.c_uint32(len(pages))
+            host = lib.mach_host_self()
+            try:
+                rc = lib.host_statistics(host, 2, pages, ctypes.byref(count))
+                size = os.sysconf("SC_PAGE_SIZE")
+                if rc == 0 and count.value >= 3 and size > 0:
+                    return (pages[0] + pages[2]) * size >> 20
+            finally:
+                lib.mach_port_deallocate(task, host)
+    except Exception:  # ctypes 부재·명령 실패·불완전한 출력도 기존 판정에 무접촉
+        pass
+    return None
+
+
 def measure(a):
     # 측정 실패는 0으로 조용히 넘기지 않고 measure_errors로 신호(P-ORCH-1) — 소비자(evaluate)가
     # 최소 soft로 격상해 '측정 실패=조용한 allow'를 차단한다.
@@ -2426,6 +2463,9 @@ def measure(a):
     #   (test_resource_gate_product_cpu 3a)이라 빈 키를 늘 넣으면 맥·리눅스 출력이 바뀐다.
     if substituted:
         _m["measure_substituted"] = substituted
+    # 편성(결원 복구)도 --formation-size 를 쓴다. 부서 생성 요청의 자식에서만 더 잰다.
+    if os.environ.get("CYS_GATE_NEW_DEPT") == "1":
+        _m["available_mib"] = _available_mib()
     return _m
 
 
@@ -2547,6 +2587,13 @@ def evaluate(m, a):
 
     add("servers", m["servers"], a.servers_soft, a.servers_hard)
     add("nodes", m["nodes"], a.nodes_soft, m["nodes_hard_effective"])
+    if "available_mib" in m:
+        value = m["available_mib"]
+        c = {"metric": "available_mib", "value": value, "soft": None, "hard": NEW_DEPT_MIN_MIB,
+             "level": "unavailable" if value is None else ("hard" if value < NEW_DEPT_MIN_MIB else "ok")}
+        if value is None:
+            c["reason"] = "남은 메모리 못 쟀음"
+        checks.append(c)
     # ★WP-7 N: 함대 CPU 축(hard 있음) · 호스트 load 축(soft 전용 — hard=None).
     if m.get("fleet_cpu_ratio") is None:
         # 축 미적용/측정 불능 — 값이 없으므로 트립이 아니다. 사유는 라벨에 붙여 침묵을 막는다

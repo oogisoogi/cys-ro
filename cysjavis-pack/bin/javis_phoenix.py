@@ -4904,15 +4904,22 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         _alive_incomplete = {r for r in incomplete_roles
                              if (j["roles"].get(r, {}).get("surface") or "") in alive_refs}
         honesty += incomplete_honesty(incomplete_roles, _alive_incomplete)
-        _notes = []
+        _notes, _held = [], []
         for _r in incomplete_roles:
             if _r in held_notes:
                 _ref = reclaim_zero.get(_r) or next((s.get("surface") for s in live_end.get(_r, []) if not s["exited"]), "")
                 _notes.append("%s 창%s — %s" % (_r, " (%s)" % _ref if _ref else "", held_notes[_r]))
+                _seat = re.fullmatch(r"surface:([0-9]{1,20})", str(_ref))
+                _held.append((_r, int(_seat[1]) if _seat else None, j["roles"][_r].get("restore_held", "").split(":", 1)[0]))
         if _notes:
             _summary = " · ".join(_notes)
             honesty += " " + _summary
             _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=_summary)
+            if os.environ.get("PHOENIX_NOTICE_RUN"):  # 기본 피드용 · 이번 시도의 미완료 자리만
+                j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
+                try:
+                    _atomic_write_json(journal_path(socket, ticket), j, retry=False)
+                except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if liveness_unknown_roles:
         honesty += (" ★생존 확인 불가=%s: ps 축이 없고(Windows 등) 데몬도 에이전트를 관측하지 못해 살았는지 죽었는지 "
                     "모른다 — 자동 부활을 보류했다(맹목 재스폰 0). 살아 있다는 뜻이 아니다(사람 확인 필요)."

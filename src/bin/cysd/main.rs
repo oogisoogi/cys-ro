@@ -2753,8 +2753,12 @@ fn loop_auto_restore(
     let state_dir = log_path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let delay = autorestore_retry_delay();
     let mut last = None;
+    let mut notice_run = String::new();
     let runs = loop_auto_restore_with(
         |attempt| {
+            notice_run = format!("{}-{}-{attempt}", daemon.started_at.to_bits(), std::process::id());
+            let mut env = env.clone();
+            env.push(("PHOENIX_NOTICE_RUN".into(), notice_run.clone()));
             let code = auto_restore_attempt(&daemon.auto_restore_phase, attempt, || {
                 // 앞선 데몬의 phoenix 가 돌면 먼저 시작해도 LEASE_HELD 로 빈손으로 끝나고, 그 phoenix 가 세운 좌석 일부는 재시작으로 이미 내려갔다 — 끝나기를 기다렸다가 이 데몬이 다시 세운다(794 r3).
                 let free = wait_restore_run_free(|| reclaim::restore_run_lock_held(&state_dir), FOREIGN_RESTORE_WAIT, std::time::Duration::from_millis(500));
@@ -2775,7 +2779,12 @@ fn loop_auto_restore(
         delay,
     );
     // rotate 는 복원이 끝나기 전에 rc 0 으로 돌아올 수 있다 — 이 복원이 끝내 실패하면 받아 줄 곳이 없으므로 여기서 알린다(794 r3).
-    if let Some(body) = restore_final_notice(last, &roles_not_back(&daemon)) {
+    #[derive(serde::Deserialize)]
+    struct Journal { feed_held: (String, Vec<HeldSeat>) }
+    let held = (last == Some(1)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
+        .and_then(Result::ok).and_then(|data| serde_json::from_slice::<Journal>(&data).ok())
+        .map(|j| j.feed_held).filter(|(id, _)| id == &notice_run).map(|(_, rows)| rows).unwrap_or_default();
+    if let Some(body) = restore_final_notice(last, &roles_not_back(&daemon), &held) {
         daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, None);
     }
     // ★1.1.24 마지막 한 번(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 3번): 켤 때 cys.exe 가 붙잡혀 두 번을 다 쓰면 풀려도 좌석이 안 섰다.
@@ -2882,25 +2891,41 @@ fn roles_not_back(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
     out
 }
 
+type HeldSeat = (String, Option<u64>, String);
 /// 자동 복원의 마지막 결과 알림(순수) — 0 은 알리지 않는다 · 재시도 소진 · 5·6 · 스폰 실패는 1건.
 /// 1.1.24(TICKET=cysr-1124-bootcso-1224): `missing` = 못 돌아온 자리의 역할 — 있으면 어느 자리인지 먼저 말한다(종전에는 어디에도 안 보였다).
-fn restore_final_notice(code: Option<i32>, missing: &[String]) -> Option<String> {
+fn restore_final_notice(code: Option<i32>, missing: &[String], held: &[HeldSeat]) -> Option<String> {
     if code == Some(0) {
         return None;
     }
     let exit = code.map_or("실행 실패".to_string(), |c| format!("exit {c}"));
     // 화면의 복원 카드와 같은 이름(ui/src/restorebrief.ts friendlyRole).
-    let mut names: Vec<&str> = missing
-        .iter()
-        .map(|r| match r.as_str() {
+    let label = |r: &String| {
+        match r.as_str() {
             "master" => "총괄",
             "cso" => "운영 관리",
             r if r.starts_with("worker") => "작업",
             r if r.starts_with("reviewer") => "검토",
             _ => "도우미",
-        })
-        .collect();
+        }
+    };
+    let mut notes = Vec::new();
+    for (role, seat, reason) in held {
+        let action = match reason.as_str() {
+            "agent_unknown" | "account_not_carried" => "원래 계정과 폴더를 확인하고 다른 창에서 같은 대화를 쓰지 않을 때 원래 프로그램을 직접 실행해 등록하세요.",
+            "no_launch_rounds_exhausted" => "남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요.",
+            "writer_live" | "liveness_unknown" => "다른 창에서 같은 대화를 쓰는지 확인하고 사용이 끝나면 ↻ 재시작을 누르세요.",
+            _ => return restore_final_notice(code, missing, &[]),
+        };
+        let number = seat.map(|n| format!("({n}번 좌석)")).unwrap_or_default();
+        notes.push(format!("{} 창{number}에서 {action}", label(role)));
+    }
+    let mut names: Vec<_> = missing.iter().filter(|r| !held.iter().any(|h| &h.0 == *r)).map(label).collect();
     names.dedup();
+    if !notes.is_empty() {
+        notes.extend(names.iter().map(|name| format!("{name} 창이 돌아오지 않았습니다. ↻ 재시작을 눌러 주세요.")));
+        return Some(notes.join(" "));
+    }
     if !names.is_empty() {
         return Some(format!(
             "{} 창이 아직 돌아오지 않았습니다({exit}). 그 창에서 나눈 대화 파일은 지우지 않았습니다. ↻ 재시작을 누르면 다시 띄워 봅니다.",
@@ -6356,6 +6381,85 @@ mod auto_restore_tests {
         assert_eq!(runs, 1);
     }
 
+    /// TICKET=cx-cysr-fix-m4-1225 — 임베드 복원부터 기본 피드까지. cys 응답만 대역, 실제 소켓은 열지 않는다.
+    #[test]
+    fn cx_cysr_fix_m4_1225_embedded_feed() {
+        use cys::pack::EnvGuard;
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = EnvGuard::remove("CYS_PHOENIX_EXTRACT_FAIL");
+        let _delay = EnvGuard::set("CYS_AUTORESTORE_RETRY_DELAY_MS", "0");
+        let _extra = EnvGuard::set("CYS_RESTORE_LAST_CHANCE", "0");
+        for stale in [false, true] {
+            let dir = std::env::temp_dir().join(format!("cys-m4-{}-{stale}", crate::state::now_epoch().to_bits()));
+            let (_, script) = extract_phoenix_embed(&dir).unwrap();
+            let sock = dir.join("cys.sock");
+            let daemon = crate::state::Daemon::new(sock.clone());
+            let rows = serde_json::json!({"entries": [{"role":"reviewer"}, {"role":"worker","agent":"claude"}]});
+            std::fs::write(dir.join("topology.json"), rows.to_string()).unwrap();
+            daemon.roles.lock().unwrap().extend([("reviewer".into(), 7), ("worker".into(), 8)]);
+            assert!(super::roles_not_back(&daemon).is_empty());
+            let driver = dir.join("driver.py");
+            std::fs::write(&driver, r#"
+import os, sys
+from types import SimpleNamespace
+from pathlib import Path
+os.environ.pop("HUD_STATE_DIR", None)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+import javis_phoenix as p
+d = os.path.dirname(sys.argv[2])
+if p.IS_WINDOWS:  # 시험의 파일 소켓은 파이프가 아니다(state.rs 시험 분기와 동일).
+    p.state_dir_for = lambda s: d
+p._resolve_cys = lambda s: None
+p.get_boot_epoch = lambda s: "m4"
+p.c6_reap_stale_surfaces = lambda s: {}
+p.BREAKER_N = 3
+p.SPAWN_SETTLE = p.SPAWN_BACKOFF = 0
+p._ps_table = p._agents_json = lambda: None
+p.restore_supports_per_entry_cwd = p.restore_emits_launch_mark = lambda s: True
+p.master_seat_cwd = lambda *a: None
+entries = dict(reviewer=dict(cwd=d), worker=dict(agent="claude", cwd=d, session_id="S"))
+p.observe_and_persist_roster = lambda s: (entries, set())
+p._status_json = lambda s: {"surfaces": [dict(role=r, surface_ref="surface:%d" % n, seat="empty",
+                                              exited=False, created_at=1) for n, r in enumerate(entries, 7)]}
+project = Path(p._session_project_dir(entries["worker"]))
+project.mkdir(parents=True, exist_ok=True)
+(project / "S.jsonl").write_text("{}")
+out = ("· reviewer: agent 미상 — 건너뜀\n"
+       "· worker: 빈 좌석(surface:8)이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다"
+       " — 기동 보류 · 회수 거절: surface.close only_if_empty denied: queue_not_empty")
+p.cys = lambda *a, **kw: SimpleNamespace(returncode=1, stdout=out, stderr="")
+if os.environ["STALE"] == "true" and Path(p.journal_path(sys.argv[2], "default")).exists():
+    sys.exit(1)  # 둘째 시도가 결과를 쓰지 못했다
+p.main()
+"#).unwrap();
+            let args = [driver, script, "--socket".into(), sock, "restore".into(), "--auto".into()]
+                .map(|p| p.to_string_lossy().into_owned());
+            let mut env = ["HOME", "USERPROFILE", "LOCALAPPDATA", "CYS_ACCOUNT_DIR", "CYS_PACK_DIR"]
+                .map(|k| (k.to_string(), dir.to_string_lossy().into_owned())).to_vec();
+            env.push(("STALE".into(), stale.to_string()));
+            let log = dir.join("phoenix-restore.log");
+            super::loop_auto_restore(&daemon, "python3", &args, &env, &log);
+            let output = std::fs::read_to_string(log).unwrap();
+            assert!(output.contains("직접 실행해 등록") && output.contains("남은 글"), "{output}");
+            let feed = daemon.feed_items.lock().unwrap();
+            let notices: Vec<_> = feed.iter().filter(|i| i.title == super::RESTORE_NOTICE_TITLE).collect();
+            assert_eq!(notices.len(), 1);
+            let body = &notices[0].body;
+            if stale {
+                assert!(body.contains("좌석을 확인") && !body.contains("직접"), "{body}");
+            } else {
+                for expected in ["검토 창(7번 좌석)", "원래 계정", "직접 실행해 등록", "작업 창(8번 좌석)", "남은 글", "보관", "직접 재개"] {
+                    assert!(body.contains(expected), "{body}");
+                }
+                assert!(!body.contains(|c: char| c.is_ascii_alphabetic()), "{body}");
+            }
+            drop(feed);
+            drop(daemon);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// 못 돌아온 자리 = 저장된 목록에는 있는데 살아 있지 않은 역할 · 사람이 닫은 자리는 뺀다.
     #[test]
     fn roles_not_back_lists_saved_seats_that_are_not_live() {
@@ -6374,12 +6478,12 @@ mod auto_restore_tests {
     #[test]
     fn restore_final_notice_and_foreign_wait() {
         let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(restore_final_notice(Some(0), &roles(&["cso"])), None);
+        assert_eq!(restore_final_notice(Some(0), &roles(&["cso"]), &[]), None);
         for code in [Some(1), Some(3), Some(5), Some(6), None] {
-            assert!(restore_final_notice(code, &[]).unwrap().contains("좌석을 확인"), "{code:?}");
+            assert!(restore_final_notice(code, &[], &[]).unwrap().contains("좌석을 확인"), "{code:?}");
         }
         // 1.1.24(bootcso-1224): 못 돌아온 자리를 카드와 같은 이름으로 말한다 · 같은 이름은 한 번 · 코드 이름은 안 낸다.
-        let body = restore_final_notice(Some(1), &roles(&["cso", "worker", "worker-2"])).unwrap();
+        let body = restore_final_notice(Some(1), &roles(&["cso", "worker", "worker-2"]), &[]).unwrap();
         assert!(body.starts_with("운영 관리 · 작업 창이 아직 돌아오지 않았습니다"), "{body}");
         assert!(!body.contains("cso") && !body.contains("worker"), "{body}");
         assert_eq!(FOREIGN_RESTORE_WAIT, Duration::from_secs(960));
@@ -6402,6 +6506,7 @@ mod auto_restore_tests {
     /// ★CYS_AUTORESTORE_RETRY_DELAY_MS override 파싱(기본 60000·override 반영).
     #[test]
     fn retry_delay_env_override() {
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 기본값
         std::env::remove_var("CYS_AUTORESTORE_RETRY_DELAY_MS");
         assert_eq!(autorestore_retry_delay(), Duration::from_millis(60_000));

@@ -863,8 +863,18 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   않는다). down이 이미 실패면 검증 skip(중복 보고 회피 — cmd_destroy가 down 실패로 이미 비0).
     if purge_state and r.returncode == 0:
         verifier = os.path.join(os.path.dirname(os.path.abspath(__file__)), "javis_purge_verify.py")
-        state_root = expand("~/.local/state")
-        dept_roster = expand("~/.local/state/cys/phoenix/dept_roster.json")
+        try:
+            import javis_phoenix as ph
+            dept_roster = ph.dept_roster_path(None)  # cys-dept tombstone --dept 는 본부에 쓴다.
+            state_root = expand("~/.local/state")
+            if ph.IS_WINDOWS:
+                # 피닉스가 옛 폴더에서 재발견하면 그것부터 실패로 보고한다. 없으면 실제 파이프 자료를 검사한다.
+                state_root = ph._dept_discovery_roots()[0]
+                if not os.path.isdir(os.path.join(state_root, "cys-dept-" + name)):
+                    state_root = ph.state_dir_for(None)
+        except (Exception, SystemExit) as exc:
+            sys.stderr.write("[destroy] %s: 사후 검증 위치 확인 실패 — %s\n" % (name, exc))
+            return actions + [("verify", 2)]
         vr = subprocess.run(["python3", verifier, "--dept", name,
                              "--state-root", state_root, "--depts-json", DEPTS,
                              "--dept-roster", dept_roster], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)

@@ -8812,22 +8812,25 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
   if (!ok) return;
   rotatingDaemon = true;
   stickyToast("rotate-daemon", "feed", "↻ 엔진 교대", `새 판 v${appVer} 엔진으로 바꾸는 중… 하던 대화를 저장한 뒤 창과 대화를 되돌립니다.`);
+  const restoreNotes: string[] = [];
   try {
     if (heldMain) await invoke("rotate_daemon", { force: true, skipDrain: false });
     // 경미2: rotate_dept_daemon이 반환하는 restore_ok=false(교대 후 부서 노드 복원 실패)를 삼키지 않고 승격.
     let deptRestoreFailed = false;
     for (const d of heldDepts) {
-      const info = (await invoke("rotate_dept_daemon", { name: d.name, force: true, skipDrain: false })) as { restore_ok?: boolean };
-      if (info?.restore_ok === false) deptRestoreFailed = true;
+      if (!(await rotateDeptAndCheckRestore(d.name, false, restoreNotes))) deptRestoreFailed = true;
     }
     dismissToast("rotate-daemon");
     clearSkewBadge();
     if (deptRestoreFailed)
-      toast("health", "⚠ 교대 후 부서 복원 실패", `데몬은 v${appVer}로 교대됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.`);
+      toast("health", "⚠ 교대 후 부서 복원 실패", restoreNotes.length
+        ? restartResultText([], true, restoreNotes).detail
+        : "일부 부서 창이 돌아오지 않았습니다. 해당 부서 창을 확인하고 ↻ 재시작을 눌러 주세요.");
     else toast("watchdog", "✅ 엔진 교대 완료", `엔진이 새 판 v${appVer} 로 바뀌었습니다. 창과 대화를 되돌리는 중입니다.`);
   } catch (e) {
     dismissToast("rotate-daemon");
-    toast("health", "엔진 교대 실패", "엔진을 새 판으로 바꾸지 못했습니다. 잠시 뒤 다시 시도해 주세요.", undefined, String(e));
+    const detail = ["엔진을 새 판으로 바꾸지 못했습니다. 잠시 뒤 다시 시도해 주세요.", ...restoreNotes].join(" ");
+    toast("health", "엔진 교대 실패", detail, undefined, String(e));
   } finally {
     rotatingDaemon = false;
   }
@@ -8880,20 +8883,28 @@ async function restartAllDaemons(
       continue; // 죽은/전이 중 부서 소켓 skip(무해)
     }
     try {
-      // ★v115r5-t1 T1①: restore_ok 는 이제 판정 층(요약 판독·재실측 1회)을 거친 값이다 — 끝내 실패면 사정 문안(restore_note).
-      const info = (await invoke("rotate_dept_daemon", { name, force: true, skipDrain })) as {
-        restore_ok?: boolean;
-        restore_note?: string;
-      };
-      if (info?.restore_ok === false) {
-        deptRestoreFailed = true;
-        if (info.restore_note) restoreNotes.push(info.restore_note);
-      }
+      if (!(await rotateDeptAndCheckRestore(name, skipDrain, restoreNotes))) deptRestoreFailed = true;
     } catch {
       failedDepts.push(name);
     }
   }
   return { failedDepts, deptRestoreFailed, restoreNotes };
+}
+
+// 수동 교대와 재시작은 같은 판정과 안내를 쓴다. 대화 사용 여부 안내의 명령은 창에서 할 일로 바꾼다.
+async function rotateDeptAndCheckRestore(name: string, skipDrain: boolean, restoreNotes: string[]): Promise<boolean> {
+  const info = (await invoke("rotate_dept_daemon", { name, force: true, skipDrain })) as {
+    restore_ok?: boolean;
+    restore_note?: string;
+  };
+  if (info?.restore_ok !== false) return true;
+  if (typeof info.restore_note === "string" && info.restore_note.trim()) {
+    info.restore_note = info.restore_note
+      .replaceAll("(또는 `cys restore`)", "")
+      .replaceAll("`cys restore` 출력의 「확인:」 줄을 따라 그 자리를 확인하세요.", "다른 창에서 같은 대화를 쓰는지 확인하고 사용이 끝나면 ↻ 재시작을 눌러 주세요.");
+    restoreNotes.push(info.restore_note);
+  }
+  return false;
 }
 
 // ★(TICKET=cysr-1122-ui-main · E#9 · 오르카 v1.4.284 unified pill) ↻ 재시작 알림 한 장 — 재시작 창(5분) 동안 결과를 sticky 한 장(restart-daemon)의 줄로 모은다.
@@ -9845,7 +9856,12 @@ async function purgeDept(ws: Workspace) {
     try {
       await invoke("purge_dept_daemon_by_socket", { socket });
     } catch (e) {
-      stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서는 삭제되지 않았습니다. 다시 시도해 주세요.`, undefined, String(e));
+      // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
+      if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
+        stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
+      } else {
+        stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서는 삭제되지 않았습니다. 다시 시도해 주세요.`, undefined, String(e));
+      }
       return;
     }
     dismissToast(failId);

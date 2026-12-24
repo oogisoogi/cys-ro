@@ -169,8 +169,9 @@ ACTIVITY_MARKERS = ("esc to interrupt",)
 # 유휴 화면의 잔여 출력("발화 2 · 도구 3" 등)에 흔히 섞여 미제출을 활동으로 오인시킨다.
 SPINNER_GLYPHS = set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✳✶✻✽")
 # 입력창 캐럿(내부 박스): 테두리 뒤 프롬프트 기호.
-_BOXED_CARET_RE = re.compile(r"[│|]\s*[>❯›]\s(.*)$")
-_BARE_CARET_RE = re.compile(r"^\s*[>❯›]\s(.*)$")
+_BOXED_CARET_RE = re.compile(r"[│|]\s*(?:>\s|[❯›])(.*)$")
+_BARE_CARET_RE = re.compile(r"^\s*(?:>\s|[❯›])(.*)$")
+_RULE_RE = re.compile(r"\s*[─━-]{3,}\s*")
 
 
 def _analyze_screen(text):
@@ -185,23 +186,39 @@ def _analyze_screen(text):
     clean = _strip_ansi(text)
     active = any(m in clean.lower() for m in ACTIVITY_MARKERS) or \
         any(g in clean for g in SPINNER_GLYPHS)
-    located = False
-    input_empty = None
-    # 박스형 캐럿 우선(출력 본문의 인용 '>' 오탐 회피). 없으면 무테두리 캐럿.
-    for line in clean.splitlines():
-        m = _BOXED_CARET_RE.search(line)
-        if m:
-            rest = m.group(1).rstrip("│| ").strip()
-            located, input_empty = True, (rest == "")
-            break
-    if not located:
-        for line in clean.splitlines():
-            m = _BARE_CARET_RE.match(line)
-            if m:
-                rest = m.group(1).strip()
-                located, input_empty = True, (rest == "")
-                break
-    return located, input_empty, active
+    # 괘선 사이 입력창은 첫 줄이 비어도 이어지는 줄에 대기 문구가 있을 수 있다.
+    lines = clean.splitlines()
+    rules = [i for i, line in enumerate(lines) if _RULE_RE.fullmatch(line)]
+    framed = None
+    if len(rules) >= 2:
+        start, end = rules[-2:]
+        caret = _BARE_CARET_RE.match(lines[start + 1])
+        if caret:
+            framed = start + 1
+            if caret.group(1).strip() or any(row.strip() for row in lines[framed + 1:end]):
+                return True, False, active
+
+    # 이전 대화에도 캐럿이 남는다. 아래부터 찾고, 본문 인용일 수 있는 단독 > 는 후순위.
+    quote = None
+    for i in reversed(range(len(lines))):
+        line = lines[i]
+        bare = _BARE_CARET_RE.match(line)
+        m = bare or _BOXED_CARET_RE.search(line)
+        if not m:
+            continue
+        rest = m.group(1).strip()
+        if not bare and rest.endswith(("│", "|")):
+            rest = rest[:-1].strip()
+        if i == framed:
+            return True, True, active
+        if bare and line.lstrip().startswith(">"):
+            if quote is None:
+                quote = (True, not rest, active)
+            continue
+        if not framed and quote and not quote[1]:
+            return quote
+        return True, not rest, active
+    return quote or (False, None, active)
 
 
 # ── 1. submit ─────────────────────────────────────────────────────────

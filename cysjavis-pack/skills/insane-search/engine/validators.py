@@ -285,9 +285,14 @@ def validate(
                 return r
 
     # --- Layer 4: JSON awareness (before tiny-body heuristic) -------------
+    status_ok = 200 <= status < 300
     ctype = _content_type(resp)
     if _looks_like_json(text, ctype):
         j = _json_ok(text)
+        if j is not None and not status_ok:
+            r.verdict = Verdict.BLOCKED
+            r.reasons.append(f"status={status}")
+            return r
         if j is True:
             # A 2xx with non-empty parseable JSON is a successful API hit even
             # if tiny. CSS selectors don't apply to JSON, so WEAK_OK is the
@@ -335,6 +340,11 @@ def validate(
     if soft:
         r.verdict = Verdict.CHALLENGE
         r.reasons.extend(f"soft:{m}" for m in soft[:3])
+        return r
+
+    if not status_ok:
+        r.verdict = Verdict.BLOCKED
+        r.reasons.append(f"status={status}")
         return r
 
     if size < SMALL_BODY_THRESHOLD:

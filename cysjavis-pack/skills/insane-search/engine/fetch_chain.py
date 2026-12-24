@@ -618,7 +618,8 @@ def _fetch_core(
                                      broken=_broken_siblings(trace, att))
             if att.verdict == Verdict.SUSPECT_OK.value and best_suspect is None:
                 best_suspect = (resp, att)
-            if att.verdict in _TERMINAL_NONSUCCESS_VALUES:
+            # A transformed URL may not exist or may have its own access policy.
+            if cand.url == url and att.verdict in _TERMINAL_NONSUCCESS_VALUES:
                 stop_reason = att.verdict
                 break
         # continuing → polite jitter (only on non-terminal failure)

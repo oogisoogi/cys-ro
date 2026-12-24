@@ -31,6 +31,7 @@ javis_backup.py — 불사조 Phase 8: 일반 백업 능력 + 정직한 보호 �
 """
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -111,15 +112,19 @@ def _sha256_file(path):
 
 
 def _atomic_write_json(path, obj):
-    """tmp+fsync+rename+dir fsync — Phase3 write_json_atomic 패턴 재사용."""
+    """tmp+fsync+replace+dir fsync — Phase3 write_json_atomic 패턴 재사용."""
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
-    tmp = os.path.join(d, ".tmp-%d-%s" % (os.getpid(), os.path.basename(path)))
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.rename(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     try:
         dfd = os.open(d, os.O_RDONLY)
         os.fsync(dfd)
@@ -217,46 +222,78 @@ def do_backup(out_dir, home, roots=None, passphrase=None):
     localdir = os.path.join(out_dir, "local")
     os.makedirs(offsite, exist_ok=True)
     os.makedirs(localdir, exist_ok=True)
-    t1, t2, t3 = classify(roots)
+    tiers = classify(roots)
 
-    # Tier1 tar(평문) → 해시 → 암호화(키 있으면·평문 tar 제거) ──
-    tar1 = os.path.join(offsite, "tier1.tar")
-    with tarfile.open(tar1, "w") as tf:
-        for f in t1:
-            tf.add(f, arcname=os.path.relpath(f, home))
-    t1_hash = _sha256_file(tar1)
+    # 첫 백업은 기존 이름 유지. 이후에는 목록 교체까지 앞 세대 두 묶음을 보존한다.
+    index = os.path.join(out_dir, "manifest.json")
+    previous = []
+    try:
+        with open(index, encoding="utf-8") as f:
+            old = json.load(f)
+        for key, pattern in (("tier1_identity", r"offsite/tier1(?:-[a-f0-9]{16})?\.tar(?:\.enc)?"),
+                             ("tier3_local_only", r"local/tier3(?:-[a-f0-9]{16})?\.tar")):
+            name = old[key]["stored"]
+            if isinstance(name, str) and re.fullmatch(pattern, name):
+                previous.append(os.path.join(out_dir, name))
+    except (OSError, ValueError, KeyError, TypeError):
+        previous = []  # 옛 목록을 못 읽으면 이전 파일을 지우지 않는다.
+    suffix = "-" + os.urandom(8).hex() if os.path.exists(index) else ""
+    while True:
+        dst = os.path.join(offsite, "tier1" + suffix + ".tar" + (".enc" if passphrase else ""))
+        tar3 = os.path.join(localdir, "tier3" + suffix + ".tar")
+        if not os.path.lexists(dst) and not os.path.lexists(tar3):
+            break
+        suffix = "-" + os.urandom(8).hex()
+    cleanup = [dst, tar3]
+    try:
+        manifest = _write_backup(home, roots, passphrase, tiers, dst, tar3)
+        _atomic_write_json(index, manifest)
+        cleanup = previous
+        return manifest
+    finally:
+        for path in cleanup:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                sys.stderr.write("[backup] 백업 파일 정리 실패: %s\n" % path)
+
+
+def _write_backup(home, roots, passphrase, tiers, dst, tar3):
+    t1, t2, t3 = tiers
     header = None
-    stored1 = "tier1.tar"
-    if passphrase:
-        enc = os.path.join(offsite, "tier1.tar.enc")
-        header = encrypt_file(tar1, enc, passphrase)
-        os.remove(tar1)  # ★오프사이트엔 암호문만 — 평문 tar 잔존 금지
-        stored1 = "tier1.tar.enc"
+    # 암호화 중 실패해도 오프사이트에 평문 tar를 남기지 않는다.
+    with tempfile.TemporaryDirectory() if passphrase else nullcontext() as tmp:
+        tar1 = os.path.join(tmp, "tier1.tar") if passphrase else dst
+        with tarfile.open(tar1, "w") as tf:
+            for f in t1:
+                tf.add(f, arcname=os.path.relpath(f, home))
+        t1_hash = _sha256_file(tar1)
+        if passphrase:
+            header = encrypt_file(tar1, dst, passphrase)
 
     # Tier3 로컬 tar(오프사이트 제외) ──
-    tar3 = os.path.join(localdir, "tier3.tar")
     with tarfile.open(tar3, "w") as tf:
         for f in t3:
             tf.add(f, arcname=os.path.relpath(f, home))
 
     # Tier2 = 오프사이트/로컬 어디에도 쓰지 않는다(제외). 목록만 로그.
-    manifest = {
+    return {
         "created_at": time.time(),
         "generator": "javis_backup.py",
         "home_base": home,
         "roots": roots,
         "encrypted": bool(passphrase),
-        "tier1_identity": {"stored": "offsite/" + stored1, "sha256_plaintext": t1_hash,
+        "tier1_identity": {"stored": "offsite/" + os.path.basename(dst), "sha256_plaintext": t1_hash,
                            "count": len(t1), "header": header},
         "tier2_secrets_excluded": {"count": len(t2),
                                    "files": sorted(os.path.relpath(f, home) for f in t2),
                                    "note": "라이브 시크릿 — 오프사이트/로컬 산출물에서 제외(G5). 복원 후 재인증 필요."},
-        "tier3_local_only": {"stored": "local/tier3.tar", "count": len(t3),
+        "tier3_local_only": {"stored": "local/" + os.path.basename(tar3), "count": len(t3),
                              "files": sorted(os.path.relpath(f, home) for f in t3),
                              "note": "대용량 — 로컬 백업만(오프사이트 제외)."},
     }
-    _atomic_write_json(os.path.join(out_dir, "manifest.json"), manifest)
-    return manifest
 
 
 def do_restore(in_dir, dest, passphrase=None):

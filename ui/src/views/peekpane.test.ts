@@ -223,40 +223,44 @@ describe("보기 칸 읽기 전용 — 실제 makePane(K-2 배출구 · DESIGN �
   });
 });
 
-describe("(1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사, 없으면 멈춤(실제 makePane 의 키 처리기)", () => {
-  const press = async (win: boolean, picked: boolean) => {
-    const copied: unknown[] = [];
-    const h = harness({ over: { IS_WINDOWS: win, copySeatSelection: (t: { sel: boolean }) => { copied.push(1); t.sel = false; } } });
-    await h.makePane(5, "t");
-    const t = h.terms[0] as { sel: boolean; hasSelection: () => boolean; keyFn: H };
-    t.sel = picked;
-    t.hasSelection = () => t.sel;
-    let stopped = 0;
-    const key = (o: Record<string, unknown> = {}) => t.keyFn({ type: "keydown", key: "c", keyCode: 67, ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, isComposing: false, repeat: false, preventDefault: () => void stopped++, ...o });
-    return { copied, key, stopped: () => stopped };
-  };
-  it("고른 글 있음 = 복사 1번 · 멈춤 0 · 누르고 있어도 멈춤으로 새지 않음 · 다시 누르면 멈춤", async () => {
-    const p = await press(true, true);
-    expect([p.key(), p.key({ repeat: true }), p.key({ type: "keyup" })]).toEqual([false, false, false]);
-    expect(p.copied.length).toBe(1);
-    expect(p.key()).toBe(true); // 고른 표시가 풀린 뒤 = xterm 이 \x03
-    expect(p.copied.length).toBe(1);
-  });
-  it("한글 자판(ㅊ)도 같다 · 고른 글 없음 · 맥 · Ctrl+Shift+C = 종전 그대로(xterm 처리)", async () => {
-    expect((await press(true, true)).key({ key: "ㅊ" })).toBe(false);
-    expect((await press(true, false)).key()).toBe(true);
-    const mac = await press(false, true);
-    expect([mac.key(), mac.copied.length, mac.stopped()]).toEqual([true, 0, 0]);
-    expect((await press(true, true)).key({ shiftKey: true })).toBe(true);
-  });
-  it("복사에 성공하면 고른 표시를 풀고, 실패하면 남기고 알린다", async () => {
+describe("(1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사, 없으면 멈춤(실제 makePane 의 키 처리기 + 실제 copySeatSelection)", () => {
+  const press = async (win: boolean, picked: string | null, clip: "됨" | "거절" | "답 없음" | "없음" = "됨") => {
+    const copied: string[] = [];
+    const toasts: string[] = [];
+    const writeText = (s: string) => (copied.push(s), clip === "됨" ? Promise.resolve() : clip === "거절" ? Promise.reject(new Error("no")) : new Promise<void>(() => {}));
     const code = new Bun.Transpiler({ loader: "ts" }).transformSync(fnText("copySeatSelection"));
-    for (const ok of [true, false]) {
-      const log: string[] = [];
-      const f = new Function("navigator", "toast", `${code}\nreturn copySeatSelection;`)({ clipboard: { writeText: (s: string) => (log.push(`쓰기 ${s}`), ok ? Promise.resolve() : Promise.reject(new Error("no"))) } }, () => log.push("알림"));
-      f({ getSelection: () => "고른 글", clearSelection: () => log.push("풀림") });
-      for (let i = 0; i < 5; i++) await Promise.resolve();
-      expect(log).toEqual(["쓰기 고른 글", ok ? "풀림" : "알림"]);
+    const copySeatSelection = new Function("navigator", "toast", `${code}\nreturn copySeatSelection;`)({ clipboard: clip === "없음" ? undefined : { writeText } }, (_k: string, t: string) => void toasts.push(t));
+    const h = harness({ over: { IS_WINDOWS: win, copySeatSelection } });
+    await h.makePane(5, "t");
+    const t = h.terms[0] as Record<string, unknown> & { keyFn: H };
+    let sel = picked; // null = 고름 없음 · "" = 글자 없는 곳을 끎(hasSelection 은 참)
+    t.hasSelection = () => sel !== null;
+    t.getSelection = () => sel ?? "";
+    t.clearSelection = () => void (sel = null);
+    const key = (o: Record<string, unknown> = {}) => t.keyFn({ type: "keydown", key: "c", keyCode: 67, ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, isComposing: false, repeat: false, preventDefault: () => {}, ...o });
+    return { copied, toasts, key, settle: async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); } };
+  };
+  for (const clip of ["됨", "거절", "답 없음", "없음"] as const)
+    it(`클립보드 ${clip} — 첫 번째 = 복사 · 누르고 있어도 멈춤으로 새지 않음 · 바로 다음 Ctrl+C = 멈춤(xterm 이 \\x03)`, async () => {
+      const p = await press(true, "고른 글", clip);
+      expect([p.key(), p.key({ repeat: true }), p.key({ type: "keyup" })]).toEqual([false, false, false]);
+      expect([p.key(), p.key()]).toEqual([true, true]); // 결과를 기다리지 않는다(빠른 연타 포함)
+      await p.settle();
+      expect(p.key()).toBe(true);
+      expect(p.copied).toEqual(clip === "없음" ? [] : ["고른 글"]);
+      expect(p.toasts).toEqual(clip === "거절" || clip === "없음" ? ["복사하지 못했습니다"] : []);
+    });
+  it("글자 없는 곳을 끈 것 = 첫 Ctrl+C 부터 멈춤 · 클립보드에 쓰기 0", async () => {
+    for (const blank of ["", "  \n "]) {
+      const p = await press(true, blank);
+      expect([p.key(), p.copied.length]).toEqual([true, 0]);
     }
+  });
+  it("한글 자판(ㅊ)도 복사 · 고른 글 없음 · 맥 · Ctrl+Shift+C = 종전 그대로(xterm 처리)", async () => {
+    expect((await press(true, "글")).key({ key: "ㅊ" })).toBe(false);
+    expect((await press(true, null)).key()).toBe(true);
+    const mac = await press(false, "글");
+    expect([mac.key(), mac.copied.length]).toEqual([true, 0]);
+    expect((await press(true, "글")).key({ shiftKey: true })).toBe(true);
   });
 });

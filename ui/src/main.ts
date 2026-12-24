@@ -3243,7 +3243,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     // (1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사(Windows Terminal 과 같은 관례), 없으면 종전대로 멈춤(\x03). 종전에는 늘 멈춤이라
     //   복사하려다 AI 가 하던 일이 끊겼다. 자리(keyCode 67) = xterm 이 \x03 을 만드는 바로 그 조건(한글 자판 포함). 누르고 있는 동안의 되풀이는 삼킨다.
     if (IS_WINDOWS && e.keyCode === 67 && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
-      if (e.type === "keydown" && !e.repeat && (ctrlCCopies = term.hasSelection())) copySeatSelection(term);
+      if (e.type === "keydown" && !e.repeat) ctrlCCopies = copySeatSelection(term);
       if (ctrlCCopies) {
         e.preventDefault();
         return false;
@@ -7824,11 +7824,17 @@ function copyPath(s: string) {
   } else fallback();
 }
 
-/** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사하고 고른 표시를 푼다 — 그래야 다음 Ctrl+C 는 멈춤이다. 복사하지 못하면 표시를 남기고 알린다. */
-function copySeatSelection(term: Terminal): void {
-  const fail = () => toast("watchdog", "복사하지 못했습니다", "고른 글은 그대로 있습니다. 마우스 오른쪽을 눌러 「복사」 를 골라 주세요.");
-  if (!navigator.clipboard?.writeText) return fail();
-  navigator.clipboard.writeText(term.getSelection()).then(() => term.clearSelection(), fail);
+/** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사한다 — 반환 = 복사로 다뤘는가(거짓 = 고른 글 없음 → 멈춤).
+ *  고른 표시는 결과를 기다리지 않고 **바로** 푼다: 클립보드가 거절하거나 답이 없어도 다음 Ctrl+C 는 멈춤이어야 한다(독립 검증 큼 1).
+ *  글자 없는 곳을 끈 것은 고른 글이 아니다 — hasSelection() 은 참이지만 복사하면 클립보드의 다른 글을 빈 글로 덮는다(큼 2). */
+function copySeatSelection(term: Terminal): boolean {
+  const text = term.getSelection();
+  if (text.trim() === "") return false;
+  term.clearSelection();
+  const fail = () => toast("watchdog", "복사하지 못했습니다", "글을 다시 골라 Ctrl+C 를 눌러 주세요. 고르지 않고 누르면 하던 일을 멈춥니다.");
+  if (!navigator.clipboard?.writeText) fail();
+  else navigator.clipboard.writeText(text).catch(fail);
+  return true;
 }
 
 // F3: 파일 트리 컨텍스트 메뉴 — 확장 가능 항목 배열(도메인 액션 추가 = 원소 추가).

@@ -455,5 +455,36 @@ class BootContractDelivery(Base):
         self.assertEqual(r["status"], SKIP)
 
 
+
+class SoulOtherEncoding(Base):
+    """sweep-pack E1(2026-12-24): UTF-8 이 아닌 soul.md 를 깨진 글자로 바꿔 읽고 그대로 다시 써서 원문이 사라졌다."""
+
+    SOUL = "# 나의 헌장\r\n가나다 우리 교회 원칙\r\n"
+
+    def run_c04(self, data):
+        p = os.path.join(self.pack, "soul.md")
+        with open(p, "wb") as f:
+            f.write(data)
+        pre = pf.Preflight(fix=True, skips=[])
+        pre.c04_soul()
+        with open(p, "rb") as f:
+            return self.row(pre.results, "C04.soul"), f.read()
+
+    def test_other_encodings_are_left_untouched_and_told(self):
+        for enc in ("cp949", "utf-16"):
+            data = self.SOUL.encode(enc)
+            r, after = self.run_c04(data)
+            self.assertEqual(data, after, "%s soul.md 를 덮었다" % enc)
+            self.assertEqual(r["status"], WARN, r)
+            self.assertIn("UTF-8", r["detail"])
+
+    def test_utf8_still_gets_the_default_line_and_keeps_every_byte(self):
+        for enc in ("utf-8", "utf-8-sig"):
+            data = self.SOUL.encode(enc)
+            r, after = self.run_c04(data)
+            self.assertEqual(r["status"], pf.FIXED, r)
+            self.assertEqual(data + pf.SOUL_APPEND.encode("utf-8"), after)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

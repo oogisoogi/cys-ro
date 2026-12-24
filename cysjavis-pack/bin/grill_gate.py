@@ -64,7 +64,7 @@ NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 DEFAULT_FLOOR_SIMPLE = 20
 DEFAULT_FLOOR_COMPLEX = 30
 DEFAULT_TTL_SECS = 6 * 3600
-EDIT_DISTANCE_DUP = 2          # 긴 라벨(둘 다 >4자)에만 적용 — 짧은 한글 축 과다병합 방지
+EDIT_DISTANCE_DUP = 2          # 긴 라벨(둘 다 >6자)에만 적용 — 짧은 한글 축 과다병합 방지
 PASS_STATES = ("passed", "done", "abandoned")   # evaluate가 통과시키는 상태
 # router fast로 새는 복잡 작업을 floor 30으로 끌어올리는 보조 신호.
 # ★복합 구문 위주(단일 일반어 '워커·전면·분산·migration'은 trivial 오타수정까지 오탐 →
@@ -202,7 +202,8 @@ def _is_duplicate(norm, existing):
             return True
         # 편집거리는 '둘 다 4자 이상'일 때만 — 2~3자 한글 축의 대량 오합산(fail-closed)은
         # 막되, 4자 한글 근접동의어(인증방식/인증방법)는 병합(라운드2 REVISE-1 잔여 교정).
-        if len(norm) >= 4 and len(ex) >= 4 and _edit_distance(norm, ex) <= EDIT_DISTANCE_DUP:
+        shorter = min(len(norm), len(ex))
+        if shorter >= 4 and _edit_distance(norm, ex) <= (1 if shorter <= 6 else EDIT_DISTANCE_DUP):
             return True
     return False
 

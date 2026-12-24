@@ -73,7 +73,7 @@ def check_git_invocation(args):
     # unresolvable subcommand or substitution inside the invocation -> fail closed
     if sub.startswith("$") or "`" in sub:
         return "unresolvable"
-    if any(t.startswith("$(") or "`" in t for t in rest):
+    if any("$(" in t or "`" in t for t in rest):
         return "unresolvable"
 
     if sub == "push":
@@ -112,8 +112,15 @@ def next_separator(tokens, start):
 
 def check_command(command):
     """Return block-reason or None for a full shell command string."""
-    # newline separates commands but shlex folds it into whitespace
-    command = command.replace("\n", " ; ").replace("\r", " ")
+    # Only a standalone commit with a literal, quoted heredoc. An earlier EOF
+    # would put the remaining lines back in command position inside $(...).
+    lines = command.strip(" \t\n").split("\n")
+    if (lines[0] == "git commit -m \"$(cat <<'EOF'" and lines[-2:] == ["EOF", ')"']
+            and "EOF" not in lines[1:-2] and "\r" not in command
+            and not any("$(" in line or "`" in line for line in lines[1:-2])):
+        return None
+    # Keep the newline to terminate shlex comments, then separate commands.
+    command = command.replace("\n", "\n ; ").replace("\r", " ")
     # strip zero-width chars that could visually split the 'git' word
     for zw in ("​", "‌", "‍", "﻿"):
         command = command.replace(zw, "")

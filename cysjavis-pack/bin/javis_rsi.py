@@ -56,9 +56,14 @@ def rsi_dir():
     return os.path.join(os.getcwd(), "_round", "rsi")
 
 
-def _git(args, cwd=None, check=True):
+def _git(args, cwd=None, check=True, allow_no_repo=False):
     """git 호출 — (rc, stdout). check=True면 실패 시 RuntimeError."""
-    r = subprocess.run(["git"] + args, stdin=subprocess.DEVNULL, cwd=cwd, capture_output=True, text=True, **NOWIN)
+    # 저장소 밖이라는 진단만 구별한다. 빈 저장소·권한 오류·잘못된 HEAD는 여전히 실패다.
+    env = dict(os.environ, LC_ALL="C") if allow_no_repo else None
+    r = subprocess.run(["git"] + args, stdin=subprocess.DEVNULL, cwd=cwd, capture_output=True, text=True,
+                       env=env, **NOWIN)
+    if allow_no_repo and r.returncode == 128 and r.stderr.startswith("fatal: not a git repository ("):
+        return r.returncode, ""
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} 실패: {r.stderr.strip()}")
     return r.returncode, r.stdout.strip()
@@ -1006,10 +1011,13 @@ def _recommend_learn(reason, topic, key=None):
 # ───────────────────────── 명령 ─────────────────────────
 
 def cmd_checkpoint(a):
-    _, head = _git(["rev-parse", "HEAD"])
+    _, head = _git(["rev-parse", "HEAD"], allow_no_repo=a.score is not None)
     ts = time.time()
-    ref = f"refs/rsi/ckpt/{a.round}"
-    _git(["update-ref", ref, head])  # 복구 anchor (비파괴)
+    ref = f"refs/rsi/ckpt/{a.round}" if head else ""
+    if head:
+        _git(["update-ref", ref, head])  # 복구 anchor (비파괴)
+    else:
+        print("[rsi] git 저장소 밖 — 복구 기준점 없이 점수만 기록합니다.", file=sys.stderr)
     # ★(0.14.31 · 성찰 확인 · major · 계획 N7) **읽기→변이→쓰기는 공용 잠금 안에서 한다.**
     #   state.json 의 writer 는 셋이다(checkpoint · progress · ceiling 래치). 셋 다 잠금 없이
     #   read-modify-write 를 했으므로 두 프로세스가 겹치면 **나중 쓰기가 먼저 쓰기를 통째로
@@ -1030,8 +1038,10 @@ def cmd_checkpoint(a):
         attempts, prev, damaged, unreadable, budget_bad = _next_attempt(state, a.round)
         flat = _as_int(prev.get("flat_streak"), 0)
         stop_reason = rsi_stop_reason(attempts, flat, rsi_max_rounds(), rsi_ceiling_flats())
+        # 저장소 밖의 점수 기록은 앞서 잡아 둔 복구 기준점을 지우지 않는다.
+        keep = prev if not head and prev.get("checkpoint_sha") else {"checkpoint_sha": head, "ref": ref}
         rec = {
-            "round": a.round, "checkpoint_sha": head, "ref": ref,
+            "round": a.round, "checkpoint_sha": keep["checkpoint_sha"], "ref": keep.get("ref") or "",
             "baseline_score": a.score, "started_at": ts, "note": a.note or "",
             "progress": [], "attempts": attempts, "flat_streak": flat,
             "stop_reason": stop_reason,
@@ -1252,7 +1262,10 @@ def cmd_rollback(a):
     if not r:
         print(f"error: 라운드 '{a.round}' checkpoint 없음", file=sys.stderr)
         return 2
-    ckpt = r["checkpoint_sha"]
+    ckpt = r.get("checkpoint_sha")
+    if not ckpt:
+        print("error: 복구 기준점이 없어 되돌리지 않았습니다. 지운 것은 없습니다.", file=sys.stderr)
+        return 2
     _, head = _git(["rev-parse", "HEAD"])
     # 더티 트리? — untracked는 reset --hard가 보존하므로 제외(추적 변경만 retention 위험).
     rc_st, st = _git(["status", "--porcelain", "--untracked-files=no"], check=False)
@@ -1320,7 +1333,7 @@ def cmd_status(a):
         print("RSI 라운드 기록 없음 (checkpoint --round <id> 로 시작)")
         return 0
     r = state["rounds"].get(cur, {})
-    print(f"현재 라운드: {cur} · checkpoint {r.get('checkpoint_sha','?')[:12]} · 기준점수 {r.get('baseline_score')}")
+    print(f"현재 라운드: {cur} · checkpoint {(r.get('checkpoint_sha') or '없음')[:12]} · 기준점수 {r.get('baseline_score')}")
     print(f"  시도 {_as_int(r.get('attempts'), 0)}/{rsi_max_rounds()} · "
           f"flat 연속 {_as_int(r.get('flat_streak'), 0)}/{rsi_ceiling_flats()} · "
           f"stop_reason={r.get('stop_reason') or 'open'}")

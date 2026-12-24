@@ -35,7 +35,7 @@ TEST_CMD_RE = re.compile(
 
 # 주: 팩 기준선은 Python 3.9 호환(stock macOS python3) — PEP604(`X | None`) 주석 금지.
 def find_latest(project_dir):
-    files = glob.glob(os.path.join(project_dir, "*.jsonl"))
+    files = glob.glob(os.path.join(glob.escape(os.fspath(project_dir)), "*.jsonl"))
     files = [f for f in files if os.path.isfile(f)]
     if not files:
         return None
@@ -52,7 +52,7 @@ def derive_project_dirs(cwd=None, home=None):
     home = home or os.path.expanduser("~")
     slug = cwd.replace("/", "-").replace(".", "-")
     out = []
-    for prof in sorted(glob.glob(os.path.join(home, ".claude*"))):
+    for prof in sorted(glob.glob(os.path.join(glob.escape(os.fspath(home)), ".claude*"))):
         d = os.path.join(prof, "projects", slug)
         if os.path.isdir(d):
             out.append(d)

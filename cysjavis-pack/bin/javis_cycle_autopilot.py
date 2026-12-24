@@ -8,8 +8,8 @@
 이 스크립트가 하는 일 (happy path LLM 판단 0회):
   tick      — 판단만·짧게. 게이트 6종 전부 통과하면 집행자를 setsid detach 로 스폰하고 즉시 종료.
               in-flight 사이클이 있으면 감독(죽은 집행자 인계 포함), phase=cleared 면 사후검증.
-  execute   — 집행자(detach 자식). 선통보 → cys cycle-agent 를 **자식으로** 실행하며 3초 간격
-              kill-switch 폴링(감지 즉시 자식 SIGTERM) → settle → 사후검증 → 종결.
+  execute   — 집행자(detach 자식). 선통보 → cys cycle-agent 를 **자식으로** 실행하며 1초 간격
+              kill-switch 폴링(clear 송신 전 자식 SIGTERM) → settle → 사후검증 → 종결.
   audit     — S0 shadow 오탐 oracle 집계(설계 §5). would_fire ↔ 직후 관측 레코드 대조.
   reset     — lockout 해제(운영자 수동·사유 원장 기록).
   bootstrap-verifier — 검증자 전용 pane 신설 + 워처 기동(게이트6의 전제 생성).
@@ -20,7 +20,7 @@
   - 자동 clear 의 유일 경로는 `cys cycle-agent --verifier` 다. 이 스크립트는 clear 를 직접 타이핑하지 않는다.
   - **`--force-no-verify` 는 어떤 경로로도 argv 에 실리지 않는다** (아래 build_cycle_agent_argv 참조·self-test 가 박제).
   - kill-switch 는 4중: ①데몬 pause(스케줄 동결) ②cys gate-check ③PAUSED 파일 절대경로 2중
-    ④in-flight 3초 폴링 + 자식 SIGTERM.
+    ④in-flight 1초 폴링 + clear 송신 전 자식 SIGTERM.
   - 게이트 실패·측정 모호·원장 미완결 = 무집행(fail-closed). 오탐보다 미집행이 안전측.
   - 기본 모드는 shadow: would_fire 를 원장에 기록만 하고 아무것도 발화하지 않는다.
 
@@ -29,8 +29,10 @@ exit: 0=정상 / 1=오류 / 2=게이트 미통과(정상 skip) / 4=kill-switch /
    command 문자열 끝에 `; exit 0` 을 붙여 정상 skip(2)이 매분 에러로 보이지 않게 한다(IMPL_NOTES_A §5).
 """
 import argparse
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -47,39 +49,10 @@ NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 # ★Windows 즉사 차단(P0): top-level `import fcntl` 은 Windows 에 그 모듈이 없어
 #   ModuleNotFoundError 로 이 스크립트 **전체**를 불능화한다 — javis_org.py:9-22 가 같은
 #   사고를 먼저 겪고 msvcrt 폴백으로 지혈한 선례가 있다.
-#   여기서는 **이름 `fcntl` 을 그대로 유지하는 shim** 을 바인딩한다. 아래 사용처의
-#   `fcntl.flock(fd, fcntl.LOCK_EX)` 호출을 한 글자도 바꾸지 않으므로
-#     · posix: 진짜 fcntl 모듈이 그대로 바인딩되어 동작이 **바이트 단위로 보존**된다.
-#     · Windows: msvcrt 바이트락으로만 접힌다.
-#   ★이 형태를 고른 결정적 이유: 사용처 4곳 중 2곳이 아래 CONTRACT BLOCK v1 **안**에 있고
-#     그 블록은 javis_cycle_verifier.py 와 **바이트 동일**해야 한다(self-test contract-parity).
-#     사용처를 건드리는 어떤 수리도 즉시 parity 를 깨뜨린다 — import 층에서만 접는
-#     이 shim 만이 두 계약을 동시에 만족한다(javis_cycle_verifier.py 와 동일 형태).
 try:
     import fcntl
 except ImportError:  # Windows
     import msvcrt as _msvcrt
-
-    class _FcntlShim(object):
-        LOCK_EX = 2      # 값은 posix fcntl 과 동일 — 호출부가 이 상수만 쓰므로 자기정합
-        LOCK_UN = 8
-
-        @staticmethod
-        def flock(fd, op):
-            # msvcrt.locking 은 '현재 위치의 1바이트' 영역락이라 잠글 때와 풀 때의 위치가
-            # 같아야 짝이 맞는다 → 위치를 0으로 고정해 걸고 원복한다(중간 lseek 와 무관).
-            pos = os.lseek(fd, 0, os.SEEK_CUR)
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    _msvcrt.locking(
-                        fd, _msvcrt.LK_LOCK if op == _FcntlShim.LOCK_EX else _msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass          # best-effort — 락 실패가 기록 자체를 막지는 않는다
-            finally:
-                os.lseek(fd, pos, os.SEEK_SET)
-
-    fcntl = _FcntlShim()
 
 # ★U5(0.14.41 · 윈도우 "1분마다 검은 창") — 1분 사슬 **캡처 전용** 호출의 창 정책.
 #   이 스크립트는 cysd 의 1분 builtin 잡(`cycle-autopilot-tick`: cysd → bash → python → cys.exe)으로
@@ -188,10 +161,24 @@ def paused_paths():
             os.path.join(PROJECT, "_round", PAUSED_BASENAME)]
 
 
+def _selected_socket():
+    # src/lib.rs env_compat — 비어 있지 않은 첫 값만 접속에 쓴다.
+    for key in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET"):
+        sock = os.environ.get(key)
+        if sock and not re.search(r"[\ud800-\udfff]", sock):  # std::env::var().ok()
+            return sock
+    return ""
+
+
+def _department_socket():
+    # 본부와 lease·heartbeat·원장을 공유하므로 부서 데몬은 진입 전에 제외한다.
+    return any(part.lower().startswith("cys-dept-")
+               for part in _selected_socket().replace("\\", "/").split("/"))
+
+
 def state_socket_dir():
     """cys 소켓 부모 디렉터리 = 데몬 상태 디렉터리(feed.jsonl 이 사는 곳)."""
-    sock = (os.environ.get("AITERM_SOCKET", "").strip()
-            or os.environ.get("CYS_SOCKET", "").strip())
+    sock = _selected_socket()
     if sock:
         return os.path.dirname(os.path.abspath(sock))
     return os.path.join(os.path.expanduser("~"), ".local", "state", "cys")
@@ -336,6 +323,40 @@ def ledger_append(rtype, actor, fields, timeout=15):
     return False, "javis_state_ledger.py 부재"
 
 
+LOCK_WAIT_SECS = 5.0
+
+
+def _lock_fd(fd, path):
+    """상태·원장 공통. 윈도우는 기존과 같은 첫 바이트, 양쪽 모두 close 로 해제."""
+    deadline = time.monotonic() + LOCK_WAIT_SECS
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        try:
+            if os.name == "nt":
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except (BlockingIOError, PermissionError) as e:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("잠금 대기 만료: %s" % path) from e
+            time.sleep(min(.05, left))
+
+
+@contextlib.contextmanager
+def _file_lock(path):
+    with open(path, "a+b") as guard:
+        _lock_fd(guard.fileno(), path)
+        yield
+
+
+def _ledger_lock(path):
+    # reset 이 원장 자체를 교체한다. 열기 전부터 같은 옆 파일로 append 와 직렬화.
+    return _file_lock(os.fspath(path) + ".lock")
+
+
 def log_append(record, path=None):
     """CYCLE_LOG 1줄 append — O_APPEND + flock + **단일 os.write**(인터리빙 0).
 
@@ -359,15 +380,27 @@ def log_append(record, path=None):
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    with _ledger_lock(path):
+        _append_line(path, data)
+
+
+def _append_line(path, data):
+    flags = os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, data)
+        fd = os.open(path, os.O_RDWR | flags, 0o644)
+    except PermissionError:  # 쓰기만 허용된 원장도 종전처럼 기록한다.
+        fd = os.open(path, os.O_WRONLY | flags, 0o644)
+        data = b"\n" + data
+    try:
+        _lock_fd(fd, path)
+        if not data.startswith(b"\n") and os.fstat(fd).st_size:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) not in (b"\n", b"\r"):
+                data = b"\n" + data
+        if os.write(fd, data) != len(data):
+            raise OSError("원장 기록 중단: %s" % path)
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        os.close(fd)
 
 
 def read_ledger(path=None):
@@ -375,8 +408,14 @@ def read_ledger(path=None):
     path = path or CYCLE_LOG
     records, bad = [], 0
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            _lock_fd(f.fileno(), path)
+            # 바이너리 반복이 나누지 않는 단독 CR 도 옛 텍스트 모드처럼 분리.
+            for raw in (part for chunk in f for part in chunk.split(b"\r")):
+                line = raw.decode("utf-8", errors="replace")
+                if "\ufffd" in line and line.encode("utf-8") != raw:
+                    bad += 1  # 문자열 안에서 깨져도 정상 종결·reset 으로 쓰지 않는다.
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -389,6 +428,8 @@ def read_ledger(path=None):
                     records.append(r)
                 else:
                     bad += 1
+    except TimeoutError:
+        raise
     except FileNotFoundError:
         return [], 0
     except OSError:
@@ -453,6 +494,7 @@ BUSY_RC = 88
 #   = 기존 길이라 1.1.24(관문 값 1)에서는 이 코드를 받지 않는다 — 값 2 로 올리는 판의 대비. 95 는 launch-agent 가 쓴다.
 #   ★러스트 src/bin/cys.rs 의 EXIT_CYCLE_HELD 와 같은 값이어야 한다.
 GATE_HELD_RC = 96
+NO_CLEAR_RCS = HELD_RCS + (SKIPPED_RC, BUSY_RC, GATE_HELD_RC)
 
 
 # ── ★T-0147-2 층1 I3 — escalation 발행 경로를 javis_wakeup 큐로 수렴 ─────────────────
@@ -1075,24 +1117,28 @@ def _ensure_state_dir():
     os.makedirs(STATE_DIR, exist_ok=True)
 
 
-class _StateLock(object):
-    """state.json 읽기-수정-쓰기 직렬화 — lease 획득의 상호배제(O_EXCL 대체·인계 가능)."""
+def _StateLock():
+    """state.json 읽기-수정-쓰기 직렬화 — lease 획득의 상호배제."""
+    _ensure_state_dir()
+    return _file_lock(STATE_JSON + ".lock")
 
-    def __init__(self):
-        self.fd = None
 
-    def __enter__(self):
-        _ensure_state_dir()
-        self.fd = os.open(STATE_JSON + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
+def _patient_locks():
+    """실행권을 잡은 뒤에는 더 기다린다. 여기서 시한에 걸려 죽으면 failed 로 종결돼 사람이 reset 할 때까지 그 좌석이 선다."""
+    global LOCK_WAIT_SECS
+    LOCK_WAIT_SECS = max(LOCK_WAIT_SECS, 60.0)
 
-    def __exit__(self, *a):
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self.fd)
-        return False
+
+def _ledger_snapshot():
+    # tick·status 는 교체 중인 원장을 읽지 않는다. 구판·첫 실행에서 옆 파일 부재 허용.
+    path = CYCLE_LOG + ".lock"
+    try:
+        guard = open(path, "rb")
+    except FileNotFoundError:
+        return read_ledger()
+    with guard:
+        _lock_fd(guard.fileno(), path)
+        return read_ledger()
 
 
 def load_state():
@@ -1169,17 +1215,43 @@ def pid_alive(pid, os_name=os.name):
 
 
 def lease_state(st, now_ts):
-    """(lease|None, status) — status ∈ {none, live, dead, stale, terminal}."""
+    """(lease|None, status) — status ∈ {none, live, dead, stale, terminal, corrupt}."""
     lease = st.get("lease")
     if not isinstance(lease, dict):
         return None, "none"
     if lease.get("phase") in TERMINAL_PHASES:
         return lease, "terminal"
-    if not pid_alive(lease.get("pid")):
+    pid, updated = lease.get("pid"), lease.get("updated_at", 0)
+    # 부모가 아직 쓰지 않은 pid=None 과 구판의 생략은 정상이다.
+    max_pid = 0xffffffff if os.name == "nt" else 0x7fffffff
+    if pid is not None and (type(pid) is not int or not 0 < pid <= max_pid):
+        return lease, "corrupt"
+    if type(updated) not in (int, float) or not -math.inf < updated < math.inf:
+        return lease, "corrupt"
+    if not pid_alive(pid):
         return lease, "dead"
-    if now_ts - (lease.get("updated_at") or 0) > LEASE_TTL:
+    if updated < now_ts - LEASE_TTL:
         return lease, "stale"
     return lease, "live"
+
+
+def _quarantine_state(reason, st=None):
+    """상태 잠금 안에서만 호출. PID 를 믿을 수 없으면 파일 시각과 자식으로 확인한다."""
+    left = LEASE_TTL - (time.time() - os.stat(STATE_JSON).st_mtime)
+    if left > 0:
+        raise BlockingIOError("상태 파일 손상(%s) — 집행자가 살아 있을 수 있어 %d분 뒤 다시 시도"
+                              % (reason, left // 60 + 1))
+    if count_cycle_agent() != 0:
+        raise BlockingIOError("cycle-agent 생존 또는 확인 불능 — 자식 종료 확인 후 다시 시도")
+    backup = STATE_JSON + ".corrupt-%d" % time.time_ns()
+    if st is None:
+        os.replace(STATE_JSON, backup)
+    else:
+        # 단계·발화 번호는 살린다. 교체나 원장 기록이 실패해도 다음 tick 이 이어받는다.
+        import shutil
+        shutil.copyfile(STATE_JSON, backup)
+        st["lease"].update(pid=None, updated_at=0)
+        save_state(st)
 
 
 # [R3] Windows single-flight 계수 명령 — 함정 2종 회피가 이 문자열의 계약이다:
@@ -1334,6 +1406,13 @@ def cmd_tick(args):
     with _StateLock():
         st = load_state()
         lease, lstatus = lease_state(st, now_ts)
+        if lstatus == "corrupt":
+            try:
+                _quarantine_state("실행권 pid/updated_at", st)
+            except BlockingIOError as e:
+                print(json.dumps({"result": "takeover-deferred", "reason": str(e)}, ensure_ascii=False))
+                return EXIT_OK
+            lstatus = "dead"
 
     # ── in-flight 감독 / 죽은 집행자 인계 ──
     if lease and lstatus in ("live", "dead", "stale"):
@@ -1365,6 +1444,14 @@ def cmd_tick(args):
             print(json.dumps({"result": "takeover-deferred", "cycle_id": cid, "role": role,
                               "orphans": orphans, "phase": ph}, ensure_ascii=False))
             return EXIT_OK
+        held = lease.get("held_exit")
+        if (ph in ("fired", "executor_exited") and isinstance(held, dict)
+                and held.get("child_rc") in NO_CLEAR_RCS):
+            if ph == "fired":
+                _set_phase(cid, role, lease.get("surface"), "executor_exited", held)
+            _finish_held(cid, role, lease.get("surface"), lease, held)
+            print(json.dumps({"result": HELD_PHASE, "cycle_id": cid, "child_rc": held["child_rc"]}))
+            return EXIT_OK
         # [P0-2] 집행자가 죽었으면 그 자식 cycle-agent 의 quiesce-off 도 보장이 없다 —
         #   인계 종결 전에 잔존 해제(멱등·fail-soft — 위 [C5] 가드로 이 시점엔 고아 0 확인됨).
         release_quiesce(lease.get("surface"), cid, role, "takeover(dead executor, phase=%s)" % ph)
@@ -1379,7 +1466,8 @@ def cmd_tick(args):
         escalate("[CYCLE-AUTOPILOT] cycle-%s %s 집행자 사망(phase=%s) — failed 종결. "
                  "재개는 reset --role %s 후." % (cid, role, ph, role),
                  task_key="autopilot-executor-death")   # ★I3: 사건 종류별 병합 단위
-        print(json.dumps({"result": "takeover-failed", "cycle_id": cid, "phase": ph},
+        print(json.dumps({"result": "takeover-failed", "cycle_id": cid, "phase": ph,
+                          "reason": "재개는 reset --role %s --reason '<사유>' 후" % role},
                          ensure_ascii=False))
         return EXIT_OK
 
@@ -1393,7 +1481,7 @@ def cmd_tick(args):
                           "gate_exit": EXIT_GATE}, ensure_ascii=False))
         return EXIT_OK
 
-    records, bad = read_ledger()
+    records, bad = _ledger_snapshot()
     _emit_observations(records, status, now_ts)
 
     report = []
@@ -1447,10 +1535,11 @@ def cmd_tick(args):
             return EXIT_OK
 
         # live — lease 획득 후 집행자 detach 스폰
+        _patient_locks()
         with _StateLock():
             st = load_state()
             lease2, lstatus2 = lease_state(st, now_ts)
-            if lease2 and lstatus2 == "live":
+            if lease2 and lstatus2 in ("live", "corrupt"):
                 print(json.dumps({"result": "race-lost", "role": role,
                                   "gate_exit": EXIT_GATE}, ensure_ascii=False))
                 return EXIT_OK
@@ -1630,12 +1719,17 @@ def _set_phase(cycle_id, role, surface, phase, detail):
             if not phase_transition_ok(cur, phase):
                 detail = dict(detail or {})
                 detail["illegal_transition_from"] = cur
+            if phase == "executor_exited" and cur == "fired" and (detail or {}).get("child_rc") in NO_CLEAR_RCS:
+                # 원장 잠금이 만료돼도 clear 0건의 증거는 남긴다. 단계는 원장 기록 뒤에만 전진한다.
+                lease["held_exit"] = {k: v for k, v in detail.items() if k != "tail"}
+                save_state(st)
             lease["phase"] = phase
             lease["updated_at"] = time.time()
-            st["lease"] = lease
+        # 잠금·기록 실패 때 종결 상태만 남겨 다음 tick 의 인계를 막지 않는다.
+        log_append({"ts": time.time(), "cycle_id": cycle_id, "phase": phase, "role": role,
+                    "surface": surface, "detail": detail})
+        if isinstance(lease, dict) and lease.get("cycle_id") == cycle_id:
             save_state(st)
-    log_append({"ts": time.time(), "cycle_id": cycle_id, "phase": phase, "role": role,
-                "surface": surface, "detail": detail})
 
 
 def _finalize(cycle_id, role, surface, phase, detail):
@@ -1724,10 +1818,14 @@ def verifier_collision(caller_env, verifier_sid, target_sid):
 
 
 def cmd_execute(args):
+    _patient_locks()
     cid, role = args.cycle_id, args.role
     with _StateLock():
         st = load_state()
         lease = st.get("lease")
+        if isinstance(lease, dict) and lease.get("cycle_id") == cid and lease.get("pid") is None:
+            lease.update(pid=os.getpid(), updated_at=time.time())
+            save_state(st)
     if not isinstance(lease, dict) or lease.get("cycle_id") != cid:
         print("lease 불일치 — 집행 중단 (cycle_id=%s)" % cid, file=sys.stderr)
         return EXIT_ERR
@@ -1776,7 +1874,7 @@ def cmd_execute(args):
             st["lease"]["fired_at"] = start_ts
             save_state(st)
 
-    # 3) cycle-agent 를 자식으로 — 1s 간격 kill-switch 폴링, 감지 즉시 SIGTERM
+    # 3) cycle-agent 를 자식으로 — clear 송신 전에는 정지 감지 즉시 SIGTERM
     argv = build_cycle_agent_argv(role, cid, files, lease.get("fire_id"))
     _set_phase(cid, role, surface, "fired",
                {"argv": argv, "baseline": bl["path"], "file_set": bl["file_set"],
@@ -1785,15 +1883,22 @@ def cmd_execute(args):
                 "residual_window_note": RESIDUAL_WINDOW_NOTE})
     ledger_append("cycle", "cycle-autopilot",
                   {"phase": "fired", "id": nonce_for(cid), "role": role})
-    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **NOWIN)
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **NOWIN)
     # 자식 출력은 별도 스레드로 계속 빨아낸다 — 1s 폴링 루프가 PIPE 를 안 읽어 자식이
     # 블로킹되면 kill-switch 감시 자체가 무의미해진다.
     sink = {"buf": [], "residual": None}
+    clear_sent = threading.Event()
 
     def _drain():
         try:
             for line in child.stdout:
+                # cys.rs: 3분할의 5/7은 C-u 직후라 아직 중단 대상. 원자 성공·송신 결과
+                # 불명·6/7 이후는 이미 비웠을 수 있다. tail 절단과 무관하게 기억한다.
+                if (line.startswith(("[cycle 6/7]", "[cycle 7/7]"))
+                        or (line.startswith("[cycle 5/7] ") and
+                            (line.rstrip().endswith("(원자 송신)") or " outcome unknown (" in line))):
+                    clear_sent.set()
                 residual = parse_residual_window(line)
                 if residual is not None:
                     sink["residual"] = residual
@@ -1810,8 +1915,10 @@ def cmd_execute(args):
         rc = child.poll()
         if rc is not None:
             break
-        k, kr = kill_switch()
-        if k:
+        # gate-check 왕복 중에도 송신될 수 있다. 이후는 자식의 기존 전체 시한 안에서
+        # 실효 확인·재주입·quiesce 해제를 마치게 한다(새 시한을 주지 않음).
+        k, kr = (False, "") if clear_sent.is_set() else kill_switch()
+        if k and not clear_sent.is_set():
             aborted = kr
             try:
                 child.terminate()          # SIGTERM — stage3 allow 이전 kill = clear 불가능
@@ -1830,18 +1937,38 @@ def cmd_execute(args):
     if aborted is not None:
         # [P0-2] SIGTERM 으로 접힌 cycle-agent 는 자기 quiesce-off 를 못 쳤을 수 있다 — 봉합.
         release_quiesce(surface, cid, role, "in-flight kill-switch abort")
+        # 출력과 종료의 경합: 실패 종결은 유지하되 실제 세션·nonce를 별도 확인한다.
+        time.sleep(SETTLE_SECS)
+        v = post_verify(role, cid, dict(lease, fired_at=start_ts), observe_only=True)
+        effect = _clear_report(v)
         _finalize(cid, role, surface, "failed",
                   {"reason": "in-flight kill-switch: %s" % aborted, "child_rc": rc,
-                   "tail": tail[-400:], "residual_window_note": RESIDUAL_WINDOW_NOTE})
-        escalate("[CYCLE-AUTOPILOT] cycle-%d %s in-flight kill-switch 로 중단(%s)."
-                 % (cid, role, aborted),
+                   "tail": tail[-400:], "residual_window_note": RESIDUAL_WINDOW_NOTE,
+                   "post_verify": v["verdict"], "effect": effect})
+        escalate("[CYCLE-AUTOPILOT] cycle-%d %s in-flight kill-switch 로 중단(%s). %s"
+                 % (cid, role, aborted, effect),
                  task_key="autopilot-killswitch")       # ★I3: 사건 종류별 병합 단위
         return EXIT_KILL
 
     # 4) 자식 종료 = executor_exited (clear 성공을 뜻하지 않는다). clear 송신 0건 보류만 별도 종결.
-    _set_phase(cid, role, surface, "executor_exited",
-               {"child_rc": rc, "tail": tail[-800:], "started_at": start_ts,
-                "residual_window_secs": sink["residual"]})
+    detail = {"child_rc": rc, "tail": tail[-800:], "started_at": start_ts,
+              "residual_window_secs": sink["residual"]}
+    if rc in HELD_RCS:
+        detail["classification"] = held_classify(rc, tail)
+    _set_phase(cid, role, surface, "executor_exited", detail)
+    if rc in NO_CLEAR_RCS:
+        return _finish_held(cid, role, surface, lease, detail)
+    time.sleep(SETTLE_SECS)
+    with _StateLock():
+        st = load_state()
+        lease = st.get("lease") or {}
+    v = post_verify(role, cid, lease)
+    return EXIT_OK if v["verdict"] == SUCCESS_PHASE else EXIT_ERR
+
+
+def _finish_held(cid, role, surface, lease, detail):
+    rc = detail["child_rc"]
+    tail = detail.get("tail", "")
     if rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):
         # ★(0.14.42 · clear 가드 v3) 단일 비행 건너뜀 — 0단계라 저장 지시·clear·quiescing 모두 0건이다(quiesce 해제 불필요).
         #   실패가 아니고 통지하지 않는다. held_noop 으로 종결해 레인을 잠그지 않는다 — 87(그 통보 뒤 사이클이 이미 끝남)이면 다음
@@ -1853,14 +1980,14 @@ def cmd_execute(args):
                               "관문 지금은 아님(송신 0건 · 사람과 대화 중이거나 판정이 서지 않음 — 데몬이 다시 본다)" if rc == GATE_HELD_RC else
                               "단일 비행 진행 중(송신 0건 · 다른 집행자의 사이클 진행 중 — 통보가 미해결이면 쿨다운 뒤 재집행)"),
                    "clear_sent": False, "structural": False, "fire_id": lease.get("fire_id"),
-                   "residual_window_secs": sink["residual"]})
+                   "residual_window_secs": detail.get("residual_window_secs")})
         ledger_append("cycle", "cycle-autopilot",
                       {"phase": HELD_PHASE, "id": nonce_for(cid), "role": role})
         return EXIT_OK
     if rc in HELD_RCS:
         # ★84는 quiesce-on 전, 85는 자식이 off 했지만 abort 와 같은 멱등 안전망을 둔다.
         release_quiesce(surface, cid, role, "held noop child rc=%d" % rc)
-        classification = held_classify(rc, tail)
+        classification = detail.get("classification") or held_classify(rc, tail)
         structural, keys_sent = classification["structural"], classification["keys_sent"]
         records, bad = read_ledger()
         # 이번 cycle 은 executor_exited 까지만 있어 미완결이다. 예측할 때만 제외하고,
@@ -1878,7 +2005,7 @@ def cmd_execute(args):
                    "reason": "비파괴 보류(clear 송신 0건 · 키 송신 %s)" % keys_sent,
                    "clear_sent": False, "structural": structural,
                    "alive_evidence": classification["alive_evidence"], "keys_sent": keys_sent,
-                   "residual_window_secs": sink["residual"],
+                   "residual_window_secs": detail.get("residual_window_secs"),
                    "held_streak": streak, "held_structural_streak": structural_streak,
                    "cooldown_secs": cooldown,
                    "retry_after_ts": retry_after_ts})
@@ -1914,12 +2041,6 @@ def cmd_execute(args):
                         % (predicted[0], actual[0]) if mismatch else ""),
                      task_key="autopilot-held")
         return EXIT_ERR
-    time.sleep(SETTLE_SECS)
-    with _StateLock():
-        st = load_state()
-        lease = st.get("lease") or {}
-    v = post_verify(role, cid, lease)
-    return EXIT_OK if v["verdict"] == SUCCESS_PHASE else EXIT_ERR
 
 
 def write_baseline(cycle_id, role, surface, files, started_at):
@@ -2035,7 +2156,15 @@ def _count_nonce(session_file, cycle_id):
         return 0
 
 
-def post_verify(role, cycle_id, lease, takeover=False):
+def _clear_report(v):
+    if v["verdict"] == "failed_preclear":
+        return "세션 불변"
+    if not (v["measurement_valid"] and v["session_changed"]):
+        return "세션 교체 여부 판정 불능"
+    return "세션 교체 · " + ("재주입 nonce 확인" if v["b_nonce"] else "재주입 미확인")
+
+
+def post_verify(role, cycle_id, lease, takeover=False, observe_only=False):
     start_ts = (lease or {}).get("fired_at") or (lease or {}).get("started_at") or 0.0
     pre = (lease or {}).get("pre") or {}
     files = (lease or {}).get("save_files") or []   # [R2-A] 단일 출처 — 재파생 금지
@@ -2058,6 +2187,8 @@ def post_verify(role, cycle_id, lease, takeover=False):
     if not files:
         v["save_files_missing"] = True
     v["save_mtimes"] = {os.path.basename(f): mtimes[f] for f in mtimes}
+    if observe_only:  # 중단 경로는 호출자가 failed 종결·통지한다. 중복 종결·주입 금지.
+        return v
 
     # ⓒ /clear 큐 걸림 — 재집행 금지, 복원 포인터만 멱등 선적재
     if not v["a_effective"] and (v.get("queue_depth") or 0) > 0:
@@ -2073,7 +2204,7 @@ def post_verify(role, cycle_id, lease, takeover=False):
     ledger_append("cycle", "cycle-autopilot",
                   {"phase": v["verdict"], "id": nonce_for(cycle_id), "role": role})
     if v["verdict"] != SUCCESS_PHASE:
-        reasons = [v.get("reason") or v["verdict"]]
+        reasons = [_clear_report(v), v.get("reason") or v["verdict"]]
         if v["stale_recovery"]:
             reasons.append("stale=%s" % ",".join(os.path.basename(x) for x in v["stale_recovery"]))
         escalate("[CYCLE-AUTOPILOT] cycle-%d %s 사후검증 %s(%s). 해제: "
@@ -2144,21 +2275,98 @@ def cmd_audit(args):
 
 
 # ── reset / status / bootstrap-verifier ───────────────────────────────
+def _repair_ledger():
+    """명시적 reset 에서만 복구. 정상 원장·판독 실패는 교체하지 않는다."""
+    import tempfile
+    os.makedirs(os.path.dirname(CYCLE_LOG), exist_ok=True)
+    with _ledger_lock(CYCLE_LOG):
+        try:
+            before = os.stat(CYCLE_LOG)
+        except FileNotFoundError:
+            return []
+        records, bad = read_ledger()
+        if bad < 0:
+            raise OSError("원장 판독 불가 — reset 중단")
+        if not bad:
+            return records
+        # 원본에 옆 이름을 먼저 준 뒤 원자 교체 — 중간 실패에도 원장이 사라지는 창 0.
+        backup = CYCLE_LOG + ".corrupt-%d" % time.time_ns()
+        tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(CYCLE_LOG), delete=False)
+        try:
+            with tmp:
+                for rec in records:
+                    tmp.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.link(CYCLE_LOG, backup)
+            # 구판은 옆 잠금을 모른다. 읽는 동안 본체에 추가된 줄을 덮지 않는다.
+            current = os.stat(CYCLE_LOG)
+            if (not os.path.samestat(before, current) or before.st_size != current.st_size
+                    or before.st_mtime_ns != current.st_mtime_ns):
+                raise OSError("복구 중 원장 변경 — 구판 종료 후 reset 재시도")
+            os.replace(tmp.name, CYCLE_LOG)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp.name)
+        print("손상 %d줄 — 원본 보존: %s" % (bad, backup), file=sys.stderr)
+        return records
+
+
 def cmd_reset(args):
-    now_ts = time.time()
     with _StateLock():
-        st = load_state()
-        lease = st.get("lease")
-        cleared = None
-        if isinstance(lease, dict) and (args.role is None or lease.get("role") == args.role):
-            cleared = lease
-            st.pop("lease", None)
+        # 손상된 state 를 바로 실행권 부재로 간주하면 살아 있는 집행자를 놓친다. 그러나 깨진 파일은 저절로
+        # 낫지 않으므로, 산 집행자가 있을 수 있는 동안(LEASE_TTL)만 거절하고 그 뒤에는 옆에 남겨 두고 새로 시작한다.
+        try:
+            with open(STATE_JSON, encoding="utf-8") as f:
+                st = json.load(f)
+            if not isinstance(st, dict):
+                raise ValueError("객체가 아님")
+        except FileNotFoundError:
+            st = {}
+        except ValueError as e:
+            _quarantine_state(e)
+            st = {}
+        lease, lstatus = lease_state(st, time.time())
+        cleared = lease if lease and lease.get("role") == args.role else None
+        # stale = 시한이 지난 실행권. 번호가 다른 프로세스에 다시 쓰였을 수 있어 pid 만으로 막지 않는다(tick 의 인계와 같은 잣대).
+        if cleared and lstatus == "corrupt":
+            _quarantine_state("실행권 pid/updated_at", st)
+        if cleared and lstatus == "live":
+            raise OSError("집행자 생존 — reset 중단")
+
+        records = _repair_ledger()
+        cid = ledger_view(records, args.role, 0)["incomplete_cycle"]
+        if (cleared or cid is not None) and count_cycle_agent() != 0:
+            raise OSError("cycle-agent 생존 또는 확인 불능 — reset 중단")
+
+        now_ts = time.time()
+        if cid is not None:
+            # reset 자체는 종결이 아니다. 같은 발화를 재집행하지 않도록 failed 로 짝짓는다.
+            owner = cleared if cleared and cleared.get("cycle_id") == cid else {}
+            fire_id = owner.get("fire_id")
+            # armed 줄과 lease 가 없어도 구판 fired 의 --fire 는 집행 증거다.
+            if not fire_id:
+                for r in records:
+                    if (r.get("role"), r.get("cycle_id"), r.get("phase")) != (args.role, cid, "fired"):
+                        continue
+                    detail = r.get("detail")
+                    argv = detail.get("argv") if isinstance(detail, dict) else None
+                    if isinstance(argv, list) and "--fire" in argv[:-1]:
+                        fire_id = argv[argv.index("--fire") + 1]
+                        break
+            log_append({"ts": now_ts, "cycle_id": cid, "phase": "failed",
+                        "role": args.role, "surface": owner.get("surface"),
+                        "detail": {"reason": "reset: " + args.reason, "fire_id": fire_id}})
+            # 시계 해상도가 낮아도 기존 게이트의 reset_ts > last_ts 를 지킨다.
+            now_ts = max(time.time(), now_ts + 1e-6)
+        log_append({"ts": now_ts, "cycle_id": (cleared or {}).get("cycle_id"), "phase": "reset",
+                    "role": args.role, "surface": (cleared or {}).get("surface"),
+                    "detail": {"reason": args.reason, "cleared_lease": bool(cleared),
+                               "cleared_phase": (cleared or {}).get("phase"),
+                               "by": os.environ.get("USER") or "?"}})
+        if cleared:
+            st.pop("lease")
             save_state(st)
-    log_append({"ts": now_ts, "cycle_id": (cleared or {}).get("cycle_id"), "phase": "reset",
-                "role": args.role, "surface": (cleared or {}).get("surface"),
-                "detail": {"reason": args.reason, "cleared_lease": bool(cleared),
-                           "cleared_phase": (cleared or {}).get("phase"),
-                           "by": os.environ.get("USER") or "?"}})
     print(json.dumps({"result": "reset", "role": args.role, "cleared_lease": bool(cleared),
                       "reason": args.reason}, ensure_ascii=False))
     return EXIT_OK
@@ -2168,7 +2376,7 @@ def cmd_status(args):
     now_ts = time.time()
     killed, kreason = kill_switch()
     status = fetch_status()
-    records, bad = read_ledger()
+    records, bad = _ledger_snapshot()
     with _StateLock():
         st = load_state()
     lease, lstatus = lease_state(st, now_ts)
@@ -2268,30 +2476,10 @@ def bootstrap_attempts_within(records, now_ts, window=BOOTSTRAP_BACKOFF_WINDOW):
     return n
 
 
-class _BootstrapLock(object):
-    """[C2-⑤] bootstrap 판정→생성 구간 직렬화 — preflight --fix × watchdog 동시 기동 경합 차단.
-
-    _StateLock 동형(flock — Windows 는 상단 shim 의 msvcrt 바이트락으로 접힘) · 락 파일만
-    분리한다(STATE_DIR/bootstrap.lock): bootstrap 은 status 조회~pane 생성까지 수 초를
-    점유하므로 state.json 락을 쓰면 tick 의 lease 경로를 그 시간만큼 막는다.
-    """
-
-    def __init__(self):
-        self.fd = None
-
-    def __enter__(self):
-        _ensure_state_dir()
-        self.fd = os.open(os.path.join(STATE_DIR, "bootstrap.lock"),
-                          os.O_RDWR | os.O_CREAT, 0o644)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *a):
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self.fd)
-        return False
+def _BootstrapLock():
+    """[C2-⑤] bootstrap 판정→생성은 lease 와 별도 잠금으로 직렬화한다."""
+    _ensure_state_dir()
+    return _file_lock(os.path.join(STATE_DIR, "bootstrap.lock"))
 
 
 def cmd_bootstrap_verifier(args):
@@ -4020,6 +4208,9 @@ def main(argv=None):
     if args.cmd not in table:
         ap.print_help()
         return EXIT_ERR
+    if args.cmd != "self-test" and _department_socket():
+        print(json.dumps({"result": "skip", "reason": "부서 데몬은 자동 순환 제외"}, ensure_ascii=False))
+        return EXIT_OK if args.cmd in ("tick", "bootstrap-verifier") else EXIT_GATE
     try:
         return table[args.cmd](args)
     except Exception as e:  # noqa: BLE001 — 최상위는 항상 코드로 답한다

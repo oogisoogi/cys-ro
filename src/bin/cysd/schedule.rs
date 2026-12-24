@@ -933,10 +933,15 @@ pub fn ensure_builtin_jobs_at(path: &std::path::Path) {
     ensure_builtin_jobs_locked(path);
 }
 
+/// schedule.json 판독은 CLI 와 같이 선두 UTF-8 BOM 한 개만 벗긴다.
+fn parse_schedule(content: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str(cys::strip_utf8_bom(content))
+}
+
 /// 잠금을 **이미 쥔** 호출자용 본체(손상 격리 직후 같은 틱의 복구가 여기로 온다).
 fn ensure_builtin_jobs_locked(path: &std::path::Path) {
     let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(c) => match serde_json::from_str(&c) {
+        Ok(c) => match parse_schedule(&c) {
             Ok(v) => v,
             Err(e) => {
                 // 손상 — 무접촉(사용자 잡 보존 우선). load_jobs 가 격리+loud 신호를 낸다.
@@ -1078,7 +1083,7 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
     };
     // 존재하나 파싱 불가 = 데이터 손상. 조용히 빈 스케줄로 대체하면 24/365 데몬의 전 하트비트가
     // 신호 0으로 소실된다(헌장 복원 불변식 모순). 손상본을 격리하고 loud 신호를 남긴다.
-    let mut root: serde_json::Value = match serde_json::from_str(&content) {
+    let mut root: serde_json::Value = match parse_schedule(&content) {
         Ok(v) => v,
         Err(e) => {
             if lock.is_none() {
@@ -1097,7 +1102,7 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
             ensure_builtin_jobs_locked(path);
             return match std::fs::read_to_string(path)
                 .ok()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                .and_then(|c| parse_schedule(&c).ok())
             {
                 Some(v) => jobs_of(&v),
                 None => Vec::new(),
@@ -1741,7 +1746,7 @@ fn remove_job_from_file_at(path: &std::path::Path, job_id: &str) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&content) else {
+    let Ok(mut root) = parse_schedule(&content) else {
         return;
     };
     let before = root.clone();
@@ -1775,7 +1780,7 @@ fn requeue_oneshot_after_frozen_at(daemon: &Arc<Daemon>, path: &std::path::Path,
         // ★⑰ 판독 실패 = 쓰기 금지 — 부재만 빈 스케줄이다. 원작자 원판은 읽기·파싱 실패를 `{"jobs":[]}` 로 접고
         //   원샷 1개만 얹어 덮어써서, 손상본(BOM 한 글자 등)이면 기존 일정이 전멸했다(⑰ 의 그 사고 형상).
         let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-            Ok(c) => serde_json::from_str(&c).ok()?,
+            Ok(c) => parse_schedule(&c).ok()?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"jobs": []}),
             Err(_) => return None,
         };
@@ -2066,7 +2071,7 @@ fn text_command_note_detail(id: &str, kind: &str) -> String {
 
 fn read_schedule_jobs_raw(path: &std::path::Path) -> Option<Vec<serde_json::Value>> {
     let content = std::fs::read_to_string(path).ok()?;
-    let root: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let root = parse_schedule(&content).ok()?;
     root.get("jobs")?.as_array().cloned()
 }
 
@@ -4943,6 +4948,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TICKET=cx-cysr-fix-f3-1224 — 두 예약을 데몬과 갱신 검사가 같은 파일에서 읽는다.
+    #[test]
+    fn cx_cysr_f3_department_bom_matches_update_facts() {
+        use cys::update::sched::{schedule_facts_for, schedule_files};
+        let dir = sched_dir("f3-bom");
+        let pack = dir.join("pack");
+        let dept = dir.join("pack-dept-a");
+        let now = chrono::Local::now();
+        for (folder, prefix, id, bulk) in [(&pack, "", "hq", false), (&dept, "\u{feff}", "dept", true)] {
+            std::fs::create_dir_all(folder).unwrap();
+            let job = serde_json::json!({"id":id,"action":"push","at":now.timestamp()+600,
+                                         "text":"hello","bulk":bulk,"publish":!bulk});
+            let body = format!("{prefix}{}", serde_json::json!({"jobs":[job]}));
+            let path = folder.join("schedule.json");
+            std::fs::write(&path, &body).unwrap();
+            let jobs = load_jobs_at(&path, LoadMode::HotReload);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, id);
+            assert_eq!((jobs[0].bulk, jobs[0].publish), (Some(bulk), Some(!bulk)));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+        let files = schedule_files(&pack);
+        assert_eq!(files.len(), 2);
+        for relax in [true, false] {
+            let facts = schedule_facts_for(&files, now, relax).unwrap();
+            assert!(facts.bulk_within_48h && facts.publish_within_48h && facts.nonbulk_within_60m);
+            assert_eq!(facts.unflagged_jobs, 0);
+        }
+        std::fs::write(&files[1], "\u{feff}\u{feff}{\"jobs\":[]}").unwrap();
+        assert_eq!(schedule_facts_for(&files, now, true), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 수리보다 먼저 읽어도 예약과 값 안의 BOM 을 지킨다.
+    #[test]
+    fn cx_cysr_b3_hot_reload_keeps_bom_crlf_job() {
+        let dir = sched_dir("b3-bom");
+        let path = dir.join("schedule.json");
+        let body = "\u{feff}{\r\n\"jobs\":[{\"id\":\"mine\",\"action\":\"push\",\"at\":1,\"text\":\"a\u{feff}b\"}]\r\n}";
+        std::fs::write(&path, body).unwrap();
+        let jobs = load_jobs_at(&path, LoadMode::HotReload);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "mine");
+        assert_eq!(jobs[0].text.as_deref(), Some("a\u{feff}b"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert!(!std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains(".corrupt-")));
+        assert_eq!(read_schedule_jobs_raw(&path).unwrap()[0]["id"], "mine");
+        remove_job_from_file_at(&path, "mine");
+        assert!(read_schedule_jobs_raw(&path).unwrap().is_empty());
+        std::fs::write(&path, body).unwrap();
+        ensure_builtin_jobs_at(&path);
+        let jobs = load_jobs_at(&path, LoadMode::ReadOnly);
+        assert!(jobs.len() > 1 && jobs.iter().any(|j| j.id == "mine"));
+        for prefix in ["\u{feff}", " "] {
+            std::fs::write(&path, format!("{prefix}{body}")).unwrap();
+            assert!(load_jobs_at(&path, LoadMode::ReadOnly).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ★(성찰 A11 ⓒ) 손상 격리 뒤 **같은 틱에서** builtin 이 복구된다 — 종전에는 재기동까지 전
     /// builtin(phoenix·learn·cycle·formation·promote) 이 침묵했다. 읽기 전용 로더는 격리하지 않는다.
     #[test]
@@ -5158,7 +5225,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ⑰ 판독·파싱 불가 파일은 원샷 제거가 한 바이트도 바꾸지 않는다(BOM · 잘린 JSON).
+    /// ⑰ 판독·파싱 불가 파일은 원샷 제거가 한 바이트도 바꾸지 않는다(이중 BOM · 잘린 JSON).
     #[test]
     fn oneshot_removal_leaves_unreadable_schedule_byte_identical() {
         let dir = std::env::temp_dir().join(format!(
@@ -5169,7 +5236,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("schedule.json");
         for bytes in [
-            &b"\xEF\xBB\xBF{\"jobs\":[{\"id\":\"once1\",\"at\":1}]}"[..],
+            &b"\xEF\xBB\xBF\xEF\xBB\xBF{\"jobs\":[{\"id\":\"once1\",\"at\":1}]}"[..],
             &b"{\"jobs\":[{\"id\":\"once1\""[..],
         ] {
             std::fs::write(&p, bytes).unwrap();

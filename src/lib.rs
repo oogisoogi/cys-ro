@@ -2535,6 +2535,24 @@ pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// cwd가 **"아무도 말해 주지 않은 값"(홈·빈 값)** 인가 — 순수 함수(진리표 테스트 가능).
+///
+/// ★왜 필요한가(2R codex #2): `restore --cwd`는 저장 엔트리의 cwd를 **전부** 이겼다. 그래서
+/// 홈에 굳은 좌석 하나를 고치려고 override를 실으면, 자기 워크트리에 제대로 사는 다른 죽은
+/// 좌석까지 master 폴더로 **이주**했다. 이 술어가 "고쳐야 할 값"과 "지켜야 할 값"을 가른다.
+/// 팩 쪽 같은 술어 = `javis_phoenix.py::home_like` (두 곳이 같은 규칙을 말해야 한다).
+pub fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
+    let norm = |p: &str| {
+        let t = p.trim().trim_end_matches(['/', '\\']);
+        if cfg!(windows) { t.to_ascii_lowercase().replace('\\', "/") } else { t.to_string() }
+    };
+    let c = norm(cwd);
+    c.is_empty() || c == norm(home)
+}
+
+/// system.topology.saved 조회 때만 붙이는 데몬 기본 계정. 좌석에 기록된 계정과 구별한다.
+pub const DAEMON_DEFAULT_CONFIG_DIR: &str = "daemon_default_config_dir";
+
 /// ★D-mac-1(1.1.9 · TICKET=cysr-119-defects): topology(·phoenix 명부) 엔트리 → 부활 때 쓸 계정 프로필 dir.
 ///
 /// 우선순위 = `seat_profile`(데몬이 **관측한** 좌석 transcript 경로의 프로필 폴더 · `<프로필>/projects/…`) →

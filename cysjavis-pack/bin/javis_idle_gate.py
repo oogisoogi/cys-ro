@@ -186,6 +186,73 @@ def win_idle_secs(user32=None, kernel32=None):
         return None
 
 
+# 화면 켜 두기를 회의·영상으로 치는 한도. 늘 켜 두는 컴퓨터(caffeinate -d · 켜 두기 앱)에서 조작이 영영 미뤄지지 않게,
+#   이보다 오래 잡혀 있거나 이보다 오래 손을 안 댔으면 회의가 아니라 「늘 켜 두기」 로 본다(12-24 실물: caffeinate -d 가 63시간째).
+SCREEN_HOLD_MAX_SECS = 4 * 3600
+
+
+def _mac_screen_hold():
+    # 빠른 사용자 전환 때 뒤 세션의 잠금은 제외한다.
+    users = _run(["/usr/sbin/ioreg", "-d", "1", "-k", "IOConsoleUsers"]) or ""
+    for session in re.findall(r"\{[^{}]*\}", users):
+        if re.search(r'"CGSSessionScreenIsLocked"\s*=\s*(?:Yes|1)\b', session) and not re.search(
+                r'"kCGSSessionOnConsoleKey"\s*=\s*(?:No|0)\b', session):
+            return "screen_locked"
+
+    assertions = _run(["/usr/bin/pmset", "-g", "assertions"]) or ""
+    # 시스템 잠자기(-i)는 화면 붙잡기가 아니다. 소유자 칸만 본다(설명에 든 앱 이름 무시).
+    # caffeinate 는 화면을 보는 앱이 아니라 켜 두는 명령이라 뺀다. 소유자나 시간을 못 읽은 줄은 「못 쟀음」 = 종전 판정.
+    for name, h, m, s in re.findall(
+            r"(?m)^\s*pid\s+\d+\(([^)]+)\):\s*\[[^\]]*\]\s+(\d+):(\d\d):(\d\d)\s+PreventUserIdleDisplaySleep\b", assertions):
+        if name not in ("cys", "cysd", "cysr", "caffeinate") and int(h) * 3600 + int(m) * 60 + int(s) < SCREEN_HOLD_MAX_SECS:
+            return "display_sleep"
+    return None
+
+
+def _win_screen_hold():
+    # 현재 세션 WTSInfoEx(Level 1) 앞부분. Win 8 이상 SessionFlags 0 = 잠김, 1 = 풀림.
+    try:
+        import ctypes
+    except ImportError:
+        return None
+    try:
+        wts = ctypes.windll.wtsapi32
+        buf, size = ctypes.c_void_p(), ctypes.c_uint32()
+        if wts.WTSQuerySessionInformationW(None, -1, 25, ctypes.byref(buf), ctypes.byref(size)):
+            try:
+                # Level 뒤 8바이트 정렬된 Data = SessionId, SessionState, SessionFlags, …
+                if buf.value and size.value >= 20:
+                    info = (ctypes.c_uint32 * 5).from_address(buf.value)
+                    if info[0] == 1 and info[4] == 0:
+                        return "screen_locked"
+            finally:
+                wts.WTSFreeMemory(buf)
+    except Exception:
+        pass
+    try:
+        # SystemExecutionState(16) 합계에서 ES_DISPLAY_REQUIRED 만. 시스템 절전 방지는 제외.
+        state = ctypes.c_uint32()
+        if ctypes.windll.powrprof.CallNtPowerInformation(16, None, 0, ctypes.byref(state), 4) == 0:
+            if state.value & 2:
+                return "display_sleep"
+    except Exception:
+        pass
+    return None
+
+
+def _screen_hold():
+    """추가 관측은 확인된 때만 미룬다. 못 읽으면 기존 입력 유휴 판정 그대로."""
+    if _fake_path():
+        return None
+    hold = {"darwin": _mac_screen_hold, "win": _win_screen_hold}.get(platform(), lambda: None)()
+    if hold == "display_sleep":
+        # 윈도우는 누가 언제부터 잡았는지 알 수 없다 → 손을 뗀 시간으로 가른다(맥도 같은 잣대).
+        idle = idle_secs()
+        if idle is not None and idle >= SCREEN_HOLD_MAX_SECS:
+            return None
+    return hold
+
+
 def idle_secs():
     """지금 유휴 초 · 못 읽으면 None(= 쉬고 있다고 치지 않는다)."""
     if _fake_path():
@@ -525,6 +592,9 @@ def cmd_wait(a):
         if not go:
             break
         front = front_app()                     # 준비(맨 앞 앱 기록 · 알림)는 go 판정 뒤 — 끝나고 잠금 안에서 다시 확인한다
+        hold = _screen_hold()
+        if hold:
+            return _deferred(a.task, hold, mono() - start, idle)
         if notified is None:
             notified = notify(say)
         with locked():
@@ -591,12 +661,15 @@ def cmd_check(a):
     paused = late = False
     idle = None
     for attempt in range(MAX_ATTEMPTS):
+        hold = _screen_hold()
         with locked():
             s, err = _owned(a)
             if err is not None:
                 return err
             _touch_seen(s)
             task = s.get("task") or ""
+            if hold:
+                break
             seconds = a.seconds if a.seconds is not None else float(s.get("seconds", DEFAULT_SECONDS))
             need = max(seconds, float(s.get("step_quiet", 0) or 0))   # 앱별 쉼이 더 길면 그만큼 기다린다(codex 3R)
             if attempt == 0:
@@ -628,7 +701,7 @@ def cmd_check(a):
         go, idle, _w, hi, raw = wait_quiet(need, max(0.0, deadline - mono()), hi, raw)
         if not go:
             break
-    reason = "deadline" if late else ("idle_unknown" if idle is None else "user_active")
+    reason = hold or ("deadline" if late else ("idle_unknown" if idle is None else "user_active"))
     return _deferred(task, reason, mono() - start, idle, sid=a.sid)
 
 
@@ -640,6 +713,7 @@ def cmd_end(a):
     restored, why = None, None
     if a.restore:
         cur = front_app() if s.get("front") else None   # 앱 조회를 먼저 끝내고 — 복귀 직전에 입력·소유권을 다시 본다(codex 2R)
+        hold = _screen_hold() if s.get("front") else None
         with locked():
             s2, err = _owned(a)
             if err is not None:
@@ -647,6 +721,8 @@ def cmd_end(a):
             hit, _hi, _raw = touched(s2)
             if not s2.get("front"):
                 restored, why = False, "no_front"
+            elif hold:
+                restored, why = False, hold
             elif hit:
                 restored, why = False, "user_active"   # 복귀도 입력 조작 — 사용자가 손을 댔으면 끌어오지 않는다
             elif cur == s2["front"]:

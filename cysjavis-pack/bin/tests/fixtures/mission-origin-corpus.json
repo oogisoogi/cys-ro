@@ -1175,6 +1175,36 @@
  ],
  "mission_extract": [
   {
+   "name": "ME-ack-thanks-period",
+   "text": "감사합니다.",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-greeting-bang",
+   "text": "안녕하세요!",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-punctuation-only",
+   "text": "...！！~，",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-question",
+   "text": "네?",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-with-instruction",
+   "text": "네, 진행해.",
+   "expect": {"mission": "네, 진행해."}
+  },
+  {
+   "name": "ME-ack-then-instruction",
+   "text": " O K ~！ 감사합니다... 점검해줘!",
+   "expect": {"mission": "점검해줘!"}
+  },
+  {
    "name": "ME-decl-only",
    "text": "너는 마스터이다.",
    "expect": {

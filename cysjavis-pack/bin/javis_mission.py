@@ -177,6 +177,7 @@ import os
 import re
 import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
+import tempfile
 import time
 import unicodedata
 
@@ -1729,7 +1730,9 @@ def extract_mission(prompt, detect):
         if detect.QUESTION.search(c):
             dropped.append(("질의·인용절", c))
             continue
-        if _WS.sub("", c).lower() in ACK_CLAUSES:
+        # 질의 판정 뒤 비교용으로만 끝 부호를 뗀다. 부호뿐인 절은 버리고 지시문은 그대로 둔다.
+        ack = _WS.sub("", c).lower().rstrip(detect.CLAUSE_BOUNDARY + "~～,，、:：")
+        if not ack or ack in ACK_CLAUSES:
             dropped.append(("ack절", c))
             continue
         kept.append(c)
@@ -1755,11 +1758,11 @@ def read_ledger():
     #   원인은 어디에도 드러나지 않는다. 존재하는데 파일이 아니면 손상이다.
     if os.path.exists(p) and not os.path.isfile(p):
         return None, "대장 자리가 파일이 아니다(디렉터리 등 — 손상): %s" % p
-    if not os.path.exists(p):
-        return None, None                       # 부재 = 정상(임무 없음) — 오류 아님
     try:
         with open(p, "rb") as f:
-            rec = json.loads(f.read().decode("utf-8", "replace"))
+            rec = json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None, None                       # 부재 = 정상(임무 없음) — 오류 아님
     except Exception as e:
         return None, "대장 판독 실패(%s): %s" % (e, p)
     if not isinstance(rec, dict):
@@ -1767,7 +1770,54 @@ def read_ledger():
     return rec, None
 
 
-def write_ledger(mission, source, reason, prompt=None, ledger_status=None):
+HOOK_PAIR_SECS = 45  # Rust 기록 → 같은 훅의 파이썬 기록까지
+
+
+def _keep_hook_identity(rec, session_id):
+    """같은 훅의 Rust 기록만 이어 쓴다. 역할은 데몬이 판정한 값만 쓴다."""
+    mission = rec["mission"]
+    if (not mission or not rec["surface"].strip() or rec["boot_epoch"] is None
+            or not isinstance(session_id, str) or not session_id.strip()
+            or rec["ledger_status"] != LEDGER_OK):
+        return
+    prev, _ = read_ledger()
+    if not prev or prev.get("carry_hold") is not None:
+        return
+    for k in ("schema", "surface", "boot_epoch", "source", "mission", "prompt_chars", "ledger_status"):
+        if prev.get(k) != rec[k]:
+            return
+    ts, role = prev.get("ts_epoch"), prev.get("role")
+    # 바쁜 컴퓨터에서는 같은 훅의 두 기록이 10초 넘게 벌어진다. 물려받는 것은 같은 대화의 번호와 역할뿐이라(아래 대조)
+    #   잘린 긴 임무여도 뒷부분과 무관하다. 과거 대장·미래 시각·빈 칸은 물려받지 않는다.
+    if (type(ts) in (int, float) and rec["ts_epoch"] - HOOK_PAIR_SECS <= ts <= rec["ts_epoch"]
+            and isinstance(role, str) and role.strip()
+            and session_id.strip().isascii() and prev.get("conversation") == session_id.strip().lower()):
+        rec["conversation"] = prev["conversation"]
+        rec["role"] = role
+
+
+def _replace_ledger(p, rec, expected):
+    """같은 레인의 작성자마다 별도 임시 파일. 병합·기계 알림은 읽었던 대장에만 쓴다."""
+    d = os.path.dirname(os.path.abspath(p))
+    os.makedirs(d, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=d, prefix=".mission-", delete=False)
+    try:
+        with tmp:
+            tmp.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
+        # Rust 훅도 교체하므로 Python 전용 락으로는 부족하다. 대조와 교체 자체는 원자적이지 않다.
+        if expected is not ...:
+            current, err = read_ledger()
+            if err or current != expected:
+                return False
+        os.replace(tmp.name, p)
+        return True
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
+def write_ledger(mission, source, reason, prompt=None, ledger_status=None, session_id=None,
+                 expected=...):
     p = ledger_path()
     if not p:
         return None
@@ -1795,14 +1845,11 @@ def write_ledger(mission, source, reason, prompt=None, ledger_status=None):
     }
     if prompt is not None:
         rec["prompt_chars"] = len(prompt)
+        if source in ("prompt", "declaration_residual"):
+            _keep_hook_identity(rec, session_id)
     try:
-        d = os.path.dirname(p)
-        if d and not os.path.isdir(d):
-            os.makedirs(d)
-        tmp = p + ".tmp"
-        with open(tmp, "wb") as f:              # 원자 교체(부분쓰기 판독 방지)
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
-        os.replace(tmp, p)
+        if not _replace_ledger(p, rec, expected):
+            return None
     except Exception as e:
         _fail_closed("대장 쓰기 실패(%s): %s" % (e, p))
         return None
@@ -1958,7 +2005,7 @@ def _stderr_anomalies():
         sys.stderr.write("[mission] %s\n" % anomaly_line(a))
 
 
-def _persist_anomalies(ledger_status=None):
+def _persist_anomalies(ledger_status=None, _retry=True):
     """★관측된 이상징후를 **대장에 영속**한다 — 판정 필드는 한 글자도 바꾸지 않는다.
 
     ## 왜 필요한가 (R5 — 흔적이 실제로 남는지 확인하지 않으면 감사 층은 자기위안이다)
@@ -2000,6 +2047,7 @@ def _persist_anomalies(ledger_status=None):
     rec, err = read_ledger()
     if err:
         return None                              # 손상 대장은 건드리지 않는다(원인 보존)
+    expected = rec
     if rec is None:
         epoch, _why = daemon_epoch()
         rec = {"schema": SCHEMA_VERSION, "mission": None, "source": "anomaly_only",
@@ -2018,15 +2066,11 @@ def _persist_anomalies(ledger_status=None):
             continue
         seen.add(key)
         merged.append(item)
-    rec["anomalies"] = merged[-ANOMALY_KEEP:]
+    rec = dict(rec, anomalies=merged[-ANOMALY_KEEP:])
     try:
-        d = os.path.dirname(p)
-        if d and not os.path.isdir(d):
-            os.makedirs(d)
-        tmp = p + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
-        os.replace(tmp, p)
+        if not _replace_ledger(p, rec, expected):
+            # 대기 중 새 임무가 들어왔으면 그 대장에 한 번만 다시 병합한다.
+            return _persist_anomalies(ledger_status, _retry=False) if _retry else None
     except Exception as e:
         _fail_closed("이상징후 영속 실패(%s): %s" % (e, p))
         return None
@@ -2044,11 +2088,13 @@ def _record_harness_verdict(reason, prompt, ledger_status):
       만료·세션 불일치는 `gate()` 가 별도로 판정하므로 여기서 손댈 이유가 없다.
     """
     rec, _bad = read_ledger()
+    if _bad:
+        return None
     if isinstance(rec, dict) and rec.get("mission"):
         _persist_anomalies(ledger_status)
         return None
     return write_ledger(None, "harness_notification", reason, prompt,
-                        ledger_status=ledger_status)
+                        ledger_status=ledger_status, expected=rec)
 
 
 def _record_boot_command_verdict(reason, prompt, ledger_status):
@@ -2056,15 +2102,17 @@ def _record_boot_command_verdict(reason, prompt, ledger_status):
 
     진행 중 오너 임무는 **덮지 않는다**(반대 방향 사고 차단 — 같은 함수의 불변식)."""
     rec, _bad = read_ledger()
+    if _bad:
+        return None
     if isinstance(rec, dict) and rec.get("mission"):
         _persist_anomalies(ledger_status)
         return None
     return write_ledger(None, "boot_command", reason, prompt,
-                        ledger_status=ledger_status)
+                        ledger_status=ledger_status, expected=rec)
 
 
 def _read_hook_stdin():
-    """stdin(UserPromptSubmit hook JSON)을 **정확히 1회** 판독 → (ok, prompt, err).
+    """stdin(UserPromptSubmit hook JSON)을 **정확히 1회** 판독 → (ok, prompt, err, session_id).
 
     ★P0-5 배치 왕복의 성립 조건: `cmd_record` 와 `cmd_machine_origin` 은 각각 stdin 전량을
       읽으므로, 한 프로세스 안에서 cmd_* 래퍼를 연쇄 호출하면 두 번째 읽기가 빈 값이 되어
@@ -2080,9 +2128,9 @@ def _read_hook_stdin():
         payload = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
         obj = json.loads(payload)
         prompt = obj.get("prompt", "") if isinstance(obj, dict) else ""
-        return True, prompt, ""
+        return True, prompt, "", obj.get("session_id") if isinstance(obj, dict) else None
     except Exception as e:
-        return False, "", "%s" % e
+        return False, "", "%s" % e, None
 
 
 def cmd_record(argv):
@@ -2121,7 +2169,7 @@ def _record_step(parsed):
     detect = _detect_mod()
     if detect is None:
         return EXIT_UNREADABLE
-    ok, prompt, err = parsed
+    ok, prompt, err, session_id = parsed
     if not ok:
         _fail_closed("hook JSON 파싱 실패(%s) — 대장 무변경" % err)
         return EXIT_UNREADABLE
@@ -2178,12 +2226,13 @@ def _record_step(parsed):
     if v.get("fire"):
         # 선언 = 세션 재개장. 잔여문이 없으면 **명시적으로 mission=null 을 박아** 직전 세션의
         # 임무가 새 부팅으로 새어 들어오지 않게 한다(사고의 '이전 세션 잔무' 경로 차단).
-        write_ledger(mission, "declaration_residual", reason, prompt, ledger_status=lstatus)
+        write_ledger(mission, "declaration_residual", reason, prompt, ledger_status=lstatus,
+                     session_id=session_id)
         _stderr_anomalies()
         return gate()[0]
     # 비선언 프롬프트 = **상향만**: 있던 임무를 지우지 않는다.
     if mission:
-        write_ledger(mission, "prompt", reason, prompt, ledger_status=lstatus)   # 흔적 동반 기록
+        write_ledger(mission, "prompt", reason, prompt, ledger_status=lstatus, session_id=session_id)
     else:
         _persist_anomalies(lstatus)   # 대장을 안 쓰는 경로에서도 흔적은 남긴다(위 영속 절 참조)
     _stderr_anomalies()
@@ -2396,7 +2445,7 @@ def _machine_origin_step(parsed):
     ★층0(harness) 미배선이 계약이다(R3-P05-1): 층0 은 record 전용 배제 축이고, 여기는
       층1(배달 원장 해시)·층2(push 라벨)만 본다 — 배치화가 두 판정의 규칙을 섞으면 안 된다.
     """
-    ok, prompt, err = parsed
+    ok, prompt, err, _ = parsed
     if not ok:
         _fail_closed("hook JSON 파싱 실패(%s) — machine-origin 판정 불가" % err)
         return EXIT_UNREADABLE, "unknown"

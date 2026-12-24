@@ -639,15 +639,20 @@ DEFAULT_STATE_DIR = "~/.local/state/cys"
 #   파일이 아니라 glob 무매치 → depts 0(종전 동일) · 호출은 list argv(shell 0).
 NODES_HARD_DEFAULT = 18   # STEP A 정적 floor(구 12) — depts 0~1일 때도 이 완화는 유지
 NODES_HARD_BASE = 12      # STEP B 동적 base — 12 + Σ좌석 이 floor 18 을 넘으면 그 값이 hard
+NEW_DEPT_MIN_MIB = 256    # 새 부서만 — 8GiB 의 1/32 미만까지 빠듯할 때만 거부
 DEPT_SOCKET_GLOB = "~/.local/state/cys-dept-*/cys.sock"
 DEPT_STATUS_TIMEOUT = 5   # 부서 데몬 응답 대기(초) — 초과 = 그 부서 dept(<이름>) 오류(계상 제외)
 LEDGER_TIMEOUT = 5        # ★A3-b: `cys ps` 원장 조회 대기(초) — 초과 = 원장 신뢰 불가(패턴 폴백)
 
 
+def _dept_socket_files():
+    return glob.glob(DEPT_SOCKET_GLOB.replace("~", glob.escape(os.path.expanduser("~")), 1))
+
+
 def _active_dept_count():
     """호환 래퍼 — 부서 소켓(cys-dept-*/cys.sock) 파일 존재 개수(구 '활성 부서' 정의).
     ★A3 이후 measure() 는 이 값을 쓰지 않는다(활성 = 데몬 응답 · _dept_roster). 외부 호출자 보존용."""
-    return len(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB)))
+    return len(_dept_socket_files())
 
 
 SOCKET_PROBE_TIMEOUT = 0.3   # ★A3-c: 리스너 유무만 보는 연결 프로브(로컬 unix 소켓 · 밀리초 단위)
@@ -703,7 +708,7 @@ def _dept_sockets(windows=None):
     (CYS_DEPTS_JSON · 기본 ~/.cys/depts.json)의 socket 값으로 묻는다. 판정은 종전처럼 `cys status` 왕복이 한다."""
     if not (os.name == "nt" if windows is None else windows):
         out = []
-        for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+        for sock in sorted(_dept_socket_files()):
             name = os.path.basename(os.path.dirname(sock))
             if name.startswith("cys-dept-"):
                 name = name[len("cys-dept-"):]
@@ -2209,6 +2214,55 @@ def _boot_elapsed(override=None, started_at_by_sock=None, now=None):
     return elapsed, "mtime_fallback"
 
 
+def _available_mib():
+    """남은 물리 메모리 근삿값. 0 은 실측값이고 못 잰 값은 None 이다."""
+    try:
+        import ctypes
+        if _is_windows_host():
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                            ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                            ("rest", ctypes.c_uint64 * 5)]
+
+            s = MEMORYSTATUSEX()
+            s.dwLength = ctypes.sizeof(s)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return None
+            if s.ullTotalPhys and s.ullAvailPhys <= s.ullTotalPhys:
+                return s.ullAvailPhys >> 20
+        elif sys.platform == "darwin":
+            # free 만 세면 파일 캐시가 찬 맥을 막는다. 회수 후보인 inactive 도 포함하되
+            # 이와 겹치는 File-backed pages·purgeable 은 따로 더하지 않는다.
+            lib = ctypes.CDLL(None)  # 이미 올라온 libSystem · 별도 명령 없이 vm_stat 과 같은 통계
+            task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
+            pages = (ctypes.c_uint32 * 15)()  # HOST_VM_INFO(2) · free, active, inactive, wired, …
+            count = ctypes.c_uint32(len(pages))
+            host = lib.mach_host_self()
+            try:
+                rc = lib.host_statistics(host, 2, pages, ctypes.byref(count))
+                size = os.sysconf("SC_PAGE_SIZE")
+                if rc == 0 and count.value >= 3 and size > 0:
+                    return (pages[0] + pages[2]) * size >> 20
+            finally:
+                lib.mach_port_deallocate(task, host)
+    except Exception:  # ctypes 부재·명령 실패·불완전한 출력도 기존 판정에 무접촉
+        pass
+    return None
+
+
+def _memory_check(value):
+    c = {"metric": "available_mib", "value": value, "soft": None, "hard": NEW_DEPT_MIN_MIB,
+         "level": "unavailable" if value is None else ("hard" if value < NEW_DEPT_MIN_MIB else "ok")}
+    if value is None:
+        c["reason"] = "남은 메모리 못 쟀음"
+    return c
+
+
+def new_dept_memory():
+    """새 부서 전용 빠른 검사 — 부서 목록·데몬 응답을 기다리지 않는다."""
+    return _memory_check(_available_mib())
+
+
 def measure(a):
     # 측정 실패는 0으로 조용히 넘기지 않고 measure_errors로 신호(P-ORCH-1) — 소비자(evaluate)가
     # 최소 soft로 격상해 '측정 실패=조용한 allow'를 차단한다.
@@ -2426,6 +2480,9 @@ def measure(a):
     #   (test_resource_gate_product_cpu 3a)이라 빈 키를 늘 넣으면 맥·리눅스 출력이 바뀐다.
     if substituted:
         _m["measure_substituted"] = substituted
+    # 편성(결원 복구)도 --formation-size 를 쓴다. 부서 생성 요청의 자식에서만 더 잰다.
+    if os.environ.get("CYS_GATE_NEW_DEPT") == "1":
+        _m["available_mib"] = _available_mib()
     return _m
 
 
@@ -2547,6 +2604,8 @@ def evaluate(m, a):
 
     add("servers", m["servers"], a.servers_soft, a.servers_hard)
     add("nodes", m["nodes"], a.nodes_soft, m["nodes_hard_effective"])
+    if "available_mib" in m:
+        checks.append(_memory_check(m["available_mib"]))
     # ★WP-7 N: 함대 CPU 축(hard 있음) · 호스트 load 축(soft 전용 — hard=None).
     if m.get("fleet_cpu_ratio") is None:
         # 축 미적용/측정 불능 — 값이 없으므로 트립이 아니다. 사유는 라벨에 붙여 침묵을 막는다
@@ -2839,7 +2898,7 @@ def _ledger_servers(override=None, socket_path=None):
     except (subprocess.SubprocessError, OSError, ValueError):
         return None, ["servers(ledger)"]     # 현재 레인 실패 = 원장 신뢰 불가 → 패턴 폴백
     lane_sock = os.environ.get("CYS_SOCKET")
-    for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+    for sock in sorted(_dept_socket_files()):
         if lane_sock and os.path.abspath(sock) == os.path.abspath(lane_sock):
             continue                         # 현재 레인과 같은 소켓 — 이미 셌다
         name = os.path.basename(os.path.dirname(sock))

@@ -385,18 +385,19 @@ def default_sources(home=HOME, state_root=None, depts_json=None, windows=None, l
     for _lane, proj_round, card in lanes:
         _add_src(os.path.join(proj_round, ROUND_CARD))
         # D-07: 종전엔 glob 0건이 조용한 0이라 phoenix 세대에서 노드 TODO 누락이 보이지 않았다.
-        todo_pattern = os.path.join(proj_round, ROUND_TODO_GLOB)
+        folder = _glob.escape(os.fspath(proj_round))
+        todo_pattern = os.path.join(folder, ROUND_TODO_GLOB)
         todos = [p for p in sorted(_glob.glob(todo_pattern)) if not _capture_excluded(p)]
-        for p in todos or [todo_pattern]:
+        for p in todos or [os.path.join(proj_round, ROUND_TODO_GLOB)]:
             _add_src(p)
         # 법 묶음은 레인마다 있을 수도 없을 수도 있다(현재 본부만) — 0건은 누락이 아니다(패턴을 남기지 않는다).
-        for p in sorted(_glob.glob(os.path.join(proj_round, LAW_CORPUS_GLOB))):
+        for p in sorted(_glob.glob(os.path.join(folder, LAW_CORPUS_GLOB))):
             if not _capture_excluded(p):
                 _add_src(p)
         if card:
             _add_src(card)   # 레인 round 카드와 같은 경로(중복 제거 · 우리 판 D14 — 본부도 `~/.cys/pack/round/SESSION_STATE.md`)
     srcs.extend(sorted(_glob.glob(os.path.join(
-        home, ".claude*", "projects", "*", "memory", "*.md"))))
+        _glob.escape(os.fspath(home)), ".claude*", "projects", "*", "memory", "*.md"))))
     return srcs
 
 # GC 파라미터
@@ -522,6 +523,39 @@ def _cleanup_tmp(gen_root):
             except OSError:
                 pass
     return removed
+
+
+def stored_topology(gdir, state_dir):
+    """본부 topology 의 세대 내 경로. 부서 것만 있는 세대도 이름이 topology.json 일 수 있다."""
+    legacy = os.path.join(gdir, "topology.json")
+    for enc in ("utf-8", None):  # do_verify 와 같은 옛 기본 인코딩 호환
+        try:
+            with open(os.path.join(gdir, "manifest.json"), encoding=enc) as f:
+                manifest = json.load(f)
+            break
+        except FileNotFoundError:
+            return legacy
+        except ValueError:
+            continue
+    else:
+        return None  # 손상으로 출처 불명 — 부서 파일일 수 있다
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list):
+        return legacy
+    want = os.path.normcase(os.path.realpath(state_dir))
+    for item in files:
+        src = item.get("source") if isinstance(item, dict) else None
+        if not isinstance(src, str) or os.path.basename(src) != "topology.json":
+            continue
+        legacy = None  # 출처 있는 세대는 본부 일치가 필수
+        if os.path.normcase(os.path.realpath(os.path.dirname(src))) != want:
+            continue
+        name = item.get("stored_as", "topology.json")  # 원본만 적은 옛 꼴
+        if not isinstance(name, str) or not re.fullmatch(r"(?:[0-9a-f]{8}__)?topology\.json", name):
+            return None
+        path = os.path.join(gdir, name)
+        return None if os.path.islink(path) else path
+    return legacy
 
 
 def do_snapshot(sources=None, gen_root=GEN_ROOT, dry_run=False, crash_hook=None, cards=None):

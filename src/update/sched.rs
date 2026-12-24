@@ -366,13 +366,20 @@ pub fn schedule_facts(files: &[PathBuf], now_local: chrono::DateTime<chrono::Loc
 pub fn schedule_facts_for(files: &[PathBuf], now_local: chrono::DateTime<chrono::Local>, relax: bool) -> Option<ScheduleFacts> {
     let mut f = ScheduleFacts::default();
     for p in files {
-        let raw = match std::fs::read(p) {
+        let raw = match std::fs::read_to_string(p) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(e) => {
+                eprintln!("[update] 예약 파일 읽기 실패({}): {e}", p.display());
+                return None;
+            }
         };
-        let root: Value = serde_json::from_slice(&raw).ok()?;
-        check_structure(&root).ok()?;
+        let root: Value = serde_json::from_str(crate::strip_utf8_bom(&raw))
+            .inspect_err(|e| eprintln!("[update] 예약 파일 파싱 실패({}): {e}", p.display()))
+            .ok()?;
+        check_structure(&root)
+            .inspect_err(|e| eprintln!("[update] 예약 파일 구조 오류({}): {e}", p.display()))
+            .ok()?;
         let Some(jobs) = root.get("jobs").and_then(|j| j.as_array()) else { return None };
         for job in jobs {
             if validate_job(job).is_err() {

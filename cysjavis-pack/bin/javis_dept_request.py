@@ -596,20 +596,35 @@ def trust_state(cwd, cfg_dir=None):
 def resource_check():
     """javis_resource_gate check --json. 좌석 계수는 그 출력(measured.nodes · dept_seats)을 재사용한다
     (2R ⑥ — 두 번째 계수기를 만들지 않는다). --formation-size 축은 프로덕션 무발화(CYS_FORMATION_BUDGET
-    생산자 0)라 hard/soft 는 일반 축(servers·nodes·load·context)에서만 나온다."""
+    생산자 0)와 별개로 새 부서를 세울 때만 남은 메모리도 본다."""
     ov = os.environ.get("CYS_DEPT_GATE_OVERRIDE")
     if ov:
         try:
             return json.loads(ov)
         except ValueError:
             return {"verdict": "unknown"}
+    # 윈 부서 12곳이 각 5초 무응답이면 아래 자식의 60초를 다 쓴다. 부모에서 먼저 판정한다.
+    try:
+        from javis_resource_gate import new_dept_memory
+        memory = new_dept_memory()
+    except Exception:  # 팩 스큐 등 — 나머지 자원 검사는 그대로
+        memory = {"value": None, "level": "unavailable"}
+    measured = {"available_mib": memory["value"]}
+    if memory["level"] == "hard":
+        return {"verdict": "hard_block", "measured": measured, "checks": [memory], "trips": [memory]}
     gate = os.path.join(HERE, "javis_resource_gate.py")
     try:
         p = subprocess.run([sys.executable, gate, "check", "--json", "--formation-size", "3"],
+                           env=dict(os.environ, CYS_GATE_NEW_DEPT="1"),
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, **NOWIN)
-        return json.loads(p.stdout)
+        doc = json.loads(p.stdout)
+        if not doc.get("measured"):
+            doc["measured"] = measured
+        else:
+            doc["measured"].setdefault("available_mib", memory["value"])
+        return doc
     except Exception:
-        return {"verdict": "unknown"}
+        return {"verdict": "unknown", "measured": measured}
 
 
 # ── 카드 ──────────────────────────────────────────────────────────────────────
@@ -654,6 +669,7 @@ def render_create_card(r, gate, n_live):
         seats = "켜진 Claude 자리 지금 %d개 → 만들면 %d개" % (nodes, nodes + 3)
     else:
         seats = "켜진 Claude 자리는 세지 못했습니다"
+    seats += " · 남은 메모리 못 쟀음" if ((gate or {}).get("measured") or {}).get("available_mib", 0) is None else ""
     folder = r["cwd"]
     if not os.path.isdir(os.path.dirname(os.path.normpath(r["cwd"]))):
         folder += "  (이 위치는 아직 없어서 새로 만듭니다)"
@@ -1105,6 +1121,9 @@ def say_for(row, r, name, x, reg=None, cat=None):
     if row == 4:
         reason = (r or {}).get("fail_reason") or ""
         base = FAIL_SAY.get(reason.split(":")[0])
+        if reason == "resource" and r.get("create_calls") and r.get("leftover"):
+            base = ("남은 메모리가 부족했습니다. 같은 폴더에 만들려면 이 요청의 「지우기」로 "
+                    "남은 항목을 정리한 뒤 다시 말씀해 주세요.")
         # ★C3-F1: 「남은 것은 없습니다」는 디스크로 확인됐을 때만(leftover_checked) — 기록 부재는 증거가 아니다
         left = (" 남은 것: %s" % r["leftover"] if (r or {}).get("leftover") else
                 " 남은 것은 없습니다." if (r or {}).get("leftover_checked") else
@@ -1931,6 +1950,8 @@ def _create_step(r, st, reqs):
     name = lines[-1] if lines else ""
     if p.returncode == 0 and re.match(r"^dept-\d+$", name):
         _finish_create(r, name, r["pre_reg"])
+    elif p.returncode == 8:  # create 의 새 예약 뒤 메모리 검사(new_dept_memory_gate)
+        _fail(r, "resource")
     elif p.returncode == LOCK_BUSY_RC and (r.get("lock_busy") or 0) + 1 < MAX_LOCK_BUSY:
         # Fable 1.1.3 [B]: 윈 예약 잠금을 못 잡아 cys-dept 가 아무것도 예약하지 않고 11 로 끝났다 — 이번 호출은
         #   없던 일로 되돌리고(호출 수·간격 미소모) 다음 틱에 다시 부른다. 연속 MAX_LOCK_BUSY 회면 실패로 알린다.

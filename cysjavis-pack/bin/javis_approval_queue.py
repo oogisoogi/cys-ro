@@ -112,7 +112,7 @@
 
 exit: 0 ok · 2 usage/전이 위반/JAVIS_ROOT 미설정 거부 · 3 not found · 5 nothing-to-do
       6 invalid(미지 class·severity·id 형식·rid 클래스 충돌·schema_version 미지값·
-        상태 소실 복원 불가·내부 예외 통제 강등) · 7 retry(approve/deny 가 항목 잠금을 못 쥠 = 결정 안 씀 · 다시 시도) ·
+        상태 소실 복원 불가·내부 예외 통제 강등) · 7 retry(항목 잠금 실패·승인 전 원장 판독 실패 = 결정 안 씀 · 다시 시도) ·
       self-test: 0 통과 · 1 실패.
 
 env 노브:
@@ -131,6 +131,7 @@ env 노브:
 """
 import argparse
 import contextlib
+import contextvars
 import glob
 import hashlib
 import json
@@ -170,6 +171,8 @@ ITEM_LOCKS_DIR = os.path.join(APPROVALS_DIR, "item-locks")   # 1124 fix2: rid �
 #   쥔 쪽이 되풀이를 다 써도 기다리는 쪽이 잠금 없이 떨어지지 않게. 잠금을 못 잡은 쪽은 되풀이 0(종전 1회 교체).
 ITEM_LOCK_WAIT_S = 5.0
 STATE_LOCK_WAIT_S = 5.0
+APPEND_WAIT_S = 0.5
+_append_deadline = contextvars.ContextVar("append_deadline", default=None)
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 LEDGER = os.path.join(APPROVALS_DIR, "ledger.jsonl")
 STATE_PATH = os.path.join(APPROVALS_DIR, "state.json")
@@ -363,18 +366,66 @@ def _read_json(path, unreadable=False):
     return (d, None) if isinstance(d, dict) else (None, "corrupt")
 
 
+@contextlib.contextmanager
+def _append_budget():
+    """명령당 원장 잠금 대기는 한 번분. 중첩된 상태 갱신도 같은 시한을 쓴다."""
+    if _append_deadline.get() is not None:
+        yield
+        return
+    token = _append_deadline.set(time.monotonic() + APPEND_WAIT_S)
+    try:
+        yield
+    finally:
+        _append_deadline.reset(token)
+
+
+@contextlib.contextmanager
+def _append_lock(path, must=False):
+    # 잠금을 제때 못 잡으면(부하 · 잠든 쪽) 줄을 버리지 않고 종전처럼 잠금 없이 덧붙인다 — O_APPEND 한 줄이라 겹쳐 쓰지 않는다.
+    #   승인 기록이 사라지는 것이 세대 회전과 겹치는 것보다 나쁘다. must(회전)만 못 잡으면 그만둔다(다음 번에 다시).
+    # state·item 안에서도 부른다. 파일별 짧은 끝단 잠금 — 안에서 다른 잠금을 잡거나
+    # _ledger_append 로 실패를 보고하지 않는다. 원장 자체는 FileLock 의 보유자 기록 금지.
+    if not hasattr(_lock, "FileLock"):
+        sys.stderr.write("[approval-queue] javis_lock 부재 — 기존 무락 기록\n")
+        yield
+        return
+    deadline = _append_deadline.get()
+    wait = APPEND_WAIT_S if deadline is None else max(0, deadline - time.monotonic())
+    with _lock.FileLock(os.fspath(path) + ".lock", blocking=True, timeout=wait, poll=0.01, soft=True) as lk:
+        if lk.status != _lock.ACQUIRED:
+            if must:
+                raise OSError("원장 잠금 실패(%s): %s" % (lk.status, path))
+            sys.stderr.write("[approval-queue] 원장 잠금 못 잡음(%s) — 잠금 없이 덧붙임: %s\n" % (lk.status, path))
+        yield
+
+
+def _ledger_needs_newline(path):
+    """덧붙이기 잠금 안에서만 확인. 판독만 거부되면 빈 줄을 감수하고 기록은 살린다."""
+    try:
+        with open(path, "rb") as tail:
+            if not tail.seek(0, os.SEEK_END):
+                return False
+            tail.seek(-1, os.SEEK_END)
+            return tail.read(1) not in (b"\r", b"\n")
+    except OSError:
+        return True
+
+
 def _append_jsonl(path, obj):
     """append-only 1줄 — 기록 실패는 무해히 흘리되 침묵하지 않는다(stderr 1줄)."""
     if _NO_WRITE:
         return False                            # R5c — 거부 사유는 stderr 로만(원장 생성 금지)
-    if path == LEDGER:
-        # ★M3: 헤더는 **원장을 만드는 모든 경로**보다 앞서야 세대 첫 줄이 된다. `_item_claim`
-        #   에서만 부르면 `daemon_baseline` 같은 선행 append 가 헤더 없는 세대를 만든다.
-        _ensure_ledger_file()
     try:
+        line = json.dumps(javis_scrub.scrub_obj(obj), ensure_ascii=False) + "\n"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(javis_scrub.scrub_obj(obj), ensure_ascii=False) + "\n")
+        with _append_lock(path):
+            if path == LEDGER:
+                _write_ledger_header()  # ★M3: 모든 첫 append 보다 앞서야 한다.
+                # 끊긴 꼬리와 새 사건이 붙지 않도록 구분자도 같은 append 로 쓴다.
+                if _ledger_needs_newline(path):
+                    line = "\n" + line
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
         return True
     except OSError as e:
         sys.stderr.write("[approval-queue] 원장 기록 실패(%s): %s\n" % (path, e))
@@ -413,16 +464,19 @@ def _ensure_ledger_file():
     """
     if _NO_WRITE:
         return
-    with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-        try:
-            fd = os.open(LEDGER, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            return
+    os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+    with _append_lock(LEDGER):
+        _write_ledger_header()
+
+
+def _write_ledger_header():
+    """LEDGER 덧붙이기 잠금 안에서 부른다. 잠금을 못 잡은 때도 있어 머리 줄도 O_APPEND 로 — 앞선 형제의 줄을 덮지 않는다."""
+    with contextlib.suppress(FileExistsError):
+        fd = os.open(LEDGER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o644)
         # ★M3 세대 헤더 — `O_EXCL` 이라 세대당 정확 1줄이다. 빈 파일로 두면 "선실체화된 새
         #   원장"과 "내용이 통째로 지워진 원장"이 구분되지 않는다(0바이트 모호성). 헤더는
         #   리플레이가 무시하는 event 라 복원 의미론에 영향을 주지 않는다.
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"event": "ledger_opened", "ts": _now(),
                                 "generation": len(_generations(LEDGER)),
                                 "note": "세대 헤더(선실체화 표식) — 내용 0줄 = 비정상 신호"},
@@ -590,7 +644,10 @@ def _item_claim(item):
     #   원장이 없는 상태는 이 순서로 구조적으로 만들어지지 않으며, 그래야 "항목 실재 + 세대 0 =
     #   원장 전멸" 판정이 형제의 중간 상태를 오탐하지 않는다. 빈 파일이면 리플레이 결과도 비므로
     #   판정에 영향을 주지 않는다(존재 자체가 신호다).
-    _ensure_ledger_file()
+    try:
+        _ensure_ledger_file()
+    except OSError as e:
+        raise SchemaError("항목 생성 전 원장 준비 실패: %s" % e) from e
     os.makedirs(ITEMS_DIR, exist_ok=True)
     tmp = "%s.tmp.%s.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
     try:
@@ -650,7 +707,7 @@ def _item_defect(obj):
 def _items_scan():
     """({key: item}, [(손상 경로, 사유)]) — 항목별 파일 전수(디렉토리 부재 = 빈 집합)."""
     items, corrupt = {}, []
-    for p in sorted(glob.glob(os.path.join(ITEMS_DIR, "*.json"))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(ITEMS_DIR), "*.json"))):
         obj, err = _read_json(p)
         why = err if obj is None else _item_defect(obj)
         if why:
@@ -696,62 +753,139 @@ def _rotate_preserving(path):
             with contextlib.suppress(ValueError):
                 ns.append(int(m.group(1)))
     for n in sorted(ns, reverse=True):
-        with contextlib.suppress(OSError):
-            os.replace("%s.%d" % (path, n), "%s.%d" % (path, n + 1))
+        # 못 민 세대를 다음 교체가 덮지 않도록 첫 실패에서 호출자로 돌아간다.
+        os.replace("%s.%d" % (path, n), "%s.%d" % (path, n + 1))
     os.replace(path, path + ".1")
 
 
 # ── 원장 리플레이 복원(S3 · R1 판정 근거) ────────────────────────────────────
-def _replay_ledger():
+def _ledger_lines(f):
+    for chunk in f:
+        for raw in chunk.splitlines():  # bytes: LF·CRLF·단독 CR만 분리
+            line = raw.decode("utf-8", errors="replace")
+            # 문자열 안에서 끊긴 한글도 JSON 으로는 유효할 수 있다. 원래 있던 � 는 보존.
+            broken = "\ufffd" in line and line.encode("utf-8") != raw
+            yield line.strip(), broken
+
+
+_DECIDED_RE = re.compile(r'"(event|state)"\s*:\s*"(approved|denied)(?:"|$)')
+
+
+def _replay_torn(items, held, ln, broken):
+    """깨진 줄 속의 결정. 번호까지 읽히는 거부는 거부로 되살리고, 승인이나 못 읽는 결정은 그 요청만 되살리지 않는다.
+    장부 전체를 멈추지는 않는다 — 깨진 줄은 저절로 없어지지 않아 모든 명령이 영영 멈춘다.
+    held = 결정이 있었는데 온전히 못 읽은 항목(대기 파일이 남아 있어도 승인은 받지 않는다)."""
+    hits = list(_DECIDED_RE.finditer(ln))
+    found = []
+    for m, nxt in zip(hits, hits[1:] + [None]):
+        if m.group(1) == "event":   # 사건은 번호가 뒤에 온다. 옛 판이 붙여 쓴 앞 사건의 번호를 집지 않는다.
+            rid = _RID_RE.search(ln, m.end(), nxt.start() if nxt else len(ln))
+        else:                       # 스냅샷의 상태는 번호가 앞에 온다.
+            rid = ([None] + list(_RID_RE.finditer(ln, 0, m.start())))[-1]
+            ev = _EV_RE.search(ln, ln.rfind("{", 0, m.start()), m.start())
+            if ev and ev.group(1) in ("duplicate", "item_restored", "commit_skipped_terminal", "item_reaped"):
+                continue  # 관측한 상태의 사본이지 결정·queued 스냅샷이 아니다.
+        found.append((m.group(2), rid))
+    if not hits and broken and ln.endswith("}") and '"request_id"' in ln and not _EV_RE.search(ln):
+        found.append((None, _RID_RE.search(ln)))   # 사건 이름이 깨졌다
+    for what, rid in found:
+        rid = rid.group(1) if rid else None
+        if rid is None or "\ufffd" in rid:         # 누구의 결정인지 모른다 — 그때 기다리던 것 모두
+            keys = [k for k, it in items.items() if it.get("state") == "pending"]
+        else:
+            keys = [_item_key(rid), _item_key(rid, True)]
+            if what == "approved" and (items.get(rid) or {}).get("state") == "approved":
+                continue
+            if what == "denied":
+                _replay_apply(items, {"event": "denied", "request_id": rid})
+        held.update(keys)
+        for k in keys:
+            if (items.get(k) or {}).get("state") != "denied":
+                items.pop(k, None)
+
+
+def _decision_lines(f, rid):
+    # 항목 잠금 중에는 다른 번호의 정상 줄을 쌓거나 JSON 으로 풀지 않는다.
+    # 번호 불명·붙은 사건·이스케이프는 아래의 기존 판독기로 넘긴다.
+    for ln, broken in _ledger_lines(f):
+        if not broken and ln.endswith("}") and ln.count('"event"') == 1:
+            match = _RID_RE.search(ln)
+            if match and match.group(1) != rid and ln.count('"request_id"') == 1:
+                continue
+        yield ln, broken
+
+
+def _replay_ledger(only_rid=None):
     """({key: item}, info) — `queued` 스냅샷 + 후속 사건 재적용(전 세대 이어 읽기).
 
-    info = {present, generations, bad_lines, tail_truncated, damaged}
-    · `damaged` = **꼬리가 아닌 위치의 파손 줄**(= 기록이 실제로 사라진 증거) 또는 전멸.
-      마지막 줄만 잘린 것은 append 중 크래시의 정상 흔적이라 관용한다(오탐 wedge 방지).
+    결정이 파손된 요청은 되살리지 않는다(`held`). 세대를 못 읽으면 부분 결과로 항목을 만들지 않는다.
     항목 파일이 통째로 사라져도 원장만 살아있으면 pending 을 되살린다. 되살릴 수 없는데
     조용히 fresh 로 출발하는 것이 이 큐의 최악 실패라, 여기서 못 살리면 호출자가
     `state_lost` 경보 + stdout/stderr/원장 3중 흔적 + 비영 exit 로 멈춘다.
     """
     items = {}
+    early = {}  # claim 뒤 queued 를 쓰기 전에 들어온 결정
     gens = _generations(LEDGER)
     info = {"present": bool(gens), "generations": len(gens), "bad_lines": 0,
-            "torn_lines": 0, "foreign_lines": 0, "damaged": False, "why": None}
+            "torn_lines": 0, "foreign_lines": 0, "damaged": False, "why": None, "held": set()}
     for path in gens:
         try:
-            f = open(path, encoding="utf-8")  # noqa: SIM115 — with 로 즉시 감싼다
+            with open(path, "rb") as f:
+                lines = list(_ledger_lines(f) if only_rid is None else _decision_lines(f, only_rid))
         except OSError as e:
             info["damaged"] = True
             info["why"] = "세대 판독 실패(%s): %s" % (_relativize(path), e)
             continue
-        with f:
-            lines = f.readlines()
-        for ln in lines:
-            ln = ln.strip()
+        for lineno, (ln, broken) in enumerate(lines, 1):
             if not ln:
                 continue
             try:
-                d = json.loads(ln)
+                d = None if broken else json.loads(ln)
             except ValueError:
                 d = None
             if not isinstance(d, dict):
                 info["bad_lines"] += 1
-                # 파손 줄 2분류: **잘린 쓰기**(`{` 로 시작하는 JSON 객체의 접두 — append 도중
-                # 프로세스가 죽은 정상 흔적)는 관용하고, **이물질**(`{` 로 시작하지도 않는 줄 =
-                # 파일이 다른 내용으로 덮여썼다는 증거)만 훼손으로 본다.
-                # 위치(꼬리 여부)로 판정하면 그 뒤에 한 줄만 더 append 돼도 정상 흔적이
-                # 훼손으로 승격돼 도구가 **영구 wedge** 된다 — 오탐 비용이 미탐 비용보다 크다.
+                # 일반적인 잘린 쓰기는 뒤에 새 줄이 붙어도 관용한다. 옛 판이 한 줄에
+                # 붙여 쓴 결정도 놓치지 않도록 첫 사건만 보지 않는다.
                 if ln.startswith("{"):
                     info["torn_lines"] += 1
+                    _replay_torn(items, info["held"], ln, broken)
                 else:
                     info["foreign_lines"] += 1
                     info["damaged"] = True
                     info["why"] = "이물질 줄(JSON 객체가 아님) — 원장이 덮어써짐"
                 continue
+            ev, rid = d.get("event"), d.get("request_id")
+            if only_rid is not None and (rid != only_rid or ev not in (
+                    "queued", "approved", "denied", "expired", "item_reaped")):
+                continue
+            if "request_id" in d and (not isinstance(rid, str) or not rid):
+                info["bad_lines"] += 1
+                print("[approval-queue] %s:%d request_id 비문자열/빈값 — 이 줄만 제외"
+                      % (_relativize(path), lineno), file=sys.stderr)
+                continue
+            if rid and ev in ("approved", "denied") and rid not in items:
+                if ev == "denied" or rid not in early:
+                    early[rid] = d
+                continue
+            if rid and ev == "item_reaped" and not d.get("bypass"):
+                early.pop(rid, None)
+            if rid and ev in ("queued", "self_heal_bypass", "item_reaped"):
+                if ev == "item_reaped" and "bypass" not in d:
+                    info["held"].difference_update((rid, _item_key(rid, True)))
+                else:
+                    info["held"].discard(_item_key(rid, ev == "self_heal_bypass" or d.get("bypass")))
             _replay_apply(items, d)
+            if ev == "queued" and rid in early:
+                _replay_apply(items, early.pop(rid))
+    if only_rid in early:
+        items[only_rid] = {"state": early[only_rid]["event"]}
+    if only_rid is not None and gens != _generations(LEDGER):
+        info["damaged"] = True  # 대조 중 회전
     # ★원장 전멸 판정은 여기서 하지 않는다 — 판정 근거가 **디스크 항목 실재**이므로
     #   `_items_sync`(디스크를 아는 자리)로 옮겼다. 종전에 여기서 `os.path.isdir(ITEMS_DIR)` 를
     #   근거로 삼은 것이 콜드 스타트 오탐의 원인이었다(아래 `_items_sync` 주석).
-    return items, info
+    return ({} if info["damaged"] else items), info
 
 
 # 전수 파싱 없이 '결손 여부'만 보는 경량 게이트(R5b) — 정규식 1회 vs json.loads 1회.
@@ -770,12 +904,13 @@ def _ledger_open_keys():
     keys = set()
     for path in _generations(LEDGER):
         try:
-            f = open(path, encoding="utf-8")  # noqa: SIM115
+            f = open(path, "rb")  # noqa: SIM115
         except OSError:
             return None
         with f:
-            for ln in f:
-                ln = ln.strip()
+            for ln, broken in _ledger_lines(f):
+                if broken:
+                    return None
                 if not ln:
                     continue
                 if not (ln.startswith("{") and ln.endswith("}")):
@@ -785,9 +920,15 @@ def _ledger_open_keys():
                 if '"event"' not in ln:
                     continue
                 m = _EV_RE.search(ln)
-                if not m:
+                # 옛 판에서 두 사건이 붙으면 양끝 괄호가 멀쩡해도 뒤의 거부가 가려진다.
+                if not m or ln.find('"event"', m.end()) >= 0:
                     return None
                 ev = m.group(1)
+                if ev in ("approved", "denied"):
+                    try:
+                        json.loads(ln)
+                    except ValueError:
+                        return None
                 if ev not in ("queued", "self_heal_bypass", "item_reaped"):
                     continue
                 r = _RID_RE.search(ln)
@@ -810,6 +951,11 @@ def _ledger_open_keys():
 
 def _replay_apply(items, d):
     ev, rid = d.get("event"), d.get("request_id")
+    it = items.get(_item_key(rid)) if rid else None
+    # item_reaped 전에는 중복 스냅샷·뒤늦은 승인으로 결정을 되돌리지 않는다. 충돌 시 거부 우선.
+    if it and it.get("state") in ("approved", "denied"):
+        if ev in ("approved", "expired") or (ev == "queued" and d.get("state") != "denied"):
+            return
     if ev == "queued" and rid:
         items[_item_key(rid)] = {
             "request_id": rid, "class": d.get("class"), "risk": d.get("risk"),
@@ -844,10 +990,11 @@ def _replay_apply(items, d):
             items.pop(_item_key(rid), None)
             items.pop(_item_key(rid, True), None)
         return
-    it = items.get(_item_key(rid)) if rid else None
     if it is None:
         # 병합·요약 배달은 여러 rid 를 한 줄에 싣는다 — 그 줄로 개별 항목의 억제 표식을 푼다.
         for one in (d.get("request_ids") or []):
+            if not isinstance(one, str) or not one:
+                continue
             tgt = items.get(_item_key(one))
             if tgt is not None and ev in ("rate_merge_delivered", "grace_summary_delivered"):
                 tgt["rate_overflow"] = False
@@ -883,7 +1030,7 @@ def _replay_apply(items, d):
 
 
 def _items_sync():
-    """({key: item}, 복원수, lost|None) — 디스크(SOT) ↔ 원장 리플레이 정합. **락 밖**(R5b).
+    """({key: item}, 복원수, lost|None, held) — 디스크(SOT) ↔ 원장 리플레이 정합. **락 밖**(R5b).
 
     ★R1 근본 처방: 별도 카운터(`state.item_count`)와의 대조를 폐기했다. 카운터는 디스크와
     경쟁하는 두 번째 진실이었고, submit 의 `claim → +1` 사이에 형제 프로세스의 재기록이 끼면
@@ -918,13 +1065,16 @@ def _items_sync():
                     "torn_lines": 0, "foreign_lines": 0}
             _ledger_append(dict(lost, event="state_lost",
                                 note="원장 리플레이로도 복원 불가 — fresh 출발 금지·경보 후 중단"))
-            return disk, 0, lost
+            return disk, 0, lost, set()
 
     # ② 경량 게이트 — 결손이 없으면 전수 리플레이 자체를 건너뛴다(R5b).
     if not corrupt:
-        open_keys = _ledger_open_keys()
+        try:
+            open_keys = _ledger_open_keys()
+        except OSError:
+            open_keys = None
         if open_keys is not None and open_keys.issubset(set(disk)):
-            return disk, 0, None
+            return disk, 0, None, set()
 
     # ③ 결손·판독 불확실 → 전수 리플레이(락 밖이라 락 상한을 잠식하지 않는다).
     replay, info = _replay_ledger()
@@ -976,6 +1126,10 @@ def _items_sync():
                         "why": defective[0]["why"],
                         "note": "결손 스냅샷 — 복원 보류(복원↔격리 루프 차단·라운드당 1줄)"})
 
+    missing = sorted(k for k in info["held"] if k not in disk)
+    if missing:
+        sys.stderr.write("[approval-queue] 결정 기록이 깨져 되살리지 않은 요청이 있습니다(%s) — 필요하면 다시 요청하세요\n"
+                         % ", ".join(missing[:5]))
     lost = None
     if unrestorable:
         lost = {"reason": "item_write_failed", "unrestorable": unrestorable[:20],
@@ -990,7 +1144,7 @@ def _items_sync():
                      "foreign_lines": info["foreign_lines"]})
         _ledger_append(dict(lost, event="state_lost",
                             note="원장 리플레이로도 복원 불가 — fresh 출발 금지·경보 후 중단"))
-    return disk, restored, lost
+    return disk, restored, lost, info["held"]
 
 
 # ── state(집계/창 상태만 — 항목 없음) ────────────────────────────────────────
@@ -1084,7 +1238,7 @@ def _save_state(state, retry=True):
 
 def _state_update(fn):
     """짧은 임계구역 — 로드→판정→저장만. 외부 I/O 금지(S1)."""
-    with _state_lock() as locked:
+    with _state_lock() as locked, _append_budget():
         state = _load_state()
         out = fn(state)
         _save_state(state, retry=locked)   # 무락 degrade = 되풀이 0(1124 fix2 F6)
@@ -1138,12 +1292,12 @@ def _wakeup_ledger_verdict(wakeup_id):
         return None, "wakeup 원장 없음"
     verdict, why = None, None
     try:
-        f = open(WAKEUP_LEDGER, encoding="utf-8")  # noqa: SIM115 — with 로 즉시 감싼다
+        f = open(WAKEUP_LEDGER, "rb")  # noqa: SIM115 — with 로 즉시 감싼다
     except OSError as e:
         return None, "wakeup 원장 판독 실패: %s" % e
     with f:
-        for ln in f:
-            if wakeup_id not in ln:
+        for ln, broken in _ledger_lines(f):
+            if broken or wakeup_id not in ln:
                 continue
             with contextlib.suppress(ValueError):
                 d = json.loads(ln)
@@ -1734,15 +1888,16 @@ def _retention_sweep(state, items, ttl):
     for p in (LEDGER, OUTBOX):
         with contextlib.suppress(OSError):
             if os.path.isfile(p) and os.path.getsize(p) > rotate_at:
-                _rotate_preserving(p)
+                with _append_lock(p, must=True):
+                    _rotate_preserving(p)
                 _ledger_append({"event": "ledger_rotated", "path": _relativize(p),
                                 "generations": len(_generations(p)),
                                 "note": "세대 보존(폐기 0) — 리플레이가 오래된 세대부터 이어 읽는다"})
     marker_ttl = MARKER_TTL_DAYS * 86400
     for pat in (".digest-sent-*", "digest-*.md", "*.tmp.*", "*.corrupt-*", "*.lock.stale.*"):
-        for p in glob.glob(os.path.join(APPROVALS_DIR, pat)) + \
-                glob.glob(os.path.join(ITEMS_DIR, pat)) + \
-                glob.glob(os.path.join(ITEM_LOCKS_DIR, pat)):   # 1124 fix2: rid 잠금의 stale 회수 잔재
+        for p in glob.glob(os.path.join(glob.escape(APPROVALS_DIR), pat)) + \
+                glob.glob(os.path.join(glob.escape(ITEMS_DIR), pat)) + \
+                glob.glob(os.path.join(glob.escape(ITEM_LOCKS_DIR), pat)):   # 1124 fix2: rid 잠금의 stale 회수 잔재
             with contextlib.suppress(OSError):
                 age = time.time() - os.path.getmtime(p)
                 limit = 3600 if ".tmp." in os.path.basename(p) else marker_ttl
@@ -1846,9 +2001,9 @@ def _maintenance(observe=True):
     건너뛴다(S4 — 데몬 wedge 시 지연 0 보장).
     """
     fp = _daemon_fingerprint() if observe else None
-    items, restored, lost = _items_sync()          # 락 밖(디스크·원장 I/O)
+    items, restored, lost, held = _items_sync()    # 락 밖(디스크·원장 I/O)
     plan = _state_update(lambda s: _plan_tick(s, fp, items))
-    plan["restored"], plan["lost"] = restored, lost
+    plan["restored"], plan["lost"], plan["held"] = restored, lost, held
     if lost:
         _emit("agent.error", {"agent": "approval-queue",
                               "summary": "[approval-queue] 상태 소실 — 항목 파일·원장 리플레이"
@@ -2192,6 +2347,7 @@ def _bad_id(kind, value):
     return EXIT_INVALID
 
 
+@_append_budget()
 def cmd_submit(a):
     if a.cls not in CLASSES:
         print("invalid(6): class=%s (%s)" % (a.cls, "|".join(CLASSES)), file=sys.stderr)
@@ -2301,10 +2457,11 @@ def cmd_submit(a):
     return EXIT_OK
 
 
+@_append_budget()
 def cmd_collect_escalations(a):
     """esc-bundle 수거 → 항목화(class=escalation) → routing 경유 리뷰어1 배달(설계 §4)."""
     tasks_dir = a.tasks_dir or TASKS_DIR
-    bundles = sorted(glob.glob(os.path.join(tasks_dir, "*.esc-bundle.json")))
+    bundles = sorted(glob.glob(os.path.join(glob.escape(os.fspath(tasks_dir)), "*.esc-bundle.json")))
     if not bundles:
         print(json.dumps({"result": "empty", "scanned": 0}, ensure_ascii=False))
         return EXIT_EMPTY
@@ -2413,6 +2570,7 @@ def _write_digest_file(date, body):
     return path
 
 
+@_append_budget()
 def cmd_digest(a):
     """1일 1회 · 멱등키=날짜 · 2KB 캡 · 집계 파일 + 헤드 push · feed 항목 생성 0."""
     date = _today()
@@ -2527,6 +2685,7 @@ def _build_digest(rows):
 
 
 # ── 조회·판정·tick ───────────────────────────────────────────────────────────
+@_append_budget()
 def cmd_list(a):
     plan = _maintenance()
     if plan["lost"]:
@@ -2544,6 +2703,7 @@ def cmd_list(a):
     return EXIT_OK
 
 
+@_append_budget()
 def cmd_tick(a):
     """배달 주체(조건 33) 실배선 — 유지보수 tick + 대상별 `wakeup drain --deliver` 1회.
 
@@ -2587,10 +2747,17 @@ def cmd_tick(a):
     return EXIT_OK
 
 
+@_append_budget()
 def _decide(a, new_state, event):
     plan = _maintenance()
-    if plan["lost"]:
-        return _abort_state_lost(plan, "decide")
+    lost = plan["lost"]
+    if lost:
+        if lost["reason"] != "ledger_damaged" or lost["foreign_lines"] or not lost["generations"]:
+            return _abort_state_lost(plan, "decide")
+        # 세대 판독 실패라도 디스크에 남은 항목의 거부는 받는다.
+        if new_state == "approved":
+            print("원장 판독 실패 — 승인 보류, 잠시 뒤 다시 시도하세요", file=sys.stderr)
+            return EXIT_RETRY
     if not ID_RE.match(a.request_id or ""):
         return _bad_id("request_id", a.request_id)
     it, _err = _item_read(a.request_id)
@@ -2600,6 +2767,11 @@ def _decide(a, new_state, event):
     if it.get("state") in TERMINAL_STATES:
         print("transition denied(2): %s 는 이미 %s — 재전이 금지"
               % (a.request_id, it["state"]), file=sys.stderr)
+        return EXIT_USAGE
+    if new_state == "approved" and _item_key(a.request_id) in plan["held"]:
+        # 이미 결정된 것을 옛 판이 대기로 되돌려 둔 파일일 수 있다. 거부는 받는다.
+        print("transition denied(2): %s 는 앞서 결정한 기록이 깨져 있어 승인하지 않습니다 — 거부한 뒤 새로 요청하세요"
+              % a.request_id, file=sys.stderr)
         return EXIT_USAGE
     # ★L-a: 쓰기 직전 **재읽기 후 여전히 비-TERMINAL 일 때만** 확정한다. 위 검사와 쓰기
     #   사이에 형제의 approve/deny 가 끼면 종전 구조는 둘 다 성공으로 통과시켜 나중 쓰기가
@@ -2627,6 +2799,17 @@ def _decide(a, new_state, event):
             print("transition denied(2): %s 는 이미 %s(by=%s) — 재전이 금지"
                   % (a.request_id, fresh["state"], fresh.get("decided_by")), file=sys.stderr)
             return EXIT_USAGE
+        if new_state == "approved":
+            # 옛 pending 파일이 남으면 경량 게이트는 결손을 못 본다. 잠금 안에서 이 번호만 대조.
+            replay, info = _replay_ledger(only_rid=a.request_id)
+            if info["damaged"] or not info["present"]:
+                print("원장 판독 실패 — 승인 보류, 잠시 뒤 다시 시도하세요", file=sys.stderr)
+                return EXIT_RETRY
+            prior = replay.get(a.request_id, {}).get("state")
+            if prior in TERMINAL_STATES or a.request_id in info["held"]:
+                print("transition denied(2): %s 원장에 앞선 결정(%s) — 거부한 뒤 새 번호로 요청하세요"
+                      % (a.request_id, prior or "기록 불완전"), file=sys.stderr)
+                return EXIT_USAGE
         it = fresh
         it["state"] = new_state
         it["decided_at"] = _now()
@@ -3867,6 +4050,7 @@ def self_test(a=None):
     return 0
 
 
+@_append_budget()
 def main(argv=None):
     global _NO_DELIVER
     p = argparse.ArgumentParser(description="승인 통합 큐 v1 (T3 · 팩 층)")
@@ -3956,6 +4140,7 @@ def main(argv=None):
     return a.fn(a)
 
 
+@_append_budget()
 def guarded_main(argv=None):
     """최상위 예외 핸들러 — traceback·rc=1 누출 0(S9). 통제된 강등만 밖으로 나간다."""
     try:

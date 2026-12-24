@@ -590,10 +590,10 @@ def _conflict_corpus():
     confirmed memory 본문(provisional 표기 본문은 제외). 정렬=결정론."""
     pack = _pack_dir()
     round_dir = os.path.dirname(learn_dir())
-    files = sorted(glob.glob(os.path.join(pack, "directives", "*.md")))
-    files += sorted(glob.glob(os.path.join(round_dir, "*.md")))
-    files += sorted(glob.glob(os.path.join(pack, "skills", "*", "SKILL.md")))
-    mem_files = sorted(glob.glob(os.path.join(pack, "memory", "*.md")))
+    files = sorted(glob.glob(os.path.join(glob.escape(pack), "directives", "*.md")))
+    files += sorted(glob.glob(os.path.join(glob.escape(round_dir), "*.md")))
+    files += sorted(glob.glob(os.path.join(glob.escape(pack), "skills", "*", "SKILL.md")))
+    mem_files = sorted(glob.glob(os.path.join(glob.escape(pack), "memory", "*.md")))
     for p in mem_files:
         if os.path.basename(p) == "MEMORY.md":
             files.append(p)
@@ -680,7 +680,7 @@ def _freeze_check(rid, state):
         return True, "freeze 무결"
     # ★P1-2 냉시작 봉쇄 — 레짐 활성 판정을 '벤치마크 파일 존재'(자발적 opt-in·냉시작 우회)에서
     #   '첫 confirmed 승격 이후 freeze 의무'로 강화. confirmed가 하나라도 존재하면 레짐 활성.
-    regime_active = (bool(glob.glob(os.path.join(_bench_dir(), "*.json")))
+    regime_active = (bool(glob.glob(os.path.join(glob.escape(_bench_dir()), "*.json")))
                      or state.get("confirmed_ever") is True
                      or any(it.get("state") == "confirmed"
                             for _, _, it, _ in _iter_items(state)))

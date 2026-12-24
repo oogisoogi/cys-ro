@@ -480,6 +480,7 @@ class World:
         self.departments = []          # fleet 원본 (surfaces 포함)
         self.daemon = {}
         self.todo = {}                 # path → {done,total,age_secs}
+        self.dept_todo = defaultdict(dict)  # 부서별 이벤트는 본부 status의 삭제 범위 밖
         self.seq = 0
         # P2-3(잠복 결함 2호): 4맵을 sid 단독 키 → 정식 노드 키(<slug>@surface:N)로 전환.
         # sid 는 부서 데몬별이라 비유일 — sid 키 유지 시 동번호 부서가 hook·activity·flag 상호 오염.
@@ -504,7 +505,7 @@ class World:
         self.heat_acc = {}             # node key → {"active":[24],"total":[24]} (기능 12)
         self.heat_hour = None          # 링 버킷 롤오버 기준 시각(hour)
         self.cost_cache = {"ts": 0.0, "value": {"usd": None, "tokens": None}}
-        self.prev_top = {}             # patch_top 직전값 비교 (field → value)
+        self.prev_top = {"todo": [], "daemon": self._daemon_value()}  # patch_top 직전 표시값
 
     # --- 수집 반영 ---
     def note_hook(self, key, ts):
@@ -578,7 +579,7 @@ class World:
 
     @staticmethod
     def _todo_rank(path, entry):
-        """정본 선출 정렬 키(작을수록 우선). 상세 근거는 `snapshot`의 주석."""
+        """정본 선출 정렬 키(작을수록 우선). 상세 근거는 `_todo_value`의 주석."""
         e = entry or {}
         done, total = e.get("done") or 0, e.get("total") or 0
         pending = total > 0 and done < total
@@ -587,9 +588,10 @@ class World:
                 e.get("age_secs") or 0,          # ③ 최신
                 path or "")                      # ④ 결정론 tie-break
 
-    def apply_todo(self, path, done, total, verdict=None, owner=None):
+    def apply_todo(self, path, done, total, verdict=None, owner=None, slug="main"):
         with self.lock:
-            ent = self.todo.setdefault(path, {})
+            source = self.todo if slug == "main" else self.dept_todo[slug]
+            ent = source.setdefault(path, {})
             ent["done"], ent["total"], ent["age_secs"] = done, total, 0
             # owner 는 신버전 데몬만 싣는 선택 필드다(ADR-2 스큐 안전 — verdict 와 같은 규칙).
             # 부재면 기존 값을 **지우지 않는다**: 구버전 이벤트 한 건이 스냅샷의 라벨 진실을
@@ -668,12 +670,22 @@ class World:
         """스냅샷 병합 → (patch 프레임 목록, 구조변화 여부). 부재 시 이전 유지."""
         with self.lock:
             if status:
-                self.daemon = status.get("daemon") or self.daemon
-                self.daemon["paused"] = status.get("paused", False)
-                for p, t in (status.get("todo") or {}).items():
+                daemon = status.get("daemon") or self.daemon
+                daemon["paused"] = status.get("paused", daemon.get("paused", self.daemon.get("paused", False)))
+                self.daemon = daemon
+                todo = status.get("todo")
+                if isinstance(todo, dict):
                     # C4: 데몬이 실은 선언 판정을 표시 라벨로 승격(미선언/고아 구분).
                     # 플래그 부재(구버전 데몬)면 t를 그대로 둔다 — 종전과 동일 동작.
-                    self.todo[p] = with_todo_flag(t)
+                    current = {p: with_todo_flag(t) for p, t in todo.items() if isinstance(t, dict)}
+                    if len(current) == len(todo):   # 정상 빈 목록도 정본. 누락·손상 때는 삭제 금지
+                        self.todo = current
+                    else:
+                        self.todo.update(current)
+                    # 같은 길이면 본부가 방금 읽은 값이 이긴다. 부서 이벤트에는 삭제·갱신 조회가 없어 옛 미완이 영영 앞선다.
+                    for source in self.dept_todo.values():
+                        for p in current:
+                            source.pop(p, None)
                 self.seq = self.daemon.get("latest_seq", self.seq)
             structural = False
             if fleet:
@@ -704,6 +716,14 @@ class World:
                 if not self.heat_migrated:   # 첫 실 fleet 병합 시점에 히트 지연 승격(M2)
                     self._migrate_pending_heat()
             patches = self._diff_patches()
+            # 구조가 그대로여도 전광판·정지 표시 갱신. age_secs만 변하면 재전송하지 않는다.
+            todo = self._todo_value()
+            visible = [(k, v.get("done"), v.get("total")) for k, v in todo.items()]
+            daemon = self._daemon_value()
+            for field, value, signature in (("todo", todo, visible), ("daemon", daemon, daemon)):
+                if self.prev_top.get(field) != signature:
+                    self.prev_top[field] = signature
+                    patches.append({"t": "patch_top", "field": field, "value": value})
             return patches, structural
 
     def _node_view(self, s, now):
@@ -848,6 +868,30 @@ class World:
             self.prev_top[field] = val
         return {"t": "patch_top", "field": field, "value": val}
 
+    def _daemon_value(self):
+        return {"version": self.daemon.get("version"), "paused": bool(self.daemon.get("paused"))}
+
+    def _todo_value(self):
+        """snapshot·patch_top 공용. lock 보유 중 호출, 뒤의 apply_todo와 사본 분리."""
+        # ★W14 S16 — 라벨당 **정본 1개 선출**. 종전에는 dict 대입이라 나중에 순회된
+        # 항목이 앞의 것을 조용히 덮었고, **완료 5/5가 미완 0/2를 덮는** 것이 실측으로
+        # 재현됐다. 그 상태는 사람이 보는 화면에서 살아있는 작업을 지운다.
+        # 정렬은 `javis_report`의 정본 선출 키에서 **미완 우선**을 이식한 것이다
+        # (거기서는 `shadowed` 선출, 여기서는 표시 선출 — 같은 원리를 같은 순서로).
+        #   ① 선언 owner 보유(= 기계가 주인을 확정한 파일)
+        #   ② **미완 우선** — 살아있는 작업이 완료된 파일에 밀리지 않는다
+        #   ③ 최신(age_secs 작은 쪽) ④ 경로순(결정론 tie-break)
+        # ※ `javis_report`의 '정본위치(pack/round)' 키는 여기 대응물이 없다 — 브리지는
+        #   팩 경로를 모른다. 경로 패턴으로 추측하는 것은 ADR-1이 없애려던 그 추론이므로
+        #   넣지 않는다(누락이 아니라 의도적 부재다).
+        todo_named = {}
+        items = (item for source in (self.todo, *self.dept_todo.values()) for item in source.items())
+        for p, t in sorted(items, key=lambda kv: self._todo_rank(*kv)):
+            label = todo_label(p, t)
+            if label and label not in todo_named:
+                todo_named[label] = dict(t)
+        return todo_named
+
     def snapshot(self):
         """전체 WorldState (계약 v1)."""
         with self.lock:
@@ -867,28 +911,11 @@ class World:
                     "floor": len(self.departments) - i,   # 첫 부서(본부)가 최상층
                     "nodes": nodes,
                 })
-            # ★W14 S16 — 라벨당 **정본 1개 선출**. 종전에는 dict 대입이라 나중에 순회된
-            # 항목이 앞의 것을 조용히 덮었고, **완료 5/5가 미완 0/2를 덮는** 것이 실측으로
-            # 재현됐다. 그 상태는 사람이 보는 화면에서 살아있는 작업을 지운다.
-            # 정렬은 `javis_report`의 정본 선출 키에서 **미완 우선**을 이식한 것이다
-            # (거기서는 `shadowed` 선출, 여기서는 표시 선출 — 같은 원리를 같은 순서로).
-            #   ① 선언 owner 보유(= 기계가 주인을 확정한 파일)
-            #   ② **미완 우선** — 살아있는 작업이 완료된 파일에 밀리지 않는다
-            #   ③ 최신(age_secs 작은 쪽) ④ 경로순(결정론 tie-break)
-            # ※ `javis_report`의 '정본위치(pack/round)' 키는 여기 대응물이 없다 — 브리지는
-            #   팩 경로를 모른다. 경로 패턴으로 추측하는 것은 ADR-1이 없애려던 그 추론이므로
-            #   넣지 않는다(누락이 아니라 의도적 부재다).
-            todo_named = {}
-            for p, t in sorted(self.todo.items(), key=lambda kv: self._todo_rank(*kv)):
-                label = todo_label(p, t)
-                if label and label not in todo_named:
-                    todo_named[label] = t
             return {
                 "v": 2, "ts": now, "seq": self.seq,   # v2: 정식 노드 키(<slug>@surface:N)·dept_label
-                "daemon": {"version": self.daemon.get("version"),
-                           "paused": bool(self.daemon.get("paused"))},
+                "daemon": self._daemon_value(),
                 "departments": deps,
-                "todo": todo_named,
+                "todo": self._todo_value(),
                 "lobby": {"unassigned": unassigned},
                 "server_room": [dict(pid=k, **v) for k, v in sorted(self.server_room.items())],
                 # 오피스 디테일 v1.1 (전부 additive)
@@ -1020,7 +1047,7 @@ def route_event(ev, world, coal, slug="main", now=None):
     elif name == "todo.updated":
         # C4: verdict·owner 는 신버전 데몬만 싣는다(부재=구버전 → 종전 동작 · ADR-2 스큐 안전).
         world.apply_todo(p.get("path"), p.get("done"), p.get("total"),
-                         p.get("verdict"), p.get("owner"))
+                         p.get("verdict"), p.get("owner"), slug)
         fx = {"t": "fx", "kind": "todo", "path": p.get("path"),
               "done": p.get("done"), "total": p.get("total")}
         flag = todo_flag(p)
@@ -1474,7 +1501,7 @@ def skill_sources(home=None):
     srcs = [(os.path.join(ROOT, "skills"), "pack"),
             (os.path.join(home, ".claude", "skills"), "claude")]
     prefix = ".claude-"
-    for d in sorted(glob.glob(os.path.join(home, prefix + "*", "skills"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(os.fspath(home)), prefix + "*", "skills"))):
         suffix = os.path.basename(os.path.dirname(d))[len(prefix):]   # .claude-<라벨>
         srcs.append((d, suffix or "claude"))
     return srcs
@@ -2033,6 +2060,11 @@ def board_loop(world, hub):
 
 
 # ------------------------------------------------------------------ HTTP
+COMMAND_WAIT = 5.0
+_command_turn = threading.Condition()
+_command_lines = defaultdict(deque)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = _req_timeout()    # B4-1 — 요청 처리 소켓 시간 제한(HUD_REQ_TIMEOUT · 0=끔 · 윈도우 종전=없음)
     world = None
@@ -2144,13 +2176,39 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get("Origin"), self.origins, self.world.known_keys())
         if not ok:
             return self._cmd_result(403, False, err, body if isinstance(body, dict) else None)
-        key, text = cleaned["key"], cleaned["text"]
+        # 같은 호출자의 다음 send가 HELD 본문을 대체한다. 좌석별로 Return까지 한 차례.
+        # 순번표를 만질 때만 잠근다. CLI·감사 기록·HTTP 쓰기는 다른 좌석을 막지 않는다.
+        key, ticket = cleaned["key"], object()
+        with _command_turn:
+            line = _command_lines[key]
+            line.append(ticket)
+        try:
+            with _command_turn:
+                ready = _command_turn.wait_for(lambda: line[0] is ticket, COMMAND_WAIT)
+            if ready:
+                code, err = self._send_command(key, cleaned["text"])
+            else:
+                code, err = 503, "command_busy"
+        except subprocess.TimeoutExpired:
+            code, err = 502, "command_timeout"  # send·Return 이 이미 들어갔을 수 있다
+        except OSError:
+            code, err = 502, "command_failed"
+        finally:
+            with _command_turn:
+                line.remove(ticket)
+                if not line:
+                    del _command_lines[key]
+                else:
+                    _command_turn.notify_all()
+        return self._cmd_result(code, code == 200, err, cleaned)
+
+    def _send_command(self, key, text):
         # M1 소켓 캐리: 정식 키(<slug>@surface:N)에서 스냅샷 socket 을 조회(depts.json 재독 금지).
         # 미지 키는 fail-closed 거부. @ 뒤 bare surface:N 만 --surface 로, 부서 소켓은 전역 옵션
         # `cys --socket <path>` 로 해당 데몬에 라우팅 — 본부(socket=None)는 --socket 생략.
         found, socket = self.world.socket_for(key)
         if not found:
-            return self._cmd_result(403, False, "unknown_target", cleaned)
+            return 403, "unknown_target"
         bare = key.split("@", 1)[1]
         pre = [CYS] + (["--socket", socket] if socket else [])
         env = dict(os.environ, CYS_NO_AUTOSTART="1") if socket else None   # 1.1.24(testleak-1218 ⓒ): 꺼진 부서를 깨우지 않음 · 실패 = 502
@@ -2160,17 +2218,15 @@ class Handler(BaseHTTPRequestHandler):
         r1 = subprocess.run(pre + ["send", "--surface", bare, "--", text],
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r1.returncode != 0:
-            return self._cmd_result(502, False,
-                                    "send_failed: " + (r1.stderr or "")[:120], cleaned)
+            return 502, "send_failed: " + (r1.stderr or "")[:120]
         # 1.1.25(승인 창 관문): 답이 QUEUED 면 글은 큐에 있고 큐가 Return 까지 넣는다 — 따로 보내면 창 앞에서 거절돼 「실패」 로 보인다.
         if (r1.stdout or "").startswith("QUEUED"):
-            return self._cmd_result(200, True, None, cleaned)
+            return 200, None
         r2 = subprocess.run(pre + ["send-key", "--surface", bare, "Return"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=env, **_nostdin(), **NOWIN)
         if r2.returncode != 0:
-            return self._cmd_result(502, False,
-                                    "return_failed: " + (r2.stderr or "")[:120], cleaned)
-        return self._cmd_result(200, True, None, cleaned)
+            return 502, "return_failed: " + (r2.stderr or "")[:120]
+        return 200, None
 
     def _cmd_result(self, code, ok, err, req):
         try:  # 감사 로그 (원칙: 모든 조작 시도 기록 — allow·deny 불문)

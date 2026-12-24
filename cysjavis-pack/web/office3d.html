@@ -674,6 +674,7 @@ const racks = new Map();
 let lobbyAnchor = new THREE.Vector3(0, 0.3, 0);
 let worldMeta = { seq:0, daemonv:'', deps:0, total:0 };
 let lastWorld = null;
+const lateFrames = new Set();   // /world 를 기다리는 동안 온 부분 갱신 — 받은 자료 위에 차례대로 다시 얹는다.
 let selected = null;
 let kanbanBoards = [], blockedLines = [];   // #9 부서 칸반 보드 · #8 의존 점선 라인
 let reviewGather = null;                     // #10 리뷰 집결 상태
@@ -1315,8 +1316,9 @@ function handleReview(){
   const it = items[items.length-1];
   handleVerdict({ reviewer:it.reviewer, verdict:it.verdict, target:it.target });
 }
-// 상단 필드 갱신 프레임 (kanban/review/board/blocked). 미지 필드는 조용히 무시.
+// 상단 필드 갱신 프레임
 function handlePatchTop(f){
+  for (const late of lateFrames) late.push(()=>handlePatchTop(f));
   if (!lastWorld || !f || !('field' in f)) return;
   if (dbg) dbg.patchTop[f.field] = (dbg.patchTop[f.field]||0) + 1;
   lastWorld[f.field] = f.value;
@@ -1324,6 +1326,12 @@ function handlePatchTop(f){
   else if (f.field === 'board') drawBoard(true);
   else if (f.field === 'blocked') rebuildBlocked();
   else if (f.field === 'review') handleReview();
+  else if (f.field === 'todo') drawBillboard();
+  else if (f.field === 'daemon'){
+    document.getElementById('paused').style.display = f.value?.paused ? 'block':'none';
+    worldMeta.daemonv = f.value?.version || '';
+    refreshStats();
+  }
 }
 
 function buildWorld(w){
@@ -1336,6 +1344,7 @@ function buildWorld(w){
       location.reload(); return;
     }
   }
+  hideTaskTip();
   if (worldGroup) disposeGroup(worldGroup);
   worldGroup = new THREE.Group();
   nodes.clear(); racks.clear();
@@ -1419,6 +1428,11 @@ function buildWorld(w){
   refreshStats(); drawBillboard();
   drawKanban(true); rebuildBlocked();      // #9 #8 초기 반영
   if (selected && !nodes.has(selected)) closePanel();
+  else if (selected){
+    fillPanel(nodes.get(selected));
+    document.getElementById('chat-target').textContent = '대상: ' + labelOf(selected);
+    showTaskTip(selected);
+  }
 }
 
 function addNode(n, deptId, pos, seed, rot=0){
@@ -1427,18 +1441,33 @@ function addNode(n, deptId, pos, seed, rot=0){
   set.grp.rotation.y = rot;          // D1 데스크 방향(템플릿 창가열·클러스터 변주)
   const bat = batterySprite(n.ctx?.pct);
   bat.position.set(0, 1.95, 0); set.grp.add(bat);
-  const label = textSprite(n.role, { size:20, color:'#d8ecfa' });
-  label.position.set(0, 0.14, 0.95); set.grp.add(label);
-  let note = null;
-  if (n.task){ note = textSprite(n.task.slice(0,26), { size:14, color:'#86aacd' });
-    note.position.set(0, -0.06, 0.95); set.grp.add(note); }
   set.grp.traverse(o=>{ o.userData.nodeKey = n.key; });   // 클릭 판정용
   worldGroup.add(set.grp);
   const ent = { set, group:set.grp, data:n, deptId, battery:bat, seed,
     anim:{ handupUntil:0, critical:false, rateLimited:false } };
   nodes.set(n.key, ent);
+  updateLabels(ent);
   applyNodeFlags(ent);
   updateDetails(ent);          // 디테일 12종 초기 반영
+}
+function updateLabels(ent){
+  const n = ent.data;
+  function replace(slot, text, y, size, color){
+    const old = ent[slot];
+    if (old?.userData.text === text) return;
+    if (old){
+      ent.group.remove(old);
+      old.material.map.dispose(); old.material.dispose();
+      ent[slot] = null;
+    }
+    if (!text) return;
+    const sprite = textSprite(text, { size, color });
+    sprite.userData.nodeKey = n.key; sprite.userData.text = text;
+    sprite.position.set(0, y, 0.95); ent.group.add(sprite);
+    ent[slot] = sprite;
+  }
+  replace('label', n.role, 0.14, 20, '#d8ecfa');
+  replace('note', n.task?.slice(0,26), -0.06, 14, '#86aacd');
 }
 function applyNodeFlags(ent){
   const n = ent.data;
@@ -1449,7 +1478,9 @@ function applyNodeFlags(ent){
 function patchNode(key, n){
   const ent = nodes.get(key);
   if (!ent){ fetchWorld(); return; }
-  const prev = ent.data; ent.data = n;
+  for (const late of lateFrames) late.push(()=>patchNode(key, n));
+  const prev = { ...ent.data };
+  Object.assign(ent.data, n);   // lastWorld도 같은 객체를 참조 — 배치 섞기 때 예전 값으로 돌아가지 않게
   if ((prev.ctx?.pct??null) !== (n.ctx?.pct??null)){
     ent.group.remove(ent.battery);
     ent.battery.material.map.dispose(); ent.battery.material.dispose();
@@ -1460,6 +1491,15 @@ function patchNode(key, n){
   }
   if (prev.presence !== n.presence)
     addTick(`${labelOf(key)} ${PRESENCE_KO[prev.presence]||prev.presence} → ${PRESENCE_KO[n.presence]||n.presence}`, 0);
+  const taskChanged = prev.task !== n.task, roleChanged = prev.role !== n.role;
+  if (taskChanged || roleChanged) updateLabels(ent);
+  if (taskChanged && (taskTipKey === key || selected === key)){
+    hideTaskTip(); showTaskTip(key);
+  }
+  if (roleChanged && selected === key)
+    document.getElementById('chat-target').textContent = '대상: ' + labelOf(key);
+  if (roleChanged && talkKey === key)
+    document.getElementById('t-title').textContent = `💬 ${ent.deptId} · ${n.role} — 근접 대화 (Enter로 입력)`;
   applyNodeFlags(ent);
   updateDetails(ent);          // ctx·activity·rate·run·progress·idle 재반영
   refreshStats();
@@ -1583,39 +1623,43 @@ function burst(ent, colorHex){
 function fxTool(f){
   const ent = nodes.get(f.key); if (!ent) return;
   if (f.tool === 'Task' || f.tool === 'Agent'){           // 유령 알바 (#6)
-    if (f.phase === 'pre') spawnGhost(f.key);
+    if (f.phase === 'pre' && !document.hidden) spawnGhost(f.key);
     else if (f.phase === 'post') despawnGhost(f.key);
   }
   if (f.phase==='post' && !f.ok){
-    pop(ent, `✗ ${f.tool||'도구'} 실패`, '#ff8080');
     addTick(`✗ ${labelOf(f.key)} · ${f.tool} 실패`, 2);
-    directorCut(ent.group.position);                       // #1 자동 줌인
     announce(`${ent.data.role}의 ${f.tool||''} 작업이 실패했습니다`);   // #8
+    if (document.hidden) return;
+    pop(ent, `✗ ${f.tool||'도구'} 실패`, '#ff8080');
+    directorCut(ent.group.position);                       // #1 자동 줌인
     weatherBump(1);                                        // #9
     return;
   }
   if (f.phase==='perm'){
+    addTick(`✋ ${labelOf(f.key)} 승인 대기 (${f.tool})`, 1);
+    announce(`승인이 필요합니다. ${ent.data.role}의 ${f.tool||'작업'} 요청`);
+    if (document.hidden) return;
     ent.anim.handupUntil = performance.now()/1000 + 4;   // 손들기
     pop(ent, `✋ 승인 대기 · ${f.tool||''}`, '#ffd166');
-    addTick(`✋ ${labelOf(f.key)} 승인 대기 (${f.tool})`, 1);
     directorCut(ent.group.position);
-    announce(`승인이 필요합니다. ${ent.data.role}의 ${f.tool||'작업'} 요청`);
     return;
   }
+  if (f.phase==='post') addTick(`${labelOf(f.key)} · ${f.tool} ✓`, 0);
+  if (document.hidden) return;
   pop(ent, `${TOOL_ICON[f.tool]||'🔧'} ${f.tool||''}`, '#bfeaff');
   burst(ent, ROLE_COLOR[ent.data.role] ?? 0x9fd8ff);
-  if (f.phase==='post') addTick(`${labelOf(f.key)} · ${f.tool} ✓`, 0);
 }
 function fxDoc(f){                                         // #11 배달 모션
   const to = nodes.get(f.to); if (!to) return;
-  linkBump(f.from, f.to);                                  // #5 협업 아크
-  const from = f.from ? nodes.get(f.from) : null;
   addTick(`📄 ${f.from?labelOf(f.from):'외부'} → ${labelOf(f.to)} 배달 ${f.bytes?`(${f.bytes}B)`:''}`, 0);
   if (pendingCmd && f.to === pendingCmd.key){
     setPanelStatus(`✅ cysr 반영 확인 (input_injected ${f.bytes||''}B 수신)`, 'ok');
     if (talkKey === f.to) talkStatus.textContent = `✅ cysr 반영 확인 (${f.bytes||''}B 수신)`;
     pendingCmd = null;
   }
+  if (document.hidden) return;   // 프레임 정지 중에도 배달 확인·티커는 유지
+  linkBump(f.from, f.to);                                  // #5 협업 아크
+  const from = f.from ? nodes.get(f.from) : null;
   // from 귀속 + 같은 층 + 유휴 아바타 → 서류 들고 보행 배달. 아니면 종이비행기 아크.
   if (from && from !== to && Math.abs(from.group.position.y - to.group.position.y) < 0.5
       && !from.override && !from.walkAnim){
@@ -1655,23 +1699,28 @@ function fxRipple(pos, color=0x8ce7ff){
   worldGroup.add(r); ripples.push({ r, life:0.8 });
 }
 function handleFx(f){
+  const visible = !document.hidden;
   if (dbg) dbg.fx[f.kind] = (dbg.fx[f.kind]||0) + 1;
   switch(f.kind){
     case 'tool': fxTool(f); break;
     case 'doc': fxDoc(f); break;
-    case 'queue': { const e=nodes.get(f.to); if(e) pop(e,`📥 큐 ${f.depth??''}`,'#9fd8ff'); break; }
+    case 'queue': { const e=nodes.get(f.to); if(visible && e) pop(e,`📥 큐 ${f.depth??''}`,'#9fd8ff'); break; }
     case 'usage': break;
     case 'todo': addTick(`☑ TODO ${f.done}/${f.total} — ${(f.path||'').split('/').pop()}`, 0);
-      drawBillboard(); break;
+      break;   // 전광판은 브리지가 라벨별로 선출한 patch_top 값으로 갱신
     case 'alert': { const e=f.key&&nodes.get(f.key);
-      if(e){ e.anim.rateLimited = true; e.set.mug.visible = true; pop(e,'☕ rate-limit','#ffcd78'); }
       addTick(`⚠ ${f.rule}: ${f.line||''}`, 1);
-      weatherBump(1); announce(`경고. ${f.rule||'시스템 경보'}`); break; }
+      announce(`경고. ${f.rule||'시스템 경보'}`);
+      if (!visible) break;
+      if(e){ e.anim.rateLimited = true; e.set.mug.visible = true; pop(e,'☕ rate-limit','#ffcd78'); }
+      weatherBump(1); break; }
     case 'deadman': { const e=f.key&&nodes.get(f.key);
-      if (e) directorCut(e.group.position);
       addTick(`🚨 master 무응답 ${f.idle_secs||'?'}초`, 2);
-      weatherBump(2); announce('마스터가 응답이 없습니다'); break; }
-    case 'bell': fxRipple(lobbyAnchor, f.error?0xff8080:0x8ce7ff); drawBillboard();
+      announce('마스터가 응답이 없습니다');
+      if (!visible) break;
+      if (e) directorCut(e.group.position);
+      weatherBump(2); break; }
+    case 'bell': if (visible){ fxRipple(lobbyAnchor, f.error?0xff8080:0x8ce7ff); drawBillboard(); }
       addTick(`${f.error?'⚠':'🔔'} 스케줄 ${f.job||''}`, f.error?1:0); break;
     case 'spawn': addTick(`＋ 입사: ${f.key}`, 0); break;
     case 'despawn': addTick(`－ 퇴거: ${f.key}`, 1); break;
@@ -1680,17 +1729,17 @@ function handleFx(f){
       addTick(`${f.on?'▶':'■'} scoped 프로세스 ${f.pid}`, 0); break; }
     case 'idle': break;
     case 'progress': {                                  // #6 진행률 링 갱신 + 펄스 1회
-      const e = nodes.get(f.key); if (e){
+      const e = nodes.get(f.key); if (visible && e){
         if (f.pct != null){ e.data.progress = { ...(e.data.progress||{}),
           task:f.task, stage:f.stage, pct:f.pct }; updateProgress(e); }
         e.progPulse = 1; if (dbg) dbg.ringPulse++;
       } break; }
     case 'runcard': {                                   // #7 작업 카드 실패/완료
       const e = nodes.get(f.key);
-      if (f.phase === 'failed'){ if (e) flashFailCard(e);
+      if (f.phase === 'failed'){ if (visible && e) flashFailCard(e);
         addTick(`✗ ${labelOf(f.key)} 작업 실패${f.task?' · '+f.task:''}`, 2);
         if (dbg) dbg.runcardFail++; }
-      else if (f.phase === 'succeeded'){ if (e) burst(e, 0x6ee1be);
+      else if (f.phase === 'succeeded'){ if (visible && e) burst(e, 0x6ee1be);
         addTick(`✓ ${labelOf(f.key)} 작업 완료${f.task?' · '+f.task:''}`, 0);
         if (dbg) dbg.runcardOk++; }
       else addTick(`${labelOf(f.key)} 작업 ${f.phase||''}`, 0);
@@ -1720,10 +1769,11 @@ function reviewerNodes(reviewer){
   });
 }
 function handleVerdict(f){
-  const col = VERDICT_COL[f.verdict] || 0x9fd8ff;
-  const matched = reviewerNodes(f.reviewer);
   addTick(`⚖ ${f.reviewer||''} ${f.verdict||''}${f.target?' · '+f.target:''}`,
     f.verdict==='BLOCK'?2 : f.verdict==='ACCEPT'?0 : 1);
+  if (document.hidden) return;
+  const col = VERDICT_COL[f.verdict] || 0x9fd8ff;
+  const matched = reviewerNodes(f.reviewer);
   matched.forEach(e=> pop(e, `⚖ ${f.verdict||''}`, '#'+col.toString(16).padStart(6,'0')));
   if (matched.length){ gatherReview(matched); if (dbg) dbg.reviewConvened++; }
 }
@@ -1766,6 +1816,7 @@ function makeBubble(text){
   return sp;
 }
 function sayAt(pos, text, life=5.5){
+  if (document.hidden) return;
   const sp = makeBubble(text);
   sp.position.copy(pos).add(new THREE.Vector3(0, 2.35, 0));
   worldGroup.add(sp); bubbles.push({ s:sp, life });
@@ -1841,9 +1892,8 @@ function buildOwner(roofY){
   owner = { pr, plan: [], walkPh: 0, busy: false };
 }
 const WALK_SPEED = 2.6, RIDE_SPEED = 3.4;
-function ownerDeliver(key, text, opts={}){
-  const ent = nodes.get(key); if (!owner || !ent) return false;
-  if (owner.busy){ addChat('sy','시스템','주인이 이동 중입니다 — 잠시 후 다시.'); return false; }
+function ownerDeliver(key, text){   // 전송 성공 뒤 연출만 — 재구축·이동 중에도 전송과 무관
+  const ent = nodes.get(key); if (!owner || !ent || owner.busy || document.hidden) return;
   const tp = ent.group.position;
   const floorY = tp.y;
   const deskFront = new THREE.Vector3(tp.x, floorY+0.74, tp.z+1.35);
@@ -1853,7 +1903,6 @@ function ownerDeliver(key, text, opts={}){
     { t:'focus', y: floorY },                       // 층 진입 = 층 줌인 (#2)
     { t:'walk', to: deskFront },
     { t:'say', text },
-    { t:'post', key, text, meeting: opts.meeting || false },
     { t:'wait', s: 2.0 },
     { t:'walk', to:new THREE.Vector3(ELEV.x, floorY+0.74, ELEV.z) },
     { t:'ride', y: ownerHome.y },
@@ -1861,8 +1910,6 @@ function ownerDeliver(key, text, opts={}){
     { t:'walk', to: ownerHome.clone() },
   ];
   owner.busy = true;
-  addChat('o','👑 주인',(opts.meeting?'[회의 소집] ':'')+text);
-  return true;
 }
 function advanceOwner(dt, t){
   if (!owner || !owner.plan.length){
@@ -1890,11 +1937,6 @@ function advanceOwner(dt, t){
     setTimeout(releaseCam, 1200); owner.plan.shift();
   } else if (step.t === 'say'){
     sayAt(g.position, step.text); owner.plan.shift();
-  } else if (step.t === 'post'){
-    postCommand(step.key, step.text, step.meeting).then(ok=>{
-      if (!ok) addChat('sy','시스템','전달 실패 — 게이트 거부 또는 브리지 오류');
-    });
-    owner.plan.shift();
   } else if (step.t === 'wait'){
     step.s -= dt; if (step.s <= 0) owner.plan.shift();
   } else if (step.t === 'arrive'){
@@ -2106,11 +2148,13 @@ function fxDog(f){                             // {t:'dog', kind:'kill'|'alert',
   if (!dog) return;
   if (dog.state === 'transit') return;         // 이동 중엔 신규 반응 무시(코얼레싱은 브리지가 담당)
   if (f.kind === 'kill'){
-    dog.killPid = f.pid;
     addTick(`🐶 watchdog: 중복 프로세스 감지 — 강아지 출동${f.pid!=null?' (pid '+f.pid+')':''}`, 1);
+    if (document.hidden) return;
+    dog.killPid = f.pid;
     dogTransitTo(SERVER_Y, 'kill_run');
   } else if (f.kind === 'alert'){
     addTick(`🐶 watchdog 경보: 프로세스 과다${f.count?' ('+f.count+')':''}`, 1);
+    if (document.hidden) return;
     let ty = dog.grp.position.y;               // sid → 노드 층(있으면), 없으면 현재 층에서 짖기
     if (f.sid != null){
       for (const e of nodes.values()){ if (String(e.data.key).includes(String(f.sid))){ ty = e.group.position.y; break; } }
@@ -2121,14 +2165,50 @@ function fxDog(f){                             // {t:'dog', kind:'kill'|'alert',
 }
 
 async function postCommand(key, text, meeting){
+  const j = await commandResult(key, (meeting?'[회의 소집] ':'') + text);
+  return j.error==='command_timeout' ? null : j.ok;
+}
+
+const commandUnknown = '접수 여부 미확인(응답 확인 실패) — 해당 좌석을 확인하고 안 들어갔을 때만 다시 보내세요';
+
+// 같은 화면의 입력 순서를 HTTP 도착 순서에 맡기지 않는다. 기다리다 빠진 글은 나중에도 보내지 않는다.
+const commandLines = new Map();
+async function commandResult(key, text){
+  let line = commandLines.get(key);
+  if (line){
+    const ready = await new Promise(resolve=>{
+      const next = ()=>{ clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(()=>{
+        line.splice(line.indexOf(next), 1);
+        resolve(false);
+      }, 5000);
+      line.push(next);
+    });
+    if (!ready) return {ok:false, error:'앞 지시 전송 중'};
+  } else {
+    commandLines.set(key, line = []);
+  }
+  let timer;
   try {
-    const r = await fetch('/command', { method:'POST',
+    const controller = new AbortController();
+    const timeout = new Promise(resolve=>{
+      timer = setTimeout(()=>{
+        resolve({ok:false, error:'command_timeout'});
+        controller.abort();
+      }, 30000);   // 브리지 대기 5초 + CLI 두 번 각 10초
+    });
+    const reply = fetch('/command', { method:'POST', signal:controller.signal,
       headers: { 'Content-Type':'application/json', 'X-HUD-Token': HUD_TOKEN },
-      body: JSON.stringify({ key, text: (meeting?'[회의 소집] ':'') + text }) });
-    const j = await r.json();
+      body: JSON.stringify({ key, text }) }).then(r=>r.json());
+    const j = await Promise.race([reply, timeout]);
     if (j.ok) pendingCmd = { key, at: performance.now() };
-    return j.ok;
-  } catch(e){ return false; }
+    return j;
+  } catch(e){ return {ok:false, error:'브리지 오류'}; }
+  finally {
+    clearTimeout(timer);
+    if (line.length) line.shift()();
+    else commandLines.delete(key);
+  }
 }
 
 // ---------- 클릭 선택 · 지시 패널 (조작) ----------
@@ -2212,6 +2292,7 @@ addEventListener('pointermove', e=>{
 function openPanel(key){
   const ent = nodes.get(key); if (!ent) return;
   selected = key;
+  document.getElementById('p-send').disabled = panelSending.has(key);
   showTaskTip(key);          // #4 선택 시 task 전문 표시
   fillPanel(ent);
   document.getElementById('chat-target').textContent = '대상: ' + labelOf(key);
@@ -2223,10 +2304,12 @@ function fillPanel(ent){
   const title = document.getElementById('p-title');
   title.textContent = `${n.dept_label || ent.deptId} · ${n.role}`;   // 표시는 dept_label — raw 키 비노출
   title.title = n.key;                                                // 키는 불투명 토큰 — tooltip 보조 노출만
-  document.getElementById('p-meta').innerHTML =
+  const meta = document.getElementById('p-meta');
+  meta.textContent =
     `상태 ${PRESENCE_KO[n.presence]||n.presence} (conf ${n.presence_conf}) · ctx ${n.ctx?.pct??'—'}%`
-    + ` · agent ${n.agent||'—'}<br>task: ${n.task||'—'}`
-    + (n.flags?.length ? `<br>flags: ${n.flags.join(', ')}` : '');
+    + ` · agent ${n.agent||'—'}`;
+  meta.append(document.createElement('br'), 'task: ' + (n.task||'—'));
+  if (n.flags?.length) meta.append(document.createElement('br'), 'flags: ' + n.flags.join(', '));
 }
 function closePanel(){ selected = null; panel.style.display = 'none'; pendingCmd = null; hideTaskTip(); }
 if (dbg){
@@ -2309,25 +2392,27 @@ function setPanelStatus(msg, cls){
   const el = document.getElementById('p-status');
   el.textContent = msg; el.className = 'status ' + (cls||'');
 }
+const panelSending = new Set();
 document.getElementById('p-send').onclick = async ()=>{
   if (!selected) return;
-  const text = document.getElementById('p-text').value.trim();
+  const key = selected, input = document.getElementById('p-text'), raw = input.value, text = raw.trim();
   if (!text){ setPanelStatus('지시가 비어 있다', 'err'); return; }
   const btn = document.getElementById('p-send'); btn.disabled = true;
   setPanelStatus('전송 중…', '');
-  try {
-    const r = await fetch('/command', { method:'POST',
-      headers: { 'Content-Type':'application/json', 'X-HUD-Token': HUD_TOKEN },
-      body: JSON.stringify({ key: selected, text }) });
-    const j = await r.json();
-    if (j.ok){
-      pendingCmd = { key: selected, at: performance.now() };
-      setPanelStatus('주입됨 — cysr pane 반영·배달 이벤트 대기…', 'ok');
-      addTick(`🕹 지시 전송 → ${labelOf(selected)}: ${text.slice(0,40)}`, 1);
-      document.getElementById('p-text').value = '';
-    } else setPanelStatus(`거부: ${j.error}`, 'err');
-  } catch(e){ setPanelStatus('전송 실패: ' + e.message, 'err'); }
-  btn.disabled = false;
+  panelSending.add(key);
+  const j = await commandResult(key, text);
+  panelSending.delete(key);
+  btn.disabled = panelSending.has(selected);
+  if (j.ok){
+    addTick(`🕹 지시 전송 → ${labelOf(key)}: ${text.slice(0,40)}`, 1);
+    if (selected !== key) return;
+    setPanelStatus('주입됨 — cysr pane 반영·배달 이벤트 대기…', 'ok');
+    if (input.value === raw) input.value = '';
+  } else {
+    const msg = j.error==='command_timeout' ? commandUnknown : '전송 실패: ' + j.error;
+    if (selected === key) setPanelStatus(msg, 'err');
+    if (selected !== key || input.value !== raw) addChat('sy','시스템',`${msg} → ${labelOf(key)}: ${raw}`);
+  }
 };
 
 // ---------- D6 카페·상점 선물 흐름 (Phase B — 알림 텍스트만 발송) ----------
@@ -2338,10 +2423,14 @@ function setShopStatus(msg, cls){ const el = document.getElementById('shop-statu
 function openShop(item){
   shopItem = item;
   document.getElementById('shop-title').textContent = (item.kind==='latte'?'☕ ':'🎁 ') + item.name;
-  const acc = (item.accounts && item.accounts.length)
-    ? `<br><span style="color:#b58a55">가용 계정: ${item.accounts.join(', ')}</span>` : '';
-  document.getElementById('shop-desc').innerHTML = item.desc + acc;
-  document.getElementById('shop-targets').innerHTML = '';
+  const desc = document.getElementById('shop-desc');
+  desc.textContent = item.desc;
+  if (item.accounts?.length){
+    const acc = document.createElement('span'); acc.style.color = '#b58a55';
+    acc.textContent = '가용 계정: ' + item.accounts.join(', ');
+    desc.append(document.createElement('br'), acc);
+  }
+  document.getElementById('shop-targets').textContent = '';
   setShopStatus('', '');
   const gift = document.getElementById('shop-gift'); gift.style.display = '';
   shopEl.style.display = 'block';
@@ -2351,7 +2440,7 @@ document.getElementById('shop-close').onclick = closeShop;
 document.getElementById('shop-gift').onclick = ()=>{
   if (!shopItem) return;
   if (HUD_TOKEN.startsWith('__')){ setShopStatus('조작 비활성 — 브리지 경유 접속 필요', 'err'); return; }
-  const wrap = document.getElementById('shop-targets'); wrap.innerHTML = '';
+  const wrap = document.getElementById('shop-targets'); wrap.textContent = '';
   const hint = document.createElement('div'); hint.className = 'meta';
   hint.textContent = '받을 직원 선택 (대기/꾸벅만 활성):'; wrap.appendChild(hint);
   let any = false;
@@ -2377,7 +2466,7 @@ async function giftTo(key){
   if (ok){ setShopStatus(`✅ ${labelOf(key)}에게 전달됨 — cysr 반영 대기`, 'ok');
     addTick(`${shopItem.kind==='latte'?'☕':'🎁'} 카페 선물 → ${labelOf(key)}`, 0);
     showGiftMug(key); }
-  else setShopStatus('게이트 거부 또는 브리지 오류', 'err');
+  else setShopStatus(ok===null ? commandUnknown : '게이트 거부 또는 브리지 오류', 'err');
 }
 function showGiftMug(key){
   const ent = nodes.get(key); if (!ent) return;
@@ -2555,9 +2644,16 @@ function convene(){
   const deptId = sel.deptId;
   const members = [...nodes.values()].filter(e=>e.deptId===deptId && e.data.presence!=='dead');
   if (!members.length) return;
-  const topic = document.getElementById('chat-input').value.trim() || '부서 회의';
-  document.getElementById('chat-input').value = '';
-  members.forEach(e=> postCommand(e.data.key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false));
+  const input = document.getElementById('chat-input'), raw = input.value, topic = raw.trim() || '부서 회의';
+  input.value = '';
+  members.forEach(async e=>{
+    const key = e.data.key;
+    const ok = await postCommand(key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false);
+    if (!ok){
+      addChat('sy','시스템',`회의 소집 ${ok===null ? commandUnknown : '전달 실패'} → ${labelOf(key)}: ${topic}`);
+      if (!input.value) input.value = raw;
+    }
+  });
   const plan = floorPlans.get(deptId) || floorPlanOf(deptId, shuffleSeed, members.length);
   const gx = plan.gather.x, gz = plan.gather.z;              // 집합점 = 회의실 중심(plan SOT)
   const rx = plan.meeting.w/2 - 0.4, rz = plan.meeting.d/2 - 0.4;   // 링 = 회의실 AABB 내부(상수 금지)
@@ -2616,6 +2712,7 @@ tlSlider.addEventListener('input', async ()=>{
   const v = +tlSlider.value;
   if (v >= 1000){ exitReplay(); return; }
   if (!replay.loaded) await loadHistory();
+  if (+tlSlider.value !== v) return;   // 기록을 기다리는 사이 LIVE 복귀·다른 시각 선택
   replay.t1 = Date.now()/1000;
   replay.t0 = replay.t1 - 21600;
   replay.simT = replay.t0 + (replay.t1 - replay.t0)*(v/1000);
@@ -2623,7 +2720,11 @@ tlSlider.addEventListener('input', async ()=>{
   if (replay.idx < 0) replay.idx = replay.events.length;
   replay.mode = true;
 });
-function exitReplay(){ replay.mode = false; tlSlider.value = 1000; tlLabel.textContent = 'LIVE'; }
+function exitReplay(){
+  const wasPlaying = replay.mode;
+  replay.mode = false; tlSlider.value = 1000; tlLabel.textContent = 'LIVE';
+  if (wasPlaying) fetchWorld();
+}
 function replayTick(dt){
   replay.simT += dt*90;   // 90배속
   while (replay.idx < replay.events.length && replay.events[replay.idx].ts <= replay.simT){
@@ -2654,7 +2755,8 @@ const legend = document.getElementById('legend');
 [['#63c47f','활동중(타이핑)'],['#3fb8dd','대기'],['#ffcc55','꾸벅(1h−)'],
  ['#8a93a6','수면(책상에 엎드림)'],['#ff5a5a','ctx≥90% · quiescing'],['#556677','빈 자리(dead)']]
  .forEach(([c,t])=>{ const d=document.createElement('div');
-   d.innerHTML=`<i style="background:${c}"></i>${t}`; legend.appendChild(d); });
+   const icon=document.createElement('i'); icon.style.background=c;
+   d.append(icon,t); legend.appendChild(d); });
 
 // ---------- 근접 대화 팝업 (2026-07-07 — 실전달·흉내 아님) ----------
 const talkEl = document.getElementById('talk');
@@ -2704,18 +2806,28 @@ function proximityTick(){
   } else hideTalk();
 }
 async function talkSend(){
-  const text = talkInput.value.trim();
+  const key = talkKey, raw = talkInput.value, text = raw.trim();
   if (!text || !talkKey) return;
   if (HUD_TOKEN.startsWith('__')){ talkStatus.textContent = '조작 비활성 — 브리지 경유 접속 필요'; return; }
   talkInput.value = '';
-  sayAt(owner.pr.grp.position, text, 4.5);                  // 주인 말풍선
-  addChat('o', '👑 주인(근접)', text);
   talkStatus.textContent = '전송 중…';
-  const ok = await postCommand(talkKey, text, false);       // 실전달 — cys send + Return
-  talkStatus.textContent = ok ? '주입됨 — cysr 반영 대기…' : '게이트 거부 또는 브리지 오류';
+  const ok = await postCommand(key, text, false);
+  if (!ok){
+    const msg = ok===null ? commandUnknown : '전달 실패';
+    addChat('sy','시스템',`${msg} → ${labelOf(key)}: ${raw}`);
+    if (talkKey === key){
+      talkStatus.textContent = ok===null ? commandUnknown : '전달 실패 — 게이트 거부 또는 브리지 오류';
+      if (!talkInput.value) talkInput.value = raw;
+    }
+    return;
+  }
+  addChat('o', '👑 주인(근접)', text);
+  if (talkKey !== key) return;
+  talkStatus.textContent = '주입됨 — cysr 반영 대기…';
+  if (owner) sayAt(owner.pr.grp.position, text, 4.5);
 }
 talkInput.addEventListener('keydown', e=>{
-  if (e.key === 'Enter'){ talkSend(); e.stopPropagation(); }
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229){ talkSend(); e.stopPropagation(); }
   if (e.key === 'Escape'){ talkInput.blur(); e.stopPropagation(); }
 });
 document.getElementById('t-send').onclick = talkSend;
@@ -2723,16 +2835,25 @@ document.getElementById('t-peek').onclick = peekSelected;
 addEventListener('keydown', e=>{                            // Enter = 말 걸기 (게임식)
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-  if (e.key === 'Enter' && talkKey){ talkInput.focus(); e.preventDefault(); }
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && talkKey){ talkInput.focus(); e.preventDefault(); }
 });
 
 // ---------- 채팅·버튼 핸들러 (#2 MMORPG) ----------
-document.getElementById('chat-input').addEventListener('keydown', e=>{
-  if (e.key !== 'Enter') return;
-  const text = e.target.value.trim(); if (!text) return;
-  if (!selected){ addChat('sy','시스템','대상이 없습니다 — 직원을 클릭하세요'); return; }
+document.getElementById('chat-input').addEventListener('keydown', async e=>{
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
+  const input = e.target, raw = input.value, text = raw.trim(), key = selected;
+  if (!text) return;
+  if (!key || !nodes.has(key)){ addChat('sy','시스템','대상이 없습니다 — 직원을 클릭하세요'); return; }
   if (HUD_TOKEN.startsWith('__')){ addChat('sy','시스템','브리지 경유 접속이 아니라 조작 불가'); return; }
-  if (ownerDeliver(selected, text)) e.target.value = '';
+  input.value = '';
+  const ok = await postCommand(key, text, false);
+  if (!ok){
+    addChat('sy','시스템',`${ok===null ? commandUnknown : '전달 실패'} → ${labelOf(key)}: ${raw}`);
+    if (!input.value) input.value = raw;   // 전송 중 새로 친 글은 보존
+    return;
+  }
+  addChat('o','👑 주인',text);
+  ownerDeliver(key, text);
 });
 async function peekSelected(){
   if (!selected){ addChat('sy','시스템','대상 없음 — 직원을 클릭'); return; }
@@ -2769,7 +2890,18 @@ document.getElementById('b-voice').onclick = (e)=>{
 // ---------- SSE ----------
 const connDot = document.getElementById('conn'), connT = document.getElementById('conn-t');
 async function fetchWorld(){
-  try { const w = await (await fetch('/world')).json(); buildWorld(w); } catch(e){}
+  const before = lastWorld, late = [];
+  lateFrames.add(late);
+  try {
+    const r = await fetch('/world');
+    if (!r.ok) throw Error();
+    const w = await r.json();
+    lateFrames.delete(late);
+    if (lastWorld !== before) return;   // 그 사이 새 world가 왔으면 유지
+    buildWorld(w);
+    late.forEach(again=>again());       // 늦은 자료라고 버리면 바쁜 화면은 끝내 못 맞춘다
+  } catch(e){ addTick('현재 상태를 불러오지 못했습니다', 1); }
+  finally { lateFrames.delete(late); }
 }
 function connect(){
   const es = new EventSource('/stream');
@@ -2793,6 +2925,7 @@ addChat('sy','시스템','메타버스 오피스 가동 — 직원 클릭 → En
 // ---------- 루프 ----------
 let last = performance.now();
 function frame(now){
+  if (document.hidden){ last = now; requestAnimationFrame(frame); return; }
   const dt = Math.min((now-last)/1000, 0.05); last = now;
   const t = now/1000;
   nodes.forEach(ent=>{

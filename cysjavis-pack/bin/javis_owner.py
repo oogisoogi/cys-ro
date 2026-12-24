@@ -164,7 +164,7 @@ class Lock:
 
 def _load_json(path, default):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except (OSError, ValueError):
         return default
@@ -181,18 +181,32 @@ class StateUnreadable(Exception):
 EXIT_UNREADABLE = 3                                         # 훅: 원장 못 읽음 = 아무것도 안 씀(셸이 기록 1줄)
 
 
-def _load_json_for_write(path, default):
+def _load_json_for_write(path, default, check=None):
     """되쓰기 앞 판독 — 없음 = default · 깨진 JSON = default(종전 그대로) · 있는데 못 읽음 = StateUnreadable.
-    못 읽은 것을 빈 값으로 접어 되쓰면 오너 할 일·설정·이월이 통째로 사라진다(1124 readerr)."""
+    설정 변경·이월 정산(check 지정)은 파손본을 먼저 보관해야 기본값으로 복구할 수 있다."""
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
     except FileNotFoundError:
-        return default
-    except ValueError:
         return default
     except OSError as e:
         raise StateUnreadable(path, e)
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+        if check is None or check(data):
+            return data
+    except ValueError:
+        pass
+    if check is not None:
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".broken-",
+                                             delete=False) as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            raise StateUnreadable(path, e)
+    return default
 
 
 def _note_skip(event, err):
@@ -205,11 +219,11 @@ def _note_skip(event, err):
         pass
 
 
-def _update_json(path, default, fn):
+def _update_json(path, default, fn, check=None):
     """잠금 안에서 최신 값을 읽어 고친 뒤 원자 교체(읽기-수정-쓰기 경합으로 남의 변경을 지우지 않게).
     못 읽으면 쓰지 않고 StateUnreadable(1124 readerr)."""
     with Lock(path):
-        data = _load_json_for_write(path, default)
+        data = _load_json_for_write(path, default, check=check)
         res = fn(data)
         _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
     return res
@@ -270,7 +284,7 @@ def update_config(changes):
         for k, v in CONFIG_DEFAULTS.items():
             c.setdefault(k, v)
         return dict(c)
-    return _update_json(_config_path(), {}, f)
+    return _update_json(_config_path(), {}, f, check=lambda c: isinstance(c, dict))
 
 
 # ── ① 오래 지킬 지시(규칙) ─────────────────────────────────────────────────────
@@ -842,8 +856,13 @@ def _fit(event, must, groups):
 
 # ── 턴 정산(이월) ─────────────────────────────────────────────────────────────
 def _load_carry(for_write=False):
-    c = (_load_json_for_write if for_write else _load_json)(_carry_path(), {})
-    return c.get("items", []) if isinstance(c, dict) else []
+    def valid(c):
+        return (isinstance(c, dict) and isinstance(c.get("items"), list)
+                and all(isinstance(x, dict) for x in c["items"]))
+
+    path = _carry_path()
+    c = _load_json_for_write(path, {}, check=valid) if for_write else _load_json(path, {})
+    return c["items"] if valid(c) else []
 
 
 def _save_carry(items):

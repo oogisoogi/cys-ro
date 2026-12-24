@@ -76,7 +76,7 @@ Follow this priority order. Explicit user preference always beats observed files
 3. **Check for an existing global directory:**
    ```bash
    project=$(basename "$(git rev-parse --show-toplevel)")
-   ls -d ~/.config/superpowers/worktrees/$project 2>/dev/null
+   ls -d "$HOME/.config/superpowers/worktrees/$project" 2>/dev/null
    ```
    If found, use it (backward compatibility with legacy global path).
 
@@ -94,7 +94,7 @@ git check-ignore -q .worktrees 2>/dev/null || git check-ignore -q worktrees 2>/d
 
 **Why critical:** Prevents accidentally committing worktree contents to repository.
 
-Global directories (`~/.config/superpowers/worktrees/`) need no verification.
+Global directories (`$HOME/.config/superpowers/worktrees/`) need no verification.
 
 #### Create the Worktree
 
@@ -102,11 +102,11 @@ Global directories (`~/.config/superpowers/worktrees/`) need no verification.
 project=$(basename "$(git rev-parse --show-toplevel)")
 
 # Determine path based on chosen location
-# For project-local: path="$LOCATION/$BRANCH_NAME"
-# For global: path="~/.config/superpowers/worktrees/$project/$BRANCH_NAME"
+# For project-local: worktree_dir="$LOCATION/$BRANCH_NAME"
+# For global: worktree_dir="$HOME/.config/superpowers/worktrees/$project/$BRANCH_NAME"
 
-git worktree add "$path" -b "$BRANCH_NAME"
-cd "$path"
+git worktree add "$worktree_dir" -b "$BRANCH_NAME"
+cd "$worktree_dir"
 ```
 
 **Sandbox fallback:** If `git worktree add` fails with a permission error (sandbox denial), tell the user the sandbox blocked worktree creation and you're working in the current directory instead. Then run setup and baseline tests in place.

@@ -47,7 +47,7 @@ a = ap.parse_args()
 
 # ── 의존 점검(조용한 실패·자동 설치 금지) ──
 try:
-    from PIL import Image, ImageFilter, ImageEnhance, ImageChops, UnidentifiedImageError
+    from PIL import Image, ImageOps, ImageFilter, ImageEnhance, ImageChops, UnidentifiedImageError
 except ImportError:
     die(5, 'Pillow(그림 처리 라이브러리)가 없습니다.',
         '설치: python3 -m pip install Pillow  — 설치 뒤 같은 명령을 다시 실행하세요.')
@@ -99,7 +99,8 @@ if not os.path.isfile(a.src):
 if os.path.getsize(a.src) == 0:
     die(2, f'원본 파일이 비어 있습니다(0바이트): {a.src}')
 try:
-    im = Image.open(a.src); im.load(); im = im.convert('RGB')
+    with Image.open(a.src) as original:
+        im = ImageOps.exif_transpose(original).convert('RGB')
 except (UnidentifiedImageError, OSError) as e:
     die(2, f'그림 파일로 읽을 수 없습니다: {a.src}', f'(JPG·PNG·WebP 등 그림 파일인지, 내려받다 깨지지 않았는지 확인하세요 · {type(e).__name__})')
 W0, H0 = im.size

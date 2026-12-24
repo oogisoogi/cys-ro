@@ -2555,9 +2555,16 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
     try:
         data = {}
         existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
-        if os.path.isfile(settings_path):
+        # isfile 은 일시 거부도 False 로 접는다. 실제로 없을 때만 빈 설정에서 시작한다.
+        try:
+            fd, _st = _open_unblocking_ro(settings_path, nofollow=True)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            return "기존 settings.json 열기 실패 — 덮어쓰기 거부: %s (%s)" % (settings_path, e)
+        else:
             try:
-                with open(settings_path, encoding="utf-8") as f:
+                with os.fdopen(fd, encoding="utf-8") as f:
                     data = json.load(f)
             except (OSError, ValueError) as e:
                 return ("기존 settings.json 파싱 실패 — 덮어쓰기 거부(수동 복구 필요): %s (%s)"
@@ -3256,11 +3263,81 @@ class Preflight:
     # ── 공용 수리: 파손 JSON을 백업 후 템플릿으로 복원 ──
     # 파싱이 죽은 파일은 '유효한 사용자 수정'이 아니다 — .broken 백업을 남기고
     # init-pack 템플릿으로 되살리는 것이 안전한 결정론 수리다(내용 손실 없음: 백업 보존).
+    def _strip_bom(self, path):
+        """맨 앞 BOM(윈도우 메모장)만 뗀다 — 내용은 그대로. 여기서 넘어가기만 하면 엄격히 읽는 다른 도구가 조용히 빈 값을 쓴다.
+        BOM 뒤 JSON 이 정상인데 못 쓰면 파손 복원 대신 다음 부트 재시도 사유를 돌려준다."""
+        if not self.fix or os.path.islink(path):
+            return
+        if os.path.basename(path) != "schedule.json":
+            return self._strip_bom_bytes(path)
+        # cys·cysd 순서 그대로: mkdir → flock(윈은 LockFileEx 와 겹치는 byte 0) → 판독·교체.
+        directory = path + ".lock"
+        lock_path = path + ".cys-lock"
+        try:
+            os.mkdir(directory)
+            try:
+                if _is_link_like(lock_path):
+                    raise OSError("잠금 파일이 링크임")
+                with open(lock_path, "a+b", opener=_open_nofollow) as f:
+                    got = _try_lock_nb(f)
+                    if got is False or (got is None and os.name != "nt"):
+                        raise OSError("예약 파일 잠금 불가")
+                    return self._strip_bom_bytes(path, compare=got is None)
+            finally:
+                os.rmdir(directory)
+        except OSError as e:
+            # 바쁜 정상 파일은 읽기만. BOM·판독 실패를 파손 복원으로 넘기지 않는다.
+            try:
+                with open(path, encoding="utf-8") as f:
+                    json.load(f)
+            except (OSError, ValueError):
+                return ("[bom-retry] schedule.json 수리 보류(%s) — 다음 부트 재시도. "
+                        "계속되면 예약 저장 종료·잠금 경로 권한 확인 후 --fix 재실행" % e)
+
+    def _strip_bom_bytes(self, path, compare=False):
+        tmp = path + ".bom-%d.tmp" % os.getpid()
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if not raw.startswith(b"\xef\xbb\xbf"):
+                return
+            json.loads(raw[3:].decode("utf-8"))   # 떼어도 파손이면 파손 복원의 몫
+        except OSError:
+            if os.path.basename(path) == "schedule.json":
+                raise  # 읽기 거부 뒤 BOM 을 파손으로 오인하지 않게 위에서 수리 보류
+            return
+        except ValueError:
+            return
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw[3:])
+            shutil.copymode(path, tmp)
+            if compare:
+                # 윈 바이트 잠금 기구가 없으면 일시 거부 뒤에도 매번 원본을 대조한다.
+                def replace_current():
+                    with open(path, "rb") as f:
+                        if f.read() != raw:
+                            raise OSError("예약 변경 감지 — 다음 부트에 재시도")
+                    os.replace(tmp, path)
+
+                rmw = getattr(_lock, "rmw_with_retry", None)
+                rmw(replace_current) if rmw else replace_current()
+            else:
+                (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return "[bom-retry] %s BOM 제거 실패(내용 보존): %s" % (os.path.basename(path), e)
+        sys.stderr.write("[preflight] %s: 맨 앞 BOM 만 뗌(내용 그대로)\n" % os.path.basename(path))
+
     def restore_broken_json(self, path):
         if not self.fix:
             return False
         if os.path.islink(path):
             return False  # symlink 거부 — 링크 너머 실파일 훼손 차단(TOCTOU 방어)
+        kept = None
         try:
             if os.path.isfile(path):
                 kept, n = path + ".broken-preflight", 1
@@ -3271,7 +3348,31 @@ class Preflight:
         except OSError:
             return False
         self._init_pack_ran = None  # 파일을 치웠으니 재시도 허용
-        return self.repair_via_init_pack() and os.path.isfile(path)
+        if self.repair_via_init_pack() and os.path.isfile(path):
+            return True
+        if kept is not None:
+            # 설치가 시간 초과여도 팩 교체 뒤 새 예약이 저장됐을 수 있다. 윈 재시도마다 다시 읽는다.
+            def rollback():
+                if os.path.islink(path):
+                    return
+                try:
+                    with open(path, encoding="utf-8-sig") as f:
+                        before = os.fstat(f.fileno())
+                        json.load(f)
+                    return  # 정상 파일과 .broken-preflight 둘 다 보존
+                except FileNotFoundError:
+                    pass
+                except ValueError:
+                    if not os.path.samestat(before, os.stat(path)):
+                        return  # 파싱 중 교체됨
+                os.replace(kept, path)
+
+            try:
+                rmw = getattr(_lock, "rmw_with_retry", None)
+                rmw(rollback) if rmw else rollback()
+            except OSError as e:
+                sys.stderr.write("[preflight] 원본 복귀 실패(%s → %s): %s\n" % (kept, path, e))
+        return False
 
     # ── C05 agents.json 역할 매핑 ──
     def c05_agents(self):
@@ -3282,6 +3383,10 @@ class Preflight:
         if not os.path.isfile(p) and self.fix and self.repair_via_init_pack():
             pass
         fixed_broken = False
+        bom_error = self._strip_bom(p)
+        if bom_error:
+            self.add(cid, FAIL, bom_error)
+            return
         try:
             data = json.load(open(p, encoding="utf-8"))
         except (OSError, ValueError) as e:
@@ -3328,6 +3433,10 @@ class Preflight:
                 else:
                     problems.append("%s 없음" % f)
                     continue
+            bom_error = self._strip_bom(p)
+            if bom_error:
+                problems.insert(0, bom_error)
+                continue
             try:
                 json.load(open(p, encoding="utf-8"))
             except (OSError, ValueError) as e:
@@ -4314,7 +4423,7 @@ class Preflight:
             return
         p = os.path.join(pack_dir(), "schedule.json")
         try:
-            data = json.load(open(p, encoding="utf-8"))
+            data = json.load(open(p, encoding="utf-8-sig"))
         except (OSError, ValueError) as e:
             self.add(cid, FAIL, "schedule.json 읽기/파싱 실패: %s (C06 먼저)" % e)
             return
@@ -4728,12 +4837,15 @@ class Preflight:
         wp = os.environ.get("CYS_WORKER_PROFILE_DIR", "")
         if not wp:
             try:
-                wp = open(os.path.expanduser("~/.cys/worker-profile-dir"), encoding="utf-8").read().strip()
-            except OSError:
+                with open(os.path.expanduser("~/.cys/worker-profile-dir"), encoding="utf-8") as f:
+                    wp = f.read().strip()
+            except FileNotFoundError:
                 wp = ""
-        wp = os.path.expanduser(wp or "~/.claude-worker")
+            except (OSError, UnicodeError):
+                wp = None  # 기본 프로필에 엉뚱하게 신뢰 승인을 쓰지 않는다
+        worker = os.path.join(os.path.expanduser(wp or "~/.claude-worker"), ".claude.json") if wp is not None else None
         return [("master", os.path.expanduser("~/.cys/claude/.claude.json"), False),
-                ("worker", os.path.join(wp, ".claude.json"), True)]
+                ("worker", worker, True)]
 
     @staticmethod
     def _mcp_enabled(config_path, project_root, name):
@@ -4749,11 +4861,11 @@ class Preflight:
             or bool(pe.get("enableAllProjectMcpServers"))
         return (en, bool(pe.get("hasTrustDialogAccepted")))
 
-    def _serena_activation_gaps(self):
+    def _serena_activation_gaps(self, nodes):
         """읽기전용 탐지 — .claude.json 미변경. enable/trust 미충족 항목 리스트."""
         gaps = []
-        for label, path, needs_trust in self._serena_nodes():
-            if not os.path.isfile(path):
+        for label, path, needs_trust in nodes:
+            if not path or not os.path.isfile(path):
                 continue
             enabled, trust = self._mcp_enabled(path, SERENA_PROJECT, "serena")
             if not enabled:
@@ -4884,7 +4996,7 @@ class Preflight:
                 miss.append("probe --self-test 실행불가")
         sched = os.path.join(pack_dir(), "schedule.json")
         try:
-            jobs = json.load(open(sched, encoding="utf-8")).get("jobs", [])
+            jobs = json.load(open(sched, encoding="utf-8-sig")).get("jobs", [])
             if not any(j.get("id") == "serena-heartbeat" for j in jobs):
                 miss.append("serena-heartbeat job 부재(cys schedule add — 사람단계)")
         except (OSError, ValueError):
@@ -4939,20 +5051,23 @@ class Preflight:
             except (OSError, ValueError):
                 pass
         # (d) 활성화·신뢰 — 사람 전용(denylist). 기계는 상태만 알리고 명시 토큰 있을 때만 write.
-        gaps = self._serena_activation_gaps()   # 읽기전용 탐지, .claude.json 미변경
+        nodes = self._serena_nodes()  # 탐지·승인 반영·재탐지 대상을 한 번만 정한다
+        gaps = self._serena_activation_gaps(nodes)
         if gaps and self.fix and self._serena_enable_approved():
             why = []
-            for label, path, needs_trust in self._serena_nodes():
-                if os.path.isfile(path):
+            for label, path, needs_trust in nodes:
+                if path and os.path.isfile(path):
                     r = self._enable_mcp_server(path, SERENA_PROJECT, "serena",
                                                 set_trust=needs_trust)
                     if r:
                         why.append("%s: %s" % (label, r))   # ★R4: 사유를 버리지 않는다(잠금 경합·권한 오류가 침묵하던 것)
-            gaps = self._serena_activation_gaps()   # 재탐지(멱등 검증)
+            gaps = self._serena_activation_gaps(nodes)   # 재탐지(멱등 검증)
             if not gaps:
                 fixed.append("노드 .claude.json serena 활성화(승인 토큰)")
             elif why:
                 gaps = gaps + ["활성화 보류 — " + "; ".join(why)]
+        if any(path is None for _, path, _ in nodes):
+            gaps.append("worker-profile-dir 판독 실패 — 워커 활성화 보류")
         # (e) reviewer(codex) read-only 탐지 — S6 sub-stage (detect-only, never write)
         rev_note = self._serena_reviewer_gap()
         # (f) 거버넌스·격리 탐지 — S4/S8 sub-stage (detect-only WARN)
@@ -7629,7 +7744,7 @@ class Preflight:
         #   있는데 문자열 아님 · every_minutes 가 있는데 정수 아님) 「잡 없음」 증거가 아니므로 검사 유지.
         if pack_is_dept_lane():
             try:
-                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8") as _f:
+                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8-sig") as _f:
                     _sched = json.load(_f)
             except (OSError, ValueError):
                 _sched = None
@@ -7756,7 +7871,7 @@ class Preflight:
             return
         p = os.path.join(pack_dir(), "agents.json")
         try:
-            data = json.load(open(p, encoding="utf-8"))
+            data = json.load(open(p, encoding="utf-8-sig"))
         except (OSError, ValueError) as e:
             # 부재·손상 수리는 C05 의 책임(백업·복원 경로 보유) — 여기서 중복 수리하지 않는다.
             self.add(cid, SKIP, "agents.json 로드 불가(%s) — C05 먼저 해결" % e, unmeasured=True)

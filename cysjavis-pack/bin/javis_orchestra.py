@@ -22,7 +22,7 @@ master가 (a) "4개 노드 다 떴나"를 눈대중 판단, (b) 리뷰 프롬프
                                 아무것도 말하지 않는다(데몬 소실을 '노드 미기동'으로 오귀속하면
                                 처방이 뒤집힌다 — 2는 `cys ping`·데몬 기동, 1은 `cys boot`).
                                 소비자(javis_bootstrap ⑤ 등)는 두 갈래를 분기해야 한다.
-  review-prompt --task T --scope S [--reviewer gemini|codex] [--round N] [--success X]
+  review-prompt --task T --scope S [--reviewer gemini|codex|좌석명] [--round N] [--success X]
                                 REVIEWER_DIRECTIVE §2 제약 + 형식 + 회신 채널을 항상 포함한
                                 리뷰 의뢰 프롬프트를 출력(제약 누락 구조 차단). --success는
                                 구현 위임과 동일한 평가 기준을 리뷰어에게도 투입(N6 영상 양방향 —
@@ -1051,7 +1051,7 @@ def _row_ack_state(row):
     v = row.get("ack_nonce_ok")
     if v is None:
         return None
-    return "ok" if v else "pending"
+    return "ok" if v is True else "pending"
 
 
 def ack_axis(status, verdicts, roster=None):
@@ -1836,10 +1836,14 @@ def cmd_review_prompt(args):
                      "이 라운드의 종결 조건도 위 통과 조건과 같다." % rnd)
     # ★A8(2026-09-04 CEO 지시 · dept-1 상신): verdict 의 **파일 정본화**를 의뢰문이 강제한다.
     #   round-log 가 리뷰어 행에 `--verdict-json <파일>` 을 요구하는 것과 짝이며, 좌석 큐·화면
-    #   캡처만 남아 판정 근거가 휘발되는 경로를 닫는다. 평가자 표기는 `--reviewer`(gemini|codex)를
+    #   캡처만 남아 판정 근거가 휘발되는 경로를 닫는다. 평가자 표기는 `--reviewer`(좌석명 포함)를
     #   쓰고, 미지정이면 앵커 역할(reviewer1|reviewer2)로 접어 **항상 구체 경로**를 낸다
     #   (플레이스홀더를 남기면 사람이 매번 다른 곳에 저장해 정본이 흩어진다).
-    _ev = getattr(args, "reviewer", None) or getattr(args, "reviewer_role", None) or "reviewer1"
+    _ev = getattr(args, "reviewer", None)
+    if not _ev:
+        _ev = _role
+        print("[review-prompt] 주의: --reviewer 생략 시 같은 라운드의 %s 파일을 덮어쓸 수 있다. "
+              "검토자마다 --reviewer <좌석명>을 달리 지정하라." % _ev, file=sys.stderr)
     _vp = verdict_json_path(args.task, rnd, _ev)
     lines.append("")
     lines.append("verdict 정본 저장(필수 — 이 경로에 JSON 파일로 저장하라):")
@@ -2827,6 +2831,33 @@ def append_ledger_row(path, row):
 COMMIT_OK, COMMIT_REFUSED, COMMIT_STAGNATION, COMMIT_UNKNOWN = "ok", "refused", "stag", "unknown"
 
 
+def duplicate_reviewer(task, rows, events, binding):
+    """같은 라운드에 같은 파일·내용을 이미 기록한 다른 이름. 같은 칸의 대체 좌석도 구별한다."""
+    tid, rnd = task_id(task), binding["round"]
+    for e in events:
+        if (e.get("event") != "verdict_src" or e.get("round") != rnd
+                or e.get("sha256") != binding["sha256"] or not event_owned_by(e, task, tid)):
+            continue
+        std = evaluator_std(str(e.get("evaluator") or ""))
+        if std not in STAGNATION_REVIEWERS or not isinstance(e.get("path"), str):
+            continue
+        # 짝 없는 결속은 제외한다. 재배치 때 쓴 별칭 대신 실제 장부 행의 이름을 본다.
+        ordinal = e.get("row_ordinal")
+        axis = axis_rows(rows, rnd, std)
+        if not ordinal or not 1 <= ordinal <= len(axis):
+            continue
+        row = axis[ordinal - 1]
+        name = row["evaluator"].strip().lower()
+        if row["score"] != binding["row_token"] or name == binding["evaluator"].lower():
+            continue
+        try:
+            if e["path"] == binding["path"] or os.path.samefile(e["path"], binding["path"]):
+                return name
+        except (OSError, ValueError):
+            continue  # 옮겼거나 손상된 옛 경로
+    return None
+
+
 def commit_round_row(args, path, row, binding=None, rnd=None, std=None):
     """준입 재판정 → 장부 생성 → 결속 → 행을 **한 잠금 안에서** 커밋. 반환 (상태, 사유, 재개).
 
@@ -2866,6 +2897,12 @@ def commit_round_row(args, path, row, binding=None, rnd=None, std=None):
         sg, pend = stagnation_gate(args, path, rows, events, damage, rdamage, holding=True)
         if sg is not None:
             return COMMIT_STAGNATION, "", None
+        if binding is not None:
+            other = duplicate_reviewer(task, rows, events, binding)
+            if other:
+                return COMMIT_REFUSED, ("라운드 %d 에서 %s 가 이미 기록한 같은 파일·내용이다. "
+                                        "검토자별로 review-prompt --reviewer <좌석명>으로 다시 의뢰하고 "
+                                        "각자의 파일을 --verdict-json 으로 지정하라." % (rnd, other)), None
         ok, why = write_ledger_header(path, task)
         if not ok:
             return COMMIT_REFUSED, why, None
@@ -2934,8 +2971,8 @@ def cmd_round_log(args):
     score, verdict = "-", args.verdict
     machine_fail, binding = False, None
     std = evaluator_std(args.evaluator)
-    if std is None:   # sweep-pack G2: 기록은 남기되(종전 동작), 수렴 판정에 안 들어간다는 것을 말없이 넘기지 않는다
-        print("[round-log] 주의: 평가자 이름 %r 은(는) 수렴 판정(gate-status)에 세지 않는다 — 검토 좌석이면 좌석 이름"
+    if std is None:   # sweep-pack G2: 기록은 남기되 미등록 이름의 판정 규칙을 알린다
+        print("[round-log] 주의: 평가자 이름 %r 은(는) 미등록이다(승인은 세지 않고 미승인은 수렴을 막는다) — 검토 좌석이면 좌석 이름"
               "(reviewer-codex · reviewer-claude-1 등)으로, 그 밖은 %s 로 적어라." % (args.evaluator, " · ".join(GATE_EVALUATORS)),
               file=sys.stderr)
     # machine 평가자의 결정론 기록(앵커6 축1): --from-cmd는 기계검증 명령을 이 도구가
@@ -2960,19 +2997,22 @@ def cmd_round_log(args):
             # OS중립 기계검증 명령(빌드·테스트) 전제다. bash 전용 문법을 넣으면 Windows cmd.exe에서
             # 실패하므로 RSI machine-eval 티켓은 OS중립 명령을 쓴다(저 consumer 영향·T3 실측 후 재판단).
             r = subprocess.run(args.from_cmd, stdin=subprocess.DEVNULL, shell=True, capture_output=True, timeout=1800, **NOWIN)
-            tail = (r.stdout or r.stderr or b"").decode("utf-8", "replace").strip()
+            stdout = (r.stdout or b"").decode("utf-8", "replace").strip()
+            tail = stdout if r.stdout else (r.stderr or b"").decode("utf-8", "replace").strip()
             # ★G8(cokacdir 성찰 2026-07-04 · _round/NODE_MEASURED_CONTRACT.md §2):
             #   exit 0은 PASS의 필요조건일 뿐이다 — ①stdout 에러형상(agy는 에러문을 stdout에
             #   싣는다, 계약 실측 #4·#6) ②LLM 노드 호출(agy/codex/claude)인데 빈 stdout
             #   (계약 §2·§4·§5)은 exit 0이어도 FAIL. 결정론 유닉스 명령의 무언 성공은 PASS 유지.
             first = next((l for l in tail.splitlines() if l.strip()), "")
             error_shaped = bool(re.match(r"\s*error\b", first, re.I))
-            llm_cmd = bool(re.search(r"\b(agy|codex|claude)\b", args.from_cmd))
+            # 폴더·모듈 이름(tests.codex.x · tests/codex/x)은 AI 실행이 아니다.
+            llm_cmd = bool(re.search(r"(?<![\w.])(?:agy|codex|claude)(?:\.(?:exe|cmd|bat|ps1|sh))?(?![\w./\\])",
+                                     args.from_cmd))
             if r.returncode != 0:
                 verdict, machine_fail = "FAIL(exit %d)" % r.returncode, True
             elif error_shaped:
                 verdict, machine_fail = "FAIL(exit 0·stdout 에러형상 — MEASURED_CONTRACT §2)", True
-            elif llm_cmd and not tail:
+            elif llm_cmd and not stdout:  # stderr 는 증거 발췌일 뿐 답이 아니다
                 verdict, machine_fail = "FAIL(exit 0·LLM 빈 stdout — MEASURED_CONTRACT §2)", True
             else:
                 verdict = "PASS(exit 0)"
@@ -3031,6 +3071,14 @@ def cmd_round_log(args):
         binding = {"event": "verdict_src", "round": args.round,
                    "evaluator": _audit_text(args.evaluator), "verdict": verdict_out,
                    "path": os.path.abspath(vj), "sha256": vsha, "row_token": score}
+    elif std == "master" and skip_reason(verdict) is None:
+        # 모르는 글도 미승인으로 남긴다. 행을 버리면 직전 승인이 살아난다.
+        if _cell(verdict).lower() not in APPROVE_WORDS + REJECT_WORDS + _APPROVE_PHRASES:
+            print("[round-log] 주의: 모르는 판정은 미승인이다 — --verdict 에 낱말 하나를 써라"
+                  " (승인: %s / 미승인: %s)." % (" · ".join(APPROVE_WORDS).upper(),
+                                             " · ".join(REJECT_WORDS).upper()), file=sys.stderr)
+            if verdict_approved(_cell(verdict)):  # 옛 장부의 설명·점수 꼴로 다시 읽히지 않게
+                verdict = "미승인: " + verdict
     row = "| %d | %s | %s | %s |\n" % (args.round, _cell(args.evaluator), _cell(score),
                                        _cell(verdict))
     # ★쓰기 전에 **내가 만든 행을 되읽는다**(C-2 의 일반형 · `append_ledger_row` 의 되읽기와
@@ -3073,6 +3121,7 @@ def parse_rounds(p, with_damage=False):
       않는다(= open · 라운드 계속 · 자동 착수 금지).
     """
     rows, bad_lines, unreadable = [], [], ""
+    damaged_names = {}
     try:
         with open(p, "rb") as f:
             raw = f.read()
@@ -3083,26 +3132,32 @@ def parse_rounds(p, with_damage=False):
     for i, chunk in enumerate(raw.split(b"\n"), 1):
         try:
             ln = chunk.decode("utf-8")
+            m = LEDGER_ROW_RE.fullmatch(ln.rstrip())
+            if not m and not _row_candidate(ln):
+                continue
         except UnicodeDecodeError:
             # ★손상을 조용히 삼키지 않는다(codex R2 blocking-5): 종전엔 `errors="replace"` 라
             #   `| 2 | mach\xffne | - | FAIL |` 이 평가자 미매칭으로 **행 자체가 사라졌고**,
             #   마지막-승 규칙 때문에 **직전 machine PASS 가 부활**해 정체가 성립했다. 읽을 수
             #   없는 거절을 소리 없이 버리는 것은 안전 방향이 아니다 — 세어서 위로 올린다.
-            if chunk.strip():
-                bad_lines.append(i)
-            continue
-        m = LEDGER_ROW_RE.match(ln)
+            ln = chunk.decode("utf-8", "replace")
+            m = None  # 이름만 복구 대상으로 읽고 판정은 절대 살리지 않는다
         if m:
             rows.append({"round": int(m.group(1)), "evaluator": m.group(2),
                          "score": m.group(3), "verdict": m.group(4), "_line": i})
-        elif _row_candidate(ln):
+        else:
             # ★디코드 손상만 세면 한 바이트 변형만 막는다(codex R2 blocking-4): 첫 글자를
             #   `|`→`!` 로 바꾸거나 마지막 `|` 를 잘라내면 **유효 UTF-8인데 행이 사라진다**.
             #   파이프가 둘 이상인데 행으로 파싱되지 않는 줄은 '행이 되려다 만 것'으로 본다
             #   (설명문·인용줄은 `_audit_text` 가 파이프를 접어 여기 걸리지 않는다).
             bad_lines.append(i)
+            # 판정이 잘려도 이름이 남았다면 다른 좌석의 승인으로 회복시키지 않는다.
+            for rnd, name in re.findall(r"(?:^\D?|\|)\s*(\d+)\s*\|\s*([^|]+)\|", ln):
+                name = name.strip().lower()
+                if evaluator_std(name):
+                    damaged_names.setdefault(int(rnd), []).append(name)
     if with_damage:
-        return rows, {"damaged": len(bad_lines), "lines": bad_lines,
+        return rows, {"damaged": len(bad_lines), "lines": bad_lines, "names": damaged_names,
                       "last_damaged_line": (bad_lines[-1] if bad_lines else 0),
                       "unreadable": unreadable}
     return rows
@@ -3113,10 +3168,10 @@ _LEDGER_HEAD_ROW = "| 라운드 | 평가자 | 기록값 | 판정 |"
 
 
 def _row_candidate(ln):
-    """행이 되려다 만 줄인가 — 파이프 2개 이상인데 행으로 파싱되지 않는 줄(표 머리·구분선 제외)."""
+    """파이프 2개 이상인 줄과 라운드 번호에서 끊긴 줄(표 머리·구분선 제외)."""
     t = ln.strip()
-    if not t or t.count("|") < 2:
-        return False
+    if t.count("|") < 2:
+        return bool(re.fullmatch(r"\|\s*\d+", t))
     if t == _LEDGER_HEAD_ROW or set(t) <= set("|- :"):
         return False
     return True
@@ -3162,6 +3217,12 @@ def damage_blocks_round(rows, damage, rnd):
     d = damage or {}
     if d.get("unreadable"):
         return "장부를 읽을 수 없다(%s) — 판정 불가" % d["unreadable"]
+    # 네 축 바깥의 승인으로 빈 칸을 채우지 않는다. 미승인은 같은 이름의 재평가로만 푼다.
+    latest = {r["evaluator"].strip().lower(): r for r in rows if r["round"] == rnd}
+    for name, row in latest.items():
+        v = row["verdict"]
+        if not evaluator_std(name) and skip_reason(v) is None and not verdict_approved(v):
+            return "라운드 %d 미등록 평가자 %r 미승인 — %s" % (rnd, name, v)
     lines = [int(x) for x in (d.get("lines") or [])]
     if not lines:
         return None
@@ -3175,6 +3236,13 @@ def damage_blocks_round(rows, damage, rnd):
             stale.append(e)
     blocked = [e for e in GATE_EVALUATORS if e in stale or e in vanished]
     if not blocked:
+        # 네 축을 다시 채워도 손상 전 또는 손상 행에 남은 다른 이름까지 회복되지는 않는다.
+        names = set(d.get("names", {}).get(rnd, ()))
+        names.update(name for name in latest if evaluator_std(name))
+        for name in sorted(names):
+            if (latest.get(name, {}).get("_line") or 0) <= worst:
+                return "장부 손상 %d행 뒤에 라운드 %d 의 %s 기록이 없다 — 같은 이름으로 다시 기록하라" % (
+                    worst, rnd, name)
         return None
     tail = "" if not vanished else (
         " (그중 %s 는 이 라운드에 행이 **하나도 없다** — 사라진 줄이 그 축의 유일한 기록"
@@ -3277,7 +3345,8 @@ GATE_EVALUATORS = ("gemini", "codex", "master", "machine")
 # sweep-pack G2: 검토 좌석의 역할명(원래 자리 · Claude 대체)도 그 자리의 평가자로 읽는다 — 짝은 REVIEWER_SLOTS 가 정본.
 EVALUATOR_ALIASES = {"agy": "gemini"}
 EVALUATOR_ALIASES.update((role, native) for slot in REVIEWER_SLOTS for role, native in ((slot[0], slot[1]), (slot[2], slot[1])))
-APPROVE_PREFIXES = ("pass", "수렴", "approve", "accept", "ok", "green", "승인")  # ★G8: enum ACCEPT 수용
+APPROVE_WORDS = ("pass", "수렴", "approve", "accept", "ok", "green", "승인")
+REJECT_WORDS = ("fail", "reject", "block", "revise", "escalate", "investigate", "반려", "거절", "미승인")
 # 부정 토큰이 하나라도 있으면 무조건 미승인 — 한국어 부정은 접미에 붙으므로("승인 불가"·
 # "수렴 실패") 접두 매칭만으로는 게이트가 열린다(적대 검증 6차 R1 HIGH-1). 부정이 승인을
 # 이긴다(안전 우선: 모호하면 닫힘).
@@ -3432,20 +3501,28 @@ def render_catalog():
 #   done 시 unblocked 의존자 보고 문맥)를 만나 승인 verdict를 오반려했다. 정상어는 화이트리스트로
 #   먼저 지우고, 'block'은 단어 시작 경계(\bblock)로 검사해 'blocked'/'blockers'는 유지하되
 #   'unblocked'/'roadblock' 등 선행결합어는 제외한다. 나머지 마커는 기존 부분문자열 매칭 유지.
-_VERDICT_BENIGN = ("unblocked",)          # 'block' 포함하나 부정 신호 아님(정상어)
+_VERDICT_BENIGN = ("unblocked", "대기열")  # 'block'·'대기' 포함하나 부정 신호 아님(정상어)
+_APPROVE_PHRASES = ("승인.", "승인 완료")   # 낱말 목록 밖이지만 옛 장부·사람이 쓰는 승인 표기
 _BLOCK_WORD_RE = re.compile(r"\bblock")   # 단어 시작 경계 — 'un'/'road' 선행 복합어는 미매칭
 _REJECT_MARKERS_SUBSTR = tuple(m for m in REJECT_MARKERS if m != "block")
 
 
 def verdict_approved(verdict):
-    """verdict 문자열의 승인 판정 — 부정 토큰 우선 차단, 그 다음 승인 접두(순수 함수)."""
+    """승인 낱말 전체 일치. 기계 행과 옛 장부의 정해진 표기만 별도로 읽는다."""
     v = verdict.strip().lower()
+    if v in APPROVE_WORDS or v in _APPROVE_PHRASES or v == "pass(exit 0)":
+        return True
+    if re.fullmatch(r"pass (?:[0-9]{1,2}|100)점?", v):
+        return True
+    if not re.fullmatch(r"accept — .+", v):
+        return False
+    # 옛 ACCEPT — 사유 행에서도 부정 신호가 우선이다.
     scan = v
     for w in _VERDICT_BENIGN:
         scan = scan.replace(w, " ")  # 정상어 제거 후 부정토큰 검사(부분문자열 오매칭 방지)
     if any(m in scan for m in _REJECT_MARKERS_SUBSTR) or _BLOCK_WORD_RE.search(scan):
         return False
-    return any(v.startswith(p) for p in APPROVE_PREFIXES)
+    return not re.search(r"않|안\s*(?:됨|함)|대기|거절|\b(?:pending|revise|escalate|investigate)\b", scan)
 
 
 def evaluator_std(evaluator):
@@ -3461,13 +3538,8 @@ def evaluator_std(evaluator):
     return None
 
 
-def gate_verdicts(rows, rnd):
-    """라운드 rnd의 평가자별 최종 verdict 승인 여부 — 순수 함수(self-test 박제).
-
-    같은 **이름**이 같은 라운드에 여러 번 기록하면 마지막 기록이 이긴다(재평가 허용). 이름이 다른데 같은 칸으로
-    읽히는 기록(원래 검토자와 대체 검토자)은 서로 덮지 않는다 — 하나라도 거절이면 거절이다(sweep-pack G2).
-    반환: {표준 평가자: bool|None}.
-    """
+def gate_verdicts_by_name(rows, rnd):
+    """같은 이름의 재평가는 마지막 기록이 이긴다. 표시와 판정이 같은 기록을 본다."""
     by_name = {e: {} for e in GATE_EVALUATORS}
     for r in rows:
         if r["round"] != rnd:
@@ -3478,6 +3550,15 @@ def gate_verdicts(rows, rnd):
             # 승인접두도 부정토큰도 아니라 False(미승인)로 조용히 삼켜진다(D5 핵심).
             sr = skip_reason(r["verdict"])
             by_name[std][r["evaluator"].strip().lower()] = Skip(sr) if sr is not None else verdict_approved(r["verdict"])
+    return by_name
+
+
+def gate_verdicts(rows, rnd):
+    """표준 평가자별 True·False·Skip·None. 같은 칸의 다른 이름은 하나라도 거절이면 거절이다."""
+    return _summarize_gate(gate_verdicts_by_name(rows, rnd))
+
+
+def _summarize_gate(by_name):
     out = {}
     for e, named in by_name.items():
         vs = list(named.values())
@@ -4651,6 +4732,15 @@ def cmd_round_relocate(args):
                "path": os.path.abspath(args.path), "sha256": sha,
                "row_ordinal": c.get("row_ordinal"), "row_token": c.get("row_token"),
                "relocated_from": c.get("path")}
+        # 다른 검토자의 파일로 옮기면 답 하나가 두 승인이 된다(이름은 별칭이 아닌 실제 장부 행의 것).
+        rows, _rd = parse_rounds(lp, with_damage=True)
+        axis, n = axis_rows(rows, args.round, std), c.get("row_ordinal")
+        mine = axis[n - 1]["evaluator"].strip() if isinstance(n, int) and 1 <= n <= len(axis) else args.evaluator
+        other = duplicate_reviewer(args.task, rows, now, dict(rec, evaluator=mine))
+        if other:
+            print("[round-relocate] 거부: 라운드 %d 에서 %s 가 이미 쓰는 파일이다 — 검토자마다 자기 파일로 "
+                  "옮겨라." % (args.round, other), file=sys.stderr)
+            return 2
         if not append_round_event(args.task, rec, lock=False):
             print("[round-relocate] 거부: 사이드카 기록 실패 — 재배치되지 않았다(디스크·권한).",
                   file=sys.stderr)
@@ -4670,8 +4760,8 @@ GATE_EXIT_NO_MISSION = 4
 def cmd_gate_status(args):
     p = round_path(args.task)
     if not os.path.exists(p):
-        print("[gate-status] 라운드 장부 없음: %s — round-init·round-log로 기록을 쌓아라"
-              % p, file=sys.stderr)
+        print("[gate-status] 라운드 장부 없음: %s — round-init·round-log로 기록을 쌓아라 (누락: %s)"
+              % (p, ", ".join(GATE_EVALUATORS)), file=sys.stderr)
         return 1
     own = ledger_owner_mismatch(p, args.task)
     if own:      # 남의 장부에서 수렴을 읽지 않는다(codex R2 blocking-7 유입 방향)
@@ -4680,7 +4770,8 @@ def cmd_gate_status(args):
     rows, rdamage = parse_rounds(p, with_damage=True)
     rnd = args.round or max((r["round"] for r in rows), default=0)
     if rnd <= 0:
-        print("[gate-status] 기록된 라운드 없음 — 미수렴", file=sys.stderr)
+        why = ledger_unknown(rdamage) or "누락: " + ", ".join(GATE_EVALUATORS)
+        print("[gate-status] 기록된 라운드 없음 — 미수렴 (%s)" % why, file=sys.stderr)
         return 1
     dmg = damage_blocks_round(rows, rdamage, rnd)
     if dmg:
@@ -4688,7 +4779,8 @@ def cmd_gate_status(args):
         #   판정 불능은 통과가 아니다 — 미수렴으로 접고 회복 경계를 알린다.
         print("[gate-status] 미수렴(판정 불가): %s" % dmg, file=sys.stderr)
         return 1
-    verdicts = gate_verdicts(rows, rnd)
+    by_name = gate_verdicts_by_name(rows, rnd)
+    verdicts = _summarize_gate(by_name)
     missing = [e for e, v in verdicts.items() if v is None]
     rejected = [e for e, v in verdicts.items() if v is False]
     skipped = [e for e, v in verdicts.items() if isinstance(v, Skip)]
@@ -4700,9 +4792,12 @@ def cmd_gate_status(args):
         elif v is True:
             print("  ✓ %s — 승인" % e)
         elif v is None:
-            print("  ✗ %s — 기록 없음" % e)
+            seats = ["%s 또는 %s" % (native, fallback) for native, agent, fallback, _ in REVIEWER_SLOTS
+                     if agent == e]
+            print("  ✗ %s — 기록 없음%s" % (e, " (좌석: %s)" % seats[0] if seats else ""))
         else:
-            print("  ✗ %s — 미승인" % e)
+            names = [name for name, value in by_name[e].items() if value is False]
+            print("  ✗ %s — 미승인 (%s)" % (e, ", ".join(names)))
     if missing or rejected:
         print("종합: 미수렴 — %s%s. 자동 착수 불가(라운드 계속 또는 오너 보고)."
               % (("누락: " + ", ".join(missing)) if missing else "",
@@ -6334,7 +6429,7 @@ def main():
     rp = sub.add_parser("review-prompt", help="제약 포함 리뷰 의뢰 프롬프트 생성")
     rp.add_argument("--task", required=True)
     rp.add_argument("--scope", required=True, help="검토 대상 파일/범위")
-    rp.add_argument("--reviewer", choices=["gemini", "codex"], default=None)
+    rp.add_argument("--reviewer", choices=[name for slot in REVIEWER_SLOTS for name in slot[:3]], default=None)
     rp.add_argument("--round", type=int, default=1)
     rp.add_argument("--success", default=None,
                     help="평가 기준(구현 위임과 동일 — 리뷰어에게도 같은 기준 투입, N3 양방향)")

@@ -136,14 +136,16 @@ def transcribe(source, *, intent="", want_words=False, prefer=None,
                 trace.append({"provider": pid, "verdict": "n/a", "note": "not a url"})
                 continue
             r = phase0._youtube(source, 15, subs=True, langs=tuple(langs))
-            if r["ok"] and not (want_words and not r.get("has_words")):
+            has_subs = r["ok"] and r.get("segments")
+            if has_subs and not (want_words and not r.get("has_words")):
                 # 자막 추출 성공 + (단어 불필요 또는 단어 보유) → 종결
                 trace.append({"provider": pid, "verdict": "strong_ok"
                               if r["route"] == "yt-dlp-subs" else "weak_ok",
                               "note": r["route"]})
-                return _emit(source, src_kind, pid, r["segments"], langs, trace)
+                got = r.get("language")  # 요청 순서가 아니라 실제로 받은 자막의 언어
+                return _emit(source, src_kind, pid, r["segments"], (got,) if got else langs, trace)
             # 자막 없음 또는 단어 타임스탬프 필요한데 미보유 → 비종결 폴백(R6)
-            why = ("no subtitles" if not r["ok"]
+            why = ("no subtitles" if not has_subs
                    else "segment-level only; word timestamps required")
             trace.append({"provider": pid, "verdict": "empty", "note": why})
             continue

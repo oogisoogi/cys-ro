@@ -716,7 +716,7 @@ dept_warn_unregistered_socks(){
 }
 # reg_upsert/reg_remove: 동시 부서 운용 시 lost-update 방지 — fcntl.flock으로 RMW 직렬화 +
 # temp+os.replace 원자 교체(읽는 쪽이 부분 파일을 보지 않음). macOS엔 flock(1) CLI가 없어 python fcntl 사용.
-reg_upsert(){ reject_slug_collision "$1"; reg_init; python3 - "$REG" "$1" "$2" "$3" <<'PY' || return $?
+reg_upsert(){ reject_slug_collision "$1"; reg_init; _rr="$(python3 - "$REG" "$1" "$2" "$3" <<'PY'
 import json,sys,os
 try: sys.dont_write_bytecode=True; _b=os.environ["_CYS_DEPT_SELF_BIN"]; sys.path.insert(0, _b); import javis_lock as _lock; sys.path.remove(_b)   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) · 팩 bin 을 sys.path **맨 앞**에 잠깐 넣고 import 뒤 뺀다(python3 - 는 현재 폴더가 sys.path[0] — 뒤에 붙이면 그 폴더의 동명 파일이 먼저 · codex r1 BLOCK · bin 에 표준 모듈 동명 파일 0) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
 except Exception: _lock=None
@@ -746,13 +746,17 @@ try:
         sys.stderr.write('[cys-dept] 부서 목록(%s) 판독 실패(%s) — 등록 부서를 지키려고 아무것도 바꾸지 않았습니다\n'%(p,_re)); sys.exit(12)
     # F2(codex#2): full-replace 대신 merge — 기존 메타(display_name/account/mission_key) 보존.
     # launch 재진입 시 create가 심은 메타 소실 방지. 신규 엔트리는 3필드만(하위호환).
-    e=d.setdefault('depts',{}).setdefault(n,{})
+    depts=d.setdefault('depts',{})
+    inserted=n not in depts
+    e=depts.setdefault(n,{})
     e.update({'socket':s,'pack_dir':k,'role':'dept-master'})
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
     (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
+    print(int(inserted),end='')  # 윈 CRLF 없이 launch_dept 의 _rr 로 돌려준다
 finally: _ulk(lf)
 PY
+)" || return $?
 }
 reg_remove(){ reg_init; python3 - "$REG" "$1" <<'PY' || return $?
 import json,sys,os
@@ -2554,6 +2558,31 @@ case "$cmd" in
     [ "${2:-}" != "--request-only" ] && cysd_role_gate "promote-if-pending(대기형)은 CSO/GUI 전용"
     : ;;
 esac
+# 새 부서만 — 느린 전체 조회 없이 대화 요청과 같은 메모리 기준을 쓴다.
+new_dept_memory_gate(){
+  local rc=0
+  python3 -I -B -X utf8 - <<'PY' || rc=$?
+import os, sys
+sys.path.insert(0, os.environ["_CYS_DEPT_SELF_BIN"])
+try:
+    from javis_resource_gate import new_dept_memory
+    check = new_dept_memory()
+except Exception:
+    sys.exit(1)
+if check["level"] == "hard":
+    sys.stderr.write("[cys-dept] 남은 메모리 %dMiB — %dMiB 미만이라 새 부서를 켤 수 없습니다\n" %
+                     (check["value"], check["hard"]))
+    sys.exit(8)
+if check["level"] == "unavailable":
+    sys.exit(1)
+PY
+  case "$rc" in
+    0) return 0 ;;
+    8) exit 8 ;;
+    *) echo "[cys-dept] WARN: 남은 메모리 못 쟀음" >&2 ;;
+  esac
+}
+
 # ★성찰 P1(blocking): launch **본체**를 함수로 뗀다 — 단일소유 게이트·프리루드 **밖**이다. rotate 가 자식 프로세스(`bash "$0" launch
 #   <name> --rotate`) 대신 **같은 프로세스 안**에서 이 함수를 부른다(아래 rotate 갈래 주석). `launch)` 갈래는 종전과 바이트 동일한
 #   동작(게이트 → 이 함수)이고, 본체의 `exit N` 규약도 그대로다(rotate 는 서브셸로 감싸 그 exit 를 rc 로 받는다).
@@ -2569,14 +2598,19 @@ launch_dept(){   # $1=name
     #   관용(rot_reg_degraded · rc 12 한정)으로 감싸 재기동을 진행한다. 일반 launch 는 종전대로 12 로 끝난다.
     reg_check || { _rc=$?; rot_reg_degraded "$_rc" "진입 판독 확인(rotate · 폴더 기존)" || exit "$_rc"; }
     reject_slug_collision "$name"
+    # 등재된 이름(옛 등재 포함)의 재기동·rotate 는 메모리로 막지 않는다.
+    if [ "${_CYS_ROTATE_SELF:-0}" != 1 ]; then
+      local registered
+      registered="$(reg_names)" || exit $?
+      if ! grep -Fxq -- "$name" <<<"$registered"; then new_dept_memory_gate; fi
+    fi
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
     # ★J4: rotate 재귀에서는 등재 갱신 실패가 재기동을 막지 못한다(등재는 kill 이전에 이미 확인됐고
     #   이 호출은 socket/pack_dir 의 **갱신**이다 — 손상 원본에는 아무것도 쓰이지 않는다).
-    #   ★sweep-pack C2: 전부터 등재돼 있었는지를 갱신 **전에** 본다 — 기동 실패 정리는 이번에 새로 넣은 등재만 지운다
-    #   (쓰던 부서의 이름·폴더·계정 기록이 기동 한 번 실패로 사라졌다 · create 의 `_rr` 와 같은 규칙).
-    _rr=1; [ -z "$(reg_get_field "$name" socket 2>/dev/null)" ] || _rr=0
+    #   ★sweep-pack C2: reg_upsert 가 잠금 안에서 새로 넣은 등재만 기동 실패 때 지운다(옛 등재는 socket 이 없기도 하다).
+    local _rr=0
     rot_reg_quiet reg_upsert "$name" "$sock" "$pack" || { _rc=$?; rot_reg_degraded "$_rc" "등재 갱신(reg_upsert)" || exit "$_rc"; }
     # ★G3(W3): 계정격리 복원 — rotate 가 이 경로를 재귀 호출하므로, 여기서 계정 dir 을 유도하지
     #   않으면 **재기동 한 번으로 격리가 조용히 풀린다**(데몬 env 소실 → 자식 claude 가 오너 base
@@ -2877,10 +2911,11 @@ try:
 finally: _ulk(lf)
 PY
 ) || exit $?   # ★cap 거부(exit 8)·예약 실패 코드 그대로 전파
+    name="${name%$'\r'}"   # 윈 Python 출력의 CRLF 중 명령 치환 뒤 남은 CR
     [ -n "$name" ] || { echo "[cys-dept] allocate: 번호 발급 실패" >&2; exit 1; }
     # ★U16 멱등 재사용('=' 표지): 같은 제안으로 이미 만든 팀 — 예약·스폰·trap 없이 이름만 돌려준다.
     case "$name" in
-      "="*) name="${name#=}"; name="${name%$'\r'}"
+      "="*) name="${name#=}"
             validate_dept_name "$name" "allocate"
             dept_stage done   # ★0.14.43 GP: 성공 종료 직전 표지(이 갈래는 예약·스폰이 없어 done 만)
             echo "$name"   # stdout 마지막 줄 = 확정 이름(Tauri 파싱 계약) · 새 팀 0
@@ -2893,6 +2928,8 @@ PY
     #   slug 충돌(레거시 'DEPT-N' 등재 등)은 여기서 거부(exit 2·위 trap이 예약 회수). A2 공통 헬퍼.
     validate_dept_name "$name" "allocate"
     reject_slug_collision "$name"
+    # 새 예약만 남은 자리. 폴더를 만들면 거절 뒤에도 다음 팀 제안이 이 번호를 건너뛴다.
+    new_dept_memory_gate
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     # ★계정격리(Fix1'): 기본계정 base 해석 → 부서별 fork dir(<base>-<name>). base 해석불가=fail-closed.
     # 기본계정은 CYS_DEPT_DEFAULT_ACCOUNT로 명시 지정한다(공개 배포본에 특정 오너 핸들을 박지 않는다 —
@@ -3179,7 +3216,7 @@ PY
     #   유예 밖 구간(중복 기동 경합)의 틈을 줄인다(★R2F-PK: 종전 `노브 + 노브/5 + 17` 에서 바뀜 — 스폰 뒤 대기가 벽시계로 묶이고 생성자가 스폰 직전에 `reserved_at` 을 다시 찍으므로 유예는 '스폰 뒤 대기'만 덮으면 된다 ·
     #   근거와 남는 한계(윈도우 기본 실패 경로의 약 3초)는 dept_ready_secs·dept_reserve_grace 주석). 노브가 기본이면 종전 값 그대로다(25 · 명시한 낮은 값도 그대로). 파이썬 GRACE 판독부는 무변경.
     #   ★sweep-pack C5: 옛 부서의 팩 폴더나 좌석·대화 기록이 남은 번호는 건너뛴다(allocate `_leftover` 의 create 판) — 접두를 함께 넘긴다.
-    #   상태 폴더는 기록(topology.json·transcripts.db)이 있을 때만 센다: 소켓·로그만 있는 폴더는 물려받을 것이 없다.
+    #   상태 폴더는 좌석·대화·큐 기록이 있을 때만 센다. 소켓·로그만 있는 폴더는 물려받을 것이 없다.
     _lp_pack="$(dept_pack X)"; _lp_state="$(dept_logdir X)"
     res=$(reg_init; CYS_GRACE="$(dept_reserve_grace)" python3 - "$REG" "$mkey" "$cwd" "$acctdir" "${_lp_pack%X}" "${_lp_state%X}" <<'PY'
 import json,sys,os,re,time,socket as S
@@ -3197,7 +3234,9 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락. ★�
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 잠시 뒤 자동으로 다시 시도합니다\n"); sys.exit(11)
     def _ulk(f): pass
 p,mkey,cwd,acctdir=sys.argv[1:5]; _pp,_ps=(sys.argv[5:7]+["",""])[:2]   # 접두 없음 = 건너뛰기 없음
-def _leftover(nm): return bool(_pp and _ps) and any(os.path.exists(x) for x in (_pp+nm, os.path.join(_ps+nm,"topology.json"), os.path.join(_ps+nm,"transcripts.db")))
+def _leftover(nm):
+    return bool(_pp and _ps) and (os.path.exists(_pp+nm) or any(os.path.exists(os.path.join(_ps+nm,f))
+        for f in ("topology.json","transcripts.db","queue-state.json","queue-expired.json")))
 home=os.path.expanduser('~'); GRACE=float(os.environ.get("CYS_GRACE","25"))
 import subprocess
 def _sk_named(nm):  # RC-6: OS별 부서 소켓(bash dept_sock 규약 미러) — Windows named pipe·unix .sock
@@ -3251,6 +3290,7 @@ try:
 finally: _ulk(lf)
 PY
 ) || exit $?   # ★cap 거부(exit 8) 등 예약 실패 코드 그대로 전파
+    res="${res%$'\r'}"
     verb="${res%% *}"; name="${res#* }"
     [ -n "$name" ] || { echo "[cys-dept] create: 예약 실패" >&2; exit 1; }
     # ★D3(i) 3분기 공통 관문(NEW/REUSE_UP·BOOTING/REUSE_DEAD): 예약 산출 name 검증 — 이 지점(verb/name
@@ -3276,6 +3316,7 @@ PY
     _creation_cleanup=keep
     if [ "$verb" = "NEW" ]; then _creation_cleanup=reserve; fi
     trap 'dept_creation_failed "$?" "$name" "$_creation_cleanup"' EXIT   # NEW만 예약회수, REUSE 등재 보존
+    if [ "$verb" = NEW ]; then new_dept_memory_gate; fi
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
     _spawned=1   # ★⑦: 신규 스폰 여부(0=재사용·REUSE_DEAD 재기동 포함) — 티켓 발급 로그 문면 구분용

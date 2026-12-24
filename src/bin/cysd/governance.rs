@@ -3563,10 +3563,45 @@ fn row_to_resume(row: &serde_json::Value) -> &serde_json::Value {
     Some(&row[RESUMING_KEY]).filter(|r| r.is_object()).unwrap_or(row)
 }
 
+/// 옛 중복 줄은 기동 전 보관과 죽은 역할 보존 모두 첫 줄을 쓴다. 번호가 비었으면
+/// 같은 역할의 번호 있는 첫 줄을 통째로 그 자리에 둔다(역할 순서 유지 · 다른 계정으로 바꾸지 않는다).
+fn prefer_pinned_rows(rows: &mut [Value]) {
+    // restore_config_dir 처럼 관측한 프로필이 기록값보다 먼저다. 저장 중에는 폴더를 열지 않는다.
+    fn account(row: &Value) -> Option<&str> {
+        ["seat_profile", "claude_config_dir"]
+            .iter()
+            .find_map(|&key| row[key].as_str().filter(|s| !s.trim().is_empty()))
+    }
+    let filled = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let mut first = HashMap::new();
+    for i in 0..rows.len() {
+        let Some(role) = rows[i]["role"].as_str() else {
+            continue;
+        };
+        let pos = *first.entry(role.to_owned()).or_insert(i);
+        if pos == i {
+            continue;
+        }
+        let old = row_to_resume(&rows[pos]);
+        let next = row_to_resume(&rows[i]);
+        if !filled(&old["session_id"])
+            && filled(&next["session_id"])
+            && filled(&next["agent"])
+            && next["role"] == role
+            && account(old).is_none_or(|dir| account(next) == Some(dir))
+            && ["agent", cys::CONFIG_DIR_AUTHORITY_KEY]
+                .iter()
+                .all(|&key| !filled(&old[key]) || old[key] == next[key])
+        {
+            rows.swap(pos, i);
+        }
+    }
+}
+
 /// 데몬이 뜰 때: 앞 데몬이 띄우다 만 줄이 있으면 앞 줄로 되돌려 적는다(phoenix 는 이 파일을 바로 읽는다).
 pub fn settle_resuming_rows(daemon: &Arc<Daemon>) {
-    if let PrevTopology::Valid { entries, .. } = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
-        if entries.iter().any(|e| e[RESUMING_KEY].is_object()) {
+    if let PrevTopology::Valid { entries, partial_original, .. } = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
+        if partial_original.is_some() || entries.iter().any(|e| e[RESUMING_KEY].is_object()) {
             persist_topology(daemon); // 살아 있는 좌석이 없으므로 모든 줄이 「보존」 갈래를 지난다
         }
     }
@@ -3586,7 +3621,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     let _topology_write = daemon.topology_write.lock().unwrap_or_else(|e| e.into_inner());
     // ★조각 1: 직전 파일을 **못 읽은 것**은 손상이 아니다. 무엇이 있었는지 모르는 채 쓰면 살아 있지 않은 역할의 핀이
     //   사라지므로(격리 재현 R1) 파일을 그대로 두고 이번 저장만 건너뛴다. 묘비 rev 계산보다 앞이라 rev 만 오르지 않는다.
-    let prev_topology = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path));
+    let mut prev_topology = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path));
     if let PrevTopology::Unreadable { why } = &prev_topology {
         if !daemon.topology_dirty.swap(true, Ordering::SeqCst) {
             eprintln!("[cysd] topology.json 읽기 오류({why}) — 파일을 그대로 두고 저장을 건너뛴다. 읽히면 다시 저장한다.");
@@ -3604,9 +3639,25 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         daemon.tombstones_rev.fetch_max(*tombstones_rev, Ordering::SeqCst);
     }
     adopt_unread_tombstones(daemon, &prev_topology);
+    // 시작 때 복사하지 못했거나 이제야 읽힌 부분 손상본. 원본을 지키기 전에는 덮지 않는다.
+    if let PrevTopology::Valid { partial_original: Some(raw), .. } = &prev_topology {
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        if let Err(e) = keep_partial_topology(&dir, raw) {
+            if !daemon.topology_dirty.swap(true, Ordering::SeqCst) {
+                daemon.push_feed_notification(
+                    "error",
+                    "좌석 기록 원본 보관 실패",
+                    &format!("정상 좌석은 읽었다. 원본 보관과 저장을 다시 시도한다. {} 의 topology.json.corrupt-* 경로와 쓰기 권한, 남은 공간을 확인해 주세요 ({e})", dir.display()),
+                    None,
+                );
+            }
+            return;
+        }
+    }
     // 아래에서 줄을 새로 짜기 앞에 직전 파일의 승인 방식을 이어받는다 — 되살린 좌석은 대화 번호를 알기 전에 역할부터 쥐어 줄을 비운다.
-    if let PrevTopology::Valid { entries, .. } = &prev_topology {
+    if let PrevTopology::Valid { entries, .. } = &mut prev_topology {
         adopt_saved_permission_modes(daemon, entries);
+        prefer_pinned_rows(entries);
     }
     let permission_modes = daemon.permission_modes.lock().unwrap().clone();
     let row_before_launch = |role: &str, agent: &str| {
@@ -3802,7 +3853,7 @@ fn adopt_unread_tombstones(daemon: &Arc<Daemon>, prev: &PrevTopology) {
         PrevTopology::Unreadable { .. } => return,
         PrevTopology::Missing => std::collections::HashSet::new(),
         // 시작 때의 손상 처리와 같이 세대 스냅샷으로 복구를 시도한다.
-        PrevTopology::Corrupt { .. } => tombstones_from_latest_generation(),
+        PrevTopology::Corrupt { .. } => tombstones_from_latest_generation(&crate::state::state_dir(&daemon.socket_path)),
         PrevTopology::Valid { tombstones, .. } => tombstones.clone(),
     };
     {
@@ -3898,7 +3949,31 @@ pub(crate) fn hand_over_permission_mode(daemon: &Arc<Daemon>, pin: Option<&str>,
 /// 빈 목록과 표시 `true` 다. 조회이므로 파일을 옮기지 않는다.
 pub fn load_saved_topology(daemon: &Arc<Daemon>) -> (serde_json::Value, bool) {
     match read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
-        PrevTopology::Valid { entries, .. } => (entries.iter().map(|e| row_to_resume(e).clone()).collect(), false),
+        PrevTopology::Valid { mut entries, tombstones, .. } => {
+            // 시작 때 못 읽은 묘비가 아직 RPC 의 메모리 목록에 없다. 첫 저장 전에도 해제한 역할만 예외다.
+            let removed = daemon.tombstones_unread.lock().unwrap().clone();
+            if let Some(removed) = removed {
+                entries.retain(|e| row_to_resume(e)["role"].as_str()
+                    .is_none_or(|r| !tombstones.contains(r) || removed.contains(r)));
+            }
+            let home = cys::home_dir();
+            let saved = entries.iter().map(|e| {
+                let mut row = row_to_resume(e).clone();
+                // 옛 홈 좌석의 폴더 선택용. 디스크 값은 믿지 않고 surface.create 와 같은 데몬 환경에서만 얻는다.
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove(cys::DAEMON_DEFAULT_CONFIG_DIR);
+                }
+                if row["agent"] == "claude" && row["session_id"].is_string()
+                    && row["claude_config_dir"].is_null()
+                    && row["seat_profile"].as_str().is_none_or(|p| p.trim().is_empty())
+                    && row["cwd"].as_str().is_some_and(|p| !p.trim().is_empty() && cys::is_home_like_cwd(p, &home.to_string_lossy()))
+                {
+                    row[cys::DAEMON_DEFAULT_CONFIG_DIR] = Value::String(cys::resolve_claude_config_dir());
+                }
+                row
+            }).collect();
+            (saved, false)
+        }
         PrevTopology::Missing => (json!([]), false),
         PrevTopology::Unreadable { .. } | PrevTopology::Corrupt { .. } => (json!([]), true),
     }
@@ -3918,6 +3993,7 @@ enum PrevTopology {
     },
     Valid {
         entries: Vec<serde_json::Value>,
+        partial_original: Option<String>,
         tombstones: std::collections::HashSet<String>,
         tombstones_rev: u64,
     },
@@ -3937,7 +4013,7 @@ fn read_persisted_entries(dir: &std::path::Path) -> PrevTopology {
         }
         Err(e) => return PrevTopology::Unreadable { why: e.to_string() },
     };
-    let v: serde_json::Value = match serde_json::from_str(&raw) {
+    let mut v: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(e) => {
             return PrevTopology::Corrupt {
@@ -3946,9 +4022,14 @@ fn read_persisted_entries(dir: &std::path::Path) -> PrevTopology {
             }
         }
     };
+    let partial_original = repair_topology_rows(&mut v).then_some(raw);
+    if !tombstones_well_formed(&v) {
+        return PrevTopology::Corrupt { path, why: "좌석 또는 묘비 형식 오류".into() };
+    }
     match v.get("entries") {
         Some(serde_json::Value::Array(a)) => PrevTopology::Valid {
             entries: a.clone(),
+            partial_original,
             tombstones: _tombs_from_value(&v),
             tombstones_rev: v["tombstones_rev"].as_u64().unwrap_or(0),
         },
@@ -3968,10 +4049,178 @@ fn _tombs_from_value(v: &serde_json::Value) -> std::collections::HashSet<String>
         .unwrap_or_default()
 }
 
-/// ★W2/P0-3: 세대 스냅샷(~/.cys/state-generations/<gen>/topology.json)의 최신 tombstones 폴백.
+/// javis_state_snapshot.py 는 같은 이름이 여럿이면 모두 경로 해시 8자를 붙인다.
+/// source 는 대조만 한다. 여는 이름은 세대 바로 아래의 두 꼴뿐이다.
+fn generation_topology_name<'a>(manifest: &'a Value, want: &str, windows: bool) -> Option<&'a str> {
+    let key = |s: &str| if windows { s.replace('\\', "/").to_lowercase() } else { s.to_owned() };
+    let want = key(want);
+    let mut rows = manifest["files"].as_array()?.iter().filter(|row| {
+        row["source"].as_str().is_some_and(|source| key(source) == want)
+    });
+    // stored_as 가 없는 옛 줄 = 이름을 안 바꾼 단일 보관본.
+    let name = match rows.next()?.get("stored_as") {
+        None => "topology.json",
+        Some(v) => v.as_str()?,
+    };
+    if rows.next().is_some() {
+        return None;
+    }
+    let hashed = name.strip_suffix("__topology.json").is_some_and(|tag| {
+        tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    (name == "topology.json" || hashed).then_some(name)
+}
+
+/// manifest 와 본문 모두 링크를 따라가지 않는다. 연 파일의 종류·하드 링크 수도 확인한다.
+fn generation_json(dir: &std::path::Path, name: &str) -> Option<Value> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let parent = cys::dirat::open_dir(dir).ok()?;
+        let name = std::ffi::CString::new(name).ok()?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: 살아 있는 폴더 핸들·한 성분의 C 문자열. 새 fd 의 소유권은 File 에 한 번만 넘긴다.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let file = cys::bound_open::open_file_under(dir.parent()?, &dir.join(name)).ok()?;
+        // SAFETY: 열린 파일의 핸들, 출력 구조체는 0 으로 초기화한다.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 || info.nNumberOfLinks != 1 {
+            return None;
+        }
+        file
+    };
+    #[cfg(windows)]
+    if name == "manifest.json" {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).ok()?;
+        return match std::str::from_utf8(&bytes) {
+            Ok(s) => serde_json::from_str(s).ok(),
+            Err(_) => serde_json::from_str(&legacy_manifest_text(&bytes)?).ok(),
+        };
+    }
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+/// 옛 Python 이 Windows 기본 인코딩으로 쓴 장부만 다시 해석한다. 경로에 대체 문자를 넣지 않는다.
+#[cfg(windows)]
+fn legacy_manifest_text(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, cap: i32) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    let len = i32::try_from(bytes.len()).ok()?;
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: 입력 바이트 수와 출력 u16 용량을 각각 len 으로 한정한다. 실패(0)는 채택하지 않는다.
+    let n = unsafe {
+        MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.as_ptr(), len, wide.as_mut_ptr(), len)
+    };
+    if n <= 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..n as usize]).ok()
+}
+
+/// 같은 자리를 다르게 적은 경로(맥의 한글 꼴 · 링크 · 윈도우의 긴 경로 머리)를 견주려고 실제 이름으로 푼다. 파일이 없으면 폴더만 푼다.
+fn real_path_text(p: &std::path::Path) -> Option<String> {
+    let real = std::fs::canonicalize(p)
+        .ok()
+        .or_else(|| Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?)))?;
+    real.to_str().map(String::from)
+}
+
+/// 글자로 맞는 줄이 없을 때만: manifest 의 원본 경로를 모두 실제 이름으로 풀어 다시 찾는다.
+fn generation_topology_name_by_real_path(manifest: &Value, source: &std::path::Path) -> Option<String> {
+    let mut manifest = manifest.clone();
+    for row in manifest.get_mut("files").and_then(|f| f.as_array_mut())? {
+        let real = row.get("source").and_then(|s| s.as_str()).and_then(|s| real_path_text(std::path::Path::new(s)));
+        if let (Some(real), Some(slot)) = (real, row.get_mut("source")) {
+            *slot = Value::String(real);
+        }
+    }
+    generation_topology_name(&manifest, &real_path_text(source)?, cfg!(windows)).map(String::from)
+}
+
+/// TICKET=cx-cysr-fix-f3-1224 — 묘비를 명시한 장부만 부분 복구한다. 생략과 손상이 겹치면 B3 판정을 지킨다.
+fn repair_topology_rows(v: &mut Value) -> bool {
+    if v.get("tombstones").is_none() || !tombstones_well_formed(v) {
+        return false;
+    }
+    let mut dropped = false;
+    if let Some(rows) = v.get_mut("entries").and_then(Value::as_array_mut) {
+        let before = rows.len();
+        rows.retain(|row| row_to_resume(row)["role"].as_str().is_some_and(|r| !r.trim().is_empty()));
+        dropped = before != rows.len();
+    }
+    if v.get("tombstones_rev").is_some_and(|rev| !rev.is_u64()) {
+        v["tombstones_rev"] = json!(0);
+        return true;
+    }
+    dropped
+}
+
+/// 같은 원본의 재시도는 같은 이름으로. 옮기지 않아 복사나 교체가 실패해도 원래 경로가 비지 않는다.
+fn keep_partial_topology(dir: &std::path::Path, raw: &str) -> std::io::Result<String> {
+    let name = format!("topology.json.corrupt-{}", cys::pack::content_hash_pub(raw));
+    write_json_atomic(dir, &name, raw)?;
+    Ok(name)
+}
+
+/// 명시한 묘비는 그 목록만 검증한다. 옛 판처럼 생략했다면 나머지 모양이 온전해야 빈 목록으로 본다.
+fn tombstones_well_formed(v: &Value) -> bool {
+    if let Some(t) = v.get("tombstones") {
+        return t.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+    }
+    v.is_object()
+        && v.get("entries").is_none_or(|e| e.as_array().is_some_and(|a| a.iter().all(Value::is_object)))
+        && v.get("tombstones_rev").is_none_or(Value::is_u64)
+}
+
+/// manifest 없는 옛 세대만 단일 이름을 쓴다. 읽기 실패·손상·타 부서뿐이면 앞 세대로.
+fn generation_topology(dir: &std::path::Path, source: &std::path::Path) -> Option<Value> {
+    if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    match std::fs::symlink_metadata(dir.join("manifest.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => generation_json(dir, "topology.json"),
+        Ok(meta) if meta.is_file() => {
+            let manifest = generation_json(dir, "manifest.json")?;
+            let name = match generation_topology_name(&manifest, source.to_str()?, cfg!(windows)) {
+                Some(name) => name.to_string(),
+                None => generation_topology_name_by_real_path(&manifest, source)?,
+            };
+            generation_json(dir, &name)
+        }
+        _ => None,
+    }
+}
+
+/// ★W2/P0-3: 세대 스냅샷(~/.cys/state-generations/<gen>)의 최신 tombstones 폴백.
 /// 손상 topology 복구용 — best-effort(스냅샷 부재/없음=빈 집합).
-fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
+fn tombstones_from_latest_generation(state_dir: &std::path::Path) -> std::collections::HashSet<String> {
     let root = cys::home_dir().join(".cys").join("state-generations");
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+        return std::collections::HashSet::new();
+    }
+    let source = state_dir.join("topology.json");
     let mut gens: Vec<String> = match std::fs::read_dir(&root) {
         Ok(rd) => rd
             .flatten()
@@ -3982,11 +4231,8 @@ fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
     };
     gens.sort();
     for g in gens.iter().rev() {
-        let p = root.join(g).join("topology.json");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                return _tombs_from_value(&v);
-            }
+        if let Some(v) = generation_topology(&root.join(g), &source).filter(tombstones_well_formed) {
+            return _tombs_from_value(&v);
         }
     }
     std::collections::HashSet::new()
@@ -4089,7 +4335,24 @@ pub fn load_start_tombstones(socket_path: &std::path::Path) -> StartTombstones {
     let p = dir.join("topology.json");
     let empty = std::collections::HashSet::new;
     let parsed = match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()),
+        Ok(s) => serde_json::from_str::<Value>(&s)
+            .map_err(|e| e.to_string())
+            .and_then(|mut v| {
+                if repair_topology_rows(&mut v) {
+                    // phoenix 도 같은 경로를 읽는다. 원본 보관 뒤 고친 칸만 반영한다.
+                    let saved = keep_partial_topology(&dir, &s).and_then(|name| {
+                        write_json_atomic(&dir, "topology.json", &v.to_string())?;
+                        Ok(name)
+                    });
+                    match saved {
+                        Ok(name) => eprintln!("[cysd] 좌석 기록 부분 복구 — 원본 {name}"),
+                        Err(e) => eprintln!("[cysd] 좌석 기록 부분 복구 저장 실패({e}) — 다음 저장에서 다시 시도한다."),
+                    }
+                }
+                tombstones_well_formed(&v)
+                    .then_some(v)
+                    .ok_or_else(|| "좌석 또는 묘비 형식 오류".to_string())
+            }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StartTombstones::seeded(empty(), 0, false, None), // 부재 = fresh install 정상
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(e.to_string()), // UTF-8 아님 = 내용 손상
         Err(e) => {
@@ -4106,7 +4369,7 @@ pub fn load_start_tombstones(socket_path: &std::path::Path) -> StartTombstones {
             let name = format!("topology.json.corrupt-{ts}");
             let corrupt = dir.join(&name);
             let moved = std::fs::rename(&p, &corrupt).is_ok();
-            let recovered = tombstones_from_latest_generation();
+            let recovered = tombstones_from_latest_generation(&dir);
             eprintln!(
                 "[cysd] ★P0-3 topology.json 손상({e}) — {} isolate + 세대 스냅샷 tombstones 폴백({}개 복구)",
                 corrupt.display(),
@@ -31998,6 +32261,258 @@ mod tests {
     // 모듈별 사설 락 두 개는 서로를 직렬화하지 못해 CYS_REAP_EXITED_GRACE_SECS 경합 flake 가 난다.
     use super::{ReapEnvGuard, REAP_ENV_LOCK};
 
+    /// TICKET=cx-cysr-rustseat-1224 — 깨진 원본에서 시작해 본부와 부서가 각자 자기 묘비만 얻는다.
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_corrupt_topology_recovers_only_own_generation() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("rustseat");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let main = home.join(".local/state/cys");
+        let dept = home.join(".local/state/cys-dept-a");
+        let recover = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("topology.json"), "{").unwrap();
+            super::load_start_tombstones(&dir.join("cys.sock")).last_persisted
+        };
+        let snapshot = |day: u8, manifest: serde_json::Value| {
+            let dir = root.join(format!("202612{day:02}T000000Z"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            dir
+        };
+        let entry = |dir: &std::path::Path, name: &str| json!({"source":dir.join("topology.json"),"stored_as":name});
+        let dir = snapshot(1, json!({"files":[entry(&main,"ab012345__topology.json"),entry(&dept,"cd012345__topology.json")]}));
+        std::fs::write(dir.join("ab012345__topology.json"), r#"{"tombstones":["main"]}"#).unwrap();
+        std::fs::write(dir.join("cd012345__topology.json"), r#"{"tombstones":["dept"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"]);
+        assert_eq!(recover(&main), ["main"]);
+        let dir = snapshot(2, json!({"files":[entry(&main,"topology.json")]}));
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":[]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "본부만 담은 세대");
+        assert!(recover(&main).is_empty(), "정상 빈 묘비를 거슬러 올라갔다");
+        let dir = snapshot(3, json!({"files":[entry(&dept,"topology.json")]}));
+        std::os::unix::fs::symlink(home.join("outside"), dir.join("topology.json")).unwrap();
+        std::fs::write(home.join("outside"), r#"{"tombstones":["outside"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "링크를 따랐다");
+        let dir = snapshot(4, json!({}));
+        std::fs::write(dir.join("manifest.json"), "{").unwrap();
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":["legacy"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "깨진 manifest 를 부재로 봤다");
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        assert_eq!(recover(&main), ["legacy"]);
+        for (day, body) in [(5, "null"), (6, r#"{"tombstones":"closed"}"#), (7, r#"{"tombstones":[1]}"#)] {
+            let dir = snapshot(day, json!({"files":[entry(&dept,"topology.json")]}));
+            std::fs::write(dir.join("topology.json"), body).unwrap();
+            assert_eq!(recover(&dept), ["legacy"], "깨진 본문 {body} 를 닫은 것 없음으로 읽었다");
+        }
+        // 같은 자리를 링크로 적은 원본 · stored_as 없는 옛 줄
+        std::os::unix::fs::symlink(&dept, home.join("alias")).unwrap();
+        let dir = snapshot(8, json!({"files":[{"source":home.join("alias/topology.json")}]}));
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":["alias"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["alias"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 원본만 적은 최신 세대의 빈 목록도 결정이다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_source_only_generation_keeps_empty_tombstones() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("b3-source");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let old = root.join("20261201T000000Z");
+        let new = root.join("20261202T000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let path = home.join("topology.json");
+        std::fs::write(&path, "{").unwrap();
+        std::fs::write(old.join("topology.json"), r#"{"tombstones":["old"]}"#).unwrap();
+        assert!(super::tombstones_from_latest_generation(&home).contains("old"));
+        std::fs::write(new.join("topology.json"), r#"{"tombstones":[]}"#).unwrap();
+        let manifest = json!({"files":[{"source":path}]});
+        std::fs::write(new.join("manifest.json"), manifest.to_string()).unwrap();
+        let seed = super::load_start_tombstones(&home.join("cys.sock"));
+        assert!(seed.isolated.is_some());
+        assert!(seed.tombstones.is_empty() && seed.last_persisted.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cx_cysr_b3_windows_legacy_manifest_uses_ansi_code_page() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetACP() -> u32;
+        }
+        // SAFETY: 인자 없이 현재 Windows 기본 코드 페이지를 조회한다.
+        let component = match unsafe { GetACP() } {
+            949 => "한",
+            1252 => "ÇÑ",
+            _ => return,
+        };
+        let root = empty_pack_dir("b3-ansi");
+        let dir = root.join("20261201T000000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = b"{\"files\":[{\"source\":\"C:/\xC7\xD1/topology.json\"}]}";
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        let parsed = super::generation_json(&dir, "manifest.json").expect("옛 장부");
+        let want = format!("C:/{component}/topology.json");
+        assert_eq!(super::generation_topology_name(&parsed, &want, true), Some("topology.json"));
+        std::fs::write(dir.join("topology.json"), manifest).unwrap();
+        assert!(super::generation_json(&dir, "topology.json").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-f3-1224 — 실제 시작과 RPC. 같은 saved 로 CLI 시험에서 기동 줄까지 본다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_f3_partial_topology_keeps_saved_through_restart() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("f3-topo");
+        let h = home.to_str().unwrap();
+        let _env = ReapEnvGuard::set(&[
+            ("HOME", h), ("CYS_PACK_DIR", h), ("CYS_CONFIG_DIR", h), ("CYS_LOCAL_DIR", h),
+            ("CYS_ACCOUNT_DIR", h), ("CLAUDE_CONFIG_DIR", h),
+        ]);
+        assert_eq!(cys::home_dir(), home);
+        let row = json!({"role":"worker","agent":"claude","session_id":"f3-session","cwd":home});
+        for (tag, rev, entries) in [
+            ("rev", json!("1"), json!([row])),
+            ("row", json!(7), json!([row, null])),
+            ("retry", json!(8), json!([{"role":false}, row, null])),
+        ] {
+            let dir = home.join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("topology.json");
+            let original = json!({"entries":entries,"tombstones":["gone"],"tombstones_rev":rev}).to_string();
+            std::fs::write(&path, &original).unwrap();
+            // 보관할 자리가 막혀도 원본과 정상 좌석은 남고, 자리가 풀리면 다음 틱에 저장한다.
+            let blocked = dir.join(format!("topology.json.corrupt-{}", cys::pack::content_hash_pub(&original)));
+            if tag == "retry" {
+                std::fs::create_dir(&blocked).unwrap();
+            }
+            let daemon = Daemon::new(dir.join("cysd.sock"));
+            super::settle_resuming_rows(&daemon);
+            let req = cys::Request { id: json!(1), method: "system.topology".into(), params: json!({}) };
+            let crate::handlers::Reply::Single(reply) = crate::handlers::dispatch(&daemon, req, None) else {
+                panic!("system.topology");
+            };
+            let topo = &reply["result"];
+            assert_eq!(topo["saved"][0]["session_id"], "f3-session", "{reply}");
+            let mut saved = row.clone();
+            saved["daemon_default_config_dir"] = json!(h);
+            assert_eq!(topo["saved"], json!([saved]));
+            assert_eq!(topo["saved_unreadable"], false);
+            assert_eq!(topo["tombstones"], json!(["gone"]));
+            if tag == "retry" {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                assert!(daemon.topology_dirty.load(AtomicOrdering::SeqCst));
+                assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.body.contains("쓰기 권한")));
+                std::fs::remove_dir(blocked).unwrap();
+                persist_topology_if_dirty(&daemon);
+                assert!(!daemon.topology_dirty.load(AtomicOrdering::SeqCst));
+            }
+            let copies = isolated_topologies(&dir);
+            assert_eq!(copies.len(), 1);
+            assert_eq!(std::fs::read_to_string(dir.join(&copies[0])).unwrap(), original);
+            persist_topology(&daemon);
+            let disk = topology_on_disk(&path);
+            assert_eq!(disk["entries"], json!([row]));
+            assert_eq!(disk["tombstones_rev"], rev.as_u64().unwrap_or(0));
+            assert_eq!(disk["tombstones"], json!(["gone"]));
+            assert_eq!(isolated_topologies(&dir), copies);
+        }
+        let no_rows = home.join("no-rows");
+        std::fs::create_dir_all(&no_rows).unwrap();
+        std::fs::write(no_rows.join("topology.json"), r#"{"entries":false,"tombstones":["gone"]}"#).unwrap();
+        let seed = super::load_start_tombstones(&no_rows.join("cysd.sock"));
+        assert_eq!(seed.last_persisted, ["gone"]);
+        // 시작 때 못 읽고 첫 저장보다 조회가 앞선 경우에도 닫은 좌석은 넘기지 않는다.
+        let late = home.join("late");
+        std::fs::create_dir_all(&late).unwrap();
+        let daemon = Daemon::new(late.join("cysd.sock"));
+        *daemon.tombstones_unread.lock().unwrap() = Some(Default::default());
+        let body = json!({"entries":[row, null, {"role":"gone","agent":"claude"}],"tombstones":["gone"]});
+        std::fs::write(late.join("topology.json"), body.to_string()).unwrap();
+        let (saved, unreadable) = super::load_saved_topology(&daemon);
+        assert!(!unreadable && saved[0]["role"] == "worker");
+        assert_eq!(saved.as_array().unwrap().len(), 1);
+        drop(daemon);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_invalid_topology_falls_back_past_bad_generations() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("b3-shape");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let old = root.join("20261201T000000Z");
+        let new = root.join("20261202T000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("topology.json"), r#"{"entries":[],"tombstones":["gone"]}"#).unwrap();
+        let broken = [
+            r#"{"entries":false}"#,
+            "null",
+            r#"{"entries":[1]}"#,
+            r#"{"tombstones":[false]}"#,
+            r#"{"entries":[],"tombstones_rev":"1"}"#,
+        ];
+        for (i, body) in broken.into_iter().enumerate() {
+            std::fs::write(new.join("topology.json"), body).unwrap();
+            for (kind, current) in [("syntax", "{"), ("shape", body)] {
+                let state = home.join(format!("{kind}-{i}"));
+                std::fs::create_dir(&state).unwrap();
+                std::fs::write(state.join("topology.json"), current).unwrap();
+                let seed = super::load_start_tombstones(&state.join("cys.sock"));
+                assert_eq!(seed.last_persisted, ["gone"], "{kind}: {body}");
+                assert!(seed.isolated.is_some() && !seed.unreadable);
+            }
+        }
+        std::fs::write(home.join("topology.json"), r#"{"entries":[]}"#).unwrap();
+        let seed = super::load_start_tombstones(&home.join("cys.sock"));
+        assert!(seed.isolated.is_none() && seed.tombstones.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rustseat_generation_rejects_linked_files() {
+        let root = empty_pack_dir("rustseat-link");
+        let dir = root.join("20261201T000000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = root.join("state/topology.json");
+        let name = "deadbeef__topology.json";
+        let manifest = json!({"files":[{"source":source,"stored_as":name}]});
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join(name), r#"{"tombstones":["gone"]}"#).unwrap();
+        assert!(super::generation_topology(&dir, &source).is_some());
+        std::fs::hard_link(dir.join(name), root.join("other")).unwrap();
+        assert!(super::generation_topology(&dir, &source).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rustseat_manifest_matches_full_source_and_plain_storage_names() {
+        let source = r"C:\State\cys-dept-a\topology.json";
+        let want = "c:/state/CYS-dept-a/topology.json";
+        for name in ["topology.json", "deadbeef__topology.json", "../topology.json", r"..\topology.json",
+                     "/topology.json", "xxxxabcd__topology.json", "1234__topology.json", "topology.json:extra"] {
+            let manifest = json!({"files":[{"source":source,"stored_as":name}]});
+            let allowed = matches!(name, "topology.json" | "deadbeef__topology.json");
+            assert_eq!(super::generation_topology_name(&manifest, want, true), allowed.then_some(name));
+            assert_eq!(super::generation_topology_name(&manifest, want, false), None);
+            assert_eq!(super::generation_topology_name(&manifest, "c:/state/cys/topology.json", true), None);
+        }
+    }
+
     /// 격리 데몬 — temp 소켓 디렉터리(개인 경로 하드코딩 금지).
     fn drill_daemon(tag: &str) -> Arc<Daemon> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -32482,6 +32997,34 @@ mod tests {
                 .map(|e| e.file_name())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// TICKET=cx-cysr-left-d3-1224 — 중복을 줄일 때 대화 번호와 그 대화의 폴더·승인 방식을 한 줄로 지킨다.
+    #[test]
+    fn cx_cysr_left_d3_duplicate_keeps_the_first_pinned_row_in_place() {
+        let daemon = drill_daemon("topo-dup-pin");
+        let path = crate::state::state_dir(&daemon.socket_path).join("topology.json");
+        let pinned = json!({"role":"a","agent":"claude","session_id":"s-a","cwd":"/a",
+                            "seat_profile":"/acct","permission_mode":"default"});
+        let other = json!({"role":"b","agent":"codex","session_id":null});
+        let direct = json!({"role":"c","agent":"claude","session_id":"s-c"});
+        let switched = json!({"role":"d","agent":"claude","claude_config_dir":"/new"});
+        let saved = json!({"entries":[
+            {"role":"a","agent":"claude","session_id":"  ","cwd":"/old"},
+            other,
+            {"role":"a","agent":null,"resuming":pinned},
+            {"role":"a","agent":"claude","session_id":"s-later"},
+            {"role":"b","agent":"claude","session_id":"s-other"},
+            {"role":"c","agent":"claude","session_id":null},
+            direct,
+            switched,
+            {"role":"d","agent":"claude","claude_config_dir":"/new","seat_profile":"/old","session_id":"s-profile"},
+            {"role":"d","agent":"claude","claude_config_dir":"/old","session_id":"s-old"}
+        ]});
+        std::fs::write(&path, saved.to_string()).unwrap();
+        persist_topology(&daemon);
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(disk["entries"], json!([pinned, other, direct, switched]));
     }
 
     /// ★S3 중복 차단(agy R1 #4) — 직전 파일에 같은 역할이 두 줄이어도 보존은 한 줄만 통과시킨다.

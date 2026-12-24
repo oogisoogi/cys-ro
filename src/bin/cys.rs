@@ -9184,7 +9184,7 @@ fn schedule_file_transaction(
 fn read_schedule_for_update(path: &std::path::Path) -> Result<Value, String> {
     let keep = "기존 일정을 지키려고 아무것도 쓰지 않았습니다 — 파일을 고치거나 옮긴 뒤 다시 하세요";
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+        Ok(s) => serde_json::from_str(cys::strip_utf8_bom(&s)).map_err(|e| {
             format!(
                 "{} 을(를) 해석할 수 없습니다({e}) — 손상 파일을 덮어쓰지 않는다(데몬이 격리·재생성한다) · {keep}",
                 path.display()
@@ -17857,6 +17857,13 @@ fn with_codex_seat_tool_vars_from(
     (s, skipped)
 }
 
+/// 폴더를 고를 때와 실제 재개 인자를 붙일 때 같은 계정·같은 cwd 표기를 쓴다.
+fn claude_project_dir(config_dir: Option<&str>, cwd: &str) -> String {
+    let cfg = config_dir.map(String::from).unwrap_or_else(cys::resolve_claude_config_dir);
+    let comp = cys::claude_project_component(cwd);
+    format!("{cfg}/projects/{comp}")
+}
+
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
 /// `<config_dir>/projects/<munge cwd>/<id>.jsonl`이 실재할 때만 부착하고, 미실재면 None을 반환해
 /// resume 자체를 생략한다(--continue 대체 금지 — 다른 대화 오염 방지). placeholder 없는 arg·
@@ -17916,11 +17923,7 @@ fn resolve_resume_suffix(
         let Some(id) = session_id else {
             return None; // 위에서 부재를 걸렀다 — 도달 불가(타입상 분기만 남긴다).
         };
-        let cfg = config_dir
-            .map(String::from)
-            .unwrap_or_else(cys::resolve_claude_config_dir);
-        let comp = cys::claude_project_component(cwd.unwrap_or(""));
-        let jsonl = format!("{cfg}/projects/{comp}/{id}.jsonl");
+        let jsonl = format!("{}/{id}.jsonl", claude_project_dir(config_dir, cwd.unwrap_or("")));
         if !std::path::Path::new(&jsonl).exists() {
             eprintln!(
                 "[launch-agent] resume 생략: 세션 파일 미실재 ({jsonl}) — `{arg}` 를 붙이지 않고 새 세션으로 \
@@ -22481,26 +22484,13 @@ fn verify_todo_counted(path: &std::path::Path, scope: &str) -> Result<(), String
     Ok(())
 }
 
-/// cwd가 **"아무도 말해 주지 않은 값"(홈·빈 값)** 인가 — 순수 함수(진리표 테스트 가능).
-///
-/// ★왜 필요한가(2R codex #2): `restore --cwd`는 저장 엔트리의 cwd를 **전부** 이겼다. 그래서
-/// 홈에 굳은 좌석 하나를 고치려고 override를 실으면, 자기 워크트리에 제대로 사는 다른 죽은
-/// 좌석까지 master 폴더로 **이주**했다. 이 술어가 "고쳐야 할 값"과 "지켜야 할 값"을 가른다.
-/// 팩 쪽 같은 술어 = `javis_phoenix.py::home_like` (두 곳이 같은 규칙을 말해야 한다).
-fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
-    let norm = |p: &str| {
-        let t = p.trim().trim_end_matches(['/', '\\']);
-        if cfg!(windows) { t.to_ascii_lowercase().replace('\\', "/") } else { t.to_string() }
-    };
-    let c = norm(cwd);
-    c.is_empty() || c == norm(home)
-}
+use cys::is_home_like_cwd;
 
 /// **항목별** restore cwd 선택 — 순수 함수(진리표 테스트 가능 · `exists` 주입).
 ///
 /// 규칙 셋(우선순위 순):
 /// ① 저장 cwd 가 **실재하는 진짜 작업 폴더**면 그것이 이긴다 — override 는 그 좌석을 옮기지 못한다.
-/// ② 아니면(홈·미지정·소실 경로) override 가 채운다 — override 도 실재해야 채택된다.
+/// ② 아니면(홈·미지정·소실 경로) 실재하는 override 가 채운다. 단, 저장 홈에서 그 대화를 이을 때만 홈을 지킨다.
 /// ③ override 도 못 쓰면 저장값을 그대로 돌려준다(홈이라도 종전 동작 보존 · 새 실패를 만들지 않는다).
 ///
 /// ★`exists` 를 인자로 받는 이유: 존재 검사는 디스크 사실이라 시험이 닿을 수 없다. 술어를
@@ -22510,15 +22500,25 @@ fn restore_target_cwd(
     override_cwd: Option<&str>,
     home: &str,
     exists: &dyn Fn(&str) -> bool,
+    pinned_home: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     let usable = |p: Option<&str>| -> Option<String> {
         let v = p?.trim();
         (!v.is_empty() && exists(v)).then(|| v.to_string())
     };
-    match usable(saved) {
-        Some(s) if !is_home_like_cwd(&s, home) => Some(s),
-        other => usable(override_cwd).or(other),
+    let Some(saved) = usable(saved) else { return usable(override_cwd) };
+    if !is_home_like_cwd(&saved, home) {
+        return Some(saved);
     }
+    let Some(other) = usable(override_cwd) else { return Some(saved) };
+    // is_home_like_cwd 는 루트도 빈 값으로 본다. 홈의 대화 예외는 루트에 적용하지 않는다.
+    let is_home = !saved.trim_end_matches(['/', '\\']).is_empty();
+    Some(if other != saved && is_home && pinned_home(&saved) { saved } else { other })
+}
+
+/// 정확한 번호를 넘기는 claude 만 홈을 지킬 후보(순수). 파일 이름에는 폴더·대체 스트림을 받지 않는다.
+fn restore_home_session<'a>(agent: &str, resume: bool, session: Option<&'a str>) -> Option<&'a str> {
+    session.filter(|id| resume && agent == "claude" && !id.trim().is_empty() && !id.contains(['/', '\\', ':']))
 }
 
 /// 루트 cwd("/"·"\\"·"C:\\" 류)를 home으로 교정 — 순수 함수(진리표 테스트 가능).
@@ -22557,7 +22557,7 @@ fn restore_pending_for(topo: &Value, requested: &str) -> Option<String> {
     topo["saved"].as_array()?.iter().find_map(|e| {
         let r = e["role"].as_str()?;
         let occupied = live.iter().any(|l| l["role"].as_str() == Some(r) && l["seat"].as_str() != Some("empty"));
-        (restore_role_matches(requested, r) && e["agent"].as_str().is_some() && !tombs.contains(&r) && !occupied)
+        (restore_role_matches(requested, r) && e["agent"].as_str().is_some_and(|a| !a.trim().is_empty()) && !tombs.contains(&r) && !occupied)
             .then(|| r.to_string())
     })
 }
@@ -29330,6 +29330,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
         //   '기동이 깨졌다'(재시도)와 '관문을 통과시켜라'(1회 조치)를 혼동하지 않게 한다.
         let (mut ok, mut fail, mut gated) = (0usize, 0usize, 0usize);
         for entry in saved {
+            // 구판의 빈 이름도 미상이다. resuming 앞 줄은 데몬이 이미 saved 로 돌려줬다.
+            let mut entry = entry;
+            if entry["agent"].as_str().is_some_and(|a| a.trim().is_empty()) {
+                entry["agent"] = Value::Null;
+            }
             // ★seatkeep-t1: 이 항목이 잡은 대화 임대(없음 = 노브 끔 · 대화 없음 · 바깥 갈래가 쥠).
             let mut lease_g: Option<cys::session_lease::Guard> = None;
             let Some(role) = entry["role"].as_str() else {
@@ -29361,22 +29366,6 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 continue;
             };
             if let Some(l) = agy_door_restore_skip(role, agent) { println!("{l}"); continue; } // ★agy 좌석 문 — 실패 아님
-            // ★2R codex #2 수리(2026-09-11) — **항목별 override**: 전역 `--cwd`가 저장
-            // 엔트리를 전부 이기던 자리다. 이제 저장 cwd가 **진짜 작업 폴더**면 그것이 이기고,
-            // 홈·미지정("말해 주지 않은 값")일 때만 override가 채운다.
-            // · 고치려는 병: 참가자 기계의 자식 좌석 cwd가 홈으로 굳어 폴더 신뢰 관문에 갇힌 것.
-            // · 만들면 안 되는 병: 자기 워크트리에 사는 좌석을 master 폴더로 이주시키는 것
-            //   (복원 1회로 다중 프로젝트 함대가 무너진다 — 고치려던 것보다 큰 파괴).
-            // · 존재하지 않는 폴더는 채택하지 않는다(넷째 구멍): 좌석의 cwd는 **과거의 사실**
-            //   이라 삭제된 워크트리가 그대로 굳어 있을 수 있고, cysd는 그 값을 PTY 빌더에
-            //   직접 넣는다(state.rs) — 부활이 필요한 순간에 스폰이 깨진다. 없으면 다음 후보로.
-            let home = cys::home_dir().to_string_lossy().into_owned();
-            let target_cwd = restore_target_cwd(
-                entry["cwd"].as_str(),
-                cwd.as_deref(),
-                &home,
-                &|p| std::path::Path::new(p).is_dir(),
-            );
             // (W1) topology에 기록된 원 계정 config_dir을 넘긴다(구 topology=None → 기존 템플릿 동작).
             // ★D-mac-1: 관측 프로필 우선 · ★2판 ⑦⑧: 검증 실패·권위 없음 = 이 역할 기동 중단(claim 앞 — 잡은 것 0 ·
             //   새 대화 폴백도 하지 않는다: 다른 계정으로 뜨는 것이 10-08 한도 정지 사고다).
@@ -29390,6 +29379,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             };
             // (4b) saved entry의 session_id를 꺼내 정확한 세션 재개(없으면 fallback)
             let sess = entry["session_id"].as_str().map(String::from);
+            // 옛 홈 좌석의 데몬 기본값은 대화 확인용이다. 새 좌석의 계정 지정은 계속 데몬에 맡긴다.
+            let daemon_default = entry[cys::DAEMON_DEFAULT_CONFIG_DIR].as_str()
+                .filter(|_| restore_home_session(agent, !no_resume, sess.as_deref()).is_some());
+            let account = cfg.as_deref().or(daemon_default);
             // ★D-mac-2: 그 대화를 이미 다른 좌석이 잇고 있으면 이 좌석은 이어 붙이지 않는다(resume 끔 —
             //   `--continue` 폴백도 같은 폴더의 최신 대화를 집어 같은 사고를 내므로 함께 끈다).
             // ★2판 ②④(codex 1R): claim = 기동 직전(여기 = in-seat·fresh 두 기동 모두 이 아래) · 프로세스 내 집합 +
@@ -29400,7 +29393,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             let claim_only_busy = std::cell::RefCell::new(std::collections::HashSet::new());
             // ★seatkeep-t1(codex 6R): `--no-resume` = 저장 대화를 잇지 않는다 → 그 대화의 임대를 잡지 않는다(종전 claim 경로).
             let (sess, resume_dup, claim) = match restore_lease_pick(role, if no_resume { None } else { sess.as_deref() }, &busy_sessions,
-                                                                     empty_seats.get(role).map(|x| x.0), cfg.as_deref(),
+                                                                     empty_seats.get(role).map(|x| x.0), account,
                                                                      claim_dir.as_deref()) {
                 LeasePick::Off => restore_claim_for_launch(
                     sess,
@@ -29428,6 +29421,31 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 println!("· {role}: 저장 대화를 이미 다른 좌석이 잇는 중 — 이어 붙이지 않고 새 대화로 기동(같은 jsonl 동시 쓰기 차단)");
             }
             let resume = !no_resume && !resume_dup;
+            // ★항목별 override: 실재하는 작업 폴더는 지키고, 신뢰 관문에 갇히는 홈은 옮긴다.
+            // 예외는 계정·임대 판정 뒤 그 홈의 대화 번호를 실제로 넘길 때뿐이다(두 기동 갈래 공통).
+            let mut home_pinned = false;
+            let target_cwd = restore_target_cwd(
+                entry["cwd"].as_str(),
+                cwd.as_deref(),
+                &cys::home_dir().to_string_lossy(),
+                &|p| std::path::Path::new(p).is_dir(),
+                |saved| {
+                    let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
+                    // 구 데몬이 계정을 주지 않았으면 호출자의 홈 대화로 --cwd 를 막지 않는다.
+                    let Some(account) = account else { return false };
+                    let has_session = |dir: &str| {
+                        let project = claude_project_dir(Some(account), dir);
+                        std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                    };
+                    // 계정 기록이 없고 지정 폴더에도 같은 번호가 있으면 종전처럼 지정 폴더를 쓴다.
+                    home_pinned = (cfg.is_some() || !cwd.as_deref().map(str::trim).is_some_and(has_session))
+                        && has_session(saved)
+                        && load_agent_spec(agent).is_ok_and(|spec| {
+                            spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
+                        });
+                    home_pinned
+                },
+            );
             // ★SEAT in-seat 연결(오너 의도: "최초로 만들어지는 surface에 클로드가 연결되고 마스터로
             // 부활"): 그 역할의 좌석이 이미 있고 비어 있으면 **새 surface 를 만들지 않고 그 좌석에
             // 직접** 에이전트를 기동한다. 좌석이 늘지 않고(796형 잔존 pane 0) 사용자가 보는 그 pane 이
@@ -29440,7 +29458,19 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
                 let safe = cfg!(unix) || env_injected;
-                safe.then_some(sid)
+                // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 새로 확인한 기본 계정과 다르면 fresh 로 간다.
+                let same_account = cfg!(unix) || !resume || daemon_default.is_none_or(|dir| {
+                    live_entries.iter().any(|e| {
+                        e["surface_id"].as_u64() == Some(sid)
+                            && e["claude_config_dir"].as_str().is_some_and(|p| pin_path_key(p, true) == pin_path_key(dir, true))
+                    })
+                });
+                // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
+                let same_dir = !home_pinned
+                    || live_entries
+                        .iter()
+                        .any(|e| e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str() == target_cwd.as_deref());
+                (safe && same_account && same_dir).then_some(sid)
             });
             if let Some(sid) = in_seat {
                 // ★(v111-restore ②) **겹치는 복원 경로의 중복 주입 차단**. 복원 경로는 설계상
@@ -29458,6 +29488,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
+                let cfg = if resume { account } else { cfg.as_deref() }.map(String::from);
                 let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
                 restore_print_launch_returned(role, Some(sid));
                 let verdict = match verdict {
@@ -29535,8 +29566,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
                         continue;
                     }
-                    // ★seatkeep-t1(codex 6R): 임대를 쥐고 기동 명령을 이미 보낸 뒤의 일반 오류 = 결과 불명 — fresh 폴백이면 같은 대화의 작성자가 둘.
-                    Err(e) if lease_g.is_some() && lease_launch_sent(sid) => {
+                    // 임대를 꺼도 저장 대화를 잇는 기동 글 수락 뒤의 일반 오류는 결과 불명이다 — fresh 폴백이면 같은 대화의 작성자가 둘.
+                    Err(e) if lease_launch_sent(sid) => {
                         unknown += 1;
                         if let Some(g) = lease_g.take() { lease_keep_unknown(g) }
                         println!(
@@ -35830,7 +35861,7 @@ mod tests {
 
     /// ⑰ⓐ(TICKET=cysr-117-impl-lead) `cys schedule add/remove` 가 고치려고 읽는 schedule.json —
     /// 부재만 빈 스케줄 · 판독·파싱 실패는 오류(쓰기 금지). 종전 `unwrap_or_else(json!({"jobs":[]}))`
-    /// 로 되돌리면 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
+    /// 로 되돌리면 이중 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
     /// (1.1.8 합성) 저장은 원작자 트랜잭션(`schedule_file_transaction` · 원자 쓰기)이 하고 판독은 이 함수를 지난다.
     #[test]
     fn schedule_read_for_update_refuses_unreadable_and_seeds_only_missing() {
@@ -35840,7 +35871,7 @@ mod tests {
         let p = dir.join("schedule.json");
         assert_eq!(read_schedule_for_update(&p).unwrap(), json!({"jobs": []}), "부재 = 빈 스케줄");
         for bytes in [
-            &b"\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
+            &b"\xEF\xBB\xBF\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
             &b"{\"jobs\":[{\"id\":\"a\""[..],
             &b"\xFF\xFE{\x00}\x00"[..],
         ] {
@@ -35870,6 +35901,23 @@ mod tests {
         .unwrap();
         assert_eq!(read_schedule_for_update(&p).unwrap()["jobs"][0]["id"], "x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224
+    #[test]
+    fn cx_cysr_b3_cli_schedule_preserves_bom_jobs_on_add() {
+        let dir = b2_tmp("b3-bom");
+        let path = dir.join("schedule.json");
+        std::fs::write(&path, "\u{feff}{\r\n\"jobs\":[{\"id\":\"mine\",\"action\":\"push\"}]\r\n}").unwrap();
+        schedule_file_transaction(&path, |jobs| {
+            jobs.push(json!({"id":"new","action":"push"}));
+            Ok(())
+        })
+        .unwrap();
+        let root = read_schedule_for_update(&path).unwrap();
+        assert_eq!(root["jobs"][0]["id"], "mine");
+        assert_eq!(root["jobs"][1]["id"], "new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// ⑰ⓑ 소스 핀: add·remove 둘 다 트랜잭션을 지나고, 트랜잭션은 **락을 먼저 잡고**(원작자 디렉터리 잠금 +
@@ -38003,16 +38051,28 @@ mod tests {
 
     /// ★(1.1.21 · cysr-1121-restore D2) 복원 순서 기록기 — (역할 · 갈래 · resume). `fail_role` 의 fresh 는 rc 1.
     #[cfg(unix)]
-    struct RestoreOrderRec { calls: Vec<(String, &'static str, bool)>, fail_role: Option<&'static str> }
+    #[derive(Default)]
+    struct RestoreOrderRec {
+        calls: Vec<(String, &'static str, bool)>,
+        cwds: Vec<Option<String>>,
+        fail_role: Option<&'static str>,
+        fail_after_launch: bool,
+    }
     #[cfg(unix)]
     impl RestoreLauncher for RestoreOrderRec {
-        fn in_seat(&mut self, _sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
-                   _c: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+        fn in_seat(&mut self, sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
+                   cwd: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+            self.cwds.push(cwd.map(String::from));
             self.calls.push((role.into(), "in-seat", resume));
+            if self.fail_after_launch {
+                lease_note_launch(sid, resume);
+                return Ok(Err("set_meta failed".into()));
+            }
             Ok(Ok(BootVerdict::Ready))
         }
-        fn fresh(&mut self, role: &str, _a: &str, _c: Option<String>, resume: bool, _sess: Option<String>,
+        fn fresh(&mut self, role: &str, _a: &str, cwd: Option<String>, resume: bool, _sess: Option<String>,
                  _cfg: Option<String>, _t: Option<String>) -> (i32, Option<u64>) {
+            self.cwds.push(cwd);
             self.calls.push((role.into(), "fresh", resume));
             (if self.fail_role == Some(role) { 1 } else { 0 }, None)
         }
@@ -38048,10 +38108,16 @@ mod tests {
     #[cfg(unix)]
     fn restore_order_run_opts(saved: Vec<Value>, live: Value, tombstones: Value, include_master: bool, fail_role: Option<&'static str>,
                               lease_on: bool) -> Vec<(String, &'static str, bool)> {
-        use std::io::{BufRead, BufReader, Write};
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::path::PathBuf::from(format!("/tmp/rro-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000));
+        let _rig = restore_run_rig(b2_tmp("rro"), saved, live, tombstones, lease_on);
+        let mut rec = RestoreOrderRec { fail_role, ..Default::default() };
+        let _ = run_restore_with(None, include_master, false, &mut rec);
+        rec.calls
+    }
+
+    #[cfg(unix)]
+    fn restore_run_rig(dir: std::path::PathBuf, saved: Vec<Value>, live: Value, tombstones: Value, lease_on: bool) -> RestoreRunRig {
+        use std::io::{BufRead, BufReader, Write};
         std::fs::create_dir_all(dir.join("restore-claims")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let socket = dir.join("s.sock");
@@ -38076,19 +38142,88 @@ mod tests {
             }
         });
         // CLAUDE_CONFIG_DIR·CYS_ACCOUNT_DIR = 임대 관문이 읽는 실제 등록 폴더(Fable 코드 2R minor) — 시험 동안 비워 개발 기계·CI 판정 재료를 같게.
-        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR"];
+        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR", "CYS_PACK_DIR"];
         let rig = RestoreRunRig { socket: socket.clone(), dir: dir.clone(), server: Some(server),
                                   saved_env: keys.into_iter().map(|k| (k, std::env::var_os(k))).collect() };
         std::env::set_var(cys::session_lease::KNOB, if lease_on { "on" } else { "off" });
         std::env::set_var("CYS_SOCKET", &socket);
         std::env::set_var("CYS_NO_AUTOSTART", "1");
         std::env::set_var("HOME", dir.join("home"));
+        std::env::set_var("CYS_PACK_DIR", dir.join("pack"));
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::remove_var("CYS_ACCOUNT_DIR");
-        let mut rec = RestoreOrderRec { calls: vec![], fail_role };
-        let _ = run_restore_with(None, include_master, false, &mut rec);
-        drop(rig);
-        rec.calls
+        rig
+    }
+
+    #[test]
+    fn rustseat_home_pin_requires_a_session_and_a_saved_home() {
+        for id in [None, Some(""), Some(" "), Some("../x"), Some(r"..\x"), Some("x:y")] {
+            assert_eq!(restore_home_session("claude", true, id), None);
+        }
+        assert_eq!(restore_home_session("claude", false, Some("x")), None);
+        assert_eq!(restore_home_session("codex", true, Some("x")), None);
+        assert_eq!(restore_home_session("claude", true, Some("x")), Some("x"));
+        let home = "/base/home";
+        let pick = |saved| restore_target_cwd(saved, Some("/work"), home, &|p| p != "/gone", |_| true);
+        assert_eq!(pick(Some(home)).as_deref(), Some(home));
+        for saved in [None, Some(""), Some("/"), Some("/gone")] {
+            assert_eq!(pick(saved).as_deref(), Some("/work"));
+        }
+    }
+
+    /// TICKET=cx-cysr-rustseat-1224 — 두 기동 갈래에서 실제 접미가 가리킬 폴더를 잰다.
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_home_only_for_the_pinned_conversation() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (arg, no_resume, keep) in [("--resume {session_id}", false, true),
+                                      ("--continue", false, false), ("--resume {session_id}", true, false)] {
+            let dir = b2_tmp("home");
+            let home = dir.join("home");
+            let cfg = home.join("account");
+            let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            for id in ["a", "b", "busy", "c"] {
+                std::fs::write(project.join(format!("{id}.jsonl")), "{}").unwrap();
+            }
+            std::fs::create_dir(dir.join("pack")).unwrap();
+            std::fs::write(dir.join("pack/agents.json"), json!({"claude":{"resume_arg":arg}}).to_string()).unwrap();
+            let row = |id: &str| json!({"role":id,"agent":"claude","session_id":id,"cwd":home,"claude_config_dir":cfg});
+            let mut refused = row("a");
+            refused["role"] = json!("refused");
+            refused["config_dir_authority"] = json!("unobserved");
+            let saved = vec![refused, row("a"), row("b"), row("missing"), row("busy"), row("c")];
+            let other = dir.to_str().unwrap().to_string();
+            let live = json!([{"role":"b","seat":"empty","surface_id":7,"env_injected":true,"cwd":home},
+                              {"role":"c","seat":"empty","surface_id":8,"env_injected":true,"cwd":other},
+                              {"role":"other","seat":"live","session_id":"busy"}]);
+            let _rig = restore_run_rig(dir, saved, live, json!([]), false);
+            let mut rec = RestoreOrderRec::default();
+            let _ = run_restore_with(Some(other.clone()), false, no_resume, &mut rec);
+            assert_eq!(rec.calls, [("a".to_string(), "fresh", !no_resume), ("b".to_string(), "in-seat", !no_resume),
+                                   ("missing".to_string(), "fresh", !no_resume), ("busy".to_string(), "fresh", false),
+                                   ("c".to_string(), if keep { "fresh" } else { "in-seat" }, !no_resume)]);
+            let want = if keep { home.to_str().unwrap() } else { &other };
+            assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other.clone()), Some(want.to_string())]);
+            if keep {
+                let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue");
+                assert_eq!(suffix.as_deref(), Some("--resume a"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_skips_empty_agent_like_missing() {
+        let saved = vec![json!({"role":"blank","agent":""}), json!({"role":"space","agent":"  "}), json!({"role":"missing"}), order_entry("ok", "s")];
+        let calls = restore_order_run(saved, json!([]), json!([]), false, None);
+        assert_eq!(calls, [("ok".to_string(), "fresh", true)]);
+    }
+
+    #[test]
+    fn rustseat_restore_empty_agent_is_not_pending() {
+        let topo = json!({"saved":[{"role":"worker","agent":""}]});
+        assert_eq!(restore_pending_for(&topo, "worker"), None);
     }
 
     #[cfg(unix)]
@@ -38100,6 +38235,20 @@ mod tests {
     #[cfg(unix)]
     fn order_entry(role: &str, sess: &str) -> Value {
         json!({"role": role, "agent": "claude", "session_id": sess, "cwd": "/tmp", "claude_config_dir": "/cfg"})
+    }
+
+    /// TICKET=cx-cysr-left-d3-1224 — 임대를 꺼도 이미 보낸 재개 명령을 새 좌석에 또 보내지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_left_d3_lease_off_does_not_retry_a_sent_resume() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let live = json!([{"role":"w","seat":"empty","surface_id":73503,"env_injected":true}]);
+        let _rig = restore_run_rig(b2_tmp("d3"), vec![order_entry("w", "s-w")], live, json!([]), false);
+        let mut rec = RestoreOrderRec { fail_after_launch: true, ..Default::default() };
+        let rc = run_restore_with(None, false, false, &mut rec);
+        lease_note_launch(73503, false);
+        assert_eq!(rec.calls, [("w".to_string(), "in-seat", true)]);
+        assert_eq!(rc, EXIT_WRITE_OUTCOME_UNKNOWN);
     }
 
     /// ★(1.1.21 · cysr-1121-restore D2 · T2) `cys restore` 는 저장 목록이 무작위 순서여도 **기동할 수 있는 master 를 먼저** 띄운다 —
@@ -38471,36 +38620,36 @@ mod tests {
 
         // ① 유효한 작업 폴더는 override 가 있어도 **이주하지 않는다**(셋째 구멍).
         assert_eq!(
-            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/proj/wt")
         );
         // ② 홈·빈 값·미지정은 override 가 채운다(둘째 구멍 — 혼합 함대에서도 고쳐진다).
         assert_eq!(
-            restore_target_cwd(Some(home), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(home), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(Some(""), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(""), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(None, Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(None, Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         // ③ override 가 없으면 저장값 그대로(홈이라도 — 종전 동작 보존).
         assert_eq!(
-            restore_target_cwd(Some(home), None, home, &all).as_deref(),
+            restore_target_cwd(Some(home), None, home, &all, |_| false).as_deref(),
             Some(home)
         );
         // ④ **소실된** 저장 폴더는 채택하지 않는다(넷째 구멍) — override 가 대신 선다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"))
+            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"), |_| false)
                 .as_deref(),
             Some("/jarvis")
         );
         // ⑤ 둘 다 소실이면 None — 없는 폴더를 실어 보내 스폰을 깨뜨리지 않는다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none),
+            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none, |_| false),
             None
         );
     }
@@ -59210,13 +59359,17 @@ mod b360_tests {
 
     #[cfg(unix)]
     impl R2cDaemon {
-        fn start(mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Write};
+        fn start(answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let dir = std::path::Path::new("/tmp")
                 .join(format!(".b360c-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let _ = std::fs::remove_dir_all(&dir);
+            Self::start_in(dir, answer)
+        }
+
+        fn start_in(dir: std::path::PathBuf, mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
             std::fs::create_dir_all(&dir).expect("fake daemon dir");
             let sock = dir.join("d.sock");
             let listener = std::os::unix::net::UnixListener::bind(&sock).expect("fake socket bind");
@@ -61264,6 +61417,100 @@ mod b360_tests {
     // FIX-SPEC-R2-REVISE area R (census S62 22014-22061, B26-B28) with the dept head's decisions: kept panes are RECORD
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
+
+    /// TICKET=cx-cysr-fix-f3-1224 — 옛 줄에 데몬이 덧붙인 기본 계정. 생성 때는 여전히 데몬이 정한다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_f3_restore_legacy_home_uses_daemon_default() {
+        // 호출자와 같은 계정의 홈만 · 다른 계정의 작업 폴더만 · 같은 계정 양쪽에 같은 번호.
+        for layout in ["home", "work", "both"] {
+            let pack = R2cPack::new();
+            let home = pack.dir.join("home");
+            let work = pack.dir.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let project = home.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            let cfg = if layout == "work" { home.join("other") } else { home.clone() };
+            if layout != "home" {
+                let project = cfg.join("projects").join(cys::claude_project_component(work.to_str().unwrap()));
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            }
+            let saved = json!([{"role":"worker","agent":"claude","session_id":"f3-session","cwd":home,
+                                "daemon_default_config_dir":cfg}]);
+            let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"saved":saved,"saved_unreadable":false,"live":[],"tombstones":["gone"]})),
+                "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+                "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":cfg})),
+                "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+                "surface.send_text" => r2c_reply(&journal_err()),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            envs.extend([
+                ("HOME", home.clone().into_os_string()),
+                ("CYS_ACCOUNT_DIR", home.clone().into_os_string()),
+                ("CLAUDE_CONFIG_DIR", home.clone().into_os_string()),
+                (cys::session_lease::KNOB, "off".into()),
+                ("CYS_B360_CLI_ARGS", json!(["cys", "restore", "--cwd", work]).to_string().into()),
+            ]);
+            let (_, out, err) = r2c_child("cli", &daemon, &envs);
+            let calls = daemon.calls();
+            let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+            let launch = calls.iter().find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+                .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+            assert_eq!(create.1["cwd"], if layout == "home" { json!(home) } else { json!(work) });
+            assert!(create.1["claude_config_dir"].is_null());
+            assert!(launch.1["text"].as_str().unwrap().contains("--resume f3-session"), "{launch:?}");
+        }
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 호출자의 홈과 데몬의 작업 폴더에만 같은 번호의 대화가 있다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_restore_unknown_account_resumes_in_daemon_project() {
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let work = pack.dir.join("work");
+        let caller = home.join("a");
+        let daemon_cfg = home.join("b");
+        for (cfg, cwd) in [(&caller, &home), (&daemon_cfg, &work)] {
+            std::fs::create_dir_all(cwd).unwrap();
+            let project = cfg.join("projects").join(cys::claude_project_component(cwd.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("b3-session.jsonl"), "{}\n").unwrap();
+        }
+        let saved = json!([{"role":"worker","agent":"claude","session_id":"b3-session","cwd":home}]);
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved":saved,"live":[],"tombstones":[]})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":daemon_cfg})),
+            "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+            // 기동 줄만 기록하고 거절한다. 실제 셸·준비 대기·지시 주입은 필요 없다.
+            "surface.send_text" => r2c_reply(&journal_err()),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let argv = json!(["cys", "restore", "--cwd", work]);
+        envs.extend([
+            ("HOME", home.into_os_string()),
+            ("CYS_ACCOUNT_DIR", caller.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", caller.into_os_string()),
+            (cys::session_lease::KNOB, "off".into()),
+            ("CYS_B360_CLI_ARGS", argv.to_string().into()),
+        ]);
+        let (_, out, err) = r2c_child("cli", &daemon, &envs);
+        let calls = daemon.calls();
+        let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+        let launch = calls
+            .iter()
+            .find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+            .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+        assert!(launch.1["text"].as_str().unwrap().contains("--resume b3-session"), "{launch:?}");
+        assert_eq!(create.1["cwd"], json!(work));
+        assert!(create.1["claude_config_dir"].is_null());
+    }
 
     /// How a restored role comes back in the fixture.
     #[cfg(unix)]

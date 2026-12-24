@@ -313,7 +313,7 @@ def _preflight_incomplete(data):
     st = data.get("preflight_state")
     if st == "error":
         return True
-    if data.get("preflight_crash") or data.get("preflight_bom_retry"):
+    if data.get("preflight_crash") or data.get("preflight_bom_retry") or data.get("preflight_schedule_retry"):
         return True
     if st == "not_ready":
         return any(".crash " in (r or "") or (r or "").rstrip().endswith(".crash")
@@ -3744,6 +3744,9 @@ def _cmd_run_chain(log):
         code, out = _run([py, preflight, "--fix"], timeout=300)
         log.step(STEP.PREFLIGHT, code, out)
         log.data["preflight_crash"] = _preflight_has_crash(out)   # 1124 codex r1: 잘린 진단 행(40)이 아니라 전체 출력에서
+        # C16 잠금 경합은 WARN만 있어도(rc 0) 같은 판의 유계 재시도에 싣는다.
+        if any(ln.startswith("[WARN] C16.report-schedule — [schedule-retry]") for ln in out.splitlines()):
+            log.data["preflight_schedule_retry"] = True
         if code != 0:
             # 정상 JSON 의 BOM 교체 거부만 다음 부트에 재시도한다(진단 40행 절단 전).
             if any(ln.startswith(("[FAIL] C05.agents-json — [bom-retry]", "[FAIL] C06.json-parse — [bom-retry]"))
@@ -4323,7 +4326,7 @@ def _cmd_run_chain(log):
     #   (상한에 닿은 기록이 다음 마커에서 사라지면 doctor 가 빠진 훅을 다시 못 본다).
     if log.data.get("preflight_ran_full"):
         _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data),
-                                    log.data.get("preflight_state"))
+                                    log.data.get("preflight_state") or ("C16" if log.data.get("preflight_schedule_retry") else None))
     elif log.data.get("preflight_remeasure_incomplete"):
         _pr = _preflight_retry_next(_marker, _pack_version(), True, log.data["preflight_remeasure_incomplete"])
     else:

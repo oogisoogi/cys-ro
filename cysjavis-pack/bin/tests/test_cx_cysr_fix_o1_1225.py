@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""TICKET=cx-cysr-fix-o1-1225 — 임시 HOME·모의 명령만 사용."""
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+import test_cx_cysr_fix_m1_1225 as m1
+from test_cx_cysr_fix_b1_1224 import Dept, boot, pf
+from test_cx_cysr_fix_c3_1224 import Sandbox as QueueSandbox
+
+BIN = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipIf(os.name == "nt", "Unix 셸 대역")
+class Reuse(unittest.TestCase):
+    setUp = m1.Purge.setUp
+
+    def race(self, when):
+        self.reg.write_text('{"depts":{}}')
+        self.pack.mkdir()
+        if when == "during":
+            fake = Path(self.env["HOME"], ".local/bin/cys")
+            fake.write_text("""#!/bin/sh
+if [ "$1" = hooks-prune ]; then
+    echo '{"depts":{"dept-2":{"gen":"new"}}}' > "$CYS_DEPTS_JSON"
+fi
+[ "$1" != identify ]
+""")
+        wrapper = self.reg.parent / "down"
+        wrapper.write_text("""#!/bin/sh
+reuse() { echo '{"depts":{"dept-2":{"gen":"new"}}}' > "$CYS_DEPTS_JSON"; }
+if [ "$WHEN" = before ]; then reuse; fi
+"$CYS_PACK_DIR/bin/cys-dept" "$@" || exit $?
+if [ "$WHEN" = after ]; then reuse; fi
+""")
+        wrapper.chmod(0o755)
+        self.env.update(CYS_DEPT_BIN=str(wrapper), WHEN=when)
+        r = subprocess.run([sys.executable, str(BIN / "javis_org.py"), "destroy",
+                            "--dept", "dept-2", "--purge"], env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(json.loads(self.reg.read_bytes())["depts"], {"dept-2": {"gen": "new"}})
+        self.assertTrue(self.pack.exists())
+        self.assertFalse(self.trash.exists())
+        return json.loads(r.stdout)["targets"]["dept-2"]
+
+    def test_before(self):
+        self.assertEqual(self.race("before"), [["down", 9]])
+
+    def test_after(self):
+        self.assertIn(["down", 0], self.race("after"))
+
+    def test_before_remove(self):
+        self.assertEqual(self.race("during"), [["down", 9]])
+
+
+class Windows(unittest.TestCase):
+    def setUp(self):
+        import javis_org as org
+        import javis_phoenix as ph
+        import javis_purge_verify as verifier
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = tmp.name
+        self.reg = Path(home, "depts.json")
+        self.reg.write_text('{"depts":{}}')
+        self.state = Path(home, "local/cys/cys-dept-dept-2")
+        self.legacy = Path(home, "old/cys-dept-dept-2")
+        self.down = 0
+        self.args = SimpleNamespace(all=False, dept="dept-2", expect_gen=None,
+                                    purge=True, purge_state=True, purge_workdir=False)
+
+        def run(argv, **kw):
+            if "down" in argv:
+                self.down += 1
+                self.reg.write_text('{"depts":{}}')
+                self.tomb()
+                return SimpleNamespace(returncode=0)
+            self.assertEqual(Path(argv[1]).name, "javis_purge_verify.py")
+            with patch.object(sys, "argv", argv[1:]), patch.dict(os.environ), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                return SimpleNamespace(returncode=verifier.main(), stdout=out.getvalue(), stderr="")
+
+        for p in (patch.dict(os.environ, HOME=home, USERPROFILE=home, LOCALAPPDATA=str(Path(home, "local")),
+                             PHOENIX_DEPT_STATE_ROOT=str(self.legacy.parent), PHOENIX_FORBID_LIVE="0", CYS_DEPT_BIN=__file__),
+                  patch.multiple(org, HOME=home, DEPTS=str(self.reg), require_cso=lambda: None,
+                                 dept_cmd=lambda exe, args: [exe, *args]),
+                  patch.multiple(ph, HOME=home, IS_WINDOWS=True, LIVE_STATE=str(self.state.parent)),
+                  patch.object(org.subprocess, "run", run)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.org, self.ph = org, ph
+
+    def tomb(self):
+        self.ph.cmd_tombstone(SimpleNamespace(socket=None, dept=True, role="dept-2", remove=False))
+
+    def destroy(self, rc):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.org.cmd_destroy(self.args), rc, err.getvalue())
+        if rc == 0:
+            self.assertEqual(json.loads(out.getvalue())["destroy"], "done")
+        return err.getvalue()
+
+    def test_remains(self):
+        self.reg.write_text('{"depts":{"dept-2":{}}}')
+        self.state.mkdir(parents=True)
+        first = self.destroy(1)
+        self.assertIn("사후 검증 실패", first)
+        self.assertIn(json.dumps(str(self.state))[1:-1], first)
+        self.assertEqual(self.destroy(1), first)
+        self.assertIn("관리자에게 보여 주세요", first)
+        self.legacy.mkdir(parents=True)
+        self.assertIn(json.dumps(str(self.legacy))[1:-1], self.destroy(1))
+
+    def test_removed(self):
+        self.destroy(4)
+        with redirect_stdout(io.StringIO()):
+            self.tomb()
+        self.state.mkdir()
+        self.state.rename(self.state.with_name("moved"))
+        self.destroy(0)
+        self.assertEqual(self.down, 0)
+        self.args.expect_gen = "old"
+        self.destroy(4)
+        self.args.expect_gen = None
+        with patch.object(self.ph, "IS_WINDOWS", False):
+            self.destroy(4)
+        with patch.dict(sys.modules, {"javis_phoenix": None}):
+            self.destroy(4)
+        with patch.dict(os.environ, PHOENIX_FORBID_LIVE="1"):
+            self.destroy(4)
+        Path(self.ph.dept_roster_path(None)).write_text("{")
+        self.destroy(4)
+        self.assertEqual(self.down, 0)
+
+
+class Schedule(Dept):
+    def setUp(self):
+        super().setUp()
+        self.path = self.pack / "schedule.json"
+        self.path.write_text(json.dumps({"jobs": [m1.report.C16ReportScheduleGate.UNWIRED_JOB]}))
+        self.lock = self.pack / "schedule.json.lock"
+
+    def reply(self, cmd, timeout):
+        if cmd[-1] != "--fix":
+            return 0, ""
+        with patch.object(sys, "argv", cmd[1:] + ["--only", "C16"]), \
+                patch.object(pf, "_counsel_emit"), patch.object(pf, "_prime_probe_path"), \
+                redirect_stdout(io.StringIO()) as out:
+            rc = pf.main()
+        self.assertEqual(rc, 0, out.getvalue())
+        self.output = out.getvalue()
+        return rc, self.output
+
+    def start(self):
+        self.assertEqual(boot._cmd_run_chain(boot._Log()), 0)
+        return json.loads(self.marker.read_bytes()).get("preflight_retry")
+
+    def test_release(self):
+        self.lock.mkdir()
+        first = self.start()
+        self.assertIn("[WARN] C16.report-schedule", self.output)
+        self.lock.rmdir()
+        self.assertIsNone(self.start())
+        self.assertEqual(self.steps.count("--fix"), 2)
+        self.assertEqual(first["n"], 1)
+        self.assertIn(pf.GATE_STATE_ENV, self.path.read_text(encoding="utf-8"))
+        self.assertIsNone(self.start())
+        self.assertEqual(self.steps.count("--fix"), 2)
+
+    def test_cap(self):
+        with (self.pack / "schedule.json.cys-lock").open("a+b") as f:
+            self.assertTrue(pf._try_lock_nb(f))
+            for _ in range(5):
+                last = self.start()
+        self.assertEqual(self.steps.count("--fix"), 3)
+        self.assertEqual(last["n"], 3)
+
+    def test_unavailable(self):
+        with patch.object(pf, "_try_lock_nb", return_value=None):
+            self.assertIsNone(self.start())
+        self.assertIn("[WARN] C16.report-schedule", self.output)
+        self.assertIsNone(self.start())
+        self.assertEqual(self.steps.count("--fix"), 1)
+
+
+class Queue(QueueSandbox):
+    def read(self, cmd, *args):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = self.q.guarded_main([cmd, "--no-deliver", *args])
+        self.assertEqual(rc, 0, err.getvalue())
+        data = json.loads(out.getvalue())
+        if cmd == "list":
+            self.assertEqual(data, [])
+        else:
+            self.assertIsInstance(data, dict)
+        return err.getvalue()
+
+    def test_tick_then_list(self):
+        self.log.write_bytes(json.dumps(self.queued()).encode() + b'\n{"event":"approved","request_id":"r",')
+        self.assertIn("(r)", self.read("tick"))
+        self.assertNotIn("되살리지", self.read("tick"))
+        self.assertIn("(r)", self.read("list", "--state", "pending"))
+        self.assertIn("다시 요청", self.read("list"))
+        self.assertNotIn("되살리지", self.read("tick"))
+        self.assertFalse(self.item.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

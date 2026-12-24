@@ -736,7 +736,32 @@ def _producer_mark(trash_dir, state, producer, create=False):
 def _destroy_name_ok(name):
     return bool(name) and "/" not in name and "\\" not in name and ".." not in name
 
-def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_state=False, expect_gen=None):
+def _destroy_state_root(ph, name):
+    if not ph.IS_WINDOWS: return expand("~/.local/state")
+    root = ph._dept_discovery_roots()[0]  # 옛 폴더의 재발견부터 검사
+    return root if os.path.isdir(os.path.join(root, "cys-dept-" + name)) else ph.state_dir_for(None)
+
+def _destroy_retry(args):
+    name = args.dept
+    if args.purge and os.path.isdir(f"{HOME}/.cys/pack-dept-{name}"):
+        return "retry"
+    if not args.purge_state: return None
+    try:
+        import javis_phoenix as ph
+        path = os.path.join(_destroy_state_root(ph, name), "cys-dept-" + name)
+    except (Exception, SystemExit):
+        return "retry" if os.path.isdir(f"{HOME}/.local/state/cys-dept-{name}") else None
+    if os.path.isdir(path):
+        return "retry"
+    if ph.IS_WINDOWS and not args.expect_gen and os.environ.get("PHOENIX_FORBID_LIVE") != "1":
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            if name in ph.load_dept_roster(None)[1]:
+                return "done"  # 묘비만 남았으면 다시 down 하지 않는다.
+
+def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_state=False, expect_gen=None,
+                 expect_absent=False):
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
     # ★v0.14.51 편입 · codex 1R M2(우리 포크): 부서명·CYS_TRASH_STAMP 는 격리 목적지 `<TRASH_ROOT>/<name>-<ts>` 의
     #   경로 성분이다 — 경로 구분자·상위참조·빈 값을 어떤 동작(하위 down 호출·이동·표식)보다 먼저 거부한다
@@ -796,8 +821,10 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         actions.append(("down", 127))
         sys.stderr.write("[destroy] %s: %s — down 불가\n" % (name, e))
         return actions  # down 실패로 cmd_destroy가 비0 판정
-    r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       env={**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or ""}, **NOWIN)
+    env = {**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or ""}
+    if expect_absent:
+        env["CYS_DEPT_EXPECT_ABSENT"] = "1"
+    r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, **NOWIN)
     actions.append(("down", r.returncode))
     # ★B11: 울타리 거부(9 세대 불일치 · 10 다른 닫기 진행 중 · 11 잠금 실패) = teardown 이 시작되지 않았다 —
     #   pack·workdir 격리도 하지 않는다(그 번호의 지금 부서는 남의 것이다).
@@ -842,6 +869,9 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   두 창 사이의 틈(down 종료 ~ 여기)은 미리보기-digest 결박이 막는다: 그 사이에 pack 이 들어오면
     #   주문은 `entry_changed_since_preview` 로 거부되고, 삭제가 먼저면 pack 은 새 항목으로 남는다.
     pack = f"{HOME}/.cys/pack-dept-{name}" if purge else None
+    if expect_absent and purge and name in load_json(DEPTS)["depts"]:
+        sys.stderr.write("[destroy] %s 번호가 다시 등록돼 팩을 옮기지 않음 — 부서 목록을 새로 확인하세요\n" % name)
+        return actions + [("gen_mismatch", 9)]
     _mark_srcs = [p for p in (pack, workdir if (purge_workdir and wd_eligible) else None)
                   if p and os.path.isdir(p)]
     if _mark_srcs:
@@ -866,12 +896,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         try:
             import javis_phoenix as ph
             dept_roster = ph.dept_roster_path(None)  # cys-dept tombstone --dept 는 본부에 쓴다.
-            state_root = expand("~/.local/state")
-            if ph.IS_WINDOWS:
-                # 피닉스가 옛 폴더에서 재발견하면 그것부터 실패로 보고한다. 없으면 실제 파이프 자료를 검사한다.
-                state_root = ph._dept_discovery_roots()[0]
-                if not os.path.isdir(os.path.join(state_root, "cys-dept-" + name)):
-                    state_root = ph.state_dir_for(None)
+            state_root = _destroy_state_root(ph, name)
         except (Exception, SystemExit) as exc:
             sys.stderr.write("[destroy] %s: 사후 검증 위치 확인 실패 — %s\n" % (name, exc))
             return actions + [("verify", 2)]
@@ -880,6 +905,8 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
                              "--dept-roster", dept_roster], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
         actions.append(("verify", vr.returncode))
         if vr.returncode != 0:
+            if ph.IS_WINDOWS and os.path.isdir(os.path.join(state_root, "cys-dept-" + name)):
+                sys.stderr.write("[destroy] 상태 자료가 남았습니다. 관리자에게 보여 주세요. 자료를 옮긴 뒤 다시 시도하세요.\n")
             sys.stderr.write("[destroy] %s: 사후 검증 실패(rc=%d) — %s\n"
                              % (name, vr.returncode, (vr.stdout or vr.stderr or "").strip()[:400]))
     return actions
@@ -904,9 +931,10 @@ def cmd_destroy(args):
                 if not expect_gen:
                     sys.stderr.write(f"[destroy] {args.dept}: 세대 기록이 없는 옛 부서 — 확인한 뒤 번호로 닫으세요: --dept {targets[0]}\n")
                     return 4
-            elif _destroy_name_ok(args.dept) and (
-                    (args.purge_state and os.path.isdir(f"{HOME}/.local/state/cys-dept-{args.dept}")) or
-                    (args.purge and os.path.isdir(f"{HOME}/.cys/pack-dept-{args.dept}"))):
+            elif _destroy_name_ok(args.dept) and (retry := _destroy_retry(args)):
+                if retry == "done":
+                    print(json.dumps({"destroy": "done", "targets": {args.dept: []}}, ensure_ascii=False))
+                    return 0
                 targets = [args.dept]  # down은 목록부터 지운다 — 미처 격리하지 못한 폴더 재시도
             else:
                 sys.stderr.write(f"[destroy] 등록된 부서 없음: {args.dept}\n")
@@ -917,7 +945,7 @@ def cmd_destroy(args):
         for name in targets:
             mk = reg["depts"].get(name, {}).get("mission_key")
             res = destroy_dept(name, mk, purge=args.purge, purge_workdir=args.purge_workdir,
-                               purge_state=args.purge_state, expect_gen=expect_gen)
+                               purge_state=args.purge_state, expect_gen=expect_gen, expect_absent=name not in depts)
             allres[name] = res
             if any(a[0]=="abort_no_snapshot" for a in res):
                 sys.stderr.write(f"[destroy] {name}: 스냅샷 실패 → 작업물 삭제 중단(fail-closed)\n"); return 1

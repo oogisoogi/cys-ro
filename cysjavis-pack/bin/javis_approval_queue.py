@@ -1035,7 +1035,7 @@ def _replay_apply(items, d):
         it["decided_epoch"] = d.get("decided_epoch")
 
 
-def _items_sync():
+def _items_sync(show_held=False):
     """({key: item}, 복원수, lost|None, held) — 디스크(SOT) ↔ 원장 리플레이 정합. **락 밖**(R5b).
 
     ★R1 근본 처방: 별도 카운터(`state.item_count`)와의 대조를 폐기했다. 카운터는 디스크와
@@ -1136,9 +1136,11 @@ def _items_sync():
     if missing:
         path = STATE_PATH + ".held"
         stamp = hashlib.sha256(json.dumps([(k, info["snapshots"][k]) for k in missing]).encode()).hexdigest()
-        if _read_json(path)[0] != {"stamp": stamp}:
+        changed = _read_json(path)[0] != {"stamp": stamp}
+        if show_held or changed:  # 자동 tick이 먼저 경고했어도 목록에서는 보인다.
             sys.stderr.write("[approval-queue] 결정 기록이 깨져 되살리지 않은 요청이 있습니다(%s) — 필요하면 다시 요청하세요\n"
                              % ", ".join(missing[:5]))
+        if changed:
             with contextlib.suppress(OSError):
                 _write_json_atomic(path, {"stamp": stamp}, retry=False)
     lost = None
@@ -2005,14 +2007,14 @@ def _commit_jobs(items, results):
                                     "note": "배달 중 확정된 결정 보존 — 낡은 스냅샷 덮어쓰기 거부"})
 
 
-def _maintenance(observe=True):
+def _maintenance(observe=True, show_held=False):
     """서브커맨드 호출 1회 = 유지보수 tick 1회. **배달·항목 정합은 전부 락 밖**(S1·R5b).
 
     큐에 데몬은 없다 — 호출이 곧 시계다. 자가치유 사전 인가 경로만 이 tick 을 통째로
     건너뛴다(S4 — 데몬 wedge 시 지연 0 보장).
     """
     fp = _daemon_fingerprint() if observe else None
-    items, restored, lost, held = _items_sync()    # 락 밖(디스크·원장 I/O)
+    items, restored, lost, held = _items_sync(show_held=show_held)    # 락 밖(디스크·원장 I/O)
     plan = _state_update(lambda s: _plan_tick(s, fp, items))
     plan["restored"], plan["lost"], plan["held"] = restored, lost, held
     if lost:
@@ -2698,7 +2700,7 @@ def _build_digest(rows):
 # ── 조회·판정·tick ───────────────────────────────────────────────────────────
 @_append_budget()
 def cmd_list(a):
-    plan = _maintenance()
+    plan = _maintenance(show_held=True)
     if plan["lost"]:
         # 조회도 예외가 아니다 — 소실 상태에서 '정상처럼 보이는 목록'을 내놓지 않는다.
         return _abort_state_lost(plan, "list")

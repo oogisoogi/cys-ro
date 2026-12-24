@@ -2635,6 +2635,10 @@ class OnlyUsageError(Exception):
     측정이 0 인 실행은 판정을 내지 않는다(§3-3 · C58 의 '쌍 0 → SKIP' 과 같은 규율)."""
 
 
+class _ScheduleBusy(OSError):
+    """다른 저장이 예약 잠금을 쥔 경우만 부트 재시도 대상으로 구분한다."""
+
+
 class Preflight:
     def __init__(self, fix, skips, mode="report", allow_irreversible=False, wire_only=False, only=None):
         # OPP-17: mode ∈ report(관찰만)|fix(집행)|dry(미리보기)|safe(무변경+갭만).
@@ -3290,13 +3294,18 @@ class Preflight:
         directory = path + ".lock"
         lock_path = path + ".cys-lock"
         try:
-            os.mkdir(directory)
+            try:
+                os.mkdir(directory)
+            except FileExistsError as e:
+                raise _ScheduleBusy(str(e)) from e
             try:
                 if _is_link_like(lock_path):
                     raise OSError("잠금 파일이 링크임")
                 with open(lock_path, "a+b", opener=_open_nofollow) as f:
                     got = _try_lock_nb(f)
-                    if got is False or (got is None and not (bom and os.name == "nt")):
+                    if got is False:
+                        raise _ScheduleBusy("예약 파일 잠금 불가")
+                    if got is None and not (bom and os.name == "nt"):
                         raise OSError("예약 파일 잠금 불가")
                     return repair(path, compare=got is None) if bom else repair(path)
             finally:
@@ -4457,7 +4466,8 @@ class Preflight:
             try:
                 self._with_schedule_lock(p, lambda path: self._report_schedule(path, cid, locked=True))
             except OSError as e:
-                self.add(cid, WARN, "schedule.json 수리 보류(%s) — 다음 부트 전체 점검 때 재시도. "
+                tag = "[schedule-retry] " if isinstance(e, _ScheduleBusy) else ""
+                self.add(cid, WARN, tag + "schedule.json 수리 보류(%s) — 다음 부트 전체 점검 때 재시도. "
                          "계속되면 예약 저장 종료·잠금 경로 권한 확인 후 --fix --only C16.report-schedule 재실행" % e)
 
     def _report_schedule(self, p, cid, locked=False):

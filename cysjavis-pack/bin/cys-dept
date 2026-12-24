@@ -786,6 +786,10 @@ try:
     except FileNotFoundError: d={'depts':{}}
     except Exception as _re:
         sys.stderr.write('[cys-dept] 부서 목록(%s) 판독 실패(%s) — 등록 부서를 지키려고 아무것도 바꾸지 않았습니다\n'%(p,_re)); sys.exit(12)
+    # 잔재 정리 울타리를 지난 뒤 새로 발급된 번호도 지우지 않는다.
+    if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and n in d.get("depts", {}):
+        sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
+        sys.exit(9)
     d.setdefault('depts',{}).pop(n,None)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
@@ -857,6 +861,9 @@ try:
     except Exception as _re:
         sys.stderr.write('[cys-dept] 부서 목록(%s) 판독 실패(%s) — 등록 부서를 지키려고 아무것도 바꾸지 않았습니다\n'%(p,_re)); sys.exit(12)
     e=d.setdefault('depts',{}).get(n)
+    if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and n in d["depts"]:
+        sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 닫지 않음 — 부서 목록을 새로 확인하세요\n"%n)
+        sys.exit(9)
     if e is None:
         if want: sys.stderr.write("[cys-dept] down: %s 가 레지스트리에 없다 — 기대 세대 대조 불가(닫지 않음)\n"%n); sys.exit(9)
         sys.exit(0)   # 종전 거동: 미등재 teardown 은 잔재 정리(멱등)

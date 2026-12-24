@@ -16,6 +16,7 @@ receipt(append-only) 3저장소의 불일치와 그 복구/거부를 단언한�
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,28 @@ open(os.path.join(gitdir, "rules.md"), "w", encoding="utf-8").write(D.render_can
 os.unlink(hidden)  # .hidden 사본 제거 후 .git만 남김
 rc, out = run("scan-dual-active", "--project", proj, "--json")
 check("FX-4b 대조: .git 내부 사본은 제외(exit 0 · 명시 제외목록)", rc == 0, out)
+
+
+# ── sweep-pack Q2-1(2026-12-24): 정본 자리에 사람이 쓴 문서를 적으면 그 글이 다 사라지고 규칙 블록만 남았다 ──
+_OURS = D.render_canonical([{"rule_id": "VR-001", "status": "active", "canonical_locator": "CLAUDE.md",
+                                   "regression_test_ref": None, "root_cause": None, "superseded_by": None, "body": "규칙"}])
+for label, data in (("사람이 쓴 문서", "# 우리 프로젝트 규칙\n- 한글로 답한다\n".encode("utf-8")),
+                    ("CP949 문서", "# 우리 프로젝트 규칙\n- 한글로 답한다\n".encode("cp949")),
+                    ("규칙 파일에 사람이 덧붙인 글", (_OURS + "\n덧붙인 메모\n").encode("utf-8"))):
+    proj = tempfile.mkdtemp(prefix="distill-q21-")
+    os.makedirs(os.path.join(proj, ".vibecoding"))
+    with open(os.path.join(proj, ".vibecoding", "distill.json"), "w", encoding="utf-8") as f:
+        json.dump({"canonical_locator": "CLAUDE.md"}, f)
+    doc = os.path.join(proj, "CLAUDE.md")
+    with open(doc, "wb") as f:
+        f.write(data)
+    rc, out = run("propose", "--project", proj, "--body", "새 규칙", "--root-cause", "까닭",
+                  "--regression-test-ref", "tests/x.py::t")
+    with open(doc, "rb") as f:
+        kept = f.read() == data
+    check("Q2-1 %s: 쓰지 않고 멈추고 다른 자리를 고르는 법을 알린다" % label,
+          rc != 0 and kept and "canonical_locator" in out, "rc=%s 원본그대로=%s %s" % (rc, kept, out[-200:]))
+    shutil.rmtree(proj, ignore_errors=True)
 
 
 print("\n%d FAIL" % len(fails) if fails else "\nALL PASS")

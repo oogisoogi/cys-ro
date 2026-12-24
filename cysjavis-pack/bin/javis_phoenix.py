@@ -1346,6 +1346,8 @@ def read_topology(socket):
     try:
         t = json.load(open(p, encoding="utf-8"))
         t["_path"] = p
+        if isinstance(t.get("entries"), list):  # 데몬(repair_topology_rows)과 같이 좌석이 아닌 줄만 뺀다 — 한 줄 때문에 복원 전체가 끊기지 않게
+            t["entries"] = [e for e in t["entries"] if isinstance(e, dict)]
         return t
     except Exception as e:
         return {"entries": [], "updated_at": 0, "_path": p, "_error": str(e)}
@@ -1960,7 +1962,7 @@ def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
     _snap_ts, _seen_ts = _newest_snapshot(socket)[0], prev.get("updated_at")
     _snap_old = _snap_ts is not None and isinstance(_seen_ts, (int, float)) and _snap_ts <= _seen_ts
     for role, e in _snapshot_roster_entries(socket).items():
-        if _snap_old and (roster.get(role) or {}).get("agent"):
+        if _snap_old and str((roster.get(role) or {}).get("agent") or "").strip():
             continue
         if not _is_ephemeral_role(role, e):
             roster[role] = _roster_observation(roster.get(role), e)
@@ -2752,6 +2754,8 @@ def restore_workload_units(topo, live_view, include_master=False):
     for e in topo.get("entries") or []:
         if not isinstance(e, dict):
             continue
+        if isinstance(e.get("resuming"), dict):
+            e = e["resuming"]             # Rust row_to_resume: 띄우다 만 줄은 품은 앞 줄로 되살린다
         role = e.get("role")
         if not isinstance(role, str) or not role:
             continue

@@ -157,6 +157,7 @@ import {
   mergeCtxRows,
   mergeRates,
   namedCtxRows,
+  ctxTokensText,
   oldestFootText,
   paneCtxRows,
   ctxLines,
@@ -603,8 +604,8 @@ function renderUsage(el: HTMLElement, u: ObservedUsage | null | undefined) {
     el.appendChild(s);
   });
   const tip: string[] = [`${u.agent} 사용량 (관측: ${u.source})`];
-  if (u.ctx_tokens != null && u.ctx_window != null)
-    tip.push(`context ${u.ctx_tokens.toLocaleString()} / ${u.ctx_window.toLocaleString()} tokens`);
+  const ctxTokens = ctxTokensText(u.ctx_tokens, u.ctx_window);
+  if (ctxTokens) tip.push(ctxTokens);
   for (const w of rates) {
     const reset = w.resets_at ? ` — reset ${new Date(w.resets_at * 1000).toLocaleString()}` : "";
     tip.push(`rate ${w.label}: ${w.used_pct}%${reset}`);

@@ -23502,6 +23502,8 @@ fn fmt_secs(s: u64) -> String {
 /// `context_window.used_percentage`(서버 진실 ctx%)·`context_window_size`·`current_usage` 합(ctx_tokens,
 /// input+cache_creation+cache_read = Phase 1 transcript 공식과 동일)·`rate_limits.five_hour/seven_day`
 /// → rate 배열. 누락 필드는 안전하게 생략(rate 부재=무료/세션 첫 응답 전이면 빈 벡터).
+/// ★1.1.25: 창 크기는 **그 % 의 분모일 때만** 싣는다. Claude Code 2.1.336 부터 `used_percentage` 는 자동 압축 창 대비인데(1M 모델의 기본 = 400K)
+/// 그 창의 크기를 주는 칸은 없다 — 토큰 ÷ 창 크기가 % 와 어긋나면(반올림 1%p 넘게) 분모를 모르는 것이다. 견줄 토큰이 없으면 종전대로 싣는다.
 fn statusline_to_report_params(v: &Value) -> Value {
     let cw = v.get("context_window");
     let ctx_pct = cw
@@ -23548,7 +23550,11 @@ fn statusline_to_report_params(v: &Value) -> Value {
     if let Some(t) = ctx_tokens {
         params["ctx_tokens"] = json!(t);
     }
-    if let Some(w) = ctx_window {
+    let of_window = |w: u64| match (ctx_pct, ctx_tokens) {
+        (Some(p), Some(t)) => (t as f64 * 100.0 / w as f64 - p).abs() <= 1.0,
+        _ => true,
+    };
+    if let Some(w) = ctx_window.filter(|w| of_window(*w)) {
         params["ctx_window"] = json!(w);
     }
     // CC v2 WS-A: statusline stdin의 transcript_path → session_file(기존 usage.report 파라미터).
@@ -41180,6 +41186,22 @@ mod tests {
         assert_eq!(rate[0]["used_pct"].as_f64(), Some(41.0));
         assert_eq!(rate[0]["resets_at"].as_f64(), Some(1781314865.0));
         assert_eq!(rate[1]["label"], json!("7d"));
+    }
+
+    /// ★1.1.25(윈 실기 268k · 67%): Claude Code 2.1.336 부터 `used_percentage` 는 자동 압축 창 대비다. 창 크기가 그 % 의 분모가 아니면 싣지 않는다.
+    #[test]
+    fn statusline_params_drop_a_window_the_percent_is_not_of() {
+        let window = |tokens: u64, pct: f64| {
+            let p = statusline_to_report_params(&json!({"context_window": {
+                "context_window_size": 1_000_000, "used_percentage": pct, "total_input_tokens": tokens}}));
+            assert_eq!((p["ctx_tokens"].as_u64(), p["ctx_pct"].as_f64()), (Some(tokens), Some(pct)));
+            p["ctx_window"].as_u64()
+        };
+        assert_eq!(window(268_000, 67.0), None, "압축 창 400K 대비 % 옆에 1M 을 적었다");
+        assert_eq!(window(40_000, 10.0), None, "대화 첫머리");
+        for (tokens, pct) in [(268_000, 27.0), (254_757, 25.0), (155_430, 16.0), (464_055, 46.0)] {
+            assert_eq!(window(tokens, pct), Some(1_000_000), "압축 창이 1M 인 좌석 · {tokens}");
+        }
     }
 
     /// rate_limits 부재(무료/세션 첫 응답 전): ctx만 추출, rate는 빈 벡터 — ctx 배지만 작동.

@@ -608,6 +608,12 @@ export function ageShort(ageSecs: number): string {
   return t === "?" ? t : t.replace(/ 전$/, "");
 }
 
+/** ★1.1.25 말풍선의 토큰 줄 — 분모(창 크기)는 데몬이 준 때만 적는다. % 가 자동 압축 창 대비인 좌석에는 데몬이 싣지 않는다. */
+export function ctxTokensText(tokens: number | null, window: number | null): string | null {
+  if (tokens == null) return null;
+  return `context ${tokens.toLocaleString()}${window != null ? ` / ${window.toLocaleString()}` : ""} tokens`;
+}
+
 // 패널 푸터 문구 — 「가장 낡음」이 이 값의 정의다(관측된 행들 중 **가장 오래된** 관측의 나이).
 // ★초판 문구는 「갱신 N분 전」이었다. 그 말은 패널 전체가 그때 멈춘 것처럼 읽혀서, 방금 관측된
 //   행까지 낡아 보였다(오너 실문의 2026-08-08 「갱신 31분 전이 뭐냐」). 이름을 값의 정의로 바꾼다.

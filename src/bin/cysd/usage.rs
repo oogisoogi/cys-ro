@@ -1419,6 +1419,8 @@ struct TailState {
     /// statusline이 준 서버 진실 컨텍스트 창 — statusline이 끊긴 뒤 트랜스크립트 폴백의
     /// 200k 하드코딩 추정(1M 세션 5배 과대→임계 조기오발)을 교정한다(전수조사 B-5).
     server_ctx_window: Option<u64>,
+    /// ★1.1.25: 상태줄이 % 의 분모를 싣지 않았을 때(자동 압축 창 대비 %) 토큰과 % 로 되짚은 분모 — 폴백의 % 계산에만 쓰고 내보내지 않는다.
+    implied_ctx_window: Option<u64>,
     /// codex rollout의 turn_context가 준 모델명 — token_count 소비 귀속용(전수조사 A-2)
     codex_model: Option<String>,
     /// 창 크기 미확정 유예(ESTIMATED_WINDOW_GRACE_SECS)의 기준 시각(T2) — [`reattach_tail`] 이 정한다:
@@ -1461,6 +1463,7 @@ impl TailState {
             pin_proof: false,
             last_discovery: now,
             server_ctx_window: None,
+            implied_ctx_window: None,
             codex_model: None,
             grace_from,
             threshold_deferred: false,
@@ -1716,8 +1719,10 @@ fn collect_for(
     // 서버 진실 컨텍스트 창 기억 — statusline이 살아있는 동안 준 ctx_window를 보관해
     // 폴백 시 200k 하드코딩 대신 사용(B-5). 한 번 잡히면 세션 내 고정.
     if let Some(p) = prev.as_ref() {
-        if p.source == "statusline" && p.ctx_window.is_some() {
+        let implied = p.ctx_tokens.zip(p.ctx_pct).filter(|(_, pct)| *pct > 0).map(|(t, pct)| t * 100 / u64::from(pct));
+        if p.source == "statusline" && (p.ctx_window.is_some() || implied.is_some()) {
             state.server_ctx_window = p.ctx_window;
+            state.implied_ctx_window = implied;
         }
     }
     let mut next: Option<ObservedUsage> = None;
@@ -1730,15 +1735,16 @@ fn collect_for(
         match agent {
             "claude" => {
                 if let Some((ctx_tokens, model)) = parse_claude_line(line) {
-                    let window = state.server_ctx_window.unwrap_or_else(|| claude_ctx_window(&model));
+                    let known = state.server_ctx_window.or(state.implied_ctx_window);
+                    let window = known.unwrap_or_else(|| claude_ctx_window(&model));
                     // ★0.14.43(B3): claude transcript 는 rate 를 **이월**한다(rate 의 생산자는 상태줄뿐) — 값과 함께 관측 시각·귀속 계정도 이월한다.
                     //   `updated_at: now` 는 이월에도 갱신되므로 rate 의 나이가 아니다(`ObservedUsage::rate_observed_at`).
                     let (rate, rate_observed_at, rate_account) = carried_rate(next.as_ref(), prev.as_ref());
-                    window_estimated = claude_window_is_estimate(state.server_ctx_window);
+                    window_estimated = claude_window_is_estimate(known);
                     next = Some(ObservedUsage {
                         agent: agent.into(),
                         ctx_tokens: Some(ctx_tokens),
-                        ctx_window: Some(window),
+                        ctx_window: Some(window).filter(|_| known == state.server_ctx_window), // 되짚은 분모는 적지 않는다
                         ctx_pct: pct(ctx_tokens, window),
                         rate,
                         source: source_label("transcript", state.heuristic),
@@ -3970,6 +3976,7 @@ mod tests {
             pin_proof: false,
             last_discovery: 0.0,
             server_ctx_window: None,
+            implied_ctx_window: None,
             codex_model: None,
             grace_from: 0.0,
             threshold_deferred: false,
@@ -4656,6 +4663,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((obs.ctx_window, obs.ctx_pct), (Some(1_000_000), Some(70)), "전제: 서버 진실 창 70%");
         assert_eq!(fired.len(), 1, "창이 확정된 좌석의 진짜 70% 가 보류됐다 — 참 CTX 경보 지연");
+    }
+
+    /// ★1.1.25(윈 실기 268k · 67%): 상태줄이 끊긴 뒤의 폴백도 상태줄과 같은 분모로 잰다 — 창 크기(1M)로 재면 67% 가 27% 로 떨어지고,
+    /// 모델 이름으로 어림하면(200K) 100% 로 뛴다. 되짚은 분모는 어림이라 화면에 적지 않는다.
+    #[test]
+    fn t2_fallback_keeps_the_denominator_of_the_statusline_percent() {
+        let (daemon, s, dir) = t2_seat("pctbase");
+        let t = s.registered_transcript.lock().unwrap().clone().unwrap();
+        let mut tails = std::collections::HashMap::new();
+        let mut attempts = std::collections::HashMap::new();
+        // (끊긴 상태줄의 토큰 · 창 · %, 그 뒤 대화 기록의 토큰, 폴백이 낼 창 · %)
+        for (tokens, window, pct, next, want) in [
+            (8_000, Some(1_000_000), 1, 20_000, (Some(1_000_000), Some(2))), // 첫머리 — 두 분모가 갈리지 않아 1M 이 실려 온다
+            (268_000, None, 67, 272_000, (None, Some(68))),
+            (300_000, Some(1_000_000), 30, 310_000, (Some(1_000_000), Some(31))), // 사용자가 압축 창을 1M 으로 바꿈
+        ] {
+            *s.observed_usage.lock().unwrap() = Some(ObservedUsage {
+                agent: "claude".into(),
+                ctx_tokens: Some(tokens),
+                ctx_window: window,
+                ctx_pct: Some(pct),
+                rate: vec![],
+                source: "statusline".into(),
+                session_file: String::new(),
+                updated_at: now_epoch() - STATUSLINE_FRESH_SECS - 5.0,
+                rate_observed_at: 0.0,
+                rate_account: None,
+            });
+            let line = json!({"type": "assistant", "message": {"model": "claude-fable-5-1", "usage": {"input_tokens": next, "output_tokens": 10}}});
+            let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+            std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()).unwrap();
+            drop(f);
+            super::collect_for(&daemon, &s, "claude", "claude", &mut tails, &mut attempts);
+            let obs = s.observed_usage.lock().unwrap().clone().unwrap();
+            assert_eq!((obs.ctx_tokens, (obs.ctx_window, obs.ctx_pct)), (Some(next), want), "{tokens} · {pct}%");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

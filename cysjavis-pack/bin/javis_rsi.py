@@ -1220,6 +1220,19 @@ def cmd_markers(a):
     return 0
 
 
+def _untracked_overwritten(ckpt):
+    """기준점에는 있고 지금은 추적하지 않는데 디스크에 있는 파일 — reset --hard 가 옛 내용으로 덮는다(git status 에 안 보임).
+    읽지 못하면 None. 이름은 바이트로 견준다(한글 이름 · 윈도우 코드 페이지)."""
+    got = []
+    for args in (["ls-tree", "-r", "-z", "--name-only", "--full-tree", ckpt],
+                 ["ls-files", "-z", "--others", "--full-name", "--", ":/"]):
+        r = subprocess.run(["git"] + args, stdin=subprocess.DEVNULL, capture_output=True, **NOWIN)
+        if r.returncode != 0:
+            return None
+        got.append(set(r.stdout.split(b"\0")) - {b""})
+    return sorted(n.decode("utf-8", "replace") for n in got[0] & got[1])
+
+
 def cmd_rollback(a):
     state = _load_state()
     r = state["rounds"].get(a.round)
@@ -1229,7 +1242,10 @@ def cmd_rollback(a):
     ckpt = r["checkpoint_sha"]
     _, head = _git(["rev-parse", "HEAD"])
     # 더티 트리? — untracked는 reset --hard가 보존하므로 제외(추적 변경만 retention 위험).
-    _, st = _git(["status", "--porcelain", "--untracked-files=no"], check=False)
+    rc_st, st = _git(["status", "--porcelain", "--untracked-files=no"], check=False)
+    if rc_st != 0:   # ★sweep-pack P4 ①: 못 읽음을 「깨끗함」 으로 접으면 아래 reset 이 커밋 안 한 일을 지운다 — --force 여도 멈춘다
+        print("error: 이 폴더의 상태(git status)를 읽지 못해 되돌리지 않았습니다. 지운 것은 없습니다.", file=sys.stderr)
+        return 3
     dirty = bool(st.strip())
     # ckpt가 HEAD 조상인가?
     rc, _ = _git(["merge-base", "--is-ancestor", ckpt, head], check=False)
@@ -1255,6 +1271,19 @@ def cmd_rollback(a):
     if plan["blockers"] and not a.force:
         print("error: rollback 거부 — " + "; ".join(plan["blockers"]), file=sys.stderr)
         return 3
+    # ★sweep-pack P4 ②: 커밋 안 한 일은 백업 브랜치에 안 들어간다 — reset 앞에 사본을 남기고, 못 남기면 멈춘다.
+    hidden = _untracked_overwritten(ckpt)
+    if hidden is None or hidden:
+        print("error: git 이 지켜보지 않는 파일이 옛 내용으로 덮이게 되어 되돌리지 않았습니다. 지운 것은 없습니다. "
+              "다른 곳에 옮긴 뒤 다시 하세요: %s" % (", ".join(hidden) if hidden else "(목록을 읽지 못함)"), file=sys.stderr)
+        return 3
+    if dirty:
+        wip_ref = f"refs/rsi/wip/{a.round}-{int(time.time())}"
+        rc_w, wip = _git(["stash", "create", f"rsi rollback {a.round}"], check=False)
+        if rc_w != 0 or not wip or _git(["update-ref", wip_ref, wip], check=False)[0] != 0:
+            print("error: 커밋하지 않은 일의 사본을 남기지 못해 되돌리지 않았습니다. 지운 것은 없습니다.", file=sys.stderr)
+            return 3
+        print(f"커밋하지 않은 일의 사본을 남겼습니다 — 되살리기: git stash apply {wip_ref}", file=sys.stderr)
     # ★retention: 현재 HEAD를 백업 브랜치에 먼저 박제(비가역 삭제 차단)
     backup = f"rsi-abandoned-{a.round}-{int(time.time())}"
     _git(["branch", backup, head])

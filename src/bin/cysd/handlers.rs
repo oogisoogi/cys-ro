@@ -7875,7 +7875,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         let surfaces = daemon.surfaces.lock().unwrap();
                         surfaces.get(&sid).and_then(|s| {
                             if !s.exited.load(Ordering::Relaxed) {
-                                Some(s.pid)
+                                Some(s.clone())
                             } else {
                                 None
                             }
@@ -7890,7 +7890,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         let skip_fallback = cfg!(test) && std::env::var("CYS_S5R_MUTANT").as_deref() == Ok("NOFALLBACK");
                         reuse_role.is_none() || skip_fallback || seat_takeover_from.is_none_or(|h| h == sid)
                     });
-                    if let (Some(_), Some(role)) = (reuse, reuse_role.as_deref()) {
+                    if let (Some(_), Some(role)) = (reuse.as_ref(), reuse_role.as_deref()) {
                         // ★통합(cysr-1116-integ-1120): 재부착도 역할을 주는 길이다 — seatkeep T4 의 역할 부여 공통 판정(role_grant_blocked ·
                         //   노브 끔 = 늘 None)을 아래 새 생성 관문(surface_create_blocked)보다 먼저 여기서 건다. 막히면 재부착만 하지 않는다
                         //   (재반환 자체는 기준선 그대로 — 역할 없는 좌석 · 거절 사건 1건).
@@ -7908,7 +7908,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             }
                         }
                     }
-                    if let Some(pid) = reuse {
+                    if let Some(s) = reuse {
                         // ★T-0147-4 이음매 주의: 이 조기 반환은 성공 아크를 타지 않으므로 create_owner
                         // 원장을 **갱신하지 않는다**(의도). 같은 pane 재시도는 원 기록이 그대로 유효하고
                         // (create_idem·create_owner가 TTL을 공유해 캐시 히트면 원장도 신선), 다른 pane이
@@ -7917,8 +7917,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         return Reply::Single(ok_response(
                             &id,
                             json!({"surface_id": sid, "surface_ref": surface_ref(sid),
-                                   "pid": pid, "idempotent_reuse": true,
-                                   "display_no": daemon.get_surface(sid).and_then(|s| s.display_no)}),
+                                   "pid": s.pid, "idempotent_reuse": true,
+                                   "claude_config_dir": s.claude_config_dir.lock().unwrap().clone(),
+                                   "display_no": s.display_no}),
                         ));
                     }
                 }
@@ -26780,6 +26781,37 @@ mod tests {
             crate::state::live_worker_count(&daemon.roles.lock().unwrap(), |_| true),
             10,
             "9·10번째 워커가 역할 표에 올라야 한다"
+        );
+    }
+
+    #[test]
+    fn cx_cysr_fix_j3_1225_reuse_recorded_config_dir() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _) = auth_profile_fixture("j3");
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, dir.join("pack"));
+        let _account = cys::pack::EnvGuard::set("CYS_ACCOUNT_DIR", dir.join("default"));
+        #[cfg(windows)]
+        let _shell = cys::pack::EnvGuard::set("CYS_SHELL", "powershell.exe");
+        let daemon = isolated_daemon();
+        let cfg = dir.to_string_lossy();
+        let mut params = json!({
+            "cmd": if cfg!(windows) { "Start-Sleep 30" } else { "sleep 30" },
+            "cwd": cfg, "idempotency_key": "j3",
+            "claude_config_dir": cfg, "env": {"CLAUDE_CONFIG_DIR": cfg, "HOME": cfg}
+        });
+        let first = create_rpc(&daemon, params.clone());
+        assert_eq!(first["ok"], json!(true), "{first}");
+        let sid = first["result"]["surface_id"].as_u64().unwrap();
+        params["claude_config_dir"] = json!(dir.join("other").to_string_lossy());
+        let again = create_rpc(&daemon, params);
+        let _ = daemon.get_surface(sid).unwrap().child.lock().unwrap().kill();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first["result"]["claude_config_dir"], json!(cfg));
+        assert_eq!(again["result"]["surface_id"], json!(sid));
+        assert_eq!(again["result"]["idempotent_reuse"], json!(true));
+        assert_eq!(
+            again["result"]["claude_config_dir"],
+            first["result"]["claude_config_dir"]
         );
     }
 

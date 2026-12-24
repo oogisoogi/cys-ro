@@ -3950,14 +3950,13 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
         "acl.json" => "rules",
         _ => return None,
     };
-    let mut out = serde_json::from_str::<serde_json::Value>(disk)
-        .ok()?
-        .as_object()?
-        .clone();
-    let vend = serde_json::from_str::<serde_json::Value>(embed)
-        .ok()?
-        .as_object()?
-        .clone();
+    let parse = |s: &str| {
+        let text = if rel == "schedule.json" { crate::strip_utf8_bom(s) } else { s };
+        serde_json::from_str::<serde_json::Value>(text).ok()
+    };
+    let original = parse(disk)?;
+    let mut out = original.as_object()?.clone();
+    let vend = parse(embed)?.as_object()?.clone();
     // ① 배열 항목 union(디스크 순서 보존 + vendor 신규만 말미 append).
     let disk_arr = out.get(arr_key).and_then(|v| v.as_array()).cloned();
     let vend_arr = vend.get(arr_key).and_then(|v| v.as_array()).cloned();
@@ -3971,7 +3970,7 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
         let have: std::collections::HashSet<String> = da.iter().map(ident).collect();
         // base 에 있던 항목 = '이미 한 번 전달된 것' — 지금 디스크에 없다면 그것은 **오너가 지운 것**이다.
         let base_had: Option<std::collections::HashSet<String>> = base
-            .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+            .and_then(parse)
             .and_then(|v| v.get(arr_key).and_then(|a| a.as_array()).cloned())
             .map(|a| a.iter().map(&ident).collect());
         for item in va {
@@ -3995,7 +3994,11 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
             out.insert(k.clone(), v.clone());
         }
     }
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(out)).ok()?;
+    let merged = serde_json::Value::Object(out);
+    if merged == original {
+        return Some(disk.to_owned()); // 추가 0건 — BOM·공백·줄끝까지 원본 보존
+    }
+    let mut text = serde_json::to_string_pretty(&merged).ok()?;
     text.push('\n');
     Some(text)
 }
@@ -5807,13 +5810,13 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     .and_then(|d| merge_user_json(rel, d, content, verified_base.as_deref()))
                 {
                     Some(merged) => {
-                        if let Some(d) = disk.as_deref() {
+                        if let Some(d) = disk.as_deref().filter(|d| *d != merged.as_str()) {
                             let bak = dir.join(format!("{rel}.bak-{target_version}"));
                             if std::fs::read_to_string(&bak).ok().as_deref() != Some(d) {
                                 let _ = write_atomic(&bak, d.as_bytes());
                             }
+                            merged_user.push(rel.to_string());
                         }
-                        merged_user.push(rel.to_string());
                         write_override = Some(merged);
                     }
                     None => {
@@ -5900,8 +5903,13 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         // 넣는다 — 병합본은 정의상 '사용자 수정본'이라 다음 설치에서도 다시 병합 대상이어야 한다
         // (병합본 해시를 넣으면 다음 판이 그것을 '미수정'으로 읽고 vendor 로 덮어 사용자 항목이 소실).
         let out: &str = write_override.as_deref().unwrap_or(content);
-        write_atomic(&path, out.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        if write_override.is_some() && disk.as_deref() == Some(out) {
+            kept += 1; // 병합할 것이 없어도 아래 vendor 기준과 병합 원장은 전진한다.
+        } else {
+            write_atomic(&path, out.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            written += 1;
+        }
         // ★D1-ⓑ: CEO 파생 치환분은 매니페스트·pristine 에 **vendor 원본(MASTER)** 해시를 남긴다.
         //   이 두 칸의 뜻은 "이 설치본이 마지막으로 적용한 **vendor** 판"이고, 승격본이 무엇인지는
         //   CEO_TEMPLATE 쪽 칸이 이미 말한다(파생 판정도 그 칸으로 한다). 치환본 해시를 넣으면
@@ -5944,7 +5952,6 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 let _ = remove_file_placed(newp);
             }
         }
-        written += 1;
     }
     if pending_dirty {
         save_merge_pending(&dir, &pending);
@@ -12925,6 +12932,44 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             result.is_err(),
             "W0-a: 전 pack env 미설정 시 pack_dir()은 panic해야 한다(라이브 재오염 봉인)"
         );
+    }
+
+    #[test]
+    fn cx_cysr_fix_j3_1225_schedule_bom() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let (base, pd, _env) = txn_prestate("j3-bom", &[], "1.0.0");
+        let path = pd.join("schedule.json");
+        let mine = "\u{feff}{ \"jobs\": [{\"id\":\"mine\"}] }\r\n";
+        std::fs::write(&path, mine).unwrap();
+        let install = |vendor: &str, version: &str| {
+            install_into(
+                pd.clone(),
+                [("schedule.json", vendor)],
+                false,
+                version,
+                false,
+                false,
+                pack_scope_of(&pd),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let vendor = r#"{"jobs":[{"id":"new"}]}"#;
+        assert_eq!(install(vendor, "1.0.1"), (1, 0));
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let merged: serde_json::Value = serde_json::from_str(crate::strip_utf8_bom(&bytes)).unwrap();
+        assert_eq!(merged["jobs"], serde_json::json!([{"id":"mine"}, {"id":"new"}]));
+        assert_eq!(std::fs::read_to_string(pd.join("schedule.json.bak-1.0.1")).unwrap(), mine);
+        assert!(!pd.join("schedule.json.new").exists());
+        let edited = "\u{feff}{ \"jobs\": [{\"id\":\"mine\"}, {\"id\":\"new\"}] }\r\n";
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(install(vendor, "1.0.2"), (0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert!(!pd.join("schedule.json.bak-1.0.2").exists());
+        assert!(!pd.join("schedule.json.new").exists());
+        assert!(merge_user_json("schedule.json", &format!("\u{feff}{mine}"), vendor, None).is_none());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 부정②(W0-d): 인가 토큰 없이 **라이브 기본 경로** 대상 쓰기는 하드 거부(Err)된다.

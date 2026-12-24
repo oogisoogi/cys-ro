@@ -1393,7 +1393,7 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
 
     # (c) master 사본 — 수신자 배달·격리·강등 여부와 무관하게 즉시. 영속 로그가 단일 진실.
     _jsonl_append(_tp(ticket, ".master-copy-log"),
-                  {"seq": seq, "from": sender, "grade": rec["grade"], "ts": _now(),
+                  {"seq": seq, "thread": thread, "from": sender, "grade": rec["grade"], "ts": _now(),
                    "reason": rec.get("reason"), "text": rec.get("text"),
                    "demotion_reason": demotion_reason,
                    "evidence": rec.get("evidence")})
@@ -2517,8 +2517,7 @@ def cmd_status(a):
                 "fences": meta.get("fences") or {}, "final_seq": finals,
                 "task_status": _task_status(t), "nodes": [],
                 "notify_fallback": len(_jsonl_read(_tp(t, ".notify-fallback.jsonl"))[0])}
-        master_copies = {r.get("seq") for r in _jsonl_read(_tp(t, ".master-copy-log"))[0]
-                         if isinstance(r.get("seq"), int)}
+        master_copies = {key for key, _ in _quarantine_rows(t, _tp(t, ".master-copy-log"))}
         for node in list(meta.get("participants") or []) + ["master"]:
             hb = _read_json(hb_path(t, node), default=None) or {}
             hb_ts = hb.get("ts")
@@ -2557,7 +2556,10 @@ def cmd_status(a):
                   "open_batches": batches,
                   "unresolved_bu": sorted(_unresolved_bu(t, node))}
             if node == "master":
-                nd["unseen_blocker_copies"] = sorted(master_copies - shown)
+                # 번호는 방마다 따로다. 기본 방은 전처럼 번호만, 다른 방은 [방, 번호]. 방을 모르는 옛 줄은 기본 방과 견준다.
+                seen = {th: surfaced_seqs(t, node, th) for th in THREADS}
+                nd["unseen_blocker_copies"] = [s if th in (DEFAULT_THREAD, "legacy") else (th, s)
+                                               for th, s in sorted(master_copies) if s not in seen.get(th, shown)]
             info["nodes"].append(nd)
         out["tickets"].append(info)
     print(json.dumps(out, ensure_ascii=False, indent=1))
@@ -2725,30 +2727,43 @@ def cmd_close(a):
     # (v) 잔존 0 게이트 — 미방류 격리 + FAILED 미표면화. release **전**에 판정하므로 '아직
     #     방류되지 않은 격리'가 곧 residual 이다 — master 가 unfence/resume-release 로 먼저
     #     방류·표면화해야 close 가 통과한다(펜스·pause 격리를 close 가 몰래 방류하지 않는다).
-    master_copies = {r.get("seq") for r in _jsonl_read(_tp(ticket, ".master-copy-log"))[0]
-                     if isinstance(r.get("seq"), int)}
+    def close_deliveries(node):
+        # 옛 줄은 기록 당시 한 방으로 좁혀질 때만 귀속한다. INJECTED 판정에는 이 추정을 쓰지 않는다.
+        out = {}
+        for key, row in _quarantine_rows(ticket, delivery_ledger(ticket, node)):
+            if row.get("leg"):
+                out.setdefault(key, {})[row["leg"]] = row.get("state")
+        return out
+
+    master_copies = {key for key, _ in _quarantine_rows(ticket, _tp(ticket, ".master-copy-log"))}
     for node in parts + ["master"]:
         for s, r in sorted(quarantined_seqs(ticket, node, None).items()):
             if not r.get("released"):
                 report["residual"].append("%s 격리 미방류 [%s] seq=%d" % (node, *s))
         # A30(b): FAILED 는 stdin 배달이 없었던 건이므로 델타 전문 표기가 곧 복구 경로다.
         # 따라서 '미처리 FAILED' 는 아직 그 노드에 표면화되지 않은 건만을 뜻한다.
-        shown = surfaced_seqs(ticket, node)
-        for s, legs in delivery_state(ticket, node).items():
+        shown = {th: surfaced_seqs(ticket, node, th) for th in THREADS}
+        for (th, s), legs in close_deliveries(node).items():
+            if th == "legacy":  # 방 미상은 표시 대조 불가 — (iv) 방별 드레인만 요구한다.
+                continue
             for leg, st in legs.items():
-                if st != "FAILED" or s in shown:
+                if st != "FAILED" or s in shown[th]:
                     continue
-                if leg == "master_copy" and s in master_copies:
+                if leg == "master_copy" and (th, s) in master_copies:
                     continue
-                report["residual"].append("%s %s seq=%d FAILED 미표면화" % (node, leg, s))
+                cmd = "recover" if _read_cursor(cursor_path(ticket, node, th)) >= s else "wait --once"
+                report["residual"].append("%s/%s %s seq=%d FAILED 미표면화 — "
+                                          "`javis_radio.py %s --ticket %s --node %s --thread %s`"
+                                          % (node, th, leg, s, cmd, ticket, node, th))
 
     if report["drain_short"] or report["residual"]:
         if not a.force:
             for x in report["drain_short"] + report["residual"]:
                 print("[CLOSE-BLOCK] %s" % x)
             print("close 거부 — 드레인·잔존0 게이트 미통과(exit %d · 펜스·격리 무손상). 미표면화분은 "
-                  "해당 워커의 `wait --once`/`read` 로 강제 표면화하고, 격리분은 `unfence`/"
-                  "`resume-release` 로 방류한 뒤 재시도하라." % EXIT_NO_EVIDENCE)
+                  "해당 노드·방에서 `wait --once`, 커서가 지났으면 `recover`로 회수하고, "
+                  "격리분은 `unfence`/`resume-release` 로 방류한 뒤 재시도하라. "
+                  "회수 불가 시 원문 확인 후 최후 수단은 --force --force-reason (8자 이상)." % EXIT_NO_EVIDENCE)
             return EXIT_NO_EVIDENCE
         bypass = {"ts": _now(), "ticket": ticket, "by": a.node,
                   "reason": a.force_reason.strip(),
@@ -2769,11 +2784,11 @@ def cmd_close(a):
     #   취소 요청을 배달 대장에 남기고 수신측이 `[radio <티켓> seq=N]` 헤더로 '[closed-ticket
     #   지연 배달]'을 식별해 무시하게 한다(RADIO_CONTRACT §8.4).
     for node in parts + ["master"]:
-        for s, legs in sorted(delivery_state(ticket, node).items()):
+        for (th, s), legs in sorted(close_deliveries(node).items()):
             for leg, stt in legs.items():
                 if stt in ("ENQUEUED",):
                     _jsonl_append(delivery_ledger(ticket, node),
-                                  {"seq": s, "leg": leg, "state": "CANCEL_REQUESTED",
+                                  {"seq": s, "thread": th, "leg": leg, "state": "CANCEL_REQUESTED",
                                    "ts": _now(), "detail": "close 정리 — 직발 큐 취소 불가 · "
                                                            "지연 배달은 헤더로 식별해 무시"})
                     report["cancel_requested"] += 1

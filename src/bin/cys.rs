@@ -33711,10 +33711,26 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
         }
         return 0;
     };
-    if rel.contains("..") || rel.starts_with('/') {
+    // 가드와 실제 읽기·쓰기가 같은 경로를 보게 한다(./memory/… 등).
+    use std::path::{Component, Path};
+    let mut parts = Vec::new();
+    for part in Path::new(&rel).components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(s) => parts.push(s.to_string_lossy()),
+            _ => {
+                parts.clear();
+                break;
+            }
+        }
+    }
+    let normalized = parts.join("/");
+    // 빈 경로와 ./ 를 뗀 뒤 드러나는 윈도우 드라이브 접두사도 거부.
+    if rel.contains("..") || !matches!(Path::new(&normalized).components().next(), Some(Component::Normal(_))) {
         eprintln!("잘못된 경로: {rel}");
         return 1;
     }
+    let rel = normalized;
     // ★A12 승격 가드 — 롤백 '도구' 자체가 승격 파괴 벡터(R2 치명 분류): 승격 중 MASTER 후진 거부.
     if let Some(msg) = ceo_vendor_overwrite_rejection(&dir, &rel, force_vendor, CeoGuardVerb::Rollback) {
         eprintln!("{msg}");
@@ -33747,13 +33763,26 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
             return 1;
         }
     };
+    let dest = dir.join(&rel);
+    let read_current = || match std::fs::read(&dest) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let current = match read_current() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("'{rel}' 백업 읽기 실패({e}) — 무변경");
+            return 1;
+        }
+    };
     // ★G3-축3 대칭 지점: 롤백도 '현재본 → 보존본 전량 교체'라 take-new 와 같은 안전핵 소실
     //   벡터다(롤백 '도구'라서 더 위험 — A12 각주와 동일 취지). 헌법 파일이면 현재본(ours)
     //   대비 보존본(theirs)의 ours-only 소실을 같은 술어로 선검증한다(fail-closed).
     //   강제 진행의 실행 감사 라인은 실제 쓰기 성공 **후**에만 남긴다(미실행 사실의 원장 오염 금지).
     let mut forced_unsafe: Option<(String, String)> = None; // (verify_label, 교체 전 현재본)
     if cys::pack::is_constitution_file(&rel) {
-        let cur = std::fs::read_to_string(dir.join(&rel)).unwrap_or_default();
+        let cur = std::str::from_utf8(current.as_deref().unwrap_or_default()).unwrap_or_default().to_owned();
         let prev_s = String::from_utf8_lossy(&content);
         if let Err(lost) = cys::overrides::verify_constitution_takeover(&cur, &prev_s) {
             eprint!("{}", takeover_risk_summary(&cur, &lost));
@@ -33786,11 +33815,45 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
         let _ = std::io::stdin().read_line(&mut line);
         matches!(line.trim(), "y" | "Y" | "yes")
     };
-    if !confirm(&format!("'{rel}' 을 보존본(팩 {})으로 복원?", prev_ver.trim())) {
+    // .user 는 pack-adopt 몫 — 현행본은 별도 세대에만 보존한다.
+    let backup = current.as_ref().map(|_| {
+        let ts = unix_now();
+        let mut name = format!("{rel}.user.prev-{ts}");
+        let mut n = 1u32;
+        while dir.join(&name).symlink_metadata().is_ok() {
+            n += 1;
+            name = format!("{rel}.user.prev-{ts}-{n}");
+        }
+        name
+    });
+    let note = backup.as_ref().filter(|_| current.as_ref() != Some(&content))
+        .map(|name| format!(" (현재본은 {name} 보존)")).unwrap_or_default();
+    if !confirm(&format!("'{rel}' 을 보존본(팩 {})으로 복원?{note}", prev_ver.trim())) {
         println!("취소됨");
         return 0;
     }
-    let dest = dir.join(&rel);
+    // 묻는 사이 바뀐 것까지 남긴다 — 사본은 쓰기 바로 앞에 읽은 것이다.
+    let current = match read_current() {
+        Ok(bytes) => bytes.filter(|b| b != &content),
+        Err(e) => {
+            eprintln!("'{rel}' 백업 읽기 실패({e}) — 무변경");
+            return 1;
+        }
+    };
+    let backup = backup.filter(|_| current.is_some());
+    if let (Some(name), Some(bytes)) = (&backup, &current) {
+        let path = dir.join(name);
+        // 확인 중 다른 복원이 같은 이름을 썼다면 그 세대를 덮지 않는다.
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            eprintln!("'{name}' 백업 생성 실패({e}) — 무변경");
+            return 1;
+        }
+        if let Err(e) = cys::pack::write_atomic(&path, bytes) {
+            let _ = std::fs::remove_file(&path);
+            eprintln!("'{name}' 백업 쓰기 실패({e}) — 무변경");
+            return 1;
+        }
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -33816,6 +33879,9 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
              자동 병합되며, vendor 본 복귀는 cys pack-heal {rel}. 영속화: cys pack-merge --file {rel} \
              --to-local(스킬) 또는 --propose(개선 제안)"
         ),
+    }
+    if let Some(name) = backup {
+        println!("되돌리기: {name} 을 {rel} 로 복사하세요.");
     }
     0
 }
@@ -51594,6 +51660,71 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert_eq!(std::fs::read(td.join(rel)).unwrap(), raw, "원본 바이트 무변경(클로버 봉인)");
         assert!(!td.join(format!("{rel}.user")).exists(), "백업 부산물 없음(전면 무변경)");
         assert!(cys::pack::load_merge_pending(&td).get(rel).is_none(), "원장 무변경");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    // TICKET=cx-cysr-last-1125b
+    #[test]
+    fn pack_rollback_preserves_schedule_bytes() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollschedule");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        let rel = "schedule.json";
+        let old = br#"{"jobs":[]}"#;
+        let now = b"{\"jobs\":[{\"id\":\"extra\",\"every_minutes\":60}]}\r\n";
+        std::fs::write(prev.join(rel), old).unwrap();
+        std::fs::write(td.join(rel), now).unwrap();
+        let side = td.join("schedule.json.user");
+        std::fs::write(&side, b"prior").unwrap();
+        t4_write_ledger(&td, rel, json!({"kind":"conflicted","side":"schedule.json.user"}));
+        let ledger = td.join(cys::pack::MERGE_PENDING_FILE);
+        let before = std::fs::read(&ledger).unwrap();
+
+        assert_eq!(run_pack_rollback(Some(rel.into()), true, false, false), 0);
+        assert_eq!(std::fs::read(td.join(rel)).unwrap(), old);
+        let copies: Vec<_> = std::fs::read_dir(&td).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("schedule.json.user.prev-"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(copies[0].path()).unwrap(), now);
+        assert_eq!(std::fs::read(side).unwrap(), b"prior");
+        assert_eq!(std::fs::read(ledger).unwrap(), before);
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_rollback_backup_failure_keeps_current() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollfail");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        // write_atomic 임시 이름은 본 파일만 255자 안에 든다(242자 · 세대 사본은 263자).
+        let rel = "x".repeat(220);
+        std::fs::write(prev.join(&rel), b"old").unwrap();
+        std::fs::write(td.join(&rel), b"current").unwrap();
+        assert_eq!(run_pack_rollback(Some(rel.clone()), true, false, false), 1);
+        assert_eq!(std::fs::read(td.join(&rel)).unwrap(), b"current");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[test]
+    fn pack_rollback_normalizes_guard_paths() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollguards");
+        let prev = cys::pack::pack_prev_dir(&td);
+        for dir in [&td, &prev] {
+            for rel in ["memory/x.md", "round/SESSION_STATE.md", MASTER_DIRECTIVE_REL] {
+                std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(rel), if dir == &td { "current" } else { "old" }).unwrap();
+            }
+        }
+        std::fs::write(td.join(format!("{MASTER_DIRECTIVE_REL}.pre-ceo")), "base").unwrap();
+        for rel in ["memory//x.md", "./memory/x.md", "round/./SESSION_STATE.md", "./directives/MASTER_DIRECTIVE.md"] {
+            assert_eq!(run_pack_rollback(Some(rel.into()), true, false, false), 1, "{rel}");
+            assert_eq!(std::fs::read(td.join(rel)).unwrap(), b"current", "{rel}");
+        }
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
     }
 

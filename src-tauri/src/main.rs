@@ -4316,6 +4316,11 @@ fn pending_update_plan() -> PendingUpdatePlan {
     decide_pending_update(pending_restore_path().exists(), stamp.as_deref(), env!("CARGO_PKG_VERSION"), prior_state)
 }
 
+// 같은 기동에서 온보딩이 이미 팩을 바꿨으면 다시 바꿔 pack.prev 를 지우지 않는다.
+fn apply_pending_pack(init_ok: bool, run: impl FnOnce() -> bool) -> bool {
+    init_ok || run()
+}
+
 /// 판 변경 뒤 첫 기동(새 판 설치 · 옛 인앱 갱신은 1.1.8 에서 삭제됨)이면 두 가지를 한다:
 ///  ① 새 기능 배포 — 새 cys 바이너리에 embed된 팩(pack.rs include_str! + build.rs PACK_SKILLS)을
 ///     `cys init-pack --no-install-hook`으로 ~/.cys/pack에 반영한다. --no-install-hook: hook 등록은
@@ -4326,7 +4331,7 @@ fn pending_update_plan() -> PendingUpdatePlan {
 ///     init-pack 실패 시 마커·스탬프를 보존하고 이 복원을 하지 않는다 — 데몬의 자동 복원이 좌석을 돌려놓고 사용자에게 실패를 알린다.
 ///     restore는 멱등(run_restore).
 /// `hold` = 이 기동의 자동 복원을 미뤄 둔 표식. 어느 길로 나가든 여기서 풀리고 데몬이 복원을 시작한다.
-fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>) {
+fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>, init_ok: bool) {
     // ★W-2 결정 A: 팩 반영(init-pack)이 도는 동안 초기화 관문을 닫는다 — setup 밖 호출(rotate_daemon)도 같은 관문.
     let _boot_guard = BootWorkGuard::enter();
     let marker = pending_restore_path();
@@ -4342,7 +4347,7 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
         PendingUpdatePlan::Apply => {}
     }
     // ① 새 팩(새 기능) 반영 — 성공 여부를 검사한다(침묵 실패 차단).
-    // ★U-19 도달성 앵커(2026-08-24): 판 변경 기동은 **항상** `--no-install-hook` 이다. 즉
+    // ★U-19 도달성 앵커(2026-08-24): 여기서 팩을 반영할 때는 **항상** `--no-install-hook` 이다. 즉
     //   `pack.rs setup_isolated_config_dir` 의 `if !install_hooks { return; }` **아래**에 놓인
     //   시드·치유는 **새 판으로 올라온 사용자 전원에게 영영 도달하지 않는다**(신규 설치에만
     //   닿는다 = `agents.json` 값 수정이 기존 기계에 안 닿는 K-1 과 같은 계열의 도달성 결함).
@@ -4350,14 +4355,12 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
     //   조기 return **위**에 있다 — 순서가 뒤집히면 H-SEED-U19 가 적색이 된다.
     // ★W3(2026-08-29): 봉인 조립점 경유 — 업데이트 적용 창에서 소켓이 죽어 있으면 그 순간의
     //   디스크 바이트(반추출 가능)가 라이벌 cysd 로 autostart 되는 경로를 봉쇄한다.
-    let (h1, h2) = (app.clone(), app.clone());
-    let hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
-    let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
-    let pack_ok = init_cmd
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    drop(hw); // 실행 끝 = 감시 끝(멈춤 안내가 떠 있었으면 걷힌다)
+    let pack_ok = apply_pending_pack(init_ok, || {
+        let (h1, h2) = (app.clone(), app.clone());
+        let _hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+        let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
+        init_cmd.status().map(|s| s.success()).unwrap_or(false)
+    });
     if !pack_ok {
         // 실패 — 마커·스탬프를 보존(다음 재시작에 재시도)하고 사용자에게 알린다. 좌석은 데몬의 자동 복원이 돌려놓는다.
         let _ = app.emit(
@@ -6780,7 +6783,7 @@ fn onboard_init_pack(cys: &std::path::Path) -> bool {
 /// ① `onboard_init_pack`: 팩 + Claude hook 등록(멱등).
 /// ② `cys daemon install`: 기존 schtasks ONLOGON 자동기동 등록 재사용(cys.rs `run_daemon_cmd` 의 `schtasks /Create /XML … /F` — 멱등).
 #[cfg(windows)]
-fn maybe_windows_onboard() -> bool {
+fn maybe_windows_onboard() -> (bool, bool) {
     let cys = resolve_sidecar("cys.exe");
     let init_ok = onboard_init_pack(&cys);
     // ② autostart 등록 (기존 cys daemon install = schtasks ONLOGON 재사용, /F 멱등)
@@ -6802,7 +6805,7 @@ fn maybe_windows_onboard() -> bool {
         }
     };
     // 둘 다 성공해야 완료 — 부분 실패는 마커 미기록 → 다음 부트 재시도(멱등이라 안전).
-    init_ok && reg_ok
+    (init_ok, init_ok && reg_ok)
 }
 
 /// macOS 첫 기동 온보딩 — Windows 온보딩의 대칭(RC-17·T5). macOS DMG 소비자는 launchd
@@ -9099,7 +9102,7 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     ensure_daemon().await?;
     // init-pack이 blocking Command::status()라 blocking 풀에서 실행(위 drain 패턴과 일치).
     let app2 = app.clone();
-    let _ = tokio::task::spawn_blocking(move || maybe_apply_pending_update(&app2, hold)).await;
+    let _ = tokio::task::spawn_blocking(move || maybe_apply_pending_update(&app2, hold, false)).await;
     Ok(())
 }
 
@@ -9641,11 +9644,11 @@ fn main() {
                 #[allow(unused_variables)] // 온보딩 경로가 없는 OS(linux CI 등)에서만 미사용
                 let needs_onboard = matches!(onboard_plan, GuiOnboardPlan::Run | GuiOnboardPlan::RunCounted(_));
                 #[cfg(windows)]
-                let onboarded = needs_onboard && {
+                let (init_ok, onboarded) = if needs_onboard {
                     let (h1, h2) = (handle.clone(), handle.clone());
                     let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
                     maybe_windows_onboard()
-                };
+                } else { (false, false) };
                 #[cfg(windows)]
                 if onboarded {
                     if let Err(e) = std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION")) {
@@ -9680,7 +9683,11 @@ fn main() {
                     }
                 }
                 // 업데이트 재시작 시: 새 팩(새 기능) 반영 + 노드 자동복귀(마커가 있을 때만).
-                maybe_apply_pending_update(&handle, boot_hold);
+                #[cfg(target_os = "macos")]
+                let init_ok = onboarded;
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let init_ok = false;
+                maybe_apply_pending_update(&handle, boot_hold, init_ok);
                 // ★TCC 처방(오너 2026-07-15): 폴더 권한 선제 트리거·거부 감지 안내.
                 // ★v116-app-firstrun(A-3): 새 설치 첫 실행이면 여기서 부르지 않는다 — UI 가 안내를 먼저 그린 뒤
                 // request_folder_access 로 부른다(설명 없는 권한 창 제거 · ui_drives_folder_access).
@@ -12884,6 +12891,22 @@ exit 0
         assert_eq!(decide_pending_update(false, Some("0.12.51"), "0.12.51", true), Skip, "동일 버전=Skip(prior_state 무관)");
     }
 
+    #[test]
+    fn pending_pack_runs_only_without_onboard_init_success() {
+        for (init_ok, result, count, ok) in [(true, false, 0, true), (false, true, 1, true), (false, false, 1, false)] {
+            let mut calls = 0;
+            let pack_ok = apply_pending_pack(init_ok, || { calls += 1; result });
+            assert_eq!((calls, pack_ok), (count, ok));
+        }
+        let setup = wu_seg(".setup(|app| {");
+        assert!(wu_seg("fn maybe_windows_onboard()").contains("(init_ok, init_ok && reg_ok)"));
+        assert!(setup.contains("let (init_ok, onboarded) = if needs_onboard {"));
+        assert!(setup.contains("let init_ok = onboarded;")); // 맥은 팩만 등록
+        assert!(setup.contains("maybe_apply_pending_update(&handle, boot_hold, init_ok);"));
+        assert!(wu_seg("async fn rotate_daemon(").contains("maybe_apply_pending_update(&app2, hold, false)"));
+        assert!(wu_seg("fn maybe_apply_pending_update(").contains("apply_pending_pack(init_ok, || {"));
+    }
+
     /// ★v116-app-firstrun 진리표 — 판정 입력 = 판정 시점에 디스크에 있는 사실 전부.
     /// `pack` 열(= `~/.cys/pack/.pack-version`)은 종전 증거다: 새 설치에서도 판정 전에 반드시 생긴다
     /// (설치기 [8/10] init-pack · cysd 첫 부팅 스윕 · GUI 온보딩 init-pack). 새 판정은 이 열을 읽지 않는다.
@@ -13010,9 +13033,9 @@ exit 0
         let rotate = body_at("async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool)");
         let hold = rotate.find("let hold = hold_auto_restore();").expect("rotate_daemon 표식");
         assert!(hold < rotate.find("stop_running_daemon().await;").unwrap(), "옛 데몬 정지 앞");
-        assert!(rotate.contains("maybe_apply_pending_update(&app2, hold)"), "표식은 팩 반영이 푼다");
+        assert!(rotate.contains("maybe_apply_pending_update(&app2, hold, false)"), "표식은 팩 반영이 푼다");
         assert!(body_at("fn hold_auto_restore()").contains("if cfg!(windows) {"), "맥 갈래 무변경");
-        let apply = body_at("fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>) {");
+        let apply = body_at("fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>, init_ok: bool) {");
         assert!(apply.contains("drop(hold);\n    spawn_org_restore(app.clone());"), "표식을 먼저 풀고 데몬 복원 뒤에 돈다");
         let org = body_at("fn spawn_org_restore(app: AppHandle) {");
         assert!(org.contains("let hq_pending = !wait_auto_restore_settled().await;"), "사이드카는 데몬 복원 뒤");
@@ -13035,7 +13058,7 @@ exit 0
         let marker_write = setup
             .find(r#"std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION"))"#)
             .expect("온보딩 마커 쓰기");
-        let apply_call = setup.find("maybe_apply_pending_update(&handle, boot_hold);").expect("복원 판정 호출");
+        let apply_call = setup.find("maybe_apply_pending_update(&handle, boot_hold, init_ok);").expect("복원 판정 호출");
         let boot_hold = setup.find("let boot_hold = if pending_update_plan() == PendingUpdatePlan::Apply { hold_auto_restore() } else { None };").expect("팩 반영 기동 표식");
         assert!(boot_hold < setup.find("let mut result = boot_first_daemon_step(").unwrap(), "첫 데몬 기동 앞");
         assert!(snap < first_await, "스냅숏은 setup 의 어떤 대기보다도 먼저여야 한다");

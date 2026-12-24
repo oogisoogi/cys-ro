@@ -2627,10 +2627,7 @@ fn strip_settings_matching(
                 .and_then(|q| shell_unquote_single(&q));
             match restored {
                 Some(prev) => {
-                    obj.insert(
-                        "statusLine".into(),
-                        serde_json::json!({"type": "command", "command": prev}),
-                    );
+                    obj["statusLine"]["command"] = prev.into(); // 사용자의 다른 칸(padding 등)은 그대로
                     removed.push("statusLine(이전 값 원복)".into());
                 }
                 None => {
@@ -3369,7 +3366,7 @@ mod tests {
                         {"hooks": [{"type": "command", "command": pack_hook}]}
                     ]
                 },
-                "statusLine": {"type": "command", "command": status}
+                "statusLine": {"type": "command", "command": status, "padding": 4}
             }))
             .unwrap(),
         );
@@ -3384,8 +3381,8 @@ mod tests {
         assert_eq!(ss[0]["hooks"][0]["command"], "echo user-hook");
         // cys 만 있던 이벤트는 통째 청소.
         assert!(root["hooks"].get("Stop").is_none());
-        // statusLine 은 보존분 원복.
-        assert_eq!(root["statusLine"]["command"], "my status");
+        // statusLine 은 보존분 원복 · 사용자의 다른 칸은 그대로.
+        assert_eq!(root["statusLine"], serde_json::json!({"type": "command", "command": "my status", "padding": 4}));
         // 백업 생성.
         assert!(home.join(".claude/settings.json.bak-factory-reset").exists());
         // 멱등: 재실행은 무변경(백업 클로버 없음).

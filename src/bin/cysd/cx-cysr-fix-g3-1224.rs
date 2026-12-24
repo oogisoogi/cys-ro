@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 
 fn with_target(tag: &str, check: impl FnOnce(&Fx, &Arc<Surface>)) {

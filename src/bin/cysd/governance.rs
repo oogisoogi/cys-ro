@@ -4136,7 +4136,7 @@ fn legacy_manifest_text(bytes: &[u8]) -> Option<String> {
     if n <= 0 {
         return None;
     }
-    String::from_utf16(&wide[..n as usize]).ok()
+    String::from_utf16(&wide[..usize::try_from(n).ok()?]).ok()
 }
 
 /// 같은 자리를 다르게 적은 경로(맥의 한글 꼴 · 링크 · 윈도우의 긴 경로 머리)를 견주려고 실제 이름으로 푼다. 파일이 없으면 폴더만 푼다.

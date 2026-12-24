@@ -375,7 +375,7 @@ def main() -> int:
         pg.evaluate("() => window.__emit('daemon-event', { name: 'input.refused_at_write', surface_id: 1, seq: 9002, socket_slug: 'base', timestamp: Date.now() / 1000, payload: { reason: 'approval_screen' } })")
         pg.clock.run_for(50)
         b = bubble(pg, 2)
-        check(b["step"] == "확인 중" and "제출이 멈췄을 수" in b["note"] and "Enter 를 누르" not in b["note"] and b["btns"] == [], f"쓰기 직전 거부 사건(통합 빌드 e4499d72 꼴) → 확인 중 + 안내(Enter 권하지 않음) · 다시 보내기 0 ({b})")
+        check(b["step"] == "확인 중" and "제출이 멈췄을 수" in b["note"] and "Enter 를 누르" not in b["note"] and b["btns"] == ["작업 화면에서 보기"], f"쓰기 직전 거부 사건(통합 빌드 e4499d72 꼴) → 확인 중 + 안내(Enter 권하지 않음) · 작업 화면으로 가는 단추만 · 다시 보내기 0 ({b})")
         pg.evaluate("() => window.__emit('daemon-event', { name: 'input.refused_at_write', surface_id: 1, seq: 9003, socket_slug: 'base', timestamp: Date.now() / 1000 - 60, payload: { reason: 'approval_screen' } })")
         pg.clock.run_for(40_000)
         # 같은 말 겹침

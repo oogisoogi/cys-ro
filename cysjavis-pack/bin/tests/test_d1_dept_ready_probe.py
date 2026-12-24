@@ -180,9 +180,11 @@ class DeptCreateSkipsLeftovers(_Base):
     def test_create_does_not_reuse_a_number_with_leftover_folders(self):
         self._catalog()
         old_pack = os.path.join(self.home, ".cys", "pack-dept-dept-1")          # 팩 폴더가 남은 번호
-        old_state = os.path.join(self.home, ".local", "state", "cys-dept-dept-2")   # 상태 폴더가 남은 번호
+        old_state = os.path.join(self.home, ".local", "state", "cys-dept-dept-2")   # 좌석 기록이 남은 번호
         os.makedirs(old_pack)
         os.makedirs(old_state)
+        with open(os.path.join(old_state, "topology.json"), "w") as f:
+            f.write("{}")
         with open(os.path.join(old_pack, "TEAM.md"), "w") as f:
             f.write("옛 부서의 소개")
         self._run(["/bin/bash", CYS_DEPT, "create", "probe"], timeout=90)

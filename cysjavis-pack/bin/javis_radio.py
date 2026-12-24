@@ -1514,7 +1514,7 @@ def fence_retro_notice(ticket, node, meta, records, thread=DEFAULT_THREAD):
     return fresh
 
 
-def _cap_body(body, seq):
+def _cap_body(body, seq, ticket, thread):
     """A5-R01 — 단일 레코드 본문이 RECORD_BODY_CAP(8KB)을 넘으면 바이트 경계로 절단하고
     '전문은 read' 지시자를 붙인다. 표면화 캡(16KB)을 단일 초대형 레코드가 통째로 우회하는
     경로 차단(errors='ignore' 로 멀티바이트 경계 절단의 깨진 꼬리를 버린다)."""
@@ -1522,8 +1522,9 @@ def _cap_body(body, seq):
     if len(raw) <= RECORD_BODY_CAP:
         return body
     head = raw[:RECORD_BODY_CAP].decode("utf-8", "ignore")
-    return head + ("\n   … [초대형 레코드 절단 — 전문은 javis_radio.py read --from %s 로 열람]"
-                   % seq)
+    # read --from 은 해당 seq를 제외한다.
+    return head + ("\n   … [초대형 레코드 절단 — 전문은 javis_radio.py read --from %s --ticket %s --thread %s 로 열람]"
+                   % (seq - 1, ticket, thread))
 
 
 def build_delta(ticket, node, thread, cursor, records, meta,
@@ -1646,7 +1647,7 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         #   비어있음)를 크기 무관 통과시켜, 피어 한 명이 수백 KB 메시지 하나로 워커 컨텍스트를
         #   한 턴에 무제한 주입할 수 있었다. 레코드 본문 자체를 8KB 로 절단하고 read 지시자를
         #   붙여 '한 턴 과대 유입 방지'라는 캡의 계약 목적을 단일 입력에도 관철한다.
-        body = _cap_body(body, rec.get("seq"))
+        body = _cap_body(body, rec["seq"], ticket, thread)
         b = len(body.encode("utf-8")) + 1
         if size + b > SURFACE_CAP_BYTES and lines:
             hidden.append(rec)
@@ -1659,14 +1660,15 @@ def build_delta(ticket, node, thread, cursor, records, meta,
     if hidden:
         lines.append("")
         lines.append("[은닉 %d건 — 다음 wake 에 자동 동승 · 조기 열람은 "
-                     "javis_radio.py read --from <seq>]" % len(hidden))
+                     "javis_radio.py read --from %s --ticket %s --thread %s]"
+                     % (len(hidden), min(r["seq"] for r in hidden) - 1, ticket, thread))
         for rec in hidden:
             lines.append("  · seq=%s grade=%s from=%s" %
                          (rec.get("seq"), rec.get("grade"), rec.get("from")))
     if lines:
         lines.append("")
-        lines.append("[ack 지시] 이 turn 안에 `javis_radio.py ack --ticket %s --node %s <seq>` 로 "
-                     "수용 커서를 기록하라 — 기록 없으면 clear 시 재배달된다(§4.7(b))." % (ticket, node))
+        lines.append("[ack 지시] 이 turn 안에 `javis_radio.py ack --ticket %s --node %s --thread %s <seq>` 로 "
+                     "수용 커서를 기록하라 — 기록 없으면 clear 시 재배달된다(§4.7(b))." % (ticket, node, thread))
     payload = "\n".join(lines)
     return payload, displayed, settled, hidden
 
@@ -1962,7 +1964,7 @@ def _emit(ticket, node, payload, displayed, thread=DEFAULT_THREAD):
     플레이스홀더를 반환하면(실제 내용 미출력) surfaced 등재·커서 전진을 **하지 않는다** —
     종전엔 전송 실패 콘텐츠가 '표시됨'으로 회계돼 다음 wake 부터 스텁으로 영구 축소됐다."""
     scrubbed, ok = _second_scrub(payload)
-    print(scrubbed)
+    print(scrubbed, flush=True)
     if not ok:
         return False                    # 다음 폴에 재시도 — 커서·surfaced 미기록
     for s in sorted(x for x in displayed if isinstance(x, int)):
@@ -2159,6 +2161,7 @@ def cmd_done_check(a):
     quar = quarantined_seqs(ticket, node)
     reasons = []
 
+    pending = {}
     all_records = []
     for th in THREADS:
         recs_th, _ = read_thread(ticket, th)
@@ -2184,8 +2187,10 @@ def cmd_done_check(a):
                 reasons.append("pause 방류 확인 대기 [%s] seq=%d(batch=%s) — master 확인 레코드 "
                                "부재로 인한 대기 · 워커 귀책 아님(A25(c))" % (th, seq, q.get("batch")))
             elif seq > cursor or seq > ack:
+                pending.setdefault(th, seq)
                 reasons.append("미표면화/미수용 [%s] seq=%d(커서=%d ack=%d)" % (th, seq, cursor, ack))
             elif seq not in resolved:
+                pending.setdefault(th, seq)
                 reasons.append("resolve 레코드 부재 [%s] seq=%d — 반영·기각 기록 필요(§5.6)"
                                % (th, seq))
 
@@ -2212,9 +2217,11 @@ def cmd_done_check(a):
     if reasons:
         for r in reasons:
             print("[DONE-BLOCK] %s" % r)
-        print("복구 경로: 미표면화 건은 `javis_radio.py wait --ticket %s --node %s --once` "
-              "또는 `javis_radio.py read --ticket %s --from <seq>` 로 **강제 표면화**한 뒤 "
-              "ack·resolve 를 기록하고 재시도하라(AA38 ①)." % (ticket, node, ticket))
+        for th, seq in pending.items():
+            print("복구 경로: 미표면화 건은 `javis_radio.py wait --ticket %s --node %s --thread %s --once` 로 **강제 표면화**하고 "
+                  "전문은 `javis_radio.py read --ticket %s --thread %s --from %s` 로 확인하라. "
+                  "ack·resolve 에도 --thread %s 를 붙여 기록하고 재시도하라(AA38 ①)."
+                  % (ticket, node, th, ticket, th, seq - 1, th))
         print("done 게이트: BLOCK — exit %d" % EXIT_NO_EVIDENCE)
         return EXIT_NO_EVIDENCE
     print("done 게이트: PASS (미표면화 0 · resolve 완비 · 철회 인용 0 · 짝 증거 완비)")

@@ -877,14 +877,26 @@ def cmd_destroy(args):
     #   최상위에서 1줄 사유로 정직 보고하고 비0 반환(SystemExit=require_cso 등은 그대로 전파).
     try:
         reg = load_json(DEPTS, {"depts":{}})
-        targets = list(reg.get("depts", {}).keys()) if args.all else ([args.dept] if args.dept else [])
+        depts = reg.get("depts", {})
+        targets = list(depts) if args.all else ([args.dept] if args.dept else [])
+        expect_gen = args.expect_gen
+        if not args.all and args.dept and args.dept not in depts:
+            targets = [n for n, e in depts.items() if e.get("mission_key") == args.dept]
+            if not targets:
+                sys.stderr.write(f"[destroy] 등록된 부서 없음: {args.dept}\n")
+                return 4
+            if len(targets) > 1:
+                sys.stderr.write(f"[destroy] {args.dept}: --dept 로 하나를 고르세요: {', '.join(targets)}\n")
+                return 4
+            # 조회한 번호가 닫기 전에 재사용되면 기존 세대 울타리에서 거부한다.
+            expect_gen = expect_gen or depts[targets[0]].get("gen")
         if not targets: sys.stderr.write("[destroy] 대상 없음(--dept 또는 --all)\n"); return 4
         allres = {}
         failed = False   # ★F1: down·검증 실패 누적 — 최종 exit 판정
         for name in targets:
             mk = reg["depts"].get(name, {}).get("mission_key")
             res = destroy_dept(name, mk, purge=args.purge, purge_workdir=args.purge_workdir,
-                               purge_state=args.purge_state, expect_gen=args.expect_gen)
+                               purge_state=args.purge_state, expect_gen=expect_gen)
             allres[name] = res
             if any(a[0]=="abort_no_snapshot" for a in res):
                 sys.stderr.write(f"[destroy] {name}: 스냅샷 실패 → 작업물 삭제 중단(fail-closed)\n"); return 1
@@ -935,18 +947,19 @@ def apply_plan(m):
 def create_dept(key):
     """cys-dept create 위임. 부서장 각성·미션주입·격리·멱등 전부 cys-dept 책임."""
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
-    r = subprocess.run(["cys-dept", "create", key], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    tool = os.path.join(_SELF_DIR, "cys-dept") if os.name == "nt" else "cys-dept"
+    try:
+        cmd = dept_cmd(tool, ["create", key])
+    except BashNotFound as e:
+        sys.stderr.write(f"[create] {key}: {e}\n")
+        return 127, str(e)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        env={**os.environ}, **NOWIN)  # 부모 role 상속(require_cso로 cso 보장·하류 가드 유지)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 def dispatch_task(t):
-    """첫 프로젝트 = 유일 실행 티켓(task-prompt). 미션 md의 첫프로젝트와 중복 금지(DUP-4)."""
-    cmd = ["python3", f"{HOME}/.cys/pack/bin/javis_orchestra.py", "task-prompt",
-           "--task", t["task"], "--scope", t["scope"], "--to", t.get("to","worker")]
-    if t.get("success"): cmd += ["--success", t["success"]]
-    if t.get("dont"): cmd += ["--dont", t["dont"]]
-    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    # task-prompt는 출력만 한다. CSO의 manifest에는 본부 master 전용 kickoff 요청 ID가 없다.
+    return 1, f"[apply] {t['dept']}: 첫 프로젝트를 보내지 않았음 — 본부 마스터에게 해당 tasks 항목을 부서장에게 전달하도록 요청하세요."
 
 def apply_manifest(m):
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
@@ -960,6 +973,7 @@ def apply_manifest(m):
         elif action == "backfill_mission_key": backfill_mission_key(DEPTS, arg["key"], arg["key"], arg["display"]); results.append((action, arg["key"], 0))
         elif action == "dispatch_task":
             rc, out = dispatch_task(arg); results.append((action, arg["dept"], rc))
+            if rc: print(out, file=sys.stderr)
     return results
 
 def cmd_apply(path):

@@ -20,6 +20,9 @@
   #ticker .row{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#8ccdf0}
   #ticker .row.warn{color:#ffcd78}
   #ticker .row.alert{color:#ff7878}
+  #ticker .row[title]{white-space:normal;overflow-wrap:anywhere;display:-webkit-box;
+    -webkit-box-orient:vertical;-webkit-line-clamp:3}
+  #ticker .row[title] span{pointer-events:auto;cursor:help} /* ⓘ만 전문, 나머지는 캔버스 조작 */
   #legend{bottom:16px;left:16px;font-size:24px;color:#aacdeb}
   #legend i{display:inline-block;width:18px;height:18px;margin-right:10px;border-radius:3px}
   #legend div{margin-top:6px}
@@ -1737,7 +1740,13 @@ function handleFx(f){
     case 'runcard': {                                   // #7 작업 카드 실패/완료
       const e = nodes.get(f.key);
       if (f.phase === 'failed'){ if (visible && e) flashFailCard(e);
-        addTick(`✗ ${labelOf(f.key)} 작업 실패${f.task?' · '+f.task:''}`, 2);
+        const note = f.task==='좌석 복원' && typeof f.summary==='string' && f.summary.trim();
+        if (note){
+          const brief = note.replace(/\s+/g,' ').replace(/ — 복원 보류 — /g,' · ')
+            .replace('원래 계정·폴더와 대화 사용 여부를 확인하고 해당 창에서 ', '계정·폴더·대화 확인 후 ')
+            .replace('다른 좌석 보류 중이라 기본 계정으로 띄우지 않았습니다. 이 창에서 ', '');
+          addTick(`✗ 좌석 복원 · ${brief.length>96 ? brief.slice(0,96)+'…' : brief}`, 2, note);
+        } else addTick(`✗ ${labelOf(f.key)} 작업 실패${f.task?' · '+f.task:''}`, 2);
         if (dbg) dbg.runcardFail++; }
       else if (f.phase === 'succeeded'){ if (visible && e) burst(e, 0x6ee1be);
         addTick(`✓ ${labelOf(f.key)} 작업 완료${f.task?' · '+f.task:''}`, 0);
@@ -2739,10 +2748,18 @@ function replayTick(dt){
 
 // ---------- 티커·HUD ----------
 const tickRows = document.getElementById('tick-rows');
-function addTick(text, level){
+function addTick(text, level, detail){
   const div = document.createElement('div');
   div.className = 'row' + (level===2?' alert':level===1?' warn':'');
-  div.textContent = new Date().toLocaleTimeString('ko-KR',{hour12:false}) + ' · ' + text;
+  if (detail){
+    // 티커에 남은 안내만 합친다. 앞부분이 같아도 전문이 다르면 별개다.
+    [...tickRows.children].find(row=>row.title===detail)?.remove();
+    div.title = detail;
+    const info = document.createElement('span');
+    info.textContent = 'ⓘ ';
+    div.append(info);
+  }
+  div.append(new Date().toLocaleTimeString('ko-KR',{hour12:false}) + ' · ' + text);
   tickRows.prepend(div);
   while (tickRows.children.length > 11) tickRows.lastChild.remove();
 }

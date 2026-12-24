@@ -8736,7 +8736,7 @@ async function detectSkew(
   let daemonVer = "";
   let mainSkew = false;
   try {
-    const st = (await invoke("daemon_status")) as Record<string, unknown>;
+    const st = (await rpcT(invoke("daemon_status"), T_STATUS)) as Record<string, unknown>;
     daemonVer = String(st.version ?? "");
     mainSkew = !!(daemonVer && daemonVer !== appVer);
   } catch {
@@ -8752,7 +8752,7 @@ async function detectSkew(
     const socket = meta.socket;
     if (!socket) continue;
     try {
-      const st = (await invoke("daemon_status", { socket })) as Record<string, unknown>;
+      const st = (await rpcT(invoke("daemon_status", { socket }), T_STATUS)) as Record<string, unknown>;
       const dv = String(st.version ?? "");
       if (dv && dv !== appVer) skewedDepts.push({ name, socket });
     } catch {
@@ -8878,9 +8878,11 @@ async function restartAllDaemons(
   for (const [name, meta] of Object.entries(reg.depts ?? {})) {
     if (!meta.socket) continue;
     try {
-      await invoke("daemon_status", { socket: meta.socket });
-    } catch {
-      continue; // 죽은/전이 중 부서 소켓 skip(무해)
+      await rpcT(invoke("daemon_status", { socket: meta.socket }), T_STATUS);
+    } catch (e) {
+      // 연결 거절은 종전대로 건너뛴다. 시한을 넘기면 생사를 모르므로 교대 없이 알린다.
+      if (e instanceof Error && e.message === "rpc timeout") failedDepts.push(name);
+      continue;
     }
     try {
       if (!(await rotateDeptAndCheckRestore(name, skipDrain, restoreNotes))) deptRestoreFailed = true;
@@ -9083,6 +9085,8 @@ async function checkVersionSkew() {
   // 사용자가 "왜 안 바뀌지"를 알 길이 없었다). 판정은 백엔드(force=false 게이트)가 그대로 한다.
   let holdReason = "";
   const heldDepts: SkewedDept[] = [];
+  // 상태 조회를 기다리는 사이 시작된 재시작·삭제·초기화와 겹치지 않게 다음 점검에 맡긴다.
+  if (rotatingDaemon || purgingDept || factoryResetting || resetCompleted) return;
   rotatingDaemon = true;
   try {
     if (mainSkew) {

@@ -93,7 +93,7 @@ export function pillText(name: string, detail: string): string {
 /** ↻ 결과 알림의 모양(종전 restartResultToast 와 같은 문구·등급) — 장에 넣든 낱장으로 내든 같은 원천. */
 export function restartResultText(failedDepts: readonly string[], deptRestoreFailed: boolean, restoreNotes: readonly string[] = []): { category: string; name: string; detail: string } {
   if (failedDepts.length)
-    return { category: "health", name: "⚠ 일부 부서 재시작 실패", detail: `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.` };
+    return { category: "health", name: "⚠ 일부 부서 재시작 실패", detail: `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.${restoreNotes.length ? ` ${restoreNotes.join(" ")}` : ""}` };
   if (deptRestoreFailed)
     return {
       category: "health",

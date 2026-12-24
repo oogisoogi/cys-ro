@@ -5507,6 +5507,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         );
         let content: &str = ceo_ov.as_ref().map(|(c, _)| *c).unwrap_or(content);
         let mhash: Option<String> = ceo_ov.as_ref().map(|(_, h)| h.clone()).or(mhash);
+        // 채택과 쓰기 모두 같은 vendor 원본을 기록한다(CEO 승격 사본은 아래 D1-ⓑ 참조).
+        let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
         // 판정 뒤 실제로 디스크에 쓸 바이트가 임베드와 달라지는 유일 경로(MergeUser)의 우회로.
         let mut write_override: Option<String> = None;
         // ★T3(D9) base lazy 로드 사전 필터 — 과대포함만 허용(과소포함=Merge3 침묵 불발) ·
@@ -5521,12 +5523,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         ) {
             FileAction::Keep { adopt_hash, new_pending } => {
                 if adopt_hash {
-                    // 디스크 = 임베드: 최신. 매니페스트 공백(구설치본)이면 채택 기록해
-                    // 다음 버전부터 자동 갱신 대상이 되게 한다. pristine 승계도 보장.
-                    manifest
-                        .entry(rel.to_string())
-                        .or_insert_with(|| content_hash(content));
-                    ensure_pristine(&dir, rel, content);
+                    // 파일 교체 뒤 목록 저장 전에 끊겼으면 옛 해시도 함께 바로잡는다.
+                    manifest.insert(rel.to_string(), content_hash(record));
+                    ensure_pristine(&dir, rel, record);
                     // ★T3(D6) 원장 수명 — disk==embed 재일치 합류점: kept-drift·quarantined 는
                     // 제거(new-pending 청소 동형 — 방치 시 유령 계상 영구화 실측), merged·conflicted
                     // 는 보존하되 state:"at-rest" 만 갱신(capture·base_side 계보 가치 — v2 §4).
@@ -5916,7 +5915,6 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         //   `.pre-ceo`(승격 시점의 vendor MASTER 백업)와 대조할 기준이 사라져 **첫 갱신 한 번만**
         //   강등 백업이 전진하고 그 뒤로는 영원히 낡는다. seed_override(부서 soul) 의 '치환 content
         //   일관 흐름' 규약은 그대로다 — 여기 예외는 파생 치환이 걸린 이 한 파일뿐이다.
-        let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
         manifest.insert(rel.to_string(), content_hash(record));
         ensure_pristine(&dir, rel, record);
         // ★v116-ceo-directive-hold(ⓑ⁺): 승격 사본을 신판 CEO 로 바꿨으면 ①영수증을 새 사본 해시로 전진
@@ -13704,6 +13702,79 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         )
         .unwrap();
         (base, pd, env_guards)
+    }
+
+    #[test]
+    fn cx_cysr_fix_n1_interrupted_install_adopts_vendor_before_next_update() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = "directives/WORKER_DIRECTIVE.md";
+        let skill = "skills/a/SKILL.md";
+        let edited = "directives/CSO_DIRECTIVE.md";
+        let (base, pd, _env) = txn_prestate(
+            "cx-cysr-fix-n1-1225",
+            &[(worker, "w1"), (skill, "s1"), (edited, "c1")],
+            "1.0.0",
+        );
+        // 앞 두 파일만 놓고 목록 저장 전에 중단. 세 번째는 사용자 수정본.
+        for (rel, text) in [(worker, "w2"), (skill, "s2"), (edited, "mine")] {
+            std::fs::write(pd.join(rel), text).unwrap();
+        }
+        // 임시 팩에 명시 인가를 넘겨 실제 홈의 기본 팩 경로 대조도 생략한다.
+        let install = |items: &[(&str, &str)], version: &str| {
+            install_into(
+                pd.clone(), items.iter().copied(), false, version, false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            )
+            .unwrap()
+        };
+        let read = |rel: &str| std::fs::read_to_string(pd.join(rel)).unwrap();
+        install(&[(worker, "w2"), (skill, "s2"), (edited, "c2")], "1.0.1");
+        let manifest: serde_json::Value = serde_json::from_str(&read(INSTALL_MANIFEST)).unwrap();
+        for (rel, text) in [(worker, "w2"), (skill, "s2")] {
+            assert_eq!(manifest[rel], content_hash(text));
+            assert_eq!(read(&format!("{PRISTINE_DIR}/{rel}")), text);
+        }
+        assert_eq!(manifest[edited], content_hash("c1"));
+        assert_eq!(read(edited), "mine");
+        assert_eq!(read(&format!("{edited}.new")), "c2");
+
+        install(&[(worker, "w3"), (skill, "s3"), (edited, "c3")], "1.0.2");
+        for (rel, text) in [(worker, "w3"), (skill, "s3")] {
+            assert_eq!(read(rel), text);
+            assert!(!pd.join(format!("{rel}.new")).exists());
+            assert!(!pd.join(format!("{rel}.user")).exists());
+        }
+        assert_eq!(read(edited), "mine");
+        assert_eq!(read(&format!("{edited}.new")), "c3");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cx_cysr_fix_n1_matching_ceo_copy_records_vendor_master() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ceo = CEO_TEMPLATE_PACK_REL;
+        let md = MASTER_DIRECTIVE_PACK_REL;
+        let (base, pd, _env) = txn_prestate(
+            "cx-cysr-fix-n1-1225-ceo",
+            &[(ceo, "CEO"), (md, "M1")],
+            "1.0.0",
+        );
+        std::fs::write(pd.join(md), "CEO").unwrap();
+        for (version, template, master) in [("1.0.1", "CEO", "M2"), ("1.0.2", "CEO3", "M3")] {
+            install_into(
+                pd.clone(), [(ceo, template), (md, master)], false, version, false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            )
+            .unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(pd.join(INSTALL_MANIFEST)).unwrap()).unwrap();
+            assert_eq!(manifest[md], content_hash(master));
+            assert_eq!(std::fs::read_to_string(pd.join(PRISTINE_DIR).join(md)).unwrap(), master);
+            assert_eq!(std::fs::read_to_string(pd.join(md)).unwrap(), template);
+            assert!(!pd.join(format!("{md}.new")).exists());
+            assert!(!pd.join(format!("{md}.user")).exists());
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 정상 경로: 파일 반영·prune·record_accepted(closure)·.pack-version commit marker 기록 후

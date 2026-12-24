@@ -222,6 +222,15 @@ describe("loginItemsGuide — 로그인 항목 목록에 실제로 보이는 두
     expect(line).toContain(`「${PRIVACY_APP_NAME}」`);
     expect(line).toContain(SIGNER_DISPLAY_NAME);
   });
+  it("윈도우 기동 실패 안내는 앱을 다시 연 뒤에도 안 되면 설치 파일을 다시 실행하게 한다", () => {
+    const rs = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf-8");
+    const end = rs.indexOf('handle.emit("daemon-error", msg)');
+    const msg = rs.slice(rs.lastIndexOf("let msg = if cys::factory_reset::reset_in_progress()", end), end);
+    const win = msg.match(/else if cfg!\(windows\) \{\s*(.+)/) ?? msg.match(/else \{\s*(.+)/);
+    expect(win?.[1]).toMatch(/앱을 다시 여세요\. 그래도 .*설치 파일을 다시 실행해 주세요/);
+    expect(win?.[1]).toMatch(/시작하지 못했습니다.*\(까닭: \{e\}\)/); // 할 일이 먼저 · 까닭은 끝에
+    expect(win?.[1]).not.toMatch(/cysd|로그인 항목/);
+  });
 });
 
 describe("isMacFolderPermissionError — EPERM(1)만 · EACCES(13)는 아니다", () => {

@@ -605,6 +605,7 @@ Var CysTxnH
 Var CysTxnOv
 Var CysTxnArg
 Var CysTxnLk
+Var CysTxnOpenErr
 
 !macro NSIS_HOOK_PREINSTALL
   ; ⓪-a ★자동 갱신 잠금 토큰 (1.1.8 U3 · 설계 AUTO-UPDATE-118 §3-2 📌13′ · §3-7 · ⓪ 뮤텍스보다 먼저).
@@ -647,11 +648,17 @@ Var CysTxnLk
 cys_txn_noarg:
   StrCpy $CysTxnTok ""
 cys_txn_probe:
+  StrCpy $CysTxnOpenErr "0"
   IfFileExists "$LOCALAPPDATA\cys-update\txn.lock" 0 cys_txn_notheld
-  System::Call 'kernel32::CreateFileW(w "$LOCALAPPDATA\cys-update\txn.lock", i 0xC0000000, i 7, p 0, i 3, i 0x80, p 0) p .s'
-  Pop $CysTxnH
+  ; 핸들은 $0, ?e 가 올린 열기 오류만 스택에서 받는다. 성공 때의 오류 값은 쓰지 않는다.
+  Push $0
+  System::Call 'kernel32::CreateFileW(w "$LOCALAPPDATA\cys-update\txn.lock", i 0xC0000000, i 7, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+  Pop $CysTxnOpenErr
+  StrCpy $CysTxnH $0
+  Pop $0
   StrCpy $CysTxnLk $CysTxnH
   IntPtrCmp $CysTxnH -1 cys_txn_held 0 0
+  StrCpy $CysTxnOpenErr "0"
   System::Call '*(p 0, p 0, i 0, i 0, p 0) p .s'
   Pop $CysTxnOv
   System::Call 'kernel32::LockFileEx(p $CysTxnH, i 3, i 0, i 1, i 0, p $CysTxnOv) i .s'
@@ -718,6 +725,12 @@ cys_txn_still:
   System::Free $CysTxnOv
   Goto cys_txn_ok
 cys_txn_refuse:
+  StrCmp $CysTxnOpenErr "5" 0 cys_txn_busy
+  DetailPrint "cys: access denied opening the auto-update lock - quitting untouched (exit 6)"
+  IfSilent cys_txn_quit 0
+  MessageBox MB_ICONINFORMATION "Windows denied access to the Jarvis update file.$\r$\nRight-click this installer and choose 'Run as administrator'.$\r$\nNothing was changed by this instance."
+  Goto cys_txn_quit
+cys_txn_busy:
   DetailPrint "cys: auto-update transaction in progress - quitting untouched (exit 6)"
   IfSilent cys_txn_quit 0
   MessageBox MB_ICONINFORMATION "Jarvis is switching to the new version right now.$\r$\nPlease run this installer again in 5 minutes.$\r$\nNothing was changed by this instance."

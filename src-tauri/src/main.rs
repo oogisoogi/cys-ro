@@ -9669,6 +9669,8 @@ fn main() {
                     //   가른다(윈도우 거동은 무변경 — 재시도 루프·이벤트 이름 동일).
                     let msg = if cys::factory_reset::reset_in_progress() {
                         "완전 초기화가 진행 중입니다 — 끝난 뒤 앱을 종료했다가 다시 실행하세요.".to_string()
+                    } else if cfg!(windows) {
+                        format!("프로그램을 시작하지 못했습니다. 앱을 다시 여세요. 그래도 시작되지 않으면 설치 파일을 다시 실행해 주세요. (까닭: {e})")
                     } else if cfg!(target_os = "macos") {
                         format!("{e} — 데몬을 시작하지 못했습니다. 시스템 설정 → 일반 → 로그인 항목의 「백그라운드에서 허용」에서 「cysr」와 개발자 이름 줄(「yoonsik choi」)을 모두 켠 뒤 앱을 다시 여세요.")
                     } else {

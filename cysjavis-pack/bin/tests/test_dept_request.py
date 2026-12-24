@@ -1363,6 +1363,33 @@ class TestReviewV113Fable(Base):
         self.tick()
         self.assertEqual(self.req(rid)["state"], "created", self.req(rid).get("events"))
 
+    def test_closed_dept_name_can_be_made_again(self):
+        """sweep-pack C4(2026-12-24): 닫은 부서의 카탈로그 항목은 남는다 — 그것이 이름을 계속 잡으면 같은 이름으로
+        다시 못 만들고, 없는 부서를 「쓰시라」 고 안내한다. 말로 닫음 · 앱에서 닫음 두 길 모두.
+        (저장 위치는 매번 다르게 — 옛 폴더에 남은 안내 파일은 덮지 않는 것이 정해 둔 동작이다.)"""
+        os.environ["CYS_DEPT_CREATE_GAP_SEC"] = "0"
+
+        def make(folder):
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual(rc, 0, o)
+            self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+            self.tick()
+            r = self.req(o["request"])
+            self.assertEqual(r["state"], "created", r.get("events"))
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual((rc, o.get("reason")), (5, "duplicate"), "열려 있는 부서의 이름은 막는다")
+
+        make("~/일1")
+        rc, o = self.run_cmd("propose", "--close", "가부서")      # 말로 닫기
+        self.assertEqual(rc, 0, o)
+        self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+        self.tick()
+        self.assertEqual(self.req(o["request"])["state"], "closed")
+        make("~/일2")
+        with open(os.environ["CYS_DEPTS_JSON"], "w") as f:        # 앱의 탭 닫기 = 등록만 사라지고 닫기 요청 기록은 없다
+            json.dump({"depts": {}}, f)
+        make("~/일3")
+
     def test_lock_busy_create_retries_next_tick(self):
         """[B] 중간: 윈 예약 잠금 실패(cys-dept exit 11)는 실패가 아니라 다음 틱 재시도."""
         rid = self.proposed_confirmed("가부서")

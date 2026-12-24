@@ -484,11 +484,20 @@ def display_of(name, e, cat=None):
     return (ce or {}).get("display") or name
 
 
+def closed_keys(reg, reqs=None):
+    """만들어졌거나 닫힌 기록이 있는데 지금 등록부에 없는 부서의 키 = 닫힌 부서(sweep-pack C4). 카탈로그 항목은 닫아도
+    남으므로 이름 중복에서 뺀다. 기록이 없는 항목(만들다 실패한 잔여물 · 직접 적은 항목)은 종전대로 이름을 잡는다."""
+    live = {e.get("mission_key") for e in reg.values() if isinstance(e, dict)}
+    return {r.get("key") for r in (all_reqs() if reqs is None else reqs)
+            if r.get("state") in ("created", "reused", "closed") and r.get("key")} - live
+
+
 def display_taken(disp, reg=None, cat=None):
     reg = registry() if reg is None else reg
     cat = catalog() if cat is None else cat
+    gone = closed_keys(reg)
     for k, v in (cat.get("departments") or {}).items():
-        if norm_name(v.get("display")) == disp:
+        if k not in gone and norm_name(v.get("display")) == disp:
             return True
     for n, e in reg.items():
         if norm_name((e or {}).get("display_name")) == disp:
@@ -501,8 +510,9 @@ def display_taken_by_other(disp, key, reg=None, cat=None):
     (틱이 catalog_upsert 뒤 죽어 자기 항목이 이미 있는 경우를 중복으로 읽지 않는다)."""
     reg = registry() if reg is None else reg
     cat = catalog() if cat is None else cat
+    gone = closed_keys(reg)
     for k, v in (cat.get("departments") or {}).items():
-        if k != key and norm_name(v.get("display")) == disp:
+        if k != key and k not in gone and norm_name(v.get("display")) == disp:
             return True
     for n, e in reg.items():
         if (e or {}).get("mission_key") != key and norm_name((e or {}).get("display_name")) == disp:

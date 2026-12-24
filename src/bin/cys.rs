@@ -19466,9 +19466,9 @@ fn boot_agent_on_surface(
         gate_close_override,
         since_line,
         followup,
+        restore.then_some(role),
         // codex 3R: 요청이 아니라 실제 이어짐(세션 없음·파일 없음이면 새 대화로 떨어진다 · 그때 지침도 전문이다).
         effective_resume,
-        restore.then_some(role),
     )
 }
 
@@ -19620,9 +19620,10 @@ fn inject_directive_after_ready(
     since_line: u64,
     // ★(리뷰 R2) 이 주입이 보류로 접히면 재표식에 다시 싣는 복원 연속 지시(다음 관문의 재표식이 지시를 지우지 않게).
     followup: Option<&str>,
+    // `cys restore` 가 띄우는 역할 — 지시문이 정말 들어갔을 때 「지시문 입력 완료」 로 남긴다.
+    restore_role: Option<&str>,
     // ★(1.1.24 · codex 2R BLOCK) 이어진 대화(`--resume`)인가 — 입력창 미실측 표지의 관문 id 를 가른다(`input_not_ready_gate_id`).
     continued: bool,
-    restore_role: Option<&str>,
 ) -> Result<BootVerdict, String> {
     // ★(U-11) 준비 확정 = 보류 표식의 **해제** 지점. 보류 좌석은 `cys boot` 이 관측만 하고
     //   건너뛰므로(U-10), 사람이 관문을 통과시킨 뒤 이 좌석에 다시 붙는 경로(node-recover·
@@ -20439,9 +20440,9 @@ fn gate_pending_adopt(sid: u64, role: &str, agent: &str) -> Result<BootVerdict, 
         since_line,
         // 채택 중 다음 관문이 뜨면 재표식에 같은 지시를 다시 싣는다(지시는 관문을 넘어 살아남는다).
         followup,
+        None,
         // 채택은 cys boot 편성(master 밖) 좌석 — 데몬 회수(master 만)와 무관 · 이어짐 미상 = 새 대화 쪽(데몬이 풀지 않는 쪽)으로.
         false,
-        None,
     )
 }
 

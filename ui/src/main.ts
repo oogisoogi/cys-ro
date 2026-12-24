@@ -11126,13 +11126,17 @@ async function start() {
   // ★(1.1.8 U4 · 설계 §3-12 · 📌18) 자동 갱신 결과 알림 — 데몬이 쉬는 시간에 바꾼 결과를 이 창에서 토스트 1개로 알리고(결과당 1회 · 중복 ≤1),
   //   저널을 되살리지 못해 좌석이 하나도 안 뜨는 상태면 창 안에 닫히지 않는 안내 1줄을 둔다. 데몬과 무관한 파일 판정이라 daemon-ready 대기 앞이다.
   //   fire-and-forget — 판독 실패는 전부 무음(부팅 무영향). 고정 안내는 창이 다시 보일 때마다 다시 잰다(상태가 풀리면 사라진다).
-  void pullUpdateResultNotice();
+  // 켜 둔 사이에도 폐기 안내가 올 수 있다. 같은 결과를 다시 보여 줄지는 앱 장부가 정한다.
+  const refreshResultNotice = () => { void pullUpdateResultNotice(); };
+  refreshResultNotice();
   void refreshSeatsBlockedNote();
   window.addEventListener("focus", () => void refreshSeatsBlockedNote());
   // (2판 · codex 1R ②) 창이 포커스·보임을 유지한 채 러너가 seats_blocked 를 지우면 위 두 이벤트가 오지 않는다 — 저율 폴링으로 소거한다.
   setInterval(() => void refreshSeatsBlockedNote(), SEATS_NOTE_POLL_MS);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void refreshSeatsBlockedNote();
+    if (document.visibilityState !== "visible") return;
+    refreshResultNotice();
+    void refreshSeatsBlockedNote();
   });
   // ★INST-1 온보딩 카드(P4-4 · claude CLI 미설치): 의무 CLI가 없으면 팀 부트가 통째로 서는데
   // 종전 신호(boot-warning 계열)는 실패 사실만 말하고 설치 방법이 없었다. 판정·문구는 백엔드

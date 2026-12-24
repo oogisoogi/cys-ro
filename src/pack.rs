@@ -5521,6 +5521,13 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         let mhash: Option<String> = ceo_ov.as_ref().map(|(_, h)| h.clone()).or(mhash);
         // 채택과 쓰기 모두 같은 vendor 원본을 기록한다(CEO 승격 사본은 아래 D1-ⓑ 참조).
         let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
+        // 승격 사본은 채택·쓰기 모두 vendor MASTER 그대로인 .new 만 지운다. 못 읽으면 남긴다.
+        let clean_new = || {
+            let newp = dir.join(format!("{rel}.new"));
+            if ceo_ov.is_none() || std::fs::read(&newp).ok().as_deref() == Some(vendor_embed.as_bytes()) {
+                let _ = remove_file_placed(newp);
+            }
+        };
         // 판정 뒤 실제로 디스크에 쓸 바이트가 임베드와 달라지는 유일 경로(MergeUser)의 우회로.
         let mut write_override: Option<String> = None;
         // ★T3(D9) base lazy 로드 사전 필터 — 과대포함만 허용(과소포함=Merge3 침묵 불발) ·
@@ -5579,7 +5586,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     // 그대로 둬야 한다(읽지 못했다는 이유로 vendor 신버전 사본을 지우면 정보 손실).
                     pending.remove(rel);
                     pending_dirty = true;
-                    let _ = remove_file_placed(dir.join(format!("{rel}.new")));
+                    clean_new();
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -5932,28 +5939,21 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 &dir.join(CEO_RECEIPT_PACK_REL),
                 format!("{}\n", content_hash(out)).as_bytes(),
             );
-            let newp = dir.join(format!("{rel}.new"));
-            if std::fs::read_to_string(&newp).ok().as_deref() == Some(vendor_embed) {
-                let _ = remove_file_placed(&newp);
-            }
         }
         // 정상 갱신으로 합류(비수정 update·신규 생성) — 남은 new-pending 잔재는 무의미하므로 청소.
         // ★v116-ceo-directive-hold(Opus 적대 F6): CEO 파생 구제 경로에서는 `.new` 가 vendor 바이트와 다르면
         //   (사용자가 병합하려고 손본 사본) 파일은 남기고 원장 항목만 정리한다 — 위 정리와 같은 약속.
-        if pending
+        let new_pending = pending
             .get(rel)
             .and_then(|e| e.get("kind"))
             .and_then(|k| k.as_str())
-            == Some("new-pending")
-        {
+            == Some("new-pending");
+        if new_pending {
             pending.remove(rel);
             pending_dirty = true;
-            let newp = dir.join(format!("{rel}.new"));
-            let user_touched = ceo_ov.is_some()
-                && std::fs::read_to_string(&newp).ok().is_some_and(|n| n != vendor_embed);
-            if !user_touched {
-                let _ = remove_file_placed(newp);
-            }
+        }
+        if new_pending || ceo_ov.is_some() {
+            clean_new();
         }
     }
     if pending_dirty {
@@ -13752,6 +13752,34 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         assert_eq!(read(edited), "mine");
         assert_eq!(read(&format!("{edited}.new")), "c3");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_promoted_new_is_cleaned_only_for_vendor_bytes() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ceo = CEO_TEMPLATE_PACK_REL;
+        let md = MASTER_DIRECTIVE_PACK_REL;
+        for (disk, template, new, keep) in [
+            ("CEO", "CEO", "사용자 수정", true),
+            ("CEO", "CEO2", "사용자 수정", true),
+            ("CEO", "CEO", "M2", false),
+            ("CEO", "CEO2", "M2", false),
+            ("M2", "CEO", "사용자 수정", false), // 비승격은 종전대로
+        ] {
+            let (base, pd, _env) = txn_prestate("cx-cysr-fix-p2-1225", &[(ceo, "CEO"), (md, "M1")], "1.0.0");
+            std::fs::write(pd.join(md), disk).unwrap();
+            let side = format!("{md}.new");
+            std::fs::write(pd.join(&side), new).unwrap();
+            let pending = serde_json::json!({ (md): {"kind": "new-pending", "side": side} });
+            std::fs::write(pd.join(MERGE_PENDING_FILE), pending.to_string()).unwrap();
+            install_into(
+                pd.clone(), [(ceo, template), (md, "M2")], false, "1.0.1", false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            ).unwrap();
+            assert!(!load_merge_pending(&pd).contains_key(md));
+            assert_eq!(std::fs::read_to_string(pd.join(&side)).ok().as_deref(), keep.then_some(new), "{disk}/{template}/{new}");
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 
     #[test]

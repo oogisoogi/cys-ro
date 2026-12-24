@@ -25627,16 +25627,26 @@ fn auto_restore_in_progress(phase: Option<&str>) -> bool {
 
 /// 자동 복원이 끝나면 true · 상한까지 진행 중이면 false. 데몬이 답하지 않으면 true(⑤ 가 실패를 그대로 알린다).
 fn wait_auto_restore_settled(wait: std::time::Duration) -> bool {
+    wait_auto_restore_settled_on(None, wait)
+}
+
+// 본부는 종전 판정 그대로. 방금 교대한 부서는 앱처럼 명시적인 끝 답만 믿고 교체와 같은 상한을 쓴다.
+fn wait_auto_restore_settled_on(socket: Option<&std::path::Path>, wait: std::time::Duration) -> bool {
+    use std::time::{Duration, Instant};
     let start = std::time::Instant::now();
     loop {
-        let phase = request("org.status", json!({})).ok().and_then(|v| v["daemon"]["auto_restore"].as_str().map(str::to_string));
-        if !auto_restore_in_progress(phase.as_deref()) {
+        let answer = match socket {
+            Some(sock) => request_on_before(sock, "org.status", json!({}), (start + wait).min(Instant::now() + Duration::from_secs(2))),
+            None => request("org.status", json!({})),
+        };
+        let phase = answer.as_ref().ok().and_then(|v| v["daemon"]["auto_restore"].as_str());
+        if (socket.is_none() && !auto_restore_in_progress(phase)) || matches!(phase, Some("done" | "off")) {
             return true;
         }
         if start.elapsed() >= wait {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(wait.saturating_sub(start.elapsed()).min(Duration::from_millis(500)));
     }
 }
 
@@ -25979,6 +25989,11 @@ fn rotate_depts(exe: &std::path::Path) -> (String, bool) {
         rot.arg(&tool).arg("rotate").arg(name);
         let rotated = status_via_file_capped(rot, cap);
         let restored = if rotated == Some(true) {
+            if !wait_auto_restore_settled_on(Some(sock), cap.saturating_sub(start.elapsed())) {
+                eprintln!("[rotate] {name} 부서를 다시 켰지만 직원 자리가 돌아왔는지 아직 확인하지 못했습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
+                failed.push(name.clone());
+                continue;
+            }
             let mut res = cys::hidden_command(exe);
             res.args(["restore", "--include-master"]);
             // ★v114-dept-fd(할 일 16): 부서 좌석은 부서 폴더에서(저장 cwd 가 홈·미지정일 때만 채움).
@@ -25987,7 +26002,8 @@ fn rotate_depts(exe: &std::path::Path) -> (String, bool) {
             }
             res.env(cys::ENV_SOCKET, sock)
                 .env(cys::ENV_NO_AUTOSTART, cys::NO_AUTOSTART_ON);
-            status_via_file_capped(res, cap.saturating_sub(start.elapsed()).max(std::time::Duration::from_secs(1)))
+            // 위 기다림이 시한을 거의 다 썼어도, 다 선 자리를 확인하고 넘어갈 시간은 남긴다.
+            status_via_file_capped(res, cap.saturating_sub(start.elapsed()).max(std::time::Duration::from_secs(30)))
         } else {
             Some(false)
         };
@@ -35599,6 +35615,20 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["ops", "sales"], "죽은 부서(hr)를 되살리거나 socket 없는 부서를 빠뜨렸다");
         assert!(rotate_dept_targets(&serde_json::Value::Null, |_| true).is_empty());
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_rotate_waits_within_dept_budget() {
+        let src = include_str!("cys.rs");
+        let body = src.split_once("fn rotate_depts(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let between = body.split_once("if rotated == Some(true) {").unwrap().1
+            .split_once(r#"res.args(["restore", "--include-master"])"#).unwrap().0;
+        let timeout = between.split_once("if !wait_auto_restore_settled_on(Some(sock), cap.saturating_sub(start.elapsed()))").expect("부서별 남은 시간으로 대기").1;
+        let skip = timeout.split_once("continue;").expect("다음 부서로").0;
+        assert!(skip.contains("failed.push(name.clone())") && skip.contains("↻"));
+        let wait = src.split_once("fn wait_auto_restore_settled_on(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(wait.contains(r#"request_on_before(sock, "org.status""#));
+        assert!(wait.contains(r#"Some("done" | "off")"#));
     }
 
     /// 배선 핀 — ⑥ 은 본부 rotate 에서만 돌고, 부서 실패는 rc 로 올라간다(25).

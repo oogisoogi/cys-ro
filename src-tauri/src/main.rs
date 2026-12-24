@@ -5015,6 +5015,18 @@ fn spawn_org_restore(app: AppHandle) {
                         );
                         continue;
                     }
+                    // 응답한 부서도 방금 교대했을 수 있다. 자동 복원이 길어지면 다음 부서부터 보고 뒤에서 다시 확인한다.
+                    if action == DeptRestoreAction::SidecarRestore {
+                        let _ = app.emit("restore-progress", json!({"phase": "start", "round": round}));
+                        if !wait_auto_restore_settled_on(sock.clone()).await {
+                            let place = dept_display_name(name).unwrap_or_else(|| "부서".into());
+                            let detail = format!("{place} 직원 자리가 돌아왔는지 아직 확인하지 못했습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
+                            let _ = app.emit("restore-progress", json!({"phase": "skip", "round": round, "detail": detail}));
+                            pending += 1;
+                            followup.push(PendingEnd { place, socket: Some(sock.clone()) });
+                            continue;
+                        }
+                    }
                     // ★seatkeep-t1(codex 2R #1): 죽은 부서(Relaunch)도 살아 있던 부서와 **같은** 판정 층·알림을 지난다 —
                     //   기존 launch 경로(콜드부트 auto-restore 가 노드 부활)로 띄운 뒤 그 자동 복원이 끝나기를 유계 대기하고 판정 층을 한 번 돌린다
                     //   (종전 = launch 성공 bool 만 → 새 데몬 복원의 92·93 자리를 「완료」로 셌다). 상한 초과 = 「확인 못 함」 알림(사이드카 0).
@@ -8997,6 +9009,13 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     // 사이드카 restore로 명시 복원한다(방금 rotate로 데몬은 살아있음·run_restore 멱등이라 이미 되살렸으면 no-op).
     // restore_ok를 반환 info에 실어 UI(manualRotateSkewed)가 복원 실패를 삼키지 않게 한다(dept-4 계열 가시화).
     // ★v115r5-t1 T1①: 본부와 같은 판정 층(요약 판독·재실측 1회) · 끝내 실패면 사정별 문안(restore_note)을 싣는다.
+    if !wait_auto_restore_settled_on(sock.clone()).await {
+        let place = dept_display_name(&name).unwrap_or_else(|| "부서".into());
+        if !info.is_object() { info = json!({}); }
+        info["restore_ok"] = json!(false);
+        info["restore_note"] = json!(dept_relaunch_unconfirmed_note(&place));
+        return Ok(info);
+    }
     let (restore_ok, summary) = run_sidecar_restore_judged(Some(sock.clone())).await;
     if let Some(obj) = info.as_object_mut() {
         obj.insert("restore_ok".into(), json!(restore_ok));
@@ -10955,6 +10974,27 @@ mod tests {
         assert!(rotate.contains("PACK_NOTE.take()") && rotate.contains(r#""pack_note": pack_note"#));
         let boot = wu_prod().split_once("maybe_apply_pending_update(&handle, boot_hold, init_ok);").unwrap().1;
         assert!(boot.contains("PACK_NOTE.take()") && boot.contains(r#"push_onboard_notice(&handle, "pack-apply","#));
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_dept_restore_waits_before_both_sidecars() {
+        let src = include_str!("main.rs");
+        for (entry, start, report, leave) in [
+            ("fn spawn_org_restore(", "if action == DeptRestoreAction::SidecarRestore {", "pending += 1;", "continue;"),
+            ("async fn rotate_dept_daemon(", "identify_rotated_dept(&sock,", "dept_relaunch_unconfirmed_note(", "return Ok(info);"),
+        ] {
+            let body = src.split_once(entry).unwrap().1.split_once("\n}\n").unwrap().0;
+            let before = body.split_once(start).unwrap().1.split_once("run_sidecar_restore_judged(Some(sock.clone()))").unwrap().0;
+            let live = before.split("else if launch_dept_daemon(").next().unwrap();
+            let timeout = live.split_once("if !wait_auto_restore_settled_on(sock.clone()).await {").expect(entry).1;
+            let timeout = timeout.split_once(leave).expect(entry).0;
+            assert!(timeout.contains(report), "{entry}");
+            if leave == "continue;" {
+                assert!(timeout.contains("followup.push(") && timeout.contains("restore-progress"));
+            } else {
+                assert!(timeout.contains(r#"info["restore_ok"] = json!(false)"#));
+            }
+        }
     }
 
     #[test]

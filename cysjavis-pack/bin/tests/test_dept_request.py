@@ -1438,6 +1438,34 @@ class TestC3F1Leftover(Base):
         self.assertFalse(r.get("leftover"), "카탈로그를 만들기 전 실패에 「카탈로그 1개」를 붙이면 거짓이다")
         self.assertIn("남은 것은 없습니다", self.say(rid))
 
+    # ── sweep-pack C1(2026-12-24): 못 읽은 카탈로그를 「없음」 으로 접어 덮으면 부서 · 계정 목록이 사라진다 ──
+    CAT_KEEP = {"version": 1, "accounts": {"shared": "/x"},
+                "departments": {"k1": {"display": "가부서"}, "k2": {"display": "나부서"}}}
+
+    def test_catalog_with_bom_keeps_every_department(self):
+        rid = self.proposed_confirmed("교육부")
+        with open(os.environ["CYS_DEPT_CATALOG"], "w", encoding="utf-8-sig") as f:
+            json.dump(self.CAT_KEEP, f, ensure_ascii=False)
+        self.assertEqual(self.tick(), 0)
+        with open(os.environ["CYS_DEPT_CATALOG"], encoding="utf-8-sig") as f:
+            cat = json.load(f)
+        self.assertEqual({"k1", "k2", self.req(rid)["key"]}, set(cat["departments"]))
+        self.assertEqual("/x", cat["accounts"].get("shared"))
+
+    def test_unreadable_catalog_is_left_untouched_and_told(self):
+        rid = self.proposed_confirmed("교육부")
+        body = json.dumps(self.CAT_KEEP, ensure_ascii=False)[:-1].encode("utf-8")   # 닫는 괄호 하나가 빠진 파일
+        with open(os.environ["CYS_DEPT_CATALOG"], "wb") as f:
+            f.write(body)
+        self.assertEqual(self.tick(), 0)
+        with open(os.environ["CYS_DEPT_CATALOG"], "rb") as f:
+            self.assertEqual(body, f.read(), "못 읽은 카탈로그를 덮었다")
+        r = self.req(rid)
+        self.assertEqual(("failed", "catalog_unreadable"), (r["state"], r.get("fail_reason")), r.get("events"))
+        s = self.say(rid)
+        self.assertIn("부서 목록 파일", s)
+        self.assertIn("그대로", s)
+
     def test_leftover_check_failure_says_unconfirmed(self):
         def corrupt_then_fail(*a, **k):
             with open(os.environ["CYS_DEPT_CATALOG"], "w") as f:

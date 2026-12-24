@@ -275,7 +275,7 @@ def out(obj):
 # ── 파일 유틸 ─────────────────────────────────────────────────────────────────
 def load_json(path, default=None):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:   # BOM 흡수 = registry()·javis_org.load_json 과 같은 판독 규칙(sweep-pack C1)
             return json.load(f)
     except FileNotFoundError:
         return default
@@ -388,6 +388,27 @@ def catalog():
     cat = load_json(catalog_json(), None)
     if not isinstance(cat, dict):
         cat = {"version": 1, "accounts": {}, "departments": {}}
+    cat.setdefault("accounts", {})
+    cat.setdefault("departments", {})
+    return cat
+
+
+class CatalogUnreadable(Exception):
+    """dept-catalog.json 이 있는데 읽거나 해석할 수 없다(sweep-pack C1) — 「없음」으로 접어 쓰면 부서·계정 목록이 통째로 덮인다."""
+
+
+def catalog_for_write():
+    """덮어쓰기 직전의 판독 — 파일이 없을 때만 빈 카탈로그이고, 못 읽으면 예외(쓰기 금지)."""
+    p = catalog_json()
+    try:
+        with open(p, encoding="utf-8-sig") as f:
+            cat = json.load(f)
+    except FileNotFoundError:
+        return catalog()
+    except (OSError, ValueError) as e:
+        raise CatalogUnreadable("%s: %s" % (type(e).__name__, e))
+    if not isinstance(cat, dict) or not all(isinstance(cat.get(k, {}), dict) for k in ("accounts", "departments")):
+        raise CatalogUnreadable("형식이 다름")
     cat.setdefault("accounts", {})
     cat.setdefault("departments", {})
     return cat
@@ -1010,6 +1031,8 @@ FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
                           "다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
+    "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
+                          "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
     "cysd_not_found": "부서 프로그램을 찾지 못해 만들지 못했습니다. 이 프로그램을 다시 설치해야 할 수 있습니다.",
     # 옛 판(v1.1.2 이하)의 상한 실패 기록을 읽을 때만 쓴다 — 지금은 부서 수 상한이 없다.
     "cap": "그때는 부서 수 상한이 있어 만들지 못했습니다(지금은 상한이 없습니다). 다시 말씀해 주시면 만듭니다.",
@@ -1648,7 +1671,7 @@ def _seed_account(cat_path, acct_key):
     os.makedirs(os.path.dirname(lock) or ".", exist_ok=True)
     with open(lock, "w") as lf:
         javis_org._flock(lf)
-        cat = catalog()
+        cat = catalog_for_write()
         if acct_key not in cat["accounts"]:
             cat["accounts"][acct_key] = base_account_dir()
             atomic_write_json(cat_path, cat)
@@ -1726,7 +1749,7 @@ def _probe_leftover(r):
     try:
         left, key = [], r.get("key")
         if key and not _absent(catalog_json()):
-            with open(catalog_json(), encoding="utf-8") as f:
+            with open(catalog_json(), encoding="utf-8-sig") as f:
                 deps = json.load(f).get("departments")
             if not isinstance(deps, dict):
                 raise ValueError("catalog departments")
@@ -1833,7 +1856,11 @@ def _create_step(r, st, reqs):
         return
     if not reentry:
         # 효과 함수 순서: catalog_upsert → write_mission → ensure_dirs → CLAUDE.md → create → backfill
-        seeded = _seed_account(catalog_json(), r["account"])
+        try:
+            seeded = _seed_account(catalog_json(), r["account"])
+        except CatalogUnreadable:
+            _fail(r, "catalog_unreadable")
+            return
         if seeded:
             r["account_seeded"] = r["account"]           # A-7: 시드 사실을 요청 기록에 남긴다
         javis_org.catalog_upsert(catalog_json(), {"key": r["key"], "display": r["display"],

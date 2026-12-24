@@ -3932,6 +3932,18 @@ pub(crate) fn ceo_derived_override<'a>(
     Some((new_ceo, dh))
 }
 
+/// 승격 기계의 강등 백업(`.pre-ceo`)을 신판 vendor MASTER 로 올린다 — 우리가 쓴 그대로(`recorded` = 설치 목록의 해시)이거나
+/// ★v116-ceo-directive-hold(ⓔ) **손대지 않은 옛 발행 표준본**일 때만(옛 사이드카를 거친 기계 · 1098 형상의 낡은 백업도 사용자
+/// 수정이 아니다). 사용자가 고친 사본(표에 없음)과 없는 파일은 무접촉.
+fn advance_pre_ceo(dir: &Path, recorded: Option<&String>, vendor_master: &str) {
+    let pre = dir.join(format!("{MASTER_DIRECTIVE_PACK_REL}.pre-ceo"));
+    if let Ok(cur) = std::fs::read_to_string(&pre) {
+        if cur != vendor_master && (recorded == Some(&content_hash(&cur)) || is_released_master_directive(&cur)) {
+            let _ = write_atomic(&pre, vendor_master.as_bytes());
+        }
+    }
+}
+
 /// ★D1(1.1.5 6차) 혼합 설정 병합 — **더하기만 한다.**
 /// 디스크 값(사용자 잡·정책)은 한 칸도 바꾸지 않고, 디스크에 없는 vendor 항목만 배열 **말미에**
 /// 덧붙인다. 말미인 이유: acl.json 은 "위에서부터 첫 매칭 승리"라 앞에 끼우면 사용자가 확정한
@@ -5524,6 +5536,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             FileAction::Keep { adopt_hash, new_pending } => {
                 if adopt_hash {
                     // 파일 교체 뒤 목록 저장 전에 끊겼으면 옛 해시도 함께 바로잡는다.
+                    if ceo_ov.is_some() {
+                        advance_pre_ceo(&dir, manifest.get(rel), vendor_embed); // 목록을 올리기 앞에 — 뒤면 견줄 옛 기준이 없다
+                    }
                     manifest.insert(rel.to_string(), content_hash(record));
                     ensure_pristine(&dir, rel, record);
                     // ★T3(D6) 원장 수명 — disk==embed 재일치 합류점: kept-drift·quarantined 는
@@ -5789,17 +5804,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     // MASTER' 그대로면 신판으로 함께 전진시킨다 — 안 하면 강등이 낡은 판으로
                     // 되돌리고, cys-dept DCE-3 상위집합 검사가 stale .pre-ceo 로 승격을 보류한다.
                     if ceo_ov.is_some() {
-                        let pre = dir.join(format!("{MASTER_DIRECTIVE_PACK_REL}.pre-ceo"));
-                        if let Ok(cur) = std::fs::read_to_string(&pre) {
-                            // ★v116-ceo-directive-hold(ⓔ): manifest[MASTER] 와 같거나 **손대지 않은 옛
-                            // 발행 표준본**이면 전진 — 옛 사이드카를 거친 기계·1098 형상의 낡은 백업도
-                            // 사용자 수정이 아니므로 신판으로 올린다(수정본 = 표에 없음 = 무접촉).
-                            if Some(content_hash(&cur)) == manifest.get(MASTER_DIRECTIVE_PACK_REL).cloned()
-                                || is_released_master_directive(&cur)
-                            {
-                                let _ = write_atomic(&pre, vendor_embed.as_bytes());
-                            }
-                        }
+                        advance_pre_ceo(&dir, manifest.get(rel), vendor_embed);
                     }
                 }
             }
@@ -13760,6 +13765,8 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             "1.0.0",
         );
         std::fs::write(pd.join(md), "CEO").unwrap();
+        let pre = pd.join(format!("{md}.pre-ceo"));
+        std::fs::write(&pre, "M1").unwrap();
         for (version, template, master) in [("1.0.1", "CEO", "M2"), ("1.0.2", "CEO3", "M3")] {
             install_into(
                 pd.clone(), [(ceo, template), (md, master)], false, version, false, false,
@@ -13771,6 +13778,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             assert_eq!(manifest[md], content_hash(master));
             assert_eq!(std::fs::read_to_string(pd.join(PRISTINE_DIR).join(md)).unwrap(), master);
             assert_eq!(std::fs::read_to_string(pd.join(md)).unwrap(), template);
+            assert_eq!(std::fs::read_to_string(&pre).unwrap(), master, "강등하면 지금 판의 MASTER 가 돌아온다");
             assert!(!pd.join(format!("{md}.new")).exists());
             assert!(!pd.join(format!("{md}.user")).exists());
         }

@@ -2787,8 +2787,8 @@ function showTalk(ent){
   talkKey = ent.data.key;
   talkInput.value = talkDrafts.get(talkKey) || '';
   talkDrafts.delete(talkKey);
-  if (!document.getElementById('chat-input').value && !commandLines.has(selected)){
-    selected = talkKey;                          // 작성 중인 지시의 대상은 클릭으로만 변경
+  if (panel.style.display !== 'block' && !document.getElementById('chat-input').value && !commandLines.has(selected)){
+    selected = talkKey;                          // 열린 상세창과 작성 중인 지시의 대상은 클릭으로만 변경
     document.getElementById('chat-target').textContent = '대상: ' + labelOf(talkKey);
   }
   document.getElementById('t-title').textContent =

@@ -36,7 +36,7 @@ const loose = (t: Record<string | symbol, unknown>) =>
   });
 
 type H = (...a: unknown[]) => unknown;
-function harness(o: { holdFirstSend?: boolean } = {}) {
+function harness(o: { holdFirstSend?: boolean; over?: Record<string, unknown> } = {}) {
   let release = () => {};
   let held = !o.holdFirstSend;
   const invokes: [string, Record<string, unknown>][] = [];
@@ -98,6 +98,7 @@ function harness(o: { holdFirstSend?: boolean } = {}) {
     window: loose({ setTimeout: () => 1 }),
     routeOnData: (data: string) => ({ action: "send", data }), // 종전 경로 그대로 통과(판정 함수는 onDataRoute 시험이 지킨다)
   };
+  Object.assign(scope, o.over);
   const tr = new Bun.Transpiler({ loader: "ts" });
   const code = tr.transformSync(fnText("makePane"));
   const real = new Set(Object.keys(scope));
@@ -219,5 +220,43 @@ describe("보기 칸 읽기 전용 — 실제 makePane(K-2 배출구 · DESIGN �
     for (const k of ["sendRaw(act.data)", 'sendRaw("\\x1b\\r")', 'if ("send" in a) sendRaw(a.send);']) expect({ k, has: body.includes(k) }).toEqual({ k, has: true });
     // 파기 훅 = destroyPaneRuntime 이 부르는 unlisten 에 실림
     expect(body).toContain("unlisten: [cancelSendFail, peekGone, un1 as () => void, un2 as () => void]");
+  });
+});
+
+describe("(1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사, 없으면 멈춤(실제 makePane 의 키 처리기)", () => {
+  const press = async (win: boolean, picked: boolean) => {
+    const copied: unknown[] = [];
+    const h = harness({ over: { IS_WINDOWS: win, copySeatSelection: (t: { sel: boolean }) => { copied.push(1); t.sel = false; } } });
+    await h.makePane(5, "t");
+    const t = h.terms[0] as { sel: boolean; hasSelection: () => boolean; keyFn: H };
+    t.sel = picked;
+    t.hasSelection = () => t.sel;
+    let stopped = 0;
+    const key = (o: Record<string, unknown> = {}) => t.keyFn({ type: "keydown", key: "c", keyCode: 67, ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, isComposing: false, repeat: false, preventDefault: () => void stopped++, ...o });
+    return { copied, key, stopped: () => stopped };
+  };
+  it("고른 글 있음 = 복사 1번 · 멈춤 0 · 누르고 있어도 멈춤으로 새지 않음 · 다시 누르면 멈춤", async () => {
+    const p = await press(true, true);
+    expect([p.key(), p.key({ repeat: true }), p.key({ type: "keyup" })]).toEqual([false, false, false]);
+    expect(p.copied.length).toBe(1);
+    expect(p.key()).toBe(true); // 고른 표시가 풀린 뒤 = xterm 이 \x03
+    expect(p.copied.length).toBe(1);
+  });
+  it("한글 자판(ㅊ)도 같다 · 고른 글 없음 · 맥 · Ctrl+Shift+C = 종전 그대로(xterm 처리)", async () => {
+    expect((await press(true, true)).key({ key: "ㅊ" })).toBe(false);
+    expect((await press(true, false)).key()).toBe(true);
+    const mac = await press(false, true);
+    expect([mac.key(), mac.copied.length, mac.stopped()]).toEqual([true, 0, 0]);
+    expect((await press(true, true)).key({ shiftKey: true })).toBe(true);
+  });
+  it("복사에 성공하면 고른 표시를 풀고, 실패하면 남기고 알린다", async () => {
+    const code = new Bun.Transpiler({ loader: "ts" }).transformSync(fnText("copySeatSelection"));
+    for (const ok of [true, false]) {
+      const log: string[] = [];
+      const f = new Function("navigator", "toast", `${code}\nreturn copySeatSelection;`)({ clipboard: { writeText: (s: string) => (log.push(`쓰기 ${s}`), ok ? Promise.resolve() : Promise.reject(new Error("no"))) } }, () => log.push("알림"));
+      f({ getSelection: () => "고른 글", clearSelection: () => log.push("풀림") });
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(log).toEqual(["쓰기 고른 글", ok ? "풀림" : "알림"]);
+    }
   });
 });

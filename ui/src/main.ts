@@ -3232,6 +3232,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
 
   // WKWebView IME(한글 등 CJK) 조합 가드: 조합 중 keydown(keyCode 229/isComposing)을
   // xterm이 일반 키로 처리하면 자모가 분리 입력된다 — 조합 완성분만 onData로 흐르게 차단.
+  let ctrlCCopies = false; // (F31) 지금 누른 Ctrl+C 가 복사인가 — 새로 누를 때마다 다시 정한다
   term.attachCustomKeyEventHandler((e) => {
     if (peek) return false; // (TICKET=cysr-1119-s12 · K-2 ⑴) 보기 칸 = 키가 xterm 처리기 안까지 오지 않음(disableStdin 과 이중)
     if (e.isComposing || e.keyCode === 229) return false;
@@ -3239,6 +3240,15 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     // 브라우저 네이티브 paste 이벤트가 발화되고 아래 paste 리스너가 클립보드를 PTY로 보낸다.
     // (WebView2에서 xterm 기본 붙여넣기가 안 먹던 문제 — permission 불요의 clipboardData 경로.)
     if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) return false;
+    // (1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사(Windows Terminal 과 같은 관례), 없으면 종전대로 멈춤(\x03). 종전에는 늘 멈춤이라
+    //   복사하려다 AI 가 하던 일이 끊겼다. 자리(keyCode 67) = xterm 이 \x03 을 만드는 바로 그 조건(한글 자판 포함). 누르고 있는 동안의 되풀이는 삼킨다.
+    if (IS_WINDOWS && e.keyCode === 67 && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      if (e.type === "keydown" && !e.repeat && (ctrlCCopies = term.hasSelection())) copySeatSelection(term);
+      if (ctrlCCopies) {
+        e.preventDefault();
+        return false;
+      }
+    }
     // ★Shift+Enter = 줄바꿈(오너 요청 2026-07-12): Option/Alt+Enter가 보내는 것과 동일한
     // 바이트(ESC+CR)를 PTY로 전송 — claude 등 CLI가 meta-Enter로 해석해 프롬프트에 개행 삽입.
     // mac·Windows 공통(플랫폼 분기 불요). keydown에서만 전송하고 keypress/keyup은 흡수해 이중 전송 방지.
@@ -7812,6 +7822,13 @@ function copyPath(s: string) {
   if (navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(s).then(() => toast("feed", "경로 복사됨", s), fallback);
   } else fallback();
+}
+
+/** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사하고 고른 표시를 푼다 — 그래야 다음 Ctrl+C 는 멈춤이다. 복사하지 못하면 표시를 남기고 알린다. */
+function copySeatSelection(term: Terminal): void {
+  const fail = () => toast("watchdog", "복사하지 못했습니다", "고른 글은 그대로 있습니다. 마우스 오른쪽을 눌러 「복사」 를 골라 주세요.");
+  if (!navigator.clipboard?.writeText) return fail();
+  navigator.clipboard.writeText(term.getSelection()).then(() => term.clearSelection(), fail);
 }
 
 // F3: 파일 트리 컨텍스트 메뉴 — 확장 가능 항목 배열(도메인 액션 추가 = 원소 추가).

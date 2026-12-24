@@ -279,6 +279,123 @@ fn values_behind_a_symlink_survive() {
     assert_eq!(std::fs::read(&real).unwrap(), before);
 }
 
+// ── 넘겨받을 때 끝낼 대상이 맞는가(TICKET=cysr-1126-daemonstop-1224) ──
+
+/// 소켓에서 듣는 진짜 프로세스. 답하면(`answers`) 자기 pid 를 말하고, 아니면 받자마자 끊는다. 종료 신호를 받으면 소켓을 지우고 끝난다.
+const LISTENER: &str = r#"use IO::Socket::UNIX; my ($at, $answers) = @ARGV; my $l = IO::Socket::UNIX->new(Local => $at, Listen => 16) or die;
+$SIG{TERM} = sub { unlink $at; exit 0 };
+while (1) { my $c = $l->accept or next; next unless $answers; my $q = <$c>; print $c qq({"id":1,"ok":true,"result":{"daemon_pid":$$}}\n) if defined $q; close $c }"#;
+
+struct Listener(std::process::Child);
+
+impl Listener {
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// 끝났는가 — 종료 신호를 받으면 소켓을 먼저 지우고 끝나므로, 소켓이 사라진 뒤에도 잠깐 살아 있을 수 있다.
+    fn ended(&mut self) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            !self.alive()
+        })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Mac {
+    /// `sock` 에서 듣는 프로세스를 띄운다. `exe` 를 주면 그 자리에 놓은 사본으로 — 실행 파일 이름이 진짜 데몬과 같아진다.
+    /// 이때부터 `kill`·`pgrep` 은 여기서 띄운 pid 만 아는 가짜다: 이름으로 고르는 코드가 있어도 이 맥의 진짜 데몬에는 닿지 않는다.
+    fn listen(&self, sock: &Path, exe: Option<&str>, answers: bool) -> Listener {
+        let put = |name: &str, body: &str| {
+            std::fs::write(self.home.join(name), body).unwrap();
+            std::fs::set_permissions(self.home.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put("shim/pgrep", "#!/bin/sh\ncat \"$KEEP_BOX/mine\"\n");
+        put("shim/kill", "#!/bin/sh\necho \"$@\" >> \"$KEEP_BOX/kill.log\"\ngrep -qx \"$2\" \"$KEEP_BOX/mine\" && /bin/kill \"$@\"\n");
+        let perl = match exe {
+            None => PathBuf::from("/usr/bin/perl"),
+            Some(at) => {
+                let at = self.home.join(at);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::copy("/usr/bin/perl", &at).unwrap();
+                // 맥은 서명이 자리와 안 맞는 시스템 파일 사본을 돌리지 않는다.
+                assert!(Command::new("/usr/bin/codesign").args(["-f", "-s", "-"]).arg(&at).output().unwrap().status.success());
+                at
+            }
+        };
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let child = Command::new(perl).args(["-e", LISTENER]).arg(sock).arg(if answers { "1" } else { "0" }).spawn().unwrap();
+        let mine = self.read("mine") + &format!("{}\n", child.id());
+        std::fs::write(self.home.join("mine"), mine).unwrap();
+        for _ in 0..200 {
+            if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+                return Listener(child);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("듣는 프로세스가 뜨지 않았다");
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.home.join(name)).unwrap_or_default()
+    }
+
+    fn default_sock(&self) -> PathBuf {
+        self.home.join(".local/state/cys/cys.sock")
+    }
+
+    /// 데몬을 손으로 띄운 맥처럼 launchd 의 작업만 없앤다.
+    fn drop_job(&self) {
+        std::fs::remove_file(self.home.join("loaded")).unwrap();
+    }
+}
+
+/// 답하지 않는 데몬을 넘겨받을 때 끝내는 것은 그 소켓을 쥔 데몬 하나다 — 같은 이름의 다른 데몬(부서)은 산다.
+#[test]
+fn a_takeover_ends_only_the_daemon_holding_the_socket() {
+    let mac = Mac::with_user_values("holder");
+    mac.drop_job();
+    let mut dept = mac.listen(&mac.home.join("dept.sock"), Some("dept.app/Contents/MacOS/cysd"), false);
+    let mut mute = mac.listen(&mac.default_sock(), Some("main.app/Contents/MacOS/cysd"), false);
+    let o = mac.cys(&["daemon", "install", "--takeover"]);
+    assert_eq!(mac.read("kill.log"), format!("-TERM {}\n", mute.pid()), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success() && mac.loaded() && mute.ended() && dept.alive());
+}
+
+/// 소켓을 쥔 것이 cysd 가 아니면 아무것도 끝내지 않고 그렇다고 말한다.
+#[test]
+fn a_takeover_never_ends_a_process_that_is_not_a_daemon() {
+    let mac = Mac::with_user_values("stranger");
+    mac.drop_job();
+    let mut dept = mac.listen(&mac.home.join("dept.sock"), Some("dept.app/Contents/MacOS/cysd"), false);
+    let mut other = mac.listen(&mac.default_sock(), None, false);
+    let o = mac.cys(&["daemon", "install", "--takeover"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(mac.read("kill.log"), "", "{said}");
+    assert!(!o.status.success() && said.contains(&other.pid()) && other.alive() && dept.alive(), "{said}");
+}
+
+/// 대조: 답하는 데몬을 넘겨받는 길은 전과 같다 — 데몬이 말한 pid 를 끝내고 등록한다.
+#[test]
+fn a_takeover_of_an_answering_daemon_still_works() {
+    let mac = Mac::with_user_values("answers");
+    let mut old = mac.listen(&mac.default_sock(), None, true);
+    mac.start();
+    assert_eq!(mac.read("kill.log"), format!("-TERM {}\n", old.pid()));
+    assert!(old.ended() && mac.loaded());
+}
+
 // ── 대조군: 지금도 초록이고 고친 뒤에도 초록이어야 한다 ──
 
 /// 쓰기 금지해 둔 파일(INSTALL.md 가 안내하는 상태) 때문에 업데이트가 막히지 않는다. 옛 경로가 적혀 있어도 같다.

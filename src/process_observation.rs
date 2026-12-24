@@ -147,6 +147,27 @@ fn read_consistent(
     })
 }
 
+/// 이 소켓에서 듣는 프로세스의 pid — 상대가 아니라 커널이 답한다(맥 `LOCAL_PEERPID`). 그래서 답하지 않는 데몬도, 멈춰 세운 데몬도
+/// 알 수 있다(2026-12-24 실측). 붙지 못하거나 읽지 못하면 None 이고, 맥 밖에서는 늘 None 이다.
+pub fn socket_holder(socket: &std::path::Path) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len)
+        };
+        (rc == 0 && pid > 0).then_some(pid as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = socket;
+        None
+    }
+}
+
 pub fn observe(pid: u32) -> Result<ProcessObservation, Failure> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(Failure::InvalidPid);

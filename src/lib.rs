@@ -8259,7 +8259,8 @@ mod spawn_policy_tests {
         // seatkeep T6a(2b741e0c6 · cysr-1116-seatkeep-1119): takeover 폴백 후보 `takeover_fallback_candidates` 의 `pgrep -f MacOS/cysd` +1 — launchd 경로 = 맥 전용 · 윈 도달 0.
         //   (통합 cysr-1116-integ-1120 bfb52cbd2 가 갈래 머리 9b591371b 기준으로 같은 값 16 을 먼저 넣었다 — 이 병합으로 주석만 갈래 정본으로 합침 · 값 무변경)
         // 1.1.25(cysr-1125-launchd-keep-1223) 16 → 15: 맥 등록 해제의 `launchctl unload` 를 launchd.rs 로 옮김.
-        ("src/bin/cys.rs", 15),
+        // 1.1.26(cysr-1126-daemonstop-1224) 15 → 14: 위 `pgrep` 을 없앴다 — 넘겨받기의 폴백이 소켓을 쥔 pid 를 커널에 묻는다.
+        ("src/bin/cys.rs", 14),
         ("src/bin/cysd/accounts.rs", 2),
         // 1.1.11 편입(원작자 0.14.52 시험 파일 3개 · 전부 #[cfg(test)] 격리 고정물 — 제품 스폰 0): F-01 U4-3 계측 하네스 2 ·
         //   native publication 격리 감독자 2 · PTY 할당 입장 검체 1. 새 제품 스폰이 아니라 원작자 시험의 자식 프로세스다.

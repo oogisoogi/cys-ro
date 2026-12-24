@@ -3752,6 +3752,7 @@ fn main() {
     //   j3 스택 넘침 — 위 갱신 3동사와 같은 이유). 철자 고정 · `rotate` 동사일 때만.
     let cli = Cli::parse_from(rotate_ext_strip(process_args()));
     if let Some(s) = &cli.socket {
+        let _ = HOME_SOCKET.set(std::env::var(cys::ENV_SOCKET).unwrap_or_default());
         std::env::set_var(cys::ENV_SOCKET, s);
     }
     if command_never_autostarts(&cli.command) {
@@ -6452,7 +6453,22 @@ fn rpc_roundtrip<S: Read + Write>(
 }
 
 fn request(method: &str, params: Value) -> Result<Value, String> {
+    let params = with_from_socket(method, params, HOME_SOCKET.get().map(String::as_str), &cys::socket_path().to_string_lossy());
     request_with_idle_cap(method, params, None)
+}
+
+/// ★1.1.25(TICKET=sweep-cysd-1224 F7) `--socket` 으로 갈아타기 **전** 이 좌석의 데몬 소켓(`CYS_SOCKET`). `--socket` 이 없으면 비어 있다.
+static HOME_SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 다른 데몬으로 보내는 글과 Return 에 보낸 쪽 소켓을 싣는다(순수) — 좌석 번호는 데몬마다 1 부터라, 받는 데몬이 번호만으로는 두 부서를 가르지 못한다.
+/// 자기 데몬으로 보내는 요청(대부분)은 바이트가 그대로다.
+fn with_from_socket(method: &str, mut params: Value, home: Option<&str>, target: &str) -> Value {
+    if let ("surface.send_text" | "surface.send_key", Some(home)) = (method, home) {
+        if !home.is_empty() && home != target && params.get("from").is_some_and(|f| !f.is_null()) {
+            params["from_socket"] = json!(home);
+        }
+    }
+    params
 }
 
 /// ★(0.14.31 · 성찰 C8) `--ttl` 미지원 데몬 앞에서 멈출 때의 문안 — **변이 0** 을 명시한다.

@@ -32,6 +32,8 @@ pub const MAX_HELD_PER_SURFACE: usize = 16;
 pub enum CallerKey {
     Surface(u64),
     Claimed(u64),
+    /// ★1.1.25(F7) A claimed surface of another daemon that named its own socket (numbers repeat across daemons).
+    ClaimedOn { surface: u64, socket: String },
     Process { parent_pid: u32, parent_birth_us: u64 },
 }
 

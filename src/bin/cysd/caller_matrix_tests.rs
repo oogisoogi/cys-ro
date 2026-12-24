@@ -50,7 +50,7 @@ mod c8_caller_matrix {
         use crate::submit_assoc::CallerKey;
         match key {
             Some(CallerKey::Surface(sid)) => json!({"grade":"verified_surface", "surface":sid}),
-            Some(CallerKey::Claimed(sid)) => json!({"grade":"claimed", "surface":sid}),
+            Some(CallerKey::Claimed(sid) | CallerKey::ClaimedOn { surface: sid, .. }) => json!({"grade":"claimed", "surface":sid}),
             Some(CallerKey::Process {parent_pid, parent_birth_us}) =>
                 json!({"grade":"kernel_parent", "pid":parent_pid, "birth_us":parent_birth_us}),
             None => json!({"grade":"unresolved"}),

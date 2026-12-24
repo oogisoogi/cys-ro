@@ -747,6 +747,16 @@ pub(crate) fn release_role_after_agent_death_if(
     if released == "master" {
         *daemon.master_claimed_at.lock().unwrap() = None;
     }
+    // ★1.1.25(TICKET=sweep-cysd-1224 F11) 거둔 역할 앞으로 선 글은 보존소로 옮긴다 — 여기 두면 같은 역할의 새 좌석은 빈손이고, 역할 없는 이
+    //   좌석이 닫힐 때 그대로 버려진다. 다음 틱의 rehome_restored_queue 가 그 역할을 새로 쥔 좌석(이 좌석이 되살아나면 이 좌석)에 넣는다.
+    let parked = {
+        let mut rq = daemon.restored_queue.lock().unwrap();
+        park_active_into(&mut rq, s, &released)
+    };
+    if !parked.is_empty() {
+        publish_parked(daemon, s.id, &released, "role_released", &parked);
+        daemon.persist_queue_state();
+    }
     persist_topology(daemon);
     daemon.bus.publish(
         "role.released",
@@ -2656,14 +2666,21 @@ fn check_approvals(
             // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ①): 단 대기 항목의 감지 때 지문과 지금 창 지문이 다르면(패턴이
             //   사라지는 주기 없이 같은 꼴의 다른 창으로 바뀜) 옛 항목은 stale 로 닫고 이 창으로 새 항목을 세운다(60초 억제 무시 — 새 창이다).
             let rebound = daemon.has_pending_daemon_approval(s.id) && approval_rebind_stale(daemon, &s);
-            if !rebound && daemon.has_pending_daemon_approval(s.id) {
+            // ★1.1.25(TICKET=sweep-cysd-1224 F4) 카드는 섰는데 마스터 큐에 못 실은 깨우기(같은 글 억제 · 큐 참 · 마스터 없음)는 카드가 서 있는 동안
+            //   1분마다 다시 해 본다 — 종전에는 여기서 늘 돌아가 그 창은 끝까지 마스터에게 가지 않았다. 카드·이벤트는 다시 내지 않는다.
+            let wake_key = (s.id, format!("{name}:wake-again"));
+            let pending = !rebound && daemon.has_pending_daemon_approval(s.id);
+            let wake_again = pending && debounce.get(&wake_key).is_some_and(|at| now - at >= APPROVAL_WAKE_AGAIN_SECS);
+            if pending && !wake_again {
                 continue;
             }
             let key = (s.id, name.to_string());
-            if !rebound && debounce.get(&key).map(|t| now - t < 60.0).unwrap_or(false) {
+            if !rebound && !wake_again && debounce.get(&key).map(|t| now - t < 60.0).unwrap_or(false) {
                 continue;
             }
-            debounce.insert(key, now);
+            if !wake_again {
+                debounce.insert(key, now);
+            }
             let excerpt: String = hay[m.start()..]
                 .lines()
                 .next()
@@ -2677,32 +2694,36 @@ fn check_approvals(
             let screen_lines: Vec<&str> = hay.lines().collect();
             let match_row = hay[..m.start()].matches('\n').count();
             let command = approval_command_block(&screen_lines, match_row);
-            let readonly = approval_readonly_verdict(&command);
-            daemon.bus.publish(
-                "approval.request",
-                "feed",
-                Some(s.id),
-                json!({"surface_ref": cys::surface_ref(s.id), "role": role,
-                       "agent": agent, "pattern": name, "excerpt": excerpt,
-                       "command": command, "readonly": readonly}),
-            );
-            let body = if command.is_empty() {
-                excerpt.clone()
-            } else {
-                format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
-            };
-            daemon.push_feed_notification(
-                "approval",
-                &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
-                &body,
-                Some(s.id),
-            );
+            if !wake_again {
+                let readonly = approval_readonly_verdict(&command);
+                daemon.bus.publish(
+                    "approval.request",
+                    "feed",
+                    Some(s.id),
+                    json!({"surface_ref": cys::surface_ref(s.id), "role": role,
+                           "agent": agent, "pattern": name, "excerpt": excerpt,
+                           "command": command, "readonly": readonly}),
+                );
+                let body = if command.is_empty() {
+                    excerpt.clone()
+                } else {
+                    format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
+                };
+                daemon.push_feed_notification(
+                    "approval",
+                    &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
+                    &body,
+                    Some(s.id),
+                );
+            }
             // L2 방치 차단(2026-07-07 재발방지): 새 에피소드 1건당 master를 큐로 1회 각성 —
             // '즉각 승인' 산문 계약의 기계 배선(재발행 억제는 위 L3 코얼레싱이 보장).
             // 배달은 deliver_queued의 조용시점·typing-guard 규약을 그대로 탄다.
-            enqueue_master_wakeup(
+            // ★1.1.25(F4) 억제는 명령까지 같을 때만 — 깨우는 글은 좌석 번호와 「Do you want to proceed?」 뿐이라 다른 명령의 창도 글자가 같다.
+            let woken = enqueue_master_wakeup_keyed(
                 daemon,
                 s.id,
+                &command,
                 &format!(
                     "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라{}: {excerpt}",
                     cys::surface_ref(s.id),
@@ -2714,6 +2735,11 @@ fn check_approvals(
                     }
                 ),
             );
+            if woken == MasterWoken::Loaded {
+                debounce.remove(&wake_key);
+            } else {
+                debounce.insert(wake_key, now);
+            }
         }
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
@@ -2945,6 +2971,9 @@ fn approval_wakeup_suppressed(
         .is_some_and(|t| now - t < window_secs)
 }
 
+/// 못 실은 승인 깨우기를 다시 해 보는 사이(초) — 카드 감지의 60초 억제와 같은 값.
+const APPROVAL_WAKE_AGAIN_SECS: f64 = 60.0;
+
 fn approval_wakeup_window() -> f64 {
     env_u64("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", 300) as f64
 }
@@ -2967,6 +2996,12 @@ enum MasterWoken {
 /// 적재하지 않는다(자기 프롬프트에 큐 배달 시 다이얼로그 오입력 위험 — 승인·관문 카드는 화면의 비상 목록과 stalled escalation 이,
 /// 카드 없는 자동 모드 확인 창은 [`notify_master_window`] 가 사람에게 알린다).
 fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) -> MasterWoken {
+    enqueue_master_wakeup_keyed(daemon, detected_sid, "", text)
+}
+
+/// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.
+/// 아직 큐에 서 있는 같은 글은 `what` 과 무관하게 억제한다(마스터가 곧 그 좌석의 화면을 읽는다).
+fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, text: &str) -> MasterWoken {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
         return MasterWoken::NoMaster;
     };
@@ -2994,7 +3029,8 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
         if window > 0.0 {
             recent.retain(|_, t| now - *t <= 2.0 * window);
         }
-        if approval_wakeup_suppressed(&q, &recent, text, now, window) {
+        let key = format!("{what}{text}");
+        if approval_wakeup_suppressed(&q, &recent, &key, now, window) || (window > 0.0 && q.iter().any(|e| e.text == text)) {
             suppressed = true;
             None
         } else if q.len() >= 100 {
@@ -3005,7 +3041,7 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
             let entry = daemon.next_queue_entry(text.to_string(), None, "governance-approval");
             q.push_back(entry.clone());
-            recent.insert(approval_wakeup_hash(text), now);
+            recent.insert(approval_wakeup_hash(&key), now);
             Some((entry, q.len()))
         }
     };

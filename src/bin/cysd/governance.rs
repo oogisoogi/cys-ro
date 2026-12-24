@@ -6998,6 +6998,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
         let mut tombstone_role: Option<String> = None;
         if let Some(role) = srole.as_ref() {
             if roles.get(role) == Some(&id) {
+                // 역할을 되돌려 받은 뒤 첫 rehome 전이면 거둔 표시는 없어도 글은 보존소에 있다.
+                if cause == CloseCause::OwnerClose {
+                    owner_dropped = take_released_rows(&mut restored, id, role);
+                }
                 roles.remove(role);
                 tombstone_role = Some(role.clone());
                 // 벡터-9 방어심화: master 보유 surface가 종료되면 master_claimed_at을 비운다
@@ -7013,7 +7017,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
             if let Some(role) = released.iter().find(|(_, sid)| **sid == id).map(|(r, _)| r.clone()) {
                 released.remove(&role);
                 if cause == CloseCause::OwnerClose {
-                    owner_dropped = take_released_rows(&mut restored, id, &role);
+                    owner_dropped.extend(take_released_rows(&mut restored, id, &role));
                 }
                 tombstone_role = Some(role);
             }

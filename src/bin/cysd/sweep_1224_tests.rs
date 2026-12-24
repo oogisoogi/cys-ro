@@ -119,6 +119,33 @@ fn sweep1224_d1_owner_close_drops_only_that_seats_released_messages() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 역할을 되돌려 받은 뒤 첫 rehome 전에 사람이 닫아도 그 좌석의 글은 뒤에 남지 않는다.
+#[test]
+fn sweep1224_d1_owner_close_after_restore_before_rehome() {
+    use crate::governance::{close_surface, release_role_after_agent_death, CloseCause};
+    let (d, dir) = daemon("d1-restore");
+    let old = role_seat(&d, "worker-2");
+    *old.agent_session_id.lock().unwrap() = Some("saved".into());
+    old.pending_queue.lock().unwrap().push_back(d.next_queue_entry("닫은 좌석의 일".into(), None, "test"));
+    assert!(release_role_after_agent_death(&d, &old));
+    let req = cys::Request { id: json!(1), method: "role.restore_released".into(),
+        params: json!({"surface_id": old.id, "role": "worker-2", "session_id": "saved"}) };
+    let Reply::Single(r) = dispatch(&d, req, None) else { panic!("single reply") };
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(d.restored_queue.lock().unwrap().len(), 1);
+
+    close_surface(&d, old.id, CloseCause::OwnerClose).expect("닫기");
+    let next = role_seat(&d, "worker-2");
+    d.rehome_restored_queue();
+    assert!(waiting(&next).is_empty(), "닫은 좌석의 글이 새 좌석으로 갔다");
+    let disk = std::fs::read(dir.join("queue-state.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&disk).unwrap(), json!([]));
+    let dropped: Vec<_> = d.bus.tail(500).into_iter().filter(|e| e["name"] == "queue.dropped").collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0]["payload"]["count"], json!(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// D1 대조: 사람이 아니라 데몬이 거둔(Reap) 좌석은 종전대로 — 그 역할은 돌아오므로 글은 보존소에 남아 새 좌석이 받는다.
 #[test]
 fn sweep1224_d1_reap_keeps_the_released_messages() {

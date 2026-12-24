@@ -21,9 +21,10 @@ const TRY_CAP: u64 = 3;
 const SETTLE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const LOG_NAME: &str = "upgrade-check.log";
-/// 아무도 보지 않을 때 뒤에서 돌리기에 맞지 않는 검사 셋 — 다음 선언의 부트가 종전대로 한다.
+/// 아무도 보지 않을 때 뒤에서 돌리기에 맞지 않는 검사 다섯 — 다음 선언의 부트가 종전대로 한다.
+/// C04 · C16 = 사용자가 일부러 지운 것을 되살린다(soul 의 호칭 줄 · 5분 보고 — 일정 파일은 이 데몬이 읽는 중에 잠금 없이 통째 덮어쓴다 · 독립 읽기 K-A).
 /// C12 = 데몬이 답하지 않으면 새로 켠다(이 데몬이 막 내려가는 중이면 경쟁 데몬) · C20 = 인터넷에서 내려받아 깐다(시한을 다 쓰면 뒤의 훅 검사가 못 돈다) · C79 = 좌석을 새로 연다.
-const SKIPS: [&str; 3] = ["C12.daemon", "C20.nlm-sot", "C79.cycle-verifier-heartbeat"];
+const SKIPS: [&str; 5] = ["C04.soul", "C12.daemon", "C16.report-schedule", "C20.nlm-sot", "C79.cycle-verifier-heartbeat"];
 
 /// 지금 돌려야 하면 이번이 몇 번째인지. 마커의 판을 못 읽으면 하지 않는다 · 같은 판의 표지에서 횟수를 못 읽어도 하지 않는다(끝없이 되풀이하지 않는 쪽).
 fn due(marker: Option<&Value>, now_ver: &str, stamp: Option<&Value>) -> Option<u64> {
@@ -286,7 +287,7 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(10));
     }
 
-    /// 건너뛰는 검사 셋의 이름이 점검 스크립트에 그대로 있고, 명령이 사용자의 지금 폴더에서 돌지 않는다.
+    /// 건너뛰는 검사들의 이름이 점검 스크립트에 그대로 있고, 명령이 사용자의 지금 폴더에서 돌지 않는다.
     #[test]
     fn the_skipped_checks_exist_and_the_command_runs_in_the_state_folder() {
         let py = include_str!("../../../cysjavis-pack/bin/javis_preflight.py");
@@ -297,7 +298,7 @@ mod tests {
         set_up(&mut c, Path::new("/app"), Path::new("/p/javis_preflight.py"), Path::new("/h/.cys"), Path::new("/s/cys.sock"));
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..2], ["/p/javis_preflight.py".to_string(), "--fix".to_string()]);
-        assert_eq!(args.iter().filter(|a| *a == "--skip").count(), 3);
+        assert_eq!(args.iter().filter(|a| *a == "--skip").count(), SKIPS.len());
         assert_eq!(c.get_current_dir(), Some(Path::new("/h/.cys")));
         assert!(c.get_envs().any(|(k, v)| k == "CYS_NO_AUTOSTART" && v == Some("1".as_ref())));
         assert!(c.get_envs().any(|(k, v)| k == cys::ENV_ROLE && v.is_none()), "좌석의 역할을 물려받으면 안 된다");

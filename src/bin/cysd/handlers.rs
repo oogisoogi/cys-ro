@@ -3886,12 +3886,26 @@ fn request_pair_key(
     verified_from: Option<u64>,
     params: &Value,
 ) -> Option<crate::state::PairKey> {
-    pair_key(verified_from, || {
+    use crate::state::PairKey;
+    use sha2::{Digest, Sha256};
+
+    let key = pair_key(verified_from, || {
         if caller_is_owner(daemon, params, None) {
             None
         } else {
             claimed_from_sid(params)
         }
+    })?;
+    let PairKey::Claimed(surface) = key else {
+        return Some(key);
+    };
+    // TICKET=cx-cysr-fix-g3-1224 — 보류 본문(claimed_caller_key)과 같은 소켓만 짝짓기에 쓴다.
+    Some(match params.get("from_socket").and_then(Value::as_str) {
+        Some(socket) if !socket.is_empty() && socket.len() <= 1024 => PairKey::ClaimedOn {
+            surface,
+            socket_hash: Sha256::digest(socket.as_bytes()).into(),
+        },
+        _ => key,
     })
 }
 

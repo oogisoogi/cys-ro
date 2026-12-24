@@ -1632,9 +1632,8 @@ pub enum ReturnTicketKind {
 /// ★(0.14.42 · B) 짝 Return 흡수 표의 **키** — 발신자 신원 등급(설계 B · A2 표 구조 재사용).
 ///
 /// 검증 신원(커널 peer pid → 이 데몬의 좌석)이 있으면 **그것만** 쓴다(`Verified`). 없을 때만 CLI 가 싣는
-/// 자기신고 `from`(CYS_SURFACE_ID)을 `Claimed` 로 쓴다 — 교차 소켓 발신자(HQ CEO → 부서장 등)는 이 데몬의
-/// 좌석이 아니라 검증 신원이 없기 때문이다. 두 변형은 **서로 다른 키**다: `Verified(n)` 과 `Claimed(n)` 은
-/// 서로의 표를 만들거나 쓰거나 지우지 않는다(로컬 좌석 n 과 원격 자기신고 n 의 우연한 번호 충돌 차단).
+/// 자기신고 `from`(CYS_SURFACE_ID)을 쓴다. 같은 번호라도 검증 좌석·번호만 보낸 옛 CLI·소켓을 보낸 각 부서는
+/// 서로의 표를 만들거나 쓰거나 지우지 않는다.
 /// 결측은 값이 아니다 — 키가 `None` 인 호출자는 발급·흡수·소거를 모두 건너뛴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PairKey {
@@ -1642,13 +1641,15 @@ pub enum PairKey {
     Verified(u64),
     /// 검증 신원이 없는 호출자의 자기신고 좌석 id(다른 데몬의 번호일 수 있다).
     Claimed(u64),
+    /// 자기신고 좌석 id와 발신 데몬 소켓의 SHA-256. 소켓은 짝짓기에만 쓴다.
+    ClaimedOn { surface: u64, socket_hash: [u8; 32] },
 }
 
 impl PairKey {
     /// 좌석 번호(이벤트 `from` 표기용 — 등급은 [`PairKey::is_verified`] 로 따로 싣는다).
     pub fn sid(self) -> u64 {
         match self {
-            PairKey::Verified(x) | PairKey::Claimed(x) => x,
+            PairKey::Verified(x) | PairKey::Claimed(x) | PairKey::ClaimedOn { surface: x, .. } => x,
         }
     }
 

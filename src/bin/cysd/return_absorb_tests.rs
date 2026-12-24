@@ -1268,6 +1268,9 @@ fn pair_return_from(fx: &Fx, pid: Option<u32>, t: &Arc<Surface>, extra: Value) -
     rpc(fx, pid, "surface.send_key", p)
 }
 
+#[path = "cx-cysr-fix-g3-1224.rs"]
+mod cx_cysr_g3;
+
 /// ★B 핵심 재현(적색): 교차 소켓 CEO(검증 불가 pid + from=900) → 부서장(권한 창 전경) `send` 가 모달로 큐 전환
 /// → 같은 셸 체인의 짝 Return → **흡수(쓰기 0)**. 종전(A2): 표 미발급(unverified) → Return 이 써져 창을 눌렀다.
 #[test]

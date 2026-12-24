@@ -511,7 +511,7 @@ describe("다시 켜기 — 거절·자동 재시도·잠금(4군 ①)", () => {
       await e.advance(WAKE_TIMEOUT_MS);
       e.startPlan = denied;
       await e.book.restart();
-      expect(e.band()?.buttons).toEqual(["work"]);
+      expect(e.band()?.buttons).toEqual(["work", "help"]); // 질문도 없이 멈춘 마스터의 다음 길(다시 켜기는 대화를 잃을 수 있어 없음)
       e.book.toWork();
       expect([e.views, e.focused]).toEqual([["work"], [5]]);
       await e.advance(RETRY_DELAY_MS);
@@ -554,7 +554,7 @@ describe("다시 켜기 — 거절·자동 재시도·잠금(4군 ①)", () => {
     await e.advance(RETRY_DELAY_MS);
     expect(e.starts).toBe(2);
     expect(e.painted).toBe("unresponsive");
-    expect(e.band()?.buttons).toEqual(["work"]);
+    expect(e.band()?.buttons).toEqual(["work", "help"]);
     e.observe();
     expect(e.band()?.key).toBe("unresponsive");
     e.rows[0].working = true;

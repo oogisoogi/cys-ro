@@ -356,7 +356,7 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
       return { key: "retry_wait", tone: "err", title: "꺼진 마스터 자리를 정리하는 중이에요.", body: "1분 뒤 저절로 한 번 더 켜 볼게요.", buttons: ["help"] };
     case "unresponsive":
       if (sit.kind !== "ok" && sit.kind !== "idle") break;
-      return { key: "unresponsive", tone: "err", title: "마스터 창은 켜져 있지만 답이 없어요.", body: "마스터 창에 질문이 떠 있으면 답해 주세요.", buttons: ["work"] };
+      return { key: "unresponsive", tone: "err", title: "마스터 창은 켜져 있지만 답이 없어요.", body: "마스터 창에 질문이 떠 있으면 답해 주세요.", buttons: ["work", "help"] };
     case "recovered":
       if (sit.kind !== "ok") break;
       return { key: "recovered", tone: "wait", title: "마스터가 다시 켜졌어요.", body: "", buttons: [] };

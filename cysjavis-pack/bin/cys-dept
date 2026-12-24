@@ -3196,8 +3196,8 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락. ★�
         except OSError:
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 잠시 뒤 자동으로 다시 시도합니다\n"); sys.exit(11)
     def _ulk(f): pass
-p,mkey,cwd,acctdir=sys.argv[1:5]; _pp,_ps=sys.argv[5:7]
-def _leftover(nm): return any(os.path.exists(x) for x in (_pp+nm, os.path.join(_ps+nm,"topology.json"), os.path.join(_ps+nm,"transcripts.db")))
+p,mkey,cwd,acctdir=sys.argv[1:5]; _pp,_ps=(sys.argv[5:7]+["",""])[:2]   # 접두 없음 = 건너뛰기 없음
+def _leftover(nm): return bool(_pp and _ps) and any(os.path.exists(x) for x in (_pp+nm, os.path.join(_ps+nm,"topology.json"), os.path.join(_ps+nm,"transcripts.db")))
 home=os.path.expanduser('~'); GRACE=float(os.environ.get("CYS_GRACE","25"))
 import subprocess
 def _sk_named(nm):  # RC-6: OS별 부서 소켓(bash dept_sock 규약 미러) — Windows named pipe·unix .sock

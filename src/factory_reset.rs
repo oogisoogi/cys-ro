@@ -3521,7 +3521,7 @@ mod tests {
             strip_cys_from_settings(&s, &cys_base).unwrap();
             serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&s).unwrap()).unwrap()["statusLine"].clone()
         };
-        for launcher in ["bash", "C:/Users/u/AppData/Local/cys/runtime/git/bin/bash.exe", "\"C:/Program Files/Git/bin/bash.exe\""] {
+        for launcher in ["bash", "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe", "\"C:/Program Files/Git/bin/bash.exe\""] {
             for (mine, quoted) in [
                 ("my-status", "my-status"),
                 ("env sh ~/status.sh", "'env sh ~/status.sh'"),

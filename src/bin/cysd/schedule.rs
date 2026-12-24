@@ -4874,6 +4874,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TICKET=cx-cysr-fix-f3-1224 — 두 예약을 데몬과 갱신 검사가 같은 파일에서 읽는다.
+    #[test]
+    fn cx_cysr_f3_department_bom_matches_update_facts() {
+        use cys::update::sched::{schedule_facts_for, schedule_files};
+        let dir = sched_dir("f3-bom");
+        let pack = dir.join("pack");
+        let dept = dir.join("pack-dept-a");
+        let now = chrono::Local::now();
+        for (folder, prefix, id, bulk) in [(&pack, "", "hq", false), (&dept, "\u{feff}", "dept", true)] {
+            std::fs::create_dir_all(folder).unwrap();
+            let job = serde_json::json!({"id":id,"action":"push","at":now.timestamp()+600,
+                                         "text":"hello","bulk":bulk,"publish":!bulk});
+            let body = format!("{prefix}{}", serde_json::json!({"jobs":[job]}));
+            let path = folder.join("schedule.json");
+            std::fs::write(&path, &body).unwrap();
+            let jobs = load_jobs_at(&path, LoadMode::HotReload);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, id);
+            assert_eq!((jobs[0].bulk, jobs[0].publish), (Some(bulk), Some(!bulk)));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+        let files = schedule_files(&pack);
+        assert_eq!(files.len(), 2);
+        for relax in [true, false] {
+            let facts = schedule_facts_for(&files, now, relax).unwrap();
+            assert!(facts.bulk_within_48h && facts.publish_within_48h && facts.nonbulk_within_60m);
+            assert_eq!(facts.unflagged_jobs, 0);
+        }
+        std::fs::write(&files[1], "\u{feff}\u{feff}{\"jobs\":[]}").unwrap();
+        assert_eq!(schedule_facts_for(&files, now, true), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// TICKET=cx-cysr-fix-b3-1224 — 수리보다 먼저 읽어도 예약과 값 안의 BOM 을 지킨다.
     #[test]
     fn cx_cysr_b3_hot_reload_keeps_bom_crlf_job() {

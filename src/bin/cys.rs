@@ -22468,20 +22468,7 @@ fn verify_todo_counted(path: &std::path::Path, scope: &str) -> Result<(), String
     Ok(())
 }
 
-/// cwd가 **"아무도 말해 주지 않은 값"(홈·빈 값)** 인가 — 순수 함수(진리표 테스트 가능).
-///
-/// ★왜 필요한가(2R codex #2): `restore --cwd`는 저장 엔트리의 cwd를 **전부** 이겼다. 그래서
-/// 홈에 굳은 좌석 하나를 고치려고 override를 실으면, 자기 워크트리에 제대로 사는 다른 죽은
-/// 좌석까지 master 폴더로 **이주**했다. 이 술어가 "고쳐야 할 값"과 "지켜야 할 값"을 가른다.
-/// 팩 쪽 같은 술어 = `javis_phoenix.py::home_like` (두 곳이 같은 규칙을 말해야 한다).
-fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
-    let norm = |p: &str| {
-        let t = p.trim().trim_end_matches(['/', '\\']);
-        if cfg!(windows) { t.to_ascii_lowercase().replace('\\', "/") } else { t.to_string() }
-    };
-    let c = norm(cwd);
-    c.is_empty() || c == norm(home)
-}
+use cys::is_home_like_cwd;
 
 /// **항목별** restore cwd 선택 — 순수 함수(진리표 테스트 가능 · `exists` 주입).
 ///
@@ -29376,6 +29363,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             };
             // (4b) saved entry의 session_id를 꺼내 정확한 세션 재개(없으면 fallback)
             let sess = entry["session_id"].as_str().map(String::from);
+            // 옛 홈 좌석의 데몬 기본값은 대화 확인용이다. 새 좌석의 계정 지정은 계속 데몬에 맡긴다.
+            let daemon_default = entry[cys::DAEMON_DEFAULT_CONFIG_DIR].as_str()
+                .filter(|_| restore_home_session(agent, !no_resume, sess.as_deref()).is_some());
+            let account = cfg.as_deref().or(daemon_default);
             // ★D-mac-2: 그 대화를 이미 다른 좌석이 잇고 있으면 이 좌석은 이어 붙이지 않는다(resume 끔 —
             //   `--continue` 폴백도 같은 폴더의 최신 대화를 집어 같은 사고를 내므로 함께 끈다).
             // ★2판 ②④(codex 1R): claim = 기동 직전(여기 = in-seat·fresh 두 기동 모두 이 아래) · 프로세스 내 집합 +
@@ -29386,7 +29377,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             let claim_only_busy = std::cell::RefCell::new(std::collections::HashSet::new());
             // ★seatkeep-t1(codex 6R): `--no-resume` = 저장 대화를 잇지 않는다 → 그 대화의 임대를 잡지 않는다(종전 claim 경로).
             let (sess, resume_dup, claim) = match restore_lease_pick(role, if no_resume { None } else { sess.as_deref() }, &busy_sessions,
-                                                                     empty_seats.get(role).map(|x| x.0), cfg.as_deref(),
+                                                                     empty_seats.get(role).map(|x| x.0), account,
                                                                      claim_dir.as_deref()) {
                 LeasePick::Off => restore_claim_for_launch(
                     sess,
@@ -29424,10 +29415,15 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 &|p| std::path::Path::new(p).is_dir(),
                 |saved| {
                     let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
-                    // 옛 기록은 좌석을 만든 뒤에야 데몬 계정을 안다. 호출자의 홈 대화로 --cwd 를 막지 않는다.
-                    let Some(account) = cfg.as_deref() else { return false };
-                    let project = claude_project_dir(Some(account), saved);
-                    home_pinned = std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                    // 구 데몬이 계정을 주지 않았으면 호출자의 홈 대화로 --cwd 를 막지 않는다.
+                    let Some(account) = account else { return false };
+                    let has_session = |dir: &str| {
+                        let project = claude_project_dir(Some(account), dir);
+                        std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                    };
+                    // 계정 기록이 없고 지정 폴더에도 같은 번호가 있으면 종전처럼 지정 폴더를 쓴다.
+                    home_pinned = (cfg.is_some() || !cwd.as_deref().map(str::trim).is_some_and(has_session))
+                        && has_session(saved)
                         && load_agent_spec(agent).is_ok_and(|spec| {
                             spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
                         });
@@ -29446,12 +29442,19 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
                 let safe = cfg!(unix) || env_injected;
+                // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 새로 확인한 기본 계정과 다르면 fresh 로 간다.
+                let same_account = cfg!(unix) || !resume || daemon_default.is_none_or(|dir| {
+                    live_entries.iter().any(|e| {
+                        e["surface_id"].as_u64() == Some(sid)
+                            && e["claude_config_dir"].as_str().is_some_and(|p| pin_path_key(p, true) == pin_path_key(dir, true))
+                    })
+                });
                 // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
                 let same_dir = !home_pinned
                     || live_entries
                         .iter()
                         .any(|e| e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str() == target_cwd.as_deref());
-                (safe && same_dir).then_some(sid)
+                (safe && same_account && same_dir).then_some(sid)
             });
             if let Some(sid) = in_seat {
                 // ★(v111-restore ②) **겹치는 복원 경로의 중복 주입 차단**. 복원 경로는 설계상
@@ -29469,6 +29472,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
+                let cfg = if resume { account } else { cfg.as_deref() }.map(String::from);
                 let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
                 restore_print_launch_returned(role, Some(sid));
                 let verdict = match verdict {
@@ -61383,6 +61387,54 @@ mod b360_tests {
     // FIX-SPEC-R2-REVISE area R (census S62 22014-22061, B26-B28) with the dept head's decisions: kept panes are RECORD
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
+
+    /// TICKET=cx-cysr-fix-f3-1224 — 옛 줄에 데몬이 덧붙인 기본 계정. 생성 때는 여전히 데몬이 정한다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_f3_restore_legacy_home_uses_daemon_default() {
+        // 호출자와 같은 계정의 홈만 · 다른 계정의 작업 폴더만 · 같은 계정 양쪽에 같은 번호.
+        for layout in ["home", "work", "both"] {
+            let pack = R2cPack::new();
+            let home = pack.dir.join("home");
+            let work = pack.dir.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let project = home.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            let cfg = if layout == "work" { home.join("other") } else { home.clone() };
+            if layout != "home" {
+                let project = cfg.join("projects").join(cys::claude_project_component(work.to_str().unwrap()));
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            }
+            let saved = json!([{"role":"worker","agent":"claude","session_id":"f3-session","cwd":home,
+                                "daemon_default_config_dir":cfg}]);
+            let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"saved":saved,"saved_unreadable":false,"live":[],"tombstones":["gone"]})),
+                "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+                "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":cfg})),
+                "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+                "surface.send_text" => r2c_reply(&journal_err()),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            envs.extend([
+                ("HOME", home.clone().into_os_string()),
+                ("CYS_ACCOUNT_DIR", home.clone().into_os_string()),
+                ("CLAUDE_CONFIG_DIR", home.clone().into_os_string()),
+                (cys::session_lease::KNOB, "off".into()),
+                ("CYS_B360_CLI_ARGS", json!(["cys", "restore", "--cwd", work]).to_string().into()),
+            ]);
+            let (_, out, err) = r2c_child("cli", &daemon, &envs);
+            let calls = daemon.calls();
+            let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+            let launch = calls.iter().find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+                .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+            assert_eq!(create.1["cwd"], if layout == "home" { json!(home) } else { json!(work) });
+            assert!(create.1["claude_config_dir"].is_null());
+            assert!(launch.1["text"].as_str().unwrap().contains("--resume f3-session"), "{launch:?}");
+        }
+    }
 
     /// TICKET=cx-cysr-fix-b3-1224 — 호출자의 홈과 데몬의 작업 폴더에만 같은 번호의 대화가 있다.
     #[cfg(unix)]

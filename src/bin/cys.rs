@@ -22661,7 +22661,7 @@ fn run_launch_agent(role: &str, agent: &str, cwd: Option<String>) -> i32 {
 /// ★조각 1: `--resume-saved` 가 믿을 수 있는 저장 목록(node-recover 와 같은 판정). 모르거나 핀이 충돌하면 Err = rc 93.
 fn resume_saved_lookup(role: &str) -> Result<Value, String> {
     let topo = request("system.topology", json!({})).map_err(|e| format!("저장 목록 조회 실패: {e}"))?;
-    let pins = recover_saved_pins(&topo, role)?;
+    let pins = recover_saved_pins(&topo, role, cfg!(windows))?;
     if saved_pins_conflict(&pins, cfg!(windows)) {
         return Err(SAVED_PIN_CONFLICT.into());
     }
@@ -23070,6 +23070,10 @@ fn run_launch_agent_opts(
             let sid = created.expect("guarded above");
             eprintln!("error: {e}");
             if is_launch_write_err(&e) {
+                // Return·폴더 승인 거절에도 같은 태그가 붙는다. 기동 글 자체가 수락되기 전만 푼다.
+                if restore && !lease_launch_sent(sid) && !launch_sent_fresh(sid) {
+                    restore_inject_mark_release(sid);
+                }
                 // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
                 eprintln!(
                     "[launch-agent] {} kept: the writer journal refused the launch command (zero bytes) — no agent was \
@@ -28429,7 +28433,7 @@ fn recover_pin_session(entry: &Value) -> Option<&str> {
 }
 
 /// 이 역할의 저장 항목 중 세션이 있는 것(묘비 역할 = 없음). 저장 목록 칸이 없으면 응답을 믿을 수 없다.
-fn recover_saved_pins<'a>(topo: &'a Value, role: &str) -> Result<Vec<&'a Value>, String> {
+fn recover_saved_pins<'a>(topo: &'a Value, role: &str, windows: bool) -> Result<Vec<&'a Value>, String> {
     // 데몬이 파일을 못 읽어 준 빈 목록은 「핀 없음」이 아니다(표시 없는 옛 데몬 응답은 지금처럼 목록을 그대로 믿는다).
     if topo["saved_unreadable"].as_bool() == Some(true) {
         return Err("데몬이 저장 목록을 읽지 못했다".into());
@@ -28439,10 +28443,24 @@ fn recover_saved_pins<'a>(topo: &'a Value, role: &str) -> Result<Vec<&'a Value>,
     if tombstoned {
         return Ok(Vec::new());
     }
-    Ok(saved
-        .iter()
-        .filter(|e| e["role"].as_str() == Some(role) && recover_pin_session(e).is_some())
-        .collect())
+    let rows = saved.iter().filter(|e| e["role"].as_str() == Some(role));
+    let pins: Vec<_> = rows.clone().filter(|e| recover_pin_session(e).is_some()).collect();
+    // restore 가 먼저 띄울 번호 없는 줄과 이을 핀이 어긋나면 뒷줄의 계정으로 조용히 바꾸지 않는다.
+    if let Some(pin) = pins.first() {
+        let cwd = |e: &Value| e["cwd"].as_str().filter(|p| !p.trim().is_empty()).map(|p| pin_path_key(p, windows));
+        let profile = |e: &Value| cys::restore_config_dir(e).ok().flatten()
+            .filter(|p| !p.trim().is_empty()).map(|p| pin_path_key(&p, windows));
+        for row in rows.take_while(|e| recover_pin_session(e).is_none()) {
+            let Some(agent) = row["agent"].as_str().filter(|a| !a.trim().is_empty()) else { continue };
+            if pin["agent"].as_str() != Some(agent)
+                || cwd(row).is_some_and(|p| cwd(pin).as_ref() != Some(&p))
+                || profile(row).is_some_and(|p| profile(pin).as_ref() != Some(&p))
+            {
+                return Err(format!("{SAVED_PIN_CONFLICT} — `cys status`로 좌석을 확인하고 원래 계정·폴더에서 대화를 직접 재개해 등록하세요"));
+            }
+        }
+    }
+    Ok(pins)
 }
 
 const SAVED_PIN_CONFLICT: &str = "이 역할의 저장 항목이 서로 다르다(세션·작업 폴더·프로필·agent)";
@@ -28474,7 +28492,7 @@ fn saved_pins_conflict(pins: &[&Value], windows: bool) -> bool {
 /// 핀이 걸려 있는가(또는 모르는가) — 그렇다면 이 뒤의 어떤 실패도 rc 1 로 나가면 안 된다.
 fn recover_pin_at_stake(topo: &Result<Value, String>, role: &str) -> bool {
     match topo {
-        Ok(t) => !recover_saved_pins(t, role).is_ok_and(|pins| pins.is_empty()),
+        Ok(t) => !recover_saved_pins(t, role, cfg!(windows)).is_ok_and(|pins| pins.is_empty()),
         Err(_) => true,
     }
 }
@@ -28494,7 +28512,7 @@ fn recover_pin_verdict(
         Ok(t) => t,
         Err(e) => return RecoverPin::Held(format!("저장 목록 조회 실패: {e}")),
     };
-    let pins = match recover_saved_pins(topo, role) {
+    let pins = match recover_saved_pins(topo, role, windows) {
         Ok(p) => p,
         Err(why) => return RecoverPin::Held(why),
     };
@@ -28555,7 +28573,7 @@ fn launch_pin_verdict(role: &str, agent: &str, caller_cwd: Option<&str>) -> Reco
     let saved_cwd = topo
         .as_ref()
         .ok()
-        .and_then(|t| recover_saved_pins(t, role).ok())
+        .and_then(|t| recover_saved_pins(t, role, cfg!(windows)).ok())
         .and_then(|pins| pins.first().and_then(|p| p["cwd"].as_str().map(String::from)))
         .filter(|c| std::path::Path::new(c).is_dir());
     let spec = load_agent_spec(agent).unwrap_or(Value::Null);
@@ -29603,8 +29621,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   may be running, so a fresh fallback would put a second agent on the role (and, for UNKNOWN, a
                     //   second directive). Keep the seat, like launch-agent's 90/91.
                     Err(e) if is_journal_refusal(&e) => {
-                        handled.insert(role.to_owned());
                         refused += 1;
+                        handled.insert(role.to_owned());
                         if is_launch_write_err(&e) {
                             restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
                         }
@@ -29618,8 +29636,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         continue;
                     }
                     Err(e) if is_write_outcome_unknown(&e) => {
-                        handled.insert(role.to_owned());
                         unknown += 1;
+                        handled.insert(role.to_owned());
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), true) } // ⑪: 결과 불명 = 풀지 않는다(새 대화 기동만 되돌림 · codex 1R C1)
                         // ★(B-360 R2 revise · minor) name the recovery: inspect first, re-inject only if it did not land
                         println!(
@@ -29772,6 +29790,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     for r in run.borrow().iter().flat_map(|run| &run.records) {
                         let what = match (r["write"].as_str(), r["outcome"].as_str()) {
                             (Some("launch"), Some("unknown")) => "기동 결과 미확정",
+                            (Some("launch"), Some("refused")) => "기동 입력 거절",
                             (Some("directive"), Some("unknown")) => "지시문 결과 미확정",
                             (Some("directive"), Some("refused")) => "지시문 입력 거절",
                             _ => continue,
@@ -31734,27 +31753,35 @@ fn reinject_unknown_note(sid: u64, role: &str, e: &str, pending: &std::path::Pat
     )
 }
 
+/// master 우선 안정 정렬은 같은 역할 안의 순서를 바꾸지 않는다. 표식이 없어도 첫 기동 대상 줄을 쓴다.
+/// agent 없는 구판 한 줄도 보존한다. 다른 대화의 표식을 빌리면 필요한 글이 빠진다.
+fn saved_reinject_markers(topo: &Value) -> std::collections::HashMap<String, ReinjectMarker> {
+    let mut first = std::collections::HashMap::<&str, &Value>::new();
+    let valid = |e: &Value| e["agent"].as_str().is_some_and(|a| !a.trim().is_empty()) && cys::restore_config_dir(e).is_ok();
+    for e in topo["saved"].as_array().into_iter().flatten() {
+        let Some(role) = e["role"].as_str() else { continue };
+        first.entry(role).and_modify(|row| {
+            if !valid(*row) && valid(e) {
+                *row = e;
+            }
+        }).or_insert(e);
+    }
+    first.into_iter().filter_map(|(role, row)| {
+        let m = &row["pack_reinject"];
+        Some((role.to_owned(), ReinjectMarker {
+            pack_version: m["pack_version"].as_str()?.to_owned(),
+            directive_hash: m["directive_hash"].as_str()?.to_owned(),
+        }))
+    }).collect()
+}
+
 /// 살아있는 노드에 무중단 reinject(§7-②) — control.dashboard(state)·system.topology(마커)를 읽어
 /// reinject_decision으로 판정, Inject만 디렉티브 주입 후 reinject.mark RPC로 기록(P3).
 /// ★라이브 데몬 필요 — 실주입 검증은 P7. 여기선 결정 로직 배선만(베스트에포트).
 fn run_pack_reinject(new_version: &str) -> Result<ReinjectReport, String> {
     // 마커(role → ReinjectMarker)는 system.topology.saved가 노출(P3가 pack_reinject 영속).
     let topo = request("system.topology", json!({}))?;
-    let mut markers: std::collections::HashMap<String, ReinjectMarker> = std::collections::HashMap::new();
-    if let Some(saved) = topo["saved"].as_array() {
-        for e in saved {
-            if let (Some(role), Some(pr)) = (e["role"].as_str(), e.get("pack_reinject")) {
-                if let (Some(pv), Some(dh)) =
-                    (pr["pack_version"].as_str(), pr["directive_hash"].as_str())
-                {
-                    markers.insert(
-                        role.to_string(),
-                        ReinjectMarker { pack_version: pv.to_string(), directive_hash: dh.to_string() },
-                    );
-                }
-            }
-        }
-    }
+    let markers = saved_reinject_markers(&topo);
     // 라이브 노드 상태: control.dashboard(fleet[].state=derive_node_state·idle_secs).
     let dash = request("control.dashboard", json!({}))?;
     let fleet = dash["fleet"].as_array().cloned().unwrap_or_default();
@@ -32144,25 +32171,7 @@ fn consume_reinject_pending(base: &std::path::Path) -> Result<PendingConsumeRepo
     }
     // 라이브 토폴로지(마커)·플릿(상태) — 데몬 필요. 미가동이면 ?로 Err 전파(graceful 스킵·pending 보존).
     let topo = request("system.topology", json!({}))?;
-    let mut markers: std::collections::HashMap<String, ReinjectMarker> =
-        std::collections::HashMap::new();
-    if let Some(saved) = topo["saved"].as_array() {
-        for e in saved {
-            if let (Some(role), Some(pr)) = (e["role"].as_str(), e.get("pack_reinject")) {
-                if let (Some(pv), Some(dh)) =
-                    (pr["pack_version"].as_str(), pr["directive_hash"].as_str())
-                {
-                    markers.insert(
-                        role.to_string(),
-                        ReinjectMarker {
-                            pack_version: pv.to_string(),
-                            directive_hash: dh.to_string(),
-                        },
-                    );
-                }
-            }
-        }
-    }
+    let markers = saved_reinject_markers(&topo);
     let dash = request("control.dashboard", json!({}))?;
     let fleet = dash["fleet"].as_array().cloned().unwrap_or_default();
     let here = PendingHere::measure();
@@ -62182,6 +62191,89 @@ mod b360_tests {
         for role in ["worker", "cso"] {
             assert!(tail.lines().any(|l| l == format!("· {role}: 지시문 입력 완료")), "{out}");
         }
+    }
+
+    // TICKET=cx-cysr-fix-m5-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_reinject_uses_first_saved_marker() {
+        let mut counts = Vec::new();
+        for pending in [false, true] {
+            for (first, last) in [(None, "9.9.9"), (Some("1.0.0"), "9.9.9"), (Some("9.9.9"), "1.0.0")] {
+                let pack = R2cPack::new();
+                let row = |id: &str, ver: Option<&str>| {
+                    let mut e = json!({"role": "worker", "agent": "claude", "session_id": id});
+                    if let Some(v) = ver {
+                        e["pack_reinject"] = json!({"pack_version": v, "directive_hash": "old"});
+                    }
+                    e
+                };
+                let saved = json!([row("one", first), row("two", Some(last))]);
+                let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                    "system.topology" => r2c_ok(json!({"saved": saved})),
+                    "control.dashboard" => r2c_ok(json!({"fleet": [
+                        {"surface_id": 7, "role": "worker", "state": "idle", "idle_secs": 60, "agent_status": "idle"}]})),
+                    "surface.list" => r2c_ok(json!({"surfaces": [{"surface_id": 7, "surface_ref": "surface:7", "role": "worker", "exited": false}]})),
+                    "surface.read_text" => r2c_ok(json!({"text": ""})),
+                    "surface.send_text" => r2c_reply(&journal_err()),
+                    _ => r2c_ok(json!({})),
+                });
+                r2c_in_env(&daemon, &pack, || {
+                    let _home = R2cEnv::set(vec![("HOME", pack.dir.clone().into_os_string())]);
+                    if pending {
+                        persist_reinject_pending(&pack.dir, "9.9.9", &[(7, "worker".into())]).unwrap();
+                        consume_reinject_pending(&pack.dir).unwrap();
+                    } else {
+                        run_pack_reinject("9.9.9").unwrap();
+                    }
+                });
+                counts.push(r2c_count(&daemon.calls(), "surface.send_text"));
+            }
+        }
+        assert_eq!(counts, [1, 1, 0, 1, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_fresh_zero_bytes_releases_only_launch_mark() {
+        let ok = r2c_ok(json!({}));
+        let refused = r2c_reply(&journal_err());
+        for (launch, directive, want, released) in [
+            (ok.clone(), refused.clone(), 90, false),
+            (r2c_reply(&pending_err()), ok.clone(), 91, false),
+            (refused, ok, 90, true),
+        ] {
+            let (rc, out, err, _, _) = r2r_restore(vec![("worker", R2rMode::Fresh { sid: 9, launch, directive })]);
+            assert_eq!(rc, want, "{out}");
+            // 소유 토큰 대조와 파일 삭제가 모두 성공해야 나오는 줄이다.
+            assert_eq!(err.contains("surface:9 의 복원 1회 표식을 풀었다"), released, "{err}");
+            assert_eq!(out.contains("· worker: 기동 입력 거절 surface:9"), released, "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_blank_session_must_not_hide_conflicting_account() {
+        let w = P1World::new();
+        let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = R2cEnv::set(vec![("HOME", w.pack.dir.clone().into_os_string())]);
+        let verdict = |leading: Value| {
+            let topo = Ok(json!({"saved": [leading, w.pin()]}));
+            recover_pin_verdict(&topo, "worker", 7, "claude", Some(&w.cwd), &json!({"resume_arg": "--resume {session_id}"}), false)
+        };
+        let mut blank = w.pin();
+        blank["session_id"] = Value::Null;
+        for (key, value) in [
+            ("claude_config_dir", json!(w.second_profile())),
+            ("agent", json!("codex")),
+            ("cwd", json!(w.pack.dir)),
+        ] {
+            let mut other = blank.clone();
+            other[key] = value;
+            assert!(matches!(verdict(other), RecoverPin::Held(why) if why.contains(SAVED_PIN_CONFLICT) && why.contains("확인")), "{key}");
+        }
+        blank["claude_config_dir"] = Value::Null;
+        assert!(matches!(verdict(blank), RecoverPin::Resume { .. }));
     }
 
     // TICKET=cx-cysr-fix-k1-1225

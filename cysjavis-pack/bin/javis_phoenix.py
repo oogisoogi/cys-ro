@@ -1454,10 +1454,23 @@ def _newest_snapshot(socket):
     return None, None
 
 
+def _roster_rows(rows):
+    """같은 역할 안의 순서는 master 우선 안정 정렬로도 그대로다. 세대 간 병합 전에 한 줄만 고른다."""
+    first = {}
+    for row in rows:
+        role = row.get("role")
+        if role and not _is_ephemeral_role(role, row):
+            if role in first:
+                old = _roster_observation(None, first[role])
+                row = _roster_observation(old, row, same_source=True)
+            first[role] = row
+    return first
+
+
 def _snapshot_roster_entries(socket):
     """직전 세대 스냅샷(javis_state_snapshot)의 topology.json 로스터 — §12가 실증한 안전망."""
     t = _newest_snapshot(socket)[1] or {}
-    return {e["role"]: e for e in t.get("entries") or [] if e.get("role")}
+    return _roster_rows(t.get("entries") or [])
 
 
 def _snapshot_tombstones(socket):
@@ -1841,7 +1854,7 @@ def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
     return f  # 못 잡아도 핸들 보유(fail-open·무한 블록 금지)
 
 
-def _roster_observation(old, row):
+def _roster_observation(old, row, same_source=False):
     """등록 전 빈 줄은 앞 줄 통째로 보존한다. 다른 대화의 번호·폴더·계정을 칸별로 섞지 않는다."""
     before = row.get("resuming")  # cysd row_to_resume — 실제 관측(topology)은 고치지 않는다.
     if isinstance(before, dict) and before.get("role") == row.get("role"):
@@ -1856,6 +1869,14 @@ def _roster_observation(old, row):
     agent = value(row, "agent")
     if not agent:
         return old
+    if same_source:
+        # 데몬 prefer_pinned_rows: 같은 계정·프로그램이면 빈 번호 대신 번호 있는 줄을 먼저 준다.
+        def account(e):
+            return value(e, "seat_profile") or value(e, "claude_config_dir")
+        prefer = (not value(old, "session_id") and value(row, "session_id")
+                  and (not account(old) or account(old) == account(row))
+                  and all(not value(old, k) or old[k] == row.get(k) for k in ("agent", "config_dir_authority")))
+        return row if prefer or _restore_config_dir(old)[1] else old
     # 명시된 다른 agent·대화·프로필 또는 새 계정 거부를 옛 줄로 덮지 않는다.
     if any(value(row, k) and row[k] != old.get(k)
            for k in ("agent", "session_id", "seat_profile", "claude_config_dir")):
@@ -1966,9 +1987,8 @@ def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
             continue
         if not _is_ephemeral_role(role, e):
             roster[role] = _roster_observation(roster.get(role), e)
-    for e in topo.get("entries", []):
-        if e.get("role") and not _is_ephemeral_role(e["role"], e):
-            roster[e["role"]] = _roster_observation(roster.get(e["role"]), e)
+    for role, e in _roster_rows(topo.get("entries", [])).items():
+        roster[role] = _roster_observation(roster.get(role), e)
     # ★Phase 7: 라이브 role 직접 병합 — claim-role 즉시 자동 등재(topology 영속 지연/침식 무관).
     for role, _surfs in live_role_surfaces(socket).items():
         if role and role != "-" and not _is_ephemeral_role(role):
@@ -2845,7 +2865,7 @@ _RESTORE_ROLE_LINE_RE = re.compile(r"^(?:\[restore\] )?· (\S+): (.+)$", re.M)
 def restore_role_lines(text):
     """★(1.1.18 · TICKET=cysr-1118u-debug) `cys restore` stdout+stderr 전량 → {역할: [그 역할의 「· 역할: …」 줄 원문, …]}(순수 · 관측 전용).
     stdout 줄 + stderr 의 `[restore] · 역할: 기동 실패 rc=N`(cys.rs 가 판정 입력 밖으로 낸 rc) 둘 다. 저널 `out` 은 800자로 잘려 뒤쪽 역할의
-    줄이 빠진다 — 부활 미달 사유(spawn_miss_reason)는 자르기 **전** 원문에서 뽑는다. 판정 입력(`out`·`_failed_now`)은 건드리지 않는다."""
+    줄이 빠진다 — 부활 미달 사유와 같은 역할의 후속 기동 증거는 자르기 **전** 원문에서 뽑는다."""
     found = {}
     for mm in _RESTORE_ROLE_LINE_RE.finditer(text or ""):
         found.setdefault(mm.group(1), []).append(mm.group(0).strip())
@@ -2872,6 +2892,10 @@ RESTORE_ALREADY_LIVE_MARK = "이미 가동 중 — 건너뜀"
 #   ⑶ (316 델타 7c) 회수 거절 전 좌석 내 재연결을 시도했다면 소진 뒤 강등 길을 남긴다(영구 보류 방지).
 #      계정·폴더가 달라 재연결 전에도 거절된다 — 이번 회차 그 역할의 Return 으로 가른다.
 RESTORE_RECLAIM_REFUSED_MARK = "기동 보류 · 회수 거절"
+
+
+def _reclaim_refused(lines):
+    return any(RESTORE_RECLAIM_REFUSED_MARK in line for line in lines)
 
 
 def restore_attempt_kind(role_lines, launch_line_damaged):
@@ -3143,7 +3167,7 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
 
         def _run(args):
             r = cys(*args, socket=socket, timeout=15)
-            return r.returncode, r.stdout or ""
+            return r.returncode, (r.stdout or "") + ((r.stderr or "") if r.returncode else "")   # 실패면 까닭도(승인 창 거절)
         if not cwd:
             cwd = (javis_awaken.surface_row(_run, surface=surface) or {}).get("cwd")
         if not cwd:
@@ -3365,7 +3389,12 @@ def spawn_in_seat_production(socket, include_master=False, cwd=None, units=None)
     budget, why = restore_spawn_timeout_s(units or 1)
     r = cys(*args, socket=socket, timeout=budget)
     log_restore_output(r)
-    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400], "timeout_s": budget, "timeout_why": why}
+    streams = "\n".join(getattr(r, k, "") or "" for k in ("stdout", "stderr", "stderr_raw"))
+    refused = [role for role, lines in restore_role_lines(streams).items() if _reclaim_refused(lines)]
+    result = {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400], "timeout_s": budget, "timeout_why": why}
+    if refused:
+        result["reclaim_refused"] = refused
+    return result
 
 
 def spawn_surrogate(socket, role, observed_sid, attempt=0, mode="resume"):
@@ -4287,6 +4316,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             #   ⓒ 좌석이 빈 셸(seat=="empty")이 아닌 좌석만 센다(ⓒ = 905 A2 의 빈 좌석 제외 조건 흡수 · 이 줄 단독 소유 = 906).
             #   agent_alive 는 데몬 관측 주기라 막 뜬 좌석이 잠깐 None 일 수 있다 — ⓐ를 통과한 역할만 짧게 재관측한다.
             _failed_now = set(re.findall(r"· (\S+): 기동 실패", res.get("out") or ""))
+            # 앞 줄 실패 뒤 같은 역할의 다음 줄이 기동된 경우만 다시 본다. stderr 의 rc 줄은 앞 실패의 사본이다.
+            _retry_seats = {}
+            for _r in _failed_now:
+                _last = next((x for x in reversed(_lines.get(_r, [])) if x.startswith("· ")), "")
+                _msg, _, _seat = _last.rpartition("(")
+                if _msg in ("· %s: %s" % (_r, RESTORE_LAUNCH_RETURNED_MARK), "· %s: %s" % (_r, RESTORE_FRESH_LAUNCH_MARK)):
+                    _retry_seats[_r] = _seat.rstrip(")")
             # ★seatkeep-t1: `cys restore` 가 대화 임대로 띄우지 않은 역할(작성자 살아 있음 rc92 · 판정 불가 rc93) —
             #   재시도·새 대화 폴백 대상이 아니다(살아 있는 작성자 옆에 새 대화를 세우면 같은 역할 둘 · 판정 불가는 사람 단계).
             for _r, _why in (res.get("lease_refused") if "lease_refused" in res else _lease_refusals(res.get("out") or "")):
@@ -4299,11 +4335,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 return (not s["exited"]) and s.get("agent_alive") is True and s.get("seat") != "empty"
             live2 = live_role_surfaces(socket)
             for _w in range(4):
-                if all(any(_revived_seat(s) for s in live2.get(r, []))
-                       for r in need if r not in _failed_now):
+                if all(any(_revived_seat(s) and (r not in _retry_seats or s.get("surface") == _retry_seats[r])
+                           for s in live2.get(r, [])) for r in need if r not in _failed_now or r in _retry_seats):
                     break
                 time.sleep(SPAWN_SETTLE)
                 live2 = live_role_surfaces(socket)
+            for _r, _ref in _retry_seats.items():
+                if any(s.get("surface") == _ref and _revived_seat(s) for s in live2.get(_r, [])):
+                    _failed_now.discard(_r)
             _units_view = live2
             still = []
             # ★(codex A-1R MAJOR 2 · A-3R MAJOR 2·3) 소진·건너뜀 상한으로 빠진 역할도 회차마다 **같은 관측 경로**로 본다(관측만 · 셈·재시도 없음) —
@@ -4327,6 +4366,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     log("★seatkeep-t1 %s: 대화 임대 거절(%s) → 복원 보류" % (role, session_lease_held[role]))
                     continue
                 alive = [] if role in _failed_now else [s for s in live2.get(role, []) if _revived_seat(s)]
+                if role in _retry_seats:
+                    alive = [s for s in alive if s.get("surface") == _retry_seats[role]]
                 if alive:
                     ref = alive[0]["surface"]
                     role_surface[role] = ref
@@ -4372,8 +4413,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     _rows = _lines.get(role, [])
                     _kind = restore_attempt_kind(_rows, res.get("launch_line_damaged"))
                     reclaim_zero.pop(role, None)
-                    (reclaim_last.add if any(RESTORE_RECLAIM_REFUSED_MARK in x for x in _rows) else reclaim_last.discard)(role)
-                    if _kind == "skipped" and any(RESTORE_RECLAIM_REFUSED_MARK in x for x in _rows):
+                    (reclaim_last.add if _reclaim_refused(_rows) else reclaim_last.discard)(role)
+                    if _kind == "skipped" and role in reclaim_last:
                         _seat = re.search(r"빈 좌석\((surface:\d+)\)", " ".join(_rows))
                         reclaim_zero[role] = _seat.group(1) if _seat else ""
                     elif _kind == "skipped" and not any(m in x for x in _rows for m in RESTORE_NOT_ATTEMPTED_MARKS):
@@ -4530,6 +4571,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             if _empties and not _batch_held:
                 _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _empties,
                                                 cwd=restore_cwd, units=len(need))
+                reclaim_last.update(_res.get("reclaim_refused", ()))  # 앞 회차의 거절도 보존한다
                 jevent(j, "*", "spawn", "in_seat_attempt",
                        "빈 좌석 재사용 시도 %s · %s" % (_empties, json.dumps(_res, ensure_ascii=False)))
                 # 채택 규칙: ⓐ빈 좌석이 점유로 바뀜(재사용) ⓑ시도 전에 없던 좌석이 점유로 떠 있음(cys restore 는

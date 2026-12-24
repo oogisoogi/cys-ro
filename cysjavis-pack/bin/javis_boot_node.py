@@ -1824,15 +1824,24 @@ def main():
     #   ★Return 은 이 런이 방금 띄운 새 프로세스에만(이전 대화 0 = 프롬프트 제안 원천 없음).
     #   입양 좌석은 이전 대화가 있을 수 있어 아래 종전 흐름(queued 주입·ack)에 맡긴다.
     if launched_at is not None and _awaken is not None:
+        class SeatChanged(Exception):
+            pass
+
         def _aw_run(args):
-            rc, out, _ = run(["cys"] + list(args), timeout=12)
-            return rc, out
+            # 직접 Return 과 거절 뒤 queued Return 모두 보내기 직전에 확인한다.
+            if args[0] == "send-key" and same_seat({}, t0 + a.timeout) is False:
+                raise SeatChanged
+            rc, out, err = run(["cys"] + list(args), timeout=12)
+            return rc, out + (err if rc else "")   # 실패면 까닭도 — 승인 창 거절을 읽어 되풀이하지 않는다(javis_awaken.default_runner 와 같게)
         srow = _awaken.surface_row(_aw_run, surface=surface) or {}
         aw_cwd = srow.get("cwd") or a.cwd
         if aw_cwd:
-            awaken.update(_awaken.ensure_awake(
-                a.role, surface, aw_cwd, launched_at, _aw_run, pid=row.get("pid"),
-                may_return=True, socket=os.environ.get("CYS_SOCKET")))
+            try:
+                awaken.update(_awaken.ensure_awake(
+                    a.role, surface, aw_cwd, launched_at, _aw_run, pid=row.get("pid"),
+                    may_return=True, socket=os.environ.get("CYS_SOCKET")))
+            except SeatChanged:
+                return verified("seat_changed")
             emit("awaken", _awaken.describe(awaken))
         else:
             emit("awaken", "좌석 cwd 해석 불가 — 각성 보장 루프 생략")

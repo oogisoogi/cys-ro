@@ -134,6 +134,7 @@ export function limitTitle(rows: readonly RateRow[], nowSecs: number): string | 
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화(${d > 0 ? `${d}일 ${h}시간` : `${h}시간 ${m}분`} 남음)${staleNote(top)}`;
 }
 
+const WAITING_LINE = "자료 기다리는 중";
 /** (TICKET=cysr-1125-winpriv-1224) 상황판 한도 한 줄 — 값이 있으면 종전 그대로(limitLine · limitTitle · limitPct · limitStale).
  *  값이 하나도 없는데 쓰는 claude 계정이 상태줄 값을 기다리는 중이면(맥 밖 · 다시 켠 직후) 줄을 숨기지 않고 그렇게 말한다.
  *  ★로그인과는 다른 일이다 — 「로그인 필요」 는 좌석 화면의 글(health.alert)에서만 온다. */
@@ -142,7 +143,7 @@ export function limitOrWaiting(accounts: readonly AccountLike[] | null | undefin
   const line = limitLine(rows, nowSecs);
   if (line !== null) return { line, title: limitTitle(rows, nowSecs) ?? line, pct: limitPct(rows), stale: limitStale(rows) };
   const waiting = (accounts ?? []).some((a) => a?.source_error === NO_SOURCE_CODE && a.in_use !== false && !a.rate?.length && !a.scoped?.length);
-  return waiting ? { line: "자료 기다리는 중", title: "사용량 숫자가 아직 들어오지 않았어요 — 이 컴퓨터에서는 클로드가 한 번 답한 뒤에 들어옵니다", pct: null, stale: true } : null;
+  return waiting ? { line: WAITING_LINE, title: "사용량 숫자가 아직 들어오지 않았어요 — 이 컴퓨터에서는 클로드가 한 번 답한 뒤에 들어옵니다", pct: null, stale: true } : null;
 }
 
 /** (TICKET=cysr-1118-ui ②) 계정별 한도 줄 하나 — 이름(폴더 라벨·별명 · 이메일 0) · 7d % · 짧은 줄 · 전문(툴팁). */
@@ -283,6 +284,12 @@ export function waitingAccounts(accounts: readonly AccountLike[] | null | undefi
       if (barred.includes(key)) return { key, master, name, plan, note: "", title: title.slice(0, title.lastIndexOf("\n")) };
       return { key, master, name, plan, note: err?.text ?? WAITING_NOTE, title };
     });
+}
+
+/** (1.1.25 합침 · master#d11b0c7c) 같은 말을 두 번 하지 않는다 — 기다리는 계정의 이름 줄(waitingAccounts · 말이 붙은 줄)이 나오면 「자료 기다리는 중」 은 뺀다.
+ *  진짜 한도 값은 이름 줄이 나와도 그대로다 · 이름 줄이 없으면 「자료 기다리는 중」 도 그대로다. */
+export function limitBesideWaiting<T extends { line: string }>(lim: T | null, waiting: readonly WaitingAcct[]): T | null {
+  return lim?.line === WAITING_LINE && waiting.some((w) => w.note) ? null : lim;
 }
 
 /** (TICKET=cysr-1118u-chat ①) 대화 화면 머리의 한도 줄 — 작업 화면 상황판(paintBoard)과 **같은 판정**:

@@ -3,7 +3,7 @@
 //   상황판의 계정·사용량 칸이 통째로 없었다. 원인 = 상황판은 7일 값이 있는 계정만 그린다(accountLimitRows · limitLine null).
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { accountLimitRows, paintBoard, waitingAccounts, WAITING_NOTE } from "./statusboard";
+import { accountLimitRows, limitBesideWaiting, limitOrWaiting, paintBoard, waitingAccounts, WAITING_NOTE } from "./statusboard";
 
 const now = 1_798_065_000;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -115,4 +115,20 @@ describe("글", () => {
 test("main.ts 가 상황판에 넘긴다", () => {
   const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
   expect(src).toContain("waiting: waitingAccounts(accountsCache, nowSecs, masterKey), accounts: accountLimitRows(accountsCache, nowSecs, masterKey), calm });");
+});
+
+test("이름 줄이 나오면 「자료 기다리는 중」 을 겹쳐 말하지 않고, 이름 줄이 없으면 그 말이 그대로 나온다(1.1.25 합침)", () => {
+  const text = (l: unknown[]) => {
+    const lim = limitBesideWaiting(limitOrWaiting(l as never, now), waitingAccounts(l as never, now));
+    return draw(l, { limit: lim?.line ?? null, limitTitle: lim?.title, limitPct: lim?.pct, limitStale: lim?.stale }).textContent;
+  };
+  const says = (l: unknown[]) => ["자료 기다리는 중", WAITING_NOTE, "40%"].filter((x) => text(l).includes(x));
+  expect(says([acct("a1")])).toEqual([WAITING_NOTE]);
+  expect(says([acct("a1", { in_use: undefined, current_profiles: [] })])).toEqual(["자료 기다리는 중"]); // 지금 쓰는 계정인지 모름 = 이름 줄 없음
+  expect(says([seen("a1"), acct("a2")])).toEqual([WAITING_NOTE, "40%"]); // 다른 계정의 진짜 값은 그대로
+});
+
+test("main.ts 가 그 판정을 거쳐 넘긴다", () => {
+  const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+  expect(src).toContain("limit: limitBesideWaiting(lim, waitingAccounts(accountsCache, nowSecs, masterKey))?.line ?? null,");
 });

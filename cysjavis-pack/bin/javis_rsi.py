@@ -1038,8 +1038,10 @@ def cmd_checkpoint(a):
         attempts, prev, damaged, unreadable, budget_bad = _next_attempt(state, a.round)
         flat = _as_int(prev.get("flat_streak"), 0)
         stop_reason = rsi_stop_reason(attempts, flat, rsi_max_rounds(), rsi_ceiling_flats())
+        # 저장소 밖의 점수 기록은 앞서 잡아 둔 복구 기준점을 지우지 않는다.
+        keep = prev if not head and prev.get("checkpoint_sha") else {"checkpoint_sha": head, "ref": ref}
         rec = {
-            "round": a.round, "checkpoint_sha": head, "ref": ref,
+            "round": a.round, "checkpoint_sha": keep["checkpoint_sha"], "ref": keep.get("ref") or "",
             "baseline_score": a.score, "started_at": ts, "note": a.note or "",
             "progress": [], "attempts": attempts, "flat_streak": flat,
             "stop_reason": stop_reason,

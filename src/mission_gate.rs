@@ -2267,7 +2267,8 @@ pub fn carry_hold_wanted(prompt: &str) -> bool {
             continue;
         }
         let t = strip(&c);
-        if t.is_empty() || is_ack_clause(&t) {
+        // 「대기」·「잠깐」 은 임무는 아니지만 맞장구도 아니다 — 멈추라는 말이므로 재시작 때 앞 임무를 이어받지 않게 표지를 세운다.
+        if t.is_empty() || (is_ack_clause(&t) && !matches!(t.as_str(), "대기" | "잠깐")) {
             continue;
         }
         kept.push(t);
@@ -3729,6 +3730,7 @@ mod win_resume_a2_tests {
     fn a2_n5_carry_hold_table() {
         for (p, want) in [
             ("그만", true), ("그만.", true), ("멈춰!", true), ("중지", true), ("1", true), ("A", true), ("그만 !", true),
+            ("대기!", true), ("대기", true), ("잠깐.", true), ("잠깐만요 이것부터", false),
             ("응", false), ("응.", false), ("네!", false), ("ㅇㅋ~", false), ("ok.", false),
             ("그만할까?", false), ("멈출까?", false), ("그만해", false), ("릴리스 게이트를 통과시켜라", false), ("", false),
             ("너는 마스터다.", false), ("너는 마스터다. 그만", true),

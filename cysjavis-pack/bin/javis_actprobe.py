@@ -191,7 +191,9 @@ def _analyze_screen(text):
     rules = [i for i, line in enumerate(lines) if _RULE_RE.fullmatch(line)]
     framed = None
     if len(rules) >= 2:
-        start, end = rules[-2:]
+        end = rules[-1]
+        # 붙여넣은 글 속의 --- 를 테두리로 읽지 않게 아래 테두리와 같은 모양의 가장 가까운 줄을 위 테두리로 쓴다.
+        start = next((i for i in reversed(rules[:-1]) if lines[i].strip() == lines[end].strip()), rules[-2])
         caret = _BARE_CARET_RE.match(lines[start + 1])
         if caret:
             framed = start + 1
@@ -211,6 +213,8 @@ def _analyze_screen(text):
             rest = rest[:-1].strip()
         if i == framed:
             return True, True, active
+        if framed is not None and i > framed and rest and not line.lstrip().startswith(">"):
+            return False, None, active  # 빈 입력칸 아래의 목록인지 입력 중인 글인지 가를 수 없다
         if bare and line.lstrip().startswith(">"):
             if quote is None:
                 quote = (True, not rest, active)

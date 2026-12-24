@@ -750,7 +750,7 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
     if not acquired:
         _WLOCK_DEGRADED.n = getattr(_WLOCK_DEGRADED, "n", 0) + 1   # 1124 fix2(F6): 무락 구간의 쓰기는 되풀이 0(아래 _write_json_atomic)
     try:
-        yield
+        yield acquired
     finally:
         if acquired:
             with contextlib.suppress(OSError):
@@ -954,6 +954,13 @@ def _checkout_conflict(task, holder):
     return EXIT_CONFLICT
 
 
+def _ownership_busy(task_id):
+    """소유권을 바꾸는 명령은 쓰기락 없이 진행하지 않는다 — 다른 호출이 방금 적은 담당자를 지운다."""
+    print(f"conflict(409): 다른 명령이 {task_id} 의 담당자를 바꾸는 중 — 아무것도 바꾸지 않았다. 잠시 뒤 한 번 더 실행하라.",
+          file=sys.stderr)
+    return EXIT_CONFLICT
+
+
 def _acquire_lock(task_id, owner_id, pid=None, task=None):
     """mkdir 원자성 기반 CAS. 반환: ('acquired'|'conflict'|'adopted', owner_dict|None)
 
@@ -985,7 +992,15 @@ def _acquire_lock(task_id, owner_id, pid=None, task=None):
     if _owner_conflict(task, holder, owner_id):
         return "conflict", holder
     if holder and holder.get("owner_id") == owner_id:
-        return "acquired", holder  # 자기 재진입(멱등)
+        # 자기 재진입(멱등). 살아 있는 pid 를 명시했으면 그것으로 고쳐 적는다 — 구판 기록(출처 모르는 pid)이
+        #   남으면 그 좌석이 죽은 뒤에도 아무도 이어받지 못한다.
+        if (owner_rec.get("pid_source") == "explicit" and _pid_alive(pid)
+                and (holder.get("pid"), holder.get("pid_source"), holder.get("host"))
+                != (pid, "explicit", owner_rec["host"])):
+            if not _write_owner(lock, owner_rec):
+                return "conflict", None
+            return "acquired", owner_rec
+        return "acquired", holder
     if holder is None:
         # owner.json 미기록: 방금 획득한 경쟁자의 "기록 창"일 수 있음 — grace 이내면 409
         try:
@@ -1153,7 +1168,9 @@ def cmd_checkout(a):
         print("verify-gate WARN: calibrated 강등 상태(demoted_at=%s — 조건 07② quick 상한 "
               "위반 반복) — 재캘리브레이션 전 신뢰 강등(비차단·재게이트 권고)"
               % _spec_b2.get("demoted_at"), file=sys.stderr)
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
+    with _wlock(a.id) as held:  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
+        if not held:
+            return _ownership_busy(a.id)
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
@@ -1205,7 +1222,9 @@ def cmd_release(a):
         return EXIT_USAGE
     # --force 도 확인한 소유권만 해제한다. 대기 중 재배정되면 새 락·장부·claim 모두 보존한다.
     owner, holder = task.get("owner"), _read_owner(a.id)
-    with _wlock(a.id):  # checkout 과 같은 쓰기락 안에서 소유권 해제부터 장부 갱신까지
+    with _wlock(a.id) as held:  # checkout 과 같은 쓰기락 안에서 소유권 해제부터 장부 갱신까지
+        if not held:
+            return _ownership_busy(a.id)
         task = _read_task(a.id)
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)

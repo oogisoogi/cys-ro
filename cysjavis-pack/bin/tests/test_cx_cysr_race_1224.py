@@ -215,15 +215,17 @@ class Task(Isolated):
 
         def take_after_unlock(*args, **kwargs):
             ok = release(*args, **kwargs)
-            # 다른 호출이 쓰기락 시간 초과로 무락 진행하는 기존 경로.
+            # 쓰기락을 못 얻은 인수는 아무것도 바꾸지 않고 물러난다.
             with patch.object(task, "_wlock", lambda tid: wlock(tid, timeout=0)):
-                self.assertEqual(self.checkout("b"), 0)
+                self.assertEqual(self.checkout("b"), task.EXIT_CONFLICT)
             return ok
 
         with patch.object(task, "_release_lock", take_after_unlock):
             rc = task.cmd_release(SimpleNamespace(id="T", owner="master", force=True, force_reason="회수"))
+        self.assertEqual(rc, 0)
+        self.assertIsNone(task._read_task("T")["owner"])
+        self.assertEqual(self.checkout("b"), 0)
         self.assertEqual(task._read_task("T")["owner"], "b")
-        self.assertEqual(rc, task.EXIT_CONFLICT)
 
     def test_05_force(self):
         # 해제자가 쓰기락을 기다리는 사이에 다른 호출이 먼저 해제·재배정한다.

@@ -1770,14 +1770,16 @@ def read_ledger():
     return rec, None
 
 
+HOOK_PAIR_SECS = 45  # Rust 기록 → 같은 훅의 파이썬 기록까지
+
+
 def _keep_hook_identity(rec, session_id):
     """같은 훅의 Rust 기록만 이어 쓴다. 역할은 데몬이 판정한 값만 쓴다."""
     mission = rec["mission"]
     if (not mission or not rec["surface"].strip() or rec["boot_epoch"] is None
             or not isinstance(session_id, str) or not session_id.strip()
-            or rec["ledger_status"] != LEDGER_OK
-            or (len(mission) == MISSION_MAX_CHARS and rec["prompt_chars"] > len(mission))):
-        return  # 잘린 임무는 뒷부분이 다른지 대조할 수 없다
+            or rec["ledger_status"] != LEDGER_OK):
+        return
     prev, _ = read_ledger()
     if not prev or prev.get("carry_hold") is not None:
         return
@@ -1785,8 +1787,9 @@ def _keep_hook_identity(rec, session_id):
         if prev.get(k) != rec[k]:
             return
     ts, role = prev.get("ts_epoch"), prev.get("role")
-    # legacy hook-triage 한 왕복 예산(8초). 과거 대장·미래 시각·빈 칸은 물려받지 않는다.
-    if (type(ts) in (int, float) and rec["ts_epoch"] - 8 <= ts <= rec["ts_epoch"]
+    # 바쁜 컴퓨터에서는 같은 훅의 두 기록이 10초 넘게 벌어진다. 물려받는 것은 같은 대화의 번호와 역할뿐이라(아래 대조)
+    #   잘린 긴 임무여도 뒷부분과 무관하다. 과거 대장·미래 시각·빈 칸은 물려받지 않는다.
+    if (type(ts) in (int, float) and rec["ts_epoch"] - HOOK_PAIR_SECS <= ts <= rec["ts_epoch"]
             and isinstance(role, str) and role.strip()
             and session_id.strip().isascii() and prev.get("conversation") == session_id.strip().lower()):
         rec["conversation"] = prev["conversation"]

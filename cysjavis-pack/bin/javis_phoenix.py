@@ -264,6 +264,16 @@ def _restore_config_dir(entry, home=None):
     return (cfg if isinstance(cfg, str) else None), None
 
 
+def _launch_changes_account(entry):
+    """`cys launch-agent`(계정 인자 없음)로 띄우면 저장된 claude 계정 폴더가 바뀌는가."""
+    cfg = _restore_config_dir(entry)[0]
+    agent = entry.get("agent") or "claude"
+    if not cfg or not (agent == "claude" or str(agent).startswith("claude-")):
+        return False
+    base = os.environ.get("CYS_ACCOUNT_DIR") or os.path.join(HOME, ".cys", "claude")
+    return os.path.realpath(cfg) != os.path.realpath(base)
+
+
 def _session_project_dir(entry):
     """topology entry → claude 세션 파일 디렉터리 `{cfg}/projects/{munge(cwd)}` (Rust format 그대로 · 정규화 0).
     cfg None/부재 → 기본값 · 빈 문자열은 Rust `Some("")` 처럼 빈 접두 그대로 · cwd 부재 → 빈 munge(이중 슬래시).
@@ -1405,6 +1415,17 @@ def _snapshot_topology(gdir):
             return json.load(f)
 
 
+def _generation_ts(gen_root, name):
+    """세대를 만든 때. 폴더 이름은 초까지라, 같은 초를 가리키는 manifest 의 정밀한 시각이 있으면 그것을 쓴다."""
+    ts = calendar.timegm(time.strptime(name[:16], "%Y%m%dT%H%M%SZ"))
+    try:
+        with open(os.path.join(gen_root, name, "manifest.json"), encoding="utf-8") as f:
+            made = json.load(f).get("created_at")
+        return made if isinstance(made, (int, float)) and int(made) == ts else ts
+    except (OSError, ValueError, AttributeError, OverflowError):
+        return ts
+
+
 def _newest_snapshot(socket):
     """(세대를 만든 때 epoch, 그 세대의 본부 topology) — 없으면 (None, None).
     라이브 상태 디렉터리 대상일 때만 유효(격리 하네스는 자기 topology만 씀). best-effort."""
@@ -1423,7 +1444,7 @@ def _newest_snapshot(socket):
         try:
             t = _snapshot_topology(os.path.join(gen_root, g))
             if isinstance(t, dict) and all(isinstance(e, dict) for e in t.get("entries") or []):
-                return calendar.timegm(time.strptime(g[:16], "%Y%m%dT%H%M%SZ")), t
+                return _generation_ts(gen_root, g), t
         except Exception:
             continue
     return None, None
@@ -1984,7 +2005,7 @@ def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
     if not _foreign:
         _out = {"roster": roster, "tombstones": sorted(tombstones),
                 "tombstones_rev": new_rev, "daemon_epoch": cur_epoch,
-                "state_dir_tag": cur_tag, "updated_at": _now()}
+                "state_dir_tag": cur_tag, "updated_at": time.time()}  # 같은 초의 스냅샷과 앞뒤를 가른다
         # ★codex W3 BLOCKING(1): degraded provenance 영속 — 복구본의 recovered_from 을 다음 write 로 이월해
         #   부활 보류가 auto-retry 전반에 지속되게 한다. 해제 조건: 검증된-건강 topology replace(_healthy_replace)
         #   또는 운영자 --rebase(rebase) — 그때만 provenance 를 떨궈 정상 복귀. 그 외에는 계속 보류(fail-safe).
@@ -4406,8 +4427,19 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     _before_profile = need
     need = _hold_profile_refused(need)
     # --no-resume 은 역할 지정도 임대 판정도 없다. 이번 보류만 보고(옛 저널 제외) 회수→개별 기동으로 간다.
-    _batch_held = (skip_held or _no_intact or session_lease_held or liveness_unknown_roles or agent_unknown
+    #   agent 미상은 넣지 않는다 — `cys restore` 가 그 좌석을 스스로 건너뛰므로 묶음이 추측 기동하지 않는다.
+    _batch_held = (skip_held or _no_intact or session_lease_held or liveness_unknown_roles
                    or len(need) != len(_before_profile))
+    if _batch_held and not stub:
+        # 개별 기동(launch-agent)은 저장된 계정 폴더를 받지 못한다 → 기본과 다른 계정의 좌석은 회수·기동하지 않고 보류한다.
+        _other = [r for r in need if _launch_changes_account(entries.get(r) or {})]
+        for _r in _other:
+            j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "account_not_carried"
+            _msg = "복원 보류 — 원래 계정 폴더로 띄울 길이 없음(다른 좌석 보류 중) · 기본 계정으로 띄우지 않음 · 사람 단계"
+            mark_stage(j, _r, "spawn", False, _msg)
+            jevent(j, _r, "spawn", "account_held", _msg)
+            log("★%s: %s" % (_r, _msg))
+        need = [r for r in need if r not in _other]
     if need and POISON_FRESH_FALLBACK:
         fresh_still = []
         # ★R4-3 빈 좌석 재사용(prod): fresh 대상 역할이 **빈 좌석**(role 보유·exited=false·seat=empty)을 이미

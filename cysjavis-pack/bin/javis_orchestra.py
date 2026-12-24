@@ -3005,7 +3005,9 @@ def cmd_round_log(args):
             #   (계약 §2·§4·§5)은 exit 0이어도 FAIL. 결정론 유닉스 명령의 무언 성공은 PASS 유지.
             first = next((l for l in tail.splitlines() if l.strip()), "")
             error_shaped = bool(re.match(r"\s*error\b", first, re.I))
-            llm_cmd = bool(re.search(r"\b(agy|codex|claude)\b", args.from_cmd))
+            # 폴더·모듈 이름(tests.codex.x · tests/codex/x)은 AI 실행이 아니다.
+            llm_cmd = bool(re.search(r"(?<![\w.])(?:agy|codex|claude)(?:\.(?:exe|cmd|bat|ps1|sh))?(?![\w./\\])",
+                                     args.from_cmd))
             if r.returncode != 0:
                 verdict, machine_fail = "FAIL(exit %d)" % r.returncode, True
             elif error_shaped:
@@ -3071,7 +3073,7 @@ def cmd_round_log(args):
                    "path": os.path.abspath(vj), "sha256": vsha, "row_token": score}
     elif std == "master" and skip_reason(verdict) is None:
         # 모르는 글도 미승인으로 남긴다. 행을 버리면 직전 승인이 살아난다.
-        if _cell(verdict).lower() not in APPROVE_WORDS + REJECT_WORDS:
+        if _cell(verdict).lower() not in APPROVE_WORDS + REJECT_WORDS + _APPROVE_PHRASES:
             print("[round-log] 주의: 모르는 판정은 미승인이다 — --verdict 에 낱말 하나를 써라"
                   " (승인: %s / 미승인: %s)." % (" · ".join(APPROVE_WORDS).upper(),
                                              " · ".join(REJECT_WORDS).upper()), file=sys.stderr)
@@ -3499,7 +3501,8 @@ def render_catalog():
 #   done 시 unblocked 의존자 보고 문맥)를 만나 승인 verdict를 오반려했다. 정상어는 화이트리스트로
 #   먼저 지우고, 'block'은 단어 시작 경계(\bblock)로 검사해 'blocked'/'blockers'는 유지하되
 #   'unblocked'/'roadblock' 등 선행결합어는 제외한다. 나머지 마커는 기존 부분문자열 매칭 유지.
-_VERDICT_BENIGN = ("unblocked",)          # 'block' 포함하나 부정 신호 아님(정상어)
+_VERDICT_BENIGN = ("unblocked", "대기열")  # 'block'·'대기' 포함하나 부정 신호 아님(정상어)
+_APPROVE_PHRASES = ("승인.", "승인 완료")   # 낱말 목록 밖이지만 옛 장부·사람이 쓰는 승인 표기
 _BLOCK_WORD_RE = re.compile(r"\bblock")   # 단어 시작 경계 — 'un'/'road' 선행 복합어는 미매칭
 _REJECT_MARKERS_SUBSTR = tuple(m for m in REJECT_MARKERS if m != "block")
 
@@ -3507,7 +3510,7 @@ _REJECT_MARKERS_SUBSTR = tuple(m for m in REJECT_MARKERS if m != "block")
 def verdict_approved(verdict):
     """승인 낱말 전체 일치. 기계 행과 옛 장부의 정해진 표기만 별도로 읽는다."""
     v = verdict.strip().lower()
-    if v in APPROVE_WORDS or v in ("pass(exit 0)", "승인."):
+    if v in APPROVE_WORDS or v in _APPROVE_PHRASES or v == "pass(exit 0)":
         return True
     if re.fullmatch(r"pass (?:[0-9]{1,2}|100)점?", v):
         return True
@@ -4729,6 +4732,15 @@ def cmd_round_relocate(args):
                "path": os.path.abspath(args.path), "sha256": sha,
                "row_ordinal": c.get("row_ordinal"), "row_token": c.get("row_token"),
                "relocated_from": c.get("path")}
+        # 다른 검토자의 파일로 옮기면 답 하나가 두 승인이 된다(이름은 별칭이 아닌 실제 장부 행의 것).
+        rows, _rd = parse_rounds(lp, with_damage=True)
+        axis, n = axis_rows(rows, args.round, std), c.get("row_ordinal")
+        mine = axis[n - 1]["evaluator"].strip() if isinstance(n, int) and 1 <= n <= len(axis) else args.evaluator
+        other = duplicate_reviewer(args.task, rows, now, dict(rec, evaluator=mine))
+        if other:
+            print("[round-relocate] 거부: 라운드 %d 에서 %s 가 이미 쓰는 파일이다 — 검토자마다 자기 파일로 "
+                  "옮겨라." % (args.round, other), file=sys.stderr)
+            return 2
         if not append_round_event(args.task, rec, lock=False):
             print("[round-relocate] 거부: 사이드카 기록 실패 — 재배치되지 않았다(디스크·권한).",
                   file=sys.stderr)

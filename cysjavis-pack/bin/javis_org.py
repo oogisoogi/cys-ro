@@ -890,6 +890,9 @@ def cmd_destroy(args):
                 return 4
             # 조회한 번호가 닫기 전에 재사용되면 기존 세대 울타리에서 거부한다.
             expect_gen = expect_gen or depts[targets[0]].get("gen")
+            if not expect_gen:  # 옛 부서 — 대조할 세대가 없어 번호가 재사용됐는지 알 수 없다
+                sys.stderr.write(f"[destroy] {args.dept}: 세대 기록이 없는 옛 부서 — 확인한 뒤 번호로 닫으세요: --dept {targets[0]}\n")
+                return 4
         if not targets: sys.stderr.write("[destroy] 대상 없음(--dept 또는 --all)\n"); return 4
         allres = {}
         failed = False   # ★F1: down·검증 실패 누적 — 최종 exit 판정

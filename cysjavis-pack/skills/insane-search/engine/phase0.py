@@ -257,7 +257,8 @@ def _ytdlp_subs(url: str, timeout: int, langs: tuple[str, ...], auto: bool) -> d
                 text = path.read_text(encoding="utf-8")
                 segments = _parse_vtt(text)
                 if segments:
-                    return {"ok": True, "segments": segments, "stdout": text, "note": "subtitles"}
+                    return {"ok": True, "segments": segments, "stdout": text, "note": "subtitles",
+                            "language": path.name[len("subs."):-len(".vtt")]}
     note = "no-segments" if p.returncode == 0 else (p.stderr or "").strip()[:80]
     return {"ok": False, "segments": [], "stdout": "", "note": note}
 
@@ -285,14 +286,14 @@ def _youtube(url: str, timeout: int, *, subs: bool = False,
             if r["ok"]:
                 return {"platform": "youtube", "ok": True, "route": "yt-dlp-subs",
                         "content": r["stdout"], "final_url": url, "attempts": attempts,
-                        "segments": r["segments"], "has_words": False}
+                        "segments": r["segments"], "has_words": False, "language": r.get("language")}
             ra = _ytdlp_subs(url, timeout, langs, auto=True)
             attempts.append(_attempt("youtube", "yt-dlp-auto-subs", ra["ok"],
                                      200 if ra["ok"] else 0, ra["stdout"], ra["note"]))
             if ra["ok"]:
                 return {"platform": "youtube", "ok": True, "route": "yt-dlp-auto-subs",
                         "content": ra["stdout"], "final_url": url, "attempts": attempts,
-                        "segments": ra["segments"], "has_words": False}
+                        "segments": ra["segments"], "has_words": False, "language": ra.get("language")}
         except FileNotFoundError:
             attempts.append(_attempt("youtube", "yt-dlp-subs", False, 0, "", "yt-dlp not installed"))
             return {"platform": "youtube", "ok": False, "route": None, "content": "",

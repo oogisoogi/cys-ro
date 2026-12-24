@@ -1038,11 +1038,14 @@ def quarantined_seqs(ticket, node):
     return out
 
 
-def delivery_state(ticket, node):
-    """seq → {leg: state}. §3.11(c): '기배달' 은 state=INJECTED 기록이 있을 때만 참이다."""
+def delivery_state(ticket, node, thread=None):
+    """seq → {leg: state}. §3.11(c): '기배달' 은 state=INJECTED 기록이 있을 때만 참이다.
+    seq 는 대화방마다 따로 센다 — thread 를 주면 그 방의 기록만 본다(방을 안 적은 옛 기록은 빠져 전문이 나온다)."""
     recs, _ = _jsonl_read(delivery_ledger(ticket, node))
     out = {}
     for r in recs:
+        if thread is not None and r.get("thread") != thread:
+            continue
         s, leg = r.get("seq"), r.get("leg")
         if isinstance(s, int) and leg:
             out.setdefault(s, {})[leg] = r.get("state")
@@ -1341,7 +1344,7 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
     ★AA27: ⓪진위 게이트에서 강등된 건(`stdin_privileged=False`)은 수신자 leg 를 수행하지
       않되 **master 사본은 강등 사유를 동봉해 유지**한다 — 최고 배달 특권 남용 시도가
       master 에게 즉시 보이게 하는 것이 이 조문의 목적이다."""
-    seq = rec["seq"]
+    seq, thread = rec["seq"], rec["thread"]
     header = "[radio %s seq=%d]" % (ticket, seq)     # A30(d) 수신측 중복·지연 식별 근거
     body = "%s %s [BLOCKER] %s" % (header, rec.get("reason") or "", rec.get("text") or "")
     if demotion_reason:
@@ -1368,13 +1371,13 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
             continue
         ok, detail = cys_send_queued(node, body)
         _jsonl_append(delivery_ledger(ticket, node),
-                      {"seq": seq, "leg": "recipient", "state": "ENQUEUED" if ok else "FAILED",
-                       "ts": _now(), "idem_key": "radio-%s-%d-%s" % (ticket, seq, node),
+                      {"seq": seq, "thread": thread, "leg": "recipient", "state": "ENQUEUED" if ok else "FAILED",
+                       "ts": _now(), "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, seq, node),
                        "detail": detail})
         if ok:
             # §3.11(c) ENQUEUED→INJECTED 전이 — 관측 표면이 '큐 비었음'을 주면 주입 확정.
             #   조회 불능·미제공은 미주입(fail-closed) 유지 → 델타에 전문 동승한다.
-            _probe_and_mark_injected(ticket, node, [seq])
+            _probe_and_mark_injected(ticket, node, [seq], thread)
 
     # (c) master 사본 — 수신자 배달·격리·강등 여부와 무관하게 즉시. 영속 로그가 단일 진실.
     _jsonl_append(_tp(ticket, ".master-copy-log"),
@@ -1390,14 +1393,14 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
     else:
         ok, detail = cys_send_queued("master", body)
         _jsonl_append(delivery_ledger(ticket, "master"),
-                      {"seq": seq, "leg": "master_copy", "state": "ENQUEUED" if ok else "FAILED",
-                       "ts": _now(), "idem_key": "radio-%s-%d-master" % (ticket, seq),
+                      {"seq": seq, "thread": thread, "leg": "master_copy", "state": "ENQUEUED" if ok else "FAILED",
+                       "ts": _now(), "idem_key": "radio-%s-%s-%d-master" % (ticket, thread, seq),
                        "detail": detail})
         if ok:
-            _probe_and_mark_injected(ticket, "master", [seq], leg="master_copy")
+            _probe_and_mark_injected(ticket, "master", [seq], thread, leg="master_copy")
 
 
-def _probe_and_mark_injected(ticket, node, seqs, leg="recipient"):
+def _probe_and_mark_injected(ticket, node, seqs, thread, leg="recipient"):
     """§3.11(c) — 주입 확인 성공 시에만 state=INJECTED 를 대장에 추가한다.
     실패·조회 불능은 아무것도 쓰지 않는다(ENQUEUED 유지 = 미주입 취급 = fail-closed)."""
     if not seqs:
@@ -1406,14 +1409,14 @@ def _probe_and_mark_injected(ticket, node, seqs, leg="recipient"):
         return
     for s in seqs:
         _jsonl_append(delivery_ledger(ticket, node),
-                      {"seq": s, "leg": leg, "state": "INJECTED", "ts": _now(),
-                       "idem_key": "radio-%s-%d-%s" % (ticket, s, node)})
+                      {"seq": s, "thread": thread, "leg": leg, "state": "INJECTED", "ts": _now(),
+                       "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, s, node)})
 
 
-def promote_injected(ticket, node):
+def promote_injected(ticket, node, thread):
     """build_delta **직전** 호출 — 아직 ENQUEUED 인 leg 를 관측 표면으로 재확인해
     INJECTED 로 전이시킨다. 전이가 없으면 그 건은 델타에 전문 동승한다(소실 0회 우선)."""
-    st = delivery_state(ticket, node)
+    st = delivery_state(ticket, node, thread)
     pend = [s for s, legs in st.items()
             if "INJECTED" not in legs.values() and "ENQUEUED" in legs.values()]
     if not pend:
@@ -1424,8 +1427,8 @@ def promote_injected(ticket, node):
     for s, legs in legs_by_seq.items():
         for lg in legs:
             _jsonl_append(delivery_ledger(ticket, node),
-                          {"seq": s, "leg": lg, "state": "INJECTED", "ts": _now(),
-                           "idem_key": "radio-%s-%d-%s" % (ticket, s, node)})
+                          {"seq": s, "thread": thread, "leg": lg, "state": "INJECTED", "ts": _now(),
+                           "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, s, node)})
 
 
 def _fenced(meta, node, seq):
@@ -1542,7 +1545,7 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         재표기한다 — '전문 표면화 정확히 1회' 회계가 clear 시점에 리셋되기 때문(A22).
     """
     quar = quarantined_seqs(ticket, node)
-    deliv = delivery_state(ticket, node)
+    deliv = delivery_state(ticket, node, thread)
     shown = surfaced_seqs(ticket, node, thread)      # A2-CONC-02 — 스레드별 표시 대장
     sealed = sealed_seqs(records)
     rset = retracted_ids(records)
@@ -1638,7 +1641,7 @@ def build_delta(ticket, node, thread, cursor, records, meta,
                 for lg, st in (deliv.get(rec.get("seq")) or {}).items():
                     if st == "ENQUEUED":
                         _jsonl_append(delivery_ledger(ticket, node),
-                                      {"seq": rec.get("seq"), "leg": lg,
+                                      {"seq": rec.get("seq"), "thread": thread, "leg": lg,
                                        "state": "CANCEL_REQUESTED", "ts": _now(),
                                        "detail": "전문 동승 직후 취소 요청 — 직발 큐는 "
                                                  "트랜잭션 취소 불가(헤더 식별로 폴백)"})
@@ -1923,7 +1926,7 @@ def cmd_wait(a):
                     if new_cur != cursor:
                         _write_cursor(cursor_path(ticket, node, thread), new_cur)
                 elif fseq > cursor:     # §4.2 wake 판정 = 단조 seq 비교 하나(카운트 기반 금지)
-                    promote_injected(ticket, node)      # §3.11(c) ENQUEUED→INJECTED 재확인
+                    promote_injected(ticket, node, thread)  # §3.11(c) ENQUEUED→INJECTED 재확인
                     cand = surfaceable_records(ticket, node, cursor, records, meta)
                     go, note = fyi_hold(ticket, node, cand)
                     if go or not cand:

@@ -142,7 +142,8 @@ def transcribe(source, *, intent="", want_words=False, prefer=None,
                 trace.append({"provider": pid, "verdict": "strong_ok"
                               if r["route"] == "yt-dlp-subs" else "weak_ok",
                               "note": r["route"]})
-                return _emit(source, src_kind, pid, r["segments"], langs, trace)
+                got = r.get("language")  # 요청 순서가 아니라 실제로 받은 자막의 언어
+                return _emit(source, src_kind, pid, r["segments"], (got,) if got else langs, trace)
             # 자막 없음 또는 단어 타임스탬프 필요한데 미보유 → 비종결 폴백(R6)
             why = ("no subtitles" if not has_subs
                    else "segment-level only; word timestamps required")

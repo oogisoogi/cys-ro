@@ -85,9 +85,11 @@ class Mission(IsolatedCase):
 
     def test_truncated_mission(self):
         prefix = "가" * 400
-        rec = self.triage(prefix + "나", mission=prefix)
-        self.assertEqual(rec["mission"], prefix)
-        self.assertFalse({"conversation", "role"} & rec.keys())
+        # 물려받는 것은 같은 대화의 번호와 역할뿐이라 잘린 뒷부분과 무관하다 · 바쁜 컴퓨터의 9초 지연도 같은 훅이다
+        for ts in (time.time(), time.time() - 9):
+            rec = self.triage(prefix + "나", mission=prefix, ts_epoch=ts)
+            self.assertEqual(rec["mission"], prefix)
+            self.assertEqual((rec.get("conversation"), rec.get("role")), ("conv-a", "master"))
 
 
 class Checkout(IsolatedCase):

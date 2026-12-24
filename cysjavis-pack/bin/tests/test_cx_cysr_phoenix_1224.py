@@ -27,7 +27,7 @@ def check(name, ok, detail=""):
 
 
 def loop(root, other, line, damaged=False, draft=False, solo=False, saved=None, per_entry=True,
-         adapter="--resume {session_id}"):
+         adapter="--resume {session_id}", master=None):
     m = load()
     d = tempfile.mkdtemp(dir=root)
     sock = os.path.join(d, "cys.sock")
@@ -44,7 +44,7 @@ def loop(root, other, line, damaged=False, draft=False, solo=False, saved=None, 
         m._agents_json = lambda: {"claude": {"resume_arg": adapter}} if adapter else None
     m.fresh_awaken = lambda *a, **kw: "ok"
     m.seat_fresh_cwd = lambda role, c, mc, log_fn=None: c
-    entries = dict(master=dict(agent="claude", cwd=d), worker=other)
+    entries = dict(master=master or dict(agent="claude", cwd=d), worker=other)
     if solo:
         entries.pop("master")
     m.observe_and_persist_roster = lambda s: (entries, set())
@@ -104,6 +104,21 @@ def i1(root):
     check("I1 보류 없음 — 종전 묶음 1회", calls["inseat"] == 1)
 
 
+def account(root):
+    """다른 좌석을 보류하느라 묶음을 못 쓸 때, 원래 계정이 기본과 다른 좌석은 닫지도 띄우지도 않는다."""
+    worker = dict(agent="claude", session_id="S2", cwd=root)
+    m = load()
+    base = os.path.join(m.HOME, ".cys", "claude")
+    for tag, cfg, held in (("다른 계정", os.path.join(root, "other-account"), True),
+                           ("기본 계정", base, False), ("기록 없음", None, False)):
+        calls, fresh, j, _ = loop(root, worker, "건너뜀(주입 0)",
+                                  master=dict(agent="claude", cwd=root, claude_config_dir=cfg))
+        check("계정 " + tag, not calls["inseat"] and fresh == ([] if held else ["master"])
+              and bool(calls["close"]) != held
+              and (j["roles"]["master"].get("restore_held") == "account_not_carried") == held,
+              (calls, fresh, j["roles"].get("master", {}).get("restore_held")))
+
+
 def i3(root):
     m = load()
     d = tempfile.mkdtemp(dir=root)
@@ -137,7 +152,8 @@ def i3(root):
           and j["roles"]["worker"].get("restore_held") == "agent_unknown")
     for entry in (blank, old):
         calls, fresh, j, logs = loop(root, entry, "agent 미상 — 건너뜀 (claim-role로 등록된 pane)")
-        check("I3 미상 — 등록 안내·묶음 금지", not calls["inseat"] and fresh == ["master"]
+        # 묶음 기동은 미상 좌석을 스스로 건너뛰고, 남은 좌석을 원래 계정으로 세운다(launch-agent 는 계정을 못 넘김)
+        check("I3 미상 — 등록 안내·추측 기동 0", calls["inseat"] == 1 and fresh == ["master"]
               and j["roles"]["worker"].get("restore_held") == "agent_unknown"
               and any("직접" in x and "등록" in x for x in logs))
 
@@ -255,6 +271,7 @@ if __name__ == "__main__":
         os.environ["HOME"] = os.environ["USERPROFILE"] = tempfile.mkdtemp(dir=root)
         os.environ["LOCALAPPDATA"] = root
         i1(root)
+        account(root)
         i3(root)
         i2(root)
         h1(root)

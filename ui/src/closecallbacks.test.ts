@@ -185,7 +185,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     // (codex 3R #3·#4) 전출 중 작업공간 삭제 재검사 · 거두지 못한 새 좌석의 삭제 확정 뒤 재판정
     "wsGoneOrGoing", "dropSeatOfGoneWs", "whenWsDeleteSettled", "settleWsDelete", "noteDeptDaemonUp"];
   const prelude = ["paneKey", "closingPaneKeys", "closeConfirmOpen", "arrangeRolesBySocket",
-    "transfersInFlight", "groupDeleteArm", "TRANSFER_ACK_WAIT_SECS",
+    "transfersInFlight", "TRANSFER_ACK_WAIT_SECS",
     "wsDeleteWaiters", "deptDaemonStopped"].map(declaration).join("\n");
   const transpiler = new Bun.Transpiler({ loader: "ts" });
   const body = transpiler.transformSync(prelude + "\n" + names.map(fnText).join("\n"));
@@ -193,7 +193,6 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     ${names.join(", ")}, transfersInFlight, deptDaemonStopped,
     // ★1.1.11 편입: 원작자 isClosingSid 자리 = 우리 판 「닫는 중」 표식(closingPaneKeys · socket+SID 열쇠)이 남지 않았는가.
     isClosingSid: (sid, socket) => closingPaneKeys.has(paneKey(sid, socket)),
-    armGroup: id => { groupDeleteArm = id; },
     installHeader: () => { ${transpiler.transformSync(registration("header"))} },
     installWorkspace: () => { ${transpiler.transformSync(registration("workspace"))} }
   }; }`)(scope) as Any;
@@ -527,7 +526,7 @@ describe("S6 actual batch deletion and purge", () => {
   test("group partial refusal preserves failed member while independent successful member finishes", async () => {
     const bad = ws(1, SOURCE, [41, 42], 9); const good = ws(2, DEST, [80], 9);
     const spare = ws(3, "/fixture/spare/cys.sock", [99]); const h = harness([bad, good, spare]);
-    const rt = h.runtimes.get(key(42, SOURCE)); h.api.armGroup(9);
+    const rt = h.runtimes.get(key(42, SOURCE));
     h.script((cmd, args) => cmd === "close_surface" && args.surfaceId === 42 ? new Error(DENIED) : undefined);
     await h.api.confirmDeleteGroup({ id: 9, name: "group" }); h.noSetupFaults();
     expectRetained(h, bad, 42, rt);

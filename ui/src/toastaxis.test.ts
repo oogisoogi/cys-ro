@@ -227,6 +227,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     splitFeed, hiddenLine, emptyFeedText, badgeText, masterCannotAnswer, deptOff, FEED_NOTE, FEED_NOTE_ALL, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL,
     classifyPendingFeed, isConfirmableNotice, isEndedSeatRequest,
     feedOnlyEmergency: () => opts.feedAll !== true,
+    rpcT: (p: Promise<unknown>) => p, // (1.1.25 · sweep-cysui-1224 F13) 되물음에 시한 — 이 시험은 답이 오거나 바로 거절되는 장면만
     feedShowAll: false,
     feedDeptExpanded: new Set(),
     feedPendingExpanded: false,

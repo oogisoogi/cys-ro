@@ -1007,3 +1007,23 @@ describe("CH-C 기록 바뀌면 곧 보이기(1.1.19 · S3)", () => {
     expect(src.includes("cys-chat-compat-1118")).toBe(false);
   });
 });
+
+describe("(1.1.25 · sweep-cysui-1224 F1) 쓰던 글은 입력칸으로 보낼 때만 비운다", () => {
+  it("「이 말 보내기」 · 빠른 답을 눌러도 쓰던 글이 남는다 · 입력칸으로 보내면 비운다", async () => {
+    const h = harness({ approvals: [5] });
+    await h.core.poll();
+    h.core.submit("붙잡힐 말");
+    await h.flush();
+    await h.advance(HELD_MAX_AGE_MS + 5_000);
+    h.core.setDraft("쓰던 글");
+    const held = h.core.state.msgs[0];
+    expect(held.step).toBe("held");
+    await h.core.confirmHeld(held.id);
+    expect(h.core.state.draft).toBe("쓰던 글");
+    h.core.submit("네 그렇게 해 주세요"); // 빠른 답 = 그 글 그대로
+    await h.flush();
+    expect(h.core.state.draft).toBe("쓰던 글");
+    expect(h.core.submitInput("쓰던 글", false)).toBe(true);
+    expect(h.core.state.draft).toBe("");
+  });
+});

@@ -83,8 +83,8 @@ def main() -> int:
         exe = os.environ.get("CHROME_PATH")
         br = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
 
-        def page():
-            ctx = br.new_context(viewport={"width": 1400, "height": 900})
+        def page(scheme="light", w=1400, hgt=900):
+            ctx = br.new_context(viewport={"width": w, "height": hgt}, color_scheme=scheme)
             ctx.clock.install(time=T0)
             ctx.clock.pause_at(datetime(2026, 11, 17, 10, 0, 1, tzinfo=timezone.utc))
             pg = ctx.new_page()
@@ -265,6 +265,32 @@ def main() -> int:
         check(pg.evaluate("() => window.__CHAT.legacy") == 0, "원작자 feed_reply 호출 0(대화 화면은 confirm_reply 만)")
         check(not errs, f"페이지 오류 0 {errs[:2]}")
         ctx.close()
+
+        # (1.1.25 · sweep-cysui-1224 F12 · ui-voice-1224 묶음 1·3) 어두운 모양 칸 — 칠해진 색의 대비 4.5 이상 · 낮은 창에서 입력칸이 화면 안 · 물음이 잘리지 않음 · 알림이 보내기를 덮지 않음
+        for w, hgt in ((1280, 640), (1093, 534)):
+            print(f"== H 어두운 모양 {w}×{hgt}")
+            ctx, pg, errs = page("dark", w, hgt)
+            push_reply(pg, "d1", "정리했어요.\n⟪확인 요청: " + "금요일 배포를 다음 주로 미루고 그사이 자료를 한 번 더 살펴봐도 될까요 " * 3 + "?⟫")
+            r = pg.evaluate("""() => {
+              const cv = document.createElement('canvas'); cv.width = cv.height = 1; const c2 = cv.getContext('2d', { willReadFrequently: true });
+              const px = (c) => { c2.clearRect(0, 0, 1, 1); c2.fillStyle = c; c2.fillRect(0, 0, 1, 1); return [...c2.getImageData(0, 0, 1, 1).data]; };
+              const lum = (c) => { const [r, g, b] = c.map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+              const bgOf = (e) => { for (; e; e = e.parentElement) { const p = px(getComputedStyle(e).backgroundColor); if (p[3] === 255) return p; } return [255, 255, 255, 255]; };
+              const ratio = (s) => { const e = document.querySelector(s); const [a, b] = [lum(px(getComputedStyle(e).color)), lum(bgOf(e))].sort((x, y) => y - x); return Math.round((a + 0.05) / (b + 0.05) * 100) / 100; };
+              const box = (s) => document.querySelector(s).getBoundingClientRect();
+              const t = document.querySelector('.cvb-text');
+              const toasts = document.getElementById('toasts'); toasts.replaceChildren();
+              const d = document.createElement('div'); d.className = 'toast'; d.textContent = '두 줄짜리 알림입니다 '.repeat(8); toasts.append(d);
+              const s = box('.cv-send'); const hit = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
+              return { text: ratio('.cvb-text'), head: ratio('.cvb-head'), btn: ratio('.cvb-item button'), cut: t.scrollWidth > t.clientWidth, sendBottom: Math.round(s.bottom), h: innerHeight, hit: hit?.className ?? null };
+            }""")
+            check(min(r["text"], r["head"], r["btn"]) >= 4.5, f"★물음·머리·단추 대비 4.5 이상 {r}")
+            check(not r["cut"] and r["sendBottom"] <= r["h"], "물음이 잘리지 않고 보내기가 화면 안")
+            check("cv-send" in (r["hit"] or ""), f"★알림이 떠 있어도 보내기를 누르면 보내기가 눌림 ({r['hit']})")
+            if os.environ.get("GATE_SHOT"):
+                pg.screenshot(path=f"{os.environ['GATE_SHOT']}/dark-{w}x{hgt}.png")
+            check(not errs, f"페이지 오류 0 {errs[:2]}")
+            ctx.close()
     httpd.shutdown()
     print("\nRESULT:", "PASS" if not failures else f"FAIL ({len(failures)})")
     return 0 if not failures else 1

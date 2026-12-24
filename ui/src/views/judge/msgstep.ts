@@ -128,6 +128,8 @@ export interface Msg {
 export const HELD_CLICK_LABEL = "아직 안 보냄";
 /** (K-3) 받아 둔 말의 안내 — 작업 화면에서 바쁠 때 친 말과 같은 길(마스터가 하던 일의 다음 경계에서 읽음). */
 export const ACCEPTED_NOTE = "마스터가 받아 뒀어요 — 하던 일을 잠깐 멈출 때 읽어요(작업 화면에서 바쁠 때 친 말과 같아요).";
+/** (1.1.25 · ui-voice-1224 묶음 2 ㉠) 이 안내가 작업 화면에서 할 일을 말하는가 — 그때만 「작업 화면에서 보기」 단추. 받아 둔 말의 안내는 할 일이 아니다. */
+export const asksWorkView = (note: string | null | undefined): boolean => !!note && note !== ACCEPTED_NOTE && /작업 화면」?에서/.test(note);
 /** (TICKET=cysr-1121-ui K R1) 받아 둔 말이 마스터 쪽 대기에서 흡수가 아닌 까닭으로 빠졌다(사람이 Claude Code 에서 대기 말을 거둠 등 · 까닭 꼴 미실측) — 확인 불가 · 다시 보내기 0.
  *  ★(kfix ④) 종결 상태다: 「오래 걸려요」로 넘어가지 않고 · 같은 글 새 말을 막지 않는다(사람이 다시 치면 새 말로 나감 · 저절로 다시 보내기는 0). */
 export const QUEUE_REMOVED = "queue_removed";

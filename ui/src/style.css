@@ -1054,6 +1054,8 @@ body.pane-dragging .pane .pane-title { cursor: grabbing; }
    같은 결과를 낸다. ★한 선택자 목록으로 합치지 말 것 — :has() 를 모르는 엔진은 목록 전체를 버린다. */
 body:has(.modal-overlay) #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
 body.modal-open #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
+/* (1.1.25 · ui-voice-1224 묶음 3) 대화 화면 = 보내기 단추·입력칸 위로 비켜 선다(종전 = 단추를 누르면 알림이 눌렸다). 확인 창이 떠 있을 때는 위 두 규칙이 이긴다. */
+body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: 150px; max-height: calc(40vh - 138px); }
 /* ★(0.14.42 리뷰 F2) 위 회피는 창의 아래쪽 절반만 지킨다 — 피드백·입력·업데이트·삭제 확인 창처럼 **위쪽**에 조작부
    (닫기 ×·입력칸)가 있는 창은 좁은 창(1024×700 실측)에서 토스트가 그 조작부를 덮어 클릭을 가로챘다. 그래서 위에
    남는 것은 확인 창(confirmModal · .confirm-overlay — 본문 + 아래 버튼 줄뿐)일 때뿐이고, 그 밖의 창이 하나라도
@@ -1460,7 +1462,7 @@ body.cc-office #cc-view-office { flex: 1; min-height: 0; }
 #restore-brief .rb-head { font-weight: 600; margin-top: 8px; }
 #restore-brief ul { margin: 4px 0 0; padding-left: 18px; }
 #restore-brief .rb-foot { margin-top: 10px; opacity: .75; font-size: 12px; }
-#restore-brief .rb-row { display: flex; gap: 8px; align-items: center; }
+#restore-brief .rb-row { display: flex; gap: 8px; align-items: center; position: sticky; bottom: -14px; margin-bottom: -14px; padding-bottom: 14px; background: var(--bg); } /* (1.1.25 · ui-voice-1224 묶음 3) 카드가 길어도 「닫기」 는 늘 보인다(-14px = 카드 아래 안쪽 여백) */
 #restore-brief .rb-close {
   margin-top: 14px; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--border);
   background: transparent; color: inherit; cursor: pointer; font-size: 13px;

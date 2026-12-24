@@ -125,6 +125,9 @@ export function renderMd(text: string): HTMLDivElement {
 export function mdKeeper() {
   const kept = new Map<string, { text: string; node: HTMLDivElement; sx: number[]; used: boolean }>();
   const scrollers = (n: HTMLElement): HTMLElement[] => [...n.querySelectorAll<HTMLElement>("pre, .cv-md-table")];
+  // (1.1.25 · sweep-cysui-1224 F3) 끌어 고른 글 — 마디를 떼면 고름이 풀려 복사할 수 없었다. 떼기 전 양 끝(같은 마디)을 적고 다시 붙인 뒤 되돌린다.
+  let picked: [globalThis.Node, number, globalThis.Node, number] | null = null;
+  const selection = (): Selection | null => (typeof getSelection === "function" ? getSelection() : null);
   return {
     node(key: string, text: string): HTMLDivElement {
       const k = kept.get(key);
@@ -142,12 +145,17 @@ export function mdKeeper() {
         k.sx = scrollers(k.node).map((e) => e.scrollLeft);
         k.used = false;
       }
+      const s = selection();
+      const inKept = (n: globalThis.Node | null): boolean => n !== null && [...kept.values()].some((k) => k.node.contains(n));
+      picked = s && !s.isCollapsed && inKept(s.anchorNode) && inKept(s.focusNode) ? [s.anchorNode!, s.anchorOffset, s.focusNode!, s.focusOffset] : null;
     },
     afterFill(): void {
       for (const [key, k] of kept) {
         if (!k.used) kept.delete(key);
         else if (k.sx.some((x) => x > 0)) scrollers(k.node).forEach((e, n) => (e.scrollLeft = k.sx[n] ?? 0));
       }
+      if (picked && picked[0].isConnected && picked[2].isConnected) selection()?.setBaseAndExtent(...picked);
+      picked = null;
     },
     size: (): number => kept.size,
   };

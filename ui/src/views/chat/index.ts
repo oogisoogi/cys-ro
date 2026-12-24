@@ -5,7 +5,7 @@
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
 import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
-import { absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
+import { asksWorkView, absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
@@ -323,6 +323,13 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       if (pg) li.append(pg);
       const note = shownNote(s.msgs, m); // (kfix2 ②) 겹친 말 안내 = 지금 앞 말 상태로(확인 못 함이면 「앞 말이 끝나면」 약속 0)
       if (note) li.append(el("div", "cv-note", note));
+      // (1.1.25 · ui-voice-1224 묶음 2 ㉠) 안내가 「작업 화면」 을 말하면 그리로 가는 단추를 함께 — 선택지 창 · 쓰다 만 글 · 첫 기동 확인 · 10분 지난 말
+      if (asksWorkView(note)) {
+        const b = el("button", "cv-retry cv-towork", "작업 화면에서 보기");
+        b.type = "button";
+        b.addEventListener("click", () => act.goView("work"));
+        li.append(b);
+      }
       // (TICKET=cysr-1121-ui K R1) 하던 일 중간에 받아 읽힌 말 — ★(kfix ③) 그 뒤 마스터 글은 이 말에 붙이지 않고 「마스터」 줄로(U25-B·D 실측).
       //   (kfix2 ②′) 확인 못 함이면 「받아 읽었어요」 단정 없는 문구 — absorbedNote 한 곳.
       const ab = absorbedNote(m);

@@ -122,6 +122,24 @@ class W_Fill(Home):
         self.wire()
         self.assertEqual(self.get(self.files[0])["statusLine"]["command"], cmd, "두 번 감싸지 않는다")
 
+    def test_user_statusline_options_survive(self):
+        """codex 1R(막음) — 상태줄 객체의 다른 칸(padding 등)은 사용자의 것이다. 좌석 길 · 전체 --fix 의 등록기 둘 다."""
+        mine = {"type": "command", "command": "my-line", "padding": 4, "refreshInterval": 5}
+        for reg in (self.wire, lambda: self.pf.Preflight(fix=True, skips=[], mode="fix")._register_statusline(self.files[0])):
+            self.put(self.files[0], {"statusLine": mine})
+            reg()
+            got = self.get(self.files[0])["statusLine"]
+            self.assertEqual(self.pf._statusline_prev_of_ours(got["command"]), "my-line")
+            self.assertEqual({k: v for k, v in got.items() if k != "command"}, {k: v for k, v in mine.items() if k != "command"})
+
+    def test_a_line_that_already_calls_our_script_is_left_alone(self):
+        """옛 팩 경로 · 사라진 런처의 우리 줄을 사람 줄로 보고 다시 감싸지 않는다(감싸면 옛 스크립트가 저를 또 부른다)."""
+        for cmd in ('bash "/old/home/.cys/pack/hooks/cys-statusline.sh"', '"D:/gone/bash.exe" "C:/Users/x/.cys/pack/hooks/cys-statusline.sh"',
+                    "CYS_PREV_STATUSLINE='my-line' sh /old/.cys/pack/hooks/cys-statusline.sh"):
+            self.put(self.files[0], {"statusLine": {"type": "command", "command": cmd}})
+            self.wire()
+            self.assertEqual(self.get(self.files[0])["statusLine"]["command"], cmd)
+
     def test_user_hooks_and_keys_survive(self):
         mine = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine", "timeout": 7}]}
         self.put(self.files[0], {"model": "opus", "hooks": {"PostToolUse": [mine]}})

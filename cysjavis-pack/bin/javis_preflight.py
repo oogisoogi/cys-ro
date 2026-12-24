@@ -3542,7 +3542,7 @@ class Preflight:
                 cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(inner), base)
             else:
                 cmd = base
-            data["statusLine"] = {"type": "command", "command": cmd}
+            data["statusLine"] = {**(prev if isinstance(prev, dict) else {}), "type": "command", "command": cmd}   # 사용자의 다른 칸(padding 등)은 그대로
 
         if writer is not None:   # 좌석 앞 배선 — 변이만 모은다(쓰기는 c32_seat_register 가 같은 소유자로 1회)
             return writer(settings_path, _mutate)
@@ -3608,7 +3608,7 @@ class Preflight:
                 muts.append(m)
             line = data.get("statusLine")
             line = line.get("command", "") if isinstance(line, dict) else ""
-            if have["cys-statusline.sh"] and _statusline_prev_of_ours(line) is False:   # 우리 줄이면 런처 표기가 달라도 둔다
+            if have["cys-statusline.sh"] and "cys-statusline.sh" not in str(line):   # 어떤 경로로든 우리 스크립트가 실렸으면 둔다(옛 팩 · 사라진 런처)
                 errs.append(self._register_statusline(t, writer=take))
             for h, ev, m, to in hooks:
                 if have[h] and not self._event_hook_present_any(t, ev, h):

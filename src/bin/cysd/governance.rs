@@ -8280,14 +8280,16 @@ pub(crate) fn cursor_left_text(screen: &vt100::Screen) -> String {
 /// ★(codex 1R MAJOR 1) [`cursor_left_text`] + **잘림 표지** — 논리 줄의 앞이 그리드 위(스크롤백)로 밀려 이 재료가 꼬리뿐인가.
 /// 참 = 그리드 0행까지 접힘이 이어지고 그 위 스크롤백 마지막 행도 접혀 이어진다 · 또는 그 위를 알 수 없다(스크롤백 버림·보기 위치 이동).
 /// 거짓 = 논리 줄이 그리드 안에서 시작한다(위 행이 접힘 아님 · 스크롤된 적 없음 · ED 3 으로 지워짐).
-pub(crate) fn cursor_left_view(screen: &vt100::Screen) -> (String, bool) {
+/// 셋째 = 줄 끝 채움 칸일 수 있는 빈칸의 자리(`wrapped_text_with_pads`).
+pub(crate) fn cursor_left_view(screen: &vt100::Screen) -> (String, bool, Vec<usize>) {
     let (row, col) = screen.cursor_position();
     let mut start = row;
     while start > 0 && screen.row_wrapped(start - 1) {
         start -= 1;
     }
     let clipped = start == 0 && screen.line_continues_from_scrollback() != Some(false);
-    (screen.contents_between(start, 0, row, col), clipped)
+    let (text, pads) = cys::terminal_screen::wrapped_text_with_pads(screen, start, (row, col));
+    (text, clipped, pads)
 }
 
 /// 큐 결판(WrittenSubmitted · writer 스레드)이 부른다: 이 좌석에 제출 확인 기록을 세운다. 노브 꺼짐·기계 본문 기록 없음이면 세우지 않는다.

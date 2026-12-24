@@ -10016,10 +10016,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if let Some(layout_text) = layout_text {
                 result["layout_text"] = json!(layout_text);
             }
-            if let Some((cursor_left, clipped)) = cursor_left {
+            if let Some((cursor_left, clipped, pads)) = cursor_left {
                 result["cursor_left"] = json!(cursor_left);
                 // ★(codex 1R MAJOR 1) 논리 줄 앞이 그리드 밖으로 잘렸는가 — 참이면 `cursor_left` 는 꼬리뿐(관측 불완전)
                 result["cursor_left_clipped"] = json!(clipped);
+                result["cursor_left_pads"] = json!(pads);
             }
             Reply::Single(ok_response(&id, result))
         }

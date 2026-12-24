@@ -113,3 +113,18 @@ pub fn screen_shows_launch_failure(flat: &str) -> bool {
         // 한국어 cmd.exe: "'x'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는 배치 파일이 아닙니다."
         || flat.contains("내부또는외부명령,실행할수있는프로그램,또는배치파일이아닙니다")
 }
+
+/// 접힌 줄 `start..=row` 를 이어 붙인 커서 왼쪽 글 + 그 안에서 **채움 칸일 수 있는 빈칸**의 자리(글자 번호). 두 칸 글자가 줄 끝 한 칸에 안 들어가면
+/// 윈 콘솔은 빈칸을 찍고 다음 줄에 쓴다 — 화면만으로는 진짜 빈칸과 가를 수 없어 자리만 알린다(TICKET=cysr-1124-bootcso-1224 · 윈 좌석 73).
+pub fn wrapped_text_with_pads(screen: &vt100::Screen, start: u16, (row, col): (u16, u16)) -> (String, Vec<usize>) {
+    let cols = screen.size().1;
+    let (mut text, mut pads) = (String::new(), vec![]);
+    for r in start..row {
+        text.push_str(&screen.contents_between(r, 0, r, cols));
+        if screen.cell(r, cols - 1).is_some_and(|c| c.contents() == " ") && screen.cell(r + 1, 0).is_some_and(|c| c.is_wide()) {
+            pads.push(text.chars().count() - 1);
+        }
+    }
+    text.push_str(&screen.contents_between(row, 0, row, col));
+    (text, pads)
+}

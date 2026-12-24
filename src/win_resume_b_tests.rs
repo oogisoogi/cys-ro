@@ -165,9 +165,9 @@ fn n3_launch_line_residue_after_clear() {
 fn m1_clipped_observation_is_not_mangled() {
     use LaunchLineVerdict::*;
     let tail_only: String = SENT.chars().skip(5).collect();
-    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true), Absent, "잘린 관측을 훼손으로 갈랐다");
-    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false), Mangled, "대조군: 잘림 아님이면 훼손");
-    assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true), Intact);
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true, &[]), Absent, "잘린 관측을 훼손으로 갈랐다");
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false, &[]), Mangled, "대조군: 잘림 아님이면 훼손");
+    assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true, &[]), Intact);
 }
 
 /// ★(codex 1R MAJOR 2) 줄 지움은 **빈 입력줄을 실제로 본 경우만** 성공 — 키 거부·되읽기 실패는 성공이 아니다(그 위에 다시 치면 합쳐진 줄이
@@ -215,28 +215,29 @@ fn m4_return_evidence_is_written_after_the_return_and_printed_per_role() {
     assert!(win(src, fr, 300).contains("restore_print_launch_returned(role, made);"));
 }
 
-/// ★TICKET=cysr-1124-bootcso-1224(윈 12-24 07:31 좌석 73): 줄 끝 한 칸에 한글이 안 들어가면 터미널이 빈칸을 채우고 다음 줄에 쓴다. 그 빈칸은 훼손이 아니다.
-/// 윈 실기의 좌석 넷 줄을 폭마다 넣어 본다 · 대조 = 첫 글자가 정말 빠진 줄(12-17 「laude」)은 모든 폭에서 훼손이다.
+/// 윈 콘솔 꼴로 그린 화면에서 데몬이 주는 커서 왼쪽 글과 채움 칸 자리 — 줄 끝 한 칸에 한글이 안 들어가면 빈칸을 실제로 보내고 다음 줄에 쓴다.
+fn drawn(text: &str, cols: u16) -> (String, Vec<usize>) {
+    let mut p = vt100::Parser::new(40, cols, 0);
+    let mut col = 0;
+    for c in text.chars() {
+        let w = if c.is_ascii() { 1 } else { 2 };
+        if col + w > cols {
+            if col < cols {
+                p.process(b" ");
+            }
+            col = 0;
+        }
+        p.process(c.to_string().as_bytes());
+        col += w;
+    }
+    cys::terminal_screen::wrapped_text_with_pads(p.screen(), 0, p.screen().cursor_position())
+}
+
+/// ★TICKET=cysr-1124-bootcso-1224(윈 12-24 07:31 좌석 73): 줄 끝의 채움 칸은 훼손이 아니다. 윈 실기의 좌석 넷 줄을 폭마다 넣어 본다 ·
+/// 대조 = 첫 글자가 정말 빠진 줄(12-17 「laude」)은 모든 폭에서 훼손이다.
 #[test]
 fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
     let user = "C:\\Users\\교역자실_2"; // secret-scan: 가짜 이름
-    let left = |text: &str, cols: u16| {
-        let mut p = vt100::Parser::new(40, cols, 0);
-        let mut col = 0;
-        for c in text.chars() {
-            let w = if c.is_ascii() { 1 } else { 2 };
-            if col + w > cols {
-                if col < cols {
-                    p.process(b" "); // 윈 콘솔은 모자란 한 칸에 빈칸을 실제로 보낸다
-                }
-                col = 0;
-            }
-            p.process(c.to_string().as_bytes());
-            col += w;
-        }
-        let (row, col) = p.screen().cursor_position();
-        p.screen().contents_between(0, 0, row, col)
-    };
     let mut padded = 0;
     for (cwd, id, file) in [
         ("", "dae10ded-2036-449b-b342-59e8315c95a9", "master-6558e297"),
@@ -247,27 +248,46 @@ fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
         let line = format!("claude --dangerously-skip-permissions --resume {id} --settings \"{user}\\.cys\\seat-settings\\{file}.json\"");
         let prompt = format!("PS {user}\\install-jarvis{cwd}> ");
         for cols in 24..=240 {
-            let seen = left(&format!("{prompt}{line}"), cols);
+            let (seen, pads) = drawn(&format!("{prompt}{line}"), cols);
             padded += usize::from(!seen.ends_with(&line));
-            assert_eq!(launch_line_verdict(&seen, &line), LaunchLineVerdict::Intact, "{file} · 폭 {cols} · {seen}");
-            let cut = left(&format!("{prompt}{}", &line[1..]), cols);
-            assert_eq!(launch_line_verdict(&cut, &line), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols} · {cut}");
+            assert_eq!(launch_line_verdict_observed(&seen, &line, false, &pads), LaunchLineVerdict::Intact, "{file} · 폭 {cols} · {seen}");
+            let (cut, pads) = drawn(&format!("{prompt}{}", &line[1..]), cols);
+            assert_eq!(launch_line_verdict_observed(&cut, &line, false, &pads), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols} · {cut}");
         }
     }
     assert!(padded > 0, "전제: 채움 칸이 든 폭이 없다");
 }
 
-/// 대조: 넘겨 주는 빈칸은 한글 바로 앞의 한 칸뿐이다.
+/// codex 1R 의 표 — 줄 끝이 아닌 자리의 빈칸은 하나도 넘기지 않는다. 바뀐 줄이 넘어가도 되는 폭은 **두 화면이 글자까지 같은 폭**뿐이다(가를 수 없다).
 #[test]
-fn only_one_blank_before_a_wide_character_is_forgiven() {
+fn only_a_blank_at_the_edge_of_a_row_is_forgiven() {
     use LaunchLineVerdict::*;
-    let line = "claude --resume 4431464b --settings \"/교회 자료/교역자실/seat-settings-cso.json\"";
-    let v = |seen: &str| launch_line_verdict(&format!("$ {seen}"), line);
-    assert_eq!(v(line), Intact);
-    assert_eq!(v(&line.replace("교역자실", "교역 자실")), Intact, "채움 칸 하나");
-    assert_eq!(v(&line.replace("교회 자료", "교회  자료")), Intact, "원래 있던 빈칸 뒤의 채움 칸");
-    assert_eq!(v(&line.replace("교역자실", "교역  자실")), Mangled, "두 칸");
-    assert_eq!(v(&line.replace("4431464b", "4431 464b")), Mangled, "한글 앞이 아닌 빈칸");
-    assert_eq!(v(&line.replace("교회 자료", "교회자료")), Mangled, "빈칸이 빠짐");
-    assert_eq!(v(&line.replace("교역자실", "교역실")), Mangled, "한글이 빠짐");
+    let line = "claude --settings \"C:/Work 한글/교역자실/영문 'a b'/seat-settings-cso.json\"";
+    let at = |l: &str, cols| drawn(&format!("PS> {l}"), cols);
+    let v = |l: &str, cols| {
+        let (seen, pads) = at(l, cols);
+        launch_line_verdict_observed(&seen, line, false, &pads)
+    };
+    let both = line.replace("Work 한글", "Work한글").replace("교역자실", "교역 자실");
+    let mut same = vec![];
+    for cols in 24..=100 {
+        assert_eq!(v(line, cols), Intact, "원문 · 폭 {cols}");
+        for bad in [
+            line.replace("교역자실", "교역 자실"),
+            line.replace("Work 한글", "Work한글"),
+            line.replace("Work 한글", "Work  한글"),
+            line.replace("교역자실", "교자실"),
+            line.replace("한글", "글한"),
+            line.replace("'a b'", "a b'"),
+            line.replace("cso", "c so"),
+            both.clone(),
+        ] {
+            if at(&bad, cols).0 == at(line, cols).0 {
+                same.push((cols, bad));
+            } else {
+                assert_ne!(v(&bad, cols), Intact, "{bad} · 폭 {cols}");
+            }
+        }
+    }
+    assert!(same.len() <= 4 && same.iter().all(|(_, b)| *b != both), "{same:?}");
 }

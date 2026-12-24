@@ -64,7 +64,7 @@ fn m1_logical_line_clipped_above_the_grid_is_flagged() {
     p.process(b"PS C:\\> ");
     p.process(LAUNCH.as_bytes());
     p.process(b" --model claude-opus-x-long-tail");
-    let (left, clipped) = crate::governance::cursor_left_view(p.screen());
+    let (left, clipped, _) = crate::governance::cursor_left_view(p.screen());
     assert!(!left.starts_with("PS C:\\>"), "전제: 앞이 그리드 밖으로 밀렸다 {left:?}");
     assert!(clipped, "앞이 잘린 논리 줄을 온전한 관측으로 냈다: {left:?}");
 }
@@ -74,7 +74,7 @@ fn m1_logical_line_clipped_above_the_grid_is_flagged() {
 fn m1_line_starting_inside_the_grid_is_not_clipped() {
     let mut p = vt100::Parser::new(3, 40, 100);
     p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nPS C:\\> cla");
-    let (left, clipped) = crate::governance::cursor_left_view(p.screen());
+    let (left, clipped, _) = crate::governance::cursor_left_view(p.screen());
     assert_eq!(left, "PS C:\\> cla");
     assert!(!clipped, "그리드 안에서 시작한 줄을 잘림으로 냈다");
     let p2 = screen_after(5, 120, format!("% {LAUNCH}").as_bytes());

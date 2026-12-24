@@ -174,14 +174,16 @@ class Task(Isolated):
         return task.cmd_checkout(SimpleNamespace(id="T", owner=owner, pid=None))
 
     def test_04_terminal(self):
+        # 쓰기락 획득 실패도 exit 9다. 종료 상태 재검사까지 가야 한다.
+        self.guard(patch.object(task, "_ownership_busy", side_effect=AssertionError("종료 상태 재검사 전 반환")))
         original = task._wlock
 
         @contextlib.contextmanager
         def after_finish(tid):
             with original(tid):
                 task._write_json_atomic(self.path, dict(id=tid, status=status, owner=None))
-            with original(tid):
-                yield
+            with original(tid) as held:
+                yield held
 
         for status in task.TERMINAL_STATUSES:
             with self.subTest(status=status), patch.object(task, "_wlock", after_finish):
@@ -230,6 +232,7 @@ class Task(Isolated):
     def test_05_force(self):
         # 해제자가 쓰기락을 기다리는 사이에 다른 호출이 먼저 해제·재배정한다.
         self.assertEqual(self.checkout("a"), 0)
+        self.guard(patch.object(task, "_ownership_busy", side_effect=AssertionError("새 담당자 대조 전 반환")))
         original = task._wlock
 
         @contextlib.contextmanager
@@ -237,8 +240,8 @@ class Task(Isolated):
             with patch.object(task, "_wlock", original):
                 self.assertEqual(task.cmd_release(SimpleNamespace(id=tid, owner="a", force=False)), 0)
                 self.assertEqual(self.checkout("b"), 0)
-            with original(tid):
-                yield
+            with original(tid) as held:
+                yield held
 
         args = SimpleNamespace(id="T", owner="master", force=True, force_reason="회수")
         with patch.object(task, "_wlock", after_turnover):

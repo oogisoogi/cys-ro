@@ -280,6 +280,19 @@ class DeptFirstBootWait(_Base):
         self.assertEqual(r.returncode, 0, out[-600:])
         self.assertGreaterEqual(took, 1.5, "전제: 승자 응답(2초 뒤) 전에 끝났다 — 대기 경로를 안 탔다(%.1f)" % took)
 
+    def test_failed_relaunch_keeps_the_existing_registration(self):
+        """sweep-pack C2(2026-12-24): 쓰던 부서를 다시 켜다 실패하면 전부터 있던 등록(이름 · 폴더 · 계정)까지 지웠다."""
+        before = {"socket": "s", "pack_dir": "p", "role": "dept-master", "display_name": "설교준비부",
+                  "cwd": self.t, "mission_key": "c0a1b2"}
+        with open(self.env["CYS_DEPTS_JSON"], "w") as f:
+            json.dump({"depts": {"probe": before}}, f)
+        r, _ = self._launch("die")
+        self.assertIn("데몬 기동 실패", r.stdout + r.stderr, "전제: 기동 실패 분기에 닿지 않았다")
+        with open(self.env["CYS_DEPTS_JSON"]) as f:
+            now = json.load(f)["depts"].get("probe") or {}
+        for k in ("display_name", "cwd", "mission_key"):
+            self.assertEqual(before[k], now.get(k), "다시 켜기 실패가 등록을 지웠다: %r" % now)
+
     def test_lock_naming_a_dead_pid_still_fails_fast(self):
         """락에 적힌 pid 가 죽었으면 승자가 아니다 — 지금처럼 「기동 중 종료」 조기 실패(정지 예산 기본 30초를 기다리지 않는다)."""
         out = self._assert_failed_and_cleaned("lost_dead", 10)

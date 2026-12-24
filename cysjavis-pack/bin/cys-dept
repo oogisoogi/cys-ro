@@ -2574,6 +2574,9 @@ launch_dept(){   # $1=name
     seed_acl "$pack"
     # ★J4: rotate 재귀에서는 등재 갱신 실패가 재기동을 막지 못한다(등재는 kill 이전에 이미 확인됐고
     #   이 호출은 socket/pack_dir 의 **갱신**이다 — 손상 원본에는 아무것도 쓰이지 않는다).
+    #   ★sweep-pack C2: 전부터 등재돼 있었는지를 갱신 **전에** 본다 — 기동 실패 정리는 이번에 새로 넣은 등재만 지운다
+    #   (쓰던 부서의 이름·폴더·계정 기록이 기동 한 번 실패로 사라졌다 · create 의 `_rr` 와 같은 규칙).
+    _rr=1; [ -z "$(reg_get_field "$name" socket 2>/dev/null)" ] || _rr=0
     rot_reg_quiet reg_upsert "$name" "$sock" "$pack" || { _rc=$?; rot_reg_degraded "$_rc" "등재 갱신(reg_upsert)" || exit "$_rc"; }
     # ★G3(W3): 계정격리 복원 — rotate 가 이 경로를 재귀 호출하므로, 여기서 계정 dir 을 유도하지
     #   않으면 **재기동 한 번으로 격리가 조용히 풀린다**(데몬 env 소실 → 자식 claude 가 오너 base
@@ -2669,7 +2672,7 @@ launch_dept(){   # $1=name
       # 기동 실패 시 reg_upsert 롤백 — 유령 부서(데몬 없는 레지스트리 항목) 잔류 방지
       # ★dbg-D10: 진행 인지 대기(boot_wait) · 실패 = 고아 회수 + 등록 원복 한 묶음(boot_fail_teardown).
       #   (1.1.8 병합 잠정 X-WAIT: 원작자 ready_wait·CYS_DEPT_READY_SECS 노브 대신 우리 boot_wait 유지 · 원작자 K2-07 sock_len_diag 는 수용)
-      boot_wait "$sock" "$pack" "$_dpid" || { boot_fail_teardown "$name" "$_dpid" "$sock" 1 || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }
+      boot_wait "$sock" "$pack" "$_dpid" || { boot_fail_teardown "$name" "$_dpid" "$sock" "$_rr" || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }
     fi
     seed_schedule "$pack"   # owner-progress-report 제거(부서는 최상위 보고 안 함) — 데몬 30초 핫리로드로 반영
     # ★G3: 시드 검증(+자기치유) — 데몬 env 전파에 의존하지 않는 belt(구 cysd·재기동 경로 대비).

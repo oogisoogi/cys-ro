@@ -2934,6 +2934,10 @@ def cmd_round_log(args):
     score, verdict = "-", args.verdict
     machine_fail, binding = False, None
     std = evaluator_std(args.evaluator)
+    if std is None:   # sweep-pack G2: 기록은 남기되(종전 동작), 수렴 판정에 안 들어간다는 것을 말없이 넘기지 않는다
+        print("[round-log] 주의: 평가자 이름 %r 은(는) 수렴 판정(gate-status)에 세지 않는다 — 검토 좌석이면 좌석 이름"
+              "(reviewer-codex · reviewer-claude-1 등)으로, 그 밖은 %s 로 적어라." % (args.evaluator, " · ".join(GATE_EVALUATORS)),
+              file=sys.stderr)
     # machine 평가자의 결정론 기록(앵커6 축1): --from-cmd는 기계검증 명령을 이 도구가
     # 직접 실행해 exit code로 verdict를 자동 기록한다 — master(전환 이해당사자)의
     # 전사(轉寫)를 거치지 않는 producer≠evaluator 경로.
@@ -3270,7 +3274,9 @@ GATE_EVALUATORS = ("gemini", "codex", "master", "machine")
 # 표기 이주(2026-06-13): 구 Gemini CLI → Antigravity CLI(agy). 문서·라운드 기록이 'agy'로
 # 표기해도 표준 평가자 'gemini'로 매핑한다(역할명 reviewer-gemini·어댑터 키 'gemini'와의
 # 계약은 무변 — 식별자 층은 유지, 표기 층만 agy).
+# sweep-pack G2: 검토 좌석의 역할명(원래 자리 · Claude 대체)도 그 자리의 평가자로 읽는다 — 짝은 REVIEWER_SLOTS 가 정본.
 EVALUATOR_ALIASES = {"agy": "gemini"}
+EVALUATOR_ALIASES.update((role, native) for slot in REVIEWER_SLOTS for role, native in ((slot[0], slot[1]), (slot[2], slot[1])))
 APPROVE_PREFIXES = ("pass", "수렴", "approve", "accept", "ok", "green", "승인")  # ★G8: enum ACCEPT 수용
 # 부정 토큰이 하나라도 있으면 무조건 미승인 — 한국어 부정은 접미에 붙으므로("승인 불가"·
 # "수렴 실패") 접두 매칭만으로는 게이트가 열린다(적대 검증 6차 R1 HIGH-1). 부정이 승인을
@@ -5320,6 +5326,13 @@ def cmd_self_test(args):
         assert evaluator_std("agy") == "gemini" and evaluator_std("agy:r2") == "gemini", \
             "agy 별칭 매핑 실패"
         assert evaluator_std("agycorp") is None, "'agycorp' 오탐"
+        # sweep-pack G2: 기본 설치(대체 검토자)의 좌석 이름으로 적은 통과가 어느 평가자로도 안 읽혀 끝내 「미수렴」 이었다.
+        for _seat, _std in (("reviewer-gemini", "gemini"), ("reviewer-claude-1", "gemini"),
+                            ("reviewer-codex", "codex"), ("reviewer-claude-2", "codex"),
+                            ("reviewer-claude-10", None)):
+            assert evaluator_std(_seat) == _std, "검토 좌석 이름 매핑 오류: %s" % _seat
+        assert [evaluator_std(p[2]) for p in REVIEWER_SLOTS] == [evaluator_std(p[0]) for p in REVIEWER_SLOTS], \
+            "대체 검토자와 원래 자리의 평가자가 다르다"
         # ★WP-6 종료 사유(stop_reason) 순수 배터리 — 정본 §4 WP-6 의 5값과 판정 규칙을 박제한다.
         assert STOP_REASONS == ("accepted", "stopped_budget", "stopped_stagnation",
                                 "needs_investigation", "open"), "stop_reason enum 변형"

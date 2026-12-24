@@ -131,6 +131,7 @@ env 노브:
 """
 import argparse
 import contextlib
+import contextvars
 import glob
 import hashlib
 import json
@@ -170,6 +171,8 @@ ITEM_LOCKS_DIR = os.path.join(APPROVALS_DIR, "item-locks")   # 1124 fix2: rid �
 #   쥔 쪽이 되풀이를 다 써도 기다리는 쪽이 잠금 없이 떨어지지 않게. 잠금을 못 잡은 쪽은 되풀이 0(종전 1회 교체).
 ITEM_LOCK_WAIT_S = 5.0
 STATE_LOCK_WAIT_S = 5.0
+APPEND_WAIT_S = 0.5
+_append_deadline = contextvars.ContextVar("append_deadline", default=None)
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 LEDGER = os.path.join(APPROVALS_DIR, "ledger.jsonl")
 STATE_PATH = os.path.join(APPROVALS_DIR, "state.json")
@@ -363,18 +366,38 @@ def _read_json(path, unreadable=False):
     return (d, None) if isinstance(d, dict) else (None, "corrupt")
 
 
+@contextlib.contextmanager
+def _append_lock(path, must=False):
+    # 잠금을 제때 못 잡으면(부하 · 잠든 쪽) 줄을 버리지 않고 종전처럼 잠금 없이 덧붙인다 — O_APPEND 한 줄이라 겹쳐 쓰지 않는다.
+    #   승인 기록이 사라지는 것이 세대 회전과 겹치는 것보다 나쁘다. must(회전)만 못 잡으면 그만둔다(다음 번에 다시).
+    # state·item 안에서도 부른다. 파일별 짧은 끝단 잠금 — 안에서 다른 잠금을 잡거나
+    # _ledger_append 로 실패를 보고하지 않는다. 원장 자체는 FileLock 의 보유자 기록 금지.
+    if not hasattr(_lock, "FileLock"):
+        sys.stderr.write("[approval-queue] javis_lock 부재 — 기존 무락 기록\n")
+        yield
+        return
+    deadline = _append_deadline.get()
+    wait = APPEND_WAIT_S if deadline is None else max(0, deadline - time.monotonic())
+    with _lock.FileLock(os.fspath(path) + ".lock", blocking=True, timeout=wait, poll=0.01, soft=True) as lk:
+        if lk.status != _lock.ACQUIRED:
+            if must:
+                raise OSError("원장 잠금 실패(%s): %s" % (lk.status, path))
+            sys.stderr.write("[approval-queue] 원장 잠금 못 잡음(%s) — 잠금 없이 덧붙임: %s\n" % (lk.status, path))
+        yield
+
+
 def _append_jsonl(path, obj):
     """append-only 1줄 — 기록 실패는 무해히 흘리되 침묵하지 않는다(stderr 1줄)."""
     if _NO_WRITE:
         return False                            # R5c — 거부 사유는 stderr 로만(원장 생성 금지)
-    if path == LEDGER:
-        # ★M3: 헤더는 **원장을 만드는 모든 경로**보다 앞서야 세대 첫 줄이 된다. `_item_claim`
-        #   에서만 부르면 `daemon_baseline` 같은 선행 append 가 헤더 없는 세대를 만든다.
-        _ensure_ledger_file()
     try:
+        line = json.dumps(javis_scrub.scrub_obj(obj), ensure_ascii=False) + "\n"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(javis_scrub.scrub_obj(obj), ensure_ascii=False) + "\n")
+        with _append_lock(path):
+            if path == LEDGER:
+                _write_ledger_header()  # ★M3: 모든 첫 append 보다 앞서야 한다.
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
         return True
     except OSError as e:
         sys.stderr.write("[approval-queue] 원장 기록 실패(%s): %s\n" % (path, e))
@@ -413,16 +436,19 @@ def _ensure_ledger_file():
     """
     if _NO_WRITE:
         return
-    with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-        try:
-            fd = os.open(LEDGER, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            return
+    os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+    with _append_lock(LEDGER):
+        _write_ledger_header()
+
+
+def _write_ledger_header():
+    """LEDGER 덧붙이기 잠금 안에서 부른다. 잠금을 못 잡은 때도 있어 머리 줄도 O_APPEND 로 — 앞선 형제의 줄을 덮지 않는다."""
+    with contextlib.suppress(FileExistsError):
+        fd = os.open(LEDGER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o644)
         # ★M3 세대 헤더 — `O_EXCL` 이라 세대당 정확 1줄이다. 빈 파일로 두면 "선실체화된 새
         #   원장"과 "내용이 통째로 지워진 원장"이 구분되지 않는다(0바이트 모호성). 헤더는
         #   리플레이가 무시하는 event 라 복원 의미론에 영향을 주지 않는다.
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"event": "ledger_opened", "ts": _now(),
                                 "generation": len(_generations(LEDGER)),
                                 "note": "세대 헤더(선실체화 표식) — 내용 0줄 = 비정상 신호"},
@@ -590,7 +616,10 @@ def _item_claim(item):
     #   원장이 없는 상태는 이 순서로 구조적으로 만들어지지 않으며, 그래야 "항목 실재 + 세대 0 =
     #   원장 전멸" 판정이 형제의 중간 상태를 오탐하지 않는다. 빈 파일이면 리플레이 결과도 비므로
     #   판정에 영향을 주지 않는다(존재 자체가 신호다).
-    _ensure_ledger_file()
+    try:
+        _ensure_ledger_file()
+    except OSError as e:
+        raise SchemaError("항목 생성 전 원장 준비 실패: %s" % e) from e
     os.makedirs(ITEMS_DIR, exist_ok=True)
     tmp = "%s.tmp.%s.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
     try:
@@ -702,6 +731,14 @@ def _rotate_preserving(path):
 
 
 # ── 원장 리플레이 복원(S3 · R1 판정 근거) ────────────────────────────────────
+def _ledger_lines(f):
+    for raw in f:
+        line = raw.decode("utf-8", errors="replace")
+        # 문자열 안에서 끊긴 한글도 JSON 으로는 유효할 수 있다. 원래 있던 � 는 보존.
+        broken = "\ufffd" in line and line.encode("utf-8") != raw
+        yield line.strip(), broken
+
+
 def _replay_ledger():
     """({key: item}, info) — `queued` 스냅샷 + 후속 사건 재적용(전 세대 이어 읽기).
 
@@ -718,19 +755,18 @@ def _replay_ledger():
             "torn_lines": 0, "foreign_lines": 0, "damaged": False, "why": None}
     for path in gens:
         try:
-            f = open(path, encoding="utf-8")  # noqa: SIM115 — with 로 즉시 감싼다
+            f = open(path, "rb")  # noqa: SIM115 — with 로 즉시 감싼다
         except OSError as e:
             info["damaged"] = True
             info["why"] = "세대 판독 실패(%s): %s" % (_relativize(path), e)
             continue
         with f:
-            lines = f.readlines()
-        for ln in lines:
-            ln = ln.strip()
+            lines = list(_ledger_lines(f))
+        for ln, broken in lines:
             if not ln:
                 continue
             try:
-                d = json.loads(ln)
+                d = None if broken else json.loads(ln)
             except ValueError:
                 d = None
             if not isinstance(d, dict):
@@ -770,12 +806,13 @@ def _ledger_open_keys():
     keys = set()
     for path in _generations(LEDGER):
         try:
-            f = open(path, encoding="utf-8")  # noqa: SIM115
+            f = open(path, "rb")  # noqa: SIM115
         except OSError:
             return None
         with f:
-            for ln in f:
-                ln = ln.strip()
+            for ln, broken in _ledger_lines(f):
+                if broken:
+                    return None
                 if not ln:
                     continue
                 if not (ln.startswith("{") and ln.endswith("}")):
@@ -1085,9 +1122,14 @@ def _save_state(state, retry=True):
 def _state_update(fn):
     """짧은 임계구역 — 로드→판정→저장만. 외부 I/O 금지(S1)."""
     with _state_lock() as locked:
-        state = _load_state()
-        out = fn(state)
-        _save_state(state, retry=locked)   # 무락 degrade = 되풀이 0(1124 fix2 F6)
+        # TTL sweep 등 여러 줄이 한꺼번에 나와도 state 안에서 기다리는 상한은 한 번분.
+        token = _append_deadline.set(time.monotonic() + APPEND_WAIT_S)
+        try:
+            state = _load_state()
+            out = fn(state)
+            _save_state(state, retry=locked)   # 무락 degrade = 되풀이 0(1124 fix2 F6)
+        finally:
+            _append_deadline.reset(token)
     return out
 
 
@@ -1138,12 +1180,12 @@ def _wakeup_ledger_verdict(wakeup_id):
         return None, "wakeup 원장 없음"
     verdict, why = None, None
     try:
-        f = open(WAKEUP_LEDGER, encoding="utf-8")  # noqa: SIM115 — with 로 즉시 감싼다
+        f = open(WAKEUP_LEDGER, "rb")  # noqa: SIM115 — with 로 즉시 감싼다
     except OSError as e:
         return None, "wakeup 원장 판독 실패: %s" % e
     with f:
-        for ln in f:
-            if wakeup_id not in ln:
+        for ln, broken in _ledger_lines(f):
+            if broken or wakeup_id not in ln:
                 continue
             with contextlib.suppress(ValueError):
                 d = json.loads(ln)
@@ -1734,7 +1776,8 @@ def _retention_sweep(state, items, ttl):
     for p in (LEDGER, OUTBOX):
         with contextlib.suppress(OSError):
             if os.path.isfile(p) and os.path.getsize(p) > rotate_at:
-                _rotate_preserving(p)
+                with _append_lock(p, must=True):
+                    _rotate_preserving(p)
                 _ledger_append({"event": "ledger_rotated", "path": _relativize(p),
                                 "generations": len(_generations(p)),
                                 "note": "세대 보존(폐기 0) — 리플레이가 오래된 세대부터 이어 읽는다"})

@@ -8,8 +8,8 @@
 이 스크립트가 하는 일 (happy path LLM 판단 0회):
   tick      — 판단만·짧게. 게이트 6종 전부 통과하면 집행자를 setsid detach 로 스폰하고 즉시 종료.
               in-flight 사이클이 있으면 감독(죽은 집행자 인계 포함), phase=cleared 면 사후검증.
-  execute   — 집행자(detach 자식). 선통보 → cys cycle-agent 를 **자식으로** 실행하며 3초 간격
-              kill-switch 폴링(감지 즉시 자식 SIGTERM) → settle → 사후검증 → 종결.
+  execute   — 집행자(detach 자식). 선통보 → cys cycle-agent 를 **자식으로** 실행하며 1초 간격
+              kill-switch 폴링(clear 송신 전 자식 SIGTERM) → settle → 사후검증 → 종결.
   audit     — S0 shadow 오탐 oracle 집계(설계 §5). would_fire ↔ 직후 관측 레코드 대조.
   reset     — lockout 해제(운영자 수동·사유 원장 기록).
   bootstrap-verifier — 검증자 전용 pane 신설 + 워처 기동(게이트6의 전제 생성).
@@ -20,7 +20,7 @@
   - 자동 clear 의 유일 경로는 `cys cycle-agent --verifier` 다. 이 스크립트는 clear 를 직접 타이핑하지 않는다.
   - **`--force-no-verify` 는 어떤 경로로도 argv 에 실리지 않는다** (아래 build_cycle_agent_argv 참조·self-test 가 박제).
   - kill-switch 는 4중: ①데몬 pause(스케줄 동결) ②cys gate-check ③PAUSED 파일 절대경로 2중
-    ④in-flight 3초 폴링 + 자식 SIGTERM.
+    ④in-flight 1초 폴링 + clear 송신 전 자식 SIGTERM.
   - 게이트 실패·측정 모호·원장 미완결 = 무집행(fail-closed). 오탐보다 미집행이 안전측.
   - 기본 모드는 shadow: would_fire 를 원장에 기록만 하고 아무것도 발화하지 않는다.
 
@@ -29,6 +29,7 @@ exit: 0=정상 / 1=오류 / 2=게이트 미통과(정상 skip) / 4=kill-switch /
    command 문자열 끝에 `; exit 0` 을 붙여 정상 skip(2)이 매분 에러로 보이지 않게 한다(IMPL_NOTES_A §5).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -188,6 +189,13 @@ def paused_paths():
             os.path.join(PROJECT, "_round", PAUSED_BASENAME)]
 
 
+def _department_socket():
+    # 본부와 lease·heartbeat·원장을 공유하므로 부서 데몬은 진입 전에 제외한다.
+    return any(part.lower().startswith("cys-dept-")
+               for key in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET")
+               for part in os.environ.get(key, "").strip().replace("\\", "/").split("/"))
+
+
 def state_socket_dir():
     """cys 소켓 부모 디렉터리 = 데몬 상태 디렉터리(feed.jsonl 이 사는 곳)."""
     sock = (os.environ.get("AITERM_SOCKET", "").strip()
@@ -336,6 +344,18 @@ def ledger_append(rtype, actor, fields, timeout=15):
     return False, "javis_state_ledger.py 부재"
 
 
+@contextlib.contextmanager
+def _ledger_lock(path):
+    # reset 이 원장 자체를 교체한다. 열기 전부터 같은 옆 파일로 append 와 직렬화.
+    with open(os.fspath(path) + ".lock", "a+b") as guard:
+        if os.name == "nt":
+            guard.seek(0)
+            _msvcrt.locking(guard.fileno(), _msvcrt.LK_LOCK, 1)  # 실패 시 교체 금지
+        else:
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+        yield  # close 로 해제
+
+
 def log_append(record, path=None):
     """CYCLE_LOG 1줄 append — O_APPEND + flock + **단일 os.write**(인터리빙 0).
 
@@ -359,6 +379,11 @@ def log_append(record, path=None):
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
+    with _ledger_lock(path):
+        _append_line(path, data)
+
+
+def _append_line(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -375,8 +400,12 @@ def read_ledger(path=None):
     path = path or CYCLE_LOG
     records, bad = [], 0
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            for raw in f:
+                line = raw.decode("utf-8", errors="replace")
+                if "\ufffd" in line and line.encode("utf-8") != raw:
+                    bad += 1  # 문자열 안에서 깨져도 정상 종결·reset 으로 쓰지 않는다.
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -1776,7 +1805,7 @@ def cmd_execute(args):
             st["lease"]["fired_at"] = start_ts
             save_state(st)
 
-    # 3) cycle-agent 를 자식으로 — 1s 간격 kill-switch 폴링, 감지 즉시 SIGTERM
+    # 3) cycle-agent 를 자식으로 — clear 송신 전에는 정지 감지 즉시 SIGTERM
     argv = build_cycle_agent_argv(role, cid, files, lease.get("fire_id"))
     _set_phase(cid, role, surface, "fired",
                {"argv": argv, "baseline": bl["path"], "file_set": bl["file_set"],
@@ -1785,15 +1814,22 @@ def cmd_execute(args):
                 "residual_window_note": RESIDUAL_WINDOW_NOTE})
     ledger_append("cycle", "cycle-autopilot",
                   {"phase": "fired", "id": nonce_for(cid), "role": role})
-    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **NOWIN)
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **NOWIN)
     # 자식 출력은 별도 스레드로 계속 빨아낸다 — 1s 폴링 루프가 PIPE 를 안 읽어 자식이
     # 블로킹되면 kill-switch 감시 자체가 무의미해진다.
     sink = {"buf": [], "residual": None}
+    clear_sent = threading.Event()
 
     def _drain():
         try:
             for line in child.stdout:
+                # cys.rs: 3분할의 5/7은 C-u 직후라 아직 중단 대상. 원자 성공·송신 결과
+                # 불명·6/7 이후는 이미 비웠을 수 있다. tail 절단과 무관하게 기억한다.
+                if (line.startswith(("[cycle 6/7]", "[cycle 7/7]"))
+                        or (line.startswith("[cycle 5/7] ") and
+                            (line.rstrip().endswith("(원자 송신)") or " outcome unknown (" in line))):
+                    clear_sent.set()
                 residual = parse_residual_window(line)
                 if residual is not None:
                     sink["residual"] = residual
@@ -1810,8 +1846,10 @@ def cmd_execute(args):
         rc = child.poll()
         if rc is not None:
             break
-        k, kr = kill_switch()
-        if k:
+        # gate-check 왕복 중에도 송신될 수 있다. 이후는 자식의 기존 전체 시한 안에서
+        # 실효 확인·재주입·quiesce 해제를 마치게 한다(새 시한을 주지 않음).
+        k, kr = (False, "") if clear_sent.is_set() else kill_switch()
+        if k and not clear_sent.is_set():
             aborted = kr
             try:
                 child.terminate()          # SIGTERM — stage3 allow 이전 kill = clear 불가능
@@ -1830,11 +1868,16 @@ def cmd_execute(args):
     if aborted is not None:
         # [P0-2] SIGTERM 으로 접힌 cycle-agent 는 자기 quiesce-off 를 못 쳤을 수 있다 — 봉합.
         release_quiesce(surface, cid, role, "in-flight kill-switch abort")
+        # 출력과 종료의 경합: 실패 종결은 유지하되 실제 세션·nonce를 별도 확인한다.
+        time.sleep(SETTLE_SECS)
+        v = post_verify(role, cid, dict(lease, fired_at=start_ts), observe_only=True)
+        effect = _clear_report(v)
         _finalize(cid, role, surface, "failed",
                   {"reason": "in-flight kill-switch: %s" % aborted, "child_rc": rc,
-                   "tail": tail[-400:], "residual_window_note": RESIDUAL_WINDOW_NOTE})
-        escalate("[CYCLE-AUTOPILOT] cycle-%d %s in-flight kill-switch 로 중단(%s)."
-                 % (cid, role, aborted),
+                   "tail": tail[-400:], "residual_window_note": RESIDUAL_WINDOW_NOTE,
+                   "post_verify": v["verdict"], "effect": effect})
+        escalate("[CYCLE-AUTOPILOT] cycle-%d %s in-flight kill-switch 로 중단(%s). %s"
+                 % (cid, role, aborted, effect),
                  task_key="autopilot-killswitch")       # ★I3: 사건 종류별 병합 단위
         return EXIT_KILL
 
@@ -2035,7 +2078,15 @@ def _count_nonce(session_file, cycle_id):
         return 0
 
 
-def post_verify(role, cycle_id, lease, takeover=False):
+def _clear_report(v):
+    if v["verdict"] == "failed_preclear":
+        return "세션 불변"
+    if not (v["measurement_valid"] and v["session_changed"]):
+        return "세션 교체 여부 판정 불능"
+    return "세션 교체 · " + ("재주입 nonce 확인" if v["b_nonce"] else "재주입 미확인")
+
+
+def post_verify(role, cycle_id, lease, takeover=False, observe_only=False):
     start_ts = (lease or {}).get("fired_at") or (lease or {}).get("started_at") or 0.0
     pre = (lease or {}).get("pre") or {}
     files = (lease or {}).get("save_files") or []   # [R2-A] 단일 출처 — 재파생 금지
@@ -2058,6 +2109,8 @@ def post_verify(role, cycle_id, lease, takeover=False):
     if not files:
         v["save_files_missing"] = True
     v["save_mtimes"] = {os.path.basename(f): mtimes[f] for f in mtimes}
+    if observe_only:  # 중단 경로는 호출자가 failed 종결·통지한다. 중복 종결·주입 금지.
+        return v
 
     # ⓒ /clear 큐 걸림 — 재집행 금지, 복원 포인터만 멱등 선적재
     if not v["a_effective"] and (v.get("queue_depth") or 0) > 0:
@@ -2073,7 +2126,7 @@ def post_verify(role, cycle_id, lease, takeover=False):
     ledger_append("cycle", "cycle-autopilot",
                   {"phase": v["verdict"], "id": nonce_for(cycle_id), "role": role})
     if v["verdict"] != SUCCESS_PHASE:
-        reasons = [v.get("reason") or v["verdict"]]
+        reasons = [_clear_report(v), v.get("reason") or v["verdict"]]
         if v["stale_recovery"]:
             reasons.append("stale=%s" % ",".join(os.path.basename(x) for x in v["stale_recovery"]))
         escalate("[CYCLE-AUTOPILOT] cycle-%d %s 사후검증 %s(%s). 해제: "
@@ -2144,9 +2197,37 @@ def cmd_audit(args):
 
 
 # ── reset / status / bootstrap-verifier ───────────────────────────────
+def _repair_ledger():
+    """명시적 reset 에서만 복구. 정상 원장·판독 실패는 교체하지 않는다."""
+    import tempfile
+    os.makedirs(os.path.dirname(CYCLE_LOG), exist_ok=True)
+    with _ledger_lock(CYCLE_LOG):
+        records, bad = read_ledger()
+        if bad < 0:
+            raise OSError("원장 판독 불가 — reset 중단")
+        if not bad:
+            return
+        # 원본에 옆 이름을 먼저 준 뒤 원자 교체 — 중간 실패에도 원장이 사라지는 창 0.
+        backup = CYCLE_LOG + ".corrupt-%d" % time.time_ns()
+        tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(CYCLE_LOG), delete=False)
+        try:
+            with tmp:
+                for rec in records:
+                    tmp.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.link(CYCLE_LOG, backup)
+            os.replace(tmp.name, CYCLE_LOG)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp.name)
+        print("손상 %d줄 — 원본 보존: %s" % (bad, backup), file=sys.stderr)
+
+
 def cmd_reset(args):
     now_ts = time.time()
     with _StateLock():
+        _repair_ledger()
         st = load_state()
         lease = st.get("lease")
         cleared = None
@@ -4020,6 +4101,9 @@ def main(argv=None):
     if args.cmd not in table:
         ap.print_help()
         return EXIT_ERR
+    if args.cmd != "self-test" and _department_socket():
+        print(json.dumps({"result": "skip", "reason": "부서 데몬은 자동 순환 제외"}, ensure_ascii=False))
+        return EXIT_OK if args.cmd in ("tick", "bootstrap-verifier") else EXIT_GATE
     try:
         return table[args.cmd](args)
     except Exception as e:  # noqa: BLE001 — 최상위는 항상 코드로 답한다

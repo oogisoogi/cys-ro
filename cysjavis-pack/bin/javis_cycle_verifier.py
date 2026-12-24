@@ -39,6 +39,7 @@
 exit: 0=정상 / 1=오류 / 2=게이트 미통과(정상 skip) / 4=kill-switch / 5=원장 미완결 fail-closed
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -192,6 +193,13 @@ def paused_paths():
             os.path.join(PROJECT, "_round", PAUSED_BASENAME)]
 
 
+def _department_socket():
+    # 본부와 lease·heartbeat·원장을 공유하므로 부서 데몬은 진입 전에 제외한다.
+    return any(part.lower().startswith("cys-dept-")
+               for key in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET")
+               for part in os.environ.get(key, "").strip().replace("\\", "/").split("/"))
+
+
 def state_socket_dir():
     """cys 소켓 부모 디렉터리 = 데몬 상태 디렉터리(feed.jsonl 이 사는 곳)."""
     sock = (os.environ.get("AITERM_SOCKET", "").strip()
@@ -340,6 +348,18 @@ def ledger_append(rtype, actor, fields, timeout=15):
     return False, "javis_state_ledger.py 부재"
 
 
+@contextlib.contextmanager
+def _ledger_lock(path):
+    # reset 이 원장 자체를 교체한다. 열기 전부터 같은 옆 파일로 append 와 직렬화.
+    with open(os.fspath(path) + ".lock", "a+b") as guard:
+        if os.name == "nt":
+            guard.seek(0)
+            _msvcrt.locking(guard.fileno(), _msvcrt.LK_LOCK, 1)  # 실패 시 교체 금지
+        else:
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+        yield  # close 로 해제
+
+
 def log_append(record, path=None):
     """CYCLE_LOG 1줄 append — O_APPEND + flock + **단일 os.write**(인터리빙 0).
 
@@ -363,6 +383,11 @@ def log_append(record, path=None):
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
+    with _ledger_lock(path):
+        _append_line(path, data)
+
+
+def _append_line(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -379,8 +404,12 @@ def read_ledger(path=None):
     path = path or CYCLE_LOG
     records, bad = [], 0
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            for raw in f:
+                line = raw.decode("utf-8", errors="replace")
+                if "\ufffd" in line and line.encode("utf-8") != raw:
+                    bad += 1  # 문자열 안에서 깨져도 정상 종결·reset 으로 쓰지 않는다.
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -807,13 +836,33 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
     role = role_from_title(rec.get("title"))
     entries, unparsed = parse_body(rec.get("body"))
     # [v2.1 ①] in-flight lease + 사이클 baseline 을 결합해 심사한다.
+    deadline = time.monotonic() + (ALLOW_RECHECK_MAX if wait_idle else 0)
     lease = (read_json_file(STATE_JSON) or {}).get("lease")
-    bl = None
+    bl = path = None
     if isinstance(lease, dict) and lease.get("cycle_id") is not None:
-        bl = read_json_file(lease.get("baseline_path")
-                            or baseline_path(lease["cycle_id"]))
-    res = adjudicate_body(entries, unparsed, rec.get("created_at") or started,
-                          lease=lease, baseline_rec=bl, role_from_req=role)
+        path = lease.get("baseline_path") or baseline_path(lease["cycle_id"])
+        bl = read_json_file(path)
+    while True:
+        res = adjudicate_body(entries, unparsed, rec.get("created_at") or started,
+                              lease=lease, baseline_rec=bl, role_from_req=role)
+        # cycle-agent 는 한 파일만 바뀌어도 요청한다. 같은 사이클의 나머지 저장만
+        # 유휴 재확인과 한 시한 안에서 기다린다. 매번 전 파일을 처음부터 대조한다.
+        left = deadline - time.monotonic()
+        if left <= 0 or not res["evidence"] or unparsed or res["verdict"] == V_ALLOW:
+            break
+        # 미생성 파일의 첫 저장도 기다리되 기존 파일 소실·판독 실패는 즉시 거절.
+        base = bl.get("files") or {}
+        if any(f["exists"] or (base.get(f["path"]) or {}).get("exists") is not False
+               for f in res["files"] if f["state"] == "missing-or-unreadable"):
+            break
+        time.sleep(min(POLL_SECS, left))
+        current = (read_json_file(STATE_JSON) or {}).get("lease")
+        if (not isinstance(current, dict) or current.get("cycle_id") != lease.get("cycle_id")
+                or current.get("baseline_path") != lease.get("baseline_path")
+                or read_json_file(path) != bl):
+            lease = None
+        else:
+            lease = current
     res.update({"request_id": request_id, "role": role,
                 "surface_id": rec.get("surface_id"),
                 "created_at": rec.get("created_at"), "title": rec.get("title"),
@@ -838,7 +887,7 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
         return res
 
     if res["verdict"] == V_ALLOW:
-        ok, why = _allow_recheck(rec.get("surface_id"), runner=runner, wait_idle=wait_idle)
+        ok, why = _allow_recheck(rec.get("surface_id"), runner=runner, deadline=deadline)
         res["recheck"] = why
         if not ok:
             res["verdict"] = V_DENY_STALE if "유휴" in why or "idle" in why else V_DENY_AMBIGUOUS
@@ -848,14 +897,15 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
     return res
 
 
-def _allow_recheck(surface_id, runner=run, wait_idle=True):
+def _allow_recheck(surface_id, runner=run, wait_idle=True, deadline=None):
     """kill-switch + 대상 유휴 재확인. 유휴 미달이면 ALLOW_RECHECK_MAX 까지 대기."""
     killed, why = kill_switch(runner=runner)
     if killed:
         return False, "kill-switch: %s" % why
     if surface_id is None:
         return False, "대상 surface_id 부재"
-    deadline = time.time() + (ALLOW_RECHECK_MAX if wait_idle else 0)
+    if deadline is None:
+        deadline = time.monotonic() + (ALLOW_RECHECK_MAX if wait_idle else 0)
     last = "미측정"
     while True:
         status = fetch_status(runner=runner)
@@ -870,9 +920,10 @@ def _allow_recheck(surface_id, runner=run, wait_idle=True):
             if killed2:
                 return False, "kill-switch(재확인): %s" % why2
             return True, last
-        if time.time() >= deadline:
+        left = deadline - time.monotonic()
+        if left <= 0:
             return False, "대상 유휴 미달(%s) — %.0fs 대기 후 포기" % (last, ALLOW_RECHECK_MAX)
-        time.sleep(POLL_SECS)
+        time.sleep(min(POLL_SECS, left))
 
 
 def _finish(res, apply_reply, runner, escalate_it=False):
@@ -1355,6 +1406,9 @@ def main(argv=None):
     if args.cmd not in table:
         ap.print_help()
         return EXIT_ERR
+    if args.cmd != "self-test" and _department_socket():
+        print(json.dumps({"result": "skip", "reason": "부서 데몬은 자동 순환 제외"}, ensure_ascii=False))
+        return EXIT_GATE
     try:
         return table[args.cmd](args)
     except KeyboardInterrupt:

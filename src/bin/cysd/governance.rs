@@ -3766,7 +3766,7 @@ fn adopt_unread_tombstones(daemon: &Arc<Daemon>, prev: &PrevTopology) {
         PrevTopology::Unreadable { .. } => return,
         PrevTopology::Missing => std::collections::HashSet::new(),
         // 시작 때의 손상 처리와 같이 세대 스냅샷으로 복구를 시도한다.
-        PrevTopology::Corrupt { .. } => tombstones_from_latest_generation(),
+        PrevTopology::Corrupt { .. } => tombstones_from_latest_generation(&crate::state::state_dir(&daemon.socket_path)),
         PrevTopology::Valid { tombstones, .. } => tombstones.clone(),
     };
     {
@@ -3932,10 +3932,84 @@ fn _tombs_from_value(v: &serde_json::Value) -> std::collections::HashSet<String>
         .unwrap_or_default()
 }
 
-/// ★W2/P0-3: 세대 스냅샷(~/.cys/state-generations/<gen>/topology.json)의 최신 tombstones 폴백.
+/// javis_state_snapshot.py 는 같은 이름이 여럿이면 모두 경로 해시 8자를 붙인다.
+/// source 는 대조만 한다. 여는 이름은 세대 바로 아래의 두 꼴뿐이다.
+fn generation_topology_name<'a>(manifest: &'a Value, want: &str, windows: bool) -> Option<&'a str> {
+    let key = |s: &str| if windows { s.replace('\\', "/").to_lowercase() } else { s.to_owned() };
+    let want = key(want);
+    let mut rows = manifest["files"].as_array()?.iter().filter(|row| {
+        row["source"].as_str().is_some_and(|source| key(source) == want)
+    });
+    let name = rows.next()?["stored_as"].as_str()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    let hashed = name.strip_suffix("__topology.json").is_some_and(|tag| {
+        tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    (name == "topology.json" || hashed).then_some(name)
+}
+
+/// manifest 와 본문 모두 링크를 따라가지 않는다. 연 파일의 종류·하드 링크 수도 확인한다.
+fn generation_json(dir: &std::path::Path, name: &str) -> Option<Value> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let parent = cys::dirat::open_dir(dir).ok()?;
+        let name = std::ffi::CString::new(name).ok()?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: 살아 있는 폴더 핸들·한 성분의 C 문자열. 새 fd 의 소유권은 File 에 한 번만 넘긴다.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let file = cys::bound_open::open_file_under(dir.parent()?, &dir.join(name)).ok()?;
+        // SAFETY: 열린 파일의 핸들, 출력 구조체는 0 으로 초기화한다.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 || info.nNumberOfLinks != 1 {
+            return None;
+        }
+        file
+    };
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+/// manifest 없는 옛 세대만 단일 이름을 쓴다. 읽기 실패·손상·타 부서뿐이면 앞 세대로.
+fn generation_topology(dir: &std::path::Path, source: &std::path::Path) -> Option<Value> {
+    if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    match std::fs::symlink_metadata(dir.join("manifest.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => generation_json(dir, "topology.json"),
+        Ok(meta) if meta.is_file() => {
+            let manifest = generation_json(dir, "manifest.json")?;
+            let name = generation_topology_name(&manifest, source.to_str()?, cfg!(windows))?;
+            generation_json(dir, name)
+        }
+        _ => None,
+    }
+}
+
+/// ★W2/P0-3: 세대 스냅샷(~/.cys/state-generations/<gen>)의 최신 tombstones 폴백.
 /// 손상 topology 복구용 — best-effort(스냅샷 부재/없음=빈 집합).
-fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
+fn tombstones_from_latest_generation(state_dir: &std::path::Path) -> std::collections::HashSet<String> {
     let root = cys::home_dir().join(".cys").join("state-generations");
+    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+        return std::collections::HashSet::new();
+    }
+    let source = state_dir.join("topology.json");
     let mut gens: Vec<String> = match std::fs::read_dir(&root) {
         Ok(rd) => rd
             .flatten()
@@ -3946,11 +4020,8 @@ fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
     };
     gens.sort();
     for g in gens.iter().rev() {
-        let p = root.join(g).join("topology.json");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                return _tombs_from_value(&v);
-            }
+        if let Some(v) = generation_topology(&root.join(g), &source) {
+            return _tombs_from_value(&v);
         }
     }
     std::collections::HashSet::new()
@@ -4070,7 +4141,7 @@ pub fn load_start_tombstones(socket_path: &std::path::Path) -> StartTombstones {
             let name = format!("topology.json.corrupt-{ts}");
             let corrupt = dir.join(&name);
             let moved = std::fs::rename(&p, &corrupt).is_ok();
-            let recovered = tombstones_from_latest_generation();
+            let recovered = tombstones_from_latest_generation(&dir);
             eprintln!(
                 "[cysd] ★P0-3 topology.json 손상({e}) — {} isolate + 세대 스냅샷 tombstones 폴백({}개 복구)",
                 corrupt.display(),
@@ -31936,6 +32007,81 @@ mod tests {
     // 격상해 handlers::tests(수동 reap RPC의 grace 판정 테스트)와 **한 락을 공유**한다.
     // 모듈별 사설 락 두 개는 서로를 직렬화하지 못해 CYS_REAP_EXITED_GRACE_SECS 경합 flake 가 난다.
     use super::{ReapEnvGuard, REAP_ENV_LOCK};
+
+    /// TICKET=cx-cysr-rustseat-1224 — 깨진 원본에서 시작해 본부와 부서가 각자 자기 묘비만 얻는다.
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_corrupt_topology_recovers_only_own_generation() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("rustseat");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let main = home.join(".local/state/cys");
+        let dept = home.join(".local/state/cys-dept-a");
+        let recover = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("topology.json"), "{").unwrap();
+            super::load_start_tombstones(&dir.join("cys.sock")).last_persisted
+        };
+        let snapshot = |day: u8, manifest: serde_json::Value| {
+            let dir = root.join(format!("202612{day:02}T000000Z"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            dir
+        };
+        let entry = |dir: &std::path::Path, name: &str| json!({"source":dir.join("topology.json"),"stored_as":name});
+        let dir = snapshot(1, json!({"files":[entry(&main,"ab012345__topology.json"),entry(&dept,"cd012345__topology.json")]}));
+        std::fs::write(dir.join("ab012345__topology.json"), r#"{"tombstones":["main"]}"#).unwrap();
+        std::fs::write(dir.join("cd012345__topology.json"), r#"{"tombstones":["dept"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"]);
+        assert_eq!(recover(&main), ["main"]);
+        let dir = snapshot(2, json!({"files":[entry(&main,"topology.json")]}));
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":[]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "본부만 담은 세대");
+        assert!(recover(&main).is_empty(), "정상 빈 묘비를 거슬러 올라갔다");
+        let dir = snapshot(3, json!({"files":[entry(&dept,"topology.json")]}));
+        std::os::unix::fs::symlink(home.join("outside"), dir.join("topology.json")).unwrap();
+        std::fs::write(home.join("outside"), r#"{"tombstones":["outside"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "링크를 따랐다");
+        let dir = snapshot(4, json!({}));
+        std::fs::write(dir.join("manifest.json"), "{").unwrap();
+        std::fs::write(dir.join("topology.json"), r#"{"tombstones":["legacy"]}"#).unwrap();
+        assert_eq!(recover(&dept), ["dept"], "깨진 manifest 를 부재로 봤다");
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        assert_eq!(recover(&main), ["legacy"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rustseat_generation_rejects_linked_files() {
+        let root = empty_pack_dir("rustseat-link");
+        let dir = root.join("20261201T000000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = root.join("state/topology.json");
+        let name = "deadbeef__topology.json";
+        let manifest = json!({"files":[{"source":source,"stored_as":name}]});
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join(name), r#"{"tombstones":["gone"]}"#).unwrap();
+        assert!(super::generation_topology(&dir, &source).is_some());
+        std::fs::hard_link(dir.join(name), root.join("other")).unwrap();
+        assert!(super::generation_topology(&dir, &source).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rustseat_manifest_matches_full_source_and_plain_storage_names() {
+        let source = r"C:\State\cys-dept-a\topology.json";
+        let want = "c:/state/CYS-dept-a/topology.json";
+        for name in ["topology.json", "deadbeef__topology.json", "../topology.json", r"..\topology.json",
+                     "/topology.json", "xxxxabcd__topology.json", "1234__topology.json", "topology.json:extra"] {
+            let manifest = json!({"files":[{"source":source,"stored_as":name}]});
+            let allowed = matches!(name, "topology.json" | "deadbeef__topology.json");
+            assert_eq!(super::generation_topology_name(&manifest, want, true), allowed.then_some(name));
+            assert_eq!(super::generation_topology_name(&manifest, want, false), None);
+            assert_eq!(super::generation_topology_name(&manifest, "c:/state/cys/topology.json", true), None);
+        }
+    }
 
     /// 격리 데몬 — temp 소켓 디렉터리(개인 경로 하드코딩 금지).
     fn drill_daemon(tag: &str) -> Arc<Daemon> {

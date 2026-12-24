@@ -17841,6 +17841,13 @@ fn with_codex_seat_tool_vars_from(
     (s, skipped)
 }
 
+/// 폴더를 고를 때와 실제 재개 인자를 붙일 때 같은 계정·같은 cwd 표기를 쓴다.
+fn claude_project_dir(config_dir: Option<&str>, cwd: &str) -> String {
+    let cfg = config_dir.map(String::from).unwrap_or_else(cys::resolve_claude_config_dir);
+    let comp = cys::claude_project_component(cwd);
+    format!("{cfg}/projects/{comp}")
+}
+
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
 /// `<config_dir>/projects/<munge cwd>/<id>.jsonl`이 실재할 때만 부착하고, 미실재면 None을 반환해
 /// resume 자체를 생략한다(--continue 대체 금지 — 다른 대화 오염 방지). placeholder 없는 arg·
@@ -17900,11 +17907,7 @@ fn resolve_resume_suffix(
         let Some(id) = session_id else {
             return None; // 위에서 부재를 걸렀다 — 도달 불가(타입상 분기만 남긴다).
         };
-        let cfg = config_dir
-            .map(String::from)
-            .unwrap_or_else(cys::resolve_claude_config_dir);
-        let comp = cys::claude_project_component(cwd.unwrap_or(""));
-        let jsonl = format!("{cfg}/projects/{comp}/{id}.jsonl");
+        let jsonl = format!("{}/{id}.jsonl", claude_project_dir(config_dir, cwd.unwrap_or("")));
         if !std::path::Path::new(&jsonl).exists() {
             eprintln!(
                 "[launch-agent] resume 생략: 세션 파일 미실재 ({jsonl}) — `{arg}` 를 붙이지 않고 새 세션으로 \
@@ -22484,7 +22487,7 @@ fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
 ///
 /// 규칙 셋(우선순위 순):
 /// ① 저장 cwd 가 **실재하는 진짜 작업 폴더**면 그것이 이긴다 — override 는 그 좌석을 옮기지 못한다.
-/// ② 아니면(홈·미지정·소실 경로) override 가 채운다 — override 도 실재해야 채택된다.
+/// ② 아니면(홈·미지정·소실 경로) 실재하는 override 가 채운다. 단, 저장 홈에서 그 대화를 이을 때만 홈을 지킨다.
 /// ③ override 도 못 쓰면 저장값을 그대로 돌려준다(홈이라도 종전 동작 보존 · 새 실패를 만들지 않는다).
 ///
 /// ★`exists` 를 인자로 받는 이유: 존재 검사는 디스크 사실이라 시험이 닿을 수 없다. 술어를
@@ -22494,15 +22497,25 @@ fn restore_target_cwd(
     override_cwd: Option<&str>,
     home: &str,
     exists: &dyn Fn(&str) -> bool,
+    pinned_home: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     let usable = |p: Option<&str>| -> Option<String> {
         let v = p?.trim();
         (!v.is_empty() && exists(v)).then(|| v.to_string())
     };
-    match usable(saved) {
-        Some(s) if !is_home_like_cwd(&s, home) => Some(s),
-        other => usable(override_cwd).or(other),
+    let Some(saved) = usable(saved) else { return usable(override_cwd) };
+    if !is_home_like_cwd(&saved, home) {
+        return Some(saved);
     }
+    let Some(other) = usable(override_cwd) else { return Some(saved) };
+    // is_home_like_cwd 는 루트도 빈 값으로 본다. 홈의 대화 예외는 루트에 적용하지 않는다.
+    let is_home = !saved.trim_end_matches(['/', '\\']).is_empty();
+    Some(if other != saved && is_home && pinned_home(&saved) { saved } else { other })
+}
+
+/// 정확한 번호를 넘기는 claude 만 홈을 지킬 후보(순수). 파일 이름에는 폴더·대체 스트림을 받지 않는다.
+fn restore_home_session<'a>(agent: &str, resume: bool, session: Option<&'a str>) -> Option<&'a str> {
+    session.filter(|id| resume && agent == "claude" && !id.trim().is_empty() && !id.contains(['/', '\\', ':']))
 }
 
 /// 루트 cwd("/"·"\\"·"C:\\" 류)를 home으로 교정 — 순수 함수(진리표 테스트 가능).
@@ -22541,7 +22554,7 @@ fn restore_pending_for(topo: &Value, requested: &str) -> Option<String> {
     topo["saved"].as_array()?.iter().find_map(|e| {
         let r = e["role"].as_str()?;
         let occupied = live.iter().any(|l| l["role"].as_str() == Some(r) && l["seat"].as_str() != Some("empty"));
-        (restore_role_matches(requested, r) && e["agent"].as_str().is_some() && !tombs.contains(&r) && !occupied)
+        (restore_role_matches(requested, r) && e["agent"].as_str().is_some_and(|a| !a.is_empty()) && !tombs.contains(&r) && !occupied)
             .then(|| r.to_string())
     })
 }
@@ -29314,6 +29327,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
         //   '기동이 깨졌다'(재시도)와 '관문을 통과시켜라'(1회 조치)를 혼동하지 않게 한다.
         let (mut ok, mut fail, mut gated) = (0usize, 0usize, 0usize);
         for entry in saved {
+            // 구판의 빈 이름도 미상이다. resuming 앞 줄은 데몬이 이미 saved 로 돌려줬다.
+            let mut entry = entry;
+            if entry["agent"] == "" {
+                entry["agent"] = Value::Null;
+            }
             // ★seatkeep-t1: 이 항목이 잡은 대화 임대(없음 = 노브 끔 · 대화 없음 · 바깥 갈래가 쥠).
             let mut lease_g: Option<cys::session_lease::Guard> = None;
             let Some(role) = entry["role"].as_str() else {
@@ -29345,22 +29363,6 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 continue;
             };
             if let Some(l) = agy_door_restore_skip(role, agent) { println!("{l}"); continue; } // ★agy 좌석 문 — 실패 아님
-            // ★2R codex #2 수리(2026-09-11) — **항목별 override**: 전역 `--cwd`가 저장
-            // 엔트리를 전부 이기던 자리다. 이제 저장 cwd가 **진짜 작업 폴더**면 그것이 이기고,
-            // 홈·미지정("말해 주지 않은 값")일 때만 override가 채운다.
-            // · 고치려는 병: 참가자 기계의 자식 좌석 cwd가 홈으로 굳어 폴더 신뢰 관문에 갇힌 것.
-            // · 만들면 안 되는 병: 자기 워크트리에 사는 좌석을 master 폴더로 이주시키는 것
-            //   (복원 1회로 다중 프로젝트 함대가 무너진다 — 고치려던 것보다 큰 파괴).
-            // · 존재하지 않는 폴더는 채택하지 않는다(넷째 구멍): 좌석의 cwd는 **과거의 사실**
-            //   이라 삭제된 워크트리가 그대로 굳어 있을 수 있고, cysd는 그 값을 PTY 빌더에
-            //   직접 넣는다(state.rs) — 부활이 필요한 순간에 스폰이 깨진다. 없으면 다음 후보로.
-            let home = cys::home_dir().to_string_lossy().into_owned();
-            let target_cwd = restore_target_cwd(
-                entry["cwd"].as_str(),
-                cwd.as_deref(),
-                &home,
-                &|p| std::path::Path::new(p).is_dir(),
-            );
             // (W1) topology에 기록된 원 계정 config_dir을 넘긴다(구 topology=None → 기존 템플릿 동작).
             // ★D-mac-1: 관측 프로필 우선 · ★2판 ⑦⑧: 검증 실패·권위 없음 = 이 역할 기동 중단(claim 앞 — 잡은 것 0 ·
             //   새 대화 폴백도 하지 않는다: 다른 계정으로 뜨는 것이 10-08 한도 정지 사고다).
@@ -29412,6 +29414,22 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 println!("· {role}: 저장 대화를 이미 다른 좌석이 잇는 중 — 이어 붙이지 않고 새 대화로 기동(같은 jsonl 동시 쓰기 차단)");
             }
             let resume = !no_resume && !resume_dup;
+            // ★항목별 override: 실재하는 작업 폴더는 지키고, 신뢰 관문에 갇히는 홈은 옮긴다.
+            // 예외는 계정·임대 판정 뒤 그 홈의 대화 번호를 실제로 넘길 때뿐이다(두 기동 갈래 공통).
+            let target_cwd = restore_target_cwd(
+                entry["cwd"].as_str(),
+                cwd.as_deref(),
+                &cys::home_dir().to_string_lossy(),
+                &|p| std::path::Path::new(p).is_dir(),
+                |saved| {
+                    let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
+                    let project = claude_project_dir(cfg.as_deref(), saved);
+                    std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                        && load_agent_spec(agent).is_ok_and(|spec| {
+                            spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
+                        })
+                },
+            );
             // ★SEAT in-seat 연결(오너 의도: "최초로 만들어지는 surface에 클로드가 연결되고 마스터로
             // 부활"): 그 역할의 좌석이 이미 있고 비어 있으면 **새 surface 를 만들지 않고 그 좌석에
             // 직접** 에이전트를 기동한다. 좌석이 늘지 않고(796형 잔존 pane 0) 사용자가 보는 그 pane 이
@@ -37987,16 +38005,23 @@ mod tests {
 
     /// ★(1.1.21 · cysr-1121-restore D2) 복원 순서 기록기 — (역할 · 갈래 · resume). `fail_role` 의 fresh 는 rc 1.
     #[cfg(unix)]
-    struct RestoreOrderRec { calls: Vec<(String, &'static str, bool)>, fail_role: Option<&'static str> }
+    #[derive(Default)]
+    struct RestoreOrderRec {
+        calls: Vec<(String, &'static str, bool)>,
+        cwds: Vec<Option<String>>,
+        fail_role: Option<&'static str>,
+    }
     #[cfg(unix)]
     impl RestoreLauncher for RestoreOrderRec {
         fn in_seat(&mut self, _sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
-                   _c: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+                   cwd: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+            self.cwds.push(cwd.map(String::from));
             self.calls.push((role.into(), "in-seat", resume));
             Ok(Ok(BootVerdict::Ready))
         }
-        fn fresh(&mut self, role: &str, _a: &str, _c: Option<String>, resume: bool, _sess: Option<String>,
+        fn fresh(&mut self, role: &str, _a: &str, cwd: Option<String>, resume: bool, _sess: Option<String>,
                  _cfg: Option<String>, _t: Option<String>) -> (i32, Option<u64>) {
+            self.cwds.push(cwd);
             self.calls.push((role.into(), "fresh", resume));
             (if self.fail_role == Some(role) { 1 } else { 0 }, None)
         }
@@ -38032,10 +38057,16 @@ mod tests {
     #[cfg(unix)]
     fn restore_order_run_opts(saved: Vec<Value>, live: Value, tombstones: Value, include_master: bool, fail_role: Option<&'static str>,
                               lease_on: bool) -> Vec<(String, &'static str, bool)> {
-        use std::io::{BufRead, BufReader, Write};
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::path::PathBuf::from(format!("/tmp/rro-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000));
+        let _rig = restore_run_rig(b2_tmp("rro"), saved, live, tombstones, lease_on);
+        let mut rec = RestoreOrderRec { fail_role, ..Default::default() };
+        let _ = run_restore_with(None, include_master, false, &mut rec);
+        rec.calls
+    }
+
+    #[cfg(unix)]
+    fn restore_run_rig(dir: std::path::PathBuf, saved: Vec<Value>, live: Value, tombstones: Value, lease_on: bool) -> RestoreRunRig {
+        use std::io::{BufRead, BufReader, Write};
         std::fs::create_dir_all(dir.join("restore-claims")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let socket = dir.join("s.sock");
@@ -38060,19 +38091,86 @@ mod tests {
             }
         });
         // CLAUDE_CONFIG_DIR·CYS_ACCOUNT_DIR = 임대 관문이 읽는 실제 등록 폴더(Fable 코드 2R minor) — 시험 동안 비워 개발 기계·CI 판정 재료를 같게.
-        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR"];
+        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR", "CYS_PACK_DIR"];
         let rig = RestoreRunRig { socket: socket.clone(), dir: dir.clone(), server: Some(server),
                                   saved_env: keys.into_iter().map(|k| (k, std::env::var_os(k))).collect() };
         std::env::set_var(cys::session_lease::KNOB, if lease_on { "on" } else { "off" });
         std::env::set_var("CYS_SOCKET", &socket);
         std::env::set_var("CYS_NO_AUTOSTART", "1");
         std::env::set_var("HOME", dir.join("home"));
+        std::env::set_var("CYS_PACK_DIR", dir.join("pack"));
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::remove_var("CYS_ACCOUNT_DIR");
-        let mut rec = RestoreOrderRec { calls: vec![], fail_role };
-        let _ = run_restore_with(None, include_master, false, &mut rec);
-        drop(rig);
-        rec.calls
+        rig
+    }
+
+    #[test]
+    fn rustseat_home_pin_requires_a_session_and_a_saved_home() {
+        for id in [None, Some(""), Some(" "), Some("../x"), Some(r"..\x"), Some("x:y")] {
+            assert_eq!(restore_home_session("claude", true, id), None);
+        }
+        assert_eq!(restore_home_session("claude", false, Some("x")), None);
+        assert_eq!(restore_home_session("codex", true, Some("x")), None);
+        assert_eq!(restore_home_session("claude", true, Some("x")), Some("x"));
+        let home = "/base/home";
+        let pick = |saved| restore_target_cwd(saved, Some("/work"), home, &|p| p != "/gone", |_| true);
+        assert_eq!(pick(Some(home)).as_deref(), Some(home));
+        for saved in [None, Some(""), Some("/"), Some("/gone")] {
+            assert_eq!(pick(saved).as_deref(), Some("/work"));
+        }
+    }
+
+    /// TICKET=cx-cysr-rustseat-1224 — 두 기동 갈래에서 실제 접미가 가리킬 폴더를 잰다.
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_home_only_for_the_pinned_conversation() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (arg, no_resume, keep) in [("--resume {session_id}", false, true),
+                                      ("--continue", false, false), ("--resume {session_id}", true, false)] {
+            let dir = b2_tmp("home");
+            let home = dir.join("home");
+            let cfg = home.join("account");
+            let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            for id in ["a", "b", "busy"] {
+                std::fs::write(project.join(format!("{id}.jsonl")), "{}").unwrap();
+            }
+            std::fs::create_dir(dir.join("pack")).unwrap();
+            std::fs::write(dir.join("pack/agents.json"), json!({"claude":{"resume_arg":arg}}).to_string()).unwrap();
+            let row = |id: &str| json!({"role":id,"agent":"claude","session_id":id,"cwd":home,"claude_config_dir":cfg});
+            let mut refused = row("a");
+            refused["role"] = json!("refused");
+            refused["config_dir_authority"] = json!("unobserved");
+            let saved = vec![refused, row("a"), row("b"), row("missing"), row("busy")];
+            let live = json!([{"role":"b","seat":"empty","surface_id":7,"env_injected":true},
+                              {"role":"other","seat":"live","session_id":"busy"}]);
+            let other = dir.to_str().unwrap().to_string();
+            let _rig = restore_run_rig(dir, saved, live, json!([]), false);
+            let mut rec = RestoreOrderRec::default();
+            let _ = run_restore_with(Some(other.clone()), false, no_resume, &mut rec);
+            assert_eq!(rec.calls, [("a".to_string(), "fresh", !no_resume), ("b".to_string(), "in-seat", !no_resume),
+                                   ("missing".to_string(), "fresh", !no_resume), ("busy".to_string(), "fresh", false)]);
+            let want = if keep { home.to_str().unwrap() } else { &other };
+            assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other)]);
+            if keep {
+                let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue");
+                assert_eq!(suffix.as_deref(), Some("--resume a"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_skips_empty_agent_like_missing() {
+        let saved = vec![json!({"role":"blank","agent":""}), json!({"role":"missing"}), order_entry("ok", "s")];
+        let calls = restore_order_run(saved, json!([]), json!([]), false, None);
+        assert_eq!(calls, [("ok".to_string(), "fresh", true)]);
+    }
+
+    #[test]
+    fn rustseat_restore_empty_agent_is_not_pending() {
+        let topo = json!({"saved":[{"role":"worker","agent":""}]});
+        assert_eq!(restore_pending_for(&topo, "worker"), None);
     }
 
     #[cfg(unix)]
@@ -38455,36 +38553,36 @@ mod tests {
 
         // ① 유효한 작업 폴더는 override 가 있어도 **이주하지 않는다**(셋째 구멍).
         assert_eq!(
-            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/proj/wt")
         );
         // ② 홈·빈 값·미지정은 override 가 채운다(둘째 구멍 — 혼합 함대에서도 고쳐진다).
         assert_eq!(
-            restore_target_cwd(Some(home), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(home), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(Some(""), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(""), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(None, Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(None, Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         // ③ override 가 없으면 저장값 그대로(홈이라도 — 종전 동작 보존).
         assert_eq!(
-            restore_target_cwd(Some(home), None, home, &all).as_deref(),
+            restore_target_cwd(Some(home), None, home, &all, |_| false).as_deref(),
             Some(home)
         );
         // ④ **소실된** 저장 폴더는 채택하지 않는다(넷째 구멍) — override 가 대신 선다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"))
+            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"), |_| false)
                 .as_deref(),
             Some("/jarvis")
         );
         // ⑤ 둘 다 소실이면 None — 없는 폴더를 실어 보내 스폰을 깨뜨리지 않는다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none),
+            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none, |_| false),
             None
         );
     }

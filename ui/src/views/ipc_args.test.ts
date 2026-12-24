@@ -349,9 +349,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 02b16709875d02a9… · state → 994c7970a739d348…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
   //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · master#d11b0c7c · 의식적 재핀) handlers.rs = 시험 하나만 더함(되돌린 좌석에 승인 방식도 남음) — 사람 쓰기 갈래 둘은 bc62447dc 와 글자 같음.
   //   · ★1.1.25 합침(TICKET=cysr-1125-final-1224 · master#c6a64fd8 · 의식적 재핀 · handlers → 4a7412d0d137fece…) = 데몬 가지 acc867032 의 올린 쪽·보낸 쪽 확인 고침(submit_caller_key · checked_submit_sender 둘레) — 사람 쓰기 갈래 둘(send_text · send_key)은 합치기 앞과 글자 같음(tools/armcmp.py) · state.rs 는 그대로.
+  //   · ★1.1.26(TICKET=codex-burn15-1224 · 의식적 재핀 · 71d74499e 뒤의 묶음들) handlers.rs = 글과 Enter 의 짝 열쇠(`request_pair_key` 에 발신 소켓 · 오너 토큰을 실은 앱은 앞뒤 모두 None) · 좌석 조회의 잠금 차례 ·
+  //     `surface.create` 응답의 claude_config_dir · topology 의 agent_alive · 시험 / state.rs = PairKey::ClaimedOn · 데몬 알림이 만든 번호를 돌려줌 —
+  //     `"surface.send_text" => {`(60,817자)·`"surface.send_key" => {`(36,739자) 갈래 = 71d74499e 와 글자 같음 → 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "4a7412d0d137feceaad15207c5111ec8b6931516a50120de59a561ea2626c059",
-    "src/bin/cysd/state.rs": "994c7970a739d348e3f8038c808d68e9c606236ed0b39721fd93237ab527efb3",
+    "src/bin/cysd/handlers.rs": "6637a9d57e229a85717cc1b8b467b80374e06ca5f6f5c543cc0e5d9009970dd5",
+    "src/bin/cysd/state.rs": "12708515cc5a9dd863d9ec36ad81660bb4e40b17a64ae4c1f5ae3d7a976565fb",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

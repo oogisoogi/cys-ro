@@ -89,7 +89,7 @@ class TestW1FenceAliveWindows(unittest.TestCase):
 
     def test_callsites_pass_os_pid(self):
         s = open(DEPT, encoding="utf-8").read()
-        self.assertEqual(s.count('reg_fence_close "$name" "$(self_os_pid)"'), 3)  # down 둘(번호를 물은 뒤 한 번 더 · 1.1.26 left-r2) · 되돌림 하나
+        self.assertEqual(s.count('reg_fence_close "$name" "$(self_os_pid)"'), 3)  # down 둘(번호를 물은 뒤 한 번 더 · 1.1.26 left-r2) · down-sock 하나
         self.assertNotIn('reg_fence_close "$name" "$$"', s)
         i = s.index("\nself_os_pid(){")
         body = s[i:s.index("\n}\n", i)]

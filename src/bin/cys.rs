@@ -18072,6 +18072,15 @@ fn apply_config_dir_override(
     }
 }
 
+/// 윈도우는 기동 줄이 아니라 surface.create 의 환경이 실제 셸 계정을 정한다.
+fn windows_restore_account_env(pairs: &mut Vec<(String, String)>, config_dir: Option<&str>, pinned: bool) {
+    apply_config_dir_override(pairs, true, config_dir);
+    if config_dir.is_none() && pinned {
+        // 기록 없는 옛 좌석은 데몬이 넣는 기본값을 호출자 기본값으로 덮지 않는다. 부서 팩의 명시값은 보존한다.
+        pairs.retain(|(k, v)| k != "CLAUDE_CONFIG_DIR" || v != "${CYS_ACCOUNT_DIR:-$HOME/.cys/claude}");
+    }
+}
+
 /// 0.14.45 렌더러 설정의 표적 — 이 좌석 claude 가 쓰는 설정 폴더(순수). `bin == "claude"` 이고 spec env 에
 /// `CLAUDE_CONFIG_DIR` 가 있을 때만 그 값을 **이 프로세스 env 로 해소**한다([`resolve_env_value`] — Windows 의
 /// launch-agent 가 surface.create 로 pane 에 싣는 값과 같은 해소). restore 면 호출부가 이미
@@ -22510,10 +22519,13 @@ fn restore_target_cwd(
     if !is_home_like_cwd(&saved, home) {
         return Some(saved);
     }
-    let Some(other) = usable(override_cwd) else { return Some(saved) };
     // is_home_like_cwd 는 루트도 빈 값으로 본다. 홈의 대화 예외는 루트에 적용하지 않는다.
     let is_home = !saved.trim_end_matches(['/', '\\']).is_empty();
-    Some(if other != saved && is_home && pinned_home(&saved) { saved } else { other })
+    // phoenix 가 --cwd 를 생략해도 빈 셸 재사용 전에 홈 대화 여부가 필요하다.
+    if is_home && pinned_home(&saved) {
+        return Some(saved);
+    }
+    usable(override_cwd).or(Some(saved))
 }
 
 /// 정확한 번호를 넘기는 claude 만 홈을 지킬 후보(순수). 파일 이름에는 폴더·대체 스트림을 받지 않는다.
@@ -22670,10 +22682,11 @@ fn run_launch_agent_resume_saved(role: &str, agent: &str, cwd: Option<String>) -
             eprintln!("[launch-agent] --resume-saved: {role} {why} — 새 대화로 기동");
             return run_launch_agent(role, agent, cwd);
         }
-        RecoverPin::Resume { session: sid, cwd, config_dir } => {
+        RecoverPin::Resume { session: sid, cwd, config_dir, daemon_default } => {
             eprintln!("[launch-agent] --resume-saved: {role} 저장 대화({sid})를 이어서 기동");
             // ★seatkeep-t1: 좌석을 만들기 **전에** 대화 임대(거절 = 92/93 · 좌석 0 · 새 대화 폴백 0).
-            let lease_g = match lease_gate(role, Some(&sid), None, config_dir.as_deref(), restore_claims_dir().as_deref()) {
+            let account = config_dir.as_deref().or(daemon_default.as_deref());
+            let lease_g = match lease_gate(role, Some(&sid), None, account, restore_claims_dir().as_deref()) {
                 LeaseGate::Off => None,
                 LeaseGate::Proceed(g) => g,
                 LeaseGate::Refuse { rc, line } => {
@@ -22866,6 +22879,10 @@ fn run_launch_agent_opts(
             }
         }
         let mut create_env_pairs = launch_create_env_pairs(&spec, agent);
+        if cfg!(windows) && restore && agent == "claude" {
+            let pinned = restore_home_session(agent, resume, session_id.as_deref()).is_some();
+            windows_restore_account_env(&mut create_env_pairs, config_dir_override.as_deref(), pinned);
+        }
         // ★chrome-preset: 크롬 도구는 master 좌석만 — 역할을 아는 자리라 여기서 싣는다(lib `chrome_allowed_for` doc).
         cys::inject_claude_chrome_off_env(
             &mut create_env_pairs,
@@ -28386,7 +28403,7 @@ enum RecoverPin {
     /// 저장 핀 없음(항목 없음 · 세션 칸 빔 · 묘비) — 지금처럼 새 대화.
     Absent,
     /// 핀 묶음으로 잇는다.
-    Resume { session: String, cwd: String, config_dir: Option<String> },
+    Resume { session: String, cwd: String, config_dir: Option<String>, daemon_default: Option<String> },
     /// 핀이 있는데 못 잇거나 핀 유무를 모른다 — 새 대화로 내려가지 않고 rc 93.
     Held(String),
     /// 저장 자리에 세션 파일이 없다 — 좌석 복구는 rc 93, `--resume-saved` 는 지금처럼 새 대화.
@@ -28423,6 +28440,10 @@ fn pin_path_key(path: &str, windows: bool) -> String {
         return cys::claude_tui::normalize_profile_path(std::path::Path::new(path), true);
     }
     path.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn windows_seat_account_matches(seat: &Value, dir: &str) -> bool {
+    seat["claude_config_dir"].as_str().is_some_and(|p| pin_path_key(p, true) == pin_path_key(dir, true))
 }
 
 /// 같은 역할의 저장 항목끼리 핀 묶음(세션·cwd·프로필·agent)이 다른가 — 다르면 어느 쪽이 진짜 핀인지 모른다.
@@ -28502,10 +28523,14 @@ fn recover_pin_verdict(
         return RecoverPin::Held(format!("agent '{agent}' 에 재개 인자가 없다"));
     };
     let fallback = spec["resume_arg_fallback"].as_str().unwrap_or("--continue");
-    match resolve_resume_suffix(agent, arg, Some(session), config_dir.as_deref(), Some(&cwd), fallback) {
+    // restore 와 같이 조회·임대에는 데몬 기본값을 쓰되 새 좌석의 기록값으로 넘기지 않는다.
+    let daemon_default = pin[cys::DAEMON_DEFAULT_CONFIG_DIR].as_str()
+        .filter(|_| config_dir.is_none() && restore_home_session(agent, true, Some(session)).is_some());
+    let account = config_dir.as_deref().or(daemon_default);
+    match resolve_resume_suffix(agent, arg, Some(session), account, Some(&cwd), fallback) {
         None => RecoverPin::SessionFileMissing(format!("저장 대화({session})의 세션 파일이 없다")),
         Some(suffix) if !suffix.contains(session) => RecoverPin::Held(format!("저장 대화({session})를 이을 재개 인자가 없다")),
-        Some(_) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir },
+        Some(_) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir, daemon_default: daemon_default.map(String::from) },
     }
 }
 
@@ -28622,6 +28647,13 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         if let (RecoverPin::Held(why) | RecoverPin::SessionFileMissing(why), Some((r, _))) = (&pin, &pin_lookup) {
             return Err(format!("{r}: {why}"));
         }
+        if let RecoverPin::Resume { config_dir, daemon_default, .. } = &pin {
+            let account = config_dir.as_deref().or(daemon_default.as_deref());
+            if cfg!(windows) && agent == "claude" && account.is_some_and(|dir| !windows_seat_account_matches(&entry, dir)) {
+                let cmd = if seat_pin_role(&entry) == Some("master") { "cys restore --include-master" } else { "cys restore" };
+                return Err(format!("surface:{sid} 셸에서 저장 대화의 계정을 확인할 수 없습니다. 빈 셸을 확인한 뒤 `{cmd}` 를 실행하세요"));
+            }
+        }
         // ★조각 1: 거둔 역할을 되돌린 뒤에 기동한다 — 새 에이전트의 시작 훅이 역할 없는 좌석으로 보면 남의 역할에 재결합할 수 있다.
         if let (RecoverPin::Resume { session, .. }, Some((r, _)), true) = (&pin, &pin_lookup, entry["role"].is_null()) {
             request("role.restore_released", json!({"surface_id": sid, "role": r, "session_id": session}))
@@ -28644,7 +28676,7 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(200));
         // ★조각 1: 저장 핀을 잇는 경로는 in-seat restore 와 같이 restore=true 다 — 핀의 프로필이 명령줄에 실려야 그 대화를 찾는다.
         let (sess, restore_pin, rec_cwd, rec_cfg) = match pin {
-            RecoverPin::Resume { session, cwd, config_dir } => (Some(session), true, Some(cwd), config_dir),
+            RecoverPin::Resume { session, cwd, config_dir, daemon_default } => (Some(session), true, Some(cwd), config_dir.or(daemon_default)),
             _ => (
                 // (4b) topology에 영속된 session_id가 있으면 정확한 세션 재개(없으면 fallback)
                 entry["session_id"].as_str().map(String::from),
@@ -29438,7 +29470,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
                     };
                     // 계정 기록이 없고 지정 폴더에도 같은 번호가 있으면 종전처럼 지정 폴더를 쓴다.
-                    home_pinned = (cfg.is_some() || !cwd.as_deref().map(str::trim).is_some_and(has_session))
+                    let other = cwd.as_deref().map(str::trim).filter(|p| *p != saved && std::path::Path::new(p).is_dir());
+                    home_pinned = (cfg.is_some() || !other.is_some_and(has_session))
                         && has_session(saved)
                         && load_agent_spec(agent).is_ok_and(|spec| {
                             spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
@@ -29458,12 +29491,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
                 let safe = cfg!(unix) || env_injected;
-                // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 새로 확인한 기본 계정과 다르면 fresh 로 간다.
-                let same_account = cfg!(unix) || !resume || daemon_default.is_none_or(|dir| {
-                    live_entries.iter().any(|e| {
-                        e["surface_id"].as_u64() == Some(sid)
-                            && e["claude_config_dir"].as_str().is_some_and(|p| pin_path_key(p, true) == pin_path_key(dir, true))
-                    })
+                // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 대화를 찾은 계정과 다르면 fresh 로 간다.
+                let same_account = cfg!(unix) || agent != "claude" || !resume || account.is_none_or(|dir| {
+                    live_entries.iter().any(|e| e["surface_id"].as_u64() == Some(sid) && windows_seat_account_matches(e, dir))
                 });
                 // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
                 let same_dir = !home_pinned
@@ -29597,7 +29627,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     ),
                     Err(why) => {
                         fail += 1;
-                        println!("· {role}: 빈 좌석(surface:{esid})이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다 — 기동 보류 · 회수 거절: {why}");
+                        println!("· {role}: 빈 좌석(surface:{esid})이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다 — 기동 보류 · 회수 거절: {why} · 좌석과 대기열을 확인한 뒤 `cys restore` 를 다시 실행하세요");
                         continue;
                     }
                 }
@@ -47024,6 +47054,56 @@ Check the spelling of the name, or if a path was included, verify that the path 
 
     // ───────────────────────── W1: 계정 dir 영속 + resume 재현 ─────────────────────────
 
+    /// TICKET=cx-cysr-fix-i3-1225 — 윈도우는 기동 줄에서 환경을 바꿀 수 없다.
+    #[test]
+    fn cx_cysr_i3_windows_restore_account_wiring() {
+        let src = include_str!("cys.rs");
+        let launch = &src[src.find("\nfn run_launch_agent_opts(").unwrap()..];
+        let start = launch.find("launch_create_env_pairs(&spec, agent)").unwrap();
+        let render = launch.find("render_launch(\"\", &create_env_pairs)").unwrap();
+        assert!(launch[start..render].contains("windows_restore_account_env(&mut create_env_pairs, config_dir_override.as_deref(), pinned)"),
+                "surface.create 환경 해소 전에 기록 계정을 적용해야 한다");
+        let create = &launch[render..launch.find("let sid = r[").unwrap()];
+        assert!(create.contains("\"env\": env_obj") && create.contains("\"claude_config_dir\": config_dir_override"));
+        let restore = &src[src.find("\nfn run_restore_with(").unwrap()..];
+        let reuse = &restore[restore.find("let same_account =").unwrap()..restore.find("let same_dir =").unwrap()];
+        assert!(reuse.contains("account.is_none_or(") && reuse.contains("windows_seat_account_matches(e, dir)"),
+                "기록 계정이 있어도 빈 셸과 대조해야 한다");
+    }
+
+    #[test]
+    fn cx_cysr_i3_windows_create_and_reuse_follow_recorded_account() {
+        let home = b2_tmp("i3");
+        let (a, b) = (home.join("a"), home.join("b"));
+        let cwd = home.to_str().unwrap();
+        let project = b.join("projects").join(cys::claude_project_component(cwd));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(project.join("i3.jsonl"), "{}").unwrap();
+        let saved = json!({"agent":"claude","claude_config_dir":b,"daemon_default_config_dir":a});
+        let cfg = cys::restore_config_dir_under(&saved, &home).unwrap().unwrap();
+        let mut pairs = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":a}}));
+        windows_restore_account_env(&mut pairs, Some(&cfg), true);
+        #[cfg(windows)]
+        let pairs = render_launch("", &pairs).1;
+        let env: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], cfg);
+        assert_eq!(cfg, b.to_str().unwrap());
+        let suffix = |dir| resolve_resume_suffix("claude", "--resume {session_id}", Some("i3"), dir, Some(cwd), "--continue");
+        assert_eq!(suffix(a.to_str()), None);
+        assert_eq!(suffix(Some(&cfg)).as_deref(), Some("--resume i3"));
+        assert!(!windows_seat_account_matches(&json!({"claude_config_dir":a}), &cfg));
+        assert!(!windows_seat_account_matches(&json!({}), &cfg));
+        assert!(windows_seat_account_matches(&saved, &cfg));
+        let mut legacy = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":"${CYS_ACCOUNT_DIR:-$HOME/.cys/claude}"}}));
+        windows_restore_account_env(&mut legacy, None, true);
+        assert!(legacy.is_empty(), "데몬이 넣는 계정을 호출자 기본값으로 덮었다");
+        let mut dept = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":b}}));
+        windows_restore_account_env(&mut dept, None, true);
+        assert_eq!(dept[0].1, cfg);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     /// (W1-6c·a) resume 사전검증 게이트가 **전달된 config_dir**만 결정론 소스로 삼는지 —
     /// discover 스캔 밖(~/.cys/claude 모사) 경로 + 같은 munge cwd의 foreign 프로필 공존 환경.
     #[test]
@@ -61548,6 +61628,70 @@ mod b360_tests {
     // FIX-SPEC-R2-REVISE area R (census S62 22014-22061, B26-B28) with the dept head's decisions: kept panes are RECORD
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
+
+    /// TICKET=cx-cysr-fix-i3-1225 — 호출자는 A, 대화는 B의 홈에만 있다. 기동 줄까지 받아 보고 거절한다.
+    #[cfg(unix)]
+    fn i3_home_launch(individual: bool) {
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let (a, b, work) = (home.join("a"), home.join("b"), home.join("work"));
+        let project = b.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+        for dir in [&a, &project, &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(project.join("i3-session.jsonl"), "{}\n").unwrap();
+        std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
+        let mut row = json!({"role":"cso","agent":"claude","session_id":"i3-session","cwd":home});
+        let (argv, live) = if individual {
+            row["daemon_default_config_dir"] = json!(b);
+            (json!(["cys","launch-agent","--role","cso","--agent","claude","--resume-saved"]), json!([]))
+        } else {
+            // javis_phoenix.spawn_production(include_master=False, cwd=None)
+            row["claude_config_dir"] = json!(b);
+            (json!(["cys","restore"]), json!([{"role":"cso","seat":"empty","surface_id":8,
+                "env_injected":true,"cwd":work,"claude_config_dir":b}]))
+        };
+        let recorded = b.clone();
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved":[row],"live":live,"tombstones":[]})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":recorded})),
+            "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+            "surface.send_text" => r2c_reply(&journal_err()),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        envs.extend([
+            ("HOME", home.clone().into_os_string()),
+            ("CYS_ACCOUNT_DIR", a.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", a.into_os_string()),
+            (cys::session_lease::KNOB, "off".into()),
+            ("CYS_B360_CLI_ARGS", argv.to_string().into()),
+        ]);
+        let (_, out, err) = r2c_child("cli", &daemon, &envs);
+        let calls = daemon.calls();
+        let launch = calls.iter().find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+            .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+        assert_eq!(launch.1["surface_id"], 7, "작업 폴더의 빈 셸에 보냈다");
+        let line = launch.1["text"].as_str().unwrap();
+        assert!(line.contains("--resume i3-session"), "{line}");
+        assert!(line.contains(&format!("CLAUDE_CONFIG_DIR=\"{}\"", b.display())), "{line}");
+        let create = &calls.iter().find(|(m, _)| m == "surface.create").unwrap().1;
+        assert_eq!(create["cwd"], json!(home));
+        assert_eq!(create["claude_config_dir"], if individual { Value::Null } else { json!(b) });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_i3_resume_saved_looks_in_daemon_account() {
+        i3_home_launch(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_i3_phoenix_without_cwd_skips_work_shell() {
+        i3_home_launch(false);
+    }
 
     /// TICKET=cx-cysr-fix-f3-1224 — 옛 줄에 데몬이 덧붙인 기본 계정. 생성 때는 여전히 데몬이 정한다.
     #[cfg(unix)]

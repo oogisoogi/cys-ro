@@ -20,6 +20,8 @@ export interface FeedRow {
   waiter?: boolean | null;
   /** 올린 좌석(모르면 null) */
   publisher_surface?: number | null;
+  /** 데몬이 직접 올렸는가(옛 데몬은 칸이 없음) */
+  daemon_issued?: boolean;
 }
 
 /** master_window = 마스터(본부 마스터 · 그 부서의 부서장) 자신의 창이 멈춤 · master_ask = 마스터가 스스로 올린 요청(데몬이 제 허락을 거절한다) · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
@@ -55,6 +57,9 @@ export function masterCannotAnswer(o: MasterObs): boolean {
 /** 기다리는 연결이 있는 요청을 띄우는 때 = 요청도 마스터도 이만큼 조용함(`cys feed push` 의 기본 시한 120초의 절반 — 5분을 기다리면 보이기 전에 끝난다). */
 export const WAITER_STALL_MS = 60_000;
 
+/** 마스터가 아예 없는가 — 좌석 없음·꺼짐이 30초 넘게 이어짐(무응답·조용함·모름은 아님). */
+const masterGone = (o: MasterObs): boolean => { const w = masterSilenced(o); return w === "no_master" || w === "master_off"; };
+
 const waitsInVain = (i: FeedRow, m: MasterObs | null): boolean =>
   i.waiter === true && m !== null && typeof m.masterSid === "number" && m.masterIdleSecs !== null && typeof i.created_at === "number" &&
   m.now - i.created_at * 1000 >= WAITER_STALL_MS && m.masterIdleSecs * 1000 >= WAITER_STALL_MS;
@@ -73,6 +78,8 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   if (APP_ONLY_KINDS.includes(i.kind)) return "app_only";
   if (i.kind === MASTER_WINDOW_KIND) return "master_window"; // 데몬이 깨울 마스터가 없는 창에만 낸다(카드가 없는 창이라 위 승인·첫 실행 카드와 겹치지 않는다)
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
+  // (TICKET=cysr-1125-final-1224) 데몬의 error 알림(자동 복원 실패 등)은 마스터가 읽는 글이다 — 마스터가 아예 없으면(좌석 없음 · 꺼짐) 읽을 쪽이 없어 사람에게 띄운다.
+  if (i.kind === "error" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && (masterGone(stall) || (!hq && lead !== null && masterGone(lead)))) return "master_silent";
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   const isWindow = WINDOW_KINDS.includes(i.kind);
   const own = hq ? stall.masterSid : leadSid(lead);

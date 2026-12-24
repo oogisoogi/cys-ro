@@ -185,6 +185,23 @@ describe("마스터가 답할 수 없을 때", () => {
     expect(feedReason(row("approval", { request_id: "r-x" }), w.input(T), true)).toBe("master_silent");
     expect(feedReason(row("approval"), w.input(T), true)).toBeNull();
   });
+  // (TICKET=cysr-1125-final-1224 · master#f936d7a3) 자동 복원 실패 같은 데몬의 error 알림 — 마스터가 아예 없으면 읽을 쪽이 없다.
+  test("데몬의 error 알림 = 마스터가 아예 없을 때(좌석 없음 · 꺼짐)만 띄움 · 무응답 · 조용함 · 모름 · 살아 있음이면 그대로 안 띄움", () => {
+    const err = (o: Partial<FeedRow> = {}) => row("error", { request_id: "daemon-1-1", surface_id: null, daemon_issued: true, ...o });
+    const [none, off, dead] = cases.map(([, mk]) => mk());
+    for (const m of [none, off]) for (const hq of [true, false]) expect(feedReason(err(), m, hq)).toBe("master_silent");
+    expect(splitFeed([err()], none, true).emergencies).toBe(1);
+    for (const m of [dead, alive(), alive(900), new MasterWatch().input(T)]) expect(feedReason(err(), m, true)).toBeNull();
+    const w = new MasterWatch();
+    w.observe({ surfaces: [] }, T - ABSENT_GRACE_MS + 1);
+    expect(feedReason(err(), w.input(T), true)).toBeNull(); // 30초가 안 된 없음
+    expect(feedReason(err({ status: "resolved" }), none, true)).toBeNull();
+    expect(feedReason(err(), alive(), false, none)).toBe("master_silent"); // 부서장이 없는 부서
+    // 옛 데몬은 daemon_issued 칸이 없다 → 번호 머리로 안다 · 좌석이 error 라고 적어 올린 것과 다른 알림은 그대로
+    expect(feedReason(err({ daemon_issued: undefined }), none, true)).toBe("master_silent");
+    expect(feedReason(err({ daemon_issued: false, request_id: "r-err" }), none, true)).toBeNull();
+    for (const k of NOTICES.filter((x) => x !== "error")) expect([k, feedReason(row(k, { request_id: "daemon-1-2", daemon_issued: true }), none, true)]).toEqual([k, null]);
+  });
   test("끝난 것은 비상이어도 안 띄움", () => {
     for (const status of ["resolved", "expired", "timeout"]) expect(feedReason(row("approval", { status }), cases[0][1](), true)).toBeNull();
   });

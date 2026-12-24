@@ -1046,7 +1046,7 @@ pub(crate) struct Guarantee {
     pub(crate) last_end: Option<f64>,
     pub(crate) backoff_level: usize,
     pub(crate) backoff_until: f64,
-    /// 다음 한 번 건너뛸 확인 좌석(무응답·82·83 · 5-B (7)).
+    /// 다음 시도에서 다른 작업 창을 먼저 찾을 확인 좌석(무응답·82·83 · 5-B (7)).
     pub(crate) skip_verifier: Option<u64>,
     pub(crate) verifier_miss: u32,
     /// cso 자기 통보 한 줄을 넣은 통보 번호(통보당 1회 · 5-A).
@@ -1307,6 +1307,15 @@ fn choose_verifier(
     let roles: Vec<(String, u64)> = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .filter(|(r, _)| r.as_str() != "cycle-verifier")
         .map(|(r, s)| (r.clone(), *s)).collect();
+    // roles 잠금을 놓은 뒤 확인한다. 다른 작업 창이 살아 있지 않으면 바로 다시 쓴다.
+    let skip = skip.filter(|k| {
+        roles.iter().any(|(r, sid)| {
+            *sid != target && sid != k && (r == "worker" || r.starts_with("worker-"))
+                && daemon.get_surface(*sid).is_some_and(|s| {
+                    !s.exited.load(std::sync::atomic::Ordering::Relaxed) && !s.agent_exit_notified.load(std::sync::atomic::Ordering::Relaxed)
+                })
+        })
+    });
     let busy_targets: Vec<u64> = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().map(|j| j.spec.target).collect();
     let idle_of = |sid: u64| -> Option<bool> {
         let s = daemon.get_surface(sid)?;
@@ -1588,9 +1597,19 @@ fn launch(
     now: f64,
 ) -> bool {
     let verifier = if judged || preferred.is_some() {
-        // 다음 선택 한 번만 건너뛴다. 다른 작업 창이 없더라도 다음 틱에는 다시 고를 수 있어야 한다.
-        let skip = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner()).skip_verifier.take();
-        match choose_verifier(daemon, s.id, preferred, skip) {
+        // 선택 실패로는 표시를 지우지 않는다. 쉼·물러남 뒤 한 간격 더 지나도 다른 창이 바쁘면 다시 쓴다.
+        let (skip, retry) = {
+            let g = s.cycle_guarantee.lock().unwrap_or_else(|e| e.into_inner());
+            let retry = g.last_end.is_none_or(|end| now >= (end + BUDGET_GAP_SECS).max(g.backoff_until) + BUDGET_GAP_SECS);
+            (g.skip_verifier, retry)
+        };
+        let choice = choose_verifier(daemon, s.id, preferred, skip);
+        let choice = if choice.is_err() && skip.is_some() && retry {
+            choose_verifier(daemon, s.id, preferred, None)
+        } else {
+            choice
+        };
+        match choice {
             Ok(v) => Some(v),
             Err(why) if judged => {
                 note_waiting(daemon, s, role, seq, why, now);
@@ -2512,8 +2531,8 @@ mod guarantee_tests {
         let worker = seat("worker");
         // 실제 자식은 띄우지 않고 접수한 인자를 본다.
         daemon.paused.store(true, std::sync::atomic::Ordering::Relaxed);
-        let start = || launch(&daemon, &master, "master", 1, crate::cycle_jobs::DaemonKind::Guarantor, None, true, 500.0);
-        assert!(start());
+        let start = |now| launch(&daemon, &master, "master", 1, crate::cycle_jobs::DaemonKind::Guarantor, None, true, now);
+        assert!(start(500.0));
         {
             let mut queue = daemon.cycle_jobs.lock().unwrap();
             let job = queue.jobs.pop().unwrap();
@@ -2523,9 +2542,43 @@ mod guarantee_tests {
             assert!(args.windows(2).any(|a| a[0] == "--verifier" && a[1] == "worker"));
         }
         assert_eq!(choose_verifier(&daemon, master.id, Some("cycle-verifier"), None), Ok(("worker".into(), worker.id)));
-        master.cycle_guarantee.lock().unwrap().skip_verifier = Some(worker.id);
-        assert!(!start());
-        assert!(start(), "유일한 작업 좌석을 계속 건너뛴다");
+        // TICKET=cx-cysr-fix-m2-1225 — 선택 실패는 시도가 아니다. 다른 창이 풀리면 그 창으로 간다.
+        let miss = |end| {
+            let mut g = master.cycle_guarantee.lock().unwrap();
+            g.last_end = Some(end);
+            g.skip_verifier = Some(worker.id);
+            end + BUDGET_GAP_SECS
+        };
+        let chosen = || daemon.cycle_jobs.lock().unwrap().jobs.pop().unwrap().spec.verifier_sid;
+        let other = seat("worker-2");
+        let busy = || {
+            *other.cycle_claim.lock().unwrap() = Some(crate::state::CycleClaim {
+                pid: None, since: 0.0, mono: 0.0, fire_id: None, start_time: None, new_path: false,
+            });
+        };
+        busy();
+        let retry = miss(510.0);
+        assert!(!start(retry));
+        assert!(!start(retry + 5.0), "다음 틱에 무응답 좌석을 다시 골랐다");
+        *other.cycle_claim.lock().unwrap() = None;
+        assert!(start(retry + 10.0));
+        assert_eq!(chosen(), Some(other.id));
+
+        busy();
+        let retry = miss(700.0);
+        assert!(!start(retry + BUDGET_GAP_SECS - 1.0));
+        assert!(start(retry + BUDGET_GAP_SECS), "다른 창이 계속 바쁘면 영영 기다린다");
+        assert_eq!(chosen(), Some(worker.id));
+        miss(950.0);
+        let until = 950.0 + BACKOFF_SECS[0];
+        master.cycle_guarantee.lock().unwrap().backoff_until = until;
+        assert!(!start(until), "물러남이 끝나자마자 무응답 좌석을 다시 골랐다");
+        *other.cycle_claim.lock().unwrap() = None;
+        assert!(start(until + BUDGET_GAP_SECS));
+        assert_eq!(chosen(), Some(other.id), "시한에도 다른 창이 한가하면 먼저 쓴다");
+        close_surface(&daemon, other.id, CloseCause::Reap).unwrap();
+        assert!(start(miss(until + BUDGET_GAP_SECS)), "유일한 작업 좌석은 첫 선택부터 다시 쓴다");
+        assert_eq!(chosen(), Some(worker.id));
         close_surface(&daemon, worker.id, CloseCause::Reap).unwrap();
         assert_eq!(choose_verifier(&daemon, master.id, None, None), Err("no_verifier"));
         note_waiting(&daemon, &master, "master", 1, "no_verifier", 600.0);

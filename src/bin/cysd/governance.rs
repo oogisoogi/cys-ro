@@ -32411,6 +32411,8 @@ mod tests {
     #[test]
     fn cx_cysr_f3_partial_topology_keeps_saved_through_restart() {
         let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = super::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(super::PACK_ENV_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
         let home = empty_pack_dir("f3-topo");
         let h = home.to_str().unwrap();
         let _env = ReapEnvGuard::set(&[
@@ -32489,6 +32491,8 @@ mod tests {
     #[test]
     fn cx_cysr_i4_legacy_rows_need_confirmed_tombstones() {
         let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = super::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(super::PACK_ENV_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
         let home = empty_pack_dir("i4-legacy");
         let h = home.to_str().unwrap();
         let _env = ReapEnvGuard::set(&[
@@ -33095,6 +33099,8 @@ mod tests {
     #[test]
     fn cx_cysr_i4_first_topology_returns_one_pinned_launch() {
         let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pack = super::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(super::PACK_ENV_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
         let home = empty_pack_dir("i4-first");
         let h = home.to_str().unwrap();
         let _env = ReapEnvGuard::set(&[

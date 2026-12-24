@@ -29307,6 +29307,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
     let _kept_scope = KeptPaneScope::open("restore");
     let result = (|| -> Result<(usize, usize, usize), String> {
         let topo = request("system.topology", json!({}))?;
+        if topo["saved_unreadable"].as_bool() == Some(true) {
+            return Err("데몬이 저장 목록을 읽지 못했습니다. topology.json의 읽기 권한과 파일 형식을 확인한 뒤 복원을 다시 시도하세요.".into());
+        }
         // ★SEAT(2026-07-17 실사고 수리): '역할이 등록됨'과 '그 좌석에 누가 앉아 있음'을 구분한다.
         // 종전 live 집합은 role 등록만 보고 skip 해서, role=master 를 쥔 **빈 셸**(agent 없는 좌석)이
         // 있으면 master 를 영영 부활시키지 못했다(phoenix·▶부서장 버튼·부트가 동시에 잠김).
@@ -61914,6 +61917,38 @@ mod b360_tests {
     #[test]
     fn cx_cysr_i3_phoenix_without_cwd_skips_work_shell() {
         i3_home_launch(false);
+    }
+
+    /// TICKET=cx-cysr-fix-m2-1225 — 못 읽었으면 성공 요약도 「없음」 안내도 내지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m2_restore_unreadable_is_not_empty() {
+        for flag in [Some(true), Some(false), None] {
+            let pack = R2cPack::new();
+            let mut topo = json!({"saved":[],"live":[],"tombstones":[]});
+            if let Some(value) = flag {
+                topo["saved_unreadable"] = json!(value);
+            }
+            let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                "system.topology" => r2c_ok(topo.clone()),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            for key in ["HOME", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"] {
+                envs.push((key, pack.dir.clone().into_os_string()));
+            }
+            envs.extend([(ENV_KEPT_PANE_NOTICE, "".into()), (ENV_KEPT_PANE_RECORDS_OUT, "".into())]);
+            let (rc, out, err) = r2c_child("restore", &daemon, &envs);
+            assert_eq!(r2c_count(&daemon.calls(), "system.topology"), 1);
+            if flag == Some(true) {
+                assert_eq!(rc, 1, "{out}\n{err}");
+                assert!(err.lines().any(|l| l.contains("저장 목록") && l.contains("다시")), "{err}");
+                assert!(!out.contains("스냅샷 없음") && !out.contains("restore 완료"), "{out}");
+            } else {
+                assert_eq!(rc, 0, "{out}\n{err}");
+                assert!(out.contains("스냅샷 없음") && out.contains("restore 완료"), "{out}");
+            }
+        }
     }
 
     /// TICKET=cx-cysr-fix-f3-1224 — 옛 줄에 데몬이 덧붙인 기본 계정. 생성 때는 여전히 데몬이 정한다.

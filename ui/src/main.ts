@@ -8719,9 +8719,9 @@ async function rotateMainDaemon(force: boolean, skipDrain = false): Promise<"ok"
     return String(e).includes("live_sessions:") ? "held" : "err";
   }
 }
-async function rotateDeptDaemon(name: string, force: boolean, skipDrain = false): Promise<"ok" | "held" | "err"> {
+async function rotateDeptDaemon(name: string, restoreNotes: string[]): Promise<"ok" | "held" | "err"> {
   try {
-    await invoke("rotate_dept_daemon", { name, force, skipDrain });
+    await rotateDeptAndCheckRestore(name, false, restoreNotes, false);
     return "ok";
   } catch (e) {
     return String(e).includes("live_sessions:") ? "held" : "err";
@@ -8893,9 +8893,9 @@ async function restartAllDaemons(
   return { failedDepts, deptRestoreFailed, restoreNotes };
 }
 
-// 수동 교대와 재시작은 같은 판정과 안내를 쓴다. 대화 사용 여부 안내의 명령은 창에서 할 일로 바꾼다.
-async function rotateDeptAndCheckRestore(name: string, skipDrain: boolean, restoreNotes: string[]): Promise<boolean> {
-  const info = (await invoke("rotate_dept_daemon", { name, force: true, skipDrain })) as {
+// 자동·수동 교대와 재시작은 같은 판정과 안내를 쓴다. 대화 사용 여부 안내의 명령은 창에서 할 일로 바꾼다.
+async function rotateDeptAndCheckRestore(name: string, skipDrain: boolean, restoreNotes: string[], force = true): Promise<boolean> {
+  const info = (await invoke("rotate_dept_daemon", { name, force, skipDrain })) as {
     restore_ok?: boolean;
     restore_note?: string;
   };
@@ -8905,6 +8905,8 @@ async function rotateDeptAndCheckRestore(name: string, skipDrain: boolean, resto
       .replaceAll("(또는 `cys restore`)", "")
       .replaceAll("`cys restore` 출력의 「확인:」 줄을 따라 그 자리를 확인하세요.", "다른 창에서 같은 대화를 쓰는지 확인하고 사용이 끝나면 ↻ 재시작을 눌러 주세요.");
     restoreNotes.push(info.restore_note);
+  } else if (!force) {
+    restoreNotes.push(`${name} 창이 돌아왔는지 확인하고 비어 있으면 ↻ 재시작을 눌러 주세요.`);
   }
   return false;
 }
@@ -9085,6 +9087,7 @@ async function checkVersionSkew() {
   // 사용자가 "왜 안 바뀌지"를 알 길이 없었다). 판정은 백엔드(force=false 게이트)가 그대로 한다.
   let holdReason = "";
   const heldDepts: SkewedDept[] = [];
+  const restoreNotes: string[] = [];
   // 상태 조회를 기다리는 사이 시작된 재시작·삭제·초기화와 겹치지 않게 다음 점검에 맡긴다.
   if (rotatingDaemon || purgingDept || factoryResetting || resetCompleted) return;
   rotatingDaemon = true;
@@ -9097,12 +9100,13 @@ async function checkVersionSkew() {
       }
     }
     for (const d of skewedDepts) {
-      const r = await rotateDeptDaemon(d.name, false);
+      const r = await rotateDeptDaemon(d.name, restoreNotes);
       if (r === "held" || r === "err") heldDepts.push(d);
     }
   } finally {
     rotatingDaemon = false;
   }
+  if (restoreNotes.length) toast("health", "⚠ 교대 후 부서 복원 실패", restoreNotes.join(" "));
   if (!heldMain && heldDepts.length === 0) {
     clearSkewBadge(); // 전부 무손실 자동 교대됨 — 배지 없음
     return;

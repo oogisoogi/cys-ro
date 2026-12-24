@@ -1362,6 +1362,7 @@ fn kept_pane_records_path(base: &std::path::Path) -> std::path::PathBuf {
 /// local, so in-process specimens on different test threads never share it.
 struct KeptPaneRun {
     command: &'static str,
+    delivered: Vec<String>,
     records: Vec<Value>,
 }
 
@@ -1430,7 +1431,7 @@ impl KeptPaneScope {
                     std::env::remove_var(ENV_KEPT_PANE_RECORDS_OUT);
                 }
                 KEPT_NOTICE_MODE.with(|m| *m.borrow_mut() = Some(mode));
-                *r = Some(KeptPaneRun { command, records: Vec::new() });
+                *r = Some(KeptPaneRun { command, records: Vec::new(), delivered: Vec::new() });
                 true
             }
         });
@@ -19467,6 +19468,7 @@ fn boot_agent_on_surface(
         followup,
         // codex 3R: 요청이 아니라 실제 이어짐(세션 없음·파일 없음이면 새 대화로 떨어진다 · 그때 지침도 전문이다).
         effective_resume,
+        restore.then_some(role),
     )
 }
 
@@ -19620,6 +19622,7 @@ fn inject_directive_after_ready(
     followup: Option<&str>,
     // ★(1.1.24 · codex 2R BLOCK) 이어진 대화(`--resume`)인가 — 입력창 미실측 표지의 관문 id 를 가른다(`input_not_ready_gate_id`).
     continued: bool,
+    restore_role: Option<&str>,
 ) -> Result<BootVerdict, String> {
     // ★(U-11) 준비 확정 = 보류 표식의 **해제** 지점. 보류 좌석은 `cys boot` 이 관측만 하고
     //   건너뛰므로(U-10), 사람이 관문을 통과시킨 뒤 이 좌석에 다시 붙는 경로(node-recover·
@@ -19914,6 +19917,15 @@ fn inject_directive_after_ready(
     // ★(B-360 R2 revise · S29) no evidence: the existing UNKNOWN (91 / directive_unknown upstream), recorded above
     if let (Some(e), false) = (write_unknown, verified) {
         return Err(e);
+    }
+    // 겹친 기동은 주입 없이도 Ready다. 실제 주입 뒤 제출 실측 또는 확인 응답이 있는 역할만 남긴다.
+    let submitted = submit_state == SubmitProbe::Submitted || (submit_state == SubmitProbe::Unmeasured && verified);
+    if let Some(role) = restore_role.filter(|_| submitted) {
+        KEPT_PANE_RUN.with(|run| {
+            if let Some(r) = run.borrow_mut().as_mut().filter(|r| r.command == "restore") {
+                r.delivered.push(role.to_owned());
+            }
+        });
     }
 
     // 5) T2-5 에이전트 메타 등록은 ★Phase 5 ①a로 기동 직후(위)로 이동했다 — readiness 폴링/주입
@@ -20429,6 +20441,7 @@ fn gate_pending_adopt(sid: u64, role: &str, agent: &str) -> Result<BootVerdict, 
         followup,
         // 채택은 cys boot 편성(master 밖) 좌석 — 데몬 회수(master 만)와 무관 · 이어짐 미상 = 새 대화 쪽(데몬이 풀지 않는 쪽)으로.
         false,
+        None,
     )
 }
 
@@ -29308,6 +29321,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
     let result = (|| -> Result<(usize, usize, usize), String> {
         let topo = request("system.topology", json!({}))?;
         if topo["saved_unreadable"].as_bool() == Some(true) {
+            println!("restore: 저장 목록 읽기 실패");
             return Err("데몬이 저장 목록을 읽지 못했습니다. topology.json의 읽기 권한과 파일 형식을 확인한 뒤 복원을 다시 시도하세요.".into());
         }
         // ★SEAT(2026-07-17 실사고 수리): '역할이 등록됨'과 '그 좌석에 누가 앉아 있음'을 구분한다.
@@ -29765,6 +29779,12 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     }
                 });
             }
+            // phoenix가 앞 800자에서 찾는 기동 실패 줄을 밀지 않는다.
+            KEPT_PANE_RUN.with(|run| {
+                for role in run.borrow().iter().flat_map(|r| &r.delivered) {
+                    println!("· {role}: 지시문 입력 완료");
+                }
+            });
             restore_exit_code_lease(restore_exit_code(fail, gated, unknown, refused), fail + gated, unknown, lease_live, lease_unknown)
         }
         Err(e) => {
@@ -61940,6 +61960,7 @@ mod b360_tests {
             envs.extend([(ENV_KEPT_PANE_NOTICE, "".into()), (ENV_KEPT_PANE_RECORDS_OUT, "".into())]);
             let (rc, out, err) = r2c_child("restore", &daemon, &envs);
             assert_eq!(r2c_count(&daemon.calls(), "system.topology"), 1);
+            assert_eq!(out.lines().filter(|l| *l == "restore: 저장 목록 읽기 실패").count(), (flag == Some(true)) as usize, "{out}");
             if flag == Some(true) {
                 assert_eq!(rc, 1, "{out}\n{err}");
                 assert!(err.lines().any(|l| l.contains("저장 목록") && l.contains("다시")), "{err}");
@@ -62133,7 +62154,9 @@ mod b360_tests {
             }
         });
         let mut envs = pack.envs();
-        envs.push(("HOME", pack.dir.clone().into_os_string()));
+        for key in ["HOME", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CYS_STATE_DIR"] {
+            envs.push((key, pack.dir.clone().into_os_string()));
+        }
         let (rc, out, err) = r2c_child("restore", &daemon, &envs);
         let records: Vec<Value> = std::fs::read_to_string(pack.dir.join(".kept-pane-records.jsonl"))
             .unwrap_or_default()
@@ -62141,6 +62164,23 @@ mod b360_tests {
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
         (rc, out, err, daemon.calls(), records)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_o2_directive_receipts_after_summary() {
+        let ok = || r2c_ok(json!({}));
+        let (rc, out, err, _, _) = r2r_restore(vec![
+            ("worker", R2rMode::Fresh { sid: 9, launch: ok(), directive: ok() }),
+            ("cso", R2rMode::InSeat { sid: 7, launch: ok(), directive: ok() }),
+            ("worker-2", R2rMode::FreshCreateFails),
+        ]);
+        assert_eq!(rc, 1, "{out}\n{err}");
+        let tail = out.split_once("restore 완료:").unwrap().1;
+        assert_eq!(out.matches("지시문 입력 완료").count(), 2, "{out}");
+        for role in ["worker", "cso"] {
+            assert!(tail.lines().any(|l| l == format!("· {role}: 지시문 입력 완료")), "{out}");
+        }
     }
 
     // TICKET=cx-cysr-fix-k1-1225
@@ -62152,6 +62192,7 @@ mod b360_tests {
             ("cso", R2rMode::InSeat { sid: 7, launch: r2c_ok(json!({})), directive: r2c_reply(&pending_err()) }),
         ]);
         assert_eq!(rc, 91, "{out}");
+        assert!(!out.contains("지시문 입력 완료"), "{out}");
         assert!(out.contains("· worker: 기동 결과 미확정 surface:9"), "{out}");
         assert!(out.contains("· cso: 지시문 결과 미확정 surface:7"), "{out}");
     }
@@ -65424,7 +65465,7 @@ mod b360_tests {
         for write in [Some("launch"), Some("directive"), Some("adoption"), Some("recover"), None] {
             for rc in [EXIT_DIRECTIVE_REFUSED, EXIT_WRITE_OUTCOME_UNKNOWN] {
                 let records = write.map(|w| vec![json!({"role": "r3x", "write": w, "surface_id": 9})]).unwrap_or_default();
-                KEPT_PANE_RUN.with(|r| *r.borrow_mut() = Some(KeptPaneRun { command: "boot", records }));
+                KEPT_PANE_RUN.with(|r| *r.borrow_mut() = Some(KeptPaneRun { command: "boot", records, delivered: Vec::new() }));
                 let row = boot_launch_kept_pane("r3x", "claude", false, rc);
                 KEPT_PANE_RUN.with(|r| *r.borrow_mut() = None);
                 labels.insert(row["kept_pane"].as_str().expect("kept_pane label").to_string());

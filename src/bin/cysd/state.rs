@@ -7588,7 +7588,7 @@ impl Daemon {
         title: &str,
         body: &str,
         surface_id: Option<u64>,
-    ) {
+    ) -> String {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         // 예약 네임스페이스의 **유일한 생성처**다(접두 정의 = DAEMON_REQ_PREFIX).
         let request_id = format!(
@@ -7644,6 +7644,7 @@ impl Daemon {
                    // 데몬 자동 알림은 항상 무태그(=D·미러 제외) — tier 필드 계약 균일성(§2.4-3).
                    "body": body, "wait": false, "tier": "d", "auto_route": false}),
         );
+        request_id
     }
 
     /// 특정 feed 항목이 아직 pending인가(M8) — channels 모듈이 feed_items 내부를 직접 순회하지 않게

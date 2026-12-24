@@ -2999,6 +2999,11 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
     enqueue_master_wakeup_keyed(daemon, detected_sid, "", text)
 }
 
+pub(crate) fn wake_restore_master(daemon: &Arc<Daemon>, held: &[crate::HeldSeat], notice_run: &str, text: &str) {
+    if held.iter().any(|h| h.1.is_some_and(|sid| seat_is_the_master(daemon, sid))) { return; }
+    enqueue_master_wakeup_keyed(daemon, held.iter().find_map(|h| h.1).unwrap_or(0), notice_run, text);
+}
+
 /// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.
 /// 아직 큐에 서 있는 같은 글은 `what` 과 무관하게 억제한다(마스터가 곧 그 좌석의 화면을 읽는다).
 fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, text: &str) -> MasterWoken {

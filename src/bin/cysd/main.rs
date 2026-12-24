@@ -1501,7 +1501,6 @@ async fn async_main() {
     }
     let daemon = Daemon::new(socket_path.clone());
     governance::settle_resuming_rows(&daemon); // 좌석을 하나도 다시 세우기 앞
-    governance::recover_erased_rows(&daemon, &cys::home_dir().join(".cys").join("state-generations"));
     // ★T4 좌석 입양(노브 `CYS_SEATKEEP_ADOPT=1` · 끔 = 아무것도 안 함) — 시작 잠금을 쥔 뒤 · watchdog·accept·자동 복원 **전**(T0 §3 순서):
     //   살아 있는 seatkeep 좌석을 같은 번호·역할로 다시 등록해, 뒤의 자동 복원이 그 역할을 「가동 중」으로 보고 건너뛰게 한다.
     seat_adopt::adopt_on_boot(&daemon);

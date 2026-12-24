@@ -3416,40 +3416,6 @@ pub fn settle_resuming_rows(daemon: &Arc<Daemon>) {
     }
 }
 
-/// 이미 지워진 줄(에이전트 · 대화가 모두 빔)을 세대 사본(`~/.cys/state-generations`)에서 되찾는다 — 위 고침 앞의 판에서 기록을 잃은 컴퓨터 몫.
-/// 역할 · 작업 폴더가 같고 대화 번호가 있는 가장 새 사본만 쓴다. 그 뒤로 사람이 그 자리를 닫은 적이 있거나(묘비) 그 대화를 다른 자리가
-/// 쓰고 있으면 두고 둔다. 부서 데몬은 사본에 제 기록이 없어 하지 않는다. 반환 = 되찾은 역할.
-pub fn recover_erased_rows(daemon: &Arc<Daemon>, generations: &std::path::Path) -> Vec<String> {
-    let dir = crate::state::state_dir(&daemon.socket_path);
-    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let _topology_write = daemon.topology_write.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut now) = read(&dir.join("topology.json")).filter(|_| !cys::is_dept_socket(&daemon.socket_path)) else { return vec![] };
-    let mut names: Vec<_> = std::fs::read_dir(generations).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    names.sort();
-    let tombstoned = |v: &serde_json::Value, role: &str| v["tombstones"].as_array().is_some_and(|t| t.iter().any(|x| x == role));
-    let copies: Vec<serde_json::Value> = names.iter().rev().filter_map(|g| read(&g.join("topology.json"))).collect();
-    let rows = now["entries"].as_array().cloned().unwrap_or_default();
-    let mut back = vec![];
-    for (i, row) in rows.iter().enumerate() {
-        let Some(role) = row["role"].as_str().filter(|_| row["agent"].is_null() && row["session_id"].is_null()) else { continue };
-        if tombstoned(&now, role) {
-            continue;
-        }
-        let found = copies.iter().take_while(|c| !tombstoned(c, role)).find_map(|c| {
-            c["entries"].as_array()?.iter().find(|e| e["role"] == row["role"] && e["cwd"] == row["cwd"] && e["agent"].is_string() && e["session_id"].is_string())
-        });
-        if let Some(old) = found.filter(|old| !rows.iter().any(|r| r["session_id"] == old["session_id"])) {
-            now["entries"][i] = old.clone();
-            back.push(role.to_string());
-        }
-    }
-    if !back.is_empty() {
-        let wrote = write_json_atomic(&dir, "topology.json", &serde_json::to_string_pretty(&now).unwrap_or_default());
-        eprintln!("[cysd] 비어 있던 좌석 기록을 앞 사본에서 되찾았다({}) — {wrote:?}", back.join(" · "));
-    }
-    back
-}
-
 pub fn persist_topology(daemon: &Arc<Daemon>) {
     // ★R3-1c(0.14.42 · 현행 라이브 결함): 스냅샷→rev→원자 쓰기 전체를 직렬화한다. 동시 호출은 같은 임시 파일
     //   (`.topology.json.tmp`)의 같은 inode 를 나눠 써, 이미 교체된 topology.json 을 제자리에서 덮거나 찢는다

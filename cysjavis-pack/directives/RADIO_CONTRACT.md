@@ -123,7 +123,7 @@
   유예 위반이 아니다. 구두·트랜스크립트상의 확인은 무효다.
 - resume 후 방류는 master가 `javis_radio.py resume-release --ticket <t> [--node <n>]`로
   집행한다(노드당 방류 요약 1건 = batch). 확인은 `confirm-release --ticket <t> --node <n>
-  --batch <id>`(BLOCKER·URGENT는 `--seqs`로 개별 확인)로 기록한다.
+  --batch <id>`(BLOCKER·URGENT는 `--thread <방> --seqs <번호>`로 개별 확인 — 번호는 방마다 따로다)로 기록한다.
 - **재통지 주기는 집행 주체가 master이며 수치는 다음과 같다** — BLOCKER·URGENT를 포함한
   batch는 **10분**, NORMAL·FYI만 있는 batch는 **30분** 주기로 재통지한다. B/U가 0건인
   batch를 재통지 대상에서 빼면 그 확인은 영구 표류하고 done이 영구 봉쇄된다.

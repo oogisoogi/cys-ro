@@ -105,7 +105,8 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 - **위임 태스크 체크아웃·상태 전이는 `javis_task.py`가 결정론 도구다**: 태스크 대장(`_round/tasks`)이
   있는 위임은 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_task.py" checkout <id>`로 소유를
   원자적으로 잡고, 상태 전이도 이 도구로 기록한다(충돌 409(exit 9)는 산 소유자가 있다는 뜻 —
-  재시도 금지). **done 전이는 `--evidence`(또는 `--evidence-artifact`·`--skip-reason`) 부재 시
+  재시도 금지 · 끝난 좌석의 일을 이름이 다른 네가 이어받을 때도 409 다: 그 좌석이 끝난 것을 확인한 뒤에만 거절 글의
+  `release … --force --force-reason` 으로 풀고 다시 잡는다 · 확인이 안 되면 master 에 묻는다). **done 전이는 `--evidence`(또는 `--evidence-artifact`·`--skip-reason`) 부재 시
   거부된다(exit 5)** — 증거 없는 완료 선언은 도구가 막는다(아래 §4 실측 검증과 같은 원칙).
 - **도구-증명 계약(환각0)**: 도구가 `completed`를 반환하지 않은 작업을 완료라고 보고하지
   않는다. `started`는 완료가 아니다. `skipped`는 산출물 실존이 확인된 경우에만 유효하다.

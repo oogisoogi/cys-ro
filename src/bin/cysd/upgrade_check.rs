@@ -21,10 +21,11 @@ const TRY_CAP: u64 = 3;
 const SETTLE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const LOG_NAME: &str = "upgrade-check.log";
-/// 아무도 보지 않을 때 뒤에서 돌리기에 맞지 않는 검사 다섯 — 다음 선언의 부트가 종전대로 한다.
+/// 아무도 보지 않을 때 뒤에서 돌리기에 맞지 않는 검사 일곱 — 다음 선언의 부트가 종전대로 한다.
 /// C04 · C16 = 사용자가 일부러 지운 것을 되살린다(soul 의 호칭 줄 · 5분 보고 — 일정 파일은 이 데몬이 읽는 중에 잠금 없이 통째 덮어쓴다 · 독립 읽기 K-A).
 /// C12 = 데몬이 답하지 않으면 새로 켠다(이 데몬이 막 내려가는 중이면 경쟁 데몬) · C20 = 인터넷에서 내려받아 깐다(시한을 다 쓰면 뒤의 훅 검사가 못 돈다) · C79 = 좌석을 새로 연다.
-const SKIPS: [&str; 5] = ["C04.soul", "C12.daemon", "C16.report-schedule", "C20.nlm-sot", "C79.cycle-verifier-heartbeat"];
+/// C58 = 사용자가 거절한 폴더 신뢰(hasTrustDialogAccepted=false)를 선언 없이 켠다 · C11b = 사용자가 제 실행 파일로 바꿔 둔 ~/.local/bin/cys-dept 연결을 지우고 다시 놓는다(맥).
+const SKIPS: [&str; 7] = ["C04.soul", "C11b.cys-dept-path", "C12.daemon", "C16.report-schedule", "C20.nlm-sot", "C58.trust-harden", "C79.cycle-verifier-heartbeat"];
 
 /// 지금 돌려야 하면 이번이 몇 번째인지. 마커의 판을 못 읽으면 하지 않는다 · 같은 판의 표지에서 횟수를 못 읽어도 하지 않는다(끝없이 되풀이하지 않는 쪽).
 fn due(marker: Option<&Value>, now_ver: &str, stamp: Option<&Value>) -> Option<u64> {

@@ -3619,9 +3619,6 @@ class Preflight:
         for t in resolve_registration_targets()[0]:
             if time.monotonic() - t0 > 1.0:
                 break
-            now = _read_json_tolerant(t) if os.path.exists(t) else {}
-            if isinstance(now, dict) and not any(missing(t, now)):
-                continue
 
             def fill(data, t=t):
                 muts, errs = missing(t, data)
@@ -3629,9 +3626,12 @@ class Preflight:
                     m(data)
                 return None if muts else ("; ".join(errs) or "noop")
             try:
+                now = _read_json_tolerant(t) if os.path.exists(t) else {}
+                if isinstance(now, dict) and not any(missing(t, now)):
+                    continue
                 err = _settings_rmw(t, fill, require_lock=True, lock_timeout=WIRE_LOCK_TIMEOUT_S)
-            except OSError as e:      # 윈 교체 거부가 되풀이 상한까지 안 풀림 — 원본은 그대로다
-                err = str(e)
+            except Exception as e:      # 윈 교체 거부 · 꼴이 틀린 설정 — 원본은 그대로 두고 다음 프로필로 간다
+                err = "%s: %s" % (t, e)
             if err != "noop":
                 (bad if err else done).append(err or os.path.basename(os.path.dirname(t)))
         self.add(cid, WARN if bad else FIXED if done else PASS, "빠진 등록 줄 채움 %d · 못 채움(다음 좌석이 다시 한다): %s"

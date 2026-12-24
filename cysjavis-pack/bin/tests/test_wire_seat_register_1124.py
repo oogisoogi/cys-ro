@@ -140,6 +140,15 @@ class W_Fill(Home):
             self.wire()
             self.assertEqual(self.get(self.files[0])["statusLine"]["command"], cmd)
 
+    def test_a_misshapen_profile_does_not_stop_the_next_one(self):
+        for bad, good in (self.files, self.files[::-1]):
+            for shape in ({"hooks": None}, {"hooks": []}):
+                self.put(bad, shape)
+                self.put(good, {"hooks": {}})
+                self.assertEqual(self.wire().get("C32.seat-register"), "WARN", shape)
+                self.assertEqual(self.get(bad), shape, "꼴이 틀린 파일은 그대로 둔다")
+                self.expect_full(self.get(good))
+
     def test_user_hooks_and_keys_survive(self):
         mine = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine", "timeout": 7}]}
         self.put(self.files[0], {"model": "opus", "hooks": {"PostToolUse": [mine]}})

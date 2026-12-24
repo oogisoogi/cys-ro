@@ -997,6 +997,8 @@ def _acquire_lock(task_id, owner_id, pid=None, task=None):
         if (owner_rec.get("pid_source") == "explicit" and _pid_alive(pid)
                 and (holder.get("pid"), holder.get("pid_source"), holder.get("host"))
                 != (pid, "explicit", owner_rec["host"])):
+            if _iso_to_epoch(holder.get("acquired_at")) is not None:
+                owner_rec["acquired_at"] = holder["acquired_at"]
             if not _write_owner(lock, owner_rec):
                 return "conflict", None
             return "acquired", owner_rec

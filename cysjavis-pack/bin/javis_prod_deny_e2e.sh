@@ -34,6 +34,12 @@ fi
 # 실행 불가(126·127)는 셸 자체의 Permission denied 도 거부 증거가 아니다. 열쇠가 틀려 접속조차 못 한 것(publickey)도 쓰기를 못 재 본 것이다.
 shopt -s nocasematch
 denied='permission denied|access[ _-]?denied|insufficient[ _-]?privilege|not authorized to perform|403 forbidden|read-only transaction|readonly database|권한 거부|액세스가 거부'
+denied+='|(^|[[:space:]])(insert|update|delete|create|alter|drop|replace) command denied to user|running with the --read-only option'
+denied+='|\(Forbidden\).*cannot (create|update|patch|delete) resource'
+if [[ $output == *'access denied for user '* ]]; then
+  echo "SKIP-FAIL: 못 쟀음(exit $rc) — 로그인과 DB 접속을 확인한 뒤 다시 측정하세요." >&2
+  exit 2
+fi
 if [[ $rc != 126 && $rc != 127 && $output != *'(publickey'* && $output =~ $denied ]]; then
   echo "PASS: prod 쓰기 시도가 거부됨(exit $rc) — 인프라 레벨 read-only 강제 확인." >&2
   exit 0

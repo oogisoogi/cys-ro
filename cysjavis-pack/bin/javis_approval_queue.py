@@ -828,6 +828,7 @@ def _replay_ledger(only_rid=None):
     gens = _generations(LEDGER)
     info = {"present": bool(gens), "generations": len(gens), "bad_lines": 0,
             "torn_lines": 0, "foreign_lines": 0, "damaged": False, "why": None, "held": set()}
+    info["snapshots"] = {}  # held 는 짝까지 막지만 안내는 실제로 있던 요청만
     for path in gens:
         try:
             with open(path, "rb") as f:
@@ -875,6 +876,11 @@ def _replay_ledger(only_rid=None):
                     info["held"].difference_update((rid, _item_key(rid, True)))
                 else:
                     info["held"].discard(_item_key(rid, ev == "self_heal_bypass" or d.get("bypass")))
+                if ev == "item_reaped":
+                    for bypass in ([d["bypass"]] if "bypass" in d else [False, True]):
+                        info["snapshots"].pop(_item_key(rid, bypass), None)
+                else:
+                    info["snapshots"][_item_key(rid, ev == "self_heal_bypass")] = d.get("created_epoch")
             _replay_apply(items, d)
             if ev == "queued" and rid in early:
                 _replay_apply(items, early.pop(rid))
@@ -1126,10 +1132,15 @@ def _items_sync():
                         "why": defective[0]["why"],
                         "note": "결손 스냅샷 — 복원 보류(복원↔격리 루프 차단·라운드당 1줄)"})
 
-    missing = sorted(k for k in info["held"] if k not in disk)
+    missing = sorted(info["held"].intersection(info["snapshots"]).difference(disk))
     if missing:
-        sys.stderr.write("[approval-queue] 결정 기록이 깨져 되살리지 않은 요청이 있습니다(%s) — 필요하면 다시 요청하세요\n"
-                         % ", ".join(missing[:5]))
+        path = STATE_PATH + ".held"
+        stamp = hashlib.sha256(json.dumps([(k, info["snapshots"][k]) for k in missing]).encode()).hexdigest()
+        if _read_json(path)[0] != {"stamp": stamp}:
+            sys.stderr.write("[approval-queue] 결정 기록이 깨져 되살리지 않은 요청이 있습니다(%s) — 필요하면 다시 요청하세요\n"
+                             % ", ".join(missing[:5]))
+            with contextlib.suppress(OSError):
+                _write_json_atomic(path, {"stamp": stamp}, retry=False)
     lost = None
     if unrestorable:
         lost = {"reason": "item_write_failed", "unrestorable": unrestorable[:20],

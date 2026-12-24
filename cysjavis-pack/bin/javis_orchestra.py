@@ -2211,7 +2211,7 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     lines.append("보고 채널: 완료·질문·충돌·막힘은 `cys send --queued --to master \"[보고] ...\"` "
                  "로 직접 push하라(--queued는 자동 Return 배달 — send-key 불필요·타이핑 가드 "
                  "안전). 즉시 끼어들어야 할 긴급 보고만 직접 send 후 `cys send-key --to master "
-                 "Return`(가드 차단 시 --queued로 전환).")
+                 "Return`(답이 QUEUED 면 Return·재전송 없이 끝 · 가드 차단 시 --queued로 전환).")
     # done 증거 게이트(P3 · 설계 §2.2·§4 컴포넌트 C) — E1 산출물 파일 게이트와 나란히 공존하는
     # 별개·보완 채널: E1=검증 산출물 **파일**(--evidence-artifact), 여기=`--evidence` **텍스트**의
     # 증거 범주(negative-case/실데이터)와 probe 영수증 대조. 문구 중복·모순 없이 둘 다 명시한다.
@@ -3025,6 +3025,13 @@ def cmd_round_log(args):
         print("[round-log] 거부: machine 평가자는 --from-cmd 없이 기록 불가 — "
               "전사 금지(MASTER §14·G8). --from-cmd \"<명령>\"을 써라.", file=sys.stderr)
         return 2
+    elif std is None and not verdict and getattr(args, "verdict_json", None):
+        # 네 축의 증거로 쓰지 않는다. 검증 불능도 미승인으로 남겨 앞선 승인을 되살리지 않는다.
+        facts = read_verdict_facts(args.verdict_json)
+        verdict = facts["verdict"] if facts["ok"] else "미승인"
+        if not facts["ok"]:
+            print("[round-log] verdict JSON %s — 고친 뒤 같은 이름으로 다시 기록하라." % facts["why"],
+                  file=sys.stderr)
     elif std in STAGNATION_REVIEWERS and skip_reason(verdict) is None:
         # ★G8: 리뷰어 행은 타입 계약(<pack>/round/REVIEWER_VERDICT_CONTRACT.md) 강제 —
         #   verdict JSON이 javis_verdict 스키마(enum·evidence·score 금지)를 통과할 때만 기록.

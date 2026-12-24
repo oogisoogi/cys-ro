@@ -1387,6 +1387,24 @@ def collect_ctx(role, now_ts, status, killed, kill_reason, records, bad, lease_f
     }
 
 
+def _warn_broken_ledger(role, bad):
+    with contextlib.suppress(OSError), open(CYCLE_LOG, "rb") as f:
+        for n, raw in enumerate((line for chunk in f for line in chunk.splitlines()), 1):
+            with contextlib.suppress(ValueError):
+                if not (line := raw.decode("utf-8").strip()) or isinstance(json.loads(line), dict):
+                    continue
+            msg = ("[CYCLE-AUTOPILOT] %s 첫 손상 %d행(총 %d줄) — 모든 역할 자동 순환 멈춤. "
+                   "javis_cycle_autopilot.py reset --role %s --reason '원장 손상'" % (CYCLE_LOG, n, bad, role))
+            key = b"%d:%d:%d:" % (os.fstat(f.fileno()).st_ino, n, bad) + hashlib.sha256(raw).digest()
+            with open(CYCLE_LOG + ".notice", "a+b") as mark:
+                _lock_fd(mark.fileno(), mark.name)
+                mark.seek(0)
+                if mark.read() != key and escalate(msg, task_key="autopilot-ledger")[0]:
+                    mark.truncate(0)
+                    mark.write(key)
+            return
+
+
 def cmd_tick(args):
     """[v2.1 ③] **정상 skip·게이트 미통과는 전부 exit 0** 이다.
 
@@ -1493,6 +1511,8 @@ def cmd_tick(args):
             # held_limit 은 사유 표식만 유지한다. 멱등키가 배달 후 소멸하므로
             # tick 재통지는 매분 홍수다 — cmd_execute 가 streak 당 유한 회만 통지한다.
             if verdict["exit"] in (EXIT_KILL, EXIT_LEDGER):
+                if bad > 0:
+                    _warn_broken_ledger(role, bad)
                 log_append({"ts": now_ts, "cycle_id": None, "phase": "skip", "role": role,
                             "surface": (ctx.get("row") or {}).get("surface_ref"),
                             "detail": {"gate_exit": verdict["exit"], "reason": verdict["reason"]}})

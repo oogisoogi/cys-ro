@@ -186,15 +186,30 @@ fn fill_random(buf: &mut [u8]) -> Result<(), String> {
 
 /// `install_id` 읽기 — 없으면 만들어 원자 기록. 형식(32자 소문자 16진)이 깨져 있으면 덮지 않고 Err(조용한 버킷 이동 0).
 pub fn ensure_install_id(dir: &std::path::Path) -> Result<String, String> {
+    install_id(dir, false)
+}
+
+/// 자동 잡에서만 손상 원본을 보존하고 다시 만든다. 읽기 실패는 손상으로 보지 않는다.
+pub(super) fn install_id(dir: &std::path::Path, repair: bool) -> Result<String, String> {
     let p = install_id_path(dir);
-    match std::fs::read_to_string(&p) {
-        Ok(s) => {
-            let s = s.trim().to_string();
+    match std::fs::read(&p) {
+        Ok(bytes) => {
+            let s = std::str::from_utf8(&bytes).unwrap_or_default().trim();
             if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
-                Ok(s)
-            } else {
-                Err(format!("install_id 형식 손상 {}", p.display()))
+                return Ok(s.to_string());
             }
+            if !repair {
+                return Err(format!("install_id 형식 손상 {}", p.display()));
+            }
+            let _guard = super::lock::acquire(dir, "runner").map_err(|e| e.to_string())?;
+            // 잠금을 얻기 전에 다른 쪽이 이미 복구했다면 그 번호를 쓴다.
+            if !p.symlink_metadata().map_err(|e| e.to_string())?.is_file() || std::fs::read(&p).map_err(|e| e.to_string())? != bytes {
+                return ensure_install_id(dir);
+            }
+            let saved = dir.join(format!("install_id.corrupt-{}", super::clock::unique_key()));
+            std::fs::rename(&p, &saved).map_err(|e| format!("install_id 보존: {e}"))?;
+            eprintln!("install_id 손상 원본 보존: {}", saved.display());
+            ensure_install_id(dir)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = random_hex128()?;

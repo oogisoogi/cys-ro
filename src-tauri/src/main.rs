@@ -9189,6 +9189,9 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     // 접으면 세션 보유 노드를 무확인 교대할 위험 → Err("live_sessions:unknown")로 보류(UI가 "held" 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료 수동 경로)는 카운트 자체를 건너뛴다(무영향).
     if !force {
+        if boot_gate_refusal().is_some() {
+            return Err("boot_busy".into());
+        }
         match live_session_count().await {
             Ok(0) => {}
             Ok(n) => return Err(format!("live_sessions:{n}")),
@@ -10953,6 +10956,15 @@ mod tests {
         let f = &prod[prod.find("async fn wait_auto_restore_settled_for(").unwrap()..];
         let f = &f[..f.find("\n}\n").unwrap()];
         assert!(f.contains("rpc_oneshot(&socket, \"org.status\"") && f.contains("tokio::time::timeout(left.min(per_try)"), "대상 소켓·시도 시한: {f}");
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_only_auto_rotation_waits_for_boot() {
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let auto = rotate.split_once("if !force {").unwrap().1.split_once("match live_session_count()").unwrap().0;
+        assert!(auto.contains("if boot_gate_refusal().is_some() {"));
+        assert!(auto.contains(r#"return Err("boot_busy".into());"#));
+        assert!(rotate.find("if !force {").unwrap() < rotate.find("if !skip_drain {").unwrap());
     }
 
     // TICKET=cx-cysr-fix-p1-1225 — 실제 정지나 기동 없이 화면 판정에 쓰는 값의 출처를 확인한다.

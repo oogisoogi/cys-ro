@@ -4498,6 +4498,16 @@ pub fn plan_install(
             FileAction::MergeUser => plan.merge_user.push(rel.to_string()),
         }
     }
+    // 손상이면 내장 설치는 쓰기·정리를 전부 생략한다. 원격 팩도 쓰는 계획이라 정상 pro는 막지 않는다.
+    // pack_plan_auto_allowed의 기존 보류만 유지한다. 새 차단은 윈 S9b에서 그 판을 영구 격리한다.
+    if let PackStateRead::Corrupt(_) = read_pack_state(dir) {
+        let reason = "도구 묶음의 설치 기록을 읽을 수 없어 파일을 그대로 둡니다. 관리 담당자에게 설치 기록 복구를 요청해 주세요.";
+        let held = !plan.heal.is_empty() || !plan.merge3.is_empty() || !plan.merge_new.is_empty();
+        if !held {
+            eprintln!("{reason}");
+        }
+        return InstallPlan { blocked: held.then(|| reason.to_string()), ..Default::default() };
+    }
     // prune 프리뷰(install_into prune 블록과 동일 판정).
     let embedded: std::collections::HashSet<&str> = items.iter().map(|(rel, _)| *rel).collect();
     if !embedded.is_empty() {
@@ -15055,6 +15065,29 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             matches!(st_after, PackStateRead::Valid(st) if st.channel == "pro" && st.pro_revision == 1),
             "state가 변경됨(가드 위반)"
         );
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_corrupt_pack_plan_preserves_files_and_auto_decision() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("q1-plan", &[("README.md", "old"), ("bin/old.py", "old")], "1.0.0");
+        let items = [("README.md", "new"), ("bin/new.py", "new")];
+        let before = plan_install(&pd, &items, false, "2.0.0");
+        assert!(!before.create.is_empty() && before.blocked.is_none());
+        let state = pd.join(PACK_STATE_FILE);
+        std::fs::write(&state, b"{bad").unwrap();
+        for force in [false, true] {
+            let plan = plan_install(&pd, &items, force, "2.0.0");
+            assert_eq!(install_from_iter(items.iter().copied(), force, "2.0.0", false, None).unwrap(), (0, 0));
+            assert!(plan.create.is_empty() && plan.update.is_empty() && plan.prune_delete.is_empty(), "{plan:?}");
+            assert!(plan.blocked.is_none(), "자동 교대에 새 차단을 만들지 않는다");
+            assert_eq!(std::fs::read(&state).unwrap(), b"{bad");
+        }
+        // 사용자 수정본 때문에 이미 자동 반영이 보류되던 경우도 그대로 보류한다.
+        std::fs::write(pd.join("alerts-config.json"), "edited").unwrap();
+        let held = plan_install(&pd, &[("alerts-config.json", "new")], false, "2.0.0");
+        assert!(held.blocked.is_some() && held.heal.is_empty(), "{held:?}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// 손상 state = 보존 모드(pro 간주) — 내장 install 전체 생략(v6 §5 fail-closed 방향).

@@ -8717,6 +8717,7 @@ async function rotateMainDaemon(force: boolean, skipDrain = false): Promise<"ok"
     return engineNote ? "unchanged" : "ok";
   } catch (e) {
     lastRotateError = String(e);
+    if (lastRotateError === "boot_busy") return "held";
     return String(e).includes("live_sessions:") ? "held" : "err";
   }
 }
@@ -9125,6 +9126,7 @@ async function checkVersionSkew() {
   // 스큐가 사용자에게 계속 보이게(구 배지 가시성 보존). 실패는 다음 tick 재검·재시도로 자가 교정된다.
   // 참고: F1로 카운트 실패는 "live_sessions:unknown"→래퍼가 "held" 분류, "err"는 그 외 교대 실패.
   let heldMain = false;
+  let starting = false;
   // B15: 「유휴 자동 교대는 세션 보존 가능할 때만」 — 보류됐으면 **사유를 적는다**(구판은 사유가 없어
   // 사용자가 "왜 안 바뀌지"를 알 길이 없었다). 판정은 백엔드(force=false 게이트)가 그대로 한다.
   let holdReason = "";
@@ -9138,7 +9140,8 @@ async function checkVersionSkew() {
       const r = await rotateMainDaemon(false);
       if (r !== "ok") {
         heldMain = true;
-        if (r === "unchanged") holdReason = "본부 엔진을 다음 점검에서 다시 확인합니다.";
+        if (r === "held" && lastRotateError === "boot_busy") starting = true;
+        else if (r === "unchanged") holdReason = "본부 엔진을 다음 점검에서 다시 확인합니다.";
         else holdReason = holdReasonText(lastRotateError);
       }
     }
@@ -9155,6 +9158,7 @@ async function checkVersionSkew() {
     return;
   }
   showSkewBadge(info, appVer, heldMain, daemonVer, heldDepts);
+  if (starting && !heldDepts.length) return; // 배지는 그대로 두고 다음 점검에 다시 시도한다.
   if (!skewNoticeShown) {
     // C: 자동 교대가 보류/실패로 남을 때 1회 안내(sticky 아님 — 8초 auto-dismiss)
     skewNoticeShown = true;

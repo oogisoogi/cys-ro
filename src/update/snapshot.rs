@@ -141,9 +141,27 @@ pub fn list_entries(root: &Path, filter: &dyn Fn(&str) -> bool) -> Result<Vec<St
 pub fn durable_copy(src: &Path, dst: &Path) -> Result<(String, u64), String> {
     let parent = dst.parent().ok_or("부모 없음")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    // 이름은 고정 — 복사 중에 꺼져 남은 반쪽을 다음 복사가 덮는다(매번 새 이름이면 쌓인다).
     let tmp = parent.join(format!(".{}.cys-tmp", dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-    let mut r = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let mut w = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let r = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let w = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // 손잡이를 닫은 뒤에 치운다. rename 뒤에는 임시 이름을 건드리지 않는다.
+    let copied = copy_and_rename(r, w, src, &tmp, dst).inspect_err(|_| {
+        #[cfg(windows)]
+        if let Ok(md) = tmp.metadata() {
+            let mut perm = md.permissions();
+            if perm.readonly() {
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(&tmp, perm);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    super::journal::sync_dir(parent)?;
+    Ok(copied)
+}
+
+fn copy_and_rename(mut r: std::fs::File, mut w: std::fs::File, src: &Path, tmp: &Path, dst: &Path) -> Result<(String, u64), String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut n = 0u64;
@@ -159,12 +177,8 @@ pub fn durable_copy(src: &Path, dst: &Path) -> Result<(String, u64), String> {
     w.sync_all().map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
     drop(w);
     let md = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    if let Err(e) = std::fs::set_permissions(&tmp, md.permissions()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("권한 보존 {}: {e}", dst.display()));
-    }
-    std::fs::rename(&tmp, dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
-    super::journal::sync_dir(parent)?;
+    std::fs::set_permissions(tmp, md.permissions()).map_err(|e| format!("권한 보존 {}: {e}", dst.display()))?;
+    std::fs::rename(tmp, dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
     Ok((format!("{:x}", h.finalize()), n))
 }
 
@@ -552,6 +566,38 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_copy_rename_failure_leaves_no_partial() {
+        let d = tmp("q1-rename");
+        put(&d, "src", "new");
+        put(&d, "dst/keep", "old");
+        let err = durable_copy(&d.join("src"), &d.join("dst")).unwrap_err();
+        assert!(err.contains("rename"), "{err}");
+        assert_eq!(std::fs::read(d.join("dst/keep")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_copy_replaces_torn_leftover() {
+        let d = tmp("q1-torn");
+        put(&d, "src", "new");
+        put(&d, "dst", "old");
+        put(&d, ".dst.cys-tmp", "torn");
+        durable_copy(&d.join("src"), &d.join("dst")).unwrap();
+        assert_eq!(std::fs::read(d.join("dst")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "반쪽이 남지 않는다");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_q1_copy_read_failure_keeps_previous() {
+        let d = tmp("q1-read");
+        put(&d, "dst", "old");
+        assert!(durable_copy(&d, &d.join("dst")).is_err());
+        assert_eq!(std::fs::read(d.join("dst")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
     }
 
     #[test]

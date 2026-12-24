@@ -3527,6 +3527,41 @@ fn row_to_resume(row: &serde_json::Value) -> &serde_json::Value {
     Some(&row[RESUMING_KEY]).filter(|r| r.is_object()).unwrap_or(row)
 }
 
+/// 옛 중복 줄은 기동 전 보관과 죽은 역할 보존 모두 첫 줄을 쓴다. 번호가 비었으면
+/// 같은 역할의 번호 있는 첫 줄을 통째로 그 자리에 둔다(역할 순서 유지 · 다른 계정으로 바꾸지 않는다).
+fn prefer_pinned_rows(rows: &mut [Value]) {
+    // restore_config_dir 처럼 관측한 프로필이 기록값보다 먼저다. 저장 중에는 폴더를 열지 않는다.
+    fn account(row: &Value) -> Option<&str> {
+        ["seat_profile", "claude_config_dir"]
+            .iter()
+            .find_map(|&key| row[key].as_str().filter(|s| !s.trim().is_empty()))
+    }
+    let filled = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let mut first = HashMap::new();
+    for i in 0..rows.len() {
+        let Some(role) = rows[i]["role"].as_str() else {
+            continue;
+        };
+        let pos = *first.entry(role.to_owned()).or_insert(i);
+        if pos == i {
+            continue;
+        }
+        let old = row_to_resume(&rows[pos]);
+        let next = row_to_resume(&rows[i]);
+        if !filled(&old["session_id"])
+            && filled(&next["session_id"])
+            && filled(&next["agent"])
+            && next["role"] == role
+            && account(old).is_none_or(|dir| account(next) == Some(dir))
+            && ["agent", cys::CONFIG_DIR_AUTHORITY_KEY]
+                .iter()
+                .all(|&key| !filled(&old[key]) || old[key] == next[key])
+        {
+            rows.swap(pos, i);
+        }
+    }
+}
+
 /// 데몬이 뜰 때: 앞 데몬이 띄우다 만 줄이 있으면 앞 줄로 되돌려 적는다(phoenix 는 이 파일을 바로 읽는다).
 pub fn settle_resuming_rows(daemon: &Arc<Daemon>) {
     if let PrevTopology::Valid { entries, .. } = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
@@ -3550,7 +3585,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     let _topology_write = daemon.topology_write.lock().unwrap_or_else(|e| e.into_inner());
     // ★조각 1: 직전 파일을 **못 읽은 것**은 손상이 아니다. 무엇이 있었는지 모르는 채 쓰면 살아 있지 않은 역할의 핀이
     //   사라지므로(격리 재현 R1) 파일을 그대로 두고 이번 저장만 건너뛴다. 묘비 rev 계산보다 앞이라 rev 만 오르지 않는다.
-    let prev_topology = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path));
+    let mut prev_topology = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path));
     if let PrevTopology::Unreadable { why } = &prev_topology {
         if !daemon.topology_dirty.swap(true, Ordering::SeqCst) {
             eprintln!("[cysd] topology.json 읽기 오류({why}) — 파일을 그대로 두고 저장을 건너뛴다. 읽히면 다시 저장한다.");
@@ -3569,8 +3604,9 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     }
     adopt_unread_tombstones(daemon, &prev_topology);
     // 아래에서 줄을 새로 짜기 앞에 직전 파일의 승인 방식을 이어받는다 — 되살린 좌석은 대화 번호를 알기 전에 역할부터 쥐어 줄을 비운다.
-    if let PrevTopology::Valid { entries, .. } = &prev_topology {
+    if let PrevTopology::Valid { entries, .. } = &mut prev_topology {
         adopt_saved_permission_modes(daemon, entries);
+        prefer_pinned_rows(entries);
     }
     let permission_modes = daemon.permission_modes.lock().unwrap().clone();
     let row_before_launch = |role: &str, agent: &str| {
@@ -32739,6 +32775,34 @@ mod tests {
                 .map(|e| e.file_name())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// TICKET=cx-cysr-left-d3-1224 — 중복을 줄일 때 대화 번호와 그 대화의 폴더·승인 방식을 한 줄로 지킨다.
+    #[test]
+    fn cx_cysr_left_d3_duplicate_keeps_the_first_pinned_row_in_place() {
+        let daemon = drill_daemon("topo-dup-pin");
+        let path = crate::state::state_dir(&daemon.socket_path).join("topology.json");
+        let pinned = json!({"role":"a","agent":"claude","session_id":"s-a","cwd":"/a",
+                            "seat_profile":"/acct","permission_mode":"default"});
+        let other = json!({"role":"b","agent":"codex","session_id":null});
+        let direct = json!({"role":"c","agent":"claude","session_id":"s-c"});
+        let switched = json!({"role":"d","agent":"claude","claude_config_dir":"/new"});
+        let saved = json!({"entries":[
+            {"role":"a","agent":"claude","session_id":"  ","cwd":"/old"},
+            other,
+            {"role":"a","agent":null,"resuming":pinned},
+            {"role":"a","agent":"claude","session_id":"s-later"},
+            {"role":"b","agent":"claude","session_id":"s-other"},
+            {"role":"c","agent":"claude","session_id":null},
+            direct,
+            switched,
+            {"role":"d","agent":"claude","claude_config_dir":"/new","seat_profile":"/old","session_id":"s-profile"},
+            {"role":"d","agent":"claude","claude_config_dir":"/old","session_id":"s-old"}
+        ]});
+        std::fs::write(&path, saved.to_string()).unwrap();
+        persist_topology(&daemon);
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(disk["entries"], json!([pinned, other, direct, switched]));
     }
 
     /// ★S3 중복 차단(agy R1 #4) — 직전 파일에 같은 역할이 두 줄이어도 보존은 한 줄만 통과시킨다.

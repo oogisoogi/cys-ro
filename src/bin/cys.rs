@@ -29546,8 +29546,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
                         continue;
                     }
-                    // ★seatkeep-t1(codex 6R): 임대를 쥐고 기동 명령을 이미 보낸 뒤의 일반 오류 = 결과 불명 — fresh 폴백이면 같은 대화의 작성자가 둘.
-                    Err(e) if lease_g.is_some() && lease_launch_sent(sid) => {
+                    // 임대를 꺼도 저장 대화를 잇는 기동 글 수락 뒤의 일반 오류는 결과 불명이다 — fresh 폴백이면 같은 대화의 작성자가 둘.
+                    Err(e) if lease_launch_sent(sid) => {
                         unknown += 1;
                         if let Some(g) = lease_g.take() { lease_keep_unknown(g) }
                         println!(
@@ -38036,13 +38036,18 @@ mod tests {
         calls: Vec<(String, &'static str, bool)>,
         cwds: Vec<Option<String>>,
         fail_role: Option<&'static str>,
+        fail_after_launch: bool,
     }
     #[cfg(unix)]
     impl RestoreLauncher for RestoreOrderRec {
-        fn in_seat(&mut self, _sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
+        fn in_seat(&mut self, sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
                    cwd: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
             self.cwds.push(cwd.map(String::from));
             self.calls.push((role.into(), "in-seat", resume));
+            if self.fail_after_launch {
+                lease_note_launch(sid, resume);
+                return Ok(Err("set_meta failed".into()));
+            }
             Ok(Ok(BootVerdict::Ready))
         }
         fn fresh(&mut self, role: &str, _a: &str, cwd: Option<String>, resume: bool, _sess: Option<String>,
@@ -38210,6 +38215,20 @@ mod tests {
     #[cfg(unix)]
     fn order_entry(role: &str, sess: &str) -> Value {
         json!({"role": role, "agent": "claude", "session_id": sess, "cwd": "/tmp", "claude_config_dir": "/cfg"})
+    }
+
+    /// TICKET=cx-cysr-left-d3-1224 — 임대를 꺼도 이미 보낸 재개 명령을 새 좌석에 또 보내지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_left_d3_lease_off_does_not_retry_a_sent_resume() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let live = json!([{"role":"w","seat":"empty","surface_id":73503,"env_injected":true}]);
+        let _rig = restore_run_rig(b2_tmp("d3"), vec![order_entry("w", "s-w")], live, json!([]), false);
+        let mut rec = RestoreOrderRec { fail_after_launch: true, ..Default::default() };
+        let rc = run_restore_with(None, false, false, &mut rec);
+        lease_note_launch(73503, false);
+        assert_eq!(rec.calls, [("w".to_string(), "in-seat", true)]);
+        assert_eq!(rc, EXIT_WRITE_OUTCOME_UNKNOWN);
     }
 
     /// ★(1.1.21 · cysr-1121-restore D2 · T2) `cys restore` 는 저장 목록이 무작위 순서여도 **기동할 수 있는 master 를 먼저** 띄운다 —

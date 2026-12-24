@@ -63,11 +63,11 @@ class Wake(Scratch):
             if cmd[1] == "list":
                 if slow and sends:
                     sleep(timeout)
-                return 0, "surface:7\trole=cso\texited=false", ""
+                return 0, "surface:7\trole=cso\tpid=77\texited=false", ""
             self.assertEqual(cmd[1], "status")
             if missing and sends:
                 return 0, '{"surfaces":[]}', ""
-            row = {"role": "cso", "seat": "occupied", "idle_secs": 7}
+            row = {"surface_ref": "surface:7", "role": "cso", "seat": "occupied", "idle_secs": 7}
             if sends and ack and now[0] >= sends[0] + ack:
                 row["status"] = {"state": "working", "age_secs": 0}
             return 0, json.dumps({"surfaces": [row]}), ""

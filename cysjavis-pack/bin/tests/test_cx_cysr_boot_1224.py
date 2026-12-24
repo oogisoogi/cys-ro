@@ -29,7 +29,7 @@ class D1(unittest.TestCase):
 
         def run(cmd, timeout):
             if cmd[1] == "list":
-                return 0, "surface:7\trole=cso\texited=false", ""
+                return 0, "surface:7\trole=cso\tpid=77\texited=false", ""
             if cmd[1] == "send":
                 sends.append(now[0])
                 if late and len(sends) == 2:
@@ -40,7 +40,7 @@ class D1(unittest.TestCase):
                 preview = node.awaken_message("cso")[:40] if pending else ""
                 return 0, "a\tb\tc\t" + preview, ""
             self.assertEqual(cmd[1], "status")
-            row = {"role": "cso", "seat": "occupied", "idle_secs": 7}
+            row = {"surface_ref": "surface:7", "role": "cso", "seat": "occupied", "idle_secs": 7}
             if slow and sends:
                 sleep(timeout)
             if (ack and len(sends) == ack and now[0] - sends[-1] >= 9) or (late and now[0] >= 1087):

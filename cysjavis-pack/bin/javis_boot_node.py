@@ -69,6 +69,7 @@ javis_boot_node.py — 결정론 단일 노드 부트 헬퍼 (부트스트랩 �
 스크립트가 처리한다.
 """
 import argparse
+from functools import partial
 import json
 import os
 import re
@@ -832,7 +833,7 @@ def awaken_message(role):
     )
 
 
-def inject(role, msg, attempts=4):
+def inject(role, msg, attempts=4, *, surface=None):
     """★`cys send --queued` 단일경로(codex R2 결함4): 큐는 대상이 조용해질 때 메시지+자동 Return 을
     원자적으로 배달한다 → typing_guard 우회(F1)·Return 분리 실패로 인한 중복 입력 위험 제거.
     (idle-then-inject 로 이미 안착했으므로 큐는 즉시 배달된다.)
@@ -842,8 +843,9 @@ def inject(role, msg, attempts=4):
     "정상 대기 상태의 반복 wake"이고, 부트 시점 각성 주입은 **정상 대기가 시작되기 전**에
     끝난다(주기적이지도, 조건 지속형도 아니다). 강등 대상이 아니라 계수 밖이라는 뜻이며,
     은닉이 아니라 등재된 예외다(설계 층1 표 I7)."""
+    target = ["--surface", surface] if surface else ["--to", role]
     for i in range(attempts):
-        rcq, _, errq = run(["cys", "send", "--queued", "--to", role, msg], timeout=12)
+        rcq, _, errq = run(["cys", "send", "--queued", *target, msg], timeout=12)
         if rcq == 0:
             return True, "주입 큐 등록(자동 Return 배달·시도 %d)" % (i + 1)
         if i + 1 < attempts:  # 마지막 실패 뒤에는 백오프할 다음 시도가 없다
@@ -1798,6 +1800,23 @@ def main():
         emit("precheck", "%s 가 이미 role 보유(미각성) — 입양해 주입(재기동 안 함) · 판정 seat=%s"
              % (row["surface_ref"], seat_state(status, a.role)))
     surface = row["surface_ref"]
+    pid = row.get("pid") or _pid_for_surface_ref(surface)
+    seat_inject = partial(inject, surface=surface)
+
+    def same_seat(s, until):
+        # status 에는 pid 가 없다. 역할을 가진 현재 list 행까지 대조한다.
+        _, rows = cys_list_probe(timeout=min(12, max(0, until - time.time())))
+        cur = next((r for r in rows if r["role"] == a.role and r["exited"] is False), None)
+        if s and s.get("surface_ref") and s["surface_ref"] != surface: return False
+        if not cur or (s and not s.get("surface_ref")): return None  # 못 쟀음 — 교체로 보지 않는다
+        return cur["surface_ref"] == surface and (not pid or not cur["pid"] or cur["pid"] == pid)
+
+    def verified(ack, again=False):
+        if ack == "seat_changed":
+            emit("verify", "좌석이 바뀜 — cys list 로 현재 좌석 확인 후 다시 실행하라.")
+            return done("injected_unverified", ack, surface, code=1)
+        emit("verify", "재주입 후 각성 확정" if again else "각성 확정 — 주입후 fresh set-status ack/awakened_at 래치")
+        return done("awake", "post_reinject_ack" if again else "post_inject_ack", surface)
 
     # 2-1) AWAKEN — launch-agent 의 지침 붙여넣기가 제출됐는지 세션 jsonl 로 재고, 안 됐으면 Return.
     #   ★Return 은 이 런이 방금 띄운 새 프로세스에만(이전 대화 0 = 프롬프트 제안 원천 없음).
@@ -1823,6 +1842,8 @@ def main():
         if st:
             r2, why2 = awake_ready(st, a.role)
             if r2:
+                if same_seat(status_surface(st, a.role) or {}, t0 + a.timeout) is False:
+                    return verified("seat_changed")
                 emit("poll", "폴링 중 각성 감지 — %s" % why2)
                 return done("awake", why2, surface)
             srow = status_surface(st, a.role)
@@ -1838,8 +1859,10 @@ def main():
     # 4) INJECT — 주입 직전 시각 기록(post-injection ack 기준)·queued 단일경로
     msg = awaken_message(a.role)
     marker = msg[:40]            # queue preview(80자 절단)와 대조할 식별 조각
+    # 조회가 한 번 실패한 것으로 각성을 포기하지 않는다(보내는 곳은 좌석 번호로 고정).
+    if same_seat({}, t0 + a.timeout) is False: return verified("seat_changed")
     t_inject = time.time()
-    ok, why3 = inject(a.role, msg)
+    ok, why3 = seat_inject(a.role, msg)
     emit("inject", why3)
     if not ok:
         return done("inject_failed", why3, surface, code=1)
@@ -1850,27 +1873,28 @@ def main():
     grace = float(budget("BOOT_NODE_INJECT_TIMEOUT_S", 12))
     interval = 3
 
-    def probe_ack(deadline_at):
+    def probe_ack(deadline_at, retry=False):
         def probe(cmd, timeout):
             return run(cmd, timeout=min(timeout, max(0, deadline_at - time.time())))
 
         st = cys_status(probe)
-        if not isinstance(st, dict) or status_surface(st, a.role) is None:
+        if not isinstance(st, dict) or not (s := status_surface(st, a.role)):
             return None
-        return post_inject_ack(st, a.role, time.time() - t_inject, t_inject=t_inject)
+        ack = post_inject_ack(st, a.role, time.time() - t_inject, t_inject=t_inject)
+        if ack or retry or s.get("surface_ref", surface) != surface:
+            same = same_seat(s, deadline_at)
+            if same is not True: return "seat_changed" if same is False else None
+        return ack
 
     def poll_ack(deadline_at):
         while time.time() < deadline_at:
-            if probe_ack(deadline_at):
-                return True
+            if ack := probe_ack(deadline_at): return ack
             time.sleep(min(interval, max(0, deadline_at - time.time())))
         return False
 
     # 전체 상한 안에 재확인 창과 배달 조회용 한 틱을 남긴다. 짧은 런은 첫 ack 우선.
     retry_at = deadline - min(grace + interval, max(0, remaining()) / 2)
-    if poll_ack(retry_at):
-        emit("verify", "각성 확정 — 주입후 fresh set-status ack/awakened_at 래치")
-        return done("awake", "post_inject_ack", surface)
+    if ack := poll_ack(retry_at): return verified(ack)
 
     # ── B11: 타임아웃을 '유실'로 뭉개지 않는다 — 배달 3분기로 처방을 가른다 ──
     #   ★맹목 재전송 금지: 종전 처방("재전송")은 pending(아직 큐에 있음)에도 재전송해
@@ -1879,8 +1903,7 @@ def main():
     queue_budget = min(8, remaining() - interval)
     previews = queue_previews(surface, timeout=queue_budget) if queue_budget > 0 else None
     if previews is None or remaining() <= interval:
-        if poll_ack(deadline):
-            return done("awake", "post_inject_ack", surface)
+        if ack := poll_ack(deadline): return verified(ack)
         return done("injected_unverified", "ack_timeout", surface, code=1)
     _, rows = cys_list_probe(timeout=min(12, remaining() - interval))
     row = None
@@ -1895,13 +1918,11 @@ def main():
     # 배달 조회 중 들어온 첫 ack 도 재전송 직전에 확인한다. 미측정은 재전송 근거가 아니다.
     retry = False
     if kind == DELIVERY_DELIVERED_NO_ACK and not previews and remaining() > grace:
-        ack = probe_ack(deadline - grace)
-        if ack:
-            return done("awake", "post_inject_ack", surface)
+        if ack := probe_ack(deadline - grace, retry=True):
+            return verified(ack)
         retry = ack is False and remaining() >= grace
     if not retry:
-        if poll_ack(deadline):
-            return done("awake", "post_inject_ack", surface)
+        if ack := poll_ack(deadline): return verified(ack)
         if kind == DELIVERY_DELIVERED_NO_ACK:
             return done("injected_unverified", "delivered_no_ack", surface, code=1)
     if kind == DELIVERY_PENDING:
@@ -1912,12 +1933,10 @@ def main():
     # delivered_no_ack — 멱등 가드 1회 재주입 후 짧은 재확인, 그 뒤 증거 동봉 실패 승격.
     #   멱등 가드: 이 런에서 단 한 번(재귀·루프 없음).
     heartbeat("reinject", "배달됨·ack 부재 — 멱등 1회 재주입")
-    ok2, why5 = inject(a.role, msg, attempts=1)
+    ok2, why5 = seat_inject(a.role, msg, attempts=1)
     emit("reinject", "%s(멱등 1회 — 추가 재전송 없음)" % why5)
     # 배달 조회에서 아낀 시간도 돌려준다. 재주입 실패 때도 첫 주입의 늦은 ack 는 유효하다.
-    if poll_ack(deadline):
-        emit("verify", "재주입 후 각성 확정" if ok2 else "첫 주입의 늦은 각성 확인")
-        return done("awake", "post_reinject_ack" if ok2 else "post_inject_ack", surface)
+    if ack := poll_ack(deadline): return verified(ack, ok2)
     emit("verify", "타임아웃 — 배달됨·ack 미확인(증거: 큐 %d건·좌석 %s·read-screen 점검 권장)"
          % (len(previews), surface))
     return done("injected_unverified", "delivered_no_ack", surface, code=1)

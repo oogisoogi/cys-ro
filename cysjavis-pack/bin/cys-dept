@@ -2805,7 +2805,7 @@ PY
 #   인자는 스크립트 인자 모양 그대로다: $1=allocate · $2=--team-spec-b64 · $3=<b64>(선택).
 allocate_dept(){
     # ★U16(0.14.41) 선택 인자 `--team-spec-b64 <b64>` — 오너 확인 창 [만들기] 뒤 GUI 만 부른다.
-    #   인자가 없으면 종전과 같다(단 번호 재사용 때 남은 TEAM.md 는 아래에서 .stale-* 로 치운다).
+    #   인자가 없으면 좌석·대화·큐 기록이 남은 번호만 피한다(팩만 남은 번호는 전처럼 다시 쓰고 TEAM.md 는 아래에서 .stale-* 로 치운다).
     #   검증은 부작용 이전 · 위반 exit 2(예약 집합 밖 인자 오류 계열).
     TEAM_B64=""
     if [ "${2:-}" = "--team-spec-b64" ]; then
@@ -2821,12 +2821,12 @@ allocate_dept(){
     #   다시 쓰면 옛 팀의 soul.md·SESSION_STATE·할 일·기억·계정 폴더가 통째로 따라온다(반박 M2/D4).
     #   폴더를 치워 번호를 재사용하는 방식은 비가역이라 쓰지 않는다. 계정 base 는 예약 전에 해석해
     #   접두만 argv 로 넘긴다(MSYS 가 경로 인자를 네이티브로 변환한다 — heredoc 본문·env 는 변환 안 됨).
-    _tp_pack=""; _tp_state=""; _tp_acct=""
+    _tp_pack="$(dept_pack X)"; _tp_pack="${_tp_pack%X}"
+    _tp_state="$(dept_logdir X)"; _tp_state="${_tp_state%X}"
+    _tp_acct=""
     if [ -n "$TEAM_B64" ]; then
       _tp_base="$(resolve_default_base "${CYS_DEPT_DEFAULT_ACCOUNT:-default}")" || { echo "[cys-dept] allocate: 기본계정 base 해석 불가 — fail-closed" >&2; exit 5; }
       [ -n "$_tp_base" ] || { echo "[cys-dept] allocate: 기본계정 base 빈값 — fail-closed" >&2; exit 5; }
-      _tp_pack="$(dept_pack X)"; _tp_pack="${_tp_pack%X}"
-      _tp_state="$(dept_logdir X)"; _tp_state="${_tp_state%X}"
       _tp_acct="${_tp_base%/}-"
     fi
     # 번호계산+예약을 단일 flock 블록에 묶어 TOCTOU 제거 — lowest-unused dept-N을 발급·예약(원자).
@@ -2892,7 +2892,11 @@ try:
     def alive(n):  # 시나리오2: 레지스트리엔 빠졌어도 소켓 점유(죽어가는 데몬)면 그 번호 재사용 금지
         return _alive_sk(_dept_sk(n))
     def _leftover(n):  # ★U16: 팀 제안이면 옛 팀 흔적(팩·상태·계정 폴더)이 남은 번호를 건너뛴다
-        return bool(spec) and any(os.path.exists(pf+"dept-%d"%n) for pf in pfx)
+        nm="dept-%d"%n
+        if spec: return any(os.path.exists(pf+nm) for pf in pfx)
+        # 직접 입력: 옛 부서의 못 보낸 글·좌석·대화를 새 데몬이 읽게 될 번호만 피한다. 팩만 남은 번호까지 피하면 기동이 실패할 때마다 번호가 오른다.
+        return any(os.path.exists(os.path.join(pfx[1]+nm,f))
+            for f in ("topology.json","transcripts.db","queue-state.json","queue-expired.json"))
     N=1
     while N in used or alive(N) or _leftover(N): N+=1
     name=f"dept-{N}"

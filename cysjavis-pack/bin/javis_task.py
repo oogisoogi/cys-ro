@@ -1572,6 +1572,7 @@ def cmd_set_status(a):
     guard_deferred = False  # B2: guard 미검증 잔존 → evidence 'verify-deferred' 라벨 병기 예약
     guard_bypass_rec = None  # E1-1(R-08): 안전밸브·자동강등으로 고위험 보류를 우회한 기록(원장)
     if a.status == "done":
+        owner, holder = task.get("owner"), _checkout_holder(a.id)
         # ── B2 guard deferred 검사(조건 04①·20② 우선순위 통일 — 20② 채택 · cheap-first):
         #    <id>.guard.json 미해소 판정 = **내구 신호 합성**(G1 — _guard_unresolved:
         #    deferred ∨ last_verdict=VERIFY_FAIL ∨ block_count>0 ∨ last_sig≠None · 전부
@@ -1690,11 +1691,18 @@ def cmd_set_status(a):
                                   "hint": "안착 후 재시도 또는 --settled-override '<사유>'"},
                                  ensure_ascii=False), file=sys.stderr)
                 return EXIT_BLOCKED
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON read-modify-write 직렬화 — 동시 mutator lost-update 차단
+    with _wlock(a.id) as held:  # 완료 검사 중 반납·재인수한 작업의 잠금을 풀지 않는다.
+        if a.status == "done" and not held:
+            return _ownership_busy(a.id)
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        # 못 읽는 소유 기록({})은 앞뒤가 같으면 전처럼 마친다 — 막으면 그 작업은 사람이 고칠 때까지 끝나지 않는다.
+        if a.status == "done" and (task.get("owner") != owner or _checkout_holder(a.id) != holder):
+            print(f"conflict(409): {a.id} 완료 검사 중 담당자가 바뀜 — "
+                  "현재 담당자와 owner.json을 확인한 뒤 완료를 다시 요청하라.", file=sys.stderr)
+            return EXIT_CONFLICT
         # W2-1 전이표(T0a 이식): 터미널 전이는 in_progress|in_review에서만. 락 안 재독 상태 기준 —
         # 어떤 변이보다 먼저 검사(거부 시 무변이 반환). CYS_TASK_TRANSITION_GATE=warn|off 안전밸브.
         if a.status in TERMINAL_STATUSES and task.get("status") not in TERMINAL_FROM:

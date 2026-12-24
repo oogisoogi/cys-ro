@@ -1886,7 +1886,11 @@ pub fn extract_mission(prompt: &str) -> MissionExtract {
             dropped.push("질의·인용절");
             continue;
         }
-        if is_ack_clause(&c) {
+        // 파이썬 extract_mission 과 같은 규칙: 질의 판정 뒤 비교용으로만 끝 부호를 뗀다(부호뿐인 절은 버림 · 지시문은 그대로).
+        let ack = c.trim_end_matches(|ch: char| {
+            crate::declaration::CLAUSE_BOUNDARY.contains(ch) || "~～,，、:：".contains(ch) || is_py_space(ch)
+        });
+        if ack.is_empty() || is_ack_clause(ack) {
             dropped.push("ack절");
             continue;
         }

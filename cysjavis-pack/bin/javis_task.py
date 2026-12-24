@@ -3,7 +3,7 @@
 
 계약(출처: _research/Paperclip_박사급_연구보고서.md §4 P0-1):
 - 체크아웃은 원자적이다: 락 획득은 POSIX mkdir(원자적)로, 경쟁 시 정확히 1명만 승리.
-- 충돌 = 409(exit 9): 살아있는 소유자가 있다는 뜻 — 재시도 금지(Never retry a 409).
+- 충돌 = 409(exit 9): 소유자 생존 또는 진행 중 소유권 확인 불가 — 재시도 금지(Never retry a 409).
 - stale 판정은 시간 TTL이 아니라 run-liveness: 소유 pid가 죽었을 때만 락을 회수(adopt).
   adopt도 원자적: 기존 락 디렉터리 rename(원자적, 1명만 성공) 후 새로 획득.
 - blocker는 "done"만 해소로 친다(cancelled는 미해소 잔존). 미해소 blocker가 있으면 체크아웃 거부(exit 4).
@@ -812,13 +812,11 @@ def _pid_alive(pid):
         return True
     if override == "dead":
         return False
-    try:
-        os.kill(int(pid), 0)
+    # 윈도우는 OpenProcess 로 확인한다. 구팩·판독 불가는 회수 근거가 아니다.
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
         return True
-    except (ProcessLookupError, ValueError, TypeError):
-        return False
-    except PermissionError:
-        return True  # 존재하지만 남의 프로세스
+    probe = getattr(_lock, "pid_alive", None)
+    return probe is None or probe(pid)
 
 
 def _read_owner(task_id):
@@ -925,13 +923,48 @@ def _write_owner(lock, rec):
         return False
 
 
-def _acquire_lock(task_id, owner_id, pid=None):
+def _checkout_holder(task_id):
+    try:
+        holder = _read_owner(task_id)
+        return holder if holder is None or isinstance(holder, dict) else {}
+    except (OSError, UnicodeDecodeError):
+        return {}  # 판독 불가. 락 부재(None)로 보지 않는다.
+
+
+def _owner_conflict(task, holder, owner_id):
+    """진행 중에는 장부의 워커 이름과 락을 함께 본다. 호출 셸의 종료는 좌석 종료가 아니다."""
+    locked = (holder or {}).get("owner_id")
+    if task.get("status") == "in_progress":
+        current = task.get("owner")
+        if current and current != locked:
+            return holder is not None or current != owner_id
+        if holder is not None and locked != owner_id:
+            # 구판 pid 는 명시 여부를 모른다. 이 호스트의 명시 --pid 만 자동 회수 근거다.
+            if (not locked or current != locked or holder.get("pid_source") != "explicit"
+                    or holder.get("host") != socket.gethostname()):
+                return True
+    return holder is not None and locked != owner_id and _pid_alive(holder.get("pid"))
+
+
+def _checkout_conflict(task, holder):
+    who = task.get("owner") or (holder or {}).get("owner_id") or "unknown"
+    print(f"conflict(409): 소유자 {who} 생존 또는 확인 불가 — 재시도 금지, 다른 태스크로 이동. "
+          f"좌석 종료 확인 후 javis_task.py release {task['id']} --owner '<담당자>' --force --force-reason '<사유>'",
+          file=sys.stderr)
+    return EXIT_CONFLICT
+
+
+def _acquire_lock(task_id, owner_id, pid=None, task=None):
     """mkdir 원자성 기반 CAS. 반환: ('acquired'|'conflict'|'adopted', owner_dict|None)
 
-    pid 기본값은 호출자(부모 프로세스) — CLI 자신의 pid는 즉시 종료되어 liveness 근거가
-    못 되기 때문. 장수 프로세스(워커 pane 등)에 묶으려면 --pid로 명시.
+    pid 기본값은 호출자(부모 프로세스). 장수 프로세스(워커 pane 등)에 묶으려면 --pid로 명시.
     """
     lock = _lock_dir(task_id)
+    if task is None:
+        task = _read_task(task_id) or {}
+    # lock 디렉터리가 사라져도 진행 중인 다른 워커의 장부를 덮지 않는다.
+    if not os.path.isdir(lock) and _owner_conflict(task, None, owner_id):
+        return "conflict", None
     owner_rec = {
         "owner_id": owner_id,
         "pid": pid if pid is not None else os.getppid(),
@@ -939,6 +972,8 @@ def _acquire_lock(task_id, owner_id, pid=None):
         "user": getpass.getuser(),
         "acquired_at": _now(),
     }
+    if pid is not None and pid > 0:
+        owner_rec["pid_source"] = "explicit"
     try:
         os.mkdir(lock)  # ← 원자적: 경쟁 시 1명만 성공
         if not _write_owner(lock, owner_rec):
@@ -946,11 +981,11 @@ def _acquire_lock(task_id, owner_id, pid=None):
         return "acquired", owner_rec
     except FileExistsError:
         pass
-    holder = _read_owner(task_id)
+    holder = _checkout_holder(task_id)
+    if _owner_conflict(task, holder, owner_id):
+        return "conflict", holder
     if holder and holder.get("owner_id") == owner_id:
         return "acquired", holder  # 자기 재진입(멱등)
-    if holder and _pid_alive(holder.get("pid")):
-        return "conflict", holder  # 살아있는 소유자 = 409
     if holder is None:
         # owner.json 미기록: 방금 획득한 경쟁자의 "기록 창"일 수 있음 — grace 이내면 409
         try:
@@ -1069,11 +1104,9 @@ def cmd_checkout(a):
         return EXIT_BLOCKED
     # ── B6: 게이트 평가 '전' 생존 소유자 선확인 — 산 소유자 충돌은 exit 9 우선(무통지).
     #    자기 재진입(owner 동일)은 _acquire_lock 멱등 경로에 위임. TOCTOU 는 아래 CAS 가 최종심.
-    holder = _read_owner(a.id)
-    if holder and holder.get("owner_id") != a.owner and _pid_alive(holder.get("pid")):
-        print(f"conflict(409): 살아있는 소유자 {holder.get('owner_id')} — 재시도 금지, "
-              "다른 태스크로 이동", file=sys.stderr)
-        return EXIT_CONFLICT
+    holder = _checkout_holder(a.id)
+    if _owner_conflict(task, holder, a.owner):
+        return _checkout_conflict(task, holder)
     # ── T1 brief 게이트(--brief · hard 경로 — 조건 05①·21①·28): javis_brief_lint 의
     #    hard(2)=verify[] 형식 위반만 exit 6 거부. 경고(1)는 stderr 로 흘리고 통과(fail-open).
     #    인세션 Agent/Task 경고 경로는 hooks/brief-lint-warn.sh 별도(여긴 티켓 연동 위임 전용).
@@ -1118,16 +1151,15 @@ def cmd_checkout(a):
         print("verify-gate WARN: calibrated 강등 상태(demoted_at=%s — 조건 07② quick 상한 "
               "위반 반복) — 재캘리브레이션 전 신뢰 강등(비차단·재게이트 권고)"
               % _spec_b2.get("demoted_at"), file=sys.stderr)
-    verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid)
-    if verdict == "conflict":
-        who = (holder or {}).get("owner_id", "unknown")
-        print(f"conflict(409): 살아있는 소유자 {who} — 재시도 금지, 다른 태스크로 이동", file=sys.stderr)
-        return EXIT_CONFLICT
     with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        # 소유권 획득도 같은 임계구역에서 한다. 두 호출이 모두 todo 를 보고 왔을 수 있다.
+        verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid, task=task)
+        if verdict == "conflict":
+            return _checkout_conflict(task, holder)
         task["status"] = "in_progress"
         task["owner"] = a.owner
         if gate == "grandfather":

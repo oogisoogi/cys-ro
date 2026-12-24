@@ -325,11 +325,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
   //   · ★1.1.24(TICKET=cysr-1124-merge-1223 · 합친 머리 codex 2R·3R · 의식적 재핀) handlers.rs = 시험 모듈 안에 m24 시험 넷과 그 도우미만 더함(+171/-0) —
   //     시험 모듈 앞(제품 구간)은 e1ef848dd 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
-  //   · ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 의식적 재핀) handlers.rs = `surface.create` 가 launch-agent 의 역할을 적어 두는 한 덩이와 시험 ·
-  //     state.rs = 그 칸(`launching_roles`) — 사람 쓰기 길 무접촉.
+  //   · ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 의식적 재핀) handlers.rs = `surface.create` 가 launch-agent 의 에이전트를 좌석에 넘기는 한 줄 ·
+  //     `cursor_left_pads` 응답 칸 · 시험 / state.rs = 그 칸(`Surface::launch_agent`) — 사람 쓰기 길 무접촉.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "ae31e737c7fa49c8b48022a08d7dbeb166901b7c4845f00e440ed18d73bfcfca",
-    "src/bin/cysd/state.rs": "0b397aa753c0a4e30a7628fef6be8f47e4cbc6d9ec223b687b4a3174bd388ee7",
+    "src/bin/cysd/handlers.rs": "6b32a95bca3e49f8e2a9b9cca066d74743e05f85ab8449ef1fd97253b553ba8c",
+    "src/bin/cysd/state.rs": "f0693773a42f66cdf5ea31f002ae307bcb60db5a98a3b4c038c6746991782e8d",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

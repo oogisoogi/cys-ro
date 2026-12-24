@@ -2282,13 +2282,16 @@ class Gate:
         if quiet and not shadow and \
                 counters["consecutive_quiet"] >= self.quiet_cycles and \
                 not counters.get("park_notified"):
-            self._enqueue("cso", "master-park",
-                          "QUIET %d주기(%d분) 지속 — 세션 주차 후보(cycle-agent 집행 검토)"
-                          % (counters["consecutive_quiet"],
-                             counters["consecutive_quiet"] * self.cycle_minutes),
-                          "gate-park", SEV_INFO)
-            counters["park_notified"] = True
-            reasons.append("park_candidate")
+            rc, _ = self._enqueue("cso", "master-park",
+                                  "QUIET %d주기(%d분) 지속 — 세션 주차 후보(cycle-agent 집행 검토)"
+                                  % (counters["consecutive_quiet"],
+                                     counters["consecutive_quiet"] * self.cycle_minutes),
+                                  "gate-park", SEV_INFO)
+            if rc == 0:
+                counters["park_notified"] = True
+                reasons.append("park_candidate")
+            else:
+                reasons.append("park_enqueue_failed")
         if in_progress_tasks(report):
             #   재무장은 verdict 가 아니라 **결정론 활동 신호**에 건다(idle-standby-v5 D5·v2.2).
             counters["park_notified"] = False

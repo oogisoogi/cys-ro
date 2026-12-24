@@ -37,6 +37,7 @@ const el = id=>elements[id] ??= element(id);
 const document = {getElementById:el, createElement:element, hidden:false};
 const key='main@surface:1', labelOf=k=>k, PRESENCE_KO={};
 let selected=key, pendingCmd=null, talkKey=null;
+const lateFrames=new Set();
 const enter = (target, extra={})=>target.keydown({target,key:'Enter',stopPropagation(){},...extra});
 const flush = ()=>new Promise(resolve=>setImmediate(resolve));
 """
@@ -127,9 +128,9 @@ enter(talkInput); enter(input); assert.equal(calls,1); assert.equal(sent.length,
 
     def test_t3_hidden(self):
         self.js("""
-let drawing=0, confirmed=0;
+let drawing=0, confirmed=0, announcements=0;
 const draw=()=>drawing++, pop=draw, burst=draw, fxRipple=draw, arcDoc=draw,
-  linkBump=draw, directorCut=draw, announce=draw, weatherBump=draw, spawnGhost=draw,
+  linkBump=draw, directorCut=draw, announce=()=>announcements++, weatherBump=draw, spawnGhost=draw,
   gatherReview=draw, flashFailCard=draw, updateProgress=draw, drawBillboard=draw,
   dogTransitTo=draw, SERVER_Y=0, dog={}, TOOL_ICON={}, ROLE_COLOR={}, lobbyAnchor={},
   setPanelStatus=()=>confirmed++;
@@ -148,6 +149,7 @@ for (let i=0;i<100;i++){
   handleFx({kind:'verdict',reviewer:'r'}); fxDog({kind:'kill'});
 }
 assert.equal(drawing,0); assert.equal(confirmed,1);
+assert.equal(announcements,100);
 assert.ok(ticks.some(t=>t.includes('Read')) && ticks.some(t=>t.includes('배달')));
 document.hidden=false; handleFx({kind:'tool',phase:'post',ok:true,key});
 assert.equal(drawing,2);

@@ -674,6 +674,7 @@ const racks = new Map();
 let lobbyAnchor = new THREE.Vector3(0, 0.3, 0);
 let worldMeta = { seq:0, daemonv:'', deps:0, total:0 };
 let lastWorld = null;
+const lateFrames = new Set();   // /world 를 기다리는 동안 온 부분 갱신 — 받은 자료 위에 차례대로 다시 얹는다.
 let selected = null;
 let kanbanBoards = [], blockedLines = [];   // #9 부서 칸반 보드 · #8 의존 점선 라인
 let reviewGather = null;                     // #10 리뷰 집결 상태
@@ -1317,6 +1318,7 @@ function handleReview(){
 }
 // 상단 필드 갱신 프레임
 function handlePatchTop(f){
+  for (const late of lateFrames) late.push(()=>handlePatchTop(f));
   if (!lastWorld || !f || !('field' in f)) return;
   if (dbg) dbg.patchTop[f.field] = (dbg.patchTop[f.field]||0) + 1;
   lastWorld[f.field] = f.value;
@@ -1476,6 +1478,7 @@ function applyNodeFlags(ent){
 function patchNode(key, n){
   const ent = nodes.get(key);
   if (!ent){ fetchWorld(); return; }
+  for (const late of lateFrames) late.push(()=>patchNode(key, n));
   const prev = { ...ent.data };
   Object.assign(ent.data, n);   // lastWorld도 같은 객체를 참조 — 배치 섞기 때 예전 값으로 돌아가지 않게
   if ((prev.ctx?.pct??null) !== (n.ctx?.pct??null)){
@@ -1625,20 +1628,20 @@ function fxTool(f){
   }
   if (f.phase==='post' && !f.ok){
     addTick(`✗ ${labelOf(f.key)} · ${f.tool} 실패`, 2);
+    announce(`${ent.data.role}의 ${f.tool||''} 작업이 실패했습니다`);   // #8
     if (document.hidden) return;
     pop(ent, `✗ ${f.tool||'도구'} 실패`, '#ff8080');
     directorCut(ent.group.position);                       // #1 자동 줌인
-    announce(`${ent.data.role}의 ${f.tool||''} 작업이 실패했습니다`);   // #8
     weatherBump(1);                                        // #9
     return;
   }
   if (f.phase==='perm'){
     addTick(`✋ ${labelOf(f.key)} 승인 대기 (${f.tool})`, 1);
+    announce(`승인이 필요합니다. ${ent.data.role}의 ${f.tool||'작업'} 요청`);
     if (document.hidden) return;
     ent.anim.handupUntil = performance.now()/1000 + 4;   // 손들기
     pop(ent, `✋ 승인 대기 · ${f.tool||''}`, '#ffd166');
     directorCut(ent.group.position);
-    announce(`승인이 필요합니다. ${ent.data.role}의 ${f.tool||'작업'} 요청`);
     return;
   }
   if (f.phase==='post') addTick(`${labelOf(f.key)} · ${f.tool} ✓`, 0);
@@ -1707,14 +1710,16 @@ function handleFx(f){
       break;   // 전광판은 브리지가 라벨별로 선출한 patch_top 값으로 갱신
     case 'alert': { const e=f.key&&nodes.get(f.key);
       addTick(`⚠ ${f.rule}: ${f.line||''}`, 1);
+      announce(`경고. ${f.rule||'시스템 경보'}`);
       if (!visible) break;
       if(e){ e.anim.rateLimited = true; e.set.mug.visible = true; pop(e,'☕ rate-limit','#ffcd78'); }
-      weatherBump(1); announce(`경고. ${f.rule||'시스템 경보'}`); break; }
+      weatherBump(1); break; }
     case 'deadman': { const e=f.key&&nodes.get(f.key);
       addTick(`🚨 master 무응답 ${f.idle_secs||'?'}초`, 2);
+      announce('마스터가 응답이 없습니다');
       if (!visible) break;
       if (e) directorCut(e.group.position);
-      weatherBump(2); announce('마스터가 응답이 없습니다'); break; }
+      weatherBump(2); break; }
     case 'bell': if (visible){ fxRipple(lobbyAnchor, f.error?0xff8080:0x8ce7ff); drawBillboard(); }
       addTick(`${f.error?'⚠':'🔔'} 스케줄 ${f.job||''}`, f.error?1:0); break;
     case 'spawn': addTick(`＋ 입사: ${f.key}`, 0); break;
@@ -2160,14 +2165,48 @@ function fxDog(f){                             // {t:'dog', kind:'kill'|'alert',
 }
 
 async function postCommand(key, text, meeting){
+  const j = await commandResult(key, (meeting?'[회의 소집] ':'') + text);
+  return j.ok;
+}
+
+// 같은 화면의 입력 순서를 HTTP 도착 순서에 맡기지 않는다. 기다리다 빠진 글은 나중에도 보내지 않는다.
+const commandLines = new Map();
+async function commandResult(key, text){
+  let line = commandLines.get(key);
+  if (line){
+    const ready = await new Promise(resolve=>{
+      const next = ()=>{ clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(()=>{
+        line.splice(line.indexOf(next), 1);
+        resolve(false);
+      }, 5000);
+      line.push(next);
+    });
+    if (!ready) return {ok:false, error:'앞 지시 전송 중'};
+  } else {
+    commandLines.set(key, line = []);
+  }
+  let timer;
   try {
-    const r = await fetch('/command', { method:'POST',
+    const controller = new AbortController();
+    const timeout = new Promise(resolve=>{
+      timer = setTimeout(()=>{
+        resolve({ok:false, error:'응답 시간 초과'});
+        controller.abort();
+      }, 30000);   // 브리지 대기 5초 + CLI 두 번 각 10초
+    });
+    const reply = fetch('/command', { method:'POST', signal:controller.signal,
       headers: { 'Content-Type':'application/json', 'X-HUD-Token': HUD_TOKEN },
-      body: JSON.stringify({ key, text: (meeting?'[회의 소집] ':'') + text }) });
-    const j = await r.json();
+      body: JSON.stringify({ key, text }) }).then(r=>r.json());
+    const j = await Promise.race([reply, timeout]);
     if (j.ok) pendingCmd = { key, at: performance.now() };
-    return j.ok;
-  } catch(e){ return false; }
+    return j;
+  } catch(e){ return {ok:false, error:'브리지 오류'}; }
+  finally {
+    clearTimeout(timer);
+    if (line.length) line.shift()();
+    else commandLines.delete(key);
+  }
 }
 
 // ---------- 클릭 선택 · 지시 패널 (조작) ----------
@@ -2251,6 +2290,7 @@ addEventListener('pointermove', e=>{
 function openPanel(key){
   const ent = nodes.get(key); if (!ent) return;
   selected = key;
+  document.getElementById('p-send').disabled = panelSending.has(key);
   showTaskTip(key);          // #4 선택 시 task 전문 표시
   fillPanel(ent);
   document.getElementById('chat-target').textContent = '대상: ' + labelOf(key);
@@ -2350,25 +2390,26 @@ function setPanelStatus(msg, cls){
   const el = document.getElementById('p-status');
   el.textContent = msg; el.className = 'status ' + (cls||'');
 }
+const panelSending = new Set();
 document.getElementById('p-send').onclick = async ()=>{
   if (!selected) return;
-  const text = document.getElementById('p-text').value.trim();
+  const key = selected, input = document.getElementById('p-text'), raw = input.value, text = raw.trim();
   if (!text){ setPanelStatus('지시가 비어 있다', 'err'); return; }
   const btn = document.getElementById('p-send'); btn.disabled = true;
   setPanelStatus('전송 중…', '');
-  try {
-    const r = await fetch('/command', { method:'POST',
-      headers: { 'Content-Type':'application/json', 'X-HUD-Token': HUD_TOKEN },
-      body: JSON.stringify({ key: selected, text }) });
-    const j = await r.json();
-    if (j.ok){
-      pendingCmd = { key: selected, at: performance.now() };
-      setPanelStatus('주입됨 — cysr pane 반영·배달 이벤트 대기…', 'ok');
-      addTick(`🕹 지시 전송 → ${labelOf(selected)}: ${text.slice(0,40)}`, 1);
-      document.getElementById('p-text').value = '';
-    } else setPanelStatus(`거부: ${j.error}`, 'err');
-  } catch(e){ setPanelStatus('전송 실패: ' + e.message, 'err'); }
-  btn.disabled = false;
+  panelSending.add(key);
+  const j = await commandResult(key, text);
+  panelSending.delete(key);
+  btn.disabled = panelSending.has(selected);
+  if (j.ok){
+    addTick(`🕹 지시 전송 → ${labelOf(key)}: ${text.slice(0,40)}`, 1);
+    if (selected !== key) return;
+    setPanelStatus('주입됨 — cysr pane 반영·배달 이벤트 대기…', 'ok');
+    if (input.value === raw) input.value = '';
+  } else {
+    if (selected === key) setPanelStatus('전송 실패: ' + j.error, 'err');
+    if (selected !== key || input.value !== raw) addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
+  }
 };
 
 // ---------- D6 카페·상점 선물 흐름 (Phase B — 알림 텍스트만 발송) ----------
@@ -2600,9 +2641,15 @@ function convene(){
   const deptId = sel.deptId;
   const members = [...nodes.values()].filter(e=>e.deptId===deptId && e.data.presence!=='dead');
   if (!members.length) return;
-  const topic = document.getElementById('chat-input').value.trim() || '부서 회의';
-  document.getElementById('chat-input').value = '';
-  members.forEach(e=> postCommand(e.data.key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false));
+  const input = document.getElementById('chat-input'), raw = input.value, topic = raw.trim() || '부서 회의';
+  input.value = '';
+  members.forEach(async e=>{
+    const key = e.data.key;
+    if (!await postCommand(key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false)){
+      addChat('sy','시스템',`회의 소집 전달 실패 → ${labelOf(key)}: ${topic}`);
+      if (!input.value) input.value = raw;
+    }
+  });
   const plan = floorPlans.get(deptId) || floorPlanOf(deptId, shuffleSeed, members.length);
   const gx = plan.gather.x, gz = plan.gather.z;              // 집합점 = 회의실 중심(plan SOT)
   const rx = plan.meeting.w/2 - 0.4, rz = plan.meeting.d/2 - 0.4;   // 링 = 회의실 AABB 내부(상수 금지)
@@ -2755,15 +2802,23 @@ function proximityTick(){
   } else hideTalk();
 }
 async function talkSend(){
-  const text = talkInput.value.trim();
+  const key = talkKey, raw = talkInput.value, text = raw.trim();
   if (!text || !talkKey) return;
   if (HUD_TOKEN.startsWith('__')){ talkStatus.textContent = '조작 비활성 — 브리지 경유 접속 필요'; return; }
   talkInput.value = '';
-  sayAt(owner.pr.grp.position, text, 4.5);                  // 주인 말풍선
-  addChat('o', '👑 주인(근접)', text);
   talkStatus.textContent = '전송 중…';
-  const ok = await postCommand(talkKey, text, false);       // 실전달 — cys send + Return
-  talkStatus.textContent = ok ? '주입됨 — cysr 반영 대기…' : '게이트 거부 또는 브리지 오류';
+  if (!await postCommand(key, text, false)){
+    addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
+    if (talkKey === key){
+      talkStatus.textContent = '전달 실패 — 시간 초과·게이트 거부 또는 브리지 오류';
+      if (!talkInput.value) talkInput.value = raw;
+    }
+    return;
+  }
+  addChat('o', '👑 주인(근접)', text);
+  if (talkKey !== key) return;
+  talkStatus.textContent = '주입됨 — cysr 반영 대기…';
+  if (owner) sayAt(owner.pr.grp.position, text, 4.5);
 }
 talkInput.addEventListener('keydown', e=>{
   if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229){ talkSend(); e.stopPropagation(); }
@@ -2786,7 +2841,7 @@ document.getElementById('chat-input').addEventListener('keydown', async e=>{
   if (HUD_TOKEN.startsWith('__')){ addChat('sy','시스템','브리지 경유 접속이 아니라 조작 불가'); return; }
   input.value = '';
   if (!await postCommand(key, text, false)){
-    addChat('sy','시스템','전달 실패 — 게이트 거부 또는 브리지 오류: ' + raw);
+    addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
     if (!input.value) input.value = raw;   // 전송 중 새로 친 글은 보존
     return;
   }
@@ -2828,13 +2883,18 @@ document.getElementById('b-voice').onclick = (e)=>{
 // ---------- SSE ----------
 const connDot = document.getElementById('conn'), connT = document.getElementById('conn-t');
 async function fetchWorld(){
-  const before = lastWorld;
+  const before = lastWorld, late = [];
+  lateFrames.add(late);
   try {
     const r = await fetch('/world');
     if (!r.ok) throw Error();
     const w = await r.json();
-    if (lastWorld === before) buildWorld(w);   // 그 사이 새 world가 왔으면 유지
+    lateFrames.delete(late);
+    if (lastWorld !== before) return;   // 그 사이 새 world가 왔으면 유지
+    buildWorld(w);
+    late.forEach(again=>again());       // 늦은 자료라고 버리면 바쁜 화면은 끝내 못 맞춘다
   } catch(e){ addTick('현재 상태를 불러오지 못했습니다', 1); }
+  finally { lateFrames.delete(late); }
 }
 function connect(){
   const es = new EventSource('/stream');

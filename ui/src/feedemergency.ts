@@ -16,10 +16,14 @@ export interface FeedRow {
   status: string;
   /** 데몬 epoch 초 */
   created_at?: number;
+  /** 결정을 기다리는 연결(`--wait`)이 지금 있는가 */
+  waiter?: boolean | null;
+  /** 올린 좌석(모르면 null) */
+  publisher_surface?: number | null;
 }
 
-/** master_window = 마스터(본부 마스터 · 그 부서의 부서장) 자신의 창이 멈춤 · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
-export type FeedReason = "master_window" | "master_silent" | "app_only";
+/** master_window = 마스터(본부 마스터 · 그 부서의 부서장) 자신의 창이 멈춤 · master_ask = 마스터가 스스로 올린 요청(데몬이 제 허락을 거절한다) · master_silent = 마스터가 없음·꺼짐·무응답 · app_only = 앱에서만 되는 일(비상 아님) */
+export type FeedReason = "master_window" | "master_ask" | "master_silent" | "app_only";
 
 /** 앱의 「허용」 만 실제 일을 하는 종류 — `feed reply` 로는 승격되지 않는다(main.ts approve_ceo_promotion). */
 const APP_ONLY_KINDS: readonly string[] = ["ceo-promote-request"];
@@ -48,6 +52,13 @@ export function masterCannotAnswer(o: MasterObs): boolean {
   );
 }
 
+/** 기다리는 연결이 있는 요청을 띄우는 때 = 요청도 마스터도 이만큼 조용함(`cys feed push` 의 기본 시한 120초의 절반 — 5분을 기다리면 보이기 전에 끝난다). */
+export const WAITER_STALL_MS = 60_000;
+
+const waitsInVain = (i: FeedRow, m: MasterObs | null): boolean =>
+  i.waiter === true && m !== null && typeof m.masterSid === "number" && m.masterIdleSecs !== null && typeof i.created_at === "number" &&
+  m.now - i.created_at * 1000 >= WAITER_STALL_MS && m.masterIdleSecs * 1000 >= WAITER_STALL_MS;
+
 const NONE: ReadonlySet<string> = new Set();
 
 /** 부서장의 좌석 번호 — 모르면 null(못 봄 · 오래됨 · 좌석 없음 · 죽음 = 낡은 번호). */
@@ -66,6 +77,8 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   const isWindow = WINDOW_KINDS.includes(i.kind);
   const own = hq ? stall.masterSid : leadSid(lead);
   if (isWindow && typeof own === "number" && i.surface_id === own) return "master_window";
+  if (typeof own === "number" && i.publisher_surface === own && !isNoticeFeedKind(i.kind)) return "master_ask";
+  if (waitsInVain(i, hq ? stall : lead)) return "master_silent"; // 부서의 요청은 부서장이 맡는다 — 본부 마스터가 쉬는 것은 까닭이 아니다
   const head = hq ? stall : { ...stall, stalledIds: NONE };
   const keepers = hq || !lead ? [head] : [head, lead];
   if (keepers.some(masterCannotAnswer)) return "master_silent";

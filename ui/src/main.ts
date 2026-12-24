@@ -7565,6 +7565,7 @@ interface FeedItem {
   //   표지·「확인」·「모두 확인」의 판정은 feedclass.ts 의 순수 함수가 한다(칸이 없으면 전부 '아니오' = 종전 화면).
   waiter?: boolean | null;
   publisher_alive?: boolean | null;
+  publisher_surface?: number | null; // (1.1.25 · 독립 읽기 B2) 올린 좌석 — 마스터 자신의 요청을 가른다(feedemergency.ts)
   // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4): 대기 데몬 감지 승인 항목의 지금 창 지문(feed.list 가산 칸 · 옛 데몬은 없다) — Allow 가 그대로 싣는다.
   screen_fingerprint?: string;
 }

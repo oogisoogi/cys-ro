@@ -349,7 +349,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 02b16709875d02a9… · state → 994c7970a739d348…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
   //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · master#d11b0c7c · 의식적 재핀) handlers.rs = 시험 하나만 더함(되돌린 좌석에 승인 방식도 남음) — 사람 쓰기 갈래 둘은 bc62447dc 와 글자 같음.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "2d2ad555603a8dc070f390416c3a1c9887a3e0c6872ceceba9cb6f9219fd8468",
+    "src/bin/cysd/handlers.rs": "e1340629ee295d44fdd392b94ef1d0b50ec0891108447301e0f713435d42dd92",
     "src/bin/cysd/state.rs": "994c7970a739d348e3f8038c808d68e9c606236ed0b39721fd93237ab527efb3",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

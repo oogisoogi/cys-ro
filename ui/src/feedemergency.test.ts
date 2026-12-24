@@ -33,6 +33,19 @@ describe("마스터가 살아 있을 때 — 비어 있다", () => {
     }
     expect(feedReason(row("warn", { surface_id: 5 }), alive(), true)).toBeNull();
   });
+  // (독립 읽기 899 · B2) 데몬은 올린 좌석 자신의 허락을 거절한다 → 마스터가 스스로 올린 요청은 마스터가 답할 수 없다.
+  test("마스터 자신이 올린 요청 = 종류와 상관없이 바로 띄움 · 남이 올린 것 · 누가 올렸는지 모르는 것 · 알림 · 순환 검증은 그대로", () => {
+    const lead = leadObs({ surfaces: [{ surface_id: 9, role: "master", exited: false, agent_alive: true, idle_secs: 2 }] });
+    for (const k of ["permission", "question", "mission-set", "처음 보는 종류"]) {
+      expect([k, feedReason(row(k, { surface_id: 5, publisher_surface: 5 }), alive(), true)]).toEqual([k, "master_ask"]);
+      expect([k, feedReason(row(k, { surface_id: 9, publisher_surface: 9 }), alive(), false, lead)]).toEqual([k, "master_ask"]);
+      expect([k, feedReason(row(k, { surface_id: 5, publisher_surface: 7 }), alive(), true)]).toEqual([k, null]); // 워커가 마스터 좌석을 적어 올림 = 마스터가 답할 수 있다
+      expect([k, feedReason(row(k, { surface_id: 5, publisher_surface: null }), alive(), true)]).toEqual([k, null]);
+      expect([k, feedReason(row(k, { surface_id: 5, publisher_surface: 5 }), alive(), false, lead)]).toEqual([k, null]); // 그 부서의 부서장은 9번
+    }
+    for (const k of ["warn", "formation-complete", "cycle-verify"]) expect([k, feedReason(row(k, { surface_id: 5, publisher_surface: 5 }), alive(), true)]).toEqual([k, null]);
+    expect(splitFeed([row("permission", { surface_id: 5, publisher_surface: 5 })], alive(), true).emergencies).toBe(1);
+  });
   test("부서장 승격 = 앱에서만 되므로 띄우되 비상으로 세지 않는다", () => {
     const s = splitFeed([row("ceo-promote-request"), row("approval")], alive(), true);
     expect(s.shown).toHaveLength(1);
@@ -297,5 +310,29 @@ describe("설명문 · 끄기 · 배선", () => {
     const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
     for (const s of ["updatePendingBadges(feedBadgeCount(), feedUnsure)", "approvalsUnsure: feedUnsure", "const offSeatApprovals = feedOnlyEmergency() ? feedBadgeCount() :", "masterWatch.observe(r, Date.now())", "evWatch?.onDeadman(sid, Date.now())", "(evWatch ?? masterWatch).onStalled(payload.request_id)", "splitFeed("]) expect([s, src.includes(s)]).toEqual([s, true]);
     expect(src).not.toContain("updatePendingBadges(pendingApprovals)");
+  });
+});
+
+// (독립 읽기 899 · B3) `cys feed push --wait` 의 기본 시한 = 120초 — 5분을 기다리면 보이기 전에 끝난다.
+describe("기다리는 연결이 있는 요청", () => {
+  const aged = (secs: number, o: Partial<FeedRow> = {}) => row("permission", { waiter: true, created_at: T / 1000 - secs, ...o });
+  test("요청도 마스터도 60초 조용하면 띄움 · 마스터가 일하는 중이거나 아직 60초 전이면 아님 · 기다리는 연결이 없으면 5분 그대로", () => {
+    expect([feedReason(aged(59), alive(900), true), feedReason(aged(60), alive(900), true)]).toEqual([null, "master_silent"]);
+    expect([feedReason(aged(119), alive(59), true), feedReason(aged(119), alive(2), true)]).toEqual([null, null]);
+    for (const w of [false, null, undefined]) expect(feedReason(aged(119, { waiter: w }), alive(900), true)).toBeNull();
+    expect(feedReason(aged(119, { kind: "warn" }), alive(900), true)).toBeNull();
+    expect(feedReason(aged(119), new MasterWatch().input(T), true)).toBeNull(); // 마스터를 모름
+  });
+  test("부서의 요청은 부서장으로만 잰다 — 본부 마스터가 쉬고 있는 것은 까닭이 아니다", () => {
+    const lead = (idle: number) => leadObs({ surfaces: [{ surface_id: 9, role: "master", exited: false, agent_alive: true, idle_secs: idle }] });
+    expect(feedReason(aged(119), alive(900), false, lead(2))).toBeNull();
+    expect(feedReason(aged(119), alive(2), false, lead(900))).toBe("master_silent");
+    expect(feedReason(aged(119), alive(900), false, null)).toBeNull();
+  });
+  test("시한은 데몬·명령의 기본값과 맞물린다 — 60초에 보이면 답할 시간이 60초 남는다", () => {
+    const cli = readFileSync(new URL("../../src/bin/cys.rs", import.meta.url), "utf8");
+    const push = cli.slice(cli.indexOf("    Push {\n        #[arg(long, default_value = \"permission\")]"));
+    expect(push.slice(0, 900)).toMatch(/default_value_t = 120\)\]\n\s+timeout_secs: u64/);
+    expect(FE.WAITER_STALL_MS * 2 <= 120_000).toBe(true);
   });
 });

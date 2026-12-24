@@ -12123,6 +12123,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         // 대조한다. 기존 키 삭제·개명 0건 — cys feed list 텍스트 열 계약 무변경.
                         "resolver_surface": i.resolver_surface,
                         "resolver_pid": i.resolver_pid,
+                        // ★1.1.25(독립 읽기 899 · B2) 올린 좌석(가산 키) — 그 좌석은 제 요청을 허락하지 못한다(is_self_approval).
+                        "publisher_surface": i.publisher_surface,
                         // ★(0.14.44 · C3) 파생 칸 둘 — 화면이 "요청한 좌석이 종료됨" 표지와 정보성 알림의 「확인」 단추를 정할 때 쓴다(가산 키 · 옛 화면은 무시한다).
                         //   `waiter` = 지금 이 항목의 결정을 기다리는 연결(`--wait`)이 있는가.
                         //   `publisher_alive` = 올린 좌석이 살아 있는가 — 올린 좌석을 모르거나 **이 데몬이 뜨기 전에 만들어진 항목**이면 null(모름: 데몬이 다시 뜬 뒤에는

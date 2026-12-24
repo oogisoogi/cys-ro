@@ -2216,6 +2216,12 @@ def cmd_done_check(a):
                 reasons.append("resolve 레코드 부재 [%s] seq=%d — 반영·기각 기록 필요(§5.6)"
                                % (th, seq))
 
+    # 방을 가릴 수 없는 옛 격리 줄은 위의 방별 대조에 안 걸린다 — 긴급 글이면 여기서 확인을 요구한다(글은 이미 보인다).
+    for (th, seq), q in sorted(quarantined_seqs(ticket, node, None).items()):
+        if th == "legacy" and q.get("grade") in ("BLOCKER", "URGENT") and not confirm_covers(ticket, node, seq, q):
+            reasons.append("pause 방류 확인 대기 [방 미상] seq=%d — master 확인 레코드 부재 · 워커 귀책 아님(A25(c)) · "
+                           "confirm-release --thread legacy --seqs %d" % (seq, seq))
+
     records = all_records
     rset = retracted_ids(records)
     refs = [x for x in (a.refs or "").split(",") if x.strip()]

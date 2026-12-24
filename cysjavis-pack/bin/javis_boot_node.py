@@ -1805,9 +1805,11 @@ def main():
 
     def same_seat(s, until):
         # status 에는 pid 가 없다. 역할을 가진 현재 list 행까지 대조한다.
-        _, rows = cys_list_probe(timeout=min(12, max(0, until - time.time())))
+        listed, rows = cys_list_probe(timeout=min(12, max(0, until - time.time())))
         cur = next((r for r in rows if r["role"] == a.role and r["exited"] is False), None)
         if s and s.get("surface_ref") and s["surface_ref"] != surface: return False
+        # 목록은 읽혔는데 이 역할을 쥔 자리가 없다 = 역할이 옮겨 갔다. 좌석 번호로 보내면 다른 역할의 창에 각성 글이 들어간다.
+        if listed and rows and not cur: return False
         if not cur or (s and not s.get("surface_ref")): return None  # 못 쟀음 — 교체로 보지 않는다
         return cur["surface_ref"] == surface and (not pid or not cur["pid"] or cur["pid"] == pid)
 

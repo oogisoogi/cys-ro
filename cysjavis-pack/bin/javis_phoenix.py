@@ -2883,7 +2883,8 @@ def restore_attempt_kind(role_lines, launch_line_damaged):
     text = " | ".join(role_lines or [])
     if RESTORE_RECLAIM_REFUSED_MARK in text:
         if RESTORE_LAUNCH_RETURNED_MARK not in text:
-            return "skipped"
+            # 잃을 원래 대화 없이 새 대화로 이미 한 번 띄운 회차면 아래와 같이 시도로 센다(안 세면 소진이 안 와 영영 보류).
+            return "attempt" if RESTORE_FRESH_LAUNCH_MARK in text else "skipped"
         return "damaged" if launch_line_damaged else "intact"
     if RESTORE_FRESH_LAUNCH_MARK in text or RESTORE_ALREADY_LIVE_MARK in text:
         return "attempt"

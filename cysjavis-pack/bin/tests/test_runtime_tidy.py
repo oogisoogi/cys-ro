@@ -331,6 +331,8 @@ class TidyTests(unittest.TestCase):
                 finally:
                     os._exit(0)
             died = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+            if os.path.exists(self.at("demo", "__init__.py")):         # 반쪽이 온전한 원본을 가리지 않는다(__init__ 이 없으면 뒤의 것이 이긴다)
+                self.assertTrue(os.path.exists(self.at("demo", "b.py")), "%d 단계에서 죽은 반쪽이 원본을 가린다" % step)
             self.run_tidy()
             self.assertTrue(self.clean(), "%d 단계에서 죽은 뒤: %r" % (step, self.diff()))
             for rel, data in files.items():
@@ -379,6 +381,7 @@ class TidyTests(unittest.TestCase):
         st, detail = self.row(True)
         self.assertEqual(pf.FIXED, st, detail)
         self.assertIn("demo-1.0", detail)
+        self.assertIn(os.path.join(os.path.dirname(self.site), "Scripts"), detail, "옮긴 실행 파일의 새 자리를 말하지 않는다")
         self.assertEqual(pf.PASS, self.row(True)[0])
 
     def test_c80_still_warns_about_a_changed_file_after_moving(self):

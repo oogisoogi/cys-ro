@@ -6953,6 +6953,7 @@ _U5_PACK_CREATIONFLAGS = {
     "javis_resource_gate.py":           1,
     "javis_role.py":                    1,
     "javis_rsi.py":                     1,
+    "javis_runtime_tidy.py":            1,   # 1.1.25(win-seal-1222) — 캡처 스폰 1곳은 `**NOWIN` 전개라 토큰이 없고 NOWIN 정의 1
     "javis_serena_probe.py":            1,
     "javis_snapshot.py":                1,
     "javis_task.py":                    1,

@@ -200,7 +200,8 @@ def _write_new(dst, data_from=None, text=None):
 
 def _copy_out(root, site_dir, info, files, claims, made):
     """한 꾸러미를 사용자 자리에 베낀다. RECORD 가 맨 끝 = 「다 베꼈다」 는 표시. made = 이 실행이 새로 만든 파일."""
-    for rel, _row in files:
+    # 꾸러미의 __init__.py 는 맨 뒤(안쪽 것 먼저) — 도중에 꺼져도 __init__ 없는 반쪽은 온전한 원본을 가리지 않는다.
+    for rel, _row in sorted(files, key=lambda f: (posixpath.basename(f[0]) == "__init__.py", -f[0].count("/"))):
         src, dst = _abs(root, rel), _user_target(site_dir, rel)
         if os.path.lexists(dst):
             if not os.path.isfile(dst) or _digest(dst) != _digest(src):
@@ -288,11 +289,11 @@ def _only_one(folder):
 
 
 def tidy(manifest, root, diff, site_dir=None):
-    """봉인 대조 결과(diff)를 받아 옮긴다. 돌려주는 것 = {"moved","stored","skipped","leftovers","caches","folder"}.
+    """봉인 대조 결과(diff)를 받아 옮긴다. 돌려주는 것 = {"moved","stored","skipped","leftovers","caches","folder","scripts"}.
 
     moved = 사용자 site 로 간 꾸러미 · stored = 보관 폴더로 간 꾸러미 · leftovers = 보관한 pip 잔재 파일 수(바이트코드 포함) ·
-    caches = 보관한 꾸러미 바이트코드 수 ·     skipped = [(이름, 까닭)] (손대지 않았거나 다 못 뺀 것 — 봉인이 계속 알린다)."""
-    res = {"moved": [], "stored": [], "skipped": [], "leftovers": 0, "caches": 0, "folder": ""}
+    caches = 보관한 꾸러미 바이트코드 수 · scripts = 옮긴 실행 파일이 간 폴더 ·     skipped = [(이름, 까닭)] (손대지 않았거나 다 못 뺀 것 — 봉인이 계속 알린다)."""
+    res = {"moved": [], "stored": [], "skipped": [], "leftovers": 0, "caches": 0, "folder": "", "scripts": ""}
     root = os.path.abspath(root)
     want, added = manifest.get("entries") or {}, set(diff.get("added") or ())
     if not applies(root) or not any(r.startswith(PY) for r in added):
@@ -403,6 +404,9 @@ def _tidy(root, want, added, site_dir, store, res, pip_intact):
                 res["skipped"].append((info, "사용자 폴더에는 있음 · 원본을 다 못 뺌(다음에 이어서): %s" % e))
             _drop_empty_dirs(root, gone)
             res["stored" if there[info] else "moved"].append(info[:-len(".dist-info")])
+            for rel in files if not there[info] else ():
+                if rel.startswith(PY + "Scripts/"):
+                    res["scripts"] = os.path.dirname(_user_target(site_dir, rel))
 
     # ② 다른 판 pip 가 남긴 파일 — 공식 배포본과 경로·해시가 같은 것과 그 바이트코드만
     #    우리 pip 가 온전할 때만: 새 pip 로 바뀐 채라면(덮어 깔기 전) 이 파일들은 지금 쓰는 pip 의 것이다

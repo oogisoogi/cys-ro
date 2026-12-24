@@ -8678,6 +8678,8 @@ class Preflight:
         if t["moved"]:
             parts.append("직접 깐 파이썬 꾸러미 %d개를 사용자 폴더로 옮김(그대로 쓸 수 있음): %s"
                          % (len(t["moved"]), ", ".join(t["moved"][:5])))
+        if t.get("scripts"):
+            parts.append("그 꾸러미의 실행 파일은 이제 %s 에 있음(이름만으로 부르려면 이 폴더를 PATH 에)" % t["scripts"])
         if t["stored"]:
             parts.append("사용자 폴더에 이미 있는 꾸러미 %d개를 보관함: %s" % (len(t["stored"]), ", ".join(t["stored"][:5])))
         if t["caches"]:

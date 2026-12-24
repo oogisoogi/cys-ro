@@ -2146,6 +2146,15 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// ★1.1.25(TICKET=sweep-cysd-1224 F6) 기동이 오류로 끝난 fresh 좌석의 회수 — 첫기동 창에 걸린 좌석은 오류로 돌아와도 살아 있다. 이름에 시각이 붙어
+/// 다음 회차가 이어 쓰지 못하므로, 회수 약속 없이 두면 회차마다 하나씩 쌓인다. 역할로 찾아 성공한 회차와 같은 회수를 건다(좌석이 없으면 아무 일 없음).
+fn reap_seat_left_by_failed_launch(daemon: &Arc<Daemon>, job: &Job, role: &str) {
+    let left = daemon.roles.lock().unwrap().get(role).copied();
+    if let (Some(sid), Some(ttl)) = (left, effective_close_ttl(job)) {
+        tokio::spawn(reap_fresh_seat(Arc::clone(daemon), sid, job.id.clone(), ReapTiming::for_job(ttl), false));
+    }
+}
+
 /// ★T-0147-2 층1 **I5 — 인벤토리 예외(명시)**.
 ///
 /// 이 경로(schedule heartbeat inject)는 master stdin 주입자 전수 인벤토리의 I5 항목이고,
@@ -2194,12 +2203,7 @@ async fn fire_push(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
         let sid = match launch_via_cli(daemon, &spec).await {
             Ok(sid) => sid,
             Err(e) => {
-                // ★1.1.25(TICKET=sweep-cysd-1224 F6) 첫기동 창에 걸린 좌석은 오류로 돌아와도 살아 있다 — 이름에 시각이 붙어 다음 회차가 이어 쓰지
-                //   못하므로, 회수 약속 없이 두면 회차마다 하나씩 쌓인다. 역할로 찾아 같은 회수를 건다.
-                let left = daemon.roles.lock().unwrap().get(&spec.role).copied();
-                if let (Some(sid), Some(ttl)) = (left, effective_close_ttl(job)) {
-                    tokio::spawn(reap_fresh_seat(Arc::clone(daemon), sid, job.id.clone(), ReapTiming::for_job(ttl), false));
-                }
+                reap_seat_left_by_failed_launch(daemon, job, &spec.role);
                 return Err(e);
             }
         };

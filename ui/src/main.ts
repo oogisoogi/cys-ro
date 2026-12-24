@@ -6318,8 +6318,10 @@ function restorePaneFocusAfterRename(): void {
 // 06: 그룹 삭제(파괴적) — 확인 창으로 한 번 묻는다. (1.1.25 · sweep-cysui-1224 F2) 종전 2-click 은 둘째 항목이 화면 왼쪽 위 구석에 떠 안 보였고, 다시 누르면 묻지 않고 지웠다.
 // 멤버 ws 각각에 기존 close 로직(close_surface + 부서면 stop_dept_daemon_by_socket) 재사용 → 부서 teardown 정합 유지.
 async function confirmDeleteGroup(g: GroupMeta) {
-  const n = workspaces.filter((w) => w.groupId === g.id).length;
-  if (!(await confirmModal("그룹을 삭제할까요?", `「${g.name}」 그룹의 작업공간 ${n}개를 모두 닫습니다. 그 안의 창에서 하던 일도 끝납니다.`, "삭제"))) return;
+  const inGroup = workspaces.filter((w) => w.groupId === g.id);
+  const depts = inGroup.filter((w) => w.socket).length; // 부서 탭 하나를 지울 때의 창과 같은 사실을 말한다
+  const forever = depts ? `\n\n이 가운데 부서 ${depts}개는 완전히 삭제되어, 앱을 다시 켜도 돌아오지 않습니다.` : "";
+  if (!(await confirmModal("그룹을 삭제할까요?", `「${g.name}」 그룹의 작업공간 ${inGroup.length}개를 모두 닫습니다. 그 안의 창에서 하던 일도 끝납니다.${forever}`, "삭제"))) return;
   const members = workspaces.filter((w) => w.groupId === g.id);
   const memberSockets = new Map(members.map((ws) => [ws, ws.socket]));
   // ★I2(2026-09-17 13라운드 · opus 11R minor m1): 탭 닫기와 **동형** — '삭제 중'은 확인 직후에

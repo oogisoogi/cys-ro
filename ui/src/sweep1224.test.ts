@@ -71,6 +71,14 @@ describe("F2 — 그룹 삭제는 확인 창으로 묻고, 다시 눌러도 묻�
     await f.confirmDeleteGroup({ id: 9, name: "기획" });
     expect({ 물음: asked.length, 닫기: calls.length }).toEqual({ 물음: 2, 닫기: 0 });
     expect(asked[0]).toContain("「기획」 그룹의 작업공간 1개");
+    expect(asked[0]).not.toContain("돌아오지 않습니다"); // 부서 없는 그룹에는 하지 않을 말
+  });
+  test("부서가 든 그룹 = 다시 켜도 돌아오지 않는다고 말한다", async () => {
+    const asked: string[] = [];
+    const w: Any = { workspaces: [{ id: 1, groupId: 9 }, { id: 2, groupId: 9, socket: "/t/a" }, { id: 3, groupId: 8, socket: "/t/b" }], confirmModal: async (_t: string, b: string) => (asked.push(b), false) };
+    await load(["confirmDeleteGroup"], w).confirmDeleteGroup({ id: 9, name: "기획" });
+    expect(asked[0]).toContain("작업공간 2개");
+    expect(asked[0]).toContain("부서 1개는 완전히 삭제되어, 앱을 다시 켜도 돌아오지 않습니다");
   });
 });
 

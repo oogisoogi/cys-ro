@@ -304,14 +304,17 @@ if [ -n "$STATE" ]; then
   fi
   # ★⑤ 고정 헤더 발췌 주입(외부 메모리 아키텍처 접목): 작업기억이 비대하면 첫 화면을
   # 고정 헤더부(## 섹션 중 날짜[20YY] 진행로그가 아닌 것)만 주입하고 전체는 on-demand로 돌린다.
+  # ★sweep-pack A1: 본문을 \001 두 개로 감싼다 — 맨 끝에서 훅 출력 전체가 상한을 넘을 때 줄일 자리를 안다(본문 속 \001 은 뗀다).
+  _IC_MARK="$(printf '\001')"; OUT="${OUT}${_IC_MARK}"
   SS_SZ=$(wc -c < "$STATE" 2>/dev/null | tr -d ' ')
   SS_BRIEF_MAX=6144
   if [ -n "$SS_SZ" ] && [ "$SS_SZ" -gt "$SS_BRIEF_MAX" ]; then
-    OUT="${OUT}⚠ 작업기억 ${SS_SZ}B>${SS_BRIEF_MAX} — 고정 헤더부만 발췌 주입('## [YYYY' 날짜 진행로그 제외; 그 형식이 없으면 전체 유지)·발췌도 16KB 캡(컨텍스트 예산 보호). 전체 필요시: cat $(_esc "$STATE")\n"
-    OUT="${OUT}$(awk 'BEGIN{keep=1} /^## /{keep=($0 ~ /\[20[0-9][0-9]/)?0:1} keep' "$STATE" | _gate | head -c 16384 | sed 's/\\/\\\\/g')\n\n"
+    OUT="${OUT}⚠ 작업기억 ${SS_SZ}B>${SS_BRIEF_MAX} — 고정 헤더부만 발췌 주입('## [YYYY' 날짜 진행로그 제외; 그 형식이 없으면 전체 유지)·발췌도 훅 출력 상한 안에서만(컨텍스트 예산 보호). 전체 필요시: cat $(_esc "$STATE")\n"
+    OUT="${OUT}$(awk 'BEGIN{keep=1} /^## /{keep=($0 ~ /\[20[0-9][0-9]/)?0:1} keep' "$STATE" | _gate | head -c 262144 | LC_ALL=C tr -d '\001' | sed 's/\\/\\\\/g')\n\n"
   else
-    OUT="${OUT}$(cat "$STATE" | _gate | sed 's/\\/\\\\/g')\n\n"
+    OUT="${OUT}$(cat "$STATE" | _gate | LC_ALL=C tr -d '\001' | sed 's/\\/\\\\/g')\n\n"
   fi
+  OUT="${OUT}${_IC_MARK}"
 elif [ -n "$DEPT_STATE_WITHHELD" ]; then
   OUT="${OUT}■ 부서장 작업기억(SESSION_STATE)은 master 소관이라 이 좌석에 싣지 않는다 — 네 작업 목록이 아니다(필요하면 읽기만: $(_esc "$DEPT_STATE_WITHHELD")). 네 일은 자기 TODO(cys todo-path)와 이 세션에 배달된 지시가 정한다.\n\n"
 elif [ -n "${_IC_CANON:-}" ]; then
@@ -454,6 +457,14 @@ fi
 # 실패(권한·부재 디렉터리)하면 그 오류가 아직 미전환된 stderr 로 새어 주석 주장("무영향")과
 # 어긋난다. 그룹의 stderr 를 먼저 /dev/null 로 돌려 리다이렉션 실패까지 무음 흡수한다.
 if [ -n "$STATE" ]; then
+  # ★sweep-pack A1: 9,000자를 넘을 수 있을 때만(바이트 ≥ 글자) 줄인다 — Claude Code 는 10,000자를 넘는 훅 출력을 파일로 빼고
+  #   앞 2,000자만 모델에 보인다. 실패하면 표식만 떼고 종전 출력 그대로(복원 생명선). OUT 은 이 뒤로 %b 를 한 번 더 지나므로 되이스케이프.
+  if [ "$(printf '%b' "$OUT" | wc -c | tr -d ' ')" -gt 9000 ]; then
+    _IC_CI="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/core_inject.py"
+    _IC_CAPPED="$(printf '%b' "$OUT" | "$CYS_PY" "$(cys_native_path "$_IC_CI")" cap --state "$STATE" 2>/dev/null)" \
+      && [ -n "$_IC_CAPPED" ] && OUT="$(_esc "$_IC_CAPPED")\n"
+  fi
+  OUT="$(printf '%s' "$OUT" | LC_ALL=C tr -d '\001')"
   INJ_BYTES=$(printf '%b' "$OUT" | wc -c | tr -d ' ')
   { echo "$(date -Iseconds 2>/dev/null || date)	SessionStart-inject	source=$SOURCE bytes=${INJ_BYTES:-0}" >> "$(dirname "$STATE")/.state_log"; } 2>/dev/null
 fi

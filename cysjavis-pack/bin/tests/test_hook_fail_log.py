@@ -1121,5 +1121,44 @@ class SessionStartNoAutostart(unittest.TestCase):
         self.assert_sealed(calls, tp, " --source clear")
 
 
+
+class FullautoCopiedHooks(unittest.TestCase):
+    """sweep-pack A2(2026-12-24): 안내서(docs/GUIDE-fullauto-cycle-KR.md 3절)대로 fullauto 훅을 `~/.cys/local/hooks/` 에
+    복사하면 곁에 _lib.sh 가 없다. `sh` 에서 `. 없는파일 || …` 는 뒤로 넘어가지 않고 그 자리에서 끝나, 기록이 하나도 안 남고
+    까닭도 안 보였다 — 팩의 _lib.sh 로 넘어가야 하고, 그것도 없으면 한 줄 남기고 exit 0 이어야 한다."""
+
+    NAMES = ("50-state-ledger.sh", "owner-active.sh", "state-ledger-inject.sh", "state-staleness.sh")
+
+    def _run(self, with_pack):
+        out = {}
+        for name in self.NAMES:
+            with tempfile.TemporaryDirectory() as t:
+                home, sub = os.path.join(t, "h"), "PostToolUse.d" if name[0].isdigit() else "."
+                copied = os.path.join(home, ".cys", "local", "hooks", sub)
+                os.makedirs(copied)
+                shutil.copy(os.path.join(HOOKS, "fullauto", name), copied)
+                seen = os.path.join(t, "lib-loaded")
+                if with_pack:
+                    hooks = os.path.join(home, ".cys", "pack", "hooks")
+                    os.makedirs(hooks)
+                    with open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8") as f:
+                        body = f.read()
+                    with open(os.path.join(hooks, "_lib.sh"), "w", encoding="utf-8") as f:
+                        f.write(body + '\n: > "%s"\n' % seen)
+                r = subprocess.run(["sh", os.path.join(copied, name)], input="{}", capture_output=True, text=True,
+                                   env={"HOME": home, "PATH": "/usr/bin:/bin", "CYS_NO_AUTOSTART": "1"}, timeout=60)
+                out[name] = (r.returncode, os.path.exists(seen), r.stderr)
+        return out
+
+    def test_copied_hook_falls_back_to_the_pack_prelude(self):
+        got = self._run(with_pack=True)
+        self.assertEqual({n: (0, True) for n in self.NAMES}, {n: v[:2] for n, v in got.items()}, got)
+
+    def test_missing_prelude_says_one_line_and_exits_zero(self):
+        for name, (rc, _, err) in self._run(with_pack=False).items():
+            self.assertEqual(0, rc, name)
+            self.assertIn("훅 강등(%s)" % name[:-3], err)
+
+
 if __name__ == "__main__":
     unittest.main()

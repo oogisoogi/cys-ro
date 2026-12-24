@@ -3209,7 +3209,15 @@ class Preflight:
             else:
                 self.add(cid, FAIL, "soul.md 없음")
                 return
-        text = open(p, encoding="utf-8", errors="replace").read()
+        # sweep-pack E1: 못 읽은 글자를 바꿔 읽으면(errors="replace") 아래 보강이 그 깨진 글로 원문을 덮는다 — 엄격 판독 ·
+        #   실패하면 손대지 않는다(내용은 오너 주권). newline="" = 줄 끝도 그대로 되쓴다.
+        try:
+            with open(p, encoding="utf-8", newline="") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            self.add(cid, WARN, "soul.md 를 읽지 못해 그대로 두었습니다(%s). 메모장에서 열어 「다른 이름으로 저장」 → "
+                                "인코딩을 UTF-8 로 골라 저장하면 다음 시작 때 다시 점검합니다: %s" % (type(e).__name__, p))
+            return
         # 2개 정책 마커: ①오너 호칭 ②자율주행 위임권(앵커6 — soul이 권한을 부여해야
         # MASTER §14 발효). 둘 다 --fix로 기본 골격을 보강할 수 있다(내용은 오너 주권).
         fixed = []
@@ -3237,7 +3245,8 @@ class Preflight:
                               "부여하려면 오너가 soul.md에 절을 직접 추가하라"
                               "(표준 문안: 이 스크립트의 SOUL_AUTOPILOT_TEMPLATE)")
         if fixed:
-            open(p, "w", encoding="utf-8").write(text)
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
             self.add(cid, FIXED, "soul.md 보강: %s%s" % (", ".join(fixed), autopilot_note))
         elif autopilot_note:
             self.add(cid, WARN, "호칭 규정 존재%s" % autopilot_note)

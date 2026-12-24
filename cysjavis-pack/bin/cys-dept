@@ -2574,6 +2574,9 @@ launch_dept(){   # $1=name
     seed_acl "$pack"
     # ★J4: rotate 재귀에서는 등재 갱신 실패가 재기동을 막지 못한다(등재는 kill 이전에 이미 확인됐고
     #   이 호출은 socket/pack_dir 의 **갱신**이다 — 손상 원본에는 아무것도 쓰이지 않는다).
+    #   ★sweep-pack C2: 전부터 등재돼 있었는지를 갱신 **전에** 본다 — 기동 실패 정리는 이번에 새로 넣은 등재만 지운다
+    #   (쓰던 부서의 이름·폴더·계정 기록이 기동 한 번 실패로 사라졌다 · create 의 `_rr` 와 같은 규칙).
+    _rr=1; [ -z "$(reg_get_field "$name" socket 2>/dev/null)" ] || _rr=0
     rot_reg_quiet reg_upsert "$name" "$sock" "$pack" || { _rc=$?; rot_reg_degraded "$_rc" "등재 갱신(reg_upsert)" || exit "$_rc"; }
     # ★G3(W3): 계정격리 복원 — rotate 가 이 경로를 재귀 호출하므로, 여기서 계정 dir 을 유도하지
     #   않으면 **재기동 한 번으로 격리가 조용히 풀린다**(데몬 env 소실 → 자식 claude 가 오너 base
@@ -2669,7 +2672,7 @@ launch_dept(){   # $1=name
       # 기동 실패 시 reg_upsert 롤백 — 유령 부서(데몬 없는 레지스트리 항목) 잔류 방지
       # ★dbg-D10: 진행 인지 대기(boot_wait) · 실패 = 고아 회수 + 등록 원복 한 묶음(boot_fail_teardown).
       #   (1.1.8 병합 잠정 X-WAIT: 원작자 ready_wait·CYS_DEPT_READY_SECS 노브 대신 우리 boot_wait 유지 · 원작자 K2-07 sock_len_diag 는 수용)
-      boot_wait "$sock" "$pack" "$_dpid" || { boot_fail_teardown "$name" "$_dpid" "$sock" 1 || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }
+      boot_wait "$sock" "$pack" "$_dpid" || { boot_fail_teardown "$name" "$_dpid" "$sock" "$_rr" || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }
     fi
     seed_schedule "$pack"   # owner-progress-report 제거(부서는 최상위 보고 안 함) — 데몬 30초 핫리로드로 반영
     # ★G3: 시드 검증(+자기치유) — 데몬 env 전파에 의존하지 않는 belt(구 cysd·재기동 경로 대비).
@@ -3175,7 +3178,10 @@ PY
     #   ★0.14.43 GP: 노브(CYS_DEPT_READY_SECS)를 12 보다 크게 올렸을 때만 유예 = max(CYS_DEPT_RESERVE_GRACE 또는 25, 노브 + 17) — 스폰 뒤 대기를 늘리면 유예가 따라 올라가
     #   유예 밖 구간(중복 기동 경합)의 틈을 줄인다(★R2F-PK: 종전 `노브 + 노브/5 + 17` 에서 바뀜 — 스폰 뒤 대기가 벽시계로 묶이고 생성자가 스폰 직전에 `reserved_at` 을 다시 찍으므로 유예는 '스폰 뒤 대기'만 덮으면 된다 ·
     #   근거와 남는 한계(윈도우 기본 실패 경로의 약 3초)는 dept_ready_secs·dept_reserve_grace 주석). 노브가 기본이면 종전 값 그대로다(25 · 명시한 낮은 값도 그대로). 파이썬 GRACE 판독부는 무변경.
-    res=$(reg_init; CYS_GRACE="$(dept_reserve_grace)" python3 - "$REG" "$mkey" "$cwd" "$acctdir" <<'PY'
+    #   ★sweep-pack C5: 옛 부서의 팩 폴더나 좌석·대화 기록이 남은 번호는 건너뛴다(allocate `_leftover` 의 create 판) — 접두를 함께 넘긴다.
+    #   상태 폴더는 기록(topology.json·transcripts.db)이 있을 때만 센다: 소켓·로그만 있는 폴더는 물려받을 것이 없다.
+    _lp_pack="$(dept_pack X)"; _lp_state="$(dept_logdir X)"
+    res=$(reg_init; CYS_GRACE="$(dept_reserve_grace)" python3 - "$REG" "$mkey" "$cwd" "$acctdir" "${_lp_pack%X}" "${_lp_state%X}" <<'PY'
 import json,sys,os,re,time,socket as S
 try: sys.dont_write_bytecode=True; _b=os.environ["_CYS_DEPT_SELF_BIN"]; sys.path.insert(0, _b); import javis_lock as _lock; sys.path.remove(_b)   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) · 팩 bin 을 sys.path **맨 앞**에 잠깐 넣고 import 뒤 뺀다(python3 - 는 현재 폴더가 sys.path[0] — 뒤에 붙이면 그 폴더의 동명 파일이 먼저 · codex r1 BLOCK · bin 에 표준 모듈 동명 파일 0) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
 except Exception: _lock=None
@@ -3190,7 +3196,8 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락. ★�
         except OSError:
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 잠시 뒤 자동으로 다시 시도합니다\n"); sys.exit(11)
     def _ulk(f): pass
-p,mkey,cwd,acctdir=sys.argv[1:5]
+p,mkey,cwd,acctdir=sys.argv[1:5]; _pp,_ps=(sys.argv[5:7]+["",""])[:2]   # 접두 없음 = 건너뛰기 없음
+def _leftover(nm): return bool(_pp and _ps) and any(os.path.exists(x) for x in (_pp+nm, os.path.join(_ps+nm,"topology.json"), os.path.join(_ps+nm,"transcripts.db")))
 home=os.path.expanduser('~'); GRACE=float(os.environ.get("CYS_GRACE","25"))
 import subprocess
 def _sk_named(nm):  # RC-6: OS별 부서 소켓(bash dept_sock 규약 미러) — Windows named pipe·unix .sock
@@ -3231,7 +3238,7 @@ try:
     # 신규 예약(lowest-unused·소켓 점유 번호 skip) — mission_key+reserved_at+메타 즉시 원자기록
     used={int(m.group(1)) for k in depts if (m:=re.match(r'^dept-(\d+)$',k))}
     N=1
-    while N in used or alive_sock(_sk_named("dept-%d"%N)): N+=1
+    while N in used or alive_sock(_sk_named("dept-%d"%N)) or _leftover("dept-%d"%N): N+=1
     name=f"dept-{N}"
     depts[name]={'socket':_sk_named(name),
                  'pack_dir':f"{home}/.cys/pack-dept-{name}",'role':'dept-master',

@@ -190,6 +190,20 @@ def _write_text_atomic(path, text):
         raise
 
 
+class NotUtf8(Exception):
+    """되쓸 파일이 UTF-8 이 아니다(sweep-pack Q1-1) — 글자를 바꿔 읽어(errors="replace") 되쓰면 원문이 깨진 글자로 덮인다."""
+
+
+def _read_for_rewrite(path):
+    """되쓰기 앞 판독 — UTF-8 이 아니면 예외(쓰기 금지). 읽기 전용 명령은 종전대로 관대하게 읽는다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        raise NotUtf8("%s 를 읽지 못해 아무것도 바꾸지 않았습니다. 메모장에서 열어 「다른 이름으로 저장」 → 인코딩을 "
+                      "UTF-8 로 골라 저장한 뒤 다시 해 주세요: %s" % (os.path.basename(path), path))
+
+
 def cmd_add(mdir, args):
     if args.type not in VALID_TYPES:
         return fail(2, "type은 %s 중 하나" % "|".join(VALID_TYPES))
@@ -245,7 +259,7 @@ def cmd_add(mdir, args):
             # 색인에 같은 파일명이 이미 있으면 중복(파일만 지워진 잔재) — 거부
             existing_index = ""
             if os.path.isfile(index_path):
-                existing_index = open(index_path, encoding="utf-8", errors="replace").read()
+                existing_index = _read_for_rewrite(index_path)
                 if ("(%s)" % fname) in existing_index:
                     return fail(2, "색인에 %s 항목이 이미 있다 — verify로 정합부터 복구하라" % fname)
             # 원자적 파일 생성(O_EXCL) 후 색인도 원자쓰기(temp+os.replace)로 통일.
@@ -266,7 +280,7 @@ def cmd_add(mdir, args):
                 except OSError:
                     pass
                 return fail(3, "색인 갱신 실패(본문 롤백됨): %s" % e)
-    except TimeoutError as e:
+    except (TimeoutError, NotUtf8) as e:
         return fail(3, str(e))
 
     print("distill-check(비차단): ①구글 5분 검색으로 얻을 수 있는 내용이면 저장 불요 "
@@ -498,8 +512,9 @@ def cmd_update(mdir, args):
             if len(matches) > 1:
                 return fail(2, "중복 슬러그: %r (%s) — verify 로 정합부터 복구하라"
                             % (args.name, ", ".join(fn for fn, _ in matches)))
-            fn, old_text = matches[0]
+            fn = matches[0][0]
             fpath = os.path.join(mdir, fn)
+            old_text = _read_for_rewrite(fpath)
 
             new_text = old_text
             if desc is not None:
@@ -510,9 +525,8 @@ def cmd_update(mdir, args):
                 new_text = _replace_body(new_text, body)
                 if new_text is None:
                     return fail(2, "%s: frontmatter 형식 불량 — 본문 경계를 찾지 못했다" % fn)
-            index_text = open(index_path, encoding="utf-8", errors="replace").read()
-            new_index, changed = (index_text, 0)
-            if desc is not None:
+            if desc is not None:                 # 색인은 설명을 고칠 때만 되쓴다
+                index_text = _read_for_rewrite(index_path)
                 new_index, changed = _replace_index_hook(index_text, fn, desc)
                 if changed != 1:
                     return fail(2, "색인 항목이 %d 건 — %s 는 정확히 1건이어야 한다"
@@ -527,7 +541,7 @@ def cmd_update(mdir, args):
                     except Exception:
                         return fail(3, "색인 갱신 실패 + 본문 롤백 실패(%s) — 수동 복구 필요" % e)
                     return fail(3, "색인 갱신 실패(본문 원복됨): %s" % e)
-    except TimeoutError as e:
+    except (TimeoutError, NotUtf8) as e:
         return fail(3, str(e))
 
     print(json.dumps({"updated": fn,
@@ -564,8 +578,9 @@ def cmd_retire(mdir, args):
                 return fail(2, "미등재 슬러그: %r" % args.name)
             if len(matches) > 1:
                 return fail(2, "중복 슬러그: %r — verify 로 정합부터 복구하라" % args.name)
-            fn, old_text = matches[0]
+            fn = matches[0][0]
             fpath = os.path.join(mdir, fn)
+            old_text = _read_for_rewrite(fpath)
             rdir = os.path.join(mdir, RETIRED_DIR)
             rpath = os.path.join(rdir, "%s.%s" % (fn, time.strftime("%Y%m%dT%H%M%S")))
             tag = "retired_at: %s\n" % time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -573,7 +588,7 @@ def cmd_retire(mdir, args):
                 tag += "retire_reason: %s\n" % reason
             end = old_text.find("\n---", 3) if old_text.startswith("---") else -1
             new_text = (old_text[:end + 1] + tag + old_text[end + 1:]) if end >= 0 else (tag + old_text)
-            index_text = open(index_path, encoding="utf-8", errors="replace").read()
+            index_text = _read_for_rewrite(index_path)
             lines = index_text.splitlines(True)
 
             def _is_row_of(ln):
@@ -594,7 +609,7 @@ def cmd_retire(mdir, args):
                 except Exception:
                     return fail(3, "색인 갱신 실패 + 본문 롤백 실패(%s) — 수동 복구 필요" % e)
                 return fail(3, "색인 갱신 실패(본문 원복됨): %s" % e)
-    except TimeoutError as e:
+    except (TimeoutError, NotUtf8) as e:
         return fail(3, str(e))
     print(json.dumps({"retired": fn, "moved_to": os.path.relpath(rpath, mdir),
                       "index_lines_removed": removed}, ensure_ascii=False))

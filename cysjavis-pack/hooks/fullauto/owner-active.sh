@@ -15,9 +15,12 @@
 #
 # 안전: **무출력**(UserPromptSubmit 의 stdout 은 모델 컨텍스트로 주입된다 — 오염 금지)·항상 exit 0.
 # ── 공용 프리루드(CS-4①) — loud-skip: 소실 시 조용히 꺼지지 않고 stderr 1줄 후 강등 ──
-. "$(dirname "$0")/../_lib.sh" 2>/dev/null \
-  || . "${CYS_PACK_DIR:-$HOME/.cys/pack}/hooks/_lib.sh" 2>/dev/null \
-  || { echo "[cys-hook] _lib.sh 소실 — 훅 강등(owner-active)" >&2; exit 0; }
+# ★sweep-pack A2: 읽을 수 있는지 먼저 본다 — `sh` 의 `. 없는파일` 은 `||` 로 넘어가지 않고 그 자리에서 끝난다(이 훅은 팩 밖에
+#   복사해 쓴다 · teamtoken-issue.sh 와 같은 꼴).
+_CYS_LIB="$(dirname "$0")/../_lib.sh"
+[ -r "$_CYS_LIB" ] || _CYS_LIB="${CYS_PACK_DIR:-$HOME/.cys/pack}/hooks/_lib.sh"
+[ -r "$_CYS_LIB" ] || { echo "[cys-hook] _lib.sh 소실 — 훅 강등(owner-active)" >&2; exit 0; }
+. "$_CYS_LIB" 2>/dev/null || { echo "[cys-hook] _lib.sh 판독 실패 — 훅 강등(owner-active)" >&2; exit 0; }
 command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 set +e
 [ -n "$CYS_STATE_LEDGER_DISABLE" ] && exit 0

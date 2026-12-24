@@ -173,6 +173,26 @@ class DeptReadyProbe(_Base):
         self._assert_no_wait_loop(["create", "probe"])
 
 
+class DeptCreateSkipsLeftovers(_Base):
+    """sweep-pack C5(2026-12-24): 앱에서 탭으로 닫으면 팩·상태 폴더가 남는다 — create 가 그 번호를 다시 쓰면 새 부서가
+    전에 닫은 다른 부서의 팀 소개·기억·이어하기 기록을 물려받는다(allocate 의 팀 제안 길에는 이미 있던 막이)."""
+
+    def test_create_does_not_reuse_a_number_with_leftover_folders(self):
+        self._catalog()
+        old_pack = os.path.join(self.home, ".cys", "pack-dept-dept-1")          # 팩 폴더가 남은 번호
+        old_state = os.path.join(self.home, ".local", "state", "cys-dept-dept-2")   # 좌석 기록이 남은 번호
+        os.makedirs(old_pack)
+        os.makedirs(old_state)
+        with open(os.path.join(old_state, "topology.json"), "w") as f:
+            f.write("{}")
+        with open(os.path.join(old_pack, "TEAM.md"), "w") as f:
+            f.write("옛 부서의 소개")
+        self._run(["/bin/bash", CYS_DEPT, "create", "probe"], timeout=90)
+        booted = [n for n in (1, 2, 3)
+                  if os.path.exists(os.path.join(self.home, ".cys", "pack-dept-dept-%d" % n, ".pack-version"))]
+        self.assertEqual([3], booted, "새 부서가 옛 폴더가 남은 번호로 떴다")
+
+
 class DeptFormationDoesNotHoldCallerPipe(_Base):
     """#2 — 파이프로 읽는 호출자(앱 직접 실행 경로)가 백그라운드 편성 종료까지 묶이지 않는다."""
 
@@ -279,6 +299,19 @@ class DeptFirstBootWait(_Base):
         self.assertIn("시작 락을 다른 산 데몬이 쥐고 있다", out, "승자 대기 안내 줄이 없다\n%s" % out[-600:])
         self.assertEqual(r.returncode, 0, out[-600:])
         self.assertGreaterEqual(took, 1.5, "전제: 승자 응답(2초 뒤) 전에 끝났다 — 대기 경로를 안 탔다(%.1f)" % took)
+
+    def test_failed_relaunch_keeps_the_existing_registration(self):
+        """sweep-pack C2(2026-12-24): 쓰던 부서를 다시 켜다 실패하면 전부터 있던 등록(이름 · 폴더 · 계정)까지 지웠다."""
+        before = {"socket": "s", "pack_dir": "p", "role": "dept-master", "display_name": "설교준비부",
+                  "cwd": self.t, "mission_key": "c0a1b2"}
+        with open(self.env["CYS_DEPTS_JSON"], "w") as f:
+            json.dump({"depts": {"probe": before}}, f)
+        r, _ = self._launch("die")
+        self.assertIn("데몬 기동 실패", r.stdout + r.stderr, "전제: 기동 실패 분기에 닿지 않았다")
+        with open(self.env["CYS_DEPTS_JSON"]) as f:
+            now = json.load(f)["depts"].get("probe") or {}
+        for k in ("display_name", "cwd", "mission_key"):
+            self.assertEqual(before[k], now.get(k), "다시 켜기 실패가 등록을 지웠다: %r" % now)
 
     def test_lock_naming_a_dead_pid_still_fails_fast(self):
         """락에 적힌 pid 가 죽었으면 승자가 아니다 — 지금처럼 「기동 중 종료」 조기 실패(정지 예산 기본 30초를 기다리지 않는다)."""

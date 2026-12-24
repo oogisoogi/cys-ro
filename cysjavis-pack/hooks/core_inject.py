@@ -11,6 +11,7 @@
               각성 헤더 → CORE 나머지(해시 불일치·CORE 부재면 원문 절) → 부트 브리지 → 원문 절 목차
   background  훅 ②'(inject-background.sh) — (복원 source) §11 원문 → §9 원문 → soul → 메모리 색인 →
               로컬 오버레이
+  cap         훅 inject-context.sh 의 출력(stdin)이 HARD 를 넘을 때만 작업기억 본문을 줄여 맞춘다(sweep-pack A1)
   verify      CORE 해시 대조만(preflight 용 · JSON)
   event       PreToolUse(Bash) 사건 훅 ⓓ(directive-event-inject.sh · T3) — stdin 훅 JSON · 트리거 사전
               EVENT_TRIGGERS 일치 시 절 원문을 additionalContext 로(세션당 절별 1회 · 총량 24,000자) ·
@@ -1062,6 +1063,36 @@ def cmd_event(a):
     return 0
 
 
+def cut_chars(text, cap):
+    """cap 글자 안쪽 — 뒤 절반에 줄바꿈이 있으면 거기까지, 없으면(아주 긴 한 줄) 글자에서 자른다."""
+    if ulen(text) <= cap:
+        return text
+    t = text[:cap]
+    while ulen(t) > cap:
+        t = t[:-(ulen(t) - cap)]
+    i = t.rfind("\n")
+    return t[:i] if i > len(t) // 2 else t
+
+
+def cmd_cap(a):
+    """stdin = 훅 출력 전체 · 작업기억 본문은 \\x01 두 개로 감싸여 온다. 합계 ≤ HARD 면 표식만 떼고 그대로 낸다.
+    넘으면 본문만 줄인다 — 「다음 액션」 절을 먼저 지키고 나머지는 앞에서부터 싣는다. 표식이 없으면 실패(훅이 원문으로 폴백)."""
+    pre, body, post = sys.stdin.buffer.read().decode("utf-8", "replace").split("\x01")
+    if ulen(pre) + ulen(body) + ulen(post) > HARD:
+        note = ("⚠ 작업기억이 훅 출력 상한(%d자)에 안 들어가 일부만 실었다(전체 %d자) — 이어서 일하기 전에 전문을 읽어라: cat %s\n"
+                % (HARD, ulen(body), a.state))
+        room = max(0, HARD - ulen(pre) - ulen(post) - ulen(note) - 1)
+        secs = re.split(r"(?m)^(?=## )", body)
+        nxt = "".join(s for s in secs if s.startswith("## ") and "다음 액션" in s.split("\n", 1)[0])
+        rest = "".join(s for s in secs if not (s.startswith("## ") and "다음 액션" in s.split("\n", 1)[0]))
+        nxt = cut_chars(nxt, max(room // 2, room - ulen(rest) - 2)).strip("\n")
+        nxt = nxt + "\n" if nxt else ""
+        rest = cut_chars(rest, max(0, room - ulen(nxt) - 1)).strip("\n")
+        body = note + (rest + "\n" if rest else "") + nxt
+    sys.stdout.buffer.write((pre + body + post).encode("utf-8"))
+    return 0
+
+
 def main(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="core_inject.py")
@@ -1080,6 +1111,8 @@ def main(argv):
     b.add_argument("--report")
     v = sp.add_parser("verify")
     v.add_argument("--directive", required=True)
+    c = sp.add_parser("cap")
+    c.add_argument("--state", required=True)
     e = sp.add_parser("event")
     e.add_argument("--directive", required=True)
     e.add_argument("--state-dir", default=os.environ.get("CYS_STATE_DIR")
@@ -1089,7 +1122,7 @@ def main(argv):
     a.role_notice = os.environ.get("CYS_CI_ROLE_NOTICE", "")
     a.bridge = os.environ.get("CYS_CI_BRIDGE", "")
     return {"session": cmd_session, "background": cmd_background, "verify": cmd_verify,
-            "event": cmd_event}[a.cmd](a)
+            "event": cmd_event, "cap": cmd_cap}[a.cmd](a)
 
 
 if __name__ == "__main__":

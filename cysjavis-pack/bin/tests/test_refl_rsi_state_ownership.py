@@ -400,6 +400,123 @@ try:
     check("8i 그 진행이 실제로 기록됐다",
           len(read_json(sp8)["rounds"]["T8"].get("progress") or []) == 1,
           json.dumps(read_json(sp8)["rounds"]["T8"])[:200])
+
+    # ── 9. sweep-pack P4(2026-12-24): 되돌리기가 커밋 안 한 일을 백업 없이 지웠다 ──
+    import contextlib
+    import io
+    import subprocess
+
+    def _g(repo, *args):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args), cwd=repo,
+                           capture_output=True, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+
+    def _repo():
+        """기준점 c1(a.txt·b.txt) → c2(b.txt 를 추적에서 뺌) · 파일 이름은 한글."""
+        repo = tempfile.mkdtemp(dir=_ROOT)
+        _g(repo, "init", "-q")
+        _g(repo, "config", "user.name", "t")
+        _g(repo, "config", "user.email", "t@example.com")
+        for n in ("원고.txt", "메모.txt"):
+            with open(os.path.join(repo, n), "w", encoding="utf-8") as f:
+                f.write("옛 내용\n")
+        _g(repo, "add", "-A")
+        _g(repo, "commit", "-qm", "c1")
+        ckpt = _g(repo, "rev-parse", "HEAD")[1]
+        with open(os.path.join(repo, "더함.txt"), "w", encoding="utf-8") as f:
+            f.write("c2\n")
+        _g(repo, "add", "-A")
+        _g(repo, "commit", "-qm", "c2")
+        return repo, ckpt
+
+    def _rollback(repo, ckpt, force, git=None):
+        """(rc 또는 예외 이름, 화면 글) — 실제 cmd_rollback 을 그 저장소에서 돌린다."""
+        old = (os.getcwd(), os.environ.get("CYS_ROUND_DIR"), R._git)
+        os.environ["CYS_ROUND_DIR"] = tempfile.mkdtemp(dir=_ROOT)
+        write_json(os.path.join(os.environ["CYS_ROUND_DIR"], "rsi", "state.json"),
+                   {"rounds": {"T9": {"checkpoint_sha": ckpt}}, "current_round": "T9"})
+        buf = io.StringIO()
+        os.chdir(repo)
+        if git:
+            R._git = git
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = R.cmd_rollback(argparse.Namespace(round="T9", execute=True, force=force))
+        except Exception as e:                       # noqa: BLE001 — 멈춘 것으로 센다(지웠는지는 아래가 본다)
+            rc = type(e).__name__
+        finally:
+            os.chdir(old[0])
+            R._git = old[2]
+            if old[1] is None:
+                os.environ.pop("CYS_ROUND_DIR", None)
+            else:
+                os.environ["CYS_ROUND_DIR"] = old[1]
+        return rc, buf.getvalue()
+
+    def _text(repo, n="원고.txt"):
+        with open(os.path.join(repo, n), encoding="utf-8") as f:
+            return f.read()
+
+    def _edit(repo, n="원고.txt"):
+        with open(os.path.join(repo, n), "w", encoding="utf-8") as f:
+            f.write("오늘 쓴 글\n")
+
+    repo, ckpt = _repo()
+    _edit(repo)
+    real_git = R._git
+    rc9, _ = _rollback(repo, ckpt, False,
+                       lambda a, **k: (128, "") if a[0] == "status" else real_git(a, **k))
+    check("9a git status 가 실패하면 멈추고 지우지 않는다", rc9 != 0 and _text(repo) == "오늘 쓴 글\n", str(rc9))
+    repo, ckpt = _repo()
+    _edit(repo)
+    rc9, _ = _rollback(repo, ckpt, True,
+                       lambda a, **k: (128, "") if a[0] == "status" else real_git(a, **k))
+    check("9b --force 여도 상태를 못 읽으면 멈춘다", rc9 != 0 and _text(repo) == "오늘 쓴 글\n", str(rc9))
+
+    repo, ckpt = _repo()
+    _edit(repo)
+    rc9, out9 = _rollback(repo, ckpt, True,
+                          lambda a, **k: (1, "") if a[0] == "stash" else real_git(a, **k))
+    check("9c 사본을 못 남기면 멈춘다", rc9 != 0 and _text(repo) == "오늘 쓴 글\n", str(rc9))
+
+    repo, ckpt = _repo()
+    _edit(repo)
+    rc9, out9 = _rollback(repo, ckpt, True)
+    ref = next((w for w in out9.split() if w.startswith("refs/rsi/wip/")), "")
+    check("9d 되돌리기는 되고 사본 자리를 알린다", rc9 == 0 and _text(repo) == "옛 내용\n" and bool(ref), out9[-400:])
+    if ref:
+        _g(repo, "stash", "apply", ref)
+    check("9e 알린 자리에서 오늘 쓴 글이 되살아난다", _text(repo) == "오늘 쓴 글\n")
+
+    repo, ckpt = _repo()
+    _g(repo, "rm", "-q", "--cached", "메모.txt")
+    _g(repo, "commit", "-qm", "c3 추적에서 뺌")
+    _edit(repo, "메모.txt")                          # git status(추적만)에는 안 보인다
+    rc9, out9 = _rollback(repo, ckpt, False)
+    check("9f 추적에서 뺀 파일을 옛 내용으로 덮지 않고 멈춘다",
+          rc9 != 0 and _text(repo, "메모.txt") == "오늘 쓴 글\n" and "메모.txt" in out9, "rc=%s %s" % (rc9, out9[-300:]))
+
+    # 독립 검증 큼 3: 이름이 글자까지 같지 않아도 reset 이 말없이 지우는 자리 셋(기준점의 것 → 지금 디스크의 추적 안 하는 것)
+    for label, old, new in (("파일 자리에 폴더", "자료", "자료/오늘.txt"), ("폴더 자리에 파일", "묶음/옛글.txt", "묶음"),
+                            ("대소문자만 다름", "note.txt", "NOTE.TXT")):
+        repo = _repo()[0]
+        os.makedirs(os.path.dirname(os.path.join(repo, old)), exist_ok=True)
+        _edit(repo, old)
+        _g(repo, "add", "-A")
+        _g(repo, "commit", "-qm", "기준점")
+        ckpt = _g(repo, "rev-parse", "HEAD")[1]
+        _g(repo, "rm", "-rq", old.split("/")[0])
+        _g(repo, "commit", "-qm", "지움")
+        os.makedirs(os.path.dirname(os.path.join(repo, new)), exist_ok=True)
+        with open(os.path.join(repo, new), "w", encoding="utf-8") as f:
+            f.write("추적 안 하는 새 글\n")
+        rc9, out9 = _rollback(repo, ckpt, False)
+        kept = os.path.isfile(os.path.join(repo, new)) and _text(repo, new) == "추적 안 하는 새 글\n"
+        check("9h %s: 멈추고 이름을 알린다" % label, rc9 == 3 and kept and new in out9, "rc=%s 남음=%s" % (rc9, kept))
+
+    repo, ckpt = _repo()
+    rc9, out9 = _rollback(repo, ckpt, False)
+    check("9g 깨끗하면 종전대로 되돌린다", rc9 == 0 and not os.path.exists(os.path.join(repo, "더함.txt")), out9[-300:])
 finally:
     shutil.rmtree(_ROOT, ignore_errors=True)
 

@@ -52,7 +52,7 @@ const CYS_BASE_EXACT: [&str; 31] = [
 
 /// ~/.cys 직하에서 격리하는 정확 이름(2차) — 배열 상수 길이 고정을 피하려 분리하지 않고
 /// 접두로 못 잡는 단건들을 이어 담는다.
-const CYS_BASE_EXACT2: [&str; 17] = [
+const CYS_BASE_EXACT2: [&str; 18] = [
     // ★(0.14.31 · 독립 재유도) TTL 승인 전용 저장소와 두 저장소의 **원자적 쓰기 잔재**.
     //   0.14.31 이 `expires_at` 레코드를 `approvals-ttl.json` 으로 분리했는데 인벤토리는
     //   `approvals.json` 하나였다 → 초기화 뒤에도 미만료 승인이 남는다(시크릿을 env 로 고정한
@@ -74,6 +74,8 @@ const CYS_BASE_EXACT2: [&str; 17] = [
     // 진단의 **사용 흔적**이다(src-tauri/src/feedback.rs). 비밀이 찍힌 화면일 수 있어, 남기면
     // "완전 초기화"를 한 사용자에게 스크린샷이 그대로 남는다. transfers 와 같은 등급.
     "feedback",
+    // 아직 보내지 못한 의견과 초안의 첨부도 완전 초기화 뒤에 남지 않게 한다.
+    "feedback-outbox",
     // ★(R2F-DM · 성찰 2회차 A3 m2 · 0.14.43 J2) 인앱 업데이트 **시도 기록** — 업데이트가 설치기를 띄우기 직전에 쓰고 다시 뜬 앱의 `update_attempt_report` 가 한 번 읽어 판정한다
     //   (`src-tauri/src/main.rs update_attempt_path`). 이 이름이 빠지면 완전 초기화 뒤에도 기록이 남아, 설치기가 뜬 뒤 실패했고 아직 판정 전인 구간에 초기화한 사람의 다음 기동이
     //   '업데이트가 설치되지 않았습니다' 를 낼 수 있다. `.pending-restore`·`.last-app-version`·`.gui-onboarded` 와 같은 등급(앱 마커) — 업데이트 이력을 지우는 것은 초기화의 뜻이다.
@@ -2946,6 +2948,20 @@ mod tests {
     }
 
     #[test]
+    fn plan_quarantines_feedback_outbox_with_attachment() {
+        assert!(include_str!("../src-tauri/src/feedback.rs").contains(r#"cys::home_dir().join(".cys/feedback-outbox")"#));
+        let td = test_home("plan-feedback-outbox");
+        let r = fake_roots(&td);
+        mk(&r.temp);
+        let outbox = r.cys_base.join("feedback-outbox");
+        touch(&outbox.join("draft/screen.png"), "png");
+        let plan = build_plan(&r, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        let _ = std::fs::remove_dir_all(&td);
+        assert!(plan.quarantine.iter().any(|i| i.path == outbox));
+        assert!(!plan.keep.iter().any(|i| i.path == outbox));
+    }
+
+    #[test]
     fn plan_quarantines_known_state_and_keeps_owner_files() {
         let td = test_home("plan-known");
         let r = seed_practice_tree(&td);
@@ -4614,7 +4630,7 @@ mod r2f_dm_factory_reset {
     /// 이름을 더하고도 형을 안 고치면 컴파일이 깨지지만, 형을 고쳐 맞추면서 **내용 단언**을 잊는 일을 이 검체가 막는다(길이 11·24·9).
     #[test]
     fn r2f_dm_factory_reset_inventory_lists_carry_the_new_persistent_files() {
-        assert_eq!(CYS_BASE_EXACT2.len(), 17, "~/.cys 직하 정확 이름 목록(2차)의 길이");
+        assert_eq!(CYS_BASE_EXACT2.len(), 18, "~/.cys 직하 정확 이름 목록(2차)의 길이");
         assert!(CYS_BASE_EXACT2.contains(&crate::pack::UPGRADE_CHECK_FILE) && WIN_STATE_EXACT.contains(&"upgrade-check.log"), "판을 올린 뒤 연결 점검의 표지·출력이 기본 격리 목록에 없다");
         assert!(CYS_BASE_EXACT2.contains(&crate::update::win_task::KEPT_RUN_LEVEL), "윈도우 cysd 작업의 권한 기록이 기본 격리 목록에 없다 — 초기화 뒤 새 설치가 옛 권한으로 등록된다");
         assert!(CYS_BASE_EXACT2.contains(&crate::agy_door::DOOR_FILE), "agy 좌석 문이 기본 격리 목록에 없다 — 초기화 뒤에도 문이 열린 채 남는다");

@@ -33,7 +33,7 @@ const APP_ONLY_KINDS: readonly string[] = ["ceo-promote-request"];
 /** 그 좌석의 화면이 사람 답을 기다리는 종류. */
 const WINDOW_KINDS: readonly string[] = ["approval", "first_run_gate"];
 
-/** 데몬의 복원 알림 제목(src/bin/cysd/main.rs RESTORE_NOTICE_TITLE 과 같은 글자) — 창 번호를 싣는 다른 error 알림과 가른다. */
+/** 데몬의 복원 알림 제목(src/bin/cysd/main.rs RESTORE_NOTICE_TITLE 과 같은 글자) — 창 번호를 싣는 다른 error 알림과 가른다. 뒤에 말이 더 붙은 것(「 · 여러 창」)은 마스터 말고도 할 일이 남은 글이다. */
 const RESTORE_NOTICE_TITLE = "자동 복원 확인 필요";
 
 /** 마스터 관측 = 대화 화면과 같은 재료 + 「좌석은 있는데 생존이 모름」 이 이어진 시작(없으면 null). */
@@ -88,7 +88,7 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   if (i.kind === "error" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && (masterGone(stall) || (!hq && lead !== null && masterGone(lead)))) return "master_silent";
   const own = hq ? stall.masterSid : leadSid(lead);
   // 복원이 보류된 자리가 마스터 자신이면(데몬이 그 창 번호를 싣는다) 깨울 쪽이 없다 → 살아 있다고 보여도 띄우고, 그 창에서 대화가 켜지면 내린다.
-  if (i.kind === "error" && i.title === RESTORE_NOTICE_TITLE && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && typeof i.surface_id === "number" && (i.surface_id === own || (!hq && own === null)) && !(hq ? stall : lead)?.masterRegistered) return "master_window";
+  if (i.kind === "error" && i.title?.startsWith(RESTORE_NOTICE_TITLE) && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && typeof i.surface_id === "number" && (i.surface_id === own || (!hq && own === null)) && !(i.title === RESTORE_NOTICE_TITLE && (hq ? stall : lead)?.masterRegistered)) return "master_window";
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   const isWindow = WINDOW_KINDS.includes(i.kind);
   if (isWindow && typeof own === "number" && i.surface_id === own) return "master_window";

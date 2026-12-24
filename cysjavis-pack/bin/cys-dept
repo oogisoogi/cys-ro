@@ -3129,6 +3129,8 @@ down_dept(){
   # ★NO_AUTOSTART(감사 2026-07-10): 죽은 부서 down 시 identify가 cysd를 되살려 그걸 kill하던 낭비 spawn 제거
   # — 실패 시 pid 빈값이면 아래가 kill을 건너뛰고 rm+reg_remove로 진행(종국 상태 동일).
   pid=$(CYS_NO_AUTOSTART=1 CYS_SOCKET="$sock" "$CYS" identify 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin).get('daemon_pid',''))" 2>/dev/null || true)
+  # 잔재 정리면 울타리를 한 번 더 본다 — 엔진은 등록된 뒤에만 켜지므로, 방금 답한 것이 같은 번호로 새로 생긴 부서의 엔진이면 여기서 걸린다.
+  if [ "${CYS_DEPT_EXPECT_ABSENT:-}" = 1 ]; then reg_fence_close "$name" "$(self_os_pid)" || exit $?; fi
   # orphan 방지(오너 ③): kill 후 데몬 사망 확인·잔존 시 SIGKILL(down이 데몬 살린 채 reg_remove→orphan 재발 차단).
   if [ -n "${pid:-}" ]; then
     graceful_kill "$pid"

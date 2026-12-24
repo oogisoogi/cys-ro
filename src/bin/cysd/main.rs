@@ -2828,35 +2828,45 @@ fn loop_auto_restore(
 struct RestoreNotices {
     seen: std::collections::HashSet<String>,
     pending: Option<String>,
+    /// `pending` 이 자리마다의 할 일을 말하는가.
+    seats: bool,
 }
 
 fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last: Option<i32>, notice_run: &str, notices: &mut RestoreNotices) {
     if !notices.seen.insert(notice_run.to_owned()) { return; }
-    if let Some(id) = notices.pending.take() {
-        daemon.resolve_feed_item(&id, "stale-cleared");
-    }
-    if last == Some(0) { return; }
     #[derive(serde::Deserialize)]
     struct Journal { feed_held: (String, Vec<HeldSeat>) }
     let held = (last == Some(1)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
         .and_then(Result::ok).and_then(|data| serde_json::from_slice::<Journal>(&data).ok())
         .map(|j| j.feed_held).filter(|(id, _)| id == notice_run).map(|(_, rows)| rows).unwrap_or_default();
+    // 마지막 한 번이 시작도 못 했으면(실행 실패 · 명부 판독 실패) 앞 회차가 말한 자리별 할 일이 아직 맞다 — 덜 말하는 글로 바꾸지 않는다.
+    if last != Some(0) && held.is_empty() && notices.seats && notices.pending.is_some() { return; }
+    if let Some(id) = notices.pending.take() {
+        daemon.resolve_feed_item(&id, "stale-cleared");
+    }
+    if last == Some(0) { return; }
+    notices.seats = !held.is_empty();
     // 사람에게는 화면 제목의 번호를, 총괄에게는 명령에 쓸 주소까지 준다. 이미 없는 창이면 주소의 번호 그대로.
     let shown = |sid: u64| daemon.get_surface(sid).and_then(|s| s.display_no).map_or(sid, u64::from);
     let seen: Vec<HeldSeat> = held.iter().map(|(role, seat, why)| (role.clone(), seat.map(shown), why.clone())).collect();
-    if let Some(body) = restore_final_notice(last, &roles_not_back(daemon), &seen) {
-        // 총괄 자신의 창이 보류됐으면 깨울 쪽이 없다 — 그 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
-        let own = held.iter().find(|h| h.0 == "master").and_then(|_| daemon.roles.lock().unwrap().get("master").copied());
-        notices.pending = Some(daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, own));
-    }
-    if !held.is_empty() && !held.iter().any(|h| h.0 == "master") {
+    let own_held = held.iter().any(|h| h.0 == "master");
+    let others = held.iter().any(|h| h.0 != "master");
+    let mut told = false;
+    if others && !own_held {
         let seats = held.iter().map(|(role, seat, reason)| {
             let number = seat.map_or_else(|| "번호 미상".to_owned(), |n| format!("{}번(surface:{n})", shown(n)));
             let why = held_guidance(reason).map_or("까닭 미상", |g| g.0);
             format!("{number} {} 창({why})", restore_label(role))
         }).collect::<Vec<_>>().join(" · ");
         let text = format!("복원 보류({notice_run}) — {seats}\n이미 돌아왔으면 할 것이 없습니다.\n먼저 해당 창의 화면과 다른 창이 같은 대화를 쓰는지 확인하세요.\n프로그램이나 계정을 어림으로 띄우지 않는다\n그래도 모르면 쓰는 분께 한 문장만 여쭤보세요. “이 창에서 원래 어떤 프로그램을 쓰셨나요?”");
-        governance::wake_restore_master(daemon, &held, notice_run, &text);
+        told = governance::wake_restore_master(daemon, &held, notice_run, &text);
+    }
+    if let Some(body) = restore_final_notice(last, &roles_not_back(daemon), &seen) {
+        // 총괄 자신의 창이 보류됐거나 총괄에게 못 실었으면 맡을 쪽이 없다 — 총괄의 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
+        // 다른 창의 할 일도 든 글은 총괄이 돌아와도 남아야 하므로 제목으로 가른다.
+        let own = (own_held || (others && !told)).then(|| daemon.roles.lock().unwrap().get("master").copied()).flatten();
+        let title = if own.is_some() && others { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
+        notices.pending = Some(daemon.push_feed_notification("error", title, &body, own));
     }
 }
 
@@ -2904,6 +2914,7 @@ fn probe_cys_version(cys: &std::path::Path, env: &[(String, String)], wait: std:
 /// 앞선 데몬의 복원을 기다리는 상한 — 멈춘 phoenix 가 이 데몬의 복원을 영영 막지 않게 한다. rotate 의 최대 대기(`HOLD_MAX_SECS`)보다 길어야 rotate 기한이 먼저 끝나 ⑤ 생략이 유지된다(794 r4).
 const FOREIGN_RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(960);
 const RESTORE_NOTICE_TITLE: &str = "자동 복원 확인 필요";
+const RESTORE_NOTICE_MANY_TITLE: &str = "자동 복원 확인 필요 · 여러 창";
 
 /// `held` 가 풀리기를 기다린다 — 풀리면 true · 상한까지 잡혀 있으면 false.
 fn wait_restore_run_free(held: impl Fn() -> bool, cap: std::time::Duration, poll: std::time::Duration) -> bool {
@@ -6448,6 +6459,8 @@ mod auto_restore_tests {
             r#"{"feed_held":["extra",[["worker",7,"agent_unknown"]]]}"#).unwrap();
         let extra = finish(Some(1), "extra").unwrap();
         assert!(!daemon.feed_item_pending(&first));
+        assert_eq!(finish(None, "spawn-failed").as_deref(), Some(extra.as_str()), "덜 말하는 글이 자리별 할 일을 밀어냈다");
+        assert!(daemon.feed_item_pending(&extra));
         assert!(daemon.feed_item_pending(&other));
         assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.request_id == extra && i.body.contains("7번")));
         assert_eq!(finish(Some(0), "ok"), None);
@@ -6487,6 +6500,10 @@ mod auto_restore_tests {
         master.pending_queue.lock().unwrap().clear();
         finish("self", &serde_json::json!([["worker",7,"agent_unknown"],["master",null,"writer_live"]]));
         assert_eq!(pending_seat(), [Some(master.id)], "총괄 자신의 보류");
+        let title = || daemon.feed_items.lock().unwrap().iter().rfind(|i| i.kind == "error" && i.status == "pending").map(|i| i.title.clone());
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_MANY_TITLE), "작업 창의 할 일은 총괄이 돌아와도 남는다");
+        finish("only-self", &serde_json::json!([["master",null,"writer_live"]]));
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_TITLE));
         daemon.roles.lock().unwrap().remove("master");
         finish("absent", &held);
         assert_eq!(count(), 0);
@@ -6512,6 +6529,7 @@ mod auto_restore_tests {
         }
         finish("full", &held);
         assert_eq!(count(), 100);
+        assert!(pending_seat().contains(&Some(master.id)), "못 실었으면 사람에게");
         assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.kind == "error" && i.status == "pending" && i.body.contains("7번")));
         let mut child = master.child.lock().unwrap();
         let _ = child.kill();

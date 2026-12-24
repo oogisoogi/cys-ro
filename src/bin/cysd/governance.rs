@@ -2999,9 +2999,10 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
     enqueue_master_wakeup_keyed(daemon, detected_sid, "", text)
 }
 
-pub(crate) fn wake_restore_master(daemon: &Arc<Daemon>, held: &[crate::HeldSeat], notice_run: &str, text: &str) {
-    if held.iter().any(|h| h.1.is_some_and(|sid| seat_is_the_master(daemon, sid))) { return; }
-    enqueue_master_wakeup_keyed(daemon, held.iter().find_map(|h| h.1).unwrap_or(0), notice_run, text);
+/// 실었거나 같은 글이 이미 서 있으면 true.
+pub(crate) fn wake_restore_master(daemon: &Arc<Daemon>, held: &[crate::HeldSeat], notice_run: &str, text: &str) -> bool {
+    if held.iter().any(|h| h.1.is_some_and(|sid| seat_is_the_master(daemon, sid))) { return false; }
+    matches!(enqueue_master_wakeup_keyed(daemon, held.iter().find_map(|h| h.1).unwrap_or(0), notice_run, text), MasterWoken::Loaded | MasterWoken::Duplicate)
 }
 
 /// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.

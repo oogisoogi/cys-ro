@@ -4319,7 +4319,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             # 앞 줄 실패 뒤 같은 역할의 다음 줄이 기동된 경우만 다시 본다. stderr 의 rc 줄은 앞 실패의 사본이다.
             _retry_seats = {}
             for _r in _failed_now:
-                _last = next((x for x in reversed(_lines.get(_r, [])) if x.startswith("· ")), "")
+                # 지시문 줄은 기동 줄 뒤에 따로 나온다(cys.rs run_restore 끝) — 기동 결과가 아니다.
+                _last = next((x for x in reversed(_lines.get(_r, []))
+                              if x.startswith("· ") and not x.startswith("· %s: 지시문 " % _r)), "")
                 _msg, _, _seat = _last.rpartition("(")
                 if _msg in ("· %s: %s" % (_r, RESTORE_LAUNCH_RETURNED_MARK), "· %s: %s" % (_r, RESTORE_FRESH_LAUNCH_MARK)):
                     _retry_seats[_r] = _seat.rstrip(")")

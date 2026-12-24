@@ -48,10 +48,15 @@ class Roster(unittest.TestCase):
         src = Path(poison.PH).read_text(encoding="utf-8")
         live = dict(poison.EMPTY_SEAT, agent_alive=True, seat="occupied")
         retry = poison.FAIL_LINE + "\n" + "x" * 850 + "\n" + poison.RETURNED
+        # 실제 `cys restore` 는 기동 줄 뒤에 요약과 지시문 줄을 더 낸다(cys.rs run_restore 끝).
+        full = retry + "\nrestore 완료: 재기동 1 · 실패 1\n· master: 지시문 입력 완료"
         with tempfile.TemporaryDirectory() as d:
             for out, want in ((poison.FAIL_OUT, (4, 1)), (retry + "\n" + poison.FAIL_LINE, (4, 1)),
                               (retry.replace("surface:7", "surface:8"), (4, 1)),
-                              (retry, (1, 0))):
+                              (full.replace("surface:7", "surface:8"), (4, 1)),
+                              (retry + "\n· master: 기동 결과 미확정 surface:7", (4, 1)),
+                              (retry, (1, 0)), (full, (1, 0)),
+                              (full.replace("입력 완료", "결과 미확정 surface:7"), (1, 0))):
                 with self.subTest(want=want):
                     self.assertEqual(poison.scenario(src, d, "again", out, [live])[:2], want)
 

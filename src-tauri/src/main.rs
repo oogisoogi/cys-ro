@@ -9221,7 +9221,13 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     .await
     .unwrap_or(Some("도구 묶음이 바뀌었는지 확인하지 못했습니다. 잠시 뒤 ↻ 재시작을 눌러 주세요."));
     // 결과 표시 전용. 답이 없으면 모르는 값으로 두고 교대 순서는 바꾸지 않는다.
-    let after = identify_within(&default_socket(), DAEMON_ANSWER_DEADLINE).await.unwrap_or(Value::Null);
+    let after = identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE).await.unwrap_or(Value::Null);
+    if pack_note.is_none() {
+        // 이번에 반영됐다 — 앱을 켤 때 쌓아 둔 실패 안내를 화면이 다시 당겨 가지 않게 한다.
+        if let Ok(mut v) = ONBOARD_NOTICES.lock() {
+            v.retain(|(k, _)| *k != "pack-apply");
+        }
+    }
     Ok(json!({
         "old_pid": old_pid, "daemon_pid": after["daemon_pid"],
         // 정지 앞의 물음에 답이 없어 번호를 못 쟀어도, 지금 답한 엔진이 이 교대보다 먼저 켜졌으면 그대로인 것이다.
@@ -10957,7 +10963,7 @@ mod tests {
         let rotate = wu_code(wu_seg("async fn rotate_daemon("));
         let before = rotate.find("let old_pid = stop_running_daemon().await;").unwrap();
         let ready = rotate.find("ensure_daemon().await?").unwrap();
-        let after = rotate.find("identify_within(&default_socket(), DAEMON_ANSWER_DEADLINE)").unwrap();
+        let after = rotate.find("identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE)").unwrap();
         assert!(rotate.find("let began = ").unwrap() < before && before < ready && ready < after);
         for field in [r#""old_pid": old_pid"#, r#""daemon_pid": after["daemon_pid"]"#, r#""kept": after["started_at"].as_f64().is_some_and(|at| at < began)"#, r#""version": after["version"]"#, r#""app_version": app_version()"#] {
             assert!(rotate[after..].contains(field), "{field}");

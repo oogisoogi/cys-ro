@@ -24,7 +24,7 @@ async function rotate(replies: Array<{ restore_ok?: boolean; restore_note?: stri
     restartResultText,
   };
   const manual = new Function(...Object.keys(deps), `
-    let rotatingDaemon = false, purgingDept = false, factoryResetting = false, resetCompleted = false;
+    let rotatingDaemon = false, purgingDept = false, factoryResetting = false, resetCompleted = false, verSkewBadge = null;
     ${js}
     return manualRotateSkewed;
   `)(...Object.values(deps));

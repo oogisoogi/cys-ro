@@ -8818,6 +8818,8 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
   stickyToast("rotate-daemon", "feed", "↻ 엔진 교대", `대화 저장을 요청하고 엔진을 앱 v${appVer}에 맞추는 중입니다.`);
   const restoreNotes: string[] = [];
   const completed: string[] = [];
+  let mainLeft = heldMain; // 배지를 다시 눌렀을 때 끝난 곳을 또 교대하지 않게 남은 곳만 센다
+  const deptsLeft = [...heldDepts];
   const remaining = heldDepts.map(d => d.display || d.name.replace(/^dept-(\d+)$/, "부서 $1"));
   if (heldMain) remaining.unshift("본부");
   const notes: string[] = [];
@@ -8828,7 +8830,10 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
       remaining.shift();
       engineNote = result.engineNote;
       if (engineNote) notes.push(engineNote);
-      else completed.push("본부");
+      else {
+        completed.push("본부");
+        mainLeft = false;
+      }
       if (result.packNote) notes.push(result.packNote);
     }
     // 경미2: rotate_dept_daemon이 반환하는 restore_ok=false(교대 후 부서 노드 복원 실패)를 삼키지 않고 승격.
@@ -8837,6 +8842,7 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
       if (!(await rotateDeptAndCheckRestore(d.name, false, restoreNotes)) && restoreNotes.length === before)
         restoreNotes.push(`${remaining[0]} 창을 확인하고 비어 있으면 ↻ 재시작을 눌러 주세요.`);
       completed.push(remaining.shift()!);
+      deptsLeft.shift();
     }
     dismissToast("rotate-daemon");
     if (!engineNote) clearSkewBadge();
@@ -8855,6 +8861,7 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
     ].filter(Boolean).join(" ");
     toast("health", "엔진 교대 실패", detail, undefined, String(e));
   } finally {
+    if (verSkewBadge) verSkewBadge.onclick = () => void manualRotateSkewed(appVer, mainLeft, deptsLeft);
     rotatingDaemon = false;
   }
 }

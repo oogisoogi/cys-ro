@@ -35,6 +35,14 @@ if [ "$1" = hooks-prune ]; then
 fi
 [ "$1" != identify ]
 """)
+        if when == "identify":  # 첫 울타리와 엔진 종료 사이에 같은 번호의 새 부서가 켜졌다
+            fake = Path(self.env["HOME"], ".local/bin/cys")
+            fake.write_text("""#!/bin/sh
+if [ "$1" = identify ]; then
+    echo '{"depts":{"dept-2":{"gen":"new"}}}' > "$CYS_DEPTS_JSON"
+    echo "{\\"daemon_pid\\": $NEW_ENGINE}"
+fi
+""")
         wrapper = self.reg.parent / "down"
         wrapper.write_text("""#!/bin/sh
 reuse() { echo '{"depts":{"dept-2":{"gen":"new"}}}' > "$CYS_DEPTS_JSON"; }
@@ -58,6 +66,16 @@ if [ "$WHEN" = after ]; then reuse; fi
 
     def test_after(self):
         self.assertIn(["down", 0], self.race("after"))
+
+    def test_new_engine_is_not_stopped(self):
+        engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self.env["NEW_ENGINE"] = str(engine.pid)
+            self.assertEqual(self.race("identify"), [["down", 9]])
+            self.assertIsNone(engine.poll(), "새 부서의 엔진을 껐다")
+        finally:
+            engine.kill()
+            engine.wait()
 
     def test_before_remove(self):
         self.assertEqual(self.race("during"), [["down", 9]])

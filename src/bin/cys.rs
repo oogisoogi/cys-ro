@@ -28468,6 +28468,8 @@ fn recover_saved_pins<'a>(topo: &'a Value, role: &str, windows: bool) -> Result<
             .filter(|p| !p.trim().is_empty()).map(|p| pin_path_key(&p, windows));
         for row in rows.take_while(|e| recover_pin_session(e).is_none()) {
             let Some(agent) = row["agent"].as_str().filter(|a| !a.trim().is_empty()) else { continue };
+            // restore 도 계정을 믿을 수 없는 줄은 띄우지 않고 다음 줄로 간다.
+            if cys::restore_config_dir(row).is_err() { continue; }
             if pin["agent"].as_str() != Some(agent)
                 || cwd(row).is_some_and(|p| cwd(pin).as_ref() != Some(&p))
                 || profile(row).is_some_and(|p| profile(pin).as_ref() != Some(&p))
@@ -62302,6 +62304,12 @@ mod b360_tests {
             other[key] = value;
             assert!(matches!(verdict(other), RecoverPin::Held(why) if why.contains(SAVED_PIN_CONFLICT) && why.contains("확인")), "{key}");
         }
+        // 계정을 관측하기 전에 죽은 앞줄은 restore 도 버린다 — 폴더가 달라도 뒷줄을 잇는다.
+        let mut unobserved = blank.clone();
+        unobserved["cwd"] = json!(w.pack.dir);
+        unobserved[cys::CONFIG_DIR_AUTHORITY_KEY] = json!(cys::CONFIG_DIR_UNOBSERVED);
+        unobserved["seat_profile"] = Value::Null;
+        assert!(matches!(verdict(unobserved), RecoverPin::Resume { .. }));
         blank["claude_config_dir"] = Value::Null;
         assert!(matches!(verdict(blank), RecoverPin::Resume { .. }));
     }

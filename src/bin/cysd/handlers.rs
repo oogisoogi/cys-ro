@@ -28065,6 +28065,28 @@ mod tests {
         assert_eq!(bootcso_rows(&next), (old.clone(), old));
     }
 
+    /// ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · master#d11b0c7c): 앞 줄로 되돌린 좌석에는 그 대화의 승인 방식도 남는다 — 빠지면 묻던 좌석이 자동 승인으로 되살아난다.
+    #[test]
+    fn a_failed_relaunch_keeps_the_permission_mode() {
+        for daemon_died in [false, true] {
+            let mut d = isolated_daemon();
+            let old = json!({"role": "cso", "agent": "claude", "agent_bin": "claude", "cwd": "/w", "title": "69 · cso", "session_id": R3_A, "permission_mode": "default"});
+            let file = crate::state::state_dir(&d.socket_path).join("topology.json");
+            std::fs::write(file, json!({"entries": [old.clone()], "tombstones": []}).to_string()).unwrap();
+            let r = create_rpc(&d, json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+            if daemon_died {
+                d = Daemon::new(d.socket_path.clone());
+                crate::governance::settle_resuming_rows(&d);
+            } else {
+                crate::governance::close_surface(&d, r["result"]["surface_id"].as_u64().unwrap(), crate::governance::CloseCause::Reap).unwrap();
+            }
+            assert_eq!(bootcso_rows(&d), (old.clone(), old), "데몬이 꺼짐 = {daemon_died}");
+            let req = Request { id: json!(1), method: "system.topology".into(), params: json!({}) };
+            let Reply::Single(r) = dispatch(&d, req, None) else { panic!("단일 응답") };
+            assert_eq!(r["result"]["permission_modes"], json!({R3_A: "default"}), "데몬이 꺼짐 = {daemon_died}");
+        }
+    }
+
     /// 대조: 에이전트나 대화를 등록한 좌석 · launch-agent 가 아닌 좌석 · 사람이 닫은 좌석은 종전 그대로다.
     #[test]
     fn only_an_unregistered_launch_keeps_the_row() {

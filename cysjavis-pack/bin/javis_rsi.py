@@ -37,6 +37,7 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
@@ -1221,16 +1222,28 @@ def cmd_markers(a):
 
 
 def _untracked_overwritten(ckpt):
-    """기준점에는 있고 지금은 추적하지 않는데 디스크에 있는 파일 — reset --hard 가 옛 내용으로 덮는다(git status 에 안 보임).
-    읽지 못하면 None. 이름은 바이트로 견준다(한글 이름 · 윈도우 코드 페이지)."""
+    """지금 추적하지 않는데 디스크에 있고, 기준점의 파일이 그 자리에 놓이며 사라질 것들(git status 에 안 보임).
+    같은 이름뿐 아니라 파일 자리의 폴더 · 폴더 자리의 파일도 센다. 견줄 때는 대소문자와 한글 풀어쓰기(NFD)를 접는다
+    (맥 · 윈도우에서는 같은 자리다 · 구별하는 디스크에서는 더 멈추는 쪽). 읽지 못하면 None."""
     got = []
     for args in (["ls-tree", "-r", "-z", "--name-only", "--full-tree", ckpt],
                  ["ls-files", "-z", "--others", "--full-name", "--", ":/"]):
         r = subprocess.run(["git"] + args, stdin=subprocess.DEVNULL, capture_output=True, **NOWIN)
         if r.returncode != 0:
             return None
-        got.append(set(r.stdout.split(b"\0")) - {b""})
-    return sorted(n.decode("utf-8", "replace") for n in got[0] & got[1])
+        got.append([n.decode("utf-8", "replace") for n in r.stdout.split(b"\0") if n])
+
+    def key(name):
+        return unicodedata.normalize("NFC", name).casefold().rstrip("/")
+
+    def parents(k):
+        parts = k.split("/")
+        return ["/".join(parts[:n]) for n in range(1, len(parts))]
+
+    files = {key(n) for n in got[0]}
+    dirs = {p for k in files for p in parents(k)}
+    return sorted(n for n in got[1]
+                  if key(n) in files or key(n) in dirs or any(p in files for p in parents(key(n))))
 
 
 def cmd_rollback(a):

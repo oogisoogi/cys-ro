@@ -496,6 +496,24 @@ try:
     check("9f 추적에서 뺀 파일을 옛 내용으로 덮지 않고 멈춘다",
           rc9 != 0 and _text(repo, "메모.txt") == "오늘 쓴 글\n" and "메모.txt" in out9, "rc=%s %s" % (rc9, out9[-300:]))
 
+    # 독립 검증 큼 3: 이름이 글자까지 같지 않아도 reset 이 말없이 지우는 자리 셋(기준점의 것 → 지금 디스크의 추적 안 하는 것)
+    for label, old, new in (("파일 자리에 폴더", "자료", "자료/오늘.txt"), ("폴더 자리에 파일", "묶음/옛글.txt", "묶음"),
+                            ("대소문자만 다름", "note.txt", "NOTE.TXT")):
+        repo = _repo()[0]
+        os.makedirs(os.path.dirname(os.path.join(repo, old)), exist_ok=True)
+        _edit(repo, old)
+        _g(repo, "add", "-A")
+        _g(repo, "commit", "-qm", "기준점")
+        ckpt = _g(repo, "rev-parse", "HEAD")[1]
+        _g(repo, "rm", "-rq", old.split("/")[0])
+        _g(repo, "commit", "-qm", "지움")
+        os.makedirs(os.path.dirname(os.path.join(repo, new)), exist_ok=True)
+        with open(os.path.join(repo, new), "w", encoding="utf-8") as f:
+            f.write("추적 안 하는 새 글\n")
+        rc9, out9 = _rollback(repo, ckpt, False)
+        kept = os.path.isfile(os.path.join(repo, new)) and _text(repo, new) == "추적 안 하는 새 글\n"
+        check("9h %s: 멈추고 이름을 알린다" % label, rc9 == 3 and kept and new in out9, "rc=%s 남음=%s" % (rc9, kept))
+
     repo, ckpt = _repo()
     rc9, out9 = _rollback(repo, ckpt, False)
     check("9g 깨끗하면 종전대로 되돌린다", rc9 == 0 and not os.path.exists(os.path.join(repo, "더함.txt")), out9[-300:])

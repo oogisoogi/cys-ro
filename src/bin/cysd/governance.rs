@@ -3987,7 +3987,39 @@ fn generation_json(dir: &std::path::Path, name: &str) -> Option<Value> {
         }
         file
     };
+    #[cfg(windows)]
+    if name == "manifest.json" {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).ok()?;
+        return match std::str::from_utf8(&bytes) {
+            Ok(s) => serde_json::from_str(s).ok(),
+            Err(_) => serde_json::from_str(&legacy_manifest_text(&bytes)?).ok(),
+        };
+    }
     serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+/// 옛 Python 이 Windows 기본 인코딩으로 쓴 장부만 다시 해석한다. 경로에 대체 문자를 넣지 않는다.
+#[cfg(windows)]
+fn legacy_manifest_text(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, cap: i32) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    let len = i32::try_from(bytes.len()).ok()?;
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: 입력 바이트 수와 출력 u16 용량을 각각 len 으로 한정한다. 실패(0)는 채택하지 않는다.
+    let n = unsafe {
+        MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.as_ptr(), len, wide.as_mut_ptr(), len)
+    };
+    if n <= 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..n as usize]).ok()
 }
 
 /// 같은 자리를 다르게 적은 경로(맥의 한글 꼴 · 링크 · 윈도우의 긴 경로 머리)를 견주려고 실제 이름으로 푼다. 파일이 없으면 폴더만 푼다.
@@ -4010,12 +4042,12 @@ fn generation_topology_name_by_real_path(manifest: &Value, source: &std::path::P
     generation_topology_name(&manifest, &real_path_text(source)?, cfg!(windows)).map(String::from)
 }
 
-/// 묘비 칸이 우리 꼴인가: 객체이고, 칸이 없거나(옛 판) 글자만 든 배열. 그 밖은 깨진 것이라 앞 세대로 내려간다.
+/// 시작 파일과 세대에 같은 판정. 옛 판의 생략은 허용하되, 있는 칸이 깨졌으면 앞 세대로 내려간다.
 fn tombstones_well_formed(v: &Value) -> bool {
-    v.as_object().is_some_and(|o| match o.get("tombstones") {
-        None => true,
-        Some(t) => t.as_array().is_some_and(|a| a.iter().all(|e| e.is_string())),
-    })
+    v.is_object()
+        && v.get("entries").is_none_or(|e| e.as_array().is_some_and(|a| a.iter().all(Value::is_object)))
+        && v.get("tombstones").is_none_or(|t| t.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+        && v.get("tombstones_rev").is_none_or(Value::is_u64)
 }
 
 /// manifest 없는 옛 세대만 단일 이름을 쓴다. 읽기 실패·손상·타 부서뿐이면 앞 세대로.
@@ -4159,7 +4191,13 @@ pub fn load_start_tombstones(socket_path: &std::path::Path) -> StartTombstones {
     let p = dir.join("topology.json");
     let empty = std::collections::HashSet::new;
     let parsed = match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()),
+        Ok(s) => serde_json::from_str::<Value>(&s)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                tombstones_well_formed(&v)
+                    .then_some(v)
+                    .ok_or_else(|| "좌석 또는 묘비 형식 오류".to_string())
+            }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StartTombstones::seeded(empty(), 0, false, None), // 부재 = fresh install 정상
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(e.to_string()), // UTF-8 아님 = 내용 손상
         Err(e) => {
@@ -32095,6 +32133,95 @@ mod tests {
         let dir = snapshot(8, json!({"files":[{"source":home.join("alias/topology.json")}]}));
         std::fs::write(dir.join("topology.json"), r#"{"tombstones":["alias"]}"#).unwrap();
         assert_eq!(recover(&dept), ["alias"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 원본만 적은 최신 세대의 빈 목록도 결정이다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_source_only_generation_keeps_empty_tombstones() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("b3-source");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let old = root.join("20261201T000000Z");
+        let new = root.join("20261202T000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let path = home.join("topology.json");
+        std::fs::write(&path, "{").unwrap();
+        std::fs::write(old.join("topology.json"), r#"{"tombstones":["old"]}"#).unwrap();
+        assert!(super::tombstones_from_latest_generation(&home).contains("old"));
+        std::fs::write(new.join("topology.json"), r#"{"tombstones":[]}"#).unwrap();
+        let manifest = json!({"files":[{"source":path}]});
+        std::fs::write(new.join("manifest.json"), manifest.to_string()).unwrap();
+        let seed = super::load_start_tombstones(&home.join("cys.sock"));
+        assert!(seed.isolated.is_some());
+        assert!(seed.tombstones.is_empty() && seed.last_persisted.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cx_cysr_b3_windows_legacy_manifest_uses_ansi_code_page() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetACP() -> u32;
+        }
+        // SAFETY: 인자 없이 현재 Windows 기본 코드 페이지를 조회한다.
+        let component = match unsafe { GetACP() } {
+            949 => "한",
+            1252 => "ÇÑ",
+            _ => return,
+        };
+        let root = empty_pack_dir("b3-ansi");
+        let dir = root.join("20261201T000000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = b"{\"files\":[{\"source\":\"C:/\xC7\xD1/topology.json\"}]}";
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        let parsed = super::generation_json(&dir, "manifest.json").expect("옛 장부");
+        let want = format!("C:/{component}/topology.json");
+        assert_eq!(super::generation_topology_name(&parsed, &want, true), Some("topology.json"));
+        std::fs::write(dir.join("topology.json"), manifest).unwrap();
+        assert!(super::generation_json(&dir, "topology.json").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_invalid_topology_falls_back_past_bad_generations() {
+        let _lock = REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = empty_pack_dir("b3-shape");
+        let _env = ReapEnvGuard::set(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(cys::home_dir(), home);
+        let root = home.join(".cys/state-generations");
+        let old = root.join("20261201T000000Z");
+        let new = root.join("20261202T000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("topology.json"), r#"{"entries":[],"tombstones":["gone"]}"#).unwrap();
+        let broken = [
+            r#"{"entries":false}"#,
+            "null",
+            r#"{"entries":[1]}"#,
+            r#"{"tombstones":[false]}"#,
+            r#"{"entries":[],"tombstones_rev":"1"}"#,
+        ];
+        for (i, body) in broken.into_iter().enumerate() {
+            std::fs::write(new.join("topology.json"), body).unwrap();
+            for (kind, current) in [("syntax", "{"), ("shape", body)] {
+                let state = home.join(format!("{kind}-{i}"));
+                std::fs::create_dir(&state).unwrap();
+                std::fs::write(state.join("topology.json"), current).unwrap();
+                let seed = super::load_start_tombstones(&state.join("cys.sock"));
+                assert_eq!(seed.last_persisted, ["gone"], "{kind}: {body}");
+                assert!(seed.isolated.is_some() && !seed.unreadable);
+            }
+        }
+        std::fs::write(home.join("topology.json"), r#"{"entries":[]}"#).unwrap();
+        let seed = super::load_start_tombstones(&home.join("cys.sock"));
+        assert!(seed.isolated.is_none() && seed.tombstones.is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
 

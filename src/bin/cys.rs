@@ -9168,7 +9168,7 @@ fn schedule_file_transaction(
 fn read_schedule_for_update(path: &std::path::Path) -> Result<Value, String> {
     let keep = "기존 일정을 지키려고 아무것도 쓰지 않았습니다 — 파일을 고치거나 옮긴 뒤 다시 하세요";
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+        Ok(s) => serde_json::from_str(cys::strip_utf8_bom(&s)).map_err(|e| {
             format!(
                 "{} 을(를) 해석할 수 없습니다({e}) — 손상 파일을 덮어쓰지 않는다(데몬이 격리·재생성한다) · {keep}",
                 path.display()
@@ -29424,7 +29424,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 &|p| std::path::Path::new(p).is_dir(),
                 |saved| {
                     let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
-                    let project = claude_project_dir(cfg.as_deref(), saved);
+                    // 옛 기록은 좌석을 만든 뒤에야 데몬 계정을 안다. 호출자의 홈 대화로 --cwd 를 막지 않는다.
+                    let Some(account) = cfg.as_deref() else { return false };
+                    let project = claude_project_dir(Some(account), saved);
                     home_pinned = std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
                         && load_agent_spec(agent).is_ok_and(|spec| {
                             spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
@@ -35839,7 +35841,7 @@ mod tests {
 
     /// ⑰ⓐ(TICKET=cysr-117-impl-lead) `cys schedule add/remove` 가 고치려고 읽는 schedule.json —
     /// 부재만 빈 스케줄 · 판독·파싱 실패는 오류(쓰기 금지). 종전 `unwrap_or_else(json!({"jobs":[]}))`
-    /// 로 되돌리면 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
+    /// 로 되돌리면 이중 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
     /// (1.1.8 합성) 저장은 원작자 트랜잭션(`schedule_file_transaction` · 원자 쓰기)이 하고 판독은 이 함수를 지난다.
     #[test]
     fn schedule_read_for_update_refuses_unreadable_and_seeds_only_missing() {
@@ -35849,7 +35851,7 @@ mod tests {
         let p = dir.join("schedule.json");
         assert_eq!(read_schedule_for_update(&p).unwrap(), json!({"jobs": []}), "부재 = 빈 스케줄");
         for bytes in [
-            &b"\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
+            &b"\xEF\xBB\xBF\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
             &b"{\"jobs\":[{\"id\":\"a\""[..],
             &b"\xFF\xFE{\x00}\x00"[..],
         ] {
@@ -35879,6 +35881,23 @@ mod tests {
         .unwrap();
         assert_eq!(read_schedule_for_update(&p).unwrap()["jobs"][0]["id"], "x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224
+    #[test]
+    fn cx_cysr_b3_cli_schedule_preserves_bom_jobs_on_add() {
+        let dir = b2_tmp("b3-bom");
+        let path = dir.join("schedule.json");
+        std::fs::write(&path, "\u{feff}{\r\n\"jobs\":[{\"id\":\"mine\",\"action\":\"push\"}]\r\n}").unwrap();
+        schedule_file_transaction(&path, |jobs| {
+            jobs.push(json!({"id":"new","action":"push"}));
+            Ok(())
+        })
+        .unwrap();
+        let root = read_schedule_for_update(&path).unwrap();
+        assert_eq!(root["jobs"][0]["id"], "mine");
+        assert_eq!(root["jobs"][1]["id"], "new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// ⑰ⓑ 소스 핀: add·remove 둘 다 트랜잭션을 지나고, 트랜잭션은 **락을 먼저 잡고**(원작자 디렉터리 잠금 +
@@ -59287,13 +59306,17 @@ mod b360_tests {
 
     #[cfg(unix)]
     impl R2cDaemon {
-        fn start(mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Write};
+        fn start(answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let dir = std::path::Path::new("/tmp")
                 .join(format!(".b360c-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let _ = std::fs::remove_dir_all(&dir);
+            Self::start_in(dir, answer)
+        }
+
+        fn start_in(dir: std::path::PathBuf, mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
             std::fs::create_dir_all(&dir).expect("fake daemon dir");
             let sock = dir.join("d.sock");
             let listener = std::os::unix::net::UnixListener::bind(&sock).expect("fake socket bind");
@@ -61341,6 +61364,52 @@ mod b360_tests {
     // FIX-SPEC-R2-REVISE area R (census S62 22014-22061, B26-B28) with the dept head's decisions: kept panes are RECORD
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 호출자의 홈과 데몬의 작업 폴더에만 같은 번호의 대화가 있다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_restore_unknown_account_resumes_in_daemon_project() {
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let work = pack.dir.join("work");
+        let caller = home.join("a");
+        let daemon_cfg = home.join("b");
+        for (cfg, cwd) in [(&caller, &home), (&daemon_cfg, &work)] {
+            std::fs::create_dir_all(cwd).unwrap();
+            let project = cfg.join("projects").join(cys::claude_project_component(cwd.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("b3-session.jsonl"), "{}\n").unwrap();
+        }
+        let saved = json!([{"role":"worker","agent":"claude","session_id":"b3-session","cwd":home}]);
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved":saved,"live":[],"tombstones":[]})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":daemon_cfg})),
+            "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+            // 기동 줄만 기록하고 거절한다. 실제 셸·준비 대기·지시 주입은 필요 없다.
+            "surface.send_text" => r2c_reply(&journal_err()),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let argv = json!(["cys", "restore", "--cwd", work]);
+        envs.extend([
+            ("HOME", home.into_os_string()),
+            ("CYS_ACCOUNT_DIR", caller.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", caller.into_os_string()),
+            (cys::session_lease::KNOB, "off".into()),
+            ("CYS_B360_CLI_ARGS", argv.to_string().into()),
+        ]);
+        let (_, out, err) = r2c_child("cli", &daemon, &envs);
+        let calls = daemon.calls();
+        let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+        let launch = calls
+            .iter()
+            .find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+            .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+        assert!(launch.1["text"].as_str().unwrap().contains("--resume b3-session"), "{launch:?}");
+        assert_eq!(create.1["cwd"], json!(work));
+        assert!(create.1["claude_config_dir"].is_null());
+    }
 
     /// How a restored role comes back in the fixture.
     #[cfg(unix)]

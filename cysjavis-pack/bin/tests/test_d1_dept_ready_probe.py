@@ -173,6 +173,24 @@ class DeptReadyProbe(_Base):
         self._assert_no_wait_loop(["create", "probe"])
 
 
+class DeptCreateSkipsLeftovers(_Base):
+    """sweep-pack C5(2026-12-24): 앱에서 탭으로 닫으면 팩·상태 폴더가 남는다 — create 가 그 번호를 다시 쓰면 새 부서가
+    전에 닫은 다른 부서의 팀 소개·기억·이어하기 기록을 물려받는다(allocate 의 팀 제안 길에는 이미 있던 막이)."""
+
+    def test_create_does_not_reuse_a_number_with_leftover_folders(self):
+        self._catalog()
+        old_pack = os.path.join(self.home, ".cys", "pack-dept-dept-1")          # 팩 폴더가 남은 번호
+        old_state = os.path.join(self.home, ".local", "state", "cys-dept-dept-2")   # 상태 폴더가 남은 번호
+        os.makedirs(old_pack)
+        os.makedirs(old_state)
+        with open(os.path.join(old_pack, "TEAM.md"), "w") as f:
+            f.write("옛 부서의 소개")
+        self._run(["/bin/bash", CYS_DEPT, "create", "probe"], timeout=90)
+        booted = [n for n in (1, 2, 3)
+                  if os.path.exists(os.path.join(self.home, ".cys", "pack-dept-dept-%d" % n, ".pack-version"))]
+        self.assertEqual([3], booted, "새 부서가 옛 폴더가 남은 번호로 떴다")
+
+
 class DeptFormationDoesNotHoldCallerPipe(_Base):
     """#2 — 파이프로 읽는 호출자(앱 직접 실행 경로)가 백그라운드 편성 종료까지 묶이지 않는다."""
 

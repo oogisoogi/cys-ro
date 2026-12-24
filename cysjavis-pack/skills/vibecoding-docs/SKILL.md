@@ -83,6 +83,7 @@ NLC의 `prd-critic`(PRD가 requirement를 넘어 기능을 부풀렸는지 감�
    ruler. "항상 적용해도 되는 것만" Always-On 블록에 넣는다.
 2. **관제탑 AGENTS.md**: `assets/bootstrap/AGENTS_MASTER_PROMPT.md`를 실행해 루트 `./AGENTS.md`
    (규칙 내용이 아니라 **규칙을 로드하는 절차**만 담는 Context Map)를 생성한다.
+   ⚠1·2의 `CLAUDE.md`·`AGENTS.md`가 이미 있으면 덮지 않는다 — 사본을 남기고 합친 안을 보여 준 뒤 승인받아 바꾼다.
 3. **시각 검증 토큰**: `assets/design/*.template`를 `context/`로 두고 `design-reviewer`가 대조하게 한다.
 4. **ruler apply**: 부트스트랩 추가 직후 1회 실행. 이후 규칙·헌법·설계 문서 변경마다 재실행.
 

@@ -224,5 +224,20 @@ for label, data in (("사람이 쓴 문서", "# 우리 프로젝트 규칙\n- �
     shutil.rmtree(proj, ignore_errors=True)
 
 
+# ── sweep-pack S2a-4 · S2a-17(2026-12-24): 스킬 글이 사람 파일을 묻지도 남기지도 않고 덮거나 되돌리라고 시켰다 ──
+def _skill(*parts):
+    with open(os.path.join(os.path.dirname(BIN), "skills", *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+_prompt = _skill("vibecoding-docs", "assets", "bootstrap", "AGENTS_MASTER_PROMPT.md")
+check("S2a-4 기존 AGENTS.md 는 사본을 남기고 승인받은 뒤에만 바꾼다",
+      "덮어쓰기(Overwrite)" not in _prompt and "사본" in _prompt and "승인" in _prompt)
+for _parts in (("vibecoding-docs", "SKILL.md"), ("vibecoding-docs", "assets", "README.md")):
+    check("S2a-4 %s: 이미 있는 CLAUDE.md · AGENTS.md 를 덮지 말라고 적혀 있다" % "/".join(_parts), "이미 있으면 덮지" in _skill(*_parts))
+_eval = _skill("eval-driven-self-improvement", "SKILL.md")
+check("S2a-17 회귀 되돌리기가 커밋 안 한 일을 지우라고 시키지 않는다", "reset --hard 급 원복" not in _eval and "git revert" in _eval)
+
+
 print("\n%d FAIL" % len(fails) if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

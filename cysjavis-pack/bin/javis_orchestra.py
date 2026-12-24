@@ -1051,7 +1051,7 @@ def _row_ack_state(row):
     v = row.get("ack_nonce_ok")
     if v is None:
         return None
-    return "ok" if v else "pending"
+    return "ok" if v is True else "pending"
 
 
 def ack_axis(status, verdicts, roster=None):
@@ -2971,8 +2971,8 @@ def cmd_round_log(args):
     score, verdict = "-", args.verdict
     machine_fail, binding = False, None
     std = evaluator_std(args.evaluator)
-    if std is None:   # sweep-pack G2: 기록은 남기되(종전 동작), 수렴 판정에 안 들어간다는 것을 말없이 넘기지 않는다
-        print("[round-log] 주의: 평가자 이름 %r 은(는) 수렴 판정(gate-status)에 세지 않는다 — 검토 좌석이면 좌석 이름"
+    if std is None:   # sweep-pack G2: 기록은 남기되 미등록 이름의 판정 규칙을 알린다
+        print("[round-log] 주의: 평가자 이름 %r 은(는) 미등록이다(승인은 세지 않고 미승인은 수렴을 막는다) — 검토 좌석이면 좌석 이름"
               "(reviewer-codex · reviewer-claude-1 등)으로, 그 밖은 %s 로 적어라." % (args.evaluator, " · ".join(GATE_EVALUATORS)),
               file=sys.stderr)
     # machine 평가자의 결정론 기록(앵커6 축1): --from-cmd는 기계검증 명령을 이 도구가
@@ -2997,7 +2997,8 @@ def cmd_round_log(args):
             # OS중립 기계검증 명령(빌드·테스트) 전제다. bash 전용 문법을 넣으면 Windows cmd.exe에서
             # 실패하므로 RSI machine-eval 티켓은 OS중립 명령을 쓴다(저 consumer 영향·T3 실측 후 재판단).
             r = subprocess.run(args.from_cmd, stdin=subprocess.DEVNULL, shell=True, capture_output=True, timeout=1800, **NOWIN)
-            tail = (r.stdout or r.stderr or b"").decode("utf-8", "replace").strip()
+            stdout = (r.stdout or b"").decode("utf-8", "replace").strip()
+            tail = stdout if r.stdout else (r.stderr or b"").decode("utf-8", "replace").strip()
             # ★G8(cokacdir 성찰 2026-07-04 · _round/NODE_MEASURED_CONTRACT.md §2):
             #   exit 0은 PASS의 필요조건일 뿐이다 — ①stdout 에러형상(agy는 에러문을 stdout에
             #   싣는다, 계약 실측 #4·#6) ②LLM 노드 호출(agy/codex/claude)인데 빈 stdout
@@ -3009,7 +3010,7 @@ def cmd_round_log(args):
                 verdict, machine_fail = "FAIL(exit %d)" % r.returncode, True
             elif error_shaped:
                 verdict, machine_fail = "FAIL(exit 0·stdout 에러형상 — MEASURED_CONTRACT §2)", True
-            elif llm_cmd and not tail:
+            elif llm_cmd and not stdout:  # stderr 는 증거 발췌일 뿐 답이 아니다
                 verdict, machine_fail = "FAIL(exit 0·LLM 빈 stdout — MEASURED_CONTRACT §2)", True
             else:
                 verdict = "PASS(exit 0)"
@@ -3118,6 +3119,7 @@ def parse_rounds(p, with_damage=False):
       않는다(= open · 라운드 계속 · 자동 착수 금지).
     """
     rows, bad_lines, unreadable = [], [], ""
+    damaged_names = {}
     try:
         with open(p, "rb") as f:
             raw = f.read()
@@ -3128,26 +3130,32 @@ def parse_rounds(p, with_damage=False):
     for i, chunk in enumerate(raw.split(b"\n"), 1):
         try:
             ln = chunk.decode("utf-8")
+            m = LEDGER_ROW_RE.fullmatch(ln.rstrip())
+            if not m and not _row_candidate(ln):
+                continue
         except UnicodeDecodeError:
             # ★손상을 조용히 삼키지 않는다(codex R2 blocking-5): 종전엔 `errors="replace"` 라
             #   `| 2 | mach\xffne | - | FAIL |` 이 평가자 미매칭으로 **행 자체가 사라졌고**,
             #   마지막-승 규칙 때문에 **직전 machine PASS 가 부활**해 정체가 성립했다. 읽을 수
             #   없는 거절을 소리 없이 버리는 것은 안전 방향이 아니다 — 세어서 위로 올린다.
-            if chunk.strip():
-                bad_lines.append(i)
-            continue
-        m = LEDGER_ROW_RE.match(ln)
+            ln = chunk.decode("utf-8", "replace")
+            m = None  # 이름만 복구 대상으로 읽고 판정은 절대 살리지 않는다
         if m:
             rows.append({"round": int(m.group(1)), "evaluator": m.group(2),
                          "score": m.group(3), "verdict": m.group(4), "_line": i})
-        elif _row_candidate(ln):
+        else:
             # ★디코드 손상만 세면 한 바이트 변형만 막는다(codex R2 blocking-4): 첫 글자를
             #   `|`→`!` 로 바꾸거나 마지막 `|` 를 잘라내면 **유효 UTF-8인데 행이 사라진다**.
             #   파이프가 둘 이상인데 행으로 파싱되지 않는 줄은 '행이 되려다 만 것'으로 본다
             #   (설명문·인용줄은 `_audit_text` 가 파이프를 접어 여기 걸리지 않는다).
             bad_lines.append(i)
+            # 판정이 잘려도 이름이 남았다면 다른 좌석의 승인으로 회복시키지 않는다.
+            for rnd, name in re.findall(r"(?:^\D?|\|)\s*(\d+)\s*\|\s*([^|]+)\|", ln):
+                name = name.strip().lower()
+                if evaluator_std(name):
+                    damaged_names.setdefault(int(rnd), []).append(name)
     if with_damage:
-        return rows, {"damaged": len(bad_lines), "lines": bad_lines,
+        return rows, {"damaged": len(bad_lines), "lines": bad_lines, "names": damaged_names,
                       "last_damaged_line": (bad_lines[-1] if bad_lines else 0),
                       "unreadable": unreadable}
     return rows
@@ -3158,10 +3166,10 @@ _LEDGER_HEAD_ROW = "| 라운드 | 평가자 | 기록값 | 판정 |"
 
 
 def _row_candidate(ln):
-    """행이 되려다 만 줄인가 — 파이프 2개 이상인데 행으로 파싱되지 않는 줄(표 머리·구분선 제외)."""
+    """파이프 2개 이상인 줄과 라운드 번호에서 끊긴 줄(표 머리·구분선 제외)."""
     t = ln.strip()
-    if not t or t.count("|") < 2:
-        return False
+    if t.count("|") < 2:
+        return bool(re.fullmatch(r"\|\s*\d+", t))
     if t == _LEDGER_HEAD_ROW or set(t) <= set("|- :"):
         return False
     return True
@@ -3207,6 +3215,12 @@ def damage_blocks_round(rows, damage, rnd):
     d = damage or {}
     if d.get("unreadable"):
         return "장부를 읽을 수 없다(%s) — 판정 불가" % d["unreadable"]
+    # 네 축 바깥의 승인으로 빈 칸을 채우지 않는다. 미승인은 같은 이름의 재평가로만 푼다.
+    latest = {r["evaluator"].strip().lower(): r for r in rows if r["round"] == rnd}
+    for name, row in latest.items():
+        v = row["verdict"]
+        if not evaluator_std(name) and skip_reason(v) is None and not verdict_approved(v):
+            return "라운드 %d 미등록 평가자 %r 미승인 — %s" % (rnd, name, v)
     lines = [int(x) for x in (d.get("lines") or [])]
     if not lines:
         return None
@@ -3220,6 +3234,13 @@ def damage_blocks_round(rows, damage, rnd):
             stale.append(e)
     blocked = [e for e in GATE_EVALUATORS if e in stale or e in vanished]
     if not blocked:
+        # 네 축을 다시 채워도 손상 전 또는 손상 행에 남은 다른 이름까지 회복되지는 않는다.
+        names = set(d.get("names", {}).get(rnd, ()))
+        names.update(name for name in latest if evaluator_std(name))
+        for name in sorted(names):
+            if (latest.get(name, {}).get("_line") or 0) <= worst:
+                return "장부 손상 %d행 뒤에 라운드 %d 의 %s 기록이 없다 — 같은 이름으로 다시 기록하라" % (
+                    worst, rnd, name)
         return None
     tail = "" if not vanished else (
         " (그중 %s 는 이 라운드에 행이 **하나도 없다** — 사라진 줄이 그 축의 유일한 기록"

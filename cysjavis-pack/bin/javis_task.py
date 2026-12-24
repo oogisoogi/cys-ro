@@ -1017,9 +1017,11 @@ def _acquire_lock(task_id, owner_id, pid=None, task=None):
     return "adopted", owner_rec
 
 
-def _release_lock(task_id, owner_id, force=False):
+def _release_lock(task_id, owner_id, force=False, expected=...):
     lock = _lock_dir(task_id)
     holder = _read_owner(task_id)
+    if expected is not ... and holder != expected:
+        return False
     if not os.path.isdir(lock):
         return True
     if not force and holder and holder.get("owner_id") != owner_id:
@@ -1156,6 +1158,9 @@ def cmd_checkout(a):
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        if task["status"] in TERMINAL_STATUSES:
+            print(f"conflict: task is terminal ({task['status']}) — 재시도 금지", file=sys.stderr)
+            return EXIT_CONFLICT
         # 소유권 획득도 같은 임계구역에서 한다. 두 호출이 모두 todo 를 보고 왔을 수 있다.
         verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid, task=task)
         if verdict == "conflict":
@@ -1198,15 +1203,19 @@ def cmd_release(a):
         print("error: --force는 --force-reason '<사유>' 필수 — 무검증 탈취 금지(G11)",
               file=sys.stderr)
         return EXIT_USAGE
-    if not _release_lock(a.id, a.owner, force=a.force):
-        holder = _read_owner(a.id)
-        print(f"conflict(409): 락 소유자 불일치 (holder={(holder or {}).get('owner_id')})", file=sys.stderr)
-        return EXIT_CONFLICT
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화
-        task = _read_task(a.id)          # 락 안 재독
+    # --force 도 확인한 소유권만 해제한다. 대기 중 재배정되면 새 락·장부·claim 모두 보존한다.
+    owner, holder = task.get("owner"), _read_owner(a.id)
+    with _wlock(a.id):  # checkout 과 같은 쓰기락 안에서 소유권 해제부터 장부 갱신까지
+        task = _read_task(a.id)
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        if (task.get("owner") != owner
+                or not _release_lock(a.id, a.owner, force=a.force, expected=holder)
+                or os.path.isdir(_lock_dir(a.id))):  # 시간 초과로 무락 진행한 checkout 이 재획득
+            current = _checkout_holder(a.id)
+            print(f"conflict(409): 락 소유자 불일치 (holder={(current or {}).get('owner_id')})", file=sys.stderr)
+            return EXIT_CONFLICT
         if a.force:
             task.setdefault("force_history", []).append(
                 {"at": _now(), "by": a.owner, "reason": a.force_reason})
@@ -1216,7 +1225,7 @@ def cmd_release(a):
                 task["status"] = "todo"
             task["updated_at"] = _now()
             _write_json_atomic(_task_path(a.id), task)
-    _remove_guard_claims(a.id)  # B1(§2-1): 바인딩 해제 — guard 무발동 복귀
+        _remove_guard_claims(a.id)  # 새 checkout 의 claim 을 지우지 않게 해제와 함께 처리
     print(f"released: {a.id}")
     return EXIT_OK
 

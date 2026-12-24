@@ -177,6 +177,7 @@ import os
 import re
 import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
+import tempfile
 import time
 import unicodedata
 
@@ -1757,11 +1758,11 @@ def read_ledger():
     #   원인은 어디에도 드러나지 않는다. 존재하는데 파일이 아니면 손상이다.
     if os.path.exists(p) and not os.path.isfile(p):
         return None, "대장 자리가 파일이 아니다(디렉터리 등 — 손상): %s" % p
-    if not os.path.exists(p):
-        return None, None                       # 부재 = 정상(임무 없음) — 오류 아님
     try:
         with open(p, "rb") as f:
-            rec = json.loads(f.read().decode("utf-8", "replace"))
+            rec = json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None, None                       # 부재 = 정상(임무 없음) — 오류 아님
     except Exception as e:
         return None, "대장 판독 실패(%s): %s" % (e, p)
     if not isinstance(rec, dict):
@@ -1792,7 +1793,28 @@ def _keep_hook_identity(rec, session_id):
         rec["role"] = role
 
 
-def write_ledger(mission, source, reason, prompt=None, ledger_status=None, session_id=None):
+def _replace_ledger(p, rec, expected):
+    """같은 레인의 작성자마다 별도 임시 파일. 병합·기계 알림은 읽었던 대장에만 쓴다."""
+    d = os.path.dirname(os.path.abspath(p))
+    os.makedirs(d, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=d, prefix=".mission-", delete=False)
+    try:
+        with tmp:
+            tmp.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
+        # Rust 훅도 교체하므로 Python 전용 락으로는 부족하다. 대조와 교체 자체는 원자적이지 않다.
+        if expected is not ...:
+            current, err = read_ledger()
+            if err or current != expected:
+                return False
+        os.replace(tmp.name, p)
+        return True
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
+def write_ledger(mission, source, reason, prompt=None, ledger_status=None, session_id=None,
+                 expected=...):
     p = ledger_path()
     if not p:
         return None
@@ -1823,13 +1845,8 @@ def write_ledger(mission, source, reason, prompt=None, ledger_status=None, sessi
         if source in ("prompt", "declaration_residual"):
             _keep_hook_identity(rec, session_id)
     try:
-        d = os.path.dirname(p)
-        if d and not os.path.isdir(d):
-            os.makedirs(d)
-        tmp = p + ".tmp"
-        with open(tmp, "wb") as f:              # 원자 교체(부분쓰기 판독 방지)
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
-        os.replace(tmp, p)
+        if not _replace_ledger(p, rec, expected):
+            return None
     except Exception as e:
         _fail_closed("대장 쓰기 실패(%s): %s" % (e, p))
         return None
@@ -1985,7 +2002,7 @@ def _stderr_anomalies():
         sys.stderr.write("[mission] %s\n" % anomaly_line(a))
 
 
-def _persist_anomalies(ledger_status=None):
+def _persist_anomalies(ledger_status=None, _retry=True):
     """★관측된 이상징후를 **대장에 영속**한다 — 판정 필드는 한 글자도 바꾸지 않는다.
 
     ## 왜 필요한가 (R5 — 흔적이 실제로 남는지 확인하지 않으면 감사 층은 자기위안이다)
@@ -2027,6 +2044,7 @@ def _persist_anomalies(ledger_status=None):
     rec, err = read_ledger()
     if err:
         return None                              # 손상 대장은 건드리지 않는다(원인 보존)
+    expected = rec
     if rec is None:
         epoch, _why = daemon_epoch()
         rec = {"schema": SCHEMA_VERSION, "mission": None, "source": "anomaly_only",
@@ -2045,15 +2063,11 @@ def _persist_anomalies(ledger_status=None):
             continue
         seen.add(key)
         merged.append(item)
-    rec["anomalies"] = merged[-ANOMALY_KEEP:]
+    rec = dict(rec, anomalies=merged[-ANOMALY_KEEP:])
     try:
-        d = os.path.dirname(p)
-        if d and not os.path.isdir(d):
-            os.makedirs(d)
-        tmp = p + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
-        os.replace(tmp, p)
+        if not _replace_ledger(p, rec, expected):
+            # 대기 중 새 임무가 들어왔으면 그 대장에 한 번만 다시 병합한다.
+            return _persist_anomalies(ledger_status, _retry=False) if _retry else None
     except Exception as e:
         _fail_closed("이상징후 영속 실패(%s): %s" % (e, p))
         return None
@@ -2071,11 +2085,13 @@ def _record_harness_verdict(reason, prompt, ledger_status):
       만료·세션 불일치는 `gate()` 가 별도로 판정하므로 여기서 손댈 이유가 없다.
     """
     rec, _bad = read_ledger()
+    if _bad:
+        return None
     if isinstance(rec, dict) and rec.get("mission"):
         _persist_anomalies(ledger_status)
         return None
     return write_ledger(None, "harness_notification", reason, prompt,
-                        ledger_status=ledger_status)
+                        ledger_status=ledger_status, expected=rec)
 
 
 def _record_boot_command_verdict(reason, prompt, ledger_status):
@@ -2083,11 +2099,13 @@ def _record_boot_command_verdict(reason, prompt, ledger_status):
 
     진행 중 오너 임무는 **덮지 않는다**(반대 방향 사고 차단 — 같은 함수의 불변식)."""
     rec, _bad = read_ledger()
+    if _bad:
+        return None
     if isinstance(rec, dict) and rec.get("mission"):
         _persist_anomalies(ledger_status)
         return None
     return write_ledger(None, "boot_command", reason, prompt,
-                        ledger_status=ledger_status)
+                        ledger_status=ledger_status, expected=rec)
 
 
 def _read_hook_stdin():

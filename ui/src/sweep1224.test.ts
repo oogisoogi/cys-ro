@@ -185,6 +185,33 @@ describe("F6 — 저절로 열린 승인 창이 덮은 대화 입력칸에서 �
   });
 });
 
+// (TICKET=cysr-1125-final-1224) 위에서 뗀 자판을 패널을 닫을 때 돌려준다.
+describe("저절로 열린 승인 창을 닫으면 쓰던 대화 입력칸으로 자판이 돌아온다", () => {
+  /** 경보 → (그사이 active 가 바뀜) → 닫기. 돌아온 횟수. */
+  const run = (o: { value?: string; active?: Any; gone?: boolean; twice?: boolean; byHand?: boolean } = {}) => {
+    let back = 0;
+    const field: Any = { value: o.value ?? "쓰던 글", isConnected: !o.gone, matches: () => true, blur: () => void (d.activeElement = d.body), focus: () => void back++ };
+    const inPanel = { matches: () => true };
+    const d: Any = { ...doc(), body: { matches: () => false }, activeElement: field, getElementById: (id: string) => (id === "view-host" ? { contains: (x: Any) => x === field } : id === "cc-panel" ? { hidden: true, contains: (x: Any) => x === inPanel } : null) };
+    const w: Any = { document: d, workspaces: [], socketForSlug: new Map(), defaultSocketSlug: "base", eventSock, AUTH_RULES: [], approvalStalledCopy: () => ({ title: "", body: "" }), isMasterSeatSignal: () => false, ccOpen: false, ccTimer: null, ccReturnFocus: null };
+    const f = load(["onDaemonEvent", "setCcOpen"], w);
+    w.openFeed = () => f.setCcOpen(true, "approval.stalled");
+    if (o.byHand) f.setCcOpen(true, "user.button");
+    else for (let i = 0; i < (o.twice ? 2 : 1); i++) f.onDaemonEvent({ name: "approval.stalled", socket_slug: "base", payload: {} });
+    if (o.active) d.activeElement = o.active === "panel" ? inPanel : o.active;
+    f.setCcOpen(false);
+    f.setCcOpen(true, "user.button");
+    f.setCcOpen(false); // 사람이 다시 열고 닫음 = 되풀이하지 않는다
+    return back;
+  };
+  test("글이 있으면 한 번 돌아옴 · 경보가 두 번 와도 · 닫기 단추나 패널 안 칸에 자판이 있어도", () => {
+    expect([run(), run({ twice: true }), run({ active: { matches: () => false } }), run({ active: "panel" })]).toEqual([1, 1, 1, 1]);
+  });
+  test("글이 없었음 · 다른 칸을 눌러 쓰는 중 · 그 칸이 사라짐 · 사람이 연 패널 = 뺏지 않는다", () => {
+    expect([run({ value: "" }), run({ active: { matches: (s: string) => s.includes("textarea") } }), run({ gone: true }), run({ byHand: true })]).toEqual([0, 0, 0, 0]);
+  });
+});
+
 describe("F7 둘째 조각 — AI 가 갑자기 죽으면 본부와 부서 좌석 모두 마우스 표시를 끈다", () => {
   const run = (event: Any, key: string) => {
     const wrote: string[] = [];

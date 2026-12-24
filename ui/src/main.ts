@@ -899,6 +899,8 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
 
 // ---------- T6 Control Center (전용 풀 패널 — 네이티브 실시간 모니터링) ----------
 let ccOpen = false;
+/** (1.1.25 · TICKET=cysr-1125-final-1224) 저절로 열린 승인 창이 자판을 뗀 대화 입력칸(쓰던 글이 있던 때만) — 패널을 닫으면 돌려준다. */
+let ccReturnFocus: HTMLElement | null = null;
 // ★(1.1.19 · TICKET=cysr-1119-s10b · DESIGN §8-5 MD-CC 12 → 3) 남은 탭 = 승인 Feed(첫 탭 · 기본) · 알람 · 휴지통. Live·비용·스킬·세션·추세·학습·
 //   스킬 보드·작업·오피스·한눈에 = 화면에서 뺐다(데몬 조회 RPC·Tauri 명령은 남김 — 마스터가 말로 읽는다). 계정 한도 = 왼쪽 막대 상황판 ·
 //   전문가 모드·계정 숨기기·가림·셸에 cysr 설치 = 화면 설정 「전문가」.
@@ -1076,6 +1078,11 @@ function setCcOpen(open: boolean, cause?: CcOpenCause) {
     // 패널을 닫는 것은 자연스러운 '처음부터' 경계이고, 되살리는 비용은 '더 보기' 클릭 1회다.
     feedPendingExpanded = false;
     feedShowAll = false;
+    const back = ccReturnFocus;
+    ccReturnFocus = null;
+    const now = document.activeElement;
+    const elsewhere = !!now?.matches("input, textarea, select, [contenteditable]") && !document.getElementById("cc-panel")!.contains(now); // 그사이 다른 칸을 눌렀으면 뺏지 않는다
+    if (back?.isConnected && !elsewhere) back.focus();
   }
 }
 
@@ -10625,7 +10632,10 @@ function onDaemonEvent(event: Record<string, unknown>) {
     refreshFeed();
     // (1.1.25 · sweep-cysui-1224 F6) 저절로 연 패널이 쓰던 대화 입력칸을 덮는다 — 보이지 않는 칸의 Enter 가 마스터에게 나가지 않게 자판을 뗀다(쓰던 글은 그대로 남는다).
     const typing = document.activeElement as HTMLElement | null;
-    if (typing && document.getElementById("view-host")?.contains(typing)) typing.blur();
+    if (typing && document.getElementById("view-host")?.contains(typing)) {
+      if ((typing as HTMLTextAreaElement).value) ccReturnFocus = typing;
+      typing.blur();
+    }
     refreshSidebarStatus();
     return;
   }

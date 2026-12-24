@@ -2555,9 +2555,16 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
     try:
         data = {}
         existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
-        if os.path.isfile(settings_path):
+        # isfile 은 일시 거부도 False 로 접는다. 실제로 없을 때만 빈 설정에서 시작한다.
+        try:
+            fd, _st = _open_unblocking_ro(settings_path, nofollow=True)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            return "기존 settings.json 열기 실패 — 덮어쓰기 거부: %s (%s)" % (settings_path, e)
+        else:
             try:
-                with open(settings_path, encoding="utf-8") as f:
+                with os.fdopen(fd, encoding="utf-8") as f:
                     data = json.load(f)
             except (OSError, ValueError) as e:
                 return ("기존 settings.json 파싱 실패 — 덮어쓰기 거부(수동 복구 필요): %s (%s)"
@@ -4788,12 +4795,15 @@ class Preflight:
         wp = os.environ.get("CYS_WORKER_PROFILE_DIR", "")
         if not wp:
             try:
-                wp = open(os.path.expanduser("~/.cys/worker-profile-dir"), encoding="utf-8").read().strip()
-            except OSError:
+                with open(os.path.expanduser("~/.cys/worker-profile-dir"), encoding="utf-8") as f:
+                    wp = f.read().strip()
+            except FileNotFoundError:
                 wp = ""
-        wp = os.path.expanduser(wp or "~/.claude-worker")
+            except (OSError, UnicodeError):
+                wp = None  # 기본 프로필에 엉뚱하게 신뢰 승인을 쓰지 않는다
+        worker = os.path.join(os.path.expanduser(wp or "~/.claude-worker"), ".claude.json") if wp is not None else None
         return [("master", os.path.expanduser("~/.cys/claude/.claude.json"), False),
-                ("worker", os.path.join(wp, ".claude.json"), True)]
+                ("worker", worker, True)]
 
     @staticmethod
     def _mcp_enabled(config_path, project_root, name):
@@ -4809,11 +4819,11 @@ class Preflight:
             or bool(pe.get("enableAllProjectMcpServers"))
         return (en, bool(pe.get("hasTrustDialogAccepted")))
 
-    def _serena_activation_gaps(self):
+    def _serena_activation_gaps(self, nodes):
         """읽기전용 탐지 — .claude.json 미변경. enable/trust 미충족 항목 리스트."""
         gaps = []
-        for label, path, needs_trust in self._serena_nodes():
-            if not os.path.isfile(path):
+        for label, path, needs_trust in nodes:
+            if not path or not os.path.isfile(path):
                 continue
             enabled, trust = self._mcp_enabled(path, SERENA_PROJECT, "serena")
             if not enabled:
@@ -4999,20 +5009,23 @@ class Preflight:
             except (OSError, ValueError):
                 pass
         # (d) 활성화·신뢰 — 사람 전용(denylist). 기계는 상태만 알리고 명시 토큰 있을 때만 write.
-        gaps = self._serena_activation_gaps()   # 읽기전용 탐지, .claude.json 미변경
+        nodes = self._serena_nodes()  # 탐지·승인 반영·재탐지 대상을 한 번만 정한다
+        gaps = self._serena_activation_gaps(nodes)
         if gaps and self.fix and self._serena_enable_approved():
             why = []
-            for label, path, needs_trust in self._serena_nodes():
-                if os.path.isfile(path):
+            for label, path, needs_trust in nodes:
+                if path and os.path.isfile(path):
                     r = self._enable_mcp_server(path, SERENA_PROJECT, "serena",
                                                 set_trust=needs_trust)
                     if r:
                         why.append("%s: %s" % (label, r))   # ★R4: 사유를 버리지 않는다(잠금 경합·권한 오류가 침묵하던 것)
-            gaps = self._serena_activation_gaps()   # 재탐지(멱등 검증)
+            gaps = self._serena_activation_gaps(nodes)   # 재탐지(멱등 검증)
             if not gaps:
                 fixed.append("노드 .claude.json serena 활성화(승인 토큰)")
             elif why:
                 gaps = gaps + ["활성화 보류 — " + "; ".join(why)]
+        if any(path is None for _, path, _ in nodes):
+            gaps.append("worker-profile-dir 판독 실패 — 워커 활성화 보류")
         # (e) reviewer(codex) read-only 탐지 — S6 sub-stage (detect-only, never write)
         rev_note = self._serena_reviewer_gap()
         # (f) 거버넌스·격리 탐지 — S4/S8 sub-stage (detect-only WARN)

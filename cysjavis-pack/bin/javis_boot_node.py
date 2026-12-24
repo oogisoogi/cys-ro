@@ -1124,7 +1124,7 @@ def dept_registry_cwd(socket=None, reg=None, is_dir=None):
     if reg is None:
         path = os.environ.get("CYS_DEPTS_JSON") or os.path.join(os.path.expanduser("~"), ".cys", "depts.json")
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 reg = json.load(f)
         except (OSError, ValueError):
             return None

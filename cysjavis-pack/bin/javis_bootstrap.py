@@ -1914,12 +1914,24 @@ def _run_env(cmd, env, timeout=120):
 
 
 def _dept_fb_load_map():
+    """없음 = {} · 못 읽음(잠깐일 수 있다) = None · 깨짐 = 원본을 옆에 남기고 {} — 깨진 파일은 저절로 낫지 않아
+    거절로 두면 사람이 고칠 때까지 부서를 하나도 못 만든다."""
     try:
-        with open(_DEPT_FB_MAP, encoding="utf-8") as f:
+        with open(_DEPT_FB_MAP, encoding="utf-8-sig") as f:
             m = json.load(f)
-        return m if isinstance(m, dict) else {}
-    except (OSError, ValueError):
+        if isinstance(m, dict):
+            return m
+    except FileNotFoundError:
         return {}
+    except OSError:
+        return None
+    except ValueError:
+        pass
+    try:
+        os.replace(_DEPT_FB_MAP, _DEPT_FB_MAP + ".broken-%d" % time.time_ns())
+    except OSError:
+        return None
+    return {}
 
 
 def _dept_lane_env(sock, pack):
@@ -2076,6 +2088,9 @@ def _dept_fallback(log, claim_out):
 
     # ⓓ멱등: 같은 surface 의 재선언은 새 부서를 만들지 않고 기존 부서를 재사용한다(살아 있을 때).
     fb_map = _dept_fb_load_map()
+    if fb_map is None:  # 빈 맵으로 진행하면 부서가 중복 생성되고 다른 좌석의 대응도 지워진다
+        return log.fail(STEP.DEPT_FB_ALLOC, 1, "부서 대응표 판독 실패 — 생성 보류: %s" % _DEPT_FB_MAP,
+                        EXIT_BOOT, ok=None, state="dept_fallback_failed")
     name = None
     prev = fb_map.get(sid)
     if isinstance(prev, dict) and prev.get("dept"):

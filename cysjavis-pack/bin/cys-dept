@@ -2554,6 +2554,31 @@ case "$cmd" in
     [ "${2:-}" != "--request-only" ] && cysd_role_gate "promote-if-pending(대기형)은 CSO/GUI 전용"
     : ;;
 esac
+# 새 부서만 — 느린 전체 조회 없이 대화 요청과 같은 메모리 기준을 쓴다.
+new_dept_memory_gate(){
+  local rc=0
+  python3 -I -B -X utf8 - <<'PY' || rc=$?
+import os, sys
+sys.path.insert(0, os.environ["_CYS_DEPT_SELF_BIN"])
+try:
+    from javis_resource_gate import new_dept_memory
+    check = new_dept_memory()
+except Exception:
+    sys.exit(1)
+if check["level"] == "hard":
+    sys.stderr.write("[cys-dept] 남은 메모리 %dMiB — %dMiB 미만이라 새 부서를 켤 수 없습니다\n" %
+                     (check["value"], check["hard"]))
+    sys.exit(8)
+if check["level"] == "unavailable":
+    sys.exit(1)
+PY
+  case "$rc" in
+    0) return 0 ;;
+    8) exit 8 ;;
+    *) echo "[cys-dept] WARN: 남은 메모리 못 쟀음" >&2 ;;
+  esac
+}
+
 # ★성찰 P1(blocking): launch **본체**를 함수로 뗀다 — 단일소유 게이트·프리루드 **밖**이다. rotate 가 자식 프로세스(`bash "$0" launch
 #   <name> --rotate`) 대신 **같은 프로세스 안**에서 이 함수를 부른다(아래 rotate 갈래 주석). `launch)` 갈래는 종전과 바이트 동일한
 #   동작(게이트 → 이 함수)이고, 본체의 `exit N` 규약도 그대로다(rotate 는 서브셸로 감싸 그 exit 를 rc 로 받는다).
@@ -2569,6 +2594,12 @@ launch_dept(){   # $1=name
     #   관용(rot_reg_degraded · rc 12 한정)으로 감싸 재기동을 진행한다. 일반 launch 는 종전대로 12 로 끝난다.
     reg_check || { _rc=$?; rot_reg_degraded "$_rc" "진입 판독 확인(rotate · 폴더 기존)" || exit "$_rc"; }
     reject_slug_collision "$name"
+    # 등재된 이름(옛 등재 포함)의 재기동·rotate 는 메모리로 막지 않는다.
+    if [ "${_CYS_ROTATE_SELF:-0}" != 1 ]; then
+      local registered
+      registered="$(reg_names)" || exit $?
+      if ! grep -Fxq -- "$name" <<<"$registered"; then new_dept_memory_gate; fi
+    fi
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
@@ -2893,6 +2924,8 @@ PY
     #   slug 충돌(레거시 'DEPT-N' 등재 등)은 여기서 거부(exit 2·위 trap이 예약 회수). A2 공통 헬퍼.
     validate_dept_name "$name" "allocate"
     reject_slug_collision "$name"
+    # 새 예약만 남은 자리. 폴더를 만들면 거절 뒤에도 다음 팀 제안이 이 번호를 건너뛴다.
+    new_dept_memory_gate
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     # ★계정격리(Fix1'): 기본계정 base 해석 → 부서별 fork dir(<base>-<name>). base 해석불가=fail-closed.
     # 기본계정은 CYS_DEPT_DEFAULT_ACCOUNT로 명시 지정한다(공개 배포본에 특정 오너 핸들을 박지 않는다 —
@@ -3276,6 +3309,7 @@ PY
     _creation_cleanup=keep
     if [ "$verb" = "NEW" ]; then _creation_cleanup=reserve; fi
     trap 'dept_creation_failed "$?" "$name" "$_creation_cleanup"' EXIT   # NEW만 예약회수, REUSE 등재 보존
+    if [ "$verb" = NEW ]; then new_dept_memory_gate; fi
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
     _spawned=1   # ★⑦: 신규 스폰 여부(0=재사용·REUSE_DEAD 재기동 포함) — 티켓 발급 로그 문면 구분용

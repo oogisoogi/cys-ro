@@ -150,16 +150,26 @@ module.exports = class {
     def test_all_questions(self):
         for style, expected in {
             "church-navy-gold": ["주제", "?", "Q1Q2Q3"],
-            "warm-family": ["주제", "1", "Q1", "2", "Q2", "3", "Q3"],
-            "solemn-ink": ["주제", "Q1", "Q2", "Q3", ""],
-            "research-data": ["주제", "RQ1", "Q1", "RQ2", "Q2", "RQ3", "Q3", ""],
-            "kids-bright": ["주제", "?", "Q1", "Q2", "Q3"],
             "nature-green": ["주제", "", "Q1Q2Q3"],
         }.items():
             with self.subTest(style=style):
                 pages, log = self.deck(style, [dict(kind="question", title="주제", qs=["Q1", "Q2", "Q3"])])
                 self.assertEqual(pages, [expected])
                 self.assertEqual(log, f"OK {style} 1장 → out.pptx\nSLIDES=1\n")
+
+    def test_question_rows(self):
+        for style, expected in {
+            "warm-family": [["주제", "1", "Q1", "2", "Q2"], ["주제 (계속)", "3", "Q3"]],
+            "solemn-ink": [["주제", "Q1", "Q2", ""], ["주제 (계속)", "Q3", ""]],
+            "research-data": [["주제", "RQ1", "Q1", "RQ2", "Q2", ""], ["주제 (계속)", "RQ3", "Q3", ""]],
+            "kids-bright": [["주제", "?", "Q1", "Q2"], ["주제 (계속)", "?", "Q3"]],
+        }.items():
+            with self.subTest(style=style):
+                pages, log = self.deck(style, [dict(kind="question", title="주제", qs=["Q1", "Q2", "Q3"])])
+                self.assertEqual(pages, expected)
+                self.assertIn("SLIDES=2", log)
+                self.assertIn("[경고] slides[0].qs: 3개", log)
+                self.assertNotIn("빈 항목", log)
 
     def test_typos_and_cards(self):
         cards = [dict(head=str(i), lines=["본문"]) for i in range(4)]

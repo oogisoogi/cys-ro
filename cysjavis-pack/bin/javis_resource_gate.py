@@ -2250,6 +2250,19 @@ def _available_mib():
     return None
 
 
+def _memory_check(value):
+    c = {"metric": "available_mib", "value": value, "soft": None, "hard": NEW_DEPT_MIN_MIB,
+         "level": "unavailable" if value is None else ("hard" if value < NEW_DEPT_MIN_MIB else "ok")}
+    if value is None:
+        c["reason"] = "남은 메모리 못 쟀음"
+    return c
+
+
+def new_dept_memory():
+    """새 부서 전용 빠른 검사 — 부서 목록·데몬 응답을 기다리지 않는다."""
+    return _memory_check(_available_mib())
+
+
 def measure(a):
     # 측정 실패는 0으로 조용히 넘기지 않고 measure_errors로 신호(P-ORCH-1) — 소비자(evaluate)가
     # 최소 soft로 격상해 '측정 실패=조용한 allow'를 차단한다.
@@ -2592,12 +2605,7 @@ def evaluate(m, a):
     add("servers", m["servers"], a.servers_soft, a.servers_hard)
     add("nodes", m["nodes"], a.nodes_soft, m["nodes_hard_effective"])
     if "available_mib" in m:
-        value = m["available_mib"]
-        c = {"metric": "available_mib", "value": value, "soft": None, "hard": NEW_DEPT_MIN_MIB,
-             "level": "unavailable" if value is None else ("hard" if value < NEW_DEPT_MIN_MIB else "ok")}
-        if value is None:
-            c["reason"] = "남은 메모리 못 쟀음"
-        checks.append(c)
+        checks.append(_memory_check(m["available_mib"]))
     # ★WP-7 N: 함대 CPU 축(hard 있음) · 호스트 load 축(soft 전용 — hard=None).
     if m.get("fleet_cpu_ratio") is None:
         # 축 미적용/측정 불능 — 값이 없으므로 트립이 아니다. 사유는 라벨에 붙여 침묵을 막는다

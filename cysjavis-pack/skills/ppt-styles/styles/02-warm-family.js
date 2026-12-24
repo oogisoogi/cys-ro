@@ -32,17 +32,17 @@ async function cardSlide(pres, d) {
     tx(s, c.head, { x: x + 0.2, y: y + 1.45, w: 2.4, h: 0.5, size: 24, bold: true, color: BROWN, font: HEAD, align: "center", name: "cardHead" });
     tx(s, runs(c.lines, 4), { x: x + 0.2, y: y + 2.0, w: 2.4, h: 1.2, size: 18, color: BROWN, font: BODY, align: "center", valign: "top", name: "cardBody" }); }
 }
-async function questionSlide(pres, d) {
+async function questionSlide(pres, d, offset = 0) {
   const s = pres.addSlide({ masterName: "TERRA" });
   tx(s, d.title, { x: 0.7, y: 0.4, w: 8.6, h: 0.7, size: 32, bold: true, color: WHITE, font: HEAD, name: "qTitle" });
   d.qs.forEach((q, i) => { const y = 1.35 + i * 1.85;
     box(pres, s, "roundRect", { x: 0.7, y, w: 8.6, h: 1.6, fill: WHITE, radius: 0.35, name: "bubble" });
     box(pres, s, "ellipse", { x: 1.0, y: y + 0.4, w: 0.8, h: 0.8, fill: APRICOT, name: "bubbleNo" });
-    tx(s, String(i + 1), { x: 1.0, y: y + 0.4, w: 0.8, h: 0.8, size: 24, bold: true, color: TERRA, font: HEAD, align: "center", name: "bubbleNoText" });
+    tx(s, String(offset + i + 1), { x: 1.0, y: y + 0.4, w: 0.8, h: 0.8, size: 24, bold: true, color: TERRA, font: HEAD, align: "center", name: "bubbleNoText" });
     tx(s, q, { x: 2.1, y: y + 0.15, w: 6.9, h: 1.3, size: 24, color: BROWN, font: BODY, name: "question" }); });
 }
 module.exports = { THEME, layouts, titleSlide, cardSlide, questionSlide,
-  meta: { id: "warm-family", no: 2, name: "따뜻한 가족 · 테라코타+살구",
+  meta: { id: "warm-family", no: 2, questionCap: 2, name: "따뜻한 가족 · 테라코타+살구",
     mood: ["따뜻한", "가족적", "포근한", "친근한", "부드러운", "환대", "교회학교", "학부모", "정겨운", "다정한"],
     palette: [["테라코타", TERRA], ["살구", APRICOT], ["따뜻한 흰색", WARM], ["올리브", OLIVE], ["짙은 갈색(글자)", BROWN]],
     fonts: { head: "나눔스퀘어라운드 Bold", body: "나눔스퀘어라운드", license: "네이버 나눔글꼴 · SIL OFL 1.1" },

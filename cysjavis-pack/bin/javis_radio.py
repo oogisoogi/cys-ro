@@ -1010,11 +1010,12 @@ def quarantined_seqs(ticket, node):
     ★두 필드는 층위가 다르다 — 섞으면 방류가 기배달로 오판된다:
       · `stdin_delivered` = 그 건에 stdin 직배달이 실제 있었는가(**불변 사실**). false 가
         한 행이라도 있으면 false 로 접는다 — '기배달 아님'의 충분조건(§3.4(d)·A24).
-      · `released`        = §6.2 방류가 수행됐는가(**상태**). true 가 한 행이라도 있으면 true.
+      · `released`        = §6.2 방류가 수행됐는가(**상태**). 각 대장에서 한 번이라도 방류돼야 true.
     """
     out = {}
     for kind, p in (("fence", fence_ledger(ticket, node)), ("pause", pause_ledger(ticket, node))):
         recs, _ = _jsonl_read(p)
+        released = {}
         for r in recs:
             s = r.get("seq")
             if not isinstance(s, int):
@@ -1023,18 +1024,20 @@ def quarantined_seqs(ticket, node):
             if cur is None:
                 cur = {"seq": s, "grade": r.get("grade"), "from": r.get("from"),
                        "stdin_delivered": bool(r.get("stdin_delivered")),
-                       "released": False, "kind": kind, "label": None, "batch": None}
+                       "released": True, "kind": kind, "label": None, "batch": None}
                 out[s] = cur
             if not r.get("stdin_delivered"):
                 cur["stdin_delivered"] = False
-            if r.get("released"):
-                cur["released"] = True
+            released[s] = released.get(s, False) or bool(r.get("released"))
             if r.get("label"):
                 cur["label"] = r["label"]
             if r.get("batch"):
                 cur["batch"] = r["batch"]
             if kind == "pause":
                 cur["kind"] = "pause"       # pause 격리는 확인 레코드 요구가 붙는다
+        for s, done in released.items():
+            if not done:
+                out[s]["released"] = False
     return out
 
 
@@ -1573,7 +1576,9 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         #   펜스를 판정에 **전혀 쓰지 않아** 비BLOCKER 메시지가 펜스 중에도 그대로
         #   표면화됐다(freeze 오염 차단이라는 §6 의 존재 이유가 무력). 이제 표면화 결정
         #   직전 META(재독본)로 판정하고, 격리 편입을 대장에 **즉시** 기록한다(A12 §6.3).
-        if q is None and enforce_fence and _fenced(meta, node, seq):
+        if enforce_fence and _fenced(meta, node, seq):
+            if q is not None:
+                continue  # 대장 방류와 현재 펜스는 별개다. 이미 기록한 건은 중복 기입하지 않는다.
             _quarantine_nonblocker(ticket, node, rec)
             quar[seq] = {"seq": seq, "grade": rec.get("grade"), "from": rec.get("from"),
                          "stdin_delivered": False, "released": False,
@@ -1727,7 +1732,7 @@ def surfaceable_records(ticket, node, cursor, records, meta, quar=None):
         q = quar.get(s)
         if q is not None and not q.get("released"):
             continue
-        if q is None and _fenced(meta, node, s):
+        if _fenced(meta, node, s):
             continue
         out.append(r)
     return out
@@ -1767,32 +1772,32 @@ def pause_hold(ticket, node, cursor, records, meta):
 
 def fyi_hold(ticket, node, candidates):
     """§5.2(d) — FYI 단독 신규는 wake 를 발동하지 않는다(digest 코얼레싱).
-    (surface_now, note). 비FYI 가 하나라도 있으면 즉시 표면화하며 FYI 는 동승한다.
+    (surface_now, note, 다음 판정 시각). 비FYI 가 하나라도 있으면 즉시 표면화하며 FYI 는 동승한다.
     보류가 30분을 넘기면 단독 digest 1회를 내보낸다 — 무기한 미도달을 막는 상한이다."""
     hp = _tp(ticket, ".fyi-hold-%s.json" % _safe(node))
     if not candidates:
-        return False, ""
+        return False, "", None
     if any((r.get("grade") or "") != "FYI" for r in candidates):
         if os.path.exists(hp):
             try:
                 os.unlink(hp)
             except OSError:
                 pass
-        return True, ""
+        return True, "", None
     st = _read_json(hp, default=None) or {}
     first = st.get("first_ts")
     now = _now()
     if not isinstance(first, (int, float)):
         javis_lock.atomic_write_json(hp, {"first_ts": now,
                                           "seqs": [r.get("seq") for r in candidates]})
-        return False, "FYI 단독 %d건 — 보류(digest 코얼레싱)" % len(candidates)
+        return False, "FYI 단독 %d건 — 보류(digest 코얼레싱)" % len(candidates), now + FYI_DIGEST_SEC
     if now - first < FYI_DIGEST_SEC:
-        return False, "FYI 단독 %d건 — 보류 %.0fs" % (len(candidates), now - first)
+        return False, "FYI 단독 %d건 — 보류 %.0fs" % (len(candidates), now - first), first + FYI_DIGEST_SEC
     try:
         os.unlink(hp)
     except OSError:
         pass
-    return True, "FYI digest(%.0f분 경과 — 단독 1회)" % (FYI_DIGEST_SEC / 60.0)
+    return True, "FYI digest(%.0f분 경과 — 단독 1회)" % (FYI_DIGEST_SEC / 60.0), None
 
 
 def _write_hb(ticket, node, last_surfaced_ts, generation):
@@ -1878,6 +1883,7 @@ def cmd_wait(a):
     last_surfaced = None
     polls = 0
     last_sig = None
+    fyi_due = None
     try:
         while True:
             polls += 1
@@ -1891,8 +1897,9 @@ def cmd_wait(a):
 
             # ★A5-R03 — 세그먼트·META·pause 무변경이면 재판독·재해시·표면화를 통째로 건너뛴다.
             sig = _poll_signature(ticket, thread, node)
-            if sig != last_sig:
+            if sig != last_sig or (fyi_due is not None and _now() >= fyi_due):
                 last_sig = sig
+                fyi_due = None  # 새 판정에서도 FYI 단독 보류일 때만 다시 예약
                 records, diag = read_thread(ticket, thread)
                 _report_corruption(ticket, thread, diag)
                 _notify_rotation_problems(ticket, thread, verify_rotation(ticket, thread))
@@ -1928,7 +1935,7 @@ def cmd_wait(a):
                 elif fseq > cursor:     # §4.2 wake 판정 = 단조 seq 비교 하나(카운트 기반 금지)
                     promote_injected(ticket, node, thread)  # §3.11(c) ENQUEUED→INJECTED 재확인
                     cand = surfaceable_records(ticket, node, cursor, records, meta)
-                    go, note = fyi_hold(ticket, node, cand)
+                    go, note, fyi_due = fyi_hold(ticket, node, cand)
                     if go or not cand:
                         payload, disp, settled, _h = build_delta(ticket, node, thread, cursor,
                                                                  records, meta)

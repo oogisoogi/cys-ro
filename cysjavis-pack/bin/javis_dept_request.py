@@ -603,14 +603,28 @@ def resource_check():
             return json.loads(ov)
         except ValueError:
             return {"verdict": "unknown"}
+    # 윈 부서 12곳이 각 5초 무응답이면 아래 자식의 60초를 다 쓴다. 부모에서 먼저 판정한다.
+    try:
+        from javis_resource_gate import new_dept_memory
+        memory = new_dept_memory()
+    except Exception:  # 팩 스큐 등 — 나머지 자원 검사는 그대로
+        memory = {"value": None, "level": "unavailable"}
+    measured = {"available_mib": memory["value"]}
+    if memory["level"] == "hard":
+        return {"verdict": "hard_block", "measured": measured, "checks": [memory], "trips": [memory]}
     gate = os.path.join(HERE, "javis_resource_gate.py")
     try:
         p = subprocess.run([sys.executable, gate, "check", "--json", "--formation-size", "3"],
                            env=dict(os.environ, CYS_GATE_NEW_DEPT="1"),
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, **NOWIN)
-        return json.loads(p.stdout)
+        doc = json.loads(p.stdout)
+        if not doc.get("measured"):
+            doc["measured"] = measured
+        else:
+            doc["measured"].setdefault("available_mib", memory["value"])
+        return doc
     except Exception:
-        return {"verdict": "unknown"}
+        return {"verdict": "unknown", "measured": measured}
 
 
 # ── 카드 ──────────────────────────────────────────────────────────────────────

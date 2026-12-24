@@ -89,8 +89,8 @@ async function main() {
     const d = norm(sl, { kind: "", ...tpl }, `slides[${i}]`, src, null);
     const key = sl.kind === "question" ? "qs" : "cards";
     const need = minCount(src, key);
-    // 질문 견본은 모두 2개지만 목록 전체를 그리는 스타일은 나누지 않는다.
-    const cap = key === "qs" ? need : (sl.kind === "cards" && tpl.cards?.length);
+    // 반복 배치의 장당 상한은 빈칸을 채울 최소 개수와 다르다.
+    const cap = key === "qs" ? (m.questionCap ?? need) : (sl.kind === "cards" && tpl.cards?.length);
     if (cap && d[key].length > cap) {
       const where = `slides[${i}].${key}`;
       warn.push(`${where}: ${d[key].length}개 → 이 스타일 한 장에 ${cap}개라 ${Math.ceil(d[key].length / cap)}장으로 나눔`);
@@ -105,7 +105,7 @@ async function main() {
             part.qs[0] = "(계속) " + part.qs[0]; // 제목을 그리지 않는 두 스타일
           } else part.title += " (계속)";
         }
-        await st[fn](pres, part); count++;
+        await st[fn](pres, part, p * cap); count++;
       }
       continue;
     }

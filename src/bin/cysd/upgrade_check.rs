@@ -295,7 +295,7 @@ mod tests {
         for id in SKIPS {
             assert!(py.contains(&format!("cid = \"{id}\"")), "점검 스크립트에 {id} 가 없다 — --skip 이 조용히 빗나간다");
         }
-        let mut c = std::process::Command::new("python3");
+        let mut c = cys::python_command("python3");
         set_up(&mut c, Path::new("/app"), Path::new("/p/javis_preflight.py"), Path::new("/h/.cys"), Path::new("/s/cys.sock"));
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..2], ["/p/javis_preflight.py".to_string(), "--fix".to_string()]);

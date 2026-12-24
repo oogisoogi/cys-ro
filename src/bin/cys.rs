@@ -17466,29 +17466,48 @@ enum LaunchLineVerdict {
     Mangled,
 }
 
+/// 순수 — 화면에서 읽은 글이 `sent` 로 글자 그대로 끝나는가. `pads`(데몬이 알린 줄 끝 채움 칸 자리)의 빈칸만 있어도 없어도 된다
+/// (TICKET=cysr-1124-bootcso-1224 · 윈 12-24 좌석 73 「교역자 실_2」 — `cys::terminal_screen::wrapped_text_with_pads`).
+fn ends_with_line(seen: &[char], sent: &[char], pads: &[usize]) -> bool {
+    let mut at = vec![seen.len()]; // 여기까지 맞은 화면 자리들(채움 칸을 센 길 · 넘긴 길)
+    for c in sent.iter().rev() {
+        let skipped: Vec<usize> = at.iter().filter(|&&i| i > 0 && pads.contains(&(i - 1))).map(|i| i - 1).collect();
+        at.extend(skipped);
+        at.retain(|&i| i > 0 && seen[i - 1] == *c);
+        at.iter_mut().for_each(|i| *i -= 1);
+        at.sort_unstable();
+        at.dedup();
+    }
+    !at.is_empty()
+}
+
 /// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
 fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
-    launch_line_verdict_observed(cursor_left, launch_line, false)
+    launch_line_verdict_observed(cursor_left, launch_line, false, &[])
 }
 
 /// ★(codex 1R MAJOR 1) 위 + 데몬 잘림 표지(`cursor_left_clipped`). 잘린 관측(논리 줄 앞이 그리드 밖)에서 보낸 줄 전체가 안 보이면
 /// 훼손이 아니라 **아직 모름 = 아직 없음 쪽**(지우지 않고 기다리다 상한 뒤 종전대로 Return). 잘림이어도 전체가 보이면 온전.
-fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool) -> LaunchLineVerdict {
-    let left = cursor_left.trim_end();
-    let line = launch_line.trim();
-    if line.is_empty() || left.ends_with(line) {
+fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool, pads: &[usize]) -> LaunchLineVerdict {
+    let left: Vec<char> = cursor_left.trim_end().chars().collect();
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    if ends_with_line(&left, &line, pads) {
         return LaunchLineVerdict::Intact;
     }
     if clipped {
         return LaunchLineVerdict::Absent;
     }
-    let n = line.chars().count();
-    let tail: String = line.chars().skip(n.saturating_sub(16)).collect();
-    if left.ends_with(&tail) {
+    if ends_with_line(&left, &line[line.len().saturating_sub(16)..], pads) {
         LaunchLineVerdict::Mangled
     } else {
         LaunchLineVerdict::Absent
     }
+}
+
+/// 데몬의 `surface.read_text` 응답으로 가른다. None = 커서 왼쪽 칸이 없는 옛 데몬(종전대로 Return) · 그 밖의 칸이 없으면 종전 판정.
+fn launch_line_verdict_of(r: &Value, launch_line: &str) -> Option<LaunchLineVerdict> {
+    let pads: Vec<usize> = r["cursor_left_pads"].as_array().into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as usize).collect();
+    Some(launch_line_verdict_observed(r["cursor_left"].as_str()?, launch_line, r["cursor_left_clipped"].as_bool().unwrap_or(false), &pads))
 }
 
 /// ★(B1 ② · F5) 「아직 없음」 을 기다리는 상한(밀리초) — 넘으면 오늘처럼 Return(맥 tty 에 쌓였다 늦게 그려지는 줄을 오늘보다 나쁘게 만들지 않는다).
@@ -17504,10 +17523,8 @@ fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), S
     let mut retyped = false;
     loop {
         let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
-        let Some(left) = r["cursor_left"].as_str() else { return Ok(()) }; // 옛 데몬 = 종전
-        // ★(codex 1R MAJOR 1) 잘림 표지 — 없으면(이 칸 이전 데몬) 잘림 아님으로 본다(종전 판정)
-        let clipped = r["cursor_left_clipped"].as_bool().unwrap_or(false);
-        match launch_line_verdict_observed(left, launch_line, clipped) {
+        let Some(verdict) = launch_line_verdict_of(&r, launch_line) else { return Ok(()) }; // 옛 데몬 = 종전
+        match verdict {
             LaunchLineVerdict::Intact => return Ok(()),
             LaunchLineVerdict::Absent => {
                 if std::time::Instant::now() >= deadline {

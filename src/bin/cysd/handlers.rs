@@ -7994,6 +7994,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 &env_pairs,
                 cfg_override,
                 declared_agent,
+                param_str(&params, "title_agent"), // launch-agent 만 싣는다 — 이 좌석이 띄우려는 에이전트
             ) {
                 Ok(s) => {
                     // ★B14(오너 관측 2026-09-19 · master 판정 2026-09-20) — 제목의 **번호 칸**.
@@ -10096,7 +10097,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // Accurate visible screen, reconstructed by the vt100 grid.
                 let p = surface.parser.lock().unwrap_or_else(|e| e.into_inner());
                 layout_text = Some(crate::governance::screen_rows_text(p.screen()));
-                cursor_left = Some(crate::governance::cursor_left_view(p.screen()));
+                cursor_left = Some(cys::terminal_screen::cursor_left_view(p.screen()));
                 (p.screen().contents(), "grid")
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
@@ -10107,10 +10108,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if let Some(layout_text) = layout_text {
                 result["layout_text"] = json!(layout_text);
             }
-            if let Some((cursor_left, clipped)) = cursor_left {
+            if let Some((cursor_left, clipped, pads)) = cursor_left {
                 result["cursor_left"] = json!(cursor_left);
                 // ★(codex 1R MAJOR 1) 논리 줄 앞이 그리드 밖으로 잘렸는가 — 참이면 `cursor_left` 는 꼬리뿐(관측 불완전)
                 result["cursor_left_clipped"] = json!(clipped);
+                result["cursor_left_pads"] = json!(pads);
             }
             Reply::Single(ok_response(&id, result))
         }
@@ -28023,6 +28025,109 @@ mod tests {
         assert_eq!(saved("worker-2"), Value::Null, "옛 기록의 빈칸은 빈칸 그대로");
     }
 
+    /// bootcso 시험의 상자: 저장된 cso 줄 하나 + `params` 로 막 만든 좌석.
+    fn bootcso_seat(session: Value, params: Value) -> (Arc<Daemon>, u64, Value) {
+        let daemon = isolated_daemon();
+        let old = json!({"role": "cso", "agent": "claude", "agent_bin": "claude", "cwd": "/w", "title": "69 · cso", "session_id": session,
+                         "seat_profile": "/acct", "config_dir_authority": "os"});
+        let file = crate::state::state_dir(&daemon.socket_path).join("topology.json");
+        std::fs::write(file, json!({"entries": [old.clone()], "tombstones": []}).to_string()).unwrap();
+        let r = create_rpc(&daemon, params);
+        let sid = r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        (daemon, sid, old)
+    }
+
+    /// 파일에 적힌 cso 줄(phoenix 가 읽는다)과 `system.topology` 가 주는 cso 줄(`cys restore` 가 읽는다).
+    fn bootcso_rows(daemon: &Arc<Daemon>) -> (Value, Value) {
+        let of = |v: &Value| v.as_array().unwrap().iter().find(|e| e["role"] == json!("cso")).cloned().unwrap_or(Value::Null);
+        let raw = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join("topology.json")).unwrap();
+        (of(&serde_json::from_str::<Value>(&raw).unwrap()["entries"]), of(&crate::governance::load_saved_topology(daemon).0))
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 윈 12-24 07:31 좌석 73): 다시 띄우던 좌석이 에이전트를 등록하기 앞에 실패해 닫혀도 앞 기록(에이전트 · 대화)이
+    /// 남는다. 종전: 새 좌석의 빈 줄이 앞 줄을 덮고 닫힌 뒤에도 그 빈 줄이 남아, 다음 `cys restore` 가 모두 「agent 미상 — 건너뜀」 으로 헛돌았다.
+    #[test]
+    fn a_failed_relaunch_keeps_the_row_it_was_restoring() {
+        for session in [json!(R3_A), Value::Null] {
+            let (d, sid, old) = bootcso_seat(session.clone(), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+            assert_eq!(bootcso_rows(&d).0["session_id"], Value::Null, "아직 등록하지 않은 대화를 이어졌다고 적었다");
+            crate::governance::close_surface(&d, sid, crate::governance::CloseCause::Reap).unwrap();
+            assert_eq!(bootcso_rows(&d), (old.clone(), old), "저장된 대화 = {session}");
+        }
+    }
+
+    /// 같은 틈에 데몬이 꺼진 경우 — 다음 데몬이 뜰 때 앞 줄로 되돌려 적는다.
+    #[test]
+    fn a_daemon_that_dies_during_a_relaunch_keeps_the_row() {
+        let (d, _, old) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+        let next = Daemon::new(d.socket_path.clone());
+        crate::governance::settle_resuming_rows(&next);
+        assert_eq!(bootcso_rows(&next), (old.clone(), old));
+    }
+
+    /// 대조: 에이전트나 대화를 등록한 좌석 · launch-agent 가 아닌 좌석 · 사람이 닫은 좌석은 종전 그대로다.
+    #[test]
+    fn only_an_unregistered_launch_keeps_the_row() {
+        use crate::governance::{close_surface, persist_topology, CloseCause};
+        let launch = json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"});
+        let after = |params: Value, agent: Option<&str>, session: Option<&str>, cause| {
+            let (d, sid, _) = bootcso_seat(json!(R3_A), params);
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            *s.agent_meta.lock().unwrap() = agent.map(|a| (a.into(), a.into()));
+            *s.agent_session_id.lock().unwrap() = session.map(String::from);
+            persist_topology(&d);
+            close_surface(&d, sid, cause).unwrap();
+            let row = bootcso_rows(&d).1;
+            (row["agent"].clone(), row["session_id"].clone())
+        };
+        assert_eq!(after(launch.clone(), Some("claude"), None, CloseCause::Reap), (json!("claude"), Value::Null), "에이전트를 등록한 좌석");
+        assert_eq!(after(launch.clone(), Some("codex"), None, CloseCause::Reap), (json!("codex"), Value::Null), "다른 에이전트가 앉은 좌석");
+        assert_eq!(after(launch.clone(), None, Some(R3_B), CloseCause::Reap), (Value::Null, json!(R3_B)), "다른 대화를 등록한 좌석");
+        assert_eq!(after(json!({"cmd": "sleep 30", "role": "cso"}), None, None, CloseCause::Reap), (Value::Null, Value::Null), "사람이 연 창");
+        assert_eq!(after(launch, None, None, CloseCause::OwnerClose), (Value::Null, Value::Null), "사람이 닫은 좌석은 되살릴 목록에 없다");
+    }
+
+    /// codex 1R(TICKET=cysr-1124-join-1224) — 앞 줄을 품는 근거는 「그 좌석이 같은 에이전트를 띄우려고 태어났다」 하나다(역할 이름의 표시가 아니다).
+    #[test]
+    fn a_seat_keeps_only_the_row_of_the_agent_it_was_born_to_launch() {
+        use crate::governance::{close_surface, CloseCause};
+        // ⑴ 다른 에이전트로 바꾸려던 좌석 — 앞 claude 대화를 되살리지 않는다.
+        let (d, sid, _) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "codex"}));
+        close_surface(&d, sid, CloseCause::Reap).unwrap();
+        assert_eq!(bootcso_rows(&d).1["session_id"], Value::Null, "codex 를 띄우다 실패했는데 claude 대화를 되살렸다");
+        // ⑵ 앞선 기동이 끝난 뒤 사람이 연 셸이 같은 역할을 쥔다 — 옛 기동의 표시가 남지 않는다.
+        let (d, sid, _) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+        close_surface(&d, sid, CloseCause::Reap).unwrap();
+        let shell = create_rpc(&d, json!({"cmd": "sleep 30"}))["result"]["surface_id"].as_u64().unwrap();
+        d.surfaces.lock().unwrap()[&shell].role.lock().unwrap().replace("cso".into());
+        d.roles.lock().unwrap().insert("cso".into(), shell);
+        crate::governance::persist_topology(&d);
+        assert!(!bootcso_rows(&d).0["resuming"].is_object(), "사람이 연 셸이 옛 대화를 품었다");
+        // ⑶ 역할 이름이 바뀌어 앉은 좌석(worker → worker-2)도 제 앞 줄을 지킨다.
+        let d = isolated_daemon();
+        let row = |r: &str, s: &str| json!({"role": r, "agent": "claude", "agent_bin": "claude", "cwd": "/w", "title": r, "session_id": s});
+        let file = crate::state::state_dir(&d.socket_path).join("topology.json");
+        std::fs::write(&file, json!({"entries": [row("worker-2", R3_B)], "tombstones": []}).to_string()).unwrap();
+        create_rpc(&d, json!({"cmd": "sleep 30", "role": "worker"}));
+        let sid = create_rpc(&d, json!({"cmd": "sleep 30", "role": "worker", "title_agent": "claude"}))["result"]["surface_id"].as_u64().unwrap();
+        assert_eq!(d.surfaces.lock().unwrap()[&sid].role.lock().unwrap().as_deref(), Some("worker-2"), "전제");
+        close_surface(&d, sid, CloseCause::Reap).unwrap();
+        let saved = crate::governance::load_saved_topology(&d).0;
+        assert!(saved.as_array().unwrap().contains(&row("worker-2", R3_B)), "{saved}");
+    }
+
+    /// codex 2R — 줄 끝 채움 칸의 자리가 `surface.read_text` 응답까지 실린다(기동 줄 대조의 재료).
+    #[test]
+    fn read_text_carries_the_pad_positions() {
+        let d = isolated_daemon();
+        let sid = create_rpc(&d, json!({"cmd": "sleep 30", "rows": 10, "cols": 42}))["result"]["surface_id"].as_u64().unwrap();
+        *d.surfaces.lock().unwrap()[&sid].parser.lock().unwrap() = vt100::Parser::new(10, 10, 0);
+        d.surfaces.lock().unwrap()[&sid].parser.lock().unwrap().process("123456789 실_2".as_bytes());
+        let req = Request { id: json!(1), method: "surface.read_text".into(), params: json!({"surface_id": sid}) };
+        let Reply::Single(r) = dispatch(&d, req, Some(993_001)) else { panic!("단일 응답이 아니다") };
+        assert_eq!((&r["result"]["cursor_left"], &r["result"]["cursor_left_pads"]), (&json!("123456789 실_2"), &json!([9])), "{r}");
+    }
+
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.
     #[test]
     fn r3_1_clear_on_roleless_seat_repins_without_persist() {
@@ -28919,7 +29024,7 @@ mod tests {
         let own = seat_profile(&home, ".cys/claude-dept-x", "u-ffr", "restored@example.test", true);
         let cfg = format!("{}/", home.join(".cys/claude-dept-x").to_string_lossy());
         let s = daemon
-            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker-r1".into()), 24, 80, &[], Some(cfg), None)
+            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker-r1".into()), 24, 80, &[], Some(cfg), None, None)
             .expect("create surface");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         assert!(!s.config_dir_trusted, "restore 모양 좌석이어야 한다(검체 전제)");
@@ -38227,7 +38332,7 @@ mod tests {
                 80,
                 &env,
                 cfg.map(|c| c.to_string()),
-                None,
+                None, None,
             ))
             .expect("create seat");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
@@ -38261,7 +38366,7 @@ mod tests {
                 80,
                 &[],
                 None,
-                None,
+                None, None,
             ))
             .expect("create caller");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
@@ -38490,7 +38595,7 @@ mod tests {
                 80,
                 &[],
                 Some(rc_cfg()), // 값은 같지만 **출처가 호출자**다,
-                None,
+                None, None,
             )
             .expect("create forged caller");
         daemon2.surfaces.lock().unwrap().insert(forged.id, forged.clone());
@@ -38886,7 +38991,7 @@ mod tests {
                 80,
                 &[],
                 None,
-                None,
+                None, None,
             )
             .expect("create caller");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
@@ -39052,7 +39157,7 @@ mod tests {
                     80,
                     env,
                     None,
-                    None,
+                    None, None,
                 )
                 .expect("create")
         };

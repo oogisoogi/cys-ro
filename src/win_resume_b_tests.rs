@@ -165,9 +165,9 @@ fn n3_launch_line_residue_after_clear() {
 fn m1_clipped_observation_is_not_mangled() {
     use LaunchLineVerdict::*;
     let tail_only: String = SENT.chars().skip(5).collect();
-    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true), Absent, "잘린 관측을 훼손으로 갈랐다");
-    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false), Mangled, "대조군: 잘림 아님이면 훼손");
-    assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true), Intact);
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, true, &[]), Absent, "잘린 관측을 훼손으로 갈랐다");
+    assert_eq!(launch_line_verdict_observed(&tail_only, SENT, false, &[]), Mangled, "대조군: 잘림 아님이면 훼손");
+    assert_eq!(launch_line_verdict_observed(&format!("x> {SENT}"), SENT, true, &[]), Intact);
 }
 
 /// ★(codex 1R MAJOR 2) 줄 지움은 **빈 입력줄을 실제로 본 경우만** 성공 — 키 거부·되읽기 실패는 성공이 아니다(그 위에 다시 치면 합쳐진 줄이
@@ -213,4 +213,114 @@ fn m4_return_evidence_is_written_after_the_return_and_printed_per_role() {
     assert!(win(src, ins, 400).contains("restore_print_launch_returned(role, Some(sid));"));
     let fr = src.find("let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));").expect("fresh");
     assert!(win(src, fr, 300).contains("restore_print_launch_returned(role, made);"));
+}
+
+/// 윈 콘솔 꼴로 그린다 — 줄 끝 한 칸에 한글이 안 들어가면 빈칸을 실제로 보내고 다음 줄에 쓴다.
+fn drawn(text: &str, rows: u16, cols: u16) -> vt100::Parser {
+    let mut p = vt100::Parser::new(rows, cols, 100);
+    let mut col = 0;
+    for c in text.chars() {
+        let w = if c.is_ascii() { 1 } else { 2 };
+        if col + w > cols {
+            if col < cols {
+                p.process(b" ");
+            }
+            col = 0;
+        }
+        p.process(c.to_string().as_bytes());
+        col += w;
+    }
+    p
+}
+
+/// 데몬이 읽는 함수 → 응답 칸 → 이쪽 판정까지 한 줄로(연결을 빼면 아래 시험이 붉다).
+fn judged(p: &vt100::Parser, line: &str) -> LaunchLineVerdict {
+    let (left, clipped, pads) = cys::terminal_screen::cursor_left_view(p.screen());
+    launch_line_verdict_of(&serde_json::json!({"cursor_left": left, "cursor_left_clipped": clipped, "cursor_left_pads": pads}), line).unwrap()
+}
+
+/// ★TICKET=cysr-1124-bootcso-1224(윈 12-24 07:31 좌석 73): 줄 끝의 채움 칸은 훼손이 아니다. 윈 실기의 좌석 넷 줄을 폭마다 넣어 본다 ·
+/// 대조 = 첫 글자가 정말 빠진 줄(12-17 「laude」)은 모든 폭에서 훼손이다.
+#[test]
+fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
+    let user = "C:\\Users\\교역자실_2"; // secret-scan: 가짜 이름
+    let mut padded = 0;
+    for (cwd, id, file) in [
+        ("", "dae10ded-2036-449b-b342-59e8315c95a9", "master-6558e297"),
+        ("\\cso", "5345c5bb-e8c2-4b44-ad29-9b9ae2bef159", "cso-d27fc7bf"),
+        ("\\workers\\w1", "b0466b3a-df48-40e8-9bd9-78615ef4a4bd", "worker-d27fc7bf"),
+        ("\\workers\\w2", "d4bfc796-c16c-4c5d-86dc-1e45f93d82a3", "worker-2-d27fc7bf"),
+    ] {
+        let line = format!("claude --dangerously-skip-permissions --resume {id} --settings \"{user}\\.cys\\seat-settings\\{file}.json\"");
+        let prompt = format!("PS {user}\\install-jarvis{cwd}> ");
+        for cols in 24..=240 {
+            let seen = drawn(&format!("{prompt}{line}"), 40, cols);
+            padded += usize::from(!cys::terminal_screen::cursor_left_view(seen.screen()).0.ends_with(&line));
+            assert_eq!(judged(&seen, &line), LaunchLineVerdict::Intact, "{file} · 폭 {cols}");
+            assert_eq!(judged(&drawn(&format!("{prompt}{}", &line[1..]), 40, cols), &line), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols}");
+        }
+    }
+    assert!(padded > 0, "전제: 채움 칸이 든 폭이 없다");
+}
+
+/// codex 1R 의 표 — 줄 끝이 아닌 자리의 빈칸은 하나도 넘기지 않는다. 바뀐 줄이 넘어가도 되는 폭은 **두 화면이 글자까지 같은 폭**뿐이다(가를 수 없다).
+#[test]
+fn only_a_blank_at_the_edge_of_a_row_is_forgiven() {
+    use LaunchLineVerdict::*;
+    let line = "claude --settings \"C:/Work 한글/교역자실/영문 'a b'/seat-settings-cso.json\"";
+    let at = |l: &str, cols| drawn(&format!("PS> {l}"), 40, cols);
+    let v = |l: &str, cols| judged(&at(l, cols), line);
+    let both = line.replace("Work 한글", "Work한글").replace("교역자실", "교역 자실");
+    let mut same = vec![];
+    for cols in 24..=100 {
+        assert_eq!(v(line, cols), Intact, "원문 · 폭 {cols}");
+        for bad in [
+            line.replace("교역자실", "교역 자실"),
+            line.replace("Work 한글", "Work한글"),
+            line.replace("Work 한글", "Work  한글"),
+            line.replace("교역자실", "교자실"),
+            line.replace("한글", "글한"),
+            line.replace("'a b'", "a b'"),
+            line.replace("cso", "c so"),
+            both.clone(),
+        ] {
+            if at(&bad, cols).screen().contents() == at(line, cols).screen().contents() {
+                same.push((cols, bad));
+            } else {
+                assert_ne!(v(&bad, cols), Intact, "{bad} · 폭 {cols}");
+            }
+        }
+    }
+    assert!(same.len() <= 4 && same.iter().all(|(_, b)| *b != both), "{same:?}");
+}
+
+/// codex 2R M2 — 높이만 바뀌어도 접힘 표시가 지워지고, 한 행짜리 화면은 접힘이 남지 않는다. 그때는 「훼손」 이 아니라 「아직 모름」 이다(좌석을 닫지 않는다).
+#[test]
+fn a_line_whose_wrap_record_is_gone_is_not_called_mangled() {
+    let line = "claude --settings \"C:/Work/교역자실/seat-settings-cso.json\"";
+    for text in [line.to_string(), line.replace("교역자실", "church")] {
+        for cols in 24..=60 {
+            for rows in [9, 11] {
+                let mut p = drawn(&format!("PS> {text}"), 10, cols);
+                p.set_size(rows, cols);
+                assert_ne!(judged(&p, &text), LaunchLineVerdict::Mangled, "높이 10 → {rows} · 폭 {cols}");
+            }
+            assert_ne!(judged(&drawn(&format!("PS> {text}"), 1, cols), &text), LaunchLineVerdict::Mangled, "한 행 · 폭 {cols}");
+        }
+    }
+    // 대조: 한 줄에 다 들어온 훼손은 위에 다른 출력이 있어도 여전히 훼손이다.
+    let mut p = vt100::Parser::new(10, 120, 0);
+    p.process(format!("Loading profile...\r\nPS> {}", &line[1..]).as_bytes());
+    assert_eq!(judged(&p, line), LaunchLineVerdict::Mangled);
+}
+
+/// codex 2R M1 — 아주 긴 줄도 스택을 넘기지 않는다(2MiB 스택 · 7만 자).
+#[test]
+fn a_very_long_launch_line_does_not_overflow_the_stack() {
+    let line = "x".repeat(70_000);
+    let long = line.clone();
+    let ok = std::thread::Builder::new().stack_size(2 << 20).spawn(move || judged(&drawn(&long, 180, 400), &long)).unwrap().join().unwrap();
+    assert_eq!(ok, LaunchLineVerdict::Intact);
+    let seen: Vec<char> = " ".repeat(4_000).chars().collect();
+    assert!(!ends_with_line(&seen, &"y".repeat(9).chars().collect::<Vec<_>>(), &(0..4_000).collect::<Vec<_>>()));
 }

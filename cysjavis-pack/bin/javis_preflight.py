@@ -1836,9 +1836,25 @@ def _statusline_prev_of_ours(cmd):
         else:
             return False
     is_ours = _statusline_cmd_is_ours(core) or _hook_cmd_is_ours(core, "cys-statusline.sh")   # 검증 r4 B: 정확 꼴만
+    #   ★1.1.24 윈: 런처 표기만 다른 우리 줄(`bash "…"` ↔ `C:/…/bash.exe "…"`)도 우리 것 — 안 그러면 우리 줄을 사람 줄로 보고 겹겹이 감싼다.
+    is_ours = is_ours or _win_cmd_is_launcher_variant(core, "cys-statusline.sh")
     if not is_ours:
         return False
     return wrapped
+
+
+def _statusline_runs_ours(cmd):
+    """어느 경로든 cys-statusline.sh 를 **실행하는** 상태줄이면 (감싼 사람 줄, 그 스크립트와 런처가 지금 있는가), 아니면 None(글에 이름만 든 줄)."""
+    try:
+        toks = shlex.split(cmd)
+    except (ValueError, AttributeError):
+        return None
+    head = "CYS_PREV_STATUSLINE="
+    prev = toks.pop(0)[len(head):] if toks and toks[0].startswith(head) else ""
+    names = [t.replace("\\", "/").rsplit("/", 1)[-1] for t in toks]
+    if names[-1:] != ["cys-statusline.sh"] or not set(names[:-1]) <= {"env", "sh", "bash", "bash.exe"}:
+        return None
+    return prev, all(os.path.isfile(os.path.expanduser(t)) for t in toks if "/" in t or "\\" in t)
 
 
 def _prune_stale_hook_entries(arr, script_name, desired):
@@ -2504,7 +2520,7 @@ def resolve_registration_targets():
 #   ③파싱 실패 = 거부(빈 dict 로 대체 금지) ④최초 1회 백업 보존 ⑤mkstemp+replace 원자 교체.
 #   락 사용 불가(백엔드 부재)여도 **쓰기는 진행**한다 — 직렬화 상실은 열화이고, 등록 자체를
 #   포기하면 훅이 사라진다(가용성 우선·조용하지 않게 사유를 반환값에 싣지 않고 stderr 로 남긴다).
-def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
+def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_timeout=10.0):
     """settings.json 을 락 아래에서 읽고-바꾸고-원자적으로 쓴다.
 
     `mutate(data) -> None|str` : data(dict)를 제자리 수정. 문자열을 반환하면 그 사유로 중단(무쓰기).
@@ -2524,7 +2540,7 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False):
     if _lock is not None:
         try:
             lock = _lock.FileLock(settings_path + ".cys-lock", owner="preflight-settings",
-                                  blocking=True, timeout=10.0, soft=True)
+                                  blocking=True, timeout=lock_timeout, soft=True)
             lock.acquire()
             if lock.status != _lock.ACQUIRED and require_lock:
                 return "settings 락 미획득(%s) — 이번 런 건너뜀: %s" % (lock.status, settings_path)
@@ -3515,7 +3531,7 @@ class Preflight:
             return False
         return _statusline_cmd_is_ours(sl.get("command", ""))
 
-    def _register_statusline(self, settings_path):
+    def _register_statusline(self, settings_path, writer=None):
         """statusLine 등록. 성공=None, 실패=사유 문자열. 기존 statusLine은 CYS_PREV_STATUSLINE로
         래핑해 체인 보존(덮어쓰기 금지) — _register_hook과 동일한 symlink 거부·파싱 거부·최초
         백업·원자적 쓰기 철학."""
@@ -3540,8 +3556,10 @@ class Preflight:
                 cmd = "CYS_PREV_STATUSLINE=%s %s" % (shlex.quote(inner), base)
             else:
                 cmd = base
-            data["statusLine"] = {"type": "command", "command": cmd}
+            data["statusLine"] = {**(prev if isinstance(prev, dict) else {}), "type": "command", "command": cmd}   # 사용자의 다른 칸(padding 등)은 그대로
 
+        if writer is not None:   # 좌석 앞 배선 — 변이만 모은다(쓰기는 c32_seat_register 가 같은 소유자로 1회)
+            return writer(settings_path, _mutate)
         return _settings_rmw(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
 
     def c32_statusline(self):
@@ -3580,6 +3598,61 @@ class Preflight:
         else:
             self.add(cid, WARN, "statusLine 미등록 프로필: %s — --fix로 설치(claude 재시작 후 적용)"
                      % ", ".join(unregistered))
+
+    def c32_seat_register(self):
+        """좌석 claude 가 설정을 읽기 **전에** 상태줄(C32) · 자기교정 훅(C28) · 질문 관문 훅(C55)의 빠진 줄만 채운다.
+
+        왜: 이 줄들은 부트 ①의 전체 `--fix` 만 넣었고 그 부트는 「너는 마스터다」 선언에서만 돈다. 첫 부트의 --fix 가 중간에
+        죽은 기기(윈 12-17 · C28 WinError 5)는 판을 두 번 올려도 대화를 이어받아 선언이 없으니 계정 사용량이 영영 비었다.
+        · 점검이 아니다 — self-test · 능력 게이트(데몬 물음)는 부르지 않는다. 이미 있는 줄은 고치지도 다시 쓰지도 않는다.
+        · 프로필마다 쓰기 1회(잠금 안에서 다시 보고, 그새 다 찼으면 안 쓴다) · 잠금 없이는 쓰지 않는다 · 한 프로필이 오래
+          막히면(잠금 2.5초 + 교체 되풀이 약 3초) 다음 프로필은 다음 좌석에 맡긴다 = 배선 상한 10초 안."""
+        cid = "C32.seat-register"
+        if not shell_hooks_supported():
+            return
+        hooks = [(h, ev, m, hook_timeout_for(h, ev)) for h, evs in SELFCORR_HOOKS for ev, m in evs]
+        hooks += [(h, ev, m, None) for h, ev, m in GRILL_HOOKS]
+        have = {h: os.path.isfile(os.path.join(pack_dir(), "hooks", h))
+                for h in [r[0] for r in hooks] + ["cys-statusline.sh"]}
+
+        def missing(t, data):
+            muts, errs = [], []
+
+            def take(_path, m):
+                muts.append(m)
+            line = data.get("statusLine")
+            line = line.get("command", "") if isinstance(line, dict) else ""
+            ran = _statusline_runs_ours(line)
+            if have["cys-statusline.sh"] and _statusline_prev_of_ours(line) is False and not (ran and ran[1]):
+                if ran:   # 죽은 우리 줄 — 감싸지 않고 새 줄로 바꾼다(감쌌던 사람 줄은 잇는다)
+                    muts.append(lambda d: d["statusLine"].update(command=ran[0]))
+                errs.append(self._register_statusline(t, writer=take))
+            for h, ev, m, to in hooks:
+                if have[h] and not self._event_hook_present_any(t, ev, h):
+                    errs.append(self._register_event_hook(t, ev, h, m, timeout=to, writer=take))
+            return muts, [e for e in errs if e]
+
+        done, bad, t0 = [], [], time.monotonic()
+        for t in resolve_registration_targets()[0]:
+            if time.monotonic() - t0 > 1.0:
+                break
+
+            def fill(data, t=t):
+                muts, errs = missing(t, data)
+                for m in muts:
+                    m(data)
+                return None if muts else ("; ".join(errs) or "noop")
+            try:
+                now = _read_json_tolerant(t) if os.path.exists(t) else {}
+                if isinstance(now, dict) and not any(missing(t, now)):
+                    continue
+                err = _settings_rmw(t, fill, require_lock=True, lock_timeout=WIRE_LOCK_TIMEOUT_S)
+            except Exception as e:      # 윈 교체 거부 · 꼴이 틀린 설정 — 원본은 그대로 두고 다음 프로필로 간다
+                err = "%s: %s" % (t, e)
+            if err != "noop":
+                (bad if err else done).append(err or os.path.basename(os.path.dirname(t)))
+        self.add(cid, WARN if bad else FIXED if done else PASS, "빠진 등록 줄 채움 %d · 못 채움(다음 좌석이 다시 한다): %s"
+                 % (len(done), "; ".join(bad) or "없음"))
 
     # ── C83 참가자 좌석 「※ recap」 줄 기본 off (v115-dept B2 · 박사님 2026-09-22 07:0x) ──
     # Claude Code 는 자리를 비웠다 돌아오면 「※ recap: …」 요약 줄을 띄운다(설정 스키마 설명 원문:
@@ -5745,7 +5818,7 @@ class Preflight:
         return False
 
     def _register_event_hook(self, settings_path, event, script_name, matcher=None,
-                             timeout=None):
+                             timeout=None, writer=None):
         """event 에 pack/hooks/script_name 등록. 성공=None, 실패=사유. 멱등은 호출부.
         _register_appbuild_hook 과 동일 규약(symlink 거부·파싱실패 거부·백업·원자적).
 
@@ -5782,6 +5855,8 @@ class Preflight:
                 kept.append(entry)
             arr[:] = kept
 
+        if writer is not None:   # 좌석 앞 배선 — 변이만 모은다(쓰기는 c32_seat_register 가 같은 소유자로 1회)
+            return writer(settings_path, _mutate)
         return _settings_rmw(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
 
     def _unregister_event_hook(self, settings_path, event, script_name):
@@ -12329,6 +12404,11 @@ def _self_test():
     return 1 if fails else 0
 
 
+# ★1.1.24(TICKET=cysr-1124-winusage-1224) 좌석 exec 전 「빠진 등록 줄 채우기」의 잠금 대기 상한(초) — 데몬의 배선 상한은 10초
+#   (state.rs SEAT_WIRE_TIMEOUT)다. 못 잡으면 이번엔 쓰지 않는다: 잡은 이가 같은 줄을 채우고 있거나 다음 좌석이 다시 온다.
+WIRE_LOCK_TIMEOUT_S = 2.5
+
+
 def wire_seat():
     """★dbg-D2 R12(2026-09-23): 좌석 claude **exec 전** 프로필 배선 — cysd 좌석 스폰 합류점
     (state.rs create_surface_with_env)이 부른다.
@@ -12352,7 +12432,7 @@ def wire_seat():
             pass
     pf = Preflight(fix=True, skips=[], mode="fix", wire_only=True)
     for fn in (pf.c26_video_creator, pf.c27_appbuild, pf.c29_harness_engineering,
-               pf.c84_output_skills):
+               pf.c84_output_skills, pf.c32_seat_register):
         try:
             fn()
         except Exception as e:  # 배선 실패는 기동을 막지 않는다 — 결과에만 남긴다

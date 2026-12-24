@@ -3517,6 +3517,25 @@ pub(crate) fn refresh_os_config_dir(
     changed
 }
 
+/// 좌석 기록의 칸 — `launch-agent` 가 띄우는 좌석이 에이전트를 등록하기 전까지, 그 역할의 앞 줄을 통째로 품는다(TICKET=cysr-1124-bootcso-1224).
+/// 새 좌석은 역할을 쥐는 순간 에이전트 · 대화가 빈 줄을 쓴다. 그 틈에 기동이 실패하면(윈 12-24 좌석 73) 빈 줄만 남아, 그 역할은 다음 `cys restore`
+/// 부터 늘 「agent 미상 — 건너뜀」 이었다. 앞 줄을 `session_id` 칸에 그대로 두지 않는 까닭: phoenix 가 그 칸을 「정말 이어졌다」 는 증거로 읽는다.
+pub const RESUMING_KEY: &str = "resuming";
+
+/// 이 줄로 되살릴 때 볼 줄 — 품은 앞 줄이 있으면 그것이다.
+fn row_to_resume(row: &serde_json::Value) -> &serde_json::Value {
+    Some(&row[RESUMING_KEY]).filter(|r| r.is_object()).unwrap_or(row)
+}
+
+/// 데몬이 뜰 때: 앞 데몬이 띄우다 만 줄이 있으면 앞 줄로 되돌려 적는다(phoenix 는 이 파일을 바로 읽는다).
+pub fn settle_resuming_rows(daemon: &Arc<Daemon>) {
+    if let PrevTopology::Valid { entries, .. } = read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
+        if entries.iter().any(|e| e[RESUMING_KEY].is_object()) {
+            persist_topology(daemon); // 살아 있는 좌석이 없으므로 모든 줄이 「보존」 갈래를 지난다
+        }
+    }
+}
+
 pub fn persist_topology(daemon: &Arc<Daemon>) {
     // ★R3-1c(0.14.42 · 현행 라이브 결함): 스냅샷→rev→원자 쓰기 전체를 직렬화한다. 동시 호출은 같은 임시 파일
     //   (`.topology.json.tmp`)의 같은 inode 를 나눠 써, 이미 교체된 topology.json 을 제자리에서 덮거나 찢는다
@@ -3554,6 +3573,11 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         adopt_saved_permission_modes(daemon, entries);
     }
     let permission_modes = daemon.permission_modes.lock().unwrap().clone();
+    let row_before_launch = |role: &str, agent: &str| {
+        let PrevTopology::Valid { entries, .. } = &prev_topology else { return None };
+        let row = row_to_resume(entries.iter().find(|e| e["role"].as_str() == Some(role))?);
+        (row["agent"].as_str() == Some(agent)).then(|| row.clone())
+    };
     let entries: Vec<serde_json::Value> = daemon
         .surfaces
         .lock()
@@ -3565,7 +3589,9 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                 let meta = s.agent_meta.lock().unwrap().clone();
                 let cfg_authority = config_dir_authority_of(s, meta.as_ref().map(|(n, _)| n.as_str()));
                 let session = s.agent_session_id.lock().unwrap().clone();
-                json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
+                let unregistered = meta.is_none() && session.is_none();
+                let before = s.launch_agent.as_deref().filter(|_| unregistered).and_then(|a| row_before_launch(&role, a));
+                let mut row = json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
                        "agent_bin": meta.map(|(_, b)| b),
                        "cwd": s.cwd, "title": s.title.lock().unwrap().clone(),
                        (cys::permission_mode::SEAT_KEY): session.as_ref().and_then(|id| permission_modes.get(id)),
@@ -3593,7 +3619,11 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                        // 보류가 영속해 좌석이 영원히 미충족 → 부트 재시도 라이브락(A1 클래스)이다.
                        // 만료 규약과 함께 U-11 이 정할 사안이고, 이 단위는 슬롯만 만든다.
                        // 구 topology(키 부재)·킬스위치 off 는 null — 소비자는 항을 생략한다.
-                       (cys::GATE_PENDING_KEY): s.gate_pending_wire()})
+                       (cys::GATE_PENDING_KEY): s.gate_pending_wire()});
+                if let Some(before) = before {
+                    row[RESUMING_KEY] = before;
+                }
+                row
             })
         })
         .collect();
@@ -3676,7 +3706,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                 if tomb_set.contains(role) || !seen.insert(role.to_string()) {
                     continue;
                 }
-                let mut kept = prev.clone();
+                let mut kept = row_to_resume(&prev).clone();
                 // ★stale 관측 슬롯 제거(agy R1 #2 의 정당한 절반): gate_pending 은 **살아 있는 좌석의
                 //   관문 관측**이라 죽은 엔트리에 남으면 사람이 옛 보류를 현재로 읽는다. 이 키만 뗀다.
                 //   ⛔agent·session_id 는 **떼지 않는다** — 처방대로 비우면 run_restore 가
@@ -3832,7 +3862,7 @@ pub(crate) fn hand_over_permission_mode(daemon: &Arc<Daemon>, pin: Option<&str>,
 /// 빈 목록과 표시 `true` 다. 조회이므로 파일을 옮기지 않는다.
 pub fn load_saved_topology(daemon: &Arc<Daemon>) -> (serde_json::Value, bool) {
     match read_persisted_entries(&crate::state::state_dir(&daemon.socket_path)) {
-        PrevTopology::Valid { entries, .. } => (serde_json::Value::Array(entries), false),
+        PrevTopology::Valid { entries, .. } => (entries.iter().map(|e| row_to_resume(e).clone()).collect(), false),
         PrevTopology::Missing => (json!([]), false),
         PrevTopology::Unreadable { .. } | PrevTopology::Corrupt { .. } => (json!([]), true),
     }
@@ -8401,26 +8431,6 @@ pub(crate) fn transcript_snapshot(s: &crate::state::Surface) -> Option<(String, 
     let p = s.registered_transcript.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let len = std::fs::metadata(&p).ok()?.len();
     Some((p, len))
-}
-
-/// ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) 커서가 든 **논리 줄**에서 커서 **왼쪽** 글자만(순수 · vt100 판독).
-/// 위로 접힌 행(`row_wrapped`)은 이어 붙이고 넓은 글자 패딩은 `contents_between` 가 뺀다. 커서 오른쪽(zsh RPROMPT · oh-my-posh 오른쪽 칸 ·
-/// PSReadLine 예측 유령 글자)은 들어가지 않는다 — 기동 줄 대조가 「줄 끝」 이 아니라 「커서까지」 를 보게 하는 재료.
-pub(crate) fn cursor_left_text(screen: &vt100::Screen) -> String {
-    cursor_left_view(screen).0
-}
-
-/// ★(codex 1R MAJOR 1) [`cursor_left_text`] + **잘림 표지** — 논리 줄의 앞이 그리드 위(스크롤백)로 밀려 이 재료가 꼬리뿐인가.
-/// 참 = 그리드 0행까지 접힘이 이어지고 그 위 스크롤백 마지막 행도 접혀 이어진다 · 또는 그 위를 알 수 없다(스크롤백 버림·보기 위치 이동).
-/// 거짓 = 논리 줄이 그리드 안에서 시작한다(위 행이 접힘 아님 · 스크롤된 적 없음 · ED 3 으로 지워짐).
-pub(crate) fn cursor_left_view(screen: &vt100::Screen) -> (String, bool) {
-    let (row, col) = screen.cursor_position();
-    let mut start = row;
-    while start > 0 && screen.row_wrapped(start - 1) {
-        start -= 1;
-    }
-    let clipped = start == 0 && screen.line_continues_from_scrollback() != Some(false);
-    (screen.contents_between(start, 0, row, col), clipped)
 }
 
 /// 큐 결판(WrittenSubmitted · writer 스레드)이 부른다: 이 좌석에 제출 확인 기록을 세운다. 노브 꺼짐·기계 본문 기록 없음이면 세우지 않는다.

@@ -56,6 +56,9 @@ class T(unittest.TestCase):
         r = cls.tpl = cls.base_tmp / "tpl"
         r.mkdir()
         git(r, "init", "-q", "-b", "main")
+        # 커밋마다 git 이 뒤에서 정리(maintenance)를 띄워 .git 안 파일을 만들었다 지운다 — setUp 이 본을 베끼는 사이면 shutil.Error(CI 51326159486).
+        git(r, "config", "maintenance.auto", "false")
+        git(r, "config", "gc.auto", "0")
         (r / "src").mkdir()
         (r / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "9.9.9"\n', encoding="utf-8")
         (r / "src/a.rs").write_text("\n".join(body("alpha", 60)) + "\n", encoding="utf-8")

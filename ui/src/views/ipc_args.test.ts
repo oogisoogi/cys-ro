@@ -344,9 +344,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · codex 1R b 2절 · 의식적 재핀) handlers.rs = `surface.send_text` 의 「사람이 아닌 입력」 갈래(`if !human`) 안에서만 —
   //     정비 중의 순환 `/clear` 를 보류하지 않고 거절. 사람 표지가 있는 글은 이 갈래에 들어오지 않는다 · `surface.send_key` 갈래와 state.rs 는 그대로.
   //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · agy 검토 3 · 의식적 재핀) handlers.rs = `usage.register` 갈래(승인 방식 넘기기)와 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 바이트 같음.
+  //   · ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 의식적 재핀) handlers.rs = `surface.create` 가 launch-agent 의 에이전트를 좌석에 넘기는 한 줄 ·
+  //     `cursor_left_pads` 응답 칸 · 시험 / state.rs = 그 칸(`Surface::launch_agent`) — 사람 쓰기 길 무접촉.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 02b16709875d02a9… · state → 994c7970a739d348…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "d572491679c5b5a533bd99a0b42a091d9907a34c75aba8f94b04902be7887b12",
-    "src/bin/cysd/state.rs": "b7beeb5d08213e1a7cae1143711bd5deb61d629718870803d2bd9b5867d6c64f",
+    "src/bin/cysd/handlers.rs": "02b16709875d02a9e5ca7d7a9333f28a656f8009757013c76bc3aa3533ed9d93",
+    "src/bin/cysd/state.rs": "994c7970a739d348e3f8038c808d68e9c606236ed0b39721fd93237ab527efb3",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

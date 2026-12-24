@@ -449,6 +449,9 @@ body.no-depts #ws-dept-row:has(> #ws-expert[hidden]) { display: none; } /* 안�
 .ws-board-acct-name.master, .wsu-scope.master { color: var(--ok); }
 .ws-board-acct-row.warn .ws-board-limit-text { color: #f59e0b; }
 .ws-board-acct-row.crit .ws-board-limit-text { color: #ef4444; }
+/* (TICKET=cysr-1124-winusage-1224) 값이 아직 없는 계정 — 이름 · 요금제 한 줄 + 쉬운 말 한 줄(좁아도 잘리지 않게 줄을 나눈다) */
+.ws-board-wait { display: flex; flex-direction: column; margin-top: 3px; font-size: .9em; color: #8b949e; min-width: 0; }
+.ws-board-wait-note { font-size: .9em; opacity: .8; }
 /* (TICKET=cysr-1121-ui J) 오래된 값(관측 30분 넘음 · 스냅샷 · 죽은 창) = 경고색 없이 흐리게 · 글에 「오래됨」 */
 .ws-board-acct-row.stale .ws-board-limit-text, .ws-board-limit.stale .ws-board-limit-text { opacity: .6; }
 .ws-board-limit.stale .cc-tbar-track { opacity: .5; }

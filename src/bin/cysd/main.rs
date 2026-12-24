@@ -2845,7 +2845,9 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
     let shown = |sid: u64| daemon.get_surface(sid).and_then(|s| s.display_no).map_or(sid, u64::from);
     let seen: Vec<HeldSeat> = held.iter().map(|(role, seat, why)| (role.clone(), seat.map(shown), why.clone())).collect();
     if let Some(body) = restore_final_notice(last, &roles_not_back(daemon), &seen) {
-        notices.pending = Some(daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, None));
+        // 총괄 자신의 창이 보류됐으면 깨울 쪽이 없다 — 그 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
+        let own = held.iter().find(|h| h.0 == "master").and_then(|_| daemon.roles.lock().unwrap().get("master").copied());
+        notices.pending = Some(daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, own));
     }
     if !held.is_empty() && !held.iter().any(|h| h.0 == "master") {
         let seats = held.iter().map(|(role, seat, reason)| {
@@ -6479,7 +6481,12 @@ mod auto_restore_tests {
             super::finish_restore_notice(&daemon, &dir, Some(1), run, &mut notices);
         };
         finish("empty", &serde_json::json!([]));
+        let pending_seat = || daemon.feed_items.lock().unwrap().iter().filter(|i| i.kind == "error" && i.status == "pending").map(|i| i.surface_id).collect::<Vec<_>>();
+        finish("other", &serde_json::json!([["cso",null,"agent_unknown"]]));
+        assert_eq!(pending_seat(), [None], "다른 창의 보류는 창 번호를 싣지 않는다");
+        master.pending_queue.lock().unwrap().clear();
         finish("self", &serde_json::json!([["worker",7,"agent_unknown"],["master",null,"writer_live"]]));
+        assert_eq!(pending_seat(), [Some(master.id)], "총괄 자신의 보류");
         daemon.roles.lock().unwrap().remove("master");
         finish("absent", &held);
         assert_eq!(count(), 0);

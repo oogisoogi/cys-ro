@@ -12,6 +12,7 @@ import type { EventSock } from "./evsock";
 export interface FeedRow {
   request_id: string;
   kind: string;
+  title?: string;
   surface_id: number | null;
   status: string;
   /** 데몬 epoch 초 */
@@ -32,9 +33,14 @@ const APP_ONLY_KINDS: readonly string[] = ["ceo-promote-request"];
 /** 그 좌석의 화면이 사람 답을 기다리는 종류. */
 const WINDOW_KINDS: readonly string[] = ["approval", "first_run_gate"];
 
+/** 데몬의 복원 알림 제목(src/bin/cysd/main.rs RESTORE_NOTICE_TITLE 과 같은 글자) — 창 번호를 싣는 다른 error 알림과 가른다. */
+const RESTORE_NOTICE_TITLE = "자동 복원 확인 필요";
+
 /** 마스터 관측 = 대화 화면과 같은 재료 + 「좌석은 있는데 생존이 모름」 이 이어진 시작(없으면 null). */
 export interface MasterObs extends StallInput {
   aliveUnknownSince: number | null;
+  /** 그 창에서 대화가 켜져 훅이 등록했는가 — 복원 보류가 풀린 표지(모르면 false). */
+  masterRegistered?: boolean;
 }
 
 /** 마스터가 답할 수 없는가 — 대화 화면의 판정(masterSilenced)에 하나를 더한다: 데몬이 무응답을 알렸고 생존이 30초 넘게 모름(처음부터 못 뜬 마스터 · codex 12-23 ②).
@@ -80,9 +86,11 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   if (i.kind === "cycle-verify") return null; // 판정자 = 지정 검증자 좌석뿐 — 이 창의 단추로는 아무것도 되지 않는다(feedclass.ts)
   // (TICKET=cysr-1125-final-1224) 데몬의 error 알림(자동 복원 실패 등)은 마스터가 읽는 글이다 — 마스터가 아예 없으면(좌석 없음 · 꺼짐) 읽을 쪽이 없어 사람에게 띄운다.
   if (i.kind === "error" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && (masterGone(stall) || (!hq && lead !== null && masterGone(lead)))) return "master_silent";
+  const own = hq ? stall.masterSid : leadSid(lead);
+  // 복원이 보류된 자리가 마스터 자신이면(데몬이 그 창 번호를 싣는다) 깨울 쪽이 없다 → 살아 있다고 보여도 띄우고, 그 창에서 대화가 켜지면 내린다.
+  if (i.kind === "error" && i.title === RESTORE_NOTICE_TITLE && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && typeof i.surface_id === "number" && (i.surface_id === own || (!hq && own === null)) && !(hq ? stall : lead)?.masterRegistered) return "master_window";
   if (isNoticeFeedKind(i.kind) && i.kind !== "bootstrap-fail") return null;
   const isWindow = WINDOW_KINDS.includes(i.kind);
-  const own = hq ? stall.masterSid : leadSid(lead);
   if (isWindow && typeof own === "number" && i.surface_id === own) return "master_window";
   if (typeof own === "number" && i.publisher_surface === own && !isNoticeFeedKind(i.kind)) return "master_ask";
   if (waitsInVain(i, hq ? stall : lead)) return "master_silent"; // 부서의 요청은 부서장이 맡는다 — 본부 마스터가 쉬는 것은 까닭이 아니다
@@ -130,6 +138,7 @@ export class MasterWatch {
   private deadman: { at: number; sid: number | null } | null = null;
   private stalled = new Set<string>();
   private aliveUnknownSince: number | null = null;
+  private registered = false;
 
   observe(org: unknown, now: number): void {
     const rows = (org as { surfaces?: unknown } | null)?.surfaces;
@@ -142,6 +151,7 @@ export class MasterWatch {
     this.sid = m ? (m.surface_id as number) : null;
     this.alive = m && typeof m.agent_alive === "boolean" ? m.agent_alive : null;
     this.idle = m && typeof m.idle_secs === "number" && Number.isFinite(m.idle_secs) ? m.idle_secs : null;
+    this.registered = typeof m?.registered_session_id === "string";
     this.at = now;
     const absent = this.sid === null || this.alive === false;
     this.absentSince = absent ? (this.absentSince ?? now) : null;
@@ -161,7 +171,7 @@ export class MasterWatch {
 
   input(now: number): MasterObs {
     const known = now - this.at <= OBS_MAX_AGE_MS;
-    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null };
+    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null, masterRegistered: known && this.registered };
   }
 }
 

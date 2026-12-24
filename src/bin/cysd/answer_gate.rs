@@ -151,11 +151,12 @@ fn record(daemon: &Daemon, name: &str, s: &Surface, caller: &Caller, key: Option
 /// 거절 — 바이트 0 · 큐 0. 기록 1건(`approval_gate.refused`)과 답(코드 `approval_screen` · 바로 칠 명령).
 pub(crate) fn refuse(daemon: &Daemon, s: &Surface, id: &Value, caller: &Caller, key: Option<&str>, why: &str) -> Value {
     record(daemon, "approval_gate.refused", s, caller, key, Some(why));
+    // 기본 소켓이 아닌 데몬이면 늘 소켓을 적는다 — 좌석 밖(윈도우는 늘)에서 그대로 치면 본부의 같은 번호 좌석에 갔다(독립 읽기 899 · S1).
+    let sock = (caller.class == CallerClass::ForeignSeat || daemon.socket_path != cys::default_socket_path()).then(|| daemon.socket_path.display().to_string());
     let msg = if caller.class == CallerClass::Unreadable {
         format!("{}\n부른 프로그램을 확인하지 못했습니다(벌써 끝난 프로그램). 끝날 때까지 기다리는 명령으로 다시 한 번 보내세요.",
-            cys::approval_gate_refusal(s.id, key, false, None))
+            cys::approval_gate_refusal(s.id, key, false, sock.as_deref()))
     } else {
-        let sock = (caller.class == CallerClass::ForeignSeat).then(|| daemon.socket_path.display().to_string());
         cys::approval_gate_refusal(s.id, key, caller.could_answer, sock.as_deref())
     };
     cys::err_response(id, cys::ERR_APPROVAL_SCREEN, &msg)

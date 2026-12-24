@@ -3972,6 +3972,16 @@ fn is_modal_draft_gate_err(e: &str) -> bool {
     e.contains(&format!("[{}:modal]", cys::DRAFT_GATE_TAG))
 }
 
+/// 주입을 큐로 옮긴 까닭(안내 줄의 앞머리) — 창 때문인데 「사람 입력」 이라 하면 창이 뜬 채 지침 없이 선 좌석의 까닭을 알 수 없다(1.1.25 · 독립 읽기 S2).
+fn queue_fallback_why(e: &str) -> &'static str {
+    if is_modal_draft_gate_err(e) { "승인·질문 창이 떠 있음 — 창이 닫히면" } else { "사람 입력 감지 — 입력을 멈추면" }
+}
+
+/// 안내 글에 적을 명령의 머리 — 기본 소켓이 아니면 소켓까지(그대로 치면 본부의 같은 번호 좌석에 간다 · 1.1.25 · 독립 읽기 S1).
+fn cys_cmd_for(socket: &std::path::Path) -> String {
+    if socket == cys::default_socket_path() { "cys".into() } else { format!("cys --socket {}", socket.display()) }
+}
+
 /// 데몬이 `clear_first` 를 지원하지 않는 좌석이라고 답했는가(원자 경로 → 3분할 폴백 신호).
 /// launch-agent 등록 소실 좌석의 영구 무clear를 막되, 초안 거부·전송 실패는 재송신하지 않는다.
 fn is_clear_first_unsupported_err(e: &str) -> bool {
@@ -5183,8 +5193,8 @@ fn inject_text_opts(sid: u64, text: &str, refuse_on_approval: bool) -> Result<()
         Ok(_) => {}
         Err(e) if is_typing_guard_err(&e) => {
             eprintln!(
-                "[inject] 사람 입력 감지 — 입력을 멈추면 큐가 배달합니다(--queued 1회 전환, \
-                 {}) surface={}",
+                "[inject] {} 큐가 배달합니다(--queued 1회 전환, {}) surface={}",
+                queue_fallback_why(&e),
                 surface_ref(sid),
                 surface_ref(sid)
             );
@@ -6892,12 +6902,13 @@ fn run(command: Command) -> i32 {
                             //   send-key 는 애초에 불필요하다는 것까지 명시한다.
                             if is_modal_draft_gate_err(&e) {
                                 eprintln!(
-                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `cys send-key {0} Return` 을 \
+                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `{1} send-key {0} Return` 을 \
                                      보내지 마라(거절된다 · 관문을 끈 데몬·옛 데몬에서는 이 화면의 질문·선택 창의 \
                                      **기본 선택지를 그대로 누른다**). 큐 배달이 이미 CR 을 포함하므로 모달이 닫힌 뒤 \
-                                     자동 제출된다 — 추가 Return 은 불필요하다. 그 창에 답하려던 것이면 `cys read-screen` \
-                                     으로 읽은 뒤 `cys send-key --operator --surface {0} Return`.",
-                                    surface_ref(sid)
+                                     자동 제출된다 — 추가 Return 은 불필요하다. 그 창에 답하려던 것이면 `{1} read-screen` \
+                                     으로 읽은 뒤 `{1} send-key --operator --surface {0} Return`.",
+                                    surface_ref(sid),
+                                    cys_cmd_for(&cys::socket_path())
                                 );
                                 // ★(0.14.42 · A2 C1) 흡수는 **보조** 안전망이다 — 주 문구('보내지 마라')를
                                 //   약화하지 않는다(1회용·TTL 한정이라 두 번째 Return 은 창을 누른다).
@@ -43082,6 +43093,20 @@ mod tests {
         assert!(!cys::approval_gate_refusal(7, Some("Down"), true, None).contains("send --queued"));
         let t = cys::approval_gate_refusal(7, None, true, None);
         assert!(t.find("배달되지 않았").is_some_and(|a| t.find("--operator").is_some_and(|b| a < b)), "{t}");
+    }
+
+    /// (독립 읽기 899 · S1 · S2) 큐로 옮긴 안내가 까닭과 소켓을 바로 말한다 — 창 때문이면 「창」 이라 하고, 기본 소켓이 아니면 명령에 소켓을 적는다.
+    #[test]
+    fn queue_fallback_names_the_dialog_and_the_socket() {
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let body = &prod[prod.find("fn inject_text_opts(sid: u64").unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("queue_fallback_why(&e)"), "지침 주입의 큐 전환이 까닭을 안 가른다");
+        assert_eq!(queue_fallback_why(&format!("{}: {} [draft_gate:modal]", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "승인·질문 창이 떠 있음 — 창이 닫히면");
+        assert_eq!(queue_fallback_why(&format!("{}: {}", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "사람 입력 감지 — 입력을 멈추면");
+        assert_eq!(cys_cmd_for(&cys::default_socket_path()), "cys");
+        assert_eq!(cys_cmd_for(std::path::Path::new("/x/cys-dept-a/cys.sock")), "cys --socket /x/cys-dept-a/cys.sock");
+        assert!(prod.contains("`{1} send-key {0} Return`") && prod.contains("`{1} send-key --operator --surface {0} Return`"), "[send] 안내에 소켓 자리가 없다");
     }
 
     /// (처분 4 · codex r1 5) 직접 보낸 글의 답이 `queued=true`(갱신 정비 중 보류 로그)면 `OK` 가 아니라 `QUEUED` — 뒤에 Return 을 더 보내지 않게.

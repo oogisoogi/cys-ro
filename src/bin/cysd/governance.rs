@@ -9580,9 +9580,24 @@ fn obs_modal_foreground(obs: &PromptObs) -> bool {
     obs.selector_row
         || (!obs.marker.is_empty()
             && cys::readiness::modal_foreground(&obs.screen, Some(obs.marker.as_str()))
-                .is_some_and(|sig| !(quoted_footer_only(&obs.screen, &obs.marker, &sig) && crate::knobs::answer_gate_enabled())))
+                .is_some_and(|sig| {
+                    !((quoted_footer_only(&obs.screen, &obs.marker, &sig) || old_text_above_composer(obs, &sig)) && crate::knobs::answer_gate_enabled())
+                }))
         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) codex 권유 창 — 관문 스위치가 꺼지면 이 문구도 없다(1.1.24 그대로). 문구가 맞을 때만 스위치를 읽는다.
         || (codex_offer_dialog(&obs.screen, obs.marker.as_str()) && crate::knobs::answer_gate_enabled())
+}
+
+/// ★1.1.25(독립 읽기 899 · B1) 모달 문면이 빈 codex 입력칸(안내 문구) 위에 남은 옛 글뿐인가 — 커서가 그 입력칸에 있을 때만. 좁은 창이 자른 문구도 같은 증명으로 인정한다.
+/// 어댑터는 창으로 읽힌 화면에서만 읽는다(드묾).
+fn old_text_above_composer(obs: &PromptObs, sig: &cys::readiness::ModalSignature) -> bool {
+    let (Some(agent), Some((before, after))) = (obs.agent.as_deref(), obs.line.as_ref()) else { return false };
+    if !before.trim().is_empty() || after.trim().is_empty() {
+        return false;
+    }
+    let adapters = load_adapter_defs();
+    let declared = merged_composer_placeholder(&adapters.0, &adapters.1, agent);
+    let clipped = clipped_layout_placeholder(obs, &obs.marker, declared.as_deref());
+    cys::readiness::modal_above_placeholder(sig, &obs.screen, &obs.marker, clipped.as_deref().or(declared.as_deref()))
 }
 
 /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 실측 codex 0.179.0 「Your 2026 Codex Recap」) 입력칸 위에 뜨는 codex 권유 창인가(순수).
@@ -10305,6 +10320,8 @@ pub(crate) struct PromptObs {
     /// ★1.1.22 N2 E(codex r1 ① · master#13caf028) 커서 뒤 글자가 **전부 흐림(SGR 2)** 인가 — [`after_cursor_dim_of`] 를 `screen` 과 같은 파서 잠금에서
     /// (`None` = 커서 뒤 글자 없음·커서 화면 밖). 잘린 안내 문구 인정([`clipped_layout_placeholder`])만 쓴다.
     pub(crate) after_cursor_dim: Option<bool>,
+    /// ★1.1.25(B1) 좌석에 등록된 에이전트 이름 — 입력칸 안내 문구를 찾는 열쇠([`old_text_above_composer`]).
+    pub(crate) agent: Option<String>,
 }
 
 /// ★1.1.22 N2 잘린 안내 문구를 이 프레임에서 인정할 글 — [`cys::readiness::clipped_placeholder_render`] + **흐림 조건**(E).
@@ -11036,6 +11053,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
     //   "락을 기다리는 동안 reader 가 새 청크를 반영했다" 는 창이 관측에 흡수돼 보이지 않는다 —
     //   밖에서 읽으면 그 변화까지 세대 불일치로 **거부**되므로 엄밀히 더 보수적이다. 발행 중(홀수)도
     //   여기서 그대로 드러난다. quiet 표본·대체화면도 이 창 안에서 함께 뜬다(한 관측 · 합성 금지).
+    let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(a, _)| a.clone());
     let output_gen = s.output_gen.load(Ordering::Acquire);
     let p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
     let screen = p.screen();
@@ -11066,6 +11084,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
             block: None,
             pane_cols: cols,
             after_cursor_dim: None,
+            agent,
         };
     }
     let before_all = screen.contents_between(cr, 0, cr, cc);
@@ -11124,6 +11143,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
         block,
         pane_cols: cols,
         after_cursor_dim,
+        agent,
     }
 }
 
@@ -27475,6 +27495,7 @@ mod tests {
             block: None,
             pane_cols: 0,
             after_cursor_dim: None,
+            agent: None,
         };
         for knob in ["1", "3", "30"] {
             let _knob = QueueEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", knob)]);
@@ -27845,6 +27866,7 @@ mod tests {
             block: None,
             pane_cols: 0,
             after_cursor_dim: None,
+            agent: None,
         };
         let b = |w: &'static str| PromptGate::Blocked(w);
         let cases: Vec<(&str, PromptGate, super::PromptObs, bool, crate::repaint::ScreenObs)> = vec![
@@ -35006,6 +35028,7 @@ mod tests {
             block: None,
             pane_cols: 0,
             after_cursor_dim: None,
+            agent: None,
         };
         assert_eq!(input_line_visibility(&base(), None), (Some(false), Some(false)));
         let mut o = base();
@@ -35067,6 +35090,7 @@ mod tests {
             block: None,
             pane_cols: 0,
             after_cursor_dim: None,
+            agent: None,
         }
     }
 

@@ -1318,9 +1318,21 @@ fn modal_window_closed(o: &Observed, sig: &ModalSignature) -> bool {
 /// ★(0.14.39 라운드4 · 관문 축 ① 이사) `src/readiness.rs:466` 의 관문 축도 이번에 같은 줄 단위
 /// 판정기를 OR 로 받았다(CONTRACTS B-1 "판정 분리 금지"). 두 생애 창 모두 축 ②를 AND 로 유지한다.
 fn modal_left_behind(sig: &ModalSignature, screen: &str, marker: Option<&str>) -> bool {
-    let Some(m) = marker else {
-        return false;
-    };
+    // 축 ①' — 마커의 마지막 선두 후보 행이 빈 대기 프롬프트이고, 그 아래 꼬리가 무해한 레이아웃이다.
+    marker.is_some_and(|m| modal_text_before_marker(sig, screen, m) && waiting_prompt_with_harmless_trailer(screen, m))
+}
+
+/// ★1.1.25(독립 읽기 899 · B1) 모달 문면이 **안내 문구만 있는 빈 입력칸**(codex `› Ask Codex to do anything`)보다 앞인가 — 그 문구는 입력이 비었을 때만 그려진다.
+/// [`modal_left_behind`] 는 안내 문구를 모르므로 그 줄을 쓰던 글로 보고, 위에 남은 `› 1. …` 을 떠 있는 창으로 읽었다. 문구가 없거나 다르면 거짓(종전 판독).
+/// 약한 증거라 부르는 쪽이 커서가 그 입력칸에 있는지를 함께 본다(그리는 중인 창).
+pub fn modal_above_placeholder(sig: &ModalSignature, screen: &str, marker: &str, placeholder: Option<&str>) -> bool {
+    placeholder.is_some()
+        && modal_text_before_marker(sig, screen, marker)
+        && scan_composer(screen, marker, placeholder).is_some_and(|s| s.weak)
+}
+
+/// 축 ② — 모달 문면 전량이 화면의 마지막 마커보다 앞이다(역사). 마커가 비었거나 없으면 거짓.
+fn modal_text_before_marker(sig: &ModalSignature, screen: &str, m: &str) -> bool {
     let fm: Vec<char> = first_run_gates::flatten(m).chars().collect();
     if fm.is_empty() {
         return false;
@@ -1329,12 +1341,8 @@ fn modal_left_behind(sig: &ModalSignature, screen: &str, marker: Option<&str>) -
     let Some(marker_last) = rfind_chars(&fs, &fm) else {
         return false;
     };
-    // 축 ② — 모달 문면 전량이 그 마커보다 앞이다(역사). 마커 뒤에 모달 어휘가 있으면 전경이다.
-    if sig.flat_end > marker_last {
-        return false;
-    }
-    // 축 ①' — 마커의 마지막 선두 후보 행이 빈 대기 프롬프트이고, 그 아래 꼬리가 무해한 레이아웃이다.
-    waiting_prompt_with_harmless_trailer(screen, m)
+    // 마커 뒤에 모달 어휘가 있으면 전경이다.
+    sig.flat_end <= marker_last
 }
 
 /// 한 줄이 **괘선**(입력 상자 테두리)인가 — 박스 문자(U+2500..=U+259F)가 [`PROMPT_TRAILER_RULE_MIN_RUN`]

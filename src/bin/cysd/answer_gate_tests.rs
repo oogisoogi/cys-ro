@@ -242,7 +242,7 @@ fn r1_bare_keys_never_reach_a_dialog_whoever_sends_them() {
             t.pending_queue.lock().unwrap().clear();
         }
         let msg = fx.key(M, &t, "Down")["error"]["message"].as_str().unwrap_or("").to_string();
-        let cmd = format!("cys send-key --operator --surface surface:{} Down", t.id);
+        let cmd = format!("cys --socket {} send-key --operator --surface surface:{} Down", fx.daemon.socket_path.display(), t.id); // 기본 소켓이 아닌 데몬(S1)
         if !msg.contains(&cmd) || msg.contains(cys::MSG_TYPING_GUARD) {
             bad.push(format!("{name}: 거절 글에 바로 칠 명령이 없다: {msg}"));
         }
@@ -862,6 +862,61 @@ fn seam_the_queue_reads_a_dialog_with_the_same_eyes_as_the_gate() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// (독립 읽기 899 · B1) codex 의 빈 입력칸(안내 문구) 위에 남은 옛 글이 번호·`Yes` 로 시작해도 창이 아니다 — 깃발 없는 키와 글이 그대로 간다.
+/// 커서가 입력칸에 없으면(창을 그리는 중일 수 있음) · 관문 스위치를 끄면 종전 판독이다. 진짜 허락 창·권유 창은 r6_… 와 seam_… 이 본다.
+#[test]
+fn b1_an_old_line_above_the_empty_codex_composer_is_not_a_dialog() {
+    let fx = fx("b1old");
+    let _c = cast(&fx);
+    let mine = CODEX_READY.lines().find(|l| l.starts_with("› Run")).unwrap();
+    let said = |line: &str| CODEX_READY.replace(mine, line);
+    let mut bad = Vec::new();
+    for (name, scr) in [
+        ("번호로 시작한 글", said("› 1. src/a.rs 를 검토하라")),
+        ("숫자 하나", said("› 1")),
+        ("Yes", said("› Yes")),
+        ("답 본문의 옛 줄", CODEX_READY.replace("• I’ll run that exact command.", "• 앞에서 이렇게 고르셨습니다.\n› 1. Yes, proceed")),
+        ("답 본문의 선택지", CODEX_READY.replace("• I’ll run that exact command.", "• 고를 것은 둘입니다.\n  1. Yes, proceed\n  2. No")),
+    ] {
+        let input = (scr.lines().position(|l| l.starts_with("› Ask")).unwrap() as u16 + 1, 3);
+        for (at, gate, dialog) in [(input, "1", false), ((20, 3), "1", true), (input, "0", true)] {
+            let _sw = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
+            let t = fx.seat("worker-1", "codex", T);
+            paint_at(&t, &scr, Some(at));
+            let (queue, eyes) = (crate::governance::queue_modal_blocked_now(&fx.daemon, &t), crate::governance::seat_modal_foreground(&t));
+            // 커서가 밖이거나 스위치를 끈 줄은 「고침이 넓어지지 않았다」 만 본다 — 전부터 창이 아니던 화면은 셈하지 않는다.
+            if !dialog && (queue || eyes) || dialog && queue != eyes {
+                bad.push(format!("{name} · 커서 {at:?} · 스위치 {gate}: 큐 {queue} · 관문 {eyes}"));
+            }
+            if dialog && name == "번호로 시작한 글" && !eyes {
+                bad.push(format!("{name} · 커서 {at:?} · 스위치 {gate}: 종전 판독이 바뀌었다"));
+            }
+            if !dialog {
+                for (key, want) in [("Escape", &b"\x1b"[..]), ("Return", b"\r")] {
+                    let r = fx.key(W, &t, key);
+                    if r["ok"] != json!(true) || fx.bytes(&t) != want {
+                        bad.push(format!("{name} · {key}: {}", r["error"]["code"]));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// (독립 읽기 899 · S1) 기본 소켓이 아닌 데몬의 거절 안내는 늘 그 소켓을 적는다 — 그대로 치면 본부의 같은 번호 좌석에 Return 이 갔다.
+#[test]
+fn s1_the_refusal_names_the_socket_of_a_daemon_that_is_not_the_default() {
+    let fx = fx("s1sock");
+    let _c = cast(&fx);
+    let t = fx.seat("worker-1", "claude", T);
+    paint(&t, BASH);
+    let r = fx.key(M, &t, "Return");
+    let said = r["error"]["message"].as_str().unwrap();
+    let sock = fx.daemon.socket_path.display().to_string();
+    assert!(said.contains(&format!("cys --socket {sock} send-key --operator")), "{said}");
 }
 
 /// 창을 읽는 함수는 하나다 — 데몬 제품 코드에서 옛 판독(`readiness::modal_foreground`)을 바로 부르는 곳은 둘뿐: 그 하나(`obs_modal_foreground`)의 안과,

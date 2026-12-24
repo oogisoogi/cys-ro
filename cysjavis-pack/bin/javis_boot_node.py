@@ -801,14 +801,18 @@ def classify_delivery(queue_entries, surface_row, marker):
 
 
 def queue_previews(surface_ref, timeout=8):
-    """`cys queue list --surface <ref>` 의 preview 열 목록(조회 실패=빈 목록·보수)."""
+    """preview 열 목록. 조회·판독 실패(None)는 빈 큐와 구별한다."""
     rc, out, _ = run(["cys", "queue", "list", "--surface", surface_ref], timeout=timeout)
-    if rc != 0:
+    if rc != 0 or not out.strip():
+        return None
+    if out.strip() == "(queue empty)":
         return []
     previews = []
     for ln in out.splitlines():
         cols = ln.split("\t")
-        if len(cols) >= 4:
+        if len(cols) < 4:
+            return None
+        if cols[3] or len(cols) > 4:  # 4열의 빈 preview 만 제외 · 현행 6열은 본문 없이도 한 건
             previews.append(cols[3])
     return previews
 
@@ -1846,13 +1850,18 @@ def main():
     grace = float(budget("BOOT_NODE_INJECT_TIMEOUT_S", 12))
     interval = 3
 
-    def poll_ack(deadline_at):
+    def probe_ack(deadline_at):
         def probe(cmd, timeout):
             return run(cmd, timeout=min(timeout, max(0, deadline_at - time.time())))
 
+        st = cys_status(probe)
+        if not isinstance(st, dict) or status_surface(st, a.role) is None:
+            return None
+        return post_inject_ack(st, a.role, time.time() - t_inject, t_inject=t_inject)
+
+    def poll_ack(deadline_at):
         while time.time() < deadline_at:
-            st = cys_status(probe)
-            if st and post_inject_ack(st, a.role, time.time() - t_inject, t_inject=t_inject):
+            if probe_ack(deadline_at):
                 return True
             time.sleep(min(interval, max(0, deadline_at - time.time())))
         return False
@@ -1866,19 +1875,31 @@ def main():
     # ── B11: 타임아웃을 '유실'로 뭉개지 않는다 — 배달 3분기로 처방을 가른다 ──
     #   ★맹목 재전송 금지: 종전 처방("재전송")은 pending(아직 큐에 있음)에도 재전송해
     #     wakeup 홍수를 재생산했다. 재주입은 **delivered_no_ack 에서만·멱등 가드 1회**다.
-    if remaining() <= 0:
+    # 느린 배달 조회도 마지막 상태 확인 한 틱은 남긴다.
+    queue_budget = min(8, remaining() - interval)
+    previews = queue_previews(surface, timeout=queue_budget) if queue_budget > 0 else None
+    if previews is None or remaining() <= interval:
+        if poll_ack(deadline):
+            return done("awake", "post_inject_ack", surface)
         return done("injected_unverified", "ack_timeout", surface, code=1)
-    previews = queue_previews(surface, timeout=min(8, remaining()))
-    _, rows = cys_list_probe(timeout=max(0, min(12, remaining())))
+    _, rows = cys_list_probe(timeout=min(12, remaining() - interval))
     row = None
     for r in rows:
         if r["surface_ref"] == surface:
             row = r
             break
     kind, why4 = classify_delivery(previews, row, marker)
+    if previews and kind == DELIVERY_DELIVERED_NO_ACK:
+        why4 = "큐에 다른 항목 잔존 — 재전송 보류"
     emit("verify", "ack 미확인 → 배달 분기=%s (%s)" % (kind, why4))
-    # 배달 대기 중이거나 재주입 1회 시간이 모자라면 첫 ack 를 끝까지 본다.
-    if kind != DELIVERY_DELIVERED_NO_ACK or remaining() < grace:
+    # 배달 조회 중 들어온 첫 ack 도 재전송 직전에 확인한다. 미측정은 재전송 근거가 아니다.
+    retry = False
+    if kind == DELIVERY_DELIVERED_NO_ACK and not previews and remaining() > grace:
+        ack = probe_ack(deadline - grace)
+        if ack:
+            return done("awake", "post_inject_ack", surface)
+        retry = ack is False and remaining() >= grace
+    if not retry:
         if poll_ack(deadline):
             return done("awake", "post_inject_ack", surface)
         if kind == DELIVERY_DELIVERED_NO_ACK:
@@ -1889,7 +1910,7 @@ def main():
     if kind == DELIVERY_DROPPED:
         return done("injected_unverified", "delivery_dropped", surface, code=1)
     # delivered_no_ack — 멱등 가드 1회 재주입 후 짧은 재확인, 그 뒤 증거 동봉 실패 승격.
-    #   멱등 가드: 이 런에서 단 한 번(재귀·루프 없음). 큐가 비었음을 위에서 확인했으므로 중복 배달 0.
+    #   멱등 가드: 이 런에서 단 한 번(재귀·루프 없음).
     heartbeat("reinject", "배달됨·ack 부재 — 멱등 1회 재주입")
     ok2, why5 = inject(a.role, msg, attempts=1)
     emit("reinject", "%s(멱등 1회 — 추가 재전송 없음)" % why5)

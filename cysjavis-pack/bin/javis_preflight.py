@@ -3258,7 +3258,7 @@ class Preflight:
     # init-pack 템플릿으로 되살리는 것이 안전한 결정론 수리다(내용 손실 없음: 백업 보존).
     def _strip_bom(self, path):
         """맨 앞 BOM(윈도우 메모장)만 뗀다 — 내용은 그대로. 여기서 넘어가기만 하면 엄격히 읽는 다른 도구가 조용히 빈 값을 쓴다.
-        --fix 가 아니거나 못 쓰면 건드리지 않는다(뒤의 파싱이 사실대로 실패를 말한다)."""
+        BOM 뒤 JSON 이 정상인데 못 쓰면 파손 복원 대신 다음 부트 재시도 사유를 돌려준다."""
         if not self.fix or os.path.islink(path):
             return
         tmp = path + ".bom-%d.tmp" % os.getpid()
@@ -3268,16 +3268,20 @@ class Preflight:
             if not raw.startswith(b"\xef\xbb\xbf"):
                 return
             json.loads(raw[3:].decode("utf-8"))   # 떼어도 파손이면 파손 복원의 몫
+        except (OSError, ValueError):
+            return
+        try:
             with open(tmp, "wb") as f:
                 f.write(raw[3:])
             shutil.copymode(path, tmp)
             (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
-            sys.stderr.write("[preflight] %s: 맨 앞 BOM 만 뗌(내용 그대로)\n" % os.path.basename(path))
-        except (OSError, ValueError):
+        except OSError as e:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+            return "[bom-retry] %s BOM 제거 실패(내용 보존): %s" % (os.path.basename(path), e)
+        sys.stderr.write("[preflight] %s: 맨 앞 BOM 만 뗌(내용 그대로)\n" % os.path.basename(path))
 
     def restore_broken_json(self, path):
         if not self.fix:
@@ -3298,9 +3302,25 @@ class Preflight:
         if self.repair_via_init_pack() and os.path.isfile(path):
             return True
         if kept is not None:
-            # 설치 실패(일부만 쓴 경우 포함)·대상 미생성 — 치운 원본을 도로 놓는다.
+            # 설치가 시간 초과여도 팩 교체 뒤 새 예약이 저장됐을 수 있다. 윈 재시도마다 다시 읽는다.
+            def rollback():
+                if os.path.islink(path):
+                    return
+                try:
+                    with open(path, encoding="utf-8-sig") as f:
+                        before = os.fstat(f.fileno())
+                        json.load(f)
+                    return  # 정상 파일과 .broken-preflight 둘 다 보존
+                except FileNotFoundError:
+                    pass
+                except ValueError:
+                    if not os.path.samestat(before, os.stat(path)):
+                        return  # 파싱 중 교체됨
+                os.replace(kept, path)
+
             try:
-                (_lock.replace_with_retry if _lock is not None else os.replace)(kept, path)
+                rmw = getattr(_lock, "rmw_with_retry", None)
+                rmw(rollback) if rmw else rollback()
             except OSError as e:
                 sys.stderr.write("[preflight] 원본 복귀 실패(%s → %s): %s\n" % (kept, path, e))
         return False
@@ -3314,7 +3334,10 @@ class Preflight:
         if not os.path.isfile(p) and self.fix and self.repair_via_init_pack():
             pass
         fixed_broken = False
-        self._strip_bom(p)
+        bom_error = self._strip_bom(p)
+        if bom_error:
+            self.add(cid, FAIL, bom_error)
+            return
         try:
             data = json.load(open(p, encoding="utf-8"))
         except (OSError, ValueError) as e:
@@ -3361,7 +3384,10 @@ class Preflight:
                 else:
                     problems.append("%s 없음" % f)
                     continue
-            self._strip_bom(p)
+            bom_error = self._strip_bom(p)
+            if bom_error:
+                problems.insert(0, bom_error)
+                continue
             try:
                 json.load(open(p, encoding="utf-8"))
             except (OSError, ValueError) as e:

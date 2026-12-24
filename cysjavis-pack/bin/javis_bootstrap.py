@@ -313,7 +313,7 @@ def _preflight_incomplete(data):
     st = data.get("preflight_state")
     if st == "error":
         return True
-    if data.get("preflight_crash"):
+    if data.get("preflight_crash") or data.get("preflight_bom_retry"):
         return True
     if st == "not_ready":
         return any(".crash " in (r or "") or (r or "").rstrip().endswith(".crash")
@@ -1824,7 +1824,10 @@ def _request_dept_ticket(dept):
     suppressed, swhy = _dept_ticket_request_suppressed(dept)
     if suppressed:
         return False, swhy
-    if not _base_ceo_alive():
+    alive = _base_ceo_alive()
+    if alive is None:
+        return False, "cys status 실행 권한 없음(exit 126) — 요청을 보류하고 단독 각성으로 진행한다"
+    if not alive:
         # ★수신자 확인 선행(계약: "CEO 노드가 없으면 fail-open"). 없는 수신자에게 던지고
         #   유계 대기까지 도는 것은 부트 시간만 태운다 — 종전 동작(단독 각성)으로 그대로 간다.
         return False, ("base 레인에 살아있는 CEO(master 좌석·agent 실재)를 확인하지 못했다 — "
@@ -1904,6 +1907,8 @@ def _run_env(cmd, env, timeout=120):
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except FileNotFoundError:
         return 127, "", "명령 없음: %s" % cmd[0]
+    except PermissionError as e:
+        return 126, "", "실행 권한 없음: %s (%s)" % (cmd[0], e)
     except subprocess.TimeoutExpired:
         return 124, "", "timeout(%ss): %s" % (timeout, " ".join(str(c) for c in cmd))
 
@@ -1946,6 +1951,8 @@ def _dept_master_alive(dept_env):
     '없음' — launch-agent 의 takeover_empty_seat 가 데몬 재판정(seat_claimable)으로 그 좌석을
     정당 승계한다(강제 아님·요청)."""
     code, out, err = _run_env(["cys", "status", "--json"], dept_env, timeout=15)
+    if code == 126:
+        return None  # 실행 거절을 빈 좌석으로 보면 같은 cys 로 launch-agent 까지 시도한다
     if code != 0:
         return False
     try:
@@ -2073,10 +2080,16 @@ def _dept_fallback(log, claim_out):
     prev = fb_map.get(sid)
     if isinstance(prev, dict) and prev.get("dept"):
         code, out, err = _run_env(["bash", cys_dept, "sock", prev["dept"]], base_env, timeout=30)
+        if code == 126:  # 실행 거절은 기존 부서 소멸의 근거가 아니다
+            return log.fail(STEP.DEPT_FB_ALLOC, code, err or out, EXIT_BOOT,
+                            ok=None, state="dept_fallback_failed")
         if code == 0 and out.strip():
             probe_env = _dept_lane_env(out.strip().splitlines()[-1], prev.get("pack", ""))
             probe_env["CYS_NO_AUTOSTART"] = "1"  # 생존 확인이 죽은 부서를 되살리면 안 된다
             pc, _o, _e = _run_env(["cys", "ping"], probe_env, timeout=10)
+            if pc == 126:
+                return log.fail(STEP.DEPT_FB_ALLOC, pc, _e or _o, EXIT_BOOT,
+                                ok=None, state="dept_fallback_failed")
             if pc == 0:
                 name = prev["dept"]
                 log.step(STEP.DEPT_FB_ALLOC, 0, "멱등 재사용: 기존 부서 %s 생존 — 신규 생성 생략" % name)
@@ -2140,7 +2153,11 @@ def _dept_fallback(log, claim_out):
     # D2: 부서장 기동 — start_dept_master(구 GUI ▶부서장 버튼 경로 — 버튼은 2026-08-20 P2로
     #     제거·Rust 커맨드는 존치)와 동일 명령. 이미 살아 있으면 생략(멱등).
     sref = None
-    if _dept_master_alive(dept_env):
+    alive = _dept_master_alive(dept_env)
+    if alive is None:
+        return log.fail(STEP.DEPT_FB_MASTER, 126, "cys status 실행 권한 없음(exit 126)",
+                        EXIT_BOOT, ok=None, state="dept_fallback_failed")
+    if alive:
         log.step(STEP.DEPT_FB_MASTER, 0, "부서장 생존 — 기동 생략(멱등)")
     else:
         code, out, err = _run_env(["cys", "launch-agent", "--role", "master", "--agent", "claude"],
@@ -3713,6 +3730,10 @@ def _cmd_run_chain(log):
         log.step(STEP.PREFLIGHT, code, out)
         log.data["preflight_crash"] = _preflight_has_crash(out)   # 1124 codex r1: 잘린 진단 행(40)이 아니라 전체 출력에서
         if code != 0:
+            # 정상 JSON 의 BOM 교체 거부만 다음 부트에 재시도한다(진단 40행 절단 전).
+            if any(ln.startswith(("[FAIL] C05.agents-json — [bom-retry]", "[FAIL] C06.json-parse — [bom-retry]"))
+                   for ln in out.splitlines()):
+                log.data["preflight_bom_retry"] = True
             (log.data["preflight_state"], log.data["preflight_verdict"],
              log.data["preflight_fail_rows"]) = _preflight_outcome(code, out)
             _progress("⚠ preflight 잔여 FAIL(비치명) — 팀 부팅 계속·진짜 게이트는 ⑤ check. 상세 boot-last.json")
@@ -3746,6 +3767,8 @@ def _cmd_run_chain(log):
         # 첫 시도는 종전과 동일하게 무suffix(happy path 의 boot-last 형태 불변) — 재시도만 #N.
         log.step(STEP.PING, code, out,
                  suffix="" if ping_attempts == 1 else "#%d" % ping_attempts)
+        if code == 126:
+            return log.fail(STEP.PING, code, "cys ping 실행 권한 없음(exit 126) — %s" % out, EXIT_PING)
         if code == 0:
             break
         now = time.monotonic()
@@ -4107,10 +4130,10 @@ def _cmd_run_chain(log):
         code, out = _run([py, orchestra, "boot-reviewers"], timeout=rev_budget)
         log.step(STEP.BOOT_REVIEWERS, code, out)
         # ★B1: 리뷰어는 Degrade — 비0 이어도 ⑤ 로 계속한다(최종 게이트는 ⑤ check). 단 A12 분류로
-        #   '영구 실패(2/127)'만은 처방을 정확히 남긴다(재시도 안내 금지 — 재시도해도 같은 결과).
-        if code in (2, 127):
+        #   영구 실패만은 처방을 정확히 남긴다(재시도 안내 금지 — 재시도해도 같은 결과).
+        if code in (2, 126, 127):
             log.step(STEP.BOOT_REVIEWERS_PERMANENT, code,
-                     "boot-reviewers 영구 실패(exit %s — 데몬 다운 또는 스크립트/인터프리터 부재): "
+                     "boot-reviewers 영구 실패(exit %s — 데몬 다운 또는 스크립트/인터프리터 부재·실행 권한): "
                      "재시도는 무의미하다. `cys ping`·CYS_PACK_DIR·python 해소를 점검하라." % code)
             _progress("⚠ ④-b 영구 실패(exit %s) — 리뷰어는 Degrade 정책이라 ⑤ 로 계속(처방은 로그)" % code)
     else:
@@ -4125,15 +4148,19 @@ def _cmd_run_chain(log):
         ready = _ready_decision(log, STEP.BOOT_SKIP, None, 0, False, [], "no cys boot in this run")
 
     # ⑤ orchestra check — bounded retry(노드 ready는 비동기·check는 스냅샷)
-    _progress("⑤ 노드 생존 결정론 확인(check · 최대 %d회×%.0fs 재시도 = %ds 창)…"
-              % (CHECK_RETRIES, CHECK_INTERVAL_S, _budget_derived("check_window_s", 120)))
     check_timeout = _budget_leaf("CHECK_SUBPROC_TIMEOUT_S", 60)
+    check_limit = 1 if team_complete else CHECK_RETRIES
+    if team_complete:
+        _progress("⑤ 티켓 없는 부서 재선언 — 생존 재확인 1회(최대 %ds)…" % check_timeout)
+    else:
+        _progress("⑤ 노드 생존 결정론 확인(check · 최대 %d회×%.0fs 재시도 = %ds 창)…"
+                  % (CHECK_RETRIES, CHECK_INTERVAL_S, _budget_derived("check_window_s", 120)))
     hb_every = max(1, int(_budget_leaf("HEARTBEAT_INTERVAL_S", 20) // max(1, CHECK_INTERVAL_S)))
     # exit 2 '계속' 분기 전용 상한(W-A3 — 키는 아직 javis_budget 에 없어 fallback 실효·키가
     # 생기면 자동으로 그쪽이 SOT) — 상한의 존재 이유는 아래 분기 주석 ⓑ.
     unjudgeable_cap = max(1, int(_budget_leaf("CHECK_UNJUDGEABLE_RETRIES", 3)))
     code, out = 1, "orchestra 부재"
-    unjudgeable = None      # 'daemon_gone' | 'interpreter_gone' | None — 즉시 이탈 확정 사유
+    unjudgeable = None      # 'daemon_gone' | 'interpreter_gone' | 'denied' | None
     unjudgeable_seen = 0    # exit 2 를 '계속'으로 접은 횟수(ping 생존 재확인 성공 시에만 증가)
     ack_pending = False     # ★(부트 v2 §2-9) check exit 12 를 0 으로 접었는가 — 마커에 정직 기록
     # ★exit 12 상수는 정본(javis_orchestra)에서 가져온다 — 리터럴 사본을 두면 정본이 움직일 때
@@ -4143,7 +4170,7 @@ def _cmd_run_chain(log):
         CHECK_ACK_PENDING = getattr(_orch_ck, "CHECK_EXIT_ACK_PENDING", 12)
     except Exception:
         CHECK_ACK_PENDING = 12
-    for attempt in range(1, CHECK_RETRIES + 1):
+    for attempt in range(1, check_limit + 1):
         code, out = _run([py, orchestra, "check"], timeout=check_timeout)
         log.step(STEP.CHECK, code, out, suffix="#%d" % attempt)
         if code == 0:
@@ -4179,6 +4206,10 @@ def _cmd_run_chain(log):
         #       (24회 × 회당 재확인 ping 최대 15s)을 태우며 헛돈다(같은 앵커 ③의 반대쪽 함정).
         if code == 2:
             ping_rc, ping_out = _run(["cys", "ping"], timeout=DAEMON_PROBE_TIMEOUT_S)
+            if ping_rc == 126:
+                unjudgeable = "denied"
+                code, out = ping_rc, "cys ping 재확인: %s" % ping_out
+                break
             if ping_rc != 0:
                 unjudgeable = "daemon_gone"
                 log.step(STEP.CHECK, ping_rc,
@@ -4192,6 +4223,9 @@ def _cmd_run_chain(log):
                      % (unjudgeable_seen, unjudgeable_cap), suffix="#%d-ping" % attempt)
             if unjudgeable_seen >= unjudgeable_cap:
                 break       # exit 2 반복 + 데몬 생존 — 루프 밖 code==2 분기가 '팩 결손 가능성' 진단
+        elif code == 126:
+            unjudgeable = "denied"
+            break
         elif code == 127:
             # ★사실상 도달 불가 방어선(W-A3 사문 정정): `_run` 이 127 을 내는 유일 경로는
             #   cmd[0]=sys.executable 의 FileNotFoundError — 즉 **파이썬 인터프리터 자체 소실**
@@ -4200,7 +4234,7 @@ def _cmd_run_chain(log):
             #   영구 조건이므로 즉시 이탈은 유지한다.
             unjudgeable = "interpreter_gone"
             break
-        if attempt < CHECK_RETRIES:
+        if attempt < check_limit:
             if attempt % hb_every == 0:
                 # 침묵 창 상쇄(B9 방향 ③) — 진행 하트비트는 stderr(verdict 채널 무오염)
                 sys.stderr.write("[bootstrap] ⑤check 재시도 %d/%d 진행 중(노드 기동은 비동기)\n"
@@ -4208,6 +4242,19 @@ def _cmd_run_chain(log):
                 sys.stderr.flush()
             time.sleep(CHECK_INTERVAL_S)
     if code != 0:
+        if team_complete:
+            # 티켓 없이 새로 띄울 수 없다. 앞 선언의 부서 마커도 무효화하고 결손을 다시 잰다.
+            state, err = _unlink_with_retry(lane_state_path("marker"))
+            if state == "failed":
+                _progress("⚠ 부서 준비 마커 삭제 실패: %s" % err)
+            if not unjudgeable and code != 2:
+                missing, why = _team_has_deficit()
+                return log.fail(STEP.CHECK, code,
+                                "부서 생존 재확인 실패(exit %s) — 결손 재판정: %s (%s)\n%s"
+                                % (code, "결손 있음" if missing else "결손 없음", why, out), EXIT_CHECK)
+        if unjudgeable == "denied":
+            return log.fail(STEP.CHECK_UNJUDGEABLE, code,
+                            "생존 확인 중 실행 권한 없음(exit 126) — %s" % out, EXIT_CHECK)
         if unjudgeable == "daemon_gone":
             return log.fail(STEP.CHECK_UNJUDGEABLE, code,
                             "check 가 **판정 불가**(exit %s)를 반환했고 `cys ping` 재확인도 "

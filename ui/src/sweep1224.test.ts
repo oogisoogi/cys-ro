@@ -322,6 +322,15 @@ describe("F20 — 「계정 이메일 가림」 을 켜면 사용량 칸 어디�
     });
 });
 
+describe("F20 — 가림을 켠 그 창(화면 설정)의 계정 줄도 바로 가린다", () => {
+  test("체크 = 가림 저장 → 계정 줄 다시 그리기", () => {
+    const on = [...SRC.matchAll(/rdCb\.addEventListener\("change", \(\) => ([^;\n]+)\);/g)].map((m) => m[1]).join("; "); // 단 차례대로 돈다
+    const order: string[] = [];
+    new Function("setAcctRedact", "renderAcctList", "rdCb", on)((on: boolean) => order.push(`가림 ${on}`), () => order.push("계정 줄"), { checked: true });
+    expect(order).toEqual(["가림 true", "계정 줄"]);
+  });
+});
+
 describe("F12 · 묶음 1 — 확인 띠와 같은 부류의 글이 두 테마 모두에서 읽힌다(대비 4.5 이상)", () => {
   const css = read("./views/views.css").replace(/\/\*[\s\S]*?\*\//g, "");
   const vars = (dark: boolean): Record<string, string> => {

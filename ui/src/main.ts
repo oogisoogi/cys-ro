@@ -6891,6 +6891,7 @@ function openThemePopover(anchor: HTMLElement) {
   const redactRow = document.createElement("label"); redactRow.className = "theme-pop-row"; redactRow.textContent = "계정 이메일 가림(스크린샷 공유용)";
   const rdCb = document.createElement("input"); rdCb.type = "checkbox"; rdCb.checked = ccAcctRedact;
   rdCb.addEventListener("change", () => setAcctRedact(rdCb.checked)); redactRow.appendChild(rdCb);
+  rdCb.addEventListener("change", () => renderAcctList()); // (1.1.25 · sweep-cysui-1224 F20) 이 창의 계정 줄도 바로 가린다(위 저장 다음에 돈다)
   // 계정 숨기기 — Control Center 계정 줄의 「숨기기」와 같은 함수·같은 저장(cys-usage-hidden · 상한 USAGE_HIDDEN_MAX 그대로).
   const acctList = document.createElement("div");
   acctList.className = "sp-acct-list";

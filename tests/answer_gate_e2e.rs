@@ -241,7 +241,7 @@ fn r19_detached_jobs_answer_only_for_operator_seats() {
     }
     let m = b.shell("master");
     let r = b.detached(m, "m-bare", &["cys", "send-key", "--surface", &ts, "Return"]);
-    assert!(r.contains("rc=1") && r.contains(&format!("cys send-key --operator --surface surface:{t} Return")), "{r}");
+    assert!(r.contains("rc=1") && r.contains(&format!("cys --socket {} send-key --operator --surface surface:{t} Return", b.sock.display())), "{r}");
     assert_eq!(b.got("worker-t"), b"", "master 뒷일의 맨 키가 닿았다");
     for (i, role) in ["master", "cso"].iter().enumerate() {
         let s = if i == 0 { m } else { b.shell(role) };

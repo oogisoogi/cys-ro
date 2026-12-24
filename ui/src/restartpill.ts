@@ -14,9 +14,9 @@ export const RESTART_PILL_ID = "restart-daemon";
 /** 재시작을 누른 뒤 결과를 한 장에 모으는 창 — 대화 이어짐 실측(최대 120초 기다림) + 여유. 넘으면 종전 낱장 알림. */
 export const RESTART_PILL_WINDOW_MS = 300_000;
 
-export type PillKey = "save" | "restart" | "lost" | "verify" | "restore" | "restoreDepts" | "unsubmitted" | "continuity";
+export type PillKey = "save" | "restart" | "pack" | "lost" | "verify" | "restore" | "restoreDepts" | "unsubmitted" | "continuity";
 /** 줄 차례 = 사건 차례(저장 → 재시작 → 그 결과 덤 → 직원 복귀 → 안내 미전달 → 대화 이어짐). */
-export const PILL_ORDER: readonly PillKey[] = ["save", "restart", "lost", "verify", "restore", "restoreDepts", "unsubmitted", "continuity"];
+export const PILL_ORDER: readonly PillKey[] = ["save", "restart", "pack", "lost", "verify", "restore", "restoreDepts", "unsubmitted", "continuity"];
 /** 아직 기다리는 늦은 결과 — 다 오면 「끝」. */
 export type PillWait = "restore" | "continuity";
 
@@ -91,7 +91,12 @@ export function pillText(name: string, detail: string): string {
 }
 
 /** ↻ 결과 알림의 모양(종전 restartResultToast 와 같은 문구·등급) — 장에 넣든 낱장으로 내든 같은 원천. */
-export function restartResultText(failedDepts: readonly string[], deptRestoreFailed: boolean, restoreNotes: readonly string[] = []): { category: string; name: string; detail: string } {
+export function restartResultText(failedDepts: readonly string[], deptRestoreFailed: boolean, restoreNotes: readonly string[] = [], engineNote = ""): { category: string; name: string; detail: string } {
+  if (engineNote) {
+    const failed = failedDepts.length ? `${failedDepts.join(", ")} 부서도 재시작하지 못했습니다.` : "";
+    const restore = deptRestoreFailed && !restoreNotes.length ? "일부 부서 창이 돌아오지 않았습니다." : "";
+    return { category: "health", name: "본부 재시작 확인 필요", detail: [engineNote, failed, restore, ...restoreNotes].filter(Boolean).join(" ") };
+  }
   if (failedDepts.length)
     return { category: "health", name: "⚠ 일부 부서 재시작 실패", detail: `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.${restoreNotes.length ? ` ${restoreNotes.join(" ")}` : ""}` };
   if (deptRestoreFailed)

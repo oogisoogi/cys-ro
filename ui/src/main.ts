@@ -8700,20 +8700,21 @@ let verSkewBadge: HTMLElement | null = null;
 let skewNoticeShown = false; // C: 세션당 1회 능동 안내 플래그(스큐 해소 시 리셋)
 
 interface SkewedDept {
+  display?: string;
   name: string;
   socket: string;
 }
 
 // rotate_daemon/rotate_dept_daemon 래퍼 — force=false면 백엔드가 세션>0 시 "live_sessions:N"로 거부(=보류).
 // skipDrain: verified 재시작 경로만 true(사전 drain --verify로 저장 확인됨) — 기본 false는 plain drain(회귀 0).
-// 마지막 교대 시도의 오류 원문(B15 사유 표기용). 래퍼의 반환형(ok|held|err)은 그대로 둔다 —
-// 호출부를 건드리지 않고 사유만 덧붙이기 위해서다(회귀 0).
+// 마지막 교대 시도의 오류 원문(B15 사유 표기용).
 let lastRotateError = "";
-async function rotateMainDaemon(force: boolean, skipDrain = false): Promise<"ok" | "held" | "err"> {
+async function rotateMainDaemon(force: boolean, skipDrain = false): Promise<"ok" | "held" | "err" | "unchanged"> {
   try {
-    await invoke("rotate_daemon", { force, skipDrain });
+    const { engineNote, packNote } = await rotateMainResult(force, skipDrain);
+    if (packNote) toast("health", "도구 묶음 확인 필요", packNote);
     lastRotateError = "";
-    return "ok";
+    return engineNote ? "unchanged" : "ok";
   } catch (e) {
     lastRotateError = String(e);
     return String(e).includes("live_sessions:") ? "held" : "err";
@@ -8754,7 +8755,10 @@ async function detectSkew(
     try {
       const st = (await rpcT(invoke("daemon_status", { socket }), T_STATUS)) as Record<string, unknown>;
       const dv = String(st.version ?? "");
-      if (dv && dv !== appVer) skewedDepts.push({ name, socket });
+      if (dv && dv !== appVer) {
+        const display = "display_name" in meta && typeof meta.display_name === "string" && meta.display_name.trim();
+        skewedDepts.push(display ? { name, socket, display } : { name, socket });
+      }
     } catch {
       /* 죽은/전이 중 부서 소켓 skip(무해) */
     }
@@ -8785,11 +8789,11 @@ function showSkewBadge(
   }
   const suffix = heldDepts.length ? ` (+부서 ${heldDepts.length}개)` : "";
   verSkewBadge.textContent = heldMain
-    ? `데몬 v${daemonVer} · 앱 v${appVer}${suffix} — 세션 보존 중`
-    : `앱 v${appVer} · 부서 ${heldDepts.length}개 구버전 — 세션 보존 중`;
+    ? `엔진 v${daemonVer} · 앱 v${appVer}${suffix} — 판이 다릅니다`
+    : `앱 v${appVer} · 부서 ${heldDepts.length}개와 판이 다릅니다`;
   verSkewBadge.title =
-    "새 판은 받았지만 작업 중인 창을 지키려고 옛 엔진이 계속 돌고 있습니다.\n" +
-    "누르면 하던 대화를 저장하고 본부부터 부서 순으로 새 판 엔진으로 바꾼 뒤 창과 대화를 되돌립니다.";
+    "앱과 엔진의 판이 다릅니다.\n" +
+    "누르면 대화 저장을 요청하고 본부부터 부서 순으로 엔진을 앱에 맞춥니다.";
   verSkewBadge.onclick = () => void manualRotateSkewed(appVer, heldMain, heldDepts);
 }
 
@@ -8804,32 +8808,51 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
   }
   const nodes = (heldMain ? 1 : 0) + heldDepts.length;
   const ok = await confirmModal(
-    `엔진 교대 (새 판 v${appVer})`,
-    `작업 중인 창이 붙어 있는 엔진 ${nodes}개를 본부부터 부서 순으로 새 판으로 바꿉니다. ` +
-      `바꾸기 직전에 하던 대화를 저장하고, 바꾼 뒤 창과 대화가 돌아옵니다. 저장 직전 몇 초 사이의 입력은 빠질 수 있습니다.\n\n지금 교대하시겠습니까?`,
+    `엔진 교대 (앱 v${appVer})`,
+    `엔진 ${nodes}개를 본부부터 부서 순으로 앱에 맞춥니다. ` +
+      `대화 저장을 요청하지만 저장됐는지는 확인하지 않습니다. 저장 직전 몇 초 사이의 입력은 빠질 수 있습니다.\n\n지금 교대하시겠습니까?`,
     "교대",
   );
   if (!ok) return;
   rotatingDaemon = true;
-  stickyToast("rotate-daemon", "feed", "↻ 엔진 교대", `새 판 v${appVer} 엔진으로 바꾸는 중… 하던 대화를 저장한 뒤 창과 대화를 되돌립니다.`);
+  stickyToast("rotate-daemon", "feed", "↻ 엔진 교대", `대화 저장을 요청하고 엔진을 앱 v${appVer}에 맞추는 중입니다.`);
   const restoreNotes: string[] = [];
+  const completed: string[] = [];
+  const remaining = heldDepts.map(d => d.display || d.name.replace(/^dept-(\d+)$/, "부서 $1"));
+  if (heldMain) remaining.unshift("본부");
+  const notes: string[] = [];
+  let engineNote = "";
   try {
-    if (heldMain) await invoke("rotate_daemon", { force: true, skipDrain: false });
+    if (heldMain) {
+      const result = await rotateMainResult(true, false);
+      remaining.shift();
+      engineNote = result.engineNote;
+      if (engineNote) notes.push(engineNote);
+      else completed.push("본부");
+      if (result.packNote) notes.push(result.packNote);
+    }
     // 경미2: rotate_dept_daemon이 반환하는 restore_ok=false(교대 후 부서 노드 복원 실패)를 삼키지 않고 승격.
-    let deptRestoreFailed = false;
     for (const d of heldDepts) {
-      if (!(await rotateDeptAndCheckRestore(d.name, false, restoreNotes))) deptRestoreFailed = true;
+      const before = restoreNotes.length;
+      if (!(await rotateDeptAndCheckRestore(d.name, false, restoreNotes)) && restoreNotes.length === before)
+        restoreNotes.push(`${remaining[0]} 창을 확인하고 비어 있으면 ↻ 재시작을 눌러 주세요.`);
+      completed.push(remaining.shift()!);
     }
     dismissToast("rotate-daemon");
-    clearSkewBadge();
-    if (deptRestoreFailed)
-      toast("health", "⚠ 교대 후 부서 복원 실패", restoreNotes.length
-        ? restartResultText([], true, restoreNotes).detail
-        : "일부 부서 창이 돌아오지 않았습니다. 해당 부서 창을 확인하고 ↻ 재시작을 눌러 주세요.");
-    else toast("watchdog", "✅ 엔진 교대 완료", `엔진이 새 판 v${appVer} 로 바뀌었습니다. 창과 대화를 되돌리는 중입니다.`);
+    if (!engineNote) clearSkewBadge();
+    if (restoreNotes.length) toast("health", "⚠ 교대 후 부서 복원 실패", [...notes, ...restoreNotes].join(" "));
+    else if (engineNote) toast("health", "엔진 교대 확인 필요", notes.join(" "));
+    else if (notes.length) toast("health", "엔진 교대 완료", notes.join(" "));
+    else toast("watchdog", "✅ 엔진 교대 완료", `엔진을 앱 v${appVer}에 맞췄습니다. 창과 대화를 되돌리는 중입니다.`);
   } catch (e) {
     dismissToast("rotate-daemon");
-    const detail = ["엔진을 새 판으로 바꾸지 못했습니다. 잠시 뒤 다시 시도해 주세요.", ...restoreNotes].join(" ");
+    const failed = remaining.shift();
+    const detail = [
+      completed.length && `${completed.join(", ")} 교대 완료.`,
+      `${failed} 교대를 확인하지 못했습니다.`,
+      remaining.length && `${remaining.join(", ")} 교대는 시도하지 않았습니다.`,
+      "잠시 뒤 다시 시도해 주세요.", ...notes, ...restoreNotes,
+    ].filter(Boolean).join(" ");
     toast("health", "엔진 교대 실패", detail, undefined, String(e));
   } finally {
     rotatingDaemon = false;
@@ -8863,8 +8886,9 @@ type DrainVerifyReport = {
 // 죽은 부서 소켓은 skip(detectSkew 동형 — 부서 부활은 CSO·피닉스 소유).
 async function restartAllDaemons(
   skipDrain: boolean,
-): Promise<{ failedDepts: string[]; deptRestoreFailed: boolean; restoreNotes: string[] }> {
-  await invoke("rotate_daemon", { force: true, skipDrain });
+): Promise<{ failedDepts: string[]; deptRestoreFailed: boolean; restoreNotes: string[]; engineNote: string }> {
+  const { engineNote, packNote } = await rotateMainResult(true, skipDrain);
+  if (packNote) restartNote("pack", "health", "도구 묶음 확인 필요", packNote);
   // 부서 열거=list_depts(레지스트리 SOT) + daemon_status 생존 확인 — detectSkew 동형(죽은 등재 skip).
   // ①(TICKET=cysr-117-impl-lead) 못 읽음 = 부서 재시작을 조용히 건너뛰지 않고 결과 알림에 싣는다.
   const reg = await readDeptRegistry((c) => invoke(c));
@@ -8890,7 +8914,18 @@ async function restartAllDaemons(
       failedDepts.push(name);
     }
   }
-  return { failedDepts, deptRestoreFailed, restoreNotes };
+  return { failedDepts, deptRestoreFailed, restoreNotes, engineNote };
+}
+
+async function rotateMainResult(force: boolean, skipDrain: boolean) {
+  const r = await invoke("rotate_daemon", { force, skipDrain }) as Record<string, unknown> | null;
+  const same = r?.kept === true || (typeof r?.old_pid === "number" && r.old_pid > 0 && r.old_pid === r.daemon_pid);
+  const skew = typeof r?.version === "string" && r.version && typeof r.app_version === "string" && r.app_version && r.version !== r.app_version;
+  const engineNote = same ? "본부 엔진이 그대로입니다. 잠시 뒤 ↻ 재시작을 다시 눌러 주세요."
+    : skew ? "본부 엔진과 앱의 판이 다릅니다. 잠시 뒤 ↻ 재시작을 다시 눌러 주세요." : "";
+  const packNote = typeof r?.pack_note === "string" ? r.pack_note : "";
+  if (!packNote) dismissToast("pack-apply"); // 이번에 반영됐으면 앱을 켤 때 뜬 실패 안내를 거둔다
+  return { engineNote, packNote };
 }
 
 // 자동·수동 교대와 재시작은 같은 판정과 안내를 쓴다. 대화 사용 여부 안내의 명령은 창에서 할 일로 바꾼다.
@@ -8937,8 +8972,8 @@ function restartPillDone(w: PillWait, at?: number): void {
   showRestartPill();
 }
 
-function restartResultToast(failedDepts: string[], deptRestoreFailed: boolean, restoreNotes: string[] = []) {
-  const r = restartResultText(failedDepts, deptRestoreFailed, restoreNotes); // (E#9) 문구·등급 = 종전 그대로(restartpill.ts) · 장에 한 줄
+function restartResultToast(failedDepts: string[], deptRestoreFailed: boolean, restoreNotes: string[] = [], engineNote = "") {
+  const r = restartResultText(failedDepts, deptRestoreFailed, restoreNotes, engineNote);
   restartNote("restart", r.category, r.name, r.detail);
 }
 
@@ -9012,8 +9047,8 @@ async function manualRestartAllDaemons() {
       const t = drainVerifyFallbackToast(fallback);
       restartNote("save", "health", t.title, t.body); // (E#9) 저장 줄을 폴백 경고로 덮는다(등급 health 그대로)
       restartNote("restart", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
-      const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(false);
-      restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
+      const { failedDepts, deptRestoreFailed, restoreNotes, engineNote } = await restartAllDaemons(false);
+      restartResultToast(failedDepts, deptRestoreFailed, restoreNotes, engineNote);
       void restartContinuityToast(restartStartedAt);
       return;
     }
@@ -9038,12 +9073,12 @@ async function manualRestartAllDaemons() {
     // 3) verified 재시작 — 사전 검증했으므로 rotate는 이중 drain 생략(skipDrain=true).
     restartNote("save", "feed", "↻ 저장 검증", "끝났습니다."); // (E#9) 진행 줄 → 결과 줄
     restartNote("restart", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
-    const { failedDepts, deptRestoreFailed, restoreNotes } = await restartAllDaemons(true);
-    // 재시작 창 큐 보존[A3-F3]: 인메모리 미배달 push는 재시작에 유실된다 — 정직하게 고지(무음 유실 금지).
-    const pendingLost = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
-    if (pendingLost > 0)
-      restartNote("lost", "health", "미배달 push 유실", `재시작으로 미배달 큐 ${pendingLost}건이 유실됩니다(대화 원문은 트랜스크립트로 복원).`);
-    restartResultToast(failedDepts, deptRestoreFailed, restoreNotes);
+    const { failedDepts, deptRestoreFailed, restoreNotes, engineNote } = await restartAllDaemons(true);
+    // 저장 여부와 만료 여부는 대기 건수만으로 알 수 없다.
+    const pending = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
+    if (pending > 0)
+      restartNote("lost", "feed", `대기 중인 글 ${pending}건`, "저장된 글 중 기한이 남은 글은 자리가 돌아오면 이어서 전달됩니다. 다시 보내기 전에 대화를 확인해 주세요.");
+    restartResultToast(failedDepts, deptRestoreFailed, restoreNotes, engineNote);
     // ★[V111-F4] 저장 미확인 자리는 재시작 뒤 알림 1줄로만(확인 창 폐기 · 전원 확인이면 조용히 지나간다).
     const notice = verify ? drainVerifyNotice(verify) : null;
     if (notice) restartNote("verify", "health", notice.title, notice.body);
@@ -9094,9 +9129,10 @@ async function checkVersionSkew() {
   try {
     if (mainSkew) {
       const r = await rotateMainDaemon(false);
-      if (r === "held" || r === "err") {
+      if (r !== "ok") {
         heldMain = true;
-        holdReason = holdReasonText(lastRotateError);
+        if (r === "unchanged") holdReason = "본부 엔진을 다음 점검에서 다시 확인합니다.";
+        else holdReason = holdReasonText(lastRotateError);
       }
     }
     for (const d of skewedDepts) {
@@ -9115,8 +9151,8 @@ async function checkVersionSkew() {
   if (!skewNoticeShown) {
     // C: 자동 교대가 보류/실패로 남을 때 1회 안내(sticky 아님 — 8초 auto-dismiss)
     skewNoticeShown = true;
-    const why = holdReason ? ` ${holdReason}` : "";
-    toast("feed", "새 버전 준비", `새 버전 v${appVer} 준비 —${why} 상태바 배지를 눌러 저장 후 교대하세요.`);
+    const why = holdReason ? `${holdReason} ` : "";
+    toast("feed", "앱과 엔진의 판이 다릅니다", `${why}상태바 배지를 눌러 엔진을 앱 v${appVer}에 맞춰 주세요.`);
   }
 }
 
@@ -11534,6 +11570,7 @@ async function start() {
     else if (kind === "devtools-missing") stickyToast("onboard-devtools", "health", "개발자 도구 없이 동작 중입니다", message);
     // ★hang-watch(1.1.24 후보 · TICKET=win-v3-block-1217): 부팅 사슬의 cys 실행이 N초째 안 끝남 — 백신 확인 창 안내(풀리면 hang-watch-clear 로 걷힘).
     else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cysr 실행을 기다리는 중", message);
+    else if (kind === "pack-apply") stickyToast("pack-apply", "health", "도구 묶음 확인 필요", message);
   };
   await listen("hang-watch-clear", () => dismissToast("hang-watch"));
   await listen("onboard-notice", (e) => showOnboardNotice(e.payload));

@@ -4321,6 +4321,12 @@ fn apply_pending_pack(init_ok: bool, run: impl FnOnce() -> bool) -> bool {
     init_ok || run()
 }
 
+// 기존 기동 함수의 서명은 고정이다. 동기 호출 직후 같은 스레드에서만 꺼낸다(사이에 await 없음).
+// 기동과 교대가 겹쳐도 서로의 결과를 읽지 않으며, 풀 스레드 재사용 때는 진입하며 비운다.
+std::thread_local! {
+    static PACK_NOTE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// 판 변경 뒤 첫 기동(새 판 설치 · 옛 인앱 갱신은 1.1.8 에서 삭제됨)이면 두 가지를 한다:
 ///  ① 새 기능 배포 — 새 cys 바이너리에 embed된 팩(pack.rs include_str! + build.rs PACK_SKILLS)을
 ///     `cys init-pack --no-install-hook`으로 ~/.cys/pack에 반영한다. --no-install-hook: hook 등록은
@@ -4332,6 +4338,7 @@ fn apply_pending_pack(init_ok: bool, run: impl FnOnce() -> bool) -> bool {
 ///     restore는 멱등(run_restore).
 /// `hold` = 이 기동의 자동 복원을 미뤄 둔 표식. 어느 길로 나가든 여기서 풀리고 데몬이 복원을 시작한다.
 fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>, init_ok: bool) {
+    PACK_NOTE.set(None);
     // ★W-2 결정 A: 팩 반영(init-pack)이 도는 동안 초기화 관문을 닫는다 — setup 밖 호출(rotate_daemon)도 같은 관문.
     let _boot_guard = BootWorkGuard::enter();
     let marker = pending_restore_path();
@@ -4363,10 +4370,7 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
     });
     if !pack_ok {
         // 실패 — 마커·스탬프를 보존(다음 재시작에 재시도)하고 사용자에게 알린다. 좌석은 데몬의 자동 복원이 돌려놓는다.
-        let _ = app.emit(
-            "update-error",
-            "새 팩 반영(init-pack) 실패 — 다음 재시작에 재시도(좌석은 자동 복원으로 돌아옵니다)",
-        );
+        PACK_NOTE.set(Some("도구 묶음을 바꾸지 못했습니다. 다음 재시작 때 다시 시도합니다. 잠시 뒤 ↻ 재시작을 눌러 주세요."));
         return;
     }
     // 성공 후에만 마커 제거 + 스탬프 전진 + 조직 복원. (마커 없는 버전변경 경로면 remove_file은 no-op.)
@@ -9161,7 +9165,7 @@ async fn live_session_count() -> Result<u64, String> {
 /// 만드는데 이 경로엔 재시작이 없어 영구 잔류한다. 진행 표시는 UI(checkVersionSkew/manualRotateSkewed) 토스트 담당.
 /// force=false: 살아있는 세션이 있으면 거부(UI가 확인 후 force=true로 재호출) — install_update 가드 동형.
 #[tauri::command]
-async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<(), String> {
+async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<Value, String> {
     // ★F1(리뷰): force=false는 UI checkVersionSkew(무손실 자동 교대)만 호출한다 — 세션 카운트 실패를 0으로
     // 접으면 세션 보유 노드를 무확인 교대할 위험 → Err("live_sessions:unknown")로 보류(UI가 "held" 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료 수동 경로)는 카운트 자체를 건너뛴다(무영향).
@@ -9186,12 +9190,25 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     }
     let _ = std::fs::write(pending_restore_path(), "");
     let hold = hold_auto_restore();
-    stop_running_daemon().await;
+    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let old_pid = stop_running_daemon().await;
     ensure_daemon().await?;
     // init-pack이 blocking Command::status()라 blocking 풀에서 실행(위 drain 패턴과 일치).
     let app2 = app.clone();
-    let _ = tokio::task::spawn_blocking(move || maybe_apply_pending_update(&app2, hold, false)).await;
-    Ok(())
+    let pack_note = tokio::task::spawn_blocking(move || {
+        maybe_apply_pending_update(&app2, hold, false);
+        PACK_NOTE.take()
+    })
+    .await
+    .unwrap_or(Some("도구 묶음이 바뀌었는지 확인하지 못했습니다. 잠시 뒤 ↻ 재시작을 눌러 주세요."));
+    // 결과 표시 전용. 답이 없으면 모르는 값으로 두고 교대 순서는 바꾸지 않는다.
+    let after = identify_within(&default_socket(), DAEMON_ANSWER_DEADLINE).await.unwrap_or(Value::Null);
+    Ok(json!({
+        "old_pid": old_pid, "daemon_pid": after["daemon_pid"],
+        // 정지 앞의 물음에 답이 없어 번호를 못 쟀어도, 지금 답한 엔진이 이 교대보다 먼저 켜졌으면 그대로인 것이다.
+        "kept": after["started_at"].as_f64().is_some_and(|at| at < began),
+        "version": after["version"], "app_version": app_version(), "pack_note": pack_note
+    }))
 }
 
 /// 윈도우에서 새 데몬의 자동 복원을 팩 반영 뒤로 미룬다 — 좌석이 먼저 뜨면 훅이 연 팩을 rename 하지 못한다(r8-1 · rotate ④ 와 같은 처리).
@@ -9320,7 +9337,7 @@ fn lock_file_pid(socket: &std::path::Path) -> Option<u32> {
 /// pid goes to the log only, and `install_update` goes on to `app.restart()` (before: the pooled rpc had no deadline,
 /// so a hung daemon left the new bundle on disk and the app never restarted into it). The Windows branch is the base
 /// code unchanged (design rev9: A2 is Mac/Linux only; the default checked-launch route exits before this helper).
-async fn stop_running_daemon() {
+async fn stop_running_daemon() -> Option<u64> {
     #[cfg(unix)]
     let pid = match plan_daemon_stop(&default_socket()).await {
         DaemonStopPlan::Stop(pid) => Some(pid),
@@ -9368,6 +9385,7 @@ async fn stop_running_daemon() {
             }
         }
     }
+    pid
 }
 
 fn main() {
@@ -9778,6 +9796,9 @@ fn main() {
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let init_ok = false;
                 maybe_apply_pending_update(&handle, boot_hold, init_ok);
+                if let Some(message) = PACK_NOTE.take() {
+                    push_onboard_notice(&handle, "pack-apply", message.to_string());
+                }
                 // ★TCC 처방(오너 2026-07-15): 폴더 권한 선제 트리거·거부 감지 안내.
                 // ★v116-app-firstrun(A-3): 새 설치 첫 실행이면 여기서 부르지 않는다 — UI 가 안내를 먼저 그린 뒤
                 // request_folder_access 로 부른다(설명 없는 권한 창 제거 · ui_drives_folder_access).
@@ -10907,6 +10928,33 @@ mod tests {
         let f = &prod[prod.find("async fn wait_auto_restore_settled_for(").unwrap()..];
         let f = &f[..f.find("\n}\n").unwrap()];
         assert!(f.contains("rpc_oneshot(&socket, \"org.status\"") && f.contains("tokio::time::timeout(left.min(per_try)"), "대상 소켓·시도 시한: {f}");
+    }
+
+    // TICKET=cx-cysr-fix-p1-1225 — 실제 정지나 기동 없이 화면 판정에 쓰는 값의 출처를 확인한다.
+    #[test]
+    fn cx_cysr_p1_rotation_identity() {
+        let stop = wu_code(wu_seg("async fn stop_running_daemon("));
+        assert!(stop.ends_with("\n    pid"), "정지 때 답한 번호만 반환");
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let before = rotate.find("let old_pid = stop_running_daemon().await;").unwrap();
+        let ready = rotate.find("ensure_daemon().await?").unwrap();
+        let after = rotate.find("identify_within(&default_socket(), DAEMON_ANSWER_DEADLINE)").unwrap();
+        assert!(rotate.find("let began = ").unwrap() < before && before < ready && ready < after);
+        for field in [r#""old_pid": old_pid"#, r#""daemon_pid": after["daemon_pid"]"#, r#""kept": after["started_at"].as_f64().is_some_and(|at| at < began)"#, r#""version": after["version"]"#, r#""app_version": app_version()"#] {
+            assert!(rotate[after..].contains(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn cx_cysr_p1_pack_failure() {
+        let apply = wu_code(wu_seg("fn maybe_apply_pending_update("));
+        let fail = apply.split_once("if !pack_ok {").unwrap().1.split_once("return;").unwrap().0;
+        assert!(fail.contains("PACK_NOTE.set(Some("));
+        assert!(!fail.contains("update-error"), "기동 경고와 교대 결과를 중복 발송하지 않는다");
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        assert!(rotate.contains("PACK_NOTE.take()") && rotate.contains(r#""pack_note": pack_note"#));
+        let boot = wu_prod().split_once("maybe_apply_pending_update(&handle, boot_hold, init_ok);").unwrap().1;
+        assert!(boot.contains("PACK_NOTE.take()") && boot.contains(r#"push_onboard_notice(&handle, "pack-apply","#));
     }
 
     #[test]

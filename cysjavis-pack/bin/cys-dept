@@ -2911,10 +2911,11 @@ try:
 finally: _ulk(lf)
 PY
 ) || exit $?   # ★cap 거부(exit 8)·예약 실패 코드 그대로 전파
+    name="${name%$'\r'}"   # 윈 Python 출력의 CRLF 중 명령 치환 뒤 남은 CR
     [ -n "$name" ] || { echo "[cys-dept] allocate: 번호 발급 실패" >&2; exit 1; }
     # ★U16 멱등 재사용('=' 표지): 같은 제안으로 이미 만든 팀 — 예약·스폰·trap 없이 이름만 돌려준다.
     case "$name" in
-      "="*) name="${name#=}"; name="${name%$'\r'}"
+      "="*) name="${name#=}"
             validate_dept_name "$name" "allocate"
             dept_stage done   # ★0.14.43 GP: 성공 종료 직전 표지(이 갈래는 예약·스폰이 없어 done 만)
             echo "$name"   # stdout 마지막 줄 = 확정 이름(Tauri 파싱 계약) · 새 팀 0
@@ -3289,6 +3290,7 @@ try:
 finally: _ulk(lf)
 PY
 ) || exit $?   # ★cap 거부(exit 8) 등 예약 실패 코드 그대로 전파
+    res="${res%$'\r'}"
     verb="${res%% *}"; name="${res#* }"
     [ -n "$name" ] || { echo "[cys-dept] create: 예약 실패" >&2; exit 1; }
     # ★D3(i) 3분기 공통 관문(NEW/REUSE_UP·BOOTING/REUSE_DEAD): 예약 산출 name 검증 — 이 지점(verb/name

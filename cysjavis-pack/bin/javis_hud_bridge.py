@@ -2189,7 +2189,9 @@ class Handler(BaseHTTPRequestHandler):
                 code, err = self._send_command(key, cleaned["text"])
             else:
                 code, err = 503, "command_busy"
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired:
+            code, err = 502, "command_timeout"  # send·Return 이 이미 들어갔을 수 있다
+        except OSError:
             code, err = 502, "command_failed"
         finally:
             with _command_turn:

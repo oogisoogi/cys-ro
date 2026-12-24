@@ -1121,6 +1121,9 @@ def say_for(row, r, name, x, reg=None, cat=None):
     if row == 4:
         reason = (r or {}).get("fail_reason") or ""
         base = FAIL_SAY.get(reason.split(":")[0])
+        if reason == "resource" and r.get("create_calls") and r.get("leftover"):
+            base = ("남은 메모리가 부족했습니다. 같은 폴더에 만들려면 이 요청의 「지우기」로 "
+                    "남은 항목을 정리한 뒤 다시 말씀해 주세요.")
         # ★C3-F1: 「남은 것은 없습니다」는 디스크로 확인됐을 때만(leftover_checked) — 기록 부재는 증거가 아니다
         left = (" 남은 것: %s" % r["leftover"] if (r or {}).get("leftover") else
                 " 남은 것은 없습니다." if (r or {}).get("leftover_checked") else
@@ -1947,6 +1950,8 @@ def _create_step(r, st, reqs):
     name = lines[-1] if lines else ""
     if p.returncode == 0 and re.match(r"^dept-\d+$", name):
         _finish_create(r, name, r["pre_reg"])
+    elif p.returncode == 8:  # create 의 새 예약 뒤 메모리 검사(new_dept_memory_gate)
+        _fail(r, "resource")
     elif p.returncode == LOCK_BUSY_RC and (r.get("lock_busy") or 0) + 1 < MAX_LOCK_BUSY:
         # Fable 1.1.3 [B]: 윈 예약 잠금을 못 잡아 cys-dept 가 아무것도 예약하지 않고 11 로 끝났다 — 이번 호출은
         #   없던 일로 되돌리고(호출 수·간격 미소모) 다음 틱에 다시 부른다. 연속 MAX_LOCK_BUSY 회면 실패로 알린다.

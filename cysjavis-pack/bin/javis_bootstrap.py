@@ -4164,9 +4164,9 @@ def _cmd_run_chain(log):
 
     # ⑤ orchestra check — bounded retry(노드 ready는 비동기·check는 스냅샷)
     check_timeout = _budget_leaf("CHECK_SUBPROC_TIMEOUT_S", 60)
-    check_limit = 1 if team_complete else CHECK_RETRIES
+    check_limit = 2 if team_complete else CHECK_RETRIES
     if team_complete:
-        _progress("⑤ 티켓 없는 부서 재선언 — 생존 재확인 1회(최대 %ds)…" % check_timeout)
+        _progress("⑤ 티켓 없는 부서 재선언 — 생존 재확인(회당 최대 %ds · 판정 불가·ping 생존 때만 한 번 더)…" % check_timeout)
     else:
         _progress("⑤ 노드 생존 결정론 확인(check · 최대 %d회×%.0fs 재시도 = %ds 창)…"
                   % (CHECK_RETRIES, CHECK_INTERVAL_S, _budget_derived("check_window_s", 120)))
@@ -4232,11 +4232,13 @@ def _cmd_run_chain(log):
                          % (ping_rc, ping_out), suffix="#%d-ping" % attempt)
                 break
             unjudgeable_seen += 1
+            retry = unjudgeable_seen < unjudgeable_cap and attempt < check_limit
             log.step(STEP.CHECK, 0,
                      "exit 2 → `cys ping` 재확인 생존(rc 0) — 일시 status 수집 실패 또는 "
-                     "팩/스크립트 문제로 보고 재시도 계속(%d/%d)"
-                     % (unjudgeable_seen, unjudgeable_cap), suffix="#%d-ping" % attempt)
-            if unjudgeable_seen >= unjudgeable_cap:
+                     "팩/스크립트 문제로 보고 재시도 %s(%d/%d)"
+                     % ("계속" if retry else "종료", unjudgeable_seen, min(unjudgeable_cap, check_limit)),
+                     suffix="#%d-ping" % attempt)
+            if not retry:
                 break       # exit 2 반복 + 데몬 생존 — 루프 밖 code==2 분기가 '팩 결손 가능성' 진단
         elif code == 126:
             unjudgeable = "denied"
@@ -4249,6 +4251,8 @@ def _cmd_run_chain(log):
             #   영구 조건이므로 즉시 이탈은 유지한다.
             unjudgeable = "interpreter_gone"
             break
+        elif team_complete:
+            break  # 결손·시간 초과 등은 종전대로 즉시 재판정. 티켓 없이 새로 띄우지 않는다.
         if attempt < check_limit:
             if attempt % hb_every == 0:
                 # 침묵 창 상쇄(B9 방향 ③) — 진행 하트비트는 stderr(verdict 채널 무오염)

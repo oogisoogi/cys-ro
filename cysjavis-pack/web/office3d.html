@@ -2166,8 +2166,10 @@ function fxDog(f){                             // {t:'dog', kind:'kill'|'alert',
 
 async function postCommand(key, text, meeting){
   const j = await commandResult(key, (meeting?'[회의 소집] ':'') + text);
-  return j.ok;
+  return j.error==='command_timeout' ? null : j.ok;
 }
+
+const commandUnknown = '접수 여부 미확인(응답 확인 실패) — 해당 좌석을 확인하고 안 들어갔을 때만 다시 보내세요';
 
 // 같은 화면의 입력 순서를 HTTP 도착 순서에 맡기지 않는다. 기다리다 빠진 글은 나중에도 보내지 않는다.
 const commandLines = new Map();
@@ -2191,7 +2193,7 @@ async function commandResult(key, text){
     const controller = new AbortController();
     const timeout = new Promise(resolve=>{
       timer = setTimeout(()=>{
-        resolve({ok:false, error:'응답 시간 초과'});
+        resolve({ok:false, error:'command_timeout'});
         controller.abort();
       }, 30000);   // 브리지 대기 5초 + CLI 두 번 각 10초
     });
@@ -2407,8 +2409,9 @@ document.getElementById('p-send').onclick = async ()=>{
     setPanelStatus('주입됨 — cysr pane 반영·배달 이벤트 대기…', 'ok');
     if (input.value === raw) input.value = '';
   } else {
-    if (selected === key) setPanelStatus('전송 실패: ' + j.error, 'err');
-    if (selected !== key || input.value !== raw) addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
+    const msg = j.error==='command_timeout' ? commandUnknown : '전송 실패: ' + j.error;
+    if (selected === key) setPanelStatus(msg, 'err');
+    if (selected !== key || input.value !== raw) addChat('sy','시스템',`${msg} → ${labelOf(key)}: ${raw}`);
   }
 };
 
@@ -2463,7 +2466,7 @@ async function giftTo(key){
   if (ok){ setShopStatus(`✅ ${labelOf(key)}에게 전달됨 — cysr 반영 대기`, 'ok');
     addTick(`${shopItem.kind==='latte'?'☕':'🎁'} 카페 선물 → ${labelOf(key)}`, 0);
     showGiftMug(key); }
-  else setShopStatus('게이트 거부 또는 브리지 오류', 'err');
+  else setShopStatus(ok===null ? commandUnknown : '게이트 거부 또는 브리지 오류', 'err');
 }
 function showGiftMug(key){
   const ent = nodes.get(key); if (!ent) return;
@@ -2645,8 +2648,9 @@ function convene(){
   input.value = '';
   members.forEach(async e=>{
     const key = e.data.key;
-    if (!await postCommand(key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false)){
-      addChat('sy','시스템',`회의 소집 전달 실패 → ${labelOf(key)}: ${topic}`);
+    const ok = await postCommand(key, `[회의 소집 · 주인] ${topic} — 회의실 집합`, false);
+    if (!ok){
+      addChat('sy','시스템',`회의 소집 ${ok===null ? commandUnknown : '전달 실패'} → ${labelOf(key)}: ${topic}`);
       if (!input.value) input.value = raw;
     }
   });
@@ -2807,10 +2811,12 @@ async function talkSend(){
   if (HUD_TOKEN.startsWith('__')){ talkStatus.textContent = '조작 비활성 — 브리지 경유 접속 필요'; return; }
   talkInput.value = '';
   talkStatus.textContent = '전송 중…';
-  if (!await postCommand(key, text, false)){
-    addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
+  const ok = await postCommand(key, text, false);
+  if (!ok){
+    const msg = ok===null ? commandUnknown : '전달 실패';
+    addChat('sy','시스템',`${msg} → ${labelOf(key)}: ${raw}`);
     if (talkKey === key){
-      talkStatus.textContent = '전달 실패 — 시간 초과·게이트 거부 또는 브리지 오류';
+      talkStatus.textContent = ok===null ? commandUnknown : '전달 실패 — 게이트 거부 또는 브리지 오류';
       if (!talkInput.value) talkInput.value = raw;
     }
     return;
@@ -2840,8 +2846,9 @@ document.getElementById('chat-input').addEventListener('keydown', async e=>{
   if (!key || !nodes.has(key)){ addChat('sy','시스템','대상이 없습니다 — 직원을 클릭하세요'); return; }
   if (HUD_TOKEN.startsWith('__')){ addChat('sy','시스템','브리지 경유 접속이 아니라 조작 불가'); return; }
   input.value = '';
-  if (!await postCommand(key, text, false)){
-    addChat('sy','시스템',`전달 실패 → ${labelOf(key)}: ${raw}`);
+  const ok = await postCommand(key, text, false);
+  if (!ok){
+    addChat('sy','시스템',`${ok===null ? commandUnknown : '전달 실패'} → ${labelOf(key)}: ${raw}`);
     if (!input.value) input.value = raw;   // 전송 중 새로 친 글은 보존
     return;
   }

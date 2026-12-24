@@ -3268,6 +3268,33 @@ class Preflight:
         BOM 뒤 JSON 이 정상인데 못 쓰면 파손 복원 대신 다음 부트 재시도 사유를 돌려준다."""
         if not self.fix or os.path.islink(path):
             return
+        if os.path.basename(path) != "schedule.json":
+            return self._strip_bom_bytes(path)
+        # cys·cysd 순서 그대로: mkdir → flock(윈은 LockFileEx 와 겹치는 byte 0) → 판독·교체.
+        directory = path + ".lock"
+        lock_path = path + ".cys-lock"
+        try:
+            os.mkdir(directory)
+            try:
+                if _is_link_like(lock_path):
+                    raise OSError("잠금 파일이 링크임")
+                with open(lock_path, "a+b", opener=_open_nofollow) as f:
+                    got = _try_lock_nb(f)
+                    if got is False or (got is None and os.name != "nt"):
+                        raise OSError("예약 파일 잠금 불가")
+                    return self._strip_bom_bytes(path, compare=got is None)
+            finally:
+                os.rmdir(directory)
+        except OSError as e:
+            # 바쁜 정상 파일은 읽기만. BOM·판독 실패를 파손 복원으로 넘기지 않는다.
+            try:
+                with open(path, encoding="utf-8") as f:
+                    json.load(f)
+            except (OSError, ValueError):
+                return ("[bom-retry] schedule.json 수리 보류(%s) — 다음 부트 재시도. "
+                        "계속되면 예약 저장 종료·잠금 경로 권한 확인 후 --fix 재실행" % e)
+
+    def _strip_bom_bytes(self, path, compare=False):
         tmp = path + ".bom-%d.tmp" % os.getpid()
         try:
             with open(path, "rb") as f:
@@ -3275,13 +3302,28 @@ class Preflight:
             if not raw.startswith(b"\xef\xbb\xbf"):
                 return
             json.loads(raw[3:].decode("utf-8"))   # 떼어도 파손이면 파손 복원의 몫
-        except (OSError, ValueError):
+        except OSError:
+            if os.path.basename(path) == "schedule.json":
+                raise  # 읽기 거부 뒤 BOM 을 파손으로 오인하지 않게 위에서 수리 보류
+            return
+        except ValueError:
             return
         try:
             with open(tmp, "wb") as f:
                 f.write(raw[3:])
             shutil.copymode(path, tmp)
-            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
+            if compare:
+                # 윈 바이트 잠금 기구가 없으면 일시 거부 뒤에도 매번 원본을 대조한다.
+                def replace_current():
+                    with open(path, "rb") as f:
+                        if f.read() != raw:
+                            raise OSError("예약 변경 감지 — 다음 부트에 재시도")
+                    os.replace(tmp, path)
+
+                rmw = getattr(_lock, "rmw_with_retry", None)
+                rmw(replace_current) if rmw else replace_current()
+            else:
+                (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
         except OSError as e:
             try:
                 os.remove(tmp)

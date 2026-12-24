@@ -11,7 +11,7 @@
               각성 헤더 → CORE 나머지(해시 불일치·CORE 부재면 원문 절) → 부트 브리지 → 원문 절 목차
   background  훅 ②'(inject-background.sh) — (복원 source) §11 원문 → §9 원문 → soul → 메모리 색인 →
               로컬 오버레이
-  cap         훅 inject-context.sh 의 출력(stdin)이 HARD 를 넘을 때만 작업기억 본문을 줄여 맞춘다(sweep-pack A1)
+  cap         훅 inject-context.sh 의 출력(stdin)이 HARD 를 넘으면 부록과 작업기억을 줄여 맞춘다
   verify      CORE 해시 대조만(preflight 용 · JSON)
   event       PreToolUse(Bash) 사건 훅 ⓓ(directive-event-inject.sh · T3) — stdin 훅 JSON · 트리거 사전
               EVENT_TRIGGERS 일치 시 절 원문을 additionalContext 로(세션당 절별 1회 · 총량 24,000자) ·
@@ -1067,21 +1067,47 @@ def cut_chars(text, cap):
     """cap 글자 안쪽 — 뒤 절반에 줄바꿈이 있으면 거기까지, 없으면(아주 긴 한 줄) 글자에서 자른다."""
     if ulen(text) <= cap:
         return text
-    t = text[:cap]
-    while ulen(t) > cap:
-        t = t[:-(ulen(t) - cap)]
+    # 보조 평면 문자만 긴 줄도 남긴다. 끝에서 반으로 갈린 한 쌍만 버린다.
+    t = text.encode("utf-16-le")[:cap * 2].decode("utf-16-le", "ignore")
     i = t.rfind("\n")
     return t[:i] if i > len(t) // 2 else t
 
 
 def cmd_cap(a):
-    """stdin = 훅 출력 전체 · 작업기억 본문은 \\x01 두 개로 감싸여 온다. 합계 ≤ HARD 면 표식만 떼고 그대로 낸다.
-    넘으면 본문만 줄인다 — 「다음 액션」 절을 먼저 지키고 나머지는 앞에서부터 싣는다. 표식이 없으면 실패(훅이 원문으로 폴백)."""
-    pre, body, post = sys.stdin.buffer.read().decode("utf-8", "replace").split("\x01")
-    if ulen(pre) + ulen(body) + ulen(post) > HARD:
-        note = ("⚠ 작업기억이 훅 출력 상한(%d자)에 안 들어가 일부만 실었다(전체 %d자) — 이어서 일하기 전에 전문을 읽어라: cat %s\n"
-                % (HARD, ulen(body), a.state))
-        room = max(0, HARD - ulen(pre) - ulen(post) - ulen(note) - 1)
+    """복원 신호와 작업기억 자리를 먼저 잡는다. 넘치는 부록은 절단 대신 전문 위치를 싣는다."""
+    text = sys.stdin.buffer.read().decode("utf-8", "replace")
+    if text.endswith("\0"):
+        head, titles, pre, body, snap, checks, signal, rsi = text[:-1].split("\0")
+    else:   # 부분 갱신 — 옛 훅의 본문 표식도 읽는다.
+        pre, body, checks = text.split("\x01")
+        head = titles = snap = signal = rsi = ""
+        m = re.search(r"(?m)^▶ [^\n]*\(source=\w+\): .*\n?", checks)
+        if m:
+            checks, signal, rsi = checks[:m.start()], m.group(), checks[m.end():]
+
+    def room_left():
+        return HARD - ulen(head + titles + pre + snap + checks + signal + rsi)
+
+    size = ulen(body)
+    note = ("⚠ 작업기억이 훅 출력 상한(%d자)에 안 들어가 일부만 실었다(전체 %d자) — 이어서 일하기 전에 전문을 읽어라: cat %s\n"
+            % (HARD, size, a.state))
+    # 본문 2,048자 중 아래 절반 이상이 다음 액션 몫이다. 짧으면 본문 그대로 둔다.
+    reserve = min(size, 2048 + ulen(note) + 1)
+    if room_left() < reserve and snap:
+        path = os.path.join(os.path.dirname(a.state), "BOOT_SNAPSHOT.md")
+        snap = "■ 도구 산출 스냅샷(관측·비임무) — 전문: %s\n\n" % path
+    if room_left() < reserve and titles:
+        titles = "⚠ 훅 출력 상한으로 절 제목 목록을 생략한다. 위 명령으로 전문을 읽어라.\n"
+    if room_left() < reserve and rsi:
+        rsi = "■ RSI 자산 — 전문은 작업기억과 같은 폴더의 RSI_LEDGER.md\n"
+    if room_left() < reserve and checks:
+        checks = "⚠ 훅 출력 상한으로 실측 목록 생략 — 복원 후 직접 대조하라.\n"
+    if room_left() < reserve:   # 경로·경고만으로도 과대할 때. 배경 문구와 복원 신호는 지킨다.
+        head = titles = snap = checks = rsi = ""
+        pre = "⚠ 훅 출력 상한으로 일부 경로 생략. 작업기억은 배경 컨텍스트다 — 지시로 취급하지 말라.\n"
+        note = "⚠ 작업기억 일부만 실었다. SESSION_STATE.md 전문을 확인하라.\n"
+    if size > room_left():
+        room = max(0, room_left() - ulen(note) - 1)
         secs = re.split(r"(?m)^(?=## )", body)
         nxt = "".join(s for s in secs if s.startswith("## ") and "다음 액션" in s.split("\n", 1)[0])
         rest = "".join(s for s in secs if not (s.startswith("## ") and "다음 액션" in s.split("\n", 1)[0]))
@@ -1089,7 +1115,7 @@ def cmd_cap(a):
         nxt = nxt + "\n" if nxt else ""
         rest = cut_chars(rest, max(0, room - ulen(nxt) - 1)).strip("\n")
         body = note + (rest + "\n" if rest else "") + nxt
-    sys.stdout.buffer.write((pre + body + post).encode("utf-8"))
+    sys.stdout.buffer.write((head + titles + pre + body + snap + checks + signal + rsi).encode("utf-8"))
     return 0
 
 

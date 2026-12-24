@@ -2520,6 +2520,21 @@ def resolve_registration_targets():
 #   ③파싱 실패 = 거부(빈 dict 로 대체 금지) ④최초 1회 백업 보존 ⑤mkstemp+replace 원자 교체.
 #   락 사용 불가(백엔드 부재)여도 **쓰기는 진행**한다 — 직렬화 상실은 열화이고, 등록 자체를
 #   포기하면 훅이 사라진다(가용성 우선·조용하지 않게 사유를 반환값에 싣지 않고 stderr 로 남긴다).
+def _settings_lock(settings_path, timeout):
+    return _lock.FileLock(settings_path + ".cys-lock", owner="preflight-settings",
+                          blocking=True, timeout=timeout, soft=True)
+
+
+def _settings_text(data, raw, indent=2):
+    """원본의 BOM·CRLF·말미 개행을 잇는다. 백업은 재직렬화 전 원문 그대로."""
+    body = json.dumps(data, ensure_ascii=False, indent=indent)
+    if raw.endswith(b"\n"):
+        body += "\n"
+    if b"\r\n" in raw:
+        body = body.replace("\n", "\r\n")
+    return ("\ufeff" if raw.startswith(b"\xef\xbb\xbf") else "") + body
+
+
 def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_timeout=10.0):
     """settings.json 을 락 아래에서 읽고-바꾸고-원자적으로 쓴다.
 
@@ -2539,8 +2554,7 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
         return "javis_lock 없음(잠금 불가) — 이번 런 건너뜀: %s" % settings_path
     if _lock is not None:
         try:
-            lock = _lock.FileLock(settings_path + ".cys-lock", owner="preflight-settings",
-                                  blocking=True, timeout=lock_timeout, soft=True)
+            lock = _settings_lock(settings_path, lock_timeout)
             lock.acquire()
             if lock.status != _lock.ACQUIRED and require_lock:
                 return "settings 락 미획득(%s) — 이번 런 건너뜀: %s" % (lock.status, settings_path)
@@ -2554,6 +2568,7 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
             lock = None
     try:
         data = {}
+        raw = b""
         existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
         # isfile 은 일시 거부도 False 로 접는다. 실제로 없을 때만 빈 설정에서 시작한다.
         try:
@@ -2564,8 +2579,9 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
             return "기존 settings.json 열기 실패 — 덮어쓰기 거부: %s (%s)" % (settings_path, e)
         else:
             try:
-                with os.fdopen(fd, encoding="utf-8") as f:
-                    data = json.load(f)
+                with os.fdopen(fd, "rb") as f:
+                    raw = f.read()
+                data = json.loads(raw.decode("utf-8-sig"))
             except (OSError, ValueError) as e:
                 return ("기존 settings.json 파싱 실패 — 덮어쓰기 거부(수동 복구 필요): %s (%s)"
                         % (settings_path, e))
@@ -2595,12 +2611,12 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
                     return "백업 생성 실패(쓰기 중단 · 이번 런 건너뜀): %s (%s)" % (bak, e)
             elif not os.path.isfile(settings_path):
                 return "읽은 뒤 원본이 사라짐 — 쓰지 않음(이번 런 건너뜀): %s" % settings_path
-        body = json.dumps(data, ensure_ascii=False, indent=indent)
+        body = _settings_text(data, raw, indent=indent)
         if _lock is not None:
             _lock.atomic_write_text(settings_path, body)
         else:                       # 팩 스큐(javis_lock 부재) — mkstemp 인라인 폴백
             fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-settings-")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(body)
             os.replace(tmp, settings_path)
         return None
@@ -2719,10 +2735,7 @@ class Preflight:
         prefix = (os.path.join(pack_dir(), "hooks") + os.sep).replace("\\", "/")
         dropped = 0
         for t in targets:
-            try:
-                data = json.load(open(t, encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
+            data = _read_json_tolerant(t)
             hooks = data.get("hooks") if isinstance(data, dict) else None
             if not isinstance(hooks, dict):
                 continue
@@ -3480,9 +3493,8 @@ class Preflight:
 
     # ── C08 SessionStart hook 등록 (Claude 설정) ──
     def _hook_registered(self, settings_path):
-        try:
-            data = json.load(open(settings_path, encoding="utf-8"))
-        except (OSError, ValueError):
+        data = _read_json_tolerant(settings_path)
+        if not isinstance(data, dict):
             return False
         # 정확히 desired 형태(정슬래시+따옴표)만 '등록됨'으로 인정 — 구·파손(역슬래시·미따옴표)
         # 엔트리는 미등록으로 보아 _register_hook 이 교체하게 한다(멱등: 재실행 시 True).
@@ -3515,7 +3527,7 @@ class Preflight:
             if not isinstance(probe, dict) or not _win_dedupe_settings_data(probe, names):
                 continue
             try:
-                with open(t, encoding="utf-8") as f:
+                with open(t, encoding="utf-8-sig") as f:
                     lossless = _json_numbers_lossless(f.read())
             except OSError:
                 lossless = False
@@ -3527,7 +3539,7 @@ class Preflight:
             def _mutate(data, notes=notes, t=t):
                 # r3 ①②(codex r2 BLOCK 1): 다시 쓰면 남의 수까지 재직렬화된다 → 원문 수가 손실 없이 왕복 안 되면 통째 건너뜀(잠금 안에서 재확인)
                 try:
-                    with open(t, encoding="utf-8") as f:
+                    with open(t, encoding="utf-8-sig") as f:
                         raw = f.read()
                 except OSError as e:
                     return "원문 재독 실패(%s) — 이번 런 건너뜀" % e
@@ -3640,9 +3652,8 @@ class Preflight:
     # stdin JSON이다. cys-statusline.sh가 매 메시지마다 usage.report로 push해 pane 배지에
     # 5h/7d를 띄운다. 부가 기능이라(ctx 배지는 없어도 작동) 미설치는 WARN(READY 미차단).
     def _statusline_registered(self, settings_path):
-        try:
-            data = json.load(open(settings_path, encoding="utf-8"))
-        except (OSError, ValueError):
+        data = _read_json_tolerant(settings_path)
+        if not isinstance(data, dict):
             return False
         sl = data.get("statusLine")
         if not isinstance(sl, dict):
@@ -3780,11 +3791,7 @@ class Preflight:
     RECAP_KEY = "awaySummaryEnabled"
 
     def _recap_seeded(self, settings_path):
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return False
+        data = _read_json_tolerant(settings_path)
         return isinstance(data, dict) and self.RECAP_KEY in data
 
     @staticmethod
@@ -3919,13 +3926,33 @@ class Preflight:
                         out.append((ev, bi, hi))
         return out
 
+    @staticmethod
+    def _strip_locked(settings_path, strip):
+        """C56·C57 — 탐지 때의 사본을 쓰지 않는다. 전용 백업·단일 교체까지 등록기와 같은 잠금 안에서."""
+        if _lock is None:
+            return 0, "javis_lock 없음 — 팩 복구 후 --fix 재실행"
+        try:
+            with _settings_lock(settings_path, WIRE_LOCK_TIMEOUT_S) as lock:
+                if lock.status != _lock.ACQUIRED:
+                    return 0, "설정 잠금 미획득(%s) — 다른 점검 종료·권한 확인 후 --fix 재실행" % lock.status
+                if os.path.islink(settings_path):
+                    return 0, "symlink 거부 — 실파일 확인 후 --fix 재실행"
+                fd, _st = _open_unblocking_ro(settings_path, nofollow=True)
+                with os.fdopen(fd, "rb") as f:
+                    raw = f.read()
+                data = json.loads(raw.decode("utf-8-sig"))
+                if not isinstance(data, dict):
+                    return 0, "설정이 객체가 아님 — 복구 후 --fix 재실행"
+                return strip(settings_path, data, raw)
+        except Exception as e:
+            return 0, "%s — 설정 파일·잠금 확인 후 --fix 재실행" % e
+
     def _strip_dept_hooks(self, settings_path):
         """백업 후 dept 훅 제거(base 보존·빈 블록 제거·원자적). 반환 (removed, err)."""
-        try:
-            with open(settings_path, encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except Exception as e:
-            return (0, str(e))
+        return self._strip_locked(settings_path, self._strip_dept_data)
+
+    @staticmethod
+    def _strip_dept_data(settings_path, data, raw):
         H = data.get("hooks")
         if not isinstance(H, dict):
             return (0, "hooks 루트가 객체 아님")
@@ -3950,10 +3977,10 @@ class Preflight:
                 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(settings_path) or ".",
                                            prefix=".deptleak.", suffix=".tmp")
                 try:
-                    with os.fdopen(fd, "w") as f:
-                        json.dump(data, f, indent=2, ensure_ascii=False)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                        f.write(_settings_text(data, raw))
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -4045,11 +4072,10 @@ class Preflight:
 
     def _strip_temp_hooks(self, settings_path):
         """백업 후 temp 훅 제거(비-temp 보존·빈 블록 제거·원자적). 반환 (removed, err)."""
-        try:
-            with open(settings_path, encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except Exception as e:
-            return (0, str(e))
+        return self._strip_locked(settings_path, self._strip_temp_data)
+
+    @staticmethod
+    def _strip_temp_data(settings_path, data, raw):
         H = data.get("hooks")
         if not isinstance(H, dict):
             return (0, "hooks 루트가 객체 아님")
@@ -4080,10 +4106,10 @@ class Preflight:
                 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(settings_path) or ".",
                                            prefix=".temphook.", suffix=".tmp")
                 try:
-                    with os.fdopen(fd, "w") as f:
-                        json.dump(data, f, indent=2, ensure_ascii=False)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                        f.write(_settings_text(data, raw))
                     shutil.copystat(settings_path, tmp)
-                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 잠금 없는 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다 · 실패는 .crash → 다음 부트 재실행)
+                    os.replace(tmp, settings_path)   # 1124 codex r1 M1: 정리 길 = 되풀이 안 함(스냅샷 덮어쓰기 창을 넓히지 않는다)
                 except Exception:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
@@ -5829,10 +5855,7 @@ class Preflight:
     # (cysjavis 자체 엔진 사용). FAIL 없음.
     @staticmethod
     def _appbuild_hook_registered(settings_path):
-        try:
-            data = json.load(open(settings_path, encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
+        data = _read_json_tolerant(settings_path)
         if not isinstance(data, dict):
             return False
         try:
@@ -6653,7 +6676,7 @@ class Preflight:
                 continue
             sp = os.path.join(prof, "settings.json")
             try:
-                with open(sp, encoding="utf-8") as f:
+                with open(sp, encoding="utf-8-sig") as f:
                     cur = (json.load(f) or {}).get("skillOverrides") or {}
             except (OSError, ValueError, AttributeError):
                 cur = {}

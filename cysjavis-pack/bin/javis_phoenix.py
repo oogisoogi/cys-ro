@@ -4169,6 +4169,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     launched = set()  # 묶음 복원은 need 밖의 역할에도 기동 줄을 칠 수 있다.
     launch_unknown = set()  # 시간초과 등으로 기동 여부가 미확인이면 선기록한 발주를 지키기
     reclaim_zero = {}  # 이번 회차 Return 없이 회수 거절된 역할 → 빈 좌석
+    reclaim_last = set()  # 마지막 회차에 회수가 거절된 역할(기동 줄을 쳤는지와 무관)
     held_notes = {}    # 이번 실행의 조치만 알린다(옛 저널의 보류 사유 제외).
     forced_lines = {}  # 다른 역할의 묶음 복원에서 본 force_fresh 역할의 마지막 판정
 
@@ -4371,6 +4372,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     _rows = _lines.get(role, [])
                     _kind = restore_attempt_kind(_rows, res.get("launch_line_damaged"))
                     reclaim_zero.pop(role, None)
+                    (reclaim_last.add if any(RESTORE_RECLAIM_REFUSED_MARK in x for x in _rows) else reclaim_last.discard)(role)
                     if _kind == "skipped" and any(RESTORE_RECLAIM_REFUSED_MARK in x for x in _rows):
                         _seat = re.search(r"빈 좌석\((surface:\d+)\)", " ".join(_rows))
                         reclaim_zero[role] = _seat.group(1) if _seat else ""
@@ -4483,19 +4485,22 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #   agent 미상은 넣지 않는다 — `cys restore` 가 그 좌석을 스스로 건너뛰므로 묶음이 추측 기동하지 않는다.
     _batch_held = (skip_held or _no_intact or session_lease_held or liveness_unknown_roles
                    or len(need) != len(_before_profile))
+
+    def _hold_other_account(_r, why):
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "account_not_carried"
+        _cfg = _restore_config_dir(entries[_r])[0]
+        _account = os.path.basename(os.path.normpath(_cfg)) if _cfg else "폴더 확인 필요"
+        _msg = ("복원 보류 — %s 기본 계정으로 띄우지 않았습니다. "
+                "이 창에서 원래 계정(%s)과 폴더를 확인하고 원래 프로그램을 직접 실행해 등록하세요." % (why, _account))
+        held_notes[_r] = _msg
+        mark_stage(j, _r, "spawn", False, _msg)
+        jevent(j, _r, "spawn", "account_held", _msg)
+        log("★%s: %s" % (_r, _msg))
     if _batch_held and not stub:
         # 개별 기동(launch-agent)은 저장된 계정 폴더를 받지 못한다 → 기본과 다른 계정의 좌석은 회수·기동하지 않고 보류한다.
         _other = [r for r in need if _launch_changes_account(entries.get(r) or {})]
         for _r in _other:
-            j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "account_not_carried"
-            _cfg = _restore_config_dir(entries[_r])[0]
-            _account = os.path.basename(os.path.normpath(_cfg)) if _cfg else "폴더 확인 필요"
-            _msg = ("복원 보류 — 다른 좌석 보류 중이라 기본 계정으로 띄우지 않았습니다. "
-                    "이 창에서 원래 계정(%s)과 폴더를 확인하고 원래 프로그램을 직접 실행해 등록하세요." % _account)
-            held_notes[_r] = _msg
-            mark_stage(j, _r, "spawn", False, _msg)
-            jevent(j, _r, "spawn", "account_held", _msg)
-            log("★%s: %s" % (_r, _msg))
+            _hold_other_account(_r, "다른 좌석 보류 중이라")
         need = [r for r in need if r not in _other]
     # 기동하지 않은 보류만 되돌린다. 앞 회차에서 실제로 기동했다면 이후 보류돼도 발주 1회다.
     for _r in (held_notes.keys() | set(skip_held)) - launched - launch_unknown:
@@ -4549,6 +4554,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                                 break
                     if all(_r in seat_adopt for _r in _empties):
                         break
+            # 회수가 거절된(남은 글 등) 다른 계정의 창 — 닫으면 그 글이 역할 이름을 따라 기본 계정의 새 창으로 간다. 창과 글을 그대로 둔다.
+            _kept = [_r for _r in _empties if _r in reclaim_last and not seat_adopt.get(_r)
+                     and _launch_changes_account(entries.get(_r) or {})]
+            for _r in _kept:
+                _hold_other_account(_r, "창에 남은 글이 있거나 사용 중이라 닫지 않았고,")
+                del _empties[_r]
+            need = [r for r in need if r not in _kept]
             if _empties:
                 # (master#c78fa28f F2) 회수 직전 좌석 사실을 다시 받는다 — 사람이 쓰던 글(초안·붙여넣기·30초 안 입력)이 든 옛 좌석은 닫지 않고
                 #   그 역할의 fresh 강등을 보류한다(새 좌석도 안 세움 · 사유 사건 · spawn 미완 = 사람 단계). 설계 §6-2 「옛 사람 입력줄 바이트 변화 0」 과 같은 가치.

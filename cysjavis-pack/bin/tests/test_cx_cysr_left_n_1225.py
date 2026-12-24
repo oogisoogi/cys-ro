@@ -97,7 +97,7 @@ class Legacy(unittest.TestCase):
                 cmd("ack", "--thread", th, "1")
                 cmd("resolve", "--thread", th, "1", "--action", "reflected", "--note", "반영 완료 확인")
             out = cmd("done-check", rc=R.EXIT_NO_EVIDENCE)
-            self.assertIn("confirm-release --thread legacy --seqs 1", out)
+            self.assertIn("confirm-release --ticket T1 --node w2 --thread legacy --seqs 1`", out)
             cmd("confirm-release", "--thread", "legacy", "--seqs", "1")
             cmd("done-check")
 

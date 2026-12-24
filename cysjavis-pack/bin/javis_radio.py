@@ -2207,7 +2207,8 @@ def cmd_done_check(a):
             q = quar.get(seq)
             if q is not None and not confirm_covers(ticket, node, seq, q):
                 reasons.append("pause 방류 확인 대기 [%s] seq=%d(batch=%s) — master 확인 레코드 "
-                               "부재 · 워커 귀책 아님(A25(c)) · confirm-release --thread %s --seqs %d" % (th, seq, q.get("batch"), th, seq))
+                               "부재 · 워커 귀책 아님(A25(c)) · `javis_radio.py confirm-release --ticket %s --node %s --thread %s --seqs %d`"
+                               % (th, seq, q.get("batch"), ticket, node, th, seq))
             elif seq > cursor or seq > ack:
                 pending.setdefault(th, seq)
                 reasons.append("미표면화/미수용 [%s] seq=%d(커서=%d ack=%d)" % (th, seq, cursor, ack))
@@ -2220,7 +2221,7 @@ def cmd_done_check(a):
     for (th, seq), q in sorted(quarantined_seqs(ticket, node, None).items()):
         if th == "legacy" and q.get("grade") in ("BLOCKER", "URGENT") and not confirm_covers(ticket, node, seq, q):
             reasons.append("pause 방류 확인 대기 [방 미상] seq=%d — master 확인 레코드 부재 · 워커 귀책 아님(A25(c)) · "
-                           "confirm-release --thread legacy --seqs %d" % (seq, seq))
+                           "`javis_radio.py confirm-release --ticket %s --node %s --thread legacy --seqs %d`" % (seq, ticket, node, seq))
 
     records = all_records
     rset = retracted_ids(records)

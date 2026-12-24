@@ -4430,7 +4430,7 @@ async fn run_sidecar_restore_judged(
     // ★seatkeep-t1(r5 · codex r4 #3 → skt1 · r5c #3): 재실측은 「역할이 살아 있다」로 첫 93 을 지우지 않는다 — 그 대화가 **산 작성자에게
     //   결속돼**(대화 임대 · 작성 중 · 작성자 pid+출생 생존) 그 역할의 점유 좌석에 있는지 본다(휴리스틱 핀·8자 접두로 성공을 증명하지 않는다).
     let (live, gen, held) = if first93.refused93.is_empty() {
-        (if first93.roles91.is_empty() { None } else { read_topology_live(socket.clone()).await }, None, Vec::new())
+        (None, None, Vec::new())
     } else {
         let gen = read_daemon_gen(socket.clone()).await;
         let ids: Vec<String> = first93.refused93.iter().map(|(_, sid)| sid.clone()).collect();
@@ -4497,9 +4497,10 @@ async fn read_topology_live(socket: Option<std::path::PathBuf>) -> Option<Vec<Va
 #[derive(Clone, Default)]
 struct RestoreUnknowns {
     refused93: Vec<(String, String)>,
-    roles91: Vec<(String, u64, bool)>, // 역할, 좌석, 기동 글 여부
+    roles91: Vec<(String, u64)>, // 역할, 좌석
     directive_refused: Vec<String>,
     skipped: Vec<String>,
+    launched: Vec<String>, // 이 회차가 기동을 시작한 역할(성공은 회차 전체의 끝 코드로 안다)
 }
 type RestoreReport = (bool, Option<RestoreSummary>, RestoreUnknowns);
 
@@ -4522,14 +4523,18 @@ fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
             result.skipped.push(role.to_string());
             continue;
         }
-        // 생존은 기동만 증명한다. 옛 판의 종류 불명 쓰기는 요약 수에 남긴다.
+        if rest.ends_with(" 재기동…") || rest.contains(" 좌석 내 재연결(surface:") && rest.ends_with(")…") {
+            result.launched.push(role.to_string());
+            continue;
+        }
+        // 옛 판의 종류 불명 쓰기는 요약 수에 남긴다.
         let (kind, seat) = if rest.starts_with("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(") {
             let Some((id, _)) = rest.rsplit_once(" · 좌석 surface:").and_then(|(_, tail)| tail.split_once(" 유지")) else { continue };
             ("기동 결과 미확정", id)
         } else if let Some(pair) = rest.split_once(" surface:") { pair } else { continue };
         let Ok(seat) = seat.parse::<u64>() else { continue };
         match kind {
-            "기동 결과 미확정" | "지시문 결과 미확정" => result.roles91.push((role.to_string(), seat, kind == "기동 결과 미확정")),
+            "기동 결과 미확정" | "지시문 결과 미확정" => result.roles91.push((role.to_string(), seat)),
             "지시문 입력 거절" => result.directive_refused.push(role.to_string()),
             _ => {}
         }
@@ -4549,13 +4554,11 @@ fn restore_judge_two(
     gen: Option<&str>,
     held: &dyn Fn(&str) -> Option<(u64, Option<String>)>,
 ) -> (bool, Option<RestoreSummary>) {
-    let confirmed = |(role, seat, launch): &(String, u64, bool)| *launch && live.unwrap_or_default().iter().any(|e| {
-        e["surface_id"].as_u64() == Some(*seat) && e["role"].as_str() == Some(role.as_str())
-            && e["seat"] == "occupied" && e["agent_alive"].as_bool() == Some(true)
-    });
+    // 91 = 기동 글이나 그 뒤가 끊겨 [RESTORE] 지시까지 못 간 회차다. 창이 살아 있어도 지시가 들어간 증거가 아니므로 거두지 않는다.
+    // 거두는 때 = 재실측이 그 역할을 다시 띄워 회차 전체가 성공(지시까지 들어감) · 재실측이 같은 자리를 또 세었음(두 번 세기 방지).
     if let Some(s) = &mut first.1 {
         let repeated = !second.0 && second.1.is_some_and(|s| s.outcome_unknown > 0);
-        s.outcome_unknown = s.outcome_unknown.saturating_sub(first.2.roles91.iter().filter(|r| confirmed(r) || repeated && second.2.roles91.contains(r)).count() as u64);
+        s.outcome_unknown = s.outcome_unknown.saturating_sub(first.2.roles91.iter().filter(|r| second.0 && second.2.launched.contains(&r.0) || repeated && second.2.roles91.contains(r)).count() as u64);
     }
     // 기동이 끝난 뒤 거절된 지시문은 재실측이 그 역할을 건너뛰면 여전히 0바이트다.
     if let (Some(f), Some(s)) = (first.1, &mut second.1) {
@@ -4679,10 +4682,10 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
         ));
     }
     if s.journal_refused > 0 {
-        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다(0바이트). 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 ↻ 재시작으로 다시 시도하고, 지시문만 빠진 창은 `cys reinject --role 역할명`을 실행하세요.", s.journal_refused));
+        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다(0바이트). 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 ↻ 재시작으로 다시 시도하고, 떠 있는데 가만히 있는 창에는 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.journal_refused));
     }
     if s.outcome_unknown > 0 {
-        parts.push(format!("자리 {}곳에서 기동 또는 지시문 전달을 확인하지 못했습니다 — 그 창을 확인하고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요. 지시문은 도착하지 않은 경우에만 다시 보내세요.", s.outcome_unknown));
+        parts.push(format!("자리 {}곳은 다시 떴는지, 하던 일을 이으라는 글이 들어갔는지 확인하지 못했습니다 — 그 창을 보고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요. 떠 있는데 가만히 있으면 그 창에 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.outcome_unknown));
     }
     let body = if parts.is_empty() {
         format!("{place} 복원이 끝났지만 확인되지 않은 자리가 있습니다 — 상태를 점검하세요.")
@@ -10110,8 +10113,8 @@ mod tests {
         };
         let launch = |id| format!("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 대화가 이미 이어졌을 수 있어 새 기동 0 · 좌석 surface:{id} 유지: 먼저 `cys read-screen --surface surface:{id}` 로 확인");
         for (i, resp) in replies.iter().enumerate() {
-            assert_eq!(judge(&launch(sid), resp), i == 0);
-            assert_eq!(judge(&format!("기동 결과 미확정 surface:{sid}"), resp), i == 0);
+            assert!(!judge(&launch(sid), resp), "{i}: 창이 산 것으로 빠진 지시를 덮었다");
+            assert!(!judge(&format!("기동 결과 미확정 surface:{sid}"), resp), "{i}");
         }
         assert!(!judge(&launch(sid + 1), &replies[0]));
         assert!(!judge(&format!("좌석 내 재연결 — a write's outcome is unknown (it may still land) — seat surface:{sid} kept"), &replies[0]));
@@ -10146,7 +10149,11 @@ mod tests {
             assert_eq!(dept_restore_lease_note("부서", ok, sum), Some(note.replacen("본부", "부서", 1)));
         }
         assert!(!judge(None).0);
-        assert!(judge(Some(&[up])).0);
+        assert!(!judge(Some(&[up])).0, "창이 산 것으로 빠진 지시를 덮었다");
+        // 재실측이 그 역할을 다시 띄워 끝까지 갔으면 거둔다 · 다른 역할을 띄운 것은 아니다.
+        let again = |role: &str| format!("· {role}: claude 재기동…\nrestore 완료: 재기동 1 · 실패 0 · 관문 보류 0");
+        assert!(restore_judge_two(first.clone(), report(0, &again("w")), None, None, &|_| None).0);
+        assert!(!restore_judge_two(first.clone(), report(0, &again("x")), None, None, &|_| None).0);
         let (ok, sum) = restore_judge_two(first, report(1, ""), None, None, &|_| None);
         assert!(!ok && restore_note("본부", sum).contains("처음 확인한 결과"));
     }
@@ -10163,9 +10170,10 @@ mod tests {
         assert!(restore_judge_two(report(false, old), report(true, tail), None, None, &|_| None).0);
         for kind in ["좌석 내 재연결", "재기동"] {
             let line = format!("· w: {kind} — a write's outcome is unknown (it may still land)\n· w: 기동 결과 미확정 surface:7");
-            assert!(judge(&format!("{line}\n{tail}")).0);
+            let (ok, sum) = judge(&format!("{line}\n{tail}"));
+            assert!(!ok && restore_note("본부", sum).contains("이어서 해 주세요"));
             let two = format!("{line}\n{}", tail.replace("unknown 1", "unknown 2"));
-            assert!(restore_note("본부", judge(&two).1).contains("1곳"));
+            assert!(restore_note("본부", judge(&two).1).contains("2곳"));
         }
         let gate = tail.replace("관문 보류 0", "관문 보류 1");
         assert!(restore_should_retry(false, parse_restore_summary(&gate)));
@@ -10175,7 +10183,7 @@ mod tests {
                              · v: 대화 sid 작성자 생존 판정 불가(probe) — 띄우지 않음\n{tail} · 생존 판정 불가 1");
         let (ok, sum) = judge(&mixed);
         let note = dept_restore_lease_note("부서", ok, sum).unwrap();
-        assert!(note.contains("살아 있는지 판정하지 못해") && !note.contains("비어 있으면"), "{note}");
+        assert!(note.contains("살아 있는지 판정하지 못해") && note.contains("비어 있으면"), "{note}");
         let (ok, sum) = restore_judge_two(report(false, &mixed), report(true, old), None, None, &|_| None);
         let note = dept_restore_lease_note("부서", ok, sum).unwrap();
         assert!(note.contains("살아 있는지 판정하지 못해") && note.contains("비어 있으면"), "{note}");
@@ -10194,7 +10202,7 @@ mod tests {
         let out = format!("{old} · journal refused 2 · outcome unknown 0");
         let refused = parse_restore_summary(&out);
         let note = restore_note("본부", refused);
-        assert!(note.contains("2곳") && note.contains("0바이트") && note.contains("다시 시도") && note.contains("reinject"), "{note}");
+        assert!(note.contains("2곳") && note.contains("0바이트") && note.contains("다시 시도") && note.contains("이어서 해 주세요"), "{note}");
         assert!(!note.contains("5분") && !note.contains("확인되지 않은 자리"));
         assert!(restore_should_retry(false, refused));
         assert_eq!(dept_restore_lease_note("부서", false, refused), Some(note.replacen("본부", "부서", 1)));

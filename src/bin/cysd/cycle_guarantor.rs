@@ -1567,7 +1567,9 @@ fn note_waiting(daemon: &std::sync::Arc<crate::state::Daemon>, s: &std::sync::Ar
         daemon.bus.publish("cycle.guarantee_waiting", "system", Some(s.id), serde_json::json!({"surface_id": s.id, "why": why, "seq": seq}));
     }
     if alert {
-        let cso_alive = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).get("cso").copied().and_then(|c| daemon.get_surface(c)).is_some_and(|c| !c.exited.load(std::sync::atomic::Ordering::Relaxed));
+        // 두 문장으로 나눈다 — 한 문장이면 roles 를 쥔 채 surfaces 를 기다려, 창을 닫는 쪽(surfaces → roles)과 서로 막힌다.
+        let cso = daemon.roles.lock().unwrap_or_else(|e| e.into_inner()).get("cso").copied();
+        let cso_alive = cso.and_then(|c| daemon.get_surface(c)).is_some_and(|c| !c.exited.load(std::sync::atomic::Ordering::Relaxed));
         let (t, b) = wait_alert_text(role, why, cso_alive);
         daemon.push_feed_notification("warn", &t, &b, Some(s.id));
     }

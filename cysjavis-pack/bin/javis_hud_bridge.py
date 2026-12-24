@@ -504,7 +504,7 @@ class World:
         self.heat_acc = {}             # node key → {"active":[24],"total":[24]} (기능 12)
         self.heat_hour = None          # 링 버킷 롤오버 기준 시각(hour)
         self.cost_cache = {"ts": 0.0, "value": {"usd": None, "tokens": None}}
-        self.prev_top = {}             # patch_top 직전값 비교 (field → value)
+        self.prev_top = {"todo": [], "daemon": self._daemon_value()}  # patch_top 직전 표시값
 
     # --- 수집 반영 ---
     def note_hook(self, key, ts):
@@ -578,7 +578,7 @@ class World:
 
     @staticmethod
     def _todo_rank(path, entry):
-        """정본 선출 정렬 키(작을수록 우선). 상세 근거는 `snapshot`의 주석."""
+        """정본 선출 정렬 키(작을수록 우선). 상세 근거는 `_todo_value`의 주석."""
         e = entry or {}
         done, total = e.get("done") or 0, e.get("total") or 0
         pending = total > 0 and done < total
@@ -668,12 +668,14 @@ class World:
         """스냅샷 병합 → (patch 프레임 목록, 구조변화 여부). 부재 시 이전 유지."""
         with self.lock:
             if status:
-                self.daemon = status.get("daemon") or self.daemon
-                self.daemon["paused"] = status.get("paused", False)
+                daemon = status.get("daemon") or self.daemon
+                daemon["paused"] = status.get("paused", daemon.get("paused", self.daemon.get("paused", False)))
+                self.daemon = daemon
                 for p, t in (status.get("todo") or {}).items():
                     # C4: 데몬이 실은 선언 판정을 표시 라벨로 승격(미선언/고아 구분).
                     # 플래그 부재(구버전 데몬)면 t를 그대로 둔다 — 종전과 동일 동작.
-                    self.todo[p] = with_todo_flag(t)
+                    if isinstance(t, dict):
+                        self.todo[p] = with_todo_flag(t)
                 self.seq = self.daemon.get("latest_seq", self.seq)
             structural = False
             if fleet:
@@ -704,6 +706,14 @@ class World:
                 if not self.heat_migrated:   # 첫 실 fleet 병합 시점에 히트 지연 승격(M2)
                     self._migrate_pending_heat()
             patches = self._diff_patches()
+            # 구조가 그대로여도 전광판·정지 표시 갱신. age_secs만 변하면 재전송하지 않는다.
+            todo = self._todo_value()
+            visible = [(k, v.get("done"), v.get("total")) for k, v in todo.items()]
+            daemon = self._daemon_value()
+            for field, value, signature in (("todo", todo, visible), ("daemon", daemon, daemon)):
+                if self.prev_top.get(field) != signature:
+                    self.prev_top[field] = signature
+                    patches.append({"t": "patch_top", "field": field, "value": value})
             return patches, structural
 
     def _node_view(self, s, now):
@@ -848,6 +858,29 @@ class World:
             self.prev_top[field] = val
         return {"t": "patch_top", "field": field, "value": val}
 
+    def _daemon_value(self):
+        return {"version": self.daemon.get("version"), "paused": bool(self.daemon.get("paused"))}
+
+    def _todo_value(self):
+        """snapshot·patch_top 공용. lock 보유 중 호출, 뒤의 apply_todo와 사본 분리."""
+        # ★W14 S16 — 라벨당 **정본 1개 선출**. 종전에는 dict 대입이라 나중에 순회된
+        # 항목이 앞의 것을 조용히 덮었고, **완료 5/5가 미완 0/2를 덮는** 것이 실측으로
+        # 재현됐다. 그 상태는 사람이 보는 화면에서 살아있는 작업을 지운다.
+        # 정렬은 `javis_report`의 정본 선출 키에서 **미완 우선**을 이식한 것이다
+        # (거기서는 `shadowed` 선출, 여기서는 표시 선출 — 같은 원리를 같은 순서로).
+        #   ① 선언 owner 보유(= 기계가 주인을 확정한 파일)
+        #   ② **미완 우선** — 살아있는 작업이 완료된 파일에 밀리지 않는다
+        #   ③ 최신(age_secs 작은 쪽) ④ 경로순(결정론 tie-break)
+        # ※ `javis_report`의 '정본위치(pack/round)' 키는 여기 대응물이 없다 — 브리지는
+        #   팩 경로를 모른다. 경로 패턴으로 추측하는 것은 ADR-1이 없애려던 그 추론이므로
+        #   넣지 않는다(누락이 아니라 의도적 부재다).
+        todo_named = {}
+        for p, t in sorted(self.todo.items(), key=lambda kv: self._todo_rank(*kv)):
+            label = todo_label(p, t)
+            if label and label not in todo_named:
+                todo_named[label] = dict(t)
+        return todo_named
+
     def snapshot(self):
         """전체 WorldState (계약 v1)."""
         with self.lock:
@@ -867,28 +900,11 @@ class World:
                     "floor": len(self.departments) - i,   # 첫 부서(본부)가 최상층
                     "nodes": nodes,
                 })
-            # ★W14 S16 — 라벨당 **정본 1개 선출**. 종전에는 dict 대입이라 나중에 순회된
-            # 항목이 앞의 것을 조용히 덮었고, **완료 5/5가 미완 0/2를 덮는** 것이 실측으로
-            # 재현됐다. 그 상태는 사람이 보는 화면에서 살아있는 작업을 지운다.
-            # 정렬은 `javis_report`의 정본 선출 키에서 **미완 우선**을 이식한 것이다
-            # (거기서는 `shadowed` 선출, 여기서는 표시 선출 — 같은 원리를 같은 순서로).
-            #   ① 선언 owner 보유(= 기계가 주인을 확정한 파일)
-            #   ② **미완 우선** — 살아있는 작업이 완료된 파일에 밀리지 않는다
-            #   ③ 최신(age_secs 작은 쪽) ④ 경로순(결정론 tie-break)
-            # ※ `javis_report`의 '정본위치(pack/round)' 키는 여기 대응물이 없다 — 브리지는
-            #   팩 경로를 모른다. 경로 패턴으로 추측하는 것은 ADR-1이 없애려던 그 추론이므로
-            #   넣지 않는다(누락이 아니라 의도적 부재다).
-            todo_named = {}
-            for p, t in sorted(self.todo.items(), key=lambda kv: self._todo_rank(*kv)):
-                label = todo_label(p, t)
-                if label and label not in todo_named:
-                    todo_named[label] = t
             return {
                 "v": 2, "ts": now, "seq": self.seq,   # v2: 정식 노드 키(<slug>@surface:N)·dept_label
-                "daemon": {"version": self.daemon.get("version"),
-                           "paused": bool(self.daemon.get("paused"))},
+                "daemon": self._daemon_value(),
                 "departments": deps,
-                "todo": todo_named,
+                "todo": self._todo_value(),
                 "lobby": {"unassigned": unassigned},
                 "server_room": [dict(pid=k, **v) for k, v in sorted(self.server_room.items())],
                 # 오피스 디테일 v1.1 (전부 additive)

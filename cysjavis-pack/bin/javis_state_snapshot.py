@@ -524,6 +524,39 @@ def _cleanup_tmp(gen_root):
     return removed
 
 
+def stored_topology(gdir, state_dir):
+    """본부 topology 의 세대 내 경로. 부서 것만 있는 세대도 이름이 topology.json 일 수 있다."""
+    legacy = os.path.join(gdir, "topology.json")
+    for enc in ("utf-8", None):  # do_verify 와 같은 옛 기본 인코딩 호환
+        try:
+            with open(os.path.join(gdir, "manifest.json"), encoding=enc) as f:
+                manifest = json.load(f)
+            break
+        except FileNotFoundError:
+            return legacy
+        except ValueError:
+            continue
+    else:
+        return None  # 손상으로 출처 불명 — 부서 파일일 수 있다
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list):
+        return legacy
+    want = os.path.normcase(os.path.realpath(state_dir))
+    for item in files:
+        src = item.get("source") if isinstance(item, dict) else None
+        if not isinstance(src, str) or os.path.basename(src) != "topology.json":
+            continue
+        legacy = None  # 출처 있는 세대는 본부 일치가 필수
+        if os.path.normcase(os.path.realpath(os.path.dirname(src))) != want:
+            continue
+        name = item.get("stored_as", "topology.json")  # 원본만 적은 옛 꼴
+        if not isinstance(name, str) or not re.fullmatch(r"(?:[0-9a-f]{8}__)?topology\.json", name):
+            return None
+        path = os.path.join(gdir, name)
+        return None if os.path.islink(path) else path
+    return legacy
+
+
 def do_snapshot(sources=None, gen_root=GEN_ROOT, dry_run=False, crash_hook=None, cards=None):
     """상태 파일 세대 1건을 원자적으로 생성한다. 생성된 세대 이름 반환(dry_run이면 None).
     ★B-317 결정 7: 기본 소스(sources=None)면 레인별 정본 카드 지도(canonical_cards)를 manifest 에 기록한다 —

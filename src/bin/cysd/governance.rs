@@ -16375,7 +16375,31 @@ fn no_marker_gate(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Optio
     if cys::readiness::modal_foreground(&screen, None).is_some() {
         return Some(BLOCKED_MODAL);
     }
+    // ★1.1.26(TICKET=cysr-1126-approve-1224) 위 판독은 `❯` 만 선택 표시로 안다. 손으로 띄운 codex(`›`)의 창은 모양으로 본다 — 관문 스위치가 꺼지면 이 두 줄도 없다.
+    if CODEX_MARKERS.iter().any(|m| codex_choice_dialog(&screen, m) || codex_offer_dialog(&screen, m)) && crate::knobs::answer_gate_enabled() {
+        return Some(BLOCKED_MODAL);
+    }
     None
+}
+
+/// codex 의 선택 표시(팩 agents.json 의 codex `prompt_marker` 와 같은 값 — 검체 `unknown_seat_knows_the_codex_markers_of_the_pack`).
+pub(crate) const CODEX_MARKERS: [&str; 2] = ["›", "»"];
+
+/// 화면 맨 아래가 codex 의 고르기 창인가(순수 · 0.179.0 실측: 명령 승인 · 권한 고르기 · 검토 고르기 · 10~40행) — **마지막** 선택 표시 줄이 번호 있는 선택지(`› 1. …`)이고 이웃한
+/// 선택지가 있으며, 그 아래로는 남은 선택지와 `enter` 를 말하는 안내 한 덩이뿐이다. 입력칸이 있는 화면은 마지막 표시가 입력칸이라 아니다 — 번호로 시작하는 옛 질문이
+/// 남은 평소 화면도 그렇다(`modal_foreground` 에 `›` 를 주면 그 화면을 창으로 읽어 큐가 멈추므로 여기서는 쓰지 않는다). 창에서 죽고 셸만 남았으면 맨 아래 줄이 안내가 아니다.
+fn codex_choice_dialog(screen: &str, marker: &str) -> bool {
+    let rows: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+    let Some(at) = rows.iter().rposition(|r| r.starts_with(marker)) else {
+        return false;
+    };
+    let below = &rows[at + 1..];
+    let blocks = below.split(|r| r.is_empty()).filter(|b| !b.is_empty()).count();
+    let says = |r: &str, words: &[&str]| r.split(|c: char| !c.is_alphabetic()).any(|w| words.iter().any(|x| w.eq_ignore_ascii_case(x)));
+    // 안내 줄은 좁은 좌석에서 두 줄로 접힌다(`Press enter to confirm or esc to` / `cancel`).
+    let hint = below.last().is_some_and(|r| says(r, &["enter", "esc", "cancel", "back", "continue"])) && below.iter().rev().take(2).any(|r| says(r, &["enter"]));
+    let neighbour = (at > 0 && !rows[at - 1].is_empty()) || (below.len() >= 2 && !below[0].is_empty());
+    is_numbered_choice_row(rows[at], marker) && neighbour && hint && blocks <= 2 && !below.iter().any(|r| is_rule_row(r))
 }
 
 /// ★G1(W2-E): 운영자 강제 배달 — queue.deliver RPC 의 본체(단건 전용 · --all 드레인 금지
@@ -39300,6 +39324,12 @@ pub(crate) fn queue_modal_blocked_now(daemon: &Arc<Daemon>, s: &Arc<crate::state
     let obs = observe_prompt(s, &markers);
     let input = prompt_gate_input(daemon, s, obs.marker.as_str(), placeholder.as_deref(), &obs);
     prompt_gate_verdict(&input) == PromptGate::Blocked(BLOCKED_MODAL)
+}
+
+/// 검체 — 입력 표시를 모르는 좌석의 큐가 지금 화면에서 서는가(`answer_gate_tests` 가 부른다).
+#[cfg(test)]
+pub(crate) fn no_marker_gate_now(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Option<&'static str> {
+    no_marker_gate(daemon, s)
 }
 
 /// 검체 공용(H 생산자 검체들이 함께 쓴다) — 좌석 화면을 **이 문면**으로 다시 그린다. 커서는 문면 끝에 남는다

@@ -948,3 +948,131 @@ fn seam_only_one_reader_calls_the_old_dialog_check() {
     got.sort();
     assert_eq!(got, ["governance.rs:no_marker_gate", "governance.rs:obs_modal_foreground"]);
 }
+
+// ───────────────────────────── 입력 표시를 모르는 좌석(TICKET=cysr-1126-approve-1224) ─────────────────────────────
+
+/// codex 0.179.0 실물(`--no-alt-screen` · 빈 HOME · 가짜 API). 본문이 번호로 시작하는 옛 질문이 남은 평소 화면도 함께.
+const CODEX_WINDOWS: [(&str, &str); 6] = [
+    ("승인 창(넓음)", include_str!("testdata/answer_gate/codex_0_179_approval_120x40.txt")),
+    ("승인 창(좁음)", include_str!("testdata/answer_gate/codex_0_179_approval_44x24.txt")),
+    ("승인 창(10행)", include_str!("testdata/answer_gate/codex_0_179_approval_120x10.txt")),
+    ("권한 고르기 창", include_str!("testdata/answer_gate/codex_0_179_permissions_120x24.txt")),
+    ("승인 창(앞 티켓 자료)", CODEX_APPROVAL),
+    ("권유 창", CODEX_RECAP),
+];
+const CODEX_NUMBERED_HISTORY: &str = include_str!("testdata/answer_gate/codex_0_179_idle_numbered_history_120x24.txt");
+
+/// 어떤 에이전트인지 모르는 좌석(손으로 띄운 codex · 맨 셸).
+fn unknown_seat(fx: &Fx, role: &str) -> Arc<Surface> {
+    let t = fx.seat(role, "claude", T);
+    *t.agent_meta.lock().unwrap() = None;
+    t
+}
+
+/// 큐의 글이 codex 창 위로 들어가지 않는다 — 글 뒤에는 Return 이 붙으므로 「1. Yes, proceed」 를 누르게 된다. 창이 닫히면 그 글이 간다.
+/// 대조: 평소 화면에서는 종전대로 배달된다(번호로 시작하는 옛 질문이 남아 있어도).
+#[test]
+fn unknown_seat_queue_does_not_type_over_a_codex_window() {
+    let fx = fx("unknown-queue");
+    let mut bad = Vec::new();
+    let mut i = 0;
+    let mut deliver = |scr: &str| {
+        i += 1;
+        let t = unknown_seat(&fx, &format!("worker-{i}"));
+        paint(&t, scr);
+        let r = fx.rpc(M, "surface.send_text", json!({"surface_id": t.id, "text": "다음 일감", "queued": true}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        *t.last_output.lock().unwrap() = Instant::now() - Duration::from_secs(60);
+        let r = fx.rpc(M, "queue.deliver", json!({"surface_id": t.id}));
+        std::thread::sleep(Duration::from_millis(900));
+        (t.clone(), r, String::from_utf8_lossy(&fx.bytes(&t)).into_owned())
+    };
+    for (name, scr) in CODEX_WINDOWS {
+        let (t, r, got) = deliver(scr);
+        if !got.is_empty() || queue(&t).len() != 1 {
+            bad.push(format!("{name}: 창 위에 {got:?} 를 썼다 · 큐 {} · {r}", queue(&t).len()));
+        }
+    }
+    for (name, scr) in [("평소 화면", CODEX_READY), ("번호로 시작하는 옛 질문", CODEX_NUMBERED_HISTORY), ("맨 셸", "$ ls\nbuild  src\n$ ")] {
+        let (t, r, got) = deliver(scr);
+        if !(got.contains("다음 일감") && got.ends_with('\r')) || !queue(&t).is_empty() {
+            bad.push(format!("{name}: 배달되지 않았다 — {got:?} · {r}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn unknown_seat_knows_the_codex_markers_of_the_pack() {
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    let v: Value = serde_json::from_str(embed).unwrap();
+    assert_eq!(v["codex"]["prompt_marker"], json!(crate::governance::CODEX_MARKERS));
+}
+
+/// 저장소의 모든 화면 기록 × 표시를 모르는 좌석 — 창이면 서고, 평소 화면이면 지나간다. 표는 `--nocapture` 로 본다(관문 끔 = 1.1.25 의 판독).
+#[test]
+fn unknown_seat_reads_every_recorded_screen() {
+    let fx = fx("unknown-table");
+    let t = unknown_seat(&fx, "worker-1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    for d in ["bin/cysd/testdata", "bin/cysd/testdata/answer_gate", "bin/cysd/testdata/fleet_normal_screens", "testdata/composer_borderless"] {
+        for f in std::fs::read_dir(root.join(d)).unwrap() {
+            let f = f.unwrap().path();
+            if f.extension().is_some_and(|x| x == "txt" || x == "raw") {
+                files.push(f);
+            }
+        }
+    }
+    files.sort();
+    let held = |f: &std::path::Path, gate: &str| {
+        let _sw = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
+        let raw = std::fs::read(f).unwrap();
+        paint(&t, "");
+        if f.extension().unwrap() == "raw" {
+            t.parser.lock().unwrap().process(&raw);
+        } else {
+            paint(&t, &String::from_utf8(raw).unwrap());
+        }
+        crate::governance::no_marker_gate_now(&fx.daemon, &t).is_some()
+    };
+    // 아직 못 보는 claude 첫 실행 창 셋(1.1.25 와 같음 · 이 티켓 밖). 보게 되면 이 목록에서 뺀다.
+    let unseen = ["claude_2_1_280_first_run_oauth_14rows.raw", "claude_2_1_280_first_run_oauth_40rows.raw", "claude_2_1_356_theme.txt"];
+    let mut bad = Vec::new();
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let normal = f.parent().unwrap().ends_with("fleet_normal_screens")
+            || f.parent().unwrap().ends_with("composer_borderless")
+            || ["idle", "ready", "dismissed", "scrolled"].iter().any(|w| name.contains(w));
+        let (before, after) = (held(f, "0"), held(f, "1"));
+        println!("표\t{name}\t{}\t{}\t{}", if normal { "평소" } else { "창" }, if before { "막음" } else { "지나감" }, if after { "막음" } else { "지나감" });
+        if unseen.contains(&name.as_str()) {
+            assert!(!after, "{name}: 이제 막는다 — 목록에서 뺀다");
+        } else if after == normal && !(normal && before) {
+            bad.push(format!("{name}: 평소 {normal} · 막음 {after}(전 {before})"));
+        }
+    }
+    assert!(files.len() > 90, "화면 기록 {}장", files.len());
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 창이 아닌 것을 창으로 읽지 않는다 — 답이 창의 안내 줄이나 선택지를 옮겨 적은 화면 · `›` 를 쓰는 셸.
+#[test]
+fn unknown_seat_does_not_hold_on_text_about_a_codex_window() {
+    let fx = fx("unknown-quote");
+    let t = unknown_seat(&fx, "worker-1");
+    let window = "› 1. Yes, proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel";
+    let answer = |body: &str| CODEX_READY.replace("• I’ll run that exact command.", &format!("• 창은 이렇게 생겼습니다.\n\n{body}"));
+    for (name, scr) in [
+        ("답이 창을 통째로 옮김", answer(window)),
+        ("답이 권유 창 안내를 옮김", answer("  ↑↓ choose · enter select · esc dismiss")),
+        ("지나간 창 뒤의 셸", format!("{window}\n\n$ make\nok\n\n$ ")),
+        ("창에서 죽고 셸만 남음", format!("{window}\n$ ")),
+        ("› 를 쓰는 셸", "› cat note.txt\npress enter to go on\n› ".into()),
+        ("› 를 쓰는 셸의 출력", "› cat note.txt\nenter the building\nand sit down".into()),
+        ("center 라는 말", "› ls\n  a.css\n\n  text-align: center".into()),
+    ] {
+        paint(&t, &scr);
+        assert_eq!(crate::governance::no_marker_gate_now(&fx.daemon, &t), None, "{name}");
+    }
+}

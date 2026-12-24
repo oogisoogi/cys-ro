@@ -32,7 +32,7 @@ function setup() {
     daemonActionBlocked: () => false, confirmModal: () => true,
     RESTART_CONFIRM_TEXT: {}, restartConfirmBody() {}, restartWorkingSeats() {},
     restartNote: (...args: string[]) => notes.push(args),
-    restartContinuityToast() {}, restartPillDone() {},
+    restartContinuityToast() {}, restartPillDone() {}, dismissToast() {},
     async invoke(cmd: string, args?: { socket?: string; name: string }) {
       if (cmd === "list_depts") return { depts: {
         교육부: { socket: "silent" }, 행정부: { socket: "closed" }, 음악부: { socket: "live" },
@@ -63,7 +63,7 @@ it("↻ 응답 없는 부서만 실패로 알리고 다음 부서를 재시작�
   const result = notes.find(([key, level]) => key === "restart" && level === "health");
   expect(result?.[3]).toContain("교육부");
   expect(result?.[3]).not.toContain("행정부");
-}, 500);
+});
 
 it("판 확인 때 본부와 부서의 응답을 같은 시한까지만 기다린다", async () => {
   const { app, waits } = setup();
@@ -71,7 +71,7 @@ it("판 확인 때 본부와 부서의 응답을 같은 시한까지만 기다�
   expect(waits).toEqual([17, 17, 17, 17]);
   expect(result.mainSkew).toBe(false);
   expect(result.skewedDepts).toEqual([{ name: "음악부", socket: "live" }]);
-}, 500);
+});
 
 it("판 확인을 기다리던 사이 시작된 ↻의 단추 잠금을 자동 교대가 풀지 않는다", async () => {
   const check = new Bun.Transpiler({ loader: "ts" }).transformSync(

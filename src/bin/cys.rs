@@ -28456,7 +28456,7 @@ fn recover_saved_pins<'a>(topo: &'a Value, role: &str, windows: bool) -> Result<
                 || cwd(row).is_some_and(|p| cwd(pin).as_ref() != Some(&p))
                 || profile(row).is_some_and(|p| profile(pin).as_ref() != Some(&p))
             {
-                return Err(format!("{SAVED_PIN_CONFLICT} — `cys status`로 좌석을 확인하고 원래 계정·폴더에서 대화를 직접 재개해 등록하세요"));
+                return Err(format!("{SAVED_PIN_CONFLICT} — 이 창에서 전에 쓰던 계정과 폴더가 맞는지 확인한 뒤 그 대화를 직접 다시 열어 주세요"));
             }
         }
     }

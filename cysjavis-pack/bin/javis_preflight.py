@@ -3256,11 +3256,35 @@ class Preflight:
     # ── 공용 수리: 파손 JSON을 백업 후 템플릿으로 복원 ──
     # 파싱이 죽은 파일은 '유효한 사용자 수정'이 아니다 — .broken 백업을 남기고
     # init-pack 템플릿으로 되살리는 것이 안전한 결정론 수리다(내용 손실 없음: 백업 보존).
+    def _strip_bom(self, path):
+        """맨 앞 BOM(윈도우 메모장)만 뗀다 — 내용은 그대로. 여기서 넘어가기만 하면 엄격히 읽는 다른 도구가 조용히 빈 값을 쓴다.
+        --fix 가 아니거나 못 쓰면 건드리지 않는다(뒤의 파싱이 사실대로 실패를 말한다)."""
+        if not self.fix or os.path.islink(path):
+            return
+        tmp = path + ".bom-%d.tmp" % os.getpid()
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if not raw.startswith(b"\xef\xbb\xbf"):
+                return
+            json.loads(raw[3:].decode("utf-8"))   # 떼어도 파손이면 파손 복원의 몫
+            with open(tmp, "wb") as f:
+                f.write(raw[3:])
+            shutil.copymode(path, tmp)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)
+            sys.stderr.write("[preflight] %s: 맨 앞 BOM 만 뗌(내용 그대로)\n" % os.path.basename(path))
+        except (OSError, ValueError):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
     def restore_broken_json(self, path):
         if not self.fix:
             return False
         if os.path.islink(path):
             return False  # symlink 거부 — 링크 너머 실파일 훼손 차단(TOCTOU 방어)
+        kept = None
         try:
             if os.path.isfile(path):
                 kept, n = path + ".broken-preflight", 1
@@ -3271,7 +3295,15 @@ class Preflight:
         except OSError:
             return False
         self._init_pack_ran = None  # 파일을 치웠으니 재시도 허용
-        return self.repair_via_init_pack() and os.path.isfile(path)
+        if self.repair_via_init_pack() and os.path.isfile(path):
+            return True
+        if kept is not None:
+            # 설치 실패(일부만 쓴 경우 포함)·대상 미생성 — 치운 원본을 도로 놓는다.
+            try:
+                (_lock.replace_with_retry if _lock is not None else os.replace)(kept, path)
+            except OSError as e:
+                sys.stderr.write("[preflight] 원본 복귀 실패(%s → %s): %s\n" % (kept, path, e))
+        return False
 
     # ── C05 agents.json 역할 매핑 ──
     def c05_agents(self):
@@ -3282,6 +3314,7 @@ class Preflight:
         if not os.path.isfile(p) and self.fix and self.repair_via_init_pack():
             pass
         fixed_broken = False
+        self._strip_bom(p)
         try:
             data = json.load(open(p, encoding="utf-8"))
         except (OSError, ValueError) as e:
@@ -3328,6 +3361,7 @@ class Preflight:
                 else:
                     problems.append("%s 없음" % f)
                     continue
+            self._strip_bom(p)
             try:
                 json.load(open(p, encoding="utf-8"))
             except (OSError, ValueError) as e:
@@ -4314,7 +4348,7 @@ class Preflight:
             return
         p = os.path.join(pack_dir(), "schedule.json")
         try:
-            data = json.load(open(p, encoding="utf-8"))
+            data = json.load(open(p, encoding="utf-8-sig"))
         except (OSError, ValueError) as e:
             self.add(cid, FAIL, "schedule.json 읽기/파싱 실패: %s (C06 먼저)" % e)
             return
@@ -4884,7 +4918,7 @@ class Preflight:
                 miss.append("probe --self-test 실행불가")
         sched = os.path.join(pack_dir(), "schedule.json")
         try:
-            jobs = json.load(open(sched, encoding="utf-8")).get("jobs", [])
+            jobs = json.load(open(sched, encoding="utf-8-sig")).get("jobs", [])
             if not any(j.get("id") == "serena-heartbeat" for j in jobs):
                 miss.append("serena-heartbeat job 부재(cys schedule add — 사람단계)")
         except (OSError, ValueError):
@@ -7629,7 +7663,7 @@ class Preflight:
         #   있는데 문자열 아님 · every_minutes 가 있는데 정수 아님) 「잡 없음」 증거가 아니므로 검사 유지.
         if pack_is_dept_lane():
             try:
-                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8") as _f:
+                with open(os.path.join(pack_dir(), "schedule.json"), encoding="utf-8-sig") as _f:
                     _sched = json.load(_f)
             except (OSError, ValueError):
                 _sched = None
@@ -7756,7 +7790,7 @@ class Preflight:
             return
         p = os.path.join(pack_dir(), "agents.json")
         try:
-            data = json.load(open(p, encoding="utf-8"))
+            data = json.load(open(p, encoding="utf-8-sig"))
         except (OSError, ValueError) as e:
             # 부재·손상 수리는 C05 의 책임(백업·복원 경로 보유) — 여기서 중복 수리하지 않는다.
             self.add(cid, SKIP, "agents.json 로드 불가(%s) — C05 먼저 해결" % e, unmeasured=True)

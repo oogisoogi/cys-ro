@@ -859,6 +859,8 @@ def _run(cmd, timeout=120, env=None):
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except FileNotFoundError:
         return 127, "명령 없음: %s" % cmd[0]
+    except PermissionError as e:
+        return 126, "실행 권한 없음: %s (%s)" % (cmd[0], e)
     except subprocess.TimeoutExpired:
         return 124, "timeout(%ss): %s" % (timeout, " ".join(cmd))
 
@@ -870,7 +872,7 @@ def _run_split(cmd, timeout=120, env=None, input_text=None):
       파싱하면, 진단 한 줄이 계약을 파괴한다 — '판정 실패'가 '판정 결과'로 위장되는 경로다.
       `_run` 은 종전 소비처(산문 진단 목적)가 많아 계약을 바꾸지 않고 그대로 둔다(무접촉).
     ★(B-360 R3) additive `env` (mirrors `_run`: None = inherit) and `input_text` (stdin; None = no stdin, as before).
-      `so + se` is byte-identical to `_run`'s merged text, including the 127 / 124 strings (both put them after an
+      `so + se` is byte-identical to `_run`'s merged text, including the 127 / 126 / 124 strings (both put them after an
       empty stdout)."""
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL if input_text is None else None, capture_output=True,
@@ -879,6 +881,8 @@ def _run_split(cmd, timeout=120, env=None, input_text=None):
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except FileNotFoundError:
         return 127, "", "명령 없음: %s" % cmd[0]
+    except PermissionError as e:
+        return 126, "", "실행 권한 없음: %s (%s)" % (cmd[0], e)
     except subprocess.TimeoutExpired:
         return 124, "", "timeout(%ss): %s" % (timeout, " ".join(cmd))
 
@@ -2071,6 +2075,7 @@ def _dept_fallback(log, claim_out):
         code, out, err = _run_env(["bash", cys_dept, "sock", prev["dept"]], base_env, timeout=30)
         if code == 0 and out.strip():
             probe_env = _dept_lane_env(out.strip().splitlines()[-1], prev.get("pack", ""))
+            probe_env["CYS_NO_AUTOSTART"] = "1"  # 생존 확인이 죽은 부서를 되살리면 안 된다
             pc, _o, _e = _run_env(["cys", "ping"], probe_env, timeout=10)
             if pc == 0:
                 name = prev["dept"]
@@ -3908,6 +3913,7 @@ def _cmd_run_chain(log):
     # ── 증분2 ⓐ CEO 티켓 권한 게이트(P7) — 부서 레인 팀 기동 전. 티켓 부재/만료=단독 각성 강등(exit 0) ──
     dept = _socket_dept()
     ticket_path = None
+    team_complete = False
     if dept is not None:
         _progress("③″ CEO 티켓 권한 게이트(부서 레인=%s)…" % dept)
         ok, why, ticket_path = _peek_dept_ticket(dept)
@@ -3934,18 +3940,9 @@ def _cmd_run_chain(log):
                          "결손 0(의무 역할 전원 생존) — CEO 티켓 요청 생략(재기동 소음 차단 · "
                          "PREP #13). %s" % deficit_why_now)
                 _progress(note)
-                summary = {"ok": True, "marker": "부서장 각성(팀 이미 완결 · CEO 티켓 불요)",
-                           # ★solo_awakening=False 가 사실이다 — 팀이 살아 있으므로 '단독 각성'이
-                           #   아니다. 거짓 플래그를 원장에 박지 않는다(A2 라벨 결함과 같은 계열).
-                           "solo_awakening": False, "team_complete": True, "dept": dept,
-                           "ticket_requested": False, "ticket_request_detail": deficit_why_now,
-                           "steps": [(s["step"], s["exit"]) for s in log.data["steps"]],
-                           "lane": log.lane, "boot_last": log.path, **_degraded_fields(log.data)}
-                log.result(ok=True, state="team_complete", solo_awakening=False,
-                           team_complete=True, reason=deficit_why_now,
-                           ticket_requested=False, exit=EXIT_OK)
-                print(json.dumps(summary, ensure_ascii=False))
-                return EXIT_OK
+                # 티켓 없이 스폰하지 않는다. 같은 결손 판정으로 ④ 생략 → ⑤ 확인 → ⑥ 레인 마커.
+                team_complete = True
+        if not ok and not team_complete:
             # ★2026-08-22 결함 #2 봉합: 종전엔 여기서 안내문만 출력하고 끝나 부서장이 팀 없이
             #   대기했고, **오너가 추가 명령을 쳐야** CEO 에게 요청이 갔다(실측 06:20→06:26→06:29).
             #   오너 절대규칙은 "선언자는 새 부서장이 되며 팀이 기동돼야 한다"이므로 요청은
@@ -3962,7 +3959,7 @@ def _cmd_run_chain(log):
                 _progress(("③″ CEO 티켓 수령 — 팀 기동으로 진행. %s" if ok
                            else "③″ CEO 티켓 미도착 — 단독 각성 유지. %s") % wait_why)
                 why = wait_why
-        if not ok:
+        if not ok and not team_complete:
             # ── #4-a: 단독 각성 보고는 **원인·현재 상태·다음 단계**를 한 문장 안에 다 말한다 ──
             #   종전 문안은 "발급하라"는 명령형뿐이라, 오너가 ⓐ요청이 이미 나갔는지 ⓑ기다리면
             #   되는지 ⓒ자기가 뭘 해야 하는지를 알 수 없었다.
@@ -4005,7 +4002,7 @@ def _cmd_run_chain(log):
     # 소비)은 강등 폴백이다(_team_has_deficit docstring). R1-MED-1의 '총수 비교 폐기'는 그대로.
     # 결손 0(재선언·의무 좌석 전원 생존) → 게이트와 ④ cys boot 호출 자체를 생략("결손 0=스폰 없음").
     orchestra = os.path.join(PACK, "bin", "javis_orchestra.py")
-    has_deficit, deficit_why = _team_has_deficit()
+    has_deficit, deficit_why = (False, deficit_why_now) if team_complete else _team_has_deficit()
     # ★(B-360 R3 · option 2) this run's `cys boot` STDOUT (the readiness rows parse it ONLY — Y2) and the run's ONE
     #   readiness decision, computed right after ④ on both branches and only READ at ⑥ (never recomputed).
     boot_so = ""
@@ -4315,7 +4312,7 @@ def _cmd_run_chain(log):
             log.step(STEP.PROMOTE_REQUEST, code, out)  # best-effort — 실패해도 부트는 성공
         else:
             log.step(STEP.PROMOTE_REQUEST, 0, "cys-dept 부재 — 생략")
-    else:
+    elif not team_complete:  # 티켓 불요 재선언은 종전대로 승격 신호도 보내지 않는다
         # ★T10(P3-2·R3-P03-2): 부서 레인 ⑦ '무조건 생략'을 **신호 발사**로 교체 — 부트와 승격
         #   동의의 분리는 유지한 채(--request-only 는 무변조·알림뿐), 실제 승격(대기형 집행)은
         #   base 데몬의 스케줄 틱(role-less)이 담당한다(신호/집행 분리 — cys-dept 승격 조건 3중·
@@ -4352,9 +4349,19 @@ def _cmd_run_chain(log):
                      "base 팩 cys-dept 부재 — 신호 생략(집행 틱이 base 부활 시 자가 치유)")
 
     # ⑧ 기계 요약 — master는 이 JSON을 인용해 '기동 완료'를 보고한다(다른 근거 인용 금지)
-    summary = {"ok": True, "marker": marker_note, "hooks_effective": _hooks_effective(PACK),
-               "steps": [(s["step"], s["exit"]) for s in log.data["steps"]],
-               "lane": log.lane, "boot_last": log.path, **_degraded_fields(log.data)}
+    if team_complete:
+        summary = {"ok": True, "marker": "부서장 각성(팀 이미 완결 · CEO 티켓 불요) — " + marker_note,
+                   "solo_awakening": False, "team_complete": True, "dept": dept,
+                   "ticket_requested": False, "ticket_request_detail": deficit_why,
+                   "steps": [(s["step"], s["exit"]) for s in log.data["steps"]],
+                   "lane": log.lane, "boot_last": log.path, **_degraded_fields(log.data)}
+        log.result(ok=True, state="team_complete", solo_awakening=False,
+                   team_complete=True, reason=deficit_why, ticket_requested=False, exit=EXIT_OK)
+    else:
+        summary = {"ok": True, "marker": marker_note, "hooks_effective": _hooks_effective(PACK),
+                   "steps": [(s["step"], s["exit"]) for s in log.data["steps"]],
+                   "lane": log.lane, "boot_last": log.path, **_degraded_fields(log.data)}
+        log.result(ok=True, state="completed", exit=EXIT_OK)
     # ★(B-360 R3) additive keys: `ready` (false = the marker was withheld) and, when withheld, the rows (each with its
     #   `basis`); `stale_marker_remains` when the stale marker could not be removed. `ok` / EXIT_OK are unchanged.
     summary["ready"] = not withheld
@@ -4366,7 +4373,6 @@ def _cmd_run_chain(log):
     if ready.get("stale_marker_remains"):
         summary["stale_marker_remains"] = True
     # ★A7 채널 보존: 완주는 stdout 최종 JSON(구 산문 계약의 유일한 인용 근거)이다.
-    log.result(ok=True, state="completed", exit=EXIT_OK)
     print(json.dumps(summary, ensure_ascii=False))
     return EXIT_OK
 

@@ -245,12 +245,12 @@ GRACEFUL_KILL_NOOP_REASON = (
 )
 
 
-def cys_status():
+def cys_status(runner=None):
     # ★W-B1 ④(W-A4b 후속): `timeout=12` 하드코딩 → 예산 leaf `CYS_STATUS_TIMEOUT_S` 배선.
     #   leaf 하한이 12 라 기본값은 동일하되, 이제 orchestra._cys_status_timeout_s 와 이 사본이
     #   '값이 우연히 같은' 게 아니라 **같은 leaf 를 본다** — leaf 가 움직이면 함께 움직인다
     #   (사본 드리프트 차단). import 실패 시 leaf 하한 12 명시 폴백(budget() 계약).
-    rc, out, _ = run(["cys", "status", "--json"], timeout=budget("CYS_STATUS_TIMEOUT_S", 12))
+    rc, out, _ = (runner or run)(["cys", "status", "--json"], timeout=budget("CYS_STATUS_TIMEOUT_S", 12))
     if rc != 0:
         return None
     try:
@@ -259,7 +259,7 @@ def cys_status():
         return None
 
 
-def cys_list_probe():
+def cys_list_probe(timeout=12):
     """**(ok, rows)** — `cys list` 의 **명령 성공 여부**와 파싱된 행을 분리해 돌려준다.
 
     ★왜 갈라야 하는가(R2 codex #1 blocking): `cys_list_rows()` 는 rc≠0 에도 `[]` 를 낸다.
@@ -269,7 +269,7 @@ def cys_list_probe():
       두 사실은 **계급이 다르다**: 전자는 판정 유보(고지 후 통과), 후자는 결손(차단)이다.
       이 파일이 exit 2(판정 불가)를 실패와 가르는 것과 **같은 계급 구분**이다.
     `cys_list_rows()` 는 이 함수의 얇은 래퍼로 남는다 — 기존 소비자 계약(항상 list)은 불변이다."""
-    rc, out, _ = run(["cys", "list"], timeout=12)
+    rc, out, _ = run(["cys", "list"], timeout=timeout)
     if rc != 0:
         return False, []
     return True, _parse_cys_list(out)
@@ -842,7 +842,8 @@ def inject(role, msg, attempts=4):
         rcq, _, errq = run(["cys", "send", "--queued", "--to", role, msg], timeout=12)
         if rcq == 0:
             return True, "주입 큐 등록(자동 Return 배달·시도 %d)" % (i + 1)
-        time.sleep(2)
+        if i + 1 < attempts:  # 마지막 실패 뒤에는 백오프할 다음 시도가 없다
+            time.sleep(2)
     return False, "주입 실패(%d회·큐 등록 실패: %s)" % (attempts, (errq or "").strip()[:80])
 
 
@@ -1841,29 +1842,47 @@ def main():
 
     # 5) VERIFY — t_inject 이후의 fresh set-status ack 또는 awakened_at 래치만 성공
     #    (프로세스·agent_alive 단독 불인정 — 부트 성공의 계약은 ack 다)
+    deadline = t0 + a.timeout
+    grace = float(budget("BOOT_NODE_INJECT_TIMEOUT_S", 12))
+    interval = 3
+
     def poll_ack(deadline_at):
-        while time.time() < deadline_at and remaining() > 0:
-            st = cys_status()
+        def probe(cmd, timeout):
+            return run(cmd, timeout=min(timeout, max(0, deadline_at - time.time())))
+
+        while time.time() < deadline_at:
+            st = cys_status(probe)
             if st and post_inject_ack(st, a.role, time.time() - t_inject, t_inject=t_inject):
                 return True
-            time.sleep(3)
+            time.sleep(min(interval, max(0, deadline_at - time.time())))
         return False
 
-    if poll_ack(t0 + a.timeout):
+    # 전체 상한 안에 재확인 창과 배달 조회용 한 틱을 남긴다. 짧은 런은 첫 ack 우선.
+    retry_at = deadline - min(grace + interval, max(0, remaining()) / 2)
+    if poll_ack(retry_at):
         emit("verify", "각성 확정 — 주입후 fresh set-status ack/awakened_at 래치")
         return done("awake", "post_inject_ack", surface)
 
     # ── B11: 타임아웃을 '유실'로 뭉개지 않는다 — 배달 3분기로 처방을 가른다 ──
     #   ★맹목 재전송 금지: 종전 처방("재전송")은 pending(아직 큐에 있음)에도 재전송해
     #     wakeup 홍수를 재생산했다. 재주입은 **delivered_no_ack 에서만·멱등 가드 1회**다.
-    previews = queue_previews(surface)
+    if remaining() <= 0:
+        return done("injected_unverified", "ack_timeout", surface, code=1)
+    previews = queue_previews(surface, timeout=min(8, remaining()))
+    _, rows = cys_list_probe(timeout=max(0, min(12, remaining())))
     row = None
-    for r in cys_list_rows():
+    for r in rows:
         if r["surface_ref"] == surface:
             row = r
             break
     kind, why4 = classify_delivery(previews, row, marker)
     emit("verify", "ack 미확인 → 배달 분기=%s (%s)" % (kind, why4))
+    # 배달 대기 중이거나 재주입 1회 시간이 모자라면 첫 ack 를 끝까지 본다.
+    if kind != DELIVERY_DELIVERED_NO_ACK or remaining() < grace:
+        if poll_ack(deadline):
+            return done("awake", "post_inject_ack", surface)
+        if kind == DELIVERY_DELIVERED_NO_ACK:
+            return done("injected_unverified", "delivered_no_ack", surface, code=1)
     if kind == DELIVERY_PENDING:
         # 큐가 살아 있으므로 배달은 아직 일어날 수 있다 — 실패로 보고하되 재전송은 하지 않는다.
         return done("injected_unverified", "queue_pending", surface, code=1)
@@ -1874,11 +1893,10 @@ def main():
     heartbeat("reinject", "배달됨·ack 부재 — 멱등 1회 재주입")
     ok2, why5 = inject(a.role, msg, attempts=1)
     emit("reinject", "%s(멱등 1회 — 추가 재전송 없음)" % why5)
-    if ok2:
-        grace = float(budget("BOOT_NODE_INJECT_TIMEOUT_S", 12))
-        if poll_ack(time.time() + grace):
-            emit("verify", "재주입 후 각성 확정")
-            return done("awake", "post_reinject_ack", surface)
+    # 배달 조회에서 아낀 시간도 돌려준다. 재주입 실패 때도 첫 주입의 늦은 ack 는 유효하다.
+    if poll_ack(deadline):
+        emit("verify", "재주입 후 각성 확정" if ok2 else "첫 주입의 늦은 각성 확인")
+        return done("awake", "post_reinject_ack" if ok2 else "post_inject_ack", surface)
     emit("verify", "타임아웃 — 배달됨·ack 미확인(증거: 큐 %d건·좌석 %s·read-screen 점검 권장)"
          % (len(previews), surface))
     return done("injected_unverified", "delivered_no_ack", surface, code=1)

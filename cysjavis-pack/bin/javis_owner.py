@@ -164,7 +164,7 @@ class Lock:
 
 def _load_json(path, default):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except (OSError, ValueError):
         return default
@@ -185,7 +185,7 @@ def _load_json_for_write(path, default):
     """되쓰기 앞 판독 — 없음 = default · 깨진 JSON = default(종전 그대로) · 있는데 못 읽음 = StateUnreadable.
     못 읽은 것을 빈 값으로 접어 되쓰면 오너 할 일·설정·이월이 통째로 사라진다(1124 readerr)."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except FileNotFoundError:
         return default

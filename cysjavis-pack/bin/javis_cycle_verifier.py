@@ -42,6 +42,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -59,39 +60,10 @@ NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 # ★Windows 즉사 차단(P0): top-level `import fcntl` 은 Windows 에 그 모듈이 없어
 #   ModuleNotFoundError 로 이 스크립트 **전체**를 불능화한다 — javis_org.py:9-22 가 같은
 #   사고를 먼저 겪고 msvcrt 폴백으로 지혈한 선례가 있다.
-#   여기서는 **이름 `fcntl` 을 그대로 유지하는 shim** 을 바인딩한다. 아래 사용처의
-#   `fcntl.flock(fd, fcntl.LOCK_EX)` 호출을 한 글자도 바꾸지 않으므로
-#     · posix: 진짜 fcntl 모듈이 그대로 바인딩되어 동작이 **바이트 단위로 보존**된다.
-#     · Windows: msvcrt 바이트락으로만 접힌다.
-#   ★이 형태를 고른 결정적 이유: 유일한 사용처(`_append_ledger`)가 아래 CONTRACT BLOCK v1
-#     **안**에 있고 그 블록은 javis_cycle_autopilot.py 와 **바이트 동일**해야 한다
-#     (self-test contract-parity). 사용처를 건드리는 어떤 수리도 즉시 parity 를 깨뜨린다 —
-#     import 층에서만 접는 이 shim 만이 두 계약을 동시에 만족한다.
 try:
     import fcntl
 except ImportError:  # Windows
     import msvcrt as _msvcrt
-
-    class _FcntlShim(object):
-        LOCK_EX = 2      # 값은 posix fcntl 과 동일 — 호출부가 이 상수만 쓰므로 자기정합
-        LOCK_UN = 8
-
-        @staticmethod
-        def flock(fd, op):
-            # msvcrt.locking 은 '현재 위치의 1바이트' 영역락이라 잠글 때와 풀 때의 위치가
-            # 같아야 짝이 맞는다 → 위치를 0으로 고정해 걸고 원복한다(중간 lseek 와 무관).
-            pos = os.lseek(fd, 0, os.SEEK_CUR)
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    _msvcrt.locking(
-                        fd, _msvcrt.LK_LOCK if op == _FcntlShim.LOCK_EX else _msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass          # best-effort — 락 실패가 기록 자체를 막지는 않는다
-            finally:
-                os.lseek(fd, pos, os.SEEK_SET)
-
-    fcntl = _FcntlShim()
 
 # ★U5(0.14.41) — 캡처 호출 창 정책: verifier 는 **빈 dict**(창 정책 없음)이 정답이다.
 #   verifier 워처는 `cys new-surface` pane(ConPTY) 안에서 포그라운드로 돈다 — 그 자식은 pane 의
@@ -193,17 +165,24 @@ def paused_paths():
             os.path.join(PROJECT, "_round", PAUSED_BASENAME)]
 
 
+def _selected_socket():
+    # src/lib.rs env_compat — 비어 있지 않은 첫 값만 접속에 쓴다.
+    for key in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET"):
+        sock = os.environ.get(key)
+        if sock and not re.search(r"[\ud800-\udfff]", sock):  # std::env::var().ok()
+            return sock
+    return ""
+
+
 def _department_socket():
     # 본부와 lease·heartbeat·원장을 공유하므로 부서 데몬은 진입 전에 제외한다.
     return any(part.lower().startswith("cys-dept-")
-               for key in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET")
-               for part in os.environ.get(key, "").strip().replace("\\", "/").split("/"))
+               for part in _selected_socket().replace("\\", "/").split("/"))
 
 
 def state_socket_dir():
     """cys 소켓 부모 디렉터리 = 데몬 상태 디렉터리(feed.jsonl 이 사는 곳)."""
-    sock = (os.environ.get("AITERM_SOCKET", "").strip()
-            or os.environ.get("CYS_SOCKET", "").strip())
+    sock = _selected_socket()
     if sock:
         return os.path.dirname(os.path.abspath(sock))
     return os.path.join(os.path.expanduser("~"), ".local", "state", "cys")
@@ -348,16 +327,38 @@ def ledger_append(rtype, actor, fields, timeout=15):
     return False, "javis_state_ledger.py 부재"
 
 
+LOCK_WAIT_SECS = 5.0
+
+
+def _lock_fd(fd, path):
+    """상태·원장 공통. 윈도우는 기존과 같은 첫 바이트, 양쪽 모두 close 로 해제."""
+    deadline = time.monotonic() + LOCK_WAIT_SECS
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        try:
+            if os.name == "nt":
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except (BlockingIOError, PermissionError) as e:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("잠금 대기 만료: %s" % path) from e
+            time.sleep(min(.05, left))
+
+
 @contextlib.contextmanager
+def _file_lock(path):
+    with open(path, "a+b") as guard:
+        _lock_fd(guard.fileno(), path)
+        yield
+
+
 def _ledger_lock(path):
     # reset 이 원장 자체를 교체한다. 열기 전부터 같은 옆 파일로 append 와 직렬화.
-    with open(os.fspath(path) + ".lock", "a+b") as guard:
-        if os.name == "nt":
-            guard.seek(0)
-            _msvcrt.locking(guard.fileno(), _msvcrt.LK_LOCK, 1)  # 실패 시 교체 금지
-        else:
-            fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
-        yield  # close 로 해제
+    return _file_lock(os.fspath(path) + ".lock")
 
 
 def log_append(record, path=None):
@@ -390,13 +391,11 @@ def log_append(record, path=None):
 def _append_line(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, data)
+        _lock_fd(fd, path)
+        if os.write(fd, data) != len(data):
+            raise OSError("원장 기록 중단: %s" % path)
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        os.close(fd)
 
 
 def read_ledger(path=None):
@@ -405,7 +404,9 @@ def read_ledger(path=None):
     records, bad = [], 0
     try:
         with open(path, "rb") as f:
-            for raw in f:
+            _lock_fd(f.fileno(), path)
+            # 바이너리 반복이 나누지 않는 단독 CR 도 옛 텍스트 모드처럼 분리.
+            for raw in (part for chunk in f for part in chunk.split(b"\r")):
                 line = raw.decode("utf-8", errors="replace")
                 if "\ufffd" in line and line.encode("utf-8") != raw:
                     bad += 1  # 문자열 안에서 깨져도 정상 종결·reset 으로 쓰지 않는다.
@@ -422,6 +423,8 @@ def read_ledger(path=None):
                     records.append(r)
                 else:
                     bad += 1
+    except TimeoutError:
+        raise
     except FileNotFoundError:
         return [], 0
     except OSError:
@@ -511,8 +514,7 @@ def state_socket_dir():
     매핑 단일 소스 = javis_state_snapshot._win_state_dir_for_socket 재사용(복제 금지)."""
     if os.name != "nt":
         return _state_socket_dir_contract()
-    sock = (os.environ.get("AITERM_SOCKET", "").strip()
-            or os.environ.get("CYS_SOCKET", "").strip())  # 키 순서 = 블록 원형 그대로(변경 금지)
+    sock = _selected_socket()  # 키 순서 = 블록 원형 그대로(변경 금지)
     snap = _snapshot_mod()
     if snap is not None:
         return snap._win_state_dir_for_socket(sock or "\\\\.\\pipe\\cys")
@@ -804,7 +806,8 @@ def send_reply(request_id, decision, reason, runner=run):
     return rc == 0, ("" if rc == 0 else "rc=%d %s" % (rc, e.strip()[:200]))
 
 
-def self_verify_resolved(request_id, decision, runner=run, retries=SELF_VERIFY_RETRY, sleep=0.6):
+def self_verify_resolved(request_id, decision, runner=run, retries=SELF_VERIFY_RETRY, sleep=0.6,
+                         deadline=None):
     """reply 후 resolved 재조회 — 미착지 = hard fail."""
     for i in range(max(1, retries)):
         items, _err = list_feed(None, runner=runner)
@@ -815,40 +818,70 @@ def self_verify_resolved(request_id, decision, runner=run, retries=SELF_VERIFY_R
                 if it["status"] == "resolved":
                     return False, "resolved 이지만 decision=%s (기대 %s)" % (it.get("decision"), decision)
         if i + 1 < retries:
+            if deadline is not None and time.monotonic() + sleep >= deadline:
+                break
             time.sleep(sleep)
     return False, "재조회 미착지(pending 잔류 또는 조회 실패)"
 
 
 # ── 단발 심사 파이프라인 ──────────────────────────────────────────────
-def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
+def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True, heartbeat=None):
     """1건 심사 전 과정. 반환 dict(원장 기록·표준출력용)."""
     started = time.time()
     rec = lookup_request(request_id)
-    if rec is None:
-        res = {"request_id": request_id, "verdict": V_DENY_AMBIGUOUS,
-               "reason": "feed 레코드 회수 불가(%s)" % feed_jsonl_path(), "files": []}
-        _finish(res, apply_reply, runner, escalate_it=True)
-        return res
-    if rec.get("kind") != FEED_KIND:
+    if rec is not None and rec.get("kind") != FEED_KIND:
         return {"request_id": request_id, "verdict": "skip",
                 "reason": "kind=%s (대상 아님)" % rec.get("kind")}
 
+    # 요청이 큐에서 보낸 시간도 포함. 판정 뒤 회신·영수증 조회 여유를 남긴다.
+    now = time.monotonic()
+    try:
+        created_at = float((rec or {}).get("created_at") or started)
+    except (ValueError, TypeError, OverflowError):
+        created_at = None
+    if created_at is None or not math.isfinite(created_at):
+        return {"request_id": request_id, "verdict": "skip", "reason": "요청 시각 판독 불가"}
+    age = max(0, time.time() - created_at)
+    deadline = now + ALLOW_RECHECK_MAX - age
+    reply_deadline = now + CYCLE_AGENT_TIMEOUT - POLL_SECS - age
+
+    def bounded(cmd):
+        if heartbeat:
+            heartbeat()
+        limit = deadline if cmd[1] in ("gate-check", "status") else reply_deadline
+        left = limit - time.monotonic()
+        if left <= 0:
+            return 127, "", "심사 시한 만료"
+        return runner(cmd, timeout=min(RUN_TIMEOUT, left))
+
+    if rec is None:
+        res = {"request_id": request_id, "verdict": V_DENY_AMBIGUOUS,
+               "reason": "feed 레코드 회수 불가(%s)" % feed_jsonl_path(), "files": []}
+        _finish(res, apply_reply, bounded, escalate_it=True, deadline=reply_deadline)
+        return res
     role = role_from_title(rec.get("title"))
     entries, unparsed = parse_body(rec.get("body"))
     # [v2.1 ①] in-flight lease + 사이클 baseline 을 결합해 심사한다.
-    deadline = time.monotonic() + (ALLOW_RECHECK_MAX if wait_idle else 0)
     lease = (read_json_file(STATE_JSON) or {}).get("lease")
     bl = path = None
     if isinstance(lease, dict) and lease.get("cycle_id") is not None:
         path = lease.get("baseline_path") or baseline_path(lease["cycle_id"])
         bl = read_json_file(path)
+
+    def refresh_lease():
+        # 같은 실행권과 기준만 인정한다. 유휴를 기다린 사이에도 둘 다 바뀔 수 있다.
+        current = (read_json_file(STATE_JSON) or {}).get("lease")
+        if (isinstance(current, dict) and current == lease and read_json_file(path) == bl):
+            return current
+        return None
+
     while True:
-        res = adjudicate_body(entries, unparsed, rec.get("created_at") or started,
+        res = adjudicate_body(entries, unparsed, created_at,
                               lease=lease, baseline_rec=bl, role_from_req=role)
         # cycle-agent 는 한 파일만 바뀌어도 요청한다. 같은 사이클의 나머지 저장만
         # 유휴 재확인과 한 시한 안에서 기다린다. 매번 전 파일을 처음부터 대조한다.
         left = deadline - time.monotonic()
-        if left <= 0 or not res["evidence"] or unparsed or res["verdict"] == V_ALLOW:
+        if not wait_idle or left <= 0 or not res["evidence"] or unparsed or res["verdict"] == V_ALLOW:
             break
         # 미생성 파일의 첫 저장도 기다리되 기존 파일 소실·판독 실패는 즉시 거절.
         base = bl.get("files") or {}
@@ -856,13 +889,22 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
                for f in res["files"] if f["state"] == "missing-or-unreadable"):
             break
         time.sleep(min(POLL_SECS, left))
-        current = (read_json_file(STATE_JSON) or {}).get("lease")
-        if (not isinstance(current, dict) or current.get("cycle_id") != lease.get("cycle_id")
-                or current.get("baseline_path") != lease.get("baseline_path")
-                or read_json_file(path) != bl):
-            lease = None
+        if heartbeat:
+            heartbeat()
+        lease = refresh_lease()
+
+    if res["verdict"] == V_ALLOW:
+        ok, why = _allow_recheck(rec.get("surface_id"), runner=bounded,
+                                 wait_idle=wait_idle, deadline=deadline)
+        res["recheck"] = why
+        if not ok:
+            res["verdict"] = V_DENY_STALE if "유휴" in why or "idle" in why else V_DENY_AMBIGUOUS
+            res["reason"] = "allow 직전 재확인 실패: %s" % why
         else:
-            lease = current
+            res.update(adjudicate_body(entries, unparsed, created_at,
+                                       lease=refresh_lease(), baseline_rec=bl, role_from_req=role))
+            if res["verdict"] == V_ALLOW and time.monotonic() >= deadline:
+                res.update(verdict=V_DENY_STALE, reason="allow 직전 심사 시한 만료")
     res.update({"request_id": request_id, "role": role,
                 "surface_id": rec.get("surface_id"),
                 "created_at": rec.get("created_at"), "title": rec.get("title"),
@@ -886,14 +928,8 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
                                "title": res.get("title")}})
         return res
 
-    if res["verdict"] == V_ALLOW:
-        ok, why = _allow_recheck(rec.get("surface_id"), runner=runner, deadline=deadline)
-        res["recheck"] = why
-        if not ok:
-            res["verdict"] = V_DENY_STALE if "유휴" in why or "idle" in why else V_DENY_AMBIGUOUS
-            res["reason"] = "allow 직전 재확인 실패: %s" % why
-    _finish(res, apply_reply, runner,
-            escalate_it=(res["verdict"] == V_DENY_AMBIGUOUS))
+    _finish(res, apply_reply, bounded,
+            escalate_it=(res["verdict"] == V_DENY_AMBIGUOUS), deadline=reply_deadline)
     return res
 
 
@@ -921,12 +957,12 @@ def _allow_recheck(surface_id, runner=run, wait_idle=True, deadline=None):
                 return False, "kill-switch(재확인): %s" % why2
             return True, last
         left = deadline - time.monotonic()
-        if left <= 0:
+        if not wait_idle or left <= 0:
             return False, "대상 유휴 미달(%s) — %.0fs 대기 후 포기" % (last, ALLOW_RECHECK_MAX)
         time.sleep(min(POLL_SECS, left))
 
 
-def _finish(res, apply_reply, runner, escalate_it=False):
+def _finish(res, apply_reply, runner, escalate_it=False, deadline=None):
     decision = "allow" if res["verdict"] == V_ALLOW else "deny"
     res["decision"] = decision
     if apply_reply:
@@ -934,7 +970,7 @@ def _finish(res, apply_reply, runner, escalate_it=False):
         res["replied"] = ok
         res["reply_err"] = why
         if ok:
-            sv_ok, sv_why = self_verify_resolved(res["request_id"], decision, runner=runner)
+            sv_ok, sv_why = self_verify_resolved(res["request_id"], decision, runner=runner, deadline=deadline)
             res["self_verify"] = sv_ok
             res["self_verify_detail"] = sv_why
             if not sv_ok:
@@ -983,8 +1019,19 @@ def cmd_watch(args):
     signal.signal(signal.SIGINT, _sig)
     threading.Thread(target=_stdin_sink, daemon=True).start()
 
+    # 답장 뒤의 기록이 잠깐 막혔다고 워처가 죽지 않게 한다(생존 판정 90초보다는 짧게).
+    global LOCK_WAIT_SECS
+    LOCK_WAIT_SECS = max(LOCK_WAIT_SECS, 30.0)
     _touch_heartbeat()
-    last_hb = time.time()
+    last_hb = time.monotonic()
+
+    def heartbeat():
+        nonlocal last_hb
+        now = time.monotonic()
+        if now - last_hb >= HEARTBEAT_TOUCH_SECS:
+            _touch_heartbeat()
+            last_hb = now
+
     handled = set()
     print("[cycle-verifier] watch 시작 — heartbeat=%s poll=%.1fs" % (HEARTBEAT, POLL_SECS),
           flush=True)
@@ -992,10 +1039,7 @@ def cmd_watch(args):
                 "surface": os.environ.get("AITERM_SURFACE_ID") or os.environ.get("CYS_SURFACE_ID"),
                 "detail": {"event": "watch_start", "pid": os.getpid()}})
     while not _STOP.is_set():
-        now = time.time()
-        if now - last_hb >= HEARTBEAT_TOUCH_SECS:
-            _touch_heartbeat()
-            last_hb = now
+        heartbeat()
         items, err = list_feed("pending")
         if items is None:
             print("[cycle-verifier] feed list 실패: %s" % err, flush=True)
@@ -1005,7 +1049,7 @@ def cmd_watch(args):
                     continue
                 handled.add(it["request_id"])
                 print("[cycle-verifier] 심사 %s %s" % (it["request_id"], it["title"]), flush=True)
-                res = adjudicate_request(it["request_id"], apply_reply=True)
+                res = adjudicate_request(it["request_id"], apply_reply=True, heartbeat=heartbeat)
                 print("[cycle-verifier]  → %s (%s)" % (res.get("decision"), res.get("reason")),
                       flush=True)
         _STOP.wait(POLL_SECS)

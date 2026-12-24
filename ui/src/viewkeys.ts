@@ -45,3 +45,11 @@ export function seatPaletteHidden(id: string, workVisible: boolean): boolean {
 export function seatActionBlocked(workVisible: boolean): boolean {
   return !workVisible;
 }
+
+/**
+ * (1.1.25 · sweep-cysui-1224 F9) 맥의 ⌘W 가 앱 창을 통째로 닫게 두지 않을 자리인가 — 아래 처리기가 다루지 않고 돌아가는 때(위에 뜬 창 · 한글 조합 중).
+ * 우리가 막지 않은 ⌘W 는 앱 기본 메뉴의 「창 닫기」로 넘어가, 쓰던 피드백 글까지 사라진다. 한글 자판에서는 key 가 「ㅈ」일 수 있어 자리(code)도 본다.
+ */
+export function strayCloseKey(e: { metaKey: boolean; key: string; code?: string; isComposing?: boolean }, layerOpen: boolean): boolean {
+  return e.metaKey && (e.key === "w" || e.code === "KeyW") && (layerOpen || e.isComposing === true);
+}

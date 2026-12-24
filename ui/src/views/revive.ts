@@ -17,7 +17,7 @@ import {
   vacantNoMetaEvidence,
   seatIdOf,
   type SeatId,
-  GATE_WORK_HINT,
+  gateWorkHint,
   leftoverShell,
   restartPlan,
   restartSucceeded,
@@ -168,6 +168,9 @@ export class ReviveBook {
     if (this.idle && master && this.idle.sid === master.surface_id && wokeUp(master, this.idle.at, now)) this.idle = null;
     // 깨우는 중 → 깨어남
     if (this.phase.kind === "waking" && wokeUp(master, this.phase.at, now)) this.setPhase({ kind: "rest" });
+    if (this.phase.kind === "unresponsive" && master !== undefined &&
+        (master?.surface_id !== this.phase.sid || master.agent_alive !== true || wokeUp(master, this.phase.at, now)))
+      this.setPhase({ kind: "rest" });
     // 다시 켜는 중 → 성공 판정
     if (this.phase.kind === "gate_wait" && (this.situation().kind === "gate" || this.situation().kind === "ok")) this.setPhase({ kind: "rest" });
     if (this.phase.kind === "restarting" && restartSucceeded(this.phase.before, master, this.phase.beforeAlive)) this.onRestartOk(master as MasterRow);
@@ -213,7 +216,7 @@ export class ReviveBook {
       }
       case "role.claim_denied":
         if (role !== "master" || p.path !== "surface.create") return;
-        this.lastDenial = { at: this.d.now(), ev: { seat_blocked: p.seat_blocked, takeover_cancelled: p.takeover_cancelled, seat_human_recent: p.seat_human_recent } };
+        this.lastDenial = { at: this.d.now(), ev: { seat_blocked: p.seat_blocked, takeover_requested: p.takeover_requested, takeover_cancelled: p.takeover_cancelled, seat_human_recent: p.seat_human_recent } };
         return; // 그리기 변화 없음(다시 켜기 결과 판단이 읽는다)
       case "role.takeover":
       case "role.claimed":
@@ -380,11 +383,15 @@ export class ReviveBook {
       if (!auto) this.autoUsed = false; // 사람이 새로 누른 다시 켜기 = 새 차례
       // 누른 뒤 다시 받는다(3초 목록을 믿지 않음) — 판정·옛 좌석 행 모두 이 값으로
       const org = await this.d.invoke("org_status", { socket: null }).catch(() => undefined);
-      if (org !== undefined) this.observe(masterRowOf(org, this.d.working), org);
+      const fresh = org === undefined ? undefined : masterRowOf(org, this.d.working);
+      if (org !== undefined) this.observe(fresh, org);
       const sit = this.situation();
       const fromWakeFail = this.phase.kind === "wakefail"; // 깨우기 실패 뒤 다시 켜기 = 살아 있는 좌석 위로 start_master(승계·거절은 데몬 판정)
       if (sit.kind !== "down" && !fromWakeFail) {
-        this.setPhase({ kind: "rest" });
+        if (auto && sit.kind === "idle") this.setPhase({ kind: "unresponsive", sid: sit.sid, at: this.d.now() });
+        else if (auto && sit.kind === "ok" && fresh?.agent_alive === true)
+          this.setPhase({ kind: "recovered" }, 5_000, () => this.setPhase({ kind: "rest" }));
+        else this.setPhase({ kind: "rest" });
         return; // 이미 살아남(다른 길로 켜짐) — 아무것도 안 함
       }
       const before = this.master ? this.master.surface_id : null;
@@ -446,9 +453,19 @@ export class ReviveBook {
       }
       // 거절 — 그 다시 켜기의 사건(role.claim_denied)을 짧게 기다려 까닭을 본다
       const ev = await this.awaitDenial(t0);
-      const next = denialNext(ev, this.autoUsed);
+      // 기동을 기다리는 사이에도 좌석이 바뀐다. 거절은 성공·옛 창 정리의 근거가 아니다.
+      const latest = ev?.seat_blocked === "seat_not_claimable" ? await this.d.invoke("org_status", { socket: null }).catch(() => undefined) : org;
+      const row = masterRowOf(latest, this.d.working);
+      const holder = row === undefined ? this.master : row;
+      const next = denialNext(ev, this.autoUsed, holder?.agent_alive === true);
       if (next === "hold_human") this.setPhase({ kind: "hold_human" });
-      else if (next === "retry") {
+      else if (next === "unresponsive" && holder) {
+        this.setPhase({ kind: "unresponsive", sid: holder.surface_id, at: t0 });
+        if (row) {
+          this.observe(row, latest);
+          this.d.changed(); // 자동 차례에는 직전 행이 꺼짐일 수 있다. 새 행으로 바로 그린다.
+        }
+      } else if (next === "retry") {
         this.autoUsed = true;
         this.setPhase({ kind: "retry_wait", at: this.d.now() }, RETRY_DELAY_MS, () => {
           this.counts.autoRetry++;
@@ -489,19 +506,22 @@ export class ReviveBook {
   }
 
   toWork(): void {
+    const phase = this.phase;
     this.d.goView?.("work");
     const sit = this.situation();
     if (sit.kind === "login") this.d.focusSeat?.(sit.sid); // (BA1) 로그인 띠 = 그 마스터 창으로
+    else if (phase.kind === "unresponsive") this.d.focusSeat?.(phase.sid);
   }
 
   /** 관문 띠 「작업 화면에서 답하기」 — 전환 + 마스터 창 포커스 + 작업 화면 위 안내. */
   answerGate(): void {
     const sit = this.situation();
     if (sit.kind !== "gate") return;
+    const hint = gateWorkHint(this.master?.gate_pending); // (F30) 창 종류에 맞는 글
     this.d.workHint?.(null);
     this.d.goView?.("work");
     this.d.focusSeat?.(sit.sid);
-    this.d.workHint?.(GATE_WORK_HINT);
+    this.d.workHint?.(hint);
   }
 
   /** 띠를 닫음(restartfail·boot_degraded 확인). */

@@ -78,6 +78,25 @@ const good = (o: Partial<SurfaceRow> = {}): SurfaceRow =>
   });
 
 describe("pickLaunchedAgentSid", () => {
+  test("cx-cysr-ui3-1224 worker 요청만 데몬이 붙인 2 이상 번호 허용 · 나머지 증거 유지", () => {
+    const pickWorker = (rows: SurfaceRow[], role = "worker") => pickLaunchedAgentSid([1], 7, rows, role, "codex", 50);
+    const worker = good({ role: "worker-2" });
+    for (const role of ["worker", "worker-2", "worker-10", "worker-101"])
+      expect(pickWorker([good({ role })])).toBe(8);
+    for (const role of ["worker-0", "worker-1", "worker-02", "worker-2x", "worker--2", "worker-2-3", "worker-x"])
+      expect(pickWorker([good({ role })])).toBeNull();
+    for (const role of ["worker-3", "master", "cso", "reviewer-codex"]) {
+      expect(pickWorker([good({ role })], role)).toBe(8);
+      expect(pickWorker([worker], role)).toBeNull();
+      expect(pickWorker([good({ role: role + "-2" })], role)).toBeNull();
+    }
+    for (const patch of [{ created_by: 6 }, { agent_alive: null }, { agent_alive: false }, { agent: "claude" },
+      { exited: true }, { surface_id: 1 }, { surface_id: 7 }, { created_at: 49 }])
+      expect(pickWorker([{ ...worker, ...patch }])).toBeNull();
+    expect(pickWorker([worker, good({ surface_id: 9, role: "worker" })])).toBeNull();
+    expect(destinationCanReceive(worker, "worker-2", "codex")).toBe(true);
+    expect(destinationCanReceive(worker, "worker", "codex")).toBe(false); // 확정 뒤 역할 변경은 거부
+  });
   const pick = (after: SurfaceRow[], before: number[] = [1, 2]) =>
     pickLaunchedAgentSid(before, 7, after, "reviewer-codex", "codex", 50);
 

@@ -911,6 +911,7 @@ export class ChatCore {
     }
     const text = this.admitWithFiles(raw, isWin);
     if (text === null) return false;
+    this.s = { ...this.s, draft: "" }; // (1.1.25 · sweep-cysui-1224 F1) 초안은 입력칸으로 보낸 말만 비운다 — 「이 말 보내기」·빠른 답은 쓰던 글을 건드리지 않는다(accept 는 초안을 모름)
     void this.accept(text);
     return true;
   }
@@ -1048,7 +1049,7 @@ export class ChatCore {
     // (조각 3) 같은 글의 앞 말이 아직 끝나지 않았으면 이 말은 자동으로 보내지 않는다(사람이 같은 말을 다시 친 경우 · 불명 응답 뒤 다시 누름 포함).
     if (dupPending(this.s.msgs, text)) {
       const dup: Msg = { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: DUP, note: dupByUnsure(this.s.msgs, text) ? DUP_UNSURE_NOTE : DUP_NOTE, thread: [], replies: [] };
-      this.s = { ...this.s, draft: "", notice: null };
+      this.s = { ...this.s, notice: null };
       this.putMsgs([...this.s.msgs, dup]);
       return;
     }
@@ -1058,7 +1059,7 @@ export class ChatCore {
     const msg: Msg = behind
       ? { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: AFTER_PREV, note: "앞 말이 전해진 뒤 이어서 보낼게요 — 그대로 두시면 돼요.", thread: [], replies: [], ...this.holdBase() }
       : { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "sending", thread: [], replies: [], ...this.holdBase() };
-    this.s = { ...this.s, draft: "", notice: null };
+    this.s = { ...this.s, notice: null };
     this.putMsgs([...this.s.msgs, msg]);
     if (!behind) await this.deliver(msg.id);
     else if (!this.writing) await this.pump();
@@ -1413,7 +1414,7 @@ export class ChatCore {
         if (cur.step === "checking") this.scheduleReads();
       } else if (step === "held") {
         // 데몬 거부(바이트 0) — feed 대기 항목 없이 창만 떠 있을 수 있다(0.5 숫자 3 술어 차이) → 같은 말 재시도는 한동안 쉰다(3초마다 두드리지 않음 · 4군 ①).
-        this.patchMsg(id, { ...merged, step, sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 그 확인이 끝나면 보낼게요." });
+        this.patchMsg(id, { ...merged, step, sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 작업 화면에서 답해 주세요. 그 확인이 끝나면 보낼게요." });
         return;
       } else if (step === "failed") {
         this.patchMsg(id, { ...merged, step, code, note: `보내지 못했어요${code ? ` (${code})` : ""}.` });

@@ -74,6 +74,7 @@
 .cv-chip-x:hover { color: var(--cv-ink); background: var(--cv-line); }
 .cv-form .cv-chip-x:focus-visible { outline: 2px solid var(--cv-focus); outline-offset: 1px; }
 .cv-input { min-height: 30px; max-height: 8lh; field-sizing: content; overflow-y: auto; font-size: 20px; line-height: 1.5; padding: 0; border: 0; outline: none; resize: none; font-family: inherit; background: transparent; color: var(--cv-ink); }
+.cv-input::placeholder { color: var(--cv-sub); opacity: 1; } /* (1.1.25 · ui-voice-1224 묶음 1) 옅은 안내 글 대비(밝은 테마 2.35 → 7 이상) */
 .cv-form-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
 .cv-hint { font-size: 18px; color: var(--cv-sub); }
 .cv-send { flex: none; width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; display: grid; place-items: center; font-size: 22px; font-weight: 700; line-height: 1; border-radius: 50%; border: 0; background: var(--cv-accent); color: var(--cv-on-accent); cursor: pointer; } /* (1.1.20 F8) 글자 = 토큰(종전 #fff 고정 — 다크 #7ea2ff 위 2.47:1) */
@@ -101,17 +102,17 @@
 .cv-auto.auto-partial, .cv-auto.auto-slow, .cv-auto.auto-retrying { color: var(--cv-wait); }
 
 /* (cysr-ui-slice4) 확인 대기 띠 — 화면 맨 위 · 한 번에 하나 · 글자 18px 이상 · 누를 면 44px(§9-2) */
-.cv-band { border: 2px solid var(--cv-attn); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; background: #fff8f3; }
+.cv-band { border: 2px solid var(--cv-attn); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; background: color-mix(in srgb, var(--cv-attn) 6%, var(--cv-bg)); max-height: 45vh; overflow-y: auto; flex-shrink: 0; } /* (1.1.25 · sweep-cysui-1224 F12) 바탕이 테마를 따름(종전 밝은 색 고정 = 어두운 테마에서 대비 1.2) · (ui-voice-1224 묶음 3) 띠가 길면 띠 안에서 스크롤 — 입력칸을 화면 밖으로 밀지 않게 */
 .cv-band[hidden] { display: none; }
 .cvb-head { font-weight: 700; color: var(--cv-attn); font-size: 20px; }
 .cvb-item { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
-.cvb-text { font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cvb-item button, .cvb-nav button, .cv-answering button { min-height: 44px; min-width: 44px; padding: 0 16px; font-size: 18px; border-radius: 8px; border: 1px solid var(--cv-line); background: #fff; color: var(--cv-ink); cursor: pointer; align-self: flex-start; }
+.cvb-text { font-size: 18px; overflow-wrap: anywhere; } /* (ui-voice-1224 묶음 3) 물음은 자르지 않고 줄을 바꾼다 */
+.cvb-item button, .cvb-nav button, .cv-answering button { min-height: 44px; min-width: 44px; padding: 0 16px; font-size: 18px; border-radius: 8px; border: 1px solid var(--cv-line); background: var(--cv-bg); color: var(--cv-ink); cursor: pointer; align-self: flex-start; }
 .cvb-actions { display: flex; gap: 10px; }
 .cvb-allow { border-color: var(--cv-accent) !important; }
 .cvb-allow.cvb-dim { opacity: 0.45; cursor: not-allowed; }
 .cvb-detail { border-top: 1px solid var(--cv-line); padding-top: 8px; font-size: 18px; color: var(--cv-sub); }
-.cvb-cmd { white-space: pre-wrap; word-break: break-all; font-size: 18px; background: #f4f5f7; color: var(--cv-ink); padding: 8px; border-radius: 6px; max-height: 240px; overflow: auto; margin: 6px 0; }
+.cvb-cmd { white-space: pre-wrap; word-break: break-all; font-size: 18px; background: var(--cv-master); color: var(--cv-ink); padding: 8px; border-radius: 6px; max-height: 240px; overflow: auto; margin: 6px 0; }
 .cvb-trunc, .cvb-why { color: var(--cv-wait); }
 .cvb-nav { display: flex; align-items: center; gap: 10px; margin-top: 6px; font-size: 18px; color: var(--cv-sub); }
 .cvb-notice { margin-top: 6px; font-size: 18px; color: var(--cv-ink); }
@@ -160,7 +161,7 @@
 .wv-band[data-kind="draft"] { border-bottom-color: var(--cv-accent); background: #eef3ff; }
 .wv-band .wvb-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wv-band .wvb-act { min-height: 40px; padding: 0 14px; font-size: 18px; border-radius: 8px; border: 1px solid var(--cv-attn); background: #fff; color: #1c2330; cursor: pointer; flex: none; }
-.wv-band .wvb-note { font-size: 18px; color: var(--cv-err); flex: none; }
+.wv-band .wvb-note { font-size: 18px; color: #a61e2a; flex: none; } /* (1.1.25 · ui-voice-1224 묶음 1) 이 띠는 두 테마 모두 밝은 바탕 — 글자도 밝은 테마 값 고정 */
 .wv-band:not([hidden]) + #body-row { height: calc(100% - var(--topbar-h) - var(--wv-band-h)); }
 /* (s79 · S4-7) 사람이 물음 내리기 · 저절로 바뀌어 온 항목 표시 */
 .cvb-swapped { font-size: 18px; color: var(--cv-wait); }
@@ -190,7 +191,7 @@
 .cvr-who { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--cv-line); border-radius: 10px; background: var(--cv-bg); }
 .cvr-who.down { border-color: var(--cv-err); }
 .cvr-who.down .cvr-st { color: var(--cv-err); }
-.cvr-av { flex: 0 0 44px; height: 44px; border-radius: 50%; background: var(--cv-accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; }
+.cvr-av { flex: 0 0 44px; height: 44px; border-radius: 50%; background: var(--cv-accent); color: var(--cv-on-accent); display: flex; align-items: center; justify-content: center; font-weight: 700; }
 .cvr-st { color: var(--cv-sub); }
 .cvr-h { font-size: 18px; margin: 20px 0 8px; font-weight: 700; }
 .cvr-team { font-size: 18px; margin: 14px 0 6px; color: var(--cv-sub); font-weight: 600; }

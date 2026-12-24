@@ -185,7 +185,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     // (codex 3R #3·#4) 전출 중 작업공간 삭제 재검사 · 거두지 못한 새 좌석의 삭제 확정 뒤 재판정
     "wsGoneOrGoing", "dropSeatOfGoneWs", "whenWsDeleteSettled", "settleWsDelete", "noteDeptDaemonUp"];
   const prelude = ["paneKey", "closingPaneKeys", "closeConfirmOpen", "arrangeRolesBySocket",
-    "transfersInFlight", "groupDeleteArm", "TRANSFER_ACK_WAIT_SECS",
+    "transfersInFlight", "TRANSFER_ACK_WAIT_SECS",
     "wsDeleteWaiters", "deptDaemonStopped"].map(declaration).join("\n");
   const transpiler = new Bun.Transpiler({ loader: "ts" });
   const body = transpiler.transformSync(prelude + "\n" + names.map(fnText).join("\n"));
@@ -193,7 +193,6 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     ${names.join(", ")}, transfersInFlight, deptDaemonStopped,
     // ★1.1.11 편입: 원작자 isClosingSid 자리 = 우리 판 「닫는 중」 표식(closingPaneKeys · socket+SID 열쇠)이 남지 않았는가.
     isClosingSid: (sid, socket) => closingPaneKeys.has(paneKey(sid, socket)),
-    armGroup: id => { groupDeleteArm = id; },
     installHeader: () => { ${transpiler.transformSync(registration("header"))} },
     installWorkspace: () => { ${transpiler.transformSync(registration("workspace"))} }
   }; }`)(scope) as Any;
@@ -394,6 +393,44 @@ describe("S6 actual transfer and compensation", () => {
     expect(h.closeCalls().map(c => c.args)).toEqual([{ socket: SOURCE, surfaceId: 42 }]);
   });
 
+  test("cx-cysr-ui3-1224 worker-2 앞으로 인계 · 확인 파일과 배정 이름이 모두 맞을 때만 원본 종료", async () => {
+    const source = ws(1, SOURCE, [42]), dest = ws(2, DEST, [80]), h = harness([source, dest]);
+    let now = 1000, launched = false, ack = false, role = "worker-2";
+    h.scope.Date = { now: () => now };
+    h.scope.setTimeout = (fn: () => void, ms: number) => { now += ms; fn(); };
+    h.script((cmd, args) => {
+      if (cmd === "list_surfaces") {
+        const worker = { role: "worker", agent: "claude", agent_alive: true };
+        if (args.socket === SOURCE) return { surfaces: [{ ...worker, surface_id: 42, live_cwd: "/fixture" }] };
+        const old = { ...worker, surface_id: 80 };
+        const next = { ...worker, surface_id: 91, created_by: 90, role, created_at: 10 };
+        return { surfaces: launched ? [old, next] : [old] };
+      }
+      if (cmd === "send_input" && args.surfaceId === 90) launched = true;
+      if (cmd === "read_text_head" && args.path.endsWith(".received")) return ack ? "received" : "";
+    });
+    await h.api.transferCrossDept(42, source, dest);
+    const rec = h.api.transfersInFlight.get(key(42, SOURCE));
+    expect(rec?.role).toBe("worker-2");
+    expect(rec.state).toBe("awaiting-ack");
+    expect(h.closeCalls()).toEqual([]);
+    expect(h.toasts.at(-1)).toContain("worker-2");
+    ack = true;
+    role = "worker-3";
+    await h.api.transferCrossDept(42, source, dest);
+    expect(h.closeCalls()).toEqual([]);
+    role = "worker-2";
+    await h.api.transferCrossDept(42, source, dest);
+    h.noSetupFaults();
+    const sends = h.calls.filter(c => c.command === "send_input").map(c => c.args);
+    expect(sends.map(s => s.surfaceId)).toEqual([42, 90, 91]);
+    expect(sends[0].data).toContain(rec.handoffPath);
+    expect(sends[2].data).toBe(handoffInstruction("worker-2", rec.handoffPath));
+    expect(h.calls.filter(c => c.command === "read_text_head").slice(1).every(c => c.args.path === handoffAckPath(rec.handoffPath))).toBe(true);
+    expect(h.closeCalls().map(c => c.args)).toEqual([{ socket: SOURCE, surfaceId: 42 }]);
+    expect(h.toasts.at(-1)).toContain("worker-2");
+  });
+
   test("once launch was sent, a send failure never automatically kills the destination launcher", async () => {
     const source = ws(1, SOURCE, [42]); const dest = ws(2, DEST, []); const h = harness([source, dest]);
     h.scope.setTimeout = (callback: () => void, ms: number) => {
@@ -527,7 +564,7 @@ describe("S6 actual batch deletion and purge", () => {
   test("group partial refusal preserves failed member while independent successful member finishes", async () => {
     const bad = ws(1, SOURCE, [41, 42], 9); const good = ws(2, DEST, [80], 9);
     const spare = ws(3, "/fixture/spare/cys.sock", [99]); const h = harness([bad, good, spare]);
-    const rt = h.runtimes.get(key(42, SOURCE)); h.api.armGroup(9);
+    const rt = h.runtimes.get(key(42, SOURCE));
     h.script((cmd, args) => cmd === "close_surface" && args.surfaceId === 42 ? new Error(DENIED) : undefined);
     await h.api.confirmDeleteGroup({ id: 9, name: "group" }); h.noSetupFaults();
     expectRetained(h, bad, 42, rt);

@@ -174,10 +174,13 @@ export function emptySeatEvidence(m: MasterRow | null | undefined): boolean {
  *  데몬이 준비된 입력창을 보면 스스로 지운다(cysd gate_release). 30분 뒤 wire 는 gate_pending_stale 이고 원래 id 는 stale_of 에 있다 — 없으면(옛 데몬) 모름 = 아님. */
 export const GATE_INPUT_WAIT = "claude_input_not_ready"; // 옛 판(1.1.22·1.1.23) 표지 — 데몬은 세션 기록에 이어짐 증거가 있을 때만 푼다(master#b549bf50 B' · lib GATE_LEGACY_INPUT_NOT_READY_RELEASABLE)
 export const GATE_INPUT_WAIT_RESUMED = "claude_input_not_ready_resumed"; // 새 판 · 이어진 대화(codex 3R) · `_fresh`(새 대화)는 데몬이 안 풂 = 종전 문구
-export function gateIsInputWait(gp: unknown): boolean {
-  if (!gp || typeof gp !== "object") return false;
+function gateIdOf(gp: unknown): unknown {
+  if (!gp || typeof gp !== "object") return undefined;
   const g = gp as { gate?: unknown; stale_of?: unknown };
-  const id = g.gate === "gate_pending_stale" ? g.stale_of : g.gate;
+  return g.gate === "gate_pending_stale" ? g.stale_of : g.gate;
+}
+export function gateIsInputWait(gp: unknown): boolean {
+  const id = gateIdOf(gp);
   return id === GATE_INPUT_WAIT || id === GATE_INPUT_WAIT_RESUMED;
 }
 
@@ -231,16 +234,20 @@ export function restartPlan(sit: ReviveSit, old: MasterRow | null | undefined): 
 /** role.claim_denied 사건 칸(handlers.rs surface.create · 전부 의심). */
 export interface Denial {
   seat_blocked?: unknown;
+  takeover_requested?: unknown;
   takeover_cancelled?: unknown;
   seat_human_recent?: unknown;
 }
 
 /** 거절 뒤 다음 걸음(순수). 사건 없음 = 까닭 모름 → 자동 재시도 0(실패 안내 + 다시 누를 수 있음). */
-export function denialNext(ev: Denial | null, autoUsed: boolean): "hold_human" | "retry" | "fail" {
+export function denialNext(ev: Denial | null, autoUsed: boolean, alive = false): "hold_human" | "unresponsive" | "retry" | "fail" {
   if (!ev) return "fail";
   const human = ev.seat_human_recent === true || (typeof ev.takeover_cancelled === "string" && ev.takeover_cancelled.includes("사람 입력"));
   if (human) return "hold_human";
-  if (ev.seat_blocked === "seat_not_claimable" && !autoUsed) return "retry";
+  // 승계 요청은 생존 증거가 아니다. 빈자리 판정 불가(Unknown)도 같은 거절이다.
+  if (ev.seat_blocked !== "seat_not_claimable" || ev.takeover_requested === false) return "fail";
+  if (alive) return "unresponsive";
+  if (!autoUsed) return "retry";
   return "fail";
 }
 
@@ -312,6 +319,8 @@ export type RevivePhase =
   | { kind: "wakefail" }
   | { kind: "restarting"; at: number; before: number | null; beforeAlive: boolean }
   | { kind: "retry_wait"; at: number }
+  | { kind: "unresponsive"; sid: number; at: number }
+  | { kind: "recovered" }
   | { kind: "hold_human" }
   | { kind: "draft_block"; sid: number }
   | { kind: "restartfail"; why: string }
@@ -345,6 +354,12 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
       return { key: "restarting", tone: "err", title: "마스터를 다시 켜는 중이에요.", body: "30초쯤 걸려요.", buttons: ["restart"], locked: "restart", lockLabel: "켜는 중…" };
     case "retry_wait":
       return { key: "retry_wait", tone: "err", title: "꺼진 마스터 자리를 정리하는 중이에요.", body: "1분 뒤 저절로 한 번 더 켜 볼게요.", buttons: ["help"] };
+    case "unresponsive":
+      if (sit.kind !== "ok" && sit.kind !== "idle") break;
+      return { key: "unresponsive", tone: "err", title: "마스터 창은 켜져 있지만 답이 없어요.", body: "마스터 창에 질문이 떠 있으면 답해 주세요.", buttons: ["work"] };
+    case "recovered":
+      if (sit.kind !== "ok") break;
+      return { key: "recovered", tone: "wait", title: "마스터가 다시 켜졌어요.", body: "", buttons: [] };
     case "hold_human":
       return { key: "hold_human", tone: "err", title: "마스터 창에 방금 누가 글을 쓰고 있어 기다리고 있어요.", body: "쓰던 글을 지우지 않으려고 멈췄어요. 그 창을 다 쓰신 뒤 다시 눌러 주세요.", buttons: ["restart", "work"] };
     case "draft_block":
@@ -392,5 +407,14 @@ function stallBand(sit: { kind: "login"; sid: number; rule: string } | { kind: "
   return { key: "limited", tone: "wait", title: STALL_TEXT.limited.title, body, buttons: [] };
 }
 
-/** 작업 화면 관문 안내(§6-3 · 앱 문구 근거 main.rs start_master 관문 처방). */
+/** 작업 화면 관문 안내(§6-3 · 앱 문구 근거 main.rs start_master 관문 처방) — 폴더 신뢰·권한 창에만 맞는 글이다(gateWorkHint 가 고른다). */
 export const GATE_WORK_HINT = "마스터 창에서 답해 주세요. 아래 방향키를 한 번 누른 뒤 Enter — 「Yes, I trust this folder」·「Yes, I accept」를 고르세요. 「No, exit」에서는 Enter 를 누르지 마세요.";
+
+/** (1.1.25 · sweep-cysui-1224 F30) 그 밖의 창(테마 · 로그인 방식 · 코드 · 모름)의 안내 — 로그인 방식 창은 첫째 줄이 구독이고 **한 칸 아래가 쓴 만큼 돈 내는 API 계정**이라 「아래로 한 번」 을 말하지 않는다. */
+export const GATE_PICK_HINT = "마스터 창의 글을 읽고 골라 주세요. 로그인 방식을 물으면 첫째 줄 「Claude account」(구독)에서 그대로 Enter — 둘째 줄은 쓴 만큼 돈이 나가요. 「No, exit」에서는 Enter 를 누르지 마세요.";
+
+/** 지금 관문 표지에 맞는 안내. 표지는 처음 본 창에 찍히고 창은 이어서 바뀌므로(테마 → 로그인 → 코드 → 폴더 신뢰 → 권한), 로그인 창이 이미 지난 두 표지에서만 방향키를 말한다. */
+export function gateWorkHint(gp: unknown): string {
+  const id = gateIdOf(gp);
+  return id === "folder-trust" || id === "bypass-disclaimer" ? GATE_WORK_HINT : GATE_PICK_HINT;
+}

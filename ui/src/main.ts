@@ -312,7 +312,7 @@ import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
 import { bootViews, viewsIngest, workRuntimeWanted } from "./views/index"; // (cysr-ui-slice1) 「대화 화면 | 작업 화면」 공통층 입구 — 배선만 · (cysr-1116-s2) 사건 단일 입구 · 런타임 미룸 판정
-import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked } from "./viewkeys";
+import { seatShortcutBlocked, seatPaletteHidden, seatActionBlocked, strayCloseKey } from "./viewkeys";
 import { restartConfirmBody, workingSeatsOf, type WorkingSeat } from "./restartimpact";
 import { RESTART_PILL_ID, pillStart, pillOpen, pillTakesRestore, pillSet, pillWait, pillDone, pillFailed, pillEnded, pillView, pillText, restartResultText, type RestartPill, type PillKey, type PillWait } from "./restartpill"; // (cysr-1122-ui-main · E#9) ↻ 재시작 알림 한 장 // (cysr-1122-ui-main · E#6) ↻ 확인 창 「지금 작업 중 N자리」 // (cysr-1122-ui-main · E#1) 대화 화면에서 좌석 단축키 멈춤 판정
 import { stickToBottom } from "./views/judge/scroll"; // (cysr-1123-peek-d1) 보기 칸 맨 아래 붙음 = 대화 목록과 같은 48px 문턱
@@ -702,6 +702,10 @@ async function refreshNamedReporters() {
   }
 }
 
+/** (1.1.25 · sweep-cysui-1224 F20) 사용량 칸에 넘기는 계정 — 「계정 이메일 가림」 이 켜져 있으면 이름(이메일)을 가린 값으로. 머리줄·말풍선·행 말풍선이 모두 이 이름에서 나온다. */
+function shownAccounts(): AccountLike[] {
+  return accountsCache.map((a) => (a.label ? { ...a, label: ccAcctLabel(a.label) } : a));
+}
 function renderSidebarUsage(surfaces: SurfaceLike[]) {
   const host = document.getElementById("ws-usage");
   if (!host) return;
@@ -713,9 +717,10 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
   //   5h·7d와 같은 종류의 수이고, 같은 계정 블록 아래 붙어야 「누구의 한도인지」가 유지된다.
   //   ★filterDisplayRates는 **병합 뒤**에 건다(codex 행 비표시 — wsusage 주석의 덮개 논리).
   // (1.1.8 · X9 master#36f48cf7) Control Center 의 계정 「숨기기」는 이 패널에 걸지 않는다 — 사이드바 입력은 종전 그대로.
+  const accts = shownAccounts();
   const rates = filterDisplayRates(
     mergeRates(
-      [...accountRates(accountsCache, nowSecs), ...scopedRates(accountsCache, nowSecs)],
+      [...accountRates(accts, nowSecs), ...scopedRates(accts, nowSecs)],
       aggregateRates(surfaces, nowSecs),
     ),
   );
@@ -3227,6 +3232,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
 
   // WKWebView IME(한글 등 CJK) 조합 가드: 조합 중 keydown(keyCode 229/isComposing)을
   // xterm이 일반 키로 처리하면 자모가 분리 입력된다 — 조합 완성분만 onData로 흐르게 차단.
+  let ctrlCCopies = false; // (F31) 지금 누른 Ctrl+C 가 복사인가 — 새로 누를 때마다 다시 정한다
   term.attachCustomKeyEventHandler((e) => {
     if (peek) return false; // (TICKET=cysr-1119-s12 · K-2 ⑴) 보기 칸 = 키가 xterm 처리기 안까지 오지 않음(disableStdin 과 이중)
     if (e.isComposing || e.keyCode === 229) return false;
@@ -3234,6 +3240,15 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     // 브라우저 네이티브 paste 이벤트가 발화되고 아래 paste 리스너가 클립보드를 PTY로 보낸다.
     // (WebView2에서 xterm 기본 붙여넣기가 안 먹던 문제 — permission 불요의 clipboardData 경로.)
     if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) return false;
+    // (1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 있으면 복사(Windows Terminal 과 같은 관례), 없으면 종전대로 멈춤(\x03). 종전에는 늘 멈춤이라
+    //   복사하려다 AI 가 하던 일이 끊겼다. 자리(keyCode 67) = xterm 이 \x03 을 만드는 바로 그 조건(한글 자판 포함). 누르고 있는 동안의 되풀이는 삼킨다.
+    if (IS_WINDOWS && e.keyCode === 67 && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      if (e.type === "keydown" && !e.repeat) ctrlCCopies = copySeatSelection(term);
+      if (ctrlCCopies) {
+        e.preventDefault();
+        return false;
+      }
+    }
     // ★Shift+Enter = 줄바꿈(오너 요청 2026-07-12): Option/Alt+Enter가 보내는 것과 동일한
     // 바이트(ESC+CR)를 PTY로 전송 — claude 등 CLI가 meta-Enter로 해석해 프롬프트에 개행 삽입.
     // mac·Windows 공통(플랫폼 분기 불요). keydown에서만 전송하고 keypress/keyup은 흡수해 이중 전송 방지.
@@ -4027,7 +4042,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
       toast(
         "watchdog",
         "전출 불가",
-        `이 pane 은 앞선 전출이 다른 부서(surface:${prior?.destSid})에서 인수 확인 대기 중입니다 — 그쪽을 먼저 확인한 뒤 원본을 닫거나, 같은 부서로 다시 전출해 인수 확인을 재개하세요`,
+        `다른 부서의 ${prior?.role} 창(${prior?.destSid})에서 인계를 기다리고 있어요. 그 부서로 다시 옮기면 확인을 이어가요.`,
       );
       return;
     case "resume":
@@ -4184,6 +4199,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
         // 신뢰 관문에 걸려 각성하지 못한 좌석을 '완료'로 읽을 수 있다(codex 적대검증 blocking).
         stickyToast("transfer", "feed", "전출 진행 중", "새 노드 기동·좌석 확정 대기…");
         const readyBy = Date.now() + 60_000;
+        let assignedRole: string | null = null;
         while (Date.now() < readyBy) {
           await new Promise((res) => setTimeout(res, 3000));
           const rr = (await invoke("list_surfaces", { socket: destSock }).catch(() => null)) as {
@@ -4194,10 +4210,11 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           );
           if (picked != null) {
             agentSid = picked;
+            assignedRole = rr?.surfaces.find((s) => s.surface_id === picked)?.role ?? null;
             break;
           }
         }
-        if (agentSid == null) {
+        if (agentSid == null || !assignedRole) {
           // 확정 실패 = 목적지를 모른다. 여기서 원본을 닫으면 **아무도 받지 않는 인계**가 된다.
           // 실패 방향은 언제나 '전출 안 함'이다 — 아래 catch 의 보상 롤백으로 보낸다.
           throw new Error(
@@ -4211,7 +4228,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           await invoke("send_input", {
             socket: destSock,
             surfaceId: agentSid,
-            data: handoffInstruction(srcRole, handoffPath!),
+            data: handoffInstruction(assignedRole, handoffPath!),
             queued: true,
             // queued 는 배달자(Origin::Queue)가 별도로 기록하지만, 표식을 붙여 두면 경로가 바뀌어도
             // "UI 가 만든 문안"이라는 사실이 유지된다(누락 재발 방지 규칙: UI 조립 = 표식).
@@ -4230,7 +4247,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           destSid: agentSid,
           launcherSid: newSid,
           handoffPath: handoffPath!,
-          role: srcRole,
+          role: assignedRole,
           wantAgent,
           entryId: receipt.entryId,
           durable: receipt.durable,
@@ -4323,7 +4340,7 @@ async function awaitHandoffAck(
     "transfer",
     "feed",
     "전출 진행 중",
-    `인계 적재됨(항목 ${rec.entryId ?? "?"}${rec.durable === false ? " · 내구 미확정" : ""}) · 목적지 surface:${rec.destSid} 의 인수 확인 대기(최대 ${TRANSFER_ACK_WAIT_SECS}초)…`,
+    `${rec.role} 창에서 인계를 확인할 때까지 최대 ${TRANSFER_ACK_WAIT_SECS}초 기다려요. (창 ${rec.destSid} · 항목 ${rec.entryId ?? "?"}${rec.durable === false ? " · 저장 미확인" : ""})`,
   );
   // ★(0.14.31 · 성찰 확인 · major · 계획 C2) 보류·실패의 **단일 출구**.
   //
@@ -4340,7 +4357,7 @@ async function awaitHandoffAck(
     if (drop) transfersInFlight.delete(recKey);
     else transfersInFlight.set(recKey, { ...rec, state: "awaiting-ack" });
     render();
-    toast("watchdog", "전출 보류", `${note} — ${tail}`);
+    toast("watchdog", "전출 보류", `${rec.role} · ${note} — ${tail}`);
   };
   let verdict: CloseVerdict = { close: false, hold: "not-acked", gone: false, note: "관측 전" };
   try {
@@ -4403,7 +4420,7 @@ async function awaitHandoffAck(
     toast(
       "feed",
       "부서 전출 완료",
-      `→ ${wsLabel(destWs)} (surface:${rec.destSid}) · 런처 셸 surface:${rec.launcherSid} 는 남아 있습니다(기동 완료 후 닫으세요)`,
+      `${wsLabel(destWs)}의 ${rec.role} 창(${rec.destSid})으로 옮겼어요. 새 창이 준비되면 시작할 때 쓴 창(${rec.launcherSid})을 닫아 주세요.`,
     );
     return;
   }
@@ -4733,6 +4750,11 @@ function peekTick(): void {
     else if ((paneGen.get(st.key) ?? 0) !== st.gen) closePeek("gen");
   }
   for (const rt of panes.values()) if (rt.peek && peekState?.rt !== rt) rt.setPeek(false);
+}
+/** (1.1.25 · sweep-cysui-1224 F6) 작업 화면의 창으로 데려가는 단추 — 대화 화면이면 먼저 작업 화면으로 바꾼 뒤에 한다(숨은 화면의 창은 보이지도 포커스를 받지도 못한다). 작업 화면이면 종전 그대로. */
+function onWorkView(go: () => void): void {
+  if (viewsBoot?.registry.current !== "chat") return go();
+  void viewsBoot.registry.choose("work").then(go);
 }
 /** 「작업 화면에서 크게」(C-06) = 닫기 → 작업 화면 → 좌석 줄 누름과 같은 길 pickSeat(묶음 탭·넓게 보기를 바르게) · jumpToSurface 는 쓰지 않음. */
 function peekBig(sid: number): void {
@@ -5097,7 +5119,8 @@ function renderIdleWorkspace(ws: Workspace): HTMLElement {
       } else {
         const sid = await newSurface(null, ws.socket, T_NEW);
         if (wsGoneOrGoing(ws)) return void (await dropSeatOfGoneWs(ws, sid)); // (codex 2R #3 같은 모양 · race_gate R6) 기다리는 사이 이 작업공간이 지워졌다
-        ws.tree = { type: "pane", sid };
+        if (ws.tree) arrangeWs(ws, { add: [{ sid }] }); // (1.1.25 · sweep-cysui-1224 F5) 여는 사이 붙은 창(마스터 등)을 덮지 않고 곁에 놓는다
+        else ws.tree = { type: "pane", sid };
         render();
         if (ws === current()) setFocus(sid); // 그사이 다른 작업공간으로 옮겼으면 그 화면 포커스를 빼앗지 않는다
       }
@@ -5338,7 +5361,7 @@ async function actionEqualize() {
   const ws = current();
   if (!ws?.tree) return;
   const all = collectSids(ws.tree);
-  const live = all.filter((sid) => panes.has(paneKey(sid, ws.socket))); // 죽은/placeholder 노드 제외 (F4 복합키)
+  const live = all.filter((sid) => seatAttached(sid, ws.socket)); // 죽은/placeholder 노드 제외 (F4 복합키) · (1.1.25 · sweep-cysui-1224 F4) 아직 화면을 안 만든 산 좌석은 남긴다
   if (live.length < 2) return; // 0~1개는 정렬할 대상이 없음
   // ★B16 — 배치가 역할을 본다(오너 확정 2026-09-19). 조회가 실패하면 역할을 모르는 것이지 역할이 없는 것이 아니다 —
   //   (v116-auto-equalize) 종전엔 가로 균등으로 폴백했고, 이제는 마지막으로 본 역할 표(3초 틱이 채운다)를 쓴다.
@@ -6294,27 +6317,13 @@ function restorePaneFocusAfterRename(): void {
   }, 0);
 }
 
-// 06: 그룹 삭제(파괴적) — WKWebView confirm() 무동작이라 2-click 확인 패턴(ws close 차용).
+// 06: 그룹 삭제(파괴적) — 확인 창으로 한 번 묻는다. (1.1.25 · sweep-cysui-1224 F2) 종전 2-click 은 둘째 항목이 화면 왼쪽 위 구석에 떠 안 보였고, 다시 누르면 묻지 않고 지웠다.
 // 멤버 ws 각각에 기존 close 로직(close_surface + 부서면 stop_dept_daemon_by_socket) 재사용 → 부서 teardown 정합 유지.
-let groupDeleteArm: number | null = null;
 async function confirmDeleteGroup(g: GroupMeta) {
-  if (groupDeleteArm !== g.id) {
-    groupDeleteArm = g.id;
-    setTimeout(() => {
-      if (groupDeleteArm === g.id) groupDeleteArm = null;
-    }, 2500);
-    // 재실행 안내 — 그룹 메뉴를 다시 띄워 '정말 삭제' 항목을 노출.
-    const m = document.getElementById("ctx-menu");
-    const r = m?.getBoundingClientRect();
-    showCtxMenu(r?.left ?? 0, r?.top ?? 0, [
-      {
-        label: "정말 삭제(워크스페이스 전부 닫기)",
-        action: () => confirmDeleteGroup(g),
-      },
-    ]);
-    return;
-  }
-  groupDeleteArm = null;
+  const inGroup = workspaces.filter((w) => w.groupId === g.id);
+  const depts = inGroup.filter((w) => w.socket).length; // 부서 탭 하나를 지울 때의 창과 같은 사실을 말한다
+  const forever = depts ? `\n\n이 가운데 부서 ${depts}개는 완전히 삭제되어, 앱을 다시 켜도 돌아오지 않습니다.` : "";
+  if (!(await confirmModal("그룹을 삭제할까요?", `「${g.name}」 그룹의 작업공간 ${inGroup.length}개를 모두 닫습니다. 그 안의 창에서 하던 일도 끝납니다.${forever}`, "삭제"))) return;
   const members = workspaces.filter((w) => w.groupId === g.id);
   const memberSockets = new Map(members.map((ws) => [ws, ws.socket]));
   // ★I2(2026-09-17 13라운드 · opus 11R minor m1): 탭 닫기와 **동형** — '삭제 중'은 확인 직후에
@@ -6884,6 +6893,7 @@ function openThemePopover(anchor: HTMLElement) {
   const redactRow = document.createElement("label"); redactRow.className = "theme-pop-row"; redactRow.textContent = "계정 이메일 가림(스크린샷 공유용)";
   const rdCb = document.createElement("input"); rdCb.type = "checkbox"; rdCb.checked = ccAcctRedact;
   rdCb.addEventListener("change", () => setAcctRedact(rdCb.checked)); redactRow.appendChild(rdCb);
+  rdCb.addEventListener("change", () => renderAcctList()); // (1.1.25 · sweep-cysui-1224 F20) 이 창의 계정 줄도 바로 가린다(위 저장 다음에 돈다)
   // 계정 숨기기 — Control Center 계정 줄의 「숨기기」와 같은 함수·같은 저장(cys-usage-hidden · 상한 USAGE_HIDDEN_MAX 그대로).
   const acctList = document.createElement("div");
   acctList.className = "sp-acct-list";
@@ -7824,6 +7834,19 @@ function copyPath(s: string) {
   } else fallback();
 }
 
+/** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사한다 — 반환 = 복사로 다뤘는가(거짓 = 고른 글 없음 → 멈춤).
+ *  고른 표시는 결과를 기다리지 않고 **바로** 푼다: 클립보드가 거절하거나 답이 없어도 다음 Ctrl+C 는 멈춤이어야 한다(독립 검증 큼 1).
+ *  글자 없는 곳을 끈 것은 고른 글이 아니다 — hasSelection() 은 참이지만 복사하면 클립보드의 다른 글을 빈 글로 덮는다(큼 2). */
+function copySeatSelection(term: Terminal): boolean {
+  const text = term.getSelection();
+  if (text.trim() === "") return false;
+  term.clearSelection();
+  const fail = () => toast("watchdog", "복사하지 못했습니다", "글을 다시 골라 Ctrl+C 를 눌러 주세요. 고르지 않고 누르면 하던 일을 멈춥니다.");
+  if (!navigator.clipboard?.writeText) fail();
+  else navigator.clipboard.writeText(text).catch(fail);
+  return true;
+}
+
 // F3: 파일 트리 컨텍스트 메뉴 — 확장 가능 항목 배열(도메인 액션 추가 = 원소 추가).
 // 삽입 대상 pane을 라벨에 명시해 오배달 인지를 차단한다(현재 ws의 pane 나열).
 function ftContextMenu(e: MouseEvent, full: string, isDir: boolean) {
@@ -8090,7 +8113,7 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
     go.title = here
       ? "이미 이 부서 워크스페이스입니다 — 패널을 닫아 pane 을 봅니다(승인은 그 pane 에서 직접)."
       : "해당 워크스페이스로 전환합니다 — 승인은 그 pane 에서 직접 처리하세요.";
-    go.addEventListener("click", () => {
+    go.addEventListener("click", () => onWorkView(() => {
       // 전환에 성공하면 패널을 닫아 그 부서 pane 이 바로 보이게 한다(목록은 기본 데몬 것이라
       // 열어 둬도 내용이 바뀌지 않는다 — 열린 채면 '이동했는데 화면이 그대로'로 읽힌다).
       switch (switchToWorkspaceBySocket(r.socket)) {
@@ -8108,7 +8131,7 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
           toast("feed", "이동 불가", `${r.label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
           break;
       }
-    });
+    }));
     row.append(title, meta, go);
     box.appendChild(row);
   }
@@ -8117,22 +8140,24 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
 
 // ★0.14.44 C2 「그 화면으로 이동」 — 부서 워크스페이스로 바꾸고 그 좌석을 띄워 잠깐 강조한다(기존 inject-flash 재사용). 이미 닫힌 탭이면 사실대로 알린다.
 function jumpToDeptSurface(socket: string, sid: number | null, label: string) {
-  const out = switchToWorkspaceBySocket(socket);
-  if (out === "missing") {
-    toast("feed", "이동 불가", `${label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
-    return;
-  }
-  if (out === "pending") {
-    toast("feed", "부서 데몬 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
-  } else if (sid != null) {
-    jumpToSurface(sid, socket);
-    const rt = panes.get(paneKey(sid, socket));
-    if (rt) {
-      rt.el.classList.add("inject-flash");
-      setTimeout(() => rt.el.classList.remove("inject-flash"), 700);
+  onWorkView(() => {
+    const out = switchToWorkspaceBySocket(socket);
+    if (out === "missing") {
+      toast("feed", "이동 불가", `${label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
+      return;
     }
-  }
-  setCcOpen(false); // CC 패널이 pane 을 가리므로 닫는다
+    if (out === "pending") {
+      toast("feed", "부서 데몬 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
+    } else if (sid != null) {
+      jumpToSurface(sid, socket);
+      const rt = panes.get(paneKey(sid, socket));
+      if (rt) {
+        rt.el.classList.add("inject-flash");
+        setTimeout(() => rt.el.classList.remove("inject-flash"), 700);
+      }
+    }
+    setCcOpen(false); // CC 패널이 pane 을 가리므로 닫는다
+  });
 }
 
 // ★0.14.44 C3 「정보성 알림 N건 모두 확인」 — 정보성 종류 ∧ 기다리는 연결 없음 ∧ 데몬이 올린 것 아님 만(판정 = feedclass.ts isBulkConfirmable). 소켓별 · 한 번에 최대 BULK_CONFIRM_MAX.
@@ -8206,11 +8231,17 @@ async function refreshFeed() {
   const legacyMode = sections === null;
   const r = sections
     ? { items: sections[0].items }
-    : ((await invoke("feed_list", { status: null }).catch(() => null)) as { items: FeedItem[] } | null);
+    : ((await rpcT(invoke("feed_list", { status: null }), 2_000).catch(() => null)) as { items: FeedItem[] } | null); // (F13) 답 없는 데몬 = 못 받음 · 앞 조회 2초 + 2초 < 5초 갱신(넘기면 아래 안내가 늘 새 갱신에 밀려 안 적힌다)
   if (!r) {
     // (1.1.25 ㉮ · codex ①) 본부 목록까지 못 받음 — 앞서 그린 「비상이 없습니다」 를 그대로 두지 않는다(그려 둔 요청은 남긴다).
     if (feedOnlyEmergency() && ccOpen && ccTab === "feed" && myGen === feedRefreshGen) {
-      const e = document.getElementById("cc-feed-items")?.querySelector(".cc-empty");
+      const box = document.getElementById("cc-feed-items");
+      let e = box?.querySelector(".cc-empty");
+      if (box && !e && box.childElementCount === 0) {
+        e = document.createElement("div"); // (1.1.25 · sweep-cysui-1224 F13) 처음 연 창 = 고쳐 쓸 줄이 아직 없다 — 텅 빈 채 두면 「비상 없음」 으로 읽힌다
+        e.className = "cc-empty";
+        box.appendChild(e);
+      }
       if (e) e.textContent = emptyFeedText(true, false);
     }
     return;
@@ -8427,8 +8458,10 @@ async function refreshFeed() {
             return;
           }
           // 본부 항목 — socket 미지정 = 기본 데몬 ws(종전).
-          jumpToSurface(target);
-          setCcOpen(false); // CC 패널이 pane을 가리므로 닫는다 — 프롬프트를 바로 보고 답하게.
+          onWorkView(() => {
+            jumpToSurface(target);
+            setCcOpen(false); // CC 패널이 pane을 가리므로 닫는다 — 프롬프트를 바로 보고 답하게.
+          });
         });
       }
       const dismiss = document.createElement("button");
@@ -9128,10 +9161,7 @@ function jumpToSurface(sid: number, socket?: string) {
   const wsIdx = workspaces.findIndex(
     (w) => (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid),
   );
-  if (wsIdx >= 0 && wsIdx !== activeWs) {
-    activeWs = wsIdx;
-    render();
-  }
+  if (wsIdx >= 0) return gotoSeat(workspaces[wsIdx], sid); // (1.1.25 · sweep-cysui-1224 F8) 묶음 탭 뒤에 숨은 좌석이면 그 탭도 연다(상황판 이동과 같은 함수)
   setFocus(sid); // 현재 활성 ws의 pane만 잡으므로 전환 후 호출
 }
 
@@ -9257,7 +9287,7 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
   const sock = current()?.socket; // undefined=기본 데몬
   let org: { surfaces?: OrgSurface[]; feed?: { pending: number } } = {};
   try {
-    org = (await invoke("org_status", { socket: sock ?? null })) as { surfaces?: OrgSurface[]; feed?: { pending: number } };
+    org = (await rpcT(invoke("org_status", { socket: sock ?? null }), T_PALETTE)) as { surfaces?: OrgSurface[]; feed?: { pending: number } };
   } catch {
     /* 데몬 미응답시 노드행 생략 — 빌트인 액션은 항상 표시 */
   }
@@ -9342,7 +9372,7 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
   // ★W4-B(결함 7): cycle-verify 도 제외한다 — 판정자는 지정 검증자 pane 뿐이고, GUI/팔레트
   //   Allow 는 영수증(resolver) 없는 소모가 되어 cycle 을 안전 중단시킨다(기만 버튼 동일 계급 —
   //   근거는 feedclass.ts 주석). "standard" 만 승인 가능하다.
-  const feedPending = ((await invoke("feed_list", { status: "pending" }).catch(() => null)) as
+  const feedPending = ((await rpcT(invoke("feed_list", { status: "pending" }), T_PALETTE).catch(() => null)) as
     | { items: FeedItem[] }
     | null)?.items ?? [];
   // feed.list 는 삽입순(handlers.rs items.iter()) → [0] = 가장 오래된.
@@ -9457,11 +9487,18 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
 }
 
 let paletteOpen = false;
+const T_PALETTE = winScaled(2_000); // (1.1.25 · sweep-cysui-1224 F14) 넘기면: 그 데몬의 항목만 빠진 채 ⌘K 창이 뜬다 — 답 없는 데몬이 창과 뒤의 단축키를 모두 막지 않게
 // 팔레트 모달 렌더 + 키보드. 패턴=showCtxMenu(window capture + 닫을 때 removeEventListener) + confirmModal 합성.
 async function openPalette() {
   if (paletteOpen) return;
   paletteOpen = true;
-  const all = await buildPaletteItems(); // 데몬 1콜
+  let all: PaletteItem[];
+  try {
+    all = await buildPaletteItems(); // 데몬 1콜
+  } catch (e) {
+    paletteOpen = false; // (F14) 실패해도 단축키를 돌려준다
+    throw e;
+  }
   let filtered = filterPalette(all, "");
   let sel = 0;
 
@@ -10528,9 +10565,11 @@ function onDaemonEvent(event: Record<string, unknown>) {
   const sid = event.surface_id;
   // ★(v116-ui-close-r2 · D4 #8) 경보 문구 = alertcopy.ts(「N번 <역할 이름> 창」 · 역할 코드·surface:N·내부 지침 문구 0 · 세기 그대로).
   // (Fable MINOR-3) 부서 데몬 이벤트면 부서 이름을 싣는다(본부·부서 창 번호 겹침) — 기본 데몬은 「본부」를 붙이지 않는다.
-  const evSock = event.socket_slug ? socketForSlug.get(String(event.socket_slug)) : undefined;
+  // (1.1.25 · sweep-cysui-1224 F7) 앱을 켤 때 이미 살아 있던 부서는 식별표 표에 없다 — 종료 소식과 같은 풀이(eventSock)를 쓴다. 못 풀면 종전대로 이름 없이.
+  const evRes = eventSock(event.socket_slug, socketForSlug, defaultSocketSlug, event.source_socket, workspaces.map((w) => w.socket));
+  const evSock = evRes.ok ? evRes.socket : undefined;
   // (codex 1.1.25 1R 5절) 비상 목록의 사건을 적을 장부 = 그 사건을 낸 데몬의 것. 본부 식별표를 아직 못 받았으면 본부와 부서를 가를 수 없다 → null.
-  const evWatch = defaultSocketSlug === null ? null : watchOfEvent(eventSock(event.socket_slug, socketForSlug, defaultSocketSlug, event.source_socket, workspaces.map((w) => w.socket)), event.source_socket, masterWatch, deptWatchOf);
+  const evWatch = defaultSocketSlug === null ? null : watchOfEvent(evRes, event.source_socket, masterWatch, deptWatchOf);
   // (v116-num) 알림의 번호 = 창 머리와 같은 보이는 번호(그 이벤트를 낸 데몬의 번호표로 푼다).
   const shown = (n: number | null) => visibleNo(n, (id) => displayNoByKey.get(paneKey(id, evSock)));
   if (name === "health.alert" && typeof sid === "number" && AUTH_RULES.includes(String(payload.rule))) seatLoginAt.set(paneKey(sid, evSock), performance.now()); // (BA1)
@@ -10584,6 +10623,9 @@ function onDaemonEvent(event: Record<string, unknown>) {
     (evWatch ?? masterWatch).onStalled(payload.request_id); // (1.1.25 ㉮) 방치된 이 요청은 비상 — 아래에서 여는 창에 보인다
     openFeed("approval.stalled");
     refreshFeed();
+    // (1.1.25 · sweep-cysui-1224 F6) 저절로 연 패널이 쓰던 대화 입력칸을 덮는다 — 보이지 않는 칸의 Enter 가 마스터에게 나가지 않게 자판을 뗀다(쓰던 글은 그대로 남는다).
+    const typing = document.activeElement as HTMLElement | null;
+    if (typing && document.getElementById("view-host")?.contains(typing)) typing.blur();
     refreshSidebarStatus();
     return;
   }
@@ -10655,8 +10697,8 @@ function onDaemonEvent(event: Record<string, unknown>) {
     // 캡처하고 한 태스크 양보 뒤 비교해, 그 사이(딜리버리 스큐 창) 새 앱의 명시 DECSET/alt
     // 전이가 관측됐으면 장부 소거를 생략(새 앱 상태 보호)하고 상수 소등 주입만 멱등 수행한다.
     // 관측 카운터는 필터의 세대 번호(trackfilter.generation)로 구현돼 있다.
-    const exSock = event.socket_slug ? socketForSlug.get(String(event.socket_slug)) : undefined;
-    if (exSock && sid != null) {
+    const exSock = evSock; // (1.1.25 · sweep-cysui-1224 F7) 위와 같은 풀이 — 본부(undefined)와 시작 때 살아 있던 부서도 푼다
+    if (event.socket_slug && evRes.ok && sid != null) {
       const rt = panes.get(paneKey(Number(sid), exSock));
       if (rt) {
         const gen = rt.trackFilter.generation();
@@ -12140,6 +12182,8 @@ document.getElementById("btn-cc-trash-preview")?.addEventListener("click", () =>
 function setAcctRedact(on: boolean) {
   ccAcctRedact = on;
   localStorage.setItem("cys-cc-acct-redact", ccAcctRedact ? "1" : "0");
+  lastUsageSig = ""; // (F20) 계정이 하나면 서명에 이름이 없다 — 말풍선의 이메일까지 지금 다시 짓는다
+  renderSidebarUsage([...lastSurfacesBySocket.values()].flat());
   renderWsTabs();
 }
 document.getElementById("btn-restart-daemon")!.addEventListener("click", () => void manualRestartAllDaemons());
@@ -12418,6 +12462,9 @@ async function openFeedbackModal() {
   fileInput.addEventListener("change", async () => {
     const files = Array.from(fileInput.files ?? []);
     fileInput.value = "";
+    // (1.1.25 · sweep-cysui-1224 F10) 붙이는 동안 「보내기」 를 끈다 — 다 붙기 전에 보내면 그 파일이 빠진 채 「보냈습니다」 가 나왔다. 「취소」 는 살려 둔다.
+    const pick = q<HTMLButtonElement>(".fb-pick");
+    yes.disabled = pick.disabled = true;
     for (const f of files) {
       const kind = attachmentKind(f.name);
       if (!kind) {
@@ -12443,6 +12490,7 @@ async function openFeedbackModal() {
       }
       renderFiles();
     }
+    yes.disabled = pick.disabled = busy;
   });
   no.addEventListener("click", () => {
     if (!busy) close(true);
@@ -12630,6 +12678,10 @@ deptBtn?.addEventListener("click", async () => {
   showCtxMenu(r.left, r.bottom, items);
 });
 
+// (1.1.25 · sweep-cysui-1224 F9) 아래 처리기가 그냥 돌아가는 때(위에 뜬 창 · 한글 조합 중)의 ⌘W 가 앱 창을 통째로 닫지 않게
+window.addEventListener("keydown", (e) => {
+  if (strayCloseKey(e, peekOpen() || paletteOpen || document.querySelector(".modal-overlay") !== null)) e.preventDefault();
+});
 window.addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return; // IME 조합 중 무시
   // (TICKET=cysr-1119-s12 · K-2 ⑸) 보기 칸이 열린 동안 전역 단축키(⌘W·⌘D·⌘T·⌘±·⌘0 …)가 뒤의 좌석을 건드리지 않는다 · Esc = 보기 칸 닫기

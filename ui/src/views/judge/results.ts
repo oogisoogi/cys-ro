@@ -279,7 +279,10 @@ export function addCandidates(list: readonly Result[], cands: readonly Candidate
   for (const c of cands) {
     const i = out.findIndex((r) => r.id === c.path);
     if (i >= 0) {
-      if (c.source === "skill" && out[i].source !== "skill") out[i] = { ...out[i], source: "skill", runId: c.runId };
+      const r = out[i];
+      if (c.source === "skill" && r.source !== "skill") out[i] = { ...r, source: "skill", runId: c.runId };
+      else if (c.source === "reply" && c.uuid && c.uuid !== r.uuid && !r.hidden && r.exists === false)
+        out[i] = { ...r, uuid: c.uuid, exists: null, missingAt: null };
       continue;
     }
     out.unshift({ id: c.path, path: c.path, name: baseName(c.path), source: c.source, at: now, uuid: c.uuid, runId: c.runId, seen: false, exists: null, isDir: c.source === "skill" ? true : null, hidden: false, missingAt: null });
@@ -308,9 +311,9 @@ export function listErrorIsMissing(err: string): boolean {
   return /No such file or directory|os error 2\b|os error 3\b|cannot find the (file|path)/i.test(err);
 }
 
-/** 화면에 보일 결과 — 스킬 결과 = 늘 · 답 속 경로 = 실재 확정만(답이 설명으로 쓴 경로는 카드 0). */
+/** 스킬 결과와 이미 본 카드는 재확인 중에도 보인다. 처음 보는 답 속 경로는 실재 확정만. */
 export function visibleResults(list: readonly Result[]): Result[] {
-  return list.filter((r) => !r.hidden && (r.source === "skill" || r.exists === true || (r.seen && r.exists === false)));
+  return list.filter((r) => !r.hidden && (r.source === "skill" || r.exists === true || r.seen));
 }
 
 /** (OB-O4) 「치우기」 — 그 카드만 숨김(목록에서만 · 파일 무변경). */

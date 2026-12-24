@@ -78,6 +78,7 @@ class Env {
   hints: Array<string | null> = [];
   helps = 0;
   changes = 0;
+  painted?: string;
   nextSid = 100;
   /** start_master 의 n 번째 호출을 어떻게 할지 · 기본 = 새 마스터 좌석(옛 마스터 역할 회수) */
   startPlan: StartPlan = async (_n, env) => env.spawnMaster();
@@ -108,7 +109,7 @@ class Env {
       focusSeat: (sid) => void this.focused.push(sid),
       workHint: (t) => void this.hints.push(t),
       openHelp: () => void this.helps++,
-      changed: () => void this.changes++,
+      changed: () => { this.changes++; this.painted = this.band()?.key; },
       accounts: () => this.accounts,
     };
     this.book = new ReviveBook(d);
@@ -496,6 +497,70 @@ describe("다시 켜기 — 거절·자동 재시도·잠금(4군 ①)", () => {
     base(e);
     e.rows[0].agent_alive = false;
   };
+  const denied: StartPlan = async (_, e) => {
+    e.emit("role.claim_denied", null, { role: "master", path: "surface.create", seat_blocked: "seat_not_claimable", takeover_requested: true });
+    throw DENIED_ERR;
+  };
+  it("cx-cysr-ui3-1224 깨워도 답 없는 산 마스터 → 그 창 보기 · 답하거나 꺼지면 걷음", async () => {
+    for (const alive of [true, false]) {
+      const e = new Env(base);
+      e.rows[0].idle_secs = 900;
+      e.observe();
+      e.emit("master.idle", 5, {});
+      await e.book.wake();
+      await e.advance(WAKE_TIMEOUT_MS);
+      e.startPlan = denied;
+      await e.book.restart();
+      expect(e.band()?.buttons).toEqual(["work"]);
+      e.book.toWork();
+      expect([e.views, e.focused]).toEqual([["work"], [5]]);
+      await e.advance(RETRY_DELAY_MS);
+      e.observe();
+      expect(e.band()?.key).toBe("unresponsive");
+      expect(e.book.counts.autoRetry + e.book.counts.close).toBe(0);
+      e.rows[0].agent_alive = alive;
+      if (alive) e.rows[0].idle_secs = 0;
+      e.observe();
+      expect(e.band()?.key).toBe(alive ? undefined : "down_agent");
+    }
+  });
+  it("cx-cysr-ui3-1224 누른 뒤 좌석 조회가 실패해도 꺼진 마스터는 켠다(본부가 답하지 않을 때의 길)", async () => {
+    const e = new Env(dead);
+    e.observe();
+    e.org = () => { throw new Error("no answer"); };
+    await e.book.restart();
+    expect(e.starts).toBe(1);
+  });
+  it("cx-cysr-ui3-1224 자동 차례 직전 살아남 → 다시 켜지 않고 알림", async () => {
+    const e = new Env(dead);
+    e.startPlan = denied;
+    e.observe();
+    await e.book.restart();
+    e.rows[0].agent_alive = true;
+    await e.advance(RETRY_DELAY_MS);
+    expect(e.starts).toBe(1);
+    expect(e.band()?.key).toBe("recovered");
+    await e.advance(10_000);
+    expect(e.band()).toBe(null);
+  });
+  it("cx-cysr-ui3-1224 자동 차례에 살아 있는 자리로 거절 → 그 창 보기", async () => {
+    const e = new Env(dead);
+    e.startPlan = async (n, env) => {
+      if (n === 2) env.rows[0].agent_alive = true;
+      return denied(n, env);
+    };
+    e.observe();
+    await e.book.restart();
+    await e.advance(RETRY_DELAY_MS);
+    expect(e.starts).toBe(2);
+    expect(e.painted).toBe("unresponsive");
+    expect(e.band()?.buttons).toEqual(["work"]);
+    e.observe();
+    expect(e.band()?.key).toBe("unresponsive");
+    e.rows[0].working = true;
+    e.observe();
+    expect(e.band()).toBe(null);
+  });
   it("거절 3회 주입(seat_not_claimable) → 자동 재시도 ≤ 1 · 그 뒤 실패 안내 · 30분 지나도 start_master 2", async () => {
     const e = new Env(dead);
     e.startPlan = async (_n, env) => {
@@ -1119,5 +1184,23 @@ describe("BA1 멈춘 까닭 — 장부(대역 데몬 · org.status usage · heal
     e.emit("health.alert", 5, { rule: "login_required" });
     await e.book.restart();
     expect(e.count("start_master")).toBe(0);
+  });
+});
+
+describe("(1.1.25 · sweep-cysui-1224 F30) 관문 안내 — 로그인 방식 창에서 돈 내는 계정을 고르게 하지 않는다", () => {
+  const hintFor = (gate_pending: unknown): string | null | undefined => {
+    const e = new Env((x) => void x.spawnMaster({ agent_alive: null, agent_seen: false, gate_pending } as Partial<MasterRow>));
+    e.observe();
+    e.book.answerGate();
+    return e.hints.at(-1);
+  };
+  it("로그인 방식 · 그 앞 창(테마) · 모르는 표지 · 낡은 표지 = 「아래 방향키」 없음 · 첫째 줄(구독)을 말함", () => {
+    for (const g of [{ gate: "login-method" }, { gate: "theme" }, { gate: "oauth-code" }, { gate: "unknown-modal" }, { gate: "gate_pending_stale" }, { gate: "gate_pending_stale", stale_of: "login-method" }, true]) {
+      const t = hintFor(g) ?? "";
+      expect({ g, 방향키: t.includes("방향키"), 구독: t.includes("첫째 줄 「Claude account」(구독)"), 종료_경고: t.includes("No, exit") }).toEqual({ g, 방향키: false, 구독: true, 종료_경고: true });
+    }
+  });
+  it("폴더 신뢰 · 권한 창 = 종전 글 그대로", () => {
+    for (const g of [{ gate: "folder-trust" }, { gate: "bypass-disclaimer" }, { gate: "gate_pending_stale", stale_of: "folder-trust" }]) expect(hintFor(g)).toContain("아래 방향키를 한 번 누른 뒤 Enter");
   });
 });

@@ -6268,8 +6268,7 @@ fn pack_is_complete(dir: &Path) -> bool {
 
 /// 일반 파일만 바이트로 읽는다 — `read_pack_text_bounded` 와 같은 형태: `O_NONBLOCK` 로 열어 핸들의 stat 을 본다. 쓰는 쪽 없는 FIFO 도,
 /// 검사 뒤 FIFO 로 바뀐 경우도 멈추지 않는다.
-fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+fn open_regular_nonblocking(p: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -6277,10 +6276,16 @@ fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let mut f = opts.open(p)?;
+    let f = opts.open(p)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "비정규 파일(FIFO·소켓·장치 등)은 읽지 않는다"));
     }
+    Ok(f)
+}
+
+fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = open_regular_nonblocking(p)?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -6430,6 +6435,29 @@ pub fn verify_staging(staging: &Path, items: &[(&str, &str)]) -> Result<(), Stri
     }
 }
 
+/// TICKET=cx-cysr-fix-l1-1225 — 빈 폴더·실행 권한 복구도 변경이다. 커지는 로그는 처음 잰 길이까지만 비교한다.
+fn same_staged_pack(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (x, y) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if x.is_dir() && y.is_dir() {
+        let names = |p: &Path| std::fs::read_dir(p)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<std::collections::BTreeSet<_>>>();
+        let entries = names(a)?;
+        if entries != names(b)? { return Ok(false); }
+        for name in entries { if !same_staged_pack(&a.join(&name), &b.join(&name))? { return Ok(false); } }
+        return Ok(true);
+    }
+    if !x.is_file() || !y.is_file() || x.len() != y.len() || file_mode_of(&x) != file_mode_of(&y) { return Ok(false); }
+    let (mut left, mut right) = (open_regular_nonblocking(a)?, open_regular_nonblocking(b)?);
+    let (mut p, mut q) = (vec![0; 8192], vec![0; 8192]);
+    for offset in (0..x.len()).step_by(p.len()) {
+        let n = (x.len() - offset).min(p.len() as u64) as usize;
+        left.read_exact(&mut p[..n])?;
+        right.read_exact(&mut q[..n])?;
+        if p[..n] != q[..n] { return Ok(false); }
+    }
+    Ok(left.read(&mut p[..1])? == 0 && right.read(&mut q[..1])? == 0)
+}
+
 /// 원자 교체 기반 init-pack 설치(§3.1). 현재 pack_dir을 staging에 전량 복사→install_into로 임베드
 /// 반영(preserve-gate·prune·.pack-version)→검증→원자 rename 교체→실 pack_dir에 config 격리 셋업.
 /// 중단(카피·반영·검증 중 abort)은 기존 pack_dir을 건드리지 않는다(원자성). 반환: (written, kept).
@@ -6490,7 +6518,10 @@ pub fn install_staged(
         return Err(e);
     }
     // ④ 교체(실패 시 팩 그대로·staging 정리).
-    if let Err(e) = atomic_swap(&dir, &staging) {
+    // 직전 판이 있으면 같은 팩 재적용으로 밀지 않는다. 첫 보존본 생성과 아래 훅 재시도는 그대로다.
+    if pack_prev_dir(&dir).join(PACK_VERSION_FILE).is_file() && same_staged_pack(&dir, &staging).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&staging);
+    } else if let Err(e) = atomic_swap(&dir, &staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }

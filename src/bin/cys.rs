@@ -29362,6 +29362,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
         //   복원이 끝났다고 말하면 안 되는 상태이기 때문이다. 다만 화면 문안은 갈라서, 사람이
         //   '기동이 깨졌다'(재시도)와 '관문을 통과시켜라'(1회 조치)를 혼동하지 않게 한다.
         let (mut ok, mut fail, mut gated) = (0usize, 0usize, 0usize);
+        // TICKET=cx-cysr-fix-l1-1225 — 서로 다른 대화도 같은 역할이면 이 회차에 한 자리만 쓴다.
+        let mut handled = std::collections::HashSet::<String>::new();
         for entry in saved {
             // 구판의 빈 이름도 미상이다. resuming 앞 줄은 데몬이 이미 saved 로 돌려줬다.
             let mut entry = entry;
@@ -29384,6 +29386,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             }
             if live.contains(role) {
                 println!("· {role}: 이미 가동 중 — 건너뜀");
+                continue;
+            }
+            if handled.contains(role) {
+                let id = entry["session_id"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("번호 없음");
+                eprintln!("· {role:?}: 중복 저장 줄 건너뜀(대화 {id:?}) — `cys status`로 사용 중인 좌석이 없는지 확인한 뒤 원래 계정·폴더에서 에이전트의 대화 재개 목록을 보세요");
                 continue;
             }
             let Some(agent) = entry["agent"].as_str() else {
@@ -29443,6 +29450,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     (sess, false, c)
                 }
                 LeasePick::Refuse { rc, line } => {
+                    handled.insert(role.to_owned());
                     println!("{line}");
                     if rc == EXIT_SESSION_WRITER_LIVE { lease_live += 1 } else { lease_unknown += 1 }
                     continue;
@@ -29514,6 +29522,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 //   좌석 번호가 있는 이 경로에서만 표식을 claim 한다 — fresh 기동은 좌석이 새로
                 //   태어나므로(번호가 다르다) 겹칠 대상이 애초에 없다.
                 if !inject_claim_or_lease(sid, sess.as_deref()) {
+                    handled.insert(role.to_owned());
                     println!(
                         "· {role}: 겹치는 복원 경로가 방금 이 좌석(surface:{sid})을 복원했다 \
                          — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)"
@@ -29538,6 +29547,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 };
                 match verdict {
                     Ok(BootVerdict::Ready) => {
+                        handled.insert(role.to_owned());
                         ok += 1;
                         claim.commit();
                         lease_finish_ready(lease_g.take(), Some(sid), sess.as_deref());
@@ -29553,6 +29563,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   같은 프로필로 같은 관문에 다시 들어가므로 **관문 재진입 루프**(폭주)의
                     //   씨앗이다. 복원의 정답은 "그 좌석을 사람이 통과시키게 두는 것" 이다.
                     Ok(BootVerdict::GatePending { gate, tail }) => {
+                        handled.insert(role.to_owned());
                         gated += 1;
                         claim.commit(); // 좌석이 살아 있다(관문) — 대화를 쥔 채 둔다
                         lease_finish_ready(lease_g.take(), Some(sid), sess.as_deref());
@@ -29574,6 +29585,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   may be running, so a fresh fallback would put a second agent on the role (and, for UNKNOWN, a
                     //   second directive). Keep the seat, like launch-agent's 90/91.
                     Err(e) if is_journal_refusal(&e) => {
+                        handled.insert(role.to_owned());
                         refused += 1;
                         if is_launch_write_err(&e) {
                             restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
@@ -29588,6 +29600,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         continue;
                     }
                     Err(e) if is_write_outcome_unknown(&e) => {
+                        handled.insert(role.to_owned());
                         unknown += 1;
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), true) } // ⑪: 결과 불명 = 풀지 않는다(새 대화 기동만 되돌림 · codex 1R C1)
                         // ★(B-360 R2 revise · minor) name the recovery: inspect first, re-inject only if it did not land
@@ -29602,6 +29615,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     }
                     // 임대를 꺼도 저장 대화를 잇는 기동 글 수락 뒤의 일반 오류는 결과 불명이다 — fresh 폴백이면 같은 대화의 작성자가 둘.
                     Err(e) if lease_launch_sent(sid) => {
+                        handled.insert(role.to_owned());
                         unknown += 1;
                         if let Some(g) = lease_g.take() { lease_keep_unknown(g) }
                         println!(
@@ -29639,6 +29653,15 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             println!("· {role}: {agent} 재기동…");
             let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));
             restore_print_launch_returned(role, made);
+            // 일반 실패는 다음 줄에 기회를 준다 — 만들던 좌석이 이 역할을 아직 쥐고 있거나(빈 셸 제외) 그것을 못 읽을 때만 막는다.
+            let may_hold = || request("system.topology", json!({})).ok().and_then(|t| t["live"].as_array().cloned())
+                .is_none_or(|a| a.iter().any(|e| e["role"].as_str() == Some(role) && e["seat"].as_str() != Some("empty")));
+            if matches!(rc, 0 | cys::EXIT_GATE_PENDING | EXIT_DIRECTIVE_REFUSED | EXIT_WRITE_OUTCOME_UNKNOWN
+                | EXIT_SESSION_WRITER_LIVE | EXIT_SESSION_LIVENESS_UNKNOWN | EXIT_REUSE_DRAFT_HELD)
+                || made.is_some() && may_hold()
+            {
+                handled.insert(role.to_owned());
+            }
             if rc == 0 || rc == cys::EXIT_GATE_PENDING {
                 claim.commit(); // 대화를 잇는 좌석이 섰다(관문 보류 포함) — 그 밖 = 가드 drop = 되돌림
                 lease_finish_ready(lease_g.take(), made, sess.as_deref()); // 좌석 = 이 기동이 만든 좌석(codex 2R #2)
@@ -29704,6 +29727,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             } else if request("system.topology", json!({}))
                 .is_ok_and(|t| role_held_by_live_seat(&t, role))
             {
+                handled.insert(role.to_owned());
                 println!("· {role}: 다른 복원 경로가 먼저 세움 — 건너뜀");
             } else {
                 fail += 1;
@@ -38348,6 +38372,54 @@ mod tests {
     #[cfg(unix)]
     fn order_entry(role: &str, sess: &str) -> Value {
         json!({"role": role, "agent": "claude", "session_id": sess, "cwd": "/tmp", "claude_config_dir": "/cfg"})
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 같은 역할의 서로 다른 대화. 좌석이 남지 않은 실패만 다음 줄로 넘어간다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_restore_duplicate_role() {
+        struct Rec {
+            first_rc: i32,
+            made: Option<u64>,
+            sessions: Vec<String>,
+        }
+        impl RestoreLauncher for Rec {
+            fn in_seat(&mut self, _: u64, _: &str, _: &str, _: bool, _: Option<&str>,
+                       _: Option<&str>, _: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+                unreachable!()
+            }
+            fn fresh(&mut self, _: &str, _: &str, _: Option<String>, _: bool, sess: Option<String>,
+                     _: Option<String>, _: Option<String>) -> (i32, Option<u64>) {
+                self.sessions.push(sess.unwrap());
+                (std::mem::take(&mut self.first_rc), self.made.take())
+            }
+        }
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |first_rc, made, second: &str| {
+            let saved = vec![order_entry("worker-2", "s-first"), order_entry(second, "s-next")];
+            let _rig = restore_run_rig(b2_tmp("l1"), saved, json!([]), json!([]), false);
+            let mut rec = Rec { first_rc, made, sessions: vec![] };
+            let rc = run_restore_with(None, false, false, &mut rec);
+            (rc, rec.sessions)
+        };
+        for rc in [0, 91, 90, 92, 93, cys::EXIT_GATE_PENDING] {
+            let (result, sessions) = run(rc, None, "worker-2");
+            assert_eq!(sessions, ["s-first"], "rc={rc}");
+            assert_eq!(result, if rc == cys::EXIT_GATE_PENDING { 1 } else { rc });
+        }
+        assert_eq!(run(1, None, "worker-2").1, ["s-first", "s-next"]);
+        // 만들던 좌석이 닫혔다(목록에 없음) = 둘째 대화를 되살린다.
+        assert_eq!(run(1, Some(9), "worker-2").1, ["s-first", "s-next"]);
+        assert_eq!(run(0, None, "worker-3").1, ["s-first", "s-next"]);
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 임대가 첫 줄을 거절하면 번호 없는 둘째 줄로 새 대화를 열지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_restore_lease_refusal_holds_role() {
+        let saved = vec![order_entry("worker-2", "s-busy"), json!({"role":"worker-2","agent":"claude"})];
+        let live = json!([{"role":"other","seat":"occupied","surface_id":42,"session_id":"s-busy"}]);
+        assert!(restore_order_run_opts(saved, live, json!([]), false, None, true).is_empty());
     }
 
     /// TICKET=cx-cysr-left-d3-1224 — 임대를 꺼도 이미 보낸 재개 명령을 새 좌석에 또 보내지 않는다.
@@ -51758,6 +51830,42 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(!td.join(format!("{rel}.user")).exists(), "백업 부산물 없음(전면 무변경)");
         assert!(cys::pack::load_merge_pending(&td).get(rel).is_none(), "원장 무변경");
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 온보딩 훅만 실패한 뒤 갱신 쪽이 다시 적용해도 직전 판을 보존한다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_hook_failure_keeps_previous_pack() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _, _, _env) = t4_system_fixture("l1-hook");
+        let base = dir.parent().unwrap();
+        let _home = cys::pack::EnvGuard::set("HOME", base);
+        let settings = base.join("settings.json");
+        std::fs::write(&settings, "{").unwrap();
+        std::fs::write(dir.join(".pack-version"), "1.1.24").unwrap();
+        std::fs::write(dir.join("mine.txt"), "mine").unwrap();
+        let prev = cys::pack::pack_prev_dir(&dir);
+        let version = |p: &std::path::Path| std::fs::read_to_string(p.join(".pack-version")).unwrap();
+
+        assert_eq!(run_init_pack(false, false, Some(settings.to_str().unwrap().into())), 1);
+        assert_eq!(version(&dir), env!("CARGO_PKG_VERSION"));
+        assert_eq!(version(&prev), "1.1.24");
+        assert_eq!(run_init_pack(false, true, None), 0);
+        assert_eq!(version(&prev), "1.1.24");
+        assert_eq!(std::fs::read_to_string(dir.join("mine.txt")).unwrap(), "mine");
+        std::fs::write(&settings, "{}").unwrap();
+        assert_eq!(run_init_pack(false, false, Some(settings.to_str().unwrap().into())), 0);
+        assert!(serde_json::from_slice::<Value>(&std::fs::read(&settings).unwrap()).unwrap()["hooks"].is_object());
+        assert_eq!(version(&prev), "1.1.24");
+        // 판·파일 길이·written 수가 같아도 지문이 달라졌으면 교체해야 한다.
+        let hash = dir.join(".pack-embed-hash");
+        let good = std::fs::read(&hash).unwrap();
+        let bad = vec![b'x'; good.len()];
+        std::fs::write(&hash, &bad).unwrap();
+        assert_eq!(run_init_pack(false, true, None), 0);
+        assert_eq!(std::fs::read(hash).unwrap(), good);
+        assert_eq!(std::fs::read(prev.join(".pack-embed-hash")).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     // TICKET=cx-cysr-fix-k1-1225 — 실제 확인 문구가 나온 뒤에만 현재본을 만든다.

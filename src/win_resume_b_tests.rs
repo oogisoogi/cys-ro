@@ -215,9 +215,9 @@ fn m4_return_evidence_is_written_after_the_return_and_printed_per_role() {
     assert!(win(src, fr, 300).contains("restore_print_launch_returned(role, made);"));
 }
 
-/// 윈 콘솔 꼴로 그린 화면에서 데몬이 주는 커서 왼쪽 글과 채움 칸 자리 — 줄 끝 한 칸에 한글이 안 들어가면 빈칸을 실제로 보내고 다음 줄에 쓴다.
-fn drawn(text: &str, cols: u16) -> (String, Vec<usize>) {
-    let mut p = vt100::Parser::new(40, cols, 0);
+/// 윈 콘솔 꼴로 그린다 — 줄 끝 한 칸에 한글이 안 들어가면 빈칸을 실제로 보내고 다음 줄에 쓴다.
+fn drawn(text: &str, rows: u16, cols: u16) -> vt100::Parser {
+    let mut p = vt100::Parser::new(rows, cols, 100);
     let mut col = 0;
     for c in text.chars() {
         let w = if c.is_ascii() { 1 } else { 2 };
@@ -230,7 +230,13 @@ fn drawn(text: &str, cols: u16) -> (String, Vec<usize>) {
         p.process(c.to_string().as_bytes());
         col += w;
     }
-    cys::terminal_screen::wrapped_text_with_pads(p.screen(), 0, p.screen().cursor_position())
+    p
+}
+
+/// 데몬이 읽는 함수 → 응답 칸 → 이쪽 판정까지 한 줄로(연결을 빼면 아래 시험이 붉다).
+fn judged(p: &vt100::Parser, line: &str) -> LaunchLineVerdict {
+    let (left, clipped, pads) = cys::terminal_screen::cursor_left_view(p.screen());
+    launch_line_verdict_of(&serde_json::json!({"cursor_left": left, "cursor_left_clipped": clipped, "cursor_left_pads": pads}), line).unwrap()
 }
 
 /// ★TICKET=cysr-1124-bootcso-1224(윈 12-24 07:31 좌석 73): 줄 끝의 채움 칸은 훼손이 아니다. 윈 실기의 좌석 넷 줄을 폭마다 넣어 본다 ·
@@ -248,11 +254,10 @@ fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
         let line = format!("claude --dangerously-skip-permissions --resume {id} --settings \"{user}\\.cys\\seat-settings\\{file}.json\"");
         let prompt = format!("PS {user}\\install-jarvis{cwd}> ");
         for cols in 24..=240 {
-            let (seen, pads) = drawn(&format!("{prompt}{line}"), cols);
-            padded += usize::from(!seen.ends_with(&line));
-            assert_eq!(launch_line_verdict_observed(&seen, &line, false, &pads), LaunchLineVerdict::Intact, "{file} · 폭 {cols} · {seen}");
-            let (cut, pads) = drawn(&format!("{prompt}{}", &line[1..]), cols);
-            assert_eq!(launch_line_verdict_observed(&cut, &line, false, &pads), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols} · {cut}");
+            let seen = drawn(&format!("{prompt}{line}"), 40, cols);
+            padded += usize::from(!cys::terminal_screen::cursor_left_view(seen.screen()).0.ends_with(&line));
+            assert_eq!(judged(&seen, &line), LaunchLineVerdict::Intact, "{file} · 폭 {cols}");
+            assert_eq!(judged(&drawn(&format!("{prompt}{}", &line[1..]), 40, cols), &line), LaunchLineVerdict::Mangled, "정말 빠진 줄 · {file} · 폭 {cols}");
         }
     }
     assert!(padded > 0, "전제: 채움 칸이 든 폭이 없다");
@@ -263,11 +268,8 @@ fn a_wide_character_pushed_to_the_next_row_is_not_a_mangled_line() {
 fn only_a_blank_at_the_edge_of_a_row_is_forgiven() {
     use LaunchLineVerdict::*;
     let line = "claude --settings \"C:/Work 한글/교역자실/영문 'a b'/seat-settings-cso.json\"";
-    let at = |l: &str, cols| drawn(&format!("PS> {l}"), cols);
-    let v = |l: &str, cols| {
-        let (seen, pads) = at(l, cols);
-        launch_line_verdict_observed(&seen, line, false, &pads)
-    };
+    let at = |l: &str, cols| drawn(&format!("PS> {l}"), 40, cols);
+    let v = |l: &str, cols| judged(&at(l, cols), line);
     let both = line.replace("Work 한글", "Work한글").replace("교역자실", "교역 자실");
     let mut same = vec![];
     for cols in 24..=100 {
@@ -282,7 +284,7 @@ fn only_a_blank_at_the_edge_of_a_row_is_forgiven() {
             line.replace("cso", "c so"),
             both.clone(),
         ] {
-            if at(&bad, cols).0 == at(line, cols).0 {
+            if at(&bad, cols).screen().contents() == at(line, cols).screen().contents() {
                 same.push((cols, bad));
             } else {
                 assert_ne!(v(&bad, cols), Intact, "{bad} · 폭 {cols}");
@@ -290,4 +292,35 @@ fn only_a_blank_at_the_edge_of_a_row_is_forgiven() {
         }
     }
     assert!(same.len() <= 4 && same.iter().all(|(_, b)| *b != both), "{same:?}");
+}
+
+/// codex 2R M2 — 높이만 바뀌어도 접힘 표시가 지워지고, 한 행짜리 화면은 접힘이 남지 않는다. 그때는 「훼손」 이 아니라 「아직 모름」 이다(좌석을 닫지 않는다).
+#[test]
+fn a_line_whose_wrap_record_is_gone_is_not_called_mangled() {
+    let line = "claude --settings \"C:/Work/교역자실/seat-settings-cso.json\"";
+    for text in [line.to_string(), line.replace("교역자실", "church")] {
+        for cols in 24..=60 {
+            for rows in [9, 11] {
+                let mut p = drawn(&format!("PS> {text}"), 10, cols);
+                p.set_size(rows, cols);
+                assert_ne!(judged(&p, &text), LaunchLineVerdict::Mangled, "높이 10 → {rows} · 폭 {cols}");
+            }
+            assert_ne!(judged(&drawn(&format!("PS> {text}"), 1, cols), &text), LaunchLineVerdict::Mangled, "한 행 · 폭 {cols}");
+        }
+    }
+    // 대조: 한 줄에 다 들어온 훼손은 위에 다른 출력이 있어도 여전히 훼손이다.
+    let mut p = vt100::Parser::new(10, 120, 0);
+    p.process(format!("Loading profile...\r\nPS> {}", &line[1..]).as_bytes());
+    assert_eq!(judged(&p, line), LaunchLineVerdict::Mangled);
+}
+
+/// codex 2R M1 — 아주 긴 줄도 스택을 넘기지 않는다(2MiB 스택 · 7만 자).
+#[test]
+fn a_very_long_launch_line_does_not_overflow_the_stack() {
+    let line = "x".repeat(70_000);
+    let long = line.clone();
+    let ok = std::thread::Builder::new().stack_size(2 << 20).spawn(move || judged(&drawn(&long, 180, 400), &long)).unwrap().join().unwrap();
+    assert_eq!(ok, LaunchLineVerdict::Intact);
+    let seen: Vec<char> = " ".repeat(4_000).chars().collect();
+    assert!(!ends_with_line(&seen, &"y".repeat(9).chars().collect::<Vec<_>>(), &(0..4_000).collect::<Vec<_>>()));
 }

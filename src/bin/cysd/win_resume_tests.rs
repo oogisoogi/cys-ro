@@ -18,7 +18,7 @@ fn f5_rprompt_is_right_of_the_cursor_and_left_out() {
     b.extend_from_slice(b"\x1b7\x1b[1;110H12:00:01\x1b8"); // 저장 → 오른쪽 끝 시각 → 복원
     b.extend_from_slice(LAUNCH.as_bytes());
     let p = screen_after(5, 120, &b);
-    let left = crate::governance::cursor_left_text(p.screen());
+    let left = cys::terminal_screen::cursor_left_view(p.screen()).0;
     assert!(left.trim_end().ends_with(LAUNCH), "{left:?}");
     assert!(!left.contains("12:00:01"), "오른쪽 프롬프트가 섞였다: {left:?}");
 }
@@ -32,7 +32,7 @@ fn f5_psreadline_ghost_text_is_left_out() {
     b.extend_from_slice(b"\x1b[90m-0000-1111 --model x\x1b[0m");
     b.extend_from_slice(format!("\x1b[{}D", "-0000-1111 --model x".len()).as_bytes());
     let p = screen_after(5, 120, &b);
-    let left = crate::governance::cursor_left_text(p.screen());
+    let left = cys::terminal_screen::cursor_left_view(p.screen()).0;
     assert!(left.trim_end().ends_with(LAUNCH), "{left:?}");
     assert!(!left.contains("--model"), "유령 글자가 섞였다: {left:?}");
 }
@@ -44,7 +44,7 @@ fn f5_wrapped_line_after_a_wide_korean_prompt_is_joined() {
     b.extend_from_slice("PS C:\\교역자실_2> ".as_bytes());
     b.extend_from_slice(LAUNCH.as_bytes());
     let p = screen_after(8, 30, &b);
-    let left = crate::governance::cursor_left_text(p.screen());
+    let left = cys::terminal_screen::cursor_left_view(p.screen()).0;
     assert!(left.ends_with(LAUNCH), "접힌 줄이 이어지지 않았다: {left:?}");
     assert!(left.starts_with("PS C:\\교역자실_2>"), "{left:?}");
 }
@@ -53,7 +53,7 @@ fn f5_wrapped_line_after_a_wide_korean_prompt_is_joined() {
 #[test]
 fn f5_only_the_cursor_logical_line() {
     let p = screen_after(5, 80, b"Loading profile...\r\nPS C:\\> cla");
-    assert_eq!(crate::governance::cursor_left_text(p.screen()), "PS C:\\> cla");
+    assert_eq!(cys::terminal_screen::cursor_left_view(p.screen()).0, "PS C:\\> cla");
 }
 
 /// ★(codex 1R MAJOR 1) 기동 줄이 화면 높이를 넘으면 논리 줄 앞이 스크롤백으로 밀린다 — 커서 왼쪽 재료는 꼬리뿐이므로
@@ -64,7 +64,7 @@ fn m1_logical_line_clipped_above_the_grid_is_flagged() {
     p.process(b"PS C:\\> ");
     p.process(LAUNCH.as_bytes());
     p.process(b" --model claude-opus-x-long-tail");
-    let (left, clipped, _) = crate::governance::cursor_left_view(p.screen());
+    let (left, clipped, _) = cys::terminal_screen::cursor_left_view(p.screen());
     assert!(!left.starts_with("PS C:\\>"), "전제: 앞이 그리드 밖으로 밀렸다 {left:?}");
     assert!(clipped, "앞이 잘린 논리 줄을 온전한 관측으로 냈다: {left:?}");
 }
@@ -74,9 +74,9 @@ fn m1_logical_line_clipped_above_the_grid_is_flagged() {
 fn m1_line_starting_inside_the_grid_is_not_clipped() {
     let mut p = vt100::Parser::new(3, 40, 100);
     p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nPS C:\\> cla");
-    let (left, clipped, _) = crate::governance::cursor_left_view(p.screen());
+    let (left, clipped, _) = cys::terminal_screen::cursor_left_view(p.screen());
     assert_eq!(left, "PS C:\\> cla");
     assert!(!clipped, "그리드 안에서 시작한 줄을 잘림으로 냈다");
     let p2 = screen_after(5, 120, format!("% {LAUNCH}").as_bytes());
-    assert!(!crate::governance::cursor_left_view(p2.screen()).1);
+    assert!(!cys::terminal_screen::cursor_left_view(p2.screen()).1);
 }

@@ -17396,10 +17396,16 @@ enum LaunchLineVerdict {
 /// 순수 — 화면에서 읽은 글이 `sent` 로 글자 그대로 끝나는가. `pads`(데몬이 알린 줄 끝 채움 칸 자리)의 빈칸만 있어도 없어도 된다
 /// (TICKET=cysr-1124-bootcso-1224 · 윈 12-24 좌석 73 「교역자 실_2」 — `cys::terminal_screen::wrapped_text_with_pads`).
 fn ends_with_line(seen: &[char], sent: &[char], pads: &[usize]) -> bool {
-    let Some((last, rest)) = seen.split_last() else { return sent.is_empty() };
-    sent.is_empty()
-        || (sent.last() == Some(last) && ends_with_line(rest, &sent[..sent.len() - 1], pads))
-        || (pads.contains(&rest.len()) && ends_with_line(rest, sent, pads))
+    let mut at = vec![seen.len()]; // 여기까지 맞은 화면 자리들(채움 칸을 센 길 · 넘긴 길)
+    for c in sent.iter().rev() {
+        let skipped: Vec<usize> = at.iter().filter(|&&i| i > 0 && pads.contains(&(i - 1))).map(|i| i - 1).collect();
+        at.extend(skipped);
+        at.retain(|&i| i > 0 && seen[i - 1] == *c);
+        at.iter_mut().for_each(|i| *i -= 1);
+        at.sort_unstable();
+        at.dedup();
+    }
+    !at.is_empty()
 }
 
 /// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
@@ -17425,6 +17431,12 @@ fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: b
     }
 }
 
+/// 데몬의 `surface.read_text` 응답으로 가른다. None = 커서 왼쪽 칸이 없는 옛 데몬(종전대로 Return) · 그 밖의 칸이 없으면 종전 판정.
+fn launch_line_verdict_of(r: &Value, launch_line: &str) -> Option<LaunchLineVerdict> {
+    let pads: Vec<usize> = r["cursor_left_pads"].as_array().into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as usize).collect();
+    Some(launch_line_verdict_observed(r["cursor_left"].as_str()?, launch_line, r["cursor_left_clipped"].as_bool().unwrap_or(false), &pads))
+}
+
 /// ★(B1 ② · F5) 「아직 없음」 을 기다리는 상한(밀리초) — 넘으면 오늘처럼 Return(맥 tty 에 쌓였다 늦게 그려지는 줄을 오늘보다 나쁘게 만들지 않는다).
 const LAUNCH_LINE_ABSENT_BUDGET_MS: u64 = if cfg!(windows) { 15_000 } else { 10_000 };
 
@@ -17438,11 +17450,8 @@ fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), S
     let mut retyped = false;
     loop {
         let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
-        let Some(left) = r["cursor_left"].as_str() else { return Ok(()) }; // 옛 데몬 = 종전
-        // ★(codex 1R MAJOR 1) 잘림 표지 — 없으면(이 칸 이전 데몬) 잘림 아님으로 본다(종전 판정)
-        let clipped = r["cursor_left_clipped"].as_bool().unwrap_or(false);
-        let pads: Vec<usize> = r["cursor_left_pads"].as_array().into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as usize).collect();
-        match launch_line_verdict_observed(left, launch_line, clipped, &pads) {
+        let Some(verdict) = launch_line_verdict_of(&r, launch_line) else { return Ok(()) }; // 옛 데몬 = 종전
+        match verdict {
             LaunchLineVerdict::Intact => return Ok(()),
             LaunchLineVerdict::Absent => {
                 if std::time::Instant::now() >= deadline {

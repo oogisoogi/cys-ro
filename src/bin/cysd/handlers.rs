@@ -10005,7 +10005,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // Accurate visible screen, reconstructed by the vt100 grid.
                 let p = surface.parser.lock().unwrap_or_else(|e| e.into_inner());
                 layout_text = Some(crate::governance::screen_rows_text(p.screen()));
-                cursor_left = Some(crate::governance::cursor_left_view(p.screen()));
+                cursor_left = Some(cys::terminal_screen::cursor_left_view(p.screen()));
                 (p.screen().contents(), "grid")
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
@@ -27847,6 +27847,18 @@ mod tests {
         close_surface(&d, sid, CloseCause::Reap).unwrap();
         let saved = crate::governance::load_saved_topology(&d).0;
         assert!(saved.as_array().unwrap().contains(&row("worker-2", R3_B)), "{saved}");
+    }
+
+    /// codex 2R — 줄 끝 채움 칸의 자리가 `surface.read_text` 응답까지 실린다(기동 줄 대조의 재료).
+    #[test]
+    fn read_text_carries_the_pad_positions() {
+        let d = isolated_daemon();
+        let sid = create_rpc(&d, json!({"cmd": "sleep 30", "rows": 10, "cols": 42}))["result"]["surface_id"].as_u64().unwrap();
+        *d.surfaces.lock().unwrap()[&sid].parser.lock().unwrap() = vt100::Parser::new(10, 10, 0);
+        d.surfaces.lock().unwrap()[&sid].parser.lock().unwrap().process("123456789 실_2".as_bytes());
+        let req = Request { id: json!(1), method: "surface.read_text".into(), params: json!({"surface_id": sid}) };
+        let Reply::Single(r) = dispatch(&d, req, Some(993_001)) else { panic!("단일 응답이 아니다") };
+        assert_eq!((&r["result"]["cursor_left"], &r["result"]["cursor_left_pads"]), (&json!("123456789 실_2"), &json!([9])), "{r}");
     }
 
     /// 역할 없는 좌석(topology 에 실리지 않는다)은 핀만 바꾸고 persist 하지 않는다 — 이벤트는 persisted=false.

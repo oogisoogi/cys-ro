@@ -66,7 +66,8 @@ fn sweep1224_f6_gate_pending_fresh_seat_is_reaped() {
     let fake = bin.join("cys");
     std::fs::write(&fake, format!("#!/bin/sh\necho \"$3\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\nwhile [ ! -e '{1}' ]; do sleep 0.05; done\nexit 78\n", asked.display(), go.display())).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!crate::state::sibling_cli_path().is_absolute(), "전제: 시험 실행 파일 옆에 cys 가 없어 PATH 로 찾는다");
+    let beside = std::env::current_exe().unwrap().with_file_name("cys");
+    assert!(!beside.exists(), "전제: 시험 실행 파일 옆에 cys 가 없어 데몬이 PATH 로 찾는다: {}", beside.display());
     let _path = cys::pack::EnvGuard::set("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
     let job: Job = serde_json::from_value(json!({"id": "sweep-f6", "every_minutes": 30, "action": "push", "to": "worker", "text": "[wakeup] x",
         "fresh": true, "close_after_secs": 0, "launch": {"role": "worker", "agent": "claude"}}))

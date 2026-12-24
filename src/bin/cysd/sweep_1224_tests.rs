@@ -1,4 +1,4 @@
-//! ★1.1.25(TICKET=sweep-cysd-1224) 넓은 읽기에서 찾아 고친 것의 시험 — F8 · F9 · F11 · F23. F4 = modal_tail_1125_tests · F5 F6 = schedule/sweep_1224_tests · F7 = direct_agent_tests.
+//! ★1.1.25(TICKET=sweep-cysd-1224) 넓은 읽기에서 찾아 고친 것의 시험 — F8 · F9 · F11 · F23 · D1. F4 = modal_tail_1125_tests · F5 F6 = schedule/sweep_1224_tests · F7 = direct_agent_tests.
 
 use crate::handlers::{dispatch, Reply};
 use crate::state::{Daemon, Surface};
@@ -85,5 +85,51 @@ fn sweep1224_f23_vacant_agent_seat_without_a_role_is_held() {
     assert_eq!(at(SeatState::Empty), Some("empty_seat"), "에이전트가 꺼진 빈 셸에 글이 나간다");
     assert_eq!(at(SeatState::Occupied), None, "되살아나면 풀린다");
     assert_eq!(at(SeatState::Unknown), None, "확인되지 않은 좌석은 종전대로");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D1(독립 검증 vr-1125-daemon-1224 의 V1) 적색→녹색: 역할이 거둬진 좌석을 **사람이 닫으면** 그 좌석의 대기 글은 종전처럼 버려지고 알림이 난다 —
+/// 같은 이름을 받은 새 좌석에 들어가지 않고, 디스크에도 남지 않는다. 같은 역할로 **다른 좌석**이 남긴 글은 버리지 않는다.
+#[test]
+fn sweep1224_d1_owner_close_drops_only_that_seats_released_messages() {
+    use crate::governance::{close_surface, release_role_after_agent_death, CloseCause};
+    let (d, dir) = daemon("d1");
+    let put = |s: &Surface, text: &str| s.pending_queue.lock().unwrap().push_back(d.next_queue_entry(text.into(), None, "test"));
+    let other = role_seat(&d, "worker-2");
+    put(&other, "다른 좌석이 남긴 일");
+    assert!(release_role_after_agent_death(&d, &other), "전제: 역할 회수");
+    let old = role_seat(&d, "worker-2");
+    put(&old, "닫은 좌석의 옛 일");
+    assert!(release_role_after_agent_death(&d, &old), "전제: 역할 회수");
+    put(&old, "거둔 뒤 번호로 온 일");
+    assert_eq!(d.restored_queue.lock().unwrap().len(), 2, "전제: 두 좌석의 글이 같은 역할로 보존소에 있다");
+
+    close_surface(&d, old.id, CloseCause::OwnerClose).expect("닫기");
+    let dropped: Vec<_> = d.bus.tail(500).into_iter().filter(|e| e["name"] == "queue.dropped").collect();
+    assert_eq!(dropped.len(), 1, "버림 알림은 닫기 한 번에 하나: {dropped:?}");
+    assert_eq!(dropped[0]["payload"]["owner_close"], json!(true));
+    assert_eq!(dropped[0]["payload"]["reason"], json!("surface_closed"));
+    assert_eq!(dropped[0]["payload"]["count"], json!(2), "{dropped:?}");
+    let disk = std::fs::read_to_string(dir.join("queue-state.json")).expect("queue-state.json");
+    assert!(!disk.contains("닫은 좌석의 옛 일") && disk.contains("다른 좌석이 남긴 일"), "디스크: {disk}");
+
+    let next = role_seat(&d, "worker-2");
+    d.rehome_restored_queue();
+    assert_eq!(waiting(&next), ["다른 좌석이 남긴 일"], "닫은 좌석의 글이 새 좌석으로 갔거나, 남의 글까지 버렸다");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D1 대조: 사람이 아니라 데몬이 거둔(Reap) 좌석은 종전대로 — 그 역할은 돌아오므로 글은 보존소에 남아 새 좌석이 받는다.
+#[test]
+fn sweep1224_d1_reap_keeps_the_released_messages() {
+    use crate::governance::{close_surface, release_role_after_agent_death, CloseCause};
+    let (d, dir) = daemon("d1-reap");
+    let old = role_seat(&d, "worker-2");
+    old.pending_queue.lock().unwrap().push_back(d.next_queue_entry("이어질 일".into(), None, "test"));
+    assert!(release_role_after_agent_death(&d, &old), "전제: 역할 회수");
+    close_surface(&d, old.id, CloseCause::Reap).expect("회수");
+    let next = role_seat(&d, "worker-2");
+    d.rehome_restored_queue();
+    assert_eq!(waiting(&next), ["이어질 일"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6978,11 +6978,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     //   park 까지** 쥔다 — persist 스냅샷(restored_queue → surfaces)이 그 사이에 끼어들면 항목이
     //   맵에도 보존소에도 없는 파일이 디스크에 박히고 크래시가 그것을 유실로 만든다. 전역 락 순서
     //   (restored_queue → surfaces → roles → surface.role → pending_queue)와 같은 방향이다.
-    let park_guard = if cause == CloseCause::Reap {
-        Some(daemon.restored_queue.lock().unwrap_or_else(|e| e.into_inner()))
-    } else {
-        None
-    };
+    // ★1.1.25(TICKET=cysr-1125-sweep-d · D1) OwnerClose 도 역할 정리까지 이 가드를 쥔다 — 거둔 역할 앞으로 옮겨 둔 이 좌석의 글을 버리기 전에
+    //   rehome 이 끼어들어 같은 이름의 새 좌석에 넣지 못하게.
+    let mut restored = daemon.restored_queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut owner_dropped: Vec<crate::state::QueueEntry> = Vec::new();
     // 멤버십 제거 + 역할 정리를 surfaces 락 아래 한 임계영역에서 —
     // claim_role과 동일한 락 순서(surfaces → roles → surface.role)로 AB-BA 데드락 차단.
     let surface = {
@@ -7013,6 +7012,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
             let mut released = daemon.released_roles.lock().unwrap();
             if let Some(role) = released.iter().find(|(_, sid)| **sid == id).map(|(r, _)| r.clone()) {
                 released.remove(&role);
+                if cause == CloseCause::OwnerClose {
+                    owner_dropped = take_released_rows(&mut restored, id, &role);
+                }
                 tombstone_role = Some(role);
             }
         }
@@ -7035,6 +7037,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // ★(0.14.31 · 성찰 Q7) Reap ∧ role 보유 = **park**(폐기 대신). 이 role 은 돌아온다고 바로 위에서
     //   선언했다(묘비 없음). 데몬 재기동이었다면 같은 항목이 WAL → 복원 → rehome 으로 살아남는다 —
     //   그 대칭을 reap 에도 준다. OwnerClose 는 종전대로 폐기한다(역할이 묘비에 올라 돌아오지 않는다).
+    let park_guard = (cause == CloseCause::Reap).then_some(restored);
     let parked_active: Vec<crate::state::QueueEntry> = match park_guard {
         Some(mut rq) => match surface.role.lock().unwrap().clone() {
             Some(role) => {
@@ -7071,7 +7074,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     daemon.health_quote_until.lock().unwrap().retain(|(sid, _), _| *sid != id);
     // 미배달 큐 폐기 통지 — queued:true 응답을 받은 발신자의 무음 메시지 유실 차단
     // (★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유).
-    let dropped: Vec<crate::state::QueueEntry> = drain_active_except_inflight(&surface);
+    // ★1.1.25(D1) 역할을 거둘 때 보존소로 옮겨 둔 이 좌석의 글도 같은 길로 버린다(옮긴 것이 먼저 선 글이다).
+    let from_restored = !owner_dropped.is_empty();
+    let mut dropped = owner_dropped;
+    dropped.extend(drain_active_except_inflight(&surface));
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
@@ -7083,6 +7089,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
             o.insert("owner_close".into(), Value::Bool(cause == CloseCause::OwnerClose));
         }
         daemon.bus.publish("queue.dropped", "queue", Some(id), payload);
+    }
+    if from_restored {
+        daemon.persist_queue_state(); // 보존소에서 뺀 것을 디스크에도 — 안 그러면 데몬이 다시 뜰 때 되살아난다
     }
     // ★(0.14.31 · WP-5 M) 만료 큐는 위(맵 제거 **전**)에서 이미 처분했다. 그 사이에 새로 만료된
     //   항목이 있을 수 있으므로 한 번 더 — 이 시점의 실패분은 보존소로 간다(도달 가능 유지).
@@ -14921,6 +14930,15 @@ fn park_active_into(
         rq.push(crate::state::queue_entry_row(s.id, &role_opt, e));
     }
     taken
+}
+
+/// ★1.1.25(TICKET=cysr-1125-sweep-d · D1) 역할을 거둘 때([`release_role_after_agent_death_if`]) 보존소로 옮긴 글 가운데 **그 좌석이 그 역할로 옮긴 것만** 꺼낸다.
+/// 좌석 번호는 데몬이 다시 떠도 되풀이되지 않으므로, 같은 역할의 다른 좌석이 남긴 글과 섞이지 않는다.
+fn take_released_rows(rq: &mut Vec<Value>, sid: u64, role: &str) -> Vec<crate::state::QueueEntry> {
+    let (mine, rest): (Vec<Value>, Vec<Value>) =
+        rq.drain(..).partition(|it| it["surface_id"].as_u64() == Some(sid) && it["role"].as_str() == Some(role));
+    *rq = rest;
+    mine.iter().map(crate::state::queue_entry_from_row).collect()
 }
 
 fn publish_parked(

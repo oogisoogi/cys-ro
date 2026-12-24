@@ -54,6 +54,30 @@ fn sweep1224_f5_one_shot_waits_for_the_seat_to_come_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn sweep1224_fresh_names_never_reuse_a_second() {
+    let first = fresh_role("worker", 100);
+    let failed = fresh_role("worker", 100);
+    let number = |name: &str| name.strip_prefix("worker-fresh-").unwrap().parse::<u64>().unwrap();
+    assert!(number(&failed) > number(&first), "같은 초의 두 예약");
+    let back = number(&fresh_role("worker", 90));
+    assert!(back > number(&failed), "시계가 뒤로 갔다");
+    let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(|| fresh_role("worker", 100))).collect();
+    let numbers: std::collections::BTreeSet<_> = threads.into_iter().map(|t| number(&t.join().unwrap())).collect();
+    assert_eq!(numbers.len(), 8);
+    assert!(numbers.iter().all(|n| *n > back));
+    assert!(include_str!("../schedule.rs").contains("spec.role = fresh_role(&spec.role, now_epoch() as u64);"));
+
+    let (_g, _env, dir, d) = setup("fresh-names");
+    let live = seat(&d, &first);
+    let job: Job = serde_json::from_value(json!({"id": "failed", "action": "push", "every_minutes": 30,
+        "to": "worker", "text": "x", "fresh": true, "close_after_secs": 0, "launch": {"role": "worker", "agent": "claude"}})).unwrap();
+    // 런타임 밖이라 남의 좌석에 회수를 걸기만 해도 tokio::spawn 에서 실패한다.
+    reap_seat_left_by_failed_launch(&d, &job, &failed);
+    assert_eq!(d.roles.lock().unwrap().get(&first), Some(&live.id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// F6 적색→녹색: launch-agent 가 rc 78(첫기동 창 · 좌석은 살아 있음)로 끝나도 그 fresh 좌석에 회수가 걸린다.
 #[cfg(unix)]
 #[test]

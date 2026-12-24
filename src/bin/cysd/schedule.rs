@@ -2146,6 +2146,15 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// 실패한 기동도 이름으로 회수한다. 같은 초에 겹치거나 시계가 뒤로 가도 이 데몬에서 쓴 숫자는 다시 쓰지 않는다.
+fn fresh_role(role: &str, now: u64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let next = |last: u64| now.max(last + 1);
+    let prev = LAST.fetch_update(Relaxed, Relaxed, |last| Some(next(last))).unwrap();
+    format!("{role}-fresh-{}", next(prev))
+}
+
 /// ★1.1.25(TICKET=sweep-cysd-1224 F6) 기동이 오류로 끝난 fresh 좌석의 회수 — 첫기동 창에 걸린 좌석은 오류로 돌아와도 살아 있다. 이름에 시각이 붙어
 /// 다음 회차가 이어 쓰지 못하므로, 회수 약속 없이 두면 회차마다 하나씩 쌓인다. 역할로 찾아 성공한 회차와 같은 회수를 건다(좌석이 없으면 아무 일 없음).
 fn reap_seat_left_by_failed_launch(daemon: &Arc<Daemon>, job: &Job, role: &str) {
@@ -2199,7 +2208,7 @@ async fn fire_push(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
             .as_ref()
             .ok_or("fresh job requires 'launch' spec")?;
         let mut spec = spec.clone();
-        spec.role = format!("{}-fresh-{}", spec.role, now_epoch() as u64);
+        spec.role = fresh_role(&spec.role, now_epoch() as u64);
         let sid = match launch_via_cli(daemon, &spec).await {
             Ok(sid) => sid,
             Err(e) => {

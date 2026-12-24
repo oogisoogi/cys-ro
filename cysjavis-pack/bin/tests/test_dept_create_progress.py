@@ -1748,11 +1748,11 @@ class Census(unittest.TestCase):
             self.assertIn("sock_len_diag", l, "K2-07 census(test_dept_name_guard)와 같은 줄 배선")
 
     def test_failure_lines_keep_prefix_and_per_line_streams(self):
-        # ★1.1.8 P-WAIT/P-PROBE = 우리(master#0565035e) — 우리 실패 줄 원문(스트림: launch stdout · allocate/create stderr)과 teardown 선행(create 는 NEW 만 등재 회수 `$_rr`) · 원작자 꼬리/복사본(`_lf`) = 해당 없음.
+        # ★1.1.8 P-WAIT/P-PROBE = 우리(master#0565035e) — 우리 실패 줄 원문(스트림: launch stdout · allocate/create stderr)과 teardown 선행(create 는 NEW 만 · launch 는 이번에 새로 넣은 등재만 회수 `$_rr` — sweep-pack C2) · 원작자 꼬리/복사본(`_lf`) = 해당 없음.
         post = [l for l in self.code if re.search(self.POST_RE, l)]
         self.assertEqual(len(post), 3)
         # 파일 순서 = launch(stdout) · allocate(stderr) · create(stderr) — 스트림은 각 줄 종전 그대로
-        self.assertIn('{ boot_fail_teardown "$name" "$_dpid" "$sock" 1 || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }', post[0])
+        self.assertIn('{ boot_fail_teardown "$name" "$_dpid" "$sock" "$_rr" || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패"; sock_len_diag "$sock"; exit 1; }', post[0])
         self.assertIn('{ boot_fail_teardown "$name" "$_dept_spawn_pid" "$sock" 1 || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패" >&2; sock_len_diag "$sock"; exit 1; }', post[1])
         self.assertIn('{ boot_fail_teardown "$name" "$_dept_spawn_pid" "$sock" "$_rr" || true; echo "[cys-dept] ERROR: $name 데몬 기동 실패" >&2; sock_len_diag "$sock"; exit 1; }', post[2])
         for l in post:

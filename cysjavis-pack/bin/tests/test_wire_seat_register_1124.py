@@ -134,7 +134,7 @@ class W_Fill(Home):
 
     def test_a_line_that_already_calls_our_script_is_left_alone(self):
         """옛 팩 경로 · 사라진 런처의 우리 줄을 사람 줄로 보고 다시 감싸지 않는다(감싸면 옛 스크립트가 저를 또 부른다)."""
-        for cmd in ('bash "/old/home/.cys/pack/hooks/cys-statusline.sh"', '"D:/gone/bash.exe" "C:/Users/x/.cys/pack/hooks/cys-statusline.sh"',
+        for cmd in ('bash "/old/.cys/pack/hooks/cys-statusline.sh"', '"D:/gone/bash.exe" "C:/Users/x/.cys/pack/hooks/cys-statusline.sh"',
                     "CYS_PREV_STATUSLINE='my-line' sh /old/.cys/pack/hooks/cys-statusline.sh"):
             self.put(self.files[0], {"statusLine": {"type": "command", "command": cmd}})
             self.wire()

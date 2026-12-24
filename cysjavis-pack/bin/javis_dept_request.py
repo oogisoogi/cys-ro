@@ -486,10 +486,13 @@ def display_of(name, e, cat=None):
 
 def closed_keys(reg, reqs=None):
     """만들어졌거나 닫힌 기록이 있는데 지금 등록부에 없는 부서의 키 = 닫힌 부서(sweep-pack C4). 카탈로그 항목은 닫아도
-    남으므로 이름 중복에서 뺀다. 기록이 없는 항목(만들다 실패한 잔여물 · 직접 적은 항목)은 종전대로 이름을 잡는다."""
+    남으므로 이름 중복에서 뺀다. 만들다 실패한 요청의 잔여물도 이름을 잡지 않는다(master#5193a334 · 다시 할 수 있게) —
+    만들기 프로그램이 아직 돌고 있을 때만 잡는다. 기록이 없는 항목(직접 적은 항목)은 종전대로 잡는다."""
     live = {e.get("mission_key") for e in reg.values() if isinstance(e, dict)}
     return {r.get("key") for r in (all_reqs() if reqs is None else reqs)
-            if r.get("state") in ("created", "reused", "closed") and r.get("key")} - live
+            if r.get("key") and (r.get("state") in ("created", "reused", "closed")
+                                 or (r.get("state") == "failed" and r.get("kind") == "create"
+                                     and not (r.get("create_pid") and _pid_alive(r["create_pid"]))))} - live
 
 
 def display_taken(disp, reg=None, cat=None):
@@ -1039,7 +1042,7 @@ def axes_for(r, reg, ts, name=None, probe=True):
 
 FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
-                          "다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
+                          "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
     "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
                           "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
@@ -1701,7 +1704,7 @@ def _generated_untouched(path):
     return bool(sep and m and sha256_text(rest) == m.group(1))
 
 
-def _write_claude_md(r):
+def _write_claude_md(r, check_only=False):
     # ★codex 1R F15: 확인 뒤 안내문 파일이 사라지거나 해독 불가로 바뀐 것도 「바뀌었다」다(틱 전체 사망 금지).
     try:
         with open(os.path.join(req_dir(r["id"]), "claude_md.txt"), encoding="utf-8", newline="") as f:
@@ -1722,6 +1725,8 @@ def _write_claude_md(r):
         except (OSError, UnicodeDecodeError):
             same = False
         return None if same else "claude_md_conflict"      # 사용자 파일 보존이 우선
+    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 아무것도 쓰지 않는다
+        return None
     # 새로 놓기 = no-clobber: 임시 파일을 link 로 붙인다(그 사이 사람이 만든 파일이 있으면 실패 → 충돌).
     d = os.path.dirname(dest)
     os.makedirs(d, exist_ok=True)
@@ -1866,6 +1871,10 @@ def _create_step(r, st, reqs):
         return
     if not reentry:
         # 효과 함수 순서: catalog_upsert → write_mission → ensure_dirs → CLAUDE.md → create → backfill
+        err = _write_claude_md(r, check_only=True)       # 안내 파일 충돌이면 등록·맡은 일 파일을 남기지 않고 멈춘다
+        if err:
+            _fail(r, err)
+            return
         try:
             seeded = _seed_account(catalog_json(), r["account"])
         except CatalogUnreadable:

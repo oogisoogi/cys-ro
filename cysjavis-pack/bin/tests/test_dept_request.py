@@ -1390,6 +1390,42 @@ class TestReviewV113Fable(Base):
             json.dump({"depts": {}}, f)
         make("~/일3")
 
+    def test_remake_in_the_same_folder_can_be_tried_again_elsewhere(self):
+        """sweep-pack C4 뒤(독립 검증 큼 2): 닫은 부서를 같은 폴더에 다시 만들면 옛 안내 파일 때문에 멈춘다(정해 둔 동작) —
+        그 실패가 이름을 잡아, 다른 폴더로 다시 해도 없는 부서가 「이미 있습니다」 로 막혔다."""
+        os.environ["CYS_DEPT_CREATE_GAP_SEC"] = "0"
+
+        def make(folder):
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual(rc, 0, o)
+            self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+            self.tick()
+            return self.req(o["request"])
+
+        first = make("~/일1")
+        self.assertEqual(first["state"], "created", first.get("events"))
+        guide = os.path.join(first["cwd"], "CLAUDE.md")
+        with open(guide, encoding="utf-8") as f:
+            text = f.read()
+        with open(os.environ["CYS_DEPTS_JSON"], "w") as f:        # 닫음
+            json.dump({"depts": {}}, f)
+        again = make("~/일1")
+        self.assertEqual((again["state"], again["fail_reason"]), ("failed", "claude_md_conflict"))
+        with open(os.environ["CYS_DEPT_CATALOG"]) as f:
+            self.assertNotIn(again["key"], json.load(f)["departments"], "실패한 요청이 등록을 남겼다")
+        with open(guide, encoding="utf-8") as f:
+            self.assertEqual(text, f.read(), "사용자 폴더의 파일을 건드렸다")
+        third = make("~/일2")
+        self.assertEqual(third["state"], "created", third.get("events"))
+
+    def test_failed_request_with_a_live_maker_still_holds_the_name(self):
+        rid = self.proposed_confirmed("가부서")
+        r = self.req(rid)
+        self._cat_put(r["key"], "가부서")
+        r.update(state="failed", fail_reason="create_hang", create_pid=os.getpid())   # 만들기 프로그램이 아직 돈다
+        self.m.save_req(r)
+        self.assertTrue(self.m.display_taken("가부서"), "아직 도는 만들기가 있는데 같은 이름을 또 받았다")
+
     def test_lock_busy_create_retries_next_tick(self):
         """[B] 중간: 윈 예약 잠금 실패(cys-dept exit 11)는 실패가 아니라 다음 틱 재시도."""
         rid = self.proposed_confirmed("가부서")
@@ -1561,13 +1597,12 @@ class TestC3F1Leftover(Base):
         r2 = self.req(rid2)
         self.assertEqual(r2["fail_reason"], "claude_md_conflict")
         self.assertNotIn("안내 파일", r2.get("leftover") or "", "사용자 파일을 이 요청의 잔여물로 적으면 안 된다")
-        self.assertIn("카탈로그 항목 1개", r2["leftover"])
+        self.assertFalse(r2.get("leftover"), "안내 파일 충돌은 등록하기 앞에 본다 — 남는 것이 없다")
 
-    def test_duplicate_repropose_then_discard_recreates(self):
+    def test_failed_leftover_does_not_hold_the_name_and_discard_recreates(self):
         rid, r = self.crash_with("ensure_dirs", PermissionError(13, "denied"))
         rc, o = self.propose("교육부")
-        self.assertEqual(rc, 5, o)                  # 남은 카탈로그가 이름을 잡고 있다 — 알림이 그것을 말해야 한다
-        self.assertEqual(o.get("reason"), "duplicate", o)
+        self.assertEqual(rc, 0, o)                  # master#5193a334: 실패한 요청의 남은 카탈로그는 이름을 잡지 않는다(다시 할 수 있게)
         rc, o = self.run_cmd("discard", rid)
         self.assertEqual(rc, 0, o)
         self.assertEqual(sorted(o["removed"]), ["catalog", "mission"])

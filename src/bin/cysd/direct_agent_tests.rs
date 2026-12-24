@@ -875,3 +875,22 @@ fn c1_a_return_lost_settlement_arms_nothing() {
     let _ = bind_with_return_lost(&fx.daemon, s.id, Some(1), Some(json!({"from": "surface:900"})));
     assert!(s.inject_track.submit_check().is_none(), "Return 을 쓰지 않은 결판에 제출 확인을 세웠다");
 }
+
+/// ★(TICKET=sweep-cysd-1224 F7) 적색→녹색: 두 부서의 **같은 번호** 좌석이 본부로 보고한다 — 보낸 쪽 데몬이 다르면 남남이다.
+/// 뒤 글이 앞 글을 밀어내지 않고, 각자의 Return 이 자기 글만 제출한다. 소켓을 안 싣는 옛 CLI 는 종전 규칙 그대로(위 시험).
+#[test]
+fn sweep1224_f7_same_number_from_two_daemons_are_two_callers() {
+    let fx = fx("sweep1224-f7");
+    let s = seat(&fx, true);
+    let say = |sock: &str, text: &str| {
+        id_of(&rpc(&fx, "surface.send_text", json!({"surface_id": s.id, "text": text, "from": "surface:3", "from_socket": sock})))
+    };
+    let enter = |sock: &str| rpc(&fx, "surface.send_key", json!({"surface_id": s.id, "key": "Return", "from": "surface:3", "from_socket": sock}));
+    let a = say("/d/edu/cysd.sock", "교육부 보고");
+    let b = say("/d/ops/cysd.sock", "운영부 보고");
+    assert!(events(&fx, "surface.submit_undelivered").is_empty(), "다른 부서의 글이 앞 글을 밀어냈다");
+    let k = enter("/d/edu/cysd.sock");
+    assert_eq!(k["result"]["request_id"], json!(a), "앞 부서의 Return 이 남의 글을 제출했다: {k}");
+    let k = enter("/d/ops/cysd.sock");
+    assert_eq!(k["result"]["request_id"], json!(b), "{k}");
+}

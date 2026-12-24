@@ -421,3 +421,44 @@ fn modaltail_auto_check_notice_is_not_lost_without_a_master() {
     assert_eq!(scan("auto_check_120x40"), 1, "끝난 마스터");
     assert_eq!(scan("dismissed"), 0, "창이 닫히면 걷힌다");
 }
+
+/// ★(TICKET=sweep-cysd-1224 F4) 적색→녹색: 같은 좌석이 5분 안에 **다른 명령**으로 다시 물으면 마스터를 다시 깨운다(깨우는 글은 글자가 같다) ·
+/// 마스터가 없어 못 깨운 카드는 마스터가 돌아오면 그 카드로 깨운다(카드는 그대로 하나).
+#[test]
+fn sweep1224_f4_second_approval_window_still_wakes_the_master() {
+    let fx = fx("sweep1224-f4");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    fx.daemon.next_id.fetch_max(3590, std::sync::atomic::Ordering::SeqCst); // 같은 글 억제는 프로세스 전역 — 이웃 시험과 번호를 비킨다
+    let w = agent_pane_settled(&fx, "worker-1", P + 3591);
+    let first = include_str!("testdata/claude_2_1_357_bash_120x40.txt").to_string();
+    let second = first.replace("curl -s http://127.0.0.1:9/x -o out.bin", "rm -r build/output");
+    let third = first.replace("curl -s http://127.0.0.1:9/x -o out.bin", "git push origin main");
+    assert!(second != first && third != first, "전제: 화면 글감");
+    let mut debounce: std::collections::HashMap<(u64, String), f64> = std::collections::HashMap::new();
+    let cards = || fx.daemon.pending_daemon_approvals(w.id).len();
+    let told = |m: &Arc<Surface>| m.pending_queue.lock().unwrap().iter().filter(|e| e.text.contains("승인 프롬프트 대기")).count();
+
+    // 마스터 없음 — 카드만 선다.
+    show_sized(&w, 40, 120, &first);
+    crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+    assert_eq!(cards(), 1);
+    // 마스터가 돌아오고 1분이 지남 → 같은 카드로 깨운다.
+    let m = pane(&fx, "master", P + 3590);
+    debounce.values_mut().for_each(|t| *t -= 61.0);
+    crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+    assert_eq!((told(&m), cards()), (1, 1), "마스터가 없던 때의 카드가 끝까지 알려지지 않았다");
+    debounce.values_mut().for_each(|t| *t -= 61.0);
+    crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+    assert_eq!((told(&m), cards()), (1, 1), "실은 뒤에는 되풀이하지 않는다");
+
+    // 배달됨 → 5분 안에 다른 명령의 창.
+    m.pending_queue.lock().unwrap().clear();
+    show_sized(&w, 40, 120, &second);
+    crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+    assert_eq!((told(&m), cards()), (1, 1), "다른 명령의 창인데 마스터를 깨우지 않았다");
+    // 앞 글이 아직 큐에 있으면 또 싣지 않는다(마스터가 곧 그 화면을 읽는다).
+    show_sized(&w, 40, 120, &third);
+    crate::governance::scan_approvals_once(&fx.daemon, &mut debounce);
+    assert_eq!(told(&m), 1, "큐에 서 있는 같은 글이 겹쳤다");
+}

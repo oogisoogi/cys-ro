@@ -5046,7 +5046,7 @@ def _read_worker_todo():
     글롭 집계로 교체 — 다중 워커 환경에서 잘못된/일부 todo 만 읽는 결함 봉합."""
     rdir = os.path.join(os.environ.get("CYS_PACK_DIR", os.path.join(HOME, ".cys", "pack")),
                         "round")
-    files = sorted(glob.glob(os.path.join(rdir, "WORKER*_TODO.md")))
+    files = sorted(glob.glob(os.path.join(glob.escape(rdir), "WORKER*_TODO.md")))
     if not files:
         return {"path": os.path.join(rdir, "WORKER*_TODO.md"), "exists": False}
     open_items = done_items = 0

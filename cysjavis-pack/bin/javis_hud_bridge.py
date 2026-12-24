@@ -1474,7 +1474,7 @@ def skill_sources(home=None):
     srcs = [(os.path.join(ROOT, "skills"), "pack"),
             (os.path.join(home, ".claude", "skills"), "claude")]
     prefix = ".claude-"
-    for d in sorted(glob.glob(os.path.join(home, prefix + "*", "skills"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(os.fspath(home)), prefix + "*", "skills"))):
         suffix = os.path.basename(os.path.dirname(d))[len(prefix):]   # .claude-<라벨>
         srcs.append((d, suffix or "claude"))
     return srcs

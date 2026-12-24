@@ -88,7 +88,7 @@ def _dept_pack(name):
 def _discover_dept_configs():
     """~/.cys/claude-* 중 basename에 'dept-'가 있는 account config dir → [(acctdir, dept명)]."""
     out = []
-    for d in sorted(glob.glob(os.path.join(CYS_DIR, "claude-*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(CYS_DIR), "claude-*"))):
         if not os.path.isdir(d):
             continue
         name = _dept_name(os.path.basename(d))

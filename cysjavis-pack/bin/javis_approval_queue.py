@@ -650,7 +650,7 @@ def _item_defect(obj):
 def _items_scan():
     """({key: item}, [(손상 경로, 사유)]) — 항목별 파일 전수(디렉토리 부재 = 빈 집합)."""
     items, corrupt = {}, []
-    for p in sorted(glob.glob(os.path.join(ITEMS_DIR, "*.json"))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(ITEMS_DIR), "*.json"))):
         obj, err = _read_json(p)
         why = err if obj is None else _item_defect(obj)
         if why:
@@ -1740,9 +1740,9 @@ def _retention_sweep(state, items, ttl):
                                 "note": "세대 보존(폐기 0) — 리플레이가 오래된 세대부터 이어 읽는다"})
     marker_ttl = MARKER_TTL_DAYS * 86400
     for pat in (".digest-sent-*", "digest-*.md", "*.tmp.*", "*.corrupt-*", "*.lock.stale.*"):
-        for p in glob.glob(os.path.join(APPROVALS_DIR, pat)) + \
-                glob.glob(os.path.join(ITEMS_DIR, pat)) + \
-                glob.glob(os.path.join(ITEM_LOCKS_DIR, pat)):   # 1124 fix2: rid 잠금의 stale 회수 잔재
+        for p in glob.glob(os.path.join(glob.escape(APPROVALS_DIR), pat)) + \
+                glob.glob(os.path.join(glob.escape(ITEMS_DIR), pat)) + \
+                glob.glob(os.path.join(glob.escape(ITEM_LOCKS_DIR), pat)):   # 1124 fix2: rid 잠금의 stale 회수 잔재
             with contextlib.suppress(OSError):
                 age = time.time() - os.path.getmtime(p)
                 limit = 3600 if ".tmp." in os.path.basename(p) else marker_ttl
@@ -2304,7 +2304,7 @@ def cmd_submit(a):
 def cmd_collect_escalations(a):
     """esc-bundle 수거 → 항목화(class=escalation) → routing 경유 리뷰어1 배달(설계 §4)."""
     tasks_dir = a.tasks_dir or TASKS_DIR
-    bundles = sorted(glob.glob(os.path.join(tasks_dir, "*.esc-bundle.json")))
+    bundles = sorted(glob.glob(os.path.join(glob.escape(os.fspath(tasks_dir)), "*.esc-bundle.json")))
     if not bundles:
         print(json.dumps({"result": "empty", "scanned": 0}, ensure_ascii=False))
         return EXIT_EMPTY

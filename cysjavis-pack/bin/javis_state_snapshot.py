@@ -385,18 +385,19 @@ def default_sources(home=HOME, state_root=None, depts_json=None, windows=None, l
     for _lane, proj_round, card in lanes:
         _add_src(os.path.join(proj_round, ROUND_CARD))
         # D-07: 종전엔 glob 0건이 조용한 0이라 phoenix 세대에서 노드 TODO 누락이 보이지 않았다.
-        todo_pattern = os.path.join(proj_round, ROUND_TODO_GLOB)
+        folder = _glob.escape(os.fspath(proj_round))
+        todo_pattern = os.path.join(folder, ROUND_TODO_GLOB)
         todos = [p for p in sorted(_glob.glob(todo_pattern)) if not _capture_excluded(p)]
-        for p in todos or [todo_pattern]:
+        for p in todos or [os.path.join(proj_round, ROUND_TODO_GLOB)]:
             _add_src(p)
         # 법 묶음은 레인마다 있을 수도 없을 수도 있다(현재 본부만) — 0건은 누락이 아니다(패턴을 남기지 않는다).
-        for p in sorted(_glob.glob(os.path.join(proj_round, LAW_CORPUS_GLOB))):
+        for p in sorted(_glob.glob(os.path.join(folder, LAW_CORPUS_GLOB))):
             if not _capture_excluded(p):
                 _add_src(p)
         if card:
             _add_src(card)   # 레인 round 카드와 같은 경로(중복 제거 · 우리 판 D14 — 본부도 `~/.cys/pack/round/SESSION_STATE.md`)
     srcs.extend(sorted(_glob.glob(os.path.join(
-        home, ".claude*", "projects", "*", "memory", "*.md"))))
+        _glob.escape(os.fspath(home)), ".claude*", "projects", "*", "memory", "*.md"))))
     return srcs
 
 # GC 파라미터

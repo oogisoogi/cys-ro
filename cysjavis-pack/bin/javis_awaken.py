@@ -151,7 +151,7 @@ def _candidate_files(cwd, since, dirs):
     found = []
     for d in dirs:
         for v in variants:
-            for p in glob.glob(os.path.join(d, "projects", slug(v), "*.jsonl")):
+            for p in glob.glob(os.path.join(glob.escape(os.fspath(d)), "projects", slug(v), "*.jsonl")):
                 try:
                     if os.path.getmtime(p) >= floor and (p, "slug") not in found:
                         found.append((p, "slug"))
@@ -161,7 +161,7 @@ def _candidate_files(cwd, since, dirs):
         return found
     norms = set(_norm(v) for v in variants)
     for d in dirs:
-        for p in glob.glob(os.path.join(d, "projects", "*", "*.jsonl")):
+        for p in glob.glob(os.path.join(glob.escape(os.fspath(d)), "projects", "*", "*.jsonl")):
             try:
                 if os.path.getmtime(p) < floor:
                     continue
@@ -391,7 +391,7 @@ def cmd_status(a):
     d = _state_dir()
     here = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s" % (os.environ.get("CYS_SOCKET") or "base"))
     rows = []
-    for p in sorted(glob.glob(os.path.join(d, "*.json"))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(os.fspath(d)), "*.json"))):
         try:
             with open(p, encoding="utf-8") as f:
                 r = json.load(f)

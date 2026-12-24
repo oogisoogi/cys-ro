@@ -645,10 +645,14 @@ DEPT_STATUS_TIMEOUT = 5   # 부서 데몬 응답 대기(초) — 초과 = 그 �
 LEDGER_TIMEOUT = 5        # ★A3-b: `cys ps` 원장 조회 대기(초) — 초과 = 원장 신뢰 불가(패턴 폴백)
 
 
+def _dept_socket_files():
+    return glob.glob(DEPT_SOCKET_GLOB.replace("~", glob.escape(os.path.expanduser("~")), 1))
+
+
 def _active_dept_count():
     """호환 래퍼 — 부서 소켓(cys-dept-*/cys.sock) 파일 존재 개수(구 '활성 부서' 정의).
     ★A3 이후 measure() 는 이 값을 쓰지 않는다(활성 = 데몬 응답 · _dept_roster). 외부 호출자 보존용."""
-    return len(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB)))
+    return len(_dept_socket_files())
 
 
 SOCKET_PROBE_TIMEOUT = 0.3   # ★A3-c: 리스너 유무만 보는 연결 프로브(로컬 unix 소켓 · 밀리초 단위)
@@ -704,7 +708,7 @@ def _dept_sockets(windows=None):
     (CYS_DEPTS_JSON · 기본 ~/.cys/depts.json)의 socket 값으로 묻는다. 판정은 종전처럼 `cys status` 왕복이 한다."""
     if not (os.name == "nt" if windows is None else windows):
         out = []
-        for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+        for sock in sorted(_dept_socket_files()):
             name = os.path.basename(os.path.dirname(sock))
             if name.startswith("cys-dept-"):
                 name = name[len("cys-dept-"):]
@@ -2886,7 +2890,7 @@ def _ledger_servers(override=None, socket_path=None):
     except (subprocess.SubprocessError, OSError, ValueError):
         return None, ["servers(ledger)"]     # 현재 레인 실패 = 원장 신뢰 불가 → 패턴 폴백
     lane_sock = os.environ.get("CYS_SOCKET")
-    for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+    for sock in sorted(_dept_socket_files()):
         if lane_sock and os.path.abspath(sock) == os.path.abspath(lane_sock):
             continue                         # 현재 레인과 같은 소켓 — 이미 셌다
         name = os.path.basename(os.path.dirname(sock))

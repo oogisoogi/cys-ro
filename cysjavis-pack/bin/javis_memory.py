@@ -198,7 +198,8 @@ def _read_for_rewrite(path):
     """되쓰기 앞 판독 — UTF-8 이 아니면 예외(쓰기 금지). 읽기 전용 명령은 종전대로 관대하게 읽는다."""
     try:
         with open(path, encoding="utf-8") as f:
-            return f.read()
+            text = f.read()  # 잘린 BOM 도 엄격 판독한 뒤 색인 맨 앞의 온전한 BOM 만 뗀다
+        return text[1:] if text.startswith("\ufeff") and os.path.basename(path) == INDEX_FILE else text
     except UnicodeDecodeError:
         raise NotUtf8("%s 를 읽지 못해 아무것도 바꾸지 않았습니다. 메모장에서 열어 「다른 이름으로 저장」 → 인코딩을 "
                       "UTF-8 로 골라 저장한 뒤 다시 해 주세요: %s" % (os.path.basename(path), path))
@@ -360,7 +361,7 @@ def collect_desc_problems(mdir):
     index_path = os.path.join(mdir, INDEX_FILE)
     if not os.path.isfile(index_path):
         return problems
-    index_text = open(index_path, encoding="utf-8", errors="replace").read()
+    index_text = open(index_path, encoding="utf-8-sig", errors="replace").read()
     for fn, hook in index_rows(index_text):
         fpath = os.path.join(mdir, fn)
         if not os.path.isfile(fpath):
@@ -597,6 +598,10 @@ def cmd_retire(mdir, args):
 
             kept = [ln for ln in lines if not _is_row_of(ln)]
             removed = len(lines) - len(kept)
+            # 색인 줄이 없거나 두 줄이어도 지운 뒤가 깨끗하면 은퇴한다 — 거절은 죽은 링크가 남을 때만.
+            if fn in index_links("".join(kept)):
+                return fail(2, "MEMORY.md 의 다른 줄에 %s 링크가 남아 있어 아무것도 바꾸지 않았습니다 — 그 링크를 지운 뒤 "
+                               "다시 은퇴하세요(확인 = verify)" % fn)
             os.makedirs(rdir, exist_ok=True)
             _write_text_atomic(rpath, new_text)
             os.unlink(fpath)

@@ -234,16 +234,20 @@ export function restartPlan(sit: ReviveSit, old: MasterRow | null | undefined): 
 /** role.claim_denied 사건 칸(handlers.rs surface.create · 전부 의심). */
 export interface Denial {
   seat_blocked?: unknown;
+  takeover_requested?: unknown;
   takeover_cancelled?: unknown;
   seat_human_recent?: unknown;
 }
 
 /** 거절 뒤 다음 걸음(순수). 사건 없음 = 까닭 모름 → 자동 재시도 0(실패 안내 + 다시 누를 수 있음). */
-export function denialNext(ev: Denial | null, autoUsed: boolean): "hold_human" | "retry" | "fail" {
+export function denialNext(ev: Denial | null, autoUsed: boolean, alive = false): "hold_human" | "unresponsive" | "retry" | "fail" {
   if (!ev) return "fail";
   const human = ev.seat_human_recent === true || (typeof ev.takeover_cancelled === "string" && ev.takeover_cancelled.includes("사람 입력"));
   if (human) return "hold_human";
-  if (ev.seat_blocked === "seat_not_claimable" && !autoUsed) return "retry";
+  // 승계 요청은 생존 증거가 아니다. 빈자리 판정 불가(Unknown)도 같은 거절이다.
+  if (ev.seat_blocked !== "seat_not_claimable" || ev.takeover_requested === false) return "fail";
+  if (alive) return "unresponsive";
+  if (!autoUsed) return "retry";
   return "fail";
 }
 
@@ -315,6 +319,8 @@ export type RevivePhase =
   | { kind: "wakefail" }
   | { kind: "restarting"; at: number; before: number | null; beforeAlive: boolean }
   | { kind: "retry_wait"; at: number }
+  | { kind: "unresponsive"; sid: number; at: number }
+  | { kind: "recovered" }
   | { kind: "hold_human" }
   | { kind: "draft_block"; sid: number }
   | { kind: "restartfail"; why: string }
@@ -348,6 +354,12 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
       return { key: "restarting", tone: "err", title: "마스터를 다시 켜는 중이에요.", body: "30초쯤 걸려요.", buttons: ["restart"], locked: "restart", lockLabel: "켜는 중…" };
     case "retry_wait":
       return { key: "retry_wait", tone: "err", title: "꺼진 마스터 자리를 정리하는 중이에요.", body: "1분 뒤 저절로 한 번 더 켜 볼게요.", buttons: ["help"] };
+    case "unresponsive":
+      if (sit.kind !== "ok" && sit.kind !== "idle") break;
+      return { key: "unresponsive", tone: "err", title: "마스터 창은 켜져 있지만 답이 없어요.", body: "마스터 창에 질문이 떠 있으면 답해 주세요.", buttons: ["work"] };
+    case "recovered":
+      if (sit.kind !== "ok") break;
+      return { key: "recovered", tone: "wait", title: "마스터가 다시 켜졌어요.", body: "", buttons: [] };
     case "hold_human":
       return { key: "hold_human", tone: "err", title: "마스터 창에 방금 누가 글을 쓰고 있어 기다리고 있어요.", body: "쓰던 글을 지우지 않으려고 멈췄어요. 그 창을 다 쓰신 뒤 다시 눌러 주세요.", buttons: ["restart", "work"] };
     case "draft_block":

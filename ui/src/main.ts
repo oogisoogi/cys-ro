@@ -4042,7 +4042,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
       toast(
         "watchdog",
         "전출 불가",
-        `이 pane 은 앞선 전출이 다른 부서(surface:${prior?.destSid})에서 인수 확인 대기 중입니다 — 그쪽을 먼저 확인한 뒤 원본을 닫거나, 같은 부서로 다시 전출해 인수 확인을 재개하세요`,
+        `다른 부서의 ${prior?.role} 창(${prior?.destSid})에서 인계를 기다리고 있어요. 그 부서로 다시 옮기면 확인을 이어가요.`,
       );
       return;
     case "resume":
@@ -4199,6 +4199,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
         // 신뢰 관문에 걸려 각성하지 못한 좌석을 '완료'로 읽을 수 있다(codex 적대검증 blocking).
         stickyToast("transfer", "feed", "전출 진행 중", "새 노드 기동·좌석 확정 대기…");
         const readyBy = Date.now() + 60_000;
+        let assignedRole: string | null = null;
         while (Date.now() < readyBy) {
           await new Promise((res) => setTimeout(res, 3000));
           const rr = (await invoke("list_surfaces", { socket: destSock }).catch(() => null)) as {
@@ -4209,10 +4210,11 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           );
           if (picked != null) {
             agentSid = picked;
+            assignedRole = rr?.surfaces.find((s) => s.surface_id === picked)?.role ?? null;
             break;
           }
         }
-        if (agentSid == null) {
+        if (agentSid == null || !assignedRole) {
           // 확정 실패 = 목적지를 모른다. 여기서 원본을 닫으면 **아무도 받지 않는 인계**가 된다.
           // 실패 방향은 언제나 '전출 안 함'이다 — 아래 catch 의 보상 롤백으로 보낸다.
           throw new Error(
@@ -4226,7 +4228,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           await invoke("send_input", {
             socket: destSock,
             surfaceId: agentSid,
-            data: handoffInstruction(srcRole, handoffPath!),
+            data: handoffInstruction(assignedRole, handoffPath!),
             queued: true,
             // queued 는 배달자(Origin::Queue)가 별도로 기록하지만, 표식을 붙여 두면 경로가 바뀌어도
             // "UI 가 만든 문안"이라는 사실이 유지된다(누락 재발 방지 규칙: UI 조립 = 표식).
@@ -4245,7 +4247,7 @@ async function transferCrossDept(sid: number, srcWs: Workspace, destWs: Workspac
           destSid: agentSid,
           launcherSid: newSid,
           handoffPath: handoffPath!,
-          role: srcRole,
+          role: assignedRole,
           wantAgent,
           entryId: receipt.entryId,
           durable: receipt.durable,
@@ -4338,7 +4340,7 @@ async function awaitHandoffAck(
     "transfer",
     "feed",
     "전출 진행 중",
-    `인계 적재됨(항목 ${rec.entryId ?? "?"}${rec.durable === false ? " · 내구 미확정" : ""}) · 목적지 surface:${rec.destSid} 의 인수 확인 대기(최대 ${TRANSFER_ACK_WAIT_SECS}초)…`,
+    `${rec.role} 창에서 인계를 확인할 때까지 최대 ${TRANSFER_ACK_WAIT_SECS}초 기다려요. (창 ${rec.destSid} · 항목 ${rec.entryId ?? "?"}${rec.durable === false ? " · 저장 미확인" : ""})`,
   );
   // ★(0.14.31 · 성찰 확인 · major · 계획 C2) 보류·실패의 **단일 출구**.
   //
@@ -4355,7 +4357,7 @@ async function awaitHandoffAck(
     if (drop) transfersInFlight.delete(recKey);
     else transfersInFlight.set(recKey, { ...rec, state: "awaiting-ack" });
     render();
-    toast("watchdog", "전출 보류", `${note} — ${tail}`);
+    toast("watchdog", "전출 보류", `${rec.role} · ${note} — ${tail}`);
   };
   let verdict: CloseVerdict = { close: false, hold: "not-acked", gone: false, note: "관측 전" };
   try {
@@ -4418,7 +4420,7 @@ async function awaitHandoffAck(
     toast(
       "feed",
       "부서 전출 완료",
-      `→ ${wsLabel(destWs)} (surface:${rec.destSid}) · 런처 셸 surface:${rec.launcherSid} 는 남아 있습니다(기동 완료 후 닫으세요)`,
+      `${wsLabel(destWs)}의 ${rec.role} 창(${rec.destSid})으로 옮겼어요. 새 창이 준비되면 시작할 때 쓴 창(${rec.launcherSid})을 닫아 주세요.`,
     );
     return;
   }

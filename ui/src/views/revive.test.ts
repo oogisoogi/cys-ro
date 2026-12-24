@@ -78,6 +78,7 @@ class Env {
   hints: Array<string | null> = [];
   helps = 0;
   changes = 0;
+  painted?: string;
   nextSid = 100;
   /** start_master 의 n 번째 호출을 어떻게 할지 · 기본 = 새 마스터 좌석(옛 마스터 역할 회수) */
   startPlan: StartPlan = async (_n, env) => env.spawnMaster();
@@ -108,7 +109,7 @@ class Env {
       focusSeat: (sid) => void this.focused.push(sid),
       workHint: (t) => void this.hints.push(t),
       openHelp: () => void this.helps++,
-      changed: () => void this.changes++,
+      changed: () => { this.changes++; this.painted = this.band()?.key; },
       accounts: () => this.accounts,
     };
     this.book = new ReviveBook(d);
@@ -496,6 +497,70 @@ describe("다시 켜기 — 거절·자동 재시도·잠금(4군 ①)", () => {
     base(e);
     e.rows[0].agent_alive = false;
   };
+  const denied: StartPlan = async (_, e) => {
+    e.emit("role.claim_denied", null, { role: "master", path: "surface.create", seat_blocked: "seat_not_claimable", takeover_requested: true });
+    throw DENIED_ERR;
+  };
+  it("cx-cysr-ui3-1224 깨워도 답 없는 산 마스터 → 그 창 보기 · 답하거나 꺼지면 걷음", async () => {
+    for (const alive of [true, false]) {
+      const e = new Env(base);
+      e.rows[0].idle_secs = 900;
+      e.observe();
+      e.emit("master.idle", 5, {});
+      await e.book.wake();
+      await e.advance(WAKE_TIMEOUT_MS);
+      e.startPlan = denied;
+      await e.book.restart();
+      expect(e.band()?.buttons).toEqual(["work"]);
+      e.book.toWork();
+      expect([e.views, e.focused]).toEqual([["work"], [5]]);
+      await e.advance(RETRY_DELAY_MS);
+      e.observe();
+      expect(e.band()?.key).toBe("unresponsive");
+      expect(e.book.counts.autoRetry + e.book.counts.close).toBe(0);
+      e.rows[0].agent_alive = alive;
+      if (alive) e.rows[0].idle_secs = 0;
+      e.observe();
+      expect(e.band()?.key).toBe(alive ? undefined : "down_agent");
+    }
+  });
+  it("cx-cysr-ui3-1224 누른 뒤 좌석 조회가 실패해도 꺼진 마스터는 켠다(본부가 답하지 않을 때의 길)", async () => {
+    const e = new Env(dead);
+    e.observe();
+    e.org = () => { throw new Error("no answer"); };
+    await e.book.restart();
+    expect(e.starts).toBe(1);
+  });
+  it("cx-cysr-ui3-1224 자동 차례 직전 살아남 → 다시 켜지 않고 알림", async () => {
+    const e = new Env(dead);
+    e.startPlan = denied;
+    e.observe();
+    await e.book.restart();
+    e.rows[0].agent_alive = true;
+    await e.advance(RETRY_DELAY_MS);
+    expect(e.starts).toBe(1);
+    expect(e.band()?.key).toBe("recovered");
+    await e.advance(10_000);
+    expect(e.band()).toBe(null);
+  });
+  it("cx-cysr-ui3-1224 자동 차례에 살아 있는 자리로 거절 → 그 창 보기", async () => {
+    const e = new Env(dead);
+    e.startPlan = async (n, env) => {
+      if (n === 2) env.rows[0].agent_alive = true;
+      return denied(n, env);
+    };
+    e.observe();
+    await e.book.restart();
+    await e.advance(RETRY_DELAY_MS);
+    expect(e.starts).toBe(2);
+    expect(e.painted).toBe("unresponsive");
+    expect(e.band()?.buttons).toEqual(["work"]);
+    e.observe();
+    expect(e.band()?.key).toBe("unresponsive");
+    e.rows[0].working = true;
+    e.observe();
+    expect(e.band()).toBe(null);
+  });
   it("거절 3회 주입(seat_not_claimable) → 자동 재시도 ≤ 1 · 그 뒤 실패 안내 · 30분 지나도 start_master 2", async () => {
     const e = new Env(dead);
     e.startPlan = async (_n, env) => {

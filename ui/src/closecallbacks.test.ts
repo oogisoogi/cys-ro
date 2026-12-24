@@ -393,6 +393,44 @@ describe("S6 actual transfer and compensation", () => {
     expect(h.closeCalls().map(c => c.args)).toEqual([{ socket: SOURCE, surfaceId: 42 }]);
   });
 
+  test("cx-cysr-ui3-1224 worker-2 앞으로 인계 · 확인 파일과 배정 이름이 모두 맞을 때만 원본 종료", async () => {
+    const source = ws(1, SOURCE, [42]), dest = ws(2, DEST, [80]), h = harness([source, dest]);
+    let now = 1000, launched = false, ack = false, role = "worker-2";
+    h.scope.Date = { now: () => now };
+    h.scope.setTimeout = (fn: () => void, ms: number) => { now += ms; fn(); };
+    h.script((cmd, args) => {
+      if (cmd === "list_surfaces") {
+        const worker = { role: "worker", agent: "claude", agent_alive: true };
+        if (args.socket === SOURCE) return { surfaces: [{ ...worker, surface_id: 42, live_cwd: "/fixture" }] };
+        const old = { ...worker, surface_id: 80 };
+        const next = { ...worker, surface_id: 91, created_by: 90, role, created_at: 10 };
+        return { surfaces: launched ? [old, next] : [old] };
+      }
+      if (cmd === "send_input" && args.surfaceId === 90) launched = true;
+      if (cmd === "read_text_head" && args.path.endsWith(".received")) return ack ? "received" : "";
+    });
+    await h.api.transferCrossDept(42, source, dest);
+    const rec = h.api.transfersInFlight.get(key(42, SOURCE));
+    expect(rec?.role).toBe("worker-2");
+    expect(rec.state).toBe("awaiting-ack");
+    expect(h.closeCalls()).toEqual([]);
+    expect(h.toasts.at(-1)).toContain("worker-2");
+    ack = true;
+    role = "worker-3";
+    await h.api.transferCrossDept(42, source, dest);
+    expect(h.closeCalls()).toEqual([]);
+    role = "worker-2";
+    await h.api.transferCrossDept(42, source, dest);
+    h.noSetupFaults();
+    const sends = h.calls.filter(c => c.command === "send_input").map(c => c.args);
+    expect(sends.map(s => s.surfaceId)).toEqual([42, 90, 91]);
+    expect(sends[0].data).toContain(rec.handoffPath);
+    expect(sends[2].data).toBe(handoffInstruction("worker-2", rec.handoffPath));
+    expect(h.calls.filter(c => c.command === "read_text_head").slice(1).every(c => c.args.path === handoffAckPath(rec.handoffPath))).toBe(true);
+    expect(h.closeCalls().map(c => c.args)).toEqual([{ socket: SOURCE, surfaceId: 42 }]);
+    expect(h.toasts.at(-1)).toContain("worker-2");
+  });
+
   test("once launch was sent, a send failure never automatically kills the destination launcher", async () => {
     const source = ws(1, SOURCE, [42]); const dest = ws(2, DEST, []); const h = harness([source, dest]);
     h.scope.setTimeout = (callback: () => void, ms: number) => {

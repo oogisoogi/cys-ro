@@ -31,6 +31,7 @@ async function cardSlide(pres, d) {
 async function questionSlide(pres, d) {
   const s = pres.addSlide({ masterName: "BLACK" });
   box(pres, s, "rect", { x: 0.6, y: 0.7, w: 0.36, h: 0.36, fill: RED, name: "dot" });
+  if (d.title) tx(s, d.title, { x: 1.15, y: 0.63, w: 8.25, h: 0.5, size: 18, bold: true, color: WHITE, font: FONT, name: "qTitle" });
   tx(s, d.qs[0], { x: 0.6, y: 1.35, w: 8.8, h: 1.7, size: 40, bold: true, color: WHITE, font: FONT, name: "q1" });
   tx(s, d.qs[1], { x: 0.6, y: 3.3, w: 8.8, h: 1.0, size: 24, color: DIM, font: FONT, name: "q2" });
 }

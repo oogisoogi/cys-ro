@@ -5,10 +5,11 @@ const FONT = "NanumMyeongjo";
 const SLATE = "2E3440", MIST = "ECEFF4", SILVER = "D8DEE9", SAGE = "8FA39B", DEEPSAGE = "5E726A", TEXT = "3B4252", WHITE = "FFFFFF";
 const THEME = { name: "MemorialQuiet", headFontFace: FONT, bodyFontFace: FONT,
   colors: { dk1: SLATE, lt1: WHITE, dk2: TEXT, lt2: MIST, accent1: SAGE, accent2: SILVER, accent3: DEEPSAGE, accent4: "4C566A", accent5: "A3ADBD", accent6: "7B8794", hlink: DEEPSAGE, folHlink: "7B8794" } };
-function layouts(pres) {
+function layouts(pres, d) {
   pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
   pres.defineSlideMaster({ title: "NIGHT", background: { color: SLATE }, objects: [] });
   pres.defineSlideMaster({ title: "MIST", background: { color: MIST }, objects: [
+    ...(d?.footer ? [{ text: { text: d.footer, options: { x: 1, y: H - 0.4, w: 8, h: 0.3, fontSize: 10, color: TEXT, fontFace: FONT, margin: 0, align: "center" } } }] : []),
     { placeholder: { options: { name: "title", type: "title", x: 1.0, y: 0.45, w: 8.0, h: 0.7, fontSize: 28, bold: true, color: TEXT, fontFace: FONT, margin: 0, valign: "middle", align: "center" }, text: "" } } ] });
 }
 async function titleSlide(pres, d) {

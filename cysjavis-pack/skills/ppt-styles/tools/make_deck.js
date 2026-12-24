@@ -53,7 +53,13 @@ function norm(v, tpl, where, src, key) {
   if (Array.isArray(tpl)) {
     let a = Array.isArray(v) ? v : (v == null ? [] : [v]);
     const el = tpl[0];
-    a = a.map((x, i) => (el === undefined ? x : norm(x, el, `${where}[${i}]`, src, null)));
+    a = a.map((x, i) => {
+      const at = `${where}[${i}]`;
+      if (key === "cards" && typeof x === "string") x = { lines: [x] };
+      if ((key === "fields" || key === "stats") && Array.isArray(el) && Array.isArray(x) && x.length > 2)
+        warn.push(`${at}: ${x.length}개 → 이 스타일은 앞 2개만 표시함`);
+      return el === undefined ? x : norm(x, el, at, src, null);
+    });
     return pad(a, key ? minCount(src, key) : 0, el, where);
   }
   if (tpl && typeof tpl === "object") {
@@ -102,7 +108,7 @@ async function main() {
             part.label += " (계속)";
             part.lime = part.after = ""; // 첫 질문의 뒷말
           } else if (key === "qs" && (m.no === 4 || m.no === 10)) {
-            part.qs[0] = "(계속) " + part.qs[0]; // 제목을 그리지 않는 두 스타일
+            part.qs[0] = "(계속) " + part.qs[0]; // 두 스타일은 첫 질문에 이어짐 표시
           } else part.title += " (계속)";
         }
         await st[fn](pres, part, p * cap); count++;

@@ -44,14 +44,20 @@ function hasBin(bin) {
 
 function args(argv) {
   const o = { fps: 30, subframes: 1, width: 1920, height: 1080 };
+  const numbers = ["fps", "subframes", "width", "height", "duration"];
+  const keys = [...numbers, "out", "stills", "audio"];
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) o[a.slice(2)] = argv[++i];
-    else rest.push(a);
+    if (!a.startsWith("--")) { rest.push(a); continue; }
+    const key = a.slice(2);
+    if (!keys.includes(key)) bad(`알 수 없는 옵션: ${a}`);
+    const value = argv[++i];
+    if (!value || value.startsWith("--")) bad(`${a} 뒤에 값이 필요하다`);
+    o[key] = value;
   }
   o.page = rest[0];
-  for (const k of ["fps", "subframes", "width", "height", "duration"]) if (o[k] !== undefined) o[k] = Number(o[k]);
+  for (const k of numbers) if (o[k] !== undefined) o[k] = Number(o[k]);
   return o;
 }
 
@@ -93,8 +99,10 @@ function scratchMake(dir) {
   for (const k of ["fps", "subframes", "width", "height"]) if (!(o[k] > 0) || !Number.isFinite(o[k])) bad(`--${k} 는 0보다 큰 수여야 한다`);
   if (o.duration !== undefined && !(Number.isFinite(o.duration) && o.duration > 0 && o.duration <= MAX_DURATION))
     bad(`--duration 은 0초보다 크고 ${MAX_DURATION}초 이하인 수여야 한다: ${o.duration}`);
-  const ts = o.stills ? String(o.stills).split(",").map(s => s.trim()).filter(Boolean).map(Number) : [];
+  const times = o.stills ? o.stills.split(",").map(s => s.trim()).filter(Boolean).map(Number) : [];
+  const ts = [...new Set(times)];
   if (o.stills && (!ts.length || ts.some(t => !Number.isFinite(t) || t < 0))) bad(`--stills 는 쉼표로 나눈 0 이상의 초여야 한다: ${o.stills}`);
+  if (ts.length !== times.length) console.log(`경고 --stills 중복 시각은 한 번만 찍는다: ${o.stills}`);
   if (o.audio && !fs.existsSync(o.audio)) bad(`배경음 파일이 없다: ${o.audio}`);
   if (o.duration) {
     scratchCheck(path.join(o.out, "frames"));   // 브라우저를 띄우기 전에 「남의 폴더를 지우게 되는가」부터 본다

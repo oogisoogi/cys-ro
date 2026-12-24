@@ -5,11 +5,13 @@ const FONT = "NanumSquareRound", XB = "NanumSquareRound ExtraBold";
 const SKY = "4CC9F0", YELLOW = "FFD166", CORAL = "EF476F", GREEN = "06D6A0", NAVY = "073B4C", WHITE = "FFFFFF";
 const THEME = { name: "KidsBright", headFontFace: FONT, bodyFontFace: FONT,
   colors: { dk1: NAVY, lt1: WHITE, dk2: "0B5C75", lt2: "E8F8FD", accent1: SKY, accent2: YELLOW, accent3: CORAL, accent4: GREEN, accent5: "118AB2", accent6: "F78C6B", hlink: "118AB2", folHlink: "0B5C75" } };
-function layouts(pres) {
+function layouts(pres, d) {
   pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
+  const footer = () => d?.footer ? [{ text: { text: d.footer, options: { x: 0.5, y: H - 0.4, w: 9, h: 0.3, fontSize: 10, color: NAVY, fontFace: FONT, margin: 0 } } }] : [];
   pres.defineSlideMaster({ title: "SKY", background: { color: SKY }, objects: [] });
-  pres.defineSlideMaster({ title: "SUN", background: { color: YELLOW }, objects: [] });
+  pres.defineSlideMaster({ title: "SUN", background: { color: YELLOW }, objects: footer() });
   pres.defineSlideMaster({ title: "WHITE", background: { color: WHITE }, objects: [
+    ...footer(),
     { placeholder: { options: { name: "title", type: "title", x: 0.5, y: 0.3, w: 9.0, h: 0.85, fontSize: 36, color: NAVY, fontFace: XB, margin: 0, valign: "middle", align: "left" }, text: "" } } ] });
 }
 async function titleSlide(pres, d) {

@@ -747,6 +747,16 @@ pub(crate) fn release_role_after_agent_death_if(
     if released == "master" {
         *daemon.master_claimed_at.lock().unwrap() = None;
     }
+    // ★1.1.25(TICKET=sweep-cysd-1224 F11) 거둔 역할 앞으로 선 글은 보존소로 옮긴다 — 여기 두면 같은 역할의 새 좌석은 빈손이고, 역할 없는 이
+    //   좌석이 닫힐 때 그대로 버려진다. 다음 틱의 rehome_restored_queue 가 그 역할을 새로 쥔 좌석(이 좌석이 되살아나면 이 좌석)에 넣는다.
+    let parked = {
+        let mut rq = daemon.restored_queue.lock().unwrap();
+        park_active_into(&mut rq, s, &released)
+    };
+    if !parked.is_empty() {
+        publish_parked(daemon, s.id, &released, "role_released", &parked);
+        daemon.persist_queue_state();
+    }
     persist_topology(daemon);
     daemon.bus.publish(
         "role.released",
@@ -2656,14 +2666,21 @@ fn check_approvals(
             // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ①): 단 대기 항목의 감지 때 지문과 지금 창 지문이 다르면(패턴이
             //   사라지는 주기 없이 같은 꼴의 다른 창으로 바뀜) 옛 항목은 stale 로 닫고 이 창으로 새 항목을 세운다(60초 억제 무시 — 새 창이다).
             let rebound = daemon.has_pending_daemon_approval(s.id) && approval_rebind_stale(daemon, &s);
-            if !rebound && daemon.has_pending_daemon_approval(s.id) {
+            // ★1.1.25(TICKET=sweep-cysd-1224 F4) 카드는 섰는데 마스터 큐에 못 실은 깨우기(같은 글 억제 · 큐 참 · 마스터 없음)는 카드가 서 있는 동안
+            //   1분마다 다시 해 본다 — 종전에는 여기서 늘 돌아가 그 창은 끝까지 마스터에게 가지 않았다. 카드·이벤트는 다시 내지 않는다.
+            let wake_key = (s.id, format!("{name}:wake-again"));
+            let pending = !rebound && daemon.has_pending_daemon_approval(s.id);
+            let wake_again = pending && debounce.get(&wake_key).is_some_and(|at| now - at >= APPROVAL_WAKE_AGAIN_SECS);
+            if pending && !wake_again {
                 continue;
             }
             let key = (s.id, name.to_string());
-            if !rebound && debounce.get(&key).map(|t| now - t < 60.0).unwrap_or(false) {
+            if !rebound && !wake_again && debounce.get(&key).map(|t| now - t < 60.0).unwrap_or(false) {
                 continue;
             }
-            debounce.insert(key, now);
+            if !wake_again {
+                debounce.insert(key, now);
+            }
             let excerpt: String = hay[m.start()..]
                 .lines()
                 .next()
@@ -2677,32 +2694,36 @@ fn check_approvals(
             let screen_lines: Vec<&str> = hay.lines().collect();
             let match_row = hay[..m.start()].matches('\n').count();
             let command = approval_command_block(&screen_lines, match_row);
-            let readonly = approval_readonly_verdict(&command);
-            daemon.bus.publish(
-                "approval.request",
-                "feed",
-                Some(s.id),
-                json!({"surface_ref": cys::surface_ref(s.id), "role": role,
-                       "agent": agent, "pattern": name, "excerpt": excerpt,
-                       "command": command, "readonly": readonly}),
-            );
-            let body = if command.is_empty() {
-                excerpt.clone()
-            } else {
-                format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
-            };
-            daemon.push_feed_notification(
-                "approval",
-                &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
-                &body,
-                Some(s.id),
-            );
+            if !wake_again {
+                let readonly = approval_readonly_verdict(&command);
+                daemon.bus.publish(
+                    "approval.request",
+                    "feed",
+                    Some(s.id),
+                    json!({"surface_ref": cys::surface_ref(s.id), "role": role,
+                           "agent": agent, "pattern": name, "excerpt": excerpt,
+                           "command": command, "readonly": readonly}),
+                );
+                let body = if command.is_empty() {
+                    excerpt.clone()
+                } else {
+                    format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
+                };
+                daemon.push_feed_notification(
+                    "approval",
+                    &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
+                    &body,
+                    Some(s.id),
+                );
+            }
             // L2 방치 차단(2026-07-07 재발방지): 새 에피소드 1건당 master를 큐로 1회 각성 —
             // '즉각 승인' 산문 계약의 기계 배선(재발행 억제는 위 L3 코얼레싱이 보장).
             // 배달은 deliver_queued의 조용시점·typing-guard 규약을 그대로 탄다.
-            enqueue_master_wakeup(
+            // ★1.1.25(F4) 억제는 명령까지 같을 때만 — 깨우는 글은 좌석 번호와 「Do you want to proceed?」 뿐이라 다른 명령의 창도 글자가 같다.
+            let woken = enqueue_master_wakeup_keyed(
                 daemon,
                 s.id,
+                &command,
                 &format!(
                     "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라{}: {excerpt}",
                     cys::surface_ref(s.id),
@@ -2714,6 +2735,11 @@ fn check_approvals(
                     }
                 ),
             );
+            if woken == MasterWoken::Loaded {
+                debounce.remove(&wake_key);
+            } else {
+                debounce.insert(wake_key, now);
+            }
         }
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
@@ -2945,6 +2971,9 @@ fn approval_wakeup_suppressed(
         .is_some_and(|t| now - t < window_secs)
 }
 
+/// 못 실은 승인 깨우기를 다시 해 보는 사이(초) — 카드 감지의 60초 억제와 같은 값.
+const APPROVAL_WAKE_AGAIN_SECS: f64 = 60.0;
+
 fn approval_wakeup_window() -> f64 {
     env_u64("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", 300) as f64
 }
@@ -2967,6 +2996,12 @@ enum MasterWoken {
 /// 적재하지 않는다(자기 프롬프트에 큐 배달 시 다이얼로그 오입력 위험 — 승인·관문 카드는 화면의 비상 목록과 stalled escalation 이,
 /// 카드 없는 자동 모드 확인 창은 [`notify_master_window`] 가 사람에게 알린다).
 fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) -> MasterWoken {
+    enqueue_master_wakeup_keyed(daemon, detected_sid, "", text)
+}
+
+/// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.
+/// 아직 큐에 서 있는 같은 글은 `what` 과 무관하게 억제한다(마스터가 곧 그 좌석의 화면을 읽는다).
+fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, text: &str) -> MasterWoken {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
         return MasterWoken::NoMaster;
     };
@@ -2994,7 +3029,8 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
         if window > 0.0 {
             recent.retain(|_, t| now - *t <= 2.0 * window);
         }
-        if approval_wakeup_suppressed(&q, &recent, text, now, window) {
+        let key = format!("{what}{text}");
+        if approval_wakeup_suppressed(&q, &recent, &key, now, window) || (window > 0.0 && q.iter().any(|e| e.text == text)) {
             suppressed = true;
             None
         } else if q.len() >= 100 {
@@ -3005,7 +3041,7 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) ->
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
             let entry = daemon.next_queue_entry(text.to_string(), None, "governance-approval");
             q.push_back(entry.clone());
-            recent.insert(approval_wakeup_hash(text), now);
+            recent.insert(approval_wakeup_hash(&key), now);
             Some((entry, q.len()))
         }
     };
@@ -4654,10 +4690,13 @@ pub(crate) fn role_seat_hold(
     now: f64,
     dept_grace: Option<f64>,
 ) -> Option<&'static str> {
-    if s.role.lock().unwrap().is_none() {
-        return None;
-    }
     let seat = SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed));
+    if s.role.lock().unwrap().is_none() {
+        // ★1.1.25(TICKET=sweep-cysd-1224 F23) 역할이 없어도(거둬졌거나 다른 좌석이 가져감) 에이전트로 등록된 좌석이 빈 셸이면 보류한다 — `❯` 를 쓰는
+        //   셸 프롬프트(starship 등)는 빈 입력줄로 읽혀, 큐의 글이 셸 명령으로 실행됐다. 사람이 연 맨 셸은 종전대로 통과한다.
+        let vacant_agent = seat == SeatState::Empty && s.agent_meta.lock().unwrap().is_some();
+        return vacant_agent.then_some("empty_seat");
+    }
     match seat {
         SeatState::Empty => return Some("empty_seat"),
         SeatState::Unknown if now - s.created_at < SEAT_UNKNOWN_HOLD_SECS => {
@@ -6939,11 +6978,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     //   park 까지** 쥔다 — persist 스냅샷(restored_queue → surfaces)이 그 사이에 끼어들면 항목이
     //   맵에도 보존소에도 없는 파일이 디스크에 박히고 크래시가 그것을 유실로 만든다. 전역 락 순서
     //   (restored_queue → surfaces → roles → surface.role → pending_queue)와 같은 방향이다.
-    let park_guard = if cause == CloseCause::Reap {
-        Some(daemon.restored_queue.lock().unwrap_or_else(|e| e.into_inner()))
-    } else {
-        None
-    };
+    // ★1.1.25(TICKET=cysr-1125-sweep-d · D1) OwnerClose 도 역할 정리까지 이 가드를 쥔다 — 거둔 역할 앞으로 옮겨 둔 이 좌석의 글을 버리기 전에
+    //   rehome 이 끼어들어 같은 이름의 새 좌석에 넣지 못하게.
+    let mut restored = daemon.restored_queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut owner_dropped: Vec<crate::state::QueueEntry> = Vec::new();
     // 멤버십 제거 + 역할 정리를 surfaces 락 아래 한 임계영역에서 —
     // claim_role과 동일한 락 순서(surfaces → roles → surface.role)로 AB-BA 데드락 차단.
     let surface = {
@@ -6974,6 +7012,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
             let mut released = daemon.released_roles.lock().unwrap();
             if let Some(role) = released.iter().find(|(_, sid)| **sid == id).map(|(r, _)| r.clone()) {
                 released.remove(&role);
+                if cause == CloseCause::OwnerClose {
+                    owner_dropped = take_released_rows(&mut restored, id, &role);
+                }
                 tombstone_role = Some(role);
             }
         }
@@ -6996,6 +7037,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // ★(0.14.31 · 성찰 Q7) Reap ∧ role 보유 = **park**(폐기 대신). 이 role 은 돌아온다고 바로 위에서
     //   선언했다(묘비 없음). 데몬 재기동이었다면 같은 항목이 WAL → 복원 → rehome 으로 살아남는다 —
     //   그 대칭을 reap 에도 준다. OwnerClose 는 종전대로 폐기한다(역할이 묘비에 올라 돌아오지 않는다).
+    let park_guard = (cause == CloseCause::Reap).then_some(restored);
     let parked_active: Vec<crate::state::QueueEntry> = match park_guard {
         Some(mut rq) => match surface.role.lock().unwrap().clone() {
             Some(role) => {
@@ -7032,7 +7074,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     daemon.health_quote_until.lock().unwrap().retain(|(sid, _), _| *sid != id);
     // 미배달 큐 폐기 통지 — queued:true 응답을 받은 발신자의 무음 메시지 유실 차단
     // (★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유).
-    let dropped: Vec<crate::state::QueueEntry> = drain_active_except_inflight(&surface);
+    // ★1.1.25(D1) 역할을 거둘 때 보존소로 옮겨 둔 이 좌석의 글도 같은 길로 버린다(옮긴 것이 먼저 선 글이다).
+    let from_restored = !owner_dropped.is_empty();
+    let mut dropped = owner_dropped;
+    dropped.extend(drain_active_except_inflight(&surface));
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
@@ -7044,6 +7089,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
             o.insert("owner_close".into(), Value::Bool(cause == CloseCause::OwnerClose));
         }
         daemon.bus.publish("queue.dropped", "queue", Some(id), payload);
+    }
+    if from_restored {
+        daemon.persist_queue_state(); // 보존소에서 뺀 것을 디스크에도 — 안 그러면 데몬이 다시 뜰 때 되살아난다
     }
     // ★(0.14.31 · WP-5 M) 만료 큐는 위(맵 제거 **전**)에서 이미 처분했다. 그 사이에 새로 만료된
     //   항목이 있을 수 있으므로 한 번 더 — 이 시점의 실패분은 보존소로 간다(도달 가능 유지).
@@ -14882,6 +14930,15 @@ fn park_active_into(
         rq.push(crate::state::queue_entry_row(s.id, &role_opt, e));
     }
     taken
+}
+
+/// ★1.1.25(TICKET=cysr-1125-sweep-d · D1) 역할을 거둘 때([`release_role_after_agent_death_if`]) 보존소로 옮긴 글 가운데 **그 좌석이 그 역할로 옮긴 것만** 꺼낸다.
+/// 좌석 번호는 데몬이 다시 떠도 되풀이되지 않으므로, 같은 역할의 다른 좌석이 남긴 글과 섞이지 않는다.
+fn take_released_rows(rq: &mut Vec<Value>, sid: u64, role: &str) -> Vec<crate::state::QueueEntry> {
+    let (mine, rest): (Vec<Value>, Vec<Value>) =
+        rq.drain(..).partition(|it| it["surface_id"].as_u64() == Some(sid) && it["role"].as_str() == Some(role));
+    *rq = rest;
+    mine.iter().map(crate::state::queue_entry_from_row).collect()
 }
 
 fn publish_parked(

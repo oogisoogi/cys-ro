@@ -3826,6 +3826,17 @@ fn return_absorb_reflex() -> std::time::Duration {
 /// ★(0.14.42 · B2) 요청의 자기신고 `from` 해석 — 배달 원장(`record_audited`) from 해석과 **같은 규칙**의 단일
 /// 정의처(JSON 정수 · `"surface:N"` · `"N"`). 그 밖(결측·null·빈 문자열·음수·임의 문자열)은 `None` 이다 — 결측은
 /// 값이 아니다(`"inject(typing_guard fallback)"` 같은 사람용 표기는 번호가 아니다).
+/// ★1.1.25(TICKET=sweep-cysd-1224 F7) 자기신고 좌석의 짝짓기 열쇠 — 보낸 쪽 데몬(`from_socket`)이 실려 있으면 함께 넣는다. 좌석 번호는 데몬마다
+/// 1 부터라, 번호만으로는 두 부서의 같은 번호 좌석이 한 사람으로 읽혀 뒤 글이 앞 글을 밀어냈다. 옛 CLI(칸 없음)는 종전 그대로다.
+fn claimed_caller_key(params: &Value) -> Option<crate::submit_assoc::CallerKey> {
+    use crate::submit_assoc::CallerKey;
+    let surface = claimed_from_sid(params)?;
+    Some(match params.get("from_socket").and_then(Value::as_str) {
+        Some(socket) if !socket.is_empty() && socket.len() <= 1024 => CallerKey::ClaimedOn { surface, socket: socket.to_string() },
+        _ => CallerKey::Claimed(surface),
+    })
+}
+
 fn claimed_from_sid(params: &Value) -> Option<u64> {
     let from = params.get("from")?;
     from.as_u64().or_else(|| {
@@ -4367,8 +4378,8 @@ fn submit_caller_key(
         return Some(CallerKey::Surface(v));
     }
     if !caller_is_owner(daemon, params, None) {
-        if let Some(n) = claimed_from_sid(params) {
-            return Some(CallerKey::Claimed(n));
+        if let Some(k) = claimed_caller_key(params) {
+            return Some(k);
         }
     }
     let me = cys::process_observation::observe(caller_pid?).ok()?;
@@ -4455,7 +4466,7 @@ impl CheckedSubmitSender {
         use crate::submit_assoc::CallerKey;
         let historical = match &self.historical {
             Some(CallerKey::Surface(id)) => json!({"grade":"surface", "surface_id":id}),
-            Some(CallerKey::Claimed(id)) => json!({"grade":"claimed", "surface_id":id}),
+            Some(CallerKey::Claimed(id) | CallerKey::ClaimedOn { surface: id, .. }) => json!({"grade":"claimed", "surface_id":id}),
             Some(CallerKey::Process { parent_pid, parent_birth_us }) => {
                 json!({"grade":"process", "parent_pid":parent_pid, "parent_birth_us":parent_birth_us})
             }
@@ -4619,7 +4630,7 @@ fn checked_submit_sender(
             if caller_is_owner(daemon, params, None) {
                 None
             } else {
-                claimed_from_sid(params).map(CallerKey::Claimed)
+                claimed_caller_key(params)
             }
         })
         .or_else(|| parent.map(|p| CallerKey::Process {
@@ -4947,7 +4958,7 @@ fn submit_owning_proof(
     verified_from: Option<u64>,
 ) -> Arc<dyn crate::agent_write::Proof> {
     let proof = surface.agent_proof();
-    if cfg!(unix)
+    if !cys::win_input_guards_legacy() // ★1.1.25(TICKET=sweep-cysd-1224 F8): 맨 Return 갈래와 같은 조건 — 여기만 옛 「유닉스에서만」 조건이 남아 윈도우에서 꺼져 있었다
         && governance::submit_guard_scope(surface) != governance::SubmitGuardScope::Off
         && !send_settle_disabled(daemon)
     {
@@ -8060,8 +8071,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     //   승계 이관(위)과 **배타가 아니다** — 둘 다 있으면 둘 다 들어간다.
                     //   ⚠보장 범위(정직): 들어가는 순서는 「이관분 → 주차분」이며 이는 호출 순서의
                     //   결과일 뿐 전역 시간순 병합이 아니다. 큐 규약은 좌석 단위 FIFO 만 약속한다.
-                    if !role_for_announce.is_empty() {
-                        inherit_parked_queue(daemon, &s, &role_for_announce);
+                    // ★1.1.25(TICKET=sweep-cysd-1224 F9): 요청한 이름이 아니라 **배정된** 이름으로 찾는다 — `worker` 가 살아 있으면 새 좌석은
+                    //   `worker-2` 이고, 죽은 worker-2 의 글도 그 이름으로 주차돼 있다.
+                    let given_role = s.role.lock().unwrap().clone().unwrap_or_default();
+                    if !given_role.is_empty() {
+                        inherit_parked_queue(daemon, &s, &given_role);
                     }
                     // ★v115r3-d7(D7⑴): 좌석 캐시를 생성 직후 1회 채운다 — 응답 전에 두어야 호출자의
                     //   다음 status 가 "unknown" 을 보지 않는다(부서 allocate → 편성 즉시 판정의 경합).

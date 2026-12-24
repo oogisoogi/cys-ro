@@ -8650,6 +8650,8 @@ mod agent_queue_tests;
 #[cfg(test)]
 mod direct_agent_tests;
 #[cfg(test)]
+mod sweep_1224_tests;
+#[cfg(test)]
 mod answer_gate_tests;
 #[cfg(test)]
 mod win_resume_tests; // TICKET=cysr-1124-win-resume-1217 B1 ② cursor_left

@@ -1455,6 +1455,48 @@ pub fn spawn_scheduler(daemon: Arc<Daemon>) {
 }
 
 /// scheduler 루프의 동기 틱 본문 — 패닉 격리 경계 안에서 호출된다.
+/// ★1.1.25(TICKET=sweep-cysd-1224 F5) 복원을 기다리는 상한 — 이만큼 늦으면 종전 판정(놓침)으로 돌아간다. 멈춘 복원이 예약을 끝없이 붙들지 않게.
+const RESTORE_WAIT_MAX_SECS: i64 = 1800;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreWait {
+    /// 이번 틱은 지나간다 — 발화 시각도 파일도 건드리지 않는다.
+    Wait,
+    /// 지금 판정한다. `waited` = 제때(만기 10분 안) 왔는데 복원 때문에 기다린 회차 — 놓침으로 치지 않는다.
+    Go { waited: bool },
+}
+
+/// 데몬이 막 떠서 좌석을 되살리는 중이고 받을 역할이 아직 없으면 원샷 · 시각 예약의 글을 붙들어 둔다. 종전에는 「대상 없음」 으로 끝나고
+/// 원샷은 파일에서도 지워져, 재시작 앞뒤로 걸어 둔 자기 깨우기가 사라졌다. 스스로 좌석을 띄우는 예약(fresh · if_absent=launch)은 기다리지 않는다.
+fn wait_for_restore(daemon: &Arc<Daemon>, job: &Job, due: i64, now_ts: i64) -> RestoreWait {
+    use std::sync::atomic::Ordering;
+    static WAITING: std::sync::Mutex<std::collections::BTreeSet<(String, i64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mark = (job.id.clone(), due);
+    let known = waiting.contains(&mark);
+    let restoring = matches!(
+        daemon.auto_restore_phase.load(Ordering::Relaxed),
+        crate::AUTO_RESTORE_RUNNING | crate::AUTO_RESTORE_RETRY_WAIT | crate::AUTO_RESTORE_HELD
+    );
+    let launches = job.fresh || job.if_absent.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("launch"));
+    let late = now_ts - due;
+    if restoring && !launches && late <= RESTORE_WAIT_MAX_SECS && (known || late <= MISS_WINDOW_SECS) && push_seat_missing(daemon, job) {
+        waiting.insert(mark);
+        return RestoreWait::Wait;
+    }
+    waiting.remove(&mark);
+    RestoreWait::Go { waited: known && late <= RESTORE_WAIT_MAX_SECS }
+}
+
+/// 역할 앞으로 가는 글(push)인데 지금 그 역할의 에이전트 좌석이 없는가 — [`fire_push`] 의 부재 판정과 같은 술어.
+fn push_seat_missing(daemon: &Arc<Daemon>, job: &Job) -> bool {
+    let Some(to) = job.to.as_deref().filter(|_| job.action.starts_with("push")) else {
+        return false;
+    };
+    let sid = daemon.roles.lock().unwrap().get(to).copied();
+    !sid.and_then(|s| daemon.get_surface(s)).is_some_and(|s| crate::alert_route::seat_is_agent_backed(&s))
+}
+
 fn scheduler_tick(daemon: &Arc<Daemon>) {
     // ★1.1.22 깃발(master#e5661ee2): 꺼짐에서 이 틱이 닿는 새 코드 = 깃발 읽기 하나 · 켬 = 원장 열기(처음 한 번) · 쓰기 재시도.
     //   (830 nit: 이 읽기는 아래 paused(kill-switch) 검사 **앞** = 일시정지 중에도 틱마다 config.json 1회 · 기능 차이 0 · 켬 데몬은 첫 틱 전까지
@@ -1597,9 +1639,13 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             if state.last_fired.get(&job.id).copied().unwrap_or(0) >= at {
                 continue;
             }
+            let waited = match wait_for_restore(daemon, &job, at, now_ts) {
+                RestoreWait::Wait => continue,
+                RestoreWait::Go { waited } => waited,
+            };
             state.last_fired.insert(job.id.clone(), at);
             dirty = true;
-            if now_ts - at > MISS_WINDOW_SECS {
+            if now_ts - at > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
                     "schedule.missed",
                     "schedule",
@@ -1631,9 +1677,13 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             if state.last_fired.get(&job.id).copied().unwrap_or(0) >= sched_ts {
                 continue; // 이미 처리
             }
+            let waited = match wait_for_restore(daemon, &job, sched_ts, now_ts) {
+                RestoreWait::Wait => continue,
+                RestoreWait::Go { waited } => waited,
+            };
             state.last_fired.insert(job.id.clone(), sched_ts);
             dirty = true;
-            if now_ts - sched_ts > MISS_WINDOW_SECS {
+            if now_ts - sched_ts > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
                     "schedule.missed",
                     "schedule",
@@ -2096,6 +2146,15 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// ★1.1.25(TICKET=sweep-cysd-1224 F6) 기동이 오류로 끝난 fresh 좌석의 회수 — 첫기동 창에 걸린 좌석은 오류로 돌아와도 살아 있다. 이름에 시각이 붙어
+/// 다음 회차가 이어 쓰지 못하므로, 회수 약속 없이 두면 회차마다 하나씩 쌓인다. 역할로 찾아 성공한 회차와 같은 회수를 건다(좌석이 없으면 아무 일 없음).
+fn reap_seat_left_by_failed_launch(daemon: &Arc<Daemon>, job: &Job, role: &str) {
+    let left = daemon.roles.lock().unwrap().get(role).copied();
+    if let (Some(sid), Some(ttl)) = (left, effective_close_ttl(job)) {
+        tokio::spawn(reap_fresh_seat(Arc::clone(daemon), sid, job.id.clone(), ReapTiming::for_job(ttl), false));
+    }
+}
+
 /// ★T-0147-2 층1 **I5 — 인벤토리 예외(명시)**.
 ///
 /// 이 경로(schedule heartbeat inject)는 master stdin 주입자 전수 인벤토리의 I5 항목이고,
@@ -2141,7 +2200,13 @@ async fn fire_push(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
             .ok_or("fresh job requires 'launch' spec")?;
         let mut spec = spec.clone();
         spec.role = format!("{}-fresh-{}", spec.role, now_epoch() as u64);
-        let sid = launch_via_cli(daemon, &spec).await?;
+        let sid = match launch_via_cli(daemon, &spec).await {
+            Ok(sid) => sid,
+            Err(e) => {
+                reap_seat_left_by_failed_launch(daemon, job, &spec.role);
+                return Err(e);
+            }
+        };
         // TTL: fresh surface 누수 차단 — 지정(또는 반복 job 기본) 시간 후 자동 close.
         // 원샷+fresh는 명시 시에만, 반복(time)+fresh는 미설정이어도 기본 TTL로 회수한다.
         // ★(0.14.31 · 리뷰 R1 · codex major) **기동 성공 직후·배달 시도 전**에 건다. 종전에는
@@ -9268,3 +9333,5 @@ mod s_a_push_tests {
 
 #[cfg(test)]
 mod overlap_red_tests;
+#[cfg(test)]
+mod sweep_1224_tests;

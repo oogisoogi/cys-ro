@@ -1097,6 +1097,8 @@ def _consume(st, pend):
 HELP_UNREADABLE = "help-state.unreadable"   # 장부를 처음 못 읽은 시각(epoch 초 한 줄) — 상한을 재는 곁 파일(새 잠금 0)
 HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: 하루 넘게 계속 못 읽으면 1.1.21 꼴({} 로 보내고 장부를 새로 씀 = 스스로 나음)
                                                #   — 신호 줄은 7일 남으므로 하루 늦어도 유실 0 · 영영 멈춤 0
+HELP_CLOCK_TICK_S = 0.05                       # 방금 쓴 파일의 시각이 time.time() 보다 이만큼 앞서도 나이 0 이다 — 윈도우의 time.time()(파이썬 3.12 까지)은
+                                               #   15.6ms 눈금으로 뛰는데 파일 시각은 더 곱다(원격 윈도우 실측 붉음 · cysr-1127-health-1226). 값 = 눈금 셋(밀린 눈금 포함)
 
 
 def _unreadable_bound(cfg, ok, now):
@@ -1126,7 +1128,7 @@ def _unreadable_bound(cfg, ok, now):
             age = 0.0                          # 그사이 없어짐 = 다음 판은 「없음」({})으로 읽힌다
         except OSError:
             return True                        # 장부 나이도 못 잼 = 상한을 잴 수 없다 → 1.1.21 꼴(codex r6 ③ 과 같은 규칙)
-        if not (0 <= age < HELP_UNREADABLE_MAX_S):
+        if not (-HELP_CLOCK_TICK_S <= age < HELP_UNREADABLE_MAX_S):
             return True                        # ★r7(823 r2-m2): 곁 파일이 없는데(처음 · 또는 바깥 청소가 매 판 지움) 장부가 하루 넘게 안 바뀜(못 읽으니 못 씀) = 1.1.21 꼴
         try:
             with open(side, "w", encoding="ascii") as f:

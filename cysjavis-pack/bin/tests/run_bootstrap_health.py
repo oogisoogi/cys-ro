@@ -3676,9 +3676,16 @@ def h_conc_3():
     # ★유일 tmp — pid 고정 이름이 되돌아오면 같은 프로세스 두 writer 가 같은 inode 를 공유한다.
     #   ★검사 범위를 **함수 본문**으로 좁힌다: 파일 전체로 보면 재현 프로브(음성 대조군)가 구
     #   규칙 문자열을 일부러 갖고 있어 영구 적색이 된다(대조군을 결함으로 오판하는 자충수).
-    wi = pk.find("pub fn write_atomic_mode(")
-    need(wi > 0, "Rust 원자 쓰기 소유자(write_atomic_mode)를 못 찾았다")
-    wbody = pk[wi:pk.find("\n}\n", wi)]
+    #   ★1.1.27: 본체가 `write_atomic_flush`(기다림을 고르는 갈래)로 옮겨졌다 → 이름 생성기는 **본체**에서 보고, 공개 입구가
+    #   그 본체를 부르는 한 줄뿐인지도 함께 핀한다(감싸개가 딴 데를 부르면 본체 핀은 헛것이다). 주석 줄은 뺀다.
+    def _fn_code(name):
+        heads = list(re.finditer(r"^(?:pub )?fn %s\([^{]*\{\n" % name, pk, re.M))
+        need(len(heads) == 1, "Rust 원자 쓰기 소유자(%s)의 정의가 %d개다(1개여야 한다)" % (name, len(heads)))
+        at = heads[0].end()
+        return "\n".join(l for l in pk[at:pk.find("\n}\n", at)].splitlines() if not l.strip().startswith("//"))
+    need(_fn_code("write_atomic_mode").strip() == "write_atomic_flush(path, bytes, mode, Flush::Full)",
+         "write_atomic_mode 가 본체(write_atomic_flush)를 끝까지 내려쓰기로 부르는 한 줄이 아니다 — 유일 tmp 핀이 헛것이 된다")
+    wbody = _fn_code("write_atomic_flush")
     need('.tmp.{}", std::process::id()' not in wbody,
          "pid 고정 tmp 이름이 되돌아왔다 — 같은 프로세스 두 writer 가 같은 inode 를 공유한다")
     need("crate::tmp_path_for(" in wbody,

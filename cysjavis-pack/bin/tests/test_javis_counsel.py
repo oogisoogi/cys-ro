@@ -2999,6 +2999,21 @@ class RetryPin1122(HelpFixture):
         with mock.patch.object(jc.os, "stat", side_effect=PermissionError(13, "denied")):
             self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "장부 나이를 못 재는데 기다렸다(잴 수 없으면 1.1.21 꼴)")
 
+    def test_just_written_ledger_a_clock_tick_ahead_is_age_zero(self):
+        """cysr-1127-health-1226 — 윈도우의 벽시계 눈금(15.6ms) 탓에 방금 쓴 장부가 「지금」 보다 조금 뒤여도 그 판은 건너뛴다 ·
+        눈금보다 큰 역행(1초 · 한 시간)은 종전대로 기다리지 않는다."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        from unittest import mock
+        at = 1798220000
+        for ahead_ms, falls_back in ((0, False), (1, False), (16, False), (40, False), (100, True), (1000, True), (3600000, True)):
+            with self.subTest(ahead_ms=ahead_ms):
+                if os.path.exists(side):
+                    os.remove(side)
+                os.utime(state, ns=((at * 1000 + ahead_ms) * 10 ** 6,) * 2)
+                with mock.patch.object(jc.time, "time", return_value=float(at)):
+                    self.assertEqual(jc._unreadable_bound(self.cfg, False, self.now), falls_back)
 
     # ── r8(823 r3 델타 · TICKET=cysr-help-retry-pin-r7-1203 · master#b942d3bd) ──
     def test_r8_pin_write_failure_then_off_sends_nothing(self):

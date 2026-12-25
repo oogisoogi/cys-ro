@@ -7628,7 +7628,7 @@ class Preflight:
                          % (atrest_kd, atrest_mg))
         self.add(cid, WARN, "; ".join(parts)
                  + " — `cys pack-merge`로 검토(가치 있는 수정은 vendor 승격 제보)"
-                 + " · 방금 원복된 파일의 원커맨드 복원: `cys pack-rollback --file <파일>`")
+                 + (" · 방금 원복된 파일의 원커맨드 복원: `cys pack-rollback --file <파일>`" if healed or conflicted else ""))
 
     # ── C68 병합 원장 체류 기한 게이트 (★W-D1 커스텀 생존 2026-07-17) ──
     # 고지 채널은 실측으로 반증됐다(원장 항목 9주 체류 — C62 WARN·init-pack 보고 줄이 있었는데도).

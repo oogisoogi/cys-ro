@@ -130,6 +130,14 @@ class TestC62(Base):
             f.write(b"\xff\xfe\x80")
         self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
 
+    def test_restore_command_only_when_a_file_was_replaced(self):
+        """cysr-1128-smalls2-1226 O9: 손대지 않은 파일에 「원복된 파일을 되돌리는 명령」 을 권하지 않는다."""
+        for entry, want in (({"kind": "quarantined", "reason": "user-backup-failed"}, False), ({"kind": "quarantined"}, False),
+                            ({"kind": "new-pending"}, False), ({"kind": "healed"}, True), ({"kind": "conflicted"}, True)):
+            with self.subTest(entry=entry):
+                self.ledger({"bin/m.py": entry})
+                self.assertEqual("cys pack-rollback --file" in self.check("c62_pack_heal_ledger", "C62")[1], want)
+
     def test_quarantined_warns(self):
         """신설 판정 ②: quarantined → WARN + 무접촉 보존 안내."""
         self.ledger({"bin/q.py": {"kind": "quarantined", "reason": "backup-failed"}})

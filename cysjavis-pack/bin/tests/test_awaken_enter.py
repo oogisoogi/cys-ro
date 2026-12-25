@@ -409,10 +409,57 @@ def run_mutants():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def phoenix_pid_case():
+    """X — phoenix 는 좌석의 pid 를 모른 채(status --json 에 없음) 띄운다. 기록에 비워 두면 손으로 부르는 nudge 가 같은 창에도 Return 을 안 보낸다."""
+    import subprocess
+    root = tempfile.mkdtemp(prefix="awaken-px-")
+    keys = ("CYS_STATE_DIR", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR")
+    prev = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ[k] = os.path.join(root, k.lower())
+    try:
+        sys.path.insert(0, BIN)
+        import javis_awaken as aw
+        px = load(os.path.join(BIN, "javis_phoenix.py"), "px_awaken_pid")
+        cwd = os.path.join(root, "w1")
+        row = "surface:9\trole=worker\tpid=42\texited=false\t9 · worker\t%s\n" % cwd
+        sent = []
+
+        def fake(*args, **kw):
+            if args[0] == "send-key":
+                sent.append(args)
+            return subprocess.CompletedProcess(args, 0, row if args[0] == "list" else "", "")
+
+        px.cys = fake
+        prev_sleep, aw._sleep = aw._sleep, lambda s: None
+        try:
+            px.fresh_awaken("s", "worker", "surface:9", cwd, time.time(), None)
+        finally:
+            aw._sleep = prev_sleep
+        st = aw.read_state("worker", "s") or {}
+        check("X1 phoenix 가 띄운 창도 기록에 pid 가 남는다", st.get("pid") == 42 and len(sent) >= 1, str(st.get("pid")))
+        px.cys = lambda *args, **kw: subprocess.CompletedProcess(args, 1, "", "down")
+        aw._sleep = lambda s: None
+        try:
+            note = px.fresh_awaken("s", "worker", "surface:9", cwd, time.time(), None)
+        finally:
+            aw._sleep = prev_sleep
+        check("X2 목록을 못 읽으면 전처럼 pid 없이 이어 간다", (note or "").find("skip") < 0
+              and (aw.read_state("worker", "s") or {}).get("pid") is None, str(note))
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     mod = load(MODULE, "javis_awaken")
     run_cases(mod)
     wiring_pins()
+    phoenix_pid_case()
     run_mutants()
     print("\n=== %d/%d PASS (fails: %s) ===" % (_total[0] - len(fails), _total[0], fails))
     return 1 if fails else 0

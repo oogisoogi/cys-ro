@@ -3179,8 +3179,9 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None, *, check_s
                     raise SeatChanged
             r = cys(*args, socket=socket, timeout=15)
             return r.returncode, (r.stdout or "") + ((r.stderr or "") if r.returncode else "")   # 실패면 까닭도(승인 창 거절)
-        if not cwd:
-            cwd = (javis_awaken.surface_row(_run, surface=surface) or {}).get("cwd")
+        if not cwd or not pid:   # status --json 에는 pid 가 없다 — 비워 두면 nudge 가 같은 창을 못 알아본다
+            row = javis_awaken.surface_row(_run, surface=surface) or {}
+            cwd, pid = cwd or row.get("cwd"), pid or row.get("pid")
         if not cwd:
             return "awaken=skip(cwd 해석 불가)"
         res = javis_awaken.ensure_awake(role, surface, cwd, since, _run, pid=pid,

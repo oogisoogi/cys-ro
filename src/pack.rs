@@ -4951,6 +4951,19 @@ fn backup_fail_why(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// `.new` 로 놓지 못한 새 판 안내 한 줄(없음 = None).
+fn unplaced_line(unplaced: &[(String, &'static str)], retry: &str) -> Option<String> {
+    let list: Vec<String> = unplaced.iter().map(|(rel, why)| format!("{rel}.new({why})")).collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "[init-pack] 새 판을 곁에 놓지 못한 파일 {}건 — 내 파일은 그대로입니다: {}\n\
+             \x20 까닭이 풀리면 {retry} 다시 합니다.",
+            list.len(),
+            list.join(", ")
+        )
+    })
+}
+
 /// 덮지 않고 미룬 파일 안내 한 줄(없음 = None). `retry` = 언제 다시 하는가.
 fn deferred_line(deferred: &[(String, &'static str)], retry: &str) -> Option<String> {
     let list: Vec<String> = deferred.iter().map(|(rel, why)| format!("{rel}({why})")).collect();
@@ -5604,6 +5617,23 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             *dirty = true;
         }
     };
+    // vendor 신버전을 `<rel>.new` 로 놓고 위 원장에 적는다. 못 놓았으면 「병치」 로 적지 않고 까닭을 돌려준다(앞서 놓인 `.new` 가 남아 있으면
+    // 그 대기는 그대로 둔다).
+    let place_new = |pending: &mut serde_json::Map<String, serde_json::Value>, dirty: &mut bool, rel: &str, content: &str| {
+        let new_path = dir.join(format!("{rel}.new"));
+        if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
+            if let Err(e) = write_atomic(&new_path, content.as_bytes()) {
+                eprintln!("[init-pack] ⚠ {rel}: 새 판을 {rel}.new 로 놓지 못함({e}). 내 파일은 그대로.");
+                if !new_path.is_file() && pending.get(rel).and_then(|e| e["kind"].as_str()) == Some("new-pending") {
+                    pending.remove(rel);
+                    *dirty = true;
+                }
+                return Some(backup_fail_why(&e));
+            }
+        }
+        upsert_pending(pending, dirty, rel, "new-pending", format!("{rel}.new"));
+        None
+    };
     // ★W-1: 존재하지만 판독 불가(비UTF-8·권한·잠금)라 **덮지 않고 그대로 둔** 파일 목록.
     // 병합 대기 원장(.user/.new)에는 잡히지 않는 등급이라, 여기서 따로 세지 않으면 같은 실행의
     // 사용자 보고("내 커스텀은 지워지지 않았습니다")가 이 파일들을 침묵으로 빠뜨린다.
@@ -5611,6 +5641,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 미룬 파일(이름 · 까닭). 하나라도 있으면 끝 표지가
     //   「다 됨」 으로 굳지 않게 하고(아래 지문 표지) 같은 실행의 출력에 까닭과 함께 낸다.
     let mut deferred: Vec<(String, &'static str)> = Vec::new();
+    let mut unplaced: Vec<(String, &'static str)> = Vec::new(); // `.new` 로 놓지 못한 새 판 — 이것도 다음에 다시 한다
     // ★T3(D5) Merge3 캡처 상태(스윕당 1세그먼트 · 지연 생성): 첫 병합 시 배타 생성 — 같은 스윕의
     // 후속 병합 파일은 같은 세그먼트 아래 <rel> 로 쌓인다. 원장 capture = 캡처 루트 상대 경로.
     let captures_root = pack_captures_dir(&dir);
@@ -5705,11 +5736,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 }
                 if new_pending {
                     // user-owned 보존 + 임베드 신버전 병치(idempotent) — '영구 동결'을 '보이는 병합 대기'로.
-                    let new_path = dir.join(format!("{rel}.new"));
-                    if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
-                        let _ = write_atomic(&new_path, content.as_bytes());
+                    if let Some(why) = place_new(&mut pending, &mut pending_dirty, rel, content) {
+                        unplaced.push((rel.to_string(), why));
                     }
-                    upsert_pending(&mut pending, &mut pending_dirty, rel, "new-pending", format!("{rel}.new"));
                 } else if !unreadable
                     && pending
                         .get(rel)
@@ -5972,11 +6001,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     None => {
                         // 폴백 = 종전 거동(.new 병치 + 병합 대기 원장) — 파괴 0.
                         eprintln!("[init-pack] ⚠ {rel}: 병합 불가(JSON 파싱·형태 불일치) — 종전대로 {rel}.new 병치.");
-                        let new_path = dir.join(format!("{rel}.new"));
-                        if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
-                            let _ = write_atomic(&new_path, content.as_bytes());
+                        if let Some(why) = place_new(&mut pending, &mut pending_dirty, rel, content) {
+                            unplaced.push((rel.to_string(), why));
                         }
-                        upsert_pending(&mut pending, &mut pending_dirty, rel, "new-pending", format!("{rel}.new"));
                         kept += 1;
                         continue;
                     }
@@ -6107,7 +6134,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         );
     }
     let retry = if transactional { "다음 팩 업데이트에서" } else { "다음에 켤 때" };
-    if let Some(l) = deferred_line(&deferred, retry) {
+    for l in [deferred_line(&deferred, retry), unplaced_line(&unplaced, retry)].into_iter().flatten() {
         println!("{l}");
     }
     // ★D1(1.1.5 6차): 갱신 레인 가시화 — "내 파일이 바뀌었나"를 같은 실행의 출력으로 답한다.
@@ -6193,27 +6220,20 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         }
     }
     // 매니페스트 영속:
-    // - transactional=false(embed/cysd/init-pack): 최선노력 — 직렬화·write 실패해도 설치 자체는
-    //   유효하고 다음 판정은 보존(안전측)으로 떨어진다(외부 동작 불변).
+    // - transactional=false(embed/cysd/init-pack): 실패해도 설치 자체는 유효하다. ★1.1.27(TICKET=cysr-1127-join-1225): 다만 판 표지를
+    //   놓지 않아 다음에 켤 때 다시 한다 — 옛 목록이 남은 채 끝내면 다음 판이 안 고친 파일을 「고친 것」 으로 본다.
     // - transactional=true(pack-update): fail-closed — write 실패를 Err로 승격해
     //   apply_pack_transactional이 rollback_journal를 타게 한다. 매니페스트가 손상/구상태로 남으면
     //   다음 update preserve-gate가 새 파일을 사용자 수정본으로 오판(자동갱신·prune 차단)하기 때문
     //   (R2CODE2 HIGH #1). 매니페스트 bytes는 apply_pack_transactional backup_set에 포함돼 rollback
     //   대상이다.
-    match serde_json::to_string_pretty(&manifest) {
-        Ok(json) => {
-            let res = write_atomic(&manifest_path, json.as_bytes());
-            if transactional {
-                res.map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))?;
-            } else {
-                let _ = res;
-            }
-        }
-        Err(e) => {
-            if transactional {
-                return Err(format!("cannot serialize manifest: {e}"));
-            }
-        }
+    let listed = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("cannot serialize manifest: {e}"))
+        .and_then(|json| {
+            write_atomic(&manifest_path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))
+        });
+    if transactional {
+        listed.clone()?;
     }
     // 팩 버전 기록 — 다음 install의 다운그레이드 판정 기준(target_version으로 갱신).
     // ★pack-update 트랜잭션(transactional=true)은 여기서 쓰지 않는다 — apply_pack_transactional이
@@ -6225,19 +6245,20 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게.
         // ★1.1.27(TICKET=cysr-1127-firstboot-1225 · master#48e314d2 결정 1): 지문을 판 표지보다 **늘 먼저** 놓는다 — 판 표지가 정말 끝이다.
         //   종전 차례(판 → 지문)는 그 사이에 끊기면 지문이 영영 안 생겼다(지문 부재 = 이 판으로 받음). 지문(새)+판(옛) = 다시 풀 뿐이다.
-        // ★userkeep: 미룬 파일이 있으면 어긋난 지문을 놓아 부트 관문이 닫히지 않게 한다.
+        // ★userkeep: 미룬 파일이 있으면(또는 `.new` · 설치 목록을 못 놓았으면) 어긋난 지문을 놓아 부트 관문이 닫히지 않게 한다.
         let hash = pack_items_sha256(&items);
-        let mark = if deferred.is_empty() { hash } else { format!("{EMBED_HASH_DEFERRED}{hash}") };
+        let done = deferred.is_empty() && unplaced.is_empty() && listed.is_ok();
+        let mark = if done { hash } else { format!("{EMBED_HASH_DEFERRED}{hash}") };
         let marked = match write_atomic(&dir.join(PACK_EMBED_HASH_FILE), mark.as_bytes()) {
             // 미룬 것이 있는데 그 표시를 못 놓음 → 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
-            Err(e) if !deferred.is_empty() => Err(e),
+            Err(e) if !done => Err(e),
             Err(e) => {
                 eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
                 Ok(())
             }
             Ok(()) => Ok(()),
         };
-        match marked.and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
+        match marked.and_then(|_| listed.map_err(std::io::Error::other)).and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
             Ok(()) => {
                 if let PackStateRead::Valid(mut st) = read_pack_state(&dir) {
                     if st.channel == "free" && st.base_version != target_version {
@@ -11577,6 +11598,88 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// ★1.1.27(TICKET=cysr-1127-join-1225): 설치 목록을 못 쓰면 판 표지를 놓지 않고, 표지가 이미 이 판이어도 부트 관문이 열려 다음에 켤 때 다시 한다.
+    /// 종전엔 버리고 표지를 놓아, 다음 판이 안 고친 파일을 「고친 것」 으로 보았다. 실패 주입 = 목록 자리의 디렉터리.
+    #[test]
+    fn manifest_write_failure_does_not_place_the_version_mark() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-join-mani-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(pd.join(INSTALL_MANIFEST)).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let items = [("README.md", "new\n")];
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let version = || std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).expect("목록 실패가 설치를 멈추면 안 된다");
+        assert_eq!(std::fs::read_to_string(pd.join("README.md")).unwrap(), "new\n");
+        assert_eq!(version(), "1.0.0");
+        assert!(!gate());
+        // 같은 판을 다시 까는 길(init-pack --force): 앞서 놓인 「다 됨」 표지가 관문을 닫은 채로 두지 않는다.
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.1.0").unwrap();
+        std::fs::write(pd.join(PACK_EMBED_HASH_FILE), &hash).unwrap();
+        assert!(gate(), "전제");
+        install_from_iter(items, true, "1.1.0", false, None).unwrap();
+        assert!(!gate());
+        // 풀리면 목록과 표지가 모두 놓인다.
+        std::fs::remove_dir_all(pd.join(INSTALL_MANIFEST)).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(version(), "1.1.0");
+        assert!(gate());
+        let mani: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(pd.join(INSTALL_MANIFEST)).unwrap()).unwrap();
+        assert_eq!(mani.get("README.md"), Some(&content_hash("new\n")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(같은 티켓): `.new` 를 못 놓았으면 「병치」 로 적지 않고 다음에 켤 때 다시 한다. 두 길 = 고친 사용자 파일 · 합칠 수 없는 JSON.
+    #[test]
+    fn unplaced_new_is_not_counted_and_is_retried() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-join-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&pd).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let rels = ["soul.md", "acl.json"];
+        let items = [(rels[0], "vendor-new\n"), (rels[1], "{\"a\":1}\n")];
+        let ours = ["내가 고친 것\n", "{깨짐"];
+        for (rel, text) in rels.iter().zip(ours) {
+            std::fs::write(pd.join(rel), text).unwrap();
+            std::fs::create_dir_all(pd.join(format!("{rel}.new"))).unwrap();
+        }
+        let old = serde_json::json!({ rels[0]: content_hash("vendor-old\n"), rels[1]: content_hash("{}\n") }).to_string();
+        std::fs::write(pd.join(INSTALL_MANIFEST), old).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        // 앞 판이 놓지도 않고 「병치」 라 적어 둔 줄도 함께 걷는다.
+        std::fs::write(pd.join(MERGE_PENDING_FILE), r#"{"soul.md":{"kind":"new-pending","side":"soul.md.new","version":"1.0.0","ts":1}}"#).unwrap();
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let kinds = || {
+            let p = load_merge_pending(&pd);
+            rels.map(|r| p.get(r).and_then(|e| e["kind"].as_str()).map(String::from))
+        };
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        for (rel, text) in rels.iter().zip(ours) {
+            assert_eq!(std::fs::read_to_string(pd.join(rel)).unwrap(), text, "{rel}: 내 파일은 그대로");
+        }
+        assert_eq!(kinds(), [None, None], "없는 .new 를 병치로 적었다");
+        assert!(!gate(), "다음에 켤 때 다시");
+        for rel in rels {
+            std::fs::remove_dir_all(pd.join(format!("{rel}.new"))).unwrap();
+        }
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        for (rel, text) in items {
+            assert_eq!(std::fs::read_to_string(pd.join(format!("{rel}.new"))).unwrap(), text);
+        }
+        assert_eq!(kinds(), [Some("new-pending".into()), Some("new-pending".into())]);
+        assert!(gate());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// ★1.1.27 화면의 말: 보관에 성공한 것만 「보존」 으로 세고, 미룬 것은 까닭과 함께. 실패가 없으면 종전 문구와 글자까지 같다.
     #[test]
     fn kept_and_deferred_lines_say_only_what_happened() {
@@ -15405,8 +15508,8 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
     }
 
     /// ★대조(외부 동작 불변): embed/cysd/init-pack 경로(transactional=false)는 .install-manifest.json이
-    /// 디렉터리여도 매니페스트 영속을 best-effort로 무시하고 설치를 진행한다 — 파일 반영·.pack-version
-    /// 기록이 종전대로 일어난다(fail-closed는 pack-update 트랜잭션 전용).
+    /// 디렉터리여도 Err 없이 설치를 진행한다(fail-closed는 pack-update 트랜잭션 전용). ★1.1.27(TICKET=cysr-1127-join-1225): 다만
+    /// .pack-version 은 놓지 않는다 — 다음에 켤 때 다시(종전엔 놓았다).
     #[test]
     fn manifest_write_failure_embed_best_effort_proceeds() {
         let _g = PACK_ENV_LOCK.lock().unwrap();
@@ -15417,7 +15520,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
 
         // new.txt는 신규(preserve-gate 충돌 없음)라 반영된다. README.md는 매니페스트 불가독으로
         // preserve-gate가 안전측 보존(OLD 유지) — 이는 manifest 손상의 정상 부작용이며 embed
-        // best-effort 분기와 무관하다. 핵심: 매니페스트 write 실패에도 Err 없이 진행 + 버전 마커 기록.
+        // best-effort 분기와 무관하다. 핵심: 매니페스트 write 실패에도 Err 없이 진행 + 버전 마커는 앞 판 그대로.
         let items: Vec<(&str, &str)> = vec![("README.md", "NEW-SOUL"), ("new.txt", "NEW")];
         let res = install_from_iter(items.iter().copied(), false, "2.0.0", false, None);
 
@@ -15427,7 +15530,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
 
         assert!(res.is_ok(), "embed 경로(best-effort)인데 매니페스트 실패로 Err 반환");
         assert!(new_exists, "embed 경로 신규 파일(new.txt) 반영 안됨");
-        assert_eq!(pv.trim(), "2.0.0", "embed 경로 .pack-version 기록 안됨(외부 동작 변경)");
+        assert_eq!(pv.trim(), "1.0.0", "목록을 못 썼는데 판 표지를 놓았다(다음에 켤 때 다시 하지 않는다)");
     }
 
     // ── free/pro 채널 상태 계약(v6 §3·§5) ──────────────────────────────────────

@@ -32,6 +32,7 @@ javis_backup.py — 불사조 Phase 8: 일반 백업 능력 + 정직한 보호 �
 
 import argparse
 from contextlib import nullcontext
+import copy
 import hashlib
 import json
 import os
@@ -41,6 +42,16 @@ import sys
 import tarfile
 import tempfile
 import time
+
+sys.dont_write_bytecode = True  # 형제 import 의 __pycache__ 기록 차단(SEAL-1 층4)
+# ★번들 파이썬(Windows embeddable) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py)
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:
+    import javis_lock as _lock   # 윈도우의 일시 거부를 되풀이하는 원자 교체 — 없으면(팩 스큐) os.replace 그대로
+except Exception:
+    _lock = None
 
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
@@ -213,7 +224,26 @@ def _safe_extract(tf, dest):
         target = os.path.realpath(os.path.join(dest, m.name))
         if not (target == dest_real or target.startswith(dest_real + os.sep)):
             die("tar 멤버 경로 이탈 거부: %s" % m.name)
-    tf.extractall(dest)
+    # 파일은 곁의 임시 이름에 다 풀어 내려쓴 뒤 이름을 바꾼다 — 도중에 끊겨도 있던 파일(예약 등)이 반쪽이 되지 않는다.
+    rest = []
+    for m in tf.getmembers():
+        if not m.isreg():
+            rest.append(m)
+            continue
+        target = os.path.realpath(os.path.join(dest, m.name))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        part = copy.copy(m)
+        part.name = os.path.relpath("%s.restore-%d" % (target, os.getpid()), dest_real)
+        tmp = os.path.join(dest_real, part.name)
+        try:
+            tf.extract(part, dest_real)
+            with open(tmp, "rb+" if os.access(tmp, os.W_OK) else "rb") as f:
+                os.fsync(f.fileno())
+            (_lock.replace_with_retry if _lock else os.replace)(tmp, target)
+        finally:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+    tf.extractall(dest, members=rest)
 
 
 def _file_key(path):

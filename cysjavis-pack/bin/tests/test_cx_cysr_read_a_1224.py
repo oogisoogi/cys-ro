@@ -55,6 +55,35 @@ class Backup(Quiet):
         m = json.loads(Path(self.dir, "manifest.json").read_text(encoding="utf-8"))
         return [Path(self.dir, m[k]["stored"]) for k in ("tier1_identity", "tier3_local_only")]
 
+    def test_broken_restore_keeps_the_file_whole(self):
+        # cysr-1127-read-1225 3: 푸는 도중 끊겨도 있던 예약 파일은 반쪽이 되지 않는다(임시 파일에 풀고 이름 바꾸기).
+        sched = self.root / ".cys" / "pack" / "schedule.json"
+        sched.write_bytes(os.urandom(300000))
+        sched.chmod(0o600)
+        saved = sched.read_bytes()
+        backup.do_backup(self.dir, self.home)
+        dest = self.root / "dest"
+        live = dest / ".cys" / "pack" / "schedule.json"
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b'{"jobs": ["now"]}')
+
+        real = backup.tarfile.copyfileobj
+
+        def full(src, dst, *a, **kw):  # 예약 파일을 쓰는 도중 디스크가 참
+            if "schedule.json" not in str(dst.name):
+                return real(src, dst, *a, **kw)
+            dst.write(src.read(1000))
+            raise OSError(28, "No space left on device")
+
+        with patch.object(backup.tarfile, "copyfileobj", full), self.assertRaises(OSError):
+            backup.do_restore(self.dir, str(dest))
+        self.assertEqual(live.read_bytes(), b'{"jobs": ["now"]}')
+        self.assertEqual([p.name for p in live.parent.iterdir() if "restore" in p.name], [])
+        backup.do_restore(self.dir, str(dest))
+        self.assertEqual(live.read_bytes(), saved)
+        if os.name != "nt":
+            self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+
     def test_failed_backup_keeps_the_other_one(self):
         write = backup._write_backup
 

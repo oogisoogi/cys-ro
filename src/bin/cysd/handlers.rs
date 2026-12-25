@@ -9894,6 +9894,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     result["absorbed"] = json!(false);
                     if let AbsorbVerdict::Miss(why) = verdict {
                         result["absorb_miss"] = json!(why.as_str());
+                        // ★1.1.28(N1 · master#a1cf2f38) 못 알아본 이의 Return 은 앞 글이 잘 갔어도 늘 `unverified` 다 — 정말 글을 두고 왔을 수 있는 때(좌석 밖
+                        //   에서 맡긴 글이 아직 묶이지 않고 있음)만 그 수를 싣는다. 도구는 이것을 보고서만 「못 갔을 수 있다」 고 말한다.
+                        let left = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).held_from_outside();
+                        if why == AbsorbMiss::Unverified && left > 0 {
+                            result["unbound_held"] = json!(left);
+                        }
                     }
                 }
                 return Reply::Single(ok_response(&id, result));

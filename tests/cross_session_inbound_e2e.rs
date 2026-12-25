@@ -281,3 +281,49 @@ fn a_return_requeued_across_daemons_still_carries_its_held_body() {
     assert_eq!((got.matches("hq-body-x").count(), got.matches("other-body-x").count()), (1, 1), "각 글은 한 번: {got:?}");
     assert!(said.contains("key=0") && said.contains("앞 글이 제출되는 중") && !said.contains("사람 입력 감지"), "아무도 안 쳤는데 사람 입력이라 했다: {said}");
 }
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 넷째 · master#e597cc5d) 좌석 **밖**(터미널 · 스크립트)에서 사람이 치는 중인 좌석으로 `cys send` → `cys send-key Return` —
+/// 글이 입력칸에 있든 · 없든 · 이미 큐에 갔든 Return 은 큐로 돌고 종료 0 이다. 종전 = 셋 다 종료 1 과 「다시 보내라」 → 따르면 같은 글이 두 번 간다.
+#[test]
+fn a_return_from_outside_any_seat_is_queued_not_called_lost() {
+    let b = Box_::up_with("xout", "run", "pack", &[("CYS_TYPING_GUARD_SECS", "60"), ("FAKE_PROMPT", "1")]);
+    b.launch("worker", "home/.cys/seat-settings");
+    let list = b.rpc("surface.list", json!({}));
+    let seat = list["surfaces"].as_array().unwrap().iter().find(|s| s["role"] == "worker").and_then(|s| s["surface_id"].as_u64()).expect("워커 좌석");
+    let typing = || b.rpc("surface.send_text", json!({"surface_id": seat, "text": "H", "human": true}));
+    let enter = |what: &str| {
+        typing();
+        let (rc, out, err) = b.cys(&["send-key", "--to", "worker", "Return"]);
+        assert!(rc == Some(0) && out.contains("QUEUED") && !err.contains("다시 보내라"), "{what}: rc {rc:?} · {out}{err}");
+    };
+    let (rc, out, err) = b.cys(&["send", "--to", "worker", "in-the-box-x\n"]);
+    assert!(rc == Some(0) && !out.contains("QUEUED") && !out.contains("HELD"), "전제: 줄바꿈으로 끝난 글은 바로 입력칸에 쳐진다: {out}{err}");
+    enter("글이 입력칸에");
+    enter("글이 없음");
+    typing();
+    let (rc, out, err) = b.cys(&["send", "--to", "worker", "already-queued-x"]);
+    assert!(rc == Some(0) && out.contains("QUEUED"), "전제: 사람이 치는 중이면 글은 큐로 간다: {out}{err}");
+    enter("글이 이미 큐에");
+}
+
+/// 정말 두고 온 때는 그대로 알린다 — 좌석 밖에서 글과 Return 을 **서로 다른 부모**(셸 둘)로 보내면 보류된 글을 제 Return 이 못 찾는다. 사람이 치는 중이라 큐로
+/// 돌아도 종료 1 과 사실을 말하고, 글은 배달되지 않는다.
+#[test]
+fn a_return_that_leaves_its_outside_body_behind_still_says_so() {
+    let b = Box_::up_with("xlost", "run", "pack", &[("CYS_TYPING_GUARD_SECS", "60"), ("FAKE_PROMPT", "1")]);
+    b.launch("worker", "home/.cys/seat-settings");
+    let list = b.rpc("surface.list", json!({}));
+    let seat = list["surfaces"].as_array().unwrap().iter().find(|s| s["role"] == "worker").and_then(|s| s["surface_id"].as_u64()).expect("워커 좌석");
+    let sh = |line: String| {
+        let mut c = Command::new("/bin/sh");
+        b.env(&mut c);
+        let o = c.args(["-c", &line]).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    };
+    let said = sh(format!("{CYS} send --to worker left-behind-x; echo rc=$?"));
+    assert!(said.contains("HELD") && said.contains("rc=0"), "전제: 글이 보류됐다: {said}");
+    b.rpc("surface.send_text", json!({"surface_id": seat, "text": "H", "human": true}));
+    let said = sh(format!("{CYS} send-key --to worker Return; echo rc=$?"));
+    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
+    assert!(!b.read("home/got.log").contains("left-behind-x"));
+}

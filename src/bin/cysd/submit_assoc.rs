@@ -205,6 +205,12 @@ impl AssociationTable {
         self.held.iter()
     }
 
+    /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 · N1) 우리 좌석이 아닌 이가 맡기고 아직 제 Return 을 못 만난 글의 수 — 보낸 이를 못 알아본 Return 이
+    /// 정말 글을 두고 온 것인지 가르는 데만 쓴다(우리 좌석의 글은 제 Return 이 알아서 찾는다).
+    pub fn held_from_outside(&self) -> usize {
+        self.held.iter().filter(|b| !matches!(b.caller, CallerKey::Surface(_))).count()
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn ids(&self) -> Vec<String> {
         self.held.iter().map(|b| b.request_id.clone()).collect()

@@ -25,6 +25,11 @@ struct Box_ {
 impl Box_ {
     /// 데몬 하나 = 상자 하나(HOME 도 따로 — 가짜 claude 의 기록이 섞이지 않게). `run` = 소켓 폴더(`cys-dept-…` = 부서) · `pack` = 그 레인의 팩 폴더.
     fn up(tag: &str, run: &str, pack: &str) -> Self {
+        Self::up_with(tag, run, pack, &[])
+    }
+
+    /// `up` + 데몬에만 주는 환경.
+    fn up_with(tag: &str, run: &str, pack: &str, extra: &[(&str, &str)]) -> Self {
         let base = PathBuf::from(format!("/tmp/cys-csi-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("home")).unwrap();
@@ -39,6 +44,7 @@ impl Box_ {
         assert!(cc.success(), "가짜 claude 컴파일");
         let mut d = Command::new(PathBuf::from(CYS).with_file_name("cysd"));
         b.env(&mut d);
+        d.envs(extra.iter().copied());
         b.daemon = Some(d.stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("cysd 기동"));
         // 첫 부트는 팩을 설치한 뒤 소켓을 연다(디버그 빌드 · 부하에 따라 수십 초).
         let t = Instant::now();
@@ -234,4 +240,44 @@ fn a_seat_that_misses_the_block_says_so() {
 #[test]
 fn dept_head_reaches_a_worker_that_refuses_other_sessions() {
     worker_refuses_other_sessions_but_master_still_reaches_it("dept", "cys-dept-sales", "pack-dept-sales");
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 H2 · S3) 본부 좌석이 **다른 데몬**(부서)의 부서장에게 `cys --socket … send` 로 글을 맡기고 Return 을 칠 때 마침
+/// 다른 글이 제출되는 중이면 그 Return 은 큐로 돈다. 받는 데몬은 다른 데몬의 좌석을 스스로 못 알아보므로, 돌린 요청에도 보낸 이가 실려야 제 글을 찾는다.
+/// 종전 = 빈 Return 만 큐에 들어가고 글은 60초 뒤 버려지는데 `QUEUED` · 종료 0. 겹침은 부서 데몬의 「본문 → Return」 간격을 늘려 만든다(때맞춤 아님).
+#[test]
+fn a_return_requeued_across_daemons_still_carries_its_held_body() {
+    let hq = Box_::up("xhq", "run", "pack");
+    let dept = Box_::up_with("xdept", "cys-dept-sales", "pack-dept-sales", &[("CYS_CR_MIN_GAP_MS", "1500"), ("FAKE_PROMPT", "1")]);
+    dept.launch("master", "home/.cys/seat-settings");
+    let list = dept.rpc("surface.list", json!({}));
+    let head = list["surfaces"].as_array().unwrap().iter().find(|s| s["role"] == "master").and_then(|s| s["surface_id"].as_u64()).expect("부서장 좌석");
+
+    let seat = hq.boss();
+    let (held, go, out) = (hq.base.join("held"), hq.base.join("go"), hq.base.join("x.out"));
+    let to = format!("{CYS} --socket {}", dept.sock.display());
+    let line = format!(
+        "{{ {to} send --to master hq-body-x; echo send=$?; touch {h}; while [ ! -e {g} ]; do sleep 0.02; done; {to} send-key --to master Return; echo key=$?; }} > {o}.t 2>&1; mv {o}.t {o}\r",
+        h = held.display(), g = go.display(), o = out.display()
+    );
+    hq.rpc("surface.send_text", json!({"surface_id": seat, "text": line}));
+    let t = Instant::now();
+    while !held.exists() {
+        assert!(t.elapsed() < Duration::from_secs(60), "본부 좌석이 글을 못 맡겼다: {}", hq.read("x.out.t"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    dept.rpc("surface.send_text", json!({"surface_id": head, "text": "other-body-x", "submit": true}));
+    std::fs::write(&go, "").unwrap();
+    let said = hq.wait("x.out", "key=", 60);
+    assert!(said.contains("HELD") && said.contains("send=0"), "전제: 글이 보류됐다: {said}");
+    assert!(said.contains("Return 을 큐로 전환"), "전제: 다른 글이 제출되는 중에 Return 이 왔다: {said}");
+
+    // 돌린 Return 이 **제 글을 데리고** 큐에 들어가 데몬이 스스로 배달하는가 — 종전에는 빈 항목 하나였다.
+    let queued = dept.rpc("queue.list", json!({"surface_id": head}));
+    assert!(queued["entries"].as_array().unwrap().iter().all(|e| e["bytes"] != 0), "큐에 글 없는 Return 만 있는데 보낸 쪽은 이렇게 들었다: {said} · {queued}");
+    let (submitted, tail) = dept.submitted("hq-body-x", 45);
+    assert!(submitted, "글이 부서장에게 안 갔다 · 본문 뒤에 온 것(None = 본문도 없음): {tail:?} · 큐: {}", dept.rpc("queue.list", json!({"surface_id": head})));
+    let got = dept.read("home/got.log");
+    assert_eq!((got.matches("hq-body-x").count(), got.matches("other-body-x").count()), (1, 1), "각 글은 한 번: {got:?}");
+    assert!(said.contains("key=0") && said.contains("앞 글이 제출되는 중") && !said.contains("사람 입력 감지"), "아무도 안 쳤는데 사람 입력이라 했다: {said}");
 }

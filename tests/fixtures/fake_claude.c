@@ -5,6 +5,7 @@
 // FAKE_HELPER_GATE = 그 파일이 생기면 자식이 이 실행 파일을 `claude -p` 헬퍼로 다시 띄운다(FAKE_HELPER=1 · 새 대화 id 로 훅 이름 셸에서 등록하고 끝남 ·
 //   좌석 안 헬퍼 등록 · skt1 독립 검증 V1 = 계통 거름의 행동 시험).
 // FAKE_REG_GATE = 화면은 띄우고 등록만 그 파일이 생길 때까지(최대 120초) 자식 셸(이름 session-start.sh)에서 미룬다(정상 기동 직후 SessionStart 등록 전 창 · seatkeep-t1 r5b).
+// FAKE_PROMPT = 진짜 claude 처럼 빈 입력 상자를 그리고 커서를 그 안에 둔다(데몬이 「빈 입력칸」 으로 읽어 큐 글을 스스로 배달한다 · 없으면 종전 = 표지 다음 줄).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +43,8 @@ int main(int ac, char **av) {
   const char *gate = getenv("FAKE_REG_GATE");
   // 미룬 등록도 훅 이름 셸에서(자식 = sh · claude 실행 파일 아님 — 같은 실행 파일 자식이면 계통이 「에이전트 2 = 헬퍼」로 보인다 · skt1).
   if (gate && *gate && !noreg) { if (fork() == 0) { execl("/bin/sh", "sh", "-c", "i=0; while [ ! -e \"$3\" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done; [ -e \"$3\" ] || exit 0; \"$2\" usage-register --transcript \"$1\" >/dev/null 2>&1; \"$2\" set-status --state waiting >/dev/null 2>&1", "session-start.sh", tp, cy, gate, (char *)0); _exit(0); } } else system(cmd);
-  printf("Claude Code fake\n\xe2\x9d\xaf \n"); fflush(stdout);
+  // 입력 상자 = 괘선 · 표지 · 괘선 · 상태줄을 그린 뒤 커서를 표지 뒤로.
+  printf(getenv("FAKE_PROMPT") ? "Claude Code fake\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n\xe2\x9d\xaf \n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n  \xe2\x8f\xb5\xe2\x8f\xb5 auto mode on\x1b[2A\r\x1b[2C" : "Claude Code fake\n\xe2\x9d\xaf \n"); fflush(stdout);
   struct termios ti; if (!tcgetattr(0, &ti)) { cfmakeraw(&ti); tcsetattr(0, TCSANOW, &ti); }
   static char buf[1 << 16]; size_t n = 0; ssize_t r; 
   while ((r = read(0, buf + n, sizeof buf - 1 - n)) > 0) {

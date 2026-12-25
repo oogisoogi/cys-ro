@@ -2904,7 +2904,7 @@ mod queue_list_row_tests {
         }
     }
 
-    /// I-8 소스 핀 — 두 폴백 갈래(`cys send` · `cys send-key Return`)가 기존 안내 줄(`사람 입력 감지`) **바로 뒤**에 처방 줄을 **stderr** 로 찍고, 그것은 stdout 의
+    /// I-8 소스 핀 — 두 폴백 갈래(`cys send` · `cys send-key Return`)가 기존 안내 줄(큐로 전환한 까닭) **바로 뒤**에 처방 줄을 **stderr** 로 찍고, 그것은 stdout 의
     /// `QUEUED` 줄보다 앞이다(요청 순서·stdout·종료 코드 무변경 — 새 요청도 stdout 출력도 만들지 않는다).
     #[test]
     fn rqfix_i8_fallback_arms_print_the_ghost_line_to_stderr_after_the_notice_and_before_stdout() {
@@ -2918,13 +2918,13 @@ mod queue_list_row_tests {
         for (start, notice, tag, queued_line) in [
             (
                 arm_start("should_queue_fallback_send", "queued, clear_first, &e"),
-                "[send] 사람 입력 감지",
+                "\"[send] {} — 본문을 큐로 전환",
                 "\"send\"",
                 "println!(\"QUEUED (depth {depth}){}{tag}\"",
             ),
             (
                 arm_start("should_queue_fallback_send_key", "queued, key, &e"),
-                "[send-key] 사람 입력 감지",
+                "\"[send-key] {} — Return 을 큐로 전환",
                 "\"send-key\"",
                 "println!(\"QUEUED (depth {depth}){}\"",
             ),
@@ -3990,7 +3990,19 @@ fn is_modal_draft_gate_err(e: &str) -> bool {
 
 /// 주입을 큐로 옮긴 까닭(안내 줄의 앞머리) — 창 때문인데 「사람 입력」 이라 하면 창이 뜬 채 지침 없이 선 좌석의 까닭을 알 수 없다(1.1.25 · 독립 읽기 S2).
 fn queue_fallback_why(e: &str) -> &'static str {
-    if is_modal_draft_gate_err(e) { "승인·질문 창이 떠 있음 — 창이 닫히면" } else { "사람 입력 감지 — 입력을 멈추면" }
+    if is_modal_draft_gate_err(e) { "승인·질문 창이 떠 있음 — 창이 닫히면" }
+    else if is_settling_draft_gate_err(e) { "앞 글이 제출되는 중 — 끝나면" }
+    else { "사람 입력 감지 — 입력을 멈추면" }
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 S3) 앞 글의 제출이 아직 안 끝나서 막혔는가 — 친 사람이 없는데 「사람 입력」 이라 하지 않게.
+fn is_settling_draft_gate_err(e: &str) -> bool {
+    e.contains(&format!("[{}:submit_settling]", cys::DRAFT_GATE_TAG))
+}
+
+/// `cys send` · `cys send-key` 가 큐로 돌린 까닭(안내 줄의 앞머리).
+fn queue_fallback_cause(e: &str) -> &'static str {
+    if is_settling_draft_gate_err(e) { "앞 글이 제출되는 중" } else { "사람 입력 감지" }
 }
 
 /// 안내 글에 적을 명령의 머리 — 기본 소켓이 아니면 소켓까지(그대로 치면 본부의 같은 번호 좌석에 간다 · 1.1.25 · 독립 읽기 S1).
@@ -4031,7 +4043,8 @@ fn send_key_pair_return(keys: &[String]) -> bool {
 /// 흡수 표의 `Claimed` 키로 쓴다 — 교차 소켓 발신자(HQ CEO 가 `cys --socket <부서>.sock send … ; send-key … Return`)
 /// 의 짝 Return 이 부서장의 질문·권한 창을 누르던 경로를 닫는다. 로컬 좌석의 from 은 데몬이 무시한다(검증 우선).
 /// 명시 `--queued` 는 종전 바이트 그대로다(from 없음 — queue.enqueued 페이로드 from=null 유지). 구 데몬은
-/// send_key 의 from 을 읽지 않는다(ACL 은 커널 pid·토큰만 본다) — 가산적이다.
+/// send_key 의 from 을 읽지 않는다(ACL 은 커널 pid·토큰만 본다) — 가산적이다. 막힌 Return 을 큐로 돌리는 요청은
+/// [`send_key_fallback_params`] 가 만든다(그쪽은 from 을 싣는다).
 fn send_key_request_params(
     sid: u64,
     key: &str,
@@ -4044,6 +4057,27 @@ fn send_key_request_params(
         p["from"] = json!(f);
     }
     p
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 H2) 막힌 Return 을 큐로 돌리는 요청(순수) — 첫 요청과 **같은 보낸 이**(from · 다른 데몬이면
+/// `request` 가 from_socket 도)를 싣는다. 빠지면 다른 데몬의 좌석에서 온 Return 은 제 글을 못 찾아 빈 Return 만 큐에 들어가고, 보류된 글은
+/// 기한(60초)이 지나 버려지는데 부른 쪽에는 QUEUED 라 답했다.
+fn send_key_fallback_params(sid: u64, key: &str, pair: bool, from: Option<u64>) -> serde_json::Value {
+    let mut p = json!({"surface_id": sid, "key": key, "queued": true, "pair_return": pair});
+    if let Some(f) = from {
+        p["from"] = json!(f);
+    }
+    p
+}
+
+/// ★H2 데몬이 보낸 이를 못 알아봐 Return 이 앞 글과 묶이지 않았는가 — 그때는 「큐에 넣었다」 가 아니라 사실을 말하고 실패로 끝낸다.
+/// 묶였으면 `bound` 가 있고, 보류된 글이 본디 없던 맨 Return(`no_ticket` 등)은 종전대로 QUEUED 다.
+fn return_queued_without_sender(r: &serde_json::Value, sid: u64) -> Option<String> {
+    (r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
+        "Return 만 큐에 들어갔다 — 데몬이 보낸 이를 알아보지 못해 앞서 보낸 글과 묶지 못했다. 그 글은 배달되지 않았을 수 있다(보류된 글은 60초 뒤 버려진다). \
+         `cys read-screen --surface {0}` 으로 글이 갔는지 보고, 안 갔으면 `cys send --queued --surface {0} …` 로 다시 보내라",
+        surface_ref(sid)
+    ))
 }
 
 /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 요청에 **답하기 표**(`answer_token`)를 싣는다 — 「이 키는 떠 있는 승인·질문 창에
@@ -5247,7 +5281,8 @@ fn inject_text_opts(sid: u64, text: &str, refuse_on_approval: bool) -> Result<()
             // 본문은 이미 직접 들어갔고 **제출만** 막혔다 — Return 만 큐로 1회 전환한다
             // (send_key --queued 는 Return/Enter 전용이라 계약상 안전).
             eprintln!(
-                "[inject] 사람 입력 감지 — 입력을 멈추면 큐가 배달합니다(제출 Return --queued 1회 전환) surface={}",
+                "[inject] {} 큐가 배달합니다(제출 Return --queued 1회 전환) surface={}",
+                if is_settling_draft_gate_err(&e) { queue_fallback_why(&e) } else { "사람 입력 감지 — 입력을 멈추면" },
                 surface_ref(sid)
             );
             request(
@@ -6919,7 +6954,8 @@ fn run(command: Command) -> i32 {
                             //   데몬) 반사 창 문구를 싣지 않는다(없는 범위를 약속하지 않는다).
                             let absorb_reflex_ms = r2["return_absorb_reflex_ms"].as_u64();
                             eprintln!(
-                                "[send] 사람 입력 감지 — 본문을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                "[send] {} — 본문을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                queue_fallback_cause(&e),
                                 surface_ref(sid)
                             );
                             // ★(0.14.43 · RQFIX I-8) 데몬이 유령 계수 처방을 붙여 거부했다면 그 처방을 안내 줄 바로 뒤에 한 줄 더(stderr 만 — stdout·종료 코드 무변경).
@@ -7013,7 +7049,7 @@ fn run(command: Command) -> i32 {
                             Err(e) if should_queue_fallback_send_key(queued, key, &e) => {
                                 let r2 = request(
                                     "surface.send_key",
-                                    json!({"surface_id": sid, "key": key, "queued": true, "pair_return": pair}),
+                                    send_key_fallback_params(sid, key, pair, from),
                                 )?;
                                 if r2["absorbed"].as_bool() == Some(true) {
                                     report_return_absorbed(&r2, &tag);
@@ -7021,9 +7057,13 @@ fn run(command: Command) -> i32 {
                                     any_absorbed = true;
                                     continue;
                                 }
+                                if let Some(why) = return_queued_without_sender(&r2, sid) {
+                                    return Err(why);
+                                }
                                 let depth = r2["depth"].as_u64().unwrap_or(0);
                                 eprintln!(
-                                    "[send-key] 사람 입력 감지 — Return 을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                    "[send-key] {} — Return 을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                    queue_fallback_cause(&e),
                                     surface_ref(sid)
                                 );
                                 // ★(0.14.43 · RQFIX I-8) `cys send` 폴백과 같다 — 유령 처방이 붙은 거부면 안내 줄 뒤에 처방 한 줄(stderr).
@@ -43330,7 +43370,8 @@ mod tests {
         let src = include_str!("cys.rs");
         let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
-        assert_eq!(arm.matches("\"pair_return\": pair").count(), 1, "폴백 r2(인라인)");
+        assert!(arm.contains("send_key_fallback_params(sid, key, pair, from)"), "폴백 r2(헬퍼)");
+        assert_eq!(send_key_fallback_params(1, "Return", true, None)["pair_return"], json!(true));
         assert!(arm.contains("send_key_request_params(sid, key, queued, pair, from)"), "첫 요청(헬퍼)");
         assert_eq!(send_key_request_params(1, "Return", false, true, None)["pair_return"], json!(true));
         assert!(arm.contains("!any_absorbed") && arm.contains("!sid_absorbed"), "흡수 시 OK 억제");
@@ -43535,7 +43576,7 @@ mod tests {
 
     /// ★(0.14.42 · B5) `send-key` 요청 파라미터(순수) — **비큐 요청에만** 자기신고 from(CYS_SURFACE_ID)을 싣는다.
     /// 데몬은 검증 신원이 없을 때만 그 from 을 짝 Return 표의 Claimed 키로 쓴다(교차 소켓 CEO → 부서장).
-    /// 명시 `--queued`·폴백 r2 는 종전 바이트 그대로다(queue.enqueued 페이로드 from=null 유지).
+    /// 명시 `--queued` 는 종전 바이트 그대로다(queue.enqueued 페이로드 from=null 유지). 폴백 r2 는 1.1.28 부터 from 을 싣는다(H2).
     #[test]
     fn b_send_key_request_params_from_only_when_not_queued() {
         let ser = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
@@ -43552,7 +43593,7 @@ mod tests {
         // 비큐 + from 결측 → 종전 바이트(결측은 값이 아니다 — null 도 싣지 않는다).
         let legacy = json!({"surface_id": 5, "key": "Down", "queued": false, "pair_return": false});
         assert_eq!(ser(&send_key_request_params(5, "Down", false, false, None)), ser(&legacy));
-        // 배선 핀: 첫 요청은 헬퍼(from 포함) · 폴백 r2 는 종전 인라인(from 없음) · from 은 Send 와 같은 해석.
+        // 배선 핀: 첫 요청과 폴백 r2 모두 헬퍼(from 포함) · from 은 Send 와 같은 해석.
         let src = include_str!("cys.rs");
         let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
@@ -43563,8 +43604,15 @@ mod tests {
         );
         let r2 = arm.split("Err(e) if should_queue_fallback_send_key(queued, key, &e) => {").nth(1).expect("r2");
         let r2 = &r2[..r2.find(")?;").expect("r2 끝")];
-        assert!(r2.contains("\"queued\": true, \"pair_return\": pair}"), "폴백 r2 종전 바이트: {r2}");
-        assert!(!r2.contains("from"), "폴백 r2 에 from 금지(종전 페이로드 유지): {r2}");
+        assert!(r2.contains("send_key_fallback_params(sid, key, pair, from)"), "폴백 r2 가 보낸 이를 버린다: {r2}");
+        assert_eq!(ser(&send_key_fallback_params(5, "Return", true, None)), ser(&legacy_q), "from 결측 = 종전 바이트");
+        let q = with_from_socket("surface.send_key", send_key_fallback_params(5, "Return", true, Some(900)), Some("/hq.sock"), "/dept.sock");
+        assert_eq!((&q["from"], &q["from_socket"], &q["queued"]), (&json!(900), &json!("/hq.sock"), &json!(true)));
+        // 못 알아본 때만 실패다 — 묶였거나 본디 맨 Return 이면 종전대로.
+        assert!(return_queued_without_sender(&json!({"absorbed": false, "absorb_miss": "unverified"}), 5).unwrap().contains("surface:5"));
+        for ok in [json!({"bound": "legacy"}), json!({"absorbed": false, "absorb_miss": "no_ticket"}), json!({"depth": 1})] {
+            assert_eq!(return_queued_without_sender(&ok, 5), None, "{ok}");
+        }
     }
 
     /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · S1) `send-key --operator` — 답하기 표만 싣는다(송신 ACL 을 여는 두 이름은 안 싣는다) ·
@@ -43633,6 +43681,9 @@ mod tests {
         assert!(body[..body.find("\n}\n").unwrap()].contains("queue_fallback_why(&e)"), "지침 주입의 큐 전환이 까닭을 안 가른다");
         assert_eq!(queue_fallback_why(&format!("{}: {} [draft_gate:modal]", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "승인·질문 창이 떠 있음 — 창이 닫히면");
         assert_eq!(queue_fallback_why(&format!("{}: {}", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "사람 입력 감지 — 입력을 멈추면");
+        let settling = format!("{}: {} [draft_gate:submit_settling] [settle:80]", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD);
+        assert_eq!((queue_fallback_why(&settling), queue_fallback_cause(&settling)), ("앞 글이 제출되는 중 — 끝나면", "앞 글이 제출되는 중"));
+        assert_eq!(queue_fallback_cause(cys::MSG_TYPING_GUARD), "사람 입력 감지");
         assert_eq!(cys_cmd_for(&cys::default_socket_path()), "cys");
         assert_eq!(cys_cmd_for(std::path::Path::new("/x/cys-dept-a/cys.sock")), "cys --socket /x/cys-dept-a/cys.sock");
         assert!(prod.contains("`{1} send-key {0} Return`") && prod.contains("`{1} send-key --operator --surface {0} Return`"), "[send] 안내에 소켓 자리가 없다");

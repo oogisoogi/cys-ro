@@ -125,6 +125,10 @@ class TestC62(Base):
         with open(os.path.join(self.pack, ".pack-embed-hash"), "w", encoding="utf-8") as f:
             f.write("deferred:0a")
         self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
+        # cysr-1128-smalls2-1226: 있는데 못 읽는 지문이면 부트 관문이 열려 다시 켤 때 한다.
+        with open(os.path.join(self.pack, ".pack-embed-hash"), "wb") as f:
+            f.write(b"\xff\xfe\x80")
+        self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
 
     def test_quarantined_warns(self):
         """신설 판정 ②: quarantined → WARN + 무접촉 보존 안내."""

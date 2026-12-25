@@ -7609,8 +7609,10 @@ class Preflight:
             try:
                 with open(os.path.join(pack_dir(), ".pack-embed-hash"), encoding="utf-8") as f:
                     at_boot = f.read().startswith("deferred:")
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 at_boot = False
+            except (OSError, ValueError):  # 있는데 못 읽는 지문 = 부트 관문이 열려 다시 켤 때 한다(pack.rs pack_current_in_with)
+                at_boot = True
             when = ("cys 를 다시 켜면 다시 함 · --force 로 하던 것이면 cys init-pack --force" if at_boot
                     else "더 새 판이 들어올 때 다시 함 · 자세히 = cys pack-merge")
             parts.append("★미룸 %d건 — 고친 내용을 먼저 보관하지 못해 덮지 않음(파일 그대로 · 까닭을 푼 뒤 %s): %s%s"

@@ -4591,7 +4591,7 @@ pub fn pack_current_in(dir: &Path, binary_version: &str) -> bool {
 }
 
 /// [`pack_current_in`] + ★W-a 같은 판 지문 대조 — `embed_hash` 가 `Some` 이고 디스크 판 == 바이너리 판이면 `.pack-embed-hash`
-/// 가 그 값과 같을 때만 「최신」. 지문 파일 부재 = 종전대로 최신(옛 설치 호환). 디스크 판 > 바이너리 판 = 지문 무관 최신.
+/// 가 그 값과 같을 때만 「최신」. 지문 파일 부재 = 종전대로 최신(옛 설치 호환) · 있는데 못 읽음 = 최신 아님. 디스크 판 > 바이너리 판 = 지문 무관 최신.
 pub fn pack_current_in_with(dir: &Path, binary_version: &str, embed_hash: Option<&str>) -> bool {
     if !dir.join(INSTALL_MANIFEST).exists() {
         return false;
@@ -4603,6 +4603,8 @@ pub fn pack_current_in_with(dir: &Path, binary_version: &str, embed_hash: Option
         (Some(d), Some(b)) if d > b => true,
         (Some(d), Some(b)) if d == b => match (embed_hash, std::fs::read_to_string(dir.join(PACK_EMBED_HASH_FILE))) {
             (Some(want), Ok(got)) => got.trim() == want,
+            // 있는데 못 읽는 지문은 부재가 아니다 — 미룬 것이 있다는 표시였을 수 있다. 다시 깔면서 새로 놓는다.
+            (Some(_), Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
             _ => true,
         },
         _ => false,
@@ -9512,6 +9514,12 @@ mod tests {
         assert!(!pack_current_in_with(&td, "0.12.51", Some("H-NEW")), "같은 판 재빌드(지문 다름) = 스윕");
         assert!(pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "지문 같음 = 스킵");
         assert!(pack_current_in_with(&td, "0.12.51", None), "지문 미지정 호출 = 종전 판정");
+        // 1.1.28(TICKET=cysr-1128-smalls2-1226): 있는데 못 읽는 지문은 「부재」 가 아니다 — 미룬 것이 있다는 표시였을 수 있으니 다시 한다.
+        std::fs::write(td.join(PACK_EMBED_HASH_FILE), b"\xff\xfe\x80").unwrap();
+        assert!(!pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "글자가 아닌 지문");
+        std::fs::remove_file(td.join(PACK_EMBED_HASH_FILE)).unwrap();
+        std::fs::create_dir(td.join(PACK_EMBED_HASH_FILE)).unwrap();
+        assert!(!pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "지문 자리의 폴더");
         std::fs::write(td.join(PACK_VERSION_FILE), "0.12.52").unwrap();
         assert!(pack_current_in_with(&td, "0.12.51", Some("H-NEW")), "디스크 전진 = 지문 무관 스킵");
 

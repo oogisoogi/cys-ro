@@ -637,7 +637,8 @@ fn r7_r8_dead_or_unknown_seats_are_not_gated() {
 fn r7_a_seat_whose_agent_just_died_is_measured_again_before_refusing() {
     let fx = fx("r7stale");
     let _c = cast(&fx);
-    let s = fx.daemon.create_surface(None, Some("/bin/bash --norc --noprofile".into()), None, Some("worker-1".into()), 44, 130).unwrap();
+    // exec: 로그인 셸이 bash 면(원격 맥 러너) 명령 앞의 `export PATH=…;` 탓에 마지막 명령이 자식으로 떠 좌석이 끝까지 「차 있음」 이다.
+    let s = fx.daemon.create_surface(None, Some("exec /bin/bash --norc --noprofile".into()), None, Some("worker-1".into()), 44, 130).unwrap();
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
     let end = Instant::now() + Duration::from_secs(10);

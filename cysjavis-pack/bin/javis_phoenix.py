@@ -3155,10 +3155,13 @@ def seat_fresh_cwd(role, fresh_cwd, master_cwd, log_fn=None):
     return cwd
 
 
-def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
+def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None, *, check_seat=False):
     """fresh 강등 자식의 각성 보장 — javis_boot_node LAUNCH 직후와 **같은 함수**(javis_awaken.ensure_awake ·
     TICKET=pack-awaken-enter). launch-agent 로 방금 띄운 새 프로세스라 Return 을 허용한다.
-    모듈 부재·예외는 루프만 건너뛴다(종전 동작 — 뒤의 reinject 단계가 그대로 돈다). 반환 = 저널 한 조각."""
+    모듈 부재·예외는 루프만 건너뛴다. 반환 = 저널 한 조각 · 새 창을 확인 못 한 때만 None."""
+    class SeatChanged(Exception):
+        pass
+
     try:
         aw_bin = os.path.dirname(os.path.abspath(__file__))
         if aw_bin not in sys.path:
@@ -3166,6 +3169,14 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
         import javis_awaken
 
         def _run(args):
+            # 직접 전송과 거절 뒤 큐 전송 사이에도 역할이 옮겨갈 수 있다.
+            if check_seat and args[0] == "send-key":
+                try:
+                    rows, known = _live_role_surfaces_checked(socket)
+                except Exception:
+                    rows, known = {}, False   # 못 읽은 것은 창이 바뀐 것이 아니다 — 방금 띄운 그 번호로 보낸다
+                if known and not any(s["surface"] == surface and not s["exited"] for s in rows.get(role, [])):
+                    raise SeatChanged
             r = cys(*args, socket=socket, timeout=15)
             return r.returncode, (r.stdout or "") + ((r.stderr or "") if r.returncode else "")   # 실패면 까닭도(승인 창 거절)
         if not cwd:
@@ -3174,6 +3185,8 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
             return "awaken=skip(cwd 해석 불가)"
         res = javis_awaken.ensure_awake(role, surface, cwd, since, _run, pid=pid,
                                         may_return=True, socket=socket)
+    except SeatChanged:
+        return None
     except Exception as e:
         if log_fn:
             log_fn("각성 보장 루프 예외(%s) — 건너뜀: %s" % (role, e))
@@ -3369,7 +3382,10 @@ def spawn_fresh_production(socket, role, agent, cwd=None):
     if cwd:
         argv += ["--cwd", cwd]
     r = cys(*argv, socket=socket, timeout=60)
-    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400]}
+    # launch-agent 계약은 stdout 마지막 줄이다. 진단이나 잘린 앞부분에서 번호를 줍지 않는다.
+    last = (r.stdout or "").rstrip().rsplit("\n", 1)[-1].strip()
+    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400],
+            "surface": last if re.fullmatch(r"surface:[0-9]+", last) else None}
 
 
 def spawn_in_seat_production(socket, include_master=False, cwd=None, units=None):
@@ -4671,11 +4687,24 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     continue
                 time.sleep(SPAWN_SETTLE)
                 alive = [s for s in live_role_surfaces(socket).get(role, []) if not s["exited"]]
+                expected = res.get("surface")
+                if expected:
+                    alive = [s for s in alive if s["surface"] == expected]
                 ref = alive[0]["surface"] if alive else None
                 msg = "cys launch-agent(fresh·rc=%s) → %s" % (res["rc"], ref or res["out"])
-                if ref:
-                    msg += " · " + fresh_awaken(socket, role, ref, fresh_cwd, fresh_at,
-                                                alive[0].get("pid"), log_fn=log)
+                note = fresh_awaken(socket, role, ref, fresh_cwd, fresh_at, alive[0].get("pid"),
+                                    log_fn=log, check_seat=bool(expected)) if ref else None
+                if expected and note is None:
+                    why = "%s 새 창(%s)을 확인하지 못해 입력을 멈췄습니다. 창을 확인하고 다시 복원해 주세요." % (role, expected)
+                    for stage in STAGES:
+                        mark_stage(j, role, stage, False, why)
+                    j["roles"][role].pop("surface", None)
+                    j["roles"][role]["outcome"] = "failed"
+                    jevent(j, role, "spawn", "seat_changed", why)
+                    _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=why)
+                    continue
+                if note:
+                    msg += " · " + note
             if ref:
                 role_surface[role] = ref
                 rr = j["roles"].setdefault(role, {"stages": {}})

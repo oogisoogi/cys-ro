@@ -1225,6 +1225,11 @@ fn is_launch_write_err(e: &str) -> bool {
     e.contains(LAUNCH_WRITE_TAG)
 }
 
+// Return·폴더 승인 거절에도 기동 태그가 붙는다. 기동 글 수락 여부는 임대 사용 여부와 무관하다.
+fn launch_text_accepted(sid: u64) -> bool {
+    lease_launch_sent(sid) || launch_sent_fresh(sid)
+}
+
 /// ★(B-360 R2 revise · head decision) Which write a kept pane's REFUSED / UNKNOWN came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeptWrite {
@@ -23071,7 +23076,7 @@ fn run_launch_agent_opts(
             eprintln!("error: {e}");
             if is_launch_write_err(&e) {
                 // Return·폴더 승인 거절에도 같은 태그가 붙는다. 기동 글 자체가 수락되기 전만 푼다.
-                if restore && !lease_launch_sent(sid) && !launch_sent_fresh(sid) {
+                if restore && !launch_text_accepted(sid) {
                     restore_inject_mark_release(sid);
                 }
                 // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
@@ -29641,15 +29646,20 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     Err(e) if is_journal_refusal(&e) => {
                         refused += 1;
                         handled.insert(role.to_owned());
-                        if is_launch_write_err(&e) {
+                        let after_text = is_launch_write_err(&e) && launch_text_accepted(sid);
+                        if after_text {
+                            println!("· {role}: 기동 글이 들어간 뒤 입력이 거절됐습니다. 창(surface:{sid})을 확인하고 빈 창이면 5분 뒤 다시 복원해 주세요. {e}");
+                        } else if is_launch_write_err(&e) {
                             restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
                         }
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), false) } // ⑪·codex 1R C2: 잇는 기동 글 수락 뒤(주입 거절)만 유지 · 기동 글 0바이트 거절·새 대화 = 되돌림
-                        println!(
-                            "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \
-                             surface:{sid} kept, no fresh launch. If the agent runs WITHOUT its directive, make the journal \
-                             writable and `cys reinject --role {role}`; if the seat is still an empty shell, `cys restore` again: {e}"
-                        );
+                        if !after_text {
+                            println!(
+                                "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \
+                                 surface:{sid} kept, no fresh launch. If the agent runs WITHOUT its directive, make the journal \
+                                 writable and `cys reinject --role {role}`; if the seat is still an empty shell, `cys restore` again: {e}"
+                            );
+                        }
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
                         continue;
                     }
@@ -62124,6 +62134,14 @@ mod b360_tests {
     /// stderr, requests, kept-pane records).
     #[cfg(unix)]
     fn r2r_restore(roles: Vec<(&'static str, R2rMode)>) -> (i32, String, String, Vec<(String, Value)>, Vec<Value>) {
+        r2r_restore_with_return(roles, r2c_ok(json!({})))
+    }
+
+    #[cfg(unix)]
+    fn r2r_restore_with_return(
+        roles: Vec<(&'static str, R2rMode)>,
+        enter: Value,
+    ) -> (i32, String, String, Vec<(String, Value)>, Vec<Value>) {
         let pack = R2cPack::new();
         std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
         let cwd = pack.dir.clone();
@@ -62179,6 +62197,7 @@ mod b360_tests {
                 }
                 "surface.read_text" => r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
                                                      "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
+                "surface.send_key" if p["key"] == "Return" => enter.clone(),
                 "surface.send_text" => {
                     let n = pastes.entry(sid).or_insert(0);
                     *n += 1;
@@ -62263,6 +62282,22 @@ mod b360_tests {
             }
         }
         assert_eq!(counts, [1, 1, 0, 1, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_q2_in_seat_return_refusal_keeps_mark() {
+        for text_ok in [false, true] {
+            let refused = r2c_reply(&journal_err());
+            let launch = if text_ok { r2c_ok(json!({})) } else { refused.clone() };
+            let seat = R2rMode::InSeat { sid: 7, launch, directive: r2c_ok(json!({})) };
+            let (rc, out, err, calls, _) = r2r_restore_with_return(vec![("worker", seat)], refused);
+            assert_eq!(rc, 90, "{out} {err}");
+            assert_eq!(r2c_count(&calls, "surface.send_text"), 1);
+            assert_eq!(calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"), text_ok);
+            assert_eq!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), !text_ok, "{err}");
+            assert_eq!(r2c_count(&calls, "surface.create"), 0);
+        }
     }
 
     #[cfg(unix)]

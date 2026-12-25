@@ -440,6 +440,8 @@ interface Workspace {
   tree: Node | null;
   // 멀티마스터 F4: 이 workspace가 붙은 부서 데몬 소켓(undefined=기본 데몬). 한 ws의 모든 pane은 같은 socket.
   socket?: string;
+  deptGen?: string; // 탭을 만들 때의 부서 세대. 저장된 탭에 지금 목록의 세대를 덧씌우지 않는다.
+  purgeRemainder?: boolean; // 목록에서 내린 뒤 자료 격리만 실패한 경우
   // 부서 런칭 중 임시 placeholder 표식 — 무거운 launch await 동안 탭을 즉시 표시(체감 지연 0)하기 위함.
   // launch 완료 시 false로 내리고, 실패 시 ws 자체를 제거한다. 직렬화 제외(normalizeWorkspaces)로 디스크/복원 누수 차단.
   pending?: boolean;
@@ -2977,10 +2979,12 @@ setInterval(refreshPaneTitles, 3000);
  */
 async function openNewlyRegisteredDepts(): Promise<boolean> {
   let depts: KnownDept[];
+  const genBySocket = new Map<string, string>();
   try {
     const reg = (await rpcT(invoke("list_depts"), T_REG)) as {
-      depts?: Record<string, { socket?: string; display_name?: string }>;
+      depts?: Record<string, { socket?: string; display_name?: string; gen?: string }>;
     };
+    for (const e of Object.values(reg.depts ?? {})) if (e?.socket && e.gen) genBySocket.set(e.socket, e.gen);
     depts = Object.entries(reg.depts ?? {})
       .filter(([, e]) => !!e?.socket)
       .map(([dname, e]) => ({ socket: e.socket as string, label: e.display_name ?? dname }));
@@ -3007,6 +3011,7 @@ async function openNewlyRegisteredDepts(): Promise<boolean> {
   deptSeen = step.seen;
   for (const spec of step.open) {
     const ws: Workspace = { id: wsCounter++, name: spec.name ?? UNTITLED, tree: null, socket: spec.socket };
+    if (spec.socket) ws.deptGen = genBySocket.get(spec.socket);
     noteDeptDaemonUp(spec.socket); // (ChatGPT F7) 켜진 동안 새로 등재된 부서
     ws.autoCreated = true; // 사용자가 연 적 없는 탭(시작 대조와 같은 표식)
     const g = groups.find((gg) => gg.anchorSocket === spec.socket);
@@ -7037,6 +7042,11 @@ async function addDeptWorkspace(catalogKey?: string, teamSpec?: TeamSpec): Promi
       display_name?: string;
       spawned?: boolean; // ★R2F-UI(A3 n1): 백엔드가 `spawn` 단계 표지를 읽었는지(가산 키 — 표지를 한 번도 못 읽었거나 구 백엔드면 없다)
     };
+    try {
+      const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; gen?: string }> };
+      const row = reg.depts?.[info.name];
+      if (row && row.socket === info.socket) ws.deptGen = row.gen;
+    } catch { /* 목록을 못 읽어도 방금 만든 부서를 종료하지 않는다. */ }
     ws.name = info.display_name ?? info.name; // ★표시명(create 카탈로그) 또는 부서 번호(레거시)
     if (info.socket_slug && info.socket) socketForSlug.set(info.socket_slug, info.socket);
     // 멱등 합류 — 같은 부서 socket의 (이 placeholder가 아닌) 탭이 이미 있으면(연타·재호출이 같은 데몬을
@@ -7391,6 +7401,7 @@ async function dropSeatOfGoneWs(ws: Workspace, sid: number): Promise<void> {
   }
   if (settled()) return; // (ChatGPT F3) 두 번째 await 뒤 재판정
   const nw: Workspace = { id: wsCounter++, name: UNTITLED, tree: null, socket: sock };
+  nw.deptGen = ws.deptGen;
   workspaces.push(nw);
   arrangeWs(nw, { add: [{ sid }] });
   render();
@@ -9909,10 +9920,23 @@ async function purgeDept(ws: Workspace) {
     // 실패 사실 자체를 인지하지 못했다("눌러도 무반응"). 재시도 진입 시 이전 실패는 갱신/해소된다.
     const failId = `purge-fail-${socket}`;
     try {
-      await invoke("purge_dept_daemon_by_socket", { socket });
+      const target = ws.deptGen ? { socket, expectGen: ws.deptGen } : { socket };
+      await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target);
     } catch (e) {
       // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
-      if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
+      if (ws.deptGen && String(e).includes("[destroy] purge_remainder")) ws.purgeRemainder = true;
+      if (String(e).includes("gen_mismatch")) {
+        // 같은 번호로 새로 생긴 부서는 새 탭 없이 이 탭에 붙는다 — 지금 목록에 맞춰 두어야, 다시 확인한 뒤에는 지울 수 있다.
+        try {
+          const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; display_name?: string; gen?: string }> };
+          const row = Object.values(reg.depts ?? {}).find((d) => d.socket === socket);
+          ws.deptGen = row?.gen;
+          ws.purgeRemainder = !row;
+          if (row?.display_name) ws.name = row.display_name;
+          saveLayout();
+        } catch { /* 목록을 못 읽으면 앞 세대를 그대로 둔다 — 다음에도 안전하게 거절된다. */ }
+        stickyToast(failId, "watchdog", "부서 목록이 바뀌었습니다", "부서 목록이 바뀌어 삭제를 멈췄습니다. 지울 부서가 맞는지 다시 확인하고 완전 삭제를 한 번 더 눌러 주세요.", undefined, String(e));
+      } else if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
       } else {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서는 삭제되지 않았습니다. 다시 시도해 주세요.`, undefined, String(e));
@@ -11642,9 +11666,10 @@ async function start() {
   let regDepts: Record<string, { socket?: string; display_name?: string }> | null = null;
   // ＋부서 자동화(패치5·§E-4): socket→display_name 맵 — 복원 시 부서 탭 표시명 회복(rename=표시명 레이어).
   const displayBySocket = new Map<string, string>();
+  const genBySocket = new Map<string, string>();
   try {
     const reg = (await rpcT(invoke("list_depts"), T_REG)) as {
-      depts?: Record<string, { socket?: string; display_name?: string }>;
+      depts?: Record<string, { socket?: string; display_name?: string; gen?: string }>;
     };
     regDepts = reg.depts ?? {};
     registered = new Set(
@@ -11656,6 +11681,7 @@ async function start() {
       // ★표시명이 없는 부서도 등재한다 — 아래 '등록 부서 탭 보장'이 표시명 유무에 좌우되면 안 된다
       // (표시명이 없으면 부서명으로 폴백). §E-4 표시명 복원은 아래에서 값이 있을 때만 쓴다.
       if (e?.socket) displayBySocket.set(e.socket, e.display_name ?? dname);
+      if (e?.socket && e.gen) genBySocket.set(e.socket, e.gen);
     }
   } catch (e) {
     // ★C2(2026-09-17 3라운드): list_depts 는 이제 판독 실패(cp949·손상 JSON)를 Err 로 낸다(부재만 빈 값). Err·타임아웃
@@ -11697,6 +11723,7 @@ async function start() {
   )) {
     const ws: Workspace = { id: wsCounter++, name: spec.name ?? UNTITLED, tree: null };
     if (spec.socket) ws.socket = spec.socket;
+    if (spec.socket) ws.deptGen = genBySocket.get(spec.socket);
     if (spec.socket) ws.autoCreated = true; // 회차 상한 대상(사용자가 연 적 없는 탭)
     // 저장본이 유실돼 부활한 부서 탭이 그룹을 잃으면, 그 부서가 유일 멤버였던 그룹은
     // normalizeGroups 의 '멤버 0 = 자동 해체'에 걸려 사라진다 — 배치 기억의 한 축을 복원이

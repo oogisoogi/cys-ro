@@ -943,10 +943,17 @@ def cmd_destroy(args):
         allres = {}
         failed = False   # ★F1: down·검증 실패 누적 — 최종 exit 판정
         for name in targets:
+            if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and name in depts:
+                sys.stderr.write("[destroy] gen_mismatch — 번호가 다시 등록됐습니다.\n")
+                return 4
             mk = reg["depts"].get(name, {}).get("mission_key")
             res = destroy_dept(name, mk, purge=args.purge, purge_workdir=args.purge_workdir,
                                purge_state=args.purge_state, expect_gen=expect_gen, expect_absent=name not in depts)
             allres[name] = res
+            if ("gen_mismatch", 9) in res or ("down", 9) in res:
+                sys.stderr.write("[destroy] gen_mismatch — 부서 목록이 바뀌었습니다. 다시 확인해 주세요.\n")
+            elif expect_gen and (("down", 3) in res or any(a[0] == "verify" and a[1] != 0 for a in res)):
+                sys.stderr.write("[destroy] purge_remainder\n")
             if any(a[0]=="abort_no_snapshot" for a in res):
                 sys.stderr.write(f"[destroy] {name}: 스냅샷 실패 → 작업물 삭제 중단(fail-closed)\n"); return 1
             # ★F1(reviewer1): down·사후검증 실패는 최종 exit 비0 — 부분 성공을 "done"·0으로 오보 금지

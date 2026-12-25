@@ -4415,6 +4415,21 @@ async fn wait_auto_restore_settled_for(socket: std::path::PathBuf, total: std::t
     }
 }
 
+/// 앞의 복원을 기다리는 상한 — 부서의 자동 복원을 기다리는 상한과 같다.
+const DEPT_RESTORE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 같은 부서(소켓)의 복원 명령은 한 번에 하나 — 조직 복원과 부서 교대가 겹치면 같은 역할을 둘이 함께 세운다. 뒤의 것도 차례가 오면 돌린다
+/// (앞의 것은 교대 전의 엔진을 본 것일 수 있어 그 답을 나눠 쓰지 않는다 · 다 섰으면 할 것이 없다). 상한을 넘으면 종전처럼 함께 돈다. 본부 = None.
+async fn dept_restore_turn(socket: Option<&std::path::Path>, wait: std::time::Duration) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    type Turn = std::sync::Arc<tokio::sync::Mutex<()>>;
+    static TURNS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Turn>> = Mutex::new(std::collections::BTreeMap::new());
+    let turn: Turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        turns.entry(socket?.to_owned()).or_default().clone()
+    };
+    tokio::time::timeout(wait, turn.lock_owned()).await.ok()
+}
+
 /// (T2) `cys restore --include-master`를 사이드카로 돌리고 **판정 층**을 거친 결과를 낸다 — 본부·부서 한 규칙.
 /// socket=Some이면 그 부서 소켓 대상(CYS_SOCKET), None이면 기본(본부) 소켓. CYS_NO_AUTOSTART=1로 죽은 소켓에
 /// 빈 cysd가 autostart되는 것을 막는다(살아있는 대상에만 호출하므로 평시 무영향인 심층방어).
@@ -4425,6 +4440,7 @@ async fn wait_auto_restore_settled_for(socket: std::path::PathBuf, total: std::t
 async fn run_sidecar_restore_judged(
     socket: Option<std::path::PathBuf>,
 ) -> (bool, Option<RestoreSummary>) {
+    let _turn = dept_restore_turn(socket.as_deref(), DEPT_RESTORE_TURN_WAIT).await;
     let (ok, summary, first93) = run_sidecar_restore_report(socket.clone()).await;
     if !restore_should_retry(ok, summary) {
         return (ok, summary);
@@ -4503,7 +4519,9 @@ struct RestoreUnknowns {
     refused93: Vec<(String, String)>,
     roles91: Vec<(String, u64)>, // 역할, 좌석
     directive_refused: Vec<String>,
+    launch_refused: Vec<String>,
     skipped: Vec<String>,
+    marked: Vec<String>, // 건너뜀 가운데 「방금 복원했다」 는 표식 때문인 것
     delivered: Vec<String>,
 }
 type RestoreReport = (bool, Option<RestoreSummary>, RestoreUnknowns);
@@ -4525,6 +4543,7 @@ fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
         let Some((role, rest)) = line.strip_prefix("· ").and_then(|s| s.split_once(": ")) else { continue };
         if rest == "이미 가동 중 — 건너뜀" || rest == "다른 복원 경로가 먼저 세움 — 건너뜀" || rest.starts_with("겹치는 복원 경로가 방금 이 좌석(") {
             result.skipped.push(role.to_string());
+            if rest.starts_with("겹치는 복원 경로가") { result.marked.push(role.to_string()); }
             continue;
         }
         if rest == "지시문 입력 완료" {
@@ -4540,6 +4559,7 @@ fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
         match kind {
             "기동 결과 미확정" | "지시문 결과 미확정" => result.roles91.push((role.to_string(), seat)),
             "지시문 입력 거절" => result.directive_refused.push(role.to_string()),
+            "기동 입력 거절" => result.launch_refused.push(role.to_string()),
             _ => {}
         }
     }
@@ -4571,7 +4591,9 @@ fn restore_judge_two(
     }
     // 기동이 끝난 뒤 거절된 지시문은 재실측이 그 역할을 건너뛰면 여전히 0바이트다.
     if let (Some(f), Some(s)) = (first.1, &mut second.1) {
-        let skipped = first.2.directive_refused.iter().filter(|r| second.2.skipped.contains(r)).count() as u64;
+        // 기동 글만 들어가고 Return 이 거절된 창은 표식이 남아 재실측이 건너뛴다 — 돌아온 것이 아니다.
+        let skipped = (first.2.directive_refused.iter().filter(|r| second.2.skipped.contains(r)).count()
+            + first.2.launch_refused.iter().filter(|r| second.2.marked.contains(r)).count()) as u64;
         if skipped > 0 && f.journal_refused > 0 {
             s.journal_refused = s.journal_refused.saturating_add(skipped.min(f.journal_refused));
             second.0 = false;
@@ -8553,7 +8575,7 @@ async fn stop_dept_daemon_by_socket(socket: String) -> Result<(), String> {
 /// 홈 mv 파괴 경로였다. 백엔드 D1a 게이트(workdir_owned 선언제)가 이중 방어하나 GUI 계약도 정직하게
 /// "작업 폴더 보존"으로 고정한다(모달 고지문과 동일 커밋 — 변경 결합).
 #[tauri::command]
-async fn purge_dept_daemon_by_socket(socket: String) -> Result<String, String> {
+async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>) -> Result<String, String> {
     let name = dept_name_from_socket(&socket)
         .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
     let script = cys::pack::pack_dir().join("bin").join("javis_org.py");
@@ -8567,6 +8589,11 @@ async fn purge_dept_daemon_by_socket(socket: String) -> Result<String, String> {
             .args(["--dept", &name])
             .arg("--purge")
             .arg("--purge-state");
+        if expect_absent == Some(true) {
+            cmd.env("CYS_DEPT_EXPECT_ABSENT", "1");
+        } else if let Some(gen) = expect_gen {
+            cmd.arg("--expect-gen").arg(gen);
+        }
         no_console(&mut cmd);
         cmd.output()
     })
@@ -10992,6 +11019,44 @@ mod tests {
         assert!(rotate.contains("PACK_NOTE.take()") && rotate.contains(r#""pack_note": pack_note"#));
         let boot = wu_prod().split_once("maybe_apply_pending_update(&handle, boot_hold, init_ok);").unwrap().1;
         assert!(boot.contains("PACK_NOTE.take()") && boot.contains(r#"push_onboard_notice(&handle, "pack-apply","#));
+    }
+
+    #[test]
+    fn cx_cysr_q2_purge_passes_tab_generation() {
+        let body = include_str!("main.rs").split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let before = body.split_once("cmd.output()").unwrap().0;
+        assert!(before.contains("expect_gen: Option<String>"));
+        assert!(before.contains(r#"cmd.arg("--expect-gen").arg(gen)"#));
+        assert!(before.contains(r#"cmd.env("CYS_DEPT_EXPECT_ABSENT", "1")"#));
+    }
+
+    #[test]
+    fn cx_cysr_q2_one_dept_restore_at_a_time() {
+        let body = include_str!("main.rs").split_once("async fn run_sidecar_restore_judged(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(body.find("let _turn = dept_restore_turn(").unwrap() < body.find("run_sidecar_restore_report(").unwrap());
+        tauri::async_runtime::block_on(async {
+            let short = std::time::Duration::from_millis(30);
+            let (a, b) = (std::env::temp_dir().join("q2-a.sock"), std::env::temp_dir().join("q2-b.sock"));
+            let first = dept_restore_turn(Some(&a), short).await;
+            assert!(first.is_some());
+            assert!(dept_restore_turn(Some(&b), short).await.is_some(), "다른 부서는 기다리지 않는다");
+            assert!(dept_restore_turn(None, short).await.is_none(), "본부는 차례가 없다");
+            assert!(dept_restore_turn(Some(&a), short).await.is_none(), "상한을 넘으면 놓아준다");
+            drop(first);
+            assert!(dept_restore_turn(Some(&a), short).await.is_some(), "앞의 것이 끝나면 다음 차례");
+        });
+    }
+
+    #[test]
+    fn cx_cysr_q2_marked_skip_keeps_refused_launch() {
+        let sum = |n| Some(RestoreSummary { journal_refused: n, ..Default::default() });
+        let first = parse_restore_unknown_refusals("· worker: 기동 입력 거절 surface:7");
+        let marked = parse_restore_unknown_refusals("· worker: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0)");
+        let live = parse_restore_unknown_refusals("· worker: 이미 가동 중 — 건너뜀");
+        let judge = |second: RestoreUnknowns| restore_judge_two((false, sum(1), first.clone()), (true, sum(0), second), None, None, &|_| None);
+        let (ok, s) = judge(marked);
+        assert!(!ok && s.unwrap().journal_refused == 1, "Return 이 거절된 창을 돌아왔다고 했다");
+        assert!(judge(live).0, "다른 길이 정말 살린 자리는 알리지 않는다");
     }
 
     #[test]

@@ -2879,7 +2879,7 @@ fn inject_on(
         note_body: true,  // the old Inject arm recorded every pushed body (owner None)
         body_owner: None,
     };
-    let sent = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job)));
+    let sent = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(surface.marked_submit_job(job))));
     drop(gate);
     sent.map_err(|e| match e {
         std::sync::mpsc::TrySendError::Full(_) => "surface write channel full (pane stalled)".to_string(),

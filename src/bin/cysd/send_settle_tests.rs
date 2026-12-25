@@ -146,10 +146,15 @@ fn settle_hint(resp: &Value) -> Option<u64> {
 struct CrLatch {
     open: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
+    /// 참 = 첫 바이트 **앞**(writer 가 작업을 집은 뒤)에서도 선다 — 「넘겼지만 아직 아무것도 안 써졌다」.
+    before_first_byte: bool,
 }
 
 impl crate::agent_write::Proof for CrLatch {
     fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+        if self.before_first_byte {
+            self.wait();
+        }
         Ok(())
     }
     fn recheck(&self, phase: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
@@ -167,7 +172,10 @@ impl CrLatch {
         drop(self.cv.wait_timeout_while(g, Duration::from_secs(60), |open| !*open).unwrap());
     }
     fn on(t: &Arc<Surface>) -> Arc<CrLatch> {
-        let l = Arc::new(CrLatch::default());
+        Self::install(t, CrLatch::default())
+    }
+    fn install(t: &Arc<Surface>, l: CrLatch) -> Arc<CrLatch> {
+        let l = Arc::new(l);
         *t.receiver_proof.lock().unwrap() = Some(l.clone());
         crate::agent_write::set_test_sync_settle(false); // 인계는 CR 을 기다리지 않고 돌아온다(제품과 같음)
         l
@@ -2252,4 +2260,153 @@ fn overlapping_bound_returns_write_one_body_and_the_other_exactly_once_later() {
         assert_eq!(got.matches(b).count(), 1, "각 글은 정확히 한 번: {got:?}");
     }
     assert!(got.ends_with('\r') && got.matches('\r').count() == 2 && qlen(&t) == 0, "각 글에 제 Return 하나 · 큐 빔: {got:?}");
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.
+/// 종전에는 「진행 중」 표식이 첫 바이트에서야 올라 그 틈(원장 fsync 동안)의 본문이 큐 글의 Return 바로 뒤에 섰다. 걸쇠가 writer 를 첫 바이트 앞에
+/// 세워 그 틈을 붙든다. 배달이 끝나면 표식이 내려가고 같은 본문이 제 Return 으로 통과한다(보류가 남지 않는다).
+#[cfg(unix)]
+#[test]
+fn bound_return_is_held_while_a_queue_delivery_is_handed_but_unwritten() {
+    let fx = fx("queue-handed");
+    let t = agent_pane(&fx, "worker-1", P + 720);
+    let _x = pane(&fx, "worker-2", P + 721);
+    let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+    assert_eq!(direct(&fx, Some(P + 721), &t, "M|x|AAA")["result"]["held"], json!("awaiting_submit"), "전제: 본문 보류");
+    let e = fx.daemon.next_queue_entry("M|q|QQQ".into(), None, "test");
+    t.pending_queue.lock().unwrap().push_back(e);
+    assert!(
+        crate::governance::deliver_head_locked(&fx.daemon, &t, true, false, None, None, None, None).is_some(),
+        "전제: 큐 배달을 넘겼다"
+    );
+    assert!(t.inject_track.last_body().is_none(), "전제: 아직 한 바이트도 안 써졌다");
+    restamp_handed(&t);
+    let y = pair_return(&fx, Some(P + 721), &t);
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "넘긴 큐 글의 Return 바로 뒤에 본문을 세웠다: {y}");
+    w.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = y;
+    while last["result"]["sent"] != json!(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(settle_hint(&last).unwrap_or(25).clamp(5, 300)));
+        last = pair_return(&fx, Some(P + 721), &t);
+    }
+    assert_eq!(last["result"]["sent"], json!(true), "배달이 끝나면 되돌려 둔 본문이 제 Return 으로 나간다: {last}");
+    let o = wait_submit_consumed(&t);
+    assert!(!o.inflight && o.pending == 0, "인계 표식이 남지 않는다: {o:?}");
+}
+
+/// 데몬이 만든 본문+Return 작업을 표식 없이 writer 에 넣는 자리가 다시 생기지 않게 — `Agent(` 로 넘기는 자리는 전부 `marked_submit_job` 을 지난다
+/// (예외 하나 = 직접 경로 `hand_off_direct_job` · 제 정산이 같은 표식을 다룬다).
+#[test]
+fn daemon_made_submit_jobs_enter_the_writer_only_with_the_handed_mark() {
+    let site = concat!("WriteReq::", "Agent(Box::new(");
+    let mut got = Vec::new();
+    for (f, src) in [
+        ("boot_supervisor.rs", include_str!("boot_supervisor.rs")),
+        ("channels.rs", include_str!("channels.rs")),
+        ("governance.rs", include_str!("governance.rs")),
+        ("handlers.rs", include_str!("handlers.rs")),
+        ("schedule.rs", include_str!("schedule.rs")),
+    ] {
+        let marked = src.matches(&format!("{site}s.marked_submit_job(job))")).count() + src.matches(&format!("{site}surface.marked_submit_job(job))")).count();
+        got.push((f, marked, src.matches(site).count() - marked));
+    }
+    assert_eq!(
+        got,
+        [("boot_supervisor.rs", 1, 0), ("channels.rs", 1, 0), ("governance.rs", 2, 0), ("handlers.rs", 1, 1), ("schedule.rs", 1, 0)],
+        "(파일, 표식 있는 인계, 표식 없는 인계)"
+    );
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 데몬이 만든 글의 인계 표식은 **어떤 끝에서도** 내려간다 — 남으면 그 좌석의 다음 글이 되풀이해 보류된다.
+/// ⑴ 받는 쪽이 거절(바이트 0) ⑵ 쓰는 도중 좌석이 죽음 — writer 가 끝나며 줄에 남은 작업까지 버려진다 ⑶ writer 가 이미 없음(인계 실패)
+/// ⑷ 같은 요청이 두 번 들어옴(정산이 불리지 않을 수 있는 끝).
+#[cfg(unix)]
+#[test]
+fn handed_mark_comes_down_on_every_end_of_a_daemon_made_job() {
+    use crate::agent_write::{AgentJob, Plan, Request as WReq};
+    let fx = fx("mark-ends");
+    let job = |t: &Arc<Surface>, req: Arc<WReq>| AgentJob {
+        attempt: None,
+        request: req,
+        plan: Plan::paste("M|d|DDD").with_submit(50, 0),
+        proof: t.agent_proof(),
+        journal: None,
+        resume: None,
+        settle: None,
+        guard: None,
+        note_body: true,
+        body_owner: None,
+    };
+    let hand_off = |t: &Arc<Surface>, job: AgentJob| t.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(t.marked_submit_job(job))));
+    let new = |t: &Arc<Surface>, id: &str| WReq::new(id.into(), t.id, "test", crate::delivery::digest_text("M|d|DDD"));
+    let down = |t: &Arc<Surface>, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while t.inject_track.submit_pending_raw() != 0 {
+            assert!(Instant::now() < deadline, "{what}: 인계 표식이 남았다({})", t.inject_track.submit_pending_raw());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    struct Refuse;
+    impl crate::agent_write::Proof for Refuse {
+        fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+            Err(crate::receiver::ProofLoss::AgentDead)
+        }
+        fn recheck(&self, _: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
+            Ok(())
+        }
+    }
+    let t = agent_pane(&fx, "worker-1", P + 740);
+    *t.receiver_proof.lock().unwrap() = Some(Arc::new(Refuse));
+    hand_off(&t, job(&t, new(&t, "refused"))).unwrap();
+    down(&t, "⑴ 거절");
+
+    // ⑷ 같은 요청을 두 번 — 둘째는 이미 끝난 요청이라 다시 돌거나 충돌로 끝난다. 어느 쪽이든 0.
+    *t.receiver_proof.lock().unwrap() = None;
+    let same = new(&t, "same");
+    hand_off(&t, job(&t, same.clone())).unwrap();
+    hand_off(&t, job(&t, same)).unwrap();
+    down(&t, "⑷ 같은 요청 두 번");
+
+    // ⑵ 첫 바이트 앞에 세워 두고 하나를 더 줄 세운 뒤 좌석을 죽인다.
+    let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+    for id in ["dead-1", "dead-2"] {
+        hand_off(&t, job(&t, new(&t, id))).unwrap();
+    }
+    assert_eq!(t.inject_track.submit_pending_raw(), 2, "전제: 둘 다 넘겨진 채 서 있다");
+    {
+        let mut c = t.child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    w.release();
+    down(&t, "⑵ 좌석이 죽음");
+
+    // ⑶ 줄이 가득 차거나 writer 가 끝난 뒤 — 받아 주면 끝에서, 거절하면 그 자리에서 내려간다.
+    let _ = hand_off(&t, job(&t, new(&t, "after-death")));
+    down(&t, "⑶ 죽은 좌석에 넘김");
+}
+
+/// 정산 클로저가 **불리지 않고 버려져도** 표식이 내려간다(줄에 남은 채 writer 가 끝나는 길의 결정론 판).
+#[cfg(unix)]
+#[test]
+fn handed_mark_comes_down_when_the_job_is_dropped_unrun() {
+    let fx = fx("mark-drop");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let job = t.marked_submit_job(crate::agent_write::AgentJob {
+        attempt: None,
+        request: crate::agent_write::Request::new("dropped".into(), t.id, "test", "sha".into()),
+        plan: crate::agent_write::Plan::paste("M|d|DDD").with_submit(50, 0),
+        proof: t.agent_proof(),
+        journal: None,
+        resume: None,
+        settle: None,
+        guard: None,
+        note_body: true,
+        body_owner: None,
+    });
+    assert_eq!(t.inject_track.submit_pending_raw(), 1, "넘기는 순간 오른다");
+    drop(job);
+    assert_eq!(t.inject_track.submit_pending_raw(), 0, "버려지면 내려간다");
 }

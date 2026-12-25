@@ -1903,6 +1903,23 @@ pub fn normalize_input_text(s: &str) -> String {
     }
 }
 
+/// ★1.1.28(TICKET=cysr-flaky-1226) 제출 인계 표식 하나의 소유권 — 만들 때 올리고 버려질 때 내린다(정확히 한 번). 작업의 정산 클로저가 쥔다:
+/// 불리든 안 불린 채 버려지든 내려가므로, 끝나지 않은 표식 때문에 그 좌석의 다음 글이 되풀이해 보류되는 길이 없다.
+struct HandedMark(Arc<InjectTrack>);
+
+impl HandedMark {
+    fn raise(track: &Arc<InjectTrack>) -> HandedMark {
+        track.submit_handed();
+        HandedMark(track.clone())
+    }
+}
+
+impl Drop for HandedMark {
+    fn drop(&mut self) {
+        self.0.submit_hand_failed();
+    }
+}
+
 impl InjectTrack {
     /// writer 전용 — Inject arm 의 첫 바이트 앞.
     pub(crate) fn begin(&self) {
@@ -1916,6 +1933,12 @@ impl InjectTrack {
     pub(crate) fn submit_handed(&self) {
         self.submit_handed_ms.store(settle_mono_ms(), Ordering::Release);
         self.submit_pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 검체 전용 — 신선도 상한(2초)을 거치지 않은 인계 계수(남은 표식을 상한이 가리지 않게).
+    #[cfg(all(test, unix))]
+    pub(crate) fn submit_pending_raw(&self) -> u64 {
+        self.submit_pending.load(Ordering::Acquire)
     }
 
     /// 핸들러 전용 — 넘기려던 제출 CR 이 채널 포화·writer 종료로 인계되지 않았다(계수 되돌림 · 0 아래로 안 내려감).
@@ -3243,6 +3266,23 @@ impl Surface {
     }
 
     /// ★(0.14.52 · S-a) The proof an agent write to this seat uses now (pass-through until bound).
+    /// ★1.1.28(TICKET=cysr-flaky-1226) 데몬이 만든 **본문+Return 작업**(큐 배달 · 채널 · 예약 · 결재 · 부트 알림)을 writer 에 넘긴다 — 넘기는 순간
+    /// 제출 인계 표식을 올리고 그 작업이 끝날 때(정산 · 정확히 한 번) 내린다. 종전에는 writer 가 첫 바이트를 쓸 때에야 「진행 중」 이 되어, 넘긴 뒤
+    /// 첫 바이트 전(원장 fsync 동안)에 들어온 직접 본문이 분리 보류를 지나 그 Return 바로 뒤에 섰다(실측 33판 중 27판이 80ms 아래).
+    /// 직접 경로(`hand_off_direct_job`)는 제 정산이 같은 표식을 다룬다.
+    /// 표식은 작업에 묶여 **작업이 사라지면 저절로 내려간다**([`HandedMark`]) — 정산이 불린 때뿐 아니라 인계 실패(채널 포화 · writer 종료) · 좌석이
+    /// 죽어 줄에 남은 채 버려진 작업 · 정산 없이 끝난 작업(실행 주인 충돌) · 정산 패닉에서도 한 번 내려간다. 데몬이 다시 뜨면 표식은 0 에서 시작한다.
+    pub(crate) fn marked_submit_job(&self, mut job: crate::agent_write::AgentJob) -> crate::agent_write::AgentJob {
+        let (mark, inner) = (HandedMark::raise(&self.inject_track), job.settle.take());
+        job.settle = Some(Box::new(move |t: &crate::agent_write::Terminal| {
+            drop(mark); // 인계 수만 내린다 — 쓴 시각은 writer 가 이미 찍었다
+            if let Some(settle) = inner {
+                settle(t);
+            }
+        }));
+        job
+    }
+
     pub fn agent_proof(&self) -> Arc<dyn crate::agent_write::Proof> {
         self.receiver_proof
             .lock()

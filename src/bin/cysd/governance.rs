@@ -13974,7 +13974,7 @@ fn try_resume_partial_write(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>
             note_body: true,
             body_owner: None,
         };
-        if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_err() {
+        if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(s.marked_submit_job(job)))).is_err() {
             // Not handed: undo only the marks that are still mine; the hold keeps its material for the next tick.
             if s.input_gen.load(Ordering::Acquire) == f.pending_gen && s.pending_input_bytes.load(Ordering::Relaxed) == 0 {
                 s.set_pending_input(prev_pending);
@@ -14707,7 +14707,7 @@ pub(crate) fn deliver_head_locked(
             note_body: true,
             body_owner: None,
         };
-        if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_err() {
+        if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(s.marked_submit_job(job)))).is_err() {
             // 인계 실패 — 메시지 보존, 다음 틱 재시도. Undo only the marks that are still mine.
             if s.input_gen.load(Ordering::Acquire) == f.pending_gen && s.pending_input_bytes.load(Ordering::Relaxed) == 0 {
                 s.set_pending_input(prev_pending);

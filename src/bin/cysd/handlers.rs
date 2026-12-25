@@ -6530,7 +6530,7 @@ fn deliver_to_ceo(
         note_body: true, // the old Inject arm recorded every routed body (owner None)
         body_owner: None,
     };
-    if surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_err() {
+    if surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(surface.marked_submit_job(job)))).is_err() {
         return CeoDelivery::SeatEmpty; // writer 채널 불능 → escalation
     }
     crate::agent_write::test_wait_settled(&handle);

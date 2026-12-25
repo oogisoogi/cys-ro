@@ -1744,7 +1744,7 @@ fn inject_master_confirmed(
         note_body: true, // the old Inject arm recorded every envelope (owner None)
         body_owner: None,
     };
-    let ok = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_ok();
+    let ok = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(surface.marked_submit_job(job)))).is_ok();
     if !ok {
         surface.inject_track.undo_handoff(mark);
     }

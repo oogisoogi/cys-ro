@@ -2129,7 +2129,7 @@ fn pane_notice_line(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, text: 
     };
     // try_send: 채널 포화면 조용히 포기 — 통보는 best-effort 이고 feed·이벤트가
     // 이미 사실을 남겼다(고지 실패가 유계를 흔들면 안 된다).
-    if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_ok() {
+    if s.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(s.marked_submit_job(job)))).is_ok() {
         crate::agent_write::test_wait_settled(&handle);
     } else {
         // ★1.1.11 편입(codex 2R ⓓ ⑶): 넘기지 못했다 = 결판이 영영 오지 않는다 — 원작자 계약(쓰이지 않은 통보는

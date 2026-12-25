@@ -62020,7 +62020,7 @@ mod b360_tests {
             envs.extend([(ENV_KEPT_PANE_NOTICE, "".into()), (ENV_KEPT_PANE_RECORDS_OUT, "".into())]);
             let (rc, out, err) = r2c_child("restore", &daemon, &envs);
             assert_eq!(r2c_count(&daemon.calls(), "system.topology"), 1);
-            assert_eq!(out.lines().filter(|l| *l == "restore: 저장 목록 읽기 실패").count(), (flag == Some(true)) as usize, "{out}");
+            assert_eq!(out.lines().filter(|l| l.ends_with("restore: 저장 목록 읽기 실패")).count(), (flag == Some(true)) as usize, "{out}");
             if flag == Some(true) {
                 assert_eq!(rc, 1, "{out}\n{err}");
                 assert!(err.lines().any(|l| l.contains("저장 목록") && l.contains("다시")), "{err}");

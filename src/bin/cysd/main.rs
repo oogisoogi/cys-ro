@@ -6470,7 +6470,13 @@ mod auto_restore_tests {
 
     #[test]
     fn cx_cysr_fix_v1_1225_fresh_feed() {
+        if !cys::python_command("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 미가용 — 시험 생략");
+            return;
+        }
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
         let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("cys-v1-{}", crate::state::now_epoch().to_bits()));
         std::fs::create_dir_all(dir.join("phoenix")).unwrap();
         let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
@@ -6516,6 +6522,7 @@ sys.exit(int(first))
     fn cx_cysr_o2_last_chance_replaces_only_its_notice() {
         let dir = std::env::temp_dir().join(format!("cys-o2-{}", crate::state::now_epoch().to_bits()));
         std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
         let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
             .map(|key| cys::pack::EnvGuard::set(key, &dir));
@@ -6547,6 +6554,7 @@ sys.exit(int(first))
     #[test]
     fn cx_cysr_o2_held_wakes_master_once_per_run() {
         use cys::pack::EnvGuard;
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
         let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("cys-o2-wake-{}", crate::state::now_epoch().to_bits()));
         std::fs::create_dir_all(dir.join("phoenix")).unwrap();
@@ -6622,6 +6630,10 @@ sys.exit(int(first))
     #[test]
     fn cx_cysr_fix_m4_1225_embedded_feed() {
         use cys::pack::EnvGuard;
+        if !cys::python_command("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 미가용 — 시험 생략");
+            return;
+        }
         let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _clean = EnvGuard::remove("CYS_PHOENIX_EXTRACT_FAIL");
         let _delay = EnvGuard::set("CYS_AUTORESTORE_RETRY_DELAY_MS", "0");

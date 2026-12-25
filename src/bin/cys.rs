@@ -32607,6 +32607,10 @@ fn run_pack_merge(
                         );
                     }
                 }
+                "quarantined" if e["reason"].as_str() == Some("user-backup-failed") => println!(
+                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — 까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack)",
+                    e["why"].as_str().unwrap_or("쓰기 실패")
+                ),
                 "quarantined" => println!(
                     "  🚧 {rel} — 판독 불가+백업 실패로 무접촉 보존 — UTF-8 회복 후 재스윕 또는 cys pack-heal {rel}"
                 ),
@@ -33005,6 +33009,13 @@ fn run_pack_merge(
                 "'{rel}' — vendor 위 자동 병합 완료 상태(원본 캡처 보존). 되돌리기: cys pack-merge --revert-merge {rel}"
             );
             0
+        }
+        "quarantined" if entry["reason"].as_str() == Some("user-backup-failed") => {
+            eprintln!(
+                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — 까닭을 푼 뒤 cys 를 다시 켜거나 cys init-pack",
+                entry["why"].as_str().unwrap_or("쓰기 실패")
+            );
+            1
         }
         "quarantined" => {
             eprintln!(
@@ -33701,7 +33712,7 @@ fn run_pack_propose(dir: &std::path::Path, rel: &str, kind: &str, embed_now: Opt
             return 1;
         }
         "quarantined" => {
-            eprintln!("'{rel}' 은 격리(quarantined · 판독 불가) — UTF-8 회복 후 재스윕이 먼저입니다");
+            eprintln!("'{rel}' 은 격리(quarantined · 판독 불가 또는 보관 실패) — 까닭을 푼 뒤 재스윕(cys 다시 켜기 · cys init-pack)이 먼저입니다");
             return 1;
         }
         other => {

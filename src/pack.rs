@@ -3136,6 +3136,9 @@ pub const UPGRADE_CHECK_FILE: &str = ".upgrade-check.json";
 /// 팩이 옛 내용에 정체했다(윈 10-02 실측: cys-dept 수리 전 166,425B 그대로 → WinError 193). 판이 같을 때 이 지문이
 /// 바이너리의 내장 팩 해시와 다르면 스윕한다. 지문 부재(옛 설치 · pack-update 트랜잭션 적용분) = 종전대로 스킵.
 const PACK_EMBED_HASH_FILE: &str = ".pack-embed-hash";
+/// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 **미룬** 파일이 있는 설치가 지문 앞에 붙이는 말 —
+/// 지문이 어긋나므로 부트 관문([`pack_current_in_with`])이 닫히지 않고, 다음에 켤 때 미룬 것을 다시 한다(옛 판도 같은 판정).
+const EMBED_HASH_DEFERRED: &str = "deferred:";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // free/pro 채널 상태 계약 (DESIGN-free-pro-distribution.md v6 §3·§5)
@@ -4842,27 +4845,79 @@ fn create_capture_segment(
 /// (치유 성공 후 L1 재도달 없음 — 재복사는 재손상 시에만).
 /// ★T4 CLI 동사 소비(pack-heal 판독 불가 파일 바이트 백업) — 재구현 금지.
 pub fn byte_backup_user(dir: &Path, rel: &str, src: &Path) -> Result<(), String> {
+    byte_backup_user_io(dir, rel, src).map_err(|e| e.to_string())
+}
+
+/// [`byte_backup_user`] 본체 — 오류의 **종류**(디스크 꽉 참 등)를 잃지 않는다(미룬 까닭을 말로 보여 주는 데 쓴다).
+fn byte_backup_user_io(dir: &Path, rel: &str, src: &Path) -> std::io::Result<()> {
     let dst = dir.join(format!("{rel}.user"));
     let tmp = dir.join(format!("{rel}.user.tmp-{}", std::process::id()));
     sweep_dead_user_tmp(&tmp);
-    std::fs::copy(src, &tmp).map_err(|e| {
+    let undo = |e: std::io::Error, what: String| {
         let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 복사 실패 {}: {e}", tmp.display())
-    })?;
+        std::io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
+    std::fs::copy(src, &tmp).map_err(|e| undo(e, format!("바이트 백업 복사 실패 {}", tmp.display())))?;
+    // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 이름을 바꾸기 **전에** 사본을 디스크에 내려쓴다(`write_atomic` 과 같은 차례) — 뒤따르는
+    //   덮어쓰기만 남고 사본은 반쪽인 창을 없앤다. 열지 못하면(윈 읽기 전용 속성 등) 종전대로 진행 · 내려쓰기 실패 = 보관 실패.
+    //   윈 `FlushFileBuffers` 는 쓰기 손잡이가 필요하다.
+    if let Ok(f) = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&tmp) {
+        f.sync_all().map_err(|e| undo(e, format!("바이트 백업 내려쓰기 실패 {}", tmp.display())))?;
+    }
     // ★1.1.16(U03 · WJ1 · codex 1R blocking #1): 최종 이름에 놓기 **직전** 실제로 놓을 바이트(복사본)의 해시를 배치 기록에 확정한다 —
     //   「내용 미상」 표지는 쓰지 않는다(그 뒤 사용자가 같은 이름에 저장한 바이트를 이 적용 것으로 오인해 보관 없이 덮는 길).
-    let copied = std::fs::read(&tmp).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 판독 실패 {}: {e}", tmp.display())
-    })?;
+    let copied = std::fs::read(&tmp).map_err(|e| undo(e, format!("바이트 백업 판독 실패 {}", tmp.display())))?;
     let copied_mode = std::fs::metadata(&tmp).ok().and_then(|m| file_mode_of(&m));
-    placement_announce(&dst, Placed::Bytes(&copied, copied_mode)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("배치 기록 실패 {}: {e}", dst.display())
-    })?;
-    std::fs::rename(&tmp, &dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 rename 실패 {}: {e}", dst.display())
+    placement_announce(&dst, Placed::Bytes(&copied, copied_mode)).map_err(|e| undo(e, format!("배치 기록 실패 {}", dst.display())))?;
+    std::fs::rename(&tmp, &dst).map_err(|e| undo(e, format!("바이트 백업 rename 실패 {}", dst.display())))?;
+    if let Some(d) = dst.parent().and_then(|p| std::fs::File::open(p).ok()) {
+        let _ = d.sync_all(); // 폴더 항목 — 최선 노력(`write_atomic` 과 같음)
+    }
+    Ok(())
+}
+
+/// 보관하지 못한 까닭 — 사용자에게 보일 짧은 말(경로·pid 없음 = 원장이 켤 때마다 바뀌지 않는다). 자세한 오류는 로그 줄이 싣는다.
+fn backup_fail_why(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        StorageFull | QuotaExceeded => "디스크가 꽉 참",
+        PermissionDenied => "쓸 수 없음 — 권한이 없거나 다른 프로그램이 잡고 있음",
+        ReadOnlyFilesystem => "읽기 전용 디스크",
+        _ => "쓰기 실패",
+    }
+}
+
+/// 덮지 않고 미룬 파일 안내 한 줄(없음 = None). `retry` = 언제 다시 하는가.
+fn deferred_line(deferred: &[(String, &'static str)], retry: &str) -> Option<String> {
+    let list: Vec<String> = deferred.iter().map(|(rel, why)| format!("{rel}({why})")).collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "[init-pack] 덮지 않고 미룬 파일 {}건 — 지금 내용을 먼저 보관하지 못해 새 판으로 바꾸지 않았습니다(파일은 그대로): {}\n\
+             \x20 까닭이 풀리면 {retry} 다시 합니다.",
+            list.len(),
+            list.join(", ")
+        )
+    })
+}
+
+/// 「내 커스텀은 지워지지 않았습니다」 줄. ★1.1.27: 보관에 **성공한** 것만 「보존」 으로 센다 — 원장이 `backup:"failed"` 로 적은 것(보안 파일은
+/// 보관에 실패해도 바꾼다)이 있으면 그 사실을 따로 말한다. 그런 것이 없으면 종전 문구와 글자까지 같다.
+fn kept_custom_line(pending: &serde_json::Map<String, serde_json::Value>, unreadable_note: &str) -> Option<String> {
+    let c = pending_kind_counts(pending);
+    let lost: Vec<&str> = pending
+        .iter()
+        .filter(|(_, e)| e["kind"].as_str() == Some("healed") && e["backup"].as_str() == Some("failed"))
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    if c.healed + c.new_pending == 0 {
+        return None;
+    }
+    let how = "\x20 검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`";
+    let tail = format!("병합 대기 {}건 (내 수정본 .user 보존 {}건 · vendor 신버전 .new 병치 {}건){unreadable_note}\n{how}", c.healed + c.new_pending - lost.len(), c.healed - lost.len(), c.new_pending);
+    Some(if lost.is_empty() {
+        format!("[init-pack] 내 커스텀은 지워지지 않았습니다 — {tail}")
+    } else {
+        format!("[init-pack] 보안 파일 {}건은 고친 내용을 보관하지 못한 채 새 판으로 바꿨습니다: {} · 그 밖의 {tail}", lost.len(), lost.join(", "))
     })
 }
 
@@ -5487,6 +5542,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     // 병합 대기 원장(.user/.new)에는 잡히지 않는 등급이라, 여기서 따로 세지 않으면 같은 실행의
     // 사용자 보고("내 커스텀은 지워지지 않았습니다")가 이 파일들을 침묵으로 빠뜨린다.
     let mut unreadable_kept: Vec<String> = Vec::new();
+    // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 미룬 파일(이름 · 까닭). 하나라도 있으면 끝 표지가
+    //   「다 됨」 으로 굳지 않게 하고(아래 지문 표지) 같은 실행의 출력에 까닭과 함께 낸다.
+    let mut deferred: Vec<(String, &'static str)> = Vec::new();
     // ★T3(D5) Merge3 캡처 상태(스윕당 1세그먼트 · 지연 생성): 첫 병합 시 배타 생성 — 같은 스윕의
     // 후속 병합 파일은 같은 세그먼트 아래 <rel> 로 쌓인다. 원장 capture = 캡처 루트 상대 경로.
     let captures_root = pack_captures_dir(&dir);
@@ -5771,11 +5829,12 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                                 // 시 동일 Merge3 판정 재도달 = 수렴 · 회복 전까지 파일 무접촉).
                                 eprintln!("[init-pack] ⚠ 격리(quarantined): {rel} — 병합 캡처·.user 백업 이중 실패({e}). 파일 무접촉 보존 — 백업 가능 회복 후 재스윕 시 정상 병합 대상.");
                                 if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "quarantined", "reason": "user-backup-failed", "side": rel,
+                                    "kind": "quarantined", "reason": "user-backup-failed", "why": backup_fail_why(&e), "side": rel,
                                     "version": target_version, "ts": now_ts,
                                 }) {
                                     upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
                                 }
+                                deferred.push((rel.to_string(), backup_fail_why(&e)));
                                 kept += 1;
                                 continue;
                             }
@@ -5858,64 +5917,58 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 }
             }
             FileAction::Write { heal_user_copy } => {
-                if heal_user_copy {
+                if heal_user_copy && exists {
                     // system 강제 치유(P0-4)·force 갱신이 사용자 수정본을 덮기 **전에** 보존(파괴 0).
-                    if let Some(d) = disk.as_deref() {
-                        let user_path = dir.join(format!("{rel}.user"));
-                        if std::fs::read_to_string(&user_path).ok().as_deref() != Some(d) {
-                            let _ = write_atomic(&user_path, d.as_bytes());
-                        }
-                        // ★T3(D7): healed upsert 는 계보 인지 헬퍼 경유 — 크래시 창 재스윕 healed 가
-                        // 영속된 merged 항목의 capture 포인터를 지우는 창의 봉인(v2 §4 공통 적용 규칙).
-                        if let serde_json::Value::Object(entry) = serde_json::json!({
+                    // 판독 불가(disk=None · ★T3 L0/L1 v2 §3 · §2 원칙 4)는 바이트 백업(tmp+copy+rename 원자화).
+                    let user_path = dir.join(format!("{rel}.user"));
+                    let saved = match disk.as_deref() {
+                        Some(d) if std::fs::read_to_string(&user_path).ok().as_deref() == Some(d) => Ok(()),
+                        Some(d) => write_atomic(&user_path, d.as_bytes()),
+                        None => byte_backup_user_io(&dir, rel, &path),
+                    };
+                    // ★T3(D7): 원장 upsert 는 계보 인지 헬퍼 경유 — 크래시 창 재스윕 healed 가 영속된 merged 항목의 capture
+                    // 포인터를 지우는 창의 봉인(v2 §4 공통 적용 규칙).
+                    let entry = match &saved {
+                        Ok(()) => serde_json::json!({
                             "kind": "healed", "side": format!("{rel}.user"),
                             "version": target_version, "ts": now_ts,
-                        }) {
-                            upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
+                        }),
+                        Err(e) if system_locked(rel) => {
+                            // ★L0(v2 §3): 보안 자산은 백업 실패에도 치유 강행(무결성>보존 — §2 원칙 4 의 명시 예외). 원장 side 는
+                            // **실백업 성공 시에만** "{rel}.user" — 실패는 side 없이 backup:"failed" 기록(존재하지 않는 .user 를
+                            // '보존됨'으로 오보하지 않는다 · D11).
+                            eprintln!("[init-pack] ⚠ 보안 자산 {rel}: 바이트 백업 실패({e}) — 무결성 우선으로 치유 강행(v2 §2 원칙 4 예외)");
+                            serde_json::json!({
+                                "kind": "healed", "backup": "failed",
+                                "version": target_version, "ts": now_ts,
+                            })
                         }
-                    } else if exists {
-                        // ★T3 L0/L1 실행부(v2 §3 · §2 원칙 4 · D4·D11): 판독 불가(disk=None) —
-                        // 문자열 백업이 구조적으로 못 뜨던 유일 무백업 파괴 edge 를 바이트 백업
-                        // (tmp+copy+rename 원자화)으로 봉인한다.
-                        match byte_backup_user(&dir, rel, &path) {
-                            Ok(()) => {
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "healed", "side": format!("{rel}.user"),
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
-                            }
-                            Err(e) if system_locked(rel) => {
-                                // ★L0(v2 §3): 보안 자산은 백업 실패에도 치유 강행(무결성>보존 —
-                                // §2 원칙 4 의 명시 예외). 원장 side 는 **실백업 성공 시에만**
-                                // "{rel}.user" — 실패는 side 없이 backup:"failed" 기록(존재하지
-                                // 않는 .user 를 '보존됨'으로 오보하지 않는다 · D11).
-                                eprintln!("[init-pack] ⚠ 보안 자산 {rel}: 바이트 백업 실패({e}) — 무결성 우선으로 치유 강행(v2 §2 원칙 4 예외)");
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "healed", "backup": "failed",
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
-                            }
-                            Err(e) => {
-                                // ★D11 quarantined 전이(fail-closed): 백업 없이는 덮지 않는다 —
-                                // write/manifest.insert/ensure_pristine/written 증가 전부 스킵.
-                                // manifest 미전진 = 재스윕 L1 재도달(수렴 조건 — 전진시키면 자동갱신
-                                // fast-path 가 손상본을 비수정으로 오판할 수 있다).
+                        Err(e) => {
+                            // ★D11 quarantined 전이(fail-closed): 백업 없이는 덮지 않는다 — write/manifest.insert/ensure_pristine/
+                            // written 증가 전부 스킵. manifest 미전진 = 재스윕이 같은 판정에 다시 닿는다(수렴 조건).
+                            // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 읽을 수 있는 수정본도 같다 — 종전엔 `.user` 쓰기 실패를 버리고
+                            // 덮어써서, 디스크가 거의 찬 기계에서 고친 내용이 사라지고도 「보존 1건」 이라 보고했다(60MB 이미지 재현).
+                            let reason = if unreadable {
                                 eprintln!("[init-pack] ⚠ 격리(quarantined): {rel} — 판독 불가 + 백업 실패({e}). 파일 무접촉 보존 — UTF-8 회복(또는 백업 가능 회복) 후 재스윕 시 정상 치유 대상.");
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "quarantined", "reason": "backup-failed", "side": rel,
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
                                 unreadable_kept.push(rel.to_string());
-                                kept += 1;
-                                continue;
-                            }
+                                "backup-failed"
+                            } else {
+                                eprintln!("[init-pack] ⚠ 미룸(quarantined): {rel} — 고친 내용을 .user 로 보관하지 못함({e}). 덮지 않고 그대로 둠.");
+                                "user-backup-failed"
+                            };
+                            serde_json::json!({
+                                "kind": "quarantined", "reason": reason, "why": backup_fail_why(e), "side": rel,
+                                "version": target_version, "ts": now_ts,
+                            })
                         }
+                    };
+                    if let serde_json::Value::Object(entry) = entry {
+                        upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
+                    }
+                    if let Some(e) = saved.err().filter(|_| !system_locked(rel)) {
+                        deferred.push((rel.to_string(), backup_fail_why(&e)));
+                        kept += 1;
+                        continue;
                     }
                 }
             }
@@ -5982,6 +6035,10 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             unreadable_kept.join(", ")
         );
     }
+    let retry = if transactional { "다음 팩 업데이트에서" } else { "다음에 켤 때" };
+    if let Some(l) = deferred_line(&deferred, retry) {
+        println!("{l}");
+    }
     // ★D1(1.1.5 6차): 갱신 레인 가시화 — "내 파일이 바뀌었나"를 같은 실행의 출력으로 답한다.
     if !refreshed_user.is_empty() {
         println!(
@@ -6013,12 +6070,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         } else {
             format!(" · 판독 불가라 손대지 않음 {}건(위 안내)", unreadable_kept.len())
         };
-        if c.healed + c.new_pending > 0 {
-            println!(
-                "[init-pack] 내 커스텀은 지워지지 않았습니다 — 병합 대기 {}건 (내 수정본 .user 보존 {}건 · vendor 신버전 .new 병치 {}건){}\n\
-                 \x20 검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`",
-                c.healed + c.new_pending, c.healed, c.new_pending, unreadable_note
-            );
+        if let Some(l) = kept_custom_line(&pending, &unreadable_note) {
+            println!("{l}");
         }
         // ★T3(D13 · v2 §5 가시성 채널 1): 부트 요약 1줄 — 어느 하나라도 0 이 아닐 때만.
         if c.healed + c.merged + c.kept_drift + c.conflicted + c.quarantined > 0 {
@@ -6098,10 +6151,20 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     // `.pack-version` checked 먼저(실패 = loud + state 미갱신 = 불일치 미생성) → 성공 후에만
     // `.pack-state.json` 동기(존재 시 {free, target, 0} — v4 자체 발견: 오탐 동결 차단).
     if !transactional {
-        match write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes()) {
+        // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 미룬 파일이 있으면 어긋난 지문을 판 표지보다 **먼저** 놓는다 — 그래야 판 표지가 보이는
+        //   어느 순간에도 부트 관문이 닫히지 않는다. 그 지문을 못 놓으면 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
+        let hash = pack_items_sha256(&items);
+        let mark = if deferred.is_empty() {
+            Ok(())
+        } else {
+            write_atomic(&dir.join(PACK_EMBED_HASH_FILE), format!("{EMBED_HASH_DEFERRED}{hash}").as_bytes())
+        };
+        match mark.and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
             Ok(()) => {
                 // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게(best-effort · 실패 = 지문 부재 = 종전 동작).
-                if let Err(e) = write_atomic(&dir.join(PACK_EMBED_HASH_FILE), pack_items_sha256(&items).as_bytes()) {
+                if !deferred.is_empty() {
+                    // 위에서 이미 놓음
+                } else if let Err(e) = write_atomic(&dir.join(PACK_EMBED_HASH_FILE), hash.as_bytes()) {
                     eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
                 }
                 if let PackStateRead::Valid(mut st) = read_pack_state(&dir) {
@@ -11356,6 +11419,113 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
                    Some(format!("{rel}.user").as_str()), "side=실백업 경로");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 읽을 수 있는 수정본의 `.user` 보관이 실패하면 ①그 파일만 덮지 않고 ②나머지는 설치하고
+    /// ③부트 관문이 닫히지 않아 다음에 켤 때 다시 하고 ④실패가 이어져도 설치는 Ok(데몬은 뜬다) ⑤풀리면 보관 뒤 새 판 + 관문 닫힘.
+    /// 실패 주입 = `.user` 자리의 디렉터리(rename 실패 — 맥·리눅스·윈도우 모두 결정론).
+    #[test]
+    fn user_backup_failure_defers_only_that_file_and_keeps_the_boot_gate_open() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-userkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(pd.join("skills/wuk")).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let (rel, raw_rel, other) = ("skills/wuk/SKILL.md", "alerts-config.json", "README.md");
+        let ours = "vendor-old\n내가 고친 줄\n";
+        const CP949: &[u8] = b"\x23\x20\xb8\xb6\xbd\xba\xc5\xcd\x0a";
+        std::fs::write(pd.join(rel), ours).unwrap();
+        std::fs::write(pd.join(raw_rel), CP949).unwrap();
+        // 옛 집 꼴: 목록은 있고 합칠 바탕(.pristine)이 없다 → 치유 + `.user` 보관 길(L4 · 판독 불가는 L1).
+        let old = serde_json::json!({ rel: content_hash("vendor-old\n"), raw_rel: content_hash("raw-old") }).to_string();
+        std::fs::write(pd.join(INSTALL_MANIFEST), old).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        for r in [rel, raw_rel] {
+            std::fs::create_dir_all(pd.join(format!("{r}.user"))).unwrap();
+        }
+        let items = [(other, "readme-new\n"), (rel, "vendor-new\n"), (raw_rel, "{}\n")];
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let read = |r: &str| std::fs::read(pd.join(r)).unwrap();
+
+        let mut ledger = Vec::new();
+        for round in 1..=2 {
+            install_from_iter(items, false, "1.1.0", false, None).expect("보관 실패가 설치를 멈추면 안 된다");
+            assert_eq!(read(rel), ours.as_bytes(), "{round}회: 고친 파일 무접촉");
+            assert_eq!(read(raw_rel), CP949, "{round}회: 판독 불가 파일 무접촉");
+            assert_eq!(read(other), b"readme-new\n", "{round}회: 나머지는 설치");
+            assert_eq!(read(PACK_VERSION_FILE), b"1.1.0", "{round}회: 판 표지");
+            assert!(!gate(), "{round}회: 미룬 파일이 있으면 부트 관문이 닫히지 않는다");
+            let mani: std::collections::BTreeMap<String, String> = serde_json::from_slice(&read(INSTALL_MANIFEST)).unwrap();
+            assert_eq!(mani.get(rel), Some(&content_hash("vendor-old\n")), "{round}회: 목록 미전진");
+            let e = load_merge_pending(&pd).get(rel).cloned().unwrap();
+            assert_eq!((e["kind"].as_str(), e["reason"].as_str()), (Some("quarantined"), Some("user-backup-failed")));
+            assert!(e["why"].as_str().is_some_and(|w| !w.is_empty()), "까닭을 적는다: {e}");
+            if round == 2 {
+                assert_eq!(read(MERGE_PENDING_FILE), ledger, "같은 실패의 되풀이는 원장을 다시 쓰지 않는다");
+            }
+            ledger = read(MERGE_PENDING_FILE);
+        }
+
+        // 하나만 풀림 → 관문은 여전히 열려 있다(판독 불가 쪽이 남음).
+        std::fs::remove_dir_all(pd.join(format!("{rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!((read(rel), read(&format!("{rel}.user"))), (b"vendor-new\n".to_vec(), ours.as_bytes().to_vec()), "보관 뒤 새 판");
+        assert!(!gate(), "남은 미룸 1건");
+        std::fs::remove_dir_all(pd.join(format!("{raw_rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!((read(raw_rel), read(&format!("{raw_rel}.user"))), (b"{}\n".to_vec(), CP949.to_vec()));
+        assert!(gate(), "모두 풀리면 관문이 닫힌다");
+        assert_eq!(read(PACK_EMBED_HASH_FILE), hash.as_bytes(), "지문 = 종전 꼴");
+        assert_eq!(load_merge_pending(&pd).get(rel).and_then(|e| e["kind"].as_str()), Some("healed"));
+        let left: Vec<_> = std::fs::read_dir(&pd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
+        assert!(left.is_empty(), "임시 사본이 남지 않는다: {left:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27: 어긋난 지문을 못 놓으면 판 표지도 놓지 않는다(관문이 닫힌 채 미룬 것이 잊히는 길 봉인).
+    #[test]
+    fn deferred_mark_failure_leaves_the_old_version_mark() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-userkeep-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&pd).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join("README.md"), "내 것\n").unwrap();
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "README.md": content_hash("old") }).to_string()).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        std::fs::create_dir_all(pd.join("README.md.user")).unwrap();
+        std::fs::create_dir_all(pd.join(PACK_EMBED_HASH_FILE)).unwrap(); // 지문 자리도 막힘
+        install_from_iter([("README.md", "new\n")], false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap(), "1.0.0");
+        assert!(!pack_current_in_with(&pd, "1.1.0", Some("h")));
+        assert_eq!(std::fs::read_to_string(pd.join("README.md")).unwrap(), "내 것\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27 화면의 말: 보관에 성공한 것만 「보존」 으로 세고, 미룬 것은 까닭과 함께. 실패가 없으면 종전 문구와 글자까지 같다.
+    #[test]
+    fn kept_and_deferred_lines_say_only_what_happened() {
+        let mk = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let ok = mk(serde_json::json!({"a": {"kind": "healed", "side": "a.user"}, "b": {"kind": "new-pending", "side": "b.new"}}));
+        assert_eq!(
+            kept_custom_line(&ok, " · 덧말").unwrap(),
+            "[init-pack] 내 커스텀은 지워지지 않았습니다 — 병합 대기 2건 (내 수정본 .user 보존 1건 · vendor 신버전 .new 병치 1건) · 덧말\n  검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`"
+        );
+        let lost = mk(serde_json::json!({"trusted-keys.json": {"kind": "healed", "backup": "failed"}, "a": {"kind": "healed", "side": "a.user"}}));
+        let l = kept_custom_line(&lost, "").unwrap();
+        assert!(l.contains("보안 파일 1건") && l.contains("trusted-keys.json") && l.contains(".user 보존 1건") && !l.contains("지워지지 않았습니다"), "{l}");
+        assert!(kept_custom_line(&mk(serde_json::json!({"q": {"kind": "quarantined"}})), "").is_none(), "미룬 것은 보존으로 세지 않는다");
+        assert!(deferred_line(&[], "다음에 켤 때").is_none());
+        let why = backup_fail_why(&std::io::Error::from(std::io::ErrorKind::StorageFull));
+        #[cfg(unix)]
+        assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(libc::ENOSPC)), why);
+        #[cfg(windows)]
+        assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(112)), why); // ERROR_DISK_FULL
+        let d = deferred_line(&[("x.md".into(), why)], "다음에 켤 때").unwrap();
+        assert!(d.contains("미룬 파일 1건") && d.contains("x.md(디스크가 꽉 참)") && d.contains("다음에 켤 때 다시 합니다"), "{d}");
     }
 
     /// ★T3(v2 §3 L0 · D11): 잠금 보안 자산(trusted-keys.json) — 백업 선행 시도하되, 백업 실패

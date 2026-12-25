@@ -1258,10 +1258,28 @@ fn merge_integrity_pull(
 //   아니므로 그대로 둔다 — 그래서 비 Windows 빌드에서는 호출자가 없어져 dead_code 가 되고,
 //   같은 파일의 macOS 전용 헬퍼들이 쓰는 관용구(`cfg_attr(not(...), allow(dead_code))`)를 맞춘다.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_runtime_integrity_guidance() -> Option<String> {
+async fn windows_runtime_integrity_guidance() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    let missing = cys::windows_runtime_missing_for(exe_dir, std::env::consts::OS)?;
+    // CYS_PLACE 의 두 rename 사이일 수 있다. 화면의 두 번 요청을 합쳐도 대기는 2.6초다.
+    confirmed_runtime_damage(
+        || cys::windows_runtime_missing_for(exe_dir, std::env::consts::OS),
+        async { tokio::time::sleep(std::time::Duration::from_millis(1300)).await },
+    )
+    .await
+}
+
+async fn confirmed_runtime_damage(
+    scan: impl Fn() -> Option<Vec<String>>,
+    wait: impl std::future::Future<Output = ()>,
+) -> Option<String> {
+    let mut missing = scan()?;
+    if missing.is_empty() {
+        return None;
+    }
+    wait.await;
+    let still_missing = scan()?;
+    missing.retain(|path| still_missing.contains(path));
     cys::windows_runtime_damage_notice(&missing)
 }
 
@@ -1271,7 +1289,7 @@ fn windows_runtime_integrity_guidance() -> Option<String> {
 /// (프론트는 이 값을 무조건 이중 pull + push listen 으로 소비 중이라 UI 변경 0 으로 점등).
 /// 정상 설치본·번들 밖 실행·그 외 OS 는 None.
 #[tauri::command]
-fn bundle_integrity() -> Option<String> {
+async fn bundle_integrity() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let seal = seal_broken_cache().lock().unwrap().clone();
@@ -1279,7 +1297,7 @@ fn bundle_integrity() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        return windows_runtime_integrity_guidance();
+        return windows_runtime_integrity_guidance().await;
     }
     #[allow(unreachable_code)]
     None
@@ -15713,6 +15731,49 @@ __cys_probe_begin_d__\n/b/cysd\n__cys_probe_end_d__\n";
         std::env::remove_var("CYS_ALLOW_NONCANONICAL");
     }
 
+    #[test]
+    fn cx_cysr_fix_t1_integrity_pull_rechecks_off_ui_thread() {
+        let pull = wu_code(wu_seg("fn bundle_integrity("));
+        assert!(pull.contains("windows_runtime_integrity_guidance().await"));
+        let probe = wu_code(wu_seg("fn windows_runtime_integrity_guidance("));
+        assert!(probe.contains("confirmed_runtime_damage("));
+        assert!(probe.contains("tokio::time::sleep("));
+        let ms = probe.split_once("from_millis(").unwrap().1.split(')').next().unwrap().parse::<u64>().unwrap();
+        assert!((1..=1500).contains(&ms), "기동·리스너 등록 뒤 두 번 합쳐 3초 안");
+        assert!(!probe.contains("thread::sleep"));
+    }
+
+    #[test]
+    fn cx_cysr_fix_t1_integrity_only_reports_persistent_missing_files() {
+        let root = std::env::temp_dir().join(format!("cys-t1-runtime-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let scan = || cys::windows_runtime_missing_for(&root, "windows");
+        let no_wait = || async { panic!("결손이 없는데 재검을 기다렸다"); };
+        tauri::async_runtime::block_on(async {
+            assert_eq!(confirmed_runtime_damage(scan, no_wait()).await, None);
+            for rel in cys::BUNDLED_WINDOWS_RUNTIME_REL {
+                let p = root.join(rel.join("/"));
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b"ok").unwrap();
+            }
+            assert_eq!(confirmed_runtime_damage(scan, no_wait()).await, None);
+            let exe = root.join("cys.exe");
+            std::fs::remove_file(&exe).unwrap();
+            let place = || async { std::fs::write(&exe, b"new").unwrap() };
+            assert_eq!(confirmed_runtime_damage(scan, place()).await, None);
+            std::fs::remove_file(&exe).unwrap();
+            let next_file = async {
+                place().await;
+                std::fs::remove_file(root.join("cysd.exe")).unwrap();
+            };
+            assert_eq!(confirmed_runtime_damage(scan, next_file).await, None);
+            std::fs::remove_file(&exe).unwrap();
+            let notice = confirmed_runtime_damage(scan, place()).await;
+            assert_eq!(notice, cys::windows_runtime_damage_notice(&["cysd.exe".to_owned()]));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// ★ATOMIC-1 짝 회귀 핀(2026-08-01 실사고): 반쪽 번들 기동 점검이 **거짓 경보를 내지 않고**
     /// **진짜 결손은 이름으로 말하는지**를 커맨드 층위에서 고정한다.
     /// 실행 프로세스(test 하네스)는 번들 밖이라 `bundle_integrity()` 는 None 이어야 한다 —
@@ -15721,7 +15782,7 @@ __cys_probe_begin_d__\n/b/cysd\n__cys_probe_end_d__\n";
     #[test]
     fn bundle_integrity_is_silent_outside_a_bundle_and_names_defects_inside_one() {
         assert!(
-            bundle_integrity().is_none(),
+            tauri::async_runtime::block_on(bundle_integrity()).is_none(),
             "번들 밖 실행(개발 빌드·테스트 하네스)에서는 어떤 경보도 내면 안 된다"
         );
         // 번들 안 판정은 순수 함수 조합으로 검사한다(프로세스 exe 를 옮길 수는 없으므로).

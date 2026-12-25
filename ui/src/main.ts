@@ -9158,6 +9158,10 @@ async function checkVersionSkew() {
       }
     }
     for (const d of skewedDepts) {
+      if (starting) {
+        heldDepts.push(d); // 자동 복원 전의 0석일 수 있다. 다음 점검에서 다시 센다.
+        continue;
+      }
       const r = await rotateDeptDaemon(d.name, restoreNotes);
       if (r === "held" || r === "err") heldDepts.push(d);
     }
@@ -9170,7 +9174,7 @@ async function checkVersionSkew() {
     return;
   }
   showSkewBadge(info, appVer, heldMain, daemonVer, heldDepts);
-  if (starting && !heldDepts.length) return; // 배지는 그대로 두고 다음 점검에 다시 시도한다.
+  if (starting) return; // 배지는 그대로 두고 다음 점검에 다시 시도한다.
   if (!skewNoticeShown) {
     // C: 자동 교대가 보류/실패로 남을 때 1회 안내(sticky 아님 — 8초 auto-dismiss)
     skewNoticeShown = true;

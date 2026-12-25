@@ -137,6 +137,31 @@ pub fn list_entries(root: &Path, filter: &dyn Fn(&str) -> bool) -> Result<Vec<St
     Ok(out)
 }
 
+/// 권한을 옮긴 직후 꺼졌을 수 있다. 링크를 따라가지 않고, 다시 열 때까지 이름 교체를 막는다.
+#[cfg(windows)]
+fn writable_copy_tmp(tmp: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem as win;
+    let file = std::fs::File::options().access_mode(win::FILE_READ_ATTRIBUTES | win::FILE_WRITE_ATTRIBUTES)
+        .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE)
+        .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(tmp)?;
+    // SAFETY: 열린 파일의 핸들과 0으로 초기화한 출력 구조체.
+    let mut info: win::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { win::GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & (win::FILE_ATTRIBUTE_DIRECTORY | win::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "임시 파일 자리에 있는 링크나 폴더를 확인하세요"));
+    }
+    let mut perm = file.metadata()?.permissions();
+    if perm.readonly() {
+        perm.set_readonly(false);
+        let _ = file.set_permissions(perm); // 실패하면 종전대로 create 오류를 돌려준다.
+    }
+    Ok(file)
+}
+
 /// 원자 파일 쓰기(같은 폴더 임시 → fsync → rename → 부모 fsync). ★2판 C5: 원본 권한 비트를 옮기지 못하면 Err(보존 실패 = 실패).
 pub fn durable_copy(src: &Path, dst: &Path) -> Result<(String, u64), String> {
     let parent = dst.parent().ok_or("부모 없음")?;
@@ -144,16 +169,19 @@ pub fn durable_copy(src: &Path, dst: &Path) -> Result<(String, u64), String> {
     // 이름은 고정 — 복사 중에 꺼져 남은 반쪽을 다음 복사가 덮는다(매번 새 이름이면 쌓인다).
     let tmp = parent.join(format!(".{}.cys-tmp", dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     let r = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    #[cfg(windows)]
+    let w = match writable_copy_tmp(&tmp) {
+        Ok(_guard) => std::fs::File::create(&tmp),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::File::options().write(true).create_new(true).open(&tmp),
+        Err(e) => Err(e),
+    }.map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(not(windows))]
     let w = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     // 손잡이를 닫은 뒤에 치운다. rename 뒤에는 임시 이름을 건드리지 않는다.
     let copied = copy_and_rename(r, w, src, &tmp, dst).inspect_err(|_| {
         #[cfg(windows)]
-        if let Ok(md) = tmp.metadata() {
-            let mut perm = md.permissions();
-            if perm.readonly() {
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(&tmp, perm);
-            }
+        if writable_copy_tmp(&tmp).is_err() {
+            return;
         }
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -588,6 +616,62 @@ mod tests {
         durable_copy(&d.join("src"), &d.join("dst")).unwrap();
         assert_eq!(std::fs::read(d.join("dst")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "반쪽이 남지 않는다");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cx_cysr_fix_t1_copy_retries_readonly_leftover() {
+        let d = tmp("t1-readonly");
+        put(&d, "src", "new");
+        put(&d, "dst", "old");
+        put(&d, ".dst.cys-tmp", "torn");
+        put(&d, ".other.cys-tmp", "other");
+        for name in [".dst.cys-tmp", ".other.cys-tmp"] {
+            let p = d.join(name);
+            let mut perm = p.metadata().unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(p, perm).unwrap();
+        }
+        durable_copy(&d.join("src"), &d.join("dst")).unwrap();
+        assert_eq!(std::fs::read(d.join("dst")).unwrap(), b"new");
+        assert!(!d.join(".dst.cys-tmp").exists());
+        let other = d.join(".other.cys-tmp");
+        let mut perm = other.metadata().unwrap().permissions();
+        assert!(perm.readonly());
+        perm.set_readonly(false);
+        std::fs::set_permissions(other, perm).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cx_cysr_fix_t1_copy_leaves_links_and_directories_alone() {
+        let d = tmp("t1-links");
+        put(&d, "src", "new");
+        put(&d, "target", "keep");
+        put(&d, ".dir.cys-tmp/keep", "keep");
+        std::fs::hard_link(d.join("target"), d.join(".hard.cys-tmp")).unwrap();
+        let mut names = vec!["dir", "hard"];
+        if std::os::windows::fs::symlink_file(d.join("target"), d.join(".sym.cys-tmp")).is_ok() {
+            names.push("sym");
+        }
+        for name in names {
+            let p = d.join(format!(".{name}.cys-tmp"));
+            let err = durable_copy(&d.join("src"), &d.join(name)).unwrap_err();
+            assert!(err.starts_with(&format!("{}: ", p.display())), "{err}");
+            assert!(p.symlink_metadata().is_ok());
+        }
+        assert_eq!(std::fs::read(d.join("target")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(d.join(".dir.cys-tmp/keep")).unwrap(), b"keep");
+        let target = d.join("target");
+        let mut perm = target.metadata().unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&target, perm.clone()).unwrap();
+        assert!(durable_copy(&d.join("src"), &d.join("hard")).is_err());
+        assert!(target.metadata().unwrap().permissions().readonly());
+        perm.set_readonly(false);
+        std::fs::set_permissions(target, perm).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[cfg(unix)]

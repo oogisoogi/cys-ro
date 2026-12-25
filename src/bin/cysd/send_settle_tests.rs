@@ -2339,6 +2339,37 @@ fn refused_old_body_is_queued_not_lost_when_a_newer_body_takes_its_place() {
     assert_eq!((q(&t).len(), ids(&t)), (0, vec![last]));
 }
 
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 · N2 · 90 이 찾음) 제 Return 이 거절된 뒤 큐 전환이 끝나지 못했고(큐가 참 · 부른 쪽이 죽음) 같은 이가 **글자까지 같은 글**을
+/// 다시 보내면 그 글은 한 번만 간다 — 옛 글은 밀려난 것으로 끝낸다(1.1.27 과 같음). 한 글자라도 다르면 둘 다 간다.
+#[cfg(unix)]
+#[test]
+fn the_same_text_sent_again_after_a_refused_return_goes_once() {
+    let fx = fx("n2");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let _x = pane(&fx, "worker-2", P + 751);
+    let x = Some(P + 751);
+    let q = || t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let to_queue = || rpc(&fx, x, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "queued": true, "pair_return": true}));
+    for (full, again, want) in [(true, "SAME\n글", vec!["SAME\n글"]), (false, "SAME\n글", vec!["SAME\n글"]), (true, "SAME\n글 ", vec!["SAME\n글", "SAME\n글 "])] {
+        assert_eq!(direct(&fx, x, &t, "SAME\n글")["result"]["held"], json!("awaiting_submit"));
+        t.inject_track.submit_handed(); // 다른 이의 제출이 넘어가는 중
+        let r = pair_return(&fx, x, &t);
+        assert!(msg(&r).contains("[draft_gate:submit_settling]"), "전제: {r}");
+        if full {
+            for _ in 0..100 {
+                t.pending_queue.lock().unwrap().push_back(fx.daemon.next_queue_entry("fill".into(), None, "test"));
+            }
+            assert_eq!(to_queue()["error"]["code"], json!("queue_full"));
+            t.pending_queue.lock().unwrap().clear();
+        }
+        t.inject_track.submit_hand_failed();
+        assert_eq!(direct(&fx, x, &t, again)["result"]["held"], json!("awaiting_submit"));
+        assert_eq!(to_queue()["result"]["queued"], json!(true));
+        assert_eq!(q(), want, "큐가 찼던 적 {full} · 다시 보낸 글 {again:?}");
+        t.pending_queue.lock().unwrap().clear();
+    }
+}
+
 /// ★1.1.28(TICKET=cysr-flaky-1226 · H9) 글과 그 Return 사이에 자동 갱신 정비가 시작돼도 글을 잃지 않는다 — 보류 로그에 글까지 한 건으로 실려 정비 뒤
 /// 그 글이 큐에 선다(빈 Return 0). 기다리는 글이 없는 Return 은 종전처럼 빈 항목 · 「창이면 쓰지 마라」 를 실은 Return 은 싣지 않고 그 글은 미배달로 끝난다.
 #[cfg(unix)]

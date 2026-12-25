@@ -5155,7 +5155,9 @@ pub(crate) fn hold_direct_body(
     match held {
         // ★1.1.28(H1) 옛 글은 제 Return 까지 왔다가 「지금은 아님」 으로 되돌려진 것이다 — 버리지 않고 큐로(차례 = 옛 글 먼저). 곧 올 그 Return 의 큐 전환은
         //   새 글을 가져가도 두 글이 각각 한 번씩 간다. 큐가 가득 차면 종전처럼 버린 기록을 남긴다(`enqueue_bound_body` → `restore_held_body`).
-        Ok(Some(old)) if old.returned => {
+        // ★(N2) 글자까지 같은 글이면 다시 보낸 것이다 — 옛 글은 아래 갈래로 끝낸다(둘 다 두면 같은 글이 두 번 간다). 60초 안에 같은 글을 일부러 두 번 보낸 이와는
+        //   가를 수 없다(1.1.27 도 그때 한 번이었다).
+        Ok(Some(old)) if old.returned && old.text != text => {
             let _ = enqueue_bound_body(daemon, surface, id, "Return", old, "returned", verified_from, params);
         }
         Ok(Some(old)) => dispose_held_bodies(daemon, sid, vec![old], "superseded", Some(&request_id), now),

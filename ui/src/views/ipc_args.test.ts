@@ -352,9 +352,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.26(TICKET=codex-burn15-1224 · 의식적 재핀 · 71d74499e 뒤의 묶음들) handlers.rs = 글과 Enter 의 짝 열쇠(`request_pair_key` 에 발신 소켓 · 오너 토큰을 실은 앱은 앞뒤 모두 None) · 좌석 조회의 잠금 차례 ·
   //     `surface.create` 응답의 claude_config_dir · topology 의 agent_alive · 시험 / state.rs = PairKey::ClaimedOn · 데몬 알림이 만든 번호를 돌려줌 —
   //     `"surface.send_text" => {`(60,817자)·`"surface.send_key" => {`(36,739자) 갈래 = 71d74499e 와 글자 같음 → 사람 쓰기 길 무접촉.
+  //   · ★1.1.26(TICKET=codex-burn15-1224 · master#05d50b97 · 의식적 재핀) state.rs = 맥에서 좌석을 만들 때 명령이 셸 하나뿐이면 exec 를 붙임(`mac_lc_command`)과 시험 — 글과 Enter 를 보내는 길은 안 바뀜 · handlers.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
     "src/bin/cysd/handlers.rs": "6637a9d57e229a85717cc1b8b467b80374e06ca5f6f5c543cc0e5d9009970dd5",
-    "src/bin/cysd/state.rs": "12708515cc5a9dd863d9ec36ad81660bb4e40b17a64ae4c1f5ae3d7a976565fb",
+    "src/bin/cysd/state.rs": "b5f4479003f51ec186bfd2962cff314fcea1bf9e9c5e40a0ceecce7eeedb726e",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

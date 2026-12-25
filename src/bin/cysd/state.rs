@@ -8425,7 +8425,7 @@ impl Daemon {
                 // 프로파일 실행 뒤 도는 -c 명령 앞에서 runtime bin dir를 재선두주입해 동봉본이 이기게 한다.
                 // shebang(#!/usr/bin/env python3)도 이 PATH로 해소. runtime 부재(비동봉)면 no-op.
                 #[cfg(target_os = "macos")]
-                let c_eff = mac_runtime_lc_prefix().map(|pfx| format!("{pfx}{c}"));
+                let c_eff = mac_runtime_lc_prefix().map(|pfx| mac_lc_command(&pfx, c));
                 #[cfg(target_os = "macos")]
                 builder.args(["-lc", c_eff.as_deref().unwrap_or(c.as_str())]);
                 #[cfg(not(target_os = "macos"))]
@@ -10259,6 +10259,18 @@ fn mac_lc_path_prefix(dirs: &[std::path::PathBuf]) -> Option<String> {
     Some(format!("export PATH={joined}:\"$PATH\"; "))
 }
 
+/// 프리픽스와 명령을 잇는다. 명령이 「셸 이름 + 옵션뿐」 이면 exec 를 붙인다 — bash 는 이어진 줄의 마지막 명령을 자식으로 띄워
+/// 좌석에 셸이 겹쳐 남고, 그러면 빈 좌석이 끝까지 「차 있음」 으로 읽힌다(zsh 는 스스로 바뀐다). 그 밖의 명령(스크립트를 준 셸 ·
+/// 세미콜론 · 따옴표 · 변수 · 프로그램)은 뜻이 바뀌거나 도는 스크립트가 빈 좌석으로 읽힐 수 있어 그대로 둔다.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_lc_command(prefix: &str, cmd: &str) -> String {
+    let mut words = cmd.split_ascii_whitespace();
+    let shell = words.next().and_then(|w| w.rsplit('/').next()).is_some_and(|n| matches!(n, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"));
+    let plain = cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '/' | '.' | '_' | '-'));
+    let exec = if shell && plain && words.all(|w| w.starts_with('-')) { "exec " } else { "" };
+    format!("{prefix}{exec}{cmd}")
+}
+
 /// 로그인 프로파일(path_helper)이 동봉 runtime을 PATH 뒤로 강등한 뒤 실행되는 -c 명령에서 재선두주입해
 /// 동봉 git/python3/uv/node가 /usr/bin CLT-shim을 이기게 한다.
 /// ★-lc 확장(2026-07-10): `zsh -lc`(비대화형 로그인)는 .zshrc를 읽지 않아(ZDOTDIR 실측 증명), claude가
@@ -11037,6 +11049,20 @@ mod tests {
         assert!(p.contains("'/quote'\\''d/uv'"), "내부 따옴표 이스케이프: {p}");
         // dirs 비면 None(no-op).
         assert_eq!(mac_lc_path_prefix(&[]), None, "빈 dirs → None");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cx_cysr_shell_seat_exec_only_for_a_lone_shell() {
+        for c in ["/bin/bash --norc --noprofile", "/bin/sh -i", "bash", " zsh  -f "] {
+            assert_eq!(mac_lc_command("P; ", c), format!("P; exec {c}"));
+        }
+        for c in [
+            "exec /bin/bash", "bash watch.sh", "bash -c ls", "bash -c 'ls; pwd'", "bash; ls", "bash && ls", "bash | cat", "bash &", "bash\nls",
+            "X=1 bash", "$SHELL", "bash $X", "~/bash", "claude --resume", "/opt/bash/claude", "cd /tmp", "(bash)", "\"bash\"", "",
+        ] {
+            assert_eq!(mac_lc_command("P; ", c), format!("P; {c}"), "뜻이 바뀔 수 있는 명령은 그대로");
+        }
     }
 
     // ★-lc 확장 회귀 핀(2026-07-10): -lc 재선두주입에 ~/.local/bin 포함 — zsh -lc가 .zshrc를 안 읽어

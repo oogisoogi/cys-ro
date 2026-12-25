@@ -18013,6 +18013,51 @@ mod tests {
         assert_eq!(super::pick_agent_env_pid(10, false, &d[..1], "claude"), None);
     }
 
+    /// 로그인 셸이 bash 여도 zsh 와 같다: 셸 좌석은 처음에 비어 있고, 프로그램이 도는 동안 차 있고, 끝나면 다시 빈다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cx_cysr_shell_seat_empties_under_bash_and_zsh() {
+        use super::{seat_state_of, SeatState};
+        use std::{io::Write as _, time::Duration};
+        use sysinfo::{ProcessesToUpdate, System};
+        // 같은 답이 다섯 번 이어져야 참 — 뜨고 지는 찰나는 세지 않는다.
+        fn steady(root: u32, want: SeatState, secs: u64) -> bool {
+            let end = std::time::Instant::now() + Duration::from_secs(secs);
+            let mut hits = 0;
+            while hits < 5 && std::time::Instant::now() < end {
+                let mut sys = System::new();
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                hits = if seat_state_of(&sys, root, false, &mut Some(Vec::new())) == want { hits + 1 } else { 0 };
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            hits == 5
+        }
+        let home = std::env::temp_dir().join(format!("cys-shell-seat-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        for login in ["/bin/bash", "/bin/zsh"] {
+            let line = crate::state::mac_lc_command("export PATH='/usr/bin':\"$PATH\"; ", "/bin/bash --norc --noprofile");
+            let mut root = std::process::Command::new(login)
+                .args(["-lc", &line])
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut keys = root.stdin.take().unwrap();
+            let before = steady(root.id(), SeatState::Empty, 20);
+            keys.write_all(b"sleep 60 & P=$!; read x; kill $P; wait\n").unwrap();
+            let busy = steady(root.id(), SeatState::Occupied, 20);
+            keys.write_all(b"done\n").unwrap();
+            let after = steady(root.id(), SeatState::Empty, 20);
+            drop(keys);
+            let _ = root.kill();
+            let _ = root.wait();
+            assert_eq!((before, busy, after), (true, true, true), "로그인 셸 {login}: 처음 빔 · 도는 동안 참 · 끝난 뒤 빔");
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     /// ★D-mac-5: 갱신 = pid 가 바뀔 때만 1회 판독 · pid 없음 = 마지막 값 유지(죽은 좌석의 부활 입력).
     #[test]
     fn d_mac_5_refresh_reads_once_per_pid_and_keeps_last_value() {

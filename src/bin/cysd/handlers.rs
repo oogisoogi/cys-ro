@@ -4252,7 +4252,7 @@ pub(crate) fn body_plan(text: &str, by_lines: bool) -> crate::agent_write::Plan 
     }
 }
 
-/// ★1.1.28(TICKET=cysr-1128-fence2-1226) 데몬이 만든 글(예약 · 채널)의 계획 — 큐 배달과 같은 좌석 술어 · 같은 글 판정 · 같은 손잡이. 꼬리표가 붙을
+/// ★1.1.28(TICKET=cysr-1128-fence2-1226) 데몬이 만든 글(예약 · 채널)과 비우고 보내는 글(clear_first · 기계 길)의 계획 — 큐 배달과 같은 좌석 술어 · 같은 글 판정 · 같은 손잡이. 꼬리표가 붙을
 /// 글이면 맨 앞의 이름표(`[schedule …]` · `[CH:…]`)도 `<pasted_content>` 뒤로 밀려, 앞 글자로 기계 글을 가르는 쪽(임무 관문의 라벨 층)이 못 알아봤다.
 pub(crate) fn daemon_made_plan(daemon: &Daemon, s: &Arc<crate::state::Surface>, text: &str) -> crate::agent_write::Plan {
     body_plan(text, fence_big_by_lines(text) && queue_fence_lines_seat(daemon, s))
@@ -5052,10 +5052,24 @@ pub(crate) struct SubmitRefuse {
 }
 
 impl SubmitRefuse {
-    /// 이 단계(·단계 안 위치)에서 거부하는가 — 여는 울타리의 첫 바이트 앞 = 붙여넣기 탐침 · Return 앞 = Enter 탐침.
-    fn refused_at(&self, phase: crate::agent_write::Phase, offset: usize) -> Option<&'static str> {
+    /// 이 단계(·단계 안 위치)에서 거부하는가 — 본문의 첫 바이트 앞 = 붙여넣기 탐침 · Return 앞 = Enter 탐침.
+    /// ★1.1.28(TICKET=cysr-1128-clearfence-1226) 줄마다 싼 글은 표식이 본문 바이트에 들어 `OpenFence` 단계가 없다 — 그 글은 `Body` 의 첫 바이트 앞이
+    /// 같은 자리다(본문이 이미 한 바이트라도 갔으면 보지 않는다: 4096바이트씩 나눠 쓰는 둘째 조각 앞에서 끊으면 반만 쓴 글이 남는다).
+    fn refused_at(
+        &self,
+        phase: crate::agent_write::Phase,
+        offset: usize,
+        ctx: Option<&crate::agent_write::ProofContext<'_>>,
+    ) -> Option<&'static str> {
+        use crate::agent_write::Phase;
+        let paste_starts = offset == 0
+            && match phase {
+                Phase::OpenFence => true,
+                Phase::Body => ctx.is_some_and(|c| !c.plan.exact_view().fenced && c.envelope.body_offset == 0),
+                _ => false,
+            };
         match phase {
-            crate::agent_write::Phase::OpenFence if offset == 0 && (self.probe_paste)() => Some(PASTE_REFUSED_APPROVAL),
+            _ if paste_starts && (self.probe_paste)() => Some(PASTE_REFUSED_APPROVAL),
             crate::agent_write::Phase::Submit if (self.probe)() => Some(SUBMIT_REFUSED_APPROVAL),
             _ => None,
         }
@@ -5065,14 +5079,14 @@ impl SubmitRefuse {
 impl crate::agent_write::Proof for SubmitRefuse {
     fn admit_context(&self, ctx: &crate::agent_write::ProofContext<'_>) -> Result<(), crate::receiver::ProofLoss> {
         self.inner.admit_context(ctx)?;
-        if let Some(why) = ctx.next_phase.and_then(|p| self.refused_at(p, 0)) {
+        if let Some(why) = ctx.next_phase.and_then(|p| self.refused_at(p, 0, Some(ctx))) {
             return Err(crate::receiver::ProofLoss::Unknown(why.into()));
         }
         Ok(())
     }
     fn recheck_context(&self, phase: crate::agent_write::Phase, ctx: &crate::agent_write::ProofContext<'_>) -> Result<(), crate::receiver::ProofLoss> {
         self.inner.recheck_context(phase, ctx)?;
-        if let Some(why) = self.refused_at(phase, ctx.phase_offset) {
+        if let Some(why) = self.refused_at(phase, ctx.phase_offset, Some(ctx)) {
             return Err(crate::receiver::ProofLoss::Unknown(why.into()));
         }
         Ok(())
@@ -5082,7 +5096,7 @@ impl crate::agent_write::Proof for SubmitRefuse {
     }
     fn recheck(&self, phase: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
         self.inner.recheck(phase)?;
-        if let Some(why) = self.refused_at(phase, 0) {
+        if let Some(why) = self.refused_at(phase, 0, None) {
             return Err(crate::receiver::ProofLoss::Unknown(why.into()));
         }
         Ok(())
@@ -9313,7 +9327,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     };
                     let (plan, proof, handed) = match intent {
                         DirectAgentIntent::OwnedClear => (
-                            crate::agent_write::Plan::paste(&text)
+                            // ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉮) 큐 · 예약 · 채널과 같은 판정 — 꼬리표가 붙을 글만 줄마다 싼다(`/clear` · 짧은 글 = 종전 바이트).
+                            daemon_made_plan(daemon, &surface, &text)
                                 .with_clear(crate::state::clear_settle_ms())
                                 .with_submit(400, 0),
                             // ★(1.1.16 · master#4f5897d7) 「창이면 쓰지 마라」 원자 제출 = Enter 직전 승인 재판정(SubmitRefuse doc).

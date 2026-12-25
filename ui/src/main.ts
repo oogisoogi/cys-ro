@@ -3009,6 +3009,19 @@ async function openNewlyRegisteredDepts(): Promise<boolean> {
   }
   const step = newlyRegisteredDepts(workspaces, depts, seen, tombs, deptNameFromSocket);
   deptSeen = step.seen;
+  // 닫힌 부서의 번호로 새 부서가 생기면 새 탭 없이 남은 탭에 붙는다 — 이름과 세대를 함께 새 부서로 맞춘다(옛 이름인 채면 새 부서를 옛 부서로 알고 지운다).
+  //   세대가 같으면 같은 부서다 — 사람이 바꾼 탭 이름을 덮지 않는다.
+  let reused = false;
+  for (const d of step.reused) {
+    const gen = genBySocket.get(d.socket);
+    for (const ws of workspaces) {
+      if (!gen || !d.label || ws.deptGen === gen || !sameSocket(ws.socket, d.socket)) continue;
+      ws.name = d.label;
+      ws.deptGen = gen;
+      ws.purgeRemainder = undefined;
+      reused = true;
+    }
+  }
   for (const spec of step.open) {
     const ws: Workspace = { id: wsCounter++, name: spec.name ?? UNTITLED, tree: null, socket: spec.socket };
     if (spec.socket) ws.deptGen = genBySocket.get(spec.socket);
@@ -3021,7 +3034,7 @@ async function openNewlyRegisteredDepts(): Promise<boolean> {
   // (precut ㉯ · codex 1R) 켜진 뒤 새로 생긴 부서는 전달기가 없다(ensure_dept_forwarders 는 시작 때 1회) — 그 부서의
   //   종료 소식이 아예 안 오면 출처 소켓 대조도 소용없다. 탭을 여는 이 자리에서 전달기를 보장한다(멱등 · 이미 돌면 무동작).
   if (step.open.length > 0) invoke("ensure_dept_forwarders").catch(() => {});
-  return step.open.length > 0;
+  return reused || step.open.length > 0;
 }
 
 // 2-click 삭제 확인의 armed 상태 아이콘 — 이모지(🗑)는 컬러 글리프라 CSS 틴트 불가, 인라인 SVG 사용

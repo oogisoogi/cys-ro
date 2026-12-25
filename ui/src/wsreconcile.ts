@@ -228,6 +228,8 @@ export function scaleForPlatform(ms: number, isWindows: boolean): number {
 export interface NewDeptStep {
   open: MissingWsSpec[];
   seen: Set<string>;
+  /** 새로 등재됐는데 같은 소켓의 탭이 이미 있는 부서(닫힌 부서의 번호를 다시 씀) — 새 탭 없이 그 탭에 붙는다. */
+  reused: KnownDept[];
 }
 
 /**
@@ -256,20 +258,24 @@ export function newlyRegisteredDepts(
   deptNameOf: (socket: string) => string | null,
 ): NewDeptStep {
   const regSockets = new Set(depts.map((d) => d.socket));
-  if (seen === null) return { open: [], seen: regSockets };
-  if (list.some((w) => w.pending)) return { open: [], seen: new Set(seen) };
+  if (seen === null) return { open: [], seen: regSockets, reused: [] };
+  if (list.some((w) => w.pending)) return { open: [], seen: new Set(seen), reused: [] };
   const next = new Set([...seen].filter((s) => regSockets.has(s)));
   const fresh = depts.filter((d) => !next.has(d.socket));
-  if (fresh.length === 0) return { open: [], seen: next };
-  if (tombs === null) return { open: [], seen: next };
+  if (fresh.length === 0) return { open: [], seen: next, reused: [] };
+  if (tombs === null) return { open: [], seen: next, reused: [] };
   const open: MissingWsSpec[] = [];
+  const reused: KnownDept[] = [];
   for (const d of fresh) {
     next.add(d.socket);
     const dn = deptNameOf(d.socket);
     if (dn && tombs.has(dn)) continue;
-    if (list.some((w) => sameSocket(w.socket, d.socket))) continue;
+    if (list.some((w) => sameSocket(w.socket, d.socket))) {
+      reused.push(d);
+      continue;
+    }
     if (open.some((s) => sameSocket(s.socket, d.socket))) continue;
     open.push({ socket: d.socket, name: d.label || dn || undefined });
   }
-  return { open, seen: next };
+  return { open, seen: next, reused };
 }

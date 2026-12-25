@@ -1,7 +1,7 @@
 // TICKET=cysr-1128-table6-1226 — 사용자가 겪던 작음의 화면 쪽.
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { sameSocket } from "./wsreconcile";
+import { newlyRegisteredDepts, sameSocket } from "./wsreconcile";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
@@ -54,5 +54,44 @@ describe("D2 — 윈도우의 완전 삭제는 대화 기록을 옮기지 않는
     expect(text(true)).not.toContain("대화기억");
     expect(text(false)).toContain("대화기억(state) 크기 1 KB");
     expect(text(false)).toContain("대화기억·pack 격리");
+  });
+});
+
+describe("A1 — 닫힌 부서의 번호로 생긴 새 부서는 남은 탭의 이름과 세대를 새것으로 바꾼다", () => {
+  const socket = "/h/.local/state/cys-dept-dept-1/cys.sock";
+  /** 부서가 목록에서 사라졌다가(gone) 다시 나타나는 두 점검을 진짜 함수로 돌린다. */
+  async function ticks(tab: Record<string, unknown>, next: { gen?: string; display_name: string }, o: { gone?: boolean; tombs?: string[] } = {}) {
+    const lists: unknown[] = o.gone === false ? [{ "dept-1": { socket, ...next } }] : [{}, { "dept-1": { socket, ...next } }];
+    const ws = { socket, ...tab }, own = { name: "본부" };
+    const deps = {
+      newlyRegisteredDepts, sameSocket, T_REG: 1, rpcT: (p: unknown) => p, claimFlight: () => true, releaseFlightWhenSettled() {}, noteDeptDaemonUp() {},
+      deptNameFromSocket: () => "dept-1", workspaces: [own, ws], groups: [],
+      async invoke(cmd: string) { return cmd === "list_depts" ? { depts: lists.shift() } : (o.tombs ?? []); },
+    };
+    const run = new Function(...Object.keys(deps),
+      `let deptSeen = new Set([${JSON.stringify(socket)}]), wsCounter = 9;\n${cut("async function openNewlyRegisteredDepts(")}\nreturn openNewlyRegisteredDepts;`)(...Object.values(deps));
+    let changed = false;
+    while (lists.length) changed = await run();
+    expect(own).toEqual({ name: "본부" });
+    expect(deps.workspaces).toHaveLength(2);
+    return { ...ws, changed } as Record<string, unknown>;
+  }
+  it("새 부서면 바꾼다 — 세대가 없던 1.1.25 까지의 탭도", async () => {
+    for (const deptGen of ["g1", undefined]) {
+      const r = await ticks({ name: "교육부", deptGen, purgeRemainder: true }, { gen: "g2", display_name: "행정부" });
+      expect([r.name, r.deptGen, r.purgeRemainder, r.changed]).toEqual(["행정부", "g2", undefined, true]);
+    }
+  });
+  it("같은 부서면(세대가 같음) 손으로 바꾼 탭 이름을 덮지 않는다", async () => {
+    const r = await ticks({ name: "우리 교육팀", deptGen: "g1" }, { gen: "g1", display_name: "교육부" });
+    expect([r.name, r.deptGen, r.changed]).toEqual(["우리 교육팀", "g1", false]);
+  });
+  it("새로 생긴 것이 아니거나 · 세대를 모르거나 · 닫은 부서면 그대로 둔다", async () => {
+    for (const [next, o] of [
+      [{ gen: "g2", display_name: "행정부" }, { gone: false }], [{ display_name: "행정부" }, {}], [{ gen: "g2", display_name: "행정부" }, { tombs: ["dept-1"] }],
+    ] as const) {
+      const r = await ticks({ name: "우리 교육팀", deptGen: "g1" }, next, o as { gone?: boolean; tombs?: string[] });
+      expect([r.name, r.deptGen, r.changed]).toEqual(["우리 교육팀", "g1", false]);
+    }
   });
 });

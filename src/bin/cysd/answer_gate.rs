@@ -29,7 +29,7 @@ pub(crate) fn dialog_on(daemon: &Arc<Daemon>, s: &Arc<Surface>) -> bool {
 }
 
 /// 에이전트가 살아 있다는 **양성** 관측(캐시) — 모름(`Unknown`)·빈 좌석·종료 관측은 아니다.
-fn seat_alive(s: &Surface) -> bool {
+pub(crate) fn seat_alive(s: &Surface) -> bool {
     !s.exited.load(Ordering::Relaxed)
         && !s.agent_exit_notified.load(Ordering::Relaxed)
         && s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).is_some()

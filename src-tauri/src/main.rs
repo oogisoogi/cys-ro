@@ -4696,7 +4696,7 @@ struct RestoreSummary {
     live: u64,
     /// ★seatkeep-t1: 요약 꼬리 `생존 판정 불가 N`(rc 93 · 사람이 그 자리를 확인해야 함).
     unknown: u64,
-    journal_refused: u64, // 90 — 거절된 쓰기는 0바이트
+    journal_refused: u64, // 90 — 거절된 쓰기는 0바이트(기동 글은 들어가고 Return 만 거절된 창도 든다)
     outcome_unknown: u64, // 91 — 기동 또는 지시문 전달 결과 미확정
     /// ★seatkeep-t1(codex 2R #4): 판정 층 재실측(2회차) 요약을 못 읽어 위 수가 **첫 회차 측정**이다 — 문안이 지금 값처럼 말하지 않는다.
     /// 요약 줄 판독(`parse_restore_summary`)은 언제나 false · [`restore_merge_retry`] 만 켠다.
@@ -4751,7 +4751,7 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
         ));
     }
     if s.journal_refused > 0 {
-        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다(0바이트). 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 ↻ 재시작으로 다시 시도하고, 떠 있는데 가만히 있는 창에는 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.journal_refused));
+        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다. 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 5분 뒤 ↻ 재시작으로 다시 시도하고, 떠 있는데 가만히 있는 창에는 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.journal_refused));
     }
     if s.outcome_unknown > 0 {
         parts.push(format!("자리 {}곳은 다시 떴는지, 하던 일을 이으라는 글이 들어갔는지 확인하지 못했습니다 — 그 창을 보고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요. 떠 있는데 가만히 있으면 그 창에 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.outcome_unknown));
@@ -10401,8 +10401,9 @@ mod tests {
         let out = format!("{old} · journal refused 2 · outcome unknown 0");
         let refused = parse_restore_summary(&out);
         let note = restore_note("본부", refused);
-        assert!(note.contains("2곳") && note.contains("0바이트") && note.contains("다시 시도") && note.contains("이어서 해 주세요"), "{note}");
-        assert!(!note.contains("5분") && !note.contains("확인되지 않은 자리"));
+        assert!(note.contains("2곳") && note.contains("입력이 거절") && note.contains("다시 시도") && note.contains("이어서 해 주세요"), "{note}");
+        // 1.1.28(TICKET=cysr-1128-smalls2-1226 · O6): 기동 글은 들어가고 Return 만 거절된 창도 이 수에 든다. 그 창은 5분 동안 다시 복원해도 건너뛴다.
+        assert!(note.contains("5분 뒤 ↻ 재시작") && !note.contains("0바이트") && !note.contains("확인되지 않은 자리"), "{note}");
         assert!(restore_should_retry(false, refused));
         assert_eq!(dept_restore_lease_note("부서", false, refused), Some(note.replacen("본부", "부서", 1)));
         let (_, missing) = restore_merge_retry(refused, (false, None));
@@ -10418,7 +10419,7 @@ mod tests {
         let mixed = parse_restore_summary(&out.replace("unknown 0", "unknown 1").replace("보류 0", "보류 1"));
         let note = restore_note("부서", mixed);
         assert!(note.contains("2곳") && note.contains("5분") && note.contains("확인을 한 번"), "{note}");
-        assert!(!restore_note("본부", parse_restore_summary(old)).contains("0바이트"));
+        assert!(!restore_note("본부", parse_restore_summary(old)).contains("입력이 거절"));
     }
 
     // ── TICKET=v113-restore 복원 정직 알림 ──

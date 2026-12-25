@@ -4992,13 +4992,18 @@ fn unplaced_line(unplaced: &[(String, &'static str)], retry: &str) -> Option<Str
     })
 }
 
-/// 덮지 않고 미룬 파일 안내 한 줄(없음 = None). `retry` = 언제 다시 하는가.
-fn deferred_line(deferred: &[(String, &'static str)], retry: &str) -> Option<String> {
+/// 덮지 않고 미룬 파일 안내 한 줄(없음 = None). `retry` = 언제 다시 하는가. `force` 로 하던 것은 다시 켜기만 하면 고친 채로 남을 수 있다.
+fn deferred_line(deferred: &[(String, &'static str)], retry: &str, force: bool) -> Option<String> {
+    let next = if force {
+        "까닭을 푼 뒤 `cys init-pack --force` 를 다시 해 주세요(다시 켜기만 하면 고친 그대로 둘 수 있습니다).".to_string()
+    } else {
+        format!("까닭이 풀리면 {retry} 다시 합니다.")
+    };
     let list: Vec<String> = deferred.iter().map(|(rel, why)| format!("{rel}({why})")).collect();
     (!list.is_empty()).then(|| {
         format!(
             "[init-pack] 덮지 않고 미룬 파일 {}건 — 지금 내용을 먼저 보관하지 못해 새 판으로 바꾸지 않았습니다(파일은 그대로): {}\n\
-             \x20 까닭이 풀리면 {retry} 다시 합니다.",
+             \x20 {next}",
             list.len(),
             list.join(", ")
         )
@@ -6165,7 +6170,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         );
     }
     let retry = if transactional { "다음 팩 업데이트에서" } else { "다음에 켤 때" };
-    for l in [deferred_line(&deferred, retry), unplaced_line(&unplaced, retry)].into_iter().flatten() {
+    for l in [deferred_line(&deferred, retry, force), unplaced_line(&unplaced, retry)].into_iter().flatten() {
         println!("{l}");
     }
     // ★D1(1.1.5 6차): 갱신 레인 가시화 — "내 파일이 바뀌었나"를 같은 실행의 출력으로 답한다.
@@ -11760,13 +11765,16 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let l = kept_custom_line(&lost, "").unwrap();
         assert!(l.contains("보안 파일 1건") && l.contains("trusted-keys.json") && l.contains(".user 보존 1건") && !l.contains("지워지지 않았습니다"), "{l}");
         assert!(kept_custom_line(&mk(serde_json::json!({"q": {"kind": "quarantined"}})), "").is_none(), "미룬 것은 보존으로 세지 않는다");
-        assert!(deferred_line(&[], "다음에 켤 때").is_none());
+        assert!(deferred_line(&[], "다음에 켤 때", false).is_none());
         let why = backup_fail_why(&std::io::Error::from(std::io::ErrorKind::StorageFull));
         #[cfg(unix)]
         assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(libc::ENOSPC)), why);
         #[cfg(windows)]
         assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(112)), why); // ERROR_DISK_FULL
-        let d = deferred_line(&[("x.md".into(), why)], "다음에 켤 때").unwrap();
+        // ★read-1225 2: `--force` 로 미룬 것은 다시 켜기만 해서는 「고친 채 둠」 이 된다 — 다시 한다고 말하지 않는다.
+        let f = deferred_line(&[("x.md".into(), why)], "다음에 켤 때", true).unwrap();
+        assert!(f.contains("cys init-pack --force") && !f.contains("다음에 켤 때 다시 합니다"), "{f}");
+        let d = deferred_line(&[("x.md".into(), why)], "다음에 켤 때", false).unwrap();
         assert!(d.contains("미룬 파일 1건") && d.contains("x.md(디스크가 꽉 참)") && d.contains("다음에 켤 때 다시 합니다"), "{d}");
     }
 

@@ -7579,9 +7579,12 @@ class Preflight:
         conflicted = sorted(r + (" (at-rest)" if v.get("state") == "at-rest" else "")
                             for r, v in pending.items()
                             if isinstance(v, dict) and v.get("kind") == "conflicted")
+        # 읽을 수 있는데 고친 내용을 먼저 보관하지 못해 미룬 것(user-backup-failed)은 「판독 불가」 와 까닭도 할 일도 다르다.
+        deferred = sorted("%s(%s)" % (r, v.get("why") or "쓰기 실패") for r, v in pending.items()
+                          if isinstance(v, dict) and v.get("kind") == "quarantined" and v.get("reason") == "user-backup-failed")
         quarantined = sorted(r for r, v in pending.items()
-                             if isinstance(v, dict) and v.get("kind") == "quarantined")
-        if not healed and not newp and not conflicted and not quarantined:
+                             if isinstance(v, dict) and v.get("kind") == "quarantined" and v.get("reason") != "user-backup-failed")
+        if not healed and not newp and not conflicted and not quarantined and not deferred:
             self.add(cid, PASS, "병합 대기 0건")
             return
         parts = []
@@ -7601,6 +7604,11 @@ class Preflight:
             parts.append("★격리(quarantined) %d건 — 판독 불가 + 백업 실패로 손대지 않음(파일 그대로 · UTF-8 회복 후 재스윕): %s%s"
                          % (len(quarantined), ", ".join(quarantined[:8]),
                             " 외 %d건" % (len(quarantined) - 8) if len(quarantined) > 8 else ""))
+        if deferred:
+            parts.append("★미룸 %d건 — 고친 내용을 먼저 보관하지 못해 덮지 않음(파일 그대로 · 까닭을 푼 뒤 cys 를 다시 켜면 다시 함 · "
+                         "--force 로 하던 것이면 cys init-pack --force): %s%s"
+                         % (len(deferred), ", ".join(deferred[:8]),
+                            " 외 %d건" % (len(deferred) - 8) if len(deferred) > 8 else ""))
         # ★T4: at-rest kind(kept-drift·merged) 정보 병기 — WARN 발동 시 상세에만(판정 집합 불변).
         atrest_kd = sum(1 for v in pending.values()
                         if isinstance(v, dict) and v.get("kind") == "kept-drift")

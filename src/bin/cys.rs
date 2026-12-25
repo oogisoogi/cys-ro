@@ -32633,7 +32633,7 @@ fn run_pack_merge(
                     }
                 }
                 "quarantined" if e["reason"].as_str() == Some("user-backup-failed") => println!(
-                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — 까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack)",
+                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — 까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack · --force 로 하던 것이면 cys init-pack --force)",
                     e["why"].as_str().unwrap_or("쓰기 실패")
                 ),
                 "quarantined" => println!(
@@ -33037,7 +33037,7 @@ fn run_pack_merge(
         }
         "quarantined" if entry["reason"].as_str() == Some("user-backup-failed") => {
             eprintln!(
-                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — 까닭을 푼 뒤 cys 를 다시 켜거나 cys init-pack",
+                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — 까닭을 푼 뒤 cys 를 다시 켜거나 cys init-pack(--force 로 하던 것이면 cys init-pack --force)",
                 entry["why"].as_str().unwrap_or("쓰기 실패")
             );
             1

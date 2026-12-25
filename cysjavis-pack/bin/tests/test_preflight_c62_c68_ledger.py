@@ -111,6 +111,15 @@ class TestC62(Base):
         self.assertEqual(st, WARN, "at-rest conflicted 도 판정 집합 유지: %s" % detail)
         self.assertIn("hooks/y.sh (at-rest)", detail)
 
+    def test_deferred_readable_file_says_its_own_reason(self):
+        """cysr-1127-read-1225 5: 읽을 수 있는데 보관을 못 해 미룬 파일은 「판독 불가 · UTF-8」 이 아니다."""
+        self.ledger({"bin/m.py": {"kind": "quarantined", "reason": "user-backup-failed", "why": "디스크가 꽉 참"}})
+        status, detail = self.check("c62_pack_heal_ledger", "C62")
+        self.assertEqual(status, WARN)
+        self.assertIn("bin/m.py(디스크가 꽉 참)", detail)
+        self.assertNotIn("UTF-8", detail)
+        self.assertNotIn("판독 불가", detail)
+
     def test_quarantined_warns(self):
         """신설 판정 ②: quarantined → WARN + 무접촉 보존 안내."""
         self.ledger({"bin/q.py": {"kind": "quarantined", "reason": "backup-failed"}})

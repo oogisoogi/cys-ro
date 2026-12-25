@@ -9176,7 +9176,8 @@ fn schedule_file_transaction(
         folded
     };
     let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    cys::atomic_write_bytes(path, body.as_bytes())
+    // ★1.1.27(TICKET=cysr-1127-schedule-write-1225): 내려쓰기 없는 `atomic_write_bytes` → 끝까지 내려쓴 뒤 이름을 바꾸는 `write_atomic`.
+    cys::pack::write_atomic(path, body.as_bytes())
         .map_err(|e| format!("{} 쓰기 실패: {e}", path.display()))?;
     Ok(folded)
 }
@@ -36172,7 +36173,17 @@ mod tests {
         let dir_lock = tx.find("acquire_schedule_lock(").expect("원작자 잠금");
         let lock = tx.find("cys::pack::acquire_settings_lock(path)").expect("우리 공유 락");
         let read = tx.find("read_schedule_for_update(path)?").expect("우리 판독");
-        let write = tx.find("cys::atomic_write_bytes(path, body.as_bytes())").expect("원자 쓰기");
+        let write = tx.find("cys::pack::write_atomic(path, body.as_bytes())").expect("원자 쓰기 — 끝까지 내려쓰는 것(1.1.27)");
+        // 같은 파일을 적는 다른 자리도 내려쓴 뒤에 이름을 바꾼다: 데몬(schedule.rs) · 팩 점검의 두 수리.
+        let d = include_str!("cysd/schedule.rs");
+        let d = &d[d.find("\nfn write_schedule_atomic(").unwrap()..];
+        assert!(d[..d.find("\n}\n").unwrap()].contains("cys::pack::write_atomic(path, body.as_bytes())"), "데몬 쓰기");
+        let py = include_str!("../../cysjavis-pack/bin/javis_preflight.py");
+        for (from, body, swap) in [("def _strip_bom_bytes(", "f.write(raw[3:])", "os.replace(tmp, path)"), ("def _report_schedule(", "json.dump(data, f,", "\"replace_with_retry\", os.replace)(tmp, p)")] {
+            let f = &py[py.find(from).unwrap()..];
+            let (w, s, r) = (f.find(body).unwrap(), f.find("os.fsync(f.fileno())").expect("팩 내려쓰기"), f.find(swap).unwrap());
+            assert!(w < s && s < r, "{from}: 쓰기 → 내려쓰기 → 이름 바꾸기");
+        }
         assert!(dir_lock < lock && lock < read && read < write, "락 → 판독 → 원자 쓰기 순서");
     }
 
@@ -56980,8 +56991,8 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(!rs.contains("std::fs::write("), "CLI 스케줄 저장이 비원자 직접 쓰기로 되돌아갔다(C10 회귀)");
         assert_eq!(rs.matches("schedule_file_transaction(&path, |arr| {").count(), 2, "add·remove 둘 다 트랜잭션을 지나야 한다");
         assert!(
-            refl_fn_body(src, "schedule_file_transaction").contains("cys::atomic_write_bytes(path, body.as_bytes())"),
-            "트랜잭션이 원자 쓰기를 쓰지 않는다"
+            refl_fn_body(src, "schedule_file_transaction").contains("cys::pack::write_atomic(path, body.as_bytes())"),
+            "트랜잭션이 원자 쓰기(끝까지 내려쓴 뒤 이름 바꾸기 · 1.1.27)를 쓰지 않는다"
         );
         // ★(통합 2026-09-10) C10(CLI)·A11(데몬)이 **각자** 같은 이름의 디렉터리 잠금을 착지시켰다.
         //   이름이 같아도 **부패 문턱이 갈리면 상호 배제가 무너진다**: 데몬이 30s 를 넘긴 살아 있는

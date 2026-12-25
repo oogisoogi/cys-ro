@@ -3338,6 +3338,8 @@ class Preflight:
         try:
             with open(tmp, "wb") as f:
                 f.write(raw[3:])
+                f.flush()
+                os.fsync(f.fileno())   # 이름을 바꾸기 앞에(1.1.27) — 꺼져도 반쪽 예약·권한 파일이 안 남게
             shutil.copymode(path, tmp)
             if compare:
                 # 윈 바이트 잠금 기구가 없으면 일시 거부 뒤에도 매번 원본을 대조한다.
@@ -4480,6 +4482,8 @@ class Preflight:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())   # 이름을 바꾸기 앞에(1.1.27) — 꺼져도 반쪽 예약 파일이 안 남게
                 shutil.copymode(p, tmp)
                 try:
                     getattr(_lock, "replace_with_retry", os.replace)(tmp, p)

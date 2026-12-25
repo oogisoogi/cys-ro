@@ -602,38 +602,16 @@ fn canonicalize_schedule_file(path: &std::path::Path, root: &mut serde_json::Val
     true
 }
 
-/// schedule.json 원자 치환(tmp+rename) — 핫리로드 torn read 회피. 반환: 성공했는가.
+/// schedule.json 원자 치환 — 핫리로드 torn read 회피. 반환: 성공했는가.
 ///
-/// ★(성찰 A11) tmp 이름은 **pid + nonce** 다. 종전의 고정 `schedule.json.tmp` 는 데몬의 세
-/// writer(`ensure_builtin_jobs` · 틱 핫리로드 정규화 · `remove_job_from_file`)와 CLI
-/// (`cys schedule add/rm`)가 **같은 이름**을 나눠 써, A 의 `rename` 이 B 가 반쯤 쓴 파일을
-/// `schedule.json` 자리에 놓을 수 있었다(부분 JSON → 손상 격리 → 빈 스케줄 → 전 builtin 침묵).
-/// 이름 분리는 torn 파일을 막고, **쓰기 순서**는 [`ScheduleFileLock`] 이 직렬화한다.
+/// ★(성찰 A11) 임시 이름은 **쓰기마다 다르다**(`write_atomic` 의 `tmp_path_for`). 종전의 고정 `schedule.json.tmp` 는 데몬의 세
+/// writer(`ensure_builtin_jobs` · 틱 핫리로드 정규화 · `remove_job_from_file`)와 CLI(`cys schedule add/rm`)가 **같은 이름**을
+/// 나눠 써, A 의 `rename` 이 B 가 반쯤 쓴 파일을 `schedule.json` 자리에 놓을 수 있었다(부분 JSON → 손상 격리 → 빈 스케줄).
+/// **쓰기 순서**는 [`ScheduleFileLock`] 이 직렬화한다.
+/// ★1.1.27(TICKET=cysr-1127-schedule-write-1225): 본문을 디스크에 끝까지 내려쓴 **뒤에** 이름을 바꾼다 — 종전엔 내려쓰기가 없어 전기가
+/// 나가면 이름만 남고 본문이 반쪽일 수 있었다(사용자의 잡이 든 파일).
 fn write_schedule_atomic(path: &std::path::Path, root: &serde_json::Value) -> bool {
-    let Ok(body) = serde_json::to_string_pretty(root) else {
-        return false;
-    };
-    let tmp = schedule_tmp_path(path);
-    if std::fs::write(&tmp, body).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
-}
-
-/// writer 별로 다른 임시 파일 — `schedule.json.<pid>.<nonce>.tmp`(같은 디렉터리 = 같은 볼륨 → rename 원자).
-fn schedule_tmp_path(path: &std::path::Path) -> PathBuf {
-    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "schedule.json".into());
-    path.with_file_name(format!("{name}.{}.{n}.tmp", std::process::id()))
+    serde_json::to_string_pretty(root).is_ok_and(|body| cys::pack::write_atomic(path, body.as_bytes()).is_ok())
 }
 
 /// ★(성찰 A11) **schedule.json writer 잠금** — 디렉터리 잠금(`schedule.json.lock` 을 `create_dir`).
@@ -646,8 +624,8 @@ fn schedule_tmp_path(path: &std::path::Path) -> PathBuf {
 ///
 /// 같은 프로토콜을 CLI(`cys.rs` 의 `schedule add/rm` 저장 — cli-boot C10)가 쓴다: 잠금 =
 /// `<schedule.json>.lock` 디렉터리 · 획득 = `create_dir` · 대기 ≤ [`SCHEDULE_LOCK_WAIT_MS`](10ms 간격) ·
-/// mtime [`SCHEDULE_LOCK_STALE_SECS`] 초과 잠금은 깨도 된다 · tmp = `<schedule.json>.<pid>.<nonce>.tmp`
-/// + rename · 해제 = `remove_dir`.
+/// mtime [`SCHEDULE_LOCK_STALE_SECS`] 초과 잠금은 깨도 된다 · 쓰기 = 쓰기마다 다른 임시 이름에
+/// 끝까지 내려쓴 뒤 rename · 해제 = `remove_dir`.
 ///
 /// ★(통합 2026-09-10) 두 레인(A11 데몬 · C10 CLI)이 이 잠금을 **각자** 착지시켰고 값이 갈려
 /// 있었다(데몬 2,000ms/30s · CLI 3,000ms/60s). 부패 문턱이 갈리면 상호 배제가 무너진다 —

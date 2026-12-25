@@ -4611,6 +4611,65 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, None)
 }
 
+/// ★1.1.27(TICKET=cysr-1127-firstboot-1225 · DESIGN.md §2 안 1): 내려쓰기의 기다림. 새 집의 첫 응답 11초 가운데 10초가 팩 파일마다
+/// 하나씩 하는 F_FULLFSYNC 였다. **쓰는 차례는 두 갈래가 같고** 기다리는 방식만 다르다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+    /// 디스크에 닿을 때까지 기다린다(기본 — 표지 · 사용자 소유 · 보관본 · 팩 밖 · `pack-update` 는 늘 이것).
+    Full,
+    /// 차례만 지킨다: 맥 F_BARRIERFSYNC — 여기까지 내려쓴 것이 이 뒤에 시작한 어떤 쓰기보다 먼저 남는다(fcntl(2)). 뒤따르는 표지의
+    /// F_FULLFSYNC 가 앞의 것을 모두 확정한다. 맥이 아니거나 그 호출이 실패하면 `Full` 과 같다.
+    Ordered,
+}
+
+/// 부트 · `init-pack` · `pack-downgrade` · `--merge-after` 가 쓰는 갈래. 되돌리는 손잡이 = 환경 변수 `CYS_PACK_SYNC=full`.
+fn pack_install_flush() -> Flush {
+    match std::env::var("CYS_PACK_SYNC") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("full") => Flush::Full,
+        _ => Flush::Ordered,
+    }
+}
+
+// 시험 전용: 어느 쓰기가 어떤 기다림을 **부탁했나**(놓일 이름 · 폴더인가 · 갈래) · 차례만 지키기를 실패시킬 자리(본문 · 폴더).
+#[cfg(test)]
+thread_local! {
+    static FLUSH_LOG: std::cell::RefCell<Vec<(PathBuf, bool, Flush)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FLUSH_FAIL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// 본문을 내려쓰는 **그 순간**의 권한(놓일 이름 · mode) — 권한이 본문과 함께 담기는지 본다.
+    static FLUSH_MODE: std::cell::RefCell<Vec<(PathBuf, Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FLUSH_FULL_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `f` 를 내려쓴다. `path` · `is_dir` 는 시험 기록용(놓일 이름).
+fn flush_handle(f: &std::fs::File, how: Flush, path: &Path, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    let fail = {
+        FLUSH_LOG.with(|l| l.borrow_mut().push((path.to_path_buf(), is_dir, how)));
+        if !is_dir {
+            FLUSH_MODE.with(|l| l.borrow_mut().push((path.to_path_buf(), f.metadata().ok().and_then(|m| file_mode_of(&m)))));
+        }
+        let (body, dir) = FLUSH_FAIL.with(|c| c.get());
+        if is_dir { dir } else { body }
+    };
+    #[cfg(not(test))]
+    let fail = {
+        let _ = (path, is_dir);
+        false
+    };
+    #[cfg(target_os = "macos")]
+    if how == Flush::Ordered && !fail {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: 살아 있는 설명자에 대한 fcntl — 셋째 인자는 쓰이지 않는다.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC, 0) } != -1 {
+            return Ok(());
+        }
+    }
+    let _ = (how, fail);
+    #[cfg(test)]
+    FLUSH_FULL_DONE.with(|c| c.set(c.get() + 1));
+    f.sync_all()
+}
+
 /// [`write_atomic`] 의 **퍼미션 보존판**. `mode=None` 이면 종전과 완전히 같다(위임 관계라
 /// 사본이 아니다 — 이 저장소가 반복해서 맞은 것이 사본 드리프트다).
 ///
@@ -4618,6 +4677,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `.claude.json` 은 실측 0600 이라, 시드가 그것을 0644 로 넓히면 안 된다. 되돌려 chmod 하는
 /// 방식은 넓은 창이 잠깐 열리므로, **처음부터** 목표 mode 로 만든다.
 pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    write_atomic_flush(path, bytes, mode, Flush::Full)
+}
+
+/// [`write_atomic_mode`] 본체 — 기다림을 고른다. 차례(본문 내려쓰기 → 이름 바꾸기 → 폴더 내려쓰기)는 갈래와 무관하게 같다.
+fn write_atomic_flush(path: &Path, bytes: &[u8], mode: Option<u32>, how: Flush) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
@@ -4663,7 +4727,7 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
     };
     let res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
-        f.sync_all()?; // 파일 본문 fsync (rename 전)
+        flush_handle(&f, how, path, false)?; // 파일 본문 fsync (rename 전)
         // ★1.1.16(U03 · WJ1 · codex 4R): 팩 적용 중이면 최종 이름을 바꾸기(rename) **직전** 배치 기록에 이 바이트의 해시 + 놓일 실제 권한
         //   (임시 파일의 권한 = rename 뒤 그 이름의 권한)을 한 줄로 확정한다(그 밖 = 무동작 · 실패 = 바꾸지 않음).
         let placed_mode = f.metadata().ok().and_then(|m| file_mode_of(&m));
@@ -4676,7 +4740,7 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
         Ok(()) => {
             // 디렉터리 엔트리 영속화 — best-effort(실패 무시).
             if let Ok(d) = std::fs::File::open(parent) {
-                let _ = d.sync_all();
+                let _ = flush_handle(&d, how, path, true);
             }
             Ok(())
         }
@@ -4774,14 +4838,14 @@ fn create_tmp_with_mode(tmp: &Path, _mode: Option<u32>) -> std::io::Result<std::
 /// 않아 조상이 사용자가 fork 한 시점의 vendor 본으로 남는다(3-way 정확성의 핵심).
 /// ★T3(D8): 본문은 ensure_pristine_checked 로 승격 이관 — 이 래퍼가 기존 호출 2곳(Keep adopt·
 /// 공용 write)과 KeepDrift 백필의 best-effort 계약을 자구 그대로 보존한다.
-fn ensure_pristine(dir: &Path, rel: &str, content: &str) {
-    let _ = ensure_pristine_checked(dir, rel, content);
+fn ensure_pristine(dir: &Path, rel: &str, content: &str, how: Flush) {
+    let _ = ensure_pristine_checked(dir, rel, content, how);
 }
 
 /// ★T3(D8): ensure_pristine 의 검증형 — 동일 본문·에러 승격. 소비자는 Merge3 성공 경로(④)
 /// 하나다: pristine 전진 실패는 다음 릴리스의 base 소실이므로 침묵 불가 — 실패 시 ④를 중단하고
 /// healed 폴백으로 강등한다(손실 0 · v2 §4).
-fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str) -> Result<(), String> {
+fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str, how: Flush) -> Result<(), String> {
     let p = dir.join(PRISTINE_DIR).join(rel);
     if std::fs::read_to_string(&p).ok().as_deref() == Some(content) {
         return Ok(());
@@ -4790,7 +4854,7 @@ fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str) -> Result<(), S
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("pristine 디렉터리 생성 실패 {}: {e}", parent.display()))?;
     }
-    write_atomic(&p, content.as_bytes())
+    write_atomic_flush(&p, content.as_bytes(), None, how)
         .map_err(|e| format!("pristine 기록 실패 {}: {e}", p.display()))
 }
 
@@ -5498,6 +5562,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     }
     let mut written = 0;
     let mut kept = 0;
+    // ★1.1.27(TICKET=cysr-1127-firstboot-1225): 시스템 파일 본문과 `.pristine` 만 이 갈래로 쓴다 — 나머지 쓰기는 모두 `Flush::Full`.
+    let flush = if transactional { Flush::Full } else { pack_install_flush() };
     // ★커스터마이즈 절충 원장(②): .new/.user 병치·pristine 미러·병합 대기 기록.
     // 판정 자체는 decide_file_action(순수 — ★B2 user-owned 영구 보존 · system 은 L0-L4 판정표
     // (v2 §3) · 비수정 자동 갱신)에 위임하고, 여기는 부수효과만 수행한다.
@@ -5617,7 +5683,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                         advance_pre_ceo(&dir, manifest.get(rel), vendor_embed); // 목록을 올리기 앞에 — 뒤면 견줄 옛 기준이 없다
                     }
                     manifest.insert(rel.to_string(), content_hash(record));
-                    ensure_pristine(&dir, rel, record);
+                    ensure_pristine(&dir, rel, record, flush);
                     // ★T3(D6) 원장 수명 — disk==embed 재일치 합류점: kept-drift·quarantined 는
                     // 제거(new-pending 청소 동형 — 방치 시 유령 계상 영구화 실측), merged·conflicted
                     // 는 보존하되 state:"at-rest" 만 갱신(capture·base_side 계보 가치 — v2 §4).
@@ -5690,7 +5756,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 // 등식이 embed==마지막 적용 vendor 임을 바이트 수준으로 증명하므로 안전(다음
                 // 릴리스 L3 base 재료 — pristine 부재 레거시 코호트의 병합 진입로).
                 if !dir.join(PRISTINE_DIR).join(rel).exists() {
-                    ensure_pristine(&dir, rel, content);
+                    ensure_pristine(&dir, rel, content, Flush::Full); // L2 백필
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -5772,7 +5838,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                         }
                         write_atomic(&path, merged.as_bytes())
                             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-                        match ensure_pristine_checked(&dir, rel, content) {
+                        match ensure_pristine_checked(&dir, rel, content, Flush::Full) {
                             Ok(()) => {
                                 manifest.insert(rel.to_string(), content_hash(content));
                                 if pending
@@ -5984,7 +6050,12 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         if write_override.is_some() && disk.as_deref() == Some(out) {
             kept += 1; // 병합할 것이 없어도 아래 vendor 기준과 병합 원장은 전진한다.
         } else {
-            write_atomic(&path, out.as_bytes())
+            // 사용자 소유 · 처음만 심는 파일은 반쪽이 되면 다시 덮지 않아 굳으므로 끝까지 기다린다.
+            let how = if ownership_scoped(rel, scope) == Ownership::System { flush } else { Flush::Full };
+            // 실행 권한은 임시 파일을 만들 때부터 준다 → 본문 내려쓰기에 함께 담겨, 끝 표지가 보이면 권한도 있다(종전엔 표지 뒤의 토막만
+            //   줘서 그 사이에 끊기면 0644 로 굳었다). 다시 안 쓴 파일은 종전대로 아래 토막이 준다. `pack-update` 는 제 차례 그대로.
+            let mode = (!transactional && out.starts_with("#!")).then_some(0o755);
+            write_atomic_flush(&path, out.as_bytes(), mode, how)
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             written += 1;
         }
@@ -5995,7 +6066,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         //   강등 백업이 전진하고 그 뒤로는 영원히 낡는다. seed_override(부서 soul) 의 '치환 content
         //   일관 흐름' 규약은 그대로다 — 여기 예외는 파생 치환이 걸린 이 한 파일뿐이다.
         manifest.insert(rel.to_string(), content_hash(record));
-        ensure_pristine(&dir, rel, record);
+        ensure_pristine(&dir, rel, record, flush);
         // ★v116-ceo-directive-hold(ⓑ⁺): 승격 사본을 신판 CEO 로 바꿨으면 ①영수증을 새 사본 해시로 전진
         //   (옛 해시로 남으면 C03 영수증 판정·다음 구제 근거가 흔들린다 — 대조군 실측: 영수증 4d29 · MASTER
         //   9f4e) ②옛 사이드카가 남긴 표준 MASTER 사본은 원장에 new-pending 항목이 없어도 정리한다.
@@ -6151,22 +6222,23 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     // `.pack-version` checked 먼저(실패 = loud + state 미갱신 = 불일치 미생성) → 성공 후에만
     // `.pack-state.json` 동기(존재 시 {free, target, 0} — v4 자체 발견: 오탐 동결 차단).
     if !transactional {
-        // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 미룬 파일이 있으면 어긋난 지문을 판 표지보다 **먼저** 놓는다 — 그래야 판 표지가 보이는
-        //   어느 순간에도 부트 관문이 닫히지 않는다. 그 지문을 못 놓으면 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
+        // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게.
+        // ★1.1.27(TICKET=cysr-1127-firstboot-1225 · master#48e314d2 결정 1): 지문을 판 표지보다 **늘 먼저** 놓는다 — 판 표지가 정말 끝이다.
+        //   종전 차례(판 → 지문)는 그 사이에 끊기면 지문이 영영 안 생겼다(지문 부재 = 이 판으로 받음). 지문(새)+판(옛) = 다시 풀 뿐이다.
+        // ★userkeep: 미룬 파일이 있으면 어긋난 지문을 놓아 부트 관문이 닫히지 않게 한다.
         let hash = pack_items_sha256(&items);
-        let mark = if deferred.is_empty() {
-            Ok(())
-        } else {
-            write_atomic(&dir.join(PACK_EMBED_HASH_FILE), format!("{EMBED_HASH_DEFERRED}{hash}").as_bytes())
+        let mark = if deferred.is_empty() { hash } else { format!("{EMBED_HASH_DEFERRED}{hash}") };
+        let marked = match write_atomic(&dir.join(PACK_EMBED_HASH_FILE), mark.as_bytes()) {
+            // 미룬 것이 있는데 그 표시를 못 놓음 → 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
+            Err(e) if !deferred.is_empty() => Err(e),
+            Err(e) => {
+                eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         };
-        match mark.and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
+        match marked.and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
             Ok(()) => {
-                // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게(best-effort · 실패 = 지문 부재 = 종전 동작).
-                if !deferred.is_empty() {
-                    // 위에서 이미 놓음
-                } else if let Err(e) = write_atomic(&dir.join(PACK_EMBED_HASH_FILE), hash.as_bytes()) {
-                    eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
-                }
                 if let PackStateRead::Valid(mut st) = read_pack_state(&dir) {
                     if st.channel == "free" && st.base_version != target_version {
                         st.base_version = target_version.to_string();
@@ -13808,6 +13880,173 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let src = include_str!("pack.rs");
         let at = src.find("pub fn write_atomic_mode(").unwrap();
         assert!(src[at..at + 6000].contains("file_replace_with_retry(&tmp, path, cfg!(windows)"));
+    }
+
+    /// 시험용: `f` 동안 부탁한 내려쓰기 기록(놓일 이름 · 폴더인가 · 갈래).
+    fn flush_log_of(f: impl FnOnce()) -> Vec<(PathBuf, bool, Flush)> {
+        FLUSH_LOG.with(|l| l.borrow_mut().clear());
+        f();
+        FLUSH_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-firstboot-1225 · DESIGN §7-3): 길마다 어느 쓰기가 어떤 기다림으로 가는가.
+    /// 차례만 = 비트랜잭션 설치의 시스템 본문과 `.pristine` **뿐** · 표지 셋 · 사용자 소유 · 처음만 심는 것 · 보관본(`.user`·`.bak`·`.new`·`.base`) ·
+    /// 합치기 · L2 백필은 끝까지 · `transactional`(pack-update)은 모두 끝까지. 새면 붉다.
+    #[test]
+    fn flush_kind_by_route_and_file_class() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let _knob = EnvGuard::remove("CYS_PACK_SYNC");
+        let sys = ["README.md", "bin/run.sh", "skills/heal/SKILL.md", "skills/upd/SKILL.md"];
+        let full_only = ["soul.md", "memory/MEMORY.md", "skills/merge/SKILL.md", "skills/drift/SKILL.md"];
+        let items = [
+            ("README.md", "new\n"), ("bin/run.sh", "#!/bin/sh\necho 2\n"), ("directives/WORKER_DIRECTIVE.md", "dir-new\n"), ("memory/MEMORY.md", "seed\n"),
+            ("schedule.json", "{\"jobs\":[{\"id\":\"v\"}]}"), ("skills/drift/SKILL.md", "same\n"), ("skills/heal/SKILL.md", "heal-new\n"),
+            ("skills/merge/SKILL.md", "head-new\nbody\n"), ("skills/upd/SKILL.md", "upd-new\n"), ("soul.md", "soul-new\n"),
+        ];
+        for route in ["install", "knob", "transactional"] {
+            let base = std::env::temp_dir().join(format!("cys-flush-{route}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pd = base.join("pack");
+            let _env = set_pack_env(&pd, base.join("claude"));
+            let _cap = EnvGuard::remove("CYS_PACK_CAPTURES_DIR");
+            let put = |rel: &str, body: &str| {
+                std::fs::create_dir_all(pd.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(pd.join(rel), body).unwrap();
+            };
+            put("skills/heal/SKILL.md", "내가 고침\n"); // 목록에 없음 → 치유 + .user
+            put("skills/upd/SKILL.md", "upd-old\n"); // 안 고침 → 그냥 갱신
+            put("skills/drift/SKILL.md", "same\n내 줄\n"); // 새 판이 안 바뀜 → 그대로 둠(L2 · pristine 백필)
+            put("skills/merge/SKILL.md", "head-old\nbody\n내 줄\n"); // 셋 합치기
+            put(".pristine/skills/merge/SKILL.md", "head-old\nbody\n");
+            put("directives/WORKER_DIRECTIVE.md", "dir-old\n"); // 안 고친 사용자 소유 → .bak 뒤 갱신
+            put("schedule.json", "{\"jobs\":[{\"id\":\"mine\"}]}"); // 항목 병합 → .bak
+            put(
+                INSTALL_MANIFEST,
+                &serde_json::json!({
+                    "skills/upd/SKILL.md": content_hash("upd-old\n"), "skills/drift/SKILL.md": content_hash("same\n"),
+                    "skills/merge/SKILL.md": content_hash("head-old\nbody\n"), "directives/WORKER_DIRECTIVE.md": content_hash("dir-old\n"),
+                    "schedule.json": content_hash("{}")
+                })
+                .to_string(),
+            );
+            let _k = (route == "knob").then(|| EnvGuard::set("CYS_PACK_SYNC", "Full"));
+            let log = flush_log_of(|| {
+                install_from_iter(items, false, "1.1.0", route == "transactional", None).unwrap();
+            });
+            assert_eq!(std::fs::read_to_string(pd.join("skills/merge/SKILL.md")).unwrap(), "head-new\nbody\n내 줄\n", "{route}: 합치기 길을 탔다");
+            let rel_of = |p: &Path| pack_rel_of(&pd, p);
+            let ordered: std::collections::BTreeSet<String> =
+                log.iter().filter(|(_, _, h)| *h == Flush::Ordered).filter_map(|(p, _, _)| rel_of(p)).collect();
+            let want: std::collections::BTreeSet<String> = if route == "install" {
+                // 시스템 본문 넷 + 공용 길이 쓴 모든 파일의 .pristine
+                sys.iter().map(|r| r.to_string()).chain(
+                    ["README.md", "bin/run.sh", "directives/WORKER_DIRECTIVE.md", "memory/MEMORY.md", "schedule.json", "skills/heal/SKILL.md", "skills/upd/SKILL.md", "soul.md"]
+                        .iter().map(|r| format!(".pristine/{r}"))).collect()
+            } else {
+                Default::default()
+            };
+            assert_eq!(ordered, want, "{route}: 차례만 지키는 쓰기의 전수");
+            let fulls: std::collections::BTreeSet<String> =
+                log.iter().filter(|(_, _, h)| *h == Flush::Full).filter_map(|(p, _, _)| rel_of(p)).collect();
+            for r in full_only.iter().map(|r| r.to_string()).chain(
+                [INSTALL_MANIFEST, "schedule.json", "schedule.json.bak-1.1.0", "directives/WORKER_DIRECTIVE.md", "directives/WORKER_DIRECTIVE.md.bak-1.1.0",
+                 "skills/heal/SKILL.md.user", ".pristine/skills/merge/SKILL.md", ".pristine/skills/drift/SKILL.md"].iter().map(|r| r.to_string()))
+            {
+                if r != "skills/drift/SKILL.md" { // 그대로 둔 파일은 쓰기 자체가 없다
+                    assert!(fulls.contains(&r), "{route}: {r} 은 끝까지여야 한다: {fulls:?}");
+                }
+            }
+            if route != "transactional" {
+                let marks: Vec<String> = log.iter().filter(|(_, d, _)| !d).filter_map(|(p, _, _)| rel_of(p)).filter(|r| [INSTALL_MANIFEST, PACK_EMBED_HASH_FILE, PACK_VERSION_FILE].contains(&r.as_str())).collect();
+                assert_eq!(marks, [INSTALL_MANIFEST, PACK_EMBED_HASH_FILE, PACK_VERSION_FILE], "{route}: 표지 차례 = 목록 → 지문 → 판");
+                let last_ordered = log.iter().rposition(|(_, _, h)| *h == Flush::Ordered).unwrap_or(0);
+                let manifest_at = log.iter().position(|(p, _, _)| rel_of(p).as_deref() == Some(INSTALL_MANIFEST)).unwrap();
+                assert!(last_ordered < manifest_at, "{route}: 차례만 지킨 쓰기는 모두 목록의 끝까지 내려쓰기 앞");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// ★1.1.27: `cys init-pack`(임시 자리에 풀고 폴더를 바꿈)도 같은 갈래 — 실물 팩으로. 표지와 사용자 소유는 끝까지.
+    #[test]
+    fn flush_kind_init_pack_route() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let _knob = EnvGuard::remove("CYS_PACK_SYNC");
+        let base = std::env::temp_dir().join(format!("cys-flush-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&base).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let log = flush_log_of(|| {
+            super::install_staged(false, None, false).unwrap();
+        });
+        let staging = init_staging_dir(&pd);
+        let (mut ordered, mut n) = (0, 0);
+        for (p, dir, how) in &log {
+            let Some(rel) = pack_rel_of(&staging, p) else { continue };
+            let plain = rel.strip_prefix(".pristine/").unwrap_or(&rel);
+            let want = if rel.starts_with(".pristine/") || (!rel.starts_with('.') && ownership(plain) == Ownership::System) { Flush::Ordered } else { Flush::Full };
+            assert_eq!(*how, want, "{rel} (폴더 {dir})");
+            n += 1;
+            ordered += (*how == Flush::Ordered) as usize;
+        }
+        assert!(n > 1000 && ordered > 1000, "실물 팩을 다 썼다: {n} · {ordered}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (rel, c) in PACK_ALL.iter().filter(|(_, c)| c.starts_with("#!")) {
+                assert_eq!(std::fs::metadata(pd.join(rel)).unwrap().permissions().mode() & 0o777, 0o755, "{rel} {}", c.len());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27: 차례만 지키기가 실패하면(본문만 · 폴더만 · 둘 다) 그 자리에서 끝까지 내려쓴다. 맥이 아니면 늘 끝까지.
+    #[test]
+    fn ordered_flush_falls_back_to_full_on_error() {
+        let base = std::env::temp_dir().join(format!("cys-flush-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir_flush = std::fs::File::open(&base).is_ok() as usize; // 윈도우는 폴더를 못 열어 폴더 내려쓰기가 없다(종전)
+        for (fail, mac_full) in [((false, false), 0), ((true, false), 1), ((false, true), dir_flush), ((true, true), 1 + dir_flush)] {
+            FLUSH_FAIL.with(|c| c.set(fail));
+            FLUSH_FULL_DONE.with(|c| c.set(0));
+            let r = write_atomic_flush(&base.join("f"), b"x", None, Flush::Ordered);
+            let full = FLUSH_FULL_DONE.with(|c| c.get());
+            FLUSH_FAIL.with(|c| c.set((false, false)));
+            r.unwrap();
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"x");
+            assert_eq!(full, if cfg!(target_os = "macos") { mac_full } else { 1 + dir_flush }, "{fail:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(결정 2): 부트 쪽 설치는 스크립트 본문을 내려쓰는 순간 이미 0755 다(= 끝 표지가 보이면 권한도 있다 · 표지 뒤의 권한 토막에
+    /// 기대지 않는다). 새로 놓는 것 · 갱신하는 것 모두. 스크립트가 아닌 파일은 실행 권한 없음 · pack-update 는 종전 차례(뒤에 준다).
+    #[cfg(unix)]
+    #[test]
+    fn scripts_are_executable_when_their_body_is_flushed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        for transactional in [false, true] {
+            let base = std::env::temp_dir().join(format!("cys-born-x-{transactional}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pd = base.join("pack");
+            std::fs::create_dir_all(pd.join("bin")).unwrap();
+            let _env = set_pack_env(&pd, base.join("claude"));
+            std::fs::write(pd.join("bin/old.sh"), "#!/bin/sh\n1\n").unwrap();
+            std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "bin/old.sh": content_hash("#!/bin/sh\n1\n") }).to_string()).unwrap();
+            FLUSH_MODE.with(|l| l.borrow_mut().clear());
+            install_from_iter([("README.md", "글\n"), ("bin/new.sh", "#!/bin/sh\n"), ("bin/old.sh", "#!/bin/sh\n2\n")], false, "1.1.0", transactional, None).unwrap();
+            let seen = FLUSH_MODE.with(|l| std::mem::take(&mut *l.borrow_mut()));
+            let x = |rel: &str| seen.iter().find(|(p, _)| *p == pd.join(rel)).and_then(|(_, m)| *m).unwrap() & 0o111;
+            let want = if transactional { 0 } else { 0o111 };
+            assert_eq!((x("bin/new.sh"), x("bin/old.sh"), x("README.md")), (want, want, 0), "transactional={transactional}");
+            for rel in ["bin/new.sh", "bin/old.sh"] {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(pd.join(rel)).unwrap().permissions().mode() & 0o777, 0o755, "끝 상태는 두 길이 같다: {rel}");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// write_atomic: 쓰고 읽어 일치 + 기존 파일 원자 교체.

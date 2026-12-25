@@ -10345,11 +10345,20 @@ fn preflight_retry_note(marker: &Value, pack_dir: &std::path::Path) -> Option<(S
     let n = r.get("n").and_then(|v| v.as_i64());
     let cap = r.get("cap").and_then(|v| v.as_i64()).unwrap_or(3);
     let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
-    let detail = format!(
-        "앞 부트의 preflight 가 중간에 멈췄다({}/{cap}회 · {reason}) — 각성 밖 훅(reflect-scan·commit-memory-nudge·pack-guard 등)이 \
-         빠졌을 수 있다",
-        n.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
-    );
+    let times = n.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+    // 끝까지 돌고 파일 하나를 못 고친 점검도 같은 칸에 적힌다(javis_bootstrap `_preflight_retry_reason`) — 훅은 빠지지 않았다.
+    let left = match reason {
+        "C16" => Some("schedule.json"),
+        "bom" => Some("agents.json 등 설정 파일"),
+        _ => None,
+    };
+    let detail = match left {
+        Some(file) => format!("앞 부트의 preflight 는 끝까지 돌았고 {file} 고치기만 남았다({times}/{cap}회 · {reason}) — 그때 다른 프로그램이 쓰고 있었을 수 있다"),
+        None => format!(
+            "앞 부트의 preflight 가 중간에 멈췄다({times}/{cap}회 · {reason}) — 각성 밖 훅(reflect-scan·commit-memory-nudge·pack-guard 등)이 \
+             빠졌을 수 있다"
+        ),
+    };
     let manual = format!("python3 \"{}\" --fix", pack_dir.join("bin").join("javis_preflight.py").display());
     let action = match n {
         Some(v) if v >= cap => format!("자동 다시 돌기 상한에 닿았다 — 손으로 {manual}"),
@@ -46872,6 +46881,15 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let d = diag_hook(&ctx, false);
         assert_eq!(d.status, DiagStatus::Warn);
         assert!(d.action.contains("상한에 닿았다") && d.action.contains("javis_preflight.py"), "{}", d.action);
+        // P7(TICKET=cysr-1127-smalls-1225): 끝까지 돌고 파일 하나를 못 고친 점검은 「중간에 멈췄다」 가 아니다.
+        for (reason, file) in [("C16", "schedule.json"), ("bom", "agents.json")] {
+            std::fs::write(&marker, format!(r#"{{"preflight_retry":{{"n":1,"reason":"{reason}","cap":3}}}}"#)).unwrap();
+            let d = diag_hook(&ctx, false);
+            assert_eq!(d.status, DiagStatus::Warn);
+            assert!(!d.detail.contains("멈췄다") && !d.detail.contains("빠졌을 수 있다"), "{}", d.detail);
+            assert!(d.detail.contains(file) && d.detail.contains("1/3회"), "{}", d.detail);
+            assert!(d.action.contains("저절로 다시"), "{}", d.action);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

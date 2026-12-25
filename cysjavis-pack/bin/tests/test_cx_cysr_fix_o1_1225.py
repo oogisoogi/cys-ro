@@ -191,7 +191,7 @@ class Schedule(Dept):
         self.lock.rmdir()
         self.assertIsNone(self.start())
         self.assertEqual(self.steps.count("--fix"), 2)
-        self.assertEqual(first["n"], 1)
+        self.assertEqual((first["n"], first["reason"]), (1, "C16"))
         self.assertIn(pf.GATE_STATE_ENV, self.path.read_text(encoding="utf-8"))
         self.assertIsNone(self.start())
         self.assertEqual(self.steps.count("--fix"), 2)

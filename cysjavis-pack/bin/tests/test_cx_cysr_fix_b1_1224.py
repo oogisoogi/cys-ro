@@ -186,6 +186,7 @@ class Bom(Dept):
         self.assertEqual(self.steps.count("--fix"), 2)
         self.move.assert_not_called()
         self.assertEqual(first["preflight_retry"]["n"], 1)
+        self.assertEqual(first["preflight_retry"]["reason"], "bom")  # cysr-1127-smalls-1225 P7: doctor 가 「멈췄다」 와 가른다
         self.assertEqual(path.read_bytes(), raw)
         self.assertNotIn("preflight_retry", json.loads(self.marker.read_text(encoding="utf-8")))
 

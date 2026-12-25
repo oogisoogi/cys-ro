@@ -321,6 +321,16 @@ def _preflight_incomplete(data):
     return False
 
 
+def _preflight_retry_reason(data):
+    """`preflight_retry` 에 적을 까닭. 끝까지 돌고 파일 하나만 못 고쳤으면 C16(예약) · bom — `cys doctor` 가 「중간에 멈췄다」 와 가른다."""
+    if not _preflight_incomplete({**data, "preflight_bom_retry": False, "preflight_schedule_retry": False}):
+        if data.get("preflight_schedule_retry"):
+            return "C16"
+        if data.get("preflight_bom_retry"):
+            return "bom"
+    return data.get("preflight_state")
+
+
 def _preflight_retry_next(prev_marker, pack_version, incomplete, reason):
     """이번에 preflight 를 끝까지 돌린 부트가 마커에 실을 `preflight_retry`(None = 싣지 않음 = 온전히 끝남)."""
     if not incomplete:
@@ -4325,8 +4335,7 @@ def _cmd_run_chain(log):
     # ★1124: 이번에 끝까지 돌았으면 그 결과로 정하고(온전 = 표시 없음), 생략했으면 같은 판의 앞 표시를 그대로 잇는다
     #   (상한에 닿은 기록이 다음 마커에서 사라지면 doctor 가 빠진 훅을 다시 못 본다).
     if log.data.get("preflight_ran_full"):
-        _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data),
-                                    log.data.get("preflight_state") or ("C16" if log.data.get("preflight_schedule_retry") else None))
+        _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data), _preflight_retry_reason(log.data))
     elif log.data.get("preflight_remeasure_incomplete"):
         _pr = _preflight_retry_next(_marker, _pack_version(), True, log.data["preflight_remeasure_incomplete"])
     else:

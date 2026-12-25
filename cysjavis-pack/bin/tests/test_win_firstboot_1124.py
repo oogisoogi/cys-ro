@@ -237,6 +237,16 @@ class M_MarkerRetry(unittest.TestCase):
         self.assertEqual(nxt(other, "1.1.24", True, "error")["n"], 1, "판이 바뀌면 다시 1")
         self.assertIsNone(nxt(prev, "1.1.24", False, None), "온전히 끝나면 표시를 지운다")
 
+    def test_reason_names_what_is_left(self):
+        # cysr-1127-smalls-1225 P7: 정말 멈춘 점검이 먼저다 — 그때는 파일 표시가 함께 있어도 「멈췄다」 로 남는다.
+        why = self.B._preflight_retry_reason
+        left = {"preflight_state": "not_ready", "preflight_schedule_retry": True, "preflight_bom_retry": True,
+                "preflight_fail_rows": ["[FAIL] C05.agents-json — [bom-retry]"]}
+        self.assertEqual(why(left), "C16")
+        self.assertEqual(why({**left, "preflight_schedule_retry": False}), "bom")
+        self.assertEqual(why({**left, "preflight_crash": True}), "not_ready")
+        self.assertEqual(why({**left, "preflight_state": "error"}), "error")
+
     def test_fast_path_is_blocked_until_cap(self):
         blk = self.B._preflight_retry_pending
         cap = self.B.PREFLIGHT_RETRY_CAP

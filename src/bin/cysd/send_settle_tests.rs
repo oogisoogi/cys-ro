@@ -2339,6 +2339,45 @@ fn refused_old_body_is_queued_not_lost_when_a_newer_body_takes_its_place() {
     assert_eq!((q(&t).len(), ids(&t)), (0, vec![last]));
 }
 
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H9) 글과 그 Return 사이에 자동 갱신 정비가 시작돼도 글을 잃지 않는다 — 보류 로그에 글까지 한 건으로 실려 정비 뒤
+/// 그 글이 큐에 선다(빈 Return 0). 기다리는 글이 없는 Return 은 종전처럼 빈 항목 · 「창이면 쓰지 마라」 를 실은 Return 은 싣지 않고 그 글은 미배달로 끝난다.
+#[cfg(unix)]
+#[test]
+fn return_during_update_quiesce_carries_its_held_body_into_the_hold_log() {
+    let fx = fx("h9");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let _x = pane(&fx, "worker-2", P + 751);
+    let _c = pane(&fx, "worker-3", P + 752);
+    let (x, c) = (Some(P + 751), Some(P + 752));
+    let dir = fx.dir.join("upd");
+    std::fs::create_dir_all(&dir).unwrap();
+    let before = std::env::var_os("CYS_UPDATE_STATE_DIR");
+    std::env::set_var("CYS_UPDATE_STATE_DIR", &dir);
+    let ids = |t: &Arc<Surface>| t.submit_assoc.lock().unwrap().ids();
+    for (who, body) in [(x, "REPORT"), (c, "CYCLE")] {
+        assert_eq!(direct(&fx, who, &t, body)["result"]["held"], json!("awaiting_submit"), "전제");
+    }
+    let g = cys::update::lock::acquire(&dir, "runner").unwrap();
+    let token = g.token().render();
+    crate::update_hold::rpc(&fx.daemon, "update.quiesce", &json!({"txn": token, "ttl_secs": 600})).unwrap();
+    let refuse = rpc(&fx, c, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "refuse_on_approval": true}));
+    assert_eq!((refuse["error"]["code"].clone(), ids(&t).len()), (json!("update_quiesced"), 1), "순환 지시는 싣지 않고 미배달로 끝난다(남의 글은 그대로): {refuse}");
+    let r = pair_return(&fx, x, &t);
+    assert_eq!((r["result"]["queued"].clone(), r["result"]["bound"].clone()), (json!(true), json!("legacy")), "{r}");
+    assert!(ids(&t).is_empty(), "글이 두 곳에 있다");
+    let bare = pair_return(&fx, x, &t);
+    assert_eq!((bare["result"]["queued"].clone(), bare["result"].get("bound").cloned()), (json!(true), None), "{bare}");
+    crate::update_hold::rpc(&fx.daemon, "update.release", &json!({"txn": token})).unwrap();
+    crate::update_hold::tick(&fx.daemon);
+    let q: Vec<String> = t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect();
+    drop(g);
+    match before {
+        Some(v) => std::env::set_var("CYS_UPDATE_STATE_DIR", v),
+        None => std::env::remove_var("CYS_UPDATE_STATE_DIR"),
+    }
+    assert_eq!(q, ["REPORT", ""], "글이 사라지고 빈 Return 만 남았다");
+}
+
 /// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.
 /// 종전에는 「진행 중」 표식이 첫 바이트에서야 올라 그 틈(원장 fsync 동안)의 본문이 큐 글의 Return 바로 뒤에 섰다. 걸쇠가 writer 를 첫 바이트 앞에
 /// 세워 그 틈을 붙든다. 배달이 끝나면 표식이 내려가고 같은 본문이 제 Return 으로 통과한다(보류가 남지 않는다).

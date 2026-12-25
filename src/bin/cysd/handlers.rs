@@ -5346,6 +5346,48 @@ fn restore_held_body(daemon: &Daemon, surface: &crate::state::Surface, body: cra
     }
 }
 
+/// The held body a Return to an agent seat binds (S4-3): by its admission token, else the same caller and agent epoch inside the window. `Ok(None)` = no
+/// body awaits this caller's Return. Taken out of the table: the caller writes it, queues it, logs it or puts it back.
+fn take_body_for_return(
+    daemon: &Arc<Daemon>,
+    surface: &Arc<crate::state::Surface>,
+    received: &ReceivedRpc,
+    id: &Value,
+    params: &Value,
+    verified_from: Option<u64>,
+    caller_pid: Option<u32>,
+) -> Result<Option<(crate::submit_assoc::HeldBody, &'static str)>, Value> {
+    let now = received.at;
+    sweep_held_submits_on(daemon, surface, std::time::Instant::now());
+    let epoch = surface.agent_epoch.load(Ordering::Acquire);
+    let candidates = received.candidates_for(surface);
+    let token = params.get("request_id").and_then(|v| v.as_str());
+    let any_held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).len() > 0;
+    Ok(match token {
+        Some(t) => {
+            let b = candidates.and_then(|captured| surface.submit_assoc.lock()
+                .unwrap_or_else(|e| e.into_inner()).take_received_token(captured, t, epoch, now));
+            let Some(b) = b else {
+                return Err(err_response(
+                    id,
+                    "submit_unbound",
+                    "no body awaits this request_id on this seat (expired, superseded, submitted or another agent); \
+                     nothing was typed",
+                ));
+            };
+            Some((b, "token"))
+        }
+        None if any_held => submit_caller_key(daemon, verified_from, caller_pid, params).and_then(|k| {
+            let captured = candidates?;
+            match surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).take_received_return(captured, &k, epoch, now) {
+                crate::submit_assoc::Associate::Bound(b) => Some((b, "legacy")),
+                crate::submit_assoc::Associate::NoBody => None,
+            }
+        }),
+        None => None,
+    })
+}
+
 /// A queued Return bound to its held body: the body becomes ONE queue entry, which the queue writes with
 /// its own Return when the seat is ready (C4) - the old split "typed body + queued empty Return" without
 /// the orphan.
@@ -9572,11 +9614,39 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   갱신 뒤 다시 보낸다 — 조용히 삼키지 않는다).
             if crate::update_hold::quiesced() {
                 if key.eq_ignore_ascii_case("return") || key.eq_ignore_ascii_case("enter") {
-                    if let Some(r) = crate::update_hold::divert(&surface, "send-key", "") {
-                        return Reply::Single(match r {
-                            Ok(v) => ok_response(&id, v),
-                            Err(e) => err_response(&id, "update_hold_failed", &e),
-                        });
+                    // ★1.1.28(TICKET=cysr-flaky-1226 · H9) 글이 먼저 와서 제 Return 을 기다리는데 그 사이 정비가 시작됐으면 **그 글까지** 보류 로그에 한 건으로
+                    //   싣는다(재생 = 글 + 제 Return). 종전에는 짝 맞추기보다 이 갈래가 앞이라 빈 Return 만 실리고 글은 60초 뒤(또는 재시작에) 사라졌다.
+                    let bound = if surface.agent_meta.lock().unwrap().is_some() {
+                        match take_body_for_return(daemon, &surface, received, &id, &params, verified_from, caller_pid) {
+                            Ok(b) => b,
+                            Err(r) => return Reply::Single(r),
+                        }
+                    } else {
+                        None
+                    };
+                    // 「창이면 쓰지 마라」 를 실은 순환 지시는 늦게 재생하지 않는다(위 `surface.send_text` 의 비우는 지시와 같다). 글은 창이 떠 있을 때처럼
+                    //   미배달로 끝낸다 — 되살리면 실패로 알린 지시가 뒤의 Return 에 실린다.
+                    let refuse = params.get("refuse_on_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if refuse && bound.is_some() {
+                        let gone = bound.into_iter().map(|(b, _)| b).collect();
+                        dispose_held_bodies(daemon, sid, gone, "update_quiesced", None, std::time::Instant::now());
+                        return Reply::Single(err_response(&id, "update_quiesced", "자동 갱신 정비 모드 — 순환 지시는 보류하지 않습니다. 끝난 뒤 다시 보내 주세요"));
+                    }
+                    let (kind, text) = bound.as_ref().map_or(("send-key", ""), |(b, _)| ("send", b.text.as_str()));
+                    let diverted = crate::update_hold::divert(&surface, kind, text);
+                    if let Some(Ok(mut v)) = diverted {
+                        if let Some((b, how)) = &bound {
+                            v["request_id"] = json!(b.request_id);
+                            v["bound"] = json!(how);
+                        }
+                        return Reply::Single(ok_response(&id, v));
+                    }
+                    // 못 실었거나(글을 잃지 않게 되돌린다) 그 사이 정비가 풀렸다(되돌리고 아래 보통 길이 다시 꺼낸다).
+                    if let Some((b, _)) = bound {
+                        restore_held_body(daemon, &surface, b);
+                    }
+                    if let Some(Err(e)) = diverted {
+                        return Reply::Single(err_response(&id, "update_hold_failed", &e));
                     }
                 } else {
                     return Reply::Single(err_response(&id, "update_quiesced", "자동 갱신 정비 모드 — 끝난 뒤 다시 보내 주세요"));
@@ -9607,34 +9677,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   same caller and agent epoch inside 60,000 ms of receipt) - before the Return-absorb check, which would
             //   read the held (untyped) body's empty line as nothing to submit. No associable body = the paths below.
             if !answering && bytes.as_slice() == b"\r" && surface.agent_meta.lock().unwrap().is_some() {
-                let now = received.at;
-                sweep_held_submits_on(daemon, &surface, std::time::Instant::now());
-                let epoch = surface.agent_epoch.load(Ordering::Acquire);
-                let candidates = received.candidates_for(&surface);
-                let token = params.get("request_id").and_then(|v| v.as_str());
-                let any_held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).len() > 0;
-                let bound = match token {
-                    Some(t) => {
-                        let b = candidates.and_then(|captured| surface.submit_assoc.lock()
-                            .unwrap_or_else(|e| e.into_inner()).take_received_token(captured, t, epoch, now));
-                        let Some(b) = b else {
-                            return Reply::Single(err_response(
-                                &id,
-                                "submit_unbound",
-                                "no body awaits this request_id on this seat (expired, superseded, submitted or another agent); \
-                                 nothing was typed",
-                            ));
-                        };
-                        Some((b, "token"))
-                    }
-                    None if any_held => submit_caller_key(daemon, verified_from, caller_pid, &params).and_then(|k| {
-                        let captured = candidates?;
-                        match surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).take_received_return(captured, &k, epoch, now) {
-                            crate::submit_assoc::Associate::Bound(b) => Some((b, "legacy")),
-                            crate::submit_assoc::Associate::NoBody => None,
-                        }
-                    }),
-                    None => None,
+                let bound = match take_body_for_return(daemon, &surface, received, &id, &params, verified_from, caller_pid) {
+                    Ok(b) => b,
+                    Err(r) => return Reply::Single(r),
                 };
                 if let Some((body, how)) = bound {
                     let queued = params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false);

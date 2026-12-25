@@ -4730,9 +4730,12 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     if _r in seat_adopt:
                         continue  # 다른 좌석에 이미 떴다(채택) — 보류할 것 없음
                     rr = j["roles"].setdefault(_r, {"stages": {}})
-                    rr["fresh_held"] = "human_input"
+                    rr["fresh_held"] = rr["restore_held"] = "human_input"
+                    held_notes[_r] = "복원 보류 — 창에 쓰던 글이 있어 그대로 두었습니다. 글이 있으면 옮겨 적고 지운 뒤 다시 복원하세요."
                     mark_stage(j, _r, "spawn", False,
                                "fresh 강등 보류 — 옛 좌석에 사람이 쓰던 글(%s) · 닫지 않음 · 사람 단계" % ", ".join(_whys))
+                    if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+                        mark_stage(j, _r, "ready", False, held_notes[_r])
                 need = [r for r in need if r not in _held_human or r in seat_adopt]
         for role in need:
             if not _drop_tombstoned([role], "fresh 강등"):
@@ -4809,7 +4812,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
                 _clear_force(rr)                    # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
-                if rr.get("restore_held") == "agent_unknown":
+                if rr.get("restore_held") in ("agent_unknown", "human_input"):
                     rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.

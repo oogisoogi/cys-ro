@@ -2988,6 +2988,7 @@ fn held_guidance(reason: &str) -> Option<(&'static str, &'static str)> {
         "account_not_carried" => ("원래 계정이 이어지지 않음", account),
         "no_launch_rounds_exhausted" => ("기동을 건너뜀", "남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요."),
         "no_intact_resume_attempt" => ("이전 대화를 열지 못함", "원래 계정과 폴더를 확인하고 기존 대화를 직접 재개하세요."),
+        "human_input" => ("쓰던 글이 남아 있음", "쓰던 글이 있으면 옮겨 적고 지운 뒤 ↻ 재시작을 누르세요."),
         "seat_profile_refused" => ("계정 폴더를 쓸 수 없음", "원래 계정 폴더와 접근 권한을 확인하고 원래 프로그램을 직접 실행해 등록하세요."),
         "unobserved" => ("원래 계정을 확인하지 못함", account),
         "writer_live" => ("다른 창에서 대화를 쓰는 중", writer),
@@ -6699,6 +6700,19 @@ sys.exit(int(first))
                 super::finish_restore_notice(daemon, dir, Some(code), run, &mut notices);
                 assert!(daemon.feed_items.lock().unwrap().iter().all(|i| i.title != super::RESTORE_NOTICE_MANY_TITLE));
             }
+        });
+    }
+
+    // P2(TICKET=cysr-1127-smalls-1225): 쓰던 글 때문에 보류한 자리도 할 일을 말한다.
+    #[test]
+    fn cysr_1127_human_input_hold_has_its_own_guidance() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "now", serde_json::json!([["worker", 7, "human_input"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "now", &mut notices);
+            let feed = daemon.feed_items.lock().unwrap();
+            let item = feed.iter().find(|i| Some(&i.request_id) == notices.pending.as_ref()).unwrap();
+            assert!(item.body.contains("작업 창(7번 좌석)") && item.body.contains("쓰던 글"), "{}", item.body);
         });
     }
 

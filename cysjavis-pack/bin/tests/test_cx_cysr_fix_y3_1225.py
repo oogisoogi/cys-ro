@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import test_cx_cysr_fix_v1_1225 as v1
+import test_cx_cysr_phoenix_1224 as phx
 
 
 class NoticeRun(unittest.TestCase):
@@ -46,6 +47,14 @@ class NoticeRun(unittest.TestCase):
         self.assertEqual(self.m.restore_exit_code(self.result), 1)
         self.assertEqual(self.result["incomplete_roles"], ["master"])
         self.assertEqual(self.journal()["feed_held"], ["now", [["master", 1, "account_not_carried"]]])
+
+    def test_human_input(self):
+        # cysr-1127-smalls-1225 P2: 쓰던 글 때문에 보류한 자리도 자리별 안내에 든다.
+        worker = dict(agent="claude", session_id="S2", cwd=self.entry["cwd"])
+        calls, fresh, journal, _ = phx.loop(self.entry["cwd"], worker, "건너뜀(주입 0)", draft=True)
+        self.assertEqual((calls["inseat"], calls["close"], fresh), (0, [], []))
+        self.assertIn(["master", 7, "human_input"], journal["feed_held"][1])
+        self.assertIn("worker", [row[0] for row in journal["feed_held"][1]])
 
     def test_noop(self):
         with patch.dict(os.environ, PHOENIX_NOTICE_RUN="old"):

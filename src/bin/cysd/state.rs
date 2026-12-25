@@ -1881,7 +1881,8 @@ pub const MACHINE_BODY_KEEP_CHARS: usize = 4096;
 
 /// 화면·본문 대조용 정규화 — 괄호붙여넣기 표식 제거 · 제어문자 → 공백 · 공백 압축 · 양끝 정리.
 pub fn normalize_input_text(s: &str) -> String {
-    let s = s.replace("\x1b[200~", " ").replace("\x1b[201~", " ");
+    // ★1.1.28 이은 표식(닫고 바로 엶 = 700자에서 자른 긴 줄)은 사이에 아무것도 없다 — 빈칸으로 바꾸면 낱말 가운데서 잘린 글이 원문과 달라진다.
+    let s = s.replace("\x1b[201~\x1b[200~", "").replace("\x1b[200~", " ").replace("\x1b[201~", " ");
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
     for ch in s.chars() {

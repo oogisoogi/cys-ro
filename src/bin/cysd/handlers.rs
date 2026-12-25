@@ -4227,14 +4227,13 @@ fn fence_whole(text: &str) -> bool {
 
 /// ★1.1.28(둘째) 통째로 싸면 claude 가 꼬리표(`<pasted_content>`)를 붙일 글을 줄마다 싸도 되는가(순수 · 유닉스만).
 /// 꼬리표가 붙으면 모델은 지시를 「붙여 넣은 자료」 로 읽고, 배달 장부의 전문 대조(제출 확인 · 임무 관문)가 어긋난다. 꼬리표가 안 붙을 글(줄바꿈 둘
-/// 이하 ∧ 700자 이하)과 못 잰 꼴(CR · 제어문자 · 슬래시 명령 · `!` · 그림 경로 · 끝 줄바꿈 셋 이상 · 24KB 초과)은 종전 그대로 통째다.
+/// 이하 ∧ 700자 이하)과 못 잰 꼴(CR · 제어문자 · 슬래시 명령 · `!` · 끝 줄바꿈 셋 이상 · 24KB 초과)은 종전 그대로 통째다.
 pub(crate) fn fence_big_by_lines(text: &str) -> bool {
     cfg!(unix)
         && (text.matches('\n').count() >= 3 || text.encode_utf16().count() > FENCE_CHUNK_MAX_UNITS)
         && text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
         && !is_slash_command(text)
         && !text.trim_start().starts_with('!')
-        && !ends_with_image_ext(text)
         && text.len() - text.trim_end_matches('\n').len() <= DIRECT_FENCE_LINES_MAX_TRAILING_LF
         && fence_lines(text).len() <= FENCE_BIG_LINES_MAX_BYTES
 }
@@ -4260,6 +4259,7 @@ pub(crate) fn daemon_made_plan(daemon: &Daemon, s: &Arc<crate::state::Surface>, 
 }
 
 /// 한 줄을 표식으로 — [`FENCE_CHUNK_MAX_UNITS`] 를 넘으면 잘라 잇는다(빈칸 뒤를 먼저 고르고, 없으면 글자 경계). 이은 표식 사이에는 아무것도 없어 글은 그대로다.
+/// 그림 확장자 앞에서도 자른다([`push_fenced_piece`]).
 fn push_fenced_line(out: &mut String, line: &str) {
     let mut rest = line;
     loop {
@@ -4274,13 +4274,37 @@ fn push_fenced_line(out: &mut String, line: &str) {
                 space = Some(i + 1);
             }
         }
-        out.push_str(&cys::paste_fence::wrap(&rest[..cut]));
+        push_fenced_piece(out, &rest[..cut]);
         rest = &rest[cut..];
         if rest.is_empty() {
             return;
         }
     }
 }
+
+/// ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉰) 한 토막을 표식으로 — 그림 확장자가 나올 때마다 그 점 **뒤**에서 잘라 잇는다(`…/shot.` + `png`).
+/// 한 표식 안에 그림 경로가 온전히 들면 claude 가 그 글을 지우고 첨부로 바꾸거나, 파일이 없으면 글 맨 끝으로 옮긴다(가운데 줄이어도). 잘라 이으면
+/// 어느 표식에도 온전한 경로가 없어 글이 그대로 남는다. 마지막 확장자만 자르면 경로가 둘일 때 앞의 것이 그대로 걸리므로 나올 때마다 자른다. 그 토막을
+/// 맨글로 두는 꼴은 바쁠 때 앞 글과 붙거나(첫 줄) 제 Return 을 잃어(끝 줄) 쓰지 않는다.
+fn push_fenced_piece(out: &mut String, piece: &str) {
+    let mut rest = piece;
+    while let Some(cut) = image_ext_cut(rest) {
+        out.push_str(&cys::paste_fence::wrap(&rest[..cut]));
+        rest = &rest[cut..];
+    }
+    out.push_str(&cys::paste_fence::wrap(rest));
+}
+
+/// 처음 나오는 그림 확장자의 점 바로 뒤(순수 · 대소문자 무시). 자른 나머지는 점 없이 시작하므로 되풀이하면 끝난다.
+fn image_ext_cut(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'.').map(|i| i + 1).find(|&i| {
+        IMAGE_EXTS.iter().any(|e| b.get(i..i + e.len()).is_some_and(|x| x.eq_ignore_ascii_case(e.as_bytes())))
+    })
+}
+
+/// claude 가 붙여넣은 경로를 첨부로 바꾸는 확장자(넉넉히).
+const IMAGE_EXTS: [&str; 11] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "svg"];
 
 /// ★1.1.28 줄마다 싸기 — 빈 줄은 줄바꿈만, 줄바꿈은 표식 **밖**의 맨 글자다. 통째로 싸면 줄바꿈이 셋 이상일 때 claude 가 그 글을
 /// `<pasted_content>` 로 감싸 모델에 주지만(100자여도 4/4), 줄마다 싸면 맨글과 같은 글로 남는다(0/4 · 글과 줄바꿈 그대로).
@@ -4337,13 +4361,11 @@ fn split_submit_tail(text: &str) -> (&str, &str) {
 }
 
 /// 끝이 이미지 경로 확장자인가(ASCII 대소문자 무시 · 끝 공백·따옴표 제거 뒤) — Claude 는 붙여넣은 이미지 경로를
-/// 첨부로 바꿀 수 있어 울타리를 걸지 않는다(설계 C 지적 2·16).
+/// 첨부로 바꿀 수 있어 **통째** 울타리를 걸지 않는다(설계 C 지적 2·16). 줄마다 싸는 글은 확장자 앞에서 자르므로 이 예외가 없다([`push_fenced_piece`]).
 fn ends_with_image_ext(s: &str) -> bool {
     let t = s.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
     let lower = t.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".svg"]
-        .iter()
-        .any(|e| lower.ends_with(e))
+    IMAGE_EXTS.iter().any(|e| lower.strip_suffix(e).is_some_and(|h| h.ends_with('.')))
 }
 
 /// ★(0.14.42 · 설계 C D5′ + S34 CRLF) 직접 경로 울타리 판정(순수 · 관측은 클로저).
@@ -4356,7 +4378,7 @@ fn ends_with_image_ext(s: &str) -> bool {
 ///   ② **1000 B 이상 평문**(설계 D5′) — CR 없는 여러 줄 평문. 조각 간격이 벌어지는 부하 조건의 앞부분 소실 방어.
 ///   ③ ★1.1.28 **40자 이상 1000 B 미만 평문**(유닉스) — 맨글이 Return 과 한 번에 읽히면 앞뒤 글이 붙거나 제출이 안 된다. 줄마다 싼다.
 /// 공통 제외: 사람·권위·clear_first·비유닉스 · 평문 아님(\t \n \r 외 C0 · DEL · C1 — ESC 가 든 본문은 종전 원문) ·
-/// `!` 접두(Claude bash 모드) · 이미지 경로 끝 · 좌석 술어 실패 · 킬 스위치 · 2004 꺼짐.
+/// `!` 접두(Claude bash 모드) · 통째로 쌀 글의 이미지 경로 끝 · 좌석 술어 실패 · 킬 스위치 · 2004 꺼짐.
 /// 단락 순서 고정: 싼 순수 조건 → 본문 스캔 → 클로저(락·시스템콜·원자 읽기)는 뒤에, 앞 조건이 실패하면 호출 0.
 fn direct_fence_mode(
     text: &str,
@@ -4377,7 +4399,7 @@ fn direct_fence_mode(
     if !text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')) {
         return DirectFence::Raw;
     }
-    if head.trim_start().starts_with('!') || ends_with_image_ext(head) {
+    if head.trim_start().starts_with('!') || (fence_whole(text) && ends_with_image_ext(head)) {
         return DirectFence::Raw;
     }
     if !seat_ok() || disabled() || !bp() {
@@ -20856,7 +20878,9 @@ mod tests {
         assert_eq!(m(&format!("  !{}", a(1200))), Raw);
         assert_eq!(m("!ls\r\npwd"), Raw, "안쪽 CR 이어도 ! 접두 → Raw");
         for img in [".png", ".JPG", "shot.jpeg\"", ".webp  "] {
-            assert_eq!(m(&format!("{}{img}", a(1200))), Raw, "이미지 끝 {img:?}");
+            // ★1.1.28 ㉰ 줄마다 싸는 글(유닉스)은 확장자 앞에서 잘라 이으므로 예외가 없다 · 통째로 쌀 글(안쪽 CR · 윈도우)은 종전 그대로 맨글.
+            assert_eq!(m(&format!("{}{img}", a(1200))), if cfg!(unix) { Fenced } else { Raw }, "이미지 끝 {img:?}");
+            assert_eq!(m(&format!("x\r\n{}{img}", a(1200))), Raw, "통째로 쌀 글의 이미지 끝 {img:?}");
         }
         for ok in [".pngx", ".md"] {
             assert_eq!(m(&format!("{}{ok}", a(1200))), Fenced, "{ok:?}");
@@ -20958,7 +20982,7 @@ mod tests {
         for whole in [big_ml.replace('\n', "\r\n"), format!("/clear {big_ml}"), format!("{big_ml}\n\n\n"), vec![ko.trim_end(); 100].join("\n")] {
             assert_eq!(b(&whole), f(&whole));
         }
-        for not_q in [format!("!echo {big_ml}"), format!("{big_ml}.png"), format!("{big_ml}\x1b[1m"), "짧은\n두 줄".to_string()] {
+        for not_q in [format!("!echo {big_ml}"), format!("{big_ml}\x1b[1m"), "짧은\n두 줄".to_string()] {
             assert!(!fence_big_by_lines(&not_q), "큐도 종전 봉투: {not_q:?}");
         }
         assert!(fence_big_by_lines("a\nb\nc\nd"), "큐의 짧은 글도 줄바꿈 셋이면 꼬리표가 붙던 글이다");
@@ -20967,7 +20991,6 @@ mod tests {
             format!("/clear {a40}"),
             format!("/plugin:do-it_2 {a40}"),
             format!("!echo {a40}"),
-            format!("{a40}.png"),
             format!("{a40}\x1b[201~{a40}"),
             format!("{a40}\u{9b}201~{a40}"),
         ] {
@@ -20993,6 +21016,35 @@ mod tests {
         for (seat, off, bp) in [(false, false, true), (true, true, true), (true, false, false)] {
             assert_eq!(direct_fence_mode(&a40, on, || seat, || off, || bp), Raw);
         }
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉰) 그림 경로가 든 줄 — 어느 표식에도 그림 확장자가 온전히 들지 않고(claude 가 첨부로 바꿀 것이 없고) 걷으면
+    /// 원문 그대로다. 첫 · 가운데 · 끝 줄 · 하나와 둘 · 따옴표 · 다른 파일과 섞임 · 대문자 · 700자를 넘는 줄. 직접 · 큐 · 예약 · 채널이 이 함수 하나를 지난다.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_path_line_is_cut_before_every_extension_and_reads_back_the_same() {
+        let on = DirectFenceFlags { human: false, authoritative: false, clear_first: false, platform_ok: true, lines_ok: true };
+        let p = "/Users/x/work/after-fix/shot.png";
+        let far = format!("{} {p}", "가나다라 ".repeat(170));
+        for line in [p.to_string(), format!("{p} {p}"), format!("\"{p}\""), format!("{p} /Users/x/a.txt"), format!("/Users/x/a.txt {p}"), "/Users/x/A.JPEG".into(), format!("그림 = {p}  "), far, "/a/b.tar.gif/c.webp.svg".into()] {
+            for text in [format!("화면을 보고 고칠 것을 적어 주십시오\n{line}\n셋째 줄\n끝줄"), format!("{line}\n둘째 줄을 읽고 답해 주십시오\n셋째 줄\n끝줄"), format!("화면을 보고 고칠 것을 적어 주십시오\n둘째 줄\n셋째 줄\n{line}")] {
+                assert!(fence_big_by_lines(&text), "큐 · 예약 · 채널도 줄마다: {text:?}");
+                let mode = direct_fence_mode(&text, on, || true, || false, || true);
+                assert_eq!(mode, DirectFence::Fenced, "{text:?}");
+                let got = String::from_utf8(direct_fence_bytes(&text, mode).into_owned()).unwrap();
+                assert_eq!(got, fence_lines(&text), "직접 길도 같은 바이트");
+                assert_eq!(got.replace("\x1b[200~", "").replace("\x1b[201~", ""), text, "걷으면 원문 그대로");
+                assert_eq!(crate::state::normalize_input_text(&got), crate::state::normalize_input_text(&text), "입력칸 대조용 기록 = 원문(빈칸까지)");
+                for piece in got.split("\x1b[200~").skip(1) {
+                    let inner = piece.split("\x1b[201~").next().unwrap().to_ascii_lowercase();
+                    assert!(!inner.is_empty(), "빈 표식 0");
+                    assert!(!IMAGE_EXTS.iter().any(|e| inner.contains(&format!(".{e}"))), "표식 하나에 그림 확장자가 온전히 들었다: {inner:?}");
+                }
+            }
+        }
+        let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+        assert_eq!(fence_lines("/a/x.png /b/y.jpg"), format!("{}{}{}", f("/a/x."), f("png /b/y."), f("jpg")));
+        assert_eq!(fence_lines("그림 없는 줄 v1.2 a.md"), f("그림 없는 줄 v1.2 a.md"), "그림이 없는 줄은 종전 바이트");
     }
 
     /// ★(설계 C D5′ · T6) 쓰기 사상 — Raw → Program(원바이트) · Fenced → Program(봉투 + 꼬리) · clear_first → Inject ·

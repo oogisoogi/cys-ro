@@ -4940,6 +4940,34 @@ fn byte_backup_user_io(dir: &Path, rel: &str, src: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// `<rel>.user` 에 앞서 보관한 **다른** 글이 있으면 덮기 전에 `<rel>.user.prev-<시각>[-n]` 으로 베껴 둔다(pack-heal · pack-rollback 과 같은
+/// 이름). 이번에 보관할 글과 같거나 이미 베껴 둔 글이면 늘리지 않는다. 실패 = 보관 실패(부른 쪽이 덮지 않고 미룬다).
+fn keep_prior_user(dir: &Path, rel: &str, incoming: &[u8], ts: u64) -> std::io::Result<()> {
+    let prior = dir.join(format!("{rel}.user"));
+    if !prior.is_file() {
+        return Ok(());
+    }
+    let old = std::fs::read(&prior)?;
+    let name = prior.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let kept = || {
+        prior.parent().and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(&format!("{name}.prev-")) && std::fs::read(e.path()).is_ok_and(|b| b == old)
+        })
+    };
+    if old == incoming || kept() {
+        return Ok(());
+    }
+    let mut dest = prior.with_file_name(format!("{name}.prev-{ts}"));
+    let mut n = 1u32;
+    while dest.symlink_metadata().is_ok() {
+        n += 1;
+        dest = prior.with_file_name(format!("{name}.prev-{ts}-{n}"));
+    }
+    write_atomic(&dest, &old)?;
+    println!("[init-pack] {rel}: 앞서 보관한 다른 글을 {} 로 남겼습니다.", dest.display());
+    Ok(())
+}
+
 /// 보관하지 못한 까닭 — 사용자에게 보일 짧은 말(경로·pid 없음 = 원장이 켤 때마다 바뀌지 않는다). 자세한 오류는 로그 줄이 싣는다.
 fn backup_fail_why(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -5913,7 +5941,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 if let Some(d) = user_src.as_deref() {
                     let user_path = dir.join(format!("{rel}.user"));
                     if std::fs::read_to_string(&user_path).ok().as_deref() != Some(d) {
-                        match write_atomic(&user_path, d.as_bytes()) {
+                        match keep_prior_user(&dir, rel, d.as_bytes(), now_ts).and_then(|()| write_atomic(&user_path, d.as_bytes())) {
                             Ok(()) => {}
                             Err(e) if fallback_reason == "capture-failed" => {
                                 // ★성찰 차단 수리 2R-5(v2 §2 원칙 4 — 백업 불가면 덮지 않는다):
@@ -6018,8 +6046,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     let user_path = dir.join(format!("{rel}.user"));
                     let saved = match disk.as_deref() {
                         Some(d) if std::fs::read_to_string(&user_path).ok().as_deref() == Some(d) => Ok(()),
-                        Some(d) => write_atomic(&user_path, d.as_bytes()),
-                        None => byte_backup_user_io(&dir, rel, &path),
+                        Some(d) => keep_prior_user(&dir, rel, d.as_bytes(), now_ts).and_then(|()| write_atomic(&user_path, d.as_bytes())),
+                        None => std::fs::read(&path).map_or(Ok(()), |b| keep_prior_user(&dir, rel, &b, now_ts))
+                            .and_then(|()| byte_backup_user_io(&dir, rel, &path)),
                     };
                     // ★T3(D7): 원장 upsert 는 계보 인지 헬퍼 경유 — 크래시 창 재스윕 healed 가 영속된 merged 항목의 capture
                     // 포인터를 지우는 창의 봉인(v2 §4 공통 적용 규칙).
@@ -11576,6 +11605,42 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         assert_eq!(load_merge_pending(&pd).get(rel).and_then(|e| e["kind"].as_str()), Some("healed"));
         let left: Vec<_> = std::fs::read_dir(&pd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
         assert!(left.is_empty(), "임시 사본이 남지 않는다: {left:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-read-1225 2): 새 보관본이 앞서 보관한 **다른** 글을 덮지 않는다 — 앞 글은 `.user.prev-<시각>` 으로 남는다.
+    /// 치유(바탕 없음) · 합치기 충돌 · `--force` · 글자로 못 읽는 파일 네 길 모두 · 같은 글은 늘리지 않는다.
+    #[test]
+    fn earlier_user_copy_survives_the_next_backup() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-read-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        let rel = "skills/wuk/SKILL.md";
+        std::fs::create_dir_all(pd.join("skills/wuk")).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("v0\n") }).to_string()).unwrap();
+        const CP949: &[u8] = b"\x23\x20\xb8\xb6\xbd\xba\xc5\xcd\x0a";
+        let save = |mine: &[u8], vendor: &str, version: &str, force: bool| {
+            std::fs::write(pd.join(rel), mine).unwrap();
+            install_from_iter([(rel, vendor)], force, version, false, None).unwrap();
+            assert_eq!(std::fs::read(pd.join(rel)).unwrap(), vendor.as_bytes(), "전제: 새 판으로 바뀌었다({version})");
+            assert_eq!(std::fs::read(pd.join(format!("{rel}.user"))).unwrap(), mine, "마지막 글은 .user 에({version})");
+            let mut prev: Vec<Vec<u8>> = std::fs::read_dir(pd.join("skills/wuk")).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("SKILL.md.user.prev-"))
+                .map(|e| std::fs::read(e.path()).unwrap()).collect();
+            prev.sort();
+            prev
+        };
+        let sorted = |v: &[&[u8]]| { let mut v: Vec<Vec<u8>> = v.iter().map(|b| b.to_vec()).collect(); v.sort(); v };
+        let (one, two, three) = ("첫 글\n".as_bytes(), "둘째 글\n".as_bytes(), "셋째 글\n".as_bytes());
+        assert_eq!(save(one, "v1\n", "1.0.1", false), sorted(&[]), "처음이면 앞 글이 없다");
+        assert_eq!(save(two, "v2\n", "1.0.2", false), sorted(&[one]), "합치기 충돌");
+        assert_eq!(save(three, "v2\n", "1.0.2", true), sorted(&[one, two]), "--force");
+        assert_eq!(save(CP949, "v3\n", "1.0.3", false), sorted(&[one, two, three]), "글자로 못 읽는 파일");
+        assert_eq!(save(CP949, "v4\n", "1.0.4", false), sorted(&[one, two, three]), "같은 글이면 안 늘림");
+        assert_eq!(save(one, "v5\n", "1.0.5", false), sorted(&[one, two, three, CP949]), "읽을 수 없는 앞 글도 남는다");
+        assert_eq!(save(two, "v6\n", "1.0.6", false), sorted(&[one, two, three, CP949]), "이미 남긴 글은 또 베끼지 않는다");
         let _ = std::fs::remove_dir_all(&base);
     }
 

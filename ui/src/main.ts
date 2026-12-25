@@ -7402,6 +7402,7 @@ async function dropSeatOfGoneWs(ws: Workspace, sid: number): Promise<void> {
   if (settled()) return; // (ChatGPT F3) 두 번째 await 뒤 재판정
   const nw: Workspace = { id: wsCounter++, name: UNTITLED, tree: null, socket: sock };
   nw.deptGen = ws.deptGen;
+  nw.purgeRemainder = ws.purgeRemainder;
   workspaces.push(nw);
   arrangeWs(nw, { add: [{ sid }] });
   render();
@@ -9924,18 +9925,24 @@ async function purgeDept(ws: Workspace) {
       await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target);
     } catch (e) {
       // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
-      if (ws.deptGen && String(e).includes("[destroy] purge_remainder")) ws.purgeRemainder = true;
-      if (String(e).includes("gen_mismatch")) {
+      if (ws.deptGen && String(e).includes("[destroy] purge_remainder")) { ws.purgeRemainder = true; saveLayout(); }
+      if (/gen_mismatch|세대 불일치/.test(String(e))) { // 뒤의 것 = 옛 도구 묶음이 남은 기기의 말
+        let now = "";
         // 같은 번호로 새로 생긴 부서는 새 탭 없이 이 탭에 붙는다 — 지금 목록에 맞춰 두어야, 다시 확인한 뒤에는 지울 수 있다.
         try {
           const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; display_name?: string; gen?: string }> };
-          const row = Object.values(reg.depts ?? {}).find((d) => d.socket === socket);
-          ws.deptGen = row?.gen;
-          ws.purgeRemainder = !row;
-          if (row?.display_name) ws.name = row.display_name;
+          const hit = Object.entries(reg.depts ?? {}).find(([, d]) => sameSocket(d.socket, socket));
+          ws.deptGen = hit?.[1].gen;
+          ws.purgeRemainder = !hit;
+          if (hit) {
+            // 이름도 함께 바꾼다 — 세대만 바꾸면 다음 확인 창이 앞 부서의 이름으로 지금 부서를 지운다.
+            ws.name = hit[1].display_name || hit[0];
+            now = `이 탭은 지금 「${ws.name}」 부서입니다. `;
+            render();
+          }
           saveLayout();
         } catch { /* 목록을 못 읽으면 앞 세대를 그대로 둔다 — 다음에도 안전하게 거절된다. */ }
-        stickyToast(failId, "watchdog", "부서 목록이 바뀌었습니다", "부서 목록이 바뀌어 삭제를 멈췄습니다. 지울 부서가 맞는지 다시 확인하고 완전 삭제를 한 번 더 눌러 주세요.", undefined, String(e));
+        stickyToast(failId, "watchdog", "부서 목록이 바뀌었습니다", `부서 목록이 바뀌어 삭제를 멈췄습니다. ${now}지울 부서가 맞는지 다시 확인하고 완전 삭제를 한 번 더 눌러 주세요.`, undefined, String(e));
       } else if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
       } else {

@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { newlyRegisteredDepts } from "./wsreconcile";
+import { newlyRegisteredDepts, sameSocket } from "./wsreconcile";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
@@ -43,7 +43,7 @@ it("같은 번호를 재발급해도 배치를 다시 읽은 탭은 처음 세�
     let current = gen, saved = "", failure = "gen_mismatch";
     const calls: unknown[] = [], notices: string[] = [];
     const deps = {
-      newlyRegisteredDepts, T_REG: 10, rpcT: (p: unknown) => p, deptNameFromSocket: () => "dept-2",
+      newlyRegisteredDepts, sameSocket, render() {}, T_REG: 10, rpcT: (p: unknown) => p, deptNameFromSocket: () => "dept-2",
       claimFlight: () => true, releaseFlightWhenSettled() {}, noteDeptDaemonUp() {},
       IS_WINDOWS: false, daemonActionBlocked: () => false, wsLabel: () => "부서", purgeConfirmModal: () => true,
       localStorage: { setItem(_key: string, text: string) { saved = text; } },
@@ -85,4 +85,52 @@ it("같은 번호를 재발급해도 배치를 다시 읽은 탭은 처음 세�
       expect(calls[2]).toEqual({ socket, expectGen: "new", expectAbsent: true });
     }
   }
+});
+
+// r3 막음 1 · 큼 2 · 큼 4: 거절한 뒤의 탭은 지금 부서의 이름을 들어야 하고, 같은 파이프의 다른 표기와 옛 도구 묶음의 말도 알아들어야 한다.
+it("삭제를 거절한 탭은 지금 그 번호를 쓰는 부서로 이름과 세대를 함께 바꾼다", async () => {
+  const pipe = "\\\\.\\pipe\\cys-dept-dept-2", PIPE = "\\\\.\\PIPE\\cys-dept-dept-2";
+  for (const { tab, row, failure, name, gen, remainder } of [
+    { tab: "q2.sock", row: { socket: "q2.sock", gen: "B" }, failure: "[destroy] gen_mismatch", name: "dept-2", gen: "B", remainder: false },
+    { tab: "q2.sock", row: { socket: "q2.sock", gen: "B", display_name: "교육부" }, failure: "[destroy] gen_mismatch", name: "교육부", gen: "B", remainder: false },
+    { tab: PIPE, row: { socket: pipe, gen: "B" }, failure: "[destroy] gen_mismatch", name: "dept-2", gen: "B", remainder: false },
+    { tab: "q2.sock", row: { socket: "q2.sock", gen: "B" }, failure: "[destroy] dept-2: 세대 불일치(기대 A · 현재 B) — 닫지 않음", name: "dept-2", gen: "B", remainder: false },
+    { tab: "q2.sock", row: null, failure: "[destroy] gen_mismatch", name: "앞 부서", gen: undefined, remainder: true },
+  ]) {
+    const notices: string[] = [], asked: string[] = [], sent: unknown[] = [];
+    let saves = 0;
+    const ws: Record<string, unknown> = { id: 1, name: "앞 부서", socket: tab, deptGen: "A", tree: null };
+    const deps = {
+      ws, sameSocket, render() {}, T_REG: 10, rpcT: (p: unknown) => p, IS_WINDOWS: false, daemonActionBlocked: () => false,
+      wsLabel: (w: { name: string }) => w.name, purgeConfirmModal: (_n: string, _i: unknown, card: string) => { asked.push(card); return true; },
+      localStorage: { setItem() { saves++; } },
+      stickyToast(_id: string, _kind: string, _title: string, text: string) { notices.push(text); },
+      async invoke(cmd: string, args: unknown) {
+        if (cmd === "list_depts") return { depts: row ? { "dept-2": row } : {} };
+        if (cmd === "dept_purge_preview_by_socket") return { name: "dept-2" };
+        sent.push(args);
+        throw Error(failure);
+      },
+    };
+    const purge = new Function(...Object.keys(deps), `
+      let workspaces = [ws], groups = [], wsCounter = 2, activeWs = 0, groupCounter = 1;
+      let layoutLoaded = true, LAYOUT_KEY = "test", purgingDept = false, rotatingDaemon = false;
+      ${code}
+      return () => purgeDept(ws);
+    `)(...Object.values(deps));
+    await purge();
+    expect([ws.name, ws.deptGen, !!ws.purgeRemainder]).toEqual([name, gen, remainder]);
+    expect(notices[0]).toContain("다시 확인");
+    if (row) expect(notices[0]).toContain(name); // 다시 누르기 앞에 지금 부서의 이름을 말한다
+    expect(saves).toBeGreaterThan(0);
+    await purge();
+    expect(asked).toEqual(["앞 부서", name]); // 둘째 확인 창은 앞 부서의 이름을 쓰지 않는다
+    expect(sent[1]).toEqual(row ? { socket: tab, expectGen: "B" } : { socket: tab, expectAbsent: true });
+  }
+});
+
+it("자료만 남은 부서의 표식은 바로 저장되고 옮긴 탭에도 따라간다", () => {
+  const at = src.indexOf('includes("[destroy] purge_remainder")');
+  expect(src.slice(at, src.indexOf("\n", at))).toContain("saveLayout()");
+  expect(src).toContain("nw.deptGen = ws.deptGen;\n  nw.purgeRemainder = ws.purgeRemainder;");
 });

@@ -1227,7 +1227,7 @@ fn is_launch_write_err(e: &str) -> bool {
 
 // Return·폴더 승인 거절에도 기동 태그가 붙는다. 기동 글 수락 여부는 임대 사용 여부와 무관하다.
 fn launch_text_accepted(sid: u64) -> bool {
-    lease_launch_sent(sid) || launch_sent_fresh(sid)
+    !launch_was_zero(sid) && (lease_launch_sent(sid) || launch_sent_fresh(sid))
 }
 
 /// ★(B-360 R2 revise · head decision) Which write a kept pane's REFUSED / UNKNOWN came from.
@@ -18927,7 +18927,7 @@ fn boot_agent_on_surface(
     if effective_resume {
         lease_commit_launch(role, agent, session_id, sid)?;
     }
-    authoritative_paste_settled(
+    let pasted = authoritative_paste_settled(
         |p| request("surface.send_text", p),
         // (1.1.8 병합: 우리 v116 표지를 한 줄 안·`authoritative` 앞에 둔다 — 원작자 소스 핀이 `"authoritative": true})` 줄을 센다.)
         json!({"surface_id": sid, "text": send, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
@@ -18954,7 +18954,13 @@ fn boot_agent_on_surface(
         "surface.send_key",
         json!({"surface_id": sid, "key": "Return", "authoritative": true}),
     )
-    .map_err(tag_launch_write)?;
+    .map_err(|e| {
+        // 에이전트 좌석의 글은 데몬이 쥐고 있다가 Return 과 한 번에 쓴다 — 그 쓰기가 거절되면 글도 0바이트다(다음 복원이 곧 다시 해도 된다).
+        if pasted["held"].as_str() == Some("awaiting_submit") && is_journal_refusal(&e) {
+            lease_note_launch_zero(sid);
+        }
+        tag_launch_write(e)
+    })?;
     lease_note_return(sid); // ★(codex 1R MAJOR 4) 기동 줄 Return 이 받아들여졌다 = 이 회차의 실제 기동 시도(복원 회차의 역할별 증거 줄 재료)
     // ★Phase 5 ①a: agent_meta를 기동 직후(readiness 폴링 前)에 등록한다. 등록이 폴링 뒤(step 5)에만
     // 있으면 readiness 미확인·restore 중 stall 시 meta=None으로 남아 → 사망감지 스킵(governance.rs)
@@ -62287,15 +62293,23 @@ mod b360_tests {
     #[cfg(unix)]
     #[test]
     fn cx_cysr_q2_in_seat_return_refusal_keeps_mark() {
-        for text_ok in [false, true] {
+        // 가운데 = 데몬이 글을 쥔 채 답하고 Return 과 함께 거절(0바이트) → 표식을 풀어 다음 복원이 다시 띄운다.
+        for (text_ok, held) in [(false, false), (true, true), (true, false)] {
             let refused = r2c_reply(&journal_err());
-            let launch = if text_ok { r2c_ok(json!({})) } else { refused.clone() };
+            let launch = if held {
+                r2c_ok(json!({"held": "awaiting_submit", "request_id": "r-1"}))
+            } else if text_ok {
+                r2c_ok(json!({}))
+            } else {
+                refused.clone()
+            };
             let seat = R2rMode::InSeat { sid: 7, launch, directive: r2c_ok(json!({})) };
             let (rc, out, err, calls, _) = r2r_restore_with_return(vec![("worker", seat)], refused);
             assert_eq!(rc, 90, "{out} {err}");
             assert_eq!(r2c_count(&calls, "surface.send_text"), 1);
             assert_eq!(calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"), text_ok);
-            assert_eq!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), !text_ok, "{err}");
+            assert_eq!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), !text_ok || held, "{err}");
+            assert_eq!(out.contains("기동 글이 들어간 뒤 입력이 거절됐습니다"), text_ok && !held, "{out}");
             assert_eq!(r2c_count(&calls, "surface.create"), 0);
         }
     }

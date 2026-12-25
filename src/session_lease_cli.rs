@@ -394,6 +394,9 @@ static LAUNCHED: std::sync::Mutex<Option<std::collections::HashMap<u64, bool>>> 
 
 pub(crate) fn lease_note_launch(surface_id: u64, resumed: bool) {
     LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id, resumed);
+    if let Some(m) = LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&surface_id); // 다시 친 기동 글은 새로 잰다
+    }
 }
 
 /// 시험 전용 — 프로세스 전역 기록 비우기(시험 사이 좌석 번호 기록이 새지 않게).
@@ -402,6 +405,7 @@ pub(crate) fn lease_forget_launches() {
     *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn launched(surface_id: u64) -> Option<bool> {
@@ -427,6 +431,19 @@ pub(crate) fn lease_note_fresh_launch(surface_id: u64) {
 
 pub(crate) fn launch_sent_fresh(surface_id: u64) -> bool {
     FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
+}
+
+/// 데몬이 기동 글을 치지 않고 쥐고 있다가(`held`) Return 과 함께 거절한 좌석 — 글도 Return 도 0바이트라 「기동 글이 들어갔다」 가 아니다.
+/// 「시도」 증거(`FRESH_LAUNCH_SENT`)는 그대로 둔다(phoenix 의 셈은 종전과 같다) · 잇는 기동의 임대는 「기동 전」 으로 되돌린다.
+static LAUNCH_ZERO: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_launch_zero(surface_id: u64) {
+    lease_note_launch(surface_id, false);
+    LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+pub(crate) fn launch_was_zero(surface_id: u64) -> bool {
+    LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
 }
 
 /// 그 좌석에 **저장 대화를 잇는** 기동 줄을 치고 Return 까지 보냈는가(Return 전 대조 실패로 「기동 전」 으로 되돌린 좌석은 아니다).

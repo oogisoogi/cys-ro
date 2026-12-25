@@ -1789,6 +1789,39 @@ mod tests {
         }
     }
 
+    /// ★1.1.28 (TICKET=cysr-1128-fence-1226) A body fenced line by line enters the PTY as ONE offered write (its lines and raw
+    /// newlines can never be separated by another sender or by a Return). A short write at ANY byte is continued by the same
+    /// request before anything else, so no fence stays open. Only a receiver lost right at that cut stops it: then nothing more
+    /// is typed - no Return either (the same stop as every fenced direct body; the writer never types into a lost receiver).
+    #[test]
+    fn a_line_fenced_body_is_one_write_and_no_short_write_leaves_a_fence_open() {
+        let text = "첫 줄 보고입니다 그대로 읽어 주십시오\n\n\t둘째\n/셋째 줄";
+        let body = crate::handlers::fence_lines(text);
+        let plan = Plan::raw(&body).with_submit(0, 0);
+        let want = [body.as_bytes(), b"\r"].concat();
+        let balanced = |b: &[u8]| {
+            let t = String::from_utf8_lossy(b).into_owned();
+            t.matches("\x1b[200~").count() == 3 && t.matches("\x1b[201~").count() == 3
+        };
+        let mut w = Rec::new();
+        run_job(&mut w, &job(plan.clone(), FakeProof::healthy()));
+        assert_eq!(w.attempts, 2, "one write for the whole body, one for its Return");
+        assert_eq!(w.bytes(), want);
+        for cut in 1..body.len() {
+            let mut w = Rec::new();
+            w.script.extend([Step::Short(cut)]);
+            let ex = run_job(&mut w, &job(plan.clone(), FakeProof::healthy()));
+            assert!(matches!(ex.terminal, Terminal::WrittenSubmitted { .. }), "cut {cut}: {:?}", ex.terminal);
+            assert!(w.bytes() == want && balanced(&w.bytes()), "cut {cut}");
+            // The receiver is lost at the cut: the accepted prefix is all there is.
+            let mut w = Rec::new();
+            w.script.extend([Step::Short(cut)]);
+            let ex = run_job(&mut w, &job(plan.clone(), FakeProof::failing_at(0, ProofLoss::AgentDead)));
+            assert_eq!(w.bytes(), body.as_bytes()[..cut], "cut {cut}");
+            assert!(!ex.envelope.submitted, "cut {cut}: a Return after a lost receiver");
+        }
+    }
+
     /// S-T21a: cancellation before bytes, between returned calls and during prescribed spacing;
     /// never a destructor/cleanup byte and never a later phase.
     #[test]

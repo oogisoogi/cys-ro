@@ -4175,6 +4175,15 @@ fn return_absorbed_response(
 /// 2/20 앞부분 소실 · 울타리 0/40). 그 아래(사이클 PRENOTICE 146 B · 1줄 escalate · 짧은 쌍)는 종전 바이트다.
 const DIRECT_FENCE_MIN_BYTES: usize = 1000;
 
+/// ★1.1.28(TICKET=cysr-1128-fence-1226) 그 아래 구간에서 **줄마다** 싸기 시작하는 글자 수(바이트가 아니다). 실 claude 2.1.358(355 같음)은 맨글이 앞
+/// Return 이나 제 Return 과 한 번에 읽히면 붙여넣기로 보고 Return 을 줄바꿈으로 바꾼다 — 영문 64자부터 4/4 · 60자까지 0/4. 여유를 둬 40.
+/// 한 글자 답 · 메뉴 번호 · 짧은 대답은 이 아래라 맨글 그대로다.
+const DIRECT_FENCE_LINES_MIN_CHARS: usize = 40;
+
+/// ★줄마다 싼 바이트의 상한 — writer 가 한 번의 쓰기로 내는 크기([`crate::agent_write::MAX_CALL_BYTES`]) 안이어야 한 덩이로 들어간다.
+/// 넘으면(1000바이트 아래인데 줄이 수백 개인 글) 싸지 않는다(종전 바이트).
+const DIRECT_FENCE_LINES_MAX_BYTES: usize = crate::agent_write::MAX_CALL_BYTES;
+
 /// ★(0.14.42 · 설계 C D5′) 직접 경로 울타리를 거는 어댑터 — S49 로 실측한 Claude 만. codex·gemini(agy)·grok·
 /// 사용자 정의 어댑터는 실측 뒤 별도 결재로 넣는다(상수 1곳이 최소 면적).
 const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
@@ -4184,7 +4193,8 @@ const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
 pub(crate) enum DirectFence {
     /// v0.14.41 바이트 그대로(`Program(text)`).
     Raw,
-    /// `OPEN + 머리 + CLOSE + 꼬리` — 머리 = 끝 제출 꼬리 앞 본문, 꼬리 = CR 을 담은 끝 `[\r\n]*`(없으면 빈 것).
+    /// 큰 글·안쪽 CR = `OPEN + 머리 + CLOSE + 꼬리`(머리 = 끝 제출 꼬리 앞 본문, 꼬리 = CR 을 담은 끝 `[\r\n]*` · 없으면 빈 것).
+    /// 그 밖(★1.1.28) = 줄마다 `OPEN + 줄 + CLOSE` 이고 줄바꿈은 맨 글자([`fence_lines`]). 어느 꼴인지는 글만 보고 정한다([`fence_whole`]).
     Fenced,
 }
 
@@ -4199,6 +4209,55 @@ struct DirectFenceFlags {
     clear_first: bool,
     /// `cfg!(unix)` — Windows 직접 경로는 무변경.
     platform_ok: bool,
+    /// ★1.1.28 줄마다 싸는 새 구간을 켜는가 — 유닉스만(윈도우의 ConPTY 는 아직 안 쟀다 · 큰 글은 종전대로 싼다).
+    lines_ok: bool,
+}
+
+/// ★1.1.28 통째로 싸는 글인가(순수) — 1000바이트 이상이거나 머리에 CR 이 있다(종전 두 대상 그대로).
+fn fence_whole(text: &str) -> bool {
+    text.len() >= DIRECT_FENCE_MIN_BYTES || split_submit_tail(text).0.contains('\r')
+}
+
+/// ★1.1.28 줄마다 싸기 — 빈 줄은 줄바꿈만, 줄바꿈은 표식 **밖**의 맨 글자다. 통째로 싸면 줄바꿈이 셋 이상일 때 claude 가 그 글을
+/// `<pasted_content>` 로 감싸 모델에 주지만(100자여도 4/4), 줄마다 싸면 맨글과 같은 글로 남는다(0/4 · 글과 줄바꿈 그대로).
+/// 맨 끝 줄바꿈은 **마지막 표식 안**에 든다 — 맨 글자로 두면 뒤따르는 Return 과 붙어 읽혀 그 Return 이 줄바꿈이 된다(4/4 상함 · 안에 두면 0/4).
+/// 끝에 빈 표식을 붙이는 꼴은 쓰지 않는다(빈 붙여넣기는 claude 에게 「클립보드의 그림을 붙여라」 일 수 있다).
+pub(crate) fn fence_lines(text: &str) -> String {
+    let core = text.trim_end_matches('\n');
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut lines = core.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() {
+            out.push_str(&cys::paste_fence::wrap(&format!("{line}{}", &text[core.len()..])));
+        } else {
+            if !line.is_empty() {
+                out.push_str(&cys::paste_fence::wrap(line));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 맨 끝 줄바꿈이 이보다 많은 글은 싸지 않는다 — 한 표식 안의 줄바꿈이 셋이면 꼬리표가 붙는다.
+const DIRECT_FENCE_LINES_MAX_TRAILING_LF: usize = 2;
+
+/// ★1.1.28 슬래시 명령인가(순수) — 첫 낱말이 `/이름`(영숫자·`_`·`-`·`:`)뿐이다. `/Users/…` 같은 경로는 아니다.
+fn is_slash_command(head: &str) -> bool {
+    let first = head.trim_start().split_whitespace().next().unwrap_or("");
+    first.strip_prefix('/').is_some_and(|n| {
+        !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+    })
+}
+
+/// ★1.1.28 줄마다 싸는 구간인가(순수) — CR 없음 ∧ 1000바이트 미만 ∧ 40자 이상 ∧ 슬래시 명령 아님 ∧ 싼 바이트가 한 번의 쓰기 안.
+fn fence_lines_band(text: &str) -> bool {
+    text.len() < DIRECT_FENCE_MIN_BYTES
+        && !text.contains('\r')
+        && text.trim_end().chars().count() >= DIRECT_FENCE_LINES_MIN_CHARS
+        && !is_slash_command(text)
+        && text.len() - text.trim_end_matches('\n').len() <= DIRECT_FENCE_LINES_MAX_TRAILING_LF
+        && fence_lines(text).len() <= DIRECT_FENCE_LINES_MAX_BYTES
 }
 
 /// 끝 제출 꼬리 분리(순수): 본문 끝의 `[\r\n]*` 연속이 **CR 을 담고 있으면** 그것을 꼬리로 떼어 낸다(자동 제출
@@ -4225,12 +4284,13 @@ fn ends_with_image_ext(s: &str) -> bool {
 
 /// ★(0.14.42 · 설계 C D5′ + S34 CRLF) 직접 경로 울타리 판정(순수 · 관측은 클로저).
 ///
-/// 대상 둘(나머지는 전부 `Raw` = v0.14.41 바이트):
+/// 대상 셋(나머지는 전부 `Raw` = v0.14.41 바이트):
 ///   ① **안쪽 CR 본문**(S34 CRLF 결함) — 머리에 CR 이 있으면 크기와 무관하게 봉투를 건다. 종전에는 CR 마다
 ///      TUI 가 제출해 한 본문이 제출 여러 개로 쪼개졌다(미니 S34 cli_pair crlf 10/10 · 벤치 S34 10/10). 큐 경로는
 ///      이미 봉투 안에 싣고 있었다(같은 본문 · 같은 의미). 끝 CR 꼬리(자동 제출)는 봉투 **밖**에 그대로 둔다 —
 ///      S49: 울타리 + CR 은 τ=0 에서도 제출된다. 셸 좌석은 아래 좌석 술어로 빠진다(셸 의미 = 줄마다 실행 보존).
 ///   ② **1000 B 이상 평문**(설계 D5′) — CR 없는 여러 줄 평문. 조각 간격이 벌어지는 부하 조건의 앞부분 소실 방어.
+///   ③ ★1.1.28 **40자 이상 1000 B 미만 평문**(유닉스) — 맨글이 Return 과 한 번에 읽히면 앞뒤 글이 붙거나 제출이 안 된다. 줄마다 싼다.
 /// 공통 제외: 사람·권위·clear_first·비유닉스 · 평문 아님(\t \n \r 외 C0 · DEL · C1 — ESC 가 든 본문은 종전 원문) ·
 /// `!` 접두(Claude bash 모드) · 이미지 경로 끝 · 좌석 술어 실패 · 킬 스위치 · 2004 꺼짐.
 /// 단락 순서 고정: 싼 순수 조건 → 본문 스캔 → 클로저(락·시스템콜·원자 읽기)는 뒤에, 앞 조건이 실패하면 호출 0.
@@ -4247,7 +4307,7 @@ fn direct_fence_mode(
     let (head, _tail) = split_submit_tail(text);
     let interior_cr = head.contains('\r');
     let big_plain = text.len() >= DIRECT_FENCE_MIN_BYTES && !text.contains('\r');
-    if !(interior_cr || big_plain) {
+    if !(interior_cr || big_plain || (flags.lines_ok && fence_lines_band(text))) {
         return DirectFence::Raw;
     }
     if !text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')) {
@@ -4299,6 +4359,7 @@ fn direct_fence_disabled(daemon: &Daemon) -> bool {
 fn direct_fence_bytes(text: &str, fence: DirectFence) -> std::borrow::Cow<'_, [u8]> {
     match fence {
         DirectFence::Raw => std::borrow::Cow::Borrowed(text.as_bytes()),
+        DirectFence::Fenced if !fence_whole(text) => std::borrow::Cow::Owned(fence_lines(text).into_bytes()),
         DirectFence::Fenced => {
             let (head, tail) = split_submit_tail(text);
             let mut v = cys::paste_fence::wrap(head).into_bytes();
@@ -9024,7 +9085,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   gate_kind·draft_gate·타이핑 가드·원장·input_injected 는 원문 기준 그대로다(더 보수적).
             let fence = direct_fence_mode(
                 &text,
-                DirectFenceFlags { human, authoritative, clear_first, platform_ok: !cys::win_input_guards_legacy() }, // ★J-📌1
+                DirectFenceFlags { human, authoritative, clear_first, platform_ok: !cys::win_input_guards_legacy(), lines_ok: cfg!(unix) }, // ★J-📌1
                 || direct_fence_seat_ok(&surface),
                 || direct_fence_disabled(daemon),
                 || surface.bracketed_paste.load(Ordering::Relaxed),
@@ -9070,8 +9131,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let agent_seat = surface.agent_meta.lock().unwrap().is_some();
             let submit_param = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
             let written = direct_fence_bytes(&text, fence).into_owned();
+            // ★1.1.28 줄마다 싼 글은 **원문**의 끝으로 가른다 — 표식 때문에 「줄바꿈으로 끝나는 글은 바로 쓴다」 는 종전 갈래가 바뀌지 않게.
+            let intent_bytes: &[u8] = if fence == DirectFence::Fenced && !fence_whole(&text) { text.as_bytes() } else { &written };
             let agent_intent =
-                direct_agent_intent(agent_seat, human, machine_origin, clear_first, submit_param, &written);
+                direct_agent_intent(agent_seat, human, machine_origin, clear_first, submit_param, intent_bytes);
             if agent_intent == Some(DirectAgentIntent::Held) {
                 return Reply::Single(hold_direct_body(
                     daemon, &surface, &id, &text, fence, verified_from, caller_pid, &params, received.at,
@@ -20602,7 +20665,7 @@ mod tests {
     #[test]
     fn c_direct_fence_mode_decision_table() {
         use std::cell::Cell;
-        let base = DirectFenceFlags { human: false, authoritative: false, clear_first: false, platform_ok: true };
+        let base = DirectFenceFlags { human: false, authoritative: false, clear_first: false, platform_ok: true, lines_ok: false }; // 새 구간(줄마다)은 아래 표
         let calls = Cell::new([0u32; 3]);
         let bump = |i: usize| {
             let mut c = calls.get();
@@ -20670,6 +20733,85 @@ mod tests {
         assert_eq!(split_submit_tail("a\r\nb\n"), ("a\r\nb\n", ""), "CR 없는 끝 LF 는 본문");
         assert_eq!(split_submit_tail("a\r\n"), ("a", "\r\n"));
         assert_eq!(split_submit_tail(""), ("", ""));
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-fence-1226) 줄마다 싸는 구간의 결정표와 바이트 — 위 표(종전 두 대상)는 이 갈래를 끈 채 그대로다.
+    #[test]
+    fn fence_lines_band_decision_and_bytes() {
+        use DirectFence::*;
+        let on = DirectFenceFlags { human: false, authoritative: false, clear_first: false, platform_ok: true, lines_ok: true };
+        let m = |t: &str| direct_fence_mode(t, on, || true, || false, || true);
+        let b = |t: &str| String::from_utf8(direct_fence_bytes(t, m(t)).into_owned()).unwrap();
+        let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+        let (a39, a40, ko40) = ("a".repeat(39), "a".repeat(40), "가".repeat(40));
+        // 문턱은 글자 수다(한글 40자 = 120바이트 · 39자 = 맨글).
+        assert_eq!((m(&a39), m(&a40), m(&"가".repeat(39)), m(&ko40)), (Raw, Fenced, Raw, Fenced));
+        assert_eq!(m(&format!("{a39}\n\n")), Raw, "끝 줄바꿈은 글자 수에 안 든다");
+        for short in ["1", "y", "2\n", "네 진행하세요"] {
+            assert_eq!(m(short), Raw, "짧은 답은 맨글: {short:?}");
+        }
+        assert_eq!(b(&a40), f(&a40), "한 줄 = 통째와 같은 바이트");
+        // 줄바꿈은 표식 밖 · 빈 줄 · 탭 · 맨 끝 줄바꿈 · 둘째 줄의 빗금과 느낌표.
+        let l = "보고 한 줄입니다 그대로 읽어 주십시오";
+        for lines in [
+            vec![l, l, l, l, l],
+            vec![l, "", "", l],
+            vec![l, "\t들여쓴\t줄", l],
+            vec![l, "/clear 라고 적힌 둘째 줄", "! 로 시작하는 줄"],
+            vec!["", l, l],
+        ] {
+            let text = lines.join("\n");
+            let want = lines.iter().map(|x| if x.is_empty() { String::new() } else { f(x) }).collect::<Vec<_>>().join("\n");
+            assert_eq!(b(&text), want, "{text:?}");
+            let bare = want.replace("\x1b[200~", "").replace("\x1b[201~", "");
+            assert_eq!(bare, text, "표식을 걷으면 원문 그대로");
+            assert_eq!(
+                crate::state::normalize_input_text(&want).replace(' ', ""),
+                crate::state::normalize_input_text(&text).replace(' ', ""),
+                "화면 대조용 기록도 같은 글로 읽힌다"
+            );
+        }
+        // 맨 끝 줄바꿈 = 마지막 표식 안 · 셋 이상이면 싸지 않는다.
+        for tail in ["\n", "\n\n"] {
+            assert_eq!(b(&format!("{l}\n{l}{l}{tail}")), format!("{}\n{}", f(l), f(&format!("{l}{l}{tail}"))), "{tail:?}");
+        }
+        assert_eq!(m(&format!("{l}{l}\n\n\n")), Raw);
+        // 큰 글과 안쪽 CR 은 종전 그대로 통째로 · 끝 CR(자동 제출)은 종전 그대로 맨글.
+        let big = format!("{}\n{}", "a".repeat(600), "b".repeat(600));
+        assert_eq!(b(&big), f(&big));
+        assert_eq!(b("a\r\nb"), f("a\r\nb"));
+        assert_eq!(m(&format!("{a40}\r")), Raw);
+        // 맨글로 남는 것.
+        for raw in [
+            format!("/clear {a40}"),
+            format!("/plugin:do-it_2 {a40}"),
+            format!("!echo {a40}"),
+            format!("{a40}.png"),
+            format!("{a40}\x1b[201~{a40}"),
+            format!("{a40}\u{9b}201~{a40}"),
+        ] {
+            assert_eq!((m(&raw), b(&raw)), (Raw, raw.clone()), "{raw:?}");
+        }
+        assert_eq!(m(&format!("/Users/x/a.md 를 읽고 답하십시오 {a40}")), Fenced, "경로로 시작하는 글은 명령이 아니다");
+        // 싼 바이트가 한 번의 쓰기를 넘으면 싸지 않는다(1000바이트 아래인데 줄이 수백 개).
+        let many = format!("{}가", "가\n".repeat(248));
+        assert!(many.len() < 1000 && fence_lines(&many).len() > 300);
+        let tiny = format!("{}a", "a\n".repeat(498));
+        assert!(tiny.len() < 1000 && fence_lines(&tiny).len() > DIRECT_FENCE_LINES_MAX_BYTES);
+        assert_eq!((m(&many), m(&tiny)), (Fenced, Raw));
+        // 앞의 조건들은 새 구간에도 그대로 — 사람 · 권위 · 비우고 제출 · 플랫폼 · 좌석 · 스위치 · 2004.
+        for fl in [
+            DirectFenceFlags { human: true, ..on },
+            DirectFenceFlags { authoritative: true, ..on },
+            DirectFenceFlags { clear_first: true, ..on },
+            DirectFenceFlags { platform_ok: false, ..on },
+            DirectFenceFlags { lines_ok: false, ..on },
+        ] {
+            assert_eq!(direct_fence_mode(&a40, fl, || true, || false, || true), Raw);
+        }
+        for (seat, off, bp) in [(false, false, true), (true, true, true), (true, false, false)] {
+            assert_eq!(direct_fence_mode(&a40, on, || seat, || off, || bp), Raw);
+        }
     }
 
     /// ★(설계 C D5′ · T6) 쓰기 사상 — Raw → Program(원바이트) · Fenced → Program(봉투 + 꼬리) · clear_first → Inject ·
@@ -20873,6 +21015,25 @@ mod tests {
         let (_, got) = send(&big, json!({}));
         eqb!(got, big.as_bytes(), "킬 스위치 파일이면 원문");
         std::fs::remove_file(&off_file).unwrap();
+        // ★1.1.28(TICKET=cysr-1128-fence-1226) 40자 이상 1000바이트 미만 = 줄마다(유닉스) · 손잡이 둘로 끄면 앞 판과 같은 바이트 · 다른 어댑터는 원문.
+        let ml = "첫 줄 보고입니다 그대로 읽어 주십시오\n\t들여쓴 둘째 줄\n\n/clear 라는 글자가 든 넷째 줄\n다섯째 줄";
+        let want: Vec<u8> = ml.split('\n').map(|l| if l.is_empty() { vec![] } else { fence(l) }).collect::<Vec<_>>().join(&b'\n');
+        let (_, got) = send(ml, json!({}));
+        eqb!(got, want, "여러 줄 글은 줄마다 · 줄바꿈은 맨 글자");
+        let (_, got) = send(&format!("{ml}\n"), json!({}));
+        eqb!(got, [&want[..want.len() - 6], b"\n\x1b[201~"].concat(), "맨 끝 줄바꿈은 마지막 표식 안");
+        std::fs::write(&off_file, b"").unwrap();
+        let (_, got) = send(ml, json!({}));
+        std::fs::remove_file(&off_file).unwrap();
+        eqb!(got, ml.as_bytes(), "파일 손잡이로 끄면 앞 판과 같은 바이트");
+        std::env::set_var("CYS_DIRECT_PASTE_FENCE", "0");
+        let (_, got) = send(ml, json!({}));
+        std::env::remove_var("CYS_DIRECT_PASTE_FENCE");
+        eqb!(got, ml.as_bytes(), "환경 손잡이로 끄면 앞 판과 같은 바이트");
+        *t.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
+        let (_, got) = send(ml, json!({}));
+        *t.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        eqb!(got, ml.as_bytes(), "claude 외 어댑터는 원문");
         // ⓚ 봉투 뒤 send_key Return
         let (_, got) = send(&big, json!({}));
         eqb!(got, fence(&big), "봉투(Return 전)");

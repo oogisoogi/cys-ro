@@ -8054,6 +8054,17 @@ pub(crate) struct ComposerBlock {
 /// 입력 블록이 거슬러 오를 수 있는 연속행 상한 — 넘으면 블록이 아니다(설명 불가 = 종전 판정).
 const COMPOSER_BLOCK_MAX_ROWS: usize = 200;
 
+/// 순수 — claude 가 위쪽을 접은 입력 상자의 윗 테두리인가(`─── ↑ 15 more ────…` · 실 claude 2.1.358 · 40행 좌석에서 15줄을 넘는 입력).
+fn is_folded_composer_top(row: &str) -> bool {
+    let t = row.trim();
+    let rest = t.trim_start_matches('─');
+    let Some(rest) = rest.strip_prefix(" ↑ ").filter(|_| rest.len() < t.len()) else {
+        return false;
+    };
+    let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    tail.len() < rest.len() && tail.strip_prefix(" more ").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c == '─'))
+}
+
 /// ★(FV2-1) 순수 — 화면 행(`vt100::Screen::rows`)·커서행·커서행의 커서 앞 조각에서 커서가 든 입력 블록을 찾는다.
 pub(crate) fn composer_block_of(
     rows: &[String],
@@ -8086,6 +8097,16 @@ pub(crate) fn composer_block_of(
                     parts.push(&row[k..]);
                     parts.reverse();
                     break (r, row[..k].to_string(), parts.join("\n"));
+                }
+                // ★1.1.28(TICKET=cysr-1128-fence-1226) 입력이 길어 위가 접힌 입력 상자 — 선두 마커 행은 화면에 없고 윗 테두리가 `─── ↑ N more ───` 다. 보이는
+                //   행들이 블록이다(본문 대조는 원래 꼬리로 한다). 빈 줄만 보이면 「빈 입력칸」 으로 읽히지 않게 블록이 아니다.
+                if is_folded_composer_top(row) && markers.iter().any(|m| m == "❯") {
+                    parts.reverse();
+                    let shown = parts.join("\n");
+                    if shown.trim().is_empty() {
+                        return None;
+                    }
+                    break (r, format!("{}\n❯", "─".repeat(row.chars().count().max(8))), shown);
                 }
                 if !continuation(row) {
                     return None;
@@ -34970,6 +34991,41 @@ mod tests {
         assert_eq!(submit_check_step(&O { dialog: true, ..own }), S::Wait("dialog"), "창 위에는 쓰지 않는다");
         assert_eq!(submit_check_step(&O { prompt_ready: false, ..own }), S::Wait("prompt"));
         assert_eq!(N, 3, "상한 3");
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-fence-1226) 위가 접힌 입력 상자(실 claude 2.1.358 의 화면 꼴) — 보이는 꼬리가 우리 본문이면 우리 것이고, 비운 화면은 평범한 빈 입력칸이다.
+    /// 덧친 글 · 다른 글 · 빈 줄만 · 접힘 표시가 아닌 줄 · 다른 마커의 좌석은 종전과 같다.
+    #[test]
+    fn folded_composer_top_is_the_head_of_the_block() {
+        use super::{composer_block_is_machine_body as own, composer_block_of, is_folded_composer_top as top};
+        let markers = vec!["❯".to_string()];
+        let body: Vec<String> = (0..30).map(|i| format!("줄 {i:02} 가나다라")).collect();
+        let fold = format!("─── ↑ 15 more {}", "─".repeat(60));
+        let screen = |top: &str, shown: &[String]| -> (Vec<String>, usize) {
+            let mut r = vec!["❯ HELLO".to_string(), String::new(), "⏺ 알겠습니다.".into(), String::new(), top.to_string()];
+            r.extend(shown.iter().map(|l| format!("  {l}")));
+            let cr = r.len() - 1;
+            r.extend(["─".repeat(74), "  ⏵⏵ auto mode on".into()]);
+            (r, cr)
+        };
+        let norm = crate::state::normalize_input_text(&body.join("\n"));
+        let (rows, cr) = screen(&fold, &body[15..]);
+        let b = composer_block_of(&rows, &markers, cr, &rows[cr]).expect("접힌 입력칸도 블록이다");
+        assert!(own(Some(&b.before_cursor), Some(&norm)), "{b:?}");
+        assert!(b.as_empty_prompt.ends_with(&format!("{}\n❯\n{}\n  ⏵⏵ auto mode on", "─".repeat(74), "─".repeat(74))), "{}", b.as_empty_prompt);
+        let mut typed = body[15..].to_vec();
+        typed.last_mut().unwrap().push_str(" 사람이 덧친 글");
+        let (r2, c2) = screen(&fold, &typed);
+        assert!(!own(composer_block_of(&r2, &markers, c2, &r2[c2]).as_ref().map(|b| b.before_cursor.as_str()), Some(&norm)), "덧친 글");
+        let (r3, c3) = screen(&fold, &vec![String::new(); 15]);
+        assert!(composer_block_of(&r3, &markers, c3, &r3[c3]).is_none(), "빈 줄만 = 빈 입력칸이 아니다");
+        assert!(composer_block_of(&rows, &["›".to_string()], cr, &rows[cr]).is_none(), "다른 마커의 좌석");
+        let (r4, c4) = screen(&"─".repeat(74), &body[15..]);
+        assert!(composer_block_of(&r4, &markers, c4, &r4[c4]).is_none(), "접힘 표시 없는 괘선 = 종전");
+        assert!(top("─ ↑ 3 more ─"));
+        for no in ["↑ 15 more ───", "─── ↑ more ───", "─── ↑ 15 more", "─── ↑ 15 more ── x", "─── ↓ 15 more ───", "────────", ""] {
+            assert!(!top(no), "{no:?}");
+        }
     }
 
     /// 세션 기록 대조 — 문자열 content · text 조각 배열 · 공백 무시 · user 아닌 레코드 무시 · 깨진 줄 무시.

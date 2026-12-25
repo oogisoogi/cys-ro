@@ -2378,6 +2378,47 @@ fn return_during_update_quiesce_carries_its_held_body_into_the_hold_log() {
     assert_eq!(q, ["REPORT", ""], "글이 사라지고 빈 Return 만 남았다");
 }
 
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H5) 끝에 CR·LF 가 붙은 직접 글과 「비우고 제출」 도 제출이다 — 넘긴 뒤 첫 바이트 전에 온 다른 글은 분리 보류이고,
+/// 다 쓴 뒤에도 그 제출에서 80ms 를 뗀다. 끝나면 표식은 0 으로 내려가고 보류된 글은 제 Return 으로 나간다. 사람 자판 글은 종전처럼 표식이 없다.
+#[cfg(unix)]
+#[test]
+fn self_submitting_and_clear_first_bodies_hold_the_next_body_off_their_submit() {
+    let fx = fx("h5");
+    for (i, (what, params)) in [
+        ("cr", json!({"text": "M|y|RAW\r"})),
+        ("lf", json!({"text": "M|y|RAW\n"})),
+        ("clear", json!({"text": "M|y|CLR", "clear_first": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = P + 760 + 10 * i as u32;
+        let t = agent_pane(&fx, &format!("worker-{}", 10 + i), base);
+        let _x = pane(&fx, &format!("worker-{}", 20 + i), base + 1);
+        let _y = pane(&fx, &format!("worker-{}", 30 + i), base + 2);
+        let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+        crate::agent_write::set_test_sync_settle(false);
+        let mut p = params;
+        p["surface_id"] = json!(t.id);
+        p["queued"] = json!(false);
+        let r = rpc(&fx, Some(base + 2), "surface.send_text", p);
+        assert_eq!(r["result"]["sent"], json!(true), "{what}: 전제 {r}");
+        assert_eq!(t.inject_track.submit_pending_raw(), 1, "{what}: 넘긴 제출에 표식이 없다");
+        restamp_handed(&t);
+        let b = direct(&fx, Some(base + 1), &t, "M|x|AAA");
+        assert!(msg(&b).contains("[draft_gate:submit_settling]"), "{what}: 넘긴 제출 바로 뒤에 다른 글을 받았다: {b}");
+        w.release();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while t.inject_track.submit_pending_raw() != 0 || t.write_tx.gate().pending() != 0 {
+            assert!(Instant::now() < deadline, "{what}: 표식이 남았다");
+            std::thread::yield_now();
+        }
+        let o = settle_obs(&t);
+        assert!(o.since_written_ms.is_some(), "{what}: 제출을 쓴 시각이 없다 = 바로 뒤 글이 붙는다: {o:?}");
+        crate::agent_write::set_test_sync_settle(true);
+    }
+}
+
 /// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.
 /// 종전에는 「진행 중」 표식이 첫 바이트에서야 올라 그 틈(원장 fsync 동안)의 본문이 큐 글의 Return 바로 뒤에 섰다. 걸쇠가 writer 를 첫 바이트 앞에
 /// 세워 그 틈을 붙든다. 배달이 끝나면 표식이 내려가고 같은 본문이 제 Return 으로 통과한다(보류가 남지 않는다).

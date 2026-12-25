@@ -9287,10 +9287,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             } else {
                                 surface.agent_proof()
                             },
-                            false,
+                            true, // ★1.1.28(H5) 비우고 제출도 제출이다 — 넘긴 순간부터 끝날 때까지 뒤 글은 분리 보류(종전 = 표식 없음 → 24ms 뒤에 붙어 섬)
                         ),
                         DirectAgentIntent::SelfSubmitting => {
-                            (crate::agent_write::Plan::raw(&written), surface.agent_proof(), false)
+                            // ★1.1.28(H5) 끝의 CR·LF 가 제 제출이다 — 위와 같은 표식. 「쓴 시각」 은 writer 가 본문을 다 쓴 때 찍는다.
+                            (crate::agent_write::Plan::raw(&written), surface.agent_proof(), true)
                         }
                         _ => (
                             crate::agent_write::Plan::raw(&written).with_submit(cr_min_gap_ms(), 0),

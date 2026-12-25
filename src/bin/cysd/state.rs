@@ -10103,7 +10103,8 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                             t.note_body(&body, job.body_owner);
                         }
                     }
-                    if ex.envelope.submitted {
+                    // ★1.1.28(TICKET=cysr-flaky-1226 · H5) 제 끝에 CR·LF 를 실은 본문(Return 단계 없음)도 다 썼으면 제출을 쓴 것이다 — 뒤 글이 80ms 를 뗀다.
+                    if ex.envelope.submitted || ex.wrote_self_submitting_body(&job.plan) {
                         t.submit_written();
                     }
                     t.end();

@@ -842,6 +842,12 @@ impl Executed {
             completed:Some(CompletedRun { request:job.request.clone(),key,plan:job.plan.clone(),terminal,
                 envelope:progress.envelope,native,resumed:job.resume.is_some(),journaled:false,journal_uncertain:job.journal.is_some(),terminal_owed:job.journal.is_some(),journal:job.journal.clone() }) }
     }
+    /// ★1.1.28(TICKET=cysr-flaky-1226 · H5) The plan has no Return phase, its raw body ends with CR/LF (it submits itself) and every byte of it was accepted.
+    pub(crate) fn wrote_self_submitting_body(&self, plan: &Plan) -> bool {
+        plan.submit.is_none()
+            && !plan.fenced
+            && plan.body.as_deref().is_some_and(|b| b.ends_with(['\r', '\n']) && self.envelope.body_offset == b.len())
+    }
     /// Body text accepted so far (lossy only at a short-write cut inside a character).
     pub fn accepted_body(&self, plan: &Plan) -> Option<String> {
         let b = plan.body.as_deref()?.as_bytes();

@@ -38461,6 +38461,25 @@ mod tests {
         json!({"role": role, "agent": "claude", "session_id": sess, "cwd": "/tmp", "claude_config_dir": "/cfg"})
     }
 
+    // TICKET=cx-cysr-fix-y2-1225 — 첫 줄은 미관측, 둘째 줄은 기록값을 쓸 수 있다.
+    #[cfg(unix)]
+    fn cx_cysr_fix_y2_launch_count(second: &str) -> usize {
+        let tmp = std::env::temp_dir();
+        let row = |id: &str, dir: &str, authority: &str| {
+            json!({"role":"worker","agent":"claude","session_id":id,"cwd":tmp,
+                   "claude_config_dir":tmp.join(dir),"config_dir_authority":authority})
+        };
+        let first = row("a", "first", "unobserved");
+        let next = row("b", second, "recorded");
+        restore_order_run(vec![first, next], json!([]), json!([]), false, None).len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_y2_same_recorded_dir() {
+        assert_eq!(cx_cysr_fix_y2_launch_count("first"), 1);
+    }
+
     /// TICKET=cx-cysr-fix-l1-1225 — 같은 역할의 서로 다른 대화. 좌석이 남지 않은 실패만 다음 줄로 넘어간다.
     #[cfg(unix)]
     #[test]

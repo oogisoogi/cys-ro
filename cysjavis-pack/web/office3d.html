@@ -2845,6 +2845,9 @@ async function talkSend(){
     if (talkKey === key){
       talkStatus.textContent = ok===null ? commandUnknown : '전달 실패 — 게이트 거부 또는 브리지 오류';
       if (!talkInput.value) talkInput.value = raw;
+    } else if (ok===false && !talkDrafts.has(key)){
+      // 돌아오면 미확인 경고가 보이지 않는다. 전달 실패가 확실한 글만 되살린다.
+      talkDrafts.set(key, raw);
     }
     return;
   }

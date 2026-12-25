@@ -3195,7 +3195,8 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None, *, check_s
                     rows, known = _live_role_surfaces_checked(socket)
                 except Exception:
                     rows, known = {}, False   # 못 읽은 것은 창이 바뀐 것이 아니다 — 방금 띄운 그 번호로 보낸다
-                if known and not any(s["surface"] == surface and not s["exited"] for s in rows.get(role, [])):
+                # 빈 목록은 데몬 미도달과 구별 못 한다. 전송 직전에만 이동 증거로 쓰지 않는다.
+                if known and rows and not any(s["surface"] == surface and not s["exited"] for s in rows.get(role, [])):
                     raise SeatChanged
             r = cys(*args, socket=socket, timeout=15)
             return r.returncode, (r.stdout or "") + ((r.stderr or "") if r.returncode else "")   # 실패면 까닭도(승인 창 거절)
@@ -3405,6 +3406,10 @@ def spawn_fresh_production(socket, role, agent, cwd=None):
     r = cys(*argv, socket=socket, timeout=60)
     # launch-agent 계약은 stdout 마지막 줄이다. 진단이나 잘린 앞부분에서 번호를 줍지 않는다.
     last = (r.stdout or "").rstrip().rsplit("\n", 1)[-1].strip()
+    # rc 1에는 닫기 실패도 있다. 같은 번호의 회수 성공만 구별한다(cys.rs run_launch_agent_opts).
+    if (r.returncode == 1 and re.fullmatch(r"surface:[0-9]+", last)
+            and "[launch-agent] failed surface %s closed (role 점유 해제)" % last in (r.stderr or "").splitlines()):
+        return {"rc": 1, "out": "기동 실패로 새 창을 닫음", "surface": None, "closed": True}
     return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400],
             "surface": last if re.fullmatch(r"surface:[0-9]+", last) else None}
 
@@ -4768,7 +4773,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 time.sleep(SPAWN_SETTLE)
                 alive = [s for s in live_role_surfaces(socket).get(role, []) if not s["exited"]]
                 expected = res.get("surface")
-                if expected:
+                if res.get("closed"):  # 번호 미수신과 다르다. 그 사이 생긴 다른 창도 고르지 않는다.
+                    alive = []
+                    for stage in STAGES:
+                        mark_stage(j, role, stage, False, res["out"])
+                    j["roles"][role].pop("surface", None)
+                    j["roles"][role]["outcome"] = "failed"
+                elif expected:
                     alive = [s for s in alive if s["surface"] == expected]
                 elif res.get("rc") or "surface" in res:  # launch-agent 결과에는 번호를 못 받아도 surface 칸이 있다.
                     alive = [s for s in alive if known and s["surface"] not in prior]

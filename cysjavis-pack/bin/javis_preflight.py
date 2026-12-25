@@ -2636,7 +2636,7 @@ class OnlyUsageError(Exception):
 
 
 class _ScheduleBusy(OSError):
-    """다른 저장이 예약 잠금을 쥔 경우만 부트 재시도 대상으로 구분한다."""
+    """예약 잠금 경합·일시적인 교체 실패를 부트 재시도 대상으로 구분한다."""
 
 
 class Preflight:
@@ -4466,9 +4466,11 @@ class Preflight:
             try:
                 self._with_schedule_lock(p, lambda path: self._report_schedule(path, cid, locked=True))
             except OSError as e:
-                tag = "[schedule-retry] " if isinstance(e, _ScheduleBusy) else ""
-                self.add(cid, WARN, tag + "schedule.json 수리 보류(%s) — 다음 부트 전체 점검 때 재시도. "
-                         "계속되면 예약 저장 종료·잠금 경로 권한 확인 후 --fix --only C16.report-schedule 재실행" % e)
+                retry = isinstance(e, (_ScheduleBusy, PermissionError))
+                tag = "[schedule-retry] " if retry else ""
+                when = "다음 부트에 상한 내 재시도. 계속되면" if retry else "다음 부트 전에 직접"
+                self.add(cid, WARN, tag + "schedule.json 수리 보류(%s) — %s 예약 저장 종료·경로와 권한 확인 후 "
+                         "--fix --only C16.report-schedule 재실행" % (e, when))
 
     def _report_schedule(self, p, cid, locked=False):
         def save():
@@ -4479,7 +4481,12 @@ class Preflight:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
                 shutil.copymode(p, tmp)
-                getattr(_lock, "replace_with_retry", os.replace)(tmp, p)
+                try:
+                    getattr(_lock, "replace_with_retry", os.replace)(tmp, p)
+                except OSError as e:
+                    if e.errno in (None, errno.EBUSY, errno.EAGAIN, errno.EINTR):
+                        raise _ScheduleBusy(str(e)) from e
+                    raise
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)

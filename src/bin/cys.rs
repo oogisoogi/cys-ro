@@ -33872,6 +33872,16 @@ fn unified_diff_via_cmd(vendor: &str, mine: &str, rel: &str) -> Option<String> {
     }
 }
 
+/// 팩이 스스로 남긴 곁 사본인가 — 배포 파일 이름 뒤에 `.user.prev-<시각>` · `.user.adopted-<시각>` · `.bak-<판>` 이 붙은 것. 배포 파일이 아닌 이름은
+/// 사용자의 것일 수 있어 아니라고 한다.
+fn is_pack_side_copy(rel: &str) -> bool {
+    [".user.prev-", ".user.adopted-", ".bak-"].iter().any(|mark| {
+        rel.rsplit_once(mark).is_some_and(|(base, tail)| {
+            tail.starts_with(|c: char| c.is_ascii_digit()) && cys::pack::PACK_ALL.iter().any(|(r, _)| *r == base)
+        })
+    })
+}
+
 /// ★W-E1(신뢰의 결정론 증명): 직전 설치 보존본(<pack>.prev — atomic_swap 이 1세대 보존)에서
 /// **파일 단위** 복원. 전량 스왑 롤백은 업데이트 후 쌓인 런타임 상태(memory/·SESSION_STATE)까지
 /// 과거로 되돌리는 신규 소실 사고를 만들므로 v1 은 파일 단위만 지원한다(전량은 오너 결정 보류).
@@ -33912,7 +33922,7 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
                 // ★T3(D12): .base(충돌 조상 사이드카)도 제외 — 무검증 복원 시 사후 3-way 조상
                 // 재료 오염 벡터(pack.prev 전량 복사로 유입 확정 실측).
                 if rel_s.starts_with('.') || rel_s.ends_with(".user") || rel_s.ends_with(".new")
-                    || rel_s.ends_with(".base")
+                    || rel_s.ends_with(".base") || is_pack_side_copy(&rel_s)
                 {
                     continue;
                 }
@@ -52160,6 +52170,17 @@ Check the spelling of the name, or if a path was included, verify that the path 
     }
 
     // TICKET=cx-cysr-last-1125b
+    /// 1.1.28(TICKET=cysr-1128-smalls2-1226 · O4): 되돌릴 목록에 팩이 남긴 곁 사본을 올리지 않는다. 사용자가 만든 이름은 그대로 보인다.
+    #[test]
+    fn cysr_1128_rollback_list_skips_side_copies() {
+        for r in ["README.md.user.prev-1766700000", "README.md.user.prev-1766700000-2", "README.md.user.adopted-1766700000", "agents.json.bak-1.1.27"] {
+            assert!(is_pack_side_copy(r), "{r}");
+        }
+        for r in ["README.md", "README.md.bak-내것", "skills/내것/노트.md.bak-1", "bin/내것.user.prev-1", "schedule.json"] {
+            assert!(!is_pack_side_copy(r), "{r}");
+        }
+    }
+
     #[test]
     fn pack_rollback_preserves_schedule_bytes() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

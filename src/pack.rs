@@ -6722,6 +6722,86 @@ fn same_staged_pack(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(left.read(&mut p[..1])? == 0 && right.read(&mut q[..1])? == 0)
 }
 
+/// 팩을 훑은 도장(1.1.28 · TICKET=cysr-1128-swap-fix-1226): 팩 상대 이름 → 폴더면 None · 파일이면 (크기, 고친 때, 바뀐 때, 파일 번호).
+/// 크기와 고친 때만으로는 같은 크기로 고치고 때를 되돌린 글을 놓친다 → 유닉스는 도구가 되돌릴 수 없는 ctime 과 inode 를 함께 본다. 윈도우는 std 에
+/// ctime 이 없어 만든 때를 대신 본다(NTFS 의 때는 100ns 눈금) — 거기서 같은 크기로 고치고 두 때를 다 되돌린 글은 못 알아본다.
+type PackStamps = std::collections::BTreeMap<PathBuf, Option<(u64, Option<std::time::SystemTime>, (i64, i64), u64)>>;
+
+/// `copy_dir_all` 과 같은 눈으로 훑는다(링크는 따라가고 FIFO 등은 없는 것). 훑는 사이 사라진 것도 없는 것이다. 예약과 그 잠금은 뺀다 — 따로 견준다.
+fn pack_stamps(root: &Path) -> Result<PackStamps, String> {
+    fn gone(e: &std::io::Error) -> bool { e.kind() == std::io::ErrorKind::NotFound }
+    fn walk(root: &Path, rel: &Path, out: &mut PackStamps) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(root.join(rel)) {
+            Err(e) if gone(&e) => return Ok(()),
+            v => v?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = rel.join(entry.file_name());
+            if rel == Path::new("schedule.json") || rel == Path::new("schedule.json.lock") { continue; }
+            let m = match std::fs::metadata(entry.path()) {
+                Err(e) if gone(&e) => continue,
+                v => v?,
+            };
+            if entry.file_type()?.is_dir() {
+                out.insert(rel.clone(), None);
+                walk(root, &rel, out)?;
+            } else if m.is_file() || m.is_dir() { // 폴더를 가리키는 링크는 파일처럼 둔다 — 옮기려 하면 복사처럼 실패로 멈춘다(빈 폴더로 바꾸지 않는다)
+                #[cfg(unix)]
+                let (changed, id) = { use std::os::unix::fs::MetadataExt; ((m.ctime(), m.ctime_nsec()), m.ino()) };
+                #[cfg(windows)]
+                let (changed, id) = { use std::os::windows::fs::MetadataExt; ((m.creation_time() as i64, 0), 0) };
+                out.insert(rel, Some((m.len(), m.modified().ok(), changed, id)));
+            }
+        }
+        Ok(())
+    }
+    let mut out = PackStamps::new();
+    walk(root, Path::new(""), &mut out).map_err(|e| format!("팩을 훑지 못해 설치를 멈췄습니다({}: {e})", root.display()))?;
+    Ok(out)
+}
+
+/// 두 도장에서 다른 이름(새로 생김 · 바뀜 · 지워짐) — 이름 차례라 폴더가 안의 것보다 앞이다.
+fn stamp_diff(a: &PackStamps, b: &PackStamps) -> std::collections::BTreeSet<PathBuf> {
+    a.keys().chain(b.keys()).filter(|p| a.get(*p) != b.get(*p)).cloned().collect()
+}
+
+/// 설치가 팩을 베낀 **뒤에** 팩에서 바뀐 것을 준비 폴더로 옮긴다(새로 생김 · 바뀜 = 다시 베낌 · 지워짐 = 지움). `seen` = 마지막으로 옮긴 때의 도장.
+/// 설치도 손댄 파일이면 어느 한쪽을 고를 수 없으므로 아무것도 안 옮기고 그 이름을 돌려준다(부른 쪽이 처음부터 다시). 바뀐 것이 없어질 때까지, 많아야
+/// `rounds` 번 — 쉬지 않고 적히는 기록이 있어도 끝난다.
+fn carry_late_changes(dir: &Path, staging: &Path, seen: &mut PackStamps, touched: &std::collections::BTreeSet<PathBuf>, rounds: usize) -> Result<Option<PathBuf>, String> {
+    for _ in 0..rounds {
+        let now = pack_stamps(dir)?;
+        let late = stamp_diff(seen, &now);
+        if late.is_empty() { break; }
+        if let Some(p) = late.iter().find(|p| touched.contains(*p)) { return Ok(Some(p.clone())); }
+        for p in late.iter().rev() {
+            // 붙박이 파일을 지운 것은 옮기지 않는다 — 설치는 빠진 붙박이를 채우는 일이다.
+            if !now.contains_key(p) && PACK_ALL.iter().any(|(rel, _)| Path::new(rel) == p) { continue; }
+            let to = staging.join(p);
+            match (seen.get(p), now.get(p)) {
+                (Some(None), Some(None)) | (None, _) => {}
+                (Some(None), _) => { let _ = std::fs::remove_dir(&to); } // 안에 남길 것이 있으면 남는다
+                _ => { let _ = std::fs::remove_file(&to); }
+            }
+        }
+        for p in late.iter() {
+            let (from, to) = (dir.join(p), staging.join(p));
+            let done = match now.get(p) {
+                None => Ok(()),
+                Some(None) => std::fs::create_dir_all(&to),
+                Some(_) => std::fs::copy(&from, &to).map(|_| ()),
+            };
+            match done {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !from.exists() => {} // 그 사이 또 사라짐 — 다음 훑기가 본다
+                v => v.map_err(|e| format!("설치 도중 바뀐 글을 옮기지 못해 설치를 멈췄습니다(팩은 그대로 · {}: {e})", from.display()))?,
+            }
+        }
+        *seen = now;
+    }
+    Ok(None)
+}
+
 /// 원자 교체 기반 init-pack 설치(§3.1). 현재 pack_dir을 staging에 전량 복사→install_into로 임베드
 /// 반영(preserve-gate·prune·.pack-version)→검증→원자 rename 교체→실 pack_dir에 config 격리 셋업.
 /// 중단(카피·반영·검증 중 abort)은 기존 pack_dir을 건드리지 않는다(원자성). 반환: (written, kept).
@@ -6765,6 +6845,7 @@ pub fn install_staged(
     let (written, kept) = loop {
         // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
         let _ = std::fs::remove_dir_all(&staging);
+        let mut seen = pack_stamps(&dir)?; // 베끼기 **앞** — 베끼는 사이 바뀐 것도 뒤에서 보인다
         // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
         if dir.try_exists().unwrap_or(true) {
             if let Err(e) = copy_dir_all(&dir, &staging) {
@@ -6784,6 +6865,7 @@ pub fn install_staged(
         // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
         let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
         let before = snapshot(&staging).inspect_err(|_| drop_staging())?;
+        let copied = pack_stamps(&staging).inspect_err(|_| drop_staging())?;
         let result = match install_into(
             staging.clone(),
             items.iter().copied(),
@@ -6808,6 +6890,18 @@ pub fn install_staged(
         }
         #[cfg(test)]
         if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        // ④ 그 사이 팩에 적힌 글을 옮긴다. 먼저 잠금 없이 한 번(대부분이 여기서 끝나고, 그 뒤 두 폴더가 같으면 바꾸지도 않는다) → 잠금을 쥔 뒤 바꾸기 바로 앞에 다시.
+        let touched: std::collections::BTreeSet<PathBuf> = {
+            let after = pack_stamps(&staging).inspect_err(|_| drop_staging())?;
+            let file = |m: &PackStamps, p: &PathBuf| matches!(m.get(p), Some(Some(_)));
+            stamp_diff(&copied, &after).into_iter().filter(|p| file(&copied, p) || file(&after, p)).collect()
+        };
+        let busy = |p: &Path| format!("팩의 글이 계속 바뀌어 설치를 멈췄습니다({}). 팩은 그대로입니다. 잠시 뒤 다시 시도하세요.", p.display());
+        if let Some(p) = carry_late_changes(&dir, &staging, &mut seen, &touched, 1).inspect_err(|_| drop_staging())? {
+            if retried { drop_staging(); return Err(busy(&p)); }
+            retried = true;
+            continue;
+        }
         if pack_prev_dir(&dir).join(PACK_VERSION_FILE).is_file() && same_staged_pack(&dir, &staging).unwrap_or(false) {
             let _ = std::fs::remove_dir_all(&staging);
             break result;
@@ -6822,6 +6916,15 @@ pub fn install_staged(
         if latest != before {
             let _ = std::fs::remove_dir(lock);
             if retried { drop_staging(); return Err("예약이 계속 바뀌어 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요.".into()); }
+            retried = true;
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        let clash = carry_late_changes(&dir, &staging, &mut seen, &touched, 3).inspect_err(|_| { let _ = std::fs::remove_dir(&lock); drop_staging(); })?;
+        if let Some(p) = clash {
+            let _ = std::fs::remove_dir(lock);
+            if retried { drop_staging(); return Err(busy(&p)); }
             retried = true;
             continue;
         }
@@ -16723,6 +16826,103 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             let _ = std::fs::remove_dir_all(base);
         }
         assert_eq!(got, [("link", true, true, true, false), ("dir", false, false, false, false), ("fifo", true, true, false, false), ("locked", false, true, true, false)]);
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-swap-fix-1226) 설치가 팩을 베낀 뒤에 적은 글 — 새로 · 바뀜(같은 크기로 고치고 때까지 되돌린 것 포함) · 지움이 새 팩에 그대로 온다.
+    /// 잠금 앞에서 한 번, 잠금을 쥔 뒤 한 번 더 끼어든다. 종전 = 모두 pack.prev 에만 남고 지운 것은 되살아났다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_swap_carries_late_writes() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("late-writes", &[], "1.0.0");
+        let put = |rel: &str, text: &str| {
+            let p = pd.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        for (rel, text) in [("round/WORKER_TODO.md", "- [ ] 하나\n"), ("round/gone.md", "지울 글"), ("memory/same.md", "AAAA"), ("skills/mine/SKILL.md", "내 스킬"),
+            ("skills/dropped/SKILL.md", "버릴 스킬"), ("round/SESSION_STATE.md", "처음\n"), ("round/kind", "파일")] { put(rel, text); }
+        fn append(p: PathBuf, text: &str) {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(p).unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+            append(dir.join("round/WORKER_TODO.md"), "- [x] 둘\n");
+            append(dir.join("round/SESSION_STATE.md"), "잠금 앞\n");
+            let same = dir.join("memory/same.md");
+            let at = std::fs::metadata(&same).unwrap().modified().unwrap();
+            std::fs::write(&same, "BBBB").unwrap();
+            std::fs::File::options().write(true).open(&same).unwrap().set_modified(at).unwrap();
+            std::fs::remove_file(dir.join("round/gone.md")).unwrap();
+            std::fs::remove_dir_all(dir.join("skills/dropped")).unwrap();
+            std::fs::create_dir_all(dir.join("skills/new/lib")).unwrap();
+            std::fs::write(dir.join("skills/new/lib/a.py"), "새 도구").unwrap();
+            std::fs::remove_file(dir.join("round/kind")).unwrap();
+            std::fs::create_dir(dir.join("round/kind")).unwrap();
+            std::fs::write(dir.join("round/kind/in.md"), "안").unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+                assert!(dir.join("schedule.json.lock").is_dir(), "바꾸기 바로 앞 = 잠금을 쥔 채");
+                append(dir.join("round/SESSION_STATE.md"), "잠금 뒤\n");
+                std::fs::remove_file(dir.join("skills/mine/SKILL.md")).unwrap();
+                std::fs::write(dir.join("skills/mine/other.md"), "다른 글").unwrap();
+            })));
+        })));
+        super::install_staged(false, None, false).unwrap();
+        assert!(pack_prev_dir(&pd).is_dir(), "전제: 폴더를 바꿨다");
+        let read = |rel: &str| std::fs::read_to_string(pd.join(rel)).ok();
+        let got: Vec<_> = ["round/WORKER_TODO.md", "round/SESSION_STATE.md", "memory/same.md", "round/gone.md", "skills/dropped/SKILL.md", "skills/new/lib/a.py", "round/kind/in.md", "skills/mine/SKILL.md", "skills/mine/other.md"]
+            .iter().map(|r| read(r)).collect();
+        let want: Vec<_> = [Some("- [ ] 하나\n- [x] 둘\n"), Some("처음\n잠금 앞\n잠금 뒤\n"), Some("BBBB"), None, None, Some("새 도구"), Some("안"), None, Some("다른 글")]
+            .iter().map(|v| v.map(String::from)).collect();
+        assert_eq!(got, want);
+        assert!(!pd.join("skills/dropped").exists() && !pd.join("schedule.json.lock").exists() && !init_staging_dir(&pd).exists());
+
+        // 바뀐 것 없는 재실행 도중에 적으면 옮긴 뒤 두 폴더가 같다 → 바꾸지도 않는다. 지운 붙박이는 설치가 채운다.
+        let prev = || std::fs::metadata(pack_prev_dir(&pd)).map(|m| std::os::unix::fs::MetadataExt::ino(&m)).unwrap();
+        let kept = prev();
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| append(dir.join("round/WORKER_TODO.md"), "- [x] 셋\n"))));
+        super::install_staged(false, None, false).unwrap();
+        assert!(read("round/WORKER_TODO.md").unwrap().ends_with("- [x] 셋\n") && prev() == kept);
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::remove_file(dir.join(PACK_ALL[0].0)).unwrap())));
+        super::install_staged(false, None, false).unwrap();
+        assert!(pd.join(PACK_ALL[0].0).is_file());
+        // 폴더를 가리키는 링크는 복사가 못 하는 꼴이다 — 빈 폴더로 바꿔 놓지 않고 멈춘다.
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::os::unix::fs::symlink(dir.join("round"), dir.join("skills/link")).unwrap())));
+        let err = super::install_staged(false, None, false).unwrap_err();
+        assert!(err.contains("skills/link") && pd.join("skills/link").is_symlink() && !init_staging_dir(&pd).exists(), "{err}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 설치도 손댄 파일을 그 사이 사람이 고치면 처음부터 한 번 다시 → 두 쪽 다 산다. 또 바뀌면 끝없이 돌지 않고 멈추며 팩은 그대로다.
+    #[test]
+    fn cysr_1128_swap_retries_once_on_a_file_both_changed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let head = "directives/MASTER_DIRECTIVE.md";
+        fn edit(dir: &Path) {
+            let p = dir.join("directives/MASTER_DIRECTIVE.md");
+            let old = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(p, format!("{old}내가 정한 것\n")).unwrap();
+        }
+        // 설치가 번번이 갈아 끼우는 꼴(옛 판 글 그대로)로 되풀이해 적는다 — 사람이 고친 글이 되면 설치는 손대지 않으므로 그냥 옮겨진다.
+        fn edit_again(dir: &Path) {
+            std::fs::write(dir.join("directives/MASTER_DIRECTIVE.md"), "옛 판의 지침\n").unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(edit_again)));
+        }
+        let (base, pd, _env) = txn_prestate("late-both", &[(head, "옛 판의 지침\n")], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(edit)));
+        super::install_staged(false, None, false).unwrap();
+        assert!(std::fs::read_to_string(pd.join(head)).unwrap().contains("내가 정한 것"));
+        assert_ne!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap().trim(), "1.0.0", "새 판은 들어갔다");
+        let _ = std::fs::remove_dir_all(base);
+
+        let (base, pd, _env) = txn_prestate("late-both2", &[(head, "옛 판의 지침\n")], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(edit_again)));
+        let err = super::install_staged(false, None, false).unwrap_err();
+        CYSR_1128_LATE.with(|f| f.set(None));
+        assert!(err.contains("계속 바뀌어") && err.contains(head), "{err}");
+        assert_eq!(std::fs::read_to_string(pd.join(head)).unwrap(), "옛 판의 지침\n");
+        assert!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap() == "1.0.0" && !pack_prev_dir(&pd).exists() && !init_staging_dir(&pd).exists() && !pd.join("schedule.json.lock").exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

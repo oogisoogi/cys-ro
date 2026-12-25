@@ -152,8 +152,13 @@ class Radio(unittest.TestCase):
         for th in R.THREADS:
             self.send(th)
         R._jsonl_append(R.pause_ledger("T1", "w2"), {"seq": 1, "from": "w1", "grade": "URGENT"})
+        # 1.1.26(3e696b70d): 방을 모르는 옛 줄이 두 방에 걸치면 풀기 앞에는 안 보이고, 푼 뒤 한 번만 보인다(TICKET=cysr-1126-oldtests-1225).
         for th in R.THREADS:
-            self.assertIn("body-" + th, self.wait(th))
+            self.assertNotIn("body-" + th, self.wait(th))
+        self.cmd("resume-release")
+        for want in (1, 0):
+            for th in R.THREADS:
+                self.assertEqual(self.wait(th).count("body-" + th), want)
 
     def test_blocker_and_master_copy(self):
         self.lane.pause_on()

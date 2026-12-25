@@ -34,12 +34,17 @@ class OtherAccount(unittest.TestCase):
                 self.assertEqual(r.roles["worker"]["restore_held"], "account_not_carried")
                 self.assertTrue(i1.shown(r, "worker", "surface:7", "남은 글", "account-B", "직접", "등록"), r.screen)
 
-    def test_same_account_and_plain_failure_go_on_as_before(self):
+    def test_same_account_goes_on_as_before(self):
         same = self.loop(FRESH, i1.REFUSED, pair=False)
         self.assertIn("close-surface", same.calls)
         self.assertNotEqual(same.roles["worker"].get("restore_held"), "account_not_carried")
+
+    def test_other_account_is_held_without_a_refusal_too(self):
+        # 1.1.26(b9d4d9289): 회수 거절이 없어도 원래 계정으로 못 앉힌 창은 닫지 않고 보류한다(TICKET=cysr-1126-oldtests-1225).
         plain = self.loop(FRESH)
-        self.assertIn("close-surface", plain.calls, "회수 거절이 없던 창은 전과 같다")
+        self.assertNotIn("close-surface", plain.calls, "계정이 다른 창을 닫았다")
+        self.assertIn("restore", plain.calls)
+        self.assertEqual(plain.roles["worker"]["restore_held"], "account_not_carried")
 
 
 if __name__ == "__main__":

@@ -1624,7 +1624,10 @@ jobs:
       # ★1.1.25 상향(TICKET=cysr-1125-merge-1223 · master#76bf70a6) — 1.1.25 지침(MASTER·CEO)은 승인 창에 `cys send-key --operator` 로 답하라고 시키는데, 1.1.24 이하
       #   명령줄의 send-key 는 그 깃발을 모른다(c2e4e90c2:src/bin/cys.rs 의 SendKey 에 없음) → 새 팩만 받은 옛 본체에서는 마스터가 승인 창에 답하지 못한다 → 1.1.24 → 1.1.25.
       #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
-      PACK_MIN_BINARY: '1.1.25'
+      # ★1.1.26 상향(TICKET=codex-burn15-1224 · master#25cdf743) — 1.1.26 팩의 복원기(javis_phoenix.py restore_cwd_override · _home_sessions_only)는 홈에 있던 대화를
+      #   좌석마다 지키는 일을 본체(cys.rs run_restore)에 맡긴다. 1.1.25 이하의 `restore --cwd` 는 홈 좌석을 통째로 옮겨, 새 팩만 받은 옛 본체에서는 하던 대화 대신 새 대화가 열린다 → 1.1.25 → 1.1.26.
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.26'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 

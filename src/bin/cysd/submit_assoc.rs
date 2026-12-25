@@ -51,6 +51,9 @@ pub struct HeldBody {
     pub text: String,
     /// The direct path's paste-fence decision made at admission (direct send bytes = fenced head).
     pub fenced: bool,
+    /// ★1.1.28(TICKET=cysr-flaky-1226 · H1) Its own Return already came and was refused for now, from a caller that hands that Return to the queue by
+    /// itself (`cys send-key Return`). Such a body is no longer "waiting": if a newer body of the same caller would supersede it, it goes to the queue.
+    pub returned: bool,
     /// Private residency only; not caller, binding or writer authority.
     retention: Arc<()>,
 }
@@ -69,7 +72,7 @@ impl HeldSubmitRetention {
 impl HeldBody {
     pub fn new(request_id: String, caller: CallerKey, generation: u64, received_at: Instant, text: String, fenced: bool) -> HeldBody {
         let deadline = received_at + Duration::from_millis(LEGACY_ASSOCIATION_WINDOW_MS);
-        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, retention: Arc::new(()) }
+        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, returned: false, retention: Arc::new(()) }
     }
 }
 

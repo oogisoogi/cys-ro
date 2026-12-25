@@ -5089,6 +5089,11 @@ pub(crate) fn hold_direct_body(
     );
     let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).hold(body);
     match held {
+        // ★1.1.28(H1) 옛 글은 제 Return 까지 왔다가 「지금은 아님」 으로 되돌려진 것이다 — 버리지 않고 큐로(차례 = 옛 글 먼저). 곧 올 그 Return 의 큐 전환은
+        //   새 글을 가져가도 두 글이 각각 한 번씩 간다. 큐가 가득 차면 종전처럼 버린 기록을 남긴다(`enqueue_bound_body` → `restore_held_body`).
+        Ok(Some(old)) if old.returned => {
+            let _ = enqueue_bound_body(daemon, surface, id, "Return", old, "returned", verified_from, params);
+        }
         Ok(Some(old)) => dispose_held_bodies(daemon, sid, vec![old], "superseded", Some(&request_id), now),
         Ok(None) => {}
         Err(_) => {
@@ -5371,6 +5376,26 @@ fn bind_held_and_write(
 ) -> Value {
     let sid = surface.id;
     let restore = |b: crate::submit_assoc::HeldBody| restore_held_body(daemon, surface, b);
+    // ★1.1.28(TICKET=cysr-flaky-1226 · H1) 「지금은 아님」 으로 거절하며 되돌리는 길 — 꺼내 둔 사이 같은 발신자의 새 글이 와 있으면 옛 글은 자리가 없다.
+    //   종전에는 그때 옛 글을 버렸고, 큐로 돌린 옛 Return 이 새 글을 가져갔다(글을 잃고 성공이라 답함). 제 Return 까지 온 글이므로 이 요청 안에서 큐로 한 번
+    //   넘긴다(창이 떠 있을 때의 처분과 같은 길 · 부른 쪽은 「큐로 갔다」 는 답을 받는다). 큐로 한 번 돌리는 단일 Return(`pair_return`)만 — 글부터
+    //   다시 보내는 쪽(원시 RPC)에 걸면 같은 글이 두 번 간다. 「창이면 쓰지 마라」 는 되살리지 않는다.
+    let flag = |k: &str| params.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let returned = flag("pair_return") && !flag("refuse_on_approval");
+    let refuse_back = |mut b: crate::submit_assoc::HeldBody| -> Option<Value> {
+        if !returned {
+            restore(b);
+            return None;
+        }
+        b.returned = true;
+        let back = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).restore(b);
+        let b = back.err()?;
+        let mut r = enqueue_bound_body(daemon, surface, id, key, b, how, verified_from, params);
+        if r["ok"] == json!(true) {
+            r["result"]["queued_reason"] = json!("newer_body");
+        }
+        Some(r)
+    };
     let authoritative = params.get("authoritative").and_then(|v| v.as_bool()).unwrap_or(false);
     let exempt = authoritative && authoritative_caller_ok(daemon, verified_from, caller_pid);
     if !exempt {
@@ -5378,7 +5403,9 @@ fn bind_held_and_write(
         if guard > 0
             && surface.last_human_input.lock().unwrap().map(|t| t.elapsed().as_secs() < guard).unwrap_or(false)
         {
-            restore(body);
+            if let Some(queued) = refuse_back(body) {
+                return queued;
+            }
             return err_response(id, cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD);
         }
     }
@@ -5390,13 +5417,17 @@ fn bind_held_and_write(
     let settle_on = send_settle_applies(daemon, surface, gate_kind);
     if let Some(kind) = gate_kind {
         if let Some(why) = governance::draft_gate(daemon, surface, kind) {
-            restore(body);
+            if let Some(queued) = refuse_back(body) {
+                return queued;
+            }
             let settle = settle_on.then(|| submit_settle_proof_now(surface, why)).flatten();
             return draft_gate_denied_response(daemon, surface, id, kind, why, verified_from, None, settle);
         }
         if settle_on {
             if let Some(ms) = submit_settle_hold(submit_settle_obs_now(surface), SEND_SETTLE_MS, cr_min_gap_ms()) {
-                restore(body);
+                if let Some(queued) = refuse_back(body) {
+                    return queued;
+                }
                 return draft_gate_denied_response(
                     daemon, surface, id, kind, DraftGateDenied::SubmitSettling, verified_from, None, Some(ms),
                 );
@@ -5452,7 +5483,9 @@ fn bind_held_and_write(
             let human = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
             if let Some(why) = governance::draft_gate_verdict(kind, pending, human.min(pending), None, false, false) {
                 drop(_gate);
-                restore(body);
+                if let Some(queued) = refuse_back(body) {
+                    return queued;
+                }
                 let settle = settle_on.then(|| submit_settle_proof_now(surface, why)).flatten();
                 return draft_gate_denied_response(daemon, surface, id, kind, why, verified_from, None, settle);
             }
@@ -5462,7 +5495,9 @@ fn bind_held_and_write(
             if settle_on {
                 if let Some(ms) = submit_settle_hold(submit_settle_obs_now(surface), SEND_SETTLE_MS, cr_min_gap_ms()) {
                     drop(_gate);
-                    restore(body);
+                    if let Some(queued) = refuse_back(body) {
+                        return queued;
+                    }
                     return draft_gate_denied_response(
                         daemon, surface, id, kind, DraftGateDenied::SubmitSettling, verified_from, None, Some(ms),
                     );

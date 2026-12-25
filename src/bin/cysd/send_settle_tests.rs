@@ -2262,6 +2262,83 @@ fn overlapping_bound_returns_write_one_body_and_the_other_exactly_once_later() {
     assert!(got.ends_with('\r') && got.matches('\r').count() == 2 && qlen(&t) == 0, "각 글에 제 Return 하나 · 큐 빔: {got:?}");
 }
 
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H1) 「지금은 아님」 으로 되돌아오는 옛 글은 같은 발신자의 새 글에 밀려 사라지지 않는다.
+/// ⓐ 옛 글을 꺼내 게이트 앞에 선 사이 새 글이 와 있음(되돌릴 자리 없음) ⓑ 되돌린 뒤 · 부른 쪽이 큐로 돌리기 전에 새 글이 옴 → 둘 다 옛 글은 큐로 한 번,
+/// 새 글은 제 Return 을 기다린다. 대조 = 글부터 다시 보내는 쪽(`pair_return` 없음)의 옛 글과 Return 이 온 적 없는 옛 글은 종전처럼 새 글로 갈린다(두 번 배달 0).
+#[cfg(unix)]
+#[test]
+fn refused_old_body_is_queued_not_lost_when_a_newer_body_takes_its_place() {
+    let fx = fx("h1");
+    let t = agent_pane(&fx, "worker-1", P + 740);
+    let _x = pane(&fx, "worker-2", P + 741);
+    let x = Some(P + 741);
+    let q = |t: &Arc<Surface>| t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let ids = |t: &Arc<Surface>| t.submit_assoc.lock().unwrap().ids();
+    let hold = |body: &str| {
+        let r = direct(&fx, x, &t, body);
+        assert_eq!(r["result"]["held"], json!("awaiting_submit"), "전제: 보류 {r}");
+        r["result"]["request_id"].as_str().unwrap().to_string()
+    };
+    let key = |queued: bool, pair: bool| {
+        let mut p = json!({"surface_id": t.id, "key": "Return", "queued": queued});
+        if pair {
+            p["pair_return"] = json!(true);
+        }
+        rpc(&fx, x, "surface.send_key", p)
+    };
+    // ⓐ
+    let _old = hold("OLD-A");
+    let gate = t.input_gate.lock().unwrap();
+    let h = {
+        let (d, sid) = (fx.daemon.clone(), t.id);
+        std::thread::spawn(move || {
+            crate::agent_write::set_test_sync_settle(false);
+            let req = Request {
+                id: json!(1),
+                method: "surface.send_key".into(),
+                params: json!({"surface_id": sid, "key": "Return", "queued": false, "pair_return": true}),
+            };
+            let Reply::Single(r) = dispatch(&d, req, Some(P + 741)) else { panic!("single") };
+            r
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ids(&t).is_empty() {
+        assert!(Instant::now() < deadline, "전제: Return 이 옛 글을 꺼냈다");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let new = hold("NEW-A");
+    std::thread::sleep(Duration::from_millis(300)); // 1차 판정을 지나 게이트 앞에 설 시간(모자라도 기대는 같다)
+    t.inject_track.submit_handed(); // 다른 발신자의 제출이 방금 넘어갔다
+    drop(gate);
+    let r = h.join().unwrap();
+    assert_eq!(q(&t), ["OLD-A"], "옛 글이 사라졌다: {r}");
+    assert_eq!((r["result"]["queued"].clone(), r["result"]["queued_reason"].clone()), (json!(true), json!("newer_body")), "{r}");
+    assert_eq!(ids(&t), [new], "새 글은 제 Return 을 기다린다");
+    t.pending_queue.lock().unwrap().clear();
+    // ⓑ (표식은 아직 올라 있다 = 정착 중 · 되돌린 뒤 내린다 = 정착이 끝나 새 글이 받아들여진다)
+    restamp_handed(&t);
+    let y = key(false, true); // 새 글(NEW-A)의 Return — 아직 정착 중이라 되돌아온다
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "전제: {y}");
+    t.inject_track.submit_hand_failed();
+    let new_b = hold("NEW-B");
+    assert_eq!((q(&t), ids(&t)), (vec!["NEW-A".to_string()], vec![new_b]), "되돌린 글이 새 글에 밀려 사라졌다");
+    let z = key(true, true); // `cys send-key` 의 큐 전환
+    assert_eq!((z["result"]["queued"].clone(), q(&t)), (json!(true), vec!["NEW-A".to_string(), "NEW-B".into()]), "두 글 각각 한 번 · 온 차례");
+    t.pending_queue.lock().unwrap().clear();
+    // 대조 1 — 글부터 다시 보내는 쪽: 옛 글은 새 글로 갈린다(큐에 넣으면 두 번 간다).
+    hold("RAW");
+    t.inject_track.submit_handed();
+    let y = key(false, false);
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "전제: {y}");
+    t.inject_track.submit_hand_failed();
+    let again = hold("RAW");
+    assert_eq!((q(&t).len(), ids(&t)), (0, vec![again]));
+    // 대조 2 — Return 이 온 적 없는 글도 종전 그대로 갈린다.
+    let last = hold("LAST");
+    assert_eq!((q(&t).len(), ids(&t)), (0, vec![last]));
+}
+
 /// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.
 /// 종전에는 「진행 중」 표식이 첫 바이트에서야 올라 그 틈(원장 fsync 동안)의 본문이 큐 글의 Return 바로 뒤에 섰다. 걸쇠가 writer 를 첫 바이트 앞에
 /// 세워 그 틈을 붙든다. 배달이 끝나면 표식이 내려가고 같은 본문이 제 Return 으로 통과한다(보류가 남지 않는다).

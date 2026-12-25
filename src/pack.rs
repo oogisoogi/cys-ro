@@ -2423,6 +2423,18 @@ thread_local! {
     static CONFIG_SEED_LOCKS_QUIET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// 「설정 폴더를 아직 못 채웠다」 는 표시(팩 안 빈 파일). 판 표지보다 먼저 놓고 채운 뒤 걷는다 — 그 사이에 끊기면 부트 관문은 판만 보고 닫혀,
+/// 앱 없이 데몬만 쓰는 집과 부서는 각성 훅과 라우터 없이 굳었다. 표시가 없으면 채우지 않으므로 사용자가 스스로 지운 것은 되살리지 않는다.
+const CONFIG_SEED_DUE_FILE: &str = ".config-seed-due";
+
+/// [`setup_isolated_config_dir`] 를 하고, 둘 다 놓였으면 표시를 걷는다(못 놓았으면 남겨 다음에 켤 때 다시).
+fn seed_config_dir_and_settle(pack: &Path) {
+    setup_isolated_config_dir(true);
+    if config_dir().is_some_and(|c| c.join("CLAUDE.md").is_file() && c.join("settings.json").is_file()) {
+        let _ = std::fs::remove_file(pack.join(CONFIG_SEED_DUE_FILE));
+    }
+}
+
 /// 격리 config dir 셋업: cys 라우터(CLAUDE.md)와 SessionStart hook(settings.json)을 설치한다.
 /// ★보존 모드 — 기존 파일은 덮지 않는다(사용자 커스터마이즈 불가침). best-effort(실패해도
 /// pack 설치 자체는 유효). 사용자 ~/.claude 는 절대 건드리지 않는다(격리의 핵심).
@@ -6290,6 +6302,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             }
         }
     }
+    if !transactional && !matches!(seed, ConfigSeed::Skip) {
+        let _ = write_atomic_flush(&dir.join(CONFIG_SEED_DUE_FILE), b"", None, pack_install_flush());
+    }
     // 매니페스트 영속:
     // - transactional=false(embed/cysd/init-pack): 실패해도 설치 자체는 유효하다. ★1.1.27(TICKET=cysr-1127-join-1225): 다만 판 표지를
     //   놓지 않아 다음에 켤 때 다시 한다 — 옛 목록이 남은 채 끝내면 다음 판이 안 고친 파일을 「고친 것」 으로 본다.
@@ -6357,7 +6372,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     match seed {
         // 훅 등록 억제(--no-install-hook)는 staged 경로(install_staged)만의 관심사 — 이 인라인
         // 경로(cysd 자동설치·install_from_iter)는 항상 완전 시드다(거동 불변·설계 확정).
-        ConfigSeed::Now => setup_isolated_config_dir(true),
+        ConfigSeed::Now => seed_config_dir_and_settle(&dir),
         ConfigSeed::Defer(due) => due.set(true),
         ConfigSeed::Skip => {}
     }
@@ -8444,6 +8459,7 @@ pub fn boot_recover_and_install(
     let r = with_apply_lock_nonblocking(|adopt| -> Result<(JournalRecovery, Option<Result<(usize, usize), String>>), String> {
         let rec = if recover_pack_journal_with(adopt)? { JournalRecovery::Recovered } else { JournalRecovery::Nothing };
         if pack_current_for(binary_version) {
+            seed_due.set(pack_dir().join(CONFIG_SEED_DUE_FILE).exists()); // 앞선 설치가 채우기 앞에 끊겼다
             return Ok((rec, None));
         }
         defer_agy_statusline_probe();
@@ -8451,7 +8467,7 @@ pub fn boot_recover_and_install(
         Ok((rec, Some(install_from_iter_with(PACK_ALL.iter().map(|(r, c)| (*r, *c)), false, env!("CARGO_PKG_VERSION"), false, Some(auth), seed))))
     })?;
     if seed_due.get() {
-        setup_isolated_config_dir(true);
+        seed_config_dir_and_settle(&pack_dir());
     }
     r.unwrap_or(Ok((JournalRecovery::Busy, None)))
 }
@@ -12071,6 +12087,45 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 1.1.28(TICKET=cysr-1128-smalls2-1226 · seed-gap): 판 표지를 놓은 뒤 설정 폴더를 채우기 앞에 끊긴 집은 다음에 켤 때 채운다. 다 채운 집에서 사용자가 지운 것은 다시 만들지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_boot_finishes_an_interrupted_config_seed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("seedgap", &[("README.md", "x")], "1.0.0");
+        let ver = env!("CARGO_PKG_VERSION");
+        let boot = || boot_recover_and_install(ver, PackWriteAuth::production()).map(|(_, i)| i.is_some());
+        let mark = pd.join(".config-seed-due");
+        let mut made = false;
+        let log = flush_log_of(|| made = boot().unwrap());
+        assert!(made, "전제: 설치했다");
+        let at = |name: &str| log.iter().position(|(p, d, _)| !d && *p == pd.join(name));
+        let cfg = config_dir().unwrap();
+        let full = || cfg.join("CLAUDE.md").is_file() && cfg.join("settings.json").is_file();
+        assert!(full(), "전제: 채웠다");
+        assert!(at(".config-seed-due").is_some_and(|i| Some(i) < at(PACK_VERSION_FILE)), "표시가 판 표지보다 먼저 놓이지 않았다");
+        assert!(!mark.exists(), "채운 뒤에도 표시가 남았다");
+        // 사용자가 스스로 지운 것 = 표시가 없다 → 그대로 둔다.
+        std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(!cfg.join("CLAUDE.md").exists(), "사용자가 지운 것을 되살렸다");
+        // 끊긴 집 = 판은 이 판인데 표시가 남았다.
+        std::fs::remove_dir_all(&cfg).unwrap();
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(boot(), Ok(false), "팩은 다시 깔지 않는다");
+        assert!(full() && !mark.exists(), "끊긴 집을 채우지 않았다");
+        // 채우지 못한 회차는 표시를 남겨 다음에 다시 한다.
+        std::fs::remove_dir_all(&cfg).unwrap();
+        std::fs::write(&cfg, "막힘").unwrap();
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(mark.exists(), "못 채웠는데 표시를 걷었다");
+        std::fs::remove_file(&cfg).unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(full() && !mark.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// ★1.1.27: 어긋난 지문을 못 놓으면 판 표지도 놓지 않는다(관문이 닫힌 채 미룬 것이 잊히는 길 봉인).
     #[test]
     fn deferred_mark_failure_leaves_the_old_version_mark() {
@@ -14541,7 +14596,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
                 // 시스템 본문 넷 + 공용 길이 쓴 모든 파일의 .pristine
                 sys.iter().map(|r| r.to_string()).chain(
                     ["README.md", "bin/run.sh", "directives/WORKER_DIRECTIVE.md", "memory/MEMORY.md", "schedule.json", "skills/heal/SKILL.md", "skills/upd/SKILL.md", "soul.md"]
-                        .iter().map(|r| format!(".pristine/{r}"))).collect()
+                        .iter().map(|r| format!(".pristine/{r}"))).chain([CONFIG_SEED_DUE_FILE.to_string()]).collect()
             } else {
                 Default::default()
             };

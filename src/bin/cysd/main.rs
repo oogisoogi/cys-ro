@@ -5950,7 +5950,7 @@ mod auto_restore_tests {
         let install = fbody.find("install_from_iter_with(PACK_ALL.iter()").expect("부트 설치");
         assert!(defer < install, "미루기 표식은 부트 설치 호출 앞이어야 한다");
         let unlocked = fbody.find("})?;").expect("잠금 닫힘");
-        let seed = fbody.find("setup_isolated_config_dir(true);").expect("잠금 밖 config 시드");
+        let seed = fbody.find("seed_config_dir_and_settle(&pack_dir());").expect("잠금 밖 config 시드");
         assert!(install < unlocked && unlocked < seed, "config 시드가 팩 적용 잠금 안에 있다");
         let plb = src.find("fn post_listen_boot(").expect("post_listen_boot");
         let body = &src[plb..src[plb..].find("\n}\n").expect("fn end") + plb];

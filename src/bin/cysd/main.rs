@@ -3004,6 +3004,7 @@ fn held_guidance(reason: &str) -> Option<(&'static str, &'static str)> {
         "no_launch_rounds_exhausted" => ("기동을 건너뜀", "남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요."),
         "no_intact_resume_attempt" => ("이전 대화를 열지 못함", "원래 계정과 폴더를 확인하고 기존 대화를 직접 재개하세요."),
         "human_input" => ("쓰던 글이 남아 있음", "쓰던 글이 있으면 옮겨 적고 지운 뒤 ↻ 재시작을 누르세요."),
+        "seat_state_unknown" => ("창 상태를 확인하지 못함", "쓰던 글이 있는지 보고, 있으면 옮겨 적고 지운 뒤 ↻ 재시작을 누르세요."),
         "seat_profile_refused" => ("계정 폴더를 쓸 수 없음", "원래 계정 폴더와 접근 권한을 확인하고 원래 프로그램을 직접 실행해 등록하세요."),
         "unobserved" => ("원래 계정을 확인하지 못함", account),
         "writer_live" => ("다른 창에서 대화를 쓰는 중", writer),
@@ -7038,7 +7039,7 @@ p.main()
 
     #[test]
     fn cx_cysr_fix_v1_1225_mixed_guidance() {
-        for reason in ["no_intact_resume_attempt", "no_launch_rounds_exhausted", "seat_profile_refused", "unobserved"] {
+        for reason in ["no_intact_resume_attempt", "no_launch_rounds_exhausted", "seat_profile_refused", "unobserved", "seat_state_unknown"] {
             assert!(super::held_guidance(reason).is_some(), "{reason}");
         }
         let held: [super::HeldSeat; 2] = [("worker".into(), Some(7), "writer_live".into()), ("reviewer".into(), Some(8), "future".into())];

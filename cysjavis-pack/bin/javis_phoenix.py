@@ -2211,12 +2211,15 @@ def _live_role_surfaces_from_list(socket):
 # ★codex W3(3): 직전 liveness 관측의 신뢰도(구조 유효성). live_role_surfaces 가 실제 소스를 파싱할 때 갱신되고,
 #   테스트가 live_role_surfaces 를 통째로 몽키패치하면(=실 소스 우회) 직전값(기본 True=신뢰)을 유지한다.
 _LAST_LIVENESS_KNOWN = True
+# 직전 관측이 `status --json` 의 좌석 목록에서 왔는가. KNOWN 은 list 폴백과 미도달(rc≠0·빈 출력)도 True 라 「창의 입력줄을 봤다」 는 뜻이 아니다.
+_LAST_SEATS_FROM_STATUS = True
 
 
 def _live_surfaces_raw(socket):
     """실 liveness 파싱 — status --json(구조화) 우선·실패 시 list 폴백. _LAST_LIVENESS_KNOWN 을 갱신하고 dict 반환."""
-    global _LAST_LIVENESS_KNOWN
+    global _LAST_LIVENESS_KNOWN, _LAST_SEATS_FROM_STATUS
     st = _status_json(socket)
+    _LAST_SEATS_FROM_STATUS = isinstance(st, dict) and isinstance(st.get("surfaces"), list)
     if st is None:
         out, known = _live_role_surfaces_from_list(socket)
         _LAST_LIVENESS_KNOWN = known
@@ -2282,6 +2285,14 @@ def live_role_surfaces(socket):
     ★C5/P1-6(W3): liveness 근원을 화면 정규식(`cys list`)에서 **구조화 소스**(`cys status --json`.surfaces)로
     전환. 보고/관측·부활 target 산정 공통 진입점(몽키패치 지점)."""
     return _live_surfaces_raw(socket)
+
+
+def _seat_rows_checked(socket):
+    """창을 닫기 바로 앞의 좌석 행 ({surface: 행}, 상태를 얻었는가). 둘째가 False 면 행이 없거나 입력줄 칸이 빠진 것이지 「글이 없다」 가 아니다."""
+    global _LAST_SEATS_FROM_STATUS
+    _LAST_SEATS_FROM_STATUS = True  # live_role_surfaces 를 갈아 끼운 대역은 앞 관측의 실패를 물려받지 않는다
+    rows = {s.get("surface"): s for v in live_role_surfaces(socket).values() for s in v}
+    return rows, _LAST_SEATS_FROM_STATUS
 
 
 def _live_role_surfaces_checked(socket):
@@ -4647,6 +4658,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         #   소비한다. 회수 안전: 데몬의 수동 회수 판정이 agent_alive·자손 프로세스가 있는 좌석을 거부한다
         #   (watchdog 지연으로 방금 앉은 좌석이 아직 empty 로 읽혀도 파괴되지 않는다).
         seat_adopt = {}
+        _maybe_sat = set()  # 아래 빈 좌석 재사용이 기동 줄을 쳤을 수 있는 역할(거절로 끝난 역할 제외)
         if not stub:
             _lv = live_role_surfaces(socket)
             _empties = {}
@@ -4664,6 +4676,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _empties,
                                                 cwd=restore_cwd, units=len(need))
                 reclaim_last.update(_res.get("reclaim_refused", ()))  # 앞 회차의 거절도 보존한다
+                _maybe_sat = set(_empties) - set(_res.get("reclaim_refused", ()))
                 jevent(j, "*", "spawn", "in_seat_attempt",
                        "빈 좌석 재사용 시도 %s · %s" % (_empties, json.dumps(_res, ensure_ascii=False)))
                 # 채택 규칙: ⓐ빈 좌석이 점유로 바뀜(재사용) ⓑ시도 전에 없던 좌석이 점유로 떠 있음(cys restore 는
@@ -4699,12 +4712,20 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             if _empties:
                 # (master#c78fa28f F2) 회수 직전 좌석 사실을 다시 받는다 — 사람이 쓰던 글(초안·붙여넣기·30초 안 입력)이 든 옛 좌석은 닫지 않고
                 #   그 역할의 fresh 강등을 보류한다(새 좌석도 안 세움 · 사유 사건 · spawn 미완 = 사람 단계). 설계 §6-2 「옛 사람 입력줄 바이트 변화 0」 과 같은 가치.
-                _rows_now = {s.get("surface"): s for _v in live_role_surfaces(socket).values() for s in _v}
+                # ★1.1.27(TICKET=cysr-1127-read2-fix-1225): 그 상태를 못 얻으면(`status --json` 실패·12초 넘김) 글이 있는지 모르는 것이다 → 닫지 않고
+                #   같은 보류로 간다. 여기 온 좌석은 방금 `status --json` 의 seat=empty 로 골랐으므로 이 데몬은 그 명령을 안다(옛 데몬이 아니다).
+                _rows_now, _seen_now = _seat_rows_checked(socket)
                 _held_human = {}
                 for _r, _refs in _empties.items():
                     if _r in seat_adopt and seat_adopt[_r][1]:
                         continue  # 그 좌석에 앉았다 — 회수할 빈 좌석 없음
                     for _ref in _refs:
+                        if not _seen_now:
+                            _held_human.setdefault(_r, []).append("%s:status_unavailable" % _ref)
+                            jevent(j, _r, "spawn", "empty_seat_reap_held_status_unavailable",
+                                   "빈 좌석 %s 의 지금 상태를 못 얻음(status --json) → 닫지 않음 · fresh 강등 이번 회차 보류" % _ref)
+                            log("★F2 %s: 빈 좌석 %s 의 지금 상태를 못 얻음 → 회수·fresh 강등 보류" % (_r, _ref))
+                            continue
                         _why = seat_human_input_hold(_rows_now.get(_ref))
                         if _why:
                             _held_human.setdefault(_r, []).append("%s:%s" % (_ref, _why))
@@ -4730,10 +4751,18 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     if _r in seat_adopt:
                         continue  # 다른 좌석에 이미 떴다(채택) — 보류할 것 없음
                     rr = j["roles"].setdefault(_r, {"stages": {}})
-                    rr["fresh_held"] = rr["restore_held"] = "human_input"
-                    held_notes[_r] = "복원 보류 — 창에 쓰던 글이 있어 그대로 두었습니다. 글이 있으면 옮겨 적고 지운 뒤 다시 복원하세요."
+                    if _seen_now:
+                        rr["fresh_held"] = rr["restore_held"] = "human_input"
+                        held_notes[_r] = "복원 보류 — 창에 쓰던 글이 있어 그대로 두었습니다. 글이 있으면 옮겨 적고 지운 뒤 다시 복원하세요."
+                        _head = "옛 좌석에 사람이 쓰던 글"
+                    else:
+                        rr["fresh_held"] = rr["restore_held"] = "seat_state_unknown"
+                        held_notes[_r] = "복원 보류 — 창 상태를 확인하지 못해 그대로 두었습니다. 쓰던 글이 있는지 보고, 있으면 옮겨 적은 뒤 다시 복원하세요."
+                        _head = "옛 좌석의 지금 상태를 못 얻음"
+                        if _r not in launched | launch_unknown | _maybe_sat:
+                            _undo_spawn_order(_r)  # 이번 회차에 기동 줄을 치지 않았다 — 재스폰 상한을 쓰지 않는다
                     mark_stage(j, _r, "spawn", False,
-                               "fresh 강등 보류 — 옛 좌석에 사람이 쓰던 글(%s) · 닫지 않음 · 사람 단계" % ", ".join(_whys))
+                               "fresh 강등 보류 — %s(%s) · 닫지 않음 · 사람 단계" % (_head, ", ".join(_whys)))
                     if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
                         mark_stage(j, _r, "ready", False, held_notes[_r])
                 need = [r for r in need if r not in _held_human or r in seat_adopt]
@@ -4812,7 +4841,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
                 _clear_force(rr)                    # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
-                if rr.get("restore_held") in ("agent_unknown", "human_input"):
+                if rr.get("restore_held") in ("agent_unknown", "human_input", "seat_state_unknown"):
                     rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.

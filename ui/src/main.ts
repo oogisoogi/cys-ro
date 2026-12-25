@@ -9880,12 +9880,13 @@ async function purgeDept(ws: Workspace) {
   if (!socket) return;
   // ★[F3] 데몬 교대(restart)·완전 초기화가 진행/완료 상태면 같은 부서 데몬 경합을 피해 거부·안내.
   if (daemonActionBlocked()) return;
-  const currentDept = async () => {
+  const currentDept = async (name?: string) => {
     const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; display_name?: string; gen?: string }> };
-    return Object.entries(reg.depts ?? {}).find(([, d]) => sameSocket(d.socket, socket));
+    return Object.entries(reg.depts ?? {}).find(([k, d]) => k === name || sameSocket(d.socket, socket));
   };
   // 옛 배치에서 읽은 탭도 확인 창을 열기 전에 세대를 고정한다. 잔여 자료는 부서 부재 조건을 지킨다.
   let expectGen = ws.deptGen;
+  let expectAbsent = !!ws.purgeRemainder;
   let info: {
     name?: string;
     gen?: string | null;
@@ -9906,8 +9907,11 @@ async function purgeDept(ws: Workspace) {
     toast("health", "⚠ 부서 목록을 읽을 수 없음", deptRegistryUnreadableNote(info.depts_unreadable));
   const nm = info.name || wsLabel(ws);
   if (!expectGen && !ws.purgeRemainder) {
-    if ("gen" in info) expectGen = info.gen || undefined;
-    else try { expectGen = (await currentDept())?.[1].gen; } catch { /* 옛 미리보기 */ }
+    if ("gen" in info) {
+      expectGen = info.gen || undefined;
+      // 이름으로도 소켓으로도 목록에 없으면 「없어야 함」 을 싣는다 — 확인 창을 띄운 사이 같은 번호로 새 부서가 생기면 그 부서를 지웠다(TICKET=cysr-1127-read2-fix-1225).
+      if (!expectGen) try { expectAbsent = !(await currentDept(nm)); } catch { /* 못 읽음 = 있었는지 모른다 → 종전대로 */ }
+    } else try { expectGen = (await currentDept())?.[1].gen; } catch { /* 옛 미리보기 */ }
   }
   const bytes = Number(info.size_bytes || 0);
   const sizeHuman =
@@ -9941,7 +9945,7 @@ async function purgeDept(ws: Workspace) {
     let alreadyGone = false;
     try {
       const target = { socket, ...(expectGen ? { expectGen } : {}), ...("gen" in info && IS_WINDOWS ? { expectName: nm } : {}) };
-      await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target).catch(async (e) => {
+      await invoke("purge_dept_daemon_by_socket", expectAbsent ? { ...target, expectAbsent: true } : target).catch(async (e) => {
         // 팩은 남은 폴더까지 없을 때만 이 말을 한다. 목록에도 없으면 지울 것이 없으므로 탭만 닫는다(윈도우는 이름의 철자가 달라 못 찾았을 수 있어 뺀다).
         if (!String(e).includes("[destroy] 등록된 부서 없음") || IS_WINDOWS || await currentDept().catch(() => true)) throw e;
         alreadyGone = true;
@@ -9975,7 +9979,7 @@ async function purgeDept(ws: Workspace) {
       return;
     }
     dismissToast(failId);
-    if (alreadyGone) toast("watchdog", "이미 삭제된 부서입니다", `${nm} 부서는 이미 닫혀 있고 남은 자료도 없어 탭만 닫았습니다.`);
+    if (alreadyGone) toast("watchdog", "이미 삭제된 부서입니다", `${nm} 부서는 부서 목록에 없어 탭만 닫았습니다.`);
     else toast("watchdog", "부서 완전 삭제 완료", `${nm} — 대화기억은 격리 보관(복구 가능)·재시작 부활 차단.`);
     // Purge itself confirmed removal. No close RPC to the already stopped daemon.
     for (const sid of collectSids(ws.tree)) {

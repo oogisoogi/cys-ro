@@ -5174,7 +5174,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rows = [(r, int(m[1])) for r in switched if (m := re.fullmatch(r"surface:([0-9]{1,20})", str(role_surface[r])))]
                 j["feed_fresh"] = (os.environ["PHOENIX_NOTICE_RUN"], rows)
                 try:
-                    _atomic_write_json(journal_path(socket, ticket), j, retry=False)
+                    _atomic_write_json(journal_path(socket, ticket), j)  # 잠깐 막히면 되풀이 — 빠지면 대화가 사라진 줄 안다
                 except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
         honesty += (" ★fresh 강등 역할=%s: 원 세션이 독약(resume 불가)이라 무 resume 로 새 세션을 기동하고 "
                     "디렉티브/원장을 재주입했다(세션 보존 실패를 정직히 밝힘 — roster 는 부활 완료). "

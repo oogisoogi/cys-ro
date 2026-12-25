@@ -100,5 +100,32 @@ class Forced(unittest.TestCase):
         self.assertEqual((fresh, rr["outcome"]), ([], "verified"))
 
 
+class FreshNotice(v1.Restore):
+    """새 대화로 바뀐 것을 적는 순간 백신 등이 기록 파일을 잠깐 쥐어도 안내가 남는다."""
+    @patch.dict(os.environ, PHOENIX_NOTICE_RUN="now")
+    def test_one_busy_moment(self):
+        self.fail_once()
+        real, hit = os.replace, []
+
+        def busy(src, dst, *a, **kw):
+            if "journal" in str(dst) and not hit:
+                with open(src, encoding="utf-8") as f:
+                    if json.load(f).get("feed_fresh"):
+                        hit.append(1)
+                        raise PermissionError(13, "busy")
+            return real(src, dst, *a, **kw)
+
+        import javis_lock
+        with patch("os.replace", busy), patch.multiple(javis_lock, _IS_WINDOWS=True, _os_replace=busy, _sleep=lambda s: None), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.boot("two")
+        self.assertEqual((hit, self.calls), ([1], ["S1", "fresh"]))
+        self.assertEqual(self.journal().get("feed_fresh"), ["now", [["master", 1]]])
+
+    # 물려받은 시험은 제 파일에서 돈다.
+    for _n in [n for n in dir(v1.Restore) if n.startswith("test_")]:
+        locals()[_n] = None
+
+
 if __name__ == "__main__":
     unittest.main()

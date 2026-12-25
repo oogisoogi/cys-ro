@@ -68,9 +68,9 @@ describe("restartpill — 순수 판정", () => {
     expect(pillTakesRestore(a.pill, RESTART_PILL_WINDOW_MS + 1, 7).take).toBe(false);
     expect(pillTakesRestore(null, 0, 7).take).toBe(false);
   });
-  test("결과 문구·등급 = v1.1.21 restartResultToast 와 글자 하나 다르지 않다", () => {
+  test("결과 문구·등급 = v1.1.21 restartResultToast 와 같다(까닭이 있는 부서 복원의 제목만 1.1.28 에서 바꿈 — 돌아오는 중인데 「실패」 라 했다)", () => {
     expect(restartResultText(["a", "b"], false)).toEqual({ category: "health", name: "⚠ 일부 부서 재시작 실패", detail: "메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: a, b — 상태를 점검하세요." });
-    expect(restartResultText([], true, ["n1", "n2"])).toEqual({ category: "health", name: "⚠ 재시작 후 부서 복원 실패", detail: "n1 n2" });
+    expect(restartResultText([], true, ["n1", "n2"])).toEqual({ category: "health", name: "재시작 뒤 부서를 확인해 주세요", detail: "n1 n2" });
     expect(restartResultText([], true)).toEqual({ category: "health", name: "⚠ 재시작 후 부서 복원 실패", detail: "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요." });
     expect(restartResultText([], false)).toEqual({ category: "watchdog", name: "✅ 데몬 재시작 완료", detail: "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다." });
     expect(pillText("제목", "본문")).toBe("제목 — 본문");

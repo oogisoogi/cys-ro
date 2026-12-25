@@ -102,7 +102,7 @@ export function restartResultText(failedDepts: readonly string[], deptRestoreFai
   if (deptRestoreFailed)
     return {
       category: "health",
-      name: "⚠ 재시작 후 부서 복원 실패",
+      name: restoreNotes.length ? "재시작 뒤 부서를 확인해 주세요" : "⚠ 재시작 후 부서 복원 실패",
       detail: restoreNotes.length ? restoreNotes.join(" ") : "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.",
     };
   return { category: "watchdog", name: "✅ 데몬 재시작 완료", detail: "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다." };

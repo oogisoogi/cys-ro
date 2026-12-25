@@ -1,6 +1,7 @@
 // TICKET=cysr-1128-table6-1226 — 사용자가 겪던 작음의 화면 쪽.
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
+import { restartResultText } from "./restartpill";
 import { newlyRegisteredDepts, sameSocket } from "./wsreconcile";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
@@ -94,4 +95,10 @@ describe("A1 — 닫힌 부서의 번호로 생긴 새 부서는 남은 탭의 �
       expect([r.name, r.deptGen, r.changed]).toEqual(["우리 교육팀", "g1", false]);
     }
   });
+});
+
+it("A11 — 부서 복원을 아직 확인 못 한 것을 실패라 하지 않는다", () => {
+  const note = "행정부: 다시 켰지만 복원 결과를 아직 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다.";
+  expect(restartResultText([], true, [note])).toEqual({ category: "health", name: "재시작 뒤 부서를 확인해 주세요", detail: note });
+  expect(restartResultText([], true).name).toBe("⚠ 재시작 후 부서 복원 실패"); // 까닭을 못 받은 실패는 종전 그대로
 });

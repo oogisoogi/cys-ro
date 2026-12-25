@@ -5865,7 +5865,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                             std::fs::create_dir_all(parent)
                                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
                         }
-                        write_atomic(&path, merged.as_bytes())
+                        // 합쳐진 스크립트도 아래 공통 쓰기처럼 임시 파일부터 0755(부트 쪽만) — 표지 뒤에 끊겨도 권한이 남는다. 기다림은 끝까지 그대로.
+                        let mode = (!transactional && merged.starts_with("#!")).then_some(0o755);
+                        write_atomic_mode(&path, merged.as_bytes(), mode)
                             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
                         match ensure_pristine_checked(&dir, rel, content, Flush::Full) {
                             Ok(()) => {
@@ -14137,14 +14139,21 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             std::fs::create_dir_all(pd.join("bin")).unwrap();
             let _env = set_pack_env(&pd, base.join("claude"));
             std::fs::write(pd.join("bin/old.sh"), "#!/bin/sh\n1\n").unwrap();
-            std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "bin/old.sh": content_hash("#!/bin/sh\n1\n") }).to_string()).unwrap();
+            // ★read-1225 1: 사용자가 고친 스크립트가 새 판과 합쳐지는 길도 같다.
+            let sh = |a: &str, z: &str| format!("#!/bin/sh\na={a}\nb=2\nc=3\nd=4\nz={z}\n");
+            std::fs::create_dir_all(pd.join(PRISTINE_DIR).join("bin")).unwrap();
+            std::fs::write(pd.join(PRISTINE_DIR).join("bin/mine.sh"), sh("1", "1")).unwrap();
+            std::fs::write(pd.join("bin/mine.sh"), sh("1", "내것")).unwrap();
+            let theirs = sh("9", "1");
+            std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "bin/old.sh": content_hash("#!/bin/sh\n1\n"), "bin/mine.sh": content_hash(&sh("1", "1")) }).to_string()).unwrap();
             FLUSH_MODE.with(|l| l.borrow_mut().clear());
-            install_from_iter([("README.md", "글\n"), ("bin/new.sh", "#!/bin/sh\n"), ("bin/old.sh", "#!/bin/sh\n2\n")], false, "1.1.0", transactional, None).unwrap();
+            install_from_iter([("README.md", "글\n"), ("bin/new.sh", "#!/bin/sh\n"), ("bin/old.sh", "#!/bin/sh\n2\n"), ("bin/mine.sh", theirs.as_str())], false, "1.1.0", transactional, None).unwrap();
+            assert_eq!(std::fs::read_to_string(pd.join("bin/mine.sh")).unwrap(), sh("9", "내것"), "전제: 합쳐졌다");
             let seen = FLUSH_MODE.with(|l| std::mem::take(&mut *l.borrow_mut()));
             let x = |rel: &str| seen.iter().find(|(p, _)| *p == pd.join(rel)).and_then(|(_, m)| *m).unwrap() & 0o111;
             let want = if transactional { 0 } else { 0o111 };
-            assert_eq!((x("bin/new.sh"), x("bin/old.sh"), x("README.md")), (want, want, 0), "transactional={transactional}");
-            for rel in ["bin/new.sh", "bin/old.sh"] {
+            assert_eq!((x("bin/new.sh"), x("bin/old.sh"), x("bin/mine.sh"), x("README.md")), (want, want, want, 0), "transactional={transactional}");
+            for rel in ["bin/new.sh", "bin/old.sh", "bin/mine.sh"] {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(std::fs::metadata(pd.join(rel)).unwrap().permissions().mode() & 0o777, 0o755, "끝 상태는 두 길이 같다: {rel}");
             }

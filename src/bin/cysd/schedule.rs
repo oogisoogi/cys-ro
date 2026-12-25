@@ -4819,6 +4819,22 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a4_daemon_schedule_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sched_dir("mode");
+        let path = dir.join("schedule.json");
+        let save = || {
+            assert!(write_schedule_atomic(&path, &json!({"jobs":[]})));
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        let new = save();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!((new, save()), (0o600, 0o600));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ★(성찰 A11) **잠금 없는 병렬 writer 가 없다** — writer 셋이 각자 잠금 아래에서
     /// 읽기→추가→원자 치환을 반복하는 동안 독립 reader 는 언제나 파싱 가능한 문서를 보고,
     /// 끝난 뒤 문서에는 **모든 writer 의 모든 추가**가 남아 있다(읽기와 치환 사이에 낀 추가가

@@ -36168,6 +36168,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a4_cli_schedule_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = b2_tmp("schedule-mode");
+        let path = dir.join("schedule.json");
+        let add = |id: &str| schedule_file_transaction(&path, |jobs| {
+            jobs.push(json!({"id":id}));
+            Ok(())
+        }).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        add("first");
+        let new = mode();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        add("second");
+        assert_eq!((new, mode()), (0o600, 0o640));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// TICKET=cx-cysr-fix-b3-1224
     #[test]
     fn cx_cysr_b3_cli_schedule_preserves_bom_jobs_on_add() {

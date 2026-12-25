@@ -4655,6 +4655,7 @@ fn pack_install_flush() -> Flush {
 // 시험 전용: 어느 쓰기가 어떤 기다림을 **부탁했나**(놓일 이름 · 폴더인가 · 갈래) · 차례만 지키기를 실패시킬 자리(본문 · 폴더).
 #[cfg(test)]
 thread_local! {
+    static CYSR_1128_LATE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static FLUSH_LOG: std::cell::RefCell<Vec<(PathBuf, bool, Flush)>> = const { std::cell::RefCell::new(Vec::new()) };
     static FLUSH_FAIL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
     /// 본문을 내려쓰는 **그 순간**의 권한(놓일 이름 · mode) — 권한이 본문과 함께 담기는지 본다.
@@ -4711,6 +4712,11 @@ fn write_atomic_flush(path: &Path, bytes: &[u8], mode: Option<u32>, how: Flush) 
     let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
+    // 예약은 명령을 실행한다. CLI·데몬·팩 설치 모두 임시 파일을 만들 때부터 기존 권한(처음은 본인만)을 쓴다.
+    #[cfg(unix)]
+    let mode = if fname == "schedule.json" && mode.is_none() {
+        Some(existing_file_mode(path).unwrap_or(0o600) & 0o777)
+    } else { mode };
     // ★H-CONC-3(2026-09-05): tmp 이름은 **호출마다 유일**해야 한다.
     //   종전 이름은 `.{fname}.tmp.{pid}` 로 **pid 당 하나로 고정**이었다. 프로세스가 다르면
     //   이름이 갈려 안전하므로 다중 **프로세스** 하네스(6 writer)는 파손 0 을 냈지만, 같은
@@ -6310,7 +6316,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         //   종전 차례(판 → 지문)는 그 사이에 끊기면 지문이 영영 안 생겼다(지문 부재 = 이 판으로 받음). 지문(새)+판(옛) = 다시 풀 뿐이다.
         // ★userkeep: 미룬 파일이 있으면(또는 `.new` · 설치 목록을 못 놓았으면) 어긋난 지문을 놓아 부트 관문이 닫히지 않게 한다.
         let hash = pack_items_sha256(&items);
-        let done = deferred.is_empty() && unplaced.is_empty() && listed.is_ok();
+        // 읽지 못한 사용자 설정도 같은 판에서 다시 대조한다. 처음에만 심는 파일은 읽혀도 그대로다.
+        let unreadable_user = unreadable_kept.iter().any(|rel| ownership_scoped(rel, scope) == Ownership::User);
+        let done = deferred.is_empty() && unplaced.is_empty() && !unreadable_user && listed.is_ok();
         let mark = if done { hash } else { format!("{EMBED_HASH_DEFERRED}{hash}") };
         let marked = match write_atomic(&dir.join(PACK_EMBED_HASH_FILE), mark.as_bytes()) {
             // 미룬 것이 있는데 그 표시를 못 놓음 → 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
@@ -6557,6 +6565,28 @@ fn tree_contained(from: &Path, to: &Path) -> bool {
     true
 }
 
+/// 예약 잠금의 대기 · 부패 상한 — CLI(`cys.rs`) · 데몬(`schedule.rs`)과 **같은 값**이어야 상호 배제가 선다(시험이 원문을 견준다).
+const SWAP_SCHEDULE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(3_000);
+const SWAP_SCHEDULE_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 폴더를 바꾸는 동안 예약 쓰기를 막는다(1.1.28 · TICKET=cysr-1128-smalls-1226 A1). CLI · 데몬 · 팩 수리 모두 `schedule.json.lock` 폴더를 만든
+/// 뒤에만 쓰고, 기다리는 쪽은 매번 **지금 경로**에서 다시 만들어 본다 → 옛 폴더와 함께 옮겨 간 잠금을 이어 쥐는 쪽이 없다.
+/// 죽은 쪽이 남긴 잠금(부패 상한 초과)은 깬다. 못 얻으면 설치를 멈춘다(예약을 잃는 것보다 다시 하는 쪽이 낫다).
+fn lock_swap_schedule(dir: &Path, wait: std::time::Duration, stale: std::time::Duration) -> Result<PathBuf, String> {
+    let lock = dir.join("schedule.json.lock");
+    let start = std::time::Instant::now();
+    while let Err(e) = std::fs::create_dir(&lock) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists || start.elapsed() >= wait {
+            return Err(format!("예약을 지키려고 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요({}: {e})", lock.display()));
+        }
+        if std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > stale) {
+            let _ = std::fs::remove_dir_all(&lock); // 안에 주인 파일이 있을 수 있다(CLI) · 실패해도 대기는 유계
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(lock)
+}
+
 /// 끊긴 교체 되찾기 — hold 폴더가 남아 있다 = 지난 교체가 죽었다. 설치 경로 전부(init-pack · 데몬 부트 · pack-update)가 팩에 쓰기 **전에** 부른다.
 /// pack_dir 없음을 새 설치로 읽으면 상태 파일을 잃기 때문이다.
 ///  ① pack_dir 없음 → hold 가 유일한 팩 → 되돌린다.
@@ -6717,48 +6747,85 @@ pub fn install_staged(
     authorize_pack_write(&dir, auth)?;
     recover_interrupted_swap(&dir)?;
     let staging = init_staging_dir(&dir);
-    // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
-    let _ = std::fs::remove_dir_all(&staging);
-    // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
-    if dir.exists() {
-        copy_dir_all(&dir, &staging)
-            .map_err(|e| format!("staging 복사 실패 {}: {e}", staging.display()))?;
-    } else {
-        std::fs::create_dir_all(&staging)
-            .map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
-    }
-    // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
-    let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
-    let (written, kept) = match install_into(
-        staging.clone(),
-        items.iter().copied(),
-        force,
-        env!("CARGO_PKG_VERSION"),
-        false,
-        false,
-        scope, // 논리 대상(pack_dir)의 스코프 — staging basename 재판정 금지(위 주석).
-        None, // staging은 비라이브 형제 경로 — 여기 쓰기는 인가 불요(라이브 인가는 위 swap 게이트가 담당).
-        capture_ns.as_deref(), // 캡처 레인 = 논리 대상 basename(스코프와 동일 주입 계약).
-    ) {
-        Ok(v) => v,
-        Err(e) => {
+    let snapshot = |root: &Path| {
+        let p = root.join("schedule.json");
+        if matches!(p.try_exists(), Ok(false)) { return Ok(None); }
+        read_regular_nofollow(&p).ok().flatten().map(Some).ok_or("예약을 읽지 못해 설치를 멈췄습니다.")
+    };
+    // 복사 뒤 예약이 바뀌면 최신본으로 한 번만 다시 준비한다(삭제·붙박이·백업 모두 같은 판정).
+    let mut retried = false;
+    let (written, kept) = loop {
+        // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
+        let _ = std::fs::remove_dir_all(&staging);
+        // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
+        if dir.try_exists().unwrap_or(true) {
+            if let Err(e) = copy_dir_all(&dir, &staging) {
+                // 예약 쓰기의 잠금 · 임시 파일은 잠깐 있다 사라진다 — 그 틈에 걸린 복사도 한 번 다시 한다. 반쯤 복사된 폴더는 남기지 않는다.
+                let _ = std::fs::remove_dir_all(&staging);
+                #[cfg(test)]
+                if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+                if retried { return Err(format!("staging 복사 실패 {}: {e}", staging.display())); }
+                retried = true;
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(staging.join("schedule.json.lock"));
+        } else {
+            std::fs::create_dir_all(&staging)
+                .map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
+        }
+        // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
+        let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
+        let before = snapshot(&staging)?;
+        let result = match install_into(
+            staging.clone(),
+            items.iter().copied(),
+            force,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            false,
+            scope, // 논리 대상(pack_dir)의 스코프 — staging basename 재판정 금지(위 주석).
+            None, // staging은 비라이브 형제 경로 — 여기 쓰기는 인가 불요(라이브 인가는 위 swap 게이트가 담당).
+            capture_ns.as_deref(), // 캡처 레인 = 논리 대상 basename(스코프와 동일 주입 계약).
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        // ③ 검증(존재·수) — 실패 시 staging 폐기·교체 안 함(기존 팩 온전).
+        if let Err(e) = verify_staging(&staging, &items) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        if pack_prev_dir(&dir).join(PACK_VERSION_FILE).is_file() && same_staged_pack(&dir, &staging).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&staging);
+            break result;
+        }
+        if !dir.try_exists().unwrap_or(true) && before.is_none() {
+            rename_with_retry(&staging, &dir, &|a, b| std::fs::rename(a, b), SWAP_RENAME_WAIT)
+                .map_err(|e| format!("staging→pack_dir rename 실패: {e}"))?;
+            break result;
+        }
+        let drop_staging = || { let _ = std::fs::remove_dir_all(&staging); };
+        let lock = lock_swap_schedule(&dir, SWAP_SCHEDULE_LOCK_WAIT, SWAP_SCHEDULE_LOCK_STALE).inspect_err(|_| drop_staging())?;
+        let latest = snapshot(&dir).inspect_err(|_| { let _ = std::fs::remove_dir(&lock); drop_staging(); })?;
+        if latest != before {
+            let _ = std::fs::remove_dir(lock);
+            if retried { drop_staging(); return Err("예약이 계속 바뀌어 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요.".into()); }
+            retried = true;
+            continue;
+        }
+        let swap = atomic_swap(&dir, &staging);
+        // 새 팩에 들어온 대기자의 잠금을 풀지 않는다. 두 rename 사이에 생긴 비지 않은 폴더는 교체되지 않는다.
+        let old = if pack_swap_hold_dir(&dir).exists() { pack_swap_hold_dir(&dir) }
+            else if swap.is_ok() { pack_prev_dir(&dir) } else { dir.clone() };
+        let _ = std::fs::remove_dir(old.join("schedule.json.lock"));
+        swap.inspect_err(|_| drop_staging())?;
+        break result;
     };
-    // ③ 검증(존재·수) — 실패 시 staging 폐기·교체 안 함(기존 팩 온전).
-    if let Err(e) = verify_staging(&staging, &items) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-    // ④ 교체(실패 시 팩 그대로·staging 정리).
-    // 직전 판이 있으면 같은 팩 재적용으로 밀지 않는다. 첫 보존본 생성과 아래 훅 재시도는 그대로다.
-    if pack_prev_dir(&dir).join(PACK_VERSION_FILE).is_file() && same_staged_pack(&dir, &staging).unwrap_or(false) {
-        let _ = std::fs::remove_dir_all(&staging);
-    } else if let Err(e) = atomic_swap(&dir, &staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
     // ⑤ 교체 후 실 pack_dir 기준 config 격리 셋업(pack_dir 형제 — staging 대상이 아니었다).
     setup_isolated_config_dir(install_hooks);
     Ok((written, kept))
@@ -11575,6 +11642,27 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
                    Some(format!("{rel}.user").as_str()), "side=실백업 경로");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cysr_1128_a2_unreadable_user_retries_same_version() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("read-again", &[("soul.md", "old")], "1.0.0");
+        let items = [("soul.md", "new"), ("memory/MEMORY.md", "seed")];
+        let hash = pack_items_sha256(&items);
+        let current = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        std::fs::create_dir(pd.join("memory")).unwrap();
+        for (rel, _) in items { std::fs::write(pd.join(rel), [0xff]).unwrap(); }
+        for _ in 0..2 {
+            install_from_iter(items, false, "1.1.0", false, None).unwrap();
+            assert_eq!(std::fs::read(pd.join("soul.md")).unwrap(), [0xff]);
+            assert!(!current(), "읽지 못했던 설정은 같은 판에서도 다시 비교한다");
+        }
+        std::fs::write(pd.join("soul.md"), "old").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read(pd.join("soul.md")).unwrap(), b"new");
+        assert!(current(), "처음에만 심는 기억 파일은 다시 풀 이유가 아니다");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 읽을 수 있는 수정본의 `.user` 보관이 실패하면 ①그 파일만 덮지 않고 ②나머지는 설치하고
@@ -16548,6 +16636,67 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         std::fs::write(base.join("missing.txt"), "y").unwrap();
         assert!(verify_staging(&base, &items).is_ok(), "전부 존재 → Ok");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cysr_1128_a1_late_schedule() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("late-sched", &[("schedule.json", r#"{"jobs":[{"id":"gone"},{"id":"stay"}]}"#)], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+            let lock = dir.join("schedule.json.lock");
+            std::fs::create_dir(&lock).unwrap();
+            let path = dir.join("schedule.json");
+            let _guard = acquire_settings_lock(&path).unwrap();
+            write_atomic(&path, br#"{"jobs":[{"id":"stay","paused":true,"last":7},{"id":"added"}]}"#).unwrap();
+            drop(_guard);
+            std::fs::remove_dir(lock).unwrap();
+        })));
+        super::install_staged(false, None, false).unwrap();
+        let read = || std::fs::read(pd.join("schedule.json")).unwrap();
+        let saved = read();
+        let doc: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let jobs = doc["jobs"].as_array().unwrap();
+        assert!(jobs.iter().any(|j| j["id"] == "added") && !jobs.iter().any(|j| j["id"] == "gone"));
+        assert!(jobs.iter().any(|j| j["paused"] == true && j["last"] == 7) && jobs.len() > 2);
+        super::install_staged(false, None, false).unwrap();
+        assert_eq!(saved, read());
+        assert!(!pd.join("schedule.json.lock").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 목록에 있던 파일이 복사 앞에 사라짐(예약 쓰기의 잠금 · 임시 파일) = 한 번 다시 · 계속 걸리면 준비 폴더를 안 남기고 멈춤.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a1_copy_gap() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("copy-gap", &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+        let gap = || std::os::unix::fs::symlink("gone", pd.join("gap")).unwrap();
+        gap();
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::remove_file(dir.join("gap")).unwrap())));
+        super::install_staged(false, None, false).unwrap();
+        gap();
+        let err = super::install_staged(false, None, false).unwrap_err();
+        assert!(err.contains("staging 복사 실패") && pd.join("schedule.json").is_file() && !init_staging_dir(&pd).exists(), "{err}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cysr_1128_a1_busy() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("busy-sched", &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::create_dir(dir.join("schedule.json.lock")).unwrap())));
+        assert!(super::install_staged(false, None, false).is_err());
+        assert!(pd.join("schedule.json.lock").is_dir() && !pack_prev_dir(&pd).exists() && !init_staging_dir(&pd).exists());
+        // 죽은 쪽이 남긴 잠금(안에 주인 파일)은 부패 상한이 지나면 깨고 얻는다 · 산 잠금은 안 깬다.
+        let lock = pd.join("schedule.json.lock");
+        std::fs::write(lock.join("owner"), "dead").unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(lock_swap_schedule(&pd, ms(50), ms(60_000)).is_err() && lock.join("owner").exists());
+        assert!(lock_swap_schedule(&pd, ms(3_000), ms(200)).is_ok() && !lock.join("owner").exists());
+        for src in [include_str!("bin/cys.rs"), include_str!("bin/cysd/schedule.rs")] {
+            assert!(src.contains("SCHEDULE_LOCK_WAIT_MS: u64 = 3_000;") && src.contains("SCHEDULE_LOCK_STALE_SECS: u64 = 60;"), "세 자리의 상한이 갈렸다");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 신설 → written>0·임베드 반영·.prev 부재. 멱등 재설치 → written=0·pack 온전·.prev 1세대 생성.

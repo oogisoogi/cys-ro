@@ -27,7 +27,11 @@ static QUIESCE: Mutex<Option<Q>> = Mutex::new(None);
 static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 /// 재생 원장·보류 로그 쓰기를 한 손으로(정비 RPC·배달 훅·틱).
+/// ★1.1.28 잠금 차례(TICKET=cysr-1128-delivery-fix-1226 H8): `pending_queue` → `input_gate` → `IO`. 배달은 큐를 쥔 채 장부에 적으므로, `IO` 를 쥔 채로는
+/// 큐(와 큐를 잡는 `persist_queue_state`)를 부르지 않는다 — 거꾸로 부르면 둘이 서로를 기다리며 멈춘다.
 static IO: Mutex<()> = Mutex::new(());
+/// 재생은 한 번에 하나(틱 전체). 배달과 겹치지 않는 잠금이라 큐보다 먼저 잡아도 된다.
+static REPLAY: Mutex<()> = Mutex::new(());
 
 fn start() -> Instant {
     *START.get_or_init(Instant::now)
@@ -201,7 +205,8 @@ pub fn tick(daemon: &Arc<Daemon>) {
     if !dir.join(hold::HOLD_FILE).exists() {
         return;
     }
-    let _io = IO.lock().unwrap_or_else(|e| e.into_inner());
+    let _replay = REPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let io = IO.lock().unwrap_or_else(|e| e.into_inner());
     let Some(sess) = quiesce::read_json::<quiesce::Session>(&dir, quiesce::SESSION_FILE) else { return };
     let upto: u64 = quiesce::read_cursor(&dir).unwrap_or(sess.from_hold_seq).max(sess.from_hold_seq);
     let Ok(log) = hold::HoldLog::open(&dir) else { return };
@@ -209,7 +214,7 @@ pub fn tick(daemon: &Arc<Daemon>) {
         return;
     }
     let Ok(recs) = log.records_after(upto) else { return };
-    let Ok(marks) = quiesce::ledger_marks(&dir) else { return };
+    drop(io);
     let mut in_queue = std::collections::HashSet::new();
     let surfaces: Vec<Arc<Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
     for s in &surfaces {
@@ -217,6 +222,12 @@ pub fn tick(daemon: &Arc<Daemon>) {
             in_queue.insert(e.id.clone());
         }
     }
+    // 큐를 **먼저**, 장부를 나중에 읽는다 — 배달은 장부에 적은 뒤에야 큐에서 빼므로, 그 사이 빠진 항목은 장부에 보인다(두 번 넣지 않는다).
+    let marks = {
+        let _io = IO.lock().unwrap_or_else(|e| e.into_inner());
+        quiesce::ledger_marks(&dir)
+    };
+    let Ok(marks) = marks else { return };
     let plan = quiesce::plan_replay(&sess.txn_id, &recs, upto, &in_queue, &marks);
     let mut new_upto = upto;
     let mut pushed = 0usize;
@@ -264,6 +275,7 @@ pub fn tick(daemon: &Arc<Daemon>) {
         }
     }
     if new_upto > upto {
+        let _io = IO.lock().unwrap_or_else(|e| e.into_inner());
         let _ = quiesce::write_cursor(&dir, new_upto);
         daemon.bus.publish("update.hold_replayed", "update", None, json!({"pushed": pushed, "upto": new_upto}));
     }
@@ -333,18 +345,21 @@ pub fn before_inject(daemon: &Arc<Daemon>, s: &Arc<Surface>) -> Option<HoldMark>
         return Some(HoldMark { ids: vec![], done: false });
     }
     let dir = update_dir()?;
-    let _io = IO.lock().unwrap_or_else(|e| e.into_inner());
+    let io = IO.lock().unwrap_or_else(|e| e.into_inner());
     let marks = quiesce::ledger_marks(&dir).ok()?; // 원장 판독 불가 = 애매 → 주입 안 함
     let stale: Vec<(String, Option<quiesce::Mark>)> =
         heads.iter().filter(|id| !quiesce::may_inject(marks.get(*id).copied())).map(|id| (id.clone(), marks.get(id).copied())).collect();
     if stale.is_empty() {
         return Some(HoldMark { ids: vec![], done: false });
     }
-    // 이미 delivering/delivered — 다시 보내지 않는다(큐에서 빼고 · delivering 이면 unconfirmed + 보낸 쪽 통지)
+    // 이미 delivering/delivered — 다시 보내지 않는다(delivering 이면 unconfirmed + 보낸 쪽 통지 · 큐에서 뺀다). 장부를 놓은 뒤에 큐를 잡는다.
+    for (id, _) in stale.iter().filter(|(_, m)| *m == Some(quiesce::Mark::Delivering)) {
+        let _ = quiesce::ledger_append(&dir, id, quiesce::Mark::Unconfirmed);
+    }
+    drop(io);
     s.pending_queue.lock().unwrap().retain(|e| !stale.iter().any(|(id, _)| *id == e.id));
     for (id, mark) in &stale {
         if *mark == Some(quiesce::Mark::Delivering) {
-            let _ = quiesce::ledger_append(&dir, id, quiesce::Mark::Unconfirmed);
             daemon.bus.publish(
                 "update.hold_unconfirmed",
                 "update",
@@ -353,7 +368,6 @@ pub fn before_inject(daemon: &Arc<Daemon>, s: &Arc<Surface>) -> Option<HoldMark>
             );
         }
     }
-    drop(_io);
     daemon.persist_queue_state();
     None
 }
@@ -451,6 +465,64 @@ mod tests {
             m2.delivered(&[q[1].0.clone()]);
             drop(g);
             let _ = daemon;
+        });
+        *QUIESCE.lock().unwrap() = None;
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 H8) 갱신 뒤 재생 틱과 강제 배달(`queue.deliver`)이 겹쳐도 서로를 기다리며 서지 않는다. 앞 기록의 좌석이 아직
+    /// 안 떠서 틱마다 재생을 다시 보는 상태에서 둘을 함께 돌린다. 종전 = 틱은 장부 잠금을 쥔 채 큐를, 배달은 큐를 쥔 채 장부를 기다려 둘 다(감시 틱까지) 멈췄다.
+    #[test]
+    fn a_replay_tick_and_a_forced_delivery_do_not_wait_on_each_other() {
+        with_dir("order", |dir| {
+            let sock = dir.join("d");
+            std::fs::create_dir_all(&sock).unwrap();
+            let daemon = Daemon::new(sock.join("cysd.sock"));
+            let seat = |role: &str| {
+                let s = daemon.create_surface(None, Some("sleep 60".into()), None, Some(role.into()), 24, 80).expect("surface");
+                daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+                s
+            };
+            let (gone, s) = (seat("worker-gone"), seat("worker-x"));
+            let g = cys::update::lock::acquire(dir, "runner").unwrap();
+            let t = g.token().render();
+            rpc(&daemon, "update.quiesce", &json!({"txn": t, "ttl_secs": 600})).unwrap();
+            divert(&gone, "send", "아직 안 뜬 좌석의 글").unwrap().unwrap();
+            rpc(&daemon, "update.release", &json!({"txn": t})).unwrap();
+            daemon.surfaces.lock().unwrap().remove(&gone.id);
+            const N: usize = 4;
+            for i in 0..N {
+                s.pending_queue.lock().unwrap().push_back(daemon.next_queue_entry(format!("글 {i}"), None, quiesce::ORIGIN));
+            }
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d, st, tk) = (daemon.clone(), stop.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !st.load(Ordering::Relaxed) {
+                    tick(&d);
+                    n += 1;
+                }
+                let _ = tk.send(("틱", n));
+            });
+            let (d, st, q) = (daemon.clone(), stop.clone(), s.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !q.pending_queue.lock().unwrap().is_empty() {
+                    n += crate::governance::deliver_head_locked(&d, &q, true, false, None, None, None, None).is_some() as u64;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                st.store(true, Ordering::Relaxed);
+                let _ = tx.send(("배달", n));
+            });
+            let mut done = Vec::new();
+            for _ in 0..2 {
+                match rx.recv_timeout(std::time::Duration::from_secs(45)) {
+                    Ok(x) => done.push(x),
+                    Err(_) => panic!("재생 틱과 배달이 서로를 기다리며 멈췄다(끝난 것 {done:?} · 장부 잠김 {} · 큐 잠김 {})", IO.try_lock().is_err(), s.pending_queue.try_lock().is_err()),
+                }
+            }
+            assert!(done.iter().all(|(_, n)| *n > 0), "{done:?}");
+            drop(g);
         });
         *QUIESCE.lock().unwrap() = None;
     }

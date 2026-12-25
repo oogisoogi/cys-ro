@@ -54,7 +54,7 @@ it("번호 없이 여러 창이 보류된 본부 안내는 총괄의 대화가 �
     daemon_issued: true, status: "pending", kind: "error" };
   expect(splitFeed([row, { ...row, title }, { ...row, title: row.title + " 외" },
     { ...row, daemon_issued: false }, { ...row, status: "resolved" }], live, true).shown).toEqual([row]);
-  for (const lead of [live, null]) expect(splitFeed([row], live, false, lead).shown).toEqual([]);
+  for (const lead of [live, null]) expect(splitFeed([row], live, false, lead).shown).toEqual([row]);
 });
 
 it("설치 잠금 접근 거부는 먼저 재시도하고 계속 거부될 때만 같은 계정으로 올린다", () => {

@@ -5069,12 +5069,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     honesty = ("★M9: phoenix_restore 값만 신뢰하라. UNVERIFIED/FAILED 는 정상 완료가 아니다 "
                "(자기채점 금지·무출력을 정상으로 해석 금지). 세션 대조가 일치할 때만 VERIFIED. "
                "★완결성: COMPLETE 는 roster 전원이 실 ready_marker 로 응답 가능함을 뜻한다.")
+    _held = []
     if completeness == "INCOMPLETE":
         # ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 3) 문구만 가른다 — 판정(completeness·incomplete_roles)은 그대로.
         _alive_incomplete = {r for r in incomplete_roles
                              if (j["roles"].get(r, {}).get("surface") or "") in alive_refs}
         honesty += incomplete_honesty(incomplete_roles, _alive_incomplete)
-        _notes, _held = [], []
+        _notes = []
         for _r in incomplete_roles:
             if _r in held_notes:
                 _ref = reclaim_zero.get(_r) or next((s.get("surface") for s in live_end.get(_r, []) if not s["exited"]), "")
@@ -5085,11 +5086,11 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             _summary = " · ".join(_notes)
             honesty += " " + _summary
             _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=_summary)
-        if os.environ.get("PHOENIX_NOTICE_RUN"):  # 기본 피드용 · 이번 시도의 미완료 자리만
-            j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
-            try:
-                _atomic_write_json(journal_path(socket, ticket), j, retry=False)
-            except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
+    if os.environ.get("PHOENIX_NOTICE_RUN"):  # 빈 목록도 이번 회차가 끝까지 돈 표시(NOOP 포함)
+        j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
+        try:
+            _atomic_write_json(journal_path(socket, ticket), j, retry=False)
+        except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if liveness_unknown_roles:
         honesty += (" ★생존 확인 불가=%s: ps 축이 없고(Windows 등) 데몬도 에이전트를 관측하지 못해 살았는지 죽었는지 "
                     "모른다 — 자동 부활을 보류했다(맹목 재스폰 0). 살아 있다는 뜻이 아니다(사람 확인 필요)."

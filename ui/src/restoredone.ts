@@ -31,7 +31,7 @@ export function restoreDoneToast(p: RestoreDonePayload): RestoreDoneToast {
     return {
       category: "watchdog",
       name: "👥 직원 복귀 진행 중",
-      detail: `부서 ${pending}곳은 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.`,
+      detail: `부서 ${pending}곳은 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.`,
     };
   return { category: "watchdog", name: "✅ 직원 복귀 완료", detail: `노드 세션 복원 완료 (부서 ${ok}).` };
 }

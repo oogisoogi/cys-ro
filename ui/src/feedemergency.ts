@@ -87,8 +87,8 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   // (TICKET=cysr-1125-final-1224) 데몬의 error 알림(자동 복원 실패 등)은 마스터가 읽는 글이다 — 마스터가 아예 없으면(좌석 없음 · 꺼짐) 읽을 쪽이 없어 사람에게 띄운다.
   if (i.kind === "error" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && (masterGone(stall) || (!hq && lead !== null && masterGone(lead)))) return "master_silent";
   const own = hq ? stall.masterSid : leadSid(lead);
-  // 본부 총괄을 새 창에 앉혀도 함께 보류된 다른 창의 할 일은 남는다.
-  if (hq && i.kind === "error" && i.title === RESTORE_NOTICE_TITLE + " · 여러 창" &&
+  // 본부 총괄이나 부서장을 새 창에 앉혀도 함께 보류된 다른 창의 할 일은 남는다.
+  if (i.kind === "error" && i.title === RESTORE_NOTICE_TITLE + " · 여러 창" &&
       (i.daemon_issued ?? i.request_id.startsWith("daemon-"))) return "master_window";
   // 복원이 보류된 자리가 마스터 자신이면(데몬이 그 창 번호를 싣는다) 깨울 쪽이 없다 → 살아 있다고 보여도 띄우고, 그 창에서 대화가 켜지면 내린다.
   if (i.kind === "error" && i.title?.startsWith(RESTORE_NOTICE_TITLE) && (i.daemon_issued ?? i.request_id.startsWith("daemon-")) && typeof i.surface_id === "number" && (i.surface_id === own || (!hq && own === null)) && !(i.title === RESTORE_NOTICE_TITLE && (hq ? stall : lead)?.masterRegistered)) return "master_window";

@@ -119,7 +119,7 @@ class Restore(unittest.TestCase):
         self.assertTrue(m.spawn_in_seat_production.call_args.kwargs["include_master"])
         m.spawn_fresh_production.assert_not_called()
         self.assertEqual(self.journal()["roles"]["master"]["surface"], ref)
-        self.assertIsNone(self.journal().get("feed_held"))
+        self.assertEqual(self.journal().get("feed_held"), ["carry", []])
 
     def test_account_carried_in_seat(self):
         self.carried(True, "surface:1")

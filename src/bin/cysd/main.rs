@@ -2859,7 +2859,7 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
     }
     #[derive(serde::Deserialize)]
     struct Journal { feed_held: (String, Vec<HeldSeat>) }
-    let held = (last == Some(1)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
+    let held = matches!(last, Some(0 | 1 | 3)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
         .and_then(Result::ok).and_then(|data| serde_json::from_slice::<Journal>(&data).ok())
         .map(|j| j.feed_held).filter(|(id, _)| id == notice_run).map(|(_, rows)| rows);
     // 이번 회차의 빈 목록은 보류 0이다. 기록이 없을 때만 앞 회차의 자리별 안내를 보존한다.
@@ -2867,8 +2867,8 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
     if let Some(id) = notices.pending.take() {
         daemon.resolve_feed_item(&id, "stale-cleared");
     }
-    if last == Some(0) {
-        // 재기동 전의 여러 창 안내는 피드에만 남는다. 이 데몬의 자동 복원이 성공해야 걷는다.
+    // 잠금 때문에 물러나도 0이다. 이번 회차가 끝까지 돈 때만 재기동 전의 여러 창 안내를 걷는다.
+    if held.is_some() {
         let old: Vec<_> = daemon.feed_items.lock().unwrap().iter()
             .filter(|i| i.status == "pending" && i.kind == "error" && i.title == RESTORE_NOTICE_MANY_TITLE
                 && state::is_daemon_issued(&i.request_id))
@@ -2876,8 +2876,8 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
         for id in old {
             daemon.resolve_feed_item(&id, "stale-cleared");
         }
-        return;
     }
+    if last == Some(0) { return; }
     let held = held.unwrap_or_default();
     notices.seats = !held.is_empty();
     // 사람에게는 화면 제목의 번호를, 총괄에게는 명령에 쓸 주소까지 준다. 이미 없는 창이면 주소의 번호 그대로.
@@ -2885,7 +2885,7 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
     let own_held = held.iter().any(|h| h.0 == "master");
     let others = held.iter().any(|h| h.0 != "master");
     let mut told = false;
-    if others && !own_held {
+    if last == Some(1) && others && !own_held {
         let seats = held.iter().map(|(role, seat, reason)| {
             let number = seat.map_or_else(|| "번호 미상".to_owned(), |n| format!("{}번(surface:{n})", shown(n)));
             let why = held_guidance(reason).map_or("까닭 미상", |g| g.0);
@@ -6554,6 +6554,7 @@ sys.exit(int(first))
         let mut next = super::RestoreNotices::default();
         super::finish_restore_notice(&daemon, &dir, None, "failed", &mut next);
         assert!(daemon.feed_item_pending(&id));
+        std::fs::write(dir.join("phoenix/journal-default.json"), r#"{"feed_held":["ok",[]]}"#).unwrap();
         super::finish_restore_notice(&daemon, &dir, Some(0), "ok", &mut next);
         assert!(!daemon.feed_item_pending(&id));
         assert!(daemon.feed_item_pending(&other));
@@ -6590,6 +6591,108 @@ sys.exit(int(first))
         assert_ne!(first, last);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // TICKET=cx-cysr-fix-y3-1225 · 피드만 이어지고 데몬마다 RestoreNotices 는 새로 시작한다.
+    fn with_y3_feed(test: impl FnOnce(&std::sync::Arc<crate::state::Daemon>, &std::path::Path)) {
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-y3-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _home = ["HOME", "USERPROFILE", "LOCALAPPDATA", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        test(&crate::state::Daemon::new(dir.join("d.sock")), &dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn y3_held(dir: &std::path::Path, run: &str, rows: serde_json::Value) {
+        let data = serde_json::json!({"feed_held": [run, rows]});
+        std::fs::write(dir.join("phoenix/journal-default.json"), data.to_string()).unwrap();
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_many_across_three_daemons() {
+        with_y3_feed(|daemon, dir| {
+            let other = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "별건", None);
+            {
+                let mut feed = daemon.feed_items.lock().unwrap();
+                let mut human = feed.iter().find(|i| i.request_id == other).unwrap().clone();
+                human.request_id = "human".into();
+                human.title = super::RESTORE_NOTICE_MANY_TITLE.into();
+                feed.push(human);
+            }
+            for (run, seat) in [("one", 7), ("two", 8), ("three", 9)] {
+                y3_held(dir, run, serde_json::json!([["master", null, "writer_live"], ["worker", seat, "agent_unknown"]]));
+                super::finish_restore_notice(daemon, dir, Some(1), run, &mut super::RestoreNotices::default());
+                assert!(daemon.feed_item_pending(&other));
+                assert!(daemon.feed_item_pending("human"));
+                let feed = daemon.feed_items.lock().unwrap();
+                let many: Vec<_> = feed.iter().filter(|i| i.status == "pending" && i.title == super::RESTORE_NOTICE_MANY_TITLE
+                    && crate::state::is_daemon_issued(&i.request_id)).collect();
+                assert_eq!(many.len(), 1);
+                assert!(many[0].body.contains(&format!("{seat}번 좌석")));
+            }
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_three_empty_replaces_old_seat() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "first", serde_json::json!([["worker", 7, "writer_live"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "first", &mut notices);
+            let first = notices.pending.clone().unwrap();
+            y3_held(dir, "last", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(3), "last", &mut notices);
+            assert!(!daemon.feed_item_pending(&first));
+            let last = notices.pending.unwrap();
+            assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.request_id == last && i.status == "pending"
+                && i.body.contains("exit 3") && !i.body.contains("7번")));
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_three_with_held_seat() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            y3_held(dir, "last", serde_json::json!([["worker", 8, "agent_unknown"]]));
+            super::finish_restore_notice(daemon, dir, Some(3), "last", &mut Default::default());
+            assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.status == "pending"
+                && i.body.contains("작업 창(8번 좌석)") && i.body.contains("직접 실행해 등록")));
+            assert!(!daemon.feed_item_pending(&old));
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_zero_requires_current_run() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            let mut notices = super::RestoreNotices::default();
+            super::finish_restore_notice(daemon, dir, None, "failed", &mut notices);
+            let own = notices.pending.clone().unwrap();
+            y3_held(dir, "other", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "busy", &mut notices);
+            assert!(daemon.feed_item_pending(&old));
+            assert!(!daemon.feed_item_pending(&own));
+            y3_held(dir, "done", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+            assert!(!daemon.feed_item_pending(&old));
+            assert!(notices.pending.is_none());
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_early_exits_ignore_marker() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            let mut notices = super::RestoreNotices::default();
+            for (code, run) in [(Some(5), "breaker"), (Some(6), "corrupt"), (None, "failed")] {
+                y3_held(dir, run, serde_json::json!([["worker", 7, "writer_live"]]));
+                super::finish_restore_notice(daemon, dir, code, run, &mut notices);
+                assert!(daemon.feed_item_pending(&old));
+                assert!(!notices.seats);
+            }
+        });
     }
 
     #[test]

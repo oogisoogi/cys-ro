@@ -5089,7 +5089,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     if os.environ.get("PHOENIX_NOTICE_RUN"):  # 빈 목록도 이번 회차가 끝까지 돈 표시(NOOP 포함)
         j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
         try:
-            _atomic_write_json(journal_path(socket, ticket), j, retry=False)
+            _atomic_write_json(journal_path(socket, ticket), j)  # 복원 잠금 안 — 윈도우의 잠깐 거절은 되풀이
         except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if liveness_unknown_roles:
         honesty += (" ★생존 확인 불가=%s: ps 축이 없고(Windows 등) 데몬도 에이전트를 관측하지 못해 살았는지 죽었는지 "

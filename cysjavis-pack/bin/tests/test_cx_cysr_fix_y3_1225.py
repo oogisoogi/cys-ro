@@ -78,15 +78,35 @@ class NoticeRun(unittest.TestCase):
 
         def write(path, data, **kw):
             if "feed_held" in data:
-                attempts.append(kw["retry"])
+                attempts.append(kw.get("retry", True))
                 self.assertEqual(data["roles"], self.journal()["roles"])
                 raise OSError("test")
             return save(path, data, **kw)
 
         with patch.object(v1.u1, "load", return_value=self.m), patch.object(self.m, "_atomic_write_json", write):
             self.assertEqual(self.m.restore_exit_code(self.boot("one")), 0)
-        self.assertEqual(attempts, [False])
+        self.assertEqual(attempts, [True])
         self.assertNotIn("feed_held", self.journal())
+
+    # TICKET=cysr-fix-y4-1225 · 다 돌아왔는데 윈도우가 교체를 한 번 거절해도 표시가 남아야 옛 안내가 걷힌다.
+    def test_y4_transient_denial_still_marks(self):
+        real, retry, denied = os.replace, self.m._lock.replace_with_retry, []
+
+        def replace(src, dst):
+            if not denied and Path(src).suffix == ".json" and "feed_held" in Path(src).read_text(encoding="utf-8"):
+                denied.append(dst)
+                err = PermissionError(13, "test")
+                err.winerror = 5
+                raise err
+            return real(src, dst)
+
+        def windows(src, dst):
+            return retry(src, dst, windows=True, replace=replace, sleep=lambda s: None)
+
+        with patch.object(v1.u1, "load", return_value=self.m), patch.object(os, "replace", replace), \
+                patch.object(self.m._lock, "replace_with_retry", windows):
+            self.finished(self.boot("one"), "VERIFIED", 0)
+        self.assertEqual(len(denied), 1)
 
 
 if __name__ == "__main__":

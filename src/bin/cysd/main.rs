@@ -2864,18 +2864,16 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
         .map(|j| j.feed_held).filter(|(id, _)| id == notice_run).map(|(_, rows)| rows);
     // 이번 회차의 빈 목록은 보류 0이다. 기록이 없을 때만 앞 회차의 자리별 안내를 보존한다.
     if last != Some(0) && held.is_none() && notices.seats && notices.pending.is_some() { return; }
-    if let Some(id) = notices.pending.take() {
-        daemon.resolve_feed_item(&id, "stale-cleared");
-    }
     // 잠금 때문에 물러나도 0이다. 이번 회차가 끝까지 돈 때만 재기동 전의 여러 창 안내를 걷는다.
-    if held.is_some() {
-        let old: Vec<_> = daemon.feed_items.lock().unwrap().iter()
-            .filter(|i| i.status == "pending" && i.kind == "error" && i.title == RESTORE_NOTICE_MANY_TITLE
-                && state::is_daemon_issued(&i.request_id))
-            .map(|i| i.request_id.clone()).collect();
-        for id in old {
-            daemon.resolve_feed_item(&id, "stale-cleared");
-        }
+    let mine = notices.pending.take();
+    let old: Vec<_> = daemon.feed_items.lock().unwrap().iter()
+        .filter(|i| i.status == "pending" && i.kind == "error" && i.title == RESTORE_NOTICE_MANY_TITLE
+            && state::is_daemon_issued(&i.request_id) && (held.is_some() || mine.as_ref() == Some(&i.request_id)))
+        .map(|i| i.request_id.clone()).collect();
+    // 여러 창의 할 일을 걷고도 아직 안 끝났으면 새 글이 그 제목을 잇는다 — 보통 제목은 총괄이 살아 있으면 비상 창에 안 뜬다.
+    let many = !old.is_empty();
+    for id in mine.into_iter().chain(old) {
+        daemon.resolve_feed_item(&id, "stale-cleared"); // 이미 걷은 글이면 아무 일도 없다
     }
     if last == Some(0) { return; }
     let held = held.unwrap_or_default();
@@ -2898,7 +2896,7 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
         // 총괄 자신의 창이 보류됐거나 총괄에게 못 실었으면 맡을 쪽이 없다 — 총괄의 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
         // 다른 창의 할 일도 든 글은 총괄이 돌아와도 남아야 하므로 제목으로 가른다.
         let own = (own_held || (others && !told)).then(|| daemon.roles.lock().unwrap().get("master").copied()).flatten();
-        let title = if (own_held || own.is_some()) && others { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
+        let title = if many || (own_held || own.is_some()) && others { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
         notices.pending = Some(daemon.push_feed_notification("error", title, &body, own));
     }
 }
@@ -6663,6 +6661,47 @@ sys.exit(int(first))
         });
     }
 
+    // TICKET=cysr-fix-y4-1225 · 작업 창이 안 돌아왔는데 목록이 빈 두 길(1 = 띄우기 실패 · 3 = 준비 뒤 죽음).
+    #[test]
+    fn cx_cysr_fix_y4_unfinished_keeps_many_title() {
+        for code in [1, 3] {
+            for same_daemon in [false, true] {
+                with_y3_feed(|daemon, dir| {
+                    let pending = || daemon.feed_items.lock().unwrap().iter().filter(|i| i.status == "pending" && i.kind == "error")
+                        .map(|i| (i.title.clone(), i.body.clone())).collect::<Vec<_>>();
+                    let mut notices = super::RestoreNotices::default();
+                    y3_held(dir, "first", serde_json::json!([["master", null, "writer_live"], ["worker", 7, "agent_unknown"]]));
+                    super::finish_restore_notice(daemon, dir, Some(1), "first", &mut notices);
+                    if !same_daemon { notices = Default::default(); }
+                    y3_held(dir, "next", serde_json::json!([]));
+                    super::finish_restore_notice(daemon, dir, Some(code), "next", &mut notices);
+                    let now = pending();
+                    assert_eq!(now.len(), 1, "{code} {same_daemon} {now:?}");
+                    assert_eq!(now[0].0, super::RESTORE_NOTICE_MANY_TITLE, "{code} {same_daemon}");
+                    assert!(now[0].1.contains(&format!("exit {code}")) && !now[0].1.contains("7번"), "{now:?}");
+                    // 이번 회차를 못 읽어 새 글로 갈려도 이어지고, 다 돌아오면 걷힌다.
+                    super::finish_restore_notice(daemon, dir, Some(5), "breaker", &mut notices);
+                    assert_eq!(pending().iter().filter(|(t, _)| t == super::RESTORE_NOTICE_MANY_TITLE).count(), 1);
+                    y3_held(dir, "done", serde_json::json!([]));
+                    super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+                    assert!(pending().is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn cx_cysr_fix_y4_plain_notice_stays_plain() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            for (code, run) in [(1, "first"), (3, "next")] {
+                y3_held(dir, run, serde_json::json!([]));
+                super::finish_restore_notice(daemon, dir, Some(code), run, &mut notices);
+                assert!(daemon.feed_items.lock().unwrap().iter().all(|i| i.title != super::RESTORE_NOTICE_MANY_TITLE));
+            }
+        });
+    }
+
     #[test]
     fn cx_cysr_fix_y3_zero_requires_current_run() {
         with_y3_feed(|daemon, dir| {
@@ -6759,6 +6798,9 @@ sys.exit(int(first))
         assert_eq!(pending_seat(), [Some(master.id)], "총괄 자신의 보류");
         let title = || daemon.feed_items.lock().unwrap().iter().rfind(|i| i.kind == "error" && i.status == "pending").map(|i| i.title.clone());
         assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_MANY_TITLE), "작업 창의 할 일은 총괄이 돌아와도 남는다");
+        finish("still-self", &serde_json::json!([["master",null,"writer_live"]]));
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_MANY_TITLE), "작업 창이 돌아왔는지 모르는데 제목이 내려갔다");
+        for i in daemon.feed_items.lock().unwrap().iter_mut() { i.status = "resolved".into(); }
         finish("only-self", &serde_json::json!([["master",null,"writer_live"]]));
         assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_TITLE));
         daemon.roles.lock().unwrap().remove("master");

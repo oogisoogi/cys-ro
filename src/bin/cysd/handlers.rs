@@ -4184,6 +4184,13 @@ const DIRECT_FENCE_LINES_MIN_CHARS: usize = 40;
 /// 넘으면(1000바이트 아래인데 줄이 수백 개인 글) 싸지 않는다(종전 바이트).
 const DIRECT_FENCE_LINES_MAX_BYTES: usize = crate::agent_write::MAX_CALL_BYTES;
 
+/// ★1.1.28(둘째) 한 표식에 담는 글자 수의 상한(UTF-16 단위 = claude 가 세는 길이) — 실 claude 2.1.358 은 줄바꿈이 없어도 한 붙여넣기가 800자를 넘으면
+/// 꼬리표를 붙인다(750자 0/4 · 850자 4/4). 여유를 둬 700. 더 긴 줄은 이 길이로 잘라 표식을 잇는다(700자씩 이은 1200 · 2400자 줄 = 꼬리표 0/12 · 글 그대로).
+const FENCE_CHUNK_MAX_UNITS: usize = 700;
+
+/// ★1.1.28(둘째) 큰 글(직접 1000바이트 이상 · 큐)을 줄마다 쌀 때 싼 바이트의 상한 — 실 claude 로 잰 데까지만(한글 8000자 270줄 = 24KB). 넘으면 종전대로 통째다.
+const FENCE_BIG_LINES_MAX_BYTES: usize = 24_000;
+
 /// ★(0.14.42 · 설계 C D5′) 직접 경로 울타리를 거는 어댑터 — S49 로 실측한 Claude 만. codex·gemini(agy)·grok·
 /// 사용자 정의 어댑터는 실측 뒤 별도 결재로 넣는다(상수 1곳이 최소 면적).
 const DIRECT_FENCE_ADAPTERS: [&str; 1] = ["claude"];
@@ -4213,9 +4220,51 @@ struct DirectFenceFlags {
     lines_ok: bool,
 }
 
-/// ★1.1.28 통째로 싸는 글인가(순수) — 1000바이트 이상이거나 머리에 CR 이 있다(종전 두 대상 그대로).
+/// ★1.1.28 통째로 싸는 글인가(순수) — 머리에 CR 이 있거나, 1000바이트 이상인데 줄마다 쌀 까닭·자격이 없다([`fence_big_by_lines`]).
 fn fence_whole(text: &str) -> bool {
-    text.len() >= DIRECT_FENCE_MIN_BYTES || split_submit_tail(text).0.contains('\r')
+    split_submit_tail(text).0.contains('\r') || (text.len() >= DIRECT_FENCE_MIN_BYTES && !fence_big_by_lines(text))
+}
+
+/// ★1.1.28(둘째) 통째로 싸면 claude 가 꼬리표(`<pasted_content>`)를 붙일 글을 줄마다 싸도 되는가(순수 · 유닉스만).
+/// 꼬리표가 붙으면 모델은 지시를 「붙여 넣은 자료」 로 읽고, 배달 장부의 전문 대조(제출 확인 · 임무 관문)가 어긋난다. 꼬리표가 안 붙을 글(줄바꿈 둘
+/// 이하 ∧ 700자 이하)과 못 잰 꼴(CR · 제어문자 · 슬래시 명령 · `!` · 그림 경로 · 끝 줄바꿈 셋 이상 · 24KB 초과)은 종전 그대로 통째다.
+pub(crate) fn fence_big_by_lines(text: &str) -> bool {
+    cfg!(unix)
+        && (text.matches('\n').count() >= 3 || text.encode_utf16().count() > FENCE_CHUNK_MAX_UNITS)
+        && text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        && !is_slash_command(text)
+        && !text.trim_start().starts_with('!')
+        && !ends_with_image_ext(text)
+        && text.len() - text.trim_end_matches('\n').len() <= DIRECT_FENCE_LINES_MAX_TRAILING_LF
+        && fence_lines(text).len() <= FENCE_BIG_LINES_MAX_BYTES
+}
+
+/// ★1.1.28(둘째) 큐 배달이 줄마다 싸도 되는 좌석인가 — 직접 경로와 같은 술어 · 같은 손잡이(claude ∧ 산 에이전트 ∧ 2004 켜짐 ∧ 끄지 않음).
+pub(crate) fn queue_fence_lines_seat(daemon: &Daemon, s: &Arc<crate::state::Surface>) -> bool {
+    cfg!(unix) && direct_fence_seat_ok(s) && s.bracketed_paste.load(Ordering::Relaxed) && !direct_fence_disabled(daemon)
+}
+
+/// 한 줄을 표식으로 — [`FENCE_CHUNK_MAX_UNITS`] 를 넘으면 잘라 잇는다(빈칸 뒤를 먼저 고르고, 없으면 글자 경계). 이은 표식 사이에는 아무것도 없어 글은 그대로다.
+fn push_fenced_line(out: &mut String, line: &str) {
+    let mut rest = line;
+    loop {
+        let (mut units, mut cut, mut space) = (0usize, rest.len(), None);
+        for (i, c) in rest.char_indices() {
+            units += c.len_utf16();
+            if units > FENCE_CHUNK_MAX_UNITS {
+                cut = space.unwrap_or(i);
+                break;
+            }
+            if c == ' ' {
+                space = Some(i + 1);
+            }
+        }
+        out.push_str(&cys::paste_fence::wrap(&rest[..cut]));
+        rest = &rest[cut..];
+        if rest.is_empty() {
+            return;
+        }
+    }
 }
 
 /// ★1.1.28 줄마다 싸기 — 빈 줄은 줄바꿈만, 줄바꿈은 표식 **밖**의 맨 글자다. 통째로 싸면 줄바꿈이 셋 이상일 때 claude 가 그 글을
@@ -4228,10 +4277,10 @@ pub(crate) fn fence_lines(text: &str) -> String {
     let mut lines = core.split('\n').peekable();
     while let Some(line) = lines.next() {
         if lines.peek().is_none() {
-            out.push_str(&cys::paste_fence::wrap(&format!("{line}{}", &text[core.len()..])));
+            push_fenced_line(&mut out, &format!("{line}{}", &text[core.len()..]));
         } else {
             if !line.is_empty() {
-                out.push_str(&cys::paste_fence::wrap(line));
+                push_fenced_line(&mut out, line);
             }
             out.push('\n');
         }
@@ -20811,11 +20860,39 @@ mod tests {
             assert_eq!(b(&format!("{l}\n{l}{l}{tail}")), format!("{}\n{}", f(l), f(&format!("{l}{l}{tail}"))), "{tail:?}");
         }
         assert_eq!(m(&format!("{l}{l}\n\n\n")), Raw);
-        // 큰 글과 안쪽 CR 은 종전 그대로 통째로 · 끝 CR(자동 제출)은 종전 그대로 맨글.
-        let big = format!("{}\n{}", "a".repeat(600), "b".repeat(600));
+        // 꼬리표가 안 붙을 큰 글과 안쪽 CR 은 종전 그대로 통째로 · 끝 CR(자동 제출)은 종전 그대로 맨글.
+        let big = format!("{}\n{}", "가".repeat(300), "나".repeat(300));
         assert_eq!(b(&big), f(&big));
         assert_eq!(b("a\r\nb"), f("a\r\nb"));
         assert_eq!(m(&format!("{a40}\r")), Raw);
+        // ★둘째 커밋 — 통째로 싸면 꼬리표가 붙을 큰 글은 줄마다. 안 붙을 글(줄바꿈 둘 이하 ∧ 700자 이하)과 못 잰 꼴은 위처럼 통째 그대로다.
+        let ko = "가나다라 ".repeat(20); // 100자 · 260바이트
+        let big_ml = vec![ko.trim_end(); 6].join("\n");
+        assert!(big_ml.len() >= DIRECT_FENCE_MIN_BYTES);
+        assert_eq!(b(&big_ml), vec![f(ko.trim_end()); 6].join("\n"));
+        assert_eq!(b(&format!("{big_ml}\n")), format!("{}\n{}", vec![f(ko.trim_end()); 5].join("\n"), f(&format!("{}\n", ko.trim_end()))));
+        let two_lf = vec![ko.trim_end(); 3].join("\n") + &"나".repeat(200);
+        assert!(two_lf.len() >= DIRECT_FENCE_MIN_BYTES && two_lf.chars().count() <= FENCE_CHUNK_MAX_UNITS);
+        assert_eq!(b(&two_lf), f(&two_lf), "꼬리표가 안 붙을 글은 바이트 그대로");
+        // 긴 줄 = 700 이하로 잘라 잇는다(빈칸 뒤 · 빈칸이 없으면 글자 경계 · 이모지는 2 로 센다) · 걷으면 원문 그대로.
+        for long in [format!("머리\n{}\n꼬리", "가나다라 ".repeat(480)), "가".repeat(1500), "😀".repeat(900), format!("{} {}", "a".repeat(699), "b".repeat(701))] {
+            let got = b(&long);
+            assert_eq!(got.replace("\x1b[200~", "").replace("\x1b[201~", ""), long);
+            for piece in got.split("\x1b[200~").skip(1) {
+                let inner = piece.split("\x1b[201~").next().unwrap();
+                assert!(!inner.is_empty() && inner.encode_utf16().count() <= FENCE_CHUNK_MAX_UNITS, "{}", inner.len());
+            }
+        }
+        assert!(b(&"가나다라 ".repeat(300)).starts_with(&f(&"가나다라 ".repeat(140))), "빈칸 뒤에서 자른다");
+        assert_eq!(b(&"가".repeat(1500)), format!("{}{}{}", f(&"가".repeat(700)), f(&"가".repeat(700)), f(&"가".repeat(100))));
+        // 종전 그대로 통째인 큰 글: 안쪽 CR · 슬래시 명령 · 끝 줄바꿈 셋 · 잰 데(24KB)를 넘는 글.
+        for whole in [big_ml.replace('\n', "\r\n"), format!("/clear {big_ml}"), format!("{big_ml}\n\n\n"), vec![ko.trim_end(); 100].join("\n")] {
+            assert_eq!(b(&whole), f(&whole));
+        }
+        for not_q in [format!("!echo {big_ml}"), format!("{big_ml}.png"), format!("{big_ml}\x1b[1m"), "짧은\n두 줄".to_string()] {
+            assert!(!fence_big_by_lines(&not_q), "큐도 종전 봉투: {not_q:?}");
+        }
+        assert!(fence_big_by_lines("a\nb\nc\nd"), "큐의 짧은 글도 줄바꿈 셋이면 꼬리표가 붙던 글이다");
         // 맨글로 남는 것.
         for raw in [
             format!("/clear {a40}"),
@@ -20882,8 +20959,13 @@ mod tests {
         let run = |b: &[u8]| {
             pending_input_step(&PendingInputState::default(), b, InputOrigin::Machine, std::time::Instant::now()).count
         };
+        // 통째로 싸는 큰 글(1000바이트 이상 · 줄바꿈 둘 · 700자 이하) — ★1.1.28 둘째: 줄바꿈이 더 많은 글은 줄마다 싸므로 재료를 한글로 바꿨다.
+        let whole: String = (0..400).map(|i| if i % 200 == 199 { '\n' } else { '가' }).collect();
+        assert!(fence_whole(&whole) && whole.len() >= DIRECT_FENCE_MIN_BYTES);
+        assert_eq!(run(&direct_fence_bytes(&whole, DirectFence::Fenced)), run(&direct_fence_bytes(&whole.replace('\n', "c"), DirectFence::Fenced)), "봉투 안 LF 무리셋 — 전량");
         let body: String = (0..1200).map(|i| if i % 100 == 99 { '\n' } else { 'c' }).collect();
-        assert_eq!(run(&direct_fence_bytes(&body, DirectFence::Fenced)), 1200, "봉투 안 LF 무리셋 — 전량");
+        // 줄마다 싼 글 = 표식 밖 LF 뒤, 마지막 표식 안의 바이트(끝 LF 포함)가 남는다 — 0 이 아니므로 「미제출 글이 있다」 는 사실은 그대로다.
+        assert_eq!(run(&direct_fence_bytes(&body, DirectFence::Fenced)), 100, "줄마다: 마지막 줄 + 끝 LF");
         assert_eq!(run(&direct_fence_bytes(&body, DirectFence::Raw)), 0, "Raw: 끝 LF 로 종전 계수 0(과소계수)");
         let body2 = "a\nbbb";
         assert_eq!(run(&direct_fence_bytes(body2, DirectFence::Raw)), 3, "Raw: 마지막 LF 뒤");
@@ -21008,7 +21090,16 @@ mod tests {
                 assert!(g == w, "{}: got {} / want {}", $msg, short(&g), short(&w));
             }};
         }
-        let big: String = (0..1200).map(|i| if i % 100 == 99 { '\n' } else { 'a' }).collect();
+        // 통째로 싸는 큰 글(줄바꿈 둘 · 700자 이하 = 꼬리표가 안 붙는 글) — 아래 단언은 모두 이 재료로 종전 그대로다.
+        let big: String = (0..402).map(|i| if i == 0 { 'a' } else if i % 201 == 200 { '\n' } else { '가' }).collect();
+        assert_eq!(big.len(), 1200);
+        // ⓐ′ ★1.1.28 둘째: 줄바꿈이 셋 이상인 큰 글은 줄마다(맨 끝 줄바꿈은 마지막 표식 안).
+        let big_ml: String = (0..1200).map(|i| if i % 100 == 99 { '\n' } else { 'a' }).collect();
+        let (r, got) = send(&big_ml, json!({}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let one = "a".repeat(99);
+        eqb!(got, [vec![fence(&one); 11].join(&b'\n'), b"\n".to_vec(), fence(&format!("{one}\n"))].concat(), "여러 줄 큰 글은 줄마다");
+        assert!(t.pending_input_bytes.load(Ordering::Relaxed) > 0, "미제출 글이 있다");
         // ⓐ
         let (r, got) = send(&big, json!({}));
         assert_eq!(r["ok"], json!(true), "{r}");

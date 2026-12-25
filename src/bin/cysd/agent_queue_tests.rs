@@ -475,6 +475,67 @@ fn s4_1_mid_body_transient_loss_resumes_and_submits_once() {
 }
 
 /// Seat events of one surface only (several seats share a fixture).
+/// ★1.1.28(TICKET=cysr-1128-fence-1226 · 둘째) 큐로 간 여러 줄 글 — claude 좌석이면 줄마다 싼 바이트가 받는 쪽에 그대로 닿고(배달 1 · Return 1 · 제출 확인의
+/// 열쇠와 입력칸 대조용 기록은 원문), 다른 좌석 · 표식을 안 켠 좌석 · 끈 손잡이 · 꼬리표가 안 붙을 글은 종전 봉투와 같은 바이트다. 가운데서 끊겨도 같은
+/// 요청이 같은 꼴로 이어 쓴다(이어쓰는 동안 손잡이가 바뀌어도).
+#[cfg(unix)] // 이 갈래 자체가 유닉스만이다(`queue_fence_lines_seat`)
+#[test]
+fn queue_multi_line_body_is_fenced_line_by_line_on_a_claude_seat_only() {
+    let fx = fx("q-lines");
+    let off = crate::state::state_dir(&fx.daemon.socket_path).join("direct-paste-fence-off");
+    let ml = "[보고] 첫 줄\n\t둘째 줄\n\n넷째 줄\n다섯째 줄";
+    let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+    let by_lines = format!("{}\n{}\n\n{}\n{}\r", f("[보고] 첫 줄"), f("\t둘째 줄"), f("넷째 줄"), f("다섯째 줄")).into_bytes();
+    let short = "[보고] 두 줄\n둘째";
+    for (tag, agent, bp, switch, body, want) in [
+        ("claude", "claude", true, false, ml, by_lines.clone()),
+        ("codex", "codex", true, false, ml, queue_bytes(ml)),
+        ("nobp", "claude", false, false, ml, queue_bytes(ml)),
+        ("off", "claude", true, true, ml, queue_bytes(ml)),
+        ("short", "claude", true, false, short, queue_bytes(short)),
+    ] {
+        let (s, out) = recorder_seat(&fx, tag);
+        *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+        s.agent_seen.store(true, Ordering::Relaxed);
+        s.bracketed_paste.store(bp, Ordering::Relaxed);
+        if switch {
+            std::fs::write(&off, b"").unwrap();
+        }
+        enqueue(&fx, &s, body);
+        assert!(hand_off(&fx, &s), "{tag}: handed off");
+        let _ = std::fs::remove_file(&off);
+        wait_until("settled", || queue_len(&s) == 0);
+        wait_until("bytes", || file_len(&out) >= want.len());
+        std::thread::sleep(Duration::from_millis(100));
+        let got = std::fs::read(&out).unwrap();
+        assert!(got == want, "{tag}: {:?}\n want {:?}", String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
+        assert_eq!(seat_events(&fx, &s, "queue.delivered").len(), 1, "{tag}");
+        let flat = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        assert_eq!(flat(&s.inject_track.last_body().unwrap().norm), flat(body), "{tag}: 입력칸 대조용 기록 = 원문");
+        if let Some(c) = s.inject_track.submit_check() {
+            assert_eq!(c.needle, flat(body), "{tag}: 제출 확인의 열쇠 = 원문");
+        }
+    }
+    // 가운데서 한 번 끊김 → 손잡이를 끈 채 이어쓰기: 받은 바이트는 한 번 쓴 것과 같다.
+    let long = vec!["가나다라 마바사아 자차카타 파하"; 150].join("\n");
+    let (s, out) = recorder_seat(&fx, "cut");
+    *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+    s.agent_seen.store(true, Ordering::Relaxed);
+    s.bracketed_paste.store(true, Ordering::Relaxed);
+    *s.receiver_proof.lock().unwrap() = Some(Scripted::new(0, ProofLoss::AgentDead, Some((1, ProofLoss::Unknown("agent:denied".into())))));
+    enqueue(&fx, &s, &long);
+    assert!(hand_off(&fx, &s), "handed off");
+    assert_eq!(hold_kind(&s), Some(QueueHoldKind::PartialExact), "premise: a byte-exact stop mid-body");
+    std::fs::write(&off, b"").unwrap();
+    let _ = crate::governance::queue_write_hold_block(&fx.daemon, &s);
+    wait_until("resumed request settled", || queue_len(&s) == 0);
+    let _ = std::fs::remove_file(&off);
+    let want = [crate::handlers::fence_lines(&long).as_bytes(), b"\r"].concat();
+    wait_until("bytes", || file_len(&out) >= want.len());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(std::fs::read(&out).unwrap() == want, "이어 쓴 바이트가 다르다");
+}
+
 fn seat_events(fx: &Fx, s: &Arc<Surface>, name: &str) -> Vec<Value> {
     let r = cys::surface_ref(s.id);
     events(fx, name).into_iter().filter(|e| e["payload"]["surface_ref"] == Value::from(r.clone())).collect()

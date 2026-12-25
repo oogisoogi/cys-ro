@@ -13165,6 +13165,20 @@ pub(crate) struct Delivered {
     /// ∧ 기계 입구 낱말 검사 · 문 상태와 무관). 다이제스트 본문(`[1/2]` 머리·발신 라벨)으로 판정하면 실행 자리가 장식에 밀려 오판한다.
     /// 큐 Return 재전송의 agy 문 재판정 재료(`SubmitCheck::agy_launch_line`).
     pub agy_launch_line: bool,
+    /// ★1.1.28(TICKET=cysr-1128-fence-1226 · 둘째) 줄마다 싸서 쓰는가 — 인계 때 한 번 정하고 이어쓰기(S4-1)도 이 값을 쓴다(바이트 자리가 어긋나지 않게).
+    pub by_lines: bool,
+}
+
+impl Delivered {
+    /// 이 배달이 쓰는 본문 + 제 Return. 줄마다 싼 글은 표식이 본문 바이트에 든 채로 간다(직접 경로와 같은 꼴).
+    fn plan(&self) -> crate::agent_write::Plan {
+        let p = if self.by_lines {
+            crate::agent_write::Plan::raw(&crate::handlers::fence_lines(&self.body))
+        } else {
+            crate::agent_write::Plan::paste(&self.body)
+        };
+        p.with_submit(400, 0)
+    }
 }
 
 /// Transport acceptance is distinct from the writer's terminal result. Existing callers may
@@ -13977,7 +13991,7 @@ fn try_resume_partial_write(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>
         let job = crate::agent_write::AgentJob {
             attempt: None,
             request: r.stamp.request.clone(),
-            plan: crate::agent_write::Plan::paste(&r.d.body).with_submit(400, 0),
+            plan: r.d.plan(),
             proof: r.stamp.proof.clone(),
             journal: Some(journal),
             resume: Some(envelope),
@@ -14094,7 +14108,7 @@ pub(crate) fn reconciliation_rows(daemon: &Arc<Daemon>, filter_sid: Option<u64>)
             json!({
                 "source": "seat_hold", "request_id": h.request_id, "surface_id": s.id, "surface_ref": cys::surface_ref(s.id),
                 "role": s.role.lock().unwrap().clone(), "kind": kind, "entry_ids": h.entry_ids, "proof_class": proof_class,
-                "bytes": {"body_offset": env.body_offset, "body_bytes": h.resume.as_ref().map(|r| r.d.body.len()),
+                "bytes": {"body_offset": env.body_offset, "body_bytes": h.resume.as_ref().map(|r| r.d.plan().body().map_or(0, str::len)),
                           "fence_opened": env.opened, "fence_closed": env.closed, "submitted": env.submitted},
                 "reason": h.reason, "age_secs": h.since.elapsed().as_secs(), "resuming": h.resuming,
                 "resumable": h.kind == K::PartialExact && h.resume.is_some(),
@@ -14403,6 +14417,8 @@ pub(crate) fn deliver_head_locked(
     let mut expired_head: Option<crate::state::QueueEntry> = None;
     // ★(0.14.52 · S-a) The writer journal is fetched before any queue lock (its first use opens a file).
     let journal = daemon.agent_journal();
+    // ★1.1.28(둘째) 좌석·손잡이 관측도 큐 락 밖에서 한 번(끄는 파일을 stat 한다).
+    let lines_seat = crate::handlers::queue_fence_lines_seat(daemon, s);
     // (인계 가드 재료) 결판 대기·롤백은 락 **밖**에서 한다(대기 중 queue.list·enqueue 가 막히면 안 된다).
     let mut inflight: Option<InflightInject> = None;
     // ★(0.14.52 · S-a) The handed-off request (status reads; specimens' settlement wait).
@@ -14708,7 +14724,7 @@ pub(crate) fn deliver_head_locked(
         );
         // `remaining` is a prediction here; the settlement reports the value after its pop.
         let agy_launch_line = delivery_has_agy_launch_line(&merged);
-        let d = Delivered { entry, remaining: q.len().saturating_sub(merged.len()), merged_ids, body, agy_launch_line };
+        let d = Delivered { entry, remaining: q.len().saturating_sub(merged.len()), merged_ids, by_lines: lines_seat && crate::handlers::fence_big_by_lines(&body), body, agy_launch_line };
         let request = crate::agent_write::Request::new(
             crate::agent_write::new_request_id((daemon.started_at * 1000.0) as u64),
             s.id,
@@ -14722,7 +14738,7 @@ pub(crate) fn deliver_head_locked(
         let job = crate::agent_write::AgentJob {
             attempt: None,
             request,
-            plan: crate::agent_write::Plan::paste(&d.body).with_submit(400, 0),
+            plan: d.plan(),
             proof: stamp.proof.clone(),
             journal: Some(journal),
             resume: None,
@@ -17344,7 +17360,7 @@ mod tests {
             let at=Some(since);*s.last_queue_delivery_at.lock().unwrap()=at;
             let flight=super::InflightInject{guard:Some(old.clone()),prev_delivery_at:None,set_delivery_at:at,
                 prev_pending:17,prev_esc_exempt_pgid:0,pending_gen:s.input_gen.load(AtomicOrdering::Acquire),entries:vec![old_entry.clone()]};
-            let delivery=super::Delivered{entry:old_entry.clone(),remaining:1,merged_ids:vec![old_entry.id],body:"old".into(),agy_launch_line:false};
+            let delivery=super::Delivered{entry:old_entry.clone(),remaining:1,merged_ids:vec![old_entry.id],body:"old".into(),agy_launch_line:false,by_lines:false};
             let req=crate::agent_write::Request::new("old-request".into(),s.id,"queue","old-digest".into());
             let stamp=super::HandoffStamp::of(&s,req,Arc::new(crate::agent_write::PassThrough),Some(old));
             let terminal=if submitted {crate::agent_write::Terminal::WrittenSubmitted{accepted:crate::agent_write::Accepted::default()}}
@@ -24533,7 +24549,7 @@ mod tests {
         let (_pack, _env) = wp5_env("r1f-in-n");
         let (daemon, s) = wp5_seat("r1f-in-n", "claude");
         let e = daemon.next_queue_entry("[보고] 롤백".into(), None, "test");
-        let delivered = super::Delivered { entry: e.clone(), remaining: 0, merged_ids: vec![e.id.clone()], body: e.text.clone(), agy_launch_line: false };
+        let delivered = super::Delivered { entry: e.clone(), remaining: 0, merged_ids: vec![e.id.clone()], body: e.text.clone(), agy_launch_line: false, by_lines: false };
         let make_flight = |prev_esc: i32, gen: u64| super::InflightInject {
             guard: None,
             prev_delivery_at: None,
@@ -29252,6 +29268,7 @@ mod tests {
             merged_ids: vec![id.clone()],
             body: e.text.clone(),
             agy_launch_line: false,
+            by_lines: false,
         };
         *s.inject_reservation.lock().unwrap() = None;
         super::rollback_aborted_inject(&daemon, &s, &f, &delivered);
@@ -29306,6 +29323,7 @@ mod tests {
             merged_ids: vec![id.clone()],
             body: e.text.clone(),
             agy_launch_line: false,
+            by_lines: false,
         };
         *s.inject_reservation.lock().unwrap() = None;
         super::rollback_aborted_inject(&daemon, &s, &f, &delivered);

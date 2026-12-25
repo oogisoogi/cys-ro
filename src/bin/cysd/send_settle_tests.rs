@@ -139,6 +139,51 @@ fn settle_hint(resp: &Value) -> Option<u64> {
     m[i..].split(']').next()?.parse().ok()
 }
 
+/// ★(TICKET=cysr-flaky-1226) 제출 CR 바로 앞에서 writer 를 세우는 걸쇠 — 「CR 이 아직 안 써졌다」 를 **사건**으로 붙든다.
+/// 종전 F5·F9 는 CR 이 써진 **뒤** 80ms 안에 다음 본문이 닿기를 바랐다(시험 인계는 정착까지 기다리고 돌아온다) — 부하에서 그 사이(보류 기록
+/// fsync · 좌석 판독)가 80ms 를 넘으면 제품은 규칙대로 받아 주고 시험만 붉었다. 걸쇠를 쥔 동안은 얼마나 늦어도 「진행 중」 이다.
+#[derive(Default)]
+struct CrLatch {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl crate::agent_write::Proof for CrLatch {
+    fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+        Ok(())
+    }
+    fn recheck(&self, phase: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
+        if phase == crate::agent_write::Phase::Submit {
+            self.wait();
+        }
+        Ok(())
+    }
+}
+
+impl CrLatch {
+    fn wait(&self) {
+        let g = self.open.lock().unwrap();
+        // 시한 = 시험이 도중에 죽어도 writer 스레드가 영영 서 있지 않게.
+        drop(self.cv.wait_timeout_while(g, Duration::from_secs(60), |open| !*open).unwrap());
+    }
+    fn on(t: &Arc<Surface>) -> Arc<CrLatch> {
+        let l = Arc::new(CrLatch::default());
+        *t.receiver_proof.lock().unwrap() = Some(l.clone());
+        crate::agent_write::set_test_sync_settle(false); // 인계는 CR 을 기다리지 않고 돌아온다(제품과 같음)
+        l
+    }
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+/// 방금 넘긴 CR 로 다시 찍는다(대기 수는 그대로) — 「진행 중」 신선도 상한(2초)에 시험의 늦음이 섞이지 않게.
+fn restamp_handed(t: &Arc<Surface>) {
+    t.inject_track.submit_handed();
+    t.inject_track.submit_hand_failed();
+}
+
 fn last_denied(fx: &Fx) -> Option<Value> {
     fx.daemon.bus.tail(400).into_iter().filter(|e| e["name"] == "queue.draft_gate_denied").last()
 }
@@ -157,11 +202,12 @@ fn settle_hold_denies_text_while_submit_cr_inflight_then_admits() {
     let t = agent_pane(&fx, "worker-1", P);
     let _x = pane(&fx, "worker-2", P + 1);
     let _y = pane(&fx, "worker-3", P + 2);
-    let t0 = Instant::now();
+    let cr = CrLatch::on(&t);
     assert_eq!(direct(&fx, Some(P + 1), &t, "M|x|AAA")["ok"], json!(true));
     let xr = pair_return(&fx, Some(P + 1), &t);
     assert_eq!(xr["result"]["sent"], json!(true), "X 자기 본문의 Return 은 종전처럼 쓴다: {xr}");
     let before = counts(&t);
+    restamp_handed(&t);
     let y1 = direct(&fx, Some(P + 2), &t, "M|y|BBB");
     assert_eq!(y1["ok"], json!(false), "대기 CR 뒤에 본문을 붙이면 안 된다(붙음 = 실 claude 병합): {y1}");
     let m = msg(&y1);
@@ -177,19 +223,18 @@ fn settle_hold_denies_text_while_submit_cr_inflight_then_admits() {
     assert!(ev["payload"]["settle_ms"].is_u64(), "증명 힌트는 이벤트에도(가산 키): {ev}");
 
     // CLI 정착 재시도 흉내 — 힌트만큼 쉬고 다시 보낸다(쓰기 0 이 확정된 명시 거부라 중복 주입 없음).
-    let mut last = y1;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let released = Instant::now();
+    cr.release();
+    let mut last = direct(&fx, Some(P + 2), &t, "M|y|BBB"); // 쉬지 않고 곧바로 — 분리 창을 안 지키면 여기서 통과한다
+    let deadline = Instant::now() + Duration::from_secs(20);
     while last["ok"] != json!(true) && Instant::now() < deadline {
         let hint = settle_hint(&last).expect("재시도 대상 거부는 전부 증명이 있어야 한다");
         std::thread::sleep(Duration::from_millis(hint.clamp(5, 300)));
         last = direct(&fx, Some(P + 2), &t, "M|y|BBB");
     }
     assert_eq!(last["ok"], json!(true), "CR 이 쓰이고 분리 창이 지나면 직접 통과: {last}");
-    let el = t0.elapsed();
-    assert!(
-        el >= Duration::from_millis(225),
-        "Y 본문은 X 의 CR(본문 +150ms) 과 분리 창(80ms) 뒤에만 넘어간다: {el:?}"
-    );
+    let el = released.elapsed();
+    assert!(el >= Duration::from_millis(80), "Y 본문은 X 의 CR(걸쇠를 푼 뒤) + 분리 창(80ms) 뒤에만 넘어간다: {el:?}");
     assert_eq!(qlen(&t), 0, "재시도 성공은 큐를 쓰지 않는다");
 }
 
@@ -1379,22 +1424,22 @@ fn k17_refuse_mode_return_raises_settle_marker_but_cancel_key_does_not() {
     let _x = pane(&fx, "worker-2", P + 91);
     let _y = pane(&fx, "worker-3", P + 92);
     let obs = |s: &Arc<Surface>| s.inject_track.submit_settle_obs(crate::state::settle_mono_ms(), 2000);
+    let cr = CrLatch::on(&t);
     assert_eq!(direct(&fx, Some(P + 91), &t, "M|x|AAA")["ok"], json!(true));
     let r = rpc(&fx, Some(P + 91), "surface.send_key", json!({
         "surface_id": t.id, "key": "Return", "refuse_on_approval": true,
     }));
     assert_eq!(r["result"]["sent"], json!(true), "창 없는 화면의 거부 모드 Return 은 쓴다: {r}");
+    restamp_handed(&t);
     let o = obs(&t);
-    // ★1.1.11 편입(원작자 0.14.52 B-360): 보류된 본문과 그 Return 은 한 writer 요청(본문+CR)으로 묶여 나간다 — writer 가 관측보다
-    //   먼저 끝낼 수 있다(실측 handed 226ms · written 21ms). 단언 목적(거부 모드 Return 도 인계 표식을 올린다)은 「인계됐고, 아직
-    //   대기 중이거나 이미 써졌다」로 본다.
-    assert!(o.handed_age_ms.is_some() && ((o.inflight && o.pending == 1) || o.since_written_ms.is_some()),
-        "거부 모드 Return 도 인계 표식(H7): {o:?}");
+    // ★(TICKET=cysr-flaky-1226) 걸쇠가 CR 을 붙들고 있으므로 「인계됐고 아직 대기 중」 하나만 맞다(종전엔 writer 가 먼저 끝내는 때를 함께 받아 줬다).
+    assert!(o.handed_age_ms.is_some() && o.inflight && o.pending == 1, "거부 모드 Return 도 인계 표식(H7): {o:?}");
     if cfg!(unix) {
         let y = direct(&fx, Some(P + 92), &t, "M|y|BBB");
         assert!(msg(&y).contains("[draft_gate:submit_settling]"), "대기 CR 뒤 본문은 분리 보류: {y}");
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    cr.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
     while obs(&t).inflight && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

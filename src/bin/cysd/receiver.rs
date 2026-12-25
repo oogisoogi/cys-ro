@@ -1566,9 +1566,13 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let changed = loop {
-            let observed = cys::process_observation::observe(child.child.id()).unwrap();
-            if observed.identity.executable.ends_with(b"/cat") {
-                break observed;
+            // ★(TICKET=cysr-flaky-1226) While the kernel swaps the image in, KERN_PROCARGS2 answers EIO/EINVAL and two identity
+            //   reads may differ (measured: only inside the exec, healed within 47 ms; 0 of 580,000 reads on a steady process).
+            //   The product keeps such an answer as Unknown/Changed; here it means "not there yet". Any other failure is real.
+            match cys::process_observation::observe(child.child.id()) {
+                Ok(observed) if observed.identity.executable.ends_with(b"/cat") => break observed,
+                Ok(_) | Err(Failure::Changed | Failure::Unknown { .. }) => {}
+                Err(e) => panic!("owned child became unobservable: {e:?}"),
             }
             assert!(
                 Instant::now() < deadline,

@@ -173,8 +173,11 @@ fn refused_hand_off_keeps_the_item_backs_off_coalesces_and_then_delivers_once() 
     let s = seat(&fx);
     *s.receiver_proof.lock().unwrap() = Some(Scripted::new(2, ProofLoss::Unknown("agent:denied".into()), None));
     let id = enqueue(&fx, &s, "directive");
-    // Refusal 1.
+    // Refusal 1. The backoff counts from the refusal, which lies between these two clock reads: the pins below compare
+    // against them (TICKET=cysr-flaky-1226), never against "now" - a descheduled test thread moves "now", not the stamp.
+    let t0 = Instant::now();
     assert!(hand_off(&fx, &s));
+    let t1 = Instant::now();
     assert_eq!(queue_len(&s), 1, "a refused item must stay queued");
     assert!(!s.inject_reserved());
     assert!(s.inject_track.last_body().is_none(), "zero bytes reached the writer");
@@ -187,18 +190,22 @@ fn refused_hand_off_keeps_the_item_backs_off_coalesces_and_then_delivers_once() 
         (h.attempts, h.next_retry.expect("backoff"))
     };
     assert_eq!(attempts, 1);
-    assert!(next > Instant::now() + Duration::from_millis(500) && next <= Instant::now() + Duration::from_secs(1));
-    assert_eq!(crate::governance::queue_write_hold_block(&fx.daemon, &s), Some(crate::governance::BLOCKED_RECEIVER_HELD));
+    assert!(next >= t0 + Duration::from_secs(1) && next <= t1 + Duration::from_secs(1), "first backoff step is 1 s");
+    let block_at = |at: Instant| crate::governance::queue_write_hold_block_at(&fx.daemon, &s, at);
+    assert_eq!(block_at(next - Duration::from_millis(1)), Some(crate::governance::BLOCKED_RECEIVER_HELD));
     assert_eq!(events(&fx, "queue.inject_aborted").len(), 1);
     // Backoff elapsed -> the tick may retry; refusal 2 grows the backoff and stays silent.
     s.queue_hold.lock().unwrap().as_mut().unwrap().next_retry = Some(Instant::now());
     assert_eq!(crate::governance::queue_write_hold_block(&fx.daemon, &s), None);
+    let t0 = Instant::now();
     assert!(hand_off(&fx, &s));
+    let t1 = Instant::now();
     {
         let h = s.queue_hold.lock().unwrap();
         let h = h.as_ref().unwrap();
         assert_eq!(h.attempts, 2);
-        assert!(h.next_retry.unwrap() > Instant::now() + Duration::from_millis(1500), "second backoff step is 2 s");
+        let next = h.next_retry.unwrap();
+        assert!(next >= t0 + Duration::from_secs(2) && next <= t1 + Duration::from_secs(2), "second backoff step is 2 s");
     }
     assert_eq!(events(&fx, "queue.inject_aborted").len(), 1, "same-episode retries must not re-announce");
     assert!(events(&fx, "queue.delivered").is_empty());

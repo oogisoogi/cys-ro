@@ -7605,9 +7605,16 @@ class Preflight:
                          % (len(quarantined), ", ".join(quarantined[:8]),
                             " 외 %d건" % (len(quarantined) - 8) if len(quarantined) > 8 else ""))
         if deferred:
-            parts.append("★미룸 %d건 — 고친 내용을 먼저 보관하지 못해 덮지 않음(파일 그대로 · 까닭을 푼 뒤 cys 를 다시 켜면 다시 함 · "
-                         "--force 로 하던 것이면 cys init-pack --force): %s%s"
-                         % (len(deferred), ", ".join(deferred[:8]),
+            # 다시 켜면 하는 것은 내장 설치가 미룬 것뿐이다(지문 앞의 `deferred:` = 부트 관문이 안 닫힘). pack-update 가 미룬 것은 지문이 없다.
+            try:
+                with open(os.path.join(pack_dir(), ".pack-embed-hash"), encoding="utf-8") as f:
+                    at_boot = f.read().startswith("deferred:")
+            except (OSError, ValueError):
+                at_boot = False
+            when = ("cys 를 다시 켜면 다시 함 · --force 로 하던 것이면 cys init-pack --force" if at_boot
+                    else "더 새 판이 들어올 때 다시 함 · 자세히 = cys pack-merge")
+            parts.append("★미룸 %d건 — 고친 내용을 먼저 보관하지 못해 덮지 않음(파일 그대로 · 까닭을 푼 뒤 %s): %s%s"
+                         % (len(deferred), when, ", ".join(deferred[:8]),
                             " 외 %d건" % (len(deferred) - 8) if len(deferred) > 8 else ""))
         # ★T4: at-rest kind(kept-drift·merged) 정보 병기 — WARN 발동 시 상세에만(판정 집합 불변).
         atrest_kd = sum(1 for v in pending.values()

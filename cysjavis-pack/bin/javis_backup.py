@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -217,6 +218,30 @@ def get_passphrase(key_file=None):
     return env if env else None
 
 
+def _make_writable(path):
+    """주인이 읽고 쓸 수 있게 하고 원래 모드를 준다(이미 그러면 None). 윈도우는 읽기 전용 파일의 fsync · 지우기 · 덮어 바꾸기를 거절한다."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    need = stat.S_IRUSR | stat.S_IWUSR
+    if mode & need == need:
+        return None
+    os.chmod(path, mode | need)
+    return mode
+
+
+def _replace_over(tmp, target):
+    """tmp 를 target 자리에 놓는다 — 있던 target 이 읽기 전용이어도. 못 놓으면 target 의 모드를 되돌린다."""
+    try:
+        old = _make_writable(target)
+    except OSError:   # 없음 · 남의 파일 = 그대로 바꿔 본다
+        old = None
+    try:
+        (_lock.replace_with_retry if _lock else os.replace)(tmp, target)
+    except BaseException:
+        if old is not None:
+            os.chmod(target, old)
+        raise
+
+
 def _safe_extract(tf, dest):
     """path traversal 방어 후 추출(우리 tar 는 home-상대이나 방어적)."""
     dest_real = os.path.realpath(dest)
@@ -237,11 +262,15 @@ def _safe_extract(tf, dest):
         tmp = os.path.join(dest_real, part.name)
         try:
             tf.extract(part, dest_real)
-            with open(tmp, "rb+" if os.access(tmp, os.W_OK) else "rb") as f:
+            mode = _make_writable(tmp)
+            with open(tmp, "rb+") as f:
                 os.fsync(f.fileno())
-            (_lock.replace_with_retry if _lock else os.replace)(tmp, target)
+            _replace_over(tmp, target)
+            if mode is not None:
+                os.chmod(target, mode)
         finally:
             if os.path.lexists(tmp):
+                _make_writable(tmp)
                 os.remove(tmp)
     tf.extractall(dest, members=rest)
 

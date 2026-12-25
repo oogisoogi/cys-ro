@@ -32633,8 +32633,9 @@ fn run_pack_merge(
                     }
                 }
                 "quarantined" if e["reason"].as_str() == Some("user-backup-failed") => println!(
-                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — 까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack · --force 로 하던 것이면 cys init-pack --force)",
-                    e["why"].as_str().unwrap_or("쓰기 실패")
+                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — {}",
+                    e["why"].as_str().unwrap_or("쓰기 실패"),
+                    cys::pack::deferred_retry_hint(&dir, env!("CARGO_PKG_VERSION"))
                 ),
                 "quarantined" => println!(
                     "  🚧 {rel} — 판독 불가+백업 실패로 무접촉 보존 — UTF-8 회복 후 재스윕 또는 cys pack-heal {rel}"
@@ -33037,8 +33038,9 @@ fn run_pack_merge(
         }
         "quarantined" if entry["reason"].as_str() == Some("user-backup-failed") => {
             eprintln!(
-                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — 까닭을 푼 뒤 cys 를 다시 켜거나 cys init-pack(--force 로 하던 것이면 cys init-pack --force)",
-                entry["why"].as_str().unwrap_or("쓰기 실패")
+                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — {}",
+                entry["why"].as_str().unwrap_or("쓰기 실패"),
+                cys::pack::deferred_retry_hint(&dir, env!("CARGO_PKG_VERSION"))
             );
             1
         }
@@ -33737,7 +33739,10 @@ fn run_pack_propose(dir: &std::path::Path, rel: &str, kind: &str, embed_now: Opt
             return 1;
         }
         "quarantined" => {
-            eprintln!("'{rel}' 은 격리(quarantined · 판독 불가 또는 보관 실패) — 까닭을 푼 뒤 재스윕(cys 다시 켜기 · cys init-pack)이 먼저입니다");
+            eprintln!(
+                "'{rel}' 은 격리(quarantined · 판독 불가 또는 보관 실패)라 아직 제안할 수 없음 — {}",
+                cys::pack::deferred_retry_hint(dir, env!("CARGO_PKG_VERSION"))
+            );
             return 1;
         }
         other => {

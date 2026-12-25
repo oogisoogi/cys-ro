@@ -84,6 +84,77 @@ class Backup(Quiet):
         if os.name != "nt":
             self.assertEqual(live.stat().st_mode & 0o777, 0o600)
 
+    @contextlib.contextmanager
+    def windows_denials(self):
+        """윈도우의 거절 흉내: 읽기 손잡이의 fsync(EBADF) · 읽기 전용 파일 지우기 · 읽기 전용 파일 위로 이름 바꾸기(5)."""
+        fsync, remove, replace = os.fsync, os.remove, os.replace
+
+        def denied(path):
+            e = PermissionError(13, "Access is denied", str(path))
+            e.winerror = 5
+            return e
+
+        def readonly(path):
+            return os.path.lexists(path) and not os.stat(path).st_mode & 0o200
+
+        def win_fsync(fd):
+            if os.name != "nt":
+                import fcntl
+                if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                    raise OSError(9, "Bad file descriptor")
+            fsync(fd)
+
+        def win_remove(path, **kw):
+            if readonly(path):
+                raise denied(path)
+            remove(path, **kw)
+
+        def win_replace(src, dst, **kw):
+            if readonly(dst):
+                raise denied(dst)
+            replace(src, dst, **kw)
+
+        with patch.object(os, "fsync", win_fsync), patch.object(os, "remove", win_remove), \
+                patch.object(os, "replace", win_replace), patch.object(backup._lock, "_os_replace", win_replace), \
+                patch.object(backup._lock, "_IS_WINDOWS", True), patch.object(backup._lock, "_sleep", lambda s: None):
+            yield
+
+    def test_read_only_files_restore_on_windows(self):
+        # cysr-1127-n8-1226: 읽기 전용 파일이 든 묶음 · 있던 읽기 전용 파일 위로도 끝까지 풀리고, 내용과 모드는 그냥 푼 것과 같다.
+        pack = self.root / ".cys" / "pack"
+        modes = {"ro.md": 0o444, "ro-exec.sh": 0o555, "owner-ro.json": 0o400, "rw.md": 0o644, "own.json": 0o600}
+        for name, mode in modes.items():
+            (pack / name).write_bytes(name.encode() * 9000)
+            (pack / name).chmod(mode)
+        backup.do_backup(self.dir, self.home)
+        plain = self.root / "plain"
+        with backup.tarfile.open(self.stored()[0]) as tf:
+            tf.extractall(plain)
+        dest = self.root / "dest"
+        with self.windows_denials():
+            for again in range(2):   # 둘째 = 있던 파일이 모두 읽기 전용
+                for name in modes if again else ():
+                    (dest / ".cys" / "pack" / name).chmod(0o444)
+                backup.do_restore(self.dir, str(dest))
+                for name in modes:
+                    got, want = (d / ".cys" / "pack" / name for d in (dest, plain))
+                    self.assertEqual(got.read_bytes(), want.read_bytes(), name)
+                    self.assertEqual(got.stat().st_mode, want.stat().st_mode, name)
+                    self.assertEqual(int(got.stat().st_mtime), int(want.stat().st_mtime), name)
+                self.assertEqual([p.name for p in dest.rglob("*.restore-*")], [])
+
+    def test_failed_replace_leaves_the_read_only_file_as_it_was(self):
+        backup.do_backup(self.dir, self.home)
+        backup.do_restore(self.dir, str(self.root / "dest"))
+        live = next(p for p in (self.root / "dest").rglob("*") if p.is_file())
+        live.write_bytes(b"mine")
+        live.chmod(0o444)
+        with self.windows_denials(), patch.object(backup._lock, "_os_replace", side_effect=PermissionError(13, "held")), \
+                self.assertRaises(OSError):
+            backup.do_restore(self.dir, str(self.root / "dest"))
+        self.assertEqual((live.read_bytes(), live.stat().st_mode & 0o777), (b"mine", 0o444))
+        self.assertEqual([p.name for p in (self.root / "dest").rglob("*.restore-*")], [])
+
     def test_failed_backup_keeps_the_other_one(self):
         write = backup._write_backup
 

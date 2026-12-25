@@ -4604,6 +4604,28 @@ pub fn pack_current_for(binary_version: &str) -> bool {
     pack_current_in_with(&pack_dir(), binary_version, Some(embedded_pack_hash_ref()))
 }
 
+/// 보관하지 못해 **미룬** 파일(`user-backup-failed`)을 언제 다시 하는가 — 부트 관문과 같은 판정으로 말한다. `pack-update` 가 미룬 것은 지문이
+/// 없어 관문이 닫혀 있다 = 다시 켜도 하지 않는다. 디스크 판이 앱보다 새것이거나 pro 채널이면 `cys init-pack` 도 손대지 않는다.
+pub fn deferred_retry_hint(dir: &Path, binary_version: &str) -> &'static str {
+    deferred_retry_hint_with(dir, binary_version, embedded_pack_hash_ref())
+}
+
+fn deferred_retry_hint_with(dir: &Path, binary_version: &str, embed_hash: &str) -> &'static str {
+    let disk = std::fs::read_to_string(dir.join(PACK_VERSION_FILE)).unwrap_or_default();
+    let free = match read_pack_state(dir) {
+        PackStateRead::Absent => true,
+        PackStateRead::Valid(st) => st.channel == "free",
+        PackStateRead::Corrupt(_) => false,
+    };
+    if !free || version_gt(disk.trim(), binary_version) {
+        "까닭을 푼 뒤 더 새 판이 들어올 때 다시 합니다(다시 켜기만 해서는 하지 않습니다)"
+    } else if pack_current_in_with(dir, binary_version, Some(embed_hash)) {
+        "까닭을 푼 뒤 cys init-pack 을 하거나 더 새 판이 들어올 때 다시 합니다(다시 켜기만 해서는 하지 않습니다)"
+    } else {
+        "까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack · --force 로 하던 것이면 cys init-pack --force)"
+    }
+}
+
 /// 원자적 파일 쓰기(§7-⑤): 같은 디렉터리 temp 파일에 쓰고 fsync → rename으로 원자 교체 →
 /// 디렉터리 fsync(best-effort). 쓰는 도중 crash 시 부분 파일이 최종 경로에 남지 않는다
 /// (std::fs::write는 비원자라 부분 쓰기 노출). cysd governance의 write_json_atomic과 동형.
@@ -4964,8 +4986,13 @@ fn keep_prior_user(dir: &Path, rel: &str, incoming: &[u8], ts: u64) -> std::io::
         dest = prior.with_file_name(format!("{name}.prev-{ts}-{n}"));
     }
     write_atomic(&dest, &old)?;
-    println!("[init-pack] {rel}: 앞서 보관한 다른 글을 {} 로 남겼습니다.", dest.display());
+    println!("{}", prior_kept_line(dir, rel, &dest));
     Ok(())
+}
+
+/// 앞 글을 남긴 자리 — `dir` 은 곧 이름이 바뀔 임시 폴더일 수 있으므로(`cys init-pack` = [`install_staged`]) 팩 폴더에서 본 이름으로 말한다.
+fn prior_kept_line(dir: &Path, rel: &str, dest: &Path) -> String {
+    format!("[init-pack] {rel}: 앞서 보관한 다른 글을 팩 폴더의 {} 로 남겼습니다.", dest.strip_prefix(dir).unwrap_or(dest).display())
 }
 
 /// 보관하지 못한 까닭 — 사용자에게 보일 짧은 말(경로·pid 없음 = 원장이 켤 때마다 바뀌지 않는다). 자세한 오류는 로그 줄이 싣는다.
@@ -11611,6 +11638,58 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let left: Vec<_> = std::fs::read_dir(&pd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
         assert!(left.is_empty(), "임시 사본이 남지 않는다: {left:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-n8-1226 · N4): `pack-update` 가 미룬 파일은 다시 켜도 하지 않는다(관문이 닫힘) → 그렇게 말한다. 내장 설치가 미룬 것은 종전 말.
+    #[test]
+    fn deferred_retry_hint_matches_the_boot_gate() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-retry-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        let rel = "skills/wuk/SKILL.md";
+        std::fs::create_dir_all(pd.join(format!("{rel}.user"))).unwrap(); // `.user` 자리의 디렉터리 = 보관 실패
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join(rel), "내가 고친 글\n").unwrap();
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("v0\n") }).to_string()).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        let items = [(rel, "v1\n")];
+        let hash = pack_items_sha256(&items);
+        let reason = || load_merge_pending(&pd).get(rel).and_then(|e| e["reason"].as_str().map(String::from));
+        let (again, init) = ("cys 를 다시 켜면 다시 합니다", "cys init-pack");
+
+        apply_pack_transactional(&items, "1.1.0", &test_free_state("1.1.0"), None, || Ok(())).unwrap();
+        assert_eq!(reason().as_deref(), Some("user-backup-failed"), "전제: 미뤘다");
+        assert!(pack_current_in_with(&pd, "1.1.0", Some(&hash)), "전제: 다시 켜도 하지 않는다");
+        let same = deferred_retry_hint_with(&pd, "1.1.0", &hash);
+        assert!(!same.contains(again) && same.contains(init) && same.contains("더 새 판"), "{same}");
+        let newer = deferred_retry_hint_with(&pd, "1.0.0", &hash);
+        assert!(!newer.contains(again) && !newer.contains(init) && newer.contains("더 새 판"), "앱보다 새 팩이면 init-pack 은 막힌다: {newer}");
+
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(reason().as_deref(), Some("user-backup-failed"));
+        assert!(!pack_current_in_with(&pd, "1.1.0", Some(&hash)), "전제: 내장 설치가 미룬 것은 다음에 켤 때 한다");
+        let boot = deferred_retry_hint_with(&pd, "1.1.0", &hash);
+        assert!(boot.contains(again) && boot.contains("cys init-pack --force"), "{boot}");
+        let pro = PackState { channel: "pro".into(), base_version: "1.1.0".into(), pro_revision: 1 };
+        write_pack_state(&pd, &pro).unwrap();
+        assert!(!deferred_retry_hint_with(&pd, "1.1.0", &hash).contains(init), "pro 채널은 내장 설치가 손대지 않는다");
+        // 말대로인가: 까닭을 풀고 내장 설치를 하면 보관한 뒤 새 판이 된다.
+        write_pack_state(&pd, &test_free_state("1.1.0")).unwrap();
+        std::fs::remove_dir_all(pd.join(format!("{rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read_to_string(pd.join(rel)).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(pd.join(format!("{rel}.user"))).unwrap(), "내가 고친 글\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(같은 티켓 · N1): 앞 글을 남긴 자리로 곧 없어질 임시 폴더를 말하지 않는다.
+    #[test]
+    fn prior_kept_line_names_the_place_inside_the_pack() {
+        let staging = Path::new("/home/u/.cys/.pack-staging-init-7");
+        let l = prior_kept_line(staging, "skills/a.md", &staging.join("skills/a.md.user.prev-1"));
+        let place = Path::new("skills/a.md.user.prev-1");
+        assert!(l.contains(&format!("팩 폴더의 {} 로", place.display())) && !l.contains("staging"), "{l}");
     }
 
     /// ★1.1.27(TICKET=cysr-1127-read-1225 2): 새 보관본이 앞서 보관한 **다른** 글을 덮지 않는다 — 앞 글은 `.user.prev-<시각>` 으로 남는다.

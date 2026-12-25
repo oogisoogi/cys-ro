@@ -119,6 +119,12 @@ class TestC62(Base):
         self.assertIn("bin/m.py(디스크가 꽉 참)", detail)
         self.assertNotIn("UTF-8", detail)
         self.assertNotIn("판독 불가", detail)
+        # cysr-1127-n8-1226 N4: pack-update 가 미룬 것(지문 없음)은 다시 켜도 하지 않는다.
+        self.assertNotIn("다시 켜면", detail)
+        self.assertIn("더 새 판이 들어올 때", detail)
+        with open(os.path.join(self.pack, ".pack-embed-hash"), "w", encoding="utf-8") as f:
+            f.write("deferred:0a")
+        self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
 
     def test_quarantined_warns(self):
         """신설 판정 ②: quarantined → WARN + 무접촉 보존 안내."""

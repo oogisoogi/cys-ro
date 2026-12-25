@@ -2906,7 +2906,7 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
             let why = held_guidance(reason).map_or("까닭 미상", |g| g.0);
             format!("{number} {} 창({why})", restore_label(role))
         }).collect::<Vec<_>>().join(" · ");
-        let text = format!("복원 보류({notice_run}) — {seats}\n이미 돌아왔으면 할 것이 없습니다.\n먼저 해당 창의 화면과 다른 창이 같은 대화를 쓰는지 확인하세요.\n프로그램이나 계정을 어림으로 띄우지 않는다\n그래도 모르면 쓰는 분께 한 문장만 여쭤보세요. “이 창에서 원래 어떤 프로그램을 쓰셨나요?”");
+        let text = restore_wake_text(notice_run, &seats, &held);
         told = governance::wake_restore_master(daemon, &held, notice_run, &text);
     }
     let missing = roles_not_back(daemon);
@@ -3015,6 +3015,16 @@ fn restore_label(role: &str) -> &'static str {
         r if r.starts_with("reviewer") => "검토",
         _ => "도우미",
     }
+}
+
+/// 보류한 자리를 총괄에게 맡기는 글(순수).
+fn restore_wake_text(notice_run: &str, seats: &str, held: &[HeldSeat]) -> String {
+    // 글이 있을 수 있어 남겨 둔 창과 원래 프로그램이나 계정을 모르는 창은 할 일이 다르다.
+    let keep = |h: &&HeldSeat| matches!(h.2.as_str(), "human_input" | "recent_human_input" | "close_refused" | "seat_state_unknown");
+    let n = held.iter().filter(keep).count();
+    let keep = if n > 0 { "\n쓰던 글이 있을 수 있는 창(쓰던 글 · 방금 입력 · 닫지 못함 · 상태 미확인)은 글을 지우거나 닫지 말고, 쓰는 분께 글을 옮겨 적은 뒤 ↻ 재시작을 눌러 달라고 하세요." } else { "" };
+    let ask = if n < held.len() { "\n그래도 모르면 쓰는 분께 한 문장만 여쭤보세요. “이 창에서 원래 어떤 프로그램을 쓰셨나요?”" } else { "" };
+    format!("복원 보류({notice_run}) — {seats}\n이미 돌아왔으면 할 것이 없습니다.\n먼저 해당 창의 화면과 다른 창이 같은 대화를 쓰는지 확인하세요.\n프로그램이나 계정을 어림으로 띄우지 않는다{keep}{ask}")
 }
 
 fn held_guidance(reason: &str) -> Option<(&'static str, &'static str)> {
@@ -6669,6 +6679,21 @@ sys.exit(int(first))
             let (why, action) = super::held_guidance(reason).unwrap();
             assert!(why.contains(word) && action.contains("재시작"));
         }
+    }
+
+    // 1.1.28(TICKET=cysr-1128-smalls2-1226): 총괄을 깨우는 글은 보류한 까닭에 맞는 말만 한다.
+    #[test]
+    fn cysr_1128_wake_text_fits_the_reason() {
+        let ask = "원래 어떤 프로그램을 쓰셨나요";
+        let row = |why: &str| ("worker".to_string(), Some(7), why.to_string());
+        for why in ["human_input", "recent_human_input", "close_refused", "seat_state_unknown"] {
+            let text = super::restore_wake_text("run", "7번 창", &[row(why)]);
+            assert!(!text.contains(ask) && text.contains("지우거나 닫지 말고"), "{why}: {text}");
+            let both = super::restore_wake_text("run", "창 둘", &[row(why), row("agent_unknown")]);
+            assert!(both.contains(ask) && both.contains("지우거나 닫지 말고"), "{why}: {both}");
+        }
+        let text = super::restore_wake_text("run", "7번 창", &[row("agent_unknown")]);
+        assert!(text.contains(ask) && !text.contains("지우거나 닫지 말고"), "{text}");
     }
 
     #[test]

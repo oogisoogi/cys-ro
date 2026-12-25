@@ -189,7 +189,7 @@ impl CrLatch {
 /// 방금 넘긴 CR 로 다시 찍는다(대기 수는 그대로) — 「진행 중」 신선도 상한(2초)에 시험의 늦음이 섞이지 않게.
 fn restamp_handed(t: &Arc<Surface>) {
     t.inject_track.submit_handed();
-    t.inject_track.submit_hand_failed();
+    t.inject_track.submit_released();
 }
 
 fn last_denied(fx: &Fx) -> Option<Value> {
@@ -2417,6 +2417,40 @@ fn self_submitting_and_clear_first_bodies_hold_the_next_body_off_their_submit() 
         assert!(o.since_written_ms.is_some(), "{what}: 제출을 쓴 시각이 없다 = 바로 뒤 글이 붙는다: {o:?}");
         crate::agent_write::set_test_sync_settle(true);
     }
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226 · S2) 넘기지 못한 제출은 시각도 되돌린다 — 끝나지 못하고 남은 묵은 표식(2초 상한으로 무시되던 것)이 되살아나 다음 글을
+/// 더 붙들지 않는다. 바로 실패한 직접 인계 · 돌지 못하고 버려진 데몬 작업 둘 다. 실패 뒤에 다른 인계가 있었으면 그 시각은 건드리지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_failed_hand_off_does_not_refresh_an_orphaned_mark() {
+    use crate::agent_write::{AgentJob, Plan, Request as W};
+    let fx = fx("s2");
+    let t = agent_pane(&fx, "worker-1", P + 790);
+    let make = |n: &str| t.marked_submit_job(AgentJob {
+        attempt: None, request: W::new(n.into(), t.id, "test", "sha".into()), plan: Plan::raw("X").with_submit(1, 0), proof: t.agent_proof(),
+        journal: None, resume: None, settle: None, guard: None, note_body: false, body_owner: None,
+    });
+    let k = &t.inject_track;
+    k.submit_handed(); // 끝나지 못하고 남을 표식
+    let t0 = crate::state::settle_mono_ms();
+    let stale = |what: &str| {
+        let o = k.submit_settle_obs(t0 + 2_010, 2_000);
+        assert!(!o.inflight && o.pending == 0, "{what}: 묵은 표식이 되살아났다 {o:?}");
+    };
+    stale("전제");
+    std::thread::sleep(Duration::from_millis(60));
+    k.submit_handed();
+    k.submit_hand_failed();
+    stale("바로 실패한 인계");
+    drop(make("never-ran"));
+    stale("돌지 못한 작업");
+    let a = make("dropped-late");
+    std::thread::sleep(Duration::from_millis(5));
+    k.submit_handed(); // 그 뒤의 산 인계
+    drop(a);
+    let o = k.submit_settle_obs(t0 + 2_010, 2_000);
+    assert!(o.inflight && o.pending == 2, "뒤 인계의 시각을 지웠다: {o:?}");
 }
 
 /// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.

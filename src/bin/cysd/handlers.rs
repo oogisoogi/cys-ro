@@ -5218,7 +5218,7 @@ impl DirectSettle {
         use crate::agent_write::Terminal as T;
         let (Some(daemon), Some(s)) = (self.daemon.upgrade(), self.surface.upgrade()) else { return };
         if self.submit_handed {
-            s.inject_track.submit_hand_failed(); // releases the hand-off count; the written stamp is the writer's
+            s.inject_track.submit_released(); // releases the hand-off count; the written stamp is the writer's
         }
         let accepted = match t {
             T::WrittenBody { accepted } | T::WrittenSubmitted { accepted } => accepted.total(),

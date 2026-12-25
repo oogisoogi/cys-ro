@@ -1705,6 +1705,8 @@ pub struct InjectTrack {
     /// 마지막 제출 CR 을 writer 에 넘긴 정착 단조 ms([`settle_mono_ms`] · 0 = 없음) — 계수의 신선도 상한
     /// (writer 가 PTY 닫힘으로 끝나 계수가 남아도 상한 뒤에는 '진행 중' 으로 보지 않는다).
     submit_handed_ms: AtomicU64,
+    /// ★1.1.28(TICKET=cysr-flaky-1226 · S2) 마지막 인계 **직전**의 `submit_handed_ms` — 그 인계가 실패하면 시각도 되돌린다([`InjectTrack::submit_hand_failed`]).
+    submit_handed_prev_ms: AtomicU64,
     /// 마지막 제출 CR(`SubmitAfterGap` · Inject arm 의 끝 CR)을 PTY 에 **실제로 쓴** 정착 단조 ms(0 = 없음).
     submit_written_ms: AtomicU64,
     /// 지금 Inject arm 이 시작된 정착 단조 ms(0 = 없음) — `began_at` 의 원자 사본(게이트 안 판독용 · 신선도 상한).
@@ -1905,18 +1907,28 @@ pub fn normalize_input_text(s: &str) -> String {
 
 /// ★1.1.28(TICKET=cysr-flaky-1226) 제출 인계 표식 하나의 소유권 — 만들 때 올리고 버려질 때 내린다(정확히 한 번). 작업의 정산 클로저가 쥔다:
 /// 불리든 안 불린 채 버려지든 내려가므로, 끝나지 않은 표식 때문에 그 좌석의 다음 글이 되풀이해 보류되는 길이 없다.
-struct HandedMark(Arc<InjectTrack>);
+struct HandedMark {
+    track: Arc<InjectTrack>,
+    /// ★1.1.28(S2) 이 인계 직전 · 이 인계의 시각 — 돌지 못한 채 버려지면(채널 포화 · writer 종료) 그 뒤 다른 인계가 없었을 때만 되돌린다.
+    prev: u64,
+    mine: u64,
+    ran: bool,
+}
 
 impl HandedMark {
     fn raise(track: &Arc<InjectTrack>) -> HandedMark {
+        let prev = track.submit_handed_ms.load(Ordering::Acquire);
         track.submit_handed();
-        HandedMark(track.clone())
+        HandedMark { track: track.clone(), prev, mine: track.submit_handed_ms.load(Ordering::Acquire), ran: false }
     }
 }
 
 impl Drop for HandedMark {
     fn drop(&mut self) {
-        self.0.submit_hand_failed();
+        if !self.ran {
+            let _ = self.track.submit_handed_ms.compare_exchange(self.mine, self.prev, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.track.submit_released();
     }
 }
 
@@ -1931,7 +1943,8 @@ impl InjectTrack {
     /// ★(0.14.42 · S21-SETTLE) 핸들러 전용 — 기계 제출 CR(`SubmitAfterGap`)을 writer 에 넘기기 **직전**.
     /// input_gate 안에서 부른다(원자 연산뿐 — 락 계약 무변경). 인계에 실패하면 [`Self::submit_hand_failed`].
     pub(crate) fn submit_handed(&self) {
-        self.submit_handed_ms.store(settle_mono_ms(), Ordering::Release);
+        let prev = self.submit_handed_ms.swap(settle_mono_ms(), Ordering::AcqRel);
+        self.submit_handed_prev_ms.store(prev, Ordering::Release);
         self.submit_pending.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1942,7 +1955,16 @@ impl InjectTrack {
     }
 
     /// 핸들러 전용 — 넘기려던 제출 CR 이 채널 포화·writer 종료로 인계되지 않았다(계수 되돌림 · 0 아래로 안 내려감).
+    /// ★1.1.28(S2) 넘기지 못한 제출은 없던 일이다 — 시각도 직전 값으로. 종전에는 새 시각이 남아, 끝나지 못하고 남은 묵은 표식(2초 상한으로 이미 무시되던
+    /// 것)이 되살아나 다음 글이 최대 2초 더 보류됐다. `submit_handed` 와 **같은 input_gate 안에서 바로 뒤**에만 부른다(사이에 다른 인계가 없다).
+    /// 넘긴 작업이 끝나 표식을 내리는 것은 [`Self::submit_released`] 다.
     pub(crate) fn submit_hand_failed(&self) {
+        self.submit_handed_ms.store(self.submit_handed_prev_ms.load(Ordering::Acquire), Ordering::Release);
+        self.submit_released();
+    }
+
+    /// 넘긴 제출 하나가 끝났다(또는 버려졌다) — 수만 내린다(0 아래로 안 내려감 · 시각은 그대로).
+    pub(crate) fn submit_released(&self) {
         let _ = self
             .submit_pending
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
@@ -1954,7 +1976,7 @@ impl InjectTrack {
         if written {
             self.submit_written_ms.store(settle_mono_ms(), Ordering::Release);
         }
-        self.submit_hand_failed();
+        self.submit_released();
     }
 
     /// writer 전용 — Inject arm 이 끝 CR 까지 썼다(큐 배달·clear_first 등 원자 주입도 기계 제출이다).
@@ -3272,8 +3294,9 @@ impl Surface {
     /// 표식은 작업에 묶여 **작업이 사라지면 저절로 내려간다**([`HandedMark`]) — 정산이 불린 때뿐 아니라 인계 실패(채널 포화 · writer 종료) · 좌석이
     /// 죽어 줄에 남은 채 버려진 작업 · 정산 없이 끝난 작업(실행 주인 충돌) · 정산 패닉에서도 한 번 내려간다. 데몬이 다시 뜨면 표식은 0 에서 시작한다.
     pub(crate) fn marked_submit_job(&self, mut job: crate::agent_write::AgentJob) -> crate::agent_write::AgentJob {
-        let (mark, inner) = (HandedMark::raise(&self.inject_track), job.settle.take());
+        let (mut mark, inner) = (HandedMark::raise(&self.inject_track), job.settle.take());
         job.settle = Some(Box::new(move |t: &crate::agent_write::Terminal| {
+            mark.ran = true;
             drop(mark); // 인계 수만 내린다 — 쓴 시각은 writer 가 이미 찍었다
             if let Some(settle) = inner {
                 settle(t);

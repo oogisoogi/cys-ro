@@ -25,7 +25,7 @@ def _load_dept_roster_tombstones(path):
         return None
 
 def verify(dept, state_root, depts_json=None, dept_roster=None,
-           siblings=(), require_tombstone=True):
+           siblings=(), require_tombstone=True, state_kept=False):
     """반환 (ok:bool, report:dict). 순수 함수(예외 없이 사유를 report에 담는다)."""
     fails = []
     checks = {}
@@ -34,7 +34,7 @@ def verify(dept, state_root, depts_json=None, dept_roster=None,
     src = os.path.join(state_root, f"cys-dept-{dept}")
     src_gone = not os.path.exists(src)
     checks["state_dir_gone"] = src_gone
-    if not src_gone:
+    if not src_gone and not state_kept:
         fails.append(f"불완전 purge: state 디렉토리 잔존({src})")
 
     # ── ② discover_depts 재실행: 해당 부서 재등재 0 ──
@@ -42,7 +42,8 @@ def verify(dept, state_root, depts_json=None, dept_roster=None,
     _bindir = os.path.dirname(os.path.abspath(__file__))
     if _bindir not in sys.path:
         sys.path.insert(0, _bindir)
-    os.environ["PHOENIX_DEPT_STATE_ROOT"] = state_root
+    # 남겨 두기로 한 상태 폴더는 재등재가 아니다 — 등록 목록만 본다.
+    os.environ["PHOENIX_DEPT_STATE_ROOT"] = os.path.join(state_root, "__kept__") if state_kept else state_root
     os.environ["PHOENIX_DEPTS_JSON"] = depts_json or os.path.join(state_root, "__no_registry__.json")
     try:
         import javis_phoenix as _ph
@@ -91,13 +92,15 @@ def main():
     ap.add_argument("--dept-roster", help="phoenix dept_roster.json 경로(묘비 확인)")
     ap.add_argument("--expect-sibling", action="append", default=[],
                     help="여전히 발견돼야 할 형제 부서(반복 지정)")
+    ap.add_argument("--state-kept", action="store_true", help="상태 폴더를 옮기지 않는 OS(윈도우) — 남아 있어도 실패가 아니다")
     ap.add_argument("--no-tombstone", action="store_true", help="묘비 확인 생략")
     args = ap.parse_args()
     if not os.path.isdir(args.state_root):
         # 0-부서/부재 state-root: 우아 처리 — 재등재 0·형제 없음이면 통과(크래시 금지).
         os.makedirs(args.state_root, exist_ok=True)
     ok, report = verify(args.dept, args.state_root, args.depts_json, args.dept_roster,
-                        siblings=args.expect_sibling, require_tombstone=not args.no_tombstone)
+                        siblings=args.expect_sibling, require_tombstone=not args.no_tombstone,
+                        state_kept=args.state_kept)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if ok else 2
 

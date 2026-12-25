@@ -125,6 +125,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     workRuntimeWanted: () => true,
     confirmModal: async () => true,
     purgeConfirmModal: async () => true,
+    IS_WINDOWS: false,
     rpcT: (promise: Promise<unknown>, _ms: number) => promise,
     setTimeout: (callback: () => void, ms: number) => {
       timers.push({ callback, ms, cancelled: false });

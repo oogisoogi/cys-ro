@@ -897,12 +897,14 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
             import javis_phoenix as ph
             dept_roster = ph.dept_roster_path(None)  # cys-dept tombstone --dept 는 본부에 쓴다.
             state_root = _destroy_state_root(ph, name)
+            # 윈도우의 cys-dept 는 상태 폴더(%LOCALAPPDATA% 아래)를 옮기지 않는다 — 남는 것이 정상이라 사라졌는지 묻지 않는다.
+            kept = ["--state-kept"] if ph.IS_WINDOWS and state_root == ph.state_dir_for(None) else []
         except (Exception, SystemExit) as exc:
             sys.stderr.write("[destroy] %s: 사후 검증 위치 확인 실패 — %s\n" % (name, exc))
             return actions + [("verify", 2)]
         vr = subprocess.run(["python3", verifier, "--dept", name,
                              "--state-root", state_root, "--depts-json", DEPTS,
-                             "--dept-roster", dept_roster], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
+                             "--dept-roster", dept_roster, *kept], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
         actions.append(("verify", vr.returncode))
         if vr.returncode != 0:
             if ph.IS_WINDOWS and os.path.isdir(os.path.join(state_root, "cys-dept-" + name)):

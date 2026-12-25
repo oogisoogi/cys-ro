@@ -53,7 +53,8 @@ class Purge(unittest.TestCase):
                         verify(2)  # 옛 자료도 피닉스가 다시 발견한다
                         old.rmdir()
                     (root / "cys-dept-dept-2").mkdir()
-                    verify(2)  # 명부에 묘비가 있어도 원위치에 자료가 남았다
+                    # 맥: 묘비가 있어도 원위치에 자료가 남았으면 실패 · 윈도우: 옮기지 않으므로 남는 것이 정상(1.1.28 cysr-1128-table6-1226)
+                    verify(0 if windows else 2)
 
     def test_windows(self):
         self.check_paths(True)

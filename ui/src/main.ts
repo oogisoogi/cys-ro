@@ -9810,12 +9810,12 @@ function purgeConfirmModal(
     const ov = document.createElement("div");
     ov.className = "modal-overlay";
     const notice = [
-      info.exists
+      IS_WINDOWS ? "대화 기록은 이 컴퓨터에 그대로 남습니다(자동 정리되지 않습니다)." : info.exists
         ? `대화기억(state) 크기 ${info.sizeHuman} · 최종 수정 ${info.mtime}`
         : "대화기억(state) 디렉토리 없음(격리 대상 없음)",
       // ★D2a(purge-safety 2026-07-16): 작업 폴더(cwd)는 격리하지 않는다 — 전 부서 cwd=$HOME(공유)
       // 현실에서 "작업물 격리" 고지는 홈 격리 약속이 되는 오도였다. GUI는 --purge-workdir 미요청.
-      "삭제되는 것: 부서 데몬 종료 + 대화기억·pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.",
+      `삭제되는 것: 부서 데몬 종료 + ${IS_WINDOWS ? "" : "대화기억·"}pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.`,
       info.isLast ? "⚠ 이 부서가 마지막입니다 — 삭제 시 CEO가 표준 master로 강등됩니다." : "",
       "복구: 즉시 삭제가 아니라 ~/.local/state/cys-trash/ 로 격리 보관되어 되돌릴 수 있습니다. " + trashKeepNotice(IS_WINDOWS), // 윈 = 휴지통 삭제 꺼짐 · 저절로 지워지지도 않음(cysr-1110-counsel-off ⓒ)
       other
@@ -9984,7 +9984,7 @@ async function purgeDept(ws: Workspace) {
     }
     dismissToast(failId);
     if (alreadyGone) toast("watchdog", "이미 삭제된 부서입니다", `${nm} 부서는 부서 목록에 없어 탭만 닫았습니다.`);
-    else toast("watchdog", "부서 완전 삭제 완료", `${nm} — 대화기억은 격리 보관(복구 가능)·재시작 부활 차단.`);
+    else toast("watchdog", "부서 완전 삭제 완료", `${nm} — ${IS_WINDOWS ? "대화 기록은 이 컴퓨터에 그대로 남아 있습니다" : "대화기억은 격리 보관(복구 가능)"}·재시작 부활 차단.`);
     // Purge itself confirmed removal. No close RPC to the already stopped daemon.
     for (const sid of collectSids(ws.tree)) {
       detachPane(sid, socket);

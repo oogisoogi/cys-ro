@@ -102,7 +102,8 @@ class Windows(unittest.TestCase):
             if "down" in argv:
                 self.down += 1
                 self.reg.write_text('{"depts":{}}')
-                self.tomb()
+                with redirect_stdout(io.StringIO()):
+                    self.tomb()
                 return SimpleNamespace(returncode=0)
             self.assertEqual(Path(argv[1]).name, "javis_purge_verify.py")
             with patch.object(sys, "argv", argv[1:]), patch.dict(os.environ), \
@@ -132,13 +133,25 @@ class Windows(unittest.TestCase):
     def test_remains(self):
         self.reg.write_text('{"depts":{"dept-2":{}}}')
         self.state.mkdir(parents=True)
+        # 1.1.28(cysr-1128-table6-1226): 윈도우에서는 상태 폴더를 옮기지 않으므로 남아 있어도 닫힌 것이다(종전 기대값 1 = 닫혔는데 늘 「닫지 못했습니다」).
+        self.assertEqual(self.destroy(0), "")
+        self.assertEqual(self.destroy(0), "")
+        self.assertTrue(self.state.is_dir())
+        self.legacy.mkdir(parents=True)  # 되살리기가 다시 찾는 옛 자리는 그대로 실패다
         first = self.destroy(1)
         self.assertIn("사후 검증 실패", first)
-        self.assertIn(json.dumps(str(self.state))[1:-1], first)
-        self.assertEqual(self.destroy(1), first)
+        self.assertIn(json.dumps(str(self.legacy))[1:-1], first)
         self.assertIn("관리자에게 보여 주세요", first)
-        self.legacy.mkdir(parents=True)
-        self.assertIn(json.dumps(str(self.legacy))[1:-1], self.destroy(1))
+
+    def test_kept_state_still_checks_the_rest(self):
+        self.state.mkdir(parents=True)
+        for name, tomb, reg in (("묘비 없음", lambda: None, '{"depts":{}}'), ("다시 등록됨", self.tomb, '{"depts":{"dept-2":{}}}')):
+            with self.subTest(name):
+                down, self.tomb = self.tomb, lambda: (tomb(), self.reg.write_text(reg))
+                Path(self.ph.dept_roster_path(None)).unlink(missing_ok=True)
+                self.reg.write_text('{"depts":{"dept-2":{}}}')
+                self.assertIn("사후 검증 실패", self.destroy(1))
+                self.tomb = down
 
     def test_removed(self):
         self.destroy(4)

@@ -2175,3 +2175,81 @@ mod modal_read_1124;
 // ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 낮은 좌석에서 윗부분이 밀려난 창 — 2.1.357 실제 화면(같은 픽스처를 쓰는 자식 모듈).
 #[path = "modal_tail_1125_tests.rs"]
 mod modal_tail_1125;
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 보류된 본문 둘의 Return 이 **겹쳐** 올 때 — 둘 다 게이트 밖 1차 분리 판정을 지난 뒤 `input_gate` 앞에
+/// 줄을 서면, 먼저 들어간 쪽이 본문+CR 을 writer 에 넘기고 게이트를 놓는 순간 다음이 들어온다. 그때 분리 판정을 다시 보지 않으면 뒤 본문이 앞
+/// CR **바로 뒤**에 선다(실측 5~13ms · 규칙 80ms). 시험이 게이트를 쥐고 있다가 둘이 줄을 선 뒤 놓아 그 겹침을 **차례로** 만든다.
+/// 기대 = ① 하나만 쓰이고 다른 하나는 `submit_settling` 거부(쓰기 0) ② 거부된 쪽이 `cys send-key` 처럼 Return 을 큐로 한 번 돌리면 두 본문이
+/// **각각 정확히 한 번**, 제 Return 과 함께 좌석에 닿는다(잃음 0 · 두 번 0).
+/// (한쪽이 늦게 와 1차 판정에서 걸려도 답은 같다 — 고친 판의 초록은 때에 기대지 않는다.)
+#[cfg(unix)]
+#[test]
+fn overlapping_bound_returns_write_one_body_and_the_other_exactly_once_later() {
+    let fx = fx("bind-race");
+    crate::agent_write::set_test_sync_settle(false);
+    let out = fx.dir.join("seat.bytes");
+    let t = fx
+        .daemon
+        .create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, Some("worker-1".into()), 24, 80)
+        .expect("create surface");
+    crate::governance::test_wait_seat_runs(&t, "cat", &[]);
+    fx.daemon.surfaces.lock().unwrap().insert(t.id, t.clone());
+    *t.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+    let _x = pane(&fx, "worker-2", P + 701);
+    let _y = pane(&fx, "worker-3", P + 702);
+    let who = [(P + 701, "M|x|AAA"), (P + 702, "M|y|BBB")];
+    for (p, b) in who {
+        assert_eq!(direct(&fx, Some(p), &t, b)["result"]["held"], json!("awaiting_submit"), "전제: 두 본문 다 보류");
+    }
+    let gate = t.input_gate.lock().unwrap();
+    let ths: Vec<_> = who
+        .into_iter()
+        .map(|(p, _)| {
+            let (d, sid) = (fx.daemon.clone(), t.id);
+            std::thread::spawn(move || {
+                crate::agent_write::set_test_sync_settle(false);
+                let req = Request {
+                    id: json!(1),
+                    method: "surface.send_key".into(),
+                    params: json!({"surface_id": sid, "key": "Return", "queued": false, "pair_return": true}),
+                };
+                let Reply::Single(r) = dispatch(&d, req, Some(p)) else { panic!("single") };
+                r
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500)); // 둘이 게이트 앞에 설 시간(모자라도 기대는 같다)
+    drop(gate);
+    let rs: Vec<Value> = ths.into_iter().map(|h| h.join().unwrap()).collect();
+    let sent = rs.iter().position(|r| r["result"]["sent"] == json!(true));
+    let held = rs.iter().position(|r| msg(r).contains("[draft_gate:submit_settling]"));
+    let (Some(first), Some(second)) = (sent, held) else { panic!("앞 글의 제출 CR 바로 뒤에 다른 글을 썼다: {rs:?}") };
+    assert!(msg(&rs[second]).contains(cys::MSG_TYPING_GUARD), "`cys send-key` 가 큐로 한 번 돌리는 문구: {}", rs[second]);
+
+    // ② CLI 와 같은 걸음 — 같은 발신자의 Return 을 큐로. 되돌려 둔 본문이 그 Return 과 묶여 큐 항목 하나가 된다.
+    let q = rpc(&fx, Some(who[second].0), "surface.send_key", json!({
+        "surface_id": t.id, "key": "Return", "queued": true, "pair_return": true,
+    }));
+    assert_eq!((q["result"]["queued"].clone(), qlen(&t)), (json!(true), 1), "되돌려 둔 본문이 큐로 갔다: {q}");
+    let bytes = || std::fs::read(&out).unwrap_or_default();
+    let until = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while bytes().iter().filter(|b| **b == b'\r').count() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until(1);
+    let _ = wait_submit_consumed(&t);
+    assert_eq!(bytes(), format!("{}\r", who[first].1).into_bytes(), "앞 글만, 제 Return 과 함께");
+    crate::agent_write::set_test_sync_settle(true);
+    assert!(
+        crate::governance::deliver_head_locked(&fx.daemon, &t, true, false, None, None, None, None).is_some(),
+        "큐 배달"
+    );
+    until(2);
+    let got = String::from_utf8(bytes()).unwrap();
+    for (_, b) in who {
+        assert_eq!(got.matches(b).count(), 1, "각 글은 정확히 한 번: {got:?}");
+    }
+    assert!(got.ends_with('\r') && got.matches('\r').count() == 2 && qlen(&t) == 0, "각 글에 제 Return 하나 · 큐 빔: {got:?}");
+}

@@ -5395,6 +5395,18 @@ fn bind_held_and_write(
                 let settle = settle_on.then(|| submit_settle_proof_now(surface, why)).flatten();
                 return draft_gate_denied_response(daemon, surface, id, kind, why, verified_from, None, settle);
             }
+            // ★1.1.28(TICKET=cysr-flaky-1226) 분리 보류의 **권위 판정** — `surface.send_text` 팔과 같은 자리. 위 1차 판정은 게이트 밖이라, 두 발신자의
+            //   Return 이 겹치면 둘 다 1차를 지난 뒤 여기 줄을 선다. 다시 보지 않으면 뒤 본문이 앞 제출 CR 바로 뒤에 선다(실측 5~13ms · 규칙 80ms).
+            //   본문은 되돌려 보류로 남는다(쓰기 0) — 부른 쪽은 1차 보류와 같은 답을 받아 같은 길(`send-key` = 큐 1회 전환)로 간다.
+            if settle_on {
+                if let Some(ms) = submit_settle_hold(submit_settle_obs_now(surface), SEND_SETTLE_MS, cr_min_gap_ms()) {
+                    drop(_gate);
+                    restore(body);
+                    return draft_gate_denied_response(
+                        daemon, surface, id, kind, DraftGateDenied::SubmitSettling, verified_from, None, Some(ms),
+                    );
+                }
+            }
         }
         if let Some(err) = hand_off_direct_job(surface, id, request, plan, proof, journal, owner, settle) {
             drop(_gate);

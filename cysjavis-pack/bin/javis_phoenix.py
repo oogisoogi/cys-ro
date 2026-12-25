@@ -3925,6 +3925,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #         데몬이 한 번도 관측 못 한 좌석(argv 매칭 불가 환경)마다 매 사이클 재스폰하면 살아 있는 좌석 위에
     #         이중 기동이 쌓인다.
     #   Mac(ps 표 있음)은 종전 규칙 그대로다(표가 있는데 셸 pid 미상 = exited 축 소관 = 종전처럼 생존 취급).
+    confirmed_live = set()
     def _proc_verdict(role, surface):
         if stub:
             return "alive"  # stub 대역은 실 프로세스가 아니다(종전: ps 축 미적용)
@@ -3938,6 +3939,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 log("★R4-4: role=%s %s ps 축 부재 — 데몬 agent_alive=false(사망 확정) → 생존 아님" % (role, surface))
                 return "dead"
             if aa is True:
+                confirmed_live.add(role)
                 return "alive"
             return "unknown"
         _pid = _ps_cache["p"].get(surface)
@@ -3946,6 +3948,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         if _pid not in _ps_cache.setdefault("c", {}):
             _ps_cache["c"][_pid] = _ps_comm(_pid)
         v = agent_process_verdict(_pid, entries.get(role, {}).get("agent", "claude"), _ps_cache["t"], _ps_cache["c"][_pid])
+        if v == "alive":
+            confirmed_live.add(role)
         if v == "dead":
             log("★ps 축: role=%s %s 좌석 셸 아래 에이전트 프로세스 부재 — 생존 아님(부활 대상)" % (role, surface))
         return "dead" if v == "dead" else "alive"
@@ -3970,6 +3974,36 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
 
     def _alive(role):
         return _role_liveness(role) == "alive"
+
+    def _session_size(entry):
+        sid = entry.get("session_id")
+        if entry.get("agent") != "claude" or not isinstance(sid, str) or not F1_SID_RE.fullmatch(sid):
+            return None
+        project = _session_project_dir(entry)
+        try:
+            return os.path.getsize("%s/%s.jsonl" % (project, sid)) if project else None
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return None
+
+    def _clear_force(rr):
+        for key in ("force_fresh", "force_fresh_seen", "force_fresh_at"):
+            rr.pop(key, None)
+
+    # 살아 있는 역할은 need 에 들어오지 않는다. 세대 교체만으로는 실패 증거를 버리지 않는다.
+    for role, entry in entries.items():
+        rr = j["roles"].get(role) or {}
+        if not rr.get("force_fresh") or stub or not _live_known:
+            continue
+        sid, seen = entry.get("session_id"), rr.get("force_fresh_seen")
+        seen = seen if isinstance(seen, dict) else {}
+        # 구판 표는 이어받을 번호가 있으면 한 번 다시 판정한다. 또 죽으면 아래 verify 가 새 표를 쓴다.
+        used = isinstance(sid, str) and sid.strip() and (
+            sid not in seen or (isinstance(seen[sid], int) and (_session_size(entry) or 0) > seen[sid]))
+        if used or (_alive(role) and role in confirmed_live):
+            _clear_force(rr)
+            rr["stages"] = {}  # 같은 세대에서도 앞 대화의 관측·ACK 를 재사용하지 않는다.
 
     # ★SEAT: 빈 좌석으로 판정돼 부활 대상이 된 역할(정직 보고용) — completeness 의 manual_seats 근거.
     def _empty_seat_roles():
@@ -4716,7 +4750,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["surface"] = ref
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
-                rr.pop("force_fresh", None)          # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
+                _clear_force(rr)                    # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
                 if rr.get("restore_held") == "agent_unknown":
                     rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
@@ -4897,7 +4931,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                               "(세션핀은 재기동을 넘어 남는다 · verified 오판 금지) → fresh 재기동 경로"
                               % (surface, _agent, outcome))
                     outcome = "unverified"
-                    j["roles"][role]["force_fresh"] = True
+                    # 기대한 대화와 방금 죽은 대화의 크기 — 새 대화로 띄운 것이 죽으면 명부가 그 번호로 바뀔 수 있다.
+                    j["roles"][role].update(force_fresh=True, force_fresh_at=time.time(), force_fresh_seen={
+                        s: _session_size(dict(entries.get(role, {}), session_id=s)) for s in (exp, obs) if s})
                     mark_stage(j, role, "spawn", False, reason)
             j["roles"][role]["outcome"] = outcome
             j["roles"][role]["verify_reason"] = reason
@@ -5014,6 +5050,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     # ★F-1(0.14.31): fresh 역할별 사유 공개 — 독약 강등과 보존 대상 부재를 따로 설명한다.
     poison_roles = fresh_fallback_roles
     if poison_roles:
+        if not stub and (switched := [r for r in poison_roles if r in forced_fresh and r in role_surface and (entries.get(r) or {}).get("session_id")]):
+            _emit_evt("run.failed", spool=True, agent="phoenix", task="이전 대화 이어받기",
+                      summary="%s 창은 이전 대화를 잇지 못해 새 대화로 시작했습니다." % ", ".join(switched))
         honesty += (" ★fresh 강등 역할=%s: 원 세션이 독약(resume 불가)이라 무 resume 로 새 세션을 기동하고 "
                     "디렉티브/원장을 재주입했다(세션 보존 실패를 정직히 밝힘 — roster 는 부활 완료). "
                     "독약 세션이 무한 재시도로 roster 를 막지 않게 유한 강등했다(§15·DRILL_LIVE_4)." % poison_roles)

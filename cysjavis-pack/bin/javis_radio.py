@@ -1003,7 +1003,7 @@ def _write_cursor(path, seq):
     javis_lock.atomic_write_json(path, {"seq": int(seq), "ts": _now()})
 
 
-def _quarantine_rows(ticket, path):
+def _quarantine_rows(ticket, path, ambiguous=None):
     index = None
     for r in _jsonl_read(path)[0]:
         s, th = r.get("seq"), r.get("thread")
@@ -1013,10 +1013,12 @@ def _quarantine_rows(ticket, path):
             hits = [t for t in THREADS if (m := index[t].get(str(s))) and ("ts" not in r or
                     isinstance(r["ts"], (int, float)) and isinstance(m.get("ts"), (int, float)) and m["ts"] <= r["ts"])]
             th = hits[0] if len(hits) == 1 else "legacy"
+            if ambiguous is not None and len(hits) > 1:
+                ambiguous.setdefault(s, set()).update(hits)
         yield (th, s), r
 
 
-def quarantined_seqs(ticket, node, thread=DEFAULT_THREAD):
+def quarantined_seqs(ticket, node, thread=DEFAULT_THREAD, *, delivery=False):
     """펜스·pause 격리 대장의 합집합(seq 기준 **멱등 집합**). 물리적 중복 행이 있어도
     방류 전문 표면화는 seq 당 1회다(AA29 §6.3 추가문).
 
@@ -1026,9 +1028,10 @@ def quarantined_seqs(ticket, node, thread=DEFAULT_THREAD):
       · `released`        = §6.2 방류가 수행됐는가(**상태**). 각 대장에서 한 번이라도 방류돼야 true.
     """
     out = {}
+    ambiguous = {}
     for kind, p in (("fence", fence_ledger(ticket, node)), ("pause", pause_ledger(ticket, node))):
         released = {}
-        for s, r in _quarantine_rows(ticket, p):
+        for s, r in _quarantine_rows(ticket, p, ambiguous if kind == "pause" else None):
             cur = out.get(s)
             if cur is None:
                 cur = {"seq": s[1], "thread": s[0], "legacy": not r.get("thread"), "grade": r.get("grade"), "from": r.get("from"),
@@ -1047,6 +1050,13 @@ def quarantined_seqs(ticket, node, thread=DEFAULT_THREAD):
         for s, done in released.items():
             if not done:
                 out[s]["released"] = False
+    # 배달할 때만 후보 방에서도 본다. 방류·확인·집계는 원래 legacy 한 건으로 남긴다.
+    if thread is not None or delivery:
+        for seq, rooms in ambiguous.items():
+            q = out[("legacy", seq)]
+            for room in rooms:
+                if not q["released"] or (room, seq) not in out:
+                    out[room, seq] = q
     return out if thread is None else {s: q for (th, s), q in out.items() if th == thread}
 
 
@@ -1594,6 +1604,9 @@ def build_delta(ticket, node, thread, cursor, records, meta,
                          "kind": "fence", "label": None, "batch": None}
             continue                            # 격리 — 표면화도 정착도 아니다
         if q is not None and not q.get("released"):
+            if q.get("thread") == "legacy":
+                sys.stderr.write("방 미상 seq=%d 보류 — 일시정지 해제 후 javis_radio.py resume-release --ticket %s --node %s\n"
+                                 % (seq, ticket, node))
             # ★격리는 cycle 복원(recovery)에서도 유지한다 — 미방류분은 애초에 표면화된
             #   적이 없으므로 회수 대상이 아니며(대장이 보존한다), 회수가 격리를 우회하면
             #   §6 리뷰 격리에 구멍이 난다.
@@ -1602,6 +1615,8 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         form = "full"
         if recovery:
             form = "full"
+        elif q is not None and q.get("thread") == "legacy" and seq in shown:
+            form = "shown"  # 앞 번호가 아직 격리라 커서가 멈춰 있어도 전문은 한 번만
         elif q is not None and q.get("released"):
             form = "full"                       # §6.2·A24(c) 방류분은 전문 1회 표면화 보장
         elif is_unknown(rec):
@@ -1729,7 +1744,7 @@ def _generation():
 def surfaceable_records(ticket, node, cursor, records, meta, quar=None):
     """표면화 후보 — build_delta 의 필터와 같은 판정(관리·자기발신·봉인·격리·펜스 제외).
     wake 판정(FYI digest)과 pause 보류가 같은 집합을 보게 하는 단일 정의다."""
-    quar = quar if quar is not None else quarantined_seqs(ticket, node, None)
+    quar = quar if quar is not None else quarantined_seqs(ticket, node, None, delivery=True)
     sealed = sealed_seqs(records)
     out = []
     for r in records:
@@ -1765,7 +1780,7 @@ def pause_hold(ticket, node, cursor, records, meta):
     heartbeat 는 계속하고 표면화만 멈춘다(pause 허용 상한 = 관측·저장·보고).
     보류분은 pause 격리 대장에 편입되어 `resume-release` 로만 방류된다 — 종전 구현은
     pause 를 아예 확인하지 않아 kill-switch 중에도 델타가 워커 컨텍스트로 유입됐다."""
-    quar = quarantined_seqs(ticket, node, None)
+    quar = quarantined_seqs(ticket, node, None, delivery=True)
     held = []
     for r in surfaceable_records(ticket, node, cursor, records, meta, quar):
         s = r["seq"]
@@ -2184,8 +2199,8 @@ def cmd_done_check(a):
 
     pending = {}
     all_records = []
+    quar = quarantined_seqs(ticket, node, None)
     for th in THREADS:
-        quar = quarantined_seqs(ticket, node, th)
         recs_th, _ = read_thread(ticket, th)
         all_records.extend(recs_th)
         cursor = _read_cursor(cursor_path(ticket, node, th))
@@ -2204,7 +2219,7 @@ def cmd_done_check(a):
             if to and node not in to:
                 continue
             seq = r["seq"]
-            q = quar.get(seq)
+            q = quar.get((th, seq))
             if q is not None and not confirm_covers(ticket, node, seq, q):
                 reasons.append("pause 방류 확인 대기 [%s] seq=%d(batch=%s) — master 확인 레코드 "
                                "부재 · 워커 귀책 아님(A25(c)) · `javis_radio.py confirm-release --ticket %s --node %s --thread %s --seqs %d`"
@@ -2217,8 +2232,8 @@ def cmd_done_check(a):
                 reasons.append("resolve 레코드 부재 [%s] seq=%d — 반영·기각 기록 필요(§5.6)"
                                % (th, seq))
 
-    # 방을 가릴 수 없는 옛 격리 줄은 위의 방별 대조에 안 걸린다 — 긴급 글이면 여기서 확인을 요구한다(글은 이미 보인다).
-    for (th, seq), q in sorted(quarantined_seqs(ticket, node, None).items()):
+    # 방을 가릴 수 없는 옛 격리 줄은 긴급 글이면 여기서 한 번만 확인을 요구한다.
+    for (th, seq), q in sorted(quar.items()):
         if th == "legacy" and q.get("grade") in ("BLOCKER", "URGENT") and not confirm_covers(ticket, node, seq, q):
             reasons.append("pause 방류 확인 대기 [방 미상] seq=%d — master 확인 레코드 부재 · 워커 귀책 아님(A25(c)) · "
                            "`javis_radio.py confirm-release --ticket %s --node %s --thread legacy --seqs %d`" % (seq, ticket, node, seq))

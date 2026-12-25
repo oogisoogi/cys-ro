@@ -71,7 +71,7 @@ it("같은 번호를 재발급해도 배치를 다시 읽은 탭은 처음 세�
     api.reload(saved);
     await api.openNewlyRegisteredDepts();
     await api.purge();
-    expect(calls).toEqual([gen ? { socket, expectGen: gen } : { socket }]);
+    expect(calls).toEqual([{ socket, expectGen: gen ?? current }]);
     expect(notices[0]).toContain("부서 목록");
     expect(notices[0]).toContain("다시 확인");
     if (gen) {

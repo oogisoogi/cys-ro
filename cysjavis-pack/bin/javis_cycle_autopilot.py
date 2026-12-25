@@ -1463,6 +1463,24 @@ def cmd_tick(args):
                               "orphans": orphans, "phase": ph}, ensure_ascii=False))
             return EXIT_OK
         held = lease.get("held_exit")
+        # 구판은 자식 종료를 원장에만 남겼다. 마지막 종료가 송신 0건인 세 코드일 때만 인계한다.
+        if ("held_exit" not in lease and ph in ("fired", "executor_exited")
+                and type(cid) is int and isinstance(role, str) and role):
+            try:
+                rows, bad = _ledger_snapshot()
+            except TimeoutError:
+                raise  # 원장 교체 중이면 임대는 그대로 두고 다음 tick 에서 다시 읽는다.
+            except OSError:
+                rows, bad = [], -1
+            if not bad:
+                for row in reversed(rows):
+                    if (row.get("phase") == "executor_exited" and row.get("role") == role
+                            and type(row.get("cycle_id")) is int and row["cycle_id"] == cid):
+                        detail = row.get("detail")
+                        rc = detail.get("child_rc") if isinstance(detail, dict) else None
+                        if type(rc) is int and rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):
+                            held = {"child_rc": rc, "residual_window_secs": detail.get("residual_window_secs")}
+                        break
         if (ph in ("fired", "executor_exited") and isinstance(held, dict)
                 and held.get("child_rc") in NO_CLEAR_RCS):
             if ph == "fired":

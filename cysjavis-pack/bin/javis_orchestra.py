@@ -3084,8 +3084,7 @@ def cmd_round_log(args):
             print("[round-log] 주의: 모르는 판정은 미승인이다 — --verdict 에 낱말 하나를 써라"
                   " (승인: %s / 미승인: %s)." % (" · ".join(APPROVE_WORDS).upper(),
                                              " · ".join(REJECT_WORDS).upper()), file=sys.stderr)
-            if verdict_approved(_cell(verdict)):  # 옛 장부의 설명·점수 꼴로 다시 읽히지 않게
-                verdict = "미승인: " + verdict
+            verdict = "미승인: " + verdict  # 승인 낱말로 시작하면 승인하던 구판에서도 원문을 미승인으로 읽게 한다.
     row = "| %d | %s | %s | %s |\n" % (args.round, _cell(args.evaluator), _cell(score),
                                        _cell(verdict))
     # ★쓰기 전에 **내가 만든 행을 되읽는다**(C-2 의 일반형 · `append_ledger_row` 의 되읽기와

@@ -9873,6 +9873,15 @@ async function purgeDept(ws: Workspace) {
   if (!socket) return;
   // ★[F3] 데몬 교대(restart)·완전 초기화가 진행/완료 상태면 같은 부서 데몬 경합을 피해 거부·안내.
   if (daemonActionBlocked()) return;
+  const currentDept = async () => {
+    const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; display_name?: string; gen?: string }> };
+    return Object.entries(reg.depts ?? {}).find(([, d]) => sameSocket(d.socket, socket));
+  };
+  // 옛 배치에서 읽은 탭도 확인 창을 열기 전에 세대를 고정한다. 잔여 자료는 부서 부재 조건을 지킨다.
+  let expectGen = ws.deptGen;
+  if (!expectGen && !ws.purgeRemainder) {
+    try { expectGen = (await currentDept())?.[1].gen; } catch { /* 목록 미상은 종전대로 */ }
+  }
   let info: {
     name?: string;
     size_bytes?: number;
@@ -9921,17 +9930,16 @@ async function purgeDept(ws: Workspace) {
     // 실패 사실 자체를 인지하지 못했다("눌러도 무반응"). 재시도 진입 시 이전 실패는 갱신/해소된다.
     const failId = `purge-fail-${socket}`;
     try {
-      const target = ws.deptGen ? { socket, expectGen: ws.deptGen } : { socket };
+      const target = expectGen ? { socket, expectGen } : { socket };
       await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target);
     } catch (e) {
       // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
-      if (ws.deptGen && String(e).includes("[destroy] purge_remainder")) { ws.purgeRemainder = true; saveLayout(); }
+      if (expectGen && String(e).includes("[destroy] purge_remainder")) { ws.deptGen = expectGen; ws.purgeRemainder = true; saveLayout(); }
       if (/gen_mismatch|세대 불일치/.test(String(e))) { // 뒤의 것 = 옛 도구 묶음이 남은 기기의 말
         let now = "";
         // 같은 번호로 새로 생긴 부서는 새 탭 없이 이 탭에 붙는다 — 지금 목록에 맞춰 두어야, 다시 확인한 뒤에는 지울 수 있다.
         try {
-          const reg = (await rpcT(invoke("list_depts"), T_REG)) as { depts?: Record<string, { socket?: string; display_name?: string; gen?: string }> };
-          const hit = Object.entries(reg.depts ?? {}).find(([, d]) => sameSocket(d.socket, socket));
+          const hit = await currentDept();
           ws.deptGen = hit?.[1].gen;
           ws.purgeRemainder = !hit;
           if (hit) {

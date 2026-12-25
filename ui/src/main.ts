@@ -8733,11 +8733,12 @@ async function rotateMainDaemon(force: boolean, skipDrain = false): Promise<"ok"
     return String(e).includes("live_sessions:") ? "held" : "err";
   }
 }
-async function rotateDeptDaemon(name: string, restoreNotes: string[]): Promise<"ok" | "held" | "err"> {
+async function rotateDeptDaemon(name: string, restoreNotes: string[]): Promise<"ok" | "held" | "err" | "boot_busy"> {
   try {
     await rotateDeptAndCheckRestore(name, false, restoreNotes, false);
     return "ok";
   } catch (e) {
+    if (String(e) === "boot_busy") return "boot_busy";
     return String(e).includes("live_sessions:") ? "held" : "err";
   }
 }
@@ -9164,7 +9165,8 @@ async function checkVersionSkew() {
         continue;
       }
       const r = await rotateDeptDaemon(d.name, restoreNotes);
-      if (r === "held" || r === "err") heldDepts.push(d);
+      if (r === "boot_busy") starting = true;
+      if (r !== "ok") heldDepts.push(d);
     }
   } finally {
     rotatingDaemon = false;

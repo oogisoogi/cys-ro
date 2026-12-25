@@ -2861,13 +2861,24 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
     struct Journal { feed_held: (String, Vec<HeldSeat>) }
     let held = (last == Some(1)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
         .and_then(Result::ok).and_then(|data| serde_json::from_slice::<Journal>(&data).ok())
-        .map(|j| j.feed_held).filter(|(id, _)| id == notice_run).map(|(_, rows)| rows).unwrap_or_default();
-    // 마지막 한 번이 시작도 못 했으면(실행 실패 · 명부 판독 실패) 앞 회차가 말한 자리별 할 일이 아직 맞다 — 덜 말하는 글로 바꾸지 않는다.
-    if last != Some(0) && held.is_empty() && notices.seats && notices.pending.is_some() { return; }
+        .map(|j| j.feed_held).filter(|(id, _)| id == notice_run).map(|(_, rows)| rows);
+    // 이번 회차의 빈 목록은 보류 0이다. 기록이 없을 때만 앞 회차의 자리별 안내를 보존한다.
+    if last != Some(0) && held.is_none() && notices.seats && notices.pending.is_some() { return; }
     if let Some(id) = notices.pending.take() {
         daemon.resolve_feed_item(&id, "stale-cleared");
     }
-    if last == Some(0) { return; }
+    if last == Some(0) {
+        // 재기동 전의 여러 창 안내는 피드에만 남는다. 이 데몬의 자동 복원이 성공해야 걷는다.
+        let old: Vec<_> = daemon.feed_items.lock().unwrap().iter()
+            .filter(|i| i.status == "pending" && i.kind == "error" && i.title == RESTORE_NOTICE_MANY_TITLE
+                && state::is_daemon_issued(&i.request_id))
+            .map(|i| i.request_id.clone()).collect();
+        for id in old {
+            daemon.resolve_feed_item(&id, "stale-cleared");
+        }
+        return;
+    }
+    let held = held.unwrap_or_default();
     notices.seats = !held.is_empty();
     // 사람에게는 화면 제목의 번호를, 총괄에게는 명령에 쓸 주소까지 준다. 이미 없는 창이면 주소의 번호 그대로.
     let seen: Vec<HeldSeat> = held.iter().map(|(role, seat, why)| (role.clone(), seat.map(shown), why.clone())).collect();
@@ -2887,7 +2898,7 @@ fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last
         // 총괄 자신의 창이 보류됐거나 총괄에게 못 실었으면 맡을 쪽이 없다 — 총괄의 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
         // 다른 창의 할 일도 든 글은 총괄이 돌아와도 남아야 하므로 제목으로 가른다.
         let own = (own_held || (others && !told)).then(|| daemon.roles.lock().unwrap().get("master").copied()).flatten();
-        let title = if own.is_some() && others { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
+        let title = if (own_held || own.is_some()) && others { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
         notices.pending = Some(daemon.push_feed_notification("error", title, &body, own));
     }
 }
@@ -6514,6 +6525,69 @@ sys.exit(int(first))
         assert!(info[1].body.contains("9번"));
         assert_eq!(feed.iter().filter(|i| i.kind == "error" && i.body.contains("2번")).count(), 1);
         drop(feed);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_many_without_master_survives_until_success() {
+        let dir = std::env::temp_dir().join(format!("cys-y1-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let other = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "별건", None);
+        let mut notices = super::RestoreNotices::default();
+        std::fs::write(dir.join("phoenix/journal-default.json"),
+            r#"{"feed_held":["both",[["master",null,"account_not_carried"],["worker",7,"agent_unknown"]]]}"#).unwrap();
+        super::finish_restore_notice(&daemon, &dir, Some(1), "both", &mut notices);
+        let id = notices.pending.unwrap();
+        {
+            let feed = daemon.feed_items.lock().unwrap();
+            let item = feed.iter().find(|i| i.request_id == id).unwrap();
+            assert_eq!(item.title, super::RESTORE_NOTICE_MANY_TITLE);
+            assert_eq!(item.surface_id, None);
+        }
+        // 재기동하면 피드는 돌아오고 이번 복원의 기억은 비어 있다.
+        let mut next = super::RestoreNotices::default();
+        super::finish_restore_notice(&daemon, &dir, None, "failed", &mut next);
+        assert!(daemon.feed_item_pending(&id));
+        super::finish_restore_notice(&daemon, &dir, Some(0), "ok", &mut next);
+        assert!(!daemon.feed_item_pending(&id));
+        assert!(daemon.feed_item_pending(&other));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_current_empty_held_replaces_seat_guidance() {
+        let dir = std::env::temp_dir().join(format!("cys-y1-held-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let other = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "별건", None);
+        let mut notices = super::RestoreNotices::default();
+        let mut finish = |code, run: &str| {
+            super::finish_restore_notice(&daemon, &dir, code, run, &mut notices);
+            notices.pending.clone()
+        };
+        let journal = dir.join("phoenix/journal-default.json");
+        std::fs::write(&journal, r#"{"feed_held":["first",[["master",null,"writer_live"]]]}"#).unwrap();
+        let first = finish(Some(1), "first").unwrap();
+        std::fs::write(&journal, r#"{"feed_held":["last",[]]}"#).unwrap();
+        for (code, run) in [(1, "unreadable"), (3, "degraded"), (5, "breaker"), (6, "corrupt")] {
+            assert_eq!(finish(Some(code), run).as_deref(), Some(first.as_str()));
+        }
+        let last = finish(Some(1), "last").unwrap();
+        assert!(!daemon.feed_item_pending(&first));
+        assert!(daemon.feed_item_pending(&last));
+        assert!(daemon.feed_item_pending(&other));
+        assert_ne!(first, last);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }

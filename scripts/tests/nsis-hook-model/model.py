@@ -83,6 +83,7 @@ WHAT IS MODELED / NOT MODELED
                past a held mutex only when delegated · release-during-check never delegates).
                1.1.26 (TICKET=cx-cysr-fix-n1-1225): the unopenable lane now remembers CreateFileW's error and
                `cys_txn_refuse` shows a run-as-administrator text for error 5 (`cys_txn_busy` = the old text).
+               cx-cysr-fix-y1-1225: retry first, then elevate only in the same Windows account.
                Text only: every refusal still quits untouched with exit 6, so `zero_a()` is unchanged.
                The mirror is hand-kept like the rest of this file; GUARD_PIN forces a review on any
                hook edit. Not a substitute for the Windows field run (docs/update/WIN-NSIS-0A-FIELD.md).
@@ -179,7 +180,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "24af41808d07e12e4b49616f105ad3fa3d5947a96477b5d8227a45da62aa57d9"
+GUARD_PIN = "9d310014c5b7dfc331e3ca70e41e90bcc80ff13d0cc58fbec54e910221ac088e"
 
 
 def hook_path():

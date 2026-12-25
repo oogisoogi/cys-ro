@@ -18942,7 +18942,11 @@ fn boot_agent_on_surface(
     //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
     //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
     if let Err(e) = verify_launch_line_before_return(sid, &send) {
-        lease_note_launch(sid, false);
+        if is_journal_refusal(&e) {
+            lease_note_launch_zero(sid); // 첫 줄을 지운 뒤 다시 친 글 자체가 거절됐다.
+        } else {
+            lease_note_launch(sid, false);
+        }
         restore_inject_mark_release(sid); // ★(298 VERIFY F4) 임대와 함께 그 좌석의 300초 복원 표식도 되돌린다(B2 ⓒ 와 같은 함수)
         return Err(e);
     }
@@ -62290,6 +62294,50 @@ mod b360_tests {
             }
         }
         assert_eq!(counts, [1, 1, 0, 1, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_y1_refused_retype_is_before_launch() {
+        let pack = R2cPack::new();
+        let file = pack.dir.join("pack/agents.json");
+        let mut agents: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        agents["b360agent"]["cmd"] = json!("b360-agent --long-enough-for-tail");
+        std::fs::write(file, agents.to_string()).unwrap();
+        let cwd = pack.dir.clone();
+        let mut left = String::new();
+        let mut sent = false;
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, p| match method {
+            "system.topology" => r2c_ok(json!({
+                "live": [{"role": "worker", "seat": "empty", "surface_id": 7, "env_injected": true}],
+                "saved": [{"role": "worker", "agent": "b360agent", "cwd": cwd}], "tombstones": []})),
+            "surface.list" => r2c_ok(json!({"surfaces": [{"surface_id": 7, "exited": false, "line_count": 40}]})),
+            "surface.read_text" => r2c_ok(json!({"text": "$ ", "cursor_left": left})),
+            "surface.send_text" if sent => r2c_reply(&journal_err()),
+            "surface.send_text" => {
+                sent = true;
+                left = p["text"].as_str().unwrap().trim().chars().skip(1).collect();
+                r2c_ok(json!({}))
+            }
+            "surface.send_key" if p["key"] == "C-u" => {
+                left.clear();
+                r2c_ok(json!({}))
+            }
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        for key in ["HOME", "USERPROFILE", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CYS_STATE_DIR"] {
+            envs.push((key, pack.dir.clone().into_os_string()));
+        }
+        let (rc, out, err) = r2c_child("restore", &daemon, &envs);
+        let calls = daemon.calls();
+        assert_eq!(rc, 90, "{out} {err}");
+        assert_eq!(r2c_count(&calls, "surface.send_text"), 2);
+        assert!(!calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"));
+        assert!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), "{err}");
+        assert!(out.contains(RESTORE_FRESH_LAUNCH_MARK), "{out}");
+        assert!(!out.contains("기동 글이 들어간 뒤 입력이 거절됐습니다"), "{out}");
+        assert!(out.contains("zero bytes, nothing typed"), "{out}");
     }
 
     #[cfg(unix)]

@@ -5531,10 +5531,12 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         let mhash: Option<String> = ceo_ov.as_ref().map(|(_, h)| h.clone()).or(mhash);
         // 채택과 쓰기 모두 같은 vendor 원본을 기록한다(CEO 승격 사본은 아래 D1-ⓑ 참조).
         let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
-        // 승격 사본은 채택·쓰기 모두 vendor MASTER 그대로인 .new 만 지운다. 못 읽으면 남긴다.
+        // 승격 사본은 이번 표준 MASTER 또는 발행본인 .new 만 지운다. 못 읽으면 남긴다.
         let clean_new = || {
             let newp = dir.join(format!("{rel}.new"));
-            if ceo_ov.is_none() || std::fs::read(&newp).ok().as_deref() == Some(vendor_embed.as_bytes()) {
+            if ceo_ov.is_none() || std::fs::read_to_string(&newp)
+                .is_ok_and(|s| s == vendor_embed || is_released_master_directive(&s))
+            {
                 let _ = remove_file_placed(newp);
             }
         };
@@ -5597,6 +5599,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     pending.remove(rel);
                     pending_dirty = true;
                     clean_new();
+                } else if adopt_hash && ceo_ov.is_some() {
+                    clean_new(); // 앞선 설치에서 원장만 정리된 승격 사본
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -5941,9 +5945,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         ensure_pristine(&dir, rel, record);
         // ★v116-ceo-directive-hold(ⓑ⁺): 승격 사본을 신판 CEO 로 바꿨으면 ①영수증을 새 사본 해시로 전진
         //   (옛 해시로 남으면 C03 영수증 판정·다음 구제 근거가 흔들린다 — 대조군 실측: 영수증 4d29 · MASTER
-        //   9f4e) ②옛 사이드카가 남긴 `.new`(= 이번 vendor MASTER 바이트 그대로)를 정리한다 — 원장에
-        //   new-pending 항목이 없어도(1.1.2 등 옛 판 원장) 바이트가 vendor 그대로면 사용자 손길이 없는
-        //   잔재다. 내용이 다르면(사용자가 .new 를 손봄) 무접촉.
+        //   9f4e) ②옛 사이드카가 남긴 표준 MASTER 사본은 원장에 new-pending 항목이 없어도 정리한다.
         if ceo_ov.is_some() {
             let _ = write_atomic(
                 &dir.join(CEO_RECEIPT_PACK_REL),
@@ -5951,7 +5953,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             );
         }
         // 정상 갱신으로 합류(비수정 update·신규 생성) — 남은 new-pending 잔재는 무의미하므로 청소.
-        // ★v116-ceo-directive-hold(Opus 적대 F6): CEO 파생 구제 경로에서는 `.new` 가 vendor 바이트와 다르면
+        // ★v116-ceo-directive-hold(Opus 적대 F6): CEO 파생 구제 경로에서는 `.new` 가 어느 표준본과도 다르면
         //   (사용자가 병합하려고 손본 사본) 파일은 남기고 원장 항목만 정리한다 — 위 정리와 같은 약속.
         let new_pending = pending
             .get(rel)
@@ -13762,6 +13764,34 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         assert_eq!(read(edited), "mine");
         assert_eq!(read(&format!("{edited}.new")), "c3");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_promoted_new_matches_released_master_only() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ceo, md) = (CEO_TEMPLATE_PACK_REL, MASTER_DIRECTIVE_PACK_REL);
+        let old = PACK_ALL.iter().find(|(rel, _)| *rel == md).unwrap().1;
+        assert!(is_released_master_directive(old));
+        let crlf = old.replace("\r\n", "\n").replace('\n', "\r\n");
+        for template in ["CEO2", "CEO"] {
+            for (new, keep) in [
+                (old.as_bytes().to_vec(), false),
+                (crlf.as_bytes().to_vec(), false),
+                (format!("{old} ").into_bytes(), true),
+                (vec![0xff], true),
+            ] {
+                let (base, pd, _env) = txn_prestate("cx-cysr-fix-y1-1225", &[(ceo, "CEO"), (md, old)], "1.0.0");
+                std::fs::write(pd.join(md), "CEO").unwrap();
+                let side = pd.join(format!("{md}.new"));
+                std::fs::write(&side, &new).unwrap();
+                install_into(
+                    pd.clone(), [(ceo, template), (md, "M2")], false, "1.0.1", false, false,
+                    pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+                ).unwrap();
+                assert_eq!(std::fs::read(side).ok(), keep.then_some(new));
+                let _ = std::fs::remove_dir_all(base);
+            }
+        }
     }
 
     #[test]

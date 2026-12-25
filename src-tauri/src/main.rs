@@ -4781,7 +4781,7 @@ fn dept_restore_lease_note(place: &str, ok: bool, summary: Option<RestoreSummary
 /// ★seatkeep-t1(codex 2R #1): 다시 띄운 부서의 자동 복원이 상한(120초) 안에 끝나지 않아 판정 층을 돌리지 못했을 때의 문안(순수) —
 /// 조용한 성공 대신 「무슨 일 + 무엇을 누르면 되는지」. (상한을 넘겨 사이드카를 돌리면 같은 역할이 하나 더 선다 — 794 r2 · 본부와 같은 규칙.)
 fn dept_relaunch_unconfirmed_note(place: &str) -> String {
-    format!("{place}: 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.")
+    format!("{place}: 다시 켰지만 복원 결과를 아직 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.")
 }
 
 /// 본부 복원을 한 번 더 돌릴 것인가(순수). ★Fable 1.1.3 M1: **관문 보류만** 남은 결과(실패 0 · 보류 ≥1)는
@@ -9034,6 +9034,9 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     // Err("live_sessions:unknown")로 보류한다 — 세션 보유 부서를 무확인 교대할 위험 차단(UI가 held 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료)는 카운트 건너뜀.
     if !force {
+        if boot_gate_refusal().is_some() {
+            return Err("boot_busy".into());
+        }
         match dept_live_session_count(&sock).await {
             Ok(0) => {}
             Ok(n) => return Err(format!("live_sessions:{n}")),
@@ -10989,13 +10992,20 @@ mod tests {
         });
     }
 
+    #[test]
+    fn cx_cysr_fix_y1_wait_before_restarting_an_empty_dept() {
+        let note = dept_relaunch_unconfirmed_note("행정부");
+        assert!(note.contains("돌아오는 중일 수 있습니다"));
+        assert!(note.contains("잠시 뒤에도 자리가 비어 있으면 ↻ 재시작"));
+    }
+
     /// ★seatkeep-t1(codex 2R #1): 죽은 부서를 다시 띄우는 갈래(Relaunch)도 살아 있던 부서와 같은 판정 층(`run_sidecar_restore_judged`)·
     /// 임대 알림(`dept_restore_lease_note`)을 지난다 — 새 데몬 자동 복원 끝을 유계 대기한 뒤 한 번 · 상한 초과 = 「확인 못 함」 알림(조용한 성공 0).
     #[test]
     fn seatkeep_2r1_dead_dept_relaunch_goes_through_the_same_judgment() {
         let n = dept_relaunch_unconfirmed_note("행정부");
         // 조사 고르는 함수가 없다 → 이름 뒤 쌍점(조사 0 · master#6706603c 문구 결정 ①).
-        assert_eq!(n, "행정부: 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.");
+        assert_eq!(n, "행정부: 다시 켰지만 복원 결과를 아직 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
         let src = include_str!("main.rs");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
         let code = |b: &str| b.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
@@ -11029,6 +11039,16 @@ mod tests {
         let f = &prod[prod.find("async fn wait_auto_restore_settled_for(").unwrap()..];
         let f = &f[..f.find("\n}\n").unwrap()];
         assert!(f.contains("rpc_oneshot(&socket, \"org.status\"") && f.contains("tokio::time::timeout(left.min(per_try)"), "대상 소켓·시도 시한: {f}");
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_only_auto_dept_rotation_waits_for_boot() {
+        let rotate = wu_code(wu_seg("async fn rotate_dept_daemon("));
+        let (before, auto) = rotate.split_once("if !force {").unwrap();
+        assert!(!before.contains("boot_gate_refusal"));
+        let guard = auto.split_once("match dept_live_session_count(").unwrap().0;
+        assert!(guard.contains("if boot_gate_refusal().is_some() {"));
+        assert!(guard.contains(r#"return Err("boot_busy".into());"#));
     }
 
     #[test]

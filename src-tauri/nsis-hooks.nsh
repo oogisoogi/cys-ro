@@ -728,7 +728,7 @@ cys_txn_refuse:
   StrCmp $CysTxnOpenErr "5" 0 cys_txn_busy
   DetailPrint "cys: access denied opening the auto-update lock - quitting untouched (exit 6)"
   IfSilent cys_txn_quit 0
-  MessageBox MB_ICONINFORMATION "Windows denied access to the Jarvis update file.$\r$\nRight-click this installer and choose 'Run as administrator'.$\r$\nNothing was changed by this instance."
+  MessageBox MB_ICONINFORMATION "Access denied - wait a moment and try again.$\r$\nIf access is still denied, use the same Windows account (Right-click > 'Run as administrator').$\r$\nNothing was changed by this instance."
   Goto cys_txn_quit
 cys_txn_busy:
   DetailPrint "cys: auto-update transaction in progress - quitting untouched (exit 6)"

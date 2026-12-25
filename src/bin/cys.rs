@@ -17090,11 +17090,14 @@ fn load_agent_spec(agent: &str) -> Result<Value, String> {
     let agents_path = cys::pack::pack_dir().join("agents.json");
     // agents.json 은 user 소유(★W-B) — 손상돼도 치유가 자동 복구하지 않으므로 부재/파싱 실패를
     // 구분해 복구 경로를 정확히 안내한다(부재→init-pack 시드 / 손상→take-new 또는 삭제 후 재시드).
-    let raw = std::fs::read_to_string(&agents_path).map_err(|_| {
-        format!(
-            "agents.json not found at {} — run `cys init-pack` first",
-            agents_path.display()
-        )
+    // 있는데 못 읽는 것(권한 · 열린 파일 한도 · 글자 아님)은 부재가 아니다 — 다시 깔아도 안 낫는다. 까닭을 그대로 말한다.
+    let raw = std::fs::read_to_string(&agents_path).map_err(|e| {
+        let at = agents_path.display();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("agents.json not found at {at} — run `cys init-pack` first")
+        } else {
+            format!("agents.json 을 읽지 못했습니다({e}) — {at} 의 권한과 내용을 확인한 뒤 다시 해 주세요")
+        }
     })?;
     let agents: Value = serde_json::from_str(&raw).map_err(|e| {
         format!(
@@ -39218,6 +39221,27 @@ mod tests {
     /// **신규 어댑터**가 영영 안 보이는 게 대가다(schedule.json 의 ensure_builtin_jobs 등가물이
     /// agents.json 엔 없음). load_agent_spec 이 ①디스크 정의 우선(수정 보존) ②디스크에 없는
     /// 키만 임베드 폴백(신기능 즉시 사용) ③둘 다 없으면 거부 — 합집합을 박제한다.
+    #[test]
+    fn cysr_1128_unreadable_agents_json_is_not_called_missing() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = std::env::temp_dir().join(format!("cys-agentread-{}", std::process::id()));
+        std::fs::create_dir_all(&td).unwrap();
+        let _env = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &td);
+        let f = td.join("agents.json");
+        let none = load_agent_spec("claude").unwrap_err();
+        assert!(none.contains("agents.json not found at") && none.contains("cys init-pack"), "{none}");
+        std::fs::write(&f, b"\xff\xfe").unwrap();
+        let garbled = load_agent_spec("claude").unwrap_err();
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        let folder = load_agent_spec("claude").unwrap_err();
+        for e in [garbled, folder] {
+            assert!(e.contains("읽지 못했습니다(") && e.contains(&f.display().to_string()), "{e}");
+            assert!(!e.contains("not found") && !e.contains("init-pack"), "있는 파일을 다시 깔라고 했다: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn load_agent_spec_disk_wins_and_embed_fills_missing() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

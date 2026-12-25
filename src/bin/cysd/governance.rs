@@ -8777,7 +8777,10 @@ pub(crate) fn transcript_line_is_user_with(line: &str, needle: &str) -> bool {
     };
     // ★(codex 2R) **동일성**이다(부분 문자열 아님) — 프롬프트 경계(빈 입력줄)에서 붙인 본문이 그대로 제출되므로 제출 레코드의
     //   content 는 그 본문과 공백만 다르다. contains 면 B 가 A 의 접두부·인용일 때 A 의 늦은 레코드가 B 를 제출로 닫았다.
-    text.chars().filter(|c| !c.is_whitespace()).eq(needle.chars())
+    // ★1.1.28(TICKET=cysr-1128-fence-1226 ㉠) claude 는 한 붙여넣기의 줄바꿈이 셋 이상이거나 800자를 넘으면 그 글을 `<pasted_content id=…>` 로 감싸
+    //   기록한다 → 감싼 글은 **걷고** 견준다(걷어도 동일성이다). 종전에는 통째로 싼 여러 줄 글이 늘 「제출 안 됨」 으로 읽혀 이 거부권이 서지 못했다.
+    let same = |t: &str| t.chars().filter(|c| !c.is_whitespace()).eq(needle.chars());
+    same(&text) || (text.contains("<pasted_content id=") && same(&crate::cycle_guarantor::unwrap_pasted(&text)))
 }
 
 /// IO — 세션 기록의 `offset` 뒤에 그 본문의 user 레코드가 붙었는가. 파일이 없거나 짧아졌으면(교체·잘림) None(판정 불능).
@@ -34982,6 +34985,16 @@ mod tests {
         assert!(!m(r#"{"type":"assistant","message":{"content":"[QPS] 큐 배달 본문 머리 01 첫째 줄"}}"#, &needle));
         assert!(!m(r#"{"type":"user","message":{"content":"다른 글"}}"#, &needle));
         assert!(!m("{not json \"user\"", &needle));
+        // ★1.1.28 ㉠ claude 가 감싼 여러 줄 글(실 claude 2.1.358 의 기록 꼴 — 앞에 빈 줄 둘)도 그 글이다 · 걷은 뒤에도 동일성이라 다른 글 · 덧붙은 글은 아니다.
+        let rec = |c: &str| serde_json::json!({"type": "user", "message": {"content": c}}).to_string();
+        let body = "첫 줄 보고\n둘째 줄\n\n넷째 줄\n다섯째 줄";
+        let nw = crate::state::SubmitCheck::needle_of(body);
+        let wrapped = format!("\n\n<pasted_content id=\"d1e8\">\n{body}\n</pasted_content id=\"d1e8\">\n");
+        assert!(m(&rec(&wrapped), &nw), "감싼 제출 레코드를 제출 안 됨으로 읽었다");
+        assert!(!m(&rec(&format!("{wrapped}덧붙은 글")), &nw), "덧붙은 글은 동일성이 아니다");
+        assert!(!m(&rec(&wrapped.replace("다섯째", "여섯째")), &nw), "다른 글");
+        let quoting = "꼬리표 <pasted_content id=\"x\"> 를 말하는 글";
+        assert!(m(&rec(quoting), &crate::state::SubmitCheck::needle_of(quoting)), "꼬리표를 인용한 글은 그대로 견준다");
         assert!(!m(r#"{"type":"user","message":{"content":"x"}}"#, ""), "빈 열쇠는 일치가 아니다");
         // ★(codex 1R QPS-2) 머리 48자+ 가 같고 꼬리가 다른 두 배달 — 서로의 user 레코드는 증거가 아니다.
         let head = "[queue digest from surface:62 · 3건] 쇼츠 업로드 초안 보고 머리 공통 부분 ".repeat(2);

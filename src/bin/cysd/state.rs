@@ -3265,7 +3265,6 @@ impl Surface {
         self.conversation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// ★(0.14.52 · S-a) The proof an agent write to this seat uses now (pass-through until bound).
     /// ★1.1.28(TICKET=cysr-flaky-1226) 데몬이 만든 **본문+Return 작업**(큐 배달 · 채널 · 예약 · 결재 · 부트 알림)을 writer 에 넘긴다 — 넘기는 순간
     /// 제출 인계 표식을 올리고 그 작업이 끝날 때(정산 · 정확히 한 번) 내린다. 종전에는 writer 가 첫 바이트를 쓸 때에야 「진행 중」 이 되어, 넘긴 뒤
     /// 첫 바이트 전(원장 fsync 동안)에 들어온 직접 본문이 분리 보류를 지나 그 Return 바로 뒤에 섰다(실측 33판 중 27판이 80ms 아래).
@@ -3283,6 +3282,7 @@ impl Surface {
         job
     }
 
+    /// ★(0.14.52 · S-a) The proof an agent write to this seat uses now (pass-through until bound).
     pub fn agent_proof(&self) -> Arc<dyn crate::agent_write::Proof> {
         self.receiver_proof
             .lock()

@@ -9938,9 +9938,14 @@ async function purgeDept(ws: Workspace) {
     // ★D2b(purge-safety 2026-07-16): 실패는 8초 자동소멸 toast가 아니라 sticky — 실사고에서 사용자가
     // 실패 사실 자체를 인지하지 못했다("눌러도 무반응"). 재시도 진입 시 이전 실패는 갱신/해소된다.
     const failId = `purge-fail-${socket}`;
+    let alreadyGone = false;
     try {
       const target = { socket, ...(expectGen ? { expectGen } : {}), ...("gen" in info && IS_WINDOWS ? { expectName: nm } : {}) };
-      await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target);
+      await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target).catch(async (e) => {
+        // 팩은 남은 폴더까지 없을 때만 이 말을 한다. 목록에도 없으면 지울 것이 없으므로 탭만 닫는다(윈도우는 이름의 철자가 달라 못 찾았을 수 있어 뺀다).
+        if (!String(e).includes("[destroy] 등록된 부서 없음") || IS_WINDOWS || await currentDept().catch(() => true)) throw e;
+        alreadyGone = true;
+      });
     } catch (e) {
       // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
       if (expectGen && String(e).includes("[destroy] purge_remainder")) { ws.deptGen = expectGen; ws.purgeRemainder = true; saveLayout(); }
@@ -9970,7 +9975,8 @@ async function purgeDept(ws: Workspace) {
       return;
     }
     dismissToast(failId);
-    toast("watchdog", "부서 완전 삭제 완료", `${nm} — 대화기억은 격리 보관(복구 가능)·재시작 부활 차단.`);
+    if (alreadyGone) toast("watchdog", "이미 삭제된 부서입니다", `${nm} 부서는 이미 닫혀 있고 남은 자료도 없어 탭만 닫았습니다.`);
+    else toast("watchdog", "부서 완전 삭제 완료", `${nm} — 대화기억은 격리 보관(복구 가능)·재시작 부활 차단.`);
     // Purge itself confirmed removal. No close RPC to the already stopped daemon.
     for (const sid of collectSids(ws.tree)) {
       detachPane(sid, socket);

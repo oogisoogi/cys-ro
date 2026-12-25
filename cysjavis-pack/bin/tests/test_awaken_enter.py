@@ -240,6 +240,7 @@ def run_cases(mod, verbose=True):
         prev_acct = os.environ.get("CYS_ACCOUNT_DIR")
         os.environ["CLAUDE_CONFIG_DIR"] = cfg_n
         os.environ["CYS_ACCOUNT_DIR"] = cfg_n
+        prev_sock = os.environ.pop("CYS_SOCKET", None)  # 좌석 안에서 돌려도 본부의 기록을 찾는 자리로 고정
         prev_runner, prev_sleep = mod.default_runner, mod._sleep
         try:
             mod._sleep = nosleep
@@ -279,7 +280,7 @@ def run_cases(mod, verbose=True):
                 "rc=%s calls=%s" % (rc3, n3.calls))
         finally:
             mod.default_runner, mod._sleep = prev_runner, prev_sleep
-            for k, v in (("CLAUDE_CONFIG_DIR", prev_cfg), ("CYS_ACCOUNT_DIR", prev_acct)):
+            for k, v in (("CLAUDE_CONFIG_DIR", prev_cfg), ("CYS_ACCOUNT_DIR", prev_acct), ("CYS_SOCKET", prev_sock)):
                 if v is None:
                     os.environ.pop(k, None)
                 else:
@@ -375,7 +376,7 @@ MUTANTS = [
     ("M1 시각 필터 제거(지난 세션을 각성으로)", "if t is None or t >= rec_floor:", "if True:"),
     ("M10 윈도 경로 정규화 제거", "if _norm(c) in norms:", "if c in variants:"),
     ("M11 nudge 같은 pid 검사 제거", 'and st.get("pid") == row["pid"]', ""),
-    ("M12 nudge 기록 없음 가드 제거", 'if not st or st.get("since") is None:', "if False:"),
+    ("M12 nudge 기록 없음 가드 제거", 'if not matches:', "if False:"),
     ("M13 레코드 시각에 여유 재도입(재시작 틈)", "if t is None or t >= rec_floor:",
      "if t is None or t >= since - SINCE_SLACK_S:"),
     ("M2 이미 각성이어도 Return", 'if m["user"] == 0 and may_return:', "if may_return:"),

@@ -8941,7 +8941,8 @@ async function rotateMainResult(force: boolean, skipDrain: boolean) {
   const r = await invoke("rotate_daemon", { force, skipDrain }) as Record<string, unknown> | null;
   const same = r?.kept === true || (typeof r?.old_pid === "number" && r.old_pid > 0 && r.old_pid === r.daemon_pid);
   const skew = typeof r?.version === "string" && r.version && typeof r.app_version === "string" && r.app_version && r.version !== r.app_version;
-  const engineNote = same ? "본부 엔진이 그대로입니다. 잠시 뒤 ↻ 재시작을 다시 눌러 주세요."
+  const engineNote = r?.answered === false ? "본부 엔진의 응답을 아직 확인하지 못했습니다. 몇 분 뒤에도 창이 돌아오지 않으면 ↻ 재시작을 다시 눌러 주세요."
+    : same ? "본부 엔진이 그대로입니다. 잠시 뒤 ↻ 재시작을 다시 눌러 주세요."
     : skew ? "본부 엔진과 앱의 판이 다릅니다. 잠시 뒤 ↻ 재시작을 다시 눌러 주세요." : "";
   const packNote = typeof r?.pack_note === "string" ? r.pack_note : "";
   if (!packNote) dismissToast("pack-apply"); // 이번에 반영됐으면 앱을 켤 때 뜬 실패 안내를 거둔다

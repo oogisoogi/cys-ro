@@ -9304,6 +9304,7 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
         }
     }
     Ok(json!({
+        "answered": after.is_object(),
         "old_pid": old_pid, "daemon_pid": after["daemon_pid"],
         // 정지 앞의 물음에 답이 없어 번호를 못 쟀어도, 지금 답한 엔진이 이 교대보다 먼저 켜졌으면 그대로인 것이다.
         "kept": after["started_at"].as_f64().is_some_and(|at| at < began),
@@ -11052,6 +11053,14 @@ mod tests {
         for field in [r#""old_pid": old_pid"#, r#""daemon_pid": after["daemon_pid"]"#, r#""kept": after["started_at"].as_f64().is_some_and(|at| at < began)"#, r#""version": after["version"]"#, r#""app_version": app_version()"#] {
             assert!(rotate[after..].contains(field), "{field}");
         }
+    }
+
+    #[test]
+    fn cx_cysr_fix_v1_1225_rotation_answer() {
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let after = rotate.split_once("identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE)").unwrap().1;
+        assert!(after.contains(".await.unwrap_or(Value::Null)"));
+        assert!(after.contains(r#""answered": after.is_object()"#));
     }
 
     #[test]

@@ -4271,6 +4271,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     reclaim_zero = {}  # 이번 회차 Return 없이 회수 거절된 역할 → 빈 좌석
     reclaim_last = set()  # 마지막 회차에 회수가 거절된 역할(기동 줄을 쳤는지와 무관)
     held_notes = {}    # 이번 실행의 조치만 알린다(옛 저널의 보류 사유 제외).
+    fresh_started = set()
     forced_lines = {}  # 다른 역할의 묶음 복원에서 본 force_fresh 역할의 마지막 판정
 
     def _unknown_agent(role, rows):
@@ -4540,6 +4541,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     skip_held = [r for r in skip_held if r not in session_lease_held and r not in agent_unknown]
     # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)
     need = exhausted + [r for r in need if r not in exhausted]
+    more_notes = {}  # 안내만 추가한다. 발주 횟수를 되돌리는 대상은 그대로 둔다.
     for _r in skip_held:
         j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_launch_rounds_exhausted"
         _msg = "복원 보류 — 기동 0 회차(건너뜀·주입 0) %d회 · 새 대화로 내리지 않음" % (SPAWN_RETRIES + 1)
@@ -4547,6 +4549,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             _msg = ("복원 보류 — 빈 좌석 회수 거절(미배달 큐 보존). 창에 남은 글을 확인해 보관하세요. "
                     "다른 계정이나 폴더가 열려 있다면 원래 계정·폴더에서 기존 대화를 직접 재개하세요.")
             held_notes[_r] = _msg
+        else:
+            more_notes[_r] = "창에 남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요."
+            _msg += " · " + more_notes[_r]
         mark_stage(j, _r, "spawn", False, _msg)
         jevent(j, _r, "spawn", "no_launch_rounds", "건너뜀 상한 — 독약 강등 보류(codex 1R MINOR 6)")
         log("★B2 ⓓ %s: 건너뜀 상한(%d회) → 새 대화 강등 안 함(복원 보류)" % (_r, SPAWN_RETRIES + 1))
@@ -4563,8 +4568,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     _no_intact = [r for r in need if r in kind_seen and intact_tries.get(r, 0) == 0]
     for _r in _no_intact:
         j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_intact_resume_attempt"
+        more_notes[_r] = "원래 계정과 폴더를 확인하고 기존 대화를 직접 재개하세요."
         mark_stage(j, _r, "spawn", False,
-                   "복원 보류 — 원래 대화로 기동 줄이 온전히 들어간 시도 0회(건너뜀·훼손뿐) · 새 대화로 내리지 않음")
+                   "복원 보류 — 원래 대화로 기동 줄이 온전히 들어간 시도 0회(건너뜀·훼손뿐) · 새 대화로 내리지 않음 · " + more_notes[_r])
         jevent(j, _r, "spawn", "no_intact_attempt",
                "독약 강등 보류 — 원래 대화 시도가 실제로 0회(B2 ⓔ · 윈 12-17 좌석 13)")
         log("★B2 ⓔ %s: 원래 대화로 온전한 시도 0회 → 새 대화 강등 안 함(복원 보류)" % _r)
@@ -4588,7 +4594,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 keep.append(_r)
                 continue
             j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = _why
-            mark_stage(j, _r, "spawn", False, "복원 보류(계정 프로필 거부: %s) — 기본 계정 fresh 기동 안 함 · 사람 단계" % _why)
+            more_notes[_r] = "원래 계정 폴더와 접근 권한을 확인하고 원래 프로그램을 직접 실행해 등록하세요."
+            mark_stage(j, _r, "spawn", False, "복원 보류(계정 프로필 거부: %s) — " % _why + more_notes[_r])
             jevent(j, _r, "spawn", "profile_held",
                    "복원 보류 — 계정 프로필 거부(%s) · cys restore 와 같은 규칙으로 기본 계정 fresh 대체 안 함(사람 단계)" % _why)
             log("★dbg-119 ① %s: 계정 프로필 거부(%s) → 복원 보류(fresh 대체 안 함)" % (_r, _why))
@@ -4619,6 +4626,10 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     # 기동하지 않은 보류만 되돌린다. 앞 회차에서 실제로 기동했다면 이후 보류돼도 발주 1회다.
     for _r in (held_notes.keys() | set(skip_held)) - launched - launch_unknown:
         _undo_spawn_order(_r)
+    held_notes.update(more_notes)
+    for _r, _msg in more_notes.items():
+        if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+            mark_stage(j, _r, "ready", False, _msg)
     if need and POISON_FRESH_FALLBACK:
         fresh_still = []
         # ★R4-3 빈 좌석 재사용(prod): fresh 대상 역할이 **빈 좌석**(role 보유·exited=false·seat=empty)을 이미
@@ -4638,11 +4649,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                          if not s["exited"] and s.get("seat") == "empty" and s.get("surface")]
                 if _refs:
                     _empties[_r] = _refs
-            if _empties:
+            # 빈 좌석이 없어도 계정이 다른 역할은 이 길로 먼저 간다 — cys restore 는 저장된 계정으로 새 창을 열고, launch-agent 는 못 한다.
+            _carry = {_r for _r in need if _launch_changes_account(entries.get(_r) or {})} | set(_empties)
+            if _carry:
                 need = _drop_tombstoned(need, "빈 좌석 재사용")
                 _empties = {_r: _v for _r, _v in _empties.items() if _r in need}
-            if _empties and not _batch_held:
-                _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _empties,
+                _carry &= set(need)
+            if _carry and not _batch_held:
+                _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _carry,
                                                 cwd=restore_cwd, units=len(need))
                 reclaim_last.update(_res.get("reclaim_refused", ()))  # 앞 회차의 거절도 보존한다
                 jevent(j, "*", "spawn", "in_seat_attempt",
@@ -4667,13 +4681,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                             if _ref in _refs or _ref not in _before.get(_r, set()):
                                 seat_adopt[_r] = (_ref, _ref in _refs)
                                 break
-                    if all(_r in seat_adopt for _r in _empties):
+                    if all(_r in seat_adopt for _r in _carry):
                         break
-            # 회수가 거절된(남은 글 등) 다른 계정의 창 — 닫으면 그 글이 역할 이름을 따라 기본 계정의 새 창으로 간다. 창과 글을 그대로 둔다.
-            _kept = [_r for _r in _empties if _r in reclaim_last and not seat_adopt.get(_r)
+            # 원래 계정으로 못 앉힌 창 — 닫으면 남은 글이 역할 이름을 따라 기본 계정의 새 창으로 간다. 창과 글을 그대로 둔다.
+            _kept = [_r for _r in _empties if not seat_adopt.get(_r)
                      and _launch_changes_account(entries.get(_r) or {})]
             for _r in _kept:
-                _hold_other_account(_r, "창에 남은 글이 있거나 사용 중이라 닫지 않았고,")
+                _hold_other_account(_r, "창에 남은 글이 있거나 사용 중이라 닫지 않았고," if _r in reclaim_last
+                                    else "원래 계정으로 다시 띄우지 못해 창을 그대로 두었고,")
                 del _empties[_r]
             need = [r for r in need if r not in _kept]
             if _empties:
@@ -4726,6 +4741,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 ref = seat_adopt[role][0]
                 msg = ("★R4-3 좌석 내 재연결(cys restore --no-resume · %s) → %s"
                        % ("빈 좌석 재사용" if seat_adopt[role][1] else "cys restore 가 연 좌석 채택", ref))
+            elif _launch_changes_account(entries.get(role) or {}):
+                _hold_other_account(role, "원래 계정으로 다시 띄우지 못했고,")
+                if stage_done(j, role, "ready"):
+                    mark_stage(j, role, "ready", False, held_notes[role])
+                if role not in launched and role not in launch_unknown:
+                    _undo_spawn_order(role)
+                continue
             else:
                 agent = entries.get(role, {}).get("agent", "claude")
                 # ★P2(1R#2 개정): 저장 cwd 가 **홈(=말해 주지 않은 값)이면 master 기준값이
@@ -4735,6 +4757,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 # ★좌석별 폴더(TICKET=cys-seat-folders · 2026-09-15): master 기준값으로 뜨게 된 자식은
                 #   그 아래 자기 좌석 폴더로 옮긴다(판정·준비 = seat_fresh_cwd · 시험 핀).
                 fresh_cwd = seat_fresh_cwd(role, fresh_cwd, master_cwd, log_fn=log)
+                before, known = _live_role_surfaces_checked(socket)
+                prior = {s.get("surface") for seats in before.values() for s in seats}
+                prior.update(_before.get(role, ()))  # 직전 조회가 빈 목록으로 돌아와도 옛 창은 빼 둔다.
                 fresh_at = time.time()
                 res = spawn_fresh_production(socket, role, agent, cwd=fresh_cwd)
                 if res.get("rc") == AGY_POLICY_RC:   # ★agy 좌석 문 — 오라클이 못 가른 정책 좌석(codex 1R major): 실패 아님
@@ -4745,12 +4770,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 expected = res.get("surface")
                 if expected:
                     alive = [s for s in alive if s["surface"] == expected]
+                elif res.get("rc") or "surface" in res:  # launch-agent 결과에는 번호를 못 받아도 surface 칸이 있다.
+                    alive = [s for s in alive if known and s["surface"] not in prior]
                 ref = alive[0]["surface"] if alive else None
                 msg = "cys launch-agent(fresh·rc=%s) → %s" % (res["rc"], ref or res["out"])
                 note = fresh_awaken(socket, role, ref, fresh_cwd, fresh_at, alive[0].get("pid"),
                                     log_fn=log, check_seat=bool(expected)) if ref else None
-                if expected and note is None:
-                    why = "%s 새 창(%s)을 확인하지 못해 입력을 멈췄습니다. 창을 확인하고 다시 복원해 주세요." % (role, expected)
+                if note is None and (expected or stage_done(j, role, "ready")):
+                    why = "%s 새 창(%s)을 확인하지 못해 입력을 멈췄습니다. 창을 확인하고 다시 복원해 주세요." % (role, expected or "번호 미상")
                     for stage in STAGES:
                         mark_stage(j, role, stage, False, why)
                     j["roles"][role].pop("surface", None)
@@ -4776,6 +4803,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.
                 rr["fresh_reason"] = "poison"
+                if isinstance(exp, str) and exp.strip() and fresh_pre.get(role, ("",))[0] != "no_session_file":
+                    fresh_started.add(role)
                 if role in miss_why:
                     rr["poison_why"] = miss_why[role][:600]  # ★(1.1.18 · cysr-1118u-debug) 강등 까닭(마지막 부활 미달 사유 · 관측 전용)
                 else:
@@ -5070,9 +5099,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     # ★F-1(0.14.31): fresh 역할별 사유 공개 — 독약 강등과 보존 대상 부재를 따로 설명한다.
     poison_roles = fresh_fallback_roles
     if poison_roles:
-        if not stub and (switched := [r for r in poison_roles if r in forced_fresh and r in role_surface and (entries.get(r) or {}).get("session_id")]):
+        if not stub and (switched := [r for r in poison_roles if r in fresh_started]):
             _emit_evt("run.failed", spool=True, agent="phoenix", task="이전 대화 이어받기",
                       summary="%s 창은 이전 대화를 잇지 못해 새 대화로 시작했습니다." % ", ".join(switched))
+            if os.environ.get("PHOENIX_NOTICE_RUN"):
+                rows = [(r, int(m[1])) for r in switched if (m := re.fullmatch(r"surface:([0-9]{1,20})", str(role_surface[r])))]
+                j["feed_fresh"] = (os.environ["PHOENIX_NOTICE_RUN"], rows)
+                try:
+                    _atomic_write_json(journal_path(socket, ticket), j, retry=False)
+                except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
         honesty += (" ★fresh 강등 역할=%s: 원 세션이 독약(resume 불가)이라 무 resume 로 새 세션을 기동하고 "
                     "디렉티브/원장을 재주입했다(세션 보존 실패를 정직히 밝힘 — roster 는 부활 완료). "
                     "독약 세션이 무한 재시도로 roster 를 막지 않게 유한 강등했다(§15·DRILL_LIVE_4)." % poison_roles)

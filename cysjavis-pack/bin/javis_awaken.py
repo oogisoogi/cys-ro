@@ -300,7 +300,7 @@ def _write_state(result, socket=None):
         # 유일 임시파일(mkstemp) + os.replace — 고정 이름 임시파일은 동시 기록 둘이 서로를 부순다(H-CONC-3).
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".awaken-", suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(result, f, ensure_ascii=False, indent=1)
+            json.dump(dict(result, socket=socket or None), f, ensure_ascii=False, indent=1)
             f.write("\n")
         os.replace(tmp, path)
         return path
@@ -317,7 +317,9 @@ def _write_state(result, socket=None):
 def read_state(role, socket=None):
     try:
         with open(state_path(role, socket), encoding="utf-8") as f:
-            return json.load(f)
+            row = json.load(f)
+            if isinstance(row, dict) and row.get("role") == role and row.get("socket", socket) == socket:
+                return row
     except (OSError, ValueError):
         return None
 
@@ -383,11 +385,19 @@ def _lane_of(path):
     return stem.rsplit("__", 1)[0] if "__" in stem else "?"
 
 
+def _lane_sockets():
+    # 기본 소켓과 옛 base 기록은 본부에서만 함께 찾는다. 부서는 정확한 키만 본다.
+    home = os.path.expanduser("~")
+    default = r"\\.\pipe\cys" if os.name == "nt" else os.path.join(home, ".local/state/cys/cys.sock")
+    here = os.environ.get("CYS_SOCKET") or default
+    return [here, None] if here == default else [here]
+
+
 def cmd_status(a):
     """★D13(1.1.8 · 윈 실측): 종전 출력은 **어느 레인(데몬)의 기록인지** 없이 좌석 번호만 내서, 본부 pane 에서 부른
     결과(master surface:2 · cso 3 · worker 5)가 본부 번호(103~105)와도 부서 번호(9~11)와도 달라 귀속을 판정할 수 없었다
     (좌석 번호는 데몬마다 별개 · 기록은 레인별 파일로 남아 지난 세대도 섞인다). 이제 줄마다 레인을 싣고, 호출 좌석의
-    레인(CYS_SOCKET · 없으면 base)과 같은 줄에 표지를 붙인다. JSON 은 각 행에 `lane`·`this_lane` 을 더한다(가산)."""
+    레인(CYS_SOCKET · 없으면 본부와 옛 base)과 같은 줄에 표지를 붙인다. JSON 은 각 행에 `lane`·`this_lane` 을 더한다(가산)."""
     d = _state_dir()
     here = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s" % (os.environ.get("CYS_SOCKET") or "base"))
     rows = []
@@ -399,7 +409,9 @@ def cmd_status(a):
             continue
         if isinstance(r, dict):
             lane = _lane_of(p)
-            r = dict(r, lane=lane, this_lane=(here.endswith(lane) or lane.endswith(here)))
+            mine = any(p == state_path(r.get("role"), sock) and r.get("socket", sock) == sock
+                       for sock in _lane_sockets())
+            r = dict(r, lane=lane, this_lane=mine)
             rows.append(r)
     if a.role:
         rows = [r for r in rows if r.get("role") == a.role]
@@ -416,26 +428,32 @@ def cmd_status(a):
 def cmd_nudge(a):
     """master 경로 — 기록된 unconfirmed 좌석이 **같은 pid 로** 살아 있을 때만 Return 루프를 다시 돈다.
     기록이 없거나 pid 가 갈렸으면 측정만 한다(이전 대화가 있을 수 있는 세션에 Return 금지)."""
-    runner = default_runner(a.socket)
-    st = read_state(a.role, a.socket)
-    if not st or st.get("since") is None:
+    sockets = [a.socket] if a.socket else _lane_sockets()
+    matches = [(sock, st) for sock in sockets if (st := read_state(a.role, sock))]
+    matches = [m for m in matches if m[1].get("since") is not None]
+    if not matches:
         # 기록이 없으면 「언제 이후」를 모른다 — 0 부터 재면 지난 세션이 각성으로 읽힌다(agy 1R #5).
-        print("[awaken] %s 각성 기록 없음 — 판정 불가(스폰 경로가 기록한 좌석만 nudge 한다)" % a.role)
+        print("[awaken] %s 각성 기록 없음 — 해당 창에서 각성 글이 입력란에 남았는지 확인하세요." % a.role)
         return 2
+    runner = default_runner(sockets[0])
     row = surface_row(runner, role=a.role)
     if row is None:
-        print("[awaken] %s 좌석을 cys list 에서 찾지 못함%s" % (
-            a.role, " — 부서 데몬이 꺼졌을 수 있다(깨우지 않는다 · 켜려면 부서를 먼저 켠다)" if a.socket else ""))
+        print("[awaken] %s 좌석을 cys list 에서 찾지 못함 — 데몬이 꺼졌을 수 있으니 해당 창이 열려 있는지 확인하세요." % a.role)
         return 2
+    # 본부의 두 기록(기본 소켓 · 옛 base)이 다 있으면 지금 창과 맞는 것 — 없으면 소켓이 적힌 것(앞자리)으로 재기만 한다.
+    is_same = lambda st: bool(row["pid"]) and st.get("surface") == row["surface"] and st.get("pid") == row["pid"]
+    socket, st = next((m for m in matches if is_same(m[1])), matches[0])
     since = st["since"]
     cwd = row.get("cwd") or st.get("cwd")
     if not cwd:
         print("[awaken] %s 좌석 cwd 해석 불가" % a.role)
         return 2
-    same = st.get("surface") == row["surface"] and st.get("pid") == row["pid"]
+    same = is_same(st)
     may_return = same and st.get("awaken") == AWAKEN_UNCONFIRMED
     res = ensure_awake(a.role, row["surface"], cwd, since, runner,
-                       pid=row["pid"], may_return=may_return, socket=a.socket, report=False)
+                       pid=row["pid"], may_return=may_return, socket=socket, report=False)
+    if not same and not a.json and res["awaken"] == AWAKEN_UNCONFIRMED:
+        print("[awaken] 같은 창인지 확인하지 못했습니다. 해당 창에서 각성 글이 입력란에 남았는지 확인하세요.")
     print(json.dumps(res, ensure_ascii=False) if a.json else "[awaken] %s %s" % (a.role, describe(res)))
     return 0 if res["awaken"] == AWAKEN_CONFIRMED else 1
 

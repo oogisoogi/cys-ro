@@ -103,7 +103,7 @@ def scenario_axes(m, root, sink=None):
     seats1 = {"master": [{"surface": "surface:1", "pid": None, "exited": False, "agent_alive": None, "seat": "occupied"}]}
     calls = []
     stub_world(m, root, roster1, seats1, {"surface:1": 664}, calls)
-    m.spawn_fresh_production = lambda s, role, agent, cwd=None: {"rc": 1, "out": "stub-fail"}  # 1사이클 fresh 는 실패시켜 force_fresh 를 남긴다
+    m.spawn_fresh_production = lambda s, role, agent, cwd=None: {"rc": 0, "out": "stub"}  # 1사이클 fresh 도 죽은 것으로 읽혀 force_fresh 를 남긴다(기동 실패면 옛 창을 새 창으로 여기지 않는다 · cx-cysr-fix-v1)
     m.run_restore(sock, ticket="o1", stub=False, no_breaker=True, print_result=False)
     j = m.load_journal(sock, "o1")
     forced = (j["roles"].get("master") or {}).get("force_fresh") is True

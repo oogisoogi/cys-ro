@@ -4024,7 +4024,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             return None
 
     def _clear_force(rr):
-        for key in ("force_fresh", "force_fresh_seen", "force_fresh_at"):
+        for key in ("force_fresh", "force_fresh_seen", "force_fresh_at", "force_adopted"):
             rr.pop(key, None)
 
     # 살아 있는 역할은 need 에 들어오지 않는다. 세대 교체만으로는 실패 증거를 버리지 않는다.
@@ -4355,7 +4355,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             # ★리뷰 R3(codex major): 재고는 **claude 역할 전부**에 찍는다(예상이 False 라도). 실제 기동 모드는
             #   스폰 **뒤**에 CLI 관측 줄로 들어오는데, 그때는 스폰 전 재고를 찍을 수 없기 때문이다(codex 지적).
             #   비용은 역할당 `os.listdir` 1회이고, 재고는 fresh 로 확정된 역할의 저널에만 실린다.
-            for role in need:
+            for role in need + forced_fresh:
                 if role in fresh_pre:
                     continue
                 e = entries.get(role, {})
@@ -4426,7 +4426,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             live2 = live_role_surfaces(socket)
             for _w in range(4):
                 if all(any(_revived_seat(s) and (r not in _retry_seats or s.get("surface") == _retry_seats[r])
-                           for s in live2.get(r, [])) for r in need if r not in _failed_now or r in _retry_seats):
+                           for s in live2.get(r, [])) for r in need + [f for f in forced_fresh if f in launched]
+                       if r not in _failed_now or r in _retry_seats):
                     break
                 time.sleep(SPAWN_SETTLE)
                 live2 = live_role_surfaces(socket)
@@ -4439,6 +4440,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             #   운영 `cys restore` 는 역할 필터 없이 돌아 그 역할이 다른 역할의 뒤 회차에서 살아날 수 있다. 살아나면 아래 정상 채택(임대 판정·
             #   resume 모드·fresh 증거 그대로)으로 들어가고, 임대 보류도 같은 갈래가 적는다(따로 덧댄 「늦은 부활」 블록 없음).
             _observe_only = [r for r in exhausted + skip_held if r not in need]
+            # 「새 대화로」 표식이 있는 역할도 위 `cys restore` 가 원래 대화로 살릴 수 있다. 살았으면 채택한다 — 새 대화를 또 띄우면 창이 하나 더 생기거나
+            #   산 창이 역할을 빼앗긴다. 이 표식은 데몬이 죽은 자리를 살았다고 본 자리에 남으므로 ps 축도 보고, 한 번 채택했는데 또 죽은 대화는 종전대로 새 대화로 보낸다.
+            for _r in forced_fresh:
+                _seats = [s for s in live2.get(_r, []) if _revived_seat(s)]
+                _sid = entries.get(_r, {}).get("session_id")
+                if (_seats and _r not in _failed_now and _r not in session_lease_held and j["roles"][_r].get("force_adopted") != [_sid]
+                        and all(surface_agent_verdict(socket, s["surface"], entries.get(_r, {}).get("agent", "claude")) != "dead" for s in _seats)):
+                    _observe_only.append(_r)
             for role in need + _observe_only:
                 _obs = role in _observe_only
                 # ★skt1(독립 검증 V2): 「작성자 살아 있음」(92) 인데 그 역할 좌석이 이미 섰다 = 겹친 다른 복원 경로(콜드부트 사이드카 등)가
@@ -4492,6 +4501,10 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     if _obs:  # 소진·상한 뒤 다른 역할 회차에서 살아나 정상 채택됨
                         exhausted = [x for x in exhausted if x != role]
                         skip_held = [x for x in skip_held if x != role]
+                        if role in forced_fresh:
+                            forced_fresh = [x for x in forced_fresh if x != role]
+                            _clear_force(j["roles"][role])
+                            j["roles"][role]["force_adopted"] = [entries.get(role, {}).get("session_id")]
                         jevent(j, role, "spawn", "late_revival", "소진·상한 뒤 부활 — 정상 채택(새 대화 강등 없음 · codex A-1R MAJOR 2)")
                         log("★늦은 부활 %s: %s — 정상 채택" % (role, ref))
                 elif _unknown_agent(role, _lines.get(role, [])):

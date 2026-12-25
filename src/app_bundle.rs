@@ -114,7 +114,7 @@ impl BundleDefect {
                 format!("Contents/MacOS/{n} 에 실행 권한이 없습니다")
             }
             BundleDefect::ResourceMissing(r) => format!("필수 구성요소 Contents/{r} 이 없습니다"),
-            BundleDefect::SealBroken(s) => format!("코드서명 봉인이 깨졌습니다: {s}"),
+            BundleDefect::SealBroken(s) => format!("앱 서명이 맞지 않습니다: {s}"),
         }
     }
 }
@@ -311,7 +311,7 @@ fn codesign_failure(bundle: &Path) -> Option<String> {
     })
 }
 
-/// 사용자가 그대로 따라 할 수 있는 복구 절차(반쪽 번들 = 구조 결손 전용 SOT).
+/// 사용자가 그대로 따라 할 수 있는 복구 절차(파일 손상과 서명 오류 공통).
 ///
 /// ★왜 "번들 안의 파일만 다시 채워 넣기"를 안내하지 않는가 — 두 이유 모두 실측이다:
 /// ① `/Applications` 안 앱 번들에 개별 파일을 쓰는 행위는 App Management(TCC) 보호에 막힌다
@@ -322,15 +322,23 @@ fn codesign_failure(bundle: &Path) -> Option<String> {
 /// ★왜 "기존 앱을 먼저 휴지통으로"가 1급 단계인가: Finder 드래그의 '바꾸기'는 기존 번들 **위에**
 /// 쓰는 경로라 보호에 막힌 파일만 남는 반쪽 번들을 다시 만들 수 있다. 사용자가 같은 사고를
 /// 재생산하지 않게 하는 것이 이 문구의 목적이다.
-pub const RECOVERY_STEPS: &str = "복구 절차(순서대로):\n\
-     1) 실행 중인 cys 를 완전히 종료합니다.\n\
-     2) 최신 설치파일(DMG)을 내려받아 엽니다 — www.cysinsight.com\n\
-     3) 응용 프로그램 폴더의 **기존 cys.app 을 먼저 휴지통으로 옮깁니다**.\n\
-     \u{2003}   덮어쓰기('바꾸기')는 하지 마세요 — 일부 파일만 교체돼 같은 고장이 되풀이됩니다.\n\
-     4) DMG 안의 cys.app 을 응용 프로그램(Applications) 폴더로 드래그합니다.\n\
-     5) 응용 프로그램 폴더의 cys.app 을 엽니다.\n\
-     그래도 열리지 않으면 터미널에서 `xattr -d com.apple.quarantine /Applications/cys.app` 를 한 번 실행한 뒤 다시 여세요.\n\
-     설정·대화기록(~/.cys)은 앱 번들 밖에 있어 재설치로 지워지지 않습니다.";
+fn recovery_steps() -> String {
+    format!(
+        "재설치 방법\n\
+         1) cysr 앱을 완전히 종료해 주세요.\n\
+         2) 응용 프로그램 폴더에서 cysr.app을 휴지통으로 옮겨 주세요.\n\
+         옛 이름인 cys.app이 있으면 그것도 휴지통으로 옮겨 주세요.\n\
+         덮어쓰기는 하지 마세요. 일부 파일만 바뀌면 같은 문제가 생길 수 있습니다.\n\
+         3) 인터넷 주소창에서 {} 을 열어 주세요.\n\
+         거기 있는 Mac용 설치 한 줄을 복사해 주세요.\n\
+         command 키와 스페이스를 함께 누르고 터미널 이라고 쳐서 새 창을 열어 주세요(cysr 창이 아닙니다).\n\
+         새 창에 붙여 넣고 Return 키를 눌러 주세요.\n\
+         4) 설치가 끝나면 응용 프로그램 폴더에서 cysr.app을 다시 열어 주세요.\n\
+         그래도 열리지 않으면 터미널에서 `xattr -d com.apple.quarantine /Applications/cysr.app` 를 한 번 실행한 뒤 다시 여세요.\n\
+         설정과 대화 기록(~/.cys)은 지워지지 않습니다.",
+        crate::INSTALL_GUIDE_URL
+    )
+}
 
 /// 손상 안내 문구(순수 함수 — 테스트 대상). 원인 파일까지 이름으로 말하고, 복구 절차를 붙인다.
 pub fn damaged_bundle_guidance(bundle: &Path, defects: &[BundleDefect]) -> String {
@@ -357,12 +365,12 @@ pub fn damaged_bundle_guidance_with_previous(
         //   있어서 그 한 줄은 실패한다(또는 엉뚱한 하위 경로로 들어간다). 실제로 통하는 순서를 준다.
         //   어느 단계도 삭제가 아니다 — 사용자가 스스로 앱을 지우게 만드는 안내를 두지 않는다.
         Some(prev) => format!(
-            "★교체 직전의 정상 번들이 아직 남아 있습니다(사라지지 않았습니다):\n\
+            "교체 전의 앱이 여기에 남아 있습니다.\n\
              \u{2003}{}\n\
-             가장 빠른 복구는 이것을 제자리로 되돌리는 것입니다. 터미널에서 순서대로:\n\
+             이전 앱을 되돌리려면 터미널에서 다음 두 줄을 차례로 실행해 주세요.\n\
              \u{2003}1) mv '{}' '{}.damaged'\n\
              \u{2003}2) mv '{}' '{}'\n\
-             (이 번들을 지우지 마세요. 되돌린 뒤에도 열리지 않으면 아래 재설치 절차를 따르세요.)\n\n",
+             (이전 앱을 지우지 마세요. 되돌린 뒤에도 열리지 않으면 아래 재설치 절차를 따르세요.)\n\n",
             prev.display(),
             bundle.display(),
             bundle.display(),
@@ -372,15 +380,14 @@ pub fn damaged_bundle_guidance_with_previous(
         None => String::new(),
     };
     format!(
-        "cys 설치본이 온전하지 않습니다 — 설치 도중 일부 파일만 교체된 '반쪽 설치' 상태입니다.\n\
-         위치: {}\n\
-         빠지거나 깨진 구성요소:\n{}\n\n\
-         이 상태에서는 macOS 가 \"손상되었기 때문에 열 수 없습니다\"로 앱을 차단할 수 있고, \
-         백그라운드 서비스도 정상 동작하지 않습니다. 재설치 외의 우회는 없습니다.\n\n{}{}",
+        "cysr에 필요한 파일이 없거나 손상되었습니다.\n\
+         앱 위치: {}\n\
+         문제가 있는 파일:\n{}\n\n\
+         Mac에서 앱이 열리지 않거나 일부 기능이 작동하지 않을 수 있습니다.\n\n{}{}",
         bundle.display(),
         describe_defects(defects),
         rescue,
-        RECOVERY_STEPS
+        recovery_steps()
     )
 }
 
@@ -567,7 +574,7 @@ pub fn verify_seal_deep(bundle: &Path) -> SealVerdict {
 /// 바뀔 뿐"은 added 에 대해 거짓이었다(missing 은 서명 목록에 *있는* 파일이 사라진 갈래다) —
 /// e2e 핀 ③이 실 codesign 으로 이 복구를 박제한다. 수정(modified)·누락(missing) 파손의
 /// 되채움('부분 수리')은 계속 안내하지 않는다 — App Management 보호에 막히고, 막히지 않아도
-/// 세대 혼합 번들이 될 뿐이다(`RECOVERY_STEPS` 참조). `SealVerdict` 는 세 갈래를 합본 culprits
+/// 세대 혼합 번들이 될 뿐이다(`recovery_steps` 참조). `SealVerdict` 는 세 갈래를 합본 culprits
 /// 로 들고 오고 시그니처는 GUI 소비처(src-tauri seal_cache_payload)와의 계약이라, 갈래는 분기
 /// 대신 **조건부 문장**으로 넣고 사용자가 codesign 출력(file added:/modified:/missing:)으로
 /// 스스로 판별하게 한다.
@@ -580,31 +587,29 @@ pub fn seal_broken_notice(bundle: &Path, culprits: &[String], self_inflicted: bo
         sample.join(", ")
     };
     let cause = if self_inflicted {
-        "\n원인 파일이 전부 파이썬 캐시(__pycache__)입니다 — 앱 안의 파이썬이 실행 중에 스스로 만든 파일이며, \
-         최신 버전에서는 이 현상이 차단되어 있습니다."
+        "\n모두 앱을 쓰는 동안 Python이 만든 임시 파일(__pycache__)입니다."
     } else {
         ""
     };
     format!(
-        "cys 설치본의 코드서명 봉인이 깨져 있습니다(자가진단 결과).\n\
-         위치: {}\n\
-         봉인과 어긋난 파일 {}건: {}{}\n\n\
-         지금 실행 중인 이 앱은 계속 사용할 수 있습니다. 다만 이 상태의 사본을 다른 맥으로 옮기거나 \
-         내려받아 처음 열면, macOS Gatekeeper 가 \"손상되었기 때문에 열 수 없습니다\"로 차단할 수 있습니다.\n\n\
-         기본 해결 방법은 최신 버전 재설치입니다 — www.cysinsight.com/downloads 에서 내려받아 \
-         응용 프로그램 폴더의 기존 cys.app 을 휴지통으로 옮긴 뒤 새로 설치해 주세요.\n\
-         (설정·대화기록은 앱 밖 ~/.cys 에 있어 재설치로 지워지지 않습니다.)\n\
-         예외 — 어긋난 파일이 전부 원래 설치에 없던 '추가된' 파일이면(터미널에서 `codesign \
-         --verify --strict --verbose {}` 출력에 file added: 로 표시) 그 파일만 지워도 봉인이 \
-         복구되어 재설치가 필요 없습니다. file modified: 또는 file missing: 이 하나라도 있으면 \
-         재설치가 유일한 해법입니다.\n\
-         재설치(또는 추가 파일 삭제) 후 이 앱을 완전히 종료하고 새로 열어 주세요 — 자가진단이 다시 돌아 정상이면 \
-         이 알림은 나타나지 않습니다.",
+        "cysr의 파일이 처음 앱에 서명했을 때와 다릅니다.\n\
+         앱 위치: {}\n\
+         문제가 있는 파일 {}건: {}{}\n\n\
+         지금 열려 있는 앱은 계속 사용할 수 있습니다.\n\
+         다른 Mac으로 옮기거나 새로 내려받아 처음 열 때는 Mac이 실행을 차단할 수 있습니다.\n\n\
+         추가된 파일만 있는지 확인하려면 터미널에서 다음 명령을 실행해 주세요.\n\
+         codesign --verify --strict --verbose {}\n\
+         문제가 모두 ‘file added:’로 표시되면 추가된 파일만 지워 주세요.\n\
+         이때는 재설치가 필요 없습니다.\n\
+         cysr 앱을 완전히 종료해 주세요.\n\
+         앱을 다시 열어 주세요.\n\
+         ‘file modified:’나 ‘file missing:’이 하나라도 있거나 잘 모르시면 아래 순서대로 재설치해 주세요.\n\n{}",
         bundle.display(),
         culprits.len(),
         sample_line,
         cause,
-        bundle.display()
+        bundle.display(),
+        recovery_steps()
     )
 }
 
@@ -702,11 +707,13 @@ impl InstallError {
                 previous,
                 io,
             } => format!(
-                "★수동 복구 필요 — 되돌리기 실패({io}).\n\
-                 기존 번들은 여기 있습니다: {}\n설치 위치: {}\n\
-                 Finder 에서 기존 번들을 설치 위치로 옮기거나, 최신 DMG 로 재설치하세요.",
+                "이전 앱을 되돌리지 못했습니다({io}).\n\
+                 이전 앱 위치: {}\n설치 위치: {}\n\
+                 Finder에서 이전 앱을 설치 위치로 옮겨 주세요.\n\
+                 그래도 열리지 않으면 아래 순서대로 재설치해 주세요.\n\n{}",
                 previous.display(),
-                dest.display()
+                dest.display(),
+                recovery_steps()
             ),
             InstallError::StagingFailed { staged, io } => format!(
                 "새 번들 준비(복사) 실패({io}) — {}. 기존 설치본은 그대로입니다.",
@@ -1042,14 +1049,14 @@ mod tests {
             "Contents/Resources/runtime/python/lib/python3.12/__pycache__/d.pyc".to_string(),
         ];
         let msg = seal_broken_notice(bundle, &culprits, true);
-        assert!(msg.contains("www.cysinsight.com/downloads"), "재설치 경로를 줘야 한다");
+        assert!(msg.contains(crate::INSTALL_GUIDE_URL), "재설치 경로를 줘야 한다");
         assert!(msg.contains("계속 사용할 수 있습니다"), "지금 못 쓴다고 겁주지 않는다");
         assert!(msg.contains("차단할 수 있습니다"), "위험은 조건부임을 그대로 말한다");
         assert!(msg.contains("외 1건"), "원인 파일은 샘플 3건 + 나머지 개수로 줄인다");
         // [g] 재시작 안내 — 재설치 후에도 구 프로세스가 살아 있으면 알림이 남아 "고쳐지지
         // 않았다"로 오독된다. 완전 종료→재실행 시 자가진단이 다시 돌아 스스로 해소됨을 말한다.
         assert!(
-            msg.contains("완전히 종료하고 새로 열어 주세요"),
+            msg.contains("완전히 종료") && msg.contains("다시 열어 주세요"),
             "재설치 후 재시작 안내가 있어야 한다(알림 잔존 오독 방지)"
         );
         // ★추가 파일 갈래(2026-08-28 실측): 추가된 파일은 삭제만으로 봉인이 복구된다 — 이
@@ -1127,7 +1134,7 @@ mod tests {
                     "번들 상대경로로 줄여야 한다: {culprits:?}"
                 );
                 let msg = seal_broken_notice(&app, &culprits, self_inflicted);
-                assert!(msg.contains("www.cysinsight.com/downloads"));
+                assert!(msg.contains(crate::INSTALL_GUIDE_URL));
             }
             v => panic!("파일 1개 추가로 봉인이 깨져야 한다: {v:?}"),
         }
@@ -1306,6 +1313,44 @@ mod tests {
                 "의도된 부재 — 필수로 올리면 구버전 설치본이 전부 '손상'으로 오보된다");
         assert!(!VerifySpec::release().resources.contains(&RUNTIME_MANIFEST.to_string()),
                 "교체 게이트도 같다 — 구 번들을 정당하게 교체하지 못하게 된다");
+    }
+
+    #[test]
+    fn cx_cysr_s1_mac_recovery_notices() {
+        let bundle = Path::new("/Applications/cys.app");
+        for msg in [
+            damaged_bundle_guidance(bundle, &[BundleDefect::ExecutableMissing("cysd".into())]),
+            seal_broken_notice(bundle, &["Contents/Resources/x".into()], false),
+            InstallError::RestoreFailed {
+                dest: bundle.to_path_buf(),
+                previous: bundle.with_extension("app.previous"),
+                io: "error".into(),
+            }
+            .describe(),
+        ] {
+            for word in ["DMG", "백신", "격리", "cysinsight"] {
+                assert!(!msg.contains(word), "{word}: {msg}");
+            }
+            assert!(msg.contains("/Applications/cys.app") && msg.contains("~/.cys"));
+            assert!(msg.contains("덮어쓰기") && msg.contains("/Applications/cysr.app"));
+            let mut rest = msg.as_str();
+            for word in [
+                "완전히 종료",
+                "cysr.app",
+                "휴지통",
+                "cys.app",
+                crate::INSTALL_GUIDE_URL,
+                "설치 한 줄",
+                "터미널",
+                "cysr 창이 아닙니다",
+                "다시 열어 주세요",
+            ] {
+                rest = rest
+                    .split_once(word)
+                    .unwrap_or_else(|| panic!("{word}: {msg}"))
+                    .1;
+            }
+        }
     }
 
     #[test]

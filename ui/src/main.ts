@@ -11586,7 +11586,7 @@ async function start() {
     const msg =
       typeof e.payload === "string"
         ? e.payload
-        : "cysr 설치본의 일부 구성요소가 빠졌습니다. 최신 DMG로 재설치해 주세요.";
+        : "cysr에 필요한 파일이 없습니다.\nhttps://jarvis.godmeyou.kr/get 을 열어 주세요.\n거기 있는 설치 한 줄을 복사해 주세요.\nMac은 터미널, Windows는 PowerShell을 새로 열어 붙여 넣고 Enter 키를 눌러 주세요(cysr 창이 아닙니다).\n설치가 끝나면 앱을 다시 열어 주세요.";
     stickyToast("bundle-damaged", "health", "설치본이 온전하지 않습니다 — 재설치 필요", msg);
   });
   // ★[F3 재-pull] listen 등록 **직후** 1회 재-pull: start() 의 기동 pull 과 위 listen 등록

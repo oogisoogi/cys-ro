@@ -1225,12 +1225,12 @@ fn merge_integrity_pull(
     seal_broken.or(structural)
 }
 
-// ── P4-2: Windows 설치본 runtime 결손 기동 검사(advisory 전용 · stat-only) ────────
+// ── P4-2: Windows 설치본 필수 파일 결손 기동 검사(advisory 전용 · stat-only) ────────
 //
-// macOS '반쪽 번들' 검사의 Windows 짝이다 — 감시 대상은 동봉 runtime 4좌표(훅 런처 bash ·
-// MSYS bash · python3 · node, SOT·근거는 `cys::BUNDLED_WINDOWS_RUNTIME_REL` 주석). 주 시나리오는
+// macOS '반쪽 번들' 검사의 Windows 짝이다 — 감시 대상은 필수 파일 6좌표(훅 런처 bash ·
+// MSYS bash · python3 · node · cys.exe · cysd.exe, SOT·근거는 `cys::BUNDLED_WINDOWS_RUNTIME_REL` 주석). 주 시나리오는
 // AV **후발 격리**(설치는 성공했는데 나중에 백신이 exe 를 격리 — 설치기 게이트로는 영원히
-// 못 잡는 계급)와 불완전 설치의 잔반이다. 증상은 "훅·자동화가 아무 말 없이 안 돈다"뿐이라,
+// 못 잡는 계급)와 불완전 설치의 잔반이다. 자동화 중단이나 작업 창 시작 실패의 원인을 알 수 있도록
 // 매 기동 pull 재판정으로 침묵을 깬다.
 //
 // ★왜 부트를 멈추지 않고 '알리기만' 하는가(macOS :916-921 계약의 복제 — P4-2 완화 계약):
@@ -1267,7 +1267,7 @@ fn windows_runtime_integrity_guidance() -> Option<String> {
 
 /// 프론트 pull 경로(`boot_verdict` 와 같은 이유 — emit-before-listen 레이스 회피).
 /// macOS: 구조 결손(즉시 판정)과 **캐시된 봉인 파손**(백그라운드 자가진단이 적재 · F3 격차1)을
-/// 합산해 돌려준다. Windows(P4-2): 동봉 runtime 4좌표 결손을 pull 시 직접 stat 판정한다
+/// 합산해 돌려준다. Windows(P4-2): 필수 파일 6좌표 결손을 pull 시 직접 stat 판정한다
 /// (프론트는 이 값을 무조건 이중 pull + push listen 으로 소비 중이라 UI 변경 0 으로 점등).
 /// 정상 설치본·번들 밖 실행·그 외 OS 는 None.
 #[tauri::command]

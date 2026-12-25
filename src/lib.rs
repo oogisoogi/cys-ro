@@ -2026,28 +2026,33 @@ pub fn npm_config_prefix_verdict_from_exe() -> NpmPrefixVerdict {
     npm_config_prefix_verdict_from_process(&exe_dir)
 }
 
-/// ── P4-2: Windows 설치본 runtime 결손 검사(advisory 전용 · stat-only) ─────────────
+pub(crate) const INSTALL_GUIDE_URL: &str = "https://jarvis.godmeyou.kr/get";
+
+/// ── P4-2: Windows 설치본 필수 파일 결손 검사(advisory 전용 · stat-only) ─────────────
 ///
-/// 감시 4좌표 — 실측 근거는 릴리스 레인 자신이다(`.github/workflows/windows-build.yml` 이
-/// 네 파일 전부를 빌드 게이트로 단언한다 · `runtime/git/bin/bash.exe` 는 부재 시 FATAL):
+/// 감시 6좌표 — 실측 근거는 릴리스 레인 자신이다(`.github/workflows/windows-build.yml` 이
+/// 여섯 파일 전부를 빌드 게이트로 단언한다 · `runtime/git/bin/bash.exe` 는 부재 시 FATAL):
 ///   ① `runtime\git\bin\bash.exe`   — Claude Code 훅 실행 **런처**(U-20 주입과 동일 파일).
 ///      ★[`BUNDLED_GIT_BASH_REL`] 재사용이 계약이다: 좌표 상수를 이원화하면 "결손 통보"와
 ///      "U-20 주입"의 판정이 어긋난다(한쪽만 고쳐지는 회귀 — P4-2 couplings[callee]).
 ///   ② `runtime\git\usr\bin\bash.exe` — MSYS 실 바이너리. cysd PATH 주입·셸 탐지가 집는 쪽
-///      (windows-build.yml:131 "cysd PATH 주입이 기대하는 정확 경로").
+///      (windows-build.yml:112 에서 python3.exe 와 함께 확인).
 ///   ③ `runtime\python\python3.exe` — 팩 부트 체인(`javis_*.py`)의 인터프리터.
 ///   ④ `runtime\node\node.exe`     — npm/npx 동봉(mac 파리티).
+///   ⑤ cys.exe · ⑥ cysd.exe — 설치 폴더 바로 아래의 명령 도구와 데몬(NSIS CYS_PLACE).
 ///
 /// 이 검사가 곧 P4-3 '경고 격상'의 실체다: ①이 사라지면 훅 전멸 + U-20 미주입이 **동시에**
 /// 일어나는데 증상은 "아무 일도 안 일어난다" 뿐이다 — 그 침묵을 기동 시 안내로 깬다.
-pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 4] = [
+pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 6] = [
     &BUNDLED_GIT_BASH_REL,
     &["runtime", "git", "usr", "bin", "bash.exe"],
     &["runtime", "python", "python3.exe"],
     &["runtime", "node", "node.exe"],
+    &["cys.exe"],
+    &["cysd.exe"],
 ];
 
-/// Windows 설치본 runtime 4좌표 결손 목록(부작용: 디렉터리 stat 1회 + 파일 stat ≤4회).
+/// Windows 설치본 필수 파일 6좌표 결손 목록(부작용: 디렉터리 stat 1회 + 파일 stat ≤6회).
 ///
 /// 반환 계약(3값 — '판정 불가'와 '무결'을 섞지 않는다):
 ///   · `None`      = 판정하지 않음 — 비 Windows, 또는 `exe_dir\runtime` 디렉터리 자체가 없는
@@ -2056,7 +2061,7 @@ pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 4] = [
 ///     Windows 개발 빌드 매 기동이 "재설치 필요" 오보가 된다. 대가로 "runtime 디렉터리가
 ///     통째로 사라진 설치본"은 이 검사의 사각이다(그 계급은 설치기 게이트의 영토 — P4-1).
 ///   · `Some([])`  = 판정했고 무결.
-///   · `Some([..])`= 판정했고 결손 — 항목은 Windows 표기(`runtime\…`) 고정 라벨이라
+///   · `Some([..])`= 판정했고 결손 — 항목은 설치 폴더 기준 Windows 표기 고정 라벨이라
 ///     비 Windows CI 의 회귀 핀에서도 문면이 결정론이다.
 ///
 /// OS 를 인자로 받는 이유는 [`bundled_git_bash_path_for`] 와 동일 — 회귀 핀이 다른 플랫폼
@@ -2103,25 +2108,51 @@ pub fn windows_runtime_damage_notice(missing: &[String]) -> Option<String> {
         .map(|m| format!("\u{2003}- {m}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let mut effects = Vec::new();
+    let has = |name: &str| missing.iter().any(|m| m.rsplit('\\').next() == Some(name));
+    if has("cys.exe") {
+        effects.push("창끼리 보고를 주고받거나 말을 걸 수 없습니다.\n팀을 새로 띄울 수도 없습니다.");
+    }
+    if has("cysd.exe") {
+        effects.push("앱을 다시 켤 때 작업 창이 뜨지 않습니다.");
+    }
+    if has("bash.exe") {
+        effects.push(
+            "일부 자동 작업이 실행되지 않을 수 있습니다.\n\
+             bash를 쓸 수 없으면 10분마다 하던 자동 점검이 멈춥니다.\n\
+             그러면 멈춘 팀을 자동으로 다시 띄울 수 없습니다.\n\
+             담당자에게 팀 전체를 총괄하는 역할을 맡기는 일도 멈춥니다.",
+        );
+    }
+    if has("python3.exe") {
+        effects.push("Python을 쓰는 자동화 기능이 작동하지 않습니다.");
+    }
+    if has("node.exe") {
+        effects.push("Node.js를 쓰는 기능이 작동하지 않습니다.");
+    }
+    let effects = effects.join("\n");
     Some(format!(
-        "cys 설치본에서 동봉 실행 구성요소가 빠져 있습니다 — 설치가 불완전했거나, \
-         백신(AV)이 설치 후 파일을 격리했을 수 있습니다.\n\
-         빠진 파일(설치 폴더 기준):\n{list}\n\n\
-         이 상태에서는 자동화 훅(bash)·python·node 기반 기능이 조용히 동작하지 않습니다 \
-         (앱 자체는 계속 쓸 수 있습니다 — 이 안내는 기동을 막지 않습니다).\n\
-         ★함께 멈추는 것(같은 파일 하나가 원인입니다): 10분마다 도는 **자동 점검 작업** — \
-         부서 상비편성 복구(노드가 모두 죽은 부서를 되살리는 유일한 자동 경로)와 CEO 승격 \
-         집행 — 도 POSIX 셸이 없어 실패합니다. 증상은 '아무 일도 안 일어남' 뿐이라 \
-         스스로는 알아채기 어렵습니다.\n\n\
-         복구 절차(순서대로):\n\
-         \u{2003}1) 먼저 cys 설치 폴더를 백신 검사 **예외에 추가**한 뒤, 백신의 격리(검역) \
-         목록에서 위 파일이 격리돼 있으면 **복원**합니다 — 복원을 먼저 하면 백신이 즉시 \
-         다시 격리해 제자리걸음이 됩니다.\n\
-         \u{2003}2) 격리 이력이 없거나 복원해도 이 안내가 반복되면, 최신 설치파일로 \
-         **재설치**합니다 — www.cysinsight.com\n\
-         \u{2003}3) 재설치 직후 같은 안내가 다시 뜨면 백신이 새 파일을 또 격리한 것입니다 — \
-         예외 등록 후 한 번 더 재설치하세요.\n\
-         설정·대화기록(%USERPROFILE%\\.cys)은 설치 폴더 밖에 있어 재설치로 지워지지 않습니다."
+        "백신이 파일을 격리했을 수 있습니다.\n\
+         cysr 설치 폴더에서 다음 파일을 찾지 못했습니다.\n{list}\n\n\
+         {effects}\n\
+         이 안내가 앱을 멈추는 것은 아닙니다.\n\n\
+         1) 먼저 cysr 설치 폴더를 백신 검사에서 제외해 주세요.\n\
+         Windows 보안에서 ‘바이러스 및 위협 방지’를 열어 주세요.\n\
+         ‘설정 관리’ → ‘제외 추가/제거’ → ‘제외 사항 추가’ → ‘폴더’ 순서로 눌러 주세요.\n\
+         폴더 칸에 %LOCALAPPDATA%\\cys 를 붙여 넣어 주세요.\n\
+         다른 곳에 설치하셨다면 그 폴더를 골라 주세요.\n\
+         ‘폴더 선택’을 눌러 주세요.\n\n\
+         2) ‘바이러스 및 위협 방지’에서 ‘보호 기록’을 열어 주세요.\n\
+         위 파일이 격리돼 있으면 ‘복원’을 눌러 주세요.\n\
+         복원한 뒤 앱을 다시 열어 주세요.\n\
+         V3나 알약 같은 다른 백신을 쓰시면, 그 백신에서 같은 순서로 해 주세요.\n\n\
+         3) 격리 기록이 없거나 안내가 또 뜨면 재설치해 주세요.\n\
+         인터넷 주소창에서 {INSTALL_GUIDE_URL} 을 열어 주세요.\n\
+         거기 있는 Windows용 설치 한 줄을 복사해 주세요.\n\
+         시작 단추를 누르고 PowerShell 이라고 쳐서 새 창을 열어 주세요(cysr 창이 아닙니다).\n\
+         새 창에 붙여 넣고 Enter 키를 눌러 주세요.\n\
+         설치가 끝나면 앱을 다시 열어 주세요.\n\
+         설정과 대화 기록(%USERPROFILE%\\.cys)은 지워지지 않습니다."
     ))
 }
 
@@ -5603,15 +5634,19 @@ mod tests {
         assert_eq!(ENV_BOOT_GATES, "CYS_BOOT_GATES");
     }
 
-    /// P4-2 픽스처: runtime 4좌표를 전부 깐 가짜 Windows 설치본(u20_fixture 의 확장판).
+    /// 검사 목록과 독립적으로 실제 설치 경로 여섯 곳을 만든다.
     fn p42_fixture(tag: &str) -> std::path::PathBuf {
         let base = std::env::temp_dir().join(format!("cys-p42-{}-{}", tag, std::process::id()));
         std::fs::remove_dir_all(&base).ok();
-        for coord in BUNDLED_WINDOWS_RUNTIME_REL {
-            let mut p = base.clone();
-            for seg in coord {
-                p.push(seg);
-            }
+        for rel in [
+            "runtime/git/bin/bash.exe",
+            "runtime/git/usr/bin/bash.exe",
+            "runtime/python/python3.exe",
+            "runtime/node/node.exe",
+            "cys.exe",
+            "cysd.exe",
+        ] {
+            let p = base.join(rel);
             std::fs::create_dir_all(p.parent().expect("좌표는 항상 부모가 있다"))
                 .expect("픽스처 디렉터리 생성 실패");
             std::fs::write(&p, b"fixture").expect("픽스처 파일 생성 실패");
@@ -5631,7 +5666,7 @@ mod tests {
         assert_eq!(
             windows_runtime_missing_for(&base, "windows"),
             Some(vec![]),
-            "4좌표 전부 실재인데 무결 판정이 아니다"
+            "6좌표 전부 실재인데 무결 판정이 아니다"
         );
         // 결손: python3.exe 만 지우면 정확히 그 라벨 하나(Windows 표기 고정 — 비 Windows CI 결정론).
         std::fs::remove_file(base.join("runtime").join("python").join("python3.exe"))
@@ -5660,6 +5695,51 @@ mod tests {
         );
         std::fs::remove_dir_all(&base).ok();
         std::fs::remove_dir_all(&bare).ok();
+    }
+
+    #[test]
+    fn cx_cysr_s1_windows_missing_executable() {
+        for (file, impact, unrelated) in [
+            ("cys.exe", "창끼리 보고", "작업 창이 뜨지 않습니다"),
+            ("cysd.exe", "다시 켤 때 작업 창이 뜨지 않습니다", "창끼리 보고"),
+        ] {
+            let base = p42_fixture(file);
+            assert_eq!(windows_runtime_missing_for(&base, "windows"), Some(vec![]));
+            std::fs::remove_file(base.join(file)).unwrap();
+            let missing = windows_runtime_missing_for(&base, "windows").unwrap();
+            assert_eq!(missing, vec![file.to_string()]);
+            let msg = windows_runtime_damage_notice(&missing).unwrap();
+            for word in [file, INSTALL_GUIDE_URL, "격리", impact, "PowerShell", "cysr 창이 아닙니다"] {
+                assert!(msg.contains(word), "{word}: {msg}");
+            }
+            for word in [
+                unrelated, "자동 점검", "bash", "Python", "Node", "계속 쓸", "cysinsight",
+            ] {
+                assert!(!msg.contains(word), "{word}: {msg}");
+            }
+            assert_eq!(msg.contains("cys.exe"), file == "cys.exe");
+            assert_eq!(msg.contains("cysd.exe"), file == "cysd.exe");
+            assert_eq!(msg.contains("말을 걸"), file == "cys.exe");
+            assert_eq!(msg.contains("팀을 새로"), file == "cys.exe");
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    #[test]
+    fn cx_cysr_s1_windows_runtime_impacts() {
+        for (file, impact) in [
+            (r"runtime\git\bin\bash.exe", "자동 점검"),
+            (r"runtime\git\usr\bin\bash.exe", "자동 점검"),
+            (r"runtime\python\python3.exe", "Python"),
+            (r"runtime\node\node.exe", "Node"),
+        ] {
+            let msg = windows_runtime_damage_notice(&[file.to_string()]).unwrap();
+            for word in [
+                "자동 점검", "Python", "Node", "창끼리 보고", "작업 창이 뜨지 않습니다",
+            ] {
+                assert_eq!(msg.contains(word), word == impact, "{word}: {msg}");
+            }
+        }
     }
 
     /// ★P4-2 회귀 핀 ⓑ — U-20 좌표 단일 SOT: 결손 통보와 벤더 env 주입이 **같은 파일**을 본다.
@@ -5715,17 +5795,19 @@ mod tests {
             msg.contains("격리"),
             "AV 격리 복원 안내 부재 — 치유가 재설치가 아니라 격리 복원일 수 있다(P4-2 고지):\n{msg}"
         );
+        assert!(msg.contains(r"%LOCALAPPDATA%\cys") && msg.contains("PowerShell"));
+        assert!(msg.contains(INSTALL_GUIDE_URL) && !msg.contains("cysinsight"));
         // ★SF-A 어순 계약: 예외 등록이 먼저, 복원이 그다음 — docs/INSTALL-Windows-KR.md
         // 문제해결 ①과 동일 어순(복원 먼저면 즉시 재격리 루프 = 두 정본 충돌 금지).
-        let idx_exclusion = msg.find("예외에 추가").expect("예외 등록 안내 부재");
+        let idx_exclusion = msg.find("제외 추가/제거").expect("제외 등록 안내 부재");
         let idx_restore = msg.find("복원").expect("복원 안내 부재");
         assert!(
-            idx_exclusion < idx_restore,
+            idx_exclusion < idx_restore && idx_restore < msg.find("재설치").unwrap(),
             "복구 어순 위반 — 예외 등록보다 복원이 먼저다(INSTALL-Windows-KR §①이 경고한 \
              즉시 재격리 루프 유도):\n{msg}"
         );
         assert!(
-            msg.contains("기동을 막지 않습니다"),
+            msg.contains("앱을 멈추는 것은 아닙니다"),
             "advisory 전용 계약 문언 부재 — 사용자가 '앱이 고장'으로 오독한다:\n{msg}"
         );
         // ★R3-WINTICK-5 파급 고지 계약: bash 결손은 훅만 끄는 것이 아니다. 같은 파일 하나가
@@ -5734,7 +5816,7 @@ mod tests {
         // 승격 집행이 함께 죽어 치명위험 ③(주기 자가치유 전멸)의 순증이 이 기계에서 0 이 된다.
         // 그 사실을 사용자에게 알리지 않으면 증상은 '아무 일도 안 일어남' 뿐이다.
         assert!(
-            msg.contains("자동 점검") && msg.contains("편성"),
+            msg.contains("자동 점검이 멈춥니다") && msg.contains("멈춘 팀") && msg.contains("총괄"),
             "주기 자가치유 파급 고지 부재 — bash 결손이 편성 심박·승격 집행 틱까지 끊는다는 \
              사실이 안내에서 빠지면 사용자는 결손 범위를 과소평가한다:\n{msg}"
         );

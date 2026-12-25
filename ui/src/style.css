@@ -1072,6 +1072,8 @@ body.toast-under-modal #toasts { z-index: var(--z-toast-under-modal); }
   flex: 0 0 auto;
 }
 .toast .toast-name { font-weight: 700; margin-right: 6px; }
+/* 재설치 안내처럼 따라 하는 차례 글 = 줄바꿈을 살린다(없으면 한 덩어리로 뭉개진다) */
+.toast.health .toast-detail { white-space: pre-line; }
 /* 수동 닫기 — 자동 소멸(TTL)을 기다리지 않고 즉시 치우는 경로 */
 .toast .toast-x {
   position: absolute; top: 4px; right: 5px;

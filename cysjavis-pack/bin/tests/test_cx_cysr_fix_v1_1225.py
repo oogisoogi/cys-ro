@@ -48,7 +48,7 @@ class Restore(unittest.TestCase):
         m.state_dir_for = lambda s: self.entry["cwd"]
         return m.load_journal(self.sock, "default")
 
-    def last_launch(self, old=False, new=False, empty=False, carry=None, **profile):
+    def last_launch(self, old=False, new=False, empty=False, carry=None, others=(), real_batch=False, **profile):
         self.fail_once()
         self.entry.update(profile)
         m = load()
@@ -56,8 +56,8 @@ class Restore(unittest.TestCase):
         m.get_boot_epoch = lambda s: "one" if old else "two"
         m.state_dir_for = lambda s: self.entry["cwd"]
         m.observe_and_persist_roster = lambda s: ({"master": dict(self.entry)}, set())
-        m.read_topology = lambda s: dict(entries=[dict(self.entry, role="master")])
-        m.cys = Mock(return_value=Mock(returncode=1, stdout="", stderr=""))
+        m.read_topology = lambda s: dict(entries=[dict(self.entry, role="master"), *others])
+        m.cys = Mock(return_value=Mock(returncode=1, stdout="", stderr="", stderr_raw=""))
         m.surface_agent_verdict = lambda *a: "alive"
         m.stage_observe_session = lambda *a, **kw: ("fresh", "test")
         m.ack_ping_gate = lambda *a: (True, "ok", {})
@@ -78,7 +78,8 @@ class Restore(unittest.TestCase):
                 live[:] = [dict(seat, surface=carry, seat="occupied", agent_alive=True)]
             return dict(rc=0 if carry else 1, out="")
 
-        m.spawn_in_seat_production = Mock(side_effect=in_seat)
+        if not real_batch:  # 참이면 실제 함수가 m.cys 로 보내는 명령을 본다
+            m.spawn_in_seat_production = Mock(side_effect=in_seat)
         m.spawn_fresh_production = Mock(side_effect=launch)
         self.result = m.run_restore(self.sock, include_master=True, no_breaker=True, print_result=False)
         return m
@@ -90,7 +91,26 @@ class Restore(unittest.TestCase):
         m.spawn_fresh_production.assert_not_called()
         self.assertEqual(self.journal()["feed_held"], ["account", [["master", None, "account_not_carried"]]])
         self.assertFalse(m.load_respawn_counts(self.sock, "two").get("master"))
-        m.spawn_in_seat_production.assert_called_once()  # 저장된 계정으로 여는 길을 먼저 써 본 뒤의 보류
+        # `cys restore --no-resume` 은 역할을 못 가린다 → 앉힐 빈 창이 없으면 부르지 않고 바로 보류한다
+        m.spawn_in_seat_production.assert_not_called()
+
+    def held_without_batch(self, *others):
+        os.environ["CYS_ACCOUNT_DIR"] = os.path.join(self.entry["cwd"], "default")
+        m = self.last_launch(others=others, real_batch=True)
+        self.assertEqual([c.args for c in m.cys.call_args_list
+                          if "--no-resume" in c.args or c.args[0] == "launch-agent"], [])
+        m.spawn_fresh_production.assert_not_called()
+        self.assertEqual(self.journal()["roles"]["master"]["restore_held"], "account_not_carried")
+        self.assertIn("새 창에서", self.journal()["roles"]["master"]["stages"]["spawn"]["evidence"])
+
+    def test_account_other_role_keeps_talk(self):
+        # 총괄 하나를 새 대화로 내리는 사이, 대상이 아닌 검토 창의 멀쩡한 대화 T 가 새 대화로 바뀌면 안 된다
+        self.held_without_batch(dict(self.entry, role="reviewer", session_id="T", claude_config_dir=None))
+
+    def test_account_two_rows(self):
+        # 같은 역할의 줄이 두 계정이면 둘째 계정으로 열리고 첫 계정 앞으로 온 글이 그리로 가면 안 된다
+        self.held_without_batch(dict(self.entry, role="master", session_id="T",
+                                     claude_config_dir=os.path.join(self.entry["cwd"], "second")))
 
     @patch.dict(os.environ, PHOENIX_NOTICE_RUN="carry")
     def carried(self, empty, ref):
@@ -101,17 +121,20 @@ class Restore(unittest.TestCase):
         self.assertEqual(self.journal()["roles"]["master"]["surface"], ref)
         self.assertIsNone(self.journal().get("feed_held"))
 
-    def test_account_carried_new_window(self):
-        # 빈 창이 없어도 cys restore 가 저장된 계정으로 새 창을 열면 보류하지 않는다
-        self.carried(False, "surface:9")
-
     def test_account_carried_in_seat(self):
         self.carried(True, "surface:1")
 
-    @patch.dict(os.environ, PHOENIX_NOTICE_RUN="kept")
     def test_account_empty_kept(self):
+        self.kept(False)
+
+    def test_account_empty_kept_same_epoch(self):
+        # 같은 세대의 앞 회차가 남긴 「준비됨」 이 이번 보류를 가려 다 된 것으로 끝나면 안 된다
+        self.kept(True)
+
+    @patch.dict(os.environ, PHOENIX_NOTICE_RUN="kept")
+    def kept(self, old):
         os.environ["CYS_ACCOUNT_DIR"] = os.path.join(self.entry["cwd"], "default")
-        m = self.last_launch(empty=True)
+        m = self.last_launch(empty=True, old=old)
         m.spawn_fresh_production.assert_not_called()
         self.assertFalse([c for c in m.cys.call_args_list if c.args[0] == "close-surface"])
         self.assertEqual(self.journal().get("feed_held"), ["kept", [["master", 1, "account_not_carried"]]])
@@ -165,6 +188,10 @@ class Guidance(unittest.TestCase):
     def test_unobserved(self):
         self.check_hold("unobserved", "원래 대화 없이 새 대화로 기동", "확인", config_dir_authority="unobserved")
 
+    def test_unobserved_skipped(self):
+        # 진짜 `cys restore` 는 이 좌석을 띄우지 않고 까닭만 적는다 → 「기동을 건너뜀」 이 아니라 그 까닭으로 남는다
+        self.check_hold("unobserved", "기동 중단 — 좌석 계정 프로필 미관측(관측 전 종료)", "등록", config_dir_authority="unobserved")
+
     def test_profile(self):
         self.check_hold("seat_profile_refused", "원래 대화 없이 새 대화로 기동", "확인", seat_profile="relative")
 
@@ -182,6 +209,7 @@ class Lane(unittest.TestCase):
         self.record = dict(role="worker", surface="surface:7", pid=77, since=1, cwd=tmp.name, awaken="unconfirmed")
         self.m.default_runner = Mock()
         self.m.surface_row = Mock(return_value=dict(self.record))
+        self.real = self.m.ensure_awake
         self.m.ensure_awake = Mock(return_value=dict(self.record, awaken="confirmed"))
 
     def nudge(self):
@@ -207,6 +235,21 @@ class Lane(unittest.TestCase):
         with redirect_stdout(StringIO()) as out:
             self.m.cmd_status(self.args)
         self.assertTrue(json.loads(out.getvalue())[0]["this_lane"])
+
+    def test_retry_other_window(self):
+        # 다른 창을 재기만 한 기록이 「지금 창의 미확인」 으로 바뀌어, 두 번째 부름에 Enter 가 가면 안 된다
+        sent = []
+        self.m.ensure_awake = lambda *a, **kw: self.real(*a, **dict(kw, sleep=lambda s: None, dirs=[]))
+        self.m.default_runner = lambda sock: lambda argv: (sent.append(argv[0]), (0, ""))[1]
+        self.m._write_state(self.record, self.hq)
+        self.m.surface_row.return_value.update(surface="surface:12", pid=200)
+        for _ in range(3):
+            self.nudge()
+        self.assertNotIn("send-key", sent)
+        self.assertEqual(self.m.read_state("worker", self.hq)["surface"], "surface:7")
+        self.m.surface_row.return_value.update(surface="surface:7", pid=77)  # 대조: 그 창이면 전처럼 깨운다
+        self.nudge()
+        self.assertIn("send-key", sent)
 
     def test_legacy(self):
         os.makedirs(self.m._state_dir())

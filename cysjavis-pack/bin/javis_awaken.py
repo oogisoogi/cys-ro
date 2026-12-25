@@ -327,7 +327,7 @@ def read_state(role, socket=None):
 # ───────────────────────── 루프 ─────────────────────────
 def ensure_awake(role, surface, cwd, since, runner, pid=None, may_return=True, socket=None,
                  dirs=None, sleep=None, first_wait=FIRST_WAIT_S, waits=RETRY_WAITS_S,
-                 report=True):
+                 report=True, record=True):
     """각성 보장 루프 — 스폰 경로 공통 진입점. 반환 = 기록한 결과 dict.
     ★세션 파일을 못 찾은 상태(source=none)도 Return 대상이다 — 첫 제출 전에는 jsonl 이 없거나
       user 레코드가 0 이다(최근 400 세션 중 user 0 파일 0 실측). 그 상태가 바로 고칠 멈춤이다.
@@ -368,7 +368,8 @@ def ensure_awake(role, surface, cwd, since, runner, pid=None, may_return=True, s
     if awaken == AWAKEN_UNCONFIRMED and report and role != "master":
         rc, _ = runner(["send", "--queued", "--to", "master", report_line(role, surface, dialog)])
         result["reported"] = rc == 0
-    _write_state(result, socket)
+    if record or awaken == AWAKEN_CONFIRMED:
+        _write_state(result, socket)
     return result
 
 
@@ -451,7 +452,8 @@ def cmd_nudge(a):
     same = is_same(st)
     may_return = same and st.get("awaken") == AWAKEN_UNCONFIRMED
     res = ensure_awake(a.role, row["surface"], cwd, since, runner,
-                       pid=row["pid"], may_return=may_return, socket=socket, report=False)
+                       pid=row["pid"], may_return=may_return, socket=socket, report=False,
+                       record=same)  # 다른 창을 미확인으로 적으면 다음 부름이 그 창에 Enter 를 보낸다
     if not same and not a.json and res["awaken"] == AWAKEN_UNCONFIRMED:
         print("[awaken] 같은 창인지 확인하지 못했습니다. 해당 창에서 각성 글이 입력란에 남았는지 확인하세요.")
     print(json.dumps(res, ensure_ascii=False) if a.json else "[awaken] %s %s" % (a.role, describe(res)))

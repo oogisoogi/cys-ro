@@ -4602,19 +4602,22 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         return keep
     _before_profile = need
     need = _hold_profile_refused(need)
+    _hold_profile_refused(skip_held + _no_intact)  # 계정을 확인 못 해 안 띄운 것이면 그 까닭과 할 일로 바꿔 적는다
     # --no-resume 은 역할 지정도 임대 판정도 없다. 이번 보류만 보고(옛 저널 제외) 회수→개별 기동으로 간다.
     #   agent 미상은 넣지 않는다 — `cys restore` 가 그 좌석을 스스로 건너뛰므로 묶음이 추측 기동하지 않는다.
     _batch_held = (skip_held or _no_intact or session_lease_held or liveness_unknown_roles
                    or len(need) != len(_before_profile))
 
-    def _hold_other_account(_r, why):
+    def _hold_other_account(_r, why, where="이 창에서"):
         j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "account_not_carried"
         _cfg = _restore_config_dir(entries[_r])[0]
         _account = os.path.basename(os.path.normpath(_cfg)) if _cfg else "폴더 확인 필요"
         _msg = ("복원 보류 — %s 기본 계정으로 띄우지 않았습니다. "
-                "이 창에서 원래 계정(%s)과 폴더를 확인하고 원래 프로그램을 직접 실행해 등록하세요." % (why, _account))
+                "%s 원래 계정(%s)과 폴더를 확인하고 원래 프로그램을 직접 실행해 등록하세요." % (why, where, _account))
         held_notes[_r] = _msg
         mark_stage(j, _r, "spawn", False, _msg)
+        if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+            mark_stage(j, _r, "ready", False, _msg)
         jevent(j, _r, "spawn", "account_held", _msg)
         log("★%s: %s" % (_r, _msg))
     if _batch_held and not stub:
@@ -4649,14 +4652,11 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                          if not s["exited"] and s.get("seat") == "empty" and s.get("surface")]
                 if _refs:
                     _empties[_r] = _refs
-            # 빈 좌석이 없어도 계정이 다른 역할은 이 길로 먼저 간다 — cys restore 는 저장된 계정으로 새 창을 열고, launch-agent 는 못 한다.
-            _carry = {_r for _r in need if _launch_changes_account(entries.get(_r) or {})} | set(_empties)
-            if _carry:
+            if _empties:
                 need = _drop_tombstoned(need, "빈 좌석 재사용")
                 _empties = {_r: _v for _r, _v in _empties.items() if _r in need}
-                _carry &= set(need)
-            if _carry and not _batch_held:
-                _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _carry,
+            if _empties and not _batch_held:
+                _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _empties,
                                                 cwd=restore_cwd, units=len(need))
                 reclaim_last.update(_res.get("reclaim_refused", ()))  # 앞 회차의 거절도 보존한다
                 jevent(j, "*", "spawn", "in_seat_attempt",
@@ -4681,7 +4681,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                             if _ref in _refs or _ref not in _before.get(_r, set()):
                                 seat_adopt[_r] = (_ref, _ref in _refs)
                                 break
-                    if all(_r in seat_adopt for _r in _carry):
+                    if all(_r in seat_adopt for _r in _empties):
                         break
             # 원래 계정으로 못 앉힌 창 — 닫으면 남은 글이 역할 이름을 따라 기본 계정의 새 창으로 간다. 창과 글을 그대로 둔다.
             _kept = [_r for _r in _empties if not seat_adopt.get(_r)
@@ -4742,9 +4742,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 msg = ("★R4-3 좌석 내 재연결(cys restore --no-resume · %s) → %s"
                        % ("빈 좌석 재사용" if seat_adopt[role][1] else "cys restore 가 연 좌석 채택", ref))
             elif _launch_changes_account(entries.get(role) or {}):
-                _hold_other_account(role, "원래 계정으로 다시 띄우지 못했고,")
-                if stage_done(j, role, "ready"):
-                    mark_stage(j, role, "ready", False, held_notes[role])
+                # 앉힐 빈 창이 없다. `cys restore --no-resume` 은 역할을 못 가려 다른 좌석까지 새 대화로 열고,
+                #   같은 역할의 줄이 두 계정이면 둘째 계정으로도 연다 → 여기서 부르지 않고 바로 보류한다.
+                _hold_other_account(role, "원래 계정으로 저절로 띄울 길이 없고,", where="새 창에서")
                 if role not in launched and role not in launch_unknown:
                     _undo_spawn_order(role)
                 continue

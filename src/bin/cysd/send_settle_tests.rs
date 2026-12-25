@@ -1533,6 +1533,44 @@ fn step_at(fx: &Fx, t: &Arc<Surface>, base: Instant, ms: u64) -> &'static str {
     crate::governance::recheck_queue_submit_one(&fx.daemon, t, base + Duration::from_millis(ms))
 }
 
+/// 위가 접힌 입력 상자(실 claude 2.1.358 의 꼴) — 긴 우리 본문의 끝 15줄만 보인다. `above` = 그 위에 보이는 줄들.
+fn paint_long_own(t: &Arc<Surface>, above: &[&str], body: &[String]) {
+    let fold = format!("─── ↑ {} more {}", body.len() - 15, "─".repeat(50));
+    let mut rows: Vec<String> = above.iter().map(|x| x.to_string()).collect();
+    rows.push(fold);
+    rows.extend(body[body.len() - 15..].iter().map(|l| format!("  {l}")));
+    let (row, col) = (rows.len() as u16 - 1, 2 + body.last().unwrap().chars().count() as u16);
+    rows.push("─".repeat(70));
+    rows.push("  ⏵⏵ auto mode on".into());
+    paint(t, &rows.iter().map(String::as_str).collect::<Vec<_>>(), row, col);
+}
+
+/// ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉱) 적색→녹색: 긴 글이라 위가 접힌 입력칸이면 `❯` 가 화면 밖이다 — 위에 지난 `❯` 가 하나도 안 보여도(답 글만 가득)
+/// 먹힌 Return 을 다시 쓴다. 종전: 빈 입력칸으로 바꿔 본 화면에는 `❯` 가 있는데 「마커를 봤는가」 는 원래 화면의 거짓을 물려받아 10분 기다리다 포기했다.
+/// 대조: 같은 화면 위에 지난 `❯` 가 있으면 종전에도 됐다 · 다른 사람 글이 섞였으면 어느 쪽도 쓰지 않는다.
+#[test]
+fn qps_swallowed_return_is_retried_when_the_folded_composer_hides_every_marker() {
+    let fx = fx("qps-folded");
+    let body: Vec<String> = (0..40).map(|i| format!("line {i:02} of the long order")).collect();
+    let joined = body.join("\n");
+    for (i, (tag, above)) in [("marker above", ["❯ HELLO", "⏺ ok"]), ("answers only", ["⏺ answer one", "  answer two"])].iter().enumerate() {
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 330 + i as u32);
+        t.inject_track.note_body(&joined, None);
+        crate::governance::arm_queue_submit_check(&t, &joined, Some(99), "q-fold.1", "send", false, None);
+        let base = Instant::now();
+        let mut other = body.clone();
+        other.last_mut().unwrap().push_str(" typed by a person");
+        paint_long_own(&t, above, &other);
+        assert_ne!(step_at(&fx, &t, base, 2_100), "resent", "{tag}: 우리 글이 아닌 것이 섞인 줄은 제출하지 않는다");
+        paint_long_own(&t, above, &body);
+        let w0 = t.inject_track.wrote();
+        assert_eq!(step_at(&fx, &t, base, 2_200), "resent", "{tag}");
+        let o = wait_submit_consumed(&t);
+        assert!(o.since_written_ms.is_some(), "{tag}: 재시도 Return 을 PTY 에 썼다: {o:?}");
+        assert_eq!(t.inject_track.wrote() - w0, 1, "{tag}: 한 번만");
+    }
+}
+
 /// 적색→녹색: Return 이 먹혀 입력줄에 우리 본문이 남으면 Return 을 다시 쓴다 — 간격(2·4·8초)을 지키고 상한 3회,
 /// 그래도 남으면 `queue.submit_unconfirmed` **정확히 1건** 뒤 기록을 닫는다(이후 틱은 쓰기 0 = 폭주 0 · 종전 보류로 복귀).
 /// 종전: 기록·재시도가 없어 그 좌석 큐 전체가 사람 Enter 를 기다리다 TTL 에 만료됐다.

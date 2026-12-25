@@ -10755,6 +10755,9 @@ impl PromptObs {
             layout_screen: b.as_empty_prompt.clone(),
             line: Some((String::new(), String::new())),
             selector_row: false,
+            // ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉱) 비운 화면에는 언제나 마커가 있다(블록의 머리 = 마커 행) — 원래 화면의 값을 물려주면, 위가 접혀 `❯` 가
+            //   화면 밖인 긴 글에서 「프롬프트 아님」 이 되어 먹힌 Return 을 끝내 다시 쓰지 않았다.
+            marker_seen: true,
             block: None,
             ..self.clone()
         })

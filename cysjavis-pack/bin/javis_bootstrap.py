@@ -4336,6 +4336,8 @@ def _cmd_run_chain(log):
     #   (상한에 닿은 기록이 다음 마커에서 사라지면 doctor 가 빠진 훅을 다시 못 본다).
     if log.data.get("preflight_ran_full"):
         _pr = _preflight_retry_next(_marker, _pack_version(), _preflight_incomplete(log.data), _preflight_retry_reason(log.data))
+        if _pr and _pr["reason"] == "C16" and log.data.get("preflight_bom_retry"):
+            _pr["bom"] = True
     elif log.data.get("preflight_remeasure_incomplete"):
         _pr = _preflight_retry_next(_marker, _pack_version(), True, log.data["preflight_remeasure_incomplete"])
     else:

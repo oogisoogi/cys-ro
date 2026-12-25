@@ -9948,6 +9948,10 @@ async function purgeDept(ws: Workspace) {
       await invoke("purge_dept_daemon_by_socket", expectAbsent ? { ...target, expectAbsent: true } : target).catch(async (e) => {
         // 팩은 남은 폴더까지 없을 때만 이 말을 한다. 목록에도 없으면 지울 것이 없으므로 탭만 닫는다(윈도우는 이름의 철자가 달라 못 찾았을 수 있어 뺀다).
         if (!String(e).includes("[destroy] 등록된 부서 없음") || IS_WINDOWS || await currentDept().catch(() => true)) throw e;
+        // 집이 바뀌어도 옛 탭의 부서는 살아 있을 수 있다. 기동 때처럼 답이 늦어도 탭을 남긴다.
+        const keep = await rpcT(invoke("daemon_status", { socket }), T_STATUS)
+          .then(() => true, err => String(err).includes("rpc timeout"));
+        if (keep) throw e;
         alreadyGone = true;
       });
     } catch (e) {

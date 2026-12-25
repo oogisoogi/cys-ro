@@ -2233,7 +2233,7 @@ def _live_surfaces_raw(socket):
             "surface": s.get("surface_ref"),
             "pid": None,  # OS pid 는 status --json 미노출(보고 전용 필드 — liveness 판정엔 exited 사용)
             "exited": bool(s.get("exited")),
-            "agent_alive": s.get("agent_alive"),  # ★C5 구조화 readiness ack 신호(P1-10)
+            **({"agent_alive": s["agent_alive"]} if "agent_alive" in s else {}),  # ★C5 구조화 readiness ack 신호(P1-10)
             # ★SEAT: 데몬이 커널 사실(자손 프로세스 유무)로 판정한 좌석 점유 — occupied|empty|unknown.
             #   **소비만 한다**(판정 재구현 금지 — phoenix 가 자기 규칙을 따로 두면 데몬과 이원화돼
             #   오늘의 결함[빈 좌석을 생존으로 오인]이 다른 얼굴로 재발한다). 구 데몬은 이 키가 없어
@@ -4742,7 +4742,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                             jevent(j, _r, "spawn", "empty_seat_reap_held_human_input",
                                    "빈 좌석 %s 조건부 회수를 데몬이 거절(%s) → 닫지 않음 · fresh 강등 이번 회차 보류"
                                    % (_ref, ((getattr(_rr, "stderr", "") or "").strip()[-160:])))
-                            log("★F2 %s: 빈 좌석 %s 조건부 회수 거절(그 사이 사람 입력) → 보류" % (_r, _ref))
+                            log("★F2 %s: 빈 좌석 %s 조건부 회수 거절 → 보류" % (_r, _ref))
                             continue
                         jevent(j, _r, "spawn", "empty_seat_reaped" if getattr(_rr, "returncode", 1) == 0
                                else "empty_seat_reap_failed",
@@ -4755,12 +4755,20 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                         rr["fresh_held"] = rr["restore_held"] = "human_input"
                         held_notes[_r] = "복원 보류 — 창에 쓰던 글이 있어 그대로 두었습니다. 글이 있으면 옮겨 적고 지운 뒤 다시 복원하세요."
                         _head = "옛 좌석에 사람이 쓰던 글"
+                        if all(":recent_human_input(" in w for w in _whys):
+                            rr["restore_held"] = "recent_human_input"
+                            _head = "방금 입력한 창"
+                            held_notes[_r] = "복원 보류 — 방금 입력한 창이라 그대로 두었습니다. 마지막 입력에서 30초 뒤 다시 복원하세요."
+                        elif not any(":human_draft(" in w or w.endswith(":paste_open") for w in _whys):
+                            rr["restore_held"] = "close_refused"
+                            _head = "창을 닫지 못함"
+                            held_notes[_r] = "복원 보류 — 창을 닫지 못했습니다. 쓰던 글이 있는지 확인하고 보관한 뒤 다시 복원하세요."
                     else:
                         rr["fresh_held"] = rr["restore_held"] = "seat_state_unknown"
                         held_notes[_r] = "복원 보류 — 창 상태를 확인하지 못해 그대로 두었습니다. 쓰던 글이 있는지 보고, 있으면 옮겨 적은 뒤 다시 복원하세요."
                         _head = "옛 좌석의 지금 상태를 못 얻음"
-                        if _r not in launched | launch_unknown | _maybe_sat:
-                            _undo_spawn_order(_r)  # 이번 회차에 기동 줄을 치지 않았다 — 재스폰 상한을 쓰지 않는다
+                    if _r not in launched | launch_unknown | _maybe_sat:
+                        _undo_spawn_order(_r)  # 이번 회차에 기동 줄을 치지 않았다 — 재스폰 상한을 쓰지 않는다
                     mark_stage(j, _r, "spawn", False,
                                "fresh 강등 보류 — %s(%s) · 닫지 않음 · 사람 단계" % (_head, ", ".join(_whys)))
                     if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
@@ -4841,7 +4849,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
                 _clear_force(rr)                    # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
-                if rr.get("restore_held") in ("agent_unknown", "human_input", "seat_state_unknown"):
+                if rr.get("restore_held") in ("agent_unknown", "human_input", "recent_human_input", "close_refused", "seat_state_unknown"):
                     rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.
@@ -5120,6 +5128,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=_summary)
     if os.environ.get("PHOENIX_NOTICE_RUN"):  # 빈 목록도 이번 회차가 끝까지 돈 표시(NOOP 포함)
         j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
+        # 명시한 null 만 생존 미상이다. 이 칸이 없는 옛 데몬에서는 안내를 영영 붙들지 않는다.
+        j["feed_unknown"] = any("agent_alive" in s and s["agent_alive"] is None
+                                for r in liveness_unknown_roles for s in live.get(r, []) if not s["exited"])
         try:
             _atomic_write_json(journal_path(socket, ticket), j)  # 복원 잠금 안 — 윈도우의 잠깐 거절은 되풀이
         except OSError as exc: log("복원 안내 기록 실패: %s" % exc)

@@ -117,6 +117,45 @@ class LastLook(unittest.TestCase):
         self.assertEqual((self.closed, self.launched), ([], 0))
         self.assertEqual(self.held, ["1", [["master", 1, "human_input"]]])
 
+    def test_cysr_1128_recent_or_refused_is_not_a_draft(self):
+        for reason, seat in [("recent_human_input", dict(human_idle_secs=4)), ("close_refused", {})]:
+            with self.subTest(reason=reason):
+                self.force()
+                self.m.cys = lambda *a, **kw: NS(returncode=1, stderr="busy") if a[0] == "close-surface" else self.cys(*a, **kw)
+                self.assertEqual(self.boot(draft=0, **seat), 1)
+                self.assertEqual(self.launched, 0)
+                self.assertEqual(self.rr["fresh_held"], "human_input")
+                self.assertEqual(self.held, ["1", [["master", 1, reason]]])
+                self.assertNotIn("쓰던 글이 있어", json.dumps(self.result, ensure_ascii=False))
+
+    def test_cysr_1128_draft_does_not_spend_launches(self):
+        self.force()
+        for n in range(6):
+            self.assertEqual(self.boot(run=str(n)), 1)
+            self.assertEqual((self.closed, self.launched, self.count), ([], 0, 0))
+        self.assertEqual(self.boot(draft=0), 0)
+        self.assertEqual((len(self.closed), self.launched), (1, 1))
+
+    def test_cysr_1128_failed_launch_before_draft_still_counts(self):
+        self.boot()
+        self.assertEqual(self.count, 1)
+        self.force()
+        self.boot(refused=False)
+        self.assertEqual(self.count, 2)
+
+    def test_cysr_1128_unknown_is_distinct_from_old_daemon(self):
+        self.force()
+        os.environ["PHOENIX_NOTICE_RUN"] = "now"
+        row = dict(surface_ref="surface:1", role="master", exited=False, agent_alive=None)
+        self.seats, self.looks = [row], None
+        for expected in (True, False):
+            result = self.m.run_restore(self.sock, include_master=True, no_breaker=True, print_result=False)
+            self.assertEqual(self.m.restore_exit_code(result), 0)
+            self.assertEqual(result["liveness_unknown_roles"], ["master"])
+            journal = self.m.load_journal(self.sock, "default")
+            self.assertEqual(journal.get("feed_unknown", False), expected)
+            row.pop("agent_alive", None)
+
     def test_controls_close_as_before(self):
         quiet = ("--reap", "--if-quiet", "1.5", "--if-quiet-stamp", "s")
         for tag, last, seat, want in (("조용한 창", "ok", {}, quiet), ("이미 닫힌 창", "gone", {}, ("--reap",)),

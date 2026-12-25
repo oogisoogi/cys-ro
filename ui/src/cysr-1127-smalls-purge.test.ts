@@ -10,19 +10,23 @@ const code = new Bun.Transpiler({ loader: "ts" }).transformSync(src.slice(start,
 const SOCKET = "/h/.local/state/cys-dept-dept-2/cys.sock";
 const NONE = "[destroy] 등록된 부서 없음: dept-2";
 
-type Case = { error: string; depts?: Record<string, { socket: string }>; windows?: boolean };
+type Case = { error: string; depts?: Record<string, { socket: string }>; windows?: boolean; status?: "alive" | "timeout" };
 async function press(o: Case) {
   const ws = { socket: SOCKET, name: "앞 부서", deptGen: "A" };
   const other = { socket: "/h/other.sock" };
   const workspaces: unknown[] = [other, ws];
   const sticky: string[] = [], toasts: string[] = [];
   const deps = {
-    workspaces, IS_WINDOWS: !!o.windows, sameSocket, T_REG: 10, rpcT: (p: unknown) => p, daemonActionBlocked: () => false,
+    workspaces, IS_WINDOWS: !!o.windows, sameSocket, T_REG: 10, T_STATUS: 10, rpcT: (p: unknown) => p, daemonActionBlocked: () => false,
     render() {}, saveLayout() {}, dismissToast() {}, detachPane() {}, collectSids: () => [], wsLabel: () => ws.name,
     purgeConfirmModal: () => true,
     stickyToast(_i: string, _k: string, title: string, text: string) { sticky.push(`${title} ${text}`); },
     toast(_k: string, title: string, text: string) { toasts.push(`${title} ${text}`); },
-    async invoke(cmd: string) {
+    async invoke(cmd: string, args?: { socket: string }) {
+      if (cmd === "daemon_status" && args?.socket === SOCKET) {
+        if (o.status === "alive") return {};
+        throw Error(o.status === "timeout" ? "rpc timeout" : "connection refused");
+      }
       if (cmd === "dept_purge_preview_by_socket") return { name: "dept-2", gen: null, exists: false };
       if (cmd === "list_depts") { if (!o.depts) throw Error("depts.json 판독 실패"); return { depts: o.depts }; }
       throw Error(o.error);
@@ -60,4 +64,11 @@ it("윈도우는 소켓의 철자로 못 찾았을 수 있어 관리자 안내�
   const r = await press({ error: NONE, depts: {}, windows: true });
   expect(r.left).toBe(true);
   expect(r.sticky[0]).toContain("관리자");
+});
+
+it("cysr_1128 옛 집의 소켓이 답하거나 확인이 늦으면 탭을 남긴다", async () => {
+  for (const status of ["alive", "timeout"] as const) {
+    const r = await press({ error: NONE, depts: {}, status });
+    expect([r.left, r.kept, r.sticky.length, r.toasts.length]).toEqual([true, true, 1, 0]);
+  }
 });

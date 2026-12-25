@@ -17,7 +17,7 @@ async function press(before: Depts | null, after: Depts | null, tab: Record<stri
   const workspaces: unknown[] = [{ socket: "/h/other.sock" }, ws];
   const sent: Record<string, unknown>[] = [], sticky: string[] = [], toasts: string[] = [], purged: string[] = [];
   const deps = {
-    workspaces, IS_WINDOWS: false, sameSocket, T_REG: 10, rpcT: (p: unknown) => p, daemonActionBlocked: () => false,
+    workspaces, IS_WINDOWS: false, sameSocket, T_REG: 10, T_STATUS: 10, rpcT: (p: unknown) => p, daemonActionBlocked: () => false,
     render() {}, saveLayout() {}, dismissToast() {}, detachPane() {}, collectSids: () => [], wsLabel: () => ws.name,
     purgeConfirmModal() { depts = after; return true; },
     stickyToast(_i: string, _k: string, title: string, text: string) { sticky.push(`${title} ${text}`); },
@@ -25,6 +25,7 @@ async function press(before: Depts | null, after: Depts | null, tab: Record<stri
     async invoke(cmd: string, args: Record<string, unknown>) {
       if (cmd === "dept_purge_preview_by_socket") return { name: "dept-2", gen, exists: false };
       if (cmd === "list_depts") { if (!depts) throw Error("depts.json 판독 실패"); return { depts }; }
+      if (cmd === "daemon_status") throw Error("connection refused");
       sent.push(args);
       const now = depts?.["dept-2"];
       if (!now) throw Error("[destroy] 등록된 부서 없음: dept-2");

@@ -10348,6 +10348,7 @@ fn preflight_retry_note(marker: &Value, pack_dir: &std::path::Path) -> Option<(S
     let times = n.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
     // 끝까지 돌고 파일 하나를 못 고친 점검도 같은 칸에 적힌다(javis_bootstrap `_preflight_retry_reason`) — 훅은 빠지지 않았다.
     let left = match reason {
+        "C16" if r["bom"] == true => Some("schedule.json과 agents.json 등 설정 파일"),
         "C16" => Some("schedule.json"),
         "bom" => Some("agents.json 등 설정 파일"),
         _ => None,
@@ -46878,6 +46879,13 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert_eq!(diag_hook(&ctx, true).status, DiagStatus::Ok);
         assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cysr_1128_doctor_names_both_files() {
+        let marker = serde_json::json!({"preflight_retry":{"n":1,"reason":"C16","bom":true}});
+        let (detail, _) = preflight_retry_note(&marker, std::path::Path::new(".")).unwrap();
+        assert!(detail.contains("schedule.json") && detail.contains("agents.json"), "{detail}");
     }
 
     /// ★TICKET=cysr-1124-win-firstboot-1217: 각성 훅이 다 있어도 마커에 「preflight 중간에 멈춤」 기록이 있으면 hook = Warn.

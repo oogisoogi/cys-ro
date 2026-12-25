@@ -174,6 +174,13 @@ class Bom(Dept):
                 rc = pf.main()
             return rc, out.getvalue()
 
+    def test_cysr_1128_schedule_and_config(self):
+        self.reply = lambda cmd, timeout: (1, "[WARN] C16.report-schedule — [schedule-retry]\n"
+                                             "[FAIL] C05.agents-json — [bom-retry]\npreflight: NOT READY") if cmd[-1] == "--fix" else (0, "")
+        self.assertEqual(boot._cmd_run_chain(boot._Log()), 0)
+        retry = json.loads(self.marker.read_bytes())["preflight_retry"]
+        self.assertEqual((retry["reason"], retry.get("bom")), ("C16", True))
+
     def check_retry(self, cid, name, doc):
         self.cid = cid
         path = self.pack / name

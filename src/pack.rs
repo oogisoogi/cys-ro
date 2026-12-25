@@ -6747,10 +6747,18 @@ pub fn install_staged(
     authorize_pack_write(&dir, auth)?;
     recover_interrupted_swap(&dir)?;
     let staging = init_staging_dir(&dir);
+    let drop_staging = || { let _ = std::fs::remove_dir_all(&staging); };
+    // 견주는 글은 위 복사(copy_dir_all)와 같은 눈으로 읽는다 — 링크는 따라가고, 일반 파일이 아닌 것(폴더 · FIFO)은 견줄 글이 없는 것이다.
+    // 링크라고 거절하면 예약 파일을 링크로 둔 집은 설치가 영영 안 된다. 정말 못 읽을 때(권한)만 멈춘다.
     let snapshot = |root: &Path| {
         let p = root.join("schedule.json");
-        if matches!(p.try_exists(), Ok(false)) { return Ok(None); }
-        read_regular_nofollow(&p).ok().flatten().map(Some).ok_or("예약을 읽지 못해 설치를 멈췄습니다.")
+        match std::fs::metadata(&p) {
+            Ok(m) if !m.is_file() => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(_) => std::fs::read(&p).map(Some),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| format!("예약을 읽지 못해 설치를 멈췄습니다({}: {e})", p.display()))
     };
     // 복사 뒤 예약이 바뀌면 최신본으로 한 번만 다시 준비한다(삭제·붙박이·백업 모두 같은 판정).
     let mut retried = false;
@@ -6775,7 +6783,7 @@ pub fn install_staged(
         }
         // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
         let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
-        let before = snapshot(&staging)?;
+        let before = snapshot(&staging).inspect_err(|_| drop_staging())?;
         let result = match install_into(
             staging.clone(),
             items.iter().copied(),
@@ -6806,10 +6814,9 @@ pub fn install_staged(
         }
         if !dir.try_exists().unwrap_or(true) && before.is_none() {
             rename_with_retry(&staging, &dir, &|a, b| std::fs::rename(a, b), SWAP_RENAME_WAIT)
-                .map_err(|e| format!("staging→pack_dir rename 실패: {e}"))?;
+                .map_err(|e| format!("staging→pack_dir rename 실패: {e}")).inspect_err(|_| drop_staging())?;
             break result;
         }
-        let drop_staging = || { let _ = std::fs::remove_dir_all(&staging); };
         let lock = lock_swap_schedule(&dir, SWAP_SCHEDULE_LOCK_WAIT, SWAP_SCHEDULE_LOCK_STALE).inspect_err(|_| drop_staging())?;
         let latest = snapshot(&dir).inspect_err(|_| { let _ = std::fs::remove_dir(&lock); drop_staging(); })?;
         if latest != before {
@@ -16678,6 +16685,44 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let err = super::install_staged(false, None, false).unwrap_err();
         assert!(err.contains("staging 복사 실패") && pd.join("schedule.json").is_file() && !init_staging_dir(&pd).exists(), "{err}");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 예약 파일의 꼴이 보통이 아니어도 1.1.27 처럼 설치된다(링크 = 따라간 글을 지킴 · FIFO = 붙박이로 새로). 폴더는 1.1.27 처럼 검증에서, 못 읽는 글은 복사에서 멈추고, 어느 쪽도 준비 폴더를 안 남긴다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a1_schedule_shapes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = r#"{"jobs":[{"id":"mine"}]}"#;
+        let mut got = Vec::new();
+        for shape in ["link", "dir", "fifo", "locked"] {
+            let (base, pd, _env) = txn_prestate(&format!("shape-{shape}"), &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+            let p = pd.join("schedule.json");
+            std::fs::write(&p, mine).unwrap(); // 설치 뒤에 사람이 더한 예약
+            let real = base.join("real.json");
+            match shape {
+                "locked" => std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0)).unwrap(),
+                "link" => {
+                    std::fs::rename(&p, &real).unwrap();
+                    std::os::unix::fs::symlink(&real, &p).unwrap();
+                }
+                _ => {
+                    std::fs::remove_file(&p).unwrap();
+                    if shape == "dir" { std::fs::create_dir(&p).unwrap(); } else {
+                        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                    }
+                }
+            }
+            let ok = super::install_staged(false, None, false).is_ok();
+            let is_file = p.is_file();
+            if shape == "locked" { std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+            let kept = is_file && std::fs::read_to_string(&p).unwrap().contains("mine");
+            let left = std::fs::read_dir(pd.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".pack-staging"));
+            got.push((shape, ok, is_file, kept, left));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert_eq!(got, [("link", true, true, true, false), ("dir", false, false, false, false), ("fifo", true, true, false, false), ("locked", false, true, true, false)]);
     }
 
     #[test]

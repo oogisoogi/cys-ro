@@ -267,6 +267,7 @@ class Coalescer:
 #   ① 대상 surface가 shell 프롬프트 상태면 Return 주입 = 즉시 실행이다. 이는 기능
 #      그 자체이며 신뢰 주체(오너)의 실수 방지를 위해 개행 제거·1줄 강제만 한다.
 #   ② GET / 를 읽을 수 있는 로컬 주체는 토큰을 얻는다 — localhost 바인딩이 경계.
+#      (이름 바꿔치기로 이 컴퓨터인 척하는 웹 쪽은 host_ok 가 막는다)
 # v2 부서 한정 키(DESIGN-dept-qualified-keys-v2 §3·C2): 정식 노드 키는 <slug>@surface:N.
 # 구분자 @ (v2.0의 # 교체 — # 은 URL fragment 라 /peek GET 에서 서버에 키가 잘려 도달).
 CMD_KEY_RE = re.compile(r"^[a-z0-9_-]{1,32}@surface:\d{1,8}$")
@@ -276,6 +277,19 @@ CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 def allowed_origins(port):
     return {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
             "tauri://localhost", "http://tauri.localhost"}
+
+
+def host_ok(hosts):
+    """이 컴퓨터의 이름으로 온 요청인가 (순수 함수). hosts = 받은 Host 머리글 전부.
+
+    바깥 웹 쪽이 제 이름을 127.0.0.1 로 바꿔치기하면(DNS rebinding) 브라우저에게는 같은 출처라 GET / 의 토큰을 읽고
+    /peek 까지 간다 — Origin·토큰 관문이 못 막는다. 그때도 Host 는 바깥 이름 그대로다. 포트는 보지 않는다(다른 포트로
+    이어 쓰는 분). Host 가 없으면 지나간다(브라우저는 늘 보낸다)."""
+    for h in hosts or ():
+        m = re.fullmatch(r"(\[[^\]]*\]|[^:\[\]]*)(?::\d*)?", h.strip().lower())
+        if not m or re.sub(r"\.$", "", m[1]) not in ("127.0.0.1", "localhost", "[::1]"):
+            return False
+    return True
 
 
 def cors_header_for(method, origin, origins):
@@ -2081,6 +2095,15 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(fmt, str) and fmt.startswith("Request timed out"):
             with _STATS_LOCK:
                 _STATS["timeouts"] += 1
+
+    def parse_request(self):  # GET·POST·OPTIONS 가 모두 지나는 한 자리(TICKET=cysr-1127-hud-host-1225)
+        if not super().parse_request():
+            return False
+        if host_ok(self.headers.get_all("Host")):
+            return True
+        self.close_connection = True
+        self._send(403, "text/plain", b"bad host")
+        return False
 
     def _send(self, code, ctype, body, cache=False):
         self.send_response(code)

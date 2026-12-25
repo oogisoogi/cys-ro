@@ -4244,6 +4244,21 @@ pub(crate) fn queue_fence_lines_seat(daemon: &Daemon, s: &Arc<crate::state::Surf
     cfg!(unix) && direct_fence_seat_ok(s) && s.bracketed_paste.load(Ordering::Relaxed) && !direct_fence_disabled(daemon)
 }
 
+/// 본문의 쓰기 계획(제 Return 은 부르는 쪽이 붙인다) — 줄마다 싼 글은 표식이 본문 바이트에 든 채로, 그 밖은 종전 봉투 하나로.
+pub(crate) fn body_plan(text: &str, by_lines: bool) -> crate::agent_write::Plan {
+    if by_lines {
+        crate::agent_write::Plan::raw(&fence_lines(text))
+    } else {
+        crate::agent_write::Plan::paste(text)
+    }
+}
+
+/// ★1.1.28(TICKET=cysr-1128-fence2-1226) 데몬이 만든 글(예약 · 채널)의 계획 — 큐 배달과 같은 좌석 술어 · 같은 글 판정 · 같은 손잡이. 꼬리표가 붙을
+/// 글이면 맨 앞의 이름표(`[schedule …]` · `[CH:…]`)도 `<pasted_content>` 뒤로 밀려, 앞 글자로 기계 글을 가르는 쪽(임무 관문의 라벨 층)이 못 알아봤다.
+pub(crate) fn daemon_made_plan(daemon: &Daemon, s: &Arc<crate::state::Surface>, text: &str) -> crate::agent_write::Plan {
+    body_plan(text, fence_big_by_lines(text) && queue_fence_lines_seat(daemon, s))
+}
+
 /// 한 줄을 표식으로 — [`FENCE_CHUNK_MAX_UNITS`] 를 넘으면 잘라 잇는다(빈칸 뒤를 먼저 고르고, 없으면 글자 경계). 이은 표식 사이에는 아무것도 없어 글은 그대로다.
 fn push_fenced_line(out: &mut String, line: &str) {
     let mut rest = line;

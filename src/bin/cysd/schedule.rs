@@ -2849,7 +2849,7 @@ fn inject_on(
         crate::delivery::digest_text(&text),
     );
     let outcome = Arc::new(std::sync::Mutex::new(None));
-    let plan = crate::agent_write::Plan::paste(&text).with_submit(500, 0);
+    let plan = crate::handlers::daemon_made_plan(daemon, surface, &text).with_submit(500, 0);
     let mut settle = ScheduleSettle {
         daemon: Arc::downgrade(daemon),
         surface: Arc::downgrade(surface),
@@ -9258,6 +9258,51 @@ mod s_a_push_tests {
 
     fn done(s: &Arc<crate::state::Surface>) {
         let _ = s.child.lock().unwrap().kill();
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-fence2-1226) 여러 줄 예약 글은 claude 좌석에 줄마다 싸여 가고(이름표가 첫 표식의 맨 앞 · 표식을 걷으면 원문 그대로), 꼬리표가
+    /// 안 붙을 글 · 다른 에이전트 · 표식을 안 켠 좌석은 종전 봉투와 같은 바이트다. 입력칸 대조용 기록은 원문이다.
+    #[cfg(unix)]
+    #[test]
+    fn multi_line_push_is_fenced_line_by_line_on_a_claude_seat_only() {
+        let (d, s0) = rig("fence2-sched");
+        done(&s0);
+        let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+        let six = "[heartbeat] 주간 집계\n[최근 7일]\n\n• 도구 채택: 없음\n• 비용: $0.00\n(끝)";
+        let lines = format!("{}\n{}\n\n{}\n{}\n{}\r", f("[heartbeat] 주간 집계"), f("[최근 7일]"), f("• 도구 채택: 없음"), f("• 비용: $0.00"), f("(끝)"));
+        let two = "[schedule j] 첫 줄\n둘째 줄";
+        for (i, (agent, bp, text, want)) in [
+            ("claude", true, six, lines.clone()),
+            ("claude", true, two, format!("{}\r", f(two))),
+            ("codex", true, six, format!("{}\r", f(six))),
+            ("claude", false, six, format!("{}\r", f(six))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = std::env::temp_dir().join(format!("cys-fence2-{}-{i}", std::process::id()));
+            let s = d
+                .create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, Some(format!("worker-{}", i + 1)), 24, 80)
+                .expect("seat");
+            crate::governance::test_wait_seat_runs(&s, "cat", &[]);
+            d.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+            s.agent_seen.store(true, Ordering::Relaxed);
+            s.bracketed_paste.store(bp, Ordering::Relaxed);
+            h_paint(&s, H_IDLE_SCREEN);
+            assert_eq!(deliver_push(&d, &job("fence2"), s.id, text, None), Ok("pushed"), "{i}");
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::fs::metadata(&out).map_or(0, |m| m.len() as usize) < want.len() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let got = std::fs::read(&out).unwrap_or_default();
+            let _ = std::fs::remove_file(&out);
+            assert!(got == want.as_bytes(), "{i}: {:?}\n want {want:?}", String::from_utf8_lossy(&got));
+            assert_eq!(String::from_utf8(got).unwrap().replace("\x1b[200~", "").replace("\x1b[201~", ""), format!("{text}\r"), "{i}: 표식을 걷으면 원문");
+            let flat = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert_eq!(flat(&s.inject_track.last_body().unwrap().norm), flat(text), "{i}: 입력칸 대조용 기록 = 원문");
+            done(&s);
+        }
     }
 
     /// Refuses every admission: zero bytes.

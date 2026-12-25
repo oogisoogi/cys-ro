@@ -13172,12 +13172,7 @@ pub(crate) struct Delivered {
 impl Delivered {
     /// 이 배달이 쓰는 본문 + 제 Return. 줄마다 싼 글은 표식이 본문 바이트에 든 채로 간다(직접 경로와 같은 꼴).
     fn plan(&self) -> crate::agent_write::Plan {
-        let p = if self.by_lines {
-            crate::agent_write::Plan::raw(&crate::handlers::fence_lines(&self.body))
-        } else {
-            crate::agent_write::Plan::paste(&self.body)
-        };
-        p.with_submit(400, 0)
+        crate::handlers::body_plan(&self.body, self.by_lines).with_submit(400, 0)
     }
 }
 

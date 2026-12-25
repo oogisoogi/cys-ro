@@ -1230,6 +1230,15 @@ fn launch_text_accepted(sid: u64) -> bool {
     !launch_was_zero(sid) && (lease_launch_sent(sid) || launch_sent_fresh(sid))
 }
 
+/// 기동 글이 들어간 뒤 입력(Return · 지시)이 거절된 새 창의 안내. 복원이면 그 창의 1회 표식(5분)이 남아 바로 다시 복원하면 건너뛴다.
+fn kept_after_launch_text(role: &str, sid: u64, restore: bool) -> String {
+    let wait = if restore { "5분 뒤 " } else { "" };
+    format!(
+        "기동 글이 들어간 뒤 입력이 거절됐습니다. 창({})을 확인해 프로그램이 떠 있으면 `cys reinject --role {role}`, 빈 창이면 {wait}다시 복원(`cys restore`)해 주세요.",
+        surface_ref(sid)
+    )
+}
+
 /// ★(B-360 R2 revise · head decision) Which write a kept pane's REFUSED / UNKNOWN came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeptWrite {
@@ -23087,15 +23096,19 @@ fn run_launch_agent_opts(
             eprintln!("error: {e}");
             if is_launch_write_err(&e) {
                 // Return·폴더 승인 거절에도 같은 태그가 붙는다. 기동 글 자체가 수락되기 전만 푼다.
-                if restore && !launch_text_accepted(sid) {
-                    restore_inject_mark_release(sid);
+                if launch_text_accepted(sid) {
+                    eprintln!("[launch-agent] {}", kept_after_launch_text(role, sid, restore));
+                } else {
+                    if restore {
+                        restore_inject_mark_release(sid);
+                    }
+                    // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
+                    eprintln!(
+                        "[launch-agent] {} kept: the writer journal refused the launch command (zero bytes) — no agent was \
+                         started, the pane is an empty shell; make the journal writable, then `cys restore` / relaunch",
+                        surface_ref(sid)
+                    );
                 }
-                // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
-                eprintln!(
-                    "[launch-agent] {} kept: the writer journal refused the launch command (zero bytes) — no agent was \
-                     started, the pane is an empty shell; make the journal writable, then `cys restore` / relaunch",
-                    surface_ref(sid)
-                );
             } else {
                 eprintln!(
                     "[launch-agent] {} kept: the agent is running WITHOUT its directive (writer journal refused it) — \
@@ -29787,10 +29800,12 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 // ★(B-360 R2 revise · S62) launch-agent kept the pane (and recorded it): zero bytes of a write were typed.
                 //   No marker (the directive was not typed), not a failed launch.
                 refused += 1;
-                println!(
+                if let Some(sid) = made.filter(|s| launch_text_accepted(*s)) {
+                    println!("· {role}: {}", kept_after_launch_text(role, sid, true)); // 5분 표식이 남아 있다
+                } else { println!(
                     "· {role}: 재기동 — the writer journal refused a write (zero bytes) — pane kept, no marker; make the \
                      journal writable, then `cys reinject --role {role}` (an empty shell: `cys restore` again)"
-                );
+                ); }
             } else if rc == EXIT_WRITE_OUTCOME_UNKNOWN {
                 // ★(B-360 R2 revise · S62) a write may still land: pane kept (recorded by launch-agent), nothing re-sent,
                 //   no marker seeded (that would say "delivered"), no pack-update entry (kept panes are record-only)
@@ -62402,6 +62417,30 @@ mod b360_tests {
             assert_eq!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), !text_ok || held, "{err}");
             assert_eq!(out.contains("기동 글이 들어간 뒤 입력이 거절됐습니다"), text_ok && !held, "{out}");
             assert_eq!(r2c_count(&calls, "surface.create"), 0);
+        }
+    }
+
+    /// R3(TICKET=cysr-1127-smalls-1225): 새 창 갈래의 안내는 표식과 맞는다 — 표식이 남으면 5분 뒤, 풀렸으면 바로 다시 복원.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1127_fresh_refusal_notice_matches_mark() {
+        let ok = r2c_ok(json!({}));
+        let refused = r2c_reply(&journal_err());
+        let held = r2c_ok(json!({"held": "awaiting_submit", "request_id": "r-1"}));
+        for (launch, directive, enter, released) in [
+            (refused.clone(), ok.clone(), ok.clone(), true), // 기동 글 0바이트
+            (held, ok.clone(), refused.clone(), true),       // 글도 Return 도 0바이트
+            (ok.clone(), ok.clone(), refused.clone(), false), // 글은 들어가고 Return 거절
+            (ok.clone(), refused, ok, false),                // 프로그램은 뜨고 지시 거절
+        ] {
+            let (rc, out, err, _, _) = r2r_restore_with_return(vec![("worker", R2rMode::Fresh { sid: 9, launch, directive })], enter);
+            assert_eq!(rc, 90, "{out} {err}");
+            assert_eq!(err.contains("surface:9 의 복원 1회 표식을 풀었다"), released, "{err}");
+            let line = out.lines().find(|l| l.contains("worker") && l.contains("cys reinject --role worker")).unwrap_or_else(|| panic!("{out}"));
+            assert_eq!(line.contains("5분 뒤"), !released, "{line}");
+            assert_eq!(line.contains("no marker"), released, "{line}");
+            // 창을 띄운 쪽(stderr)도 같은 말을 한다.
+            assert!(released || !err.contains("(zero bytes) — no agent was started"), "{err}");
         }
     }
 

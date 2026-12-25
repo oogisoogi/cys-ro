@@ -921,7 +921,8 @@ def cmd_destroy(args):
         targets = list(depts) if args.all else ([args.dept] if args.dept else [])
         expect_gen = args.expect_gen
         if not args.all and args.dept and args.dept not in depts:
-            targets = [n for n, e in depts.items() if e.get("mission_key") == args.dept]
+            targets = [] if os.environ.get("CYS_DEPT_NAME_ONLY") == "1" else [
+                n for n, e in depts.items() if e.get("mission_key") == args.dept]
             if len(targets) > 1:
                 sys.stderr.write(f"[destroy] {args.dept}: --dept 로 하나를 고르세요: {', '.join(targets)}\n")
                 return 4

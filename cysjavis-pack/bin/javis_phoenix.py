@@ -1854,7 +1854,7 @@ def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
     return f  # 못 잡아도 핸들 보유(fail-open·무한 블록 금지)
 
 
-def _roster_observation(old, row, same_source=False):
+def _roster_observation(old, row, same_source=False, windows=None):
     """등록 전 빈 줄은 앞 줄 통째로 보존한다. 다른 대화의 번호·폴더·계정을 칸별로 섞지 않는다."""
     before = row.get("resuming")  # cysd row_to_resume — 실제 관측(topology)은 고치지 않는다.
     if isinstance(before, dict) and before.get("role") == row.get("role"):
@@ -1872,9 +1872,29 @@ def _roster_observation(old, row, same_source=False):
     if same_source:
         # 데몬 prefer_pinned_rows: 같은 계정·프로그램이면 빈 번호 대신 번호 있는 줄을 먼저 준다.
         def account(e):
-            return value(e, "seat_profile") or value(e, "claude_config_dir")
+            path = value(e, "seat_profile") or value(e, "claude_config_dir")
+            if not path or not (IS_WINDOWS if windows is None else windows):
+                return path
+            # claude_tui::normalize_profile_path — 비교에만 쓰고 저장 줄은 그대로 둔다.
+            p = path.strip().replace("\\", "/").lower()
+            p = "//" + p[8:] if p.startswith("//?/unc/") else p.removeprefix("//?/")
+            if p.startswith("//"):
+                prefix = "//"
+            elif p[1:2] == ":":
+                prefix = p[:3] if p[2:3] == "/" else p[:2]
+            else:
+                prefix = "/" if p.startswith("/") else ""
+            parts = []
+            for part in p[len(prefix):].split("/"):
+                if part in ("", "."):
+                    continue
+                if part == ".." and len(parts) > (2 if prefix == "//" else 0) and parts[-1] != "..":
+                    parts.pop()
+                elif part != ".." or not prefix.endswith("/"):
+                    parts.append(part)
+            return prefix + "/".join(parts)
         prefer = (not value(old, "session_id") and value(row, "session_id")
-                  and (not account(old) or account(old) == account(row))
+                  and ((before_dir := account(old)) is None or before_dir == account(row))
                   and all(not value(old, k) or old[k] == row.get(k) for k in ("agent", "config_dir_authority")))
         return row if prefer or _restore_config_dir(old)[1] else old
     # 명시된 다른 agent·대화·프로필 또는 새 계정 거부를 옛 줄로 덮지 않는다.

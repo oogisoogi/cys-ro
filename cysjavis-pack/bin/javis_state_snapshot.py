@@ -525,10 +525,15 @@ def _cleanup_tmp(gen_root):
     return removed
 
 
+def _manifest_encodings():
+    # PYTHONUTF8=1이면 기본값도 UTF-8이다. 옛 윈도우 목록은 시스템 글자표로 다시 읽는다.
+    return ("utf-8", "mbcs" if IS_WINDOWS else None)
+
+
 def stored_topology(gdir, state_dir):
     """본부 topology 의 세대 내 경로. 부서 것만 있는 세대도 이름이 topology.json 일 수 있다."""
     legacy = os.path.join(gdir, "topology.json")
-    for enc in ("utf-8", None):  # do_verify 와 같은 옛 기본 인코딩 호환
+    for enc in _manifest_encodings():
         try:
             with open(os.path.join(gdir, "manifest.json"), encoding=enc) as f:
                 manifest = json.load(f)
@@ -864,7 +869,7 @@ def _coverage_keys(gen_root, name):
     · manifest 판독 실패 → ("?",) 전용 풀 — ⛔측정 불능을 정상 레인 키에 접지 않는다."""
     mp = os.path.join(gen_root, name, "manifest.json")
     manifest = None
-    for enc in ("utf-8", None):   # do_verify 와 같은 두 해석(옛 기본 인코딩 manifest)
+    for enc in _manifest_encodings():
         try:
             with open(mp, encoding=enc) as f:
                 manifest = json.load(f)
@@ -968,7 +973,7 @@ def do_verify(gen_root=GEN_ROOT, gen=None):
             #   (같은 기본 인코딩의 기계에서 쓴 옛 세대까지다 — 다른 인코딩의 기계로 옮긴 옛 세대는 보장하지 않는다.)
             manifest = None
             _first_err = None
-            for _enc in ("utf-8", None):
+            for _enc in _manifest_encodings():
                 try:
                     with open(mpath, encoding=_enc) as f:
                         _cand = json.load(f)

@@ -9883,11 +9883,9 @@ async function purgeDept(ws: Workspace) {
   };
   // 옛 배치에서 읽은 탭도 확인 창을 열기 전에 세대를 고정한다. 잔여 자료는 부서 부재 조건을 지킨다.
   let expectGen = ws.deptGen;
-  if (!expectGen && !ws.purgeRemainder) {
-    try { expectGen = (await currentDept())?.[1].gen; } catch { /* 목록 미상은 종전대로 */ }
-  }
   let info: {
     name?: string;
+    gen?: string | null;
     size_bytes?: number;
     mtime_secs?: number;
     is_last?: boolean | null;
@@ -9904,6 +9902,10 @@ async function purgeDept(ws: Workspace) {
   if (info.depts_unreadable)
     toast("health", "⚠ 부서 목록을 읽을 수 없음", deptRegistryUnreadableNote(info.depts_unreadable));
   const nm = info.name || wsLabel(ws);
+  if (!expectGen && !ws.purgeRemainder) {
+    if ("gen" in info) expectGen = info.gen || undefined;
+    else try { expectGen = (await currentDept())?.[1].gen; } catch { /* 옛 미리보기 */ }
+  }
   const bytes = Number(info.size_bytes || 0);
   const sizeHuman =
     bytes >= 1e9
@@ -9934,7 +9936,7 @@ async function purgeDept(ws: Workspace) {
     // 실패 사실 자체를 인지하지 못했다("눌러도 무반응"). 재시도 진입 시 이전 실패는 갱신/해소된다.
     const failId = `purge-fail-${socket}`;
     try {
-      const target = expectGen ? { socket, expectGen } : { socket };
+      const target = { socket, ...(expectGen ? { expectGen } : {}), ...("gen" in info && IS_WINDOWS ? { expectName: nm } : {}) };
       await invoke("purge_dept_daemon_by_socket", ws.purgeRemainder ? { ...target, expectAbsent: true } : target);
     } catch (e) {
       // 윈도우의 부서 자료는 삭제를 되풀이해도 옮겨지지 않는다. 검증기가 잔존을 확인한 때만 구분한다.
@@ -9955,6 +9957,8 @@ async function purgeDept(ws: Workspace) {
           saveLayout();
         } catch { /* 목록을 못 읽으면 앞 세대를 그대로 둔다 — 다음에도 안전하게 거절된다. */ }
         stickyToast(failId, "watchdog", "부서 목록이 바뀌었습니다", `부서 목록이 바뀌어 삭제를 멈췄습니다. ${now}지울 부서가 맞는지 다시 확인하고 완전 삭제를 한 번 더 눌러 주세요.`, undefined, String(e));
+      } else if (String(e).includes("[destroy] 등록된 부서 없음") && IS_WINDOWS) {
+        stickyToast(failId, "watchdog", "부서를 찾지 못했습니다", "앱 관리자에게 이 알림을 보여 주고 부서 목록과 남은 자료를 확인해 주세요.", undefined, String(e));
       } else if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
       } else {

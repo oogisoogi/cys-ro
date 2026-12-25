@@ -3573,6 +3573,10 @@ fn row_to_resume(row: &serde_json::Value) -> &serde_json::Value {
 /// 같은 역할의 번호 있는 첫 줄을 통째로 그 자리에 둔다(역할 순서 유지 · 다른 계정으로 바꾸지 않는다).
 /// 돌려주는 값 = 계정·대화·프로그램이 서로 다른 줄이 겹친 역할.
 fn prefer_pinned_rows(rows: &mut [Value]) -> std::collections::HashSet<String> {
+    prefer_pinned_rows_for(rows, cfg!(windows))
+}
+
+fn prefer_pinned_rows_for(rows: &mut [Value], windows: bool) -> std::collections::HashSet<String> {
     let mut conflicts = std::collections::HashSet::new();
     // restore_config_dir 처럼 관측한 프로필이 기록값보다 먼저다. 저장 중에는 폴더를 열지 않는다.
     fn account(row: &Value) -> Option<&str> {
@@ -3592,19 +3596,24 @@ fn prefer_pinned_rows(rows: &mut [Value]) -> std::collections::HashSet<String> {
         }
         let old = row_to_resume(&rows[pos]);
         let next = row_to_resume(&rows[i]);
+        let key = |p: &str| cys::claude_tui::normalize_profile_path(std::path::Path::new(p.trim()), true);
+        let same_account = match (account(old), account(next)) {
+            (Some(a), Some(b)) if windows => key(a) == key(b),
+            (a, b) => a == b,
+        };
         if !filled(&old["session_id"])
             && filled(&next["session_id"])
             && filled(&next["agent"])
             && next["role"] == role
-            && account(old).is_none_or(|dir| account(next) == Some(dir))
+            && (account(old).is_none() || same_account)
             && ["agent", cys::CONFIG_DIR_AUTHORITY_KEY]
                 .iter()
                 .all(|&key| !filled(&old[key]) || old[key] == next[key])
         {
             rows.swap(pos, i);
         } else if (filled(&next["session_id"]) && (old["session_id"] != next["session_id"] || old["cwd"] != next["cwd"]
-            || account(old) != account(next) || old["agent"] != next["agent"] || old[cys::CONFIG_DIR_AUTHORITY_KEY] != next[cys::CONFIG_DIR_AUTHORITY_KEY]))
-            || account(next).is_some_and(|dir| account(old) != Some(dir))
+            || !same_account || old["agent"] != next["agent"] || old[cys::CONFIG_DIR_AUTHORITY_KEY] != next[cys::CONFIG_DIR_AUTHORITY_KEY]))
+            || (account(next).is_some() && !same_account)
             || ["agent", cys::CONFIG_DIR_AUTHORITY_KEY].iter().any(|&k| filled(&next[k]) && next[k] != old[k])
         {
             conflicts.insert(role.to_owned());
@@ -33185,6 +33194,34 @@ mod tests {
         }
         drop(daemon);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cx_cysr_w1_profile_spelling_and_conflicts() {
+        use super::prefer_pinned_rows_for;
+
+        for (a, b, same) in [
+            (r"C:\Profiles\Work", "c:/profiles/work", true),
+            (r"C:\한글\Work\", "//?/c:/한글/./work/", true),
+            (r"\\?\UNC\Host\Share\A", "//host/share/a/", true),
+            (r"C:\", "c:/", true), (r"C:\", "c:", false),
+            (r"C:\Work", "d:/work", false), ("/Work", "/work", true),
+        ] {
+            let old = json!({"role":"worker","agent":"claude","claude_config_dir":a});
+            let pinned = json!({"role":"worker","agent":"claude","session_id":"saved","seat_profile":b,"claude_config_dir":"other"});
+            for windows in [true, false] {
+                let mut rows = [old.clone(), pinned.clone()];
+                let conflicts = prefer_pinned_rows_for(&mut rows, windows);
+                assert_eq!(rows[0], if windows && same { pinned.clone() } else { old.clone() });
+                assert_eq!(conflicts.contains("worker"), !(windows && same));
+                rows[0] = old.clone();
+                rows[0]["session_id"] = json!("saved");
+                rows[1] = pinned.clone();
+                assert_eq!(prefer_pinned_rows_for(&mut rows, windows).contains("worker"), !(windows && same));
+                rows[1]["cwd"] = json!("/other");
+                assert!(prefer_pinned_rows_for(&mut rows, windows).contains("worker"));
+            }
+        }
     }
 
     /// TICKET=cx-cysr-left-d3-1224 — 중복을 줄일 때 대화 번호와 그 대화의 폴더·승인 방식을 한 줄로 지킨다.

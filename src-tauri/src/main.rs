@@ -4436,14 +4436,23 @@ async fn wait_auto_restore_settled_for(socket: std::path::PathBuf, total: std::t
 /// 앞의 복원을 기다리는 상한 — 부서의 자동 복원을 기다리는 상한과 같다.
 const DEPT_RESTORE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn is_named_pipe(socket: &str) -> bool {
+    socket.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(r"\\.\pipe\"))
+}
+
 /// 같은 부서(소켓)의 복원 명령은 한 번에 하나 — 조직 복원과 부서 교대가 겹치면 같은 역할을 둘이 함께 세운다. 뒤의 것도 차례가 오면 돌린다
 /// (앞의 것은 교대 전의 엔진을 본 것일 수 있어 그 답을 나눠 쓰지 않는다 · 다 섰으면 할 것이 없다). 상한을 넘으면 종전처럼 함께 돈다. 본부 = None.
 async fn dept_restore_turn(socket: Option<&std::path::Path>, wait: std::time::Duration) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     type Turn = std::sync::Arc<tokio::sync::Mutex<()>>;
     static TURNS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Turn>> = Mutex::new(std::collections::BTreeMap::new());
+    let socket = socket?;
+    let key = match socket.to_str() {
+        Some(s) if is_named_pipe(s) => std::path::PathBuf::from(s.to_lowercase()),
+        _ => socket.to_owned(),
+    };
     let turn: Turn = {
         let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
-        turns.entry(socket?.to_owned()).or_default().clone()
+        turns.entry(key).or_default().clone()
     };
     tokio::time::timeout(wait, turn.lock_owned()).await.ok()
 }
@@ -7958,7 +7967,11 @@ fn list_depts() -> Result<Value, String> {
 
 /// ①(Fable R1 #3) 부서 수 — 판독 실패면 (None, Some(사유)). 목록은 읽혔는데 depts 칸이 없으면 0(종전과 같음).
 fn dept_count_or_unreadable() -> (Option<usize>, Option<String>) {
-    match list_depts() {
+    dept_count_from(list_depts())
+}
+
+fn dept_count_from(reg: Result<Value, String>) -> (Option<usize>, Option<String>) {
+    match reg {
         Ok(r) => (Some(r.get("depts").and_then(|d| d.as_object()).map(|o| o.len()).unwrap_or(0)), None),
         Err(e) => (None, Some(e)),
     }
@@ -8583,6 +8596,19 @@ async fn stop_dept_daemon_by_socket(socket: String) -> Result<(), String> {
     run_dept_teardown("down-sock", socket).await
 }
 
+fn purge_identity(socket: &str, reg: Option<&Value>) -> Result<(String, Option<String>), String> {
+    let fallback = || dept_name_from_socket(socket).ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"));
+    let pipe = is_named_pipe(socket) || socket.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\pipe\"));
+    let hit = reg.and_then(|r| r["depts"].as_object()).and_then(|rows| rows.iter().find(|(name, row)| {
+        !name.contains(['/', '\\', ':']) && !name.contains("..") && !name.is_empty()
+            && row["socket"].as_str().is_some_and(|s| s == socket || (pipe && s.to_lowercase() == socket.to_lowercase()))
+    }));
+    if let Some((name, row)) = hit {
+        return Ok((if pipe { name.clone() } else { fallback()? }, row["gen"].as_str().map(str::to_owned)));
+    }
+    Ok((fallback()?, None))
+}
+
 /// ★기능2(2026-07-15): 부서 완전 폐역(purge) — teardown을 넘어 대화기억(state·transcripts.db)까지
 /// 격리해 부활을 영구 차단한다. javis_org.py destroy 오케스트레이터에 일임(state·pack-dept
 /// 2디렉토리를 ~/.local/state/cys-trash/ 로 격리·묘비 영구 존치·재발견 glob 절단). CSO 전용 게이트라
@@ -8593,15 +8619,19 @@ async fn stop_dept_daemon_by_socket(socket: String) -> Result<(), String> {
 /// 홈 mv 파괴 경로였다. 백엔드 D1a 게이트(workdir_owned 선언제)가 이중 방어하나 GUI 계약도 정직하게
 /// "작업 폴더 보존"으로 고정한다(모달 고지문과 동일 커밋 — 변경 결합).
 #[tauri::command]
-async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>) -> Result<String, String> {
-    let name = dept_name_from_socket(&socket)
-        .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
+async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>, expect_name: Option<String>) -> Result<String, String> {
+    let reg = if cfg!(windows) { list_depts().ok() } else { None };
+    let (name, _) = purge_identity(&socket, reg.as_ref())?;
+    if expect_name.is_some_and(|n| n != name) {
+        return Err("gen_mismatch — 확인한 부서 이름이 바뀌었습니다.".into());
+    }
     let script = cys::pack::pack_dir().join("bin").join("javis_org.py");
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new("python3");
         inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(python3.exe) PATH 주입
         cmd.env_remove("CYS_SOCKET"); // base 레지스트리 대상(부서 소켓 오염 방지)
         cmd.env("CYS_ROLE", "cso"); // destroy 는 CSO 전용 게이트(require_cso)
+        cmd.env("CYS_DEPT_NAME_ONLY", "1");
         cmd.arg(&script)
             .arg("destroy")
             .args(["--dept", &name])
@@ -8630,13 +8660,9 @@ async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>,
 /// 읽기 전용(stat·registry 조회) — 부작용 없음.
 #[tauri::command]
 fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
-    let name = dept_name_from_socket(&socket)
-        .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
-    // state 디렉토리 = 부서 소켓의 부모(dept_socket_path 규약과 동일).
-    let state_dir = dept_socket_path(&name)
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| dept_socket_path(&name));
+    let reg = list_depts();
+    let (name, gen) = purge_identity(&socket, reg.as_ref().ok())?;
+    let state_dir = cys::daemon_state_dir(&dept_socket_path(&name));
     fn dir_size(p: &std::path::Path) -> u64 {
         let mut total = 0u64;
         if let Ok(rd) = std::fs::read_dir(p) {
@@ -8665,9 +8691,10 @@ fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
     // 부서 수(depts.json) — 1이면 이 삭제가 마지막 → CEO 강등 고지.
     // ①(TICKET=cysr-117-impl-lead · Fable R1 #3) 판독 실패 = 부서 수 미상(null) + 사유 — 0 으로 접으면
     //   「마지막 부서 → CEO 강등」 을 잘못 고지하고 초기화 미리보기가 「부서 0」 으로 보인다.
-    let (dept_count, depts_unreadable) = dept_count_or_unreadable();
+    let (dept_count, depts_unreadable) = dept_count_from(reg);
     Ok(json!({
         "name": name,
+        "gen": gen,
         "state_dir": state_dir.to_string_lossy(),
         "exists": exists,
         "size_bytes": size_bytes,
@@ -11040,6 +11067,34 @@ mod tests {
     }
 
     #[test]
+    fn cx_cysr_w1_purge_binds_preview_and_destroy() {
+        let src = include_str!("main.rs");
+        let cmd = src.split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let preview = src.split_once("fn dept_purge_preview_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(preview.contains("purge_identity(") && preview.contains(r#""gen": gen"#));
+        assert!(cmd.contains("expect_name") && cmd.contains("purge_identity("));
+        assert!(cmd.contains(r#"cmd.env("CYS_DEPT_NAME_ONLY", "1")"#));
+    }
+
+    #[test]
+    fn cx_cysr_w1_purge_pipe_identity() {
+        let pipe = r"\\.\pipe\cys-dept-DEPT-2";
+        let mut reg = json!({"depts":{
+            "dept-2":{"socket":pipe.to_lowercase(),"gen":"A"},
+            "dept-3":{"socket":r"\\.\pipe\cys-dept-dept-3","mission_key":"DEPT-2","gen":"B"}
+        }});
+        let fallback = ("DEPT-2".to_owned(), None);
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), ("dept-2".to_owned(), Some("A".to_owned())));
+        assert_eq!(purge_identity(pipe, None).unwrap(), fallback);
+        reg["depts"]["dept-2"]["socket"] = json!("/tmp/cys-dept-dept-2/cys.sock");
+        assert_eq!(purge_identity("/tmp/cys-dept-dept-2/cys.sock", Some(&reg)).unwrap(), ("dept-2".to_owned(), Some("A".to_owned())));
+        assert_eq!(purge_identity("/tmp/cys-dept-DEPT-2/cys.sock", Some(&reg)).unwrap(), fallback);
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
+        reg["depts"]["../dept-3"] = json!({"socket":pipe});
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
+    }
+
+    #[test]
     fn cx_cysr_q2_purge_passes_tab_generation() {
         let body = include_str!("main.rs").split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
         let before = body.split_once("cmd.output()").unwrap().0;
@@ -11062,6 +11117,14 @@ mod tests {
             assert!(dept_restore_turn(Some(&a), short).await.is_none(), "상한을 넘으면 놓아준다");
             drop(first);
             assert!(dept_restore_turn(Some(&a), short).await.is_some(), "앞의 것이 끝나면 다음 차례");
+            let pipe = std::path::Path::new(r"\\.\pipe\cys-dept-DEPT-2");
+            let alias = std::path::Path::new(r"\\.\PIPE\cys-dept-dept-2");
+            let held = dept_restore_turn(Some(pipe), short).await.unwrap();
+            assert!(dept_restore_turn(Some(alias), short).await.is_none());
+            drop(held);
+            assert!(dept_restore_turn(Some(alias), short).await.is_some());
+            let _unix = dept_restore_turn(Some(&a), short).await.unwrap();
+            assert!(dept_restore_turn(Some(&a.with_file_name("Q2-A.sock")), short).await.is_some());
         });
     }
 

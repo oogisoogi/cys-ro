@@ -540,6 +540,10 @@ def out(obj, rc=0):
 START_SAY = "잠깐 화면을 씁니다(약 %d초). 하시던 일은 그대로 하셔도 됩니다 — 키보드나 마우스를 쓰시면 제가 멈췄다가 쉬실 때 이어 합니다."
 DEFER_SAY = ("지금은 컴퓨터를 쓰고 계셔서 화면이 필요한 일은 나중에 하겠습니다(대기열에 올려 두었습니다). "
              "파일로 할 수 있는 일은 먼저 진행합니다.")
+DEFER_TAIL = " 화면이 필요한 일은 대기열에 올려 두었고, 파일로 할 수 있는 일은 먼저 진행합니다."
+LOCKED_SAY = "화면이 잠겨 있어 일을 미뤘으니 잠금을 푸시면 됩니다." + DEFER_TAIL
+DISPLAY_SAY = ("화면을 계속 켜 두는 프로그램이 있어 일을 미뤘으니 발표·영상·회의를 끝내시거나 "
+               "해당 프로그램을 닫으시면 됩니다." + DEFER_TAIL)
 END_SAY = "화면 쓰기를 마쳤습니다(%d초)."
 NO_IDLE_SAY = "이 컴퓨터에서는 키보드·마우스 쉼을 잴 수 없어 화면이 필요한 일은 하지 않고 미뤄 두겠습니다."
 LATE_SAY = "화면 쓸 준비가 늦어져 이번 일은 대기열에 올려 두었습니다. 파일로 할 수 있는 일은 먼저 진행합니다."
@@ -568,7 +572,8 @@ def _deferred(task, reason, waited, idle=None, sid=None):
             _drop_session_locked(sid)
     return out({"ok": True, "go": False, "deferred": True, "id": tid, "reason": reason,
                 "idle_secs": None if idle is None else round(idle, 1), "waited_secs": round(waited, 1),
-                "say": {"unsupported_platform": NO_IDLE_SAY, "deadline": LATE_SAY}.get(reason, DEFER_SAY)}, 3)
+                "say": {"unsupported_platform": NO_IDLE_SAY, "deadline": LATE_SAY,
+                        "screen_locked": LOCKED_SAY, "display_sleep": DISPLAY_SAY}.get(reason, DEFER_SAY)}, 3)
 
 
 def cmd_wait(a):

@@ -590,3 +590,32 @@ fn clear_first_line_fenced_text_keeps_both_dialog_probes() {
         assert_eq!(received(&out, want.len()), want, "{tag}");
     }
 }
+
+/// ㉯ 줄바꿈으로 끝나는 글의 갈래 — `submit:true` 면 제 Return 이 정확히 한 번 나간다(종전 = 표식 안의 줄바꿈으로 끝나고 `sent:true` · Return 0).
+/// 짝 Return 으로 보내는 꼴은 그대로: 999바이트까지 = 바로 쓰고 뒤따르는 Return 하나 · 1000바이트 이상 = 1.1.27 처럼 Return 을 기다렸다 함께.
+#[cfg(unix)]
+#[test]
+fn a_body_ending_in_a_newline_gets_its_own_return_when_it_asks_to_submit() {
+    let fx = fx("submit-lf");
+    let _x = pane(&fx, "worker-2", P + 3081);
+    let short = "짧은 지시입니다\n".to_string(); // 40자 아래 = 맨글
+    let mid = "줄바꿈으로 끝나는 지시입니다 그대로 끝까지 읽고 나서 한 줄로 답해 주십시오\n".to_string();
+    let big = format!("{}\n", vec!["가나다라 마바사아 자차카타 파하"; 40].join("\n"));
+    assert!(mid.trim_end().chars().count() >= 40 && mid.len() < 1000 && big.len() >= 1000);
+    for (tag, text) in [("short", &short), ("mid", &mid), ("mid2", &format!("{mid}\n")), ("big", &big)] {
+        let want = if tag == "short" { format!("{text}\r") } else { format!("{}\r", crate::handlers::fence_lines(text)) };
+        let (s, out) = recorder(&fx, &format!("own-{tag}"), "claude");
+        let r = rpc(&fx, Some(P + 3081), "surface.send_text", json!({"surface_id": s.id, "text": text, "submit": true, "queued": false}));
+        assert_eq!(r["result"]["sent"], json!(true), "{tag}: {r}");
+        assert!(r["result"].get("held").is_none(), "{tag}: 제 Return 을 가진 글은 보류하지 않는다: {r}");
+        assert_eq!(received(&out, want.len()), want, "{tag}: submit:true = 본문 + 제 Return 하나");
+        assert_eq!(counts(&s).0, 0, "{tag}: 제출했으니 남은 글 0");
+
+        let (s, out) = recorder(&fx, &format!("pair-{tag}"), "claude");
+        let r = rpc(&fx, Some(P + 3081), "surface.send_text", json!({"surface_id": s.id, "text": text, "queued": false}));
+        assert_eq!(r["result"]["held"].is_string(), tag == "big", "{tag}: 1000바이트 이상만 Return 을 기다린다(1.1.27 과 같음): {r}");
+        let k = rpc(&fx, Some(P + 3081), "surface.send_key", json!({"surface_id": s.id, "key": "Return"}));
+        assert_eq!(k["result"]["sent"], json!(true), "{tag}: {k}");
+        assert_eq!(received(&out, want.len()), want, "{tag}: 짝 Return = 본문 + Return 하나");
+    }
+}

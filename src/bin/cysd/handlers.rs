@@ -4519,7 +4519,10 @@ fn direct_agent_intent(
     if !agent_seat || (human && !machine_origin) {
         return None;
     }
-    let self_submits = written.last().is_some_and(|b| matches!(b, b'\r' | b'\n'));
+    // ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉯) 끝이 줄바꿈뿐(CR 없음)인 글은 제 제출이 아니다 — claude 는 그것을 줄바꿈으로 읽는다. `submit:true` 로 제출을
+    //   맡긴 글이면 제 Return 을 붙인다(종전 = 「보냈다」 고 답하고 Return 0). 부르지 않은 글은 종전 갈래(바로 쓰고 부른 쪽의 Return 을 기다림) 그대로.
+    let tail = written.iter().rev().take_while(|b| matches!(b, b'\r' | b'\n'));
+    let self_submits = tail.clone().next().is_some() && (!submit || tail.clone().any(|b| *b == b'\r'));
     if clear_first {
         Some(DirectAgentIntent::OwnedClear)
     } else if self_submits {
@@ -9310,8 +9313,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let agent_seat = surface.agent_meta.lock().unwrap().is_some();
             let submit_param = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
             let written = direct_fence_bytes(&text, fence).into_owned();
-            // ★1.1.28 줄마다 싼 글은 **원문**의 끝으로 가른다 — 표식 때문에 「줄바꿈으로 끝나는 글은 바로 쓴다」 는 종전 갈래가 바뀌지 않게.
-            let intent_bytes: &[u8] = if fence == DirectFence::Fenced && !fence_whole(&text) { text.as_bytes() } else { &written };
+            // ★1.1.28 새로 싸는 구간(1000바이트 미만)은 **원문**의 끝으로 가른다 — 표식 때문에 「줄바꿈으로 끝나는 글은 바로 쓴다」 는 종전 갈래가 바뀌지 않게.
+            //   ★(TICKET=cysr-1128-clearfence-1226 ㉯) 1000바이트 이상은 1.1.27 도 싸 왔다 — 그때처럼 쓴 바이트(표식)의 끝으로 가른다(부른 쪽의 Return 을 기다렸다 함께 쓴다).
+            let new_band = fence == DirectFence::Fenced && !fence_whole(&text) && text.len() < DIRECT_FENCE_MIN_BYTES;
+            let intent_bytes: &[u8] = if new_band { text.as_bytes() } else { &written };
             let agent_intent =
                 direct_agent_intent(agent_seat, human, machine_origin, clear_first, submit_param, intent_bytes);
             if agent_intent == Some(DirectAgentIntent::Held) {

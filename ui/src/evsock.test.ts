@@ -84,7 +84,7 @@ describe("main.ts 배선 — 종료 소식 처리기가 판정부를 쓰고 기�
     const at2 = main.indexOf("async function openNewlyRegisteredDepts(");
     const body = main.slice(at2, main.indexOf("\n}\n", at2));
     expect(at2).toBeGreaterThan(0);
-    expect(body.includes('if (step.open.length > 0) invoke("ensure_dept_forwarders")')).toBe(true);
+    expect(body.includes('if (reused || step.open.length > 0) invoke("ensure_dept_forwarders")')).toBe(true);
   });
 
   test("기본 식별표는 백엔드 명령 default_socket_slug 로 받는다", () => {

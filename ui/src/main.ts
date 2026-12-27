@@ -3033,7 +3033,8 @@ async function openNewlyRegisteredDepts(): Promise<boolean> {
   }
   // (precut ㉯ · codex 1R) 켜진 뒤 새로 생긴 부서는 전달기가 없다(ensure_dept_forwarders 는 시작 때 1회) — 그 부서의
   //   종료 소식이 아예 안 오면 출처 소켓 대조도 소용없다. 탭을 여는 이 자리에서 전달기를 보장한다(멱등 · 이미 돌면 무동작).
-  if (step.open.length > 0) invoke("ensure_dept_forwarders").catch(() => {});
+  //   번호를 다시 쓴 부서가 남은 탭에 붙을 때도 같다(TICKET=cysr-1128-close-1228) — 앱을 켤 때 그 부서가 없었으면 전달기가 없다.
+  if (reused || step.open.length > 0) invoke("ensure_dept_forwarders").catch(() => {});
   return reused || step.open.length > 0;
 }
 
@@ -6014,13 +6015,14 @@ function buildTab(ws: Workspace): HTMLElement {
     const el = label.isConnected ? label : liveWsNameLabel(ws.id);
     if (!el || el.isContentEditable) return; // 카드가 없거나 · 이미 고치는 중(더블클릭·메뉴 중복)
     const shownBeforeRename = (el.textContent || "").trim();
+    const genBeforeRename = ws.deptGen; // 고치는 사이 번호를 다시 쓴 새 부서의 탭이 되었으면 확정하지 않는다(옛 이름으로 새 부서를 지우게 된다)
     beginInlineRename(el, {
       windowFocused: () => document.hasFocus(),
       later: (fn) => void setTimeout(fn, 0),
       selectAll: () => window.getSelection()?.selectAllChildren(el),
       onDone: (commit, name) => {
         // 이름을 지우면 미정 표시로 복귀 · (D4 #4) 자동 이름(본부·새 화면)을 그대로 두면 저장값도 미정 그대로 · 취소 = 이름 무변경
-        if (commit) ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
+        if (commit && ws.deptGen === genBeforeRename) ws.name = renamedName(name, shownBeforeRename, ws.name, UNTITLED);
         render(); // 확정·취소 모두 — 고치는 동안 밀린 탭 신호를 여기서 한 번에 반영한다
         restorePaneFocusAfterRename();
       },

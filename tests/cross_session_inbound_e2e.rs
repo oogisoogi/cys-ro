@@ -329,6 +329,28 @@ fn a_hand_typed_queued_return_that_leaves_its_body_behind_says_so() {
     assert!(!b.read("home/got.log").contains("left-by-hand-x"));
 }
 
+/// 여럿에게 친 `--queued Return` 은 앞 좌석 하나가 글을 두고 왔어도 뒤 좌석까지 간다 — 끝에서 종료 1 로 알린다.
+#[test]
+fn a_queued_return_to_many_reaches_the_rest_when_one_left_its_body() {
+    let b = Box_::up_with("xmany", "run", "pack", &[("FAKE_PROMPT", "1")]);
+    for r in ["worker", "worker-2"] {
+        b.launch(r, "home/.cys/seat-settings");
+    }
+    let list = b.rpc("surface.list", json!({}));
+    let first = list["surfaces"].as_array().unwrap().iter().find(|s| s["role"].as_str().is_some_and(|r| r.starts_with("worker"))).unwrap()["role"].as_str().unwrap().to_string();
+    let sh = |line: String| {
+        let mut c = Command::new("/bin/sh");
+        b.env(&mut c);
+        let o = c.args(["-c", &line]).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    };
+    let said = sh(format!("{CYS} send --to {first} left-in-first-x; echo rc=$?"));
+    assert!(said.contains("HELD"), "전제: 앞 좌석에 글이 보류됐다: {said}");
+    let said = sh(format!("{CYS} send-key --queued --to 'worker*' Return; echo rc=$?"));
+    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "{said}");
+    assert_eq!(said.matches("QUEUED (depth").count(), 1, "뒤 좌석에 안 갔다: {said}");
+}
+
 /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 넷째 · master#e597cc5d) 좌석 **밖**(터미널 · 스크립트)에서 사람이 치는 중인 좌석으로 `cys send` → `cys send-key Return` —
 /// 글이 입력칸에 있든 · 없든 · 이미 큐에 갔든 Return 은 큐로 돌고 종료 0 이다. 종전 = 셋 다 종료 1 과 「다시 보내라」 → 따르면 같은 글이 두 번 간다.
 #[test]

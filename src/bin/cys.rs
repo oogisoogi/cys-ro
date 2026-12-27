@@ -7035,6 +7035,7 @@ fn run(command: Command) -> i32 {
                 let mut any_fallback = false;
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
+                let mut left_behind: Vec<String> = Vec::new();
                 for sid in sids {
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
@@ -7103,8 +7104,11 @@ fn run(command: Command) -> i32 {
                         }
                         if queued {
                             // ★1.1.28(TICKET=cysr-1128-close-1228 ㉠) 손으로 친 `--queued` 도 글을 두고 왔으면 QUEUED 라 하지 않는다(위 r2 와 같은 판정).
+                            //   여럿에게 보낼 때는 뒤 좌석까지 보낸 뒤 끝에서 알린다 — 종전에 모두 가던 것이 앞 좌석 하나 때문에 멈추지 않게.
                             if let Some(why) = return_queued_without_sender(&r, sid, from) {
-                                return Err(why);
+                                left_behind.push(why);
+                                sid_fallback = true;
+                                continue;
                             }
                             match r["depth"].as_u64() {
                                 Some(d) => {
@@ -7126,6 +7130,9 @@ fn run(command: Command) -> i32 {
                 }
                 if !multi && !queued && !any_fallback && !any_absorbed {
                     println!("OK");
+                }
+                if !left_behind.is_empty() {
+                    return Err(left_behind.join("\n"));
                 }
                 Ok(())
             })

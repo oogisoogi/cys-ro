@@ -410,8 +410,10 @@ fn a_stuck_lsof_never_stops_the_daemon() {
     std::fs::write(b.base.join("codex.c"), "#include <unistd.h>\nint main(){for(;;)sleep(60);}\n").unwrap();
     assert!(Command::new("/usr/bin/cc").args(["-w", "-o"]).arg(sbin.join("codex")).arg(b.base.join("codex.c")).status().unwrap().success());
 
-    let v = b.rpc("surface.create", json!({"cwd": b.base.join("proj"), "rows": 30, "cols": 160, "cmd": format!("{}; true", sbin.join("codex").display()), "role": "worker"}));
-    b.rpc("surface.set_meta", json!({"surface_id": v["surface_id"], "agent": "codex", "agent_bin": "codex"}));
+    for role in ["worker", "worker-2", "worker-3"] {
+        let v = b.rpc("surface.create", json!({"cwd": b.base.join("proj"), "rows": 30, "cols": 160, "cmd": format!("{}; true", sbin.join("codex").display()), "role": role}));
+        b.rpc("surface.set_meta", json!({"surface_id": v["surface_id"], "agent": "codex", "agent_bin": "codex"}));
+    }
     let pids = b.wait("home/lsof.pids", "\n", 60);
     let held: i32 = pids.lines().next().and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("전제: 데몬이 codex 좌석의 lsof 를 불렀다"));
     let t = Instant::now();
@@ -422,4 +424,7 @@ fn a_stuck_lsof_never_stops_the_daemon() {
         unsafe { libc::kill(held, 0) != 0 }
     });
     assert!(gone, "붙잡힌 lsof(pid {held})를 끝내지 않았다");
+    // 좌석이 셋이어도 한 차례에 한 번만 기다린다(좌석마다 3초씩 서지 않는다).
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(b.read("home/lsof.pids").lines().count(), 1, "시한을 넘긴 바로 뒤에 다른 좌석이 또 기다렸다");
 }

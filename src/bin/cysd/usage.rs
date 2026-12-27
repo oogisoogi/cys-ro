@@ -2350,30 +2350,44 @@ fn discover_codex_rollout_lsof(pid: u32) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// [`stdout_within`] 이 시한을 넘긴 뒤 쉬는 시간 — 한 차례에 codex 좌석이 여럿이어도 한 번만 기다리고(좌석마다 3초씩 서지 않게), 다음 차례(30초)에 다시 해 본다.
+const LSOF_REST: Duration = Duration::from_secs(20);
+
 /// 명령의 stdout — 성공으로 끝났을 때만. `limit` 을 넘기면 끝내고 None 이다. 끝낸 자식의 뒷정리는 따로 도는 스레드가 한다(커널 안에서 멈춘
-/// lsof 는 종료 신호에도 바로 안 끝난다).
+/// lsof 는 종료 신호에도 바로 안 끝난다). 그 자식이 정말 끝날 때까지는 새로 띄우지 않는다 — 안 끝나는 것이 주기마다 쌓이지 않게.
 /// ★1.1.28(TICKET=cysr-1128-z5): 수집기는 데몬의 실행기 위에서 돈다 — 여기서 시한 없이 기다리면 lsof 가 늦는 동안 데몬 전체가 답을 안 한다
 /// (재현: ping · surface.list 0/12).
 fn stdout_within(cmd: &mut std::process::Command, limit: Duration) -> Option<Vec<u8>> {
     use std::process::Stdio;
+    /// (끝냈는데 아직 안 끝난 자식이 있는가, 마지막으로 시한을 넘긴 때)
+    static LATE: std::sync::Mutex<(bool, Option<std::time::Instant>)> = std::sync::Mutex::new((false, None));
+    let late = || LATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*late(), (stuck, at) if stuck || at.is_some_and(|t| t.elapsed() < LSOF_REST)) {
+        return None;
+    }
     let until = std::time::Instant::now() + limit;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut pipe = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = tx.send(pipe.read_to_end(&mut buf).ok().map(|_| buf));
     });
     let out = rx.recv_timeout(limit).ok().flatten();
-    while out.is_some() && std::time::Instant::now() < until {
+    while out.is_some() {
         match child.try_wait() {
             Ok(Some(st)) => return out.filter(|_| st.success()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => break,
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
         }
     }
     let _ = child.kill();
-    std::thread::spawn(move || child.wait());
+    *late() = (true, Some(std::time::Instant::now()));
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = reader.join();
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
+    });
     None
 }
 

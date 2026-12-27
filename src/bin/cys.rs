@@ -4073,13 +4073,22 @@ fn send_key_fallback_params(sid: u64, key: &str, pair: bool, from: Option<u64>) 
 /// ★H2 큐로 돌린 Return 이 앞 글과 묶이지 못했고 **그 글이 정말 남아 있을 때만** 「큐에 넣었다」 가 아니라 사실을 말하고 실패로 끝낸다.
 /// 묶였으면 `bound` 가 있고, 보류된 글이 본디 없던 맨 Return(`no_ticket` 등)은 종전대로 QUEUED 다.
 /// ★넷째(master#e597cc5d · N1) `unverified` 만으로는 모른다 — 좌석 밖(터미널 · 스크립트)의 맨 Return 은 앞 글이 잘 갔어도 늘 그렇다. 종전에는 그때도 「다시
-/// 보내라」 고 해 같은 글이 두 번 갔다(6/6). 그래서 데몬이 「묶이지 않은 좌석 밖 글이 있다」(`unbound_held`)고 하거나, 좌석 번호를 실어 보냈는데도(`from`)
-/// 못 알아본 때만 말한다. 둘 다 아니면(옛 데몬 포함) 종전대로 QUEUED · 종료 0.
+/// 보내라」 고 해 같은 글이 두 번 갔다(6/6). 그래서 좌석 번호를 실어 보냈는데도(`from`) 못 알아본 때만 실패라 한다.
+/// ★(TICKET=cysr-1128-close-1228 · master#3b3c44aa) 데몬이 「묶이지 않은 좌석 밖 글이 있다」(`unbound_held`)고 해도 그 글이 **누구의 것인지는 모른다** — 남이 맡긴
+/// 글 때문에 잘 간 제 글을 다시 보내게 하지 않도록 실패가 아니라 안내 한 줄이다([`others_body_note`] · 종료 0).
 fn return_queued_without_sender(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
-    let left = from.is_some() || r["unbound_held"].as_u64().unwrap_or(0) > 0;
-    (left && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
+    (from.is_some() && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
         "Return 만 큐에 들어갔다 — 데몬이 보낸 이를 알아보지 못해 앞서 보낸 글과 묶지 못했다. 그 글은 배달되지 않았을 수 있다(보류된 글은 60초 뒤 버려진다). \
          `cys read-screen --surface {0}` 으로 글이 갔는지 보고, 안 갔으면 `cys send --queued --surface {0} …` 로 다시 보내라",
+        surface_ref(sid)
+    ))
+}
+
+/// 좌석 밖에서 친 Return 이 큐에 들어갔는데 그 좌석에 아직 제출되지 않은 바깥 글이 남아 있을 때의 안내 한 줄(순수 · stderr · 종료 0) — 내 것일 수도 남의 것일 수도 있다.
+fn others_body_note(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
+    let left = from.is_none() && r["unbound_held"].as_u64().unwrap_or(0) > 0;
+    (left && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
+        "[send-key] {0} 에 아직 제출되지 않은 글이 남아 있다 — 다른 이가 맡긴 글일 수 있다. 내 글이 갔는지 `cys read-screen --surface {0}` 으로 보고, 안 보일 때만 다시 보내라",
         surface_ref(sid)
     ))
 }
@@ -7077,6 +7086,9 @@ fn run(command: Command) -> i32 {
                                 }
                                 warn_if_daemon_paused();
                                 println!("QUEUED (depth {depth}){}", queue_durable_suffix(&r2));
+                                if let Some(note) = others_body_note(&r2, sid, from) {
+                                    eprintln!("{note}");
+                                }
                                 sid_fallback = true;
                                 any_fallback = true;
                                 continue;
@@ -7112,7 +7124,10 @@ fn run(command: Command) -> i32 {
                             }
                             match r["depth"].as_u64() {
                                 Some(d) => {
-                                    println!("QUEUED (depth {d}){}", queue_durable_suffix(&r))
+                                    println!("QUEUED (depth {d}){}", queue_durable_suffix(&r));
+                                    if let Some(note) = others_body_note(&r, sid, from) {
+                                        eprintln!("{note}");
+                                    }
                                 }
                                 // 구 데몬은 queued 파라미터를 모르고 즉시 주입한다 —
                                 // "QUEUED"로 오표시하지 않는다(skew의 결정론 신호).
@@ -43664,7 +43679,9 @@ mod tests {
         assert!(return_queued_without_sender(&unknown, 5, Some(900)).unwrap().contains("surface:5"));
         assert_eq!(return_queued_without_sender(&unknown, 5, None), None, "좌석 밖 · 남은 글 없음 = 잃은 것이 아니다");
         let left = json!({"absorbed": false, "absorb_miss": "unverified", "unbound_held": 1});
-        assert!(return_queued_without_sender(&left, 5, None).is_some(), "좌석 밖 · 묶이지 않은 글이 남음 = 알린다");
+        assert_eq!(return_queued_without_sender(&left, 5, None), None, "좌석 밖 · 남은 글이 누구 것인지 모른다 = 실패가 아니다");
+        assert!(others_body_note(&left, 5, None).unwrap().contains("surface:5"), "대신 안내 한 줄");
+        assert_eq!((others_body_note(&unknown, 5, None), others_body_note(&left, 5, Some(900))), (None, None));
         for ok in [json!({"bound": "legacy"}), json!({"absorbed": false, "absorb_miss": "no_ticket"}), json!({"depth": 1})] {
             assert_eq!(return_queued_without_sender(&ok, 5, Some(900)), None, "{ok}");
         }

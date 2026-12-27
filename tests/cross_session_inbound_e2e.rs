@@ -308,7 +308,8 @@ fn a_hand_typed_queued_return_across_daemons_carries_its_held_body() {
     assert_eq!(dept.read("home/got.log").matches("hq-hand-x").count(), 1, "글은 한 번");
 }
 
-/// 손으로 친 `--queued Return` 이 글을 두고 왔으면 그것도 말한다 — 좌석 밖의 서로 다른 부모(셸 둘)가 글과 Return 을 보낸 때다(아래 시험의 `--queued` 짝).
+/// 손으로 친 `--queued Return` 뒤에 바깥 글이 남아 있으면 그것도 말한다 — 좌석 밖의 서로 다른 부모(셸 둘)가 글과 Return 을 보낸 때다(아래 시험의 `--queued` 짝).
+/// 남은 글이 누구 것인지는 모르므로 종료 0 과 안내 한 줄이다(master#3b3c44aa). 이어서 B 의 글은 잘 가고, 남(A)의 글 때문에 실패라 하지 않는다.
 #[test]
 fn a_hand_typed_queued_return_that_leaves_its_body_behind_says_so() {
     let b = Box_::up_with("xhandl", "run", "pack", &[("FAKE_PROMPT", "1")]);
@@ -325,11 +326,15 @@ fn a_hand_typed_queued_return_that_leaves_its_body_behind_says_so() {
     let said = sh(format!("{CYS} send --to worker left-by-hand-x; echo rc=$?"));
     assert!(said.contains("HELD") && said.contains("rc=0"), "전제: 글이 보류됐다: {said}");
     let said = sh(format!("{CYS} send-key --queued --to worker Return; echo rc=$?"));
-    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
+    assert!(said.contains("rc=0") && said.contains("QUEUED") && said.contains("다른 이가 맡긴 글일 수 있다"), "남은 글을 말하지 않거나 실패라 했다: {said}");
+    let said = sh(format!("{CYS} send --queued --to worker mine-went-x; {CYS} send-key --queued --to worker Return; echo rc=$?"));
+    assert!(said.contains("rc=0") && !said.contains("배달되지 않았을 수 있다"), "남의 글 때문에 내 전송이 실패라 했다: {said}");
+    let (submitted, tail) = b.submitted("mine-went-x", 45);
+    assert!(submitted, "{tail:?}");
     assert!(!b.read("home/got.log").contains("left-by-hand-x"));
 }
 
-/// 여럿에게 친 `--queued Return` 은 앞 좌석 하나가 글을 두고 왔어도 뒤 좌석까지 간다 — 끝에서 종료 1 로 알린다.
+/// 여럿에게 친 `--queued Return` 은 앞 좌석에 남의 글이 남아 있어도 뒤 좌석까지 간다 — 종료 0 과 안내.
 #[test]
 fn a_queued_return_to_many_reaches_the_rest_when_one_left_its_body() {
     let b = Box_::up_with("xmany", "run", "pack", &[("FAKE_PROMPT", "1")]);
@@ -347,8 +352,8 @@ fn a_queued_return_to_many_reaches_the_rest_when_one_left_its_body() {
     let said = sh(format!("{CYS} send --to {first} left-in-first-x; echo rc=$?"));
     assert!(said.contains("HELD"), "전제: 앞 좌석에 글이 보류됐다: {said}");
     let said = sh(format!("{CYS} send-key --queued --to 'worker*' Return; echo rc=$?"));
-    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "{said}");
-    assert_eq!(said.matches("QUEUED (depth").count(), 1, "뒤 좌석에 안 갔다: {said}");
+    assert!(said.contains("rc=0") && said.matches("다른 이가 맡긴 글일 수 있다").count() == 1, "{said}");
+    assert_eq!(said.matches("QUEUED (depth").count(), 2, "뒤 좌석에 안 갔다: {said}");
 }
 
 /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 넷째 · master#e597cc5d) 좌석 **밖**(터미널 · 스크립트)에서 사람이 치는 중인 좌석으로 `cys send` → `cys send-key Return` —
@@ -375,8 +380,8 @@ fn a_return_from_outside_any_seat_is_queued_not_called_lost() {
     enter("글이 이미 큐에");
 }
 
-/// 정말 두고 온 때는 그대로 알린다 — 좌석 밖에서 글과 Return 을 **서로 다른 부모**(셸 둘)로 보내면 보류된 글을 제 Return 이 못 찾는다. 사람이 치는 중이라 큐로
-/// 돌아도 종료 1 과 사실을 말하고, 글은 배달되지 않는다.
+/// 두고 온 글이 있으면 알린다 — 좌석 밖에서 글과 Return 을 **서로 다른 부모**(셸 둘)로 보내면 보류된 글을 제 Return 이 못 찾는다. 사람이 치는 중이라 큐로
+/// 돌아도 남은 글이 있다고 말한다. 그 글이 남의 것일 수도 있어 종료는 0 이다(종전 1 · master#3b3c44aa).
 #[test]
 fn a_return_that_leaves_its_outside_body_behind_still_says_so() {
     let b = Box_::up_with("xlost", "run", "pack", &[("CYS_TYPING_GUARD_SECS", "60"), ("FAKE_PROMPT", "1")]);
@@ -393,7 +398,7 @@ fn a_return_that_leaves_its_outside_body_behind_still_says_so() {
     assert!(said.contains("HELD") && said.contains("rc=0"), "전제: 글이 보류됐다: {said}");
     b.rpc("surface.send_text", json!({"surface_id": seat, "text": "H", "human": true}));
     let said = sh(format!("{CYS} send-key --to worker Return; echo rc=$?"));
-    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
+    assert!(said.contains("rc=0") && said.contains("다른 이가 맡긴 글일 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
     assert!(!b.read("home/got.log").contains("left-behind-x"));
 }
 

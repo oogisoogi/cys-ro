@@ -4504,7 +4504,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                         if role in forced_fresh:
                             forced_fresh = [x for x in forced_fresh if x != role]
                             _clear_force(j["roles"][role])
-                            j["roles"][role]["force_adopted"] = [entries.get(role, {}).get("session_id")]
+                            _sid = entries.get(role, {}).get("session_id")
+                            j["roles"][role]["force_adopted"] = [_sid]
+                            # 앞 회차의 확인(준비 · 대화 · 재주입 · 응답)은 다른 창의 것이다 — 이 창에서 다시 잰다(TICKET=cysr-1128-close-1228).
+                            j["roles"][role]["stages"] = {"spawn": j["roles"][role]["stages"]["spawn"]}
+                            for _k in ("observed_sid", "observed_sid_source", "reinject_sid", "reinject_sid_before", "outcome"):
+                                j["roles"][role].pop(_k, None)
+                            # 살아난 것이 새 대화로 확인되면(아래 verify) 새로 띄운 때와 같이 알린다.
+                            if isinstance(_sid, str) and _sid.strip() and fresh_pre.get(role, ("",))[0] != "no_session_file":
+                                fresh_started.add(role)
                         jevent(j, role, "spawn", "late_revival", "소진·상한 뒤 부활 — 정상 채택(새 대화 강등 없음 · codex A-1R MAJOR 2)")
                         log("★늦은 부활 %s: %s — 정상 채택" % (role, ref))
                 elif _unknown_agent(role, _lines.get(role, [])):
@@ -5166,16 +5174,16 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     "아니라 의도 삭제이므로 완결성·판정 집계에서 뺐다(재편입 = untomb)." % _mid_tomb)
     # ★F-1(0.14.31): fresh 역할별 사유 공개 — 독약 강등과 보존 대상 부재를 따로 설명한다.
     poison_roles = fresh_fallback_roles
+    if not stub and (switched := [r for r in fresh_roles if r in fresh_started]):  # 강등해 띄운 창 + 채택했는데 새 대화였던 창
+        _emit_evt("run.failed", spool=True, agent="phoenix", task="이전 대화 이어받기",
+                  summary="%s 창은 이전 대화를 잇지 못해 새 대화로 시작했습니다." % ", ".join(switched))
+        if os.environ.get("PHOENIX_NOTICE_RUN"):
+            rows = [(r, int(m[1])) for r in switched if (m := re.fullmatch(r"surface:([0-9]{1,20})", str(role_surface[r])))]
+            j["feed_fresh"] = (os.environ["PHOENIX_NOTICE_RUN"], rows)
+            try:
+                _atomic_write_json(journal_path(socket, ticket), j)  # 잠깐 막히면 되풀이 — 빠지면 대화가 사라진 줄 안다
+            except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if poison_roles:
-        if not stub and (switched := [r for r in poison_roles if r in fresh_started]):
-            _emit_evt("run.failed", spool=True, agent="phoenix", task="이전 대화 이어받기",
-                      summary="%s 창은 이전 대화를 잇지 못해 새 대화로 시작했습니다." % ", ".join(switched))
-            if os.environ.get("PHOENIX_NOTICE_RUN"):
-                rows = [(r, int(m[1])) for r in switched if (m := re.fullmatch(r"surface:([0-9]{1,20})", str(role_surface[r])))]
-                j["feed_fresh"] = (os.environ["PHOENIX_NOTICE_RUN"], rows)
-                try:
-                    _atomic_write_json(journal_path(socket, ticket), j)  # 잠깐 막히면 되풀이 — 빠지면 대화가 사라진 줄 안다
-                except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
         honesty += (" ★fresh 강등 역할=%s: 원 세션이 독약(resume 불가)이라 무 resume 로 새 세션을 기동하고 "
                     "디렉티브/원장을 재주입했다(세션 보존 실패를 정직히 밝힘 — roster 는 부활 완료). "
                     "독약 세션이 무한 재시도로 roster 를 막지 않게 유한 강등했다(§15·DRILL_LIVE_4)." % poison_roles)

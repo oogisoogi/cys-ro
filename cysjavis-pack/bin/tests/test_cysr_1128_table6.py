@@ -17,7 +17,7 @@ class Forced(unittest.TestCase):
     setUp = u1.Phoenix.setUp
     write = u1.Phoenix.write
 
-    def boot(self, role, *, mark=True, ps="alive", revive=True, saved=None, late=0, epoch="two"):
+    def boot(self, role, *, mark=True, ps="alive", revive=True, saved=None, late=0, epoch="two", keep=False, hook=None):
         m, d = load(), self.entry["cwd"]
         u1.stub_world(m, d, {"table": None}, {})
         m._emit_evt = Mock()
@@ -62,12 +62,15 @@ class Forced(unittest.TestCase):
         self.slow = 0
         m.live_role_surfaces, m.spawn_production, m.spawn_fresh_production = seats, restore, launch
         path = m.journal_path(self.sock, "default")
-        rr = dict(saved or {}, stages={})
+        rr = dict(saved or {}, **({} if keep else {"stages": {}}))
+        if hook:
+            hook(m)
         if mark:
             rr.update(force_fresh=True, force_fresh_seen={"S1": os.path.getsize(self.project / "S1.jsonl")})
         m._atomic_write_json(path, {"boot_epoch": "one", "roles": {role: rr}, "events": []})
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             m.run_restore(self.sock, include_master=True, no_breaker=True, print_result=False)
+        self.journal = m.load_journal(self.sock, "default")
         return fresh, m.load_journal(self.sock, "default")["roles"][role]
 
     def test_revived_window_is_adopted(self):
@@ -94,6 +97,32 @@ class Forced(unittest.TestCase):
         fresh, rr = self.boot("worker", saved=saved, epoch="three")  # 채택한 대화가 쓰이지도 않고 또 죽어 표식이 다시 붙음
         self.assertEqual([r for r, _ in fresh], ["worker"])
         self.assertNotIn("force_adopted", rr)
+
+    def test_adopted_window_is_measured_again(self):
+        # 같은 기동 회차에 앞 확인(준비 · 대화 · 응답)이 남은 채 죽었다가 다른 대화로 살아난 창 — 앞 기록으로 「원래 대화로 살아났다」 하지 않는다.
+        saved = self.boot("worker")[1]
+        self.assertEqual(saved["outcome"], "verified")
+        saved["stages"]["spawn"]["done"] = saved["stages"]["verify"]["done"] = False
+        saved.pop("force_adopted")
+
+        def other(m):
+            m.stage_observe_session = lambda s, surface, *a, **kw: ("S2" if surface == "surface:2" else "NEW", "test")
+        fresh, rr = self.boot("worker", saved=saved, keep=True, hook=other)
+        self.assertEqual((fresh, rr["surface"]), ([], "surface:1"))
+        self.assertNotEqual(rr["outcome"], "verified")
+        self.assertEqual(rr["observed_sid"], "NEW")
+
+    @patch.dict(os.environ, PHOENIX_NOTICE_RUN="now")
+    def test_adopted_new_conversation_is_told(self):
+        # 이어받는 인자가 없는 프로그램이라 `cys restore` 가 새 대화로 살린 창을 채택했다 — 이전 대화 파일이 있으니 새 대화로 바뀌었다고 알린다.
+        def bare(m):
+            m.resume_arg_effect = lambda a: ("no_effect", "resume_arg_absent")
+            m._surface_status_row = lambda s, surface: self.write("N" + surface[-1]) or dict(exited=False, gate_pending=None, agent_alive=True, registered_session_id="N" + surface[-1])
+            m.stage_reinject = lambda *a: (True, "reinject rc=0 kind=ack")
+            m.stage_g2_ack = lambda *a: (True, "ack")
+        fresh, rr = self.boot("worker", hook=bare)
+        self.assertEqual((fresh, rr["surface"], rr["outcome"]), ([], "surface:1", "fresh"), rr.get("verify_reason"))
+        self.assertEqual(self.journal.get("feed_fresh"), ["now", [["worker", 1]]])
 
     def test_without_mark_nothing_changes(self):
         fresh, rr = self.boot("worker", mark=False)

@@ -130,6 +130,28 @@ class Windows(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue())["destroy"], "done")
         return err.getvalue()
 
+    def test_unreadable_list_is_not_success(self):
+        # TICKET=cysr-1128-close-1228: 닫은 바로 뒤 같은 번호의 새 부서가 등록됐는데 그 목록을 못 읽거나 깨졌으면 「완료」 라 하지 않는다.
+        real = self.org.subprocess.run
+        for what, after in (("등록됨", '{"depts":{"dept-2":{"gen":"g2"}}}'), ("깨짐", '{"depts":{"dept-2"'), ("꼴이 다름", '{"depts":["dept-2"]}'), ("못 읽음", None)):
+            with self.subTest(what):
+                self.reg.write_text('{"depts":{"dept-2":{}}}')
+
+                def run(argv, **kw):
+                    done = real(argv, **kw) if "down" in argv else None
+                    if done:
+                        if after is None:
+                            self.reg.unlink()
+                            self.reg.mkdir()  # 열면 오류
+                        else:
+                            self.reg.write_text(after)
+                        return done
+                    return real(argv, **kw)
+                with patch.object(self.org.subprocess, "run", run):
+                    self.destroy(1)
+                if self.reg.is_dir():
+                    self.reg.rmdir()
+
     def test_remains(self):
         self.reg.write_text('{"depts":{"dept-2":{}}}')
         self.state.mkdir(parents=True)

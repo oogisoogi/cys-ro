@@ -6479,6 +6479,19 @@ pub fn pack_swap_hold_dir(dir: &Path) -> PathBuf {
     PathBuf::from(format!("{}.swap", dir.display()))
 }
 
+/// 예약을 적기 앞에 팩 폴더를 갖춘다 — true = 있다(처음 설치면 만든다) · false = 설치가 두 이름을 바꾸는 사이(또는 거기서 죽은 뒤)라 만들지 않았다.
+/// ★1.1.28(TICKET=cysr-1128-close-1228 · 예약 14번): 그 틈에 폴더를 만들면 예약은 「넣었다」 는데 설치는 되돌리기까지 막히고, 다음 설치가 옛 팩을 되찾으면 그 예약은
+/// 옆으로 치운 폴더에만 남는다. 폴더를 먼저 보고 곁을 본다 — 교체가 그 사이 끝나면 폴더가 이미 있어 아래 만들기는 아무것도 안 한다.
+pub fn schedule_dir_ready(dir: &Path) -> std::io::Result<bool> {
+    if dir.is_dir() {
+        return Ok(true);
+    }
+    if pack_swap_hold_dir(dir).is_dir() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir).map(|()| true)
+}
+
 /// 라이브 팩 rename 재시도 — 윈도우는 폴더 안 파일 하나만 열려 있어도 폴더 rename 이 실패한다(좌석 훅·백신이 잠깐 쥔다).
 const SWAP_RENAME_TRIES: u32 = 25;
 const SWAP_RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(200);

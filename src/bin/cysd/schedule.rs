@@ -668,13 +668,13 @@ impl ScheduleFileLock {
     /// 대기·부패 상한을 주입받는 본체(검체가 부패 잠금 깨기를 초 단위로 기다리지 않게).
     pub fn acquire_with(path: &std::path::Path, wait: Duration, stale: Duration) -> Option<Self> {
         let dir = Self::lock_dir_for(path);
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match std::fs::create_dir(&dir) {
+            // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(CLI 와 같은 판정 · `schedule_dir_ready`).
+            let ready = dir.parent().is_none_or(|p| cys::pack::schedule_dir_ready(p).unwrap_or(true));
+            match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
                 Ok(()) => return Some(Self { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // 폴더가 돌아오기를 기다린다(아래 유계 대기)
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // 죽은 보유자의 잠금인가 — mtime 이 부패 상한을 넘겼으면 깨고 다시 잡는다.
                     let stale_now = std::fs::metadata(&dir)
@@ -5052,6 +5052,35 @@ mod tests {
         assert!(again.is_none(), "살아있는 잠금을 뚫었다");
         drop(got);
         assert!(!lock_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-close-1228 · 예약 14번) 설치가 팩을 바꾸는 사이(폴더 없음 · 곁에 옛 팩) 데몬의 예약 쓰기는 폴더를 만들지 않고 유계로
+    /// 포기하고, 폴더가 돌아오면 거기에 적는다. 처음 설치(둘 다 없음)는 종전대로 만든다.
+    #[test]
+    fn a_schedule_write_during_a_pack_swap_never_makes_a_new_pack() {
+        let dir = sched_dir("midswap");
+        let (pack, hold) = (dir.join("pack"), dir.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        let path = pack.join("schedule.json");
+        let t0 = std::time::Instant::now();
+        let got = ScheduleFileLock::acquire_with(&path, Duration::from_millis(200), Duration::from_secs(60));
+        assert!(got.is_none() && !pack.exists(), "바꾸는 사이에 새 팩 폴더를 만들었다");
+        assert!(t0.elapsed() < Duration::from_secs(2), "대기가 유계가 아니다");
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"gone","action":"command","command":"true","at":1},{"id":"kept","action":"command","command":"true","every_minutes":1}]}"#).unwrap();
+        let back = {
+            let (h, p) = (hold.clone(), pack.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                std::fs::rename(h, p).unwrap();
+            })
+        };
+        remove_job_from_file_at(&path, "gone");
+        back.join().unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(!now.contains("gone") && now.contains("kept"), "{now}");
+        std::fs::remove_dir_all(&pack).unwrap();
+        assert!(ScheduleFileLock::acquire_with(&path, Duration::from_millis(200), Duration::from_secs(60)).is_some() && pack.is_dir(), "처음 설치");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

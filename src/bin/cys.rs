@@ -9155,12 +9155,21 @@ fn acquire_schedule_lock(
     stale: std::time::Duration,
 ) -> Result<ScheduleLock, String> {
     let dir = path.with_file_name(SCHEDULE_LOCK_DIRNAME);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match std::fs::create_dir(&dir) {
+        // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(`schedule_dir_ready`). 본 뒤 만들기 앞에 폴더가 떠난 때(NotFound)도 같다.
+        let ready = path.parent().map_or(Ok(true), cys::pack::schedule_dir_ready).map_err(|e| e.to_string())?;
+        match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "팩 설치가 폴더를 바꾸는 중이라 예약을 적지 않았다({}) — 잠시 뒤 다시 시도하라. 되풀이되면 설치가 도중에 끊긴 것이니 \
+                         `cys init-pack` 을 한 번 돌린 뒤 다시 하라(앞의 예약은 그때 되찾는다)",
+                        dir.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             Ok(()) => {
                 let _ = std::fs::write(dir.join("owner"), format!("{}\n", std::process::id()));
                 return Ok(ScheduleLock { dir });
@@ -57145,6 +57154,25 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(td.join(SCHEDULE_LOCK_DIRNAME).join("owner").exists());
         drop(l);
         assert!(!td.join(SCHEDULE_LOCK_DIRNAME).exists());
+        let _ = std::fs::remove_dir_all(&td);
+        // ⑧-2 ★1.1.28(예약 14번) 팩을 바꾸는 사이(폴더 없음 · 곁에 옛 팩) — 폴더를 만들지 않고 유계로 실패 → 폴더가 돌아오면 앞 예약 위에 적는다 →
+        //   처음 설치(둘 다 없음)는 종전대로 폴더를 만든다.
+        let (pack, hold) = (td.join("pack"), td.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"before","action":"command","command":"true","every_minutes":1}]}"#).unwrap();
+        let path = pack.join("schedule.json");
+        let t0 = std::time::Instant::now();
+        let r = acquire_schedule_lock(&path, std::time::Duration::from_millis(200), std::time::Duration::from_secs(60));
+        assert!(r.as_ref().is_err_and(|e| e.contains("잠시 뒤 다시") && e.contains("cys init-pack")) && !pack.exists(), "바꾸는 사이에 폴더를 만들었다: {r:?}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "대기가 유계가 아니다");
+        let back = { let (h, p) = (hold.clone(), pack.clone()); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(200)); std::fs::rename(h, p).unwrap(); }) };
+        schedule_file_transaction(&path, |arr| { arr.push(json!({"id": "during", "action": "command", "command": "true", "every_minutes": 1})); Ok(()) }).unwrap();
+        back.join().unwrap();
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(now["jobs"].as_array().unwrap().iter().map(|j| j["id"].as_str().unwrap()).collect::<Vec<_>>(), ["before", "during"]);
+        std::fs::remove_dir_all(&pack).unwrap();
+        drop(acquire_schedule_lock(&path, std::time::Duration::from_millis(200), std::time::Duration::from_secs(60)).expect("처음 설치"));
+        assert!(pack.is_dir());
         let _ = std::fs::remove_dir_all(&td);
         // ⑨ 소스 대조 — 데몬 상수와 CLI 미러가 같고, run_schedule 의 add/remove 는 fs::write 를 쓰지 않는다.
         let sched = include_str!("cysd/schedule.rs");

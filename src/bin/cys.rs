@@ -9171,7 +9171,7 @@ fn acquire_schedule_lock(
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "팩 설치가 폴더를 바꾸는 중이라 예약을 적지 않았다({}) — 잠시 뒤 다시 시도하라. 되풀이되면 설치가 도중에 끊긴 것이니 \
-                         `cys init-pack` 을 한 번 돌린 뒤 다시 하라(앞의 예약은 그때 되찾는다)",
+                         1분쯤 뒤 `cys init-pack` 을 한 번 돌리고 다시 하라(끊긴 설치의 잠금이 1분 뒤 풀린다 · 앞의 예약은 그때 되찾는다)",
                         dir.display()
                     ));
                 }

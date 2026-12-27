@@ -671,7 +671,9 @@ impl ScheduleFileLock {
         let deadline = std::time::Instant::now() + wait;
         loop {
             // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(CLI 와 같은 판정 · `schedule_dir_ready`).
-            let ready = dir.parent().is_none_or(|p| cys::pack::schedule_dir_ready(p).unwrap_or(true));
+            let Ok(ready) = dir.parent().map_or(Ok(true), cys::pack::schedule_dir_ready) else {
+                return None; // 폴더를 만들 수 없는 자리 — 쓰기 포기(막는 방향 · 종전처럼 기다리지 않는다)
+            };
             match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
                 Ok(()) => return Some(Self { dir }),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // 폴더가 돌아오기를 기다린다(아래 유계 대기)
@@ -1035,6 +1037,12 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
     // 우리의 옛 문서로 덮여 사라진다(CLI 는 이미 성공을 출력한 뒤 = 거짓 성공).
     let lock = match mode {
         LoadMode::ReadOnly => None,
+        // ★1.1.28(TICKET=cysr-1128-close-1228 · T1) 설치가 팩을 바꾸는 사이(또는 거기서 죽은 채)거나 폴더를 못 만들면 틱은 잠금을 기다리지 않는다 — 이 틱은
+        //   데몬의 실행기 위라 기다리는 3초 동안 데몬이 답을 안 한다(30초마다 · 실측 3.15초). 이번 틱은 지나가고 다음 틱이 다시 본다: 발화 시각을 안 옮겼으므로
+        //   만기는 남고, 만기 10분(`MISS_WINDOW_SECS`) 안의 다음 틱이 그대로 쏜다. 발화한 원샷을 지우거나 되돌리는 쪽은 놓치면 잃으므로 종전대로 기다린다.
+        LoadMode::HotReload if path.parent().is_some_and(|d| !matches!(cys::pack::schedule_dir_ready(d), Ok(true))) => {
+            return load_jobs_at(path, LoadMode::ReadOnly);
+        }
         LoadMode::HotReload => match ScheduleFileLock::acquire(path) {
             Some(l) => Some(l),
             None => {
@@ -5081,6 +5089,26 @@ mod tests {
         assert!(!now.contains("gone") && now.contains("kept"), "{now}");
         std::fs::remove_dir_all(&pack).unwrap();
         assert!(ScheduleFileLock::acquire_with(&path, Duration::from_millis(200), Duration::from_secs(60)).is_some() && pack.is_dir(), "처음 설치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.28(T1) 설치가 두 이름을 바꾸는 사이에서 죽은 채 있어도 예약 틱의 읽기는 기다리지 않는다(데몬이 30초마다 3초씩 서지 않게) · 폴더를 못 만드는
+    /// 자리도 같다 · 폴더가 돌아오면 다음 틱이 예약을 그대로 읽는다(빠지는 예약 없음).
+    #[test]
+    fn the_tick_never_waits_for_a_pack_that_is_being_swapped() {
+        let dir = sched_dir("tickswap");
+        let (pack, hold) = (dir.join("pack"), dir.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"once","action":"command","command":"true","at":1}]}"#).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let path = pack.join("schedule.json");
+        for (what, p) in [("바꾸는 사이", path.clone()), ("폴더를 못 만듦", dir.join("file/pack/schedule.json"))] {
+            let t0 = std::time::Instant::now();
+            assert!(load_jobs_at(&p, LoadMode::HotReload).is_empty() && !pack.exists(), "{what}");
+            assert!(t0.elapsed() < Duration::from_secs(1), "{what}: 틱이 {:?} 기다렸다", t0.elapsed());
+        }
+        std::fs::rename(&hold, &pack).unwrap();
+        assert_eq!(load_jobs_at(&path, LoadMode::HotReload).iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["once"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

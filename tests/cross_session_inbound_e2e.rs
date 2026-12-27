@@ -374,3 +374,30 @@ fn a_return_that_leaves_its_outside_body_behind_still_says_so() {
     assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
     assert!(!b.read("home/got.log").contains("left-behind-x"));
 }
+
+/// ★1.1.28(TICKET=cysr-1128-z5) codex 좌석의 파일을 찾는 `lsof` 가 붙잡혀도 데몬은 답한다 — 종전에는 lsof 가 끝날 때까지 모든 좌석의 화면 · 보내기가 섰다.
+/// (여기 두는 까닭 = 위 상자(`Box_`)가 실 데몬의 PATH 맨 앞에 대역을 놓을 수 있다.)
+#[test]
+fn a_stuck_lsof_never_stops_the_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Box_::up("xlsof", "run", "pack");
+    let sbin = b.base.join("sbin");
+    let lsof = sbin.join("lsof");
+    std::fs::write(&lsof, "#!/bin/sh\necho $$ >> \"$HOME/lsof.pids\"\nexec /bin/sleep 90\n").unwrap();
+    std::fs::set_permissions(&lsof, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(b.base.join("codex.c"), "#include <unistd.h>\nint main(){for(;;)sleep(60);}\n").unwrap();
+    assert!(Command::new("/usr/bin/cc").args(["-w", "-o"]).arg(sbin.join("codex")).arg(b.base.join("codex.c")).status().unwrap().success());
+
+    let v = b.rpc("surface.create", json!({"cwd": b.base.join("proj"), "rows": 30, "cols": 160, "cmd": format!("{}; true", sbin.join("codex").display()), "role": "worker"}));
+    b.rpc("surface.set_meta", json!({"surface_id": v["surface_id"], "agent": "codex", "agent_bin": "codex"}));
+    let pids = b.wait("home/lsof.pids", "\n", 60);
+    let held: i32 = pids.lines().next().and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("전제: 데몬이 codex 좌석의 lsof 를 불렀다"));
+    let t = Instant::now();
+    b.rpc("system.identify", json!({})); // 종전 = 20초(읽기 시한)에도 답이 없어 여기서 붉다
+    assert!(t.elapsed() < Duration::from_secs(10), "lsof 가 붙잡힌 동안 데몬의 답 = {:?}", t.elapsed());
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe { libc::kill(held, 0) != 0 }
+    });
+    assert!(gone, "붙잡힌 lsof(pid {held})를 끝내지 않았다");
+}

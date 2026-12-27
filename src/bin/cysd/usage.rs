@@ -2341,18 +2341,40 @@ fn discover_codex_rollout_lsof(pid: u32) -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let out = std::process::Command::new("lsof")
-        .args(["-p", &pid.to_string(), "-Fn"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    let mut lsof = std::process::Command::new("lsof");
+    let out = stdout_within(lsof.args(agy_lsof_files_args(pid)), AGY_LSOF_TIMEOUT)?;
+    String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|l| l.strip_prefix('n'))
         .find(|p| p.contains("/sessions/") && p.contains("rollout-") && p.ends_with(".jsonl"))
         .map(PathBuf::from)
+}
+
+/// 명령의 stdout — 성공으로 끝났을 때만. `limit` 을 넘기면 끝내고 None 이다. 끝낸 자식의 뒷정리는 따로 도는 스레드가 한다(커널 안에서 멈춘
+/// lsof 는 종료 신호에도 바로 안 끝난다).
+/// ★1.1.28(TICKET=cysr-1128-z5): 수집기는 데몬의 실행기 위에서 돈다 — 여기서 시한 없이 기다리면 lsof 가 늦는 동안 데몬 전체가 답을 안 한다
+/// (재현: ping · surface.list 0/12).
+fn stdout_within(cmd: &mut std::process::Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    let until = std::time::Instant::now() + limit;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut buf).ok().map(|_| buf));
+    });
+    let out = rx.recv_timeout(limit).ok().flatten();
+    while out.is_some() && std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(st)) => return out.filter(|_| st.success()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || child.wait());
+    None
 }
 
 /// codex 휴리스틱: 최근 3개 날짜 디렉터리에서 session_meta.cwd 일치 + pane 생성 이후
@@ -2996,7 +3018,7 @@ fn agy_lsof_listen_args(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// agy 가 연 파일 목록을 묻는 lsof 인자 — 자기 로그 파일을 찾는다(선택 조건이 하나라 OR 문제는 없다).
+/// 한 프로세스가 연 파일 목록을 묻는 lsof 인자 — agy 의 자기 로그 · codex 의 rollout 을 찾는다(선택 조건이 하나라 OR 문제는 없다).
 fn agy_lsof_files_args(pid: u32) -> Vec<String> {
     let pid = pid.to_string();
     ["-b", "-w", "-nP", "-a", "-p", pid.as_str(), "-Fn"].iter().map(|s| s.to_string()).collect()

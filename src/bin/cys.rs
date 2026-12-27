@@ -23454,7 +23454,9 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         }
                         // ⚠ `pkill -x cysd`는 macOS comm이 15자로 잘려(/Applications/cy…)
                         // 매칭에 실패한다 → 데몬이 보고하는 self-pid로 정확히 종료한다.
-                        let pid = request("system.identify", json!({}))
+                        // ★1.1.26(TICKET=cysr-1126-order-1224): `request` 는 데몬이 없으면 스스로 띄운다 — 방금 내린 데몬을 되살려 놓고 끝내게 되므로
+                        //   소켓에 붙기만 한다. 답이 없으면 아래가 그 소켓을 쥔 cysd 하나만 끝낸다(이미 내려갔으면 붙지 못해 할 일이 없다).
+                        let pid = request_on(&socket_path(), "system.identify", json!({}))
                             .ok()
                             .and_then(|v| v["daemon_pid"].as_u64());
                         if let Some(pid) = pid {
@@ -59824,7 +59826,8 @@ mod update_repair_c_row7 {
             // (1.1.11 편입) 우리 판 run_daemon_cmd 의 원시 Command::new 는 7(원작자 base 4ed79fdd 는 10) — 우리 포크가 그 셋을 헬퍼로 옮긴 차이다.
             //   이 핀의 뜻(행 7 수리가 능력을 늘리지 않는다)은 우리 판 기준값으로 지킨다.
             //   1.1.25(cysr-1125-launchd-keep-1223): 해제의 `launchctl unload` 가 launchd.rs 로 옮겨 가 둘 다 7 → 6(능력은 늘지 않았다).
-            vec![("killwords", 2), ("Command::new", 6), ("launchctl", 6), ("request(", 1), ("\"system.", 1)],
+            //   1.1.26(cysr-1126-order-1224): 넘겨받기의 identify 가 데몬을 스스로 띄우지 않는 `request_on` 으로 바뀌었다(능력이 줄었다).
+            vec![("killwords", 2), ("Command::new", 6), ("launchctl", 6), ("request_on(", 1), ("\"system.", 1)],
             "run_daemon_cmd capability census changed from base 4ed79fdd"
         );
         assert!(cmd.contains("let up = daemon_answers_within(&socket_path(), std::time::Duration::from_secs(4));"), "row 7");

@@ -520,3 +520,85 @@ fn a_job_of_another_home_is_left_alone() {
     mac.stop();
     assert!(mac.loaded(), "남의 데몬을 내렸다");
 }
+
+// ── 넘겨받기(`daemon install --takeover`)가 이미 내려간 데몬을 되살리지도, 남의 데몬을 끝내지도 않는가(TICKET=cysr-1126-order-1224) ──
+
+/// 기본 소켓에서 듣는 가짜 데몬. `down` 파일이 생기면 내려가고 `gone` 을 남긴다. `pid` 가 없으면 연결만 받고 끊는다(응답 없음).
+fn fake_daemon(home: &Path, pid: Option<u64>) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let sock = home.join(".local/state/cys/cys.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !home.join("down").exists() && std::time::Instant::now() < until {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            let Some(pid) = pid else { continue };
+            // 붙어 보기만 하고 끊은 연결이면 시한을 걸 수 없다(맥 EINVAL) — 다음 연결로.
+            if stream.set_nonblocking(false).is_err() || stream.set_read_timeout(Some(std::time::Duration::from_millis(500))).is_err() {
+                continue;
+            }
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = (&stream).write_all(format!("{{\"id\":1,\"ok\":true,\"result\":{{\"daemon_pid\":{pid}}}}}\n").as_bytes());
+            }
+        }
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        std::fs::write(home.join("gone"), "").unwrap();
+    })
+}
+
+/// 넘겨받기 1회. `cys` 옆의 `cysd` 는 불리면 `born` 을 남기는 가짜다. `pgrep`·`kill` 도 가짜(적기만 함)라 이 맥의 진짜 데몬에는 닿지 않는다.
+/// 돌려줌 = (끝 코드 0, 데몬을 띄웠는가, pgrep 부름, kill 부름)
+fn takeover(tag: &str, job_loaded: bool, pid: Option<u64>) -> (bool, bool, String, String) {
+    let mac = Mac::with_user_values(tag);
+    let put = |path: PathBuf, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    const DOWN: &str = r#": > "$KEEP_BOX/down"; i=0; while [ ! -e "$KEEP_BOX/gone" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done"#;
+    let shim = mac.home.join("shim");
+    std::fs::rename(shim.join("launchctl"), shim.join("launchctl.real")).unwrap();
+    put(shim.join("launchctl"), &format!("#!/bin/sh\nif [ \"$1\" = unload ] && [ -e \"$KEEP_BOX/loaded\" ]; then {DOWN}; fi\nexec \"$KEEP_BOX/shim/launchctl.real\" \"$@\"\n"));
+    put(shim.join("pgrep"), "#!/bin/sh\necho \"$@\" >> \"$KEEP_BOX/pgrep.log\"\nexit 1\n");
+    put(shim.join("kill"), &format!("#!/bin/sh\necho \"$@\" >> \"$KEEP_BOX/kill.log\"\n{DOWN}\n"));
+    put(mac.home.join("bin/cysd"), "#!/bin/sh\n: > \"$HOME/born\"\n");
+    let cys = mac.home.join("bin/cys");
+    std::fs::copy(CYS, &cys).unwrap();
+    if !job_loaded {
+        std::fs::remove_file(mac.home.join("loaded")).unwrap();
+    }
+    let served = fake_daemon(&mac.home, pid);
+    let out = mac.command(&cys, &["daemon", "install", "--takeover"]).env_remove("CYS_NO_AUTOSTART").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("기존 데몬 정지 중"), "가짜 데몬을 못 봤다: {err}");
+    std::fs::write(mac.home.join("down"), "").unwrap();
+    served.join().unwrap();
+    let read = |name: &str| std::fs::read_to_string(mac.home.join(name)).unwrap_or_default().trim().to_string();
+    (out.status.success(), mac.home.join("born").exists(), read("pgrep.log"), read("kill.log"))
+}
+
+/// 보통의 넘겨받기: 작업을 내리면 데몬도 내려간다. 그 뒤에는 데몬을 띄우지도, 이름으로 찾은 다른 `cysd`(부서 데몬 포함)를 끝내지도 않는다.
+#[test]
+fn a_takeover_of_a_stopped_job_starts_and_kills_nothing() {
+    assert_eq!(takeover("take-job", true, Some(4242)), (true, false, String::new(), String::new()));
+}
+
+/// 손으로 띄운 데몬은 작업을 내려도 살아 있다 — 그 데몬이 말한 pid 만 끝낸다.
+#[test]
+fn a_takeover_of_a_hand_started_daemon_kills_only_that_pid() {
+    assert_eq!(takeover("take-hand", false, Some(4242)), (true, false, String::new(), "-TERM 4242".into()));
+}
+
+/// 소켓은 열려 있는데 답하지 않고, 그것이 cysd 도 아니면(여기서는 시험 프로세스) 이름으로 찾지도 · 끝내지도 · 새로 띄우지도 않는다.
+#[test]
+fn a_takeover_of_a_mute_stranger_kills_nothing() {
+    assert_eq!(takeover("take-mute", false, None), (false, false, String::new(), String::new()));
+}

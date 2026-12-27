@@ -353,9 +353,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     `surface.create` 응답의 claude_config_dir · topology 의 agent_alive · 시험 / state.rs = PairKey::ClaimedOn · 데몬 알림이 만든 번호를 돌려줌 —
   //     `"surface.send_text" => {`(60,817자)·`"surface.send_key" => {`(36,739자) 갈래 = 71d74499e 와 글자 같음 → 사람 쓰기 길 무접촉.
   //   · ★1.1.26(TICKET=codex-burn15-1224 · master#05d50b97 · 의식적 재핀) state.rs = 맥에서 좌석을 만들 때 명령이 셸 하나뿐이면 exec 를 붙임(`mac_lc_command`)과 시험 — 글과 Enter 를 보내는 길은 안 바뀜 · handlers.rs 그대로.
+  //   · ★1.1.28 묶음(TICKET=cysr-1128-close-1228 · 의식적 재핀 · 66b1fe41c 뒤의 1.1.28 커밋들) = `"surface.send_text" => {`(60,829 → 61,637자)·`"surface.send_key" => {`(36,751 → 37,613자)
+  //     갈래가 이번에는 **바뀌었다**: 기계 글의 표식 싸기 · 비우고 제출의 표식 · 정비 중 글과 Return 묶기 · 묶이지 않은 글 수(unbound_held). 사람 글(`human: true`)은 `direct_fence_mode` 와
+  //     `direct_agent_intent` 의 첫 줄에서 갈라져 이 줄들을 지나지 않는다(갈래 두 판을 줄마다 견줌). handlers.rs 에는 승인 방식 시험 하나, state.rs 에는 제출 인계 표식(HandedMark)이 더해졌다.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "6637a9d57e229a85717cc1b8b467b80374e06ca5f6f5c543cc0e5d9009970dd5",
-    "src/bin/cysd/state.rs": "b5f4479003f51ec186bfd2962cff314fcea1bf9e9c5e40a0ceecce7eeedb726e",
+    "src/bin/cysd/handlers.rs": "452252528c140ba36cef8578c57fa81b2bee26d17ea278077be71099d8d1194a",
+    "src/bin/cysd/state.rs": "c0fdfe5585c1a9ebebd5c62bede8f2dd0d37ae7bfb05de3853db48e7b9ed14ad",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

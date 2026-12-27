@@ -282,6 +282,53 @@ fn a_return_requeued_across_daemons_still_carries_its_held_body() {
     assert!(said.contains("key=0") && said.contains("앞 글이 제출되는 중") && !said.contains("사람 입력 감지"), "아무도 안 쳤는데 사람 입력이라 했다: {said}");
 }
 
+/// ★1.1.28(TICKET=cysr-1128-close-1228 · master#44ec976d ㉠) 같은 길을 사람이 **손으로** 칠 때 — 본부 좌석이 다른 데몬(부서)의 부서장에게 `cys send` 뒤
+/// `cys send-key --queued Return`. 돌린 요청(위 시험)만 보낸 이를 실었고 손으로 친 것은 안 실어, 빈 Return 만 큐에 들어가고 글은 60초 뒤 버려지는데 `QUEUED` · 종료 0 이었다.
+#[test]
+fn a_hand_typed_queued_return_across_daemons_carries_its_held_body() {
+    let hq = Box_::up("xhand", "run", "pack");
+    let dept = Box_::up_with("xhandd", "cys-dept-sales", "pack-dept-sales", &[("FAKE_PROMPT", "1")]);
+    dept.launch("master", "home/.cys/seat-settings");
+    let list = dept.rpc("surface.list", json!({}));
+    let head = list["surfaces"].as_array().unwrap().iter().find(|s| s["role"] == "master").and_then(|s| s["surface_id"].as_u64()).expect("부서장 좌석");
+
+    let seat = hq.boss();
+    let out = hq.base.join("x.out");
+    let to = format!("{CYS} --socket {}", dept.sock.display());
+    let line = format!(
+        "{{ {to} send --to master hq-hand-x; echo send=$?; {to} send-key --queued --to master Return; echo key=$?; }} > {o}.t 2>&1; mv {o}.t {o}\r",
+        o = out.display()
+    );
+    hq.rpc("surface.send_text", json!({"surface_id": seat, "text": line}));
+    let said = hq.wait("x.out", "key=", 60);
+    assert!(said.contains("HELD") && said.contains("send=0"), "전제: 글이 보류됐다: {said}");
+    let (submitted, tail) = dept.submitted("hq-hand-x", 45);
+    assert!(submitted, "보낸 쪽은 이렇게 들었는데 글이 부서장에게 안 갔다: {said} · 본문 뒤에 온 것(None = 본문도 없음): {tail:?} · 큐: {}", dept.rpc("queue.list", json!({"surface_id": head})));
+    assert!(said.contains("QUEUED") && said.contains("key=0"), "{said}");
+    assert_eq!(dept.read("home/got.log").matches("hq-hand-x").count(), 1, "글은 한 번");
+}
+
+/// 손으로 친 `--queued Return` 이 글을 두고 왔으면 그것도 말한다 — 좌석 밖의 서로 다른 부모(셸 둘)가 글과 Return 을 보낸 때다(아래 시험의 `--queued` 짝).
+#[test]
+fn a_hand_typed_queued_return_that_leaves_its_body_behind_says_so() {
+    let b = Box_::up_with("xhandl", "run", "pack", &[("FAKE_PROMPT", "1")]);
+    b.launch("worker", "home/.cys/seat-settings");
+    let sh = |line: String| {
+        let mut c = Command::new("/bin/sh");
+        b.env(&mut c);
+        let o = c.args(["-c", &line]).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    };
+    // 대조: 두고 온 글이 없는 맨 Return 은 종전대로 QUEUED · 종료 0.
+    let said = sh(format!("{CYS} send-key --queued --to worker Return; echo rc=$?"));
+    assert!(said.contains("rc=0") && said.contains("QUEUED"), "맨 Return: {said}");
+    let said = sh(format!("{CYS} send --to worker left-by-hand-x; echo rc=$?"));
+    assert!(said.contains("HELD") && said.contains("rc=0"), "전제: 글이 보류됐다: {said}");
+    let said = sh(format!("{CYS} send-key --queued --to worker Return; echo rc=$?"));
+    assert!(said.contains("rc=1") && said.contains("배달되지 않았을 수 있다"), "글을 두고 왔는데 말하지 않는다: {said}");
+    assert!(!b.read("home/got.log").contains("left-by-hand-x"));
+}
+
 /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 넷째 · master#e597cc5d) 좌석 **밖**(터미널 · 스크립트)에서 사람이 치는 중인 좌석으로 `cys send` → `cys send-key Return` —
 /// 글이 입력칸에 있든 · 없든 · 이미 큐에 갔든 Return 은 큐로 돌고 종료 0 이다. 종전 = 셋 다 종료 1 과 「다시 보내라」 → 따르면 같은 글이 두 번 간다.
 #[test]

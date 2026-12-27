@@ -4038,13 +4038,13 @@ fn send_key_pair_return(keys: &[String]) -> bool {
     keys.len() == 1 && matches!(keys[0].as_str(), "Return" | "Enter")
 }
 
-/// ★(0.14.42 · B5) `cys send-key` 요청 파라미터(순수). **비큐 요청에만** 자기신고 `from`(CYS_SURFACE_ID —
+/// ★(0.14.42 · B5) `cys send-key` 요청 파라미터(순수). 자기신고 `from`(CYS_SURFACE_ID —
 /// `cys send` 와 같은 해석)을 싣는다. 데몬은 검증 신원(커널 peer pid → 좌석)이 **없을 때만** 이 from 을 짝 Return
 /// 흡수 표의 `Claimed` 키로 쓴다 — 교차 소켓 발신자(HQ CEO 가 `cys --socket <부서>.sock send … ; send-key … Return`)
 /// 의 짝 Return 이 부서장의 질문·권한 창을 누르던 경로를 닫는다. 로컬 좌석의 from 은 데몬이 무시한다(검증 우선).
-/// 명시 `--queued` 는 종전 바이트 그대로다(from 없음 — queue.enqueued 페이로드 from=null 유지). 구 데몬은
-/// send_key 의 from 을 읽지 않는다(ACL 은 커널 pid·토큰만 본다) — 가산적이다. 막힌 Return 을 큐로 돌리는 요청은
-/// [`send_key_fallback_params`] 가 만든다(그쪽은 from 을 싣는다).
+/// ★1.1.28(TICKET=cysr-1128-close-1228 · master#44ec976d ㉠) 손으로 친 `--queued` 도 싣는다 — 안 실으면 다른 데몬의 좌석에서 친 Return 이 제 글을
+/// 못 찾아 빈 Return 만 큐에 들어갔다(막힌 Return 을 돌리는 [`send_key_fallback_params`] 와 같은 까닭). 구 데몬은
+/// send_key 의 from 을 읽지 않는다(ACL 은 커널 pid·토큰만 본다) — 가산적이다.
 fn send_key_request_params(
     sid: u64,
     key: &str,
@@ -4053,7 +4053,7 @@ fn send_key_request_params(
     from: Option<u64>,
 ) -> serde_json::Value {
     let mut p = json!({"surface_id": sid, "key": key, "queued": queued, "pair_return": pair});
-    if let (false, Some(f)) = (queued, from) {
+    if let Some(f) = from {
         p["from"] = json!(f);
     }
     p
@@ -4135,7 +4135,7 @@ fn unverified_sender_label(env_label: Option<&str>, kind: &str) -> String {
 
 /// ★(0.14.43 · J3) `cys send` 요청의 `from` 값(순수) — pane 안(자기 surface id 있음)이면 **종전 그대로 숫자**, pane 밖이면 표시용 라벨 문자열이다.
 /// 직접 요청·명시 `--queued`·타이핑 가드 큐 전환 폴백이 **같은 값**을 쓴다(호출부가 한 번 계산해 재사용). `send-key` 는 이 함수를 쓰지 않는다
-/// (기존 핀: 큐 요청에 from 없음 · 비큐는 숫자만 — `send_key_request_params`).
+/// (`send_key_request_params` 의 from 은 좌석 번호뿐이다 — 라벨은 싣지 않는다).
 /// `cys send`(직접 · Return 없음) 응답이 「잡아 둠」이면 사람이 볼 경고 2줄(순수 · TICKET=cysr-1118-seat ③ · master#44ce6e4c 처분 A + 보강).
 /// 0.14.52~ 데몬은 Return 없는 에이전트 좌석 본문을 치지 않고 잡아 두고(`held: awaiting_submit` · 창 `window_ms`), **같은 호출자**의
 /// `send-key Return` 이 와야 함께 쓴다. pane 밖 호출자의 「같은 호출자」 = cys 를 부른 부모 프로세스라 다른 셸·다른 ssh 의 Return 은 붙지 않고
@@ -7024,7 +7024,7 @@ fn run(command: Command) -> i32 {
                     }
                 }
                 let multi = sids.len() > 1;
-                // ★(0.14.42 · B5) 자기신고 from — `cys send` 와 같은 해석(교차 소켓 Claimed 키의 재료 · 비큐 요청만).
+                // ★(0.14.42 · B5) 자기신고 from — `cys send` 와 같은 해석(교차 소켓 Claimed 키의 재료).
                 let from = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
                 // ★(0.14.42 · A2 C2) 짝 Return 표식 — 단일 `Return|Enter` 만(다중 키·별칭은 원시 요청).
                 //   데몬은 이 발신자의 `cys send` 가 방금 큐로 자동 전환됐을 때만 이 Return 1회를
@@ -7102,6 +7102,10 @@ fn run(command: Command) -> i32 {
                             continue;
                         }
                         if queued {
+                            // ★1.1.28(TICKET=cysr-1128-close-1228 ㉠) 손으로 친 `--queued` 도 글을 두고 왔으면 QUEUED 라 하지 않는다(위 r2 와 같은 판정).
+                            if let Some(why) = return_queued_without_sender(&r, sid, from) {
+                                return Err(why);
+                            }
                             match r["depth"].as_u64() {
                                 Some(d) => {
                                     println!("QUEUED (depth {d}){}", queue_durable_suffix(&r))
@@ -43612,15 +43616,16 @@ mod tests {
         assert_eq!(cys::paste_fence::wrap("a\x1b[201~b"), "\x1b[200~ab\x1b[201~");
     }
 
-    /// ★(0.14.42 · B5) `send-key` 요청 파라미터(순수) — **비큐 요청에만** 자기신고 from(CYS_SURFACE_ID)을 싣는다.
+    /// ★(0.14.42 · B5) `send-key` 요청 파라미터(순수) — 자기신고 from(CYS_SURFACE_ID)을 싣는다.
     /// 데몬은 검증 신원이 없을 때만 그 from 을 짝 Return 표의 Claimed 키로 쓴다(교차 소켓 CEO → 부서장).
-    /// 명시 `--queued` 는 종전 바이트 그대로다(queue.enqueued 페이로드 from=null 유지). 폴백 r2 는 1.1.28 부터 from 을 싣는다(H2).
+    /// 폴백 r2(H2)와 손으로 친 `--queued`(TICKET=cysr-1128-close-1228 ㉠)도 1.1.28 부터 싣는다.
     #[test]
-    fn b_send_key_request_params_from_only_when_not_queued() {
+    fn b_send_key_request_params_carry_from() {
         let ser = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
-        // 명시 --queued: from 이 있어도 종전 바이트(from 없음).
+        // 명시 --queued: 좌석 안에서는 from 을 싣고(폴백과 같은 바이트), 좌석 밖은 종전 바이트.
         let legacy_q = json!({"surface_id": 5, "key": "Return", "queued": true, "pair_return": true});
-        assert_eq!(ser(&send_key_request_params(5, "Return", true, true, Some(900))), ser(&legacy_q));
+        assert_eq!(ser(&send_key_request_params(5, "Return", true, true, None)), ser(&legacy_q));
+        assert_eq!(send_key_request_params(5, "Return", true, true, Some(900)), send_key_fallback_params(5, "Return", true, Some(900)));
         // 비큐 + from → from(정수) 추가 · 나머지 키 불변.
         let p = send_key_request_params(5, "Return", false, true, Some(900));
         assert_eq!(p["from"], json!(900));

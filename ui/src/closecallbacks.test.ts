@@ -620,6 +620,10 @@ describe("S6 actual batch deletion and purge", () => {
     await h.api.purgeDept(w); h.noSetupFaults();
     expect(asked.map(a => [a[0], a[1].registered, a[2]])).toEqual([["dept-1", "행정부", "교육부"]]);
     expect(h.calls.some(c => c.command === "purge_dept_daemon_by_socket")).toBe(false);
+    // 확인하면 창에 보인 세대와 이름이 삭제 요청에 함께 간다(지우는 쪽이 등록 잠금 안에서 견준다).
+    h.scope.purgeConfirmModal = async () => true;
+    await h.api.purgeDept(w); h.noSetupFaults();
+    expect(h.calls.filter(c => c.command === "purge_dept_daemon_by_socket").map(c => c.args)).toEqual([{ socket: SOURCE, expectGen: "g2", expectSeen: ["g2", "행정부"] }]);
   });
 
   test("card 7 control: renamed or not, the same delete call goes out for the same department and the same tab goes", async () => {

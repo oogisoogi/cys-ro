@@ -9959,7 +9959,9 @@ async function purgeDept(ws: Workspace) {
     const failId = `purge-fail-${socket}`;
     let alreadyGone = false;
     try {
-      const target = { socket, ...(expectGen ? { expectGen } : {}), ...("gen" in info && IS_WINDOWS ? { expectName: nm } : {}) };
+      const target = { socket, ...(expectGen ? { expectGen } : {}), ...("gen" in info && IS_WINDOWS ? { expectName: nm } : {}),
+        // 창에 보인 세대와 이름 — 지우는 쪽이 등록 잠금 안에서 지금 값과 견줘 다르면 지우지 않는다(확인한 것 = 지우는 것).
+        ...("display_name" in info ? { expectSeen: [info.gen ?? "", info.display_name ?? ""] } : {}) };
       await invoke("purge_dept_daemon_by_socket", expectAbsent ? { ...target, expectAbsent: true } : target).catch(async (e) => {
         // 팩은 남은 폴더까지 없을 때만 이 말을 한다. 목록에도 없으면 지울 것이 없으므로 탭만 닫는다(윈도우는 이름의 철자가 달라 못 찾았을 수 있어 뺀다).
         if (!String(e).includes("[destroy] 등록된 부서 없음") || IS_WINDOWS || await currentDept().catch(() => true)) throw e;

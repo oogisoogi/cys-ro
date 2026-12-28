@@ -8614,6 +8614,12 @@ fn purge_display_name(name: &str, reg: Option<&Value>) -> Option<String> {
     reg?["depts"].get(name)?["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// 확인 창이 보여 준 세대와 이름 → `cys-dept` 닫기 울타리(`reg_fence_close`)가 등록 잠금 안에서 견주는 글 「세대.이름의 utf-8 16진」. 16진인 까닭 = 윈도우의
+/// bash 가 `/` 가 든 환경값을 경로로 알고 고친다.
+fn dept_seen_token(gen: &str, shown: &str) -> String {
+    format!("{gen}.{}", shown.trim().bytes().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
 /// ★기능2(2026-07-15): 부서 완전 폐역(purge) — teardown을 넘어 대화기억(state·transcripts.db)까지
 /// 격리해 부활을 영구 차단한다. javis_org.py destroy 오케스트레이터에 일임(state·pack-dept
 /// 2디렉토리를 ~/.local/state/cys-trash/ 로 격리·묘비 영구 존치·재발견 glob 절단). CSO 전용 게이트라
@@ -8624,7 +8630,7 @@ fn purge_display_name(name: &str, reg: Option<&Value>) -> Option<String> {
 /// 홈 mv 파괴 경로였다. 백엔드 D1a 게이트(workdir_owned 선언제)가 이중 방어하나 GUI 계약도 정직하게
 /// "작업 폴더 보존"으로 고정한다(모달 고지문과 동일 커밋 — 변경 결합).
 #[tauri::command]
-async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>, expect_name: Option<String>) -> Result<String, String> {
+async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>, expect_name: Option<String>, expect_seen: Option<(String, String)>) -> Result<String, String> {
     let reg = if cfg!(windows) { list_depts().ok() } else { None };
     let (name, _) = purge_identity(&socket, reg.as_ref())?;
     if expect_name.is_some_and(|n| n != name) {
@@ -8646,6 +8652,9 @@ async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>,
             cmd.env("CYS_DEPT_EXPECT_ABSENT", "1");
         } else if let Some(gen) = expect_gen {
             cmd.arg("--expect-gen").arg(gen);
+        }
+        if let Some((gen, shown)) = &expect_seen {
+            cmd.env("CYS_DEPT_EXPECT_SEEN", dept_seen_token(gen, shown));
         }
         no_console(&mut cmd);
         cmd.output()
@@ -11143,6 +11152,11 @@ mod tests {
         assert_eq!(purge_display_name("dept-2", Some(&json!([]))), None);
         let preview = include_str!("main.rs").split_once("fn dept_purge_preview_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
         assert_eq!(preview.matches("list_depts()").count(), 1, "세대와 이름은 한 번 읽은 목록에서");
+        // 울타리가 견주는 글 — 파이썬 쪽 시험(test_dept_b11_lock F4)과 같은 값.
+        assert_eq!(dept_seen_token("g-new", " 행정부 "), "g-new.ed9689eca095ebb680");
+        assert_eq!(dept_seen_token("", ""), ".");
+        let purge = include_str!("main.rs").split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(purge.split_once("cmd.output()").unwrap().0.contains(r#"cmd.env("CYS_DEPT_EXPECT_SEEN", dept_seen_token(gen, shown))"#));
         assert!(preview.contains("purge_display_name(&name, reg.as_ref().ok())") && preview.contains(r#""display_name": display_name"#));
     }
 

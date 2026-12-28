@@ -864,6 +864,13 @@ try:
     if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and n in d["depts"]:
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 닫지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
+    # 확인한 것 = 지우는 것(1.1.28 · TICKET=cysr-1128-close2-1228): 확인 창이 보여 준 「세대.이름의 utf-8 16진」 이 지금 등재와 하나라도 다르면 닫지 않는다. 번호는 다시
+    #   쓰이고 새 부서는 세대가 먼저, 이름이 몇 초 뒤에 적힌다 — 이름이 아직 없는 갓 예약된 등재(만드는 중)도 닫지 않는다. 값이 없으면(옛 앱 · 명령줄) 종전대로.
+    seen=os.environ.get("CYS_DEPT_EXPECT_SEEN")
+    if seen is not None:
+        x=e or {}; nm=x.get('display_name'); nm=nm.strip() if isinstance(nm,str) else ''
+        if (not nm and time.time()-float(x.get('reserved_at') or 0)<120) or seen!="%s.%s"%(x.get('gen') or '',nm.encode('utf-8','replace').hex()):
+            sys.stderr.write("[cys-dept] down: %s 확인 창이 보여 준 부서와 지금 등록된 부서가 다르다(만드는 중 포함) — 닫지 않음\n"%n); sys.exit(9)
     if e is None:
         if want: sys.stderr.write("[cys-dept] down: %s 가 레지스트리에 없다 — 기대 세대 대조 불가(닫지 않음)\n"%n); sys.exit(9)
         sys.exit(0)   # 종전 거동: 미등재 teardown 은 잔재 정리(멱등)

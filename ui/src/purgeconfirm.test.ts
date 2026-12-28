@@ -179,11 +179,13 @@ describe("purgeDialogText — 지금 등록된 이름을 보이고 그것을 치
     for (const wrong of ["교육부", "dept-2", ""]) expect(purgeNameMatches(wrong, t.type)).toBe(false);
     expect(purgeNameMatches("행정부", t.type)).toBe(true);
   });
-  it("같으면 알림이 없고, 등록된 이름을 모르면 종전 글 그대로다", () => {
+  it("같으면 알림이 없고, 등록된 이름을 모르면 번호를 치게 하되 탭 이름을 믿지 말라고 한다", () => {
     expect(purgeDialogText("dept-2", "행정부", "행정부").warn).toBe("");
     for (const none of [undefined, null, "", "  "]) {
       const t = purgeDialogText("dept-2", none, "교육부");
-      expect([t.type, t.warn]).toEqual(["dept-2", ""]);
+      expect(t.type).toBe("dept-2");
+      expect(t.warn).toContain('"교육부"'); expect(t.warn).toContain("확인하지 못했습니다");
+      expect(purgeDialogText("dept-2", none, "dept-2").warn).toBe("");
       expect(t.title).toBe('부서 "교육부" (등록 이름 "dept-2") 완전 삭제(부활 차단)');
       expect(purgeDialogText("dept-2", none, "dept-2").ask).toBe('계속하려면 아래에 부서명 "dept-2" 을 정확히 입력하세요.');
     }

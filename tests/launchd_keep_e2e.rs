@@ -33,7 +33,10 @@ struct Mac {
 impl Mac {
     /// 한 번 등록한 뒤 사용자가 값을 바꿔 넣은 맥.
     fn with_user_values(tag: &str) -> Self {
-        let home = PathBuf::from(format!("/private/tmp/cys-keep-{}-{tag}", std::process::id()));
+        Self::at(PathBuf::from(format!("/private/tmp/cys-keep-{}-{tag}", std::process::id())))
+    }
+
+    fn at(home: PathBuf) -> Self {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("shim")).unwrap();
         std::fs::write(home.join("shim/launchctl"), SHIM).unwrap();
@@ -610,13 +613,21 @@ fn a_takeover_of_a_mute_stranger_kills_nothing() {
 /// `kill` 은 가짜(적기만 함)다.
 #[test]
 fn an_install_typed_in_a_department_seat_touches_nothing() {
-    for (tag, args) in [("dept-take", &["daemon", "install", "--takeover"][..]), ("dept-plain", &["daemon", "install"][..])] {
+    const TAKE: &[&str] = &["daemon", "install", "--takeover"];
+    const PLAIN: &[&str] = &["daemon", "install"];
+    // 뒤의 둘 = 끝 두 마디가 기본 소켓과 같은, 따로 둔 소켓.
+    for (tag, args, sock) in [
+        ("dept-take", TAKE, ".local/state/cys-dept-2/cys.sock"),
+        ("dept-plain", PLAIN, ".local/state/cys-dept-2/cys.sock"),
+        ("own-take", TAKE, "other/cys/cys.sock"),
+        ("own-plain", PLAIN, "other/cys/cys.sock"),
+    ] {
         let mac = Mac::with_user_values(tag);
         let kill = mac.home.join("shim/kill");
         std::fs::write(&kill, "#!/bin/sh\necho \"$@\" >> \"$KEEP_BOX/kill.log\"\n: > \"$KEEP_BOX/down\"\n").unwrap();
         std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
         let before = std::fs::read(&mac.plist).unwrap();
-        let sock = mac.home.join(".local/state/cys-dept-2/cys.sock");
+        let sock = mac.home.join(sock);
         let served = fake_daemon_at(&mac.home, sock.clone(), Some(4242));
         let out = mac.command(Path::new(CYS), args).env("CYS_SOCKET", &sock).output().unwrap();
         let seen = (out.status.success(), mac.loaded(), mac.home.join("kill.log").exists(), std::fs::read(&mac.plist).unwrap() == before);
@@ -626,4 +637,11 @@ fn an_install_typed_in_a_department_seat_touches_nothing() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("부서") && err.contains("본부 화면"), "{err}");
     }
+}
+
+/// 홈 이름이 `cys-dept-…` 여도 그 집의 기본 소켓이면 본부다 — 등록이 된다.
+#[test]
+fn a_home_named_like_a_department_still_installs() {
+    let mac = Mac::at(PathBuf::from(format!("/private/tmp/cys-dept-keep-{}", std::process::id())));
+    assert!(mac.loaded());
 }

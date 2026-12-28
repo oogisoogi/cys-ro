@@ -23457,9 +23457,11 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
         {
             match action {
                 DaemonAction::Install { takeover } => {
-                    // launchd 가 맡는 것은 기본 소켓의 데몬 하나다(`cys rotate` ② 와 같은 판정). 부서 자리에서 그대로 가면 그 부서와 본부를
+                    // launchd 가 맡는 것은 기본 소켓의 데몬 하나다 — 경로 모양(`lane::socket_is_base`)이 아니라 이 집의 기본 소켓과 직접 견준다: 모양만 보면 따로 둔
+                    //   `…/cys/cys.sock` 이 통과하고, 홈 이름이 `cys-dept-…` 인 사람은 본부에서도 거절된다. 부서 자리에서 그대로 가면 그 부서와 본부를
                     //   함께 내린다(TICKET=cysr-1128-close2-1228 · 실측 vr-1128-fable-1228/raw/tk-dept.txt) — 아무것도 건드리기 전에 멈춘다.
-                    if !cys::lane::socket_is_base(&socket_path().to_string_lossy()) {
+                    let (mine, base) = (socket_path(), cys::default_socket_path());
+                    if mine != base && !matches!((mine.canonicalize(), base.canonicalize()), (Ok(a), Ok(b)) if a == b) {
                         return Err("여기는 부서(또는 따로 띄운) 자리라 하지 않았습니다 — 이 명령은 본부 데몬을 내렸다 다시 올립니다. 바뀐 것은 없습니다. 꼭 필요하면 본부 화면의 창에서 다시 치세요.".into());
                     }
                     let daemon = sibling_daemon_path()

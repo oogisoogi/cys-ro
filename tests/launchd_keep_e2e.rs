@@ -525,8 +525,11 @@ fn a_job_of_another_home_is_left_alone() {
 
 /// 기본 소켓에서 듣는 가짜 데몬. `down` 파일이 생기면 내려가고 `gone` 을 남긴다. `pid` 가 없으면 연결만 받고 끊는다(응답 없음).
 fn fake_daemon(home: &Path, pid: Option<u64>) -> std::thread::JoinHandle<()> {
+    fake_daemon_at(home, home.join(".local/state/cys/cys.sock"), pid)
+}
+
+fn fake_daemon_at(home: &Path, sock: PathBuf, pid: Option<u64>) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, BufReader, Write};
-    let sock = home.join(".local/state/cys/cys.sock");
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -601,4 +604,26 @@ fn a_takeover_of_a_hand_started_daemon_kills_only_that_pid() {
 #[test]
 fn a_takeover_of_a_mute_stranger_kills_nothing() {
     assert_eq!(takeover("take-mute", false, None), (false, false, String::new(), String::new()));
+}
+
+/// 부서 자리(CYS_SOCKET = 부서 소켓)에서 친 `daemon install` 은 거절한다 — 본부 작업도 부서 데몬도 내려가지 않고 plist 도 그대로다.
+/// `kill` 은 가짜(적기만 함)다.
+#[test]
+fn an_install_typed_in_a_department_seat_touches_nothing() {
+    for (tag, args) in [("dept-take", &["daemon", "install", "--takeover"][..]), ("dept-plain", &["daemon", "install"][..])] {
+        let mac = Mac::with_user_values(tag);
+        let kill = mac.home.join("shim/kill");
+        std::fs::write(&kill, "#!/bin/sh\necho \"$@\" >> \"$KEEP_BOX/kill.log\"\n: > \"$KEEP_BOX/down\"\n").unwrap();
+        std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::read(&mac.plist).unwrap();
+        let sock = mac.home.join(".local/state/cys-dept-2/cys.sock");
+        let served = fake_daemon_at(&mac.home, sock.clone(), Some(4242));
+        let out = mac.command(Path::new(CYS), args).env("CYS_SOCKET", &sock).output().unwrap();
+        let seen = (out.status.success(), mac.loaded(), mac.home.join("kill.log").exists(), std::fs::read(&mac.plist).unwrap() == before);
+        std::fs::write(mac.home.join("down"), "").unwrap();
+        served.join().unwrap();
+        assert_eq!(seen, (false, true, false, true), "{args:?} (성공, 본부 작업 실림, kill 부름, plist 그대로)");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("부서") && err.contains("본부 화면"), "{err}");
+    }
 }

@@ -23456,6 +23456,11 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
         {
             match action {
                 DaemonAction::Install { takeover } => {
+                    // launchd 가 맡는 것은 기본 소켓의 데몬 하나다(`cys rotate` ② 와 같은 판정). 부서 자리에서 그대로 가면 그 부서와 본부를
+                    //   함께 내린다(TICKET=cysr-1128-close2-1228 · 실측 vr-1128-fable-1228/raw/tk-dept.txt) — 아무것도 건드리기 전에 멈춘다.
+                    if !cys::lane::socket_is_base(&socket_path().to_string_lossy()) {
+                        return Err("여기는 부서(또는 따로 띄운) 자리라 하지 않았습니다 — 이 명령은 본부 데몬을 내렸다 다시 올립니다. 바뀐 것은 없습니다. 꼭 필요하면 본부 화면의 창에서 다시 치세요.".into());
+                    }
                     let daemon = sibling_daemon_path()
                         .ok_or("cysd binary not found next to cys (같은 폴더에 동봉 필요)")?;
                     let running = connect_raw().is_ok();

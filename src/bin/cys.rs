@@ -4079,17 +4079,18 @@ fn send_key_fallback_params(sid: u64, key: &str, pair: bool, from: Option<u64>) 
 fn return_queued_without_sender(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
     (from.is_some() && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
         "Return 만 큐에 들어갔다 — 데몬이 보낸 이를 알아보지 못해 앞서 보낸 글과 묶지 못했다. 그 글은 배달되지 않았을 수 있다(보류된 글은 60초 뒤 버려진다). \
-         `cys read-screen --surface {0}` 으로 글이 갔는지 보고, 안 갔으면 `cys send --queued --surface {0} …` 로 다시 보내라",
-        surface_ref(sid)
+         `{1} read-screen --surface {0}` 으로 글이 갔는지 보고, 안 갔으면 `{1} send --queued --surface {0} …` 로 다시 보내라",
+        surface_ref(sid), cys_cmd_for(&socket_path())
     ))
 }
 
-/// 좌석 밖에서 친 Return 이 큐에 들어갔는데 그 좌석에 아직 제출되지 않은 바깥 글이 남아 있을 때의 안내 한 줄(순수 · stderr · 종료 0) — 내 것일 수도 남의 것일 수도 있다.
+/// 좌석 밖에서 친 Return 이 큐에 들어갔는데 그 좌석에 아직 제출되지 않은 바깥 글이 남아 있을 때의 안내 한 줄(stderr · 종료 0) — 내 것일 수도 남의 것일 수도 있다.
+/// 적는 명령에는 이번에 보낸 소켓을 싣는다([`cys_cmd_for`]) — `--socket` 으로 부서에 보낸 뒤 그대로 치면 본부의 같은 번호 창을 보고 글을 두 번 보냈다.
 fn others_body_note(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
     let left = from.is_none() && r["unbound_held"].as_u64().unwrap_or(0) > 0;
     (left && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
-        "[send-key] {0} 에 아직 제출되지 않은 글이 남아 있다 — 다른 이가 맡긴 글일 수 있다. 내 글이 갔는지 `cys read-screen --surface {0}` 으로 보고, 안 보일 때만 다시 보내라",
-        surface_ref(sid)
+        "[send-key] {0} 에 아직 제출되지 않은 글이 남아 있다 — 다른 이가 맡긴 글일 수 있다. 내 글이 갔는지 `{1} read-screen --surface {0}` 으로 보고, 안 보일 때만 다시 보내라",
+        surface_ref(sid), cys_cmd_for(&socket_path())
     ))
 }
 
@@ -43689,6 +43690,12 @@ mod tests {
         assert_eq!((others_body_note(&unknown, 5, None), others_body_note(&left, 5, Some(900))), (None, None));
         for ok in [json!({"bound": "legacy"}), json!({"absorbed": false, "absorb_miss": "no_ticket"}), json!({"depth": 1})] {
             assert_eq!(return_queued_without_sender(&ok, 5, Some(900)), None, "{ok}");
+        }
+        // 다른 소켓으로 보냈으면 안내의 명령도 그 소켓으로(실패 안내 · 안내 한 줄 둘 다).
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, std::path::PathBuf::from("/x/cys-dept-2/cys.sock"));
+        for said in [return_queued_without_sender(&unknown, 5, Some(900)).unwrap(), others_body_note(&left, 5, None).unwrap()] {
+            assert!(said.contains("`cys --socket /x/cys-dept-2/cys.sock read-screen --surface surface:5`") && !said.contains("`cys read") && !said.contains("`cys send"), "{said}");
         }
     }
 

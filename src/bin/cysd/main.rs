@@ -3059,7 +3059,7 @@ fn restore_final_notice(code: Option<i32>, missing: &[String], held: &[HeldSeat]
     for (role, seat, reason) in held {
         // 저장된 자리 목록에 없어 띄우지 못한 역할은 볼 창이 없다.
         if seat.is_none() && reason == "no_launch_rounds_exhausted" {
-            let next = if role == "master" { "↻ 재시작을 눌러 주세요." } else { "필요하면 총괄에게 다시 열어 달라고 말씀하세요. 이전 대화 파일은 그대로 있습니다." };
+            let next = if role == "master" { "↻ 재시작을 눌러 주세요." } else { "필요하면 총괄에게 다시 열어 달라고 말씀하세요." };
             notes.push(format!("{} 창이 돌아오지 않았습니다. {next}", restore_label(role)));
             continue;
         }
@@ -6764,6 +6764,7 @@ sys.exit(int(first))
         for role in ["worker-3", "master"] {
             let body = say(role, None);
             assert!(body.contains("창이 돌아오지 않았습니다") && !body.contains("남은 글"), "{body}");
+            assert!(!body.contains("그대로 있습니다"), "있는지 재지 않은 파일을 있다고 한다: {body}");
         }
         assert!(say("worker-3", None).contains("총괄에게"));
         assert!(say("master", None).contains("↻ 재시작"));

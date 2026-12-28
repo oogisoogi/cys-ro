@@ -2,6 +2,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { restartResultText } from "./restartpill";
+import { purgeDialogText } from "./purgeconfirm";
 import { newlyRegisteredDepts, sameSocket } from "./wsreconcile";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
@@ -46,8 +47,8 @@ describe("D2 — 윈도우의 완전 삭제는 대화 기록을 옮기지 않는
       });
       let ov: Record<string, unknown> | undefined;
       const doc = { createElement: () => (ov = el()), addEventListener() {}, removeEventListener() {}, body: { appendChild() {} } };
-      new Function("document", "setTimeout", "PURGE_INPUT_GUARDS", "trashKeepNotice", "IS_WINDOWS",
-        `${cut("function purgeConfirmModal(")}\nreturn purgeConfirmModal;`)(doc, () => 0, [], () => "", windows)(
+      new Function("document", "setTimeout", "PURGE_INPUT_GUARDS", "trashKeepNotice", "IS_WINDOWS", "purgeDialogText",
+        `${cut("function purgeConfirmModal(")}\nreturn purgeConfirmModal;`)(doc, () => 0, [], () => "", windows, purgeDialogText)(
         "dept-1", { sizeHuman: "1 KB", mtime: "어제", isLast: false, exists: windows ? false : true });
       return ((ov!.kids as Record<string, { textContent: string }>)[".modal-label"]).textContent;
     };

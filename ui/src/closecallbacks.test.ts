@@ -611,6 +611,17 @@ describe("S6 actual batch deletion and purge", () => {
     }
   });
 
+  // (TICKET=cysr-1128-close2-1228 · codex 2회차 큼 1) 탭 이름이 앞 부서의 것이어도(세대는 이미 새 것) 창에는 지금 등록된 이름이 간다.
+  test("purge hands the dialog the name registered now, whatever the tab is called", async () => {
+    const w = ws(1, SOURCE, [42]); w.name = "교육부"; (w as Any).deptGen = "g2"; const h = harness([w, ws(2, DEST, [80])]);
+    h.script((cmd) => cmd === "dept_purge_preview_by_socket" ? { name: "dept-1", gen: "g2", display_name: "행정부" } : undefined);
+    const asked: Any[] = [];
+    h.scope.purgeConfirmModal = async (...args: unknown[]) => { asked.push(args); return false; };
+    await h.api.purgeDept(w); h.noSetupFaults();
+    expect(asked.map(a => [a[0], a[1].registered, a[2]])).toEqual([["dept-1", "행정부", "교육부"]]);
+    expect(h.calls.some(c => c.command === "purge_dept_daemon_by_socket")).toBe(false);
+  });
+
   test("card 7 control: renamed or not, the same delete call goes out for the same department and the same tab goes", async () => {
     for (const card of ["마케팅팀", "fixture"]) {
       const w = ws(1, SOURCE, [42]); w.name = card;

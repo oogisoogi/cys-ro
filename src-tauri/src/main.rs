@@ -8609,6 +8609,11 @@ fn purge_identity(socket: &str, reg: Option<&Value>) -> Result<(String, Option<S
     Ok((fallback()?, None))
 }
 
+/// 지금 그 번호에 등록된 표시 이름 — 확인 창이 탭 이름과 나란히 보인다(TICKET=cysr-1128-close2-1228). 없거나 빈 글이면 None = 창은 종전 글.
+fn purge_display_name(name: &str, reg: Option<&Value>) -> Option<String> {
+    reg?["depts"].get(name)?["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 /// ★기능2(2026-07-15): 부서 완전 폐역(purge) — teardown을 넘어 대화기억(state·transcripts.db)까지
 /// 격리해 부활을 영구 차단한다. javis_org.py destroy 오케스트레이터에 일임(state·pack-dept
 /// 2디렉토리를 ~/.local/state/cys-trash/ 로 격리·묘비 영구 존치·재발견 glob 절단). CSO 전용 게이트라
@@ -8662,6 +8667,7 @@ async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>,
 fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
     let reg = list_depts();
     let (name, gen) = purge_identity(&socket, reg.as_ref().ok())?;
+    let display_name = purge_display_name(&name, reg.as_ref().ok());
     let state_dir = cys::daemon_state_dir(&dept_socket_path(&name));
     fn dir_size(p: &std::path::Path) -> u64 {
         let mut total = 0u64;
@@ -8695,6 +8701,7 @@ fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
     Ok(json!({
         "name": name,
         "gen": gen,
+        "display_name": display_name,
         "state_dir": state_dir.to_string_lossy(),
         "exists": exists,
         "size_bytes": size_bytes,
@@ -11122,6 +11129,21 @@ mod tests {
         assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
         reg["depts"]["../dept-3"] = json!({"socket":pipe});
         assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
+    }
+
+    /// 번호가 다시 쓰이면 탭 이름은 앞 부서의 것이다 — 미리보기는 세대와 **같은 읽기**에서 지금 등록된 표시 이름을 함께 준다.
+    #[test]
+    fn purge_preview_carries_the_registered_display_name() {
+        let reg = json!({"depts":{"dept-2":{"display_name":" 행정부 ","gen":"B"},"dept-3":{"display_name":" "},"dept-4":{"display_name":7},"dept-5":{}}});
+        assert_eq!(purge_display_name("dept-2", Some(&reg)).as_deref(), Some("행정부"));
+        for none in ["dept-3", "dept-4", "dept-5", "dept-9"] {
+            assert_eq!(purge_display_name(none, Some(&reg)), None, "{none}");
+        }
+        assert_eq!(purge_display_name("dept-2", None), None);
+        assert_eq!(purge_display_name("dept-2", Some(&json!([]))), None);
+        let preview = include_str!("main.rs").split_once("fn dept_purge_preview_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(preview.matches("list_depts()").count(), 1, "세대와 이름은 한 번 읽은 목록에서");
+        assert!(preview.contains("purge_display_name(&name, reg.as_ref().ok())") && preview.contains(r#""display_name": display_name"#));
     }
 
     #[test]

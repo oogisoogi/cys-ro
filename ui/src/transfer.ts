@@ -94,8 +94,9 @@ export function pickLaunchedAgentSid(
       s.surface_id !== launcherSid &&
       !known.has(s.surface_id) &&
       !s.exited &&
-      !!s.role &&
-      s.role === wantRole &&
+      typeof s.role === "string" && !!s.role &&
+      // state.rs dedup_worker_role_avoiding — 번호 없는 worker 요청만 배정 때 이름이 바뀐다.
+      (s.role === wantRole || (wantRole === "worker" && /^worker-(?:[2-9]|[1-9]\d+)$/.test(s.role))) &&
       // ★생성자 증거 — 이 좌석이 그 런처 셸에서 태어났는가(부재=모름이지 아님이 아니다 →
       //   확정하지 않는다: fail-closed).
       s.created_by === launcherSid &&
@@ -131,7 +132,7 @@ export function destinationCanReceive(
   wantAgent?: string,
 ): boolean {
   if (!row || row.exited) return false;
-  // 역할 축: 인계는 '그 역할' 앞으로 간다 — 역할을 잃은 좌석은 수신자가 아니다.
+  // 확정 뒤에는 실제 배정 이름과 정확히 같아야 한다(worker → worker-2 변경도 거부).
   if (!row.role) return false;
   if (wantRole != null && row.role !== wantRole) return false;
   // 생존 축: `null`(말할 것 없음)·`false`(종료 통지) 둘 다 근거가 아니다.

@@ -193,7 +193,7 @@ def discover(dirs):
     """
     found = set()
     for d in dirs:
-        for p in glob.glob(os.path.join(d, TODO_GLOB)):
+        for p in glob.glob(os.path.join(glob.escape(os.fspath(d)), TODO_GLOB)):
             if os.path.isfile(p):
                 found.add(os.path.abspath(p))
     return sorted(found)

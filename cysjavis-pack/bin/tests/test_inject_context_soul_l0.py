@@ -290,6 +290,46 @@ class SoulL0(unittest.TestCase):
         self.assertLess(r.stdout.index(POINTER_HEAD), 2000)
 
 
+
+class WholeOutputCap(unittest.TestCase):
+    """sweep-pack A1(2026-12-24): Claude Code 는 훅 출력이 10,000자를 넘으면 파일로 빼고 앞 2,000자만 모델에 보인다.
+    작업기억이 큰 마스터는 뒤쪽의 「다음 액션」 과 복원 신호를 통째로 못 봤다 — 합계를 9,000자 안으로 줄이고 그 둘은 지킨다."""
+
+    def setUp(self):
+        self.c = Case()
+        self.c.write_soul("## 가\n## 나\n")
+        os.makedirs(os.path.join(self.c.pack, "round"))
+        self.state = os.path.join(self.c.pack, "round", "SESSION_STATE.md")
+
+    def tearDown(self):
+        self.c.cleanup()
+
+    def out(self, text, source):
+        with open(self.state, "w", encoding="utf-8") as f:
+            f.write(text)
+        r = self.c.run(source)
+        self.assertEqual(0, r.returncode, r.stderr)
+        return r.stdout
+
+    def test_large_state_fits_and_keeps_next_actions_and_signal(self):
+        filler = "".join("## 노드 상태 %d\n%s\n" % (n, ("seat working 가나 \U0001f600 " * 6 + "\n") * 8) for n in range(20))
+        text = "# 작업기억\n첫머리-표지\n" + filler + "## 다음 액션 큐\n1. 다음-할-일-표지 " + "긴 한 줄 " * 2000 + "\n" + filler
+        self.assertGreater(len(filler), 10000, "전제: 줄이지 않으면 상한을 넘는 글")
+        for source, signal in (("clear", "▶ 작업 계속"), ("startup", "▶ 복원 모드"), ("compact", "▶ 압축 직후")):
+            o = self.out(text, source)
+            self.assertLessEqual(len(o.encode("utf-16-le")) // 2, 9000, source)
+            for want in ("첫머리-표지", "다음-할-일-표지", signal, "cat " + self.state):
+                self.assertIn(want, o, source)
+            self.assertNotIn("\x01", o)
+
+    def test_small_state_is_not_touched(self):
+        text = "# 작업기억\n## 다음 액션 큐\n1. 할 일\\n그대로\n## 끝\n마지막 줄\n"
+        o = self.out(text, "clear")
+        self.assertIn(text, o)
+        self.assertNotIn("출력 상한", o)
+        self.assertNotIn("\x01", o)
+
+
 if __name__ == "__main__":
     if os.name == "nt":
         print("SKIP: POSIX-only (bash hook; Windows runs inject-context through run_bootstrap_health)")

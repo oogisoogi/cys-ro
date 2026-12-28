@@ -1938,10 +1938,14 @@ class RegistryBom(Base):
         for args in (("down", "d0"), ("down-sock", sock), ("rotate", "d0")):
             with self.subTest(args=args):
                 seed_sock(self.home, "d0")
-                before_calls = self.calls()
+                # ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) 관문의 신원 질의 `cys surface-role --by-peer`(본부 데몬 읽기 1회 ·
+                #   부서 데몬 프로브·teardown 아님)는 레지스트리 판독 전에 돈다 — 그 한 줄만 빼고 센다(이 시험의 뜻 = 판독 실패면 프로브·teardown 0).
+                def _calls_wo_gate_identity():
+                    return "".join(l for l in self.calls().splitlines(True) if "surface-role --by-peer" not in l)
+                before_calls = _calls_wo_gate_identity()
                 self._assert_registry_read_failure(b'{"depts":', *args)
                 self.assertTrue(os.path.exists(sock), "판독 실패인데 소켓 teardown 발생")
-                self.assertEqual(self.calls(), before_calls, "판독 실패인데 cys 프로브/teardown 호출")
+                self.assertEqual(_calls_wo_gate_identity(), before_calls, "판독 실패인데 cys 프로브/teardown 호출")
                 for p, data in before.items():
                     with open(p, "rb") as f:
                         self.assertEqual(f.read(), data, "판독 실패인데 CEO 강등/영수증 변경: %s" % p)

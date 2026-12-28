@@ -658,7 +658,7 @@ def _atomic_write(path, data):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
-        os.replace(tmp, path)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
     except BaseException:
         with open(os.devnull, "w"):
             pass

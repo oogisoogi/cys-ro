@@ -394,16 +394,62 @@ static LAUNCHED: std::sync::Mutex<Option<std::collections::HashMap<u64, bool>>> 
 
 pub(crate) fn lease_note_launch(surface_id: u64, resumed: bool) {
     LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id, resumed);
+    if let Some(m) = LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&surface_id); // 다시 친 기동 글은 새로 잰다
+    }
 }
 
 /// 시험 전용 — 프로세스 전역 기록 비우기(시험 사이 좌석 번호 기록이 새지 않게).
 #[cfg(test)]
 pub(crate) fn lease_forget_launches() {
     *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn launched(surface_id: u64) -> Option<bool> {
     LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&surface_id).copied())
+}
+
+/// ★(codex 1R MAJOR 4) 기동 줄의 Return 까지 **실제로 보낸** 좌석(이 프로세스 안) — 진행 문구(「재연결…」·「재기동…」)가 아니라 이것이
+/// 「그 회차에 기동을 시도했다」 의 증거다. `boot_agent_on_surface` 가 Return 요청이 받아들여진 직후에 적는다.
+static LAUNCH_RETURNED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_return(surface_id: u64) {
+    LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+/// ★(316 VERIFY D-1 · master#426f265d · TICKET=cysr-1124-integ1-1217) 이 프로세스가 그 좌석에 **접미 없이(원래 대화 없이)** 기동 명령 글을
+/// 보냈고 데몬이 받아들였다 — 그 역할은 새로 띄워도 잃을 원래 대화가 없다(phoenix 가 이 회차를 시도로 센다 · 1.1.23 셈법).
+/// `LAUNCHED` 의 false 는 「잇는 기동을 Return 전에 되돌림」 도 뜻해 이것과 가를 수 없어 따로 적는다.
+static FRESH_LAUNCH_SENT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_fresh_launch(surface_id: u64) {
+    FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+pub(crate) fn launch_sent_fresh(surface_id: u64) -> bool {
+    FRESH_LAUNCH_SENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
+}
+
+/// 데몬이 기동 글을 치지 않고 쥐고 있다가(`held`) Return 과 함께 거절한 좌석 — 글도 Return 도 0바이트라 「기동 글이 들어갔다」 가 아니다.
+/// 「시도」 증거(`FRESH_LAUNCH_SENT`)는 그대로 둔다(phoenix 의 셈은 종전과 같다) · 잇는 기동의 임대는 「기동 전」 으로 되돌린다.
+static LAUNCH_ZERO: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn lease_note_launch_zero(surface_id: u64) {
+    lease_note_launch(surface_id, false);
+    LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(surface_id);
+}
+
+pub(crate) fn launch_was_zero(surface_id: u64) -> bool {
+    LAUNCH_ZERO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
+}
+
+/// 그 좌석에 **저장 대화를 잇는** 기동 줄을 치고 Return 까지 보냈는가(Return 전 대조 실패로 「기동 전」 으로 되돌린 좌석은 아니다).
+pub(crate) fn launch_returned_resumed(surface_id: u64) -> bool {
+    lease_launch_sent(surface_id)
+        && LAUNCH_RETURNED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&surface_id))
 }
 
 /// 이 프로세스가 그 좌석에 **저장 대화를 잇는**(접미 부착) 기동 명령 글을 보냈는가(보낸 뒤의 오류 = 결과 불명).
@@ -878,7 +924,7 @@ pub(crate) fn inject_claim_or_lease(sid: u64, sess: Option<&str>) -> bool {
         return false;
     }
     let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
-    let _ = std::fs::write(&path, b""); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음
+    let _ = std::fs::write(&path, restore_mark_token_take(sid).as_bytes()); // 시각 전진 = 같은 표식을 이 회차가 다시 잡음(소유 토큰 · codex 1R MAJOR 3)
     true
 }
 

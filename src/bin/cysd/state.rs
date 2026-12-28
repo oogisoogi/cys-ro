@@ -1632,9 +1632,8 @@ pub enum ReturnTicketKind {
 /// ★(0.14.42 · B) 짝 Return 흡수 표의 **키** — 발신자 신원 등급(설계 B · A2 표 구조 재사용).
 ///
 /// 검증 신원(커널 peer pid → 이 데몬의 좌석)이 있으면 **그것만** 쓴다(`Verified`). 없을 때만 CLI 가 싣는
-/// 자기신고 `from`(CYS_SURFACE_ID)을 `Claimed` 로 쓴다 — 교차 소켓 발신자(HQ CEO → 부서장 등)는 이 데몬의
-/// 좌석이 아니라 검증 신원이 없기 때문이다. 두 변형은 **서로 다른 키**다: `Verified(n)` 과 `Claimed(n)` 은
-/// 서로의 표를 만들거나 쓰거나 지우지 않는다(로컬 좌석 n 과 원격 자기신고 n 의 우연한 번호 충돌 차단).
+/// 자기신고 `from`(CYS_SURFACE_ID)을 쓴다. 같은 번호라도 검증 좌석·번호만 보낸 옛 CLI·소켓을 보낸 각 부서는
+/// 서로의 표를 만들거나 쓰거나 지우지 않는다.
 /// 결측은 값이 아니다 — 키가 `None` 인 호출자는 발급·흡수·소거를 모두 건너뛴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PairKey {
@@ -1642,13 +1641,15 @@ pub enum PairKey {
     Verified(u64),
     /// 검증 신원이 없는 호출자의 자기신고 좌석 id(다른 데몬의 번호일 수 있다).
     Claimed(u64),
+    /// 자기신고 좌석 id와 발신 데몬 소켓의 SHA-256. 소켓은 짝짓기에만 쓴다.
+    ClaimedOn { surface: u64, socket_hash: [u8; 32] },
 }
 
 impl PairKey {
     /// 좌석 번호(이벤트 `from` 표기용 — 등급은 [`PairKey::is_verified`] 로 따로 싣는다).
     pub fn sid(self) -> u64 {
         match self {
-            PairKey::Verified(x) | PairKey::Claimed(x) => x,
+            PairKey::Verified(x) | PairKey::Claimed(x) | PairKey::ClaimedOn { surface: x, .. } => x,
         }
     }
 
@@ -1704,6 +1705,8 @@ pub struct InjectTrack {
     /// 마지막 제출 CR 을 writer 에 넘긴 정착 단조 ms([`settle_mono_ms`] · 0 = 없음) — 계수의 신선도 상한
     /// (writer 가 PTY 닫힘으로 끝나 계수가 남아도 상한 뒤에는 '진행 중' 으로 보지 않는다).
     submit_handed_ms: AtomicU64,
+    /// ★1.1.28(TICKET=cysr-flaky-1226 · S2) 마지막 인계 **직전**의 `submit_handed_ms` — 그 인계가 실패하면 시각도 되돌린다([`InjectTrack::submit_hand_failed`]).
+    submit_handed_prev_ms: AtomicU64,
     /// 마지막 제출 CR(`SubmitAfterGap` · Inject arm 의 끝 CR)을 PTY 에 **실제로 쓴** 정착 단조 ms(0 = 없음).
     submit_written_ms: AtomicU64,
     /// 지금 Inject arm 이 시작된 정착 단조 ms(0 = 없음) — `began_at` 의 원자 사본(게이트 안 판독용 · 신선도 상한).
@@ -1878,7 +1881,8 @@ pub const MACHINE_BODY_KEEP_CHARS: usize = 4096;
 
 /// 화면·본문 대조용 정규화 — 괄호붙여넣기 표식 제거 · 제어문자 → 공백 · 공백 압축 · 양끝 정리.
 pub fn normalize_input_text(s: &str) -> String {
-    let s = s.replace("\x1b[200~", " ").replace("\x1b[201~", " ");
+    // ★1.1.28 이은 표식(닫고 바로 엶 = 700자에서 자른 긴 줄)은 사이에 아무것도 없다 — 빈칸으로 바꾸면 낱말 가운데서 잘린 글이 원문과 달라진다.
+    let s = s.replace("\x1b[201~\x1b[200~", "").replace("\x1b[200~", " ").replace("\x1b[201~", " ");
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
     for ch in s.chars() {
@@ -1902,6 +1906,33 @@ pub fn normalize_input_text(s: &str) -> String {
     }
 }
 
+/// ★1.1.28(TICKET=cysr-flaky-1226) 제출 인계 표식 하나의 소유권 — 만들 때 올리고 버려질 때 내린다(정확히 한 번). 작업의 정산 클로저가 쥔다:
+/// 불리든 안 불린 채 버려지든 내려가므로, 끝나지 않은 표식 때문에 그 좌석의 다음 글이 되풀이해 보류되는 길이 없다.
+struct HandedMark {
+    track: Arc<InjectTrack>,
+    /// ★1.1.28(S2) 이 인계 직전 · 이 인계의 시각 — 돌지 못한 채 버려지면(채널 포화 · writer 종료) 그 뒤 다른 인계가 없었을 때만 되돌린다.
+    prev: u64,
+    mine: u64,
+    ran: bool,
+}
+
+impl HandedMark {
+    fn raise(track: &Arc<InjectTrack>) -> HandedMark {
+        let prev = track.submit_handed_ms.load(Ordering::Acquire);
+        track.submit_handed();
+        HandedMark { track: track.clone(), prev, mine: track.submit_handed_ms.load(Ordering::Acquire), ran: false }
+    }
+}
+
+impl Drop for HandedMark {
+    fn drop(&mut self) {
+        if !self.ran {
+            let _ = self.track.submit_handed_ms.compare_exchange(self.mine, self.prev, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.track.submit_released();
+    }
+}
+
 impl InjectTrack {
     /// writer 전용 — Inject arm 의 첫 바이트 앞.
     pub(crate) fn begin(&self) {
@@ -1913,12 +1944,28 @@ impl InjectTrack {
     /// ★(0.14.42 · S21-SETTLE) 핸들러 전용 — 기계 제출 CR(`SubmitAfterGap`)을 writer 에 넘기기 **직전**.
     /// input_gate 안에서 부른다(원자 연산뿐 — 락 계약 무변경). 인계에 실패하면 [`Self::submit_hand_failed`].
     pub(crate) fn submit_handed(&self) {
-        self.submit_handed_ms.store(settle_mono_ms(), Ordering::Release);
+        let prev = self.submit_handed_ms.swap(settle_mono_ms(), Ordering::AcqRel);
+        self.submit_handed_prev_ms.store(prev, Ordering::Release);
         self.submit_pending.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// 검체 전용 — 신선도 상한(2초)을 거치지 않은 인계 계수(남은 표식을 상한이 가리지 않게).
+    #[cfg(all(test, unix))]
+    pub(crate) fn submit_pending_raw(&self) -> u64 {
+        self.submit_pending.load(Ordering::Acquire)
+    }
+
     /// 핸들러 전용 — 넘기려던 제출 CR 이 채널 포화·writer 종료로 인계되지 않았다(계수 되돌림 · 0 아래로 안 내려감).
+    /// ★1.1.28(S2) 넘기지 못한 제출은 없던 일이다 — 시각도 직전 값으로. 종전에는 새 시각이 남아, 끝나지 못하고 남은 묵은 표식(2초 상한으로 이미 무시되던
+    /// 것)이 되살아나 다음 글이 최대 2초 더 보류됐다. `submit_handed` 와 **같은 input_gate 안에서 바로 뒤**에만 부른다(사이에 다른 인계가 없다).
+    /// 넘긴 작업이 끝나 표식을 내리는 것은 [`Self::submit_released`] 다.
     pub(crate) fn submit_hand_failed(&self) {
+        self.submit_handed_ms.store(self.submit_handed_prev_ms.load(Ordering::Acquire), Ordering::Release);
+        self.submit_released();
+    }
+
+    /// 넘긴 제출 하나가 끝났다(또는 버려졌다) — 수만 내린다(0 아래로 안 내려감 · 시각은 그대로).
+    pub(crate) fn submit_released(&self) {
         let _ = self
             .submit_pending
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
@@ -1930,7 +1977,7 @@ impl InjectTrack {
         if written {
             self.submit_written_ms.store(settle_mono_ms(), Ordering::Release);
         }
-        self.submit_hand_failed();
+        self.submit_released();
     }
 
     /// writer 전용 — Inject arm 이 끝 CR 까지 썼다(큐 배달·clear_first 등 원자 주입도 기계 제출이다).
@@ -2372,6 +2419,12 @@ pub struct CycleClaim {
     pub mono: f64,
     /// 집행 중인 통보(`context.threshold` 의 `fire_id`) — 없으면 수동 사이클.
     pub fire_id: Option<String>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · D30) 점유자 pid 의 시작 시각(`peer_start_time`) — 장부의 「점유를 쥔 순환 도구가 넣은 글」
+    /// (`claim_holder`) 판정이 pid 재사용을 가르는 데에만 쓴다(만료 판정은 그대로 pid 만 본다 — 거기서 틀리면 늦어짐 쪽).
+    pub start_time: Option<u64>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) g5) 이 점유가 새 길(요청 좌석 = 대상)인가 — 두 번째 판정(비우기 직전)이
+    /// 집행할지 재기만할지를 여기서 읽는다(호출자 사슬을 다시 걷지 않는다).
+    pub new_path: bool,
 }
 
 /// 사이클 점유 상한(초) — cycle-agent 한 사이클(단일 전체 시한 570초 · 약 9.5분)보다 넉넉하게. 넘긴 점유는 버린다(점유가 굳어 사이클이 영구히
@@ -2487,6 +2540,9 @@ pub struct Surface {
     pub quiesce_owner: Mutex<Option<(u32, f64, f64)>>,
     /// T2-5 에이전트 메타: launch-agent가 등록한 (agent 이름, 실행 바이너리)
     pub agent_meta: Mutex<Option<(String, String)>>,
+    /// ★1.1.24(TICKET=cysr-1124-bootcso-1224): `launch-agent` 가 이 좌석에 띄우려는 에이전트(생성 때 확정 · 그 밖의 좌석 = None) — 등록하기 전에
+    /// 닫히면 그 에이전트의 앞 기록을 되살리게 한다(`governance::RESUMING_KEY`).
+    pub launch_agent: Option<String>,
     /// ★agy 좌석 문(TICKET=cysr-agy-door-r6 · codex 5R blocking 3): **생성 때 확정한** 좌석 종류 — 선언 agent·cmd 가 agy 를 가리키는가
     ///   (`cys::agy_door::seat_kind_is_agy` · 문 상태와 무관 · 낱말 검사). 자동 지시 대상 식별의 1순위 — 저장된 cmd 를 실행 자리 검사로
     ///   다시 읽지 않는다(치환 괄호 오인). 휘발(영속 안 함 · restore 는 surface.create 로 다시 확정).
@@ -2694,6 +2750,26 @@ pub struct Surface {
     pub os_config_dir_failures: std::sync::atomic::AtomicU8,
     /// T5 세션 트랜스크립트 등록 (`usage.register` — SessionStart hook의 결정론 매핑)
     pub registered_transcript: Mutex<Option<String>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3) m1) 사용량 수집기가 지금 붙어 있는 대화 기록 파일 — 순환 관문이 그 자리에서
+    /// 꼬리를 다시 읽는 재료(쓰는 곳 = `usage::reattach_tail` 하나 · 읽기 전용 소비).
+    pub cycle_tail_path: Mutex<Option<std::path::PathBuf>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 「판정이 안 섬」 알림을 마지막으로 낸 통보 번호(seq) — 통보당 1회.
+    pub cycle_unjudged_alerted: Mutex<Option<u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-0 (5)) held 기록 — 새 길 순환이 관문에서 held 로 끝났다(좌석당 하나 · 메모리뿐).
+    /// 보증인 틱이 다시 보고, 풀림·문턱 아래·순환 시작·깃발 끔에서 지운다.
+    pub cycle_held: Mutex<Option<crate::cycle_guarantor::HeldRec>>,
+    /// ★1.1.24(5-B) 보증인 상태 — 기다리는 까닭 · 시도 예산 · 물러남 · 알림 1회 표지(메모리뿐).
+    pub cycle_guarantee: Mutex<crate::cycle_guarantor::Guarantee>,
+    /// ★1.1.24(5-B (1)) 사용량 수집기의 창 크기가 가정값인가(`usage.window_estimated`) — None = 관측 없음. 쓰는 곳 = 수집기 하나.
+    pub usage_window_estimated: Mutex<Option<bool>>,
+    /// ★1.1.24(5-D g6) 두 번째 판정이 읽은 옛 대화 꼬리의 자리(경로 · 끝 바이트 · 시각) — 작업이 끝나면 도착 대기로 옮긴다.
+    pub cycle_arrival_mark: Mutex<Option<crate::cycle_guarantor::ArrivalMark>>,
+    /// ★1.1.24(5-D) 도착 대기(데몬이 붙든 순환이 0·81·86 으로 끝난 뒤 · 600초 · 메모리뿐 — 데몬이 다시 뜨면 0번).
+    pub cycle_arrival: Mutex<Option<crate::cycle_guarantor::ArrivalWait>>,
+    /// ★1.1.24(5-D M3 2번) 순환 점유자가 이 좌석에 마지막으로 넣은 권위 본문 원문(다시 넣기 재료 · 상한 [`crate::cycle_guarantor::REINJECT_RAW_CAP`] · 메모리뿐).
+    pub cycle_reinject_raw: Mutex<Option<String>>,
+    /// ★1.1.24(5-D K1c ⓔ) 순환 점유자가 비우기(clear_first `/…`)를 보낸 순간 좌석이 쥔 대화 파일 — 두 번째 판정 때 자리와 다르면 그 사이 바뀐 것.
+    pub cycle_tail_at_clear: Mutex<Option<std::path::PathBuf>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -3212,6 +3288,24 @@ impl Surface {
         self.conversation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// ★1.1.28(TICKET=cysr-flaky-1226) 데몬이 만든 **본문+Return 작업**(큐 배달 · 채널 · 예약 · 결재 · 부트 알림)을 writer 에 넘긴다 — 넘기는 순간
+    /// 제출 인계 표식을 올리고 그 작업이 끝날 때(정산 · 정확히 한 번) 내린다. 종전에는 writer 가 첫 바이트를 쓸 때에야 「진행 중」 이 되어, 넘긴 뒤
+    /// 첫 바이트 전(원장 fsync 동안)에 들어온 직접 본문이 분리 보류를 지나 그 Return 바로 뒤에 섰다(실측 33판 중 27판이 80ms 아래).
+    /// 직접 경로(`hand_off_direct_job`)는 제 정산이 같은 표식을 다룬다.
+    /// 표식은 작업에 묶여 **작업이 사라지면 저절로 내려간다**([`HandedMark`]) — 정산이 불린 때뿐 아니라 인계 실패(채널 포화 · writer 종료) · 좌석이
+    /// 죽어 줄에 남은 채 버려진 작업 · 정산 없이 끝난 작업(실행 주인 충돌) · 정산 패닉에서도 한 번 내려간다. 데몬이 다시 뜨면 표식은 0 에서 시작한다.
+    pub(crate) fn marked_submit_job(&self, mut job: crate::agent_write::AgentJob) -> crate::agent_write::AgentJob {
+        let (mut mark, inner) = (HandedMark::raise(&self.inject_track), job.settle.take());
+        job.settle = Some(Box::new(move |t: &crate::agent_write::Terminal| {
+            mark.ran = true;
+            drop(mark); // 인계 수만 내린다 — 쓴 시각은 writer 가 이미 찍었다
+            if let Some(settle) = inner {
+                settle(t);
+            }
+        }));
+        job
+    }
+
     /// ★(0.14.52 · S-a) The proof an agent write to this seat uses now (pass-through until bound).
     pub fn agent_proof(&self) -> Arc<dyn crate::agent_write::Proof> {
         self.receiver_proof
@@ -3555,17 +3649,20 @@ impl Surface {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|g| {
+            .and_then(|g| {
                 if cys::gate_pending_fresh(g.since, now, cys::GATE_PENDING_TTL_SECS) {
-                    g.clone()
-                } else {
-                    GatePending {
-                        gate: cys::GATE_PENDING_STALE_GATE.to_string(),
-                        ..g.clone()
-                    }
+                    return serde_json::to_value(g).ok();
                 }
+                let mut v = serde_json::to_value(GatePending {
+                    gate: cys::GATE_PENDING_STALE_GATE.to_string(),
+                    ..g.clone()
+                })
+                .ok()?;
+                // ★(1.1.24 · master#64bc85de ㉢) 만료 라벨이 원래 관문 id 를 지우지 않게 곁 키로 싣는다(추가만 · 술어 = "object 인가" 그대로) —
+                //   화면이 「첫 기동 관문 창」 과 「입력창 대기(claude_input_not_ready)」 를 30분 뒤에도 가른다(「처음 켜지며」 를 사실대로).
+                v["stale_of"] = serde_json::Value::String(g.gate.clone());
+                Some(v)
             })
-            .and_then(|g| serde_json::to_value(&g).ok())
             .unwrap_or(serde_json::Value::Null)
     }
 }
@@ -4814,6 +4911,15 @@ pub struct Daemon {
     /// 권위 주입의 타이핑 가드 면제 · 점유·표지 소유)가 요청 좌석(CSO)이 손으로 부른 1콜과 같은 신원이다. 등록은 자식이 첫 RPC 를
     /// 내기 전(stdin `go` 신호 전) · 해제는 자식을 거둔 직후(`cycle_jobs::monitor`). 말단 락.
     pub delegated_callers: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 ㉯) 위임 자식 pid → 등록 때 시작 시각. 장부 가산 키 `daemon_child` 를 채울 때만
+    /// 대조한다(거둔 뒤 표에서 지우기 전 같은 pid 를 받은 사람 프로세스를 가른다) — `delegated_callers` 의 기존 쓰임(신원 위임·ACL)은 무변경.
+    pub delegated_starts: Mutex<HashMap<u32, u64>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C) 데몬 발 순환 작업 자식 pid → (대상 좌석, 등록 때 시작 시각). 신원 위임은 없다 —
+    /// 관문이 「새 길」(데몬이 집행하는 순환)으로 세는 표지이고, 시작 시각이 Some==Some 일 때만 믿는다. 등록 = 자식 첫 RPC 전 · 해제 = 거둔 직후. 말단 락.
+    pub daemon_job_children: Mutex<HashMap<u32, (u64, Option<u64>)>>,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · H9 ⓡ) `--queued` 로 실은 글의 확인된 넣은 쪽 — 큐 항목 id → 장부 가산 키.
+    /// 관문 대상 좌석으로 실을 때만 적고 배달 때 꺼내 쓴다(메모리뿐 · 재기동·상한 넘침 = 키 없음 = 사람 쪽). 말단 락.
+    pub queue_injectors: Mutex<HashMap<String, &'static str>>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 비동기 사이클 작업표(`cycle_jobs`) — 진행·대기·최근 끝난 작업. 말단 락.
     pub cycle_jobs: Mutex<crate::cycle_jobs::CycleJobs>,
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석별 주입 잠금(`surface.inject_lock`) — 좌석 번호 → (점유자 peer pid · 시각 = 데몬 **단조**
@@ -4823,6 +4929,9 @@ pub struct Daemon {
     /// (E-c) idempotencyKey → (surface_id, epoch초). 클라이언트 재시도가 같은 key면 기존 surface
     /// 재반환(추가 spawn 0). TTL(CREATE_IDEM_TTL_SECS) 만료 엔트리는 조회 시 lazy 제거.
     pub create_idem: Mutex<HashMap<String, (u64, f64)>>,
+    /// ★1.1.25(TICKET=cysr-1125-permfix-1224) 대화 번호 → 승인 방식. 대화 기록에 방식 줄이 아직 없는 동안(`/clear` 뒤 첫 말 앞)의 값이다.
+    /// 좌석이 아니라 대화에 묶어 역할 넘김·좌석 재사용에서 남의 값이 묻지 않는다. 영속 = topology 의 `permission_mode` 칸. 말단 락.
+    pub permission_modes: Mutex<HashMap<String, String>>,
     /// ★D7⑵ — 역할 이름 → 주차된 미배달 큐(`ParkedQueue`). 역할 좌석이 승계를 받기 전에 스스로
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
@@ -7316,9 +7425,13 @@ impl Daemon {
             caller_cache: Mutex::new(HashMap::new()),
             caller_gen: AtomicU64::new(0),
             delegated_callers: Mutex::new(HashMap::new()),
+            delegated_starts: Mutex::new(HashMap::new()),
+            daemon_job_children: Mutex::new(HashMap::new()),
+            queue_injectors: Mutex::new(HashMap::new()),
             cycle_jobs: Mutex::new(crate::cycle_jobs::CycleJobs::default()),
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
+            permission_modes: Mutex::new(HashMap::new()),
             parked_queues: Mutex::new(HashMap::new()),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),
@@ -7539,7 +7652,7 @@ impl Daemon {
         title: &str,
         body: &str,
         surface_id: Option<u64>,
-    ) {
+    ) -> String {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         // 예약 네임스페이스의 **유일한 생성처**다(접두 정의 = DAEMON_REQ_PREFIX).
         let request_id = format!(
@@ -7595,6 +7708,7 @@ impl Daemon {
                    // 데몬 자동 알림은 항상 무태그(=D·미러 제외) — tier 필드 계약 균일성(§2.4-3).
                    "body": body, "wait": false, "tier": "d", "auto_route": false}),
         );
+        request_id
     }
 
     /// 특정 feed 항목이 아직 pending인가(M8) — channels 모듈이 feed_items 내부를 직접 순회하지 않게
@@ -8237,7 +8351,7 @@ impl Daemon {
         rows: u16,
         cols: u16,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_with_env(cwd, cmd, title, role, rows, cols, &[], None, None)
+        self.create_surface_with_env(cwd, cmd, title, role, rows, cols, &[], None, None, None)
     }
 
     /// ★검체 전용 — 호출자 오버라이드 계정 dir 로 좌석을 만든다(`config_dir_trusted=false` · 복원 좌석·수동 CLAUDE_CONFIG_DIR 과 같은 꼴).
@@ -8249,7 +8363,7 @@ impl Daemon {
         role: Option<String>,
         config_dir: String,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_with_env(None, cmd, None, role, 24, 80, &[], Some(config_dir), None)
+        self.create_surface_with_env(None, cmd, None, role, 24, 80, &[], Some(config_dir), None, None)
     }
 
     /// create_surface + PTY env 주입(RC-3 B′). `env`의 (k,v)를 builder.env로 실어 pane에 직접 전달한다
@@ -8274,8 +8388,10 @@ impl Daemon {
         //   그 창에서 죽으면 restore 가 그 역할을 "agent 미상 — 건너뜀" 으로 영구 제외한다
         //   (= 이 티켓이 고치는 결함 그 자체의 축소판).
         agent: Option<String>,
+        // `launch-agent` 가 이 좌석에 띄우려는 에이전트(`Surface::launch_agent`).
+        launch_agent: Option<String>,
     ) -> Result<Arc<Surface>, String> {
-        self.create_surface_core(cwd, cmd, title, role, rows, cols, env, claude_config_dir_override, agent, None)
+        self.create_surface_core(cwd, cmd, title, role, rows, cols, env, claude_config_dir_override, agent, launch_agent, None)
     }
 
     /// 좌석 생성 본체. `adopt` = None 이면 위 `create_surface_with_env` 와 같다(새 자식 기동). Some 이면 **입양**(T4 · `seat_adopt`):
@@ -8293,6 +8409,7 @@ impl Daemon {
         env: &[(String, String)],
         claude_config_dir_override: Option<String>,
         agent: Option<String>,
+        launch_agent: Option<String>,
         adopt: Option<crate::seat_adopt::AdoptSeat>,
     ) -> Result<Arc<Surface>, String> {
         let (adopt_rec, adopt_spawned, mut adopt_token) = match adopt {
@@ -8372,7 +8489,7 @@ impl Daemon {
                 // 프로파일 실행 뒤 도는 -c 명령 앞에서 runtime bin dir를 재선두주입해 동봉본이 이기게 한다.
                 // shebang(#!/usr/bin/env python3)도 이 PATH로 해소. runtime 부재(비동봉)면 no-op.
                 #[cfg(target_os = "macos")]
-                let c_eff = mac_runtime_lc_prefix().map(|pfx| format!("{pfx}{c}"));
+                let c_eff = mac_runtime_lc_prefix().map(|pfx| mac_lc_command(&pfx, c));
                 #[cfg(target_os = "macos")]
                 builder.args(["-lc", c_eff.as_deref().unwrap_or(c.as_str())]);
                 #[cfg(not(target_os = "macos"))]
@@ -8721,6 +8838,7 @@ impl Daemon {
             //   ⚠관측이 아니라 **선언**이므로 Windows 2-표본 확정(claim_role 의 pending_agent_obs)
             //   대상이 아니다 — 스폰한 쪽이 무엇을 띄우는지 아는 것은 추정이 아니다.
             agent_meta: Mutex::new(agent.clone().map(|a| (a.clone(), a))),
+            launch_agent,
             agy_kind: cys::agy_door::seat_kind_is_agy(agent.as_deref(), cmd_for_kind.as_deref()),
             agent_seen: AtomicBool::new(false),
             agent_exit_notified: AtomicBool::new(false),
@@ -8769,6 +8887,15 @@ impl Daemon {
             os_config_dir: Mutex::new(None),
             os_config_dir_failures: std::sync::atomic::AtomicU8::new(0),
             registered_transcript: Mutex::new(None),
+            cycle_tail_path: Mutex::new(None),
+            cycle_unjudged_alerted: Mutex::new(None),
+            cycle_held: Mutex::new(None),
+            cycle_guarantee: Mutex::new(Default::default()),
+            usage_window_estimated: Mutex::new(None),
+            cycle_arrival_mark: Mutex::new(None),
+            cycle_arrival: Mutex::new(None),
+            cycle_reinject_raw: Mutex::new(None),
+            cycle_tail_at_clear: Mutex::new(None),
             repin_anchor: Mutex::new(None),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),
@@ -10000,7 +10127,8 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                             t.note_body(&body, job.body_owner);
                         }
                     }
-                    if ex.envelope.submitted {
+                    // ★1.1.28(TICKET=cysr-flaky-1226 · H5) 제 끝에 CR·LF 를 실은 본문(Return 단계 없음)도 다 썼으면 제출을 쓴 것이다 — 뒤 글이 80ms 를 뗀다.
+                    if ex.envelope.submitted || ex.wrote_self_submitting_body(&job.plan) {
                         t.submit_written();
                     }
                     t.end();
@@ -10194,6 +10322,18 @@ fn mac_lc_path_prefix(dirs: &[std::path::PathBuf]) -> Option<String> {
         .collect::<Vec<_>>()
         .join(":");
     Some(format!("export PATH={joined}:\"$PATH\"; "))
+}
+
+/// 프리픽스와 명령을 잇는다. 명령이 「셸 이름 + 옵션뿐」 이면 exec 를 붙인다 — bash 는 이어진 줄의 마지막 명령을 자식으로 띄워
+/// 좌석에 셸이 겹쳐 남고, 그러면 빈 좌석이 끝까지 「차 있음」 으로 읽힌다(zsh 는 스스로 바뀐다). 그 밖의 명령(스크립트를 준 셸 ·
+/// 세미콜론 · 따옴표 · 변수 · 프로그램)은 뜻이 바뀌거나 도는 스크립트가 빈 좌석으로 읽힐 수 있어 그대로 둔다.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_lc_command(prefix: &str, cmd: &str) -> String {
+    let mut words = cmd.split_ascii_whitespace();
+    let shell = words.next().and_then(|w| w.rsplit('/').next()).is_some_and(|n| matches!(n, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"));
+    let plain = cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '/' | '.' | '_' | '-'));
+    let exec = if shell && plain && words.all(|w| w.starts_with('-')) { "exec " } else { "" };
+    format!("{prefix}{exec}{cmd}")
 }
 
 /// 로그인 프로파일(path_helper)이 동봉 runtime을 PATH 뒤로 강등한 뒤 실행되는 -c 명령에서 재선두주입해
@@ -10976,6 +11116,20 @@ mod tests {
         assert_eq!(mac_lc_path_prefix(&[]), None, "빈 dirs → None");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cx_cysr_shell_seat_exec_only_for_a_lone_shell() {
+        for c in ["/bin/bash --norc --noprofile", "/bin/sh -i", "bash", " zsh  -f "] {
+            assert_eq!(mac_lc_command("P; ", c), format!("P; exec {c}"));
+        }
+        for c in [
+            "exec /bin/bash", "bash watch.sh", "bash -c ls", "bash -c 'ls; pwd'", "bash; ls", "bash && ls", "bash | cat", "bash &", "bash\nls",
+            "X=1 bash", "$SHELL", "bash $X", "~/bash", "claude --resume", "/opt/bash/claude", "cd /tmp", "(bash)", "\"bash\"", "",
+        ] {
+            assert_eq!(mac_lc_command("P; ", c), format!("P; {c}"), "뜻이 바뀔 수 있는 명령은 그대로");
+        }
+    }
+
     // ★-lc 확장 회귀 핀(2026-07-10): -lc 재선두주입에 ~/.local/bin 포함 — zsh -lc가 .zshrc를 안 읽어
     // claude(.zshrc 등록) 미발견이던 소비자 맥 경계 해소. runtime 부재(테스트 바이너리 exe_dir)여도 주입.
     #[cfg(target_os = "macos")]
@@ -11016,14 +11170,14 @@ mod tests {
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80,
                 &[("CLAUDE_CONFIG_DIR".to_string(), "/x/.cys/claude".to_string())],
-                None, None,
+                None, None, None,
             )
             .unwrap();
         assert!(s1.env_injected, "env 주입 surface는 env_injected=true여야 node-recover 허용");
         let s2 = daemon
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-2".into()), 24, 80, &[], None,
-                None,
+                None, None,
             )
             .unwrap();
         assert!(!s2.env_injected, "env 미주입 surface는 env_injected=false → Windows node-recover fail-closed");
@@ -11043,7 +11197,7 @@ mod tests {
             .create_surface_with_env(
                 None, Some("sleep 30".into()), None, Some("worker-3".into()), 24, 80,
                 &[(cys::ENV_CLAUDE_NO_ALT_SCREEN.to_string(), "1".to_string())],
-                None, None,
+                None, None, None,
             )
             .unwrap();
         assert!(
@@ -11085,12 +11239,12 @@ mod tests {
         assert!(daemon.master_claimed_at.lock().unwrap().is_none(), "기동 직후 None");
         // 비-master → 스탬프 없음
         daemon
-            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker".into()), 24, 80, &[], None, None)
+            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker".into()), 24, 80, &[], None, None, None)
             .unwrap();
         assert!(daemon.master_claimed_at.lock().unwrap().is_none(), "worker 생성은 master_claimed_at 무영향");
         // master 부활 → 스탬프(approval.sign 동결 해제)
         daemon
-            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80, &[], None, None)
+            .create_surface_with_env(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80, &[], None, None, None)
             .unwrap();
         assert!(daemon.master_claimed_at.lock().unwrap().is_some(),
                 "master 부활 시 master_claimed_at 스탬프돼야 approval.sign 가능(P1-2)");
@@ -11107,7 +11261,7 @@ mod tests {
         let mk = |role: &str| {
             daemon
                 .create_surface_with_env(Some("/home/x/wf".into()), Some("sleep 30".into()), None,
-                                         Some(role.into()), 24, 80, &[], None, None)
+                                         Some(role.into()), 24, 80, &[], None, None, None)
                 .unwrap()
         };
         let acct2 = mk("worker-2");
@@ -11160,7 +11314,7 @@ mod tests {
         let daemon = Daemon::new(sock);
         let s = daemon
             .create_surface_with_env(None, Some("sleep 30".into()), None, Some("worker-6".into()), 24, 80, &[],
-                                     Some("/rec".into()), None)
+                                     Some("/rec".into()), None, None)
             .unwrap();
         assert_eq!(s.authoritative_config_dir().as_deref(), Some("/rec"), "OS 관측 없음 = 기록값");
         *s.observed_usage.lock().unwrap() = Some(crate::usage::ObservedUsage {
@@ -11192,7 +11346,7 @@ mod tests {
                 80,
                 &[],
                 Some(recorded.to_string()),
-                None,
+                None, None,
             )
             .unwrap();
         assert_eq!(
@@ -15523,7 +15677,7 @@ mod tests {
                 &env,
                 // 복원 = topology 가 기록한 원 config dir 을 override 로 넘긴다(restore 경로 모사).
                 if update_lane_restore { Some(p(&ccd)) } else { None },
-                if update_lane_restore { Some("claude".to_string()) } else { None },
+                if update_lane_restore { Some("claude".to_string()) } else { None }, None,
             )
             .expect("create surface");
         let t0 = Instant::now();

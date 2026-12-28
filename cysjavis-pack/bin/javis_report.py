@@ -317,7 +317,7 @@ def discover_todo_files(status, extra_dirs):
             roots.append(d)
     found = set()
     for root in roots:
-        for p in glob.glob(os.path.join(root, "*_TODO.md")):
+        for p in glob.glob(os.path.join(glob.escape(os.fspath(root)), "*_TODO.md")):
             if os.path.isfile(p):
                 found.add(os.path.realpath(p))
     return sorted(found)

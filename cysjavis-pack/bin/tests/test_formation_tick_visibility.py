@@ -112,7 +112,10 @@ def main():
 
         # 기록 불능은 복구 반환에 영향 0 — 실제 os.replace 실패를 주입한다.
         stderr, stdout = io.StringIO(), io.StringIO()
+        #   (1124 재핀: 교체가 javis_lock.replace_with_retry 를 지나므로 그 모듈의 교체 자리 _os_replace 에도 같은 실패를 꽂는다)
         with mock.patch.object(jf.os, "replace", side_effect=OSError("disk unavailable")), \
+                (mock.patch.object(jf._lock, "_os_replace", side_effect=OSError("disk unavailable"))
+                 if getattr(jf, "_lock", None) is not None else contextlib.nullcontext()), \
                 mock.patch.object(jf, "gate_check", return_value=True), \
                 contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
             with jf._singleflight(sock):

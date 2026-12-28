@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""「자동 보고」 첫 안내·켜기/끄기 헤드리스 게이트 — TICKET=cysr-1119-s10b(DESIGN §8-3 AG5 · D-11 · 1.1.19 · 수동 실행 · CI 배선 = master 판단).
+"""「자동 보고」 켜기/끄기 · 안내 창 0 헤드리스 게이트 — TICKET=cysr-1119-s10b(DESIGN §8-3 AG5 · 1.1.19) → 1.1.24 cysr-1124-testleak-1218 4번(창 없앰).
 
 1.1.19 에서 상단 「상담소」 창·45초 배지·「아고라」 단추·30분 반복 확인을 화면에서 뺐다. 남은 것을 실제 번들 + __TAURI__ 대역으로 잰다:
   1. 상단바·사이드바에 #btn-counsel·#btn-agora·#counsel-badge 0.
-  2. needs_notice=true 대역 → 앱이 뜬 뒤 5초 안(여유 포함 8초) 안내 창 1(제목 「자동 보고 안내」 · 끝 문장 정본) ·
-     [확인] → counsel_notice_seen 1 · counsel_auto_set 0(끄기를 안 눌렀다).
+  2. (1.1.24 · TICKET=cysr-1124-testleak-1218 4번) 안내 창 없음 — 옛 팩(≤1.1.23)처럼 needs_notice=true 를 주는 대역에서도
+     앱이 뜬 뒤 8초(옛 5초 계기 + 여유) 동안 「자동 보고 안내」 창 0 · counsel_notice_seen 0 · counsel_auto_set 0(아무것도 묻거나 바꾸지 않는다).
   3. 화면 설정 → 「자동 보고」 한 줄: 「자동 보고: 켜짐」 + [자동 보고 끄기] · 누름 → counsel_auto_set{on:false} → 「꺼짐」 + [자동 보고 켜기] ·
      누름 → counsel_auto_set{on:true} → 「켜짐」. (켜기/끄기 = 1.1.18 set_auto 길 그대로 — 팩 쪽은 test_javis_counsel 이 잰다.)
-  4. (D-11) 화면 설정을 열 때 needs_notice=true 면 안내 창이 다시 뜬다(첫 확인이 실패한 기기의 다음 기회 · 반복 타이머 0).
-  5. 판 2 를 본 기기의 재안내(needs_notice 계산) = 팩 시험 몫(test_notice_v3_1119_reshows_once_for_v2_viewers).
+  4. (1.1.24) 화면 설정을 열어도 needs_notice=true 대역에서 안내 창 0(옛 D-11 계기 삭제).
+  5. 팩이 needs_notice 를 늘 false 로 주는 것 = 팩 시험 몫(test_status_never_asks_for_the_notice_1124).
   6. 콘솔 오류 0.
 실행: sh ui/build.sh(또는 같은 dist) 뒤 CHROME_PATH=<chrome-headless-shell> <playwright python3> ui/e2e/counsel_notice_gate.py   # exit 0 = PASS
 """
@@ -77,20 +77,12 @@ def main() -> int:
             # 1. 단추 0
             gone = pg.evaluate("() => ['btn-counsel','btn-agora','counsel-badge'].filter((id) => document.getElementById(id))")
             sbg.check(gone == [], f"상담소·아고라 단추·배지 0 {gone}")
-            # 2. 첫 안내 — 5초 계기(여유 3초)
-            pg.wait_for_timeout(1500)
-            early = pg.evaluate(MODAL)
-            sbg.check(not any(m["title"] == "자동 보고 안내" for m in early), "1.5초 시점엔 아직 안내 창 0(5초 계기)")
-            pg.wait_for_timeout(6500)
+            # 2. (1.1.24) 안내 창 없음 — 옛 팩 꼴 needs_notice=true 여도 옛 5초 계기(여유 3초) 뒤 창 0 · 봤음 표식·끄기 호출 0
+            pg.wait_for_timeout(8000)
             mods = [m for m in pg.evaluate(MODAL) if m["title"] == "자동 보고 안내"]
-            sbg.check(len(mods) == 1, f"5초 계기 뒤 안내 창 1(실측 {len(mods)})")
-            if mods:
-                sbg.check(TAIL in mods[0]["body"], "안내문 끝 문장 = 정본(§8-3-1)")
-                sbg.check((mods[0]["yes"], mods[0]["no"]) == ("자동 보고 끄기", "확인"), f"단추 = [확인]·[자동 보고 끄기] {mods[0]['yes']!r} {mods[0]['no']!r}")
-                pg.click(".confirm-overlay .modal-no")
-                pg.wait_for_timeout(300)
+            sbg.check(not mods, f"앱이 뜬 뒤 8초 — 안내 창 0(실측 {len(mods)})")
             calls = pg.evaluate(CALLS)
-            sbg.check(calls.count("counsel_notice_seen") == 1 and not any(c.startswith("counsel_auto_set") for c in calls), f"[확인] → 봤음 표식 1 · 끄기 0 {calls}")
+            sbg.check(not any(c.startswith(("counsel_notice_seen", "counsel_auto_set")) for c in calls), f"봤음 표식·켜기/끄기 호출 0 {calls}")
             # 3. 화면 설정 「자동 보고」 줄
             pg.click("#btn-theme")
             pg.wait_for_timeout(400)
@@ -107,13 +99,14 @@ def main() -> int:
             sbg.check(row is not None and row["state"] == "자동 보고: 켜짐", f"켬 → 켜짐 {row}")
             calls = pg.evaluate(CALLS)
             sbg.check('counsel_auto_set{"on":false}' in calls and 'counsel_auto_set{"on":true}' in calls, f"켜기/끄기 = counsel_auto_set 하나 {calls}")
-            # 4. D-11 — 화면 설정을 열 때 needs_notice 면 다시 뜬다
+            # 4. (1.1.24) 화면 설정을 다시 열어도 안내 창 0(옛 D-11 계기 삭제)
             pg.keyboard.press("Escape")
             pg.evaluate("() => { window.__NEEDS = true; }")
             pg.click("#btn-theme")
             pg.wait_for_timeout(600)
             again = [m for m in pg.evaluate(MODAL) if m["title"] == "자동 보고 안내"]
-            sbg.check(len(again) == 1, f"(D-11) 화면 설정 열 때 needs_notice → 안내 창 1(실측 {len(again)})")
+            sbg.check(not again, f"화면 설정 열 때도 안내 창 0(실측 {len(again)})")
+            sbg.check("counsel_notice_seen" not in pg.evaluate(CALLS), "봤음 표식 호출 0(끝까지)")
             sbg.check(not errs, f"콘솔 오류 0 {errs[:3]}")
             ctx.close()
             br.close()

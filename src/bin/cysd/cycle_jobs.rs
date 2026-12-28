@@ -102,13 +102,75 @@ const RECENT_KEEP: usize = 64;
 /// 재집행 차단을 보는 기간(초) — 통보 시한(1200) + 잠정 보류(7200)보다 길게.
 const REPEAT_WINDOW_SECS: f64 = 3.0 * 3600.0;
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C) 데몬 발 작업의 종류 — 자기 맡김(5-A) · held 다시 보기(5-0 (5)) · 보증인(5-B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonKind {
+    SelfDetach,
+    Held,
+    Guarantor,
+}
+
+impl DaemonKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DaemonKind::SelfDetach => "self",
+            DaemonKind::Held => "held",
+            DaemonKind::Guarantor => "guarantor",
+        }
+    }
+}
+
+/// 작업을 낸 쪽 — 요청 좌석(종전 · 신원 위임) 또는 데몬(좌석 밖 + 오너 토큰 · 신원 위임 없음 · 5-C).
+/// `notify` = 비우지 못한 끝에 한 줄을 받을 좌석(자기 맡김 = 그 좌석 · 데몬이 스스로 낸 작업 = 없음 · 5-A N4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Seat(u64),
+    Daemon { notify: Option<u64>, kind: DaemonKind },
+}
+
+impl Origin {
+    /// 요청 좌석(신원 위임 대상) — 데몬 발 작업은 없다.
+    pub fn seat(self) -> Option<u64> {
+        match self {
+            Origin::Seat(s) => Some(s),
+            Origin::Daemon { .. } => None,
+        }
+    }
+    pub fn label(self) -> String {
+        match self {
+            Origin::Seat(s) => format!("요청 surface:{s}"),
+            Origin::Daemon { kind, .. } => format!("데몬 발({})", kind.as_str()),
+        }
+    }
+    pub fn wire(self) -> Value {
+        match self {
+            Origin::Seat(s) => json!({"requester": s, "origin": "seat"}),
+            Origin::Daemon { notify, kind } => json!({"requester": null, "origin": "daemon", "kind": kind.as_str(), "notify": notify}),
+        }
+    }
+}
+
+/// 작업 줄·이벤트에 `origin` 칸을 싣는다 — 관문 깃발 켬이거나 데몬 발 작업일 때만. 깃발 끔 + 좌석이 낸 작업 = 1.1.23 의 칸 그대로(cdl4 ㉢).
+fn with_origin(mut row: Value, origin: Origin, gate_on: bool) -> Value {
+    if gate_on || origin.seat().is_none() {
+        row["origin"] = origin.wire();
+    }
+    row
+}
+
+/// 데몬 발 작업 끝에서 결과 한 줄을 넣는가(5-A N4 · 순수) — 비워진 끝(0·81·86)과 80(늦게 든 비우기일 수 있다 — 5-B (7) 이 본다)은 0줄 ·
+/// 옛 대화가 그대로인 끝(그 밖 · 신호 종료 포함)만 한 줄.
+pub fn daemon_result_line_due(rc: Option<i32>) -> bool {
+    !matches!(rc, Some(0) | Some(80) | Some(81) | Some(86))
+}
+
 /// 접수된 작업의 내용(요청 좌석의 1콜이 정한 것 그대로).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub target: u64,
     pub target_role: Option<String>,
-    /// 요청 좌석(신원 위임 · 결과 수신).
-    pub requester: u64,
+    /// 낸 쪽 — 요청 좌석(신원 위임 · 결과 수신) 또는 데몬(1.1.24 · 5-C).
+    pub requester: Origin,
     pub fire: Option<String>,
     pub verifier: Option<String>,
     /// 검증자 좌석(접수 때 역할 해소 · 교차 판정 재료 — 자식은 다시 해소한다).
@@ -142,7 +204,7 @@ pub struct Job {
 pub struct Done {
     pub id: u64,
     pub target: u64,
-    pub requester: u64,
+    pub requester: Origin,
     pub fire: Option<String>,
     /// None = 신호로 종료(시한 초과 강제 종료 포함) · 띄우지 못함.
     pub rc: Option<i32>,
@@ -179,14 +241,17 @@ impl CycleJobs {
         if let Some(j) = self.jobs.iter().find(|j| j.spec.target == spec.target) {
             return Admit::BusyJob { job: j.id };
         }
-        if let Some(f) = spec.fire.as_deref() {
+        // ★1.1.24(5-C) 「같은 요청 좌석이 같은 통보를 이미 실패했으면 다시 받지 않는다」 는 데몬 발 작업에 쓰지 않는다(시도 예산이 묶는다).
+        if let (Some(f), Origin::Seat(_)) = (spec.fire.as_deref(), spec.requester) {
             if let Some(d) = self.recent.iter().rev().find(|d| {
                 d.target == spec.target
                     && d.requester == spec.requester
                     && d.fire.as_deref() == Some(f)
                     && now - d.at <= REPEAT_WINDOW_SECS
             }) {
-                if d.rc != Some(88) {
+                // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 5-K m4) 96(관문 held — 「지금은 아님」)도 88 처럼 같은 통보 재접수를 막지 않는다
+                //   (막으면 「이미 집행됨」 으로 답이 나간다). held 다시 보기는 데몬이 한다 — 재접수는 같은 held 답을 받을 뿐이다.
+                if !matches!(d.rc, Some(88) | Some(CYCLE_HELD_RC)) {
                     return Admit::Repeat { job: d.id, rc: d.rc };
                 }
             }
@@ -269,6 +334,9 @@ pub fn admit(jobs: &[Job], paused: bool) -> Vec<u64> {
     out
 }
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) cycle-agent 의 관문 held 끝 코드(cys.rs `EXIT_CYCLE_HELD` 와 같은 값 · 95 는 launch-agent 가 쓴다).
+pub const CYCLE_HELD_RC: i32 = 96;
+
 /// cycle-agent 종료코드의 뜻(결과 문구 · 발행 재료). 판정은 CSO 지침의 표가 한다.
 pub fn rc_meaning(rc: Option<i32>) -> &'static str {
     match rc {
@@ -282,6 +350,7 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
         Some(86) => "clear 발효 · 재주입 보류(손으로 다시 clear 하지 마라)",
         Some(87) => "건너뜀 — 그 통보 뒤 사이클이 이미 끝났다(송신 0건)",
         Some(88) => "다른 집행자의 사이클이 진행 중(송신 0건 · 재배달을 기다린다)",
+        Some(CYCLE_HELD_RC) => "지금은 아님 — 사람과 대화 중이거나 판정이 서지 않음(송신 0건 · 다시 맡기지 않는다 · 조용해지면 데몬이 대신 누른다)",
         Some(1) => "실패(저장 검증 실패·검증자 응답 없음 등 — clear 미실행 여부는 사유 참조)",
         Some(_) => "실패(사유 참조)",
         None => "시한 초과·신호로 종료 또는 띄우지 못함(사유 참조)",
@@ -293,14 +362,14 @@ pub fn result_text(d: &Done, role: Option<&str>) -> String {
     let rc = d.rc.map_or_else(|| "-".to_string(), |r| r.to_string());
     let why = if d.summary.is_empty() { String::new() } else { format!(" · 사유: {}", d.summary) };
     format!(
-        "{RESULT_TAG} surface:{}({}) fire={} rc={rc} — {} · job {} · {}초 · 요청 surface:{}{why}",
+        "{RESULT_TAG} surface:{}({}) fire={} rc={rc} — {} · job {} · {}초 · {}{why}",
         d.target,
         role.unwrap_or("역할 없음"),
         d.fire.as_deref().unwrap_or("-"),
         rc_meaning(d.rc),
         d.id,
         d.secs.round() as u64,
-        d.requester,
+        d.requester.label(),
     )
 }
 
@@ -347,16 +416,16 @@ pub fn child_args(spec: &Spec, job: u64) -> Vec<String> {
 }
 
 /// 상태 조회(`org.status` · 좌석 행) — 진행·대기·최근 끝난 작업.
-pub fn status_json(daemon: &Daemon) -> Value {
+pub fn status_json(daemon: &Daemon, gate_on: bool) -> Value {
     let j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
     let row = |x: &Job| {
-        json!({"job": x.id, "surface_id": x.spec.target, "role": x.spec.target_role, "requester": x.spec.requester,
+        with_origin(json!({"job": x.id, "surface_id": x.spec.target, "role": x.spec.target_role, "requester": x.spec.requester.seat(),
                "fire_id": x.spec.fire, "verifier": x.spec.verifier, "priority": x.spec.priority,
                "headroom": (x.spec.headroom != i32::MAX).then_some(x.spec.headroom),
                "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" },
                "pid": match x.state { JobState::Running { pid, .. } if pid != 0 => Some(pid), _ => None },
                "since": match x.state { JobState::Running { since, .. } => Some(since), _ => None },
-               "accepted_at": x.accepted_at})
+               "accepted_at": x.accepted_at}), x.spec.requester, gate_on)
     };
     json!({
         "max_running": MAX_RUNNING,
@@ -365,18 +434,18 @@ pub fn status_json(daemon: &Daemon) -> Value {
         "priority_roles": CYCLE_PRIORITY_ROLES,
         "running": j.jobs.iter().filter(|x| matches!(x.state, JobState::Running { .. })).map(row).collect::<Vec<_>>(),
         "pending": j.jobs.iter().filter(|x| x.state == JobState::Pending).map(row).collect::<Vec<_>>(),
-        "recent": j.recent.iter().rev().take(8).map(|d| json!({"job": d.id, "surface_id": d.target, "requester": d.requester,
+        "recent": j.recent.iter().rev().take(8).map(|d| with_origin(json!({"job": d.id, "surface_id": d.target, "requester": d.requester.seat(),
             "fire_id": d.fire, "rc": d.rc, "at": d.at, "secs": d.secs.round() as u64, "delivered": d.delivered,
-            "summary": d.summary})).collect::<Vec<_>>(),
+            "summary": d.summary}), d.requester, gate_on)).collect::<Vec<_>>(),
     })
 }
 
 /// 좌석 행(`ctx_guard.job`) — 그 좌석을 대상으로 한 진행·대기 작업.
-pub fn seat_job(daemon: &Daemon, sid: u64) -> Value {
+pub fn seat_job(daemon: &Daemon, sid: u64, gate_on: bool) -> Value {
     let j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
     j.jobs.iter().find(|x| x.spec.target == sid).map_or(Value::Null, |x| {
-        json!({"job": x.id, "requester": x.spec.requester, "fire_id": x.spec.fire,
-               "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" }})
+        with_origin(json!({"job": x.id, "requester": x.spec.requester.seat(), "fire_id": x.spec.fire,
+               "state": match x.state { JobState::Pending => "pending", JobState::Running { .. } => "running" }}), x.spec.requester, gate_on)
     })
 }
 
@@ -426,8 +495,8 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
     let spawned = std::process::Command::new(crate::state::sibling_cli_path())
         .args(child_args(&job.spec, job.id))
         .env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref())
-        // 자식의 검증자 사전검사(호출자==검증자 · 82)가 요청 좌석을 호출자로 본다(CSO 가 손으로 부른 1콜과 같다).
-        .env(cys::ENV_SURFACE_ID, job.spec.requester.to_string())
+        // 자식 신원 환경(요청 좌석 = 종전 · 데몬 발 = 좌석 값 지움 + 오너 토큰 · [`child_env`]).
+        .child_env(child_env(job.spec.requester, daemon.operator_token.as_deref()))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -444,7 +513,19 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
     };
     let pid = child.id();
     // 신원 위임 — 자식이 첫 RPC 를 내기 전에(아직 stdin 신호 전) 등록하고 음성 캐시를 무효화한다.
-    daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, job.spec.requester);
+    // ★1.1.24(5-C) 데몬 발 작업은 위임하지 않고 데몬 작업 자식 표에만(관문의 새 길 표지 · 시작 시각까지 맞을 때만).
+    let start_time = crate::state::peer_start_time(pid);
+    match job.spec.requester {
+        Origin::Seat(req) => {
+            daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, req);
+            if let Some(st) = start_time {
+                daemon.delegated_starts.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, st);
+            }
+        }
+        Origin::Daemon { .. } => {
+            daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, (job.spec.target, start_time));
+        }
+    }
     daemon.caller_gen.fetch_add(1, Ordering::Relaxed);
     {
         let mut j = daemon.cycle_jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,7 +537,8 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
         "cycle.detach_started",
         "usage",
         Some(job.spec.target),
-        json!({"job": job.id, "pid": pid, "requester": job.spec.requester, "fire_id": job.spec.fire, "priority": job.spec.priority}),
+        with_origin(json!({"job": job.id, "pid": pid, "requester": job.spec.requester.seat(), "fire_id": job.spec.fire, "priority": job.spec.priority}),
+            job.spec.requester, crate::knobs::cycle_gate_enabled()),
     );
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{GO_TOKEN}");
@@ -495,6 +577,8 @@ fn monitor(daemon: Arc<Daemon>, job: Job, mut child: std::process::Child, starte
     };
     let status = status.or_else(|| child.wait().ok());
     daemon.delegated_callers.lock().unwrap_or_else(|e| e.into_inner()).remove(&child.id());
+    daemon.delegated_starts.lock().unwrap_or_else(|e| e.into_inner()).remove(&child.id());
+    daemon.daemon_job_children.lock().unwrap_or_else(|e| e.into_inner()).remove(&child.id());
     let lines = reader.and_then(|h| h.join().ok()).unwrap_or_default();
     let mut summary = summarize_stderr(&lines);
     if killed {
@@ -522,14 +606,79 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
         "cycle.detach_done",
         "usage",
         Some(job.spec.target),
-        json!({"job": done.id, "requester": done.requester, "fire_id": done.fire, "rc": done.rc,
+        with_origin(json!({"job": done.id, "requester": done.requester.seat(), "fire_id": done.fire, "rc": done.rc,
                "meaning": rc_meaning(done.rc), "secs": done.secs.round() as u64, "summary": done.summary}),
+            done.requester, crate::knobs::cycle_gate_enabled()),
     );
     pump(daemon);
+    crate::cycle_guarantor::job_finished(daemon, &done, job.spec.verifier_sid);
+    crate::cycle_guarantor::begin_arrival_wait(daemon, &done);
+    // ★1.1.24(5-A N4) 데몬 발 작업 = 비우지 못한 끝에만 한 줄(받을 좌석이 있을 때) · 비워진 끝은 새 대화 첫 글이 [cycle-result] 가 되지 않게 0줄.
+    let to = match done.requester {
+        Origin::Seat(s) => Some(s),
+        Origin::Daemon { notify, .. } => notify.filter(|_| daemon_result_line_due(done.rc)),
+    };
+    let Some(requester) = to else { return };
     let text = result_text(&done, job.spec.target_role.as_deref());
     let d = daemon.clone();
-    let (id, requester) = (done.id, done.requester);
+    let id = done.id;
     std::thread::spawn(move || deliver(d, id, requester, text));
+}
+
+/// ★1.1.24(설계 5-D M3 1번 · master#0a67bddd 판단 1) 도착 확인이 입력칸이 빈 채 끝나면 기존 `cys reinject --check`(각성 핑 뒤 필요할 때만 전문)를
+/// 데몬 발 자식으로 한 번 부른다 — 새 판정 0. 자식 환경 = 데몬 발 작업과 같음(좌석 값 지움 + 오너 토큰) · 유계 자식(끝날 때까지 거둠).
+pub(crate) fn spawn_daemon_reinject_check(daemon: &Arc<Daemon>, sid: u64) -> bool {
+    use cys::SpawnPolicy;
+    let requester = Origin::Daemon { notify: None, kind: DaemonKind::Guarantor };
+    // 유계 자식(Attached = hidden_command) · 라이벌 데몬 autostart 봉인.
+    let spawned = cys::hidden_command(crate::state::sibling_cli_path())
+        .args(["reinject", "--surface", &cys::surface_ref(sid), "--check"])
+        .env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref())
+        .child_env(child_env(requester, daemon.operator_token.as_deref()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .no_autostart()
+        .spawn();
+    match spawned {
+        Ok(mut c) => {
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// [`child_env`] 를 한 줄짜리 스폰 사슬에 싣는다(형제 CLI 스폰은 한 사슬이어야 봉인 검체가 본다 — lib.rs spawn_policy_tests).
+trait ChildEnvExt {
+    fn child_env(&mut self, env: Vec<(&'static str, Option<String>)>) -> &mut Self;
+}
+
+impl ChildEnvExt for std::process::Command {
+    fn child_env(&mut self, env: Vec<(&'static str, Option<String>)>) -> &mut Self {
+        for (k, v) in env {
+            match v {
+                Some(v) => self.env(k, v),
+                None => self.env_remove(k),
+            };
+        }
+        self
+    }
+}
+
+/// 자식 환경(순수 — 회귀 핀 대상). 요청 좌석 작업 = 자식의 검증자 사전검사(호출자==검증자 · 82)가 요청 좌석을 호출자로 본다(종전).
+/// 데몬 발 작업(5-C) = 좌석 환경값을 **지우고**(데몬이 물려받은 값이 있어도) 데몬의 오너 토큰을 준다 — 부서 인가표 `external → worker*` 를
+/// 지나 확인 좌석에 글을 넣는다(오너 등급은 인가표만 지나고 타이핑 가드·초안 관문 면제는 받지 않는다 `handlers.rs` caller_is_owner).
+pub fn child_env(origin: Origin, owner_token: Option<&str>) -> Vec<(&'static str, Option<String>)> {
+    match origin {
+        Origin::Seat(req) => vec![(cys::ENV_SURFACE_ID, Some(req.to_string()))],
+        Origin::Daemon { .. } => vec![
+            (cys::ENV_SURFACE_ID, None),
+            ("CYS_OWNER_TOKEN", owner_token.map(str::trim).filter(|t| !t.is_empty()).map(String::from)),
+        ],
+    }
 }
 
 fn deliver(daemon: Arc<Daemon>, id: u64, requester: u64, text: String) {
@@ -577,7 +726,7 @@ mod tests {
         Spec {
             target,
             target_role: Some(if priority { "master".into() } else { format!("worker-{target}") }),
-            requester: 99,
+            requester: Origin::Seat(99),
             fire: Some(format!("1:{target}:1")),
             verifier: verifier_sid.map(|_| "worker".to_string()),
             verifier_sid,
@@ -612,7 +761,7 @@ mod tests {
         running(&mut j, &[m]);
         assert!(admit(&j.jobs, false).is_empty(), "일반 몫 2 초과");
         // 끝나면 대기(w3) 가 시작된다.
-        j.finish(Done { id: w1, target: 11, requester: 99, fire: None, rc: Some(0), at: 10.0, secs: 10.0, summary: String::new(), delivered: false });
+        j.finish(Done { id: w1, target: 11, requester: Origin::Seat(99), fire: None, rc: Some(0), at: 10.0, secs: 10.0, summary: String::new(), delivered: false });
         assert_eq!(admit(&j.jobs, false), vec![w3]);
     }
 
@@ -644,10 +793,10 @@ mod tests {
         let extra = match j.submit(spec(73, true, 1, None), 6.0) { Admit::Accepted { job } => job, a => panic!("{a:?}") };
         assert!(admit(&j.jobs, false).is_empty(), "우선 몫({MAX_RUNNING_PRIORITY})을 넘겨 {extra} 를 시작했다");
         // 우선 하나가 끝나면 넷째가 · 일반 하나가 끝나면 일반 셋째가 시작한다(서로의 칸을 쓰지 않는다).
-        j.finish(Done { id: cso, target: 70, requester: 99, fire: None, rc: Some(0), at: 9.0, secs: 9.0, summary: String::new(), delivered: false });
+        j.finish(Done { id: cso, target: 70, requester: Origin::Seat(99), fire: None, rc: Some(0), at: 9.0, secs: 9.0, summary: String::new(), delivered: false });
         assert_eq!(admit(&j.jobs, false), vec![extra]);
         running(&mut j, &[extra]);
-        j.finish(Done { id: w1, target: 61, requester: 99, fire: None, rc: Some(0), at: 10.0, secs: 10.0, summary: String::new(), delivered: false });
+        j.finish(Done { id: w1, target: 61, requester: Origin::Seat(99), fire: None, rc: Some(0), at: 10.0, secs: 10.0, summary: String::new(), delivered: false });
         assert_eq!(admit(&j.jobs, false), vec![w3]);
         // 우선 좌석도 일반 칸을 빌리지 않는다 — 일반이 비어 있어도 구조 밖 우선 넷째는 기다리고, 일반 작업은 제 몫 2 로 곧바로 시작한다
         // (낡은 우선 작업이 쌓여도 워커 사이클이 굶지 않는다).
@@ -690,12 +839,12 @@ mod tests {
         for (rc, blocked) in [(Some(1), true), (Some(84), true), (None, true), (Some(0), true), (Some(88), false)] {
             let mut k = CycleJobs::default();
             let id = match k.submit(spec(32, false, 1, None), 0.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
-            k.finish(Done { id, target: 32, requester: 99, fire: Some("1:32:1".into()), rc, at: 10.0, secs: 10.0, summary: String::new(), delivered: true });
+            k.finish(Done { id, target: 32, requester: Origin::Seat(99), fire: Some("1:32:1".into()), rc, at: 10.0, secs: 10.0, summary: String::new(), delivered: true });
             let again = k.submit(spec(32, false, 1, None), 20.0);
             assert_eq!(matches!(again, Admit::Repeat { .. }), blocked, "rc {rc:?}: {again:?}");
             // 다른 요청 좌석(다른 집행자)은 막지 않는다 · 다른 통보도 막지 않는다.
             let mut other = spec(32, false, 1, None);
-            other.requester = 98;
+            other.requester = Origin::Seat(98);
             if blocked {
                 assert!(matches!(k.submit(other, 21.0), Admit::Accepted { .. } | Admit::BusyJob { .. }));
             }
@@ -716,13 +865,22 @@ mod tests {
         running(&mut j, &[m]);
         let w = match j.submit(spec(41, false, 1, None), 1.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
         assert!(admit(&j.jobs, false).is_empty(), "master 의 검증자 좌석을 검증 도중 비운다");
-        j.finish(Done { id: m, target: 40, requester: 99, fire: None, rc: Some(0), at: 5.0, secs: 5.0, summary: String::new(), delivered: false });
+        j.finish(Done { id: m, target: 40, requester: Origin::Seat(99), fire: None, rc: Some(0), at: 5.0, secs: 5.0, summary: String::new(), delivered: false });
         assert_eq!(admit(&j.jobs, false), vec![w]);
         running(&mut j, &[w]);
         // 검증자(41)가 비워지는 중 — 일반 작업은 기다리고 master 는 시작한다.
         let g = match j.submit(spec(42, false, 1, Some(41)), 6.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
         let m2 = match j.submit(spec(40, true, 2, Some(41)), 7.0) { Admit::Accepted { job } => job, x => panic!("{x:?}") };
         assert_eq!(admit(&j.jobs, false), vec![m2], "일반 작업 {g} 이 비워지는 검증자에 기댔거나 master 가 기다렸다");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문 held 끝 코드 96 — 결과 글 · cys.rs 와 값 파리티.
+    #[test]
+    fn cycle_held_rc_meaning_and_repeat_exception() {
+        // 결과 글이 「실패(사유 참조)」 로 떨어지지 않는다 · cys.rs EXIT_CYCLE_HELD 와 같은 값(파리티)
+        assert!(rc_meaning(Some(CYCLE_HELD_RC)).starts_with("지금은 아님"));
+        let src = include_str!("../cys.rs");
+        assert!(src.contains("const EXIT_CYCLE_HELD: i32 = 96;"), "cys.rs 와 값이 갈렸다");
     }
 
     /// 자식 인자 — 대상 좌석 번호 고정 · 검증자 · 시한 · 통보 · 저장 파일 · 재개 문안 · 작업 번호. 검증 생략·임의 clear 명령은 싣지
@@ -782,7 +940,7 @@ mod tests {
 
     #[test]
     fn result_text_and_summary() {
-        let d = Done { id: 3, target: 7, requester: 9, fire: Some("1:7:2".into()), rc: Some(1), at: 0.0, secs: 121.4, summary: summarize_stderr(&[
+        let d = Done { id: 3, target: 7, requester: Origin::Seat(9), fire: Some("1:7:2".into()), rc: Some(1), at: 0.0, secs: 121.4, summary: summarize_stderr(&[
             "[cycle 1/7] 저장 지시 주입".into(), "error: 저장 검증 실패 — 60s 내 파일 갱신 없음. cycle 중단 (clear 미실행)".into()]), delivered: false };
         let t = result_text(&d, Some("master"));
         assert!(t.starts_with("[cycle-result] surface:7(master) fire=1:7:2 rc=1 — "), "{t}");

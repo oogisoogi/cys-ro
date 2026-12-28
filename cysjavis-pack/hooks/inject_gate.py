@@ -44,13 +44,14 @@ def main():
         sys.stdout.write(text)
         return 0
     out = []
-    for i, line in enumerate(text.splitlines(), 1):
+    # 스캐너 line_of와 같은 LF 기준. 유니코드 구분자 때문에 다음 줄의 격리가 밀리지 않게 한다.
+    for i, line in enumerate(text.split("\n"), 1):
         if i in bad:
             out.append("⛔[포이즌 격리 L%d·%s] 의심 패턴 라인 차단(주입 제외) — 원문은 "
                        "원본 파일에서 직접 확인·CSO/master 검토" % (i, bad[i]))
         else:
             out.append(line)
-    sys.stdout.write("\n".join(out) + ("\n" if text.endswith("\n") else ""))
+    sys.stdout.write("\n".join(out))
     return 0
 
 

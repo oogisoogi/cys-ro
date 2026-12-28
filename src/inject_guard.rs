@@ -1688,6 +1688,18 @@ mod tests {
         assert!(confirm_allowed(&obs(fixtures::FOLDER_TRUST, &base), GATE_FOLDER_TRUST));
     }
 
+    /// ★(1.1.24 · TICKET=cysr-1124-modalread-1223 · codex 1R) 부팅 판독만 풀면 지침 주입이 같은 본문에 또 막힌다 — 주입 가드도 새 꼬리를 인용한 답 위에서는
+    /// 보내고, 실제 창에서는 그대로 보류한다.
+    #[test]
+    fn injection_is_not_held_by_an_answer_that_quotes_the_new_footer() {
+        let gs = gates();
+        for &(agent, below) in fixtures::IDLE_INPUT_BOXES {
+            let screen = format!("● 창 안내의 뜻:\n  enter to confirm · esc to cancel\n{below}");
+            assert!(!decide(&obs(&screen, &gs)).blocks(), "{agent}: 답변 본문 때문에 주입이 보류됐다");
+        }
+        assert!(decide(&obs(fixtures::CUSTOM_API_KEY_MODAL_2_1_356, &gs)).blocks());
+    }
+
     /// ★(0.14.31 · WP-1 H-2 · **실측**) 2026-09-08 격리 계측에서 claude 2.1.261 이 실제로 그린
     /// **코퍼스 밖 모달**(커스텀 API 키 확인창 · 기본 포커스가 `No (recommended)` · 번호 없음)이
     /// 주입 가드에서도 보류된다.
@@ -1703,7 +1715,8 @@ mod tests {
     #[test]
     fn measured_2_1_261_vendor_modal_outside_the_corpus_is_held_and_never_confirmed() {
         let gs = gates();
-        let screen = fixtures::CUSTOM_API_KEY_MODAL_2_1_261;
+        // ★(1.1.24 · TICKET=cysr-1124-modalread-1223) 2.1.356 은 같은 창의 꼬리를 소문자로 그린다 — 푸터 축이 유일한 그물이라 두 판을 같이 돈다.
+        for screen in [fixtures::CUSTOM_API_KEY_MODAL_2_1_261, fixtures::CUSTOM_API_KEY_MODAL_2_1_356] {
         assert!(first_run_gates::identify(&gs, screen).is_none(), "코퍼스가 이 화면을 관문으로 오탐했다");
         let sig = crate::readiness::modal_signature(screen).expect("실측 모달이 모달로 안 읽혔다");
         assert!(sig.kinds.contains(&"confirm-cancel-footer"), "푸터 축이 아니라 다른 축이 잡았다: {:?}", sig.kinds);
@@ -1717,6 +1730,15 @@ mod tests {
             Some(ConfirmDenied::Unidentified),
             "미식별 화면에서 확인이 열렸다"
         );
+        }
+        // 새 글 신뢰·면책 창: 주입은 관문 이름으로 보류되고, 기본 포커스가 `No, exit` 라 자동 확인은 열리지 않는다(키 0).
+        for (screen, id) in [(fixtures::FOLDER_TRUST_2_1_356, GATE_FOLDER_TRUST), (fixtures::BYPASS_DISCLAIMER_2_1_356, "bypass-disclaimer")] {
+            match decide(&obs(screen, &gs)) {
+                Decision::Hold(h) => assert_eq!(h.id, id),
+                other => panic!("{id}: 새 글 관문 창에 주입이 허용됐다: {other:?}"),
+            }
+        }
+        assert_eq!(confirm_denied(&obs(fixtures::FOLDER_TRUST_2_1_356, &gs), GATE_FOLDER_TRUST), Some(ConfirmDenied::CursorOnExit));
     }
 
     /// ★TRIAGE(R5-WP1-H2-corpus · 독립 재유도 2026-09-08 · reviewer-codex blocking) —

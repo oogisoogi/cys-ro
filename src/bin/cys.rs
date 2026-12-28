@@ -123,6 +123,9 @@ enum Command {
         /// Queue the key for quiet-time delivery (Return/Enter only) — typing-guard safe
         #[arg(long)]
         queued: bool,
+        /// Answer the approval/question dialog on that surface (master·cso seats or a person outside the seats) — read it first with `cys read-screen`
+        #[arg(long, conflicts_with = "queued")]
+        operator: bool,
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -249,6 +252,7 @@ enum Command {
     /// 88=진행 중(송신 0건): 다른 집행자의 사이클이 진행 중이다(--fire 가 있으면 단일 전체 시한이 남기는 만큼 — 기본 --timeout 120 에서 최대 30초 — 끝나기를 기다린 뒤) — 이미 처리됨이 아니다. 턴 안에서 기다리거나 곧바로 재집행하지 말고 끝낸다: 그 사이클이 clear 전에 끝나면 데몬이 같은 통보를 한 번 재배달하고(redelivery) 그때 같은 --fire 로 다시 집행해도 된다(데몬이 판정 · 끝났으면 87).
     /// 1콜 최악 시간 = 단일 전체 시한 570초(점유 대기 포함 · Claude Code Bash 도구 상한 600초 − 여유 30 · 데몬이 응답하는 가정 — RPC 왕복·clear 송신·재주입 붙여넣기는 각 무진행 상한 40초로 따로 묶이며 예산 밖이라, 데몬이 굳으면 그만큼 넘을 수 있다): clear 전 단계(0~4)는 570 − clear 뒤 몫(2×75 + 30)까지만 기다리므로 clear 가 나갔으면 clear 실효 확인·재주입 몫이 늘 남는다.
     /// 89=접수(--detach): 데몬이 이 1콜을 대신 띄워 끝까지 붙든다(요청 좌석 신원 · 일반 좌석 동시 2 · 우선 좌석 master·CEO·CSO 는 따로 칸이 있어 기다리지 않고 먼저 · 좌석당 단일 비행) — 이 1콜은 곧바로 돌아온다(턴 안 대기 없음). 결과(위 종료코드와 사유 1줄)는 끝나면 요청 좌석의 큐로 한 번 온다(`[cycle-result] … rc=N`). --detach 에서 87 은 이미 끝난 통보 또는 이 좌석이 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝났다(재집행 금지) · 88 은 다른 집행자의 사이클·작업이 진행 중이다(기다리지 않고 곧바로 — 재배달을 기다린다).
+    /// 96=지금은 아님(송신 0건 · 1.1.24): 데몬 관문이 대상 좌석(master·ceo)을 사람과 대화 중이거나 판정이 서지 않음으로 읽었다 — 실패가 아니다. 다시 맡기지 않는다: 대화가 10분쯤 조용해지면 데몬이 대신 누른다.
     CycleAgent {
         #[arg(long)]
         role: Option<String>,
@@ -296,7 +300,10 @@ enum Command {
         #[arg(long)]
         role: Option<String>,
     },
-    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단)
+    /// T2-6 조직 복원: 토폴로지 스냅샷의 죽은 역할들을 일괄 재기동·재주입 (작업 재개는 master 판단 · launch-returned-mark)
+    // ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) 위 줄의 `launch-returned-mark` 도 **능력 토큰**이다: 이 바이너리는 원래 대화
+    //   기동 줄 Return 뒤 「· 역할: 원래 대화 기동 줄 Return 보냄(surface:N)」 을 찍는다 — 팩(javis_phoenix `restore_emits_launch_mark`)이
+    //   토큰이 있을 때만 그 줄로 회차를 가르고(B2 ⓓⓔ), 없으면 1.1.23 셈법으로 물러선다(옛 바이너리에서 강등이 늘 보류되지 않게). 지우지 마라.
     Restore {
         // ★도움말 문자열의 `per-entry-cwd` 는 **능력 토큰**이다: 팩(javis_phoenix)이
         // `cys restore --help` 에서 이 토큰을 찾아 구 바이너리(전역 override)와 신 바이너리
@@ -877,7 +884,13 @@ enum Command {
     },
     /// Print this surface's cysd-authoritative role (one word) — PreToolUse capability-gate hook용.
     /// CYS_SURFACE_ID로 자기 surface를 찾아 데몬 roles 맵의 role을 출력(미등록 시 빈 줄·exit 0).
-    SurfaceRole,
+    SurfaceRole {
+        /// ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · C) 환경값이 아니라 **데몬이 커널 pid 로 본** 호출자를 한 줄로:
+        /// `seat <역할|->` · `seat_env <역할|->` · `dead_seat -` · `foreign_seat -` · `outside -` · `unreadable -` · `unsupported -`(윈도우).
+        /// 판정 불가(데몬 무응답·옛 데몬) = exit 2. cys-dept 관문 전용(환경값 두 개를 지우면 좌석이 사람 셸로 보이던 길).
+        #[arg(long)]
+        by_peer: bool,
+    },
     /// ★(0.14.31 · WP-4) 빈 좌석이 쥔 역할을 이 pane 으로 **자동 재결합**한다(session-start 훅 전용).
     ///
     /// 데몬 재시작·손 기동 뒤 역할 주소는 '있는데' 그 자리에 아무도 없는 상태(죽은 에이전트의 빈
@@ -1149,6 +1162,9 @@ fn recover_refusal_from_input_guard(e: String) -> String {
             "{RECOVER_REFUSED_TOKEN} 좌석 입력줄에 사람 활동(초안·타이핑) 관측 — 선정리·재기동 보류 \
              (회수·파괴 0 · 사람이 그 pane 에서 줄을 비운 뒤(Ctrl-U) 재부트): {e}"
         )
+    } else if is_dialog_refusal(&e) {
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인·질문 창이 떠 있고 에이전트가 살아 있다는 관측 = 파괴 근거가 아니다(바이트 0).
+        format!("{RECOVER_REFUSED_TOKEN} 살아 있는 에이전트의 승인·질문 창 관측 — 선정리·재기동 보류(회수·파괴 0): {e}")
     } else if is_journal_refusal(&e) && !is_recover_refusal(&e) {
         format!(
             "{RECOVER_REFUSED_TOKEN} writer journal refused the recovery write (zero bytes) — no reclaim, no kill; \
@@ -1160,6 +1176,11 @@ fn recover_refusal_from_input_guard(e: String) -> String {
         //   the non-destructive `recover_unknown` — no reclaim, no kill, no re-send.
         e
     }
+}
+
+/// ★1.1.25 데몬의 승인 창 거절인가(바이트 0 · 순수) — 살아 있는 에이전트의 창이 떠 있다는 관측이라 파괴 근거가 아니다.
+fn is_dialog_refusal(e: &str) -> bool {
+    e.starts_with(&format!("{}: ", cys::ERR_APPROVAL_SCREEN))
 }
 
 /// ★(B-360) Did the daemon refuse this direct write at the writer journal (zero bytes typed)? Pure; the code is
@@ -1202,6 +1223,20 @@ fn tag_launch_write(e: String) -> String {
 /// Was this REFUSED / UNKNOWN error a launch-command write (not the directive)?
 fn is_launch_write_err(e: &str) -> bool {
     e.contains(LAUNCH_WRITE_TAG)
+}
+
+// Return·폴더 승인 거절에도 기동 태그가 붙는다. 기동 글 수락 여부는 임대 사용 여부와 무관하다.
+fn launch_text_accepted(sid: u64) -> bool {
+    !launch_was_zero(sid) && (lease_launch_sent(sid) || launch_sent_fresh(sid))
+}
+
+/// 기동 글이 들어간 뒤 입력(Return · 지시)이 거절된 새 창의 안내. 복원이면 그 창의 1회 표식(5분)이 남아 바로 다시 복원하면 건너뛴다.
+fn kept_after_launch_text(role: &str, sid: u64, restore: bool) -> String {
+    let wait = if restore { "5분 뒤 " } else { "" };
+    format!(
+        "기동 글이 들어간 뒤 입력이 거절됐습니다. 창({})을 확인해 프로그램이 떠 있으면 `cys reinject --role {role}`, 빈 창이면 {wait}다시 복원(`cys restore`)해 주세요.",
+        surface_ref(sid)
+    )
 }
 
 /// ★(B-360 R2 revise · head decision) Which write a kept pane's REFUSED / UNKNOWN came from.
@@ -1341,6 +1376,7 @@ fn kept_pane_records_path(base: &std::path::Path) -> std::path::PathBuf {
 /// local, so in-process specimens on different test threads never share it.
 struct KeptPaneRun {
     command: &'static str,
+    delivered: Vec<String>,
     records: Vec<Value>,
 }
 
@@ -1409,7 +1445,7 @@ impl KeptPaneScope {
                     std::env::remove_var(ENV_KEPT_PANE_RECORDS_OUT);
                 }
                 KEPT_NOTICE_MODE.with(|m| *m.borrow_mut() = Some(mode));
-                *r = Some(KeptPaneRun { command, records: Vec::new() });
+                *r = Some(KeptPaneRun { command, records: Vec::new(), delivered: Vec::new() });
                 true
             }
         });
@@ -1766,7 +1802,7 @@ const EXIT_DIRECTIVE_REFUSED: i32 = 90;
 /// Family: the direct-write OUTCOME codes of B-360 - 90 (`EXIT_DIRECTIVE_REFUSED`, launch-agent: zero bytes, pane kept)
 /// and 91 (any command: outcome unknown); passed = 0 and refused = 1 elsewhere. It sits right after 90 because it is the
 /// third outcome of the same write path. Neighbours for a reader scanning 80..91: 80-81 clear verification, 82-83
-/// verifier, 84-89 cycle-agent, then this family. 95-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
+/// verifier, 84-89 cycle-agent, then this family. 95 = `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent) · 96 = `EXIT_CYCLE_HELD`(cycle-agent 「지금은 아님」 · 1.1.24) · 97-99 unassigned (92 = `EXIT_SESSION_WRITER_LIVE` · 93 = `EXIT_RESUME_HELD` =
 /// `EXIT_SESSION_LIVENESS_UNKNOWN` — both 「held, no new conversation」 · session_lease_cli · 94 = `EXIT_REUSE_DRAFT_HELD`). Outside sysexits 64-78.
 const EXIT_WRITE_OUTCOME_UNKNOWN: i32 = 91;
 
@@ -1857,6 +1893,12 @@ const CYCLE_SKIPPED_TOKEN: &str = "cycle-skipped:";
 /// 데몬이 그 통보를 한 번 재배달한다(`context.threshold` · 같은 fire_id · redelivery) — 그 재배달이 다시 집행할 계기다.
 const EXIT_CYCLE_BUSY: i32 = 88;
 const CYCLE_BUSY_TOKEN: &str = "cycle-busy:";
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 「지금은 아님 — 데몬이 다시 본다」: 데몬 관문이 대상 좌석을 사람과 대화
+/// 중(held_human)이거나 판정이 서지 않음(held_unjudged)으로 읽었다. 아무것도 보내지 않았다(저장 지시·clear 0건) · 실패가 아니고
+/// 다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다. 옛 데몬은 이 답을 내지 않는다(88 로 읽던 자리).
+/// 번호: 설계는 95 였으나 95 는 이미 `cys::EXIT_RESTORE_IN_PROGRESS`(launch-agent · lib.rs)가 쓴다 → 비어 있는 첫 번호 96.
+const EXIT_CYCLE_HELD: i32 = 96;
+const CYCLE_HELD_TOKEN: &str = "cycle-held:";
 /// 유휴 대기 만료 머리표. 대상 턴 종료 뒤 재시도 또는 --timeout 연장.
 /// 자동 경로(javis_cycle_autopilot)는 84/85 를 `held_noop` 으로 종결하고
 /// held_cooldown_secs(지수 · 300→600→1200s 상한) 뒤 자동 재시도한다 · 구조적(구 데몬
@@ -2322,6 +2364,17 @@ fn run_cycle_agent_detach(
                 e
             }
         })?;
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-A) 자기 맡김의 접수 판정 — held 는 96 · no_live_fire 는 87(작업 0).
+        if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+            // 답 글은 데몬이 싣는다(보증인을 끈 데몬은 「한 고비 끝난 뒤 다시 맡겨라」 · 5-H) — 옛 데몬이면 종전 글.
+            let tail = gate_text_or(&r, "다시 맡기지 마라 — 대화가 조용해지면 데몬이 대신 누른다");
+            return Err(format!("{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(작업 0 · 송신 0건). {tail}"));
+        }
+        if r["gate"].as_str() == Some("no_live_fire") {
+            return Err(format!(
+                "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 때만 맡긴다(작업 0)"
+            ));
+        }
         match r["detach"].as_str() {
             Some("accepted") => {
                 let state = r["state"].as_str().unwrap_or("?");
@@ -2373,6 +2426,7 @@ fn cycle_agent_exit(result: &Result<(), String>) -> i32 {
         Err(e) if e.starts_with(CYCLE_REINJECT_HELD_TOKEN) => EXIT_CYCLE_REINJECT_HELD,
         Err(e) if e.starts_with(CYCLE_SKIPPED_TOKEN) => EXIT_CYCLE_SKIPPED,
         Err(e) if e.starts_with(CYCLE_BUSY_TOKEN) => EXIT_CYCLE_BUSY,
+        Err(e) if e.starts_with(CYCLE_HELD_TOKEN) => EXIT_CYCLE_HELD,
         Err(e) if e.starts_with(VERIFIER_COLLISION_TOKEN) => EXIT_VERIFIER_COLLISION,
         Err(e) if e.starts_with(VERIFIER_UNRESOLVED_TOKEN) => EXIT_VERIFIER_UNRESOLVED,
         // ★(B-360 R2) a write of the cycle has an unknown outcome (it may still land): stop, and do not let it read as 1
@@ -2850,7 +2904,7 @@ mod queue_list_row_tests {
         }
     }
 
-    /// I-8 소스 핀 — 두 폴백 갈래(`cys send` · `cys send-key Return`)가 기존 안내 줄(`사람 입력 감지`) **바로 뒤**에 처방 줄을 **stderr** 로 찍고, 그것은 stdout 의
+    /// I-8 소스 핀 — 두 폴백 갈래(`cys send` · `cys send-key Return`)가 기존 안내 줄(큐로 전환한 까닭) **바로 뒤**에 처방 줄을 **stderr** 로 찍고, 그것은 stdout 의
     /// `QUEUED` 줄보다 앞이다(요청 순서·stdout·종료 코드 무변경 — 새 요청도 stdout 출력도 만들지 않는다).
     #[test]
     fn rqfix_i8_fallback_arms_print_the_ghost_line_to_stderr_after_the_notice_and_before_stdout() {
@@ -2864,13 +2918,13 @@ mod queue_list_row_tests {
         for (start, notice, tag, queued_line) in [
             (
                 arm_start("should_queue_fallback_send", "queued, clear_first, &e"),
-                "[send] 사람 입력 감지",
+                "\"[send] {} — 본문을 큐로 전환",
                 "\"send\"",
                 "println!(\"QUEUED (depth {depth}){}{tag}\"",
             ),
             (
                 arm_start("should_queue_fallback_send_key", "queued, key, &e"),
-                "[send-key] 사람 입력 감지",
+                "\"[send-key] {} — Return 을 큐로 전환",
                 "\"send-key\"",
                 "println!(\"QUEUED (depth {depth}){}\"",
             ),
@@ -3713,6 +3767,7 @@ fn main() {
     //   j3 스택 넘침 — 위 갱신 3동사와 같은 이유). 철자 고정 · `rotate` 동사일 때만.
     let cli = Cli::parse_from(rotate_ext_strip(process_args()));
     if let Some(s) = &cli.socket {
+        let _ = HOME_SOCKET.set(std::env::var(cys::ENV_SOCKET).unwrap_or_default());
         std::env::set_var(cys::ENV_SOCKET, s);
     }
     if command_never_autostarts(&cli.command) {
@@ -3933,6 +3988,28 @@ fn is_modal_draft_gate_err(e: &str) -> bool {
     e.contains(&format!("[{}:modal]", cys::DRAFT_GATE_TAG))
 }
 
+/// 주입을 큐로 옮긴 까닭(안내 줄의 앞머리) — 창 때문인데 「사람 입력」 이라 하면 창이 뜬 채 지침 없이 선 좌석의 까닭을 알 수 없다(1.1.25 · 독립 읽기 S2).
+fn queue_fallback_why(e: &str) -> &'static str {
+    if is_modal_draft_gate_err(e) { "승인·질문 창이 떠 있음 — 창이 닫히면" }
+    else if is_settling_draft_gate_err(e) { "앞 글이 제출되는 중 — 끝나면" }
+    else { "사람 입력 감지 — 입력을 멈추면" }
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 S3) 앞 글의 제출이 아직 안 끝나서 막혔는가 — 친 사람이 없는데 「사람 입력」 이라 하지 않게.
+fn is_settling_draft_gate_err(e: &str) -> bool {
+    e.contains(&format!("[{}:submit_settling]", cys::DRAFT_GATE_TAG))
+}
+
+/// `cys send` · `cys send-key` 가 큐로 돌린 까닭(안내 줄의 앞머리).
+fn queue_fallback_cause(e: &str) -> &'static str {
+    if is_settling_draft_gate_err(e) { "앞 글이 제출되는 중" } else { "사람 입력 감지" }
+}
+
+/// 안내 글에 적을 명령의 머리 — 기본 소켓이 아니면 소켓까지(그대로 치면 본부의 같은 번호 좌석에 간다 · 1.1.25 · 독립 읽기 S1).
+fn cys_cmd_for(socket: &std::path::Path) -> String {
+    if socket == cys::default_socket_path() { "cys".into() } else { format!("cys --socket {}", socket.display()) }
+}
+
 /// 데몬이 `clear_first` 를 지원하지 않는 좌석이라고 답했는가(원자 경로 → 3분할 폴백 신호).
 /// launch-agent 등록 소실 좌석의 영구 무clear를 막되, 초안 거부·전송 실패는 재송신하지 않는다.
 fn is_clear_first_unsupported_err(e: &str) -> bool {
@@ -3961,11 +4038,12 @@ fn send_key_pair_return(keys: &[String]) -> bool {
     keys.len() == 1 && matches!(keys[0].as_str(), "Return" | "Enter")
 }
 
-/// ★(0.14.42 · B5) `cys send-key` 요청 파라미터(순수). **비큐 요청에만** 자기신고 `from`(CYS_SURFACE_ID —
+/// ★(0.14.42 · B5) `cys send-key` 요청 파라미터(순수). 자기신고 `from`(CYS_SURFACE_ID —
 /// `cys send` 와 같은 해석)을 싣는다. 데몬은 검증 신원(커널 peer pid → 좌석)이 **없을 때만** 이 from 을 짝 Return
 /// 흡수 표의 `Claimed` 키로 쓴다 — 교차 소켓 발신자(HQ CEO 가 `cys --socket <부서>.sock send … ; send-key … Return`)
 /// 의 짝 Return 이 부서장의 질문·권한 창을 누르던 경로를 닫는다. 로컬 좌석의 from 은 데몬이 무시한다(검증 우선).
-/// 명시 `--queued` 는 종전 바이트 그대로다(from 없음 — queue.enqueued 페이로드 from=null 유지). 구 데몬은
+/// ★1.1.28(TICKET=cysr-1128-close-1228 · master#44ec976d ㉠) 손으로 친 `--queued` 도 싣는다 — 안 실으면 다른 데몬의 좌석에서 친 Return 이 제 글을
+/// 못 찾아 빈 Return 만 큐에 들어갔다(막힌 Return 을 돌리는 [`send_key_fallback_params`] 와 같은 까닭). 구 데몬은
 /// send_key 의 from 을 읽지 않는다(ACL 은 커널 pid·토큰만 본다) — 가산적이다.
 fn send_key_request_params(
     sid: u64,
@@ -3975,10 +4053,62 @@ fn send_key_request_params(
     from: Option<u64>,
 ) -> serde_json::Value {
     let mut p = json!({"surface_id": sid, "key": key, "queued": queued, "pair_return": pair});
-    if let (false, Some(f)) = (queued, from) {
+    if let Some(f) = from {
         p["from"] = json!(f);
     }
     p
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 H2) 막힌 Return 을 큐로 돌리는 요청(순수) — 첫 요청과 **같은 보낸 이**(from · 다른 데몬이면
+/// `request` 가 from_socket 도)를 싣는다. 빠지면 다른 데몬의 좌석에서 온 Return 은 제 글을 못 찾아 빈 Return 만 큐에 들어가고, 보류된 글은
+/// 기한(60초)이 지나 버려지는데 부른 쪽에는 QUEUED 라 답했다.
+fn send_key_fallback_params(sid: u64, key: &str, pair: bool, from: Option<u64>) -> serde_json::Value {
+    let mut p = json!({"surface_id": sid, "key": key, "queued": true, "pair_return": pair});
+    if let Some(f) = from {
+        p["from"] = json!(f);
+    }
+    p
+}
+
+/// ★H2 큐로 돌린 Return 이 앞 글과 묶이지 못했고 **그 글이 정말 남아 있을 때만** 「큐에 넣었다」 가 아니라 사실을 말하고 실패로 끝낸다.
+/// 묶였으면 `bound` 가 있고, 보류된 글이 본디 없던 맨 Return(`no_ticket` 등)은 종전대로 QUEUED 다.
+/// ★넷째(master#e597cc5d · N1) `unverified` 만으로는 모른다 — 좌석 밖(터미널 · 스크립트)의 맨 Return 은 앞 글이 잘 갔어도 늘 그렇다. 종전에는 그때도 「다시
+/// 보내라」 고 해 같은 글이 두 번 갔다(6/6). 그래서 좌석 번호를 실어 보냈는데도(`from`) 못 알아본 때만 실패라 한다.
+/// ★(TICKET=cysr-1128-close-1228 · master#3b3c44aa) 데몬이 「묶이지 않은 좌석 밖 글이 있다」(`unbound_held`)고 해도 그 글이 **누구의 것인지는 모른다** — 남이 맡긴
+/// 글 때문에 잘 간 제 글을 다시 보내게 하지 않도록 실패가 아니라 안내 한 줄이다([`others_body_note`] · 종료 0).
+fn return_queued_without_sender(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
+    (from.is_some() && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
+        "Return 만 큐에 들어갔다 — 데몬이 보낸 이를 알아보지 못해 앞서 보낸 글과 묶지 못했다. 그 글은 배달되지 않았을 수 있다(보류된 글은 60초 뒤 버려진다). \
+         `{1} read-screen --surface {0}` 으로 글이 갔는지 보고, 안 갔으면 `{1} send --queued --surface {0} …` 로 다시 보내라",
+        surface_ref(sid), cys_cmd_for(&socket_path())
+    ))
+}
+
+/// 좌석 밖에서 친 Return 이 큐에 들어갔는데 그 좌석에 아직 제출되지 않은 바깥 글이 남아 있을 때의 안내 한 줄(stderr · 종료 0) — 내 것일 수도 남의 것일 수도 있다.
+/// 적는 명령에는 이번에 보낸 소켓을 싣는다([`cys_cmd_for`]) — `--socket` 으로 부서에 보낸 뒤 그대로 치면 본부의 같은 번호 창을 보고 글을 두 번 보냈다.
+fn others_body_note(r: &serde_json::Value, sid: u64, from: Option<u64>) -> Option<String> {
+    let left = from.is_none() && r["unbound_held"].as_u64().unwrap_or(0) > 0;
+    (left && r["bound"].is_null() && r["absorb_miss"].as_str() == Some("unverified")).then(|| format!(
+        "[send-key] {0} 에 아직 제출되지 않은 글이 남아 있다 — 다른 이가 맡긴 글일 수 있다. 내 글이 갔는지 `{1} read-screen --surface {0}` 으로 보고, 안 보일 때만 다시 보내라",
+        surface_ref(sid), cys_cmd_for(&socket_path())
+    ))
+}
+
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 요청에 **답하기 표**(`answer_token`)를 싣는다 — 「이 키는 떠 있는 승인·질문 창에
+/// 답하려는 것」 이라는 표시다. 값은 그 데몬의 `operator.token`(못 읽으면 빈 글 — master·cso 좌석은 역할로 인정되므로 그래도 된다).
+/// 송신 ACL 을 여는 `owner_token`·`operator_token` 과 이름이 다르다: 데몬은 이 이름을 승인 창 관문에서만 읽는다(옛 데몬은 무시한다).
+fn with_answer_token(mut params: Value) -> Value {
+    params["answer_token"] = json!(owner_token_for_socket(&cys::socket_path()).unwrap_or_default());
+    params
+}
+
+/// `--operator` 키가 사람 자판·사람 초안에 막혔을 때의 한 줄(순수) — 큐에 넣지 않았다는 사실과 다시 할 일을 말한다(종료 1).
+fn operator_key_not_sent(e: &str, key: &str, sid: u64) -> String {
+    format!(
+        "키를 넣지 않았습니다(큐에도 넣지 않음) — 사람이 그 좌석에서 방금 자판을 썼거나 쓰던 글이 있습니다. \
+         몇 초 뒤 `cys read-screen --surface surface:{sid}` 으로 창을 다시 읽고 `cys send-key --operator --surface surface:{sid} {key}` 을 다시 치세요. [{}]",
+        e.replace(cys::MSG_TYPING_GUARD, "사람 입력 보호")
+    )
 }
 
 /// ★(0.14.43 · J3) 검증되지 않은 발신자(pane 밖 — 사람 터미널·스크립트·GUI 가 띄운 `cys`)가 요청 `from` 에 싣는 **표시용 라벨**을 덧붙이는
@@ -4015,7 +4145,7 @@ fn unverified_sender_label(env_label: Option<&str>, kind: &str) -> String {
 
 /// ★(0.14.43 · J3) `cys send` 요청의 `from` 값(순수) — pane 안(자기 surface id 있음)이면 **종전 그대로 숫자**, pane 밖이면 표시용 라벨 문자열이다.
 /// 직접 요청·명시 `--queued`·타이핑 가드 큐 전환 폴백이 **같은 값**을 쓴다(호출부가 한 번 계산해 재사용). `send-key` 는 이 함수를 쓰지 않는다
-/// (기존 핀: 큐 요청에 from 없음 · 비큐는 숫자만 — `send_key_request_params`).
+/// (`send_key_request_params` 의 from 은 좌석 번호뿐이다 — 라벨은 싣지 않는다).
 /// `cys send`(직접 · Return 없음) 응답이 「잡아 둠」이면 사람이 볼 경고 2줄(순수 · TICKET=cysr-1118-seat ③ · master#44ce6e4c 처분 A + 보강).
 /// 0.14.52~ 데몬은 Return 없는 에이전트 좌석 본문을 치지 않고 잡아 두고(`held: awaiting_submit` · 창 `window_ms`), **같은 호출자**의
 /// `send-key Return` 이 와야 함께 쓴다. pane 밖 호출자의 「같은 호출자」 = cys 를 부른 부모 프로세스라 다른 셸·다른 ssh 의 Return 은 붙지 않고
@@ -4035,11 +4165,22 @@ fn held_send_warning(r: &Value, sid: u64, in_pane: bool) -> Option<String> {
     ))
 }
 
+/// 직접(깃발 없이) 보낸 요청의 답이 `queued=true` 일 때의 stdout 한 줄 — 첫 낱말 `QUEUED`(뒤에 Return 을 더 보내지 않는다).
+fn direct_queued_line(r: &Value, tag: &str) -> String {
+    match r["depth"].as_u64() {
+        Some(d) => format!("QUEUED (depth {d}){}{tag}", queue_durable_suffix(r)),
+        None => format!("QUEUED (정비가 끝나면 나감){tag}"), // 갱신 정비 중 보류 로그 — 깊이가 없다
+    }
+}
+
 /// ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 최소판 ① · 원작자 0.15.3 `8cc3a8e81` 의 `held_send_line` 뜻) 직접 `cys send` 의 stdout 한 줄(순수).
 /// 데몬이 본문을 치지 않고 잡아 뒀으면(`held:"awaiting_submit"`) `OK` 를 찍지 않는다 — 보낸 쪽이 배달된 줄 알고 끝내는 것이 결함이었다.
 /// 첫 낱말 `HELD` · 한 줄 · pane 안·밖 모두 · rc 는 호출부가 0 그대로. 큐 배달로 읽히는 낱말(대문자 Q 로 시작하는 큐 줄 머리)은 쓰지 않는다.
 /// held 가 아니면(셸 좌석 · 키 없는 옛 데몬) 종전 `OK{tag}` 바이트 그대로. 기존 stderr 경고([`held_send_warning`] · pane 밖)는 따로 그대로 나간다.
 fn send_direct_result_line(r: &Value, sid: u64, tag: &str) -> String {
+    if r["queued"].as_bool() == Some(true) {
+        return direct_queued_line(r, tag); // ★1.1.25(처분 4) 갱신 정비 중 보류 로그 — `OK` 로 찍으면 뒤에 Return 을 더 보내 빈 제출이 하나 늘었다
+    }
     if r["held"].as_str() != Some("awaiting_submit") {
         return format!("OK{tag}");
     }
@@ -4111,8 +4252,8 @@ fn report_return_absorbed(r: &serde_json::Value, tag: &str) {
 /// "한 번 더 보내라" 를 그대로 따르면 맨 Return 이 기본 선택지(`No, exit` = 노드 종료)를 누른다.
 fn absorbed_stderr_line() -> &'static str {
     "[send-key] ⚠ Return 을 보내지 않았다(흡수) — 방금 `cys send` 본문의 짝 Return 이었다면 다시 보내지 \
-     마라(본문은 큐 배달이 CR 까지 제출한다). 승인·선택 창을 누르려던 것이면 `cys read-screen` 으로 창을 \
-     확인한 뒤 한 번 더 보내라 · 다음 Return 은 흡수되지 않는다(사이에 새 큐 전환이 없으면). 단 첫기동 관문 \
+     마라(본문은 큐 배달이 CR 까지 제출한다). 승인·선택 창에 답하려던 것이면 `cys read-screen` 으로 창을 \
+     확인한 뒤 `cys send-key --operator … Return` 으로 보내라(깃발 없는 Return 은 거절된다 · 관문을 끈 데몬·옛 데몬에서는 그 Return 이 창을 누른다). 단 첫기동 관문 \
      창(폴더신뢰·면책·신기능 안내)이면 맨 Return 을 다시 보내지 마라 — 기본 선택지가 `No, exit`(노드 종료)· \
      `Yes, try it` 이다(라벨로 확인하고 방향키로 통과 선택지에 옮긴 뒤 Return)"
 }
@@ -4136,8 +4277,8 @@ fn modal_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] (보조 안전망: 창이 떠 있는 동안 데몬은 {}초 안의 반사 Return 1회만 흡수한다 — 그래도 \
-             보내지 마라. 그보다 늦은 Return 은 흡수되지 않고 창을 누른다(승인하려던 것이면 `cys read-screen` \
-             으로 창을 확인한 뒤 보내라). 단 첫기동 관문 창(폴더신뢰·면책·신기능 안내)은 맨 Return 이 \
+             보내지 마라. 그보다 늦은 Return 은 거절된다(관문을 끈 데몬·옛 데몬에서는 창을 누른다 · 창에 답하려던 것이면 `cys read-screen` \
+             으로 창을 확인한 뒤 `cys send-key --operator … Return`). 단 첫기동 관문 창(폴더신뢰·면책·신기능 안내)은 맨 Return 이 \
              `No, exit` 등 기본 선택지를 누르므로 {ttl_secs}초 안 첫 Return 을 늦어도 흡수한다)",
             absorb_reflex_secs_text(ms)
         ),
@@ -4153,7 +4294,7 @@ fn plain_absorb_aux_line(ttl_secs: u64, reflex_ms: Option<u64>) -> String {
     match reflex_ms {
         Some(ms) => format!(
             "[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다(대상에 승인·선택 \
-             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 창을 누른다 · 첫기동 관문 창 제외)",
+             창이 떠 있으면 {}초 안의 반사 Return 만 흡수되고, 그 뒤 Return 은 거절된다 · 관문을 끈 데몬·옛 데몬에서는 창을 누른다 · 창에 답하려면 `cys send-key --operator … Return` · 첫기동 관문 창 제외)",
             absorb_reflex_secs_text(ms)
         ),
         None => format!("[send] 뒤따르는 send-key Return 은 불필요 — {ttl_secs}초 안 첫 1회는 흡수된다"),
@@ -4235,7 +4376,9 @@ fn send_guard_wait_retry(
         return attempt;
     }
     let deadline_ms = wait_secs.saturating_mul(1000);
-    while attempt.as_ref().err().map(|e| is_typing_guard_err(e)).unwrap_or(false) && elapsed_ms() < deadline_ms {
+    // ★1.1.25(처분 5) 창 때문에 거절된 글(`[draft_gate:modal]`)은 다시 직접 보내지 않는다 — 그 사이 창이 닫히면 큐 대신 보류(HELD)로 끝난다.
+    let modal = format!("[{}:modal]", cys::DRAFT_GATE_TAG);
+    while attempt.as_ref().err().is_some_and(|e| is_typing_guard_err(e) && !e.contains(&modal)) && elapsed_ms() < deadline_ms {
         sleep(SEND_GUARD_RETRY_STEP_MS);
         attempt = req();
     }
@@ -4954,6 +5097,72 @@ fn gate_hold_message(sid: u64, hit: &cys::inject_guard::GateHit, stage: &str) ->
 /// 이 env 를 가져도 오너가 되지 않는다.
 const ENV_OWNER_TOKEN: &str = "CYS_OWNER_TOKEN";
 
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · 순수) 역할 전용 저장 확인 목록 — 그 역할만 쓰는 파일이라 남의 저장이 문을 열지 못한다(B2).
+/// cso = `<팩>/round/CSO_TODO.md` · master(깃발 켬) = `<팩>/round/MASTER_TODO.md`·`SESSION_STATE.md`(둘 중 하나만 바뀌어도 통과 — 종전 ANY-match) ·
+/// 그 밖(ceo·워커·master 깃발 끔) = None(종전 목록). `<cwd>/_round/SESSION_STATE.md` 는 넣지 않는다(한 폴더 편성의 master·cso 가 같이 쓴다).
+fn role_save_files(role_name: &str, pack_round: &std::path::Path, master_on: bool) -> Option<Vec<String>> {
+    let names: &[&str] = match role_name {
+        "cso" => &["CSO_TODO.md"],
+        "master" if master_on => &["MASTER_TODO.md", "SESSION_STATE.md"],
+        _ => return None,
+    };
+    Some(names.iter().map(|n| pack_round.join(n).to_string_lossy().into_owned()).collect())
+}
+
+/// `CYS_CYCLE_ROLE_SAVE_MASTER`(순수) — 환경값 `0` 또는 `~/.cys/policy.json` 의 같은 이름이 0·"0"·false 면 끔 · 그 밖 켬(데몬 knobs 와 같은 규칙).
+fn role_save_master_enabled_from(env: Option<&str>, policy_text: &str) -> bool {
+    knob_on_unless_zero("CYS_CYCLE_ROLE_SAVE_MASTER", env, policy_text)
+}
+
+/// 끄는 값(환경값 0 · policy 0/"0"/false)만 받는 깃발(순수).
+fn knob_on_unless_zero(name: &str, env: Option<&str>, policy_text: &str) -> bool {
+    if env.is_some_and(|e| e.trim() == "0") {
+        return false;
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    !v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Bool(b) => !*b,
+        Value::String(s) => s.trim() == "0",
+        _ => false,
+    })
+}
+
+/// 켜는 값(환경값 1 · policy 1/"1"/true)만 받는 깃발(순수 · 데몬 knobs `on_only_if_one_from` 과 같은 규칙) — 환경값이 있으면 그것이 정한다.
+fn knob_on_only_if_one(name: &str, env: Option<&str>, policy_text: &str) -> bool {
+    if let Some(e) = env.map(str::trim).filter(|e| !e.is_empty()) {
+        return e == "1";
+    }
+    let v = serde_json::from_str::<Value>(policy_text.trim_start_matches('\u{feff}')).ok();
+    v.as_ref().and_then(|p| p.get(name)).is_some_and(|x| match x {
+        Value::Number(n) => n.as_f64() == Some(1.0),
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim() == "1",
+        _ => false,
+    })
+}
+
+/// `CYS_CYCLE_GATE`(CLI 판 · 데몬 knobs 와 같은 규칙 — **기본 끔 · 1 만 켬** · VERIFY-CDL-1 M1).
+fn cycle_gate_enabled_cli() -> bool {
+    knob_on_only_if_one(
+        "CYS_CYCLE_GATE",
+        std::env::var("CYS_CYCLE_GATE").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
+}
+
+fn role_save_master_enabled() -> bool {
+    role_save_master_enabled_from(
+        std::env::var("CYS_CYCLE_ROLE_SAVE_MASTER").ok().as_deref(),
+        &std::fs::read_to_string(cys::home_dir().join(".cys").join("policy.json")).unwrap_or_default(),
+    )
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-H) 관문 답의 글 — 데몬이 `text` 를 실었으면 그것(보증인 깃발에 따라 다르다) · 아니면 옛 글.
+fn gate_text_or(r: &Value, fallback: &str) -> String {
+    r["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(fallback).to_string()
+}
+
 fn with_owner_token_from(mut params: Value, token: Option<&str>) -> Value {
     if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
         params["owner_token"] = json!(t);
@@ -5042,11 +5251,14 @@ fn inject_text_opts(sid: u64, text: &str, refuse_on_approval: bool) -> Result<()
             refuse_on_approval,
         ),
     ) {
+        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · codex 3회차 1) 데몬이 글을 큐에 넣었다고 답하면 여기서 성공이다 — 큐 배달이 CR 을 포함하므로
+        //   Return 을 따로 보내지 않는다(창이 떠 있으면 그 Return 은 거절되고, 실패로 읽은 쪽의 재시도가 같은 글을 두 번 배달한다).
+        Ok(r) if r["queued"].as_bool() == Some(true) => return Ok(()),
         Ok(_) => {}
         Err(e) if is_typing_guard_err(&e) => {
             eprintln!(
-                "[inject] 사람 입력 감지 — 입력을 멈추면 큐가 배달합니다(--queued 1회 전환, \
-                 {}) surface={}",
+                "[inject] {} 큐가 배달합니다(--queued 1회 전환, {}) surface={}",
+                queue_fallback_why(&e),
                 surface_ref(sid),
                 surface_ref(sid)
             );
@@ -5083,7 +5295,8 @@ fn inject_text_opts(sid: u64, text: &str, refuse_on_approval: bool) -> Result<()
             // 본문은 이미 직접 들어갔고 **제출만** 막혔다 — Return 만 큐로 1회 전환한다
             // (send_key --queued 는 Return/Enter 전용이라 계약상 안전).
             eprintln!(
-                "[inject] 사람 입력 감지 — 입력을 멈추면 큐가 배달합니다(제출 Return --queued 1회 전환) surface={}",
+                "[inject] {} 큐가 배달합니다(제출 Return --queued 1회 전환) surface={}",
+                if is_settling_draft_gate_err(&e) { queue_fallback_why(&e) } else { "사람 입력 감지 — 입력을 멈추면" },
                 surface_ref(sid)
             );
             request(
@@ -5203,8 +5416,24 @@ fn sibling_daemon_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     // ★(TICKET=cysr-1116-seatkeep-1119 · master#40dd9016) 맥 current_exe 는 링크를 풀지 않는다 — PATH 의 링크 cys(`/usr/local/bin/cys` →
     //   번들)면 링크 폴더에 cysd 가 없어 자동 기동을 못 하고 rotate 가 rc 23 이었다(격리 실측). 실경로의 형제 먼저 · 없으면 종전 자리.
-    let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    // ★1.1.24(TICKET=cysr-1124-win-firstboot-1217 · master#5a9159d0 ③): 윈 canonicalize 는 `\\?\C:\…` verbatim 을 돌려준다 —
+    //   그 값이 작업 스케줄러 <Command> 에 그대로 들어가 설치기의 경로 비교가 「other(우리 것 아님)」 로 오판했다(윈 실물 12-17).
+    //   접두만 벗긴다(같은 파일을 가리킨다 · 맥·리눅스 무변).
+    let real = strip_verbatim_prefix(&std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone()));
     [real, exe].iter().filter_map(|e| e.parent().map(|d| d.join(name))).find(|p| p.exists())
+}
+
+/// 윈 verbatim 접두를 벗긴 경로(순수 · 문자열만 본다 · 맥 CI 에서도 윈 문자열을 시험한다).
+/// `\\?\UNC\서버\…` → `\\서버\…` · `\\?\C:\…` → `C:\…` · 그 밖·UTF-8 아닌 경로 = 그대로.
+fn strip_verbatim_prefix(p: &std::path::Path) -> std::path::PathBuf {
+    let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    p.to_path_buf()
 }
 
 // ── Windows 진짜 KeepAlive 패리티(작업 스케줄러 RestartOnFailure) 헬퍼 (mac launchd KeepAlive 대응) ──
@@ -5214,7 +5443,7 @@ fn sibling_daemon_path() -> Option<std::path::PathBuf> {
 // 컴파일되고, 비-Windows 에선 호출부가 없어 `#[cfg_attr(not(windows), allow(dead_code))]` 로 미사용만 허용한다(맥의
 // `cargo test --bin cys k2_01` 이 그 본체의 타입·차용 검사를 대신한다 — 2라운드 B-3).
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -5305,16 +5534,30 @@ use cys::update::win_task::{
 /// 기존 작업이 이미 같은 데몬을 가리키고 RunLevel 을 보존해야 하면 다시 등록하지 않는다 — Highest 작업의 재등록은 관리자 권한이
 /// 필요해 일반 창의 rotate 를 「작업 등록 실패」로 죽인다. 순수.
 #[cfg_attr(not(windows), allow(dead_code))]
+///
+/// ★1.1.24(TICKET=cysr-1124-win-firstboot-1217): 옛 판이 등록한 작업의 <Command> 는 `\\?\` verbatim 일 수 있다(위
+/// `sibling_daemon_path` 의 canonicalize). 이제 새 경로는 접두 없이 오므로, 같은 파일을 가리키는 verbatim 꼴도 「같은 데몬」 으로 본다 —
+/// 그러지 않으면 Highest 작업이 접두 차이만으로 「다시 등록」 이 되어 일반 창에서 관리자 권한 요구로 실패한다.
+/// LeastPrivilege 작업은 종전처럼 늘 다시 등록한다(LeastPrivilege 재등록은 관리자 권한이 필요 없다 = 접두 없는 새 경로로 1회 바뀐다).
 fn task_reregister_needed(existing_xml: Option<&str>, escaped_daemon: &str) -> bool {
     match existing_xml {
         Some(x) if task_run_level_to_keep(Some(x)) == TASK_RUN_LEVEL_HIGHEST => {
-            !x.contains(&format!("<Command>{escaped_daemon}</Command>"))
+            let verbatim = match escaped_daemon.strip_prefix(r"\\") {
+                Some(unc) => format!(r"\\?\UNC\{unc}"),
+                None => format!(r"\\?\{escaped_daemon}"),
+            };
+            !(x.contains(&format!("<Command>{escaped_daemon}</Command>"))
+                || x.contains(&format!("<Command>{verbatim}</Command>")))
         }
         _ => true,
     }
 }
 
-#[cfg(windows)]
+/// `daemon install` 이 권한을 낮춰 등록했다고 알리는 줄의 머리 — `rotate` 가 이 줄만 옮겨 적는다.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TASK_LOWERED_MARK: &str = "⚠ [cysd 작업 권한]";
+
+#[cfg(any(windows, test))]
 fn cysd_task_xml_at(daemon: &std::path::Path, user_id: &str, run_level: &str) -> String {
     let cmd = xml_escape(&daemon.display().to_string());
     let uid = xml_escape(user_id);
@@ -6274,7 +6517,22 @@ fn rpc_roundtrip<S: Read + Write>(
 }
 
 fn request(method: &str, params: Value) -> Result<Value, String> {
+    let params = with_from_socket(method, params, HOME_SOCKET.get().map(String::as_str), &cys::socket_path().to_string_lossy());
     request_with_idle_cap(method, params, None)
+}
+
+/// ★1.1.25(TICKET=sweep-cysd-1224 F7) `--socket` 으로 갈아타기 **전** 이 좌석의 데몬 소켓(`CYS_SOCKET`). `--socket` 이 없으면 비어 있다.
+static HOME_SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 다른 데몬으로 보내는 글과 Return 에 보낸 쪽 소켓을 싣는다(순수) — 좌석 번호는 데몬마다 1 부터라, 받는 데몬이 번호만으로는 두 부서를 가르지 못한다.
+/// 자기 데몬으로 보내는 요청(대부분)은 바이트가 그대로다.
+fn with_from_socket(method: &str, mut params: Value, home: Option<&str>, target: &str) -> Value {
+    if let ("surface.send_text" | "surface.send_key", Some(home)) = (method, home) {
+        if !home.is_empty() && home != target && params.get("from").is_some_and(|f| !f.is_null()) {
+            params["from_socket"] = json!(home);
+        }
+    }
+    params
 }
 
 /// ★(0.14.31 · 성찰 C8) `--ttl` 미지원 데몬 앞에서 멈출 때의 문안 — **변이 0** 을 명시한다.
@@ -6599,7 +6857,12 @@ fn run(command: Command) -> i32 {
                 json!({"cwd": cwd, "cmd": cmd, "title": title, "role": role, "agent": agent,
                        "rows": rows, "cols": cols}),
             )
-            .map(|r| println!("{}", r["surface_ref"].as_str().unwrap_or("?")))
+            .map(|r| {
+                println!("{}", r["surface_ref"].as_str().unwrap_or("?"));
+                if let Some(n) = raw_cmd_seat_notice(role.as_deref(), agent.as_deref(), cmd.as_deref()).filter(|_| cys::seat_cross_session_refuse()) {
+                    eprintln!("{n}");
+                }
+            })
         }
 
         // ★D5: 본문은 줄 밖 함수로(이 거대 match 의 디버그 스택 프레임을 키우지 않는다 — j3 시험이 기본 스레드 스택에서 이 fn 을 돈다).
@@ -6705,7 +6968,8 @@ fn run(command: Command) -> i32 {
                             //   데몬) 반사 창 문구를 싣지 않는다(없는 범위를 약속하지 않는다).
                             let absorb_reflex_ms = r2["return_absorb_reflex_ms"].as_u64();
                             eprintln!(
-                                "[send] 사람 입력 감지 — 본문을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                "[send] {} — 본문을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                queue_fallback_cause(&e),
                                 surface_ref(sid)
                             );
                             // ★(0.14.43 · RQFIX I-8) 데몬이 유령 계수 처방을 붙여 거부했다면 그 처방을 안내 줄 바로 뒤에 한 줄 더(stderr 만 — stdout·종료 코드 무변경).
@@ -6719,12 +6983,13 @@ fn run(command: Command) -> i32 {
                             //   send-key 는 애초에 불필요하다는 것까지 명시한다.
                             if is_modal_draft_gate_err(&e) {
                                 eprintln!(
-                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `cys send-key {} Return` 을 \
-                                     보내지 마라. 그 Return 은 빈 프롬프트의 Enter 가 아니라 이 화면의 질문·선택 \
-                                     창의 **기본 선택지를 그대로 누른다**(SubmitKey 는 모달 축 밖 · 설계상 무변경). \
-                                     큐 배달이 이미 CR 을 포함하므로 모달이 닫힌 뒤 자동 제출된다 — 추가 Return 은 \
-                                     불필요하다.",
-                                    surface_ref(sid)
+                                    "[send] ⚠ 모달 전경([draft_gate:modal]) — 뒤따르는 `{1} send-key {0} Return` 을 \
+                                     보내지 마라(거절된다 · 관문을 끈 데몬·옛 데몬에서는 이 화면의 질문·선택 창의 \
+                                     **기본 선택지를 그대로 누른다**). 큐 배달이 이미 CR 을 포함하므로 모달이 닫힌 뒤 \
+                                     자동 제출된다 — 추가 Return 은 불필요하다. 그 창에 답하려던 것이면 `{1} read-screen` \
+                                     으로 읽은 뒤 `{1} send-key --operator --surface {0} Return`.",
+                                    surface_ref(sid),
+                                    cys_cmd_for(&cys::socket_path())
                                 );
                                 // ★(0.14.42 · A2 C1) 흡수는 **보조** 안전망이다 — 주 문구('보내지 마라')를
                                 //   약화하지 않는다(1회용·TTL 한정이라 두 번째 Return 은 창을 누른다).
@@ -6755,7 +7020,7 @@ fn run(command: Command) -> i32 {
             })
         }
 
-        Command::SendKey { surface, to, queued, keys } => {
+        Command::SendKey { surface, to, queued, operator, keys } => {
             resolve_targets(&surface, &to).and_then(|sids| {
                 for key in &keys {
                     if key_to_bytes(key).is_none() {
@@ -6769,27 +7034,29 @@ fn run(command: Command) -> i32 {
                     }
                 }
                 let multi = sids.len() > 1;
-                // ★(0.14.42 · B5) 자기신고 from — `cys send` 와 같은 해석(교차 소켓 Claimed 키의 재료 · 비큐 요청만).
+                // ★(0.14.42 · B5) 자기신고 from — `cys send` 와 같은 해석(교차 소켓 Claimed 키의 재료).
                 let from = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
                 // ★(0.14.42 · A2 C2) 짝 Return 표식 — 단일 `Return|Enter` 만(다중 키·별칭은 원시 요청).
                 //   데몬은 이 발신자의 `cys send` 가 방금 큐로 자동 전환됐을 때만 이 Return 1회를
                 //   흡수한다(쓰기 0). 기계 본문 위 Return 은 표식이 있어도 종전처럼 제출된다.
-                let pair = send_key_pair_return(&keys);
+                let pair = !operator && send_key_pair_return(&keys);
                 // ★B3: 큐로 전환된 키가 하나라도 있으면 이 실행의 결론은 "QUEUED" 다 —
                 //   뒤에 "OK" 를 덧붙이면 첫 줄만 읽는 소비 스크립트가 직접 제출로 오독한다.
                 let mut any_fallback = false;
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
+                let mut left_behind: Vec<String> = Vec::new();
                 for sid in sids {
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     for key in &keys {
-                        let r = match request(
-                            "surface.send_key",
-                            send_key_request_params(sid, key, queued, pair, from),
-                        ) {
+                        let params = send_key_request_params(sid, key, queued, pair, from);
+                        // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) `--operator` = 창에 답하는 키 — 답하기 표를 싣고 큐로는 절대 바꾸지 않는다.
+                        let params = if operator { with_answer_token(params) } else { params };
+                        let r = match request("surface.send_key", params) {
                             Ok(r) => r,
+                            Err(e) if operator && is_typing_guard_err(&e) => return Err(operator_key_not_sent(&e, key, sid)),
                             // ★B3: 제출 Return 이 타이핑 가드에 막히면 소실시키지 않고 큐로
                             //   1회 전환한다(inject_text T-0147-6 동형 · 데몬 계약상
                             //   send_key --queued 는 Return/Enter 전용이라 안전).
@@ -6797,7 +7064,7 @@ fn run(command: Command) -> i32 {
                             Err(e) if should_queue_fallback_send_key(queued, key, &e) => {
                                 let r2 = request(
                                     "surface.send_key",
-                                    json!({"surface_id": sid, "key": key, "queued": true, "pair_return": pair}),
+                                    send_key_fallback_params(sid, key, pair, from),
                                 )?;
                                 if r2["absorbed"].as_bool() == Some(true) {
                                     report_return_absorbed(&r2, &tag);
@@ -6805,9 +7072,13 @@ fn run(command: Command) -> i32 {
                                     any_absorbed = true;
                                     continue;
                                 }
+                                if let Some(why) = return_queued_without_sender(&r2, sid, from) {
+                                    return Err(why);
+                                }
                                 let depth = r2["depth"].as_u64().unwrap_or(0);
                                 eprintln!(
-                                    "[send-key] 사람 입력 감지 — Return 을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                    "[send-key] {} — Return 을 큐로 전환(QUEUED depth {depth}) surface={}",
+                                    queue_fallback_cause(&e),
                                     surface_ref(sid)
                                 );
                                 // ★(0.14.43 · RQFIX I-8) `cys send` 폴백과 같다 — 유령 처방이 붙은 거부면 안내 줄 뒤에 처방 한 줄(stderr).
@@ -6816,6 +7087,9 @@ fn run(command: Command) -> i32 {
                                 }
                                 warn_if_daemon_paused();
                                 println!("QUEUED (depth {depth}){}", queue_durable_suffix(&r2));
+                                if let Some(note) = others_body_note(&r2, sid, from) {
+                                    eprintln!("{note}");
+                                }
                                 sid_fallback = true;
                                 any_fallback = true;
                                 continue;
@@ -6828,10 +7102,33 @@ fn run(command: Command) -> i32 {
                             any_absorbed = true;
                             continue;
                         }
+                        if !queued && r["queued"].as_bool() == Some(true) {
+                            // ★1.1.25(처분 1) 창이 떠 있어 앞의 글(과 그 Return)이 큐로 갔다 — `OK` 로 읽히면 다시 보낸다.
+                            if r["queued_reason"].as_str() == Some("dialog") {
+                                eprintln!(
+                                    "[send-key] {} 에 승인·질문 창이 떠 있어 앞의 글을 큐로 넘겼다 — 창이 닫히면 Return 까지 한 번 나간다. 다시 보내지 마라.",
+                                    surface_ref(sid)
+                                );
+                            }
+                            println!("{}", direct_queued_line(&r, &tag));
+                            sid_fallback = true;
+                            any_fallback = true;
+                            continue;
+                        }
                         if queued {
+                            // ★1.1.28(TICKET=cysr-1128-close-1228 ㉠) 손으로 친 `--queued` 도 글을 두고 왔으면 QUEUED 라 하지 않는다(위 r2 와 같은 판정).
+                            //   여럿에게 보낼 때는 뒤 좌석까지 보낸 뒤 끝에서 알린다 — 종전에 모두 가던 것이 앞 좌석 하나 때문에 멈추지 않게.
+                            if let Some(why) = return_queued_without_sender(&r, sid, from) {
+                                left_behind.push(why);
+                                sid_fallback = true;
+                                continue;
+                            }
                             match r["depth"].as_u64() {
                                 Some(d) => {
-                                    println!("QUEUED (depth {d}){}", queue_durable_suffix(&r))
+                                    println!("QUEUED (depth {d}){}", queue_durable_suffix(&r));
+                                    if let Some(note) = others_body_note(&r, sid, from) {
+                                        eprintln!("{note}");
+                                    }
                                 }
                                 // 구 데몬은 queued 파라미터를 모르고 즉시 주입한다 —
                                 // "QUEUED"로 오표시하지 않는다(skew의 결정론 신호).
@@ -6849,6 +7146,9 @@ fn run(command: Command) -> i32 {
                 }
                 if !multi && !queued && !any_fallback && !any_absorbed {
                     println!("OK");
+                }
+                if !left_behind.is_empty() {
+                    return Err(left_behind.join("\n"));
                 }
                 Ok(())
             })
@@ -6902,10 +7202,18 @@ fn run(command: Command) -> i32 {
         }
 
         Command::UsageReportStdin { surface, quiet, agy } => {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
+                return 0;
+            }
             return run_usage_report_stdin(&surface, quiet, agy)
         }
 
-        Command::UsageEventStdin { surface } => return run_usage_event_stdin(&surface),
+        Command::UsageEventStdin { surface } => {
+            if hook_call_is_stale(take_hook_at().as_deref(), unix_now()) {
+                return 0;
+            }
+            return run_usage_event_stdin(&surface);
+        }
 
         Command::UsageAccounts { json: as_json } => request("usage.accounts", json!({})).map(|r| {
             // ★0.14.43(B6): 출력 전체는 순수 함수가 만든다(stdout = 계정 행뿐 · 텍스트 모드의 안내 한 줄은 stderr).
@@ -7603,7 +7911,8 @@ fn run(command: Command) -> i32 {
         }
         Command::TodoPath { role, emit_decl } => return run_todo_path(role, emit_decl),
 
-        Command::SurfaceRole => return run_surface_role(),
+        Command::SurfaceRole { by_peer: true } => return run_surface_role_by_peer(),
+        Command::SurfaceRole { by_peer: false } => return run_surface_role(),
         Command::ReclaimRole { auto, config, cwd, takeover_empty_seat, env_role } => {
             return run_reclaim_role(auto, config, cwd, takeover_empty_seat, env_role)
         }
@@ -8869,12 +9178,21 @@ fn acquire_schedule_lock(
     stale: std::time::Duration,
 ) -> Result<ScheduleLock, String> {
     let dir = path.with_file_name(SCHEDULE_LOCK_DIRNAME);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match std::fs::create_dir(&dir) {
+        // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(`schedule_dir_ready`). 본 뒤 만들기 앞에 폴더가 떠난 때(NotFound)도 같다.
+        let ready = path.parent().map_or(Ok(true), cys::pack::schedule_dir_ready).map_err(|e| e.to_string())?;
+        match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "팩 설치가 폴더를 바꾸는 중이라 예약을 적지 않았다({}) — 잠시 뒤 다시 시도하라. 되풀이되면 설치가 도중에 끊긴 것이니 \
+                         1분쯤 뒤 `cys init-pack` 을 한 번 돌리고 다시 하라(끊긴 설치의 잠금이 1분 뒤 풀린다 · 앞의 예약은 그때 되찾는다)",
+                        dir.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             Ok(()) => {
                 let _ = std::fs::write(dir.join("owner"), format!("{}\n", std::process::id()));
                 return Ok(ScheduleLock { dir });
@@ -8947,7 +9265,8 @@ fn schedule_file_transaction(
         folded
     };
     let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    cys::atomic_write_bytes(path, body.as_bytes())
+    // ★1.1.27(TICKET=cysr-1127-schedule-write-1225): 내려쓰기 없는 `atomic_write_bytes` → 끝까지 내려쓴 뒤 이름을 바꾸는 `write_atomic`.
+    cys::pack::write_atomic(path, body.as_bytes())
         .map_err(|e| format!("{} 쓰기 실패: {e}", path.display()))?;
     Ok(folded)
 }
@@ -8961,7 +9280,7 @@ fn schedule_file_transaction(
 fn read_schedule_for_update(path: &std::path::Path) -> Result<Value, String> {
     let keep = "기존 일정을 지키려고 아무것도 쓰지 않았습니다 — 파일을 고치거나 옮긴 뒤 다시 하세요";
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+        Ok(s) => serde_json::from_str(cys::strip_utf8_bom(&s)).map_err(|e| {
             format!(
                 "{} 을(를) 해석할 수 없습니다({e}) — 손상 파일을 덮어쓰지 않는다(데몬이 격리·재생성한다) · {keep}",
                 path.display()
@@ -10092,7 +10411,58 @@ fn diag_hook(ctx: &DoctorCtx, fix: bool) -> DiagItem {
     // ★U4-B2④: 개인 프로필 판정(종전 base arm 그대로 · --fix 포함)을 먼저 하고, 그 **뒤에** 실소비
     //   config 폴더를 판독해 합친다(순서: --fix 가 같은 파일을 고쳤으면 그 결과를 본다).
     let personal = diag_hook_personal(ctx, fix);
-    diag_hook_with_consumed(ctx, personal)
+    with_preflight_retry_note(diag_hook_with_consumed(ctx, personal), &ctx.state_base, &ctx.pack_dir)
+}
+
+/// ★TICKET=cysr-1124-win-firstboot-1217 — base 마커(`~/.cys/.master-bootstrapped`)의 `preflight_retry` 를 hook 항목에 얹는다.
+///
+/// 윈 1.1.22 첫 켜기 실물: preflight 가 C28 에서 죽어 각성 **밖** 훅(reflect-scan · commit-memory-nudge · pack-guard 등 —
+/// 목록 정본은 팩 `javis_preflight.SELFCORR_HOOKS`)이 빠졌는데 이 항목은 각성 훅 2개만 보아 OK 였다(16 OK · 0 WARN).
+/// 그 목록을 여기에 베끼지 않는다(사본 드리프트) — 부트가 마커에 남긴 「중간에 멈춤」 기록을 읽어 드러낸다(읽기 전용 · --fix 무관).
+/// 판독 불가·부재 = 아무것도 얹지 않는다(이 기록이 없던 옛 마커와 같다 · 종전 판정 그대로).
+fn preflight_retry_note(marker: &Value, pack_dir: &std::path::Path) -> Option<(String, String)> {
+    let r = marker.get("preflight_retry")?;
+    let n = r.get("n").and_then(|v| v.as_i64());
+    let cap = r.get("cap").and_then(|v| v.as_i64()).unwrap_or(3);
+    let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+    let times = n.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+    // 끝까지 돌고 파일 하나를 못 고친 점검도 같은 칸에 적힌다(javis_bootstrap `_preflight_retry_reason`) — 훅은 빠지지 않았다.
+    let left = match reason {
+        "C16" if r["bom"] == true => Some("schedule.json과 agents.json 등 설정 파일"),
+        "C16" => Some("schedule.json"),
+        "bom" => Some("agents.json 등 설정 파일"),
+        _ => None,
+    };
+    let detail = match left {
+        Some(file) => format!("앞 부트의 preflight 는 끝까지 돌았고 {file} 고치기만 남았다({times}/{cap}회 · {reason}) — 그때 다른 프로그램이 쓰고 있었을 수 있다"),
+        None => format!(
+            "앞 부트의 preflight 가 중간에 멈췄다({times}/{cap}회 · {reason}) — 각성 밖 훅(reflect-scan·commit-memory-nudge·pack-guard 등)이 \
+             빠졌을 수 있다"
+        ),
+    };
+    let manual = format!("python3 \"{}\" --fix", pack_dir.join("bin").join("javis_preflight.py").display());
+    let action = match n {
+        Some(v) if v >= cap => format!("자동 다시 돌기 상한에 닿았다 — 손으로 {manual}"),
+        _ => format!("다음 부트가 preflight 를 저절로 다시 돈다 · 지금 채우려면 {manual}"),
+    };
+    Some((detail, action))
+}
+
+fn with_preflight_retry_note(item: DiagItem, state_base: &std::path::Path, pack_dir: &std::path::Path) -> DiagItem {
+    let marker = match std::fs::read_to_string(state_base.join(".master-bootstrapped"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(cys::strip_utf8_bom(&raw)).ok())
+    {
+        Some(v) => v,
+        None => return item,
+    };
+    let Some((detail, action)) = preflight_retry_note(&marker, pack_dir) else { return item };
+    DiagItem {
+        name: item.name,
+        status: diag_status_max(item.status, DiagStatus::Warn),
+        detail: format!("{detail} · {}", item.detail),
+        action: if item.action.is_empty() { action } else { format!("{action} · {}", item.action) },
+    }
 }
 
 /// ★U4-B2④ 실소비 config 폴더의 각성 훅 상태(판독 전용 — 이 경로는 아무 것도 쓰지 않는다).
@@ -11945,6 +12315,61 @@ const RUNTIME_MANIFEST_BASENAME: &str = "runtime-manifest.json";
 /// 등급: Ok(무결) · Warn(봉인 탑재 버전인데 매니페스트가 없다 = 감지축 소실) ·
 ///       Fail(확증된 파손) · Skip(대상 없음·구버전·판정 불가). 읽기 전용 — `--fix` 무관.
 fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
+    diag_runtime_seal_capped(ctx, doctor_seal_cap(std::env::var(ENV_DOCTOR_SEAL_CAP).ok().as_deref()))
+}
+
+/// 봉인 대조(동봉 런타임 전수 해시)의 상한(초)을 부르는 쪽이 정하는 env — 상담소 daily(`javis_counsel.py` probe_doctor)가
+/// 자기 상한에서 나머지 항목 몫을 뺀 값을 싣는다. 1~3600 밖·숫자 아님 = 기본값.
+const ENV_DOCTOR_SEAL_CAP: &str = "CYS_DOCTOR_SEAL_CAP_SEC";
+/// 사람이 직접 부른 `cys doctor` 의 봉인 대조 상한 기본값(초).
+const DOCTOR_SEAL_CAP_DEFAULT_S: u64 = 240;
+
+fn doctor_seal_cap(env: Option<&str>) -> std::time::Duration {
+    let v = env.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=3600).contains(n));
+    std::time::Duration::from_secs(v.unwrap_or(DOCTOR_SEAL_CAP_DEFAULT_S))
+}
+
+/// 자식을 상한 안에서만 기다린다 — 끝나면 `Ok(Some(출력))` · 넘기면 자식을 끝내고 `Ok(None)` · 못 띄우면 `Err`.
+/// 출력은 읽기 실에서 비운다(파이프가 차서 자식이 멈추면 시간 초과로 오인된다). 넘긴 뒤에는 읽기 실을 기다리지 않는다
+/// (파이프를 물려받은 손자가 있으면 거기서 다시 상한 없이 멈춘다).
+fn output_capped(mut cmd: std::process::Command, cap: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut b);
+            }
+            b
+        })
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Some(std::process::Output {
+                    status,
+                    stdout: out.join().unwrap_or_default(),
+                    stderr: err.join().unwrap_or_default(),
+                }))
+            }
+            Ok(None) if t0.elapsed() < cap => std::thread::sleep(std::time::Duration::from_millis(20)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return other.map(|_| None);
+            }
+        }
+    }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-close-1222 · T-D): 대조에 상한이 없어, 파일 하나를 열 때마다 백신이 붙잡는 윈 기기에서는 이 한 항목이
+/// doctor 전체를 상담소 상한(240초) 밖으로 끌고 갔고 나머지 항목까지 daily 에서 통째로 빠졌다. 상한을 넘기면 이 항목만
+/// 「판정 불가」(SKIP — 통과가 아니다)로 두고 나머지는 그대로 낸다.
+fn diag_runtime_seal_capped(ctx: &DoctorCtx, cap: std::time::Duration) -> DiagItem {
     let name = "runtime-seal";
     let skip = |detail: String| DiagItem {
         name,
@@ -12005,7 +12430,7 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
                 RUNTIME_SEAL_SINCE,
                 root.display()
             ),
-            action: RUNTIME_SEAL_RECOVERY.into(),
+            action: runtime_seal_recovery(cfg!(windows)).into(),
         };
     };
 
@@ -12034,8 +12459,8 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
     let mut last_err = String::new();
     let mut spawned = None;
     for py in &pys {
-        match cys::python_command(py)
-            .arg(&tool)
+        let mut cmd = cys::python_command(py);
+        cmd.arg(&tool)
             .arg("verify")
             .arg("--root")
             .arg(root)
@@ -12043,12 +12468,19 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
             .arg(manifest)
             .arg("--json")
             .arg("--max-list")
-            .arg("3")
-            .output()
-        {
-            Ok(o) => {
+            .arg("3");
+        match output_capped(cmd, cap) {
+            Ok(Some(o)) => {
                 spawned = Some(o);
                 break;
+            }
+            // 느린 기기다 — 다음 후보 파이썬으로 다시 재지 않는다(상한이 두 배가 된다).
+            Ok(None) => {
+                return skip(format!(
+                    "봉인 대조가 {}초 안에 끝나지 않아 멈췄다 — 판정 불가(통과가 아니다) · 트리: {}",
+                    cap.as_secs(),
+                    root.display()
+                ))
             }
             Err(e) => last_err = format!("{}: {e}", py.to_string_lossy()),
         }
@@ -12108,7 +12540,7 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
                     if sample.is_empty() { "(목록 없음)".into() } else { sample.join(", ") },
                     npm_note
                 ),
-                action: RUNTIME_SEAL_RECOVERY.into(),
+                action: runtime_seal_recovery(cfg!(windows)).into(),
             }
         }
         // exit 2(판정 불가) 및 그 밖의 코드·시그널 종료 — 통과로 적지 않는다.
@@ -12121,11 +12553,23 @@ fn diag_runtime_seal(ctx: &DoctorCtx) -> DiagItem {
 }
 
 /// 봉인 파손·부재 시의 복구 처방. preflight C80 의 문안과 같은 계약이다 — 부분 삭제를 권하지
-/// 않는다(무엇인지 모르는 파일을 지우는 자동화가 더 위험하고, 설치기가 통째로 교체하면 오염
-/// 파일이 함께 사라져 봉인이 자연 복원된다).
-const RUNTIME_SEAL_RECOVERY: &str = "복구는 v0.14.30 이상으로 재설치 — 설치기가 .app(또는 설치 \
-폴더)을 통째로 교체하므로 오염 파일이 함께 사라지고 봉인이 자연 복원된다(부분 삭제 불요·권장하지 \
-않음). 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라";
+/// 않는다(무엇인지 모르는 파일을 지우는 자동화가 더 위험하다).
+///
+/// ★OS 마다 다르다(1.1.24): 맥은 설치기가 `.app` 을 통째로 교체하지만, 윈 설치기는 `runtime\` 을 비우지 않고 파일 단위로 덮어 펼친다
+/// (`src-tauri/nsis-hooks.nsh` POSTINSTALL) — 더해진 파일은 다시 설치해도 남는다. 통째로 지우는 것은 제거 프로그램뿐이다(같은 파일 PREUNINSTALL ·
+/// 사용자 자료는 두고 데몬은 끈다). 종전 문구는 윈에서도 「통째로 교체」 라고 했다.
+fn runtime_seal_recovery(windows: bool) -> &'static str {
+    if windows {
+        "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 윈도우 설치기는 파일을 덮어쓰기만 하므로, 바뀌거나 빠진 파일은 \
+돌아오지만 더해진 파일은 남는다. 더해진 파일까지 없애려면 Windows 설정 → 앱에서 cysr 을 제거한 뒤 다시 설치하라(떠 있는 좌석이 \
+모두 끝나고 동봉 파이썬·node 에 직접 깐 패키지도 지워진다 · 작업 자료는 남는다). 단 pip 로 깐 파이썬 꾸러미는 지울 필요 없이 \
+`javis_preflight.py --fix` 가 사용자 폴더로 옮긴다. 부분 삭제는 권장하지 않음. \
+전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라"
+    } else {
+        "복구는 지금 쓰는 판의 설치 파일로 다시 설치 — 설치기가 앱을 통째로 교체하므로 오염 파일이 함께 사라지고 \
+봉인이 자연 복원된다(부분 삭제 불요·권장하지 않음). 전역 npm 설치가 원인이면 그 패키지를 앱 밖 prefix 로 다시 설치하라"
+    }
+}
 
 /// ★F10: `hooks/` 행 → doctor 상세 조각. 센 행(drift · drift+behind · missing · unreadable)은 이름과 세 해시(디스크·매니페스트·vendor 앞 8자)로,
 /// 안 센 행(behind · extra)은 이름만. 고친 훅(drift 계열)이 있으면 C3 안내 문장을 한 번 붙인다.
@@ -12336,6 +12780,16 @@ fn run_doctor_diagnostics(ctx: &DoctorCtx, fix: bool) -> Vec<DiagItem> {
     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ②): 윈 전용 행 — 맥·리눅스 요약 수(판정 못 함 포함)는 바뀌지 않는다.
     #[cfg(windows)]
     items.push(diag_daemon_integrity(ctx));
+    // ★1.1.25(codex 1R ⑦) 맥 — 등록 파일에 직접 넣은 설정 가운데 못 옮긴 것이 남았을 때만 한 줄(없으면 요약 수는 그대로).
+    #[cfg(target_os = "macos")]
+    if let Some(at) = cys::launchd::unmoved_originals(&ctx.state_base.join(cys::launchd::KEPT_DIR)).first() {
+        items.push(DiagItem {
+            name: "launchd-kept",
+            status: DiagStatus::Warn,
+            detail: format!("데몬 등록 파일에 직접 넣은 설정 가운데 새 파일로 옮기지 못한 것이 있습니다 — 원본: {}", at.display()),
+            action: "원본을 보고 필요한 설정을 ~/Library/LaunchAgents/com.cysjavis.cysd.plist 에 다시 넣은 뒤 원본을 지우면 이 줄이 사라집니다".into(),
+        });
+    }
     items
 }
 
@@ -15218,8 +15672,8 @@ fn boot_seat_cwd(role: &str, cwd: &Option<String>) -> Option<String> {
 macro_rules! bundle_npm_recovery {
     () => {
         "이미 번들 안 npm 으로 설치해 앱 봉인이 깨졌다면 그 패키지를 번들 밖으로 옮긴 뒤 앱을 \
-재설치하십시오 — 설치기가 앱을 통째로 교체하므로 봉인이 자연 복원됩니다(부분 삭제는 권장하지 \
-않습니다 · 진단은 `cys doctor`)"
+재설치하십시오 — 맥은 설치기가 앱을 통째로 교체해 봉인이 자연 복원되고, 윈도우는 덮어쓰기만 하므로 \
+옮기지 않은 파일은 남습니다(부분 삭제는 권장하지 않습니다 · 진단은 `cys doctor`)"
     };
 }
 
@@ -16582,7 +17036,7 @@ fn trust_focus_confirm(
         || {
             request(
                 "surface.send_key",
-                json!({"surface_id": sid, "key": "Down", "authoritative": true}),
+                with_answer_token(json!({"surface_id": sid, "key": "Down", "authoritative": true})),
             )
             .map(|_| ())
         },
@@ -16672,11 +17126,14 @@ fn load_agent_spec(agent: &str) -> Result<Value, String> {
     let agents_path = cys::pack::pack_dir().join("agents.json");
     // agents.json 은 user 소유(★W-B) — 손상돼도 치유가 자동 복구하지 않으므로 부재/파싱 실패를
     // 구분해 복구 경로를 정확히 안내한다(부재→init-pack 시드 / 손상→take-new 또는 삭제 후 재시드).
-    let raw = std::fs::read_to_string(&agents_path).map_err(|_| {
-        format!(
-            "agents.json not found at {} — run `cys init-pack` first",
-            agents_path.display()
-        )
+    // 있는데 못 읽는 것(권한 · 열린 파일 한도 · 글자 아님)은 부재가 아니다 — 다시 깔아도 안 낫는다. 까닭을 그대로 말한다.
+    let raw = std::fs::read_to_string(&agents_path).map_err(|e| {
+        let at = agents_path.display();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("agents.json not found at {at} — run `cys init-pack` first")
+        } else {
+            format!("agents.json 을 읽지 못했습니다({e}) — {at} 의 권한과 내용을 확인한 뒤 다시 해 주세요")
+        }
     })?;
     let agents: Value = serde_json::from_str(&raw).map_err(|e| {
         format!(
@@ -17134,6 +17591,202 @@ fn launch_failure_streak(prev: u32, confirmed_now: bool) -> u32 {
     }
 }
 
+/// ★(B1 ② · F5) Return 전 기동 줄 판정 셋.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchLineVerdict {
+    /// 커서 왼쪽이 보낸 줄 전체로 끝난다 → Return.
+    Intact,
+    /// 보낸 줄의 꼬리조차 아직 없다(셸이 아직 안 그림 · 시작 파일 도는 중) → 지우지 않고 기다린다.
+    Absent,
+    /// 꼬리는 맞는데 전체가 아니다(앞 글자 빠짐 · 끼어듦) → 지우고 1회 다시.
+    Mangled,
+}
+
+/// 순수 — 화면에서 읽은 글이 `sent` 로 글자 그대로 끝나는가. `pads`(데몬이 알린 줄 끝 채움 칸 자리)의 빈칸만 있어도 없어도 된다
+/// (TICKET=cysr-1124-bootcso-1224 · 윈 12-24 좌석 73 「교역자 실_2」 — `cys::terminal_screen::wrapped_text_with_pads`).
+fn ends_with_line(seen: &[char], sent: &[char], pads: &[usize]) -> bool {
+    let mut at = vec![seen.len()]; // 여기까지 맞은 화면 자리들(채움 칸을 센 길 · 넘긴 길)
+    for c in sent.iter().rev() {
+        let skipped: Vec<usize> = at.iter().filter(|&&i| i > 0 && pads.contains(&(i - 1))).map(|i| i - 1).collect();
+        at.extend(skipped);
+        at.retain(|&i| i > 0 && seen[i - 1] == *c);
+        at.iter_mut().for_each(|i| *i -= 1);
+        at.sort_unstable();
+        at.dedup();
+    }
+    !at.is_empty()
+}
+
+/// ★(B1 ② · F5) 순수 — 커서 왼쪽 글자(`cursor_left` · 데몬)와 보낸 줄로 셋을 가른다. 꼬리 = 보낸 줄의 마지막 16자.
+fn launch_line_verdict(cursor_left: &str, launch_line: &str) -> LaunchLineVerdict {
+    launch_line_verdict_observed(cursor_left, launch_line, false, &[])
+}
+
+/// ★(codex 1R MAJOR 1) 위 + 데몬 잘림 표지(`cursor_left_clipped`). 잘린 관측(논리 줄 앞이 그리드 밖)에서 보낸 줄 전체가 안 보이면
+/// 훼손이 아니라 **아직 모름 = 아직 없음 쪽**(지우지 않고 기다리다 상한 뒤 종전대로 Return). 잘림이어도 전체가 보이면 온전.
+fn launch_line_verdict_observed(cursor_left: &str, launch_line: &str, clipped: bool, pads: &[usize]) -> LaunchLineVerdict {
+    let left: Vec<char> = cursor_left.trim_end().chars().collect();
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    if ends_with_line(&left, &line, pads) {
+        return LaunchLineVerdict::Intact;
+    }
+    if clipped {
+        return LaunchLineVerdict::Absent;
+    }
+    if ends_with_line(&left, &line[line.len().saturating_sub(16)..], pads) {
+        LaunchLineVerdict::Mangled
+    } else {
+        LaunchLineVerdict::Absent
+    }
+}
+
+/// 데몬의 `surface.read_text` 응답으로 가른다. None = 커서 왼쪽 칸이 없는 옛 데몬(종전대로 Return) · 그 밖의 칸이 없으면 종전 판정.
+fn launch_line_verdict_of(r: &Value, launch_line: &str) -> Option<LaunchLineVerdict> {
+    let pads: Vec<usize> = r["cursor_left_pads"].as_array().into_iter().flatten().filter_map(|p| p.as_u64()).map(|p| p as usize).collect();
+    Some(launch_line_verdict_observed(r["cursor_left"].as_str()?, launch_line, r["cursor_left_clipped"].as_bool().unwrap_or(false), &pads))
+}
+
+/// ★(B1 ② · F5) 「아직 없음」 을 기다리는 상한(밀리초) — 넘으면 오늘처럼 Return(맥 tty 에 쌓였다 늦게 그려지는 줄을 오늘보다 나쁘게 만들지 않는다).
+const LAUNCH_LINE_ABSENT_BUDGET_MS: u64 = if cfg!(windows) { 15_000 } else { 10_000 };
+
+/// ★(B1 ② · F5) Return 전 기동 줄 대조(IO). Ok = Return 을 쳐도 된다(온전 · 상한 · 판정 재료 없음) · Err = `launch_line_unverified`(줄은 지웠다).
+/// 에이전트 메타가 있는 좌석(좌석 안 복원 · node-recover)은 본문이 Return 까지 묶여 화면에 없으므로 대조하지 않는다(Return 뒤 ②′ 가 맡는다).
+fn verify_launch_line_before_return(sid: u64, launch_line: &str) -> Result<(), String> {
+    if surface_entry(sid).is_ok_and(|e| e["agent"].as_str().is_some_and(|a| !a.is_empty())) {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(LAUNCH_LINE_ABSENT_BUDGET_MS);
+    let mut retyped = false;
+    loop {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return Ok(()) };
+        let Some(verdict) = launch_line_verdict_of(&r, launch_line) else { return Ok(()) }; // 옛 데몬 = 종전
+        match verdict {
+            LaunchLineVerdict::Intact => return Ok(()),
+            LaunchLineVerdict::Absent => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "[launch-agent] {} 기동 줄이 {}ms 안에 화면에 안 그려졌다 — 종전대로 Return",
+                        surface_ref(sid),
+                        LAUNCH_LINE_ABSENT_BUDGET_MS
+                    );
+                    return Ok(());
+                }
+            }
+            LaunchLineVerdict::Mangled => {
+                // 줄 지움 + 되읽기(298 재검 N3·N4) — 망가진 줄을 입력줄에 남기지 않는다(유닉스 `LAUDE_CONFIG_DIR=… claude` 는 사람 Enter
+                //   한 번으로 기본 계정 claude 를 띄운다). 윈에서도 Escape 단독은 쓰지 않는다(PSReadLine Emacs 모드 = Meta 접두가 되어 다음
+                //   글자를 먹는다): C-u → 되읽어 남았으면 Escape → 되읽기. 끝내 못 지우면 다시 치지 않고 끝낸다(Return 0).
+                if !clear_launch_line(sid, launch_line) {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 훼손된 기동 줄을 지우지 못했다(C-u·Escape 뒤에도 남음) — Return 0 · 기동 0 · \
+                         그 좌석 입력줄을 사람이 비우기 전에는 Enter 금지"
+                    ));
+                }
+                if retyped {
+                    return Err(format!(
+                        "launch_line_unverified: surface:{sid} 기동 줄이 두 번 다 온전히 들어가지 않았다(줄은 지웠다 · Return 0 · 기동 0) — \
+                         같은 대화로 다시 띄우면 된다(새 대화로 내리지 않는다)"
+                    ));
+                }
+                retyped = true;
+                eprintln!("[launch-agent] {} 기동 줄이 훼손돼 들어갔다 — 지우고 같은 줄을 1회 다시 친다", surface_ref(sid));
+                authoritative_paste_settled(
+                    |p| request("surface.send_text", p),
+                    json!({"surface_id": sid, "text": launch_line, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+                )
+                .map_err(tag_launch_write)?;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+}
+
+/// ★(B1 ② · 298 재검 N3·N4) 순수 — 줄 지움 뒤 커서 왼쪽에 보낸 줄의 흔적(꼬리 16자 · 앞 8자 · 앞 1자 뺀 8자)이 남았는가.
+fn launch_line_residue(cursor_left: &str, launch_line: &str) -> bool {
+    let left = cursor_left.trim_end();
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let piece = |from: usize, n: usize| -> String { line.iter().skip(from).take(n).collect() };
+    let tail = piece(line.len().saturating_sub(16), 16);
+    [tail, piece(0, 8), piece(1, 8)].iter().any(|p| !p.is_empty() && left.contains(p.as_str()))
+}
+
+/// ★(N3·N4) IO — 입력줄 지우기: C-u → 되읽기 → 남았으면 Escape → 되읽기. 참 = 빈 입력줄을 **실제로 봤다** · 거짓 = 끝내 남음 또는 확인 못 함.
+fn clear_launch_line(sid: u64, launch_line: &str) -> bool {
+    clear_launch_line_with(
+        |key| {
+            request("surface.send_key", json!({"surface_id": sid, "key": key, "authoritative": true})).map(|_| ())?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        },
+        || {
+            request("surface.read_text", json!({"surface_id": sid}))
+                .ok()
+                .and_then(|r| r["cursor_left"].as_str().map(String::from))
+        },
+        launch_line,
+    )
+}
+
+/// ★(codex 1R MAJOR 2) 줄 지움 판정(키 보내기·되읽기를 주입) — 키가 거부됐거나 되읽기가 실패한 회차는 **성공으로 세지 않는다**
+/// (종전: 키 오류를 버리고 되읽기 실패를 참으로 쳐 지워지지 않은 줄 위에 다시 쳤다). 참 = 수락된 키 뒤 되읽기에서 흔적 없는 줄을 봤다.
+fn clear_launch_line_with(
+    mut send_key: impl FnMut(&str) -> Result<(), String>,
+    mut left_now: impl FnMut() -> Option<String>,
+    launch_line: &str,
+) -> bool {
+    for key in ["C-u", "Escape"] {
+        if send_key(key).is_err() {
+            continue; // 거부된 키 = 지운 것이 아니다(다음 키로)
+        }
+        if left_now().is_some_and(|l| !launch_line_residue(&l, launch_line)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// ★(B1 ②) 잘린 기동 줄을 다시 치는 상한(같은 좌석 · 같은 줄).
+const LAUNCH_RETYPE_MAX: u32 = 1;
+/// ★(B1 ②) 앞에서 빠졌다고 볼 글자 수 상한 — 실물 = 1자(「laude」). 더 많이 빠진 줄은 다른 이름일 수 있어 다시 치지 않는다.
+const LAUNCH_MANGLE_MAX_DROP: usize = 3;
+/// ★(B1 ①) 셸 프롬프트 정착 대기 상한(밀리초) · 폴링 간격.
+const SHELL_SETTLE_BUDGET_MS: u64 = if cfg!(windows) { 10_000 } else { 5_000 };
+const SHELL_SETTLE_TICK_MS: u64 = 250;
+
+/// ★(B1 ②) 순수 — 화면의 마지막 기동 에코가 **보낸 줄의 앞 1~[`LAUNCH_MANGLE_MAX_DROP`]자가 빠진 꼴**인가.
+/// 온전한 에코(앞 16자)가 화면 어디에든 있으면 거짓(잘림이 아니다) · 잘린 꼴의 앞 16자가 줄바꿈을 무시하고 나오면 참.
+/// 셸 오류(명령 없음)와 함께 쓰인다 — 잘린 이름은 셸이 모르는 이름이라 아무것도 실행되지 않았다.
+fn launch_echo_mangled(screen: &str, launch_line: &str) -> bool {
+    let line: Vec<char> = launch_line.trim().chars().collect();
+    let joined: String = screen.chars().filter(|&c| c != '\n').collect();
+    let has = |from: usize| {
+        let probe: String = line.iter().skip(from).take(16).collect();
+        probe.chars().count() == 16 && joined.contains(&probe)
+    };
+    if line.len() < 16 + LAUNCH_MANGLE_MAX_DROP || has(0) {
+        return false;
+    }
+    (1..=LAUNCH_MANGLE_MAX_DROP).any(has)
+}
+
+/// ★(B1 ①) 셸 프롬프트가 보이고 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 [`SHELL_SETTLE_BUDGET_MS`]).
+/// 판정 = [`screen_tail_is_shell_prompt_on`](끝문자 규칙 · 윈 `PS …>`) ∧ 직전 틱과 같은 화면. 화면을 못 읽거나 상한이면 그대로 돌아간다
+/// (종전 동작 = 즉시 침 · 잘린 줄은 ②가 다시 친다).
+fn wait_shell_prompt_settled(sid: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(SHELL_SETTLE_BUDGET_MS);
+    let mut prev: Option<String> = None;
+    while std::time::Instant::now() < deadline {
+        let Ok(r) = request("surface.read_text", json!({"surface_id": sid})) else { return };
+        let text = r["text"].as_str().unwrap_or("").to_string();
+        if screen_tail_is_shell_prompt_on(&text, cfg!(windows)) && prev.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        prev = Some(text);
+        std::thread::sleep(std::time::Duration::from_millis(SHELL_SETTLE_TICK_MS));
+    }
+    eprintln!("[launch-agent] {} 셸 프롬프트 정착 미관측({}ms) — 종전대로 기동 줄을 친다", surface_ref(sid), SHELL_SETTLE_BUDGET_MS);
+}
+
 /// (T2) 화면에서 기동 명령 에코(보낸 줄의 앞 16자)가 **마지막으로** 나온 줄의 다음 줄부터 — 없으면 화면 전체.
 /// 에코 위 = 기동 이전 화면(재사용 좌석의 옛 TUI 잔상). 에코가 화면 밖으로 밀렸으면 잔상도 함께 밀렸다.
 /// 탐색은 **줄바꿈을 무시**한다(agy 3R #2): 긴 프롬프트 뒤 에코가 그리드 폭에서 접히면 16자가 두 행에 걸친다.
@@ -17313,6 +17966,13 @@ fn with_codex_seat_tool_vars_from(
     (s, skipped)
 }
 
+/// 폴더를 고를 때와 실제 재개 인자를 붙일 때 같은 계정·같은 cwd 표기를 쓴다.
+fn claude_project_dir(config_dir: Option<&str>, cwd: &str) -> String {
+    let cfg = config_dir.map(String::from).unwrap_or_else(cys::resolve_claude_config_dir);
+    let comp = cys::claude_project_component(cwd);
+    format!("{cfg}/projects/{comp}")
+}
+
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
 /// `<config_dir>/projects/<munge cwd>/<id>.jsonl`이 실재할 때만 부착하고, 미실재면 None을 반환해
 /// resume 자체를 생략한다(--continue 대체 금지 — 다른 대화 오염 방지). placeholder 없는 arg·
@@ -17372,11 +18032,7 @@ fn resolve_resume_suffix(
         let Some(id) = session_id else {
             return None; // 위에서 부재를 걸렀다 — 도달 불가(타입상 분기만 남긴다).
         };
-        let cfg = config_dir
-            .map(String::from)
-            .unwrap_or_else(cys::resolve_claude_config_dir);
-        let comp = cys::claude_project_component(cwd.unwrap_or(""));
-        let jsonl = format!("{cfg}/projects/{comp}/{id}.jsonl");
+        let jsonl = format!("{}/{id}.jsonl", claude_project_dir(config_dir, cwd.unwrap_or("")));
         if !std::path::Path::new(&jsonl).exists() {
             eprintln!(
                 "[launch-agent] resume 생략: 세션 파일 미실재 ({jsonl}) — `{arg}` 를 붙이지 않고 새 세션으로 \
@@ -17447,6 +18103,35 @@ fn apply_resume_suffix(cmd: &mut String, resolved: Option<&str>) -> bool {
     !suffix.trim().is_empty()
 }
 
+/// 재기동 줄의 자동 승인 인자를 그 대화의 방식으로 바꾼다 — 어댑터 cmd 가 늘 `--dangerously-skip-permissions` 라, 사용자가 수동 승인으로 둔
+/// 좌석이 앱·데몬 재시작 뒤 자동 승인으로 떴다(권한 상승 · TICKET=guard-kill-1223). **줄이기만 한다**: 인자가 없으면(사용자가 어댑터를
+/// 바꾼 경우) 손대지 않고, 방식을 알 길이 없으면 종전 그대로다. `noted` = 대화 번호로 좌석 기록의 값을 묻는 길(인자가 있을 때만 부른다).
+fn apply_resumed_permission_mode(
+    cmd: &mut String,
+    session_id: Option<&str>,
+    config_dir: Option<&str>,
+    cwd: Option<&str>,
+    noted: impl FnOnce(&str) -> Option<String>,
+) {
+    const BYPASS: &str = "--dangerously-skip-permissions";
+    let Some(id) = session_id.filter(|_| cmd.split(' ').any(|t| t == BYPASS)) else { return };
+    let cfg = config_dir.map(String::from).unwrap_or_else(cys::resolve_claude_config_dir);
+    let comp = cys::claude_project_component(cwd.unwrap_or(""));
+    let jsonl = std::path::PathBuf::from(format!("{cfg}/projects/{comp}/{id}.jsonl"));
+    let mode = cys::permission_mode::of_conversation(&jsonl, noted(id).as_deref());
+    let Some(mode) = mode.filter(|m| *m != cys::permission_mode::BYPASS) else { return };
+    // 원래 줄에 자동 승인 인자가 있던 좌석이다 — 되살아난 뒤 사용자가 Shift+Tab 으로 거기 돌아갈 길은 남긴다(TICKET=cysr-1125-permfix-1224).
+    let allow = cys::permission_mode::can_allow_bypass(&jsonl, std::path::Path::new(&cfg));
+    let kept = if allow { format!("{} --permission-mode {mode}", cys::permission_mode::ALLOW_BYPASS_ARG) } else { format!("--permission-mode {mode}") };
+    *cmd = cmd.split(' ').map(|t| if t == BYPASS { kept.as_str() } else { t }).collect::<Vec<_>>().join(" ");
+    eprintln!("[launch-agent] 승인 방식 유지: 이 대화는 `{mode}` 로 쓰던 것이라 자동 승인 인자를 붙이지 않는다");
+}
+
+/// 데몬이 좌석 기록에 적어 둔 그 대화의 승인 방식. 옛 데몬(칸 없음)·조회 실패 = `None`.
+fn noted_permission_mode(session_id: &str) -> Option<String> {
+    request("system.topology", json!({})).ok()?["permission_modes"][session_id].as_str().map(String::from)
+}
+
 /// ★(0.14.31 · F-1) 기동 디렉티브 선택의 **단일 함수** — 근거는 의도(`resume` 요청)가 아니라 사실
 /// (`effective_resume` = 접미가 실제로 붙었는가)이다.
 ///
@@ -17493,6 +18178,15 @@ fn apply_config_dir_override(
         if k == "CLAUDE_CONFIG_DIR" {
             *v = cfg.to_string();
         }
+    }
+}
+
+/// 윈도우는 기동 줄이 아니라 surface.create 의 환경이 실제 셸 계정을 정한다.
+fn windows_restore_account_env(pairs: &mut Vec<(String, String)>, config_dir: Option<&str>, pinned: bool) {
+    apply_config_dir_override(pairs, true, config_dir);
+    if config_dir.is_none() && pinned {
+        // 기록 없는 옛 좌석은 데몬이 넣는 기본값을 호출자 기본값으로 덮지 않는다. 부서 팩의 명시값은 보존한다.
+        pairs.retain(|(k, v)| k != "CLAUDE_CONFIG_DIR" || v != "${CYS_ACCOUNT_DIR:-$HOME/.cys/claude}");
     }
 }
 
@@ -17998,7 +18692,7 @@ fn resume_guard_yields_to_followup(directive: String, effective_resume: bool, fo
 
 /// ★D25·D24ⓒ(1.1.8 · master 결정 [master#7f82e8c4] · [master#99924a73]) claude 좌석이면 기동 설정을 파일로 쓰고
 /// `--settings <파일>` 를 cmd 끝에 붙인다. 내용 = `cys::claude_seat_settings`(빈 객체면 붙이지 않음 = 종전 바이트).
-/// 파일 쓰기 실패 = 붙이지 않고 경고 1줄(기동은 막지 않는다 · 기동 뒤 rc 감시가 남는다).
+/// 파일을 어디에도 못 쓰면 = 붙이지 않고 경고 1줄(기동은 막지 않는다 · 기동 뒤 rc 감시가 남는다) — [`write_seat_settings`].
 fn apply_seat_settings_arg(cmd: &mut String, role: &str, agent: &str) {
     if !cys::is_claude_seat(agent, extract_bin(cmd, agent)) || cys::cmd_has_settings_flag(cmd) {
         return;
@@ -18009,21 +18703,87 @@ fn apply_seat_settings_arg(cmd: &mut String, role: &str, agent: &str) {
         &cys::seat_policy_permissions_allow(),
         &cys::rc_allowed_roles(),
         cys::rc_master_autostart(),
+        cys::seat_cross_session_refuse(),
     );
     if settings.as_object().is_some_and(|o| o.is_empty()) {
         return;
     }
+    match write_seat_settings(role, &settings) {
+        Ok(path) => cmd.push_str(&cys::seat_settings_arg(&path, cfg!(windows))),
+        Err(warning) => eprintln!("{warning}"),
+    }
+}
+
+/// 좌석 기동 설정을 파일로 쓰고 그 경로를 돌려준다. 첫 자리 = `~/.cys/seat-settings` · 거기에 못 쓰면 데몬 상태 폴더(데몬이 지금 로그를 쓰는
+/// 곳)에 쓴다 — 폴더 하나의 권한 때문에 워커가 다른 세션의 메시지 막기 없이 뜨지 않게(1.1.24). 둘 다 안 되면 `Err` = 무엇이 안 걸렸는지 적은 경고.
+fn write_seat_settings(role: &str, settings: &Value) -> Result<std::path::PathBuf, String> {
     // ★TICKET=cysr-1118-seat ④(codex 1R): 경로 = 역할 + 내용 해시 — 같은 HOME 의 본부 master(RC 켬)와 부서 master(끄기 두 키)가 한 파일을
     //   번갈아 덮으면 claude 가 읽기 전에 남의 설정을 집을 수 있다(boot 락은 소켓별). 내용이 다르면 파일도 다르다 = 덮어쓰기 경합 0.
-    let path = cys::seat_settings_path(&cys::seat_settings_stem(role, &settings));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| cys::atomic_write_json(&path, &settings));
-    match written {
-        Ok(()) => cmd.push_str(&cys::seat_settings_arg(&path, cfg!(windows))),
-        Err(e) => eprintln!("[launch-agent] 좌석 기동 설정 파일 쓰기 실패({}: {e}) — --settings 없이 기동(RC 감시는 유지)", path.display()),
+    let first = cys::seat_settings_path(&cys::seat_settings_stem(role, settings));
+    let second = cys::daemon_state_dir(&cys::socket_path()).join("seat-settings").join(first.file_name().unwrap_or_default());
+    let mut failed = Vec::new();
+    for path in [first, second] {
+        match cys::atomic_write_json(&path, settings) {
+            Ok(()) => return Ok(path),
+            Err(e) => failed.push(format!("{}: {e}", path.display())),
+        }
     }
+    let mut lost = String::new();
+    if settings.get(cys::CLAUDE_CROSS_SESSION_INBOUND).is_some() {
+        lost.push_str(" 다른 Claude 세션의 메시지 막기가 걸리지 않는다.");
+    }
+    if settings["disableRemoteControl"] == true {
+        lost.push_str(" Remote Control 은 기동 뒤 감시로만 끈다.");
+    } else if settings["remoteControlAtStartup"] == true {
+        lost.push_str(" Remote Control 이 저절로 켜지지 않는다.");
+    }
+    Err(format!(
+        "[launch-agent] ⚠ 좌석 기동 설정을 쓰지 못해 {role} 좌석이 설정 없이 뜬다({}).{lost} 폴더 권한과 남은 용량을 확인한 뒤 이 좌석을 다시 띄워라.",
+        failed.join(" · ")
+    ))
+}
+
+/// `new-surface --cmd` 로 띄우는 Claude 좌석은 [`apply_seat_settings_arg`] 를 지나지 않는다(순수). 준 명령은 바꾸지 않고, 막기가 필요한 역할이면
+/// 걸리지 않았다고 알린다. `--settings` 를 준 명령은 그 내용을 모르므로 말하지 않는다(launch-agent 가 그 인자를 존중하는 것과 같은 규칙).
+fn raw_cmd_seat_notice(role: Option<&str>, agent: Option<&str>, cmd: Option<&str>) -> Option<String> {
+    let (role, cmd) = (role?, cmd?);
+    let word = |w: &str| cys::is_claude_seat("", w.trim_matches(|c| matches!(c, '\'' | '"' | ';')));
+    let claude = cys::is_claude_seat(agent.unwrap_or(""), "") || cmd.split_whitespace().any(word);
+    if !claude || !cys::cross_session_inbound_refused_for(role) || cys::cmd_has_settings_flag(cmd) {
+        return None;
+    }
+    Some(format!(
+        "[new-surface] 이 {role} 좌석에는 다른 Claude 세션의 메시지 막기가 걸리지 않는다 — `--cmd` 로 준 명령은 그대로 띄운다. \
+         막으려면 `cysr launch-agent --role {role}` 로 띄우거나, 명령에 `--settings <\"crossSessionInbound\": \"refuse\" 가 든 파일>` 을 더하라."
+    ))
+}
+
+/// 떠 있는 Claude 의 설정은 띄울 때 한 번 정해진다 — 역할이 바뀌어 「다른 세션의 메시지를 막는 좌석인가」 가 달라지면 알린다(순수).
+/// `before` = 바뀌기 앞 역할(빈 글 = 역할 없이 연 창 = 설정도 없다).
+fn role_change_settings_notice(before: &str, after: &str) -> Option<String> {
+    let refused = |r: &str| !r.is_empty() && cys::cross_session_inbound_refused_for(r);
+    let state = match (refused(before), refused(after)) {
+        (false, true) => "걸리지 않은",
+        (true, false) => "걸린",
+        _ => return None,
+    };
+    Some(format!(
+        "[claim-role] 이 좌석의 Claude 는 띄울 때의 설정을 그대로 쓴다 — 다른 Claude 세션의 메시지 막기가 {state} 채다. \
+         새 역할({after})에 맞추려면 이 좌석을 다시 띄워라."
+    ))
+}
+
+/// 이 claim 을 부른 것이 그 좌석 안의 Claude 면 바뀌기 앞 역할, 아니면 `None`(설정이 굳은 Claude 가 없다 = 알릴 것도 없다).
+fn claude_seat_role_before_claim(sid: u64) -> Option<String> {
+    std::env::var_os("CLAUDECODE")?;
+    let own = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s))?;
+    let socket = cys::socket_path();
+    if own != sid || !socket.exists() || !cys::seat_cross_session_refuse() {
+        return None;
+    }
+    let r = request_on_timeout(&socket, "surface.list", json!({}), std::time::Duration::from_millis(BUDGET_TICK_MS * 4)).ok()?;
+    let seat = r["surfaces"].as_array()?.iter().find(|s| s["surface_id"].as_u64() == Some(sid))?;
+    Some(seat["role"].as_str().unwrap_or("").to_string())
 }
 
 /// ★D5(1.1.8 · 윈 결함 보고 D5) 부서 상태 읽기 전용 조회의 사전 판정(순수) — 이름 형식 · 레지스트리 상태.
@@ -18150,6 +18910,8 @@ fn boot_agent_on_surface(
             //   `apply_resume_suffix` 는 왼쪽이라 항상 실행된다(문자열 부착은 무조건 · 하위호환).
             effective_resume = apply_resume_suffix(&mut cmd, resolved.as_deref())
                 && resume_suffix_is_precise(agent, arg, session_id);
+            // 대화 파일이 사라져 새 대화로 뜨는 때에도 좌석 기록의 값은 지킨다 — 그래서 `effective_resume` 로 가르지 않는다.
+            apply_resumed_permission_mode(&mut cmd, session_id, config_dir, cwd, noted_permission_mode);
         }
     }
     // ★v116-seat N-4: effort 는 명령줄 인자가 아니라 좌석 env(CLAUDE_CODE_EFFORT_LEVEL)로 싣는다 —
@@ -18235,6 +18997,10 @@ fn boot_agent_on_surface(
         }
     }
     let (send, _send_env) = render_launch(&cmd, &env_pairs);
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ①) 셸이 입력 줄을 준비하기 전에 기동 줄을 치지 않는다 — 윈 12-17 08:24 좌석 13:
+    //   새 PowerShell 에 친 「claude …」 의 첫 글자가 빠져 「laude …」 로 실행됐다(잘 뜬 좌석에도 명령 다시 그려짐 흔적 = PSReadLine 초기화).
+    //   셸 프롬프트 모양 ∧ 화면이 한 틱 동안 그대로일 때까지 기다린다(상한 = 윈 10초 · 그 밖 5초 · 넘으면 종전대로 진행 — ②가 지킨다).
+    wait_shell_prompt_settled(sid);
     // ★(W2 · B4) **기동 send 직전 line_count 스냅샷** — readiness 판정의 시간 귀속 기준선.
     //
     // 종전 판정은 화면 **전체**를 봤다. claude 의 ready_marker 는 `❯`(agents.json)이고 그건
@@ -18250,6 +19016,8 @@ fn boot_agent_on_surface(
         .find(|s| s["surface_id"].as_u64() == Some(sid))
         .and_then(|s| s["line_count"].as_u64())
         .unwrap_or(0);
+    // ★(B1 ②′) 잘린 줄을 다시 친 뒤에는 델타 기준선을 그 시점으로 옮긴다(재기준) — 첫 스냅샷 자리·이름은 그대로(H-PRED-8 핀).
+    let mut since_line = since_line;
     // ★v116-seat X-4: `agent_launch` = 「이 본문은 좌석 에이전트의 기동 줄이다」 표지. node-recover·in-seat
     //   복원은 에이전트 메타가 남은 빈 셸에 이 줄을 친다 — 표지가 없으면 데몬 빈 셸 가드가 지시문으로 보고
     //   큐에 보류해(rc=1 · 좌석 복구 0) run_boot 이 reclaim(kill)으로 번진다. 데몬은 표지 + 첫 낱말 =
@@ -18262,7 +19030,7 @@ fn boot_agent_on_surface(
     if effective_resume {
         lease_commit_launch(role, agent, session_id, sid)?;
     }
-    authoritative_paste_settled(
+    let pasted = authoritative_paste_settled(
         |p| request("surface.send_text", p),
         // (1.1.8 병합: 우리 v116 표지를 한 줄 안·`authoritative` 앞에 둔다 — 원작자 소스 핀이 `"authoritative": true})` 줄을 센다.)
         json!({"surface_id": sid, "text": send, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
@@ -18270,6 +19038,21 @@ fn boot_agent_on_surface(
     .map_err(tag_launch_write)?;
     // ★seatkeep-t1(codex 6R · 독립 재검 m10): 기동 명령 글이 **받아들여진 뒤**부터의 오류 = 결과 불명(거절 = 0바이트 = 기동 전) · 접미 없음 = 새 대화.
     lease_note_launch(sid, effective_resume);
+    if !effective_resume {
+        lease_note_fresh_launch(sid); // ★(316 D-1) 원래 대화 없이 친 기동 — 복원 회차의 「시도」 증거 줄 재료(Return 전 되돌림과 가르려고 따로)
+    }
+    // ★(TICKET=cysr-1124-win-resume-1217 · B1 ② · 298 VERIFY F5) Return 전에 커서 왼쪽 글자로 기동 줄을 대조한다(새 좌석 = 셸 좌석 갈래만 ·
+    //   에이전트 메타가 남은 좌석은 본문이 Return 까지 데몬에 묶여 화면에 없다). 훼손이 끝내 안 풀리면 줄을 지운 채 Return 0 · 기동 0 으로
+    //   돌아간다(임대는 「기동 전」 으로 되돌려진다 — 결과 불명으로 굳지 않게).
+    if let Err(e) = verify_launch_line_before_return(sid, &send) {
+        if is_journal_refusal(&e) {
+            lease_note_launch_zero(sid); // 첫 줄을 지운 뒤 다시 친 글 자체가 거절됐다.
+        } else {
+            lease_note_launch(sid, false);
+        }
+        restore_inject_mark_release(sid); // ★(298 VERIFY F4) 임대와 함께 그 좌석의 300초 복원 표식도 되돌린다(B2 ⓒ 와 같은 함수)
+        return Err(e);
+    }
     // ★skt1(codex 2R #2): 확정 뒤 · Return 전에 다른 좌석이 이 대화로 들어왔으면(follow 충돌 표식) 또는 같은 역할 좌석을 다시 확인 못 하면 Return 0.
     if effective_resume {
         lease_confirm_enter(role, agent, session_id, sid)?;
@@ -18278,7 +19061,14 @@ fn boot_agent_on_surface(
         "surface.send_key",
         json!({"surface_id": sid, "key": "Return", "authoritative": true}),
     )
-    .map_err(tag_launch_write)?;
+    .map_err(|e| {
+        // 에이전트 좌석의 글은 데몬이 쥐고 있다가 Return 과 한 번에 쓴다 — 그 쓰기가 거절되면 글도 0바이트다(다음 복원이 곧 다시 해도 된다).
+        if pasted["held"].as_str() == Some("awaiting_submit") && is_journal_refusal(&e) {
+            lease_note_launch_zero(sid);
+        }
+        tag_launch_write(e)
+    })?;
+    lease_note_return(sid); // ★(codex 1R MAJOR 4) 기동 줄 Return 이 받아들여졌다 = 이 회차의 실제 기동 시도(복원 회차의 역할별 증거 줄 재료)
     // ★Phase 5 ①a: agent_meta를 기동 직후(readiness 폴링 前)에 등록한다. 등록이 폴링 뒤(step 5)에만
     // 있으면 readiness 미확인·restore 중 stall 시 meta=None으로 남아 → 사망감지 스킵(governance.rs)
     // → agent_seen 영원히 false → status 허위 DEAD → task-prompt 생존게이트가 '미기동' 오판(DRILL_LIVE_1).
@@ -18437,6 +19227,8 @@ fn boot_agent_on_surface(
     let trust_re: Option<regex::Regex> = trust_prompt_regex(&spec);
     // (T2 · agy 3R #1) 기동 실패 확증이 연속으로 선 틱 수 — `LAUNCH_FAILURE_CONFIRM_TICKS` 에 닿아야 닫는다.
     let mut failure_streak: u32 = 0;
+    // ★(B1 ②) 잘린 기동 줄을 같은 좌석·같은 대화로 다시 친 횟수(상한 [`LAUNCH_RETYPE_MAX`]).
+    let mut retyped: u32 = 0;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(BUDGET_TICK_MS));
         // 화면(vt100 그리드) — 사람이 보는 현재 상태. 잔존 프롬프트도 여기 남는다.
@@ -18469,6 +19261,34 @@ fn boot_agent_on_surface(
         let confirmed_now = screen_shows_launch_failure(&delta_flat)
             && launch_failure_confirmed(text, &send, surface_agent_alive(sid));
         failure_streak = launch_failure_streak(failure_streak, confirmed_now);
+        if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS && retyped < LAUNCH_RETYPE_MAX && launch_echo_mangled(text, &send) {
+            // ★(B1 ②) 실패의 정체가 「앞 글자가 빠진 기동 줄」(셸이 그 이름을 모른다 = 아무것도 실행되지 않았다)이면 좌석을 닫지 않고
+            //   **같은 줄(같은 --resume id)** 을 한 번 더 친다. 새 대화로 내리기 전에 원래 대화로 온전한 시도를 한 번은 한다(master#af4201de).
+            //   잘린 줄이 아닌 실패(진짜 명령 오류·claude 사망)는 종전대로 아래 LaunchFailed.
+            retyped += 1;
+            eprintln!(
+                "[launch-agent] {} 기동 줄이 잘려 들어갔다(셸: 명령 없음) — 같은 줄을 다시 친다({retyped}/{LAUNCH_RETYPE_MAX})",
+                surface_ref(sid)
+            );
+            wait_shell_prompt_settled(sid);
+            since_line = fetch_surfaces()
+                .iter()
+                .find(|s| s["surface_id"].as_u64() == Some(sid))
+                .and_then(|s| s["line_count"].as_u64())
+                .unwrap_or(since_line);
+            if effective_resume {
+                lease_confirm_enter(role, agent, session_id, sid)?;
+            }
+            authoritative_paste_settled(
+                |p| request("surface.send_text", p),
+                json!({"surface_id": sid, "text": send, "quiet": true, (cys::AGENT_LAUNCH_KEY): true, "authoritative": true}),
+            )
+            .map_err(tag_launch_write)?;
+            request("surface.send_key", json!({"surface_id": sid, "key": "Return", "authoritative": true}))
+                .map_err(tag_launch_write)?;
+            failure_streak = 0;
+            continue;
+        }
         if failure_streak >= LAUNCH_FAILURE_CONFIRM_TICKS {
             // ★(U-11) 화면이 기동 실패를 **확증**한 유일한 지점 — 종전 귀결(close)을 그대로
             //   유지한다. 보류로 흐르면 안 된다: 여기서 보류하면 진짜 실패 좌석이 역할을 쥔 채
@@ -18531,8 +19351,23 @@ fn boot_agent_on_surface(
             });
             // ★(1.1.6 dbg-queue-approval) 기본 포커스를 가정하지 않는다 — 목표 라벨 포커스를 화면으로
             //   확인한 뒤에만 Return(못 고르면 보류 · 다음 틱 재계획 · 아래키 총상한).
-            let focused =
-                send && trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses)?;
+            // ★1.1.25(처분 9) 이 좌석을 만들지 않은 쪽(워커의 `cys restore` 등)의 확인 키는 데몬이 거절한다 — 오류로 올리면 새 기동은 산 좌석을 닫고
+            //   좌석 안 되살리기는 둘째 좌석을 띄운다. 관문 보류로 끝낸다(좌석 보존 · 까닭은 거절 글 그대로).
+            let refused = |e: &str| {
+                eprintln!("[launch-agent] folder-trust 확인 키를 데몬이 거절 — 보류(좌석 보존): {e}");
+                settle_gate_pending(sid, cys::inject_guard::GATE_FOLDER_TRUST, screen_tail_lines(text, 5), gate_close_override, followup)
+            };
+            let mut held = None;
+            let focused = send && trust_focus_confirm(sid, &gate_corpus.gates, text, &mut trust_nav_presses).or_else(|e| {
+                if !is_dialog_refusal(&e) {
+                    return Err(e);
+                }
+                held = Some(refused(&e));
+                Ok(false)
+            })?;
+            if let Some(v) = held {
+                return Ok(v);
+            }
             if send && !focused && !trust_hold_logged {
                 trust_hold_logged = true;
                 eprintln!(
@@ -18547,11 +19382,14 @@ fn boot_agent_on_surface(
                     trust_sends + 1,
                     if trust_v1 { BUDGET_TRUST_MAX_SENDS } else { 1 }
                 );
-                request(
+                let sent = request(
                     "surface.send_key",
-                    json!({"surface_id": sid, "key": "Return", "authoritative": true}),
-                )
-                .map_err(tag_launch_write)?; // ★(B-360 R2 revise) the folder-trust confirm is a launch write too
+                    with_answer_token(json!({"surface_id": sid, "key": "Return", "authoritative": true})),
+                );
+                if let Some(e) = sent.as_ref().err().filter(|e| is_dialog_refusal(e)) {
+                    return Ok(refused(e));
+                }
+                sent.map_err(tag_launch_write)?; // ★(B-360 R2 revise) the folder-trust confirm is a launch write too
                 trust_sends += 1;
                 trust_seen_at = Some(delta_cursor);
                 std::thread::sleep(std::time::Duration::from_secs(BUDGET_TRUST_SETTLE_SECS));
@@ -18746,6 +19584,9 @@ fn boot_agent_on_surface(
         gate_close_override,
         since_line,
         followup,
+        restore.then_some(role),
+        // codex 3R: 요청이 아니라 실제 이어짐(세션 없음·파일 없음이면 새 대화로 떨어진다 · 그때 지침도 전문이다).
+        effective_resume,
     )
 }
 
@@ -18796,7 +19637,16 @@ fn record_boot_submit(sid: u64, state: SubmitProbe, resubmitted: bool) {
 /// claude 입력창 대기 상한(초) — 근거는 호출부 주석(2-b).
 const BUDGET_INPUT_READY_SECS: u64 = 30;
 /// 입력창 미실측으로 주입을 보류한 좌석의 관문 id(표식·처방에 실린다).
-const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+
+/// 입력창 미실측 표지의 관문 id(순수) — 이어진 대화(`--resume`)면 데몬이 준비된 입력창을 보고 풀 수 있는 id,
+/// 새 대화면 `_fresh`(전문이 안 들어간 좌석 · 데몬이 풀지 않음 · cysd gate_release · codex 2R BLOCK).
+fn input_not_ready_gate_id(continued: bool) -> &'static str {
+    if continued {
+        cys::GATE_ID_INPUT_NOT_READY_RESUMED
+    } else {
+        cys::GATE_ID_INPUT_NOT_READY_FRESH
+    }
+}
 
 /// claude 빈 입력창이 실측될 때까지 기다린다(순수 제어 흐름 · 시험이 IO 를 갈아 끼운다).
 /// 참 = 입력창이 비어 입력을 받는다(`input_line_empty == Some(true)`) · 거짓 = 상한 안에 못 봤다.
@@ -18811,7 +19661,7 @@ fn wait_input_ready(
 ) -> bool {
     let tick = std::time::Duration::from_millis(500);
     loop {
-        if read().map(|s| input_line_empty(&s) == Some(true)).unwrap_or(false) {
+        if read().map(|s| claude_input_ready_for_boot(&s)).unwrap_or(false) {
             return true;
         }
         if elapsed() >= cap {
@@ -18819,6 +19669,13 @@ fn wait_input_ready(
         }
         sleep(tick);
     }
+}
+
+/// 부트 주입 전 claude 입력 준비 — 빈 입력줄 · 또는 쌓인 글을 처리하는 중의 안내 줄(★master#66ffb9d2 ㉠ · 윈 1.1.23 16:19 실측:
+/// 되살아난 master 가 쌓인 글을 바로 처리해 입력줄에 「❯ Press up to edit queued messages」 → 종전 판정은 「글 있음」 → 30초 뒤
+/// claude_input_not_ready 관문 · 지시 미주입 · 대화 화면이 사용자 말을 붙잡음). 셸 에코·신뢰 창·로그인 창은 종전대로 준비 아님.
+fn claude_input_ready_for_boot(screen: &str) -> bool {
+    input_line_empty(screen) == Some(true) || cys::submit_probe::input_line_queued_notice(screen)
 }
 
 fn record_boot_submit_state(sid: u64, state: &str, resubmitted: bool) {
@@ -18881,6 +19738,10 @@ fn inject_directive_after_ready(
     since_line: u64,
     // ★(리뷰 R2) 이 주입이 보류로 접히면 재표식에 다시 싣는 복원 연속 지시(다음 관문의 재표식이 지시를 지우지 않게).
     followup: Option<&str>,
+    // `cys restore` 가 띄우는 역할 — 지시문이 정말 들어갔을 때 「지시문 입력 완료」 로 남긴다.
+    restore_role: Option<&str>,
+    // ★(1.1.24 · codex 2R BLOCK) 이어진 대화(`--resume`)인가 — 입력창 미실측 표지의 관문 id 를 가른다(`input_not_ready_gate_id`).
+    continued: bool,
 ) -> Result<BootVerdict, String> {
     // ★(U-11) 준비 확정 = 보류 표식의 **해제** 지점. 보류 좌석은 `cys boot` 이 관측만 하고
     //   건너뛰므로(U-10), 사람이 관문을 통과시킨 뒤 이 좌석에 다시 붙는 경로(node-recover·
@@ -18931,6 +19792,18 @@ fn inject_directive_after_ready(
             || started.elapsed(),
             std::time::Duration::from_secs(BUDGET_INPUT_READY_SECS),
         );
+        if !ready && surface_agent_alive(sid) == Some(false) {
+            // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓑ) 입력창이 끝내 안 보였는데 좌석에 에이전트 프로세스도 없다 = 관문이 아니라
+            //   **기동 실패**다. 윈 12-17 08:24 좌석 13: 잘린 기동 줄(「laude …」)이 화면에 남아 「맨 셸 아님」으로 준비 판정을 지났고,
+            //   한국어 PowerShell 오류문은 실패 문구에 안 걸려 여기서 관문 보류가 됐다 → 복원기가 claim·임대를 「살아 있음」으로 확정 →
+            //   다음 회차 3번이 「방금 복원했다 — 건너뜀(주입 0)」 → 독약 강등(새 대화). 기동 실패로 돌려 좌석·임대를 되돌리고
+            //   호출부의 종전 실패 귀결(같은 대화로 다시)을 탄다. 생존 판정 불가(None)·살아 있음은 종전(관문 보류 · 좌석 보존).
+            return Ok(BootVerdict::LaunchFailed {
+                evidence: format!(
+                    "claude 입력창 미도달({BUDGET_INPUT_READY_SECS}s) ∧ 좌석에 에이전트 프로세스 없음 — 기동 실패(관문 아님)"
+                ),
+            });
+        }
         if !ready {
             let tail = screen_tail_lines(&gate_guard_screen(sid).unwrap_or_default(), 5);
             eprintln!(
@@ -18941,7 +19814,7 @@ fn inject_directive_after_ready(
             record_boot_submit_state(sid, "held_input_not_ready", false);
             return Ok(settle_gate_pending(
                 sid,
-                GATE_ID_INPUT_NOT_READY,
+                input_not_ready_gate_id(continued),
                 tail,
                 gate_close_override,
                 followup,
@@ -18996,6 +19869,9 @@ fn inject_directive_after_ready(
             );
             write_unknown = Some(e);
             Ok(())
+        } else if is_dialog_refusal(&e) {
+            // ★1.1.25(처분 9) 붙여넣기와 Return 사이에 뜬 승인·질문 창 — 아래 보류로 접는다(닫기·둘째 좌석 0).
+            Err(format!("{} {e}", cys::inject_guard::HOLD_TOKEN))
         } else {
             Err(e)
         }
@@ -19160,6 +20036,15 @@ fn inject_directive_after_ready(
     // ★(B-360 R2 revise · S29) no evidence: the existing UNKNOWN (91 / directive_unknown upstream), recorded above
     if let (Some(e), false) = (write_unknown, verified) {
         return Err(e);
+    }
+    // 겹친 기동은 주입 없이도 Ready다. 실제 주입 뒤 제출 실측 또는 확인 응답이 있는 역할만 남긴다.
+    let submitted = submit_state == SubmitProbe::Submitted || (submit_state == SubmitProbe::Unmeasured && verified);
+    if let Some(role) = restore_role.filter(|_| submitted) {
+        KEPT_PANE_RUN.with(|run| {
+            if let Some(r) = run.borrow_mut().as_mut().filter(|r| r.command == "restore") {
+                r.delivered.push(role.to_owned());
+            }
+        });
     }
 
     // 5) T2-5 에이전트 메타 등록은 ★Phase 5 ①a로 기동 직후(위)로 이동했다 — readiness 폴링/주입
@@ -19471,7 +20356,7 @@ fn gate_pending_reobserve(sid: u64, agent: &str, marked_gate: Option<&str>) -> G
             );
             if let Err(e) = request(
                 "surface.send_key",
-                json!({"surface_id": sid, "key": "Return", "authoritative": true}),
+                with_answer_token(json!({"surface_id": sid, "key": "Return", "authoritative": true})),
             ) {
                 eprintln!(
                     "[boot] 관문 보류 재관측({}): Return 전송 실패({e}) — 보류 유지",
@@ -19673,6 +20558,9 @@ fn gate_pending_adopt(sid: u64, role: &str, agent: &str) -> Result<BootVerdict, 
         since_line,
         // 채택 중 다음 관문이 뜨면 재표식에 같은 지시를 다시 싣는다(지시는 관문을 넘어 살아남는다).
         followup,
+        None,
+        // 채택은 cys boot 편성(master 밖) 좌석 — 데몬 회수(master 만)와 무관 · 이어짐 미상 = 새 대화 쪽(데몬이 풀지 않는 쪽)으로.
+        false,
     )
 }
 
@@ -19863,6 +20751,7 @@ fn run_claim_role(
             params["seat_token"] = json!(tok);
         }
     }
+    let before = if opts.print_ok { claude_seat_role_before_claim(sid) } else { None };
     let resp = match opts.deadline {
         Some(d) => request_on_timeout(&cys::socket_path(), "system.claim_role", params, d),
         None => request("system.claim_role", params),
@@ -19875,6 +20764,9 @@ fn run_claim_role(
                     r["role"].as_str().unwrap_or("?"),
                     sid
                 );
+            }
+            if let Some(n) = before.and_then(|b| role_change_settings_notice(&b, r["role"].as_str().unwrap_or(role))) {
+                eprintln!("{n}");
             }
             0
         }
@@ -20197,6 +21089,34 @@ fn run_reclaim_role(
                 }
             }
             0
+        }
+    }
+}
+
+/// ★1.1.24(C) `cys surface-role --by-peer` — 데몬의 `system.identify{by_peer:true}` 가 돌려준 `peer` 를 한 줄로.
+/// 자동 기동하지 않는다(역할을 묻는 행위가 데몬을 낳지 않게 — 소켓이 없으면 판정 불가 exit 2).
+fn run_surface_role_by_peer() -> i32 {
+    let socket = cys::socket_path();
+    if !socket.exists() {
+        eprintln!("[surface-role --by-peer] 판정 불가: 데몬 소켓 없음({})", socket.display());
+        return 2;
+    }
+    let timeout = std::time::Duration::from_millis(BUDGET_TICK_MS * 4);
+    match request_on_timeout(&socket, "system.identify", json!({"by_peer": true}), timeout) {
+        Ok(r) => match r.get("peer").and_then(|p| p.get("class")).and_then(|c| c.as_str()) {
+            Some(class) => {
+                let role = r["peer"]["role"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+                println!("{class} {role}");
+                0
+            }
+            None => {
+                eprintln!("[surface-role --by-peer] 판정 불가: 데몬이 peer 칸을 주지 않음(옛 데몬)");
+                2
+            }
+        },
+        Err(e) => {
+            eprintln!("[surface-role --by-peer] 판정 불가: {e}");
+            2
         }
     }
 }
@@ -20685,13 +21605,18 @@ fn hook_prompt_axis(
             &format!("층1 판정 위임 불가({why}) — 셸 종전 게이트로 반환{ack_note}"),
         );
     };
-    let rec = hook_record_mission(
+    let rec = hook_record_mission_with(
         &cys::lane::mission_path(socket),
         &cys::lane::epoch_path(socket),
         &inp.prompt,
         &origin,
         cys::mission_gate::LedgerStatus::from_wire(&facts.ledger_status),
         &facts.anomalies,
+        &CarryIn {
+            conversation: Some(inp.session_id.as_str()).filter(|s| !s.trim().is_empty()),
+            role,
+            evidence: Some(&|_rec: &cys::mission_gate::LedgerRecord| carry_world(socket, &inp.session_id)),
+        },
     );
     let machine = fold_machine_reason(&rec.decision.fold);
     // ── f. 선언 감지 — 오너 프롬프트의 판정은 이미 났다(`record_fold_from_origin` 안의
@@ -21142,6 +22067,60 @@ fn hook_record_mission(
     ledger_status: cys::mission_gate::LedgerStatus,
     read_anomalies: &[(String, String)],
 ) -> MissionRecord {
+    hook_record_mission_with(mission_p, epoch_p, prompt, origin, ledger_status, read_anomalies, &CarryIn::default())
+}
+
+/// ★A2·A4(TICKET=cysr-1124-win-resume-A-1217) 대장 기록에 얹는 이어받기 재료 — 훅 입력 대화 id · 데몬 역할(hook.decide) ·
+/// 이어받기 증거 조회(A4 · 없으면 이어받기 평가 안 함 = 시험·구 호출부).
+#[derive(Default)]
+struct CarryIn<'a> {
+    conversation: Option<&'a str>,
+    role: &'a str,
+    evidence: Option<&'a dyn Fn(&cys::mission_gate::LedgerRecord) -> CarryWorld>,
+}
+
+/// ★A4 이어받기 증거(훅이 IO 로 모은 것) — [`cys::mission_gate::CarryEvidence`] 의 소유판.
+struct CarryWorld {
+    seat_conversation: Result<Option<String>, String>,
+    lease: Option<cys::mission_gate::LeaseFacts>,
+    reserve: Option<cys::mission_gate::ReserveFacts>,
+    reserve_path: Option<std::path::PathBuf>,
+}
+
+/// ★A4 이어받기 증거 수집(IO) — 지금 좌석(env)·데몬 세대(system.identify)로 ⑴ 좌석의 산 claude 가 쥔 대화(`seat_conversation_now`)
+/// ⑵ 훅 대화의 임대 칸(via_restore 가 **지금 좌석·세대** 인가 · follow 시각) ⑶ 이 좌석의 순환 예약. 못 읽은 것은 None·Err(= 거절 쪽).
+fn carry_world(socket: &std::path::Path, session_id: &str) -> CarryWorld {
+    let surface = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+    let sid = surface.trim().parse::<u64>().ok();
+    let gen = restore_daemon_gen();
+    let seat_conversation = match (sid, gen.as_deref()) {
+        (Some(s), Some(g)) => seat_conversation_now(s, g),
+        _ => Err("seat-or-daemon-gen-unknown".into()),
+    };
+    let lease = cys::session_lease::norm_id(session_id).and_then(|n| {
+        let store = lease_store().ok()?;
+        let l = store.peek(&n).ok()??;
+        let here = l.via_restore.is_some() && sid.is_some() && l.surface_id == sid && gen.is_some() && l.daemon_gen == gen;
+        Some(cys::mission_gate::LeaseFacts { via_restore_here: here, at: l.at })
+    });
+    let reserve_path = (!surface.trim().is_empty()).then(|| cys::lane::cycle_reserve_path(socket, surface.trim()));
+    let reserve = reserve_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<cys::mission_gate::ReserveFacts>(&b).ok());
+    CarryWorld { seat_conversation, lease, reserve, reserve_path }
+}
+
+/// [`hook_record_mission`] + 이어받기 재료([`CarryIn`]).
+fn hook_record_mission_with(
+    mission_p: &std::path::Path,
+    epoch_p: &std::path::Path,
+    prompt: &str,
+    origin: &cys::mission_gate::OriginVerdict,
+    ledger_status: cys::mission_gate::LedgerStatus,
+    read_anomalies: &[(String, String)],
+    carry: &CarryIn,
+) -> MissionRecord {
     use cys::mission_gate as mg;
     let mut notes: Vec<String> = Vec::new();
 
@@ -21168,11 +22147,6 @@ fn hook_record_mission(
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v["daemon_epoch"].as_f64());
 
-    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, read_anomalies);
-    if let Some(n) = &decision.notice {
-        notes.push(n.clone());
-    }
-
     // surface 결박 — python `javis_mission._surface()`(= `javis_bootstrap.my_surface_id`)와 **같은
     // 값**이어야 한다. 게이트가 `rec["surface"] != _surface()` 로 남의 임무를 거르기 때문이다.
     // (`env_compat` 은 구 `AITERM_`·`JAVIS_` 접두까지 본다 — python 은 앞의 둘만 보므로 이쪽이
@@ -21183,7 +22157,57 @@ fn hook_record_mission(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    if let Some(rec) = mg::apply_plan(
+    // ★A4(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2·4 · 결재 PROPOSED-0C 3판) 이어받기 — 프롬프트 글이 아니라 예약·임대·역할
+    //   증거로만 열린다(기계 유래 프롬프트에서도 돈다 · 임무·출처·시각은 바꾸지 않는다). 판정 = mission_gate::carry_step(순수).
+    let mut read_anoms: Vec<(String, String)> = read_anomalies.to_vec();
+    let mut carried_changed = false;
+    let mut consume_reserve: Option<std::path::PathBuf> = None;
+    let mut ledger = ledger;
+    if let (Some(evf), mg::LedgerRead::Ok(rec)) = (carry.evidence, &ledger) {
+        if mg::carry_needs_evidence(rec, &surface, boot_epoch, carry.conversation) {
+            let w = evf(rec);
+            let ev = mg::CarryEvidence {
+                surface: &surface,
+                boot_epoch,
+                session_id: carry.conversation,
+                role: carry.role,
+                seat_conversation: &w.seat_conversation,
+                lease: w.lease.as_ref(),
+                reserve: w.reserve.as_ref(),
+                now,
+                ttl_s: mg::mission_ttl_s(),
+                ledger_now: ledger_status,
+            };
+            let step = mg::carry_step(rec, &ev);
+            let (newrec, anom) = mg::carry_apply(rec, &step, &ev);
+            if let (mg::CarryStep::Follow { .. }, Some(p)) = (&step, &w.reserve_path) {
+                // 도착 대화 결속은 순환 도구가 이미 적었다(CycleReserve::bind_arrival · codex A-4R) — 훅은 쓰지 않고, 저장 성공 뒤에만 지운다
+                consume_reserve = Some(p.clone()); // 1회용 예약 — ★(codex A-1R MAJOR 4) 대장 저장 **성공 뒤에만** 지운다(실패면 다음 훅이 다시 따라간다)
+            }
+            match &step {
+                mg::CarryStep::Follow { to } => notes.push(format!("임무 대장 대화 칸 = 기계 순환 새 대화({to})")),
+                mg::CarryStep::Carry => notes.push("임무 이어받기(재시작·갱신 뒤 같은 대화·같은 역할 좌석)".into()),
+                _ => {}
+            }
+            // N6 — 대장에 같은 (코드, 상세)가 이미 있으면 다시 쓰지 않는다(프롬프트마다 쌓이지 않게)
+            if let Some((c, d)) = anom {
+                if !rec.anomalies.iter().any(|a| a.code == c && a.detail == d) {
+                    read_anoms.push((c, d));
+                }
+            }
+            if let Some(r) = newrec {
+                ledger = mg::LedgerRead::Ok(Box::new(r));
+                carried_changed = true;
+            }
+        }
+    }
+
+    let decision = mg::record_fold_from_origin(prompt, origin, &ledger, &read_anoms);
+    if let Some(n) = &decision.notice {
+        notes.push(n.clone());
+    }
+
+    let mut out = mg::apply_plan(
         &decision.plan,
         &ledger,
         &surface,
@@ -21193,9 +22217,32 @@ fn hook_record_mission(
         &decision.anomalies,
         Some(prompt.chars().count()),
         Some(prompt), // ★D15: 이상징후 출처(프롬프트 해시 앞 12자 · 원문은 싣지 않는다)
-    ) {
-        if let Err(e) = cys::atomic_write_json(mission_p, &rec) {
-            notes.push(format!("대장 쓰기 실패({e}) — 판정 무영향"));
+    );
+    // ★A2(규칙 1·3) 새 레코드엔 대화·역할을 적고 보류 표지를 풀며, 오너의 짧은 말(잔여 1~2자)은 표지만 세운다(임무·출처·시각 무변경).
+    let owner = matches!(
+        decision.fold,
+        mg::RecordFold::DeclarationResidual(_) | mg::RecordFold::Prompt(_) | mg::RecordFold::NoMission(_)
+    );
+    let plan_wrote = matches!(decision.plan, mg::LedgerPlan::Write { .. });
+    if out.is_none() && (carried_changed || (owner && mg::carry_hold_wanted(prompt))) {
+        if let mg::LedgerRead::Ok(r) = &ledger {
+            out = Some((**r).clone()); // 무쓰기 계획이었다 — 이어받기 결과·보류 표지를 남기려 사본을 쓴다
+        }
+    }
+    if let Some(r) = out.as_mut() {
+        mg::stamp_carry_fields(r, plan_wrote, owner, prompt, carry.conversation, carry.role, now);
+    }
+    if let Some(rec) = out {
+        match cys::atomic_write_json(mission_p, &rec) {
+            Ok(()) => {
+                if let Some(p) = consume_reserve.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            Err(e) => notes.push(format!(
+                "대장 쓰기 실패({e}) — 판정 무영향{}",
+                if consume_reserve.as_ref().is_some_and(|p| p.exists()) { " · 순환 예약(도착 대화 결속)은 남김 — 다음 훅이 같은 대화로만 다시 따라간다" } else { "" }
+            )),
         }
     }
     MissionRecord { decision, notes }
@@ -21578,26 +22625,13 @@ fn verify_todo_counted(path: &std::path::Path, scope: &str) -> Result<(), String
     Ok(())
 }
 
-/// cwd가 **"아무도 말해 주지 않은 값"(홈·빈 값)** 인가 — 순수 함수(진리표 테스트 가능).
-///
-/// ★왜 필요한가(2R codex #2): `restore --cwd`는 저장 엔트리의 cwd를 **전부** 이겼다. 그래서
-/// 홈에 굳은 좌석 하나를 고치려고 override를 실으면, 자기 워크트리에 제대로 사는 다른 죽은
-/// 좌석까지 master 폴더로 **이주**했다. 이 술어가 "고쳐야 할 값"과 "지켜야 할 값"을 가른다.
-/// 팩 쪽 같은 술어 = `javis_phoenix.py::home_like` (두 곳이 같은 규칙을 말해야 한다).
-fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
-    let norm = |p: &str| {
-        let t = p.trim().trim_end_matches(['/', '\\']);
-        if cfg!(windows) { t.to_ascii_lowercase().replace('\\', "/") } else { t.to_string() }
-    };
-    let c = norm(cwd);
-    c.is_empty() || c == norm(home)
-}
+use cys::is_home_like_cwd;
 
 /// **항목별** restore cwd 선택 — 순수 함수(진리표 테스트 가능 · `exists` 주입).
 ///
 /// 규칙 셋(우선순위 순):
 /// ① 저장 cwd 가 **실재하는 진짜 작업 폴더**면 그것이 이긴다 — override 는 그 좌석을 옮기지 못한다.
-/// ② 아니면(홈·미지정·소실 경로) override 가 채운다 — override 도 실재해야 채택된다.
+/// ② 아니면(홈·미지정·소실 경로) 실재하는 override 가 채운다. 단, 저장 홈에서 그 대화를 이을 때만 홈을 지킨다.
 /// ③ override 도 못 쓰면 저장값을 그대로 돌려준다(홈이라도 종전 동작 보존 · 새 실패를 만들지 않는다).
 ///
 /// ★`exists` 를 인자로 받는 이유: 존재 검사는 디스크 사실이라 시험이 닿을 수 없다. 술어를
@@ -21607,15 +22641,28 @@ fn restore_target_cwd(
     override_cwd: Option<&str>,
     home: &str,
     exists: &dyn Fn(&str) -> bool,
+    pinned_home: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     let usable = |p: Option<&str>| -> Option<String> {
         let v = p?.trim();
         (!v.is_empty() && exists(v)).then(|| v.to_string())
     };
-    match usable(saved) {
-        Some(s) if !is_home_like_cwd(&s, home) => Some(s),
-        other => usable(override_cwd).or(other),
+    let Some(saved) = usable(saved) else { return usable(override_cwd) };
+    if !is_home_like_cwd(&saved, home) {
+        return Some(saved);
     }
+    // is_home_like_cwd 는 루트도 빈 값으로 본다. 홈의 대화 예외는 루트에 적용하지 않는다.
+    let is_home = !saved.trim_end_matches(['/', '\\']).is_empty();
+    // phoenix 가 --cwd 를 생략해도 빈 셸 재사용 전에 홈 대화 여부가 필요하다.
+    if is_home && pinned_home(&saved) {
+        return Some(saved);
+    }
+    usable(override_cwd).or(Some(saved))
+}
+
+/// 정확한 번호를 넘기는 claude 만 홈을 지킬 후보(순수). 파일 이름에는 폴더·대체 스트림을 받지 않는다.
+fn restore_home_session<'a>(agent: &str, resume: bool, session: Option<&'a str>) -> Option<&'a str> {
+    session.filter(|id| resume && agent == "claude" && !id.trim().is_empty() && !id.contains(['/', '\\', ':']))
 }
 
 /// 루트 cwd("/"·"\\"·"C:\\" 류)를 home으로 교정 — 순수 함수(진리표 테스트 가능).
@@ -21654,7 +22701,7 @@ fn restore_pending_for(topo: &Value, requested: &str) -> Option<String> {
     topo["saved"].as_array()?.iter().find_map(|e| {
         let r = e["role"].as_str()?;
         let occupied = live.iter().any(|l| l["role"].as_str() == Some(r) && l["seat"].as_str() != Some("empty"));
-        (restore_role_matches(requested, r) && e["agent"].as_str().is_some() && !tombs.contains(&r) && !occupied)
+        (restore_role_matches(requested, r) && e["agent"].as_str().is_some_and(|a| !a.trim().is_empty()) && !tombs.contains(&r) && !occupied)
             .then(|| r.to_string())
     })
 }
@@ -21732,7 +22779,7 @@ fn run_launch_agent(role: &str, agent: &str, cwd: Option<String>) -> i32 {
 /// ★조각 1: `--resume-saved` 가 믿을 수 있는 저장 목록(node-recover 와 같은 판정). 모르거나 핀이 충돌하면 Err = rc 93.
 fn resume_saved_lookup(role: &str) -> Result<Value, String> {
     let topo = request("system.topology", json!({})).map_err(|e| format!("저장 목록 조회 실패: {e}"))?;
-    let pins = recover_saved_pins(&topo, role)?;
+    let pins = recover_saved_pins(&topo, role, cfg!(windows))?;
     if saved_pins_conflict(&pins, cfg!(windows)) {
         return Err(SAVED_PIN_CONFLICT.into());
     }
@@ -21767,10 +22814,11 @@ fn run_launch_agent_resume_saved(role: &str, agent: &str, cwd: Option<String>) -
             eprintln!("[launch-agent] --resume-saved: {role} {why} — 새 대화로 기동");
             return run_launch_agent(role, agent, cwd);
         }
-        RecoverPin::Resume { session: sid, cwd, config_dir } => {
+        RecoverPin::Resume { session: sid, cwd, config_dir, daemon_default } => {
             eprintln!("[launch-agent] --resume-saved: {role} 저장 대화({sid})를 이어서 기동");
             // ★seatkeep-t1: 좌석을 만들기 **전에** 대화 임대(거절 = 92/93 · 좌석 0 · 새 대화 폴백 0).
-            let lease_g = match lease_gate(role, Some(&sid), None, config_dir.as_deref(), restore_claims_dir().as_deref()) {
+            let account = config_dir.as_deref().or(daemon_default.as_deref());
+            let lease_g = match lease_gate(role, Some(&sid), None, account, restore_claims_dir().as_deref()) {
                 LeaseGate::Off => None,
                 LeaseGate::Proceed(g) => g,
                 LeaseGate::Refuse { rc, line } => {
@@ -21963,6 +23011,10 @@ fn run_launch_agent_opts(
             }
         }
         let mut create_env_pairs = launch_create_env_pairs(&spec, agent);
+        if cfg!(windows) && restore && agent == "claude" {
+            let pinned = restore_home_session(agent, resume, session_id.as_deref()).is_some();
+            windows_restore_account_env(&mut create_env_pairs, config_dir_override.as_deref(), pinned);
+        }
         // ★chrome-preset: 크롬 도구는 master 좌석만 — 역할을 아는 자리라 여기서 싣는다(lib `chrome_allowed_for` doc).
         cys::inject_claude_chrome_off_env(
             &mut create_env_pairs,
@@ -22136,12 +23188,20 @@ fn run_launch_agent_opts(
             let sid = created.expect("guarded above");
             eprintln!("error: {e}");
             if is_launch_write_err(&e) {
-                // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
-                eprintln!(
-                    "[launch-agent] {} kept: the writer journal refused the launch command (zero bytes) — no agent was \
-                     started, the pane is an empty shell; make the journal writable, then `cys restore` / relaunch",
-                    surface_ref(sid)
-                );
+                // Return·폴더 승인 거절에도 같은 태그가 붙는다. 기동 글 자체가 수락되기 전만 푼다.
+                if launch_text_accepted(sid) {
+                    eprintln!("[launch-agent] {}", kept_after_launch_text(role, sid, restore));
+                } else {
+                    if restore {
+                        restore_inject_mark_release(sid);
+                    }
+                    // ★(B-360 R2 revise · which write) zero bytes of the LAUNCH command: no agent was started
+                    eprintln!(
+                        "[launch-agent] {} kept: the writer journal refused the launch command (zero bytes) — no agent was \
+                         started, the pane is an empty shell; make the journal writable, then `cys restore` / relaunch",
+                        surface_ref(sid)
+                    );
+                }
             } else {
                 eprintln!(
                     "[launch-agent] {} kept: the agent is running WITHOUT its directive (writer journal refused it) — \
@@ -22397,6 +23457,13 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
         {
             match action {
                 DaemonAction::Install { takeover } => {
+                    // launchd 가 맡는 것은 기본 소켓의 데몬 하나다 — 경로 모양(`lane::socket_is_base`)이 아니라 이 집의 기본 소켓과 직접 견준다: 모양만 보면 따로 둔
+                    //   `…/cys/cys.sock` 이 통과하고, 홈 이름이 `cys-dept-…` 인 사람은 본부에서도 거절된다. 부서 자리에서 그대로 가면 그 부서와 본부를
+                    //   함께 내린다(TICKET=cysr-1128-close2-1228 · 실측 vr-1128-fable-1228/raw/tk-dept.txt) — 아무것도 건드리기 전에 멈춘다.
+                    let (mine, base) = (socket_path(), cys::default_socket_path());
+                    if mine != base && !matches!((mine.canonicalize(), base.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+                        return Err("여기는 부서(또는 따로 띄운) 자리라 하지 않았습니다 — 이 명령은 본부 데몬을 내렸다 다시 올립니다. 바뀐 것은 없습니다. 꼭 필요하면 본부 화면의 창에서 다시 치세요.".into());
+                    }
                     let daemon = sibling_daemon_path()
                         .ok_or("cysd binary not found next to cys (같은 폴더에 동봉 필요)")?;
                     let running = connect_raw().is_ok();
@@ -22408,10 +23475,10 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                                 .into(),
                         );
                     }
-                    // ★cysd-worker-cap-unlimited: 기존 plist 의 사용자 env(PATH 밖 키 — 예 CYS_MAX_ACTIVE_WORKERS)를
-                    //   보존하며 다시 쓴다. 종전 render_plist 직기록은 재설치마다 그 키를 지웠다.
+                    // ★cysd-worker-cap-unlimited: 사용자가 넣은 값(예 CYS_MAX_ACTIVE_WORKERS)을 보존하며 다시 쓴다. 종전 render_plist
+                    //   직기록은 재설치마다 지웠다.
                     let path = cys::launchd::plist_path();
-                    cys::launchd::write_plist_at(&path, &daemon, &cys::launchd::log_path())
+                    cys::launchd::write_plist_at(&path, &cys::launchd::kept_dir(), &daemon, &cys::launchd::log_path())
                         .map_err(|e| e.to_string())?;
                     if running && takeover {
                         // 소유권 이관: 기존 데몬 정상 종료 (SIGTERM — scoped 정리·소켓 제거).
@@ -22426,22 +23493,19 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         }
                         // ⚠ `pkill -x cysd`는 macOS comm이 15자로 잘려(/Applications/cy…)
                         // 매칭에 실패한다 → 데몬이 보고하는 self-pid로 정확히 종료한다.
-                        let pid = request("system.identify", json!({}))
+                        // ★1.1.26(TICKET=cysr-1126-order-1224): `request` 는 데몬이 없으면 스스로 띄운다 — 방금 내린 데몬을 되살려 놓고 끝내게 되므로
+                        //   소켓에 붙기만 한다. 답이 없으면 아래가 그 소켓을 쥔 cysd 하나만 끝낸다(이미 내려갔으면 붙지 못해 할 일이 없다).
+                        let pid = request_on(&socket_path(), "system.identify", json!({}))
                             .ok()
                             .and_then(|v| v["daemon_pid"].as_u64());
                         if let Some(pid) = pid {
                             let _ = std::process::Command::new("kill")
                                 .args(["-TERM", &pid.to_string()])
                                 .output();
-                        } else {
-                            // 폴백: 전체 인자 경로 매칭(comm 절단 무관)으로 후보만 모으고, **실행 파일이 `…/Contents/MacOS/cysd`
-                            // 인 pid 만** 끝낸다(T6 · seatkeep 은 인자에 `--controller-exe …/MacOS/cysd` 를 달아 옛 `pkill -f`
-                            // 에 같이 걸렸다 = 데몬 교체가 살아 있는 좌석을 끝냄 · 좌석 명령 인자 오탐도 같은 결함).
-                            for pid in takeover_fallback_targets(&takeover_fallback_candidates()) {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-TERM", &pid.to_string()])
-                                    .output();
-                            }
+                        } else if let Some(pid) = mute_daemon_to_end(&socket_path()) {
+                            let _ = std::process::Command::new("kill")
+                                .args(["-TERM", &pid.to_string()])
+                                .output();
                         }
                         // 고정 sleep 대신 flock 해제(=소켓 연결 불가)까지 폴링(최대 5초).
                         let mut down = false;
@@ -22485,14 +23549,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     Ok(())
                 }
                 DaemonAction::Uninstall => {
-                    let path = cys::launchd::plist_path();
-                    let _ = std::process::Command::new("launchctl")
-                        .args(["unload", "-w"])
-                        .arg(&path)
-                        .output();
-                    if path.exists() {
-                        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-                    }
+                    cys::launchd::uninstall().map_err(|e| e.to_string())?;
                     println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
                     Ok(())
                 }
@@ -22547,29 +23604,39 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         .ok_or("현재 사용자(whoami/USERNAME) 확인 실패 — 태스크 XML principal 생성 불가")?;
                     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ①): 기존 작업의 RunLevel 보존(task_run_level_to_keep 머리 주석).
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
+                    use cys::update::win_task as wt;
+                    let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
+                    let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
-                    let run_level = match existing.as_deref() {
-                        None => cys::update::win_task::RUN_LEVEL_LEAST,
-                        Some(x) => cys::update::win_task::run_level_of(x).ok_or(
+                    let now_level = match existing.as_deref() {
+                        None => None,
+                        Some(x) => Some(cys::update::win_task::run_level_of(x).ok_or(
                             "작업 스케줄러 cysd 작업의 RunLevel 을 알아보지 못했다 — 사용자가 정한 값일 수 있어 덮어 다시 등록하지 않는다(작업 스케줄러에서 확인)",
-                        )?,
+                        )?),
                     };
+                    // ★1.1.25(TICKET=cysr-1125-daemon-stop-1223 · cysr-1125-winpriv-1224): 작업이 없으면 업데이트가 지우기 앞에 적어 둔 권한 — 없거나 믿을 수 없으면 기본값.
+                    let (run_level, from_record) = wt::pick_run_level(now_level, &kept_level, sealed, elevated);
                     if !task_reregister_needed(existing.as_deref(), &xml_escape(&daemon.display().to_string())) {
                         println!("작업 스케줄러 cysd 작업이 이미 이 데몬을 가리킨다 — RunLevel {run_level} 그대로 둔다(다시 등록하지 않음).");
+                        wt::settle_run_level(&kept_level, &wt::HklmSeal, sealed, run_level, false);
                         return Ok(());
                     }
-                    let xml = cysd_task_xml_at(&daemon, &user, run_level);
-                    let xml_path = std::env::temp_dir().join("cysd-task.xml");
-                    write_utf16le_bom(&xml_path, &xml).map_err(|e| format!("태스크 XML 기록 실패: {e}"))?;
-                    let out = cys::hidden_command("schtasks")
-                        .args(["/Create", "/XML"])
-                        .arg(&xml_path)
-                        .args(["/TN", TASK, "/F"])
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    let _ = std::fs::remove_file(&xml_path); // 임시 XML 정리
-                    if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                    let lowered = wt::register_or_lower(run_level, from_record, |run_level| {
+                        let xml = cysd_task_xml_at(&daemon, &user, run_level);
+                        let xml_path = std::env::temp_dir().join("cysd-task.xml");
+                        write_utf16le_bom(&xml_path, &xml).map_err(|e| format!("태스크 XML 기록 실패: {e}"))?;
+                        let out = cys::hidden_command("schtasks")
+                            .args(["/Create", "/XML"])
+                            .arg(&xml_path)
+                            .args(["/TN", TASK, "/F"])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        let _ = std::fs::remove_file(&xml_path); // 임시 XML 정리
+                        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+                    })?;
+                    wt::settle_run_level(&kept_level, &wt::HklmSeal, sealed, run_level, lowered.is_some());
+                    if let Some(why) = lowered {
+                        println!("{TASK_LOWERED_MARK} 관리자 권한이던 cysd 작업을 관리자 권한으로 등록하지 못해 보통 권한으로 등록했다({why}). 되돌리려면 7일 안에 관리자 창에서 `cysr daemon install` 을 한 번 부르거나, 작업 스케줄러에서 cysd 를 열고 「가장 높은 수준의 권한으로 실행」 을 켠다.");
                     }
                     // ★문구 정직화(P4 · 2026-09-10 참가자 기계 실측): 이 태스크의 Action 은
                     //   **cysd.exe 하나**다 — 로그온 시 뜨는 것은 데몬이지 cys 앱 창이 아니다.
@@ -22582,13 +23649,10 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     Ok(())
                 }
                 DaemonAction::Uninstall => {
-                    let out = cys::hidden_command("schtasks")
-                        .args(["/Delete", "/TN", TASK, "/F"])
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-                    }
+                    // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다.
+                    use cys::update::win_task as wt;
+                    wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
                     Ok(())
                 }
@@ -22643,6 +23707,8 @@ fn fmt_secs(s: u64) -> String {
 /// `context_window.used_percentage`(서버 진실 ctx%)·`context_window_size`·`current_usage` 합(ctx_tokens,
 /// input+cache_creation+cache_read = Phase 1 transcript 공식과 동일)·`rate_limits.five_hour/seven_day`
 /// → rate 배열. 누락 필드는 안전하게 생략(rate 부재=무료/세션 첫 응답 전이면 빈 벡터).
+/// ★1.1.25: 창 크기는 **그 % 의 분모일 때만** 싣는다. Claude Code 2.1.336 부터 `used_percentage` 는 자동 압축 창 대비인데(1M 모델의 기본 = 400K)
+/// 그 창의 크기를 주는 칸은 없다 — 토큰 ÷ 창 크기가 % 와 어긋나면(반올림 1%p 넘게) 분모를 모르는 것이다. 견줄 토큰이 없으면 종전대로 싣는다.
 fn statusline_to_report_params(v: &Value) -> Value {
     let cw = v.get("context_window");
     let ctx_pct = cw
@@ -22689,7 +23755,11 @@ fn statusline_to_report_params(v: &Value) -> Value {
     if let Some(t) = ctx_tokens {
         params["ctx_tokens"] = json!(t);
     }
-    if let Some(w) = ctx_window {
+    let of_window = |w: u64| match (ctx_pct, ctx_tokens) {
+        (Some(p), Some(t)) => (t as f64 * 100.0 / w as f64 - p).abs() <= 1.0,
+        _ => true,
+    };
+    if let Some(w) = ctx_window.filter(|w| of_window(*w)) {
         params["ctx_window"] = json!(w);
     }
     // CC v2 WS-A: statusline stdin의 transcript_path → session_file(기존 usage.report 파라미터).
@@ -22707,6 +23777,36 @@ fn statusline_to_report_params(v: &Value) -> Value {
         params["model"] = json!(m);
     }
     params
+}
+
+/// 기록 끝에서 읽는 양 — 실물 좌석 19개에서 마지막 응답 줄은 끝에서 132KB 안에 있었다(12-23).
+const RATE_AT_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// ★1.1.25(TICKET=cysr-1125-usage-age-1223) 상태줄 사용량 값이 담긴 **응답을 받은 때**(epoch 초) — `usage.report` 의 `rate_at`.
+/// Claude Code 는 마지막 응답 때의 사용량을 쥐고 있다가 화면을 다시 그릴 때마다 상태줄에 다시 싣는다 — 12시간 쉰 좌석의 옛 값이 방금 잰
+/// 값으로 도착해 참값을 덮었다. 부른 때(`CYS_HOOK_AT` · [`hook_call_is_stale`])로는 못 가른다: 훅은 정말 지금 불렸다.
+/// 상태줄 입력에는 그 때가 없으므로 대화 기록의 마지막 응답 줄 `timestamp` 를 쓴다(파일 고친 때는 쉬는 동안에도 움직여 못 쓴다).
+/// `<synthetic>`(접속 실패 안내 등 서버 응답이 아닌 줄)은 건너뛴다. 응답 줄이 없으면(`/clear` 직후 — 값은 앞 대화의 것) 읽은 구간의 가장 이른 줄 때 =
+/// 「늦어도 그 앞」. 아무것도 못 읽으면 None(데몬은 종전대로 보고 시각을 쓴다).
+fn rate_response_at(transcript: &std::path::Path) -> Option<f64> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok().filter(|m| m.is_file())?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(RATE_AT_TAIL_BYTES))).ok()?;
+    let mut buf = Vec::new();
+    f.take(RATE_AT_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    let mut earliest = None;
+    // 잘린 첫 줄 · 쓰는 중인 끝 줄은 JSON 이 아니라 저절로 걸러진다.
+    for line in buf.split(|b| *b == b'\n').rev() {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
+        let Some(t) = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { continue };
+        let t = t.timestamp_millis() as f64 / 1000.0;
+        if v["type"] == "assistant" && v["message"]["model"] != "<synthetic>" {
+            return Some(t);
+        }
+        earliest = Some(t);
+    }
+    earliest
 }
 
 /// statusline JSON → surface 없는 보고자용 파라미터. cwd로 데몬이 이름을 판별한다.
@@ -23202,6 +24302,10 @@ fn run_usage_report_stdin(surface: &Option<String>, quiet: bool, agy_only: bool)
             Ok(sid) => {
                 let mut params = statusline_to_report_params(&v);
                 params["surface_id"] = json!(sid);
+                let has_rate = params["rate"].as_array().is_some_and(|a| !a.is_empty());
+                if let Some(t) = params["session_file"].as_str().filter(|_| has_rate).and_then(|p| rate_response_at(p.as_ref())) {
+                    params["rate_at"] = json!(t);
+                }
                 (statusline_human_line(&v), Some(("usage.report", params, SEAT_STATUSLINE_PUSH_BUDGET_MS)), None)
             }
             // ★surface가 없다고 관측을 버리지 않는다(오너 2026-08-07 티켓④).
@@ -23284,6 +24388,25 @@ fn hook_to_event_params(v: &Value) -> Option<Value> {
 
 /// cys-hook.sh 전용 — hook stdin을 읽어 usage.event로 push. ★불변: 절대 에이전트를 막지 않는다
 /// (빈 입력·파싱 실패·관심 없는 hook·surface 미해결·데몬 부재 전부 exit 0).
+/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · codex R1 1·7번): 윈(Git Bash) 훅·상태줄은 cys 를 뒤로 보내고 2초만 기다린다 — 백신이 cys.exe 를
+/// 붙잡았다 풀면 몇 분 전 관측이 **지금 시각으로** 도착해 최신 ctx·rate 를 덮고(10%p 낮으면 압축으로 오판 → 60% 순환 지연) 다른 도구 호출의
+/// PRE/POST 와 짝지어진다. 훅이 부른 시각(`CYS_HOOK_AT` · epoch 초)보다 30초 넘게 늦게 깨어났으면 보내지 않는다(관측은 버려도 되는 값).
+/// 값이 없거나 깨졌거나 미래(시계 되돌림)면 종전대로 보낸다.
+/// 미래(시계가 되돌아감 · 5초 넘게 앞)도 버린다 — 얼마나 늦었는지 모르는 보고다(codex R2).
+const HOOK_STALE_SECS: u64 = 30;
+fn hook_call_is_stale(at: Option<&str>, now: u64) -> bool {
+    at.and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|t| now.saturating_sub(t) > HOOK_STALE_SECS || t > now + 5)
+}
+
+/// `CYS_HOOK_AT` 을 읽고 **곧바로 지운다** — 이 cys 가 데몬을 자동 기동하면 그 데몬·좌석 자손이 옛 시각을 물려받아 정상 보고를 버린다(codex R2).
+fn take_hook_at() -> Option<String> {
+    let v = std::env::var("CYS_HOOK_AT").ok();
+    if v.is_some() {
+        std::env::remove_var("CYS_HOOK_AT");
+    }
+    v
+}
+
 fn run_usage_event_stdin(surface: &Option<String>) -> i32 {
     let mut buf = String::new();
     if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
@@ -24351,10 +25474,26 @@ fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
         }
     }
     let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
-    if base && (cfg!(target_os = "macos") || cfg!(windows)) {
-        let _ = run(&["daemon", "uninstall"]);
+    // ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 맥은 지우기 앞에 등록 파일의 사본을 뜬다 — 그냥 지우면 사용자가 넣은 등급·환경값이
+    //   업데이트마다 사라졌다. 작업이 안 내려갔으면 멈춘 것이 아니다(launchd 가 되살린다 · cysr-1125-daemon-stop-1223).
+    #[cfg(target_os = "macos")]
+    if base {
+        if let Err(e) = cys::launchd::unregister_for_update() {
+            eprintln!("[rotate --stop-only] ② {e}");
+            return ROTATE_RC_DAEMON;
+        }
     }
-    let pid = request("system.identify", json!({})).ok().and_then(|v| v["daemon_pid"].as_u64());
+    // 윈도우는 지우기 앞에 작업의 권한을 적어 둔다 — 다시 등록할 때 읽는다(사람이 부른 `daemon uninstall` 은 적지 않는다).
+    #[cfg(windows)]
+    if base {
+        use cys::update::win_task as wt;
+        if let Err(e) = wt::keep_run_level(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(wt::CYSD_TASK)) {
+            eprintln!("[rotate --stop-only] ② 작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
+        }
+        let _ = wt::delete_cysd_task();
+    }
+    // `request` 는 데몬이 없으면 스스로 띄운다 — 멈춘 뒤에는 그 소켓에 붙기만 한다.
+    let pid = request_on(&cys::socket_path(), "system.identify", json!({})).ok().and_then(|v| v["daemon_pid"].as_u64());
     if let Some(pid) = pid {
         let _ = output_via_file({
             #[cfg(windows)]
@@ -24614,42 +25753,46 @@ fn auto_restore_in_progress(phase: Option<&str>) -> bool {
 
 /// 자동 복원이 끝나면 true · 상한까지 진행 중이면 false. 데몬이 답하지 않으면 true(⑤ 가 실패를 그대로 알린다).
 fn wait_auto_restore_settled(wait: std::time::Duration) -> bool {
+    wait_auto_restore_settled_on(None, wait)
+}
+
+// 본부는 종전 판정 그대로. 방금 교대한 부서는 앱처럼 명시적인 끝 답만 믿고 교체와 같은 상한을 쓴다.
+fn wait_auto_restore_settled_on(socket: Option<&std::path::Path>, wait: std::time::Duration) -> bool {
+    use std::time::{Duration, Instant};
     let start = std::time::Instant::now();
     loop {
-        let phase = request("org.status", json!({})).ok().and_then(|v| v["daemon"]["auto_restore"].as_str().map(str::to_string));
-        if !auto_restore_in_progress(phase.as_deref()) {
+        let answer = match socket {
+            Some(sock) => request_on_before(sock, "org.status", json!({}), (start + wait).min(Instant::now() + Duration::from_secs(2))),
+            None => request("org.status", json!({})),
+        };
+        let phase = answer.as_ref().ok().and_then(|v| v["daemon"]["auto_restore"].as_str());
+        if (socket.is_none() && !auto_restore_in_progress(phase)) || matches!(phase, Some("done" | "off")) {
             return true;
         }
         if start.elapsed() >= wait {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(wait.saturating_sub(start.elapsed()).min(Duration::from_millis(500)));
     }
 }
 
-/// T6: takeover 폴백 후보 — `pgrep -f MacOS/cysd`(인자 문자열 일치)가 내놓은 pid 와 그 실행 파일 경로(못 읽으면 빈 값).
-fn takeover_fallback_candidates() -> Vec<(u32, Vec<u8>)> {
-    let out = std::process::Command::new("pgrep").args(["-f", "MacOS/cysd"]).output();
-    let Ok(out) = out else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .map(|pid| {
-            let exe = cys::process_observation::observe(pid).map(|o| o.identity.executable).unwrap_or_default();
-            (pid, exe)
-        })
-        .collect()
+/// 넘겨받을 데몬이 자기 pid 를 말하지 않을 때 끝낼 pid — 그 소켓을 쥔 프로세스가 cysd 일 때만. 이름으로 찾지 않는다: 이름이 같은 부서 데몬까지
+/// 끝냈다(codex 1.1.25 1R ②). 알 수 없으면 끝내지 않고 까닭을 말한다.
+#[cfg(target_os = "macos")]
+fn mute_daemon_to_end(socket: &std::path::Path) -> Option<u32> {
+    let pid = cys::process_observation::socket_holder(socket)?;
+    let exe = cys::process_observation::observe(pid).map(|o| o.identity.executable).unwrap_or_default();
+    if is_cysd_exe(&exe) {
+        return Some(pid);
+    }
+    eprintln!("[daemon] 소켓을 쥔 프로세스(pid {pid} · {})가 cysd 인지 알 수 없어 끝내지 않았다", String::from_utf8_lossy(&exe));
+    None
 }
 
-/// T6: 후보 중 끝낼 pid — 실행 파일 경로가 정확히 `…/Contents/MacOS/cysd` 이고 이 프로세스가 아닌 것만(경로 못 읽음 = 안 끝냄).
-/// `cys-seatkeep`(인자에 `MacOS/cysd` 가 있음) · 인자에 그 문자열이 든 좌석 명령은 여기서 빠진다.
-fn takeover_fallback_targets(cands: &[(u32, Vec<u8>)]) -> Vec<u32> {
-    let me = std::process::id();
-    cands
-        .iter()
-        .filter(|(pid, exe)| *pid != me && exe.ends_with(b"/Contents/MacOS/cysd"))
-        .map(|(pid, _)| *pid)
-        .collect()
+/// 실행 파일의 이름이 정확히 `cysd` 인가 — `cys-seatkeep`(살아 있는 좌석)이나 경로를 못 읽은 것은 아니다.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_cysd_exe(exe: &[u8]) -> bool {
+    exe.ends_with(b"/cysd")
 }
 
 fn run_rotate(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
@@ -24732,8 +25875,13 @@ fn run_rotate(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
         }
     } else {
         if cfg!(windows) && base {
-            let ok = run(&["daemon", "install"]).map(|o| o.status.success()).unwrap_or(false);
-            if !ok {
+            let out = run(&["daemon", "install"]);
+            for line in out.iter().flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect::<Vec<_>>()) {
+                if line.starts_with(TASK_LOWERED_MARK) {
+                    eprintln!("[rotate] ② {line}");
+                }
+            }
+            if !out.is_some_and(|o| o.status.success()) {
                 eprintln!("[rotate] ② 작업 등록 실패(daemon install)");
                 return ROTATE_RC_DAEMON;
             }
@@ -24961,6 +26109,11 @@ fn rotate_depts(exe: &std::path::Path) -> (String, bool) {
         rot.arg(&tool).arg("rotate").arg(name);
         let rotated = status_via_file_capped(rot, cap);
         let restored = if rotated == Some(true) {
+            if !wait_auto_restore_settled_on(Some(sock), cap.saturating_sub(start.elapsed())) {
+                eprintln!("[rotate] {name} 부서를 다시 켰지만 직원 자리가 돌아왔는지 아직 확인하지 못했습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
+                failed.push(name.clone());
+                continue;
+            }
             let mut res = cys::hidden_command(exe);
             res.args(["restore", "--include-master"]);
             // ★v114-dept-fd(할 일 16): 부서 좌석은 부서 폴더에서(저장 cwd 가 홈·미지정일 때만 채움).
@@ -24969,7 +26122,8 @@ fn rotate_depts(exe: &std::path::Path) -> (String, bool) {
             }
             res.env(cys::ENV_SOCKET, sock)
                 .env(cys::ENV_NO_AUTOSTART, cys::NO_AUTOSTART_ON);
-            status_via_file_capped(res, cap.saturating_sub(start.elapsed()).max(std::time::Duration::from_secs(1)))
+            // 위 기다림이 시한을 거의 다 썼어도, 다 선 자리를 확인하고 넘어갈 시간은 남긴다.
+            status_via_file_capped(res, cap.saturating_sub(start.elapsed()).max(std::time::Duration::from_secs(30)))
         } else {
             Some(false)
         };
@@ -25644,7 +26798,17 @@ fn resolve_role_or_surface(
 /// cycle-agent가 대상 surface를 quiescing(=채널 inbox 주입 보류)으로 마킹/해제한다(§2.2 S5).
 /// clear 직전 on, resume 후(또는 실패해도) off로 호출해 clear·복원 구간의 채널 주입을 봉한다.
 fn set_surface_quiescing(sid: u64, on: bool) -> Result<(), String> {
-    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ())
+    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ()).map_err(quiesce_gate_err)
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4)) 두 번째 관문의 거부(held_human·held_unjudged)를 96(「지금은 아님」)으로 —
+/// 그 밖 오류는 그대로(종전 끝 코드).
+fn quiesce_gate_err(e: String) -> String {
+    if e.contains("held_human") || e.contains("held_unjudged") {
+        format!("{CYCLE_HELD_TOKEN} 비우기 직전 관문 — {e}")
+    } else {
+        e
+    }
 }
 
 /// ★(0.14.42 · RR1-ROLE-1) 사이클 표지 끔이 싣는 결과 — 데몬 clear 가드는 이것으로 '사이클 끝'을 판정한다(추측하지 않는다).
@@ -26444,6 +27608,9 @@ fn cycle_cleared_reinject_err(e: String, sid: u64, role: &str) -> String {
 struct CycleClaim {
     sid: u64,
     held: bool,
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의 자체가 실패했다(RPC 오류) — 우선 좌석 대상이면
+    /// 부르는 쪽이 진행하지 않는다(관문 없이 가는 길을 남기지 않는다). 모르는 답(구 데몬)은 실패가 아니다.
+    query_failed: bool,
 }
 
 impl CycleClaim {
@@ -26461,9 +27628,17 @@ impl CycleClaim {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[cycle 0/7] 단일 비행 점유 질의 불가({e}) — 종전처럼 진행한다(중복 집행 차단만 빠진다)");
-                    return Ok(CycleClaim { sid, held: false });
+                    return Ok(CycleClaim { sid, held: false, query_failed: true });
                 }
             };
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문의 덧칸 `gate` — held 는 기다리지 않고 곧바로 96(데몬이 다시 본다 · 답 글은 데몬이 싣는다).
+            if let Some(gate) = r["gate"].as_str().filter(|g| g.starts_with("held_")) {
+                let tail = gate_text_or(&r, "다시 맡기지 않는다 — 대화가 조용해지면 데몬이 대신 누른다");
+                return Err(format!(
+                    "{CYCLE_HELD_TOKEN} surface:{sid} 관문 {gate} — 지금은 아님(사람과 대화 중이거나 판정이 서지 않았다). 저장 지시·clear \
+                     송신 0건 · {tail}"
+                ));
+            }
             return match r["claim"].as_str() {
                 Some("busy") => {
                     let now = std::time::Instant::now();
@@ -26494,13 +27669,21 @@ impl CycleClaim {
                         },
                     ))
                 }
+                Some("stale") if r["gate"].as_str() == Some("self_sync_denied") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 는 이 1콜을 낸 좌석 자신이다(관문 self_sync_denied) — 자기 순환은 동기 1콜이 아니라 \
+                     맡김(--detach)으로만 한다(저장 지시·clear 송신 0건)"
+                )),
+                Some("stale") if r["gate"].as_str() == Some("no_live_fire") => Err(format!(
+                    "{CYCLE_SKIPPED_TOKEN} surface:{sid} 에 풀리지 않은 컨텍스트 통보가 없다(관문 no_live_fire) — 자기 순환은 통보가 살아 있을 \
+                     때만 맡긴다(저장 지시·clear 송신 0건)"
+                )),
                 Some("stale") => Err(format!(
                     "{CYCLE_SKIPPED_TOKEN} 통보 {} 뒤 surface:{sid} 의 사이클이 이미 끝났다 — 같은 통보를 다시 집행하지 않는다(저장 지시·clear \
                      송신 0건 · 재집행 금지)",
                     fire.unwrap_or("-"),
                 )),
-                Some("claimed") => Ok(CycleClaim { sid, held: true }),
-                _ => Ok(CycleClaim { sid, held: false }),
+                Some("claimed") => Ok(CycleClaim { sid, held: true, query_failed: false }),
+                _ => Ok(CycleClaim { sid, held: false, query_failed: false }),
             };
         }
     }
@@ -26512,6 +27695,11 @@ impl Drop for CycleClaim {
             let _ = request("surface.cycle_claim", json!({"surface_id": self.sid, "release": true}));
         }
     }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 관문 대상 우선 좌석(데몬 `cycle_jobs::CYCLE_PRIORITY_ROLES` 와 같은 셋).
+fn cycle_gate_priority_role(role: &str) -> bool {
+    matches!(role, "master" | "ceo" | "cso")
 }
 
 /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 검증자 좌석 주입 직렬화(`surface.inject_lock`). 비동기 사이클(`--detach` · 데몬 동시 상한 5 = 일반 2 + 우선 3)이
@@ -26527,7 +27715,8 @@ struct InjectLock {
 impl InjectLock {
     fn acquire(sid: u64, deadline: std::time::Instant) -> Self {
         loop {
-            match request("surface.inject_lock", json!({"surface_id": sid})) {
+            // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K · T2) 데몬 발 작업 자식은 오너 토큰을 싣는다 — 부서 인가표에서 잠금이 조용히 빠지지 않게.
+            match request("surface.inject_lock", with_owner_token(json!({"surface_id": sid}))) {
                 Ok(r) if r["lock"].as_str() == Some("locked") => return InjectLock { sid, held: true },
                 Ok(r) if r["lock"].as_str() == Some("busy") && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -26541,7 +27730,171 @@ impl InjectLock {
 impl Drop for InjectLock {
     fn drop(&mut self) {
         if self.held {
-            let _ = request("surface.inject_lock", json!({"surface_id": self.sid, "release": true}));
+            let _ = request("surface.inject_lock", with_owner_token(json!({"surface_id": self.sid, "release": true})));
+        }
+    }
+}
+
+/// ★A3(TICKET=cysr-1124-win-resume-A-1217 · DESIGN §1-2 규칙 2 ⓐ · N1·N2) 기계 순환 /clear 의 좌석별 1회용 예약 — `keep()` 하지 않고 버려지면
+/// (clear 가 확실히 안 들어간 갈래) 지운다. 내용 = {surface, boot_epoch(이 레인 데몬 표식), at(초)} · 대화 번호는 적지 않는다(N1 · 한 번 놓쳐도 다음 순환에서 붙음).
+struct CycleReserve {
+    path: Option<std::path::PathBuf>,
+    kept: bool,
+    facts: Option<cys::mission_gate::ReserveFacts>,
+    /// ★1.1.24(설계 5-E) /clear 직전 좌석이 쥔 대화(예약 파일 쓰기 성패와 무관) · 결속 창의 관측.
+    seat_from: Option<String>,
+    seat_seen: SeatConvSeen,
+}
+
+impl CycleReserve {
+    fn write(sid: u64) -> Self {
+        let socket = cys::socket_path();
+        let path = cys::lane::cycle_reserve_path(&socket, &sid.to_string());
+        let boot_epoch = std::fs::read(cys::lane::epoch_path(&socket))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["daemon_epoch"].as_f64());
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // ★(codex A-1R MAJOR 1) /clear 직전 이 좌석 claude 가 쥔 대화(임대 결속 · 윈 statusline 없음과 무관) — 못 읽으면 None(훅이 따라가지 않음)
+        let from_conversation = seat_conversation_probe(sid);
+        let seat_from = from_conversation.clone();
+        let facts = cys::mission_gate::ReserveFacts { surface: sid.to_string(), boot_epoch, at, from_conversation, to_conversation: None };
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        match cys::atomic_write_json(&path, &facts) {
+            Ok(()) => Self { path: Some(path), kept: false, facts: Some(facts), seat_from, seat_seen: SeatConvSeen::Unread },
+            Err(e) => {
+                eprintln!("[cycle] ⚠ 순환 예약 쓰기 실패({e}) — 이번 /clear 뒤 임무 대장의 대화 칸이 따라가지 않는다(재시작 이어받기는 거절 쪽 · 오늘과 같음)");
+                Self { path: None, kept: false, facts: None, seat_from, seat_seen: SeatConvSeen::Unread }
+            }
+        }
+    }
+
+    fn keep(&mut self) {
+        self.kept = true;
+    }
+
+    /// ★(codex A-4R MAJOR 1) **도착 대화 결속은 순환 도구가 한다**(훅 아님) — /clear 송신 뒤 이 좌석 claude 가 쥔 대화(임대)가 출발 대화와 달라질 때까지
+    /// 짧게 기다려 `to_conversation` 을 적는다. 훅은 이 결속이 있는 예약으로만 따라간다(결속 = 기계 순환이 만든 바로 그 전이의 독립 증거 ·
+    /// 대장·예약 쓰기 실패가 겹쳐도 뒤 사람 /clear 대화로 번지지 않음). 못 보거나 못 적으면 예약을 지운다(거짓 거절 쪽).
+    fn bind_arrival(&mut self, sid: u64) {
+        // 깃발 0 = 예약 파일이 없으면 종전처럼 아무것도 보지 않는다(1.1.23 그대로 · master#0a67bddd).
+        if !self.kept || (self.path.is_none() && !cycle_gate_enabled_cli()) {
+            return;
+        }
+        let from = self.seat_from.clone();
+        let bind_secs = cycle_reserve_bind_secs();
+        // ★(codex A-5R MAJOR 1) 상한은 **벽시계**로 지킨다 — 관측(identify·surface.list RPC)은 따로 도는 스레드에서 하고, 여기서는 채널을 상한까지만 기다린다
+        //   (RPC 가 무응답 상한 40초·무제한으로 걸려도 재주입·quiescing 해제가 늦지 않게 · 남은 스레드는 결과를 버린다).
+        // ★1.1.24(설계 5-E) 읽을 때마다 보낸다 — 같은 대화를 한 번이라도 읽었는가(80) 와 한 번도 못 읽었는가(81) 를 가른다.
+        let mut seen = SeatConvSeen::Unread;
+        if let Some(from) = from.clone() {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(bind_secs);
+            let from_t = from.clone();
+            std::thread::spawn(move || {
+                while std::time::Instant::now() < deadline {
+                    if let Some(c) = seat_conversation_probe(sid) {
+                        let moved = c != from_t;
+                        if tx.send(c).is_err() || moved {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+            while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(c) if c != from => {
+                        seen = SeatConvSeen::Moved(c);
+                        break;
+                    }
+                    Ok(_) => seen = SeatConvSeen::Same,
+                    Err(_) => break,
+                }
+            }
+        }
+        self.seat_seen = seen.clone();
+        let (Some(p), Some(f)) = (self.path.clone(), self.facts.clone()) else { return };
+        let to = match seen {
+            SeatConvSeen::Moved(c) => Some(c),
+            _ => None,
+        };
+        let bound = to.is_some() && cys::atomic_write_json(&p, &cys::mission_gate::ReserveFacts { to_conversation: to, ..f }).is_ok();
+        if !bound {
+            let removed = std::fs::remove_file(&p).is_ok() || !p.exists();
+            eprintln!(
+                "[cycle] 순환 예약 도착 대화 결속 못 함({bind_secs}초) — {}(미결속 예약으로는 훅이 따라가지 않는다 · 거절 쪽)",
+                if removed { "예약 삭제" } else { "예약 삭제 실패 · 파일 남음" } // ★(codex A-5R MINOR) 고지 = 실제 상태
+            );
+            self.path = None;
+        }
+    }
+}
+
+/// ★(codex A-4R MAJOR 1) /clear 뒤 새 대화 임대가 서기를 기다리는 상한(초) — 실측 follow 6~8초.
+const CYCLE_RESERVE_BIND_SECS: u64 = 20;
+
+/// 시험 전용 — 좌석 대화 읽기 대본(차례로 답 · 마지막 값 되풀이). None = 실제 판독.
+#[cfg(test)]
+static SEAT_CONV_TEST_SCRIPT: std::sync::Mutex<Option<std::collections::VecDeque<Option<String>>>> = std::sync::Mutex::new(None);
+
+/// 좌석 `sid` 가 지금 쥔 대화(못 읽음 = None) — 순환 예약의 앞 값 · 결속의 뒤 값이 같은 판독을 쓴다.
+fn seat_conversation_probe(sid: u64) -> Option<String> {
+    #[cfg(test)]
+    {
+        let mut g = SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.as_mut() {
+            return if q.len() > 1 { q.pop_front().flatten() } else { q.front().cloned().flatten() };
+        }
+    }
+    restore_daemon_gen().and_then(|g| seat_conversation_now(sid, &g).ok().flatten())
+}
+
+/// 결속 대기 상한(시험은 clear 확인 창 덮개를 같이 쓴다 — 제품 값 무변경).
+fn cycle_reserve_bind_secs() -> u64 {
+    #[cfg(test)]
+    {
+        let o = CLEAR_VERIFY_SECS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if o != 0 {
+            return o.min(CYCLE_RESERVE_BIND_SECS);
+        }
+    }
+    CYCLE_RESERVE_BIND_SECS
+}
+
+/// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E) /clear 뒤 좌석이 쥔 대화의 관측.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeatConvSeen {
+    /// 창 안에 한 번도 못 읽음(또는 결속을 돌리지 않음).
+    Unread,
+    /// 읽었고 앞 값과 같았다.
+    Same,
+    /// 앞 값과 다른 대화를 읽었다.
+    Moved(String),
+}
+
+/// 6단계 실효 판정(순수) — 상태줄 앞 값이 있으면 그것(지금 그대로 · 좌석 대화는 보지 않음) · 없으면 좌석이 쥔 대화(앞 = /clear 직전 · 뒤 = 결속 관측).
+/// 못 읽음은 「안 바뀜」 이 아니다 = 측정 불능(81 · 화면 유휴 재주입) 쪽.
+/// ★(master#0a67bddd · 설계 D5 와 다름) 둘째 증거는 `CYS_CYCLE_GATE` 뒤 — 깃발 0 = 1.1.23 그대로(상태줄 없으면 81).
+fn clear_effect_with_seat(gate_on: bool, status_pre: Option<&str>, status_post: Option<&str>, seat_from: Option<&str>, seat: &SeatConvSeen) -> (ClearEffect, &'static str) {
+    if status_pre.is_some() || !gate_on {
+        return (clear_effect_verdict(status_pre, status_post), "session_file 교체");
+    }
+    match (seat_from, seat) {
+        (Some(_), SeatConvSeen::Moved(_)) => (ClearEffect::Verified, "좌석 대화 교체"),
+        (Some(_), SeatConvSeen::Same) => (ClearEffect::Unverified, "좌석 대화 교체"),
+        _ => (clear_effect_verdict(None, None), "session_file 교체"),
+    }
+}
+
+impl Drop for CycleReserve {
+    fn drop(&mut self) {
+        if !self.kept {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -26575,6 +27928,12 @@ fn run_cycle_agent(
         let budget = CycleBudget::new(timeout);
         // ★(0.14.42 · clear 가드 v3) 0단계 — 사이클 단일 비행 점유(저장 지시 전 · 송신 0건에서 건너뛴다). 끝날 때(모든 경로) 놓는다.
         let _claim = CycleClaim::acquire(sid, fire.as_deref(), budget.claim_wait)?;
+        // (VERIFY-CDL-1 m1 ①) 깃발 끔 = 1.1.23(경고 뒤 진행) — 멈춤은 깃발 켬에서만.
+        if _claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli() {
+            return Err(format!(
+                "surface:{sid}({role_name}) 우선 좌석인데 점유 질의(관문)가 실패했다 — 관문 없이 비우지 않는다(저장 지시·clear 송신 0건 · 데몬 상태를 확인하고 다시)"
+            ));
+        }
         // clear 명령 선확정 — 저장만 시키고 clear 못하는 어정쩡한 상태 방지
         let agent = entry["agent"].as_str().map(String::from);
         let spec = cycle_spec_or_explicit_clear(
@@ -26673,8 +28032,15 @@ fn run_cycle_agent(
         let cwd_round = std::path::PathBuf::from(format!("{cwd}/_round"));
         let pack_round = cys::pack::pack_dir().join("round");
         let role_todo = format!("{}_TODO.md", role_name.to_uppercase().replace('-', "_"));
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9) 역할 전용 저장 목록 — cso = 자기 TODO 하나(깃발 없음) ·
+        //   master = 팩 MASTER_TODO·SESSION_STATE(CYS_CYCLE_ROLE_SAVE_MASTER=0 이면 아래 종전 목록 · R12). 호출자가 --save-file 을 주면 그것이 이긴다.
+        //   ★(master#e39700e4) CYS_CYCLE_GATE=0 이면 역할 전용 목록도 쓰지 않는다(1.1.23 그대로) — cso 복원이 <cwd>/_round/SESSION_STATE.md 를 읽어서
+        //   (아래 resume 줄 `let ss = if role.starts_with("cso") … cwd_round.join("SESSION_STATE.md")`) 깃발 0 에서 그 파일을 저장 검사에서 빼면 해가 없다고 할 수 없다.
+        let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli());
         let files: Vec<String> = if !save_files.is_empty() {
             save_files
+        } else if let Some(v) = role_files {
+            v
         } else {
             // 기본 탐지: <cwd>/_round 전체 + pack/round의 '대상 역할 소유분'만 — 절대지침이
             // todo·SESSION_STATE 정본을 pack/round로 통일했으므로(앵커5·6) 거기 저장분도
@@ -26945,6 +28311,10 @@ fn run_cycle_agent(
                 "[cycle] residual_window={:.1}s (검증자 allow→clear · 이 구간은 kill-switch 회수 불가)",
                 allow_at.elapsed().as_secs_f64()
             );
+            // ★A3(TICKET=cysr-1124-win-resume-A-1217 · 규칙 2 ⓐ · N1·N2) /clear 송신 **직전** 이 좌석의 1회용 순환 예약 — 임무 대장의 대화 칸이
+            //   이 기계 순환의 새 대화를 따라가게 하는 유일한 증거(사람 /clear 에는 없다). 효과 확인(statusline · rc=81) **앞**이라 윈에서도 선다.
+            //   clear 가 확실히 안 들어간 갈래(거부·0바이트)는 가드가 지운다 · 결과 불명·송신됨은 남긴다(훅이 300초 안에 쓰고 지운다).
+            let mut reserve = CycleReserve::write(sid);
             match request(
                 "surface.send_text",
                 json!({"surface_id": sid, "text": clear, "clear_first": true, "quiet": true, "refuse_on_approval": true}),
@@ -26956,6 +28326,7 @@ fn run_cycle_agent(
                     if r.get("submitted") == Some(&json!(false)) {
                         return Err(cycle_clear_refused_msg(&r));
                     }
+                    reserve.keep(); // ★A3 원자 송신 성공(제출 거부 아님) — 예약을 남긴다
                     // autopilot KEYS_SENT_MARKERS는 성공 응답 뒤에만 찍는다(송신 0건 오기록 금지).
                     eprintln!("[cycle 5/7] 입력 버퍼 정리 + '{clear}' (원자 송신)");
                 }
@@ -26995,11 +28366,13 @@ fn run_cycle_agent(
                             e
                         }
                     })?;
+                    reserve.keep(); // ★A3 3분할 폴백의 Return 까지 들어감
                 }
                 Err(e) => {
                     if is_write_outcome_unknown(&e) {
                         // ★(B-360 R2) never re-sent; the session_file check below sees a late landing
                         eprintln!("[cycle 5/7] '{clear}' outcome unknown (may still be typed — not re-sent) — the effect check decides");
+                        reserve.keep(); // ★A3 늦게 들어갈 수 있다 — 예약을 남긴다(쓰는 쪽 = 훅 · 300초 창)
                         clear_unknown = Some(e);
                     } else {
                         // ★(B-360 R2) zero bytes at the writer journal: the clear was never typed — the guard hears not_cleared
@@ -27015,11 +28388,21 @@ fn run_cycle_agent(
                 }
             }
 
+            reserve.bind_arrival(sid); // ★(codex A-4R MAJOR 1) 재주입([RESUME] = 훅) 전에 도착 대화를 결속
             // 6) 실효를 먼저 확인한다. 키 송신만으로는 디렉티브·RESUME 재주입 자격이 없다.
             let clear_verify_window = clear_verify_secs();
             eprintln!("[cycle 6/7] clear 실효 확인 (statusline session_file 교체, 최대 {clear_verify_window}s)");
+            let mut seat_basis = false;
             let effect = match pre_session_file.as_deref() {
-                None => clear_effect_verdict(None, None),
+                // ★1.1.24(설계 5-E · C1 · 깃발 뒤 master#0a67bddd) 상태줄 앞 값이 없으면 좌석이 쥔 대화(결속 관측)를 둘째 증거로.
+                None => {
+                    let (v, basis) = clear_effect_with_seat(cycle_gate_enabled_cli(), None, None, reserve.seat_from.as_deref(), &reserve.seat_seen);
+                    if v != ClearEffect::Unmeasurable {
+                        seat_basis = true;
+                        eprintln!("[cycle 6/7] 상태줄 없음 — {basis} 로 판정: {}", if v == ClearEffect::Verified { "비워짐 확인" } else { "교체 관측 안 됨" });
+                    }
+                    v
+                }
                 Some(pre) => {
                     let deadline = budget.post_clear(clear_verify_window);
                     loop {
@@ -27095,9 +28478,10 @@ fn run_cycle_agent(
                     // 가드는 이 통보를 풀지 않는다(같은 --fire 재집행 · autopilot 재시도 가능) — 늦게 발효한 clear 는 재주입이 없으므로
                     // 재집행이 지침·재개 포인터를 넣는다.
                     outcome = CycleOutcome::NotCleared;
+                    let (window, what) = if seat_basis { (cycle_reserve_bind_secs(), "좌석 대화") } else { (clear_verify_window, "session_file") };
                     Err(format!(
-                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {clear_verify_window}s 안에 \
-                         session_file 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
+                        "{CLEAR_UNVERIFIED_TOKEN} clear 를 송신했으나 {window}s 안에 \
+                         {what} 교체가 관측되지 않았다 — clear 실행을 확인하지 못했다(대상이 작업 \
                          중이었다면 /clear 가 대기 메시지로 들어갔을 수 있다). \
                          디렉티브·RESUME 을 재주입하지 않았다. 성공으로 읽지 마라"
                     ))
@@ -27150,9 +28534,9 @@ fn run_cycle_agent(
         // 재개 성공/실패와 무관하게 quiescing 해제 — 실패로 master가 quiescing에 갇혀 채널이
         // 영구 보류되는 것을 막는다(master 자기보고 안전망과 별개의 결정론 해제). 결과를 싣는다(RR1-ROLE-1).
         // 사람 초안 거부(rc 85 머리표)는 표지 켬 뒤 어느 단계든 clear 가 제출되지 않았다(원자 거부 송신 0건 · 3분할 C-u·본문·Return 거부).
-        // ★⑯(1.1.7 · 합성) 승인·질문 창 거부(`approval_screen` · 쓰기 전 거부 = 바이트 0)도 clear 미제출이다 — 같은 접기.
+        // ★⑯(1.1.7 · 합성) 승인·질문 창 거부(`approval_screen` · 쓰기 전 거부 = 바이트 0)도 clear 미제출이다 — 같은 접기. 정비 중 거절(`update_quiesced`)도 같다.
         if clear_result.as_ref().is_err_and(|e| {
-            e.starts_with(CYCLE_HUMAN_DRAFT_TOKEN) || e.starts_with(&format!("{}:", cys::ERR_APPROVAL_SCREEN))
+            e.starts_with(CYCLE_HUMAN_DRAFT_TOKEN) || e.starts_with(&format!("{}:", cys::ERR_APPROVAL_SCREEN)) || e.starts_with("update_quiesced:")
         }) {
             outcome = CycleOutcome::NotCleared;
         }
@@ -27173,7 +28557,7 @@ enum RecoverPin {
     /// 저장 핀 없음(항목 없음 · 세션 칸 빔 · 묘비) — 지금처럼 새 대화.
     Absent,
     /// 핀 묶음으로 잇는다.
-    Resume { session: String, cwd: String, config_dir: Option<String> },
+    Resume { session: String, cwd: String, config_dir: Option<String>, daemon_default: Option<String> },
     /// 핀이 있는데 못 잇거나 핀 유무를 모른다 — 새 대화로 내려가지 않고 rc 93.
     Held(String),
     /// 저장 자리에 세션 파일이 없다 — 좌석 복구는 rc 93, `--resume-saved` 는 지금처럼 새 대화.
@@ -27185,7 +28569,7 @@ fn recover_pin_session(entry: &Value) -> Option<&str> {
 }
 
 /// 이 역할의 저장 항목 중 세션이 있는 것(묘비 역할 = 없음). 저장 목록 칸이 없으면 응답을 믿을 수 없다.
-fn recover_saved_pins<'a>(topo: &'a Value, role: &str) -> Result<Vec<&'a Value>, String> {
+fn recover_saved_pins<'a>(topo: &'a Value, role: &str, windows: bool) -> Result<Vec<&'a Value>, String> {
     // 데몬이 파일을 못 읽어 준 빈 목록은 「핀 없음」이 아니다(표시 없는 옛 데몬 응답은 지금처럼 목록을 그대로 믿는다).
     if topo["saved_unreadable"].as_bool() == Some(true) {
         return Err("데몬이 저장 목록을 읽지 못했다".into());
@@ -27195,10 +28579,26 @@ fn recover_saved_pins<'a>(topo: &'a Value, role: &str) -> Result<Vec<&'a Value>,
     if tombstoned {
         return Ok(Vec::new());
     }
-    Ok(saved
-        .iter()
-        .filter(|e| e["role"].as_str() == Some(role) && recover_pin_session(e).is_some())
-        .collect())
+    let rows = saved.iter().filter(|e| e["role"].as_str() == Some(role));
+    let pins: Vec<_> = rows.clone().filter(|e| recover_pin_session(e).is_some()).collect();
+    // restore 가 먼저 띄울 번호 없는 줄과 이을 핀이 어긋나면 뒷줄의 계정으로 조용히 바꾸지 않는다.
+    if let Some(pin) = pins.first() {
+        let cwd = |e: &Value| e["cwd"].as_str().filter(|p| !p.trim().is_empty()).map(|p| pin_path_key(p, windows));
+        let profile = |e: &Value| cys::restore_config_dir(e).ok().flatten()
+            .filter(|p| !p.trim().is_empty()).map(|p| pin_path_key(&p, windows));
+        for row in rows.take_while(|e| recover_pin_session(e).is_none()) {
+            let Some(agent) = row["agent"].as_str().filter(|a| !a.trim().is_empty()) else { continue };
+            // restore 도 계정을 믿을 수 없는 줄은 띄우지 않고 다음 줄로 간다.
+            if cys::restore_config_dir(row).is_err() { continue; }
+            if pin["agent"].as_str() != Some(agent)
+                || cwd(row).is_some_and(|p| cwd(pin).as_ref() != Some(&p))
+                || profile(row).is_some_and(|p| profile(pin).as_ref() != Some(&p))
+            {
+                return Err(format!("{SAVED_PIN_CONFLICT} — 이 창에서 전에 쓰던 계정과 폴더가 맞는지 확인한 뒤 그 대화를 직접 다시 열어 주세요"));
+            }
+        }
+    }
+    Ok(pins)
 }
 
 const SAVED_PIN_CONFLICT: &str = "이 역할의 저장 항목이 서로 다르다(세션·작업 폴더·프로필·agent)";
@@ -27210,6 +28610,10 @@ fn pin_path_key(path: &str, windows: bool) -> String {
         return cys::claude_tui::normalize_profile_path(std::path::Path::new(path), true);
     }
     path.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn windows_seat_account_matches(seat: &Value, dir: &str) -> bool {
+    seat["claude_config_dir"].as_str().is_some_and(|p| pin_path_key(p, true) == pin_path_key(dir, true))
 }
 
 /// 같은 역할의 저장 항목끼리 핀 묶음(세션·cwd·프로필·agent)이 다른가 — 다르면 어느 쪽이 진짜 핀인지 모른다.
@@ -27226,7 +28630,7 @@ fn saved_pins_conflict(pins: &[&Value], windows: bool) -> bool {
 /// 핀이 걸려 있는가(또는 모르는가) — 그렇다면 이 뒤의 어떤 실패도 rc 1 로 나가면 안 된다.
 fn recover_pin_at_stake(topo: &Result<Value, String>, role: &str) -> bool {
     match topo {
-        Ok(t) => !recover_saved_pins(t, role).is_ok_and(|pins| pins.is_empty()),
+        Ok(t) => !recover_saved_pins(t, role, cfg!(windows)).is_ok_and(|pins| pins.is_empty()),
         Err(_) => true,
     }
 }
@@ -27246,7 +28650,7 @@ fn recover_pin_verdict(
         Ok(t) => t,
         Err(e) => return RecoverPin::Held(format!("저장 목록 조회 실패: {e}")),
     };
-    let pins = match recover_saved_pins(topo, role) {
+    let pins = match recover_saved_pins(topo, role, windows) {
         Ok(p) => p,
         Err(why) => return RecoverPin::Held(why),
     };
@@ -27289,10 +28693,14 @@ fn recover_pin_verdict(
         return RecoverPin::Held(format!("agent '{agent}' 에 재개 인자가 없다"));
     };
     let fallback = spec["resume_arg_fallback"].as_str().unwrap_or("--continue");
-    match resolve_resume_suffix(agent, arg, Some(session), config_dir.as_deref(), Some(&cwd), fallback) {
+    // restore 와 같이 조회·임대에는 데몬 기본값을 쓰되 새 좌석의 기록값으로 넘기지 않는다.
+    let daemon_default = pin[cys::DAEMON_DEFAULT_CONFIG_DIR].as_str()
+        .filter(|_| config_dir.is_none() && restore_home_session(agent, true, Some(session)).is_some());
+    let account = config_dir.as_deref().or(daemon_default);
+    match resolve_resume_suffix(agent, arg, Some(session), account, Some(&cwd), fallback) {
         None => RecoverPin::SessionFileMissing(format!("저장 대화({session})의 세션 파일이 없다")),
         Some(suffix) if !suffix.contains(session) => RecoverPin::Held(format!("저장 대화({session})를 이을 재개 인자가 없다")),
-        Some(_) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir },
+        Some(_) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir, daemon_default: daemon_default.map(String::from) },
     }
 }
 
@@ -27303,7 +28711,7 @@ fn launch_pin_verdict(role: &str, agent: &str, caller_cwd: Option<&str>) -> Reco
     let saved_cwd = topo
         .as_ref()
         .ok()
-        .and_then(|t| recover_saved_pins(t, role).ok())
+        .and_then(|t| recover_saved_pins(t, role, cfg!(windows)).ok())
         .and_then(|pins| pins.first().and_then(|p| p["cwd"].as_str().map(String::from)))
         .filter(|c| std::path::Path::new(c).is_dir());
     let spec = load_agent_spec(agent).unwrap_or(Value::Null);
@@ -27409,6 +28817,13 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         if let (RecoverPin::Held(why) | RecoverPin::SessionFileMissing(why), Some((r, _))) = (&pin, &pin_lookup) {
             return Err(format!("{r}: {why}"));
         }
+        if let RecoverPin::Resume { config_dir, daemon_default, .. } = &pin {
+            let account = config_dir.as_deref().or(daemon_default.as_deref());
+            if cfg!(windows) && agent == "claude" && account.is_some_and(|dir| !windows_seat_account_matches(&entry, dir)) {
+                let cmd = if seat_pin_role(&entry) == Some("master") { "cys restore --include-master" } else { "cys restore" };
+                return Err(format!("surface:{sid} 셸에서 저장 대화의 계정을 확인할 수 없습니다. 빈 셸을 확인한 뒤 `{cmd}` 를 실행하세요"));
+            }
+        }
         // ★조각 1: 거둔 역할을 되돌린 뒤에 기동한다 — 새 에이전트의 시작 훅이 역할 없는 좌석으로 보면 남의 역할에 재결합할 수 있다.
         if let (RecoverPin::Resume { session, .. }, Some((r, _)), true) = (&pin, &pin_lookup, entry["role"].is_null()) {
             request("role.restore_released", json!({"surface_id": sid, "role": r, "session_id": session}))
@@ -27431,7 +28846,7 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(200));
         // ★조각 1: 저장 핀을 잇는 경로는 in-seat restore 와 같이 restore=true 다 — 핀의 프로필이 명령줄에 실려야 그 대화를 찾는다.
         let (sess, restore_pin, rec_cwd, rec_cfg) = match pin {
-            RecoverPin::Resume { session, cwd, config_dir } => (Some(session), true, Some(cwd), config_dir),
+            RecoverPin::Resume { session, cwd, config_dir, daemon_default } => (Some(session), true, Some(cwd), config_dir.or(daemon_default)),
             _ => (
                 // (4b) topology에 영속된 session_id가 있으면 정확한 세션 재개(없으면 fallback)
                 entry["session_id"].as_str().map(String::from),
@@ -27590,10 +29005,16 @@ fn restore_inject_claim(sid: u64) -> bool {
     //   낡은 표식을 갈아 끼우는 경우는 그 창이 TTL 만큼 넓어 경합이 사실상 없고, 설령 겹쳐도
     //   귀결은 「말이 두 번」이라 위 fail-open 원칙과 같은 방향이다.
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(_) => true,
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let tok = restore_mark_token_take(sid);
+            let _ = f.write_all(tok.as_bytes()); // ★(codex 1R MAJOR 3) 소유 토큰 — 해제는 이 토큰일 때만
+            true
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // 낡은 표식 → 시각을 전진시키고 내가 넣는다(위 is_duplicate 가 이미 낡았다고 판정했다).
-            std::fs::write(&path, b"").is_ok() || true
+            let tok = restore_mark_token_take(sid);
+            std::fs::write(&path, tok.as_bytes()).is_ok() || true
         }
         Err(e) => {
             // ★(v112-restore) fail-open 은 유지하되 **조용히 열지 않는다** — 윈에서 이 분기가 매번 열려
@@ -27605,6 +29026,56 @@ fn restore_inject_claim(sid: u64) -> bool {
             );
             true
         }
+    }
+}
+
+/// ★(codex 1R MAJOR 4) phoenix 가 「원래 대화로 기동 줄이 들어간 시도」 로 세는 **유일한** 역할별 증거 줄의 표지 — 진행 문구(「재연결…」·
+/// 「재기동…」)·준비 실패·0바이트 거절은 이 줄을 내지 않는다(javis_phoenix.py `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음).
+const RESTORE_LAUNCH_RETURNED_MARK: &str = "원래 대화 기동 줄 Return 보냄";
+
+/// ★(316 VERIFY D-1 · master#426f265d) 접미 없이(원래 대화 없이) 기동 명령 글을 친 좌석의 줄 표지 — phoenix 는 이 회차를 시도로 센다
+/// (보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만 · javis_phoenix.py `RESTORE_FRESH_LAUNCH_MARK` 와 글자 같음).
+const RESTORE_FRESH_LAUNCH_MARK: &str = "원래 대화 없이 새 대화로 기동";
+
+/// (순수) 그 좌석의 이 회차 증거 줄 — 원래 대화를 잇는 기동 줄 Return(우선) · 아니면 접미 없는 기동 · 둘 다 아니면 없음.
+fn restore_launch_evidence(role: &str, sid: u64, resumed_returned: bool, fresh_sent: bool) -> Option<String> {
+    if resumed_returned {
+        Some(format!("· {role}: {RESTORE_LAUNCH_RETURNED_MARK}(surface:{sid})"))
+    } else if fresh_sent {
+        Some(format!("· {role}: {RESTORE_FRESH_LAUNCH_MARK}(surface:{sid})"))
+    } else {
+        None
+    }
+}
+
+/// 이 회차가 그 좌석에 원래 대화를 잇는 기동 줄을 치고 Return 까지 보냈으면(또는 원래 대화 없이 기동 명령을 쳤으면) 역할별 증거 줄 1개.
+fn restore_print_launch_returned(role: &str, seat: Option<u64>) {
+    if let Some(line) = seat.and_then(|s| restore_launch_evidence(role, s, launch_returned_resumed(s), launch_sent_fresh(s))) {
+        println!("{line}");
+    }
+}
+
+/// ★(codex 1R MAJOR 3) 이 프로세스가 잡은 복원 1회 표식의 소유 토큰(좌석 → 토큰). 표식 파일 본문에 같은 토큰을 쓴다.
+static RESTORE_MARK_TOKENS: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
+
+/// 새 소유 토큰을 만들어 이 좌석의 것으로 기록하고 돌려준다(pid · 나노초 · 좌석).
+fn restore_mark_token_take(sid: u64) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tok = format!("cys-restore-mark {} {nanos} {sid}", std::process::id());
+    RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(sid, tok.clone());
+    tok
+}
+
+/// ★(B2 ⓒ) 복원 1회 표식 해제 — 이 회차가 그 좌석에 넣으려던 기동이 **실패로 확정**됐을 때만 부른다(표식 = 「넣었다」 의 기록).
+/// ★(codex 1R MAJOR 3) **이 프로세스가 잡은 표식만**(파일 본문 = 내 소유 토큰) 지운다 — 그 사이 다른 복원 프로세스가 다시 잡은 표식·
+/// 옛 판의 빈 표식·잡은 적 없는 좌석(launch-agent 가 부른 경우)은 그대로 둔다. 없거나 못 지우면 조용히 둔다(TTL 이 푼다 = 종전).
+fn restore_inject_mark_release(sid: u64) {
+    let Some(tok) = RESTORE_MARK_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&sid)) else {
+        return;
+    };
+    let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(sid));
+    if std::fs::read(&path).is_ok_and(|b| b == tok.as_bytes()) && std::fs::remove_file(&path).is_ok() {
+        eprintln!("[restore] 기동 실패 좌석 surface:{sid} 의 복원 1회 표식을 풀었다(다음 회차가 건너뛰지 않게)");
     }
 }
 
@@ -27899,6 +29370,7 @@ fn restore_launch_would_rename(role: &str, held_by_empty_seat: bool) -> bool {
 /// ★2판 ⑪(codex 1R): `run_restore` 의 기동 두 갈래 — 운영 = [`ProdRestoreLauncher`](종전 호출 그대로) ·
 /// 시험 = mock 데몬(topology) 위에서 **실제 루프**가 넘기는 인자(resume·sess·cfg)와 판정 뒤 처리를 잰다.
 trait RestoreLauncher {
+    fn windows_shell(&self) -> bool { cfg!(windows) }
     /// in-seat 재연결. 바깥 Err = 좌석에 0바이트(agent spec 해석 실패 · 입력줄 선정리 거부 — 건너뜀 · fresh 폴백 0) · 안 = `boot_agent_on_surface` 판정.
     #[allow(clippy::too_many_arguments)]
     fn in_seat(&mut self, sid: u64, role: &str, agent: &str, resume: bool, sess: Option<&str>,
@@ -28005,6 +29477,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
     let _kept_scope = KeptPaneScope::open("restore");
     let result = (|| -> Result<(usize, usize, usize), String> {
         let topo = request("system.topology", json!({}))?;
+        if topo["saved_unreadable"].as_bool() == Some(true) {
+            println!("restore: 저장 목록 읽기 실패");
+            return Err("데몬이 저장 목록을 읽지 못했습니다. topology.json의 읽기 권한과 파일 형식을 확인한 뒤 복원을 다시 시도하세요.".into());
+        }
         // ★SEAT(2026-07-17 실사고 수리): '역할이 등록됨'과 '그 좌석에 누가 앉아 있음'을 구분한다.
         // 종전 live 집합은 role 등록만 보고 skip 해서, role=master 를 쥔 **빈 셸**(agent 없는 좌석)이
         // 있으면 master 를 영영 부활시키지 못했다(phoenix·▶부서장 버튼·부트가 동시에 잠김).
@@ -28060,7 +29536,14 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
         //   복원이 끝났다고 말하면 안 되는 상태이기 때문이다. 다만 화면 문안은 갈라서, 사람이
         //   '기동이 깨졌다'(재시도)와 '관문을 통과시켜라'(1회 조치)를 혼동하지 않게 한다.
         let (mut ok, mut fail, mut gated) = (0usize, 0usize, 0usize);
+        // TICKET=cx-cysr-fix-l1-1225 — 서로 다른 대화도 같은 역할이면 이 회차에 한 자리만 쓴다.
+        let mut handled = std::collections::HashSet::<String>::new();
         for entry in saved {
+            // 구판의 빈 이름도 미상이다. resuming 앞 줄은 데몬이 이미 saved 로 돌려줬다.
+            let mut entry = entry;
+            if entry["agent"].as_str().is_some_and(|a| a.trim().is_empty()) {
+                entry["agent"] = Value::Null;
+            }
             // ★seatkeep-t1: 이 항목이 잡은 대화 임대(없음 = 노브 끔 · 대화 없음 · 바깥 갈래가 쥠).
             let mut lease_g: Option<cys::session_lease::Guard> = None;
             let Some(role) = entry["role"].as_str() else {
@@ -28079,6 +29562,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 println!("· {role}: 이미 가동 중 — 건너뜀");
                 continue;
             }
+            if handled.contains(role) {
+                let id = entry["session_id"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("번호 없음");
+                eprintln!("· {role:?}: 중복 저장 줄 건너뜀(대화 {id:?}) — `cys status`로 사용 중인 좌석이 없는지 확인한 뒤 원래 계정·폴더에서 에이전트의 대화 재개 목록을 보세요");
+                continue;
+            }
             let Some(agent) = entry["agent"].as_str() else {
                 // 스냅샷에 agent 가 없으면 무엇을 띄울지 결정론으로 알 수 없다(claim-role 로만 등록된
                 // pane). 좌석 유무와 무관하게 여기서 멈추는 것이 옳다 — 임의 기본값(claude) 추정은
@@ -28092,22 +29580,6 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 continue;
             };
             if let Some(l) = agy_door_restore_skip(role, agent) { println!("{l}"); continue; } // ★agy 좌석 문 — 실패 아님
-            // ★2R codex #2 수리(2026-09-11) — **항목별 override**: 전역 `--cwd`가 저장
-            // 엔트리를 전부 이기던 자리다. 이제 저장 cwd가 **진짜 작업 폴더**면 그것이 이기고,
-            // 홈·미지정("말해 주지 않은 값")일 때만 override가 채운다.
-            // · 고치려는 병: 참가자 기계의 자식 좌석 cwd가 홈으로 굳어 폴더 신뢰 관문에 갇힌 것.
-            // · 만들면 안 되는 병: 자기 워크트리에 사는 좌석을 master 폴더로 이주시키는 것
-            //   (복원 1회로 다중 프로젝트 함대가 무너진다 — 고치려던 것보다 큰 파괴).
-            // · 존재하지 않는 폴더는 채택하지 않는다(넷째 구멍): 좌석의 cwd는 **과거의 사실**
-            //   이라 삭제된 워크트리가 그대로 굳어 있을 수 있고, cysd는 그 값을 PTY 빌더에
-            //   직접 넣는다(state.rs) — 부활이 필요한 순간에 스폰이 깨진다. 없으면 다음 후보로.
-            let home = cys::home_dir().to_string_lossy().into_owned();
-            let target_cwd = restore_target_cwd(
-                entry["cwd"].as_str(),
-                cwd.as_deref(),
-                &home,
-                &|p| std::path::Path::new(p).is_dir(),
-            );
             // (W1) topology에 기록된 원 계정 config_dir을 넘긴다(구 topology=None → 기존 템플릿 동작).
             // ★D-mac-1: 관측 프로필 우선 · ★2판 ⑦⑧: 검증 실패·권위 없음 = 이 역할 기동 중단(claim 앞 — 잡은 것 0 ·
             //   새 대화 폴백도 하지 않는다: 다른 계정으로 뜨는 것이 10-08 한도 정지 사고다).
@@ -28121,6 +29593,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             };
             // (4b) saved entry의 session_id를 꺼내 정확한 세션 재개(없으면 fallback)
             let sess = entry["session_id"].as_str().map(String::from);
+            // 옛 홈 좌석의 데몬 기본값은 대화 확인용이다. 새 좌석의 계정 지정은 계속 데몬에 맡긴다.
+            let daemon_default = entry[cys::DAEMON_DEFAULT_CONFIG_DIR].as_str()
+                .filter(|_| restore_home_session(agent, !no_resume, sess.as_deref()).is_some());
+            let account = cfg.as_deref().or(daemon_default);
             // ★D-mac-2: 그 대화를 이미 다른 좌석이 잇고 있으면 이 좌석은 이어 붙이지 않는다(resume 끔 —
             //   `--continue` 폴백도 같은 폴더의 최신 대화를 집어 같은 사고를 내므로 함께 끈다).
             // ★2판 ②④(codex 1R): claim = 기동 직전(여기 = in-seat·fresh 두 기동 모두 이 아래) · 프로세스 내 집합 +
@@ -28131,7 +29607,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             let claim_only_busy = std::cell::RefCell::new(std::collections::HashSet::new());
             // ★seatkeep-t1(codex 6R): `--no-resume` = 저장 대화를 잇지 않는다 → 그 대화의 임대를 잡지 않는다(종전 claim 경로).
             let (sess, resume_dup, claim) = match restore_lease_pick(role, if no_resume { None } else { sess.as_deref() }, &busy_sessions,
-                                                                     empty_seats.get(role).map(|x| x.0), cfg.as_deref(),
+                                                                     empty_seats.get(role).map(|x| x.0), account,
                                                                      claim_dir.as_deref()) {
                 LeasePick::Off => restore_claim_for_launch(
                     sess,
@@ -28148,6 +29624,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     (sess, false, c)
                 }
                 LeasePick::Refuse { rc, line } => {
+                    handled.insert(role.to_owned());
                     println!("{line}");
                     if rc == EXIT_SESSION_WRITER_LIVE { lease_live += 1 } else { lease_unknown += 1 }
                     continue;
@@ -28159,6 +29636,32 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 println!("· {role}: 저장 대화를 이미 다른 좌석이 잇는 중 — 이어 붙이지 않고 새 대화로 기동(같은 jsonl 동시 쓰기 차단)");
             }
             let resume = !no_resume && !resume_dup;
+            // ★항목별 override: 실재하는 작업 폴더는 지키고, 신뢰 관문에 갇히는 홈은 옮긴다.
+            // 예외는 계정·임대 판정 뒤 그 홈의 대화 번호를 실제로 넘길 때뿐이다(두 기동 갈래 공통).
+            let mut home_pinned = false;
+            let target_cwd = restore_target_cwd(
+                entry["cwd"].as_str(),
+                cwd.as_deref(),
+                &cys::home_dir().to_string_lossy(),
+                &|p| std::path::Path::new(p).is_dir(),
+                |saved| {
+                    let Some(id) = restore_home_session(agent, resume, sess.as_deref()) else { return false };
+                    // 구 데몬이 계정을 주지 않았으면 호출자의 홈 대화로 --cwd 를 막지 않는다.
+                    let Some(account) = account else { return false };
+                    let has_session = |dir: &str| {
+                        let project = claude_project_dir(Some(account), dir);
+                        std::path::Path::new(&format!("{project}/{id}.jsonl")).is_file()
+                    };
+                    // 계정 기록이 없고 지정 폴더에도 같은 번호가 있으면 종전처럼 지정 폴더를 쓴다.
+                    let other = cwd.as_deref().map(str::trim).filter(|p| *p != saved && std::path::Path::new(p).is_dir());
+                    home_pinned = (cfg.is_some() || !other.is_some_and(has_session))
+                        && has_session(saved)
+                        && load_agent_spec(agent).is_ok_and(|spec| {
+                            spec["resume_arg"].as_str().is_some_and(|a| a.contains("{session_id}"))
+                        });
+                    home_pinned
+                },
+            );
             // ★SEAT in-seat 연결(오너 의도: "최초로 만들어지는 surface에 클로드가 연결되고 마스터로
             // 부활"): 그 역할의 좌석이 이미 있고 비어 있으면 **새 surface 를 만들지 않고 그 좌석에
             // 직접** 에이전트를 기동한다. 좌석이 늘지 않고(796형 잔존 pane 0) 사용자가 보는 그 pane 이
@@ -28169,9 +29672,21 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             // Windows 는 순수 cmd 를 보내므로 CLAUDE_CONFIG_DIR 이 실리지 않아 **계정 격리가 깨진다**
             // (node-recover 가 같은 이유로 fail-closed 하는 지점). 안전하지 않으면 in-seat 를 포기하고
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
+            // 윈도우 셸의 계정은 기동 줄로 바꿀 수 없다. 새 대화에는 기록된 계정만 쓴다.
+            let account = if resume { account } else { cfg.as_deref() };
             let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
-                let safe = cfg!(unix) || env_injected;
-                safe.then_some(sid)
+                let windows = launcher.windows_shell();
+                let safe = !windows || env_injected;
+                let same_account = !windows || agent != "claude" || account.is_none_or(|dir| {
+                    live_entries.iter().any(|e| e["surface_id"].as_u64() == Some(sid) && windows_seat_account_matches(e, dir))
+                });
+                // 홈 대화는 그 홈에서 연 셸에서만 이어진다(다른 폴더의 셸에 보내면 「대화 없음」 으로 끝나 빈 셸이 남는다).
+                let same_dir = !home_pinned || live_entries.iter().any(|e| {
+                    e["surface_id"].as_u64() == Some(sid) && e["cwd"].as_str().zip(target_cwd.as_deref()).is_some_and(|(a, b)| {
+                        if windows { pin_path_key(a, true) == pin_path_key(b, true) } else { a == b }
+                    })
+                });
+                (safe && same_account && same_dir).then_some(sid)
             });
             if let Some(sid) = in_seat {
                 // ★(v111-restore ②) **겹치는 복원 경로의 중복 주입 차단**. 복원 경로는 설계상
@@ -28181,6 +29696,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 //   좌석 번호가 있는 이 경로에서만 표식을 claim 한다 — fresh 기동은 좌석이 새로
                 //   태어나므로(번호가 다르다) 겹칠 대상이 애초에 없다.
                 if !inject_claim_or_lease(sid, sess.as_deref()) {
+                    handled.insert(role.to_owned());
                     println!(
                         "· {role}: 겹치는 복원 경로가 방금 이 좌석(surface:{sid})을 복원했다 \
                          — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)"
@@ -28189,10 +29705,15 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 }
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
                 let seat_cwd = target_cwd.clone();
-                let verdict = match launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref()) {
+                let cfg = account.map(String::from);
+                let verdict = launcher.in_seat(sid, role, agent, resume, sess.as_deref(), seat_cwd.as_deref(), cfg.as_deref());
+                restore_print_launch_returned(role, Some(sid));
+                let verdict = match verdict {
                     Ok(v) => v,
                     Err(e) => {
                         // 바깥 Err = 좌석에 아무것도 치지 않음(agent spec 해석 실패 · 입력줄 선정리 거부 — TICKET=cysr-1118-seat ②).
+                        // ★(codex 1R MAJOR 3) 기동 글 0 = 「방금 복원됨」 이 아니다 — 이 회차가 잡은 300초 표식을 푼다(원인이 풀리면 다음 회차가 바로 잇는다).
+                        restore_inject_mark_release(sid);
                         println!("· {role}: 좌석 내 재연결 준비 실패({e}) — 건너뜀(기동 글 0 · 좌석 보존 · fresh 폴백 0)");
                         fail += 1;
                         continue;
@@ -28200,6 +29721,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 };
                 match verdict {
                     Ok(BootVerdict::Ready) => {
+                        handled.insert(role.to_owned());
                         ok += 1;
                         claim.commit();
                         lease_finish_ready(lease_g.take(), Some(sid), sess.as_deref());
@@ -28215,6 +29737,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   같은 프로필로 같은 관문에 다시 들어가므로 **관문 재진입 루프**(폭주)의
                     //   씨앗이다. 복원의 정답은 "그 좌석을 사람이 통과시키게 두는 것" 이다.
                     Ok(BootVerdict::GatePending { gate, tail }) => {
+                        handled.insert(role.to_owned());
                         gated += 1;
                         claim.commit(); // 좌석이 살아 있다(관문) — 대화를 쥔 채 둔다
                         lease_finish_ready(lease_g.take(), Some(sid), sess.as_deref());
@@ -28225,6 +29748,10 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         continue;
                     }
                     Ok(BootVerdict::LaunchFailed { evidence }) => {
+                        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓒ) 이 회차가 방금 잡은 복원 1회 표식을 푼다 — 기동이 실패한 좌석은
+                        //   「방금 복원된 좌석」이 아니다. 풀지 않으면 TTL(300초) 안의 다음 복원 회차가 이 좌석을 「겹치는 복원 경로가
+                        //   방금 복원했다 — 건너뜀(주입 0)」 으로 넘기고, 그 회차가 시도로 세어진다(윈 12-17 좌석 13 · 3회 전부).
+                        restore_inject_mark_release(sid);
                         // in-seat 실패는 치명이 아니다 — fresh 폴백이 가용성을 지킨다(정직히 알린다).
                         println!("· {role}: 좌석 내 재연결 실패({evidence}) — fresh 기동으로 폴백");
                     }
@@ -28233,17 +29760,27 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     //   second directive). Keep the seat, like launch-agent's 90/91.
                     Err(e) if is_journal_refusal(&e) => {
                         refused += 1;
+                        handled.insert(role.to_owned());
+                        let after_text = is_launch_write_err(&e) && launch_text_accepted(sid);
+                        if after_text {
+                            println!("· {role}: 기동 글이 들어간 뒤 입력이 거절됐습니다. 창(surface:{sid})을 확인하고 빈 창이면 5분 뒤 다시 복원해 주세요. {e}");
+                        } else if is_launch_write_err(&e) {
+                            restore_inject_mark_release(sid); // ★(codex 1R MAJOR 3) 기동 글 자체가 0바이트 거절 = 기동 0 · 표식을 푼다(지시 거절 = 기동은 됐다 = 유지)
+                        }
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), false) } // ⑪·codex 1R C2: 잇는 기동 글 수락 뒤(주입 거절)만 유지 · 기동 글 0바이트 거절·새 대화 = 되돌림
-                        println!(
-                            "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \
-                             surface:{sid} kept, no fresh launch. If the agent runs WITHOUT its directive, make the journal \
-                             writable and `cys reinject --role {role}`; if the seat is still an empty shell, `cys restore` again: {e}"
-                        );
+                        if !after_text {
+                            println!(
+                                "· {role}: 좌석 내 재연결 — the writer journal refused a write (zero bytes, nothing typed) — seat \
+                                 surface:{sid} kept, no fresh launch. If the agent runs WITHOUT its directive, make the journal \
+                                 writable and `cys reinject --role {role}`; if the seat is still an empty shell, `cys restore` again: {e}"
+                            );
+                        }
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
                         continue;
                     }
                     Err(e) if is_write_outcome_unknown(&e) => {
                         unknown += 1;
+                        handled.insert(role.to_owned());
                         if let Some(g) = lease_g.take() { lease_settle_after_error(g, Some(sid), true) } // ⑪: 결과 불명 = 풀지 않는다(새 대화 기동만 되돌림 · codex 1R C1)
                         // ★(B-360 R2 revise · minor) name the recovery: inspect first, re-inject only if it did not land
                         println!(
@@ -28255,8 +29792,9 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
                         continue;
                     }
-                    // ★seatkeep-t1(codex 6R): 임대를 쥐고 기동 명령을 이미 보낸 뒤의 일반 오류 = 결과 불명 — fresh 폴백이면 같은 대화의 작성자가 둘.
-                    Err(e) if lease_g.is_some() && lease_launch_sent(sid) => {
+                    // 임대를 꺼도 저장 대화를 잇는 기동 글 수락 뒤의 일반 오류는 결과 불명이다 — fresh 폴백이면 같은 대화의 작성자가 둘.
+                    Err(e) if lease_launch_sent(sid) => {
+                        handled.insert(role.to_owned());
                         unknown += 1;
                         if let Some(g) = lease_g.take() { lease_keep_unknown(g) }
                         println!(
@@ -28286,13 +29824,23 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     ),
                     Err(why) => {
                         fail += 1;
-                        println!("· {role}: 빈 좌석(surface:{esid})이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다 — 기동 보류 · 회수 거절: {why}");
+                        println!("· {role}: 빈 좌석(surface:{esid})이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다 — 기동 보류 · 회수 거절: {why} · 좌석과 대기열을 확인한 뒤 `cys restore` 를 다시 실행하세요");
                         continue;
                     }
                 }
             }
             println!("· {role}: {agent} 재기동…");
             let (rc, made) = launcher.fresh(role, agent, target_cwd, resume, sess.clone(), cfg, restore_title(&entry));
+            restore_print_launch_returned(role, made);
+            // 일반 실패는 다음 줄에 기회를 준다 — 만들던 좌석이 이 역할을 아직 쥐고 있거나(빈 셸 제외) 그것을 못 읽을 때만 막는다.
+            let may_hold = || request("system.topology", json!({})).ok().and_then(|t| t["live"].as_array().cloned())
+                .is_none_or(|a| a.iter().any(|e| e["role"].as_str() == Some(role) && e["seat"].as_str() != Some("empty")));
+            if matches!(rc, 0 | cys::EXIT_GATE_PENDING | EXIT_DIRECTIVE_REFUSED | EXIT_WRITE_OUTCOME_UNKNOWN
+                | EXIT_SESSION_WRITER_LIVE | EXIT_SESSION_LIVENESS_UNKNOWN | EXIT_REUSE_DRAFT_HELD)
+                || made.is_some() && may_hold()
+            {
+                handled.insert(role.to_owned());
+            }
             if rc == 0 || rc == cys::EXIT_GATE_PENDING {
                 claim.commit(); // 대화를 잇는 좌석이 섰다(관문 보류 포함) — 그 밖 = 가드 drop = 되돌림
                 lease_finish_ready(lease_g.take(), made, sess.as_deref()); // 좌석 = 이 기동이 만든 좌석(codex 2R #2)
@@ -28343,10 +29891,12 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                 // ★(B-360 R2 revise · S62) launch-agent kept the pane (and recorded it): zero bytes of a write were typed.
                 //   No marker (the directive was not typed), not a failed launch.
                 refused += 1;
-                println!(
+                if let Some(sid) = made.filter(|s| launch_text_accepted(*s)) {
+                    println!("· {role}: {}", kept_after_launch_text(role, sid, true)); // 5분 표식이 남아 있다
+                } else { println!(
                     "· {role}: 재기동 — the writer journal refused a write (zero bytes) — pane kept, no marker; make the \
                      journal writable, then `cys reinject --role {role}` (an empty shell: `cys restore` again)"
-                );
+                ); }
             } else if rc == EXIT_WRITE_OUTCOME_UNKNOWN {
                 // ★(B-360 R2 revise · S62) a write may still land: pane kept (recorded by launch-agent), nothing re-sent,
                 //   no marker seeded (that would say "delivered"), no pack-update entry (kept panes are record-only)
@@ -28358,6 +29908,7 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             } else if request("system.topology", json!({}))
                 .is_ok_and(|t| role_held_by_live_seat(&t, role))
             {
+                handled.insert(role.to_owned());
                 println!("· {role}: 다른 복원 경로가 먼저 세움 — 건너뜀");
             } else {
                 fail += 1;
@@ -28379,7 +29930,26 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
             );
             if refused > 0 || unknown > 0 {
                 println!("restore: 좌석 보존 — journal refused {refused} · outcome unknown {unknown} (fresh 폴백 0)");
+                // 앱 재실측용 — phoenix 가 읽는 앞쪽 로그는 그대로 둔다.
+                KEPT_PANE_RUN.with(|run| {
+                    for r in run.borrow().iter().flat_map(|run| &run.records) {
+                        let what = match (r["write"].as_str(), r["outcome"].as_str()) {
+                            (Some("launch"), Some("unknown")) => "기동 결과 미확정",
+                            (Some("launch"), Some("refused")) => "기동 입력 거절",
+                            (Some("directive"), Some("unknown")) => "지시문 결과 미확정",
+                            (Some("directive"), Some("refused")) => "지시문 입력 거절",
+                            _ => continue,
+                        };
+                        println!("· {}: {what} surface:{}", r["role"].as_str().unwrap_or_default(), r["surface_id"]);
+                    }
+                });
             }
+            // phoenix가 앞 800자에서 찾는 기동 실패 줄을 밀지 않는다.
+            KEPT_PANE_RUN.with(|run| {
+                for role in run.borrow().iter().flat_map(|r| &r.delivered) {
+                    println!("· {role}: 지시문 입력 완료");
+                }
+            });
             restore_exit_code_lease(restore_exit_code(fail, gated, unknown, refused), fail + gated, unknown, lease_live, lease_unknown)
         }
         Err(e) => {
@@ -30328,27 +31898,35 @@ fn reinject_unknown_note(sid: u64, role: &str, e: &str, pending: &std::path::Pat
     )
 }
 
+/// master 우선 안정 정렬은 같은 역할 안의 순서를 바꾸지 않는다. 표식이 없어도 첫 기동 대상 줄을 쓴다.
+/// agent 없는 구판 한 줄도 보존한다. 다른 대화의 표식을 빌리면 필요한 글이 빠진다.
+fn saved_reinject_markers(topo: &Value) -> std::collections::HashMap<String, ReinjectMarker> {
+    let mut first = std::collections::HashMap::<&str, &Value>::new();
+    let valid = |e: &Value| e["agent"].as_str().is_some_and(|a| !a.trim().is_empty()) && cys::restore_config_dir(e).is_ok();
+    for e in topo["saved"].as_array().into_iter().flatten() {
+        let Some(role) = e["role"].as_str() else { continue };
+        first.entry(role).and_modify(|row| {
+            if !valid(*row) && valid(e) {
+                *row = e;
+            }
+        }).or_insert(e);
+    }
+    first.into_iter().filter_map(|(role, row)| {
+        let m = &row["pack_reinject"];
+        Some((role.to_owned(), ReinjectMarker {
+            pack_version: m["pack_version"].as_str()?.to_owned(),
+            directive_hash: m["directive_hash"].as_str()?.to_owned(),
+        }))
+    }).collect()
+}
+
 /// 살아있는 노드에 무중단 reinject(§7-②) — control.dashboard(state)·system.topology(마커)를 읽어
 /// reinject_decision으로 판정, Inject만 디렉티브 주입 후 reinject.mark RPC로 기록(P3).
 /// ★라이브 데몬 필요 — 실주입 검증은 P7. 여기선 결정 로직 배선만(베스트에포트).
 fn run_pack_reinject(new_version: &str) -> Result<ReinjectReport, String> {
     // 마커(role → ReinjectMarker)는 system.topology.saved가 노출(P3가 pack_reinject 영속).
     let topo = request("system.topology", json!({}))?;
-    let mut markers: std::collections::HashMap<String, ReinjectMarker> = std::collections::HashMap::new();
-    if let Some(saved) = topo["saved"].as_array() {
-        for e in saved {
-            if let (Some(role), Some(pr)) = (e["role"].as_str(), e.get("pack_reinject")) {
-                if let (Some(pv), Some(dh)) =
-                    (pr["pack_version"].as_str(), pr["directive_hash"].as_str())
-                {
-                    markers.insert(
-                        role.to_string(),
-                        ReinjectMarker { pack_version: pv.to_string(), directive_hash: dh.to_string() },
-                    );
-                }
-            }
-        }
-    }
+    let markers = saved_reinject_markers(&topo);
     // 라이브 노드 상태: control.dashboard(fleet[].state=derive_node_state·idle_secs).
     let dash = request("control.dashboard", json!({}))?;
     let fleet = dash["fleet"].as_array().cloned().unwrap_or_default();
@@ -30738,25 +32316,7 @@ fn consume_reinject_pending(base: &std::path::Path) -> Result<PendingConsumeRepo
     }
     // 라이브 토폴로지(마커)·플릿(상태) — 데몬 필요. 미가동이면 ?로 Err 전파(graceful 스킵·pending 보존).
     let topo = request("system.topology", json!({}))?;
-    let mut markers: std::collections::HashMap<String, ReinjectMarker> =
-        std::collections::HashMap::new();
-    if let Some(saved) = topo["saved"].as_array() {
-        for e in saved {
-            if let (Some(role), Some(pr)) = (e["role"].as_str(), e.get("pack_reinject")) {
-                if let (Some(pv), Some(dh)) =
-                    (pr["pack_version"].as_str(), pr["directive_hash"].as_str())
-                {
-                    markers.insert(
-                        role.to_string(),
-                        ReinjectMarker {
-                            pack_version: pv.to_string(),
-                            directive_hash: dh.to_string(),
-                        },
-                    );
-                }
-            }
-        }
-    }
+    let markers = saved_reinject_markers(&topo);
     let dash = request("control.dashboard", json!({}))?;
     let fleet = dash["fleet"].as_array().cloned().unwrap_or_default();
     let here = PendingHere::measure();
@@ -31154,6 +32714,11 @@ fn run_pack_merge(
                         );
                     }
                 }
+                "quarantined" if e["reason"].as_str() == Some("user-backup-failed") => println!(
+                    "  🚧 {rel} — 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 그대로 둠 — {}",
+                    e["why"].as_str().unwrap_or("쓰기 실패"),
+                    cys::pack::deferred_retry_hint(&dir, env!("CARGO_PKG_VERSION"))
+                ),
                 "quarantined" => println!(
                     "  🚧 {rel} — 판독 불가+백업 실패로 무접촉 보존 — UTF-8 회복 후 재스윕 또는 cys pack-heal {rel}"
                 ),
@@ -31552,6 +33117,14 @@ fn run_pack_merge(
                 "'{rel}' — vendor 위 자동 병합 완료 상태(원본 캡처 보존). 되돌리기: cys pack-merge --revert-merge {rel}"
             );
             0
+        }
+        "quarantined" if entry["reason"].as_str() == Some("user-backup-failed") => {
+            eprintln!(
+                "'{rel}' 은 고친 내용을 먼저 보관하지 못해({}) 덮지 않고 미룬 파일 — {}",
+                entry["why"].as_str().unwrap_or("쓰기 실패"),
+                cys::pack::deferred_retry_hint(&dir, env!("CARGO_PKG_VERSION"))
+            );
+            1
         }
         "quarantined" => {
             eprintln!(
@@ -32248,7 +33821,10 @@ fn run_pack_propose(dir: &std::path::Path, rel: &str, kind: &str, embed_now: Opt
             return 1;
         }
         "quarantined" => {
-            eprintln!("'{rel}' 은 격리(quarantined · 판독 불가) — UTF-8 회복 후 재스윕이 먼저입니다");
+            eprintln!(
+                "'{rel}' 은 격리(quarantined · 판독 불가 또는 보관 실패)라 아직 제안할 수 없음 — {}",
+                cys::pack::deferred_retry_hint(dir, env!("CARGO_PKG_VERSION"))
+            );
             return 1;
         }
         other => {
@@ -32333,6 +33909,16 @@ fn unified_diff_via_cmd(vendor: &str, mine: &str, rel: &str) -> Option<String> {
     }
 }
 
+/// 팩이 스스로 남긴 곁 사본인가 — 배포 파일 이름 뒤에 `.user.prev-<시각>` · `.user.adopted-<시각>` · `.bak-<판>` 이 붙은 것. 배포 파일이 아닌 이름은
+/// 사용자의 것일 수 있어 아니라고 한다.
+fn is_pack_side_copy(rel: &str) -> bool {
+    [".user.prev-", ".user.adopted-", ".bak-"].iter().any(|mark| {
+        rel.rsplit_once(mark).is_some_and(|(base, tail)| {
+            tail.starts_with(|c: char| c.is_ascii_digit()) && cys::pack::PACK_ALL.iter().any(|(r, _)| *r == base)
+        })
+    })
+}
+
 /// ★W-E1(신뢰의 결정론 증명): 직전 설치 보존본(<pack>.prev — atomic_swap 이 1세대 보존)에서
 /// **파일 단위** 복원. 전량 스왑 롤백은 업데이트 후 쌓인 런타임 상태(memory/·SESSION_STATE)까지
 /// 과거로 되돌리는 신규 소실 사고를 만들므로 v1 은 파일 단위만 지원한다(전량은 오너 결정 보류).
@@ -32373,7 +33959,7 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
                 // ★T3(D12): .base(충돌 조상 사이드카)도 제외 — 무검증 복원 시 사후 3-way 조상
                 // 재료 오염 벡터(pack.prev 전량 복사로 유입 확정 실측).
                 if rel_s.starts_with('.') || rel_s.ends_with(".user") || rel_s.ends_with(".new")
-                    || rel_s.ends_with(".base")
+                    || rel_s.ends_with(".base") || is_pack_side_copy(&rel_s)
                 {
                     continue;
                 }
@@ -32399,10 +33985,26 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
         }
         return 0;
     };
-    if rel.contains("..") || rel.starts_with('/') {
+    // 가드와 실제 읽기·쓰기가 같은 경로를 보게 한다(./memory/… 등).
+    use std::path::{Component, Path};
+    let mut parts = Vec::new();
+    for part in Path::new(&rel).components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(s) => parts.push(s.to_string_lossy()),
+            _ => {
+                parts.clear();
+                break;
+            }
+        }
+    }
+    let normalized = parts.join("/");
+    // 빈 경로와 ./ 를 뗀 뒤 드러나는 윈도우 드라이브 접두사도 거부.
+    if rel.contains("..") || !matches!(Path::new(&normalized).components().next(), Some(Component::Normal(_))) {
         eprintln!("잘못된 경로: {rel}");
         return 1;
     }
+    let rel = normalized;
     // ★A12 승격 가드 — 롤백 '도구' 자체가 승격 파괴 벡터(R2 치명 분류): 승격 중 MASTER 후진 거부.
     if let Some(msg) = ceo_vendor_overwrite_rejection(&dir, &rel, force_vendor, CeoGuardVerb::Rollback) {
         eprintln!("{msg}");
@@ -32435,13 +34037,26 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
             return 1;
         }
     };
+    let dest = dir.join(&rel);
+    let read_current = || match std::fs::read(&dest) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let current = match read_current() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("'{rel}' 백업 읽기 실패({e}) — 무변경");
+            return 1;
+        }
+    };
     // ★G3-축3 대칭 지점: 롤백도 '현재본 → 보존본 전량 교체'라 take-new 와 같은 안전핵 소실
     //   벡터다(롤백 '도구'라서 더 위험 — A12 각주와 동일 취지). 헌법 파일이면 현재본(ours)
     //   대비 보존본(theirs)의 ours-only 소실을 같은 술어로 선검증한다(fail-closed).
     //   강제 진행의 실행 감사 라인은 실제 쓰기 성공 **후**에만 남긴다(미실행 사실의 원장 오염 금지).
     let mut forced_unsafe: Option<(String, String)> = None; // (verify_label, 교체 전 현재본)
     if cys::pack::is_constitution_file(&rel) {
-        let cur = std::fs::read_to_string(dir.join(&rel)).unwrap_or_default();
+        let cur = std::str::from_utf8(current.as_deref().unwrap_or_default()).unwrap_or_default().to_owned();
         let prev_s = String::from_utf8_lossy(&content);
         if let Err(lost) = cys::overrides::verify_constitution_takeover(&cur, &prev_s) {
             eprint!("{}", takeover_risk_summary(&cur, &lost));
@@ -32474,11 +34089,46 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
         let _ = std::io::stdin().read_line(&mut line);
         matches!(line.trim(), "y" | "Y" | "yes")
     };
-    if !confirm(&format!("'{rel}' 을 보존본(팩 {})으로 복원?", prev_ver.trim())) {
+    // .user 는 pack-adopt 몫 — 현행본은 별도 세대에만 보존한다.
+    let backup_name = || {
+        let ts = unix_now();
+        let mut name = format!("{rel}.user.prev-{ts}");
+        let mut n = 1u32;
+        while dir.join(&name).symlink_metadata().is_ok() {
+            n += 1;
+            name = format!("{rel}.user.prev-{ts}-{n}");
+        }
+        name
+    };
+    let backup = current.as_ref().map(|_| backup_name());
+    let note = backup.as_ref().filter(|_| current.as_ref() != Some(&content))
+        .map(|name| format!(" (현재본은 {name} 보존)")).unwrap_or_default();
+    if !confirm(&format!("'{rel}' 을 보존본(팩 {})으로 복원?{note}", prev_ver.trim())) {
         println!("취소됨");
         return 0;
     }
-    let dest = dir.join(&rel);
+    // 묻는 사이 바뀐 것까지 남긴다 — 사본은 쓰기 바로 앞에 읽은 것이다.
+    let current = match read_current() {
+        Ok(bytes) => bytes.filter(|b| b != &content),
+        Err(e) => {
+            eprintln!("'{rel}' 백업 읽기 실패({e}) — 무변경");
+            return 1;
+        }
+    };
+    let backup = current.as_ref().map(|_| backup.unwrap_or_else(backup_name));
+    if let (Some(name), Some(bytes)) = (&backup, &current) {
+        let path = dir.join(name);
+        // 확인 중 다른 복원이 같은 이름을 썼다면 그 세대를 덮지 않는다.
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            eprintln!("'{name}' 백업 생성 실패({e}) — 무변경");
+            return 1;
+        }
+        if let Err(e) = cys::pack::write_atomic(&path, bytes) {
+            let _ = std::fs::remove_file(&path);
+            eprintln!("'{name}' 백업 쓰기 실패({e}) — 무변경");
+            return 1;
+        }
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -32504,6 +34154,9 @@ fn run_pack_rollback(file: Option<String>, yes: bool, force_vendor: bool, force_
              자동 병합되며, vendor 본 복귀는 cys pack-heal {rel}. 영속화: cys pack-merge --file {rel} \
              --to-local(스킬) 또는 --propose(개선 제안)"
         ),
+    }
+    if let Some(name) = backup {
+        println!("되돌리기: {name} 을 {rel} 로 복사하세요.");
     }
     0
 }
@@ -33392,6 +35045,105 @@ mod cli_stack_budget_tests {
 
 #[cfg(test)]
 mod tests {
+    // ★316 VERIFY D-1(master#426f265d · TICKET=cysr-1124-integ1-1217): 접미 없는 기동도 증거 줄을 낸다(잇는 기동 Return 이 우선).
+    #[test]
+    fn resumed_seat_keeps_the_permission_mode_the_user_chose() {
+        // TICKET=guard-kill-1223: 수동 승인 좌석이 재시작 뒤 `--dangerously-skip-permissions` 로 되살아났다.
+        let dir = std::env::temp_dir().join(format!("cys-pmode-{}", std::process::id()));
+        let cwd = "/w/seat";
+        let pd = dir.join("projects").join(cys::claude_project_component(cwd));
+        std::fs::create_dir_all(&pd).unwrap();
+        let cfg = dir.to_string_lossy().to_string();
+        let pm = |m: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{m}\",\"sessionId\":\"s\"}}\n");
+        let user = |m: &str| format!("{{\"type\":\"user\",\"permissionMode\":\"{m}\",\"message\":{{}}}}\n");
+        let base = "claude --dangerously-skip-permissions --resume s";
+        let run = |body: String, cmd: &str| {
+            std::fs::write(pd.join("s.jsonl"), body).unwrap();
+            let mut c = cmd.to_string();
+            apply_resumed_permission_mode(&mut c, Some("s"), Some(&cfg), Some(cwd), |_| None);
+            c
+        };
+        let kept = |m: &str| format!("claude --permission-mode {m} --resume s");
+        assert_eq!(run(user("default"), base), kept("default"), "처음부터 수동 승인");
+        assert_eq!(run(user("bypassPermissions") + &pm("default"), base), kept("default"), "쓰다가 수동으로 바꿈");
+        for m in ["auto", "acceptEdits", "dontAsk"] {
+            assert_eq!(run(pm(m), base), kept(m));
+        }
+        // 대조: 자동 승인은 그대로 · 마지막으로 고른 것이 이긴다 · 계획 모드는 그 앞의 방식
+        assert_eq!(run(pm("bypassPermissions"), base), base);
+        assert_eq!(run(pm("default") + &pm("bypassPermissions"), base), base, "다시 자동으로 돌린 좌석");
+        assert_eq!(run(pm("bypassPermissions") + &pm("plan"), base), base, "자동 승인 좌석이 계획 중에 꺼짐");
+        assert_eq!(run(pm("default") + &pm("plan"), base), kept("default"));
+        // 하위 에이전트 줄·글 속 인용·모르는 값·기록 없음은 바꾸지 않는다
+        let side = "{\"type\":\"user\",\"isSidechain\":true,\"permissionMode\":\"default\"}\n";
+        let quoted = "{\"type\":\"user\",\"message\":\"{\\\"permissionMode\\\":\\\"default\\\"}\"}\n";
+        assert_eq!(run(pm("bypassPermissions") + side + quoted, base), base);
+        assert_eq!(run(pm("bypassPermissions") + &pm("askAlways; rm -rf x"), base), kept("default"), "모르는 이름은 싣지 않고 묻는 쪽으로");
+        assert_eq!(run(pm("plan"), base), kept("default"), "계획 모드만 있던 대화");
+        assert_eq!(run(String::new(), base), base);
+        // 좌석 기록의 값: 대화 기록에 방식 줄이 없을 때만 쓴다(`/clear` 뒤 첫 말 앞 · 파일이 사라짐). 칸이 없는 옛 기록·새 좌석은 종전 그대로다.
+        let noted = |body: Option<String>, value: Option<&str>| {
+            let _ = std::fs::remove_file(pd.join("n.jsonl"));
+            body.into_iter().for_each(|b| std::fs::write(pd.join("n.jsonl"), b).unwrap());
+            let mut c = base.to_string();
+            apply_resumed_permission_mode(&mut c, Some("n"), Some(&cfg), Some(cwd), |id| {
+                assert_eq!(id, "n");
+                value.map(String::from)
+            });
+            c
+        };
+        let cleared = || Some("{\"type\":\"mode\",\"mode\":\"normal\"}\n".to_string());
+        for body in [cleared(), None] {
+            assert_eq!(noted(body.clone(), None), base);
+            assert_eq!(noted(body.clone(), Some("bypassPermissions")), base, "자동 승인 좌석이 까닭 없이 내려갔다");
+            assert_eq!(noted(body.clone(), Some("default")), kept("default"));
+            assert_eq!(noted(body.clone(), Some("acceptEdits")), kept("acceptEdits"));
+            assert_eq!(noted(body, Some("x; rm -rf y")), kept("default"), "좌석 기록의 글자도 그대로 싣지 않는다");
+        }
+        assert_eq!(noted(Some(pm("bypassPermissions")), Some("default")), base, "대화 기록이 이긴다");
+        assert_eq!(noted(Some(pm("default")), Some("bypassPermissions")), kept("default"), "적힌 값이 권한을 늘리지 못한다");
+        assert_eq!(noted(Some(pm("plan")), Some("bypassPermissions")), base, "자동 승인 좌석이 /clear 뒤 계획만 하다 꺼짐");
+        assert_eq!(noted(Some(pm("plan")), Some("auto")), kept("auto"));
+        // 자동 승인으로 돌아갈 길(Shift+Tab): 그 인자를 아는 claude 로 쓰던 대화 + 경고 창에 동의한 설정 폴더에서만. 모르는 판이면 좌석이 안 뜬다.
+        let ver = |v: &str| pm("default") + &format!("{{\"type\":\"user\",\"version\":\"{v}\"}}\n");
+        let both = "claude --allow-dangerously-skip-permissions --permission-mode default --resume s";
+        assert_eq!(run(ver("2.1.357"), base), kept("default"), "동의한 적 없음");
+        for (file, body) in [("settings.json", "{\"skipDangerousModePermissionPrompt\":true}"), (".claude.json", "{\"bypassPermissionsModeAccepted\":true}")] {
+            std::fs::write(dir.join(file), body).unwrap();
+            for v in ["2.0.26", "2.1.0", "2.1.357", "3.0.0-beta.1"] {
+                assert_eq!(run(ver(v), base), both, "{v} · {file}");
+            }
+            for v in ["2.0.25", "1.0.128", "", "x"] {
+                assert_eq!(run(ver(v), base), kept("default"), "{v} · {file}");
+            }
+            assert_eq!(run(pm("default"), base), kept("default"), "판을 모름");
+            assert_eq!(run(ver("2.1.357") + &pm("bypassPermissions"), base), base, "자동 승인 좌석의 줄은 그대로");
+            assert_eq!(run(ver("2.1.357"), "claude --resume s"), "claude --resume s", "없던 좌석에 새 힘을 주지 않는다");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        // 인자가 없으면 묻지도 않는다
+        apply_resumed_permission_mode(&mut "claude --resume n".to_string(), Some("n"), Some(&cfg), Some(cwd), |_| unreachable!());
+        // 줄이기만 한다: 사용자가 자동 승인 인자를 뺀 어댑터에는 아무것도 더하지 않는다
+        assert_eq!(run(pm("bypassPermissions"), "claude --resume s"), "claude --resume s");
+        // 큰 기록: 방식이 끝 4MB 밖에 있어도 찾는다(잘린 줄은 건너뜀)
+        let filler = format!("{{\"type\":\"assistant\",\"x\":\"{}\"}}\n", "가".repeat(3000));
+        assert_eq!(run(pm("default") + &filler.repeat(700), base), kept("default"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 배선: 되살리는 모든 길(restore · node-recover · launch-agent)이 지나는 한 곳 — 이어받기를 청한 기동에서만, 셸 줄을 짜기 앞에
+        let body = refl_fn_body(include_str!("cys.rs"), "boot_agent_on_surface");
+        let at = body.find("apply_resumed_permission_mode(&mut cmd").expect("승인 방식 유지 배선 소실");
+        assert!(body.find("if requested_resume {").unwrap() < at && at < body.find("if requested_resume && !effective_resume {").unwrap());
+        assert!(at < body.find("render_launch(&cmd").unwrap());
+    }
+
+    #[test]
+    fn restore_launch_evidence_marks_fresh_launch_and_prefers_resumed_return() {
+        assert_eq!(restore_launch_evidence("worker", 7, true, false).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, true).as_deref(), Some("· worker: 원래 대화 없이 새 대화로 기동(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, true, true).as_deref(), Some("· worker: 원래 대화 기동 줄 Return 보냄(surface:7)"));
+        assert_eq!(restore_launch_evidence("worker", 7, false, false), None, "Return 전 되돌린 잇는 기동 = 줄 없음(건너뜀 · 원래 대화 보호)");
+    }
+
     use super::*;
 
     /// ★T3(agora-t3-pack-collector): 업데이트 rc → 상담소 error_code 표(순수) · 0 = 신호 없음.
@@ -33612,6 +35364,46 @@ mod tests {
         assert!(!wait_input_ready(tick, || None, || clock.get(), Duration::from_secs(1)));
     }
 
+    /// ★(master#66ffb9d2 ㉠ · 윈 1.1.23 16:19 실측 화면 바이트 그대로) 쌓인 글을 처리하는 claude = 준비 — 종전은 30초 뒤 거짓 관문.
+    #[test]
+    fn wait_input_ready_accepts_claude_working_through_queued_messages() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let raw = include_str!("../../tests/fixtures/win-false-gate-1217.txt");
+        let a = &raw[raw.find("--- 화면 꼬리 A").unwrap()..];
+        let a = &a[a.find('\n').unwrap() + 1..a.find("\n--- 화면 꼬리 B").unwrap()];
+        let clock = Cell::new(Duration::ZERO);
+        let tick = |d: Duration| clock.set(clock.get() + d);
+        assert!(wait_input_ready(tick, || Some(a.to_string()), || clock.get(), Duration::from_secs(30)), "쌓인 글 안내 화면에서 관문으로 갔다");
+        assert_eq!(clock.get(), Duration::ZERO, "첫 판독에서 준비여야 한다");
+        // 대조: 신뢰 창 · 로그인 창 · 셸 에코는 종전대로 준비 아님
+        let rule = "─".repeat(40);
+        for not_ready in [
+            format!("Do you trust the files in this folder?\n{rule}\n❯ 1. Yes, I trust this folder\n  2. No, exit"),
+            format!("Select login method:\n{rule}\n❯ 1. Claude account with subscription"),
+            "user@mac w4 % echo '❯ Press up to edit queued messages'\n❯ Press up to edit queued messages\nuser@mac w4 % ".to_string(),
+        ] {
+            clock.set(Duration::ZERO);
+            assert!(!wait_input_ready(tick, || Some(not_ready.clone()), || clock.get(), Duration::from_secs(1)), "{not_ready}");
+        }
+    }
+
+    /// ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · codex 2R BLOCK) 입력창 미실측 표지는 이어진 대화인지를 관문 id 로 남긴다 —
+    /// 데몬(cysd gate_release)은 이어진 대화 표지만 푼다(새 대화 = 전문 미주입 · 데몬이 대신할 수 없음). 부트 경로는 `resume` 을 넘긴다.
+    #[test]
+    fn input_not_ready_gate_id_separates_continued_from_fresh_seats() {
+        // codex 3R: 새 판 표지는 양성 증거를 남긴다 — 이어진 대화 = _resumed · 새 대화 = _fresh(옛 판 표지 claude_input_not_ready 와 구별).
+        assert_eq!(input_not_ready_gate_id(true), cys::GATE_ID_INPUT_NOT_READY_RESUMED);
+        assert_eq!(input_not_ready_gate_id(false), cys::GATE_ID_INPUT_NOT_READY_FRESH);
+        assert_ne!(cys::GATE_ID_INPUT_NOT_READY_RESUMED, cys::GATE_ID_INPUT_NOT_READY, "새 판 이어짐 표지가 옛 판 모호 표지와 같은 id");
+        let src = include_str!("cys.rs");
+        let boot = refl_fn_body(src, "boot_agent_on_surface");
+        // codex 3R BLOCK: 요청값 resume 이 아니라 **실제로 이어졌는가**(세션 없음·파일 없음이면 새 대화로 떨어진다).
+        assert!(boot.contains("        followup,\n") && boot.contains("        effective_resume,\n    )\n}") && !boot.contains("        resume,\n    )"), "부트 경로가 실제 이어짐(effective_resume)을 주입 절반에 넘기지 않는다");
+        let inj = refl_fn_body(src, "inject_directive_after_ready");
+        assert!(inj.contains("input_not_ready_gate_id(continued)"), "입력창 미실측 표지가 이어진 대화 여부로 id 를 고르지 않는다");
+    }
+
     /// ④ rotate 종료코드 표 — 중단 코드가 아닌 둘(21 · 25)의 우선순위.
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · [master#1a7e7b90] ②): 윈 기본 소켓 데몬 = 작업 경유(무결성 = 작업 RunLevel).
     #[test]
@@ -33642,7 +35434,31 @@ mod tests {
         assert!(!task_reregister_needed(Some(hi), "C:\\a\\cysd.exe"), "같은 데몬 + Highest = 다시 등록하지 않음");
         assert!(task_reregister_needed(Some(hi), "C:\\b\\cysd.exe"), "다른 자리 = 다시 등록(Highest 로)");
         assert!(task_reregister_needed(Some(lo), "C:\\a\\cysd.exe"), "종전 동작 유지");
+        // (agy 1.1.25 검토 1 = 틀린 지적 · 확인) 우리가 낮춰 등록해 둔 같은 자리의 작업도 관리자 창에서는 Highest 로 다시 등록된다.
+        let kept = std::env::temp_dir().join(format!("cys-lowered-{}", std::process::id()));
+        std::fs::write(&kept, "HighestAvailable lowered").unwrap();
+        assert_eq!(cys::update::win_task::pick_run_level(Some("LeastPrivilege"), &kept, true, Some(true)), ("HighestAvailable", true));
+        let _ = std::fs::remove_file(&kept);
         assert!(task_reregister_needed(None, "C:\\a\\cysd.exe"));
+        // ★1.1.24(1124): 옛 판이 남긴 verbatim <Command> — Highest 는 「같은 데몬」(다시 등록 = 관리자 요구 없음) · Least 는 종전처럼 다시 등록(관리자 불요).
+        let hi_v = hi.replace("<Command>C:\\a", "<Command>\\\\?\\C:\\a");
+        let lo_v = lo.replace("<Command>C:\\a", "<Command>\\\\?\\C:\\a");
+        assert!(hi_v.contains(r"<Command>\\?\C:\a\cysd.exe</Command>"), "{hi_v}");
+        assert!(!task_reregister_needed(Some(&hi_v), "C:\\a\\cysd.exe"), "접두 차이만으로 Highest 를 다시 등록하지 않는다");
+        assert!(task_reregister_needed(Some(&hi_v), "C:\\b\\cysd.exe"), "다른 자리는 여전히 다시 등록");
+        assert!(task_reregister_needed(Some(&lo_v), "C:\\a\\cysd.exe"), "Least = 종전처럼 다시 등록(접두 없는 새 경로로)");
+        let hi_unc = hi.replace("<Command>C:\\a", r"<Command>\\?\UNC\srv\share");
+        assert!(!task_reregister_needed(Some(&hi_unc), r"\\srv\share\cysd.exe"), "UNC verbatim 도 같은 데몬");
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\C:\Users\user\AppData\Local\cys\cysd.exe")),
+                   std::path::PathBuf::from(r"C:\Users\user\AppData\Local\cys\cysd.exe"));
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\srv\share\cysd.exe")),
+                   std::path::PathBuf::from(r"\\srv\share\cysd.exe"));
+        assert_eq!(strip_verbatim_prefix(std::path::Path::new("/Applications/cys.app/Contents/MacOS/cysd")),
+                   std::path::PathBuf::from("/Applications/cys.app/Contents/MacOS/cysd"), "맥 경로 무변");
+        // 배선 핀: 형제 데몬 경로가 접두를 벗기고 · 등록은 창 없는 hidden_command 로 schtasks 를 부른다.
+        let sib = include_str!("cys.rs");
+        let sat = sib.find("fn sibling_daemon_path()").unwrap();
+        assert!(sib[sat..sat + 1600].contains("strip_verbatim_prefix(&std::fs::canonicalize(&exe)"));
         // schtasks 출력 해독 = UTF-16LE(BOM 있음·없음) · UTF-8 모두.
         let u16: Vec<u8> = "\u{feff}<RunLevel>HighestAvailable</RunLevel>".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         assert!(decode_schtasks_xml(&u16).contains("<RunLevel>HighestAvailable</RunLevel>"));
@@ -33660,6 +35476,80 @@ mod tests {
         assert!(inst[q..].find("cys::update::win_task::run_level_of(x).ok_or(").unwrap() < inst[q..].find("let xml = cysd_task_xml_at(").unwrap());
         let mk = inst.find("let xml = cysd_task_xml_at(&daemon, &user, run_level);").unwrap();
         assert!(q < mk);
+        assert!(inst[mk..mk + 900].contains("cys::hidden_command(\"schtasks\")"), "재등록 = 창 없는 schtasks");
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 업데이트가 작업을 지웠다가 다시 등록해도 관리자 권한이 남는다. 작업 스케줄러 자리에는 등록
+    /// XML 한 장을 둔다(`grant` = 관리자 창인가). 권한을 적고·고르고·낮추는 것은 제품 함수다. 실제 스케줄러는 윈 실기가 잰다.
+    #[test]
+    fn the_task_run_level_survives_stop_and_register() {
+        /// HKLM 자리의 대역(관리자 창이 멈춘 경우 = 늘 써진다).
+        #[derive(Default)]
+        struct AdminOnly(std::cell::RefCell<Option<String>>);
+        impl cys::update::win_task::LevelSeal for AdminOnly {
+            fn read(&self) -> Option<String> { self.0.borrow().clone() }
+            fn write(&self, v: Option<&str>) -> Result<(), String> { *self.0.borrow_mut() = v.map(String::from); Ok(()) }
+        }
+        use cys::update::win_task as wt;
+        let (hi, lo) = (wt::RUN_LEVEL_HIGHEST, wt::RUN_LEVEL_LEAST);
+        let xml = |level: &str| cysd_task_xml_at(std::path::Path::new(r"C:\cys\cysd.exe"), r"PC\u", level);
+        let dir = std::env::temp_dir().join(format!("cys-runlevel-{}", std::process::id()));
+        let kept = dir.join(".cys").join(wt::KEPT_RUN_LEVEL);
+        let level_of = |task: &Option<String>| wt::run_level_of(task.as_deref().unwrap()).unwrap();
+        let (seal, now) = (AdminOnly::default(), 1_800_000_000);
+        let stop = |task: &mut Option<String>| wt::keep_run_level(&kept, &seal, now, &Ok(task.take()));
+        let start = |task: &mut Option<String>, grant: bool| {
+            let sealed = wt::sealed(&seal, now);
+            let (level, from_record) = wt::pick_run_level(task.as_deref().map(|x| wt::run_level_of(x).unwrap()), &kept, sealed, Some(grant));
+            let got = wt::register_or_lower(level, from_record, |level| {
+                if level == hi && !grant { return Err("액세스가 거부되었습니다.".into()) }
+                *task = Some(xml(level));
+                Ok(())
+            });
+            wt::settle_run_level(&kept, &seal, sealed, level, got.as_ref().is_ok_and(|l| l.is_some()));
+            got
+        };
+        for level in [hi, lo] {
+            let mut task = Some(xml(level));
+            for when in ["업데이트", "되돌리기"] {
+                stop(&mut task).unwrap();
+                stop(&mut task).unwrap(); // 멈춘 채 죽었다 다시 돈 업데이트 — 작업이 이미 없다
+                assert_eq!(start(&mut task, true), Ok(None));
+                assert_eq!(level_of(&task), level, "{when}");
+            }
+        }
+        // 관리자 창이 아니면 보통 권한으로 등록하고 까닭을 낸다.
+        let mut task = Some(xml(hi));
+        stop(&mut task).unwrap();
+        assert!(start(&mut task, false).unwrap().is_some_and(|why| why.contains("거부")));
+        assert_eq!(level_of(&task), lo);
+        let _ = std::fs::remove_file(&kept);
+        // 이미 있는 작업은 낮추지 않는다.
+        assert!(wt::register_or_lower(hi, false, |_| Err("거부".into())).is_err());
+        // 기록을 모르는 옛 판이 보통 권한으로 등록한 뒤에는 지금 작업이 이긴다.
+        let mut task = Some(xml(hi));
+        stop(&mut task).unwrap();
+        task = Some(xml(lo));
+        stop(&mut task).unwrap();
+        start(&mut task, true).unwrap();
+        assert_eq!(level_of(&task), lo);
+        // 권한을 못 읽었으면 낡은 기록을 남기지 않는다 · 깨진 기록 = 기본값.
+        for unknown in [Err("질의 실패".to_string()), Ok(Some("<RunLevel>Odd</RunLevel>".to_string()))] {
+            std::fs::write(&kept, hi).unwrap();
+            assert!(wt::keep_run_level(&kept, &seal, now, &unknown).is_err());
+            assert!(!kept.exists());
+        }
+        std::fs::write(&kept, "HighestAvail").unwrap();
+        assert_eq!(wt::kept_run_level(&kept, true), lo);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 배선 핀(윈도우 갈래는 여기서 돌지 않는다): 멈추기 = 적고 나서 지운다 · 등록 = 작업이 없을 때만 기록을 읽는다 · 해제 = 기록도 지운다.
+        let src = include_str!("cys.rs");
+        let stop = item_body(src, "\nfn rotate_stop_only(");
+        assert!(stop.find("wt::keep_run_level(&wt::kept_run_level_path()").unwrap() < stop.find("wt::delete_cysd_task()").unwrap());
+        assert!(!stop.contains(" request(\"system.identify\""), "멈춘 뒤 자동 기동하는 request 로 묻는다");
+        let cmd = item_body(src, "\nfn run_daemon_cmd(");
+        assert!(cmd.contains("wt::pick_run_level(now_level, &kept_level, sealed, elevated);") && cmd.contains("register_or_lower(run_level, from_record, "));
+        assert!(cmd.contains("wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);"));
     }
 
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · [master#1a7e7b90] ②): 데몬 권한 ↔ 작업 RunLevel 갈림 = doctor 경고.
@@ -33692,25 +35582,26 @@ mod tests {
         assert!(body.contains("daemon_integrity_item(task.as_deref(), elevated, note.as_ref(),"));
     }
 
-    /// T6: takeover 폴백은 실행 파일이 `…/Contents/MacOS/cysd` 인 pid 만 — seatkeep(인자에 `MacOS/cysd`)·좌석 명령·경로 못 읽음·자기 자신은 빼고,
-    /// 소스에 옛 `pkill -f MacOS/cysd` 실행이 돌아오지 않는다(주석 밖 코드만 본다).
+    /// T6: 넘겨받기가 끝내는 것은 실행 파일 이름이 `cysd` 인 것뿐이다 — seatkeep·좌석 명령·경로 못 읽음은 빠지고, 이름으로 찾아 끝내는
+    /// 실행(`pkill` · `pgrep`)이 소스에 돌아오지 않는다(주석 밖 코드만 본다).
     #[test]
-    fn takeover_fallback_spares_seatkeep() {
-        let me = std::process::id();
-        let cands = vec![
-            (11, b"/Applications/cys.app/Contents/MacOS/cysd".to_vec()),
-            (12, b"/Applications/cys.app/Contents/MacOS/cys-seatkeep".to_vec()),
-            (13, b"/usr/bin/python3".to_vec()),
-            (14, Vec::new()),
-            (me, b"/Applications/cys.app/Contents/MacOS/cysd".to_vec()),
-            (15, b"/Applications/.cysr.app.old-7/Contents/MacOS/cysd".to_vec()),
-            (16, b"/tmp/x/MacOS/cysd-old".to_vec()),
-        ];
-        assert_eq!(takeover_fallback_targets(&cands), vec![11, 15]);
+    fn takeover_ends_only_cysd_and_never_by_name() {
+        for (exe, ours) in [
+            ("/Applications/cys.app/Contents/MacOS/cysd", true),
+            ("/Applications/.cysr.app.old-7/Contents/MacOS/cysd", true),
+            ("/Applications/cys.app/Contents/MacOS/cys-seatkeep", false),
+            ("/tmp/x/MacOS/cysd-old", false),
+            ("/usr/bin/python3", false),
+            ("", false),
+        ] {
+            assert_eq!(is_cysd_exe(exe.as_bytes()), ours, "{exe}");
+        }
         let src = include_str!("cys.rs");
         let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("테스트 모듈 경계")];
         let code: String = prod.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert!(!code.contains(r#"new("pkill")"#), "이름 일치 종료(pkill)가 운영 코드에 돌아왔다");
+        for by_name in [r#"new("pkill")"#, r#"new("pgrep")"#] {
+            assert!(!code.contains(by_name), "이름으로 찾아 끝내기가 운영 코드에 돌아왔다: {by_name}");
+        }
     }
 
     /// T6a drain 분리: 입양 좌석(main · 목록)의 저장 실패만 뺀다 · 다른 좌석·부서·노드 밖 실패는 그대로 · 목록 없음 = 종전.
@@ -33880,6 +35771,20 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["ops", "sales"], "죽은 부서(hr)를 되살리거나 socket 없는 부서를 빠뜨렸다");
         assert!(rotate_dept_targets(&serde_json::Value::Null, |_| true).is_empty());
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_rotate_waits_within_dept_budget() {
+        let src = include_str!("cys.rs");
+        let body = src.split_once("fn rotate_depts(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let between = body.split_once("if rotated == Some(true) {").unwrap().1
+            .split_once(r#"res.args(["restore", "--include-master"])"#).unwrap().0;
+        let timeout = between.split_once("if !wait_auto_restore_settled_on(Some(sock), cap.saturating_sub(start.elapsed()))").expect("부서별 남은 시간으로 대기").1;
+        let skip = timeout.split_once("continue;").expect("다음 부서로").0;
+        assert!(skip.contains("failed.push(name.clone())") && skip.contains("↻"));
+        let wait = src.split_once("fn wait_auto_restore_settled_on(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(wait.contains(r#"request_on_before(sock, "org.status""#));
+        assert!(wait.contains(r#"Some("done" | "off")"#));
     }
 
     /// 배선 핀 — ⑥ 은 본부 rotate 에서만 돌고, 부서 실패는 rc 로 올라간다(25).
@@ -34139,6 +36044,13 @@ mod tests {
         // ★S3(TICKET=cysr-1122-v0154-low · 판정표 부록 A A5 · 원작자 3428a36e1): 1.1.22 는 훅 줄 인용(빈칸 경로)을 파이썬 writer 와 Rust
         //   writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 죽은 줄을 다시 붙인다.
         assert!(v >= vec![1, 1, 22], "팩 하한 {rel} < 1.1.22 — 1.1.21 Rust 병합기가 빈칸 경로에 무인용 훅 줄을 다시 붙인다");
+        // ★TICKET=cysr-1124-floor-1223 · master#fac11e51: 1.1.24 팩의 상태줄 훅은 부른 때(CYS_HOOK_AT)를 싣고 늦은 보고 폐기를 본체에 맡긴다(hook_call_is_stale) —
+        //   1.1.23 이하 본체는 늦은 낮은 값을 압축으로 읽어 순환 개시를 막고, 새 지침이 약속한 임무 이어받기 보류·거절 기록도 남기지 않는다.
+        assert!(v >= vec![1, 1, 24], "팩 하한 {rel} < 1.1.24 — 1.1.23 이하 본체는 늦은 상태줄 보고를 버리지 않아 순환 개시가 막힌다");
+        // ★TICKET=cysr-1125-merge-1223 · master#76bf70a6: 1.1.25 지침은 승인 창에 `send-key --operator` 로 답하라고 시킨다 — 1.1.24 이하의 send-key 는 그 깃발을 모른다.
+        assert!(v >= vec![1, 1, 25], "팩 하한 {rel} < 1.1.25 — 1.1.24 이하 명령줄은 send-key --operator 를 몰라 마스터가 승인 창에 답하지 못한다");
+        // ★TICKET=codex-burn15-1224 · master#25cdf743: 1.1.26 팩의 복원기는 홈에 있던 대화를 좌석마다 지키는 일을 본체에 맡긴다 — 1.1.25 이하의 `restore --cwd` 는 홈 좌석을 통째로 옮긴다.
+        assert!(v >= vec![1, 1, 26], "팩 하한 {rel} < 1.1.26 — 1.1.25 이하 본체는 홈에 있던 대화를 다른 폴더에서 찾다 새 대화로 연다");
     }
 
     /// ★⑤(1.1.7 · 1.1.8 합성 = 원작자 `verifier_precheck` 본체) 검증자 사전검사(순수) — 같은 창 82 · 판별 불능 83 · 다른 창 통과 · 호출자 pane 아님 = 종전 거동.
@@ -34307,7 +36219,7 @@ mod tests {
 
     /// ⑰ⓐ(TICKET=cysr-117-impl-lead) `cys schedule add/remove` 가 고치려고 읽는 schedule.json —
     /// 부재만 빈 스케줄 · 판독·파싱 실패는 오류(쓰기 금지). 종전 `unwrap_or_else(json!({"jobs":[]}))`
-    /// 로 되돌리면 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
+    /// 로 되돌리면 이중 BOM·잘린 파일이 Ok(빈 스케줄) 가 되어 적색.
     /// (1.1.8 합성) 저장은 원작자 트랜잭션(`schedule_file_transaction` · 원자 쓰기)이 하고 판독은 이 함수를 지난다.
     #[test]
     fn schedule_read_for_update_refuses_unreadable_and_seeds_only_missing() {
@@ -34317,7 +36229,7 @@ mod tests {
         let p = dir.join("schedule.json");
         assert_eq!(read_schedule_for_update(&p).unwrap(), json!({"jobs": []}), "부재 = 빈 스케줄");
         for bytes in [
-            &b"\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
+            &b"\xEF\xBB\xBF\xEF\xBB\xBF{\"jobs\":[{\"id\":\"a\"}]}"[..],
             &b"{\"jobs\":[{\"id\":\"a\""[..],
             &b"\xFF\xFE{\x00}\x00"[..],
         ] {
@@ -34349,6 +36261,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a4_cli_schedule_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = b2_tmp("schedule-mode");
+        let path = dir.join("schedule.json");
+        let add = |id: &str| schedule_file_transaction(&path, |jobs| {
+            jobs.push(json!({"id":id}));
+            Ok(())
+        }).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        add("first");
+        let new = mode();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        add("second");
+        assert_eq!((new, mode()), (0o600, 0o640));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224
+    #[test]
+    fn cx_cysr_b3_cli_schedule_preserves_bom_jobs_on_add() {
+        let dir = b2_tmp("b3-bom");
+        let path = dir.join("schedule.json");
+        std::fs::write(&path, "\u{feff}{\r\n\"jobs\":[{\"id\":\"mine\",\"action\":\"push\"}]\r\n}").unwrap();
+        schedule_file_transaction(&path, |jobs| {
+            jobs.push(json!({"id":"new","action":"push"}));
+            Ok(())
+        })
+        .unwrap();
+        let root = read_schedule_for_update(&path).unwrap();
+        assert_eq!(root["jobs"][0]["id"], "mine");
+        assert_eq!(root["jobs"][1]["id"], "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ⑰ⓑ 소스 핀: add·remove 둘 다 트랜잭션을 지나고, 트랜잭션은 **락을 먼저 잡고**(원작자 디렉터리 잠금 +
     /// 우리 데몬 원샷 제거와 같은 락 파일) 고치려고 읽고 원자 저장한다. 비원자 `std::fs::write(&path` 가
     /// run_schedule 에 다시 생기면 적색. (1.1.8 합성 · 락 설계 둘 = 결정대기 항목 — `schedule_file_transaction` doc)
@@ -34366,7 +36314,17 @@ mod tests {
         let dir_lock = tx.find("acquire_schedule_lock(").expect("원작자 잠금");
         let lock = tx.find("cys::pack::acquire_settings_lock(path)").expect("우리 공유 락");
         let read = tx.find("read_schedule_for_update(path)?").expect("우리 판독");
-        let write = tx.find("cys::atomic_write_bytes(path, body.as_bytes())").expect("원자 쓰기");
+        let write = tx.find("cys::pack::write_atomic(path, body.as_bytes())").expect("원자 쓰기 — 끝까지 내려쓰는 것(1.1.27)");
+        // 같은 파일을 적는 다른 자리도 내려쓴 뒤에 이름을 바꾼다: 데몬(schedule.rs) · 팩 점검의 두 수리.
+        let d = include_str!("cysd/schedule.rs");
+        let d = &d[d.find("\nfn write_schedule_atomic(").unwrap()..];
+        assert!(d[..d.find("\n}\n").unwrap()].contains("cys::pack::write_atomic(path, body.as_bytes())"), "데몬 쓰기");
+        let py = include_str!("../../cysjavis-pack/bin/javis_preflight.py");
+        for (from, body, swap) in [("def _strip_bom_bytes(", "f.write(raw[3:])", "os.replace(tmp, path)"), ("def _report_schedule(", "json.dump(data, f,", "\"replace_with_retry\", os.replace)(tmp, p)")] {
+            let f = &py[py.find(from).unwrap()..];
+            let (w, s, r) = (f.find(body).unwrap(), f.find("os.fsync(f.fileno())").expect("팩 내려쓰기"), f.find(swap).unwrap());
+            assert!(w < s && s < r, "{from}: 쓰기 → 내려쓰기 → 이름 바꾸기");
+        }
         assert!(dir_lock < lock && lock < read && read < write, "락 → 판독 → 원자 쓰기 순서");
     }
 
@@ -35051,6 +37009,109 @@ mod tests {
         assert!(m.anomalies.is_empty() && u.anomalies.is_empty());
     }
 
+    /// ★A4(TICKET=cysr-1124-win-resume-A-1217) 훅 실물 경로 — 재시작 뒤 첫 프롬프트(기계 유래 [RESUME] 포함)에서 증거가 맞으면 좌석·표식만
+    /// 옮기고(임무·시각 그대로 · carried 1 · mission_carried 1) · 다음 프롬프트는 같은 좌석이라 다시 평가하지 않는다. 거절은 (좌석·세대·사유)당 1건(N6).
+    #[test]
+    fn a4_hook_carries_once_and_refusal_is_recorded_once() {
+        let (td, mission, epoch) = mission_fixture("a4");
+        let mut rec = cys::mission_gate::build_record(Some("릴리스 게이트"), "prompt", "r", "old-seat", 1.0e12 - 10.0, Some(1.0), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("conv-a".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let ok_world = |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("CONV-A".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: true, at: 1 }),
+            reserve: None,
+            reserve_path: None,
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("conv-a"), role: "master", evidence: Some(&ok_world) };
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        let v = read_ledger_json(&mission);
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        assert_eq!(v["surface"].as_str(), Some(here.as_str()), "{v}");
+        assert_eq!(v["boot_epoch"].as_f64(), Some(1725400000.5));
+        assert_eq!((v["mission"].as_str(), v["ts_epoch"].as_f64()), (Some("릴리스 게이트"), Some(rec.ts_epoch)), "임무·시각이 바뀌었다");
+        assert_eq!(v["carried"].as_array().map(|a| a.len()), Some(1));
+        let n_carried = |v: &serde_json::Value| v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carried").count();
+        assert_eq!(n_carried(&v), 1);
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(n_carried(&read_ledger_json(&mission)), 1, "같은 좌석에서 다시 이어받았다");
+        // 거절(역할 다름) — 두 번 프롬프트에 1건
+        let mut r2 = rec.clone();
+        r2.surface = "old-seat-2".into();
+        std::fs::write(&mission, r2.to_json()).unwrap();
+        let ci2 = CarryIn { conversation: Some("conv-a"), role: "worker-3", evidence: Some(&ok_world) };
+        for _ in 0..2 {
+            hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci2);
+        }
+        let v = read_ledger_json(&mission);
+        assert_eq!(v["surface"].as_str(), Some("old-seat-2"), "거절인데 좌석을 옮겼다");
+        let refused: Vec<_> = v["anomalies"].as_array().unwrap().iter().filter(|a| a["code"] == "mission_carry_refused").collect();
+        assert_eq!(refused.len(), 1, "같은 거절이 프롬프트마다 쌓였다(N6): {refused:?}");
+        assert!(refused[0]["detail"].as_str().unwrap().contains("role_mismatch"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★(codex A-1R MAJOR 4) 기계 순환 따라가기 — 순환 예약은 대장 저장이 **성공한 뒤에만** 지운다(저장 실패 = 예약 남음 → 다음 훅이 다시 따라감).
+    #[cfg(unix)]
+    #[test]
+    fn a4_follow_consumes_the_reserve_only_after_the_ledger_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (td, mission, epoch) = mission_fixture("a4m4");
+        let here = cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default();
+        let mut rec = cys::mission_gate::build_record(Some("일"), "prompt", "r", &here, 1.0, Some(1725400000.5), Some(cys::mission_gate::LedgerStatus::Ok), &[], None);
+        rec.ts_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 60.0;
+        rec.conversation = Some("c1".into());
+        rec.role = Some("master".into());
+        std::fs::write(&mission, rec.to_json()).unwrap();
+        let rdir = td.join("rsv");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let rp = rdir.join("r.json");
+        std::fs::write(&rp, b"{}").unwrap();
+        let rp2 = rp.clone();
+        let world = move |_r: &cys::mission_gate::LedgerRecord| CarryWorld {
+            seat_conversation: Ok(Some("c2".into())),
+            lease: Some(cys::mission_gate::LeaseFacts { via_restore_here: false, at: 1_010 }),
+            reserve: Some(cys::mission_gate::ReserveFacts { surface: cys::env_compat(cys::ENV_SURFACE_ID).unwrap_or_default(), boot_epoch: Some(1725400000.5), at: 1_000, from_conversation: Some("c1".into()), to_conversation: Some("c2".into()) }),
+            reserve_path: Some(rp2.clone()),
+        };
+        let machine = cys::mission_gate::OriginVerdict { machine: true, layer: None, reason: "push".into(), anomalies: Vec::new() };
+        let ci = CarryIn { conversation: Some("c2"), role: "master", evidence: Some(&world) };
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o555)).unwrap(); // 대장 쓰기 실패
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        std::fs::set_permissions(&td, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(rp.exists(), "대장 저장 실패인데 예약을 지웠다");
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c1"));
+        hook_record_mission_with(&mission, &epoch, "[RESUME] 이어서", &machine, cys::mission_gate::LedgerStatus::Ok, &[], &ci);
+        assert_eq!(read_ledger_json(&mission)["conversation"].as_str(), Some("c2"), "다음 훅이 다시 따라가지 않았다");
+        assert!(!rp.exists(), "저장 성공 뒤 예약이 남았다");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★A2(TICKET=cysr-1124-win-resume-A-1217 · 규칙 1·3) 훅 기록이 대화(norm)·데몬 역할을 적고, 오너의 짧은 말은 임무를 바꾸지 않고
+    /// 보류 표지만 세운다(이상징후 없는 「임무 없음」 프롬프트도 표지는 쓴다) · 새 임무가 표지를 푼다.
+    #[test]
+    fn a2_hook_record_stamps_conversation_role_and_carry_hold() {
+        let (td, mission, epoch) = mission_fixture("a2");
+        let ci = |c: &'static str| CarryIn { conversation: Some(c), role: "master", evidence: None };
+        let read = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&mission).unwrap()).unwrap() };
+        hook_record_mission_with(&mission, &epoch, "릴리스 게이트를 통과시켜라", &human_origin(),
+                                 cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!((v["conversation"].as_str(), v["role"].as_str()), (Some("conv-a"), Some("master")), "{v}");
+        let ts = v["ts_epoch"].clone();
+        hook_record_mission_with(&mission, &epoch, "그만", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        let v = read();
+        assert_eq!(v["mission"].as_str(), Some("릴리스 게이트를 통과시켜라"), "짧은 말이 임무를 바꿨다");
+        assert_eq!(v["ts_epoch"], ts, "짧은 말이 시각을 바꿨다");
+        assert!(v["carry_hold"]["prompt_sha12"].as_str().is_some_and(|s| s.len() == 12), "보류 표지 없음: {v}");
+        hook_record_mission_with(&mission, &epoch, "새 일을 해라", &human_origin(), cys::mission_gate::LedgerStatus::Ok, &[], &ci("CONV-A"));
+        assert!(read().get("carry_hold").is_none(), "새 임무가 표지를 풀지 않았다");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     /// ★H-MISSION-REC-1(B2-c · 명세 §2-2 e): **오너 선언이 대장에 기록된다.**
     ///
     /// 이 검체가 지키는 것: 훅(Rust)이 python `write_ledger` 와 **같은 자리에 같은 스키마**를
@@ -35629,6 +37690,7 @@ mod tests {
     /// 키 부재·빈 값·타 에이전트는 None(추측한 폴더에 쓰지 않는다).
     #[test]
     fn seat_claude_config_dir_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 두 번 읽는다 — 그 사이 다른 시험이 바꾸지 않게
         let pairs = |v: &str| vec![("CLAUDE_CONFIG_DIR".to_string(), v.to_string())];
         assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "claude").as_deref(), Some("/x/acct"));
         assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "codex"), None, "claude 한정");
@@ -35647,6 +37709,7 @@ mod tests {
     // ★루트 cwd 교정(2026-07-15 실사고): 루트류는 home으로, 정상 경로는 불변.
     #[test]
     fn sanitize_launch_cwd_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // 위와 같은 까닭
         let home = cys::home_dir().to_string_lossy().into_owned();
         assert_eq!(sanitize_launch_cwd("/".into()), home);
         assert_eq!(sanitize_launch_cwd("\\".into()), home);
@@ -36375,16 +38438,28 @@ mod tests {
 
     /// ★(1.1.21 · cysr-1121-restore D2) 복원 순서 기록기 — (역할 · 갈래 · resume). `fail_role` 의 fresh 는 rc 1.
     #[cfg(unix)]
-    struct RestoreOrderRec { calls: Vec<(String, &'static str, bool)>, fail_role: Option<&'static str> }
+    #[derive(Default)]
+    struct RestoreOrderRec {
+        calls: Vec<(String, &'static str, bool)>,
+        cwds: Vec<Option<String>>,
+        fail_role: Option<&'static str>,
+        fail_after_launch: bool,
+    }
     #[cfg(unix)]
     impl RestoreLauncher for RestoreOrderRec {
-        fn in_seat(&mut self, _sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
-                   _c: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+        fn in_seat(&mut self, sid: u64, role: &str, _a: &str, resume: bool, _sess: Option<&str>,
+                   cwd: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+            self.cwds.push(cwd.map(String::from));
             self.calls.push((role.into(), "in-seat", resume));
+            if self.fail_after_launch {
+                lease_note_launch(sid, resume);
+                return Ok(Err("set_meta failed".into()));
+            }
             Ok(Ok(BootVerdict::Ready))
         }
-        fn fresh(&mut self, role: &str, _a: &str, _c: Option<String>, resume: bool, _sess: Option<String>,
+        fn fresh(&mut self, role: &str, _a: &str, cwd: Option<String>, resume: bool, _sess: Option<String>,
                  _cfg: Option<String>, _t: Option<String>) -> (i32, Option<u64>) {
+            self.cwds.push(cwd);
             self.calls.push((role.into(), "fresh", resume));
             (if self.fail_role == Some(role) { 1 } else { 0 }, None)
         }
@@ -36420,10 +38495,16 @@ mod tests {
     #[cfg(unix)]
     fn restore_order_run_opts(saved: Vec<Value>, live: Value, tombstones: Value, include_master: bool, fail_role: Option<&'static str>,
                               lease_on: bool) -> Vec<(String, &'static str, bool)> {
-        use std::io::{BufRead, BufReader, Write};
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::path::PathBuf::from(format!("/tmp/rro-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000));
+        let _rig = restore_run_rig(b2_tmp("rro"), saved, live, tombstones, lease_on);
+        let mut rec = RestoreOrderRec { fail_role, ..Default::default() };
+        let _ = run_restore_with(None, include_master, false, &mut rec);
+        rec.calls
+    }
+
+    #[cfg(unix)]
+    fn restore_run_rig(dir: std::path::PathBuf, saved: Vec<Value>, live: Value, tombstones: Value, lease_on: bool) -> RestoreRunRig {
+        use std::io::{BufRead, BufReader, Write};
         std::fs::create_dir_all(dir.join("restore-claims")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let socket = dir.join("s.sock");
@@ -36448,19 +38529,88 @@ mod tests {
             }
         });
         // CLAUDE_CONFIG_DIR·CYS_ACCOUNT_DIR = 임대 관문이 읽는 실제 등록 폴더(Fable 코드 2R minor) — 시험 동안 비워 개발 기계·CI 판정 재료를 같게.
-        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR"];
+        let keys = ["CYS_SOCKET", "CYS_NO_AUTOSTART", cys::session_lease::KNOB, "HOME", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR", "CYS_PACK_DIR"];
         let rig = RestoreRunRig { socket: socket.clone(), dir: dir.clone(), server: Some(server),
                                   saved_env: keys.into_iter().map(|k| (k, std::env::var_os(k))).collect() };
         std::env::set_var(cys::session_lease::KNOB, if lease_on { "on" } else { "off" });
         std::env::set_var("CYS_SOCKET", &socket);
         std::env::set_var("CYS_NO_AUTOSTART", "1");
         std::env::set_var("HOME", dir.join("home"));
+        std::env::set_var("CYS_PACK_DIR", dir.join("pack"));
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::remove_var("CYS_ACCOUNT_DIR");
-        let mut rec = RestoreOrderRec { calls: vec![], fail_role };
-        let _ = run_restore_with(None, include_master, false, &mut rec);
-        drop(rig);
-        rec.calls
+        rig
+    }
+
+    #[test]
+    fn rustseat_home_pin_requires_a_session_and_a_saved_home() {
+        for id in [None, Some(""), Some(" "), Some("../x"), Some(r"..\x"), Some("x:y")] {
+            assert_eq!(restore_home_session("claude", true, id), None);
+        }
+        assert_eq!(restore_home_session("claude", false, Some("x")), None);
+        assert_eq!(restore_home_session("codex", true, Some("x")), None);
+        assert_eq!(restore_home_session("claude", true, Some("x")), Some("x"));
+        let home = "/base/home";
+        let pick = |saved| restore_target_cwd(saved, Some("/work"), home, &|p| p != "/gone", |_| true);
+        assert_eq!(pick(Some(home)).as_deref(), Some(home));
+        for saved in [None, Some(""), Some("/"), Some("/gone")] {
+            assert_eq!(pick(saved).as_deref(), Some("/work"));
+        }
+    }
+
+    /// TICKET=cx-cysr-rustseat-1224 — 두 기동 갈래에서 실제 접미가 가리킬 폴더를 잰다.
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_home_only_for_the_pinned_conversation() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (arg, no_resume, keep) in [("--resume {session_id}", false, true),
+                                      ("--continue", false, false), ("--resume {session_id}", true, false)] {
+            let dir = b2_tmp("home");
+            let home = dir.join("home");
+            let cfg = home.join("account");
+            let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            for id in ["a", "b", "busy", "c"] {
+                std::fs::write(project.join(format!("{id}.jsonl")), "{}").unwrap();
+            }
+            std::fs::create_dir(dir.join("pack")).unwrap();
+            std::fs::write(dir.join("pack/agents.json"), json!({"claude":{"resume_arg":arg}}).to_string()).unwrap();
+            let row = |id: &str| json!({"role":id,"agent":"claude","session_id":id,"cwd":home,"claude_config_dir":cfg});
+            let mut refused = row("a");
+            refused["role"] = json!("refused");
+            refused["config_dir_authority"] = json!("unobserved");
+            let saved = vec![refused, row("a"), row("b"), row("missing"), row("busy"), row("c")];
+            let other = dir.to_str().unwrap().to_string();
+            let live = json!([{"role":"b","seat":"empty","surface_id":7,"env_injected":true,"cwd":home},
+                              {"role":"c","seat":"empty","surface_id":8,"env_injected":true,"cwd":other},
+                              {"role":"other","seat":"live","session_id":"busy"}]);
+            let _rig = restore_run_rig(dir, saved, live, json!([]), false);
+            let mut rec = RestoreOrderRec::default();
+            let _ = run_restore_with(Some(other.clone()), false, no_resume, &mut rec);
+            assert_eq!(rec.calls, [("a".to_string(), "fresh", !no_resume), ("b".to_string(), "in-seat", !no_resume),
+                                   ("missing".to_string(), "fresh", !no_resume), ("busy".to_string(), "fresh", false),
+                                   ("c".to_string(), if keep { "fresh" } else { "in-seat" }, !no_resume)]);
+            let want = if keep { home.to_str().unwrap() } else { &other };
+            assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other.clone()), Some(want.to_string())]);
+            if keep {
+                let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue");
+                assert_eq!(suffix.as_deref(), Some("--resume a"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustseat_restore_skips_empty_agent_like_missing() {
+        let saved = vec![json!({"role":"blank","agent":""}), json!({"role":"space","agent":"  "}), json!({"role":"missing"}), order_entry("ok", "s")];
+        let calls = restore_order_run(saved, json!([]), json!([]), false, None);
+        assert_eq!(calls, [("ok".to_string(), "fresh", true)]);
+    }
+
+    #[test]
+    fn rustseat_restore_empty_agent_is_not_pending() {
+        let topo = json!({"saved":[{"role":"worker","agent":""}]});
+        assert_eq!(restore_pending_for(&topo, "worker"), None);
     }
 
     #[cfg(unix)]
@@ -36472,6 +38622,87 @@ mod tests {
     #[cfg(unix)]
     fn order_entry(role: &str, sess: &str) -> Value {
         json!({"role": role, "agent": "claude", "session_id": sess, "cwd": "/tmp", "claude_config_dir": "/cfg"})
+    }
+
+    // TICKET=cx-cysr-fix-y2-1225 — 첫 줄은 미관측, 둘째 줄은 기록값을 쓸 수 있다.
+    #[cfg(unix)]
+    fn cx_cysr_fix_y2_launch_count(second: &str) -> usize {
+        let tmp = std::env::temp_dir();
+        let row = |id: &str, dir: &str, authority: &str| {
+            json!({"role":"worker","agent":"claude","session_id":id,"cwd":tmp,
+                   "claude_config_dir":tmp.join(dir),"config_dir_authority":authority})
+        };
+        let first = row("a", "first", "unobserved");
+        let next = row("b", second, "recorded");
+        restore_order_run(vec![first, next], json!([]), json!([]), false, None).len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_y2_same_recorded_dir() {
+        assert_eq!(cx_cysr_fix_y2_launch_count("first"), 1);
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 같은 역할의 서로 다른 대화. 좌석이 남지 않은 실패만 다음 줄로 넘어간다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_restore_duplicate_role() {
+        struct Rec {
+            first_rc: i32,
+            made: Option<u64>,
+            sessions: Vec<String>,
+        }
+        impl RestoreLauncher for Rec {
+            fn in_seat(&mut self, _: u64, _: &str, _: &str, _: bool, _: Option<&str>,
+                       _: Option<&str>, _: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
+                unreachable!()
+            }
+            fn fresh(&mut self, _: &str, _: &str, _: Option<String>, _: bool, sess: Option<String>,
+                     _: Option<String>, _: Option<String>) -> (i32, Option<u64>) {
+                self.sessions.push(sess.unwrap());
+                (std::mem::take(&mut self.first_rc), self.made.take())
+            }
+        }
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |first_rc, made, second: &str| {
+            let saved = vec![order_entry("worker-2", "s-first"), order_entry(second, "s-next")];
+            let _rig = restore_run_rig(b2_tmp("l1"), saved, json!([]), json!([]), false);
+            let mut rec = Rec { first_rc, made, sessions: vec![] };
+            let rc = run_restore_with(None, false, false, &mut rec);
+            (rc, rec.sessions)
+        };
+        for rc in [0, 91, 90, 92, 93, cys::EXIT_GATE_PENDING] {
+            let (result, sessions) = run(rc, None, "worker-2");
+            assert_eq!(sessions, ["s-first"], "rc={rc}");
+            assert_eq!(result, if rc == cys::EXIT_GATE_PENDING { 1 } else { rc });
+        }
+        assert_eq!(run(1, None, "worker-2").1, ["s-first", "s-next"]);
+        // 만들던 좌석이 닫혔다(목록에 없음) = 둘째 대화를 되살린다.
+        assert_eq!(run(1, Some(9), "worker-2").1, ["s-first", "s-next"]);
+        assert_eq!(run(0, None, "worker-3").1, ["s-first", "s-next"]);
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 임대가 첫 줄을 거절하면 번호 없는 둘째 줄로 새 대화를 열지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_restore_lease_refusal_holds_role() {
+        let saved = vec![order_entry("worker-2", "s-busy"), json!({"role":"worker-2","agent":"claude"})];
+        let live = json!([{"role":"other","seat":"occupied","surface_id":42,"session_id":"s-busy"}]);
+        assert!(restore_order_run_opts(saved, live, json!([]), false, None, true).is_empty());
+    }
+
+    /// TICKET=cx-cysr-left-d3-1224 — 임대를 꺼도 이미 보낸 재개 명령을 새 좌석에 또 보내지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_left_d3_lease_off_does_not_retry_a_sent_resume() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let live = json!([{"role":"w","seat":"empty","surface_id":73503,"env_injected":true}]);
+        let _rig = restore_run_rig(b2_tmp("d3"), vec![order_entry("w", "s-w")], live, json!([]), false);
+        let mut rec = RestoreOrderRec { fail_after_launch: true, ..Default::default() };
+        let rc = run_restore_with(None, false, false, &mut rec);
+        lease_note_launch(73503, false);
+        assert_eq!(rec.calls, [("w".to_string(), "in-seat", true)]);
+        assert_eq!(rc, EXIT_WRITE_OUTCOME_UNKNOWN);
     }
 
     /// ★(1.1.21 · cysr-1121-restore D2 · T2) `cys restore` 는 저장 목록이 무작위 순서여도 **기동할 수 있는 master 를 먼저** 띄운다 —
@@ -36843,41 +39074,52 @@ mod tests {
 
         // ① 유효한 작업 폴더는 override 가 있어도 **이주하지 않는다**(셋째 구멍).
         assert_eq!(
-            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some("/proj/wt"), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/proj/wt")
         );
         // ② 홈·빈 값·미지정은 override 가 채운다(둘째 구멍 — 혼합 함대에서도 고쳐진다).
         assert_eq!(
-            restore_target_cwd(Some(home), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(home), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(Some(""), Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(Some(""), Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         assert_eq!(
-            restore_target_cwd(None, Some("/jarvis"), home, &all).as_deref(),
+            restore_target_cwd(None, Some("/jarvis"), home, &all, |_| false).as_deref(),
             Some("/jarvis")
         );
         // ③ override 가 없으면 저장값 그대로(홈이라도 — 종전 동작 보존).
         assert_eq!(
-            restore_target_cwd(Some(home), None, home, &all).as_deref(),
+            restore_target_cwd(Some(home), None, home, &all, |_| false).as_deref(),
             Some(home)
         );
         // ④ **소실된** 저장 폴더는 채택하지 않는다(넷째 구멍) — override 가 대신 선다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"))
+            restore_target_cwd(Some("/gone/wt"), Some("/jarvis"), home, &only("/jarvis"), |_| false)
                 .as_deref(),
             Some("/jarvis")
         );
         // ⑤ 둘 다 소실이면 None — 없는 폴더를 실어 보내 스폰을 깨뜨리지 않는다.
         assert_eq!(
-            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none),
+            restore_target_cwd(Some("/gone/wt"), Some("/also/gone"), home, &none, |_| false),
             None
         );
     }
 
     // ★도움말 능력 토큰이 살아 있는가 — 지워지면 팩이 조용히 보수 모드로 굳는다(회귀 핀).
+    /// ★(master#62a0cb79) `cys restore --help` 가 증거 줄 능력 토큰을 싣고, 팩 상수와 글자가 같다.
+    #[test]
+    fn restore_help_carries_the_launch_returned_mark_token() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("restore").expect("restore").render_help().to_string();
+        assert!(help.contains("launch-returned-mark"), "{help}");
+        let pack = include_str!("../../cysjavis-pack/bin/javis_phoenix.py");
+        assert!(pack.contains(r#"RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark""#));
+    }
+
     #[test]
     fn restore_cwd_help_carries_capability_token() {
         let src = include_str!("cys.rs");
@@ -37014,6 +39256,27 @@ mod tests {
     /// **신규 어댑터**가 영영 안 보이는 게 대가다(schedule.json 의 ensure_builtin_jobs 등가물이
     /// agents.json 엔 없음). load_agent_spec 이 ①디스크 정의 우선(수정 보존) ②디스크에 없는
     /// 키만 임베드 폴백(신기능 즉시 사용) ③둘 다 없으면 거부 — 합집합을 박제한다.
+    #[test]
+    fn cysr_1128_unreadable_agents_json_is_not_called_missing() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = std::env::temp_dir().join(format!("cys-agentread-{}", std::process::id()));
+        std::fs::create_dir_all(&td).unwrap();
+        let _env = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &td);
+        let f = td.join("agents.json");
+        let none = load_agent_spec("claude").unwrap_err();
+        assert!(none.contains("agents.json not found at") && none.contains("cys init-pack"), "{none}");
+        std::fs::write(&f, b"\xff\xfe").unwrap();
+        let garbled = load_agent_spec("claude").unwrap_err();
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        let folder = load_agent_spec("claude").unwrap_err();
+        for e in [garbled, folder] {
+            assert!(e.contains("읽지 못했습니다(") && e.contains(&f.display().to_string()), "{e}");
+            assert!(!e.contains("not found") && !e.contains("init-pack"), "있는 파일을 다시 깔라고 했다: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn load_agent_spec_disk_wins_and_embed_fills_missing() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -37565,6 +39828,23 @@ mod tests {
                 "claude 힌트에 npm 복구 문장이 섞였다({os}) — 네이티브 설치기와 무관하다"
             );
         }
+    }
+
+    /// 1.1.24 — 봉인 복구 안내는 OS 마다 설치기가 실제로 하는 일을 말한다: 윈 설치기는 덮어쓰기만 한다(더해진 파일이 남음).
+    /// 근거 줄이 설치 훅에 그대로 있는지도 함께 본다 — 설치기가 바뀌면 이 안내도 다시 봐야 한다.
+    #[test]
+    fn runtime_seal_recovery_matches_what_each_installer_does() {
+        let (mac, win) = (runtime_seal_recovery(false), runtime_seal_recovery(true));
+        assert!(mac.contains("통째로 교체") && !mac.contains("윈도우"), "{mac}");
+        assert!(!win.contains("통째로 교체") && win.contains("덮어쓰기만") && win.contains("더해진 파일은 남는다") && win.contains("제거한 뒤 다시 설치") && win.contains("사용자 폴더로 옮긴다"), "{win}");
+        for text in [mac, win] {
+            assert!(text.contains("지금 쓰는 판") && !text.contains("0.14.30") && text.contains("부분 삭제"), "{text}");
+        }
+        assert!(bundle_npm_recovery!().contains("윈도우는 덮어쓰기만"), "npm 복구 문장이 윈에서 틀린 말을 한다");
+        let nsis = include_str!("../../src-tauri/nsis-hooks.nsh");
+        let uninstall = nsis.find("!macro NSIS_HOOK_PREUNINSTALL").expect("제거 훅");
+        assert!(nsis[..uninstall].contains("runtime\\ 를 비우지 않고"), "설치기가 덮어쓰기만 한다는 근거 줄이 사라졌다");
+        assert_eq!(nsis.find("RMDir /r \"$INSTDIR\\runtime\"").map(|i| i > uninstall), Some(true), "runtime 을 통째로 지우는 자리가 제거 훅이 아니다");
     }
 
     /// ★(1.1.6 dbg-queue-approval) 포커스 확인 본체 — 2.1.280 신뢰 창은 아래키 1번 → 재독에서 목표 확인 → 참.
@@ -39578,6 +41858,22 @@ mod tests {
         assert_eq!(rate[1]["label"], json!("7d"));
     }
 
+    /// ★1.1.25(윈 실기 268k · 67%): Claude Code 2.1.336 부터 `used_percentage` 는 자동 압축 창 대비다. 창 크기가 그 % 의 분모가 아니면 싣지 않는다.
+    #[test]
+    fn statusline_params_drop_a_window_the_percent_is_not_of() {
+        let window = |tokens: u64, pct: f64| {
+            let p = statusline_to_report_params(&json!({"context_window": {
+                "context_window_size": 1_000_000, "used_percentage": pct, "total_input_tokens": tokens}}));
+            assert_eq!((p["ctx_tokens"].as_u64(), p["ctx_pct"].as_f64()), (Some(tokens), Some(pct)));
+            p["ctx_window"].as_u64()
+        };
+        assert_eq!(window(268_000, 67.0), None, "압축 창 400K 대비 % 옆에 1M 을 적었다");
+        assert_eq!(window(40_000, 10.0), None, "대화 첫머리");
+        for (tokens, pct) in [(268_000, 27.0), (254_757, 25.0), (155_430, 16.0), (464_055, 46.0)] {
+            assert_eq!(window(tokens, pct), Some(1_000_000), "압축 창이 1M 인 좌석 · {tokens}");
+        }
+    }
+
     /// rate_limits 부재(무료/세션 첫 응답 전): ctx만 추출, rate는 빈 벡터 — ctx 배지만 작동.
     #[test]
     fn statusline_params_no_rate_limits() {
@@ -39604,6 +41900,37 @@ mod tests {
             p["session_file"],
             json!("/Users/x/.claude/projects/-a/s.jsonl")
         );
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-usage-age-1223) 사용량 값이 담긴 응답을 받은 때 = 대화 기록의 마지막 진짜 응답 줄.
+    #[test]
+    fn ua1125_rate_response_time_is_the_last_real_answer_in_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("cys-ua-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.jsonl");
+        let at = |body: &str| {
+            std::fs::write(&f, body).unwrap();
+            rate_response_at(&f)
+        };
+        let user = |t: &str| format!(r#"{{"type":"user","timestamp":"{t}","message":{{"content":"\"type\":\"assistant\""}}}}"#);
+        let asst = |t: &str, m: &str| format!(r#"{{"type":"assistant","timestamp":"{t}","message":{{"model":"{m}"}}}}"#);
+        // 1767225600 = 2026-01-01T00:00:00Z
+        let (t0, t1, t2) = ("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:10.500Z", "2026-01-01T12:00:00.000Z");
+        // 쉬는 좌석 — 마지막 응답 뒤에 상태 줄·때 없는 줄·12시간 뒤 새 입력·접속 실패 안내가 붙어도 마지막 응답의 때다(파일 고친 때 = 지금).
+        let idle = [user(t0), asst(t1, "claude-x"), r#"{"type":"mode"}"#.into(), format!(r#"{{"type":"system","timestamp":"{t2}"}}"#), user(t2), asst(t2, "<synthetic>")].join("\n");
+        assert_eq!(at(&(idle.clone() + "\n")), Some(1_767_225_610.5));
+        assert_eq!(at(&(idle.clone() + "\n{\"type\":\"assistant\",\"timest")), Some(1_767_225_610.5), "쓰는 중인 끝 줄");
+        // /clear 직후 — 응답 줄이 없다: 값은 이 대화보다 앞의 것이므로 가장 이른 줄의 때.
+        assert_eq!(at(&[r#"{"type":"mode"}"#.to_string(), user(t0), user(t2)].join("\n")), Some(1_767_225_600.0));
+        // 응답 뒤에 1MB 를 넘는 도구 결과가 붙은 채 도는 중 — 읽은 구간의 가장 이른 줄.
+        let big = format!(r#"{{"type":"user","timestamp":"{t0}","x":"{}"}}"#, "a".repeat(RATE_AT_TAIL_BYTES as usize));
+        assert_eq!(at(&[asst(t0, "claude-x"), big, user(t1)].join("\n")), Some(1_767_225_610.5));
+        // 못 읽음 — 값을 지어내지 않는다.
+        assert_eq!(at(""), None);
+        assert_eq!(at("{}\n"), None);
+        assert_eq!(rate_response_at(&dir.join("none.jsonl")), None);
+        assert_eq!(rate_response_at(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 사람용 statusline 한 줄 — **아무것도 출력하지 않는다**(오너 2026-08-07 2차: 모델은 제목으로 이관).
@@ -41046,13 +43373,13 @@ mod tests {
     }
 
     /// ★A2-F1 안내 문구 핀 — ① 반사 창을 아는 데몬이면 모달·비모달 안내가 **실제 흡수 범위**(창이 떠 있으면
-    /// 반사 창 안만 · 그 뒤 Return 은 창을 누른다)를 말한다 ② 구 데몬(키 없음)이면 종전 문구 그대로 ③ 흡수
+    /// 반사 창 안만 · 그 뒤 Return 은 거절된다(1.1.25 승인 창 관문) · 답하려면 `--operator`)를 말한다 ② 구 데몬(키 없음)이면 종전 문구 그대로 ③ 흡수
     /// stderr 는 재전송을 **조건부**로 말한다(짝 Return 이었다면 다시 보내지 않는다 — S22 역방향 차단).
     #[test]
     fn a2f1_absorb_guidance_states_reflex_scope_and_conditional_resend() {
         let m = modal_absorb_aux_line(30, Some(2000));
         assert!(m.contains("2초 안의 반사 Return 1회만"), "{m}");
-        assert!(m.contains("창을 누른다") && m.contains("cys read-screen"), "{m}");
+        assert!(m.contains("거절된다") && m.contains("cys read-screen") && m.contains("send-key --operator"), "{m}");
         // 승인 창의 흡수 범위로 TTL 30초를 약속하면 안 된다 — 30초는 **첫기동 관문 예외** 절에만 나온다.
         let (approval_part, gate_part) = m.split_once("단 첫기동 관문 창").expect("관문 예외 절(RF1)");
         assert!(!approval_part.contains("30초"), "창이 떠 있는 동안 TTL 30초를 흡수 범위로 약속하면 안 된다: {m}");
@@ -41073,7 +43400,7 @@ mod tests {
         );
         let e = absorbed_stderr_line();
         assert!(e.contains("짝 Return 이었다면 다시 보내지") && e.contains("cys read-screen"), "{e}");
-        assert!(e.contains("한 번 더 보내라"), "의도적 승인의 회복 경로는 남는다: {e}");
+        assert!(e.contains("send-key --operator"), "의도적 승인의 회복 경로는 남는다: {e}");
         // ★RF1: 재전송 안내는 첫기동 관문 창에서 맨 Return 재전송을 금한다(기본 선택지 `No, exit` = 노드 종료).
         assert!(
             e.contains("첫기동 관문") && e.contains("맨 Return 을 다시 보내지 마라") && e.contains("No, exit"),
@@ -41114,9 +43441,10 @@ mod tests {
         assert!(!send_key_pair_return(&k(&[])));
         // 배선 핀: 첫 요청과 폴백 r2 모두 pair_return 을 싣는다(★B5: 첫 요청은 `send_key_request_params` 헬퍼).
         let src = include_str!("cys.rs");
-        let arm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey");
+        let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
-        assert_eq!(arm.matches("\"pair_return\": pair").count(), 1, "폴백 r2(인라인)");
+        assert!(arm.contains("send_key_fallback_params(sid, key, pair, from)"), "폴백 r2(헬퍼)");
+        assert_eq!(send_key_fallback_params(1, "Return", true, None)["pair_return"], json!(true));
         assert!(arm.contains("send_key_request_params(sid, key, queued, pair, from)"), "첫 요청(헬퍼)");
         assert_eq!(send_key_request_params(1, "Return", false, true, None)["pair_return"], json!(true));
         assert!(arm.contains("!any_absorbed") && arm.contains("!sid_absorbed"), "흡수 시 OK 억제");
@@ -41319,15 +43647,16 @@ mod tests {
         assert_eq!(cys::paste_fence::wrap("a\x1b[201~b"), "\x1b[200~ab\x1b[201~");
     }
 
-    /// ★(0.14.42 · B5) `send-key` 요청 파라미터(순수) — **비큐 요청에만** 자기신고 from(CYS_SURFACE_ID)을 싣는다.
+    /// ★(0.14.42 · B5) `send-key` 요청 파라미터(순수) — 자기신고 from(CYS_SURFACE_ID)을 싣는다.
     /// 데몬은 검증 신원이 없을 때만 그 from 을 짝 Return 표의 Claimed 키로 쓴다(교차 소켓 CEO → 부서장).
-    /// 명시 `--queued`·폴백 r2 는 종전 바이트 그대로다(queue.enqueued 페이로드 from=null 유지).
+    /// 폴백 r2(H2)와 손으로 친 `--queued`(TICKET=cysr-1128-close-1228 ㉠)도 1.1.28 부터 싣는다.
     #[test]
-    fn b_send_key_request_params_from_only_when_not_queued() {
+    fn b_send_key_request_params_carry_from() {
         let ser = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
-        // 명시 --queued: from 이 있어도 종전 바이트(from 없음).
+        // 명시 --queued: 좌석 안에서는 from 을 싣고(폴백과 같은 바이트), 좌석 밖은 종전 바이트.
         let legacy_q = json!({"surface_id": 5, "key": "Return", "queued": true, "pair_return": true});
-        assert_eq!(ser(&send_key_request_params(5, "Return", true, true, Some(900))), ser(&legacy_q));
+        assert_eq!(ser(&send_key_request_params(5, "Return", true, true, None)), ser(&legacy_q));
+        assert_eq!(send_key_request_params(5, "Return", true, true, Some(900)), send_key_fallback_params(5, "Return", true, Some(900)));
         // 비큐 + from → from(정수) 추가 · 나머지 키 불변.
         let p = send_key_request_params(5, "Return", false, true, Some(900));
         assert_eq!(p["from"], json!(900));
@@ -41338,9 +43667,9 @@ mod tests {
         // 비큐 + from 결측 → 종전 바이트(결측은 값이 아니다 — null 도 싣지 않는다).
         let legacy = json!({"surface_id": 5, "key": "Down", "queued": false, "pair_return": false});
         assert_eq!(ser(&send_key_request_params(5, "Down", false, false, None)), ser(&legacy));
-        // 배선 핀: 첫 요청은 헬퍼(from 포함) · 폴백 r2 는 종전 인라인(from 없음) · from 은 Send 와 같은 해석.
+        // 배선 핀: 첫 요청과 폴백 r2 모두 헬퍼(from 포함) · from 은 Send 와 같은 해석.
         let src = include_str!("cys.rs");
-        let arm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey");
+        let arm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey");
         let arm = arm.split("Command::SetStatus").next().unwrap();
         assert!(arm.contains("send_key_request_params(sid, key, queued, pair, from)"), "첫 요청은 헬퍼 경유");
         assert!(
@@ -41349,8 +43678,130 @@ mod tests {
         );
         let r2 = arm.split("Err(e) if should_queue_fallback_send_key(queued, key, &e) => {").nth(1).expect("r2");
         let r2 = &r2[..r2.find(")?;").expect("r2 끝")];
-        assert!(r2.contains("\"queued\": true, \"pair_return\": pair}"), "폴백 r2 종전 바이트: {r2}");
-        assert!(!r2.contains("from"), "폴백 r2 에 from 금지(종전 페이로드 유지): {r2}");
+        assert!(r2.contains("send_key_fallback_params(sid, key, pair, from)"), "폴백 r2 가 보낸 이를 버린다: {r2}");
+        assert_eq!(ser(&send_key_fallback_params(5, "Return", true, None)), ser(&legacy_q), "from 결측 = 종전 바이트");
+        let q = with_from_socket("surface.send_key", send_key_fallback_params(5, "Return", true, Some(900)), Some("/hq.sock"), "/dept.sock");
+        assert_eq!((&q["from"], &q["from_socket"], &q["queued"]), (&json!(900), &json!("/hq.sock"), &json!(true)));
+        // 글이 정말 남았을 때만 실패다 — 묶였거나 본디 맨 Return 이거나 좌석 밖이면서 남은 글이 없으면 종전대로.
+        let unknown = json!({"absorbed": false, "absorb_miss": "unverified"});
+        assert!(return_queued_without_sender(&unknown, 5, Some(900)).unwrap().contains("surface:5"));
+        assert_eq!(return_queued_without_sender(&unknown, 5, None), None, "좌석 밖 · 남은 글 없음 = 잃은 것이 아니다");
+        let left = json!({"absorbed": false, "absorb_miss": "unverified", "unbound_held": 1});
+        assert_eq!(return_queued_without_sender(&left, 5, None), None, "좌석 밖 · 남은 글이 누구 것인지 모른다 = 실패가 아니다");
+        assert!(others_body_note(&left, 5, None).unwrap().contains("surface:5"), "대신 안내 한 줄");
+        assert_eq!((others_body_note(&unknown, 5, None), others_body_note(&left, 5, Some(900))), (None, None));
+        for ok in [json!({"bound": "legacy"}), json!({"absorbed": false, "absorb_miss": "no_ticket"}), json!({"depth": 1})] {
+            assert_eq!(return_queued_without_sender(&ok, 5, Some(900)), None, "{ok}");
+        }
+        // 다른 소켓으로 보냈으면 안내의 명령도 그 소켓으로(실패 안내 · 안내 한 줄 둘 다).
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, std::path::PathBuf::from("/x/cys-dept-2/cys.sock"));
+        for said in [return_queued_without_sender(&unknown, 5, Some(900)).unwrap(), others_body_note(&left, 5, None).unwrap()] {
+            assert!(said.contains("`cys --socket /x/cys-dept-2/cys.sock read-screen --surface surface:5`") && !said.contains("`cys read") && !said.contains("`cys send"), "{said}");
+        }
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · S1) `send-key --operator` — 답하기 표만 싣는다(송신 ACL 을 여는 두 이름은 안 싣는다) ·
+    /// `--queued` 와 함께 못 쓴다 · 사람 입력 보호에 막히면 큐로 바꾸지 않고 종료 1.
+    #[test]
+    fn s1_operator_flag_carries_only_the_answer_token_and_never_queues() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["cys", "send-key", "--operator", "--surface", "surface:7", "Return"]).is_ok());
+        assert!(Cli::try_parse_from(["cys", "send-key", "--operator", "--queued", "--surface", "surface:7", "Return"]).is_err());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-s1-op-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, dir.join("cysd.sock"));
+        let base = json!({"surface_id": 7, "key": "Return"});
+        assert_eq!(with_answer_token(base.clone()), json!({"surface_id": 7, "key": "Return", "answer_token": ""}), "표를 못 읽어도 표시는 싣는다");
+        std::fs::write(cys::daemon_state_dir(&cys::socket_path()).join("operator.token"), "tok\n").unwrap();
+        assert_eq!(with_answer_token(base), json!({"surface_id": 7, "key": "Return", "answer_token": "tok"}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = operator_key_not_sent(&format!("{}: {}", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD), "Down", 7);
+        assert!(e.contains("큐에도 넣지 않음") && e.contains("cys send-key --operator --surface surface:7 Down") && !e.contains("--queued"), "{e}");
+        // 배선: 큐 전환 갈래보다 앞에서 끝난다 · 신뢰 자동 확인 세 곳이 같은 표를 싣는다.
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        let arm = prod.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).unwrap().split("Command::SetStatus").next().unwrap();
+        assert!(arm.find("Err(e) if operator && is_typing_guard_err(&e)").unwrap() < arm.find("Err(e) if should_queue_fallback_send_key(").unwrap());
+        assert_eq!(prod.matches("with_answer_token(json!({\"surface_id\": sid, \"key\": \"Return\", \"authoritative\": true}))").count(), 2, "신뢰 확인 Return 두 곳");
+        assert_eq!(prod.matches("with_answer_token(json!({\"surface_id\": sid, \"key\": \"Down\", \"authoritative\": true}))").count(), 1, "신뢰 확인 아래키 한 곳");
+    }
+
+    /// ★1.1.25(R13) 새 데몬의 거절은 큐로 갈아타지 않는다 — 옛 도구의 판정 함수(문구 = `MSG_TYPING_GUARD`·`typing_guard`)로 잰다.
+    /// 되살리기는 그 거절을 「좌석이 살아 있다」 로 읽어 비파괴로 접는다.
+    #[test]
+    fn r13_the_gate_refusal_never_falls_back_to_the_queue() {
+        for can in [true, false] {
+            for text in [true, false] {
+                let e = format!("{}: {}", cys::ERR_APPROVAL_SCREEN, cys::approval_gate_refusal(7, (!text).then_some("Return"), can, None));
+                assert!(!is_typing_guard_err(&e) && !should_queue_fallback_send_key(false, "Return", &e) && !should_queue_fallback_send(false, false, &e), "{e}");
+                assert!(is_recover_refusal(&recover_refusal_from_input_guard(e.clone())), "{e}");
+            }
+        }
+    }
+
+    /// (처분 6 · 독립 검증 고침 1) Return 을 거절하는 글은 글이 어디 있는지와 다시 보내는 명령을 먼저 말한다 — 창을 누르는 명령은 맨 뒤 · 다른 키에는 없다.
+    #[test]
+    fn refused_return_says_where_the_text_is_before_the_answer_command() {
+        for sock in [None, Some("/tmp/d.sock")] {
+            let pre = sock.map_or("cys".to_string(), |s| format!("cys --socket {s}"));
+            for can in [true, false] {
+                let m = cys::approval_gate_refusal(7, Some("Return"), can, sock);
+                let last = if can { format!("{pre} send-key --operator --surface surface:7 Return") } else { "master 에게 알리세요".to_string() };
+                let at: Vec<Option<usize>> = ["QUEUED", "HELD", "배달되지 않았", &format!("{pre} send --queued --surface surface:7 "), &last].iter().map(|s| m.find(s)).collect();
+                assert!(at.iter().all(Option::is_some) && at.windows(2).all(|w| w[0] < w[1]), "{at:?}\n{m}");
+            }
+        }
+        assert!(!cys::approval_gate_refusal(7, Some("Down"), true, None).contains("send --queued"));
+        let t = cys::approval_gate_refusal(7, None, true, None);
+        assert!(t.find("배달되지 않았").is_some_and(|a| t.find("--operator").is_some_and(|b| a < b)), "{t}");
+    }
+
+    /// (독립 읽기 899 · S1 · S2) 큐로 옮긴 안내가 까닭과 소켓을 바로 말한다 — 창 때문이면 「창」 이라 하고, 기본 소켓이 아니면 명령에 소켓을 적는다.
+    #[test]
+    fn queue_fallback_names_the_dialog_and_the_socket() {
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let body = &prod[prod.find("fn inject_text_opts(sid: u64").unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("queue_fallback_why(&e)"), "지침 주입의 큐 전환이 까닭을 안 가른다");
+        assert_eq!(queue_fallback_why(&format!("{}: {} [draft_gate:modal]", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "승인·질문 창이 떠 있음 — 창이 닫히면");
+        assert_eq!(queue_fallback_why(&format!("{}: {}", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD)), "사람 입력 감지 — 입력을 멈추면");
+        let settling = format!("{}: {} [draft_gate:submit_settling] [settle:80]", cys::ERR_TYPING_GUARD, cys::MSG_TYPING_GUARD);
+        assert_eq!((queue_fallback_why(&settling), queue_fallback_cause(&settling)), ("앞 글이 제출되는 중 — 끝나면", "앞 글이 제출되는 중"));
+        assert_eq!(queue_fallback_cause(cys::MSG_TYPING_GUARD), "사람 입력 감지");
+        assert_eq!(cys_cmd_for(&cys::default_socket_path()), "cys");
+        assert_eq!(cys_cmd_for(std::path::Path::new("/x/cys-dept-a/cys.sock")), "cys --socket /x/cys-dept-a/cys.sock");
+        assert!(prod.contains("`{1} send-key {0} Return`") && prod.contains("`{1} send-key --operator --surface {0} Return`"), "[send] 안내에 소켓 자리가 없다");
+    }
+
+    /// (처분 4 · codex r1 5) 직접 보낸 글의 답이 `queued=true`(갱신 정비 중 보류 로그)면 `OK` 가 아니라 `QUEUED` — 뒤에 Return 을 더 보내지 않게.
+    #[test]
+    fn direct_send_answered_with_queued_is_printed_as_queued() {
+        let hold = json!({"surface_id": 3, "held": true, "hold_seq": 7, "queued": true});
+        assert!(send_direct_result_line(&hold, 3, "").starts_with("QUEUED"), "{}", send_direct_result_line(&hold, 3, ""));
+        assert!(send_direct_result_line(&json!({"queued": true, "depth": 2}), 3, " → surface:3").starts_with("QUEUED (depth 2)"));
+        assert_eq!(send_direct_result_line(&json!({"sent": true}), 3, ""), "OK");
+    }
+
+    /// (처분 7 · 독립 검증 고침 3) 「거절된다」 는 관문이 켜진 새 데몬에서만 참이다 — 안내 세 문장 모두 조건을 단다.
+    #[test]
+    fn absorb_notes_say_older_daemons_still_press_the_dialog() {
+        for l in [absorbed_stderr_line().to_string(), modal_absorb_aux_line(30, Some(2000)), plain_absorb_aux_line(30, Some(2000))] {
+            assert!(l.contains("관문을 끈 데몬·옛 데몬에서는") && l.contains("창을 누른다"), "{l}");
+        }
+    }
+
+    /// (처분 5 · codex r1 6) 윈도우 안전망 재시도는 창 때문에 거절된 글을 직접 다시 보내지 않는다(바로 큐로) — 다른 거절은 종전대로 재시도.
+    #[test]
+    fn windows_retry_leaves_a_dialog_refusal_to_the_queue() {
+        for (tag, want) in [("modal", 0), ("pending_input", 1)] {
+            let (calls, clock) = (std::cell::Cell::new(0), std::cell::Cell::new(0u64));
+            let first = Err(format!("{} [{}:{tag}]", cys::MSG_TYPING_GUARD, cys::DRAFT_GATE_TAG));
+            let r = send_guard_wait_retry(first, true, false, 6, || { calls.set(calls.get() + 1); Ok(json!({"held": "awaiting_submit"})) },
+                |ms| clock.set(clock.get() + ms), || clock.get());
+            assert_eq!((calls.get(), r.is_err()), (want, want == 0), "{tag}");
+        }
     }
 
     /// ★(0.14.42 · A2 C2) ABSORBED 포맷터 — OK·QUEUED 로 시작하지 않고, 본문 상태 3문구 · 다중 대상 접미.
@@ -41530,11 +43981,18 @@ mod tests {
 claude : The term 'claude' is not recognized as the name of a cmdlet, function, script file, or operable program.\n\
 At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo          : ObjectNotFound: (claude:String) [], CommandNotFoundException\n\
     + FullyQualifiedErrorId : CommandNotFoundException\n\nPS C:\\Users\\runner>";
-        assert!(
-            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))),
-            "전제: 인식 문면이 꼬리 창 밖"
-        );
+        // ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓐ) 대소문자 무시 뒤로는 꼬리의 `CommandNotFoundException` 이 글자로도 잡힌다(더 나아짐).
+        //   「글자 없이 에코 아래 TUI 없음으로 확증」 길은 등재 문면에 안 걸리는 PowerShell 7 문면(「as a name of」)으로 전제를 옮겨 지킨다.
+        assert!(screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps, LAUNCH_FAILURE_TAIL_LINES))));
         assert!(launch_failure_confirmed(ps, ps_launch, None), "PowerShell 새 좌석 실패가 확증되지 않음");
+        let ps7 = "PS C:\\Users\\runner> claude --model claude-opus-5-5\n\
+claude: The term 'claude' is not recognized as a name of a cmdlet, function, script file, or executable program.\n\
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.\n\nPS C:\\Users\\runner>";
+        assert!(
+            !screen_shows_launch_failure(&cys::first_run_gates::flatten(&screen_tail_lines(ps7, LAUNCH_FAILURE_TAIL_LINES))),
+            "전제: PowerShell 7 문면은 등재 글자 밖"
+        );
+        assert!(launch_failure_confirmed(ps7, ps_launch, None), "글자 없이 에코 아래 TUI 없음으로 확증되지 않음");
         // agy 1R #3-①: 재사용 좌석 — 옛 TUI 잔상(에코 위) + PowerShell 긴 오류. 잔상은 증거에서 빠진다.
         let reused_ps = format!("{}\n{ps}", t2_resume_grid());
         assert!(launch_failure_confirmed(&reused_ps, ps_launch, None), "재사용 좌석 PowerShell 실패가 확증되지 않음");
@@ -44155,6 +46613,63 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// T-D(1.1.24): 봉인 대조가 안 끝나는 기기에서도 doctor 는 상한 안에 답하고, 그 항목만 SKIP(통과 아님)이다.
+    /// 대조군 = 같은 배선에 바로 끝나는 판독기 → OK(배선이 틀려 늘 SKIP 인 공허한 초록이 아님을 보인다).
+    #[test]
+    fn diag_runtime_seal_is_bounded_and_skips_on_timeout() {
+        let base = std::env::temp_dir().join(format!("cys-doc-sealcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("runtime")).unwrap();
+        std::fs::write(install.join("runtime-manifest.json"), "{}").unwrap();
+        let mut ctx = doctor_ctx_at(&base);
+        ctx.exe_dir = Some(install.clone());
+        let tool = ctx.pack_dir.join("bin/javis_runtime_seal.py");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        let py_ok = cys::python_command("python3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+        if !py_ok {
+            let _ = std::fs::remove_dir_all(&base);
+            return; // python3 없는 기계 — 배선 검증 불가
+        }
+
+        std::fs::write(&tool, "print('{}')\n").unwrap();
+        let it = diag_runtime_seal_capped(&ctx, std::time::Duration::from_secs(60));
+        assert_eq!(it.status, DiagStatus::Ok, "대조군: {}", it.detail);
+
+        // 끝나지 않는 판독기 — 먼저 파이프 버퍼(64KiB)보다 많이 써서 「출력이 막혀 멈춤」 도 같이 지난다.
+        let pidf = base.join("pid");
+        std::fs::write(
+            &tool,
+            format!(
+                "import os,sys,time\nopen({:?},'w').write(str(os.getpid()))\nsys.stdout.write('x'*200000)\nsys.stdout.flush()\nopen({:?},'w').write('1')\ntime.sleep(120)\n",
+                pidf.to_string_lossy(),
+                base.join("drained").to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let it = diag_runtime_seal_capped(&ctx, std::time::Duration::from_secs(5));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "상한이 안 듣는다: {:?}", t0.elapsed());
+        assert_eq!(it.status, DiagStatus::Skip, "{}", it.detail);
+        assert!(it.detail.contains("5초 안에 끝나지 않아"), "{}", it.detail);
+        assert!(base.join("drained").is_file(), "출력을 비우지 않아 자식이 쓰기에서 멈췄다");
+        #[cfg(unix)]
+        {
+            let pid: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "상한을 넘긴 판독기(pid {pid})가 남았다");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_seal_cap_reads_env_value_and_falls_back() {
+        let s = |v| doctor_seal_cap(v).as_secs();
+        assert_eq!(s(Some("40")), 40);
+        for bad in [None, Some(""), Some("0"), Some("3601"), Some("-1"), Some("abc")] {
+            assert_eq!(s(bad), DOCTOR_SEAL_CAP_DEFAULT_S, "{bad:?}");
+        }
+    }
+
     #[test]
     fn doctor_staging_residue_fix_keeps_prev() {
         // L5 보호 해제(방금 만든 staging이 <60s라 보호에 걸리지 않게) — 이 테스트는 삭제 동작 검증.
@@ -44402,6 +46917,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// ★1.1.25(codex 1R ⑦) 다 옮기지 못한 등록 파일의 원본이 남았을 때만 한 줄 — 없으면 행 자체가 없다. 업데이트의 보통 사본은 세지 않는다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn doctor_tells_about_settings_left_in_an_old_plist() {
+        let base = std::env::temp_dir().join(format!("cys-doc-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ctx = doctor_ctx_at(&base);
+        let kept = ctx.state_base.join(cys::launchd::KEPT_DIR);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("cysd.plist"), "x").unwrap();
+        let row = || run_doctor_diagnostics(&ctx, false).into_iter().find(|i| i.name == "launchd-kept").map(|i| (i.status, i.detail));
+        assert!(row().is_none());
+        std::fs::write(kept.join("cysd.plist.unmoved.1"), "x").unwrap();
+        let (status, detail) = row().expect("알림 행");
+        assert!(status == DiagStatus::Warn && detail.contains("cysd.plist.unmoved.1"), "{detail}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// ★변이검증: 정상 서명 번들 = OK / 파일 하나만 추가한 격리 복제본 = FAIL.
     /// 이 테스트가 2026-08-01 실사고(번들 안 __pycache__ 생성 → 봉인 파손 → Gatekeeper 차단)의
     /// **탐지 능력**을 회귀 고정한다. codesign 부재·비 macOS 에서는 조용히 통과(판정 불가).
@@ -44481,6 +47015,50 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         // --fix → 등록 → OK, 재진단 OK
         assert_eq!(diag_hook(&ctx, true).status, DiagStatus::Ok);
         assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cysr_1128_doctor_names_both_files() {
+        let marker = serde_json::json!({"preflight_retry":{"n":1,"reason":"C16","bom":true}});
+        let (detail, _) = preflight_retry_note(&marker, std::path::Path::new(".")).unwrap();
+        assert!(detail.contains("schedule.json") && detail.contains("agents.json"), "{detail}");
+    }
+
+    /// ★TICKET=cysr-1124-win-firstboot-1217: 각성 훅이 다 있어도 마커에 「preflight 중간에 멈춤」 기록이 있으면 hook = Warn.
+    /// 기록 없음·판독 불가 마커 = 종전 판정 그대로(OK).
+    #[test]
+    fn doctor_hook_warns_when_marker_says_preflight_stopped_midway() {
+        let base = std::env::temp_dir().join(format!("cys-doc-hook-1124-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ctx = doctor_ctx_at(&base);
+        std::fs::create_dir_all(&ctx.pack_dir).unwrap();
+        std::fs::write(&ctx.settings_paths[0], "{}").unwrap();
+        assert_eq!(diag_hook(&ctx, true).status, DiagStatus::Ok, "전제: 각성 훅 등록 = OK");
+        let marker = base.join(".master-bootstrapped");
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","orchestra_check":"exit 0"}"#).unwrap();
+        assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok, "기록 없는 마커 = 종전 그대로");
+        std::fs::write(&marker, "{bad").unwrap();
+        assert_eq!(diag_hook(&ctx, false).status, DiagStatus::Ok, "판독 불가 마커 = 종전 그대로");
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","preflight_retry":{"n":1,"reason":"error","cap":3}}"#).unwrap();
+        let d = diag_hook(&ctx, false);
+        assert_eq!(d.status, DiagStatus::Warn, "{}", d.detail);
+        assert!(d.detail.contains("중간에 멈췄다(1/3회"), "{}", d.detail);
+        assert!(d.action.contains("저절로 다시"), "{}", d.action);
+        std::fs::write(&marker, r#"{"pack_version":"1.1.24","preflight_retry":{"n":3,"reason":"error","cap":3}}"#).unwrap();
+        let d = diag_hook(&ctx, false);
+        assert_eq!(d.status, DiagStatus::Warn);
+        assert!(d.action.contains("상한에 닿았다") && d.action.contains("javis_preflight.py"), "{}", d.action);
+        // P7(TICKET=cysr-1127-smalls-1225): 끝까지 돌고 파일 하나를 못 고친 점검은 「중간에 멈췄다」 가 아니다.
+        for (reason, file) in [("C16", "schedule.json"), ("bom", "agents.json")] {
+            std::fs::write(&marker, format!(r#"{{"preflight_retry":{{"n":1,"reason":"{reason}","cap":3}}}}"#)).unwrap();
+            let d = diag_hook(&ctx, false);
+            assert_eq!(d.status, DiagStatus::Warn);
+            assert!(!d.detail.contains("멈췄다") && !d.detail.contains("빠졌을 수 있다"), "{}", d.detail);
+            assert!(d.detail.contains(file) && d.detail.contains("1/3회"), "{}", d.detail);
+            assert!(d.action.contains("저절로 다시"), "{}", d.action);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -44894,6 +47472,56 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
     }
 
     // ───────────────────────── W1: 계정 dir 영속 + resume 재현 ─────────────────────────
+
+    /// TICKET=cx-cysr-fix-i3-1225 — 윈도우는 기동 줄에서 환경을 바꿀 수 없다.
+    #[test]
+    fn cx_cysr_i3_windows_restore_account_wiring() {
+        let src = include_str!("cys.rs");
+        let launch = &src[src.find("\nfn run_launch_agent_opts(").unwrap()..];
+        let start = launch.find("launch_create_env_pairs(&spec, agent)").unwrap();
+        let render = launch.find("render_launch(\"\", &create_env_pairs)").unwrap();
+        assert!(launch[start..render].contains("windows_restore_account_env(&mut create_env_pairs, config_dir_override.as_deref(), pinned)"),
+                "surface.create 환경 해소 전에 기록 계정을 적용해야 한다");
+        let create = &launch[render..launch.find("let sid = r[").unwrap()];
+        assert!(create.contains("\"env\": env_obj") && create.contains("\"claude_config_dir\": config_dir_override"));
+        let restore = &src[src.find("\nfn run_restore_with(").unwrap()..];
+        let reuse = &restore[restore.find("let same_account =").unwrap()..restore.find("let same_dir =").unwrap()];
+        assert!(reuse.contains("account.is_none_or(") && reuse.contains("windows_seat_account_matches(e, dir)"),
+                "기록 계정이 있어도 빈 셸과 대조해야 한다");
+    }
+
+    #[test]
+    fn cx_cysr_i3_windows_create_and_reuse_follow_recorded_account() {
+        let home = b2_tmp("i3");
+        let (a, b) = (home.join("a"), home.join("b"));
+        let cwd = home.to_str().unwrap();
+        let project = b.join("projects").join(cys::claude_project_component(cwd));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(project.join("i3.jsonl"), "{}").unwrap();
+        let saved = json!({"agent":"claude","claude_config_dir":b,"daemon_default_config_dir":a});
+        let cfg = cys::restore_config_dir_under(&saved, &home).unwrap().unwrap();
+        let mut pairs = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":a}}));
+        windows_restore_account_env(&mut pairs, Some(&cfg), true);
+        #[cfg(windows)]
+        let pairs = render_launch("", &pairs).1;
+        let env: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], cfg);
+        assert_eq!(cfg, b.to_str().unwrap());
+        let suffix = |dir| resolve_resume_suffix("claude", "--resume {session_id}", Some("i3"), dir, Some(cwd), "--continue");
+        assert_eq!(suffix(a.to_str()), None);
+        assert_eq!(suffix(Some(&cfg)).as_deref(), Some("--resume i3"));
+        assert!(!windows_seat_account_matches(&json!({"claude_config_dir":a}), &cfg));
+        assert!(!windows_seat_account_matches(&json!({}), &cfg));
+        assert!(windows_seat_account_matches(&saved, &cfg));
+        let mut legacy = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":"${CYS_ACCOUNT_DIR:-$HOME/.cys/claude}"}}));
+        windows_restore_account_env(&mut legacy, None, true);
+        assert!(legacy.is_empty(), "데몬이 넣는 계정을 호출자 기본값으로 덮었다");
+        let mut dept = agent_env_pairs(&json!({"env":{"CLAUDE_CONFIG_DIR":b}}));
+        windows_restore_account_env(&mut dept, None, true);
+        assert_eq!(dept[0].1, cfg);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     /// (W1-6c·a) resume 사전검증 게이트가 **전달된 config_dir**만 결정론 소스로 삼는지 —
     /// discover 스캔 밖(~/.cys/claude 모사) 경로 + 같은 munge cwd의 foreign 프로필 공존 환경.
@@ -47764,6 +50392,16 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         refusals: usize,
         refusal: String,
     ) -> (std::path::PathBuf, std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>, impl FnOnce()) {
+        scripted_settle_daemon_with(refusals, refusal, json!({"ok": true}))
+    }
+
+    /// 위와 같되 받아들인 직접 글(`queued` 없는 `send_text`)의 답을 정한다.
+    #[cfg(unix)]
+    fn scripted_settle_daemon_with(
+        refusals: usize,
+        refusal: String,
+        direct_reply: Value,
+    ) -> (std::path::PathBuf, std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>, impl FnOnce()) {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
@@ -47807,6 +50445,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
                     "surface.read_text" => json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
                                                   "quiet_secs": 5.0, "line_count": 40}),
                     "surface.send_text" if req["params"]["queued"] == true => json!({"queued": true, "depth": 1}),
+                    "surface.send_text" => direct_reply.clone(),
                     _ => json!({"ok": true}),
                 };
                 let _ = writeln!(w, "{}", json!({"id": req["id"], "ok": true, "result": result}));
@@ -47897,6 +50536,29 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(sends.iter().all(|p| p["queued"] != true), "정착 창 거부가 큐로 밀렸다: {sends:?}");
         assert_eq!(sends[1]["settle_retry"], json!(true), "{sends:?}");
         assert!(calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"), "직접 제출 Return: {calls:?}");
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · R17 · codex 3회차 1) 공용 주입은 글이 **큐로 갔다는 답**을 받으면 성공으로 끝내고 Return 을
+    /// 따로 보내지 않는다 — 창이 떠 있으면 그 Return 은 거절되고, 실패로 읽은 쪽이 다시 보내 같은 글이 두 번 배달된다.
+    #[cfg(unix)]
+    #[test]
+    fn r17_inject_text_ends_in_success_when_the_body_was_queued() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("CYS_SEND_SETTLE");
+        std::env::remove_var("CYS_SEND_SETTLE_BUDGET_MS");
+        let modal = format!("{} [{}:modal]", cys::MSG_TYPING_GUARD, cys::DRAFT_GATE_TAG);
+        // ㉠ 데몬이 직접 요청을 스스로 큐에 넣고 답함 ㉡ 데몬이 창이라 거절 → 도구가 큐로 한 번 전환
+        for (what, refusals, reply) in [("데몬이 큐에 넣음", 0, json!({"queued": true, "depth": 1})), ("창 거절 → 큐 전환", 1, json!({"ok": true}))] {
+            let (sock, calls, stop) = scripted_settle_daemon_with(refusals, modal.clone(), reply);
+            let _e = cys::pack::EnvGuard::set(cys::ENV_SOCKET, sock.to_str().unwrap());
+            let r = inject_text(7, "기동 지침");
+            stop();
+            let calls = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert!(r.is_ok(), "{what}: {r:?}");
+            assert_eq!(calls.iter().filter(|(m, _)| m == "surface.send_key").count(), 0, "{what}: 큐로 간 글 뒤에 Return 을 따로 보냈다: {calls:?}");
+            let bodies = calls.iter().filter(|(m, p)| m == "surface.send_text" && (refusals == 0 || p["queued"] == true)).count();
+            assert_eq!(bodies, 1, "{what}: 글이 한 번이 아니다: {calls:?}");
+        }
     }
 
     // ───────── ★(0.14.43 · J3) pane 밖에서 보낸 메시지의 발신자 표기(`from=null` · "발신 unknown") ─────────
@@ -48189,13 +50851,27 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         let inject = &rv[..rv.find("fn read_screen(").expect("read_screen")];
         assert!(inject.contains("inject_text_on(socket, sid, text, timeout, \"drain\")"), "drain --verify 경로의 kind 가 drain 이 아니다");
         // send-key: 라벨 코드 없음.
-        let karm = src.split("Command::SendKey { surface, to, queued, keys } => {").nth(1).expect("SendKey arm");
+        let karm = src.split("Command::SendKey { surface, to, queued, operator, keys } => {").nth(1).expect("SendKey arm");
         let karm = karm.split("Command::SetStatus").next().unwrap();
         let helper = item_body(src, "\nfn send_key_request_params(");
         let helper = &helper[..helper.find("\n}\n").expect("함수 끝")]; // 뒤따르는 라벨 함수의 문서 주석은 제외
         for banned in ["unverified_sender_label", "send_from_param", "with_unverified_sender", "inject_params_with_sender", "ENV_SENDER_LABEL"] {
             assert!(!karm.contains(banned) && !helper.contains(banned), "send-key 경로에 라벨 코드({banned})가 들어왔다");
         }
+    }
+
+    /// ★(TICKET=sweep-cysd-1224 F7) 다른 데몬으로 가는 글과 Return 에만 보낸 쪽 소켓이 실린다 — 자기 데몬 · `--socket` 없음 · 좌석 밖 · 다른 명령은 바이트 그대로.
+    #[test]
+    fn sweep1224_f7_from_socket_goes_only_to_another_daemon() {
+        let p = json!({"surface_id": 1, "text": "x", "from": 3});
+        for m in ["surface.send_text", "surface.send_key"] {
+            assert_eq!(with_from_socket(m, p.clone(), Some("/d/edu.sock"), "/hq.sock")["from_socket"], json!("/d/edu.sock"), "{m}");
+        }
+        for (m, home) in [("surface.send_text", None), ("surface.send_text", Some("")), ("surface.send_text", Some("/hq.sock")), ("surface.list", Some("/d/edu.sock"))] {
+            assert_eq!(with_from_socket(m, p.clone(), home, "/hq.sock"), p, "{m} {home:?}");
+        }
+        let outside = json!({"surface_id": 1, "text": "x", "from": null});
+        assert_eq!(with_from_socket("surface.send_text", outside.clone(), Some("/d/edu.sock"), "/hq.sock"), outside);
     }
 
     /// ★(0.14.42 · 통합 minor 정리) 소스 핀 — 비테스트 코드의 **모든 권위 직접 붙여넣기**(`"text": … "authoritative": true`)가
@@ -49483,6 +52159,157 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert_eq!(std::fs::read(td.join(rel)).unwrap(), raw, "원본 바이트 무변경(클로버 봉인)");
         assert!(!td.join(format!("{rel}.user")).exists(), "백업 부산물 없음(전면 무변경)");
         assert!(cys::pack::load_merge_pending(&td).get(rel).is_none(), "원장 무변경");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// TICKET=cx-cysr-fix-l1-1225 — 온보딩 훅만 실패한 뒤 갱신 쪽이 다시 적용해도 직전 판을 보존한다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_l1_hook_failure_keeps_previous_pack() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _, _, _env) = t4_system_fixture("l1-hook");
+        let base = dir.parent().unwrap();
+        let _home = cys::pack::EnvGuard::set("HOME", base);
+        let settings = base.join("settings.json");
+        std::fs::write(&settings, "{").unwrap();
+        std::fs::write(dir.join(".pack-version"), "1.1.24").unwrap();
+        std::fs::write(dir.join("mine.txt"), "mine").unwrap();
+        let prev = cys::pack::pack_prev_dir(&dir);
+        let version = |p: &std::path::Path| std::fs::read_to_string(p.join(".pack-version")).unwrap();
+
+        assert_eq!(run_init_pack(false, false, Some(settings.to_str().unwrap().into())), 1);
+        assert_eq!(version(&dir), env!("CARGO_PKG_VERSION"));
+        assert_eq!(version(&prev), "1.1.24");
+        assert_eq!(run_init_pack(false, true, None), 0);
+        assert_eq!(version(&prev), "1.1.24");
+        assert_eq!(std::fs::read_to_string(dir.join("mine.txt")).unwrap(), "mine");
+        std::fs::write(&settings, "{}").unwrap();
+        assert_eq!(run_init_pack(false, false, Some(settings.to_str().unwrap().into())), 0);
+        assert!(serde_json::from_slice::<Value>(&std::fs::read(&settings).unwrap()).unwrap()["hooks"].is_object());
+        assert_eq!(version(&prev), "1.1.24");
+        // 판·파일 길이·written 수가 같아도 지문이 달라졌으면 교체해야 한다.
+        let hash = dir.join(".pack-embed-hash");
+        let good = std::fs::read(&hash).unwrap();
+        let bad = vec![b'x'; good.len()];
+        std::fs::write(&hash, &bad).unwrap();
+        assert_eq!(run_init_pack(false, true, None), 0);
+        assert_eq!(std::fs::read(hash).unwrap(), good);
+        assert_eq!(std::fs::read(prev.join(".pack-embed-hash")).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225 — 실제 확인 문구가 나온 뒤에만 현재본을 만든다.
+    #[test]
+    fn cx_cysr_k1_rollback_backs_up_file_created_at_prompt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let rel = "schedule.json";
+        let key = "CYS_K1_ROLLBACK_CHILD";
+        if let Some(path) = std::env::var_os(key) {
+            let dir = std::path::PathBuf::from(path);
+            assert!(dir.starts_with(std::env::temp_dir()) && dir == cys::pack::pack_dir());
+            assert_eq!(run_pack_rollback(Some(rel.into()), false, false, false), 0);
+            return;
+        }
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("k1-rollback");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        std::fs::write(prev.join(rel), b"{}").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::cx_cysr_k1_rollback_backs_up_file_created_at_prompt", "--nocapture"])
+            .env(key, &td).env("HOME", &td).env("CYS_LOCAL_DIR", &td)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut prompt = Vec::new();
+        while !prompt.ends_with(b"[y/N]") {
+            assert_ne!(stdout.read_until(b']', &mut prompt).unwrap(), 0, "확인 문구 없음");
+        }
+        let late = b"late\r\n\xff";
+        std::fs::write(td.join(rel), late).unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read(td.join(rel)).unwrap(), b"{}");
+        let copies: Vec<_> = std::fs::read_dir(&td).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("schedule.json.user.prev-")).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(copies[0].path()).unwrap(), late);
+        std::fs::remove_dir_all(td.parent().unwrap()).unwrap();
+    }
+
+    // TICKET=cx-cysr-last-1125b
+    /// 1.1.28(TICKET=cysr-1128-smalls2-1226 · O4): 되돌릴 목록에 팩이 남긴 곁 사본을 올리지 않는다. 사용자가 만든 이름은 그대로 보인다.
+    #[test]
+    fn cysr_1128_rollback_list_skips_side_copies() {
+        for r in ["README.md.user.prev-1766700000", "README.md.user.prev-1766700000-2", "README.md.user.adopted-1766700000", "agents.json.bak-1.1.27"] {
+            assert!(is_pack_side_copy(r), "{r}");
+        }
+        for r in ["README.md", "README.md.bak-내것", "skills/내것/노트.md.bak-1", "bin/내것.user.prev-1", "schedule.json"] {
+            assert!(!is_pack_side_copy(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn pack_rollback_preserves_schedule_bytes() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollschedule");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        let rel = "schedule.json";
+        let old = br#"{"jobs":[]}"#;
+        let now = b"{\"jobs\":[{\"id\":\"extra\",\"every_minutes\":60}]}\r\n";
+        std::fs::write(prev.join(rel), old).unwrap();
+        std::fs::write(td.join(rel), now).unwrap();
+        let side = td.join("schedule.json.user");
+        std::fs::write(&side, b"prior").unwrap();
+        t4_write_ledger(&td, rel, json!({"kind":"conflicted","side":"schedule.json.user"}));
+        let ledger = td.join(cys::pack::MERGE_PENDING_FILE);
+        let before = std::fs::read(&ledger).unwrap();
+
+        assert_eq!(run_pack_rollback(Some(rel.into()), true, false, false), 0);
+        assert_eq!(std::fs::read(td.join(rel)).unwrap(), old);
+        let copies: Vec<_> = std::fs::read_dir(&td).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("schedule.json.user.prev-"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(copies[0].path()).unwrap(), now);
+        assert_eq!(std::fs::read(side).unwrap(), b"prior");
+        assert_eq!(std::fs::read(ledger).unwrap(), before);
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_rollback_backup_failure_keeps_current() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollfail");
+        let prev = cys::pack::pack_prev_dir(&td);
+        std::fs::create_dir_all(&prev).unwrap();
+        // write_atomic 임시 이름은 본 파일만 255자 안에 든다(242자 · 세대 사본은 263자).
+        let rel = "x".repeat(220);
+        std::fs::write(prev.join(&rel), b"old").unwrap();
+        std::fs::write(td.join(&rel), b"current").unwrap();
+        assert_eq!(run_pack_rollback(Some(rel.clone()), true, false, false), 1);
+        assert_eq!(std::fs::read(td.join(&rel)).unwrap(), b"current");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[test]
+    fn pack_rollback_normalizes_guard_paths() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _, _, _env) = t4_system_fixture("rollguards");
+        let prev = cys::pack::pack_prev_dir(&td);
+        for dir in [&td, &prev] {
+            for rel in ["memory/x.md", "round/SESSION_STATE.md", MASTER_DIRECTIVE_REL] {
+                std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(rel), if dir == &td { "current" } else { "old" }).unwrap();
+            }
+        }
+        std::fs::write(td.join(format!("{MASTER_DIRECTIVE_REL}.pre-ceo")), "base").unwrap();
+        for rel in ["memory//x.md", "./memory/x.md", "round/./SESSION_STATE.md", "./directives/MASTER_DIRECTIVE.md"] {
+            assert_eq!(run_pack_rollback(Some(rel.into()), true, false, false), 1, "{rel}");
+            assert_eq!(std::fs::read(td.join(rel)).unwrap(), b"current", "{rel}");
+        }
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
     }
 
@@ -51232,6 +54059,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             (VERIFIER_UNRESOLVED_TOKEN, EXIT_VERIFIER_UNRESOLVED),
             (CYCLE_SKIPPED_TOKEN, EXIT_CYCLE_SKIPPED),
             (CYCLE_BUSY_TOKEN, EXIT_CYCLE_BUSY),
+            (CYCLE_HELD_TOKEN, EXIT_CYCLE_HELD),
             (token, code),
         ];
         for &(prefix, expected) in &contracts {
@@ -51267,6 +54095,7 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             EXIT_CYCLE_SKIPPED,
             EXIT_CYCLE_BUSY,
             EXIT_CYCLE_DETACHED,
+            EXIT_CYCLE_HELD,
         ] {
             assert!(doc.contains(&format!("{code}=")), "help 에 exit {code} 설명 없음");
         }
@@ -51699,7 +54528,16 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             .expect("BUSY_RC 정수");
         assert_eq!(busy, EXIT_CYCLE_BUSY);
         assert!(![EXIT_CYCLE_TARGET_BUSY, EXIT_CYCLE_HUMAN_DRAFT, EXIT_CYCLE_REINJECT_HELD, EXIT_CYCLE_SKIPPED].contains(&EXIT_CYCLE_BUSY));
-        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC):"), "autopilot 이 rc 87·88 을 따로 받지 않는다");
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 622e391bd) 96(관문 held)도 같은 「실패 아님 · 레인 안 잠금」 갈래에 든다.
+        assert!(autopilot.contains("if rc in (SKIPPED_RC, BUSY_RC, GATE_HELD_RC):"), "autopilot 이 rc 87·88·96 을 따로 받지 않는다");
+        let held: i32 = autopilot
+            .lines()
+            .find_map(|line| line.strip_prefix("GATE_HELD_RC = "))
+            .expect("파이썬 GATE_HELD_RC 줄")
+            .trim()
+            .parse()
+            .expect("GATE_HELD_RC 정수");
+        assert_eq!(held, EXIT_CYCLE_HELD);
     }
 
     #[test]
@@ -52132,6 +54970,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(call.ends_with("}else{e}})?;"), "타이핑 가드 밖 오류는 원형대로 전파해야 한다");
     }
 
+    /// ★A3(TICKET=cysr-1124-win-resume-A-1217 · N1·N2) 순환 예약은 /clear 원자 송신 **앞**에서 쓰고(효과 확인 rc=81 판정보다 앞),
+    /// 송신 성공·폴백 Return·결과 불명에서만 남긴다(그 밖 거부 = 가드 drop 이 지움).
+    #[test]
+    fn a3_cycle_reserve_is_written_before_the_clear_and_kept_only_when_it_may_land() {
+        let src = include_str!("cys.rs");
+        let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
+        let w = body.find("let mut reserve = CycleReserve::write(sid);").expect("예약 쓰기 없음");
+        let send = body.find("\"clear_first\": true").expect("원자 clear");
+        let unmeasurable = body.find("ClearEffect::Unmeasurable").expect("rc=81 판정");
+        assert!(w < send && send < unmeasurable, "예약이 clear 송신 앞·측정 불능 판정 앞이 아니다");
+        assert_eq!(body[w..unmeasurable].matches("reserve.keep();").count(), 3, "keep = 원자 성공·폴백 Return·결과 불명 셋");
+        let bind = body.find("reserve.bind_arrival(sid);").expect("도착 대화 결속(codex A-4R) 없음");
+        let reinject = body[w..].find("// 6) 실효를 먼저 확인한다").map(|i| i + w).expect("6단계");
+        assert!(bind < reinject, "도착 결속이 재주입(효과 확인) 뒤에 있다 — 훅이 결속 없는 예약을 본다");
+        let refused = body.find("return Err(cycle_clear_refused_msg(&r));").unwrap();
+        let keep1 = w + body[w..].find("reserve.keep();").unwrap();
+        assert!(refused < keep1, "제출 거부 앞에서 예약을 남겼다");
+    }
+
     #[test]
     fn d16_keys_sent_marker_only_after_cu_success() {
         // 원자 성공 팔·폴백 C-u 성공 뒤에만 마커를 찍어 송신 0건의 오기록을 막는다.
@@ -52393,7 +55250,9 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "claim": verdict, "holder_pid": 4242})
+                        // ★1.1.24 「답+덧칸」 꼴(`busy+held_human`) = 관문의 덧칸 gate 를 싣는다.
+                        let (claim, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(c, g)| (c, Some(g)));
+                        json!({"surface_id": 7, "claim": claim, "holder_pid": 4242, "gate": gate})
                     }
                     // ★(V42R-1) 비동기 접수 — 검체가 CYS_TEST_FAKE_DETACH 로 답을 고른다("method_not_found" = 구 데몬).
                     "surface.cycle_detach" => {
@@ -52403,8 +55262,9 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
                             let _ = writeln!(stream, "{response}");
                             continue;
                         }
-                        json!({"surface_id": 7, "detach": verdict, "job": 5, "state": "running", "position": 0, "rc": 1,
-                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2"})
+                        let (detach, gate) = verdict.split_once('+').map_or((verdict.as_str(), None), |(d, g)| (d, Some(g)));
+                        json!({"surface_id": 7, "detach": detach, "job": 5, "state": "running", "position": 0, "rc": 1,
+                               "holder_pid": 4242, "holder_fire_id": "1759112345:7:2", "gate": gate})
                     }
                     _ => json!({"ok": true}),
                 };
@@ -52571,6 +55431,57 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         }
     }
 
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (4) 끝 줄) 점유 질의(관문)가 실패하면 우선 좌석(master·ceo·cso)
+    /// 대상은 진행하지 않는다 — 판정 셋은 데몬 CYCLE_PRIORITY_ROLES 와 같다(진리표) · 우선 좌석이 아닌 좌석(이 고정물 = worker)은
+    /// 종전처럼 진행한다(질의 실패가 워커 순환을 막지 않는다). master 고정물 끝에서 끝 갈래는 아직 없다(HANDOFF).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_claim_query_failure_stops_only_priority_seats() {
+        assert!(cycle_gate_priority_role("master") && cycle_gate_priority_role("ceo") && cycle_gate_priority_role("cso"));
+        assert!(!cycle_gate_priority_role("worker") && !cycle_gate_priority_role("worker-2") && !cycle_gate_priority_role(""));
+        let daemon_src = include_str!("cysd/cycle_jobs.rs");
+        assert!(daemon_src.contains(r#"pub const CYCLE_PRIORITY_ROLES: [&str; 3] = ["master", "ceo", "cso"];"#), "데몬 셋과 갈렸다");
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CYS_TEST_FAKE_CLAIM", "method_not_found");
+        let (_exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+        std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+        assert!(calls.iter().any(|(m, _)| m == "surface.send_text"), "워커 좌석은 질의 실패에도 종전처럼 진행: {calls:?}");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 두 번째 관문 거부 → 96 · 그 밖 오류는 그대로.
+    #[test]
+    fn quiesce_gate_err_maps_held_to_96() {
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_human: cycle gate".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(cycle_agent_exit(&Err(quiesce_gate_err("held_unjudged: x".into()))), EXIT_CYCLE_HELD);
+        assert_eq!(quiesce_gate_err("acl_denied: x".into()), "acl_denied: x");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2)) 관문의 덧칸 gate — held_human·held_unjudged = 96(「지금은 아님」 ·
+    /// `--fire` 가 있어도 기다리지 않는다) · no_live_fire = 87 · 덧칸 없는 busy 는 종전 88. 어느 갈래도 저장 지시·clear·표지 송신 0건.
+    #[cfg(unix)]
+    #[test]
+    fn cycle_agent_gate_held_exits_96_without_sending() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (verdict, want) in [
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("busy+held_unjudged", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
+            ("busy", EXIT_CYCLE_BUSY),
+        ] {
+            std::env::set_var("CYS_TEST_FAKE_CLAIM", verdict);
+            let (exit, calls) = d16_cycle_fixture_run(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0);
+            std::env::remove_var("CYS_TEST_FAKE_CLAIM");
+            assert_eq!(exit, want, "{verdict}");
+            let sent = calls
+                .iter()
+                .filter(|(m, _)| m == "surface.send_text" || m == "surface.send_key" || m == "surface.quiesce")
+                .count();
+            assert_eq!(sent, 0, "{verdict}: 송신 {calls:?}");
+        }
+        assert_eq!(cycle_agent_exit(&Err(format!("{CYCLE_HELD_TOKEN} x"))), 96);
+        assert_ne!(EXIT_CYCLE_HELD, cys::EXIT_RESTORE_IN_PROGRESS, "launch-agent 의 95 와 겹치지 않는다");
+    }
+
     /// ★(0.14.42 · clear 가드 수정 6회차 V42R-1) `--detach` 는 **접수만** 한다 — 사전검사(대상 해소 · 호출자==검증자) 뒤 `surface.cycle_detach`
     /// 한 번 · 저장 지시·clear·표지·점유 송신 0건 · 곧바로 돌아온다(89 접수 · 87 끝난 통보/내 집행 반복 · 88 진행 중). 구 데몬(RPC 없음)은
     /// 동기 1콜로 **자동 전환하지 않는다**(rc 1 · 송신 0건 — 요청자의 도구 시한이 짧으면 clear 뒤·재주입 전에 끊길 수 있다 · ③).
@@ -52586,6 +55497,9 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
             ("repeat", EXIT_CYCLE_SKIPPED),
             ("busy", EXIT_CYCLE_BUSY),
             ("method_not_found", 1),
+            // ★1.1.24(설계 5.7판 5-A) 자기 맡김의 접수 판정 덧칸 — held = 96 · no_live_fire = 87(작업 0)
+            ("busy+held_human", EXIT_CYCLE_HELD),
+            ("stale+no_live_fire", EXIT_CYCLE_SKIPPED),
         ] {
             let fixture = D16CycleFixture::new();
             let rows = json!([{
@@ -52854,6 +55768,49 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert_eq!(counts.1, 1);
         assert_eq!(counts.2, 0, "claude 훅 선언과 실제 등록이 있으면 디렉티브 생략");
         assert_eq!(counts.3, 2, "authoritative는 저장 지시·RESUME 각 1건");
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-E · §6-3 C1·C2·C4) 상태줄 앞 값이 없을 때 둘째 증거 = 좌석이 쥔 대화.
+    /// C1 바뀜 = 비워짐 확인 0(재주입 · 고치기 전 81) · C4 앞 값만 있고 그대로 = 80(재주입 0) · C2 둘 다 없음 = 81 그대로.
+    /// 실패 방향: 붉어지면 상태줄 없는 기기(윈)의 모든 순환이 다시 81(실효 미확인) 이 된다(C1) · 안 바뀐 대화를 비워짐으로 읽는다(C4).
+    #[cfg(unix)]
+    #[test]
+    fn cycle_clear_effect_falls_back_to_seat_conversation() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_gate = std::env::var_os("CYS_CYCLE_GATE");
+        std::env::set_var("CYS_CYCLE_GATE", "1"); // 깃발 기본 끔(VERIFY-CDL-1 M1) — 켬 갈래를 잰다
+        let run = |script: Option<Vec<Option<&str>>>| {
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) =
+                script.map(|v| v.into_iter().map(|x| x.map(String::from)).collect());
+            let r = d16_cycle_fixture_scenario(vec![(cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, 5.0)], vec!["S1"], false, false);
+            *SEAT_CONV_TEST_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            r
+        };
+        // C1 — 앞 값 A(예약 쓸 때) · 비운 뒤 B
+        let (exit, calls) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        assert_eq!(exit, 0, "C1 좌석 대화가 바뀌었는데 비워짐 확인이 아니다");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 1, "C1 RESUME 재주입 1건");
+        // C4 — 앞 값 A · 뒤도 A
+        let (exit, calls) = run(Some(vec![Some("A")]));
+        assert_eq!(exit, 80, "C4 좌석 대화가 안 바뀌었으면 80");
+        assert_eq!(d16_cycle_send_counts(&calls).1, 0, "C4 재주입 0");
+        // C2 — 앞 값 없음(좌석 대화 못 읽음)
+        let (exit, _) = run(Some(vec![None]));
+        assert_eq!(exit, 81, "C2 둘 다 없으면 81 그대로");
+        // 앞 값은 있었으나 뒤에 한 번도 못 읽음 = 모름(81 쪽 · 80 이 아니다 — 못 읽음을 「안 바뀜」 으로 읽지 않는다)
+        let (exit, _) = run(Some(vec![Some("A"), None]));
+        assert_eq!(exit, 81, "뒤 값을 못 읽었는데 81 이 아니다");
+        // 깃발 0(master#0a67bddd) — C1 꼴이어도 81 그대로(1.1.23)
+        std::env::set_var("CYS_CYCLE_GATE", "0");
+        let (exit0, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        std::env::remove_var("CYS_CYCLE_GATE"); // 기본(끔)
+        let (exit_default, _) = run(Some(vec![Some("A"), Some("A"), Some("B")]));
+        match prev_gate {
+            Some(v) => std::env::set_var("CYS_CYCLE_GATE", v),
+            None => std::env::remove_var("CYS_CYCLE_GATE"),
+        }
+        assert_eq!(exit0, 81, "깃발 0 인데 좌석 대화로 실효를 판정했다(1.1.23 과 다름)");
+        assert_eq!(exit_default, 81, "깃발 기본(끔)인데 좌석 대화로 실효를 판정했다");
     }
 
     /// 좌석별 미등록·읽기 실패·파싱 실패는 공용 설정의 등록 사실로 덮지 않는다.
@@ -54236,6 +57193,25 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         drop(l);
         assert!(!td.join(SCHEDULE_LOCK_DIRNAME).exists());
         let _ = std::fs::remove_dir_all(&td);
+        // ⑧-2 ★1.1.28(예약 14번) 팩을 바꾸는 사이(폴더 없음 · 곁에 옛 팩) — 폴더를 만들지 않고 유계로 실패 → 폴더가 돌아오면 앞 예약 위에 적는다 →
+        //   처음 설치(둘 다 없음)는 종전대로 폴더를 만든다.
+        let (pack, hold) = (td.join("pack"), td.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"before","action":"command","command":"true","every_minutes":1}]}"#).unwrap();
+        let path = pack.join("schedule.json");
+        let t0 = std::time::Instant::now();
+        let r = acquire_schedule_lock(&path, std::time::Duration::from_millis(200), std::time::Duration::from_secs(60));
+        assert!(r.as_ref().is_err_and(|e| e.contains("잠시 뒤 다시") && e.contains("cys init-pack")) && !pack.exists(), "바꾸는 사이에 폴더를 만들었다: {r:?}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "대기가 유계가 아니다");
+        let back = { let (h, p) = (hold.clone(), pack.clone()); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(200)); std::fs::rename(h, p).unwrap(); }) };
+        schedule_file_transaction(&path, |arr| { arr.push(json!({"id": "during", "action": "command", "command": "true", "every_minutes": 1})); Ok(()) }).unwrap();
+        back.join().unwrap();
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(now["jobs"].as_array().unwrap().iter().map(|j| j["id"].as_str().unwrap()).collect::<Vec<_>>(), ["before", "during"]);
+        std::fs::remove_dir_all(&pack).unwrap();
+        drop(acquire_schedule_lock(&path, std::time::Duration::from_millis(200), std::time::Duration::from_secs(60)).expect("처음 설치"));
+        assert!(pack.is_dir());
+        let _ = std::fs::remove_dir_all(&td);
         // ⑨ 소스 대조 — 데몬 상수와 CLI 미러가 같고, run_schedule 의 add/remove 는 fs::write 를 쓰지 않는다.
         let sched = include_str!("cysd/schedule.rs");
         assert!(
@@ -54247,8 +57223,8 @@ At line:1 char:1\n+ claude --model claude-opus-5-5\n+ ~~~~~~\n    + CategoryInfo
         assert!(!rs.contains("std::fs::write("), "CLI 스케줄 저장이 비원자 직접 쓰기로 되돌아갔다(C10 회귀)");
         assert_eq!(rs.matches("schedule_file_transaction(&path, |arr| {").count(), 2, "add·remove 둘 다 트랜잭션을 지나야 한다");
         assert!(
-            refl_fn_body(src, "schedule_file_transaction").contains("cys::atomic_write_bytes(path, body.as_bytes())"),
-            "트랜잭션이 원자 쓰기를 쓰지 않는다"
+            refl_fn_body(src, "schedule_file_transaction").contains("cys::pack::write_atomic(path, body.as_bytes())"),
+            "트랜잭션이 원자 쓰기(끝까지 내려쓴 뒤 이름 바꾸기 · 1.1.27)를 쓰지 않는다"
         );
         // ★(통합 2026-09-10) C10(CLI)·A11(데몬)이 **각자** 같은 이름의 디렉터리 잠금을 착지시켰다.
         //   이름이 같아도 **부패 문턱이 갈리면 상호 배제가 무너진다**: 데몬이 30s 를 넘긴 살아 있는
@@ -56138,6 +59114,133 @@ mod team_token_cli_tests {
         }
     }
 
+    /// 1.1.24 — 기동 줄에 **실제로 붙는 파일**을 읽어 잰다: 워커·CSO·리뷰어(본부·부서) = `crossSessionInbound:"refuse"` · master·부서장·CEO = 키 없음 ·
+    /// 1.1.23 이 남긴 설정 파일이 있어도 새 기동은 새 내용을 쓴다 · 정책 노브 끔 = 종전 파일 그대로 · 사용자 `--settings` = 역할·노브와 무관하게 줄 무변경 ·
+    /// 첫 자리에 못 쓰면 데몬 상태 폴더의 같은 내용을 쓰고, 둘 다 못 쓰면 무엇이 안 걸렸는지 경고에 적는다.
+    #[cfg(unix)]
+    #[test]
+    fn cross_session_refuse_reaches_the_seat_settings_file() {
+        let _g = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::path::PathBuf::from(format!("/tmp/csi-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        let seats = home.join(".cys/seat-settings");
+        std::fs::create_dir_all(&seats).unwrap();
+        let saved: Vec<_> = ["HOME", "CYS_SOCKET"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        std::env::set_var("HOME", &home);
+        let hq = home.join("cys/cys.sock");
+        let dept = home.join("cys-dept-sales/cys.sock");
+        // 기동 한 번 → (붙은 파일 경로, 내용). 안 붙으면 None.
+        let boot = |sock: &std::path::Path, role: &str| -> Option<(std::path::PathBuf, Value)> {
+            std::env::set_var("CYS_SOCKET", sock);
+            let mut c = "claude --dangerously-skip-permissions".to_string();
+            apply_seat_settings_arg(&mut c, role, "claude");
+            let p = std::path::PathBuf::from(c.strip_prefix("claude --dangerously-skip-permissions --settings '")?.strip_suffix('\'')?);
+            let v = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            Some((p, v))
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 1.1.23 이 워커에 남긴 파일(내용·이름 모두 그 판 그대로 — 이 기기의 실물과 같은 이름).
+            let old = seats.join("worker-ebd5719f.json");
+            let old_body = "{\n \"disableRemoteControl\": true,\n \"env\": {\n  \"CLAUDE_CODE_ENABLE_CFC\": \"false\"\n },\n \"remoteControlAtStartup\": false\n}\n";
+            std::fs::write(&old, old_body).unwrap();
+            for sock in [&hq, &dept] {
+                for role in ["worker", "worker-2", "cso", "cso-sales", "reviewer-codex"] {
+                    let (p, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert_eq!(v["crossSessionInbound"], "refuse", "{role} · {}: {v}", sock.display());
+                    assert_ne!(p, old, "{role}: 1.1.23 이 남긴 파일을 그대로 썼다");
+                    assert_eq!(boot(sock, role).unwrap(), (p, v), "{role}: 다시 띄우면 같은 파일·같은 내용");
+                }
+                for role in ["master", "ceo"] {
+                    let (_, v) = boot(sock, role).unwrap_or_else(|| panic!("{role}: 설정이 붙지 않았다"));
+                    assert!(v.get("crossSessionInbound").is_none(), "{role} · {}: {v}", sock.display());
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), old_body, "옛 파일은 건드리지 않는다(그 파일로 떠 있는 좌석이 있다)");
+            // 노브 끔 = 1.1.23 과 같은 파일·같은 바이트.
+            std::fs::write(home.join(".cys/policy.json"), r#"{"seat_cross_session_refuse": false}"#).unwrap();
+            let (p, v) = boot(&hq, "worker").unwrap();
+            assert!(v.get("crossSessionInbound").is_none(), "노브 끔인데 실렸다: {v}");
+            assert_eq!((p, std::fs::read_to_string(&old).unwrap()), (old.clone(), old_body.to_string()), "노브 끔 = 종전 파일");
+            // 사용자가 준 `--settings` 는 어느 역할에서도, 노브가 켬이든 끔이든 덮지 않는다(claude 는 마지막 --settings 만 읽는다).
+            for policy in [r#"{"seat_cross_session_refuse": false}"#, "{}"] {
+                std::fs::write(home.join(".cys/policy.json"), policy).unwrap();
+                for role in ["master", "ceo", "worker", "cso", "reviewer-codex"] {
+                    for cmd in ["claude --settings /mine.json", "claude --settings=/mine.json --dangerously-skip-permissions"] {
+                        let mut c = cmd.to_string();
+                        apply_seat_settings_arg(&mut c, role, "claude");
+                        assert_eq!(c, cmd, "{role} · 정책 {policy}: 사용자 --settings 를 건드렸다");
+                    }
+                }
+            }
+            // 설정 폴더 자리에 파일이 있어 못 쓰는 기기 — 본부·부서 모두 제 데몬의 상태 폴더에 쓰고 막기는 그대로 걸린다.
+            std::fs::remove_dir_all(&seats).unwrap();
+            std::fs::write(&seats, "").unwrap();
+            for sock in [&hq, &dept] {
+                let state = sock.parent().unwrap().join("seat-settings");
+                let (p, v) = boot(sock, "worker").expect("첫 자리에 못 쓴다고 설정이 빠졌다");
+                assert_eq!((p.parent(), &v["crossSessionInbound"]), (Some(state.as_path()), &json!("refuse")), "{}: {v}", sock.display());
+                // 그 자리도 못 쓰면 줄은 그대로 두고 경고를 돌려준다(조용히 열리지 않는다).
+                std::fs::remove_dir_all(&state).unwrap();
+                std::fs::write(&state, "").unwrap();
+                assert!(boot(sock, "worker").is_none(), "못 쓴 파일을 기동 줄에 붙였다");
+            }
+            let w = write_seat_settings("worker", &json!({"crossSessionInbound": "refuse", "disableRemoteControl": true})).unwrap_err();
+            for want in ["worker 좌석이 설정 없이 뜬다", "메시지 막기가 걸리지 않는다", "Remote Control 은", &*seats.to_string_lossy(), "cys-dept-sales/seat-settings"] {
+                assert!(w.contains(want), "경고에 {want:?} 가 없다: {w}");
+            }
+            let w = write_seat_settings("master", &json!({"remoteControlAtStartup": true})).unwrap_err();
+            assert!(w.contains("저절로 켜지지 않는다") && !w.contains("막기"), "master 좌석이 잃은 것을 잘못 말한다: {w}");
+        }));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        if let Err(e) = r {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// 1.1.24 — `new-surface --cmd` 로 바로 띄운 Claude 좌석: 막기가 필요한 역할이고 `--settings` 를 안 준 때만 알린다.
+    #[test]
+    fn raw_cmd_seat_notice_speaks_only_for_an_unprotected_claude_seat() {
+        let says = |role, agent, cmd| raw_cmd_seat_notice(role, agent, cmd).is_some();
+        for role in ["worker", "worker-2", "cso", "reviewer-codex"] {
+            assert!(says(Some(role), Some("claude"), Some("claude --dangerously-skip-permissions")), "{role}");
+        }
+        // --agent 를 안 적었거나 셸로 감싼 명령도 claude 면 알린다.
+        for cmd in ["claude", "/Users/x/.local/bin/claude -c", "A=1 claude", "bash -lc 'cd /w && claude; exec $SHELL'", "C:\\bin\\claude.exe"] {
+            assert!(says(Some("worker"), None, Some(cmd)), "{cmd}");
+        }
+        for (role, agent, cmd) in [
+            (Some("master"), Some("claude"), Some("claude")), // master 급 = 막지 않는 좌석
+            (Some("ceo"), Some("claude"), Some("claude")),
+            (None, Some("claude"), Some("claude")), // 역할 없는 창 = 사람이 쓰는 창
+            (Some("worker"), Some("claude"), None), // 명령 없음 = 빈 셸
+            (Some("worker"), Some("codex"), Some("codex")),
+            (Some("worker"), None, Some("sleep 1800")),
+            (Some("worker"), Some("claude"), Some("claude --settings /mine.json")),
+        ] {
+            assert!(!says(role, agent, cmd), "{role:?} {agent:?} {cmd:?}");
+        }
+    }
+
+    /// 1.1.24 — 떠 있는 Claude 의 설정은 역할을 따라 바뀌지 않는다: 막는 좌석인가가 달라질 때만 알리고, 어느 쪽으로 어긋났는지 맞게 말한다.
+    #[test]
+    fn role_change_notice_names_the_direction() {
+        for before in ["", "master", "ceo"] {
+            let n = role_change_settings_notice(before, "worker-3").unwrap_or_else(|| panic!("{before:?} → worker-3"));
+            assert!(n.contains("막기가 걸리지 않은 채") && n.contains("worker-3"), "{n}");
+        }
+        let n = role_change_settings_notice("worker", "master").unwrap();
+        assert!(n.contains("막기가 걸린 채"), "{n}");
+        for (before, after) in [("worker", "worker-2"), ("worker", "cso"), ("master", "master"), ("master", "ceo"), ("", "master")] {
+            assert_eq!(role_change_settings_notice(before, after), None, "{before:?} → {after}");
+        }
+    }
+
     /// ★D24ⓐ(1.1.8) `feed reply --operator` — 명시 플래그일 때만 참(종전 호출형 = 거짓 · 자동 첨부 0).
     #[test]
     fn d24_feed_reply_operator_flag_is_opt_in() {
@@ -56788,7 +59891,9 @@ mod update_repair_c_row7 {
             capability_census(&cmd),
             // (1.1.11 편입) 우리 판 run_daemon_cmd 의 원시 Command::new 는 7(원작자 base 4ed79fdd 는 10) — 우리 포크가 그 셋을 헬퍼로 옮긴 차이다.
             //   이 핀의 뜻(행 7 수리가 능력을 늘리지 않는다)은 우리 판 기준값으로 지킨다.
-            vec![("killwords", 2), ("Command::new", 7), ("launchctl", 7), ("request(", 1), ("\"system.", 1)],
+            //   1.1.25(cysr-1125-launchd-keep-1223): 해제의 `launchctl unload` 가 launchd.rs 로 옮겨 가 둘 다 7 → 6(능력은 늘지 않았다).
+            //   1.1.26(cysr-1126-order-1224): 넘겨받기의 identify 가 데몬을 스스로 띄우지 않는 `request_on` 으로 바뀌었다(능력이 줄었다).
+            vec![("killwords", 2), ("Command::new", 6), ("launchctl", 6), ("request_on(", 1), ("\"system.", 1)],
             "run_daemon_cmd capability census changed from base 4ed79fdd"
         );
         assert!(cmd.contains("let up = daemon_answers_within(&socket_path(), std::time::Duration::from_secs(4));"), "row 7");
@@ -56914,7 +60019,7 @@ mod b360_tests {
         let saved = std::env::var_os(cys::ENV_SOCKET);
         let (sock, calls, stop) = send_key_daemon(reply);
         std::env::set_var(cys::ENV_SOCKET, &sock);
-        let rc = run(Command::SendKey { surface: Some("surface:7".into()), to: None, queued: false, keys: vec!["Return".into()] });
+        let rc = run(Command::SendKey { surface: Some("surface:7".into()), to: None, queued: false, operator: false, keys: vec!["Return".into()] });
         stop();
         match &saved {
             Some(v) => std::env::set_var(cys::ENV_SOCKET, v),
@@ -56990,13 +60095,17 @@ mod b360_tests {
 
     #[cfg(unix)]
     impl R2cDaemon {
-        fn start(mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Write};
+        fn start(answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let dir = std::path::Path::new("/tmp")
                 .join(format!(".b360c-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let _ = std::fs::remove_dir_all(&dir);
+            Self::start_in(dir, answer)
+        }
+
+        fn start_in(dir: std::path::PathBuf, mut answer: impl FnMut(&str, &Value) -> Value + Send + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
             std::fs::create_dir_all(&dir).expect("fake daemon dir");
             let sock = dir.join("d.sock");
             let listener = std::os::unix::net::UnixListener::bind(&sock).expect("fake socket bind");
@@ -57697,10 +60806,21 @@ mod b360_tests {
     /// with the fake agent `b360agent`. Paste 1 is the launch command (ok); `directive` answers paste 2, the directive.
     #[cfg(unix)]
     fn r2c_restore(directive: Value) -> (i32, String, Vec<(String, Value)>) {
+        r2c_restore_keys(directive, cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, r2c_ok(json!({})))
+    }
+
+    /// [`r2c_restore`] + `screen` = the screen between the launch command and the directive · `ret` = the reply to every Return after the launch's own.
+    #[cfg(unix)]
+    fn r2c_restore_keys(directive: Value, screen: &'static str, ret: Value) -> (i32, String, Vec<(String, Value)>) {
         let pack = R2cPack::new();
         let cwd = pack.dir.clone();
-        let (mut pastes, mut acked) = (0, false);
-        let daemon = R2cDaemon::start(move |method, _| match method {
+        let (mut pastes, mut acked, mut returns) = (0, false, 0);
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.send_key" if pastes > 0 && p["key"] == "Return" => {
+                returns += 1;
+                if returns == 1 { r2c_ok(json!({})) } else { ret.clone() }
+            }
+            "surface.read_text" if pastes == 1 => r2c_ok(json!({"text": screen, "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
             "system.topology" => r2c_ok(json!({
                 "live": [{"role": "worker", "seat": "empty", "surface_id": 7, "env_injected": true}],
                 "saved": [{"role": "worker", "agent": "b360agent", "cwd": cwd}],
@@ -59034,6 +62154,256 @@ mod b360_tests {
     // ONLY (an append-only `<base>/.kept-pane-records.jsonl` line; no pack-update unknown entry, no marker, no ping), the
     // launch-command write is told apart from the directive write, and the exit precedence is real failure > 91 > 90 > 0.
 
+    // TICKET=cx-cysr-fix-k1-1225 — 임시 소켓에서 윈도우 셸의 실제 복원 분기를 지난다.
+    #[cfg(unix)]
+    fn k1_windows_restore(no_resume: bool, recorded: bool, same_account: bool, same_dir: bool) -> (i32, usize, usize) {
+        struct Win(usize);
+        impl RestoreLauncher for Win {
+            fn windows_shell(&self) -> bool { true }
+            fn in_seat(&mut self, sid: u64, _: &str, _: &str, _: bool, _: Option<&str>, _: Option<&str>, _: Option<&str>)
+                -> Result<Result<BootVerdict, String>, String> {
+                assert_eq!(sid, 7);
+                self.0 += 1;
+                Ok(Ok(BootVerdict::Ready))
+            }
+            fn fresh(&mut self, _: &str, _: &str, _: Option<String>, _: bool, _: Option<String>, _: Option<String>, _: Option<String>)
+                -> (i32, Option<u64>) { panic!("대기열이 있는 좌석을 넘겼다") }
+        }
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let cfg = home.join("account");
+        let project = cfg.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("k1.jsonl"), "{}").unwrap();
+        std::fs::write(pack.dir.join("pack/agents.json"), r#"{"claude":{"resume_arg":"--resume {session_id}"}}"#).unwrap();
+        let mut row = json!({"role":"worker","agent":"claude","session_id":"k1","cwd":home,"daemon_default_config_dir":cfg});
+        if recorded { row["claude_config_dir"] = json!(cfg); }
+        let cwd = if same_dir { home.clone() } else { home.join("work") };
+        let spelling = format!("{}\\", cwd.to_string_lossy().to_uppercase().replace('/', "\\"));
+        let account = if same_account { cfg } else { home.join("other") };
+        let live = json!([{"role":"worker","seat":"empty","surface_id":7,"env_injected":true,"cwd":spelling,"claude_config_dir":account}]);
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |m, _| match m {
+            "system.topology" => r2c_ok(json!({"saved":[row],"live":live})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.close" => r2c_reply("empty_seat_busy: queued"),
+            _ => r2c_ok(json!({})),
+        });
+        let mut win = Win(0);
+        let rc = r2c_in_env(&daemon, &pack, || {
+            let _env = R2cEnv::set(vec![("HOME", home.into_os_string()), (cys::session_lease::KNOB, "off".into())]);
+            run_restore_with(None, false, no_resume, &mut win)
+        });
+        let calls = daemon.calls();
+        assert!(calls.iter().filter(|(m, _)| m == "surface.close").all(|(_, p)| p["only_if_empty"] == true));
+        (rc, win.0, r2c_count(&calls, "surface.close"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_windows_home_reuses_queued_worker() {
+        assert_eq!(k1_windows_restore(false, true, true, true), (0, 1, 0));
+        assert_eq!(k1_windows_restore(false, true, true, false), (1, 0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_windows_no_resume_checks_recorded_account() {
+        assert_eq!(k1_windows_restore(true, true, false, true), (1, 0, 1));
+        assert_eq!(k1_windows_restore(true, true, true, true), (0, 1, 0));
+        assert_eq!(k1_windows_restore(true, false, false, true), (0, 1, 0));
+    }
+
+    /// TICKET=cx-cysr-fix-i3-1225 — 호출자는 A, 대화는 B의 홈에만 있다. 기동 줄까지 받아 보고 거절한다.
+    #[cfg(unix)]
+    fn i3_home_launch(individual: bool) {
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let (a, b, work) = (home.join("a"), home.join("b"), home.join("work"));
+        let project = b.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+        for dir in [&a, &project, &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(project.join("i3-session.jsonl"), "{}\n").unwrap();
+        std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
+        let mut row = json!({"role":"cso","agent":"claude","session_id":"i3-session","cwd":home});
+        let (argv, live) = if individual {
+            row["daemon_default_config_dir"] = json!(b);
+            (json!(["cys","launch-agent","--role","cso","--agent","claude","--resume-saved"]), json!([]))
+        } else {
+            // javis_phoenix.spawn_production(include_master=False, cwd=None)
+            row["claude_config_dir"] = json!(b);
+            (json!(["cys","restore"]), json!([{"role":"cso","seat":"empty","surface_id":8,
+                "env_injected":true,"cwd":work,"claude_config_dir":b}]))
+        };
+        let recorded = b.clone();
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved":[row],"live":live,"tombstones":[]})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":recorded})),
+            "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+            "surface.send_text" => r2c_reply(&journal_err()),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        envs.extend([
+            ("HOME", home.clone().into_os_string()),
+            ("CYS_ACCOUNT_DIR", a.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", a.into_os_string()),
+            (cys::session_lease::KNOB, "off".into()),
+            ("CYS_B360_CLI_ARGS", argv.to_string().into()),
+        ]);
+        let (_, out, err) = r2c_child("cli", &daemon, &envs);
+        let calls = daemon.calls();
+        let launch = calls.iter().find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+            .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+        assert_eq!(launch.1["surface_id"], 7, "작업 폴더의 빈 셸에 보냈다");
+        let line = launch.1["text"].as_str().unwrap();
+        assert!(line.contains("--resume i3-session"), "{line}");
+        assert!(line.contains(&format!("CLAUDE_CONFIG_DIR=\"{}\"", b.display())), "{line}");
+        let create = &calls.iter().find(|(m, _)| m == "surface.create").unwrap().1;
+        assert_eq!(create["cwd"], json!(home));
+        assert_eq!(create["claude_config_dir"], if individual { Value::Null } else { json!(b) });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_i3_resume_saved_looks_in_daemon_account() {
+        i3_home_launch(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_i3_phoenix_without_cwd_skips_work_shell() {
+        i3_home_launch(false);
+    }
+
+    /// TICKET=cx-cysr-fix-m2-1225 — 못 읽었으면 성공 요약도 「없음」 안내도 내지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m2_restore_unreadable_is_not_empty() {
+        for flag in [Some(true), Some(false), None] {
+            let pack = R2cPack::new();
+            let mut topo = json!({"saved":[],"live":[],"tombstones":[]});
+            if let Some(value) = flag {
+                topo["saved_unreadable"] = json!(value);
+            }
+            let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                "system.topology" => r2c_ok(topo.clone()),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            for key in ["HOME", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"] {
+                envs.push((key, pack.dir.clone().into_os_string()));
+            }
+            envs.extend([(ENV_KEPT_PANE_NOTICE, "".into()), (ENV_KEPT_PANE_RECORDS_OUT, "".into())]);
+            let (rc, out, err) = r2c_child("restore", &daemon, &envs);
+            assert_eq!(r2c_count(&daemon.calls(), "system.topology"), 1);
+            assert_eq!(out.lines().filter(|l| l.ends_with("restore: 저장 목록 읽기 실패")).count(), (flag == Some(true)) as usize, "{out}");
+            if flag == Some(true) {
+                assert_eq!(rc, 1, "{out}\n{err}");
+                assert!(err.lines().any(|l| l.contains("저장 목록") && l.contains("다시")), "{err}");
+                assert!(!out.contains("스냅샷 없음") && !out.contains("restore 완료"), "{out}");
+            } else {
+                assert_eq!(rc, 0, "{out}\n{err}");
+                assert!(out.contains("스냅샷 없음") && out.contains("restore 완료"), "{out}");
+            }
+        }
+    }
+
+    /// TICKET=cx-cysr-fix-f3-1224 — 옛 줄에 데몬이 덧붙인 기본 계정. 생성 때는 여전히 데몬이 정한다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_f3_restore_legacy_home_uses_daemon_default() {
+        // 호출자와 같은 계정의 홈만 · 다른 계정의 작업 폴더만 · 같은 계정 양쪽에 같은 번호.
+        for layout in ["home", "work", "both"] {
+            let pack = R2cPack::new();
+            let home = pack.dir.join("home");
+            let work = pack.dir.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let project = home.join("projects").join(cys::claude_project_component(home.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            let cfg = if layout == "work" { home.join("other") } else { home.clone() };
+            if layout != "home" {
+                let project = cfg.join("projects").join(cys::claude_project_component(work.to_str().unwrap()));
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join("f3-session.jsonl"), "{}\n").unwrap();
+            }
+            let saved = json!([{"role":"worker","agent":"claude","session_id":"f3-session","cwd":home,
+                                "daemon_default_config_dir":cfg}]);
+            let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"saved":saved,"saved_unreadable":false,"live":[],"tombstones":["gone"]})),
+                "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+                "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":cfg})),
+                "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+                "surface.send_text" => r2c_reply(&journal_err()),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            envs.extend([
+                ("HOME", home.clone().into_os_string()),
+                ("CYS_ACCOUNT_DIR", home.clone().into_os_string()),
+                ("CLAUDE_CONFIG_DIR", home.clone().into_os_string()),
+                (cys::session_lease::KNOB, "off".into()),
+                ("CYS_B360_CLI_ARGS", json!(["cys", "restore", "--cwd", work]).to_string().into()),
+            ]);
+            let (_, out, err) = r2c_child("cli", &daemon, &envs);
+            let calls = daemon.calls();
+            let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+            let launch = calls.iter().find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+                .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+            assert_eq!(create.1["cwd"], if layout == "home" { json!(home) } else { json!(work) });
+            assert!(create.1["claude_config_dir"].is_null());
+            assert!(launch.1["text"].as_str().unwrap().contains("--resume f3-session"), "{launch:?}");
+        }
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 호출자의 홈과 데몬의 작업 폴더에만 같은 번호의 대화가 있다.
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_b3_restore_unknown_account_resumes_in_daemon_project() {
+        let pack = R2cPack::new();
+        let home = pack.dir.join("home");
+        let work = pack.dir.join("work");
+        let caller = home.join("a");
+        let daemon_cfg = home.join("b");
+        for (cfg, cwd) in [(&caller, &home), (&daemon_cfg, &work)] {
+            std::fs::create_dir_all(cwd).unwrap();
+            let project = cfg.join("projects").join(cys::claude_project_component(cwd.to_str().unwrap()));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("b3-session.jsonl"), "{}\n").unwrap();
+        }
+        let saved = json!([{"role":"worker","agent":"claude","session_id":"b3-session","cwd":home}]);
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved":saved,"live":[],"tombstones":[]})),
+            "system.identify" => r2c_ok(json!({"daemon_pid":77,"started_at":1.5})),
+            "surface.create" => r2c_ok(json!({"surface_id":7,"claude_config_dir":daemon_cfg})),
+            "surface.read_text" => r2c_ok(json!({"text":"$ "})),
+            // 기동 줄만 기록하고 거절한다. 실제 셸·준비 대기·지시 주입은 필요 없다.
+            "surface.send_text" => r2c_reply(&journal_err()),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let argv = json!(["cys", "restore", "--cwd", work]);
+        envs.extend([
+            ("HOME", home.into_os_string()),
+            ("CYS_ACCOUNT_DIR", caller.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", caller.into_os_string()),
+            (cys::session_lease::KNOB, "off".into()),
+            ("CYS_B360_CLI_ARGS", argv.to_string().into()),
+        ]);
+        let (_, out, err) = r2c_child("cli", &daemon, &envs);
+        let calls = daemon.calls();
+        let create = calls.iter().find(|(m, _)| m == "surface.create").expect("좌석 생성");
+        let launch = calls
+            .iter()
+            .find(|(m, p)| m == "surface.send_text" && p[cys::AGENT_LAUNCH_KEY] == true)
+            .unwrap_or_else(|| panic!("기동 줄 없음: {out}\n{err}"));
+        assert!(launch.1["text"].as_str().unwrap().contains("--resume b3-session"), "{launch:?}");
+        assert_eq!(create.1["cwd"], json!(work));
+        assert!(create.1["claude_config_dir"].is_null());
+    }
+
     /// How a restored role comes back in the fixture.
     #[cfg(unix)]
     #[derive(Clone)]
@@ -59050,6 +62420,14 @@ mod b360_tests {
     /// stderr, requests, kept-pane records).
     #[cfg(unix)]
     fn r2r_restore(roles: Vec<(&'static str, R2rMode)>) -> (i32, String, String, Vec<(String, Value)>, Vec<Value>) {
+        r2r_restore_with_return(roles, r2c_ok(json!({})))
+    }
+
+    #[cfg(unix)]
+    fn r2r_restore_with_return(
+        roles: Vec<(&'static str, R2rMode)>,
+        enter: Value,
+    ) -> (i32, String, String, Vec<(String, Value)>, Vec<Value>) {
         let pack = R2cPack::new();
         std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
         let cwd = pack.dir.clone();
@@ -59081,7 +62459,7 @@ mod b360_tests {
         let mut pastes: std::collections::HashMap<u64, usize> = Default::default();
         let mut acked: std::collections::HashSet<u64> = Default::default();
         let sids: Vec<u64> = modes.keys().copied().collect();
-        let daemon = R2cDaemon::start(move |method, p| {
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, p| {
             let sid = p["surface_id"].as_u64().unwrap_or(0);
             match method {
                 "system.topology" => r2c_ok(json!({"live": live, "saved": saved, "tombstones": []})),
@@ -59105,6 +62483,7 @@ mod b360_tests {
                 }
                 "surface.read_text" => r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
                                                      "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
+                "surface.send_key" if p["key"] == "Return" => enter.clone(),
                 "surface.send_text" => {
                     let n = pastes.entry(sid).or_insert(0);
                     *n += 1;
@@ -59121,13 +62500,229 @@ mod b360_tests {
                 _ => r2c_ok(json!({})),
             }
         });
-        let (rc, out, err) = r2c_child("restore", &daemon, &pack.envs());
+        let mut envs = pack.envs();
+        for key in ["HOME", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CYS_STATE_DIR"] {
+            envs.push((key, pack.dir.clone().into_os_string()));
+        }
+        let (rc, out, err) = r2c_child("restore", &daemon, &envs);
         let records: Vec<Value> = std::fs::read_to_string(pack.dir.join(".kept-pane-records.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
         (rc, out, err, daemon.calls(), records)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_o2_directive_receipts_after_summary() {
+        let ok = || r2c_ok(json!({}));
+        let (rc, out, err, _, _) = r2r_restore(vec![
+            ("worker", R2rMode::Fresh { sid: 9, launch: ok(), directive: ok() }),
+            ("cso", R2rMode::InSeat { sid: 7, launch: ok(), directive: ok() }),
+            ("worker-2", R2rMode::FreshCreateFails),
+        ]);
+        assert_eq!(rc, 1, "{out}\n{err}");
+        let tail = out.split_once("restore 완료:").unwrap().1;
+        assert_eq!(out.matches("지시문 입력 완료").count(), 2, "{out}");
+        for role in ["worker", "cso"] {
+            assert!(tail.lines().any(|l| l == format!("· {role}: 지시문 입력 완료")), "{out}");
+        }
+    }
+
+    // TICKET=cx-cysr-fix-m5-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_reinject_uses_first_saved_marker() {
+        let mut counts = Vec::new();
+        for pending in [false, true] {
+            for (first, last) in [(None, "9.9.9"), (Some("1.0.0"), "9.9.9"), (Some("9.9.9"), "1.0.0")] {
+                let pack = R2cPack::new();
+                let row = |id: &str, ver: Option<&str>| {
+                    let mut e = json!({"role": "worker", "agent": "claude", "session_id": id});
+                    if let Some(v) = ver {
+                        e["pack_reinject"] = json!({"pack_version": v, "directive_hash": "old"});
+                    }
+                    e
+                };
+                let saved = json!([row("one", first), row("two", Some(last))]);
+                let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, _| match method {
+                    "system.topology" => r2c_ok(json!({"saved": saved})),
+                    "control.dashboard" => r2c_ok(json!({"fleet": [
+                        {"surface_id": 7, "role": "worker", "state": "idle", "idle_secs": 60, "agent_status": "idle"}]})),
+                    "surface.list" => r2c_ok(json!({"surfaces": [{"surface_id": 7, "surface_ref": "surface:7", "role": "worker", "exited": false}]})),
+                    "surface.read_text" => r2c_ok(json!({"text": ""})),
+                    "surface.send_text" => r2c_reply(&journal_err()),
+                    _ => r2c_ok(json!({})),
+                });
+                r2c_in_env(&daemon, &pack, || {
+                    let _home = R2cEnv::set(vec![("HOME", pack.dir.clone().into_os_string())]);
+                    if pending {
+                        persist_reinject_pending(&pack.dir, "9.9.9", &[(7, "worker".into())]).unwrap();
+                        consume_reinject_pending(&pack.dir).unwrap();
+                    } else {
+                        run_pack_reinject("9.9.9").unwrap();
+                    }
+                });
+                counts.push(r2c_count(&daemon.calls(), "surface.send_text"));
+            }
+        }
+        assert_eq!(counts, [1, 1, 0, 1, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_fix_y1_refused_retype_is_before_launch() {
+        let pack = R2cPack::new();
+        let file = pack.dir.join("pack/agents.json");
+        let mut agents: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        agents["b360agent"]["cmd"] = json!("b360-agent --long-enough-for-tail");
+        std::fs::write(file, agents.to_string()).unwrap();
+        let cwd = pack.dir.clone();
+        let mut left = String::new();
+        let mut sent = false;
+        let daemon = R2cDaemon::start_in(pack.dir.join("d"), move |method, p| match method {
+            "system.topology" => r2c_ok(json!({
+                "live": [{"role": "worker", "seat": "empty", "surface_id": 7, "env_injected": true}],
+                "saved": [{"role": "worker", "agent": "b360agent", "cwd": cwd}], "tombstones": []})),
+            "surface.list" => r2c_ok(json!({"surfaces": [{"surface_id": 7, "exited": false, "line_count": 40}]})),
+            "surface.read_text" => r2c_ok(json!({"text": "$ ", "cursor_left": left})),
+            "surface.send_text" if sent => r2c_reply(&journal_err()),
+            "surface.send_text" => {
+                sent = true;
+                left = p["text"].as_str().unwrap().trim().chars().skip(1).collect();
+                r2c_ok(json!({}))
+            }
+            "surface.send_key" if p["key"] == "C-u" => {
+                left.clear();
+                r2c_ok(json!({}))
+            }
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        for key in ["HOME", "USERPROFILE", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR", "CYS_STATE_DIR"] {
+            envs.push((key, pack.dir.clone().into_os_string()));
+        }
+        let (rc, out, err) = r2c_child("restore", &daemon, &envs);
+        let calls = daemon.calls();
+        assert_eq!(rc, 90, "{out} {err}");
+        assert_eq!(r2c_count(&calls, "surface.send_text"), 2);
+        assert!(!calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"));
+        assert!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), "{err}");
+        assert!(out.contains(RESTORE_FRESH_LAUNCH_MARK), "{out}");
+        assert!(!out.contains("기동 글이 들어간 뒤 입력이 거절됐습니다"), "{out}");
+        assert!(out.contains("zero bytes, nothing typed"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_q2_in_seat_return_refusal_keeps_mark() {
+        // 가운데 = 데몬이 글을 쥔 채 답하고 Return 과 함께 거절(0바이트) → 표식을 풀어 다음 복원이 다시 띄운다.
+        for (text_ok, held) in [(false, false), (true, true), (true, false)] {
+            let refused = r2c_reply(&journal_err());
+            let launch = if held {
+                r2c_ok(json!({"held": "awaiting_submit", "request_id": "r-1"}))
+            } else if text_ok {
+                r2c_ok(json!({}))
+            } else {
+                refused.clone()
+            };
+            let seat = R2rMode::InSeat { sid: 7, launch, directive: r2c_ok(json!({})) };
+            let (rc, out, err, calls, _) = r2r_restore_with_return(vec![("worker", seat)], refused);
+            assert_eq!(rc, 90, "{out} {err}");
+            assert_eq!(r2c_count(&calls, "surface.send_text"), 1);
+            assert_eq!(calls.iter().any(|(m, p)| m == "surface.send_key" && p["key"] == "Return"), text_ok);
+            assert_eq!(err.contains("surface:7 의 복원 1회 표식을 풀었다"), !text_ok || held, "{err}");
+            assert_eq!(out.contains("기동 글이 들어간 뒤 입력이 거절됐습니다"), text_ok && !held, "{out}");
+            assert_eq!(r2c_count(&calls, "surface.create"), 0);
+        }
+    }
+
+    /// R3(TICKET=cysr-1127-smalls-1225): 새 창 갈래의 안내는 표식과 맞는다 — 표식이 남으면 5분 뒤, 풀렸으면 바로 다시 복원.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1127_fresh_refusal_notice_matches_mark() {
+        let ok = r2c_ok(json!({}));
+        let refused = r2c_reply(&journal_err());
+        let held = r2c_ok(json!({"held": "awaiting_submit", "request_id": "r-1"}));
+        for (launch, directive, enter, released) in [
+            (refused.clone(), ok.clone(), ok.clone(), true), // 기동 글 0바이트
+            (held, ok.clone(), refused.clone(), true),       // 글도 Return 도 0바이트
+            (ok.clone(), ok.clone(), refused.clone(), false), // 글은 들어가고 Return 거절
+            (ok.clone(), refused, ok, false),                // 프로그램은 뜨고 지시 거절
+        ] {
+            let (rc, out, err, _, _) = r2r_restore_with_return(vec![("worker", R2rMode::Fresh { sid: 9, launch, directive })], enter);
+            assert_eq!(rc, 90, "{out} {err}");
+            assert_eq!(err.contains("surface:9 의 복원 1회 표식을 풀었다"), released, "{err}");
+            let line = out.lines().find(|l| l.contains("worker") && l.contains("cys reinject --role worker")).unwrap_or_else(|| panic!("{out}"));
+            assert_eq!(line.contains("5분 뒤"), !released, "{line}");
+            assert_eq!(line.contains("no marker"), released, "{line}");
+            // 창을 띄운 쪽(stderr)도 같은 말을 한다.
+            assert!(released || !err.contains("(zero bytes) — no agent was started"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_fresh_zero_bytes_releases_only_launch_mark() {
+        let ok = r2c_ok(json!({}));
+        let refused = r2c_reply(&journal_err());
+        for (launch, directive, want, released) in [
+            (ok.clone(), refused.clone(), 90, false),
+            (r2c_reply(&pending_err()), ok.clone(), 91, false),
+            (refused, ok, 90, true),
+        ] {
+            let (rc, out, err, _, _) = r2r_restore(vec![("worker", R2rMode::Fresh { sid: 9, launch, directive })]);
+            assert_eq!(rc, want, "{out}");
+            // 소유 토큰 대조와 파일 삭제가 모두 성공해야 나오는 줄이다.
+            assert_eq!(err.contains("surface:9 의 복원 1회 표식을 풀었다"), released, "{err}");
+            assert_eq!(out.contains("· worker: 기동 입력 거절 surface:9"), released, "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_m5_blank_session_must_not_hide_conflicting_account() {
+        let w = P1World::new();
+        let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = R2cEnv::set(vec![("HOME", w.pack.dir.clone().into_os_string())]);
+        let verdict = |leading: Value| {
+            let topo = Ok(json!({"saved": [leading, w.pin()]}));
+            recover_pin_verdict(&topo, "worker", 7, "claude", Some(&w.cwd), &json!({"resume_arg": "--resume {session_id}"}), false)
+        };
+        let mut blank = w.pin();
+        blank["session_id"] = Value::Null;
+        for (key, value) in [
+            ("claude_config_dir", json!(w.second_profile())),
+            ("agent", json!("codex")),
+            ("cwd", json!(w.pack.dir)),
+        ] {
+            let mut other = blank.clone();
+            other[key] = value;
+            assert!(matches!(verdict(other), RecoverPin::Held(why) if why.contains(SAVED_PIN_CONFLICT) && why.contains("확인")), "{key}");
+        }
+        // 계정을 관측하기 전에 죽은 앞줄은 restore 도 버린다 — 폴더가 달라도 뒷줄을 잇는다.
+        let mut unobserved = blank.clone();
+        unobserved["cwd"] = json!(w.pack.dir);
+        unobserved[cys::CONFIG_DIR_AUTHORITY_KEY] = json!(cys::CONFIG_DIR_UNOBSERVED);
+        unobserved["seat_profile"] = Value::Null;
+        assert!(matches!(verdict(unobserved), RecoverPin::Resume { .. }));
+        blank["claude_config_dir"] = Value::Null;
+        assert!(matches!(verdict(blank), RecoverPin::Resume { .. }));
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_k1_restore_unknown_write_seats() {
+        let (rc, out, _, _, _) = r2r_restore(vec![
+            ("worker", R2rMode::Fresh { sid: 9, launch: r2c_reply(&pending_err()), directive: r2c_ok(json!({})) }),
+            ("cso", R2rMode::InSeat { sid: 7, launch: r2c_ok(json!({})), directive: r2c_reply(&pending_err()) }),
+        ]);
+        assert_eq!(rc, 91, "{out}");
+        assert!(!out.contains("지시문 입력 완료"), "{out}");
+        assert!(out.contains("· worker: 기동 결과 미확정 surface:9"), "{out}");
+        assert!(out.contains("· cso: 지시문 결과 미확정 surface:7"), "{out}");
     }
 
     /// Checks one kept-pane record against the head's fields.
@@ -59169,6 +62764,9 @@ mod b360_tests {
             }
             if !out.contains(&format!("cys reinject --role worker")) {
                 failures.push(format!("{name}: the restore line does not name `cys reinject --role worker`:\n{out}"));
+            }
+            if want == 90 && !out.contains("· worker: 지시문 입력 거절 surface:9") {
+                failures.push(format!("지시문 거절 좌석 누락: {out}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -60664,6 +64262,12 @@ mod b360_tests {
     /// directive paste. Returns (exit, report, stderr, requests, records).
     #[cfg(unix)]
     fn r2b_boot_launch(launch: Value, directive: Value) -> (i32, Value, String, Vec<(String, Value)>, Vec<Value>) {
+        r2b_boot_launch_keys(launch, directive, cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, r2c_ok(json!({})))
+    }
+
+    /// [`r2b_boot_launch`] + `screen` · `ret` as in [`r2c_restore_keys`].
+    #[cfg(unix)]
+    fn r2b_boot_launch_keys(launch: Value, directive: Value, screen: &'static str, ret: Value) -> (i32, Value, String, Vec<(String, Value)>, Vec<Value>) {
         let pack = R2cPack::new();
         let mut agents: Value =
             serde_json::from_str(&std::fs::read_to_string(pack.dir.join("pack/agents.json")).unwrap()).unwrap();
@@ -60676,9 +64280,14 @@ mod b360_tests {
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
-        let mut pastes = 0usize;
+        let (mut pastes, mut returns) = (0usize, 0usize);
         let mut created = false;
         let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.send_key" if pastes > 0 && p["key"] == "Return" => {
+                returns += 1;
+                if returns == 1 { r2c_ok(json!({})) } else { ret.clone() }
+            }
+            "surface.read_text" if pastes == 1 => r2c_ok(json!({"text": screen, "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
             "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": []})),
             "surface.list" => {
                 let mut rows = vec![json!({"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude",
@@ -60748,6 +64357,39 @@ mod b360_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// (처분 9 · 독립 검증 고침 5) 기동 중 승인 창 거절(지침의 Return · 신뢰 확인 Return)은 보류다 — 새 기동은 산 좌석을 닫지 않고, 좌석 안 되살리기는 같은
+    /// 역할의 둘째 좌석을 만들지 않는다. 거절 글(까닭·바른 길)은 화면에 그대로 나온다.
+    #[cfg(unix)]
+    fn dialog_refusal_case(name: &str, screen: &'static str) -> Vec<String> {
+        let dialog = r2c_reply(&format!("{}: {}", cys::ERR_APPROVAL_SCREEN, cys::approval_gate_refusal(9, Some("Return"), false, None)));
+        let returns = |c: &[(String, Value)]| c.iter().filter(|(m, p)| m == "surface.send_key" && p["key"] == "Return").count();
+        let mut bad = Vec::new();
+        let (rc, out, calls) = r2c_restore_keys(r2c_ok(json!({})), screen, dialog.clone());
+        if r2c_count(&calls, "surface.create") + r2c_count(&calls, "surface.close") != 0 || !out.contains("보류") || returns(&calls) != 2 {
+            bad.push(format!("{name} · 좌석 안: rc {rc} · create {} · Return {}\n{out}", r2c_count(&calls, "surface.create"), returns(&calls)));
+        }
+        let (rc, report, err, calls, _) = r2b_boot_launch_keys(r2c_ok(json!({})), r2c_ok(json!({})), screen, dialog);
+        let w = r2c_role(&report, "worker").clone();
+        if r2c_count(&calls, "surface.close") != 0 || w["outcome"] == "failed" || !err.contains("master 에게 알리세요") || returns(&calls) != 2 {
+            bad.push(format!("{name} · 새 기동: rc {rc} · close {} · Return {} · {w}\n{err}", r2c_count(&calls, "surface.close"), returns(&calls)));
+        }
+        bad
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_refusal_of_the_directive_return_keeps_the_seat_and_starts_no_second_agent() {
+        let bad = dialog_refusal_case("지침의 Return", cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_refusal_of_the_trust_confirm_keeps_the_seat_and_starts_no_second_agent() {
+        let bad = dialog_refusal_case("신뢰 확인", cys::first_run_gates::fixtures::FOLDER_TRUST);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// Area B · S60 + S22 (same commit, fatal risk 4): node-recover's write is UNKNOWN → node-recover exits 91 (distinct
@@ -62351,7 +65993,7 @@ mod b360_tests {
         for write in [Some("launch"), Some("directive"), Some("adoption"), Some("recover"), None] {
             for rc in [EXIT_DIRECTIVE_REFUSED, EXIT_WRITE_OUTCOME_UNKNOWN] {
                 let records = write.map(|w| vec![json!({"role": "r3x", "write": w, "surface_id": 9})]).unwrap_or_default();
-                KEPT_PANE_RUN.with(|r| *r.borrow_mut() = Some(KeptPaneRun { command: "boot", records }));
+                KEPT_PANE_RUN.with(|r| *r.borrow_mut() = Some(KeptPaneRun { command: "boot", records, delivered: Vec::new() }));
                 let row = boot_launch_kept_pane("r3x", "claude", false, rc);
                 KEPT_PANE_RUN.with(|r| *r.borrow_mut() = None);
                 labels.insert(row["kept_pane"].as_str().expect("kept_pane label").to_string());
@@ -62581,3 +66223,108 @@ use session_lease_cli::*;
 #[cfg(test)]
 #[path = "../session_lease_cli_tests.rs"]
 mod session_lease_cli_tests;
+
+// TICKET=cysr-1124-win-resume-1217: B1·B2 시험(별도 파일).
+#[cfg(test)]
+#[path = "../win_resume_b_tests.rs"]
+mod win_resume_b_tests;
+
+#[cfg(test)]
+mod hook_stale_tests {
+    use super::*;
+
+    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · codex R1 1·7번): 훅이 부른 뒤 30초 넘게 늦게 깨어난 보고는 버린다 · 값이 없거나 깨졌거나 미래면 종전.
+    #[test]
+    fn stale_hook_call_is_dropped_only_past_30s() {
+        let now = 1_800_000_000u64;
+        let got: Vec<bool> = [None, Some(""), Some("x1"), Some("1800000000"), Some("1799999970"), Some("1799999969"), Some("1799990000"), Some("1800000005"), Some("1800000006"), Some("1800009999")]
+            .iter()
+            .map(|v| hook_call_is_stale(*v, now))
+            .collect();
+        assert_eq!(got, vec![false, false, false, false, false, true, true, false, true, true], "30초 넘게 늦음 · 5초 넘게 미래 = 버림");
+    }
+
+    /// 배선: 두 사용량 명령 모두 보내기 전에 본다.
+    #[test]
+    fn both_usage_stdin_commands_check_staleness_first() {
+        let src = include_str!("cys.rs");
+        for arm in ["Command::UsageReportStdin { surface, quiet, agy } => {", "Command::UsageEventStdin { surface } => {"] {
+            let a = src.find(arm).unwrap_or_else(|| panic!("{arm} 없음"));
+            let body = &src[a..a + 300];
+            assert!(body.contains("hook_call_is_stale(take_hook_at().as_deref()"), "{arm} 가 늦은 보고를 안 본다");
+        }
+    }
+
+    /// 읽으면 지운다 — 자동 기동된 데몬·자손에 옛 시각이 새지 않게.
+    #[test]
+    fn hook_at_is_taken_once() {
+        std::env::set_var("CYS_HOOK_AT", "123");
+        assert_eq!(take_hook_at().as_deref(), Some("123"));
+        assert!(std::env::var_os("CYS_HOOK_AT").is_none(), "읽은 뒤에도 남았다");
+        assert_eq!(take_hook_at(), None);
+    }
+}
+
+#[cfg(test)]
+mod role_save_tests {
+    use super::*;
+
+    /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-C D9 · F2·F3·F4 목록 몫) 역할 전용 저장 목록 — cso = 자기 TODO 하나 ·
+    /// master(깃발 켬) = 팩 MASTER_TODO·SESSION_STATE · 깃발 끔·ceo·워커 = None(종전 목록) · `<cwd>/_round` 갈래는 어느 쪽에도 없다.
+    /// 고치기 전 = 역할 전용 목록이 없어 cso 목록에 `<cwd>/_round/SESSION_STATE.md` 가 들어 남의 저장이 문을 열었다(VERIFY 실험 B · 붉음).
+    #[test]
+    fn role_save_list_cso_master_and_flag() {
+        let pr = std::path::Path::new("/p/round");
+        assert_eq!(role_save_files("cso", pr, true), Some(vec!["/p/round/CSO_TODO.md".to_string()]));
+        assert_eq!(role_save_files("cso", pr, false), Some(vec!["/p/round/CSO_TODO.md".to_string()]), "cso 는 깃발 없이");
+        assert_eq!(
+            role_save_files("master", pr, true),
+            Some(vec!["/p/round/MASTER_TODO.md".to_string(), "/p/round/SESSION_STATE.md".to_string()])
+        );
+        assert_eq!(role_save_files("master", pr, false), None, "깃발 끔 = 종전 목록(R12)");
+        assert_eq!(role_save_files("ceo", pr, true), None);
+        assert_eq!(role_save_files("worker-2", pr, true), None);
+        for r in ["cso", "master"] {
+            assert!(role_save_files(r, pr, true).unwrap().iter().all(|f| !f.contains("_round")), "{r}");
+        }
+    }
+
+    /// 깃발 규칙 — 환경값 0 · policy 0/"0"/false = 끔 · 그 밖(없음·1·2·깨진 파일) = 켬.
+    #[test]
+    fn role_save_master_flag_rules() {
+        assert!(role_save_master_enabled_from(None, ""));
+        assert!(!role_save_master_enabled_from(Some(" 0 "), ""));
+        assert!(role_save_master_enabled_from(Some("1"), ""));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 0}"#));
+        assert!(!role_save_master_enabled_from(None, "\u{feff}{\"CYS_CYCLE_ROLE_SAVE_MASTER\": \"0\"}"));
+        assert!(!role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": false}"#));
+        assert!(role_save_master_enabled_from(None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 2}"#));
+        assert!(role_save_master_enabled_from(None, "{깨짐"));
+    }
+
+    /// master#e39700e4 — CYS_CYCLE_GATE=0 이면 역할 전용 목록을 안 쓴다(1.1.23 목록) · 깃발 규칙은 같은 함수.
+    fn src_has_query_failed_gate() -> bool {
+        include_str!("cys.rs").contains("_claim.query_failed && cycle_gate_priority_role(&role_name) && cycle_gate_enabled_cli()")
+    }
+
+    #[test]
+    fn gate_knob_cli_rules() {
+        // (VERIFY-CDL-1 M1) 기본 끔 · 1 만 켬 · 환경값이 정한다
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, ""), "기본 끔");
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", Some("1"), ""));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", Some("2"), "") && !knob_on_only_if_one("CYS_CYCLE_GATE", Some("0"), r#"{"CYS_CYCLE_GATE": 1}"#));
+        assert!(knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_GATE": "1"}"#));
+        assert!(!knob_on_only_if_one("CYS_CYCLE_GATE", None, r#"{"CYS_CYCLE_ROLE_SAVE_MASTER": 1}"#), "다른 깃발 값을 읽었다");
+        assert!(src_has_query_failed_gate(), "점유 질의 실패 멈춤이 깃발 뒤에 없다(m1 ①)");
+        let src = include_str!("cys.rs");
+        assert!(src.contains("role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli())"), "저장 목록이 관문 깃발 뒤에 없다");
+    }
+
+    /// 관문 답 글 — 데몬이 실은 text 가 이긴다 · 없으면 옛 글(옛 데몬).
+    #[test]
+    fn gate_text_prefers_daemon_text() {
+        assert_eq!(gate_text_or(&json!({"text": "한 고비 끝난 뒤 다시 맡겨라"}), "옛"), "한 고비 끝난 뒤 다시 맡겨라");
+        assert_eq!(gate_text_or(&json!({"text": " "}), "옛"), "옛");
+        assert_eq!(gate_text_or(&json!({}), "옛"), "옛");
+    }
+}

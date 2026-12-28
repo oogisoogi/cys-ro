@@ -22,6 +22,7 @@ import {
   persistable,
   presenceIn,
   restoreResults,
+  RESULTS_MAX,
   skillCandidateOf,
   withPresence,
   type Candidate,
@@ -56,6 +57,8 @@ export class ResultBook {
   private earlySkill: unknown[] = [];
   private hqSlug: string | null = null;
   private checking = new Set<string>();
+  /** 앞 답까지 묶여 다시 오는 경우도 거른다. 같은 답에 뒤늦게 붙은 다른 경로는 받는다. */
+  private recentReplies = new Set<string>();
   private acting = false;
   /** 마지막 행동 결과(결과 칸 아래 1줄) */
   notice: string | null = null;
@@ -131,7 +134,15 @@ export class ResultBook {
       return;
     }
     const cands: Candidate[] = [];
-    for (const r of recs) cands.push(...candidatesOf(r, this.home));
+    for (const r of recs) for (const c of candidatesOf(r, this.home)) {
+      if (c.uuid) {
+        const key = JSON.stringify([c.uuid, c.path]);
+        if (this.recentReplies.has(key)) continue;
+        this.recentReplies.add(key);
+        if (this.recentReplies.size > RESULTS_MAX) this.recentReplies.delete(this.recentReplies.values().next().value!);
+      }
+      cands.push(c);
+    }
     this.add(cands);
   }
 

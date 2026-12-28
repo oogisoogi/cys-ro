@@ -72,6 +72,34 @@ class TestFence(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="b11-")
         self.entry = {"socket": "/tmp/b11/cys-dept-dept-2/cys.sock", "gen": "g-new"}
 
+    def test_f4_what_was_shown_is_what_gets_closed(self):
+        """F4(TICKET=cysr-1128-close2-1228): 확인 창이 보여 준 세대 · 이름이 지금 등재와 다르면 exit 9 · 무변경. 칸이 없으면 종전대로."""
+        name = "행정부"
+        token = "g-new.ed9689eca095ebb680"  # 앱의 dept_seen_token 과 같은 값(src-tauri 시험이 못 박음)
+        self.assertEqual(token, "g-new." + name.encode().hex())
+        done = dict(self.entry, display_name=name, reserved_at=time.time() - 5)
+        making = dict(self.entry, reserved_at=time.time() - 5)
+        old = dict(self.entry, reserved_at=time.time() - 9999)
+        for label, entry, seen, rc in [
+            ("보인 그대로", done, token, 0),
+            ("이름이 다른 부서", done, "g-new." + "교육부".encode().hex(), 9),
+            ("세대가 다름", done, "g-old." + name.encode().hex(), 9),
+            ("만드는 중에 열고 다 만들어진 뒤 누름", done, "g-new.", 9),
+            ("목록을 못 읽은 채 열었는데 지금은 부서가 있음", done, ".", 9),
+            ("아직 만드는 중", making, "g-new.", 9),
+            ("이름 없이 오래된 부서는 지울 수 있다", old, "g-new.", 0),
+            ("옛 앱(칸 없음)", done, None, 0),
+            ("옛 앱 · 만드는 중", making, None, 0),
+        ]:
+            with self.subTest(label):
+                env, _, reg = _cysdept_env(tempfile.mkdtemp(prefix="b11-", dir=self.tmp), {"dept-2": entry})
+                if seen is not None:
+                    env["CYS_DEPT_EXPECT_SEEN"] = seen
+                got, out = _down(env, "dept-2")
+                self.assertEqual(got, rc, out)
+                left = json.load(open(reg))["depts"].get("dept-2")
+                self.assertEqual(left, entry if rc else None)
+
     def test_f1_gen_mismatch_refuses_without_touching(self):
         env, _, reg = _cysdept_env(self.tmp, {"dept-2": dict(self.entry)})
         rc, out = _down(env, "dept-2", gen="g-old")

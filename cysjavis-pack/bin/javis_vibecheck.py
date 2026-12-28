@@ -326,11 +326,20 @@ SECRET_PATTERNS = [
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), True),
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"), True),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), True),
+    # 접두만으로는 CSS 이름(sk-loading-…)도 걸린다 — 진짜 토큰에 늘 섞이는 대문자와 숫자를 함께 본다.
+    ("token_prefix", re.compile(
+        r"\b(?:sk-|ghp_|AIza|eyJ)(?=[\w.-]*\d)(?=[\w.-]*[A-Z])[A-Za-z0-9_.-]{16,}"), False),
     ("generic_api_key", re.compile(
-        r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)"
-        r"\s*[:=]\s*['\"][A-Za-z0-9_\-\.]{16,}['\"]"), False),
+        r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|service_role(?:_key)?)"
+        r"['\"]?\s*[:=]\s*['\"][A-Za-z0-9_\-\.]{16,}['\"]"), False),
+    # 따옴표 없는 값(.env 꼴) — 숫자가 없거나, 점으로 이은 이름 · 함수 부름이면 값이 아니라 코드다.
+    ("generic_env_key", re.compile(
+        r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|service_role(?:_key)?)"
+        r"\s*[:=]\s*(?=[A-Za-z_/+=-]*\d)[A-Za-z0-9_/+=-]{16,}(?![\w.(\[/+=-])"), False),
     ("password_literal", re.compile(
-        r"(?i)password\s*[:=]\s*['\"][^'\"]{6,}['\"]"), False),
+        r"(?i)password['\"]?\s*[:=]\s*['\"][^'\"]{6,}['\"]"), False),
+    ("password_env", re.compile(
+        r"(?m)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*PASSWORD=[^\s'\"#$(){}]{6,}[ \t]*$"), False),
 ]
 _PLACEHOLDER = re.compile(
     r"(?i)example|placeholder|your[_-]?|xxxx|changeme|dummy|redacted|sample|"
@@ -359,9 +368,9 @@ def _check_secrets(project, f, scan_history):
                   f"파일이 너무 커서(> {SECRET_STREAM_HARD_CAP // 1024 // 1024}MB) secret 스캔 "
                   "불가 — 수동 확인 필요(조용한 skip 아님)", evidence=rel)
             continue
-        for name, frag in hits:
+        for name, _ in hits:
             tree_hits += 1
-            f.add(EXIT_HARD, "secrets", f"작업트리 secret 의심({name})", evidence=f"{rel}: {frag}")
+            f.add(EXIT_HARD, "secrets", f"작업트리 secret 의심({name})", evidence=rel)
     if scan_history and _is_git_repo(project):
         ok, out = _git(project, "log", "-p", "--all", "--no-color", timeout=90)
         if ok:
@@ -369,13 +378,15 @@ def _check_secrets(project, f, scan_history):
             for line in out.splitlines():
                 if not line.startswith("+") or line.startswith("+++"):
                     continue  # 추가된 라인만 — 도입 시점 포착
-                for name, frag in _scan_secrets_text(line[1:]):
+                for name, _ in _scan_secrets_text(line[1:]):
                     hist += 1
-                    f.add(EXIT_HARD, "secrets", f"git 이력 secret 의심({name})", evidence=frag)
+                    f.add(EXIT_HARD, "secrets", f"git 이력 secret 의심({name})")
                     if hist >= 50:
                         break
                 if hist >= 50:
                     break
+        else:
+            f.add(EXIT_SOFT, "secrets", "git 이력 스캔 실패 — 수동 확인 필요")
     elif scan_history:
         f.note("secrets", "git 이력 스캔 skip — git 저장소 아님")
     if tree_hits == 0:
@@ -473,11 +484,12 @@ def _check_env_gitignore(project, f):
                         break
         except OSError:
             pass
-    env_exists = os.path.isfile(os.path.join(project, ".env"))
-    if env_exists and _is_git_repo(project):
-        ok, _ = _git(project, "ls-files", "--error-unmatch", ".env")
-        if ok:
-            f.add(EXIT_HARD, "env-gitignore", ".env가 git에 커밋됨 — 즉시 제거·회전 필요")
+    env_names = (".env", ".env.local", ".env.production")
+    if _is_git_repo(project):
+        ok, out = _git(project, "ls-files", "--", *env_names)
+        tracked = [name for name in out.splitlines() if name in env_names]
+        if ok and tracked:
+            f.add(EXIT_HARD, "env-gitignore", f"{', '.join(tracked)}가 git에 커밋됨 — 즉시 제거·회전 필요")
             return
     if ignored:
         f.note("env-gitignore", ".env가 .gitignore에 포함됨")

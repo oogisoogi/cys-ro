@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// 계정 행의 사람이 읽는 차례(잎 · 데몬 usage.accounts 와 앱 병합 usage_accounts_all 이 같이 쓴다 · TICKET=cysr-1124-acctorder-1218).
+pub mod account_order;
 pub mod action_catalog;
 /// agy(Antigravity CLI) 좌석 문 — 구글 개인 요금제 약관 때문에 기본 닫힘 · 사람이 앱 화면에서만 연다(TICKET=cysr-agy-policy-exposure).
 pub mod agy_door;
@@ -51,6 +53,7 @@ pub mod pack_holders;
 /// 괄호 붙여넣기 울타리 살균·봉투(0.14.42 · 설계 C D1) — 본문 안 `ESC[201~`(C1 형 포함)·끝 미완성
 /// 이스케이프가 봉투를 조기에 닫는 결함의 단일 정의처(cysd 주입 writer·큐 다이제스트·CLI inject_text 공용).
 pub mod paste_fence;
+pub mod permission_mode;
 /// 프로필 인증 전제 판정기(U-17) — "이 프로필로 좌석을 만들면 로그인 관문 앞에 서는가".
 /// 시드(U-19)는 로그인 화면을 **지우므로** 판정이 시드보다 먼저 있어야 한다. 판정은 순수함수
 /// 하나(`profile_gate::classify`)가 소유하고, `auth_class` 8값 중 `unknown` 은 **통과가 아니다**.
@@ -67,6 +70,8 @@ pub mod restore_mark;
 /// 좌석별 폴더(cso/·workers/wN/) — 폴더 생성·얇은 CLAUDE.md·폴더 신뢰 시드. python `javis_seat.py`
 /// 와 같은 규칙이며 두 구현이 골든 표 `cysjavis-pack/templates/seat-layout.json` 을 공유한다.
 pub mod seat;
+// (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 기본 꺼짐) — 뽑기·정책·계획 = 기판 공통 · 접근성 실행기 = 맥
+pub mod screen1a;
 pub mod submit_probe;
 pub mod terminal_screen;
 pub mod agent_markers;
@@ -1209,6 +1214,27 @@ pub fn gate_followup_allowed(wire: &str) -> bool {
 /// 즉 해소의 능동 경로가 실재하므로, 만료가 침묵으로 풀어 줄 이유가 사라졌다.
 pub const GATE_PENDING_STALE_GATE: &str = "gate_pending_stale";
 
+/// 부트가 claude 입력창을 상한 안에 못 봐 주입을 보류한 좌석의 관문 id — 사람이 답할 관문 창을 **본 적 없는** 표지다.
+/// ★1.1.24 부터 CLI 는 이 id 를 쓰지 않는다(이어짐 = `_resumed` · 새 대화 = `_fresh`). 이 값은 **옛 판(1.1.22·1.1.23)이 찍은 모호한 표지**다
+/// — 데몬이 풀지는 [`GATE_LEGACY_INPUT_NOT_READY_RELEASABLE`] 가 정한다.
+pub const GATE_ID_INPUT_NOT_READY: &str = "claude_input_not_ready";
+/// 같은 표지인데 **새 대화**(이어진 대화 아님 · `--resume` 없이 띄움)로 기동한 좌석 — 전문 디렉티브가 한 번도 안 들어갔다.
+/// 데몬은 이 표지를 풀지 않는다(전문 주입·각성 래치를 대신할 수 없다 · codex 2R BLOCK) · 화면도 「처음 켜지며」 그대로(사실).
+pub const GATE_ID_INPUT_NOT_READY_FRESH: &str = "claude_input_not_ready_fresh";
+/// 새 판(1.1.24~) 표지 — **실제로 이어진 대화**(`effective_resume`)의 입력창 미실측. 데몬이 준비된 입력창을 보면 푼다(양성 증거).
+pub const GATE_ID_INPUT_NOT_READY_RESUMED: &str = "claude_input_not_ready_resumed";
+
+/// ★결정 지점(1.1.24 · codex 3R ↔ master#64bc85de 「이미 표지가 박힌 채 올라온 기기도 풀리는지」): 옛 판(1.1.22·1.1.23) CLI 가 찍은
+/// `claude_input_not_ready` 는 이어짐 구분이 없다. 참 = 데몬이 그것도 푼다(윈 실측 = 되살린 master · 종전 = 영영 막힘) ·
+/// 거짓 = 양성 증거(_resumed)만 푼다(옛 표지는 1.1.23 처럼 남는다).
+/// 참일 때도 데몬은 옛 표지를 좌석 세션 기록의 이어짐 양성 증거가 있을 때만 푼다(cysd gate_release · master#b549bf50 B').
+pub const GATE_LEGACY_INPUT_NOT_READY_RELEASABLE: bool = true;
+
+/// 데몬이 준비된 입력창을 보면 풀어도 되는 입력창 대기 표지인가(순수 · cysd gate_release 와 UI 문구가 같은 규칙 — UI 는 사본 judge/revive.ts).
+pub fn gate_input_wait_releasable(gate: &str) -> bool {
+    gate == GATE_ID_INPUT_NOT_READY_RESUMED || (GATE_LEGACY_INPUT_NOT_READY_RELEASABLE && gate == GATE_ID_INPUT_NOT_READY)
+}
+
 /// 표식이 아직 유효한가 — **순수 코어**(시계·env 비의존, 진리표 테스트 대상).
 ///
 /// 계약: `since` 가 미래거나(시계 되돌림·스큐) NaN 이면 **유효**로 본다. 판정불가를 만료로
@@ -1423,6 +1449,33 @@ pub const LAUNCH_RESTORE_ENV_KEYS: [&str; 2] = [ENV_AUTO_RESTORE_SELF, ENV_LAUNC
 /// ★⑯(1.1.7) `refuse_on_approval` 이 켜진 직접 입력이 **승인·질문 창 화면**에서 거부될 때의 오류 코드.
 /// 순환의 무확인 `C-u`→`/clear`→Return 이 그 창의 선택지를 사람 대신 누르지 않게 한다(쓰기 0).
 pub const ERR_APPROVAL_SCREEN: &str = "approval_screen";
+
+/// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · DESIGN-v3 §2) 승인 창 관문의 거절 글 — 코드는 [`ERR_APPROVAL_SCREEN`].
+/// `key` = 부른 쪽이 친 키 이름(글이면 `None`) · `can_answer` = `--operator` 를 실으면 답할 수 있는 쪽인가 · `socket` = 다른 데몬 좌석이 부른 경우 그 명령에
+/// 넣을 소켓. ★타이핑 가드 문구([`MSG_TYPING_GUARD`])를 넣지 않는다 — 넣으면 옛 도구가 이 거절을 `--queued` 로 갈아탄다.
+pub fn approval_gate_refusal(sid: u64, key: Option<&str>, can_answer: bool, socket: Option<&str>) -> String {
+    let cys = socket.map_or("cys".to_string(), |s| format!("cys --socket {s}"));
+    let what = if key.is_some() { "키를" } else { "글을" };
+    let head = format!("{what} 넣지 않았습니다. surface:{sid} 에 승인·질문 창이 떠 있습니다.");
+    // 글을 보내려던 쪽이 먼저다(처분 6): 짝 맞춘 글은 데몬이 이미 큐로 옮겼으므로, 여기까지 온 Return 은 짝 맞출 글이 없던 것이다.
+    let sent = match key {
+        None => "\n이 글은 배달되지 않았고 큐에도 없습니다(입력줄을 비우거나 키가 섞인 글). 창이 닫힌 뒤 다시 보내세요.".to_string(),
+        Some("Return" | "Enter") => format!(
+            "\n글을 보내려던 것이면 창을 누르지 마세요. 앞의 답이 QUEUED 였으면 이미 큐에 있습니다(다시 보내지 마세요). HELD 였으면 배달되지 않았습니다\
+             (다른 셸에서 Return 을 쳤거나 60초가 지남) → `{cys} send --queued --surface surface:{sid} '<글>'` 로 다시 보내세요."
+        ),
+        Some(_) => String::new(),
+    };
+    let answer = if can_answer {
+        format!(
+            "창에 답하려면: `{cys} read-screen --surface surface:{sid}` 으로 읽은 뒤 `{cys} send-key --operator --surface surface:{sid} {}`",
+            key.unwrap_or("Return")
+        )
+    } else {
+        "이 창에는 답할 수 없습니다. master 에게 알리세요(자기 좌석의 창이면 다른 master·cso 좌석이나 사람이 답합니다).".to_string()
+    };
+    format!("{head}{sent}\n{answer}")
+}
 
 /// ★④(1.1.7 · 원작자 C-05 EXIT_RECOVER_REFUSED 의 우리 판) `cys node-recover` 가 **사람 입력 보호**
 /// (타이핑 가드·초안 게이트)에 거부됐을 때의 종료코드 — 좌석은 살아 있고 사람이 그 입력줄을 쓰는
@@ -1973,28 +2026,33 @@ pub fn npm_config_prefix_verdict_from_exe() -> NpmPrefixVerdict {
     npm_config_prefix_verdict_from_process(&exe_dir)
 }
 
-/// ── P4-2: Windows 설치본 runtime 결손 검사(advisory 전용 · stat-only) ─────────────
+pub(crate) const INSTALL_GUIDE_URL: &str = "https://jarvis.godmeyou.kr/get";
+
+/// ── P4-2: Windows 설치본 필수 파일 결손 검사(advisory 전용 · stat-only) ─────────────
 ///
-/// 감시 4좌표 — 실측 근거는 릴리스 레인 자신이다(`.github/workflows/windows-build.yml` 이
-/// 네 파일 전부를 빌드 게이트로 단언한다 · `runtime/git/bin/bash.exe` 는 부재 시 FATAL):
+/// 감시 6좌표 — 실측 근거는 릴리스 레인 자신이다(`.github/workflows/windows-build.yml` 이
+/// 여섯 파일 전부를 빌드 게이트로 단언한다 · `runtime/git/bin/bash.exe` 는 부재 시 FATAL):
 ///   ① `runtime\git\bin\bash.exe`   — Claude Code 훅 실행 **런처**(U-20 주입과 동일 파일).
 ///      ★[`BUNDLED_GIT_BASH_REL`] 재사용이 계약이다: 좌표 상수를 이원화하면 "결손 통보"와
 ///      "U-20 주입"의 판정이 어긋난다(한쪽만 고쳐지는 회귀 — P4-2 couplings[callee]).
 ///   ② `runtime\git\usr\bin\bash.exe` — MSYS 실 바이너리. cysd PATH 주입·셸 탐지가 집는 쪽
-///      (windows-build.yml:131 "cysd PATH 주입이 기대하는 정확 경로").
+///      (windows-build.yml:112 에서 python3.exe 와 함께 확인).
 ///   ③ `runtime\python\python3.exe` — 팩 부트 체인(`javis_*.py`)의 인터프리터.
 ///   ④ `runtime\node\node.exe`     — npm/npx 동봉(mac 파리티).
+///   ⑤ cys.exe · ⑥ cysd.exe — 설치 폴더 바로 아래의 명령 도구와 데몬(NSIS CYS_PLACE).
 ///
 /// 이 검사가 곧 P4-3 '경고 격상'의 실체다: ①이 사라지면 훅 전멸 + U-20 미주입이 **동시에**
 /// 일어나는데 증상은 "아무 일도 안 일어난다" 뿐이다 — 그 침묵을 기동 시 안내로 깬다.
-pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 4] = [
+pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 6] = [
     &BUNDLED_GIT_BASH_REL,
     &["runtime", "git", "usr", "bin", "bash.exe"],
     &["runtime", "python", "python3.exe"],
     &["runtime", "node", "node.exe"],
+    &["cys.exe"],
+    &["cysd.exe"],
 ];
 
-/// Windows 설치본 runtime 4좌표 결손 목록(부작용: 디렉터리 stat 1회 + 파일 stat ≤4회).
+/// Windows 설치본 필수 파일 6좌표 결손 목록(부작용: 디렉터리 stat 1회 + 파일 stat ≤6회).
 ///
 /// 반환 계약(3값 — '판정 불가'와 '무결'을 섞지 않는다):
 ///   · `None`      = 판정하지 않음 — 비 Windows, 또는 `exe_dir\runtime` 디렉터리 자체가 없는
@@ -2003,7 +2061,7 @@ pub const BUNDLED_WINDOWS_RUNTIME_REL: [&[&str]; 4] = [
 ///     Windows 개발 빌드 매 기동이 "재설치 필요" 오보가 된다. 대가로 "runtime 디렉터리가
 ///     통째로 사라진 설치본"은 이 검사의 사각이다(그 계급은 설치기 게이트의 영토 — P4-1).
 ///   · `Some([])`  = 판정했고 무결.
-///   · `Some([..])`= 판정했고 결손 — 항목은 Windows 표기(`runtime\…`) 고정 라벨이라
+///   · `Some([..])`= 판정했고 결손 — 항목은 설치 폴더 기준 Windows 표기 고정 라벨이라
 ///     비 Windows CI 의 회귀 핀에서도 문면이 결정론이다.
 ///
 /// OS 를 인자로 받는 이유는 [`bundled_git_bash_path_for`] 와 동일 — 회귀 핀이 다른 플랫폼
@@ -2050,25 +2108,51 @@ pub fn windows_runtime_damage_notice(missing: &[String]) -> Option<String> {
         .map(|m| format!("\u{2003}- {m}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let mut effects = Vec::new();
+    let has = |name: &str| missing.iter().any(|m| m.rsplit('\\').next() == Some(name));
+    if has("cys.exe") {
+        effects.push("창끼리 보고를 주고받거나 말을 걸 수 없습니다.\n팀을 새로 띄울 수도 없습니다.");
+    }
+    if has("cysd.exe") {
+        effects.push("앱을 다시 켤 때 작업 창이 뜨지 않습니다.");
+    }
+    if has("bash.exe") {
+        effects.push(
+            "일부 자동 작업이 실행되지 않을 수 있습니다.\n\
+             bash를 쓸 수 없으면 10분마다 하던 자동 점검이 멈춥니다.\n\
+             그러면 멈춘 팀을 자동으로 다시 띄울 수 없습니다.\n\
+             담당자에게 팀 전체를 총괄하는 역할을 맡기는 일도 멈춥니다.",
+        );
+    }
+    if has("python3.exe") {
+        effects.push("Python을 쓰는 자동화 기능이 작동하지 않습니다.");
+    }
+    if has("node.exe") {
+        effects.push("Node.js를 쓰는 기능이 작동하지 않습니다.");
+    }
+    let effects = effects.join("\n");
     Some(format!(
-        "cys 설치본에서 동봉 실행 구성요소가 빠져 있습니다 — 설치가 불완전했거나, \
-         백신(AV)이 설치 후 파일을 격리했을 수 있습니다.\n\
-         빠진 파일(설치 폴더 기준):\n{list}\n\n\
-         이 상태에서는 자동화 훅(bash)·python·node 기반 기능이 조용히 동작하지 않습니다 \
-         (앱 자체는 계속 쓸 수 있습니다 — 이 안내는 기동을 막지 않습니다).\n\
-         ★함께 멈추는 것(같은 파일 하나가 원인입니다): 10분마다 도는 **자동 점검 작업** — \
-         부서 상비편성 복구(노드가 모두 죽은 부서를 되살리는 유일한 자동 경로)와 CEO 승격 \
-         집행 — 도 POSIX 셸이 없어 실패합니다. 증상은 '아무 일도 안 일어남' 뿐이라 \
-         스스로는 알아채기 어렵습니다.\n\n\
-         복구 절차(순서대로):\n\
-         \u{2003}1) 먼저 cys 설치 폴더를 백신 검사 **예외에 추가**한 뒤, 백신의 격리(검역) \
-         목록에서 위 파일이 격리돼 있으면 **복원**합니다 — 복원을 먼저 하면 백신이 즉시 \
-         다시 격리해 제자리걸음이 됩니다.\n\
-         \u{2003}2) 격리 이력이 없거나 복원해도 이 안내가 반복되면, 최신 설치파일로 \
-         **재설치**합니다 — www.cysinsight.com\n\
-         \u{2003}3) 재설치 직후 같은 안내가 다시 뜨면 백신이 새 파일을 또 격리한 것입니다 — \
-         예외 등록 후 한 번 더 재설치하세요.\n\
-         설정·대화기록(%USERPROFILE%\\.cys)은 설치 폴더 밖에 있어 재설치로 지워지지 않습니다."
+        "백신이 파일을 격리했을 수 있습니다.\n\
+         cysr 설치 폴더에서 다음 파일을 찾지 못했습니다.\n{list}\n\n\
+         {effects}\n\
+         이 안내가 앱을 멈추는 것은 아닙니다.\n\n\
+         1) 먼저 cysr 설치 폴더를 백신 검사에서 제외해 주세요.\n\
+         Windows 보안에서 ‘바이러스 및 위협 방지’를 열어 주세요.\n\
+         ‘설정 관리’ → ‘제외 추가/제거’ → ‘제외 사항 추가’ → ‘폴더’ 순서로 눌러 주세요.\n\
+         폴더 칸에 %LOCALAPPDATA%\\cys 를 붙여 넣어 주세요.\n\
+         다른 곳에 설치하셨다면 그 폴더를 골라 주세요.\n\
+         ‘폴더 선택’을 눌러 주세요.\n\n\
+         2) ‘바이러스 및 위협 방지’에서 ‘보호 기록’을 열어 주세요.\n\
+         위 파일이 격리돼 있으면 ‘복원’을 눌러 주세요.\n\
+         복원한 뒤 앱을 다시 열어 주세요.\n\
+         V3나 알약 같은 다른 백신을 쓰시면, 그 백신에서 같은 순서로 해 주세요.\n\n\
+         3) 격리 기록이 없거나 안내가 또 뜨면 재설치해 주세요.\n\
+         인터넷 주소창에서 {INSTALL_GUIDE_URL} 을 열어 주세요.\n\
+         거기 있는 Windows용 설치 한 줄을 복사해 주세요.\n\
+         시작 단추를 누르고 PowerShell 이라고 쳐서 새 창을 열어 주세요(cysr 창이 아닙니다).\n\
+         새 창에 붙여 넣고 Enter 키를 눌러 주세요.\n\
+         설치가 끝나면 앱을 다시 열어 주세요.\n\
+         설정과 대화 기록(%USERPROFILE%\\.cys)은 지워지지 않습니다."
     ))
 }
 
@@ -2482,6 +2566,24 @@ pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// cwd가 **"아무도 말해 주지 않은 값"(홈·빈 값)** 인가 — 순수 함수(진리표 테스트 가능).
+///
+/// ★왜 필요한가(2R codex #2): `restore --cwd`는 저장 엔트리의 cwd를 **전부** 이겼다. 그래서
+/// 홈에 굳은 좌석 하나를 고치려고 override를 실으면, 자기 워크트리에 제대로 사는 다른 죽은
+/// 좌석까지 master 폴더로 **이주**했다. 이 술어가 "고쳐야 할 값"과 "지켜야 할 값"을 가른다.
+/// 팩 쪽 같은 술어 = `javis_phoenix.py::home_like` (두 곳이 같은 규칙을 말해야 한다).
+pub fn is_home_like_cwd(cwd: &str, home: &str) -> bool {
+    let norm = |p: &str| {
+        let t = p.trim().trim_end_matches(['/', '\\']);
+        if cfg!(windows) { t.to_ascii_lowercase().replace('\\', "/") } else { t.to_string() }
+    };
+    let c = norm(cwd);
+    c.is_empty() || c == norm(home)
+}
+
+/// system.topology.saved 조회 때만 붙이는 데몬 기본 계정. 좌석에 기록된 계정과 구별한다.
+pub const DAEMON_DEFAULT_CONFIG_DIR: &str = "daemon_default_config_dir";
+
 /// ★D-mac-1(1.1.9 · TICKET=cysr-119-defects): topology(·phoenix 명부) 엔트리 → 부활 때 쓸 계정 프로필 dir.
 ///
 /// 우선순위 = `seat_profile`(데몬이 **관측한** 좌석 transcript 경로의 프로필 폴더 · `<프로필>/projects/…`) →
@@ -2890,8 +2992,8 @@ pub fn is_claude_agent(agent: &str) -> bool {
     agent == "claude" || agent.starts_with("claude-")
 }
 
-/// v116-seat N-4 — Claude 좌석의 effort 값(박사님 정책 2026-09-23 「effort 는 high 로 고정」). Opus 5.5 의
-/// 기본값이 medium 이고, `/effort` 피커가 프로필 전역 설정(effortLevel)을 바꿔 좌석이 조용히 medium 으로 뜬
+/// v116-seat N-4 — Claude 좌석의 effort 값(박사님 정책 2026-09-23 「effort 는 high 로 고정」). Opus·Sonnet 5.5 와 5.6 의
+/// 기본값이 medium 이고(5.5 에 저장한 값은 5.6 으로 이어지지 않는다 · CHANGELOG 2.1.354), `/effort` 피커가 프로필 전역 설정(effortLevel)을 바꿔 좌석이 조용히 medium 으로 뜬
 /// 실증(09-23 09:14)이 있다.
 pub const CLAUDE_SEAT_EFFORT: &str = "high";
 
@@ -2967,13 +3069,25 @@ pub fn win_input_guards_legacy_for(windows: bool, env: Option<&str>) -> bool {
 ///   사용자 설정(`~/.claude/settings.json` · 윈 설치기가 false 를 써 둠)보다 위다(공식 문서 settings 「managed > command line > … > user ·
 ///   A key set at a higher level overrides the same key set lower down」). 끄는 길 = 정책 `rc_master_autostart: false`(`rc_autostart` 인자).
 ///   허용 목록의 다른 역할(예: relay)은 종전 그대로(허용만 · 켜지 않음).
-pub fn claude_seat_settings(role: &str, dept_socket: bool, policy_allow: &[String], rc_allowed: &[String], rc_autostart: bool) -> serde_json::Value {
+/// * ★1.1.24 `crossSessionInbound:"refuse"` — master 급이 아닌 좌석([`cross_session_inbound_refused_for`])은 다른 Claude 세션이 보내는 메시지를
+///   받지 않는다. 끄는 길 = 정책 `seat_cross_session_refuse: false`(`cross_session_refuse` 인자 · 끔 = 키를 싣지 않음 = 종전).
+pub fn claude_seat_settings(
+    role: &str,
+    dept_socket: bool,
+    policy_allow: &[String],
+    rc_allowed: &[String],
+    rc_autostart: bool,
+    cross_session_refuse: bool,
+) -> serde_json::Value {
     let mut v = serde_json::Map::new();
     if !rc_allowed_for(role, dept_socket, rc_allowed) {
         v.insert("remoteControlAtStartup".into(), serde_json::Value::Bool(false));
         v.insert("disableRemoteControl".into(), serde_json::Value::Bool(true));
     } else if rc_autostart && role == "master" {
         v.insert("remoteControlAtStartup".into(), serde_json::Value::Bool(true));
+    }
+    if cross_session_refuse && cross_session_inbound_refused_for(role) {
+        v.insert(CLAUDE_CROSS_SESSION_INBOUND.into(), serde_json::json!("refuse"));
     }
     if !policy_allow.is_empty() {
         v.insert("permissions".into(), serde_json::json!({ "allow": policy_allow }));
@@ -2982,6 +3096,20 @@ pub fn claude_seat_settings(role: &str, dept_socket: bool, policy_allow: &[Strin
         v.insert("env".into(), serde_json::json!({ ENV_CLAUDE_CHROME: "false" }));
     }
     serde_json::Value::Object(v)
+}
+
+/// Claude Code 설정 키 — 이 세션이 **다른 Claude 세션이 보낸 메시지**(SendMessage)를 어떻게 다루는가(`accept`·`hold`·`refuse`).
+/// 근거(2026-12-22 확인) = code.claude.com/docs/en/settings-reference#crosssessioninbound · cross-session-messaging:
+/// * 값이 없으면 메시지마다 정하는데, 받는 쪽과 보내는 쪽이 둘 다 권한 확인을 건너뛰는 모드면 **묻지 않고 전달**한다 — 좌석끼리가 바로 그 짝이다.
+/// * 순서 = managed → `--settings`(우리 파일) → 사용자 설정에서 처음 찾은 값 · project·local 값은 더 엄격할 때만 이긴다 → 폴더 설정의 `accept` 가 이것을 풀지 못한다.
+/// * 키와 기능 = 2.1.224(윈도우 2.1.234)부터. 키를 모르는 구판은 이 줄을 건너뛴다(그 판에서는 막지 못한다).
+/// pane 입력(`cys send`·큐 배달·각성 주입)은 이 길이 아니라 영향이 없다(`tests/cross_session_inbound_e2e.rs`).
+pub const CLAUDE_CROSS_SESSION_INBOUND: &str = "crossSessionInbound";
+
+/// 이 좌석이 다른 Claude 세션의 메시지를 거부해야 하는가(순수) — master 급이 아닌 역할 전부(이름 모를 역할 포함).
+/// 예외는 정확히 둘: `master`(본부 master · 부서 데몬의 부서장 — 다른 기기 master 와 이 길로 통신한다) · `ceo`. 이름이 비슷한 역할(`master-2`)은 예외가 아니다.
+pub fn cross_session_inbound_refused_for(role: &str) -> bool {
+    !matches!(role, "master" | "ceo")
 }
 
 /// Claude Code 크롬 연동 스위치 — 시작 판정 `--chrome` → 이 env → 설정 키(`claudeInChromeDefaultEnabled`) 순이라 키보다 앞선다(2.1.316 판독 `wvt`).
@@ -3113,6 +3241,20 @@ pub fn rc_master_autostart_from(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
         .ok()
         .and_then(|v| v.get("rc_master_autostart").and_then(|b| b.as_bool()))
+        != Some(false)
+}
+
+/// `~/.cys/policy.json` 의 `seat_cross_session_refuse`(1.1.24) — master 급이 아닌 좌석의 `crossSessionInbound:"refuse"`. 기본 = 켬 ·
+/// 값이 `false` 일 때만 끔([`rc_master_autostart`] 와 같은 해석 · 파일·키 부재·형식 오류 = 켬).
+pub fn seat_cross_session_refuse() -> bool {
+    seat_cross_session_refuse_from(&std::fs::read_to_string(home_dir().join(".cys").join("policy.json")).unwrap_or_default())
+}
+
+/// [`seat_cross_session_refuse`] 의 순수 판(정책 파일 본문 → 켬/끔).
+pub fn seat_cross_session_refuse_from(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        .ok()
+        .and_then(|v| v.get("seat_cross_session_refuse").and_then(|b| b.as_bool()))
         != Some(false)
 }
 
@@ -3395,6 +3537,27 @@ mod claude_effort_tests {
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         inject_claude_effort_env(&mut v, agent, bin);
         v
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-close-1222 · master#22db6844): 배포 팩의 claude 어댑터는 모델을 적지 않는다 — 그 Claude Code 가 고르는
+    /// 기본 모델을 따라간다. 실측(2026-12-22 · 모델 안 적음): 2.1.349 = Opus 5.5 · 2.1.354 = Opus 5.6 · Enterprise 는 공식 문서상 5.5.
+    /// id 를 박으면 그 모델을 못 쓰는 계정은 「There's an issue with the selected model」 로 첫 답부터 멈춘다.
+    /// 노력은 모델과 무관하게 env 로 high — 5.6 은 저장값이 이어지지 않고 medium 에서 시작한다(env 있음 = high · 없음 = medium 실측).
+    #[test]
+    fn shipped_claude_adapter_names_no_model_and_seat_effort_is_high() {
+        let agents: serde_json::Value = serde_json::from_str(include_str!("../cysjavis-pack/agents.json")).unwrap();
+        let spec = &agents["claude"];
+        let cmd = spec["cmd"].as_str().expect("claude cmd");
+        assert!(!cmd.contains("--model"), "배포 팩이 모델을 고정했다: {cmd}");
+        let env = spec["env"].as_object().expect("claude env");
+        for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL"] {
+            assert!(!env.contains_key(k), "배포 팩이 env 로 모델을 고정했다: {k}");
+        }
+        let mut pairs: Vec<(String, String)> =
+            env.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect();
+        inject_claude_effort_env(&mut pairs, "claude", "claude");
+        let got: Vec<&str> = pairs.iter().filter(|(k, _)| k == ENV_CLAUDE_EFFORT_LEVEL).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(got, ["high"]);
     }
 
     #[test]
@@ -5471,15 +5634,19 @@ mod tests {
         assert_eq!(ENV_BOOT_GATES, "CYS_BOOT_GATES");
     }
 
-    /// P4-2 픽스처: runtime 4좌표를 전부 깐 가짜 Windows 설치본(u20_fixture 의 확장판).
+    /// 검사 목록과 독립적으로 실제 설치 경로 여섯 곳을 만든다.
     fn p42_fixture(tag: &str) -> std::path::PathBuf {
         let base = std::env::temp_dir().join(format!("cys-p42-{}-{}", tag, std::process::id()));
         std::fs::remove_dir_all(&base).ok();
-        for coord in BUNDLED_WINDOWS_RUNTIME_REL {
-            let mut p = base.clone();
-            for seg in coord {
-                p.push(seg);
-            }
+        for rel in [
+            "runtime/git/bin/bash.exe",
+            "runtime/git/usr/bin/bash.exe",
+            "runtime/python/python3.exe",
+            "runtime/node/node.exe",
+            "cys.exe",
+            "cysd.exe",
+        ] {
+            let p = base.join(rel);
             std::fs::create_dir_all(p.parent().expect("좌표는 항상 부모가 있다"))
                 .expect("픽스처 디렉터리 생성 실패");
             std::fs::write(&p, b"fixture").expect("픽스처 파일 생성 실패");
@@ -5499,7 +5666,7 @@ mod tests {
         assert_eq!(
             windows_runtime_missing_for(&base, "windows"),
             Some(vec![]),
-            "4좌표 전부 실재인데 무결 판정이 아니다"
+            "6좌표 전부 실재인데 무결 판정이 아니다"
         );
         // 결손: python3.exe 만 지우면 정확히 그 라벨 하나(Windows 표기 고정 — 비 Windows CI 결정론).
         std::fs::remove_file(base.join("runtime").join("python").join("python3.exe"))
@@ -5528,6 +5695,51 @@ mod tests {
         );
         std::fs::remove_dir_all(&base).ok();
         std::fs::remove_dir_all(&bare).ok();
+    }
+
+    #[test]
+    fn cx_cysr_s1_windows_missing_executable() {
+        for (file, impact, unrelated) in [
+            ("cys.exe", "창끼리 보고", "작업 창이 뜨지 않습니다"),
+            ("cysd.exe", "다시 켤 때 작업 창이 뜨지 않습니다", "창끼리 보고"),
+        ] {
+            let base = p42_fixture(file);
+            assert_eq!(windows_runtime_missing_for(&base, "windows"), Some(vec![]));
+            std::fs::remove_file(base.join(file)).unwrap();
+            let missing = windows_runtime_missing_for(&base, "windows").unwrap();
+            assert_eq!(missing, vec![file.to_string()]);
+            let msg = windows_runtime_damage_notice(&missing).unwrap();
+            for word in [file, INSTALL_GUIDE_URL, "격리", impact, "PowerShell", "cysr 창이 아닙니다"] {
+                assert!(msg.contains(word), "{word}: {msg}");
+            }
+            for word in [
+                unrelated, "자동 점검", "bash", "Python", "Node", "계속 쓸", "cysinsight",
+            ] {
+                assert!(!msg.contains(word), "{word}: {msg}");
+            }
+            assert_eq!(msg.contains("cys.exe"), file == "cys.exe");
+            assert_eq!(msg.contains("cysd.exe"), file == "cysd.exe");
+            assert_eq!(msg.contains("말을 걸"), file == "cys.exe");
+            assert_eq!(msg.contains("팀을 새로"), file == "cys.exe");
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    #[test]
+    fn cx_cysr_s1_windows_runtime_impacts() {
+        for (file, impact) in [
+            (r"runtime\git\bin\bash.exe", "자동 점검"),
+            (r"runtime\git\usr\bin\bash.exe", "자동 점검"),
+            (r"runtime\python\python3.exe", "Python"),
+            (r"runtime\node\node.exe", "Node"),
+        ] {
+            let msg = windows_runtime_damage_notice(&[file.to_string()]).unwrap();
+            for word in [
+                "자동 점검", "Python", "Node", "창끼리 보고", "작업 창이 뜨지 않습니다",
+            ] {
+                assert_eq!(msg.contains(word), word == impact, "{word}: {msg}");
+            }
+        }
     }
 
     /// ★P4-2 회귀 핀 ⓑ — U-20 좌표 단일 SOT: 결손 통보와 벤더 env 주입이 **같은 파일**을 본다.
@@ -5583,17 +5795,19 @@ mod tests {
             msg.contains("격리"),
             "AV 격리 복원 안내 부재 — 치유가 재설치가 아니라 격리 복원일 수 있다(P4-2 고지):\n{msg}"
         );
+        assert!(msg.contains(r"%LOCALAPPDATA%\cys") && msg.contains("PowerShell"));
+        assert!(msg.contains(INSTALL_GUIDE_URL) && !msg.contains("cysinsight"));
         // ★SF-A 어순 계약: 예외 등록이 먼저, 복원이 그다음 — docs/INSTALL-Windows-KR.md
         // 문제해결 ①과 동일 어순(복원 먼저면 즉시 재격리 루프 = 두 정본 충돌 금지).
-        let idx_exclusion = msg.find("예외에 추가").expect("예외 등록 안내 부재");
+        let idx_exclusion = msg.find("제외 추가/제거").expect("제외 등록 안내 부재");
         let idx_restore = msg.find("복원").expect("복원 안내 부재");
         assert!(
-            idx_exclusion < idx_restore,
+            idx_exclusion < idx_restore && idx_restore < msg.find("재설치").unwrap(),
             "복구 어순 위반 — 예외 등록보다 복원이 먼저다(INSTALL-Windows-KR §①이 경고한 \
              즉시 재격리 루프 유도):\n{msg}"
         );
         assert!(
-            msg.contains("기동을 막지 않습니다"),
+            msg.contains("앱을 멈추는 것은 아닙니다"),
             "advisory 전용 계약 문언 부재 — 사용자가 '앱이 고장'으로 오독한다:\n{msg}"
         );
         // ★R3-WINTICK-5 파급 고지 계약: bash 결손은 훅만 끄는 것이 아니다. 같은 파일 하나가
@@ -5602,7 +5816,7 @@ mod tests {
         // 승격 집행이 함께 죽어 치명위험 ③(주기 자가치유 전멸)의 순증이 이 기계에서 0 이 된다.
         // 그 사실을 사용자에게 알리지 않으면 증상은 '아무 일도 안 일어남' 뿐이다.
         assert!(
-            msg.contains("자동 점검") && msg.contains("편성"),
+            msg.contains("자동 점검이 멈춥니다") && msg.contains("멈춘 팀") && msg.contains("총괄"),
             "주기 자가치유 파급 고지 부재 — bash 결손이 편성 심박·승격 집행 틱까지 끊는다는 \
              사실이 안내에서 빠지면 사용자는 결손 범위를 과소평가한다:\n{msg}"
         );
@@ -5876,15 +6090,15 @@ mod tests {
         let allowed = vec!["master".to_string(), "worker-5".to_string()];
         let chrome_off = serde_json::json!({ENV_CLAUDE_CHROME: "false"});
         let off = serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true, "env": chrome_off});
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, true), serde_json::json!({"remoteControlAtStartup": true}), "본부 master = 켬");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, true, false), serde_json::json!({"remoteControlAtStartup": true}), "본부 master = 켬");
         for role in ["cso", "worker", "worker-2", "worker-4", "reviewer-codex", ""] {
-            assert_eq!(claude_seat_settings(role, false, &[], &allowed, true), off, "{role}: 끄기 두 키 그대로");
+            assert_eq!(claude_seat_settings(role, false, &[], &allowed, true, false), off, "{role}: 끄기 두 키 그대로");
         }
-        assert_eq!(claude_seat_settings("master", true, &[], &allowed, true), off, "부서 데몬 master = 꺼짐 강제");
-        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, true), serde_json::json!({"env": chrome_off}), "허용 목록의 다른 역할 = 켜지 않음");
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false), serde_json::json!({}), "노브 끔 = 종전 키 0");
+        assert_eq!(claude_seat_settings("master", true, &[], &allowed, true, false), off, "부서 데몬 master = 꺼짐 강제");
+        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, true, false), serde_json::json!({"env": chrome_off}), "허용 목록의 다른 역할 = 켜지 않음");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false, false), serde_json::json!({}), "노브 끔 = 종전 키 0");
         assert_eq!(
-            claude_seat_settings("master", false, &[], &[], true),
+            claude_seat_settings("master", false, &[], &[], true, false),
             serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true}),
             "허용 목록에서 master 를 뺀 정책 = 꺼짐(노브보다 허용 목록이 먼저 · 크롬은 master 라 켬 유지)"
         );
@@ -5903,14 +6117,14 @@ mod tests {
         let chrome_off = serde_json::json!({ENV_CLAUDE_CHROME: "false"});
         let off = serde_json::json!({"remoteControlAtStartup": false, "disableRemoteControl": true, "env": chrome_off});
         for role in ["worker", "worker-2", "cso", "reviewer-codex", "reviewer-claude-1", "terminal", ""] {
-            assert_eq!(claude_seat_settings(role, false, &[], &allowed, false), off, "{role}: 허용 목록 밖 = 두 키 + 크롬 끔");
+            assert_eq!(claude_seat_settings(role, false, &[], &allowed, false, false), off, "{role}: 허용 목록 밖 = 두 키 + 크롬 끔");
         }
-        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false), serde_json::json!({}), "master = 키 0");
-        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, false), serde_json::json!({"env": chrome_off}), "relay(RC 허용) = 크롬만 끔");
-        assert_eq!(claude_seat_settings("master", true, &[], &allowed, false), off, "부서 데몬 좌석 = RC 0 · 크롬 끔");
+        assert_eq!(claude_seat_settings("master", false, &[], &allowed, false, false), serde_json::json!({}), "master = 키 0");
+        assert_eq!(claude_seat_settings("worker-5", false, &[], &allowed, false, false), serde_json::json!({"env": chrome_off}), "relay(RC 허용) = 크롬만 끔");
+        assert_eq!(claude_seat_settings("master", true, &[], &allowed, false, false), off, "부서 데몬 좌석 = RC 0 · 크롬 끔");
         let allow = vec!["Bash(ls:*)".to_string()];
         assert_eq!(
-            claude_seat_settings("master", false, &allow, &allowed, false),
+            claude_seat_settings("master", false, &allow, &allowed, false, false),
             serde_json::json!({"permissions": {"allow": ["Bash(ls:*)"]}}),
             "정책 allow 목록은 역할 무관하게 실린다"
         );
@@ -5931,13 +6145,50 @@ mod tests {
         assert!(seat_settings_path("worker-2").ends_with("seat-settings/worker-2.json"));
         assert!(seat_settings_path("../x").ends_with("seat-settings/x.json"), "역할명 경로 탈출 차단");
         // ★cysr-1118-seat ④: 내용별 줄기 — 본부 master(켬)와 부서 master(끄기)는 다른 파일 · 같은 내용은 같은 파일.
-        let hq = claude_seat_settings("master", false, &[], &["master".to_string()], true);
-        let dept = claude_seat_settings("master", true, &[], &["master".to_string()], true);
+        let hq = claude_seat_settings("master", false, &[], &["master".to_string()], true, true);
+        let dept = claude_seat_settings("master", true, &[], &["master".to_string()], true, true);
         assert_ne!(seat_settings_stem("master", &hq), seat_settings_stem("master", &dept));
         assert_eq!(seat_settings_stem("master", &hq), seat_settings_stem("master", &hq.clone()));
         assert!(seat_settings_stem("master", &hq).starts_with("master-") && seat_settings_stem("master", &hq).len() == "master-".len() + 8);
         // BOM 정책 = 허용 목록도 같은 해석(빈 목록 = master 도 꺼짐).
         assert!(rc_allowed_roles_from("\u{feff}{\"rc_allowed_roles\": []}").is_empty());
+    }
+
+    /// 1.1.24 — 다른 Claude 세션의 메시지 거부는 **master 급이 아닌 좌석에만** 실린다(본부·부서 데몬 같은 표) · 더하는 것은 그 키 하나뿐 ·
+    /// 노브 끔 = 키 0 = 위 두 표의 바이트 그대로. 키·값은 상수가 아니라 글자로 박는다 — Claude Code 는 모르는 키를 조용히 지나쳐 오타가 드러나지 않는다.
+    #[test]
+    fn cross_session_inbound_is_refused_outside_master_class_seats() {
+        let allowed = vec!["master".to_string(), "worker-5".to_string()];
+        for dept in [false, true] {
+            // 본부 master · 부서장(부서 데몬의 master) · CEO = 지금 그대로(노브와 무관하게 같은 내용).
+            for role in ["master", "ceo"] {
+                let on = claude_seat_settings(role, dept, &[], &allowed, true, true);
+                assert!(on.get("crossSessionInbound").is_none(), "{role}(부서={dept}): master 급에 거부가 실렸다 {on}");
+                assert_eq!(on, claude_seat_settings(role, dept, &[], &allowed, true, false), "{role}(부서={dept}): 종전 내용과 다르다");
+            }
+            // 그 밖 전부 = 거부 — RC 허용 목록의 워커(worker-5)·이름만 비슷한 역할·모르는 이름·빈 이름 포함.
+            for role in [
+                "worker", "worker-2", "worker-5", "worker-eduscan", "cso", "cso-2", "cso-sales", "cso-홍보", "reviewer-codex", "reviewer-claude-1",
+                "planner-x", "terminal", "master-2", "ceo-2", "dept-master", "Master", "master ", "",
+            ] {
+                let on = claude_seat_settings(role, dept, &[], &allowed, true, true);
+                assert_eq!(on["crossSessionInbound"], "refuse", "{role:?}(부서={dept}): 거부가 빠졌다 {on}");
+                let off = claude_seat_settings(role, dept, &[], &allowed, true, false);
+                assert!(off.get("crossSessionInbound").is_none(), "{role:?}(부서={dept}): 노브 끔인데 실렸다 {off}");
+                let mut rest = on.clone();
+                rest.as_object_mut().unwrap().remove("crossSessionInbound");
+                assert_eq!(rest, off, "{role:?}(부서={dept}): 거부 키 말고 다른 것이 바뀌었다");
+                // 내용이 바뀌면 파일 이름도 바뀐다 → 옛 판이 만든 설정 파일이 새 기동에 쓰이지 않는다.
+                assert_ne!(seat_settings_stem(role, &on), seat_settings_stem(role, &off), "{role:?}: 옛 파일과 같은 이름");
+            }
+        }
+        // 정책 노브 해석 — JSON `false` 일 때만 끔(그 밖 = 켬 · 좁히는 쪽이 기본).
+        for (text, want) in [("", true), ("{}", true), ("not json", true), (r#"{"seat_cross_session_refuse": true}"#, true),
+                             (r#"{"seat_cross_session_refuse": "false"}"#, true), (r#"{"seat_cross_session_refuse": 0}"#, true),
+                             (r#"{"seat_cross_session_refuse": null}"#, true), (r#"{"seat_cross_session_refuse": false}"#, false),
+                             ("\u{feff}{\"seat_cross_session_refuse\": false}", false)] {
+            assert_eq!(seat_cross_session_refuse_from(text), want, "{text:?}");
+        }
     }
 
     #[test]
@@ -8007,7 +8258,9 @@ mod spawn_policy_tests {
         //   걷어 내 운영 코드만 센다 — 이 파일에 새 칸이 생기면 그것은 운영 스폰이다.
         // seatkeep T6a(2b741e0c6 · cysr-1116-seatkeep-1119): takeover 폴백 후보 `takeover_fallback_candidates` 의 `pgrep -f MacOS/cysd` +1 — launchd 경로 = 맥 전용 · 윈 도달 0.
         //   (통합 cysr-1116-integ-1120 bfb52cbd2 가 갈래 머리 9b591371b 기준으로 같은 값 16 을 먼저 넣었다 — 이 병합으로 주석만 갈래 정본으로 합침 · 값 무변경)
-        ("src/bin/cys.rs", 16),
+        // 1.1.25(cysr-1125-launchd-keep-1223) 16 → 15: 맥 등록 해제의 `launchctl unload` 를 launchd.rs 로 옮김.
+        // 1.1.26(cysr-1126-daemonstop-1224) 15 → 14: 위 `pgrep` 을 없앴다 — 넘겨받기의 폴백이 소켓을 쥔 pid 를 커널에 묻는다.
+        ("src/bin/cys.rs", 14),
         ("src/bin/cysd/accounts.rs", 2),
         // 1.1.11 편입(원작자 0.14.52 시험 파일 3개 · 전부 #[cfg(test)] 격리 고정물 — 제품 스폰 0): F-01 U4-3 계측 하네스 2 ·
         //   native publication 격리 감독자 2 · PTY 할당 입장 검체 1. 새 제품 스폰이 아니라 원작자 시험의 자식 프로세스다.
@@ -8020,10 +8273,14 @@ mod spawn_policy_tests {
         // TICKET=cysr-1111-winchrome: 데몬 Job 밖 스폰 1곳 — `spawn_policy(Survivor)` 등급을 단다(허용 목록 = job_exit::validate).
         ("src/bin/cysd/handlers.rs", 1),
         ("src/bin/cysd/hwmon.rs", 3),
-        ("src/bin/cysd/main.rs", 1),
+        // 1.1.24 통합(TICKET=cysr-1124-integ2-1217 · exec-hold d4c55c97b): 되살리기 「마지막 한 번」 의 `cys --version` 탐침 1곳(probe_cys_version) —
+        //   `c.hide_console()`(HideConsole · 윈 창 숨김)을 단다 · 붙잡히면 자기 스레드째 버려 두는 짧은 탐침이라 생사 등급 결정이 없다.
+        ("src/bin/cysd/main.rs", 2),
         ("src/bin/cysd/native_publication_transition_tests.rs", 2),
         ("src/bin/cysd/pty_admission_tests.rs", 1),
         ("src/bin/cysd/schedule.rs", 3),
+        // 1.1.24 통합(exec-hold d4c55c97b): 주기 잡 겹침 붉은 시험 파일(schedule.rs `#[cfg(test)] mod overlap_red_tests`) — `ps -o stat=` 고정물 1 · 제품 스폰 0.
+        ("src/bin/cysd/schedule/overlap_red_tests.rs", 1),
         // seatkeep T3(cysr-seatkeep-piece-fixes): 노브 켬 좌석의 보유 장치 기동 `Command::new(&self.exe)` 1 — ⓐ윈에서 안 돈다
         //   (`#[cfg(target_os = "macos")] mod seatkeep_mac` · 윈 = T7) · ⓑ등급 미부착이 의도: 맥에서 `hidden_command`(Attached)는 아무것도
         //   얹지 않아 행동은 같지만, 이 자식의 생사 등급(조종자 종속 ↔ T4 입양 = 데몬보다 오래 삶)은 T4·T7 이 정한다 — 지금 Attached 를 적으면
@@ -8040,7 +8297,10 @@ mod spawn_policy_tests {
         ("src/bin/cysd/state.rs", 3),
         ("src/bin/cysd/usage.rs", 3),
         ("src/factory_reset.rs", 7),
-        ("src/launchd.rs", 4),
+        // 1.1.25(cysr-1125-launchd-keep-1223) 4 → 6: `cys daemon uninstall` 의 `launchctl unload` 를 cys.rs 에서 옮겨 옴 1 · 등록 파일을 맥의 눈으로
+        //   읽는 `plutil` 1 — 이 모듈은 맥에만 있다(`#![cfg(target_os = "macos")]`).
+        // 6 → 8(cysr-1125-daemon-stop-1223): 멈춘 작업이 정말 없는지 묻는 `launchctl print` 1 · 이름표로 내리는 `launchctl bootout` 1.
+        ("src/launchd.rs", 8),
         ("src/lib.rs", 6),
         // 1.1.16 통합(cysr-1116-integ-1120 · skt1 b03d1cd70): 좌석 에이전트 rollout 찾기 `lsof -p` 1곳 — ⓐ윈에서 안 돈다
         //   (seat_agent_open_rollout 머리 `cfg!(windows)` → Err 조기 반환) — 갈래 머리에서 이 칸이 빠져 있었다.
@@ -8114,8 +8374,9 @@ mod spawn_policy_tests {
             // 1.1.16(TICKET=cysr-1116-debt-d-1119 · 추가2 fa789ffde) 4 → 7: 작업 RunLevel 조회(daemon install 보존) · 기본 소켓 작업 경유
             //   기동(schtasks /Run) · 등록자 상승 판정 — 셋 다 숨김 헬퍼 경유. → 6(0461f82aa · codex 1R): daemon install 의 작업 질의는
             //   lib `update::win_task::query_task_xml`(crate::hidden_command 경유) 로 옮겼다. → 5(debt-d3 ②): 작업 경유 기동(schtasks /Run)은
-            //   앱과 같이 쓰려고 lib `update::win_task::run_cysd_task`(crate::hidden_command 경유) 로 옮겼다.
-            ("cys::hidden_command(\"schtasks\")", 5),
+            //   앱과 같이 쓰려고 lib `update::win_task::run_cysd_task`(crate::hidden_command 경유) 로 옮겼다. → 4(cysr-1125-daemon-stop-1223):
+            //   작업 지우기를 멈추기와 해제가 같이 쓰려고 lib `update::win_task::delete_cysd_task` 로 옮겼다.
+            ("cys::hidden_command(\"schtasks\")", 4),
             ("cys::hidden_command(prog)", 1),
         ] {
             assert_eq!(cli.matches(needle).count(), n, "cys.rs `{needle}` 편입 계수");

@@ -313,7 +313,7 @@ def insert_after_blockquote(text, header):
 
 
 def iter_reports(root):
-    return sorted(glob.glob(os.path.join(root, REPORT_GLOB)))
+    return sorted(glob.glob(os.path.join(glob.escape(os.fspath(root)), REPORT_GLOB)))
 
 
 def cmd_check(root):

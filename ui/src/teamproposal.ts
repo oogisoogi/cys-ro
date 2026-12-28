@@ -111,7 +111,7 @@ export function teamCreateErrorText(e: unknown): string {
   if (!m) return msg.slice(0, 400);
   const code = parseInt(m[1], 10);
   const detail = m[2].trim().slice(0, 300);
-  if (code === 8) return `팀 수 상한(8)에 도달했습니다 — 쓰지 않는 팀을 정리한 뒤 다시 시도하세요. (${detail})`;
+  if (code === 8) return `컴퓨터의 남은 메모리가 모자라 팀을 켜지 못했습니다 — 쓰지 않는 팀이나 프로그램을 닫고 잠시 뒤 다시 시도하세요. (${detail})`;
   if (code === 2) return `제안 형식 오류이거나 제안이 이미 처리·변경됐습니다 — 카드를 다시 확인하세요. (${detail})`;
   if (code === 5) return `팀 전용 로그인 폴더를 준비하지 못했습니다(계정 격리 불가). (${detail})`;
   return `(${code}) ${detail}`;

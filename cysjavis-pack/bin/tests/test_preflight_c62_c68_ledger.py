@@ -111,6 +111,33 @@ class TestC62(Base):
         self.assertEqual(st, WARN, "at-rest conflicted 도 판정 집합 유지: %s" % detail)
         self.assertIn("hooks/y.sh (at-rest)", detail)
 
+    def test_deferred_readable_file_says_its_own_reason(self):
+        """cysr-1127-read-1225 5: 읽을 수 있는데 보관을 못 해 미룬 파일은 「판독 불가 · UTF-8」 이 아니다."""
+        self.ledger({"bin/m.py": {"kind": "quarantined", "reason": "user-backup-failed", "why": "디스크가 꽉 참"}})
+        status, detail = self.check("c62_pack_heal_ledger", "C62")
+        self.assertEqual(status, WARN)
+        self.assertIn("bin/m.py(디스크가 꽉 참)", detail)
+        self.assertNotIn("UTF-8", detail)
+        self.assertNotIn("판독 불가", detail)
+        # cysr-1127-n8-1226 N4: pack-update 가 미룬 것(지문 없음)은 다시 켜도 하지 않는다.
+        self.assertNotIn("다시 켜면", detail)
+        self.assertIn("더 새 판이 들어올 때", detail)
+        with open(os.path.join(self.pack, ".pack-embed-hash"), "w", encoding="utf-8") as f:
+            f.write("deferred:0a")
+        self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
+        # cysr-1128-smalls2-1226: 있는데 못 읽는 지문이면 부트 관문이 열려 다시 켤 때 한다.
+        with open(os.path.join(self.pack, ".pack-embed-hash"), "wb") as f:
+            f.write(b"\xff\xfe\x80")
+        self.assertIn("cys 를 다시 켜면 다시 함", self.check("c62_pack_heal_ledger", "C62")[1])
+
+    def test_restore_command_only_when_a_file_was_replaced(self):
+        """cysr-1128-smalls2-1226 O9: 손대지 않은 파일에 「원복된 파일을 되돌리는 명령」 을 권하지 않는다."""
+        for entry, want in (({"kind": "quarantined", "reason": "user-backup-failed"}, False), ({"kind": "quarantined"}, False),
+                            ({"kind": "new-pending"}, False), ({"kind": "healed"}, True), ({"kind": "conflicted"}, True)):
+            with self.subTest(entry=entry):
+                self.ledger({"bin/m.py": entry})
+                self.assertEqual("cys pack-rollback --file" in self.check("c62_pack_heal_ledger", "C62")[1], want)
+
     def test_quarantined_warns(self):
         """신설 판정 ②: quarantined → WARN + 무접촉 보존 안내."""
         self.ledger({"bin/q.py": {"kind": "quarantined", "reason": "backup-failed"}})

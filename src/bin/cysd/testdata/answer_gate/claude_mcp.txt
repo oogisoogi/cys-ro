@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.356
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /tmp/w
+
+
+❯ Call the MCP tool ping of server probe once. Nothing else.
+
+⏺ Calling probe…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ probe — Ping Tool: (MCP)
+
+ About the probe — Ping Tool:
+ │ ping
+
+ │ This tool: probe — Ping
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for this tool in this project
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

@@ -200,7 +200,10 @@ check("6b 축마다 양방향(접힘·통과 각 1건 이상)", not oneway, repr
 observed = set()
 for c in data["layer1"]:
     observed |= set(c["expect"].get("anomalies") or [])
-expect_observable = set(k for k in jm.ANOMALY_CODES if not k.startswith("env_"))
+# ★(TICKET=cysr-1124-win-resume-A-1217) 이어받기 2종은 층1(원장) 판정이 아니라 훅 Rust 의 이어받기 판정이 발행한다
+#   (`jm.RUST_EMITTED_ANOMALY_CODES` · 시험 = src/mission_gate.rs win_resume_a4_tests · cys.rs a4_hook_*) — 층1 코퍼스 관측 대상 밖.
+expect_observable = set(k for k in jm.ANOMALY_CODES
+                        if not k.startswith("env_") and k not in getattr(jm, "RUST_EMITTED_ANOMALY_CODES", ()))
 check("7 층1 코퍼스가 env 외 이상징후 %d종을 전수 관측" % len(expect_observable),
       expect_observable <= observed, repr(sorted(expect_observable - observed)))
 

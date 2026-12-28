@@ -23,7 +23,7 @@ describe("C2 — 목록을 그리는 한 곳만 새 명령 · 나머지 feed_lis
     expect(b.split('invoke("feed_list_all"').length - 1).toBe(1);
     expect(b.split('invoke("feed_list"').length - 1).toBe(1); // 폴백 하나
     expect(b.includes("legacyMode")).toBe(true);
-    expect(b.includes("if (legacyMode) renderOtherWorkspacePending(box);")).toBe(true); // 종전 띠는 폴백에서만
+    expect(b.includes("if (legacyMode && !only) renderOtherWorkspacePending(box);")).toBe(true); // 종전 띠는 폴백에서만 · (1.1.25 ㉮) 비상만 볼 때는 다른 부서의 대기도 마스터 몫이라 안 그린다
   });
   it("feed_list_all 호출은 refreshFeed 하나뿐 · feed_list 의 다른 호출처 셋(승인 전환·팔레트 게이트·수동 승인 게이트)은 그대로", () => {
     // (tabs-sidebar 조각1) 두 번째 호출처 = 좌석 줄 「막힘(승인 창)」 재료 refreshApprovalSeats — 대기 승인이 0 이면 부르지 않는다(평소 비용 0 · m-2 취지 유지).

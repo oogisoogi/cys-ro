@@ -3239,6 +3239,13 @@ pub fn route_once(daemon: &Arc<Daemon>, item: &AlertItem, now: Now) -> usize {
     }
     if item.key.surface.is_some_and(|s| ctx.cso_seats.contains(&s)) {
         announce_ignored(daemon, &item.key, IgnoreReason::CsoOwnSurface, now, true);
+        // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-A) cso 자기 문턱 통보는 버리는 대신 그 좌석 자신의 대기열에 한 줄(통보당 1회 ·
+        //   참 계기 · 깃발 켬) — cso 가 자기가 문턱을 넘은 것을 알 길이 없던 자리(12-18 밤의 혼자 남은 cso).
+        if item.key.name == "context.threshold" {
+            if let Some(s) = item.key.surface {
+                crate::cycle_guarantor::cso_self_notice(daemon, s);
+            }
+        }
         return 0;
     }
     let accepted = {

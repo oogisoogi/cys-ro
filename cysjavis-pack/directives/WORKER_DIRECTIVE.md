@@ -105,7 +105,8 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
 - **위임 태스크 체크아웃·상태 전이는 `javis_task.py`가 결정론 도구다**: 태스크 대장(`_round/tasks`)이
   있는 위임은 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_task.py" checkout <id>`로 소유를
   원자적으로 잡고, 상태 전이도 이 도구로 기록한다(충돌 409(exit 9)는 산 소유자가 있다는 뜻 —
-  재시도 금지). **done 전이는 `--evidence`(또는 `--evidence-artifact`·`--skip-reason`) 부재 시
+  재시도 금지 · 끝난 좌석의 일을 이름이 다른 네가 이어받을 때도 409 다: 그 좌석이 끝난 것을 확인한 뒤에만 거절 글의
+  `release … --force --force-reason` 으로 풀고 다시 잡는다 · 확인이 안 되면 master 에 묻는다). **done 전이는 `--evidence`(또는 `--evidence-artifact`·`--skip-reason`) 부재 시
   거부된다(exit 5)** — 증거 없는 완료 선언은 도구가 막는다(아래 §4 실측 검증과 같은 원칙).
 - **도구-증명 계약(환각0)**: 도구가 `completed`를 반환하지 않은 작업을 완료라고 보고하지
   않는다. `started`는 완료가 아니다. `skipped`는 산출물 실존이 확인된 경우에만 유효하다.
@@ -210,7 +211,7 @@ master가 모든 위임 티켓에 이 4규칙을 자동 주입한다(`javis_orch
   대상이 조용할 때 데몬이 **자동 Return**으로 배달한다(사람이 타이핑 중이면 직접 send가 기본
   3초 차단되는 타이핑 가드에 막힐 때도 안전 — **send-key 불필요**). 직접 send 후 Return만
   가드에 막혔으면 `cys send-key --queued --to master Return`(Return 한정 큐잉)을 쓴다 —
-  가드 에러에 재시도 루프를 돌지 마라.
+  가드 에러에 재시도 루프를 돌지 마라. `QUEUED` 를 받았으면 Return 을 보내지 않는다. `approval_screen` 거절은 다시 보내지 말고 master 에게 알린다.
 - **진행% 가시성**: master는 5분마다 너의 todo(`cys todo-path`로 확인되는 역할별 파일) 체크박스
   (- [x]/- [ ])로 진행%를 결정론 산출해 주인님에게 보고한다. **세부 완료마다 체크박스를
   갱신**해야 네 진행률이 정확히 집계된다 — todo 갱신을 미루면 보고가 0%로 정체된다.

@@ -25,7 +25,7 @@ describe("restoreDoneToast — 확인 못 한 부서가 있으면 「완료」�
       if (p.pending && p.hq_ok !== false && !p.fail && !p.depts_unreadable && !p.hq_pending) {
         expect(t.name).toBe("👥 직원 복귀 진행 중");
         expect(t.detail).toContain("부서 1곳은 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다");
-        expect(t.detail).toContain("↻ 재시작");
+        expect(t.detail).toContain("직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
       }
       if (b === 0) expect(t.name).toBe("✅ 직원 복귀 완료");
     }

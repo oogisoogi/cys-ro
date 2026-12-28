@@ -350,7 +350,9 @@ pub fn collect_user_tree(cys_root: &Path) -> Result<UserTree, String> {
                 }
                 t.bytes.insert(key, h);
             } else if rel == "schedule.json" || rel == "acl.json" || rel == "agents.json" {
-                let v: Value = serde_json::from_slice(&std::fs::read(&full).map_err(|e| e.to_string())?).map_err(|e| format!("{key}: {e}"))?;
+                let raw = std::fs::read_to_string(&full).map_err(|e| format!("{key}: {e}"))?;
+                let text = if rel == "schedule.json" { crate::strip_utf8_bom(&raw) } else { &raw };
+                let v: Value = serde_json::from_str(text).map_err(|e| format!("{key}: {e}"))?;
                 match rel.as_str() {
                     "schedule.json" => {
                         let jobs = v.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -627,6 +629,34 @@ mod tests {
         let mut q = p.clone();
         q.pack = b.pack.clone();
         assert!(passed(&judge(&b, &q, &e, true)));
+    }
+
+    // TICKET=cx-cysr-fix-i4-1225
+    #[test]
+    fn cx_cysr_i4_dept_schedule_bom_precheck_baseline_and_v5() {
+        use crate::update::sched;
+        let d = std::env::temp_dir().join(format!("cys-i4-bom-{}", std::process::id()));
+        let dir = d.join("pack-dept-off");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schedule.json");
+        let files = sched::schedule_files(&d.join("pack"));
+        assert!(files.contains(&path));
+        for jobs in [json!([]), json!([{"id":"mine","every_minutes":5,"bulk":true,"publish":false}])] {
+            let body = json!({"jobs":jobs}).to_string();
+            std::fs::write(&path, format!("\u{feff}{body}")).unwrap();
+            for relax in [false, true] {
+                let facts = sched::schedule_facts_for(&files, chrono::Local::now(), relax).unwrap();
+                assert_eq!(facts.bulk_within_48h, jobs[0].is_object());
+            }
+            let baseline = collect_user_tree(&d).unwrap();
+            assert_eq!(baseline.schedule_jobs["pack-dept-off/schedule.json"].len(), jobs.as_array().unwrap().len());
+            v5(&baseline, &collect_user_tree(&d).unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(baseline.schedule_jobs, collect_user_tree(&d).unwrap().schedule_jobs);
+        }
+        std::fs::write(&path, "\u{feff}\u{feff}{\"jobs\":[]}").unwrap();
+        assert!(collect_user_tree(&d).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

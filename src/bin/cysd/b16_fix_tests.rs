@@ -468,3 +468,154 @@ fn b16fix_agy_door_close_of_retry_record_leaves_bus_trace() {
     assert_eq!(ev[0]["payload"]["queue_entry_id"], json!("q-agy.1"));
     assert!(named(&fx, "queue.submit_retried").is_empty());
 }
+
+// ─── ★1.1.28(TICKET=cysr-1128-clearfence-1226) 비우고 보내는 글(clear_first)의 싸기 · submit:true 의 제 Return ───
+
+/// 받은 바이트를 그대로 적는 claude 좌석(표식 켬 · 에이전트를 본 적 있음).
+#[cfg(unix)]
+fn recorder(fx: &Fx, tag: &str, agent: &str) -> (Arc<Surface>, std::path::PathBuf) {
+    let out = fx.dir.join(format!("cf-{tag}.bin"));
+    let s = fx.daemon.create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, None, 24, 200).expect("recorder");
+    fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+    crate::governance::test_wait_seat_runs(&s, "cat", &[]);
+    *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+    s.agent_seen.store(true, Ordering::Relaxed);
+    s.bracketed_paste.store(true, Ordering::Relaxed);
+    paint_empty_prompt(&s);
+    (s, out)
+}
+
+/// 좌석이 받은 바이트 — `want` 만큼 올 때까지(상한 10초), 온 뒤 0.1초 더 봐서 덤이 없는지까지.
+#[cfg(unix)]
+fn received(out: &std::path::Path, want: usize) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(out).map(|m| m.len() as usize).unwrap_or(0) < want && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    String::from_utf8(std::fs::read(out).unwrap_or_default()).unwrap()
+}
+
+/// ㉮ 비우고 보내는 글도 큐 · 예약 · 채널과 같은 판정으로 싼다 = 꼬리표가 붙을 글만 줄마다. `/clear` · 슬래시 명령 · 짧은 글 · 두 줄 글 · 다른 에이전트 ·
+/// 끈 손잡이 · 사람 길은 종전 바이트(통째). 장부의 sha = 원문 · 입력칸 대조용 기록 = 원문(700자에서 낱말 가운데가 잘려도).
+#[cfg(unix)]
+#[test]
+fn clear_first_text_is_fenced_like_the_queue_and_everything_else_keeps_its_bytes() {
+    let fx = fx("clearfence");
+    let off = crate::state::state_dir(&fx.daemon.socket_path).join("direct-paste-fence-off");
+    let _x = pane(&fx, "worker-2", P + 3061);
+    let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+    let five = "[master#ab12cd34] 첫 줄\n둘째 줄\n\n넷째 줄\n다섯째 줄";
+    let by_lines = format!("{}\n{}\n\n{}\n{}", f("[master#ab12cd34] 첫 줄"), f("둘째 줄"), f("넷째 줄"), f("다섯째 줄"));
+    let long = "가".repeat(900);
+    let long_cut = format!("{}{}", f(&"가".repeat(700)), f(&"가".repeat(200)));
+    let slash_long = format!("/compact {}\n1\n2\n3", "요지 ".repeat(30));
+    for (tag, agent, human, switch, text, want) in [
+        ("five", "claude", false, false, five, by_lines.clone()),
+        ("long", "claude", false, false, long.as_str(), long_cut),
+        ("clear", "claude", false, false, "/clear", f("/clear")),
+        ("slash", "claude", false, false, slash_long.as_str(), f(&slash_long)),
+        ("short", "claude", false, false, "짧은 글", f("짧은 글")),
+        ("two", "claude", false, false, "두 줄 글입니다\n끝나면 알려 주십시오", f("두 줄 글입니다\n끝나면 알려 주십시오")),
+        ("codex", "codex", false, false, five, f(five)),
+        ("off", "claude", false, true, five, f(five)),
+        ("human", "claude", true, false, five, f(five)),
+    ] {
+        let (s, out) = recorder(&fx, tag, agent);
+        if switch {
+            std::fs::write(&off, b"").unwrap();
+        }
+        let r = atomic_send(&fx, (!human).then_some(P + 3061), &s, text, human, false);
+        assert_eq!(r["result"]["sent"], json!(true), "{tag}: {r}");
+        let want = format!("\x15{want}\r");
+        let got = received(&out, want.len());
+        let _ = std::fs::remove_file(&off);
+        assert_eq!(got, want, "{tag}: 비우기 → 본문 → 제 Return, 한 번씩");
+        assert_eq!(
+            s.inject_track.last_body().unwrap().norm,
+            crate::state::normalize_input_text(text),
+            "{tag}: 입력칸 대조용 기록 = 원문(다시 넣기 · 잔여 판정이 이것과 견준다)"
+        );
+        assert_eq!(counts(&s).0, 0, "{tag}: 제출했으니 남은 글 0");
+    }
+}
+
+/// 본문의 `from` 바이트가 나간 뒤 다음 쓰기 앞에서 창을 그리는 좌석 증명.
+#[cfg(unix)]
+struct PaintInBody {
+    seat: std::sync::Weak<Surface>,
+    from: usize,
+}
+#[cfg(unix)]
+impl crate::agent_write::Proof for PaintInBody {
+    fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+        Ok(())
+    }
+    fn recheck(&self, _: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
+        Ok(())
+    }
+    fn recheck_context(&self, phase: crate::agent_write::Phase, ctx: &crate::agent_write::ProofContext<'_>) -> Result<(), crate::receiver::ProofLoss> {
+        if phase == crate::agent_write::Phase::Body && ctx.envelope.body_offset >= self.from {
+            if let Some(s) = self.seat.upgrade() {
+                paint(&s, &DIALOG, 1, 8);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ㉮ 「창이면 쓰지 마라」 의 두 탐침이 줄마다 싼 글에서도 같은 자리에 선다 — ① 비운 뒤 첫 표식 앞에 창이 서면 본문·Return 0(좌석이 받은 것 = Ctrl-U 뿐)
+/// ② 본문이 나가기 시작한 뒤(둘째 4096바이트 조각 앞)에 서면 가운데서 끊지 않고 다 쓴 뒤 Return 만 막는다 ③ Return 앞에 서도 같다.
+#[cfg(unix)]
+#[test]
+fn clear_first_line_fenced_text_keeps_both_dialog_probes() {
+    let fx = fx("clearfence-probe");
+    let _x = pane(&fx, "worker-2", P + 3071);
+    let text = vec!["가나다라 마바사아 자차카타 파하"; 120].join("\n");
+    let body = crate::handlers::fence_lines(&text);
+    assert!(body.len() > crate::agent_write::MAX_CALL_BYTES, "전제: 두 조각 이상");
+    for (tag, from, stage, want) in [
+        ("paste", Some(0), "before_paste", "\x15".to_string()),
+        ("mid", Some(1), "before_enter", format!("\x15{body}")),
+        ("enter", None, "before_enter", format!("\x15{body}")),
+    ] {
+        let (s, out) = recorder(&fx, tag, "claude");
+        match from {
+            Some(from) => *s.receiver_proof.lock().unwrap() = Some(Arc::new(PaintInBody { seat: Arc::downgrade(&s), from })),
+            None => paint_at_phase(&s, crate::agent_write::Phase::Submit),
+        }
+        let r = atomic_send(&fx, Some(P + 3071), &s, &text, false, true);
+        assert_eq!(r["result"]["submitted"], json!(false), "{tag}: {r}");
+        assert_eq!(r["result"]["refused_stage"], json!(stage), "{tag}: {r}");
+        assert_eq!(received(&out, want.len()), want, "{tag}");
+    }
+}
+
+/// ㉯ 줄바꿈으로 끝나는 글의 갈래 — `submit:true` 면 제 Return 이 정확히 한 번 나간다(종전 = 표식 안의 줄바꿈으로 끝나고 `sent:true` · Return 0).
+/// 짝 Return 으로 보내는 꼴은 그대로: 999바이트까지 = 바로 쓰고 뒤따르는 Return 하나 · 1000바이트 이상 = 1.1.27 처럼 Return 을 기다렸다 함께.
+#[cfg(unix)]
+#[test]
+fn a_body_ending_in_a_newline_gets_its_own_return_when_it_asks_to_submit() {
+    let fx = fx("submit-lf");
+    let _x = pane(&fx, "worker-2", P + 3081);
+    let short = "짧은 지시입니다\n".to_string(); // 40자 아래 = 맨글
+    let mid = "줄바꿈으로 끝나는 지시입니다 그대로 끝까지 읽고 나서 한 줄로 답해 주십시오\n".to_string();
+    let big = format!("{}\n", vec!["가나다라 마바사아 자차카타 파하"; 40].join("\n"));
+    assert!(mid.trim_end().chars().count() >= 40 && mid.len() < 1000 && big.len() >= 1000);
+    for (tag, text) in [("short", &short), ("mid", &mid), ("mid2", &format!("{mid}\n")), ("big", &big)] {
+        let want = if tag == "short" { format!("{text}\r") } else { format!("{}\r", crate::handlers::fence_lines(text)) };
+        let (s, out) = recorder(&fx, &format!("own-{tag}"), "claude");
+        let r = rpc(&fx, Some(P + 3081), "surface.send_text", json!({"surface_id": s.id, "text": text, "submit": true, "queued": false}));
+        assert_eq!(r["result"]["sent"], json!(true), "{tag}: {r}");
+        assert!(r["result"].get("held").is_none(), "{tag}: 제 Return 을 가진 글은 보류하지 않는다: {r}");
+        assert_eq!(received(&out, want.len()), want, "{tag}: submit:true = 본문 + 제 Return 하나");
+        assert_eq!(counts(&s).0, 0, "{tag}: 제출했으니 남은 글 0");
+
+        let (s, out) = recorder(&fx, &format!("pair-{tag}"), "claude");
+        let r = rpc(&fx, Some(P + 3081), "surface.send_text", json!({"surface_id": s.id, "text": text, "queued": false}));
+        assert_eq!(r["result"]["held"].is_string(), tag == "big", "{tag}: 1000바이트 이상만 Return 을 기다린다(1.1.27 과 같음): {r}");
+        let k = rpc(&fx, Some(P + 3081), "surface.send_key", json!({"surface_id": s.id, "key": "Return"}));
+        assert_eq!(k["result"]["sent"], json!(true), "{tag}: {k}");
+        assert_eq!(received(&out, want.len()), want, "{tag}: 짝 Return = 본문 + Return 하나");
+    }
+}

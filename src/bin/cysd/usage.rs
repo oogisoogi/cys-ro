@@ -897,6 +897,48 @@ pub(crate) mod clear_guard {
             Out { notes, verdict }
         }
 
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (2) ㉠㉡) 「지금도 문턱 위」 — 축별 가장 최근 관측 가운데 하나라도 그
+        /// 관측의 기본 문턱 이상인가. 관측이 없으면 None(모름 — 관문은 살아 있는 통보로 치지 않는다 = 늦어짐 쪽). 읽기 전용 · 판정 무변경.
+        pub fn above_base_now(&self) -> Option<bool> {
+            let mut seen = false;
+            for o in self.last_obs.iter().flatten() {
+                seen = true;
+                if o.pct >= o.base {
+                    return Some(true);
+                }
+            }
+            seen.then_some(false)
+        }
+
+        /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7판 5-0 (3)) 가장자리 위 — 축별 가장 최근 관측 가운데 하나라도 그 창의 S(`stop_cap`)
+        /// 이상인가. 그때 관문의 조용함 창은 600초가 아니라 180초다. 관측 없음 = false(600초 = 늦어짐 쪽).
+        pub fn above_edge_now(&self) -> bool {
+            self.last_obs.iter().flatten().any(|o| o.pct >= stop_cap(o.window))
+        }
+
+        /// 시험 전용 — 축 하나의 가장 최근 관측을 심는다(관문 시험이 「지금도 문턱 위」 를 세운다).
+        #[cfg(test)]
+        pub fn test_set_last_obs(&mut self, axis: usize, pct: u8, base: u8) {
+            self.last_obs[axis] = Some(LastObs { scope: 0, pct, window: None, base, at: 0.0 });
+        }
+
+        /// 시험 전용 — 풀리지 않은 통보 하나를 심는다(보증인 시험이 통보 시각 `at`(데몬 단조)을 세운다).
+        #[cfg(test)]
+        pub fn test_set_fire(&mut self, seq: u64, at: f64) {
+            self.seq = seq;
+            self.fire = Some(FireRec {
+                seq,
+                at,
+                axis: Axis::Measured,
+                cleared: false,
+                evaluated: false,
+                tentative_until: None,
+                scope: 0,
+                notice: Verdict::Quiet,
+                redelivered: false,
+            });
+        }
+
         /// 보류 재판정이 판정할 관측(그 축의 가장 최근 관측) — (범위 지문, 퍼센트). 검체·성질 오라클 전용 조회.
         #[cfg(test)]
         pub fn retry_obs(&self, axis: Axis) -> Option<(u64, u8)> {
@@ -1308,10 +1350,13 @@ pub(crate) fn ctx_guard_claim_ended(daemon: &Daemon, s: &Surface) {
 /// · ★(수정 4회차 · R3V3-1 ②) `edge_run`(연속 가장자리·C 띠 복귀 발화 수 — 성장으로 난 발화가 0 으로) · `clears_24h`(24시간 끝난
 /// cys 사이클 수) · `confirmed_clears_24h`(그중 clear 실효 확인). 막대는 싣지 않는다 — 기본 임계가 역할 오버라이드 파일이라 상태 조회마다 좌석 수만큼 파일을 열게 된다(막대는
 /// `context.threshold`·`context.level_measured` 에 있다).
-pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+/// `gate_on` = 순환 관문 깃발 — 부르는 쪽이 상태 조회마다 한 번 읽어 넘긴다(좌석 수만큼 정책 파일을 열지 않는다). 끔이면 1.1.24 가산 칸이 없다(1.1.23 그대로).
+pub(crate) fn ctx_guard_wire_with(daemon: &Daemon, s: &Surface, gate_on: bool) -> Value {
     use clear_guard::Phase;
     // ★(수정 6회차 V42R-1) 비동기 사이클 작업(`cys cycle-agent --detach`) — 작업 락은 가드 락 전에 따로(중첩 없음).
-    let job = crate::cycle_jobs::seat_job(daemon, s.id);
+    let job = crate::cycle_jobs::seat_job(daemon, s.id, gate_on);
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5-K) held 기록 · 보증인 상태 · 가정 창 표지 — 각 락은 따로(가드 락 전 · 중첩 없음).
+    let seat_wire = gate_on.then(|| crate::cycle_guarantor::seat_wire(daemon, s));
     // 점유 락과 가드 락은 따로 잡는다(중첩 없음).
     let claim = {
         let c = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1329,7 +1374,7 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         _ => None,
     };
     let (clears_24h, confirmed_24h) = g.cycles_within(now, 86_400.0);
-    json!({
+    let mut row = json!({
         "phase": g.phase.as_str(),
         "fire_id": g.fire.map(|f| crate::handlers::ctx_guard_fire_id(daemon, s.id, f.seq)),
         "awaiting_since": awaiting_since,
@@ -1351,7 +1396,13 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         // ★(통합 minor 정리 · V42R-3) 위 회차·24시간 수가 세어진 시작 = 이 데몬 세대의 기동 시각(epoch) — 가드 상태는 휘발이라 재기동
         //   뒤 0 부터 센다(24시간 수는 min(24시간, 이 시각 뒤)치).
         "counts_since": daemon.started_at,
-    })
+    });
+    if let Some((held, guarantee, window_estimated)) = seat_wire {
+        row["held"] = held;
+        row["guarantee"] = guarantee;
+        row["window_estimated"] = window_estimated;
+    }
+    row
 }
 
 /// surface별 tail 진행 상태 (수집기 태스크 로컬 — 데몬 상태 오염 없음)
@@ -1365,9 +1416,13 @@ struct TailState {
     /// 증명됐는가 — 증명된 파일만 이어 띄우기 핀을 쓴다(같은 경로로 다시 붙는 `existing()` 갈래에도 증명이 남는다).
     pin_proof: bool,
     last_discovery: f64,
+    /// 증명([`Self::pin_proof`]) 없이 붙은 codex 좌석을 다시 찾아본 횟수 — 간격을 늘리는 데만 쓴다([`proof_retry_due`]).
+    proof_tries: u32,
     /// statusline이 준 서버 진실 컨텍스트 창 — statusline이 끊긴 뒤 트랜스크립트 폴백의
     /// 200k 하드코딩 추정(1M 세션 5배 과대→임계 조기오발)을 교정한다(전수조사 B-5).
     server_ctx_window: Option<u64>,
+    /// ★1.1.25: 상태줄이 % 의 분모를 싣지 않았을 때(자동 압축 창 대비 %) 토큰과 % 로 되짚은 분모 — 폴백의 % 계산에만 쓰고 내보내지 않는다.
+    implied_ctx_window: Option<u64>,
     /// codex rollout의 turn_context가 준 모델명 — token_count 소비 귀속용(전수조사 A-2)
     codex_model: Option<String>,
     /// 창 크기 미확정 유예(ESTIMATED_WINDOW_GRACE_SECS)의 기준 시각(T2) — [`reattach_tail`] 이 정한다:
@@ -1409,7 +1464,9 @@ impl TailState {
             heuristic,
             pin_proof: false,
             last_discovery: now,
+            proof_tries: 0,
             server_ctx_window: None,
+            implied_ctx_window: None,
             codex_model: None,
             grace_from,
             threshold_deferred: false,
@@ -1512,13 +1569,20 @@ fn collect_for(
 
     // ── 세션 파일 결정 (등록 > lsof > 휴리스틱) ──
     // (경로, 휴리스틱, fd 증명) — ★N3: fd 증명 = codex 에이전트가 연 rollout(lsof). 등록은 휴리스틱이 아니라 핀 문에서 따로 통과한다.
+    let (mut searched, mut seeking) = (false, false); // 이번 틱에 정말 찾아봤는가 · 증명을 기다리는 좌석인가
     let desired: Option<(PathBuf, bool, bool)> = if let Some(reg) = registered {
         Some((PathBuf::from(reg), false, false))
     } else {
+        // 대화 번호를 아직 모르는 codex 좌석(Windows 는 증명할 길 = lsof 가 없다).
+        let unpinned = !cfg!(windows) && agent == "codex" && s.agent_session_id.lock().unwrap().is_none();
+        seeking = unpinned && tails.get(&s.id).is_some_and(|t| !t.pin_proof);
         let need_discovery = match tails.get(&s.id) {
             None => true,
+            Some(t) if seeking => !t.path.exists() || proof_retry_due(t.proof_tries, now, t.last_discovery),
             Some(t) => needs_rediscovery(t.path.exists(), t.heuristic, now, t.last_discovery),
         };
+        // 나이만으로 다시 찾을 때는 증명된 파일에만 갈아탄다 — 추측으로는 지금 보는 파일을 바꾸지 않는다(0.0 = 신선도 가드가 시킨 재발견은 종전대로).
+        let proven_only = seeking && tails.get(&s.id).is_some_and(|t| t.path.exists() && t.last_discovery > 0.0);
         let existing = || {
             tails
                 .get(&s.id)
@@ -1539,7 +1603,9 @@ fn collect_for(
                 existing()
             } else {
                 attempts.insert(s.id, now);
+                searched = true;
                 discover_session_file(s, agent, bin)
+                    .filter(|(_, fd_proven)| *fd_proven || !proven_only)
                     .map(|(p, fd_proven)| (p, true, fd_proven))
                     .or_else(existing)
             }
@@ -1600,8 +1666,11 @@ fn collect_for(
     } else if let Some(t) = tails.get_mut(&s.id) {
         t.heuristic = heuristic;
         t.pin_proof = proof_after;
-        if heuristic {
+        // ★1.1.28(TICKET=cysr-1128-close2-1228) 증명을 기다리는 좌석은 **정말 찾아본 틱에만** 「찾은 때」 를 적는다 — 매 틱(2초) 덮으면 나이가 차지 않아 다시
+        //   찾는 일이 한 번도 없었다: lsof 가 처음 한 번 늦으면 그 좌석도 옆 좌석도 대화 번호가 끝내 안 적혀, 다시 켤 때 새 대화로 열렸다.
+        if heuristic && (searched || !seeking) {
             t.last_discovery = now;
+            t.proof_tries += u32::from(seeking);
         }
     }
     let Some(state) = tails.get_mut(&s.id) else {
@@ -1665,8 +1734,10 @@ fn collect_for(
     // 서버 진실 컨텍스트 창 기억 — statusline이 살아있는 동안 준 ctx_window를 보관해
     // 폴백 시 200k 하드코딩 대신 사용(B-5). 한 번 잡히면 세션 내 고정.
     if let Some(p) = prev.as_ref() {
-        if p.source == "statusline" && p.ctx_window.is_some() {
+        let implied = p.ctx_tokens.zip(p.ctx_pct).filter(|(_, pct)| *pct > 0).map(|(t, pct)| t * 100 / u64::from(pct));
+        if p.source == "statusline" && (p.ctx_window.is_some() || implied.is_some()) {
             state.server_ctx_window = p.ctx_window;
+            state.implied_ctx_window = implied;
         }
     }
     let mut next: Option<ObservedUsage> = None;
@@ -1679,15 +1750,16 @@ fn collect_for(
         match agent {
             "claude" => {
                 if let Some((ctx_tokens, model)) = parse_claude_line(line) {
-                    let window = state.server_ctx_window.unwrap_or_else(|| claude_ctx_window(&model));
+                    let known = state.server_ctx_window.or(state.implied_ctx_window);
+                    let window = known.unwrap_or_else(|| claude_ctx_window(&model));
                     // ★0.14.43(B3): claude transcript 는 rate 를 **이월**한다(rate 의 생산자는 상태줄뿐) — 값과 함께 관측 시각·귀속 계정도 이월한다.
                     //   `updated_at: now` 는 이월에도 갱신되므로 rate 의 나이가 아니다(`ObservedUsage::rate_observed_at`).
                     let (rate, rate_observed_at, rate_account) = carried_rate(next.as_ref(), prev.as_ref());
-                    window_estimated = claude_window_is_estimate(state.server_ctx_window);
+                    window_estimated = claude_window_is_estimate(known);
                     next = Some(ObservedUsage {
                         agent: agent.into(),
                         ctx_tokens: Some(ctx_tokens),
-                        ctx_window: Some(window),
+                        ctx_window: Some(window).filter(|_| known == state.server_ctx_window), // 되짚은 분모는 적지 않는다
                         ctx_pct: pct(ctx_tokens, window),
                         rate,
                         source: source_label("transcript", state.heuristic),
@@ -1843,6 +1915,10 @@ fn collect_for(
     // cycle-agent를 이중 집행한다. payload source:"observed"로 자기보고 발화와 구분.
     // (T2) 창 크기 미확정 유예 안의 추정치는 발화하지 않는다 — 에지 무장 상태도 건드리지 않는다
     //   (유예 뒤 첫 관측·statusline 발화가 같은 에지로 정상 판정한다).
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-B (1)) 보증인의 「참 계기」 재료 — 이 틱이 퍼센트를 냈을 때만 적는다(가드 판정 무변경).
+    if new.ctx_pct.is_some() {
+        *s.usage_window_estimated.lock().unwrap_or_else(|e| e.into_inner()) = Some(window_estimated);
+    }
     let defer = defer_estimated_threshold(window_estimated, now - state.grace_from);
     state.threshold_deferred = defer && new.ctx_pct.is_some();
     state.deferred_pct = if defer { new.ctx_pct } else { None };
@@ -1875,6 +1951,11 @@ fn reattach_tail(daemon: &Arc<Daemon>, tails: &mut HashMap<u64, TailState>, sid:
         t.deferred_pct = pct;
     }
     t.grace_memo = memo;
+    // ★1.1.24(TICKET=cysr-1124-cycle-deadlock) 순환 관문이 꼬리를 그 자리에서 다시 읽도록 경로만 내보낸다(가드 판정 무변경).
+    let seat = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
+    if let Some(s) = seat {
+        *s.cycle_tail_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.path.clone());
+    }
     tails.insert(sid, t);
 }
 
@@ -2167,6 +2248,11 @@ fn needs_rediscovery(path_exists: bool, heuristic: bool, now: f64, last_discover
     !path_exists || (heuristic && now - last_discovery > REDISCOVER_SECS)
 }
 
+/// 증명을 기다리는 codex 좌석을 다시 찾아볼 때인가(순수) — 간격은 30초에서 두 배씩, 최대 32분: lsof 가 늘 늦는 기기에서 데몬이 30초마다 시한(3초)만큼 서지 않게.
+fn proof_retry_due(tries: u32, now: f64, last_discovery: f64) -> bool {
+    now - last_discovery > REDISCOVER_SECS * f64::from(1u32 << tries.min(6))
+}
+
 fn source_label(base: &str, heuristic: bool) -> String {
     if heuristic {
         format!("{base}:heuristic")
@@ -2275,18 +2361,54 @@ fn discover_codex_rollout_lsof(pid: u32) -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let out = std::process::Command::new("lsof")
-        .args(["-p", &pid.to_string(), "-Fn"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    let mut lsof = std::process::Command::new("lsof");
+    let out = stdout_within(lsof.args(agy_lsof_files_args(pid)), AGY_LSOF_TIMEOUT)?;
+    String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|l| l.strip_prefix('n'))
         .find(|p| p.contains("/sessions/") && p.contains("rollout-") && p.ends_with(".jsonl"))
         .map(PathBuf::from)
+}
+
+/// [`stdout_within`] 이 시한을 넘긴 뒤 쉬는 시간 — 한 차례에 codex 좌석이 여럿이어도 한 번만 기다리고(좌석마다 3초씩 서지 않게), 다음 차례(30초)에 다시 해 본다.
+const LSOF_REST: Duration = Duration::from_secs(20);
+
+/// 명령의 stdout — 성공으로 끝났을 때만. `limit` 을 넘기면 끝내고 None 이다. 끝낸 자식의 뒷정리는 따로 도는 스레드가 한다(커널 안에서 멈춘
+/// lsof 는 종료 신호에도 바로 안 끝난다). 그 자식이 정말 끝날 때까지는 새로 띄우지 않는다 — 안 끝나는 것이 주기마다 쌓이지 않게.
+/// ★1.1.28(TICKET=cysr-1128-z5): 수집기는 데몬의 실행기 위에서 돈다 — 여기서 시한 없이 기다리면 lsof 가 늦는 동안 데몬 전체가 답을 안 한다
+/// (재현: ping · surface.list 0/12).
+fn stdout_within(cmd: &mut std::process::Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    /// (끝냈는데 아직 안 끝난 자식이 있는가, 마지막으로 시한을 넘긴 때)
+    static LATE: std::sync::Mutex<(bool, Option<std::time::Instant>)> = std::sync::Mutex::new((false, None));
+    let late = || LATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*late(), (stuck, at) if stuck || at.is_some_and(|t| t.elapsed() < LSOF_REST)) {
+        return None;
+    }
+    let until = std::time::Instant::now() + limit;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut buf).ok().map(|_| buf));
+    });
+    let out = rx.recv_timeout(limit).ok().flatten();
+    while out.is_some() {
+        match child.try_wait() {
+            Ok(Some(st)) => return out.filter(|_| st.success()),
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    *late() = (true, Some(std::time::Instant::now()));
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = reader.join();
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
+    });
+    None
 }
 
 /// codex 휴리스틱: 최근 3개 날짜 디렉터리에서 session_meta.cwd 일치 + pane 생성 이후
@@ -2369,6 +2491,12 @@ pub(crate) fn extract_session_id(agent: &str, path: &Path) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 시험 전용 — 깃발을 그 자리에서 읽는 꼴(`ctx_guard_wire_with` 의 짝). 여기 두는 까닭: 소스 핀들이 줄머리의 첫 cfg(test) 앞만 제품 코드로 본다 — 파일 중간에 두면 그 뒤 제품 코드가 핀에서 사라진다.
+#[cfg(test)]
+pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
+    ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())
 }
 
 /// ★R3-1 검체 이음매(테스트 전용) — 계통 판독(`clear_lineage_depth`) 결과를 **이 스레드에서만** 대체한다.
@@ -2924,7 +3052,7 @@ fn agy_lsof_listen_args(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// agy 가 연 파일 목록을 묻는 lsof 인자 — 자기 로그 파일을 찾는다(선택 조건이 하나라 OR 문제는 없다).
+/// 한 프로세스가 연 파일 목록을 묻는 lsof 인자 — agy 의 자기 로그 · codex 의 rollout 을 찾는다(선택 조건이 하나라 OR 문제는 없다).
 fn agy_lsof_files_args(pid: u32) -> Vec<String> {
     let pid = pid.to_string();
     ["-b", "-w", "-nP", "-a", "-p", pid.as_str(), "-Fn"].iter().map(|s| s.to_string()).collect()
@@ -3903,7 +4031,9 @@ mod tests {
             heuristic: false,
             pin_proof: false,
             last_discovery: 0.0,
+            proof_tries: 0,
             server_ctx_window: None,
+            implied_ctx_window: None,
             codex_model: None,
             grace_from: 0.0,
             threshold_deferred: false,
@@ -4380,6 +4510,16 @@ mod tests {
         assert!(body.contains("discover_codex_rollout(&cwd, s.created_at).map(|p| (p, false))"), "codex cwd 추측이 증명으로 붙었다");
     }
 
+    /// 30초부터 두 배씩 · 32분에서 멈춤 · 신선도 가드(0.0)는 바로.
+    #[test]
+    fn an_unproven_codex_seat_is_looked_up_again_with_growing_gaps() {
+        for (tries, gap) in [(0, 30.0), (1, 60.0), (5, 960.0), (6, 1920.0), (40, 1920.0)] {
+            assert!(!super::proof_retry_due(tries, 1000.0 + gap, 1000.0), "{tries}회 뒤 {gap}초");
+            assert!(super::proof_retry_due(tries, 1000.1 + gap, 1000.0), "{tries}회 뒤 {gap}초 넘김");
+            assert!(super::proof_retry_due(tries, super::now_epoch(), 0.0), "가드가 시킨 재발견");
+        }
+    }
+
     /// N3(988 MINOR 1) tail 증명 진리표 — 갈아타기 = 새 결합의 증명(이월 0) · 같은 경로 = OR(유지) · 처음 = 새 결합의 증명.
     #[test]
     fn n3_next_pin_proof_truth_table() {
@@ -4590,6 +4730,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((obs.ctx_window, obs.ctx_pct), (Some(1_000_000), Some(70)), "전제: 서버 진실 창 70%");
         assert_eq!(fired.len(), 1, "창이 확정된 좌석의 진짜 70% 가 보류됐다 — 참 CTX 경보 지연");
+    }
+
+    /// ★1.1.25(윈 실기 268k · 67%): 상태줄이 끊긴 뒤의 폴백도 상태줄과 같은 분모로 잰다 — 창 크기(1M)로 재면 67% 가 27% 로 떨어지고,
+    /// 모델 이름으로 어림하면(200K) 100% 로 뛴다. 되짚은 분모는 어림이라 화면에 적지 않는다.
+    #[test]
+    fn t2_fallback_keeps_the_denominator_of_the_statusline_percent() {
+        let (daemon, s, dir) = t2_seat("pctbase");
+        let t = s.registered_transcript.lock().unwrap().clone().unwrap();
+        let mut tails = std::collections::HashMap::new();
+        let mut attempts = std::collections::HashMap::new();
+        // (끊긴 상태줄의 토큰 · 창 · %, 그 뒤 대화 기록의 토큰, 폴백이 낼 창 · %)
+        for (tokens, window, pct, next, want) in [
+            (8_000, Some(1_000_000), 1, 20_000, (Some(1_000_000), Some(2))), // 첫머리 — 두 분모가 갈리지 않아 1M 이 실려 온다
+            (268_000, None, 67, 272_000, (None, Some(68))),
+            (300_000, Some(1_000_000), 30, 310_000, (Some(1_000_000), Some(31))), // 사용자가 압축 창을 1M 으로 바꿈
+        ] {
+            *s.observed_usage.lock().unwrap() = Some(ObservedUsage {
+                agent: "claude".into(),
+                ctx_tokens: Some(tokens),
+                ctx_window: window,
+                ctx_pct: Some(pct),
+                rate: vec![],
+                source: "statusline".into(),
+                session_file: String::new(),
+                updated_at: now_epoch() - STATUSLINE_FRESH_SECS - 5.0,
+                rate_observed_at: 0.0,
+                rate_account: None,
+            });
+            let line = json!({"type": "assistant", "message": {"model": "claude-fable-5-1", "usage": {"input_tokens": next, "output_tokens": 10}}});
+            let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+            std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()).unwrap();
+            drop(f);
+            super::collect_for(&daemon, &s, "claude", "claude", &mut tails, &mut attempts);
+            let obs = s.observed_usage.lock().unwrap().clone().unwrap();
+            assert_eq!((obs.ctx_tokens, (obs.ctx_window, obs.ctx_pct)), (Some(next), want), "{tokens} · {pct}%");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

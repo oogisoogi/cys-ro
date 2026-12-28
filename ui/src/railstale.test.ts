@@ -87,9 +87,10 @@ describe("J ④ 그리는 쪽 배선(경고색 걷음)", () => {
     expect(BOARD).toMatch(/if \(r\.stale\) row\.classList\.add\("stale"\);\s*else if \(r\.pct >= 80\)/);
     expect(BOARD).toMatch(/o\.limitStale \? "" : p >= 80/);
   });
-  test("main.ts 가 같은 판정(railRateRow · limitStale)을 넘긴다", () => {
-    expect(MAIN).toContain("accountRates(accountsCache, nowSecs).map(railRateRow)");
-    expect(MAIN).toContain("limitStale: limitStale(rateRows)");
+  test("main.ts 가 같은 판정(limitOrWaiting = railRateRow · limitStale)을 넘긴다", () => {
+    expect(BOARD).toMatch(/function limitOrWaiting\([\s\S]*?\.map\(railRateRow\);[\s\S]*?stale: limitStale\(rows\)/);
+    expect(MAIN).toContain("const lim = limitOrWaiting(accountsCache, nowSecs);");
+    expect(MAIN).toContain("limitStale: lim?.stale");
   });
   test("대화 머리 = stale 이면 경고색 없음 · 흐림 규칙 있음", () => {
     expect(CHAT).toContain('r.stale ? " stale" : r.pct >= 80');

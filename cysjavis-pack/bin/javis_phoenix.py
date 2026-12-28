@@ -45,6 +45,7 @@ spawn(생성) 백엔드 2종:
 import argparse
 import atexit
 import glob
+import calendar
 import json
 import locale
 import math
@@ -57,6 +58,15 @@ import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
 import threading
 import time
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_seat.py:36).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
@@ -157,6 +167,8 @@ def restore_exit_code(result):
         return PHOENIX_EXIT_CORRUPT
     if verdict == "BREAKER_OPEN":
         return PHOENIX_EXIT_BREAKER
+    if verdict == "UNREADABLE":
+        return PHOENIX_EXIT_FAILED     # 1124 fix3(codex r2 BLOCK): 명부 못 읽어 중단 = 실패(데몬이 성공으로 확정하지 않고 다시 시도)
     # INCOMPLETE(readiness 기반 실 미부활)는 verdict 가 무엇이든 최우선 실패 신호 — 침묵 성공 금지.
     if verdict == "FAILED" or completeness == "INCOMPLETE":
         return PHOENIX_EXIT_FAILED
@@ -250,6 +262,16 @@ def _restore_config_dir(entry, home=None):
         return None, "unobserved"
     cfg = entry.get("claude_config_dir")
     return (cfg if isinstance(cfg, str) else None), None
+
+
+def _launch_changes_account(entry):
+    """`cys launch-agent`(계정 인자 없음)로 띄우면 저장된 claude 계정 폴더가 바뀌는가."""
+    cfg = _restore_config_dir(entry)[0]
+    agent = entry.get("agent") or "claude"
+    if not cfg or not (agent == "claude" or str(agent).startswith("claude-")):
+        return False
+    base = os.environ.get("CYS_ACCOUNT_DIR") or os.path.join(HOME, ".cys", "claude")
+    return os.path.realpath(cfg) != os.path.realpath(base)
 
 
 def _session_project_dir(entry):
@@ -633,6 +655,27 @@ def f1_fresh_verify(rr, row, session_file_exists=None):
     return "fresh", None, ev
 
 
+def incomplete_honesty(incomplete_roles, alive_roles):
+    """INCOMPLETE 정직 문구(순수 · 1.1.24 TICKET=cysr-1124-integ2-1217 · master#64bc85de 3).
+
+    완결성(Phase 10)은 「실 ready_marker 관측 ∧ 좌석 생존」 이다. 좌석이 살아 일하는데 준비 표지만 못 본 역할(윈 1.1.23 16:19 실측 —
+    되살아난 master 가 쌓인 글을 바로 처리) 에 「실제로 부활하지 않았다」 고 쓰면 거짓 안내다. 두 무리로 가른다:
+    ⑴ alive_roles(좌석 살아 있음) = 「살아 있으나 준비 표지 미관측」 ⑵ 나머지 = 좌석 없음·죽음 = 종전 문구(실제로 부활하지 않았다).
+    판정은 바꾸지 않는다 — 문구만. 역할 순서는 incomplete_roles 순서 그대로.
+    """
+    alive = [r for r in incomplete_roles if r in alive_roles]
+    gone = [r for r in incomplete_roles if r not in alive_roles]
+    out = ""
+    if alive:
+        out += (" ★INCOMPLETE(준비 표지 미관측)=%s: 좌석과 에이전트는 살아 있으나 이번 실행에서 준비 표지(ready_marker)를 "
+                "관측하지 못했다 — 부활 실패로 단정하지 않는다(쌓인 글 처리·일하는 중이면 표지가 안 보일 수 있다 · "
+                "`cys read-screen` 으로 좌석 화면 확인)." % alive)
+    if gone:
+        out += (" ★INCOMPLETE — 재시도 소진 후에도 미부활 역할=%s. 침묵 성공 금지: "
+                "이 역할들은 실제로 부활하지 않았다(좌석 없음·죽음 · escalation 필요·master/사람 개입)." % gone)
+    return out
+
+
 def f1_result_partition(target_roles, outcomes, roles):
     """★리뷰 R2(minor-3): restore 결과의 fresh 분할(순수 함수) → (fresh_roles, fresh_reasons, fresh_fallback_roles, f1_roles).
     fresh_roles = outcome 'fresh' 전부 · fresh_reasons = 그 역할들의 fresh_reason(부재=poison · 구 저널) ·
@@ -915,7 +958,7 @@ def log(msg):
         pass  # 진단 스트림에 쓰지 못함(닫힘 · 없음 · write/flush 의 OSError) — 버린다 · 죽지 않는다
 
 
-def _emit_evt(evt_type, **fields):
+def _emit_evt(evt_type, *, spool=False, **fields):
     """★C2/C3(W3): 구조화 이벤트를 HUD·음성 버스로 best-effort 방출(EVENT_CONTRACT v2·형제 javis_event.py).
     손상 escalation·설명불가 축소 거부 등 운영자 가시성이 필요한 사건 전용. 절대 restore 판정을 죽이지 않는다
     (버스 미도달·도구 부재는 조용히 무시하되, 사건 자체는 호출측이 log()/저널로도 남긴다=이중 기록)."""
@@ -923,6 +966,8 @@ def _emit_evt(evt_type, **fields):
     if not os.path.exists(mod):
         return False
     cmd = [sys.executable, mod, "emit", evt_type]
+    if spool:
+        cmd.append("--spool")
     for k, v in fields.items():
         cmd += ["--field", "%s=%s" % (k, v)]
     try:
@@ -937,7 +982,7 @@ _SNAP_MOD = None
 
 def _snap_mod():
     """형제 파일 javis_state_snapshot 모듈 로드·캐시. Windows 파이프→state_dir 매핑 규칙의 단일 소스이며
-    (Rust state.rs 정합) phoenix 는 여기서 재사용한다(중복 구현 금지). mac 경로는 이 함수를 호출하지 않는다."""
+    (Rust state.rs 정합) phoenix 는 여기서 재사용한다(중복 구현 금지). 세대 파일 선택은 양쪽 OS 공통."""
     global _SNAP_MOD
     if _SNAP_MOD is None:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1248,12 +1293,13 @@ def get_boot_epoch(socket):
     return "sa:%s" % sa
 
 
-def _atomic_write_json(path, obj, keep_bak=False):
+def _atomic_write_json(path, obj, keep_bak=False, retry=True):
     """tmp+fsync+replace+dir fsync — javis_state_snapshot 과 동일한 원자성 규약.
     ★os.replace(os.rename 아님): 대상이 이미 존재해도 원자적 덮어쓰기. POSIX는 rename과 동일 동작(mac 무변경)이고
     Windows는 os.rename 이 대상 존재 시 FileExistsError 로 죽어(저널은 반복 갱신됨) 반드시 replace 여야 한다.
     ★C2(W3): keep_bak=True 면 새 내용으로 덮기 **직전**에 현재 유효본을 `<path>.bak` 으로 보존한다 —
-    손상 폴백 체인의 '직전 유효본' 소스. 현재 파일이 손상(파싱 실패)이면 백업하지 않는다(손상 전파 차단)."""
+    손상 폴백 체인의 '직전 유효본' 소스. 현재 파일이 손상(파싱 실패)이면 백업하지 않는다(손상 전파 차단).
+    ★1124 fix2: retry=False = 명부 잠금을 못 쥔 RMW — 윈 되풀이(≈3초) 중 남이 쓴 묘비를 늦게 덮지 않게 종전 1회 교체."""
     d = os.path.dirname(path)
     tmp = os.path.join(d, ".tmp-%d-%s" % (os.getpid(), os.path.basename(path)))
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1261,12 +1307,28 @@ def _atomic_write_json(path, obj, keep_bak=False):
         f.flush()
         os.fsync(f.fileno())
     if keep_bak and os.path.exists(path):
+        _st = _roster_file_status(path)
+        if _st == "unreadable":
+            # 1124 fix3(codex r2 MAJOR): 지금 명부를 못 읽으면 검증·백업 없이 덮지 않는다(그 내용이 마지막 유효본일 수 있다)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise PermissionError(13, "명부를 못 읽음(점유·권한) — 백업 없이 덮지 않음: %s" % path)
         try:
-            if _roster_file_status(path) == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
+            if _st == "valid":  # 유효본만 .bak 으로 승격(손상 백업 금지)
                 shutil.copy2(path, path + ".bak")
         except Exception:
             pass
-    os.replace(tmp, path)
+    try:
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
+    except BaseException:
+        # 끝내 거부 = 예외 그대로(조용한 성공 금지) · 원래 파일 그대로 · 임시 파일 잔재 0
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     try:
         dfd = os.open(d, os.O_RDONLY)
         os.fsync(dfd)
@@ -1284,6 +1346,8 @@ def read_topology(socket):
     try:
         t = json.load(open(p, encoding="utf-8"))
         t["_path"] = p
+        if isinstance(t.get("entries"), list):  # 데몬(repair_topology_rows)과 같이 좌석이 아닌 줄만 뺀다 — 한 줄 때문에 복원 전체가 끊기지 않게
+            t["entries"] = [e for e in t["entries"] if isinstance(e, dict)]
         return t
     except Exception as e:
         return {"entries": [], "updated_at": 0, "_path": p, "_error": str(e)}
@@ -1306,6 +1370,12 @@ def _roster_file_status(path):
         with open(path, encoding="utf-8") as f:
             json.load(f)
         return "valid"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        # ★1124 fix3 ①(codex r1 BLOCK): 있는데 못 읽음(점유·권한) ≠ 손상 — 손상으로 보면 격리(원본 이동)·폴백 재작성으로
+        #   역할·묘비를 잃는다. 호출부(restore 전처리)는 이 상태면 쓰지 않고 중단한다.
+        return "unreadable"
     except Exception:
         return "corrupt"
 
@@ -1314,63 +1384,100 @@ def desired_roster_path(socket):
     return os.path.join(phoenix_home(socket), "desired_roster.json")
 
 
+def _read_roster_raw(p):
+    """명부 JSON 판독 — ★1124 fix3 ①: 파일이 **있는데** 읽기 OSError(점유·권한)면 그대로 올린다(없음 ≠ 못 읽음).
+    빈 값으로 삼키면 이 값을 받은 관측·영속·묘비가 그 빈 명부를 되써 묘비·역할 줄이 사라진다(검증2 잔가지 2 재현).
+    파싱 실패(손상)는 종전대로 호출부 except 가 다룬다(손상 폴백 체인 W3)."""
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_desired_roster(socket):
     p = desired_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(호출부 관측·영속이 빈 명부를 되쓰지 않게)
         except Exception:
             # ★C2: 손상은 침묵 빈집합이 아니라 로그(sentinel 이 run_restore 진입에서 부활 차단). 전체 복원 체인=W3.
             log("★C2 경고: desired_roster 파싱 실패(손상) — %s (빈 상태 반환은 run_restore sentinel 이 차단)" % p)
     return {}, set()
 
 
-def _snapshot_roster_entries(socket):
-    """직전 세대 스냅샷(javis_state_snapshot)의 topology.json 로스터 — §12가 실증한 안전망.
+def _snapshot_topology(gdir):
+    try:
+        path = _snap_mod().stored_topology(gdir, LIVE_STATE)
+    except (ImportError, AttributeError):
+        # 팩 일부만 갱신돼도 manifest 없는 옛 세대는 그대로 읽는다.
+        if os.path.exists(os.path.join(gdir, "manifest.json")):
+            return None
+        path = os.path.join(gdir, "topology.json")
+    if path:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+
+def _generation_ts(gen_root, name):
+    """세대를 만든 때. 폴더 이름은 초까지라, 같은 초를 가리키는 manifest 의 정밀한 시각이 있으면 그것을 쓴다."""
+    ts = calendar.timegm(time.strptime(name[:16], "%Y%m%dT%H%M%SZ"))
+    try:
+        with open(os.path.join(gen_root, name, "manifest.json"), encoding="utf-8") as f:
+            made = json.load(f).get("created_at")
+        return made if isinstance(made, (int, float)) and int(made) == ts else ts
+    except (OSError, ValueError, AttributeError, OverflowError):
+        return ts
+
+
+def _newest_snapshot(socket):
+    """(세대를 만든 때 epoch, 그 세대의 본부 topology) — 없으면 (None, None).
     라이브 상태 디렉터리 대상일 때만 유효(격리 하네스는 자기 topology만 씀). best-effort."""
     if state_dir_for(socket) != LIVE_STATE:
-        return {}
-    snap = os.path.join(os.path.dirname(os.path.abspath(__file__)), "javis_state_snapshot.py")
+        return None, None
     gen_root = os.path.join(HOME, ".cys", "state-generations")
     try:
         gens = sorted(g for g in os.listdir(gen_root) if re.match(r"\d{8}T\d{6}Z", g))
     except Exception:
-        return {}
+        return None, None
     # ★E3 주의(gemini W6): 여기는 단일 '최신 세대' 선택(heal 소스)이라 GC 처럼 union 보호가 불가능하다.
     #   mtime max 를 쓰면 cp/touch 오염 세대가 '최신'으로 오선택돼 stale topology 로 heal 할 위험이 있어,
     #   명목(이름) 기준을 유지한다(best-effort 소스 — 데이터 손실 아님). P2-5 의 실질 수리(오삭제 방어)는
     #   compute_gc 의 명목∪실효 union 이 담당한다.
     for g in reversed(gens):  # 이름(명목) 최신 세대부터
-        tp = os.path.join(gen_root, g, "topology.json")
-        if os.path.exists(tp):
-            try:
-                t = json.load(open(tp, encoding="utf-8"))
-                return {e["role"]: e for e in t.get("entries", []) if e.get("role")}
-            except Exception:
-                continue
-    return {}
+        try:
+            t = _snapshot_topology(os.path.join(gen_root, g))
+            if isinstance(t, dict) and all(isinstance(e, dict) for e in t.get("entries") or []):
+                return _generation_ts(gen_root, g), t
+        except Exception:
+            continue
+    return None, None
+
+
+def _roster_rows(rows):
+    """같은 역할 안의 순서는 master 우선 안정 정렬로도 그대로다. 세대 간 병합 전에 한 줄만 고른다."""
+    first = {}
+    for row in rows:
+        role = row.get("role")
+        if role and not _is_ephemeral_role(role, row):
+            if role in first:
+                old = _roster_observation(None, first[role])
+                row = _roster_observation(old, row, same_source=True)
+            first[role] = row
+    return first
+
+
+def _snapshot_roster_entries(socket):
+    """직전 세대 스냅샷(javis_state_snapshot)의 topology.json 로스터 — §12가 실증한 안전망."""
+    t = _newest_snapshot(socket)[1] or {}
+    return _roster_rows(t.get("entries") or [])
 
 
 def _snapshot_tombstones(socket):
     """직전 세대 스냅샷 topology.json 의 tombstones 필드(옵션A: 데몬이 여기에 묘비를 영속) — desired 손상 시
-    묘비 복원 소스. 라이브 대상일 때만 유효(격리 하네스는 자기 topology 만). 반환 set|None(스냅샷 부재)."""
-    if state_dir_for(socket) != LIVE_STATE:
-        return None
-    gen_root = os.path.join(HOME, ".cys", "state-generations")
-    try:
-        gens = sorted(g for g in os.listdir(gen_root) if re.match(r"\d{8}T\d{6}Z", g))
-    except Exception:
-        return None
-    for g in reversed(gens):  # 명목 최신 세대부터(_snapshot_roster_entries 와 동일 규약)
-        tp = os.path.join(gen_root, g, "topology.json")
-        if os.path.exists(tp):
-            try:
-                t = json.load(open(tp, encoding="utf-8"))
-                return set(x for x in t.get("tombstones", []) if isinstance(x, str))
-            except Exception:
-                continue
-    return None
+    묘비 복원 소스. 반환 set|None(스냅샷 부재)."""
+    t = _newest_snapshot(socket)[1]
+    return None if t is None else set(x for x in t.get("tombstones") or [] if isinstance(x, str))
 
 
 # ---------------- C2(W3): 손상 격리 + 폴백 체인 ----------------
@@ -1488,6 +1595,8 @@ def _recover_retention_file(socket, path, kind):
     st = _roster_file_status(path)
     if st == "missing":
         return {"status": "missing"}
+    if st == "unreadable":
+        return {"status": "unreadable", "isolated": None}   # 1124 fix3: 격리·폴백 쓰기 안 함
     if st == "valid":
         # ★영속된 degraded: 유효 JSON 이어도 provenance 가 있으면 아직 보류 상태(전 auto-retry 지속).
         prov = _recovered_provenance(path)
@@ -1495,9 +1604,14 @@ def _recover_retention_file(socket, path, kind):
             return {"status": "degraded", "source": prov.get("source"), "pending": True, "isolated": None}
         return {"status": "valid"}
     # corrupt — 격리 후 폴백 체인
-    isolated = _isolate_corrupt(path)
     bak = path + ".bak"
-    if _roster_file_status(bak) == "valid":
+    bak_st = _roster_file_status(bak)
+    if bak_st == "unreadable":
+        # 1124 fix3(codex r2 BLOCK): 직전 유효본(.bak)을 지금 못 읽으면 격리·스냅샷/발견 폴백으로 넘어가지 않는다 —
+        #   .bak 에 있는 역할·묘비를 잃는다. 원본도 그대로 두고 이번 복원 중단(다음 시도에서 다시 읽음).
+        return {"status": "unreadable", "isolated": None}
+    isolated = _isolate_corrupt(path)
+    if bak_st == "valid":
         try:
             with open(bak, encoding="utf-8") as f:
                 bak_obj = json.load(f)
@@ -1592,6 +1706,23 @@ def _truncate_tombstone_intents(socket):
         pass
 
 
+def _cys_refusal(r):
+    """★1.1.24(TICKET=cysr-1124-caller-fix-1217 · F2) 데몬이 **답하고 거부**했는가 — `cys` 가 `error: <코드>_denied: …` 로 끝난 경우.
+    거부는 「데몬 미도달」 이 아니다: 저널에 적으면 다음 관측이 바깥 신분으로 다시 보내 관문을 우회한다(287 VERIFY F2 재현).
+    반환 = 거부 코드 문자열 또는 None."""
+    txt = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or ""))
+    m = re.search(r"\b([a-z][a-z_]*_denied)\b", txt)
+    return m.group(1) if m else None
+
+
+def _cys_unreachable(r):
+    """★F2 데몬에 닿지 못했는가(소켓 없음·연결 거부·시한 초과) — 이때만 intent 저널."""
+    if not hasattr(r, "returncode") or getattr(r, "returncode", None) is None:
+        return True  # 실행 자체 실패·시한 초과 대역 객체
+    txt = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or "")).lower()
+    return any(k in txt for k in ("cannot connect", "connection refused", "no such file", "timed out", "timeout", "broken pipe"))
+
+
 def _resync_intents_if_daemon_up(socket, intents):
     """★A-S3: 데몬 복귀 시 미소화 intent 를 RPC(cys tombstone) 로 재동기하고, topology.json 을 다시 로드해
     intent 효과가 **디스크에 영속**(add 역할이 topology 묘비에 존재·remove 역할이 부재)됐음을 확인한 후에만
@@ -1608,6 +1739,10 @@ def _resync_intents_if_daemon_up(socket, intents):
             args.append("--remove")
         r = cys(*args, socket=socket, timeout=12)
         if getattr(r, "returncode", 1) != 0:
+            if _cys_refusal(r):
+                # ★F2: 데몬이 거부한 의도는 버린다(다른 판이 저널에 남긴 거부분 · 다음 관측이 바깥 신분으로 우회 집행하지 않게).
+                it["_refused"] = True
+                continue
             return False  # 데몬 미도달/RPC 실패 — 다음 observe 에서 재시도(절단 보류)
     # ★영속 확인: topology.json 재로드 → intent 효과가 디스크에 반영됐는지.
     topo2 = read_topology(socket)
@@ -1616,7 +1751,7 @@ def _resync_intents_if_daemon_up(socket, intents):
     topo_tombs = set(t for t in topo2.get("tombstones", []) if isinstance(t, str))
     for it in intents:
         role = it.get("role")
-        if not role:
+        if not role or it.get("_refused"):
             continue
         if it.get("op") == "remove" and role in topo_tombs:
             return False  # remove 미반영
@@ -1678,37 +1813,110 @@ def _try_lock_nb(f):
         return None
 
 
-def _acquire_roster_lock(socket, tag="roster", tries=40, sleep=0.05):
+# 1124 fix2(F2·F3): 명부 잠금 대기 상한 > 쥔 쪽의 윈 교체 되풀이 합(javis_lock.WIN_REPLACE_DELAYS_S ≈3.05초) + 여유.
+#   종전 40×0.05=2.0초면 쥔 쪽이 되풀이하는 사이 기다리던 쪽이 fail-open 해 잠금 없이 쓰고, 쥔 쪽의 늦은 성공이 그것을 덮었다.
+ROSTER_LOCK_WAIT_S = 5.0
+
+
+def _roster_lock_held(handle):
+    """_acquire_roster_lock 핸들이 잠금을 실제로 쥐었는가(fail-open·기구 미가용 = False → 쓰기는 되풀이 0)."""
+    return bool(getattr(handle, "_cys_locked", False))
+
+
+def _acquire_roster_lock(socket, tag="roster", tries=None, sleep=0.05):
     """★P1-7(W3): desired/dept read-modify-write 직렬화 lock. reconcile·roster·inherit·restore 가 동시에
     desired/dept 를 RMW 하면 lost update 가 난다 — `<phoenix_home>/<tag>.lock` 에 비차단 배타 락을 tries×sleep
     동안 재시도해 직렬화한다. ★D2(W5): unix flock·Windows msvcrt 통합(_try_lock_nb) — 과거 Windows fail-open
     (P1-8)을 제거. 끝내 못 잡거나 락 기구 미가용이면 fail-open(핸들 보유·경고) — 무한 블록/행 금지. 반환 handle|None."""
+    # 1124 fix3 ③(검증2 잔가지 3): 상한은 **시각**(time.monotonic) — 종전 횟수(100×0.05)는 잠이 늘어지면 길어졌다(맥 실측 17.4초 ·
+    #   부르는 쪽 javis_dept_request 제한 20초에 근접). tries 를 넘기면 종전 횟수 기준(명시 호출부용).
+    deadline = time.monotonic() + ROSTER_LOCK_WAIT_S if tries is None else None
     try:
         p = os.path.join(phoenix_home(socket), "%s.lock" % tag)
         f = open(p, "a+", encoding="utf-8")  # 무truncate·생성·byte0 락 대상(Windows msvcrt 영역 일치)
     except Exception:
         return None
-    for _ in range(max(1, tries)):
+    n = 0
+    while True:
+        n += 1
         r = _try_lock_nb(f)
         if r is True:
+            f._cys_locked = True
             return f
         if r is None:
+            f._cys_locked = False
             return f  # 락 기구 미가용 → fail-open(가용성)
-        time.sleep(sleep)  # r is False(다른 보유) → 재시도
-    log("★P1-7: roster RMW lock(%s) 확보 실패(경합 지속) — fail-open 진행(가용성)." % tag)
+        if (time.monotonic() >= deadline) if deadline is not None else (n >= max(1, tries)):
+            break
+        time.sleep(sleep if deadline is None else max(0.0, min(sleep, deadline - time.monotonic())))  # r is False → 재시도
+    log("★P1-7: roster RMW lock(%s) 확보 실패(경합 지속) — fail-open 진행(가용성 · 쓰기는 되풀이 0)." % tag)
+    f._cys_locked = False
     return f  # 못 잡아도 핸들 보유(fail-open·무한 블록 금지)
+
+
+def _roster_observation(old, row, same_source=False, windows=None):
+    """등록 전 빈 줄은 앞 줄 통째로 보존한다. 다른 대화의 번호·폴더·계정을 칸별로 섞지 않는다."""
+    before = row.get("resuming")  # cysd row_to_resume — 실제 관측(topology)은 고치지 않는다.
+    if isinstance(before, dict) and before.get("role") == row.get("role"):
+        row = before
+
+    def value(e, key):
+        v = e.get(key)
+        return v if isinstance(v, str) and v.strip() else None
+
+    if not old or not value(old, "agent") or _is_ephemeral_role(row["role"], old):
+        return row
+    agent = value(row, "agent")
+    if not agent:
+        return old
+    if same_source:
+        # 데몬 prefer_pinned_rows: 같은 계정·프로그램이면 빈 번호 대신 번호 있는 줄을 먼저 준다.
+        def account(e):
+            path = value(e, "seat_profile") or value(e, "claude_config_dir")
+            if not path or not (IS_WINDOWS if windows is None else windows):
+                return path
+            # claude_tui::normalize_profile_path — 비교에만 쓰고 저장 줄은 그대로 둔다.
+            p = path.strip().replace("\\", "/").lower()
+            p = "//" + p[8:] if p.startswith("//?/unc/") else p.removeprefix("//?/")
+            if p.startswith("//"):
+                prefix = "//"
+            elif p[1:2] == ":":
+                prefix = p[:3] if p[2:3] == "/" else p[:2]
+            else:
+                prefix = "/" if p.startswith("/") else ""
+            parts = []
+            for part in p[len(prefix):].split("/"):
+                if part in ("", "."):
+                    continue
+                if part == ".." and len(parts) > (2 if prefix == "//" else 0) and parts[-1] != "..":
+                    parts.pop()
+                elif part != ".." or not prefix.endswith("/"):
+                    parts.append(part)
+            return prefix + "/".join(parts)
+        prefer = (not value(old, "session_id") and value(row, "session_id")
+                  and ((before_dir := account(old)) is None or before_dir == account(row))
+                  and all(not value(old, k) or old[k] == row.get(k) for k in ("agent", "config_dir_authority")))
+        return row if prefer or _restore_config_dir(old)[1] else old
+    # 명시된 다른 agent·대화·프로필 또는 새 계정 거부를 옛 줄로 덮지 않는다.
+    if any(value(row, k) and row[k] != old.get(k)
+           for k in ("agent", "session_id", "seat_profile", "claude_config_dir")):
+        return row
+    if any(value(old, k) and not value(row, k) for k in ("session_id", "cwd")):
+        if not _restore_config_dir(row)[1]:
+            return old
+    return row
 
 
 def observe_and_persist_roster(socket, rebase=False):
     """desired 로스터 관측·영속의 공개 진입점. ★P1-7(W3): RMW 를 roster.lock flock 으로 직렬화(lost update 차단)."""
     _lock = _acquire_roster_lock(socket, "roster")
     try:
-        return _observe_and_persist_roster_locked(socket, rebase)
+        return _observe_and_persist_roster_locked(socket, rebase, retry=_roster_lock_held(_lock))
     finally:
         _release_lease(_lock)
 
 
-def _observe_and_persist_roster_locked(socket, rebase=False):
+def _observe_and_persist_roster_locked(socket, rebase=False, retry=True):
     """현재 관측(topology + 세대 스냅샷)을 desired 로스터에 영속하고 (roster, tombstones) 반환.
     ★C3(W3): rebase=True 면 '설명-가능-축소 불변식'을 1회 우회해 현재 관측을 강제 수용한다(운영자 `phoenix
     roster --rebase` 전용 — 정당한 축소로 판단한 사람이 교착을 푸는 경로).
@@ -1723,7 +1931,9 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
     try:
         _dp = desired_roster_path(socket)
         if os.path.exists(_dp):
-            prev = json.load(open(_dp, encoding="utf-8"))
+            prev = _read_roster_raw(_dp)
+    except OSError:
+        raise                          # 1124 fix3 ①: 두 번째 판독도 못 읽음 = 쓰지 않고 실패(보류 표지·축소 가드를 빈 값으로 건너뛰지 않게)
     except Exception:
         prev = {}
     last_seen_rev = prev.get("tombstones_rev")
@@ -1788,12 +1998,17 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
         _apply_intents_to_tombstones(_intents, tombstones)
 
     # 우선순위: 기존 desired < 세대 스냅샷 < 현재 topology (최신 관측이 메타를 갱신). ★P2-1: ephemeral 제외(미래 유입 차단).
+    #   단 명부를 마지막으로 적은 때보다 오래된 스냅샷은 빠졌거나 빈 역할만 채운다 — 지금 topology 에 없는 좌석의
+    #   대화 번호가 옛 값으로 되돌아가지 않게(H1). 때를 모르는 옛 명부는 종전 순서 그대로.
+    _snap_ts, _seen_ts = _newest_snapshot(socket)[0], prev.get("updated_at")
+    _snap_old = _snap_ts is not None and isinstance(_seen_ts, (int, float)) and _snap_ts <= _seen_ts
     for role, e in _snapshot_roster_entries(socket).items():
+        if _snap_old and str((roster.get(role) or {}).get("agent") or "").strip():
+            continue
         if not _is_ephemeral_role(role, e):
-            roster[role] = e
-    for e in topo.get("entries", []):
-        if e.get("role") and not _is_ephemeral_role(e["role"], e):
-            roster[e["role"]] = e
+            roster[role] = _roster_observation(roster.get(role), e)
+    for role, e in _roster_rows(topo.get("entries", [])).items():
+        roster[role] = _roster_observation(roster.get(role), e)
     # ★Phase 7: 라이브 role 직접 병합 — claim-role 즉시 자동 등재(topology 영속 지연/침식 무관).
     for role, _surfs in live_role_surfaces(socket).items():
         if role and role != "-" and not _is_ephemeral_role(role):
@@ -1834,7 +2049,7 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
     if not _foreign:
         _out = {"roster": roster, "tombstones": sorted(tombstones),
                 "tombstones_rev": new_rev, "daemon_epoch": cur_epoch,
-                "state_dir_tag": cur_tag, "updated_at": _now()}
+                "state_dir_tag": cur_tag, "updated_at": time.time()}  # 같은 초의 스냅샷과 앞뒤를 가른다
         # ★codex W3 BLOCKING(1): degraded provenance 영속 — 복구본의 recovered_from 을 다음 write 로 이월해
         #   부활 보류가 auto-retry 전반에 지속되게 한다. 해제 조건: 검증된-건강 topology replace(_healthy_replace)
         #   또는 운영자 --rebase(rebase) — 그때만 provenance 를 떨궈 정상 복귀. 그 외에는 계속 보류(fail-safe).
@@ -1842,7 +2057,7 @@ def _observe_and_persist_roster_locked(socket, rebase=False):
         if isinstance(_prev_prov, dict) and not _healthy_replace and not rebase:
             _out["recovered_from"] = _prev_prov
         try:
-            _atomic_write_json(desired_roster_path(socket), _out, keep_bak=True)
+            _atomic_write_json(desired_roster_path(socket), _out, keep_bak=True, retry=retry)
         except Exception as _e:
             log("★C3/P2-8: desired_roster 원자쓰기 실패(%s: %s) — 침묵 삼킴 금지, escalation." % (type(_e).__name__, _e))
             _emit_evt("agent.error", agent="phoenix",
@@ -1900,8 +2115,10 @@ def load_dept_roster(socket):
     p = dept_roster_path(socket)
     if os.path.exists(p):
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            d = _read_roster_raw(p)
             return d.get("roster", {}), set(d.get("tombstones", []))
+        except OSError:
+            raise                      # 1124 fix3 ①: 있는데 못 읽음 = 쓰지 않고 실패(닫은 부서 묘비를 빈 값으로 덮지 않게)
         except Exception:
             pass
     return {}, set()
@@ -1914,12 +2131,12 @@ def observe_and_persist_depts(socket, rebase=False):
     ★C2(W3): rebase=True 면 degraded provenance(recovered_from) 를 제거해 부활 보류를 해제(운영자 --rebase)."""
     _lock = _acquire_roster_lock(socket, "dept")
     try:
-        return _observe_and_persist_depts_locked(socket, rebase)
+        return _observe_and_persist_depts_locked(socket, rebase, retry=_roster_lock_held(_lock))
     finally:
         _release_lease(_lock)
 
 
-def _observe_and_persist_depts_locked(socket, rebase=False):
+def _observe_and_persist_depts_locked(socket, rebase=False, retry=True):
     roster, tombstones = load_dept_roster(socket)
     # ★codex W3 BLOCKING(1): dept degraded provenance 이월 — 손상 복구 후 부활 보류가 auto-retry 전반 지속.
     #   dept 는 topology 건강-replace 경로가 없으므로(glob 재발견) 해제=운영자 --rebase 만(fail-safe 기본).
@@ -1927,7 +2144,9 @@ def _observe_and_persist_depts_locked(socket, rebase=False):
     try:
         _dp = dept_roster_path(socket)
         if os.path.exists(_dp):
-            _prev_prov = json.load(open(_dp, encoding="utf-8")).get("recovered_from")
+            _prev_prov = _read_roster_raw(_dp).get("recovered_from")
+    except OSError:
+        raise                          # 1124 fix3 ①: 못 읽으면 부활 보류 표지(recovered_from)를 떨군 채 쓰지 않음
     except Exception:
         _prev_prov = None
     for dept, info in discover_depts().items():
@@ -1940,7 +2159,7 @@ def _observe_and_persist_depts_locked(socket, rebase=False):
     if isinstance(_prev_prov, dict) and not rebase:
         _out["recovered_from"] = _prev_prov  # 보류 지속(해제=--rebase)
     try:
-        _atomic_write_json(dept_roster_path(socket), _out, keep_bak=True)  # ★C2(W3): .bak 유지(손상 폴백 소스)
+        _atomic_write_json(dept_roster_path(socket), _out, keep_bak=True, retry=retry)  # ★C2(W3): .bak 유지(손상 폴백 소스)
     except Exception as _e:
         log("★P2-8: dept_roster 원자쓰기 실패(%s: %s) — 침묵 삼킴 금지, escalation." % (type(_e).__name__, _e))
         _emit_evt("agent.error", agent="phoenix",
@@ -1992,12 +2211,15 @@ def _live_role_surfaces_from_list(socket):
 # ★codex W3(3): 직전 liveness 관측의 신뢰도(구조 유효성). live_role_surfaces 가 실제 소스를 파싱할 때 갱신되고,
 #   테스트가 live_role_surfaces 를 통째로 몽키패치하면(=실 소스 우회) 직전값(기본 True=신뢰)을 유지한다.
 _LAST_LIVENESS_KNOWN = True
+# 직전 관측이 `status --json` 의 좌석 목록에서 왔는가. KNOWN 은 list 폴백과 미도달(rc≠0·빈 출력)도 True 라 「창의 입력줄을 봤다」 는 뜻이 아니다.
+_LAST_SEATS_FROM_STATUS = True
 
 
 def _live_surfaces_raw(socket):
     """실 liveness 파싱 — status --json(구조화) 우선·실패 시 list 폴백. _LAST_LIVENESS_KNOWN 을 갱신하고 dict 반환."""
-    global _LAST_LIVENESS_KNOWN
+    global _LAST_LIVENESS_KNOWN, _LAST_SEATS_FROM_STATUS
     st = _status_json(socket)
+    _LAST_SEATS_FROM_STATUS = isinstance(st, dict) and isinstance(st.get("surfaces"), list)
     if st is None:
         out, known = _live_role_surfaces_from_list(socket)
         _LAST_LIVENESS_KNOWN = known
@@ -2011,7 +2233,7 @@ def _live_surfaces_raw(socket):
             "surface": s.get("surface_ref"),
             "pid": None,  # OS pid 는 status --json 미노출(보고 전용 필드 — liveness 판정엔 exited 사용)
             "exited": bool(s.get("exited")),
-            "agent_alive": s.get("agent_alive"),  # ★C5 구조화 readiness ack 신호(P1-10)
+            **({"agent_alive": s["agent_alive"]} if "agent_alive" in s else {}),  # ★C5 구조화 readiness ack 신호(P1-10)
             # ★SEAT: 데몬이 커널 사실(자손 프로세스 유무)로 판정한 좌석 점유 — occupied|empty|unknown.
             #   **소비만 한다**(판정 재구현 금지 — phoenix 가 자기 규칙을 따로 두면 데몬과 이원화돼
             #   오늘의 결함[빈 좌석을 생존으로 오인]이 다른 얼굴로 재발한다). 구 데몬은 이 키가 없어
@@ -2063,6 +2285,14 @@ def live_role_surfaces(socket):
     ★C5/P1-6(W3): liveness 근원을 화면 정규식(`cys list`)에서 **구조화 소스**(`cys status --json`.surfaces)로
     전환. 보고/관측·부활 target 산정 공통 진입점(몽키패치 지점)."""
     return _live_surfaces_raw(socket)
+
+
+def _seat_rows_checked(socket):
+    """창을 닫기 바로 앞의 좌석 행 ({surface: 행}, 상태를 얻었는가). 둘째가 False 면 행이 없거나 입력줄 칸이 빠진 것이지 「글이 없다」 가 아니다."""
+    global _LAST_SEATS_FROM_STATUS
+    _LAST_SEATS_FROM_STATUS = True  # live_role_surfaces 를 갈아 끼운 대역은 앞 관측의 실패를 물려받지 않는다
+    rows = {s.get("surface"): s for v in live_role_surfaces(socket).values() for s in v}
+    return rows, _LAST_SEATS_FROM_STATUS
 
 
 def _live_role_surfaces_checked(socket):
@@ -2337,14 +2567,16 @@ def breaker_check_and_record(socket):
             attempts = []
     attempts = [t for t in attempts if now - t <= BREAKER_T]  # 창 밖 제거
     attempts.append(now)
-    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T})
+    # ★1124 fix2(codex r1 MAJOR): restore(lease 안)과 deploy(잠금 없음)가 같은 breaker.json 을 RMW 한다 — 공용 잠금이 없으므로
+    #   윈 되풀이(≈3초)로 늦게 성공한 쓰기가 그 사이 다른 쪽이 센 시도를 지우지 않게 종전 1회 교체.
+    _atomic_write_json(p, {"attempts": attempts, "N": BREAKER_N, "T": BREAKER_T}, retry=False)
     return (len(attempts) >= BREAKER_N, attempts)
 
 
 def breaker_reset(socket):
     p = breaker_file(socket)
     if os.path.exists(p):
-        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T})
+        _atomic_write_json(p, {"attempts": [], "N": BREAKER_N, "T": BREAKER_T}, retry=False)   # 1124 fix2: 위와 같은 이유
 
 
 # ★R4-2(TICKET=restore-impl-A2-2): 같은 부트 세대(epoch) 안 역할별 재스폰 상한.
@@ -2573,6 +2805,8 @@ def restore_workload_units(topo, live_view, include_master=False):
     for e in topo.get("entries") or []:
         if not isinstance(e, dict):
             continue
+        if isinstance(e.get("resuming"), dict):
+            e = e["resuming"]             # Rust row_to_resume: 띄우다 만 줄은 품은 앞 줄로 되살린다
         role = e.get("role")
         if not isinstance(role, str) or not role:
             continue
@@ -2583,7 +2817,7 @@ def restore_workload_units(topo, live_view, include_master=False):
         rows = [s for s in (live_view.get(role) or []) if isinstance(s, dict) and not s.get("exited")]
         if any(s.get("seat") != "empty" for s in rows):
             continue                      # Rust live = seat != "empty"(키 부재 포함) — 이미 가동 중
-        if not isinstance(e.get("agent"), str):
+        if not isinstance(e.get("agent"), str) or not e["agent"].strip():
             continue                      # Rust: agent 미상 — 건너뜀
         units += 1
         if any(s.get("seat") == "empty" for s in rows):
@@ -2662,11 +2896,60 @@ _RESTORE_ROLE_LINE_RE = re.compile(r"^(?:\[restore\] )?· (\S+): (.+)$", re.M)
 def restore_role_lines(text):
     """★(1.1.18 · TICKET=cysr-1118u-debug) `cys restore` stdout+stderr 전량 → {역할: [그 역할의 「· 역할: …」 줄 원문, …]}(순수 · 관측 전용).
     stdout 줄 + stderr 의 `[restore] · 역할: 기동 실패 rc=N`(cys.rs 가 판정 입력 밖으로 낸 rc) 둘 다. 저널 `out` 은 800자로 잘려 뒤쪽 역할의
-    줄이 빠진다 — 부활 미달 사유(spawn_miss_reason)는 자르기 **전** 원문에서 뽑는다. 판정 입력(`out`·`_failed_now`)은 건드리지 않는다."""
+    줄이 빠진다 — 부활 미달 사유와 같은 역할의 후속 기동 증거는 자르기 **전** 원문에서 뽑는다."""
     found = {}
     for mm in _RESTORE_ROLE_LINE_RE.finditer(text or ""):
         found.setdefault(mm.group(1), []).append(mm.group(0).strip())
     return found
+
+
+# ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓓⓔ) 윈 12-17 좌석 13: 다시 시도 1·2·3 회차가 「겹치는 복원 경로가 방금 이 좌석을 복원했다 —
+#   건너뜀(주입 0)」 이었는데 「부활 미달」 로 세어져 소진 → 독약 강등(새 대화). 원래 대화로 실제 기동된 것은 첫 글자 빠진 1번뿐이었다.
+#   시도로 세려면 그 회차가 실제로 기동 줄을 넣고 결과를 본 것이어야 하고(ⓓ), 새 대화로 내리기 전에 원래 대화로 **온전한** 시도가
+#   한 번은 있어야 한다(ⓔ · master#af4201de).
+RESTORE_NOT_ATTEMPTED_MARKS = ("건너뜀(주입 0", "기동 명령 0", "띄우지 않음")
+LAUNCH_LINE_DAMAGE_MARKS = ("launch_line_unverified", "기동 줄이 잘려", "기동 줄이 훼손")
+# ★(codex 1R MAJOR 4) Rust `cys restore` 가 그 역할 좌석에 원래 대화 기동 줄을 치고 **Return 까지 보낸 뒤에만** 내는 줄의 표지
+#   (cys.rs `RESTORE_LAUNCH_RETURNED_MARK` 와 글자 같음). 진행 문구(「재연결…」·「재기동…」)는 기동 **전**에 찍혀 증거가 아니다 —
+#   「좌석 내 재연결 준비 실패 … 기동 글 0」·「writer journal refused … zero bytes」 를 온전한 시도로 셌다(codex 순수 함수 재현).
+RESTORE_LAUNCH_RETURNED_MARK = "원래 대화 기동 줄 Return 보냄"
+# ★(316 VERIFY D-1·D-2 · master#426f265d · TICKET=cysr-1124-integ1-1217) 보류는 「되살릴 원래 대화가 있고 새로 띄우면 그것을 잃는다」 일 때만이다.
+#   그래서 아래 두 줄은 원래 대화의 Return 증거가 없어도 **시도로 센다**(1.1.23 셈법 = 소진 뒤 새 대화):
+#   ⑴ Rust 가 접미 없이(원래 대화 없이) 기동 명령을 친 좌석의 줄(cys.rs `RESTORE_FRESH_LAUNCH_MARK` 와 글자 같음) — 새로 띄워도 잃을 대화가 없다.
+#   ⑵ Rust 「이미 가동 중 — 건너뜀」(좌석 표시가 살아 있음) — 이 함수는 phoenix 가 죽음으로 본 역할(still)에만 불리므로, 에이전트가 죽은 좌석을
+#      Rust 가 건너뛴 회차다. 그 상태로는 다음 회차도 똑같이 건너뛰어 원래 대화 시도가 영영 오지 않는다(영구 보류 · 316 7f).
+RESTORE_FRESH_LAUNCH_MARK = "원래 대화 없이 새 대화로 기동"
+RESTORE_ALREADY_LIVE_MARK = "이미 가동 중 — 건너뜀"
+#   ⑶ (316 델타 7c) 회수 거절 전 좌석 내 재연결을 시도했다면 소진 뒤 강등 길을 남긴다(영구 보류 방지).
+#      계정·폴더가 달라 재연결 전에도 거절된다 — 이번 회차 그 역할의 Return 으로 가른다.
+RESTORE_RECLAIM_REFUSED_MARK = "기동 보류 · 회수 거절"
+
+
+def _reclaim_refused(lines):
+    return any(RESTORE_RECLAIM_REFUSED_MARK in line for line in lines)
+
+
+def restore_attempt_kind(role_lines, launch_line_damaged):
+    """(순수) 이번 `cys restore` 회차가 그 역할에 무엇을 했나 — "skipped"(원래 대화 기동 줄의 Return 0 · 시도 아님) ·
+    "damaged"(넣었으나 줄이 온전치 않음) · "intact"(원래 대화로 기동 줄이 들어가 Return 까지 간 시도) ·
+    "attempt"(잃을 원래 대화가 없는 시도 — 접미 없는 기동 · Rust 가 「이미 가동 중」 으로 건너뛴 죽은 역할 · 316 D-1·D-2).
+    근거 = 그 역할의 「· 역할: …」 줄(절단 전 전량)과 회차 전체의 훼손 표지. 시도의 증거는 Rust 의 Return 증거 줄 하나뿐이다.
+    훼손 표지는 역할 이름이 안 붙은 stderr 라 그 회차 전 역할에 보수적으로 건다(강등을 막는 쪽)."""
+    text = " | ".join(role_lines or [])
+    if RESTORE_RECLAIM_REFUSED_MARK in text:
+        if RESTORE_LAUNCH_RETURNED_MARK not in text:
+            # 잃을 원래 대화 없이 새 대화로 이미 한 번 띄운 회차면 아래와 같이 시도로 센다(안 세면 소진이 안 와 영영 보류).
+            return "attempt" if RESTORE_FRESH_LAUNCH_MARK in text else "skipped"
+        return "damaged" if launch_line_damaged else "intact"
+    if RESTORE_FRESH_LAUNCH_MARK in text or RESTORE_ALREADY_LIVE_MARK in text:
+        return "attempt"
+    if not role_lines or any(m in text for m in RESTORE_NOT_ATTEMPTED_MARKS):
+        return "skipped"
+    if launch_line_damaged:
+        return "damaged"
+    if RESTORE_LAUNCH_RETURNED_MARK in text:
+        return "intact"
+    return "skipped"
 
 
 def spawn_miss_reason(role, failed_now, rows, role_lines, rc):
@@ -2751,6 +3034,11 @@ def spawn_production(socket, pending_roles, include_master=False, cwd=None, unit
             "fresh_observed": sorted(cli_fresh_roles(streams)),
             # ★(1.1.18 · cysr-1118u-debug) 역할별 「· 역할: …」 줄도 절단 **전** stdout 전량에서 — 부활 미달 사유의 원문.
             "restore_role_lines": restore_role_lines(streams),
+            # ★(TICKET=cysr-1124-win-resume-1217 · B2 ⓓⓔ) 기동 줄이 온전히 들어가지 않은 표지(Rust B1 ② · ②′ 의 stderr) — 절단 전 전량에서.
+            "launch_line_damaged": any(m in streams for m in LAUNCH_LINE_DAMAGE_MARKS),
+            # ★(codex 1R MAJOR 5) 이 결과는 운영 `cys restore` 의 출력을 실제로 읽은 것이다 — 그 역할 줄이 없으면(그 역할 전에 시간초과)
+            #   「미확인」 이지 「판정 재료 없음 = 종전 셈법」 이 아니다. 이 표지가 없는 결과(시험 대역 · 스텁)만 종전 셈법을 쓴다.
+            "restore_lines_observed": True,
             # ★seatkeep-t1(codex 1R M1): 대화 임대 거절 줄도 `out` 800자 절단 **전** 전량에서 뽑는다.
             "lease_refused": _lease_refusals(streams)}
 
@@ -2837,6 +3125,32 @@ def restore_supports_per_entry_cwd(socket=None):
     return ok
 
 
+# ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) `cys restore --help` 의 능력 토큰 — 이 바이너리가 원래 대화 기동 줄 Return 뒤
+#   역할별 증거 줄(RESTORE_LAUNCH_RETURNED_MARK)을 **찍을 줄 아는가**. 앱≠팩 기기(실측: 앱 1.1.16 · 팩 1.1.21)에서 옛 바이너리는 그 줄을 안 찍으므로,
+#   새 셈법(B2 ⓓⓔ · codex 1R MAJOR 4·5)을 그대로 쓰면 강등이 늘 보류돼 좌석이 영영 안 돌아온다 → 토큰 없으면 1.1.23 셈법.
+RESTORE_LAUNCH_MARK_TOKEN = "launch-returned-mark"
+_LAUNCH_MARK_CACHE = {}
+
+
+def restore_emits_launch_mark(socket=None):
+    """이 기계의 `cys restore` 가 역할별 Return 증거 줄을 찍는가 — `--help` 능력 토큰 실측(판 번호 비교 아님). 세 값:
+    True = 토큰 있음(새 셈법) · False = **도움말을 성공적으로 읽었는데 토큰 없음**(옛 바이너리 = 1.1.23 셈법) ·
+    None = 조회 불가(cys 부재·타임아웃·예외·rc≠0) — 옛 바이너리로 **확정하지 않는다**(★codex A-1R MAJOR 3: 시간초과 한 번이 M4·M5 보호를
+    풀어 온전한 시도 0회로 강등됐다) · 캐시도 하지 않는다(일시 실패를 굳히지 않음). 확정 값(True/False)만 1회 캐시."""
+    key = socket or ""
+    if key in _LAUNCH_MARK_CACHE:
+        return _LAUNCH_MARK_CACHE[key]
+    try:
+        r = cys("restore", "--help", socket=socket, timeout=10)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    ok = RESTORE_LAUNCH_MARK_TOKEN in ((r.stdout or "") + (r.stderr or ""))
+    _LAUNCH_MARK_CACHE[key] = ok
+    return ok
+
+
 def fresh_child_cwd(saved_cwd, master_cwd):
     """fresh 강등 자식이 뜰 폴더 — **순수 함수**(1R#2 · self-test 핀).
 
@@ -2872,10 +3186,13 @@ def seat_fresh_cwd(role, fresh_cwd, master_cwd, log_fn=None):
     return cwd
 
 
-def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
+def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None, *, check_seat=False):
     """fresh 강등 자식의 각성 보장 — javis_boot_node LAUNCH 직후와 **같은 함수**(javis_awaken.ensure_awake ·
     TICKET=pack-awaken-enter). launch-agent 로 방금 띄운 새 프로세스라 Return 을 허용한다.
-    모듈 부재·예외는 루프만 건너뛴다(종전 동작 — 뒤의 reinject 단계가 그대로 돈다). 반환 = 저널 한 조각."""
+    모듈 부재·예외는 루프만 건너뛴다. 반환 = 저널 한 조각 · 새 창을 확인 못 한 때만 None."""
+    class SeatChanged(Exception):
+        pass
+
     try:
         aw_bin = os.path.dirname(os.path.abspath(__file__))
         if aw_bin not in sys.path:
@@ -2883,14 +3200,26 @@ def fresh_awaken(socket, role, surface, cwd, since, pid, log_fn=None):
         import javis_awaken
 
         def _run(args):
+            # 직접 전송과 거절 뒤 큐 전송 사이에도 역할이 옮겨갈 수 있다.
+            if check_seat and args[0] == "send-key":
+                try:
+                    rows, known = _live_role_surfaces_checked(socket)
+                except Exception:
+                    rows, known = {}, False   # 못 읽은 것은 창이 바뀐 것이 아니다 — 방금 띄운 그 번호로 보낸다
+                # 빈 목록은 데몬 미도달과 구별 못 한다. 전송 직전에만 이동 증거로 쓰지 않는다.
+                if known and rows and not any(s["surface"] == surface and not s["exited"] for s in rows.get(role, [])):
+                    raise SeatChanged
             r = cys(*args, socket=socket, timeout=15)
-            return r.returncode, r.stdout or ""
-        if not cwd:
-            cwd = (javis_awaken.surface_row(_run, surface=surface) or {}).get("cwd")
+            return r.returncode, (r.stdout or "") + ((r.stderr or "") if r.returncode else "")   # 실패면 까닭도(승인 창 거절)
+        if not cwd or not pid:   # status --json 에는 pid 가 없다 — 비워 두면 nudge 가 같은 창을 못 알아본다
+            row = javis_awaken.surface_row(_run, surface=surface) or {}
+            cwd, pid = cwd or row.get("cwd"), pid or row.get("pid")
         if not cwd:
             return "awaken=skip(cwd 해석 불가)"
         res = javis_awaken.ensure_awake(role, surface, cwd, since, _run, pid=pid,
                                         may_return=True, socket=socket)
+    except SeatChanged:
+        return None
     except Exception as e:
         if log_fn:
             log_fn("각성 보장 루프 예외(%s) — 건너뜀: %s" % (role, e))
@@ -2928,6 +3257,36 @@ def restore_cwd_override(entries, roles, master_cwd, per_entry=False):
     if per_entry:
         return master_cwd if home_targets else None
     return master_cwd if len(home_targets) == len(targets) else None
+
+
+def _home_sessions_only(socket, include_master):
+    """--cwd 영향을 받는 저장 좌석 전부가 홈의 대화를 이을 때만 상속 생략.
+    restore 는 대상 밖도 세운다. 미지정·소실 폴더나 파일 없는 홈이 섞이면 항목별 선택은 Rust 몫이다."""
+    found = False
+    for e in read_topology(socket).get("entries", []):
+        if not isinstance(e, dict):
+            return False
+        if isinstance(e.get("resuming"), dict):
+            e = e["resuming"]
+        if e.get("role") == "master" and not include_master:
+            continue
+        cwd = e.get("cwd")
+        if not isinstance(cwd, str) or not os.path.isabs(cwd) or not _dir_ok(cwd):
+            return False
+        if not home_like(cwd):
+            continue  # 항목별 override 가 지키는 작업 폴더
+        sid = e.get("session_id")
+        if e.get("agent") != "claude" or not isinstance(sid, str) or not sid.strip():
+            return False
+        project = _session_project_dir(e)
+        if not project or not os.path.isfile("%s/%s.jsonl" % (project, sid)):
+            return False
+        found = True
+    if not found:
+        return False
+    spec = (_agents_json() or {}).get("claude")
+    arg = spec.get("resume_arg") if isinstance(spec, dict) else None
+    return isinstance(arg, str) and "{session_id}" in arg  # --continue 로 다른 대화를 잡지 않는다.
 
 
 def master_seat_cwd(socket, entries=None):
@@ -3056,7 +3415,14 @@ def spawn_fresh_production(socket, role, agent, cwd=None):
     if cwd:
         argv += ["--cwd", cwd]
     r = cys(*argv, socket=socket, timeout=60)
-    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400]}
+    # launch-agent 계약은 stdout 마지막 줄이다. 진단이나 잘린 앞부분에서 번호를 줍지 않는다.
+    last = (r.stdout or "").rstrip().rsplit("\n", 1)[-1].strip()
+    # rc 1에는 닫기 실패도 있다. 같은 번호의 회수 성공만 구별한다(cys.rs run_launch_agent_opts).
+    if (r.returncode == 1 and re.fullmatch(r"surface:[0-9]+", last)
+            and "[launch-agent] failed surface %s closed (role 점유 해제)" % last in (r.stderr or "").splitlines()):
+        return {"rc": 1, "out": "기동 실패로 새 창을 닫음", "surface": None, "closed": True}
+    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400],
+            "surface": last if re.fullmatch(r"surface:[0-9]+", last) else None}
 
 
 def spawn_in_seat_production(socket, include_master=False, cwd=None, units=None):
@@ -3076,7 +3442,12 @@ def spawn_in_seat_production(socket, include_master=False, cwd=None, units=None)
     budget, why = restore_spawn_timeout_s(units or 1)
     r = cys(*args, socket=socket, timeout=budget)
     log_restore_output(r)
-    return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400], "timeout_s": budget, "timeout_why": why}
+    streams = "\n".join(getattr(r, k, "") or "" for k in ("stdout", "stderr", "stderr_raw"))
+    refused = [role for role, lines in restore_role_lines(streams).items() if _reclaim_refused(lines)]
+    result = {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400], "timeout_s": budget, "timeout_why": why}
+    if refused:
+        result["reclaim_refused"] = refused
+    return result
 
 
 def spawn_surrogate(socket, role, observed_sid, attempt=0, mode="resume"):
@@ -3511,6 +3882,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     for _p, _kind in ((desired_roster_path(socket), "desired_roster"),
                       (dept_roster_path(socket), "dept_roster")):
         _rec = _recover_retention_file(socket, _p, _kind)
+        if _rec["status"] == "unreadable":
+            # 1124 fix3 ①: 못 읽는 명부로 부활·영속을 진행하면 빈 명부로 묘비·역할을 덮는다 — 아무것도 쓰지 않고 이번 복원 중단
+            log("★1124 fix3: %s 를 못 읽음(점유·권한) — 쓰지 않고 이번 복원 중단(다음 시도에서 다시 읽음)" % _kind)
+            _emit_evt("agent.error", agent="phoenix", summary="%s 읽기 거부 — 복원 중단(덮지 않음)" % _kind)
+            out = {"phoenix_restore": "UNREADABLE", "unreadable_file": _kind, "path": _p,
+                   "note": "명부 파일을 못 읽어(다른 프로세스 점유·권한) 쓰지 않고 중단 — 손상 아님 · 격리 안 함"}
+            if print_result:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            return out
         if _rec["status"] == "unrecoverable":
             log("★C2 손상 감지: %s 파싱 실패·전 폴백(.bak/스냅샷) 불가 — 부활 중단(exit 6). 격리=%s"
                 % (_kind, _rec.get("isolated")))
@@ -3581,6 +3961,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #         데몬이 한 번도 관측 못 한 좌석(argv 매칭 불가 환경)마다 매 사이클 재스폰하면 살아 있는 좌석 위에
     #         이중 기동이 쌓인다.
     #   Mac(ps 표 있음)은 종전 규칙 그대로다(표가 있는데 셸 pid 미상 = exited 축 소관 = 종전처럼 생존 취급).
+    confirmed_live = set()
     def _proc_verdict(role, surface):
         if stub:
             return "alive"  # stub 대역은 실 프로세스가 아니다(종전: ps 축 미적용)
@@ -3594,6 +3975,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 log("★R4-4: role=%s %s ps 축 부재 — 데몬 agent_alive=false(사망 확정) → 생존 아님" % (role, surface))
                 return "dead"
             if aa is True:
+                confirmed_live.add(role)
                 return "alive"
             return "unknown"
         _pid = _ps_cache["p"].get(surface)
@@ -3602,6 +3984,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         if _pid not in _ps_cache.setdefault("c", {}):
             _ps_cache["c"][_pid] = _ps_comm(_pid)
         v = agent_process_verdict(_pid, entries.get(role, {}).get("agent", "claude"), _ps_cache["t"], _ps_cache["c"][_pid])
+        if v == "alive":
+            confirmed_live.add(role)
         if v == "dead":
             log("★ps 축: role=%s %s 좌석 셸 아래 에이전트 프로세스 부재 — 생존 아님(부활 대상)" % (role, surface))
         return "dead" if v == "dead" else "alive"
@@ -3626,6 +4010,36 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
 
     def _alive(role):
         return _role_liveness(role) == "alive"
+
+    def _session_size(entry):
+        sid = entry.get("session_id")
+        if entry.get("agent") != "claude" or not isinstance(sid, str) or not F1_SID_RE.fullmatch(sid):
+            return None
+        project = _session_project_dir(entry)
+        try:
+            return os.path.getsize("%s/%s.jsonl" % (project, sid)) if project else None
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return None
+
+    def _clear_force(rr):
+        for key in ("force_fresh", "force_fresh_seen", "force_fresh_at", "force_adopted"):
+            rr.pop(key, None)
+
+    # 살아 있는 역할은 need 에 들어오지 않는다. 세대 교체만으로는 실패 증거를 버리지 않는다.
+    for role, entry in entries.items():
+        rr = j["roles"].get(role) or {}
+        if not rr.get("force_fresh") or stub or not _live_known:
+            continue
+        sid, seen = entry.get("session_id"), rr.get("force_fresh_seen")
+        seen = seen if isinstance(seen, dict) else {}
+        # 구판 표는 이어받을 번호가 있으면 한 번 다시 판정한다. 또 죽으면 아래 verify 가 새 표를 쓴다.
+        used = isinstance(sid, str) and sid.strip() and (
+            sid not in seen or (isinstance(seen[sid], int) and (_session_size(entry) or 0) > seen[sid]))
+        if used or (_alive(role) and role in confirmed_live):
+            _clear_force(rr)
+            rr["stages"] = {}  # 같은 세대에서도 앞 대화의 관측·ACK 를 재사용하지 않는다.
 
     # ★SEAT: 빈 좌석으로 판정돼 부활 대상이 된 역할(정직 보고용) — completeness 의 manual_seats 근거.
     def _empty_seat_roles():
@@ -3841,6 +4255,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             _agy_skipped.append(role)
         jevent(j, role, "spawn", "skip_agy_policy",
                "%s — 문 닫힘이라 띄우지 않음(고장 아님 · 재시도·fresh 강등·재스폰 계수·실패 계상 밖)" % why)
+        _undo_spawn_order(role)
+
+    def _undo_spawn_order(role):
         if role in _acted and _respawn_counts.get(role, 0) > 0:
             _acted.remove(role)
             _respawn_counts[role] -= 1
@@ -3864,14 +4281,55 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #   반복하지 않고 곧장 fresh 재기동 경로로 보낸다(세션핀 resume 이 같은 죽은 좌석을 다시 가리키므로).
     forced_fresh = [r for r in need if (j["roles"].get(r) or {}).get("force_fresh")]
     session_lease_held = {}  # ★seatkeep-t1: 역할 → 대화 임대 거절 사유(재시도·fresh 폴백 제외)
+    agent_unknown = set()
+    launched = set()  # 묶음 복원은 need 밖의 역할에도 기동 줄을 칠 수 있다.
+    launch_unknown = set()  # 시간초과 등으로 기동 여부가 미확인이면 선기록한 발주를 지키기
+    reclaim_zero = {}  # 이번 회차 Return 없이 회수 거절된 역할 → 빈 좌석
+    reclaim_last = set()  # 마지막 회차에 회수가 거절된 역할(기동 줄을 쳤는지와 무관)
+    held_notes = {}    # 이번 실행의 조치만 알린다(옛 저널의 보류 사유 제외).
+    fresh_started = set()
+    forced_lines = {}  # 다른 역할의 묶음 복원에서 본 force_fresh 역할의 마지막 판정
+
+    def _unknown_agent(role, rows):
+        # Rust 는 명부가 아니라 데몬 saved 를 읽는다. 옛 agent 로 추측 기동하지 않는다.
+        return (not str((entries.get(role) or {}).get("agent") or "").strip()
+                or any("agent 미상 — 건너뜀" in line for line in rows))
+
+    def _hold_unknown_agent(role):
+        agent_unknown.add(role)
+        msg = "복원 보류 — 에이전트 미상. 원래 계정·폴더와 대화 사용 여부를 확인하고 해당 창에서 원래 프로그램을 직접 실행해 등록하세요."
+        held_notes[role] = msg
+        j["roles"].setdefault(role, {"stages": {}})["restore_held"] = "agent_unknown"
+        mark_stage(j, role, "spawn", False, msg)
+        if stage_done(j, role, "ready"):  # 앞 verify 가 spawn 만 내린 경우 옛 ready 로 안내가 가려지지 않게
+            mark_stage(j, role, "ready", False, msg)
+        jevent(j, role, "spawn", "agent_unknown", msg)
+        log("★%s: %s" % (role, msg))
+
     need = [r for r in need if r not in forced_fresh]
-    attempt = 0
+    attempt = 0         # 회차 번호(표시·백오프·스텁 대역) — ★codex 1R MINOR 6: 시도 수는 역할별(role_tries)
+    intact_tries = {}   # ★B2 ⓔ 역할 → 원래 대화로 온전히 기동된 회차 수
+    role_tries = {}     # ★MINOR 6 역할 → 실제 시도 회차 수(skipped 아님) · 상한 = SPAWN_RETRIES+1 회(종전 attempt 0..SPAWN_RETRIES 와 같음)
+    role_skips = {}     # ★MINOR 6 역할 → 기동 0 회차 수(B2 ⓓ · 시도로 세지 않음) · 상한 넘으면 그 역할은 보류로 끝(시도로 넘기지 않음)
+    exhausted = []      # 시도 소진 역할(독약 강등 후보 — 아래 Phase 11)
+    skip_held = []      # 건너뜀 상한 역할(새 대화로 내리지 않음 · 복원 보류)
+    kind_seen = set()   # ★B2 ⓔ 운영 `cys restore` 출력으로 회차 종류를 본 역할(★codex 1R MAJOR 5: 줄 결측도 운영이면 봄 · 운영 표지 없는 스텁만 ⓔ 미적용)
     # ★R3-2: `cys restore` 상한의 재료 — 회차마다 직전 생존 관측으로 단위 수를 다시 센다(재시도 회차는 침식된
     #   topology 를 읽으므로 단위가 준다). 한 번이라도 상한에 걸리면(rc=124) 이후 회차는 종전 90s(행 의심).
     _units_view = live
     _restore_hang = False
     miss_why = {}  # ★(1.1.18 · cysr-1118u-debug) 역할 → 마지막 부활 미달 사유(관측 전용 · fresh 강등 줄·저널에 싣는다)
-    while need and attempt <= SPAWN_RETRIES:
+    # ★(master#62a0cb79) 증거 줄 능력 토큰이 없는 바이너리 = 1.1.23 셈법(회차 종류를 보지 않음 · 매 회차 시도 · ⓔ 보류 없음 · 소진 뒤 강등).
+    _failed_now = set()  # 회차마다 덮어씀 — 루프 뒤 늦은 부활 재관측이 마지막 회차 값을 본다
+    _legacy_kinds = (not stub) and restore_emits_launch_mark(socket) is False   # 조회 불가(None) = 옛 바이너리 아님(codex A-1R MAJOR 3)
+    if _legacy_kinds:
+        log("★옛 바이너리(cys restore --help 에 %r 토큰 없음 · 역할별 Return 증거 줄을 안 찍음) — 1.1.23 셈법(B2 ⓓⓔ 미적용) · 강등 판정은 종전"
+            % RESTORE_LAUNCH_MARK_TOKEN)
+        jevent(j, "*", "spawn", "legacy_attempt_counting",
+               "증거 줄 능력 토큰 없음 — 1.1.23 셈법(B2 ⓓⓔ 미적용 · master#62a0cb79)")
+    # 회차 상한 = 역할마다 시도·건너뜀이 각각 SPAWN_RETRIES+1 회까지 → 2(SPAWN_RETRIES+1) 회차면 모두 끝난다(무한 대기 없음).
+    while need and attempt < 2 * (SPAWN_RETRIES + 1):
+        _kinds = {}
         need = _drop_tombstoned(need, "resume %d회차" % attempt)
         if not need:
             break
@@ -3897,7 +4355,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             # ★리뷰 R3(codex major): 재고는 **claude 역할 전부**에 찍는다(예상이 False 라도). 실제 기동 모드는
             #   스폰 **뒤**에 CLI 관측 줄로 들어오는데, 그때는 스폰 전 재고를 찍을 수 없기 때문이다(codex 지적).
             #   비용은 역할당 `os.listdir` 1회이고, 재고는 fresh 로 확정된 역할의 저널에만 실린다.
-            for role in need:
+            for role in need + forced_fresh:
                 if role in fresh_pre:
                     continue
                 e = entries.get(role, {})
@@ -3921,9 +4379,19 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             # ★R3-2: 상한 = `cys restore` 가 **실제로** 세울 단위 수(topology.json + 생존 관측 · run_restore 와 같은
             #   선별) — phoenix 의 need/target 이 아니다(`cys restore` 에는 --roles 필터가 없다).
             _units = _restore_units_now(socket, _units_view, include_master, entries, _tombstones)
+            _cwd = restore_cwd
+            if _cwd and per_entry and _home_sessions_only(socket, include_master):
+                _cwd = None
+                log("★홈 대화 파일 확인 — 이번 resume 은 --cwd 없이 저장 폴더 유지")
             res = spawn_production(socket, need, include_master=include_master,
-                                   cwd=restore_cwd, units=_units, hang_suspected=_restore_hang)
+                                   cwd=_cwd, units=_units, hang_suspected=_restore_hang)
             _restore_hang = _restore_hang or res.get("rc") == 124
+            _lines = res.get("restore_role_lines") or {}
+            for _r, _rows in _lines.items():
+                if _r in forced_fresh:
+                    forced_lines[_r] = _rows
+                if any(RESTORE_LAUNCH_RETURNED_MARK in x or RESTORE_FRESH_LAUNCH_MARK in x for x in _rows):
+                    launched.add(_r)
             # 관측은 회차를 넘어 누적한다 — 1회차에 fresh 로 뜬 역할이 2회차에야 살아 있는 것으로 관측될 수 있다.
             fresh_observed.update(res.get("fresh_observed") or [])
             jevent(j, "*", "spawn", "ok" if res["rc"] == 0 else "fail",
@@ -3936,6 +4404,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             #   ⓒ 좌석이 빈 셸(seat=="empty")이 아닌 좌석만 센다(ⓒ = 905 A2 의 빈 좌석 제외 조건 흡수 · 이 줄 단독 소유 = 906).
             #   agent_alive 는 데몬 관측 주기라 막 뜬 좌석이 잠깐 None 일 수 있다 — ⓐ를 통과한 역할만 짧게 재관측한다.
             _failed_now = set(re.findall(r"· (\S+): 기동 실패", res.get("out") or ""))
+            # 앞 줄 실패 뒤 같은 역할의 다음 줄이 기동된 경우만 다시 본다. stderr 의 rc 줄은 앞 실패의 사본이다.
+            _retry_seats = {}
+            for _r in _failed_now:
+                # 지시문 줄은 기동 줄 뒤에 따로 나온다(cys.rs run_restore 끝) — 기동 결과가 아니다.
+                _last = next((x for x in reversed(_lines.get(_r, []))
+                              if x.startswith("· ") and not x.startswith("· %s: 지시문 " % _r)), "")
+                _msg, _, _seat = _last.rpartition("(")
+                if _msg in ("· %s: %s" % (_r, RESTORE_LAUNCH_RETURNED_MARK), "· %s: %s" % (_r, RESTORE_FRESH_LAUNCH_MARK)):
+                    _retry_seats[_r] = _seat.rstrip(")")
             # ★seatkeep-t1: `cys restore` 가 대화 임대로 띄우지 않은 역할(작성자 살아 있음 rc92 · 판정 불가 rc93) —
             #   재시도·새 대화 폴백 대상이 아니다(살아 있는 작성자 옆에 새 대화를 세우면 같은 역할 둘 · 판정 불가는 사람 단계).
             for _r, _why in (res.get("lease_refused") if "lease_refused" in res else _lease_refusals(res.get("out") or "")):
@@ -3948,14 +4425,31 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 return (not s["exited"]) and s.get("agent_alive") is True and s.get("seat") != "empty"
             live2 = live_role_surfaces(socket)
             for _w in range(4):
-                if all(any(_revived_seat(s) for s in live2.get(r, []))
-                       for r in need if r not in _failed_now):
+                if all(any(_revived_seat(s) and (r not in _retry_seats or s.get("surface") == _retry_seats[r])
+                           for s in live2.get(r, [])) for r in need + [f for f in forced_fresh if f in launched]
+                       if r not in _failed_now or r in _retry_seats):
                     break
                 time.sleep(SPAWN_SETTLE)
                 live2 = live_role_surfaces(socket)
+            for _r, _ref in _retry_seats.items():
+                if any(s.get("surface") == _ref and _revived_seat(s) for s in live2.get(_r, [])):
+                    _failed_now.discard(_r)
             _units_view = live2
             still = []
-            for role in need:
+            # ★(codex A-1R MAJOR 2 · A-3R MAJOR 2·3) 소진·건너뜀 상한으로 빠진 역할도 회차마다 **같은 관측 경로**로 본다(관측만 · 셈·재시도 없음) —
+            #   운영 `cys restore` 는 역할 필터 없이 돌아 그 역할이 다른 역할의 뒤 회차에서 살아날 수 있다. 살아나면 아래 정상 채택(임대 판정·
+            #   resume 모드·fresh 증거 그대로)으로 들어가고, 임대 보류도 같은 갈래가 적는다(따로 덧댄 「늦은 부활」 블록 없음).
+            _observe_only = [r for r in exhausted + skip_held if r not in need]
+            # 「새 대화로」 표식이 있는 역할도 위 `cys restore` 가 원래 대화로 살릴 수 있다. 살았으면 채택한다 — 새 대화를 또 띄우면 창이 하나 더 생기거나
+            #   산 창이 역할을 빼앗긴다. 이 표식은 데몬이 죽은 자리를 살았다고 본 자리에 남으므로 ps 축도 보고, 한 번 채택했는데 또 죽은 대화는 종전대로 새 대화로 보낸다.
+            for _r in forced_fresh:
+                _seats = [s for s in live2.get(_r, []) if _revived_seat(s)]
+                _sid = entries.get(_r, {}).get("session_id")
+                if (_seats and _r not in _failed_now and _r not in session_lease_held and j["roles"][_r].get("force_adopted") != [_sid]
+                        and all(surface_agent_verdict(socket, s["surface"], entries.get(_r, {}).get("agent", "claude")) != "dead" for s in _seats)):
+                    _observe_only.append(_r)
+            for role in need + _observe_only:
+                _obs = role in _observe_only
                 # ★skt1(독립 검증 V2): 「작성자 살아 있음」(92) 인데 그 역할 좌석이 이미 섰다 = 겹친 다른 복원 경로(콜드부트 사이드카 등)가
                 #   그 대화로 살렸다 — 보류(INCOMPLETE)로 세지 않고 아래 생존 판정으로 간다. 판정 불가(93)는 그대로 보류(사람 단계).
                 if (role in session_lease_held and session_lease_held[role].startswith("writer_live")
@@ -3964,11 +4458,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     session_lease_held.pop(role)
                 if role in session_lease_held:
                     j["roles"].setdefault(role, {"stages": {}})["restore_held"] = session_lease_held[role]
-                    mark_stage(j, role, "spawn", False, "복원 보류(대화 임대: %s) — 재시도·새 대화 폴백 안 함" % session_lease_held[role])
+                    _why = "작성자 생존 판정 불가" if session_lease_held[role].startswith("liveness_unknown") else "다른 작성자 사용 중"
+                    held_notes[role] = "복원 보류 — %s. 다른 창에서 같은 대화를 사용 중인지 확인하고 사용이 끝나면 다시 복원하세요." % _why
+                    mark_stage(j, role, "spawn", False, held_notes[role])
                     jevent(j, role, "spawn", "lease_held", "대화 임대 거절 — %s" % session_lease_held[role])
                     log("★seatkeep-t1 %s: 대화 임대 거절(%s) → 복원 보류" % (role, session_lease_held[role]))
                     continue
                 alive = [] if role in _failed_now else [s for s in live2.get(role, []) if _revived_seat(s)]
+                if role in _retry_seats:
+                    alive = [s for s in alive if s.get("surface") == _retry_seats[role]]
                 if alive:
                     ref = alive[0]["surface"]
                     role_surface[role] = ref
@@ -4000,8 +4498,46 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                         log("★F-1 fresh 예상(expected · 결과 아님): role=%s reason=%s → %s" % (role, why, ref))
                     j["roles"][role].pop("poison_why", None)  # ★(1.1.18 · cysr-1118u-debug) 이번엔 resume 로 섰다 — 앞 강등 까닭을 새 verify 에 붙이지 않는다(codex 1R minor)
                     mark_stage(j, role, "spawn", True, "cys restore → %s (attempt %d)" % (ref, attempt))
+                    if _obs:  # 소진·상한 뒤 다른 역할 회차에서 살아나 정상 채택됨
+                        exhausted = [x for x in exhausted if x != role]
+                        skip_held = [x for x in skip_held if x != role]
+                        if role in forced_fresh:
+                            forced_fresh = [x for x in forced_fresh if x != role]
+                            _clear_force(j["roles"][role])
+                            _sid = entries.get(role, {}).get("session_id")
+                            j["roles"][role]["force_adopted"] = [_sid]
+                            # 앞 회차의 확인(준비 · 대화 · 재주입 · 응답)은 다른 창의 것이다 — 이 창에서 다시 잰다(TICKET=cysr-1128-close-1228).
+                            j["roles"][role]["stages"] = {"spawn": j["roles"][role]["stages"]["spawn"]}
+                            for _k in ("observed_sid", "observed_sid_source", "reinject_sid", "reinject_sid_before", "outcome"):
+                                j["roles"][role].pop(_k, None)
+                            # 살아난 것이 새 대화로 확인되면(아래 verify) 새로 띄운 때와 같이 알린다.
+                            if isinstance(_sid, str) and _sid.strip() and fresh_pre.get(role, ("",))[0] != "no_session_file":
+                                fresh_started.add(role)
+                        jevent(j, role, "spawn", "late_revival", "소진·상한 뒤 부활 — 정상 채택(새 대화 강등 없음 · codex A-1R MAJOR 2)")
+                        log("★늦은 부활 %s: %s — 정상 채택" % (role, ref))
+                elif _unknown_agent(role, _lines.get(role, [])):
+                    _hold_unknown_agent(role)
+                elif _obs:
+                    continue  # 관측만 — 셈·재시도 없음
                 else:
                     still.append(role)
+                    _rows = _lines.get(role, [])
+                    _kind = restore_attempt_kind(_rows, res.get("launch_line_damaged"))
+                    reclaim_zero.pop(role, None)
+                    (reclaim_last.add if _reclaim_refused(_rows) else reclaim_last.discard)(role)
+                    if _kind == "skipped" and role in reclaim_last:
+                        _seat = re.search(r"빈 좌석\((surface:\d+)\)", " ".join(_rows))
+                        reclaim_zero[role] = _seat.group(1) if _seat else ""
+                    elif _kind == "skipped" and not any(m in x for x in _rows for m in RESTORE_NOT_ATTEMPTED_MARKS):
+                        launch_unknown.add(role)
+                    # ★B2 ⓓⓔ 판정 재료 = 운영 `cys restore` 출력(★codex 1R MAJOR 5: 그 역할 줄이 없어도 = 미확인 · 기동 0 회차로 본다) ·
+                    #   스텁 예외 = 운영 표지(restore_lines_observed)도 그 역할 줄도 없는 대역만 종전 셈법.
+                    if not _legacy_kinds and (res.get("restore_lines_observed")
+                                              or _lines.get(role) is not None):
+                        _kinds[role] = _kind
+                        kind_seen.add(role)
+                        if _kind in ("intact", "attempt"):  # attempt = 잃을 원래 대화가 없는 시도(316 D-1·D-2) — ⓔ 강등 차단에 걸리지 않게
+                            intact_tries[role] = intact_tries.get(role, 0) + 1
                     # ★(1.1.18 · cysr-1118u-debug) 판정은 위 그대로 — 왜 부활로 안 셌는지만 남긴다(로그 = phoenix-restore.log 전문 · 저널 = 300자).
                     miss_why[role] = "attempt %d · %s" % (attempt, spawn_miss_reason(
                         role, _failed_now, live2.get(role, []), res.get("restore_role_lines"), res.get("rc")))
@@ -4010,12 +4546,52 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         if not still:
             need = []
             break
+        # ★codex 1R MINOR 6: 역할별로 센다 — 그 역할에 기동 줄을 넣지 않은 회차(skipped · B2 ⓓ)는 그 역할의 시도를 줄이지 않는다
+        #   (종전: 전 역할이 skipped 일 때만 안 셌고, 일부 역할만 skipped 여도 · 건너뜀 상한 뒤 회차도 모두 시도로 차감했다).
+        #   건너뜀 상한에 닿은 역할은 시도로 넘기지 않고 보류로 끝낸다(원래 대화 시도 없이 새 대화로 내리는 길을 만들지 않는다).
+        nxt = []
+        for r in still:
+            # ★(316 VERIFY D-3 · master#426f265d) 실제 시도가 한 번이라도 있은 역할의 건너뜀 회차는 시도로 센다 — 건너뜀·온전이 번갈아 오면
+            #   건너뜀 상한이 먼저 닿아 온전한 시도 뒤에도 보류로 끝나던 길(셈이 0 으로 돌아가는 꼴)을 막는다. 원래 대화 시도는 이미 있었다.
+            if _kinds.get(r) == "skipped" and role_tries.get(r, 0) == 0:
+                role_skips[r] = role_skips.get(r, 0) + 1
+                log("★B2 ⓓ %s: 기동 0 회차(건너뜀·주입 0) — 시도로 세지 않음(%d/%d)" % (r, role_skips[r], SPAWN_RETRIES + 1))
+            elif r in reclaim_zero:  # 앞 회차의 시도로 이번 회수 거절을 시도로 만들지 않는다.
+                role_skips[r] = role_skips.get(r, 0) + 1
+            else:
+                role_tries[r] = role_tries.get(r, 0) + 1
+                if role_tries[r] > SPAWN_RETRIES:
+                    exhausted.append(r)
+                    continue
+            if role_skips.get(r, 0) > SPAWN_RETRIES:
+                skip_held.append(r)
+                continue
+            nxt.append(r)
         attempt += 1
-        need = still
-        if attempt <= SPAWN_RETRIES:
-            backoff = SPAWN_BACKOFF * attempt  # 회차마다 증가(경합 완화)
-            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (still, attempt, backoff))
+        need = nxt
+        if need:
+            backoff = SPAWN_BACKOFF * min(attempt, SPAWN_RETRIES + 1)  # 회차마다 증가(경합 완화 · 상한)
+            log("★완결성 재시도: 미스폰 역할=%s → %d회차(backoff %.1fs)" % (need, attempt, backoff))
             time.sleep(backoff)
+    # ★(codex A-3R MAJOR 2) 대화 임대로 보류된 역할은 소진·상한 목록에서 뺀다(임대 보류 = 새 대화 강등 금지 · 보류 표지는 관측 갈래가 이미 적음).
+    exhausted = [r for r in exhausted if r not in session_lease_held and r not in agent_unknown]
+    skip_held = [r for r in skip_held if r not in session_lease_held and r not in agent_unknown]
+    # 회차 상한으로 끝난 남은 역할 = 소진과 같다(종전 귀결) · 건너뜀 상한 역할 = 보류(아래 ⓔ 와 같은 꼴로 남김)
+    need = exhausted + [r for r in need if r not in exhausted]
+    more_notes = {}  # 안내만 추가한다. 발주 횟수를 되돌리는 대상은 그대로 둔다.
+    for _r in skip_held:
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_launch_rounds_exhausted"
+        _msg = "복원 보류 — 기동 0 회차(건너뜀·주입 0) %d회 · 새 대화로 내리지 않음" % (SPAWN_RETRIES + 1)
+        if _r in reclaim_zero:
+            _msg = ("복원 보류 — 빈 좌석 회수 거절(미배달 큐 보존). 창에 남은 글을 확인해 보관하세요. "
+                    "다른 계정이나 폴더가 열려 있다면 원래 계정·폴더에서 기존 대화를 직접 재개하세요.")
+            held_notes[_r] = _msg
+        else:
+            more_notes[_r] = "창에 남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요."
+            _msg += " · " + more_notes[_r]
+        mark_stage(j, _r, "spawn", False, _msg)
+        jevent(j, _r, "spawn", "no_launch_rounds", "건너뜀 상한 — 독약 강등 보류(codex 1R MINOR 6)")
+        log("★B2 ⓓ %s: 건너뜀 상한(%d회) → 새 대화 강등 안 함(복원 보류)" % (_r, SPAWN_RETRIES + 1))
 
     # ── ★Phase 11: 독약 세션 fresh-spawn fallback(§15 · DRILL_LIVE_4 수리) ──
     #    resume(세션핀) 재시도가 소진됐는데도 미스폰인 역할 = 세션이 독약(resume 불가)일 개연. 무한 재시도로
@@ -4025,7 +4601,23 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     # ★(1.1.21 D4) 역할마다 기동하는 길(fresh 강등 루프 · 아래 `for role in need`)의 순서를 여기서 정한다 = master 먼저.
     #   force_fresh 역할은 위에서 빠졌다가 여기서 **뒤에** 붙으므로(master 가 force_fresh 면 끝으로 밀림) 합친 결과를 정렬한다.
     #   이 뒤 거르기(_hold_profile_refused · 빈 좌석 재사용 · 사람 입력 보류)는 순서를 보존한다. resume 회차는 일괄 `cys restore`(Rust D2 가 순서).
+    # ★B2 ⓔ 원래 대화로 온전한 기동이 한 번도 없었던 역할은 새 대화로 내리지 않는다 — 복원 보류 + 사유(사람이 보는 저널·로그).
+    _no_intact = [r for r in need if r in kind_seen and intact_tries.get(r, 0) == 0]
+    for _r in _no_intact:
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "no_intact_resume_attempt"
+        more_notes[_r] = "원래 계정과 폴더를 확인하고 기존 대화를 직접 재개하세요."
+        mark_stage(j, _r, "spawn", False,
+                   "복원 보류 — 원래 대화로 기동 줄이 온전히 들어간 시도 0회(건너뜀·훼손뿐) · 새 대화로 내리지 않음 · " + more_notes[_r])
+        jevent(j, _r, "spawn", "no_intact_attempt",
+               "독약 강등 보류 — 원래 대화 시도가 실제로 0회(B2 ⓔ · 윈 12-17 좌석 13)")
+        log("★B2 ⓔ %s: 원래 대화로 온전한 시도 0회 → 새 대화 강등 안 함(복원 보류)" % _r)
+    need = [r for r in need if r not in _no_intact]
     need = restore_order(need + [r for r in forced_fresh if r not in need and r not in session_lease_held])
+    if not stub:
+        for _r in forced_fresh:
+            if _r in need and _unknown_agent(_r, forced_lines.get(_r, [])):
+                _hold_unknown_agent(_r)
+                need.remove(_r)
 
     def _hold_profile_refused(roles):
         """★dbg-119 ①(master#7a176ca4): Rust `cys restore` 가 계정 프로필 거부(unobserved · seat_profile 검증 실패)로
@@ -4039,12 +4631,45 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 keep.append(_r)
                 continue
             j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = _why
-            mark_stage(j, _r, "spawn", False, "복원 보류(계정 프로필 거부: %s) — 기본 계정 fresh 기동 안 함 · 사람 단계" % _why)
+            more_notes[_r] = "원래 계정 폴더와 접근 권한을 확인하고 원래 프로그램을 직접 실행해 등록하세요."
+            mark_stage(j, _r, "spawn", False, "복원 보류(계정 프로필 거부: %s) — " % _why + more_notes[_r])
             jevent(j, _r, "spawn", "profile_held",
                    "복원 보류 — 계정 프로필 거부(%s) · cys restore 와 같은 규칙으로 기본 계정 fresh 대체 안 함(사람 단계)" % _why)
             log("★dbg-119 ① %s: 계정 프로필 거부(%s) → 복원 보류(fresh 대체 안 함)" % (_r, _why))
         return keep
+    _before_profile = need
     need = _hold_profile_refused(need)
+    _hold_profile_refused(skip_held + _no_intact)  # 계정을 확인 못 해 안 띄운 것이면 그 까닭과 할 일로 바꿔 적는다
+    # --no-resume 은 역할 지정도 임대 판정도 없다. 이번 보류만 보고(옛 저널 제외) 회수→개별 기동으로 간다.
+    #   agent 미상은 넣지 않는다 — `cys restore` 가 그 좌석을 스스로 건너뛰므로 묶음이 추측 기동하지 않는다.
+    _batch_held = (skip_held or _no_intact or session_lease_held or liveness_unknown_roles
+                   or len(need) != len(_before_profile))
+
+    def _hold_other_account(_r, why, where="이 창에서"):
+        j["roles"].setdefault(_r, {"stages": {}})["restore_held"] = "account_not_carried"
+        _cfg = _restore_config_dir(entries[_r])[0]
+        _account = os.path.basename(os.path.normpath(_cfg)) if _cfg else "폴더 확인 필요"
+        _msg = ("복원 보류 — %s 기본 계정으로 띄우지 않았습니다. "
+                "%s 원래 계정(%s)과 폴더를 확인하고 원래 프로그램을 직접 실행해 등록하세요." % (why, where, _account))
+        held_notes[_r] = _msg
+        mark_stage(j, _r, "spawn", False, _msg)
+        if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+            mark_stage(j, _r, "ready", False, _msg)
+        jevent(j, _r, "spawn", "account_held", _msg)
+        log("★%s: %s" % (_r, _msg))
+    if _batch_held and not stub:
+        # 개별 기동(launch-agent)은 저장된 계정 폴더를 받지 못한다 → 기본과 다른 계정의 좌석은 회수·기동하지 않고 보류한다.
+        _other = [r for r in need if _launch_changes_account(entries.get(r) or {})]
+        for _r in _other:
+            _hold_other_account(_r, "다른 좌석 보류 중이라")
+        need = [r for r in need if r not in _other]
+    # 기동하지 않은 보류만 되돌린다. 앞 회차에서 실제로 기동했다면 이후 보류돼도 발주 1회다.
+    for _r in (held_notes.keys() | set(skip_held)) - launched - launch_unknown:
+        _undo_spawn_order(_r)
+    held_notes.update(more_notes)
+    for _r, _msg in more_notes.items():
+        if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+            mark_stage(j, _r, "ready", False, _msg)
     if need and POISON_FRESH_FALLBACK:
         fresh_still = []
         # ★R4-3 빈 좌석 재사용(prod): fresh 대상 역할이 **빈 좌석**(role 보유·exited=false·seat=empty)을 이미
@@ -4054,6 +4679,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         #   소비한다. 회수 안전: 데몬의 수동 회수 판정이 agent_alive·자손 프로세스가 있는 좌석을 거부한다
         #   (watchdog 지연으로 방금 앉은 좌석이 아직 empty 로 읽혀도 파괴되지 않는다).
         seat_adopt = {}
+        _maybe_sat = set()  # 아래 빈 좌석 재사용이 기동 줄을 쳤을 수 있는 역할(거절로 끝난 역할 제외)
         if not stub:
             _lv = live_role_surfaces(socket)
             _empties = {}
@@ -4067,9 +4693,11 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             if _empties:
                 need = _drop_tombstoned(need, "빈 좌석 재사용")
                 _empties = {_r: _v for _r, _v in _empties.items() if _r in need}
-            if _empties:
+            if _empties and not _batch_held:
                 _res = spawn_in_seat_production(socket, include_master=include_master or "master" in _empties,
                                                 cwd=restore_cwd, units=len(need))
+                reclaim_last.update(_res.get("reclaim_refused", ()))  # 앞 회차의 거절도 보존한다
+                _maybe_sat = set(_empties) - set(_res.get("reclaim_refused", ()))
                 jevent(j, "*", "spawn", "in_seat_attempt",
                        "빈 좌석 재사용 시도 %s · %s" % (_empties, json.dumps(_res, ensure_ascii=False)))
                 # 채택 규칙: ⓐ빈 좌석이 점유로 바뀜(재사용) ⓑ시도 전에 없던 좌석이 점유로 떠 있음(cys restore 는
@@ -4094,14 +4722,31 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                                 break
                     if all(_r in seat_adopt for _r in _empties):
                         break
+            # 원래 계정으로 못 앉힌 창 — 닫으면 남은 글이 역할 이름을 따라 기본 계정의 새 창으로 간다. 창과 글을 그대로 둔다.
+            _kept = [_r for _r in _empties if not seat_adopt.get(_r)
+                     and _launch_changes_account(entries.get(_r) or {})]
+            for _r in _kept:
+                _hold_other_account(_r, "창에 남은 글이 있거나 사용 중이라 닫지 않았고," if _r in reclaim_last
+                                    else "원래 계정으로 다시 띄우지 못해 창을 그대로 두었고,")
+                del _empties[_r]
+            need = [r for r in need if r not in _kept]
+            if _empties:
                 # (master#c78fa28f F2) 회수 직전 좌석 사실을 다시 받는다 — 사람이 쓰던 글(초안·붙여넣기·30초 안 입력)이 든 옛 좌석은 닫지 않고
                 #   그 역할의 fresh 강등을 보류한다(새 좌석도 안 세움 · 사유 사건 · spawn 미완 = 사람 단계). 설계 §6-2 「옛 사람 입력줄 바이트 변화 0」 과 같은 가치.
-                _rows_now = {s.get("surface"): s for _v in live_role_surfaces(socket).values() for s in _v}
+                # ★1.1.27(TICKET=cysr-1127-read2-fix-1225): 그 상태를 못 얻으면(`status --json` 실패·12초 넘김) 글이 있는지 모르는 것이다 → 닫지 않고
+                #   같은 보류로 간다. 여기 온 좌석은 방금 `status --json` 의 seat=empty 로 골랐으므로 이 데몬은 그 명령을 안다(옛 데몬이 아니다).
+                _rows_now, _seen_now = _seat_rows_checked(socket)
                 _held_human = {}
                 for _r, _refs in _empties.items():
                     if _r in seat_adopt and seat_adopt[_r][1]:
                         continue  # 그 좌석에 앉았다 — 회수할 빈 좌석 없음
                     for _ref in _refs:
+                        if not _seen_now:
+                            _held_human.setdefault(_r, []).append("%s:status_unavailable" % _ref)
+                            jevent(j, _r, "spawn", "empty_seat_reap_held_status_unavailable",
+                                   "빈 좌석 %s 의 지금 상태를 못 얻음(status --json) → 닫지 않음 · fresh 강등 이번 회차 보류" % _ref)
+                            log("★F2 %s: 빈 좌석 %s 의 지금 상태를 못 얻음 → 회수·fresh 강등 보류" % (_r, _ref))
+                            continue
                         _why = seat_human_input_hold(_rows_now.get(_ref))
                         if _why:
                             _held_human.setdefault(_r, []).append("%s:%s" % (_ref, _why))
@@ -4118,7 +4763,7 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                             jevent(j, _r, "spawn", "empty_seat_reap_held_human_input",
                                    "빈 좌석 %s 조건부 회수를 데몬이 거절(%s) → 닫지 않음 · fresh 강등 이번 회차 보류"
                                    % (_ref, ((getattr(_rr, "stderr", "") or "").strip()[-160:])))
-                            log("★F2 %s: 빈 좌석 %s 조건부 회수 거절(그 사이 사람 입력) → 보류" % (_r, _ref))
+                            log("★F2 %s: 빈 좌석 %s 조건부 회수 거절 → 보류" % (_r, _ref))
                             continue
                         jevent(j, _r, "spawn", "empty_seat_reaped" if getattr(_rr, "returncode", 1) == 0
                                else "empty_seat_reap_failed",
@@ -4127,9 +4772,28 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     if _r in seat_adopt:
                         continue  # 다른 좌석에 이미 떴다(채택) — 보류할 것 없음
                     rr = j["roles"].setdefault(_r, {"stages": {}})
-                    rr["fresh_held"] = "human_input"
+                    if _seen_now:
+                        rr["fresh_held"] = rr["restore_held"] = "human_input"
+                        held_notes[_r] = "복원 보류 — 창에 쓰던 글이 있어 그대로 두었습니다. 글이 있으면 옮겨 적고 지운 뒤 다시 복원하세요."
+                        _head = "옛 좌석에 사람이 쓰던 글"
+                        if all(":recent_human_input(" in w for w in _whys):
+                            rr["restore_held"] = "recent_human_input"
+                            _head = "방금 입력한 창"
+                            held_notes[_r] = "복원 보류 — 방금 입력한 창이라 그대로 두었습니다. 마지막 입력에서 30초 뒤 다시 복원하세요."
+                        elif not any(":human_draft(" in w or w.endswith(":paste_open") for w in _whys):
+                            rr["restore_held"] = "close_refused"
+                            _head = "창을 닫지 못함"
+                            held_notes[_r] = "복원 보류 — 창을 닫지 못했습니다. 쓰던 글이 있는지 확인하고 보관한 뒤 다시 복원하세요."
+                    else:
+                        rr["fresh_held"] = rr["restore_held"] = "seat_state_unknown"
+                        held_notes[_r] = "복원 보류 — 창 상태를 확인하지 못해 그대로 두었습니다. 쓰던 글이 있는지 보고, 있으면 옮겨 적은 뒤 다시 복원하세요."
+                        _head = "옛 좌석의 지금 상태를 못 얻음"
+                    if _r not in launched | launch_unknown | _maybe_sat:
+                        _undo_spawn_order(_r)  # 이번 회차에 기동 줄을 치지 않았다 — 재스폰 상한을 쓰지 않는다
                     mark_stage(j, _r, "spawn", False,
-                               "fresh 강등 보류 — 옛 좌석에 사람이 쓰던 글(%s) · 닫지 않음 · 사람 단계" % ", ".join(_whys))
+                               "fresh 강등 보류 — %s(%s) · 닫지 않음 · 사람 단계" % (_head, ", ".join(_whys)))
+                    if stage_done(j, _r, "ready"):  # 같은 세대의 앞선 응답이 이번 보류를 가리지 않게 한다.
+                        mark_stage(j, _r, "ready", False, held_notes[_r])
                 need = [r for r in need if r not in _held_human or r in seat_adopt]
         for role in need:
             if not _drop_tombstoned([role], "fresh 강등"):
@@ -4143,6 +4807,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 ref = seat_adopt[role][0]
                 msg = ("★R4-3 좌석 내 재연결(cys restore --no-resume · %s) → %s"
                        % ("빈 좌석 재사용" if seat_adopt[role][1] else "cys restore 가 연 좌석 채택", ref))
+            elif _launch_changes_account(entries.get(role) or {}):
+                # 앉힐 빈 창이 없다. `cys restore --no-resume` 은 역할을 못 가려 다른 좌석까지 새 대화로 열고,
+                #   같은 역할의 줄이 두 계정이면 둘째 계정으로도 연다 → 여기서 부르지 않고 바로 보류한다.
+                _hold_other_account(role, "원래 계정으로 저절로 띄울 길이 없고,", where="새 창에서")
+                if role not in launched and role not in launch_unknown:
+                    _undo_spawn_order(role)
+                continue
             else:
                 agent = entries.get(role, {}).get("agent", "claude")
                 # ★P2(1R#2 개정): 저장 cwd 가 **홈(=말해 주지 않은 값)이면 master 기준값이
@@ -4152,6 +4823,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 # ★좌석별 폴더(TICKET=cys-seat-folders · 2026-09-15): master 기준값으로 뜨게 된 자식은
                 #   그 아래 자기 좌석 폴더로 옮긴다(판정·준비 = seat_fresh_cwd · 시험 핀).
                 fresh_cwd = seat_fresh_cwd(role, fresh_cwd, master_cwd, log_fn=log)
+                before, known = _live_role_surfaces_checked(socket)
+                prior = {s.get("surface") for seats in before.values() for s in seats}
+                prior.update(_before.get(role, ()))  # 직전 조회가 빈 목록으로 돌아와도 옛 창은 빼 둔다.
                 fresh_at = time.time()
                 res = spawn_fresh_production(socket, role, agent, cwd=fresh_cwd)
                 if res.get("rc") == AGY_POLICY_RC:   # ★agy 좌석 문 — 오라클이 못 가른 정책 좌석(codex 1R major): 실패 아님
@@ -4159,11 +4833,32 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     continue
                 time.sleep(SPAWN_SETTLE)
                 alive = [s for s in live_role_surfaces(socket).get(role, []) if not s["exited"]]
+                expected = res.get("surface")
+                if res.get("closed"):  # 번호 미수신과 다르다. 그 사이 생긴 다른 창도 고르지 않는다.
+                    alive = []
+                    for stage in STAGES:
+                        mark_stage(j, role, stage, False, res["out"])
+                    j["roles"][role].pop("surface", None)
+                    j["roles"][role]["outcome"] = "failed"
+                elif expected:
+                    alive = [s for s in alive if s["surface"] == expected]
+                elif res.get("rc") or "surface" in res:  # launch-agent 결과에는 번호를 못 받아도 surface 칸이 있다.
+                    alive = [s for s in alive if known and s["surface"] not in prior]
                 ref = alive[0]["surface"] if alive else None
                 msg = "cys launch-agent(fresh·rc=%s) → %s" % (res["rc"], ref or res["out"])
-                if ref:
-                    msg += " · " + fresh_awaken(socket, role, ref, fresh_cwd, fresh_at,
-                                                alive[0].get("pid"), log_fn=log)
+                note = fresh_awaken(socket, role, ref, fresh_cwd, fresh_at, alive[0].get("pid"),
+                                    log_fn=log, check_seat=bool(expected)) if ref else None
+                if note is None and (expected or stage_done(j, role, "ready")):
+                    why = "%s 새 창(%s)을 확인하지 못해 입력을 멈췄습니다. 창을 확인하고 다시 복원해 주세요." % (role, expected or "번호 미상")
+                    for stage in STAGES:
+                        mark_stage(j, role, stage, False, why)
+                    j["roles"][role].pop("surface", None)
+                    j["roles"][role]["outcome"] = "failed"
+                    jevent(j, role, "spawn", "seat_changed", why)
+                    _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=why)
+                    continue
+                if note:
+                    msg += " · " + note
             if ref:
                 role_surface[role] = ref
                 rr = j["roles"].setdefault(role, {"stages": {}})
@@ -4174,10 +4869,14 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 rr["surface"] = ref
                 rr["expected_sid"] = exp            # 원 세션핀(독약) 보존 기록 — verify 에서 '보존 실패'로 정직 대조
                 rr["fresh_fallback"] = True          # ★정직: resumed→fresh 강등(세션 보존 포기·의도적 전환)
-                rr.pop("force_fresh", None)          # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
+                _clear_force(rr)                    # ★A3: fresh 경로를 탔다 — 다음 verify 가 다시 잰다
+                if rr.get("restore_held") in ("agent_unknown", "human_input", "recent_human_input", "close_refused", "seat_state_unknown"):
+                    rr.pop("restore_held")
                 rr.pop("fresh_held", None)          # (master#26ff3e1f ②) 부활했다 — 지난 회차 보류 표식을 지운다
                 # ★F-1(0.14.31): 세션 부재 예상과 독약 강등을 구분한다.
                 rr["fresh_reason"] = "poison"
+                if isinstance(exp, str) and exp.strip() and fresh_pre.get(role, ("",))[0] != "no_session_file":
+                    fresh_started.add(role)
                 if role in miss_why:
                     rr["poison_why"] = miss_why[role][:600]  # ★(1.1.18 · cysr-1118u-debug) 강등 까닭(마지막 부활 미달 사유 · 관측 전용)
                 else:
@@ -4353,7 +5052,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                               "(세션핀은 재기동을 넘어 남는다 · verified 오판 금지) → fresh 재기동 경로"
                               % (surface, _agent, outcome))
                     outcome = "unverified"
-                    j["roles"][role]["force_fresh"] = True
+                    # 기대한 대화와 방금 죽은 대화의 크기 — 새 대화로 띄운 것이 죽으면 명부가 그 번호로 바뀔 수 있다.
+                    j["roles"][role].update(force_fresh=True, force_fresh_at=time.time(), force_fresh_seen={
+                        s: _session_size(dict(entries.get(role, {}), session_id=s)) for s in (exp, obs) if s})
                     mark_stage(j, role, "spawn", False, reason)
             j["roles"][role]["outcome"] = outcome
             j["roles"][role]["verify_reason"] = reason
@@ -4429,9 +5130,31 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     honesty = ("★M9: phoenix_restore 값만 신뢰하라. UNVERIFIED/FAILED 는 정상 완료가 아니다 "
                "(자기채점 금지·무출력을 정상으로 해석 금지). 세션 대조가 일치할 때만 VERIFIED. "
                "★완결성: COMPLETE 는 roster 전원이 실 ready_marker 로 응답 가능함을 뜻한다.")
+    _held = []
     if completeness == "INCOMPLETE":
-        honesty += (" ★INCOMPLETE — 재시도 소진 후에도 미부활 역할=%s. 침묵 성공 금지: "
-                    "이 역할들은 실제로 부활하지 않았다(escalation 필요·master/사람 개입)." % incomplete_roles)
+        # ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 3) 문구만 가른다 — 판정(completeness·incomplete_roles)은 그대로.
+        _alive_incomplete = {r for r in incomplete_roles
+                             if (j["roles"].get(r, {}).get("surface") or "") in alive_refs}
+        honesty += incomplete_honesty(incomplete_roles, _alive_incomplete)
+        _notes = []
+        for _r in incomplete_roles:
+            if _r in held_notes:
+                _ref = reclaim_zero.get(_r) or next((s.get("surface") for s in live_end.get(_r, []) if not s["exited"]), "")
+                _notes.append("%s 창%s — %s" % (_r, " (%s)" % _ref if _ref else "", held_notes[_r]))
+                _seat = re.fullmatch(r"surface:([0-9]{1,20})", str(_ref))
+                _held.append((_r, int(_seat[1]) if _seat else None, j["roles"][_r].get("restore_held", "").split(":", 1)[0]))
+        if _notes:
+            _summary = " · ".join(_notes)
+            honesty += " " + _summary
+            _emit_evt("run.failed", spool=True, agent="phoenix", task="좌석 복원", summary=_summary)
+    if os.environ.get("PHOENIX_NOTICE_RUN"):  # 빈 목록도 이번 회차가 끝까지 돈 표시(NOOP 포함)
+        j["feed_held"] = (os.environ["PHOENIX_NOTICE_RUN"], _held)
+        # 명시한 null 만 생존 미상이다. 이 칸이 없는 옛 데몬에서는 안내를 영영 붙들지 않는다.
+        j["feed_unknown"] = any("agent_alive" in s and s["agent_alive"] is None
+                                for r in liveness_unknown_roles for s in live.get(r, []) if not s["exited"])
+        try:
+            _atomic_write_json(journal_path(socket, ticket), j)  # 복원 잠금 안 — 윈도우의 잠깐 거절은 되풀이
+        except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if liveness_unknown_roles:
         honesty += (" ★생존 확인 불가=%s: ps 축이 없고(Windows 등) 데몬도 에이전트를 관측하지 못해 살았는지 죽었는지 "
                     "모른다 — 자동 부활을 보류했다(맹목 재스폰 0). 살아 있다는 뜻이 아니다(사람 확인 필요)."
@@ -4451,6 +5174,15 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     "아니라 의도 삭제이므로 완결성·판정 집계에서 뺐다(재편입 = untomb)." % _mid_tomb)
     # ★F-1(0.14.31): fresh 역할별 사유 공개 — 독약 강등과 보존 대상 부재를 따로 설명한다.
     poison_roles = fresh_fallback_roles
+    if not stub and (switched := [r for r in fresh_roles if r in fresh_started]):  # 강등해 띄운 창 + 채택했는데 새 대화였던 창
+        _emit_evt("run.failed", spool=True, agent="phoenix", task="이전 대화 이어받기",
+                  summary="%s 창은 이전 대화를 잇지 못해 새 대화로 시작했습니다." % ", ".join(switched))
+        if os.environ.get("PHOENIX_NOTICE_RUN"):
+            rows = [(r, int(m[1])) for r in switched if (m := re.fullmatch(r"surface:([0-9]{1,20})", str(role_surface[r])))]
+            j["feed_fresh"] = (os.environ["PHOENIX_NOTICE_RUN"], rows)
+            try:
+                _atomic_write_json(journal_path(socket, ticket), j)  # 잠깐 막히면 되풀이 — 빠지면 대화가 사라진 줄 안다
+            except OSError as exc: log("복원 안내 기록 실패: %s" % exc)
     if poison_roles:
         honesty += (" ★fresh 강등 역할=%s: 원 세션이 독약(resume 불가)이라 무 resume 로 새 세션을 기동하고 "
                     "디렉티브/원장을 재주입했다(세션 보존 실패를 정직히 밝힘 — roster 는 부활 완료). "
@@ -4578,14 +5310,21 @@ def cmd_tombstone(args):
     name = args.role
     if is_dept:
         # 부서(dept)는 phoenix 소유 dept_roster.json 이 진실(데몬 topology 무관) — 기존 파일 경로 유지.
-        roster, tombstones = load_dept_roster(socket)
-        path = dept_roster_path(socket)
-        if args.remove:
-            tombstones.discard(name); action = "폐역 해제(재편입 가능)"
-        else:
-            # ★codex W2 BLOCKING(dept): 엔트리 보존(pop 금지) — 배제는 소비 시점 tombstones 대조. untomb 즉시 부활.
-            tombstones.add(name); action = "폐역(보호집합에서 제외 — 엔트리 보존·untomb 시 부활)"
-        _atomic_write_json(path, {"roster": roster, "tombstones": sorted(tombstones), "updated_at": _now()})
+        # ★1124 fix2 F2: 관측·영속(observe_and_persist_depts)과 같은 dept.lock 안에서 다시 읽고 쓴다 — 종전은 잠금 없는
+        #   RMW 라, 잠금을 쥔 관측 쪽의 윈 되풀이가 늦게 성공하면 이 묘비를 지워 닫은 부서가 되살아날 수 있었다.
+        _dlock = _acquire_roster_lock(socket, "dept")
+        try:
+            roster, tombstones = load_dept_roster(socket)
+            path = dept_roster_path(socket)
+            if args.remove:
+                tombstones.discard(name); action = "폐역 해제(재편입 가능)"
+            else:
+                # ★codex W2 BLOCKING(dept): 엔트리 보존(pop 금지) — 배제는 소비 시점 tombstones 대조. untomb 즉시 부활.
+                tombstones.add(name); action = "폐역(보호집합에서 제외 — 엔트리 보존·untomb 시 부활)"
+            _atomic_write_json(path, {"roster": roster, "tombstones": sorted(tombstones), "updated_at": _now()},
+                               retry=_roster_lock_held(_dlock))
+        finally:
+            _release_lease(_dlock)
         out = {"tombstone": name, "kind": "dept", "action": action, "via": "dept_roster",
                "tombstones": sorted(tombstones),
                "remaining": sorted(r for r in roster.keys() if r not in tombstones)}
@@ -4599,6 +5338,14 @@ def cmd_tombstone(args):
         action = ("폐역 해제(RPC·데몬 topology)" if args.remove else "폐역(RPC·데몬 topology 묘비)")
         out = {"tombstone": name, "kind": "role", "action": action, "via": "daemon-rpc",
                "rpc_out": (getattr(r, "stdout", "") or "").strip()[:200]}
+    elif _cys_refusal(r) or not _cys_unreachable(r):
+        # ★1.1.24(F2) 데몬이 답하고 거부(tombstone_denied 등)했거나 미도달이 아닌 실패 = 저널에 적지 않고 rc≠0.
+        #   「데몬 미도달」 일 때만 저널 폴백 — 거부를 미도달로 읽으면 다음 관측이 바깥 신분으로 다시 심어 관문을 우회한다.
+        code = _cys_refusal(r) or "rpc_failed"
+        out = {"tombstone": name, "kind": "role", "action": "거부(데몬 답)", "via": "daemon-refused", "code": code,
+               "rpc_err": ((getattr(r, "stderr", "") or "") + (getattr(r, "stdout", "") or "")).strip()[:300]}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        sys.exit(3)
     else:
         _append_tombstone_intent(socket, name, args.remove)
         action = ("폐역 해제(intent 저널·데몬 down)" if args.remove else "폐역(intent 저널·데몬 down)")
@@ -4665,7 +5412,7 @@ def _read_worker_todo():
     글롭 집계로 교체 — 다중 워커 환경에서 잘못된/일부 todo 만 읽는 결함 봉합."""
     rdir = os.path.join(os.environ.get("CYS_PACK_DIR", os.path.join(HOME, ".cys", "pack")),
                         "round")
-    files = sorted(glob.glob(os.path.join(rdir, "WORKER*_TODO.md")))
+    files = sorted(glob.glob(os.path.join(glob.escape(rdir), "WORKER*_TODO.md")))
     if not files:
         return {"path": os.path.join(rdir, "WORKER*_TODO.md"), "exists": False}
     open_items = done_items = 0

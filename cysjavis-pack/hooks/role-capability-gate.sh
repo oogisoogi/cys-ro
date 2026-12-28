@@ -2357,6 +2357,10 @@ def bash_write_reason(command, _depth=0):
                 cmd_pos = False
                 i += 1
                 continue
+            if base == "sed" and sed_is_print_only(tokens, i):
+                cmd_pos = False
+                i += 1
+                continue
             if base in WRITE_SHELL_CMDS or base in WRITE_SHELL_INSTALLERS:
                 return True, "write-shell 명령 `%s`" % base
             if base == "git":
@@ -2387,6 +2391,24 @@ def bash_write_reason(command, _depth=0):
             cmd_pos = False
         i += 1
     return False, None
+
+
+# `sed` 의 읽기 꼴(sweep-pack B2) = 세그먼트 첫머리의 `sed -n '<줄>[,<줄>]p[;…]' [파일…]` 하나뿐. 줄 번호와 p 말고는
+#   무엇이든(다른 옵션 · 변수 · 파일 이름 자리의 `-…`) 종전대로 거부한다 — 스크립트의 쓰기 명령을 가려내지 않고 읽기만 센다.
+SED_PRINT_RE = re.compile(r"\d+(,\d+)?p(;\d+(,\d+)?p)*")
+
+
+def sed_is_print_only(tokens, i):
+    if i and not is_separator(tokens[i - 1]):
+        return False                      # xargs·find -exec 뒤 = 붙는 인자를 볼 수 없다
+    args = []
+    for t in tokens[i + 1:]:
+        if is_separator(t):
+            break
+        if not _is_redirect_op(t):        # 리다이렉트 자체는 본 순회가 따로 판정한다
+            args.append(_txt(t))
+    return (len(args) >= 2 and args[0] == "-n" and SED_PRINT_RE.fullmatch(args[1]) is not None
+            and all(a[:1] not in ("", "-", "*", "?", "[", "{") and "$" not in a and "`" not in a for a in args[2:]))
 
 
 def bash_has_write(command):
@@ -3701,6 +3723,17 @@ def self_test():
         ("reviewer-codex", "Bash", {"command": "echo hi > /Users/x/dev/repo/f.txt"}),
         ("reviewer-codex", "Bash", {"command": "git commit -m x"}),
         ("reviewer-codex", "Bash", {"command": "sed -i s/a/b/ /x/f"}),
+        # sweep-pack B2: 줄 번호로 찍어 보는 꼴만 읽기다 — 아래는 모양이 비슷해도 쓰거나 쓸 수 있는 것.
+        ("reviewer-codex", "Bash", {"command": "sed -n -i '1,5p' /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5p' -i /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5p' --in-place /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5w /x/g' /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5p;w /x/g' /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "p='w /x/g'; sed -n \"1,$p\" /x/f"}),
+        ("reviewer-codex", "Bash", {"command": "F='-i /x/f'; sed -n 1p $F"}),
+        ("reviewer-codex", "Bash", {"command": "echo -i /x/f | xargs sed -n 1p"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5p' /x/f > /x/g"}),
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,5p' /x/f; rm /x/f"}),
         ("reviewer-codex", "Bash", {"command": "npm install"}),
         ("reviewer-codex", "Bash", {"command": "cd x && cp a b"}),
         ("reviewer-codex", "Bash", {"command": "git 'push"}),  # 따옴표불일치 fail-closed
@@ -3757,6 +3790,10 @@ def self_test():
         # ★종전 픽스처 `("cso","Bash",{"command":"npm install"})` 는 이 WP 의 **목적 그 자체**
         #   (CSO full-trust 폐기)로 allow 에서 빠졌다 — 아래 CSO 배터리가 그 자리를 대신한다.
         ("master", "Bash", {"command": "npm install"}),
+        # sweep-pack B2(2026-12-24): 검토 좌석이 파일 일부를 읽는 가장 흔한 명령이 「산출물 수정」 으로 막혔다.
+        ("reviewer-codex", "Bash", {"command": "sed -n '1,80p' /x/a.rs"}),
+        ("reviewer-gemini", "Bash", {"command": "cd /x && sed -n '10p;20,30p' a.rs b.rs 2>/dev/null"}),
+        ("reviewer", "Bash", {"command": "git show HEAD:a.rs | sed -n 1,40p"}),
         ("", "Edit", {"file_path": "/x/a.rs"}),
         ("-", "Bash", {"command": "rm x"}),
         ("reviewer-codex", "Bash", {"command": "grep -rn foo ."}),

@@ -6,7 +6,7 @@
 ## 원칙
 
 1. **어떤 방법도 미리 제외하지 않는다** — 되는지는 시도해봐야 안다
-2. **의존성이 없으면 설치하고 시도한다** — 미설치를 이유로 건너뛰지 않는다
+2. **의존성을 스스로 깔지 않는다** — 없으면 그 단계만 건너뛰고, 무엇이 없어 건너뛰었는지 결과에 적는다
 3. **Phase 간 전환은 신호 기반** — 실패 유형에 따라 에스컬레이션
 4. **결과 채택 기준**: 정확성/신뢰도 > 신선도 > 완전성 > 구조화 > 비용
 
@@ -67,11 +67,12 @@ Phase 1 → Phase 2 전환 조건:
 
 **조건**: Phase 1에서 WAF/봇 차단 신호 감지
 
-**의존성 확보**:
+**의존성 확인** (스스로 깔지 않는다):
 ```bash
-python3 -c "import curl_cffi" 2>/dev/null || pip install -U "curl_cffi>=0.15.0" -q
+python3 -c "import curl_cffi"                             # 확인
+python3 -m pip install --user -U "curl_cffi>=0.15.0"   # 사용자가 설치를 원할 때만 · 가상환경이면 --user 를 뺀다
 ```
-설치 실패 시 → 즉시 Phase 3으로.
+없으면 → 없다고 결과에 적고 즉시 Phase 3으로.
 
 **다중 타겟 순차 시도**: safari → chrome → firefox
 
@@ -142,7 +143,7 @@ browser_evaluate → () => document.body.innerText  (Light Mode — 먼저)
 | 패턴 | 감지 방법 | 처리 |
 |------|----------|------|
 | X SPA 셸 (247KB) | 200 OK + `Sign in to X` 또는 `hasResults: false` | 실패 — WebSearch+oEmbed 폴백 |
-| CAPTCHA 페이지 | 200 OK + `captcha\|recaptcha\|hcaptcha\|cf-turnstile` | 실패 — 다음 Phase |
+| CAPTCHA 페이지 | 200 OK + `captcha\|recaptcha\|hcaptcha\|cf-turnstile` + 읽을 본문이 거의 없음(본문이 온전하면 설정 스크립트·댓글 칸의 글자일 뿐 — 성공) | 실패 — 다음 Phase |
 | 소프트 페이월 | 200 OK + `member-only\|subscribe to read\|구독하세요` | 부분 성공 — 메타만 채택 |
 | DDG 소프트 리밋 | 202 Accepted + body 15KB 미만 | 실패 — 다른 엔진 폴백 |
 | 빈 JSON | 200 OK + `hasResults.*false\|"entries":\s*\[\]` | 실패 — 다른 방법 시도 |

@@ -330,6 +330,61 @@ class P2_C58Guidance(unittest.TestCase):
         self.assertEqual(len(r), 1, r)
         return p, r[0]
 
+    def _upgrade_skips(self):
+        """데몬이 판을 올린 뒤 뒤에서 돌리는 점검의 빼는 목록 — Rust 원문에서 읽는다."""
+        import re
+        rs = os.path.join(BIN, "..", "..", "src", "bin", "cysd", "upgrade_check.rs")
+        if not os.path.isfile(rs):
+            self.skipTest("데몬 소스가 있어야 뒤 점검의 인자를 대조할 수 있다")
+        return re.findall(r'"([^"]+)"', re.search(r"const SKIPS: \[&str; \d+\] = \[(.*?)\];", _read(rs).decode(), re.S)[1])
+
+    def test_upgrade_check_keeps_declined_trust(self):
+        from unittest.mock import patch
+        if not _exchange_supported():
+            self.skipTest("원자 교환이 있어야 C58 쓰기를 대조할 수 있다")
+        skips = self._upgrade_skips()
+        cfg = os.path.join(self.cfg_dir, ".claude.json")
+        before = json.dumps({"projects": {self.key: {"hasTrustDialogAccepted": False}}}).encode()
+
+        def only_c58(p):  # 전체 --fix 는 외부 도구도 건드린다. 인자 해석과 C58 의 쓰기는 실물.
+            p.c58_trust_harden()
+            return p.results
+
+        def run(ids):
+            _write(cfg, before)
+            argv = [pf.__file__, "--fix"] + [arg for cid in ids for arg in ("--skip", cid)]
+            with patch.object(sys, "argv", argv), patch.object(pf.Preflight, "run", only_c58), \
+                    patch.object(pf, "claude_procs_for_config", STUB_ZERO), patch.object(pf, "_counsel_emit"):
+                self.assertEqual(pf.main(), 0)
+            return _read(cfg)
+
+        control = run([s for s in skips if s != "C58.trust-harden"])
+        self.assertIs(json.loads(control)["projects"][self.key]["hasTrustDialogAccepted"], True)
+        self.assertEqual(run(skips), before)
+
+    @unittest.skipIf(os.name == "nt", "C11b 는 윈도우에서 돌지 않는다")
+    def test_upgrade_check_keeps_the_users_own_cys_dept_link(self):
+        from unittest.mock import patch
+        skips = self._upgrade_skips()
+        mine, link = os.path.join(self.tmp, "my-cys-dept"), os.path.join(self.home, ".local", "bin", "cys-dept")
+        theirs = os.path.join(self.pack, "bin", "cys-dept")
+        for d in (os.path.dirname(link), os.path.dirname(theirs)):
+            os.makedirs(d, exist_ok=True)
+        for f in (mine, theirs):
+            _write(f, b"#!/bin/sh\n")
+        os.symlink(mine, link)
+
+        def run(ids):
+            argv = [pf.__file__, "--fix"] + [arg for cid in ids for arg in ("--skip", cid)]
+            # which 를 막는다: 이 검사는 PATH 에서 찾은 진짜 cys-dept 연결까지 지운다.
+            with patch.object(sys, "argv", argv), patch.object(pf.shutil, "which", return_value=None), \
+                    patch.object(pf.Preflight, "run", lambda p: (p.c11b_cys_dept_path(), p.results)[1]), patch.object(pf, "_counsel_emit"):
+                pf.main()
+            return os.readlink(link)
+
+        self.assertEqual(run(skips), mine)
+        self.assertEqual(run([s for s in skips if s != "C11b.cys-dept-path"]), theirs, "대조: 안 빼면 다시 놓는다")
+
     def test_conflict_copy_is_reported(self):
         _p, before = self._c58()
         self.assertEqual(before["status"], "PASS", before)

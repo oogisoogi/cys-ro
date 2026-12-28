@@ -682,6 +682,13 @@ impl Screen {
         self.resets
     }
 
+    /// cys 패치(1.1.24 · cysr-1124-win-resume · codex 1R MAJOR 1): **보이는 격자**(대체 화면이면 대체 격자) 0행의 논리 줄이 스크롤백
+    /// 마지막 행에서 접혀 이어지는가 — `Grid::line_continues_from_scrollback`.
+    #[must_use]
+    pub fn line_continues_from_scrollback(&self) -> Option<bool> {
+        self.grid().line_continues_from_scrollback()
+    }
+
     /// cys 패치(1.1.16 · cysr-1116-s2): 주 화면 격자의 (세대, 스크롤백으로 밀려난 물리 행 누적 수) — 대체 화면에 있어도 주 격자 값.
     #[must_use]
     pub fn scroll_cursor(&self) -> (u64, u64) {

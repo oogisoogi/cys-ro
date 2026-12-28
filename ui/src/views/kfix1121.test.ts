@@ -28,7 +28,7 @@ function harness(o: { approvals?: number[]; working?: boolean; outcomes?: string
   const gates: Array<() => void> = [];
   const st = { approvals: o.approvals ?? [], working: o.working ?? false, sid: 5, file: [] as Array<Record<string, unknown>> };
   const stamp = () => `1795:${seq}`;
-  const row = () => ({ surface_id: st.sid, role: "master", exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: st.working, human_input_stamp: stamp() });
+  const row = () => ({ surface_id: st.sid, role: "master", exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: st.working, human_input_stamp: stamp(), registered_session_id: "s-k" });
   const deps: Deps = {
     agedAutoSend: o.agedAutoSend, // (1.1.21 B안) 생략 = 끔
     invoke: async (cmd, args) => {

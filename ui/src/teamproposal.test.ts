@@ -95,7 +95,10 @@ describe("buildTeamConfirm — 확인 창 문구(오너가 본 내용 = 만들�
 
 describe("teamCreateErrorText — 생성 실패 사유(무음 실패 금지)", () => {
   test("상한(8)·형식(2)·계정(5)·그 외", () => {
-    expect(teamCreateErrorText("dept-create:8:[cys-dept] allocate 거부")).toContain("8");
+    const busy = teamCreateErrorText("dept-create:8:[cys-dept] allocate 거부");
+    expect(busy).toContain("메모리");
+    expect(busy).toContain("allocate 거부");
+    expect(busy).not.toContain("상한"); // 팀 수 상한은 없앴다(자원 게이트만)
     expect(teamCreateErrorText("dept-create:2:bad")).toContain("형식");
     expect(teamCreateErrorText("dept-create:5:acct")).toContain("로그인 폴더");
     expect(teamCreateErrorText("some other error")).toContain("some other error");

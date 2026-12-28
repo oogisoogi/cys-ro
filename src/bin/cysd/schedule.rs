@@ -6,7 +6,7 @@ use crate::state::{now_epoch, state_dir, Daemon, HideConsole};
 use chrono::{Datelike, Local, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ const TICK_SECS: u64 = 30;
 /// ★(0.14.31 · WP-3 B) `via_queue` 잡의 enqueue 경로 태그(`QueueEntry::origin`) — 관통 추적용.
 /// alert 라우팅의 `"alert"` 와 **다른 값**이다: 같은 큐에 들어가도 출처가 다르다(스케줄 발화 ↔
 /// 데몬 경보). 배달 규칙은 origin 을 보지 않으므로 동작 차이는 없고 관측만 갈린다.
-const SCHEDULE_QUEUE_ORIGIN: &str = "schedule";
+pub(crate) const SCHEDULE_QUEUE_ORIGIN: &str = "schedule";
 /// ★(0.14.31 · 리뷰 R1 · codex blocking) 큐 경유가 **계약**인 push 의 action 이름.
 /// 구 데몬(`fire()` 의 match 가 push·command 뿐)은 이 action 을 `unknown action` 으로 거절한다 —
 /// 즉 데몬을 되돌려도 이 잡은 **주입되지 않는다**(게이트 없이 발화하느니 발화하지 않는 쪽).
@@ -602,38 +602,16 @@ fn canonicalize_schedule_file(path: &std::path::Path, root: &mut serde_json::Val
     true
 }
 
-/// schedule.json 원자 치환(tmp+rename) — 핫리로드 torn read 회피. 반환: 성공했는가.
+/// schedule.json 원자 치환 — 핫리로드 torn read 회피. 반환: 성공했는가.
 ///
-/// ★(성찰 A11) tmp 이름은 **pid + nonce** 다. 종전의 고정 `schedule.json.tmp` 는 데몬의 세
-/// writer(`ensure_builtin_jobs` · 틱 핫리로드 정규화 · `remove_job_from_file`)와 CLI
-/// (`cys schedule add/rm`)가 **같은 이름**을 나눠 써, A 의 `rename` 이 B 가 반쯤 쓴 파일을
-/// `schedule.json` 자리에 놓을 수 있었다(부분 JSON → 손상 격리 → 빈 스케줄 → 전 builtin 침묵).
-/// 이름 분리는 torn 파일을 막고, **쓰기 순서**는 [`ScheduleFileLock`] 이 직렬화한다.
+/// ★(성찰 A11) 임시 이름은 **쓰기마다 다르다**(`write_atomic` 의 `tmp_path_for`). 종전의 고정 `schedule.json.tmp` 는 데몬의 세
+/// writer(`ensure_builtin_jobs` · 틱 핫리로드 정규화 · `remove_job_from_file`)와 CLI(`cys schedule add/rm`)가 **같은 이름**을
+/// 나눠 써, A 의 `rename` 이 B 가 반쯤 쓴 파일을 `schedule.json` 자리에 놓을 수 있었다(부분 JSON → 손상 격리 → 빈 스케줄).
+/// **쓰기 순서**는 [`ScheduleFileLock`] 이 직렬화한다.
+/// ★1.1.27(TICKET=cysr-1127-schedule-write-1225): 본문을 디스크에 끝까지 내려쓴 **뒤에** 이름을 바꾼다 — 종전엔 내려쓰기가 없어 전기가
+/// 나가면 이름만 남고 본문이 반쪽일 수 있었다(사용자의 잡이 든 파일).
 fn write_schedule_atomic(path: &std::path::Path, root: &serde_json::Value) -> bool {
-    let Ok(body) = serde_json::to_string_pretty(root) else {
-        return false;
-    };
-    let tmp = schedule_tmp_path(path);
-    if std::fs::write(&tmp, body).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
-}
-
-/// writer 별로 다른 임시 파일 — `schedule.json.<pid>.<nonce>.tmp`(같은 디렉터리 = 같은 볼륨 → rename 원자).
-fn schedule_tmp_path(path: &std::path::Path) -> PathBuf {
-    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "schedule.json".into());
-    path.with_file_name(format!("{name}.{}.{n}.tmp", std::process::id()))
+    serde_json::to_string_pretty(root).is_ok_and(|body| cys::pack::write_atomic(path, body.as_bytes()).is_ok())
 }
 
 /// ★(성찰 A11) **schedule.json writer 잠금** — 디렉터리 잠금(`schedule.json.lock` 을 `create_dir`).
@@ -646,8 +624,8 @@ fn schedule_tmp_path(path: &std::path::Path) -> PathBuf {
 ///
 /// 같은 프로토콜을 CLI(`cys.rs` 의 `schedule add/rm` 저장 — cli-boot C10)가 쓴다: 잠금 =
 /// `<schedule.json>.lock` 디렉터리 · 획득 = `create_dir` · 대기 ≤ [`SCHEDULE_LOCK_WAIT_MS`](10ms 간격) ·
-/// mtime [`SCHEDULE_LOCK_STALE_SECS`] 초과 잠금은 깨도 된다 · tmp = `<schedule.json>.<pid>.<nonce>.tmp`
-/// + rename · 해제 = `remove_dir`.
+/// mtime [`SCHEDULE_LOCK_STALE_SECS`] 초과 잠금은 깨도 된다 · 쓰기 = 쓰기마다 다른 임시 이름에
+/// 끝까지 내려쓴 뒤 rename · 해제 = `remove_dir`.
 ///
 /// ★(통합 2026-09-10) 두 레인(A11 데몬 · C10 CLI)이 이 잠금을 **각자** 착지시켰고 값이 갈려
 /// 있었다(데몬 2,000ms/30s · CLI 3,000ms/60s). 부패 문턱이 갈리면 상호 배제가 무너진다 —
@@ -690,13 +668,15 @@ impl ScheduleFileLock {
     /// 대기·부패 상한을 주입받는 본체(검체가 부패 잠금 깨기를 초 단위로 기다리지 않게).
     pub fn acquire_with(path: &std::path::Path, wait: Duration, stale: Duration) -> Option<Self> {
         let dir = Self::lock_dir_for(path);
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match std::fs::create_dir(&dir) {
+            // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(CLI 와 같은 판정 · `schedule_dir_ready`).
+            let Ok(ready) = dir.parent().map_or(Ok(true), cys::pack::schedule_dir_ready) else {
+                return None; // 폴더를 만들 수 없는 자리 — 쓰기 포기(막는 방향 · 종전처럼 기다리지 않는다)
+            };
+            match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
                 Ok(()) => return Some(Self { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // 폴더가 돌아오기를 기다린다(아래 유계 대기)
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // 죽은 보유자의 잠금인가 — mtime 이 부패 상한을 넘겼으면 깨고 다시 잡는다.
                     let stale_now = std::fs::metadata(&dir)
@@ -933,10 +913,15 @@ pub fn ensure_builtin_jobs_at(path: &std::path::Path) {
     ensure_builtin_jobs_locked(path);
 }
 
+/// schedule.json 판독은 CLI 와 같이 선두 UTF-8 BOM 한 개만 벗긴다.
+fn parse_schedule(content: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str(cys::strip_utf8_bom(content))
+}
+
 /// 잠금을 **이미 쥔** 호출자용 본체(손상 격리 직후 같은 틱의 복구가 여기로 온다).
 fn ensure_builtin_jobs_locked(path: &std::path::Path) {
     let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(c) => match serde_json::from_str(&c) {
+        Ok(c) => match parse_schedule(&c) {
             Ok(v) => v,
             Err(e) => {
                 // 손상 — 무접촉(사용자 잡 보존 우선). load_jobs 가 격리+loud 신호를 낸다.
@@ -1052,6 +1037,12 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
     // 우리의 옛 문서로 덮여 사라진다(CLI 는 이미 성공을 출력한 뒤 = 거짓 성공).
     let lock = match mode {
         LoadMode::ReadOnly => None,
+        // ★1.1.28(TICKET=cysr-1128-close-1228 · T1) 설치가 팩을 바꾸는 사이(또는 거기서 죽은 채)거나 폴더를 못 만들면 틱은 잠금을 기다리지 않는다 — 이 틱은
+        //   데몬의 실행기 위라 기다리는 3초 동안 데몬이 답을 안 한다(30초마다 · 실측 3.15초). 이번 틱은 지나가고 다음 틱이 다시 본다: 발화 시각을 안 옮겼으므로
+        //   만기는 남고, 만기 10분(`MISS_WINDOW_SECS`) 안의 다음 틱이 그대로 쏜다. 발화한 원샷을 지우거나 되돌리는 쪽은 놓치면 잃으므로 종전대로 기다린다.
+        LoadMode::HotReload if path.parent().is_some_and(|d| !matches!(cys::pack::schedule_dir_ready(d), Ok(true))) => {
+            return load_jobs_at(path, LoadMode::ReadOnly);
+        }
         LoadMode::HotReload => match ScheduleFileLock::acquire(path) {
             Some(l) => Some(l),
             None => {
@@ -1078,7 +1069,7 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
     };
     // 존재하나 파싱 불가 = 데이터 손상. 조용히 빈 스케줄로 대체하면 24/365 데몬의 전 하트비트가
     // 신호 0으로 소실된다(헌장 복원 불변식 모순). 손상본을 격리하고 loud 신호를 남긴다.
-    let mut root: serde_json::Value = match serde_json::from_str(&content) {
+    let mut root: serde_json::Value = match parse_schedule(&content) {
         Ok(v) => v,
         Err(e) => {
             if lock.is_none() {
@@ -1097,7 +1088,7 @@ pub fn load_jobs_at(path: &std::path::Path, mode: LoadMode) -> Vec<Job> {
             ensure_builtin_jobs_locked(path);
             return match std::fs::read_to_string(path)
                 .ok()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                .and_then(|c| parse_schedule(&c).ok())
             {
                 Some(v) => jobs_of(&v),
                 None => Vec::new(),
@@ -1455,6 +1446,48 @@ pub fn spawn_scheduler(daemon: Arc<Daemon>) {
 }
 
 /// scheduler 루프의 동기 틱 본문 — 패닉 격리 경계 안에서 호출된다.
+/// ★1.1.25(TICKET=sweep-cysd-1224 F5) 복원을 기다리는 상한 — 이만큼 늦으면 종전 판정(놓침)으로 돌아간다. 멈춘 복원이 예약을 끝없이 붙들지 않게.
+const RESTORE_WAIT_MAX_SECS: i64 = 1800;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreWait {
+    /// 이번 틱은 지나간다 — 발화 시각도 파일도 건드리지 않는다.
+    Wait,
+    /// 지금 판정한다. `waited` = 제때(만기 10분 안) 왔는데 복원 때문에 기다린 회차 — 놓침으로 치지 않는다.
+    Go { waited: bool },
+}
+
+/// 데몬이 막 떠서 좌석을 되살리는 중이고 받을 역할이 아직 없으면 원샷 · 시각 예약의 글을 붙들어 둔다. 종전에는 「대상 없음」 으로 끝나고
+/// 원샷은 파일에서도 지워져, 재시작 앞뒤로 걸어 둔 자기 깨우기가 사라졌다. 스스로 좌석을 띄우는 예약(fresh · if_absent=launch)은 기다리지 않는다.
+fn wait_for_restore(daemon: &Arc<Daemon>, job: &Job, due: i64, now_ts: i64) -> RestoreWait {
+    use std::sync::atomic::Ordering;
+    static WAITING: std::sync::Mutex<std::collections::BTreeSet<(String, i64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mark = (job.id.clone(), due);
+    let known = waiting.contains(&mark);
+    let restoring = matches!(
+        daemon.auto_restore_phase.load(Ordering::Relaxed),
+        crate::AUTO_RESTORE_RUNNING | crate::AUTO_RESTORE_RETRY_WAIT | crate::AUTO_RESTORE_HELD
+    );
+    let launches = job.fresh || job.if_absent.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("launch"));
+    let late = now_ts - due;
+    if restoring && !launches && late <= RESTORE_WAIT_MAX_SECS && (known || late <= MISS_WINDOW_SECS) && push_seat_missing(daemon, job) {
+        waiting.insert(mark);
+        return RestoreWait::Wait;
+    }
+    waiting.remove(&mark);
+    RestoreWait::Go { waited: known && late <= RESTORE_WAIT_MAX_SECS }
+}
+
+/// 역할 앞으로 가는 글(push)인데 지금 그 역할의 에이전트 좌석이 없는가 — [`fire_push`] 의 부재 판정과 같은 술어.
+fn push_seat_missing(daemon: &Arc<Daemon>, job: &Job) -> bool {
+    let Some(to) = job.to.as_deref().filter(|_| job.action.starts_with("push")) else {
+        return false;
+    };
+    let sid = daemon.roles.lock().unwrap().get(to).copied();
+    !sid.and_then(|s| daemon.get_surface(s)).is_some_and(|s| crate::alert_route::seat_is_agent_backed(&s))
+}
+
 fn scheduler_tick(daemon: &Arc<Daemon>) {
     // ★1.1.22 깃발(master#e5661ee2): 꺼짐에서 이 틱이 닿는 새 코드 = 깃발 읽기 하나 · 켬 = 원장 열기(처음 한 번) · 쓰기 재시도.
     //   (830 nit: 이 읽기는 아래 paused(kill-switch) 검사 **앞** = 일시정지 중에도 틱마다 config.json 1회 · 기능 차이 0 · 켬 데몬은 첫 틱 전까지
@@ -1470,6 +1503,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         }
         run_ledger().retry_persist(now_epoch() as i64, &crate::state::pid_alive);
     }
+    held_watch(daemon); // ★1.1.24: 일시정지·정비 중에도 붙잡힘은 본다(셸은 그 사이에도 살아 있다)
     // T4-15 kill-switch: pause 중에는 발화 동결 (재개 후 600초 초과분은 missed 처리)
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -1481,6 +1515,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         return;
     };
     let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
+    prune_pace(&jobs); // ★1.1.24: 지워졌거나 꺼졌거나 대상에서 빠진 잡의 느림 기록을 걷는다(붙잡힘 알림이 영영 안 걷히지 않게 · codex R1 6번)
     if jobs.is_empty() {
         return;
     }
@@ -1562,14 +1597,28 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         // 중복 발화를 허용한다(누락이 더 해롭다 — '보고가 한 번 더'는 무해).
         if job.every_minutes.is_some() {
             let last = state.last_fired.get(&job.id).copied().unwrap_or(0);
-            if interval_due(job.every_minutes, last, now_ts) {
+            if interval_due(paced_every(&job), last, now_ts) {
+                // ★1.1.24 겹침 막기: 앞 회차의 셸이 살아 있으면 이번 틱은 지나간다. 발화 시각을 옮기기 **전**이라 만기는 남고,
+                //   앞 셸이 끝난 다음 틱이 한 번 돈다(밀린 회차를 세지 않으므로 몰아 돌지 않는다).
+                let slot = match claim_round(&job) {
+                    RoundClaim::Free => None,
+                    RoundClaim::Claimed(s) => Some(s),
+                    RoundClaim::Busy { first } => {
+                        if first {
+                            let why = "앞 회차의 셸이 아직 끝나지 않았다 — 끝날 때까지 새로 띄우지 않는다(지금 꼭 돌리려면 cys schedule run-now)";
+                            eprintln!("[cysd] schedule: {} 건너뜀 — {why}", job.id);
+                            daemon.bus.publish("schedule.skipped", "schedule", None, json!({"job_id": job.id, "why": why}));
+                        }
+                        continue;
+                    }
+                };
                 state.last_fired.insert(job.id.clone(), now_ts);
                 mem_record(&job.id, now_ts); // 디스크 실패해도 다음 tick 이 간격을 지킨다.
                 dirty = true;
                 let d = Arc::clone(daemon);
                 let j = job.clone();
                 let p = PendingGuard::new(run_ledger(), now_ts);
-                tokio::spawn(async move { let _p = p; fire(d, j).await });
+                tokio::spawn(ROUND.scope(std::cell::RefCell::new(slot), async move { let _p = p; fire(d, j).await }));
             }
             continue;
         }
@@ -1581,9 +1630,13 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             if state.last_fired.get(&job.id).copied().unwrap_or(0) >= at {
                 continue;
             }
+            let waited = match wait_for_restore(daemon, &job, at, now_ts) {
+                RestoreWait::Wait => continue,
+                RestoreWait::Go { waited } => waited,
+            };
             state.last_fired.insert(job.id.clone(), at);
             dirty = true;
-            if now_ts - at > MISS_WINDOW_SECS {
+            if now_ts - at > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
                     "schedule.missed",
                     "schedule",
@@ -1615,9 +1668,13 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             if state.last_fired.get(&job.id).copied().unwrap_or(0) >= sched_ts {
                 continue; // 이미 처리
             }
+            let waited = match wait_for_restore(daemon, &job, sched_ts, now_ts) {
+                RestoreWait::Wait => continue,
+                RestoreWait::Go { waited } => waited,
+            };
             state.last_fired.insert(job.id.clone(), sched_ts);
             dirty = true;
-            if now_ts - sched_ts > MISS_WINDOW_SECS {
+            if now_ts - sched_ts > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
                     "schedule.missed",
                     "schedule",
@@ -1675,7 +1732,7 @@ fn remove_job_from_file_at(path: &std::path::Path, job_id: &str) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&content) else {
+    let Ok(mut root) = parse_schedule(&content) else {
         return;
     };
     let before = root.clone();
@@ -1709,7 +1766,7 @@ fn requeue_oneshot_after_frozen_at(daemon: &Arc<Daemon>, path: &std::path::Path,
         // ★⑰ 판독 실패 = 쓰기 금지 — 부재만 빈 스케줄이다. 원작자 원판은 읽기·파싱 실패를 `{"jobs":[]}` 로 접고
         //   원샷 1개만 얹어 덮어써서, 손상본(BOM 한 글자 등)이면 기존 일정이 전멸했다(⑰ 의 그 사고 형상).
         let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-            Ok(c) => serde_json::from_str(&c).ok()?,
+            Ok(c) => parse_schedule(&c).ok()?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"jobs": []}),
             Err(_) => return None,
         };
@@ -2000,7 +2057,7 @@ fn text_command_note_detail(id: &str, kind: &str) -> String {
 
 fn read_schedule_jobs_raw(path: &std::path::Path) -> Option<Vec<serde_json::Value>> {
     let content = std::fs::read_to_string(path).ok()?;
-    let root: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let root = parse_schedule(&content).ok()?;
     root.get("jobs")?.as_array().cloned()
 }
 
@@ -2080,6 +2137,24 @@ async fn run_text_command(cmd: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// 실패한 기동도 이름으로 회수한다. 같은 초에 겹치거나 시계가 뒤로 가도 이 데몬에서 쓴 숫자는 다시 쓰지 않는다.
+fn fresh_role(role: &str, now: u64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let next = |last: u64| now.max(last + 1);
+    let prev = LAST.fetch_update(Relaxed, Relaxed, |last| Some(next(last))).unwrap();
+    format!("{role}-fresh-{}", next(prev))
+}
+
+/// ★1.1.25(TICKET=sweep-cysd-1224 F6) 기동이 오류로 끝난 fresh 좌석의 회수 — 첫기동 창에 걸린 좌석은 오류로 돌아와도 살아 있다. 이름에 시각이 붙어
+/// 다음 회차가 이어 쓰지 못하므로, 회수 약속 없이 두면 회차마다 하나씩 쌓인다. 역할로 찾아 성공한 회차와 같은 회수를 건다(좌석이 없으면 아무 일 없음).
+fn reap_seat_left_by_failed_launch(daemon: &Arc<Daemon>, job: &Job, role: &str) {
+    let left = daemon.roles.lock().unwrap().get(role).copied();
+    if let (Some(sid), Some(ttl)) = (left, effective_close_ttl(job)) {
+        tokio::spawn(reap_fresh_seat(Arc::clone(daemon), sid, job.id.clone(), ReapTiming::for_job(ttl), false));
+    }
+}
+
 /// ★T-0147-2 층1 **I5 — 인벤토리 예외(명시)**.
 ///
 /// 이 경로(schedule heartbeat inject)는 master stdin 주입자 전수 인벤토리의 I5 항목이고,
@@ -2124,8 +2199,14 @@ async fn fire_push(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
             .as_ref()
             .ok_or("fresh job requires 'launch' spec")?;
         let mut spec = spec.clone();
-        spec.role = format!("{}-fresh-{}", spec.role, now_epoch() as u64);
-        let sid = launch_via_cli(daemon, &spec).await?;
+        spec.role = fresh_role(&spec.role, now_epoch() as u64);
+        let sid = match launch_via_cli(daemon, &spec).await {
+            Ok(sid) => sid,
+            Err(e) => {
+                reap_seat_left_by_failed_launch(daemon, job, &spec.role);
+                return Err(e);
+            }
+        };
         // TTL: fresh surface 누수 차단 — 지정(또는 반복 job 기본) 시간 후 자동 close.
         // 원샷+fresh는 명시 시에만, 반복(time)+fresh는 미설정이어도 기본 TTL로 회수한다.
         // ★(0.14.31 · 리뷰 R1 · codex major) **기동 성공 직후·배달 시도 전**에 건다. 종전에는
@@ -2318,7 +2399,7 @@ fn deliver_push_with(
                 }
                 Some(H::ShellOnly | H::ProbeFailed) | None => {}
             }
-        } else if crate::governance::seat_modal_foreground(&surface) {
+        } else if crate::governance::seat_modal_foreground(&surface) || crate::answer_gate::dialog_on(daemon, &surface) {
             // ★(0.14.41 · U8 P1 · 노브로 복원한 종전 경로) 모달 전경이면 좌석 큐로 우회(상한 100 · 데몬 기본 TTL).
             return enqueue_schedule_push(daemon, job, sid, text, role_guard, SCHEDULE_QUEUE_CAP, None)
                 .map(|_| "queued(modal)");
@@ -2776,7 +2857,7 @@ fn inject_on(
         crate::delivery::digest_text(&text),
     );
     let outcome = Arc::new(std::sync::Mutex::new(None));
-    let plan = crate::agent_write::Plan::paste(&text).with_submit(500, 0);
+    let plan = crate::handlers::daemon_made_plan(daemon, surface, &text).with_submit(500, 0);
     let mut settle = ScheduleSettle {
         daemon: Arc::downgrade(daemon),
         surface: Arc::downgrade(surface),
@@ -2806,7 +2887,7 @@ fn inject_on(
         note_body: true,  // the old Inject arm recorded every pushed body (owner None)
         body_owner: None,
     };
-    let sent = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job)));
+    let sent = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(surface.marked_submit_job(job))));
     drop(gate);
     sent.map_err(|e| match e {
         std::sync::mpsc::TrySendError::Full(_) => "surface write channel full (pane stalled)".to_string(),
@@ -3553,6 +3634,262 @@ impl Drop for RunningGuard {
     }
 }
 
+// ── ★1.1.24 주기 잡 겹침 막기 · 간격 벌리기 · 실행 중 붙잡힘 알림(TICKET=cysr-1124-exec-hold-1217 · 설계 workers/win-v3-runner-design-1217/DESIGN.md §4-4 ·
+//    재검증 workers/win-v3-design-verify-1217/VERIFY.md C · master#fa13b858 · master#34d9675b) ──────────
+//
+// 왜: 틱은 만기면 앞 회차가 살아 있는지 보지 않고 새로 띄웠고, 시한(600초·30초)은 셸을 죽이지 않는다. 윈에서 백신이 cys.exe 를 붙잡으면
+// 1분 잡이 1분에 하나씩 쌓였다(2026-12-17 사무실 PC · 남은 cys.exe 136개).
+//   · 대상 = **내장 주기 잡이고 id 와 명령이 둘 다 코드 정의와 같을 때만**(VERIFY A4 — 글자로 고르면 `~/.cys` 를 쓰는 사용자 잡도 걸린다).
+//     사용자 잡 · 운영자가 명령을 고친 내장 잡 · `at`·`time` 잡 · `run-now` 는 종전 그대로.
+//   · 자리 = 잡 id 마다 하나 · 놓는 때 = 데몬이 띄운 **셸이 끝난 것을 거둔 때**(시간이 지났다고 놓지 않는다) · 셸을 안 띄우고 끝난 회차는 그때.
+//   · 벌리기: 회차(자리를 잡은 때 → 놓은 때)가 **두 번 잇달아** 20초를 넘기면 간격을 2 → 5 → 10분으로(원래 간격보다 짧게는 안 함) ·
+//     한 번 20초 안에 끝나면 바로 원래대로. 1분 틱은 cys 가 붙잡혀도 안에서 실패를 삼키고 0 으로 끝나므로 「느림」 만 본다(VERIFY C-3).
+//   · 알림: 1분 잡의 회차가 60초 넘게 안 끝나거나 두 번 잇달아 느리면 `schedule.held` 1건 · 풀리면 `schedule.released` 1건
+//     (앱이 hang-watch 와 같은 안내 kind·문구로 띄우고 걷는다 · 이 길에 cys.exe 없음).
+//   · 범위 밖: 셸은 끝났는데 손자만 남은 것 · 데몬 재시작(새 데몬은 옛 셸·느린 회차를 모른다 = 잡마다 최대 하나 더 · 벌림은 처음부터).
+//   · 되돌리기: `CYS_SCHED_OVERLAP=1` = 종전(겹쳐 띄움 · 벌림·알림 없음) · `CYS_SCHED_BACKOFF=0` = 벌리기만 끔.
+static ROUNDS: std::sync::Mutex<BTreeMap<String, Round>> = std::sync::Mutex::new(BTreeMap::new());
+/// 잡마다 잇달아 느렸던 회차 수 — 데몬 메모리에만(재시작 = 처음부터).
+static PACE: std::sync::Mutex<BTreeMap<String, Pace>> = std::sync::Mutex::new(BTreeMap::new());
+/// `schedule.held` 를 냈고 아직 `schedule.released` 를 안 냈다. **처음 값 = 참** — 다시 켜진 데몬은 옛 데몬이 낸 held 를 모르므로
+/// 첫 틱에 붙잡힘이 없으면 released 를 한 번 내 앱의 안내를 걷게 한다(앱은 그 소켓이 held 를 낸 적이 없으면 아무것도 안 한다).
+static HELD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+tokio::task_local! {
+    /// 틱이 잡은 자리 — `fire` 안에서 셸을 띄우는 곳(`spawn_tracked_at`)이 꺼내 간다. 안 꺼내 가면 회차가 끝날 때 놓인다.
+    static ROUND: std::cell::RefCell<Option<RoundSlot>>;
+}
+
+/// 살아 있는 회차 하나.
+#[derive(Debug)]
+struct Round {
+    /// 이 회차에서 건너뜀을 이미 알렸다.
+    told: bool,
+    start: std::time::Instant,
+    /// 1분 잡 — 붙잡힘 알림을 보는 잡.
+    one_min: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Pace {
+    /// 잇달아 느렸던 회차 수(20초 안에 끝나면 0).
+    slow: u32,
+    one_min: bool,
+    /// 마지막 회차가 걸린 초(알림 문구).
+    last_secs: u64,
+}
+
+/// 느린 회차 — 이보다 길면 「느림」(VERIFY C-1 규칙).
+const SLOW_ROUND: Duration = Duration::from_secs(20);
+/// 1분 잡의 회차가 이만큼 안 끝나면 붙잡힘 알림(VERIFY C-2 의 2번).
+const HELD_ROUND: Duration = Duration::from_secs(60);
+/// 붙잡힌 동안 held 를 다시 내는 간격.
+const HELD_REPEAT: Duration = Duration::from_secs(300);
+/// 벌린 간격(분) — 잇달아 느린 회차 2·3·4번째부터(master#34d9675b Q1 = 상한 10분).
+const WIDEN_MINUTES: [u64; 3] = [2, 5, 10];
+
+#[cfg(test)]
+pub(super) static TEST_GUARDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// 시험만: (느림 문턱, 붙잡힘 문턱).
+#[cfg(test)]
+pub(super) static TEST_TIMES: std::sync::Mutex<Option<(Duration, Duration)>> = std::sync::Mutex::new(None);
+
+fn slow_round() -> Duration {
+    #[cfg(test)]
+    if let Some((s, _)) = *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) {
+        return s;
+    }
+    SLOW_ROUND
+}
+
+fn held_round() -> Duration {
+    #[cfg(test)]
+    if let Some((_, h)) = *TEST_TIMES.lock().unwrap_or_else(|e| e.into_inner()) {
+        return h;
+    }
+    HELD_ROUND
+}
+
+/// 잡 하나의 자리 — 떨어지면 놓인다(취소·패닉 포함). 놓을 때 회차 길이를 벌리기에 남긴다.
+#[derive(Debug)]
+struct RoundSlot(String);
+
+impl Drop for RoundSlot {
+    fn drop(&mut self) {
+        let r = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        if let Some(r) = r {
+            note_round_end(&self.0, r.start.elapsed(), r.one_min);
+        }
+    }
+}
+
+/// 끝난 회차 하나를 벌리기에 남긴다.
+fn note_round_end(id: &str, took: Duration, one_min: bool) {
+    let mut g = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.entry(id.to_string()).or_default();
+    p.one_min = one_min;
+    p.last_secs = took.as_secs();
+    if took > slow_round() {
+        p.slow = p.slow.saturating_add(1);
+        if p.slow >= 2 {
+            eprintln!("[cysd] schedule: {id} 회차가 {}번 잇달아 {}초를 넘김({}초) — 간격을 벌린다", p.slow, slow_round().as_secs(), took.as_secs());
+        }
+    } else {
+        p.slow = 0;
+    }
+}
+
+enum RoundClaim {
+    /// 막기 대상 아님(또는 깃발로 끔).
+    Free,
+    Claimed(RoundSlot),
+    /// 앞 회차가 살아 있다. `first` = 이 회차에서 처음 건너뛴다(알림 1번).
+    Busy { first: bool },
+}
+
+fn overlap_off() -> bool {
+    cys::env_compat("CYS_SCHED_OVERLAP").as_deref() == Some("1")
+}
+
+/// 막기·벌리기 대상인가 — 내장 잡 정의와 id·`command`·`text_command` 가 모두 같다.
+fn guarded(job: &Job) -> bool {
+    type Def = (String, Option<String>, Option<String>);
+    static DEFS: std::sync::OnceLock<Vec<Def>> = std::sync::OnceLock::new();
+    let defs = DEFS.get_or_init(|| {
+        builtin_jobs()
+            .iter()
+            .filter_map(|j| {
+                let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let (c, t) = (s("command"), s("text_command"));
+                // 셸을 안 띄우는 내장 잡(글만 보내는 push)은 겹칠 것이 없다 — 대상 아님.
+                (c.is_some() || t.is_some()).then_some(())?;
+                Some((s("id")?, c, t))
+            })
+            .collect()
+    });
+    let hit = defs.iter().any(|(i, c, t)| *i == job.id && *c == job.command && *t == job.text_command);
+    #[cfg(test)]
+    if !hit {
+        return TEST_GUARDED.lock().unwrap_or_else(|e| e.into_inner()).contains(&job.id);
+    }
+    hit
+}
+
+fn claim_round(job: &Job) -> RoundClaim {
+    if !guarded(job) || overlap_off() {
+        return RoundClaim::Free;
+    }
+    let mut g = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get_mut(&job.id) {
+        Some(r) => RoundClaim::Busy { first: !std::mem::replace(&mut r.told, true) },
+        None => {
+            g.insert(job.id.clone(), Round { told: false, start: std::time::Instant::now(), one_min: job.every_minutes == Some(1) });
+            RoundClaim::Claimed(RoundSlot(job.id.clone()))
+        }
+    }
+}
+
+/// 지금 잡 표에서 막기 대상인 켜진 주기 잡만 느림 기록을 남긴다.
+/// 주기를 바꾼 잡은 「1분 잡」 분류도 지금 값으로(codex R2).
+fn prune_pace(jobs: &[Job]) {
+    let keep: BTreeMap<&str, bool> = jobs
+        .iter()
+        .filter(|j| j.every_minutes.is_some_and(|m| m > 0) && guarded(j))
+        .map(|j| (j.id.as_str(), j.every_minutes == Some(1)))
+        .collect();
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| match keep.get(id.as_str()) {
+        Some(&one) => {
+            if p.one_min != one {
+                p.slow = 0; // 주기를 바꾸면 다른 주기의 느림 이력으로 붙잡힘을 알리지 않는다(codex R3)
+            }
+            p.one_min = one;
+            true
+        }
+        None => false,
+    });
+}
+
+/// 벌린 간격(순수) — 잇달아 느린 회차가 2번째부터 2 → 5 → 10분 · 원래 간격보다 짧게는 안 함 · 0(꺼진 잡)은 그대로.
+fn widened_minutes(every: u64, slow: u32) -> u64 {
+    if every == 0 || slow < 2 {
+        return every;
+    }
+    every.max(WIDEN_MINUTES[(slow as usize - 2).min(WIDEN_MINUTES.len() - 1)])
+}
+
+/// 틱이 만기를 볼 간격 — 대상 잡만 벌린다.
+fn paced_every(job: &Job) -> Option<u64> {
+    let every = job.every_minutes?;
+    if cys::env_compat("CYS_SCHED_BACKOFF").as_deref() == Some("0") || overlap_off() || !guarded(job) {
+        return Some(every);
+    }
+    let slow = PACE.lock().unwrap_or_else(|e| e.into_inner()).get(&job.id).map_or(0, |p| p.slow);
+    Some(widened_minutes(every, slow))
+}
+
+/// 붙잡힘 판정(순수) — 1분 잡의 살아 있는 회차가 `held` 넘게 · 또는 1분 잡이 두 번 잇달아 느림 → 알릴 초.
+fn held_secs(live_one_min: Option<Duration>, held: Duration, slow_one_min: Option<u64>) -> Option<u64> {
+    live_one_min.filter(|d| *d >= held).map(|d| d.as_secs()).or(slow_one_min)
+}
+
+/// 틱마다: 붙잡힘이 새로 보이면 `schedule.held` 1건 · 사라지면 `schedule.released` 1건.
+fn held_watch(daemon: &Daemon) {
+    if overlap_off() {
+        return;
+    }
+    let live = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|r| r.one_min).map(|r| r.start.elapsed()).max();
+    let slow = PACE.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|p| p.one_min && p.slow >= 2).map(|p| p.last_secs).max();
+    use std::sync::atomic::Ordering::SeqCst;
+    // 붙잡힌 동안 5분마다 다시 낸다 — 붙잡힌 뒤 처음 연결한 앱(다시 연 창)은 지난 사건을 못 받는다(codex R2 · 앱은 같은 안내 칸을 덮어쓴다).
+    static HELD_PUBLISHED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = HELD_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    match held_secs(live, held_round(), slow) {
+        Some(secs) if !HELD_TOLD.swap(true, SeqCst) || last.is_none_or(|t| t.elapsed() >= HELD_REPEAT) => {
+            if last.is_none() {
+                eprintln!("[cysd] schedule: 1분 잡 회차가 {secs}초째 안 끝남 — 붙잡힘 알림");
+            }
+            *last = Some(std::time::Instant::now());
+            daemon.bus.publish("schedule.held", "schedule", None, json!({"secs": secs}));
+        }
+        None if HELD_TOLD.swap(false, SeqCst) => {
+            *last = None;
+            eprintln!("[cysd] schedule: 1분 잡이 다시 제때 끝남 — 붙잡힘 알림 걷음");
+            daemon.bus.publish("schedule.released", "schedule", None, json!({}));
+        }
+        _ => {}
+    }
+}
+
+/// `Child::wait_with_output` 과 같다 — 다만 **셸이 끝나는 순간** 자리를 놓는다(손자가 출력 파이프를 쥐고 있어도).
+async fn output_freeing_round(child: &mut tokio::process::Child, slot: &mut Option<RoundSlot>) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let (so, se) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (a, b, status) = tokio::join!(
+        async {
+            match so {
+                Some(mut f) => f.read_to_end(&mut stdout).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            match se {
+                Some(mut f) => f.read_to_end(&mut stderr).await.map(drop),
+                None => Ok(()),
+            }
+        },
+        async {
+            let st = child.wait().await;
+            if st.is_ok() {
+                slot.take(); // 거두기에 실패하면 놓지 않는다 — 셸이 끝났다고 말할 수 없다
+            }
+            st
+        }
+    );
+    a?;
+    b?;
+    Ok(std::process::Output { status: status?, stdout, stderr })
+}
+
 /// 자식을 끝까지 기다리며 원장에 남긴다 — `limit` 이 지나면 Err(시한) 를 돌려주되 자식은 죽이지 않고 기다리는 태스크가 계속 쥔다
 /// (종전 `timeout(limit, c.output())` 과 같은 겉동작: 시한 = 오류 · 자식 완주).
 async fn spawn_tracked(
@@ -3572,11 +3909,30 @@ async fn spawn_tracked_at(
     command: &str,
     limit: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let mut slot = ROUND.try_with(|s| s.borrow_mut().take()).ok().flatten();
     if !l.on() {
-        return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        if slot.is_none() {
+            return tokio::time::timeout(limit, c.output()).await; // ★깃발 꺼짐 = 1.1.21 실행 길 그대로
+        }
+        // ★1.1.24: 자리를 쥔 회차 — 겉동작은 위와 같다(시한 = 오류 · 그때 출력 파이프가 닫힘 · 자식은 안 죽임). 다른 것은 하나:
+        //   시한 뒤에도 자식을 놓지 않고 끝나는 것을 본 뒤 자리를 놓는다.
+        // `output()` 처럼 stdin 은 닫는다(spawn 의 기본은 물려받기라 데몬 stdin 을 자식에 넘긴다).
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return Ok(Err(e)),
+        };
+        let r = tokio::time::timeout(limit, output_freeing_round(&mut child, &mut slot)).await;
+        if slot.is_some() {
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = child.wait().await;
+            });
+        }
+        return r;
     }
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = match c.spawn() {
+    let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Ok(Err(e)),
     };
@@ -3594,7 +3950,7 @@ async fn spawn_tracked_at(
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut guard = guard;
-        let r = child.wait_with_output().await;
+        let r = output_freeing_round(&mut child, &mut slot).await;
         if let Some(g) = guard.as_mut() {
             g.reaped = r.is_ok(); // Ok = 종료 상태를 거뒀다 = 자식은 끝났다
         }
@@ -4471,6 +4827,22 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a4_daemon_schedule_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sched_dir("mode");
+        let path = dir.join("schedule.json");
+        let save = || {
+            assert!(write_schedule_atomic(&path, &json!({"jobs":[]})));
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        let new = save();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!((new, save()), (0o600, 0o600));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ★(성찰 A11) **잠금 없는 병렬 writer 가 없다** — writer 셋이 각자 잠금 아래에서
     /// 읽기→추가→원자 치환을 반복하는 동안 독립 reader 는 언제나 파싱 가능한 문서를 보고,
     /// 끝난 뒤 문서에는 **모든 writer 의 모든 추가**가 남아 있다(읽기와 치환 사이에 낀 추가가
@@ -4578,6 +4950,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TICKET=cx-cysr-fix-f3-1224 — 두 예약을 데몬과 갱신 검사가 같은 파일에서 읽는다.
+    #[test]
+    fn cx_cysr_f3_department_bom_matches_update_facts() {
+        use cys::update::sched::{schedule_facts_for, schedule_files};
+        let dir = sched_dir("f3-bom");
+        let pack = dir.join("pack");
+        let dept = dir.join("pack-dept-a");
+        let now = chrono::Local::now();
+        for (folder, prefix, id, bulk) in [(&pack, "", "hq", false), (&dept, "\u{feff}", "dept", true)] {
+            std::fs::create_dir_all(folder).unwrap();
+            let job = serde_json::json!({"id":id,"action":"push","at":now.timestamp()+600,
+                                         "text":"hello","bulk":bulk,"publish":!bulk});
+            let body = format!("{prefix}{}", serde_json::json!({"jobs":[job]}));
+            let path = folder.join("schedule.json");
+            std::fs::write(&path, &body).unwrap();
+            let jobs = load_jobs_at(&path, LoadMode::HotReload);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, id);
+            assert_eq!((jobs[0].bulk, jobs[0].publish), (Some(bulk), Some(!bulk)));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+        let files = schedule_files(&pack);
+        assert_eq!(files.len(), 2);
+        for relax in [true, false] {
+            let facts = schedule_facts_for(&files, now, relax).unwrap();
+            assert!(facts.bulk_within_48h && facts.publish_within_48h && facts.nonbulk_within_60m);
+            assert_eq!(facts.unflagged_jobs, 0);
+        }
+        std::fs::write(&files[1], "\u{feff}\u{feff}{\"jobs\":[]}").unwrap();
+        assert_eq!(schedule_facts_for(&files, now, true), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// TICKET=cx-cysr-fix-b3-1224 — 수리보다 먼저 읽어도 예약과 값 안의 BOM 을 지킨다.
+    #[test]
+    fn cx_cysr_b3_hot_reload_keeps_bom_crlf_job() {
+        let dir = sched_dir("b3-bom");
+        let path = dir.join("schedule.json");
+        let body = "\u{feff}{\r\n\"jobs\":[{\"id\":\"mine\",\"action\":\"push\",\"at\":1,\"text\":\"a\u{feff}b\"}]\r\n}";
+        std::fs::write(&path, body).unwrap();
+        let jobs = load_jobs_at(&path, LoadMode::HotReload);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "mine");
+        assert_eq!(jobs[0].text.as_deref(), Some("a\u{feff}b"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert!(!std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains(".corrupt-")));
+        assert_eq!(read_schedule_jobs_raw(&path).unwrap()[0]["id"], "mine");
+        remove_job_from_file_at(&path, "mine");
+        assert!(read_schedule_jobs_raw(&path).unwrap().is_empty());
+        std::fs::write(&path, body).unwrap();
+        ensure_builtin_jobs_at(&path);
+        let jobs = load_jobs_at(&path, LoadMode::ReadOnly);
+        assert!(jobs.len() > 1 && jobs.iter().any(|j| j.id == "mine"));
+        for prefix in ["\u{feff}", " "] {
+            std::fs::write(&path, format!("{prefix}{body}")).unwrap();
+            assert!(load_jobs_at(&path, LoadMode::ReadOnly).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ★(성찰 A11 ⓒ) 손상 격리 뒤 **같은 틱에서** builtin 이 복구된다 — 종전에는 재기동까지 전
     /// builtin(phoenix·learn·cycle·formation·promote) 이 침묵했다. 읽기 전용 로더는 격리하지 않는다.
     #[test]
@@ -4626,6 +5060,55 @@ mod tests {
         assert!(again.is_none(), "살아있는 잠금을 뚫었다");
         drop(got);
         assert!(!lock_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-close-1228 · 예약 14번) 설치가 팩을 바꾸는 사이(폴더 없음 · 곁에 옛 팩) 데몬의 예약 쓰기는 폴더를 만들지 않고 유계로
+    /// 포기하고, 폴더가 돌아오면 거기에 적는다. 처음 설치(둘 다 없음)는 종전대로 만든다.
+    #[test]
+    fn a_schedule_write_during_a_pack_swap_never_makes_a_new_pack() {
+        let dir = sched_dir("midswap");
+        let (pack, hold) = (dir.join("pack"), dir.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        let path = pack.join("schedule.json");
+        let t0 = std::time::Instant::now();
+        let got = ScheduleFileLock::acquire_with(&path, Duration::from_millis(200), Duration::from_secs(60));
+        assert!(got.is_none() && !pack.exists(), "바꾸는 사이에 새 팩 폴더를 만들었다");
+        assert!(t0.elapsed() < Duration::from_secs(2), "대기가 유계가 아니다");
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"gone","action":"command","command":"true","at":1},{"id":"kept","action":"command","command":"true","every_minutes":1}]}"#).unwrap();
+        let back = {
+            let (h, p) = (hold.clone(), pack.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                std::fs::rename(h, p).unwrap();
+            })
+        };
+        remove_job_from_file_at(&path, "gone");
+        back.join().unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(!now.contains("gone") && now.contains("kept"), "{now}");
+        std::fs::remove_dir_all(&pack).unwrap();
+        assert!(ScheduleFileLock::acquire_with(&path, Duration::from_millis(200), Duration::from_secs(60)).is_some() && pack.is_dir(), "처음 설치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.28(T1) 설치가 두 이름을 바꾸는 사이에서 죽은 채 있어도 예약 틱의 읽기는 기다리지 않는다(데몬이 30초마다 3초씩 서지 않게) · 폴더를 못 만드는
+    /// 자리도 같다 · 폴더가 돌아오면 다음 틱이 예약을 그대로 읽는다(빠지는 예약 없음).
+    #[test]
+    fn the_tick_never_waits_for_a_pack_that_is_being_swapped() {
+        let dir = sched_dir("tickswap");
+        let (pack, hold) = (dir.join("pack"), dir.join("pack.swap"));
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::write(hold.join("schedule.json"), r#"{"jobs":[{"id":"once","action":"command","command":"true","at":1}]}"#).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let path = pack.join("schedule.json");
+        for (what, p) in [("바꾸는 사이", path.clone()), ("폴더를 못 만듦", dir.join("file/pack/schedule.json"))] {
+            let t0 = std::time::Instant::now();
+            assert!(load_jobs_at(&p, LoadMode::HotReload).is_empty() && !pack.exists(), "{what}");
+            assert!(t0.elapsed() < Duration::from_secs(1), "{what}: 틱이 {:?} 기다렸다", t0.elapsed());
+        }
+        std::fs::rename(&hold, &pack).unwrap();
+        assert_eq!(load_jobs_at(&path, LoadMode::HotReload).iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["once"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4793,7 +5276,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ⑰ 판독·파싱 불가 파일은 원샷 제거가 한 바이트도 바꾸지 않는다(BOM · 잘린 JSON).
+    /// ⑰ 판독·파싱 불가 파일은 원샷 제거가 한 바이트도 바꾸지 않는다(이중 BOM · 잘린 JSON).
     #[test]
     fn oneshot_removal_leaves_unreadable_schedule_byte_identical() {
         let dir = std::env::temp_dir().join(format!(
@@ -4804,7 +5287,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("schedule.json");
         for bytes in [
-            &b"\xEF\xBB\xBF{\"jobs\":[{\"id\":\"once1\",\"at\":1}]}"[..],
+            &b"\xEF\xBB\xBF\xEF\xBB\xBF{\"jobs\":[{\"id\":\"once1\",\"at\":1}]}"[..],
             &b"{\"jobs\":[{\"id\":\"once1\""[..],
         ] {
             std::fs::write(&p, bytes).unwrap();
@@ -7276,6 +7759,29 @@ mod h2_schedule_hold_tests {
         }
         done(&s);
     }
+
+    /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · R4) 옛 스위치(생산자·축)를 끈 채여도 예약 글은 창 위에 쓰지 않고 큐로 간다 —
+    /// 글 길 판독이 못 보는 창(선택 표시가 아직 안 그려진 허락 창)과 codex 권유 창까지.
+    #[test]
+    fn r4_schedule_push_never_types_on_a_dialog_with_the_old_knobs_off() {
+        let (d, s) = rig("r4-gate");
+        s.seat_cache.store(crate::governance::SeatState::Occupied.as_u8(), Ordering::Relaxed);
+        let j = periodic("hb", 5);
+        let bash = include_str!("testdata/answer_gate/claude_bash.txt");
+        let key_only = bash.replace("❯ 1. Yes", "  1. Yes");
+        for (i, scr) in [bash, key_only.as_str()].iter().enumerate() {
+            for (k, v) in [("CYS_MACHINE_INJECT_HOLD", "0"), ("CYS_MACHINE_INJECT_HOLD_AXES", "0"), ("CYS_MACHINE_INJECT_HOLD", "1")] {
+                let _k = HKnobGuard::set(&[(k, v)]);
+                h_paint(&s, scr);
+                s.pending_queue.lock().unwrap().clear(); // 같은 예약의 앞 글이 남아 있으면 중복으로 합친다
+                let r = deliver_push(&d, &j, s.id, &format!("[heartbeat] {i}{k}{v}"), None);
+                assert_eq!(r, Ok("queued(modal)"), "화면 {i} · {k}={v}");
+                assert_eq!(queue(&s).len(), 1);
+            }
+        }
+        assert_eq!(h_ledger_count(&d, "schedule"), 0, "창 위에 직접 쓴 글이 있다");
+        done(&s);
+    }
 }
 
 // ═══════════ ★(0.14.43 · C8) 스케줄 직접 push(inject_on) 인계 뒤 입력줄 계수 계상 ═══════════
@@ -8811,6 +9317,51 @@ mod s_a_push_tests {
         let _ = s.child.lock().unwrap().kill();
     }
 
+    /// ★1.1.28(TICKET=cysr-1128-fence2-1226) 여러 줄 예약 글은 claude 좌석에 줄마다 싸여 가고(이름표가 첫 표식의 맨 앞 · 표식을 걷으면 원문 그대로), 꼬리표가
+    /// 안 붙을 글 · 다른 에이전트 · 표식을 안 켠 좌석은 종전 봉투와 같은 바이트다. 입력칸 대조용 기록은 원문이다.
+    #[cfg(unix)]
+    #[test]
+    fn multi_line_push_is_fenced_line_by_line_on_a_claude_seat_only() {
+        let (d, s0) = rig("fence2-sched");
+        done(&s0);
+        let f = |t: &str| format!("\x1b[200~{t}\x1b[201~");
+        let six = "[heartbeat] 주간 집계\n[최근 7일]\n\n• 도구 채택: 없음\n• 비용: $0.00\n(끝)";
+        let lines = format!("{}\n{}\n\n{}\n{}\n{}\r", f("[heartbeat] 주간 집계"), f("[최근 7일]"), f("• 도구 채택: 없음"), f("• 비용: $0.00"), f("(끝)"));
+        let two = "[schedule j] 첫 줄\n둘째 줄";
+        for (i, (agent, bp, text, want)) in [
+            ("claude", true, six, lines.clone()),
+            ("claude", true, two, format!("{}\r", f(two))),
+            ("codex", true, six, format!("{}\r", f(six))),
+            ("claude", false, six, format!("{}\r", f(six))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = std::env::temp_dir().join(format!("cys-fence2-{}-{i}", std::process::id()));
+            let s = d
+                .create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, Some(format!("worker-{}", i + 1)), 24, 80)
+                .expect("seat");
+            crate::governance::test_wait_seat_runs(&s, "cat", &[]);
+            d.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+            s.agent_seen.store(true, Ordering::Relaxed);
+            s.bracketed_paste.store(bp, Ordering::Relaxed);
+            h_paint(&s, H_IDLE_SCREEN);
+            assert_eq!(deliver_push(&d, &job("fence2"), s.id, text, None), Ok("pushed"), "{i}");
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::fs::metadata(&out).map_or(0, |m| m.len() as usize) < want.len() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let got = std::fs::read(&out).unwrap_or_default();
+            let _ = std::fs::remove_file(&out);
+            assert!(got == want.as_bytes(), "{i}: {:?}\n want {want:?}", String::from_utf8_lossy(&got));
+            assert_eq!(String::from_utf8(got).unwrap().replace("\x1b[200~", "").replace("\x1b[201~", ""), format!("{text}\r"), "{i}: 표식을 걷으면 원문");
+            let flat = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert_eq!(flat(&s.inject_track.last_body().unwrap().norm), flat(text), "{i}: 입력칸 대조용 기록 = 원문");
+            done(&s);
+        }
+    }
+
     /// Refuses every admission: zero bytes.
     struct Refuse;
     impl crate::agent_write::Proof for Refuse {
@@ -8951,3 +9502,8 @@ mod s_a_push_tests {
         done(&s);
     }
 }
+
+#[cfg(test)]
+mod overlap_red_tests;
+#[cfg(test)]
+mod sweep_1224_tests;

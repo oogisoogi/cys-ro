@@ -3,7 +3,7 @@
 
 계약(출처: _research/Paperclip_박사급_연구보고서.md §4 P0-1):
 - 체크아웃은 원자적이다: 락 획득은 POSIX mkdir(원자적)로, 경쟁 시 정확히 1명만 승리.
-- 충돌 = 409(exit 9): 살아있는 소유자가 있다는 뜻 — 재시도 금지(Never retry a 409).
+- 충돌 = 409(exit 9): 소유자 생존 또는 진행 중 소유권 확인 불가 — 재시도 금지(Never retry a 409).
 - stale 판정은 시간 TTL이 아니라 run-liveness: 소유 pid가 죽었을 때만 락을 회수(adopt).
   adopt도 원자적: 기존 락 디렉터리 rename(원자적, 1명만 성공) 후 새로 획득.
 - blocker는 "done"만 해소로 친다(cancelled는 미해소 잔존). 미해소 blocker가 있으면 체크아웃 거부(exit 4).
@@ -171,6 +171,13 @@ except ImportError:  # Windows
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+
+# 1124(TICKET=cysr-1124-win-replace-1217): 대장·잠금 owner·게이트 마커의 원자 교체는 공용 되풀이를 지난다
+#   (윈 일시 거부 5·32·33 만 짧게 되풀이 · 맥·리눅스 = os.replace 1회 그대로). 형제 부재(팩 스큐) = os.replace.
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
 
 ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # 개인경로 하드코딩 금지(pack scan gate) — env 또는 CWD(워크스페이스 루트에서 호출)
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
@@ -453,7 +460,7 @@ def _ensure_gate_marker():
         tmp = "%s.tmp.%s.%s" % (p, os.getpid(), uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(_now() + "\n")
-        os.replace(tmp, p)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, p)   # 1124: 윈 일시 거부 되풀이
     except OSError as e:
         print("verify-gate: 활성 마커 기록 실패(%s) — 마커 없음 취급(보수측 거부·B3)" % e,
               file=sys.stderr)
@@ -660,8 +667,11 @@ def _write_guard_claim(task_id, pid_arg, surface=None, claim_pid=None):
     else:
         pid_val, pid_src = os.getppid(), "caller(자기 pane checkout)"  # _acquire_lock 관례 동일
     rec = {"task_id": task_id, "pid": pid_val, "pid_source": pid_src, "ts": _now()}
-    with contextlib.suppress(OSError):
+    try:
         _write_json_atomic(os.path.join(TASKS_DIR, ".guard-claim.%s" % sid), rec)
+    except OSError as e:   # fail-open 계약(checkout exit 불변) — 다만 조용히 삼키지 않는다(1124)
+        print("warn: guard-claim 기록 실패(%s) — completion-guard 미바인딩(fail-open)" % e,
+              file=sys.stderr)
 
 
 def _remove_guard_claims(task_id):
@@ -737,22 +747,40 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
                 print(f"warn: wlock 획득 실패(과경합) — 무락 진행: {task_id}", file=sys.stderr)
                 break
             time.sleep(0.02)
+    if not acquired:
+        _WLOCK_DEGRADED.n = getattr(_WLOCK_DEGRADED, "n", 0) + 1   # 1124 fix2(F6): 무락 구간의 쓰기는 되풀이 0(아래 _write_json_atomic)
     try:
-        yield
+        yield acquired
     finally:
         if acquired:
             with contextlib.suppress(OSError):
                 os.rmdir(path)
+        else:
+            _WLOCK_DEGRADED.n -= 1
+
+
+# 1124 fix2(F6): _wlock 이 무락 degrade 로 들어간 깊이. 0 보다 크면 그 안의 태스크 JSON 쓰기는 윈 되풀이를 하지 않는다 —
+#   잠금 없는 읽기-고치기-쓰기가 되풀이(≈3초)로 늦게 성공하면 그 사이 잠금을 쥔 쪽이 쓴 갱신을 덮는다(f7e73c016 과 같은 원칙).
+#   스레드별(threading.local) — 한 스레드의 무락 구간이 다른 스레드의 잠금 쥔 쓰기에 새지 않게(codex r1 MINOR).
+import threading as _threading  # noqa: E402 — 이 계수 전용
+_WLOCK_DEGRADED = _threading.local()
 
 
 def _write_json_atomic(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)  # 원자적 교체
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        # 1124: 윈 일시 거부 되풀이 — _wlock 무락 degrade 구간이면 종전 1회(fix2 F6)
+        (_lock.replace_with_retry if (_lock is not None and not getattr(_WLOCK_DEGRADED, "n", 0)) else os.replace)(tmp, path)
+    except BaseException:
+        # 끝내 실패 = 예외 그대로(호출부 exit≠0) · 대장 옆 .tmp 잔재는 남기지 않는다(1124)
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _read_task(task_id):
@@ -784,13 +812,11 @@ def _pid_alive(pid):
         return True
     if override == "dead":
         return False
-    try:
-        os.kill(int(pid), 0)
+    # 윈도우는 OpenProcess 로 확인한다. 구팩·판독 불가는 회수 근거가 아니다.
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
         return True
-    except (ProcessLookupError, ValueError, TypeError):
-        return False
-    except PermissionError:
-        return True  # 존재하지만 남의 프로세스
+    probe = getattr(_lock, "pid_alive", None)
+    return probe is None or probe(pid)
 
 
 def _read_owner(task_id):
@@ -885,7 +911,9 @@ def _write_owner(lock, rec):
         f.flush()
         os.fsync(f.fileno())
     try:
-        os.replace(tmp, os.path.join(lock, "owner.json"))
+        # 1124: 윈 일시 거부 되풀이 — 총 대기 ≈3.05초 ≪ OWNER_WRITE_GRACE_SEC(30) 라 되풀이 중 owner 없는 잠금이
+        #   adopt 되지 않는다 · 잠금 사라짐(FileNotFound·WinError 3) 은 되풀이 대상 아님 = 즉시 False(의미 불변)
+        (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, os.path.join(lock, "owner.json"))   # 1124
         return True
     except (FileNotFoundError, NotADirectoryError, OSError):
         try:
@@ -895,13 +923,55 @@ def _write_owner(lock, rec):
         return False
 
 
-def _acquire_lock(task_id, owner_id, pid=None):
+def _checkout_holder(task_id):
+    try:
+        holder = _read_owner(task_id)
+        return holder if holder is None or isinstance(holder, dict) else {}
+    except (OSError, UnicodeDecodeError):
+        return {}  # 판독 불가. 락 부재(None)로 보지 않는다.
+
+
+def _owner_conflict(task, holder, owner_id):
+    """진행 중에는 장부의 워커 이름과 락을 함께 본다. 호출 셸의 종료는 좌석 종료가 아니다."""
+    locked = (holder or {}).get("owner_id")
+    if task.get("status") == "in_progress":
+        current = task.get("owner")
+        if current and current != locked:
+            return holder is not None or current != owner_id
+        if holder is not None and locked != owner_id:
+            # 구판 pid 는 명시 여부를 모른다. 이 호스트의 명시 --pid 만 자동 회수 근거다.
+            if (not locked or current != locked or holder.get("pid_source") != "explicit"
+                    or holder.get("host") != socket.gethostname()):
+                return True
+    return holder is not None and locked != owner_id and _pid_alive(holder.get("pid"))
+
+
+def _checkout_conflict(task, holder):
+    who = task.get("owner") or (holder or {}).get("owner_id") or "unknown"
+    print(f"conflict(409): 소유자 {who} 생존 또는 확인 불가 — 재시도 금지, 다른 태스크로 이동. "
+          f"좌석 종료 확인 후 javis_task.py release {task['id']} --owner '<담당자>' --force --force-reason '<사유>'",
+          file=sys.stderr)
+    return EXIT_CONFLICT
+
+
+def _ownership_busy(task_id):
+    """소유권을 바꾸는 명령은 쓰기락 없이 진행하지 않는다 — 다른 호출이 방금 적은 담당자를 지운다."""
+    print(f"conflict(409): 다른 명령이 {task_id} 의 담당자를 바꾸는 중 — 아무것도 바꾸지 않았다. 잠시 뒤 한 번 더 실행하라.",
+          file=sys.stderr)
+    return EXIT_CONFLICT
+
+
+def _acquire_lock(task_id, owner_id, pid=None, task=None):
     """mkdir 원자성 기반 CAS. 반환: ('acquired'|'conflict'|'adopted', owner_dict|None)
 
-    pid 기본값은 호출자(부모 프로세스) — CLI 자신의 pid는 즉시 종료되어 liveness 근거가
-    못 되기 때문. 장수 프로세스(워커 pane 등)에 묶으려면 --pid로 명시.
+    pid 기본값은 호출자(부모 프로세스). 장수 프로세스(워커 pane 등)에 묶으려면 --pid로 명시.
     """
     lock = _lock_dir(task_id)
+    if task is None:
+        task = _read_task(task_id) or {}
+    # lock 디렉터리가 사라져도 진행 중인 다른 워커의 장부를 덮지 않는다.
+    if not os.path.isdir(lock) and _owner_conflict(task, None, owner_id):
+        return "conflict", None
     owner_rec = {
         "owner_id": owner_id,
         "pid": pid if pid is not None else os.getppid(),
@@ -909,6 +979,8 @@ def _acquire_lock(task_id, owner_id, pid=None):
         "user": getpass.getuser(),
         "acquired_at": _now(),
     }
+    if pid is not None and pid > 0:
+        owner_rec["pid_source"] = "explicit"
     try:
         os.mkdir(lock)  # ← 원자적: 경쟁 시 1명만 성공
         if not _write_owner(lock, owner_rec):
@@ -916,11 +988,21 @@ def _acquire_lock(task_id, owner_id, pid=None):
         return "acquired", owner_rec
     except FileExistsError:
         pass
-    holder = _read_owner(task_id)
+    holder = _checkout_holder(task_id)
+    if _owner_conflict(task, holder, owner_id):
+        return "conflict", holder
     if holder and holder.get("owner_id") == owner_id:
-        return "acquired", holder  # 자기 재진입(멱등)
-    if holder and _pid_alive(holder.get("pid")):
-        return "conflict", holder  # 살아있는 소유자 = 409
+        # 자기 재진입(멱등). 살아 있는 pid 를 명시했으면 그것으로 고쳐 적는다 — 구판 기록(출처 모르는 pid)이
+        #   남으면 그 좌석이 죽은 뒤에도 아무도 이어받지 못한다.
+        if (owner_rec.get("pid_source") == "explicit" and _pid_alive(pid)
+                and (holder.get("pid"), holder.get("pid_source"), holder.get("host"))
+                != (pid, "explicit", owner_rec["host"])):
+            if _iso_to_epoch(holder.get("acquired_at")) is not None:
+                owner_rec["acquired_at"] = holder["acquired_at"]
+            if not _write_owner(lock, owner_rec):
+                return "conflict", None
+            return "acquired", owner_rec
+        return "acquired", holder
     if holder is None:
         # owner.json 미기록: 방금 획득한 경쟁자의 "기록 창"일 수 있음 — grace 이내면 409
         try:
@@ -952,9 +1034,11 @@ def _acquire_lock(task_id, owner_id, pid=None):
     return "adopted", owner_rec
 
 
-def _release_lock(task_id, owner_id, force=False):
+def _release_lock(task_id, owner_id, force=False, expected=...):
     lock = _lock_dir(task_id)
     holder = _read_owner(task_id)
+    if expected is not ... and holder != expected:
+        return False
     if not os.path.isdir(lock):
         return True
     if not force and holder and holder.get("owner_id") != owner_id:
@@ -1039,11 +1123,9 @@ def cmd_checkout(a):
         return EXIT_BLOCKED
     # ── B6: 게이트 평가 '전' 생존 소유자 선확인 — 산 소유자 충돌은 exit 9 우선(무통지).
     #    자기 재진입(owner 동일)은 _acquire_lock 멱등 경로에 위임. TOCTOU 는 아래 CAS 가 최종심.
-    holder = _read_owner(a.id)
-    if holder and holder.get("owner_id") != a.owner and _pid_alive(holder.get("pid")):
-        print(f"conflict(409): 살아있는 소유자 {holder.get('owner_id')} — 재시도 금지, "
-              "다른 태스크로 이동", file=sys.stderr)
-        return EXIT_CONFLICT
+    holder = _checkout_holder(a.id)
+    if _owner_conflict(task, holder, a.owner):
+        return _checkout_conflict(task, holder)
     # ── T1 brief 게이트(--brief · hard 경로 — 조건 05①·21①·28): javis_brief_lint 의
     #    hard(2)=verify[] 형식 위반만 exit 6 거부. 경고(1)는 stderr 로 흘리고 통과(fail-open).
     #    인세션 Agent/Task 경고 경로는 hooks/brief-lint-warn.sh 별도(여긴 티켓 연동 위임 전용).
@@ -1088,16 +1170,20 @@ def cmd_checkout(a):
         print("verify-gate WARN: calibrated 강등 상태(demoted_at=%s — 조건 07② quick 상한 "
               "위반 반복) — 재캘리브레이션 전 신뢰 강등(비차단·재게이트 권고)"
               % _spec_b2.get("demoted_at"), file=sys.stderr)
-    verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid)
-    if verdict == "conflict":
-        who = (holder or {}).get("owner_id", "unknown")
-        print(f"conflict(409): 살아있는 소유자 {who} — 재시도 금지, 다른 태스크로 이동", file=sys.stderr)
-        return EXIT_CONFLICT
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
+    with _wlock(a.id) as held:  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
+        if not held:
+            return _ownership_busy(a.id)
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        if task["status"] in TERMINAL_STATUSES:
+            print(f"conflict: task is terminal ({task['status']}) — 재시도 금지", file=sys.stderr)
+            return EXIT_CONFLICT
+        # 소유권 획득도 같은 임계구역에서 한다. 두 호출이 모두 todo 를 보고 왔을 수 있다.
+        verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid, task=task)
+        if verdict == "conflict":
+            return _checkout_conflict(task, holder)
         task["status"] = "in_progress"
         task["owner"] = a.owner
         if gate == "grandfather":
@@ -1136,15 +1222,21 @@ def cmd_release(a):
         print("error: --force는 --force-reason '<사유>' 필수 — 무검증 탈취 금지(G11)",
               file=sys.stderr)
         return EXIT_USAGE
-    if not _release_lock(a.id, a.owner, force=a.force):
-        holder = _read_owner(a.id)
-        print(f"conflict(409): 락 소유자 불일치 (holder={(holder or {}).get('owner_id')})", file=sys.stderr)
-        return EXIT_CONFLICT
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화
-        task = _read_task(a.id)          # 락 안 재독
+    # --force 도 확인한 소유권만 해제한다. 대기 중 재배정되면 새 락·장부·claim 모두 보존한다.
+    owner, holder = task.get("owner"), _read_owner(a.id)
+    with _wlock(a.id) as held:  # checkout 과 같은 쓰기락 안에서 소유권 해제부터 장부 갱신까지
+        if not held:
+            return _ownership_busy(a.id)
+        task = _read_task(a.id)
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        if (task.get("owner") != owner
+                or not _release_lock(a.id, a.owner, force=a.force, expected=holder)
+                or os.path.isdir(_lock_dir(a.id))):  # 시간 초과로 무락 진행한 checkout 이 재획득
+            current = _checkout_holder(a.id)
+            print(f"conflict(409): 락 소유자 불일치 (holder={(current or {}).get('owner_id')})", file=sys.stderr)
+            return EXIT_CONFLICT
         if a.force:
             task.setdefault("force_history", []).append(
                 {"at": _now(), "by": a.owner, "reason": a.force_reason})
@@ -1154,7 +1246,7 @@ def cmd_release(a):
                 task["status"] = "todo"
             task["updated_at"] = _now()
             _write_json_atomic(_task_path(a.id), task)
-    _remove_guard_claims(a.id)  # B1(§2-1): 바인딩 해제 — guard 무발동 복귀
+        _remove_guard_claims(a.id)  # 새 checkout 의 claim 을 지우지 않게 해제와 함께 처리
     print(f"released: {a.id}")
     return EXIT_OK
 
@@ -1482,6 +1574,7 @@ def cmd_set_status(a):
     guard_deferred = False  # B2: guard 미검증 잔존 → evidence 'verify-deferred' 라벨 병기 예약
     guard_bypass_rec = None  # E1-1(R-08): 안전밸브·자동강등으로 고위험 보류를 우회한 기록(원장)
     if a.status == "done":
+        owner, holder = task.get("owner"), _checkout_holder(a.id)
         # ── B2 guard deferred 검사(조건 04①·20② 우선순위 통일 — 20② 채택 · cheap-first):
         #    <id>.guard.json 미해소 판정 = **내구 신호 합성**(G1 — _guard_unresolved:
         #    deferred ∨ last_verdict=VERIFY_FAIL ∨ block_count>0 ∨ last_sig≠None · 전부
@@ -1600,11 +1693,18 @@ def cmd_set_status(a):
                                   "hint": "안착 후 재시도 또는 --settled-override '<사유>'"},
                                  ensure_ascii=False), file=sys.stderr)
                 return EXIT_BLOCKED
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON read-modify-write 직렬화 — 동시 mutator lost-update 차단
+    with _wlock(a.id) as held:  # 완료 검사 중 반납·재인수한 작업의 잠금을 풀지 않는다.
+        if a.status == "done" and not held:
+            return _ownership_busy(a.id)
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
             return EXIT_NOTFOUND
+        # 못 읽는 소유 기록({})은 앞뒤가 같으면 전처럼 마친다 — 막으면 그 작업은 사람이 고칠 때까지 끝나지 않는다.
+        if a.status == "done" and (task.get("owner") != owner or _checkout_holder(a.id) != holder):
+            print(f"conflict(409): {a.id} 완료 검사 중 담당자가 바뀜 — "
+                  "현재 담당자와 owner.json을 확인한 뒤 완료를 다시 요청하라.", file=sys.stderr)
+            return EXIT_CONFLICT
         # W2-1 전이표(T0a 이식): 터미널 전이는 in_progress|in_review에서만. 락 안 재독 상태 기준 —
         # 어떤 변이보다 먼저 검사(거부 시 무변이 반환). CYS_TASK_TRANSITION_GATE=warn|off 안전밸브.
         if a.status in TERMINAL_STATUSES and task.get("status") not in TERMINAL_FROM:

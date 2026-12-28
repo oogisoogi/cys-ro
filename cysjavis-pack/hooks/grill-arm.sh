@@ -55,4 +55,7 @@ except Exception:
 [ -n "$REQ" ] || REQ="grill-me skill invocation"
 
 "$CYS_PY" "$GATE_PY_N" begin --request "$REQ" >/dev/null 2>&1
+RC=$?
+# 1124 readerr: begin 이 마커를 못 읽어 건너뛰었으면(3) 그 밖 실패도 포함해 기록 1줄 — 차단은 여전히 0.
+[ "$RC" -eq 0 ] || cys_hook_fail grill-arm "$RC" "grill_gate:begin"
 exit 0

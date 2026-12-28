@@ -844,5 +844,152 @@ class R7Wiring(Base):
             importlib.reload(javis_owner)
 
 
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 원장이 있는데 읽기 1회 거부 → 아무것도 쓰지 않음 ──────────────
+#   고장 = builtins.open 의 그 경로 읽기만 처음 1회 PermissionError(윈 백신·동기화 점유 모의) · 쓰기(fdopen·os.open)는 그대로.
+#   고치기 전 = 빈 값으로 접어 되씀(할 일 next_id 1부터 · 이월 파일 지워짐 · 직전 턴 덮임).
+import builtins as _bi_re
+import contextlib as _ctx_re
+import importlib.util as _iu_re
+import io as _io_re
+from unittest import mock as _mock_re
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = _bi_re.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with _mock_re.patch("builtins.open", fake):
+        yield hit
+
+
+def _bytes(p):
+    with open(p, "rb") as f:
+        return f.read()
+
+
+class R12ReadErr1124(Base):
+    def _main(self, argv, stdin="", deny=None):
+        spec = _iu_re.spec_from_file_location("javis_owner_re1124", TOOL)
+        m = _iu_re.module_from_spec(spec)
+        out = _io_re.StringIO()
+        with _mock_re.patch.dict(os.environ, self.env, clear=True):
+            spec.loader.exec_module(m)
+            cm = _deny_read_once(deny) if deny else _ctx_re.nullcontext([])
+            with cm as hit, _mock_re.patch.object(sys, "stdin", _io_re.StringIO(stdin)), \
+                    _ctx_re.redirect_stdout(out), _ctx_re.redirect_stderr(_io_re.StringIO()):
+                rc = m.main(argv)
+        if deny:
+            self.assertEqual(len(hit), 1, "주입이 닿지 않음")
+        txt = out.getvalue().strip()
+        return rc, (json.loads(txt.splitlines()[-1]) if txt else None)
+
+    def _odir(self):
+        return self.env["CYS_OWNER_DIR"]
+
+    def _write(self, p, obj):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+
+    def test_todo_add_keeps_unreadable_ledger(self):
+        self.tool("todo", "add", "--what", "첫 일", "--what", "둘째 일")
+        tp = os.path.join(self._odir(), "todo.json")
+        before = _bytes(tp)
+        rc, res = self._main(["todo", "add", "--what", "셋째 일"], deny=tp)
+        self.assertEqual(rc, 1, res)
+        self.assertEqual(res.get("reason"), "state_unreadable", res)
+        self.assertEqual(_bytes(tp), before, "못 읽은 할 일 원장을 덮음")
+        self.assertEqual(len(self.tool("todo", "list")["items"]), 2)
+
+    def test_notify_set_keeps_unreadable_config(self):
+        self.tool("notify", "set", "--channel", "phone")
+        cp = os.path.join(self._odir(), "config.json")
+        before = _bytes(cp)
+        rc, res = self._main(["notify", "set", "--all-done", "on"], deny=cp)
+        self.assertEqual((rc, res.get("reason")), (1, "state_unreadable"), res)
+        self.assertEqual(_bytes(cp), before, "못 읽은 설정을 덮음")
+
+    def test_todo_done_does_not_ignore_unreadable_config(self):
+        """codex r1: 끝 표시가 못 읽은 설정을 기본값(전역 알림 끔)으로 따라 알림 의무 없이 done 을 쓰면 안 된다."""
+        self.tool("todo", "add", "--what", "첫 일")
+        self.tool("notify", "set", "--all-done", "on")
+        tp, cp = os.path.join(self._odir(), "todo.json"), os.path.join(self._odir(), "config.json")
+        before = _bytes(tp)
+        rc, res = self._main(["todo", "done", "1", "--evidence", "끝냄"], deny=cp)
+        self.assertEqual((rc, res.get("reason")), (1, "state_unreadable"), res)
+        self.assertEqual(_bytes(tp), before, "설정을 못 읽었는데 끝 표시를 씀")
+
+    def test_prompt_hook_keeps_unreadable_carry(self):
+        carry = os.path.join(self._odir(), "carry", "7.json")
+        self._write(carry, {"items": [{"k": "second", "text": "앞 턴 다시 보기"}]})
+        before = _bytes(carry)
+        rc, out = self._main(["hook", "prompt"], json.dumps({"prompt": "보고서 정리해 줘"}), deny=carry)
+        self.assertEqual((rc, out), (3, None))
+        self.assertTrue(os.path.exists(carry), "못 읽은 이월 파일을 지움")
+        self.assertEqual(_bytes(carry), before)
+        self.assertFalse(os.path.exists(os.path.join(self._odir(), "turns", "7.json")), "이월을 못 읽었는데 새 턴을 씀")
+
+    def test_prompt_hook_keeps_unreadable_turn(self):
+        turn = os.path.join(self._odir(), "turns", "7.json")
+        self._write(turn, {"start_ts": 1.0, "owner": True, "prompt_excerpt": "앞 오너 턴(정산 전)"})
+        before = _bytes(turn)
+        rc, out = self._main(["hook", "prompt"], json.dumps({"prompt": "보고서 정리해 줘"}), deny=turn)
+        self.assertEqual((rc, out), (3, None))
+        self.assertEqual(_bytes(turn), before, "못 읽은 직전 턴을 새 턴으로 덮음")
+
+    def test_session_hook_skips_only_settle(self):
+        turn = os.path.join(self._odir(), "turns", "7.json")
+        carry = os.path.join(self._odir(), "carry", "7.json")
+        self._write(turn, {"start_ts": 1.0, "owner": True, "prompt_excerpt": "앞 오너 턴"})
+        self._write(carry, {"items": [{"k": "saved", "text": "규칙 하나"}]})
+        tb, cb = _bytes(turn), _bytes(carry)
+        rc, out = self._main(["hook", "session"], json.dumps({"source": "clear"}), deny=carry)
+        self.assertEqual(rc, 0)
+        self.assertIn("오너 책상", self.ctx(out))                 # 규칙·규약 싣기는 그대로
+        self.assertEqual((_bytes(turn), _bytes(carry)), (tb, cb), "이월을 못 읽었는데 정산해 덮음")
+        ev = _bytes(os.path.join(self._odir(), "events.jsonl")).decode("utf-8")
+        self.assertIn('"hook.skip"', ev)                          # 기록 1줄
+
+    def test_settle_does_not_use_unreadable_config(self):
+        """codex r2 MINOR: 정산(settle_turn)이 설정을 못 읽으면 기본값(자기 점검 켬)으로 이월을 쓰지 않는다 —
+        SessionStart = 정산만 건너뜀(규칙 싣기 그대로) · UserPromptSubmit = 훅 전체 건너뜀(rc 3)."""
+        self.tool("notify", "set", "--selfcheck", "off")
+        turn = os.path.join(self._odir(), "turns", "7.json")
+        carry = os.path.join(self._odir(), "carry", "7.json")
+        cp = os.path.join(self._odir(), "config.json")
+        self._write(turn, {"start_ts": 1.0, "owner": True, "prompt_excerpt": "앞 오너 턴"})
+        self._write(carry, {"items": [{"k": "saved", "text": "규칙 하나"}]})
+        tb, cb = _bytes(turn), _bytes(carry)
+        rc, out = self._main(["hook", "session"], json.dumps({"source": "clear"}), deny=cp)
+        self.assertEqual(rc, 0)
+        self.assertIn("오너 책상", self.ctx(out))
+        self.assertEqual((_bytes(turn), _bytes(carry)), (tb, cb), "설정을 못 읽었는데 정산해 덮음")
+        rc, out = self._main(["hook", "prompt"], json.dumps({"prompt": "보고서 정리해 줘"}), deny=cp)
+        self.assertEqual((rc, out), (3, None))
+        self.assertEqual((_bytes(turn), _bytes(carry)), (tb, cb), "설정을 못 읽었는데 정산해 덮음")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "posix 비-root(chmod 000)")
+    def test_shell_hook_records_one_line_and_keeps_carry(self):
+        carry = os.path.join(self._odir(), "carry", "7.json")
+        self._write(carry, {"items": [{"k": "second", "text": "앞 턴"}]})
+        before = _bytes(carry)
+        os.chmod(carry, 0)
+        try:
+            out = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "보고서 정리해 줘"})
+        finally:
+            os.chmod(carry, 0o600)
+        self.assertIsNone(out)
+        self.assertEqual(_bytes(carry), before)
+        log = _bytes(os.path.join(self.env["CYS_STATE_DIR"], "hook-errors.log")).decode("utf-8").splitlines()
+        rows = [ln for ln in log if " owner-desk " in ln and "rc=3" in ln]
+        self.assertEqual(len(rows), 1, log)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -33,6 +33,16 @@ import os
 import re
 import shutil
 import sys
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1124 · 첫 형제 import)
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_guard_register.py:613).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_REL = ("templates", "seat-CLAUDE.md")
@@ -253,7 +263,10 @@ def seed_trust(cfg_path, keys):
     if not os.path.isfile(cfg_path):
         return "config-absent", cfg_path
     import tempfile
-    for _ in range(CAS_TRIES):
+    denials = 0                      # 1124(master#f11b0f44): 윈 교체 일시 거부 = 다시 읽기부터(CAS 시도로 세지 않음)
+    cas = 0
+    while cas < CAS_TRIES:
+        cas += 1
         try:
             with open(cfg_path, "rb") as f:
                 b0 = f.read()
@@ -283,13 +296,20 @@ def seed_trust(cfg_path, keys):
             if b1 != b0:
                 os.remove(tmp)
                 continue
-            os.replace(tmp, cfg_path)
+            os.replace(tmp, cfg_path)       # 교체 1회 — 윈 일시 거부면 아래에서 기다린 뒤 다시 읽고 다시 계획(옛 tmp 재교체 금지)
         except OSError as e:
             if tmp:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
+            _d = getattr(_lock, "transient_retry_delay", None)
+            _d = _d(e, denials + 1) if _d is not None else None
+            if _d is not None:
+                denials += 1
+                cas -= 1
+                _lock._sleep(_d)
+                continue
             return "failed", "%s: %s" % (cfg_path, e)
         try:
             with open(cfg_path, "rb") as f:

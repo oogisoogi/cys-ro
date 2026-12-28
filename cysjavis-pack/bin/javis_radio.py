@@ -1003,46 +1003,71 @@ def _write_cursor(path, seq):
     javis_lock.atomic_write_json(path, {"seq": int(seq), "ts": _now()})
 
 
-def quarantined_seqs(ticket, node):
+def _quarantine_rows(ticket, path, ambiguous=None):
+    index = None
+    for r in _jsonl_read(path)[0]:
+        s, th = r.get("seq"), r.get("thread")
+        if not isinstance(s, int): continue
+        if th not in THREADS:  # 격리 시점에 한 방에만 있던 글을 제외하면 옛 줄은 별도로 방류한다.
+            if index is None: index = {t: _by_id(read_thread(ticket, t)[0]) for t in THREADS}
+            hits = [t for t in THREADS if (m := index[t].get(str(s))) and ("ts" not in r or
+                    isinstance(r["ts"], (int, float)) and isinstance(m.get("ts"), (int, float)) and m["ts"] <= r["ts"])]
+            th = hits[0] if len(hits) == 1 else "legacy"
+            if ambiguous is not None and len(hits) > 1:
+                ambiguous.setdefault(s, set()).update(hits)
+        yield (th, s), r
+
+
+def quarantined_seqs(ticket, node, thread=DEFAULT_THREAD, *, delivery=False):
     """펜스·pause 격리 대장의 합집합(seq 기준 **멱등 집합**). 물리적 중복 행이 있어도
     방류 전문 표면화는 seq 당 1회다(AA29 §6.3 추가문).
 
     ★두 필드는 층위가 다르다 — 섞으면 방류가 기배달로 오판된다:
       · `stdin_delivered` = 그 건에 stdin 직배달이 실제 있었는가(**불변 사실**). false 가
         한 행이라도 있으면 false 로 접는다 — '기배달 아님'의 충분조건(§3.4(d)·A24).
-      · `released`        = §6.2 방류가 수행됐는가(**상태**). true 가 한 행이라도 있으면 true.
+      · `released`        = §6.2 방류가 수행됐는가(**상태**). 각 대장에서 한 번이라도 방류돼야 true.
     """
     out = {}
+    ambiguous = {}
     for kind, p in (("fence", fence_ledger(ticket, node)), ("pause", pause_ledger(ticket, node))):
-        recs, _ = _jsonl_read(p)
-        for r in recs:
-            s = r.get("seq")
-            if not isinstance(s, int):
-                continue
+        released = {}
+        for s, r in _quarantine_rows(ticket, p, ambiguous if kind == "pause" else None):
             cur = out.get(s)
             if cur is None:
-                cur = {"seq": s, "grade": r.get("grade"), "from": r.get("from"),
+                cur = {"seq": s[1], "thread": s[0], "legacy": not r.get("thread"), "grade": r.get("grade"), "from": r.get("from"),
                        "stdin_delivered": bool(r.get("stdin_delivered")),
-                       "released": False, "kind": kind, "label": None, "batch": None}
+                       "released": True, "kind": kind, "label": None, "batch": None}
                 out[s] = cur
             if not r.get("stdin_delivered"):
                 cur["stdin_delivered"] = False
-            if r.get("released"):
-                cur["released"] = True
+            released[s] = released.get(s, False) or bool(r.get("released"))
             if r.get("label"):
                 cur["label"] = r["label"]
             if r.get("batch"):
                 cur["batch"] = r["batch"]
             if kind == "pause":
                 cur["kind"] = "pause"       # pause 격리는 확인 레코드 요구가 붙는다
-    return out
+        for s, done in released.items():
+            if not done:
+                out[s]["released"] = False
+    # 배달할 때만 후보 방에서도 본다. 방류·확인·집계는 원래 legacy 한 건으로 남긴다.
+    if thread is not None or delivery:
+        for seq, rooms in ambiguous.items():
+            q = out[("legacy", seq)]
+            for room in rooms:
+                if not q["released"] or (room, seq) not in out:
+                    out[room, seq] = q
+    return out if thread is None else {s: q for (th, s), q in out.items() if th == thread}
 
 
-def delivery_state(ticket, node):
-    """seq → {leg: state}. §3.11(c): '기배달' 은 state=INJECTED 기록이 있을 때만 참이다."""
+def delivery_state(ticket, node, thread=None):
+    """seq → {leg: state}. §3.11(c): '기배달' 은 state=INJECTED 기록이 있을 때만 참이다.
+    seq 는 대화방마다 따로 센다 — thread 를 주면 그 방의 기록만 본다(방을 안 적은 옛 기록은 빠져 전문이 나온다)."""
     recs, _ = _jsonl_read(delivery_ledger(ticket, node))
     out = {}
     for r in recs:
+        if thread is not None and r.get("thread") != thread:
+            continue
         s, leg = r.get("seq"), r.get("leg")
         if isinstance(s, int) and leg:
             out.setdefault(s, {})[leg] = r.get("state")
@@ -1292,6 +1317,10 @@ def _cmd_send_locked(a, ticket, thread, node, evidence):
     try:
         text_masked, nmask = javis_scrub.scrub(text)
         ev_masked = javis_scrub.scrub_obj(evidence)
+        # ★1.1.24(⑧): 표시 전용 부가 칸(사유·강등 사유)도 가린다 — to·refs·confidence 는 배달·대조에 쓰여 그대로.
+        reason_masked = javis_scrub.scrub(a.reason or "")[0]
+        if demotion_reason:
+            demotion_reason = javis_scrub.scrub(demotion_reason)[0]
     except Exception as e:
         sys.stderr.write("scrub 실행 불능(%s) — 마스킹 미보장 저장 금지(fail-closed)\n" % e)
         return EXIT_ERROR
@@ -1301,7 +1330,7 @@ def _cmd_send_locked(a, ticket, thread, node, evidence):
            "grade": grade, "epistemic": epistemic, "text": text_masked,
            "refs": [r for r in (a.refs or "").split(",") if r.strip()],
            "evidence": ev_masked, "verified": verified,
-           "masked": nmask, "reason": a.reason or ""}
+           "masked": nmask, "reason": reason_masked}
     if confidence:
         rec["confidence"] = confidence
     if demoted_from:
@@ -1337,7 +1366,7 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
     ★AA27: ⓪진위 게이트에서 강등된 건(`stdin_privileged=False`)은 수신자 leg 를 수행하지
       않되 **master 사본은 강등 사유를 동봉해 유지**한다 — 최고 배달 특권 남용 시도가
       master 에게 즉시 보이게 하는 것이 이 조문의 목적이다."""
-    seq = rec["seq"]
+    seq, thread = rec["seq"], rec["thread"]
     header = "[radio %s seq=%d]" % (ticket, seq)     # A30(d) 수신측 중복·지연 식별 근거
     body = "%s %s [BLOCKER] %s" % (header, rec.get("reason") or "", rec.get("text") or "")
     if demotion_reason:
@@ -1352,48 +1381,48 @@ def _blocker_stdin_legs(ticket, sender, rec, stdin_privileged=True, demotion_rea
         if paused:
             # §9.1 후단 — append 는 수행했고 stdin leg 만 정지시켜 격리 대장에 편입한다.
             _jsonl_append(pause_ledger(ticket, node),
-                          {"seq": seq, "grade": rec["grade"], "from": sender,
+                          {"seq": seq, "thread": thread, "grade": rec["grade"], "from": sender,
                            "stdin_delivered": False, "ts": _now(), "why": "pause: %s" % hits,
                            "label": PAUSE_RELEASE_LABEL})
             continue
         if _fenced(meta, node, seq):
             # §3.4(a)② 펜스 게이트 — 확인 불능도 펜스 중으로 취급(fail-closed).
             _jsonl_append(fence_ledger(ticket, node),
-                          {"seq": seq, "grade": rec["grade"], "from": sender,
+                          {"seq": seq, "thread": thread, "grade": rec["grade"], "from": sender,
                            "stdin_delivered": False, "ts": _now(), "why": "fence"})
             continue
         ok, detail = cys_send_queued(node, body)
         _jsonl_append(delivery_ledger(ticket, node),
-                      {"seq": seq, "leg": "recipient", "state": "ENQUEUED" if ok else "FAILED",
-                       "ts": _now(), "idem_key": "radio-%s-%d-%s" % (ticket, seq, node),
+                      {"seq": seq, "thread": thread, "leg": "recipient", "state": "ENQUEUED" if ok else "FAILED",
+                       "ts": _now(), "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, seq, node),
                        "detail": detail})
         if ok:
             # §3.11(c) ENQUEUED→INJECTED 전이 — 관측 표면이 '큐 비었음'을 주면 주입 확정.
             #   조회 불능·미제공은 미주입(fail-closed) 유지 → 델타에 전문 동승한다.
-            _probe_and_mark_injected(ticket, node, [seq])
+            _probe_and_mark_injected(ticket, node, [seq], thread)
 
     # (c) master 사본 — 수신자 배달·격리·강등 여부와 무관하게 즉시. 영속 로그가 단일 진실.
     _jsonl_append(_tp(ticket, ".master-copy-log"),
-                  {"seq": seq, "from": sender, "grade": rec["grade"], "ts": _now(),
+                  {"seq": seq, "thread": thread, "from": sender, "grade": rec["grade"], "ts": _now(),
                    "reason": rec.get("reason"), "text": rec.get("text"),
                    "demotion_reason": demotion_reason,
                    "evidence": rec.get("evidence")})
     if paused:
         _jsonl_append(pause_ledger(ticket, "master"),
-                      {"seq": seq, "grade": rec["grade"], "from": sender,
+                      {"seq": seq, "thread": thread, "grade": rec["grade"], "from": sender,
                        "stdin_delivered": False, "ts": _now(), "why": "pause(master 사본)",
                        "label": PAUSE_RELEASE_LABEL})
     else:
         ok, detail = cys_send_queued("master", body)
         _jsonl_append(delivery_ledger(ticket, "master"),
-                      {"seq": seq, "leg": "master_copy", "state": "ENQUEUED" if ok else "FAILED",
-                       "ts": _now(), "idem_key": "radio-%s-%d-master" % (ticket, seq),
+                      {"seq": seq, "thread": thread, "leg": "master_copy", "state": "ENQUEUED" if ok else "FAILED",
+                       "ts": _now(), "idem_key": "radio-%s-%s-%d-master" % (ticket, thread, seq),
                        "detail": detail})
         if ok:
-            _probe_and_mark_injected(ticket, "master", [seq], leg="master_copy")
+            _probe_and_mark_injected(ticket, "master", [seq], thread, leg="master_copy")
 
 
-def _probe_and_mark_injected(ticket, node, seqs, leg="recipient"):
+def _probe_and_mark_injected(ticket, node, seqs, thread, leg="recipient"):
     """§3.11(c) — 주입 확인 성공 시에만 state=INJECTED 를 대장에 추가한다.
     실패·조회 불능은 아무것도 쓰지 않는다(ENQUEUED 유지 = 미주입 취급 = fail-closed)."""
     if not seqs:
@@ -1402,14 +1431,14 @@ def _probe_and_mark_injected(ticket, node, seqs, leg="recipient"):
         return
     for s in seqs:
         _jsonl_append(delivery_ledger(ticket, node),
-                      {"seq": s, "leg": leg, "state": "INJECTED", "ts": _now(),
-                       "idem_key": "radio-%s-%d-%s" % (ticket, s, node)})
+                      {"seq": s, "thread": thread, "leg": leg, "state": "INJECTED", "ts": _now(),
+                       "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, s, node)})
 
 
-def promote_injected(ticket, node):
+def promote_injected(ticket, node, thread):
     """build_delta **직전** 호출 — 아직 ENQUEUED 인 leg 를 관측 표면으로 재확인해
     INJECTED 로 전이시킨다. 전이가 없으면 그 건은 델타에 전문 동승한다(소실 0회 우선)."""
-    st = delivery_state(ticket, node)
+    st = delivery_state(ticket, node, thread)
     pend = [s for s, legs in st.items()
             if "INJECTED" not in legs.values() and "ENQUEUED" in legs.values()]
     if not pend:
@@ -1420,8 +1449,8 @@ def promote_injected(ticket, node):
     for s, legs in legs_by_seq.items():
         for lg in legs:
             _jsonl_append(delivery_ledger(ticket, node),
-                          {"seq": s, "leg": lg, "state": "INJECTED", "ts": _now(),
-                           "idem_key": "radio-%s-%d-%s" % (ticket, s, node)})
+                          {"seq": s, "thread": thread, "leg": lg, "state": "INJECTED", "ts": _now(),
+                           "idem_key": "radio-%s-%s-%d-%s" % (ticket, thread, s, node)})
 
 
 def _fenced(meta, node, seq):
@@ -1480,7 +1509,7 @@ def _quarantine_nonblocker(ticket, node, rec, why="fence"):
     """AA29 §6.3 — 비BLOCKER 격리 대장 기입 주체는 **수신자 watcher 단독**이다.
     (BLOCKER 는 송신 게이트가 이미 기입했다 — seq 멱등이라 중복 행이 생겨도 방류는 1회.)"""
     _jsonl_append(fence_ledger(ticket, node),
-                  {"seq": rec.get("seq"), "grade": rec.get("grade"), "from": rec.get("from"),
+                  {"seq": rec.get("seq"), "thread": rec.get("thread"), "grade": rec.get("grade"), "from": rec.get("from"),
                    "stdin_delivered": False, "ts": _now(), "why": why})
 
 
@@ -1510,7 +1539,7 @@ def fence_retro_notice(ticket, node, meta, records, thread=DEFAULT_THREAD):
     return fresh
 
 
-def _cap_body(body, seq):
+def _cap_body(body, seq, ticket, thread):
     """A5-R01 — 단일 레코드 본문이 RECORD_BODY_CAP(8KB)을 넘으면 바이트 경계로 절단하고
     '전문은 read' 지시자를 붙인다. 표면화 캡(16KB)을 단일 초대형 레코드가 통째로 우회하는
     경로 차단(errors='ignore' 로 멀티바이트 경계 절단의 깨진 꼬리를 버린다)."""
@@ -1518,8 +1547,9 @@ def _cap_body(body, seq):
     if len(raw) <= RECORD_BODY_CAP:
         return body
     head = raw[:RECORD_BODY_CAP].decode("utf-8", "ignore")
-    return head + ("\n   … [초대형 레코드 절단 — 전문은 javis_radio.py read --from %s 로 열람]"
-                   % seq)
+    # read --from 은 해당 seq를 제외한다.
+    return head + ("\n   … [초대형 레코드 절단 — 전문은 javis_radio.py read --from %s --ticket %s --thread %s 로 열람]"
+                   % (seq - 1, ticket, thread))
 
 
 def build_delta(ticket, node, thread, cursor, records, meta,
@@ -1536,8 +1566,8 @@ def build_delta(ticket, node, thread, cursor, records, meta,
       · cycle 복원 회수(recovery=True)에서는 위 압축·종결 규칙을 적용하지 않고 전 건 전문
         재표기한다 — '전문 표면화 정확히 1회' 회계가 clear 시점에 리셋되기 때문(A22).
     """
-    quar = quarantined_seqs(ticket, node)
-    deliv = delivery_state(ticket, node)
+    quar = quarantined_seqs(ticket, node, thread)
+    deliv = delivery_state(ticket, node, thread)
     shown = surfaced_seqs(ticket, node, thread)      # A2-CONC-02 — 스레드별 표시 대장
     sealed = sealed_seqs(records)
     rset = retracted_ids(records)
@@ -1565,13 +1595,18 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         #   펜스를 판정에 **전혀 쓰지 않아** 비BLOCKER 메시지가 펜스 중에도 그대로
         #   표면화됐다(freeze 오염 차단이라는 §6 의 존재 이유가 무력). 이제 표면화 결정
         #   직전 META(재독본)로 판정하고, 격리 편입을 대장에 **즉시** 기록한다(A12 §6.3).
-        if q is None and enforce_fence and _fenced(meta, node, seq):
+        if enforce_fence and _fenced(meta, node, seq):
+            if q is not None:
+                continue  # 대장 방류와 현재 펜스는 별개다. 이미 기록한 건은 중복 기입하지 않는다.
             _quarantine_nonblocker(ticket, node, rec)
             quar[seq] = {"seq": seq, "grade": rec.get("grade"), "from": rec.get("from"),
                          "stdin_delivered": False, "released": False,
                          "kind": "fence", "label": None, "batch": None}
             continue                            # 격리 — 표면화도 정착도 아니다
         if q is not None and not q.get("released"):
+            if q.get("thread") == "legacy":
+                sys.stderr.write("방 미상 seq=%d 보류 — 일시정지 해제 후 javis_radio.py resume-release --ticket %s --node %s\n"
+                                 % (seq, ticket, node))
             # ★격리는 cycle 복원(recovery)에서도 유지한다 — 미방류분은 애초에 표면화된
             #   적이 없으므로 회수 대상이 아니며(대장이 보존한다), 회수가 격리를 우회하면
             #   §6 리뷰 격리에 구멍이 난다.
@@ -1580,6 +1615,8 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         form = "full"
         if recovery:
             form = "full"
+        elif q is not None and q.get("thread") == "legacy" and seq in shown:
+            form = "shown"  # 앞 번호가 아직 격리라 커서가 멈춰 있어도 전문은 한 번만
         elif q is not None and q.get("released"):
             form = "full"                       # §6.2·A24(c) 방류분은 전문 1회 표면화 보장
         elif is_unknown(rec):
@@ -1633,7 +1670,7 @@ def build_delta(ticket, node, thread, cursor, records, meta,
                 for lg, st in (deliv.get(rec.get("seq")) or {}).items():
                     if st == "ENQUEUED":
                         _jsonl_append(delivery_ledger(ticket, node),
-                                      {"seq": rec.get("seq"), "leg": lg,
+                                      {"seq": rec.get("seq"), "thread": thread, "leg": lg,
                                        "state": "CANCEL_REQUESTED", "ts": _now(),
                                        "detail": "전문 동승 직후 취소 요청 — 직발 큐는 "
                                                  "트랜잭션 취소 불가(헤더 식별로 폴백)"})
@@ -1642,7 +1679,7 @@ def build_delta(ticket, node, thread, cursor, records, meta,
         #   비어있음)를 크기 무관 통과시켜, 피어 한 명이 수백 KB 메시지 하나로 워커 컨텍스트를
         #   한 턴에 무제한 주입할 수 있었다. 레코드 본문 자체를 8KB 로 절단하고 read 지시자를
         #   붙여 '한 턴 과대 유입 방지'라는 캡의 계약 목적을 단일 입력에도 관철한다.
-        body = _cap_body(body, rec.get("seq"))
+        body = _cap_body(body, rec["seq"], ticket, thread)
         b = len(body.encode("utf-8")) + 1
         if size + b > SURFACE_CAP_BYTES and lines:
             hidden.append(rec)
@@ -1655,14 +1692,15 @@ def build_delta(ticket, node, thread, cursor, records, meta,
     if hidden:
         lines.append("")
         lines.append("[은닉 %d건 — 다음 wake 에 자동 동승 · 조기 열람은 "
-                     "javis_radio.py read --from <seq>]" % len(hidden))
+                     "javis_radio.py read --from %s --ticket %s --thread %s]"
+                     % (len(hidden), min(r["seq"] for r in hidden) - 1, ticket, thread))
         for rec in hidden:
             lines.append("  · seq=%s grade=%s from=%s" %
                          (rec.get("seq"), rec.get("grade"), rec.get("from")))
     if lines:
         lines.append("")
-        lines.append("[ack 지시] 이 turn 안에 `javis_radio.py ack --ticket %s --node %s <seq>` 로 "
-                     "수용 커서를 기록하라 — 기록 없으면 clear 시 재배달된다(§4.7(b))." % (ticket, node))
+        lines.append("[ack 지시] 이 turn 안에 `javis_radio.py ack --ticket %s --node %s --thread %s <seq>` 로 "
+                     "수용 커서를 기록하라 — 기록 없으면 clear 시 재배달된다(§4.7(b))." % (ticket, node, thread))
     payload = "\n".join(lines)
     return payload, displayed, settled, hidden
 
@@ -1706,7 +1744,7 @@ def _generation():
 def surfaceable_records(ticket, node, cursor, records, meta, quar=None):
     """표면화 후보 — build_delta 의 필터와 같은 판정(관리·자기발신·봉인·격리·펜스 제외).
     wake 판정(FYI digest)과 pause 보류가 같은 집합을 보게 하는 단일 정의다."""
-    quar = quar if quar is not None else quarantined_seqs(ticket, node)
+    quar = quar if quar is not None else quarantined_seqs(ticket, node, None, delivery=True)
     sealed = sealed_seqs(records)
     out = []
     for r in records:
@@ -1715,10 +1753,10 @@ def surfaceable_records(ticket, node, cursor, records, meta, quar=None):
             continue
         if s in sealed or is_mgmt(r) or r.get("from") == node:
             continue
-        q = quar.get(s)
+        q = quar.get((r.get("thread", DEFAULT_THREAD), s))
         if q is not None and not q.get("released"):
             continue
-        if q is None and _fenced(meta, node, s):
+        if _fenced(meta, node, s):
             continue
         out.append(r)
     return out
@@ -1742,14 +1780,14 @@ def pause_hold(ticket, node, cursor, records, meta):
     heartbeat 는 계속하고 표면화만 멈춘다(pause 허용 상한 = 관측·저장·보고).
     보류분은 pause 격리 대장에 편입되어 `resume-release` 로만 방류된다 — 종전 구현은
     pause 를 아예 확인하지 않아 kill-switch 중에도 델타가 워커 컨텍스트로 유입됐다."""
-    quar = quarantined_seqs(ticket, node)
+    quar = quarantined_seqs(ticket, node, None, delivery=True)
     held = []
     for r in surfaceable_records(ticket, node, cursor, records, meta, quar):
         s = r["seq"]
-        if s in quar:
+        if (r.get("thread", DEFAULT_THREAD), s) in quar:
             continue                # 이미 격리(방류 대기) — 중복 편입 금지
         _jsonl_append(pause_ledger(ticket, node),
-                      {"seq": s, "grade": r.get("grade"), "from": r.get("from"),
+                      {"seq": s, "thread": r.get("thread"), "grade": r.get("grade"), "from": r.get("from"),
                        "stdin_delivered": False, "ts": _now(),
                        "why": "pause: 표면화 보류(§9.2)", "label": PAUSE_RELEASE_LABEL})
         held.append(s)
@@ -1758,32 +1796,32 @@ def pause_hold(ticket, node, cursor, records, meta):
 
 def fyi_hold(ticket, node, candidates):
     """§5.2(d) — FYI 단독 신규는 wake 를 발동하지 않는다(digest 코얼레싱).
-    (surface_now, note). 비FYI 가 하나라도 있으면 즉시 표면화하며 FYI 는 동승한다.
+    (surface_now, note, 다음 판정 시각). 비FYI 가 하나라도 있으면 즉시 표면화하며 FYI 는 동승한다.
     보류가 30분을 넘기면 단독 digest 1회를 내보낸다 — 무기한 미도달을 막는 상한이다."""
     hp = _tp(ticket, ".fyi-hold-%s.json" % _safe(node))
     if not candidates:
-        return False, ""
+        return False, "", None
     if any((r.get("grade") or "") != "FYI" for r in candidates):
         if os.path.exists(hp):
             try:
                 os.unlink(hp)
             except OSError:
                 pass
-        return True, ""
+        return True, "", None
     st = _read_json(hp, default=None) or {}
     first = st.get("first_ts")
     now = _now()
     if not isinstance(first, (int, float)):
         javis_lock.atomic_write_json(hp, {"first_ts": now,
                                           "seqs": [r.get("seq") for r in candidates]})
-        return False, "FYI 단독 %d건 — 보류(digest 코얼레싱)" % len(candidates)
+        return False, "FYI 단독 %d건 — 보류(digest 코얼레싱)" % len(candidates), now + FYI_DIGEST_SEC
     if now - first < FYI_DIGEST_SEC:
-        return False, "FYI 단독 %d건 — 보류 %.0fs" % (len(candidates), now - first)
+        return False, "FYI 단독 %d건 — 보류 %.0fs" % (len(candidates), now - first), first + FYI_DIGEST_SEC
     try:
         os.unlink(hp)
     except OSError:
         pass
-    return True, "FYI digest(%.0f분 경과 — 단독 1회)" % (FYI_DIGEST_SEC / 60.0)
+    return True, "FYI digest(%.0f분 경과 — 단독 1회)" % (FYI_DIGEST_SEC / 60.0), None
 
 
 def _write_hb(ticket, node, last_surfaced_ts, generation):
@@ -1794,8 +1832,8 @@ def _write_hb(ticket, node, last_surfaced_ts, generation):
                                   "generation": generation})
 
 
-def _poll_signature(ticket, thread):
-    """A5-R03 — watcher 폴 무변경 판정용 서명. 스레드 세그먼트(mtime/size)·META·pause 상태의
+def _poll_signature(ticket, thread, node):
+    """A5-R03 — watcher 폴 무변경 판정용 서명. 스레드 세그먼트(mtime/size)·META·내 격리 대장·pause 상태의
     스냅샷. 무변경이면 전 스레드 재통독·전 아카이브 재-SHA256(verify_rotation)을 건너뛴다 —
     종전엔 신규가 0건이어도 매 5초 전량 재판독+재해시가 노드×티켓마다 8시간 지속됐다."""
     parts = []
@@ -1805,11 +1843,14 @@ def _poll_signature(ticket, thread):
             parts.append((os.path.basename(p), st.st_size, st.st_mtime_ns))
         except OSError:
             parts.append((os.path.basename(p), -1, -1))
-    try:
-        st = os.stat(meta_path(ticket))
-        parts.append(("META", st.st_size, st.st_mtime_ns))
-    except OSError:
-        parts.append(("META", -1, -1))
+    # 방류는 새 글 없이 대장에만 적힐 수 있다. 없는 대장은 매번 같은 값으로 둔다.
+    for key, p in (("META", meta_path(ticket)), ("pause", pause_ledger(ticket, node)),
+                   ("fence", fence_ledger(ticket, node))):
+        try:
+            st = os.stat(p)
+            parts.append((key, st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append((key, -1, -1))
     parts.append(("paused", paused_now()[0]))
     return tuple(parts)
 
@@ -1866,6 +1907,7 @@ def cmd_wait(a):
     last_surfaced = None
     polls = 0
     last_sig = None
+    fyi_due = None
     try:
         while True:
             polls += 1
@@ -1878,9 +1920,10 @@ def cmd_wait(a):
                 return EXIT_OK
 
             # ★A5-R03 — 세그먼트·META·pause 무변경이면 재판독·재해시·표면화를 통째로 건너뛴다.
-            sig = _poll_signature(ticket, thread)
-            if sig != last_sig:
+            sig = _poll_signature(ticket, thread, node)
+            if sig != last_sig or (fyi_due is not None and _now() >= fyi_due):
                 last_sig = sig
+                fyi_due = None  # 새 판정에서도 FYI 단독 보류일 때만 다시 예약
                 records, diag = read_thread(ticket, thread)
                 _report_corruption(ticket, thread, diag)
                 _notify_rotation_problems(ticket, thread, verify_rotation(ticket, thread))
@@ -1914,9 +1957,9 @@ def cmd_wait(a):
                     if new_cur != cursor:
                         _write_cursor(cursor_path(ticket, node, thread), new_cur)
                 elif fseq > cursor:     # §4.2 wake 판정 = 단조 seq 비교 하나(카운트 기반 금지)
-                    promote_injected(ticket, node)      # §3.11(c) ENQUEUED→INJECTED 재확인
+                    promote_injected(ticket, node, thread)  # §3.11(c) ENQUEUED→INJECTED 재확인
                     cand = surfaceable_records(ticket, node, cursor, records, meta)
-                    go, note = fyi_hold(ticket, node, cand)
+                    go, note, fyi_due = fyi_hold(ticket, node, cand)
                     if go or not cand:
                         payload, disp, settled, _h = build_delta(ticket, node, thread, cursor,
                                                                  records, meta)
@@ -1958,7 +2001,7 @@ def _emit(ticket, node, payload, displayed, thread=DEFAULT_THREAD):
     플레이스홀더를 반환하면(실제 내용 미출력) surfaced 등재·커서 전진을 **하지 않는다** —
     종전엔 전송 실패 콘텐츠가 '표시됨'으로 회계돼 다음 wake 부터 스텁으로 영구 축소됐다."""
     scrubbed, ok = _second_scrub(payload)
-    print(scrubbed)
+    print(scrubbed, flush=True)
     if not ok:
         return False                    # 다음 폴에 재시도 — 커서·surfaced 미기록
     for s in sorted(x for x in displayed if isinstance(x, int)):
@@ -2152,10 +2195,11 @@ def cmd_done_check(a):
     if not ok:
         sys.stderr.write(msg + "\n")
         return code
-    quar = quarantined_seqs(ticket, node)
     reasons = []
 
+    pending = {}
     all_records = []
+    quar = quarantined_seqs(ticket, node, None)
     for th in THREADS:
         recs_th, _ = read_thread(ticket, th)
         all_records.extend(recs_th)
@@ -2175,15 +2219,24 @@ def cmd_done_check(a):
             if to and node not in to:
                 continue
             seq = r["seq"]
-            q = quar.get(seq)
+            q = quar.get((th, seq))
             if q is not None and not confirm_covers(ticket, node, seq, q):
                 reasons.append("pause 방류 확인 대기 [%s] seq=%d(batch=%s) — master 확인 레코드 "
-                               "부재로 인한 대기 · 워커 귀책 아님(A25(c))" % (th, seq, q.get("batch")))
+                               "부재 · 워커 귀책 아님(A25(c)) · `javis_radio.py confirm-release --ticket %s --node %s --thread %s --seqs %d`"
+                               % (th, seq, q.get("batch"), ticket, node, th, seq))
             elif seq > cursor or seq > ack:
+                pending.setdefault(th, seq)
                 reasons.append("미표면화/미수용 [%s] seq=%d(커서=%d ack=%d)" % (th, seq, cursor, ack))
             elif seq not in resolved:
+                pending.setdefault(th, seq)
                 reasons.append("resolve 레코드 부재 [%s] seq=%d — 반영·기각 기록 필요(§5.6)"
                                % (th, seq))
+
+    # 방을 가릴 수 없는 옛 격리 줄은 긴급 글이면 여기서 한 번만 확인을 요구한다.
+    for (th, seq), q in sorted(quar.items()):
+        if th == "legacy" and q.get("grade") in ("BLOCKER", "URGENT") and not confirm_covers(ticket, node, seq, q):
+            reasons.append("pause 방류 확인 대기 [방 미상] seq=%d — master 확인 레코드 부재 · 워커 귀책 아님(A25(c)) · "
+                           "`javis_radio.py confirm-release --ticket %s --node %s --thread legacy --seqs %d`" % (seq, ticket, node, seq))
 
     records = all_records
     rset = retracted_ids(records)
@@ -2208,9 +2261,11 @@ def cmd_done_check(a):
     if reasons:
         for r in reasons:
             print("[DONE-BLOCK] %s" % r)
-        print("복구 경로: 미표면화 건은 `javis_radio.py wait --ticket %s --node %s --once` "
-              "또는 `javis_radio.py read --ticket %s --from <seq>` 로 **강제 표면화**한 뒤 "
-              "ack·resolve 를 기록하고 재시도하라(AA38 ①)." % (ticket, node, ticket))
+        for th, seq in pending.items():
+            print("복구 경로: 미표면화 건은 `javis_radio.py wait --ticket %s --node %s --thread %s --once` 로 **강제 표면화**하고 "
+                  "전문은 `javis_radio.py read --ticket %s --thread %s --from %s` 로 확인하라. "
+                  "ack·resolve 에도 --thread %s 를 붙여 기록하고 재시도하라(AA38 ①)."
+                  % (ticket, node, th, ticket, th, seq - 1, th))
         print("done 게이트: BLOCK — exit %d" % EXIT_NO_EVIDENCE)
         return EXIT_NO_EVIDENCE
     print("done 게이트: PASS (미표면화 0 · resolve 완비 · 철회 인용 0 · 짝 증거 완비)")
@@ -2253,19 +2308,15 @@ def release_quarantine(ticket, node, kind=None, label=None, batch=None, by="rele
         ledgers.append(("pause", pause_ledger(ticket, node)))
     out = []
     for _k, ledger in ledgers:
-        rows, _ = _jsonl_read(ledger)
         state = {}
-        for r in rows:
-            s = r.get("seq")
-            if not isinstance(s, int):
-                continue
+        for s, r in _quarantine_rows(ticket, ledger):
             cur = state.setdefault(s, dict(r))
             if r.get("released"):
                 cur["released"] = True
         for s, r in sorted(state.items()):
             if r.get("released"):
                 continue
-            row = dict(r, seq=s, released=True, released_at=_now(), released_by=by)
+            row = dict(r, released=True, released_at=_now(), released_by=by)
             if label:
                 row["label"] = label
             if batch:
@@ -2325,7 +2376,7 @@ def confirm_covers(ticket, node, seq, q):
     is_bu = (q or {}).get("grade") in ("BLOCKER", "URGENT")
     batch = (q or {}).get("batch")
     for c in read_confirms(ticket, node):
-        if seq in (c.get("seqs") or []):
+        if q["seq"] in (c.get("seqs") or []) and (c.get("thread") == q["thread"] or (not c.get("thread") and q["legacy"])):
             return True                         # 개별 seq 확인은 등급 불문 충분
         if not is_bu and c.get("scope") == "batch" and batch and c.get("batch") == batch:
             return True                         # N/F 만 batch 확인으로 갈음
@@ -2357,12 +2408,12 @@ def cmd_resume_release(a):
     nodes = [a.node] if a.node else (list(meta.get("participants") or []) + ["master"])
     out = []
     for node in nodes:
-        batch = "B-%s-%s-%d" % (_safe(ticket), _safe(node), int(_now()))
+        batch = "B-%s-%s-%d" % (_safe(ticket), _safe(node), time.time_ns())
         freed = release_quarantine(ticket, node, kind="pause",
                                    label=PAUSE_RELEASE_LABEL, batch=batch, by="resume-release")
         if not freed:
             continue
-        quar = quarantined_seqs(ticket, node)
+        quar = quarantined_seqs(ticket, node, None)
         grades = {}
         bu = []
         for s in freed:
@@ -2371,7 +2422,7 @@ def cmd_resume_release(a):
             if g in ("BLOCKER", "URGENT"):
                 bu.append(s)
         rec = {"batch": batch, "node": node, "ts": _now(), "count": len(freed),
-               "grades": grades, "bu": sorted(bu), "seqs": sorted(freed),
+               "grades": grades, "bu": [s if th == DEFAULT_THREAD else (th, s) for th, s in sorted(bu)], "seqs": sorted(freed),
                "label": PAUSE_RELEASE_LABEL}
         _jsonl_append(batch_ledger(ticket, node), rec)
         notify_master(ticket, "pause-release",
@@ -2394,7 +2445,7 @@ def cmd_confirm_release(a):
     if not a.batch and not seqs:
         sys.stderr.write("확인 범위 필요: --batch <id> 또는 --seqs 1,2,3\n")
         return EXIT_USAGE
-    entry = {"batch": a.batch, "ts": _now(), "by": a.by or "master",
+    entry = {"batch": a.batch, "thread": a.thread, "ts": _now(), "by": a.by or "master",
              "scope": "batch" if a.batch and not seqs else "seqs", "seqs": seqs,
              "note": a.note or ""}
     # ★A2-CONC-04 — read-append-write 를 확인 락으로 원자화한다. atomic_write_json 자체는
@@ -2488,8 +2539,7 @@ def cmd_status(a):
                 "fences": meta.get("fences") or {}, "final_seq": finals,
                 "task_status": _task_status(t), "nodes": [],
                 "notify_fallback": len(_jsonl_read(_tp(t, ".notify-fallback.jsonl"))[0])}
-        master_copies = {r.get("seq") for r in _jsonl_read(_tp(t, ".master-copy-log"))[0]
-                         if isinstance(r.get("seq"), int)}
+        master_copies = {key for key, _ in _quarantine_rows(t, _tp(t, ".master-copy-log"))}
         for node in list(meta.get("participants") or []) + ["master"]:
             hb = _read_json(hb_path(t, node), default=None) or {}
             hb_ts = hb.get("ts")
@@ -2498,7 +2548,7 @@ def cmd_status(a):
             #   스레드별로 판정한다(worklog 커서가 results 신규 seq 를 가리지 않도록).
             cursor = _read_cursor(cursor_path(t, node))          # worklog 대표(표시용)
             ack = _read_cursor(ack_path(t, node))
-            quar = quarantined_seqs(t, node)
+            quar = quarantined_seqs(t, node, None)
             shown = surfaced_seqs(t, node)
             lst = hb.get("last_surfaced_ts")
             # A22 — '표면화 성공 ts 정체 + 신규 seq 존재' 조합이 배선 단절형 난청 신호다.
@@ -2528,7 +2578,10 @@ def cmd_status(a):
                   "open_batches": batches,
                   "unresolved_bu": sorted(_unresolved_bu(t, node))}
             if node == "master":
-                nd["unseen_blocker_copies"] = sorted(master_copies - shown)
+                # 번호는 방마다 따로다. 기본 방은 전처럼 번호만, 다른 방은 [방, 번호]. 방을 모르는 옛 줄은 기본 방과 견준다.
+                seen = {th: surfaced_seqs(t, node, th) for th in THREADS}
+                nd["unseen_blocker_copies"] = [s if th in (DEFAULT_THREAD, "legacy") else (th, s)
+                                               for th, s in sorted(master_copies) if s not in seen.get(th, shown)]
             info["nodes"].append(nd)
         out["tickets"].append(info)
     print(json.dumps(out, ensure_ascii=False, indent=1))
@@ -2696,30 +2749,43 @@ def cmd_close(a):
     # (v) 잔존 0 게이트 — 미방류 격리 + FAILED 미표면화. release **전**에 판정하므로 '아직
     #     방류되지 않은 격리'가 곧 residual 이다 — master 가 unfence/resume-release 로 먼저
     #     방류·표면화해야 close 가 통과한다(펜스·pause 격리를 close 가 몰래 방류하지 않는다).
-    master_copies = {r.get("seq") for r in _jsonl_read(_tp(ticket, ".master-copy-log"))[0]
-                     if isinstance(r.get("seq"), int)}
+    def close_deliveries(node):
+        # 옛 줄은 기록 당시 한 방으로 좁혀질 때만 귀속한다. INJECTED 판정에는 이 추정을 쓰지 않는다.
+        out = {}
+        for key, row in _quarantine_rows(ticket, delivery_ledger(ticket, node)):
+            if row.get("leg"):
+                out.setdefault(key, {})[row["leg"]] = row.get("state")
+        return out
+
+    master_copies = {key for key, _ in _quarantine_rows(ticket, _tp(ticket, ".master-copy-log"))}
     for node in parts + ["master"]:
-        for s, r in sorted(quarantined_seqs(ticket, node).items()):
+        for s, r in sorted(quarantined_seqs(ticket, node, None).items()):
             if not r.get("released"):
-                report["residual"].append("%s 격리 미방류 seq=%d" % (node, s))
+                report["residual"].append("%s 격리 미방류 [%s] seq=%d" % (node, *s))
         # A30(b): FAILED 는 stdin 배달이 없었던 건이므로 델타 전문 표기가 곧 복구 경로다.
         # 따라서 '미처리 FAILED' 는 아직 그 노드에 표면화되지 않은 건만을 뜻한다.
-        shown = surfaced_seqs(ticket, node)
-        for s, legs in delivery_state(ticket, node).items():
+        shown = {th: surfaced_seqs(ticket, node, th) for th in THREADS}
+        for (th, s), legs in close_deliveries(node).items():
+            if th == "legacy":  # 방 미상은 표시 대조 불가 — (iv) 방별 드레인만 요구한다.
+                continue
             for leg, st in legs.items():
-                if st != "FAILED" or s in shown:
+                if st != "FAILED" or s in shown[th]:
                     continue
-                if leg == "master_copy" and s in master_copies:
+                if leg == "master_copy" and (th, s) in master_copies:
                     continue
-                report["residual"].append("%s %s seq=%d FAILED 미표면화" % (node, leg, s))
+                cmd = "recover" if _read_cursor(cursor_path(ticket, node, th)) >= s else "wait --once"
+                report["residual"].append("%s/%s %s seq=%d FAILED 미표면화 — "
+                                          "`javis_radio.py %s --ticket %s --node %s --thread %s`"
+                                          % (node, th, leg, s, cmd, ticket, node, th))
 
     if report["drain_short"] or report["residual"]:
         if not a.force:
             for x in report["drain_short"] + report["residual"]:
                 print("[CLOSE-BLOCK] %s" % x)
             print("close 거부 — 드레인·잔존0 게이트 미통과(exit %d · 펜스·격리 무손상). 미표면화분은 "
-                  "해당 워커의 `wait --once`/`read` 로 강제 표면화하고, 격리분은 `unfence`/"
-                  "`resume-release` 로 방류한 뒤 재시도하라." % EXIT_NO_EVIDENCE)
+                  "해당 노드·방에서 `wait --once`, 커서가 지났으면 `recover`로 회수하고, "
+                  "격리분은 `unfence`/`resume-release` 로 방류한 뒤 재시도하라. "
+                  "회수 불가 시 원문 확인 후 최후 수단은 --force --force-reason (8자 이상)." % EXIT_NO_EVIDENCE)
             return EXIT_NO_EVIDENCE
         bypass = {"ts": _now(), "ticket": ticket, "by": a.node,
                   "reason": a.force_reason.strip(),
@@ -2740,11 +2806,11 @@ def cmd_close(a):
     #   취소 요청을 배달 대장에 남기고 수신측이 `[radio <티켓> seq=N]` 헤더로 '[closed-ticket
     #   지연 배달]'을 식별해 무시하게 한다(RADIO_CONTRACT §8.4).
     for node in parts + ["master"]:
-        for s, legs in sorted(delivery_state(ticket, node).items()):
+        for (th, s), legs in sorted(close_deliveries(node).items()):
             for leg, stt in legs.items():
                 if stt in ("ENQUEUED",):
                     _jsonl_append(delivery_ledger(ticket, node),
-                                  {"seq": s, "leg": leg, "state": "CANCEL_REQUESTED",
+                                  {"seq": s, "thread": th, "leg": leg, "state": "CANCEL_REQUESTED",
                                    "ts": _now(), "detail": "close 정리 — 직발 큐 취소 불가 · "
                                                            "지연 배달은 헤더로 식별해 무시"})
                     report["cancel_requested"] += 1
@@ -3200,6 +3266,7 @@ def build_parser():
     p.add_argument("--ticket", required=True)
     p.add_argument("--node", required=True, help="확인 대상 노드")
     p.add_argument("--batch", default="", help="방류 요약 id(batch 단위 확인)")
+    p.add_argument("--thread", default=DEFAULT_THREAD, choices=THREADS + ("legacy",), help="개별 확인 대화방(미상은 legacy)")
     p.add_argument("--seqs", default="", help="개별 확인 seq 목록(쉼표 구분 · B/U 용)")
     p.add_argument("--by", default="master")
     p.add_argument("--note", default="")

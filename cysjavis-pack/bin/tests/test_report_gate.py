@@ -601,6 +601,35 @@ class C16ReportScheduleGate(unittest.TestCase):
             res, _ = self._c16(t, [dict(self.PUSH_JOB)])
             self.assertEqual(res["status"], "PASS", res)   # 하위호환
 
+    # ── 1.1.25 판을 올린 뒤 데몬이 뒤에서 도는 점검(TICKET=cysr-1125-final-1224 · master#3a978684) ──
+    def test_the_daemons_background_check_keeps_the_schedule_and_soul_the_user_edited(self):
+        # 사용자가 5분 보고를 일부러 뺀 일정과 호칭 줄을 지운 soul — 건너뛰는 목록은 데몬 소스에서 그대로 읽는다.
+        rs = os.path.join(os.path.dirname(os.path.abspath(self.P.__file__)), "..", "..", "src", "bin", "cysd", "upgrade_check.rs")
+        if not os.path.isfile(rs):
+            self.skipTest("설치된 팩 — 데몬 소스 없음")
+        import re
+        import subprocess
+        with open(rs, encoding="utf-8") as f:
+            skips = re.findall(r'"([^"]+)"', re.search(r"const SKIPS: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1))
+        with tempfile.TemporaryDirectory() as t:
+            home, pack = os.path.join(t, "h"), os.path.join(t, "h", ".cys", "pack")
+            os.makedirs(pack)
+            keep = {"schedule.json": '{"jobs": [{"id": "mine", "every_minutes": 60, "action": "push", "to": "worker", "text": "x"}]}\n',
+                    "soul.md": "# 내 헌장\n\n내가 고쳐 쓴 글.\n"}
+            for n, body in keep.items():
+                with open(os.path.join(pack, n), "w", encoding="utf-8") as f:
+                    f.write(body)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "CMUX_", "CLAUDE"))}
+            env.update(HOME=home, CYS_PACK_DIR=pack, CYS_NO_AUTOSTART="1", PYTHONUTF8="1")
+            cmd = [sys.executable, "-B", os.path.abspath(self.P.__file__), "--fix", "--only", "C16.report-schedule", "--only", "C04.soul"]
+            for s in skips:
+                cmd += ["--skip", s]
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=60, env=env, cwd=home)
+            self.assertIn("preflight:", r.stdout, r.stderr[-500:])
+            for n, body in keep.items():
+                with open(os.path.join(pack, n), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), body, "뒤에서 도는 점검이 사용자가 고친 %s 를 되돌렸다\n%s" % (n, r.stdout))
+
     # ── 12-08 부서 팩 거짓 실패(TICKET=c16-dept-pack-1208) ──
     # 부서 일정 시드(javis_dept_schedule.OWNER_SCOPE)는 owner-progress-gate-5min 을 일부러 뺀다
     # (부서마다 돌면 중복 보고). C16 이 부서 팩에서 그 잡을 요구하면 FAIL 이 거짓이고, --fix 는

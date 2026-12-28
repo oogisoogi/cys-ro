@@ -53,10 +53,13 @@ def load_src(src, name, d):
 
 
 FAIL_LINE = "· master: 기동 실패 — 나머지 역할 계속 진행"
-FAIL_OUT = "· master: claude 재기동…\n%s\nrestore 완료: 재기동 0 · 실패 1" % FAIL_LINE
+# ★(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 4) 실물 Rust 는 원래 대화 기동 줄의 Return 을 보낸 뒤 역할별 증거 줄을 찍는다 —
+#   기동 실패(준비 대기 시간초과 등)는 그 뒤에 온다. 증거 줄 없는 출력은 「기동 0 회차」 라 시도로 세지 않는다(B2 ⓓⓔ).
+RETURNED = "· master: 원래 대화 기동 줄 Return 보냄(surface:7)"
+FAIL_OUT = "· master: claude 재기동…\n%s\n%s\nrestore 완료: 재기동 0 · 실패 1" % (RETURNED, FAIL_LINE)
 RC_ERR = "[restore] · master: 기동 실패 rc=1\n"
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-QUIET_OUT = "· master: claude 재기동…\nrestore 완료: 재기동 1 · 실패 0"
+QUIET_OUT = "· master: claude 재기동…\n%s\nrestore 완료: 재기동 1 · 실패 0" % RETURNED
 EMPTY_SEAT = {"surface": "surface:7", "pid": 70, "exited": False, "agent_alive": None, "seat": "empty"}
 
 

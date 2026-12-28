@@ -80,7 +80,7 @@ mod unix_dispatch {
             let env = vec![("HOME".into(), root.to_string_lossy().into_owned()),
                 ("ZDOTDIR".into(), root.to_string_lossy().into_owned())];
             let surface = self.daemon.create_surface_with_env(Some(root.to_string_lossy().into_owned()),
-                Some("ignored".into()), None, None, 24, 80, &env, None, None).unwrap();
+                Some("ignored".into()), None, None, 24, 80, &env, None, None, None).unwrap();
             self.owned.push(surface.clone());
             // Legacy intent classification fixture only. No receiver/native/write proof is minted.
             *surface.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));

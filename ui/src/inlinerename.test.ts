@@ -437,6 +437,20 @@ describe("★배선의 동작 — 카드(실제 startRename)", () => {
     label.fire("keydown", key("Enter"));
     expect(ws).toEqual({ id: 1, name: UNTITLED });
   });
+  it("고치는 사이 그 탭이 새 부서의 것이 되었으면 확정하지 않는다 — 옛 이름이 남으면 새 부서를 옛 부서로 알고 지운다(TICKET=cysr-1128-close-1228)", () => {
+    const ws: Record<string, unknown> = { id: 1, name: "교육부", deptGen: "g1" };
+    const label = new FakeEl("교육부");
+    const c = card(ws, label);
+    c.start();
+    Object.assign(ws, { name: "행정부", deptGen: "g2" }); // 3초 점검이 다시 쓰인 번호를 새 부서로 맞춤
+    label.fire("keydown", key("Enter"));
+    expect(ws).toEqual({ id: 1, name: "행정부", deptGen: "g2" });
+    expect([c.renders.n, c.refocus.n]).toEqual([1, 1]);
+    c.start(); // 대조: 부서가 그대로면 저장된다
+    label.textContent = "우리 행정팀";
+    label.fire("keydown", key("Enter"));
+    expect(ws).toEqual({ id: 1, name: "우리 행정팀", deptGen: "g2" });
+  });
   it("(D4 #4 회귀 대조) 이름 없는 탭이 보여 주던 자동 이름(본부)을 그대로 두고 끝내면 저장값은 미정 그대로", () => {
     const ws: Record<string, unknown> = { id: 1, name: UNTITLED };
     const label = new FakeEl("본부");

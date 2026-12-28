@@ -7,6 +7,7 @@ import {
   hideAll,
   hideResult,
   MISSING_HIDE_MS,
+  RESULTS_MAX,
   persistable,
   restoreResults,
   resultsLabel,
@@ -102,6 +103,52 @@ function fakeBook(files: Record<string, { name: string; is_dir: boolean }[]>, t0
 }
 const rec = (text: string, uuid: string) => ({ uuid, parent: null, role: "assistant" as const, text, ts: null });
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("cx-cysr-ui3-1224 결과 경로 다시 말하기", () => {
+  const path = H + "/a.pdf";
+  it("만들기 전 답과 스트림 재전송 → 새 답 한 번만 재확인", async () => {
+    const t = fakeBook({ [H]: [] });
+    const a = rec(path, "a"), b = rec(path, "b");
+    t.book.onTail([a]);
+    await t.book.start();
+    await flush();
+    t.book.onTail([a, { ...a, uuid: null }]);
+    await t.book.tick();
+    expect(t.calls.filter(c => c === "list_dir").length).toBe(1);
+    t.book.onTail([b]);
+    await flush();
+    t.book.onTail([a, b]);
+    await flush();
+    expect(t.calls.filter(c => c === "list_dir").length).toBe(2);
+    t.files[H].push({ name: "a.pdf", is_dir: false });
+    t.book.onTail([rec(path, "c")]);
+    await flush();
+    expect(visibleResults(t.book.items).map(r => r.uuid)).toEqual(["c"]);
+  });
+  it("봤던 카드 · 저장 뒤 같은 답은 그대로 · 새 답은 확인 중에도 보이고 7일을 다시 셈", () => {
+    const c = { path, source: "reply" as const, uuid: "a", runId: null };
+    const old = withPresence({ ...addCandidates([], [c], 0)[0], seen: true }, false, null, 1);
+    const [back] = restoreResults(persistable([old]));
+    const gone = withPresence(back, false, null, DAY);
+    expect(addCandidates([gone], [c], DAY)[0]).toBe(gone);
+    const [next] = addCandidates([gone], [{ ...c, uuid: "b" }], DAY);
+    expect([next.exists, next.missingAt, next.seen]).toEqual([null, null, true]);
+    expect(visibleResults([next])).toEqual([next]);
+    expect(expireMissing([withPresence(next, false, null, DAY)], 7 * DAY + 1)[0].hidden).toBe(false);
+  });
+  it("스킬 승격과 새 답 순서 무관 · 숨긴 카드는 상한 안에서 그대로", () => {
+    const list = hideAll(seeded(RESULTS_MAX));
+    const first = withPresence({ ...list[0], hidden: false }, false, null, 1);
+    const reply = { path: first.path, source: "reply" as const, uuid: "new", runId: null };
+    const skill = { path: first.path, source: "skill" as const, uuid: null, runId: "run" };
+    for (const pair of [[reply, skill], [skill, reply]]) {
+      const next = addCandidates([first, ...list.slice(1)], [...pair, { ...reply, path: list[1].path }], 2);
+      expect([next[0].source, next[0].runId, next[0].exists]).toEqual(["skill", "run", null]);
+      expect(next[1]).toBe(list[1]);
+      expect(next.length).toBe(RESULTS_MAX);
+    }
+  });
+});
 
 describe("OB-O4 — 장부(대역) · 파일 삭제 0", () => {
   it("치우기·모두 치우기 = invoke 호출 0(파일 명령 0) · 저장소에 숨김 반영 · 다시 켜도 숨김", async () => {

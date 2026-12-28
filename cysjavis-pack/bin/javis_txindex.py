@@ -117,7 +117,7 @@ def _default_roots():
     env = os.environ.get("CYS_PROFILE_DIRS")
     if env:
         return [p.strip() for p in re.split(r"[:,]", env) if p.strip()]
-    return sorted(glob.glob(os.path.expanduser(DEFAULT_PROFILE_GLOB)))
+    return sorted(glob.glob(DEFAULT_PROFILE_GLOB.replace("~", glob.escape(os.path.expanduser("~")), 1)))
 
 
 def read_roots(roots_file):

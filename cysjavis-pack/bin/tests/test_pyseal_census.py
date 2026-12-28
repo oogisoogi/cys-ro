@@ -277,12 +277,17 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   벗기는 줄 0 · 값 "1" · os.environ 무변(복사본에만).
     "cysjavis-pack/bin/javis_preflight.py",
     "cysjavis-pack/bin/javis_role.py",
+    # ★2026-12-22 1.1.25 win-seal 등재. **봉인 점검 결과(등재 = 이 선언)**: 동봉 python 에게 사용자 폴더를 한 번 묻는 자식의
+    #   env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 **거는 방향**으로 싣는다(번들 안에 .pyc 를 쓰지 않는다).
+    "cysjavis-pack/bin/javis_runtime_tidy.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
     # ★2026-09-23 등재(TICKET=v115r4-dbg · 유입 = 995 검출 시험 D11·F5). **봉인 점검 결과(등재 = 이 선언)**:
     #   둘 다 **새 python 진입점이자 강제점이 맞다** — 자식(D11 = `sys.executable -c` 로 preflight C28 러너 ·
     #   F5 = 셸 훅 `dept-chat-inject.sh` → 그 안의 python)을 띄우며 자식 env 에 `PYTHONDONTWRITEBYTECODE="1"`
     #   을 직접 건다(D11 :58 · F5 :55). 자식이 팩 트리(D11 = 체크아웃 안 사본 팩 · F5 = 격리 팩)의 모듈을
     #   import 하므로 봉인이 없으면 그 트리에 __pycache__ 가 남는다(SEAL-1 계급) — 니들 보유는 정상.
+    # 시험이 cys-dept 를 자식으로 돌릴 때 봉인을 거는 방향 · 새 진입점·강제점 아님(TICKET=cx-cysr-fix-m1-1225).
+    "cysjavis-pack/bin/tests/test_cx_cysr_fix_m1_1225.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_d11_shared_profile_hooks.py",
     "cysjavis-pack/bin/tests/test_dbg_d3_f5_dept_intent.py",
     # ★2026-12-07 1.1.22 N5 등재(TICKET=cysr-1122-v0154-low) — 부서 이주 도구 빈칸 HOME 검체. **봉인 점검 결과(등재 = 이 선언)**:
@@ -382,6 +387,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   ② 짧은 PATH 재현 구간에서 그 키를 **지운다** = 현장 꼴(cys 환경값 없이 불린 preflight · 러너 47479576444)을 재현하는 시험 조건이며,
     #   바로 그 구간이 runtime 봉인 어긋남을 늘리지 않음을 스크립트가 전후 대조로 단언한다(preflight 가 탐침 자식에 봉인을 다시 건다).
     "scripts/tests/win-firstday/shortpath-gate.ps1",
+    # ★2026-12-22 1.1.25 win-seal 등재. **봉인 점검 결과(등재 = 이 선언)**: windows-build T3-P 가 러너 python 으로 부르는
+    #   설치본 시험 — 동봉 python·pip·uv 자식 env 에 `PYTHONDONTWRITEBYTECODE="1"` 을 싣는다(창 환경과 같은 조건).
+    "scripts/tests/win-runtime-packages/check.py",
     # ★2026-11-24 등재(1.1.19 · fix-1119-codex-r1 d2fa73e62 · TICKET=fix-1119-s16-census). **봉인 점검 결과(등재 = 이 선언)**:
     #   새 python 진입점도 제품 강제점도 **아니다**. U 서명 의식 스크립트(발행자 서명 기기에서만 사람이 돌림 · 설치본·사용자 기기 길 0)이고,
     #   니들은 `--expect-head` 갈래가 그 뒤 python(-I -B 아닌 본문 서식·해시 python)에 pyc 를 쓰지 않게 거는 `export … =1`(+ PYTHONPYCACHEPREFIX=빈 임시 폴더) 한 줄 —
@@ -640,6 +648,7 @@ BUNDLED_RESOLVER_FILES = (  # 2026-09-27 실측 · 정렬 key=str · 추가 = "�
     "src/bin/cysd/state.rs",            # ★1.1.8 병합 등재(우리 1.1.7 좌석 exec 전 배선 · javis_preflight.py --wire-seat) — python_command 팩토리
                                         #   (봉인 점검: 해소 결과를 `cys::python_command(&python)` 로만 띄운다 · 원작자 census 가 우리 판을 처음 봄)
     "src/bin/cysd/teamtoken.rs",        # ★0.14.42 javis_teamtoken.py 판정 자식 — python_command 팩토리
+    "src/bin/cysd/upgrade_check.rs",    # ★1.1.25 판을 올린 뒤 연결 점검(javis_preflight.py --fix · TICKET=cysr-1125-final-1224) — python_command 팩토리
 )
 SEAL_MEANS = ("python_command(", "ENV_PY_NO_BYTECODE")
 

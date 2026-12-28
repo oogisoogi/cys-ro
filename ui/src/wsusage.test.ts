@@ -17,6 +17,7 @@ import {
   ageText,
   ageAt,
   aggregateRates,
+  agentFamily,
   oldestFootText,
   CTX_NAME_ORDER,
   filterDisplayRates,
@@ -449,12 +450,13 @@ describe("accountRates — 페인이 없어도 계정 사용량은 있다", () =
   test("같은 provider라도 계정이 둘이면 두 블록 — 계정별로 묶여 나온다", () => {
     const second: AccountLike = { ...ACCT_CLAUDE, account_id: "zz-second", label: "work@example.com" };
     const rows = accountRates([second, ACCT_CLAUDE], ANOW);
-    // 계정 id 순으로 묶인다 — 한 계정의 5h·7d가 붙어 있어야 머리표가 매 줄 뒤집히지 않는다.
+    // 계정별로 묶인다 — 한 계정의 5h·7d가 붙어 있어야 머리표가 매 줄 뒤집히지 않는다.
+    // (cysr-1124-acctorder) 블록 차례 = 받은 차례(병합이 사람 차례로 정해 보낸다) · 종전 = 계정 id 사전순.
     expect(rows.map((r) => `${r.accountId}/${r.label}`)).toEqual([
-      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/5h",
-      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/7d",
       "zz-second/5h",
       "zz-second/7d",
+      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/5h",
+      "66e877cb-727f-4fb1-8ec9-8f2e8fa68f18/7d",
     ]);
   });
 });
@@ -555,6 +557,85 @@ describe("mergeRates — 계정이 이긴다(중복 줄 = 가짜 계정)", () =>
 
   test("양쪽 다 비면 빈 배열 — 패널이 숨는 조건이 그대로 유지된다", () => {
     expect(mergeRates(accountRates([], ANOW), aggregateRates([], ANOW))).toEqual([]);
+  });
+});
+
+// ── 어댑터 변종 좌석(claude-sonnet·claude-fable·claude-opus) — 오너 재지적 2026-11-17 08:0x
+//
+// 결함: surface 관측의 agent 는 데몬 agent_meta 첫 칸 = agents.json **어댑터 키**(claude-sonnet)이고,
+// 계정 행의 agent 는 **provider**("claude")다. mergeRates 가 (agent, 창) 으로 겹침을 거르니 키가 안 맞아
+// Sonnet 좌석의 7d 가 「claude-sonnet 7d 95%」 라는 **없는 계정 줄**로 올라왔다(실물 = 그 좌석이 쓰는 계정1 의 7d).
+describe("agentFamily — 어댑터 변종은 제공자 갈래로 합친다", () => {
+  test("claude·claude-* 는 claude · 그 밖은 그대로", () => {
+    for (const a of ["claude", "claude-sonnet", "claude-fable", "claude-opus"]) expect(agentFamily(a)).toBe("claude");
+    for (const a of ["codex", "gemini", "grok", "?", "", "claudex", "my-claude"]) expect(agentFamily(a)).toBe(a);
+  });
+
+  test("★★계정 행(provider claude) + claude-sonnet 좌석 관측(같은 7d) → 한 줄(재현 · 오너 캡처의 정본)", () => {
+    const surface = aggregateRates(
+      [sf(1838, { usage: mkUsage({ agent: "claude-sonnet", updated_at: ANOW, rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.filter((r) => r.agent === "claude-sonnet")).toHaveLength(0);
+    const sevenD = rows.filter((r) => r.label === "7d");
+    expect(sevenD).toHaveLength(1);
+    expect(sevenD[0].accountId).toBe(ACCT_CLAUDE.account_id); // 이긴 쪽 = 계정
+  });
+
+  test("★claude-fable·claude-opus 좌석도 같은 병 — 형제 변종 모두 한 줄", () => {
+    const surface = aggregateRates(
+      [
+        sf(1, { usage: mkUsage({ agent: "claude-fable", updated_at: ANOW, rate: [{ label: "5h", used_pct: 40, resets_at: null }] }) }),
+        sf(2, { usage: mkUsage({ agent: "claude-opus", updated_at: ANOW, rate: [{ label: "7d", used_pct: 11, resets_at: null }] }) }),
+      ],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.map((r) => `${r.agent}/${r.label}`)).toEqual(["claude/5h", "claude/7d"]);
+    expect(rows.every((r) => r.accountId === ACCT_CLAUDE.account_id)).toBe(true);
+  });
+
+  test("대조군: 계정 행이 그 창을 모르면 변종 좌석 관측은 남는다 — 이름은 변종이 아니라 갈래", () => {
+    const surface = aggregateRates(
+      [sf(1838, { usage: mkUsage({ agent: "claude-sonnet", updated_at: ANOW, rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([], ANOW), surface);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].agent).toBe("claude");
+    expect(rows[0].usedPct).toBe(95);
+    expect(rows[0].accountId).toBe(""); // 계정 신원은 지어내지 않는다
+  });
+
+  test("대조군: 갈래가 다르면(codex 좌석) 합치지 않는다", () => {
+    const surface = aggregateRates(
+      [sf(1, { usage: mkUsage({ agent: "gemini", updated_at: ANOW, rate: [{ label: "7d", used_pct: 3, resets_at: null }] }) })],
+      ANOW,
+    );
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), surface);
+    expect(rows.filter((r) => r.agent === "gemini")).toHaveLength(1);
+  });
+
+  test("claude 좌석과 claude-sonnet 좌석의 관측은 한 갈래로 모인다(같은 창 = 최댓값 한 줄)", () => {
+    const rows = aggregateRates(
+      [
+        sf(1, { usage: fresh({ agent: "claude", rate: [{ label: "7d", used_pct: 68, resets_at: null }] }) }),
+        sf(2, { usage: fresh({ agent: "claude-sonnet", rate: [{ label: "7d", used_pct: 95, resets_at: null }] }) }),
+      ],
+      NOW,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].agent).toBe("claude");
+    expect(rows[0].usedPct).toBe(95);
+  });
+
+  test("mergeRates 는 입력 행의 agent 가 변종이어도 갈래로 맞춰 거른다(aggregateRates 를 거치지 않은 행)", () => {
+    const raw = aggregateRates([], ANOW);
+    const variant = { ...accountRates([ACCT_CLAUDE], ANOW)[1], agent: "claude-sonnet", accountId: "", accountLabel: "" };
+    raw.push(variant);
+    const rows = mergeRates(accountRates([ACCT_CLAUDE], ANOW), raw);
+    expect(rows.filter((r) => r.label === "7d")).toHaveLength(1);
   });
 });
 
@@ -998,5 +1079,40 @@ describe("원천별 신선 한도 — 데몬 fresh_limit_secs 를 따른다", ()
     const m = src.match(/pub const FRESH_LIMIT_STATUSLINE_SECS: f64 = ([0-9.]+);/);
     expect(m).not.toBeNull();
     expect(Number(m![1])).toBe(USAGE_STALE_SECS);
+  });
+});
+
+// (TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「지금 cysr 상태창에 보면 순서가 계정1-계정3-계정2이다. 계정1-2-3 순서여야 되지 않는가?」)
+//   사이드바 사용량 줄(accountRates·scopedRates → mergeRates)의 계정 블록 차례 = 받은 계정 목록의 차례(앱 병합이 `cys::account_order` 로 정한 1-2-3).
+//   종전 = 계정 번호(UUID) 사전순 — 박사님 기기의 UUID(66e877cb · 73de8b48 · d1599af5)라 1-3-2 였다.
+describe("계정 블록 차례 = 받은 차례(계정 번호 사전순 아님)", () => {
+  const now = 2_000_000_000;
+  const acct = (id: string, label: string, p: number) => ({
+    provider: "claude",
+    account_id: id,
+    label,
+    updated_at: now - 5,
+    source: "oauth",
+    rate: [
+      { label: "7d", used_pct: p, resets_at: now + 3600 },
+      { label: "5h", used_pct: p / 2, resets_at: now + 600 },
+    ],
+    scoped: [{ model: "Fable", used_pct: p, resets_at: now + 3600, updated_at: now - 5, source: "oauth" }],
+  });
+  const ordered = [
+    acct("66e877cb", "user@example.com", 7),
+    acct("d1599af5", "user2@example.com", 19),
+    acct("73de8b48", "user3@example.com", 68),
+    { provider: "codex", account_id: "default", label: "OpenAI Codex", updated_at: now - 5, source: "rollout", rate: [{ label: "7d", used_pct: 1, resets_at: null }] },
+  ];
+  const blocks = (rows: { agent: string; accountId: string }[]) =>
+    rows.map((r) => `${r.agent}:${r.accountId}`).filter((k, i, a) => a.indexOf(k) === i);
+  test("accountRates · scopedRates · mergeRates 모두 1-2-3 (같은 계정 안 창 차례는 종전 그대로 5h → 7d)", () => {
+    const want = ["claude:66e877cb", "claude:d1599af5", "claude:73de8b48", "codex:default"];
+    const ar = accountRates(ordered as never, now);
+    expect(blocks(ar)).toEqual(want);
+    expect(ar.filter((r) => r.accountId === "d1599af5").map((r) => r.label)).toEqual(["5h", "7d"]);
+    expect(blocks(scopedRates(ordered as never, now))).toEqual(want.slice(0, 3));
+    expect(blocks(mergeRates([...ar, ...scopedRates(ordered as never, now)], []))).toEqual(want);
   });
 });

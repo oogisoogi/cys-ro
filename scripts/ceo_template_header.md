@@ -84,7 +84,7 @@
 #   '오너가 직접 친 문장'과 in-band 로 구별되지 않는다(2026-08-01 사고 기제).
 #   1차 방어는 데몬의 배달 원장이지만, 라벨은 원장이 없을 때의 2차 방어다.
 cys --socket <부서>.sock send --to master "[CEO 지시] <지시>"
-cys --socket <부서>.sock send-key --to master Return
+cys --socket <부서>.sock send-key --to master Return   # 부서장의 승인·질문 창에 답할 때: cys --socket <부서>.sock send-key --operator --to master Return
 # 부서장이 조용하면:
 cys --socket <부서>.sock send --queued --to master "[CEO 지시] <지시>"
 ```

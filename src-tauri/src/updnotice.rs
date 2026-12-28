@@ -51,7 +51,7 @@ pub const TEXT_OK: &str = "자비스가 새 판으로 바뀌었어요. 하던 �
 pub const TEXT_ROLLBACK_OK: &str = "새 판으로 바꾸다가 잘 안 돼서 원래 판으로 돌려 두었어요. 지금처럼 쓰시면 됩니다.";
 pub const TEXT_ROLLBACK_FAILED: &str =
     "자비스를 다시 설치하면 바로 쓸 수 있어요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣어 주세요.";
-pub const TEXT_INSTALLED_REVOKED: &str = "안전을 위해 새 판이 곧 들어올 예정이에요. 지금처럼 쓰시면 됩니다.";
+pub const TEXT_INSTALLED_REVOKED: &str = "안전을 위해 새 판으로 바꿔 주세요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 됩니다.";
 /// 📌18 좌석 0 상태 — 토스트가 아니라 창 안 고정 안내 1줄(닫기 단추 없음 · 상태가 풀리면 사라짐).
 pub const TEXT_SEATS_BLOCKED: &str =
     "자비스가 잠깐 쉬고 있어요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 바로 다시 쓸 수 있어요.";
@@ -180,6 +180,10 @@ fn toast_for(kind: Kind, result_id: &str, last: &Value) -> Toast {
 
 /// ①② 판정(순수). `state` = `state.json` 전체(읽지 못했으면 호출부가 판정하지 않는다) · `ack` = 앱 장부 · `now` = 유닉스 초.
 pub fn plan(state: &Value, ack: &Ack, now: i64) -> Plan {
+    plan_for_release(state, ack, now, cys::update::buildinfo::release_seq())
+}
+
+fn plan_for_release(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
     let Some(last) = state.get("last_result").filter(|v| v.is_object()) else {
         return Plan::Nothing;
     };
@@ -190,7 +194,11 @@ pub fn plan(state: &Value, ack: &Ack, now: i64) -> Plan {
         return Plan::Nothing;
     };
     // 필수 칸 `release_seq`(설계 §3-12 last_result 정의) — 정수 ≥1 이 아니면 결과 기록으로 믿지 않는다(codex 1R ⑤).
-    if last.get("release_seq").and_then(Value::as_u64).filter(|n| *n >= 1).is_none() {
+    let Some(seq) = last.get("release_seq").and_then(Value::as_u64).filter(|n| *n >= 1) else {
+        return Plan::Nothing;
+    };
+    // 폐기는 해당 설치판에만 적용된다. 다른 판의 기록은 장부에도 손대지 않는다.
+    if kind == Kind::InstalledRevoked && seq != current {
         return Plan::Nothing;
     }
     // 이미 닫힌 결과 — 롤백 실패만 하루 1회 다시(그 밖은 끝).
@@ -299,13 +307,17 @@ fn with_ack_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
 /// 기록이 실패하면 보여 주지 않는다(None) — 기록 없이 보여 주면 「중복 ≤ 1」 상한이 사라진다.
 /// 이미 최대 횟수면 ④ 로 닫고 None.
 pub fn take_at(dir: &Path, now: i64) -> Option<Toast> {
+    take_with(dir, now, plan)
+}
+
+fn take_with(dir: &Path, now: i64, decide: impl FnOnce(&Value, &Ack, i64) -> Plan) -> Option<Toast> {
     // 판정할 것이 없으면 잠금 파일도 만들지 않는다(갱신 기록이 없는 기기의 상태 폴더를 건드리지 않게).
     let state = read_state(dir).ok()??;
     with_ack_lock(dir, || {
         let ack = read_ack(dir);
         #[cfg(test)]
         let _cs = cs_probe::enter(dir);
-        match plan(&state, &ack, now) {
+        match decide(&state, &ack, now) {
             Plan::Nothing => None,
             Plan::Close { result_id } => {
                 let _ = write_ack(dir, &close(&ack, &result_id));
@@ -466,6 +478,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn cx_cysr_fix_p2_revoked_other_release_does_not_touch_ledger() {
+        let d = tmpdir("cx-cysr-fix-p2-1225");
+        let other = if cys::update::buildinfo::release_seq() == 7 { 8 } else { 7 };
+        let mut state = st("old", "installed_revoked");
+        state["last_result"]["release_seq"] = json!(other);
+        put_state(&d, &state);
+        assert_eq!(take_at(&d, 100), None, "다른 판의 폐기 안내");
+        assert!(!d.join(ACK_FILE).exists());
+        for kind in ["ok", "rollback_ok", "rollback_failed"] {
+            state["last_result"]["kind"] = json!(kind);
+            state["last_result"]["result_id"] = json!(kind);
+            put_state(&d, &state);
+            assert!(take_at(&d, 101).is_some(), "{kind}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    // 로컬 빌드는 판 번호가 0이다. 폐기 안내를 받는 시험은 기록과 같은 설치판을 명시한다.
+    fn take_for_release(dir: &Path, now: i64, seq: u64) -> Option<Toast> {
+        take_with(dir, now, |state, ack, at| plan_for_release(state, ack, at, seq))
+    }
+
     /// 정상 경로 — 표시 → ④ → 다음 기동엔 없음 · 새 결과는 다시 1회.
     #[test]
     fn normal_path_shows_once_then_new_result_shows_again() {
@@ -477,7 +512,7 @@ mod tests {
         assert_eq!(read_ack(&d).pending_notification, None, "④ 가 대기 표지를 지운다");
         assert_eq!(take_at(&d, 11), None);
         put_state(&d, &st("r-2", "installed_revoked"));
-        let t = take_at(&d, 12).expect("새 결과 = 새 알림");
+        let t = take_for_release(&d, 12, 7).expect("새 결과 = 새 알림");
         assert_eq!((t.result_id.as_str(), t.body.as_str()), ("r-2", TEXT_INSTALLED_REVOKED));
         assert_eq!(read_ack(&d).pending_notification.unwrap().shown_count, 1, "다른 결과의 대기 횟수를 이어 세지 않는다");
         let _ = std::fs::remove_dir_all(&d);
@@ -492,7 +527,7 @@ mod tests {
             let d = tmpdir(kind);
             put_state(&d, &st("r-dup", kind));
             let mut shown = 0;
-            if let Some(t) = take_at(&d, 100) {
+            if let Some(t) = take_for_release(&d, 100, 7) {
                 shown += 1;
                 assert!(done_at(&d, &t.result_id), "{kind}: ④ 닫기");
             }
@@ -500,7 +535,7 @@ mod tests {
             put_state(&d, &json!({"last_result": {"result_id": "r-dup", "kind": kind, "release_seq": 8,
                                                    "version": "1.1.10", "notes_ko": "다시 기록"}}));
             for now in [101, 100 + ROLLBACK_FAILED_REPEAT_SECS + 1] {
-                if take_at(&d, now).is_some() {
+                if take_for_release(&d, now, 8).is_some() {
                     shown += 1;
                 }
             }
@@ -643,7 +678,7 @@ mod tests {
         let d = probe_dir("cs-threads-td", "r-td", "installed_revoked");
         let t = {
             let d = d.clone();
-            std::thread::spawn(move || take_at(&d, 1).is_some() as usize)
+            std::thread::spawn(move || take_for_release(&d, 1, 7).is_some() as usize)
         };
         cs_probe::wait_someone_inside(&d);
         let (mutex, file) = (cs_probe::mutex_is_held(), cs_probe::lock_file_is_held(&d));
@@ -657,7 +692,7 @@ mod tests {
         assert!(mutex && file, "take 가 임계 구역 안인데 잠금이 비었다(뮤텍스 {mutex} · 파일 {file})");
         assert_no_overlap_no_temp(&d, "스레드 take+done");
         let _ = std::fs::remove_file(d.join(cs_probe::CFG));
-        let later = (0..3).filter(|_| take_at(&d, 2).is_some()).count();
+        let later = (0..3).filter(|_| take_for_release(&d, 2, 7).is_some()).count();
         assert_eq!(first + later, 1, "표시 합계는 정확히 1(take {first} + 뒤 기동 {later})");
         let a = ledger(&d);
         assert_eq!(a.last_notified_result_id.as_deref(), Some("r-td"));
@@ -765,6 +800,7 @@ mod tests {
             }
         }
         assert_eq!(TEXT_OK_WITH_VERSION.replace("{v}", "1.1.9"), "자비스가 새 판(1.1.9)으로 바뀌었어요. 하던 일은 그대로 이어집니다.");
+        assert_eq!(TEXT_INSTALLED_REVOKED, "안전을 위해 새 판으로 바꿔 주세요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 됩니다.");
     }
 
     /// 📌18 — 사유가 정확히 journal_unrecoverable 일 때만 · 판독 불가 = 무음(추측 금지).

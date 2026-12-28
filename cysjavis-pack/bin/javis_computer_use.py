@@ -25,6 +25,12 @@ owner-local, not in this pack (the shipped soul.md and directives carry no such 
   exit 0 : 발견된 전 Claude 노드 cwd 가 해당 설정에 탑재돼 있다
   exit 1 : 미탑재 cwd 가 1개 이상 있다 (--fix 로 메울 수 있다)
   exit 2 : 설정·데몬을 판독할 수 없어 **판정 불가** — 0 으로 보고하지 말라
+  exit 64: 모르는 인자 — 아무것도 재지 않았다(1.1.24 · 예전엔 `--self-test` 가 조용히 실제 감사로 떨어졌다)
+  쓰는 법: javis_computer_use.py [--fix]   (-h/--help = 이 안내 · exit 0)
+
+★읽기만 한다 — 데몬을 깨우지 않는다(1.1.24 · TICKET=cysr-1124-testleak-1218): 부서 레인의 `cys list` 는
+`CYS_NO_AUTOSTART=1` 로 부른다. 없으면 cys 가 연결 실패 때 그 부서 데몬을 띄우고(src/bin/cys.rs connect()),
+깨어난 데몬이 좌석을 되살려 토큰을 쓴다(12-17 dept-1 실사고). 꺼진 부서는 지금처럼 판정불가(2)로 남는다.
 
 ★계측의 유효 범위: 이 도구는 **디스크의 설정**과 **지금 살아 있는 데몬의 좌석 목록**을 본다.
 살아 있는 노드 프로세스가 그 설정을 실제로 적재했는지는 보지 않는다 — 적재는 프로세스 기동
@@ -41,6 +47,16 @@ import platform
 import subprocess
 import sys
 import tempfile
+sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(1124 · 첫 형제 import)
+# ★번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장(계약 tests/test_import_guard.py ·
+#   선례 javis_guard_register.py:613).
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:  # 1124: 윈 원자 교체 일시 거부 되풀이(공용) — 없으면(팩 스큐) os.replace 그대로
+    import javis_lock as _lock
+except Exception:  # noqa: BLE001
+    _lock = None
 
 # Windows: 콘솔 없는 부모(cysd·pythonw 브리지·GUI) 아래에서 출력을 캡처하는 콘솔 자식(cys.exe·powershell·cmd)을
 # 숨김 없이 낳으면 자식마다 새 콘솔 창이 뜬다(TICKET=cysr-console-flicker-r2). 캡처하는 subprocess 호출에
@@ -83,6 +99,7 @@ def claude_node_cwds(sock):
         env.pop(k, None)
     if sock:
         env["CYS_SOCKET"] = sock
+        env["CYS_NO_AUTOSTART"] = "1"   # 1.1.24: 감사는 꺼진 부서를 깨우지 않는다(머리말 「읽기만 한다」)
     try:
         p = subprocess.run(["cys", "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=25, env=env, **NOWIN)
@@ -118,32 +135,49 @@ def mounted(cfg, cwd):
 
 
 def mount(path, cwds):
-    cfg = read_cfg(path)
-    if cfg is None:
-        return "판독 실패 — 쓰기 거부"
-    for cwd in cwds:
-        ent = cfg.setdefault("projects", {}).setdefault(cwd, {})
-        en = ent.get("enabledMcpServers")
-        en = en if isinstance(en, list) else []
-        if SRV not in en:
-            en.append(SRV)
-        ent["enabledMcpServers"] = en
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".claude.json.cu-")
+    def attempt():
+        # 1124(master#f11b0f44): claude 가 늘 다시 쓰는 파일 — 되풀이마다 다시 읽고 우리 칸(enabledMcpServers)만 다시 합친다
+        cfg = read_cfg(path)
+        if cfg is None:
+            return "판독 실패 — 쓰기 거부"
+        for cwd in cwds:
+            ent = cfg.setdefault("projects", {}).setdefault(cwd, {})
+            en = ent.get("enabledMcpServers")
+            en = en if isinstance(en, list) else []
+            if SRV not in en:
+                en.append(SRV)
+            ent["enabledMcpServers"] = en
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.json.cu-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            os.replace(tmp, path)               # 교체 1회 — 되풀이는 바깥(rmw_with_retry)이 다시 읽기부터
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-        os.replace(tmp, path)
+        rmw = getattr(_lock, "rmw_with_retry", None)
+        return rmw(attempt) if rmw is not None else attempt()   # 팩 스큐(옛 javis_lock) = 되풀이 0
     except OSError as e:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
         return "원자적 쓰기 실패: %s" % e
-    return None
+
+
+USAGE = "쓰는 법: python3 javis_computer_use.py [--fix]   (기본 = 감사만 · --fix = 미탑재 cwd 를 메움 · 자기시험 인자는 없다)"
 
 
 def main():
-    do_fix = "--fix" in sys.argv[1:]
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        return 0
+    unknown = [a for a in args if a != "--fix"]
+    if unknown:   # 1.1.24: 모르는 인자가 조용히 실제 감사로 떨어지지 않는다
+        print("모르는 인자 %s — 아무것도 재지 않았다(exit 64)\n%s" % (" ".join(unknown), USAGE), file=sys.stderr)
+        return 64
+    do_fix = "--fix" in args
     gaps, unreadable, ok_n = [], [], 0
 
     print("[computer-use audit] 탑재 = projects[<cwd>].enabledMcpServers 에 %r" % SRV)

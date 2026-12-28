@@ -98,7 +98,13 @@ jobs:
       #   ⚠하한 검증기는 태그 v1.1.16 을 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
       # ★1.1.22 상향(S3 · TICKET=cysr-1122-v0154-low) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
       #   ⚠하한 검증기는 태그 v1.1.22 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
-      PACK_MIN_BINARY_OVERRIDE: '1.1.22'
+      # ★1.1.24 상향(TICKET=cysr-1124-floor-1223 · master#fac11e51) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
+      #   ⚠하한 검증기는 태그 v1.1.24 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
+      # ★1.1.25 상향(TICKET=cysr-1125-merge-1223 · master#76bf70a6) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
+      #   ⚠하한 검증기는 태그 v1.1.25 를 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
+      # ★1.1.26 상향(TICKET=codex-burn15-1224 · master#25cdf743) — 근거 = release.yml PACK_MIN_BINARY 주석. release.yml 과 동시 상향.
+      #   ⚠하한 검증기는 태그 v1.1.26 을 빌드한다 — 그 태그가 서기 전의 팩 전용 릴리스(pack-v*)는 멈춘다.
+      PACK_MIN_BINARY_OVERRIDE: '1.1.26'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
@@ -318,7 +324,7 @@ jobs:
           #   실측 2026-10-06 · 빈 HOME · CYS_PACK_DIR=mktemp · 43 OK · 약 8s(잠금 상한 2초 대기 1회 · 경합 60 프로세스 포함) · HOME 생성물 0).
           #   윈 이름 검체 4종은 posix 모의라 완전 레인 소속(windows-health 부분 레인 계약 ⊆·⊇ 무관 · test_win_dept_spawn 그대로).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
-                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub \
+                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub test_scrub_floor \
                    test_bootstrap_chain test_snapshot \
                    test_dept_name_guard test_preflight_c03_states test_content_pins_parity \
                    test_role_bootstrap_hook test_seat_latch_negation \
@@ -329,8 +335,8 @@ jobs:
                    test_phoenix_g2_ack_only \
                    test_py_resolver_clt_stub test_v115_dept \
                    test_preflight_c62_c68_ledger \
-                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
-                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
+                   test_runtime_seal test_runtime_tidy test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity test_win_resume_a_phoenix_loop test_win_resume_b2_phoenix \
                    test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
                    test_capgate_surrogate_deny \
                    test_pyseal_negative_specimen \
@@ -341,8 +347,8 @@ jobs:
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
                    test_role_authority_triage \
                    test_hook_cmd_quote test_hook_win_variant \
-                   test_slowhooks_caps test_commit_nudge_early_exit \
-                   test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_slowhooks_caps test_exec_hold_hooks test_commit_nudge_early_exit \
+                   test_round_stop_reason test_cysr_1128_table6 test_cx_cysr_orch_1224 test_cx_cysr_mission_1224 test_cx_cysr_org_1224 test_cx_cysr_phoenix_1224 test_cx_cysr_skills_1224 test_cx_cysr_race_1224 test_cx_cysr_boot_1224 test_cx_cysr_js_1224 test_cx_cysr_gate_1224 test_cx_cysr_report_1224 test_cx_cysr_cycle_1224 test_cx_cysr_office_1224 test_cx_cysr_read_a_1224 test_cx_cysr_fix_q2_1225 test_cx_cysr_fix_y3_1225 test_cx_cysr_read2_fix_1225 test_hud_bridge_host test_cx_cysr_fix_y2_1225 test_cx_cysr_fix_y1_1225 test_cx_cysr_fix_v1_1225 test_cx_cysr_fix_w1_1225 test_cx_cysr_fix_u1_1225 test_cx_cysr_fix_q2_1225_org test_cx_cysr_fix_m5_1225 test_cx_cysr_fix_o1_1225 test_cx_cysr_left_q_1225 test_cx_cysr_fix_m4_1225 test_cx_cysr_fix_m3_1225 test_cx_cysr_fix_m1_1225 test_cx_cysr_left_p_1225 test_cx_cysr_fix_k2_1225 test_cx_cysr_left_n_1225 test_cx_cysr_fix_j3_1225 test_cx_cysr_left_j2_1225 test_cx_cysr_fix_j2_1225 test_cx_cysr_fix_i2_1225 test_cx_cysr_fix_i1_1225 test_cx_cysr_fix_g2_1224 test_cx_cysr_fix_f2_1224 test_cx_cysr_fix_f1_1224 test_cx_cysr_fix_e1_1224 test_cx_cysr_left_d2_1224 test_cx_cysr_left_d1_1224 test_cx_cysr_fix_c1_1224 test_cx_cysr_fix_c2_1224 test_cx_cysr_fix_c3_1224 test_cx_cysr_fix_b2_1224 test_cx_cysr_fix_b1_1224 test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
                    test_capgate_remeasure_order test_phoenix_p10_lease_split \
@@ -365,8 +371,8 @@ jobs:
                    test_teamtoken test_teamtoken_hook test_dept_team_token \
                    test_dept_create_progress test_dept_chat_inject_timeout \
                    test_default_fleet_formation test_formation test_nowin_periodic_spawns test_hud_bridge_unwatched_no_spawn test_nowin_captured_spawns test_awaken_enter test_resource_gate_notify_rule test_phoenix_a3_ps_axis test_phoenix_restore_order_1121 test_dept_request test_d1_dept_ready_probe test_dbg_d3_dept_path_precedence test_dbg_d3_d11_shared_profile_hooks test_dbg_d3_f4_answer_classifier test_dbg_d3_f5_dept_intent test_d1_4_orphan_reap test_v116_rb1_formation test_v116_auto_restore_status test_v116_phoenix_midrun_tomb test_v116_num_cys_list_compat test_win_dept_spawn \
-                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
-                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
+                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_win_firstboot_1124 test_win_replace_1124_a test_win_replace_1124_b test_win_replace_1124_c test_win_replace_1124_d test_win_replace_1124_e test_win_replace_1124_f test_win_replace_1124_g test_wire_seat_register_1124 test_answer_gate_queued test_silent_write_1125 test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
+                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_cys_dept_classify_no_wake test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
             echo "== [pack-only] declared-state test: $t =="
@@ -695,6 +701,14 @@ jobs:
         run: |
           set -euo pipefail
           f="scripts/tests/test_update_publish.py"
+          [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+          python3 "$f"
+
+      # (cysr 1.1.25 · TICKET=cysr-1125-final-1224) 발행 앞 도움 주소 확인(scripts/check-help-api-host.py)의 시험 — 세 레인 같은 커밋 등재 · 표준 라이브러리 · 네트워크 0.
+      - name: 도움 주소 확인 시험 (test_check_help_api_host)
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_check_help_api_host.py"
           [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
           python3 "$f"
 

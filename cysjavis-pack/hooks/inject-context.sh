@@ -55,7 +55,7 @@ SOUL=""
 [ -z "$SOUL" ] && [ -f "$HOME/.claude/soul.md" ] && SOUL="$HOME/.claude/soul.md"   # 레거시 경로
 [ -z "$SOUL" ] && SOUL="$HOME/.cys/pack/soul.md"   # 배포 기본 soul (일반 사용자 · 종전 최종 폴백 불변)
 ROOT="${CYS_ROOT:-$HOME}"
-OUT=""
+OUT=""; _IC_HEAD=""; _IC_TITLES=""
 
 # ---------- ★G3(cokacdir 성찰 2026-07-04): 재주입 포이즌 게이트 ----------
 # SESSION_STATE·RSI_LEDGER는 FS 쓰기 권한 노드가 지시를 심을 수 있는 재주입 면 — verbatim
@@ -105,7 +105,8 @@ if { [ "$SOURCE" = "startup" ] || [ "$SOURCE" = "resume" ]; } && [ -f "$SOUL" ];
     elif [ -n "$SOUL_TSZ" ] && [ "$SOUL_TSZ" -gt "$SOUL_TCAP" ]; then
       OUT="${OUT}⚠ soul 절 제목 목록 ${SOUL_TSZ}B>${SOUL_TCAP} (절 ${SOUL_NSEC}개) — 목록을 생략한다. 위 명령으로 전문을 읽어라.\n"
     else
-      OUT="${OUT}${SOUL_TITLES}\n"
+      _IC_HEAD="$OUT"; OUT=""
+      _IC_TITLES="${SOUL_TITLES}\n"
     fi
     if [ "$SOUL_SZ" -gt "$SOUL_CAP" ]; then
       OUT="${OUT}⚠ soul 전문 ${SOUL_SZ}B>${SOUL_CAP}(캡) — 이 주입은 제목 목록이라 잘린 것은 없다. 전문이 캡을 넘었다는 비대 보고다.\n"
@@ -268,8 +269,12 @@ else
     if [ -n "$STATE" ] || [ -f "$ROOT/_round/ACTIVE_PROJECT" ]; then
       _IC_SESS_PY="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_session.py"
       if [ -f "$_IC_SESS_PY" ]; then
+        # 1124 replace10(master#5d5ca811): adopt 가 끝내 실패(윈 교체 거부 등)해도 동작은 그대로 · rc 만 보고 실패 기록 1줄.
         _IC_ADOPT="$(cys_timeout_run 10 "$CYS_PY" "$(cys_native_path "$_IC_SESS_PY")" adopt --say --apply \
-          --cwd "$(cys_native_path "${CWD:-$HOME}")" --root "$(cys_native_path "$ROOT")" 2>/dev/null | tr -d '\r')"
+          --cwd "$(cys_native_path "${CWD:-$HOME}")" --root "$(cys_native_path "$ROOT")" 2>/dev/null)"
+        _IC_ADOPT_RC=$?
+        _IC_ADOPT="$(printf '%s' "$_IC_ADOPT" | tr -d '\r')"
+        [ "$_IC_ADOPT_RC" -eq 0 ] 2>/dev/null || cys_hook_fail inject-context "$_IC_ADOPT_RC" javis_session:adopt
         [ -n "$_IC_ADOPT" ] && OUT="${OUT}$(printf '%s' "$_IC_ADOPT" | sed 's/\\/\\\\/g')\n"
       fi
     fi
@@ -300,14 +305,16 @@ if [ -n "$STATE" ]; then
   fi
   # ★⑤ 고정 헤더 발췌 주입(외부 메모리 아키텍처 접목): 작업기억이 비대하면 첫 화면을
   # 고정 헤더부(## 섹션 중 날짜[20YY] 진행로그가 아닌 것)만 주입하고 전체는 on-demand로 돌린다.
+  _IC_PRE="$OUT"; OUT=""
   SS_SZ=$(wc -c < "$STATE" 2>/dev/null | tr -d ' ')
   SS_BRIEF_MAX=6144
   if [ -n "$SS_SZ" ] && [ "$SS_SZ" -gt "$SS_BRIEF_MAX" ]; then
-    OUT="${OUT}⚠ 작업기억 ${SS_SZ}B>${SS_BRIEF_MAX} — 고정 헤더부만 발췌 주입('## [YYYY' 날짜 진행로그 제외; 그 형식이 없으면 전체 유지)·발췌도 16KB 캡(컨텍스트 예산 보호). 전체 필요시: cat $(_esc "$STATE")\n"
-    OUT="${OUT}$(awk 'BEGIN{keep=1} /^## /{keep=($0 ~ /\[20[0-9][0-9]/)?0:1} keep' "$STATE" | _gate | head -c 16384 | sed 's/\\/\\\\/g')\n\n"
+    OUT="${OUT}⚠ 작업기억 ${SS_SZ}B>${SS_BRIEF_MAX} — 고정 헤더부만 발췌 주입('## [YYYY' 날짜 진행로그 제외; 그 형식이 없으면 전체 유지)·발췌도 훅 출력 상한 안에서만(컨텍스트 예산 보호). 전체 필요시: cat $(_esc "$STATE")\n"
+    OUT="${OUT}$(awk 'BEGIN{keep=1} /^## /{keep=($0 ~ /\[20[0-9][0-9]/)?0:1} keep' "$STATE" | _gate | head -c 262144 | LC_ALL=C tr -d '\001' | sed 's/\\/\\\\/g')\n\n"
   else
-    OUT="${OUT}$(cat "$STATE" | _gate | sed 's/\\/\\\\/g')\n\n"
+    OUT="${OUT}$(cat "$STATE" | _gate | LC_ALL=C tr -d '\001' | sed 's/\\/\\\\/g')\n\n"
   fi
+  _IC_BODY="$OUT"; OUT=""
 elif [ -n "$DEPT_STATE_WITHHELD" ]; then
   OUT="${OUT}■ 부서장 작업기억(SESSION_STATE)은 master 소관이라 이 좌석에 싣지 않는다 — 네 작업 목록이 아니다(필요하면 읽기만: $(_esc "$DEPT_STATE_WITHHELD")). 네 일은 자기 TODO(cys todo-path)와 이 세션에 배달된 지시가 정한다.\n\n"
 elif [ -n "${_IC_CANON:-}" ]; then
@@ -315,6 +322,8 @@ elif [ -n "${_IC_CANON:-}" ]; then
 else
   OUT="${OUT}■ 작업기억 미발견 — 임의 추정 금지. 활성 프로젝트를 지정하라.\n\n"
 fi
+
+if [ -z "$STATE" ]; then _IC_PRE="$OUT"; _IC_BODY=""; OUT=""; fi
 
 # ---------- ★도구 산출 스냅샷 주입 (BOOT_SNAPSHOT · 관측·비임무 — W-수리2 배선) ----------
 # 조건 3중: ①파일 존재 ②mtime 48h 이내(구식 스냅샷 오주입 차단) ③마스터 pane(javis_snapshot.py is-master exit 0).
@@ -339,6 +348,8 @@ except Exception: sys.exit(1)" "$SNAP" 2>/dev/null \
     OUT="${OUT}$(cat "$SNAP" | _gate | head -c 8192 | sed 's/\\/\\\\/g' | tr -d '\r')\n\n"
   fi
 fi
+
+_IC_SNAP="$OUT"; OUT=""
 
 # ---------- ★동일 cwd 다중 세션 감지 (위험 #3: SESSION_STATE 편집 race 방어) ----------
 # 같은 작업폴더(CWD)에서 도는 살아있는 claude 세션을 lsof로 실시간 카운트. 2개+면 경고.
@@ -408,6 +419,8 @@ if [ "$SOURCE" != "compact" ] && [ -n "$STATE" ]; then
   fi
 fi
 
+_IC_CHECKS="$OUT"; OUT=""
+
 # ---------- 복원 모드 신호 (순환의존 해소 — 모순 1) ----------
 # ★U13(0.14.41): lead(master·cso*)는 종전 문안 **바이트 동일** · member·역할 미상은 착수 게이트 1줄(단일 원본
 #   `_lib.sh:cys_start_gate_note`). compact(자동 압축 직후)는 진행 중 턴의 연속이지 새 착수가 아니므로
@@ -429,6 +442,8 @@ case "$SOURCE" in
 esac
 fi
 
+_IC_SIGNAL="$OUT"; OUT=""
+
 # ---------- RSI 자산 자동 주입 (오너 자동트리거 · startup/resume · master 결정 D1=4·D2=포인터) ----------
 if { [ "$SOURCE" = "startup" ] || [ "$SOURCE" = "resume" ]; } && [ -n "$STATE" ]; then
   RSI_DIR="$(dirname "$STATE")"   # ledger 는 SESSION_STATE 와 동일 _round (STATE_DIR 은 master 에서 프로젝트루트라 부적합)
@@ -449,7 +464,17 @@ fi
 # G7f: 그룹화 { ...; } 2>/dev/null — `cmd >> f 2>/dev/null` 은 `>> f` 리다이렉션 자체가
 # 실패(권한·부재 디렉터리)하면 그 오류가 아직 미전환된 stderr 로 새어 주석 주장("무영향")과
 # 어긋난다. 그룹의 stderr 를 먼저 /dev/null 로 돌려 리다이렉션 실패까지 무음 흡수한다.
+# 셸 변수 안에 들어갈 수 없는 NUL로 블록 경계를 전한다(본문·제목이 경계를 흉내 낼 수 없다).
+# 9,000바이트 이하는 그대로. 조립기 부재·실패 때도 구분자를 넣지 않은 원문으로 복원한다.
+set -- "$_IC_HEAD" "$_IC_TITLES" "$_IC_PRE" "$_IC_BODY" "$_IC_SNAP" "$_IC_CHECKS" "$_IC_SIGNAL" "$OUT"
+OUT="$(printf '%s' "$@")"
+if [ "$(printf '%b' "$OUT" | wc -c | tr -d ' ')" -gt 9000 ]; then
+  _IC_CI="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/core_inject.py"
+  _IC_CAPPED="$(printf '%b\0' "$@" | "$CYS_PY" "$(cys_native_path "$_IC_CI")" cap --state "$STATE" 2>/dev/null)" \
+    && [ -n "$_IC_CAPPED" ] && OUT="$(_esc "$_IC_CAPPED")\n"
+fi
 if [ -n "$STATE" ]; then
+  OUT="$(printf '%s' "$OUT" | LC_ALL=C tr -d '\001')"
   INJ_BYTES=$(printf '%b' "$OUT" | wc -c | tr -d ' ')
   { echo "$(date -Iseconds 2>/dev/null || date)	SessionStart-inject	source=$SOURCE bytes=${INJ_BYTES:-0}" >> "$(dirname "$STATE")/.state_log"; } 2>/dev/null
 fi

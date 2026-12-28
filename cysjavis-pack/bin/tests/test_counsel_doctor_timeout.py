@@ -14,6 +14,7 @@
   ④(1.1.22 integ3 3g) 윈 꼴에서 데몬 기동 30초 = 그 판 일일 측정 미룸 · 700초·기동 파일 없음/깨짐/미래 = 잰다(fail-open) · 맥·리눅스 무변.
   ⑤(1.1.22 integ4 · codex r6 BLOCK) 5분마다 재기동(매 판 uptime 30초)이어도 그날 첫 미룸 + 60분이면 잰다 · 날 바뀜 = 초기화 ·
     상태 깨짐·첫 시각 미래·쓰기 실패 = 잰다 · 맥·리눅스 = 상태 파일 0. 뮤턴트(상한 제거) = 붉음.
+  ⑥(1.1.24 T-D) doctor 에 봉인 대조 상한을 env 로 싣는다 = 바깥 상한 − 나머지 항목 몫 · 이름은 cys.rs 상수와 같다 · 나머지 env 는 그대로.
 ★소요 ≈75초(② 가 실제로 70초 기다린다 — 60초 경계를 넘는 것이 재는 대상이라 줄일 수 없다).
 """
 import json
@@ -261,12 +262,50 @@ def main():
     if jc.DAILY_WARMUP_CAP_S > 3 * 3600:
         fails.append("integ4 미룸 상한 %r초 — 그날 측정이 너무 늦음" % jc.DAILY_WARMUP_CAP_S)
 
+    # ⑥(1.1.24 · TICKET=cysr-1124-close-1222 · T-D) 봉인 대조 상한 — 안쪽 < 바깥쪽이라야 느린 기기에서 그 항목만 빠지고 나머지가 실린다.
+    d6 = os.path.join(tmp, "sealcap")
+    os.makedirs(d6)
+    exe6 = _fake_cys(d6, 0)
+    src6 = os.path.join(d6, "fakecys.py") if os.name == "nt" else exe6
+    seen6 = os.path.join(d6, "env.json")
+    body6 = open(src6, encoding="utf-8").read().replace(
+        "import json, subprocess, sys, time\n",
+        "import json, os, subprocess, sys, time\n"
+        "json.dump({k: os.environ.get(k) for k in (%r, 'CYS_T6_KEEP')}, open(%r, 'w'))\n" % (jc.DOCTOR_SEAL_CAP_ENV, seen6), 1)
+    with open(src6, "w", encoding="utf-8") as f:
+        f.write(body6)
+    got6 = []
+    for nt, outer, rest in ((True, jc.DOCTOR_TIMEOUT_NT_S, jc.DOCTOR_REST_NT_S), (False, jc.DOCTOR_TIMEOUT_S, jc.DOCTOR_REST_S)):
+        if not 0 < rest < outer:
+            fails.append("⑥ 나머지 몫 %r 이 바깥 상한 %r 안이 아님" % (rest, outer))
+        with mock.patch.dict(os.environ, {"CYS_CYS_BIN": exe6, "CYS_T6_KEEP": "1"}), \
+                mock.patch.object(jc, "doctor_timeout_s", lambda: outer), \
+                mock.patch.object(jc, "doctor_seal_cap_s", lambda: outer - rest):
+            jc.probe_doctor()
+        try:
+            env6 = json.load(open(seen6, encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            env6 = {"오류": str(e)}
+        got6.append(env6.get(jc.DOCTOR_SEAL_CAP_ENV))
+        if env6 != {jc.DOCTOR_SEAL_CAP_ENV: str(outer - rest), "CYS_T6_KEEP": "1"}:
+            fails.append("⑥ doctor 가 받은 env %r (기대 상한 %d · 나머지 env 유지)" % (env6, outer - rest))
+    here_nt = os.name == "nt"
+    if jc.doctor_seal_cap_s() != jc.doctor_timeout_s() - (jc.DOCTOR_REST_NT_S if here_nt else jc.DOCTOR_REST_S):
+        fails.append("⑥ doctor_seal_cap_s()=%r" % jc.doctor_seal_cap_s())
+    if not here_nt:
+        with mock.patch.object(jc, "os", _OsNtShape()):
+            if jc.doctor_seal_cap_s() != jc.DOCTOR_TIMEOUT_NT_S - jc.DOCTOR_REST_NT_S:
+                fails.append("⑥ 윈 꼴 doctor_seal_cap_s()=%r" % jc.doctor_seal_cap_s())
+    rs = os.path.join(HERE, "..", "..", "..", "src", "bin", "cys.rs")      # 설치본 팩에는 없다 — 저장소에서만 대조
+    if os.path.isfile(rs) and 'ENV_DOCTOR_SEAL_CAP: &str = "%s"' % jc.DOCTOR_SEAL_CAP_ENV not in open(rs, encoding="utf-8").read():
+        fails.append("⑥ env 이름이 cys.rs ENV_DOCTOR_SEAL_CAP 과 다름")
+
     if fails:
         print("FAIL: " + " | ".join(fails))
         return 1
     print("PASS: 윈 doctor 상한 %d초 — 70초 doctor 실림(%.1f초) · 상한 넘김 None + 손자 끝남(%.1f초) · 틱 예산 최악 %.0f ≤ %d"
-          " · 3g 기동 직후 미룸 %s · integ4 반복 재기동 %d판 = 첫 미룸 + %d분에 잼(날 바뀜 초기화 · 깨짐·미래·쓰기 실패 = 잼 · 맥 무변)"
-          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room, got4, len(got5), jc.DAILY_WARMUP_CAP_S // 60))
+          " · 3g 기동 직후 미룸 %s · integ4 반복 재기동 %d판 = 첫 미룸 + %d분에 잼(날 바뀜 초기화 · 깨짐·미래·쓰기 실패 = 잼 · 맥 무변) · 봉인 대조 상한 %s"
+          % (jc.DOCTOR_TIMEOUT_NT_S, took, took3, worst_facts, room, got4, len(got5), jc.DAILY_WARMUP_CAP_S // 60, got6))
     return 0
 
 

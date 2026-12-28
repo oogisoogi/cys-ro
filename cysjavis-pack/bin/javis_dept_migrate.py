@@ -88,7 +88,7 @@ def _dept_pack(name):
 def _discover_dept_configs():
     """~/.cys/claude-* 중 basename에 'dept-'가 있는 account config dir → [(acctdir, dept명)]."""
     out = []
-    for d in sorted(glob.glob(os.path.join(CYS_DIR, "claude-*"))):
+    for d in sorted(glob.glob(os.path.join(glob.escape(CYS_DIR), "claude-*"))):
         if not os.path.isdir(d):
             continue
         name = _dept_name(os.path.basename(d))
@@ -257,7 +257,7 @@ def _register_hook(settings_path, cmd, do_fix, old=frozenset()):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps(data, ensure_ascii=False, indent=2))
-            os.replace(tmp, settings_path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, settings_path)   # 1124: 윈 일시 거부 되풀이
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -358,7 +358,7 @@ def _migrate_directive_locked(path, do_fix):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(src)
-            os.replace(tmp, path)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이
         except BaseException:
             try:
                 os.unlink(tmp)

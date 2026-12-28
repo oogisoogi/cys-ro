@@ -19,14 +19,24 @@ class BashNotFound(OSError):
     """윈도우에서 cys-dept(bash 스크립트)를 돌릴 bash 를 찾지 못했다 — crash 가 아니라 이름 붙은 실패."""
 
 
-def win_bash(path=None, sysroot=None, isfile=os.path.isfile):
-    r"""윈도우 bash.exe 전체 경로 — PATH 를 차례로 훑되 WSL 스텁을 건너뛴다(precut-fix3 보강 · master#2cf69fdb).
+def win_bash(path=None, sysroot=None, isfile=os.path.isfile, localappdata=None):
+    r"""윈도우 bash.exe 전체 경로 — cys 번들 PortableGit 을 먼저 보고, 없으면 PATH 를 차례로 훑되 WSL 스텁을 건너뛴다(precut-fix3 보강 · master#2cf69fdb).
+
+    ★번들 먼저(TICKET=cysr-1124-win-firstboot-1217): 작업 스케줄러로 뜬 cysd 는 레지스트리 PATH(시스템+사용자)만 물려받아
+    번들 bash 폴더가 PATH 에 없다 — 그 cysd 가 감독한 부트의 ⑦ promote-request 가 BashNotFound(127)로 끝났다(윈 실물 ·
+    레지스트리 PATH 로 재현). 번들 `%LOCALAPPDATA%\cys\runtime\git\bin\bash.exe`(설치 폴더 고정 · preflight
+    `_win_bash_candidates` 첫 후보와 같은 자리 · Claude Code 훅 런처와 같은 파일)를 PATH 보다 먼저 본다.
 
     윈 기본 시스템 PATH 의 머리가 %SystemRoot%\System32 라, WSL 이 깔린 기계에서 shutil.which("bash") 는
     System32\bash.exe(WSL 스텁)를 집는다 — 틱은 bash 의 자식이라 PATH 머리에 그 bash 폴더가 오지만, 부서 다시 켜기
     (formation 심박)·bootstrap ⑦ 처럼 bash 를 거치지 않는 길은 보장이 없다. 그래서 System32·SysWOW64·WindowsApps 아래
     후보는 버리고 첫 남는 것을 쓴다. 남는 것이 없으면 None(호출부 = BashNotFound · 스텁을 쓰느니 이름 붙은 실패)."""
     import ntpath
+    la = os.environ.get("LOCALAPPDATA") if localappdata is None else localappdata
+    if la:
+        bundle = ntpath.join(la, "cys", "runtime", "git", "bin", "bash.exe")
+        if isfile(bundle):
+            return bundle
     path = os.environ.get("PATH", "") if path is None else path
     sysroot = sysroot or os.environ.get("SystemRoot") or r"C:\Windows"
     stubs = {ntpath.normcase(ntpath.join(sysroot, d)) for d in ("System32", "SysWOW64")}
@@ -62,23 +72,35 @@ def dept_cmd(cys_dept, args, windows=None, which=None, posix_bash=False):
 # RC-6: OS중립 파일락 — unix는 fcntl.flock(제로 회귀·파일 닫힐 때 자동 해제), Windows는 fcntl
 # 부재라 msvcrt 바이트락으로 폴백(과거 top-level `import fcntl`이 Windows에서 즉시 ModuleNotFoundError로
 # javis_org 전체 불능이던 P0 차단). 락 실패해도 최종 원자교체(os.replace)가 일관성 보장 → best-effort.
+# ★1124 fix2: _flock 은 잠금을 쥐었는가(bool)를 돌려준다 — 못 쥔 무락 진행이면 교체는 되풀이 0(_atomic_write retry=False ·
+#   잠금 없는 RMW 가 윈 되풀이(≈3초)로 늦게 성공하면 그 사이 잠금을 쥔 쪽이 쓴 기록을 덮는다).
 try:
     import fcntl as _fcntl
     def _flock(f):
         _fcntl.flock(f, _fcntl.LOCK_EX)
+        return True
 except ImportError:  # Windows
     import msvcrt as _msvcrt
     def _flock(f):
         try:
             _msvcrt.locking(f.fileno(), _msvcrt.LK_LOCK, 1)
+            return True
         except OSError:
-            pass
+            return False
 
 # ★형제 모듈 경로 가드(tests/test_import_guard.py 계약 · 선례 javis_bootstrap.py:127):
 #   Windows 번들 파이썬(embeddable)은 스크립트 폴더를 sys.path 에 넣지 않는다.
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+
+# ★1124(TICKET=cysr-1124-win-replace-1217): 상태 파일(dept-catalog.json · depts.json) 원자 교체는 공용 되풀이를 지난다 —
+#   윈도우는 데몬·자원 게이트·cys-dept·훅이 그 파일을 잠깐 열어 두면 os.replace 가 WinError 5·32·33 으로 거부한다.
+#   javis_lock 이 없으면(팩 스큐) os.replace 그대로(종전 동작).
+try:
+    import javis_lock as _lock
+except Exception:
+    _lock = None
 
 # 역할 해소 단일 소유(0.14.31 P6). import 실패는 이 도구를 죽이지 않는다 — 구 팩·부서 팩에
 # 아직 이 모듈이 없을 수 있고(`build.rs` 는 git 추적 파일만 임베드), 그때는 **종전 env 판정**만
@@ -231,23 +253,31 @@ def v_schema(m):
             errs.append(f"tasks[{i}].to enum 위반: {t.get('to')}")
     return errs
 
-def _atomic_write(path, obj):
+def _atomic_write(path, obj, retry=True):
     d = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        (_lock.replace_with_retry if (retry and _lock is not None) else os.replace)(tmp, path)   # 1124: 윈 일시 거부 되풀이(잠금 안에서만 · fix2)
+    except BaseException:
+        # 끝내 거부·쓰기 실패 = 예외는 그대로 올리고(호출부가 실패로 다룬다) mkstemp 잔재만 치운다(1124 · 종전엔 .tmp 가 남았다)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def catalog_upsert(catalog_path, dept):
     """catalog 전용 .lock으로 직렬화 + 원자교체. mission_key=key 규약."""
     lock = catalog_path + ".lock"
     with open(lock, "w") as lf:
-        _flock(lf)
+        locked = _flock(lf)
         cat = load_json(catalog_path, {"version":1,"accounts":{},"departments":{}})
         cat.setdefault("departments", {})[dept["key"]] = {
             "display": dept["display"], "account": dept["account"],
             "mission_key": dept["key"], "cwd": dept["cwd"]}
-        _atomic_write(catalog_path, cat)
+        _atomic_write(catalog_path, cat, retry=locked)
 
 def write_mission(key, mission_md):
     os.makedirs(MISSIONS, exist_ok=True)
@@ -265,8 +295,9 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
     정확일치라 suffix-bleed(R1 BLOCK-1) 회귀 없음. expand()로 $HOME 토큰 정규화."""
     lock = depts_path + ".lock"
     with open(lock, "w") as lf:
-        _flock(lf)
+        locked = _flock(lf)
         reg = load_json(depts_path, {"depts":{}})
+        changed = False
         for name, e in reg.get("depts", {}).items():
             cwd_base = os.path.basename(expand(e.get("cwd","")).rstrip("/"))
             # ★K2-06(2026-09-17 한글 사용자명 감사): macOS 에서 등재 cwd 는 커널 표기(NFD)일 수 있다 — cys-dept
@@ -277,7 +308,9 @@ def backfill_mission_key(depts_path, key, mission_key, display=None):
             if (display and nfc(cwd_base) == nfc(display)) or nfc(cwd_base) == nfc(key):  # 한글 display 1차·영문 key 레거시 2차
                 if not e.get("mission_key"):
                     e["mission_key"] = mission_key
-        _atomic_write(depts_path, reg)
+                    changed = True
+        if changed:   # 1124(master#15d51b68 ㉠): 바뀐 것 없으면 쓰지 않는다 — 대개 cys-dept 가 예약 때 이미 적어 둔다. 쓸 일 없는 교체가 윈에서
+            _atomic_write(depts_path, reg, retry=locked)   #   끝내 거부되면 _finish_create 가 살아 있는 부서를 「만들지 못했습니다 · 지우세요」 로 안내했다
 
 def v_catalog_consistency(depts, catalog):
     """기존 catalog key의 recorded display/cwd ≠ manifest display/cwd면 거부 (R3-2 display drift 차단).
@@ -700,12 +733,40 @@ def _producer_mark(trash_dir, state, producer, create=False):
     except Exception as e:
         sys.stderr.write("[destroy] .producer 표식 기록 실패(격리는 그대로 계속한다): %s\n" % e)
 
-def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_state=False, expect_gen=None):
+def _destroy_name_ok(name):
+    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+
+def _destroy_state_root(ph, name):
+    if not ph.IS_WINDOWS: return expand("~/.local/state")
+    root = ph._dept_discovery_roots()[0]  # 옛 폴더의 재발견부터 검사
+    return root if os.path.isdir(os.path.join(root, "cys-dept-" + name)) else ph.state_dir_for(None)
+
+def _destroy_retry(args):
+    name = args.dept
+    if args.purge and os.path.isdir(f"{HOME}/.cys/pack-dept-{name}"):
+        return "retry"
+    if not args.purge_state: return None
+    try:
+        import javis_phoenix as ph
+        path = os.path.join(_destroy_state_root(ph, name), "cys-dept-" + name)
+    except (Exception, SystemExit):
+        return "retry" if os.path.isdir(f"{HOME}/.local/state/cys-dept-{name}") else None
+    if os.path.isdir(path):
+        return "retry"
+    if ph.IS_WINDOWS and not args.expect_gen and os.environ.get("PHOENIX_FORBID_LIVE") != "1":
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            if name in ph.load_dept_roster(None)[1]:
+                return "done"  # 묘비만 남았으면 다시 down 하지 않는다.
+
+def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_state=False, expect_gen=None,
+                 expect_absent=False):
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
     # ★v0.14.51 편입 · codex 1R M2(우리 포크): 부서명·CYS_TRASH_STAMP 는 격리 목적지 `<TRASH_ROOT>/<name>-<ts>` 의
     #   경로 성분이다 — 경로 구분자·상위참조·빈 값을 어떤 동작(하위 down 호출·이동·표식)보다 먼저 거부한다
     #   (cys-dept purge-state F2 의 이름 규칙과 같고, 도장은 숫자만).
-    if not name or "/" in name or "\\" in name or ".." in name:
+    if not _destroy_name_ok(name):
         sys.stderr.write("[destroy] 부적격 부서명(%r) — 경로 구분자·상위참조 불허\n" % (name,))
         return [("invalid_name", 2)]
     _stamp = os.environ.get("CYS_TRASH_STAMP", "0")
@@ -760,8 +821,10 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         actions.append(("down", 127))
         sys.stderr.write("[destroy] %s: %s — down 불가\n" % (name, e))
         return actions  # down 실패로 cmd_destroy가 비0 판정
-    r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       env={**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or ""}, **NOWIN)
+    env = {**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or ""}
+    if expect_absent:
+        env["CYS_DEPT_EXPECT_ABSENT"] = "1"
+    r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, **NOWIN)
     actions.append(("down", r.returncode))
     # ★B11: 울타리 거부(9 세대 불일치 · 10 다른 닫기 진행 중 · 11 잠금 실패) = teardown 이 시작되지 않았다 —
     #   pack·workdir 격리도 하지 않는다(그 번호의 지금 부서는 남의 것이다).
@@ -806,6 +869,9 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   두 창 사이의 틈(down 종료 ~ 여기)은 미리보기-digest 결박이 막는다: 그 사이에 pack 이 들어오면
     #   주문은 `entry_changed_since_preview` 로 거부되고, 삭제가 먼저면 pack 은 새 항목으로 남는다.
     pack = f"{HOME}/.cys/pack-dept-{name}" if purge else None
+    if expect_absent and purge and name in load_json(DEPTS)["depts"]:
+        sys.stderr.write("[destroy] %s 번호가 다시 등록돼 팩을 옮기지 않음 — 부서 목록을 새로 확인하세요\n" % name)
+        return actions + [("gen_mismatch", 9)]
     _mark_srcs = [p for p in (pack, workdir if (purge_workdir and wd_eligible) else None)
                   if p and os.path.isdir(p)]
     if _mark_srcs:
@@ -827,13 +893,22 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   않는다). down이 이미 실패면 검증 skip(중복 보고 회피 — cmd_destroy가 down 실패로 이미 비0).
     if purge_state and r.returncode == 0:
         verifier = os.path.join(os.path.dirname(os.path.abspath(__file__)), "javis_purge_verify.py")
-        state_root = expand("~/.local/state")
-        dept_roster = expand("~/.local/state/cys/phoenix/dept_roster.json")
+        try:
+            import javis_phoenix as ph
+            dept_roster = ph.dept_roster_path(None)  # cys-dept tombstone --dept 는 본부에 쓴다.
+            state_root = _destroy_state_root(ph, name)
+            # 윈도우의 cys-dept 는 상태 폴더(%LOCALAPPDATA% 아래)를 옮기지 않는다 — 남는 것이 정상이라 사라졌는지 묻지 않는다.
+            kept = ["--state-kept"] if ph.IS_WINDOWS and state_root == ph.state_dir_for(None) else []
+        except (Exception, SystemExit) as exc:
+            sys.stderr.write("[destroy] %s: 사후 검증 위치 확인 실패 — %s\n" % (name, exc))
+            return actions + [("verify", 2)]
         vr = subprocess.run(["python3", verifier, "--dept", name,
                              "--state-root", state_root, "--depts-json", DEPTS,
-                             "--dept-roster", dept_roster], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
+                             "--dept-roster", dept_roster, *kept], stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
         actions.append(("verify", vr.returncode))
         if vr.returncode != 0:
+            if ph.IS_WINDOWS and os.path.isdir(os.path.join(state_root, "cys-dept-" + name)):
+                sys.stderr.write("[destroy] 상태 자료가 남았습니다. 관리자에게 보여 주세요. 자료를 옮긴 뒤 다시 시도하세요.\n")
             sys.stderr.write("[destroy] %s: 사후 검증 실패(rc=%d) — %s\n"
                              % (name, vr.returncode, (vr.stdout or vr.stderr or "").strip()[:400]))
     return actions
@@ -844,15 +919,44 @@ def cmd_destroy(args):
     #   최상위에서 1줄 사유로 정직 보고하고 비0 반환(SystemExit=require_cso 등은 그대로 전파).
     try:
         reg = load_json(DEPTS, {"depts":{}})
-        targets = list(reg.get("depts", {}).keys()) if args.all else ([args.dept] if args.dept else [])
+        depts = reg.get("depts", {})
+        targets = list(depts) if args.all else ([args.dept] if args.dept else [])
+        expect_gen = args.expect_gen
+        if not args.all and args.dept and args.dept not in depts:
+            targets = [] if os.environ.get("CYS_DEPT_NAME_ONLY") == "1" else [
+                n for n, e in depts.items() if e.get("mission_key") == args.dept]
+            if len(targets) > 1:
+                sys.stderr.write(f"[destroy] {args.dept}: --dept 로 하나를 고르세요: {', '.join(targets)}\n")
+                return 4
+            if targets:
+                # 조회한 번호가 닫기 전에 재사용되면 기존 세대 울타리에서 거부한다.
+                expect_gen = expect_gen or depts[targets[0]].get("gen")
+                if not expect_gen:
+                    sys.stderr.write(f"[destroy] {args.dept}: 세대 기록이 없는 옛 부서 — 확인한 뒤 번호로 닫으세요: --dept {targets[0]}\n")
+                    return 4
+            elif _destroy_name_ok(args.dept) and (retry := _destroy_retry(args)):
+                if retry == "done":
+                    print(json.dumps({"destroy": "done", "targets": {args.dept: []}}, ensure_ascii=False))
+                    return 0
+                targets = [args.dept]  # down은 목록부터 지운다 — 미처 격리하지 못한 폴더 재시도
+            else:
+                sys.stderr.write(f"[destroy] 등록된 부서 없음: {args.dept}\n")
+                return 4
         if not targets: sys.stderr.write("[destroy] 대상 없음(--dept 또는 --all)\n"); return 4
         allres = {}
         failed = False   # ★F1: down·검증 실패 누적 — 최종 exit 판정
         for name in targets:
+            if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and name in depts:
+                sys.stderr.write("[destroy] gen_mismatch — 번호가 다시 등록됐습니다.\n")
+                return 4
             mk = reg["depts"].get(name, {}).get("mission_key")
             res = destroy_dept(name, mk, purge=args.purge, purge_workdir=args.purge_workdir,
-                               purge_state=args.purge_state, expect_gen=args.expect_gen)
+                               purge_state=args.purge_state, expect_gen=expect_gen, expect_absent=name not in depts)
             allres[name] = res
+            if ("gen_mismatch", 9) in res or ("down", 9) in res:
+                sys.stderr.write("[destroy] gen_mismatch — 부서 목록이 바뀌었습니다. 다시 확인해 주세요.\n")
+            elif expect_gen and (("down", 3) in res or any(a[0] == "verify" and a[1] != 0 for a in res)):
+                sys.stderr.write("[destroy] purge_remainder\n")
             if any(a[0]=="abort_no_snapshot" for a in res):
                 sys.stderr.write(f"[destroy] {name}: 스냅샷 실패 → 작업물 삭제 중단(fail-closed)\n"); return 1
             # ★F1(reviewer1): down·사후검증 실패는 최종 exit 비0 — 부분 성공을 "done"·0으로 오보 금지
@@ -902,18 +1006,19 @@ def apply_plan(m):
 def create_dept(key):
     """cys-dept create 위임. 부서장 각성·미션주입·격리·멱등 전부 cys-dept 책임."""
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
-    r = subprocess.run(["cys-dept", "create", key], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    tool = os.path.join(_SELF_DIR, "cys-dept") if os.name == "nt" else "cys-dept"
+    try:
+        cmd = dept_cmd(tool, ["create", key])
+    except BashNotFound as e:
+        sys.stderr.write(f"[create] {key}: {e}\n")
+        return 127, str(e)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        env={**os.environ}, **NOWIN)  # 부모 role 상속(require_cso로 cso 보장·하류 가드 유지)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 def dispatch_task(t):
-    """첫 프로젝트 = 유일 실행 티켓(task-prompt). 미션 md의 첫프로젝트와 중복 금지(DUP-4)."""
-    cmd = ["python3", f"{HOME}/.cys/pack/bin/javis_orchestra.py", "task-prompt",
-           "--task", t["task"], "--scope", t["scope"], "--to", t.get("to","worker")]
-    if t.get("success"): cmd += ["--success", t["success"]]
-    if t.get("dont"): cmd += ["--dont", t["dont"]]
-    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, **NOWIN)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    # task-prompt는 출력만 한다. CSO의 manifest에는 본부 master 전용 kickoff 요청 ID가 없다.
+    return 1, f"[apply] {t['dept']}: 첫 프로젝트를 보내지 않았음 — 본부 마스터에게 해당 tasks 항목을 부서장에게 전달하도록 요청하세요."
 
 def apply_manifest(m):
     require_cso()  # 게이트를 효과 함수에 (R1 REVISE-1) — import 직접호출 우회 차단
@@ -927,6 +1032,7 @@ def apply_manifest(m):
         elif action == "backfill_mission_key": backfill_mission_key(DEPTS, arg["key"], arg["key"], arg["display"]); results.append((action, arg["key"], 0))
         elif action == "dispatch_task":
             rc, out = dispatch_task(arg); results.append((action, arg["dept"], rc))
+            if rc: print(out, file=sys.stderr)
     return results
 
 def cmd_apply(path):

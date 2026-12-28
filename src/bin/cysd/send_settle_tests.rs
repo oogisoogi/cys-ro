@@ -139,6 +139,59 @@ fn settle_hint(resp: &Value) -> Option<u64> {
     m[i..].split(']').next()?.parse().ok()
 }
 
+/// ★(TICKET=cysr-flaky-1226) 제출 CR 바로 앞에서 writer 를 세우는 걸쇠 — 「CR 이 아직 안 써졌다」 를 **사건**으로 붙든다.
+/// 종전 F5·F9 는 CR 이 써진 **뒤** 80ms 안에 다음 본문이 닿기를 바랐다(시험 인계는 정착까지 기다리고 돌아온다) — 부하에서 그 사이(보류 기록
+/// fsync · 좌석 판독)가 80ms 를 넘으면 제품은 규칙대로 받아 주고 시험만 붉었다. 걸쇠를 쥔 동안은 얼마나 늦어도 「진행 중」 이다.
+#[derive(Default)]
+struct CrLatch {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    /// 참 = 첫 바이트 **앞**(writer 가 작업을 집은 뒤)에서도 선다 — 「넘겼지만 아직 아무것도 안 써졌다」.
+    before_first_byte: bool,
+}
+
+impl crate::agent_write::Proof for CrLatch {
+    fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+        if self.before_first_byte {
+            self.wait();
+        }
+        Ok(())
+    }
+    fn recheck(&self, phase: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
+        if phase == crate::agent_write::Phase::Submit {
+            self.wait();
+        }
+        Ok(())
+    }
+}
+
+impl CrLatch {
+    fn wait(&self) {
+        let g = self.open.lock().unwrap();
+        // 시한 = 시험이 도중에 죽어도 writer 스레드가 영영 서 있지 않게.
+        drop(self.cv.wait_timeout_while(g, Duration::from_secs(60), |open| !*open).unwrap());
+    }
+    fn on(t: &Arc<Surface>) -> Arc<CrLatch> {
+        Self::install(t, CrLatch::default())
+    }
+    fn install(t: &Arc<Surface>, l: CrLatch) -> Arc<CrLatch> {
+        let l = Arc::new(l);
+        *t.receiver_proof.lock().unwrap() = Some(l.clone());
+        crate::agent_write::set_test_sync_settle(false); // 인계는 CR 을 기다리지 않고 돌아온다(제품과 같음)
+        l
+    }
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+/// 방금 넘긴 CR 로 다시 찍는다(대기 수는 그대로) — 「진행 중」 신선도 상한(2초)에 시험의 늦음이 섞이지 않게.
+fn restamp_handed(t: &Arc<Surface>) {
+    t.inject_track.submit_handed();
+    t.inject_track.submit_released();
+}
+
 fn last_denied(fx: &Fx) -> Option<Value> {
     fx.daemon.bus.tail(400).into_iter().filter(|e| e["name"] == "queue.draft_gate_denied").last()
 }
@@ -157,11 +210,12 @@ fn settle_hold_denies_text_while_submit_cr_inflight_then_admits() {
     let t = agent_pane(&fx, "worker-1", P);
     let _x = pane(&fx, "worker-2", P + 1);
     let _y = pane(&fx, "worker-3", P + 2);
-    let t0 = Instant::now();
+    let cr = CrLatch::on(&t);
     assert_eq!(direct(&fx, Some(P + 1), &t, "M|x|AAA")["ok"], json!(true));
     let xr = pair_return(&fx, Some(P + 1), &t);
     assert_eq!(xr["result"]["sent"], json!(true), "X 자기 본문의 Return 은 종전처럼 쓴다: {xr}");
     let before = counts(&t);
+    restamp_handed(&t);
     let y1 = direct(&fx, Some(P + 2), &t, "M|y|BBB");
     assert_eq!(y1["ok"], json!(false), "대기 CR 뒤에 본문을 붙이면 안 된다(붙음 = 실 claude 병합): {y1}");
     let m = msg(&y1);
@@ -177,19 +231,18 @@ fn settle_hold_denies_text_while_submit_cr_inflight_then_admits() {
     assert!(ev["payload"]["settle_ms"].is_u64(), "증명 힌트는 이벤트에도(가산 키): {ev}");
 
     // CLI 정착 재시도 흉내 — 힌트만큼 쉬고 다시 보낸다(쓰기 0 이 확정된 명시 거부라 중복 주입 없음).
-    let mut last = y1;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let released = Instant::now();
+    cr.release();
+    let mut last = direct(&fx, Some(P + 2), &t, "M|y|BBB"); // 쉬지 않고 곧바로 — 분리 창을 안 지키면 여기서 통과한다
+    let deadline = Instant::now() + Duration::from_secs(20);
     while last["ok"] != json!(true) && Instant::now() < deadline {
         let hint = settle_hint(&last).expect("재시도 대상 거부는 전부 증명이 있어야 한다");
         std::thread::sleep(Duration::from_millis(hint.clamp(5, 300)));
         last = direct(&fx, Some(P + 2), &t, "M|y|BBB");
     }
     assert_eq!(last["ok"], json!(true), "CR 이 쓰이고 분리 창이 지나면 직접 통과: {last}");
-    let el = t0.elapsed();
-    assert!(
-        el >= Duration::from_millis(225),
-        "Y 본문은 X 의 CR(본문 +150ms) 과 분리 창(80ms) 뒤에만 넘어간다: {el:?}"
-    );
+    let el = released.elapsed();
+    assert!(el >= Duration::from_millis(80), "Y 본문은 X 의 CR(걸쇠를 푼 뒤) + 분리 창(80ms) 뒤에만 넘어간다: {el:?}");
     assert_eq!(qlen(&t), 0, "재시도 성공은 큐를 쓰지 않는다");
 }
 
@@ -1379,22 +1432,22 @@ fn k17_refuse_mode_return_raises_settle_marker_but_cancel_key_does_not() {
     let _x = pane(&fx, "worker-2", P + 91);
     let _y = pane(&fx, "worker-3", P + 92);
     let obs = |s: &Arc<Surface>| s.inject_track.submit_settle_obs(crate::state::settle_mono_ms(), 2000);
+    let cr = CrLatch::on(&t);
     assert_eq!(direct(&fx, Some(P + 91), &t, "M|x|AAA")["ok"], json!(true));
     let r = rpc(&fx, Some(P + 91), "surface.send_key", json!({
         "surface_id": t.id, "key": "Return", "refuse_on_approval": true,
     }));
     assert_eq!(r["result"]["sent"], json!(true), "창 없는 화면의 거부 모드 Return 은 쓴다: {r}");
+    restamp_handed(&t);
     let o = obs(&t);
-    // ★1.1.11 편입(원작자 0.14.52 B-360): 보류된 본문과 그 Return 은 한 writer 요청(본문+CR)으로 묶여 나간다 — writer 가 관측보다
-    //   먼저 끝낼 수 있다(실측 handed 226ms · written 21ms). 단언 목적(거부 모드 Return 도 인계 표식을 올린다)은 「인계됐고, 아직
-    //   대기 중이거나 이미 써졌다」로 본다.
-    assert!(o.handed_age_ms.is_some() && ((o.inflight && o.pending == 1) || o.since_written_ms.is_some()),
-        "거부 모드 Return 도 인계 표식(H7): {o:?}");
+    // ★(TICKET=cysr-flaky-1226) 걸쇠가 CR 을 붙들고 있으므로 「인계됐고 아직 대기 중」 하나만 맞다(종전엔 writer 가 먼저 끝내는 때를 함께 받아 줬다).
+    assert!(o.handed_age_ms.is_some() && o.inflight && o.pending == 1, "거부 모드 Return 도 인계 표식(H7): {o:?}");
     if cfg!(unix) {
         let y = direct(&fx, Some(P + 92), &t, "M|y|BBB");
         assert!(msg(&y).contains("[draft_gate:submit_settling]"), "대기 CR 뒤 본문은 분리 보류: {y}");
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    cr.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
     while obs(&t).inflight && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1478,6 +1531,44 @@ fn swallowed_seat(fx: &Fx, pid: u32) -> Arc<Surface> {
 
 fn step_at(fx: &Fx, t: &Arc<Surface>, base: Instant, ms: u64) -> &'static str {
     crate::governance::recheck_queue_submit_one(&fx.daemon, t, base + Duration::from_millis(ms))
+}
+
+/// 위가 접힌 입력 상자(실 claude 2.1.358 의 꼴) — 긴 우리 본문의 끝 15줄만 보인다. `above` = 그 위에 보이는 줄들.
+fn paint_long_own(t: &Arc<Surface>, above: &[&str], body: &[String]) {
+    let fold = format!("─── ↑ {} more {}", body.len() - 15, "─".repeat(50));
+    let mut rows: Vec<String> = above.iter().map(|x| x.to_string()).collect();
+    rows.push(fold);
+    rows.extend(body[body.len() - 15..].iter().map(|l| format!("  {l}")));
+    let (row, col) = (rows.len() as u16 - 1, 2 + body.last().unwrap().chars().count() as u16);
+    rows.push("─".repeat(70));
+    rows.push("  ⏵⏵ auto mode on".into());
+    paint(t, &rows.iter().map(String::as_str).collect::<Vec<_>>(), row, col);
+}
+
+/// ★1.1.28(TICKET=cysr-1128-clearfence-1226 ㉱) 적색→녹색: 긴 글이라 위가 접힌 입력칸이면 `❯` 가 화면 밖이다 — 위에 지난 `❯` 가 하나도 안 보여도(답 글만 가득)
+/// 먹힌 Return 을 다시 쓴다. 종전: 빈 입력칸으로 바꿔 본 화면에는 `❯` 가 있는데 「마커를 봤는가」 는 원래 화면의 거짓을 물려받아 10분 기다리다 포기했다.
+/// 대조: 같은 화면 위에 지난 `❯` 가 있으면 종전에도 됐다 · 다른 사람 글이 섞였으면 어느 쪽도 쓰지 않는다.
+#[test]
+fn qps_swallowed_return_is_retried_when_the_folded_composer_hides_every_marker() {
+    let fx = fx("qps-folded");
+    let body: Vec<String> = (0..40).map(|i| format!("line {i:02} of the long order")).collect();
+    let joined = body.join("\n");
+    for (i, (tag, above)) in [("marker above", ["❯ HELLO", "⏺ ok"]), ("answers only", ["⏺ answer one", "  answer two"])].iter().enumerate() {
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 330 + i as u32);
+        t.inject_track.note_body(&joined, None);
+        crate::governance::arm_queue_submit_check(&t, &joined, Some(99), "q-fold.1", "send", false, None);
+        let base = Instant::now();
+        let mut other = body.clone();
+        other.last_mut().unwrap().push_str(" typed by a person");
+        paint_long_own(&t, above, &other);
+        assert_ne!(step_at(&fx, &t, base, 2_100), "resent", "{tag}: 우리 글이 아닌 것이 섞인 줄은 제출하지 않는다");
+        paint_long_own(&t, above, &body);
+        let w0 = t.inject_track.wrote();
+        assert_eq!(step_at(&fx, &t, base, 2_200), "resent", "{tag}");
+        let o = wait_submit_consumed(&t);
+        assert!(o.since_written_ms.is_some(), "{tag}: 재시도 Return 을 PTY 에 썼다: {o:?}");
+        assert_eq!(t.inject_track.wrote() - w0, 1, "{tag}: 한 번만");
+    }
 }
 
 /// 적색→녹색: Return 이 먹혀 입력줄에 우리 본문이 남으면 Return 을 다시 쓴다 — 간격(2·4·8초)을 지키고 상한 3회,
@@ -2122,3 +2213,460 @@ mod b16_fix;
 // ★(1.1.16 · TICKET=cysr-1116-backlog-fix2-1118) 재검 R1~R3 재현 → 단언 시험(같은 픽스처를 쓰는 자식 모듈).
 #[path = "b16_fix2_tests.rs"]
 mod b16_fix2;
+
+// ★(1.1.24 · TICKET=cysr-1124-modalread-1223) Claude Code 2.1.356 새 창 글 — 창 판독의 놓침·헛막음 표(같은 픽스처를 쓰는 자식 모듈).
+#[path = "modal_read_1124_tests.rs"]
+mod modal_read_1124;
+
+// ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 낮은 좌석에서 윗부분이 밀려난 창 — 2.1.357 실제 화면(같은 픽스처를 쓰는 자식 모듈).
+#[path = "modal_tail_1125_tests.rs"]
+mod modal_tail_1125;
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 보류된 본문 둘의 Return 이 **겹쳐** 올 때 — 둘 다 게이트 밖 1차 분리 판정을 지난 뒤 `input_gate` 앞에
+/// 줄을 서면, 먼저 들어간 쪽이 본문+CR 을 writer 에 넘기고 게이트를 놓는 순간 다음이 들어온다. 그때 분리 판정을 다시 보지 않으면 뒤 본문이 앞
+/// CR **바로 뒤**에 선다(실측 5~13ms · 규칙 80ms). 시험이 게이트를 쥐고 있다가 둘이 줄을 선 뒤 놓아 그 겹침을 **차례로** 만든다.
+/// 기대 = ① 하나만 쓰이고 다른 하나는 `submit_settling` 거부(쓰기 0) ② 거부된 쪽이 `cys send-key` 처럼 Return 을 큐로 한 번 돌리면 두 본문이
+/// **각각 정확히 한 번**, 제 Return 과 함께 좌석에 닿는다(잃음 0 · 두 번 0).
+/// (한쪽이 늦게 와 1차 판정에서 걸려도 답은 같다 — 고친 판의 초록은 때에 기대지 않는다.)
+#[cfg(unix)]
+#[test]
+fn overlapping_bound_returns_write_one_body_and_the_other_exactly_once_later() {
+    let fx = fx("bind-race");
+    crate::agent_write::set_test_sync_settle(false);
+    let out = fx.dir.join("seat.bytes");
+    let t = fx
+        .daemon
+        .create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, Some("worker-1".into()), 24, 80)
+        .expect("create surface");
+    crate::governance::test_wait_seat_runs(&t, "cat", &[]);
+    fx.daemon.surfaces.lock().unwrap().insert(t.id, t.clone());
+    *t.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+    let _x = pane(&fx, "worker-2", P + 701);
+    let _y = pane(&fx, "worker-3", P + 702);
+    let who = [(P + 701, "M|x|AAA"), (P + 702, "M|y|BBB")];
+    for (p, b) in who {
+        assert_eq!(direct(&fx, Some(p), &t, b)["result"]["held"], json!("awaiting_submit"), "전제: 두 본문 다 보류");
+    }
+    let gate = t.input_gate.lock().unwrap();
+    let ths: Vec<_> = who
+        .into_iter()
+        .map(|(p, _)| {
+            let (d, sid) = (fx.daemon.clone(), t.id);
+            std::thread::spawn(move || {
+                crate::agent_write::set_test_sync_settle(false);
+                let req = Request {
+                    id: json!(1),
+                    method: "surface.send_key".into(),
+                    params: json!({"surface_id": sid, "key": "Return", "queued": false, "pair_return": true}),
+                };
+                let Reply::Single(r) = dispatch(&d, req, Some(p)) else { panic!("single") };
+                r
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500)); // 둘이 게이트 앞에 설 시간(모자라도 기대는 같다)
+    drop(gate);
+    let rs: Vec<Value> = ths.into_iter().map(|h| h.join().unwrap()).collect();
+    let sent = rs.iter().position(|r| r["result"]["sent"] == json!(true));
+    let held = rs.iter().position(|r| msg(r).contains("[draft_gate:submit_settling]"));
+    let (Some(first), Some(second)) = (sent, held) else { panic!("앞 글의 제출 CR 바로 뒤에 다른 글을 썼다: {rs:?}") };
+    assert!(msg(&rs[second]).contains(cys::MSG_TYPING_GUARD), "`cys send-key` 가 큐로 한 번 돌리는 문구: {}", rs[second]);
+
+    // ② CLI 와 같은 걸음 — 같은 발신자의 Return 을 큐로. 되돌려 둔 본문이 그 Return 과 묶여 큐 항목 하나가 된다.
+    let q = rpc(&fx, Some(who[second].0), "surface.send_key", json!({
+        "surface_id": t.id, "key": "Return", "queued": true, "pair_return": true,
+    }));
+    assert_eq!((q["result"]["queued"].clone(), qlen(&t)), (json!(true), 1), "되돌려 둔 본문이 큐로 갔다: {q}");
+    let bytes = || std::fs::read(&out).unwrap_or_default();
+    let until = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while bytes().iter().filter(|b| **b == b'\r').count() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until(1);
+    let _ = wait_submit_consumed(&t);
+    assert_eq!(bytes(), format!("{}\r", who[first].1).into_bytes(), "앞 글만, 제 Return 과 함께");
+    crate::agent_write::set_test_sync_settle(true);
+    assert!(
+        crate::governance::deliver_head_locked(&fx.daemon, &t, true, false, None, None, None, None).is_some(),
+        "큐 배달"
+    );
+    until(2);
+    let got = String::from_utf8(bytes()).unwrap();
+    for (_, b) in who {
+        assert_eq!(got.matches(b).count(), 1, "각 글은 정확히 한 번: {got:?}");
+    }
+    assert!(got.ends_with('\r') && got.matches('\r').count() == 2 && qlen(&t) == 0, "각 글에 제 Return 하나 · 큐 빔: {got:?}");
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H1) 「지금은 아님」 으로 되돌아오는 옛 글은 같은 발신자의 새 글에 밀려 사라지지 않는다.
+/// ⓐ 옛 글을 꺼내 게이트 앞에 선 사이 새 글이 와 있음(되돌릴 자리 없음) ⓑ 되돌린 뒤 · 부른 쪽이 큐로 돌리기 전에 새 글이 옴 → 둘 다 옛 글은 큐로 한 번,
+/// 새 글은 제 Return 을 기다린다. 대조 = 글부터 다시 보내는 쪽(`pair_return` 없음)의 옛 글과 Return 이 온 적 없는 옛 글은 종전처럼 새 글로 갈린다(두 번 배달 0).
+#[cfg(unix)]
+#[test]
+fn refused_old_body_is_queued_not_lost_when_a_newer_body_takes_its_place() {
+    let fx = fx("h1");
+    let t = agent_pane(&fx, "worker-1", P + 740);
+    let _x = pane(&fx, "worker-2", P + 741);
+    let x = Some(P + 741);
+    let q = |t: &Arc<Surface>| t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let ids = |t: &Arc<Surface>| t.submit_assoc.lock().unwrap().ids();
+    let hold = |body: &str| {
+        let r = direct(&fx, x, &t, body);
+        assert_eq!(r["result"]["held"], json!("awaiting_submit"), "전제: 보류 {r}");
+        r["result"]["request_id"].as_str().unwrap().to_string()
+    };
+    let key = |queued: bool, pair: bool| {
+        let mut p = json!({"surface_id": t.id, "key": "Return", "queued": queued});
+        if pair {
+            p["pair_return"] = json!(true);
+        }
+        rpc(&fx, x, "surface.send_key", p)
+    };
+    // ⓐ
+    let _old = hold("OLD-A");
+    let gate = t.input_gate.lock().unwrap();
+    let h = {
+        let (d, sid) = (fx.daemon.clone(), t.id);
+        std::thread::spawn(move || {
+            crate::agent_write::set_test_sync_settle(false);
+            let req = Request {
+                id: json!(1),
+                method: "surface.send_key".into(),
+                params: json!({"surface_id": sid, "key": "Return", "queued": false, "pair_return": true}),
+            };
+            let Reply::Single(r) = dispatch(&d, req, Some(P + 741)) else { panic!("single") };
+            r
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ids(&t).is_empty() {
+        assert!(Instant::now() < deadline, "전제: Return 이 옛 글을 꺼냈다");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let new = hold("NEW-A");
+    std::thread::sleep(Duration::from_millis(300)); // 1차 판정을 지나 게이트 앞에 설 시간(모자라도 기대는 같다)
+    t.inject_track.submit_handed(); // 다른 발신자의 제출이 방금 넘어갔다
+    drop(gate);
+    let r = h.join().unwrap();
+    assert_eq!(q(&t), ["OLD-A"], "옛 글이 사라졌다: {r}");
+    assert_eq!((r["result"]["queued"].clone(), r["result"]["queued_reason"].clone()), (json!(true), json!("newer_body")), "{r}");
+    assert_eq!(ids(&t), [new], "새 글은 제 Return 을 기다린다");
+    t.pending_queue.lock().unwrap().clear();
+    // ⓑ (표식은 아직 올라 있다 = 정착 중 · 되돌린 뒤 내린다 = 정착이 끝나 새 글이 받아들여진다)
+    restamp_handed(&t);
+    let y = key(false, true); // 새 글(NEW-A)의 Return — 아직 정착 중이라 되돌아온다
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "전제: {y}");
+    t.inject_track.submit_hand_failed();
+    let new_b = hold("NEW-B");
+    assert_eq!((q(&t), ids(&t)), (vec!["NEW-A".to_string()], vec![new_b]), "되돌린 글이 새 글에 밀려 사라졌다");
+    let z = key(true, true); // `cys send-key` 의 큐 전환
+    assert_eq!((z["result"]["queued"].clone(), q(&t)), (json!(true), vec!["NEW-A".to_string(), "NEW-B".into()]), "두 글 각각 한 번 · 온 차례");
+    t.pending_queue.lock().unwrap().clear();
+    // 대조 1 — 글부터 다시 보내는 쪽: 옛 글은 새 글로 갈린다(큐에 넣으면 두 번 간다).
+    hold("RAW");
+    t.inject_track.submit_handed();
+    let y = key(false, false);
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "전제: {y}");
+    t.inject_track.submit_hand_failed();
+    let again = hold("RAW");
+    assert_eq!((q(&t).len(), ids(&t)), (0, vec![again]));
+    // 대조 2 — Return 이 온 적 없는 글도 종전 그대로 갈린다.
+    let last = hold("LAST");
+    assert_eq!((q(&t).len(), ids(&t)), (0, vec![last]));
+}
+
+/// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 · N2 · 90 이 찾음) 제 Return 이 거절된 뒤 큐 전환이 끝나지 못했고(큐가 참 · 부른 쪽이 죽음) 같은 이가 **글자까지 같은 글**을
+/// 다시 보내면 그 글은 한 번만 간다 — 옛 글은 밀려난 것으로 끝낸다(1.1.27 과 같음). 한 글자라도 다르면 둘 다 간다.
+#[cfg(unix)]
+#[test]
+fn the_same_text_sent_again_after_a_refused_return_goes_once() {
+    let fx = fx("n2");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let _x = pane(&fx, "worker-2", P + 751);
+    let x = Some(P + 751);
+    let q = || t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let to_queue = || rpc(&fx, x, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "queued": true, "pair_return": true}));
+    for (full, again, want) in [(true, "SAME\n글", vec!["SAME\n글"]), (false, "SAME\n글", vec!["SAME\n글"]), (true, "SAME\n글 ", vec!["SAME\n글", "SAME\n글 "])] {
+        assert_eq!(direct(&fx, x, &t, "SAME\n글")["result"]["held"], json!("awaiting_submit"));
+        t.inject_track.submit_handed(); // 다른 이의 제출이 넘어가는 중
+        let r = pair_return(&fx, x, &t);
+        assert!(msg(&r).contains("[draft_gate:submit_settling]"), "전제: {r}");
+        if full {
+            for _ in 0..100 {
+                t.pending_queue.lock().unwrap().push_back(fx.daemon.next_queue_entry("fill".into(), None, "test"));
+            }
+            assert_eq!(to_queue()["error"]["code"], json!("queue_full"));
+            t.pending_queue.lock().unwrap().clear();
+        }
+        t.inject_track.submit_hand_failed();
+        assert_eq!(direct(&fx, x, &t, again)["result"]["held"], json!("awaiting_submit"));
+        assert_eq!(to_queue()["result"]["queued"], json!(true));
+        assert_eq!(q(), want, "큐가 찼던 적 {full} · 다시 보낸 글 {again:?}");
+        t.pending_queue.lock().unwrap().clear();
+    }
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H9) 글과 그 Return 사이에 자동 갱신 정비가 시작돼도 글을 잃지 않는다 — 보류 로그에 글까지 한 건으로 실려 정비 뒤
+/// 그 글이 큐에 선다(빈 Return 0). 기다리는 글이 없는 Return 은 종전처럼 빈 항목 · 「창이면 쓰지 마라」 를 실은 Return 은 싣지 않고 그 글은 미배달로 끝난다.
+#[cfg(unix)]
+#[test]
+fn return_during_update_quiesce_carries_its_held_body_into_the_hold_log() {
+    let fx = fx("h9");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let _x = pane(&fx, "worker-2", P + 751);
+    let _c = pane(&fx, "worker-3", P + 752);
+    let (x, c) = (Some(P + 751), Some(P + 752));
+    let dir = fx.dir.join("upd");
+    std::fs::create_dir_all(&dir).unwrap();
+    let before = std::env::var_os("CYS_UPDATE_STATE_DIR");
+    std::env::set_var("CYS_UPDATE_STATE_DIR", &dir);
+    let ids = |t: &Arc<Surface>| t.submit_assoc.lock().unwrap().ids();
+    for (who, body) in [(x, "REPORT"), (c, "CYCLE")] {
+        assert_eq!(direct(&fx, who, &t, body)["result"]["held"], json!("awaiting_submit"), "전제");
+    }
+    let g = cys::update::lock::acquire(&dir, "runner").unwrap();
+    let token = g.token().render();
+    crate::update_hold::rpc(&fx.daemon, "update.quiesce", &json!({"txn": token, "ttl_secs": 600})).unwrap();
+    let refuse = rpc(&fx, c, "surface.send_key", json!({"surface_id": t.id, "key": "Return", "refuse_on_approval": true}));
+    assert_eq!((refuse["error"]["code"].clone(), ids(&t).len()), (json!("update_quiesced"), 1), "순환 지시는 싣지 않고 미배달로 끝난다(남의 글은 그대로): {refuse}");
+    let r = pair_return(&fx, x, &t);
+    assert_eq!((r["result"]["queued"].clone(), r["result"]["bound"].clone()), (json!(true), json!("legacy")), "{r}");
+    assert!(ids(&t).is_empty(), "글이 두 곳에 있다");
+    let bare = pair_return(&fx, x, &t);
+    assert_eq!((bare["result"]["queued"].clone(), bare["result"].get("bound").cloned()), (json!(true), None), "{bare}");
+    crate::update_hold::rpc(&fx.daemon, "update.release", &json!({"txn": token})).unwrap();
+    crate::update_hold::tick(&fx.daemon);
+    let q: Vec<String> = t.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect();
+    drop(g);
+    match before {
+        Some(v) => std::env::set_var("CYS_UPDATE_STATE_DIR", v),
+        None => std::env::remove_var("CYS_UPDATE_STATE_DIR"),
+    }
+    assert_eq!(q, ["REPORT", ""], "글이 사라지고 빈 Return 만 남았다");
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226 · H5) 끝에 CR·LF 가 붙은 직접 글과 「비우고 제출」 도 제출이다 — 넘긴 뒤 첫 바이트 전에 온 다른 글은 분리 보류이고,
+/// 다 쓴 뒤에도 그 제출에서 80ms 를 뗀다. 끝나면 표식은 0 으로 내려가고 보류된 글은 제 Return 으로 나간다. 사람 자판 글은 종전처럼 표식이 없다.
+#[cfg(unix)]
+#[test]
+fn self_submitting_and_clear_first_bodies_hold_the_next_body_off_their_submit() {
+    let fx = fx("h5");
+    for (i, (what, params)) in [
+        ("cr", json!({"text": "M|y|RAW\r"})),
+        ("lf", json!({"text": "M|y|RAW\n"})),
+        ("clear", json!({"text": "M|y|CLR", "clear_first": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = P + 760 + 10 * i as u32;
+        let t = agent_pane(&fx, &format!("worker-{}", 10 + i), base);
+        let _x = pane(&fx, &format!("worker-{}", 20 + i), base + 1);
+        let _y = pane(&fx, &format!("worker-{}", 30 + i), base + 2);
+        let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+        crate::agent_write::set_test_sync_settle(false);
+        let mut p = params;
+        p["surface_id"] = json!(t.id);
+        p["queued"] = json!(false);
+        let r = rpc(&fx, Some(base + 2), "surface.send_text", p);
+        assert_eq!(r["result"]["sent"], json!(true), "{what}: 전제 {r}");
+        assert_eq!(t.inject_track.submit_pending_raw(), 1, "{what}: 넘긴 제출에 표식이 없다");
+        restamp_handed(&t);
+        let b = direct(&fx, Some(base + 1), &t, "M|x|AAA");
+        assert!(msg(&b).contains("[draft_gate:submit_settling]"), "{what}: 넘긴 제출 바로 뒤에 다른 글을 받았다: {b}");
+        w.release();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while t.inject_track.submit_pending_raw() != 0 || t.write_tx.gate().pending() != 0 {
+            assert!(Instant::now() < deadline, "{what}: 표식이 남았다");
+            std::thread::yield_now();
+        }
+        let o = settle_obs(&t);
+        assert!(o.since_written_ms.is_some(), "{what}: 제출을 쓴 시각이 없다 = 바로 뒤 글이 붙는다: {o:?}");
+        crate::agent_write::set_test_sync_settle(true);
+    }
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226 · S2) 넘기지 못한 제출은 시각도 되돌린다 — 끝나지 못하고 남은 묵은 표식(2초 상한으로 무시되던 것)이 되살아나 다음 글을
+/// 더 붙들지 않는다. 바로 실패한 직접 인계 · 돌지 못하고 버려진 데몬 작업 둘 다. 실패 뒤에 다른 인계가 있었으면 그 시각은 건드리지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_failed_hand_off_does_not_refresh_an_orphaned_mark() {
+    use crate::agent_write::{AgentJob, Plan, Request as W};
+    let fx = fx("s2");
+    let t = agent_pane(&fx, "worker-1", P + 790);
+    let make = |n: &str| t.marked_submit_job(AgentJob {
+        attempt: None, request: W::new(n.into(), t.id, "test", "sha".into()), plan: Plan::raw("X").with_submit(1, 0), proof: t.agent_proof(),
+        journal: None, resume: None, settle: None, guard: None, note_body: false, body_owner: None,
+    });
+    let k = &t.inject_track;
+    k.submit_handed(); // 끝나지 못하고 남을 표식
+    let t0 = crate::state::settle_mono_ms();
+    let stale = |what: &str| {
+        let o = k.submit_settle_obs(t0 + 2_010, 2_000);
+        assert!(!o.inflight && o.pending == 0, "{what}: 묵은 표식이 되살아났다 {o:?}");
+    };
+    stale("전제");
+    std::thread::sleep(Duration::from_millis(60));
+    k.submit_handed();
+    k.submit_hand_failed();
+    stale("바로 실패한 인계");
+    drop(make("never-ran"));
+    stale("돌지 못한 작업");
+    let a = make("dropped-late");
+    std::thread::sleep(Duration::from_millis(5));
+    k.submit_handed(); // 그 뒤의 산 인계
+    drop(a);
+    let o = k.submit_settle_obs(t0 + 2_010, 2_000);
+    assert!(o.inflight && o.pending == 2, "뒤 인계의 시각을 지웠다: {o:?}");
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 큐 배달을 넘긴 **뒤 첫 바이트 전**에 온 다른 발신자의 Return — 큐 글의 Return 이 곧 써지므로 그 본문은 분리 보류다.
+/// 종전에는 「진행 중」 표식이 첫 바이트에서야 올라 그 틈(원장 fsync 동안)의 본문이 큐 글의 Return 바로 뒤에 섰다. 걸쇠가 writer 를 첫 바이트 앞에
+/// 세워 그 틈을 붙든다. 배달이 끝나면 표식이 내려가고 같은 본문이 제 Return 으로 통과한다(보류가 남지 않는다).
+#[cfg(unix)]
+#[test]
+fn bound_return_is_held_while_a_queue_delivery_is_handed_but_unwritten() {
+    let fx = fx("queue-handed");
+    let t = agent_pane(&fx, "worker-1", P + 720);
+    let _x = pane(&fx, "worker-2", P + 721);
+    let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+    assert_eq!(direct(&fx, Some(P + 721), &t, "M|x|AAA")["result"]["held"], json!("awaiting_submit"), "전제: 본문 보류");
+    let e = fx.daemon.next_queue_entry("M|q|QQQ".into(), None, "test");
+    t.pending_queue.lock().unwrap().push_back(e);
+    assert!(
+        crate::governance::deliver_head_locked(&fx.daemon, &t, true, false, None, None, None, None).is_some(),
+        "전제: 큐 배달을 넘겼다"
+    );
+    assert!(t.inject_track.last_body().is_none(), "전제: 아직 한 바이트도 안 써졌다");
+    restamp_handed(&t);
+    let y = pair_return(&fx, Some(P + 721), &t);
+    assert!(msg(&y).contains("[draft_gate:submit_settling]"), "넘긴 큐 글의 Return 바로 뒤에 본문을 세웠다: {y}");
+    w.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = y;
+    while last["result"]["sent"] != json!(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(settle_hint(&last).unwrap_or(25).clamp(5, 300)));
+        last = pair_return(&fx, Some(P + 721), &t);
+    }
+    assert_eq!(last["result"]["sent"], json!(true), "배달이 끝나면 되돌려 둔 본문이 제 Return 으로 나간다: {last}");
+    let o = wait_submit_consumed(&t);
+    assert!(!o.inflight && o.pending == 0, "인계 표식이 남지 않는다: {o:?}");
+}
+
+/// 데몬이 만든 본문+Return 작업을 표식 없이 writer 에 넣는 자리가 다시 생기지 않게 — `Agent(` 로 넘기는 자리는 전부 `marked_submit_job` 을 지난다
+/// (예외 하나 = 직접 경로 `hand_off_direct_job` · 제 정산이 같은 표식을 다룬다).
+#[test]
+fn daemon_made_submit_jobs_enter_the_writer_only_with_the_handed_mark() {
+    let site = concat!("WriteReq::", "Agent(Box::new(");
+    let mut got = Vec::new();
+    for (f, src) in [
+        ("boot_supervisor.rs", include_str!("boot_supervisor.rs")),
+        ("channels.rs", include_str!("channels.rs")),
+        ("governance.rs", include_str!("governance.rs")),
+        ("handlers.rs", include_str!("handlers.rs")),
+        ("schedule.rs", include_str!("schedule.rs")),
+    ] {
+        let marked = src.matches(&format!("{site}s.marked_submit_job(job))")).count() + src.matches(&format!("{site}surface.marked_submit_job(job))")).count();
+        got.push((f, marked, src.matches(site).count() - marked));
+    }
+    assert_eq!(
+        got,
+        [("boot_supervisor.rs", 1, 0), ("channels.rs", 1, 0), ("governance.rs", 2, 0), ("handlers.rs", 1, 1), ("schedule.rs", 1, 0)],
+        "(파일, 표식 있는 인계, 표식 없는 인계)"
+    );
+}
+
+/// ★1.1.28(TICKET=cysr-flaky-1226) 데몬이 만든 글의 인계 표식은 **어떤 끝에서도** 내려간다 — 남으면 그 좌석의 다음 글이 되풀이해 보류된다.
+/// ⑴ 받는 쪽이 거절(바이트 0) ⑵ 쓰는 도중 좌석이 죽음 — writer 가 끝나며 줄에 남은 작업까지 버려진다 ⑶ writer 가 이미 없음(인계 실패)
+/// ⑷ 같은 요청이 두 번 들어옴(정산이 불리지 않을 수 있는 끝).
+#[cfg(unix)]
+#[test]
+fn handed_mark_comes_down_on_every_end_of_a_daemon_made_job() {
+    use crate::agent_write::{AgentJob, Plan, Request as WReq};
+    let fx = fx("mark-ends");
+    let job = |t: &Arc<Surface>, req: Arc<WReq>| AgentJob {
+        attempt: None,
+        request: req,
+        plan: Plan::paste("M|d|DDD").with_submit(50, 0),
+        proof: t.agent_proof(),
+        journal: None,
+        resume: None,
+        settle: None,
+        guard: None,
+        note_body: true,
+        body_owner: None,
+    };
+    let hand_off = |t: &Arc<Surface>, job: AgentJob| t.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(t.marked_submit_job(job))));
+    let new = |t: &Arc<Surface>, id: &str| WReq::new(id.into(), t.id, "test", crate::delivery::digest_text("M|d|DDD"));
+    let down = |t: &Arc<Surface>, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while t.inject_track.submit_pending_raw() != 0 {
+            assert!(Instant::now() < deadline, "{what}: 인계 표식이 남았다({})", t.inject_track.submit_pending_raw());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    struct Refuse;
+    impl crate::agent_write::Proof for Refuse {
+        fn admit(&self) -> Result<(), crate::receiver::ProofLoss> {
+            Err(crate::receiver::ProofLoss::AgentDead)
+        }
+        fn recheck(&self, _: crate::agent_write::Phase) -> Result<(), crate::receiver::ProofLoss> {
+            Ok(())
+        }
+    }
+    let t = agent_pane(&fx, "worker-1", P + 740);
+    *t.receiver_proof.lock().unwrap() = Some(Arc::new(Refuse));
+    hand_off(&t, job(&t, new(&t, "refused"))).unwrap();
+    down(&t, "⑴ 거절");
+
+    // ⑷ 같은 요청을 두 번 — 둘째는 이미 끝난 요청이라 다시 돌거나 충돌로 끝난다. 어느 쪽이든 0.
+    *t.receiver_proof.lock().unwrap() = None;
+    let same = new(&t, "same");
+    hand_off(&t, job(&t, same.clone())).unwrap();
+    hand_off(&t, job(&t, same)).unwrap();
+    down(&t, "⑷ 같은 요청 두 번");
+
+    // ⑵ 첫 바이트 앞에 세워 두고 하나를 더 줄 세운 뒤 좌석을 죽인다.
+    let w = CrLatch::install(&t, CrLatch { before_first_byte: true, ..Default::default() });
+    for id in ["dead-1", "dead-2"] {
+        hand_off(&t, job(&t, new(&t, id))).unwrap();
+    }
+    assert_eq!(t.inject_track.submit_pending_raw(), 2, "전제: 둘 다 넘겨진 채 서 있다");
+    {
+        let mut c = t.child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    w.release();
+    down(&t, "⑵ 좌석이 죽음");
+
+    // ⑶ 줄이 가득 차거나 writer 가 끝난 뒤 — 받아 주면 끝에서, 거절하면 그 자리에서 내려간다.
+    let _ = hand_off(&t, job(&t, new(&t, "after-death")));
+    down(&t, "⑶ 죽은 좌석에 넘김");
+}
+
+/// 정산 클로저가 **불리지 않고 버려져도** 표식이 내려간다(줄에 남은 채 writer 가 끝나는 길의 결정론 판).
+#[cfg(unix)]
+#[test]
+fn handed_mark_comes_down_when_the_job_is_dropped_unrun() {
+    let fx = fx("mark-drop");
+    let t = agent_pane(&fx, "worker-1", P + 750);
+    let job = t.marked_submit_job(crate::agent_write::AgentJob {
+        attempt: None,
+        request: crate::agent_write::Request::new("dropped".into(), t.id, "test", "sha".into()),
+        plan: crate::agent_write::Plan::paste("M|d|DDD").with_submit(50, 0),
+        proof: t.agent_proof(),
+        journal: None,
+        resume: None,
+        settle: None,
+        guard: None,
+        note_body: true,
+        body_owner: None,
+    });
+    assert_eq!(t.inject_track.submit_pending_raw(), 1, "넘기는 순간 오른다");
+    drop(job);
+    assert_eq!(t.inject_track.submit_pending_raw(), 0, "버려지면 내려간다");
+}

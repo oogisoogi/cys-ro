@@ -112,6 +112,24 @@ export interface RateRow {
 // (codex [Blocker]의 숨은 2차 원인). JSON.stringify는 제어문자 없이 충돌 없는 키를 만든다.
 const scopeKey = (socket: string, agent: string) => JSON.stringify([socket, agent]);
 
+// 에이전트 이름 → **제공자 갈래**(계정이 걸리는 단위). 사용량 패널의 겹침 판정·표시가 쓰는 단 하나의 정규화.
+//
+// ★왜 필요한가(오너 재지적 2026-11-17 「소넷 토큰량은 왜 자꾸 나오는가」): surface 관측의 agent 는 데몬
+//   agent_meta 첫 칸 = agents.json **어댑터 키**(claude-sonnet·claude-fable …)이고, 계정 행의 agent 는
+//   **provider**("claude")다. 같은 계정의 같은 창인데 이름이 달라 mergeRates 를 빠져나와
+//   「claude-sonnet 7d 95%」 라는 없는 계정 줄이 됐다.
+// ★왜 이 규칙인가: agents.json 에는 어댑터 → provider 칸이 없다(실측 키: cmd·env·notes … · provider 없음).
+//   claude 계열 어댑터는 전부 같은 `claude` 실행 파일 + 같은 CLAUDE_CONFIG_DIR 로 뜨고 `--model` 만 다르다 —
+//   한도는 모델이 아니라 계정에 걸린다(모델별 한도는 「7d·<모델>」 스코프 게이지가 따로 진다).
+//   데몬도 프로필 폴더를 같은 꼴(`claude` | `claude-` 접두)로 가른다(src/profile_gate.rs is_profile_dir_name).
+// ⛔다른 제공자로 넓히지 않는다(`gemini-*` 등) — 그런 어댑터가 같은 계정을 쓰는지 근거가 없다.
+//   근거 없이 합치면 정말 다른 계정 두 개가 한 줄로 뭉개진다(경계 혼합 = codex 1R [High] 와 같은 병).
+// ★데몬 쪽에서 같은 정규화가 필요하면(어댑터 키 → 갈래) **이 이름·이 규칙 그대로** 옮긴다
+//   (`agent_family`: "claude" | "claude-" 접두 → "claude" · 그 밖은 그대로) — 두 층의 규칙이 갈리면 같은 좌석이 갈래가 둘이 된다.
+export function agentFamily(agent: string): string {
+  return agent === "claude" || agent.startsWith("claude-") ? "claude" : agent;
+}
+
 // rate 집계 — ★계정 경계를 넘어 섞지 않는다.
 //
 // 결함 이력(codex 이종검증 2026-08-07 [High]): 초판은 label만 키로 최댓값을 취해서
@@ -141,7 +159,8 @@ export function aggregateRates(surfaces: SurfaceLike[], nowSecs: number): RateRo
     const u = s.usage;
     const age = Math.max(0, Math.round(nowSecs - u.updated_at));
     const isStale = age > USAGE_STALE_SECS;
-    const agent = u.agent || "?";
+    // ★갈래로 정규화한다 — 키(집계 경계)와 표시 이름 양쪽(agentFamily 주석).
+    const agent = agentFamily(u.agent || "?");
     for (const w of u.rate ?? []) {
       const used = usedPctOf(w.used_pct);
       if (!Number.isFinite(used)) continue;
@@ -184,16 +203,35 @@ const labelRank = (l: string) => {
   const i = RATE_LABEL_ORDER.indexOf(l);
   return i < 0 ? RATE_LABEL_ORDER.length : i;
 };
-function sortRates(rows: RateRow[]): RateRow[] {
+// ★(TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-계정3-계정2이다. 계정1-2-3 순서여야」) 계정 블록의 차례 = **받은 계정 목록의 차례**
+//   (usage_accounts_all = 데몬과 같은 `cys::account_order` · 사람 차례 1-2-3). 종전엔 계정 번호(UUID) 사전순이라 차례가 우연이었다(1-3-2).
+//   `order` = 계정 키(agent·accountId) → 받은 차례. 두 행 모두 차례가 있을 때만 그것으로 가르고, 없으면(surface 행 등) 종전대로 계정 번호.
+function sortRates(rows: RateRow[], order?: ReadonlyMap<string, number>): RateRow[] {
+  const ord = (r: RateRow) => order?.get(JSON.stringify([r.agent, r.accountId]));
+  const byOrder = (a: RateRow, b: RateRow) => {
+    const oa = ord(a);
+    const ob = ord(b);
+    return oa !== undefined && ob !== undefined ? oa - ob : 0;
+  };
   rows.sort(
     (a, b) =>
       a.socket.localeCompare(b.socket) ||
       a.agent.localeCompare(b.agent) ||
+      byOrder(a, b) ||
       a.accountId.localeCompare(b.accountId) ||
       labelRank(a.label) - labelRank(b.label) ||
       a.label.localeCompare(b.label),
   );
   return rows;
+}
+/** 계정 키(agent·accountId) → 처음 나온 차례(받은 차례). 계정 유래 행을 만들 때·합칠 때 sortRates 에 넘긴다. */
+function acctOrderOf(rows: readonly RateRow[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const r of rows) {
+    const k = JSON.stringify([r.agent, r.accountId]);
+    if (!m.has(k)) m.set(k, m.size);
+  }
+  return m;
 }
 
 // ── 계정 저장소 유래 rate (오너 육안 판정 2026-08-07 09:27 수리)
@@ -237,6 +275,8 @@ export interface AccountLike {
   scoped?: ScopedGaugeLike[] | null;
   /** (D⑥) 관측 경로 코드 — 예 "oauth_no_source"(이 기기에 사용량 원천 없음 · ⑤ cysd 가 닮). */
   source_error?: string | null;
+  /** 지금 이 계정으로 도는 좌석이 있는가(데몬 판정 · null = 모름). */
+  in_use?: boolean | null;
 }
 
 export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs: number): RateRow[] {
@@ -275,7 +315,7 @@ export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs
       });
     }
   }
-  return sortRates(rows);
+  return sortRates(rows, acctOrderOf(rows)); // 계정 받은 차례(rows 는 계정 차례대로 쌓였다)
 }
 
 // 모델 스코프 게이지 → rate 행 (티켓⑤ · 오너 승인 2026-08-07).
@@ -320,7 +360,7 @@ export function scopedRates(accounts: AccountLike[] | null | undefined, nowSecs:
       });
     }
   }
-  return sortRates(rows);
+  return sortRates(rows, acctOrderOf(rows)); // 계정 받은 차례(rows 는 계정 차례대로 쌓였다)
 }
 
 // 화면에 내보내기 직전 걸러내기 — 실시간 원천이 없는 에이전트의 행을 뺀다(RATE_HIDDEN_AGENTS 주석).
@@ -336,18 +376,23 @@ export function filterDisplayRates(rows: RateRow[]): RateRow[] {
 //
 // ★중복 금지가 이 함수의 존재 이유다. 두 원천은 같은 관측을 담고 있으므로 그냥 이어 붙이면
 // 「claude 5h」가 두 줄 나온다. 사용자는 그것을 두 계정으로 읽는다 — 없는 계정을 만들어 보이는 것이다.
-// ⇒ (에이전트 × 창 라벨)이 계정 쪽에 이미 있으면 surface 행은 버린다.
+// ⇒ (에이전트 갈래 × 창 라벨)이 계정 쪽에 이미 있으면 surface 행은 버린다.
 //
 // ★키에 소켓을 넣지 않는 이유: 계정 행에는 소켓 축이 없다(위 주석). 소켓까지 키로 삼으면
 // 계정 행과 surface 행이 영원히 안 만나 중복이 그대로 남는다.
+//
+// ★키의 에이전트는 **갈래**(agentFamily)다 — 계정 행은 provider("claude"), surface 행은 어댑터 키
+// ("claude-sonnet")라 이름 그대로 비교하면 같은 계정이 영원히 안 만난다(오너 재지적 2026-11-17).
+// 양쪽에 같은 함수를 건다: 입력이 aggregateRates 를 거쳤는지에 기대지 않는다.
 export function mergeRates(accountRows: RateRow[], surfaceRows: RateRow[]): RateRow[] {
-  const covered = new Set(accountRows.map((r) => JSON.stringify([r.agent, r.label])));
+  const key = (r: RateRow) => JSON.stringify([agentFamily(r.agent), r.label]);
+  const covered = new Set(accountRows.map(key));
   const merged = accountRows.slice();
   for (const r of surfaceRows) {
-    if (covered.has(JSON.stringify([r.agent, r.label]))) continue;
+    if (covered.has(key(r))) continue;
     merged.push(r);
   }
-  return sortRates(merged);
+  return sortRates(merged, acctOrderOf(accountRows)); // 계정 행은 받은 차례(accountRows 가 이미 그 차례) · surface 행은 종전대로
 }
 
 export interface CtxRow {
@@ -561,6 +606,12 @@ export function ageText(ageSecs: number): string {
 export function ageShort(ageSecs: number): string {
   const t = ageText(ageSecs);
   return t === "?" ? t : t.replace(/ 전$/, "");
+}
+
+/** ★1.1.25 말풍선의 토큰 줄 — 분모(창 크기)는 데몬이 준 때만 적는다. % 가 자동 압축 창 대비인 좌석에는 데몬이 싣지 않는다. */
+export function ctxTokensText(tokens: number | null, window: number | null): string | null {
+  if (tokens == null) return null;
+  return `context ${tokens.toLocaleString()}${window != null ? ` / ${window.toLocaleString()}` : ""} tokens`;
 }
 
 // 패널 푸터 문구 — 「가장 낡음」이 이 값의 정의다(관측된 행들 중 **가장 오래된** 관측의 나이).

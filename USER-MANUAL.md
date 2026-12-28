@@ -46,7 +46,7 @@
 
 ## 2. 설치
 
-[설치 사이트](https://jarvis-install.godmeyou.kr)의 링크 한 줄로 설치합니다(우리 릴리스 [`oogisoogi/cys-ro`](https://github.com/oogisoogi/cys-ro/releases/latest)).
+[설치 사이트](https://jarvis.godmeyou.kr/get)의 링크 한 줄로 설치합니다(우리 릴리스 [`oogisoogi/cys-ro`](https://github.com/oogisoogi/cys-ro/releases/latest)).
 **데몬을 따로 설치할 필요가 없습니다** — 앱이 자동 기동하고 팩도 자동 설치됩니다.
 단 하나의 예외: **AI 노드 CLI `claude`(Claude Code)는 동봉되지 않아 별도 설치**가
 필요합니다(§2.2 Windows 항목·미설치 시 앱이 안내 카드를 띄웁니다).
@@ -271,7 +271,8 @@ Control Center 머리의 경보 배지도 같은 원칙입니다. 경보 조회�
   - **값이 아직 없는 계정**: 흐린 글씨로 `관측 전 · (이유)` 가 나옵니다. 0% 로 적지 않습니다. 대표적인 이유는
     "앱(데몬)이 켜진 뒤 그 계정으로 아직 응답한 적이 없다" 입니다. 값을 읽어 오는 길 자체가 고장났으면
     `관측 실패 · (이유)`로 구별해 보여 줍니다. 마우스를 올리면 자세한 설명과
-    오류 코드가 나옵니다.
+    오류 코드가 나옵니다. 윈도우에서 Claude 숫자가 아직 없으면 `클로드가 한 번 답하면 숫자가 채워져요` 라고 나옵니다 — 고장이
+    아닙니다.
   - 주 계정 밖의 줄은 8개까지 보이고(값이 들어온 계정이 먼저), 더 많으면 `외 N개 — Control Center > Live` 로 접힙니다
     (v0.14.43 · 마우스를 올리면 접힌 계정 이름이 나옵니다). 8개 밖으로 잘린 **관측 전** 계정은 개수로만 사라지지 않고
     이름을 나열한 `관측 전 N계정 — (계정 이름들)` 줄(60자를 넘으면 `…` · 마우스를 올리면 전체)로 남습니다.
@@ -675,6 +676,7 @@ Control Center Live 의 계정 표가 "지금 어느 계정이 쓰이는가"를 
   예: claude fullscreen 은 트랜스크립트가 굴러갑니다). 마우스를 요청하지 않는 전체화면
   앱(less·man)은 종전처럼 휠로 페이지가 굴러갑니다.
 - **드래그 선택·복사**: 마우스 드래그로 선택하고 ⌘C(또는 우클릭 메뉴)로 복사합니다.
+  Windows 는 **Ctrl+C** 입니다 — 고른 글이 있으면 복사하고, 없으면 하던 일을 멈춥니다(Windows Terminal 과 같습니다).
   **전체화면 마우스 TUI 에서는** 일반 드래그가 앱으로 가므로 **Option+드래그로 선택한 뒤
   ⌘C** 로 복사하세요.
 - **앱 마우스 킬스위치**: 일반 화면에서도 클릭·드래그·휠 전부를 앱이 직접 받아야 하면
@@ -808,7 +810,7 @@ Control Center Live 의 계정 표가 "지금 어느 계정이 쓰이는가"를 
 ### 4.11 피드백 보내기 (v0.14.41)
 
 > ⚠**cysr(우리 판) 1.1.8 주의**: 이 절은 원작자 0.14.41 판(로컬 묶음 · 메일 전달)의 설명이다. 우리 판의 「피드백」은
-> 앱 안 작성 창에서 우리 도움 서버(`https://jarvis-install.godmeyou.kr`)로 접수한 뒤 첨부를 따로 올리는 2단계 판이고
+> 앱 안 작성 창에서 우리 도움 서버(`https://jarvis.godmeyou.kr/api/`)로 접수한 뒤 첨부를 따로 올리는 2단계 판이고
 > (`src-tauri/src/feedback.rs` 머리 주석), 보내지 못한 건은 `~/.cys/feedback-outbox/` 에 남아 다시 보낸다. 두 설명이
 > 다르면 우리 판이 맞다(1.1.8 병합 판정 갈림 · 결정 전 잠정 표기).
 
@@ -929,6 +931,13 @@ cysr send --queued --to worker "..."    # followup 큐: 대상이 조용해지�
     곧바로 `--queued` 로 넘어가고(= resume 까지 동결), 기다리던 중에 pause 가 걸리면 다음 재요청이 빈 줄을 만나도
     쓰이지 않고(`[draft_gate:paused]` · 쓰기 0) 큐로 넘어갑니다(stderr `[send] 데몬 pause(kill-switch) 중 — 정착
     재시도를 멈추고 큐로 전환`). pause 중 **첫** 직접 `send`(보고)는 종전 그대로 곧바로 들어갑니다.
+  - **승인·질문 창에 답하는 키는 따로 표시합니다(1.1.25)**: 살아 있는 에이전트 좌석에 승인·질문 창이 떠 있으면 표시 없는 키
+    (Return·숫자·화살표·Esc·C-u·C-c)는 누가 보내도 들어가지 않습니다(종료 1 · 오류 `approval_screen` · 큐에도 넣지 않음). 창에
+    답하려면 `cysr read-screen --surface surface:N` 으로 읽은 뒤 `cysr send-key --operator --surface surface:N Return` 을 씁니다.
+    master·cso 좌석과 좌석 밖의 사람만 쓸 수 있고(자기 좌석의 창은 빼고), 워커·리뷰어 좌석은 쓸 수 없습니다. 보통 글은 전처럼 큐로 가서
+    창이 닫히면 나갑니다. `--clear-first` 글과 제출·취소 바이트가 섞인 글은 거절합니다. 앱에서 사람이 치는 글쇠와
+    `cysr feed reply` 는 그대로입니다. 되돌리기 = `CYS_ANSWER_GATE=0`(§ 환경 변수 표) — 되돌아가는 것은
+    **데몬이 막는 일**뿐입니다. 명령줄 도구의 안내 문구와 팩의 보내기 방식(답이 `QUEUED` 면 Return 을 더 보내지 않음)은 그대로입니다.
   - **제출 Return 이 나중에 뜬 창을 누르지 않습니다**: `send-key Return` 의 CR 은 데몬이 최소 간격 뒤에 쓰는데,
     쓰기 직전에 질문·권한·선택 창이 새로 떠 있으면(커서가 든 입력 상자가 우리가 보낸 본문이 아니면 — 긴 줄이 접히거나
     여러 줄이어서 커서가 둘째 줄 이하에 있어도, Claude 가 긴 붙여넣기를 `[Pasted text #N +M lines]` 로 접어 그려도 입력
@@ -1249,8 +1258,10 @@ cysr feed reply <request_id> allow                            # CLI로 응답 (U
   결정을 반영.
 - pending이 오래 방치되면 `feed.item.aging` 이벤트로 재알림됩니다(기본 300초).
 - **자동 응답은 없습니다**(HITL). 요청한 노드가 스스로 승인하는 것도 데몬이 거부합니다.
-- UI: 승인 요청이 오면 배지·토스트·OS 알림이 뜨고, 30초 내 해소되지 않은(=사람 개입이
-  필요한) 건만 Feed 탭으로 화면이 전환됩니다.
+- UI(1.1.25): 승인 창과 배지에는 **비상만** 나옵니다 — 마스터가 답할 수 없는 요청(마스터가 멈췄거나 없음 · 마스터 자신의 창이나 요청 · 기다리는 요청에
+  마스터가 1분 넘게 답이 없음)입니다. 마스터가 일하는 동안에는 비어 있는 것이 정상입니다.
+- 띄우지 않은 요청은 창 아래에 건수로 나오고, 「모두 보기」를 누르면 끝난 것까지 모두 보입니다(창을 닫으면 「비상만 보기」로 돌아갑니다).
+- 늘 모두 보려면 앱의 저장값 `cys-feed-all` 을 `1` 로 둡니다(1.1.24 와 같은 목록·배지).
 
 #### 승인 Feed 정리 (1.1.9)
 
@@ -1834,6 +1845,7 @@ claude       a-b1@example.test                5h 12% · 7d 40% | ● 사용 중 
 | `CYS_TYPING_GUARD_SECS` | 3 (0=off) | 사람 타이핑 보호 |
 | `CYS_RETURN_ABSORB_SECS` | 30 (0=off) | 짝 Return 흡수 창(0.14.42 · §5.3) — `send` 가 큐로 자동 전환된 뒤 같은 발신자의 첫 단일 `send-key Return` 1회를 쓰지 않고 흡수하는 시간. `0` 은 발급·흡수·보상 전부 끔(종전 동작). 흡수·만료는 `queue.return_absorbed`·`queue.return_absorb_expired` 이벤트의 `ticket_age_ms` 로 관측 |
 | `CYS_RETURN_ABSORB_REFLEX_MS` | 2000 | 승인이 살아 있는 좌석의 흡수 반사 창(0.14.42 · A2-F1 · §5.3) — 대상에 질문·권한 창(모달)이 전경이거나 승인 feed 가 대기 중이면, 표 나이가 이 값 **이상**인 Return 은 흡수하지 않고 쓴다(창을 누른다 · 워커 hang 방지). `0` = 승인이 살아 있으면 흡수 안 함. **첫기동 관문 창은 예외** — 이 노브와 무관하게 `CYS_RETURN_ABSORB_SECS` 안 첫 Return 을 흡수한다(맨 Return 이 `No, exit` 등을 누른다 · RF1). 재조정 근거는 `queue.return_absorbed`·`queue.return_absorb_bypassed` 의 `ticket_age_ms`(샌드박스 실측 같은 셸 체인 짝 Return: p50 551ms · 최대 777ms) |
+| `CYS_ANSWER_GATE` | 1 (0=off) | 승인 창 관문(1.1.25 · §5.3) — 승인·질문 창이 떠 있는 좌석에는 `cysr send-key --operator` 키만 들어간다. `0` = 1.1.24 동작. 환경값 또는 `~/.cys/policy.json` 의 같은 이름 — 정책 파일은 데몬을 다시 띄우지 않아도 듣는다. 관측 = `approval_gate.refused`·`approval_gate.answered` |
 | `CYS_MACHINE_INJECT_HOLD` | 전부 | 데몬 내부 주입의 화면 판정(0.14.42 · H · §5.3) — 미설정·`1`·`all` = 다섯 경로 전부 · `0`·`off` = 전부 종전 동작 · 목록(`schedule,channel,ceo,supervisor,takeover`) = 그 경로만. 재기동하면 적용 |
 | `CYS_MACHINE_INJECT_HOLD_AXES` | unix 전 축 · Windows draft 제외 | 판정 축(`pause,quiescing,shell,human,modal,draft`) — 빼면 그 축을 안 본다. `all` = 전 축(Windows draft 포함 · 명시 선택). Windows 기본에서 초안 축을 끈 이유는 ConPTY 입력줄 판정이 가장 약해서다(실측 전까지) |
 | `CYS_SCHEDULE_PUSH_COUNTS_SUBMIT` | 켬 (`0`=끔) | 스케줄 직접 push 의 입력줄 계수 계상(0.14.43 · §5.3) — 켜져 있으면 스케줄 push(하트비트·wakeup)가 좌석의 쓰기 대기열에 성공적으로 넘겨진 직후 같은 입력 게이트 안에서 미제출 계수(와 사람 몫)를 0 으로 되돌리고, 계수가 0 이 아니던 좌석이면 이벤트 `schedule.push_cleared_pending`(§17)을 1건 냅니다. 앞뒤 공백을 걷은 값이 `0` 이면(` 0`·`0 ` 포함) 게이트·계수를 건드리지 않는 종전 동작이고, 그 밖의 값(`false`·`off`·`0 0`·빈 값 포함)과 미설정은 켠 채입니다. 데몬 환경변수 — push 때마다 읽지만 실행 중인 데몬의 환경은 바뀌지 않으므로 값을 바꾸면 **데몬을 다시 띄워야** 적용됩니다 |
@@ -2018,8 +2030,23 @@ v0.14.42 가산분(additive):
   `observed_age_secs`·`redelivery`
 - 비동기 사이클(수정 6회차 · `cysr cycle-agent --detach`): `surface.cycle_detach` {surface_id, verifier?, timeout?, fire_id?,
   save_files?, resume_text?} → `detach` = accepted(`job`·`state` running|pending·`position`·`requester`) | stale | busy
-  (`holder_pid`·`holder_fire_id` 또는 `job`) | repeat(`job`·`rc`) · 오류 `detach_requires_seat`·`self_clear_denied`·`paused`·
-  `pending_full` · 인가는 `surface.quiesce` 와 같다. `surface.inject_lock` {surface_id, release?} → `lock` = locked | busy |
+  (`holder_pid`·`holder_fire_id` 또는 `job`) | repeat(`job`·`rc`) · 오류 `detach_requires_seat`·`self_clear_denied`(깃발 `CYS_CYCLE_GATE=0` 일 때만)·`paused`·
+  `pending_full` · 인가는 `surface.quiesce` 와 같다.
+- (1.1.24) 순환 관문·자기 맡김·보증인: 좌석이 자기를 `--detach` 로 맡길 수 있다(데몬 발 작업 — 요청 좌석 신원을 빌리지 않음 · 오너 토큰). 관문 답
+  `gate` = `no_live_fire`(살아 있는 문턱 통보 없음) · `held_human`·`held_unjudged`(지금은 아님 — 끝 코드 96 · 데몬이 적어 두고 조용해지면 대신 누른다 ·
+  다시 맡기지 않는다) · `self_sync_denied`(자기 순환은 `--detach` 로) · 답에 `text`(보증인을 끄면 「한 고비 끝난 뒤 다시 맡겨라」). 깃발
+  `CYS_CYCLE_GATE`(**기본 끔** · 켜는 값 `1` 만 · 환경값이 정하고 없으면 `~/.cys/policy.json` — 데몬과 CLI 가 각자 읽으니 끄고 켤 때는 정책 파일 하나로)·`CYS_CYCLE_GUARANTOR`·`CYS_CYCLE_ROLE_SAVE_MASTER`(관문 깃발 뒤 · 끄는 값 `0`). 오너 정지 파일 `AUTOPILOT_PAUSED`(팩 · 좌석 `_round`)가 있으면 보증인·자기 맡김·도착 확인(다시 넣기·놓친 글 알림)도 쉰다. 좌석 행 `ctx_guard.held`·
+  `ctx_guard.guarantee`·`ctx_guard.window_estimated` 와 좌석이 낸 순환 작업 줄·`cycle.detach_*` 이벤트의 `origin` 은 깃발 켬에서만 실린다(끔 = 1.1.23 의 칸 그대로). 이벤트 `cycle.gate_observed`·`cycle.held`·`cycle.held_cleared`·`cycle.guarantee_waiting`·
+  `cycle.guarantee_started`·`cycle.guarantee_panic`·`cycle.arrived`·`cycle.arrival_failed`(가산 키 `retried`·`untouched`)·`cycle.arrival_retry`(`how` =
+  `reinject_check` 입력칸이 비어 `reinject --check` 한 번 | `clear_reput` 입력칸에 남은 그 본문을 비우고 다시 넣기 한 번)·`queue.guarantee_hold_released`
+  (막 생긴 cso 의 대기열 보류 `guarantee_hold` 가 구간 상한 300·630·600초를 넘겨 풀림). 순환 6단계는 상태줄이 없으면 좌석이 쥔 대화로 비워짐을
+  확인한다(깃발 켬). 큐 출처 `cycle_self_notice`(cso 자기 통보 한 줄)·
+  `cycle_missed_notice`(순환 직전 글 N건 알림 · 본문 없음). 알아 둘 것:
+  · 대화 정리는 10분쯤 조용할 때 시작해요. 정리가 시작되는 바로 그 1~2초에 폰(Remote Control)으로 보낸 글은 정리와 겹칠 수 있어요. 그 글은 새 대화에
+    「글이 있었다」 는 알림만 남으니 한 번 더 보내 주세요.
+  · `<system-reminder>` 같은 시스템 표식으로 글 전체를 감싸 보내면 사람이 보낸 글로 세지 않아요. 평소처럼 그냥 적어 보내 주세요.
+  · 에이전트 창 안에서 `!` 로 `cysr send` 를 치면 에이전트가 보낸 글로 세어져요. 대화 중임을 알리려면 그 창에 그냥 글로 적어 주세요.
+  · 대화 정리 관문은 실수와 우연을 막는 장치예요. 같은 컴퓨터 계정에서 일부러 에이전트나 `cys` 를 흉내 낸 프로그램까지 가려내는 보안 장치는 아니에요. `surface.inject_lock` {surface_id, release?} → `lock` = locked | busy |
   released | not_holder(검증자 좌석 `[CYCLE-VERIFY]` 붙여넣기~Return 직렬화 · 15초 상한 · 데몬 단조 시계). `org.status` 의 `cycle_jobs`
   (max_running·max_running_general·max_running_priority·priority_roles·running·pending·recent) · 좌석 행 `ctx_guard.job`. 이벤트 `cycle.detach_accepted`·
   `cycle.detach_started`·`cycle.detach_done`(rc·meaning·summary)·`cycle.detach_result_undelivered`. 큐 항목 출처

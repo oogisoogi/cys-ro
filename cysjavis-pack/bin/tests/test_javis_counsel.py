@@ -1002,28 +1002,47 @@ class HelpReport(HelpFixture):
         self.assertEqual(self.run_help(), "off")
         self.assertEqual(self.got, [])
 
-    # ── 안내 화면 먼저(TICKET=cysr-1110-counsel-off ⓑ — 안내문이 기기 화면에 뜨기 전에는 보내지 않는다) ──
-    def test_no_send_before_notice_shown(self):
+    # ── 안내 창 없음(1.1.24 · TICKET=cysr-1124-testleak-1218 4번 · 박사님 12-18 「보고서 생성을 묻지 말고 백그라운드에서 자동으로」) ──
+    #   종전(cysr-1110-counsel-off ⓑ ~ 1.1.23) = 안내 표식(help-notice.json) 전에는 notice-pending 으로 안 보냄. 이제 켜짐이면 표식과 무관하게 보낸다.
+    def test_sends_without_notice_marker(self):
         os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
         self.put_id()
         self.put_facts()
         self.put_signals(self.row("2026-10-22T00:10:00.000Z"))
-        self.assertEqual(self.run_help(), "notice-pending")
-        self.assertEqual(self.got, [])
-        self.assertEqual(self.help_state(), {}, "표식을 남겼다(안내 뒤 그날치를 못 보낸다)")
-        self.assertTrue(jc.mark_notice_seen(self.cfg))
         self.assertEqual(self.run_help(), "ran")
         self.assertEqual(self.kinds(), ["signal", "daily"])
 
-    def test_broken_notice_file_counts_as_not_shown(self):
+    def test_broken_notice_marker_does_not_matter(self):
         self.put_id()
         self.put_facts()
         for text in ("{", "[]", '{"shown": 1}', "{}"):
             with self.subTest(text):
                 with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
                     f.write(text)
-                self.assertEqual(self.run_help(), "notice-pending")
-        self.assertEqual(self.got, [])
+                self.assertNotEqual(self.run_help(), "notice-pending")
+        self.assertEqual(self.kinds(), ["daily"], "그날 1통(횟수 그대로)")
+
+    def test_off_machine_stays_off_1124(self):
+        """(1.1.24 4번 ③) 이미 끈 기기 = 절대 다시 켜지지 않는다 — 안내 표식이 없든(끄기만 한 기기) 있든, 상태 읽기·옛 앱의 notice-seen·
+        help 판 어느 것도 설정을 바꾸지 않고 보내지 않는다."""
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row("2026-10-22T00:10:00.000Z"))
+        for marker in (False, True):
+            with self.subTest(marker=marker):
+                self.config(json.dumps({"keep": 1, "counsel": {"auto": False}}))
+                np = os.path.join(self.cfg, "counsel", jc.NOTICE_FILE)
+                if os.path.exists(np):
+                    os.remove(np)
+                if marker:
+                    self.assertTrue(jc.mark_notice_seen(self.cfg))
+                before = rd(os.path.join(self.cfg, "config.json"), encoding="utf-8")
+                self.assertIs(jc.auto_status(self.cfg)["auto"], False)
+                self.assertIsInstance(jc._app_verb("notice-seen", []), dict)      # 옛 앱(≤1.1.23)이 부를 수 있는 동사
+                self.assertEqual(jc.help_report(self.cfg), "off")
+                self.assertEqual(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"), before, "끈 기기의 설정이 바뀌었다")
+                self.assertIs(jc.auto_enabled(self.cfg), False)
+                self.assertEqual(self.got, [], "끈 기기가 보냈다")
 
     def test_no_updater_id_sends_nothing(self):
         self.put_facts()
@@ -1399,6 +1418,13 @@ class HelpReport(HelpFixture):
         self.assertEqual(m.group(1), jc.HELP_BASE_DEFAULT)
         self.assertIn('std::env::var("%s")' % jc.HELP_BASE_ENV, rd(rs, encoding="utf-8"))
 
+    def test_help_base_is_the_unified_host(self):
+        """(1.1.25 · 주소 통일) 기본 받는 곳 = 사이트와 같은 주소 · 되돌리는 손잡이(CYS_FEEDBACK_BASE)로 옛 주소에 돌아갈 수 있다."""
+        with envset(CYS_FEEDBACK_BASE=None):
+            self.assertEqual(jc.help_url(), "https://jarvis.godmeyou.kr/api/report")
+        with envset(CYS_FEEDBACK_BASE="https://jarvis-install.godmeyou.kr/"):
+            self.assertEqual(jc.help_url(), "https://jarvis-install.godmeyou.kr/api/report")
+
     def test_signature_matches_old_agora_client(self):
         """신호 서명 = 옛 아고라 `mail.signal_signature` 와 같은 값 — 판 이동 앞뒤로 같은 오류가 같은 서명(받는 곳 묶음 연속).
         (1.1.22) 동봉본을 뺐으므로 v1.1.21 동봉 zip 의 git 개체로 잰다."""
@@ -1421,17 +1447,23 @@ class AutoSwitch(Base):
     def cfg_doc(self):
         return json.loads(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"))
 
-    def test_status_needs_notice_only_when_help_would_send(self):
-        self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": False, "needs_notice": True})
+    def test_status_never_asks_for_the_notice_1124(self):
+        """(1.1.24 4번) 안내 창 없음 — auto-status 칸 모양은 그대로(옛 앱 호환) · needs_notice 는 어떤 기기에서도 false
+        (옛 앱(≤1.1.23)이 새 팩을 만나도 창을 띄우지 않는다)."""
+        self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": False, "needs_notice": False})
         self.assertTrue(jc.mark_notice_seen(self.cfg))
         self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": True, "needs_notice": False})
-        os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
+        for old in ({"shown": "2026-10-23T00:00:00.000Z", "notice": "옛 판 1"},
+                    {"shown": "2026-11-12T00:00:00.000Z", "notice": "옛 판 2", "notice_version": 2}):
+            with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
+                json.dump(old, f, ensure_ascii=False)
+            self.assertFalse(jc.auto_status(self.cfg)["needs_notice"], "옛 판 안내만 본 기기에 다시 띄우라고 한다")
         with open(os.path.join(self.cfg, "participant.json"), "w") as f:
             f.write("{}")
-        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "(1.1.22) 가입 기기도 help 로 보낸다 — 안내 창이 떠야 한다")
+        self.assertFalse(jc.auto_status(self.cfg)["needs_notice"], "가입 기기")
         os.remove(os.path.join(self.cfg, "participant.json"))
         self.config(json.dumps({"counsel": {"auto": False}}))
-        self.assertEqual(jc.auto_status(self.cfg), {"auto": False, "notice_seen": False, "needs_notice": False})
+        self.assertEqual(jc.auto_status(self.cfg), {"auto": False, "notice_seen": True, "needs_notice": False})
 
     def test_notice_file_keeps_the_exact_text(self):
         self.assertTrue(jc.mark_notice_seen(self.cfg))
@@ -1439,42 +1471,6 @@ class AutoSwitch(Base):
         self.assertEqual(doc["notice"], jc.HELP_NOTICE)
         self.assertRegex(doc["shown"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
         self.assertEqual(doc["notice_version"], jc.NOTICE_VERSION)
-
-    def test_old_notice_viewers_see_the_fixed_notice_once_without_pausing_sends(self):
-        """⑤(cysr-counsel-notice) — 옛 안내(판 칸 없는 1.1.10 표식)만 본 기기 = 고친 안내를 한 번 더(needs_notice) ·
-        그동안 help 게이트는 열려 있다(이미 보내던 것을 끊지 않는다) · 다시 본 뒤 = 더 묻지 않는다."""
-        old = {"shown": "2026-10-23T00:00:00.000Z", "notice": "cysr는 … 판번·운영체제·오류 횟수만 개발팀에 보냅니다 …"}
-        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
-        with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
-            json.dump(old, f, ensure_ascii=False)
-        self.assertEqual(jc.notice_seen_version(self.cfg), 1)
-        self.assertTrue(jc.notice_seen(self.cfg), "옛 표식도 「본 적 있음」 — 보내기를 멈추면 안 된다")
-        self.assertNotEqual(jc.help_report(self.cfg), "notice-pending", "다시 띄우기 전인데 보내기 게이트가 닫혔다")
-        self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": True, "needs_notice": True})
-        self.assertTrue(jc.mark_notice_seen(self.cfg))
-        self.assertEqual(jc.notice_seen_version(self.cfg), jc.NOTICE_VERSION)
-        self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": True, "needs_notice": False})
-        for bad in ({"shown": "x", "notice_version": "2"}, {"shown": "x", "notice_version": 0}):
-            with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
-                json.dump(bad, f)
-            self.assertEqual(jc.notice_seen_version(self.cfg), 1, "판 칸이 꼴 밖이면 옛 판(1)으로 본다 — 다시 띄우는 쪽")
-        self.config(json.dumps({"counsel": {"auto": False}}))
-        self.assertFalse(jc.auto_status(self.cfg)["needs_notice"], "끈 기기에는 다시 띄우지 않는다")
-
-    def test_notice_v3_1119_reshows_once_for_v2_viewers(self):
-        """(cysr-1119-s10b AG5n) 안내문 끝 문장이 바뀌어 판 3 — 판 2 를 본 미가입 기기 = 한 번 더(needs_notice) · 본 뒤 = 더 묻지 않음 ·
-        (1.1.22) 가입 기기도 같다(가입 조건 삭제 — 안 지우면 그 기기는 영영 안 보낸다)."""
-        self.assertEqual(jc.NOTICE_VERSION, 3)
-        os.makedirs(os.path.join(self.cfg, "counsel"), exist_ok=True)
-        with open(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE), "w", encoding="utf-8") as f:
-            json.dump({"shown": "2026-11-12T00:00:00.000Z", "notice": "옛 판 2 글", "notice_version": 2}, f, ensure_ascii=False)
-        self.assertEqual(jc.auto_status(self.cfg), {"auto": True, "notice_seen": True, "needs_notice": True})
-        with open(os.path.join(self.cfg, "participant.json"), "w", encoding="utf-8") as f:
-            f.write("{}")
-        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "(1.1.22) 가입 기기도 고친 안내를 본다")
-        os.remove(os.path.join(self.cfg, "participant.json"))
-        self.assertTrue(jc.mark_notice_seen(self.cfg))
-        self.assertEqual(jc.auto_status(self.cfg)["needs_notice"], False)
 
     def test_notice_tail_is_byte_same_in_pack_places_1119(self):
         """(cysr-1119-s10b AG5n) 정본 끝 문장 = HELP_NOTICE · 모듈 설명 바이트 그대로(앱 REPORT_NOTICE ↔ HELP_NOTICE 대조 = ui counselwiring.test.ts)."""
@@ -1514,7 +1510,7 @@ class AutoSwitch(Base):
             r = subprocess.run([sys.executable, SCRIPT, *argv], capture_output=True, timeout=120, env=env)
             self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace")[-400:])
             return r.stdout.decode("utf-8")
-        self.assertEqual(json.loads(run("auto-status"))["needs_notice"], True)
+        self.assertEqual(json.loads(run("auto-status"))["needs_notice"], False)   # 1.1.24: 안내 창 없음
         self.assertEqual(json.loads(run("notice-seen")), {"ok": True})
         self.assertEqual(json.loads(run("auto-set", "off"))["auto"], False)
         self.assertEqual(json.loads(run("auto-status")), {"auto": False, "notice_seen": True, "needs_notice": False})
@@ -1647,6 +1643,26 @@ class Path1122(HelpFixture):
         with envset(PATH=empty, CYS_CYS_BIN=None, AGORA_SIGNING_KEY=None):   # 진짜 cys·데몬 0
             return jc.tick()
 
+    def test_off_pressed_with_pending_purge_and_no_marker_stays_off_on_tick_1124(self):
+        """(1.1.24 4번 ③ · codex 1R Q1) 안내 표식이 없는 기기에서 끄기를 눌렀다 — 지우기가 아직 남았든(끄기 ① 만 된 판 · 신호 잠금을 못 잡음)
+        끝났든, tick 이 지우기를 마친 뒤에도 꺼짐이 그대로이고 보낸 것 0. (끄기 = auto false 와 지우기 표식을 한 문서에 함께 쓴다 —
+        지우기 표식만 있고 auto 가 켜짐인 설정은 이 팩·옛 클라이언트 0.1.14 의 끄기가 만들지 않는다.)"""
+        os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
+        self.put_id()
+        self.put_facts()
+        self.put_signals(self.row(jc.ms_iso(time.time() - 60)))
+        self.config(json.dumps({"keep": 1, "counsel": {"auto": False, "purge_due": "ab" * 8}}))   # 끄기 ① 만 된 판
+        self.tick_isolated()
+        self.tick_isolated()
+        self.assertEqual(self.got, [], "끈 기기가 보냈다")
+        doc = json.loads(rd(os.path.join(self.cfg, "config.json"), encoding="utf-8"))
+        self.assertEqual((doc["keep"], doc["counsel"]), (1, {"auto": False}), "지우기는 끝내되 꺼짐은 그대로여야 한다")
+        self.assertIs(jc.auto_enabled(self.cfg), False)
+        self.assertFalse(jc.set_auto(self.cfg, False)["auto"])                           # 진짜 끄기 길 한 번 더
+        self.tick_isolated()
+        self.assertEqual(self.got, [])
+        self.assertIs(jc.auto_enabled(self.cfg), False)
+
     def test_joined_machine_tick_reports_by_help_once_and_runs_no_agora(self):
         """칸 1·3 · 변이 「A1 만」(아고라 실행을 남김) = agora-ran 붉음 · 「A2 만」(가입 건너뛰기를 남김) = 0통 붉음."""
         self.joined()
@@ -1692,16 +1708,12 @@ class Path1122(HelpFixture):
         self.assertEqual(self.run_help(), "ran")
         self.assertEqual(self.kinds(), ["daily"])
 
-    def test_joined_machine_waits_for_notice_then_reports(self):
-        """칸 1 ⚠1 — 가입 기기도 안내 관문 그대로: 안내 전 = 0 · needs_notice = true(안 그러면 안내 창이 영영 안 뜬다) · 본 뒤 = 1통."""
+    def test_joined_machine_reports_without_notice_1124(self):
+        """칸 1 ⚠1 → 1.1.24 4번: 가입 기기도 안내 표식 없이 1통 · 안내 창을 원하지 않는다."""
         os.remove(os.path.join(self.cfg, "counsel", jc.NOTICE_FILE))
         self.joined()
         self.put_id()
         self.put_facts()
-        self.assertTrue(jc.auto_status(self.cfg)["needs_notice"], "가입 기기에 안내 창이 뜨지 않는다 — 영영 안 보냄")
-        self.assertEqual(self.run_help(), "notice-pending")
-        self.assertEqual(self.got, [])
-        self.assertTrue(jc.mark_notice_seen(self.cfg))
         self.assertFalse(jc.auto_status(self.cfg)["needs_notice"])
         self.assertEqual(self.run_help(), "ran")
         self.assertEqual(self.kinds(), ["daily"])
@@ -2987,6 +2999,21 @@ class RetryPin1122(HelpFixture):
         with mock.patch.object(jc.os, "stat", side_effect=PermissionError(13, "denied")):
             self.assertTrue(jc._unreadable_bound(self.cfg, False, self.now), "장부 나이를 못 재는데 기다렸다(잴 수 없으면 1.1.21 꼴)")
 
+    def test_just_written_ledger_a_clock_tick_ahead_is_age_zero(self):
+        """cysr-1127-health-1226 — 윈도우의 벽시계 눈금(15.6ms) 탓에 방금 쓴 장부가 「지금」 보다 조금 뒤여도 그 판은 건너뛴다 ·
+        눈금보다 큰 역행(1초 · 한 시간)은 종전대로 기다리지 않는다."""
+        side = os.path.join(self.cfg, "counsel", jc.HELP_UNREADABLE)
+        state = os.path.join(self.cfg, "counsel", jc.HELP_STATE)
+        self.assertTrue(jc._write_help_state(self.cfg, {"signal_day": "2026-10-20"}))
+        from unittest import mock
+        at = 1798220000
+        for ahead_ms, falls_back in ((0, False), (1, False), (16, False), (40, False), (100, True), (1000, True), (3600000, True)):
+            with self.subTest(ahead_ms=ahead_ms):
+                if os.path.exists(side):
+                    os.remove(side)
+                os.utime(state, ns=((at * 1000 + ahead_ms) * 10 ** 6,) * 2)
+                with mock.patch.object(jc.time, "time", return_value=float(at)):
+                    self.assertEqual(jc._unreadable_bound(self.cfg, False, self.now), falls_back)
 
     # ── r8(823 r3 델타 · TICKET=cysr-help-retry-pin-r7-1203 · master#b942d3bd) ──
     def test_r8_pin_write_failure_then_off_sends_nothing(self):

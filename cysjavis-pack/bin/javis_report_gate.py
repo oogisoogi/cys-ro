@@ -307,8 +307,21 @@ def foreign_daemon_verdict():
                     "dept pack(%s)엔 CYS_SOCKET에 '%s' 필요 — 실제=%s" % (base, token, sock))
         hq = os.path.realpath(os.path.expanduser(os.path.join("~", ".cys", "pack")))
         if pack == hq:
-            default_sock = os.path.realpath(os.path.expanduser(DEFAULT_SOCKET))
-            if sock and os.path.realpath(os.path.expanduser(sock)) != default_sock:
+            if not sock:
+                return None
+            if os.name == "nt":
+                # 기본 파이프만 허용한다. 유닉스 경로나 하위 경로의 basename 일치로는 부족하다.
+                pipe = sock.replace("\\", "/").lower()
+                try:
+                    from javis_lane import socket_is_base
+                except ImportError:  # 부분 갱신 팩
+                    is_default = pipe == "//./pipe/cys"
+                else:
+                    is_default = bool(re.fullmatch(r"//[.]/pipe/[a-z0-9_-]+", pipe)) and socket_is_base(pipe)
+            else:
+                default_sock = os.path.realpath(os.path.expanduser(DEFAULT_SOCKET))
+                is_default = os.path.realpath(os.path.expanduser(sock)) == default_sock
+            if not is_default:
                 return ("SKIPPED_FOREIGN_DAEMON",
                         "본사 팩인데 CYS_SOCKET=%s (기본 소켓 아님) = 외부 데몬 컨텍스트" % sock)
             return None                          # 본사 정합(unset 또는 기본 소켓)
@@ -2232,25 +2245,22 @@ class Gate:
 
         delta_fields = diff_top_fields(old_snap, new_snap)
 
+        # 장기 침묵도 WARN 배달은 유지하되 주차 연속성만은 끊지 않는다.
+        quiet = (not delta_fields and all(w["trigger"] == "master_idle" for w in warns)
+                 and quiet_branch_holds(report))
         if warns:
             verdict = VERDICT_WARN
         elif delta_fields:
             verdict = VERDICT_DELTA
-        elif quiet_branch_holds(report):
+        elif quiet:
             verdict = VERDICT_QUIET
         else:
             verdict = VERDICT_NOCHG
 
         # ── 연속 카운터 갱신 ──
-        if verdict in (VERDICT_WARN, VERDICT_DELTA):
-            counters["consecutive_nochg"] = 0
-            counters["consecutive_quiet"] = 0
-        elif verdict == VERDICT_NOCHG:
-            counters["consecutive_nochg"] = counters.get("consecutive_nochg", 0) + 1
-            counters["consecutive_quiet"] = 0
-        else:  # QUIET
-            counters["consecutive_quiet"] = counters.get("consecutive_quiet", 0) + 1
-            counters["consecutive_nochg"] = 0
+        counters["consecutive_quiet"] = counters.get("consecutive_quiet", 0) + 1 if quiet else 0
+        counters["consecutive_nochg"] = (counters.get("consecutive_nochg", 0) + 1
+                                         if verdict == VERDICT_NOCHG else 0)
 
         # ── 라우팅(층2 정책표 집행) ──
         live = live_role_names(report)
@@ -2269,16 +2279,19 @@ class Gate:
                 edge_rearm(counters, "idle_edge", role)
 
         # QUIET 연속 임계 도달 → 세션 주차 후보(P2 반자율·CSO 집행): enqueue만, 배달은 CSO 소관
-        if verdict == VERDICT_QUIET and not shadow and \
+        if quiet and not shadow and \
                 counters["consecutive_quiet"] >= self.quiet_cycles and \
                 not counters.get("park_notified"):
-            self._enqueue("cso", "master-park",
-                          "QUIET %d주기(%d분) 지속 — 세션 주차 후보(cycle-agent 집행 검토)"
-                          % (counters["consecutive_quiet"],
-                             counters["consecutive_quiet"] * self.cycle_minutes),
-                          "gate-park", SEV_INFO)
-            counters["park_notified"] = True
-            reasons.append("park_candidate")
+            rc, _ = self._enqueue("cso", "master-park",
+                                  "QUIET %d주기(%d분) 지속 — 세션 주차 후보(cycle-agent 집행 검토)"
+                                  % (counters["consecutive_quiet"],
+                                     counters["consecutive_quiet"] * self.cycle_minutes),
+                                  "gate-park", SEV_INFO)
+            if rc == 0:
+                counters["park_notified"] = True
+                reasons.append("park_candidate")
+            else:
+                reasons.append("park_enqueue_failed")
         if in_progress_tasks(report):
             #   재무장은 verdict 가 아니라 **결정론 활동 신호**에 건다(idle-standby-v5 D5·v2.2).
             counters["park_notified"] = False

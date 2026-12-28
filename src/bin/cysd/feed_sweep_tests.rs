@@ -161,7 +161,7 @@ fn c3_publisher_alive_is_true_false_or_null_and_waiter_follows_the_live_connecti
     assert_eq!(item(&feed_list(&d), "c3-unknown")["waiter"], json!(false), "끊긴 연결을 기다림으로 셌다");
     // 기존 키는 그대로 있다(가산만).
     let it = item(&feed_list(&d), "c3-unknown").clone();
-    for k in ["request_id", "kind", "title", "body", "surface_id", "status", "decision", "created_at", "resolved_at", "tier", "daemon_issued", "resolver_surface", "resolver_pid"] {
+    for k in ["request_id", "kind", "title", "body", "surface_id", "status", "decision", "created_at", "resolved_at", "tier", "daemon_issued", "publisher_surface", "resolver_surface", "resolver_pid", "publisher_surface"] {
         assert!(it.get(k).is_some(), "기존 키 {k} 가 사라졌다");
     }
 }

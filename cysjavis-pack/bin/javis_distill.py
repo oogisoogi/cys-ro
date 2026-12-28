@@ -140,7 +140,30 @@ def read_canonical(project, cfg):
     return parse_rules(open(path, encoding="utf-8", errors="replace").read())
 
 
+class NotOurs(Exception):
+    """정본 자리의 파일에 이 도구가 적지 않은 글이 있다(sweep-pack Q2-1) — 전체를 다시 쓰면 그 글이 사라진다."""
+
+
+def _guard_canonical(project, cfg):
+    """되쓰기 앞 확인: 파일이 없거나, 우리 머리글과 규칙 블록만 든 파일일 때만 쓴다."""
+    path = canonical_path(project, cfg)
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+        ours = text.startswith(CANONICAL_HEADER.strip()) or not text.strip()
+        rest = BLOCK_RE.sub("", text.replace(CANONICAL_HEADER.strip(), "", 1)).strip()
+        why = "" if ours and not rest and len(parse_rules(text)) == len(BLOCK_RE.findall(text)) else "이 도구가 적지 않은 글을 담고 있습니다"
+    except UnicodeDecodeError:
+        why = "UTF-8 이 아니어서 읽지 못합니다"
+    if why:
+        raise NotOurs("규칙을 적지 않았습니다. 이 파일은 %s: %s — 그대로 쓰면 원래 글이 사라집니다. 규칙만 담을 새 파일 이름(예: docs/vibe-rules.md)을 "
+                      ".vibecoding/distill.json 의 canonical_locator 에 적고 다시 하세요." % (why, path))
+
+
 def write_canonical(project, cfg, rules):
+    _guard_canonical(project, cfg)
     write_text_atomic(canonical_path(project, cfg), render_canonical(rules))
 
 
@@ -669,4 +692,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except NotOurs as e:
+        sys.exit(fail(2, str(e)))

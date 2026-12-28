@@ -13,7 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 // 사이드바 「피드백」(앱 층 · TICKET=cys-feedback-menu) — 접수·첨부 올리기·보관함 재시도·화면 캡처.
 mod counsel;
 mod feedback;
+mod hangwatch; // (1.1.24 후보 · TICKET=win-v3-block-1217) 부팅 사슬 cys.exe 멈춤 → 사람 말 알림
 mod updnotice;
+mod screen1a_cmd; // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 ~/.cys/screen-1a · 기본 꺼짐)
 mod viewcore; // (cysr-ui-slice1) 대화 화면 Tauri 명령 — 우리 새 파일(chat_send · chat_transcript)
 
 type Stream = Box<dyn AsyncReadWrite>;
@@ -850,8 +852,8 @@ fn url_host_allowed(url: &str) -> Result<(), String> {
 /// 순수 판정(테스트 핀) — 기본 allowlist + 사용자 확장 도메인, 정확일치 또는 서브도메인.
 fn host_in_allowlist(host: &str, extras: &[String]) -> bool {
     const ALLOW: &[&str] = &["notebooklm.google.com", "github.com", "cysinsight.com"];
-    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 2곳 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
-    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis-install.godmeyou.kr"];
+    // (1.1.9 T4 · master 판정 Q4) 아고라 창 안의 우리 링크 — **정확 일치만**(하위 도메인 허용 꼴 ALLOW 에 넣지 않는다).
+    const EXACT: &[&str] = &["agora.godmeyou.kr", "jarvis.godmeyou.kr", "jarvis-install.godmeyou.kr"]; // (1.1.25) 새 주소 더함 · 옛 주소 링크도 계속 열린다
     if EXACT.contains(&host) {
         return true;
     }
@@ -1223,12 +1225,12 @@ fn merge_integrity_pull(
     seal_broken.or(structural)
 }
 
-// ── P4-2: Windows 설치본 runtime 결손 기동 검사(advisory 전용 · stat-only) ────────
+// ── P4-2: Windows 설치본 필수 파일 결손 기동 검사(advisory 전용 · stat-only) ────────
 //
-// macOS '반쪽 번들' 검사의 Windows 짝이다 — 감시 대상은 동봉 runtime 4좌표(훅 런처 bash ·
-// MSYS bash · python3 · node, SOT·근거는 `cys::BUNDLED_WINDOWS_RUNTIME_REL` 주석). 주 시나리오는
+// macOS '반쪽 번들' 검사의 Windows 짝이다 — 감시 대상은 필수 파일 6좌표(훅 런처 bash ·
+// MSYS bash · python3 · node · cys.exe · cysd.exe, SOT·근거는 `cys::BUNDLED_WINDOWS_RUNTIME_REL` 주석). 주 시나리오는
 // AV **후발 격리**(설치는 성공했는데 나중에 백신이 exe 를 격리 — 설치기 게이트로는 영원히
-// 못 잡는 계급)와 불완전 설치의 잔반이다. 증상은 "훅·자동화가 아무 말 없이 안 돈다"뿐이라,
+// 못 잡는 계급)와 불완전 설치의 잔반이다. 자동화 중단이나 작업 창 시작 실패의 원인을 알 수 있도록
 // 매 기동 pull 재판정으로 침묵을 깬다.
 //
 // ★왜 부트를 멈추지 않고 '알리기만' 하는가(macOS :916-921 계약의 복제 — P4-2 완화 계약):
@@ -1256,20 +1258,38 @@ fn merge_integrity_pull(
 //   아니므로 그대로 둔다 — 그래서 비 Windows 빌드에서는 호출자가 없어져 dead_code 가 되고,
 //   같은 파일의 macOS 전용 헬퍼들이 쓰는 관용구(`cfg_attr(not(...), allow(dead_code))`)를 맞춘다.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_runtime_integrity_guidance() -> Option<String> {
+async fn windows_runtime_integrity_guidance() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    let missing = cys::windows_runtime_missing_for(exe_dir, std::env::consts::OS)?;
+    // CYS_PLACE 의 두 rename 사이일 수 있다. 화면의 두 번 요청을 합쳐도 대기는 2.6초다.
+    confirmed_runtime_damage(
+        || cys::windows_runtime_missing_for(exe_dir, std::env::consts::OS),
+        async { tokio::time::sleep(std::time::Duration::from_millis(1300)).await },
+    )
+    .await
+}
+
+async fn confirmed_runtime_damage(
+    scan: impl Fn() -> Option<Vec<String>>,
+    wait: impl std::future::Future<Output = ()>,
+) -> Option<String> {
+    let mut missing = scan()?;
+    if missing.is_empty() {
+        return None;
+    }
+    wait.await;
+    let still_missing = scan()?;
+    missing.retain(|path| still_missing.contains(path));
     cys::windows_runtime_damage_notice(&missing)
 }
 
 /// 프론트 pull 경로(`boot_verdict` 와 같은 이유 — emit-before-listen 레이스 회피).
 /// macOS: 구조 결손(즉시 판정)과 **캐시된 봉인 파손**(백그라운드 자가진단이 적재 · F3 격차1)을
-/// 합산해 돌려준다. Windows(P4-2): 동봉 runtime 4좌표 결손을 pull 시 직접 stat 판정한다
+/// 합산해 돌려준다. Windows(P4-2): 필수 파일 6좌표 결손을 pull 시 직접 stat 판정한다
 /// (프론트는 이 값을 무조건 이중 pull + push listen 으로 소비 중이라 UI 변경 0 으로 점등).
 /// 정상 설치본·번들 밖 실행·그 외 OS 는 None.
 #[tauri::command]
-fn bundle_integrity() -> Option<String> {
+async fn bundle_integrity() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let seal = seal_broken_cache().lock().unwrap().clone();
@@ -1277,7 +1297,7 @@ fn bundle_integrity() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        return windows_runtime_integrity_guidance();
+        return windows_runtime_integrity_guidance().await;
     }
     #[allow(unreachable_code)]
     None
@@ -3818,6 +3838,57 @@ fn push_onboard_notice(app: &AppHandle, kind: &'static str, message: String) {
     let _ = app.emit("onboard-notice", json!({"kind": kind, "message": message}));
 }
 
+/// hang-watch 안내 kind — 프런트 `showOnboardNotice` 가 같은 문자열로 분기한다(배선 핀 `hang_watch_is_wired_at_boot_chain`).
+const HANG_WATCH_KIND: &str = "hang-watch";
+
+/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 2번): 데몬 사건 → hang-watch 안내(순수).
+/// `schedule.held`(1분 잡 회차가 안 끝남) = 띄울 문구 · `schedule.released` = 걷기 · 그 밖·깃발 끔(`CYS_HANG_WATCH=0`) = None.
+/// 문구는 hang-watch 와 같은 함수 — 초만 데몬이 잰 값.
+fn schedule_hold_notice(ev: &Value, on: bool) -> Option<Option<String>> {
+    if !on {
+        return None;
+    }
+    match ev["name"].as_str()? {
+        "schedule.held" => {
+            let secs = ev["payload"]["secs"].as_u64().unwrap_or(60);
+            Some(Some(hangwatch::message(hangwatch::Site { id: "running", after: std::time::Duration::from_secs(secs) })))
+        }
+        "schedule.released" => Some(None),
+        _ => None,
+    }
+}
+
+/// 실행 중 붙잡힘을 알린 데몬 소켓들.
+static HELD_SOURCES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// (순수) held = 넣음 · released = 뺌. 돌려줌 = 안내를 걷을 때인가(뺀 소켓이 실제로 있었고 남은 것이 없다) —
+/// held 를 낸 적 없는 소켓의 released(새로 켜진 데몬의 첫 틱 등)는 아무것도 걷지 않는다(부팅 hang-watch 안내 보존).
+fn hold_sources_update(set: &mut std::collections::BTreeSet<String>, source: &str, held: bool) -> bool {
+    if held {
+        set.insert(source.to_string());
+        false
+    } else {
+        set.remove(source) && set.is_empty()
+    }
+}
+
+/// hang-watch 안내 걷기 — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
+/// ★1.1.24: 데몬이 실행 중 붙잡힘을 알린 채이면(HELD_SOURCES) 부팅 감시가 끝나도 걷지 않는다 — 그 안내는 데몬의 released 가 걷는다.
+fn clear_hang_watch_notice(app: &AppHandle) {
+    let held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        clear_hang_watch_notice_now(app);
+    }
+}
+
+/// 걷기 본체 — HELD_SOURCES 를 쥔 쪽이 부른다(잠금 안에서 판정과 함께).
+fn clear_hang_watch_notice_now(app: &AppHandle) {
+    if let Ok(mut v) = ONBOARD_NOTICES.lock() {
+        v.retain(|(k, _)| *k != HANG_WATCH_KIND);
+    }
+    let _ = app.emit("hang-watch-clear", json!({"kind": HANG_WATCH_KIND}));
+}
+
 /// ★U15(0.14.41) 개발자 도구(CLT) 없는 맥 안내의 onboard-notice kind — 프런트 `showOnboardNotice` 가 **같은
 /// 문자열**로 분기한다(배선 3자 핀 `devtools_notice_is_wired_backend_setup_and_frontend`).
 ///
@@ -4263,6 +4334,17 @@ fn pending_update_plan() -> PendingUpdatePlan {
     decide_pending_update(pending_restore_path().exists(), stamp.as_deref(), env!("CARGO_PKG_VERSION"), prior_state)
 }
 
+// 같은 기동에서 온보딩이 이미 팩을 바꿨으면 다시 바꿔 pack.prev 를 지우지 않는다.
+fn apply_pending_pack(init_ok: bool, run: impl FnOnce() -> bool) -> bool {
+    init_ok || run()
+}
+
+// 기존 기동 함수의 서명은 고정이다. 동기 호출 직후 같은 스레드에서만 꺼낸다(사이에 await 없음).
+// 기동과 교대가 겹쳐도 서로의 결과를 읽지 않으며, 풀 스레드 재사용 때는 진입하며 비운다.
+std::thread_local! {
+    static PACK_NOTE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// 판 변경 뒤 첫 기동(새 판 설치 · 옛 인앱 갱신은 1.1.8 에서 삭제됨)이면 두 가지를 한다:
 ///  ① 새 기능 배포 — 새 cys 바이너리에 embed된 팩(pack.rs include_str! + build.rs PACK_SKILLS)을
 ///     `cys init-pack --no-install-hook`으로 ~/.cys/pack에 반영한다. --no-install-hook: hook 등록은
@@ -4273,7 +4355,8 @@ fn pending_update_plan() -> PendingUpdatePlan {
 ///     init-pack 실패 시 마커·스탬프를 보존하고 이 복원을 하지 않는다 — 데몬의 자동 복원이 좌석을 돌려놓고 사용자에게 실패를 알린다.
 ///     restore는 멱등(run_restore).
 /// `hold` = 이 기동의 자동 복원을 미뤄 둔 표식. 어느 길로 나가든 여기서 풀리고 데몬이 복원을 시작한다.
-fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>) {
+fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>, init_ok: bool) {
+    PACK_NOTE.set(None);
     // ★W-2 결정 A: 팩 반영(init-pack)이 도는 동안 초기화 관문을 닫는다 — setup 밖 호출(rotate_daemon)도 같은 관문.
     let _boot_guard = BootWorkGuard::enter();
     let marker = pending_restore_path();
@@ -4289,7 +4372,7 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
         PendingUpdatePlan::Apply => {}
     }
     // ① 새 팩(새 기능) 반영 — 성공 여부를 검사한다(침묵 실패 차단).
-    // ★U-19 도달성 앵커(2026-08-24): 판 변경 기동은 **항상** `--no-install-hook` 이다. 즉
+    // ★U-19 도달성 앵커(2026-08-24): 여기서 팩을 반영할 때는 **항상** `--no-install-hook` 이다. 즉
     //   `pack.rs setup_isolated_config_dir` 의 `if !install_hooks { return; }` **아래**에 놓인
     //   시드·치유는 **새 판으로 올라온 사용자 전원에게 영영 도달하지 않는다**(신규 설치에만
     //   닿는다 = `agents.json` 값 수정이 기존 기계에 안 닿는 K-1 과 같은 계열의 도달성 결함).
@@ -4297,17 +4380,15 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
     //   조기 return **위**에 있다 — 순서가 뒤집히면 H-SEED-U19 가 적색이 된다.
     // ★W3(2026-08-29): 봉인 조립점 경유 — 업데이트 적용 창에서 소켓이 죽어 있으면 그 순간의
     //   디스크 바이트(반추출 가능)가 라이벌 cysd 로 autostart 되는 경로를 봉쇄한다.
-    let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
-    let pack_ok = init_cmd
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let pack_ok = apply_pending_pack(init_ok, || {
+        let (h1, h2) = (app.clone(), app.clone());
+        let _hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+        let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
+        init_cmd.status().map(|s| s.success()).unwrap_or(false)
+    });
     if !pack_ok {
         // 실패 — 마커·스탬프를 보존(다음 재시작에 재시도)하고 사용자에게 알린다. 좌석은 데몬의 자동 복원이 돌려놓는다.
-        let _ = app.emit(
-            "update-error",
-            "새 팩 반영(init-pack) 실패 — 다음 재시작에 재시도(좌석은 자동 복원으로 돌아옵니다)",
-        );
+        PACK_NOTE.set(Some("도구 묶음을 바꾸지 못했습니다. 다음 재시작 때 다시 시도합니다. 잠시 뒤 ↻ 재시작을 눌러 주세요."));
         return;
     }
     // 성공 후에만 마커 제거 + 스탬프 전진 + 조직 복원. (마커 없는 버전변경 경로면 remove_file은 no-op.)
@@ -4352,6 +4433,30 @@ async fn wait_auto_restore_settled_for(socket: std::path::PathBuf, total: std::t
     }
 }
 
+/// 앞의 복원을 기다리는 상한 — 부서의 자동 복원을 기다리는 상한과 같다.
+const DEPT_RESTORE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn is_named_pipe(socket: &str) -> bool {
+    socket.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(r"\\.\pipe\"))
+}
+
+/// 같은 부서(소켓)의 복원 명령은 한 번에 하나 — 조직 복원과 부서 교대가 겹치면 같은 역할을 둘이 함께 세운다. 뒤의 것도 차례가 오면 돌린다
+/// (앞의 것은 교대 전의 엔진을 본 것일 수 있어 그 답을 나눠 쓰지 않는다 · 다 섰으면 할 것이 없다). 상한을 넘으면 종전처럼 함께 돈다. 본부 = None.
+async fn dept_restore_turn(socket: Option<&std::path::Path>, wait: std::time::Duration) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    type Turn = std::sync::Arc<tokio::sync::Mutex<()>>;
+    static TURNS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Turn>> = Mutex::new(std::collections::BTreeMap::new());
+    let socket = socket?;
+    let key = match socket.to_str() {
+        Some(s) if is_named_pipe(s) => std::path::PathBuf::from(s.to_lowercase()),
+        _ => socket.to_owned(),
+    };
+    let turn: Turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        turns.entry(key).or_default().clone()
+    };
+    tokio::time::timeout(wait, turn.lock_owned()).await.ok()
+}
+
 /// (T2) `cys restore --include-master`를 사이드카로 돌리고 **판정 층**을 거친 결과를 낸다 — 본부·부서 한 규칙.
 /// socket=Some이면 그 부서 소켓 대상(CYS_SOCKET), None이면 기본(본부) 소켓. CYS_NO_AUTOSTART=1로 죽은 소켓에
 /// 빈 cysd가 autostart되는 것을 막는다(살아있는 대상에만 호출하므로 평시 무영향인 심층방어).
@@ -4362,6 +4467,7 @@ async fn wait_auto_restore_settled_for(socket: std::path::PathBuf, total: std::t
 async fn run_sidecar_restore_judged(
     socket: Option<std::path::PathBuf>,
 ) -> (bool, Option<RestoreSummary>) {
+    let _turn = dept_restore_turn(socket.as_deref(), DEPT_RESTORE_TURN_WAIT).await;
     let (ok, summary, first93) = run_sidecar_restore_report(socket.clone()).await;
     if !restore_should_retry(ok, summary) {
         return (ok, summary);
@@ -4370,11 +4476,11 @@ async fn run_sidecar_restore_judged(
     let second = run_sidecar_restore_report(socket.clone()).await;
     // ★seatkeep-t1(r5 · codex r4 #3 → skt1 · r5c #3): 재실측은 「역할이 살아 있다」로 첫 93 을 지우지 않는다 — 그 대화가 **산 작성자에게
     //   결속돼**(대화 임대 · 작성 중 · 작성자 pid+출생 생존) 그 역할의 점유 좌석에 있는지 본다(휴리스틱 핀·8자 접두로 성공을 증명하지 않는다).
-    let (live, gen, held) = if first93.is_empty() {
+    let (live, gen, held) = if first93.refused93.is_empty() {
         (None, None, Vec::new())
     } else {
         let gen = read_daemon_gen(socket.clone()).await;
-        let ids: Vec<String> = first93.iter().map(|(_, sid)| sid.clone()).collect();
+        let ids: Vec<String> = first93.refused93.iter().map(|(_, sid)| sid.clone()).collect();
         let ids2 = ids.clone();
         let before = tokio::task::spawn_blocking(move || restore_lease_held(&ids)).await.unwrap_or_default();
         let live = read_topology_live(socket).await;
@@ -4382,7 +4488,7 @@ async fn run_sidecar_restore_judged(
         //   (fence·token·작성자 중 하나라도 다름 · 사라짐) 증거가 아니다(첫 93 유지).
         let after = tokio::task::spawn_blocking(move || restore_lease_held(&ids2)).await.unwrap_or_default();
         // ★skt1(codex 2R #4): 판정 직전 마지막 판독 — 두 번째 판독 뒤 전환도 잡는다(그 뒤의 틈 = HANDOFF 한계).
-        let ids3: Vec<String> = first93.iter().map(|(_, sid)| sid.clone()).collect();
+        let ids3: Vec<String> = first93.refused93.iter().map(|(_, sid)| sid.clone()).collect();
         let last = tokio::task::spawn_blocking(move || restore_lease_held(&ids3)).await.unwrap_or_default();
         (live, gen, restore_held_stable(vec![before, after, last]))
     };
@@ -4435,18 +4541,56 @@ async fn read_topology_live(socket: Option<std::path::PathBuf>) -> Option<Vec<Va
         .and_then(|v| v["live"].as_array().cloned())
 }
 
+#[derive(Clone, Default)]
+struct RestoreUnknowns {
+    refused93: Vec<(String, String)>,
+    roles91: Vec<(String, u64)>, // 역할, 좌석
+    directive_refused: Vec<String>,
+    launch_refused: Vec<String>,
+    skipped: Vec<String>,
+    marked: Vec<String>, // 건너뜀 가운데 「방금 복원했다」 는 표식 때문인 것
+    delivered: Vec<String>,
+}
+type RestoreReport = (bool, Option<RestoreSummary>, RestoreUnknowns);
+
 /// 사이드카 `cys restore` 출력의 판정 불가(93) 표준 거절 줄 → (역할, 대화 전체 id)(순수 · r5 → skt1 · r5c #3 「첫 거절의 전체 대화 ID 보존」).
 /// 모양의 정본 = cys `lease_gate`·`restore_inner_refusal_line`(`· {역할}: 대화 {전체 id} 작성자 생존 판정 불가(…) — 띄우지 않음` · phoenix
 /// `_LEASE_REFUSAL_RE` 와 같은 줄).
-fn parse_restore_unknown_refusals(stdout: &str) -> Vec<(String, String)> {
-    stdout
+fn parse_restore_unknown_refusals(stdout: &str) -> RestoreUnknowns {
+    let refused93 = stdout
         .lines()
         .filter_map(|l| {
             let (role, rest) = l.strip_prefix("· ")?.split_once(": 대화 ")?;
             let (sid, rest) = rest.split_once(' ')?;
             (rest.starts_with("작성자 생존 판정 불가(") && rest.contains(") — 띄우지 않음")).then(|| (role.to_string(), sid.to_string()))
         })
-        .collect()
+        .collect();
+    let mut result = RestoreUnknowns { refused93, ..Default::default() };
+    for line in stdout.lines() {
+        let Some((role, rest)) = line.strip_prefix("· ").and_then(|s| s.split_once(": ")) else { continue };
+        if rest == "이미 가동 중 — 건너뜀" || rest == "다른 복원 경로가 먼저 세움 — 건너뜀" || rest.starts_with("겹치는 복원 경로가 방금 이 좌석(") {
+            result.skipped.push(role.to_string());
+            if rest.starts_with("겹치는 복원 경로가") { result.marked.push(role.to_string()); }
+            continue;
+        }
+        if rest == "지시문 입력 완료" {
+            result.delivered.push(role.to_string());
+            continue;
+        }
+        // 옛 판의 종류 불명 쓰기는 요약 수에 남긴다.
+        let (kind, seat) = if rest.starts_with("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(") {
+            let Some((id, _)) = rest.rsplit_once(" · 좌석 surface:").and_then(|(_, tail)| tail.split_once(" 유지")) else { continue };
+            ("기동 결과 미확정", id)
+        } else if let Some(pair) = rest.split_once(" surface:") { pair } else { continue };
+        let Ok(seat) = seat.parse::<u64>() else { continue };
+        match kind {
+            "기동 결과 미확정" | "지시문 결과 미확정" => result.roles91.push((role.to_string(), seat)),
+            "지시문 입력 거절" => result.directive_refused.push(role.to_string()),
+            "기동 입력 거절" => result.launch_refused.push(role.to_string()),
+            _ => {}
+        }
+    }
+    result
 }
 
 /// 두 회차 판정(순수 · r5 · codex r4 #3 → skt1 · r5c #3) = [`restore_merge_retry`] + **풀리지 않은 첫 회차 93 유지**: 첫 회차가 판정 불가로
@@ -4456,12 +4600,32 @@ fn parse_restore_unknown_refusals(stdout: &str) -> Vec<(String, String)> {
 /// 그 역할 점유 좌석(`live`)일 때만 — topology `session_id`(휴리스틱 1회 핀 포함)·8자 접두는 증거가 아니다(r5c #3).
 /// `live`·`gen` None(판독 실패) = 확인 못 함. 재실측 요약이 없으면 합치기가 이미 첫 요약(93 포함)을 낸다 — 더하지 않는다.
 fn restore_judge_two(
-    first: (bool, Option<RestoreSummary>, Vec<(String, String)>),
-    second: (bool, Option<RestoreSummary>, Vec<(String, String)>),
+    mut first: RestoreReport, mut second: RestoreReport,
     live: Option<&[Value]>,
     gen: Option<&str>,
     held: &dyn Fn(&str) -> Option<(u64, Option<String>)>,
 ) -> (bool, Option<RestoreSummary>) {
+    // 목록을 못 읽은 재실측은 앞 회차의 관문·입력·대화 안내를 해소하지 못한다.
+    if second.1.is_some_and(|s| s.saved_unreadable) {
+        let (_, prior) = restore_merge_retry(first.1, (false, None));
+        return (false, Some(RestoreSummary { saved_unreadable: true, ..prior.unwrap_or_default() }));
+    }
+    // 91 = 기동 글이나 그 뒤가 끊겨 [RESTORE] 지시까지 못 간 회차다. 창이 살아 있어도 지시가 들어간 증거가 아니므로 거두지 않는다.
+    // 거두는 때 = 재실측이 그 역할의 지시문 입력 완료를 확인 · 재실측이 같은 자리를 또 세었음(두 번 세기 방지).
+    if let Some(s) = &mut first.1 {
+        let repeated = !second.0 && second.1.is_some_and(|s| s.outcome_unknown > 0);
+        s.outcome_unknown = s.outcome_unknown.saturating_sub(first.2.roles91.iter().filter(|r| second.2.delivered.contains(&r.0) || repeated && second.2.roles91.contains(r)).count() as u64);
+    }
+    // 기동이 끝난 뒤 거절된 지시문은 재실측이 그 역할을 건너뛰면 여전히 0바이트다.
+    if let (Some(f), Some(s)) = (first.1, &mut second.1) {
+        // 기동 글만 들어가고 Return 이 거절된 창은 표식이 남아 재실측이 건너뛴다 — 돌아온 것이 아니다.
+        let skipped = (first.2.directive_refused.iter().filter(|r| second.2.skipped.contains(r)).count()
+            + first.2.launch_refused.iter().filter(|r| second.2.marked.contains(r)).count()) as u64;
+        if skipped > 0 && f.journal_refused > 0 {
+            s.journal_refused = s.journal_refused.saturating_add(skipped.min(f.journal_refused));
+            second.0 = false;
+        }
+    }
     let merged = restore_merge_retry(first.1, (second.0, second.1));
     let restored = |role: &str, sid: &str| {
         let (Some(l), Some(g)) = (live, gen) else { return false };
@@ -4471,7 +4635,7 @@ fn restore_judge_two(
                 e["surface_id"].as_u64() == Some(seat) && e["role"].as_str() == Some(role) && e["seat"].as_str() == Some("occupied")
             })
     };
-    let held_n = first.2.iter().filter(|(r, sid)| !second.2.iter().any(|(r2, _)| r2 == r) && !restored(r, sid)).count() as u64;
+    let held_n = first.2.refused93.iter().filter(|(r, sid)| !second.2.refused93.iter().any(|(r2, _)| r2 == r) && !restored(r, sid)).count() as u64;
     match merged {
         (_, Some(s)) if held_n > 0 && second.1.is_some() => (false, Some(RestoreSummary { unknown: s.unknown + held_n, ..s })),
         m => m,
@@ -4482,7 +4646,7 @@ fn restore_judge_two(
 /// 요약이 없으면(데몬 불통·실행 불가) `None`. TICKET=v113-restore 복원 정직 알림.
 async fn run_sidecar_restore_report(
     socket: Option<std::path::PathBuf>,
-) -> (bool, Option<RestoreSummary>, Vec<(String, String)>) {
+) -> RestoreReport {
     // ★seatkeep-t1(r5 · codex r4 #4): 초기화 관문은 사이드카 **자식이 끝날 때까지** 닫는다 — 기다리는 쪽이 시한으로 포기해도
     //   (후속 감시 판정 시한) 자식은 계속 돌 수 있다(spawn_blocking Future 를 버려도 자식은 안 끝난다) · 그 동안 초기화가 지운 것을 되살리지 않게.
     let work = BootWorkGuard::enter();
@@ -4514,16 +4678,17 @@ async fn run_sidecar_restore_report(
                 let out = String::from_utf8_lossy(&o.stdout);
                 (o.status.success(), parse_restore_summary(&out), parse_restore_unknown_refusals(&out))
             }
-            Err(_) => (false, None, Vec::new()),
+            Err(_) => (false, None, RestoreUnknowns::default()),
         }
     })
     .await
-    .unwrap_or((false, None, Vec::new()))
+    .unwrap_or_default()
 }
 
 /// `cys restore` 요약 줄의 수(순수). 형식의 정본 = `src/bin/cys.rs` `run_restore` 의 println.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RestoreSummary {
+    saved_unreadable: bool,
     ok: u64,
     fail: u64,
     gated: u64,
@@ -4531,18 +4696,23 @@ struct RestoreSummary {
     live: u64,
     /// ★seatkeep-t1: 요약 꼬리 `생존 판정 불가 N`(rc 93 · 사람이 그 자리를 확인해야 함).
     unknown: u64,
+    journal_refused: u64, // 90 — 거절된 쓰기는 0바이트(기동 글은 들어가고 Return 만 거절된 창도 든다)
+    outcome_unknown: u64, // 91 — 기동 또는 지시문 전달 결과 미확정
     /// ★seatkeep-t1(codex 2R #4): 판정 층 재실측(2회차) 요약을 못 읽어 위 수가 **첫 회차 측정**이다 — 문안이 지금 값처럼 말하지 않는다.
     /// 요약 줄 판독(`parse_restore_summary`)은 언제나 false · [`restore_merge_retry`] 만 켠다.
     remeasure_failed: bool,
 }
 
 fn parse_restore_summary(stdout: &str) -> Option<RestoreSummary> {
-    let line = stdout.lines().rev().find(|l| l.starts_with("restore 완료: 재기동 "))?;
+    let Some(line) = stdout.lines().rev().find(|l| l.starts_with("restore 완료: 재기동 ")) else {
+        return stdout.lines().any(|l| l == "restore: 저장 목록 읽기 실패")
+            .then(|| RestoreSummary { saved_unreadable: true, ..Default::default() });
+    };
     let num = |key: &str| -> Option<u64> {
         let i = line.find(key)? + key.len();
         line[i..].trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
     };
-    Some(RestoreSummary { ok: num("재기동")?, fail: num("실패")?, gated: num("관문 보류")?, live: num("대화 작성자 살아 있음").unwrap_or(0), unknown: num("생존 판정 불가").unwrap_or(0), remeasure_failed: false })
+    Some(RestoreSummary { ok: num("재기동")?, fail: num("실패")?, gated: num("관문 보류")?, live: num("대화 작성자 살아 있음").unwrap_or(0), unknown: num("생존 판정 불가").unwrap_or(0), journal_refused: num("journal refused").unwrap_or(0), outcome_unknown: num("outcome unknown").unwrap_or(0), saved_unreadable: false, remeasure_failed: false })
 }
 
 /// 복원이 끝내 성공으로 끝나지 않았을 때 사용자에게 보일 **실제** 사정(순수) — `place` = 「본부」·부서 이름.
@@ -4555,23 +4725,36 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
     // ★seatkeep-t1(codex 2R #3): 실패 · 관문 보류 · 대화 임대(92 살아 있는 작성자 · 93 판정 불가)는 **서로 독립인 원인**이다 —
     //   하나를 우선순위로 골라 나머지를 숨기지 않고 있는 것을 모두 덧붙인다(종전 = 실패가 있으면 관문 문안이 빠져 사람이 눌러야 할 관문을 못 알렸다).
     let mut parts: Vec<String> = Vec::new();
+    if s.saved_unreadable {
+        parts.push("저장된 창 목록 파일을 읽지 못했습니다. 관리자에게 파일을 열 수 있는지, 내용이 손상되지 않았는지 확인해 달라고 요청해 주세요.".into());
+    }
     if s.fail > 0 {
         parts.push(format!("자리 {}곳을 세우지 못했습니다 — 그 창을 확인하거나 ↻ 재시작으로 다시 시도하세요.", s.fail));
     }
     if s.gated > 0 {
         parts.push(format!("자리 {}곳이 첫 실행 확인을 기다립니다 — 그 창에서 확인을 한 번 눌러 주세요.", s.gated));
     }
-    if s.live > 0 {
+    if s.saved_unreadable && s.live > 0 {
+        parts.push(format!("자리 {}곳은 다른 창에서 같은 대화를 쓰고 있었습니다. 그 창에서 대화를 마친 뒤 다시 시도해 주세요.", s.live));
+    } else if s.live > 0 {
         parts.push(format!(
             "자리 {}곳은 그 대화를 다른 프로세스(또는 같은 대화를 저장한 다른 역할)가 쓰는 중이라 띄우지 않았습니다 — 그 프로세스가 끝난 뒤 ↻ 재시작(또는 `cys restore`)으로 다시 시도하세요.",
             s.live
         ));
     }
-    if s.unknown > 0 {
+    if s.saved_unreadable && s.unknown > 0 {
+        parts.push(format!("자리 {}곳은 대화 사용 여부를 확인하지 못했습니다. 다른 창에서 같은 대화를 쓰고 있는지 확인해 주세요.", s.unknown));
+    } else if s.unknown > 0 {
         parts.push(format!(
             "자리 {}곳은 그 대화를 쓰는 프로세스가 살아 있는지 판정하지 못해 띄우지 않았습니다 — `cys restore` 출력의 「확인:」 줄을 따라 그 자리를 확인하세요.",
             s.unknown
         ));
+    }
+    if s.journal_refused > 0 {
+        parts.push(format!("자리 {}곳에서 기록을 남길 수 없어 입력이 거절됐습니다. 기록 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 빈 창은 5분 뒤 ↻ 재시작으로 다시 시도하고, 떠 있는데 가만히 있는 창에는 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.journal_refused));
+    }
+    if s.outcome_unknown > 0 {
+        parts.push(format!("자리 {}곳은 다시 떴는지, 하던 일을 이으라는 글이 들어갔는지 확인하지 못했습니다 — 그 창을 보고 비어 있으면 5분 뒤 ↻ 재시작을 눌러 주세요. 떠 있는데 가만히 있으면 그 창에 「하던 일을 이어서 해 주세요」라고 적어 주세요.", s.outcome_unknown));
     }
     let body = if parts.is_empty() {
         format!("{place} 복원이 끝났지만 확인되지 않은 자리가 있습니다 — 상태를 점검하세요.")
@@ -4579,6 +4762,9 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
         format!("{place} {}", parts.join(" "))
     };
     // ★seatkeep-t1(codex 2R #4): 재실측 실패 — 위 수는 처음 잰 값이다(오래된 수를 지금 값처럼 말하지 않는다).
+    if s.remeasure_failed && s.saved_unreadable {
+        return format!("{body} 자리별 안내는 처음 확인한 결과입니다.");
+    }
     if s.remeasure_failed {
         return format!("{body} 다만 다시 확인하지 못해 위 내용은 처음 확인한 결과입니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.");
     }
@@ -4589,13 +4775,13 @@ fn restore_note(place: &str, summary: Option<RestoreSummary>) -> String {
 /// 사람이 할 일이 있는 원인(관문 보류 = 그 창에서 확인 한 번 · 92 살아 있는 작성자 · 93 판정 불가)이 남았을 때 그 부서의 사정 문안(`restore_note` = 있는 원인 모두).
 /// 실패뿐인 부서는 종전대로 집계 알림만(「⚠ 직원 복귀 일부 실패」). ⚠3R ③: 종전엔 92·93 만 봐서, 재실측에서 92·93 이 풀리고 실패가 남으면 합친 관문이 숨었다.
 fn dept_restore_lease_note(place: &str, ok: bool, summary: Option<RestoreSummary>) -> Option<String> {
-    (!ok && matches!(summary, Some(s) if s.gated > 0 || s.live > 0 || s.unknown > 0)).then(|| restore_note(place, summary))
+    (!ok && matches!(summary, Some(s) if s.saved_unreadable || s.gated > 0 || s.live > 0 || s.unknown > 0 || s.journal_refused > 0 || s.outcome_unknown > 0)).then(|| restore_note(place, summary))
 }
 
 /// ★seatkeep-t1(codex 2R #1): 다시 띄운 부서의 자동 복원이 상한(120초) 안에 끝나지 않아 판정 층을 돌리지 못했을 때의 문안(순수) —
 /// 조용한 성공 대신 「무슨 일 + 무엇을 누르면 되는지」. (상한을 넘겨 사이드카를 돌리면 같은 역할이 하나 더 선다 — 794 r2 · 본부와 같은 규칙.)
 fn dept_relaunch_unconfirmed_note(place: &str) -> String {
-    format!("{place}: 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.")
+    format!("{place}: 다시 켰지만 복원 결과를 아직 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.")
 }
 
 /// 본부 복원을 한 번 더 돌릴 것인가(순수). ★Fable 1.1.3 M1: **관문 보류만** 남은 결과(실패 0 · 보류 ≥1)는
@@ -4606,7 +4792,7 @@ fn dept_relaunch_unconfirmed_note(place: &str) -> String {
 /// 업데이트 직후 늦게 끝나는 옛 작성자를 기다려 그 자리를 세우는 것이 F2 재실측의 목적이다. 관문 알림은 재실행이 접어도
 /// [`restore_merge_retry`] 가 첫 결과의 관문 수를 최종 결과에 합쳐 지킨다(M1 을 되살리지 않는다).
 fn restore_should_retry(ok: bool, summary: Option<RestoreSummary>) -> bool {
-    !ok && !matches!(summary, Some(s) if s.fail == 0 && s.gated > 0 && s.live == 0 && s.unknown == 0)
+    !ok && !matches!(summary, Some(s) if s.fail == 0 && s.gated > 0 && s.live == 0 && s.unknown == 0 && s.journal_refused == 0 && s.outcome_unknown == 0)
 }
 
 /// 재실행 결과에 첫 결과의 관문 보류를 합친다(순수 · codex 1R C7). 재실행은 관문에 멈춘 자리를 「이미 가동 중 — 건너뜀」으로
@@ -4615,12 +4801,13 @@ fn restore_should_retry(ok: bool, summary: Option<RestoreSummary>) -> bool {
 /// 재실행 요약이 없으면(데몬 불통 · 실행 실패 · 판독 실패) 첫 결과의 관문(C7)·대화 임대 자리(92·93 · codex 2R #4)를 버리지 않고
 /// 첫 요약에 `remeasure_failed` 를 켜서 낸다(문안이 「처음 확인한 결과」라고 밝힌다). 그 밖(첫 결과도 실패뿐·요약 없음) = 종전(재실행 결과 그대로).
 fn restore_merge_retry(first: Option<RestoreSummary>, second: (bool, Option<RestoreSummary>)) -> (bool, Option<RestoreSummary>) {
-    let first_gated = first.map_or(0, |f| f.gated);
+    let (first_gated, pending) = first.map_or((0, 0), |f| (f.gated, f.outcome_unknown));
     match second {
-        (ok, Some(s)) if first_gated == 0 => (ok, Some(s)),
-        (_, Some(s)) => (false, Some(RestoreSummary { gated: s.gated.max(first_gated), ..s })),
+        (ok, Some(s)) => (ok && first_gated == 0 && pending == 0,
+            Some(RestoreSummary { gated: s.gated.max(first_gated), outcome_unknown: if ok { pending } else { pending.saturating_add(s.outcome_unknown) }, ..s })),
         (ok, None) => match first {
-            Some(f) if f.gated > 0 || f.live > 0 || f.unknown > 0 => (false, Some(RestoreSummary { remeasure_failed: true, ..f })),
+            Some(f) if !ok && f.saved_unreadable => (false, Some(f)),
+            Some(f) if f.gated > 0 || f.live > 0 || f.unknown > 0 || f.journal_refused > 0 || pending > 0 => (false, Some(RestoreSummary { remeasure_failed: true, ..f })),
             _ => (ok, None),
         },
     }
@@ -4756,7 +4943,15 @@ fn spawn_org_restore(app: AppHandle) {
         if hq_pending {
             followup.push(PendingEnd { place: "본부".into(), socket: None });
         }
+        // ★hang-watch(TICKET=win-v3-block-1217): 사이드카를 실제로 돌릴 때만 감시 — 실행 전에 켜고 끝나면 drop(걷기).
+        let hw = if hq_pending {
+            None
+        } else {
+            let (h1, h2) = (app.clone(), app.clone());
+            hangwatch::start(hangwatch::RESTORE_HQ, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2))
+        };
         let (hq_ok, hq_summary) = if hq_pending { (true, None) } else { run_sidecar_restore_judged(None).await };
+        drop(hw);
         let hq_note = (!hq_ok).then(|| restore_note("본부", hq_summary));
         // ★WP-3 리바이버 게이트: base 데몬 dept 묘비 — 삭제-의도 부서는 재기동에서 제외(+생존 시 reap).
         //
@@ -4868,6 +5063,18 @@ fn spawn_org_restore(app: AppHandle) {
                             json!({"phase": "skip", "round": round, "dept": name, "detail": "삭제 기록 미상 — 재기동 보류"}),
                         );
                         continue;
+                    }
+                    // 응답한 부서도 방금 교대했을 수 있다. 자동 복원이 길어지면 다음 부서부터 보고 뒤에서 다시 확인한다.
+                    if action == DeptRestoreAction::SidecarRestore {
+                        let _ = app.emit("restore-progress", json!({"phase": "start", "round": round}));
+                        if !wait_auto_restore_settled_on(sock.clone()).await {
+                            let place = dept_display_name(name).unwrap_or_else(|| "부서".into());
+                            let detail = format!("{place} 직원 자리가 돌아왔는지 아직 확인하지 못했습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
+                            let _ = app.emit("restore-progress", json!({"phase": "skip", "round": round, "detail": detail}));
+                            pending += 1;
+                            followup.push(PendingEnd { place, socket: Some(sock.clone()) });
+                            continue;
+                        }
                     }
                     // ★seatkeep-t1(codex 2R #1): 죽은 부서(Relaunch)도 살아 있던 부서와 **같은** 판정 층·알림을 지난다 —
                     //   기존 launch 경로(콜드부트 auto-restore 가 노드 부활)로 띄운 뒤 그 자동 복원이 끝나기를 유계 대기하고 판정 층을 한 번 돌린다
@@ -5507,9 +5714,18 @@ fn merge_account_rows(resps: &[Value]) -> Vec<Value> {
         }
     }
     let mut accounts: Vec<Value> = merged.into_values().collect();
+    // ★1.1.24(TICKET=cysr-1124-acctorder-1218) 데몬(`usage.accounts`)과 같은 함수 — 사람이 읽는 차례(1-2-3).
+    //   종전 (provider, label) 사전순은 `user2@` < `user@` 라 2-3-1 이었다. ui 는 이 차례를 그대로 그린다.
+    let row_key = |r: &Value| {
+        (
+            r["provider"].as_str().unwrap_or("").to_string(),
+            r["label"].as_str().unwrap_or("").to_string(),
+            r["account_id"].as_str().unwrap_or("").to_string(),
+        )
+    };
     accounts.sort_by(|x, y| {
-        (x["provider"].as_str().unwrap_or(""), x["label"].as_str().unwrap_or(""))
-            .cmp(&(y["provider"].as_str().unwrap_or(""), y["label"].as_str().unwrap_or("")))
+        let (a, b) = (row_key(x), row_key(y));
+        cys::account_order::cmp((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2))
     });
     accounts
 }
@@ -5708,22 +5924,39 @@ fn feed_reply_socket_allowed_with(
 
 /// 부서 등록부(depts.json)의 소켓 목록 — `(이름, 소켓 경로, 표시명)`. 소켓이 비어 있는 등재는 canonical 경로로 채워져 있다(list_depts).
 fn registered_dept_sockets() -> Vec<(String, std::path::PathBuf, Option<String>)> {
+    dept_sockets_of(list_depts()).unwrap_or_default()
+}
+
+/// 등록부 → 부서 소켓 목록(순수). None = 등록부를 읽지 못했거나 `depts` 칸의 꼴이 틀림 — 「부서 없음」(빈 목록)과 다르다
+/// (TICKET=owner-asks-2-1223 · codex r1 5: 이 둘을 섞어 부서를 하나도 못 물어보고 「지금은 비상이 없습니다」 라고 하던 길).
+fn dept_sockets_of(reg: Result<Value, String>) -> Option<Vec<(String, std::path::PathBuf, Option<String>)>> {
+    let reg = reg.ok()?;
+    let depts = match reg.get("depts") {
+        None => return Some(Vec::new()),
+        Some(d) => d.as_object()?,
+    };
     let mut out = Vec::new();
-    if let Ok(reg) = list_depts() {
-        if let Some(depts) = reg.get("depts").and_then(|d| d.as_object()) {
-            for (name, meta) in depts {
-                let sock = meta
-                    .get("socket")
-                    .and_then(|s| s.as_str())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| dept_socket_path(name));
-                let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
-                out.push((name.clone(), sock, display));
-            }
-        }
+    for (name, meta) in depts {
+        let sock = meta
+            .get("socket")
+            .and_then(|s| s.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dept_socket_path(name));
+        let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
+        out.push((name.clone(), sock, display));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Some(out)
+}
+
+/// 답하지 않은 부서 행에 「닫은 기록이 있는가」(`closed`)를 적는다(순수). tombs = 본부 데몬의 부서 닫음 기록 이름들 · None = 못 읽음 → 근거 없음(false).
+/// (codex r1 6) 연결이 거부된 것만으로는 고장과 닫음을 가를 수 없다 — 사람이 닫은 기록이 있을 때만 화면이 「꺼 둠」 이라 말한다.
+fn mark_closed_depts(rows: &mut [Value], tombs: Option<&[String]>) {
+    for r in rows.iter_mut() {
+        let closed = r["ok"] == json!(false)
+            && r["dept"].as_str().is_some_and(|d| tombs.is_some_and(|t| t.iter().any(|x| x == d)));
+        r["closed"] = json!(closed);
+    }
 }
 
 /// 파이프 이름의 마지막 요소가 슬러그 허용 글자(영숫자 · `-` · `_`)로만 이루어졌는가(순수).
@@ -5751,7 +5984,9 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
     use std::time::Duration;
     let head = default_socket();
     let mut targets: Vec<(Option<String>, std::path::PathBuf, Option<String>)> = vec![(None, head.clone(), None)];
-    let depts = registered_dept_sockets();
+    let read = dept_sockets_of(list_depts());
+    let depts_read = read.is_some();
+    let depts = read.unwrap_or_default();
     let registered: Vec<std::path::PathBuf> = depts.iter().map(|(_, p, _)| p.clone()).collect();
     for (name, sock, display) in depts {
         targets.push((Some(name), sock, display));
@@ -5785,7 +6020,14 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
             "replyable": replyable,
         }));
     }
-    Ok(json!({"sockets": rows}))
+    // 닫음 기록은 답하지 않은 부서가 있을 때만 묻는다(평소 비용 0).
+    let tombs = if rows.iter().any(|r| r["dept"].is_string() && r["ok"] == json!(false)) {
+        tokio::time::timeout(Duration::from_secs(2), dept_tombstones()).await.ok().and_then(|r| r.ok())
+    } else {
+        None
+    };
+    mark_closed_depts(&mut rows, tombs.as_deref());
+    Ok(json!({"sockets": rows, "depts_read": depts_read}))
 }
 
 // ─── S8 휴지통(번들 S8-UI 의 백엔드 절반) ─────────────────────────────────────────────────────
@@ -6681,7 +6923,7 @@ fn onboard_init_pack(cys: &std::path::Path) -> bool {
 /// ① `onboard_init_pack`: 팩 + Claude hook 등록(멱등).
 /// ② `cys daemon install`: 기존 schtasks ONLOGON 자동기동 등록 재사용(cys.rs `run_daemon_cmd` 의 `schtasks /Create /XML … /F` — 멱등).
 #[cfg(windows)]
-fn maybe_windows_onboard() -> bool {
+fn maybe_windows_onboard() -> (bool, bool) {
     let cys = resolve_sidecar("cys.exe");
     let init_ok = onboard_init_pack(&cys);
     // ② autostart 등록 (기존 cys daemon install = schtasks ONLOGON 재사용, /F 멱등)
@@ -6703,7 +6945,7 @@ fn maybe_windows_onboard() -> bool {
         }
     };
     // 둘 다 성공해야 완료 — 부분 실패는 마커 미기록 → 다음 부트 재시도(멱등이라 안전).
-    init_ok && reg_ok
+    (init_ok, init_ok && reg_ok)
 }
 
 /// macOS 첫 기동 온보딩 — Windows 온보딩의 대칭(RC-17·T5). macOS DMG 소비자는 launchd
@@ -7107,6 +7349,23 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                                 obj.insert("socket_slug".into(), json!(slug));
                                 obj.insert("source_socket".into(), json!(source_socket));
                             }
+                            // ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 붙잡힘 = hang-watch 와 같은 안내(kind·문구) · cys.exe 를 안 띄우는 길.
+                            //   데몬(소켓)마다 따로 센다 — 한 데몬의 released 가 다른 데몬의 held 안내를 걷지 않게(codex R1 5번).
+                            //   집합 바꾸기와 띄우기·걷기는 한 잠금 안에서(codex R2 — 사이에 낀 다른 소켓의 held 를 걷지 않게).
+                            if let Some(show) = schedule_hold_notice(&v, hangwatch::enabled()) {
+                                let mut held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+                                match show {
+                                    Some(msg) => {
+                                        hold_sources_update(&mut held, &source_socket, true);
+                                        push_onboard_notice(&app, HANG_WATCH_KIND, msg)
+                                    }
+                                    None => {
+                                        if hold_sources_update(&mut held, &source_socket, false) {
+                                            clear_hang_watch_notice_now(&app)
+                                        }
+                                    }
+                                }
+                            }
                             let _ = app.emit("daemon-event", v);
                         }
                     }
@@ -7123,6 +7382,14 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
             } else {
                 fails += 1;
                 if fails >= 30 {
+                    // ★1.1.24: 죽은 데몬이 알린 붙잡힘은 released 가 영영 안 온다 — 이 소켓을 빼고 마지막이면 걷는다(codex R2).
+                    //   전달기 자리를 내놓기 **전에** 한다 — 뒤에 하면 같은 소켓의 새 전달기가 넣은 held 를 지운다(codex R3).
+                    {
+                        let mut held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+                        if hold_sources_update(&mut held, &source_socket, false) {
+                            clear_hang_watch_notice_now(&app);
+                        }
+                    }
                     if let Some(set) = FORWARDERS.get() {
                         set.lock().unwrap().remove(&socket);
                     }
@@ -7700,7 +7967,11 @@ fn list_depts() -> Result<Value, String> {
 
 /// ①(Fable R1 #3) 부서 수 — 판독 실패면 (None, Some(사유)). 목록은 읽혔는데 depts 칸이 없으면 0(종전과 같음).
 fn dept_count_or_unreadable() -> (Option<usize>, Option<String>) {
-    match list_depts() {
+    dept_count_from(list_depts())
+}
+
+fn dept_count_from(reg: Result<Value, String>) -> (Option<usize>, Option<String>) {
+    match reg {
         Ok(r) => (Some(r.get("depts").and_then(|d| d.as_object()).map(|o| o.len()).unwrap_or(0)), None),
         Err(e) => (None, Some(e)),
     }
@@ -8325,6 +8596,30 @@ async fn stop_dept_daemon_by_socket(socket: String) -> Result<(), String> {
     run_dept_teardown("down-sock", socket).await
 }
 
+fn purge_identity(socket: &str, reg: Option<&Value>) -> Result<(String, Option<String>), String> {
+    let fallback = || dept_name_from_socket(socket).ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"));
+    let pipe = is_named_pipe(socket) || socket.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\pipe\"));
+    let hit = reg.and_then(|r| r["depts"].as_object()).and_then(|rows| rows.iter().find(|(name, row)| {
+        !name.contains(['/', '\\', ':']) && !name.contains("..") && !name.is_empty()
+            && row["socket"].as_str().is_some_and(|s| s == socket || (pipe && s.to_lowercase() == socket.to_lowercase()))
+    }));
+    if let Some((name, row)) = hit {
+        return Ok((if pipe { name.clone() } else { fallback()? }, row["gen"].as_str().map(str::to_owned)));
+    }
+    Ok((fallback()?, None))
+}
+
+/// 지금 그 번호에 등록된 표시 이름 — 확인 창이 탭 이름과 나란히 보인다(TICKET=cysr-1128-close2-1228). 없거나 빈 글이면 None = 창은 종전 글.
+fn purge_display_name(name: &str, reg: Option<&Value>) -> Option<String> {
+    reg?["depts"].get(name)?["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// 확인 창이 보여 준 세대와 이름 → `cys-dept` 닫기 울타리(`reg_fence_close`)가 등록 잠금 안에서 견주는 글 「세대.이름의 utf-8 16진」. 16진인 까닭 = 윈도우의
+/// bash 가 `/` 가 든 환경값을 경로로 알고 고친다.
+fn dept_seen_token(gen: &str, shown: &str) -> String {
+    format!("{gen}.{}", shown.trim().bytes().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
 /// ★기능2(2026-07-15): 부서 완전 폐역(purge) — teardown을 넘어 대화기억(state·transcripts.db)까지
 /// 격리해 부활을 영구 차단한다. javis_org.py destroy 오케스트레이터에 일임(state·pack-dept
 /// 2디렉토리를 ~/.local/state/cys-trash/ 로 격리·묘비 영구 존치·재발견 glob 절단). CSO 전용 게이트라
@@ -8335,20 +8630,32 @@ async fn stop_dept_daemon_by_socket(socket: String) -> Result<(), String> {
 /// 홈 mv 파괴 경로였다. 백엔드 D1a 게이트(workdir_owned 선언제)가 이중 방어하나 GUI 계약도 정직하게
 /// "작업 폴더 보존"으로 고정한다(모달 고지문과 동일 커밋 — 변경 결합).
 #[tauri::command]
-async fn purge_dept_daemon_by_socket(socket: String) -> Result<String, String> {
-    let name = dept_name_from_socket(&socket)
-        .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
+async fn purge_dept_daemon_by_socket(socket: String, expect_gen: Option<String>, expect_absent: Option<bool>, expect_name: Option<String>, expect_seen: Option<(String, String)>) -> Result<String, String> {
+    let reg = if cfg!(windows) { list_depts().ok() } else { None };
+    let (name, _) = purge_identity(&socket, reg.as_ref())?;
+    if expect_name.is_some_and(|n| n != name) {
+        return Err("gen_mismatch — 확인한 부서 이름이 바뀌었습니다.".into());
+    }
     let script = cys::pack::pack_dir().join("bin").join("javis_org.py");
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new("python3");
         inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(python3.exe) PATH 주입
         cmd.env_remove("CYS_SOCKET"); // base 레지스트리 대상(부서 소켓 오염 방지)
         cmd.env("CYS_ROLE", "cso"); // destroy 는 CSO 전용 게이트(require_cso)
+        cmd.env("CYS_DEPT_NAME_ONLY", "1");
         cmd.arg(&script)
             .arg("destroy")
             .args(["--dept", &name])
             .arg("--purge")
             .arg("--purge-state");
+        if expect_absent == Some(true) {
+            cmd.env("CYS_DEPT_EXPECT_ABSENT", "1");
+        } else if let Some(gen) = expect_gen {
+            cmd.arg("--expect-gen").arg(gen);
+        }
+        if let Some((gen, shown)) = &expect_seen {
+            cmd.env("CYS_DEPT_EXPECT_SEEN", dept_seen_token(gen, shown));
+        }
         no_console(&mut cmd);
         cmd.output()
     })
@@ -8367,13 +8674,10 @@ async fn purge_dept_daemon_by_socket(socket: String) -> Result<String, String> {
 /// 읽기 전용(stat·registry 조회) — 부작용 없음.
 #[tauri::command]
 fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
-    let name = dept_name_from_socket(&socket)
-        .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
-    // state 디렉토리 = 부서 소켓의 부모(dept_socket_path 규약과 동일).
-    let state_dir = dept_socket_path(&name)
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| dept_socket_path(&name));
+    let reg = list_depts();
+    let (name, gen) = purge_identity(&socket, reg.as_ref().ok())?;
+    let display_name = purge_display_name(&name, reg.as_ref().ok());
+    let state_dir = cys::daemon_state_dir(&dept_socket_path(&name));
     fn dir_size(p: &std::path::Path) -> u64 {
         let mut total = 0u64;
         if let Ok(rd) = std::fs::read_dir(p) {
@@ -8402,9 +8706,11 @@ fn dept_purge_preview_by_socket(socket: String) -> Result<Value, String> {
     // 부서 수(depts.json) — 1이면 이 삭제가 마지막 → CEO 강등 고지.
     // ①(TICKET=cysr-117-impl-lead · Fable R1 #3) 판독 실패 = 부서 수 미상(null) + 사유 — 0 으로 접으면
     //   「마지막 부서 → CEO 강등」 을 잘못 고지하고 초기화 미리보기가 「부서 0」 으로 보인다.
-    let (dept_count, depts_unreadable) = dept_count_or_unreadable();
+    let (dept_count, depts_unreadable) = dept_count_from(reg);
     Ok(json!({
         "name": name,
+        "gen": gen,
+        "display_name": display_name,
         "state_dir": state_dir.to_string_lossy(),
         "exists": exists,
         "size_bytes": size_bytes,
@@ -8719,6 +9025,19 @@ async fn dept_live_session_count(sock: &std::path::Path) -> Result<u64, String> 
     Ok(n)
 }
 
+/// 교대한 부서의 첫 답을 기다리는 상한 — 화면의 상태 묻기(ui/src/main.ts T_STATUS)와 같은 값. 짧으면 느린 기기에서 잘 뜬 부서를 「교대 실패」 라 하고 복원 확인도 건너뛴다.
+const ROTATED_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(if cfg!(windows) { 20 } else { 10 });
+
+/// 교대 전의 유휴 연결은 버린다. 다른 물음이 셀을 쥐고 있어도 기다리지 않고, 늦은 답은 일회성 연결과 함께 버린다.
+async fn identify_rotated_dept(sock: &std::path::Path, deadline: std::time::Duration) -> Result<Value, String> {
+    if let Ok(mut conn) = conn_cell(sock).try_lock() {
+        *conn = None;
+    }
+    tokio::time::timeout(deadline, rpc_oneshot(sock, "system.identify", json!({"caller": "ui"})))
+        .await
+        .map_err(|_| "교대 뒤 응답이 없습니다. 잠시 뒤 부서 창을 확인해 주세요.".to_string())?
+}
+
 /// 부서 데몬 버전 스큐 세대교체(재기동) — 메인 rotate_daemon의 부서판. `cys-dept rotate <name>`에 일임한다:
 /// 데몬 프로세스만 정지→새 on-disk cysd로 재기동하고 **레지스트리·phoenix 묘비·CEO는 건드리지 않는다**
 /// (down=폐기와 결정적 차이 — CSO 단일소유 부서 생성/폐기 권한 불침범·rotate=순수 재기동). force 가드는
@@ -8731,6 +9050,9 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     // Err("live_sessions:unknown")로 보류한다 — 세션 보유 부서를 무확인 교대할 위험 차단(UI가 held 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료)는 카운트 건너뜀.
     if !force {
+        if boot_gate_refusal().is_some() {
+            return Err("boot_busy".into());
+        }
         match dept_live_session_count(&sock).await {
             Ok(0) => {}
             Ok(n) => return Err(format!("live_sessions:{n}")),
@@ -8759,7 +9081,7 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     }
     // 이벤트 포워더 재확립 + 새 데몬 identify(버전 확인·UI 스큐 해소 판정). launch_dept_daemon 반환 동형.
     spawn_event_forwarder(app.clone(), sock.clone());
-    let mut info = rpc_on(&sock, "system.identify", json!({"caller": "ui"})).await?;
+    let mut info = identify_rotated_dept(&sock, ROTATED_ANSWER_DEADLINE).await?;
     if let Some(obj) = info.as_object_mut() {
         obj.insert("socket".into(), json!(sock.to_string_lossy()));
         obj.insert("socket_slug".into(), json!(sock_slug(&sock)));
@@ -8778,6 +9100,13 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     // 사이드카 restore로 명시 복원한다(방금 rotate로 데몬은 살아있음·run_restore 멱등이라 이미 되살렸으면 no-op).
     // restore_ok를 반환 info에 실어 UI(manualRotateSkewed)가 복원 실패를 삼키지 않게 한다(dept-4 계열 가시화).
     // ★v115r5-t1 T1①: 본부와 같은 판정 층(요약 판독·재실측 1회) · 끝내 실패면 사정별 문안(restore_note)을 싣는다.
+    if !wait_auto_restore_settled_on(sock.clone()).await {
+        let place = dept_display_name(&name).unwrap_or_else(|| "부서".into());
+        if !info.is_object() { info = json!({}); }
+        info["restore_ok"] = json!(false);
+        info["restore_note"] = json!(dept_relaunch_unconfirmed_note(&place));
+        return Ok(info);
+    }
     let (restore_ok, summary) = run_sidecar_restore_judged(Some(sock.clone())).await;
     if let Some(obj) = info.as_object_mut() {
         obj.insert("restore_ok".into(), json!(restore_ok));
@@ -8946,11 +9275,14 @@ async fn live_session_count() -> Result<u64, String> {
 /// 만드는데 이 경로엔 재시작이 없어 영구 잔류한다. 진행 표시는 UI(checkVersionSkew/manualRotateSkewed) 토스트 담당.
 /// force=false: 살아있는 세션이 있으면 거부(UI가 확인 후 force=true로 재호출) — install_update 가드 동형.
 #[tauri::command]
-async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<(), String> {
+async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<Value, String> {
     // ★F1(리뷰): force=false는 UI checkVersionSkew(무손실 자동 교대)만 호출한다 — 세션 카운트 실패를 0으로
     // 접으면 세션 보유 노드를 무확인 교대할 위험 → Err("live_sessions:unknown")로 보류(UI가 "held" 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료 수동 경로)는 카운트 자체를 건너뛴다(무영향).
     if !force {
+        if boot_gate_refusal().is_some() {
+            return Err("boot_busy".into());
+        }
         match live_session_count().await {
             Ok(0) => {}
             Ok(n) => return Err(format!("live_sessions:{n}")),
@@ -8971,12 +9303,32 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     }
     let _ = std::fs::write(pending_restore_path(), "");
     let hold = hold_auto_restore();
-    stop_running_daemon().await;
+    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let old_pid = stop_running_daemon().await;
     ensure_daemon().await?;
     // init-pack이 blocking Command::status()라 blocking 풀에서 실행(위 drain 패턴과 일치).
     let app2 = app.clone();
-    let _ = tokio::task::spawn_blocking(move || maybe_apply_pending_update(&app2, hold)).await;
-    Ok(())
+    let pack_note = tokio::task::spawn_blocking(move || {
+        maybe_apply_pending_update(&app2, hold, false);
+        PACK_NOTE.take()
+    })
+    .await
+    .unwrap_or(Some("도구 묶음이 바뀌었는지 확인하지 못했습니다. 잠시 뒤 ↻ 재시작을 눌러 주세요."));
+    // 결과 표시 전용. 답이 없으면 모르는 값으로 두고 교대 순서는 바꾸지 않는다.
+    let after = identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE).await.unwrap_or(Value::Null);
+    if pack_note.is_none() {
+        // 이번에 반영됐다 — 앱을 켤 때 쌓아 둔 실패 안내를 화면이 다시 당겨 가지 않게 한다.
+        if let Ok(mut v) = ONBOARD_NOTICES.lock() {
+            v.retain(|(k, _)| *k != "pack-apply");
+        }
+    }
+    Ok(json!({
+        "answered": after.is_object(),
+        "old_pid": old_pid, "daemon_pid": after["daemon_pid"],
+        // 정지 앞의 물음에 답이 없어 번호를 못 쟀어도, 지금 답한 엔진이 이 교대보다 먼저 켜졌으면 그대로인 것이다.
+        "kept": after["started_at"].as_f64().is_some_and(|at| at < began),
+        "version": after["version"], "app_version": app_version(), "pack_note": pack_note
+    }))
 }
 
 /// 윈도우에서 새 데몬의 자동 복원을 팩 반영 뒤로 미룬다 — 좌석이 먼저 뜨면 훅이 연 팩을 rename 하지 못한다(r8-1 · rotate ④ 와 같은 처리).
@@ -9105,7 +9457,7 @@ fn lock_file_pid(socket: &std::path::Path) -> Option<u32> {
 /// pid goes to the log only, and `install_update` goes on to `app.restart()` (before: the pooled rpc had no deadline,
 /// so a hung daemon left the new bundle on disk and the app never restarted into it). The Windows branch is the base
 /// code unchanged (design rev9: A2 is Mac/Linux only; the default checked-launch route exits before this helper).
-async fn stop_running_daemon() {
+async fn stop_running_daemon() -> Option<u64> {
     #[cfg(unix)]
     let pid = match plan_daemon_stop(&default_socket()).await {
         DaemonStopPlan::Stop(pid) => Some(pid),
@@ -9153,6 +9505,7 @@ async fn stop_running_daemon() {
             }
         }
     }
+    pid
 }
 
 fn main() {
@@ -9195,6 +9548,10 @@ fn main() {
         .manage(viewcore::StreamGens::default()) // (cysr-1116-s2 · codex 4R) 좌석 스트림 세대
         .invoke_handler(tauri::generate_handler![
             viewcore::chat_send, // (cysr-ui-slice1)
+            screen1a_cmd::screen_1a_enabled, // (1.1.24 · skydive-1a) 깃발 조회
+            screen1a_cmd::screen_1a_run,
+            screen1a_cmd::screen_1a_confirm,
+            screen1a_cmd::screen_1a_stop,
             viewcore::chat_transcript, // (cysr-ui-slice1)
             viewcore::chat_transcript_watch, // (1.1.19 · cysr-1119-s3 · CH-C) 결속 파일 쥐고 0.25초 경로 stat
             viewcore::chat_transcript_unwatch, // (1.1.19 · cysr-1119-s3)
@@ -9271,7 +9628,7 @@ fn main() {
             // (1.1.19 · cysr-1119-s10b AG4·AG5 · D-13) counsel_room_list · counsel_unread · open_agora_window = 상담소·아고라 화면과 함께 삭제
             counsel::counsel_auto_status,
             counsel::counsel_auto_set,
-            counsel::counsel_notice_seen,
+            // (1.1.24 · cysr-1124-testleak-1218 4번) counsel_notice_seen = 첫 안내 창과 함께 삭제
             // ★U6(원작자 0.14.41) 피드백 1단계 명령 12개는 1.1.8 병합에서 **등록하지 않는다**(휴면 · 결정 대기 T3) —
             //   화면에 배선된 판은 위 우리 「피드백」 명령(2단계 업로드 · D-19 동등 = 우리 유지)이고, 원작자 코드·시험은
             //   feedback.rs 의 하위 모듈 `u6_local_bundle` 에 명령 표지 없이 보존돼 있다(같은 이름 feedback_submit·feedback_discard 충돌).
@@ -9420,6 +9777,9 @@ fn main() {
                 // loop, daemon-ready below, then the UI's degraded mode (ui/src/main.ts "handler 가 먹통" block).
                 // 이 기동이 팩을 반영한다면(판 변경 · rc 24 재시도) 자동 복원과 겹치면 실패한다 — 판정은 팩 반영과 같은 답을 쓴다.
                 let boot_hold = if pending_update_plan() == PendingUpdatePlan::Apply { hold_auto_restore() } else { None };
+                // ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 2) 데몬 기동 멈춤 알림 — 시계는 기동 **전에** 켠다(spawn 이 백신에 붙잡혀도 잡는다).
+                let (hw1, hw2) = (handle.clone(), handle.clone());
+                let hw_daemon = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
                 let mut result = boot_first_daemon_step(
                     &default_socket(),
                     launchd_owns,
@@ -9430,6 +9790,7 @@ fn main() {
                     },
                 )
                 .await;
+                drop(hw_daemon);
                 if result.is_err() {
                     for attempt in 1..=20u32 {
                         // ★P1-3: 완전 초기화가 진행 중이면 데몬은 **일부러** 없는 것이다.
@@ -9452,6 +9813,9 @@ fn main() {
                             let _ = handle.emit("daemon-retry-hint", ());
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        // (1.1.24 · master#64bc85de 2) 재시도 회차마다 — 15초 쉼은 멈춤이 아니라 감시 밖, 기동만 잰다(회차 끝 = drop).
+                        let (hw1, hw2) = (handle.clone(), handle.clone());
+                        let _hw = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
                         match ensure_daemon().await {
                             Ok(()) => {
                                 result = Ok(());
@@ -9476,6 +9840,8 @@ fn main() {
                     //   가른다(윈도우 거동은 무변경 — 재시도 루프·이벤트 이름 동일).
                     let msg = if cys::factory_reset::reset_in_progress() {
                         "완전 초기화가 진행 중입니다 — 끝난 뒤 앱을 종료했다가 다시 실행하세요.".to_string()
+                    } else if cfg!(windows) {
+                        format!("프로그램을 시작하지 못했습니다. 앱을 다시 여세요. 그래도 시작되지 않으면 설치 파일을 다시 실행해 주세요. (까닭: {e})")
                     } else if cfg!(target_os = "macos") {
                         format!("{e} — 데몬을 시작하지 못했습니다. 시스템 설정 → 일반 → 로그인 항목의 「백그라운드에서 허용」에서 「cysr」와 개발자 이름 줄(「yoonsik choi」)을 모두 켠 뒤 앱을 다시 여세요.")
                     } else {
@@ -9506,7 +9872,11 @@ fn main() {
                 #[allow(unused_variables)] // 온보딩 경로가 없는 OS(linux CI 등)에서만 미사용
                 let needs_onboard = matches!(onboard_plan, GuiOnboardPlan::Run | GuiOnboardPlan::RunCounted(_));
                 #[cfg(windows)]
-                let onboarded = needs_onboard && maybe_windows_onboard();
+                let (init_ok, onboarded) = if needs_onboard {
+                    let (h1, h2) = (handle.clone(), handle.clone());
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    maybe_windows_onboard()
+                } else { (false, false) };
                 #[cfg(windows)]
                 if onboarded {
                     if let Err(e) = std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION")) {
@@ -9515,7 +9885,11 @@ fn main() {
                 }
                 // RC-17(T5): macOS 첫 기동 온보딩(팩+hook) — Windows 대칭(동일 게이트). autostart는 위 launchd.
                 #[cfg(target_os = "macos")]
-                let onboarded = needs_onboard && maybe_macos_onboard();
+                let onboarded = needs_onboard && {
+                    let (h1, h2) = (handle.clone(), handle.clone());
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    maybe_macos_onboard()
+                };
                 #[cfg(target_os = "macos")]
                 if onboarded {
                     if let Err(e) = std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION")) {
@@ -9537,7 +9911,14 @@ fn main() {
                     }
                 }
                 // 업데이트 재시작 시: 새 팩(새 기능) 반영 + 노드 자동복귀(마커가 있을 때만).
-                maybe_apply_pending_update(&handle, boot_hold);
+                #[cfg(target_os = "macos")]
+                let init_ok = onboarded;
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let init_ok = false;
+                maybe_apply_pending_update(&handle, boot_hold, init_ok);
+                if let Some(message) = PACK_NOTE.take() {
+                    push_onboard_notice(&handle, "pack-apply", message.to_string());
+                }
                 // ★TCC 처방(오너 2026-07-15): 폴더 권한 선제 트리거·거부 감지 안내.
                 // ★v116-app-firstrun(A-3): 새 설치 첫 실행이면 여기서 부르지 않는다 — UI 가 안내를 먼저 그린 뒤
                 // request_folder_access 로 부른다(설명 없는 권한 창 제거 · ui_drives_folder_access).
@@ -9892,22 +10273,187 @@ mod tests {
         assert!(tok < out && cwd < out, "실행 뒤에 설정");
     }
 
+    // TICKET=cx-cysr-fix-k1-1225 — 별도 실행 파일인 cysd 시험의 dispatch 결과 그대로.
+    #[test]
+    #[ignore = "cx_cysr_k1_topology_replies 의 K1_TOPOLOGY 필요"]
+    fn cx_cysr_k1_judge_topology() {
+        let replies: Vec<Value> = serde_json::from_str(&std::env::var("K1_TOPOLOGY").unwrap()).unwrap();
+        assert_eq!(replies.len(), 4);
+        let sid = replies[0]["result"]["live"][0]["surface_id"].as_u64().unwrap();
+        let summary = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
+        let judge = |line: &str, response: &Value| {
+            let out = format!("· worker: {line}\n{summary} · outcome unknown 1");
+            let first = (false, parse_restore_summary(&out), parse_restore_unknown_refusals(&out));
+            let second = (true, parse_restore_summary(summary), RestoreUnknowns::default());
+            restore_judge_two(first, second, response["result"]["live"].as_array().map(Vec::as_slice), None, &|_| None).0
+        };
+        let launch = |id| format!("좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 대화가 이미 이어졌을 수 있어 새 기동 0 · 좌석 surface:{id} 유지: 먼저 `cys read-screen --surface surface:{id}` 로 확인");
+        for (i, resp) in replies.iter().enumerate() {
+            assert!(!judge(&launch(sid), resp), "{i}: 창이 산 것으로 빠진 지시를 덮었다");
+            assert!(!judge(&format!("기동 결과 미확정 surface:{sid}"), resp), "{i}");
+        }
+        assert!(!judge(&launch(sid + 1), &replies[0]));
+        assert!(!judge(&format!("좌석 내 재연결 — a write's outcome is unknown (it may still land) — seat surface:{sid} kept"), &replies[0]));
+        assert!(!judge("재기동 — a write's outcome is unknown (it may still land) — pane kept", &replies[0]));
+    }
+
+    #[test]
+    fn cx_cysr_o2_unreadable_hq_and_dept() {
+        let bad = parse_restore_summary("restore: 저장 목록 읽기 실패\n");
+        let gate = parse_restore_summary("restore 완료: 재기동 0 · 실패 0 · 관문 보류 1");
+        let mixed = parse_restore_summary("restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · 대화 작성자 살아 있음 1 · 생존 판정 불가 1");
+        assert!(bad.is_some());
+        for (first, second) in [(bad, bad), (bad, None), (None, bad), (gate, bad), (mixed, bad)] {
+            let report = |s| (false, s, RestoreUnknowns::default());
+            let (ok, s) = restore_judge_two(report(first), report(second), None, None, &|_| None);
+            assert!(!ok);
+            for note in [restore_note("본부", s), dept_restore_lease_note("교육부", ok, s).unwrap()] {
+                assert!(note.contains("저장된 창 목록 파일을 읽지 못했습니다") && note.contains("관리자"), "{note}");
+                assert!(!note.contains("응답 없음") && !note.contains("재시작"), "{note}");
+                if first == gate { assert!(note.contains("확인을 한 번")); }
+                if first == mixed { assert!(note.contains("처음 확인한 결과") && !note.contains("cys")); }
+            }
+        }
+        assert!(restore_note("본부", parse_restore_summary("")).contains("응답 없음"));
+        assert_eq!(restore_merge_retry(bad, (true, None)), (true, None));
+    }
+
+    #[test]
+    fn cx_cysr_o2_only_same_role_directive_clears_91() {
+        let tail = "restore 완료: 재기동 1 · 실패 0 · 관문 보류 0";
+        let report = |ok, out: &str| (ok, parse_restore_summary(out), parse_restore_unknown_refusals(out));
+        let first = report(false, &format!("· w: 지시문 결과 미확정 surface:7\n{tail} · outcome unknown 1"));
+        let judge = |ok, out: &str| restore_judge_two(first.clone(), report(ok, out), None, None, &|_| None);
+        for start in ["재기동…", "좌석 내 재연결(surface:7)…"] {
+            let skip = format!("· w: claude {start}\n· w: 다른 복원 경로가 먼저 세움 — 건너뜀\n{tail}\n· x: 지시문 입력 완료");
+            assert!(!judge(true, &skip).0);
+        }
+        assert!(!judge(true, &format!("· w: claude 재기동…\n{tail}")).0, "재반환이나 옛 명령의 시작 줄만으로는 모른다");
+        let success = format!("· w: claude 재기동…\n{tail}\n· w: 지시문 입력 완료");
+        assert!(judge(true, &success).0);
+        let (ok, s) = judge(false, &success.replace("실패 0", "실패 1"));
+        assert!(!ok);
+        assert_eq!(s.map(|s| (s.fail, s.outcome_unknown)), Some((1, 0)));
+    }
+
+    // TICKET=cx-cysr-fix-j1-1225 — 사이드카 두 회차와 데몬 응답만 주입한다.
+    #[test]
+    fn cx_cysr_fix_j1_first_91_survives_duplicate_skip() {
+        let out = "· w: 좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 대화가 이미 이어졌을 수 있어 새 기동 0 · 좌석 surface:7 유지\n\
+                   restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 1 · 현황 `cys status`\n\
+                   restore: 좌석 보존 — journal refused 0 · outcome unknown 1 (fresh 폴백 0)";
+        let skip = "· w: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0 · 좌석 보존 · 스폰 0)\n\
+                    restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 0 · 현황 `cys status`";
+        let report = |rc: i32, text: &str| (rc == 0, parse_restore_summary(text), parse_restore_unknown_refusals(text));
+        let first = report(91, out);
+        assert!(restore_should_retry(first.0, first.1));
+        let judge = |live: Option<&[Value]>| restore_judge_two(first.clone(), report(0, skip), live, None, &|_| None);
+        let up = json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":true});
+        for seat in [
+            json!({"role":"w", "surface_id":7, "seat":"empty", "agent_alive":false}),
+            json!({"role":"w", "surface_id":7, "seat":"empty", "agent_alive":true}),
+            json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":null}),
+            json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":false}),
+            json!({"role":"x", "surface_id":7, "seat":"occupied", "agent_alive":true}),
+        ] {
+            let (ok, sum) = judge(Some(&[seat]));
+            assert!(!ok, "기동 0회의 성공이 첫 91을 지웠다");
+            assert_eq!(sum.unwrap().unknown, 0, "93과 섞였다");
+            let note = restore_note("본부", sum);
+            assert!(note.contains("창") && note.contains("비어 있으면") && note.contains("↻ 재시작") && !note.contains("띄우지 않았습니다"), "{note}");
+            assert_eq!(dept_restore_lease_note("부서", ok, sum), Some(note.replacen("본부", "부서", 1)));
+        }
+        assert!(!judge(None).0);
+        assert!(!judge(Some(&[up])).0, "창이 산 것으로 빠진 지시를 덮었다");
+        // 재실측이 그 역할을 다시 띄워 끝까지 갔으면 거둔다 · 다른 역할을 띄운 것은 아니다.
+        let again = |role: &str| format!("· {role}: claude 재기동…\nrestore 완료: 재기동 1 · 실패 0 · 관문 보류 0\n· {role}: 지시문 입력 완료");
+        assert!(restore_judge_two(first.clone(), report(0, &again("w")), None, None, &|_| None).0);
+        assert!(!restore_judge_two(first.clone(), report(0, &again("x")), None, None, &|_| None).0);
+        let (ok, sum) = restore_judge_two(first, report(1, ""), None, None, &|_| None);
+        assert!(!ok && restore_note("본부", sum).contains("처음 확인한 결과"));
+    }
+
+    #[test]
+    fn cx_cysr_fix_j1_unknown_roles_mixed_gate_and_zero_exit() {
+        let tail = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 1";
+        let old = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
+        let report = |ok, text: &str| (ok, parse_restore_summary(text), parse_restore_unknown_refusals(text));
+        let live = [json!({"role":"w", "surface_id":7, "seat":"occupied", "agent_alive":true})];
+        let judge = |out: &str| restore_judge_two(report(false, out), report(true, old), Some(&live), None, &|_| None);
+        assert!(!judge(tail).0, "역할을 못 가르는데 다른 자리로 확인했다");
+        assert!(!restore_should_retry(true, parse_restore_summary(tail)));
+        assert!(restore_judge_two(report(false, old), report(true, tail), None, None, &|_| None).0);
+        for kind in ["좌석 내 재연결", "재기동"] {
+            let line = format!("· w: {kind} — a write's outcome is unknown (it may still land)\n· w: 기동 결과 미확정 surface:7");
+            let (ok, sum) = judge(&format!("{line}\n{tail}"));
+            assert!(!ok && restore_note("본부", sum).contains("이어서 해 주세요"));
+            let two = format!("{line}\n{}", tail.replace("unknown 1", "unknown 2"));
+            assert!(restore_note("본부", judge(&two).1).contains("2곳"));
+        }
+        let gate = tail.replace("관문 보류 0", "관문 보류 1");
+        assert!(restore_should_retry(false, parse_restore_summary(&gate)));
+        let note = restore_note("본부", judge(&gate).1);
+        assert!(note.contains("확인을 한 번") && note.contains("비어 있으면"), "{note}");
+        let mixed = format!("· w: 좌석 내 재연결 — 기동 명령을 보낸 뒤 오류(return) — 새 기동 0 · 좌석 surface:7 유지\n\
+                             · v: 대화 sid 작성자 생존 판정 불가(probe) — 띄우지 않음\n{tail} · 생존 판정 불가 1");
+        let (ok, sum) = judge(&mixed);
+        let note = dept_restore_lease_note("부서", ok, sum).unwrap();
+        assert!(note.contains("살아 있는지 판정하지 못해") && note.contains("비어 있으면"), "{note}");
+        let (ok, sum) = restore_judge_two(report(false, &mixed), report(true, old), None, None, &|_| None);
+        let note = dept_restore_lease_note("부서", ok, sum).unwrap();
+        assert!(note.contains("살아 있는지 판정하지 못해") && note.contains("비어 있으면"), "{note}");
+        let w = format!("· w: 지시문 결과 미확정 surface:7\n{tail}");
+        assert!(!judge(&w).0, "기동으로 지시문 전달을 확인했다");
+        for (retry, count) in [(w.clone(), "1곳"), (w.replace("· w:", "· x:"), "2곳")] {
+            let (ok, sum) = restore_judge_two(report(false, &w), report(false, &retry), None, None, &|_| None);
+            assert!(!ok && restore_note("본부", sum).contains(count));
+        }
+    }
+
+    // TICKET=cx-cysr-fix-k1-1225
+    #[test]
+    fn cx_cysr_k1_journal_refusal_names_safe_retry() {
+        let old = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0";
+        let out = format!("{old} · journal refused 2 · outcome unknown 0");
+        let refused = parse_restore_summary(&out);
+        let note = restore_note("본부", refused);
+        assert!(note.contains("2곳") && note.contains("입력이 거절") && note.contains("다시 시도") && note.contains("이어서 해 주세요"), "{note}");
+        // 1.1.28(TICKET=cysr-1128-smalls2-1226 · O6): 기동 글은 들어가고 Return 만 거절된 창도 이 수에 든다. 그 창은 5분 동안 다시 복원해도 건너뛴다.
+        assert!(note.contains("5분 뒤 ↻ 재시작") && !note.contains("0바이트") && !note.contains("확인되지 않은 자리"), "{note}");
+        assert!(restore_should_retry(false, refused));
+        assert_eq!(dept_restore_lease_note("부서", false, refused), Some(note.replacen("본부", "부서", 1)));
+        let (_, missing) = restore_merge_retry(refused, (false, None));
+        assert!(restore_note("본부", missing).contains("처음 확인한 결과"));
+        // 지시문 거절 뒤 살아 있는 역할을 건너뛴 것은 재전송 성공이 아니다.
+        let first = format!("{old} · journal refused 1\n· w: 지시문 입력 거절 surface:7");
+        let judge = |retry: &str| restore_judge_two(
+            (false, parse_restore_summary(&first), parse_restore_unknown_refusals(&first)),
+            (true, parse_restore_summary(retry), parse_restore_unknown_refusals(retry)), None, None, &|_| None);
+        let (ok, sum) = judge(&format!("· w: 이미 가동 중 — 건너뜀\n{old}"));
+        assert!(!ok && restore_note("본부", sum).contains("1곳"));
+        assert!(judge(&old.replace("재기동 0", "재기동 1")).0);
+        let mixed = parse_restore_summary(&out.replace("unknown 0", "unknown 1").replace("보류 0", "보류 1"));
+        let note = restore_note("부서", mixed);
+        assert!(note.contains("2곳") && note.contains("5분") && note.contains("확인을 한 번"), "{note}");
+        assert!(!restore_note("본부", parse_restore_summary(old)).contains("입력이 거절"));
+    }
+
     // ── TICKET=v113-restore 복원 정직 알림 ──
     #[test]
     fn v113_restore_summary_parses_own_cli_line() {
         let out = "· master: claude 재기동…\nrestore 완료: 재기동 2 · 실패 1 · 관문 보류 3 · 현황 `cys status`\n";
         assert_eq!(
             super::parse_restore_summary(out),
-            Some(super::RestoreSummary { ok: 2, fail: 1, gated: 3, live: 0, unknown: 0, remeasure_failed: false })
+            Some(super::RestoreSummary { ok: 2, fail: 1, gated: 3, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false })
         );
         assert_eq!(super::parse_restore_summary("error: cannot connect"), None);
         // cysr 1.1.11: 원작자 0.14.52 가 요약 줄 뒤에 journal refused · outcome unknown 을 덧붙였다 — 앞 세 수는 그대로 읽힌다.
         let out = "restore 완료: 재기동 1 · 실패 0 · 관문 보류 0 · journal refused 2 · outcome unknown 1 · 현황 `cys status`\n";
-        assert_eq!(super::parse_restore_summary(out), Some(super::RestoreSummary { ok: 1, fail: 0, gated: 0, live: 0, unknown: 0, remeasure_failed: false }));
+        assert_eq!(super::parse_restore_summary(out), Some(super::RestoreSummary { ok: 1, fail: 0, gated: 0, live: 0, unknown: 0, journal_refused: 2, outcome_unknown: 1, saved_unreadable: false, remeasure_failed: false }));
         // ★seatkeep-t1: 새 꼬리(대화 임대)가 붙어도 세 칸은 그대로 읽히고 `live` 를 읽는다 · 꼬리 없으면 live 0.
         let tail = "restore 완료: 재기동 0 · 실패 0 · 관문 보류 0 · journal refused 0 · outcome unknown 0 · 현황 `cys status` · 대화 작성자 살아 있음 1 · 생존 판정 불가 0";
         let s = super::parse_restore_summary(tail);
-        assert_eq!(s, Some(super::RestoreSummary { ok: 0, fail: 0, gated: 0, live: 1, unknown: 0, remeasure_failed: false }));
+        assert_eq!(s, Some(super::RestoreSummary { ok: 0, fail: 0, gated: 0, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }));
         // ★seatkeep-t1(독립 검증 F2): rc 92 만 난 회차는 성공이 아니다 → 판정 층이 대기 뒤 1회 다시 잰다(업데이트 직후 늦게 끝나는 옛 작성자).
         assert!(super::restore_should_retry(false, s), "92 만 난 회차를 다시 재지 않는다(역할이 빈 채 남음)");
         let src = include_str!("main.rs");
@@ -9918,7 +10464,7 @@ mod tests {
         // 다시 재도 남으면 그 사정을 알린다(「확인되지 않은 자리」 뭉뚱그림 아님).
         assert!(super::restore_note("행정부", s).contains("다른 프로세스(또는 같은 대화를 저장한 다른 역할)가 쓰는 중"), "92 잔여 문안");
         // 독립 재검 M1·m3: 관문·실패와 섞여도 살아 있는 작성자·판정 불가 자리를 빠뜨리지 않는다.
-        let mix = super::restore_note("행정부", Some(super::RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 2, remeasure_failed: false }));
+        let mix = super::restore_note("행정부", Some(super::RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 2, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }));
         assert!(mix.contains("첫 실행 확인") && mix.contains("쓰는 중이라 띄우지 않았습니다") && mix.contains("2곳은 그 대화를 쓰는 프로세스가 살아 있는지"), "{mix}");
         // 형식 정본(cys.rs) 드리프트 핀 — 요약 문장이 바뀌면 여기서 적색.
         let cli = include_str!("../../src/bin/cys.rs");
@@ -9930,8 +10476,8 @@ mod tests {
         use super::{restore_note, RestoreSummary as S};
         let hq_restore_note = |s| restore_note("본부", s);
         assert!(hq_restore_note(None).contains("실행하지 못했습니다"));
-        assert!(hq_restore_note(Some(S { ok: 0, fail: 2, gated: 1, live: 0, unknown: 0, remeasure_failed: false })).contains("본부 자리 2곳을 세우지 못했습니다"));
-        let g = hq_restore_note(Some(S { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, remeasure_failed: false }));
+        assert!(hq_restore_note(Some(S { ok: 0, fail: 2, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false })).contains("본부 자리 2곳을 세우지 못했습니다"));
+        let g = hq_restore_note(Some(S { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }));
         assert!(g.contains("첫 실행 확인을 기다립니다") && !g.contains("못했습니다"), "관문 대기를 실패로 적었다: {g}");
     }
 
@@ -9956,7 +10502,7 @@ mod tests {
     /// ★Fable 1.1.3 M1: 관문 보류만 남으면 재실행하지 않는다(재실행이 보류를 「이미 가동 중」으로 접어 알림 0).
     #[test]
     fn v113_hq_restore_gated_only_is_reported_not_retried() {
-        let s = |ok, fail, gated| Some(RestoreSummary { ok, fail, gated, live: 0, unknown: 0, remeasure_failed: false });
+        let s = |ok, fail, gated| Some(RestoreSummary { ok, fail, gated, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         assert!(!restore_should_retry(true, s(3, 0, 0)), "성공은 재실행 없음");
         assert!(!restore_should_retry(false, s(2, 0, 1)), "관문 보류만 = 재실행 금지(바로 알린다)");
         assert!(restore_should_retry(false, s(2, 1, 1)), "실패가 섞이면 재실행");
@@ -9969,7 +10515,7 @@ mod tests {
     /// 관문 알림은 첫 결과의 관문 수를 합쳐 지킨다(재실행이 관문을 「이미 가동 중」으로 접는 M1 을 되살리지 않는다).
     #[test]
     fn seatkeep_c7_gate_mixed_with_lease_seats_retries_and_keeps_the_gate() {
-        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, remeasure_failed: false });
+        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         // 재실행 여부 진리표(첫 결과).
         assert!(!restore_should_retry(false, s(2, 0, 1, 0, 0)), "관문만 = 재실행 금지(M1)");
         assert!(restore_should_retry(false, s(1, 0, 1, 1, 0)), "관문 + 92 = 다시 잰다(C7)");
@@ -10006,7 +10552,7 @@ mod tests {
     /// ★seatkeep-t1(codex 1R C6): 조직 복원 부서 순회가 남은 92·93 자리를 알린다(UI 무수정 — dept 없는 skip = 토스트).
     #[test]
     fn seatkeep_c6_org_restore_names_dept_lease_seats() {
-        let s = |fail, gated, live, unknown| Some(RestoreSummary { ok: 1, fail, gated, live, unknown, remeasure_failed: false });
+        let s = |fail, gated, live, unknown| Some(RestoreSummary { ok: 1, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         let n = dept_restore_lease_note("행정부", false, s(0, 0, 1, 0)).expect("92 자리를 알리지 않는다");
         assert!(n.starts_with("행정부") && n.contains("쓰는 중이라 띄우지 않았습니다"), "{n}");
         let n = dept_restore_lease_note("행정부", false, s(1, 1, 0, 2)).expect("93 자리를 알리지 않는다");
@@ -10035,7 +10581,7 @@ mod tests {
         let (fail_w, gate_w, live_w, unk_w) = ("세우지 못했습니다", "확인을 한 번 눌러 주세요", "쓰는 중이라 띄우지 않았습니다", "살아 있는지 판정하지 못해");
         for bits in 0u8..16 {
             let (f, g, l, u) = ((bits & 1) as u64, (bits >> 1 & 1) as u64, (bits >> 2 & 1) as u64, (bits >> 3 & 1) as u64);
-            let n = restore_note("본부", Some(RestoreSummary { ok: 1, fail: f, gated: g, live: l, unknown: u, remeasure_failed: false }));
+            let n = restore_note("본부", Some(RestoreSummary { ok: 1, fail: f, gated: g, live: l, unknown: u, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }));
             assert!(n.starts_with("본부 "), "{bits:04b}: {n}");
             for (on, w) in [(f, fail_w), (g, gate_w), (l, live_w), (u, unk_w)] {
                 assert_eq!(n.contains(w), on == 1, "{bits:04b} (실패·관문·92·93 = {f}{g}{l}{u}) 「{w}」: {n}");
@@ -10043,8 +10589,8 @@ mod tests {
             assert_eq!(n.contains("확인되지 않은 자리가 있습니다"), bits == 0, "{bits:04b}: {n}");
         }
         // 판정문 재현(C7 합치기 → 문안).
-        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, remeasure_failed: false });
-        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, remeasure_failed: false })));
+        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
+        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false })));
         let n = restore_note("본부", merged);
         assert!(!ok && n.contains(fail_w) && n.contains(gate_w), "실패 + 관문 섞임에서 관문 알림이 빠졌다: {n}");
     }
@@ -10053,7 +10599,7 @@ mod tests {
     /// 「재확인 실패」를 따로 표시한다 — 본부 문안·부서 알림 둘 다. 오래된 수를 지금 값처럼 말하지 않는다.
     #[test]
     fn seatkeep_2r4_failed_remeasure_keeps_the_first_lease_measure() {
-        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, remeasure_failed: false });
+        let s = |ok, fail, gated, live, unknown| Some(RestoreSummary { ok, fail, gated, live, unknown, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         for (first, what) in [(s(1, 0, 0, 1, 0), "92"), (s(1, 0, 0, 0, 1), "93"), (s(0, 1, 0, 1, 1), "실패+92+93")] {
             let (ok, sum) = restore_merge_retry(first, (false, None));
             let f = first.unwrap();
@@ -10161,7 +10707,7 @@ mod tests {
                     async move {
                         jd.lock().unwrap().push(sock.clone());
                         if sock.is_none() {
-                            (false, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, remeasure_failed: false }))
+                            (false, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }))
                         } else {
                             (true, None)
                         }
@@ -10288,11 +10834,11 @@ mod tests {
                          · m: claude 재기동…\n\
                          restore 완료: 재기동 1 · 실패 0 · 관문 보류 0 · 현황 `cys status` · 대화 작성자 살아 있음 0 · 생존 판정 불가 1\n");
         let f93 = parse_restore_unknown_refusals(&first_out);
-        assert_eq!(f93, vec![("w".to_string(), S.to_string())], "첫 거절의 전체 대화 id 를 보존한다(r5c #3)");
-        assert!(parse_restore_unknown_refusals(&format!("· w: 대화 {S} — pid 1 가 이 대화를 쓰는 중 — 띄우지 않음(…)\n")).is_empty(), "92 줄은 93 이 아니다");
-        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, remeasure_failed: false });
+        assert_eq!(f93.refused93, vec![("w".to_string(), S.to_string())], "첫 거절의 전체 대화 id 를 보존한다(r5c #3)");
+        assert!(parse_restore_unknown_refusals(&format!("· w: 대화 {S} — pid 1 가 이 대화를 쓰는 중 — 띄우지 않음(…)\n")).refused93.is_empty(), "92 줄은 93 이 아니다");
+        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         let first = (false, s(1, 1), f93.clone());
-        let second_skip = (true, s(0, 0), Vec::new());
+        let second_skip = (true, s(0, 0), RestoreUnknowns::default());
         let g = Some("100-1.5");
         let none = |_: &str| None;
         let bound7 = |sid: &str| (sid == S).then(|| (7u64, Some("100-1.5".to_string())));
@@ -10318,10 +10864,10 @@ mod tests {
         // 재실측도 같은 역할을 93 으로 거절 = 재실측 수에 이미 있다(두 번 세지 않음).
         assert_eq!(restore_judge_two(first.clone(), (false, s(0, 1), f93.clone()), Some(&other), g, &none).1.map(|x| x.unknown), Some(1));
         // 재실측 요약 없음 = 합치기가 첫 요약(93 포함 · 재확인 실패 꼬리)을 낸다 — 더하지 않는다.
-        let (ok, sum) = restore_judge_two(first.clone(), (false, None, Vec::new()), Some(&other), g, &none);
+        let (ok, sum) = restore_judge_two(first.clone(), (false, None, RestoreUnknowns::default()), Some(&other), g, &none);
         assert_eq!((ok, sum.map(|x| (x.unknown, x.remeasure_failed))), (false, Some((1, true))));
         // 첫 회차 93 줄 없음 = 종전(합치기 그대로).
-        assert_eq!(restore_judge_two((false, s(0, 0), Vec::new()), second_skip, Some(&other), g, &none), (true, s(0, 0)));
+        assert_eq!(restore_judge_two((false, s(0, 0), RestoreUnknowns::default()), second_skip, Some(&other), g, &none), (true, s(0, 0)));
         // 문자열 정본(cys) 드리프트 핀 — 관문·안쪽 거절 줄 모두 이 판독기와 phoenix 가 읽는 모양.
         let cli = include_str!("../../src/session_lease_cli.rs");
         assert!(cli.contains("작성자 생존 판정 불가(seat-unverified) — 띄우지 않음 · 확인: {check}") && cli.contains("작성자 생존 판정 불가({reason}) — 띄우지 않음 · 확인: {next}"), "93 줄 모양이 바뀌었다");
@@ -10341,9 +10887,9 @@ mod tests {
         const S: &str = "5e55aaaa-0000-4000-8000-000000000001";
         let p = |fence: u64, tok: &str, pid: u32| HeldProof { surface_id: 7, daemon_gen: Some("100-1.5".into()), fence, token: tok.into(), writer: Holder { pid, birth_s: 1, birth_us: 0 } };
         let first_out = format!("· w: 대화 {S} 작성자 생존 판정 불가(seat-unverified) — 띄우지 않음 · 확인: x\nrestore 완료: 재기동 1 · 실패 0 · 관문 보류 0 · 현황 `cys status` · 대화 작성자 살아 있음 0 · 생존 판정 불가 1\n");
-        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, remeasure_failed: false });
+        let s = |ok, unknown| Some(RestoreSummary { ok, fail: 0, gated: 0, live: 0, unknown, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
         let first = (false, s(1, 1), parse_restore_unknown_refusals(&first_out));
-        let second = (true, s(0, 0), Vec::new());
+        let second = (true, s(0, 0), RestoreUnknowns::default());
         let live = vec![json!({"surface_id": 7, "role": "w", "seat": "occupied", "session_id": null})];
         let judge3 = |before: Option<HeldProof>, after: Option<HeldProof>, last: Option<HeldProof>| {
             let held = restore_held_stable(vec![vec![(S.to_string(), before)], vec![(S.to_string(), after)], vec![(S.to_string(), last)]]);
@@ -10372,14 +10918,14 @@ mod tests {
     /// 진리표(성공 아님 × 실패·관문·92·93 16칸): 관문·92·93 중 하나라도 있으면 알림이 있고 그 원인 낱말이 모두 있다 · 실패뿐 = 종전(집계 알림만).
     #[test]
     fn seatkeep_3r3_dept_path_names_the_gate_even_when_the_lease_seats_resolved() {
-        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, remeasure_failed: false });
-        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, remeasure_failed: false })));
+        let first = Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 1, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false });
+        let (ok, merged) = restore_merge_retry(first, (false, Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false })));
         let n = dept_restore_lease_note("행정부", ok, merged).expect("부서 경로에서 관문 알림이 사라졌다(판정문 재현)");
         assert!(n.contains("확인을 한 번 눌러 주세요") && n.contains("세우지 못했습니다"), "{n}");
         let words = ["세우지 못했습니다", "확인을 한 번 눌러 주세요", "쓰는 중이라 띄우지 않았습니다", "살아 있는지 판정하지 못해"];
         for bits in 0u8..16 {
             let (f, g, l, u) = ((bits & 1) as u64, (bits >> 1 & 1) as u64, (bits >> 2 & 1) as u64, (bits >> 3 & 1) as u64);
-            let note = dept_restore_lease_note("행정부", false, Some(RestoreSummary { ok: 0, fail: f, gated: g, live: l, unknown: u, remeasure_failed: false }));
+            let note = dept_restore_lease_note("행정부", false, Some(RestoreSummary { ok: 0, fail: f, gated: g, live: l, unknown: u, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }));
             match note {
                 None => assert!(g == 0 && l == 0 && u == 0, "{bits:04b}: 관문·92·93 이 있는데 부서 알림 0"),
                 Some(n) => {
@@ -10390,7 +10936,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(dept_restore_lease_note("행정부", true, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, remeasure_failed: false })), None, "성공 = 알림 없음");
+        assert_eq!(dept_restore_lease_note("행정부", true, Some(RestoreSummary { ok: 1, fail: 0, gated: 1, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false })), None, "성공 = 알림 없음");
     }
 
     /// ★seatkeep-t1(codex 3R ②⑤) 시험 도우미 — 가짜 데몬 소켓(유닉스): `mode` = "close"(연결 즉시 끊음) · "garbage"(깨진 줄) ·
@@ -10463,13 +11009,20 @@ mod tests {
         });
     }
 
+    #[test]
+    fn cx_cysr_fix_y1_wait_before_restarting_an_empty_dept() {
+        let note = dept_relaunch_unconfirmed_note("행정부");
+        assert!(note.contains("돌아오는 중일 수 있습니다"));
+        assert!(note.contains("잠시 뒤에도 자리가 비어 있으면 ↻ 재시작"));
+    }
+
     /// ★seatkeep-t1(codex 2R #1): 죽은 부서를 다시 띄우는 갈래(Relaunch)도 살아 있던 부서와 같은 판정 층(`run_sidecar_restore_judged`)·
     /// 임대 알림(`dept_restore_lease_note`)을 지난다 — 새 데몬 자동 복원 끝을 유계 대기한 뒤 한 번 · 상한 초과 = 「확인 못 함」 알림(조용한 성공 0).
     #[test]
     fn seatkeep_2r1_dead_dept_relaunch_goes_through_the_same_judgment() {
         let n = dept_relaunch_unconfirmed_note("행정부");
         // 조사 고르는 함수가 없다 → 이름 뒤 쌍점(조사 0 · master#6706603c 문구 결정 ①).
-        assert_eq!(n, "행정부: 다시 켰지만 직원 자리 복귀가 아직 끝나지 않아 결과를 확인하지 못했습니다 — 잠시 뒤 ↻ 재시작을 눌러 다시 확인하세요.");
+        assert_eq!(n, "행정부: 다시 켰지만 복원 결과를 아직 확인하지 못했습니다. 직원 자리가 돌아오는 중일 수 있습니다. 잠시 뒤에도 자리가 비어 있으면 ↻ 재시작을 눌러 주세요.");
         let src = include_str!("main.rs");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
         let code = |b: &str| b.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
@@ -10505,6 +11058,206 @@ mod tests {
         assert!(f.contains("rpc_oneshot(&socket, \"org.status\"") && f.contains("tokio::time::timeout(left.min(per_try)"), "대상 소켓·시도 시한: {f}");
     }
 
+    #[test]
+    fn cx_cysr_fix_y1_only_auto_dept_rotation_waits_for_boot() {
+        let rotate = wu_code(wu_seg("async fn rotate_dept_daemon("));
+        let (before, auto) = rotate.split_once("if !force {").unwrap();
+        assert!(!before.contains("boot_gate_refusal"));
+        let guard = auto.split_once("match dept_live_session_count(").unwrap().0;
+        assert!(guard.contains("if boot_gate_refusal().is_some() {"));
+        assert!(guard.contains(r#"return Err("boot_busy".into());"#));
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_only_auto_rotation_waits_for_boot() {
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let auto = rotate.split_once("if !force {").unwrap().1.split_once("match live_session_count()").unwrap().0;
+        assert!(auto.contains("if boot_gate_refusal().is_some() {"));
+        assert!(auto.contains(r#"return Err("boot_busy".into());"#));
+        assert!(rotate.find("if !force {").unwrap() < rotate.find("if !skip_drain {").unwrap());
+    }
+
+    // TICKET=cx-cysr-fix-p1-1225 — 실제 정지나 기동 없이 화면 판정에 쓰는 값의 출처를 확인한다.
+    #[test]
+    fn cx_cysr_p1_rotation_identity() {
+        let stop = wu_code(wu_seg("async fn stop_running_daemon("));
+        assert!(stop.ends_with("\n    pid"), "정지 때 답한 번호만 반환");
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let before = rotate.find("let old_pid = stop_running_daemon().await;").unwrap();
+        let ready = rotate.find("ensure_daemon().await?").unwrap();
+        let after = rotate.find("identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE)").unwrap();
+        assert!(rotate.find("let began = ").unwrap() < before && before < ready && ready < after);
+        for field in [r#""old_pid": old_pid"#, r#""daemon_pid": after["daemon_pid"]"#, r#""kept": after["started_at"].as_f64().is_some_and(|at| at < began)"#, r#""version": after["version"]"#, r#""app_version": app_version()"#] {
+            assert!(rotate[after..].contains(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn cx_cysr_fix_v1_1225_rotation_answer() {
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        let after = rotate.split_once("identify_within(&default_socket(), ROTATED_ANSWER_DEADLINE)").unwrap().1;
+        assert!(after.contains(".await.unwrap_or(Value::Null)"));
+        assert!(after.contains(r#""answered": after.is_object()"#));
+    }
+
+    #[test]
+    fn cx_cysr_p1_pack_failure() {
+        let apply = wu_code(wu_seg("fn maybe_apply_pending_update("));
+        let fail = apply.split_once("if !pack_ok {").unwrap().1.split_once("return;").unwrap().0;
+        assert!(fail.contains("PACK_NOTE.set(Some("));
+        assert!(!fail.contains("update-error"), "기동 경고와 교대 결과를 중복 발송하지 않는다");
+        let rotate = wu_code(wu_seg("async fn rotate_daemon("));
+        assert!(rotate.contains("PACK_NOTE.take()") && rotate.contains(r#""pack_note": pack_note"#));
+        let boot = wu_prod().split_once("maybe_apply_pending_update(&handle, boot_hold, init_ok);").unwrap().1;
+        assert!(boot.contains("PACK_NOTE.take()") && boot.contains(r#"push_onboard_notice(&handle, "pack-apply","#));
+    }
+
+    #[test]
+    fn cx_cysr_w1_purge_binds_preview_and_destroy() {
+        let src = include_str!("main.rs");
+        let cmd = src.split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let preview = src.split_once("fn dept_purge_preview_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(preview.contains("purge_identity(") && preview.contains(r#""gen": gen"#));
+        assert!(cmd.contains("expect_name") && cmd.contains("purge_identity("));
+        assert!(cmd.contains(r#"cmd.env("CYS_DEPT_NAME_ONLY", "1")"#));
+    }
+
+    #[test]
+    fn cx_cysr_w1_purge_pipe_identity() {
+        let pipe = r"\\.\pipe\cys-dept-DEPT-2";
+        let mut reg = json!({"depts":{
+            "dept-2":{"socket":pipe.to_lowercase(),"gen":"A"},
+            "dept-3":{"socket":r"\\.\pipe\cys-dept-dept-3","mission_key":"DEPT-2","gen":"B"}
+        }});
+        let fallback = ("DEPT-2".to_owned(), None);
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), ("dept-2".to_owned(), Some("A".to_owned())));
+        assert_eq!(purge_identity(pipe, None).unwrap(), fallback);
+        reg["depts"]["dept-2"]["socket"] = json!("/tmp/cys-dept-dept-2/cys.sock");
+        assert_eq!(purge_identity("/tmp/cys-dept-dept-2/cys.sock", Some(&reg)).unwrap(), ("dept-2".to_owned(), Some("A".to_owned())));
+        assert_eq!(purge_identity("/tmp/cys-dept-DEPT-2/cys.sock", Some(&reg)).unwrap(), fallback);
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
+        reg["depts"]["../dept-3"] = json!({"socket":pipe});
+        assert_eq!(purge_identity(pipe, Some(&reg)).unwrap(), fallback);
+    }
+
+    /// 번호가 다시 쓰이면 탭 이름은 앞 부서의 것이다 — 미리보기는 세대와 **같은 읽기**에서 지금 등록된 표시 이름을 함께 준다.
+    #[test]
+    fn purge_preview_carries_the_registered_display_name() {
+        let reg = json!({"depts":{"dept-2":{"display_name":" 행정부 ","gen":"B"},"dept-3":{"display_name":" "},"dept-4":{"display_name":7},"dept-5":{}}});
+        assert_eq!(purge_display_name("dept-2", Some(&reg)).as_deref(), Some("행정부"));
+        for none in ["dept-3", "dept-4", "dept-5", "dept-9"] {
+            assert_eq!(purge_display_name(none, Some(&reg)), None, "{none}");
+        }
+        assert_eq!(purge_display_name("dept-2", None), None);
+        assert_eq!(purge_display_name("dept-2", Some(&json!([]))), None);
+        let preview = include_str!("main.rs").split_once("fn dept_purge_preview_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(preview.matches("list_depts()").count(), 1, "세대와 이름은 한 번 읽은 목록에서");
+        // 울타리가 견주는 글 — 파이썬 쪽 시험(test_dept_b11_lock F4)과 같은 값.
+        assert_eq!(dept_seen_token("g-new", " 행정부 "), "g-new.ed9689eca095ebb680");
+        assert_eq!(dept_seen_token("", ""), ".");
+        let purge = include_str!("main.rs").split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(purge.split_once("cmd.output()").unwrap().0.contains(r#"cmd.env("CYS_DEPT_EXPECT_SEEN", dept_seen_token(gen, shown))"#));
+        assert!(preview.contains("purge_display_name(&name, reg.as_ref().ok())") && preview.contains(r#""display_name": display_name"#));
+    }
+
+    #[test]
+    fn cx_cysr_q2_purge_passes_tab_generation() {
+        let body = include_str!("main.rs").split_once("async fn purge_dept_daemon_by_socket(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let before = body.split_once("cmd.output()").unwrap().0;
+        assert!(before.contains("expect_gen: Option<String>"));
+        assert!(before.contains(r#"cmd.arg("--expect-gen").arg(gen)"#));
+        assert!(before.contains(r#"cmd.env("CYS_DEPT_EXPECT_ABSENT", "1")"#));
+    }
+
+    #[test]
+    fn cx_cysr_q2_one_dept_restore_at_a_time() {
+        let body = include_str!("main.rs").split_once("async fn run_sidecar_restore_judged(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(body.find("let _turn = dept_restore_turn(").unwrap() < body.find("run_sidecar_restore_report(").unwrap());
+        tauri::async_runtime::block_on(async {
+            let short = std::time::Duration::from_millis(30);
+            let (a, b) = (std::env::temp_dir().join("q2-a.sock"), std::env::temp_dir().join("q2-b.sock"));
+            let first = dept_restore_turn(Some(&a), short).await;
+            assert!(first.is_some());
+            assert!(dept_restore_turn(Some(&b), short).await.is_some(), "다른 부서는 기다리지 않는다");
+            assert!(dept_restore_turn(None, short).await.is_none(), "본부는 차례가 없다");
+            assert!(dept_restore_turn(Some(&a), short).await.is_none(), "상한을 넘으면 놓아준다");
+            drop(first);
+            assert!(dept_restore_turn(Some(&a), short).await.is_some(), "앞의 것이 끝나면 다음 차례");
+            let pipe = std::path::Path::new(r"\\.\pipe\cys-dept-DEPT-2");
+            let alias = std::path::Path::new(r"\\.\PIPE\cys-dept-dept-2");
+            let held = dept_restore_turn(Some(pipe), short).await.unwrap();
+            assert!(dept_restore_turn(Some(alias), short).await.is_none());
+            drop(held);
+            assert!(dept_restore_turn(Some(alias), short).await.is_some());
+            let _unix = dept_restore_turn(Some(&a), short).await.unwrap();
+            assert!(dept_restore_turn(Some(&a.with_file_name("Q2-A.sock")), short).await.is_some());
+        });
+    }
+
+    #[test]
+    fn cx_cysr_q2_marked_skip_keeps_refused_launch() {
+        let sum = |n| Some(RestoreSummary { journal_refused: n, ..Default::default() });
+        let first = parse_restore_unknown_refusals("· worker: 기동 입력 거절 surface:7");
+        let marked = parse_restore_unknown_refusals("· worker: 겹치는 복원 경로가 방금 이 좌석(surface:7)을 복원했다 — 건너뜀(주입 0)");
+        let live = parse_restore_unknown_refusals("· worker: 이미 가동 중 — 건너뜀");
+        let judge = |second: RestoreUnknowns| restore_judge_two((false, sum(1), first.clone()), (true, sum(0), second), None, None, &|_| None);
+        let (ok, s) = judge(marked);
+        assert!(!ok && s.unwrap().journal_refused == 1, "Return 이 거절된 창을 돌아왔다고 했다");
+        assert!(judge(live).0, "다른 길이 정말 살린 자리는 알리지 않는다");
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_dept_restore_waits_before_both_sidecars() {
+        let src = include_str!("main.rs");
+        for (entry, start, report, leave) in [
+            ("fn spawn_org_restore(", "if action == DeptRestoreAction::SidecarRestore {", "pending += 1;", "continue;"),
+            ("async fn rotate_dept_daemon(", "identify_rotated_dept(&sock,", "dept_relaunch_unconfirmed_note(", "return Ok(info);"),
+        ] {
+            let body = src.split_once(entry).unwrap().1.split_once("\n}\n").unwrap().0;
+            let before = body.split_once(start).unwrap().1.split_once("run_sidecar_restore_judged(Some(sock.clone()))").unwrap().0;
+            let live = before.split("else if launch_dept_daemon(").next().unwrap();
+            let timeout = live.split_once("if !wait_auto_restore_settled_on(sock.clone()).await {").expect(entry).1;
+            let timeout = timeout.split_once(leave).expect(entry).0;
+            assert!(timeout.contains(report), "{entry}");
+            if leave == "continue;" {
+                assert!(timeout.contains("followup.push(") && timeout.contains("restore-progress"));
+            } else {
+                assert!(timeout.contains(r#"info["restore_ok"] = json!(false)"#));
+            }
+        }
+    }
+
+    #[test]
+    fn cx_cysr_o2_identify_only_after_rotation() {
+        let body = include_str!("main.rs").split_once("async fn rotate_dept_daemon(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let (before, after) = body.split_once("run_dept_tool(\"rotate\", vec![name.clone()]).await?").unwrap();
+        assert!(!before.contains("timeout("));
+        assert!(after.contains("identify_rotated_dept(&sock, ROTATED_ANSWER_DEADLINE).await?"));
+        assert!(!after.contains("rpc_on(&sock, \"system.identify\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_o2_hung_rotated_dept_drops_connection() {
+        tauri::async_runtime::block_on(async {
+            let rig = RigDaemon::start("o2", RigMode::Hung);
+            let cell = conn_cell(&rig.sock);
+            *cell.lock().await = Some(BufReader::new(connect_to(&rig.sock).await.unwrap()));
+            let err = must_end("rotation", identify_rotated_dept(&rig.sock, DAEMON_ANSWER_DEADLINE)).await.unwrap_err();
+            assert!(err.contains("응답"), "{err}");
+            assert!(cell.try_lock().unwrap().is_none());
+            must_end("EOF", async {
+                while rig.client_closed.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await;
+            let good = RigDaemon::start("o2-ok", RigMode::Responsive { pid: Some(42), live: 0 });
+            let info = identify_rotated_dept(&good.sock, DAEMON_ANSWER_DEADLINE).await.unwrap();
+            assert_eq!(info["caller"], "ui");
+            assert_eq!(info["daemon_pid"], 42);
+        });
+    }
+
     // ── TICKET=v115r5-t1 ↻ 결과 알림 참말화 ──
     /// T1①: 부서 교대 경로가 본부와 **같은** 판정 층을 거친다(사이드카 종료 코드 단독 판정 금지 · 복제 금지).
     #[test]
@@ -10517,7 +11270,7 @@ mod tests {
         assert!(body.contains("restore_note(&place, summary)"), "부서 실패 사정 문안이 없다");
         assert!(!prod.contains("async fn run_sidecar_restore(socket"), "종료 코드 단독 판정 함수가 남았다");
         assert_eq!(prod.matches("tokio::time::sleep(RESTORE_RETRY_WAIT)").count(), 1, "재실측 규칙이 두 벌이다");
-        assert!(restore_note("행정부", Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, remeasure_failed: false }))
+        assert!(restore_note("행정부", Some(RestoreSummary { ok: 0, fail: 1, gated: 0, live: 0, unknown: 0, journal_refused: 0, outcome_unknown: 0, saved_unreadable: false, remeasure_failed: false }))
             .starts_with("행정부 자리 1곳을 세우지 못했습니다"));
     }
 
@@ -11944,6 +12697,41 @@ exit 0
         assert!(ui_src.contains(&want), "프런트 거부 머리 문구가 백엔드와 다르다 — 기대: {want}");
     }
 
+    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 붙잡힘 사건 → hang-watch 와 같은 kind·문구 · 풀림 → 걷기 · 그 밖 무시 · 깃발 끔 = 무시.
+    #[test]
+    fn schedule_hold_event_maps_to_the_hang_watch_notice() {
+        let held = json!({"type": "event", "name": "schedule.held", "payload": {"secs": 75}});
+        let msg = schedule_hold_notice(&held, true).expect("붙잡힘 사건").expect("띄울 문구");
+        assert_eq!(msg, hangwatch::message(hangwatch::Site { id: "running", after: std::time::Duration::from_secs(75) }), "hang-watch 와 같은 문구");
+        assert!(msg.contains("75초째"));
+        assert_eq!(schedule_hold_notice(&json!({"name": "schedule.released", "payload": {}}), true), Some(None), "풀림 = 걷기");
+        assert_eq!(schedule_hold_notice(&json!({"name": "schedule.skipped", "payload": {}}), true), None);
+        assert_eq!(schedule_hold_notice(&held, false), None, "CYS_HANG_WATCH=0 = 종전");
+        // 배선: 사건 전달 고리에서 같은 kind 로 띄우고 같은 걷기를 부른다.
+        let src = include_str!("main.rs");
+        let fwd = &src[src.find("fn spawn_event_forwarder(").expect("forwarder")..];
+        let fwd = &fwd[..fwd.find("\n}\n").expect("끝")];
+        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, HANG_WATCH_KIND, msg)",
+                       "let mut held = HELD_SOURCES.lock()", "hold_sources_update(&mut held, &source_socket, false)", "clear_hang_watch_notice_now(&app)"] {
+            assert!(fwd.contains(needle), "사건 전달 고리에 {needle} 없음");
+        }
+        // 데몬마다 따로: B 의 released 는 A 가 붙잡혀 있는 동안 안 걷는다 · 마지막이 풀리면 걷는다 · held 를 낸 적 없는 소켓은 아무것도 안 걷는다.
+        let mut set = std::collections::BTreeSet::new();
+        assert!(!hold_sources_update(&mut set, "/s/hq", true));
+        assert!(!hold_sources_update(&mut set, "/s/dept", true));
+        assert!(!hold_sources_update(&mut set, "/s/dept", false), "다른 데몬이 아직 붙잡혀 있는데 걷었다");
+        assert!(!hold_sources_update(&mut set, "/s/new", false), "held 를 낸 적 없는 소켓이 걷었다");
+        assert!(hold_sources_update(&mut set, "/s/hq", false), "마지막이 풀렸는데 안 걷었다");
+        assert!(!hold_sources_update(&mut set, "/s/hq", false), "두 번 걷음");
+        // 죽은 데몬의 소켓을 빼는 자리 · 부팅 감시의 걷기는 데몬 붙잡힘이 남아 있으면 안 걷는다.
+        assert_eq!(fwd.matches("hold_sources_update(&mut held, &source_socket, false)").count(), 2, "released 와 죽은 소켓 정리 두 자리");
+        let dead = &fwd[fwd.find("if fails >= 30 {").unwrap()..];
+        assert!(dead.find("hold_sources_update(").unwrap() < dead.find("set.lock().unwrap().remove(&socket)").unwrap(), "전달기 자리를 내놓기 전에 붙잡힘을 정리해야 한다");
+        let clr = &src[src.find("fn clear_hang_watch_notice(app: &AppHandle)").unwrap()..];
+        let clr = &clr[..clr.find("\n}\n").unwrap()];
+        assert!(clr.contains("held.is_empty()"), "부팅 감시 걷기가 데몬 붙잡힘을 안 본다");
+    }
+
     #[test]
     fn needs_gui_onboard_only_skips_on_exact_version_match() {
         let (yes, no) = (&HookPresence::Installed, &HookPresence::Missing);
@@ -12706,6 +13494,22 @@ exit 0
         assert_eq!(decide_pending_update(false, Some("0.12.51"), "0.12.51", true), Skip, "동일 버전=Skip(prior_state 무관)");
     }
 
+    #[test]
+    fn pending_pack_runs_only_without_onboard_init_success() {
+        for (init_ok, result, count, ok) in [(true, false, 0, true), (false, true, 1, true), (false, false, 1, false)] {
+            let mut calls = 0;
+            let pack_ok = apply_pending_pack(init_ok, || { calls += 1; result });
+            assert_eq!((calls, pack_ok), (count, ok));
+        }
+        let setup = wu_seg(".setup(|app| {");
+        assert!(wu_seg("fn maybe_windows_onboard()").contains("(init_ok, init_ok && reg_ok)"));
+        assert!(setup.contains("let (init_ok, onboarded) = if needs_onboard {"));
+        assert!(setup.contains("let init_ok = onboarded;")); // 맥은 팩만 등록
+        assert!(setup.contains("maybe_apply_pending_update(&handle, boot_hold, init_ok);"));
+        assert!(wu_seg("async fn rotate_daemon(").contains("maybe_apply_pending_update(&app2, hold, false)"));
+        assert!(wu_seg("fn maybe_apply_pending_update(").contains("apply_pending_pack(init_ok, || {"));
+    }
+
     /// ★v116-app-firstrun 진리표 — 판정 입력 = 판정 시점에 디스크에 있는 사실 전부.
     /// `pack` 열(= `~/.cys/pack/.pack-version`)은 종전 증거다: 새 설치에서도 판정 전에 반드시 생긴다
     /// (설치기 [8/10] init-pack · cysd 첫 부팅 스윕 · GUI 온보딩 init-pack). 새 판정은 이 열을 읽지 않는다.
@@ -12832,9 +13636,9 @@ exit 0
         let rotate = body_at("async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool)");
         let hold = rotate.find("let hold = hold_auto_restore();").expect("rotate_daemon 표식");
         assert!(hold < rotate.find("stop_running_daemon().await;").unwrap(), "옛 데몬 정지 앞");
-        assert!(rotate.contains("maybe_apply_pending_update(&app2, hold)"), "표식은 팩 반영이 푼다");
+        assert!(rotate.contains("maybe_apply_pending_update(&app2, hold, false)"), "표식은 팩 반영이 푼다");
         assert!(body_at("fn hold_auto_restore()").contains("if cfg!(windows) {"), "맥 갈래 무변경");
-        let apply = body_at("fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>) {");
+        let apply = body_at("fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::RestoreHold>, init_ok: bool) {");
         assert!(apply.contains("drop(hold);\n    spawn_org_restore(app.clone());"), "표식을 먼저 풀고 데몬 복원 뒤에 돈다");
         let org = body_at("fn spawn_org_restore(app: AppHandle) {");
         assert!(org.contains("let hq_pending = !wait_auto_restore_settled().await;"), "사이드카는 데몬 복원 뒤");
@@ -12857,7 +13661,7 @@ exit 0
         let marker_write = setup
             .find(r#"std::fs::write(gui_onboarded_path(), env!("CARGO_PKG_VERSION"))"#)
             .expect("온보딩 마커 쓰기");
-        let apply_call = setup.find("maybe_apply_pending_update(&handle, boot_hold);").expect("복원 판정 호출");
+        let apply_call = setup.find("maybe_apply_pending_update(&handle, boot_hold, init_ok);").expect("복원 판정 호출");
         let boot_hold = setup.find("let boot_hold = if pending_update_plan() == PendingUpdatePlan::Apply { hold_auto_restore() } else { None };").expect("팩 반영 기동 표식");
         assert!(boot_hold < setup.find("let mut result = boot_first_daemon_step(").unwrap(), "첫 데몬 기동 앞");
         assert!(snap < first_await, "스냅숏은 setup 의 어떤 대기보다도 먼저여야 한다");
@@ -13899,6 +14703,33 @@ exit 0
             {"provider": "claude", "account_id": "u-2", "label": "b", "profiles": [".claude-2"], "updated_at": null}
         ]});
         assert_eq!(merge_account_rows(&[two]).len(), 2);
+    }
+
+    /// ★1.1.24(TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-2-3 순서여야」) — 병합 결과 차례 = 데몬과 **같은 함수**
+    /// (`cys::account_order`). 종전 = 라벨 사전순이라 `user2@` < `user3@` < `user@`(숫자가 `@` 앞) = 2-3-1 이었다.
+    /// 본부·부서 응답이 각자 다른 차례(데몬 종전 UUID 차례 포함)로 와도 결과는 1-2-3 → 그 밖 provider.
+    #[test]
+    fn merge_rows_follow_the_human_account_order() {
+        let hq = json!({"accounts": [
+            {"provider": "claude", "account_id": "66e877cb", "label": "user@example.com", "profiles": [".claude"], "updated_at": 10.0},
+            {"provider": "claude", "account_id": "73de8b48", "label": "user3@example.com", "profiles": [".claude-acct3"], "updated_at": 10.0},
+            {"provider": "codex", "account_id": "default", "label": "OpenAI Codex", "profiles": [".codex"], "updated_at": null}
+        ]});
+        let dept = json!({"accounts": [
+            {"provider": "claude", "account_id": "d1599af5", "label": "user2@example.com", "profiles": [".claude-acct2"], "updated_at": 10.0},
+            {"provider": "claude", "account_id": "66e877cb", "label": "user@example.com", "profiles": [".cys/claude-default-dept-1"], "updated_at": 11.0}
+        ]});
+        for resps in [[hq.clone(), dept.clone()], [dept.clone(), hq.clone()]] {
+            let got: Vec<String> = merge_account_rows(&resps)
+                .iter()
+                .map(|r| format!("{}:{}", r["provider"].as_str().unwrap(), r["label"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                got,
+                ["claude:user@example.com", "claude:user2@example.com", "claude:user3@example.com", "codex:OpenAI Codex"],
+                "병합 결과가 사람이 읽는 차례(1-2-3)가 아니다"
+            );
+        }
     }
 
     // ── 0.14.43 계정 병합 가산 키(current_profiles · in_use · alias) 검체 ──────────────
@@ -15029,6 +15860,49 @@ __cys_probe_begin_d__\n/b/cysd\n__cys_probe_end_d__\n";
         std::env::remove_var("CYS_ALLOW_NONCANONICAL");
     }
 
+    #[test]
+    fn cx_cysr_fix_t1_integrity_pull_rechecks_off_ui_thread() {
+        let pull = wu_code(wu_seg("fn bundle_integrity("));
+        assert!(pull.contains("windows_runtime_integrity_guidance().await"));
+        let probe = wu_code(wu_seg("fn windows_runtime_integrity_guidance("));
+        assert!(probe.contains("confirmed_runtime_damage("));
+        assert!(probe.contains("tokio::time::sleep("));
+        let ms = probe.split_once("from_millis(").unwrap().1.split(')').next().unwrap().parse::<u64>().unwrap();
+        assert!((1..=1500).contains(&ms), "기동·리스너 등록 뒤 두 번 합쳐 3초 안");
+        assert!(!probe.contains("thread::sleep"));
+    }
+
+    #[test]
+    fn cx_cysr_fix_t1_integrity_only_reports_persistent_missing_files() {
+        let root = std::env::temp_dir().join(format!("cys-t1-runtime-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let scan = || cys::windows_runtime_missing_for(&root, "windows");
+        let no_wait = || async { panic!("결손이 없는데 재검을 기다렸다"); };
+        tauri::async_runtime::block_on(async {
+            assert_eq!(confirmed_runtime_damage(scan, no_wait()).await, None);
+            for rel in cys::BUNDLED_WINDOWS_RUNTIME_REL {
+                let p = root.join(rel.join("/"));
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b"ok").unwrap();
+            }
+            assert_eq!(confirmed_runtime_damage(scan, no_wait()).await, None);
+            let exe = root.join("cys.exe");
+            std::fs::remove_file(&exe).unwrap();
+            let place = || async { std::fs::write(&exe, b"new").unwrap() };
+            assert_eq!(confirmed_runtime_damage(scan, place()).await, None);
+            std::fs::remove_file(&exe).unwrap();
+            let next_file = async {
+                place().await;
+                std::fs::remove_file(root.join("cysd.exe")).unwrap();
+            };
+            assert_eq!(confirmed_runtime_damage(scan, next_file).await, None);
+            std::fs::remove_file(&exe).unwrap();
+            let notice = confirmed_runtime_damage(scan, place()).await;
+            assert_eq!(notice, cys::windows_runtime_damage_notice(&["cysd.exe".to_owned()]));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// ★ATOMIC-1 짝 회귀 핀(2026-08-01 실사고): 반쪽 번들 기동 점검이 **거짓 경보를 내지 않고**
     /// **진짜 결손은 이름으로 말하는지**를 커맨드 층위에서 고정한다.
     /// 실행 프로세스(test 하네스)는 번들 밖이라 `bundle_integrity()` 는 None 이어야 한다 —
@@ -15037,7 +15911,7 @@ __cys_probe_begin_d__\n/b/cysd\n__cys_probe_end_d__\n";
     #[test]
     fn bundle_integrity_is_silent_outside_a_bundle_and_names_defects_inside_one() {
         assert!(
-            bundle_integrity().is_none(),
+            tauri::async_runtime::block_on(bundle_integrity()).is_none(),
             "번들 밖 실행(개발 빌드·테스트 하네스)에서는 어떤 경보도 내면 안 된다"
         );
         // 번들 안 판정은 순수 함수 조합으로 검사한다(프로세스 exe 를 옮길 수는 없으므로).
@@ -18685,6 +19559,31 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
         let reply = &cys_rs[reply_at..];
         let r_op = reply.find("if operator {").expect("feed reply --operator 갈래");
         assert!(r_op < reply.find("params[\"operator_token\"]").unwrap() && reply.find("params[\"operator_token\"]").unwrap() < reply.find("request(\"feed.reply\"").unwrap(), "feed reply 의 토큰 싣기가 --operator 갈래 밖이다");
+    }
+    /// (TICKET=owner-asks-2-1223 · codex r1 5·6) 등록부를 못 읽음 ≠ 부서 없음 · 「꺼 둠」 의 근거 = 사람이 닫은 기록.
+    #[test]
+    fn feed_all_says_unread_registry_and_marks_only_recorded_closures() {
+        assert!(dept_sockets_of(Err("depts.json 판독 실패".into())).is_none(), "못 읽음을 부서 없음으로 접었다");
+        assert!(dept_sockets_of(Ok(json!({"depts": []}))).is_none(), "꼴이 틀린 등록부를 부서 없음으로 접었다");
+        assert_eq!(dept_sockets_of(Ok(json!({}))).map(|v| v.len()), Some(0));
+        assert_eq!(dept_sockets_of(Ok(json!({"depts": {}}))).map(|v| v.len()), Some(0));
+        let two = dept_sockets_of(Ok(json!({"depts": {"b": {"socket": "/x/b.sock", "display_name": "나"}, "a": {"socket": "/x/a.sock"}}}))).unwrap();
+        assert_eq!(two.iter().map(|x| (x.0.as_str(), x.2.as_deref())).collect::<Vec<_>>(), [("a", None), ("b", Some("나"))]);
+        let row = |dept: Value, ok: bool| json!({"dept": dept, "ok": ok});
+        let rows = || vec![row(Value::Null, false), row(json!("a"), false), row(json!("b"), false), row(json!("c"), true)];
+        let closed = |tombs: Option<&[String]>| {
+            let mut r = rows();
+            mark_closed_depts(&mut r, tombs);
+            r.iter().map(|x| x["closed"].as_bool().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(closed(Some(&["a".into(), "c".into()])), [false, true, false, false], "닫은 기록이 있고 답이 없는 부서만");
+        assert_eq!(closed(None), [false; 4], "닫음 기록을 못 읽었으면 근거 없음");
+        let src = include_str!("main.rs");
+        let body = &src[src.find("async fn feed_list_all(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for s in ["dept_sockets_of(list_depts())", "mark_closed_depts(&mut rows, tombs.as_deref())", "\"depts_read\": depts_read"] {
+            assert!(body.contains(s), "{s} 배선 소실");
+        }
     }
     /// ★S8 12.G — 휴지통 명령의 등재와 **토큰을 붙이는 명령의 목록**을 잠근다.
     ///

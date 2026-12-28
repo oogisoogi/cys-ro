@@ -73,6 +73,14 @@ SOFT_CHALLENGE_MARKERS: list[str] = [
 # Backward-compatible export (some callers import CHALLENGE_MARKERS).
 CHALLENGE_MARKERS: list[str] = HARD_CHALLENGE_MARKERS + SOFT_CHALLENGE_MARKERS
 
+# The bare word "captcha" also sits in the config script of ordinary pages
+# (MediaWiki ships `hcaptcha` on every article) and in comment-form widgets, so
+# on its own it does not decide once the page carries this much reading text
+# (chars, links/menus/forms/scripts not counted). Measured 2026-12-23: real
+# captcha pages 0 and 187; ordinary articles 12,679 to 102,086.
+CAPTCHA_WORD = "captcha"
+READING_TEXT_THRESHOLD = 2000
+
 # Minimum BODY BYTE size below which we suspect a stub / challenge page.
 SMALL_BODY_THRESHOLD = 3000
 
@@ -182,6 +190,25 @@ def _looks_complete_content_page(text: str, lowered: str) -> bool:
     return len(visible) >= 64
 
 
+_NOT_READING = re.compile(
+    r"(?is)<!--.*?(?:-->|\Z)"
+    r"|<(head|script|style|noscript|template|svg|nav|header|footer|form|select|button|a)\b[^<>]*>"
+    r".*?(?:</\1\s*>|\Z)"
+)
+
+
+def _has_reading_text(text: str, lowered: str) -> bool:
+    """True when a fully received page carries an article's worth of plain text.
+
+    Anything a captcha wall can also have (menus, links, footers, scripts, text
+    hidden in comments or <noscript>) is not counted, and an unclosed container
+    swallows the rest, so a doubtful page counts as having no text."""
+    if "</html>" not in lowered and "</body>" not in lowered:
+        return False
+    plain = re.sub(r"<[^<>]*>", " ", _NOT_READING.sub(" ", text))
+    return len(re.sub(r"\s+", " ", plain).strip()) >= READING_TEXT_THRESHOLD
+
+
 def _selector_hits(body: str, selectors: list[str]) -> Optional[list[str]]:
     """Return matched-selector list, or None if BS4 is unavailable."""
     if BeautifulSoup is None:
@@ -258,9 +285,14 @@ def validate(
                 return r
 
     # --- Layer 4: JSON awareness (before tiny-body heuristic) -------------
+    status_ok = 200 <= status < 300
     ctype = _content_type(resp)
     if _looks_like_json(text, ctype):
         j = _json_ok(text)
+        if j is not None and not status_ok:
+            r.verdict = Verdict.BLOCKED
+            r.reasons.append(f"status={status}")
+            return r
         if j is True:
             # A 2xx with non-empty parseable JSON is a successful API hit even
             # if tiny. CSS selectors don't apply to JSON, so WEAK_OK is the
@@ -302,9 +334,17 @@ def validate(
 
     # --- Layer 6: no positive proof — heuristics --------------------------
     soft = _soft_marker_hits(lowered)
+    if soft == [CAPTCHA_WORD] and status == 200 and _has_reading_text(text, lowered):
+        r.reasons.append("captcha_word_in_article")
+        soft = []
     if soft:
         r.verdict = Verdict.CHALLENGE
         r.reasons.extend(f"soft:{m}" for m in soft[:3])
+        return r
+
+    if not status_ok:
+        r.verdict = Verdict.BLOCKED
+        r.reasons.append(f"status={status}")
         return r
 
     if size < SMALL_BODY_THRESHOLD:

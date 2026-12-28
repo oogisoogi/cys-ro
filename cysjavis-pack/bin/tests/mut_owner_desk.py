@@ -64,7 +64,7 @@ MUTANTS = [
      '_TRAIL_ID = re.compile(r"\\(#(\\d+)\\)")'),
     ("발송 경로 중복 거절 제거", OW, '        if st == "sent" or (now - sending) < PHONE_SENDING_STALE:', "        if False:"),
     ("포기 뒤 늦은 성공 불인정", OW, 'PHONE_OPEN = ("pending", "unsent", "present"', 'PHONE_OPEN = ("pending", "present"'),
-    ("압축(compact)에도 턴 정산", OW, '    if hin.get("source") != "compact":\n        settle_turn', "    if True:\n        settle_turn"),
+    ("압축(compact)에도 턴 정산", OW, '    if hin.get("source") != "compact":\n        try:', "    if True:\n        try:"),
     ("폰 좌석 표지 무시", OW, 'if not cl or cl.get("by") == me or now - cl.get("at", 0) > PHONE_CLAIM_STALE:', "if True:"),
     ("폰 미발송 포기 없음", OW,
      'if n.get("phone") == "pending" and n.get("phone_reminders", 0) >= PHONE_REMINDERS \\\n'

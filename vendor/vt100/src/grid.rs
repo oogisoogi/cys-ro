@@ -213,6 +213,20 @@ impl Grid {
         self.scrollback_offset = rows.min(self.scrollback.len());
     }
 
+    /// cys 패치(1.1.24 · cysr-1124-win-resume · codex 1R MAJOR 1): 그리드 0행의 논리 줄이 스크롤백 마지막 행에서 접혀 이어지는가.
+    /// Some(거짓) = 위가 없다(스크롤된 적 없음 · ED 3 으로 지운 뒤 새로 밀린 행 없음) 또는 위 행이 접힘 아님 · None = 알 수 없다
+    /// (보기 위치가 스크롤백에 있음 · 밀린 행을 FIFO·용량 0 으로 버림).
+    pub fn line_continues_from_scrollback(&self) -> Option<bool> {
+        if self.scrollback_offset != 0 {
+            return None;
+        }
+        match self.scrollback.back() {
+            Some(r) => Some(r.wrapped()),
+            None if self.scrolled_rows <= self.scrollback_cleared_at => Some(false),
+            None => None,
+        }
+    }
+
     /// cys 패치(1.1.16 · cysr-1116-s2): (격자 세대, 스크롤백으로 밀려난 물리 행 누적 수).
     pub fn scroll_cursor(&self) -> (u64, u64) {
         (self.scroll_epoch, self.scrolled_rows)

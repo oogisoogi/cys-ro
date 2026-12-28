@@ -255,6 +255,44 @@ fn inject_mark_still_blocks_overlap_without_a_lease() {
     });
 }
 
+/// ★(codex 1R MAJOR 3) 복원 1회 표식은 **잡은 회차만** 푼다(소유 토큰) — 남이 잡은 표식(다른 복원 프로세스·옛 판의 빈 표식)은 지우지 않는다.
+#[test]
+fn m3_mark_release_only_removes_the_mark_this_process_took() {
+    with_tmp_state(|_| {
+        let path = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(73));
+        assert!(restore_inject_claim(73));
+        restore_inject_mark_release(73);
+        assert!(!path.exists(), "잡은 표식을 풀지 못했다");
+        assert!(restore_inject_claim(73), "푼 뒤 다음 회차가 다시 잡는다");
+        // 남(다른 프로세스)이 같은 자리에 새 표식을 썼다 → 내 해제가 그것을 지우면 안 된다
+        std::fs::write(&path, b"other-proc-token").unwrap();
+        restore_inject_mark_release(73);
+        assert!(path.exists(), "남이 잡은 표식을 지웠다");
+        // 이 프로세스가 잡은 적 없는 좌석 = 지우지 않음(옛 판 빈 표식)
+        let p74 = cys::daemon_state_dir(&cys::socket_path()).join(cys::restore_mark::mark_rel_path(74));
+        std::fs::write(&p74, b"").unwrap();
+        restore_inject_mark_release(74);
+        assert!(p74.exists(), "잡은 적 없는 표식을 지웠다");
+    });
+}
+
+/// ★(codex 1R MAJOR 3) 배선: 좌석 안 재연결의 **기동 글 0** 확정 실패 갈래(준비 실패 · 기동 글 자체의 0바이트 거절)는 표식을 푼다 ·
+/// 결과 불명·기동 뒤 오류는 풀지 않는다.
+#[test]
+fn m3_in_seat_zero_launch_failures_release_the_mark() {
+    let src = include_str!("bin/cys.rs");
+    let cut = |i: usize| (0..=i.min(src.len())).rev().find(|&j| src.is_char_boundary(j)).unwrap_or(0);
+    let prep = src.find("좌석 내 재연결 준비 실패({e})").expect("준비 실패 갈래");
+    let before = &src[cut(prep.saturating_sub(900))..prep];
+    assert!(before.contains("restore_inject_mark_release(sid);"), "준비 실패(기동 글 0)에서 표식을 풀지 않는다");
+    let refusal = src.find("Err(e) if is_journal_refusal(&e) => {\n                        refused += 1;").expect("거절 갈래");
+    let arm = &src[refusal..cut(refusal + 700)];
+    assert!(arm.contains("if is_launch_write_err(&e) {\n                            restore_inject_mark_release(sid);"),
+            "기동 글 자체의 0바이트 거절에서 표식을 풀지 않는다");
+    let unknown = src.find("Err(e) if is_write_outcome_unknown(&e) => {\n                        unknown += 1;").expect("불명 갈래");
+    assert!(!src[unknown..cut(unknown + 600)].contains("restore_inject_mark_release"), "결과 불명에서 표식을 풀었다");
+}
+
 /// 응답을 고를 수 있는 가짜 데몬 위에서 `f` — HOME·소켓 = 임시 폴더(라이브 무접촉).
 fn with_fake_daemon<T>(answer: impl Fn(&str) -> Value + Send + 'static, f: impl FnOnce(&std::path::Path) -> T) -> T {
     use std::io::{BufRead, BufReader, Write};
@@ -412,7 +450,7 @@ fn stale_argv_stays_evidence_even_if_recorded_as_writing_elsewhere() {
             let id = cys::process_observation::identity(child.id()).unwrap();
             let store = lease_store().unwrap();
             let l = Lease { v: sl::LEASE_VERSION, id: "sess-m4-b".into(), fence: 1, token: "t".into(), state: State::Held,
-                writer: Some(sl::holder_of(&id)), restorer: None, surface_id: Some(3), daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false };
+                writer: Some(sl::holder_of(&id)), restorer: None, surface_id: Some(3), daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of("sess-m4-b"), serde_json::to_string(&l).unwrap()).unwrap();
             assert!(matches!(w.evidence("sess-m4-a"), Evidence::Seen(_)), "다른 대화 작성자 기록으로 argv 증거를 지웠다(작성자 둘의 창)");
             let _ = child.kill();
@@ -465,7 +503,7 @@ fn old_claim_tie_holds_over_an_existing_lease_and_claim_errors_are_undecided() {
             let store = lease_store().unwrap();
             let dead = cys::session_lease::Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 };
             let l = cys::session_lease::Lease { v: cys::session_lease::LEASE_VERSION, id: id.into(), fence: 3, token: "t".into(),
-                state: cys::session_lease::State::Held, writer: Some(dead), restorer: None, surface_id: None, daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false };
+                state: cys::session_lease::State::Held, writer: Some(dead), restorer: None, surface_id: None, daemon_gen: None, cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of(id), serde_json::to_string(&l).unwrap()).unwrap();
             std::fs::write(claims.join(restore_claim_file_name(id)), format!("123-456-0 {} 9-1.5\n", restore_now_secs())).unwrap();
             assert!(matches!(lease_gate("w", Some(id), None, None, Some(&claims)), LeaseGate::Refuse { rc: EXIT_SESSION_WRITER_LIVE, .. }),
@@ -556,7 +594,7 @@ fn crashed_restorer_launching_lease_is_not_released_by_an_empty_looking_seat() {
         |_| {
             let store = lease_store().unwrap();
             let l = Lease { v: sl::LEASE_VERSION, id: "sess-crash".into(), fence: 1, token: "t".into(), state: State::Launching, writer: None,
-                restorer: Some(Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 }), surface_id: Some(61), daemon_gen: Some("77-1.5".into()), cfg: None, at: 1, launch_sent: false, contested: false };
+                restorer: Some(Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 }), surface_id: Some(61), daemon_gen: Some("77-1.5".into()), cfg: None, at: 1, launch_sent: false, contested: false, launch_sent_at: None, via_restore: None };
             std::fs::write(store.file_of("sess-crash"), serde_json::to_string(&l).unwrap()).unwrap();
             match lease_gate("w", Some("sess-crash"), None, None, None) {
                 LeaseGate::Refuse { rc, line } => {

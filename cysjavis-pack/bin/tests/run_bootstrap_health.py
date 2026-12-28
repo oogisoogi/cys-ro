@@ -1127,6 +1127,70 @@ def h_asset_1():
     return " · ".join(notes)
 
 
+@specimen("H-BRANCH-1", "W0",
+          "가지 빠짐 방지 — 로컬 가지가 더한 줄이 이 나무에 문턱만큼 없는데 판정표(docs/BRANCH-LEDGER.md)에 줄이 없으면 적색"
+          " · 머리가 바뀐 판정·까닭 없는 판정 = 적색 · 판 후보에서는 「진행 중」 도 적색 · 가지 없는 기계는 「건너뜀」(초록 아님)",
+          ["cysr-1124-close-1222", "판 누락(검증 끝난 가지가 48일 동안 어느 판에도 안 실림)", "CI-only-게이트"])
+def h_branch_1():
+    """검증까지 끝난 가지 하나(새 파일 없이 고치기만 한 가지)가 판 번호가 밀리는 사이 범위표 어느 칸에도 오르지 못한 채 여러 판이 나갔다
+    (12-22 실측). 「통합 때 전수 대조」 라는 글은 아무도 돌리지 않았다 — 그래서 기계가 센다.
+
+      ⓐ 산 판정 — 이 저장소의 로컬 가지 전부로 `scripts/branch_ledger_check.py` rc 0(본부 = 「초록」 · CI = 「건너뜀」).
+         판 후보(판 번호에 태그가 아직 없음)면 검사기가 스스로 엄격 모드로 잰다 · 태그 직전 최종 관문 = scripts/pre-tag-ci-check.py.
+      ⓑ 양성 대조 — 임시 저장소에서 고치기만 한 빠진 가지 하나를 두면 rc 1 이고 그 이름이 나온다(뭉쳐 실린 가지는 이름이 안 나온다).
+      ⓒ 측정 불능 대조 — 가지가 하나뿐인 저장소에서 「건너뜀」 이라 말하고 「초록」 이라 말하지 않는다."""
+    chk = os.path.join(REPO_DIR, "scripts", "branch_ledger_check.py")
+    if not os.path.isfile(chk):
+        if _is_git_checkout():
+            raise Fail("레포 체크아웃인데 가지 판정표 검사기가 없다: %s" % chk)
+        raise Skip("레포 체크아웃이 아니다(배포 팩 실행) — 가지 판정표 검사기 부재")
+    if not _is_git_checkout():
+        raise Skip("git 체크아웃이 아니다 — 잴 가지가 없다")
+    notes = []
+    r = _run([sys.executable, chk], timeout=900)
+    need(r.returncode == 0, "ⓐ 산 판정 적색(exit=%d)\n%s%s" % (r.returncode, r.stdout[-3500:], r.stderr[-800:]))
+    notes.append("ⓐ " + (r.stdout.strip().splitlines() or [""])[-1][:200])
+    tmp = tempfile.mkdtemp(prefix="cys-branch-ledger-")
+    try:
+        repo = os.path.join(tmp, "r")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+
+        def g(*args):
+            p = _run(["git", "-C", repo] + list(args), env=env, timeout=60)
+            need(p.returncode == 0, "대조 저장소 준비 실패(git %s): %s" % (" ".join(args), (p.stdout + p.stderr)[-300:]))
+
+        def lines(tag, n):
+            return "".join("let %s_%02d = compute_%s(%d, 0);\n" % (tag, i, tag, i) for i in range(n))
+        _w(os.path.join(repo, "src", "a.rs"), lines("alpha", 40), 0o644)
+        _w(os.path.join(repo, "docs", "BRANCH-LEDGER.md"),
+           "<!-- branch-ledger:begin -->\n| 가지 | 머리 | 판정 | 까닭 |\n|---|---|---|---|\n<!-- branch-ledger:end -->\n", 0o644)
+        g("init", "-q", "-b", "main")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+        r = _run([sys.executable, chk, "--repo", repo], timeout=120)
+        need(r.returncode == 0 and "건너뜀" in r.stdout and "초록" not in r.stdout,
+             "ⓒ 가지 하나뿐인 저장소 판정이 계약과 다르다(exit=%d): %s" % (r.returncode, r.stdout[-400:]))
+        notes.append("ⓒ 건너뜀 표시 OK")
+        for i in range(10):
+            g("branch", "old/%d" % i)
+        for name, tag in (("fix/zz-lost-edit", "lost"), ("feat/zz-shipped", "ship")):
+            g("checkout", "-q", "-b", name, "main")
+            _w(os.path.join(repo, "src", "a.rs"), lines("alpha", 25) + lines(tag, 15), 0o644)   # 새 파일 없이 고치기만
+            g("commit", "-qam", name)
+            g("checkout", "-q", "main")
+        g("merge", "-q", "--squash", "feat/zz-shipped")
+        g("commit", "-qm", "squash")
+        r = _run([sys.executable, chk, "--repo", repo], timeout=120)
+        need(r.returncode == 1 and "fix/zz-lost-edit" in r.stdout and "feat/zz-shipped" not in r.stdout,
+             "ⓑ 고치기만 한 빠진 가지를 못 잡았거나 실린 가지를 빠졌다고 했다(exit=%d): %s" % (r.returncode, r.stdout[-600:]))
+        notes.append("ⓑ 고치기만 한 빠진 가지 적발 OK")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return " · ".join(notes)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 0. 베이스라인 (결정론 회귀 — 재감사 부채 V3)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3453,7 +3517,7 @@ def h_conc_3():
     need('settings_path + ".tmp"' not in code, "고정 .tmp 재구현이 남아 있다(교차 파손 경로)")
     need("def _settings_rmw(" in code, "settings RMW 단일 소유자가 없다")
     for fn in ("_register_hook", "_register_statusline", "_register_event_hook",
-               "_register_appbuild_hook"):
+               "_register_appbuild_hook", "c32_seat_register"):
         i = code.find("def %s(" % fn)
         need(i > 0, "%s 를 못 찾았다" % fn)
         body = code[i:code.find("\n    def ", i + 10)]
@@ -3612,9 +3676,16 @@ def h_conc_3():
     # ★유일 tmp — pid 고정 이름이 되돌아오면 같은 프로세스 두 writer 가 같은 inode 를 공유한다.
     #   ★검사 범위를 **함수 본문**으로 좁힌다: 파일 전체로 보면 재현 프로브(음성 대조군)가 구
     #   규칙 문자열을 일부러 갖고 있어 영구 적색이 된다(대조군을 결함으로 오판하는 자충수).
-    wi = pk.find("pub fn write_atomic_mode(")
-    need(wi > 0, "Rust 원자 쓰기 소유자(write_atomic_mode)를 못 찾았다")
-    wbody = pk[wi:pk.find("\n}\n", wi)]
+    #   ★1.1.27: 본체가 `write_atomic_flush`(기다림을 고르는 갈래)로 옮겨졌다 → 이름 생성기는 **본체**에서 보고, 공개 입구가
+    #   그 본체를 부르는 한 줄뿐인지도 함께 핀한다(감싸개가 딴 데를 부르면 본체 핀은 헛것이다). 주석 줄은 뺀다.
+    def _fn_code(name):
+        heads = list(re.finditer(r"^(?:pub )?fn %s\([^{]*\{\n" % name, pk, re.M))
+        need(len(heads) == 1, "Rust 원자 쓰기 소유자(%s)의 정의가 %d개다(1개여야 한다)" % (name, len(heads)))
+        at = heads[0].end()
+        return "\n".join(l for l in pk[at:pk.find("\n}\n", at)].splitlines() if not l.strip().startswith("//"))
+    need(_fn_code("write_atomic_mode").strip() == "write_atomic_flush(path, bytes, mode, Flush::Full)",
+         "write_atomic_mode 가 본체(write_atomic_flush)를 끝까지 내려쓰기로 부르는 한 줄이 아니다 — 유일 tmp 핀이 헛것이 된다")
+    wbody = _fn_code("write_atomic_flush")
     need('.tmp.{}", std::process::id()' not in wbody,
          "pid 고정 tmp 이름이 되돌아왔다 — 같은 프로세스 두 writer 가 같은 inode 를 공유한다")
     need("crate::tmp_path_for(" in wbody,
@@ -4819,6 +4890,22 @@ print(json.dumps({"supported": m.GRACEFUL_KILL_SUPPORTED,
     return "nt=무효선언+/F직행 · posix=TERM→KILL 보존 · 사유 명시 · 분기 배선 · 계측검증=%s" % calib
 
 
+def _wh_job_level_if(job):
+    """windows-health 잡 수준 `if:` 줄 가운데 허용되지 않은 것(목록 · 비면 통과).
+    허용 = 판정 묶음 잡(`needs:` 있음)의 `if: always()` 한 꼴뿐 — 앞 잡이 어떻게 끝났든 판정이 반드시 도는 것이라
+    「돌지 않는 초록」 의 반대다(1.1.24 TICKET=cysr-1124-integ1-1217 · master#1ff2fffc 잡 나누기 · win-health-verdict).
+    그 밖의 잡 수준 조건(needs 없는 always() 포함)은 종전처럼 금지."""
+    bad = []
+    heads = list(re.finditer(r"^  ([A-Za-z0-9_-]+):\s*$", job, re.M))
+    for i, h in enumerate(heads):
+        block = job[h.end():heads[i + 1].start() if i + 1 < len(heads) else len(job)]
+        has_needs = re.search(r"^\s{4}needs:", block, re.M) is not None
+        for m in re.finditer(r"^\s{4}if:(.*)$", block, re.M):
+            if not (has_needs and m.group(1).strip() == "always()"):
+                bad.append("%s: if:%s" % (h.group(1), m.group(1)))
+    return bad
+
+
 @specimen("H-WIN-11", "W4", "Windows CI 실기 재실행(부채 V4 해소) — 로컬은 잡 계약 검증", ["A6", "A8", "B13"])
 def h_win_11():
     """부채 V4: G18–G25 판정이 전부 macOS 스텁 목이라 **런타임 확증이 0회**였다. 스텁은 값싼
@@ -4842,7 +4929,12 @@ def h_win_11():
          "A8 락·A6 경로 실측 검체가 목록에 없다(§5 H-WIN-11 커버 결함)")
     # 잡이 조건부면 '돌지 않는 초록'이다 — 잡 수준 if 금지(ci-branch 레인 게이트와 동형 교리)
     job = text[text.index("jobs:"):]
-    need(not re.search(r"^\s{4}if:", job, re.M), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지")
+    need(not _wh_job_level_if(job), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지: %s" % _wh_job_level_if(job))
+    # 탐지기 생존: 판정 묶음 꼴(needs 있음 · always())만 허용되고, needs 없는 always()·다른 조건은 잡힌다.
+    need(_wh_job_level_if("jobs:\n  x:\n    if: always()\n    runs-on: w\n")
+         and _wh_job_level_if("jobs:\n  x:\n    needs: [a]\n    if: github.ref == 'x'\n")
+         and not _wh_job_level_if("jobs:\n  v:\n    needs: [a, b]\n    if: always()\n"),
+         "잡 수준 if 탐지기 고장(합성 표본)")
     need("--json" in text, "기계 판독 결과 미수집(회귀 시 결함 ID 역추적 불가)")
     if os.name != "nt":
         raise Skip("Windows 실기는 CI 잡(%s)에서 수행한다 — 이 기계(%s)에서는 잡 계약만 검증했다"
@@ -6868,6 +6960,7 @@ _U5_PACK_CREATIONFLAGS = {
     "javis_resource_gate.py":           1,
     "javis_role.py":                    1,
     "javis_rsi.py":                     1,
+    "javis_runtime_tidy.py":            1,   # 1.1.25(win-seal-1222) — 캡처 스폰 1곳은 `**NOWIN` 전개라 토큰이 없고 NOWIN 정의 1
     "javis_serena_probe.py":            1,
     "javis_snapshot.py":                1,
     "javis_task.py":                    1,
@@ -8686,11 +8779,16 @@ def h_auth_selfloop():
     #   no `*_tests.rs` file declared from production code (that would put a "test" file's calls
     #   into production unseen).
     cysd_dir = os.path.join(REPO_DIR, "src", "bin", "cysd")
-    sources = {f: _read(os.path.join(cysd_dir, f))
-               for f in sorted(os.listdir(cysd_dir)) if f.endswith(".rs")}
-    nested = sorted(os.path.relpath(os.path.join(r, f), cysd_dir) for r, _d, fs in os.walk(cysd_dir)
-                    if r != cysd_dir for f in fs if f.endswith(".rs"))
-    need(not nested, "src/bin/cysd 아래 하위 폴더의 Rust 파일은 이 스캔이 읽지 않는다(%s) — 스캔을 넓혀라" % nested)
+    # ★(1.1.24 통합 · TICKET=cysr-1124-integ2-1217) 하위 폴더까지 읽는다 — exec-hold 가 `schedule/overlap_red_tests.rs` 를 더해
+    #   종전 「하위 폴더는 이 스캔이 못 읽는다 — 스캔을 넓혀라」 가 붉어졌다. 키 = cysd 기준 상대 경로(최상위 파일은 종전과 같은 이름).
+    sources = {}
+    for r, _d, fs in os.walk(cysd_dir):
+        for f in sorted(fs):
+            if f.endswith(".rs"):
+                rel = os.path.relpath(os.path.join(r, f), cysd_dir).replace(os.sep, "/")
+                sources[rel] = _read(os.path.join(r, f))
+    nested = sorted(n for n in sources if "/" in n)
+    notes.append("cysd 스캔 = %d 파일(하위 폴더 %s)" % (len(sources), nested or "없음"))
 
     def _breaches(v):
         out = []
@@ -10424,7 +10522,8 @@ def _cysd_spawn_sites(sources):
     declared = []
     for name in sorted(f for f in sources if f.endswith("_tests.rs")):
         # `mod x_tests;`, or any production string naming the file: `include!("x_tests.rs")`, `#[path = "x_tests.rs"]`
-        rx = re.compile(r"\bmod\s+%s\s*[;{]|\"(?:[^\"\n]*[/\\\\])?%s\"" % (re.escape(name[:-3]), re.escape(name)))
+        base = name.rsplit("/", 1)[-1]   # 하위 폴더 파일(schedule/x_tests.rs)도 선언은 `mod x_tests;` 꼴
+        rx = re.compile(r"\bmod\s+%s\s*[;{]|\"(?:[^\"\n]*[/\\\\])?%s\"" % (re.escape(base[:-3]), re.escape(base)))
         declared += ["%s (in %s)" % (name, f) for f, text in sorted(decl_view.items()) if rx.search(text)]
     calls, wrapper = {}, {}
     for name, text in sorted(prod.items()):
@@ -11683,7 +11782,7 @@ def h_seed_capgate_1():
     bsrc = _read(os.path.join(BIN_DIR, "javis_bootstrap.py"))
     need("capgate-unresolved.json" in bsrc and "_cap_unresolved" in bsrc,
          "부트 fast path 가 미해소 표식을 읽지 않는다(지속화만 있고 소비가 없다)")
-    need("if _marker_fresh and not _cap_unresolved:" in bsrc,
+    need("if _marker_fresh and not _cap_unresolved and not _retry_pending:" in bsrc,   # 1124: 중간 멈춤 표시도 AND(능력 게이트 AND 는 그대로)
          "fast path 조건에 미해소 표식이 AND 로 들어가지 않았다")
     need('"--only", "C28.self-correction"' in bsrc,
          "재측정이 표적(C28)이 아니다 — 전량 preflight 재실행은 부트 지연·큐 적체를 만든다")
@@ -16863,7 +16962,12 @@ def h_ci_tag_1():
     # 잡이 여전히 무조건 실행인지(‘돌지 않는 초록’ 금지 교리 재확인 — 트리거만 넓히고
     # 잡에 if 를 다는 조합이면 결국 안 도는 것이다).
     job = text[text.index("jobs:"):]
-    need(not re.search(r"^\s{4}if:", job, re.M), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지")
+    need(not _wh_job_level_if(job), "잡 수준 `if:` 존재 — 조건부 Windows 검증 금지: %s" % _wh_job_level_if(job))
+    # 탐지기 생존: 판정 묶음 꼴(needs 있음 · always())만 허용되고, needs 없는 always()·다른 조건은 잡힌다.
+    need(_wh_job_level_if("jobs:\n  x:\n    if: always()\n    runs-on: w\n")
+         and _wh_job_level_if("jobs:\n  x:\n    needs: [a]\n    if: github.ref == 'x'\n")
+         and not _wh_job_level_if("jobs:\n  v:\n    needs: [a, b]\n    if: always()\n"),
+         "잡 수준 if 탐지기 고장(합성 표본)")
     # ★계측 타당성: 이 검체가 '없어도 초록' 이 아니라는 것을 합성 표본으로 보인다.
     #   (트리에 위반이 0건이므로 탐지기가 죽어 있어도 결과는 똑같이 초록이다 — 그래서 시험한다.)
     blind = []

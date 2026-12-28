@@ -39,7 +39,7 @@ async function questionSlide(pres, d) {
   tx(s, d.note, { x: 0.6, y: 4.4, w: 8.8, h: 0.4, size: 16, color: GRAY, font: FONT, name: "note" });
 }
 module.exports = { THEME, layouts, titleSlide, cardSlide, questionSlide,
-  meta: { id: "solemn-ink", no: 3, name: "엄숙한 보고 · 먹색+백",
+  meta: { id: "solemn-ink", no: 3, questionCap: 2, name: "엄숙한 보고 · 먹색+백",
     mood: ["엄숙한", "공식적", "보고", "당회", "절제된", "무게 있는", "행정", "회의", "단정", "격식"],
     palette: [["먹색", INK], ["회색(보조 글자)", GRAY], ["옅은 회(판)", PALE], ["진홍(한 곳만)", WINE], ["번호 회색", NUM]],
     fonts: { head: "Apple SD Gothic Neo Bold", body: "Apple SD Gothic Neo", license: "macOS 기본 탑재(Apple 시스템 글꼴 · 파일 재배포 불가)" },

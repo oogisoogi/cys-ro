@@ -66,6 +66,7 @@ assets/
 1. **인스턴스화**: 필요한 Level의 템플릿을 프로젝트의 대응 경로로 복사하고 `[FILL: ...]` 앵커를 채운다.
 2. **브릿지 개조**: `bootstrap/CLAUDE.md.template`를 프로젝트 `./CLAUDE.md`로 두고 `@import` 경로를 확인한다.
 3. **관제탑 AGENTS.md**: `bootstrap/AGENTS_MASTER_PROMPT.md`를 실행해 루트 `./AGENTS.md`(Context Map 라우팅)를 생성한다.
+   ⚠2·3의 `CLAUDE.md`·`AGENTS.md`가 이미 있으면 덮지 않는다 — 사본을 남기고 합친 안을 보여 준 뒤 승인받아 바꾼다.
 4. **서브에이전트 배치**: `agents/*.md`를 `/claude/agents/`(또는 프로젝트 에이전트 경로)로 복사한다.
 5. **시각 검증**: `design/*.template`를 `context/`로 두고 `design-reviewer`가 대조하게 한다.
 6. **ruler apply**: 규칙·헌법·설계 문서를 만들거나 고칠 때마다 실행한다(코드/env 변경만으론 불필요).

@@ -63,8 +63,8 @@
 
 # Rules for Agent (Tool Usage)
 
-1.  **Direct Execution:** "파일을 만들까요?"라고 묻지 말고 **즉시 생성(Generate)**하십시오.
-2.  **Overwrite Authority:** 기존 `AGENTS.md`가 있다면 이 베스트 프랙티스 구조로 **덮어쓰기(Overwrite)** 하십시오.
+1.  **Direct Execution:** 파일이 **없으면** "파일을 만들까요?"라고 묻지 말고 **즉시 생성(Generate)**하십시오.
+2.  **Existing Files:** 기존 `AGENTS.md`가 있다면 바로 덮지 마십시오. 같은 폴더에 사본(`AGENTS.md.bak-<날짜시각>`)을 남기고, 기존 내용을 살려 합친 안을 보여 준 뒤 **사용자 승인을 받고** 바꾸십시오.
 3.  **Markdown Only:** 생성되는 파일 내용은 유효한 Markdown 문법이어야 하며, 불필요한 설명 없이 코드 블록만 출력하십시오.
 
 ---

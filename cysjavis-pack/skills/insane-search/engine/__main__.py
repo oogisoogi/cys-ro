@@ -2,13 +2,13 @@
 """CLI entrypoint for the insane-search engine.
 
 Usage:
-    python3 -m engine URL [--selector CSS] [--device auto|desktop|mobile]
+    python3 engine URL [--selector CSS] [--device auto|desktop|mobile]
                           [--timeout N] [--max-attempts N] [--json] [--trace]
 
 Examples:
-    python3 -m engine "https://example.com/" --selector "h1"
-    python3 -m engine "https://example.com/" --json
-    python3 -m engine "https://example.com/" --device mobile --trace
+    python3 engine "https://example.com/" --selector "h1"
+    python3 engine "https://example.com/" --json
+    python3 engine "https://example.com/" --device mobile --trace
 
 Exit codes:
     0   strong_ok or weak_ok
@@ -19,13 +19,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 
-from . import fetch
+if __package__:
+    from . import fetch
+else:   # 폴더째 부름(python3 engine URL) — 윈 동봉 파이썬(._pth)은 현재 폴더를 경로에 넣지 않아 `-m engine` 이 안 켜진다
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from engine import fetch
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python3 -m engine",
+    p = argparse.ArgumentParser(prog="python3 engine",
                                 description="Generic WAF-profile fetch chain.")
     p.add_argument("url", help="URL to fetch.")
     p.add_argument("--selector", "-s", action="append", default=None,
@@ -108,6 +115,18 @@ def main(argv: list[str] | None = None) -> int:
         if result.must_invoke_playwright_mcp:
             print("   ➜ must_invoke_playwright_mcp = TRUE — drive MCP Playwright from the agent session.", file=sys.stderr)
         print("════════════════════════════════════════════════════════════════", file=sys.stderr)
+
+    # curl_cffi 가 없어 못 가져온 것이면 까닭과 설치 명령을 한 줄 말한다(stderr · 스스로 깔지 않는다).
+    # 명령은 cmd·PowerShell·bash 에서 모두 도는 겹따옴표 · 가상환경에서는 pip 가 --user 를 거절하므로 뺀다.
+    if (not result.ok and (result.dep_signals.get("curl_cffi") or {}).get("avail") == "absent"
+            and any(a.executor == "curl_cffi" for a in result.trace)):
+        user = "" if sys.prefix != sys.base_prefix else " --user"
+        # 엔진을 돌린 바로 그 파이썬에 깔아야 엔진이 본다 — PATH 의 python3 이 다른 파이썬이면 경로로 적는다.
+        py = "python3" if shutil.which("python3") == sys.executable else f'"{sys.executable}"'
+        cmd = f'{py} -m pip install{user} -U "curl_cffi>=0.15.0" beautifulsoup4 pyyaml'
+        print(f"[engine] curl_cffi 가 없어 가져오지 못했습니다. 사용자가 설치를 원하면: {cmd}", file=sys.stderr)
+        if os.name == "nt" and py != "python3":  # 따옴표로 시작하는 줄을 PowerShell 은 글자로만 읽는다
+            print(f"[engine] PowerShell 에서는: & {cmd}", file=sys.stderr)
 
     if args.json:
         payload = result.to_dict()

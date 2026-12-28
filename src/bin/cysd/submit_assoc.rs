@@ -32,6 +32,8 @@ pub const MAX_HELD_PER_SURFACE: usize = 16;
 pub enum CallerKey {
     Surface(u64),
     Claimed(u64),
+    /// ★1.1.25(F7) A claimed surface of another daemon that named its own socket (numbers repeat across daemons).
+    ClaimedOn { surface: u64, socket: String },
     Process { parent_pid: u32, parent_birth_us: u64 },
 }
 
@@ -49,6 +51,9 @@ pub struct HeldBody {
     pub text: String,
     /// The direct path's paste-fence decision made at admission (direct send bytes = fenced head).
     pub fenced: bool,
+    /// ★1.1.28(TICKET=cysr-flaky-1226 · H1) Its own Return already came and was refused for now, from a caller that hands that Return to the queue by
+    /// itself (`cys send-key Return`). Such a body is no longer "waiting": if a newer body of the same caller would supersede it, it goes to the queue.
+    pub returned: bool,
     /// Private residency only; not caller, binding or writer authority.
     retention: Arc<()>,
 }
@@ -67,7 +72,7 @@ impl HeldSubmitRetention {
 impl HeldBody {
     pub fn new(request_id: String, caller: CallerKey, generation: u64, received_at: Instant, text: String, fenced: bool) -> HeldBody {
         let deadline = received_at + Duration::from_millis(LEGACY_ASSOCIATION_WINDOW_MS);
-        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, retention: Arc::new(()) }
+        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, returned: false, retention: Arc::new(()) }
     }
 }
 
@@ -198,6 +203,12 @@ impl AssociationTable {
     /// The held bodies (for the durable record of the held set, C7e).
     pub fn records(&self) -> impl Iterator<Item = &HeldBody> {
         self.held.iter()
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-delivery-fix-1226 · N1) 우리 좌석이 아닌 이가 맡기고 아직 제 Return 을 못 만난 글의 수 — 보낸 이를 못 알아본 Return 이
+    /// 정말 글을 두고 온 것인지 가르는 데만 쓴다(우리 좌석의 글은 제 Return 이 알아서 찾는다).
+    pub fn held_from_outside(&self) -> usize {
+        self.held.iter().filter(|b| !matches!(b.caller, CallerKey::Surface(_))).count()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

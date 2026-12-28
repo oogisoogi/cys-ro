@@ -287,9 +287,78 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     (rc 0 · 겹침 0 · 기준 대비 +78/-15 = low +8/-6 ∪ deliver +70/-9) · state.rs = restore 판과 바이트 같음(low·deliver 는 state.rs 무변 · restore 는 handlers.rs 무변).
   //   · 다른 변경 0 = 위 셋(근거 8~10 restore · 11 low · 12~14 deliver) 밖 바뀐 줄 0 · `"surface.send_text" => {` 갈래 55,500자 sha256 d8eb4147… · direct_agent_intent sha256 4665b62a…
   //     = 838f24421·de50011f7 바이트 동일(통합 머리에서 다시 잼) → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 16(TICKET=cysr-1124-caller-session-impl-1216 · 1.1.24 A·A′·B·C · handlers 0f68e59e… → 4750c1d140b062cf… · state.rs 그대로):
+  //   · v1.1.23(f419c600d)..가지 handlers.rs = +164/-7 · 새 함수 = identify_peer · check_send_acl_seat_aware · check_send_acl_from(종전 check_send_acl 본체를
+  //     그대로 옮김 — check_send_acl 은 사슬 판정 뒤 이것을 부르는 4줄) · 핀 이사 1(a2_absorb_order_and_leaf_lock_source_pin 의 찾는 글자 = check_send_acl_seat_aware · 순서 판정 무변경) · 본문이 바뀐 기존 갈래 = surface.close(사슬 못 푼 발신만 caller_session) ·
+  //     tombstone.set(호출자 관문) · system.identify(by_peer 가산 칸) · 사라진 함수 0 · 쓰기 부름 0.
+  //   · ⚠사람 쓰기 길에 닿은 줄 1: `"surface.send_text" => {` 갈래(55,501자 · 기준 sha256 2f2a1c07… → 가지 41ea5570…)의 차이 = ACL 호출 이름 1줄
+  //     (`check_send_acl(` → `check_send_acl_seat_aware(`) 뿐. 앱의 모든 GUI 쓰기는 owner_token 을 싣고(src-tauri/src/main.rs surface.send_text 조립부),
+  //     check_send_acl_seat_aware 는 소유 토큰이 맞으면 새 판정을 건너뛰어 종전 check_send_acl 과 같은 입력으로 본체를 부른다 → 사람 입력의 판정 동일.
+  //     direct_agent_intent sha256 be390348… = 기준과 바이트 동일.
+  //   ★옮긴 근거 17(TICKET=cysr-1124-caller-fix-1217 · 287 VERIFY F1·F3·F4·F10·F11 · handlers 4750c1d1… → 0e36c613f5683394… · state.rs 그대로):
+  //   · 바뀐 곳 = surface.close(소유 토큰이면 판정 건너뜀 · EnvSeat 도 소유 게이트) · close_if_empty(사슬 못 푼 발신 판정 · params 인자 추가) ·
+  //     check_send_acl_seat_aware(EnvSeat = 종전 external ∧ 좌석 판정) · tombstone.set·identify_peer(EnvSeat) · identify 단위 시험 · 사라진 함수 0 · 쓰기 부름 0.
+  //   · `"surface.send_text" => {` 갈래 = 근거 16 과 바이트 동일(이번 회차는 그 갈래 무접촉) · 앱 GUI 쓰기 = owner_token → 새 판정 건너뜀(그대로).
+  //   ★옮긴 근거 18(TICKET=cysr-1124-win-resume-1217 · C1·F5 · handlers 0f68e59e… → ed8d5459e2cf3ce9… · state.rs 그대로 · 기준 v1.1.23 대비 +29/-0):
+  //   · 더한 것 = DirectSettle.submit_check 칸(묶인 본문 결판 WrittenSubmitted 뒤 arm_queue_submit_check · 다른 직접 쓰기 = None) ·
+  //     DirectSubmitCheck 구조체 · surface.read_text 전체 화면 응답의 cursor_left 칸(읽기 전용) · 사라진 함수 0 · 쓰기 부름 0(제출 확인 재시도는 기존 틱).
+  //   · 사람 쓰기 길 무접촉: direct_agent_intent sha256 f699e029… · residue_owner 027ea1f2… = v1.1.23 과 바이트 동일 · note_body 규칙 무변(잔여 소유 등급 있을 때만).
+  //   ★옮긴 근거 19(TICKET=cysr-1124-win-resume-A-1217 · codex 1R MAJOR 1 b2410b405 · handlers ed8d5459… → bdd9c667c35289a4… · state.rs 그대로 · e423723b4 대비 +4/-2):
+  //   · 바뀐 것 = surface.read_text 전체 화면 응답이 cursor_left_view(커서 왼쪽 글자 + 논리 줄 잘림 표지)를 써서 `cursor_left_clipped` 칸을 더 싣는다(읽기 전용) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `git diff e423723b4 HEAD -- handlers.rs` = 그 6줄뿐 → 사람 쓰기 길(direct_agent_intent · surface.send_text 갈래) 무접촉.
+  //   ★옮긴 근거 20(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 16·17(caller-session 76f01994a) ∪ 근거 18·19(win-resume 4b2247435) · handlers → 4a17c8add630727e… · state.rs 그대로):
+  //   · v1.1.23 대비 +234/-15 = caller +203/-15 ∪ resume +31/-0 · `git diff -U0 76f01994a <통합> -- handlers.rs` 의 +/- 줄 = `git diff -U0 f419c600d 4b2247435 -- handlers.rs` 와 같음(겹친 덩이 0 · 손으로 고친 줄 0).
+  //   ★옮긴 근거 21(TICKET=cysr-1124-integ1-1217 · master#9bba2406 m-1 · handlers 0e36c613… → 1c11b70abedff565… · state.rs 그대로 · 번호 18~20 = win-resume·통합이 씀):
+  //   · 바뀐 것 = check_send_acl_seat_aware 의 EnvSeat 갈래 하나 — 두 ACL 판정은 그대로 둘 다 통과해야 하고, 돌려주는 발신 좌석만 종전(external) 판정 값으로
+  //     (환경값 좌석을 verified_from 으로 돌려주면 authoritative 타이핑 가드 면제가 넓어지던 것 · e2e m1_env_seat_does_not_widen_typing_guard_exemption) ·
+  //     사라진 함수 0 · 쓰기 부름 0 · `"surface.send_text" => {` 갈래 본문 무접촉.
+  //   ★옮긴 근거 22(TICKET=cysr-1124-integ1-1217 · 통합 integ/1124-a = 근거 20 ∪ 근거 21(m-1 · 31232dae1) · handlers 4a17c8ad… → 97d1e92def41ea86… · state.rs 그대로):
+  //   · 통합 쪽 handlers 변화 = `git diff -U0 76f01994a 31232dae1 -- handlers.rs` 의 +/- 줄과 같음(EnvSeat 갈래 하나 · 손으로 고친 줄 0).
+  //   ★옮긴 근거 23(TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢ · state.rs aee5637d… → b68e6614f0980699… · handlers 그대로 · +11/-8):
+  //   · 바뀐 것 = Surface::gate_pending_wire 의 만료(stale) 갈래 한 덩이뿐 — 만료 표지 JSON 에 원래 관문 id 를 `stale_of` 곁 키로 더 싣는다(읽기 전용 직렬화 ·
+  //     술어 "object 인가" 그대로 · 쓰기 부름 0) · `git diff -- state.rs` = 그 덩이뿐 → 사람 쓰기 길 무접촉.
+  //   ★옮긴 근거 24(TICKET=cysr-1124-integ2-1217 · 통합 integ/1124-a = 근거 22 ∪ 근거 23 · handlers 97d1e92d… 그대로 · state.rs aee5637d… → b68e6614f0980699…):
+  //   · 통합 state.rs = fix/1124-win-resume 5b923927a 의 state.rs 와 바이트 같음(sha256 b68e6614… · 근거 23 덩이 하나) · handlers.rs 는 근거 22 값 그대로(이 합침이 안 건드림).
+  //   · ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 의식적 재핀) 순환 교착 가지가 handlers.rs(관문·held·큐 injector)·state.rs(held·보증인·도착 대기 칸)를 바꿨다 — 새 바이트.
+  //   · ★1.1.24(구현 3차 · 의식적 재핀) handlers.rs = 기계 송신 갈래(!human_verified)의 순환 점유자 원문·비우기 순간 대화 파일 적기 · state.rs = 그 두 칸 —
+  //     사람 쓰기 길(human_verified Data) 무접촉.
+  //   · ★1.1.24(VERIFY-CDL-1 고침 · 의식적 재핀) handlers.rs = 자기 맡김 접수의 정지 파일 거부 · 깃발 끔이면 injector 판독 0 · 시험 — 사람 쓰기 길 무접촉.
+  //   · ★1.1.24(TICKET=cysr-1124-merge-1223 · 합친 머리 codex 2R·3R · 의식적 재핀) handlers.rs = 시험 모듈 안에 m24 시험 넷과 그 도우미만 더함(+171/-0) —
+  //     시험 모듈 앞(제품 구간)은 e1ef848dd 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-usage-age-1223 · 의식적 재핀) handlers.rs = `"usage.report" => {` 갈래에서 사용량 값의 관측 때를 응답 받은 때로 바꿈 + 시험 넷 —
+  //     `"surface.send_text" => {`(58,453자)·`"surface.send_key" => {`(32,474자) 갈래 = c2e4e90c2 와 바이트 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 승인 창 관문 S2 · 의식적 재핀 · handlers b7fa3417… → 8080e971176f7aad…) surface.send_text·send_key 에 관문을 더했다.
+  //     사람이 앱에서 치는 글쇠(human:true + 운영자 표 · clear_first 아님)는 `answer_gate::human_keystroke` 가 먼저 참이라 화면도 읽지 않고 종전 길로 간다
+  //     (시험 r10_app_keystrokes_reach_the_dialog = 허락·질문 창에서 Return·숫자·화살표·Ctrl-U 바이트 그대로). 사람 길에서 달라진 것 하나 = 대화 화면의 말(clear_first)이
+  //     승인·질문 창 위에서 거절되고 앱이 붙잡는다(뜻한 변경 · 시험 r11_…). 스위치 CYS_ANSWER_GATE=0 이면 종전 그대로.
+  //   · ★1.1.25 ← 1.1.24 낼 머리 05e96ad92 합침(의식적 재핀 · handlers → 443d447d3248b6f8…) = 바로 위 둘의 합(관문 S2 ∪ m24 시험 넷) · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-gate-impl-1223 · 처분 1·2 · 의식적 재핀 · handlers 443d447d… → 6b6ddfcce3327db0…) send_key 의 「보류된 글 + 창」 갈래만 바뀜(큐로 한 번 · 순환 글은
+  //     미배달로 끝냄). surface.send_text 갈래와 앱 글쇠 길은 그대로.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 92b93327dedb81f1…) = 바로 위 두 묶음의 합 · 손으로 고친 줄 0 · send_text·send_key 갈래 = 관문 묶음과 글자 같음(tools/armcmp.py).
+  //   · ★1.1.25(TICKET=cysr-1125-permfix-1224 · 의식적 재핀) handlers.rs = `"usage.register" => {` 갈래에서 `/clear` 때 승인 방식을 새 대화로 넘김 ·
+  //     `"system.topology" => {` 응답에 `permission_modes` 칸 + 시험 둘 · state.rs = Daemon 에 그 값을 두는 칸 하나 —
+  //     `"surface.send_text" => {`(58,454자)·`"surface.send_key" => {`(32,475자) 갈래 = a364f8978 과 바이트 같음 → 사람 쓰기 길 무접촉.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → bfe350e449b5a9fe… · state → b7beeb5d08213e1a…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-permfix-1224 · 790 VERIFY 7-1 · 의식적 재핀) handlers.rs = 시험 하나만 더함(고침은 governance.rs) · state.rs 그대로 —
+  //     `"surface.send_text" => {`(60,377자)·`"surface.send_key" => {`(36,750자) 갈래 = c15b6ba9f 와 바이트 같음 → 사람 쓰기 길 무접촉.
+  //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · codex 1R b 2절 · 의식적 재핀) handlers.rs = `surface.send_text` 의 「사람이 아닌 입력」 갈래(`if !human`) 안에서만 —
+  //     정비 중의 순환 `/clear` 를 보류하지 않고 거절. 사람 표지가 있는 글은 이 갈래에 들어오지 않는다 · `surface.send_key` 갈래와 state.rs 는 그대로.
+  //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · agy 검토 3 · 의식적 재핀) handlers.rs = `usage.register` 갈래(승인 방식 넘기기)와 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 바이트 같음.
+  //   · ★1.1.24(TICKET=cysr-1124-bootcso-1224 · 의식적 재핀) handlers.rs = `surface.create` 가 launch-agent 의 에이전트를 좌석에 넘기는 한 줄 ·
+  //     `cursor_left_pads` 응답 칸 · 시험 / state.rs = 그 칸(`Surface::launch_agent`) — 사람 쓰기 길 무접촉.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-merge-1223 · 의식적 재핀 · handlers → 02b16709875d02a9… · state → 994c7970a739d348…) = 바로 위 묶음들의 합 · 손으로 고친 줄 0.
+  //   · ★1.1.25(TICKET=cysr-1125-merge-1223 · master#d11b0c7c · 의식적 재핀) handlers.rs = 시험 하나만 더함(되돌린 좌석에 승인 방식도 남음) — 사람 쓰기 갈래 둘은 bc62447dc 와 글자 같음.
+  //   · ★1.1.25 합침(TICKET=cysr-1125-final-1224 · master#c6a64fd8 · 의식적 재핀 · handlers → 4a7412d0d137fece…) = 데몬 가지 acc867032 의 올린 쪽·보낸 쪽 확인 고침(submit_caller_key · checked_submit_sender 둘레) — 사람 쓰기 갈래 둘(send_text · send_key)은 합치기 앞과 글자 같음(tools/armcmp.py) · state.rs 는 그대로.
+  //   · ★1.1.26(TICKET=codex-burn15-1224 · 의식적 재핀 · 71d74499e 뒤의 묶음들) handlers.rs = 글과 Enter 의 짝 열쇠(`request_pair_key` 에 발신 소켓 · 오너 토큰을 실은 앱은 앞뒤 모두 None) · 좌석 조회의 잠금 차례 ·
+  //     `surface.create` 응답의 claude_config_dir · topology 의 agent_alive · 시험 / state.rs = PairKey::ClaimedOn · 데몬 알림이 만든 번호를 돌려줌 —
+  //     `"surface.send_text" => {`(60,817자)·`"surface.send_key" => {`(36,739자) 갈래 = 71d74499e 와 글자 같음 → 사람 쓰기 길 무접촉.
+  //   · ★1.1.26(TICKET=codex-burn15-1224 · master#05d50b97 · 의식적 재핀) state.rs = 맥에서 좌석을 만들 때 명령이 셸 하나뿐이면 exec 를 붙임(`mac_lc_command`)과 시험 — 글과 Enter 를 보내는 길은 안 바뀜 · handlers.rs 그대로.
+  //   · ★1.1.28 묶음(TICKET=cysr-1128-close-1228 · 의식적 재핀 · 66b1fe41c 뒤의 1.1.28 커밋들) = `"surface.send_text" => {`(60,829 → 61,637자)·`"surface.send_key" => {`(36,751 → 37,613자)
+  //     갈래가 이번에는 **바뀌었다**: 기계 글의 표식 싸기 · 비우고 제출의 표식 · 정비 중 글과 Return 묶기 · 묶이지 않은 글 수(unbound_held). 사람 글(`human: true`)은 `direct_fence_mode` 와
+  //     `direct_agent_intent` 의 첫 줄에서 갈라져 이 줄들을 지나지 않는다(갈래 두 판을 줄마다 견줌). handlers.rs 에는 승인 방식 시험 하나, state.rs 에는 제출 인계 표식(HandedMark)이 더해졌다.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "0f68e59e0384bd4148d7ef554c73e6894f084a12bb9d8639e09b39d617286fb3",
-    "src/bin/cysd/state.rs": "aee5637dce6043093bcccb1550658aad50bc7126092a214d688426fd158da869",
+    "src/bin/cysd/handlers.rs": "452252528c140ba36cef8578c57fa81b2bee26d17ea278077be71099d8d1194a",
+    "src/bin/cysd/state.rs": "c0fdfe5585c1a9ebebd5c62bede8f2dd0d37ae7bfb05de3853db48e7b9ed14ad",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {
     for (const [p, want] of Object.entries(DAEMON_1119)) {

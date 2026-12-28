@@ -41,7 +41,7 @@ res = {"scenario": scenario, "exc": None}
 if shim != "-":
     _oo = builtins.open
     def _open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
-        if "b" not in mode and encoding is None:
+        if "b" not in mode and encoding in (None, "mbcs"):   # mbcs = 그 기계의 시스템 글자표 — 영문 러너에서는 cp1252 라 함께 갈아 끼운다
             encoding = shim
         return _oo(file, mode, buffering, encoding, errors, newline, closefd, opener)
     builtins.open = _open

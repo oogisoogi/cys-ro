@@ -37,17 +37,17 @@ async function cardSlide(pres, d) {
   tx(s, runs(d.notes, 8, { bullet: true }), { x: 6.4, y: 2.75, w: 3.1, h: 1.9, size: 16, color: INK, font: BODY, valign: "top", name: "commentary" });
   tx(s, d.source, { x: 6.4, y: 4.7, w: 3.1, h: 0.3, size: 10, color: SLATE, font: BODY, name: "source" });
 }
-async function questionSlide(pres, d) {
+async function questionSlide(pres, d, offset = 0) {
   const s = pres.addSlide({ masterName: "DATA" }); s.addText(d.title, { placeholder: "title" });
   d.qs.forEach((q, i) => { const y = 1.35 + i * 1.45;
     box(pres, s, "roundRect", { x: 0.5, y: y + 0.28, w: 1.1, h: 0.5, fill: i ? ORANGE : TEAL, radius: 0.08, name: "rqTag" });
-    tx(s, "RQ" + (i + 1), { x: 0.5, y: y + 0.28, w: 1.1, h: 0.5, size: 16, bold: true, color: WHITE, font: HEAD, align: "center", name: "rqTagText" });
+    tx(s, "RQ" + (offset + i + 1), { x: 0.5, y: y + 0.28, w: 1.1, h: 0.5, size: 16, bold: true, color: WHITE, font: HEAD, align: "center", name: "rqTagText" });
     tx(s, q, { x: 1.9, y, w: 7.6, h: 1.05, size: 24, color: INK, font: BODY, name: "question" }); });
   box(pres, s, "rect", { x: 0.5, y: 4.3, w: 9.0, h: 0.6, fill: PALE, name: "band" });
   tx(s, d.note, { x: 0.7, y: 4.3, w: 8.6, h: 0.6, size: 16, color: SLATE, font: BODY, name: "note" });
 }
 module.exports = { THEME, layouts, titleSlide, cardSlide, questionSlide,
-  meta: { id: "research-data", no: 5, name: "연구 발표 · 잉크+청록",
+  meta: { id: "research-data", no: 5, questionCap: 2, name: "연구 발표 · 잉크+청록",
     mood: ["연구", "데이터", "분석적", "객관적", "학술", "명료한", "수치", "차트", "논문", "통계"],
     palette: [["잉크", INK], ["청록", TEAL], ["주황(강조 한 곳)", ORANGE], ["슬레이트(보조 글자)", SLATE], ["옅은 청회(판)", PALE]],
     fonts: { head: "나눔스퀘어 네오 Bold", body: "나눔바른고딕", license: "네이버 나눔글꼴 · SIL OFL 1.1" },

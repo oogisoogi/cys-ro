@@ -25,6 +25,7 @@ CORE-DEPENDENT(부재 cys.app/cysd 소스 필요 — 본 스크립트는 정직 
 
 import argparse
 import glob
+import heapq
 import json
 import os
 import re
@@ -48,7 +49,7 @@ MANUAL_IDIOMS = ["git status", "git diff", "git log", "pytest", "vitest",
 
 
 def pack_dir():
-    for key in ("CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_JARVIS_DIR"):
+    for key in ("CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR"):
         v = os.environ.get(key, "")
         if v:
             return v
@@ -67,7 +68,7 @@ def round_dir(arg):
 # ── DB 발견 (label 정규식 + 개행/손상 방어) ──────────────────────────────────────────
 def discover_dbs():
     found = []
-    for path in sorted(glob.glob(os.path.join(state_dir(), "*", "analytics.db"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(state_dir()), "*", "analytics.db"))):
         label = os.path.basename(os.path.dirname(path))
         if "\n" in label or "\r" in label:           # 개행 든 손상 dir 방어 skip
             continue
@@ -296,6 +297,35 @@ def learn_summary(round_arg):
         return None  # 부재/불량=행 생략(fleet_report 는 데이터 문제로 절대 죽지 않는다)
 
 
+def learn_recommendations():
+    """두 생산자(javis_orchestra·javis_rsi)의 팩별 큐. G5 성과 지표와 분리한 읽기 전용 알림."""
+    path = os.path.join(pack_dir(), "round", "learn", "digest_queue.jsonl")
+    now = time.time()
+    count, latest = 0, []
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts, topic = rec.get("ts"), rec.get("topic")
+                if not isinstance(ts, (int, float)) or not now - 7 * 86400 <= ts <= now:
+                    continue
+                if not isinstance(topic, str) or not topic.strip() or re.search(r"[\ud800-\udfff]", topic):
+                    continue
+                count += 1
+                title = " ".join(topic.split())[:80]
+                heapq.heappush(latest, (ts, count, title))
+                if len(latest) > 3:
+                    heapq.heappop(latest)
+    except OSError:
+        return None
+    return {"count": count, "topics": [t for _, _, t in sorted(latest, reverse=True)]}
+
+
 def build_report(days, limit, round_arg):
     cutoff = time.time() - days * 86400 if days else None
     dbs = discover_dbs()
@@ -309,6 +339,9 @@ def build_report(days, limit, round_arg):
     fleet["missed_savings"] = mine_missed_savings(days, limit)
     fleet["pack_version_advisory"] = pack_version_advisory()  # None 가능(skip)
     fleet["learn"] = learn_summary(round_arg)  # None 가능(learn 상태 부재=행 생략 관용)
+    recommendations = learn_recommendations()
+    if recommendations:
+        fleet["learn_recommendations"] = recommendations
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "days_window": days,
@@ -359,6 +392,10 @@ def render_digest(rep):
                     ef["improved"], ef["none"], bs["tombstone"], ln["last_episode"] or "-"))
         if ln["gate_cost_review"]:
             L.append("  ↳ 채택 학습물 0건 — 알람 아님: '게이트 비용 재조정 검토' 트리거(G5)")
+    rec = f.get("learn_recommendations")
+    if rec:
+        L.append("• 학습 추천 %d건 (최근 7일 · 알림)" % rec["count"])
+        L.extend("  - " + topic for topic in rec["topics"])
     L.append("(요약금지 carve-out: mechanical 대시보드 — 풀 무압축 데이터는 JSON sidecar)")
     return "\n".join(L)
 

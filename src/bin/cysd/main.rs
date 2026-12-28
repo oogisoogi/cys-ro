@@ -24,6 +24,7 @@ macro_rules! eprint {
 }
 
 mod accounts;
+mod answer_gate;
 mod activity;
 mod agent_write;
 mod input_intent;
@@ -37,9 +38,11 @@ mod caps;
 mod channels;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
+mod caller_session; // ★1.1.24 좌석에서 떨어져 나간 호출자 판정(TICKET=cysr-1124-caller-session-impl-1216)
 mod close_auth;
 mod cost;
 mod cwd_probe;
+mod cycle_guarantor; // ★1.1.24 순환 관문 — 사람 줄 판정(TICKET=cysr-1124-cycle-deadlock)
 mod cycle_jobs;
 mod deadman;
 mod delivery;
@@ -78,11 +81,13 @@ mod team;
 mod teamtoken;
 mod trash;
 mod undo;
+mod upgrade_check; // ★1.1.25 판을 올린 뒤 연결 점검 한 번(TICKET=cysr-1125-final-1224)
 // ★(1.1.21 · TICKET=cysr-win-cysd-stderr-1126) 윈도우 표준 오류가 버려지는 기동(작업 스케줄러·null)이면 상태 폴더 cysd.log 로 붙는다 — 맥은 무동작.
 mod winlog;
 mod update_hold;
 mod usage;
 mod watch_wake;
+mod gate_release;
 // ★U16(0.14.41) 팀 만들기 제안 데몬 잠금 핀 — 테스트 전용 모듈(프로덕션 코드 0).
 // 선언은 파일 맨 끝(다른 테스트 전용(cfg-gated) 모듈들 뒤)에 있다 — REVIEW1 B-1: 부트스트랩
 // 건강성 러너(run_bootstrap_health.py _rs_prod())는 파일에서 그 cfg 속성 문자열이 처음
@@ -1497,6 +1502,7 @@ async fn async_main() {
         Err(e) => eprintln!("[cysd] pack journal recovery task failed — pack auto-install skipped this boot: {e}"),
     }
     let daemon = Daemon::new(socket_path.clone());
+    governance::settle_resuming_rows(&daemon); // 좌석을 하나도 다시 세우기 앞
     // ★T4 좌석 입양(노브 `CYS_SEATKEEP_ADOPT=1` · 끔 = 아무것도 안 함) — 시작 잠금을 쥔 뒤 · watchdog·accept·자동 복원 **전**(T0 §3 순서):
     //   살아 있는 seatkeep 좌석을 같은 번호·역할로 다시 등록해, 뒤의 자동 복원이 그 역할을 「가동 중」으로 보고 건너뛰게 한다.
     seat_adopt::adopt_on_boot(&daemon);
@@ -2429,6 +2435,7 @@ fn post_listen_boot(socket_path: &std::path::Path, daemon: &Arc<Daemon>) {
     prune_stale_phoenix_embed(&state_dir);
     spawn_auto_restore(&state_dir, socket_path, daemon);
     spawn_deferred_agy_statusline_reconcile();
+    upgrade_check::spawn(socket_path, state_dir, daemon);
 }
 
 /// ★(0.14.45 · B1) agy 상태줄 조정(윈도우 실연 검사 포함)을 **소켓 바인드 뒤** 별도 스레드에서 매 부트 한 번 한다 —
@@ -2746,17 +2753,26 @@ fn loop_auto_restore(
     let state_dir = log_path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let delay = autorestore_retry_delay();
     let mut last = None;
-    loop_auto_restore_with(
+    let mut notice_run = String::new();
+    let run_id = |attempt: u32| format!("{}-{}-{attempt}", daemon.started_at.to_bits(), std::process::id());
+    let mut notices = RestoreNotices::default();
+    let runs = loop_auto_restore_with(
         |attempt| {
+            notice_run = run_id(attempt);
+            let mut env = env.clone();
+            env.push(("PHOENIX_NOTICE_RUN".into(), notice_run.clone()));
             let code = auto_restore_attempt(&daemon.auto_restore_phase, attempt, || {
                 // 앞선 데몬의 phoenix 가 돌면 먼저 시작해도 LEASE_HELD 로 빈손으로 끝나고, 그 phoenix 가 세운 좌석 일부는 재시작으로 이미 내려갔다 — 끝나기를 기다렸다가 이 데몬이 다시 세운다(794 r3).
                 let free = wait_restore_run_free(|| reclaim::restore_run_lock_held(&state_dir), FOREIGN_RESTORE_WAIT, std::time::Duration::from_millis(500));
                 if !free {
-                    daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, "앞선 자동 복원이 15분 넘게 끝나지 않습니다 — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요.", None);
+                    daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, RESTORE_WAIT_NOTICE, None);
                 }
                 run_auto_restore_once(&daemon, &program, &args, &env, &log_path)
             });
             last = code;
+            if auto_restore_will_retry(attempt, code) {
+                notices.collect_fresh(&state_dir, &notice_run);
+            }
             // ★v115-restore(A4): 재시도 대기(기본 60초) 동안 master 자리가 비어 있으면 사용자는 아무 말도 못
             //   들었다(904 VM ↻-B1 · 본부 master 약 3분 공백 · 알림 0). 재시도 직전 1회만 알린다.
             let master_present = daemon.roles.lock().unwrap().contains_key("master");
@@ -2768,14 +2784,193 @@ fn loop_auto_restore(
         delay,
     );
     // rotate 는 복원이 끝나기 전에 rc 0 으로 돌아올 수 있다 — 이 복원이 끝내 실패하면 받아 줄 곳이 없으므로 여기서 알린다(794 r3).
-    if let Some(body) = restore_final_notice(last) {
-        daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, &body, None);
+    finish_restore_notice(&daemon, &state_dir, last, &notice_run, &mut notices);
+    // ★1.1.24 마지막 한 번(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 3번): 켤 때 cys.exe 가 붙잡혀 두 번을 다 쓰면 풀려도 좌석이 안 섰다.
+    if last_chance_wanted(runs, last) && cys::env_compat("CYS_RESTORE_LAST_CHANCE").as_deref() != Some("0") {
+        // phoenix 와 같은 cys(codex R1 4번): 주입 목록 → 물려받은 PHOENIX_CYS → PATH 의 cys · 확인도 복원과 같은 env(PATH 선두 주입)로 띄운다.
+        let cys = env
+            .iter()
+            .find(|(k, _)| k == "PHOENIX_CYS")
+            .map(|(_, v)| std::path::PathBuf::from(v))
+            .or_else(|| std::env::var_os("PHOENIX_CYS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::path::PathBuf::from("cys"));
+        // 기다리는 동안은 「복원 끝」 — 편성이 최대 1시간 묶이지 않는다. 실제로 한 번 더 돌 때만 「복원 중」.
+        daemon.auto_restore_phase.store(AUTO_RESTORE_DONE, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[cysd] auto-restore 두 번 실패(exit={last:?}) — {}분마다 cys 확인 {}번까지 · 정상이면 한 번 더", LAST_CHANCE_EVERY.as_secs() / 60, LAST_CHANCE_PROBES);
+        let extra = last_chance_with(
+            |i| {
+                let ok = probe_cys_version(&cys, &env, LAST_CHANCE_PROBE_WAIT);
+                eprintln!("[cysd] auto-restore 마지막 한 번 — cys 확인 {}/{}: {}", i + 1, LAST_CHANCE_PROBES, if ok { "정상" } else { "안 돌아옴·실패" });
+                ok
+            },
+            || {
+                notice_run = run_id(runs);
+                let mut env = env.clone();
+                env.push(("PHOENIX_NOTICE_RUN".into(), notice_run.clone()));
+                auto_restore_attempt(&daemon.auto_restore_phase, 1, || {
+                    // 앞 두 번과 같게 — 다른 복원이 돌고 있으면 끝나기를 기다린다(바로 부르면 LEASE_HELD 로 빈손 성공 · codex R1 3번).
+                    if !wait_restore_run_free(|| reclaim::restore_run_lock_held(&state_dir), FOREIGN_RESTORE_WAIT, std::time::Duration::from_millis(500)) {
+                        daemon.push_feed_notification("error", RESTORE_NOTICE_TITLE, RESTORE_WAIT_NOTICE, None);
+                    }
+                    run_auto_restore_once(&daemon, &program, &args, &env, &log_path)
+                })
+            },
+            LAST_CHANCE_EVERY,
+            LAST_CHANCE_PROBES,
+        );
+        if let Some(code) = extra {
+            finish_restore_notice(&daemon, &state_dir, code, &notice_run, &mut notices);
+            eprintln!("[cysd] auto-restore 마지막 한 번 끝(exit={code:?})");
+            daemon.bus.publish("restore.last_chance", "system", None, serde_json::json!({"exit": code}));
+        }
     }
+}
+
+// 한 자동 복원 안의 두 결과만 기억한다. 승인 깨움의 중복 억제 시간을 꺼도 같은 회차를 다시 싣지 않는다.
+#[derive(Default)]
+struct RestoreNotices {
+    seen: std::collections::HashSet<String>,
+    fresh: std::collections::BTreeSet<(String, u64)>,
+    pending: Option<String>,
+    /// `pending` 이 자리마다의 할 일을 말하는가.
+    seats: bool,
+    // 여러 창 안내가 이어지는 동안 빠뜨리면 안 되는 자리. 옛 데몬의 글은 이름을 모른다.
+    prior: Option<std::collections::HashSet<String>>,
+}
+
+impl RestoreNotices {
+    fn collect_fresh(&mut self, dir: &std::path::Path, run: &str) {
+        #[derive(serde::Deserialize)]
+        struct Journal { feed_fresh: (String, Vec<(String, u64)>) }
+        if let Some(j) = std::fs::read(dir.join("phoenix/journal-default.json")).ok()
+            .and_then(|data| serde_json::from_slice::<Journal>(&data).ok()).filter(|j| j.feed_fresh.0 == run) {
+            self.fresh.extend(j.feed_fresh.1);
+        }
+    }
+}
+
+fn finish_restore_notice(daemon: &Arc<Daemon>, state_dir: &std::path::Path, last: Option<i32>, notice_run: &str, notices: &mut RestoreNotices) {
+    if !notices.seen.insert(notice_run.to_owned()) { return; }
+    notices.collect_fresh(state_dir, notice_run);
+    let shown = |sid: u64| daemon.get_surface(sid).and_then(|s| s.display_no).map_or(sid, u64::from);
+    if !notices.fresh.is_empty() {
+        let names = notices.fresh.iter().map(|(role, sid)| format!("{} 창({}번)", restore_label(role), shown(*sid))).collect::<Vec<_>>().join(" · ");
+        let body = format!("{names}에서 이전 대화를 잇지 못해 새 대화로 시작했습니다. 이전 대화는 지우지 않았습니다.");
+        daemon.push_feed_notification("warn", "새 대화로 시작했습니다", &body, None);
+        notices.fresh.clear();
+    }
+    #[derive(serde::Deserialize)]
+    struct Journal {
+        feed_held: (String, Vec<HeldSeat>),
+        #[serde(default)]
+        feed_unknown: bool,
+    }
+    let held = matches!(last, Some(0 | 1 | 3)).then(|| std::fs::read(state_dir.join("phoenix/journal-default.json")))
+        .and_then(Result::ok).and_then(|data| serde_json::from_slice::<Journal>(&data).ok())
+        .filter(|j| j.feed_held.0 == notice_run)
+        // 생존 미상만 남아도 NOOP(0)이다. 그때는 앞 안내를 그대로 둔다.
+        .filter(|j| last != Some(0) || (!j.feed_unknown && j.feed_held.1.is_empty()))
+        .map(|j| j.feed_held.1);
+    // 이번 회차의 빈 목록은 보류 0이다. 기록이 없을 때만 앞 회차의 자리별 안내를 보존한다.
+    // 다른 복원에 막혀 아무것도 안 하고 물러나도 0이다 — 기록 없는 0 은 어느 안내도 걷지 않는다.
+    if held.is_none() && (last == Some(0) || notices.seats && notices.pending.is_some()) { return; }
+    // 이번 회차가 끝까지 돈 때만 재기동 전의 여러 창 안내를 걷는다. 다 돌아왔으면(0) 앞 데몬이 낸 보통 안내도 걷는다.
+    let mine = notices.pending.take();
+    let old: Vec<_> = daemon.feed_items.lock().unwrap().iter()
+        .filter(|i| i.status == "pending" && i.kind == "error"
+            && (i.title == RESTORE_NOTICE_MANY_TITLE
+                || last == Some(0) && i.title == RESTORE_NOTICE_TITLE)
+            && state::is_daemon_issued(&i.request_id) && (held.is_some() || mine.as_ref() == Some(&i.request_id)))
+        .map(|i| i.request_id.clone()).collect();
+    // 여러 창의 할 일을 걷고도 아직 안 끝났으면 새 글이 그 제목을 잇는다 — 보통 제목은 총괄이 살아 있으면 비상 창에 안 뜬다.
+    let many = !old.is_empty();
+    if !many {
+        notices.prior = Some(Default::default());
+    } else if old.iter().any(|id| Some(id) != mine.as_ref()) {
+        notices.prior = None;
+    }
+    for id in mine.into_iter().chain(old) {
+        daemon.resolve_feed_item(&id, "stale-cleared"); // 이미 걷은 글이면 아무 일도 없다
+    }
+    if last == Some(0) { return; }
+    let held = held.unwrap_or_default();
+    notices.seats = !held.is_empty();
+    // 사람에게는 화면 제목의 번호를, 총괄에게는 명령에 쓸 주소까지 준다. 이미 없는 창이면 주소의 번호 그대로.
+    let seen: Vec<HeldSeat> = held.iter().map(|(role, seat, why)| (role.clone(), seat.map(shown), why.clone())).collect();
+    let own_held = held.iter().any(|h| h.0 == "master");
+    let others = held.iter().any(|h| h.0 != "master");
+    let mut told = false;
+    if last == Some(1) && others && !own_held {
+        let seats = held.iter().map(|(role, seat, reason)| {
+            let number = seat.map_or_else(|| "번호 미상".to_owned(), |n| format!("{}번(surface:{n})", shown(n)));
+            let why = held_guidance(reason).map_or("까닭 미상", |g| g.0);
+            format!("{number} {} 창({why})", restore_label(role))
+        }).collect::<Vec<_>>().join(" · ");
+        let text = restore_wake_text(notice_run, &seats, &held);
+        told = governance::wake_restore_master(daemon, &held, notice_run, &text);
+    }
+    let missing = roles_not_back(daemon);
+    if let Some(prior) = &mut notices.prior {
+        prior.extend(held.iter().map(|h| &h.0).chain(&missing).filter(|r| *r != "master").cloned());
+    }
+    if let Some(body) = restore_final_notice(last, &missing, &seen) {
+        // 총괄 자신의 창이 보류됐거나 총괄에게 못 실었으면 맡을 쪽이 없다 — 총괄의 창 번호를 실어 비상 창이 알아보게 한다(feedemergency.ts).
+        // 다른 창의 할 일도 든 글은 총괄이 돌아와도 남아야 하므로 제목으로 가른다.
+        let own = (own_held || (others && !told)).then(|| daemon.roles.lock().unwrap().get("master").copied()).flatten();
+        // 총괄만 보류됐고 나머지가 돌아온 것이 보이면 여러 창의 할 일이 아니다 — 총괄의 창에서 대화가 켜지면 내려가게 한다.
+        let many = many && !(own_held && !others && notices.prior.as_ref().is_some_and(|roles| others_seen_back(daemon, roles)));
+        // 총괄이 아예 없었으면 맡긴 것이 아니다 — 보통 제목이면 총괄이 뜨는 순간 다른 창의 할 일이 비상 창에서 숨는다.
+        let title = if many || others && !told { RESTORE_NOTICE_MANY_TITLE } else { RESTORE_NOTICE_TITLE };
+        notices.pending = Some(daemon.push_feed_notification("error", title, &body, own));
+    }
+}
+
+/// 마지막 한 번 — cys 확인 간격 · 최대 개수(앞의 것이 안 돌아와도 새로 띄운다) · 한 번의 기다림.
+const LAST_CHANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+const LAST_CHANCE_PROBES: u32 = 6;
+const LAST_CHANCE_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 마지막 한 번을 할 결과인가(순수) — 두 번을 다 썼고 끝이 0(성공)·5(차단기)·6(손상)이 아니다.
+fn last_chance_wanted(runs: u32, code: Option<i32>) -> bool {
+    runs >= 2 && !matches!(code, Some(0) | Some(5) | Some(6))
+}
+
+/// 마지막 한 번 루프(test seam) — `every` 마다 `probe` 를 최대 `max` 번 · 처음 참이면 `run` 을 **한 번만** 돌려 그 결과 · 끝내 거짓이면 None.
+fn last_chance_with<P, R>(mut probe: P, run: R, every: std::time::Duration, max: u32) -> Option<Option<i32>>
+where
+    P: FnMut(u32) -> bool,
+    R: FnOnce() -> Option<i32>,
+{
+    for i in 0..max {
+        std::thread::sleep(every);
+        if probe(i) {
+            return Some(run());
+        }
+    }
+    None
+}
+
+/// `cys --version` 하나를 **자기 스레드**로 띄워 `wait` 안에 정상 종료면 true — 안 돌아오면 그 스레드는 버려 두고 false
+/// (붙잡힌 실행은 풀려야 끝난다 · 이 함수는 기다리지 않는다).
+fn probe_cys_version(cys: &std::path::Path, env: &[(String, String)], wait: std::time::Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cys = cys.to_path_buf();
+    let env = env.to_vec();
+    let spawned = std::thread::Builder::new().name("restore-cys-probe".into()).spawn(move || {
+        use crate::state::HideConsole;
+        let mut c = std::process::Command::new(&cys);
+        c.arg("--version").envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.hide_console();
+        let _ = tx.send(c.status().map(|st| st.success()).unwrap_or(false));
+    });
+    spawned.is_ok() && matches!(rx.recv_timeout(wait), Ok(true))
 }
 
 /// 앞선 데몬의 복원을 기다리는 상한 — 멈춘 phoenix 가 이 데몬의 복원을 영영 막지 않게 한다. rotate 의 최대 대기(`HOLD_MAX_SECS`)보다 길어야 rotate 기한이 먼저 끝나 ⑤ 생략이 유지된다(794 r4).
 const FOREIGN_RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(960);
+const RESTORE_WAIT_NOTICE: &str = "앞선 자동 복원이 15분 넘게 끝나지 않습니다 — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요.";
 const RESTORE_NOTICE_TITLE: &str = "자동 복원 확인 필요";
+const RESTORE_NOTICE_MANY_TITLE: &str = "자동 복원 확인 필요 · 여러 창";
 
 /// `held` 가 풀리기를 기다린다 — 풀리면 true · 상한까지 잡혀 있으면 false.
 fn wait_restore_run_free(held: impl Fn() -> bool, cap: std::time::Duration, poll: std::time::Duration) -> bool {
@@ -2789,12 +2984,101 @@ fn wait_restore_run_free(held: impl Fn() -> bool, cap: std::time::Duration, poll
     true
 }
 
+/// 저장된 목록에는 있는데 지금 살아 있지 않은 역할(사람이 닫은 자리 제외 · 이름순).
+fn roles_not_back(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
+    let live = daemon.roles.lock().unwrap().clone();
+    let closed = daemon.tombstones.lock().unwrap().clone();
+    let saved = governance::load_saved_topology(daemon).0;
+    let mut out: Vec<String> = saved.as_array().into_iter().flatten().filter_map(|e| e["role"].as_str()).filter(|r| !live.contains_key(*r) && !closed.contains(*r)).map(String::from).collect();
+    out.sort();
+    out
+}
+
+/// 앞 안내에 든 자리(`prior`)가 저장된 배치에 다 있고, 총괄 밖의 자리마다 저장된 그 프로그램이 살아 있는 것이 보이는가. 사람이 닫은 자리는 어느 쪽에서도 안 센다. 못 읽음 · 모름 = 아니다.
+fn others_seen_back(daemon: &std::sync::Arc<Daemon>, prior: &std::collections::HashSet<String>) -> bool {
+    let live = daemon.roles.lock().unwrap().clone();
+    let closed = daemon.tombstones.lock().unwrap().clone();
+    let saved = governance::load_saved_topology(daemon).0;
+    let rows = saved.as_array().into_iter().flatten().filter_map(|e| Some((e["role"].as_str()?, e)))
+        .filter(|(r, _)| *r != "master" && !closed.contains(*r));
+    !prior.is_empty() && prior.iter().all(|r| closed.contains(r) || rows.clone().any(|(role, _)| role == r))
+        && rows.clone().all(|(role, e)| live.get(role).and_then(|sid| daemon.get_surface(*sid))
+            .is_some_and(|s| answer_gate::seat_alive(&s) && !governance::agent_seat_vacant_now(&s)
+                && s.agent_meta.lock().unwrap().as_ref().is_some_and(|(agent, _)| !agent.is_empty() && e["agent"] == *agent)))
+}
+
+type HeldSeat = (String, Option<u64>, String);
+fn restore_label(role: &str) -> &'static str {
+    match role {
+        "master" => "총괄",
+        "cso" => "운영 관리",
+        r if r.starts_with("worker") => "작업",
+        r if r.starts_with("reviewer") => "검토",
+        _ => "도우미",
+    }
+}
+
+/// 보류한 자리를 총괄에게 맡기는 글(순수).
+fn restore_wake_text(notice_run: &str, seats: &str, held: &[HeldSeat]) -> String {
+    // 글이 있을 수 있어 남겨 둔 창과 원래 프로그램이나 계정을 모르는 창은 할 일이 다르다.
+    let keep = |h: &&HeldSeat| matches!(h.2.as_str(), "human_input" | "recent_human_input" | "close_refused" | "seat_state_unknown");
+    let n = held.iter().filter(keep).count();
+    let keep = if n > 0 { "\n쓰던 글이 있을 수 있는 창(쓰던 글 · 방금 입력 · 닫지 못함 · 상태 미확인)은 글을 지우거나 닫지 말고, 쓰는 분께 글을 옮겨 적은 뒤 ↻ 재시작을 눌러 달라고 하세요." } else { "" };
+    let ask = if n < held.len() { "\n그래도 모르면 쓰는 분께 한 문장만 여쭤보세요. “이 창에서 원래 어떤 프로그램을 쓰셨나요?”" } else { "" };
+    format!("복원 보류({notice_run}) — {seats}\n이미 돌아왔으면 할 것이 없습니다.\n먼저 해당 창의 화면과 다른 창이 같은 대화를 쓰는지 확인하세요.\n프로그램이나 계정을 어림으로 띄우지 않는다{keep}{ask}")
+}
+
+fn held_guidance(reason: &str) -> Option<(&'static str, &'static str)> {
+    let account = "원래 계정과 폴더를 확인하고 다른 창에서 같은 대화를 쓰지 않을 때 원래 프로그램을 직접 실행해 등록하세요.";
+    let writer = "다른 창에서 같은 대화를 쓰는지 확인하고 사용이 끝나면 ↻ 재시작을 누르세요.";
+    Some(match reason {
+        "agent_unknown" => ("원래 프로그램을 모름", account),
+        "account_not_carried" => ("원래 계정이 이어지지 않음", account),
+        "no_launch_rounds_exhausted" => ("기동을 건너뜀", "남은 글을 확인해 보관하고 원래 계정과 폴더에서 기존 대화를 직접 재개하세요."),
+        "no_intact_resume_attempt" => ("이전 대화를 열지 못함", "원래 계정과 폴더를 확인하고 기존 대화를 직접 재개하세요."),
+        "human_input" => ("쓰던 글이 남아 있음", "쓰던 글이 있으면 옮겨 적고 지운 뒤 ↻ 재시작을 누르세요."),
+        "recent_human_input" => ("방금 입력한 창", "마지막 입력에서 30초 뒤 ↻ 재시작을 누르세요."),
+        "close_refused" => ("창을 닫지 못함", "쓰던 글이 있는지 확인하고 보관한 뒤 ↻ 재시작을 누르세요."),
+        "seat_state_unknown" => ("창 상태를 확인하지 못함", "쓰던 글이 있는지 보고, 있으면 옮겨 적고 지운 뒤 ↻ 재시작을 누르세요."),
+        "seat_profile_refused" => ("계정 폴더를 쓸 수 없음", "원래 계정 폴더와 접근 권한을 확인하고 원래 프로그램을 직접 실행해 등록하세요."),
+        "unobserved" => ("원래 계정을 확인하지 못함", account),
+        "writer_live" => ("다른 창에서 대화를 쓰는 중", writer),
+        "liveness_unknown" => ("대화 사용 여부를 확인하지 못함", writer),
+        _ => return None,
+    })
+}
+
 /// 자동 복원의 마지막 결과 알림(순수) — 0 은 알리지 않는다 · 재시도 소진 · 5·6 · 스폰 실패는 1건.
-fn restore_final_notice(code: Option<i32>) -> Option<String> {
+/// 1.1.24(TICKET=cysr-1124-bootcso-1224): `missing` = 못 돌아온 자리의 역할 — 있으면 어느 자리인지 먼저 말한다(종전에는 어디에도 안 보였다).
+fn restore_final_notice(code: Option<i32>, missing: &[String], held: &[HeldSeat]) -> Option<String> {
     if code == Some(0) {
         return None;
     }
     let exit = code.map_or("실행 실패".to_string(), |c| format!("exit {c}"));
+    let mut notes = Vec::new();
+    for (role, seat, reason) in held {
+        // 저장된 자리 목록에 없어 띄우지 못한 역할은 볼 창이 없다.
+        if seat.is_none() && reason == "no_launch_rounds_exhausted" {
+            let next = if role == "master" { "↻ 재시작을 눌러 주세요." } else { "필요하면 총괄에게 다시 열어 달라고 말씀하세요." };
+            notes.push(format!("{} 창이 돌아오지 않았습니다. {next}", restore_label(role)));
+            continue;
+        }
+        let action = held_guidance(reason).map_or("원래 프로그램이 열렸는지 확인하고 비어 있으면 ↻ 재시작을 누르세요.", |g| g.1);
+        let number = seat.map(|n| format!("({n}번 좌석)")).unwrap_or_default();
+        notes.push(format!("{} 창{number}에서 {action}", restore_label(role)));
+    }
+    let mut names: Vec<_> = missing.iter().filter(|r| !held.iter().any(|h| &h.0 == *r)).map(|role| restore_label(role)).collect();
+    names.dedup();
+    if !notes.is_empty() {
+        notes.extend(names.iter().map(|name| format!("{name} 창이 돌아오지 않았습니다. ↻ 재시작을 눌러 주세요.")));
+        return Some(notes.join(" "));
+    }
+    if !names.is_empty() {
+        return Some(format!(
+            "{} 창이 아직 돌아오지 않았습니다({exit}). 그 창에서 나눈 대화 파일은 지우지 않았습니다. ↻ 재시작을 누르면 다시 띄워 봅니다.",
+            names.join(" · ")
+        ));
+    }
     Some(format!("자동 복원이 좌석을 다 확인하지 못하고 끝났습니다({exit}) — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요."))
 }
 
@@ -2939,6 +3223,9 @@ fn run_auto_restore_once(
     // PYTHONDONTWRITEBYTECODE 를 얹어 콜드부트 복원이 번들 봉인을 깨지 않게 한다.
     let mut cmd = cys::python_command(program);
     cmd.args(args).env("CYS_NO_AUTOSTART", "1");
+    if let Some(dir) = log_path.parent() {
+        cmd.env("HUD_STATE_DIR", dir.join("office-bridge"));
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -5680,7 +5967,7 @@ mod auto_restore_tests {
         let install = fbody.find("install_from_iter_with(PACK_ALL.iter()").expect("부트 설치");
         assert!(defer < install, "미루기 표식은 부트 설치 호출 앞이어야 한다");
         let unlocked = fbody.find("})?;").expect("잠금 닫힘");
-        let seed = fbody.find("setup_isolated_config_dir(true);").expect("잠금 밖 config 시드");
+        let seed = fbody.find("seed_config_dir_and_settle(&pack_dir());").expect("잠금 밖 config 시드");
         assert!(install < unlocked && unlocked < seed, "config 시드가 팩 적용 잠금 안에 있다");
         let plb = src.find("fn post_listen_boot(").expect("post_listen_boot");
         let body = &src[plb..src[plb..].find("\n}\n").expect("fn end") + plb];
@@ -5866,6 +6153,7 @@ mod auto_restore_tests {
     use super::{
         restore_retry_notice,
         auto_restore_attempt, auto_restore_phase_str, auto_restore_will_retry, restore_final_notice, wait_restore_run_free, FOREIGN_RESTORE_WAIT,
+        last_chance_wanted, last_chance_with, probe_cys_version,
         AUTO_RESTORE_DONE, AUTO_RESTORE_HELD, AUTO_RESTORE_OFF,
         AUTO_RESTORE_RETRY_WAIT, AUTO_RESTORE_RUNNING,
         bundled_python3, disk_fallback_verify, extract_phoenix_embed, phoenix_embed_files,
@@ -6166,19 +6454,795 @@ mod auto_restore_tests {
         assert!(body.contains("\"restore.retrying\""), "알림 이벤트 미배선");
     }
 
+    /// ★1.1.24 마지막 한 번(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 3번): 두 번 다 실패(0·5·6 아님)한 뒤에만.
+    #[test]
+    fn last_chance_only_after_two_plain_failures() {
+        let got: Vec<bool> = [(2, Some(1)), (2, None), (2, Some(95)), (2, Some(0)), (2, Some(5)), (2, Some(6)), (1, Some(1)), (1, Some(5))]
+            .iter()
+            .map(|&(r, c)| last_chance_wanted(r, c))
+            .collect();
+        assert_eq!(got, vec![true, true, true, false, false, false, false, false]);
+    }
+
+    /// 확인이 끝내 안 되면 되살리기를 더 안 한다 · 확인 수는 상한까지(앞의 것이 안 돌아와도 셈에 든다).
+    #[test]
+    fn last_chance_gives_up_after_max_probes() {
+        let mut probes = 0;
+        let mut ran = 0;
+        let r = last_chance_with(|_| { probes += 1; false }, || { ran += 1; Some(0) }, Duration::from_millis(0), 6);
+        assert_eq!((r, probes, ran), (None, 6, 0));
+    }
+
+    /// 처음 정상인 확인에서 되살리기를 **한 번만** 하고 그 결과를 돌려준다(더 확인하지 않는다).
+    #[test]
+    fn last_chance_runs_once_on_first_good_probe() {
+        let mut probes = 0;
+        let mut ran = 0;
+        let r = last_chance_with(|i| { probes += 1; i == 2 }, || { ran += 1; Some(1) }, Duration::from_millis(0), 6);
+        assert_eq!((r, probes, ran), (Some(Some(1)), 3, 1));
+    }
+
+    /// 실제 확인: 정상 0 = 참 · 비0 = 거짓 · 안 돌아오면 기다림 상한에서 거짓(붙잡힌 실행을 기다리지 않는다).
+    #[cfg(unix)]
+    #[test]
+    fn probe_cys_version_bounds_the_wait() {
+        let dir = std::env::temp_dir().join(format!("xh24-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let f = dir.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        };
+        let (ok, bad, stuck) = (mk("ok", "exit 0"), mk("bad", "exit 3"), mk("stuck", "exec sleep 5"));
+        assert!(probe_cys_version(&ok, &[], Duration::from_secs(5)));
+        assert!(!probe_cys_version(&bad, &[], Duration::from_secs(5)));
+        let t = std::time::Instant::now();
+        assert!(!probe_cys_version(&stuck, &[], Duration::from_millis(300)));
+        assert!(t.elapsed() < Duration::from_secs(2), "붙잡힌 확인을 기다렸다: {:?}", t.elapsed());
+        assert!(!probe_cys_version(&dir.join("none"), &[], Duration::from_secs(5)), "없는 실행 파일 = 거짓");
+        // 복원과 같은 env 로 띄운다(PATH 선두 주입 등 · codex R1 4번).
+        let envchk = mk("envchk", "[ \"$XH24_PROBE\" = yes ]");
+        assert!(probe_cys_version(&envchk, &[("XH24_PROBE".into(), "yes".into())], Duration::from_secs(5)), "주입 env 가 안 실렸다");
+        assert!(!probe_cys_version(&envchk, &[], Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 배선: 되살리기 끝에서 마지막 한 번을 부르고 · 깃발로 끌 수 있고 · 기다리는 동안 편성을 묶지 않는다.
+    #[test]
+    fn last_chance_is_wired_into_the_restore_loop() {
+        let src = include_str!("main.rs");
+        let a = src.find("fn loop_auto_restore(").unwrap();
+        let body = &src[a..a + src[a..].find("\n}\n").unwrap()];
+        for needle in ["let runs = loop_auto_restore_with(", "last_chance_wanted(runs, last)", "\"CYS_RESTORE_LAST_CHANCE\"", "store(AUTO_RESTORE_DONE", "last_chance_with(",
+                       "std::env::var_os(\"PHOENIX_CYS\")", "probe_cys_version(&cys, &env,"] {
+            assert!(body.contains(needle), "되살리기에 {needle} 없음");
+        }
+        let done = body.find("store(AUTO_RESTORE_DONE").unwrap();
+        assert!(done < body.find("last_chance_with(").unwrap(), "기다리기 전에 「복원 끝」 이어야 편성이 안 묶인다");
+        let extra = &body[body.find("last_chance_with(").unwrap()..];
+        assert_eq!(extra.matches("wait_restore_run_free(").count(), 1, "마지막 한 번도 앞선 복원을 기다린다(codex R1 3번)");
+    }
+
+    #[test]
+    fn cx_cysr_o2_last_chance_wiring() {
+        let src = include_str!("main.rs");
+        let body = src.split_once("fn loop_auto_restore(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let extra = body.split_once("let extra = last_chance_with(").unwrap().1;
+        let (run, done) = extra.split_once("if let Some(code) = extra").unwrap();
+        assert!(run.find("PHOENIX_NOTICE_RUN").unwrap() < run.find("run_auto_restore_once(").unwrap());
+        assert!(done.contains("finish_restore_notice("));
+    }
+
+    #[test]
+    fn cx_cysr_fix_v1_1225_fresh_feed() {
+        if !cys::python_command("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 미가용 — 시험 생략");
+            return;
+        }
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-v1-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let _delay = cys::pack::EnvGuard::set("CYS_AUTORESTORE_RETRY_DELAY_MS", "0");
+        let _extra = cys::pack::EnvGuard::set("CYS_RESTORE_LAST_CHANCE", "0");
+        let _hud = cys::pack::EnvGuard::remove("HUD_STATE_DIR");
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let args = ["-c".to_owned(), r#"
+import os, json, sys
+from pathlib import Path
+d = Path(os.environ["HOME"])
+assert Path(os.environ["HUD_STATE_DIR"]) == d / "office-bridge"
+run = os.environ["PHOENIX_NOTICE_RUN"]
+first = run.endswith("-0")
+rows = [["worker", 7]] if first else [["reviewer", 8]]
+(d / "phoenix/journal-default.json").write_text(json.dumps(dict(feed_fresh=[run, rows])))
+sys.exit(int(first))
+"#.to_owned()];
+        super::loop_auto_restore(&daemon, "python3", &args, &[], &dir.join("phoenix-restore.log"));
+        let mut notices = super::RestoreNotices::default();
+        super::finish_restore_notice(&daemon, &dir, Some(0), "stale", &mut notices);
+        std::fs::write(dir.join("phoenix/journal-default.json"),
+            r#"{"feed_fresh":["both",[["worker",9]]],"feed_held":["both",[["master",2,"agent_unknown"]]]}"#).unwrap();
+        for _ in 0..2 {
+            super::finish_restore_notice(&daemon, &dir, Some(1), "both", &mut notices);
+        }
+        let feed = daemon.feed_items.lock().unwrap();
+        let info: Vec<_> = feed.iter().filter(|i| i.title == "새 대화로 시작했습니다").collect();
+        assert_eq!(info.len(), 2);
+        assert!(info.iter().all(|i| crate::state::is_notice_feed_kind(&i.kind) && i.kind == "warn" && i.surface_id.is_none()));
+        for part in ["작업", "7번", "검토", "8번", "지우지"] {
+            assert!(info[0].body.contains(part));
+        }
+        assert!(info[1].body.contains("9번"));
+        assert_eq!(feed.iter().filter(|i| i.kind == "error" && i.body.contains("2번")).count(), 1);
+        drop(feed);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_many_without_master_survives_until_success() {
+        let dir = std::env::temp_dir().join(format!("cys-y1-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let other = daemon.push_feed_notification("error", "다른 알림", "별건", None);
+        let mut notices = super::RestoreNotices::default();
+        std::fs::write(dir.join("phoenix/journal-default.json"),
+            r#"{"feed_held":["both",[["master",null,"account_not_carried"],["worker",7,"agent_unknown"]]]}"#).unwrap();
+        super::finish_restore_notice(&daemon, &dir, Some(1), "both", &mut notices);
+        let id = notices.pending.unwrap();
+        {
+            let feed = daemon.feed_items.lock().unwrap();
+            let item = feed.iter().find(|i| i.request_id == id).unwrap();
+            assert_eq!(item.title, super::RESTORE_NOTICE_MANY_TITLE);
+            assert_eq!(item.surface_id, None);
+        }
+        // 재기동하면 피드는 돌아오고 이번 복원의 기억은 비어 있다.
+        let mut next = super::RestoreNotices::default();
+        super::finish_restore_notice(&daemon, &dir, None, "failed", &mut next);
+        assert!(daemon.feed_item_pending(&id));
+        std::fs::write(dir.join("phoenix/journal-default.json"), r#"{"feed_held":["ok",[]]}"#).unwrap();
+        super::finish_restore_notice(&daemon, &dir, Some(0), "ok", &mut next);
+        assert!(!daemon.feed_item_pending(&id));
+        assert!(daemon.feed_item_pending(&other));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_current_empty_held_replaces_seat_guidance() {
+        let dir = std::env::temp_dir().join(format!("cys-y1-held-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let other = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "별건", None);
+        let mut notices = super::RestoreNotices::default();
+        let mut finish = |code, run: &str| {
+            super::finish_restore_notice(&daemon, &dir, code, run, &mut notices);
+            notices.pending.clone()
+        };
+        let journal = dir.join("phoenix/journal-default.json");
+        std::fs::write(&journal, r#"{"feed_held":["first",[["master",null,"writer_live"]]]}"#).unwrap();
+        let first = finish(Some(1), "first").unwrap();
+        std::fs::write(&journal, r#"{"feed_held":["last",[]]}"#).unwrap();
+        for (code, run) in [(1, "unreadable"), (3, "degraded"), (5, "breaker"), (6, "corrupt")] {
+            assert_eq!(finish(Some(code), run).as_deref(), Some(first.as_str()));
+        }
+        let last = finish(Some(1), "last").unwrap();
+        assert!(!daemon.feed_item_pending(&first));
+        assert!(daemon.feed_item_pending(&last));
+        assert!(daemon.feed_item_pending(&other));
+        assert_ne!(first, last);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_prior_roles_and_program() {
+        with_y3_feed(|daemon, dir| {
+            let _shell = cys::pack::EnvGuard::set("CYS_SHELL", "/bin/sh");
+            let s = daemon.create_surface(None, Some("exec sleep 30".into()), None, Some("worker".into()), 24, 80).unwrap();
+            crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+            daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+            s.seat_cache.store(crate::governance::SeatState::Occupied.as_u8(), std::sync::atomic::Ordering::Relaxed);
+            std::fs::write(dir.join("topology.json"), r#"{"entries":[{"role":"worker","agent":"claude"}]}"#).unwrap();
+            let mut titles = Vec::new();
+            // 배치에서 빠진 자리 · 다른 프로그램이 뜬 자리 = 여러 창 그대로 · 사람이 닫은 자리만 남음 = 보통 제목.
+            for (role, agent, closed) in [("reviewer", "claude", false), ("worker", "codex", false), ("reviewer", "claude", true)] {
+                *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+                let mut notices = super::RestoreNotices::default();
+                for (run, rows) in [("both", serde_json::json!([["master",null,"writer_live"],[role,7,"agent_unknown"]])),
+                                    ("own", serde_json::json!([["master",null,"writer_live"]]))] {
+                    if closed && run == "own" { daemon.tombstones.lock().unwrap().insert(role.into()); }
+                    y3_held(dir, run, rows);
+                    super::finish_restore_notice(daemon, dir, Some(1), run, &mut notices);
+                }
+                titles.push(daemon.feed_items.lock().unwrap().iter().find(|i| Some(&i.request_id) == notices.pending.as_ref()).unwrap().title.clone());
+                daemon.feed_items.lock().unwrap().clear();
+            }
+            let mut child = s.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(titles, [super::RESTORE_NOTICE_MANY_TITLE, super::RESTORE_NOTICE_MANY_TITLE, super::RESTORE_NOTICE_TITLE]);
+        });
+    }
+
+    #[test]
+    fn cysr_1128_recent_and_refused() {
+        for (reason, word) in [("recent_human_input", "방금"), ("close_refused", "닫지 못")] {
+            let (why, action) = super::held_guidance(reason).unwrap();
+            assert!(why.contains(word) && action.contains("재시작"));
+        }
+    }
+
+    // 1.1.28(TICKET=cysr-1128-smalls2-1226): 총괄을 깨우는 글은 보류한 까닭에 맞는 말만 한다.
+    #[test]
+    fn cysr_1128_wake_text_fits_the_reason() {
+        let ask = "원래 어떤 프로그램을 쓰셨나요";
+        let row = |why: &str| ("worker".to_string(), Some(7), why.to_string());
+        for why in ["human_input", "recent_human_input", "close_refused", "seat_state_unknown"] {
+            let text = super::restore_wake_text("run", "7번 창", &[row(why)]);
+            assert!(!text.contains(ask) && text.contains("지우거나 닫지 말고"), "{why}: {text}");
+            let both = super::restore_wake_text("run", "창 둘", &[row(why), row("agent_unknown")]);
+            assert!(both.contains(ask) && both.contains("지우거나 닫지 말고"), "{why}: {both}");
+        }
+        let text = super::restore_wake_text("run", "7번 창", &[row("agent_unknown")]);
+        assert!(text.contains(ask) && !text.contains("지우거나 닫지 말고"), "{text}");
+    }
+
+    #[test]
+    fn cysr_1128_unknown_zero_keeps_notice() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            super::finish_restore_notice(daemon, dir, None, "failed", &mut notices);
+            let id = notices.pending.clone().unwrap();
+            std::fs::write(dir.join("phoenix/journal-default.json"), r#"{"feed_held":["now",[]],"feed_unknown":true}"#).unwrap();
+            super::finish_restore_notice(daemon, dir, Some(0), "now", &mut notices);
+            assert!(daemon.feed_item_pending(&id));
+            y3_held(dir, "old", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "old", &mut notices);
+            assert!(!daemon.feed_item_pending(&id));
+        });
+    }
+
+    // TICKET=cysr-1128-table6-1226 · A7㉡: 앞 데몬이 낸 보통 제목은 다 돌아와도 안 걷혔다.
+    #[test]
+    fn cysr_1128_table6_success_clears_the_plain_notice_of_a_previous_daemon() {
+        with_y3_feed(|daemon, dir| {
+            y3_held(dir, "first", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(1), "first", &mut Default::default());
+            let other = daemon.push_feed_notification("error", "다른 알림", "별건", None);
+            let plain = || daemon.feed_items.lock().unwrap().iter()
+                .filter(|i| i.status == "pending" && i.title == super::RESTORE_NOTICE_TITLE).count();
+            assert_eq!(plain(), 1);
+            // 다른 복원에 막혀 아무것도 안 한 0(이번 회차의 기록 없음)은 걷지 않는다.
+            super::finish_restore_notice(daemon, dir, Some(0), "blocked", &mut Default::default());
+            assert_eq!(plain(), 1, "기록 없는 0 이 걷었다");
+            y3_held(dir, "done", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "done", &mut Default::default());
+            assert_eq!(plain(), 0, "다 돌아왔는데 앞 데몬의 안내가 남았다");
+            assert!(daemon.feed_item_pending(&other));
+        });
+    }
+
+    // A5: 총괄 자리가 아예 없을 때 난 다른 창의 할 일은, 총괄이 뒤에 떠도 숨지 않는 제목이어야 한다.
+    #[test]
+    fn cysr_1128_table6_no_master_keeps_the_todo_of_other_windows() {
+        with_y3_feed(|daemon, dir| {
+            assert!(!daemon.roles.lock().unwrap().contains_key("master"));
+            y3_held(dir, "now", serde_json::json!([["worker", 7, "agent_unknown"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "now", &mut Default::default());
+            let titles: Vec<_> = daemon.feed_items.lock().unwrap().iter().filter(|i| i.status == "pending").map(|i| i.title.clone()).collect();
+            assert_eq!(titles, [super::RESTORE_NOTICE_MANY_TITLE]);
+        });
+        // 보류된 자리가 없으면 종전 제목 그대로다(총괄이 뜨면 내려간다).
+        with_y3_feed(|daemon, dir| {
+            y3_held(dir, "now", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(1), "now", &mut Default::default());
+            let titles: Vec<_> = daemon.feed_items.lock().unwrap().iter().filter(|i| i.status == "pending").map(|i| i.title.clone()).collect();
+            assert_eq!(titles, [super::RESTORE_NOTICE_TITLE]);
+        });
+    }
+
+    // P5: 창이 없는 자리에 「남은 글을 확인해 보관하고」 라 하던 것.
+    #[test]
+    fn cysr_1128_table6_missing_window_is_not_told_to_be_read() {
+        let say = |role: &str, seat| super::restore_final_notice(Some(1), &[], &[(role.into(), seat, "no_launch_rounds_exhausted".into())]).unwrap();
+        for role in ["worker-3", "master"] {
+            let body = say(role, None);
+            assert!(body.contains("창이 돌아오지 않았습니다") && !body.contains("남은 글"), "{body}");
+            assert!(!body.contains("그대로 있습니다"), "있는지 재지 않은 파일을 있다고 한다: {body}");
+        }
+        assert!(say("worker-3", None).contains("총괄에게"));
+        assert!(say("master", None).contains("↻ 재시작"));
+        assert!(say("worker-3", Some(7)).contains("7번 좌석") && say("worker-3", Some(7)).contains("남은 글을 확인해"));
+    }
+
+    #[test]
+    fn cysr_1128_timeout_clears_on_success_only() {
+        with_y3_feed(|daemon, dir| {
+            let id = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "앞선 자동 복원이 15분 넘게 끝나지 않습니다 — 좌석을 확인하고 필요하면 ↻ 재시작으로 다시 시도하세요.", None);
+            let other = daemon.push_feed_notification("error", "다른 알림", "다른 안내", None);
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "failed", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(1), "failed", &mut notices);
+            super::finish_restore_notice(daemon, dir, Some(0), "busy", &mut notices);
+            assert!(daemon.feed_item_pending(&id));
+            y3_held(dir, "done", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+            assert!(!daemon.feed_item_pending(&id));
+            assert!(daemon.feed_item_pending(&other));
+        });
+    }
+
+    // TICKET=cx-cysr-fix-y3-1225 · 피드만 이어지고 데몬마다 RestoreNotices 는 새로 시작한다.
+    fn with_y3_feed(test: impl FnOnce(&std::sync::Arc<crate::state::Daemon>, &std::path::Path)) {
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-y3-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _home = ["HOME", "USERPROFILE", "LOCALAPPDATA", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        test(&crate::state::Daemon::new(dir.join("d.sock")), &dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn y3_held(dir: &std::path::Path, run: &str, rows: serde_json::Value) {
+        let data = serde_json::json!({"feed_held": [run, rows]});
+        std::fs::write(dir.join("phoenix/journal-default.json"), data.to_string()).unwrap();
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_many_across_three_daemons() {
+        with_y3_feed(|daemon, dir| {
+            let other = daemon.push_feed_notification("error", super::RESTORE_NOTICE_TITLE, "별건", None);
+            {
+                let mut feed = daemon.feed_items.lock().unwrap();
+                let mut human = feed.iter().find(|i| i.request_id == other).unwrap().clone();
+                human.request_id = "human".into();
+                human.title = super::RESTORE_NOTICE_MANY_TITLE.into();
+                feed.push(human);
+            }
+            for (run, seat) in [("one", 7), ("two", 8), ("three", 9)] {
+                y3_held(dir, run, serde_json::json!([["master", null, "writer_live"], ["worker", seat, "agent_unknown"]]));
+                super::finish_restore_notice(daemon, dir, Some(1), run, &mut super::RestoreNotices::default());
+                assert!(daemon.feed_item_pending(&other));
+                assert!(daemon.feed_item_pending("human"));
+                let feed = daemon.feed_items.lock().unwrap();
+                let many: Vec<_> = feed.iter().filter(|i| i.status == "pending" && i.title == super::RESTORE_NOTICE_MANY_TITLE
+                    && crate::state::is_daemon_issued(&i.request_id)).collect();
+                assert_eq!(many.len(), 1);
+                assert!(many[0].body.contains(&format!("{seat}번 좌석")));
+            }
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_three_empty_replaces_old_seat() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "first", serde_json::json!([["worker", 7, "writer_live"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "first", &mut notices);
+            let first = notices.pending.clone().unwrap();
+            y3_held(dir, "last", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(3), "last", &mut notices);
+            assert!(!daemon.feed_item_pending(&first));
+            let last = notices.pending.unwrap();
+            assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.request_id == last && i.status == "pending"
+                && i.body.contains("exit 3") && !i.body.contains("7번")));
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_three_with_held_seat() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            y3_held(dir, "last", serde_json::json!([["worker", 8, "agent_unknown"]]));
+            super::finish_restore_notice(daemon, dir, Some(3), "last", &mut Default::default());
+            assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.status == "pending"
+                && i.body.contains("작업 창(8번 좌석)") && i.body.contains("직접 실행해 등록")));
+            assert!(!daemon.feed_item_pending(&old));
+        });
+    }
+
+    // TICKET=cysr-fix-y4-1225 · 작업 창이 안 돌아왔는데 목록이 빈 두 길(1 = 띄우기 실패 · 3 = 준비 뒤 죽음).
+    #[test]
+    fn cx_cysr_fix_y4_unfinished_keeps_many_title() {
+        for code in [1, 3] {
+            for same_daemon in [false, true] {
+                with_y3_feed(|daemon, dir| {
+                    let pending = || daemon.feed_items.lock().unwrap().iter().filter(|i| i.status == "pending" && i.kind == "error")
+                        .map(|i| (i.title.clone(), i.body.clone())).collect::<Vec<_>>();
+                    let mut notices = super::RestoreNotices::default();
+                    y3_held(dir, "first", serde_json::json!([["master", null, "writer_live"], ["worker", 7, "agent_unknown"]]));
+                    super::finish_restore_notice(daemon, dir, Some(1), "first", &mut notices);
+                    if !same_daemon { notices = Default::default(); }
+                    y3_held(dir, "next", serde_json::json!([]));
+                    super::finish_restore_notice(daemon, dir, Some(code), "next", &mut notices);
+                    let now = pending();
+                    assert_eq!(now.len(), 1, "{code} {same_daemon} {now:?}");
+                    assert_eq!(now[0].0, super::RESTORE_NOTICE_MANY_TITLE, "{code} {same_daemon}");
+                    assert!(now[0].1.contains(&format!("exit {code}")) && !now[0].1.contains("7번"), "{now:?}");
+                    // 이번 회차를 못 읽어 새 글로 갈려도 이어지고, 다 돌아오면 걷힌다.
+                    super::finish_restore_notice(daemon, dir, Some(5), "breaker", &mut notices);
+                    assert_eq!(pending().iter().filter(|(t, _)| t == super::RESTORE_NOTICE_MANY_TITLE).count(), 1);
+                    y3_held(dir, "done", serde_json::json!([]));
+                    super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+                    assert!(pending().is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn cx_cysr_fix_y4_plain_notice_stays_plain() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            for (code, run) in [(1, "first"), (3, "next")] {
+                y3_held(dir, run, serde_json::json!([]));
+                super::finish_restore_notice(daemon, dir, Some(code), run, &mut notices);
+                assert!(daemon.feed_items.lock().unwrap().iter().all(|i| i.title != super::RESTORE_NOTICE_MANY_TITLE));
+            }
+        });
+    }
+
+    // P2(TICKET=cysr-1127-smalls-1225): 쓰던 글 때문에 보류한 자리도 할 일을 말한다.
+    #[test]
+    fn cysr_1127_human_input_hold_has_its_own_guidance() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "now", serde_json::json!([["worker", 7, "human_input"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "now", &mut notices);
+            let feed = daemon.feed_items.lock().unwrap();
+            let item = feed.iter().find(|i| Some(&i.request_id) == notices.pending.as_ref()).unwrap();
+            assert!(item.body.contains("작업 창(7번 좌석)") && item.body.contains("쓰던 글"), "{}", item.body);
+        });
+    }
+
+    // Y4-1(같은 티켓): 총괄만 보류됐고 작업 창이 돌아온 것이 보이면 보통 제목 · 못 봤으면 전처럼 「여러 창」.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1127_many_title_drops_only_when_others_are_seen_back() {
+        use crate::governance::SeatState;
+        use std::sync::atomic::Ordering::Relaxed;
+        with_y3_feed(|daemon, dir| {
+            let _shell = cys::pack::EnvGuard::set("CYS_SHELL", "/bin/sh");
+            let worker = daemon.create_surface(None, Some("exec sleep 30".into()), None, Some("worker".into()), 24, 80).unwrap();
+            crate::governance::test_wait_seat_runs(&worker, "sleep", &["30"]);
+            daemon.surfaces.lock().unwrap().insert(worker.id, worker.clone());
+            *worker.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+            let saved = |roles: &[&str]| {
+                let rows: Vec<_> = roles.iter().map(|r| serde_json::json!({"role": r, "agent": "claude"})).collect();
+                std::fs::write(dir.join("topology.json"), serde_json::json!({"entries": rows}).to_string()).unwrap();
+            };
+            let mut n = 0;
+            let mut title = || {
+                n += 1;
+                let mut notices = super::RestoreNotices::default();
+                for (run, rows) in [
+                    (format!("both-{n}"), serde_json::json!([["master", null, "writer_live"], ["worker", worker.id, "agent_unknown"]])),
+                    (format!("self-{n}"), serde_json::json!([["master", null, "writer_live"]])),
+                ] {
+                    y3_held(dir, &run, rows);
+                    super::finish_restore_notice(daemon, dir, Some(1), &run, &mut notices);
+                }
+                let feed = daemon.feed_items.lock().unwrap();
+                feed.iter().find(|i| Some(&i.request_id) == notices.pending.as_ref()).unwrap().title.clone()
+            };
+            saved(&["master", "worker"]);
+            worker.seat_cache.store(SeatState::Occupied.as_u8(), Relaxed);
+            assert_eq!(title(), super::RESTORE_NOTICE_TITLE, "돌아온 것이 보인다");
+            for seat in [SeatState::Empty, SeatState::Unknown] {
+                worker.seat_cache.store(seat.as_u8(), Relaxed);
+                assert_eq!(title(), super::RESTORE_NOTICE_MANY_TITLE, "{seat:?}");
+            }
+            worker.seat_cache.store(SeatState::Occupied.as_u8(), Relaxed);
+            saved(&["master", "worker", "reviewer"]);
+            assert_eq!(title(), super::RESTORE_NOTICE_MANY_TITLE, "검토 창이 아직 없다");
+            saved(&["master"]);
+            assert_eq!(title(), super::RESTORE_NOTICE_MANY_TITLE, "저장된 다른 자리가 없어 모른다");
+            let mut child = worker.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+
+    // restore-notice-lock-1225: 다른 복원에 막혀 아무것도 안 하고 0 으로 끝난 회차는 방금 낸 자리별 할 일을 걷지 않는다.
+    #[test]
+    fn cysr_1127_lock_zero_keeps_seat_guidance() {
+        with_y3_feed(|daemon, dir| {
+            let mut notices = super::RestoreNotices::default();
+            y3_held(dir, "second", serde_json::json!([["worker", 7, "agent_unknown"]]));
+            super::finish_restore_notice(daemon, dir, Some(1), "second", &mut notices);
+            let own = notices.pending.clone().unwrap();
+            super::finish_restore_notice(daemon, dir, Some(0), "busy", &mut notices);
+            assert!(daemon.feed_item_pending(&own));
+            y3_held(dir, "done", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+            assert!(!daemon.feed_item_pending(&own));
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_zero_requires_current_run() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            let mut notices = super::RestoreNotices::default();
+            super::finish_restore_notice(daemon, dir, None, "failed", &mut notices);
+            let own = notices.pending.clone().unwrap();
+            y3_held(dir, "other", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "busy", &mut notices);
+            assert!(daemon.feed_item_pending(&old));
+            assert!(daemon.feed_item_pending(&own)); // 1.1.27: 이 데몬이 낸 안내도 그대로 둔다
+            y3_held(dir, "done", serde_json::json!([]));
+            super::finish_restore_notice(daemon, dir, Some(0), "done", &mut notices);
+            assert!(!daemon.feed_item_pending(&old) && !daemon.feed_item_pending(&own));
+            assert!(notices.pending.is_none());
+        });
+    }
+
+    #[test]
+    fn cx_cysr_fix_y3_early_exits_ignore_marker() {
+        with_y3_feed(|daemon, dir| {
+            let old = daemon.push_feed_notification("error", super::RESTORE_NOTICE_MANY_TITLE, "옛 안내", None);
+            let mut notices = super::RestoreNotices::default();
+            for (code, run) in [(Some(5), "breaker"), (Some(6), "corrupt"), (None, "failed")] {
+                y3_held(dir, run, serde_json::json!([["worker", 7, "writer_live"]]));
+                super::finish_restore_notice(daemon, dir, code, run, &mut notices);
+                assert!(daemon.feed_item_pending(&old));
+                assert!(!notices.seats);
+            }
+        });
+    }
+
+    #[test]
+    fn cx_cysr_o2_last_chance_replaces_only_its_notice() {
+        let dir = std::env::temp_dir().join(format!("cys-o2-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = ["HOME", "USERPROFILE", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| cys::pack::EnvGuard::set(key, &dir));
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let other = daemon.push_feed_notification("error", "다른 알림", "별건", None);
+        let mut notices = super::RestoreNotices::default();
+        let mut finish = |code, run: &str| {
+            super::finish_restore_notice(&daemon, &dir, code, run, &mut notices);
+            notices.pending.clone()
+        };
+        let first = finish(Some(1), "first").unwrap();
+        std::fs::write(dir.join("phoenix/journal-default.json"),
+            r#"{"feed_held":["extra",[["worker",7,"agent_unknown"]]]}"#).unwrap();
+        let extra = finish(Some(1), "extra").unwrap();
+        assert!(!daemon.feed_item_pending(&first));
+        assert_eq!(finish(None, "spawn-failed").as_deref(), Some(extra.as_str()), "덜 말하는 글이 자리별 할 일을 밀어냈다");
+        assert!(daemon.feed_item_pending(&extra));
+        assert!(daemon.feed_item_pending(&other));
+        assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.request_id == extra && i.body.contains("7번")));
+        std::fs::write(dir.join("phoenix/journal-default.json"), r#"{"feed_held":["ok",[]]}"#).unwrap();
+        assert_eq!(finish(Some(0), "ok"), None);
+        assert!(!daemon.feed_item_pending(&extra));
+        assert!(daemon.feed_item_pending(&other));
+        assert_eq!(daemon.feed_items.lock().unwrap().iter().filter(|i| i.status == "pending" && i.title == super::RESTORE_NOTICE_TITLE).count(), 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cx_cysr_o2_held_wakes_master_once_per_run() {
+        use cys::pack::EnvGuard;
+        let _reap = crate::governance::REAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // HOME 을 바꾸는 시험끼리 — 차례는 REAP → PACK
+        let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cys-o2-wake-{}", crate::state::now_epoch().to_bits()));
+        std::fs::create_dir_all(dir.join("phoenix")).unwrap();
+        let _home = ["HOME", "ZDOTDIR", "CYS_STATE_DIR", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR", "CLAUDE_CONFIG_DIR"]
+            .map(|key| EnvGuard::set(key, &dir));
+        let _shell = EnvGuard::set("CYS_SHELL", "/bin/sh");
+        let _window = EnvGuard::set("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", "0");
+        let daemon = crate::state::Daemon::new(dir.join("d.sock"));
+        let master = daemon.create_surface(Some(dir.to_string_lossy().into_owned()), Some("exec sleep 30".into()), None, Some("master".into()), 24, 80).unwrap();
+        daemon.surfaces.lock().unwrap().insert(master.id, master.clone());
+        let count = || master.pending_queue.lock().unwrap().len();
+        let held = serde_json::json!([["worker",7,"agent_unknown"],["reviewer",8,"writer_live"]]);
+        let mut notices = super::RestoreNotices::default();
+        let mut finish = |run: &str, rows: &serde_json::Value| {
+            let data = serde_json::json!({"feed_held":[run,rows]});
+            std::fs::write(dir.join("phoenix/journal-default.json"), data.to_string()).unwrap();
+            super::finish_restore_notice(&daemon, &dir, Some(1), run, &mut notices);
+        };
+        finish("empty", &serde_json::json!([]));
+        let pending_seat = || daemon.feed_items.lock().unwrap().iter().filter(|i| i.kind == "error" && i.status == "pending").map(|i| i.surface_id).collect::<Vec<_>>();
+        finish("other", &serde_json::json!([["cso",null,"agent_unknown"]]));
+        assert_eq!(pending_seat(), [None], "다른 창의 보류는 창 번호를 싣지 않는다");
+        master.pending_queue.lock().unwrap().clear();
+        finish("self", &serde_json::json!([["worker",7,"agent_unknown"],["master",null,"writer_live"]]));
+        assert_eq!(pending_seat(), [Some(master.id)], "총괄 자신의 보류");
+        let title = || daemon.feed_items.lock().unwrap().iter().rfind(|i| i.kind == "error" && i.status == "pending").map(|i| i.title.clone());
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_MANY_TITLE), "작업 창의 할 일은 총괄이 돌아와도 남는다");
+        finish("still-self", &serde_json::json!([["master",null,"writer_live"]]));
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_MANY_TITLE), "작업 창이 돌아왔는지 모르는데 제목이 내려갔다");
+        for i in daemon.feed_items.lock().unwrap().iter_mut() { i.status = "resolved".into(); }
+        finish("only-self", &serde_json::json!([["master",null,"writer_live"]]));
+        assert_eq!(title().as_deref(), Some(super::RESTORE_NOTICE_TITLE));
+        daemon.roles.lock().unwrap().remove("master");
+        finish("absent", &held);
+        assert_eq!(count(), 0);
+        assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.kind == "error" && i.status == "pending" && i.body.contains("7번")));
+        daemon.roles.lock().unwrap().insert("master".into(), master.id);
+        super::finish_restore_notice(&daemon, &dir, Some(1), "new-daemon", &mut Default::default());
+        assert_eq!(count(), 0, "지난 회차의 글을 다시 실었다");
+        finish("current", &held);
+        assert_eq!(count(), 1);
+        let text = master.pending_queue.lock().unwrap()[0].text.clone();
+        for part in ["7번(surface:7)", "작업", "프로그램", "8번", "검토", "다른 창", "화면", "같은 대화", "쓰셨나요?",
+                     "프로그램이나 계정을 어림으로 띄우지 않는다", "이미 돌아왔으면 할 것이 없습니다"] {
+            assert!(text.contains(part), "{text}");
+        }
+        finish("current", &held);
+        assert_eq!(count(), 1);
+        drop(_window);
+        finish("extra", &held);
+        assert_eq!(count(), 2, "마지막 한 번은 새 회차");
+        for _ in 2..100 {
+            let entry = daemon.next_queue_entry("기존 글".into(), None, "test");
+            master.pending_queue.lock().unwrap().push_back(entry);
+        }
+        finish("full", &held);
+        assert_eq!(count(), 100);
+        assert!(pending_seat().contains(&Some(master.id)), "못 실었으면 사람에게");
+        assert!(daemon.feed_items.lock().unwrap().iter().any(|i| i.kind == "error" && i.status == "pending" && i.body.contains("7번")));
+        let mut child = master.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(child);
+        drop(master);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn success_runs_once() {
         let runs = loop_auto_restore_with(|_a| Some(0), Duration::from_millis(0));
         assert_eq!(runs, 1);
     }
 
+    /// TICKET=cx-cysr-fix-m4-1225 — 임베드 복원부터 기본 피드까지. cys 응답만 대역, 실제 소켓은 열지 않는다.
+    #[test]
+    fn cx_cysr_fix_m4_1225_embedded_feed() {
+        use cys::pack::EnvGuard;
+        if !cys::python_command("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 미가용 — 시험 생략");
+            return;
+        }
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = EnvGuard::remove("CYS_PHOENIX_EXTRACT_FAIL");
+        let _delay = EnvGuard::set("CYS_AUTORESTORE_RETRY_DELAY_MS", "0");
+        let _extra = EnvGuard::set("CYS_RESTORE_LAST_CHANCE", "0");
+        for stale in [false, true] {
+            let dir = std::env::temp_dir().join(format!("cys-m4-{}-{stale}", crate::state::now_epoch().to_bits()));
+            let (_, script) = extract_phoenix_embed(&dir).unwrap();
+            let sock = dir.join("cys.sock");
+            let daemon = crate::state::Daemon::new(sock.clone());
+            let rows = serde_json::json!({"entries": [{"role":"reviewer"}, {"role":"worker","agent":"claude"}]});
+            std::fs::write(dir.join("topology.json"), rows.to_string()).unwrap();
+            daemon.roles.lock().unwrap().extend([("reviewer".into(), 7), ("worker".into(), 8)]);
+            assert!(super::roles_not_back(&daemon).is_empty());
+            let driver = dir.join("driver.py");
+            std::fs::write(&driver, r#"
+import os, sys
+from types import SimpleNamespace
+from pathlib import Path
+os.environ.pop("HUD_STATE_DIR", None)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+import javis_phoenix as p
+d = os.path.dirname(sys.argv[2])
+if p.IS_WINDOWS:  # 시험의 파일 소켓은 파이프가 아니다(state.rs 시험 분기와 동일).
+    p.state_dir_for = lambda s: d
+p._resolve_cys = lambda s: None
+p.get_boot_epoch = lambda s: "m4"
+p.c6_reap_stale_surfaces = lambda s: {}
+p.BREAKER_N = 3
+p.SPAWN_SETTLE = p.SPAWN_BACKOFF = 0
+p._ps_table = p._agents_json = lambda: None
+p.restore_supports_per_entry_cwd = p.restore_emits_launch_mark = lambda s: True
+p.master_seat_cwd = lambda *a: None
+entries = dict(reviewer=dict(cwd=d), worker=dict(agent="claude", cwd=d, session_id="S"))
+p.observe_and_persist_roster = lambda s: (entries, set())
+p._status_json = lambda s: {"surfaces": [dict(role=r, surface_ref="surface:%d" % n, seat="empty",
+                                              exited=False, created_at=1) for n, r in enumerate(entries, 7)]}
+project = Path(p._session_project_dir(entries["worker"]))
+project.mkdir(parents=True, exist_ok=True)
+(project / "S.jsonl").write_text("{}")
+out = ("· reviewer: agent 미상 — 건너뜀\n"
+       "· worker: 빈 좌석(surface:8)이 이 역할을 쥐고 있어 새 좌석이 다른 번호로 바뀐다"
+       " — 기동 보류 · 회수 거절: surface.close only_if_empty denied: queue_not_empty")
+p.cys = lambda *a, **kw: SimpleNamespace(returncode=1, stdout=out, stderr="")
+if os.environ["STALE"] == "true" and Path(p.journal_path(sys.argv[2], "default")).exists():
+    sys.exit(1)  # 둘째 시도가 결과를 쓰지 못했다
+p.main()
+"#).unwrap();
+            let args = [driver, script, "--socket".into(), sock, "restore".into(), "--auto".into()]
+                .map(|p| p.to_string_lossy().into_owned());
+            let mut env = ["HOME", "USERPROFILE", "LOCALAPPDATA", "CYS_ACCOUNT_DIR", "CYS_PACK_DIR"]
+                .map(|k| (k.to_string(), dir.to_string_lossy().into_owned())).to_vec();
+            env.push(("STALE".into(), stale.to_string()));
+            let log = dir.join("phoenix-restore.log");
+            super::loop_auto_restore(&daemon, "python3", &args, &env, &log);
+            let output = std::fs::read_to_string(log).unwrap();
+            assert!(output.contains("직접 실행해 등록") && output.contains("남은 글"), "{output}");
+            let feed = daemon.feed_items.lock().unwrap();
+            let notices: Vec<_> = feed.iter().filter(|i| [super::RESTORE_NOTICE_TITLE, super::RESTORE_NOTICE_MANY_TITLE].contains(&i.title.as_str())).collect();
+            assert_eq!(notices.len(), 1);
+            // 이 데몬에는 총괄이 없다 — 다른 창의 할 일이 든 글은 총괄이 떠도 숨지 않는 제목이다(1.1.28 cysr-1128-table6-1226).
+            assert_eq!(notices[0].title, if stale { super::RESTORE_NOTICE_TITLE } else { super::RESTORE_NOTICE_MANY_TITLE });
+            let body = &notices[0].body;
+            if stale {
+                assert!(body.contains("좌석을 확인") && !body.contains("직접"), "{body}");
+            } else {
+                for expected in ["검토 창(7번 좌석)", "원래 계정", "직접 실행해 등록", "작업 창(8번 좌석)", "남은 글", "보관", "직접 재개"] {
+                    assert!(body.contains(expected), "{body}");
+                }
+                assert!(!body.contains(|c: char| c.is_ascii_alphabetic()), "{body}");
+            }
+            drop(feed);
+            drop(daemon);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 못 돌아온 자리 = 저장된 목록에는 있는데 살아 있지 않은 역할 · 사람이 닫은 자리는 뺀다.
+    #[test]
+    fn roles_not_back_lists_saved_seats_that_are_not_live() {
+        let dir = std::env::temp_dir().join(format!("cys_notback_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows: Vec<_> = ["worker", "cso", "master"].iter().map(|r| serde_json::json!({"role": r, "agent": "claude"})).collect();
+        std::fs::write(dir.join("topology.json"), serde_json::json!({"entries": rows, "tombstones": ["worker"]}).to_string()).unwrap();
+        let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
+        assert_eq!(super::roles_not_back(&daemon), ["cso", "master"]);
+        daemon.roles.lock().unwrap().insert("master".into(), 1);
+        assert_eq!(super::roles_not_back(&daemon), ["cso"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cx_cysr_fix_v1_1225_mixed_guidance() {
+        for reason in ["no_intact_resume_attempt", "no_launch_rounds_exhausted", "seat_profile_refused", "unobserved", "seat_state_unknown"] {
+            assert!(super::held_guidance(reason).is_some(), "{reason}");
+        }
+        let held: [super::HeldSeat; 2] = [("worker".into(), Some(7), "writer_live".into()), ("reviewer".into(), Some(8), "future".into())];
+        let body = super::restore_final_notice(Some(1), &[], &held).unwrap();
+        for part in ["작업 창(7번 좌석)", "사용이 끝나면", "검토 창(8번 좌석)", "확인"] {
+            assert!(body.contains(part), "{body}");
+        }
+    }
+
     /// 794 r3 — 자동 복원의 끝이 비0 이면 알린다 · 0 은 조용하다 · 멈춘 앞선 복원은 상한에서 놓는다.
     #[test]
     fn restore_final_notice_and_foreign_wait() {
-        assert_eq!(restore_final_notice(Some(0)), None);
+        let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(restore_final_notice(Some(0), &roles(&["cso"]), &[]), None);
         for code in [Some(1), Some(3), Some(5), Some(6), None] {
-            assert!(restore_final_notice(code).is_some(), "{code:?}");
+            assert!(restore_final_notice(code, &[], &[]).unwrap().contains("좌석을 확인"), "{code:?}");
         }
+        // 1.1.24(bootcso-1224): 못 돌아온 자리를 카드와 같은 이름으로 말한다 · 같은 이름은 한 번 · 코드 이름은 안 낸다.
+        let body = restore_final_notice(Some(1), &roles(&["cso", "worker", "worker-2"]), &[]).unwrap();
+        assert!(body.starts_with("운영 관리 · 작업 창이 아직 돌아오지 않았습니다"), "{body}");
+        assert!(!body.contains("cso") && !body.contains("worker"), "{body}");
         assert_eq!(FOREIGN_RESTORE_WAIT, Duration::from_secs(960));
         let left = std::cell::Cell::new(3);
         let held = || {
@@ -6199,6 +7263,7 @@ mod auto_restore_tests {
     /// ★CYS_AUTORESTORE_RETRY_DELAY_MS override 파싱(기본 60000·override 반영).
     #[test]
     fn retry_delay_env_override() {
+        let _serial = EXTRACT_FAIL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 기본값
         std::env::remove_var("CYS_AUTORESTORE_RETRY_DELAY_MS");
         assert_eq!(autorestore_retry_delay(), Duration::from_millis(60_000));
@@ -8446,6 +9511,12 @@ mod pty_admission_tests;
 mod agent_queue_tests;
 #[cfg(test)]
 mod direct_agent_tests;
+#[cfg(test)]
+mod sweep_1224_tests;
+#[cfg(test)]
+mod answer_gate_tests;
+#[cfg(test)]
+mod win_resume_tests; // TICKET=cysr-1124-win-resume-1217 B1 ② cursor_left
 
 #[cfg(test)]
 mod receipt_framing_tests {

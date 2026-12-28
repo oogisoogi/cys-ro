@@ -1640,6 +1640,8 @@ fn master_hold(daemon: &Arc<Daemon>, sid: u64) -> Result<Arc<crate::state::Surfa
         if let Some(h) = crate::governance::machine_direct_hold(daemon, &surface, axes) {
             return Err(InboxHold::Gate(h));
         }
+    } else if crate::answer_gate::dialog_on(daemon, &surface) {
+        return Err(InboxHold::Gate(crate::governance::MachineHold::Modal)); // ★1.1.25 옛 스위치와 독립 — 승인·질문 창 위에는 쓰지 않는다
     }
     Ok(surface)
 }
@@ -1733,7 +1735,7 @@ fn inject_master_confirmed(
     let job = crate::agent_write::AgentJob {
         attempt: None,
         request,
-        plan: crate::agent_write::Plan::paste(envelope).with_submit(500, 0),
+        plan: crate::handlers::daemon_made_plan(daemon, surface, envelope).with_submit(500, 0),
         proof,
         journal: Some(journal),
         resume: None,
@@ -1742,7 +1744,7 @@ fn inject_master_confirmed(
         note_body: true, // the old Inject arm recorded every envelope (owner None)
         body_owner: None,
     };
-    let ok = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(job))).is_ok();
+    let ok = surface.write_tx.try_send(crate::state::WriteReq::Agent(Box::new(surface.marked_submit_job(job)))).is_ok();
     if !ok {
         surface.inject_track.undo_handoff(mark);
     }
@@ -4433,6 +4435,45 @@ mod tests {
         assert_eq!(h3_drain(&d, 1), vec![id2], "간격 뒤 종전 즉시 주입");
         assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 2);
         h3_done(&m);
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-fence2-1226) 오너가 채널로 보낸 여러 줄 지시는 claude 좌석에 줄마다 싸여 간다 — 봉투 머리(`[CH:…|#번호]`)가 첫 표식의 맨 앞이고
+    /// 표식을 걷으면 봉투가 글자까지 같다. 두 줄 글은 종전 봉투와 같은 바이트다.
+    #[cfg(unix)]
+    #[test]
+    fn multi_line_channel_text_is_fenced_line_by_line_with_its_envelope_head_first() {
+        use std::sync::atomic::Ordering;
+        for (tag, text) in [("ch-six", "보고서를 다시 봐 주세요\n1. 표\n2. 그림\n\n3. 맺음말\n끝"), ("ch-two", "첫 줄\n둘째 줄")] {
+            let d = tmp_daemon(tag);
+            seed_registered(&d, "slack", "t");
+            call(&d, "allow", json!({"channel": "slack", "sender_id": "U1"}), None);
+            let out = std::env::temp_dir().join(format!("cys-fence2-{tag}-{}", std::process::id()));
+            let m = d
+                .create_surface(None, Some(format!("stty raw -echo; exec cat > '{}'", out.display())), None, Some("master".into()), 24, 80)
+                .expect("master");
+            crate::governance::test_wait_seat_runs(&m, "cat", &[]);
+            d.roles.lock().unwrap().insert("master".into(), m.id);
+            *m.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+            m.agent_seen.store(true, Ordering::Relaxed);
+            m.bracketed_paste.store(true, Ordering::Relaxed);
+            crate::governance::h_paint(&m, crate::governance::H_IDLE_SCREEN);
+            let r = call(&d, "inbound", inbound_params("slack", "U1", "slack:f2", text, "user"), own_pid());
+            assert_eq!(r["result"]["action"], json!("delivered"), "{tag}: {r}");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let read = || String::from_utf8(std::fs::read(&out).unwrap_or_default()).unwrap_or_default();
+            while !read().ends_with('\r') && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let got = read();
+            let _ = std::fs::remove_file(&out);
+            let bare = got.replace("\x1b[200~", "").replace("\x1b[201~", "");
+            let id = r["result"]["inbox_id"].as_i64().unwrap();
+            assert!(bare.starts_with("[CH:slack|U1|") && bare.ends_with(&format!("|#{id}] {text}\r")), "{tag}: {bare:?}");
+            assert!(got.starts_with("\x1b[200~[CH:slack|U1|"), "{tag}: 봉투 머리가 맨 앞이다: {got:?}");
+            let want = if tag == "ch-six" { 5 } else { 1 };
+            assert_eq!(got.matches("\x1b[200~").count(), want, "{tag}: {got:?}");
+            h3_done(&m);
+        }
     }
 
     /// [H3 steer 핀] busy(작업 중) master 에는 종전대로 즉시 주입한다(원격 steer · C0 p95<10s). 전후 GREEN.

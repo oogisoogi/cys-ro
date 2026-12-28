@@ -4,8 +4,8 @@
 // 최소 계약 4칸 = [data-min=confirms|lastSendStep|masterHealth|errors] · 화면 바꾸기는 공통 자리(#view-switch).
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
-import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
-import { absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
+import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
+import { asksWorkView, absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
@@ -71,7 +71,13 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     sendBtn.setAttribute("aria-label", "보내기");
     sendBtn.title = "보내기";
     const foot = el("div", "cv-form-foot");
-    foot.append(el("div", "cv-hint", "Enter 보내기 · Shift+Enter 줄바꿈"), sendBtn);
+    // (1.1.24 · skydive-1a M2) 화면 조작 멈춤 — 「하는 중…」 동안만 보임
+    const stopBtn = el("button", "cv-screen-stop", "멈춤");
+    stopBtn.type = "button";
+    stopBtn.setAttribute("aria-label", "화면 조작 멈춤");
+    stopBtn.hidden = true;
+    stopBtn.addEventListener("click", () => void act.screenStop());
+    foot.append(el("div", "cv-hint", "Enter 보내기 · Shift+Enter 줄바꿈"), stopBtn, sendBtn);
     const notice = el("div", "cv-notice");
     notice.setAttribute("role", "status");
     // (TICKET=cysr-1119-s11 · TC3) 끌어 놓은 파일 칩 줄 = 입력칸 카드 맨 위(받는 자리 = main.ts 전역 drag-drop · 이 화면은 그리기·빼기만) · 칩 없으면 숨김
@@ -229,7 +235,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
 
     const submit = () => {
       const text = input.value;
-      if (!text.trim() && act.state.files.length === 0) return;
+      if (!text.trim() && act.state.files.length === 0 && !act.screenPending) return; // (skydive-1a) 카드가 떠 있으면 빈 Enter = 수락
       forceBottom = true; // 사람이 보내면 맨 아래(받아들인 말만 · 아래에서 되돌림)
       if (act.submitInput(text, win)) { // (TC3) 칩이 있으면 core 가 글 끝에 @경로를 펼쳐 보내고 비움(빠른 답 = act.submit · 칩 무관)
         input.value = ""; // 받아들인 말만 비운다 — 막힌 말(`/clear` 등)은 고칠 수 있게 남긴다
@@ -244,8 +250,13 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       syncSend();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && (act.screenEscape() || act.screenStop())) { // (skydive-1a) 카드 거절 · 하는 중이면 멈춤
+        e.preventDefault();
+        return;
+      }
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 무시(§9-2)
       e.preventDefault();
+      if (e.repeat) return; // 누르고 있는 Enter — 승인 창을 닫은 Enter 가 자판을 돌려받은 이 칸의 글을 보내지 않게
       submit();
     };
     const onSubmit = (e: Event) => {
@@ -313,6 +324,13 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       if (pg) li.append(pg);
       const note = shownNote(s.msgs, m); // (kfix2 ②) 겹친 말 안내 = 지금 앞 말 상태로(확인 못 함이면 「앞 말이 끝나면」 약속 0)
       if (note) li.append(el("div", "cv-note", note));
+      // (1.1.25 · ui-voice-1224 묶음 2 ㉠) 안내가 「작업 화면」 을 말하면 그리로 가는 단추를 함께 — 선택지 창 · 쓰다 만 글 · 첫 기동 확인 · 10분 지난 말
+      if (asksWorkView(note)) {
+        const b = el("button", "cv-retry cv-towork", "작업 화면에서 보기");
+        b.type = "button";
+        b.addEventListener("click", () => act.goView("work"));
+        li.append(b);
+      }
       // (TICKET=cysr-1121-ui K R1) 하던 일 중간에 받아 읽힌 말 — ★(kfix ③) 그 뒤 마스터 글은 이 말에 붙이지 않고 「마스터」 줄로(U25-B·D 실측).
       //   (kfix2 ②′) 확인 못 함이면 「받아 읽었어요」 단정 없는 문구 — absorbedNote 한 곳.
       const ab = absorbedNote(m);
@@ -321,7 +339,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       if (m.step === "slow") li.append(el("div", "cv-note cv-slow-health", `마스터 상태: ${HEALTH_LABEL[s.health]} — 다시 보내지 않고 계속 확인해요.`));
       // (조각 3) 같은 말 겹침: 앞 말이 끝나기 전에는 누를 단추가 없다(불명·확인 중 = 다시 보내기 0).
       const dupBlocked = m.code === DUP && dupPending(s.msgs, m.text, m.id);
-      if (needsClick(m) && !dupBlocked) {
+      if (canSendNow(m) && !dupBlocked) {
         const b = el("button", "cv-retry cv-confirm", m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
         b.type = "button";
         b.addEventListener("click", (e) => {
@@ -424,6 +442,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       live.textContent = st ? `마지막 보낸 말: ${stepLabel(s.msgs[s.msgs.length - 1])}` : "아직 보낸 말 없음"; // (kfix ②) 말 이름과 같은 판정
       live.dataset.step = st ?? "";
       notice.textContent = s.notice ?? "";
+      stopBtn.hidden = !act.screenBusy;
       const prevTop = log.scrollTop;
       mdKept.beforeClear();
       const stuck = forceBottom || stickToBottom(log); // (V6) 48px 문턱(1.1.18 = 4px)

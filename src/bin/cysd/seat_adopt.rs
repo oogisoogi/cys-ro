@@ -1518,6 +1518,7 @@ fn adopt_one(daemon: &Arc<Daemon>, dir: &Path, skid: &str) -> (Outcome, Option<P
         &[],
         rec.claude_config_dir.clone(),
         None,
+        None,
         Some(AdoptSeat { rec, spawned, token }),
     ) {
         Ok(_) => (mk("adopted", "ok".into(), role), None),

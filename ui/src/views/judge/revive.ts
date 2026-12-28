@@ -65,18 +65,21 @@ export const LIMIT_LOGIN_BANDS = true;
 export const AUTH_RULES: readonly string[] = ["not_logged_in", "auth_401", "token_expired", "login_required"];
 /** 사건 근거 창 = 데몬 AUTH_INTERLOCK_WINDOW_SECS(300초)와 같은 값. */
 export const STALL_EVENT_MS = 300_000;
-/** 한도 수치가 이보다 낡았으면(또는 나이 모름) 한도 판정 안 함 = usagebar USAGE_STALE_SECS(30분 · 거짓 띠 0). */
+/** 한도 수치가 이보다 낡았으면(또는 나이 모름) 한도 판정 안 함 = usagebar USAGE_STALE_SECS(30분 · 거짓 띠 0) — 예외 = 리셋이 앞에 있는 100%(usageLimit). */
 export const LIMIT_STALE_SECS = 1800;
 
 export type Stall = { why: "limit"; resetsAt: number | null } | { why: "login"; rule: string } | null;
 
 /** 좌석 행 `usage`(accounts.rs seat_usage_wire) → 한도 읽기(순수 · 시각 ms). limited = 100% 이상 창이 있고 리셋 전(리셋 = 그 창들 중 가장 늦은 것 · 모름 = null)
- *  · fresh = 신선한 수치가 있으나 한도 아님 · none = 수치 없음·낡음·나이 모름(판정 안 함). */
+ *  · fresh = 신선한 수치가 있으나 한도 아님 · none = 수치 없음·낡음·나이 모름(판정 안 함).
+ *  ★(TICKET=cysr-1125-seamfix-1224) 한도에 걸린 좌석은 새 응답이 없어 나이가 계속 는다 — 리셋 시각이 앞에 있는 100% 는 나이와 상관없이 한도다(한 리셋 안에서 사용률은 줄지 않는다).
+ *   예외 둘: ① 그 계정의 더 새 값(newer)이 100 아래 = 초기화권을 썼다 → 그 창은 한도가 아니다 ② 로그인을 바꾼 좌석(rate_in_use=false)의 값은 옛 계정 것 → 종전대로 30분까지만. */
 export type LimitRead = { state: "limited"; resetsAt: number | null } | { state: "fresh" } | { state: "none" };
-export function usageLimit(usage: unknown, nowMs: number): LimitRead {
-  const u = usage as { rate?: unknown; rate_age_secs?: unknown } | null | undefined;
+export function usageLimit(usage: unknown, nowMs: number, newer: readonly unknown[] = []): LimitRead {
+  const u = usage as { rate?: unknown; rate_age_secs?: unknown; rate_in_use?: unknown } | null | undefined;
   const age = u?.rate_age_secs;
-  if (!u || !Array.isArray(u.rate) || typeof age !== "number" || !Number.isFinite(age) || age > LIMIT_STALE_SECS) return { state: "none" };
+  if (!u || !Array.isArray(u.rate) || typeof age !== "number" || !Number.isFinite(age)) return { state: "none" };
+  const stale = age > LIMIT_STALE_SECS;
   let hit = false;
   let any = false;
   let resetsAt: number | null = null;
@@ -86,14 +89,40 @@ export function usageLimit(usage: unknown, nowMs: number): LimitRead {
     if (!r || typeof r.used_pct !== "number" || !Number.isFinite(r.used_pct)) continue;
     const at = typeof r.resets_at === "number" && Number.isFinite(r.resets_at) ? r.resets_at * 1000 : null;
     if (at !== null && at <= nowMs) continue; // 이미 리셋된 창 = 지금 값이 아니다
+    if (stale && (r.used_pct < 100 || at === null || u.rate_in_use === false)) continue; // 낡은 값 가운데 아직 참인 것 = 리셋이 앞에 있는 100%
     any = true;
-    if (r.used_pct < 100) continue;
+    if (r.used_pct < 100 || droppedBelow(newer, (r as { label?: unknown }).label)) continue;
     hit = true;
     if (at === null) unknownReset = true;
     else if (resetsAt === null || at > resetsAt) resetsAt = at;
   }
   if (hit) return { state: "limited", resetsAt: unknownReset ? null : resetsAt };
   return any ? { state: "fresh" } : { state: "none" };
+}
+
+/** 더 새 값에서 같은 이름의 창이 100 아래인가. */
+function droppedBelow(newer: readonly unknown[], label: unknown): boolean {
+  return typeof label === "string" && newer.some((x) => {
+    const w = x as { label?: unknown; used_pct?: unknown } | null;
+    return !!w && w.label === label && typeof w.used_pct === "number" && w.used_pct < 100;
+  });
+}
+
+/** 좌석 행(surface.list · org.status) + 계정별 사용량(usage_accounts_all · 이미 받는 15초 캐시) → 한도 읽기(순수). 계정은 좌석 행의 `account` 가 확정(known)일 때만 맞춘다 —
+ *  다른 계정의 새 값으로 띠를 걷지 않는다. 그 계정의 값이 이 좌석의 값보다 **뒤에** 잰 것일 때만 「더 새 값」 이다. */
+export function seatLimit(row: unknown, accounts: readonly unknown[], nowMs: number): LimitRead {
+  const r = row as { usage?: { rate_observed_at?: unknown } | null; account?: { provider?: unknown; account_id?: unknown; state?: unknown } | null } | null | undefined;
+  const a = r?.account;
+  const seen = r?.usage?.rate_observed_at;
+  let newer: readonly unknown[] = [];
+  if (a && a.state === "known" && typeof a.account_id === "string" && typeof seen === "number") {
+    const mine = accounts.find((x) => {
+      const v = x as { provider?: unknown; account_id?: unknown } | null;
+      return !!v && v.provider === a.provider && v.account_id === a.account_id;
+    }) as { updated_at?: unknown; rate?: unknown } | undefined;
+    if (mine && typeof mine.updated_at === "number" && mine.updated_at > seen && Array.isArray(mine.rate)) newer = mine.rate;
+  }
+  return usageLimit(r?.usage, nowMs, newer);
 }
 
 /** 까닭 하나 고르기(순수) — 로그인 > 한도(로그인은 리셋으로 안 풀림) · 한도 1차 근거 = 수치 · rate_limited 사건은 수치가 없을 때만(리셋 모름). */
@@ -119,7 +148,7 @@ export type ReviveSit =
   | { kind: "unknown" }
   | { kind: "none" } // 새 설치 · 마스터 준비 중(§9-3 — 「마스터 좌석 없음」만으로 꺼짐이라 하지 않음)
   | { kind: "ok" }
-  | { kind: "gate"; sid: number } // §6-3
+  | { kind: "gate"; sid: number; waiting?: "input" } // §6-3 · (1.1.24 ㉢) waiting=input = 첫 기동 관문 창을 본 적 없는 표지(입력창 대기)
   | { kind: "idle"; sid: number } // §6-1
   | { kind: "login"; sid: number; rule: string } // (BA1) 다시 로그인 필요
   | { kind: "limited"; sid: number; resetsAt: number | null } // (BA1) 사용 한도 · 리셋 ms(모름 = null)
@@ -140,6 +169,21 @@ export function emptySeatEvidence(m: MasterRow | null | undefined): boolean {
   return neverStartedEvidence(m) || vacantNoMetaEvidence(m);
 }
 
+/** (1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de ㉢) 표지가 「첫 기동 관문 창」 이 아니라 **claude 입력창 대기**인가(순수).
+ *  부트가 30초 안에 빈 입력창을 못 봐 찍은 표지(claude_input_not_ready) — 이어진 대화(되살리기)에서 생긴다(윈 1.1.23 16:19: 쌓인 글을 처리하던 master).
+ *  데몬이 준비된 입력창을 보면 스스로 지운다(cysd gate_release). 30분 뒤 wire 는 gate_pending_stale 이고 원래 id 는 stale_of 에 있다 — 없으면(옛 데몬) 모름 = 아님. */
+export const GATE_INPUT_WAIT = "claude_input_not_ready"; // 옛 판(1.1.22·1.1.23) 표지 — 데몬은 세션 기록에 이어짐 증거가 있을 때만 푼다(master#b549bf50 B' · lib GATE_LEGACY_INPUT_NOT_READY_RELEASABLE)
+export const GATE_INPUT_WAIT_RESUMED = "claude_input_not_ready_resumed"; // 새 판 · 이어진 대화(codex 3R) · `_fresh`(새 대화)는 데몬이 안 풂 = 종전 문구
+function gateIdOf(gp: unknown): unknown {
+  if (!gp || typeof gp !== "object") return undefined;
+  const g = gp as { gate?: unknown; stale_of?: unknown };
+  return g.gate === "gate_pending_stale" ? g.stale_of : g.gate;
+}
+export function gateIsInputWait(gp: unknown): boolean {
+  const id = gateIdOf(gp);
+  return id === GATE_INPUT_WAIT || id === GATE_INPUT_WAIT_RESUMED;
+}
+
 /** 지금 마스터 사정 하나(순수). 조건마다 한 줄 = 뮤턴트 시험 단위. */
 export function reviveSituation(f: ReviveFacts): ReviveSit {
   const m = f.master;
@@ -150,7 +194,7 @@ export function reviveSituation(f: ReviveFacts): ReviveSit {
     if (f.seenBefore || f.goneMark) return { kind: "down", down: "vacant", axis: "vacant", sid: null };
     return { kind: "none" };
   }
-  if (m.gate_pending !== null && m.gate_pending !== undefined) return { kind: "gate", sid: m.surface_id };
+  if (m.gate_pending !== null && m.gate_pending !== undefined) return gateIsInputWait(m.gate_pending) ? { kind: "gate", sid: m.surface_id, waiting: "input" } : { kind: "gate", sid: m.surface_id };
   const sid = m.surface_id;
   // 이 좌석의 deadman — 그 뒤 에이전트가 살아 보이면(되살아남) 낡은 사건이다. 창이 살아 있는데 gone/exited 사건 = 낡음.
   const d = f.dead && f.dead.sid === sid && m.agent_alive !== true ? f.dead.axis : null;
@@ -190,16 +234,20 @@ export function restartPlan(sit: ReviveSit, old: MasterRow | null | undefined): 
 /** role.claim_denied 사건 칸(handlers.rs surface.create · 전부 의심). */
 export interface Denial {
   seat_blocked?: unknown;
+  takeover_requested?: unknown;
   takeover_cancelled?: unknown;
   seat_human_recent?: unknown;
 }
 
 /** 거절 뒤 다음 걸음(순수). 사건 없음 = 까닭 모름 → 자동 재시도 0(실패 안내 + 다시 누를 수 있음). */
-export function denialNext(ev: Denial | null, autoUsed: boolean): "hold_human" | "retry" | "fail" {
+export function denialNext(ev: Denial | null, autoUsed: boolean, alive = false): "hold_human" | "unresponsive" | "retry" | "fail" {
   if (!ev) return "fail";
   const human = ev.seat_human_recent === true || (typeof ev.takeover_cancelled === "string" && ev.takeover_cancelled.includes("사람 입력"));
   if (human) return "hold_human";
-  if (ev.seat_blocked === "seat_not_claimable" && !autoUsed) return "retry";
+  // 승계 요청은 생존 증거가 아니다. 빈자리 판정 불가(Unknown)도 같은 거절이다.
+  if (ev.seat_blocked !== "seat_not_claimable" || ev.takeover_requested === false) return "fail";
+  if (alive) return "unresponsive";
+  if (!autoUsed) return "retry";
   return "fail";
 }
 
@@ -271,6 +319,8 @@ export type RevivePhase =
   | { kind: "wakefail" }
   | { kind: "restarting"; at: number; before: number | null; beforeAlive: boolean }
   | { kind: "retry_wait"; at: number }
+  | { kind: "unresponsive"; sid: number; at: number }
+  | { kind: "recovered" }
   | { kind: "hold_human" }
   | { kind: "draft_block"; sid: number }
   | { kind: "restartfail"; why: string }
@@ -304,6 +354,12 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
       return { key: "restarting", tone: "err", title: "마스터를 다시 켜는 중이에요.", body: "30초쯤 걸려요.", buttons: ["restart"], locked: "restart", lockLabel: "켜는 중…" };
     case "retry_wait":
       return { key: "retry_wait", tone: "err", title: "꺼진 마스터 자리를 정리하는 중이에요.", body: "1분 뒤 저절로 한 번 더 켜 볼게요.", buttons: ["help"] };
+    case "unresponsive":
+      if (sit.kind !== "ok" && sit.kind !== "idle") break;
+      return { key: "unresponsive", tone: "err", title: "마스터 창은 켜져 있지만 답이 없어요.", body: "마스터 창에 질문이 떠 있으면 답해 주세요.", buttons: ["work", "help"] };
+    case "recovered":
+      if (sit.kind !== "ok") break;
+      return { key: "recovered", tone: "wait", title: "마스터가 다시 켜졌어요.", body: "", buttons: [] };
     case "hold_human":
       return { key: "hold_human", tone: "err", title: "마스터 창에 방금 누가 글을 쓰고 있어 기다리고 있어요.", body: "쓰던 글을 지우지 않으려고 멈췄어요. 그 창을 다 쓰신 뒤 다시 눌러 주세요.", buttons: ["restart", "work"] };
     case "draft_block":
@@ -326,6 +382,8 @@ export function reviveBand(sit: ReviveSit, ph: RevivePhase, restoring: boolean, 
     case "rest":
       break;
   }
+  // (1.1.24 ㉢) 입력창 대기 표지 = 처음 켜짐도 아니고 사람이 답할 창도 없다 — 사실대로. 「저절로」 는 약속하지 않는다(옛 표지 모름·새 대화 확인은 데몬이 안 풂 · master#16e4baf5).
+  if (sit.kind === "gate" && sit.waiting === "input") return { key: "gate", tone: "wait", title: "마스터 입력창이 준비되기를 기다려요.", body: "입력창이 준비되면 보낸 말이 전해져요. 오래 그대로면 작업 화면의 마스터 창에 바로 써 주세요.", buttons: ["work"] };
   if (sit.kind === "gate") return { key: "gate", tone: "wait", title: "마스터가 처음 켜지며 확인을 기다려요.", body: "작업 화면의 마스터 창에서 답해 주세요.", buttons: ["gate_answer"] };
   if (sit.kind === "login" || sit.kind === "limited") return stallBand(sit, now);
   if (sit.kind === "idle") return { key: "idle", tone: "err", title: "마스터가 한동안 조용해요.", body: "보낸 말은 깨어나면 차례대로 전달돼요.", buttons: ["wake"] };
@@ -349,5 +407,14 @@ function stallBand(sit: { kind: "login"; sid: number; rule: string } | { kind: "
   return { key: "limited", tone: "wait", title: STALL_TEXT.limited.title, body, buttons: [] };
 }
 
-/** 작업 화면 관문 안내(§6-3 · 앱 문구 근거 main.rs start_master 관문 처방). */
+/** 작업 화면 관문 안내(§6-3 · 앱 문구 근거 main.rs start_master 관문 처방) — 폴더 신뢰·권한 창에만 맞는 글이다(gateWorkHint 가 고른다). */
 export const GATE_WORK_HINT = "마스터 창에서 답해 주세요. 아래 방향키를 한 번 누른 뒤 Enter — 「Yes, I trust this folder」·「Yes, I accept」를 고르세요. 「No, exit」에서는 Enter 를 누르지 마세요.";
+
+/** (1.1.25 · sweep-cysui-1224 F30) 그 밖의 창(테마 · 로그인 방식 · 코드 · 모름)의 안내 — 로그인 방식 창은 첫째 줄이 구독이고 **한 칸 아래가 쓴 만큼 돈 내는 API 계정**이라 「아래로 한 번」 을 말하지 않는다. */
+export const GATE_PICK_HINT = "마스터 창의 글을 읽고 골라 주세요. 로그인 방식을 물으면 첫째 줄 「Claude account」(구독)에서 그대로 Enter — 둘째 줄은 쓴 만큼 돈이 나가요. 「No, exit」에서는 Enter 를 누르지 마세요.";
+
+/** 지금 관문 표지에 맞는 안내. 표지는 처음 본 창에 찍히고 창은 이어서 바뀌므로(테마 → 로그인 → 코드 → 폴더 신뢰 → 권한), 로그인 창이 이미 지난 두 표지에서만 방향키를 말한다. */
+export function gateWorkHint(gp: unknown): string {
+  const id = gateIdOf(gp);
+  return id === "folder-trust" || id === "bypass-disclaimer" ? GATE_WORK_HINT : GATE_PICK_HINT;
+}

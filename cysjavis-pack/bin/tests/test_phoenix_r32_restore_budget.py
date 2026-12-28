@@ -195,7 +195,7 @@ class _Stop(Exception):
     pass
 
 
-def run_scenario(name, restore_script, status_rows0=None, roles=None, topo_entries=None):
+def run_scenario(name, restore_script, status_rows0=None, roles=None, topo_entries=None, help_text=""):
     """run_restore 를 실제로 돌리고 `cys restore` 호출마다 받은 timeout 을 모은다. 스폰 단계 끝(공유 lease
     해제 지점)에서 멈춘다 — 이 검체의 관심은 스폰 상한뿐이다."""
     td = tempfile.mkdtemp(prefix="r32-run-%s-" % name)
@@ -225,7 +225,7 @@ def run_scenario(name, restore_script, status_rows0=None, roles=None, topo_entri
         if verb == "restore" and args[1:] == ("--help",):
             # ★1.1.8 병합: run_restore 가 스폰 전에 `cys restore --help` 능력 토큰(항목별 --cwd)을 1회 잰다
             #   (restore_supports_per_entry_cwd · 읽기 전용 탐침). 스폰 호출이 아니므로 상한 기록에 넣지 않는다.
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout=help_text, stderr="")
         if verb == "restore":
             state["restore_calls"].append(timeout)
             rc = restore_script(len(state["restore_calls"]), state, write_topo)
@@ -276,7 +276,12 @@ def t_run_restore():
     s = run_scenario("hang", hang)
     check("⑥ 멈춤: 첫 회 %ds → 재시도 3회는 종전 90s(꼬리 증폭 0)" % o(8),
           s["restore_calls"] == [o(8), 90, 90, 90])
+    # ★(TICKET=cysr-1124-win-resume-A-1217 · master#62a0cb79) 도움말에 증거 줄 능력 토큰이 **없는** 바이너리(옛 판 · 앱≠팩 기기) = 1.1.23 셈법 그대로 —
+    #   멈춤 뒤 8역할 독약 강등(종전 핀 유지 · 좌석이 영영 안 돌아오는 길을 만들지 않는다).
     check("⑥ 멈춤 뒤 독약 강등 경로는 불변(8역할 fresh 시도)", s["launch_calls"] == 8)
+    # 토큰이 **있는** 바이너리 = 멈춘 `cys restore` 는 어느 역할에도 기동 줄을 넣지 못했다(출력 0) → 원래 대화 시도 0회 = 새 대화 강등 보류(codex 1R MAJOR 5 · B2 ⓔ).
+    s2 = run_scenario("hang-newbin", hang, help_text="… (per-entry-cwd …) " + m.RESTORE_LAUNCH_MARK_TOKEN)
+    check("⑥ 새 바이너리(증거 줄 토큰)에서는 멈춤 뒤 원래 대화 시도 0회 = 강등 보류(fresh 0)", s2["launch_calls"] == 0)
 
     def partial(k, st, wt):
         if k == 1:                      # w1..w6 가동 · w7 빈 좌석 · w8 무 — topology 는 살아 있는 surface 로 침식

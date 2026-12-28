@@ -7,10 +7,11 @@
 ## 의존성
 
 ```bash
-python3 -c "import curl_cffi" 2>/dev/null || pip install -U "curl_cffi>=0.15.0" -q
+python3 -c "import curl_cffi"                             # 확인
+python3 -m pip install --user -U "curl_cffi>=0.15.0"   # 사용자가 설치를 원할 때만 · 가상환경이면 --user 를 뺀다
 ```
 
-설치 후 사용 가능. **미설치를 이유로 이 스텝을 건너뛰지 않는다.**
+스스로 깔지 않는다. 없으면 이 스텝을 건너뛰되 **「curl_cffi 가 없어 건너뜀」 을 결과에 적는다**(다 해 봤다고 적지 않는다).
 
 ## 다중 타겟 순차 시도
 

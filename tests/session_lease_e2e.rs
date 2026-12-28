@@ -440,7 +440,7 @@ fn same_daemon_rerestore_within_600s_keeps_the_conversation() {
     let q = |p: f64| secs[((secs.len() as f64 - 1.0) * p).round() as usize];
     eprintln!("R1 SUMMARY lease={} rounds={rr} lost={lost} rc93={rc93} restore_secs median={:.3} p95={:.3} max={:.3}",
               std::env::var("CYS_SESSION_LEASE").unwrap_or_else(|_| "on".into()), q(0.5), q(0.95), q(1.0));
-    assert_eq!(rc93, 0, "정상 조건 재복원에서 판정 불가(rc 93) {rc93}/{rr}");
+    assert_eq!(rc93, 0, "정상 조건 재복원에서 판정 불가(rc 93) {rc93}/{rr} — 까닭은 아래 「판정 불가(…)」:\n{}", rounds.join("\n"));
     assert_eq!(lost, 0, "600초 안 재복원에서 대화를 잃었다 {lost}/{rr}:\n{}\n--- fake.log\n{}", rounds.join("\n"), b.fake_log());
 }
 

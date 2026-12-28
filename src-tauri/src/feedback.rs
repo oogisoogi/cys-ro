@@ -21,7 +21,9 @@ use std::time::Duration;
 // ---------- 서버 계약 · 한 곳 ----------
 
 /// 도움 서버 주소. 로컬 확인용으로만 `CYS_FEEDBACK_BASE` 로 덮는다.
-pub const FEEDBACK_BASE_DEFAULT: &str = "https://jarvis-install.godmeyou.kr";
+/// (1.1.25 · 주소 통일) 사이트와 같은 주소. 옛 주소(jarvis-install)는 서버가 계속 받는다 — 이미 깔린 판이 부른다.
+/// ⚠ 발행 전에 `scripts/check-help-api-host.py` 가 rc 0 이어야 한다(새 주소가 아직 안 열렸으면 접수와 하루 보고가 모두 끊긴다).
+pub const FEEDBACK_BASE_DEFAULT: &str = "https://jarvis.godmeyou.kr";
 /// 한도 = 서버 §11-2·11-3 값 그대로(사진 5,242,880 · 영상 95,000,000바이트 · 딱 그 크기는 받는다).
 /// ★UI `ui/src/feedback.ts` 에도 같은 값이 있다 — 시험 `limits_match_ui_module` 이 두 곳을 대조한다.
 pub const TITLE_MAX: usize = 120;
@@ -914,6 +916,13 @@ mod tests {
         // client_key 는 서버 모양(영문숫자_- 16~64자)에 맞아야 재전송 멱등이 산다.
         let key = format!("app{}", fresh_hex());
         assert!((16..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric()), "{key}");
+    }
+
+    /// (1.1.25 · 주소 통일) 기본 접수 주소 = 사이트와 같은 주소. 옛 주소는 서버가 계속 받는다(이미 깔린 판).
+    #[test]
+    fn feedback_default_base_is_the_unified_host() {
+        assert_eq!(post_url(FEEDBACK_BASE_DEFAULT), "https://jarvis.godmeyou.kr/api/feedback");
+        assert!(crate::url_host_allowed(FEEDBACK_BASE_DEFAULT).is_ok(), "우리 새 주소의 링크를 앱이 열 수 있어야 한다");
     }
 
     #[test]

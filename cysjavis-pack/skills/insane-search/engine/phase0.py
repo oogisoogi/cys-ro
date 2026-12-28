@@ -28,8 +28,10 @@ of the generic BLOCKED — "auth required" is honest about *why* the route stops
 """
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
@@ -237,22 +239,28 @@ def _parse_vtt(text: str) -> list[dict]:
 def _ytdlp_subs(url: str, timeout: int, langs: tuple[str, ...], auto: bool) -> dict:
     """One yt-dlp subtitle route (publisher when auto=False, auto-caption when True).
 
-    Prints the chosen VTT to stdout via `-o -` so no temp files are written
-    (clean-room, side-effect-light). Returns {"ok","segments","stdout","note"}.
+    yt-dlp writes sidecar files, even with -o -. Return the chosen VTT as stdout.
     """
     flag = "--write-auto-subs" if auto else "--write-subs"
-    p = subprocess.run(
-        ["yt-dlp", flag, "--skip-download", "--sub-format", "vtt",
-         "--sub-langs", ",".join(langs), "-o", "-", url], stdin=subprocess.DEVNULL,
-        capture_output=True, text=True,
-        encoding="utf-8", errors="strict",  # OPP-16: high-integrity child text — fail-loud
-        env=utf8_env(),
-        timeout=max(timeout, 60), **NOWIN,
-    )
-    segments = _parse_vtt(p.stdout) if p.returncode == 0 else []
-    note = ("subtitles" if segments
-            else ("no-segments" if p.returncode == 0 else (p.stderr or "").strip()[:80]))
-    return {"ok": bool(segments), "segments": segments, "stdout": p.stdout, "note": note}
+    with tempfile.TemporaryDirectory() as tmp:
+        p = subprocess.run(
+            ["yt-dlp", flag, "--skip-download", "--sub-format", "vtt",
+             "--sub-langs", ",".join(langs), "-o", "subs.%(ext)s", url],
+            cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="strict",  # OPP-16: high-integrity child text — fail-loud
+            env=utf8_env(), timeout=max(timeout, 60), **NOWIN,
+        )
+        if p.returncode == 0:
+            priority = {f"subs.{lang}.vtt": i for i, lang in enumerate(langs)}
+            files = Path(tmp).glob("subs.*.vtt")
+            for path in sorted(files, key=lambda f: (priority.get(f.name, len(langs)), f.name)):
+                text = path.read_text(encoding="utf-8")
+                segments = _parse_vtt(text)
+                if segments:
+                    return {"ok": True, "segments": segments, "stdout": text, "note": "subtitles",
+                            "language": path.name[len("subs."):-len(".vtt")]}
+    note = "no-segments" if p.returncode == 0 else (p.stderr or "").strip()[:80]
+    return {"ok": False, "segments": [], "stdout": "", "note": note}
 
 
 # --- youtube -----------------------------------------------------------------
@@ -278,14 +286,14 @@ def _youtube(url: str, timeout: int, *, subs: bool = False,
             if r["ok"]:
                 return {"platform": "youtube", "ok": True, "route": "yt-dlp-subs",
                         "content": r["stdout"], "final_url": url, "attempts": attempts,
-                        "segments": r["segments"], "has_words": False}
+                        "segments": r["segments"], "has_words": False, "language": r.get("language")}
             ra = _ytdlp_subs(url, timeout, langs, auto=True)
             attempts.append(_attempt("youtube", "yt-dlp-auto-subs", ra["ok"],
                                      200 if ra["ok"] else 0, ra["stdout"], ra["note"]))
             if ra["ok"]:
                 return {"platform": "youtube", "ok": True, "route": "yt-dlp-auto-subs",
                         "content": ra["stdout"], "final_url": url, "attempts": attempts,
-                        "segments": ra["segments"], "has_words": False}
+                        "segments": ra["segments"], "has_words": False, "language": ra.get("language")}
         except FileNotFoundError:
             attempts.append(_attempt("youtube", "yt-dlp-subs", False, 0, "", "yt-dlp not installed"))
             return {"platform": "youtube", "ok": False, "route": None, "content": "",

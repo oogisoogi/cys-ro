@@ -101,13 +101,14 @@ pub fn auto_spawn(json_out: bool) -> i32 {
             return 3;
         }
     };
-    let cfg = check::read_config(&dir).unwrap_or_default();
-    if !cfg.auto {
+    let cfg = check::read_config(&dir);
+    let repair_id = cfg.is_ok();
+    if !cfg.unwrap_or_default().auto {
         print(json_out, &json!({"spawned": false, "detail": "update.auto off"}), "spawned=false (off)");
         return 0;
     }
-    // install_id 운영 생성 배선(2R M5 · B8 이관) — 판정 전에 원자 생성(손상 = 판정 불가 · 러너도 같은 rc).
-    if let Err(e) = super::buildinfo::ensure_install_id(&dir) {
+    // 자동 잡에서만 손상된 기기 번호를 복구한다. --check 는 여전히 손상을 거절한다.
+    if let Err(e) = super::buildinfo::install_id(&dir, repair_id) {
         print(json_out, &json!({"spawned": false, "detail": e}), "spawned=false (install_id)");
         return 3;
     }
@@ -246,6 +247,7 @@ fn recover_if_needed(dir: &std::path::Path, channel: &str) -> Option<Outcome> {
 
 /// `--recover`.
 pub fn recover(json_out: bool) -> i32 {
+    super::console::release_if_sole_owner(); // ★1.1.24: 로그온 작업이 띄운 자기만 쓰는 콘솔 창을 놓는다(console.rs)
     let Ok(dir) = super::buildinfo::state_dir() else { return 3 };
     let channel = check::read_config(&dir).map(|c| c.channel).unwrap_or_else(|_| "stable".into());
     let o = recover_if_needed(&dir, &channel);
@@ -264,6 +266,7 @@ pub(crate) fn relax_of(report: &Value) -> bool {
 
 /// `--run`(러너 본체).
 pub fn run(json_out: bool, hooks: &check::Hooks) -> i32 {
+    super::console::release_if_sole_owner(); // ★1.1.24: 일회 작업이 띄운 자기만 쓰는 콘솔 창을 지터 잠 전에 놓는다(console.rs)
     let rc = run_inner(json_out, hooks);
     if let Ok(dir) = super::buildinfo::state_dir() {
         super::win_task::delete_runner_task(&dir); // 일회 작업 — 끝나면 지운다(윈)
@@ -455,6 +458,43 @@ pub fn verify_payload(json_out: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn cx_cysr_fix_q1_auto_preserves_bad_id_and_restarts() {
+        use crate::update::{buildinfo, clock, ensure_private_dir, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("cys-q1-{}", clock::unique_key()));
+        ensure_private_dir(&d).unwrap();
+        let _env = crate::pack::EnvGuard::set(buildinfo::ENV_STATE_DIR, &d);
+        // 사본 폴더 자리를 파일로 막아 복구기 등록·실행 전에 끝낸다.
+        std::fs::write(d.join("runner"), b"stop").unwrap();
+        let p = buildinfo::install_id_path(&d);
+        std::fs::write(&p, b"broken").unwrap();
+        for (config, rc) in [(r#"{"auto":false}"#, 0), ("\u{feff}{\"auto\":\"off\"}", 0), ("{", 3)] {
+            std::fs::write(d.join("config.json"), config).unwrap();
+            assert_eq!(auto_spawn(false), rc);
+            assert_eq!(std::fs::read(&p).unwrap(), b"broken");
+        }
+        let records = ["state.json", "journal.json", "accepted-cysr-stable.json", "seats-stop.json"];
+        for file in records {
+            std::fs::write(d.join(file), b"keep").unwrap();
+        }
+        std::fs::write(d.join("config.json"), b"{}").unwrap();
+        for bytes in [b"broken".as_slice(), &[0xff]] {
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(auto_spawn(false), RC_RECOVER_AGENT);
+            let id = buildinfo::read_install_id(&d).unwrap();
+            assert_eq!(buildinfo::ensure_install_id(&d).unwrap(), id);
+            assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with("install_id.corrupt-") && std::fs::read(e.path()).unwrap() == bytes
+            }));
+        }
+        for file in records {
+            assert_eq!(std::fs::read(d.join(file)).unwrap(), b"keep");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     /// ★1.1.22 §13-9(cysr-1122-gates-s5-1203): 러너의 S5·S6 새 확인 = S0 판정 보고서의 깃발(실제 `Facts` 직렬화 칸 이름)이 JSON `true` 일 때만 ·
     /// 그 밖 = 꺼짐(1.1.21 길) · 자동 러너가 그 값을 `RealOps` 에 넣는다(배선 핀 = `RealOps::new` 와 `Runner::new` 사이 한 줄).

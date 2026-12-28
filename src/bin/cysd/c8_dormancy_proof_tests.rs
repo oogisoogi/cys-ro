@@ -83,7 +83,7 @@ fn c8_dormancy_production_surfaces_keep_pass_through_proof() {
     for constructor in &constructors {
         let s = match *constructor {
             "create_surface_with_env" => fx.daemon.create_surface_with_env(None, Some("sleep 30".into()), None,
-                Some("worker".into()), 24, 80, &[], None, None).expect("create_surface_with_env"),
+                Some("worker".into()), 24, 80, &[], None, None, None).expect("create_surface_with_env"),
             other => panic!("census population names a constructor this test cannot drive: {other}"),
         };
         fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());

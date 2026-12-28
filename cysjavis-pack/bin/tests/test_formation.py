@@ -950,7 +950,7 @@ def onboard_gate(m):
                 live = (REQUIRED - {"master"}) if ext else REQUIRED
                 pushes, box, _f = _onboard_harness(m, live, all_clis, True, _status(REQUIRED))
                 m.onboard_arm(S, "dept-23", _spec_b64("tp-1790300000-x" + tag))
-                real_rep, left = saved["_replace_state_obj"], [3]
+                real_rep, left = saved["_replace_state_obj"], [getattr(m, "_onboard_replace_tries", lambda: 3)()]   # 1124 ㉡ 재핀: 바깥 시도 수만큼 = 그 회차 교체가 끝내 실패
 
                 def _flaky(path, obj, _real=real_rep, _left=left, _d=os.sep + "onboard" + os.sep):
                     ent = (obj or {}).get("sent") or {}
@@ -1058,7 +1058,7 @@ def onboard_gate(m):
             S = "/tmp/ob-z3/cys.sock"
             pushes, box, _f = _onboard_harness(m, REQUIRED, all_clis, True, _status(REQUIRED))
             m.onboard_arm(S, "dept-28", _spec_b64("tp-1790300000-z3"))
-            real_rep, left = saved["_replace_state_obj"], [3]
+            real_rep, left = saved["_replace_state_obj"], [getattr(m, "_onboard_replace_tries", lambda: 3)()]   # 1124 ㉡ 재핀: 바깥 시도 수만큼 = 그 회차 교체가 끝내 실패
 
             def _lock_claim(path, obj, _real=real_rep, _left=left, _d=os.sep + "onboard" + os.sep):
                 ent = ((obj or {}).get("sent") or {}).get("master:complete") or {}

@@ -52,7 +52,7 @@ const CYS_BASE_EXACT: [&str; 31] = [
 
 /// ~/.cys 직하에서 격리하는 정확 이름(2차) — 배열 상수 길이 고정을 피하려 분리하지 않고
 /// 접두로 못 잡는 단건들을 이어 담는다.
-const CYS_BASE_EXACT2: [&str; 15] = [
+const CYS_BASE_EXACT2: [&str; 18] = [
     // ★(0.14.31 · 독립 재유도) TTL 승인 전용 저장소와 두 저장소의 **원자적 쓰기 잔재**.
     //   0.14.31 이 `expires_at` 레코드를 `approvals-ttl.json` 으로 분리했는데 인벤토리는
     //   `approvals.json` 하나였다 → 초기화 뒤에도 미만료 승인이 남는다(시크릿을 env 로 고정한
@@ -74,6 +74,8 @@ const CYS_BASE_EXACT2: [&str; 15] = [
     // 진단의 **사용 흔적**이다(src-tauri/src/feedback.rs). 비밀이 찍힌 화면일 수 있어, 남기면
     // "완전 초기화"를 한 사용자에게 스크린샷이 그대로 남는다. transfers 와 같은 등급.
     "feedback",
+    // 아직 보내지 못한 의견과 초안의 첨부도 완전 초기화 뒤에 남지 않게 한다.
+    "feedback-outbox",
     // ★(R2F-DM · 성찰 2회차 A3 m2 · 0.14.43 J2) 인앱 업데이트 **시도 기록** — 업데이트가 설치기를 띄우기 직전에 쓰고 다시 뜬 앱의 `update_attempt_report` 가 한 번 읽어 판정한다
     //   (`src-tauri/src/main.rs update_attempt_path`). 이 이름이 빠지면 완전 초기화 뒤에도 기록이 남아, 설치기가 뜬 뒤 실패했고 아직 판정 전인 구간에 초기화한 사람의 다음 기동이
     //   '업데이트가 설치되지 않았습니다' 를 낼 수 있다. `.pending-restore`·`.last-app-version`·`.gui-onboarded` 와 같은 등급(앱 마커) — 업데이트 이력을 지우는 것은 초기화의 뜻이다.
@@ -89,6 +91,10 @@ const CYS_BASE_EXACT2: [&str; 15] = [
     "agy-seat-door.json.lock",
     // (codex 1R minor 반영) 종전 판 writer 의 고정 이름 임시본(agy_door.rs 시험 「종전 고정 이름」) — 숫자 꼴 잔재와 같은 등급.
     "agy-seat-door.json.tmp",
+    // 1.1.25(cysr-1125-daemon-stop-1223): 업데이트가 적어 둔 윈도우 cysd 작업의 권한 — 남으면 초기화 뒤 새 설치가 옛 권한으로 등록된다.
+    crate::update::win_task::KEPT_RUN_LEVEL,
+    // 1.1.25(cysr-1125-final-1224): 판을 올린 뒤 연결 점검의 표지 — 남으면 초기화 뒤 새 설치가 「이 판에서 이미 점검함」 으로 읽는다.
+    crate::pack::UPGRADE_CHECK_FILE,
 ];
 
 /// ~/.cys 직하에서 격리하는 접두. `pack-dept-<name>`(유령 `pack-dept---help` 포함),
@@ -161,7 +167,7 @@ const TEMP_SWEEP_PREFIX: [&str; 7] = [
 /// 격리하면 **앱 자신(cys.exe·cysd.exe·runtime/·resources/)을 언인스톨**해 버린다.
 /// → `~/.cys` 와 같은 교리를 적용한다: **알려진 상태 항목만** 격리하고 나머지(=설치본)는 보존.
 /// 놓친 상태 파일이 남는 것은 불편이지만, 앱을 옮기는 것은 복구 불능급 사고다(fail-safe 방향).
-const WIN_STATE_EXACT: [&str; 26] = [
+const WIN_STATE_EXACT: [&str; 27] = [
     "transcripts.db",
     "analytics.db",
     "channels.db",
@@ -201,6 +207,8 @@ const WIN_STATE_EXACT: [&str; 26] = [
     //   `.DELETE-LEDGER.jsonl.tmp` 도 상태로 분류된다(실측 · 격리는 이동이라 해가 작다 · 행동 핀에 박아 두었다).
     //   격리는 **이동이고 삭제가 아니다** — 감사 이력은 격리 폴더에 남고 새 설치에는 넘어가지 않는다.
     "DELETE-LEDGER.jsonl",
+    // 1.1.25(cysr-1125-final-1224): 판을 올린 뒤 연결 점검의 출력(cysd upgrade_check.rs `LOG_NAME`).
+    "upgrade-check.log",
 ];
 
 /// 접두로 잡는 Windows 상태 항목(부서 슬러그 디렉토리·저널/스풀 디렉토리·손상 격리본).
@@ -413,6 +421,8 @@ pub struct ResetPlan {
     pub temp_sweep: Vec<PathBuf>,
     /// launchd plist(존재 시에만 등록 해제 수행 — 테스트 temp 홈에선 자연히 스킵).
     pub launchd_plist: Option<PathBuf>,
+    /// 업데이트가 떠 둔 등록 파일 사본·깨진 원본의 폴더(launchd.rs `KEPT_DIR`) — 등록 파일과 함께 우리 것만 지운다. 맥 밖 = 없음.
+    pub launchd_kept: Option<PathBuf>,
     pub purge_license: bool,
     /// strip 범위 결정에도 쓰인다 — local 을 격리했으면 local 을 가리키는 훅도 함께 해제해야
     /// dangling 이 안 남고, 보존했으면 그 훅은 **유효하므로 건드리지 않는다**(대칭 계약).
@@ -702,6 +712,11 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
+            // 우리 사본만 있으면 격리하지도 보존하지도 않는다 — finalize_launchd_removal 이 지운다. 사용자가 둔 것이 섞여 있으면 보존 항목이다.
+            #[cfg(target_os = "macos")]
+            if name == crate::launchd::KEPT_DIR && !crate::launchd::kept_has_foreign_files(&path) {
+                continue;
+            }
             let is_license = LICENSE_FILES.contains(&name.as_str());
             let is_local = name == LOCAL_OVERLAY;
             // ★P2-2 ④: `claude-` 접두는 **계정 격리 디렉토리**(claude-<슬러그>)를 겨냥한 규칙이다.
@@ -1058,7 +1073,7 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         .library
         .as_ref()
         .map(|l| l.join("LaunchAgents/com.cysjavis.cysd.plist"))
-        .filter(|p| p.exists());
+        .filter(|p| p.symlink_metadata().is_ok()); // 끊어진 링크도 지울 것이다
 
     ResetPlan {
         stamp,
@@ -1072,6 +1087,10 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         claude_tui_entries,
         temp_sweep,
         launchd_plist,
+        #[cfg(target_os = "macos")]
+        launchd_kept: Some(roots.cys_base.join(crate::launchd::KEPT_DIR)),
+        #[cfg(not(target_os = "macos"))]
+        launchd_kept: None,
         purge_license: opts.purge_license,
         purge_local: opts.purge_local,
         purge_round: opts.purge_round,
@@ -1334,13 +1353,22 @@ pub fn stop_side_effects_note() -> &'static str {
 
 /// 격리가 성공한 뒤에만 plist 파일을 지운다(P0-6 — 실패 시 자동시작을 잃지 않게).
 /// bootout 은 이미 stop 단계에서 끝났으므로 여기서는 파일 정리뿐이다.
-fn finalize_launchd_removal(plan: &ResetPlan) {
+/// 반환 = 못 지운 사본 폴더와 까닭(보고에 싣는다 — 남으면 다시 설치할 때 옛 값이 되살아난다).
+fn finalize_launchd_removal(plan: &ResetPlan) -> Option<(PathBuf, String)> {
     #[cfg(target_os = "macos")]
-    if let Some(plist) = &plan.launchd_plist {
-        let _ = std::fs::remove_file(plist);
+    {
+        if let Some(plist) = &plan.launchd_plist {
+            let _ = std::fs::remove_file(plist);
+        }
+        if let Some(kept) = &plan.launchd_kept {
+            if let Err(e) = crate::launchd::forget_kept(kept) {
+                return Some((kept.clone(), format!("launchd 등록 파일의 사본을 지우지 못했다({e}) — 이 폴더의 cysd.plist 를 직접 지우세요")));
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = plan;
+    None
 }
 
 /// launchd/schtasks 등록 해제 + cysd 전멸(TERM→대기→KILL→실측 확인).
@@ -2014,7 +2042,7 @@ pub fn execute_quarantine(
     }
 
     // ★P0-6: plist 파일 삭제는 **격리가 끝난 지금** 한다(정지 단계가 아니라).
-    finalize_launchd_removal(plan);
+    failed.extend(finalize_launchd_removal(plan));
 
     let report = ResetReport {
         trash_dir: plan.trash_dir.clone(),
@@ -2277,18 +2305,18 @@ fn command_points_into_quarantined(command: &str, cys_base: &Path, include_local
     false
 }
 
-/// `shlex.quote` 단일따옴표 출력의 역변환(CYS_PREV_STATUSLINE 원복용).
-/// 형식 밖 입력은 None — 호출부는 안전 기본값(제거)으로 처리한다.
-fn shell_unquote_single(s: &str) -> Option<String> {
-    let t = s.trim();
-    if !t.starts_with('\'') || !t.ends_with('\'') || t.len() < 2 {
-        // 따옴표 불필요 토큰(공백·특수문자 없음)은 shlex.quote 가 그대로 내보낸다.
-        if !t.is_empty() && !t.contains('\'') && !t.contains(' ') {
-            return Some(t.to_string());
+/// 명령 줄 맨 앞의 셸 낱말 하나를 따옴표를 풀어 읽는다(`shlex.quote` 가 낸 꼴 · CYS_PREV_STATUSLINE 원복용). 낱말이 안 끝나면 None.
+fn shell_first_word(s: &str) -> Option<String> {
+    let (mut word, mut quote) = (String::new(), None);
+    for c in s.chars() {
+        match quote {
+            None if c == ' ' => return Some(word).filter(|w| !w.is_empty()),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some(q) if q == c => quote = None,
+            _ => word.push(c),
         }
-        return None;
     }
-    Some(t[1..t.len() - 1].replace("'\"'\"'", "'"))
+    None
 }
 
 /// settings.json 에서 **cys 팩을 가리키는 훅·statusLine 만** 제거한다.
@@ -2604,35 +2632,13 @@ fn strip_settings_matching(
         .filter(|_| strip_statusline)
     {
         if matcher(&cmd) {
-            // ★W1(성찰 확정): 구분자는 OS별 훅 명령 형식과 1:1 이다 —
-            // unix `sh <abs>` / Windows `bash "<정슬래시 abs>"`(javis_preflight._cys_hook_cmd·
-            // pack::hook_command_for). `" sh "` 만 찾으면 Windows 에서 항상 원복 실패 →
-            // 사용자의 기존 statusLine 이 무음 삭제된다. 두 형식을 모두 인식한다.
-            let restored = cmd
-                .strip_prefix("CYS_PREV_STATUSLINE=")
-                .and_then(|rest| {
-                    rest.rfind(" sh ")
-                        .or_else(|| rest.rfind(" bash "))
-                        // win-hooks-no-bash 폴백 형식: ` <절대경로>/bash.exe "<script>"`
-                        .or_else(|| {
-                            // 따옴표 런처(공백 경로)면 여는 따옴표 앞 공백, 맨 경로면 직전 공백.
-                            let head = &rest[..rest.rfind("/bash.exe")?];
-                            match head.rfind(" \"") {
-                                Some(q) if !head[q + 2..].contains('"') => Some(q),
-                                _ => head.rfind(' '),
-                            }
-                        })
-                        .map(|i| rest[..i].to_string())
-                })
-                .and_then(|q| shell_unquote_single(&q));
-            match restored {
-                Some(prev) => {
-                    obj.insert(
-                        "statusLine".into(),
-                        serde_json::json!({"type": "command", "command": prev}),
-                    );
+            // 감싼 사람 줄은 맨 앞의 인용된 한 낱말이다(런처 글자를 찾지 않는다 — 사람 줄 안의 ` sh ` 에 속아 객체를 지웠다 · codex 2R B1).
+            match cmd.strip_prefix("CYS_PREV_STATUSLINE=").map(shell_first_word) {
+                Some(Some(prev)) => {
+                    obj["statusLine"]["command"] = prev.into(); // 사용자의 다른 칸(padding 등)은 그대로
                     removed.push("statusLine(이전 값 원복)".into());
                 }
+                Some(None) => {} // 못 읽음 — 사용자 것이 들었으니 지우지 않는다
                 None => {
                     obj.remove("statusLine");
                     removed.push("statusLine".into());
@@ -2939,6 +2945,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&td);
         assert!(q.iter().any(|p| p.ends_with(".cys/.pack-journal.d")), "{q:?}");
         assert!(!k.iter().any(|p| p.ends_with(".cys/.pack-journal.d")), "{k:?}");
+    }
+
+    #[test]
+    fn plan_quarantines_feedback_outbox_with_attachment() {
+        assert!(include_str!("../src-tauri/src/feedback.rs").contains(r#"cys::home_dir().join(".cys/feedback-outbox")"#));
+        let td = test_home("plan-feedback-outbox");
+        let r = fake_roots(&td);
+        mk(&r.temp);
+        let outbox = r.cys_base.join("feedback-outbox");
+        touch(&outbox.join("draft/screen.png"), "png");
+        let plan = build_plan(&r, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        let _ = std::fs::remove_dir_all(&td);
+        assert!(plan.quarantine.iter().any(|i| i.path == outbox));
+        assert!(!plan.keep.iter().any(|i| i.path == outbox));
     }
 
     #[test]
@@ -3369,7 +3389,7 @@ mod tests {
                         {"hooks": [{"type": "command", "command": pack_hook}]}
                     ]
                 },
-                "statusLine": {"type": "command", "command": status}
+                "statusLine": {"type": "command", "command": status, "padding": 4}
             }))
             .unwrap(),
         );
@@ -3384,8 +3404,8 @@ mod tests {
         assert_eq!(ss[0]["hooks"][0]["command"], "echo user-hook");
         // cys 만 있던 이벤트는 통째 청소.
         assert!(root["hooks"].get("Stop").is_none());
-        // statusLine 은 보존분 원복.
-        assert_eq!(root["statusLine"]["command"], "my status");
+        // statusLine 은 보존분 원복 · 사용자의 다른 칸은 그대로.
+        assert_eq!(root["statusLine"], serde_json::json!({"type": "command", "command": "my status", "padding": 4}));
         // 백업 생성.
         assert!(home.join(".claude/settings.json.bak-factory-reset").exists());
         // 멱등: 재실행은 무변경(백업 클로버 없음).
@@ -3529,6 +3549,34 @@ mod tests {
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
         assert_eq!(root["statusLine"]["command"], "my status");
+    }
+
+    /// codex 2R B1 — 사용자의 상태줄이 셸로 스크립트를 부르는 꼴이어도 객체가 그대로 돌아온다(글자 찾기가 아니라 인용된 한 낱말을 읽는다).
+    #[test]
+    fn strip_restores_a_user_statusline_that_calls_a_shell_itself() {
+        let td = test_home("statusword");
+        let cys_base = td.join(".cys");
+        let s = td.join(".claude/settings.json");
+        let script = format!("\"{}/pack/hooks/cys-statusline.sh\"", cys_base.to_string_lossy().replace('\\', "/"));
+        let after = |cmd: String| {
+            touch(&s, &serde_json::json!({"statusLine": {"type": "command", "command": cmd, "padding": 4}}).to_string());
+            strip_cys_from_settings(&s, &cys_base).unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&s).unwrap()).unwrap()["statusLine"].clone()
+        };
+        for launcher in ["bash", "C:/Users/user/AppData/Local/cys/runtime/git/bin/bash.exe", "\"C:/Program Files/Git/bin/bash.exe\""] {
+            for (mine, quoted) in [
+                ("my-status", "my-status"),
+                ("env sh ~/status.sh", "'env sh ~/status.sh'"),
+                ("env bash ~/status.sh", "'env bash ~/status.sh'"),
+                ("sh -c 'a b' | bash", "'sh -c '\"'\"'a b'\"'\"' | bash'"),
+            ] {
+                let got = after(format!("CYS_PREV_STATUSLINE={quoted} {launcher} {script}"));
+                assert_eq!(got, serde_json::json!({"type": "command", "command": mine, "padding": 4}), "{launcher}");
+            }
+        }
+        let broken = format!("CYS_PREV_STATUSLINE='open bash {script}");
+        assert_eq!(after(broken.clone())["command"], broken, "못 읽으면 지우지 않는다");
+        assert!(after(format!("bash {script}")).is_null(), "감싼 것이 없으면 우리 줄은 걷는다");
     }
 
     /// win-hooks-no-bash 회귀: bash 가 PATH 에 없어 절대경로 런처로 등록된 형식(맨 경로 · 공백
@@ -4038,6 +4086,54 @@ mod tests {
             .any(|p| p == &rep.trash_dir));
     }
 
+    /// ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 업데이트가 떠 둔 등록 파일 사본·깨진 원본은 격리도 보존도 아니고, 격리가 끝난 뒤
+    /// 등록 파일과 함께 지운다(사용자 환경값이 들어 있다). 사용자가 그 폴더에 둔 것은 미리보기에 보존으로 나오고 실제로 남는다.
+    /// 못 지우면 보고에 실린다.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reset_forgets_only_our_launchd_copies() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = test_home("launchdkept");
+        let roots = fake_roots(&td);
+        let kept = roots.cys_base.join(crate::launchd::KEPT_DIR);
+        let plan = || build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        let shown = |p: &ResetPlan| (p.quarantine.iter().any(|i| i.path == kept), p.keep.iter().any(|i| i.path == kept));
+        touch(&kept.join("cysd.plist"), "x");
+        touch(&kept.join("cysd.plist.broken.1"), "y");
+        let ours = plan();
+        assert_eq!(shown(&ours), (false, false), "(격리, 보존)");
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let said = finalize_launchd_removal(&ours);
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(said.map(|(p, _)| p), Some(kept.clone()), "못 지운 것이 보고에 없다");
+        touch(&kept.join("notes.txt"), "사용자 것");
+        let mixed = plan();
+        assert_eq!(shown(&mixed), (false, true), "(격리, 보존)");
+        assert_eq!(finalize_launchd_removal(&mixed), None);
+        let left: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["notes.txt"]);
+        std::fs::remove_file(kept.join("notes.txt")).unwrap();
+        touch(&kept.join("cysd.plist"), "x");
+        assert_eq!(finalize_launchd_removal(&ours), None);
+        assert!(!kept.exists());
+    }
+
+    /// ★1.1.25(TICKET=cysr-1125-daemon-stop-1223): 끊어진 링크인 등록 파일도 초기화가 지운다.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reset_removes_a_dangling_launchd_link() {
+        let td = test_home("launchdlink");
+        let mut roots = fake_roots(&td);
+        roots.library = Some(roots.cys_base.with_file_name("Library"));
+        let plist = roots.library.as_ref().unwrap().join("LaunchAgents/com.cysjavis.cysd.plist");
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&plist);
+        std::os::unix::fs::symlink("/없는 디스크/my.plist", &plist).unwrap();
+        let plan = build_plan(&roots, &ResetOptions { purge_license: false, purge_local: false, purge_round: false });
+        assert_eq!(finalize_launchd_removal(&plan), None);
+        assert!(std::fs::symlink_metadata(&plist).is_err(), "끊어진 링크가 남았다");
+    }
+
     /// ★P0-1 트립와이어: 센티널 **배선 누락**을 CI 가 잡는다.
     /// 이 결함(arm() 호출부가 테스트뿐)이 시뮬레이션에서 발견된 방식 그대로를 기계 단언으로 굳힌다:
     /// ①실행 경로 두 곳(CLI·GUI)이 `ResetSentinel::arm()` 을 부른다 ②stop 단계는 센티널을
@@ -4376,14 +4472,12 @@ mod tests {
     }
 
     #[test]
-    fn shell_unquote_single_variants() {
-        assert_eq!(shell_unquote_single("'my status'").as_deref(), Some("my status"));
-        assert_eq!(shell_unquote_single("plain").as_deref(), Some("plain"));
-        assert_eq!(
-            shell_unquote_single("'it'\"'\"'s ok'").as_deref(),
-            Some("it's ok")
-        );
-        assert_eq!(shell_unquote_single(""), None);
+    fn shell_first_word_variants() {
+        assert_eq!(shell_first_word("'my status' sh x").as_deref(), Some("my status"));
+        assert_eq!(shell_first_word("plain sh x").as_deref(), Some("plain"));
+        assert_eq!(shell_first_word("'it'\"'\"'s ok' sh x").as_deref(), Some("it's ok"));
+        assert_eq!(shell_first_word(""), None);
+        assert_eq!(shell_first_word("'open sh x"), None);
     }
 }
 
@@ -4536,7 +4630,9 @@ mod r2f_dm_factory_reset {
     /// 이름을 더하고도 형을 안 고치면 컴파일이 깨지지만, 형을 고쳐 맞추면서 **내용 단언**을 잊는 일을 이 검체가 막는다(길이 11·24·9).
     #[test]
     fn r2f_dm_factory_reset_inventory_lists_carry_the_new_persistent_files() {
-        assert_eq!(CYS_BASE_EXACT2.len(), 15, "~/.cys 직하 정확 이름 목록(2차)의 길이");
+        assert_eq!(CYS_BASE_EXACT2.len(), 18, "~/.cys 직하 정확 이름 목록(2차)의 길이");
+        assert!(CYS_BASE_EXACT2.contains(&crate::pack::UPGRADE_CHECK_FILE) && WIN_STATE_EXACT.contains(&"upgrade-check.log"), "판을 올린 뒤 연결 점검의 표지·출력이 기본 격리 목록에 없다");
+        assert!(CYS_BASE_EXACT2.contains(&crate::update::win_task::KEPT_RUN_LEVEL), "윈도우 cysd 작업의 권한 기록이 기본 격리 목록에 없다 — 초기화 뒤 새 설치가 옛 권한으로 등록된다");
         assert!(CYS_BASE_EXACT2.contains(&crate::agy_door::DOOR_FILE), "agy 좌석 문이 기본 격리 목록에 없다 — 초기화 뒤에도 문이 열린 채 남는다");
         assert!(CYS_BASE_EXACT2.contains(&format!("{}.lock", crate::agy_door::DOOR_FILE).as_str()), "agy 좌석 문 잠금 파일 이름이 agy_door 규약(`{{DOOR_FILE}}.lock`)과 어긋난다");
         assert!(CYS_BASE_EXACT.contains(&"pack.swap"), "끊긴 교체의 옛 팩 — 빠지면 초기화 뒤 다음 설치가 되살린다");
@@ -4544,7 +4640,7 @@ mod r2f_dm_factory_reset {
         assert!(CYS_BASE_PREFIX.contains(&"pack.swap-"), "복구의 보존 폴더 — 빠지면 초기화 뒤에도 사용자 상태가 남는다");
         assert!(CYS_BASE_EXACT2.contains(&"claude-tui-written.json") && crate::claude_tui::LEDGER_FILE.ends_with("/claude-tui-written.json"), "claude tui 원장이 기본 격리 목록에 없다");
         assert!(CYS_BASE_EXACT2.contains(&".update-attempt.json"), "~/.cys/.update-attempt.json(인앱 업데이트 시도 기록)이 기본 격리 목록에 없다");
-        assert_eq!(WIN_STATE_EXACT.len(), 26, "윈도우 상태 폴더 정확 이름 목록의 길이");
+        assert_eq!(WIN_STATE_EXACT.len(), 27, "윈도우 상태 폴더 정확 이름 목록의 길이");
         // ★(1.1.21 · TICKET=cysr-win-cysd-stderr-1126) 윈도우 cysd 로그 회전 보존본 — 빠지면 설치 폴더 = 상태 폴더라 초기화 뒤에도 옛 로그가 남는다.
         assert!(WIN_STATE_EXACT.contains(&"cysd.log") && WIN_STATE_EXACT.contains(&"cysd.1.log") && is_win_state_name("cysd.1.log"), "윈도우 cysd 로그·회전 보존본이 정확 일치 목록에 없다");
         assert!(is_win_state_name("cysd.old-1234-5678.log"), "윈도우 cysd 로그 회전이 비켜 둔 옛 보존본이 상태로 분류되지 않는다");

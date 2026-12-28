@@ -1117,12 +1117,13 @@ use std::time::{Duration,Instant};
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case")]
 pub(crate) enum CallerRecord {
-    Surface { id:u64 }, Claimed { id:u64 }, Process { parent_pid:u32,parent_birth_us:u64 },
+    Surface { id:u64 }, Claimed { id:u64 }, ClaimedOn { id:u64,socket:String }, Process { parent_pid:u32,parent_birth_us:u64 },
 }
 impl From<&crate::submit_assoc::CallerKey> for CallerRecord {
     fn from(c:&crate::submit_assoc::CallerKey)->Self { match c {
         crate::submit_assoc::CallerKey::Surface(id)=>Self::Surface { id:*id },
         crate::submit_assoc::CallerKey::Claimed(id)=>Self::Claimed { id:*id },
+        crate::submit_assoc::CallerKey::ClaimedOn { surface,socket }=>Self::ClaimedOn { id:*surface,socket:socket.clone() },
         crate::submit_assoc::CallerKey::Process { parent_pid,parent_birth_us }=>Self::Process { parent_pid:*parent_pid,parent_birth_us:*parent_birth_us },
     } }
 }

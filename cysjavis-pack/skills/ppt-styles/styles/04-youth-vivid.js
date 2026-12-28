@@ -5,13 +5,15 @@ const FONT = "NanumSquare Neo", HEAVY = "NanumSquare Neo Heavy"; // Heavy ëŠ” ê¸
 const BLACK = "121212", ORANGE = "FF5A1F", YELLOW = "FFD60A", WHITE = "FFFFFF", DARK = "2B2B2B";
 const THEME = { name: "YouthVivid", headFontFace: FONT, bodyFontFace: FONT,
   colors: { dk1: BLACK, lt1: WHITE, dk2: DARK, lt2: "F4F4F4", accent1: ORANGE, accent2: YELLOW, accent3: "FF8A5C", accent4: "FFE566", accent5: "6B6B6B", accent6: "B3B3B3", hlink: ORANGE, folHlink: "6B6B6B" } };
-function layouts(pres) {
+function layouts(pres, d) {
   pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
-  pres.defineSlideMaster({ title: "BLACK", background: { color: BLACK }, objects: [] });
-  pres.defineSlideMaster({ title: "ORANGE", background: { color: ORANGE }, objects: [] });
+  const footer = color => d?.footer ? [{ text: { text: d.footer, options: { x: 0.6, y: H - 0.4, w: 8.8, h: 0.3, fontSize: 10, color, fontFace: FONT, margin: 0 } } }] : [];
+  pres.defineSlideMaster({ title: "COVER", background: { color: BLACK }, objects: [] });
+  pres.defineSlideMaster({ title: "BLACK", background: { color: BLACK }, objects: footer(WHITE) });
+  pres.defineSlideMaster({ title: "ORANGE", background: { color: ORANGE }, objects: footer(BLACK) });
 }
 async function titleSlide(pres, d) {
-  const s = pres.addSlide({ masterName: "BLACK" });
+  const s = pres.addSlide({ masterName: "COVER" });
   box(pres, s, "parallelogram", { x: 5.9, y: 0, w: 5.2, h: H, fill: ORANGE, name: "block" });
   s.addImage({ data: await icon(pi.PiFireFill, BLACK), x: 7.55, y: 0.9, w: 1.5, h: 1.5, objectName: "ico" });
   tx(s, d.en, { x: 6.9, y: 3.6, w: 2.7, h: 1.3, size: 26, bold: true, color: BLACK, font: FONT, align: "right", name: "en" });
@@ -35,6 +37,7 @@ async function questionSlide(pres, d) {
   const s = pres.addSlide({ masterName: "ORANGE" });
   box(pres, s, "roundRect", { x: 0.6, y: 0.5, w: 1.9, h: 0.5, fill: BLACK, radius: 0.25, name: "tag" });
   tx(s, "QUESTION", { x: 0.6, y: 0.5, w: 1.9, h: 0.5, size: 14, bold: true, color: YELLOW, font: FONT, align: "center", charSpacing: 3, name: "tagText" });
+  if (d.title) tx(s, d.title, { x: 2.7, y: 0.5, w: 6.7, h: 0.5, size: 18, bold: true, color: BLACK, font: FONT, name: "qTitle" });
   tx(s, d.qs[0], { x: 0.6, y: 1.2, w: 8.8, h: 1.6, size: 44, color: BLACK, font: HEAVY, name: "q1" });
   box(pres, s, "rect", { x: 0.6, y: 3.1, w: 8.8, h: 1.7, fill: BLACK, name: "q2Block" });
   tx(s, d.qs[1], { x: 0.95, y: 3.1, w: 8.1, h: 1.7, size: 30, bold: true, color: YELLOW, font: FONT, name: "q2" });

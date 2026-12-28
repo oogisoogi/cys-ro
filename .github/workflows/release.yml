@@ -651,7 +651,7 @@ jobs:
           #   실측 2026-10-06 · 빈 HOME · CYS_PACK_DIR=mktemp · 43 OK · 약 8s(잠금 상한 2초 대기 1회 · 경합 60 프로세스 포함) · HOME 생성물 0).
           #   윈 이름 검체 4종은 posix 모의라 완전 레인 소속(windows-health 부분 레인 계약 ⊆·⊇ 무관 · test_win_dept_spawn 그대로).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
-                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub \
+                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub test_scrub_floor \
                    test_bootstrap_chain test_snapshot \
                    test_dept_name_guard test_preflight_c03_states test_content_pins_parity \
                    test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \
@@ -661,8 +661,8 @@ jobs:
                    test_phoenix_g2_ack_only \
                    test_py_resolver_clt_stub test_v115_dept \
                    test_preflight_c62_c68_ledger \
-                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
-                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
+                   test_runtime_seal test_runtime_tidy test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity test_win_resume_a_phoenix_loop test_win_resume_b2_phoenix \
                    test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
                    test_capgate_surrogate_deny \
                    test_pyseal_negative_specimen \
@@ -673,8 +673,8 @@ jobs:
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
                    test_role_authority_triage \
                    test_hook_cmd_quote test_hook_win_variant \
-                   test_slowhooks_caps test_commit_nudge_early_exit \
-                   test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_slowhooks_caps test_exec_hold_hooks test_commit_nudge_early_exit \
+                   test_round_stop_reason test_cysr_1128_table6 test_cx_cysr_orch_1224 test_cx_cysr_mission_1224 test_cx_cysr_org_1224 test_cx_cysr_phoenix_1224 test_cx_cysr_skills_1224 test_cx_cysr_race_1224 test_cx_cysr_boot_1224 test_cx_cysr_js_1224 test_cx_cysr_gate_1224 test_cx_cysr_report_1224 test_cx_cysr_cycle_1224 test_cx_cysr_office_1224 test_cx_cysr_read_a_1224 test_cx_cysr_fix_q2_1225 test_cx_cysr_fix_y3_1225 test_cx_cysr_read2_fix_1225 test_hud_bridge_host test_cx_cysr_fix_y2_1225 test_cx_cysr_fix_y1_1225 test_cx_cysr_fix_v1_1225 test_cx_cysr_fix_w1_1225 test_cx_cysr_fix_u1_1225 test_cx_cysr_fix_q2_1225_org test_cx_cysr_fix_m5_1225 test_cx_cysr_fix_o1_1225 test_cx_cysr_left_q_1225 test_cx_cysr_fix_m4_1225 test_cx_cysr_fix_m3_1225 test_cx_cysr_fix_m1_1225 test_cx_cysr_left_p_1225 test_cx_cysr_fix_k2_1225 test_cx_cysr_left_n_1225 test_cx_cysr_fix_j3_1225 test_cx_cysr_left_j2_1225 test_cx_cysr_fix_j2_1225 test_cx_cysr_fix_i2_1225 test_cx_cysr_fix_i1_1225 test_cx_cysr_fix_g2_1224 test_cx_cysr_fix_f2_1224 test_cx_cysr_fix_f1_1224 test_cx_cysr_fix_e1_1224 test_cx_cysr_left_d2_1224 test_cx_cysr_left_d1_1224 test_cx_cysr_fix_c1_1224 test_cx_cysr_fix_c2_1224 test_cx_cysr_fix_c3_1224 test_cx_cysr_fix_b2_1224 test_cx_cysr_fix_b1_1224 test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
                    test_capgate_remeasure_order test_phoenix_p10_lease_split \
@@ -697,8 +697,8 @@ jobs:
                    test_teamtoken test_teamtoken_hook test_dept_team_token \
                    test_dept_create_progress test_dept_chat_inject_timeout \
                    test_default_fleet_formation test_formation test_nowin_periodic_spawns test_hud_bridge_unwatched_no_spawn test_nowin_captured_spawns test_awaken_enter test_resource_gate_notify_rule test_phoenix_a3_ps_axis test_phoenix_restore_order_1121 test_dept_request test_d1_dept_ready_probe test_dbg_d3_dept_path_precedence test_dbg_d3_d11_shared_profile_hooks test_dbg_d3_f4_answer_classifier test_dbg_d3_f5_dept_intent test_d1_4_orphan_reap test_v116_rb1_formation test_v116_auto_restore_status test_v116_phoenix_midrun_tomb test_v116_num_cys_list_compat test_win_dept_spawn \
-                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
-                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
+                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_win_firstboot_1124 test_win_replace_1124_a test_win_replace_1124_b test_win_replace_1124_c test_win_replace_1124_d test_win_replace_1124_e test_win_replace_1124_f test_win_replace_1124_g test_wire_seat_register_1124 test_answer_gate_queued test_silent_write_1125 test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
+                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_cys_dept_classify_no_wake test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
             echo "== declared-state test: $t =="
@@ -851,6 +851,12 @@ jobs:
           curl -fL -o "$RT/python/get-pip.py" "https://bootstrap.pypa.io/get-pip.py"
           "$RT/python/python.exe" "$RT/python/get-pip.py" --no-warn-script-location "pip==26.2.1"
           rm -f "$RT/python/get-pip.py"
+          # ★1.1.25(win-seal-1222) 새로 까는 꾸러미는 사용자 폴더로 — 맥의 pip.conf(SEAL-3)와 같은 뜻. 러너 실측: 이 두 파일이 없으면
+          #   `pip install six` 하나로 봉인 「추가 9」 · 있으면 0 이고 import 도 된다. 표식(EXTERNALLY-MANAGED)은 pip 설정을 읽지 않는
+          #   `uv pip install --system` 을 막고 바른 명령을 알려 준다(pip 는 break-system-packages 로 그대로 지나간다).
+          #   get-pip 뒤에 둔다(앞에 두면 pip 자신이 러너의 사용자 폴더로 간다) · 두 레인 같은 줄(test_runtime_manifest_parity).
+          printf '[global]\nbreak-system-packages = true\n[install]\nuser = true\n' > "$RT/python/pip.ini"
+          printf '[externally-managed]\nError=Use: python -m pip install <package>  (it goes to your user folder and survives updates).\n' > "$RT/python/Lib/EXTERNALLY-MANAGED"
           # ── uv/uvx 동봉 (serena·nlm-mcp-cli가 uvx 전제 → C20/C43 FAIL 방지). runtime/python은 cysd가 PATH 주입. ──
           curl -fL -o uv.zip "https://github.com/astral-sh/uv/releases/download/0.11.26/uv-x86_64-pc-windows-msvc.zip"
           7z x uv.zip -o"$RT/python" -y >/dev/null
@@ -861,6 +867,10 @@ jobs:
           7z x node.zip -o"$RT" -y >/dev/null
           mv "$RT/node-v22.17.1-win-x64" "$RT/node"
           ls -la "$RT/node/node.exe" "$RT/node/npm.cmd"
+          # ★1.1.25(win-seal-1222) 실어 보내는 .pyc 를 원본 시각과 무관하게(unchecked-hash) 굽는다 — 맥 precompile-bundled-python.sh 와 같은 뜻.
+          #   러너 실측: 시각으로 확인하는 .pyc 는 설치를 거치며 시각이 어긋날 수 있다(공개 1.1.21 = 404개 전부 어긋남 · 1.1.23 = 0). 어긋난
+          #   판에서는 창 밖에서 pip 가 한 번만 돌아도 우리 .pyc 를 다시 써 봉인이 「변경 147~319」. 봉인(emit) 앞 · 두 레인 같은 줄.
+          "$RT/python/python.exe" -m compileall -q -f -o 0 -o 1 -o 2 --invalidation-mode unchecked-hash "$RT/python/Lib" "$RT/node/node_modules"
           mkdir -p "$RT/LICENSES"
           printf 'Bundled runtimes and their licenses:\n- Git for Windows (git): GPLv2 (https://github.com/git-for-windows/git)\n- MSYS2 bash + GNU coreutils: GPLv3\n- CPython (embeddable): PSF License (https://www.python.org)\n- pip (get-pip bootstrap): MIT\n- uv (astral-sh): Apache-2.0 OR MIT (https://github.com/astral-sh/uv)\n- Node.js (+npm/npx): MIT (https://nodejs.org)\nWritten offer for corresponding source: contact the distributor.\n' > "$RT/LICENSES/BUNDLED-RUNTIMES.txt"
           ls -la "$RT/git/usr/bin/bash.exe" "$RT/git/cmd/git.exe" "$RT/python/python3.exe"
@@ -1018,6 +1028,17 @@ jobs:
           [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
           python3 "$f"
 
+      # (cysr 1.1.24 · TICKET=cysr-1124-close-1222) 가지 빠짐 방지 게이트 시험 — ci-branch 와 같은 커밋 편입 · pack-release 미편입 사유 = ci-branch 레인 대조 ALLOWED.
+      #   타깃 무관 파이썬 시험이라 맥 두 레그 중 aarch64 1회만(위 4종 스텝과 같은 관례).
+      - name: 가지 빠짐 방지 게이트 (test_branch_ledger_check · macOS 전용)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_branch_ledger_check.py"
+          [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+          python3 "$f"
+
       # (cysr 1.1.8 U3) 발행 쪽 스크립트 시험 — ci-branch·pack-release 와 같은 커밋 3레인 대칭(게이트 소비 레인이 셋 다).
       #   타깃 무관 파이썬 시험이라 맥 두 레그 중 aarch64 1회만(위 4종 스텝과 같은 관례).
       #   ★2판(codex 1R #17): 디버그 cys(update-verify)를 U1 왕복 검증기로 주입 + CYS_U3_REQUIRE_ALL=1(건너뜀 = 실패) ·
@@ -1031,6 +1052,16 @@ jobs:
           [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
           cargo build --bin cys
           CYS_UPDATE_VERIFY_BIN="$PWD/target/debug/cys" CYS_U3_REQUIRE_ALL=1 python3 "$f"
+
+      # (cysr 1.1.25 · TICKET=cysr-1125-final-1224) 발행 앞 도움 주소 확인(scripts/check-help-api-host.py)의 시험 — 세 레인 같은 커밋 등재 · 표준 라이브러리 · 네트워크 0.
+      - name: 도움 주소 확인 시험 (test_check_help_api_host · macOS 전용)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_check_help_api_host.py"
+          [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+          python3 "$f"
 
       - name: Import Developer ID into ephemeral keychain (macOS 전용)
         if: matrix.platform == 'macos-latest' && steps.macsign.outputs.enabled == 'true'
@@ -1372,9 +1403,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${MAC_ENABLED:-}" = "true" ] || { [ -z "${MAC_ENABLED:-}" ] && [ "${HAS_APPLE_SECRETS:-false}" = "true" ]; }; then
-            line="macOS는 .dmg, Windows는 -setup.exe를 내려받아 설치하세요. 새 판은 cysr 릴리스로만 나오며 앱 안 업데이트 단추는 없습니다 — 1.1.8 이상은 자비스가 쉬는 시간에 새 판을 알아서 받고, 1.1.7 이하이거나 처음 설치하시면 https://jarvis.godmeyou.kr/get 의 설치 한 줄을 붙여 넣어 주세요."
+            line="macOS는 .dmg, Windows는 -setup.exe를 내려받아 설치하세요. 새 판은 cysr 릴리스로만 나오며 앱 안 업데이트 단추는 없습니다 — 새 판으로 바꾸시거나 처음 설치하시면 https://jarvis.godmeyou.kr/get 의 설치 한 줄을 붙여 넣어 주세요. 쓰시던 판 위에 깔리고, 하던 대화와 기억은 그대로 남습니다."
           else
-            line="Windows는 -setup.exe, 맥은 cysr-macos-arm64(애플 실리콘)·cysr-macos-x64(인텔) zip을 내려받아 설치하세요. 새 판은 cysr 릴리스로만 나오며 앱 안 업데이트 단추는 없습니다 — 1.1.8 이상은 자비스가 쉬는 시간에 새 판을 알아서 받고, 1.1.7 이하이거나 처음 설치하시면 https://jarvis.godmeyou.kr/get 의 설치 한 줄을 붙여 넣어 주세요."
+            line="Windows는 -setup.exe, 맥은 cysr-macos-arm64(애플 실리콘)·cysr-macos-x64(인텔) zip을 내려받아 설치하세요. 새 판은 cysr 릴리스로만 나오며 앱 안 업데이트 단추는 없습니다 — 새 판으로 바꾸시거나 처음 설치하시면 https://jarvis.godmeyou.kr/get 의 설치 한 줄을 붙여 넣어 주세요. 쓰시던 판 위에 깔리고, 하던 대화와 기억은 그대로 남습니다."
           fi
           echo "install_line=$line" >> "$GITHUB_OUTPUT"
           echo "본문 설치 안내: $line"
@@ -1584,7 +1615,19 @@ jobs:
       #   병합(v1.1.21:src/pack.rs:620 `sh {}` 무인용)이 빈칸 경로에 죽은 줄을 다시 붙인다 → 1.1.16 → 1.1.22. 실측: 우리 저장소 pack-v* 태그·
       #   pack-release 런·팩 릴리스 0건 · 1.1.21 업데이트 러너는 binary-too-old 를 「본체 대기(정상)」로 읽는다(v1.1.21:src/update/realops.rs:1550).
       #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
-      PACK_MIN_BINARY: '1.1.22'
+      # ★1.1.24 상향(TICKET=cysr-1124-floor-1223 · master#fac11e51 · codex 하한 검토 = RAISE) — 1.1.24 팩을 1.1.23 이하 본체가 받으면 오류 없이 거동만 달라지는 자리가 둘:
+      #   ① 늦은 상태줄 보고가 순환 개시를 막는다 — 새 팩 hooks/cys-statusline.sh 는 윈(Git Bash)에서 보고를 뒤로 돌려 보내고 부른 때를 CYS_HOOK_AT 으로 싣는데,
+      #      30초 넘게 늦은 보고를 버리는 쪽은 1.1.24 본체(cys.rs hook_call_is_stale)다. 옛 본체는 늦은 낮은 값을 압축으로 읽어 measuring 에 들고
+      #      정상 61% 에도 순환을 열지 않는다(격리 재현: 옛 본체 Quiet·measuring ↔ 새 본체 Fire·awaiting).
+      #   ② 임무 이어받기 보류·거절 기록 — 새 지침(MASTER·CEO)이 약속한 mission_carry_refused 와 보류 표지는 1.1.24 본체의 훅만 남긴다.
+      #   → 1.1.22 → 1.1.24. pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      # ★1.1.25 상향(TICKET=cysr-1125-merge-1223 · master#76bf70a6) — 1.1.25 지침(MASTER·CEO)은 승인 창에 `cys send-key --operator` 로 답하라고 시키는데, 1.1.24 이하
+      #   명령줄의 send-key 는 그 깃발을 모른다(c2e4e90c2:src/bin/cys.rs 의 SendKey 에 없음) → 새 팩만 받은 옛 본체에서는 마스터가 승인 창에 답하지 못한다 → 1.1.24 → 1.1.25.
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      # ★1.1.26 상향(TICKET=codex-burn15-1224 · master#25cdf743) — 1.1.26 팩의 복원기(javis_phoenix.py restore_cwd_override · _home_sessions_only)는 홈에 있던 대화를
+      #   좌석마다 지키는 일을 본체(cys.rs run_restore)에 맡긴다. 1.1.25 이하의 `restore --cwd` 는 홈 좌석을 통째로 옮겨, 새 팩만 받은 옛 본체에서는 하던 대화 대신 새 대화가 열린다 → 1.1.25 → 1.1.26.
+      #   pack-release.yml PACK_MIN_BINARY_OVERRIDE 와 동시 상향(두 값 동일 계약 · cys.rs u8_pack_min_binary_two_lanes 시험 핀).
+      PACK_MIN_BINARY: '1.1.26'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
@@ -1803,7 +1846,7 @@ jobs:
           #   실측 2026-10-06 · 빈 HOME · CYS_PACK_DIR=mktemp · 43 OK · 약 8s(잠금 상한 2초 대기 1회 · 경합 60 프로세스 포함) · HOME 생성물 0).
           #   윈 이름 검체 4종은 posix 모의라 완전 레인 소속(windows-health 부분 레인 계약 ⊆·⊇ 무관 · test_win_dept_spawn 그대로).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
-                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub \
+                   test_report_gate test_todo_shared_constants test_import_guard test_radio test_scrub test_scrub_floor \
                    test_bootstrap_chain test_snapshot \
                    test_role_bootstrap_hook test_seat_latch_negation \
                    test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \
@@ -1813,8 +1856,8 @@ jobs:
                    test_phoenix_g2_ack_only \
                    test_py_resolver_clt_stub test_v115_dept \
                    test_preflight_c62_c68_ledger \
-                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
-                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
+                   test_runtime_seal test_runtime_tidy test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity test_win_resume_a_phoenix_loop test_win_resume_b2_phoenix \
                    test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
                    test_capgate_surrogate_deny \
                    test_pyseal_negative_specimen \
@@ -1825,8 +1868,8 @@ jobs:
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
                    test_role_authority_triage \
                    test_hook_cmd_quote test_hook_win_variant \
-                   test_slowhooks_caps test_commit_nudge_early_exit \
-                   test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_slowhooks_caps test_exec_hold_hooks test_commit_nudge_early_exit \
+                   test_round_stop_reason test_cysr_1128_table6 test_cx_cysr_orch_1224 test_cx_cysr_mission_1224 test_cx_cysr_org_1224 test_cx_cysr_phoenix_1224 test_cx_cysr_skills_1224 test_cx_cysr_race_1224 test_cx_cysr_boot_1224 test_cx_cysr_js_1224 test_cx_cysr_gate_1224 test_cx_cysr_report_1224 test_cx_cysr_cycle_1224 test_cx_cysr_office_1224 test_cx_cysr_read_a_1224 test_cx_cysr_fix_q2_1225 test_cx_cysr_fix_y3_1225 test_cx_cysr_read2_fix_1225 test_hud_bridge_host test_cx_cysr_fix_y2_1225 test_cx_cysr_fix_y1_1225 test_cx_cysr_fix_v1_1225 test_cx_cysr_fix_w1_1225 test_cx_cysr_fix_u1_1225 test_cx_cysr_fix_q2_1225_org test_cx_cysr_fix_m5_1225 test_cx_cysr_fix_o1_1225 test_cx_cysr_left_q_1225 test_cx_cysr_fix_m4_1225 test_cx_cysr_fix_m3_1225 test_cx_cysr_fix_m1_1225 test_cx_cysr_left_p_1225 test_cx_cysr_fix_k2_1225 test_cx_cysr_left_n_1225 test_cx_cysr_fix_j3_1225 test_cx_cysr_left_j2_1225 test_cx_cysr_fix_j2_1225 test_cx_cysr_fix_i2_1225 test_cx_cysr_fix_i1_1225 test_cx_cysr_fix_g2_1224 test_cx_cysr_fix_f2_1224 test_cx_cysr_fix_f1_1224 test_cx_cysr_fix_e1_1224 test_cx_cysr_left_d2_1224 test_cx_cysr_left_d1_1224 test_cx_cysr_fix_c1_1224 test_cx_cysr_fix_c2_1224 test_cx_cysr_fix_c3_1224 test_cx_cysr_fix_b2_1224 test_cx_cysr_fix_b1_1224 test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_carry_unproven_scope \
                    test_wakeup_durable_receipt test_wakeup_park_failure \
                    test_capgate_remeasure_order test_phoenix_p10_lease_split \
@@ -1849,8 +1892,8 @@ jobs:
                    test_teamtoken test_teamtoken_hook test_dept_team_token \
                    test_dept_create_progress test_dept_chat_inject_timeout \
                    test_default_fleet_formation test_formation test_nowin_periodic_spawns test_hud_bridge_unwatched_no_spawn test_nowin_captured_spawns test_awaken_enter test_resource_gate_notify_rule test_phoenix_a3_ps_axis test_phoenix_restore_order_1121 test_dept_request test_d1_dept_ready_probe test_dbg_d3_dept_path_precedence test_dbg_d3_d11_shared_profile_hooks test_dbg_d3_f4_answer_classifier test_dbg_d3_f5_dept_intent test_d1_4_orphan_reap test_v116_rb1_formation test_v116_auto_restore_status test_v116_phoenix_midrun_tomb test_v116_num_cys_list_compat test_win_dept_spawn \
-                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
-                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
+                   test_awaken_seat_fold test_awaken_status_lane test_boot_preflight_degraded test_win_firstboot_1124 test_win_replace_1124_a test_win_replace_1124_b test_win_replace_1124_c test_win_replace_1124_d test_win_replace_1124_e test_win_replace_1124_f test_win_replace_1124_g test_wire_seat_register_1124 test_answer_gate_queued test_silent_write_1125 test_c82_win_isolation test_dept_tick_stdin test_dept_tombstone_no_autostart test_dept_win_python_resolve test_idempotency_no_cys_on_path test_idempotency_win_boot_fleet test_counsel_doctor_timeout test_ppt_styles_render_overlap test_hook_fail_log test_mission_anomaly_provenance test_preflight_fresh_full_json test_report_gate_win_na test_resource_gate_win_roster test_session_state_canon test_inject_context_home_ancestor test_javis_counsel \
+                   test_hud_bridge_0144_bootjs test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit test_cys_dept_classify_no_wake test_computer_control test_idle_gate test_agents_notes_personal_hooks test_hook_fail_timing test_owner_desk test_output_skills test_win_firstday_path; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
             echo "== [pack] declared-state test: $t =="

@@ -639,20 +639,33 @@ DEFAULT_STATE_DIR = "~/.local/state/cys"
 #   파일이 아니라 glob 무매치 → depts 0(종전 동일) · 호출은 list argv(shell 0).
 NODES_HARD_DEFAULT = 18   # STEP A 정적 floor(구 12) — depts 0~1일 때도 이 완화는 유지
 NODES_HARD_BASE = 12      # STEP B 동적 base — 12 + Σ좌석 이 floor 18 을 넘으면 그 값이 hard
+NEW_DEPT_MIN_MIB = 256    # 새 부서만 — 8GiB 의 1/32 미만까지 빠듯할 때만 거부
 DEPT_SOCKET_GLOB = "~/.local/state/cys-dept-*/cys.sock"
 DEPT_STATUS_TIMEOUT = 5   # 부서 데몬 응답 대기(초) — 초과 = 그 부서 dept(<이름>) 오류(계상 제외)
 LEDGER_TIMEOUT = 5        # ★A3-b: `cys ps` 원장 조회 대기(초) — 초과 = 원장 신뢰 불가(패턴 폴백)
 
 
+def _dept_socket_files():
+    return glob.glob(DEPT_SOCKET_GLOB.replace("~", glob.escape(os.path.expanduser("~")), 1))
+
+
 def _active_dept_count():
     """호환 래퍼 — 부서 소켓(cys-dept-*/cys.sock) 파일 존재 개수(구 '활성 부서' 정의).
     ★A3 이후 measure() 는 이 값을 쓰지 않는다(활성 = 데몬 응답 · _dept_roster). 외부 호출자 보존용."""
-    return len(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB)))
+    return len(_dept_socket_files())
 
 
 SOCKET_PROBE_TIMEOUT = 0.3   # ★A3-c: 리스너 유무만 보는 연결 프로브(로컬 unix 소켓 · 밀리초 단위)
 # 확실한 죽음으로 판정하는 errno 집합 — 그 밖은 '판정 불가'라 종전 경로(cys status 왕복)로 간다.
 _ERRNO_DEAD = (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK)
+
+
+def _no_autostart_env():
+    """부서 소켓으로 **읽기만** 하는 cys 호출의 env — 연결이 안 되면 그 부서 데몬을 띄우지 않는다
+    (1.1.24 · TICKET=cysr-1124-testleak-1218 3번 · src/bin/cys.rs connect() 의 CYS_NO_AUTOSTART=1 옵트아웃)."""
+    env = dict(os.environ)
+    env["CYS_NO_AUTOSTART"] = "1"
+    return env
 
 
 def _socket_listening(path):
@@ -695,7 +708,7 @@ def _dept_sockets(windows=None):
     (CYS_DEPTS_JSON · 기본 ~/.cys/depts.json)의 socket 값으로 묻는다. 판정은 종전처럼 `cys status` 왕복이 한다."""
     if not (os.name == "nt" if windows is None else windows):
         out = []
-        for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+        for sock in sorted(_dept_socket_files()):
             name = os.path.basename(os.path.dirname(sock))
             if name.startswith("cys-dept-"):
                 name = name[len("cys-dept-"):]
@@ -714,7 +727,12 @@ def _dept_sockets(windows=None):
 def _base_live_seats():
     """본부 데몬의 살아 있는 좌석 수(`cys status --json` 비-exited surfaces) — 실패 = None(측정 불능)."""
     try:
-        p = subprocess.run(["cys", "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        # ★1124 codex r1 B3: **본부** 데몬에 묻는다 — 부서 부트는 CYS_SOCKET(부서 소켓)을 물려받아 부서를 본부로 셌다.
+        _env = dict(os.environ)
+        for _k in ("CYS_SOCKET", "CYS_PACK_DIR", "CYS_ACCOUNT_DIR"):
+            _env.pop(_k, None)
+        _env["CYS_NO_AUTOSTART"] = "1"
+        p = subprocess.run(["cys", "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", env=_env,
                            errors="replace", timeout=DEPT_STATUS_TIMEOUT, **NOWIN)
         if p.returncode != 0:
             return None
@@ -759,9 +777,10 @@ def _dept_roster(override=None, status_sink=None):
             roster["errors"].append("dept(%s)" % name)
             continue
         try:
+            # 1.1.24(testleak-1218 3번): 읽기만 — 꺼진 부서를 깨우지 않는다(윈은 위 프로브가 늘 True 라 여기까지 온다).
             p = subprocess.run(["cys", "status", "--json", "--socket", sock], stdin=subprocess.DEVNULL,
                                capture_output=True, encoding="utf-8", errors="replace",
-                               timeout=DEPT_STATUS_TIMEOUT, **NOWIN)
+                               timeout=DEPT_STATUS_TIMEOUT, env=_no_autostart_env(), **NOWIN)
             if p.returncode != 0:
                 raise ValueError("rc=%d" % p.returncode)
             doc = json.loads(p.stdout)
@@ -2195,6 +2214,55 @@ def _boot_elapsed(override=None, started_at_by_sock=None, now=None):
     return elapsed, "mtime_fallback"
 
 
+def _available_mib():
+    """남은 물리 메모리 근삿값. 0 은 실측값이고 못 잰 값은 None 이다."""
+    try:
+        import ctypes
+        if _is_windows_host():
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                            ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                            ("rest", ctypes.c_uint64 * 5)]
+
+            s = MEMORYSTATUSEX()
+            s.dwLength = ctypes.sizeof(s)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return None
+            if s.ullTotalPhys and s.ullAvailPhys <= s.ullTotalPhys:
+                return s.ullAvailPhys >> 20
+        elif sys.platform == "darwin":
+            # free 만 세면 파일 캐시가 찬 맥을 막는다. 회수 후보인 inactive 도 포함하되
+            # 이와 겹치는 File-backed pages·purgeable 은 따로 더하지 않는다.
+            lib = ctypes.CDLL(None)  # 이미 올라온 libSystem · 별도 명령 없이 vm_stat 과 같은 통계
+            task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
+            pages = (ctypes.c_uint32 * 15)()  # HOST_VM_INFO(2) · free, active, inactive, wired, …
+            count = ctypes.c_uint32(len(pages))
+            host = lib.mach_host_self()
+            try:
+                rc = lib.host_statistics(host, 2, pages, ctypes.byref(count))
+                size = os.sysconf("SC_PAGE_SIZE")
+                if rc == 0 and count.value >= 3 and size > 0:
+                    return (pages[0] + pages[2]) * size >> 20
+            finally:
+                lib.mach_port_deallocate(task, host)
+    except Exception:  # ctypes 부재·명령 실패·불완전한 출력도 기존 판정에 무접촉
+        pass
+    return None
+
+
+def _memory_check(value):
+    c = {"metric": "available_mib", "value": value, "soft": None, "hard": NEW_DEPT_MIN_MIB,
+         "level": "unavailable" if value is None else ("hard" if value < NEW_DEPT_MIN_MIB else "ok")}
+    if value is None:
+        c["reason"] = "남은 메모리 못 쟀음"
+    return c
+
+
+def new_dept_memory():
+    """새 부서 전용 빠른 검사 — 부서 목록·데몬 응답을 기다리지 않는다."""
+    return _memory_check(_available_mib())
+
+
 def measure(a):
     # 측정 실패는 0으로 조용히 넘기지 않고 measure_errors로 신호(P-ORCH-1) — 소비자(evaluate)가
     # 최소 soft로 격상해 '측정 실패=조용한 allow'를 차단한다.
@@ -2207,6 +2275,12 @@ def measure(a):
     #   ⚠완화가 아니라 **분리**다: 값은 여전히 None 이고, 그 사실은 `measure_unavailable` 로
     #     JSON·경고문에 그대로 남는다(조용한 삭제 금지).
     unavailable = []
+    # ★1.1.24(TICKET=cysr-1124-win-firstboot-1217 · master#bc448f8b): **다른 방법으로 잰 값**(윈 nodes = ps 대신 좌석 집계)은
+    #   측정 실패가 아니다 — 값이 있다. 윈 첫 켜기 실물: 한도 초과 0 인데 이것 하나가 measure_errors 로 들어가 soft_warn →
+    #   새 사용자 첫 화면에 「승인 요청 1」. 사실은 숨기지 않고 `measure_substituted`(JSON measured)로만 남긴다 —
+    #   `warnings` 는 완료 검증의 판정 입력이라 새 항목을 넣지 않는다(cmd_check 의 WP-7 N 계약).
+    #   좌석 집계마저 실패하면 = 정말 못 잰 것 → 종전처럼 measure_errors(경고). 한도 초과(trips)는 무관하게 그대로 올라간다.
+    substituted = []
     need_ps = a.servers_override is None or a.nodes_override is None
     lines = _ps_lines() if need_ps else None
     # ★TICKET=cysr-ui-polish-101 ⓒ(2026-09-16 참가자 윈도 실기) — 항목9 의 짝. Windows 에는 `ps` 가
@@ -2329,7 +2403,11 @@ def measure(a):
         _base = _base_live_seats()
         if _base is not None:
             nodes = _base + int(roster.get("seats") or 0)
-            errors.append("nodes(windows: ps 대신 좌석 집계)")
+            substituted.append("nodes(windows: ps 대신 좌석 집계)")
+            errors[:] = [e for e in errors if e != "nodes(ps)"]   # codex r1 M3: 대신 잰 값이 있으면 nodes 의 ps 실패는 해소
+        else:
+            # codex r1 M3: ps 가 0(MSYS ps 는 네이티브 claude 를 못 본다)이든 없든 대체도 실패 = 정말 못 잰 것
+            errors.append("nodes(windows: ps 없음·0 · 좌석 집계도 실패)")
     boot_elapsed, boot_reason = _boot_elapsed(getattr(a, "boot_elapsed_override", None),
                                               started_at_by_sock=_status_started_at)
     # 음수 경과초는 시각이 아니다(주입 오류·시계 이상) — 유예를 주지 않는다.
@@ -2378,7 +2456,7 @@ def measure(a):
     else:
         nodes_hard_effective = max(NODES_HARD_DEFAULT, NODES_HARD_BASE + roster["seats"])
 
-    return {"servers": servers, "nodes": nodes,
+    _m = {"servers": servers, "nodes": nodes,
             "bg_procs": bg_procs,                    # 보고 전용 — 게이트 입력 아님
 
             "load1": round(load1, 2) if load1 is not None else None,
@@ -2398,6 +2476,14 @@ def measure(a):
             "measure_unavailable": unavailable,
             "active_depts": active_depts, "dept_seats": roster["seats"], "depts": roster["depts"],
             "nodes_hard_effective": nodes_hard_effective}
+    # ★1124: 대체 측정 사실은 **있을 때만** 싣는다 — `check --json` 은 태그와 바이트 동일 계약
+    #   (test_resource_gate_product_cpu 3a)이라 빈 키를 늘 넣으면 맥·리눅스 출력이 바뀐다.
+    if substituted:
+        _m["measure_substituted"] = substituted
+    # 편성(결원 복구)도 --formation-size 를 쓴다. 부서 생성 요청의 자식에서만 더 잰다.
+    if os.environ.get("CYS_GATE_NEW_DEPT") == "1":
+        _m["available_mib"] = _available_mib()
+    return _m
 
 
 # ── ★opt-in rate 축(soft-only) — 구독제(정액) 5h rate 사용률 사전 경고 ──
@@ -2518,6 +2604,8 @@ def evaluate(m, a):
 
     add("servers", m["servers"], a.servers_soft, a.servers_hard)
     add("nodes", m["nodes"], a.nodes_soft, m["nodes_hard_effective"])
+    if "available_mib" in m:
+        checks.append(_memory_check(m["available_mib"]))
     # ★WP-7 N: 함대 CPU 축(hard 있음) · 호스트 load 축(soft 전용 — hard=None).
     if m.get("fleet_cpu_ratio") is None:
         # 축 미적용/측정 불능 — 값이 없으므로 트립이 아니다. 사유는 라벨에 붙여 침묵을 막는다
@@ -2792,9 +2880,9 @@ def _ledger_servers(override=None, socket_path=None):
             if any(r.search(cmd) for r in regs) and not any(r.search(cmd) for r in excl):
                 seen[pid] = cmd
 
-    def _run_ps(argv):
+    def _run_ps(argv, env=None):
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                           errors="replace", timeout=LEDGER_TIMEOUT, **NOWIN)
+                           errors="replace", timeout=LEDGER_TIMEOUT, env=env, **NOWIN)
         if p.returncode != 0:
             raise ValueError("rc=%d" % p.returncode)
         return p.stdout
@@ -2810,7 +2898,7 @@ def _ledger_servers(override=None, socket_path=None):
     except (subprocess.SubprocessError, OSError, ValueError):
         return None, ["servers(ledger)"]     # 현재 레인 실패 = 원장 신뢰 불가 → 패턴 폴백
     lane_sock = os.environ.get("CYS_SOCKET")
-    for sock in sorted(glob.glob(os.path.expanduser(DEPT_SOCKET_GLOB))):
+    for sock in sorted(_dept_socket_files()):
         if lane_sock and os.path.abspath(sock) == os.path.abspath(lane_sock):
             continue                         # 현재 레인과 같은 소켓 — 이미 셌다
         name = os.path.basename(os.path.dirname(sock))
@@ -2820,7 +2908,7 @@ def _ledger_servers(override=None, socket_path=None):
             errors.append("servers-ledger(%s)" % name)
             continue
         try:
-            _consume(_run_ps(["cys", "ps", "--socket", sock]))
+            _consume(_run_ps(["cys", "ps", "--socket", sock], env=_no_autostart_env()))   # 1.1.24: 꺼진 부서를 깨우지 않음
         except (subprocess.SubprocessError, OSError, ValueError):
             errors.append("servers-ledger(%s)" % name)
     return len(seen), errors

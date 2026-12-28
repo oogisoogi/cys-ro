@@ -50,6 +50,14 @@ if cmd == "status":
         print(json.dumps({"surfaces": alive[sock]})); sys.exit(0)
     sys.exit(1)
 if cmd == "send":
+    # 1.1.24(testleak-1218): 꺼진 부서 소켓(FAKE_DOWN_SOCKS) = 연결 실패 — 진짜 cys 처럼 CYS_NO_AUTOSTART 가 "1" 이 아니면
+    #   그 부서 데몬을 띄우고(기록) 전한다 · "1" 이면 깨우지 않고 실패한다(src/bin/cys.rs connect()).
+    if sock is not None and sock in json.loads(os.environ.get("FAKE_DOWN_SOCKS", "[]")):
+        if os.environ.get("CYS_NO_AUTOSTART") != "1":
+            with open(os.path.join(home, "fake-autostart.log"), "a") as f:
+                f.write(sock + "\n")
+            sys.exit(0)
+        sys.exit(1)
     sys.exit(int(os.environ.get("FAKE_SEND_RC", "0")))
 if cmd == "tombstone":
     p = os.path.join(os.environ["CYS_BASE_STATE_DIR"], "dept_tombstones.json")
@@ -1160,6 +1168,26 @@ class TestReviewR2(TestReviewR1):
         finally:
             os.chmod(d, 0o700)
 
+    def test_kickoff_does_not_wake_a_dept_that_went_down_1124(self):
+        """1.1.24(testleak-1218 ⓑ): 「가동 중」 판정 뒤 부서 데몬이 내려간 틈 — 첫 일 보내기가 그 부서를 깨우지 않고,
+        부른 쪽이 「전하지 못함」(rc 1 · send_failed)을 안다 · 표식은 풀려 다시 보낼 수 있다 · 살아나면 정상 길(대조군)."""
+        rid = self.proposed_confirmed(first="본문 자료 모으기")
+        self.tick()
+        self.set_alive("dept-1")
+        self.set_formation("dept-1")
+        sock = self.reg()["dept-1"]["socket"]
+        os.environ["FAKE_DOWN_SOCKS"] = json.dumps([sock])
+        try:
+            rc, o = self.run_cmd("kickoff", rid)
+        finally:
+            del os.environ["FAKE_DOWN_SOCKS"]
+        self.assertFalse(os.path.exists(os.path.join(self.home, "fake-autostart.log")), "첫 일 보내기가 꺼진 부서를 깨웠다")
+        self.assertEqual((rc, o.get("ok"), o.get("reason")), (1, False, "send_failed"), o)
+        rc, o = self.run_cmd("kickoff", rid)          # 대조군: 부서를 막 켠 직후의 정상 길
+        self.assertEqual(rc, 0, o)
+        sent = [a for a in self.cys_log() if "send" in a and any("[부서시작 %s]" % rid in x for x in a)]
+        self.assertEqual(len(sent), 2, "두 번째(살아 있는 부서)는 전해져야 한다")
+
     def test_2r_f11_kickoff_unsent_releases_marker(self):
         rid = self.proposed_confirmed(first="본문 자료 모으기")
         self.tick()
@@ -1335,6 +1363,69 @@ class TestReviewV113Fable(Base):
         self.tick()
         self.assertEqual(self.req(rid)["state"], "created", self.req(rid).get("events"))
 
+    def test_closed_dept_name_can_be_made_again(self):
+        """sweep-pack C4(2026-12-24): 닫은 부서의 카탈로그 항목은 남는다 — 그것이 이름을 계속 잡으면 같은 이름으로
+        다시 못 만들고, 없는 부서를 「쓰시라」 고 안내한다. 말로 닫음 · 앱에서 닫음 두 길 모두.
+        (저장 위치는 매번 다르게 — 옛 폴더에 남은 안내 파일은 덮지 않는 것이 정해 둔 동작이다.)"""
+        os.environ["CYS_DEPT_CREATE_GAP_SEC"] = "0"
+
+        def make(folder):
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual(rc, 0, o)
+            self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+            self.tick()
+            r = self.req(o["request"])
+            self.assertEqual(r["state"], "created", r.get("events"))
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual((rc, o.get("reason")), (5, "duplicate"), "열려 있는 부서의 이름은 막는다")
+
+        make("~/일1")
+        rc, o = self.run_cmd("propose", "--close", "가부서")      # 말로 닫기
+        self.assertEqual(rc, 0, o)
+        self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+        self.tick()
+        self.assertEqual(self.req(o["request"])["state"], "closed")
+        make("~/일2")
+        with open(os.environ["CYS_DEPTS_JSON"], "w") as f:        # 앱의 탭 닫기 = 등록만 사라지고 닫기 요청 기록은 없다
+            json.dump({"depts": {}}, f)
+        make("~/일3")
+
+    def test_remake_in_the_same_folder_can_be_tried_again_elsewhere(self):
+        """sweep-pack C4 뒤(독립 검증 큼 2): 닫은 부서를 같은 폴더에 다시 만들면 옛 안내 파일 때문에 멈춘다(정해 둔 동작) —
+        그 실패가 이름을 잡아, 다른 폴더로 다시 해도 없는 부서가 「이미 있습니다」 로 막혔다."""
+        os.environ["CYS_DEPT_CREATE_GAP_SEC"] = "0"
+
+        def make(folder):
+            rc, o = self.propose("가부서", folder=folder)
+            self.assertEqual(rc, 0, o)
+            self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+            self.tick()
+            return self.req(o["request"])
+
+        first = make("~/일1")
+        self.assertEqual(first["state"], "created", first.get("events"))
+        guide = os.path.join(first["cwd"], "CLAUDE.md")
+        with open(guide, encoding="utf-8") as f:
+            text = f.read()
+        with open(os.environ["CYS_DEPTS_JSON"], "w") as f:        # 닫음
+            json.dump({"depts": {}}, f)
+        again = make("~/일1")
+        self.assertEqual((again["state"], again["fail_reason"]), ("failed", "claude_md_conflict"))
+        with open(os.environ["CYS_DEPT_CATALOG"]) as f:
+            self.assertNotIn(again["key"], json.load(f)["departments"], "실패한 요청이 등록을 남겼다")
+        with open(guide, encoding="utf-8") as f:
+            self.assertEqual(text, f.read(), "사용자 폴더의 파일을 건드렸다")
+        third = make("~/일2")
+        self.assertEqual(third["state"], "created", third.get("events"))
+
+    def test_failed_request_with_a_live_maker_still_holds_the_name(self):
+        rid = self.proposed_confirmed("가부서")
+        r = self.req(rid)
+        self._cat_put(r["key"], "가부서")
+        r.update(state="failed", fail_reason="create_hang", create_pid=os.getpid())   # 만들기 프로그램이 아직 돈다
+        self.m.save_req(r)
+        self.assertTrue(self.m.display_taken("가부서"), "아직 도는 만들기가 있는데 같은 이름을 또 받았다")
+
     def test_lock_busy_create_retries_next_tick(self):
         """[B] 중간: 윈 예약 잠금 실패(cys-dept exit 11)는 실패가 아니라 다음 틱 재시도."""
         rid = self.proposed_confirmed("가부서")
@@ -1410,6 +1501,34 @@ class TestC3F1Leftover(Base):
         self.assertFalse(r.get("leftover"), "카탈로그를 만들기 전 실패에 「카탈로그 1개」를 붙이면 거짓이다")
         self.assertIn("남은 것은 없습니다", self.say(rid))
 
+    # ── sweep-pack C1(2026-12-24): 못 읽은 카탈로그를 「없음」 으로 접어 덮으면 부서 · 계정 목록이 사라진다 ──
+    CAT_KEEP = {"version": 1, "accounts": {"shared": "/x"},
+                "departments": {"k1": {"display": "가부서"}, "k2": {"display": "나부서"}}}
+
+    def test_catalog_with_bom_keeps_every_department(self):
+        rid = self.proposed_confirmed("교육부")
+        with open(os.environ["CYS_DEPT_CATALOG"], "w", encoding="utf-8-sig") as f:
+            json.dump(self.CAT_KEEP, f, ensure_ascii=False)
+        self.assertEqual(self.tick(), 0)
+        with open(os.environ["CYS_DEPT_CATALOG"], encoding="utf-8-sig") as f:
+            cat = json.load(f)
+        self.assertEqual({"k1", "k2", self.req(rid)["key"]}, set(cat["departments"]))
+        self.assertEqual("/x", cat["accounts"].get("shared"))
+
+    def test_unreadable_catalog_is_left_untouched_and_told(self):
+        rid = self.proposed_confirmed("교육부")
+        body = json.dumps(self.CAT_KEEP, ensure_ascii=False)[:-1].encode("utf-8")   # 닫는 괄호 하나가 빠진 파일
+        with open(os.environ["CYS_DEPT_CATALOG"], "wb") as f:
+            f.write(body)
+        self.assertEqual(self.tick(), 0)
+        with open(os.environ["CYS_DEPT_CATALOG"], "rb") as f:
+            self.assertEqual(body, f.read(), "못 읽은 카탈로그를 덮었다")
+        r = self.req(rid)
+        self.assertEqual(("failed", "catalog_unreadable"), (r["state"], r.get("fail_reason")), r.get("events"))
+        s = self.say(rid)
+        self.assertIn("부서 목록 파일", s)
+        self.assertIn("그대로", s)
+
     def test_leftover_check_failure_says_unconfirmed(self):
         def corrupt_then_fail(*a, **k):
             with open(os.environ["CYS_DEPT_CATALOG"], "w") as f:
@@ -1478,13 +1597,12 @@ class TestC3F1Leftover(Base):
         r2 = self.req(rid2)
         self.assertEqual(r2["fail_reason"], "claude_md_conflict")
         self.assertNotIn("안내 파일", r2.get("leftover") or "", "사용자 파일을 이 요청의 잔여물로 적으면 안 된다")
-        self.assertIn("카탈로그 항목 1개", r2["leftover"])
+        self.assertFalse(r2.get("leftover"), "안내 파일 충돌은 등록하기 앞에 본다 — 남는 것이 없다")
 
-    def test_duplicate_repropose_then_discard_recreates(self):
+    def test_failed_leftover_does_not_hold_the_name_and_discard_recreates(self):
         rid, r = self.crash_with("ensure_dirs", PermissionError(13, "denied"))
         rc, o = self.propose("교육부")
-        self.assertEqual(rc, 5, o)                  # 남은 카탈로그가 이름을 잡고 있다 — 알림이 그것을 말해야 한다
-        self.assertEqual(o.get("reason"), "duplicate", o)
+        self.assertEqual(rc, 0, o)                  # master#5193a334: 실패한 요청의 남은 카탈로그는 이름을 잡지 않는다(다시 할 수 있게)
         rc, o = self.run_cmd("discard", rid)
         self.assertEqual(rc, 0, o)
         self.assertEqual(sorted(o["removed"]), ["catalog", "mission"])
@@ -1906,6 +2024,63 @@ class TestCloseCardStopsWork(Base):
         self.assertEqual(rc, 0, o)
         self.assertIn("하던 일이 있으면 그 자리에서 멈춰요.", o["card"])
         self.assertLess(o["card"].index("멈춰요"), o["card"].index("닫을까요"))
+
+# ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 승격 쉼 기록이 있는데 읽기 1회 거부 → 묻지 않고 · 덮지 않음 ──────
+#   고치기 전 = 「없음」 으로 접어 새 상태 → 사용자의 「2주 동안 묻지 마」(declined_until)를 빈 상태로 덮고 다시 물음.
+import builtins as _bi_re
+import contextlib as _ctx_re
+from unittest import mock as _mock_re
+
+
+@_ctx_re.contextmanager
+def _deny_read_once(target):
+    real, hit = _bi_re.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if (not hit and isinstance(file, str) and os.path.abspath(file) == os.path.abspath(target)
+                and not any(c in mode for c in "wax+")):
+            hit.append(file)
+            raise PermissionError(13, "액세스가 거부되었습니다(1124 readerr 주입)", file)
+        return real(file, mode, *a, **k)
+    with _mock_re.patch("builtins.open", fake):
+        yield hit
+
+
+class TestPromoteReadErr1124(Base):
+    _stats, _team, check = TestPromoteCheck._stats, TestPromoteCheck._team, TestPromoteCheck.check
+
+    def _seed(self):
+        sp = self.m.promote_state_path()
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        until = time.time() + 10 * 86400
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "teams": {"홍보팀": {"declined_until": until}, "기획팀": {"declined_until": until}},
+                       "last_ask_day": None}, f, ensure_ascii=False)
+        with open(sp, "rb") as f:
+            return sp, f.read()
+
+    def _same(self, sp, before):
+        with open(sp, "rb") as f:
+            self.assertEqual(f.read(), before, "못 읽은 승격 쉼 기록을 덮음")
+
+    def test_check_does_not_ask_or_write_when_unreadable(self):
+        sp, before = self._seed()
+        p = self._stats([self._team()])
+        with _deny_read_once(sp) as hit:
+            rc, o = self.check(p)
+        self.assertEqual(len(hit), 1)
+        self.assertEqual((rc, o["ask"], o["reason"]), (0, False, "state_unreadable"), o)
+        self._same(sp, before)
+
+    def test_decline_fails_honestly_when_unreadable(self):
+        sp, before = self._seed()
+        with _deny_read_once(sp) as hit:
+            rc, d = self.run_cmd("promote-decline", "--team", "새팀")
+        self.assertEqual(len(hit), 1)
+        self.assertNotEqual(rc, 0, d)
+        self.assertEqual(d.get("reason"), "state_unreadable", d)
+        self._same(sp, before)
+
 
 if __name__ == "__main__":
     unittest.main()

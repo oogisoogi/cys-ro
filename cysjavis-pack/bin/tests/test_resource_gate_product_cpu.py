@@ -275,7 +275,23 @@ def need_tag(testcase, tag_gate):
     msg = "tag object %s absent in this checkout (shallow clone?)" % TAG_REF
     if os.environ.get("F5_REQUIRE_TAG_REF") == "1":
         testcase.fail(msg + " and F5_REQUIRE_TAG_REF=1")
+    TAG_SKIPS.append(testcase.id().split(".")[-1])
     testcase.skipTest(msg)
+
+
+# (1.1.25) 태그를 못 찾아 안 잰 칸 — 얕은 복제에서 말없이 초록이 되지 않게 시험 끝에 한 줄로 말한다.
+TAG_SKIPS = []
+
+
+def tag_skip_notice(names, in_actions):
+    if not names:
+        return ""
+    line = "안 잰 칸 %d: 기준 커밋 %s 가 이 복제에 없음(얕은 복제) — %s" % (len(names), TAG_REF, " · ".join(sorted(set(names))))
+    return line + "\n" + ("::warning title=자원 게이트 기준 대조 안 잼::%s\n" % line if in_actions else "")
+
+
+def tearDownModule():
+    sys.stdout.write(tag_skip_notice(TAG_SKIPS, os.environ.get("GITHUB_ACTIONS") == "true"))
 
 
 def alive(pid):
@@ -1098,6 +1114,16 @@ class T14AlwaysExitZero(unittest.TestCase):
         self.assertIn("RuntimeError", b["reason"])
 
 
+class TagSkipIsVisible(unittest.TestCase):
+    def test_notice(self):
+        self.assertEqual(tag_skip_notice([], True), "")
+        self.assertEqual(tag_skip_notice(["test_b", "test_a"], False).count("\n"), 1)
+        out = tag_skip_notice(["test_b", "test_a"], True)
+        self.assertIn("안 잰 칸 2", out)
+        self.assertIn("test_a · test_b", out)
+        self.assertIn("\n::warning ", out)
+
+
 class T15NoTimeoutLengthened(unittest.TestCase):
     LITERALS = {
         "cysjavis-pack/bin/javis_resource_gate.py": [
@@ -1137,6 +1163,12 @@ class T15NoTimeoutLengthened(unittest.TestCase):
             'BG_PARENTS_PS_TIMEOUT_S = 1.5',
             'text=True, errors="replace", timeout=BG_PARENTS_PS_TIMEOUT_S, **NOWIN)',
             'return None, "not_measured", "ps timeout %.1f s" % BG_PARENTS_PS_TIMEOUT_S'],
+    }
+    # (1.1.25 · TICKET=cysr-1125-small3-1223) 태그 줄에 env= 만 더해진 줄(b8c9c3632 · 자동 기동 막기) — 왼쪽 = 태그 글자, 오른쪽 = 지금 글자.
+    # 상한 값이 같은 짝만 둔다(아래 시험이 짝마다 timeout= 값을 맞춰 본다).
+    SAME_TIMEOUT_EDITS = {
+        'timeout=DEPT_STATUS_TIMEOUT, **NOWIN)': 'timeout=DEPT_STATUS_TIMEOUT, env=_no_autostart_env(), **NOWIN)',
+        'errors="replace", timeout=LEDGER_TIMEOUT, **NOWIN)': 'errors="replace", timeout=LEDGER_TIMEOUT, env=env, **NOWIN)',
     }
     # Gate lines that hold the word but set no timeout. Each is pinned by exact text, must occur exactly once,
     # and needs a reason; nothing else is ever dropped from the census.
@@ -1213,7 +1245,13 @@ class T15NoTimeoutLengthened(unittest.TestCase):
                 self.assertEqual(got.count(ln), 1, "pinned non-timeout line (%s) must occur exactly once: %r" % (why, ln))
                 got.remove(ln)
             pinned = [ln for group in self.NEW_REPORT_ONLY_TIMEOUTS.values() for ln in group]
-            self.assertEqual(got, sorted(timeout_lines(tag_gate) + pinned))
+            base = timeout_lines(tag_gate)
+            for old, new in self.SAME_TIMEOUT_EDITS.items():
+                value = re.compile(r"timeout=([^,)]+)")
+                self.assertEqual(value.findall(old), value.findall(new), "상한 값이 바뀐 짝: %r" % new)
+                self.assertEqual(base.count(old), 1, "태그에 없는 줄: %r" % old)
+                base[base.index(old)] = new
+            self.assertEqual(got, sorted(base + pinned))
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

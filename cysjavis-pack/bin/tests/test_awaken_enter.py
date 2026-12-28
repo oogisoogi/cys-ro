@@ -131,6 +131,16 @@ def run_cases(mod, verbose=True):
         chk("A 보고 없음", not fa.reports())
         chk("A 근거 = jsonl user 1", ra["evidence"]["user_records"] == 1 and ra["evidence"]["source"] == "slug")
 
+        # (처분 8) 승인·질문 창 거절(approval_screen) → 한 번에 멈춤 · --queued 재시도 0 · 처방은 읽고 --operator
+        class DialogCys(FakeCys):
+            def __call__(self, args):
+                self.calls.append(list(args))
+                return (1, "error: approval_screen: 키를 넣지 않았습니다.") if args and args[0] == "send-key" else (0, "")
+        fd = DialogCys()
+        rd = ensure(cfgdir=os.path.join(root, "claude-dialog"), runner=fd)
+        chk("창 거절 → Return 1회로 멈춤", len(fd.returns()) == 1, str(fd.returns()))
+        chk("창 거절 → 보고에 --operator 처방", "--operator" in str([c for c in fd.calls if c and c[0] == "send"]), str(fd.calls))
+
         # B — 이미 각성 → 무동작
         cfg_b = os.path.join(root, "claude-b")
         since = time.time()
@@ -230,6 +240,7 @@ def run_cases(mod, verbose=True):
         prev_acct = os.environ.get("CYS_ACCOUNT_DIR")
         os.environ["CLAUDE_CONFIG_DIR"] = cfg_n
         os.environ["CYS_ACCOUNT_DIR"] = cfg_n
+        prev_sock = os.environ.pop("CYS_SOCKET", None)  # 좌석 안에서 돌려도 본부의 기록을 찾는 자리로 고정
         prev_runner, prev_sleep = mod.default_runner, mod._sleep
         try:
             mod._sleep = nosleep
@@ -269,7 +280,7 @@ def run_cases(mod, verbose=True):
                 "rc=%s calls=%s" % (rc3, n3.calls))
         finally:
             mod.default_runner, mod._sleep = prev_runner, prev_sleep
-            for k, v in (("CLAUDE_CONFIG_DIR", prev_cfg), ("CYS_ACCOUNT_DIR", prev_acct)):
+            for k, v in (("CLAUDE_CONFIG_DIR", prev_cfg), ("CYS_ACCOUNT_DIR", prev_acct), ("CYS_SOCKET", prev_sock)):
                 if v is None:
                     os.environ.pop(k, None)
                 else:
@@ -365,11 +376,11 @@ MUTANTS = [
     ("M1 시각 필터 제거(지난 세션을 각성으로)", "if t is None or t >= rec_floor:", "if True:"),
     ("M10 윈도 경로 정규화 제거", "if _norm(c) in norms:", "if c in variants:"),
     ("M11 nudge 같은 pid 검사 제거", 'and st.get("pid") == row["pid"]', ""),
-    ("M12 nudge 기록 없음 가드 제거", 'if not st or st.get("since") is None:', "if False:"),
+    ("M12 nudge 기록 없음 가드 제거", 'if not matches:', "if False:"),
     ("M13 레코드 시각에 여유 재도입(재시작 틈)", "if t is None or t >= rec_floor:",
      "if t is None or t >= since - SINCE_SLACK_S:"),
     ("M2 이미 각성이어도 Return", 'if m["user"] == 0 and may_return:', "if may_return:"),
-    ("M3 Return 미전송", "            send_return(runner, surface)\n", "            pass\n"),
+    ("M3 Return 미전송", "            if send_return(runner, surface) == DIALOG_REFUSED:\n", "            if False:\n"),
     ("M4 master 보고 제거", 'if awaken == AWAKEN_UNCONFIRMED and report and role != "master":', "if False:"),
     ("M5 입양 좌석에도 Return", 'if m["user"] == 0 and may_return:', 'if m["user"] == 0:'),
     ("M6 파일 mtime 신선도 제거", 'if os.path.getmtime(p) >= floor and (p, "slug") not in found:',
@@ -399,10 +410,57 @@ def run_mutants():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def phoenix_pid_case():
+    """X — phoenix 는 좌석의 pid 를 모른 채(status --json 에 없음) 띄운다. 기록에 비워 두면 손으로 부르는 nudge 가 같은 창에도 Return 을 안 보낸다."""
+    import subprocess
+    root = tempfile.mkdtemp(prefix="awaken-px-")
+    keys = ("CYS_STATE_DIR", "CLAUDE_CONFIG_DIR", "CYS_ACCOUNT_DIR")
+    prev = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ[k] = os.path.join(root, k.lower())
+    try:
+        sys.path.insert(0, BIN)
+        import javis_awaken as aw
+        px = load(os.path.join(BIN, "javis_phoenix.py"), "px_awaken_pid")
+        cwd = os.path.join(root, "w1")
+        row = "surface:9\trole=worker\tpid=42\texited=false\t9 · worker\t%s\n" % cwd
+        sent = []
+
+        def fake(*args, **kw):
+            if args[0] == "send-key":
+                sent.append(args)
+            return subprocess.CompletedProcess(args, 0, row if args[0] == "list" else "", "")
+
+        px.cys = fake
+        prev_sleep, aw._sleep = aw._sleep, lambda s: None
+        try:
+            px.fresh_awaken("s", "worker", "surface:9", cwd, time.time(), None)
+        finally:
+            aw._sleep = prev_sleep
+        st = aw.read_state("worker", "s") or {}
+        check("X1 phoenix 가 띄운 창도 기록에 pid 가 남는다", st.get("pid") == 42 and len(sent) >= 1, str(st.get("pid")))
+        px.cys = lambda *args, **kw: subprocess.CompletedProcess(args, 1, "", "down")
+        aw._sleep = lambda s: None
+        try:
+            note = px.fresh_awaken("s", "worker", "surface:9", cwd, time.time(), None)
+        finally:
+            aw._sleep = prev_sleep
+        check("X2 목록을 못 읽으면 전처럼 pid 없이 이어 간다", (note or "").find("skip") < 0
+              and (aw.read_state("worker", "s") or {}).get("pid") is None, str(note))
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     mod = load(MODULE, "javis_awaken")
     run_cases(mod)
     wiring_pins()
+    phoenix_pid_case()
     run_mutants()
     print("\n=== %d/%d PASS (fails: %s) ===" % (_total[0] - len(fails), _total[0], fails))
     return 1 if fails else 0

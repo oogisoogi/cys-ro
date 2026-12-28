@@ -203,7 +203,7 @@ describe("계정별 한도 줄 — 계정 둘 이상이면 계정마다 한 줄"
     acct({ account_id: "a1", label: "one@example.com", profiles: [".claude"], current_profiles: [".claude"], rate: [{ label: "7d", used_pct: 43, resets_at: reset1 }] }),
     acct({ account_id: "a2", label: "two@example.com", profiles: [".claude-acct2"], current_profiles: [".claude-acct2"], rate: [{ label: "5h", used_pct: 90, resets_at: now + 60 }, { label: "7d", used_pct: 38, resets_at: reset2 }] }),
   ];
-  test("두 계정 = 두 줄(이름 · % · 초기화 요일·시각) · 이름 = 폴더 라벨/별명(이메일 0) · 차례 = 이름순(값이 바뀌어도 줄이 자리를 바꾸지 않음)", async () => {
+  test("두 계정 = 두 줄(이름 · % · 초기화 요일·시각) · 이름 = 폴더 라벨/별명(이메일 0) · 차례 = 받은 차례(값이 바뀌어도 줄이 자리를 바꾸지 않음)", async () => {
     const { accountLimitRows } = await import("./statusboard");
     const rows = accountLimitRows(two, now);
     expect(rows.map((r) => [r.name, r.pct, r.line])).toEqual([
@@ -212,8 +212,25 @@ describe("계정별 한도 줄 — 계정 둘 이상이면 계정마다 한 줄"
     ]);
     expect(rows[1].title).toBe("claude-acct2 — 7일 한도 38% 사용 · 목 17:00 초기화(1일 6시간 남음)");
     expect(JSON.stringify(rows)).not.toContain("@");
-    const aliased = accountLimitRows([{ ...two[1], alias: "계정2" }, two[0]], now);
+    const aliased = accountLimitRows([two[0], { ...two[1], alias: "계정2" }], now);
     expect(aliased.map((r) => r.name)).toEqual(["claude", "계정2"]);
+  });
+  // (TICKET=cysr-1124-acctorder-1218 · 박사님 12-18 「계정1-계정3-계정2이다. 계정1-2-3 순서여야」) 차례의 정본 = 데몬·앱 병합의 `cys::account_order`
+  //   (이메일 @ 앞부분 자연 차례). 화면은 다시 정렬하지 않는다 — 폴더 라벨·별명 사전순으로 다시 정렬하면 별명「갑」「을」이나 폴더 「claude-acct10」이
+  //   받은 1-2-3 을 흐트러뜨리고, 같은 목록을 받은 차례로 그리는 설정 화면(계정 숨기기)과 어긋난다.
+  test("차례 = 받은 차례 그대로(병합이 정한 1-2-3 · 별명·폴더 이름으로 다시 정렬하지 않음)", async () => {
+    const { accountLimitRows } = await import("./statusboard");
+    const r7 = (p: number) => [{ label: "7d", used_pct: p, resets_at: reset1 }];
+    const ordered = [
+      acct({ account_id: "66e877cb", label: "user@example.com", alias: "을", current_profiles: [".claude"], rate: r7(7) }),
+      acct({ account_id: "d1599af5", label: "user2@example.com", current_profiles: [".claude-acct10"], rate: r7(19) }),
+      acct({ account_id: "73de8b48", label: "user3@example.com", alias: "갑", current_profiles: [".claude-acct3"], rate: r7(68) }),
+    ];
+    expect(accountLimitRows(ordered, now).map((r) => [r.key, r.name, r.pct])).toEqual([
+      ["claude:66e877cb", "을", 7],
+      ["claude:d1599af5", "claude-acct10", 19],
+      ["claude:73de8b48", "갑", 68],
+    ]);
   });
   test("관측 전(updated_at 없음)·7d 없는 계정은 줄 없음 · 하나뿐이면 1줄(종전 한 줄 꼴은 호출자가 그대로)", async () => {
     const { accountLimitRows } = await import("./statusboard");

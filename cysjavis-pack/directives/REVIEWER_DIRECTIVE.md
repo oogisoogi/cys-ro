@@ -19,7 +19,7 @@ cys send --queued --surface <의뢰자 surface 또는 --to master> "[리뷰] ...
 ```
 `--queued`는 대상이 조용할 때 **자동 Return**으로 배달된다 — send-key 불필요·타이핑 가드
 안전(가드 에러로 재시도 루프를 돌지 마라). 즉시 끼어들어야 할 긴급 경고만 직접
-`cys send ...` 후 `cys send-key ... Return`(가드 차단 시 `cys send-key --queued ... Return`).
+`cys send ...` 후 `cys send-key ... Return`(가드 차단 시 `cys send-key --queued ... Return`). `QUEUED` 를 받았으면 Return 을 보내지 않는다. `approval_screen` 거절은 다시 보내지 말고 master 에게 알린다.
 의뢰 메시지에 적힌 회신 주소를 사용한다. 주소가 없으면 master(`--to master`)에게 회신한다.
 
 ## 1-1. 각성 ACK (부트 논스 — 리뷰 게이트 선행 · 부트 v2 §2-8)

@@ -11,15 +11,17 @@
   facts          결정론 일일 사실 → `<설정>/counsel/facts.json`(원자 교체 · 못 잰 칸은 뺀다 · null 0 · `cutoff`·`since` = 오류 계수 창 `(since, cutoff]`)
   tick           미룬 지우기 → 신호 줄 정리(꺼짐이면 지우기) → 일일 사실(필요할 때) → help(스케줄 잡 `agora-counsel` · 30분 ·
                  잡 이름은 일정 원장·사용자 설정과 엮여 그대로) — 모든 기기가 갱신기 id(install_id)로 하루 신호 1통 + 일일 1통
-                 (id 없으면 안 보냄 · 끔이면 안 보냄 · 안내 창을 보기 전에는 안 보냄)
+                 (id 없으면 안 보냄 · 끔이면 안 보냄 · 1.1.24 = 안내 창 없음 — 켜짐이면 안내 표식과 무관하게 보낸다)
                  — 「cysr는 문제를 빨리 찾아 고치기 위해 하루 한 번 기기 상태(판 번호·운영체제·좌석 수와 종류·부서 수·
                  cysr를 켜 둔 시간)와 오류 기록(횟수·종류·생긴 시각·점검 결과와 항목 이름)을 개발팀에 보냅니다. 기기를 구분하는
                  무작위 번호가 함께 갑니다(사람 이름·파일·대화 내용은 보내지 않습니다). 끄려면 화면 설정 → ‘자동 보고’를 끄세요.」
 
-  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(화면 설정 「자동 보고」 줄 · 첫 안내 창)만 부르는 동사 셋:
-  auto-status    {auto, notice_seen, needs_notice} 한 줄 JSON
+  ★1.1.10 앱 단추(TICKET=cysr-1110-counsel-off) — 앱(화면 설정 「자동 보고」 줄)만 부르는 동사 셋:
+  auto-status    {auto, notice_seen, needs_notice} 한 줄 JSON — 1.1.24: needs_notice 는 늘 false(칸 모양은 옛 앱 호환으로 그대로)
   auto-set on|off  「자동 보고 켜기/끄기」(1.1.19 = 화면 설정 한 줄) — 1.1.22 = 팩이 직접(옛 `agora counsel on|off` 와 같은 칸·순서)
-  notice-seen    안내문이 기기 화면에 떴다는 표식 — 이 표식 전에는 help 가 보내지 않는다
+  notice-seen    안내문이 기기 화면에 떴다는 표식 — 1.1.24: 보내기 관문이 아니다(옛 앱(≤1.1.23)이 부를 수 있어 동사만 남김)
+  ★1.1.24(TICKET=cysr-1124-testleak-1218 4번 · 박사님 12-18 「보고서 생성을 묻지 말고 백그라운드에서 자동으로」): 첫 안내 창을 없앴다 —
+    무엇을 보내는지는 화면 설정 「자동 보고」 줄의 설명문과 발행 노트가 알린다 · 끈 기기는 그대로 꺼짐(이 판은 설정을 쓰지 않는다).
 
 ★언제나 exit 0 · stdout 무출력(위 앱 동사 셋만 JSON 한 줄) — 훅·preflight·cys-dept·Rust 업데이트 경로가 부르므로 이 도구의
   실패가 호출자를 바꾸면 안 된다. 결과는 `<설정>/counsel/tick.log`(JSON 줄 · 256KB 넘으면 `.1`)에만 남긴다.
@@ -65,12 +67,19 @@ DROP_OP = "counsel.dropped"            # 「버린 쓰기 N」 신호 — error_
 DROP_N_MAX = 99999
 LOCK_RETRY_S = 0.05
 DOCTOR_TIMEOUT_S = 60                  # 맥·리눅스 — fleet daily 수집~도착 중앙 3.3초(분석 2026-11-27 §10-1 · 237/237 실림)
-DOCTOR_TIMEOUT_NT_S = 240              # ★1.1.21(TICKET=cysr-1121-pack · TODO 76) 윈 — 60초에서 doctor 칸이 빠진 윈 daily 328건 중 300건이
+DOCTOR_TIMEOUT_NT_S = 360              # ★1.1.21(TICKET=cysr-1121-pack · TODO 76) 윈 — 60초에서 doctor 칸이 빠진 윈 daily 328건 중 300건이
 #   60초 이상(중앙 63.2초 · 실림 77/404) = 시간 초과가 주 원인(분석 §10-2 ⑵). 값은 틱 예산이 정한다: 한 판 500(= TICK_CAP_S − 끝내기 몫)
 #   안에서 ensure_client 잠금 60 + version 20 + seats 20 + doctor 끝내기 40 + help 6 + agora 최소 30 을 빼면 위끝 ≈324 → 그 안쪽 240.
 #   (1.1.22 = 아고라 길을 빼 ensure_client 잠금·agora 몫이 없어졌다 → 예산은 더 넉넉하다 · 값은 그대로 · 불변식 = 시험)
 #   상한이 커서 드는 비용은 「정말 느린 기기에서만 그만큼 기다림」뿐(빠른 기기는 끝나는 즉시 돌아온다). 불변식 = 시험 test_counsel_doctor_timeout.
 #   우리 윈 노트북 실측(WIN-QUERY-1121-E · 1.1.20 · 고치기 전)이 이 안인지 확인한 뒤 확정한다.
+#   ★1.1.24(TICKET=cysr-1124-close-1222 · T-D) 240 → 360 + 봉인 대조만 따로 상한: 윈 daily 의 doctor 칸 결손(12-08~12-22 · 1.1.21 50/135 ·
+#   1.1.22 2/15 · 1.1.23 2/11)은 모두 수집~도착이 235초 이상이었다(= 240초 상한에 걸린 꼴). 상한만 올리면 더 느린 기기는 또 통째로 빠지므로, 파일을 전수로 여는
+#   봉인 대조(runtime-seal)에는 이 상한에서 DOCTOR_REST_* 를 뺀 몫만 준다(윈 240 · 그 밖 40) — 넘기면 그 항목만 SKIP 이고 나머지는 실린다.
+#   어느 항목이 느린지 사용자 기기에서 잰 적은 없다(코드 읽기 + 여는 파일 수로 본 추정).
+DOCTOR_REST_S = 20                     # 봉인 대조를 뺀 나머지 항목 몫 — 맥·리눅스
+DOCTOR_REST_NT_S = 120                 # 같은 몫 — 윈
+DOCTOR_SEAL_CAP_ENV = "CYS_DOCTOR_SEAL_CAP_SEC"   # cys.rs ENV_DOCTOR_SEAL_CAP 과 같은 이름(시험이 대조)
 CLI_TIMEOUT_S = 20
 TICK_CAP_S = 540                       # 한 판 전체 상한 — cysd command 잡 600초 안쪽(cysd 는 시간 초과 자식을 안 죽인다)
 TASKKILL_TIMEOUT_S = 30                # 시간 초과 뒤 윈 taskkill /T /F 상한
@@ -354,14 +363,14 @@ def _run(argv, timeout):
     return r.returncode, r.stdout.decode("utf-8", errors="replace")
 
 
-def _run_tree(argv, timeout):
+def _run_tree(argv, timeout, env=None):
     """`_run` 과 같은 반환 · ★시간 초과 때 **자손째** 끝낸다(_kill_group 재사용 · 1.1.21 TODO 76 ②).
-    `subprocess.run(timeout=)` 은 직계 자식만 끝낸다 — `cys doctor` 의 runtime-seal 검사가 띄운 파이썬 손자(상한 없음 ·
+    `subprocess.run(timeout=)` 은 직계 자식만 끝낸다 — `cys doctor` 의 runtime-seal 검사가 띄운 파이썬 손자(1.1.24 전에는 상한 없음 ·
     cys.rs diag_runtime_seal)가 남을 수 있고, 윈 `run()` 은 끝낸 뒤 상한 없는 communicate() 로 파이프 끝을 기다린다.
     여기서는 끝낸 뒤 회수도 REAP_TIMEOUT_S 로 묶는다(이 판 한 번의 최대 = timeout + KILL_BUDGET_S)."""
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                start_new_session=(os.name != "nt"), **NOWIN)
+                                start_new_session=(os.name != "nt"), env=env, **NOWIN)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, None
     try:
@@ -436,9 +445,14 @@ def doctor_timeout_s():
     return DOCTOR_TIMEOUT_NT_S if os.name == "nt" else DOCTOR_TIMEOUT_S
 
 
+def doctor_seal_cap_s():
+    """doctor 안의 봉인 대조 상한(초) = 바깥 상한 − 나머지 항목 몫."""
+    return doctor_timeout_s() - (DOCTOR_REST_NT_S if os.name == "nt" else DOCTOR_REST_S)
+
+
 # ★(1.1.22 · TICKET=cysr-1122-integ3 3g · master#e416d93b · 분석 cysr-lowmem-regress-1204/REPORT.md A1-2) 윈은 데몬이 켜진 지
 #   DAILY_WARMUP_NT_S 가 안 됐으면 그 판의 일일 측정(doctor 포함)을 미룬다 — 다음 30분 판이 다시 보고 그날 한 번은 잰다.
-#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
+#   daily 가 기동 30~40초 뒤 돌면 느린 기기에서 기동 부하와 겹친 doctor(그때 윈 상한 240초)가 아침마다 끊겼다(그 기기 doctor 칸 0 = 관측).
 #   fail-open: 기동 시각을 못 읽음·미래 시각 = 종전대로 잰다 · 맥·리눅스 = 0(동작 무변).
 DAILY_WARMUP_NT_S = 600
 # ★(1.1.22 integ4 · codex r6 BLOCK) 미룸은 유한하다 — 그날 첫 미룸 뒤 DAILY_WARMUP_CAP_S 가 지나면 기동 직후여도 잰다.
@@ -510,7 +524,8 @@ def probe_doctor():
     exe = cys_bin()
     if not exe:
         return None
-    _rc, text = _run_tree([exe, "doctor", "--json"], doctor_timeout_s())   # FAIL 이 있으면 rc≠0 일 수 있다 — JSON 으로 판정
+    env = dict(os.environ, **{DOCTOR_SEAL_CAP_ENV: str(int(doctor_seal_cap_s()))})
+    _rc, text = _run_tree([exe, "doctor", "--json"], doctor_timeout_s(), env)   # FAIL 이 있으면 rc≠0 일 수 있다 — JSON 으로 판정
     if not text:
         return None
     try:
@@ -686,7 +701,7 @@ def _daily_due(cfg, now=None):
     (서버가 404·5xx 인 날에도 하루 1회만 잰다).
     ★1.1.22(TICKET=cysr-1122-agora-path-1202): 아고라 길을 뺐다 — 사실의 소비자는 모든 기기에서 help 하나뿐이다. 가입 기기
       (participant.json) 갈래와 아고라 `state.json`(`daily_day`·`daily_pending`) 판정을 지웠다: 아고라가 더는 돌지 않아 그 파일은
-      마지막 값으로 얼어붙고, 그대로 두면 가입 기기가 30분마다 doctor(≤60초·윈 ≤240초)째 다시 쟀다."""
+      마지막 값으로 얼어붙고, 그대로 두면 가입 기기가 30분마다 doctor(≤60초·윈 ≤360초)째 다시 쟀다."""
     if not auto_enabled(cfg):
         return False
     if read_install_id() is None:
@@ -712,7 +727,7 @@ HELP_SIGNAL_COUNT_MAX = 100000          # 서버·아고라 SIGNAL_COUNT_MAX
 # 도움 서버 주소 = 앱 「피드백」과 같은 값·같은 덮어쓰기(`src-tauri/src/feedback.rs` FEEDBACK_BASE_DEFAULT · `CYS_FEEDBACK_BASE`)
 #   — 파이썬이 러스트 상수를 읽을 수 없어 글자를 옮겨 두고, 시험이 그 파일과 글자 대조한다(한쪽만 바뀌면 적).
 HELP_BASE_ENV = "CYS_FEEDBACK_BASE"
-HELP_BASE_DEFAULT = "https://jarvis-install.godmeyou.kr"
+HELP_BASE_DEFAULT = "https://jarvis.godmeyou.kr"
 UPDATE_STATE_ENV = "CYS_UPDATE_STATE_DIR"   # 갱신기 상태 폴더 덮어쓰기(src/update/buildinfo.rs 와 같은 이름 · 시험 격리용)
 INSTALL_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)   # buildinfo.rs ensure_install_id 꼴(소문자 16진 32자) = 서버 §12-2 가 받는 꼴만
 HELP_ERROR_RE = re.compile(r"^[a-z_]{1,40}\Z", re.ASCII)     # 서버 오류 이름(`daily_cap` 등) — 로그에 옮길 때 이 꼴만
@@ -1082,6 +1097,8 @@ def _consume(st, pend):
 HELP_UNREADABLE = "help-state.unreadable"   # 장부를 처음 못 읽은 시각(epoch 초 한 줄) — 상한을 재는 곁 파일(새 잠금 0)
 HELP_UNREADABLE_MAX_S = 86400                  # ★823 M5 · master#5d49725b: 하루 넘게 계속 못 읽으면 1.1.21 꼴({} 로 보내고 장부를 새로 씀 = 스스로 나음)
                                                #   — 신호 줄은 7일 남으므로 하루 늦어도 유실 0 · 영영 멈춤 0
+HELP_CLOCK_TICK_S = 0.05                       # 방금 쓴 파일의 시각이 time.time() 보다 이만큼 앞서도 나이 0 이다 — 윈도우의 time.time()(파이썬 3.12 까지)은
+                                               #   15.6ms 눈금으로 뛰는데 파일 시각은 더 곱다(원격 윈도우 실측 붉음 · cysr-1127-health-1226). 값 = 눈금 셋(밀린 눈금 포함)
 
 
 def _unreadable_bound(cfg, ok, now):
@@ -1111,7 +1128,7 @@ def _unreadable_bound(cfg, ok, now):
             age = 0.0                          # 그사이 없어짐 = 다음 판은 「없음」({})으로 읽힌다
         except OSError:
             return True                        # 장부 나이도 못 잼 = 상한을 잴 수 없다 → 1.1.21 꼴(codex r6 ③ 과 같은 규칙)
-        if not (0 <= age < HELP_UNREADABLE_MAX_S):
+        if not (-HELP_CLOCK_TICK_S <= age < HELP_UNREADABLE_MAX_S):
             return True                        # ★r7(823 r2-m2): 곁 파일이 없는데(처음 · 또는 바깥 청소가 매 판 지움) 장부가 하루 넘게 안 바뀜(못 읽으니 못 씀) = 1.1.21 꼴
         try:
             with open(side, "w", encoding="ascii") as f:
@@ -1287,7 +1304,8 @@ def _apply_signal_outcome(cfg, st, pend, code, err, today, fresh):
 def _help_report_locked(cfg, now=None):
     """모든 기기의 하루 1통(신호 1 + 일일 1) — 결과 문자열(시험용). 예외 0 · 그날 표식 = help_outcome 이 retry 가 아닐 때만
     (신호 커서는 sent·refused 에서만 전진 — cap 은 그 줄을 내일 보낸다).
-    off(끔) · notice-pending(안내 전) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
+    off(끔) · no-id(갱신기 id 없음) · done(그날 둘 다 끝) · ran(보낸 판 — 칸별 결과는 로그).
+    ★1.1.24(4번): 안내 표식 관문(notice-pending)을 뺐다 — 켜짐이면 표식 없이도 보낸다(끔·지우기 표식·읽기 실패 관문은 그대로).
     ★1.1.22: 가입 기기 건너뛰기(`agora`)를 지웠다 — 같은 판에서 tick 의 아고라 실행도 지웠으므로 한 기기 = 한 길(중복·유실 0).
     ★1.1.22(cysr-help-retry-pin-1202): 신호 = _signal_step(보낸 문서 박기) · 장부 읽기 실패 = 신호 단계 건너뜀 + 이 판 장부 쓰기 0."""
     try:
@@ -1300,8 +1318,6 @@ def _help_report_locked(cfg, now=None):
         if gate == "purge":
             _drop_pending_when_off(cfg)
             return "purge-pending"             # 끄기의 지우기가 아직 안 끝났다 — 지울 줄을 보내지 않는다(collector._still_on · codex 1R ②) · 로그 0
-        if not notice_seen(cfg):
-            return "notice-pending"            # 안내문이 아직 이 기기 화면에 안 떴다(앱 첫 안내 창 · cysr-1110-counsel-off) — 로그 0
         iid = read_install_id()
         if iid is None:
             return "no-id"                     # 로그 0 — 30분마다 같은 줄이 쌓일 뿐이다
@@ -1346,11 +1362,11 @@ def _help_report_locked(cfg, now=None):
 
 # ── 앱 단추 — 「상담소 끄기/켜기」·첫 안내(1.1.10 · TICKET=cysr-1110-counsel-off) ─────────────────────────
 # 앱은 아고라 설정을 직접 쓰지 않는다 — 이 동사들만 부른다(설정 파일 꼴의 주인 = 아고라 클라이언트 · 팩은 그 클라이언트를 부른다).
-NOTICE_FILE = "help-notice.json"       # {shown, notice, notice_version} — 앱이 안내문을 화면에 띄운 뒤 남긴다 · 없음·깨짐 = 안 뜸(help 가 보내지 않는다)
+NOTICE_FILE = "help-notice.json"       # {shown, notice, notice_version} — 옛 앱(≤1.1.23)이 안내 창을 띄운 뒤 남긴다 · 1.1.24 = 보내기 관문 아님(기록만)
 NOTICE_VERSION = 3                     # 안내문 판 — 1 = 2026-10-22 원문(「판번·운영체제·오류 횟수만」) · 2 = 11-12 보내는 칸에 맞춘 글 ·
                                        #   3 = 1.1.19 끝 문장(「화면 설정 → ‘자동 보고’」 · cysr-1119-s10b AG5n · DESIGN §8-3-1)
-                                       #   (TICKET=cysr-counsel-notice ⑤) · 본 판이 이보다 낮으면 앱이 고친 안내를 한 번 더 띄운다(needs_notice) ·
-                                       #   ★다시 띄우는 동안에도 보내기는 막지 않는다(help 게이트 = 아무 판이든 본 적 있음 · 이미 보내던 것을 끊지 않는다)
+                                       #   (TICKET=cysr-counsel-notice ⑤) · ~1.1.23: 본 판이 이보다 낮으면 앱이 고친 안내를 한 번 더 띄웠다(needs_notice) ·
+                                       #   ★1.1.24: 창 없음 · 보내기 관문 없음 — 이 값은 옛 앱이 남기는 표식(mark_notice_seen)에 적히기만 한다
 
 
 def notice_seen_version(cfg):
@@ -1364,10 +1380,6 @@ def notice_seen_version(cfg):
         return 0
     v = doc.get("notice_version", 1)
     return v if type(v) is int and v >= 1 else 1
-
-
-def notice_seen(cfg):
-    return notice_seen_version(cfg) > 0
 
 
 def mark_notice_seen(cfg, now=None):
@@ -1386,12 +1398,9 @@ def mark_notice_seen(cfg, now=None):
 
 
 def auto_status(cfg):
-    """needs_notice = help 가 보낼 기기(켬)인데 지금 판 안내가 아직 안 떴다(옛 판만 본 기기 포함 · ⑤).
-    ★1.1.22(cysr-1122-agora-path-1202): 「가입 없음」 조건을 지웠다 — 가입했던 기기도 이제 help 로 보내므로 안내를 한 번 본다
-      (안 지우면 그 기기는 안내 창이 영영 안 떠 help 가 notice-pending 으로 영영 안 보낸다 · 관문 면제 없음)."""
-    on = auto_enabled(cfg)
-    seen_v = notice_seen_version(cfg)
-    return {"auto": on, "notice_seen": seen_v > 0, "needs_notice": on and seen_v < NOTICE_VERSION}
+    """{auto, notice_seen, needs_notice} — ★1.1.24(4번): 안내 창 없음 → needs_notice 는 늘 false.
+    칸 모양은 그대로 둔다 — 옛 앱(≤1.1.23)은 needs_notice 가 참일 때만 창을 띄우므로 새 팩을 만나면 창이 뜨지 않는다(섞인 판 오류 0)."""
+    return {"auto": auto_enabled(cfg), "notice_seen": notice_seen_version(cfg) > 0, "needs_notice": False}
 
 
 # ── 신호 줄 정리·끄기 — 1.1.21 까지 동봉 아고라 클라이언트(collector.py 0.1.14)가 하던 일을 같은 규칙으로 옮겼다 ─────────────

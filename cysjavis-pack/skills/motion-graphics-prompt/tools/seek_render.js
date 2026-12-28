@@ -44,14 +44,20 @@ function hasBin(bin) {
 
 function args(argv) {
   const o = { fps: 30, subframes: 1, width: 1920, height: 1080 };
+  const numbers = ["fps", "subframes", "width", "height", "duration"];
+  const keys = [...numbers, "out", "stills", "audio"];
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) o[a.slice(2)] = argv[++i];
-    else rest.push(a);
+    if (!a.startsWith("--")) { rest.push(a); continue; }
+    const key = a.slice(2);
+    if (!keys.includes(key)) bad(`알 수 없는 옵션: ${a}`);
+    const value = argv[++i];
+    if (!value || value.startsWith("--")) bad(`${a} 뒤에 값이 필요하다`);
+    o[key] = value;
   }
   o.page = rest[0];
-  for (const k of ["fps", "subframes", "width", "height", "duration"]) if (o[k] !== undefined) o[k] = Number(o[k]);
+  for (const k of numbers) if (o[k] !== undefined) o[k] = Number(o[k]);
   return o;
 }
 
@@ -93,12 +99,14 @@ function scratchMake(dir) {
   for (const k of ["fps", "subframes", "width", "height"]) if (!(o[k] > 0) || !Number.isFinite(o[k])) bad(`--${k} 는 0보다 큰 수여야 한다`);
   if (o.duration !== undefined && !(Number.isFinite(o.duration) && o.duration > 0 && o.duration <= MAX_DURATION))
     bad(`--duration 은 0초보다 크고 ${MAX_DURATION}초 이하인 수여야 한다: ${o.duration}`);
-  const ts = o.stills ? String(o.stills).split(",").map(s => s.trim()).filter(Boolean).map(Number) : [];
+  const times = o.stills ? o.stills.split(",").map(s => s.trim()).filter(Boolean).map(Number) : [];
+  const ts = [...new Set(times)];
   if (o.stills && (!ts.length || ts.some(t => !Number.isFinite(t) || t < 0))) bad(`--stills 는 쉼표로 나눈 0 이상의 초여야 한다: ${o.stills}`);
+  if (ts.length !== times.length) console.log(`경고 --stills 중복 시각은 한 번만 찍는다: ${o.stills}`);
   if (o.audio && !fs.existsSync(o.audio)) bad(`배경음 파일이 없다: ${o.audio}`);
   if (o.duration) {
     scratchCheck(path.join(o.out, "frames"));   // 브라우저를 띄우기 전에 「남의 폴더를 지우게 되는가」부터 본다
-    const miss = ["ffmpeg", "ffprobe"].filter(b => !hasBin(b));
+    const miss = (o.audio ? ["ffmpeg"] : ["ffmpeg", "ffprobe"]).filter(b => !hasBin(b));
     if (miss.length) need([
       `없음 ${miss.join("·")} — 영상(--duration)을 만들려면 필요하다(스틸만이면 없어도 된다).`,
       "  맥: brew install ffmpeg · 리눅스: sudo apt install ffmpeg · 윈도: winget install Gyan.FFmpeg",
@@ -182,10 +190,24 @@ function scratchMake(dir) {
     const ff = ["-y", "-loglevel", "error", "-framerate", String(rate), "-i", path.join(fdir, "%06d.png")];
     if (o.audio) ff.push("-i", o.audio);
     ff.push("-vf", vf.join(","), "-r", String(o.fps), "-c:v", "libx264", "-crf", "18");
-    if (o.audio) ff.push("-c:a", "aac", "-shortest");
+    if (o.audio) ff.push("-af", "apad", "-c:a", "aac", "-t", String(o.duration));
     ff.push(mp4);
     execFileSync("ffmpeg", ff, { stdio: "inherit" });
-    const probe = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "csv=p=0", mp4]).toString().trim().replace(/\n/g, " | ");
+    let probe;
+    try {
+      const rows = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "csv=p=0", mp4]).toString().trim().split(/\r?\n/);
+      probe = rows.join(" | ");
+      if (o.audio) {
+        const seconds = Number(rows.at(-1)); // 스트림들 뒤의 format.duration(초 · 소수 여섯 자리)
+        if (!(seconds > 0) || !Number.isFinite(seconds) || Math.abs(seconds - o.duration) > 1 / o.fps + 0.0000005) {
+          console.error(`실패 영상 길이 요청 ${o.duration}초 · 결과 ${rows.at(-1)}초 · 허용 1프레임(${o.fps}fps)`);
+          fail++;
+        }
+      }
+    } catch (e) {
+      if (!o.audio || e.code !== "ENOENT") throw e;
+      probe = "없음 — 영상 길이 못 쟀음";
+    }
     console.log(`영상 ${mp4} 프레임 ${n}장(${rate}fps 촬영 → ${o.fps}fps${o.subframes > 1 ? " · 모션블러 " + o.subframes + "장 합성" : ""}) · ffprobe ${probe}`);
   }
 

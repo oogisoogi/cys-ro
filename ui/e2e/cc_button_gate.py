@@ -44,7 +44,7 @@ def main() -> int:
                 pg = ctx.new_page()
                 errs: list[str] = []
                 pg.on("pageerror", lambda e: errs.append(str(e)[:200]))
-                pg.add_init_script("window.__EXTRA_PENDING = 1;" + init)
+                pg.add_init_script("window.__EXTRA_PENDING = 1; localStorage.setItem('cys-feed-all', '1');" + init)  # (1.1.25 ㉮) 이 게이트는 모두 세는 종전 숫자를 잰다 — 비상만 = feed_emergency_gate.py
                 pg.add_init_script(shim)
                 pg.goto(f"http://127.0.0.1:{port}/index.html")
                 pg.wait_for_timeout(11500)

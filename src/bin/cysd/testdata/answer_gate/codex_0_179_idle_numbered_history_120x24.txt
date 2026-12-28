@@ -1,0 +1,19 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     ~/work
+
+  Tip: Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.
+
+
+› 1. 첫째 일을 한다 2. 둘째 일을 한다
+
+
+• 알겠습니다.
+
+  Worked for <1s • 09:24
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  gpt-5 default · ~/work · 첫째 일을 한다 2. 둘째 일을 한다
+  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view

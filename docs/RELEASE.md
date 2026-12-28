@@ -31,6 +31,7 @@
 **순서**(각 단계 실패 = 그 자리에서 멈춤 · 외부 발행 단계는 master 만):
 1. **판 번호·범프** — 판 규약 = `docs/RELEASE-ROLLBACK.md` §0. 버전 SOT 8곳 범프(아래 §0) + **태그 전 사전 게이트 4종 rc=0**(아래 §0-C).
 2. **저장소 변수 `CYSR_RELEASE_SEQ` = 보관소 최댓값 + 1**(첫 판 = 1) — 비거나 0 이면 `release.yml` 이 빌드 전에 멈춘다(`docs/update/HANDOFF-U3.md` §1 ③ 1번).
+   - **도움 서버 주소** — `python3 scripts/check-help-api-host.py` rc=0. 앱이 부르는 주소가 우리 서버로 답하는지 읽기 한 번으로 본다. 붉으면 태그를 달지 않는다(앱의 피드백과 하루 보고가 끊긴다).
 3. **태그 push** → `release.yml` 이 **draft** 릴리스를 만든다(윈 NSIS · 팩 자산 · `latest.json`). 공개가 아니다.
 4. **맥 zip 2종 = 로컬 자체서명 빌드 → draft 에 손 업로드** — 경로 = `prep-mac-runtime.sh <triple>` → `precompile-bundled-python.sh` →
    `tauri build --target <triple> --bundles app` → `dedup-git-core.sh` → `restore-runtime-symlinks.sh` →
@@ -83,7 +84,22 @@
   `min_binary=0.12.48` 로 서명될 뻔했다. 두 값은 **같아야** 한다(다르면 어느 쪽이 옳은지
   아무도 모른다). 오버라이드 사용 시 `::warning::min_binary 정책 오버라이드 사용` 이
   워크플로 로그에 남는 것이 **정상**이다.
-- **★현행 팩 하한 = 1.1.22(두 레인) — 1.1.22 판정 (2026-12-07 · TICKET=`cysr-1122-v0154-low` S3)**. 1.1.22 는 훅 줄 인용(빈칸 경로)을
+- **★현행 팩 하한 = 1.1.26(두 레인) — 1.1.26 판정 (2026-12-25 · TICKET=`codex-burn15-1224` · master#25cdf743)**. 1.1.26 팩의 복원기는 홈에 있던 대화를
+  좌석마다 지키는 일을 본체에 맡긴다 — 1.1.25 이하의 `restore --cwd` 는 홈 좌석을 통째로 옮겨 하던 대화 대신 새 대화를 연다.
+  귀결: 1.1.25 이하 기기는 팩 단독 갱신을 못 받고 본체 1.1.26 이 먼저 필요하다 · 앱에 함께 싣는 팩은 영향 없다(그 하한은 앱 자신의 판 · `scripts/bundle-prep.sh:59`) ·
+  1.1.25 앱으로 내려도 켜기와 좌석 띄우기는 안 막힌다(이 값을 견주는 곳 = 받아 온 매니페스트를 보는 `pack-update` 와 자동 판정뿐 · `14080de0a:src/bin/cys.rs:31271 · 34508 · 34516`) ·
+  v1.1.26 태그 전 `pack-v*` 는 멈춘다 · 발행 본문 칸 `--requires-min-binary-for-pack` 도 손으로 1.1.26(둘을 대조하는 게이트 없음).
+- **(이전) 팩 하한 = 1.1.25(두 레인) — 1.1.25 판정 (2026-12-24 · TICKET=`cysr-1125-merge-1223` · master#76bf70a6)**. 1.1.25 지침(MASTER·CEO)은 승인 창에
+  `send-key --operator` 로 답하라고 시키는데 1.1.24 이하의 `send-key` 는 그 깃발을 모른다 — 새 팩만 받은 옛 본체에서는 마스터가 승인 창에 답하지 못한다.
+  귀결: 1.1.24 이하 기기는 팩 단독 갱신을 못 받고 본체 1.1.25 가 먼저 필요하다 · 앱에 함께 싣는 팩은 영향 없다(그 하한은 앱 자신의 판 · `scripts/bundle-prep.sh:59`) ·
+  v1.1.25 태그 전 `pack-v*` 는 멈춘다 · 발행 본문 칸 `--requires-min-binary-for-pack` 도 손으로 1.1.25(둘을 대조하는 게이트 없음).
+- **(이전) 팩 하한 = 1.1.24(두 레인) — 1.1.24 판정 (2026-12-23 · TICKET=`cysr-1124-floor-1223` · codex 하한 검토 RAISE)**. 1.1.24 팩 + 1.1.23 이하 본체는 오류 없이 거동만 달라진다 —
+  ⓐ 윈에서 늦은 상태줄 보고가 순환 개시를 막는다(보고를 부른 때 `CYS_HOOK_AT` 은 새 팩이 싣고, 30초 넘게 늦은 것을 버리는 `hook_call_is_stale` 은 1.1.24 본체에만 있다).
+  ⓑ 새 지침이 약속한 임무 이어받기 보류·거절 기록(`mission_carry_refused`)을 옛 본체의 훅은 남기지 않는다.
+  귀결: 1.1.23 이하 기기는 팩 단독 갱신을 못 받고 본체 1.1.24 가 먼저 필요하다(손 갱신 = 「거부 — … 더 새 바이너리를 요구한다」 · 자동 갱신 러너는 `binary-too-old` 를
+  「본체 대기」로 읽음 · `v1.1.23:src/update/realops.rs:1839`) · 앱에 함께 싣는 팩은 영향 없다(그 하한은 앱 자신의 판 · `scripts/bundle-prep.sh:59`) · v1.1.24 태그 전 `pack-v*` 는
+  멈춘다(우리 저장소 `pack-v*` 태그·런 0건 · 2026-12-23 실측) · 발행 본문 칸 `--requires-min-binary-for-pack` 도 손으로 1.1.24(둘을 대조하는 게이트 없음).
+- **(이전) 팩 하한 = 1.1.22(두 레인) — 1.1.22 판정 (2026-12-07 · TICKET=`cysr-1122-v0154-low` S3)**. 1.1.22 는 훅 줄 인용(빈칸 경로)을
   파이썬·Rust writer 양쪽에서 바꿨다 — 1.1.21 본체 + 1.1.22 팩이면 1.1.21 Rust 병합(`v1.1.21:src/pack.rs:620` 무인용)이 죽은 줄을 다시 붙인다.
   귀결: 1.1.21 이하 기기는 팩 단독 갱신을 못 받고 본체 1.1.22 가 먼저 필요하다(1.1.21 업데이트 러너는 `binary-too-old` 를 「본체 대기」로 읽음 ·
   `v1.1.21:src/update/realops.rs:1550`) · v1.1.22 태그 전 `pack-v*` 는 멈춘다(우리 저장소 `pack-v*` 태그·런 0건 · 2026-12-07 실측).
@@ -226,6 +242,9 @@ replay 로 거부한다(`src/packsig.rs` ⓔ). 벤더 팩을 받은 기계는 �
      이 **모두 success** 여야 한다(0.14.43 부터 `windows-health` 포함 — 태그 레인의 `windows-health-gate` 가 같은 SHA 의
      windows-health 완주 런을 요구하므로, 이 워크플로를 안 보면 4종이 rc=0 이어도 태그 레인이 죽는다).
      진행 중·런 없음·실패·취소는 전부 rc=1(태그 금지), 네트워크·API 한도는 rc=2(판정 불가 — 통과 아님).
+   - **안 실린 가지도 여기서 막는다**(1.1.24): 이 도구는 CI 를 보기 전에 `scripts/branch_ledger_check.py --strict --base <SHA>` 를 돌린다 —
+     로컬 가지 가운데 이 커밋에 안 실린 것이 `docs/BRANCH-LEDGER.md` 에 「실림 / 뺌 + 까닭」 으로 다 적혀 있지 않으면 CI 가 초록이어도 rc=1 이다.
+     판 후보의 작업나무에서 부른다. 붉으면 붙일 줄이 함께 나온다 — 까닭을 적고 다시 부른다(표는 작업나무의 것을 읽으므로 후보를 다시 만들지 않는다).
    - (0.14.52 · W-GATE) `windows-build` now runs the packaged `cys.exe --help` dry run (step `Packaged cys.exe --help gate (default stack · blocking · before upload)`) with the SAME run body as the blocking `release.yml` Windows step, so this check makes it a tag condition; it is a SEPARATE build instance (built without `--target`) and does NOT replace the in-release step (CEO ruling 2026-10-22).
    - **gh 불필요**: 공개 저장소의 Actions 런·잡 목록은 인증 없이 조회된다(익명 한도 시간당 60회).
      `--wait N` 은 진행 중인 런을 60초 간격으로 최대 N분 기다리고, 실패한 런은 잡·스텝·annotation 을 보여 준다.
@@ -393,7 +412,7 @@ bash scripts/check-no-ioreport-link.sh <cysd 바이너리 경로>
 - [ ] 배포 zip(`cysr-macos-arm64-v<판>.zip` 등)을 풀어 나온 `cysr.app` 설치 → 앱 실행 → `cysr status` 동작
 - [ ] 버전 문자열 **8곳(수동 6 + `Cargo.lock` 2패키지)** 일치 — `sh scripts/version-check.sh vX.Y.Z` rc=0
 - [ ] **★태그 전 사전 게이트 4종 rc=0 — §0-C** (version-check · `sh scripts/win-typecheck.sh` ·
-      `python3 scripts/pre-tag-ci-check.py --wait 60` = 같은 SHA 의 ci-branch·windows-build·windows-health success ·
+      `python3 scripts/pre-tag-ci-check.py --wait 60` = 같은 SHA 의 ci-branch·windows-build·windows-health success ∧ 안 실린 가지 판정표 초록 ·
       `bash scripts/scan-pack-secrets.sh` = 팩 콘텐츠 clean)
       (범프 후 `cargo` 가 lock 을 다시 쓰게 하고 그 결과를
       범프 커밋에 함께 담아라. 손편집 금지 · S23)

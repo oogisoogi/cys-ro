@@ -173,12 +173,20 @@ def _q4_refuse_axis():
     def _boom(*_a, **_k):
         raise OSError("replace refused (injected)")
     os.replace = _boom
+    # 1124 재핀(TICKET=cysr-1124-win-replace-1217): _write_json_atomic 의 교체가 javis_lock.replace_with_retry 를 지나므로
+    #   그 모듈의 교체 자리(_os_replace · import 때 잡힌 원본)에도 같은 실패를 꽂는다 — 「os.replace 전면 실패」 축을 그대로 잰다.
+    _jl = getattr(jw, "_lock", None)
+    real_jl = getattr(_jl, "_os_replace", None)
+    if _jl is not None:
+        _jl._os_replace = _boom
     try:
         ns2 = argparse.Namespace(to="master", task="t2", reason="후속 사건", payload=None,
                                  idempotency_key="a2", severity="warn")
         rc = jw.cmd_enqueue(ns2)
     finally:
         os.replace = real_replace
+        if _jl is not None:
+            _jl._os_replace = real_jl
     if rc != getattr(jw, "EXIT_PARK_FAILED", -1):
         fails.append(f"슬롯을 비우지 못했는데 enqueue 가 성공으로 답했다(rc={rc})")
     after = jw._load_pending(path)

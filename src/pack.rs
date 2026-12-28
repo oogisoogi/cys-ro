@@ -2423,6 +2423,18 @@ thread_local! {
     static CONFIG_SEED_LOCKS_QUIET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// 「설정 폴더를 아직 못 채웠다」 는 표시(팩 안 빈 파일). 판 표지보다 먼저 놓고 채운 뒤 걷는다 — 그 사이에 끊기면 부트 관문은 판만 보고 닫혀,
+/// 앱 없이 데몬만 쓰는 집과 부서는 각성 훅과 라우터 없이 굳었다. 표시가 없으면 채우지 않으므로 사용자가 스스로 지운 것은 되살리지 않는다.
+const CONFIG_SEED_DUE_FILE: &str = ".config-seed-due";
+
+/// [`setup_isolated_config_dir`] 를 하고, 둘 다 놓였으면 표시를 걷는다(못 놓았으면 남겨 다음에 켤 때 다시).
+fn seed_config_dir_and_settle(pack: &Path) {
+    setup_isolated_config_dir(true);
+    if config_dir().is_some_and(|c| c.join("CLAUDE.md").is_file() && c.join("settings.json").is_file()) {
+        let _ = std::fs::remove_file(pack.join(CONFIG_SEED_DUE_FILE));
+    }
+}
+
 /// 격리 config dir 셋업: cys 라우터(CLAUDE.md)와 SessionStart hook(settings.json)을 설치한다.
 /// ★보존 모드 — 기존 파일은 덮지 않는다(사용자 커스터마이즈 불가침). best-effort(실패해도
 /// pack 설치 자체는 유효). 사용자 ~/.claude 는 절대 건드리지 않는다(격리의 핵심).
@@ -3129,11 +3141,16 @@ fn existing_file_mode(_path: &Path) -> Option<u32> {
 /// 설치한 그대로인가(=사용자 비수정)"를 판정하는 유일한 근거다.
 pub const INSTALL_MANIFEST: &str = ".install-manifest.json";
 const PACK_VERSION_FILE: &str = ".pack-version";
+/// 1.1.25(TICKET=cysr-1125-final-1224): 판을 올린 뒤 데몬이 뒤에서 도는 연결 점검의 표지(`~/.cys` 직하 · 쓰는 쪽 = cysd upgrade_check.rs) — 이 판에서 돌렸는가 · 몇 번째인가.
+pub const UPGRADE_CHECK_FILE: &str = ".upgrade-check.json";
 /// ★W-a(1.1.8 · D1 triage 파생) 내장 팩 설치 지문 — 비트랜잭션(내장) 설치가 쓴 항목 집합의 sha256(`pack_items_sha256`).
 /// 같은 판 번호로 다시 빌드한 바이너리(시험 기기 교체)는 `.pack-version` 이 같아 부트 스윕이 「판 같음 = 스킵」으로 닫혀
 /// 팩이 옛 내용에 정체했다(윈 10-02 실측: cys-dept 수리 전 166,425B 그대로 → WinError 193). 판이 같을 때 이 지문이
 /// 바이너리의 내장 팩 해시와 다르면 스윕한다. 지문 부재(옛 설치 · pack-update 트랜잭션 적용분) = 종전대로 스킵.
 const PACK_EMBED_HASH_FILE: &str = ".pack-embed-hash";
+/// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 **미룬** 파일이 있는 설치가 지문 앞에 붙이는 말 —
+/// 지문이 어긋나므로 부트 관문([`pack_current_in_with`])이 닫히지 않고, 다음에 켤 때 미룬 것을 다시 한다(옛 판도 같은 판정).
+const EMBED_HASH_DEFERRED: &str = "deferred:";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // free/pro 채널 상태 계약 (DESIGN-free-pro-distribution.md v6 §3·§5)
@@ -3930,6 +3947,18 @@ pub(crate) fn ceo_derived_override<'a>(
     Some((new_ceo, dh))
 }
 
+/// 승격 기계의 강등 백업(`.pre-ceo`)을 신판 vendor MASTER 로 올린다 — 우리가 쓴 그대로(`recorded` = 설치 목록의 해시)이거나
+/// ★v116-ceo-directive-hold(ⓔ) **손대지 않은 옛 발행 표준본**일 때만(옛 사이드카를 거친 기계 · 1098 형상의 낡은 백업도 사용자
+/// 수정이 아니다). 사용자가 고친 사본(표에 없음)과 없는 파일은 무접촉.
+fn advance_pre_ceo(dir: &Path, recorded: Option<&String>, vendor_master: &str) {
+    let pre = dir.join(format!("{MASTER_DIRECTIVE_PACK_REL}.pre-ceo"));
+    if let Ok(cur) = std::fs::read_to_string(&pre) {
+        if cur != vendor_master && (recorded == Some(&content_hash(&cur)) || is_released_master_directive(&cur)) {
+            let _ = write_atomic(&pre, vendor_master.as_bytes());
+        }
+    }
+}
+
 /// ★D1(1.1.5 6차) 혼합 설정 병합 — **더하기만 한다.**
 /// 디스크 값(사용자 잡·정책)은 한 칸도 바꾸지 않고, 디스크에 없는 vendor 항목만 배열 **말미에**
 /// 덧붙인다. 말미인 이유: acl.json 은 "위에서부터 첫 매칭 승리"라 앞에 끼우면 사용자가 확정한
@@ -3948,14 +3977,13 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
         "acl.json" => "rules",
         _ => return None,
     };
-    let mut out = serde_json::from_str::<serde_json::Value>(disk)
-        .ok()?
-        .as_object()?
-        .clone();
-    let vend = serde_json::from_str::<serde_json::Value>(embed)
-        .ok()?
-        .as_object()?
-        .clone();
+    let parse = |s: &str| {
+        let text = if rel == "schedule.json" { crate::strip_utf8_bom(s) } else { s };
+        serde_json::from_str::<serde_json::Value>(text).ok()
+    };
+    let original = parse(disk)?;
+    let mut out = original.as_object()?.clone();
+    let vend = parse(embed)?.as_object()?.clone();
     // ① 배열 항목 union(디스크 순서 보존 + vendor 신규만 말미 append).
     let disk_arr = out.get(arr_key).and_then(|v| v.as_array()).cloned();
     let vend_arr = vend.get(arr_key).and_then(|v| v.as_array()).cloned();
@@ -3969,7 +3997,7 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
         let have: std::collections::HashSet<String> = da.iter().map(ident).collect();
         // base 에 있던 항목 = '이미 한 번 전달된 것' — 지금 디스크에 없다면 그것은 **오너가 지운 것**이다.
         let base_had: Option<std::collections::HashSet<String>> = base
-            .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+            .and_then(parse)
             .and_then(|v| v.get(arr_key).and_then(|a| a.as_array()).cloned())
             .map(|a| a.iter().map(&ident).collect());
         for item in va {
@@ -3993,7 +4021,11 @@ pub fn merge_user_json(rel: &str, disk: &str, embed: &str, base: Option<&str>) -
             out.insert(k.clone(), v.clone());
         }
     }
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(out)).ok()?;
+    let merged = serde_json::Value::Object(out);
+    if merged == original {
+        return Some(disk.to_owned()); // 추가 0건 — BOM·공백·줄끝까지 원본 보존
+    }
+    let mut text = serde_json::to_string_pretty(&merged).ok()?;
     text.push('\n');
     Some(text)
 }
@@ -4481,6 +4513,16 @@ pub fn plan_install(
             FileAction::MergeUser => plan.merge_user.push(rel.to_string()),
         }
     }
+    // 손상이면 내장 설치는 쓰기·정리를 전부 생략한다. 원격 팩도 쓰는 계획이라 정상 pro는 막지 않는다.
+    // pack_plan_auto_allowed의 기존 보류만 유지한다. 새 차단은 윈 S9b에서 그 판을 영구 격리한다.
+    if let PackStateRead::Corrupt(_) = read_pack_state(dir) {
+        let reason = "도구 묶음의 설치 기록을 읽을 수 없어 파일을 그대로 둡니다. 관리 담당자에게 설치 기록 복구를 요청해 주세요.";
+        let held = !plan.heal.is_empty() || !plan.merge3.is_empty() || !plan.merge_new.is_empty();
+        if !held {
+            eprintln!("{reason}");
+        }
+        return InstallPlan { blocked: held.then(|| reason.to_string()), ..Default::default() };
+    }
     // prune 프리뷰(install_into prune 블록과 동일 판정).
     let embedded: std::collections::HashSet<&str> = items.iter().map(|(rel, _)| *rel).collect();
     if !embedded.is_empty() {
@@ -4549,7 +4591,7 @@ pub fn pack_current_in(dir: &Path, binary_version: &str) -> bool {
 }
 
 /// [`pack_current_in`] + ★W-a 같은 판 지문 대조 — `embed_hash` 가 `Some` 이고 디스크 판 == 바이너리 판이면 `.pack-embed-hash`
-/// 가 그 값과 같을 때만 「최신」. 지문 파일 부재 = 종전대로 최신(옛 설치 호환). 디스크 판 > 바이너리 판 = 지문 무관 최신.
+/// 가 그 값과 같을 때만 「최신」. 지문 파일 부재 = 종전대로 최신(옛 설치 호환) · 있는데 못 읽음 = 최신 아님. 디스크 판 > 바이너리 판 = 지문 무관 최신.
 pub fn pack_current_in_with(dir: &Path, binary_version: &str, embed_hash: Option<&str>) -> bool {
     if !dir.join(INSTALL_MANIFEST).exists() {
         return false;
@@ -4561,6 +4603,8 @@ pub fn pack_current_in_with(dir: &Path, binary_version: &str, embed_hash: Option
         (Some(d), Some(b)) if d > b => true,
         (Some(d), Some(b)) if d == b => match (embed_hash, std::fs::read_to_string(dir.join(PACK_EMBED_HASH_FILE))) {
             (Some(want), Ok(got)) => got.trim() == want,
+            // 있는데 못 읽는 지문은 부재가 아니다 — 미룬 것이 있다는 표시였을 수 있다. 다시 깔면서 새로 놓는다.
+            (Some(_), Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
             _ => true,
         },
         _ => false,
@@ -4574,11 +4618,95 @@ pub fn pack_current_for(binary_version: &str) -> bool {
     pack_current_in_with(&pack_dir(), binary_version, Some(embedded_pack_hash_ref()))
 }
 
+/// 보관하지 못해 **미룬** 파일(`user-backup-failed`)을 언제 다시 하는가 — 부트 관문과 같은 판정으로 말한다. `pack-update` 가 미룬 것은 지문이
+/// 없어 관문이 닫혀 있다 = 다시 켜도 하지 않는다. 디스크 판이 앱보다 새것이거나 pro 채널이면 `cys init-pack` 도 손대지 않는다.
+pub fn deferred_retry_hint(dir: &Path, binary_version: &str) -> &'static str {
+    deferred_retry_hint_with(dir, binary_version, embedded_pack_hash_ref())
+}
+
+fn deferred_retry_hint_with(dir: &Path, binary_version: &str, embed_hash: &str) -> &'static str {
+    let disk = std::fs::read_to_string(dir.join(PACK_VERSION_FILE)).unwrap_or_default();
+    let free = match read_pack_state(dir) {
+        PackStateRead::Absent => true,
+        PackStateRead::Valid(st) => st.channel == "free",
+        PackStateRead::Corrupt(_) => false,
+    };
+    if !free || version_gt(disk.trim(), binary_version) {
+        "까닭을 푼 뒤 더 새 판이 들어올 때 다시 합니다(다시 켜기만 해서는 하지 않습니다)"
+    } else if pack_current_in_with(dir, binary_version, Some(embed_hash)) {
+        "까닭을 푼 뒤 cys init-pack 을 하거나 더 새 판이 들어올 때 다시 합니다(다시 켜기만 해서는 하지 않습니다)"
+    } else {
+        "까닭을 푼 뒤 cys 를 다시 켜면 다시 합니다(바로 하려면 cys init-pack · --force 로 하던 것이면 cys init-pack --force)"
+    }
+}
+
 /// 원자적 파일 쓰기(§7-⑤): 같은 디렉터리 temp 파일에 쓰고 fsync → rename으로 원자 교체 →
 /// 디렉터리 fsync(best-effort). 쓰는 도중 crash 시 부분 파일이 최종 경로에 남지 않는다
 /// (std::fs::write는 비원자라 부분 쓰기 노출). cysd governance의 write_json_atomic과 동형.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, None)
+}
+
+/// ★1.1.27(TICKET=cysr-1127-firstboot-1225 · DESIGN.md §2 안 1): 내려쓰기의 기다림. 새 집의 첫 응답 11초 가운데 10초가 팩 파일마다
+/// 하나씩 하는 F_FULLFSYNC 였다. **쓰는 차례는 두 갈래가 같고** 기다리는 방식만 다르다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+    /// 디스크에 닿을 때까지 기다린다(기본 — 표지 · 사용자 소유 · 보관본 · 팩 밖 · `pack-update` 는 늘 이것).
+    Full,
+    /// 차례만 지킨다: 맥 F_BARRIERFSYNC — 여기까지 내려쓴 것이 이 뒤에 시작한 어떤 쓰기보다 먼저 남는다(fcntl(2)). 뒤따르는 표지의
+    /// F_FULLFSYNC 가 앞의 것을 모두 확정한다. 맥이 아니거나 그 호출이 실패하면 `Full` 과 같다.
+    Ordered,
+}
+
+/// 부트 · `init-pack` · `pack-downgrade` · `--merge-after` 가 쓰는 갈래. 되돌리는 손잡이 = 환경 변수 `CYS_PACK_SYNC=full`.
+fn pack_install_flush() -> Flush {
+    match std::env::var("CYS_PACK_SYNC") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("full") => Flush::Full,
+        _ => Flush::Ordered,
+    }
+}
+
+// 시험 전용: 어느 쓰기가 어떤 기다림을 **부탁했나**(놓일 이름 · 폴더인가 · 갈래) · 차례만 지키기를 실패시킬 자리(본문 · 폴더).
+#[cfg(test)]
+thread_local! {
+    static CYSR_1128_LATE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static CYSR_1128_SWAPPED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static CYSR_1128_UNLOCKED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static FLUSH_LOG: std::cell::RefCell<Vec<(PathBuf, bool, Flush)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FLUSH_FAIL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// 본문을 내려쓰는 **그 순간**의 권한(놓일 이름 · mode) — 권한이 본문과 함께 담기는지 본다.
+    static FLUSH_MODE: std::cell::RefCell<Vec<(PathBuf, Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FLUSH_FULL_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `f` 를 내려쓴다. `path` · `is_dir` 는 시험 기록용(놓일 이름).
+fn flush_handle(f: &std::fs::File, how: Flush, path: &Path, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    let fail = {
+        FLUSH_LOG.with(|l| l.borrow_mut().push((path.to_path_buf(), is_dir, how)));
+        if !is_dir {
+            FLUSH_MODE.with(|l| l.borrow_mut().push((path.to_path_buf(), f.metadata().ok().and_then(|m| file_mode_of(&m)))));
+        }
+        let (body, dir) = FLUSH_FAIL.with(|c| c.get());
+        if is_dir { dir } else { body }
+    };
+    #[cfg(not(test))]
+    let fail = {
+        let _ = (path, is_dir);
+        false
+    };
+    #[cfg(target_os = "macos")]
+    if how == Flush::Ordered && !fail {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: 살아 있는 설명자에 대한 fcntl — 셋째 인자는 쓰이지 않는다.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC, 0) } != -1 {
+            return Ok(());
+        }
+    }
+    let _ = (how, fail);
+    #[cfg(test)]
+    FLUSH_FULL_DONE.with(|c| c.set(c.get() + 1));
+    f.sync_all()
 }
 
 /// [`write_atomic`] 의 **퍼미션 보존판**. `mode=None` 이면 종전과 완전히 같다(위임 관계라
@@ -4588,6 +4716,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `.claude.json` 은 실측 0600 이라, 시드가 그것을 0644 로 넓히면 안 된다. 되돌려 chmod 하는
 /// 방식은 넓은 창이 잠깐 열리므로, **처음부터** 목표 mode 로 만든다.
 pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    write_atomic_flush(path, bytes, mode, Flush::Full)
+}
+
+/// [`write_atomic_mode`] 본체 — 기다림을 고른다. 차례(본문 내려쓰기 → 이름 바꾸기 → 폴더 내려쓰기)는 갈래와 무관하게 같다.
+fn write_atomic_flush(path: &Path, bytes: &[u8], mode: Option<u32>, how: Flush) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
@@ -4595,6 +4728,11 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
     let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
+    // 예약은 명령을 실행한다. CLI·데몬·팩 설치 모두 임시 파일을 만들 때부터 기존 권한(처음은 본인만)을 쓴다.
+    #[cfg(unix)]
+    let mode = if fname == "schedule.json" && mode.is_none() {
+        Some(existing_file_mode(path).unwrap_or(0o600) & 0o777)
+    } else { mode };
     // ★H-CONC-3(2026-09-05): tmp 이름은 **호출마다 유일**해야 한다.
     //   종전 이름은 `.{fname}.tmp.{pid}` 로 **pid 당 하나로 고정**이었다. 프로세스가 다르면
     //   이름이 갈려 안전하므로 다중 **프로세스** 하네스(6 writer)는 파손 0 을 냈지만, 같은
@@ -4633,25 +4771,72 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
     };
     let res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
-        f.sync_all()?; // 파일 본문 fsync (rename 전)
+        flush_handle(&f, how, path, false)?; // 파일 본문 fsync (rename 전)
         // ★1.1.16(U03 · WJ1 · codex 4R): 팩 적용 중이면 최종 이름을 바꾸기(rename) **직전** 배치 기록에 이 바이트의 해시 + 놓일 실제 권한
         //   (임시 파일의 권한 = rename 뒤 그 이름의 권한)을 한 줄로 확정한다(그 밖 = 무동작 · 실패 = 바꾸지 않음).
         let placed_mode = f.metadata().ok().and_then(|m| file_mode_of(&m));
         placement_announce(path, Placed::Bytes(bytes, placed_mode))?;
-        std::fs::rename(&tmp, path)?; // 원자 교체
+        // ★1.1.24(TICKET=cysr-1124-win-firstboot-1217): 윈 일시 거부(5·32·33)만 짧게 되풀이 — 팩 `javis_lock.replace_with_retry` 의 짝.
+        file_replace_with_retry(&tmp, path, cfg!(windows), &mut |a, b| std::fs::rename(a, b), &mut std::thread::sleep)?; // 원자 교체
         Ok(())
     })();
     match res {
         Ok(()) => {
             // 디렉터리 엔트리 영속화 — best-effort(실패 무시).
             if let Ok(d) = std::fs::File::open(parent) {
-                let _ = d.sync_all();
+                let _ = flush_handle(&d, how, path, true);
             }
             Ok(())
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
+        }
+    }
+}
+
+/// ★1.1.24(TICKET=cysr-1124-win-firstboot-1217) 윈 원자 교체 일시 거부 되풀이 지연표(ms) — 팩 `javis_lock.WIN_REPLACE_DELAYS_S` 와
+/// **같은 값**이어야 한다(두 언어가 같은 settings.json 을 쓴다 · 시험이 파이썬 원문과 대조). 합 3.05초 · 7회.
+pub const WIN_REPLACE_DELAYS_MS: [u64; 6] = [50, 100, 200, 400, 800, 1500];
+
+/// (팩 폴더 교체용 `rename_with_retry`(25×200ms) 와 다른 함수 — 이것은 settings 같은 **파일** 원자 교체용 · 상한이 짧다.)
+/// 윈도우는 교체 대상을 다른 프로세스가 **어떤 방식으로든** 열고 있으면 rename 을 5(ACCESS_DENIED)로 거부한다(윈 러너 실측 ·
+/// 지우기 공유를 준 열기·러스트·node·bun 열기 모두). 32·33 도 같은 계급. 그 셋만 지연표대로 되풀이하고, 끝내 안 되면 몇 번·몇 초를
+/// 적은 PermissionDenied 로 실패한다. 윈이 아니거나 다른 오류 = 1회 그대로(종전 동작). 순수 코어 — rename·sleep 주입.
+pub fn file_replace_with_retry(
+    from: &Path,
+    to: &Path,
+    windows: bool,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    if !windows {
+        return rename(from, to);
+    }
+    let mut waited_ms = 0u64;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) => {
+                if attempt > WIN_REPLACE_DELAYS_MS.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "원자 교체 거부 {attempt}회·약 {:.1}초 되풀이 뒤에도 실패({e}) — 다른 프로세스가 대상 파일을 잡고 있거나(누군지 모름: \
+                             claude·백신·편집기 등) 읽기 전용이다: {} -> {}",
+                            waited_ms as f64 / 1000.0,
+                            from.display(),
+                            to.display()
+                        ),
+                    ));
+                }
+                let d = WIN_REPLACE_DELAYS_MS[attempt - 1];
+                sleep(std::time::Duration::from_millis(d));
+                waited_ms += d;
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -4697,14 +4882,14 @@ fn create_tmp_with_mode(tmp: &Path, _mode: Option<u32>) -> std::io::Result<std::
 /// 않아 조상이 사용자가 fork 한 시점의 vendor 본으로 남는다(3-way 정확성의 핵심).
 /// ★T3(D8): 본문은 ensure_pristine_checked 로 승격 이관 — 이 래퍼가 기존 호출 2곳(Keep adopt·
 /// 공용 write)과 KeepDrift 백필의 best-effort 계약을 자구 그대로 보존한다.
-fn ensure_pristine(dir: &Path, rel: &str, content: &str) {
-    let _ = ensure_pristine_checked(dir, rel, content);
+fn ensure_pristine(dir: &Path, rel: &str, content: &str, how: Flush) {
+    let _ = ensure_pristine_checked(dir, rel, content, how);
 }
 
 /// ★T3(D8): ensure_pristine 의 검증형 — 동일 본문·에러 승격. 소비자는 Merge3 성공 경로(④)
 /// 하나다: pristine 전진 실패는 다음 릴리스의 base 소실이므로 침묵 불가 — 실패 시 ④를 중단하고
 /// healed 폴백으로 강등한다(손실 0 · v2 §4).
-fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str) -> Result<(), String> {
+fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str, how: Flush) -> Result<(), String> {
     let p = dir.join(PRISTINE_DIR).join(rel);
     if std::fs::read_to_string(&p).ok().as_deref() == Some(content) {
         return Ok(());
@@ -4713,7 +4898,7 @@ fn ensure_pristine_checked(dir: &Path, rel: &str, content: &str) -> Result<(), S
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("pristine 디렉터리 생성 실패 {}: {e}", parent.display()))?;
     }
-    write_atomic(&p, content.as_bytes())
+    write_atomic_flush(&p, content.as_bytes(), None, how)
         .map_err(|e| format!("pristine 기록 실패 {}: {e}", p.display()))
 }
 
@@ -4768,27 +4953,130 @@ fn create_capture_segment(
 /// (치유 성공 후 L1 재도달 없음 — 재복사는 재손상 시에만).
 /// ★T4 CLI 동사 소비(pack-heal 판독 불가 파일 바이트 백업) — 재구현 금지.
 pub fn byte_backup_user(dir: &Path, rel: &str, src: &Path) -> Result<(), String> {
+    byte_backup_user_io(dir, rel, src).map_err(|e| e.to_string())
+}
+
+/// [`byte_backup_user`] 본체 — 오류의 **종류**(디스크 꽉 참 등)를 잃지 않는다(미룬 까닭을 말로 보여 주는 데 쓴다).
+fn byte_backup_user_io(dir: &Path, rel: &str, src: &Path) -> std::io::Result<()> {
     let dst = dir.join(format!("{rel}.user"));
     let tmp = dir.join(format!("{rel}.user.tmp-{}", std::process::id()));
     sweep_dead_user_tmp(&tmp);
-    std::fs::copy(src, &tmp).map_err(|e| {
+    let undo = |e: std::io::Error, what: String| {
         let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 복사 실패 {}: {e}", tmp.display())
-    })?;
+        std::io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
+    std::fs::copy(src, &tmp).map_err(|e| undo(e, format!("바이트 백업 복사 실패 {}", tmp.display())))?;
+    // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 이름을 바꾸기 **전에** 사본을 디스크에 내려쓴다(`write_atomic` 과 같은 차례) — 뒤따르는
+    //   덮어쓰기만 남고 사본은 반쪽인 창을 없앤다. 열지 못하면(윈 읽기 전용 속성 등) 종전대로 진행 · 내려쓰기 실패 = 보관 실패.
+    //   윈 `FlushFileBuffers` 는 쓰기 손잡이가 필요하다.
+    if let Ok(f) = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&tmp) {
+        f.sync_all().map_err(|e| undo(e, format!("바이트 백업 내려쓰기 실패 {}", tmp.display())))?;
+    }
     // ★1.1.16(U03 · WJ1 · codex 1R blocking #1): 최종 이름에 놓기 **직전** 실제로 놓을 바이트(복사본)의 해시를 배치 기록에 확정한다 —
     //   「내용 미상」 표지는 쓰지 않는다(그 뒤 사용자가 같은 이름에 저장한 바이트를 이 적용 것으로 오인해 보관 없이 덮는 길).
-    let copied = std::fs::read(&tmp).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 판독 실패 {}: {e}", tmp.display())
-    })?;
+    let copied = std::fs::read(&tmp).map_err(|e| undo(e, format!("바이트 백업 판독 실패 {}", tmp.display())))?;
     let copied_mode = std::fs::metadata(&tmp).ok().and_then(|m| file_mode_of(&m));
-    placement_announce(&dst, Placed::Bytes(&copied, copied_mode)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("배치 기록 실패 {}: {e}", dst.display())
-    })?;
-    std::fs::rename(&tmp, &dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("바이트 백업 rename 실패 {}: {e}", dst.display())
+    placement_announce(&dst, Placed::Bytes(&copied, copied_mode)).map_err(|e| undo(e, format!("배치 기록 실패 {}", dst.display())))?;
+    std::fs::rename(&tmp, &dst).map_err(|e| undo(e, format!("바이트 백업 rename 실패 {}", dst.display())))?;
+    if let Some(d) = dst.parent().and_then(|p| std::fs::File::open(p).ok()) {
+        let _ = d.sync_all(); // 폴더 항목 — 최선 노력(`write_atomic` 과 같음)
+    }
+    Ok(())
+}
+
+/// `<rel>.user` 에 앞서 보관한 **다른** 글이 있으면 덮기 전에 `<rel>.user.prev-<시각>[-n]` 으로 베껴 둔다(pack-heal · pack-rollback 과 같은
+/// 이름). 이번에 보관할 글과 같거나 이미 베껴 둔 글이면 늘리지 않는다. 실패 = 보관 실패(부른 쪽이 덮지 않고 미룬다).
+fn keep_prior_user(dir: &Path, rel: &str, incoming: &[u8], ts: u64) -> std::io::Result<()> {
+    let prior = dir.join(format!("{rel}.user"));
+    if !prior.is_file() {
+        return Ok(());
+    }
+    let old = std::fs::read(&prior)?;
+    let name = prior.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let kept = || {
+        prior.parent().and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(&format!("{name}.prev-")) && std::fs::read(e.path()).is_ok_and(|b| b == old)
+        })
+    };
+    if old == incoming || kept() {
+        return Ok(());
+    }
+    let mut dest = prior.with_file_name(format!("{name}.prev-{ts}"));
+    let mut n = 1u32;
+    while dest.symlink_metadata().is_ok() {
+        n += 1;
+        dest = prior.with_file_name(format!("{name}.prev-{ts}-{n}"));
+    }
+    write_atomic(&dest, &old)?;
+    println!("{}", prior_kept_line(dir, rel, &dest));
+    Ok(())
+}
+
+/// 앞 글을 남긴 자리 — `dir` 은 곧 이름이 바뀔 임시 폴더일 수 있으므로(`cys init-pack` = [`install_staged`]) 팩 폴더에서 본 이름으로 말한다.
+fn prior_kept_line(dir: &Path, rel: &str, dest: &Path) -> String {
+    format!("[init-pack] {rel}: 앞서 보관한 다른 글을 팩 폴더의 {} 로 남겼습니다.", dest.strip_prefix(dir).unwrap_or(dest).display())
+}
+
+/// 보관하지 못한 까닭 — 사용자에게 보일 짧은 말(경로·pid 없음 = 원장이 켤 때마다 바뀌지 않는다). 자세한 오류는 로그 줄이 싣는다.
+fn backup_fail_why(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        StorageFull | QuotaExceeded => "디스크가 꽉 참",
+        PermissionDenied => "쓸 수 없음 — 권한이 없거나 다른 프로그램이 잡고 있음",
+        ReadOnlyFilesystem => "읽기 전용 디스크",
+        _ => "쓰기 실패",
+    }
+}
+
+/// `.new` 로 놓지 못한 새 판 안내 한 줄(없음 = None).
+fn unplaced_line(unplaced: &[(String, &'static str)], retry: &str) -> Option<String> {
+    let list: Vec<String> = unplaced.iter().map(|(rel, why)| format!("{rel}.new({why})")).collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "[init-pack] 새 판을 곁에 놓지 못한 파일 {}건 — 내 파일은 그대로입니다: {}\n\
+             \x20 까닭이 풀리면 {retry} 다시 합니다.",
+            list.len(),
+            list.join(", ")
+        )
+    })
+}
+
+/// 덮지 않고 미룬 파일 안내 한 줄(없음 = None). `retry` = 언제 다시 하는가. `force` 로 하던 것은 다시 켜기만 하면 고친 채로 남을 수 있다.
+fn deferred_line(deferred: &[(String, &'static str)], retry: &str, force: bool) -> Option<String> {
+    let next = if force {
+        "까닭을 푼 뒤 `cys init-pack --force` 를 다시 해 주세요(다시 켜기만 하면 고친 그대로 둘 수 있습니다).".to_string()
+    } else {
+        format!("까닭이 풀리면 {retry} 다시 합니다.")
+    };
+    let list: Vec<String> = deferred.iter().map(|(rel, why)| format!("{rel}({why})")).collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "[init-pack] 덮지 않고 미룬 파일 {}건 — 지금 내용을 먼저 보관하지 못해 새 판으로 바꾸지 않았습니다(파일은 그대로): {}\n\
+             \x20 {next}",
+            list.len(),
+            list.join(", ")
+        )
+    })
+}
+
+/// 「내 커스텀은 지워지지 않았습니다」 줄. ★1.1.27: 보관에 **성공한** 것만 「보존」 으로 센다 — 원장이 `backup:"failed"` 로 적은 것(보안 파일은
+/// 보관에 실패해도 바꾼다)이 있으면 그 사실을 따로 말한다. 그런 것이 없으면 종전 문구와 글자까지 같다.
+fn kept_custom_line(pending: &serde_json::Map<String, serde_json::Value>, unreadable_note: &str) -> Option<String> {
+    let c = pending_kind_counts(pending);
+    let lost: Vec<&str> = pending
+        .iter()
+        .filter(|(_, e)| e["kind"].as_str() == Some("healed") && e["backup"].as_str() == Some("failed"))
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    if c.healed + c.new_pending == 0 {
+        return None;
+    }
+    let how = "\x20 검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`";
+    let tail = format!("병합 대기 {}건 (내 수정본 .user 보존 {}건 · vendor 신버전 .new 병치 {}건){unreadable_note}\n{how}", c.healed + c.new_pending - lost.len(), c.healed - lost.len(), c.new_pending);
+    Some(if lost.is_empty() {
+        format!("[init-pack] 내 커스텀은 지워지지 않았습니다 — {tail}")
+    } else {
+        format!("[init-pack] 보안 파일 {}건은 고친 내용을 보관하지 못한 채 새 판으로 바꿨습니다: {} · 그 밖의 {tail}", lost.len(), lost.join(", "))
     })
 }
 
@@ -5369,6 +5657,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     }
     let mut written = 0;
     let mut kept = 0;
+    // ★1.1.27(TICKET=cysr-1127-firstboot-1225): 시스템 파일 본문과 `.pristine` 만 이 갈래로 쓴다 — 나머지 쓰기는 모두 `Flush::Full`.
+    let flush = if transactional { Flush::Full } else { pack_install_flush() };
     // ★커스터마이즈 절충 원장(②): .new/.user 병치·pristine 미러·병합 대기 기록.
     // 판정 자체는 decide_file_action(순수 — ★B2 user-owned 영구 보존 · system 은 L0-L4 판정표
     // (v2 §3) · 비수정 자동 갱신)에 위임하고, 여기는 부수효과만 수행한다.
@@ -5409,10 +5699,31 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             *dirty = true;
         }
     };
+    // vendor 신버전을 `<rel>.new` 로 놓고 위 원장에 적는다. 못 놓았으면 「병치」 로 적지 않고 까닭을 돌려준다(앞서 놓인 `.new` 가 남아 있으면
+    // 그 대기는 그대로 둔다).
+    let place_new = |pending: &mut serde_json::Map<String, serde_json::Value>, dirty: &mut bool, rel: &str, content: &str| {
+        let new_path = dir.join(format!("{rel}.new"));
+        if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
+            if let Err(e) = write_atomic(&new_path, content.as_bytes()) {
+                eprintln!("[init-pack] ⚠ {rel}: 새 판을 {rel}.new 로 놓지 못함({e}). 내 파일은 그대로.");
+                if !new_path.is_file() && pending.get(rel).and_then(|e| e["kind"].as_str()) == Some("new-pending") {
+                    pending.remove(rel);
+                    *dirty = true;
+                }
+                return Some(backup_fail_why(&e));
+            }
+        }
+        upsert_pending(pending, dirty, rel, "new-pending", format!("{rel}.new"));
+        None
+    };
     // ★W-1: 존재하지만 판독 불가(비UTF-8·권한·잠금)라 **덮지 않고 그대로 둔** 파일 목록.
     // 병합 대기 원장(.user/.new)에는 잡히지 않는 등급이라, 여기서 따로 세지 않으면 같은 실행의
     // 사용자 보고("내 커스텀은 지워지지 않았습니다")가 이 파일들을 침묵으로 빠뜨린다.
     let mut unreadable_kept: Vec<String> = Vec::new();
+    // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 미룬 파일(이름 · 까닭). 하나라도 있으면 끝 표지가
+    //   「다 됨」 으로 굳지 않게 하고(아래 지문 표지) 같은 실행의 출력에 까닭과 함께 낸다.
+    let mut deferred: Vec<(String, &'static str)> = Vec::new();
+    let mut unplaced: Vec<(String, &'static str)> = Vec::new(); // `.new` 로 놓지 못한 새 판 — 이것도 다음에 다시 한다
     // ★T3(D5) Merge3 캡처 상태(스윕당 1세그먼트 · 지연 생성): 첫 병합 시 배타 생성 — 같은 스윕의
     // 후속 병합 파일은 같은 세그먼트 아래 <rel> 로 쌓인다. 원장 capture = 캡처 루트 상대 경로.
     let captures_root = pack_captures_dir(&dir);
@@ -5455,6 +5766,17 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         );
         let content: &str = ceo_ov.as_ref().map(|(c, _)| *c).unwrap_or(content);
         let mhash: Option<String> = ceo_ov.as_ref().map(|(_, h)| h.clone()).or(mhash);
+        // 채택과 쓰기 모두 같은 vendor 원본을 기록한다(CEO 승격 사본은 아래 D1-ⓑ 참조).
+        let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
+        // 승격 사본은 이번 표준 MASTER 또는 발행본인 .new 만 지운다. 못 읽으면 남긴다.
+        let clean_new = || {
+            let newp = dir.join(format!("{rel}.new"));
+            if ceo_ov.is_none() || std::fs::read_to_string(&newp)
+                .is_ok_and(|s| s == vendor_embed || is_released_master_directive(&s))
+            {
+                let _ = remove_file_placed(newp);
+            }
+        };
         // 판정 뒤 실제로 디스크에 쓸 바이트가 임베드와 달라지는 유일 경로(MergeUser)의 우회로.
         let mut write_override: Option<String> = None;
         // ★T3(D9) base lazy 로드 사전 필터 — 과대포함만 허용(과소포함=Merge3 침묵 불발) ·
@@ -5469,12 +5791,12 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         ) {
             FileAction::Keep { adopt_hash, new_pending } => {
                 if adopt_hash {
-                    // 디스크 = 임베드: 최신. 매니페스트 공백(구설치본)이면 채택 기록해
-                    // 다음 버전부터 자동 갱신 대상이 되게 한다. pristine 승계도 보장.
-                    manifest
-                        .entry(rel.to_string())
-                        .or_insert_with(|| content_hash(content));
-                    ensure_pristine(&dir, rel, content);
+                    // 파일 교체 뒤 목록 저장 전에 끊겼으면 옛 해시도 함께 바로잡는다.
+                    if ceo_ov.is_some() {
+                        advance_pre_ceo(&dir, manifest.get(rel), vendor_embed); // 목록을 올리기 앞에 — 뒤면 견줄 옛 기준이 없다
+                    }
+                    manifest.insert(rel.to_string(), content_hash(record));
+                    ensure_pristine(&dir, rel, record, flush);
                     // ★T3(D6) 원장 수명 — disk==embed 재일치 합류점: kept-drift·quarantined 는
                     // 제거(new-pending 청소 동형 — 방치 시 유령 계상 영구화 실측), merged·conflicted
                     // 는 보존하되 state:"at-rest" 만 갱신(capture·base_side 계보 가치 — v2 §4).
@@ -5496,11 +5818,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 }
                 if new_pending {
                     // user-owned 보존 + 임베드 신버전 병치(idempotent) — '영구 동결'을 '보이는 병합 대기'로.
-                    let new_path = dir.join(format!("{rel}.new"));
-                    if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
-                        let _ = write_atomic(&new_path, content.as_bytes());
+                    if let Some(why) = place_new(&mut pending, &mut pending_dirty, rel, content) {
+                        unplaced.push((rel.to_string(), why));
                     }
-                    upsert_pending(&mut pending, &mut pending_dirty, rel, "new-pending", format!("{rel}.new"));
                 } else if !unreadable
                     && pending
                         .get(rel)
@@ -5513,7 +5833,9 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     // 그대로 둬야 한다(읽지 못했다는 이유로 vendor 신버전 사본을 지우면 정보 손실).
                     pending.remove(rel);
                     pending_dirty = true;
-                    let _ = remove_file_placed(dir.join(format!("{rel}.new")));
+                    clean_new();
+                } else if adopt_hash && ceo_ov.is_some() {
+                    clean_new(); // 앞선 설치에서 원장만 정리된 승격 사본
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -5545,7 +5867,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 // 등식이 embed==마지막 적용 vendor 임을 바이트 수준으로 증명하므로 안전(다음
                 // 릴리스 L3 base 재료 — pristine 부재 레거시 코호트의 병합 진입로).
                 if !dir.join(PRISTINE_DIR).join(rel).exists() {
-                    ensure_pristine(&dir, rel, content);
+                    ensure_pristine(&dir, rel, content, Flush::Full); // L2 백필
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -5625,9 +5947,11 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                             std::fs::create_dir_all(parent)
                                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
                         }
-                        write_atomic(&path, merged.as_bytes())
+                        // 합쳐진 스크립트도 아래 공통 쓰기처럼 임시 파일부터 0755(부트 쪽만) — 표지 뒤에 끊겨도 권한이 남는다. 기다림은 끝까지 그대로.
+                        let mode = (!transactional && merged.starts_with("#!")).then_some(0o755);
+                        write_atomic_mode(&path, merged.as_bytes(), mode)
                             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-                        match ensure_pristine_checked(&dir, rel, content) {
+                        match ensure_pristine_checked(&dir, rel, content, Flush::Full) {
                             Ok(()) => {
                                 manifest.insert(rel.to_string(), content_hash(content));
                                 if pending
@@ -5671,7 +5995,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 if let Some(d) = user_src.as_deref() {
                     let user_path = dir.join(format!("{rel}.user"));
                     if std::fs::read_to_string(&user_path).ok().as_deref() != Some(d) {
-                        match write_atomic(&user_path, d.as_bytes()) {
+                        match keep_prior_user(&dir, rel, d.as_bytes(), now_ts).and_then(|()| write_atomic(&user_path, d.as_bytes())) {
                             Ok(()) => {}
                             Err(e) if fallback_reason == "capture-failed" => {
                                 // ★성찰 차단 수리 2R-5(v2 §2 원칙 4 — 백업 불가면 덮지 않는다):
@@ -5684,11 +6008,12 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                                 // 시 동일 Merge3 판정 재도달 = 수렴 · 회복 전까지 파일 무접촉).
                                 eprintln!("[init-pack] ⚠ 격리(quarantined): {rel} — 병합 캡처·.user 백업 이중 실패({e}). 파일 무접촉 보존 — 백업 가능 회복 후 재스윕 시 정상 병합 대상.");
                                 if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "quarantined", "reason": "user-backup-failed", "side": rel,
+                                    "kind": "quarantined", "reason": "user-backup-failed", "why": backup_fail_why(&e), "side": rel,
                                     "version": target_version, "ts": now_ts,
                                 }) {
                                     upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
                                 }
+                                deferred.push((rel.to_string(), backup_fail_why(&e)));
                                 kept += 1;
                                 continue;
                             }
@@ -5738,17 +6063,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     // MASTER' 그대로면 신판으로 함께 전진시킨다 — 안 하면 강등이 낡은 판으로
                     // 되돌리고, cys-dept DCE-3 상위집합 검사가 stale .pre-ceo 로 승격을 보류한다.
                     if ceo_ov.is_some() {
-                        let pre = dir.join(format!("{MASTER_DIRECTIVE_PACK_REL}.pre-ceo"));
-                        if let Ok(cur) = std::fs::read_to_string(&pre) {
-                            // ★v116-ceo-directive-hold(ⓔ): manifest[MASTER] 와 같거나 **손대지 않은 옛
-                            // 발행 표준본**이면 전진 — 옛 사이드카를 거친 기계·1098 형상의 낡은 백업도
-                            // 사용자 수정이 아니므로 신판으로 올린다(수정본 = 표에 없음 = 무접촉).
-                            if Some(content_hash(&cur)) == manifest.get(MASTER_DIRECTIVE_PACK_REL).cloned()
-                                || is_released_master_directive(&cur)
-                            {
-                                let _ = write_atomic(&pre, vendor_embed.as_bytes());
-                            }
-                        }
+                        advance_pre_ceo(&dir, manifest.get(rel), vendor_embed);
                     }
                 }
             }
@@ -5758,87 +6073,80 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     .and_then(|d| merge_user_json(rel, d, content, verified_base.as_deref()))
                 {
                     Some(merged) => {
-                        if let Some(d) = disk.as_deref() {
+                        if let Some(d) = disk.as_deref().filter(|d| *d != merged.as_str()) {
                             let bak = dir.join(format!("{rel}.bak-{target_version}"));
                             if std::fs::read_to_string(&bak).ok().as_deref() != Some(d) {
                                 let _ = write_atomic(&bak, d.as_bytes());
                             }
+                            merged_user.push(rel.to_string());
                         }
-                        merged_user.push(rel.to_string());
                         write_override = Some(merged);
                     }
                     None => {
                         // 폴백 = 종전 거동(.new 병치 + 병합 대기 원장) — 파괴 0.
                         eprintln!("[init-pack] ⚠ {rel}: 병합 불가(JSON 파싱·형태 불일치) — 종전대로 {rel}.new 병치.");
-                        let new_path = dir.join(format!("{rel}.new"));
-                        if std::fs::read_to_string(&new_path).ok().as_deref() != Some(content) {
-                            let _ = write_atomic(&new_path, content.as_bytes());
+                        if let Some(why) = place_new(&mut pending, &mut pending_dirty, rel, content) {
+                            unplaced.push((rel.to_string(), why));
                         }
-                        upsert_pending(&mut pending, &mut pending_dirty, rel, "new-pending", format!("{rel}.new"));
                         kept += 1;
                         continue;
                     }
                 }
             }
             FileAction::Write { heal_user_copy } => {
-                if heal_user_copy {
+                if heal_user_copy && exists {
                     // system 강제 치유(P0-4)·force 갱신이 사용자 수정본을 덮기 **전에** 보존(파괴 0).
-                    if let Some(d) = disk.as_deref() {
-                        let user_path = dir.join(format!("{rel}.user"));
-                        if std::fs::read_to_string(&user_path).ok().as_deref() != Some(d) {
-                            let _ = write_atomic(&user_path, d.as_bytes());
-                        }
-                        // ★T3(D7): healed upsert 는 계보 인지 헬퍼 경유 — 크래시 창 재스윕 healed 가
-                        // 영속된 merged 항목의 capture 포인터를 지우는 창의 봉인(v2 §4 공통 적용 규칙).
-                        if let serde_json::Value::Object(entry) = serde_json::json!({
+                    // 판독 불가(disk=None · ★T3 L0/L1 v2 §3 · §2 원칙 4)는 바이트 백업(tmp+copy+rename 원자화).
+                    let user_path = dir.join(format!("{rel}.user"));
+                    let saved = match disk.as_deref() {
+                        Some(d) if std::fs::read_to_string(&user_path).ok().as_deref() == Some(d) => Ok(()),
+                        Some(d) => keep_prior_user(&dir, rel, d.as_bytes(), now_ts).and_then(|()| write_atomic(&user_path, d.as_bytes())),
+                        None => std::fs::read(&path).map_or(Ok(()), |b| keep_prior_user(&dir, rel, &b, now_ts))
+                            .and_then(|()| byte_backup_user_io(&dir, rel, &path)),
+                    };
+                    // ★T3(D7): 원장 upsert 는 계보 인지 헬퍼 경유 — 크래시 창 재스윕 healed 가 영속된 merged 항목의 capture
+                    // 포인터를 지우는 창의 봉인(v2 §4 공통 적용 규칙).
+                    let entry = match &saved {
+                        Ok(()) => serde_json::json!({
                             "kind": "healed", "side": format!("{rel}.user"),
                             "version": target_version, "ts": now_ts,
-                        }) {
-                            upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
+                        }),
+                        Err(e) if system_locked(rel) => {
+                            // ★L0(v2 §3): 보안 자산은 백업 실패에도 치유 강행(무결성>보존 — §2 원칙 4 의 명시 예외). 원장 side 는
+                            // **실백업 성공 시에만** "{rel}.user" — 실패는 side 없이 backup:"failed" 기록(존재하지 않는 .user 를
+                            // '보존됨'으로 오보하지 않는다 · D11).
+                            eprintln!("[init-pack] ⚠ 보안 자산 {rel}: 바이트 백업 실패({e}) — 무결성 우선으로 치유 강행(v2 §2 원칙 4 예외)");
+                            serde_json::json!({
+                                "kind": "healed", "backup": "failed",
+                                "version": target_version, "ts": now_ts,
+                            })
                         }
-                    } else if exists {
-                        // ★T3 L0/L1 실행부(v2 §3 · §2 원칙 4 · D4·D11): 판독 불가(disk=None) —
-                        // 문자열 백업이 구조적으로 못 뜨던 유일 무백업 파괴 edge 를 바이트 백업
-                        // (tmp+copy+rename 원자화)으로 봉인한다.
-                        match byte_backup_user(&dir, rel, &path) {
-                            Ok(()) => {
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "healed", "side": format!("{rel}.user"),
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
-                            }
-                            Err(e) if system_locked(rel) => {
-                                // ★L0(v2 §3): 보안 자산은 백업 실패에도 치유 강행(무결성>보존 —
-                                // §2 원칙 4 의 명시 예외). 원장 side 는 **실백업 성공 시에만**
-                                // "{rel}.user" — 실패는 side 없이 backup:"failed" 기록(존재하지
-                                // 않는 .user 를 '보존됨'으로 오보하지 않는다 · D11).
-                                eprintln!("[init-pack] ⚠ 보안 자산 {rel}: 바이트 백업 실패({e}) — 무결성 우선으로 치유 강행(v2 §2 원칙 4 예외)");
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "healed", "backup": "failed",
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
-                            }
-                            Err(e) => {
-                                // ★D11 quarantined 전이(fail-closed): 백업 없이는 덮지 않는다 —
-                                // write/manifest.insert/ensure_pristine/written 증가 전부 스킵.
-                                // manifest 미전진 = 재스윕 L1 재도달(수렴 조건 — 전진시키면 자동갱신
-                                // fast-path 가 손상본을 비수정으로 오판할 수 있다).
+                        Err(e) => {
+                            // ★D11 quarantined 전이(fail-closed): 백업 없이는 덮지 않는다 — write/manifest.insert/ensure_pristine/
+                            // written 증가 전부 스킵. manifest 미전진 = 재스윕이 같은 판정에 다시 닿는다(수렴 조건).
+                            // ★1.1.27(TICKET=cysr-1127-userkeep-1225): 읽을 수 있는 수정본도 같다 — 종전엔 `.user` 쓰기 실패를 버리고
+                            // 덮어써서, 디스크가 거의 찬 기계에서 고친 내용이 사라지고도 「보존 1건」 이라 보고했다(60MB 이미지 재현).
+                            let reason = if unreadable {
                                 eprintln!("[init-pack] ⚠ 격리(quarantined): {rel} — 판독 불가 + 백업 실패({e}). 파일 무접촉 보존 — UTF-8 회복(또는 백업 가능 회복) 후 재스윕 시 정상 치유 대상.");
-                                if let serde_json::Value::Object(entry) = serde_json::json!({
-                                    "kind": "quarantined", "reason": "backup-failed", "side": rel,
-                                    "version": target_version, "ts": now_ts,
-                                }) {
-                                    upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
-                                }
                                 unreadable_kept.push(rel.to_string());
-                                kept += 1;
-                                continue;
-                            }
+                                "backup-failed"
+                            } else {
+                                eprintln!("[init-pack] ⚠ 미룸(quarantined): {rel} — 고친 내용을 .user 로 보관하지 못함({e}). 덮지 않고 그대로 둠.");
+                                "user-backup-failed"
+                            };
+                            serde_json::json!({
+                                "kind": "quarantined", "reason": reason, "why": backup_fail_why(e), "side": rel,
+                                "version": target_version, "ts": now_ts,
+                            })
                         }
+                    };
+                    if let serde_json::Value::Object(entry) = entry {
+                        upsert_pending_v2(&mut pending, &mut pending_dirty, rel, entry);
+                    }
+                    if let Some(e) = saved.err().filter(|_| !system_locked(rel)) {
+                        deferred.push((rel.to_string(), backup_fail_why(&e)));
+                        kept += 1;
+                        continue;
                     }
                 }
             }
@@ -5851,51 +6159,50 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         // 넣는다 — 병합본은 정의상 '사용자 수정본'이라 다음 설치에서도 다시 병합 대상이어야 한다
         // (병합본 해시를 넣으면 다음 판이 그것을 '미수정'으로 읽고 vendor 로 덮어 사용자 항목이 소실).
         let out: &str = write_override.as_deref().unwrap_or(content);
-        write_atomic(&path, out.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        if write_override.is_some() && disk.as_deref() == Some(out) {
+            kept += 1; // 병합할 것이 없어도 아래 vendor 기준과 병합 원장은 전진한다.
+        } else {
+            // 사용자 소유 · 처음만 심는 파일은 반쪽이 되면 다시 덮지 않아 굳으므로 끝까지 기다린다.
+            let how = if ownership_scoped(rel, scope) == Ownership::System { flush } else { Flush::Full };
+            // 실행 권한은 임시 파일을 만들 때부터 준다 → 본문 내려쓰기에 함께 담겨, 끝 표지가 보이면 권한도 있다(종전엔 표지 뒤의 토막만
+            //   줘서 그 사이에 끊기면 0644 로 굳었다). 다시 안 쓴 파일은 종전대로 아래 토막이 준다. `pack-update` 는 제 차례 그대로.
+            let mode = (!transactional && out.starts_with("#!")).then_some(0o755);
+            write_atomic_flush(&path, out.as_bytes(), mode, how)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            written += 1;
+        }
         // ★D1-ⓑ: CEO 파생 치환분은 매니페스트·pristine 에 **vendor 원본(MASTER)** 해시를 남긴다.
         //   이 두 칸의 뜻은 "이 설치본이 마지막으로 적용한 **vendor** 판"이고, 승격본이 무엇인지는
         //   CEO_TEMPLATE 쪽 칸이 이미 말한다(파생 판정도 그 칸으로 한다). 치환본 해시를 넣으면
         //   `.pre-ceo`(승격 시점의 vendor MASTER 백업)와 대조할 기준이 사라져 **첫 갱신 한 번만**
         //   강등 백업이 전진하고 그 뒤로는 영원히 낡는다. seed_override(부서 soul) 의 '치환 content
         //   일관 흐름' 규약은 그대로다 — 여기 예외는 파생 치환이 걸린 이 한 파일뿐이다.
-        let record: &str = if ceo_ov.is_some() { vendor_embed } else { content };
         manifest.insert(rel.to_string(), content_hash(record));
-        ensure_pristine(&dir, rel, record);
+        ensure_pristine(&dir, rel, record, flush);
         // ★v116-ceo-directive-hold(ⓑ⁺): 승격 사본을 신판 CEO 로 바꿨으면 ①영수증을 새 사본 해시로 전진
         //   (옛 해시로 남으면 C03 영수증 판정·다음 구제 근거가 흔들린다 — 대조군 실측: 영수증 4d29 · MASTER
-        //   9f4e) ②옛 사이드카가 남긴 `.new`(= 이번 vendor MASTER 바이트 그대로)를 정리한다 — 원장에
-        //   new-pending 항목이 없어도(1.1.2 등 옛 판 원장) 바이트가 vendor 그대로면 사용자 손길이 없는
-        //   잔재다. 내용이 다르면(사용자가 .new 를 손봄) 무접촉.
+        //   9f4e) ②옛 사이드카가 남긴 표준 MASTER 사본은 원장에 new-pending 항목이 없어도 정리한다.
         if ceo_ov.is_some() {
             let _ = write_atomic(
                 &dir.join(CEO_RECEIPT_PACK_REL),
                 format!("{}\n", content_hash(out)).as_bytes(),
             );
-            let newp = dir.join(format!("{rel}.new"));
-            if std::fs::read_to_string(&newp).ok().as_deref() == Some(vendor_embed) {
-                let _ = remove_file_placed(&newp);
-            }
         }
         // 정상 갱신으로 합류(비수정 update·신규 생성) — 남은 new-pending 잔재는 무의미하므로 청소.
-        // ★v116-ceo-directive-hold(Opus 적대 F6): CEO 파생 구제 경로에서는 `.new` 가 vendor 바이트와 다르면
+        // ★v116-ceo-directive-hold(Opus 적대 F6): CEO 파생 구제 경로에서는 `.new` 가 어느 표준본과도 다르면
         //   (사용자가 병합하려고 손본 사본) 파일은 남기고 원장 항목만 정리한다 — 위 정리와 같은 약속.
-        if pending
+        let new_pending = pending
             .get(rel)
             .and_then(|e| e.get("kind"))
             .and_then(|k| k.as_str())
-            == Some("new-pending")
-        {
+            == Some("new-pending");
+        if new_pending {
             pending.remove(rel);
             pending_dirty = true;
-            let newp = dir.join(format!("{rel}.new"));
-            let user_touched = ceo_ov.is_some()
-                && std::fs::read_to_string(&newp).ok().is_some_and(|n| n != vendor_embed);
-            if !user_touched {
-                let _ = remove_file_placed(newp);
-            }
         }
-        written += 1;
+        if new_pending || ceo_ov.is_some() {
+            clean_new();
+        }
     }
     if pending_dirty {
         save_merge_pending(&dir, &pending);
@@ -5910,6 +6217,10 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             unreadable_kept.len(),
             unreadable_kept.join(", ")
         );
+    }
+    let retry = if transactional { "다음 팩 업데이트에서" } else { "다음에 켤 때" };
+    for l in [deferred_line(&deferred, retry, force), unplaced_line(&unplaced, retry)].into_iter().flatten() {
+        println!("{l}");
     }
     // ★D1(1.1.5 6차): 갱신 레인 가시화 — "내 파일이 바뀌었나"를 같은 실행의 출력으로 답한다.
     if !refreshed_user.is_empty() {
@@ -5942,12 +6253,8 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         } else {
             format!(" · 판독 불가라 손대지 않음 {}건(위 안내)", unreadable_kept.len())
         };
-        if c.healed + c.new_pending > 0 {
-            println!(
-                "[init-pack] 내 커스텀은 지워지지 않았습니다 — 병합 대기 {}건 (내 수정본 .user 보존 {}건 · vendor 신버전 .new 병치 {}건){}\n\
-                 \x20 검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`",
-                c.healed + c.new_pending, c.healed, c.new_pending, unreadable_note
-            );
+        if let Some(l) = kept_custom_line(&pending, &unreadable_note) {
+            println!("{l}");
         }
         // ★T3(D13 · v2 §5 가시성 채널 1): 부트 요약 1줄 — 어느 하나라도 0 이 아닐 때만.
         if c.healed + c.merged + c.kept_drift + c.conflicted + c.quarantined > 0 {
@@ -5997,28 +6304,24 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             }
         }
     }
+    if !transactional && !matches!(seed, ConfigSeed::Skip) {
+        let _ = write_atomic_flush(&dir.join(CONFIG_SEED_DUE_FILE), b"", None, pack_install_flush());
+    }
     // 매니페스트 영속:
-    // - transactional=false(embed/cysd/init-pack): 최선노력 — 직렬화·write 실패해도 설치 자체는
-    //   유효하고 다음 판정은 보존(안전측)으로 떨어진다(외부 동작 불변).
+    // - transactional=false(embed/cysd/init-pack): 실패해도 설치 자체는 유효하다. ★1.1.27(TICKET=cysr-1127-join-1225): 다만 판 표지를
+    //   놓지 않아 다음에 켤 때 다시 한다 — 옛 목록이 남은 채 끝내면 다음 판이 안 고친 파일을 「고친 것」 으로 본다.
     // - transactional=true(pack-update): fail-closed — write 실패를 Err로 승격해
     //   apply_pack_transactional이 rollback_journal를 타게 한다. 매니페스트가 손상/구상태로 남으면
     //   다음 update preserve-gate가 새 파일을 사용자 수정본으로 오판(자동갱신·prune 차단)하기 때문
     //   (R2CODE2 HIGH #1). 매니페스트 bytes는 apply_pack_transactional backup_set에 포함돼 rollback
     //   대상이다.
-    match serde_json::to_string_pretty(&manifest) {
-        Ok(json) => {
-            let res = write_atomic(&manifest_path, json.as_bytes());
-            if transactional {
-                res.map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))?;
-            } else {
-                let _ = res;
-            }
-        }
-        Err(e) => {
-            if transactional {
-                return Err(format!("cannot serialize manifest: {e}"));
-            }
-        }
+    let listed = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("cannot serialize manifest: {e}"))
+        .and_then(|json| {
+            write_atomic(&manifest_path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))
+        });
+    if transactional {
+        listed.clone()?;
     }
     // 팩 버전 기록 — 다음 install의 다운그레이드 판정 기준(target_version으로 갱신).
     // ★pack-update 트랜잭션(transactional=true)은 여기서 쓰지 않는다 — apply_pack_transactional이
@@ -6027,12 +6330,26 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     // `.pack-version` checked 먼저(실패 = loud + state 미갱신 = 불일치 미생성) → 성공 후에만
     // `.pack-state.json` 동기(존재 시 {free, target, 0} — v4 자체 발견: 오탐 동결 차단).
     if !transactional {
-        match write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes()) {
+        // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게.
+        // ★1.1.27(TICKET=cysr-1127-firstboot-1225 · master#48e314d2 결정 1): 지문을 판 표지보다 **늘 먼저** 놓는다 — 판 표지가 정말 끝이다.
+        //   종전 차례(판 → 지문)는 그 사이에 끊기면 지문이 영영 안 생겼다(지문 부재 = 이 판으로 받음). 지문(새)+판(옛) = 다시 풀 뿐이다.
+        // ★userkeep: 미룬 파일이 있으면(또는 `.new` · 설치 목록을 못 놓았으면) 어긋난 지문을 놓아 부트 관문이 닫히지 않게 한다.
+        let hash = pack_items_sha256(&items);
+        // 읽지 못한 사용자 설정도 같은 판에서 다시 대조한다. 처음에만 심는 파일은 읽혀도 그대로다.
+        let unreadable_user = unreadable_kept.iter().any(|rel| ownership_scoped(rel, scope) == Ownership::User);
+        let done = deferred.is_empty() && unplaced.is_empty() && !unreadable_user && listed.is_ok();
+        let mark = if done { hash } else { format!("{EMBED_HASH_DEFERRED}{hash}") };
+        let marked = match write_atomic(&dir.join(PACK_EMBED_HASH_FILE), mark.as_bytes()) {
+            // 미룬 것이 있는데 그 표시를 못 놓음 → 판 표지도 놓지 않는다(옛 판 그대로 = 다음에 켤 때 다시).
+            Err(e) if !done => Err(e),
+            Err(e) => {
+                eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        };
+        match marked.and_then(|_| listed.map_err(std::io::Error::other)).and_then(|_| write_atomic(&dir.join(PACK_VERSION_FILE), target_version.as_bytes())) {
             Ok(()) => {
-                // ★W-a: 내장 설치 지문 — 같은 판 재빌드 교체를 부트 스윕이 알아보게(best-effort · 실패 = 지문 부재 = 종전 동작).
-                if let Err(e) = write_atomic(&dir.join(PACK_EMBED_HASH_FILE), pack_items_sha256(&items).as_bytes()) {
-                    eprintln!("[init-pack] 팩 지문 기록 실패({e}) — 같은 판 재빌드 감지만 꺼진다(설치는 유효)");
-                }
                 if let PackStateRead::Valid(mut st) = read_pack_state(&dir) {
                     if st.channel == "free" && st.base_version != target_version {
                         st.base_version = target_version.to_string();
@@ -6057,7 +6374,7 @@ fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     match seed {
         // 훅 등록 억제(--no-install-hook)는 staged 경로(install_staged)만의 관심사 — 이 인라인
         // 경로(cysd 자동설치·install_from_iter)는 항상 완전 시드다(거동 불변·설계 확정).
-        ConfigSeed::Now => setup_isolated_config_dir(true),
+        ConfigSeed::Now => seed_config_dir_and_settle(&dir),
         ConfigSeed::Defer(due) => due.set(true),
         ConfigSeed::Skip => {}
     }
@@ -6162,6 +6479,19 @@ pub fn pack_swap_hold_dir(dir: &Path) -> PathBuf {
     PathBuf::from(format!("{}.swap", dir.display()))
 }
 
+/// 예약을 적기 앞에 팩 폴더를 갖춘다 — true = 있다(처음 설치면 만든다) · false = 설치가 두 이름을 바꾸는 사이(또는 거기서 죽은 뒤)라 만들지 않았다.
+/// ★1.1.28(TICKET=cysr-1128-close-1228 · 예약 14번): 그 틈에 폴더를 만들면 예약은 「넣었다」 는데 설치는 되돌리기까지 막히고, 다음 설치가 옛 팩을 되찾으면 그 예약은
+/// 옆으로 치운 폴더에만 남는다. 폴더를 먼저 보고 곁을 본다 — 교체가 그 사이 끝나면 폴더가 이미 있어 아래 만들기는 아무것도 안 한다.
+pub fn schedule_dir_ready(dir: &Path) -> std::io::Result<bool> {
+    if dir.is_dir() {
+        return Ok(true);
+    }
+    if pack_swap_hold_dir(dir).is_dir() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir).map(|()| true)
+}
+
 /// 라이브 팩 rename 재시도 — 윈도우는 폴더 안 파일 하나만 열려 있어도 폴더 rename 이 실패한다(좌석 훅·백신이 잠깐 쥔다).
 const SWAP_RENAME_TRIES: u32 = 25;
 const SWAP_RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -6212,8 +6542,7 @@ fn pack_is_complete(dir: &Path) -> bool {
 
 /// 일반 파일만 바이트로 읽는다 — `read_pack_text_bounded` 와 같은 형태: `O_NONBLOCK` 로 열어 핸들의 stat 을 본다. 쓰는 쪽 없는 FIFO 도,
 /// 검사 뒤 FIFO 로 바뀐 경우도 멈추지 않는다.
-fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+fn open_regular_nonblocking(p: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -6221,10 +6550,16 @@ fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let mut f = opts.open(p)?;
+    let f = opts.open(p)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "비정규 파일(FIFO·소켓·장치 등)은 읽지 않는다"));
     }
+    Ok(f)
+}
+
+fn read_regular_nonblocking(p: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = open_regular_nonblocking(p)?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -6260,6 +6595,31 @@ fn tree_contained(from: &Path, to: &Path) -> bool {
         }
     }
     true
+}
+
+/// 예약 잠금의 대기 · 부패 상한 — CLI(`cys.rs`) · 데몬(`schedule.rs`)과 **같은 값**이어야 상호 배제가 선다(시험이 원문을 견준다).
+const SWAP_SCHEDULE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(3_000);
+const SWAP_SCHEDULE_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 폴더를 바꾸는 동안 예약 쓰기를 막는다(1.1.28 · TICKET=cysr-1128-smalls-1226 A1). CLI · 데몬 · 팩 수리 모두 `schedule.json.lock` 폴더를 만든
+/// 뒤에만 쓰고, 기다리는 쪽은 매번 **지금 경로**에서 다시 만들어 본다 → 옛 폴더와 함께 옮겨 간 잠금을 이어 쥐는 쪽이 없다.
+/// 죽은 쪽이 남긴 잠금(부패 상한 초과)은 깬다. 못 얻으면 설치를 멈춘다(예약을 잃는 것보다 다시 하는 쪽이 낫다).
+/// 반환 = 우리가 만든 **그 잠금**의 번호 — 다른 설치가 폴더를 바꾸면 잠금이 남의 새 폴더에 서거나 옛 폴더와 함께 떠나므로, 풀 때는 이름이 아니라 이 번호로 찾는다.
+/// None = 만들자마자 폴더가 떠났다(그 잠금은 옛 팩에 있어 아무도 막지 않는다). 만든 뒤 바로 번호를 읽기까지의 아주 짧은 틈에 폴더가 바뀌고 새 폴더에 남의 잠금까지
+/// 서면 그것을 우리 것으로 잘못 안다 — 두 일이 다 그 틈에 들어야 하고, 잃는 것은 그 남의 잠금 하나뿐이라 둔다.
+fn lock_swap_schedule(dir: &Path, wait: std::time::Duration, stale: std::time::Duration) -> Result<Option<FolderId>, String> {
+    let lock = dir.join("schedule.json.lock");
+    let start = std::time::Instant::now();
+    while let Err(e) = std::fs::create_dir(&lock) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists || start.elapsed() >= wait {
+            return Err(format!("예약을 지키려고 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요({}: {e})", lock.display()));
+        }
+        if std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > stale) {
+            let _ = std::fs::remove_dir_all(&lock); // 안에 주인 파일이 있을 수 있다(CLI) · 실패해도 대기는 유계
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(folder_id(&lock))
 }
 
 /// 끊긴 교체 되찾기 — hold 폴더가 남아 있다 = 지난 교체가 죽었다. 설치 경로 전부(init-pack · 데몬 부트 · pack-update)가 팩에 쓰기 **전에** 부른다.
@@ -6374,6 +6734,205 @@ pub fn verify_staging(staging: &Path, items: &[(&str, &str)]) -> Result<(), Stri
     }
 }
 
+/// TICKET=cx-cysr-fix-l1-1225 — 빈 폴더·실행 권한 복구도 변경이다. 커지는 로그는 처음 잰 길이까지만 비교한다.
+fn same_staged_pack(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (x, y) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if x.is_dir() && y.is_dir() {
+        let names = |p: &Path| std::fs::read_dir(p)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<std::collections::BTreeSet<_>>>();
+        let entries = names(a)?;
+        if entries != names(b)? { return Ok(false); }
+        for name in entries { if !same_staged_pack(&a.join(&name), &b.join(&name))? { return Ok(false); } }
+        return Ok(true);
+    }
+    if !x.is_file() || !y.is_file() || x.len() != y.len() || file_mode_of(&x) != file_mode_of(&y) { return Ok(false); }
+    let (mut left, mut right) = (open_regular_nonblocking(a)?, open_regular_nonblocking(b)?);
+    let (mut p, mut q) = (vec![0; 8192], vec![0; 8192]);
+    for offset in (0..x.len()).step_by(p.len()) {
+        let n = (x.len() - offset).min(p.len() as u64) as usize;
+        left.read_exact(&mut p[..n])?;
+        right.read_exact(&mut q[..n])?;
+        if p[..n] != q[..n] { return Ok(false); }
+    }
+    Ok(left.read(&mut p[..1])? == 0 && right.read(&mut q[..1])? == 0)
+}
+
+/// 팩을 훑은 도장(1.1.28 · TICKET=cysr-1128-swap-fix-1226): 팩 상대 이름 → 폴더면 None · 파일이면 (크기, 고친 때, 바뀐 때, 파일 번호).
+/// 크기와 고친 때만으로는 같은 크기로 고치고 때를 되돌린 글을 놓친다 → 유닉스는 도구가 되돌릴 수 없는 ctime 과 inode 를 함께 본다. 윈도우는 std 에
+/// ctime 이 없어 만든 때를 대신 본다(NTFS 의 때는 100ns 눈금) — 거기서 같은 크기로 고치고 두 때를 다 되돌린 글은 못 알아본다.
+type PackStamps = std::collections::BTreeMap<PathBuf, Option<FileStamp>>;
+type FileStamp = (u64, Option<std::time::SystemTime>, (i64, i64), u64);
+
+fn file_stamp(m: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    let (changed, id) = { use std::os::unix::fs::MetadataExt; ((m.ctime(), m.ctime_nsec()), m.ino()) };
+    #[cfg(windows)]
+    let (changed, id) = { use std::os::windows::fs::MetadataExt; ((m.creation_time() as i64, 0), 0) };
+    (m.len(), m.modified().ok(), changed, id)
+}
+
+/// 폴더의 번호(1.1.28 · 셋째) — 이름이 같아도 다른 설치가 바꿔 끼운 폴더면 다르다. 지워진 번호가 다시 쓰이는 파일 시스템이 있어 만든 때를 함께 본다.
+/// None = 폴더가 없다. 번호가 없는 볼륨(윈도우의 FAT 등)은 만든 때만으로 견준다.
+type FolderId = (u64, u128, Option<std::time::SystemTime>);
+
+fn folder_id(p: &Path) -> Option<FolderId> {
+    let m = std::fs::metadata(p).ok().filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    let (volume, id) = { use std::os::unix::fs::MetadataExt; (m.dev(), u128::from(m.ino())) };
+    #[cfg(windows)]
+    let (volume, id) = {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES};
+        let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+        let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p);
+        // SAFETY: 산 핸들 · 크기가 맞는 출력 버퍼.
+        let ok = f.is_ok_and(|f| unsafe { GetFileInformationByHandleEx(f.as_raw_handle() as _, FileIdInfo, &mut info as *mut _ as *mut _, std::mem::size_of::<FILE_ID_INFO>() as u32) } != 0);
+        if ok { (info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)) } else { (0, 0) }
+    };
+    Some((volume, id, m.created().ok()))
+}
+
+/// `copy_dir_all` 과 같은 눈으로 훑는다(링크는 따라가고 FIFO 등은 없는 것). 훑는 사이 사라진 것도 없는 것이다. 예약과 그 잠금은 뺀다 — 따로 견준다.
+/// ★훑는 **뿌리**가 없으면 빈 목록이 아니라 오류다 — 다른 설치가 폴더를 바꾸거나 옛 팩을 치우는 순간을 「다 지웠다」 로 읽으면 사용자의 글을 모두 지운다.
+fn pack_stamps(root: &Path) -> Result<PackStamps, String> {
+    fn gone(e: &std::io::Error) -> bool { e.kind() == std::io::ErrorKind::NotFound }
+    fn walk(root: &Path, rel: &Path, out: &mut PackStamps) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(root.join(rel)) {
+            Err(e) if gone(&e) && !rel.as_os_str().is_empty() && root.is_dir() => return Ok(()),
+            v => v?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = rel.join(entry.file_name());
+            if rel == Path::new("schedule.json") || rel == Path::new("schedule.json.lock") { continue; }
+            let m = match std::fs::metadata(entry.path()) {
+                Err(e) if gone(&e) && root.is_dir() => continue,
+                v => v?,
+            };
+            if entry.file_type()?.is_dir() {
+                out.insert(rel.clone(), None);
+                walk(root, &rel, out)?;
+            } else if m.is_file() || m.is_dir() { // 폴더를 가리키는 링크는 파일처럼 둔다 — 옮기려 하면 복사처럼 실패로 멈춘다(빈 폴더로 바꾸지 않는다)
+                out.insert(rel, Some(file_stamp(&m)));
+            }
+        }
+        Ok(())
+    }
+    let mut out = PackStamps::new();
+    walk(root, Path::new(""), &mut out).map_err(|e| format!("팩을 훑지 못해 설치를 멈췄습니다({}: {e})", root.display()))?;
+    Ok(out)
+}
+
+/// 두 도장에서 다른 이름(새로 생김 · 바뀜 · 지워짐) — 이름 차례라 폴더가 안의 것보다 앞이다.
+fn stamp_diff(a: &PackStamps, b: &PackStamps) -> std::collections::BTreeSet<PathBuf> {
+    a.keys().chain(b.keys()).filter(|p| a.get(*p) != b.get(*p)).cloned().collect()
+}
+
+/// 설치가 팩을 베낀 **뒤에** 팩에서 바뀐 것을 준비 폴더로 옮긴다(새로 생김 · 바뀜 = 다시 베낌 · 지워짐 = 지움). `seen` = 마지막으로 옮긴 때의 도장.
+/// 설치도 손댄 파일이면 어느 한쪽을 고를 수 없으므로 아무것도 안 옮기고 그 이름을 돌려준다(부른 쪽이 처음부터 다시). 바뀐 것이 없어질 때까지, 많아야
+/// `rounds` 번 — 쉬지 않고 적히는 기록이 있어도 끝난다.
+/// `base` = 베끼기 시작한 때의 팩 폴더. 지금 그 이름에 있는 것이 그 폴더가 아니면(다른 설치가 바꿨거나 바꾸는 중) 견준 것이 뜻이 없다 → [`Carry::Moved`].
+fn carry_late_changes(dir: &Path, base: &FolderId, staging: &Path, seen: &mut PackStamps, touched: &std::collections::BTreeSet<PathBuf>, rounds: usize) -> Result<Carry, String> {
+    let moved = || folder_id(dir).as_ref() != Some(base);
+    for _ in 0..rounds {
+        let now = match pack_stamps(dir) {
+            _ if moved() => return Ok(Carry::Moved),
+            v => v?,
+        };
+        let late = stamp_diff(seen, &now);
+        if late.is_empty() { return Ok(Carry::Done); }
+        if let Some(p) = late.iter().find(|p| touched.contains(*p)) { return Ok(Carry::Clash(p.clone())); }
+        for p in late.iter().rev() {
+            // 붙박이 파일을 지운 것은 옮기지 않는다 — 설치는 빠진 붙박이를 채우는 일이다. 다시 보니 있는 것도 지우지 않는다 — 폴더가 잠깐 옆으로 갔다
+            // 되돌아오면(다른 설치의 되돌리기) 번호는 같은데 훑은 목록만 이가 빠진다.
+            if !now.contains_key(p) && (PACK_ALL.iter().any(|(rel, _)| Path::new(rel) == p) || dir.join(p).exists()) { continue; }
+            let to = staging.join(p);
+            match (seen.get(p), now.get(p)) {
+                (Some(None), Some(None)) | (None, _) => {}
+                (Some(None), _) => { let _ = std::fs::remove_dir(&to); } // 안에 남길 것이 있으면 남는다
+                _ => { let _ = std::fs::remove_file(&to); }
+            }
+        }
+        for p in late.iter() {
+            let (from, to) = (dir.join(p), staging.join(p));
+            let done = match now.get(p) {
+                None => Ok(()),
+                Some(None) => std::fs::create_dir_all(&to),
+                Some(_) => std::fs::copy(&from, &to).map(|_| ()),
+            };
+            match done {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !from.exists() => {} // 그 사이 또 사라짐 — 다음 훑기가 본다
+                v => v.map_err(|e| format!("설치 도중 바뀐 글을 옮기지 못해 설치를 멈췄습니다(팩은 그대로 · {}: {e})", from.display()))?,
+            }
+        }
+        *seen = now;
+        if moved() { return Ok(Carry::Moved); } // 옮기는 사이 폴더가 바뀌었으면 위의 「또 사라짐」 이 지움이 아니다
+    }
+    Ok(Carry::Done)
+}
+
+/// [`carry_late_changes`] 의 답.
+#[derive(Debug, PartialEq)]
+enum Carry {
+    Done,
+    /// 설치도 손댄 파일이 그 사이 바뀌었다.
+    Clash(PathBuf),
+    /// 베끼기 시작한 그 폴더가 아니다.
+    Moved,
+}
+
+/// 마지막으로 훑은 뒤 폴더를 바꾸기까지의 짧은 틈에 옛 팩에 적힌 글을 새 팩으로 옮긴다(바꾼 **바로 뒤** 한 번 · 기다리거나 되풀이하지 않는다). `old` 는 읽기만
+/// 한다(되돌리는 길 그대로). `seen` = 옛 팩을 마지막으로 훑은 도장 · `placed` = 바꾸는 순간의 새 팩 도장 · `touched` = 설치가 손댄 파일.
+/// ★**지움은 옮기지 않는다**(셋째 · master#933f520c) — 이 때의 「없음」 은 사용자가 지운 것인지 다른 설치가 옛 팩을 치우는 중인지 가를 수 없고, 잘못 읽으면 새 팩의
+/// 기억 · 할 일을 모두 지운다. 그 틈에 지운 글이 되살아나는 것은 해가 없다. `base` = 바꿔 낸 그 폴더 — `old` 가 그것이 아니면 읽지 않고 한 줄만 알린다.
+/// 새 팩의 그 파일이 바꾼 때 그대로일 때만 바꾼다. 그 사이 새 팩에 또 적혔거나 설치도 손댄 파일이면 덮지 않고, 옛 글을 곁에 `.user.prev-<시각>` 으로
+/// 남긴다(pack.prev 는 다음 설치에서 없어진다). 반환 = 사람에게 알릴 줄 — 이미 바꾼 뒤라 여기서의 실패는 설치의 실패가 아니다.
+fn recover_swap_gap(dir: &Path, old: &Path, base: &FolderId, seen: &PackStamps, placed: &PackStamps, touched: &std::collections::BTreeSet<PathBuf>, ts: u64) -> Vec<String> {
+    let elsewhere = || folder_id(old).as_ref() != Some(base);
+    let unseen = |why: String| format!("[init-pack] ⚠ 바꾸는 사이 적힌 글이 있는지 못 봤습니다(설치는 끝남): {why}");
+    let other = || unseen(format!("다른 설치가 함께 돌며 옛 팩을 치웠습니다({} 또는 그 곁의 {}-…)", old.display(), pack_swap_hold_dir(dir).display()));
+    let now = match pack_stamps(old) {
+        _ if elsewhere() => return vec![other()],
+        Ok(v) => v,
+        Err(e) => return vec![unseen(e)],
+    };
+    let late = stamp_diff(seen, &now);
+    let as_placed = |p: &Path| std::fs::metadata(dir.join(p)).ok().map(|m| m.is_file().then(|| file_stamp(&m))) == placed.get(p).copied();
+    let (mut kept, mut failed) = (Vec::new(), Vec::new());
+    for p in late.iter().filter(|p| now.contains_key(*p)) {
+        let (from, to) = (old.join(p), dir.join(p));
+        let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let tmp = to.with_file_name(format!(".{name}.tmp-gap-{}", std::process::id()));
+        let moved = (|| -> std::io::Result<()> {
+            if now.get(p) == Some(&None) { return std::fs::create_dir_all(&to); }
+            if let Some(up) = to.parent() { std::fs::create_dir_all(up)?; }
+            std::fs::copy(&from, &tmp)?;
+            #[cfg(test)]
+            if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(dir); }
+            if !touched.contains(p) && as_placed(p) { return std::fs::rename(&tmp, &to); }
+            if same_staged_pack(&tmp, &to).unwrap_or(false) { return std::fs::remove_file(&tmp); }
+            let mut side = to.with_file_name(format!("{name}.user.prev-{ts}"));
+            let mut n = 1u32;
+            while side.symlink_metadata().is_ok() {
+                n += 1;
+                side = to.with_file_name(format!("{name}.user.prev-{ts}-{n}"));
+            }
+            std::fs::rename(&tmp, &side)?;
+            kept.push(side.strip_prefix(dir).unwrap_or(&side).display().to_string());
+            Ok(())
+        })();
+        if let Err(e) = moved {
+            let _ = std::fs::remove_file(&tmp);
+            failed.push(format!("{}({})", p.display(), backup_fail_why(&e)));
+        }
+    }
+    let mut out = Vec::new();
+    if elsewhere() { out.push(other()); } // 읽는 도중에 치워졌다 — 못 본 글이 있을 수 있다
+    if !kept.is_empty() { out.push(format!("[init-pack] 설치하는 사이 적힌 글이 새 팩의 글과 겹쳐 곁에 따로 남겼습니다: {}", kept.join(", "))); }
+    if !failed.is_empty() { out.push(format!("[init-pack] ⚠ 설치하는 사이 적힌 글을 옮기지 못했습니다(설치는 끝남 · 그 글은 다음 설치 전까지 {} 에 있음): {}", old.display(), failed.join(", "))); }
+    out
+}
+
 /// 원자 교체 기반 init-pack 설치(§3.1). 현재 pack_dir을 staging에 전량 복사→install_into로 임베드
 /// 반영(preserve-gate·prune·.pack-version)→검증→원자 rename 교체→실 pack_dir에 config 격리 셋업.
 /// 중단(카피·반영·검증 중 abort)은 기존 pack_dir을 건드리지 않는다(원자성). 반환: (written, kept).
@@ -6399,45 +6958,159 @@ pub fn install_staged(
     authorize_pack_write(&dir, auth)?;
     recover_interrupted_swap(&dir)?;
     let staging = init_staging_dir(&dir);
-    // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
-    let _ = std::fs::remove_dir_all(&staging);
-    // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
-    if dir.exists() {
-        copy_dir_all(&dir, &staging)
-            .map_err(|e| format!("staging 복사 실패 {}: {e}", staging.display()))?;
-    } else {
-        std::fs::create_dir_all(&staging)
-            .map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
-    }
-    // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
-    let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
-    let (written, kept) = match install_into(
-        staging.clone(),
-        items.iter().copied(),
-        force,
-        env!("CARGO_PKG_VERSION"),
-        false,
-        false,
-        scope, // 논리 대상(pack_dir)의 스코프 — staging basename 재판정 금지(위 주석).
-        None, // staging은 비라이브 형제 경로 — 여기 쓰기는 인가 불요(라이브 인가는 위 swap 게이트가 담당).
-        capture_ns.as_deref(), // 캡처 레인 = 논리 대상 basename(스코프와 동일 주입 계약).
-    ) {
-        Ok(v) => v,
-        Err(e) => {
+    let drop_staging = || { let _ = std::fs::remove_dir_all(&staging); };
+    // 견주는 글은 위 복사(copy_dir_all)와 같은 눈으로 읽는다 — 링크는 따라가고, 일반 파일이 아닌 것(폴더 · FIFO)은 견줄 글이 없는 것이다.
+    // 링크라고 거절하면 예약 파일을 링크로 둔 집은 설치가 영영 안 된다. 정말 못 읽을 때(권한)만 멈춘다.
+    let snapshot = |root: &Path| {
+        let p = root.join("schedule.json");
+        match std::fs::metadata(&p) {
+            Ok(m) if !m.is_file() => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(_) => std::fs::read(&p).map(Some),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| format!("예약을 읽지 못해 설치를 멈췄습니다({}: {e})", p.display()))
+    };
+    // 복사 뒤 예약이 바뀌면 최신본으로 한 번만 다시 준비한다(삭제·붙박이·백업 모두 같은 판정).
+    let mut retried = false;
+    // 우리가 만든 예약 잠금을 푼다 — 잠금은 폴더와 함께 옮겨 다니고, 기다리던 사이 폴더가 바뀌었으면 남의 새 폴더 안에 서 있다. 그래서 어느 자리에 있든 번호가
+    // 같은 것만 푼다(남의 잠금은 그대로).
+    let unlock = |ours: &Option<FolderId>| for p in [&dir, &pack_swap_hold_dir(&dir), &pack_prev_dir(&dir)] {
+        let lock = p.join("schedule.json.lock");
+        if ours.is_some() && folder_id(&lock) == *ours { let _ = std::fs::remove_dir(lock); }
+    };
+    let other_install = || format!("다른 설치가 함께 돌고 있어 설치를 멈췄습니다({}). 팩은 그대로입니다. 잠시 뒤 다시 시도하세요.", dir.display());
+    let (written, kept) = loop {
+        // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
+        let _ = std::fs::remove_dir_all(&staging);
+        // 다른 설치가 두 이름을 바꾸는 사이 팩이 잠깐 없다 — 「새 집」 으로 읽지 않게 잠깐 기다린다(옛 팩이 곁에 있을 때만).
+        for _ in 0..100 {
+            if dir.exists() || !pack_swap_hold_dir(&dir).is_dir() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 베끼기 시작하는 이 폴더 — 뒤의 모든 견줌은 그 이름에 아직 이 폴더가 있을 때만 뜻이 있다.
+        let base = folder_id(&dir);
+        if base.is_none() && pack_swap_hold_dir(&dir).is_dir() { return Err(other_install()); }
+        let moved = || folder_id(&dir) != base;
+        let mut seen = match base { // 베끼기 **앞** — 베끼는 사이 바뀐 것도 뒤에서 보인다
+            None => PackStamps::new(),
+            Some(_) => match pack_stamps(&dir) {
+                Err(_) if moved() && !retried => { retried = true; continue; }
+                v => v?,
+            },
+        };
+        // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
+        if dir.try_exists().unwrap_or(true) {
+            if let Err(e) = copy_dir_all(&dir, &staging) {
+                // 예약 쓰기의 잠금 · 임시 파일은 잠깐 있다 사라진다 — 그 틈에 걸린 복사도 한 번 다시 한다. 반쯤 복사된 폴더는 남기지 않는다.
+                let _ = std::fs::remove_dir_all(&staging);
+                #[cfg(test)]
+                if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+                if retried { return Err(format!("staging 복사 실패 {}: {e}", staging.display())); }
+                retried = true;
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(staging.join("schedule.json.lock"));
+        } else {
+            std::fs::create_dir_all(&staging)
+                .map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
+        }
+        // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
+        let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
+        let before = snapshot(&staging).inspect_err(|_| drop_staging())?;
+        let copied = pack_stamps(&staging).inspect_err(|_| drop_staging())?;
+        let result = match install_into(
+            staging.clone(),
+            items.iter().copied(),
+            force,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            false,
+            scope, // 논리 대상(pack_dir)의 스코프 — staging basename 재판정 금지(위 주석).
+            None, // staging은 비라이브 형제 경로 — 여기 쓰기는 인가 불요(라이브 인가는 위 swap 게이트가 담당).
+            capture_ns.as_deref(), // 캡처 레인 = 논리 대상 basename(스코프와 동일 주입 계약).
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        // ③ 검증(존재·수) — 실패 시 staging 폐기·교체 안 함(기존 팩 온전).
+        if let Err(e) = verify_staging(&staging, &items) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        // ④ 그 사이 팩에 적힌 글을 옮긴다. 먼저 잠금 없이 한 번(대부분이 여기서 끝나고, 그 뒤 두 폴더가 같으면 바꾸지도 않는다) → 잠금을 쥔 뒤 바꾸기 바로 앞에 다시.
+        let touched: std::collections::BTreeSet<PathBuf> = {
+            let after = pack_stamps(&staging).inspect_err(|_| drop_staging())?;
+            let file = |m: &PackStamps, p: &PathBuf| matches!(m.get(p), Some(Some(_)));
+            stamp_diff(&copied, &after).into_iter().filter(|p| file(&copied, p) || file(&after, p)).collect()
+        };
+        let busy = |p: &Path| format!("팩의 글이 계속 바뀌어 설치를 멈췄습니다({}). 팩은 그대로입니다. 잠시 뒤 다시 시도하세요.", p.display());
+        let stop = |c: &Carry| match c { Carry::Done => None, Carry::Clash(p) => Some(busy(p)), Carry::Moved => Some(other_install()) };
+        let first = match &base {
+            Some(b) => carry_late_changes(&dir, b, &staging, &mut seen, &touched, 1).inspect_err(|_| drop_staging())?,
+            None if moved() => Carry::Moved,
+            None => Carry::Done,
+        };
+        if let Some(why) = stop(&first) {
+            if retried { drop_staging(); return Err(why); }
+            retried = true;
+            continue;
+        }
+        if pack_prev_dir(&dir).join(PACK_VERSION_FILE).is_file() && same_staged_pack(&dir, &staging).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&staging);
+            break result;
+        }
+        let Some(base) = &base else {
+            rename_with_retry(&staging, &dir, &|a, b| std::fs::rename(a, b), SWAP_RENAME_WAIT)
+                .map_err(|e| format!("staging→pack_dir rename 실패: {e}")).inspect_err(|_| drop_staging())?;
+            break result;
+        };
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_UNLOCKED.with(|f| f.take()) { save(&dir); }
+        let lock = match lock_swap_schedule(&dir, SWAP_SCHEDULE_LOCK_WAIT, SWAP_SCHEDULE_LOCK_STALE) {
+            Err(_) if moved() && !retried => { retried = true; continue; }
+            v => v.inspect_err(|_| drop_staging())?,
+        };
+        let latest = snapshot(&dir).inspect_err(|_| { unlock(&lock); drop_staging(); })?;
+        if latest != before {
+            unlock(&lock);
+            if retried { drop_staging(); return Err("예약이 계속 바뀌어 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요.".into()); }
+            retried = true;
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        let last = carry_late_changes(&dir, base, &staging, &mut seen, &touched, 3).inspect_err(|_| { unlock(&lock); drop_staging(); })?;
+        if let Some(why) = stop(&last) {
+            unlock(&lock);
+            if retried { drop_staging(); return Err(why); }
+            retried = true;
+            continue;
+        }
+        let placed = pack_stamps(&staging); // 이름을 바꿔도 안의 파일 도장은 그대로다
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_LATE.with(|f| f.take()) { save(&dir); }
+        let swap = atomic_swap(&dir, &staging);
+        #[cfg(test)]
+        if let Some(save) = CYSR_1128_SWAPPED.with(|f| f.take()) { save(&dir); }
+        // 두 rename 사이에 생긴 비지 않은 폴더는 교체되지 않는다.
+        let old = if pack_swap_hold_dir(&dir).exists() { pack_swap_hold_dir(&dir) }
+            else if swap.is_ok() { pack_prev_dir(&dir) } else { dir.clone() };
+        unlock(&lock);
+        swap.inspect_err(|_| drop_staging())?;
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let told = match placed {
+            Ok(placed) => recover_swap_gap(&dir, &old, base, &seen, &placed, &touched, ts),
+            Err(e) => vec![format!("[init-pack] ⚠ 바꾸는 사이 적힌 글이 있는지 못 봤습니다(설치는 끝남): {e}")],
+        };
+        for line in told { println!("{line}"); }
+        break result;
     };
-    // ③ 검증(존재·수) — 실패 시 staging 폐기·교체 안 함(기존 팩 온전).
-    if let Err(e) = verify_staging(&staging, &items) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-    // ④ 교체(실패 시 팩 그대로·staging 정리).
-    if let Err(e) = atomic_swap(&dir, &staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
     // ⑤ 교체 후 실 pack_dir 기준 config 격리 셋업(pack_dir 형제 — staging 대상이 아니었다).
     setup_isolated_config_dir(install_hooks);
     Ok((written, kept))
@@ -7801,6 +8474,7 @@ pub fn boot_recover_and_install(
     let r = with_apply_lock_nonblocking(|adopt| -> Result<(JournalRecovery, Option<Result<(usize, usize), String>>), String> {
         let rec = if recover_pack_journal_with(adopt)? { JournalRecovery::Recovered } else { JournalRecovery::Nothing };
         if pack_current_for(binary_version) {
+            seed_due.set(pack_dir().join(CONFIG_SEED_DUE_FILE).exists()); // 앞선 설치가 채우기 앞에 끊겼다
             return Ok((rec, None));
         }
         defer_agy_statusline_probe();
@@ -7808,7 +8482,7 @@ pub fn boot_recover_and_install(
         Ok((rec, Some(install_from_iter_with(PACK_ALL.iter().map(|(r, c)| (*r, *c)), false, env!("CARGO_PKG_VERSION"), false, Some(auth), seed))))
     })?;
     if seed_due.get() {
-        setup_isolated_config_dir(true);
+        seed_config_dir_and_settle(&pack_dir());
     }
     r.unwrap_or(Ok((JournalRecovery::Busy, None)))
 }
@@ -8853,6 +9527,12 @@ mod tests {
         assert!(!pack_current_in_with(&td, "0.12.51", Some("H-NEW")), "같은 판 재빌드(지문 다름) = 스윕");
         assert!(pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "지문 같음 = 스킵");
         assert!(pack_current_in_with(&td, "0.12.51", None), "지문 미지정 호출 = 종전 판정");
+        // 1.1.28(TICKET=cysr-1128-smalls2-1226): 있는데 못 읽는 지문은 「부재」 가 아니다 — 미룬 것이 있다는 표시였을 수 있으니 다시 한다.
+        std::fs::write(td.join(PACK_EMBED_HASH_FILE), b"\xff\xfe\x80").unwrap();
+        assert!(!pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "글자가 아닌 지문");
+        std::fs::remove_file(td.join(PACK_EMBED_HASH_FILE)).unwrap();
+        std::fs::create_dir(td.join(PACK_EMBED_HASH_FILE)).unwrap();
+        assert!(!pack_current_in_with(&td, "0.12.51", Some("H-OLD")), "지문 자리의 폴더");
         std::fs::write(td.join(PACK_VERSION_FILE), "0.12.52").unwrap();
         assert!(pack_current_in_with(&td, "0.12.51", Some("H-NEW")), "디스크 전진 = 지문 무관 스킵");
 
@@ -11256,6 +11936,346 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn cysr_1128_a2_unreadable_user_retries_same_version() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("read-again", &[("soul.md", "old")], "1.0.0");
+        let items = [("soul.md", "new"), ("memory/MEMORY.md", "seed")];
+        let hash = pack_items_sha256(&items);
+        let current = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        std::fs::create_dir(pd.join("memory")).unwrap();
+        for (rel, _) in items { std::fs::write(pd.join(rel), [0xff]).unwrap(); }
+        for _ in 0..2 {
+            install_from_iter(items, false, "1.1.0", false, None).unwrap();
+            assert_eq!(std::fs::read(pd.join("soul.md")).unwrap(), [0xff]);
+            assert!(!current(), "읽지 못했던 설정은 같은 판에서도 다시 비교한다");
+        }
+        std::fs::write(pd.join("soul.md"), "old").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read(pd.join("soul.md")).unwrap(), b"new");
+        assert!(current(), "처음에만 심는 기억 파일은 다시 풀 이유가 아니다");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 읽을 수 있는 수정본의 `.user` 보관이 실패하면 ①그 파일만 덮지 않고 ②나머지는 설치하고
+    /// ③부트 관문이 닫히지 않아 다음에 켤 때 다시 하고 ④실패가 이어져도 설치는 Ok(데몬은 뜬다) ⑤풀리면 보관 뒤 새 판 + 관문 닫힘.
+    /// 실패 주입 = `.user` 자리의 디렉터리(rename 실패 — 맥·리눅스·윈도우 모두 결정론).
+    #[test]
+    fn user_backup_failure_defers_only_that_file_and_keeps_the_boot_gate_open() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-userkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(pd.join("skills/wuk")).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let (rel, raw_rel, other) = ("skills/wuk/SKILL.md", "alerts-config.json", "README.md");
+        let ours = "vendor-old\n내가 고친 줄\n";
+        const CP949: &[u8] = b"\x23\x20\xb8\xb6\xbd\xba\xc5\xcd\x0a";
+        std::fs::write(pd.join(rel), ours).unwrap();
+        std::fs::write(pd.join(raw_rel), CP949).unwrap();
+        // 옛 집 꼴: 목록은 있고 합칠 바탕(.pristine)이 없다 → 치유 + `.user` 보관 길(L4 · 판독 불가는 L1).
+        let old = serde_json::json!({ rel: content_hash("vendor-old\n"), raw_rel: content_hash("raw-old") }).to_string();
+        std::fs::write(pd.join(INSTALL_MANIFEST), old).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        for r in [rel, raw_rel] {
+            std::fs::create_dir_all(pd.join(format!("{r}.user"))).unwrap();
+        }
+        let items = [(other, "readme-new\n"), (rel, "vendor-new\n"), (raw_rel, "{}\n")];
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let read = |r: &str| std::fs::read(pd.join(r)).unwrap();
+
+        let mut ledger = Vec::new();
+        for round in 1..=2 {
+            install_from_iter(items, false, "1.1.0", false, None).expect("보관 실패가 설치를 멈추면 안 된다");
+            assert_eq!(read(rel), ours.as_bytes(), "{round}회: 고친 파일 무접촉");
+            assert_eq!(read(raw_rel), CP949, "{round}회: 판독 불가 파일 무접촉");
+            assert_eq!(read(other), b"readme-new\n", "{round}회: 나머지는 설치");
+            assert_eq!(read(PACK_VERSION_FILE), b"1.1.0", "{round}회: 판 표지");
+            assert!(!gate(), "{round}회: 미룬 파일이 있으면 부트 관문이 닫히지 않는다");
+            let mani: std::collections::BTreeMap<String, String> = serde_json::from_slice(&read(INSTALL_MANIFEST)).unwrap();
+            assert_eq!(mani.get(rel), Some(&content_hash("vendor-old\n")), "{round}회: 목록 미전진");
+            let e = load_merge_pending(&pd).get(rel).cloned().unwrap();
+            assert_eq!((e["kind"].as_str(), e["reason"].as_str()), (Some("quarantined"), Some("user-backup-failed")));
+            assert!(e["why"].as_str().is_some_and(|w| !w.is_empty()), "까닭을 적는다: {e}");
+            if round == 2 {
+                assert_eq!(read(MERGE_PENDING_FILE), ledger, "같은 실패의 되풀이는 원장을 다시 쓰지 않는다");
+            }
+            ledger = read(MERGE_PENDING_FILE);
+        }
+
+        // 하나만 풀림 → 관문은 여전히 열려 있다(판독 불가 쪽이 남음).
+        std::fs::remove_dir_all(pd.join(format!("{rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!((read(rel), read(&format!("{rel}.user"))), (b"vendor-new\n".to_vec(), ours.as_bytes().to_vec()), "보관 뒤 새 판");
+        assert!(!gate(), "남은 미룸 1건");
+        std::fs::remove_dir_all(pd.join(format!("{raw_rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!((read(raw_rel), read(&format!("{raw_rel}.user"))), (b"{}\n".to_vec(), CP949.to_vec()));
+        assert!(gate(), "모두 풀리면 관문이 닫힌다");
+        assert_eq!(read(PACK_EMBED_HASH_FILE), hash.as_bytes(), "지문 = 종전 꼴");
+        assert_eq!(load_merge_pending(&pd).get(rel).and_then(|e| e["kind"].as_str()), Some("healed"));
+        let left: Vec<_> = std::fs::read_dir(&pd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
+        assert!(left.is_empty(), "임시 사본이 남지 않는다: {left:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-n8-1226 · N4): `pack-update` 가 미룬 파일은 다시 켜도 하지 않는다(관문이 닫힘) → 그렇게 말한다. 내장 설치가 미룬 것은 종전 말.
+    #[test]
+    fn deferred_retry_hint_matches_the_boot_gate() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-retry-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        let rel = "skills/wuk/SKILL.md";
+        std::fs::create_dir_all(pd.join(format!("{rel}.user"))).unwrap(); // `.user` 자리의 디렉터리 = 보관 실패
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join(rel), "내가 고친 글\n").unwrap();
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("v0\n") }).to_string()).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        let items = [(rel, "v1\n")];
+        let hash = pack_items_sha256(&items);
+        let reason = || load_merge_pending(&pd).get(rel).and_then(|e| e["reason"].as_str().map(String::from));
+        let (again, init) = ("cys 를 다시 켜면 다시 합니다", "cys init-pack");
+
+        apply_pack_transactional(&items, "1.1.0", &test_free_state("1.1.0"), None, || Ok(())).unwrap();
+        assert_eq!(reason().as_deref(), Some("user-backup-failed"), "전제: 미뤘다");
+        assert!(pack_current_in_with(&pd, "1.1.0", Some(&hash)), "전제: 다시 켜도 하지 않는다");
+        let same = deferred_retry_hint_with(&pd, "1.1.0", &hash);
+        assert!(!same.contains(again) && same.contains(init) && same.contains("더 새 판"), "{same}");
+        let newer = deferred_retry_hint_with(&pd, "1.0.0", &hash);
+        assert!(!newer.contains(again) && !newer.contains(init) && newer.contains("더 새 판"), "앱보다 새 팩이면 init-pack 은 막힌다: {newer}");
+
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(reason().as_deref(), Some("user-backup-failed"));
+        assert!(!pack_current_in_with(&pd, "1.1.0", Some(&hash)), "전제: 내장 설치가 미룬 것은 다음에 켤 때 한다");
+        let boot = deferred_retry_hint_with(&pd, "1.1.0", &hash);
+        assert!(boot.contains(again) && boot.contains("cys init-pack --force"), "{boot}");
+        let pro = PackState { channel: "pro".into(), base_version: "1.1.0".into(), pro_revision: 1 };
+        write_pack_state(&pd, &pro).unwrap();
+        assert!(!deferred_retry_hint_with(&pd, "1.1.0", &hash).contains(init), "pro 채널은 내장 설치가 손대지 않는다");
+        // 말대로인가: 까닭을 풀고 내장 설치를 하면 보관한 뒤 새 판이 된다.
+        write_pack_state(&pd, &test_free_state("1.1.0")).unwrap();
+        std::fs::remove_dir_all(pd.join(format!("{rel}.user"))).unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read_to_string(pd.join(rel)).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(pd.join(format!("{rel}.user"))).unwrap(), "내가 고친 글\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(같은 티켓 · N1): 앞 글을 남긴 자리로 곧 없어질 임시 폴더를 말하지 않는다.
+    #[test]
+    fn prior_kept_line_names_the_place_inside_the_pack() {
+        let staging = Path::new("/home/u/.cys/.pack-staging-init-7");
+        let l = prior_kept_line(staging, "skills/a.md", &staging.join("skills/a.md.user.prev-1"));
+        let place = Path::new("skills/a.md.user.prev-1");
+        assert!(l.contains(&format!("팩 폴더의 {} 로", place.display())) && !l.contains("staging"), "{l}");
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-read-1225 2): 새 보관본이 앞서 보관한 **다른** 글을 덮지 않는다 — 앞 글은 `.user.prev-<시각>` 으로 남는다.
+    /// 치유(바탕 없음) · 합치기 충돌 · `--force` · 글자로 못 읽는 파일 네 길 모두 · 같은 글은 늘리지 않는다.
+    #[test]
+    fn earlier_user_copy_survives_the_next_backup() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-read-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        let rel = "skills/wuk/SKILL.md";
+        std::fs::create_dir_all(pd.join("skills/wuk")).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("v0\n") }).to_string()).unwrap();
+        const CP949: &[u8] = b"\x23\x20\xb8\xb6\xbd\xba\xc5\xcd\x0a";
+        let save = |mine: &[u8], vendor: &str, version: &str, force: bool| {
+            std::fs::write(pd.join(rel), mine).unwrap();
+            install_from_iter([(rel, vendor)], force, version, false, None).unwrap();
+            assert_eq!(std::fs::read(pd.join(rel)).unwrap(), vendor.as_bytes(), "전제: 새 판으로 바뀌었다({version})");
+            assert_eq!(std::fs::read(pd.join(format!("{rel}.user"))).unwrap(), mine, "마지막 글은 .user 에({version})");
+            let mut prev: Vec<Vec<u8>> = std::fs::read_dir(pd.join("skills/wuk")).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("SKILL.md.user.prev-"))
+                .map(|e| std::fs::read(e.path()).unwrap()).collect();
+            prev.sort();
+            prev
+        };
+        let sorted = |v: &[&[u8]]| { let mut v: Vec<Vec<u8>> = v.iter().map(|b| b.to_vec()).collect(); v.sort(); v };
+        let (one, two, three) = ("첫 글\n".as_bytes(), "둘째 글\n".as_bytes(), "셋째 글\n".as_bytes());
+        assert_eq!(save(one, "v1\n", "1.0.1", false), sorted(&[]), "처음이면 앞 글이 없다");
+        assert_eq!(save(two, "v2\n", "1.0.2", false), sorted(&[one]), "합치기 충돌");
+        assert_eq!(save(three, "v2\n", "1.0.2", true), sorted(&[one, two]), "--force");
+        assert_eq!(save(CP949, "v3\n", "1.0.3", false), sorted(&[one, two, three]), "글자로 못 읽는 파일");
+        assert_eq!(save(CP949, "v4\n", "1.0.4", false), sorted(&[one, two, three]), "같은 글이면 안 늘림");
+        assert_eq!(save(one, "v5\n", "1.0.5", false), sorted(&[one, two, three, CP949]), "읽을 수 없는 앞 글도 남는다");
+        assert_eq!(save(two, "v6\n", "1.0.6", false), sorted(&[one, two, three, CP949]), "이미 남긴 글은 또 베끼지 않는다");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 1.1.28(TICKET=cysr-1128-smalls2-1226 · seed-gap): 판 표지를 놓은 뒤 설정 폴더를 채우기 앞에 끊긴 집은 다음에 켤 때 채운다. 다 채운 집에서 사용자가 지운 것은 다시 만들지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_boot_finishes_an_interrupted_config_seed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("seedgap", &[("README.md", "x")], "1.0.0");
+        let ver = env!("CARGO_PKG_VERSION");
+        let boot = || boot_recover_and_install(ver, PackWriteAuth::production()).map(|(_, i)| i.is_some());
+        let mark = pd.join(".config-seed-due");
+        let mut made = false;
+        let log = flush_log_of(|| made = boot().unwrap());
+        assert!(made, "전제: 설치했다");
+        let at = |name: &str| log.iter().position(|(p, d, _)| !d && *p == pd.join(name));
+        let cfg = config_dir().unwrap();
+        let full = || cfg.join("CLAUDE.md").is_file() && cfg.join("settings.json").is_file();
+        assert!(full(), "전제: 채웠다");
+        assert!(at(".config-seed-due").is_some_and(|i| Some(i) < at(PACK_VERSION_FILE)), "표시가 판 표지보다 먼저 놓이지 않았다");
+        assert!(!mark.exists(), "채운 뒤에도 표시가 남았다");
+        // 사용자가 스스로 지운 것 = 표시가 없다 → 그대로 둔다.
+        std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(!cfg.join("CLAUDE.md").exists(), "사용자가 지운 것을 되살렸다");
+        // 끊긴 집 = 판은 이 판인데 표시가 남았다.
+        std::fs::remove_dir_all(&cfg).unwrap();
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(boot(), Ok(false), "팩은 다시 깔지 않는다");
+        assert!(full() && !mark.exists(), "끊긴 집을 채우지 않았다");
+        // 채우지 못한 회차는 표시를 남겨 다음에 다시 한다.
+        std::fs::remove_dir_all(&cfg).unwrap();
+        std::fs::write(&cfg, "막힘").unwrap();
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(mark.exists(), "못 채웠는데 표시를 걷었다");
+        std::fs::remove_file(&cfg).unwrap();
+        assert_eq!(boot(), Ok(false));
+        assert!(full() && !mark.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27: 어긋난 지문을 못 놓으면 판 표지도 놓지 않는다(관문이 닫힌 채 미룬 것이 잊히는 길 봉인).
+    #[test]
+    fn deferred_mark_failure_leaves_the_old_version_mark() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-userkeep-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&pd).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        std::fs::write(pd.join("README.md"), "내 것\n").unwrap();
+        std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "README.md": content_hash("old") }).to_string()).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        std::fs::create_dir_all(pd.join("README.md.user")).unwrap();
+        std::fs::create_dir_all(pd.join(PACK_EMBED_HASH_FILE)).unwrap(); // 지문 자리도 막힘
+        install_from_iter([("README.md", "new\n")], false, "1.1.0", false, None).unwrap();
+        assert_eq!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap(), "1.0.0");
+        assert!(!pack_current_in_with(&pd, "1.1.0", Some("h")));
+        assert_eq!(std::fs::read_to_string(pd.join("README.md")).unwrap(), "내 것\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-join-1225): 설치 목록을 못 쓰면 판 표지를 놓지 않고, 표지가 이미 이 판이어도 부트 관문이 열려 다음에 켤 때 다시 한다.
+    /// 종전엔 버리고 표지를 놓아, 다음 판이 안 고친 파일을 「고친 것」 으로 보았다. 실패 주입 = 목록 자리의 디렉터리.
+    #[test]
+    fn manifest_write_failure_does_not_place_the_version_mark() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-join-mani-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(pd.join(INSTALL_MANIFEST)).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let items = [("README.md", "new\n")];
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let version = || std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).expect("목록 실패가 설치를 멈추면 안 된다");
+        assert_eq!(std::fs::read_to_string(pd.join("README.md")).unwrap(), "new\n");
+        assert_eq!(version(), "1.0.0");
+        assert!(!gate());
+        // 같은 판을 다시 까는 길(init-pack --force): 앞서 놓인 「다 됨」 표지가 관문을 닫은 채로 두지 않는다.
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.1.0").unwrap();
+        std::fs::write(pd.join(PACK_EMBED_HASH_FILE), &hash).unwrap();
+        assert!(gate(), "전제");
+        install_from_iter(items, true, "1.1.0", false, None).unwrap();
+        assert!(!gate());
+        // 풀리면 목록과 표지가 모두 놓인다.
+        std::fs::remove_dir_all(pd.join(INSTALL_MANIFEST)).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        assert_eq!(version(), "1.1.0");
+        assert!(gate());
+        let mani: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(pd.join(INSTALL_MANIFEST)).unwrap()).unwrap();
+        assert_eq!(mani.get("README.md"), Some(&content_hash("new\n")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(같은 티켓): `.new` 를 못 놓았으면 「병치」 로 적지 않고 다음에 켤 때 다시 한다. 두 길 = 고친 사용자 파일 · 합칠 수 없는 JSON.
+    #[test]
+    fn unplaced_new_is_not_counted_and_is_retried() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("cys-join-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&pd).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let rels = ["soul.md", "acl.json"];
+        let items = [(rels[0], "vendor-new\n"), (rels[1], "{\"a\":1}\n")];
+        let ours = ["내가 고친 것\n", "{깨짐"];
+        for (rel, text) in rels.iter().zip(ours) {
+            std::fs::write(pd.join(rel), text).unwrap();
+            std::fs::create_dir_all(pd.join(format!("{rel}.new"))).unwrap();
+        }
+        let old = serde_json::json!({ rels[0]: content_hash("vendor-old\n"), rels[1]: content_hash("{}\n") }).to_string();
+        std::fs::write(pd.join(INSTALL_MANIFEST), old).unwrap();
+        std::fs::write(pd.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        // 앞 판이 놓지도 않고 「병치」 라 적어 둔 줄도 함께 걷는다.
+        std::fs::write(pd.join(MERGE_PENDING_FILE), r#"{"soul.md":{"kind":"new-pending","side":"soul.md.new","version":"1.0.0","ts":1}}"#).unwrap();
+        let hash = pack_items_sha256(&items);
+        let gate = || pack_current_in_with(&pd, "1.1.0", Some(&hash));
+        let kinds = || {
+            let p = load_merge_pending(&pd);
+            rels.map(|r| p.get(r).and_then(|e| e["kind"].as_str()).map(String::from))
+        };
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        for (rel, text) in rels.iter().zip(ours) {
+            assert_eq!(std::fs::read_to_string(pd.join(rel)).unwrap(), text, "{rel}: 내 파일은 그대로");
+        }
+        assert_eq!(kinds(), [None, None], "없는 .new 를 병치로 적었다");
+        assert!(!gate(), "다음에 켤 때 다시");
+        for rel in rels {
+            std::fs::remove_dir_all(pd.join(format!("{rel}.new"))).unwrap();
+        }
+        install_from_iter(items, false, "1.1.0", false, None).unwrap();
+        for (rel, text) in items {
+            assert_eq!(std::fs::read_to_string(pd.join(format!("{rel}.new"))).unwrap(), text);
+        }
+        assert_eq!(kinds(), [Some("new-pending".into()), Some("new-pending".into())]);
+        assert!(gate());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27 화면의 말: 보관에 성공한 것만 「보존」 으로 세고, 미룬 것은 까닭과 함께. 실패가 없으면 종전 문구와 글자까지 같다.
+    #[test]
+    fn kept_and_deferred_lines_say_only_what_happened() {
+        let mk = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let ok = mk(serde_json::json!({"a": {"kind": "healed", "side": "a.user"}, "b": {"kind": "new-pending", "side": "b.new"}}));
+        assert_eq!(
+            kept_custom_line(&ok, " · 덧말").unwrap(),
+            "[init-pack] 내 커스텀은 지워지지 않았습니다 — 병합 대기 2건 (내 수정본 .user 보존 1건 · vendor 신버전 .new 병치 1건) · 덧말\n  검토·병합: `cys pack-merge` · 직전 상태 파일 복원: `cys pack-rollback`"
+        );
+        let lost = mk(serde_json::json!({"trusted-keys.json": {"kind": "healed", "backup": "failed"}, "a": {"kind": "healed", "side": "a.user"}}));
+        let l = kept_custom_line(&lost, "").unwrap();
+        assert!(l.contains("보안 파일 1건") && l.contains("trusted-keys.json") && l.contains(".user 보존 1건") && !l.contains("지워지지 않았습니다"), "{l}");
+        assert!(kept_custom_line(&mk(serde_json::json!({"q": {"kind": "quarantined"}})), "").is_none(), "미룬 것은 보존으로 세지 않는다");
+        assert!(deferred_line(&[], "다음에 켤 때", false).is_none());
+        let why = backup_fail_why(&std::io::Error::from(std::io::ErrorKind::StorageFull));
+        #[cfg(unix)]
+        assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(libc::ENOSPC)), why);
+        #[cfg(windows)]
+        assert_eq!(backup_fail_why(&std::io::Error::from_raw_os_error(112)), why); // ERROR_DISK_FULL
+        // ★read-1225 2: `--force` 로 미룬 것은 다시 켜기만 해서는 「고친 채 둠」 이 된다 — 다시 한다고 말하지 않는다.
+        let f = deferred_line(&[("x.md".into(), why)], "다음에 켤 때", true).unwrap();
+        assert!(f.contains("cys init-pack --force") && !f.contains("다음에 켤 때 다시 합니다"), "{f}");
+        let d = deferred_line(&[("x.md".into(), why)], "다음에 켤 때", false).unwrap();
+        assert!(d.contains("미룬 파일 1건") && d.contains("x.md(디스크가 꽉 참)") && d.contains("다음에 켤 때 다시 합니다"), "{d}");
+    }
+
     /// ★T3(v2 §3 L0 · D11): 잠금 보안 자산(trusted-keys.json) — 백업 선행 시도하되, 백업 실패
     /// 시에도 치유를 강행한다(무결성>보존 — §2 원칙 4 의 유일 예외). 원장 side 는 **실백업 성공
     /// 시에만** 기록(실패 시 side 부재 + backup:"failed" — 존재하지 않는 .user 를 '보존됨'으로
@@ -12878,6 +13898,44 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         );
     }
 
+    #[test]
+    fn cx_cysr_fix_j3_1225_schedule_bom() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let (base, pd, _env) = txn_prestate("j3-bom", &[], "1.0.0");
+        let path = pd.join("schedule.json");
+        let mine = "\u{feff}{ \"jobs\": [{\"id\":\"mine\"}] }\r\n";
+        std::fs::write(&path, mine).unwrap();
+        let install = |vendor: &str, version: &str| {
+            install_into(
+                pd.clone(),
+                [("schedule.json", vendor)],
+                false,
+                version,
+                false,
+                false,
+                pack_scope_of(&pd),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let vendor = r#"{"jobs":[{"id":"new"}]}"#;
+        assert_eq!(install(vendor, "1.0.1"), (1, 0));
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let merged: serde_json::Value = serde_json::from_str(crate::strip_utf8_bom(&bytes)).unwrap();
+        assert_eq!(merged["jobs"], serde_json::json!([{"id":"mine"}, {"id":"new"}]));
+        assert_eq!(std::fs::read_to_string(pd.join("schedule.json.bak-1.0.1")).unwrap(), mine);
+        assert!(!pd.join("schedule.json.new").exists());
+        let edited = "\u{feff}{ \"jobs\": [{\"id\":\"mine\"}, {\"id\":\"new\"}] }\r\n";
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(install(vendor, "1.0.2"), (0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert!(!pd.join("schedule.json.bak-1.0.2").exists());
+        assert!(!pd.join("schedule.json.new").exists());
+        assert!(merge_user_json("schedule.json", &format!("\u{feff}{mine}"), vendor, None).is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// 부정②(W0-d): 인가 토큰 없이 **라이브 기본 경로** 대상 쓰기는 하드 거부(Err)된다.
     /// HOME을 가짜 temp로 override해 home_default_pack_dir()가 실 라이브를 가리키지 않게 한다
     /// (테스트가 실제 ~/.cys/pack을 만질 위험 0). CYS_PACK_DIR 샌드박스는 유지(W0-a panic 회피 —
@@ -13456,6 +14514,224 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         assert!(!remote_is_newer("", "0.4.1"), "빈 remote=false");
     }
 
+    /// ★1.1.24(1124) 윈 원자 교체 일시 거부 되풀이 — 상한·또렷한 실패·맥 1회·두 언어 같은 지연표.
+    #[test]
+    fn win_rename_retry_bounded_loud_and_posix_single() {
+        use std::cell::Cell;
+        let p = Path::new("t");
+        let q = Path::new("settings.json");
+        let denied = |code: i32| std::io::Error::from_raw_os_error(code);
+        // 윈 · 두 번 거부 뒤 성공 = 3회 · 잠 2번
+        let n = Cell::new(0);
+        let mut slept = Vec::new();
+        let r = file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); if n.get() <= 2 { Err(denied(5)) } else { Ok(()) } },
+                                  &mut |d| slept.push(d));
+        assert!(r.is_ok() && n.get() == 3 && slept.len() == 2);
+        // 32·33 도 같은 계급
+        for c in [32, 33] {
+            let n = Cell::new(0);
+            assert!(file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); if n.get() == 1 { Err(denied(c)) } else { Ok(()) } }, &mut |_| {}).is_ok());
+            assert_eq!(n.get(), 2, "{c}");
+        }
+        // 끝내 거부 = 지연표+1 회 · 잠 합 3.05초 · 또렷한 실패
+        let n = Cell::new(0);
+        let mut total = 0u128;
+        let e = file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); Err(denied(5)) }, &mut |d| total += d.as_millis()).unwrap_err();
+        assert_eq!(n.get(), WIN_REPLACE_DELAYS_MS.len() + 1);
+        assert_eq!(total, 3050);
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("7회"), "{e}");
+        // 다른 오류 = 1회 · 윈 아님 = 1회
+        let n = Cell::new(0);
+        assert!(file_replace_with_retry(p, q, true, &mut |_, _| { n.set(n.get() + 1); Err(denied(2)) }, &mut |_| {}).is_err());
+        assert_eq!(n.get(), 1);
+        let n = Cell::new(0);
+        assert!(file_replace_with_retry(p, q, false, &mut |_, _| { n.set(n.get() + 1); Err(denied(5)) }, &mut |_| {}).is_err());
+        assert_eq!(n.get(), 1, "맥·리눅스 = 종전 1회");
+        // 두 언어 같은 지연표(파이썬 원문 대조)
+        let py = include_str!("../cysjavis-pack/bin/javis_lock.py");
+        assert!(py.contains("WIN_REPLACE_DELAYS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5)"), "파이썬 지연표가 바뀌면 러스트도 같이");
+        assert_eq!(WIN_REPLACE_DELAYS_MS, [50, 100, 200, 400, 800, 1500]);
+        // 배선: write_atomic_mode 가 이것을 지난다
+        let src = include_str!("pack.rs");
+        let at = src.find("pub fn write_atomic_mode(").unwrap();
+        assert!(src[at..at + 6000].contains("file_replace_with_retry(&tmp, path, cfg!(windows)"));
+    }
+
+    /// 시험용: `f` 동안 부탁한 내려쓰기 기록(놓일 이름 · 폴더인가 · 갈래).
+    fn flush_log_of(f: impl FnOnce()) -> Vec<(PathBuf, bool, Flush)> {
+        FLUSH_LOG.with(|l| l.borrow_mut().clear());
+        f();
+        FLUSH_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// ★1.1.27(TICKET=cysr-1127-firstboot-1225 · DESIGN §7-3): 길마다 어느 쓰기가 어떤 기다림으로 가는가.
+    /// 차례만 = 비트랜잭션 설치의 시스템 본문과 `.pristine` **뿐** · 표지 셋 · 사용자 소유 · 처음만 심는 것 · 보관본(`.user`·`.bak`·`.new`·`.base`) ·
+    /// 합치기 · L2 백필은 끝까지 · `transactional`(pack-update)은 모두 끝까지. 새면 붉다.
+    #[test]
+    fn flush_kind_by_route_and_file_class() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let _knob = EnvGuard::remove("CYS_PACK_SYNC");
+        let sys = ["README.md", "bin/run.sh", "skills/heal/SKILL.md", "skills/upd/SKILL.md"];
+        let full_only = ["soul.md", "memory/MEMORY.md", "skills/merge/SKILL.md", "skills/drift/SKILL.md"];
+        let items = [
+            ("README.md", "new\n"), ("bin/run.sh", "#!/bin/sh\necho 2\n"), ("directives/WORKER_DIRECTIVE.md", "dir-new\n"), ("memory/MEMORY.md", "seed\n"),
+            ("schedule.json", "{\"jobs\":[{\"id\":\"v\"}]}"), ("skills/drift/SKILL.md", "same\n"), ("skills/heal/SKILL.md", "heal-new\n"),
+            ("skills/merge/SKILL.md", "head-new\nbody\n"), ("skills/upd/SKILL.md", "upd-new\n"), ("soul.md", "soul-new\n"),
+        ];
+        for route in ["install", "knob", "transactional"] {
+            let base = std::env::temp_dir().join(format!("cys-flush-{route}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pd = base.join("pack");
+            let _env = set_pack_env(&pd, base.join("claude"));
+            let _cap = EnvGuard::remove("CYS_PACK_CAPTURES_DIR");
+            let put = |rel: &str, body: &str| {
+                std::fs::create_dir_all(pd.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(pd.join(rel), body).unwrap();
+            };
+            put("skills/heal/SKILL.md", "내가 고침\n"); // 목록에 없음 → 치유 + .user
+            put("skills/upd/SKILL.md", "upd-old\n"); // 안 고침 → 그냥 갱신
+            put("skills/drift/SKILL.md", "same\n내 줄\n"); // 새 판이 안 바뀜 → 그대로 둠(L2 · pristine 백필)
+            put("skills/merge/SKILL.md", "head-old\nbody\n내 줄\n"); // 셋 합치기
+            put(".pristine/skills/merge/SKILL.md", "head-old\nbody\n");
+            put("directives/WORKER_DIRECTIVE.md", "dir-old\n"); // 안 고친 사용자 소유 → .bak 뒤 갱신
+            put("schedule.json", "{\"jobs\":[{\"id\":\"mine\"}]}"); // 항목 병합 → .bak
+            put(
+                INSTALL_MANIFEST,
+                &serde_json::json!({
+                    "skills/upd/SKILL.md": content_hash("upd-old\n"), "skills/drift/SKILL.md": content_hash("same\n"),
+                    "skills/merge/SKILL.md": content_hash("head-old\nbody\n"), "directives/WORKER_DIRECTIVE.md": content_hash("dir-old\n"),
+                    "schedule.json": content_hash("{}")
+                })
+                .to_string(),
+            );
+            let _k = (route == "knob").then(|| EnvGuard::set("CYS_PACK_SYNC", "Full"));
+            let log = flush_log_of(|| {
+                install_from_iter(items, false, "1.1.0", route == "transactional", None).unwrap();
+            });
+            assert_eq!(std::fs::read_to_string(pd.join("skills/merge/SKILL.md")).unwrap(), "head-new\nbody\n내 줄\n", "{route}: 합치기 길을 탔다");
+            let rel_of = |p: &Path| pack_rel_of(&pd, p);
+            let ordered: std::collections::BTreeSet<String> =
+                log.iter().filter(|(_, _, h)| *h == Flush::Ordered).filter_map(|(p, _, _)| rel_of(p)).collect();
+            let want: std::collections::BTreeSet<String> = if route == "install" {
+                // 시스템 본문 넷 + 공용 길이 쓴 모든 파일의 .pristine
+                sys.iter().map(|r| r.to_string()).chain(
+                    ["README.md", "bin/run.sh", "directives/WORKER_DIRECTIVE.md", "memory/MEMORY.md", "schedule.json", "skills/heal/SKILL.md", "skills/upd/SKILL.md", "soul.md"]
+                        .iter().map(|r| format!(".pristine/{r}"))).chain([CONFIG_SEED_DUE_FILE.to_string()]).collect()
+            } else {
+                Default::default()
+            };
+            assert_eq!(ordered, want, "{route}: 차례만 지키는 쓰기의 전수");
+            let fulls: std::collections::BTreeSet<String> =
+                log.iter().filter(|(_, _, h)| *h == Flush::Full).filter_map(|(p, _, _)| rel_of(p)).collect();
+            for r in full_only.iter().map(|r| r.to_string()).chain(
+                [INSTALL_MANIFEST, "schedule.json", "schedule.json.bak-1.1.0", "directives/WORKER_DIRECTIVE.md", "directives/WORKER_DIRECTIVE.md.bak-1.1.0",
+                 "skills/heal/SKILL.md.user", ".pristine/skills/merge/SKILL.md", ".pristine/skills/drift/SKILL.md"].iter().map(|r| r.to_string()))
+            {
+                if r != "skills/drift/SKILL.md" { // 그대로 둔 파일은 쓰기 자체가 없다
+                    assert!(fulls.contains(&r), "{route}: {r} 은 끝까지여야 한다: {fulls:?}");
+                }
+            }
+            if route != "transactional" {
+                let marks: Vec<String> = log.iter().filter(|(_, d, _)| !d).filter_map(|(p, _, _)| rel_of(p)).filter(|r| [INSTALL_MANIFEST, PACK_EMBED_HASH_FILE, PACK_VERSION_FILE].contains(&r.as_str())).collect();
+                assert_eq!(marks, [INSTALL_MANIFEST, PACK_EMBED_HASH_FILE, PACK_VERSION_FILE], "{route}: 표지 차례 = 목록 → 지문 → 판");
+                let last_ordered = log.iter().rposition(|(_, _, h)| *h == Flush::Ordered).unwrap_or(0);
+                let manifest_at = log.iter().position(|(p, _, _)| rel_of(p).as_deref() == Some(INSTALL_MANIFEST)).unwrap();
+                assert!(last_ordered < manifest_at, "{route}: 차례만 지킨 쓰기는 모두 목록의 끝까지 내려쓰기 앞");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// ★1.1.27: `cys init-pack`(임시 자리에 풀고 폴더를 바꿈)도 같은 갈래 — 실물 팩으로. 표지와 사용자 소유는 끝까지.
+    #[test]
+    fn flush_kind_init_pack_route() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        let _knob = EnvGuard::remove("CYS_PACK_SYNC");
+        let base = std::env::temp_dir().join(format!("cys-flush-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pd = base.join("pack");
+        std::fs::create_dir_all(&base).unwrap();
+        let _env = set_pack_env(&pd, base.join("claude"));
+        let log = flush_log_of(|| {
+            super::install_staged(false, None, false).unwrap();
+        });
+        let staging = init_staging_dir(&pd);
+        let (mut ordered, mut n) = (0, 0);
+        for (p, dir, how) in &log {
+            let Some(rel) = pack_rel_of(&staging, p) else { continue };
+            let plain = rel.strip_prefix(".pristine/").unwrap_or(&rel);
+            let want = if rel.starts_with(".pristine/") || (!rel.starts_with('.') && ownership(plain) == Ownership::System) { Flush::Ordered } else { Flush::Full };
+            assert_eq!(*how, want, "{rel} (폴더 {dir})");
+            n += 1;
+            ordered += (*how == Flush::Ordered) as usize;
+        }
+        assert!(n > 1000 && ordered > 1000, "실물 팩을 다 썼다: {n} · {ordered}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (rel, c) in PACK_ALL.iter().filter(|(_, c)| c.starts_with("#!")) {
+                assert_eq!(std::fs::metadata(pd.join(rel)).unwrap().permissions().mode() & 0o777, 0o755, "{rel} {}", c.len());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27: 차례만 지키기가 실패하면(본문만 · 폴더만 · 둘 다) 그 자리에서 끝까지 내려쓴다. 맥이 아니면 늘 끝까지.
+    #[test]
+    fn ordered_flush_falls_back_to_full_on_error() {
+        let base = std::env::temp_dir().join(format!("cys-flush-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir_flush = std::fs::File::open(&base).is_ok() as usize; // 윈도우는 폴더를 못 열어 폴더 내려쓰기가 없다(종전)
+        for (fail, mac_full) in [((false, false), 0), ((true, false), 1), ((false, true), dir_flush), ((true, true), 1 + dir_flush)] {
+            FLUSH_FAIL.with(|c| c.set(fail));
+            FLUSH_FULL_DONE.with(|c| c.set(0));
+            let r = write_atomic_flush(&base.join("f"), b"x", None, Flush::Ordered);
+            let full = FLUSH_FULL_DONE.with(|c| c.get());
+            FLUSH_FAIL.with(|c| c.set((false, false)));
+            r.unwrap();
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"x");
+            assert_eq!(full, if cfg!(target_os = "macos") { mac_full } else { 1 + dir_flush }, "{fail:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ★1.1.27(결정 2): 부트 쪽 설치는 스크립트 본문을 내려쓰는 순간 이미 0755 다(= 끝 표지가 보이면 권한도 있다 · 표지 뒤의 권한 토막에
+    /// 기대지 않는다). 새로 놓는 것 · 갱신하는 것 모두. 스크립트가 아닌 파일은 실행 권한 없음 · pack-update 는 종전 차례(뒤에 준다).
+    #[cfg(unix)]
+    #[test]
+    fn scripts_are_executable_when_their_body_is_flushed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap();
+        for transactional in [false, true] {
+            let base = std::env::temp_dir().join(format!("cys-born-x-{transactional}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pd = base.join("pack");
+            std::fs::create_dir_all(pd.join("bin")).unwrap();
+            let _env = set_pack_env(&pd, base.join("claude"));
+            std::fs::write(pd.join("bin/old.sh"), "#!/bin/sh\n1\n").unwrap();
+            // ★read-1225 1: 사용자가 고친 스크립트가 새 판과 합쳐지는 길도 같다.
+            let sh = |a: &str, z: &str| format!("#!/bin/sh\na={a}\nb=2\nc=3\nd=4\nz={z}\n");
+            std::fs::create_dir_all(pd.join(PRISTINE_DIR).join("bin")).unwrap();
+            std::fs::write(pd.join(PRISTINE_DIR).join("bin/mine.sh"), sh("1", "1")).unwrap();
+            std::fs::write(pd.join("bin/mine.sh"), sh("1", "내것")).unwrap();
+            let theirs = sh("9", "1");
+            std::fs::write(pd.join(INSTALL_MANIFEST), serde_json::json!({ "bin/old.sh": content_hash("#!/bin/sh\n1\n"), "bin/mine.sh": content_hash(&sh("1", "1")) }).to_string()).unwrap();
+            FLUSH_MODE.with(|l| l.borrow_mut().clear());
+            install_from_iter([("README.md", "글\n"), ("bin/new.sh", "#!/bin/sh\n"), ("bin/old.sh", "#!/bin/sh\n2\n"), ("bin/mine.sh", theirs.as_str())], false, "1.1.0", transactional, None).unwrap();
+            assert_eq!(std::fs::read_to_string(pd.join("bin/mine.sh")).unwrap(), sh("9", "내것"), "전제: 합쳐졌다");
+            let seen = FLUSH_MODE.with(|l| std::mem::take(&mut *l.borrow_mut()));
+            let x = |rel: &str| seen.iter().find(|(p, _)| *p == pd.join(rel)).and_then(|(_, m)| *m).unwrap() & 0o111;
+            let want = if transactional { 0 } else { 0o111 };
+            assert_eq!((x("bin/new.sh"), x("bin/old.sh"), x("bin/mine.sh"), x("README.md")), (want, want, want, 0), "transactional={transactional}");
+            for rel in ["bin/new.sh", "bin/old.sh", "bin/mine.sh"] {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(pd.join(rel)).unwrap().permissions().mode() & 0o777, 0o755, "끝 상태는 두 길이 같다: {rel}");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
     /// write_atomic: 쓰고 읽어 일치 + 기존 파일 원자 교체.
     #[test]
     fn write_atomic_roundtrip_and_replace() {
@@ -13535,6 +14811,138 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         )
         .unwrap();
         (base, pd, env_guards)
+    }
+
+    #[test]
+    fn cx_cysr_fix_n1_interrupted_install_adopts_vendor_before_next_update() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = "directives/WORKER_DIRECTIVE.md";
+        let skill = "skills/a/SKILL.md";
+        let edited = "directives/CSO_DIRECTIVE.md";
+        let (base, pd, _env) = txn_prestate(
+            "cx-cysr-fix-n1-1225",
+            &[(worker, "w1"), (skill, "s1"), (edited, "c1")],
+            "1.0.0",
+        );
+        // 앞 두 파일만 놓고 목록 저장 전에 중단. 세 번째는 사용자 수정본.
+        for (rel, text) in [(worker, "w2"), (skill, "s2"), (edited, "mine")] {
+            std::fs::write(pd.join(rel), text).unwrap();
+        }
+        // 임시 팩에 명시 인가를 넘겨 실제 홈의 기본 팩 경로 대조도 생략한다.
+        let install = |items: &[(&str, &str)], version: &str| {
+            install_into(
+                pd.clone(), items.iter().copied(), false, version, false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            )
+            .unwrap()
+        };
+        let read = |rel: &str| std::fs::read_to_string(pd.join(rel)).unwrap();
+        install(&[(worker, "w2"), (skill, "s2"), (edited, "c2")], "1.0.1");
+        let manifest: serde_json::Value = serde_json::from_str(&read(INSTALL_MANIFEST)).unwrap();
+        for (rel, text) in [(worker, "w2"), (skill, "s2")] {
+            assert_eq!(manifest[rel], content_hash(text));
+            assert_eq!(read(&format!("{PRISTINE_DIR}/{rel}")), text);
+        }
+        assert_eq!(manifest[edited], content_hash("c1"));
+        assert_eq!(read(edited), "mine");
+        assert_eq!(read(&format!("{edited}.new")), "c2");
+
+        install(&[(worker, "w3"), (skill, "s3"), (edited, "c3")], "1.0.2");
+        for (rel, text) in [(worker, "w3"), (skill, "s3")] {
+            assert_eq!(read(rel), text);
+            assert!(!pd.join(format!("{rel}.new")).exists());
+            assert!(!pd.join(format!("{rel}.user")).exists());
+        }
+        assert_eq!(read(edited), "mine");
+        assert_eq!(read(&format!("{edited}.new")), "c3");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cx_cysr_fix_y1_promoted_new_matches_released_master_only() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ceo, md) = (CEO_TEMPLATE_PACK_REL, MASTER_DIRECTIVE_PACK_REL);
+        let old = PACK_ALL.iter().find(|(rel, _)| *rel == md).unwrap().1;
+        assert!(is_released_master_directive(old));
+        let crlf = old.replace("\r\n", "\n").replace('\n', "\r\n");
+        for template in ["CEO2", "CEO"] {
+            for (new, keep) in [
+                (old.as_bytes().to_vec(), false),
+                (crlf.as_bytes().to_vec(), false),
+                (format!("{old} ").into_bytes(), true),
+                (vec![0xff], true),
+            ] {
+                let (base, pd, _env) = txn_prestate("cx-cysr-fix-y1-1225", &[(ceo, "CEO"), (md, old)], "1.0.0");
+                std::fs::write(pd.join(md), "CEO").unwrap();
+                let side = pd.join(format!("{md}.new"));
+                std::fs::write(&side, &new).unwrap();
+                install_into(
+                    pd.clone(), [(ceo, template), (md, "M2")], false, "1.0.1", false, false,
+                    pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+                ).unwrap();
+                assert_eq!(std::fs::read(side).ok(), keep.then_some(new));
+                let _ = std::fs::remove_dir_all(base);
+            }
+        }
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_promoted_new_is_cleaned_only_for_vendor_bytes() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ceo = CEO_TEMPLATE_PACK_REL;
+        let md = MASTER_DIRECTIVE_PACK_REL;
+        for (disk, template, new, keep) in [
+            ("CEO", "CEO", "사용자 수정", true),
+            ("CEO", "CEO2", "사용자 수정", true),
+            ("CEO", "CEO", "M2", false),
+            ("CEO", "CEO2", "M2", false),
+            ("M2", "CEO", "사용자 수정", false), // 비승격은 종전대로
+        ] {
+            let (base, pd, _env) = txn_prestate("cx-cysr-fix-p2-1225", &[(ceo, "CEO"), (md, "M1")], "1.0.0");
+            std::fs::write(pd.join(md), disk).unwrap();
+            let side = format!("{md}.new");
+            std::fs::write(pd.join(&side), new).unwrap();
+            let pending = serde_json::json!({ (md): {"kind": "new-pending", "side": side} });
+            std::fs::write(pd.join(MERGE_PENDING_FILE), pending.to_string()).unwrap();
+            install_into(
+                pd.clone(), [(ceo, template), (md, "M2")], false, "1.0.1", false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            ).unwrap();
+            assert!(!load_merge_pending(&pd).contains_key(md));
+            assert_eq!(std::fs::read_to_string(pd.join(&side)).ok().as_deref(), keep.then_some(new), "{disk}/{template}/{new}");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    #[test]
+    fn cx_cysr_fix_n1_matching_ceo_copy_records_vendor_master() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ceo = CEO_TEMPLATE_PACK_REL;
+        let md = MASTER_DIRECTIVE_PACK_REL;
+        let (base, pd, _env) = txn_prestate(
+            "cx-cysr-fix-n1-1225-ceo",
+            &[(ceo, "CEO"), (md, "M1")],
+            "1.0.0",
+        );
+        std::fs::write(pd.join(md), "CEO").unwrap();
+        let pre = pd.join(format!("{md}.pre-ceo"));
+        std::fs::write(&pre, "M1").unwrap();
+        for (version, template, master) in [("1.0.1", "CEO", "M2"), ("1.0.2", "CEO3", "M3")] {
+            install_into(
+                pd.clone(), [(ceo, template), (md, master)], false, version, false, false,
+                pack_scope_of(&pd), Some(PackWriteAuth::for_test()), None,
+            )
+            .unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(pd.join(INSTALL_MANIFEST)).unwrap()).unwrap();
+            assert_eq!(manifest[md], content_hash(master));
+            assert_eq!(std::fs::read_to_string(pd.join(PRISTINE_DIR).join(md)).unwrap(), master);
+            assert_eq!(std::fs::read_to_string(pd.join(md)).unwrap(), template);
+            assert_eq!(std::fs::read_to_string(&pre).unwrap(), master, "강등하면 지금 판의 MASTER 가 돌아온다");
+            assert!(!pd.join(format!("{md}.new")).exists());
+            assert!(!pd.join(format!("{md}.user")).exists());
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 정상 경로: 파일 반영·prune·record_accepted(closure)·.pack-version commit marker 기록 후
@@ -14680,8 +16088,8 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
     }
 
     /// ★대조(외부 동작 불변): embed/cysd/init-pack 경로(transactional=false)는 .install-manifest.json이
-    /// 디렉터리여도 매니페스트 영속을 best-effort로 무시하고 설치를 진행한다 — 파일 반영·.pack-version
-    /// 기록이 종전대로 일어난다(fail-closed는 pack-update 트랜잭션 전용).
+    /// 디렉터리여도 Err 없이 설치를 진행한다(fail-closed는 pack-update 트랜잭션 전용). ★1.1.27(TICKET=cysr-1127-join-1225): 다만
+    /// .pack-version 은 놓지 않는다 — 다음에 켤 때 다시(종전엔 놓았다).
     #[test]
     fn manifest_write_failure_embed_best_effort_proceeds() {
         let _g = PACK_ENV_LOCK.lock().unwrap();
@@ -14692,7 +16100,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
 
         // new.txt는 신규(preserve-gate 충돌 없음)라 반영된다. README.md는 매니페스트 불가독으로
         // preserve-gate가 안전측 보존(OLD 유지) — 이는 manifest 손상의 정상 부작용이며 embed
-        // best-effort 분기와 무관하다. 핵심: 매니페스트 write 실패에도 Err 없이 진행 + 버전 마커 기록.
+        // best-effort 분기와 무관하다. 핵심: 매니페스트 write 실패에도 Err 없이 진행 + 버전 마커는 앞 판 그대로.
         let items: Vec<(&str, &str)> = vec![("README.md", "NEW-SOUL"), ("new.txt", "NEW")];
         let res = install_from_iter(items.iter().copied(), false, "2.0.0", false, None);
 
@@ -14702,7 +16110,7 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
 
         assert!(res.is_ok(), "embed 경로(best-effort)인데 매니페스트 실패로 Err 반환");
         assert!(new_exists, "embed 경로 신규 파일(new.txt) 반영 안됨");
-        assert_eq!(pv.trim(), "2.0.0", "embed 경로 .pack-version 기록 안됨(외부 동작 변경)");
+        assert_eq!(pv.trim(), "1.0.0", "목록을 못 썼는데 판 표지를 놓았다(다음에 켤 때 다시 하지 않는다)");
     }
 
     // ── free/pro 채널 상태 계약(v6 §3·§5) ──────────────────────────────────────
@@ -14779,6 +16187,29 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
             matches!(st_after, PackStateRead::Valid(st) if st.channel == "pro" && st.pro_revision == 1),
             "state가 변경됨(가드 위반)"
         );
+    }
+
+    #[test]
+    fn cx_cysr_fix_q1_corrupt_pack_plan_preserves_files_and_auto_decision() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("q1-plan", &[("README.md", "old"), ("bin/old.py", "old")], "1.0.0");
+        let items = [("README.md", "new"), ("bin/new.py", "new")];
+        let before = plan_install(&pd, &items, false, "2.0.0");
+        assert!(!before.create.is_empty() && before.blocked.is_none());
+        let state = pd.join(PACK_STATE_FILE);
+        std::fs::write(&state, b"{bad").unwrap();
+        for force in [false, true] {
+            let plan = plan_install(&pd, &items, force, "2.0.0");
+            assert_eq!(install_from_iter(items.iter().copied(), force, "2.0.0", false, None).unwrap(), (0, 0));
+            assert!(plan.create.is_empty() && plan.update.is_empty() && plan.prune_delete.is_empty(), "{plan:?}");
+            assert!(plan.blocked.is_none(), "자동 교대에 새 차단을 만들지 않는다");
+            assert_eq!(std::fs::read(&state).unwrap(), b"{bad");
+        }
+        // 사용자 수정본 때문에 이미 자동 반영이 보류되던 경우도 그대로 보류한다.
+        std::fs::write(pd.join("alerts-config.json"), "edited").unwrap();
+        let held = plan_install(&pd, &[("alerts-config.json", "new")], false, "2.0.0");
+        assert!(held.blocked.is_some() && held.heal.is_empty(), "{held:?}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// 손상 state = 보존 모드(pro 간주) — 내장 install 전체 생략(v6 §5 fail-closed 방향).
@@ -15536,6 +16967,354 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         std::fs::write(base.join("missing.txt"), "y").unwrap();
         assert!(verify_staging(&base, &items).is_ok(), "전부 존재 → Ok");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cysr_1128_a1_late_schedule() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("late-sched", &[("schedule.json", r#"{"jobs":[{"id":"gone"},{"id":"stay"}]}"#)], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+            let lock = dir.join("schedule.json.lock");
+            std::fs::create_dir(&lock).unwrap();
+            let path = dir.join("schedule.json");
+            let _guard = acquire_settings_lock(&path).unwrap();
+            write_atomic(&path, br#"{"jobs":[{"id":"stay","paused":true,"last":7},{"id":"added"}]}"#).unwrap();
+            drop(_guard);
+            std::fs::remove_dir(lock).unwrap();
+        })));
+        super::install_staged(false, None, false).unwrap();
+        let read = || std::fs::read(pd.join("schedule.json")).unwrap();
+        let saved = read();
+        let doc: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let jobs = doc["jobs"].as_array().unwrap();
+        assert!(jobs.iter().any(|j| j["id"] == "added") && !jobs.iter().any(|j| j["id"] == "gone"));
+        assert!(jobs.iter().any(|j| j["paused"] == true && j["last"] == 7) && jobs.len() > 2);
+        super::install_staged(false, None, false).unwrap();
+        assert_eq!(saved, read());
+        assert!(!pd.join("schedule.json.lock").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 목록에 있던 파일이 복사 앞에 사라짐(예약 쓰기의 잠금 · 임시 파일) = 한 번 다시 · 계속 걸리면 준비 폴더를 안 남기고 멈춤.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a1_copy_gap() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("copy-gap", &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+        let gap = || std::os::unix::fs::symlink("gone", pd.join("gap")).unwrap();
+        gap();
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::remove_file(dir.join("gap")).unwrap())));
+        super::install_staged(false, None, false).unwrap();
+        gap();
+        let err = super::install_staged(false, None, false).unwrap_err();
+        assert!(err.contains("staging 복사 실패") && pd.join("schedule.json").is_file() && !init_staging_dir(&pd).exists(), "{err}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 예약 파일의 꼴이 보통이 아니어도 1.1.27 처럼 설치된다(링크 = 따라간 글을 지킴 · FIFO = 붙박이로 새로). 폴더는 1.1.27 처럼 검증에서, 못 읽는 글은 복사에서 멈추고, 어느 쪽도 준비 폴더를 안 남긴다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_a1_schedule_shapes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = r#"{"jobs":[{"id":"mine"}]}"#;
+        let mut got = Vec::new();
+        for shape in ["link", "dir", "fifo", "locked"] {
+            let (base, pd, _env) = txn_prestate(&format!("shape-{shape}"), &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+            let p = pd.join("schedule.json");
+            std::fs::write(&p, mine).unwrap(); // 설치 뒤에 사람이 더한 예약
+            let real = base.join("real.json");
+            match shape {
+                "locked" => std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0)).unwrap(),
+                "link" => {
+                    std::fs::rename(&p, &real).unwrap();
+                    std::os::unix::fs::symlink(&real, &p).unwrap();
+                }
+                _ => {
+                    std::fs::remove_file(&p).unwrap();
+                    if shape == "dir" { std::fs::create_dir(&p).unwrap(); } else {
+                        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                    }
+                }
+            }
+            let ok = super::install_staged(false, None, false).is_ok();
+            let is_file = p.is_file();
+            if shape == "locked" { std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+            let kept = is_file && std::fs::read_to_string(&p).unwrap().contains("mine");
+            let left = std::fs::read_dir(pd.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".pack-staging"));
+            got.push((shape, ok, is_file, kept, left));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert_eq!(got, [("link", true, true, true, false), ("dir", false, false, false, false), ("fifo", true, true, false, false), ("locked", false, true, true, false)]);
+    }
+
+    /// ★1.1.28(TICKET=cysr-1128-swap-fix-1226) 설치가 팩을 베낀 뒤에 적은 글 — 새로 · 바뀜(같은 크기로 고치고 때까지 되돌린 것 포함) · 지움이 새 팩에 그대로 온다.
+    /// 잠금 앞에서 한 번, 잠금을 쥔 뒤 한 번 더 끼어든다. 종전 = 모두 pack.prev 에만 남고 지운 것은 되살아났다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_swap_carries_late_writes() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("late-writes", &[], "1.0.0");
+        let put = |rel: &str, text: &str| {
+            let p = pd.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        for (rel, text) in [("round/WORKER_TODO.md", "- [ ] 하나\n"), ("round/gone.md", "지울 글"), ("memory/same.md", "AAAA"), ("skills/mine/SKILL.md", "내 스킬"),
+            ("skills/dropped/SKILL.md", "버릴 스킬"), ("round/SESSION_STATE.md", "처음\n"), ("round/kind", "파일")] { put(rel, text); }
+        fn append(p: PathBuf, text: &str) {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(p).unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+            append(dir.join("round/WORKER_TODO.md"), "- [x] 둘\n");
+            append(dir.join("round/SESSION_STATE.md"), "잠금 앞\n");
+            let same = dir.join("memory/same.md");
+            let at = std::fs::metadata(&same).unwrap().modified().unwrap();
+            std::fs::write(&same, "BBBB").unwrap();
+            std::fs::File::options().write(true).open(&same).unwrap().set_modified(at).unwrap();
+            std::fs::remove_file(dir.join("round/gone.md")).unwrap();
+            std::fs::remove_dir_all(dir.join("skills/dropped")).unwrap();
+            std::fs::create_dir_all(dir.join("skills/new/lib")).unwrap();
+            std::fs::write(dir.join("skills/new/lib/a.py"), "새 도구").unwrap();
+            std::fs::remove_file(dir.join("round/kind")).unwrap();
+            std::fs::create_dir(dir.join("round/kind")).unwrap();
+            std::fs::write(dir.join("round/kind/in.md"), "안").unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+                assert!(dir.join("schedule.json.lock").is_dir(), "바꾸기 바로 앞 = 잠금을 쥔 채");
+                append(dir.join("round/SESSION_STATE.md"), "잠금 뒤\n");
+                std::fs::remove_file(dir.join("skills/mine/SKILL.md")).unwrap();
+                std::fs::write(dir.join("skills/mine/other.md"), "다른 글").unwrap();
+            })));
+        })));
+        super::install_staged(false, None, false).unwrap();
+        assert!(pack_prev_dir(&pd).is_dir(), "전제: 폴더를 바꿨다");
+        let read = |rel: &str| std::fs::read_to_string(pd.join(rel)).ok();
+        let got: Vec<_> = ["round/WORKER_TODO.md", "round/SESSION_STATE.md", "memory/same.md", "round/gone.md", "skills/dropped/SKILL.md", "skills/new/lib/a.py", "round/kind/in.md", "skills/mine/SKILL.md", "skills/mine/other.md"]
+            .iter().map(|r| read(r)).collect();
+        let want: Vec<_> = [Some("- [ ] 하나\n- [x] 둘\n"), Some("처음\n잠금 앞\n잠금 뒤\n"), Some("BBBB"), None, None, Some("새 도구"), Some("안"), None, Some("다른 글")]
+            .iter().map(|v| v.map(String::from)).collect();
+        assert_eq!(got, want);
+        assert!(!pd.join("skills/dropped").exists() && !pd.join("schedule.json.lock").exists() && !init_staging_dir(&pd).exists());
+
+        // 바뀐 것 없는 재실행 도중에 적으면 옮긴 뒤 두 폴더가 같다 → 바꾸지도 않는다. 지운 붙박이는 설치가 채운다.
+        let prev = || std::fs::metadata(pack_prev_dir(&pd)).map(|m| std::os::unix::fs::MetadataExt::ino(&m)).unwrap();
+        let kept = prev();
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| append(dir.join("round/WORKER_TODO.md"), "- [x] 셋\n"))));
+        super::install_staged(false, None, false).unwrap();
+        assert!(read("round/WORKER_TODO.md").unwrap().ends_with("- [x] 셋\n") && prev() == kept);
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::remove_file(dir.join(PACK_ALL[0].0)).unwrap())));
+        super::install_staged(false, None, false).unwrap();
+        assert!(pd.join(PACK_ALL[0].0).is_file());
+        // 폴더를 가리키는 링크는 복사가 못 하는 꼴이다 — 빈 폴더로 바꿔 놓지 않고 멈춘다.
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::os::unix::fs::symlink(dir.join("round"), dir.join("skills/link")).unwrap())));
+        let err = super::install_staged(false, None, false).unwrap_err();
+        assert!(err.contains("skills/link") && pd.join("skills/link").is_symlink() && !init_staging_dir(&pd).exists(), "{err}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 마지막으로 훑은 뒤 바꾸기까지의 틈에 옛 팩에 적힌 글 — 새 팩이 바꾼 때 그대로면 옮기고(새로 · 바뀜 · 지움은 안 옮김), 새 팩에 또 적혔거나 설치도 손댄 파일이면 덮지 않고
+    /// 곁에 `.user.prev-<시각>` 으로 남긴다. 옛 팩은 읽기만 한다. 옮기지 못한 것이 있어도 설치는 성공이다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_swap_gap_is_recovered_without_overwriting() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let head = "directives/MASTER_DIRECTIVE.md";
+        let (base, pd, _env) = txn_prestate("late-gap", &[(head, "옛 판의 지침\n"), PACK_ALL[0]], "1.0.0");
+        std::fs::create_dir_all(pd.join("round")).unwrap();
+        for rel in ["a-first.md", "round/WORKER_TODO.md", "round/both.md", "round/gone.md", "round/kept.md"] { std::fs::write(pd.join(rel), "처음\n").unwrap(); }
+        CYSR_1128_LATE.with(|f| f.set(Some(|_| CYSR_1128_LATE.with(|f| f.set(Some(|_| CYSR_1128_LATE.with(|f| f.set(Some(|dir| {
+            // 바꾸기 바로 앞(다 훑은 뒤) — 여기부터는 옛 팩에만 적힌다.
+            for rel in ["a-first.md", "round/WORKER_TODO.md", "round/both.md", "round/new.md", "directives/MASTER_DIRECTIVE.md"] { std::fs::write(dir.join(rel), "틈에 적음\n").unwrap(); }
+            for rel in ["round/gone.md", "round/kept.md", PACK_ALL[0].0] { std::fs::remove_file(dir.join(rel)).unwrap(); }
+            std::os::unix::fs::symlink(dir.join("round"), dir.join("round/link")).unwrap(); // 옮길 수 없는 꼴
+            // 첫 파일(a-first.md)을 곁에 다 쓴 뒤 · 이름을 바꾸기 앞 — 좌석이 새 팩에 적는다.
+            CYSR_1128_LATE.with(|f| f.set(Some(|new| for rel in ["a-first.md", "round/both.md"] { std::fs::write(new.join(rel), "새 팩에 적음\n").unwrap(); })));
+        })))))))));
+        super::install_staged(false, None, false).unwrap();
+        let read = |rel: &str| std::fs::read_to_string(pd.join(rel)).ok();
+        let side = |rel: &str| -> Vec<String> {
+            let p = pd.join(rel);
+            let mark = format!("{}.user.prev-", p.file_name().unwrap().to_string_lossy());
+            std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mark)).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect()
+        };
+        let (gap, new) = ("틈에 적음\n".to_string(), "새 팩에 적음\n".to_string());
+        assert_eq!((read("round/WORKER_TODO.md"), read("round/new.md"), read("round/gone.md")), (Some(gap.clone()), Some(gap.clone()), Some("처음\n".into())), "그대로면 옮긴다 · 지움은 옮기지 않는다");
+        for rel in ["a-first.md", "round/both.md"] { assert_eq!((read(rel), side(rel)), (Some(new.clone()), vec![gap.clone()]), "{rel}: 새 글을 덮지 않고 옛 글은 곁에"); }
+        assert!(read(head).unwrap().len() > 100 && side(head) == [gap.clone()], "설치가 손댄 파일은 새 판 그대로 · 글은 곁에");
+        assert!(pd.join(PACK_ALL[0].0).is_file() && read("round/kept.md").is_some() && side("round/WORKER_TODO.md").is_empty());
+        let prev = pack_prev_dir(&pd);
+        assert!(std::fs::read_to_string(prev.join("round/both.md")).unwrap() == gap && prev.join("round/link").is_symlink() && !prev.join("round/gone.md").exists(), "옛 팩은 그대로");
+        let left: Vec<_> = std::fs::read_dir(&pd).unwrap().chain(std::fs::read_dir(pd.join("round")).unwrap()).flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-gap-") || n == "link").collect();
+        assert_eq!(left, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// ★셋째(master#933f520c · 91 이 찾음) 두 설치가 겹쳐도 사용자의 글이 새 팩에서 사라지지 않는다. 다른 설치가 한 일은 그 자리의 끼어들기로 만든다.
+    /// 바꾼 뒤 = 옛 팩이 곁으로 치워짐(pack.prev 를 지우기 앞 = 남의 옛 팩이 그 이름에 · 지운 뒤 = 없음) · 지우는 도중(반쯤 빈 우리 옛 팩).
+    /// 바꾸기 앞 = 팩이 잠깐 없음(잠금 앞 · 잠금 뒤) · 다른 설치가 이미 바꿔 끼움. 종전 = 없음을 「사용자가 지움」 으로 읽어 새 팩의 글을 지웠다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_swap_overlapping_installs_keep_user_files() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const MINE: [&str; 5] = ["memory/mine.md", "round/WORKER_TODO.md", "SESSION_STATE.md", "skills/my-skill/SKILL.md", "skills/my-skill/lib/a.py"];
+        fn aside(dir: &Path) -> PathBuf { PathBuf::from(format!("{}.swap-test", dir.display())) }
+        fn keep_old_aside(dir: &Path) { std::fs::rename(pack_prev_dir(dir), aside(dir)).unwrap(); }
+        fn away_then_back(dir: &Path) {
+            std::fs::rename(dir, pack_swap_hold_dir(dir)).unwrap();
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = std::fs::rename(pack_swap_hold_dir(&dir), &dir);
+            });
+        }
+        fn other_swapped(dir: &Path) {
+            let new = dir.with_file_name("other-staging");
+            copy_dir_all(dir, &new).unwrap();
+            std::fs::write(new.join("memory/other.md"), "다른 설치가 끝난 뒤의 글").unwrap();
+            let _ = std::fs::remove_dir_all(new.join("schedule.json.lock"));
+            std::fs::rename(dir, aside(dir)).unwrap();
+            std::fs::rename(new, dir).unwrap();
+        }
+        fn other_swaps_while_we_wait(dir: &Path) {
+            std::fs::create_dir(dir.join("schedule.json.lock")).unwrap(); // 다른 설치가 쥔 잠금 — 바꾸는 순간 옛 폴더와 함께 떠난다
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(200)); other_swapped(&dir); });
+        }
+        type Hook = fn(&Path);
+        type Spot = &'static std::thread::LocalKey<std::cell::Cell<Option<Hook>>>;
+        let spots: [Spot; 3] = [&CYSR_1128_LATE, &CYSR_1128_UNLOCKED, &CYSR_1128_SWAPPED];
+        let cases: [(&str, Spot, Hook); 9] = [
+            ("바꾼 뒤 · 지우기 앞", &CYSR_1128_SWAPPED, |dir| {
+                keep_old_aside(dir);
+                std::fs::create_dir_all(pack_prev_dir(dir).join("bin")).unwrap();
+                std::fs::write(pack_prev_dir(dir).join("bin/older.py"), "그 앞 세대").unwrap();
+            }),
+            ("바꾼 뒤 · 지우는 도중", &CYSR_1128_SWAPPED, |dir| for d in ["memory", "skills"] { std::fs::remove_dir_all(pack_prev_dir(dir).join(d)).unwrap(); }),
+            ("바꾼 뒤 · 지운 뒤", &CYSR_1128_SWAPPED, keep_old_aside),
+            ("바꾸기 앞 · 잠금 앞에 잠깐 없음", &CYSR_1128_LATE, away_then_back),
+            ("바꾸기 앞 · 잠금 뒤에 잠깐 없음", &CYSR_1128_LATE, |_| CYSR_1128_LATE.with(|f| f.set(Some(away_then_back)))),
+            ("바꾸기 앞 · 첫 견줌 앞에 바꿔 끼움", &CYSR_1128_LATE, other_swapped),
+            ("바꾸기 앞 · 잠금 바로 앞에 바꿔 끼움", &CYSR_1128_UNLOCKED, other_swapped),
+            ("바꾸기 앞 · 남의 잠금을 기다리는 도중에 바꿔 끼움", &CYSR_1128_UNLOCKED, other_swaps_while_we_wait),
+            ("바꾸기 앞 · 잠금 뒤에 바꿔 끼움", &CYSR_1128_LATE, |_| CYSR_1128_LATE.with(|f| f.set(Some(other_swapped)))),
+        ];
+        let mut bad = Vec::new();
+        for (name, spot, hook) in cases {
+            let (base, pd, _env) = txn_prestate("overlap", &[("directives/MASTER_DIRECTIVE.md", "옛 판의 지침\n")], "1.0.0");
+            for rel in MINE {
+                std::fs::create_dir_all(pd.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(pd.join(rel), rel).unwrap();
+            }
+            spot.with(|f| f.set(Some(hook)));
+            let got = super::install_staged(false, None, false);
+            let used = spots.iter().filter(|s| s.with(|f| f.take()).is_some()).count() == 0;
+            let lost: Vec<_> = MINE.iter().filter(|rel| std::fs::read_to_string(pd.join(rel)).ok().as_deref() != Some(**rel)).collect();
+            let other = name.contains("끼움") && !pd.join("memory/other.md").is_file();
+            let new = std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).is_ok_and(|v| v.trim() != "1.0.0");
+            if got.is_err() || !used || !lost.is_empty() || other || !new || init_staging_dir(&pd).exists() || pd.join("schedule.json.lock").exists() {
+                bad.push(format!("{name}: {got:?} 끼어듦 {used} 사라짐 {lost:?} 다른 설치의 글 사라짐 {other} 새 판 {new}"));
+            }
+            if name.contains("잠깐") { std::thread::sleep(std::time::Duration::from_millis(350)); } // 되돌리는 스레드가 끝난 뒤 치운다
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// 두 번 다 폴더가 바뀌면(다른 설치가 끊임없이) 멈추고 팩은 그대로다 · 팩이 돌아오지 않으면 「새 집」 으로 읽지 않고 멈춘다 · 옛 팩이 남의 것이면 읽지 않고 한 줄.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1128_swap_stops_when_the_folder_keeps_changing() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn again(dir: &Path) {
+            let new = dir.with_file_name("other-staging");
+            copy_dir_all(dir, &new).unwrap();
+            let aside = pack_swap_hold_dir(dir).with_extension(format!("swap-{:?}", std::time::Instant::now()).replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', ""));
+            std::fs::rename(dir, aside).unwrap();
+            std::fs::rename(new, dir).unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(again)));
+        }
+        fn gone(dir: &Path) { std::fs::rename(dir, pack_swap_hold_dir(dir)).unwrap(); }
+        for (hook, back) in [(again as fn(&Path), false), (gone, true)] {
+            let (base, pd, _env) = txn_prestate("overlap2", &[], "1.0.0");
+            std::fs::create_dir_all(pd.join("memory")).unwrap();
+            std::fs::write(pd.join("memory/mine.md"), "내 글").unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(hook)));
+            let err = super::install_staged(false, None, false).unwrap_err();
+            CYSR_1128_LATE.with(|f| f.set(None));
+            assert!(err.contains("다른 설치가 함께") && !init_staging_dir(&pd).exists(), "{err}");
+            let at = if back { assert!(!pd.exists()); pack_swap_hold_dir(&pd) } else { pd.clone() };
+            assert!(std::fs::read_to_string(at.join("memory/mine.md")).unwrap() == "내 글" && std::fs::read_to_string(at.join(PACK_VERSION_FILE)).unwrap() == "1.0.0");
+            let _ = std::fs::remove_dir_all(base);
+        }
+        let root = std::env::temp_dir().join(format!("cys-overlap3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (new, old) = (root.join("pack"), root.join("pack.prev"));
+        for d in [&new, &old] { std::fs::create_dir_all(d).unwrap(); std::fs::write(d.join("a.md"), "글").unwrap(); }
+        assert!(pack_stamps(&root.join("none")).is_err(), "없는 폴더는 빈 목록이 아니다");
+        let (id, seen, placed, none) = (folder_id(&old).unwrap(), pack_stamps(&old).unwrap(), pack_stamps(&new).unwrap(), std::collections::BTreeSet::new());
+        std::fs::remove_file(old.join("a.md")).unwrap();
+        assert_eq!(recover_swap_gap(&new, &old, &id, &seen, &placed, &none, 1), Vec::<String>::new());
+        assert!(new.join("a.md").is_file(), "지움은 옮기지 않는다");
+        for step in ["남의 폴더", "없음"] {
+            std::fs::remove_dir_all(&old).unwrap();
+            if step == "남의 폴더" { std::fs::create_dir(&old).unwrap(); std::fs::write(old.join("a.md"), "남의 글").unwrap(); }
+            let told = recover_swap_gap(&new, &old, &id, &seen, &placed, &none, 1);
+            assert!(told.len() == 1 && told[0].contains("다른 설치가 함께") && std::fs::read_to_string(new.join("a.md")).unwrap() == "글", "{step}: {told:?}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 설치도 손댄 파일을 그 사이 사람이 고치면 처음부터 한 번 다시 → 두 쪽 다 산다. 또 바뀌면 끝없이 돌지 않고 멈추며 팩은 그대로다.
+    #[test]
+    fn cysr_1128_swap_retries_once_on_a_file_both_changed() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let head = "directives/MASTER_DIRECTIVE.md";
+        fn edit(dir: &Path) {
+            let p = dir.join("directives/MASTER_DIRECTIVE.md");
+            let old = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(p, format!("{old}내가 정한 것\n")).unwrap();
+        }
+        // 설치가 번번이 갈아 끼우는 꼴(옛 판 글 그대로)로 되풀이해 적는다 — 사람이 고친 글이 되면 설치는 손대지 않으므로 그냥 옮겨진다.
+        fn edit_again(dir: &Path) {
+            std::fs::write(dir.join("directives/MASTER_DIRECTIVE.md"), "옛 판의 지침\n").unwrap();
+            CYSR_1128_LATE.with(|f| f.set(Some(edit_again)));
+        }
+        let (base, pd, _env) = txn_prestate("late-both", &[(head, "옛 판의 지침\n")], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(edit)));
+        super::install_staged(false, None, false).unwrap();
+        assert!(std::fs::read_to_string(pd.join(head)).unwrap().contains("내가 정한 것"));
+        assert_ne!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap().trim(), "1.0.0", "새 판은 들어갔다");
+        let _ = std::fs::remove_dir_all(base);
+
+        let (base, pd, _env) = txn_prestate("late-both2", &[(head, "옛 판의 지침\n")], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(edit_again)));
+        let err = super::install_staged(false, None, false).unwrap_err();
+        CYSR_1128_LATE.with(|f| f.set(None));
+        assert!(err.contains("계속 바뀌어") && err.contains(head), "{err}");
+        assert_eq!(std::fs::read_to_string(pd.join(head)).unwrap(), "옛 판의 지침\n");
+        assert!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap() == "1.0.0" && !pack_prev_dir(&pd).exists() && !init_staging_dir(&pd).exists() && !pd.join("schedule.json.lock").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cysr_1128_a1_busy() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("busy-sched", &[("schedule.json", r#"{"jobs":[]}"#)], "1.0.0");
+        CYSR_1128_LATE.with(|f| f.set(Some(|dir| std::fs::create_dir(dir.join("schedule.json.lock")).unwrap())));
+        assert!(super::install_staged(false, None, false).is_err());
+        assert!(pd.join("schedule.json.lock").is_dir() && !pack_prev_dir(&pd).exists() && !init_staging_dir(&pd).exists());
+        // 죽은 쪽이 남긴 잠금(안에 주인 파일)은 부패 상한이 지나면 깨고 얻는다 · 산 잠금은 안 깬다.
+        let lock = pd.join("schedule.json.lock");
+        std::fs::write(lock.join("owner"), "dead").unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(lock_swap_schedule(&pd, ms(50), ms(60_000)).is_err() && lock.join("owner").exists());
+        assert!(lock_swap_schedule(&pd, ms(3_000), ms(200)).is_ok() && !lock.join("owner").exists());
+        for src in [include_str!("bin/cys.rs"), include_str!("bin/cysd/schedule.rs")] {
+            assert!(src.contains("SCHEDULE_LOCK_WAIT_MS: u64 = 3_000;") && src.contains("SCHEDULE_LOCK_STALE_SECS: u64 = 60;"), "세 자리의 상한이 갈렸다");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 신설 → written>0·임베드 반영·.prev 부재. 멱등 재설치 → written=0·pack 온전·.prev 1세대 생성.

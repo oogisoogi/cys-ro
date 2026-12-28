@@ -82,6 +82,17 @@ def _wait_bg(env, limit=15.0):
     _t.sleep(0.2)
 
 
+def _wait_sig(sig, n, limit=15.0):
+    """표식 없이(nomark) 띄운 신호가 끝날 때까지 — 심어 둔 표식은 아무도 안 치우므로 _wait_bg 는 늘 상한을 채운다(이 파일 323초 중 200초).
+    적힌 신호가 n 줄이 되면 끝."""
+    import time as _t
+    t0 = _t.monotonic()
+    while _t.monotonic() - t0 < limit:
+        if os.path.exists(sig) and len(open(sig, encoding="utf-8").read().splitlines()) >= n:
+            return
+        _t.sleep(0.05)
+
+
 class T(unittest.TestCase):
     def setUp(self):
         self.st = tempfile.mkdtemp(prefix="hf-")
@@ -467,7 +478,7 @@ class T(unittest.TestCase):
         for i in range(3):
             _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
             self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], "남의 파일 든 t 없는 잠금 %d번째 = 신호를 버렸다" % (i + 1))
-            _wait_bg(env)
+            _wait_sig(sig, i + 1)
         self.assertTrue(os.path.isfile(os.path.join(lk, ".DS_Store")), "남의 파일을 지웠다")
 
     def test_signal_lock_vanished_between_checks_retries(self):
@@ -523,7 +534,8 @@ class T(unittest.TestCase):
             got[case] = line.split(" signal=")[1].split(" ")[0] if " signal=" in line else "?"
             if case == "takeover":
                 got["takeover-marker"] = "A.9" if "A.9" in open(mk).read() else "바뀜"
-            _wait_bg(env)
+            if got[case] != "skipped(inflight)":   # 안 띄웠으면 기다릴 것이 없다
+                _wait_bg(env)
         # 시연 표(창 넓힘 · sh·dash 같음) — r7: T nomark·C nomark(신호 2개 동시) · 원안(사라짐 = 바로 바쁨): T skipped·C skipped(표식 없음·
         #   아무도 안 돌림 = 잃음) · r8(한 번 더 mkdir): T skipped·C spawned. 뮤턴트가 어느 칸으로 떨어지는지 실패 문구에 그대로 보인다.
         self.assertEqual(got, {"takeover": "skipped(inflight)", "takeover-marker": "A.9", "cleanup": "spawned"},
@@ -569,7 +581,8 @@ class T(unittest.TestCase):
                         self.assertIn("A.9", open(mk).read(), "산 표식(폭 안 미래)을 덮어썼다")
                     else:
                         self.assertTrue(os.path.isdir(lk), "산 잠금(폭 안 미래)을 지웠다")
-                _wait_bg(env)
+                if got["%s+%s" % (case, ahead)] != "skipped(inflight)":   # 안 띄웠으면 기다릴 것이 없다
+                    _wait_bg(env)
         self.assertEqual(got, {"marker+in": "skipped(inflight)", "marker+out": "spawned",
                                "lock-t+in": "skipped(inflight)", "lock-t+out": "spawned",
                                "seen+in": "skipped(inflight)", "seen+out": "spawned"},
@@ -609,6 +622,7 @@ class T(unittest.TestCase):
         env, sig = self._counsel_env()
         mk = os.path.join(self.st, "hook-signal.inflight")
         lk = mk + ".lock"
+        sent = 0
         for kind in ("dir", "fifo"):
             if kind == "fifo" and not hasattr(os, "mkfifo"):
                 continue
@@ -627,7 +641,8 @@ class T(unittest.TestCase):
                 r = _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % HOOKS, env)
                 self.assertEqual(r.returncode, 0)
                 self.assertIn(" signal=spawned(nomark) ", self.lines()[-1], "%s .seen %d번째 = 신호를 버렸다" % (kind, i + 1))
-                _wait_bg(env)
+                sent += 1
+                _wait_sig(sig, sent)
 
     def test_signal_lock_t_write_failure_returns_lock(self):
         # r10(codex REVISE): mkdir 로 잡은 뒤 t 기록이 실패하면 0(잡음)을 돌려주지 않는다 — 폴더를 돌려놓고 2(nomark).
@@ -742,7 +757,7 @@ class T(unittest.TestCase):
         with open(os.path.join(self.st, "hook-signal.inflight"), "w") as f:
             f.write("1000 old.tok\n")
         _sh('. "%s/_lib.sh"; cys_hook_fail h 124 y; exit 0' % hk, env)
-        _wait_bg(env)
+        _wait_sig(sig, 1)
         self.assertIn(" signal=spawned(nomark) ", self.lines()[-1])
         self.assertTrue(os.path.exists(sig), "재시도 ENOENT 뒤 신호가 빠졌다(손실)")
 
@@ -1119,6 +1134,45 @@ class SessionStartNoAutostart(unittest.TestCase):
     def test_clear_all_sealed(self):
         calls, tp = self.run_hook("clear")
         self.assert_sealed(calls, tp, " --source clear")
+
+
+
+class FullautoCopiedHooks(unittest.TestCase):
+    """sweep-pack A2(2026-12-24): 안내서(docs/GUIDE-fullauto-cycle-KR.md 3절)대로 fullauto 훅을 `~/.cys/local/hooks/` 에
+    복사하면 곁에 _lib.sh 가 없다. `sh` 에서 `. 없는파일 || …` 는 뒤로 넘어가지 않고 그 자리에서 끝나, 기록이 하나도 안 남고
+    까닭도 안 보였다 — 팩의 _lib.sh 로 넘어가야 하고, 그것도 없으면 한 줄 남기고 exit 0 이어야 한다."""
+
+    NAMES = ("50-state-ledger.sh", "owner-active.sh", "state-ledger-inject.sh", "state-staleness.sh")
+
+    def _run(self, with_pack):
+        out = {}
+        for name in self.NAMES:
+            with tempfile.TemporaryDirectory() as t:
+                home, sub = os.path.join(t, "h"), "PostToolUse.d" if name[0].isdigit() else "."
+                copied = os.path.join(home, ".cys", "local", "hooks", sub)
+                os.makedirs(copied)
+                shutil.copy(os.path.join(HOOKS, "fullauto", name), copied)
+                seen = os.path.join(t, "lib-loaded")
+                if with_pack:
+                    hooks = os.path.join(home, ".cys", "pack", "hooks")
+                    os.makedirs(hooks)
+                    with open(os.path.join(HOOKS, "_lib.sh"), encoding="utf-8") as f:
+                        body = f.read()
+                    with open(os.path.join(hooks, "_lib.sh"), "w", encoding="utf-8") as f:
+                        f.write(body + '\n: > "%s"\n' % seen)
+                r = subprocess.run(["sh", os.path.join(copied, name)], input="{}", capture_output=True, text=True,
+                                   env={"HOME": home, "PATH": "/usr/bin:/bin", "CYS_NO_AUTOSTART": "1"}, timeout=60)
+                out[name] = (r.returncode, os.path.exists(seen), r.stderr)
+        return out
+
+    def test_copied_hook_falls_back_to_the_pack_prelude(self):
+        got = self._run(with_pack=True)
+        self.assertEqual({n: (0, True) for n in self.NAMES}, {n: v[:2] for n, v in got.items()}, got)
+
+    def test_missing_prelude_says_one_line_and_exits_zero(self):
+        for name, (rc, _, err) in self._run(with_pack=False).items():
+            self.assertEqual(0, rc, name)
+            self.assertIn("훅 강등(%s)" % name[:-3], err)
 
 
 if __name__ == "__main__":

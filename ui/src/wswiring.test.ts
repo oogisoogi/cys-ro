@@ -1313,7 +1313,7 @@ describe("삭제 중 탭 — 입양 금지 + 진행 표시(G4)", () => {
     const fin = seg.indexOf("} finally {");
     const clear = seg.indexOf("for (const ws of members) ws.deleting = undefined;");
     expect(mem).toBeGreaterThan(0);
-    expect(set).toBeGreaterThan(mem); // 2-클릭 확인(groupDeleteArm) 통과 직후다
+    expect(set).toBeGreaterThan(mem); // 확인 창(confirmModal) 통과 직후다
     expect(tomb).toBeGreaterThan(set);
     expect(sids).toBeGreaterThan(set);
     expect(stop).toBeGreaterThan(set);

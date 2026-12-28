@@ -275,7 +275,7 @@ def out(obj):
 # ── 파일 유틸 ─────────────────────────────────────────────────────────────────
 def load_json(path, default=None):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:   # BOM 흡수 = registry()·javis_org.load_json 과 같은 판독 규칙(sweep-pack C1)
             return json.load(f)
     except FileNotFoundError:
         return default
@@ -393,6 +393,27 @@ def catalog():
     return cat
 
 
+class CatalogUnreadable(Exception):
+    """dept-catalog.json 이 있는데 읽거나 해석할 수 없다(sweep-pack C1) — 「없음」으로 접어 쓰면 부서·계정 목록이 통째로 덮인다."""
+
+
+def catalog_for_write():
+    """덮어쓰기 직전의 판독 — 파일이 없을 때만 빈 카탈로그이고, 못 읽으면 예외(쓰기 금지)."""
+    p = catalog_json()
+    try:
+        with open(p, encoding="utf-8-sig") as f:
+            cat = json.load(f)
+    except FileNotFoundError:
+        return catalog()
+    except (OSError, ValueError) as e:
+        raise CatalogUnreadable("%s: %s" % (type(e).__name__, e))
+    if not isinstance(cat, dict) or not all(isinstance(cat.get(k, {}), dict) for k in ("accounts", "departments")):
+        raise CatalogUnreadable("형식이 다름")
+    cat.setdefault("accounts", {})
+    cat.setdefault("departments", {})
+    return cat
+
+
 def tombstones():
     """T 축 = base 데몬 묘비(리바이버·spawn_org_restore 의 게이트 — 되살리기를 실제로 막는 쪽).
     phoenix 미러는 보호집합 보고용이라 읽지 않는다(두 미러가 갈라지면 데몬 쪽이 행동을 결정한다)."""
@@ -463,11 +484,23 @@ def display_of(name, e, cat=None):
     return (ce or {}).get("display") or name
 
 
+def closed_keys(reg, reqs=None):
+    """만들어졌거나 닫힌 기록이 있는데 지금 등록부에 없는 부서의 키 = 닫힌 부서(sweep-pack C4). 카탈로그 항목은 닫아도
+    남으므로 이름 중복에서 뺀다. 만들다 실패한 요청의 잔여물도 이름을 잡지 않는다(master#5193a334 · 다시 할 수 있게) —
+    만들기 프로그램이 아직 돌고 있을 때만 잡는다. 기록이 없는 항목(직접 적은 항목)은 종전대로 잡는다."""
+    live = {e.get("mission_key") for e in reg.values() if isinstance(e, dict)}
+    return {r.get("key") for r in (all_reqs() if reqs is None else reqs)
+            if r.get("key") and (r.get("state") in ("created", "reused", "closed")
+                                 or (r.get("state") == "failed" and r.get("kind") == "create"
+                                     and not (r.get("create_pid") and _pid_alive(r["create_pid"]))))} - live
+
+
 def display_taken(disp, reg=None, cat=None):
     reg = registry() if reg is None else reg
     cat = catalog() if cat is None else cat
+    gone = closed_keys(reg)
     for k, v in (cat.get("departments") or {}).items():
-        if norm_name(v.get("display")) == disp:
+        if k not in gone and norm_name(v.get("display")) == disp:
             return True
     for n, e in reg.items():
         if norm_name((e or {}).get("display_name")) == disp:
@@ -480,8 +513,9 @@ def display_taken_by_other(disp, key, reg=None, cat=None):
     (틱이 catalog_upsert 뒤 죽어 자기 항목이 이미 있는 경우를 중복으로 읽지 않는다)."""
     reg = registry() if reg is None else reg
     cat = catalog() if cat is None else cat
+    gone = closed_keys(reg)
     for k, v in (cat.get("departments") or {}).items():
-        if k != key and norm_name(v.get("display")) == disp:
+        if k != key and k not in gone and norm_name(v.get("display")) == disp:
             return True
     for n, e in reg.items():
         if (e or {}).get("mission_key") != key and norm_name((e or {}).get("display_name")) == disp:
@@ -562,20 +596,35 @@ def trust_state(cwd, cfg_dir=None):
 def resource_check():
     """javis_resource_gate check --json. 좌석 계수는 그 출력(measured.nodes · dept_seats)을 재사용한다
     (2R ⑥ — 두 번째 계수기를 만들지 않는다). --formation-size 축은 프로덕션 무발화(CYS_FORMATION_BUDGET
-    생산자 0)라 hard/soft 는 일반 축(servers·nodes·load·context)에서만 나온다."""
+    생산자 0)와 별개로 새 부서를 세울 때만 남은 메모리도 본다."""
     ov = os.environ.get("CYS_DEPT_GATE_OVERRIDE")
     if ov:
         try:
             return json.loads(ov)
         except ValueError:
             return {"verdict": "unknown"}
+    # 윈 부서 12곳이 각 5초 무응답이면 아래 자식의 60초를 다 쓴다. 부모에서 먼저 판정한다.
+    try:
+        from javis_resource_gate import new_dept_memory
+        memory = new_dept_memory()
+    except Exception:  # 팩 스큐 등 — 나머지 자원 검사는 그대로
+        memory = {"value": None, "level": "unavailable"}
+    measured = {"available_mib": memory["value"]}
+    if memory["level"] == "hard":
+        return {"verdict": "hard_block", "measured": measured, "checks": [memory], "trips": [memory]}
     gate = os.path.join(HERE, "javis_resource_gate.py")
     try:
         p = subprocess.run([sys.executable, gate, "check", "--json", "--formation-size", "3"],
+                           env=dict(os.environ, CYS_GATE_NEW_DEPT="1"),
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, **NOWIN)
-        return json.loads(p.stdout)
+        doc = json.loads(p.stdout)
+        if not doc.get("measured"):
+            doc["measured"] = measured
+        else:
+            doc["measured"].setdefault("available_mib", memory["value"])
+        return doc
     except Exception:
-        return {"verdict": "unknown"}
+        return {"verdict": "unknown", "measured": measured}
 
 
 # ── 카드 ──────────────────────────────────────────────────────────────────────
@@ -620,6 +669,7 @@ def render_create_card(r, gate, n_live):
         seats = "켜진 Claude 자리 지금 %d개 → 만들면 %d개" % (nodes, nodes + 3)
     else:
         seats = "켜진 Claude 자리는 세지 못했습니다"
+    seats += " · 남은 메모리 못 쟀음" if ((gate or {}).get("measured") or {}).get("available_mib", 0) is None else ""
     folder = r["cwd"]
     if not os.path.isdir(os.path.dirname(os.path.normpath(r["cwd"]))):
         folder += "  (이 위치는 아직 없어서 새로 만듭니다)"
@@ -1008,8 +1058,10 @@ def axes_for(r, reg, ts, name=None, probe=True):
 
 FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
-                          "다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
+                          "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
+    "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
+                          "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
     "cysd_not_found": "부서 프로그램을 찾지 못해 만들지 못했습니다. 이 프로그램을 다시 설치해야 할 수 있습니다.",
     # 옛 판(v1.1.2 이하)의 상한 실패 기록을 읽을 때만 쓴다 — 지금은 부서 수 상한이 없다.
     "cap": "그때는 부서 수 상한이 있어 만들지 못했습니다(지금은 상한이 없습니다). 다시 말씀해 주시면 만듭니다.",
@@ -1069,6 +1121,9 @@ def say_for(row, r, name, x, reg=None, cat=None):
     if row == 4:
         reason = (r or {}).get("fail_reason") or ""
         base = FAIL_SAY.get(reason.split(":")[0])
+        if reason == "resource" and r.get("create_calls") and r.get("leftover"):
+            base = ("남은 메모리가 부족했습니다. 같은 폴더에 만들려면 이 요청의 「지우기」로 "
+                    "남은 항목을 정리한 뒤 다시 말씀해 주세요.")
         # ★C3-F1: 「남은 것은 없습니다」는 디스크로 확인됐을 때만(leftover_checked) — 기록 부재는 증거가 아니다
         left = (" 남은 것: %s" % r["leftover"] if (r or {}).get("leftover") else
                 " 남은 것은 없습니다." if (r or {}).get("leftover_checked") else
@@ -1273,8 +1328,10 @@ def cmd_kickoff(a):
     os.close(fd)
     # ★--queued 는 CR 을 포함해 배달한다 — Return 을 덧붙이지 않는다(이중 제출 · cys.rs 큐 배달 주석).
     try:
+        # 1.1.24(testleak-1218 ⓑ): 「가동 중」 판정 뒤 내려간 부서를 이 보내기가 깨우지 않는다(실패 = 아래 send_failed · 표식 풀림)
         p = subprocess.run([_cys_bin(), "--socket", sock, "send", "--queued", "--to", "master", body],
-                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, **NOWIN)
+                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, CYS_NO_AUTOSTART="1"), **NOWIN)
     except subprocess.TimeoutExpired:
         atomic_write_json(kp, {"uncertain": True, "at": now()})   # 2R(codex F11): 전해졌는지 모른다 — 재발송 금지
         return _refuse("부서장에게 전해졌는지 확인하지 못했습니다. 그 부서 화면에서 첫 일이 도착했는지 봐 주세요.",
@@ -1646,7 +1703,7 @@ def _seed_account(cat_path, acct_key):
     os.makedirs(os.path.dirname(lock) or ".", exist_ok=True)
     with open(lock, "w") as lf:
         javis_org._flock(lf)
-        cat = catalog()
+        cat = catalog_for_write()
         if acct_key not in cat["accounts"]:
             cat["accounts"][acct_key] = base_account_dir()
             atomic_write_json(cat_path, cat)
@@ -1666,7 +1723,7 @@ def _generated_untouched(path):
     return bool(sep and m and sha256_text(rest) == m.group(1))
 
 
-def _write_claude_md(r):
+def _write_claude_md(r, check_only=False):
     # ★codex 1R F15: 확인 뒤 안내문 파일이 사라지거나 해독 불가로 바뀐 것도 「바뀌었다」다(틱 전체 사망 금지).
     try:
         with open(os.path.join(req_dir(r["id"]), "claude_md.txt"), encoding="utf-8", newline="") as f:
@@ -1687,6 +1744,8 @@ def _write_claude_md(r):
         except (OSError, UnicodeDecodeError):
             same = False
         return None if same else "claude_md_conflict"      # 사용자 파일 보존이 우선
+    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 아무것도 쓰지 않는다
+        return None
     # 새로 놓기 = no-clobber: 임시 파일을 link 로 붙인다(그 사이 사람이 만든 파일이 있으면 실패 → 충돌).
     d = os.path.dirname(dest)
     os.makedirs(d, exist_ok=True)
@@ -1724,7 +1783,7 @@ def _probe_leftover(r):
     try:
         left, key = [], r.get("key")
         if key and not _absent(catalog_json()):
-            with open(catalog_json(), encoding="utf-8") as f:
+            with open(catalog_json(), encoding="utf-8-sig") as f:
                 deps = json.load(f).get("departments")
             if not isinstance(deps, dict):
                 raise ValueError("catalog departments")
@@ -1831,7 +1890,15 @@ def _create_step(r, st, reqs):
         return
     if not reentry:
         # 효과 함수 순서: catalog_upsert → write_mission → ensure_dirs → CLAUDE.md → create → backfill
-        seeded = _seed_account(catalog_json(), r["account"])
+        err = _write_claude_md(r, check_only=True)       # 안내 파일 충돌이면 등록·맡은 일 파일을 남기지 않고 멈춘다
+        if err:
+            _fail(r, err)
+            return
+        try:
+            seeded = _seed_account(catalog_json(), r["account"])
+        except CatalogUnreadable:
+            _fail(r, "catalog_unreadable")
+            return
         if seeded:
             r["account_seeded"] = r["account"]           # A-7: 시드 사실을 요청 기록에 남긴다
         javis_org.catalog_upsert(catalog_json(), {"key": r["key"], "display": r["display"],
@@ -1883,6 +1950,8 @@ def _create_step(r, st, reqs):
     name = lines[-1] if lines else ""
     if p.returncode == 0 and re.match(r"^dept-\d+$", name):
         _finish_create(r, name, r["pre_reg"])
+    elif p.returncode == 8:  # create 의 새 예약 뒤 메모리 검사(new_dept_memory_gate)
+        _fail(r, "resource")
     elif p.returncode == LOCK_BUSY_RC and (r.get("lock_busy") or 0) + 1 < MAX_LOCK_BUSY:
         # Fable 1.1.3 [B]: 윈 예약 잠금을 못 잡아 cys-dept 가 아무것도 예약하지 않고 11 로 끝났다 — 이번 호출은
         #   없던 일로 되돌리고(호출 수·간격 미소모) 다음 틱에 다시 부른다. 연속 MAX_LOCK_BUSY 회면 실패로 알린다.
@@ -2037,8 +2106,21 @@ def promote_state_path():
     return os.path.join(root_dir(), "promote-cooldown.json")
 
 
+class PromoteStateUnreadable(Exception):
+    """promote-cooldown.json 이 있는데 지금 못 읽음(1124 readerr) — 「없음」 으로 접으면 사용자의
+    「2주 동안 묻지 마」(declined_until)와 하루 1회 상한(last_ask_day)이 빈 상태로 덮인다."""
+
+
 def _promote_state():
-    st = load_json(promote_state_path(), None)
+    try:
+        with open(promote_state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = None
+    except ValueError:
+        st = None                                           # 깨진 JSON = 종전 그대로 새 상태
+    except OSError as e:
+        raise PromoteStateUnreadable(type(e).__name__)
     if not isinstance(st, dict) or st.get("v") != 1 or not isinstance(st.get("teams"), dict):
         st = {"v": 1, "teams": {}, "last_ask_day": None}
     return st
@@ -2112,7 +2194,13 @@ def cmd_promote_check(a):
     if not team:
         return _refuse("팀 이름이 필요합니다(--team).", code=2, reason="no_team")
     now = time.time()
-    res, new = promote_judge(team, _team_stats(a.stats_file), _promote_state(), now)
+    try:
+        st = _promote_state()
+    except PromoteStateUnreadable as e:
+        # 쉼·하루 1회 기록을 못 읽음 = 묻지 않는 쪽(안전 쪽) · 아무것도 쓰지 않음
+        out({"team": team, "ask": False, "reason": "state_unreadable", "error": str(e)})
+        return 0
+    res, new = promote_judge(team, _team_stats(a.stats_file), st, now)
     try:
         atomic_write_json(promote_state_path(), new)
     except OSError as e:
@@ -2137,7 +2225,11 @@ def cmd_promote_decline(a):
     if not team:
         return _refuse("팀 이름이 필요합니다(--team).", code=2, reason="no_team")
     now = time.time()
-    st = _promote_state()
+    try:
+        st = _promote_state()
+    except PromoteStateUnreadable as e:
+        return _refuse("지금 기록 파일을 읽을 수 없어 「다시 묻지 않기」를 저장하지 못했어요. 잠시 뒤 다시 저장할게요.",
+                       code=1, reason="state_unreadable", error=str(e))
     tst = dict(st["teams"].get(team) or {})
     tst["declined_until"] = now + PROMOTE_COOLDOWN_SECS
     st["teams"][team] = tst

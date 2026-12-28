@@ -1,0 +1,14 @@
+
+────────────────────────────────────────────
+ Trust this folder?
+
+ │ /work/demo-with-a-long-folder-name-that-w
+ │ raps/here
+
+ Files here can run code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel

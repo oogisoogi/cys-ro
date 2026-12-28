@@ -34,7 +34,34 @@ fi
 IN=$(cat)
 _T0=$(date +%s 2>/dev/null)
 if [ -n "$IN" ] && command -v cys >/dev/null 2>&1; then
-  printf '%s' "$IN" | cys usage-event-stdin >/dev/null 2>&1
+  if [ -n "${BASH_VERSION:-}" ] && command -v cygpath >/dev/null 2>&1; then
+    # ★1.1.24(TICKET=cysr-1124-exec-hold-1217) 윈(Git Bash): cys 를 뒤로 보내고 길어야 2초 기다린다. 백신이 cys.exe 를 붙잡으면
+    #   이 줄이 끝나지 않아 도구 호출 앞·뒤마다 Claude Code 기본 시한(600초)까지 섰다. 넘으면 훅만 먼저 돌아가고 cys 는 뒤에 남아
+    #   풀릴 때 입력 전문을 받는다(관측이라 순서가 늦어도 된다). 끝나면 echo 가 곧바로 깨운다 — 평소 더 기다리지 않는다.
+    #   뒤로 보낸 쪽은 훅의 stdout·stderr 를 쥐지 않는다(쥐면 훅이 끝나도 Claude Code 가 기다린다).
+    # ★1.1.24 스스로 쉬기(master#fa13b858 · VERIFY C-2 의 1번): 2초를 넘기면 이 PC 의 쉼 표지에 「지금+300초」 를 남기고 그때까지 cys 를
+    #   안 부른다 — 붙잡힌 동안 AI 가 계속 일하며 도구마다 cys 를 새로 띄워 창이 쌓였다(모형 17 → 878). 좌석 여럿이 한 표지를 본다 ·
+    #   상태줄도 같은 표지를 보고 쓴다. 만료가 300초보다 멀면(시계 되돌림) 무시 · 표지를 못 쓰면 종전대로(매번 2초) · 정상 때 비용 = 파일 읽기 하나.
+    _rf="${CYS_STATE_DIR:-$HOME/.cys/state}/hook-cys-rest"; _n=$(date +%s 2>/dev/null); _e=
+    [ -r "$_rf" ] && read -r _e _o < "$_rf" 2>/dev/null
+    case "$_e$_n" in *[!0-9]*) _e= ;; esac
+    # 만료가 300초보다 먼 표지(시계 되돌림 · 옛 꼴)는 무시하고 걷는다 — 시계가 따라오면 붙잡힘 없이 쉬게 되므로(codex R3).
+    [ -n "$_e" ] && [ -n "$_n" ] && [ "$_e" -gt $((_n + 302)) ] && { rm -f "$_rf"; _e=; } 2>/dev/null
+    # 내 쉼만 걷기(주인 = 이 훅) · 늦은 완료(1초+)면 1초 뒤 한 번 더 — 시한 쪽이 표지를 다 쓰기 전에 끝난 경합을 걷는다(codex R3 · 뒤로 보낸 쪽이라 지연 0).
+    _own_rm() { [ -r "$_rf" ] && read -r _x _o < "$_rf" && [ "$_o" = "$$" ] && rm -f "$_rf"; }
+    if [ -n "$_e" ] && [ -n "$_n" ] && [ "$_n" -lt "$_e" ] && [ "$_e" -le $((_n + 300)) ]; then
+      : # 쉬는 중 — 이번 도구 기록은 남기지 않는다(사용량 통계·실시간 알림용 · 배달·승인에는 안 쓴다)
+    else
+      # cys 가 끝나면(늦게라도) 쉼 표지를 지운다 — 쉼 = 「cys 가 실제로 붙잡혀 있는 동안」(정상 PC 의 한 번 느린 실행으로 5분을 쉬지 않게 ·
+      #   풀리면 바로 다시 부른다 · codex R1 2번). CYS_HOOK_AT = 부른 시각 — 30초 넘게 늦게 깨어난 cys 는 보내지 않는다(옛 기록이 새 기록과 엇갈리지 않게).
+      #   끝 표지(echo)를 받을 이가 떠났으면 SIGPIPE 를 무시해 지우기까지 간다.
+      { ( _s0=$SECONDS; printf '%s' "$IN" | CYS_HOOK_AT=$_n cys usage-event-stdin >/dev/null; trap '' PIPE; echo; _own_rm; [ $((SECONDS - _s0)) -ge 1 ] && { sleep 1; _own_rm; } ) </dev/null 2>/dev/null & } |
+        { IFS= read -t 2 -r _ || { [ -n "$_n" ] && { mkdir -p "${_rf%/*}" && printf '%s %s\n' "$((_n + 300))" "$$" > "$_rf"; } 2>/dev/null; }; }
+      # 위 read 는 echo(끝 표지) 한 줄을 받으면 성공 — 못 받으면 2초가 지난 것이다(bash 3.2 는 시한과 끝을 종료 값으로 못 가른다).
+    fi
+  else
+    printf '%s' "$IN" | cys usage-event-stdin >/dev/null 2>&1
+  fi
 fi
 # ── 사용자 로컬 훅 오버레이(~/.cys/local/hooks/<이벤트>.d/*.sh) — 업데이트 불가침 확장점 ──
 # 팩 파일을 직접 고치지 않고 훅을 확장하는 공식 채널. OBSERVABILITY 클래스를 상속한다:

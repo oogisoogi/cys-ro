@@ -11,6 +11,9 @@
   F  --fix       미탑재 cwd 에 enabledMcpServers 를 메우고 재독 검증 뒤 0 · 기존 항목·다른 키·파일 권한 보존
                  · 임시 파일을 남기지 않는다 · 이미 탑재된 레인은 쓰지 않는다 · Claude 가 아닌 좌석 cwd 는 쓰지 않는다
   U2 판정불가    .claude.json 판독 실패 = 2(--fix 여도 쓰지 않는다) · `cys list` 실패 = 2 · PATH 에 cys 없음 = 2
+  W  깨우지 않음 (1.1.24 · TICKET=cysr-1124-testleak-1218 3번) 꺼진 부서 데몬을 묻는 `cys list` 는 CYS_NO_AUTOSTART=1 로
+                 부른다 — 읽기만 하는 감사가 닫은 부서를 깨워 좌석을 되살리면 안 된다(12-17 dept-1 실사고). 판정은 그대로 2.
+                 · 모르는 인자(예: --self-test)는 아무것도 재지 않고 64 · -h/--help = 0 · 둘 다 `cys` 를 부르지 않는다.
   C  호출 범위   도구가 띄우는 외부 명령은 `cys list` 하나뿐이다(스텁 호출 기록으로 잰다 — 프로세스 제어·
                  mcp__computer-use 호출 없음)
   D1 base lane   Run from a dept-like env (the caller's socket variable names the dept daemon - CYS_SOCKET, or only a
@@ -231,7 +234,10 @@ def producer():
 
 def stub_script(socket_keys):
     """Stub cys: logs `<resolved socket or base>|<argv>` and prints the rows the rig wrote for that socket. It resolves
-    the socket the way src/lib.rs env_compat does - the first NON-EMPTY of the derived names."""
+    the socket the way src/lib.rs env_compat does - the first NON-EMPTY of the derived names.
+    A socket marked `.down` = no daemon: like src/bin/cys.rs connect() the stub then auto-starts one (here: one line in
+    $RIG_DIR/autostart.log) unless CYS_NO_AUTOSTART (env_compat order) is "1", and fails the call
+    (the opt-out rule is pinned to the producer in P0)."""
     names = " ".join(socket_keys)
     return r"""#!/bin/sh
 key=""
@@ -242,6 +248,15 @@ done
 printf '%%s|%%s\n' "${key:-base}" "$*" >> "$RIG_LOG"
 [ -n "$key" ] || key="$RIG_DIR/base"
 [ "$1" = "list" ] || exit 64
+if [ -e "$key.down" ]; then
+  nas=""
+  for k in CYS_NO_AUTOSTART JAVIS_NO_AUTOSTART AITERM_NO_AUTOSTART; do
+    eval "v=\${$k:-}"
+    if [ -n "$v" ]; then nas="$v"; break; fi
+  done
+  [ "$nas" = "1" ] || printf '%%s\n' "$key" >> "$RIG_DIR/autostart.log"
+  exit 1
+fi
 [ -e "$key.fail" ] && exit 1
 [ -f "$key.list" ] && cat "$key.list"
 exit 0
@@ -333,6 +348,17 @@ class Rig(unittest.TestCase):
         with open(key + ".list", "w", encoding="utf-8") as fh:
             for sid, role, agent, cwd in rows:
                 fh.write(self.row(sid, role, agent, cwd) + "\n")
+
+    def down(self, lane):
+        key = os.path.join(self.rigdir, "base") if lane == "base" else self.dept_sock
+        open(key + ".down", "w").close()
+
+    def woken(self):
+        p = os.path.join(self.rigdir, "autostart.log")
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as fh:
+            return [ln.rstrip("\n") for ln in fh if ln.strip()]
 
     def fail_list(self, lane):
         key = os.path.join(self.rigdir, "base") if lane == "base" else self.dept_sock
@@ -473,6 +499,49 @@ class U2Unreadable(Rig):
         self.rc(2, self.run_tool(path=nobin), "cys 부재")
 
 
+class WNoWake(Rig):
+    """W: 읽기만 하는 감사가 꺼진 부서 데몬을 깨우지 않는다 · 모르는 인자는 감사로 떨어지지 않는다."""
+
+    def test_down_dept_is_not_woken_and_stays_2(self):
+        self.down("dept")
+        r = self.run_tool()
+        self.assertEqual(self.woken(), [], "감사가 꺼진 부서 데몬을 깨웠다(CYS_NO_AUTOSTART=1 없이 cys list)")
+        self.rc(2, r, "꺼진 부서 = 판정불가 그대로(느슨하게 하지 않음)")
+        self.assertIn("%s|list" % self.dept_sock, self.calls())
+
+    def test_down_dept_with_fix_is_not_woken(self):
+        self.down("dept")
+        r = self.run_tool("--fix")
+        self.assertEqual(self.woken(), [], "--fix 감사가 꺼진 부서 데몬을 깨웠다")
+        self.rc(2, r, "꺼진 부서 + --fix")
+
+    def test_caller_autostart_values_do_not_reopen_the_wake(self):
+        """부른 쪽 env 에 켬이 아닌 값(0 · 빈 값 · 옛 이름)이 있어도 부서 줄은 깨우지 않는다."""
+        self.down("dept")
+        for extra in ({"CYS_NO_AUTOSTART": "0"}, {"CYS_NO_AUTOSTART": ""}, {"JAVIS_NO_AUTOSTART": "0"}):
+            with self.subTest(env=extra):
+                self.run_tool(extra=extra)
+                self.assertEqual(self.woken(), [], "부른 쪽 %r 로 깨웠다" % extra)
+
+    def test_unknown_argument_is_refused_and_measures_nothing(self):
+        self.seats("dept", [(9, "worker", "claude", "/w/d7")])
+        for arg in ("--self-test", "--fx", "self-test"):
+            with self.subTest(arg=arg):
+                r = self.run_tool(arg)
+                self.rc(64, r, "모르는 인자 %s" % arg)
+                self.assertIn(arg, r.stderr)
+                self.assertNotIn("[판정]", r.stdout, "모르는 인자인데 감사가 돌았다")
+        self.assertEqual(self.calls(), [], "모르는 인자인데 cys 를 불렀다")
+
+    def test_help_is_0_and_measures_nothing(self):
+        for arg in ("-h", "--help"):
+            with self.subTest(arg=arg):
+                r = self.run_tool(arg)
+                self.rc(0, r, arg)
+                self.assertIn("--fix", r.stdout)
+        self.assertEqual(self.calls(), [])
+
+
 class CCalls(Rig):
     def test_only_cys_list_is_spawned(self):
         self.seats("base", [(1, "worker", "claude", "/w/base")])
@@ -539,6 +608,14 @@ class P0ProducerCoupling(unittest.TestCase):
         self.assertIsNotNone(tool, "javis_computer_use.SOCKET_ENV_KEYS missing")
         self.assertEqual(tool, role, "tool tuple != javis_role.SOCKET_ENV_KEYS")
         self.assertEqual(list(tool), prod["socket_keys"], "tool tuple != src/lib.rs env_compat order")
+
+    def test_stub_autostart_opt_out_matches_the_producer(self):
+        """W 의 스텁 규칙(env_compat 순서 · "1" 일 때만 끔)이 src/bin/cys.rs connect() · src/lib.rs 와 같은지."""
+        cys_rs, lib_rs = _read(CYS_RS), _read(LIB_RS)
+        self.assertRegex(cys_rs, r'cys::env_compat\("CYS_NO_AUTOSTART"\)\s*\.map\(\|v\| v == "1"\)',
+                         "src/bin/cys.rs: autostart opt-out rule moved — the W stub no longer mirrors it")
+        self.assertIn('pub const ENV_NO_AUTOSTART: &str = "CYS_NO_AUTOSTART";', lib_rs)
+        self.assertIn('pub const NO_AUTOSTART_ON: &str = "1";', lib_rs)
 
     def test_derived_rows_parse_as_the_tool_expects(self):
         prod = producer()

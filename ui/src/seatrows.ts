@@ -13,7 +13,7 @@
 import type { ActivityRecord, DotView } from "./roleactivity";
 import { pickCtx, type CtxSource } from "./ctxpick";
 import { agoText } from "./views/judge/rail"; // (cysr-1119-s7 BA5) 대화 화면 카드와 같은 경과 말(함수 공유 · 호출 시점에만 쓰므로 서로 가져오기 안전)
-import { LIMIT_LOGIN_BANDS, resetClock, usageLimit } from "./views/judge/revive";
+import { LIMIT_LOGIN_BANDS, resetClock, seatLimit } from "./views/judge/revive";
 import { parseApprovalBody } from "./views/judge/confirms"; // (1122 E#3) 승인 본문 → 명령 원문(대화 화면 승인 띠와 같은 쪼개기)
 import { redactThenClip } from "./redact";
 
@@ -73,7 +73,7 @@ export interface SeatInput {
   label?: string | null;
   /** (cysr-1119-s7 BA5) 이 상태가 된 지(초) — stateAgeSecs · 모르면 null. */
   ageSecs?: number | null;
-  /** (BA1) 멈춘 까닭 — 한도(좌석 행 usage · judge usageLimit) · 로그인(그 좌석 로그인 룰 사건 300초 안 · main.ts 가 넘김). */
+  /** (BA1) 멈춘 까닭 — 한도(좌석 행 usage · judge seatLimit) · 로그인(그 좌석 로그인 룰 사건 300초 안 · main.ts 가 넘김). */
   stall?: { limit: string | null; login: boolean };
   /** (TICKET=cysr-1122-ui-board-1202 E#3) 승인 창이 묻는 것(approvalAsks 값 · 가림 끝) — 막힘 좌석 툴팁에만 쓴다. */
   ask?: string | null;
@@ -339,12 +339,13 @@ export function seatInputOf(
   approvalPending: boolean,
   loginRecent = false,
   ask: string | null = null,
+  accounts: readonly unknown[] = [],
 ): SeatInput {
   const ctx = pickCtx({ exited: s?.exited, agent_alive: s?.agent_alive, usage: s?.usage });
   // (BA1) 한도 = 이 행 usage 의 데몬 시각(rate_observed_at + rate_age_secs)으로 판정 — 화면 시계·새 조회 0
   const u = s?.usage;
   const dnow = typeof u?.rate_observed_at === "number" && typeof u?.rate_age_secs === "number" ? (u.rate_observed_at + u.rate_age_secs) * 1000 : NaN;
-  const lim = LIMIT_LOGIN_BANDS && Number.isFinite(dnow) ? usageLimit(u, dnow) : null;
+  const lim = LIMIT_LOGIN_BANDS && Number.isFinite(dnow) ? seatLimit(s, accounts, dnow) : null;
   const limit = lim?.state === "limited" ? (lim.resetsAt === null ? "한도" : `한도 · ${resetClock(lim.resetsAt, dnow)}`) : null;
   return {
     sid,

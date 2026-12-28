@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""cx-cysr-mission-1224 — 임시 레인·태스크 대장만 쓰는 CLI 회귀 시험."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+BIN = Path(__file__).resolve().parents[1]
+
+
+class IsolatedCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(os.environ, HOME=tmp.name, USERPROFILE=tmp.name, JAVIS_ROOT=tmp.name,
+                        CYS_STATE_DIR=tmp.name, CYS_PACK_DIR=str(BIN.parent), CYS_SURFACE_ID="7",
+                        CYS_NO_AUTOSTART="1", JAVIS_VERIFY_GATE="off", PYTHONIOENCODING="utf-8")
+        for key in ("CYS_MISSION", "CYS_SOCK", "CYS_TASK_GUARD_CLAIM", "JAVIS_TASK_LIVENESS"):
+            self.env.pop(key, None)
+
+    def cli(self, *args, payload=None, **env):
+        return subprocess.run([sys.executable, str(BIN / self.script), *args],
+                              input=json.dumps(payload), capture_output=True, encoding="utf-8",
+                              cwd=self.root, env=dict(self.env, **env), timeout=15)
+
+
+class Mission(IsolatedCase):
+    script = "javis_mission.py"
+    prompt = "배포 점검을 끝내라."
+
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.cli("path").stdout.strip())
+        paths = json.loads(self.cli("delivery-path", "--json").stdout)
+        self.epoch = Path(paths["epoch_path"])
+        delivery = Path(paths["path"])
+        for p in (self.path, self.epoch, delivery):
+            self.assertEqual(p.parent.resolve(), self.root.resolve())
+        self.epoch.write_text('{"daemon_epoch":1000}', encoding="utf-8")
+        delivery.write_text('{"v":1,"sha256":"boot","ts_epoch":1000}\n', encoding="utf-8")
+
+    def triage(self, prompt, session=" CONV-A ", **changes):
+        rec = dict(schema=1, mission=self.prompt, source="prompt", reason="test", surface="7",
+                   ts="test", ts_epoch=time.time(), boot_epoch=1000, ledger_status="ok",
+                   anomalies=[], prompt_chars=len(prompt), conversation="conv-a", role="master")
+        rec.update(changes)
+        self.path.write_text(json.dumps(rec), encoding="utf-8")
+        r = self.cli("hook-triage", payload=dict(prompt=prompt, session_id=session))
+        self.assertIn("record: rc=0", r.stdout, r.stderr)
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_same_hook(self):
+        for prefix, source in (("", "prompt"), ("너는 마스터이다. ", "declaration_residual")):
+            with self.subTest(source=source):
+                rec = self.triage(prefix + self.prompt, source=source)
+                self.assertEqual(rec["mission"], self.prompt)
+                self.assertEqual((rec.get("conversation"), rec.get("role")), ("conv-a", "master"))
+
+    def test_no_transfer(self):
+        for changes in (dict(surface="8"), dict(surface=""), dict(mission="다른 임무"),
+                        dict(boot_epoch=999), dict(source="manual"), dict(session="conv-b"),
+                        dict(session=None), dict(role=None), dict(conversation=None),
+                        dict(ts_epoch=time.time() - 60), dict(ts_epoch="bad"),
+                        dict(ts_epoch=time.time() + 60), dict(prompt_chars=1),
+                        dict(carry_hold={"at": 1, "prompt_sha12": "held"})):
+            with self.subTest(changes=changes):
+                rec = self.triage(self.prompt, **changes)
+                self.assertEqual(rec["mission"], self.prompt)
+                self.assertFalse({"conversation", "role"} & rec.keys())
+
+    def test_greeting_keeps_mission(self):
+        for text in ("감사합니다.", "안녕하세요!", "...", "네?"):
+            with self.subTest(text=text):
+                rec = self.triage(text)
+                self.assertEqual(rec["mission"], self.prompt)
+                self.assertEqual(rec.get("conversation"), "conv-a")
+
+    def test_truncated_mission(self):
+        prefix = "가" * 400
+        # 물려받는 것은 같은 대화의 번호와 역할뿐이라 잘린 뒷부분과 무관하다 · 바쁜 컴퓨터의 9초 지연도 같은 훅이다
+        for ts in (time.time(), time.time() - 9):
+            rec = self.triage(prefix + "나", mission=prefix, ts_epoch=ts)
+            self.assertEqual(rec["mission"], prefix)
+            self.assertEqual((rec.get("conversation"), rec.get("role")), ("conv-a", "master"))
+
+
+class Checkout(IsolatedCase):
+    script = "javis_task.py"
+
+    def setUp(self):
+        super().setUp()
+        r = self.cli("create", "점검", "--id", "T1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.tasks = self.root / "_round" / "tasks"
+        self.task = self.tasks / "T1.json"
+        self.owner = self.tasks / "T1.lock" / "owner.json"
+
+    def checkout(self, who, *args, **env):
+        return self.cli("checkout", "T1", "--owner", who, *args, **env)
+
+    def test_short_lived_parent(self):
+        # 셸처럼 checkout 을 기다렸다가 바로 끝나는 부모. 다음 호출 때 이미 종료·회수됐다.
+        r = subprocess.run([sys.executable, "-c",
+                            "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]))",
+                            sys.executable, str(BIN / self.script), "checkout", "T1", "--owner", "w1"],
+                           cwd=self.root, env=self.env, capture_output=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = self.task.read_bytes(), self.owner.read_bytes()
+        other = self.checkout("w2")
+        self.assertEqual(other.returncode, 9, other.stderr)
+        self.assertIn("409", other.stderr)
+        self.assertIn("release T1 --owner", other.stderr)
+        self.assertIn("--force --force-reason", other.stderr)
+        self.assertEqual(before, (self.task.read_bytes(), self.owner.read_bytes()))
+        self.assertEqual(self.checkout("w1").returncode, 0)
+        self.assertFalse((self.tasks / ".guard-claim.7").exists())
+        self.assertEqual(self.cli("release", "T1", "--owner", "master", "--force",
+                                  "--force-reason", "좌석 종료 확인").returncode, 0)
+        self.assertEqual(self.checkout("w2").returncode, 0)
+        self.assertEqual(json.loads(self.task.read_bytes())["force_history"][0]["by"], "master")
+
+    def test_simultaneous_checkout(self):
+        barrier = threading.Barrier(2)
+
+        def take(who):
+            barrier.wait(timeout=5)
+            return self.checkout(who, JAVIS_TASK_LIVENESS="dead")
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(take, ("w1", "w2")))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 9], results)
+        winner = next(json.loads(r.stdout)["owner"] for r in results if not r.returncode)
+        self.assertEqual(json.loads(self.task.read_bytes())["owner"], winner)
+        self.assertEqual(json.loads(self.owner.read_bytes())["owner_id"], winner)
+
+    def test_legacy_or_missing_owner(self):
+        self.assertEqual(self.checkout("w1").returncode, 0)
+        before = self.task.read_bytes()
+        for raw in ('{"owner_id":"w1","pid":123}', '{', '{"owner_id":"w2","pid":123}'):
+            with self.subTest(raw=raw):
+                self.task.write_bytes(before)
+                self.owner.write_text(raw, encoding="utf-8")
+                os.utime(self.owner.parent, (1, 1))
+                r = self.checkout("w2", JAVIS_TASK_LIVENESS="dead")
+                self.assertEqual(r.returncode, 9, r.stderr)
+                self.assertEqual(json.loads(self.task.read_bytes())["owner"], "w1")
+
+    def test_missing_lock_module(self):
+        # 구팩에 생존 판독 모듈이 없으면 명시 pid 여도 추측하지 않는다.
+        self.script = self.root / "javis_task.py"
+        self.script.write_bytes((BIN / "javis_task.py").read_bytes())
+        self.env["PYTHONPATH"] = ""
+        self.assertEqual(self.checkout("w1", "--pid", "2147483647").returncode, 0)
+        self.assertEqual(self.checkout("w2").returncode, 9)
+
+    def test_explicit_pid(self):
+        self.assertEqual(self.checkout("w1", "--pid", "123").returncode, 0)
+        self.assertEqual(self.checkout("w2", JAVIS_TASK_LIVENESS="alive").returncode, 9)
+        r = self.checkout("w2", JAVIS_TASK_LIVENESS="dead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["checkout"], "adopted")
+
+
+if __name__ == "__main__":
+    unittest.main()

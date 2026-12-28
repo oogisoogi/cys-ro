@@ -31,10 +31,20 @@ pub struct Hooks<'a> {
 /// `<상태>/config.json` — `{auto: bool, channel: "stable"|"next"}` · 부재 = 기본(auto ON · 📌5 · stable).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "read_auto")]
     pub auto: bool,
     #[serde(default = "default_channel")]
     pub channel: String,
+}
+
+// 끄려는 뜻이 분명한 표기만 더 받는다. 나머지 형식 오류는 종전대로 N9 판정 불가다.
+fn read_auto<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Bool(on) => Ok(on),
+        Value::String(s) if matches!(s.as_str(), "off" | "false") => Ok(false),
+        Value::Number(n) if n.as_u64() == Some(0) => Ok(false),
+        _ => Err(serde::de::Error::custom("auto 값은 true 또는 false로 적어 주세요.")),
+    }
 }
 
 fn default_true() -> bool {
@@ -52,8 +62,8 @@ impl Default for Config {
 
 /// 부재 = Ok(기본) · 손상 = Err(→ N9 판정 불가).
 pub fn read_config(dir: &Path) -> Result<Config, String> {
-    match std::fs::read(dir.join("config.json")) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("config.json 손상: {e}")),
+    match std::fs::read_to_string(dir.join("config.json")) {
+        Ok(s) => serde_json::from_str(crate::strip_utf8_bom(&s)).map_err(|e| format!("config.json 손상: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(e.to_string()),
     }
@@ -680,6 +690,31 @@ mod tests {
         assert_eq!(parse_hid_idle_secs("    | |   \"HIDIdleTime\" = 125000000000\n"), Some(125));
         assert_eq!(parse_hid_idle_secs("    | | |   \"HIDIdleTime\" = 13552831732708\n"), Some(13552));
         assert_eq!(parse_hid_idle_secs("nothing"), None);
+    }
+
+    #[test]
+    fn cx_cysr_fix_p2_auto_off_forms_and_bom() {
+        let d = tmp("cx-cysr-fix-p2-1225");
+        assert_eq!(read_config(&d).unwrap(), Config::default());
+        for prefix in ["", "\u{feff}"] {
+            for value in ["false", r#""off""#, r#""false""#, "0"] {
+                let body = format!(r#"{prefix}{{"auto":{value},"channel":"next","n4_relax":true}}"#);
+                std::fs::write(d.join("config.json"), &body).unwrap();
+                let cfg = read_config(&d).unwrap_or_default();
+                assert!(!cfg.auto, "{body:?}");
+                assert_eq!(cfg.channel, "next");
+                assert_eq!(relax_flag(&d), prefix.is_empty());
+            }
+            for body in ["{}", r#"{"auto":true}"#] {
+                std::fs::write(d.join("config.json"), format!("{prefix}{body}")).unwrap();
+                assert_eq!(read_config(&d).unwrap(), Config::default());
+            }
+        }
+        for body in ["{", r#"{"auto":"maybe"}"#, r#"{"auto":1}"#, r#"{"auto":null}"#, r#"{"auto":false,"auto":true}"#] {
+            std::fs::write(d.join("config.json"), body).unwrap();
+            assert!(read_config(&d).is_err(), "{body}");
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

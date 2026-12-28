@@ -1416,6 +1416,8 @@ struct TailState {
     /// 증명됐는가 — 증명된 파일만 이어 띄우기 핀을 쓴다(같은 경로로 다시 붙는 `existing()` 갈래에도 증명이 남는다).
     pin_proof: bool,
     last_discovery: f64,
+    /// 증명([`Self::pin_proof`]) 없이 붙은 codex 좌석을 다시 찾아본 횟수 — 간격을 늘리는 데만 쓴다([`proof_retry_due`]).
+    proof_tries: u32,
     /// statusline이 준 서버 진실 컨텍스트 창 — statusline이 끊긴 뒤 트랜스크립트 폴백의
     /// 200k 하드코딩 추정(1M 세션 5배 과대→임계 조기오발)을 교정한다(전수조사 B-5).
     server_ctx_window: Option<u64>,
@@ -1462,6 +1464,7 @@ impl TailState {
             heuristic,
             pin_proof: false,
             last_discovery: now,
+            proof_tries: 0,
             server_ctx_window: None,
             implied_ctx_window: None,
             codex_model: None,
@@ -1566,13 +1569,20 @@ fn collect_for(
 
     // ── 세션 파일 결정 (등록 > lsof > 휴리스틱) ──
     // (경로, 휴리스틱, fd 증명) — ★N3: fd 증명 = codex 에이전트가 연 rollout(lsof). 등록은 휴리스틱이 아니라 핀 문에서 따로 통과한다.
+    let (mut searched, mut seeking) = (false, false); // 이번 틱에 정말 찾아봤는가 · 증명을 기다리는 좌석인가
     let desired: Option<(PathBuf, bool, bool)> = if let Some(reg) = registered {
         Some((PathBuf::from(reg), false, false))
     } else {
+        // 대화 번호를 아직 모르는 codex 좌석(Windows 는 증명할 길 = lsof 가 없다).
+        let unpinned = !cfg!(windows) && agent == "codex" && s.agent_session_id.lock().unwrap().is_none();
+        seeking = unpinned && tails.get(&s.id).is_some_and(|t| !t.pin_proof);
         let need_discovery = match tails.get(&s.id) {
             None => true,
+            Some(t) if seeking => !t.path.exists() || proof_retry_due(t.proof_tries, now, t.last_discovery),
             Some(t) => needs_rediscovery(t.path.exists(), t.heuristic, now, t.last_discovery),
         };
+        // 나이만으로 다시 찾을 때는 증명된 파일에만 갈아탄다 — 추측으로는 지금 보는 파일을 바꾸지 않는다(0.0 = 신선도 가드가 시킨 재발견은 종전대로).
+        let proven_only = seeking && tails.get(&s.id).is_some_and(|t| t.path.exists() && t.last_discovery > 0.0);
         let existing = || {
             tails
                 .get(&s.id)
@@ -1593,7 +1603,9 @@ fn collect_for(
                 existing()
             } else {
                 attempts.insert(s.id, now);
+                searched = true;
                 discover_session_file(s, agent, bin)
+                    .filter(|(_, fd_proven)| *fd_proven || !proven_only)
                     .map(|(p, fd_proven)| (p, true, fd_proven))
                     .or_else(existing)
             }
@@ -1654,8 +1666,11 @@ fn collect_for(
     } else if let Some(t) = tails.get_mut(&s.id) {
         t.heuristic = heuristic;
         t.pin_proof = proof_after;
-        if heuristic {
+        // ★1.1.28(TICKET=cysr-1128-close2-1228) 증명을 기다리는 좌석은 **정말 찾아본 틱에만** 「찾은 때」 를 적는다 — 매 틱(2초) 덮으면 나이가 차지 않아 다시
+        //   찾는 일이 한 번도 없었다: lsof 가 처음 한 번 늦으면 그 좌석도 옆 좌석도 대화 번호가 끝내 안 적혀, 다시 켤 때 새 대화로 열렸다.
+        if heuristic && (searched || !seeking) {
             t.last_discovery = now;
+            t.proof_tries += u32::from(seeking);
         }
     }
     let Some(state) = tails.get_mut(&s.id) else {
@@ -2231,6 +2246,11 @@ pub(crate) fn idle_stale_transition(
 /// * 등록 매핑(`heuristic=false`)은 나이로 재발견하지 않는다 — 소유자가 명시한 고정 매핑이다.
 fn needs_rediscovery(path_exists: bool, heuristic: bool, now: f64, last_discovery: f64) -> bool {
     !path_exists || (heuristic && now - last_discovery > REDISCOVER_SECS)
+}
+
+/// 증명을 기다리는 codex 좌석을 다시 찾아볼 때인가(순수) — 간격은 30초에서 두 배씩, 최대 32분: lsof 가 늘 늦는 기기에서 데몬이 30초마다 시한(3초)만큼 서지 않게.
+fn proof_retry_due(tries: u32, now: f64, last_discovery: f64) -> bool {
+    now - last_discovery > REDISCOVER_SECS * f64::from(1u32 << tries.min(6))
 }
 
 fn source_label(base: &str, heuristic: bool) -> String {
@@ -4011,6 +4031,7 @@ mod tests {
             heuristic: false,
             pin_proof: false,
             last_discovery: 0.0,
+            proof_tries: 0,
             server_ctx_window: None,
             implied_ctx_window: None,
             codex_model: None,
@@ -4487,6 +4508,16 @@ mod tests {
         assert_eq!(body.matches("(p, true)").count(), 1, "fd 증명(true)이 lsof 밖 갈래에도 붙었다");
         assert!(body.contains("discover_claude_transcript(&cwd, s.created_at).map(|p| (p, false))"), "claude 추측이 증명으로 붙었다");
         assert!(body.contains("discover_codex_rollout(&cwd, s.created_at).map(|p| (p, false))"), "codex cwd 추측이 증명으로 붙었다");
+    }
+
+    /// 30초부터 두 배씩 · 32분에서 멈춤 · 신선도 가드(0.0)는 바로.
+    #[test]
+    fn an_unproven_codex_seat_is_looked_up_again_with_growing_gaps() {
+        for (tries, gap) in [(0, 30.0), (1, 60.0), (5, 960.0), (6, 1920.0), (40, 1920.0)] {
+            assert!(!super::proof_retry_due(tries, 1000.0 + gap, 1000.0), "{tries}회 뒤 {gap}초");
+            assert!(super::proof_retry_due(tries, 1000.1 + gap, 1000.0), "{tries}회 뒤 {gap}초 넘김");
+            assert!(super::proof_retry_due(tries, super::now_epoch(), 0.0), "가드가 시킨 재발견");
+        }
     }
 
     /// N3(988 MINOR 1) tail 증명 진리표 — 갈아타기 = 새 결합의 증명(이월 0) · 같은 경로 = OR(유지) · 처음 = 새 결합의 증명.

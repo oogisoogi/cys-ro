@@ -433,3 +433,38 @@ fn a_stuck_lsof_never_stops_the_daemon() {
     std::thread::sleep(Duration::from_secs(8));
     assert_eq!(b.read("home/lsof.pids").lines().count(), 1, "시한을 넘긴 바로 뒤에 다른 좌석이 또 기다렸다");
 }
+
+/// (TICKET=cysr-1128-close2-1228) lsof 가 **한 번** 늦어도 그 좌석도 옆 좌석도 대화 번호가 적힌다 — 안 적히면 데몬을 다시 켤 때 새 대화로 열린다.
+/// 종전: 늦은 한 번 뒤에는 다시 묻지 않아 둘 다 끝내 비어 있었다. 대역 = 첫 부름만 붙잡히고 그다음은 진짜 lsof.
+#[test]
+fn one_slow_lsof_never_costs_a_codex_seat_its_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Box_::up("xlsof1", "run", "pack");
+    let sbin = b.base.join("sbin");
+    let lsof = sbin.join("lsof");
+    std::fs::write(&lsof, "#!/bin/sh\nmkdir \"$HOME/first\" 2>/dev/null && exec /bin/sleep 90\nexec /usr/sbin/lsof \"$@\"\n").unwrap();
+    std::fs::set_permissions(&lsof, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // 받은 파일을 연 채로 있는 가짜 codex.
+    std::fs::write(b.base.join("codex.c"), "#include <fcntl.h>\n#include <unistd.h>\nint main(int c,char**v){open(v[1],O_RDWR|O_APPEND);for(;;)sleep(60);}\n").unwrap();
+    assert!(Command::new("/usr/bin/cc").args(["-w", "-o"]).arg(sbin.join("codex")).arg(b.base.join("codex.c")).status().unwrap().success());
+    let day = b.base.join("home/.codex/sessions/2026/12/28");
+    std::fs::create_dir_all(&day).unwrap();
+
+    let roles = ["worker", "worker-2"];
+    for role in roles {
+        let cwd = b.base.join("proj").join(role);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.display().to_string();
+        let file = day.join(format!("rollout-2026-12-28T09-00-00-{role}.jsonl"));
+        std::fs::write(&file, format!("{}\n", json!({"type": "session_meta", "payload": {"id": format!("talk-of-{role}."), "cwd": cwd}}))).unwrap();
+        let v = b.rpc("surface.create", json!({"cwd": cwd, "rows": 30, "cols": 160, "cmd": format!("{} {}; true", sbin.join("codex").display(), file.display()), "role": role}));
+        b.rpc("surface.set_meta", json!({"surface_id": v["surface_id"], "agent": "codex", "agent_bin": "codex"}));
+    }
+    let t = Instant::now();
+    let kept = |role: &str| b.read("run/topology.json").contains(&format!("talk-of-{role}."));
+    while t.elapsed() < Duration::from_secs(75) && !roles.iter().all(|r| kept(r)) {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(b.base.join("home/first").is_dir(), "전제: 첫 lsof 가 붙잡혔다");
+    assert_eq!(roles.map(|r| (r, kept(r))), roles.map(|r| (r, true)), "대화 번호가 안 적힌 좌석이 있다");
+}

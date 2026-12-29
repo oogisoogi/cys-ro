@@ -749,6 +749,7 @@ try:
     inserted=n not in depts
     e=depts.setdefault(n,{})
     e.update({'socket':s,'pack_dir':k,'role':'dept-master'})
+    e.pop('closing',None)   # 되살린 등록은 앞서 닫던 쪽의 것이 아니다 — 그 완전 삭제가 되살아난 부서를 휴지통으로 옮기지 않게(TICKET=purge-state-1230)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
     (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
@@ -3347,6 +3348,7 @@ try:
         # ★R3.1(CSO·codex R3-REUSE-DEAD-CONCURRENT-REVIVE+META-STALE): 반환 전 같은 flock에서
         #   reserved_at=now 재청구 + cwd/account_dir 최신 catalog로 갱신 → 동시 follower=REUSE_BOOTING(더블부트 봉인)·메타 최신.
         e['reserved_at']=now; e['cwd']=cwd; e['account_dir']=acctdir
+        e.pop('closing',None)   # reg_upsert 와 같은 까닭(TICKET=purge-state-1230)
         tmp=p+'.tmp.%d'%os.getpid()
         with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
         (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이

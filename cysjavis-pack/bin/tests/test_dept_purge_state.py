@@ -57,6 +57,37 @@ class State(wp.Base):
         self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.when_freed("launch " + self.KEY))
         self.state_parted({"transcripts.db": b"talk old"})
 
+    def revived(self, args):
+        """엔진을 끈 뒤 · 번호를 풀기 앞에 진짜 cys-dept <args> 가 같은 부서를 되살린다 — 되살아난 부서는 그대로 남는다."""
+        self.never_talked()
+        write(os.path.join(self.state(self.KEY), "cysd.log"), "old log")
+        gone = '  local _ps_src="" _ps_dst="" _psrc=0 _rrc=0\n'
+        env = dict(self.when_freed(args))
+        src = read(os.path.join(self.packbin, "cys-dept")).decode("utf-8")
+        hook = src.split(self.FREED, 1)[1].split("\n", 1)[0] + "\n"
+        self.patch([("cys-dept", hook, ""), ("cys-dept", gone, gone + hook)])
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **env)
+        log = read(os.path.join(self.out, "create.log")).decode("utf-8", "replace")
+        self.assertEqual(read(os.path.join(self.out, "create.rc")).strip(), b"0", log)
+        self.assertEqual((rc, self.acts), (1, [["down", 9]]), KEPT + "(되살린 부서): " + self.said)
+        self.assertEqual((os.path.exists(self.trashed()), self.KEY in self.depts()), (False, True), self.said)
+        self.assertIn(self.OLD, self.files(self.pack(self.KEY)))
+        self.assertEqual(read(os.path.join(self.state(self.KEY), "transcripts.db")), b"talk new\n")
+
+    def test_relaunch_before_number_is_freed(self):
+        self.revived("launch " + self.KEY)
+
+    def test_catalog_create_before_number_is_freed(self):
+        # 같은 카탈로그 부서를 다시 만들면 죽은 등록을 되살려 쓴다
+        d = self.depts()
+        d[self.KEY]["mission_key"] = "office"
+        self.put(d)
+        write(os.path.join(self.home, ".cys", "dept-catalog.json"), json.dumps(
+            {"accounts": {"a": os.path.join(self.home, "acct")},
+             "departments": {"office": {"display": self.SHOWN, "cwd": self.home, "account": "a", "mission_key": "office"}}}))
+        os.makedirs(os.path.join(self.home, "acct"))
+        self.revived("create office")
+
     def test_cannot_move_then_relaunch(self):
         # 팩은 휴지통으로 갔고 상태 폴더만 못 옮긴 뒤 같은 이름이 되살아남 — 「아무것도 옮기지 않음」 이라고 하지 않는다
         self.never_talked()

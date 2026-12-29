@@ -103,9 +103,10 @@ fn xml_unescape(s: &str) -> String {
 /// XML plist 가 아니거나(바이너리 plist 등) 키가 없으면 빈 목록 = 종전 동작.
 fn extract_user_env(content: &str) -> Vec<(String, String)> {
     let plain = blank_comments(content);
-    let Some(after) = plain.split("<key>EnvironmentVariables</key>").nth(1) else {
+    let Some(at) = top_value_at(&plain, "EnvironmentVariables") else {
         return Vec::new();
     };
+    let after = &plain[at..];
     let Some(open) = after.find("<dict>") else {
         return Vec::new();
     };
@@ -166,11 +167,15 @@ fn dict_depth(plain: &str, at: usize) -> usize {
     before.matches("<dict>").count().saturating_sub(before.matches("</dict>").count())
 }
 
-/// 맨 위 dict 의 `ProcessType` 키 바로 뒤 자리(주석을 지운 본문). 같은 이름의 환경값은 등급이 아니다.
+/// 맨 위 dict 의 `key` 칸 바로 뒤 자리(주석을 지운 본문). 같은 이름의 환경값은 그 칸이 아니다.
 /// 키가 여럿이면 맥처럼 **마지막** 것.
+fn top_value_at(plain: &str, key: &str) -> Option<usize> {
+    let key = format!("<key>{key}</key>");
+    plain.rmatch_indices(&key).find(|(at, _)| dict_depth(plain, *at) == 1).map(|(at, _)| at + key.len())
+}
+
 fn class_value_at(plain: &str) -> Option<usize> {
-    const KEY: &str = "<key>ProcessType</key>";
-    plain.rmatch_indices(KEY).find(|(at, _)| dict_depth(plain, *at) == 1).map(|(at, _)| at + KEY.len())
+    top_value_at(plain, "ProcessType")
 }
 
 /// 기존 plist 에 적힌 작업 등급. 데몬이 도는 두 값일 때만 돌려준다(launchd 처럼 대소문자는 가리지 않는다). 나머지 둘은 좌석이
@@ -406,8 +411,8 @@ fn extract_program_path(content: &str) -> Option<String> {
 /// 키가 없는 **구형 plist**(0.14.29 이하로 등록된 기계)를 stale 로 판정해 재기록을 유도하는 것이
 /// 이 함수의 유일한 임무다 — 없으면 이미 등록된 기계는 영원히 옛 plist 로 남는다.
 fn extract_env_path(content: &str) -> Option<String> {
-    let after = content.split("EnvironmentVariables").nth(1)?;
-    let after_key = after.split("<key>PATH</key>").nth(1)?;
+    let plain = blank_comments(content);
+    let after_key = plain[top_value_at(&plain, "EnvironmentVariables")?..].split("<key>PATH</key>").nth(1)?;
     let s = after_key.split("<string>").nth(1)?;
     Some(s.split("</string>").next()?.to_string())
 }
@@ -1115,6 +1120,11 @@ mod tests {
             ]
         );
         assert!(extract_user_env("<key>EnvironmentVariables</key><string>x</string>").is_empty());
+        // 묶음과 이름이 같은 환경값(plutil 은 이름 차례로 적는다 = PATH 앞) — 다른 값도, PATH 도 그대로 읽힌다.
+        let named = pretty.replace("<key>EMPTY</key>\n\t\t<string/>", "<key>EnvironmentVariables</key>\n\t\t<string>t</string>");
+        assert_eq!(extract_user_env(&named).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["CYS_MAX_ACTIVE_WORKERS", "EnvironmentVariables", "Q"]);
+        let sorted = "<dict><key>EnvironmentVariables</key><dict><key>EnvironmentVariables</key><string>t</string><key>PATH</key><string>/x</string></dict></dict>";
+        assert_eq!(extract_env_path(sorted).as_deref(), Some("/x"), "못 읽으면 앱이 켜질 때마다 낡은 파일로 본다");
         assert!(extract_user_env(&render_plist(Path::new("/a/cysd"), Path::new("/a/l"))).is_empty());
     }
 

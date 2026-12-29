@@ -462,6 +462,17 @@ fn an_uninstall_says_when_a_daemon_is_still_running() {
     assert!(said.contains("데몬 정지됨") && !mac.loaded(), "{said}");
 }
 
+/// 환경값 하나의 이름이 묶음의 이름(`EnvironmentVariables`)과 같아도 다른 환경값까지 잃지 않는다.
+#[test]
+fn an_environment_value_named_like_its_dictionary_survives() {
+    let mac = Mac::with_user_values("samename");
+    mac.edit(&["-insert", "EnvironmentVariables.EnvironmentVariables", "-string", "test"]);
+    mac.stop();
+    mac.start();
+    mac.expect("업데이트 1회 뒤", USER);
+    mac.expect("업데이트 1회 뒤", &[("EnvironmentVariables.EnvironmentVariables", "test")]);
+}
+
 // ── 대조군: 지금도 초록이고 고친 뒤에도 초록이어야 한다 ──
 
 /// 쓰기 금지해 둔 파일(INSTALL.md 가 안내하는 상태) 때문에 업데이트가 막히지 않는다. 옛 경로가 적혀 있어도 같다.

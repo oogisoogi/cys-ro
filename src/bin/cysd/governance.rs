@@ -218,6 +218,13 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 설계 5.7.1판 5-B) 순환 보증인 — held 다시 보기 · 스스로 시작(자기 catch_unwind ·
                 //   패닉해도 이 틱의 큐 배달은 돈다 M6) · 큐 배달 **앞**(같은 틱에 저장 지시가 배달 차례를 탄다).
                 crate::cycle_guarantor::tick(&daemon);
+                // ★(1.1.26 · TICKET=cysr-1126-dept-quiet-1224) 승인 감지(15초)는 큐 배달 **앞** — 깨우는 글이 그 차례에 나간다. 뒤에 두면 다음 차례(5초 넘게 뒤)라
+                //   앱이 멀쩡한 부서장을 「답 없음」 으로 읽는다(ui/src/feedemergency.ts LEAD_ANSWER_MS 와 짝).
+                if tick_no.is_multiple_of(3) {
+                    check_approvals(&daemon, &mut approval_debounce, &mut scan_caches);
+                    // ★(0.14.44 · C1) 닫힌 좌석의 화면 감지 승인 쓸기 — 별도 함수(화면 감지 함수 안에 넣지 않는다 · 아래 설명).
+                    sweep_orphan_daemon_approvals(&daemon);
+                }
                 deliver_queued(
                     &daemon,
                     &mut queue_depth_alerted,
@@ -250,9 +257,6 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                     //   충분하고, 비어 있을 때는 맵 스캔 하나로 끝난다.
                     sweep_parked_queues(&daemon);
                     check_todo(&daemon);
-                    check_approvals(&daemon, &mut approval_debounce, &mut scan_caches);
-                    // ★(0.14.44 · C1) 닫힌 좌석의 화면 감지 승인 쓸기 — 별도 함수(화면 감지 함수 안에 넣지 않는다 · 아래 설명).
-                    sweep_orphan_daemon_approvals(&daemon);
                     check_launch_flags(
                         &daemon,
                         &sys,
@@ -2721,10 +2725,13 @@ fn check_approvals(
             // '즉각 승인' 산문 계약의 기계 배선(재발행 억제는 위 L3 코얼레싱이 보장).
             // 배달은 deliver_queued의 조용시점·typing-guard 규약을 그대로 탄다.
             // ★1.1.25(F4) 억제는 명령까지 같을 때만 — 깨우는 글은 좌석 번호와 「Do you want to proceed?」 뿐이라 다른 명령의 창도 글자가 같다.
+            //   ★1.1.29(TICKET=cysr1129-left23-1230) 같은 명령을 다시 물은 창도 새 카드면 다시 깨운다 — 열쇠에 카드 번호를 넣는다. 글에는 넣지 않는다: 앞 글이
+            //   아직 큐에 서 있으면 겹쳐 싣지 않는 규칙(같은 글)이 그대로 듣게.
+            let card = daemon.pending_daemon_approvals(s.id).pop().unwrap_or_default();
             let woken = enqueue_master_wakeup_keyed(
                 daemon,
                 s.id,
-                &command,
+                &format!("{card}{command}"),
                 &format!(
                     "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라{}: {excerpt}",
                     cys::surface_ref(s.id),

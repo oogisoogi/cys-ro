@@ -374,3 +374,28 @@ fn a_held_body_caught_by_a_dialog_is_submitted_once_for_every_caller() {
         assert_eq!((g.matches("report one").count(), g.matches('\r').count()), (1, 1), "{}: {g:?}", who[i]);
     }
 }
+
+/// ★(1.1.26 · TICKET=cysr-1126-dept-quiet-1224) 워커의 허락 창을 찾은 그 감시 차례에 마스터가 글을 받는다 — 앱은 4초 안에 마스터가 움직였는지로 「답할 수 있나」 를 가른다.
+/// 고치기 앞 = 다음 차례(5초 넘게 뒤)라 멀쩡한 마스터도 답 없는 것으로 보였다.
+#[test]
+fn deptquiet_the_master_is_told_within_the_same_round() {
+    let d = Iso::new("sameround");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/agents.json"), d.base.join("pack/agents.json")).unwrap();
+    d.agent("master", READY);
+    let w = d.agent("worker-1", READY);
+    d.show("worker-1", &bash_dialog());
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let (t, mut card) = (Instant::now(), None);
+    let waited = loop {
+        if card.is_none() {
+            let feed = d.rpc("feed.list", json!({"status": "pending"}));
+            card = feed["result"]["items"].as_array().into_iter().flatten().find(|i| i["surface_id"].as_u64() == Some(w)).and_then(|i| i["created_at"].as_f64());
+        }
+        if let Some(at) = card.filter(|_| !d.got("master").is_empty()) {
+            break now() - at;
+        }
+        assert!(t.elapsed() < Duration::from_secs(90), "마스터가 글을 받지 못했다 · 카드 {card:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(waited < 4.0, "요청이 선 뒤 {waited:.1}초에야 마스터가 글을 받았다");
+}

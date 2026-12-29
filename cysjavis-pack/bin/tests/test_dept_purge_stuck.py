@@ -108,6 +108,15 @@ class Stuck(wp.Base):
             p.wait()
         self.gone(self.purge(), mine)
 
+    def test_0b_folder_shared_by_symlink(self):
+        # 다른 부서의 상태 폴더가 심링크로 이 폴더를 가리킨다 — 누구의 엔진인지 가를 수 없으면 끄지 않는다
+        shutil.rmtree(self.state("dept-3"))
+        os.symlink(self.state(self.KEY), self.state("dept-3"))
+        eng = self.spawn(os.path.join(self.state("dept-3"), "cysd.log"))
+        rc = self.purge()
+        self.assertEqual((self.signals(), eng.poll()), ([], None), KEPT + "(폴더를 함께 쓰는 다른 부서의 엔진): " + self.said)
+        self.stayed(rc)
+
     def test_1_name_only_begins_with_cysd(self):
         tool = self.spawn(self.log, name="cysdoctor")
         rc = self.purge()
@@ -172,19 +181,34 @@ class Stuck(wp.Base):
         self.gone(self.purge(LC_ALL="C", LANG="C"), eng)
 
     # ── 그래도 안 꺼지면 ──
+    def test_8b_only_department(self):
+        # 본부 폴더도 다른 부서 폴더도 없는 집(맥의 bash 3.2 는 빈 배열에 까다롭다)
+        for n in self.names:
+            if n != self.KEY:
+                shutil.rmtree(self.state(n))
+        eng = self.spawn(self.log)
+        self.gone(self.purge(), eng)
+
     def test_9_cannot_stop(self):
         # 디스크 기다림에 갇힌 엔진은 강제 종료도 안 듣는다 — 신호가 듣지 않는 꼴로 만든다
         eng = self.spawn(self.log)
         send = '    kill -s "$sig" "$p" 2>/dev/null || continue\n'
         self.patch([("cys-dept", send, "    :\n")])
-        write(os.path.join(self.out, "bin", "cys"), wp.FAKE_CYS.replace("exit 0\n", 'if [ "$1" = tombstone ]; then echo "$*" >>"$WP_ENGINES/tomb"; fi\nexit 0\n'))
+        # 본부의 묘비 파일을 쓰고 걷는 cys — stuck 파일이 있으면 걷기가 실패한다(본부가 답하지 않는 꼴)
+        roster = os.path.join(self.hq, "dept_tombstones.json")
+        write(os.path.join(self.out, "bin", "cys"), wp.FAKE_CYS.replace("exit 0\n", """if [ "$1" = tombstone ]; then case "$*" in
+  *--remove*) [ ! -e "$WP_ENGINES/hqmute" ] || exit 1; echo '[]' >"%s" ;; *) echo '["%s"]' >"%s" ;; esac; fi\nexit 0\n""" % (roster, self.KEY, roster)))
+        os.makedirs(self.hq)
+        write(os.path.join(self.engdir, "hqmute"), "")
+        self.stayed(self.purge())
+        self.assertNotIn("다시 켠 뒤", self.said)      # 다시 켜면 탭이 사라지므로 그 말을 하지 않는다
+        os.remove(os.path.join(self.engdir, "hqmute"))
         rc = self.purge()
         self.stayed(rc)
         self.assertIsNone(eng.poll())
         self.assertIn("부서 엔진(pid %d)이 안 꺼져" % eng.pid, self.said)
         self.assertTrue(os.path.exists(self.sockfile), "엔진이 산 채로 소켓 파일을 지웠다: " + self.said)
-        tomb = read(os.path.join(self.engdir, "tomb")).decode().splitlines()
-        self.assertIn("--remove", tomb[-1], "앱을 다시 켜면 탭이 사라져 다시 누를 자리가 없다: %s" % tomb)
+        self.assertEqual((read(roster), "컴퓨터를 다시 켠 뒤" in self.said), (b"[]\n", True), "앱을 다시 켜면 탭이 사라져 다시 누를 자리가 없다: " + self.said)
         self.patch([("cys-dept", "    :\n    sent=0\n", send + "    sent=0\n")])
         self.gone(self.purge(), eng)
 

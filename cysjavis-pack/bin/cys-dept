@@ -340,12 +340,13 @@ dept_engines_before(){
 # dept_engine_signal <신호> <폴더 실경로> <pid…>: 신호마다 다시 본다 — ⑴앞서 본 그 프로세스(시작 시각 · 이름)이고 ⑵본부나 다른 부서의 폴더를 하나도 안 열었을 때만
 #   보낸다(폴더는 lsof 가 고르게 한다 — 나온 글로 견주면 LANG 없는 앱에서 한글 이름이 \x.. 로 바뀌어 어긋난다). 하나도 못 보냈으면 비0.
 dept_engine_signal(){
-  local sig="$1" rp="$2" p d rc sent=1 others=()
+  local sig="$1" rp="$2" p d rc sent=1 same=0 others=()
   shift 2
   for d in "$HOME/.local/state/cys" "$HOME/.local/state"/cys-dept-*; do
     d="$(cd "$d" 2>/dev/null && pwd -P)" || continue
-    [ "$d" = "$rp" ] || others+=(+D "$d")
+    if [ "$d" = "$rp" ]; then same=$((same+1)); else others+=(+D "$d"); fi
   done
+  [ "$same" -le 1 ] || return 1      # 다른 부서의 폴더가 심링크로 같은 곳을 가리킨다 — 누구의 엔진인지 가를 수 없다
   for p in "$@"; do
     grep -Fxq -- "$(dept_engine_id "$p" || echo -)" <<<"${_ps_old:-}" || continue
     if [ "${#others[@]}" -gt 0 ]; then
@@ -863,7 +864,7 @@ try:
         except OSError: pass
         sys.exit(13)
     if busy:   # 번호를 풀면 새 부서가 옛 엔진과 같은 소켓 · 상태 폴더를 쓴다
-        sys.stderr.write("[cys-dept] down: %s 부서 엔진(pid %s)이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하세요%s\n"%(n,busy,"" if e is None else " · 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요"))   # 등록이 있어야 다시 켠 뒤에도 탭이 남는다(down_dept 의 13)
+        sys.stderr.write("[cys-dept] down: %s 부서 엔진(pid %s)이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하세요%s\n"%(n,busy," · 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요" if os.environ.get("_CYS_PURGE_SEAT")=="1" else ""))
         _stay()
     for f in ((sock,sock+'.lock') if sock and os.name!='nt' else ()):
         try: os.unlink(f)
@@ -3256,12 +3257,17 @@ down_dept(){
   # 묘비는 영구 존치(위 dept_tombstone) — purge는 재발견 경로(state dir)를 끊어 부활을 봉인한다.
   local _ps_src="" _ps_dst="" _ps_busy="" _psrc=0 _rrc=0
   if [ "$purge_state" = 1 ]; then dept_purge_state "$name" || _psrc=$?; fi
+  # 엔진이 안 꺼져 등록이 남을 부서는 아직 있는 부서다 — 묘비를 걷는다. 두면 앱이 다시 켜질 때 탭을 버려 다시 누를 자리가 없다(TICKET=purge-stuck-1230).
+  #   닫는 중 표식을 쥔 동안에 걷고(두 번째 삭제의 묘비를 걷지 않게), 정말 걷혔을 때만 reg_remove 가 「컴퓨터를 다시 켠 뒤」 라고 말한다.
+  local _CYS_PURGE_SEAT=""
+  if [ -n "$_ps_busy" ] && grep -Fxq -- "$name" <<<"$(reg_names 2>/dev/null)"; then
+    dept_tombstone_remove "$name" 2>/dev/null || true
+    dept_tombstoned "$name" || export _CYS_PURGE_SEAT=1
+  fi
   reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" "$_ps_busy" "$([ "$purge_state" = 0 ] || echo "$sock")" || _rrc=$?
   case "$_rrc" in
     0) ;;
     3) _psrc=3 ;;
-    # 등록이 남은 부서는 아직 있는 부서다 — 묘비를 걷는다. 두면 앱이 다시 켜질 때 탭을 버려 다시 누를 자리가 없다(TICKET=purge-stuck-1230).
-    13) if grep -Fxq -- "$name" <<<"$(reg_names 2>/dev/null)"; then dept_tombstone_remove "$name" 2>/dev/null || true; fi; exit 13 ;;
     11) echo "[cys-dept] $name 닫기가 도중에 멈춤 — 엔진은 이미 꺼졌을 수 있고 부서 목록과 자료는 그대로입니다" >&2; exit 11 ;;
     *) exit "$_rrc" ;;
   esac

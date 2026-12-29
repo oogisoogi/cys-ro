@@ -9995,6 +9995,10 @@ async function purgeDept(ws: Workspace) {
         stickyToast(failId, "watchdog", "부서를 찾지 못했습니다", "앱 관리자에게 이 알림을 보여 주고 부서 목록과 남은 자료를 확인해 주세요.", undefined, String(e));
       } else if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
+      } else if (/부서 엔진\(pid [^)]*\)이 안 꺼져/.test(String(e))) {
+        // 엔진이 산 채로 멈췄다(아무것도 안 옮김). 다시 켜라는 말은 그 뒤에도 이 탭이 남을 때만 원문에 붙어 온다.
+        const reboot = String(e).includes("컴퓨터를 다시 켠 뒤") ? " 그래도 같으면 컴퓨터를 다시 켠 뒤 이 탭에서 한 번 더 눌러 주세요." : "";
+        stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서 엔진이 꺼지지 않아 지우지 못했습니다. 자료는 그대로 있습니다. 잠시 뒤 완전 삭제를 다시 눌러 주세요.${reboot}`, undefined, String(e));
       } else {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서를 끝까지 지우지 못했습니다. 부서가 이미 꺼졌을 수 있습니다. 다시 시도해 주세요.`, undefined, String(e));
       }

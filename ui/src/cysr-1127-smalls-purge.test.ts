@@ -60,6 +60,19 @@ it("목록에 아직 있거나 목록을 못 읽거나 다른 까닭의 실패�
   }
 });
 
+it("purge-stuck-1230 엔진이 안 꺼져 멈췄으면 꺼졌을 수 있다고 하지 않고, 다시 누를 탭을 남긴다", async () => {
+  // 원문은 cys-dept 가 지금 내는 그 글에서 만든다 — 한쪽만 바뀌면 붉다
+  const dept = readFileSync(new URL("../../cysjavis-pack/bin/cys-dept", import.meta.url), "utf8");
+  const [, head, tail] = dept.match(/down: %s (부서 엔진\(pid %s\)이 [^%]*)%s\\n"%\(n,busy,"" if e is None else "([^"]*)"/)!;
+  for (const [end, reboot] of [[tail, true], ["", false]] as const) {
+    const r = await press({ error: `[destroy] dept-2: [cys-dept] down: dept-2 ${head.replace("%s", "4242")}${end}`, depts: { "dept-2": { socket: SOCKET } } });
+    expect([r.left, r.sticky.length, r.toasts.length]).toEqual([true, 1, 0]);
+    expect(r.sticky[0]).toContain("부서 엔진이 꺼지지 않아 지우지 못했습니다. 자료는 그대로 있습니다. 잠시 뒤");
+    expect(r.sticky[0]).not.toContain("이미 꺼졌을 수");
+    expect(r.sticky[0].includes("컴퓨터를 다시 켠 뒤")).toBe(reboot);
+  }
+});
+
 it("윈도우는 소켓의 철자로 못 찾았을 수 있어 관리자 안내를 그대로 둔다", async () => {
   const r = await press({ error: NONE, depts: {}, windows: true });
   expect(r.left).toBe(true);

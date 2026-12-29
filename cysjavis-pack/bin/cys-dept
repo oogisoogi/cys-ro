@@ -325,6 +325,39 @@ producer_mark(){
   return 0
 }
 
+# 완전 삭제만(TICKET=purge-stuck-1230) — identify 에 답하지 않는 부서 엔진을 lsof 가 알려 준 pid 로 끈다. 남의 프로세스를 끄지 않게 정체를 본다.
+# dept_engine_pids <폴더>: 그 폴더의 파일을 연 엔진 = 이름이 정확히 cysd 인 것(-c cysd 는 앞머리 일치라 cysdoctor 도 걸린다).
+dept_engine_pids(){ lsof -w -t -a -c '/^cysd$/' +D "$1" 2>&1; }
+# dept_engine_id <pid>: 「pid 시작시각 실행파일」 한 줄 — pid 가 다른 프로세스의 것이 되면 달라진다.
+dept_engine_id(){ local i; i="$(ps -p "$1" -o lstart=,comm= 2>/dev/null)" || return 1; case "$i" in */cysd|*" cysd") echo "$1 $i" ;; *) return 1 ;; esac; }
+# dept_engines_before <이름>: 닫기를 시작하기 앞에 살아 있던 그 부서 엔진들의 줄. 끄는 것은 이 가운데 있는 것뿐이다(삭제 도중 되살린 부서의 새 엔진을 지킨다).
+dept_engines_before(){
+  local rp p
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
+  command -v lsof >/dev/null 2>&1 && rp="$(cd "$(dept_state "$1")" 2>/dev/null && pwd -P)" || return 0
+  for p in $(dept_engine_pids "$rp" | grep -E '^[0-9]+$'); do dept_engine_id "$p" || true; done
+}
+# dept_engine_signal <신호> <폴더 실경로> <pid…>: 신호마다 다시 본다 — ⑴앞서 본 그 프로세스(시작 시각 · 이름)이고 ⑵본부나 다른 부서의 폴더를 하나도 안 열었을 때만
+#   보낸다(폴더는 lsof 가 고르게 한다 — 나온 글로 견주면 LANG 없는 앱에서 한글 이름이 \x.. 로 바뀌어 어긋난다). 하나도 못 보냈으면 비0.
+dept_engine_signal(){
+  local sig="$1" rp="$2" p d rc sent=1 others=()
+  shift 2
+  for d in "$HOME/.local/state/cys" "$HOME/.local/state"/cys-dept-*; do
+    d="$(cd "$d" 2>/dev/null && pwd -P)" || continue
+    [ "$d" = "$rp" ] || others+=(+D "$d")
+  done
+  for p in "$@"; do
+    grep -Fxq -- "$(dept_engine_id "$p" || echo -)" <<<"${_ps_old:-}" || continue
+    if [ "${#others[@]}" -gt 0 ]; then
+      rc=0; d="$(lsof -w -t -a -p "$p" "${others[@]}" 2>&1)" || rc=$?      # 못 잼(오류 글 · 1 보다 큰 끝 코드)도 안 끈다
+      [ -z "$d" ] && [ "$rc" -le 1 ] || continue
+    fi
+    kill -s "$sig" "$p" 2>/dev/null || continue
+    sent=0
+  done
+  return "$sent"
+}
+
 # ★기능2 프리미티브: 부서 state 디렉토리(대화기억 transcripts.db) 격리(mv→trash)의 **준비** — down --purge-state 에서만, 번호를 풀기 앞에 부른다.
 # 옮길 폴더와 휴지통 자리를 _ps_src · _ps_dst 에 적기만 하고, 옮기는 것은 reg_remove 가 번호를 푸는 잠금 안에서 한다(TICKET=purge-state-1230 —
 # 번호가 풀린 뒤에 옮기면 그 사이 같은 번호를 받은 새 부서의 폴더를 옮겼다). 삭제(rm) 아닌 격리라 왕복 복원 가능(mv 역방향).
@@ -362,16 +395,19 @@ dept_purge_state(){
   fi
   # 옛 엔진이 정말 꺼졌는가 — 끝 코드가 아니라 **나온 줄**로 본다: lsof 는 찾아 놓고도 못 찾은 것이 하나라도 있으면 1 로 끝난다(man lsof DIAGNOSTICS ·
   #   맥 27.2 에서는 늘 1). 엔진(cysd)만 본다 — 색인 · 백업 · 편성 기록이 연 파일은 이름 바꾸기에 탈이 없어 삭제를 멈출 까닭이 아니다.
-  #   꺼지는 중일 수 있어 3초까지 다시 본다. 못 재면 「모름」 이라고 말하고 간다(새 부서는 잠금이 지킨다).
+  #   답이 없어 아직 못 끈 엔진이면 정상 종료 신호를 보내고 열 번 더 본 뒤, 그대로면 강제 종료하고 다시 열 번 본다(TICKET=purge-stuck-1230).
+  #   못 재면 「모름」 이라고 말하고 간다(새 부서는 잠금이 지킨다).
   local out="lsof 없음" pids="" i=0
   while command -v lsof >/dev/null 2>&1; do
-    out="$(lsof -w -t -a -c cysd +D "$rp" 2>&1)"
+    out="$(dept_engine_pids "$rp")"
     pids="$(printf '%s\n' "$out" | grep -E '^[0-9]+$' | tr '\n' ' ')"
     [ -n "$pids" ] || break
     i=$((i+1))
-    if [ "$i" -gt 10 ]; then
-      _ps_busy="${pids% }"; return 4
-    fi
+    case "$i" in
+      1) dept_engine_signal TERM "$rp" $pids || true ;;
+      11) dept_engine_signal KILL "$rp" $pids || { _ps_busy="${pids% }"; return 4; } ;;
+      21) _ps_busy="${pids% }"; return 4 ;;
+    esac
     sleep 0.3
   done
   [ -z "$out" ] || echo "[cys-dept] purge-state: 부서 엔진이 꺼졌는지 확인하지 못함(${out%%$'\n'*}) — 그대로 진행" >&2
@@ -761,8 +797,9 @@ PY
 #   (TICKET=dept-purge-gap-1230). exit 13 = 팩을 못 옮겨 등록도 그대로 둠(옛 엔진이 안 꺼진 때도 같다 — $7).
 #   잠금이 풀린 뒤에 옮기면 그 사이 같은 번호로 등록된 새 부서가 옛 팩을 물려받거나, 새 부서의 팩이 휴지통으로 갔다.
 # $5·$6(선택 · --purge-state 만) = 상태 폴더 · 휴지통 안 자리: 팩 다음에 같은 잠금 안에서 옮긴다(TICKET=purge-state-1230). exit 3 = 번호는 풀었고 상태 폴더만 못 옮김.
+# $8(선택 · --purge-state 만) = 소켓 파일: 옛 엔진이 꺼졌고 번호가 아직 내 것임을 본 뒤에 지운다 — 먼저 지우면 안 꺼진 엔진에 다시 물을 수 없다(TICKET=purge-stuck-1230).
 # $7(선택) = 안 꺼진 옛 엔진의 pid: 아무것도 안 옮기고 13 으로 끝난다. 13 은 제 닫는 중 표식을 지운다(남은 pid 를 다른 프로그램이 다시 쓰면 그 부서를 닫지도 지우지도 못했다).
-reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" <<'PY' || return $?
+reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}" <<'PY' || return $?
 import json,sys,os
 try: sys.dont_write_bytecode=True; _b=os.environ["_CYS_DEPT_SELF_BIN"]; sys.path.insert(0, _b); import javis_lock as _lock; sys.path.remove(_b)   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) · 팩 bin 을 sys.path **맨 앞**에 잠깐 넣고 import 뒤 뺀다(python3 - 는 현재 폴더가 sys.path[0] — 뒤에 붙이면 그 폴더의 동명 파일이 먼저 · codex r1 BLOCK · bin 에 표준 모듈 동명 파일 0) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
 except Exception: _lock=None
@@ -777,7 +814,7 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락(파일
         except OSError:  # A1-F3(1.1.7 · master#6e5aef09): 잠금 실패를 삼키지 않는다(울타리·예약 선례) — 무잠금 판독·쓰기는 0바이트 규칙과 겹쳐 등록을 지운다
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 아무것도 바꾸지 않았습니다. 잠시 뒤 다시 시도해 주세요\n"); sys.exit(11)
     def _ulk(f): pass
-p,n,pack,dest,me,state,sdest,busy=(sys.argv[1:9]+[""]*6)[:8]
+p,n,pack,dest,me,state,sdest,busy,sock=(sys.argv[1:10]+[""]*7)[:9]
 def _mv(src,dst):
     import errno,shutil,time
     t=os.path.dirname(dst)
@@ -811,7 +848,7 @@ try:
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
     e=d.setdefault('depts',{}).pop(n,None)
-    if (pack or state or busy) and e is not None and str((e.get('closing') or {}).get('pid'))!=me:   # 내가 남긴 닫는 중 표식이 아니다 = 옛 등록은 이미 없어졌고 그 번호로 새 부서가 등록됐다
+    if (pack or state or busy or sock) and e is not None and str((e.get('closing') or {}).get('pid'))!=me:   # 내가 남긴 닫는 중 표식이 아니다 = 옛 등록은 이미 없어졌고 그 번호로 새 부서가 등록됐다
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
     def _stay():   # 번호를 풀지 않고 끝낸다
@@ -826,8 +863,11 @@ try:
         except OSError: pass
         sys.exit(13)
     if busy:   # 번호를 풀면 새 부서가 옛 엔진과 같은 소켓 · 상태 폴더를 쓴다
-        sys.stderr.write("[cys-dept] down: %s 부서 엔진(pid %s)이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하고, 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요\n"%(n,busy))
+        sys.stderr.write("[cys-dept] down: %s 부서 엔진(pid %s)이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하세요%s\n"%(n,busy,"" if e is None else " · 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요"))   # 등록이 있어야 다시 켠 뒤에도 탭이 남는다(down_dept 의 13)
         _stay()
+    for f in ((sock,sock+'.lock') if sock and os.name!='nt' else ()):
+        try: os.unlink(f)
+        except OSError: pass
     if pack and os.path.isdir(pack):   # 팩을 먼저 옮기고 번호를 푼다 — 못 옮기면 번호를 풀지 않는다(풀면 새 부서가 옛 팩을 물려받는다)
         try: _mv(pack,dest)
         except OSError as _me:
@@ -3181,6 +3221,8 @@ down_dept(){
   fi
   # ★P1: 판독 실패를 kill/묘비/CEO 강등 뒤에 발견하지 않는다(읽기만·실패 exit 12 — 1.1.8 병합: 우리 번호).
   reg_count >/dev/null || exit $?
+  local _ps_old=""
+  if [ "$purge_state" = 1 ]; then _ps_old="$(dept_engines_before "$name")" || true; fi
   # ★B11: 닫기 울타리(세대 대조 + 닫는 중 표식) — teardown 어느 것보다 먼저. 9/10/11 은 그대로 전파.
   _frc=0; reg_fence_close "$name" "$(self_os_pid)" || _frc=$?
   [ "$_frc" = 0 ] || exit "$_frc"
@@ -3194,7 +3236,7 @@ down_dept(){
   if [ -n "${pid:-}" ]; then
     graceful_kill "$pid"
   fi
-  rm -f "$sock" "$sock.lock" 2>/dev/null || true
+  [ "$purge_state" = 1 ] || rm -f "$sock" "$sock.lock" 2>/dev/null || true   # 완전 삭제는 아래 reg_remove 가 지운다
   # ★R7(적대검증 W1): 묘비를 reg_remove **앞**에 — set -e 하에서 reg_remove 비0 종료
   # (disk-full·권한)가 묘비를 스킵하면 '등재+미묘비' 부활 창. 의도-선기록 순서(GUI 제1행위)와
   # 통일. dept_tombstone은 항상 0 반환(:49-58)이라 set -e 안전.
@@ -3214,10 +3256,12 @@ down_dept(){
   # 묘비는 영구 존치(위 dept_tombstone) — purge는 재발견 경로(state dir)를 끊어 부활을 봉인한다.
   local _ps_src="" _ps_dst="" _ps_busy="" _psrc=0 _rrc=0
   if [ "$purge_state" = 1 ]; then dept_purge_state "$name" || _psrc=$?; fi
-  reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" "$_ps_busy" || _rrc=$?
+  reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" "$_ps_busy" "$([ "$purge_state" = 0 ] || echo "$sock")" || _rrc=$?
   case "$_rrc" in
     0) ;;
     3) _psrc=3 ;;
+    # 등록이 남은 부서는 아직 있는 부서다 — 묘비를 걷는다. 두면 앱이 다시 켜질 때 탭을 버려 다시 누를 자리가 없다(TICKET=purge-stuck-1230).
+    13) if grep -Fxq -- "$name" <<<"$(reg_names 2>/dev/null)"; then dept_tombstone_remove "$name" 2>/dev/null || true; fi; exit 13 ;;
     11) echo "[cys-dept] $name 닫기가 도중에 멈춤 — 엔진은 이미 꺼졌을 수 있고 부서 목록과 자료는 그대로입니다" >&2; exit 11 ;;
     *) exit "$_rrc" ;;
   esac

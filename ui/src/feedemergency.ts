@@ -6,6 +6,7 @@
 // ★이 파일은 **보이는 것**만 고른다: 요청 올리기·기다리기·이력·단추의 길은 안 바꾼다(692 승인 관문 설계와 겹치지 않음).
 // ★모름을 0 으로 칠하지 않는다: 마스터 상태를 모르면 「비었다」 가 아니라 「확인하지 못했다」 고 말한다.
 import { ABSENT_GRACE_MS, DEADMAN_MAX_AGE_MS, deadmanRevived, itemStall, masterSilenced, type FeedApproval, type StallInput } from "./views/judge/confirms";
+import { seatLimit } from "./views/judge/revive";
 import { MASTER_WINDOW_KIND, isNoticeFeedKind } from "./feedclass";
 import type { EventSock } from "./evsock";
 
@@ -21,7 +22,7 @@ export interface FeedRow {
   waiter?: boolean | null;
   /** 올린 좌석(모르면 null) */
   publisher_surface?: number | null;
-  /** 데몬이 직접 올렸는가(옛 데몬은 칸이 없음) */
+  /** 데몬이 직접 올렸는가(화면에서 찾은 창 · 옛 데몬은 칸이 없음) — 이때만 데몬이 그 데몬의 마스터를 깨운다 */
   daemon_issued?: boolean;
 }
 
@@ -41,6 +42,38 @@ export interface MasterObs extends StallInput {
   aliveUnknownSince: number | null;
   /** 그 창에서 대화가 켜져 훅이 등록했는가 — 복원 보류가 풀린 표지(모르면 false). */
   masterRegistered?: boolean;
+  /** 이 관측을 받은 때(쉰 초는 이때의 값) */
+  seenAt: number;
+  /** 사용 한도에 닿아 있는가(대화 화면 띠와 같은 판정) */
+  limited: boolean;
+  /** 이 데몬이 창을 찾은 그 차례에 마스터를 깨우는가 */
+  prompt: boolean;
+}
+
+/** 창을 찾은 그 차례에 마스터를 깨우는 데몬(1.1.29 부터)인가 — 옛 데몬은 멀쩡한 마스터도 5~6초 뒤에 깨우므로 「안 움직임」 이 증거가 못 된다. 모르면 아님(종전대로 5분). */
+export function wakesAtOnce(version: unknown): boolean {
+  const v = typeof version === "string" ? /^(\d+)\.(\d+)\.(\d+)/.exec(version) : null;
+  const d = v ? [1, 1, 29].map((want, i) => Number(v[i + 1]) - want).find((x) => x !== 0) : -1;
+  return d === undefined || d > 0;
+}
+
+/** (TICKET=cysr-1126-dept-quiet-1224) 요청 뒤 부서장 화면이 움직일 때까지 기다리는 시간. 데몬은 창을 찾은 그 차례에 부서장을 깨운다 — 멀쩡하면 그 안에 글이 화면에 찍힌다. */
+export const LEAD_ANSWER_MS = 4_000;
+
+/** 데몬이 그 데몬의 마스터를 깨우는 종류인가. */
+export const wakesLead = (kind: unknown): boolean => typeof kind === "string" && WINDOW_KINDS.includes(kind);
+
+/** 한도에 닿은 부서장이 멈춘 것으로 볼 조용함 — 추가 사용으로 일하는 부서장이 창에 답하고 쉴 때, 그 카드가 닫히기까지(데몬이 15초마다 훑음 · 바쁘면 더)를 넘겨야 헛보이지 않는다. */
+const LIMIT_QUIET_MS = 30_000;
+
+/** 부서장이 살아 있는데 답만 없는가 — 데몬이 깨운 요청이 4초를 넘겼는데 ① 그 뒤로 화면이 한 번도 안 움직임(굳음 · 사람의 초안 = 글이 닿지 않음) 또는
+ *  ② 사용 한도에 닿아 있고 지금 조용함(한 줄 찍고 멈춰 ①로는 안 잡힘 · 추가 사용으로 일하는 중이면 화면이 돈다). 계속 움직이는 화면은 일하는 중과 가를 수 없다 → 종전대로 5분. */
+function leadUnmoved(i: FeedRow, o: MasterObs): boolean {
+  if (!o.prompt || i.daemon_issued !== true || !wakesLead(i.kind) || typeof i.created_at !== "number") return false;
+  if (typeof o.masterSid !== "number" || o.masterIdleSecs === null) return false;
+  const age = o.seenAt - i.created_at * 1000; // 관측 때의 나이 — 요청보다 앞선 관측으로 말하지 않는다
+  const idle = o.masterIdleSecs * 1000;
+  return age >= LEAD_ANSWER_MS && (idle >= age || (o.limited && idle >= LIMIT_QUIET_MS));
 }
 
 /** 마스터가 답할 수 없는가 — 대화 화면의 판정(masterSilenced)에 하나를 더한다: 데몬이 무응답을 알렸고 생존이 30초 넘게 모름(처음부터 못 뜬 마스터 · codex 12-23 ②).
@@ -99,7 +132,7 @@ export function feedReason(i: FeedRow, stall: MasterObs, hq: boolean, lead: Mast
   if (waitsInVain(i, hq ? stall : lead)) return "master_silent"; // 부서의 요청은 부서장이 맡는다 — 본부 마스터가 쉬는 것은 까닭이 아니다
   const head = hq ? stall : { ...stall, stalledIds: NONE };
   const keepers = hq || !lead ? [head] : [head, lead];
-  if (keepers.some(masterCannotAnswer)) return "master_silent";
+  if (keepers.some(masterCannotAnswer) || (!hq && lead !== null && leadUnmoved(i, lead))) return "master_silent";
   // screen = true: 「좌석이 직접 올린 요청에는 직접 단추를 안 둔다」 는 대화 화면의 단추 규칙이라 여기(보일지 말지)에는 걸지 않는다.
   const a: FeedApproval = { request_id: i.request_id, surface_id: i.surface_id ?? -1, created_at: i.created_at ?? stall.now / 1000, body: "", excerpt: "", command: "", readonly: null, truncated: false, screen: true, fingerprint: null };
   if (keepers.some((k) => itemStall(k, a) !== null) || (!hq && lead?.stalledIds.has(i.request_id))) return "master_silent"; // 뒤 = 탭이 없어 부서장을 못 보는 부서도
@@ -142,8 +175,11 @@ export class MasterWatch {
   private stalled = new Set<string>();
   private aliveUnknownSince: number | null = null;
   private registered = false;
+  private limited = false;
+  private prompt = false;
 
-  observe(org: unknown, now: number): void {
+  /** accounts = 이미 받는 계정별 사용량(초기화권을 쓴 뒤의 새 값을 가리는 데만 쓴다). */
+  observe(org: unknown, now: number, accounts: readonly unknown[] = []): void {
     const rows = (org as { surfaces?: unknown } | null)?.surfaces;
     if (!Array.isArray(rows)) return; // 꼴이 틀림 = 못 봄(직전 값 · 오래되면 모름)
     const ms = rows
@@ -156,6 +192,8 @@ export class MasterWatch {
     this.idle = m && typeof m.idle_secs === "number" && Number.isFinite(m.idle_secs) ? m.idle_secs : null;
     this.registered = typeof m?.registered_session_id === "string";
     this.at = now;
+    this.limited = seatLimit(m, accounts, now).state === "limited";
+    this.prompt = wakesAtOnce((org as { daemon?: { version?: unknown } }).daemon?.version);
     const absent = this.sid === null || this.alive === false;
     this.absentSince = absent ? (this.absentSince ?? now) : null;
     this.aliveUnknownSince = this.sid !== null && this.alive === null ? (this.aliveUnknownSince ?? now) : null;
@@ -174,7 +212,7 @@ export class MasterWatch {
 
   input(now: number): MasterObs {
     const known = now - this.at <= OBS_MAX_AGE_MS;
-    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null, masterRegistered: known && this.registered };
+    return { now, masterSid: known ? this.sid : undefined, masterAlive: known ? this.alive : null, masterIdleSecs: known ? this.idle : null, deadman: this.deadman, absentSince: this.absentSince, stalledIds: this.stalled, aliveUnknownSince: known ? this.aliveUnknownSince : null, masterRegistered: known && this.registered, seenAt: this.at, limited: known && this.limited, prompt: this.prompt };
   }
 }
 

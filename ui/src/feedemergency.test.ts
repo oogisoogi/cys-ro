@@ -1,7 +1,7 @@
 // (TICKET=cysr-1125-owner-asks-1223 ㉮) 승인 창 = 비상만 — 박사님 10-31 「마스터 손이 닿을 수 없는 것만 띄운다. 처리가 끝난 것도 띄우지 않는다.」
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, deptOff, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
+import { FEED_NOTE, FEED_NOTE_ALL, LEAD_ANSWER_MS, wakesAtOnce, wakesLead, MasterWatch, OBS_MAX_AGE_MS, UnsureClock, badgeText, deptOff, emptyFeedText, feedEmergencyOnly, feedReason, hiddenLine, masterCannotAnswer, splitFeed, type FeedRow } from "./feedemergency";
 import * as FE from "./feedemergency";
 import { eventSock } from "./evsock";
 import { ABSENT_GRACE_MS, CONFIRM_STALL_MS } from "./views/judge/confirms";
@@ -88,7 +88,7 @@ describe("부서장 자신의 창", () => {
   });
   test("main.ts — 부서 상태도 같은 고리에서 관측하고(새 조회 0) 목록과 배지가 같은 번호를 쓴다", () => {
     const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
-    for (const s of ["else deptWatchOf(sock!).observe(r, Date.now())", "splitFeed(d.items, stall, false, deptLead(d.socket))", "splitFeed(x.items, stall, x.dept === null, deptLead(x.socket))"]) expect([s, src.includes(s)]).toEqual([s, true]);
+    for (const s of ["else deptWatchOf(sock!).observe(r, Date.now()", "splitFeed(d.items, stall, false, deptLead(d.socket))", "splitFeed(x.items, stall, x.dept === null, deptLead(x.socket))"]) expect([s, src.includes(s)]).toEqual([s, true]);
     expect(src.match(/invoke\("org_status"/g)?.length).toBe(ORG_STATUS_CALLS);
   });
 });
@@ -125,6 +125,58 @@ describe("사건을 낸 데몬의 장부", () => {
   });
   test("어느 데몬인지 모르면 아무 장부에도 적지 않는다", () => {
     expect(FE.watchOfEvent({ ok: false }, undefined, new MasterWatch(), () => new MasterWatch())).toBeNull();
+  });
+});
+
+// (TICKET=cysr-1126-dept-quiet-1224) 부서장이 살아 있는데 답만 없음 — 데몬이 요청을 찾자마자 부서장을 깨우므로, 요청 뒤 화면이 한 번도 안 움직였으면 받지 못한 것이다.
+describe("부서장이 살아 있는데 답만 없음", () => {
+  const lead = (idle: number, o: Record<string, unknown> = {}, version = "1.1.29") => ({ daemon: { version }, surfaces: [{ surface_id: 2, role: "master", exited: false, agent_alive: true, idle_secs: idle, ...o }] });
+  const ask = (ageMs: number, o: Partial<FeedRow> = {}) => row("approval", { surface_id: 3, created_at: (T - ageMs) / 1000, daemon_issued: true, ...o });
+  const shown = (i: FeedRow, l: ReturnType<typeof leadObs>, hq = false) => splitFeed([i], alive(), hq, l).shown.length;
+  test("요청 뒤로 화면이 그대로면 보인다 · 그 앞은 숨김 · 한 번이라도 움직였으면 숨김", () => {
+    expect(shown(ask(LEAD_ANSWER_MS), leadObs(lead(120)))).toBe(1);
+    expect(shown(ask(LEAD_ANSWER_MS, { kind: "first_run_gate" }), leadObs(lead(120)))).toBe(1);
+    expect(shown(ask(LEAD_ANSWER_MS - 1), leadObs(lead(120)))).toBe(0);
+    expect(shown(ask(60_000), leadObs(lead(59)))).toBe(0); // 요청 1초 뒤에 움직임(데몬은 초를 버림한다)
+    expect(shown(ask(60_000), leadObs(lead(60)))).toBe(1);
+  });
+  test("요청보다 앞선 관측으로는 말하지 않는다 — 4초 뒤에 다시 본 값이라야 한다", () => {
+    const w = new MasterWatch();
+    w.observe(lead(120), T - 8_000);
+    expect(shown(ask(9_000 - LEAD_ANSWER_MS), w.input(T))).toBe(0);
+    expect(shown(ask(9_000), w.input(T))).toBe(0); // 관측 때 요청 나이 1초
+    w.observe(lead(128), T);
+    expect(shown(ask(9_000), w.input(T))).toBe(1);
+  });
+  test("창을 찾은 그 차례에 깨우는 데몬에만 — 옛 데몬 · 판 모름 = 종전대로(멀쩡한 부서장을 답 없다고 하지 않는다)", () => {
+    expect(["1.1.29", "1.1.29-rc1", "1.1.30", "1.2.0", "2.0.0", "1.1.28", "1.0.99", "0.9.30", "", undefined, 1].map(wakesAtOnce)).toEqual([true, true, true, true, true, false, false, false, false, false, false]);
+    expect(shown(ask(60_000), leadObs(lead(120, {}, "1.1.28")))).toBe(0);
+    expect(shown(ask(60_000), leadObs({ surfaces: lead(120).surfaces }))).toBe(0);
+  });
+  test("데몬이 부서장을 깨우는 요청에만 — 워커가 직접 올린 것 · 질문 · 본부 항목은 그대로", () => {
+    const l = leadObs(lead(120));
+    for (const i of [ask(60_000, { daemon_issued: false }), ask(60_000, { daemon_issued: undefined }), ask(60_000, { kind: "question" }), ask(60_000, { kind: "warn" })]) expect([i.kind, shown(i, l)]).toEqual([i.kind, 0]);
+    expect(shown(ask(60_000), l, true)).toBe(0);
+  });
+  test("사용 한도에 닿아 한 줄 찍고 멈춘 부서장 = 보임 · 추가 사용으로 일하는 중 · 요청이 막 옴 · 초기화권을 씀 = 숨김", () => {
+    const usage = { rate: [{ label: "5h", used_pct: 100, resets_at: T / 1000 + 3_600 }], rate_age_secs: 7_200, rate_observed_at: T / 1000 - 7_200 };
+    const acct = { provider: "anthropic", account_id: "a", state: "known" };
+    const obs = (idle: number, accounts: unknown[] = []) => { const w = new MasterWatch(); w.observe(lead(idle, { usage, account: acct }), T, accounts); return w.input(T); };
+    expect(shown(ask(32_000), obs(30))).toBe(1); // 요청 2초 뒤에 한 줄 찍고 멈춤
+    expect(shown(ask(32_000), leadObs(lead(30)))).toBe(0); // 한도가 아니면 움직인 부서장이다
+    expect(shown(ask(32_000), obs(29))).toBe(0); // 방금까지 일함 — 답한 창의 카드가 아직 안 닫혔을 수 있다
+    expect(shown(ask(LEAD_ANSWER_MS - 1), obs(120))).toBe(0); // 쉬다가 막 받은 요청
+    expect(shown(ask(60_000), obs(40, [{ provider: "anthropic", account_id: "a", updated_at: T / 1000 - 60, rate: [{ label: "5h", used_pct: 3 }] }]))).toBe(0);
+    expect(shown(ask(60_000), obs(40), true)).toBe(0); // 본부 항목은 앞과 같다
+  });
+  test("main.ts — 요청이 오면 그 시간 뒤에 상태를 한 번 더 받고 목록을 다시 그린다 · 부서장 관측에 계정 사용량을 넘긴다", () => {
+    const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    expect(src).toContain("else deptWatchOf(sock!).observe(r, Date.now(), accountsCache)");
+    expect(src).toContain("    refreshSidebarStatus(); // 피드 이벤트 시 집계 배지 갱신(멀티부서 정합)\n    askLeadLater(payload.kind);");
+    expect(["approval", "first_run_gate", "question", "warn", undefined].map(wakesLead)).toEqual([true, true, false, false, false]);
+    const at = src.indexOf("function askLeadLater(");
+    const body = src.slice(at, src.indexOf("\n}", at));
+    for (const s of ["LEAD_ANSWER_MS", "refreshSidebarStatus()", "refreshFeed()"]) expect([s, body.includes(s)]).toEqual([s, true]);
   });
 });
 

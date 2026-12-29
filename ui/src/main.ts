@@ -227,7 +227,7 @@ import {
 import { buildAcctIndex, buildWsAccountGroups, parseSeatAccount, type SeatAcctSig, type AcctIndex } from "./seatacct"; // ★0.14.45 부서 카드 노드별 계정 줄(순수 판정)
 import { starvedNotice, starvedShouldPop, starvedKeyHasHead, starvedPopAgeMs, starvedDismissId, surfaceIdOfRef, locateStarvedSeat } from "./starvednotice"; // 0.14.43 UI2 큐 기아 경보 → 토스트·배너(순수 문구·좌석 확정)
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS } from "./updateresult"; // 1.1.8 U4 자동 갱신 결과 알림(응답 해석만 · 갱신 결정·집행 0)
-import { MasterWatch, watchOfEvent, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
+import { LEAD_ANSWER_MS, wakesLead, MasterWatch, watchOfEvent, UnsureClock, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, FEED_NOTE, FEED_NOTE_ALL, emptyFeedText, feedEmergencyOnly, hiddenLine, splitFeed, type MasterObs, type FeedRow } from "./feedemergency"; // (1.1.25 ㉮) 승인 창 = 비상만
 import { ccOpenVerdict, ccOpenLogLine, type CcOpenCause } from "./ccopen"; // (cysr-1116-cc-autoopen) CC 를 여는 원인의 단일 정의처 — 저절로 열기 = approval.stalled 만
 import { alertsQuiet, waitBannerReplacesToast } from "./alertquiet"; // 0.14.51 TOAST 축 — 데몬 이벤트 출처의 사람 싱크를 끄는 단일 판정(순수)
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 지금 그 좌석을 보고 있으면 알림 생략 — 순수 판정
@@ -1886,6 +1886,10 @@ function deptWatchOf(sock: string): MasterWatch {
 /** 그 부서장의 관측 — 아직 못 봤으면(탭이 없는 부서 포함) null = 모름. */
 function deptLead(sock: string | undefined): MasterObs | null {
   return (sock !== undefined && deptWatches.get(sock)?.input(Date.now())) || null;
+}
+/** (TICKET=cysr-1126-dept-quiet-1224) 요청이 온 뒤 부서장이 움직였는지 한 번 더 본다 — 10초 고리만으로는 늦다. */
+function askLeadLater(kind: unknown): void {
+  if (wakesLead(kind)) window.setTimeout(() => void refreshSidebarStatus().catch(() => {}).then(() => refreshFeed()), LEAD_ANSWER_MS + 100);
 }
 const feedUnsureClock = new UnsureClock();
 let feedUnsure = false; // 숫자에 「?」 를 붙일까 — 답 없는 곳·모르는 마스터가 30초 넘게 이어짐
@@ -5441,7 +5445,7 @@ async function refreshSidebarStatus() {
       };
       pend += r.feed?.pending ?? 0;
       if ((sock ?? DEFAULT_SOCKET_KEY) === DEFAULT_SOCKET_KEY) masterWatch.observe(r, Date.now()); // (1.1.25 ㉮) 본부 마스터만 — 새 조회 0
-      else deptWatchOf(sock!).observe(r, Date.now()); // 같은 응답에서 부서장의 번호도(새 조회 0)
+      else deptWatchOf(sock!).observe(r, Date.now(), accountsCache); // 같은 응답에서 부서장의 번호도(새 조회 0)
       // 성공 조회만 기록한다. 실패(catch)는 **덮어쓰지 않는다** — 직전 성공값을 유지하는 편이
       // 0으로 접는 것보다 낫다(일시 미응답으로 배너가 사라지지 않는다). 그 대신 배지 합계
       // pend 는 종전대로 그 소켓을 0으로 세므로, 두 값이 잠시 어긋날 수 있다(배지=보수적 하한).
@@ -10985,6 +10989,7 @@ function onDaemonEvent(event: Record<string, unknown>) {
     }
     refreshFeed();
     refreshSidebarStatus(); // 피드 이벤트 시 집계 배지 갱신(멀티부서 정합)
+    askLeadLater(payload.kind); // 새 항목 사건만 kind 를 싣는다
   } else if (name === "surface.exited" || name === "surface.closed" || name === "surface.reaped") {
     dismissStarvedToast(event.socket_slug, sid); // ★0.14.43(UI2): 끝난 좌석의 '큐 막힘' 토스트를 거둔다 — 아래 slug 미해석 조기 return 보다 앞(id 는 slug 문자열만으로 정해진다)
     // 종료 즉시 죽은 pane 자동 제거 (A안) — 데몬 reap을 기다리지 않는다. 멱등.

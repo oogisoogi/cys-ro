@@ -998,7 +998,7 @@ enum DaemonAction {
         #[arg(long)]
         takeover: bool,
     },
-    /// 등록 해제 (가동 중인 데몬도 정지)
+    /// 등록 해제 (그 등록으로 뜬 데몬도 정지 — 맥)
     Uninstall,
     /// 등록·가동 상태 확인
     Status,
@@ -23618,7 +23618,20 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                 DaemonAction::Uninstall => {
                     require_base_daemon()?;
                     cys::launchd::uninstall().map_err(|e| e.to_string())?;
-                    println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
+                    // 등록으로 뜨지 않은 데몬(앱 · 손)은 작업을 내려도 산다 — 정지됐다는 말은 소켓이 닫힌 것을 본 뒤에만 한다(codex 1.1.25 1R ④).
+                    let stopped = (0..50).any(|_| {
+                        connect_raw().is_err() || {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            false
+                        }
+                    });
+                    if stopped {
+                        println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
+                    } else {
+                        let pid = cys::process_observation::socket_holder(&socket_path()).map_or("pid 모름".into(), |pid| format!("pid {pid}"));
+                        println!("launchd 등록 해제 완료 — 그러나 데몬은 아직 돌고 있다({pid}). 이 등록으로 뜬 데몬이 아니라서 끝내지 않았다.");
+                        println!("데몬까지 끝내려면 `cys list` 로 세션을 확인한 뒤 그 pid 의 프로세스를 직접 끝낸다(세션도 함께 종료).");
+                    }
                     Ok(())
                 }
                 DaemonAction::DeptStatus { .. }

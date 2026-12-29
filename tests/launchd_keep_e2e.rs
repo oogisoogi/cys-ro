@@ -446,6 +446,22 @@ fn the_default_socket_by_name_still_updates() {
     mac.expect("업데이트 1회 뒤", USER);
 }
 
+/// 등록 없이 손으로 띄운 데몬은 해제로 멈추지 않는다 — 멈췄다고 말하지 않고 아직 돈다고 말한다. 도는 데몬이 없으면 전과 같은 말이다.
+#[test]
+fn an_uninstall_says_when_a_daemon_is_still_running() {
+    let mac = Mac::with_user_values("byhand");
+    mac.drop_job();
+    let mut hand = mac.listen(&mac.default_sock(), None, true);
+    let o = mac.cys(&["daemon", "uninstall"]);
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && !mac.plist.exists() && hand.alive(), "{said}");
+    assert!(!said.contains("데몬 정지됨") && said.contains(&hand.pid()), "{said}");
+    drop(hand);
+    mac.start();
+    let said = String::from_utf8_lossy(&mac.cys(&["daemon", "uninstall"]).stdout).into_owned();
+    assert!(said.contains("데몬 정지됨") && !mac.loaded(), "{said}");
+}
+
 // ── 대조군: 지금도 초록이고 고친 뒤에도 초록이어야 한다 ──
 
 /// 쓰기 금지해 둔 파일(INSTALL.md 가 안내하는 상태) 때문에 업데이트가 막히지 않는다. 옛 경로가 적혀 있어도 같다.

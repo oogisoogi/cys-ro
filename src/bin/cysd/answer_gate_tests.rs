@@ -1009,11 +1009,8 @@ fn unknown_seat_knows_the_codex_markers_of_the_pack() {
     assert_eq!(v["codex"]["prompt_marker"], json!(crate::governance::CODEX_MARKERS));
 }
 
-/// 저장소의 모든 화면 기록 × 표시를 모르는 좌석 — 창이면 서고, 평소 화면이면 지나간다. 표는 `--nocapture` 로 본다(관문 끔 = 1.1.25 의 판독).
-#[test]
-fn unknown_seat_reads_every_recorded_screen() {
-    let fx = fx("unknown-table");
-    let t = unknown_seat(&fx, "worker-1");
+/// 저장소의 화면 기록 전부.
+fn recorded_screens() -> Vec<std::path::PathBuf> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     for d in ["bin/cysd/testdata", "bin/cysd/testdata/answer_gate", "bin/cysd/testdata/fleet_normal_screens", "testdata/composer_borderless"] {
@@ -1025,6 +1022,15 @@ fn unknown_seat_reads_every_recorded_screen() {
         }
     }
     files.sort();
+    files
+}
+
+/// 저장소의 모든 화면 기록 × 표시를 모르는 좌석 — 창이면 서고, 평소 화면이면 지나간다. 표는 `--nocapture` 로 본다(관문 끔 = 1.1.25 의 판독).
+#[test]
+fn unknown_seat_reads_every_recorded_screen() {
+    let fx = fx("unknown-table");
+    let t = unknown_seat(&fx, "worker-1");
+    let files = recorded_screens();
     let held = |f: &std::path::Path, gate: &str| {
         let _sw = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
         let raw = std::fs::read(f).unwrap();
@@ -1075,4 +1081,74 @@ fn unknown_seat_does_not_hold_on_text_about_a_codex_window() {
         paint(&t, &scr);
         assert_eq!(crate::governance::no_marker_gate_now(&fx.daemon, &t), None, "{name}");
     }
+}
+
+// ───────────────────────────── 등록된 codex 좌석의 번호 질문(TICKET=cysr-1126-approve-1224 · master#1b5b7166) ─────────────────────────────
+
+/// 사람이 「1. …」 로 시작하는 말을 보낸 뒤의 평소 화면은 창이 아니다 — 큐와 관문이 서지 않는다. 같은 질문이 위에 남은 채 뜬 진짜 창은 그대로 선다(codex 0.179.0 실물).
+/// 창인지 확실하지 않으면(답이 아직 없음 · 입력칸 모양이 아님) 종전대로 선다. 관문 스위치를 끄면 종전 판독이다.
+#[test]
+fn codex_seat_does_not_read_an_old_numbered_question_as_a_window() {
+    let fx = fx("codex-numbered");
+    let idle = include_str!("testdata/answer_gate/codex_0_179_idle_numbered_history_120x40.txt");
+    let win = include_str!("testdata/answer_gate/codex_0_179_approval_numbered_history_120x40.txt");
+    let cut = |from: &str, to: &str| {
+        let x = idle.replacen(from, to, 1);
+        assert_ne!(x, idle, "{from}");
+        x
+    };
+    let rule = "─".repeat(120);
+    let mut bad = Vec::new();
+    for (name, scr, cursor, gate, want) in [
+        ("넓은 좌석", idle.to_string(), Some((37, 3)), "1", false),
+        ("좁은 좌석", include_str!("testdata/answer_gate/codex_0_179_idle_numbered_history_44x24.txt").into(), Some((20, 3)), "1", false),
+        ("쓰다 만 글이 있음", include_str!("testdata/answer_gate/codex_0_179_idle_numbered_history_draft_120x40.txt").into(), Some((37, 11)), "1", false),
+        ("스위치 끔", idle.into(), Some((37, 3)), "0", true),
+        ("진짜 승인 창", win.into(), Some((39, 2)), "1", true),
+        ("진짜 승인 창 · 커서가 딴 데", win.into(), Some((1, 1)), "1", true),
+        ("진짜 승인 창(좁음)", include_str!("testdata/answer_gate/codex_0_179_approval_numbered_history_44x24.txt").into(), Some((1, 1)), "1", true),
+        ("진짜 권한 고르기 창", include_str!("testdata/answer_gate/codex_0_179_permissions_numbered_history_120x40.txt").into(), Some((1, 1)), "1", true),
+        // 아래는 커서가 빈 입력칸 밖일 때다 — 그 안이면 안내 문구를 보는 판독(`old_text_above_composer`)이 먼저 창이 아니라고 한다(b1_… 이 봄).
+        // 확실하지 않은 것 — 답 뒤에 고르기 묶음이 입력칸 위에 뜬 꼴 · 아직 답이 없음 · 입력칸을 싸는 줄이 없음 · 맨 아래 표시가 번호 선택지
+        ("입력칸 위의 번호 창", cut("  Worked for", "› 1. Watch now\n  2. Not now\n\n  Worked for"), Some((39, 3)), "1", true),
+        ("답이 아직 없음", cut("• 알겠습니다.", "  알겠습니다."), Some((1, 1)), "1", true),
+        ("가로줄 없는 입력칸", idle.replace(&rule, ""), Some((1, 1)), "1", true),
+        ("입력칸 자리에 번호 선택지", cut("› Ask Codex to do anything", "› 1. Yes, proceed (y)"), Some((1, 1)), "1", true),
+        ("다른 표시의 번호 줄", cut("  Worked for", "❯ 1. Yes\n  Worked for"), Some((1, 1)), "1", true),
+    ] {
+        let _sw = cys::pack::EnvGuard::set("CYS_ANSWER_GATE", gate);
+        let t = fx.seat("worker-1", "codex", T);
+        paint_at(&t, &scr, cursor);
+        let (queue, eyes) = (crate::governance::queue_modal_blocked_now(&fx.daemon, &t), crate::governance::seat_modal_foreground(&t));
+        if queue != want || eyes != want || (gate == "1" && crate::governance::seat_dialog_visible(&fx.daemon, &t) != want) {
+            bad.push(format!("{name}: 큐 {queue} · 전경 {eyes} · 관문 {} · 바라는 값 {want}", crate::governance::seat_dialog_visible(&fx.daemon, &t)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 모든 화면 기록 × 등록된 좌석(파일 이름의 에이전트) — codex 의 창은 모두 서고 평소 화면은 모두 지나간다. 표(`--nocapture`)를 고치기 전후로 견준다.
+#[test]
+fn registered_seat_reads_every_recorded_screen() {
+    let fx = fx("registered-table");
+    let (codex, claude) = (fx.seat("worker-1", "codex", T), fx.seat("worker-2", "claude", T + 1));
+    let mut bad = Vec::new();
+    for f in recorded_screens() {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let is_codex = name.starts_with("codex");
+        let t = if is_codex { &codex } else { &claude };
+        paint(t, "");
+        let raw = std::fs::read(&f).unwrap();
+        if name.ends_with(".raw") {
+            t.parser.lock().unwrap().process(&raw);
+        } else {
+            paint(t, &String::from_utf8(raw).unwrap());
+        }
+        let held = crate::governance::seat_modal_foreground(t);
+        println!("등록표\t{name}\t{}\t{}", if held { "막음" } else { "지나감" }, if crate::governance::seat_dialog_visible(&fx.daemon, t) { "막음" } else { "지나감" });
+        if is_codex && held == ["idle", "ready", "bare"].iter().any(|w| name.contains(w)) {
+            bad.push(format!("{name}: 막음 {held}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

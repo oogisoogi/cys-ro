@@ -10043,7 +10043,10 @@ fn obs_modal_foreground(obs: &PromptObs) -> bool {
         || (!obs.marker.is_empty()
             && cys::readiness::modal_foreground(&obs.screen, Some(obs.marker.as_str()))
                 .is_some_and(|sig| {
-                    !((quoted_footer_only(&obs.screen, &obs.marker, &sig) || old_text_above_composer(obs, &sig)) && crate::knobs::answer_gate_enabled())
+                    let not_a_window = quoted_footer_only(&obs.screen, &obs.marker, &sig)
+                        || old_numbered_question_only(&obs.screen, &obs.marker, &sig)
+                        || old_text_above_composer(obs, &sig);
+                    !(not_a_window && crate::knobs::answer_gate_enabled())
                 }))
         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) codex 권유 창 — 관문 스위치가 꺼지면 이 문구도 없다(1.1.24 그대로). 문구가 맞을 때만 스위치를 읽는다.
         || (codex_offer_dialog(&obs.screen, obs.marker.as_str()) && crate::knobs::answer_gate_enabled())
@@ -10100,6 +10103,23 @@ fn quoted_footer_only(screen: &str, marker: &str, sig: &cys::readiness::ModalSig
         return false;
     };
     !choice_block_above(&rows, i, marker)
+}
+
+/// ★1.1.26(TICKET=cysr-1126-approve-1224 · master#1b5b7166) 전경 모달의 근거가 번호 줄(`› 1. …`) **하나뿐**이고 그것이 사람이 보낸 옛 질문인가 — codex 입력칸에는 안내 글이 늘 있어
+/// 「빈 입력칸이면 지난 글」 면제가 듣지 않았다. 셋이 다 맞을 때만: 맨 아래 선택 표시가 가로줄 바로 아래의 입력칸이고(번호 아님 · 아래에도 가로줄) · 마지막 번호 줄 뒤에
+/// 답(`•`)이 이어졌다. 진짜 창이 뜨면 codex 는 입력칸을 치우고 마지막 번호 줄이 창의 선택지다(0.179.0 실물) → 면제되지 않는다. 모양이 다르면 창으로 둔다.
+fn old_numbered_question_only(screen: &str, marker: &str, sig: &cys::readiness::ModalSignature) -> bool {
+    if sig.kinds != ["cursor-on-numbered-item"] {
+        return false;
+    }
+    let rows: Vec<&str> = screen.lines().map(str::trim_start).collect();
+    let numbered = |r: &&str| is_numbered_choice_row(r, marker) || is_numbered_choice_row(r, "❯");
+    let Some(input) = rows.iter().rposition(|r| r.starts_with(marker)) else {
+        return false;
+    };
+    let boxed = input > 0 && is_rule_row(rows[input - 1]) && rows[input + 1..].iter().any(|r| is_rule_row(r));
+    let answered = rows.iter().rposition(numbered).is_some_and(|q| q < input && rows[q + 1..input].iter().any(|r| r.starts_with('•')));
+    boxed && answered
 }
 
 /// ★1.1.25(TICKET=cysr-1125-gate-impl-1223) 승인 창 관문의 화면 판독 — **있는 두 판독의 합집합**(새 규칙 없음): 키 길([`seat_approval_pending`]) ∨

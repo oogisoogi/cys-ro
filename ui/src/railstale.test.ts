@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { accountLimitRows, chatLimitRows, limitLine, limitPct, limitStale, limitTitle, railRateRow } from "./statusboard";
-import { accountRates } from "./wsusage";
+import { accountRates, scopedRates } from "./wsusage";
 
 const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
 const reset1 = new Date(2026, 10, 27, 6, 0, 0).getTime() / 1000; // 금 06:00
@@ -74,6 +74,35 @@ describe("J ③ 계정 둘 이상(상황판 계정별 줄 · 대화 머리)", ()
     const rows = accountLimitRows([a1(51 * 3600, {}, { stale: true, stale_reason: "resets_at_passed" }), a2], now);
     expect(rows[0].line).toBe("— · 오래됨");
     expect(rows[0].stale).toBe(true);
+  });
+});
+
+// (TICKET=cysr-1126-approve-1224 · codex 1.1.25 1R b 3절) 한도에 걸린 계정은 새 응답이 없어 24시간이 지나면 데몬이 `no_observation_24h` 를 붙인다. 그때 상황판만 100% 를 지웠다.
+//   한 리셋 안에서 사용률은 줄지 않는다 → 리셋이 앞에 있는 100% 는 아직 참이다(한도 띠 judge/revive usageLimit 과 같은 규칙).
+describe("1.1.29 리셋이 앞에 있는 100% 는 24시간이 지나도 남는다", () => {
+  const dead = (used_pct: number, resets_at: number | null, stale_reason = "no_observation_24h") => a1(86401, {}, { used_pct, resets_at, stale: true, stale_reason });
+  test("상황판 · 대화 머리 = 「100% · 오래됨」(경고색 없음은 그대로)", () => {
+    expect(limitLine(rr([dead(100, reset1)]), now)).toBe("100% · 오래됨");
+    expect(limitStale(rr([dead(100, reset1)]))).toBe(true);
+    expect(chatLimitRows([dead(100, reset1)], now)[0].line).toBe("100% · 오래됨");
+    expect(accountLimitRows([dead(100, reset1), a2], now)[0].line).toBe("100% · 오래됨");
+  });
+  test("모델 게이지도 같은 규칙", () => {
+    const g = (used_pct: number) => acct({ account_id: "a1", label: "", rate: [], scoped: [{ model: "Fable", used_pct, resets_at: reset1, updated_at: now - 86401, source: "oauth", stale: true, stale_reason: "no_observation_24h" }] });
+    expect([100, 99].map((p) => scopedRates([g(p)] as never, now)[0].windowStale)).toEqual([false, true]);
+  });
+  // (TICKET=cysr1129-left23-1230) 한도에 차서 다른 계정으로 옮긴 사람 — 옛 계정의 100% 가 지금 계정이 막힌 것처럼 읽히지 않게 종전대로 「—」.
+  test("다른 계정으로 옮겨 안 쓰는 계정은 종전대로 「—」 · 도는 좌석이 하나도 없을 때와 모를 때는 100%", () => {
+    const line = (mine: boolean | null, other: boolean | null) => accountLimitRows([{ ...dead(100, reset1), in_use: mine }, { ...a2, in_use: other }], now)[0].line;
+    expect([line(false, true), line(false, false), line(null, true), line(true, true)]).toEqual(["— · 오래됨", "100% · 오래됨", "100% · 오래됨", "100% · 오래됨"]);
+    const codex = { ...a2, provider: "codex", in_use: true };
+    expect(accountLimitRows([{ ...dead(100, reset1), in_use: false }, codex], now)[0].line).toBe("100% · 오래됨"); // 다른 회사의 계정이 도는 것은 옮긴 것이 아니다
+  });
+  test("대조 — 아직 참이라 할 수 없는 값은 종전대로 「—」", () => {
+    for (const [name, a] of [
+      ["99%", dead(99, reset1)], ["리셋이 지남", dead(100, now - 1, "resets_at_passed")], ["데몬은 아직 안 지났다 했지만 이 시계로 지남", dead(100, now - 1)],
+      ["리셋 시각 모름", dead(100, null)], ["까닭을 안 보내는 옛 데몬", a1(86401, {}, { used_pct: 100, stale: true })],
+    ] as const) expect([name, limitLine(rr([a]), now)]).toEqual([name, "— · 오래됨"]);
   });
 });
 

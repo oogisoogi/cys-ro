@@ -279,6 +279,17 @@ export interface AccountLike {
   in_use?: boolean | null;
 }
 
+/** 데몬이 지난 창이라 한 것을 화면에서도 지난 창으로 볼까 — 리셋이 앞에 있는 100% 는 24시간 무관측이어도 아직 참이다(한 리셋 안에서 사용률은 줄지 않고, 한도에 걸리면 새 응답도 없다 ·
+ *  한도 띠 `judge/revive usageLimit` 과 같은 규칙). 「오래됨」 표시는 그대로 붙는다. (TICKET=cysr-1126-approve-1224)
+ *  movedOn = 그 계정을 떠나 다른 계정을 쓰는 중 — 그때는 종전대로 지난 창이다(지금 계정이 막힌 것처럼 읽힌다 · TICKET=cysr1129-left23-1230). */
+function windowDead(w: { resets_at?: number | null; stale?: boolean; stale_reason?: string | null }, used: number, nowSecs: number, movedOn: boolean): boolean {
+  if (w.stale !== true) return false;
+  return movedOn || !(w.stale_reason === "no_observation_24h" && used >= 100 && typeof w.resets_at === "number" && w.resets_at > nowSecs);
+}
+
+/** 이 계정을 도는 좌석은 없고 같은 회사의 다른 계정을 쓰는 좌석이 있는가(모르면 아님). */
+const movedOnFrom = (a: AccountLike, all: readonly AccountLike[]): boolean => a.in_use === false && all.some((o) => o?.in_use === true && o.provider === a.provider);
+
 export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs: number): RateRow[] {
   const rows: RateRow[] = [];
   for (const a of accounts ?? []) {
@@ -289,6 +300,7 @@ export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs
     if (!a.updated_at || !Number.isFinite(updatedAt) || updatedAt <= 0) continue;
     const age = Math.max(0, Math.round(nowSecs - updatedAt));
     const agent = a.provider || "?";
+    const moved = movedOnFrom(a, accounts ?? []);
     for (const w of a.rate ?? []) {
       const used = usedPctOf(w?.used_pct);
       if (!Number.isFinite(used)) continue;
@@ -308,9 +320,9 @@ export function accountRates(accounts: AccountLike[] | null | undefined, nowSecs
         source: a.source ?? "",
         // ★한도는 데몬이 원천별로 준 값이다(oauth 로만 채워지는 계정이 주기마다 흐려지지 않게).
         stale: age > obsFreshLimit(a.fresh_limit_secs),
-        // 데몬 판정을 그대로 싣는다. 사유는 stale:true일 때만(짝 유지 — 신선 창에 사유가 붙어 오면 버린다).
-        windowStale: w.stale === true,
-        windowStaleReason: w.stale === true ? (w.stale_reason ?? null) : null,
+        // 데몬 판정을 싣는다(예외 하나 = windowDead). 사유는 stale:true일 때만(짝 유지 — 신선 창에 사유가 붙어 오면 버린다).
+        windowStale: windowDead(w, used, nowSecs, moved),
+        windowStaleReason: windowDead(w, used, nowSecs, moved) ? (w.stale_reason ?? null) : null,
         ...(typeof a.source_error === "string" && a.source_error ? { sourceError: a.source_error } : {}), // (D⑥) 있을 때만(없으면 행 꼴 그대로)
       });
     }
@@ -332,6 +344,7 @@ export function scopedRates(accounts: AccountLike[] | null | undefined, nowSecs:
   const rows: RateRow[] = [];
   for (const a of accounts ?? []) {
     if (!a) continue;
+    const moved = movedOnFrom(a, accounts ?? []);
     for (const g of a.scoped ?? []) {
       if (!g || typeof g.model !== "string" || !g.model) continue; // 이름 없는 게이지는 만들지 않는다
       const used = usedPctOf(g.used_pct);
@@ -355,8 +368,8 @@ export function scopedRates(accounts: AccountLike[] | null | undefined, nowSecs:
         // (D4 #11 합류) 필드 부재(옛 판본 데몬) = 프로브 주기 짝 SCOPED_STALE_SECS — USAGE_STALE_SECS 아님
         stale: age > obsFreshLimit(g.fresh_limit_secs, SCOPED_STALE_SECS),
         // accountRates와 같은 규율 — 게이지 자기 관측 시각으로 데몬이 판정한 값.
-        windowStale: g.stale === true,
-        windowStaleReason: g.stale === true ? (g.stale_reason ?? null) : null,
+        windowStale: windowDead(g, used, nowSecs, moved),
+        windowStaleReason: windowDead(g, used, nowSecs, moved) ? (g.stale_reason ?? null) : null,
       });
     }
   }

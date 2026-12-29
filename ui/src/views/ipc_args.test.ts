@@ -361,7 +361,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · 의식적 재핀 · 48c5e855b 뒤) handlers.rs = `feed.reply` 의 카드 거절 문구(번호 없는 창의 조건 · 창이 낮을 때의 처방) —
   //     `"surface.send_text" => {`·`"surface.send_key" => {` 갈래 = 48c5e855b 와 글자 같음 → 사람 쓰기 길 무접촉. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "60af6e239eeeeb376f08b984976e1c216ac74154b90c17c5727c5eb2f926037b",
+    "src/bin/cysd/handlers.rs": "6b9ad75c0605fd8a8ddad5dc945c84518ce3595994dfb3c1401456447466270d",
     "src/bin/cysd/state.rs": "ebba7338ad4f934cc6adc7e8527f5cdc63a1d7068edbffc1dfa4cb2468c84bca",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

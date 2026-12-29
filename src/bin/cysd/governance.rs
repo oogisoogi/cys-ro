@@ -10961,7 +10961,8 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
 struct BarePermission {
     /// 선택 표시가 `Yes` 에 있다(아니면 `No`).
     yes: bool,
-    /// 창 전체가 보인다 — 윗 가로줄이 있고, 선택지가 위에서부터 `No`·`Yes` 둘이고, 밀려난 줄 표시(`↑ 1 more line`)가 없다.
+    /// 창 내용이 다 보인다 — 선택지가 위에서부터 `No`·`Yes` 둘이고, 밀려난 줄이 없거나(윗 가로줄이 보임) **그 가로줄 하나뿐**이다(`↑ 1 more line`). 낮은 좌석의 창은
+    /// 위에서부터 밀려나고 첫 줄은 늘 가로줄이다(2.1.357 · 9~18행 실측 · TICKET=cysr-1126-approve-1224). 두 줄 이상이면 무엇을 허락하는지 가려졌을 수 있다.
     whole: bool,
 }
 
@@ -10976,8 +10977,8 @@ fn bare_permission_window(rows: &[String], marker: &str) -> Option<BarePermissio
     let foot = cys::first_run_gates::bottom_hint(&body.join("\n"), &["tab to amend", "esc to cancel"])?;
     body.truncate(body.len() - foot);
     let hidden = |r: &str| r.starts_with(['↑', '↓']) && (r.ends_with(" more line") || r.ends_with(" more lines"));
-    let cut = body.last().is_some_and(|r| hidden(r));
-    if cut {
+    let cut = body.last().copied().filter(|r| hidden(r));
+    if cut.is_some() {
         body.pop();
     }
     // 아래에서 위로: (선택 표시, 라벨)
@@ -10998,7 +10999,12 @@ fn bare_permission_window(rows: &[String], marker: &str) -> Option<BarePermissio
         [(true, "Yes"), (false, "No")] | [(true, "Yes")] => true,
         _ => return None,
     };
-    Some(BarePermission { yes, whole: !cut && choices.len() == 2 && body.iter().any(|r| is_rule_row(r)) })
+    let rule = body.iter().any(|r| is_rule_row(r));
+    let all_shown = match cut {
+        None => rule,
+        Some(c) => !rule && c == "↑ 1 more line",
+    };
+    Some(BarePermission { yes, whole: all_shown && choices.len() == 2 })
 }
 
 /// 화면이 질문·선택 창(AskUserQuestion)인가(순수) — **승인 카드 내기**([`check_approvals`])와 **오퍼레이터 집행·지문**([`approval_screen_with`])이
@@ -11250,7 +11256,7 @@ fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates:
 /// allow 는 그 줄이 정확히 `1. Yes`(뒤 낱말 없음 · 1.1.16 재검 R2) 일 때만 Return(기본 선택 그대로 누름 · 숫자 키를 쓰지 않는 이유 = 선택 줄을 이미 대조했으므로
 /// Return 이 가장 좁다) · deny 는 Esc(claude 선택 창 꼬리 「Esc to cancel」).
 /// ★1.1.26(TICKET=cysr-1126-order-1224) 번호 없는 권한 창([`bare_permission_window`])은 `Yes` 가 골라져 있을 때만 Return 이고, `No` 면 [`FOCUS_DOWN`] 을 낸다 —
-/// 그 키는 고르기만 한다. Return 은 [`press_bare_yes`] 가 `❯ Yes` 를 본 뒤에 따로 넣는다. 창이 다 안 보이면 허용은 키 0(`window_cut`).
+/// 그 키는 고르기만 한다. Return 은 [`press_bare_yes`] 가 `❯ Yes` 를 본 뒤에 따로 넣는다. 창 내용이 다 안 보이면 허용은 키 0(`window_cut`).
 pub(crate) fn approval_actuation_bytes(
     rows: &[String],
     marker: &str,
@@ -40380,7 +40386,7 @@ mod h_machine_hold_tests {
     /// ★(1.1.25 · TICKET=cysr-1125-merge-1223) 56 → **57**: class A +1(자동 모드 확인 창 위에서 제출 Return 을 보류하는 검체 · cysr-1125-modal-tail-1223). 새 검체라 윈도우 검증력을
     /// 줄이지 않는다(그 창의 판독과 알림 검체는 윈도우에서도 돈다). Renamed `_of_57`.
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_59() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_60() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
@@ -40453,8 +40459,9 @@ mod h_machine_hold_tests {
             ("modal_tail_1125_tests", "modaltail_auto_check_window_gets_no_submit_return", 'A'),
             ("modal_tail_1125_tests", "modaltail_bare_permission_allow_picks_yes", 'C'),
             ("modal_tail_1125_tests", "modaltail_bare_permission_allow_never_presses_anything_else", 'C'),
+            ("modal_tail_1125_tests", "modaltail_bare_permission_presses_when_only_the_rule_is_hidden", 'C'),
         ];
-        assert_eq!(want.len(), 59, "결정한 집합은 59건(25 + 18 + 13 + 3)");
+        assert_eq!(want.len(), 60, "결정한 집합은 60건(25 + 18 + 14 + 3)");
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
         let mut got: Vec<(String, String, char)> = Vec::new();
@@ -40481,7 +40488,7 @@ mod h_machine_hold_tests {
         got.sort();
         let mut want_sorted: Vec<(String, String, char)> = want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect();
         want_sorted.sort();
-        assert_eq!(got.len(), 59, "윈도우 `ignore` 가 {}건이다(결정 59건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got.len(), 60, "윈도우 `ignore` 가 {}건이다(결정 60건) — 새로 더했거나 뺐다: {got:?}", got.len());
         assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 57건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }

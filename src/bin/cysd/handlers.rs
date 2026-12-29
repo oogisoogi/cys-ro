@@ -12321,8 +12321,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 &id,
                                 "approval_actuation_refused",
                                 &format!(
-                                    "승인 창 모양이 집행 조건(선택 줄 = 「1. Yes」 하나 · 번호 없는 창이면 전체가 보이고 「Yes」 로 옮겨짐)과 달라 허용을 누르지 않았다({why}) — \
-                                     좌석 화면을 직접 확인하라(cys read-screen)"
+                                    "승인 창 모양이 집행 조건(선택 줄 = 「1. Yes」 하나 · 번호 없는 창이면 전체가 보이고 「Yes」 로 옮겨짐)과 달라 허용을 누르지 않았다({why}{}) — \
+                                     좌석 화면을 직접 확인하라(cys read-screen)",
+                                    if why == "window_cut" { " · 창이 낮아 무엇을 허락하는지 다 안 보인다 — 좌석 창을 높이거나 그 창에서 직접 답하라" } else { "" }
                                 ),
                             ));
                         }

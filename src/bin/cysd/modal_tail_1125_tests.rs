@@ -45,6 +45,10 @@ const WINDOWS: &[(&str, u16, u16, &str)] = &[
     screen!("auto_check_then_permission_yes_120x12", 12, 120),
     screen!("auto_check_then_permission_120x8", 8, 120),
     screen!("auto_check_then_permission_44x12", 12, 44),
+    // TICKET=cysr-1126-approve-1224 — 밀려난 줄 수가 다른 낮은 좌석(11행 = 2줄 · 긴 명령 12행 = 3줄 · 14행 = 1줄)
+    screen!("auto_check_then_permission_120x11", 11, 120),
+    screen!("auto_check_then_permission_long_120x12", 12, 120),
+    screen!("auto_check_then_permission_long_120x14", 14, 120),
 ];
 
 /// 그 크기의 좌석에 그대로 그린다. 커서 = 마지막 선택 줄(`❯`) — 실물의 커서도 그 줄에 있다.
@@ -574,8 +578,8 @@ fn modaltail_bare_permission_allow_never_presses_anything_else() {
             bad.push(format!("{name}: {got:?} · {bytes:02x?}"));
         }
     }
-    // 창 전체가 보이지 않으면(낮은 좌석) 무엇을 허락하는지 알 수 없다 → 키 0. 거부(Esc)는 된다.
-    for (name, rows, cols, text) in WINDOWS.iter().filter(|w| w.0.contains("then_permission") && w.1 < 40) {
+    // 창 내용이 다 보이지 않으면(낮은 좌석) 무엇을 허락하는지 알 수 없다 → 키 0. 거부(Esc)는 된다. 한 줄만 밀려난 창은 아래 `…_presses_when_only_the_rule_is_hidden`.
+    for (name, rows, cols, text) in WINDOWS.iter().filter(|w| w.0.contains("then_permission") && w.1 < 40 && !w.3.contains("↑ 1 more line\n")) {
         let got = actuate(&fx, &format!("cut-{name}"), (*rows, *cols, text), true, |_| ());
         if got != (Err("window_cut"), vec![]) {
             bad.push(format!("{name}: {got:02x?}"));
@@ -604,6 +608,46 @@ fn modaltail_bare_permission_allow_never_presses_anything_else() {
     assert!(bad.is_empty(), "허용이 엉뚱한 것을 눌렀거나 답이 틀리다:\n{}", bad.join("\n"));
 }
 
+/// ★(TICKET=cysr-1126-approve-1224) 12행 좌석 — 창은 위에서부터 밀려나고 첫 줄은 늘 가로줄이다(2.1.357 실측 9~18행). 그러니 `↑ 1 more line` 이면 못 본 것은 가로줄뿐이고
+/// 명령은 다 보인다 → 허용이 듣는다. 그 밖(두 줄 이상 · 아래가 밀려남 · 선택지가 가려짐 · 누르는 사이 더 밀려남 · 다른 명령으로 바뀜)은 Return 0.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn modaltail_bare_permission_presses_when_only_the_rule_is_hidden() {
+    let fx = fx("modaltail-bare-low");
+    let low = include_str!("testdata/claude_2_1_357_auto_check_then_permission_120x12.txt");
+    let low_yes = include_str!("testdata/claude_2_1_357_auto_check_then_permission_yes_120x12.txt");
+    let long = include_str!("testdata/claude_2_1_357_auto_check_then_permission_long_120x14.txt");
+    let long_yes = long.replace(" ❯ No\n   Yes\n", "   No\n ❯ Yes\n");
+    let mut bad = Vec::new();
+    let mut check = |name: &str, screen: (u16, u16, &str), then: Option<String>, want: (Result<&'static str, &'static str>, Vec<u8>)| {
+        let got = actuate(&fx, name, screen, true, |t| if let Some(x) = then { show_sized(t, screen.0, screen.1, &x) });
+        if got != want {
+            bad.push(format!("{name}: {got:02x?} · 바라는 값 {want:02x?}"));
+        }
+    };
+    let pressed = || (Ok("return"), [DOWN, b"\r"].concat());
+    check("low", (12, 120, low), Some(low_yes.into()), pressed());
+    check("low-yes", (12, 120, low_yes), None, (Ok("return"), b"\r".to_vec()));
+    check("long", (14, 120, long), Some(long_yes), pressed());
+    // 옮긴 뒤의 화면이 같은 창이 아니다
+    let moved_only = || (Err("selected_not_yes"), DOWN.to_vec());
+    check("low-other", (12, 120, low), Some(low_yes.replace("curl -s http://127.0.0.1:9/x -o out.bin", "rm -rf build")), moved_only());
+    check("low-more-hidden", (12, 120, low), Some(low_yes.replace("↑ 1 more line", "↑ 2 more lines")), moved_only());
+    // 처음부터 다 보이지 않는다
+    for (name, from, to) in [
+        ("two", "↑ 1 more line", "↑ 2 more lines"),
+        ("eleven", "↑ 1 more line", "↑ 11 more lines"),
+        ("below", "↑ 1 more line", "↓ 1 more line"),
+        ("one-choice", "   Yes\n", ""),
+        ("rule-still-there", " Bash command\n", "────────────────────\n"),
+    ] {
+        let text = low.replace(from, to);
+        assert_ne!(text, low, "{name}");
+        check(name, (12, 120, &text), None, (Err("window_cut"), vec![]));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// 낮은 좌석에서도 그 창에 카드가 선다(전에는 창으로 못 읽어 카드도 막기도 없었다).
 #[test]
 fn modaltail_bare_permission_raises_a_card_in_short_seats() {
@@ -617,5 +661,5 @@ fn modaltail_bare_permission_raises_a_card_in_short_seats() {
         crate::governance::scan_approvals_once(&fx.daemon, &mut std::collections::HashMap::new());
         got.push((*name, fx.daemon.pending_daemon_approvals(t.id).len()));
     }
-    assert!(got.len() == 6 && got.iter().all(|g| g.1 == 1), "{got:?}");
+    assert!(got.len() == 9 && got.iter().all(|g| g.1 == 1), "{got:?}");
 }

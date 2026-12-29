@@ -423,6 +423,24 @@ class Reused(Base):
         self.assertFalse(os.path.exists(self.pack(self.KEY)))
 
 
+class KeptOnWindows(Base):
+    """윈도우의 down --purge-state 는 부서 자료를 옮기지 않고 0 으로 끝난다 — 남은 자리를 말해야 한다(TICKET=dept-purge-gap-1230)."""
+    USER, SHOWN = "한글 사용자", "행정 지원부"
+
+    def test_says_where_the_state_stays(self):
+        if not IS_WIN:      # 맥 · 리눅스에서는 운영체제 이름만 윈도우로 말하게 해 같은 갈래를 탄다
+            write(os.path.join(self.out, "bin", "uname"), "#!/bin/sh\necho MINGW64_NT-10.0\n")
+            os.chmod(os.path.join(self.out, "bin", "uname"), 0o755)
+        left = os.path.join(self.local, "cys", "cys-dept-" + self.KEY)
+        write(os.path.join(left, "transcripts.db"), "talk")
+        r = subprocess.run([BASH, os.path.join(self.packbin, "cys-dept"), "down", self.KEY, "--purge-state"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=180, env=self.env)
+        said = (r.stdout + r.stderr).decode("utf-8", "replace")
+        self.assertEqual((r.returncode, read(os.path.join(left, "transcripts.db"))), (0, b"talk"), said)
+        self.assertIn("그대로 남은 자리: " + left.replace("\\", "/"), said.replace("\\", "/"))
+        self.assertNotIn("디렉토리 없음", said)
+
+
 class Plain(Checks, Base):
     pass
 

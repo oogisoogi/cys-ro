@@ -337,7 +337,10 @@ dept_purge_state(){
   esac
   case "$(uname -s 2>/dev/null)" in
     MINGW*|MSYS*|CYGWIN*)
-      echo "[cys-dept] purge-state: Windows named pipe 부서는 state 형제 디렉토리 없음 — skip($name)" >&2
+      # 자료 폴더는 있다(dept_logdir) — 옮기지 않을 뿐이다. 앱의 확인 창과 끝 알림도 「대화 기록은 이 컴퓨터에 그대로」 라고 말한다.
+      if [ -d "$(dept_logdir "$name")" ]; then
+        echo "[cys-dept] purge-state: 윈도우에서는 부서 자료(대화 기록)를 옮기지 않는다 — $name 자료가 그대로 남은 자리: $(dept_logdir "$name")" >&2
+      fi
       return 0 ;;
   esac
   local sd; sd="$(dept_state "$name")"

@@ -719,3 +719,74 @@ fn a_home_named_like_a_department_still_installs() {
     let mac = Mac::at(PathBuf::from(format!("/private/tmp/cys-dept-keep-{}", std::process::id())));
     assert!(mac.loaded());
 }
+
+/// 산 데몬 대역 — 제 소켓에서 `system.identify` 에 답하다가 `until` 이 참이 되면 소켓째 사라진다.
+fn daemon_until(home: &Path, until: impl Fn() -> bool + Send + 'static) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let sock = home.join(".local/state/cys/cys.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    l.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !until() && std::time::Instant::now() < end {
+            let Ok((c, _)) = l.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            // 붙어만 보고 바로 끊는 확인도 온다 — 그때는 두 설정이 오류를 낸다.
+            if c.set_nonblocking(false).is_err() || c.set_read_timeout(Some(std::time::Duration::from_millis(300))).is_err() {
+                continue;
+            }
+            let mut line = String::new();
+            if BufReader::new(&c).read_line(&mut line).is_ok() && !line.is_empty() {
+                let _ = writeln!(&c, "{{\"id\":1,\"ok\":true,\"result\":{{\"daemon_pid\":999999}}}}");
+            }
+        }
+        let _ = std::fs::remove_file(&sock);
+    })
+}
+
+/// 소유권 넘기기 시험의 맥. ⚠이 갈래는 `pgrep` 으로 찾은 cysd 를 `kill` 한다 — 둘 다 가짜로 막아 이 맥의 진짜 데몬에 닿지 않는다.
+fn mac_for_takeover(tag: &str) -> Mac {
+    let mac = Mac::with_user_values(tag);
+    for name in ["pgrep", "kill"] {
+        let at = mac.home.join("shim").join(name);
+        std::fs::write(&at, format!("#!/bin/sh\necho \"$*\" >> '{}/{name}.ran'\nexit 1\n", mac.home.display())).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    mac
+}
+
+/// ★1.1.29(TICKET=cysr-1126-seat-keep-1224): 넘겨받기도 launchd 의 옛 작업이 안 내려갔으면 거기서 멈춘다 — 남은 작업이 옛 데몬을 되살린다.
+#[test]
+fn a_takeover_stops_when_the_old_job_stays() {
+    let mac = mac_for_takeover("stuckjob");
+    let stuck = SHIM.replace("unload)", "unload) exit 0;; x)").replace("bootout)", "bootout) exit 0;; y)").replace("exit timeout = 5", "exit timeout = 0");
+    std::fs::write(mac.home.join("shim/launchctl"), stuck).unwrap();
+    let killed = mac.home.join("kill.ran");
+    let done = mac.home.join("done");
+    let (k, d) = (killed.clone(), done.clone());
+    let daemon = daemon_until(&mac.home, move || k.exists() || d.exists());
+    let o = mac.cys(&["daemon", "install", "--takeover"]);
+    std::fs::write(&done, "").unwrap();
+    daemon.join().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && said.contains("내려가지 않는다"), "옛 작업이 남았는데 넘겨받았다고 했다: {said}");
+    assert!(!killed.exists(), "옛 작업이 되살릴 데몬에 종료 신호를 보냈다");
+}
+
+/// 화면에 로그인하지 않은 맥(원격 접속만)은 launchd 에 물을 자리가 없다(`print` = 112) — 넘겨받기는 전처럼 옛 데몬을 끝내고 다시 등록한다.
+#[test]
+fn a_takeover_goes_on_when_nobody_is_logged_in_on_the_screen() {
+    let mac = mac_for_takeover("nogui");
+    mac.drop_job();
+    std::fs::write(mac.home.join("shim/launchctl"), SHIM.replace("print)", "print) exit 112;; z)")).unwrap();
+    let (killed, done) = (mac.home.join("kill.ran"), mac.home.join("done"));
+    let (k, d) = (killed.clone(), done.clone());
+    let daemon = daemon_until(&mac.home, move || k.exists() || d.exists());
+    let o = mac.cys(&["daemon", "install", "--takeover"]);
+    std::fs::write(&done, "").unwrap();
+    daemon.join().unwrap();
+    assert!(o.status.success() && killed.exists() && mac.loaded(), "{}", String::from_utf8_lossy(&o.stderr));
+}

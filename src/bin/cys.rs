@@ -23552,12 +23552,8 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         eprintln!("[daemon] 기존 데몬 정지 중 (소유권 이관)…");
                         // ★기존 job이 이미 launchd 적재 상태면 KeepAlive가 kill 직후 재기동해
                         // 폴링이 영영 down을 못 본다 → kill 전에 먼저 unload(KeepAlive 해제).
-                        if cys::launchd::is_loaded() {
-                            let _ = std::process::Command::new("launchctl")
-                                .args(["unload", "-w"])
-                                .arg(&path)
-                                .output();
-                        }
+                        // 안 내려갔으면 여기서 멈춘다 — 남은 작업이 옛 데몬을 되살린다(TICKET=cysr-1126-seat-keep-1224).
+                        cys::launchd::stop_registered_job().map_err(|e| e.to_string())?;
                         // ⚠ `pkill -x cysd`는 macOS comm이 15자로 잘려(/Applications/cy…)
                         // 매칭에 실패한다 → 데몬이 보고하는 self-pid로 정확히 종료한다.
                         // ★1.1.26(TICKET=cysr-1126-order-1224): `request` 는 데몬이 없으면 스스로 띄운다 — 방금 내린 데몬을 되살려 놓고 끝내게 되므로
@@ -60153,7 +60149,8 @@ mod update_repair_c_row7 {
             //   이 핀의 뜻(행 7 수리가 능력을 늘리지 않는다)은 우리 판 기준값으로 지킨다.
             //   1.1.25(cysr-1125-launchd-keep-1223): 해제의 `launchctl unload` 가 launchd.rs 로 옮겨 가 둘 다 7 → 6(능력은 늘지 않았다).
             //   1.1.26(cysr-1126-order-1224): 넘겨받기의 identify 가 데몬을 스스로 띄우지 않는 `request_on` 으로 바뀌었다(능력이 줄었다).
-            vec![("killwords", 2), ("Command::new", 6), ("launchctl", 6), ("request_on(", 1), ("\"system.", 1)],
+            //   1.1.29(cysr1129-left23-1230): 넘겨받기의 `launchctl unload` 도 launchd.rs 의 멈추기 함수로 옮겨 6 → 5.
+            vec![("killwords", 2), ("Command::new", 5), ("launchctl", 5), ("request_on(", 1), ("\"system.", 1)],
             "run_daemon_cmd capability census changed from base 4ed79fdd"
         );
         assert!(cmd.contains("let up = daemon_answers_within(&socket_path(), std::time::Duration::from_secs(4));"), "row 7");

@@ -44,6 +44,7 @@ CLI:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -99,6 +100,12 @@ try:
     from javis_report import ctx_alert_nodes as _ctx_alert_nodes, CTX_FIRE_PENDING_ALERT_S as _CTX_FIRE_PENDING_ALERT_S
 except Exception:                             # noqa: BLE001
     _ctx_alert_nodes, _CTX_FIRE_PENDING_ALERT_S = None, None
+
+#   javis_scrub : 예약 실패 줄(schedule_fail_line)의 오류 글 가리개. 부재 = 오류 글을 아예 싣지 않는다(가리지 못한 글을 내보내지 않음).
+try:
+    from javis_scrub import scrub as _scrub
+except Exception:                             # noqa: BLE001
+    _scrub = None
 
 # javis_report.py IDLE_ALERT_SECS와 동일(절대지침 B3: idle 5분+). 자기보고가 아닌 데몬 실측
 # idle_secs로만 판정한다(memory: stale self-report 함정). 여기 재정의(수집 실패 시에도 상수 필요).
@@ -1575,6 +1582,98 @@ def build_master_idle_signals(events):
     return warns, info, badges
 
 
+# ─────────────── 예약 일이 이어 실패 → 마스터 1줄 (TICKET=ux-cards-1230 · 카드 3) ───────────────
+# 왜 이 스크립트에 얹나: 데몬이 5분마다 이미 돌리고 · 마스터에게 닿는 길(wakeup 큐)과 카운터·대장을 갖췄다 — 새 예약·새 상주 0.
+# 재료 = 데몬 메모리 원장(schedule.rs JobResultLedger · RPC schedule.status 의 job_results). 데몬이 다시 뜨면 0부터 센다(그대로 받아들임).
+# 이 게이트 일 자신이 이어 실패하면 여기서는 알릴 수 없다(알리는 이가 멈춘 것).
+SCHED_FAIL_STREAK = 3
+SCHED_DETAIL_MAX = 200                        # schedule.rs JOB_RESULT_DETAIL_MAX_CHARS — 이 길이면 앞뒤가 잘린 글일 수 있다
+_SCHED_EXIT = re.compile(r"(?:text_)?command 비정상 종료\((?:Some\((-?\d+)\)|None)\):\s*", re.S)
+_SCHED_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)(\S*)")
+_SCHED_LONG = re.compile(r"(?=[A-Za-z_=+-]*\d)(?=[\d_=+-]*[A-Za-z])[A-Za-z0-9_=+-]{24,}")
+_SCHED_ROW = re.compile(r"([^\t]+)\t[^\t]* [^\t]*\t(?:push|push_queued|command)\t.*\tlast_fired=[^\t]*\t"
+                        r"result=(\?|-|[a-z]+)(?: (?:FAILING|TIMEOUT)×(\d+))?(?: non_ok×\d+)?(?:\tnote=.*)?")
+
+
+def _sched_url(m):
+    """주소는 어느 집인지만 남긴다 — 길·물음표 뒤·아이디:비밀번호에 열쇠가 섞인다(가리개는 이름 붙은 비밀만 안다)."""
+    rest = m.group(2)
+    return m.group(1) + ("" if "@" in rest else re.split(r"[/?#]", rest, maxsplit=1)[0] + "/") + "…"
+
+
+def _clip(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def schedule_error_words(kind, detail):
+    """마지막 오류를 왕초보 말로 — 비밀값·주소의 열쇠를 가린 앞부분만."""
+    if kind == "timeout":
+        return "정해진 시간 안에 끝나지 않았어요"
+    raw = str(detail or "")
+    m = _SCHED_EXIT.match(raw)
+    head = ("오류 코드 %s" % m.group(1) if m.group(1) else "도중에 끊겼어요") if m else ""
+    body = raw[m.end():] if m else raw
+    if len(raw) >= SCHED_DETAIL_MAX:          # 데몬이 자른 글 = 첫·끝 낱말이 반 토막 난 비밀일 수 있다(이름이 떨어져 가리개가 못 알아봄)
+        body = " ".join(body.split()[1:-1])
+    if _scrub is None:
+        body = "오류 글은 가리개가 없어 뺐어요"
+    else:
+        body = _clip(_SCHED_LONG.sub("(가림)", _scrub(_SCHED_URL.sub(_sched_url, body))[0]), 90) or "남긴 글 없음"
+    return " · ".join(x for x in (head, body) if x)
+
+
+def _sched_name(job_id):
+    return _clip(_scrub(str(job_id))[0] if _scrub else job_id, 60)
+
+
+def schedule_fail_line(job_id, fails, kind, detail):
+    return ("예약해 둔 일 「%s」 — %s 이어 실패했어요. 마지막 오류: %s. 고칠지는 마스터가 정해 주세요(목록 = cys schedule list)."
+            % (_sched_name(job_id), "세 번" if fails == 3 else "%d번" % fails, schedule_error_words(kind, detail)))
+
+
+def schedule_ok_line(job_id):
+    return "예약해 둔 일 「%s」 — 이어 실패하다가 다시 잘 돌았어요. 따로 할 일은 없어요." % _sched_name(job_id)
+
+
+def schedule_fail_plan(state, status):
+    """(보낼 것 [(job_id, "fail"|"ok", 글, 멱등키)], 새 state) — 순수. state = {job_id: {"at": 처음 알린 실패 시각, "told": 닿았나}}.
+
+    같은 연속 실패 = 그 뒤로 **성공이 없었던** 동안(건너뜀·적재·데몬 재시작은 끊지 않는다) → 한 줄만.
+    """
+    results, ids = status["job_results"], {j["id"] for j in status["jobs"]}
+    out, new = [], {k: dict(v) for k, v in (state or {}).items() if k in ids}
+    for jid in sorted(ids & set(results)):
+        e, rec = results[jid], new.get(jid)
+        fails, at, ok_at = int(e.get("consecutive_failures") or 0), e.get("last_result_at") or 0, e.get("last_ok_at")
+        ok_since = rec is not None and (e.get("last_result") == "ok" or (ok_at is not None and ok_at > rec["at"]))
+        if fails >= SCHED_FAIL_STREAK and (rec is None or not rec["told"] or ok_since):
+            if rec is None or ok_since:
+                rec = new[jid] = {"at": at, "told": False}
+            out.append((jid, "fail", schedule_fail_line(jid, fails, e.get("last_result"), e.get("last_detail")),
+                        "schedule-fail-%s" % rec["at"]))
+        elif fails == 0 and ok_since:
+            out.append((jid, "ok", schedule_ok_line(jid), "schedule-ok-%s" % rec["at"]))
+    return out, new
+
+
+def parse_schedule_list(text):
+    """`cys schedule list` 글 → (schedule.status 와 같은 꼴, 못 읽은 줄 수). 윈도우용 — 오류 글·성공 시각은 이 글에 없다(None)."""
+    jobs, results, unread = [], {}, 0
+    for line in text.splitlines():
+        m = _SCHED_ROW.fullmatch(line)
+        if not m:
+            unread += "\tlast_fired=" in line    # 여러 줄 명령 = 이름이 앞줄에 있어 못 잇는다
+            continue
+        jid, kind, fails = m.groups()
+        jobs.append({"id": jid})
+        if kind == "?":
+            results = None                      # 원장을 모르는 옛 데몬
+        elif kind != "-" and results is not None:
+            results[jid] = {"last_result": kind, "consecutive_failures": int(fails or 0)}
+    return {"jobs": jobs, "job_results": results}, unread
+
+
 # ─────────────────────────── 외부 명령 Runner(주입 가능) ───────────────────────────
 
 class Runner:
@@ -1748,6 +1847,36 @@ class Runner:
             latest = max(latest, ack_latest)
         return True, events, latest
 
+    def schedule_status(self):
+        """(ok, status|None, err|None) — 예약 결과 원장(읽기만). unix = 소켓 1왕복 · 윈도우(named pipe) = `cys schedule list` 글."""
+        if DEADMAN_STRUCTURALLY_NA:
+            try:
+                r = subprocess.run([self.cys_bin, "schedule", "list"], stdin=subprocess.DEVNULL, capture_output=True,
+                                   timeout=self.timeout, env=dict(os.environ, CYS_NO_AUTOSTART="1"), **NOWIN)
+            except (subprocess.SubprocessError, OSError) as e:
+                return False, None, str(e)[:60]
+            if r.returncode != 0:
+                return False, None, "schedule list exit=%d" % r.returncode
+            st, unread = parse_schedule_list(r.stdout.decode("utf-8", "replace"))
+            return True, st, "못 읽은 줄 %d" % unread if unread else None
+        buf, deadline = b"", time.time() + 3
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(3)
+                s.connect(resolve_socket_path())
+                s.sendall(b'{"id":"report-gate-schedule","method":"schedule.status","params":{}}\n')
+                while b"\n" not in buf and len(buf) < 8 << 20 and time.time() < deadline:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            v = json.loads(buf.split(b"\n", 1)[0].decode("utf-8", "replace"))
+        except (OSError, ValueError) as e:
+            return False, None, str(e)[:60]
+        if not (isinstance(v, dict) and v.get("ok") is True and isinstance(v.get("result"), dict)):
+            return False, None, "응답 꼴 다름"
+        return True, v["result"], None
+
     def task_snapshot(self):
         """(ok, rows|None, err) — javis_task.py list(전건 JSON). P3 데드락 술어의 원장 증거."""
         script = os.path.join(self.pack_bin, "javis_task.py")
@@ -1811,6 +1940,7 @@ class Gate:
         #   `_judge_and_route`(배지 배열을 새로 만든다)보다 **먼저** 돌기 때문에, 사실만 여기
         #   담아 두고 배지·사유는 판정 쪽에서 낸다(그러지 않으면 배지가 그 자리에서 지워진다).
         self._expired_undelivered = []
+        self._sched_notes = []       # 예약 실패 점검이 이번 대장에 남길 사유(카드 3)
 
     # ── 최종 stdout 1줄: schedule.command_done 텔레메트리에 실린다(데드맨 1차 강화·P0 확정) ──
     #    ★W5 N6b: `gate_signal=<name>` 토큰은 **state 를 못 쓰는 상황의 유일한 출구**다.
@@ -1953,6 +2083,7 @@ class Gate:
             #   이번 주기의 억제/재시도 판정 입력이기 때문이다.
             self._reconcile_inflight(counters, now_epoch)
             seen_gc(self.state_dir, now_epoch, self.seen_ttl)
+            self._sched_notes = self._watch_schedules(shadow, counters)
             report = self._judge_and_route(shadow, counters)
             counters["failopen_streak"] = 0
             self._write_counters(counters)
@@ -2098,6 +2229,35 @@ class Gate:
                     #   같은 사건을 다시 enqueue 한다(원본이 살아 있는데 중복 배달).
                     seen_mark(self.state_dir, rec["key"], now_epoch, first_ts=now_epoch)
 
+    def _watch_schedules(self, shadow, counters):
+        """예약 일의 이어진 실패·풀림을 마스터에게 1줄씩. 돌려줌 = 대장 사유. 판정(WARN·QUIET)과 섞지 않고, 여기서 무엇이 나도 게이트는 돈다."""
+        try:
+            fn = getattr(self.runner, "schedule_status", None)
+            ok, status, err = fn() if fn else (False, None, "runner_no_schedule_status")
+            if not ok or not isinstance(status.get("job_results"), dict):
+                return ["schedule_watch:확인 못 함(%s)" % (err or "결과 원장 없음")]
+            notes = ["schedule_watch:확인 못 함(%s)" % err] if err else []
+            lines, state = schedule_fail_plan(counters.get("schedule_fail"), status)
+            if shadow:
+                return notes
+            counters["schedule_fail"] = state
+            sent = []
+            for jid, what, line, idem in lines:
+                #   대기 칸은 일마다 따로(한 칸 = 뒷줄이 앞줄을 덮는다) · 이름은 해시(한글 id 는 칸 이름에서 모두 `_` 로 접혀 겹친다)
+                task = "schedule-fail-%s" % hashlib.sha256(jid.encode("utf-8")).hexdigest()[:8]
+                if self._enqueue("master", task, line, idem, SEV_WARN)[0] == 0:
+                    sent.append((jid, what))
+            if lines and not (sent and self.runner.drain("master")[1] > 0):
+                return notes + ["schedule_watch:배달 대기 %d" % len(lines)]   # told 를 안 세워 다음 주기에 같은 멱등키로 다시
+            for jid, what in sent:
+                if what == "ok":
+                    state.pop(jid, None)
+                else:
+                    state[jid]["told"] = True
+            return notes + ["schedule_watch:%s:%s" % (what, _sched_name(jid)) for jid, what in sent]
+        except Exception as e:                   # noqa: BLE001
+            return ["schedule_watch:확인 못 함(%s)" % type(e).__name__]
+
     def _judge_and_route(self, shadow, counters):
         now_epoch = self.now_epoch_fn()
         now_iso = self.now_iso_fn()
@@ -2105,7 +2265,7 @@ class Gate:
         self._push_log = []
 
         ok, report, err = self.runner.collect_report()
-        reasons = []
+        reasons = list(self._sched_notes)
         # ★성찰 R4 N9: 만료로 폐기된 미배달 critical 을 **관측 가능하게** 낸다. 종전 만료 갈래는
         #   badge·evt·ledger 어느 것도 남기지 않아, 함대는 "critical 이 아무도 읽지 않은 채 버려졌다"
         #   를 알 방법이 없었다(배달 계수는 그대로라 대장만 보면 정상으로 보인다).

@@ -9996,7 +9996,7 @@ async function purgeDept(ws: Workspace) {
       } else if (/"state_dir_gone"\s*:\s*false/.test(String(e)) && IS_WINDOWS) {
         stickyToast(failId, "watchdog", "부서 완전 삭제 실패", "부서 자료가 남아 있습니다. 이 알림을 앱 관리자에게 보여 주고 자료 보관을 요청해 주세요.", undefined, String(e));
       } else {
-        stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서는 삭제되지 않았습니다. 다시 시도해 주세요.`, undefined, String(e));
+        stickyToast(failId, "watchdog", "부서 완전 삭제 실패", `${nm} 부서를 끝까지 지우지 못했습니다. 부서가 이미 꺼졌을 수 있습니다. 다시 시도해 주세요.`, undefined, String(e));
       }
       return;
     }

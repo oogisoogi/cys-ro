@@ -82,7 +82,7 @@ MUTS = {
     "late": [("cys-dept", MOVE_IN_LOCK, "    if False:\n")],
 }
 # 고침 앞(1.1.28)의 꼴 = 닫은 뒤에 잠금도 확인도 없이 옮김(새 부서의 팩이 휴지통으로 간다)
-MUTS["gap"] = MUTS["late"] + [("javis_org.py", "            if now is not None and (expect_absent or r.returncode == 0 or now.get(\"gen\") != e.get(\"gen\")):\n",
+MUTS["gap"] = MUTS["late"] + [("javis_org.py", "            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get(\"gen\") != e.get(\"gen\")):\n",
                                "            if now is not None and expect_absent:\n"),
                               ("javis_org.py", "        _fcntl.flock(f, _fcntl.LOCK_EX)\n", ""),
                               ("javis_org.py", "            _msvcrt.locking(f.fileno(), _msvcrt.LK_LOCK, 1)\n", "")]
@@ -492,6 +492,30 @@ class Reused(Base):
         write(os.path.join(self.state(self.KEY), "transcripts.db"), "talk old")
         self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.when_freed("launch " + self.KEY))
         self.state_parted({"transcripts.db": b"talk old"})
+
+    @unittest.skipIf(IS_WIN, "윈도우는 상태 폴더를 옮기지 않는다")
+    def test_state_cannot_move_then_relaunch(self):
+        # 팩은 휴지통으로 갔고 상태 폴더만 못 옮긴 뒤 같은 이름이 되살아남 — 「아무것도 옮기지 않음」 이라고 하지 않는다
+        self.never_talked()
+        write(os.path.join(self.state(self.KEY), "transcripts.db"), "talk old")
+        write(self.trashed("state"), "같은 이름의 파일이 이미 있다")
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.when_freed("launch " + self.KEY))
+        self.assertEqual((rc, self.acts[0], self.files(self.trashed("pack"))), (1, ["down", 3], [self.OLD]), self.said)
+        self.assertNotIn("아무것도 옮기지 않음", self.said)
+        self.assertIn("옛 부서는 지워짐", self.said)
+
+    def test_lock_lost_after_engine_stops(self):
+        # 엔진을 끈 뒤 번호를 푸는 자리에서 잠금을 못 잡음(윈도우 · 끝 코드 11) — 「거부」 가 아니라 꺼졌다고 말한다
+        lock = "lf=open(p+'.lock','w'); _lk(lf)\n"
+        fn = "        _mark('open'); shutil.move(src,dst); _mark('complete')\n"
+        self.patch([("cys-dept", fn + lock, fn + "sys.stderr.write('[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다\\n'); sys.exit(11)\n" + lock)])
+        reg = self.depts()
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.engines[self.KEY].wait(30)
+        self.assertEqual((rc, self.acts, sorted(self.depts())), (1, [["down", 11]], sorted(reg)), self.said)
+        self.assertNotIn("거부", self.said)
+        self.assertIn("엔진은 이미 꺼졌", self.said)
+        self.assertEqual((self.files(self.pack(self.KEY)), self.files(self.state(self.KEY))), ([self.OLD], ["transcripts.db"]))
 
     @unittest.skipIf(IS_WIN, "윈도우는 상태 폴더를 옮기지 않는다")
     def test_state_same_stamp_is_not_nested(self):

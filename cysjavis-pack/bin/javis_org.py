@@ -829,8 +829,8 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         env["CYS_DEPT_EXPECT_ABSENT"] = "1"
     r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, **NOWIN)
     actions.append(("down", r.returncode))
-    # ★B11: 울타리 거부(9 세대 불일치 · 10 다른 닫기 진행 중 · 11 잠금 실패) = teardown 이 시작되지 않았다 —
-    #   pack·workdir 격리도 하지 않는다(그 번호의 지금 부서는 남의 것이다).
+    # ★B11: 9 세대 불일치 · 10 다른 닫기 진행 중 · 11 잠금 실패 = 자료를 하나도 안 옮겼다 — pack·workdir 격리도 하지 않는다(그 번호의
+    #   지금 부서는 남의 것이다). 대개 닫기가 시작되지 않은 것이지만, 9·11 은 엔진을 끈 뒤 번호를 푸는 자리에서도 난다(「거부」 라고 하지 않는다).
     # ★0.14.31 P6 R1 (두 리뷰어 blocking): 거부 또는 종료 완료 미확인 시 격리를 중단한다.
     #   `cys-dept down` 의 아래 rc는 종료 완료의 근거가 될 수 없다 —
     #     7 = 단일소유 강제 거부(env 절 또는 데몬 권위 절 · cys-dept 가드)
@@ -846,7 +846,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   ★그 밖의 비0(예: 3 = teardown 은 끝났고 state 격리만 실패)은 종전 계약대로
     #   best-effort 격리를 계속한다(사용자 회수 표면 최대화 · 기존 핀 불변).
     if r.returncode in (9, 10, 11):
-        sys.stderr.write("[destroy] %s: cys-dept down 울타리 거부(rc=%d) — 격리 없이 중단 · %s\n"
+        sys.stderr.write("[destroy] %s: cys-dept down 이 멈춤(rc=%d) — 아무것도 옮기지 않음 · %s\n"
                          % (name, r.returncode, (r.stderr or "").strip()[:300]))
         return actions
     if r.returncode == 13:   # 팩을 못 옮겨 번호를 풀지 않았다 — 등록이 남아 있어 같은 확인으로 다시 지울 수 있다
@@ -871,8 +871,9 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
                          % (name, r.returncode, (r.stderr or "").strip()[:300]))
         # 엔진을 끄기 앞에 실패했으면(목록 파일을 못 씀 · 디스크 꽉 참) 부서가 살아 있다 — 아무것도 옮기지 않는다(TICKET=dept-purge-gap-1230).
         #   끝 코드로는 못 가른다(1 은 엔진을 끈 뒤에도 난다). 울타리는 엔진을 끄기 앞에 등록의 closing 을 새로 적으므로, 그대로면 못 지난 것이다.
+        #   3 은 번호까지 푼 뒤의 실패다 — 표식이 같아 보여도 같은 이름으로 되살아난 새 등록이다(TICKET=purge-state-1230).
         now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
-        if now is not None and now.get("closing") == e.get("closing"):
+        if r.returncode != 3 and now is not None and now.get("closing") == e.get("closing"):
             sys.stderr.write("[destroy] %s: 닫기를 시작하지 못해 아무것도 옮기지 않음 — 잠시 뒤 다시\n" % name)
             return actions
     # ★S8 M3: 내가 옮기는 동안을 표식으로 알린다 — **옮길 것이 실제로 있을 때만** 쓴다(표식 때문에
@@ -885,7 +886,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     if pack_moved:
         actions.append(("quarantine_pack", pack_dest))
         pack = None
-    # 다시 등록됐는지 보는 것과 (위에서 안 옮겨진) 팩을 옮기는 것을 등록 목록 잠금 하나로 묶는다. down 이 0 으로 끝났으면 옛 등록은 이미
+    # 다시 등록됐는지 보는 것과 (위에서 안 옮겨진) 팩을 옮기는 것을 등록 목록 잠금 하나로 묶는다. down 이 0 · 3 으로 끝났으면 옛 등록은 이미
     #   지워졌으므로 지금 있는 것은 새 부서다(launch 로 되살린 등록은 세대가 없어 세대만으로는 못 가른다).
     lf = open(DEPTS + ".lock", "w") if purge else None
     try:
@@ -894,7 +895,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
                 sys.stderr.write("[destroy] %s: 다른 부서 작업이 끝나지 않아 팩 폴더를 옮기지 못함(부서는 이미 닫힘) — 잠시 뒤 완전 삭제를 다시\n" % name)
                 return actions + [("pack_kept", 11)]
             now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
-            if now is not None and (expect_absent or r.returncode == 0 or now.get("gen") != e.get("gen")):
+            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get("gen") != e.get("gen")):
                 sys.stderr.write("[destroy] %s 번호가 다시 등록돼 %s — 부서 목록을 새로 확인하세요\n"
                                  % (name, "새 부서는 그대로 둠(옛 부서는 지워짐)" if pack_moved else "팩을 옮기지 않음"))
                 return actions + [("gen_mismatch", 9)]

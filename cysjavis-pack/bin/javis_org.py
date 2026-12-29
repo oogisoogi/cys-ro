@@ -821,7 +821,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         actions.append(("down", 127))
         sys.stderr.write("[destroy] %s: %s — down 불가\n" % (name, e))
         return actions  # down 실패로 cmd_destroy가 비0 판정
-    # 팩은 cys-dept 가 번호를 푸는 잠금 안에서 옮긴다(TICKET=dept-purge-gap-1230). 거기서 못 옮긴 것만 아래 3)이 옮긴다.
+    # 팩은 cys-dept 가 번호를 푸는 잠금 안에서 옮긴다(TICKET=dept-purge-gap-1230 · 못 옮기면 번호를 안 풀고 13). 아래 3)은 down 이 거기까지 못 간 때만 쓰인다.
     env = {**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or "", "CYS_DEPT_PURGE_PACK": "1" if purge else ""}
     pack_dest = os.path.join(trash_dir, "pack")
     pack_dest_was = os.path.isdir(pack_dest)
@@ -848,6 +848,9 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     if r.returncode in (9, 10, 11):
         sys.stderr.write("[destroy] %s: cys-dept down 울타리 거부(rc=%d) — 격리 없이 중단 · %s\n"
                          % (name, r.returncode, (r.stderr or "").strip()[:300]))
+        return actions
+    if r.returncode == 13:   # 팩을 못 옮겨 번호를 풀지 않았다 — 등록이 남아 있어 같은 확인으로 다시 지울 수 있다
+        sys.stderr.write("[destroy] %s: %s\n" % (name, ((r.stderr or "").strip().splitlines() or [""])[-1]))
         return actions
     if r.returncode in (2, 7, 12):
         reason = (
@@ -876,7 +879,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     if pack_moved:
         actions.append(("quarantine_pack", pack_dest))
         pack = None
-    # 다시 등록됐는지 보는 것과 (위에서 못 옮긴) 팩을 옮기는 것을 등록 목록 잠금 하나로 묶는다. down 이 0 으로 끝났으면 옛 등록은 이미
+    # 다시 등록됐는지 보는 것과 (위에서 안 옮겨진) 팩을 옮기는 것을 등록 목록 잠금 하나로 묶는다. down 이 0 으로 끝났으면 옛 등록은 이미
     #   지워졌으므로 지금 있는 것은 새 부서다(launch 로 되살린 등록은 세대가 없어 세대만으로는 못 가른다).
     lf = open(DEPTS + ".lock", "w") if purge else None
     try:

@@ -69,7 +69,7 @@ fi
 exit $rc
 '''
 
-MOVE_IN_LOCK = "    if pack and os.path.isdir(pack):   # 못 옮기면 그대로 둔다 — 부른 쪽(javis_org destroy)이 다시 등록됐는지 보고 옮긴다\n"
+MOVE_IN_LOCK = "    if pack and os.path.isdir(pack):   # 팩을 먼저 옮기고 번호를 푼다 — 못 옮기면 번호를 풀지 않는다(풀면 새 부서가 옛 팩을 물려받는다)\n"
 MUTS = {
     "seen": [("cys-dept", "    if seen is not None:\n", "    if False:\n")],
     "gen": [("cys-dept", "    if seen is not None:\n", "    if False:\n"),
@@ -353,15 +353,15 @@ class Reused(Base):
         self.assertNotIn(self.OLD, self.files(self.pack(self.KEY)), KEPT + "(옛 부서의 기억이 새 부서에 남았다): " + self.said)
         self.assertEqual(self.files(trash), [self.OLD], KEPT + "(휴지통에 옛 팩만 있어야 한다): " + self.said)
 
-    def created(self):
+    def created(self, key=None):
         """진짜 만들기가 끝나기를 기다려 새 부서의 세대를 본다."""
         rc, end = os.path.join(self.out, "create.rc"), time.time() + 60
         while not os.path.exists(rc) and time.time() < end:
             time.sleep(0.05)
         log = read(os.path.join(self.out, "create.log")).decode("utf-8", "replace")
         self.assertTrue(os.path.exists(rc), "만들기가 안 끝남: " + log)
-        self.assertEqual((read(rc).strip(), log.split()[-1:]), (b"0", [self.KEY]), log)
-        self.assertNotIn(self.depts()[self.KEY]["gen"], (None, self.GEN))
+        self.assertEqual((read(rc).strip(), log.split()[-1:]), (b"0", [key or self.KEY]), KEPT + "(만들기가 받은 번호): " + log)
+        self.assertNotIn(self.depts()[key or self.KEY]["gen"], (None, self.GEN))
 
     def never_talked(self):
         # 대화 기록이 남은 번호는 만들기가 건너뛴다 — 기록 없는 부서라야 같은 번호를 받는다
@@ -402,6 +402,54 @@ class Reused(Base):
         self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("during", {}))
         self.created()
         self.parted()
+
+    def test_pack_cannot_move_keeps_the_number(self):
+        # 팩을 못 옮기면(휴지통 자리가 이미 참 · 윈도우의 열린 파일) 번호를 풀지 않는다 — 바로 뒤의 만들기는 다른 번호를 받고, 다시 지우면 끝난다
+        self.never_talked()
+        used = os.path.join(self.home, ".local", "state", "cys-trash", "%s-%s" % (self.KEY, STAMP), "pack", "앞에 지운 것.md")
+        write(used, "old")
+        reg = self.depts()
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("create", {}))
+        self.created("dept-4")
+        self.assertEqual((rc, self.acts), (1, [["down", 13]]), self.said)
+        self.assertIn("번호를 그대로 둠", self.said)
+        self.assertEqual((self.files(self.pack(self.KEY)), self.depts()[self.KEY]["gen"], read(used)), ([self.OLD], self.GEN, b"old"))
+        self.assertEqual(sorted(self.depts()), sorted(list(reg) + ["dept-4"]))
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), CYS_TRASH_STAMP="333")
+        self.assertEqual((rc, [a[0] for a in self.acts], self.KEY in self.depts()), (0, ["down", "quarantine_pack", "verify"], False), self.said)
+
+    def reap(self):
+        r = subprocess.run([BASH, os.path.join(self.packbin, "cys-dept"), "reap"], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=180, env=self.env)
+        self.said = (r.stdout + r.stderr).decode("utf-8", "replace")
+        return r.returncode
+
+    def test_reap_leaves_a_department_being_closed(self):
+        # 완전 삭제가 엔진을 끈 뒤 번호를 풀기 전에 회수가 돌아도 번호를 먼저 풀지 않는다 · 닫던 쪽이 죽었으면 종전처럼 회수한다
+        for n in self.names:
+            if n != self.KEY:
+                d = self.depts()
+                d.pop(n)
+                self.put(d)
+        os.remove(os.path.join(self.engdir, self.KEY))
+        d = self.depts()
+        d[self.KEY]["closing"] = {"pid": self.engines["dept-1"].pid, "at": time.time()}
+        self.put(d)
+        self.assertEqual((self.reap(), self.depts()), (0, d), KEPT + "(닫는 중인 등록): " + self.said)
+        self.engines["dept-1"].kill()
+        self.engines["dept-1"].wait()
+        self.assertEqual((self.reap(), self.depts()), (0, {}), self.said)
+
+    def test_another_close_owns_the_new_department(self):
+        # 옛 등록이 없어진 번호로 새 부서가 생겨 다른 닫기가 표식을 남겼다 — 앞의 완전 삭제는 그 부서를 지우지 않는다
+        new = self.depts()
+        new[self.KEY] = dict(new[self.KEY], gen="g-brand-new", closing={"pid": self.engines["dept-1"].pid, "at": time.time()})
+        p = os.path.join(self.out, "new.json")
+        self.put(new, p)
+        write(os.path.join(self.out, "bin", "cys"), FAKE_CYS.replace("if [ \"$1\" = ping ]", "if [ \"$1\" = hooks-prune ]; then cp \"$WP_NEWREG\" \"$WP_REG\"; fi\nif [ \"$1\" = ping ]"))
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), WP_NEWREG=p.replace("\\", "/"), WP_REG=self.reg.replace("\\", "/"))
+        self.assertEqual((rc, self.acts, self.depts()), (1, [["down", 9]], new), KEPT + "(새 부서의 등록): " + self.said)
+        self.assertEqual(self.files(self.pack(self.KEY)), [self.OLD], KEPT + "(새 부서의 팩): " + self.said)
 
     def test_lock_not_taken_then_retry(self):
         # 윈도우에서 다른 작업이 목록 잠금을 10초 넘게 쥐면 팩을 두고 그렇게 말한다 — 앱이 다음에 부르는 「남은 것만 지우기」 로 끝난다

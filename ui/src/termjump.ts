@@ -16,7 +16,7 @@ export function termJumpLabel(t: JumpTerm): string | null {
   return jumpLabel(0, farFromBottom({ scrollTop: b.viewportY, clientHeight: t.rows, scrollHeight: b.baseY + t.rows }));
 }
 
-/** 단추를 만들어 host(터미널 칸)에 얹는다. resume = 다시 따라가기. 돌려주는 paint 를 그리기·출력 뒤에 부른다. */
+/** 단추를 만들어 host(xterm 제 요소 — 휠이 xterm 으로 올라간다)에 얹는다. resume = 다시 따라가기. 돌려주는 paint 를 그리기·출력 뒤에 부른다. */
 export function mountTermJump(host: HTMLElement, term: JumpTerm, resume: () => void): { el: HTMLButtonElement; paint: () => void } {
   const el = document.createElement("button");
   el.type = "button";

@@ -1590,7 +1590,9 @@ SCHED_FAIL_STREAK = 3
 SCHED_DETAIL_MAX = 200                        # schedule.rs JOB_RESULT_DETAIL_MAX_CHARS — 이 길이면 앞뒤가 잘린 글일 수 있다
 _SCHED_EXIT = re.compile(r"(?:text_)?command 비정상 종료\((?:Some\((-?\d+)\)|None)\):\s*", re.S)
 _SCHED_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)(\S*)")
-_SCHED_LONG = re.compile(r"(?=[A-Za-z_=+-]*\d)(?=[\d_=+-]*[A-Za-z])[A-Za-z0-9_=+-]{24,}")
+_SCHED_PAIR = re.compile(r"([?&=])[^\s?&]+")     # 이름=값 · ?a=b&c=d 의 값(주소 앞머리가 없는 길에도 열쇠가 붙는다)
+_SCHED_MIX = re.compile(r"(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{10,}")   # 글자와 숫자가 섞인 긴 낱말 = 열쇠일 수 있음(커밋 번호도 가려짐 — 안전 쪽)
+SCHED_LINES_PER_RUN = 5                       # 한 회차에 보내는 상한 — 나머지는 다음 회차(게이트가 잠금을 오래 쥐지 않게)
 _SCHED_ROW = re.compile(r"([^\t]+)\t[^\t]* [^\t]*\t(?:push|push_queued|command)\t.*\tlast_fired=[^\t]*\t"
                         r"result=(\?|-|[a-z]+)(?: (?:FAILING|TIMEOUT)×(\d+))?(?: non_ok×\d+)?(?:\tnote=.*)?")
 
@@ -1606,6 +1608,13 @@ def _clip(s, n):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _sched_clean(s):
+    """남이 쓴 글(오류 글 · 일 이름)에서 비밀일 수 있는 것을 뺀다. 가리개가 없으면 None = 싣지 않는다."""
+    if _scrub is None:
+        return None
+    return _SCHED_MIX.sub("(가림)", _SCHED_PAIR.sub(r"\1…", _SCHED_URL.sub(_sched_url, _scrub(s)[0])))
+
+
 def schedule_error_words(kind, detail):
     """마지막 오류를 왕초보 말로 — 비밀값·주소의 열쇠를 가린 앞부분만."""
     if kind == "timeout":
@@ -1614,17 +1623,23 @@ def schedule_error_words(kind, detail):
     m = _SCHED_EXIT.match(raw)
     head = ("오류 코드 %s" % m.group(1) if m.group(1) else "도중에 끊겼어요") if m else ""
     body = raw[m.end():] if m else raw
-    if len(raw) >= SCHED_DETAIL_MAX:          # 데몬이 자른 글 = 첫·끝 낱말이 반 토막 난 비밀일 수 있다(이름이 떨어져 가리개가 못 알아봄)
-        body = " ".join(body.split()[1:-1])
-    if _scrub is None:
+    body = _sched_clean(body)
+    if body is None:
         body = "오류 글은 가리개가 없어 뺐어요"
     else:
-        body = _clip(_SCHED_LONG.sub("(가림)", _scrub(_SCHED_URL.sub(_sched_url, body))[0]), 90) or "남긴 글 없음"
+        if len(raw) >= SCHED_DETAIL_MAX:      # 데몬이 자른 글 = 이름표가 잘려 나간 비밀(「…ssword: 값」)은 가리개가 못 알아본다 → 앞 세 낱말·끝 낱말을 버림
+            body = " ".join(body.split()[3:-1])
+        body = _clip(body, 90) or "남긴 글 없음"
     return " · ".join(x for x in (head, body) if x)
 
 
+def _sched_key(job_id):
+    """일마다 다른 짧은 표지 — 대기 칸 이름(한글 id 는 `_` 로 접혀 겹침)과 대장 사유(이름은 stdout 요약에 실려 신호로 읽힐 수 있음)에 쓴다."""
+    return hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:8]
+
+
 def _sched_name(job_id):
-    return _clip(_scrub(str(job_id))[0] if _scrub else job_id, 60)
+    return _clip(_sched_clean(str(job_id)) or "이름은 가리개가 없어 뺌 #" + _sched_key(job_id), 60)
 
 
 def schedule_fail_line(job_id, fails, kind, detail):
@@ -1636,24 +1651,26 @@ def schedule_ok_line(job_id):
     return "예약해 둔 일 「%s」 — 이어 실패하다가 다시 잘 돌았어요. 따로 할 일은 없어요." % _sched_name(job_id)
 
 
-def schedule_fail_plan(state, status):
-    """(보낼 것 [(job_id, "fail"|"ok", 글, 멱등키)], 새 state) — 순수. state = {job_id: {"at": 처음 알린 실패 시각, "told": 닿았나}}.
+def schedule_fail_plan(state, status, partial=False):
+    """(보낼 것 [(job_id, "fail"|"ok", 글, 멱등키)], 새 state) — 순수. state = {job_id: {"at": 처음 본 실패 시각, "told": 닿았나, "line": 그 글}}.
 
     같은 연속 실패 = 그 뒤로 **성공이 없었던** 동안(건너뜀·적재·데몬 재시작은 끊지 않는다) → 한 줄만.
+    partial = 목록을 일부만 읽음 → 안 보이는 일을 지워진 것으로 보지 않는다.
+    두 점검 사이에 세 번 실패했다가 스스로 풀린 것은 말하지 않는다(원장에 남지 않음).
     """
     results, ids = status["job_results"], {j["id"] for j in status["jobs"]}
-    out, new = [], {k: dict(v) for k, v in (state or {}).items() if k in ids}
-    for jid in sorted(ids & set(results)):
-        e, rec = results[jid], new.get(jid)
+    out, new = [], {k: dict(v) for k, v in (state or {}).items() if partial or k in ids}
+    for jid in sorted(ids & (set(results) | set(new))):
+        e, rec = results.get(jid) or {}, new.get(jid)
         fails, at, ok_at = int(e.get("consecutive_failures") or 0), e.get("last_result_at") or 0, e.get("last_ok_at")
         ok_since = rec is not None and (e.get("last_result") == "ok" or (ok_at is not None and ok_at > rec["at"]))
-        if fails >= SCHED_FAIL_STREAK and (rec is None or not rec["told"] or ok_since):
-            if rec is None or ok_since:
-                rec = new[jid] = {"at": at, "told": False}
-            out.append((jid, "fail", schedule_fail_line(jid, fails, e.get("last_result"), e.get("last_detail")),
-                        "schedule-fail-%s" % rec["at"]))
-        elif fails == 0 and ok_since:
+        if fails >= SCHED_FAIL_STREAK and (rec is None or ok_since):
+            rec, ok_since = {"at": at, "told": False, "line": schedule_fail_line(jid, fails, e.get("last_result"), e.get("last_detail"))}, False
+            new[jid] = rec
+        if rec and ok_since and fails == 0:
             out.append((jid, "ok", schedule_ok_line(jid), "schedule-ok-%s" % rec["at"]))
+        elif rec and not rec["told"] and not ok_since:
+            out.append((jid, "fail", rec["line"], "schedule-fail-%s" % rec["at"]))
     return out, new
 
 
@@ -1940,7 +1957,6 @@ class Gate:
         #   `_judge_and_route`(배지 배열을 새로 만든다)보다 **먼저** 돌기 때문에, 사실만 여기
         #   담아 두고 배지·사유는 판정 쪽에서 낸다(그러지 않으면 배지가 그 자리에서 지워진다).
         self._expired_undelivered = []
-        self._sched_notes = []       # 예약 실패 점검이 이번 대장에 남길 사유(카드 3)
 
     # ── 최종 stdout 1줄: schedule.command_done 텔레메트리에 실린다(데드맨 1차 강화·P0 확정) ──
     #    ★W5 N6b: `gate_signal=<name>` 토큰은 **state 를 못 쓰는 상황의 유일한 출구**다.
@@ -2083,7 +2099,6 @@ class Gate:
             #   이번 주기의 억제/재시도 판정 입력이기 때문이다.
             self._reconcile_inflight(counters, now_epoch)
             seen_gc(self.state_dir, now_epoch, self.seen_ttl)
-            self._sched_notes = self._watch_schedules(shadow, counters)
             report = self._judge_and_route(shadow, counters)
             counters["failopen_streak"] = 0
             self._write_counters(counters)
@@ -2236,25 +2251,28 @@ class Gate:
             ok, status, err = fn() if fn else (False, None, "runner_no_schedule_status")
             if not ok or not isinstance(status.get("job_results"), dict):
                 return ["schedule_watch:확인 못 함(%s)" % (err or "결과 원장 없음")]
+            if status["job_results"] and not status["jobs"]:     # 데몬이 schedule.json 을 못 읽으면 목록만 빈다 — 삭제로 보지 않는다
+                return ["schedule_watch:확인 못 함(예약 목록이 비어 있음)"]
             notes = ["schedule_watch:확인 못 함(%s)" % err] if err else []
-            lines, state = schedule_fail_plan(counters.get("schedule_fail"), status)
+            lines, state = schedule_fail_plan(counters.get("schedule_fail"), status, partial=bool(err))
             if shadow:
                 return notes
             counters["schedule_fail"] = state
             sent = []
-            for jid, what, line, idem in lines:
-                #   대기 칸은 일마다 따로(한 칸 = 뒷줄이 앞줄을 덮는다) · 이름은 해시(한글 id 는 칸 이름에서 모두 `_` 로 접혀 겹친다)
-                task = "schedule-fail-%s" % hashlib.sha256(jid.encode("utf-8")).hexdigest()[:8]
-                if self._enqueue("master", task, line, idem, SEV_WARN)[0] == 0:
+            for jid, what, line, idem in lines[:SCHED_LINES_PER_RUN]:
+                #   대기 칸은 일마다 따로(한 칸 = 뒷줄이 앞줄을 덮는다)
+                if self._enqueue("master", "schedule-fail-%s" % _sched_key(jid), line, idem, SEV_WARN)[0] == 0:
                     sent.append((jid, what))
             if lines and not (sent and self.runner.drain("master")[1] > 0):
-                return notes + ["schedule_watch:배달 대기 %d" % len(lines)]   # told 를 안 세워 다음 주기에 같은 멱등키로 다시
+                return notes + ["schedule_watch:배달 대기 %d" % len(lines)]   # told 를 안 세워 다음 회차에 같은 멱등키로 다시
             for jid, what in sent:
                 if what == "ok":
                     state.pop(jid, None)
                 else:
                     state[jid]["told"] = True
-            return notes + ["schedule_watch:%s:%s" % (what, _sched_name(jid)) for jid, what in sent]
+            if sent:
+                self._write_counters(counters)   # 바로 적는다 — 뒤 판정에서 죽어도 같은 줄이 다시 가지 않게
+            return notes + ["schedule_watch:%s:#%s" % (what, _sched_key(jid)) for jid, what in sent]
         except Exception as e:                   # noqa: BLE001
             return ["schedule_watch:확인 못 함(%s)" % type(e).__name__]
 
@@ -2265,7 +2283,7 @@ class Gate:
         self._push_log = []
 
         ok, report, err = self.runner.collect_report()
-        reasons = list(self._sched_notes)
+        reasons = self._watch_schedules(shadow, counters)   # 카드 3 — 본 관측(위 줄) 뒤에 둬 그 시각을 늦추지 않는다
         # ★성찰 R4 N9: 만료로 폐기된 미배달 critical 을 **관측 가능하게** 낸다. 종전 만료 갈래는
         #   badge·evt·ledger 어느 것도 남기지 않아, 함대는 "critical 이 아무도 읽지 않은 채 버려졌다"
         #   를 알 방법이 없었다(배달 계수는 그대로라 대장만 보면 정상으로 보인다).

@@ -846,12 +846,12 @@ class SchedRunner(FakeRunner):
     """예약 결과 원장(schedule.status)을 돌려주는 대역 — 꼴 = schedule.rs JobResultLedger::to_json."""
     def __init__(self, **kw):
         super().__init__(rep=report(), **kw)
-        self.jobs, self.results, self.sched_ok, self.sched_err = ["weekly-report"], {}, True, None
+        self.jobs, self.results, self.sched_ok, self.sched_err, self.partial = ["weekly-report"], {}, True, None, None
 
     def schedule_status(self):
         if not self.sched_ok:
             return False, None, self.sched_err
-        return True, {"jobs": [{"id": j} for j in self.jobs], "job_results": self.results}, None
+        return True, {"jobs": [{"id": j} for j in self.jobs], "job_results": self.results}, self.partial
 
     def set(self, fails, kind=None, at=0, ok_at=None, detail="command 비정상 종료(Some(3)): boom", job="weekly-report"):
         self.results[job] = {"last_result": kind or ("error" if fails else "ok"), "last_result_at": at, "last_ok_at": ok_at,
@@ -944,10 +944,85 @@ class ScheduleFailureNotice(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.r.told()), n)
 
+    def test_undelivered_line_survives_a_skip(self):
+        """안 닿은 채 건너뜀으로 셈이 0 이 돼도, 닿을 때까지 처음 그 글을 다시 보낸다."""
+        self.r.drain_delivered = 0
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.set(0, kind="skipped", at=11)
+        self.r.drain_delivered = 1
+        self.tick()
+        told = self.r.told()
+        self.assertEqual((len(told), told[0]), (2, told[1]))
+
+    def test_told_is_on_disk_before_the_rest_of_the_run(self):
+        """닿은 직후 게이트가 죽어도 다음 회차에 같은 줄이 다시 가지 않는다."""
+        self.r.set(3, at=10)
+        g = gate(self.t, self.r, self.clk)
+        g._write_measurement = lambda _r: (_ for _ in ()).throw(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            g.run()
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_empty_or_partial_list_is_not_a_removal(self):
+        """데몬이 schedule.json 을 못 읽으면 jobs 만 비고 결과는 남는다 · 윈도우는 일부 줄만 못 읽는다 — 둘 다 삭제가 아니다."""
+        self.r.set(3, at=10)
+        self.tick()
+        jobs, res = self.r.jobs, self.r.results
+        self.r.jobs = []
+        self.assertTrue([x for x in self.tick()["reasons"] if x.startswith("schedule_watch:확인 못 함")])
+        self.r.jobs, self.r.results, self.r.partial = ["다른 일"], {}, "못 읽은 줄 1"
+        self.tick()
+        self.r.jobs, self.r.results, self.r.partial = jobs, res, None
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_many_failures_are_spread_over_runs(self):
+        self.r.jobs = ["j%d" % i for i in range(12)]
+        for j in self.r.jobs:
+            self.r.set(3, at=10, job=j)
+        seen = []
+        for _ in range(4):
+            self.tick()
+            seen.append(len(self.r.told()))
+        self.assertEqual(seen, [5, 10, 12, 12])
+
+    def test_collect_comes_first(self):
+        order = []
+        self.r.collect_report = lambda: (order.append("collect"), (True, report(), None))[1]
+        old = self.r.schedule_status
+        self.r.schedule_status = lambda: (order.append("schedule"), old())[1]
+        self.tick()
+        self.assertEqual(order, ["collect", "schedule"], "예약 점검이 본 관측을 늦추지 않는다")
+
+    @unittest.skipIf(os.name == "nt", "sh 대역")
+    def test_real_wakeup_queue_carries_the_line(self):
+        """진짜 javis_wakeup 큐 + 가짜 cys — 마스터에게 나가는 글 한 줄 · 두 번째 회차 0."""
+        stub, calls = os.path.join(self.t, "cys"), os.path.join(self.t, "calls")
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\n[ "$1" = send ] && printf "%%s\\n" "$*" >> "%s"\nexit 0\n' % calls)
+        os.chmod(stub, 0o755)
+        keep = {k: os.environ.get(k) for k in ("CYS_BIN", "PATH", "CYS_PACK_DIR", "CYS_NO_AUTOSTART")}
+        os.environ.update(CYS_BIN=stub, PATH=self.t + os.pathsep + os.environ.get("PATH", ""), CYS_PACK_DIR=self.t, CYS_NO_AUTOSTART="1")
+        try:
+            run = G.Runner(BIN, self.t)
+            self.r.enqueue, self.r.drain = run.enqueue, run.drain
+            self.r.set(3, at=10)
+            self.tick()
+            self.tick()
+        finally:
+            for k, v in keep.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        with open(calls, encoding="utf-8") as f:
+            sent = f.read()
+        self.assertEqual(sent.count("세 번 이어 실패"), 1, sent)
+        self.assertIn("--to master", sent)
+
     def test_removed_job_is_forgotten(self):
         self.r.set(3, at=10)
         self.tick()
-        self.r.jobs, self.r.results = [], {}
+        self.r.jobs, self.r.results = ["다른 일"], {}
         self.tick()
         with open(os.path.join(self.t, "counters.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f).get("schedule_fail"), {})
@@ -985,19 +1060,40 @@ class ScheduleFailureNotice(unittest.TestCase):
 
     def test_secrets_and_url_keys_never_leave(self):
         fake = "Zq9" + "x7Kd2" * 5                       # 진짜 값 아님 — 길이만 맞춘 가짜
-        for detail in ("curl: (22) https://api.example.com/v1?key=%s&x=1 404" % fake,
+        for detail in ("GET /download?sig=%s 403" % fake[:7], "sig=%s 거절" % fake[:7], "curl: (22) https://api.example.com/v1?key=%s&x=1 404" % fake,
                        "https://user:%s@example.com/a 거절" % fake,
                        "POST https://hooks.example.com/services/T0/B0/%s 500" % fake,
                        "token=%s 만료" % fake,
                        "Authorization: Bearer %s" % fake,
                        "apiKey: %s" % fake):
             line = G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + detail)
-            self.assertNotIn(fake[:12], line, detail)
+            self.assertNoPiece(fake, line)
         # 데몬이 앞을 잘라 반 토막 난 열쇠(이름이 떨어져 나가 가리개가 못 알아봄) · 뒤가 잘린 것
-        cut = "command 비정상 종료(Some(1)): " + fake + " 뒤의 글 " + "가" * 300
-        line = G.schedule_fail_line("j", 3, "error", cut[:G.SCHED_DETAIL_MAX])
-        self.assertNotIn(fake[:12], line)
-        self.assertIn("뒤의 글", line)
+        for head in (fake, "ssword: hunterpass", "earer " + fake, "n: Basic " + fake, "Bearer " + fake[:16]):
+            cut = "command 비정상 종료(Some(1)): " + head + " 하나 둘 셋 뒤의 글 " + "가" * 300
+            line = G.schedule_fail_line("j", 3, "error", cut[:G.SCHED_DETAIL_MAX])
+            self.assertNoPiece(fake, line)
+            self.assertNotIn("hunterpass", line)
+            self.assertIn("뒤의 글", line)
+
+    def assertNoPiece(self, secret, line, n=6):
+        hit = [secret[i:i + n] for i in range(len(secret) - n + 1) if secret[i:i + n] in line]
+        self.assertEqual(hit, [], line)
+
+    def test_job_name_is_cleaned_and_never_reaches_the_ledger(self):
+        fake = "Zq9x7Kd2"
+        names = ["https://hooks.example.com/services/T1/B2/" + fake, "cb?sig=" + fake, "gate_signal=state_unwritable"]
+        self.r.jobs = names
+        for i, n in enumerate(names):
+            self.r.set(3, at=10, job=n)
+        reasons = " ".join(self.tick()["reasons"])
+        self.assertNoPiece(fake, " ".join(b for _t, b in self.r.told()) + reasons)
+        self.assertNotIn("gate_signal", reasons, "대장 사유는 stdout 요약에도 실린다 — 데몬이 신호로 읽는다")
+        old, G._scrub = G._scrub, None
+        try:
+            self.assertNoPiece(fake, G.schedule_ok_line(names[0]) + G.schedule_ok_line("token " + fake))
+        finally:
+            G._scrub = old
 
     def test_scrubber_missing_means_no_raw_error(self):
         old, G._scrub = G._scrub, None

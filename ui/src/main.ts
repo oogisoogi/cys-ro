@@ -3216,8 +3216,8 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     const b = term.buffer.active;
     return b.viewportY >= b.baseY;
   };
-  // (TICKET=ux-cards-1230 · 카드 1) 「↓ 맨 아래로」 — 바닥에서 한 화면 넘게 위일 때만. 새 타이머 0: 화면을 그릴 때(휠·끌기)와 출력이 써진 뒤(snapToBottom)에 견줄 뿐.
-  const termJump = mountTermJump(termHost, term, () => void (follow = true));
+  // (TICKET=ux-cards-1230 · 카드 1) 「↓ 맨 아래로」 — 바닥에서 한 화면 넘게 위일 때만. 새 타이머 0: 화면을 그릴 때(휠·끌기)와 출력이 써진 뒤(snapToBottom)에 견줄 뿐. xterm 제 요소 안에 둬 단추 위에서 굴린 휠도 xterm 이 받는다.
+  const termJump = mountTermJump(term.element!, term, () => void (follow = true));
   const snapToBottom = () => {
     if (follow && !atBottom()) term.scrollToBottom();
     termJump.paint();

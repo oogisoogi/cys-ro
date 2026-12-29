@@ -110,6 +110,26 @@ def main() -> int:
             check(s["text"] == "↓ 맨 아래로" and s["name"] == "맨 아래로" and s["tag"] == "BUTTON", f"글·읽어 주는 이름 ({s['text']} · {s['name']})")
             pg.screenshot(path=str(OUT / "2-scrolled-up.png"))
 
+            # 단추 위에서 굴려도 그대로 스크롤(단추가 포인터 밑에 생겨도 휠이 안 끊김)
+            b = pg.locator('#root .pane[data-sid="3"] .term-jump').bounding_box()
+            pg.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+            pg.mouse.wheel(0, -340)
+            pg.wait_for_timeout(250)
+            up = st(pg)
+            check(int(up["top"][1:5]) < int(s["top"][1:5]), f"단추 위 휠 = 터미널이 굴러감 ({s['top'][:5]} → {up['top'][:5]})")
+            s = up
+
+            # 창 폭이 바뀌어도(다시 접힘) 위를 보는 중이면 그대로 보임
+            pg.set_viewport_size({"width": 900, "height": 800})
+            pg.wait_for_timeout(400)
+            check(st(pg)["shown"] and st(pg)["inside"], "창 폭을 줄여도 보임 · 칸 안")
+            pg.set_viewport_size({"width": 1280, "height": 800})
+            pg.wait_for_timeout(400)
+            wheel(pg, 9000)  # 다시 넓히면 보던 자리가 바닥으로 가는 것은 받침(19df55ad9)도 같다 — 여기서 재지 않고 바닥에서 새로 올라간다
+            wheel(pg, -2520)
+            s = st(pg)
+            check(s["shown"], "바닥에서 다시 올라감 = 보임")
+
             # 쏟아지는 출력 300줄(30번) — 숨김 속성 변화·보던 줄·조회 수
             pg.evaluate("""() => { const b = document.querySelector('#root .pane[data-sid="3"] .term-jump'); window.__FLIPS = 0; new MutationObserver((m) => (window.__FLIPS += m.length)).observe(b, { attributes: true, childList: true, characterData: true, subtree: true }); }""")
             top0, calls0 = s["top"], pg.evaluate("() => ({ ...window.__CALLS })")
@@ -150,6 +170,8 @@ def main() -> int:
             out(pg, "\x1b[?1049h전체 화면 프로그램")
             check(not st(pg)["shown"], "대체 화면 = 안 보임")
             out(pg, "\x1b[?1049l")
+            back = st(pg)
+            check(back["shown"] != back["last"].startswith("L0759"), f"대체 화면에서 나온 뒤 = 보는 자리와 맞음 ({back['shown']} · {back['last'][:5]})")
             new = {k: v for k, v in pg.evaluate("() => window.__CALLS").items() if k not in calls0}
             check(not (set(new) - {"send_input", "resize_surface"}), f"단추 때문에 새로 생긴 데몬 조회 종류 0 ({sorted(new)})")
             check(not errs, f"페이지 오류 0 {errs[:2]}")

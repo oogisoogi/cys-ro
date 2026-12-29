@@ -92,15 +92,14 @@ describe("단추", () => {
 describe("배선 핀", () => {
   const MAIN = read("./main.ts");
   it("작업 칸마다 얹고 · 그리기와 출력 뒤에만 부른다 · 새 타이머·조회 0", () => {
-    for (const line of ['import { mountTermJump } from "./termjump";', "const termJump = mountTermJump(termHost, term, () => void (follow = true));", "term.onRender(termJump.paint);"])
+    for (const line of ['import { mountTermJump } from "./termjump";', "const termJump = mountTermJump(term.element!, term, () => void (follow = true));", "term.onRender(termJump.paint);"])
       expect({ line, n: MAIN.split(line).length - 1 }).toEqual({ line, n: 1 }); // 원문 통째 출력 방지 = 횟수로 단언
     expect(/const snapToBottom = \(\) => \{\n    if \(follow && !atBottom\(\)\) term\.scrollToBottom\(\);\n    termJump\.paint\(\);\n  \};/.test(MAIN)).toBe(true);
     const code = read("./termjump.ts").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
     expect(/setInterval|setTimeout|requestAnimationFrame|invoke|fetch/.test(code)).toBe(false);
   });
-  it("스타일: 오른쪽 아래 · 터미널 칸 기준 · hidden 짝", () => {
+  it("스타일: hidden 짝", () => {
     const css = read("./style.css");
     expect(css.includes(".term-jump[hidden] { display: none; }")).toBe(true);
-    expect(/\.pane \.term-host \{[^}]*position: relative/.test(css)).toBe(true);
   });
 });

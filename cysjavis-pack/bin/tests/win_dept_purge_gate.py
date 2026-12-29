@@ -15,7 +15,8 @@ OUT = os.path.abspath(sys.argv[1])
 SETS = ("Plain", "Hangul", "HangulKey")
 A = ("test_a1_shown_name_differs", "test_a2_name_is_only_a_prefix", "test_a5_same_name_other_department")
 R = ("test_registered_right_after_close", "test_registered_without_generation", "test_real_create_right_after_close",
-     "test_pack_cannot_move_keeps_the_number", "test_failed_purge_then_plain_close", "test_real_create_while_moving")
+     "test_pack_cannot_move_keeps_the_number", "test_failed_purge_then_plain_close", "test_real_create_while_moving",
+     "test_revived_after_failed_close")
 B = ("test_b1_number_reused_before_click", "test_b2_number_reused_after_first_check", "test_b3_gen_only_no_seen", "test_b4_down_alone")
 RUNS = [  # 이름 · 시험 · 환경 · 돈 수 · 붉어야 하는 것
     ("b11-ascii", "test_win_dept_b11", {}, 15, set()),

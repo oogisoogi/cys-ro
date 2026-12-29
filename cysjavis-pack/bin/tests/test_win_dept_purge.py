@@ -495,7 +495,8 @@ class Reused(Base):
                      "    _d = load_json(DEPTS); _d[\"depts\"][name].pop(\"closing\"); open(DEPTS, \"w\", encoding=\"utf-8\").write(json.dumps(_d))\n"
                      "    lf = open(DEPTS + \".lock\", \"w\") if purge else None\n")])
         rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
-        self.assertEqual((rc, self.acts, self.files(self.pack(self.KEY))), (1, [["down", 1], ["gen_mismatch", 9]], [self.OLD]), self.said)
+        self.assertEqual((rc, self.acts, self.files(self.pack(self.KEY))), (1, [["down", 1], ["gen_mismatch", 9]], [self.OLD]),
+                         KEPT + "(되살린 부서의 팩): " + self.said)
 
     def test_another_close_owns_the_new_department(self):
         # 옛 등록이 없어진 번호로 새 부서가 생겨 다른 닫기가 표식을 남겼다 — 앞의 완전 삭제는 그 부서를 지우지 않는다

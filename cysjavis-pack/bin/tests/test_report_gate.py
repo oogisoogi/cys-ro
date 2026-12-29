@@ -1080,7 +1080,8 @@ class ScheduleFailureNotice(unittest.TestCase):
         """막을 꼴을 고르지 않고 남길 꼴을 고른다 — codex 1·2차가 낸 문자열과 그 이웃(모두 가짜)."""
         for s, bad in (("POST https://hooks.example.test/sk-AbCdEfGh/WhisperingWillow 403", "Whisper"), ("GET /download/WhisperingWillow 403", "Whisper"),
                        ("> Authorization: Basic dXNlcjpwYXNz", "dXNl"), ("x-key: AbCdEfGhIjKl", "AbCd"), ("id 550e8400-e29b-41d4 끝", "550e"),
-                       ("user@example.com 거절", "user@"), ("(dXNlcjpwYXNz)", "dXNl"), ("번호 123456789", "12345")):
+                       ("user@example.com 거절", "user@"), ("(dXNlcjpwYXNz)", "dXNl"), ("번호 123456789", "12345"),
+                       ("…/archive/Maviko123?Qazomi987", "Mavi"), ("…maviko:Zuvaki123", "Zuva")):
             self.assertNotIn(bad, G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + s), s)
         name = G.schedule_ok_line("/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz")
         self.assertNotIn("AbCd", name)
@@ -1103,6 +1104,13 @@ class ScheduleFailureNotice(unittest.TestCase):
         self.r.set(0, at=21, ok_at=21, job="z")
         self.tick()
         self.assertIn("「z」 — 이어 실패하다가", self.r.told()[1][1])
+
+    def test_broken_memory_is_dropped(self):
+        """기억이 깨졌으면 버리고 처음 본 것처럼 — 다른 일의 알림까지 막지 않는다."""
+        for bad in (["bad"], {"weekly-report": {"at": "bad", "told": False, "line": "x"}}, {"weekly-report": {"at": 1, "told": False}}):
+            _out, new = G.schedule_fail_plan(bad, {"jobs": [{"id": "weekly-report"}], "job_results": {
+                "weekly-report": {"last_result": "error", "last_result_at": 9, "last_ok_at": 5, "last_detail": "boom", "consecutive_failures": 3}}})
+            self.assertEqual((len(_out), new["weekly-report"]["at"]), (1, 9), bad)
 
     def test_stuck_queue_stops_at_the_first_refusal(self):
         self.r.jobs = ["a", "b", "c"]

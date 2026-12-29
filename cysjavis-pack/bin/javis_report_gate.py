@@ -1611,7 +1611,7 @@ def _clip(s, n):
 
 
 def _sched_token(tok):
-    if tok.startswith("…") or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]*/?…", tok):
+    if tok == "…" or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]*/?…", tok):
         return tok                            # _sched_url 이 이미 줄인 주소
     pre, core, post = _SCHED_TOKEN.fullmatch(tok).groups()
     if "/" in pre or "=" in pre or not re.fullmatch(r"[\w.'-]*", core):
@@ -1651,7 +1651,7 @@ def _sched_key(job_id):
 
 
 def _sched_name(job_id):
-    return _clip(_sched_clean(str(job_id)) or "이름은 가리개가 없어 뺌 #" + _sched_key(job_id), 60)
+    return _clip(_sched_clean(str(job_id)[:200]) or "이름은 가리개가 없어 뺌 #" + _sched_key(job_id), 60)
 
 
 def schedule_fail_line(job_id, fails, kind, detail):
@@ -1671,7 +1671,9 @@ def schedule_fail_plan(state, status, partial=False):
     두 점검 사이에 세 번 실패했다가 스스로 풀린 것은 말하지 않는다(원장에 남지 않음).
     """
     results, ids = status["job_results"], {j["id"] for j in status["jobs"]}
-    out, new = [], {k: dict(v) for k, v in (state or {}).items() if (partial or k in ids) and isinstance(v, dict) and {"at", "told", "line"} <= set(v)}
+    old = state if isinstance(state, dict) else {}
+    out, new = [], {k: dict(v) for k, v in old.items() if (partial or k in ids)       # 깨진 기억은 버림
+                    and isinstance(v, dict) and {"at", "told", "line"} <= set(v) and isinstance(v["at"], (int, float))}
     for jid in sorted(ids & (set(results) | set(new))):
         e, rec = results.get(jid) or {}, new.get(jid)
         fails, at, ok_at = int(e.get("consecutive_failures") or 0), e.get("last_result_at") or 0, e.get("last_ok_at")

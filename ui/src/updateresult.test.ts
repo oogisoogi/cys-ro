@@ -60,6 +60,36 @@ function fnBody(name: string): string {
 }
 
 describe("main.ts 배선 — 순서 ①②→③→④ · 고정 안내", () => {
+  // 앞 판에는 작업 삭제 보류를 알려 줄 문구와 고정 안내 연결이 없었다.
+  it("cysr_1129_c2_admin_notice_appears_and_clears", async () => {
+    const task = readFileSync(new URL("../../src/update/win_task.rs", import.meta.url), "utf8");
+    const backend = readFileSync(new URL("../../src-tauri/src/updnotice.rs", import.meta.url), "utf8");
+    const text = /const TASK_DEFER_NOTICE: &str =\s*"([^"]+)"/.exec(task)?.[1];
+    expect(text).toContain("관리자 권한으로 한 번 갱신");
+    expect(backend.split("pub fn seats_blocked_at(")[1].split("\n}")[0]).toContain("task_delete_notice(dir)");
+    const el = { hidden: true, textContent: "", get offsetHeight() { return this.hidden ? 0 : 41; } };
+    const vars: Record<string, string> = {};
+    const documentElement = { style: { setProperty: (k: string, v: string) => { vars[k] = v; } } };
+    const body = fnBody("applySeatsBlockedNote").split("{").slice(1).join("{");
+    const reserve = new Function("document", "el", fnBody("reserveHoldNote").split("{").slice(1).join("{"));
+    const apply = new Function("document", "seatsBlockedText", "reserveHoldNote", "v", body);
+    let answer: unknown = text;
+    const refresh = latestOnly(async () => answer, v => apply({ getElementById: () => el, documentElement }, seatsBlockedText, (e: unknown) => reserve({ documentElement }, e), v));
+    await refresh();
+    expect([el.hidden, el.textContent, vars["--hold-note-h"]]).toEqual([false, text, "41px"]);
+    answer = null;
+    await refresh();
+    expect([el.hidden, el.textContent, vars["--hold-note-h"]]).toEqual([true, "", "0px"]);
+    // 뜬 뒤 글자를 키우거나 창을 좁히면 높이가 바뀐다 — 다음 조회를 기다리지 않고 다시 잰다.
+    expect(CODE).toContain("if (holdNoteEl) new ResizeObserver(() => reserveHoldNote(holdNoteEl)).observe(holdNoteEl);");
+    // 좌석이 살아 있는 채 뜨는 안내라, 아래에 붙은 글을 덮지 않게 몸통이 그만큼 줄어야 한다.
+    const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+    expect(css).toContain("body { box-sizing: border-box; padding-bottom: var(--hold-note-h, 0px); }");
+    for (const [file, id] of [["./style.css", "#body-row"], ["./views/views.css", "#view-host"]]) {
+      expect(readFileSync(new URL(file, import.meta.url), "utf8")).toContain(`${id} { height: calc(100% - `);
+    }
+  });
+
   it("결과 알림: 백엔드 판정(①② 표시 전 기록) → 형식 의심 → ③ stickyToast → ④ done 순서", () => {
     const b = fnBody("pullUpdateResultNotice");
     const take = b.indexOf('invoke("update_result_notice")');

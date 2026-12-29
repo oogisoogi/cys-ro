@@ -3140,17 +3140,17 @@ fn existing_file_mode(_path: &Path) -> Option<u32> {
 /// 설치 매니페스트: rel → 설치 당시 내용의 sha256. "지금 디스크에 있는 파일이 우리가
 /// 설치한 그대로인가(=사용자 비수정)"를 판정하는 유일한 근거다.
 pub const INSTALL_MANIFEST: &str = ".install-manifest.json";
-const PACK_VERSION_FILE: &str = ".pack-version";
+pub(crate) const PACK_VERSION_FILE: &str = ".pack-version";
 /// 1.1.25(TICKET=cysr-1125-final-1224): 판을 올린 뒤 데몬이 뒤에서 도는 연결 점검의 표지(`~/.cys` 직하 · 쓰는 쪽 = cysd upgrade_check.rs) — 이 판에서 돌렸는가 · 몇 번째인가.
 pub const UPGRADE_CHECK_FILE: &str = ".upgrade-check.json";
 /// ★W-a(1.1.8 · D1 triage 파생) 내장 팩 설치 지문 — 비트랜잭션(내장) 설치가 쓴 항목 집합의 sha256(`pack_items_sha256`).
 /// 같은 판 번호로 다시 빌드한 바이너리(시험 기기 교체)는 `.pack-version` 이 같아 부트 스윕이 「판 같음 = 스킵」으로 닫혀
 /// 팩이 옛 내용에 정체했다(윈 10-02 실측: cys-dept 수리 전 166,425B 그대로 → WinError 193). 판이 같을 때 이 지문이
 /// 바이너리의 내장 팩 해시와 다르면 스윕한다. 지문 부재(옛 설치 · pack-update 트랜잭션 적용분) = 종전대로 스킵.
-const PACK_EMBED_HASH_FILE: &str = ".pack-embed-hash";
+pub(crate) const PACK_EMBED_HASH_FILE: &str = ".pack-embed-hash";
 /// ★1.1.27(TICKET=cysr-1127-userkeep-1225): 지금 내용을 먼저 보관하지 못해 덮지 않고 **미룬** 파일이 있는 설치가 지문 앞에 붙이는 말 —
 /// 지문이 어긋나므로 부트 관문([`pack_current_in_with`])이 닫히지 않고, 다음에 켤 때 미룬 것을 다시 한다(옛 판도 같은 판정).
-const EMBED_HASH_DEFERRED: &str = "deferred:";
+pub(crate) const EMBED_HASH_DEFERRED: &str = "deferred:";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // free/pro 채널 상태 계약 (DESIGN-free-pro-distribution.md v6 §3·§5)
@@ -6447,6 +6447,109 @@ pub fn init_staging_dir(dir: &Path) -> PathBuf {
     parent.join(format!(".pack-staging-init-{}", std::process::id()))
 }
 
+/// 1.1.29 U6 — 부재가 확실할 때만 참. 권한 거절·조회 실패·다른 일이 번호를 다시 쓴 경우는 남긴다.
+fn init_pid_gone(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: 양수 번호에 신호 0으로 존재만 묻는다.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: 조회만 하고 열린 핸들은 여기서 한 번 닫는다.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return pid != 0 && unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        }
+        unsafe { CloseHandle(h) };
+        false
+    }
+}
+
+/// 준비 폴더가 놓이는 자리. `CYS_PACK_DIR=pack` 처럼 한 마디면 부모가 빈 글자라 「지금 폴더」 로 읽는다.
+fn init_staging_parent(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// 끊긴 init-pack 의 준비 폴더만 치운다. 읽거나 지우지 못한 것은 다음 설치에 맡긴다.
+fn sweep_dead_init_staging(dir: &Path, gone: impl Fn(u32) -> bool) {
+    fn plain_dir(m: std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        m.is_dir()
+    }
+    let parent = init_staging_parent(dir);
+    if !parent.symlink_metadata().is_ok_and(plain_dir) {
+        return;
+    }
+    // 팩을 링크로 지정했거나 실제 위치를 모르면 그 원본이 후보에 섞일 수 있다.
+    if !dir
+        .symlink_metadata()
+        .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, plain_dir)
+    {
+        return;
+    }
+    let pack_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(s) = name.strip_prefix(".pack-staging-init-") else {
+            continue;
+        };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        // 설치기가 쓰는 십진 표기만(+·앞자리 0 제외). 직접 지정한 팩 자체도 제외한다.
+        if pid == 0
+            || pid == std::process::id()
+            || s != pid.to_string()
+            || name.eq_ignore_ascii_case(pack_name)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.symlink_metadata().is_ok_and(plain_dir) && gone(pid) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// 내 번호로 이미 있는 폴더는 같은 번호를 쓰던 끊긴 설치나 직전 시도의 것이다 — 앞 판처럼 먼저 치운다. 치우지 못하면 빈 자리를 새로 잡는다.
+fn create_init_staging(dir: &Path) -> Result<PathBuf, String> {
+    let mut staging = init_staging_dir(dir);
+    let _ = std::fs::remove_dir_all(&staging);
+    let created = std::fs::create_dir_all(staging.parent().unwrap_or_else(|| Path::new(".")))
+        .and_then(|_| std::fs::create_dir(&staging));
+    let result = match created {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            staging.set_extension(new_apply_id());
+            std::fs::create_dir(&staging)
+        }
+        result => result,
+    };
+    result.map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
+    Ok(staging)
+}
+
 /// 1세대 롤백 보존 디렉터리(pack_dir 형제 `<pack_dir>.prev` — 즉시 롤백 근거).
 pub fn pack_prev_dir(dir: &Path) -> PathBuf {
     PathBuf::from(format!("{}.prev", dir.display()))
@@ -6957,8 +7060,7 @@ pub fn install_staged(
     // 작업보다 먼저 인가를 검사한다(비라이브 대상·인가 보유는 통과 — 테스트는 temp 대상이라 무영향).
     authorize_pack_write(&dir, auth)?;
     recover_interrupted_swap(&dir)?;
-    let staging = init_staging_dir(&dir);
-    let drop_staging = || { let _ = std::fs::remove_dir_all(&staging); };
+    sweep_dead_init_staging(&dir, init_pid_gone);
     // 견주는 글은 위 복사(copy_dir_all)와 같은 눈으로 읽는다 — 링크는 따라가고, 일반 파일이 아닌 것(폴더 · FIFO)은 견줄 글이 없는 것이다.
     // 링크라고 거절하면 예약 파일을 링크로 둔 집은 설치가 영영 안 된다. 정말 못 읽을 때(권한)만 멈춘다.
     let snapshot = |root: &Path| {
@@ -6981,8 +7083,6 @@ pub fn install_staged(
     };
     let other_install = || format!("다른 설치가 함께 돌고 있어 설치를 멈췄습니다({}). 팩은 그대로입니다. 잠시 뒤 다시 시도하세요.", dir.display());
     let (written, kept) = loop {
-        // 잔여 staging(같은 pid 재사용·직전 실패) 선정리.
-        let _ = std::fs::remove_dir_all(&staging);
         // 다른 설치가 두 이름을 바꾸는 사이 팩이 잠깐 없다 — 「새 집」 으로 읽지 않게 잠깐 기다린다(옛 팩이 곁에 있을 때만).
         for _ in 0..100 {
             if dir.exists() || !pack_swap_hold_dir(&dir).is_dir() { break; }
@@ -7000,6 +7100,10 @@ pub fn install_staged(
             },
         };
         // ① 기존 팩 전량을 staging에 복사(상태파일·user-edit·비임베드·디렉티브 전부 보존 — 완전 교체 대상).
+        let staging = create_init_staging(&dir)?;
+        let drop_staging = || {
+            let _ = std::fs::remove_dir_all(&staging);
+        };
         if dir.try_exists().unwrap_or(true) {
             if let Err(e) = copy_dir_all(&dir, &staging) {
                 // 예약 쓰기의 잠금 · 임시 파일은 잠깐 있다 사라진다 — 그 틈에 걸린 복사도 한 번 다시 한다. 반쯤 복사된 폴더는 남기지 않는다.
@@ -7011,9 +7115,6 @@ pub fn install_staged(
                 continue;
             }
             let _ = std::fs::remove_dir_all(staging.join("schedule.json.lock"));
-        } else {
-            std::fs::create_dir_all(&staging)
-                .map_err(|e| format!("staging 생성 실패 {}: {e}", staging.display()))?;
         }
         // ② 임베드 반영을 staging에(config 격리 셋업은 교체 후 실 dir에 — setup_config=false).
         let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
@@ -7057,7 +7158,10 @@ pub fn install_staged(
             None => Carry::Done,
         };
         if let Some(why) = stop(&first) {
-            if retried { drop_staging(); return Err(why); }
+            drop_staging();
+            if retried {
+                return Err(why);
+            }
             retried = true;
             continue;
         }
@@ -7073,13 +7177,18 @@ pub fn install_staged(
         #[cfg(test)]
         if let Some(save) = CYSR_1128_UNLOCKED.with(|f| f.take()) { save(&dir); }
         let lock = match lock_swap_schedule(&dir, SWAP_SCHEDULE_LOCK_WAIT, SWAP_SCHEDULE_LOCK_STALE) {
-            Err(_) if moved() && !retried => { retried = true; continue; }
+            Err(_) if moved() && !retried => { drop_staging(); retried = true; continue; }
             v => v.inspect_err(|_| drop_staging())?,
         };
         let latest = snapshot(&dir).inspect_err(|_| { unlock(&lock); drop_staging(); })?;
         if latest != before {
             unlock(&lock);
-            if retried { drop_staging(); return Err("예약이 계속 바뀌어 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요.".into()); }
+            drop_staging();
+            if retried {
+                return Err(
+                    "예약이 계속 바뀌어 설치를 멈췄습니다. 잠시 뒤 다시 시도하세요.".into(),
+                );
+            }
             retried = true;
             continue;
         }
@@ -7088,7 +7197,10 @@ pub fn install_staged(
         let last = carry_late_changes(&dir, base, &staging, &mut seen, &touched, 3).inspect_err(|_| { unlock(&lock); drop_staging(); })?;
         if let Some(why) = stop(&last) {
             unlock(&lock);
-            if retried { drop_staging(); return Err(why); }
+            drop_staging();
+            if retried {
+                return Err(why);
+            }
             retried = true;
             continue;
         }
@@ -16949,6 +17061,143 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let at = body.find("recover_interrupted_swap(&dir)").expect("되찾기가 없다");
         assert!(at < body.find("copy_dir_all(&dir, &staging)").unwrap(), "복사 앞이어야 한다");
         assert!(body.find("authorize_pack_write(&dir, auth)").unwrap() < at, "인가 뒤여야 한다");
+    }
+
+    /// 고치기 전에는 함께 설치할 때 살아 있던 쪽이 끊겨도 그 다음 설치가 준비 폴더를 남긴다.
+    #[test]
+    fn cysr_1129_u6_overlapping_init() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "CYSR_1129_U6_CHILD";
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = std::env::var(CHILD)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let base = std::env::temp_dir().join(format!("cys-journal-u6-overlap-{id}"));
+            let _env = set_pack_env(base.join("pack"), base.join("cfg"));
+            // 부모의 임시 팩을 함께 쓴다. 검증을 마치고 교체 직전에 부모가 표준 입력을 닫으면 중단.
+            CYSR_1128_LATE.with(|f| {
+                f.set(Some(|dir| {
+                    assert!(init_staging_dir(dir).join(PACK_VERSION_FILE).is_file());
+                    println!("u6-ready");
+                    std::io::stdout().flush().unwrap();
+                    std::io::stdin().read_line(&mut String::new()).unwrap();
+                    std::process::exit(0);
+                }))
+            });
+            super::install_staged(false, None, false).unwrap();
+            panic!("교체 앞에 멈추지 않았다");
+        }
+        let (base, pd, _env) = txn_prestate("u6-overlap", &[], "1.0.0");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pack::tests::cysr_1129_u6_overlapping_init",
+                "--nocapture",
+            ])
+            .env(CHILD, std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let other = base.join(format!(".pack-staging-init-{}", child.id()));
+        let out = BufReader::new(child.stdout.take().unwrap());
+        assert!(out.lines().any(|line| line.unwrap().ends_with("u6-ready")));
+        super::install_staged(false, None, false).unwrap();
+        assert!(other.join(PACK_VERSION_FILE).is_file() && child.try_wait().unwrap().is_none());
+        assert!(child.wait().unwrap().success()); // 표준 입력을 닫고 종료를 확인한다.
+        drop(child); // 윈도우도 프로세스 핸들을 놓은 뒤에 다시 설치한다.
+        assert!(other.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 지울 수 없는 파일이 남아도 설치는 끝나고, 다시 지울 수 있게 되면 다음 설치가 마친다.
+            let blocked = other.join("blocked");
+            std::fs::create_dir(&blocked).unwrap();
+            std::fs::write(blocked.join("partial"), "x").unwrap();
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            super::install_staged(false, None, false).unwrap();
+            if blocked.exists() {
+                // 관리자 권한으로는 지워질 수도 있다.
+                std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(blocked.join("partial").is_file());
+            }
+        }
+        super::install_staged(false, None, false).unwrap();
+        assert!(!other.exists() && pd.join(PACK_VERSION_FILE).is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 끊긴 설치의 번호를 물려받아도 그 폴더가 남지 않고(다른 이름으로 비켜 가면 다시 끊길 때 아무도 못 치운다) 반쯤 쓴 글이 팩에 섞이지 않는다.
+    #[test]
+    fn cysr_1129_u6_reused_pid() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pd, _env) = txn_prestate("u6-reused", &[], "1.0.0");
+        let mine = init_staging_dir(&pd);
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(mine.join("partial"), "old").unwrap();
+        assert_eq!(create_init_staging(&pd).unwrap(), mine, "비켜 간 이름은 다음 설치가 치우지 못한다");
+        assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 0);
+        std::fs::write(mine.join("partial"), "old").unwrap();
+        super::install_staged(false, None, false).unwrap();
+        assert!(!pd.join("partial").exists());
+        assert!(std::fs::read_dir(&base).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".pack-staging-init-")));
+        assert_eq!(std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap().trim(), env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 한 마디 상대 경로(`CYS_PACK_DIR=pack`)의 부모는 빈 글자라, 그대로 물으면 치우기가 한 번도 돌지 않는다.
+    #[test]
+    fn cysr_1129_u6_relative_pack_parent() {
+        assert_eq!(init_staging_parent(Path::new("pack")), Path::new("."));
+        assert_eq!(init_staging_parent(Path::new("/a/pack")), Path::new("/a"));
+        assert!(init_staging_parent(Path::new("pack")).symlink_metadata().is_ok());
+    }
+
+    /// 고치기 전에는 부재가 확실한 폴더도 모르는 번호·비슷한 이름·링크와 함께 남는다.
+    #[test]
+    fn cysr_1129_u6_only_dead_directories() {
+        let base = std::env::temp_dir().join(format!("cys-u6-{}", new_apply_id()));
+        std::fs::create_dir(&base).unwrap();
+        let pd = base.join("pack");
+        let pid = std::process::id() + 1;
+        let stage = |s: &str| base.join(format!(".pack-staging-init-{s}"));
+        let dead = stage(&pid.to_string());
+        let unknown = stage(&(pid + 1).to_string());
+        let keep = [
+            init_staging_dir(&pd),
+            unknown.clone(),
+            stage(""),
+            stage("0"),
+            stage("+2"),
+            stage("02"),
+            stage("1.tmp"),
+            stage("4294967296"),
+            stage("１２"),
+            base.join(".pack-staging"),
+            base.join("pack.prev"),
+        ];
+        for p in keep.iter().chain([&dead]) {
+            std::fs::create_dir(p).unwrap();
+        }
+        let file = stage(&(pid + 2).to_string());
+        std::fs::write(&file, "file").unwrap();
+        #[cfg(unix)]
+        let link = stage(&(pid + 3).to_string());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&unknown, &link).unwrap();
+            std::os::unix::fs::symlink(&unknown, dead.join("inside")).unwrap();
+            std::fs::write(unknown.join("safe"), "safe").unwrap();
+        }
+        sweep_dead_init_staging(&pd, |n| n != pid + 1);
+        assert!(!dead.exists() && keep.iter().all(|p| p.is_dir()) && file.is_file());
+        #[cfg(unix)]
+        assert!(link.is_symlink() && unknown.join("safe").is_file());
+        sweep_dead_init_staging(&pd, |_| true);
+        assert!(!unknown.exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 검증 실패 = 임베드 파일 누락 시 Err(교체 전 차단 방어선).

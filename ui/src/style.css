@@ -695,6 +695,8 @@ body.ws-reordering { cursor: grabbing; -webkit-user-select: none; user-select: n
   font-size: calc(13px * var(--ui-chrome-scale));
 }
 #update-hold-note[hidden] { display: none; }
+/* 안내가 떠 있는 동안만 아래를 비운다 — #body-row · #view-host 의 % 높이가 함께 줄고 pane 은 ResizeObserver 로 다시 맞는다(값 = applySeatsBlockedNote 가 잰 높이). */
+body { box-sizing: border-box; padding-bottom: var(--hold-note-h, 0px); }
 #root { flex: 1; display: flex; min-width: 0; }
 #root > * { flex: 1; min-width: 0; min-height: 0; }
 
@@ -1055,7 +1057,7 @@ body.pane-dragging .pane .pane-title { cursor: grabbing; }
 body:has(.modal-overlay) #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
 body.modal-open #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
 /* (1.1.25 · ui-voice-1224 묶음 3) 대화 화면 = 보내기 단추·입력칸 위로 비켜 선다(종전 = 단추를 누르면 알림이 눌렸다). 확인 창이 떠 있을 때는 위 두 규칙이 이긴다. */
-body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: 150px; max-height: calc(40vh - 138px); }
+body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: calc(150px + var(--hold-note-h, 0px)); max-height: calc(40vh - 138px); }
 /* ★(0.14.42 리뷰 F2) 위 회피는 창의 아래쪽 절반만 지킨다 — 피드백·입력·업데이트·삭제 확인 창처럼 **위쪽**에 조작부
    (닫기 ×·입력칸)가 있는 창은 좁은 창(1024×700 실측)에서 토스트가 그 조작부를 덮어 클릭을 가로챘다. 그래서 위에
    남는 것은 확인 창(confirmModal · .confirm-overlay — 본문 + 아래 버튼 줄뿐)일 때뿐이고, 그 밖의 창이 하나라도

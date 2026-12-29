@@ -570,11 +570,23 @@ impl RealOps {
         }
     }
 
-    fn pack_id(&self) -> PackId {
+    /// 옛 설치·원격 팩은 내장 지문이 없을 수 있다. 판은 필수이고, 있는 지문을 못 읽은 것은 부재와 다르다.
+    fn pack_id(&self) -> Option<PackId> {
         let p = self.env.cys_root.join("pack");
-        let version = std::fs::read_to_string(p.join("VERSION")).map(|s| s.trim().to_string()).unwrap_or_default();
-        let digest = std::fs::read_to_string(p.join(".pack-digest")).map(|s| s.trim().to_string()).unwrap_or_default();
-        PackId { version, digest }
+        let version = std::fs::read_to_string(p.join(crate::pack::PACK_VERSION_FILE)).ok()?.trim().to_string();
+        if version.is_empty() {
+            return None;
+        }
+        let digest = match std::fs::read_to_string(p.join(crate::pack::PACK_EMBED_HASH_FILE)) {
+            // 「deferred:」 = 사용자 글을 먼저 보관하지 못해 그 파일만 미룬 설치 — 팩의 판과 지문은 같다. 되돌린 뒤 옛 판이 다시 설치하며 붙이기도 한다.
+            Ok(s) => match s.trim().trim_start_matches(crate::pack::EMBED_HASH_DEFERRED).trim() {
+                "" => return None,
+                d => d.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        Some(PackId { version, digest })
     }
 
     fn snapshot_roots(&self) -> Vec<(&'static str, PathBuf)> {
@@ -867,6 +879,21 @@ pub fn v4_record(update_dir: &Path, entry: Value) {
     }
 }
 
+fn post_verdict(b0: &Baseline, post: &Post, exp: &Expect, rollback: bool) -> Step {
+    let checks = verify::judge(b0, post, exp, rollback);
+    if !verify::passed(&checks) {
+        let bad: Vec<String> = checks.iter().filter(|c| !c.ok).map(|c| format!("{} {}", c.id, c.detail)).collect();
+        let id = checks.iter().find(|c| !c.ok).map(|c| c.id).unwrap_or("V?");
+        let code = if id == "V1" { ErrCode::BuildInfoMismatch } else { ErrCode::VerifyFailed };
+        return Err(fail(code, id, bad.join(" · ")));
+    }
+    // V1~V7 실패 순위를 보존하되 옛 기준선과 관측이 둘 다 비어도 통과시키지 않는다. 새 내장 팩은 지문도 필수.
+    if post.pack.version.is_empty() || (!rollback && post.pack.digest.is_empty()) {
+        return Err(fail(ErrCode::VerifyFailed, "V9", "팩의 판과 지문을 확인할 수 없습니다"));
+    }
+    Ok(())
+}
+
 impl Ops for RealOps {
     fn os(&self) -> Os {
         self.env.os
@@ -1011,7 +1038,7 @@ impl Ops for RealOps {
             user: verify::collect_user_tree(&self.env.cys_root).map_err(|e| fail(ErrCode::VerifyFailed, "S5b", e))?,
             features: super::buildinfo::FEATURES.iter().map(|s| s.to_string()).collect(),
             hold_seq: super::hold::last_seq_readonly(&self.env.update_dir).unwrap_or(0),
-            pack: self.pack_id(),
+            pack: self.pack_id().ok_or_else(|| fail(ErrCode::VerifyFailed, "S5b", "교체 전 팩 정보를 읽을 수 없습니다"))?,
             platform_mark: self.platform_mark()?.to_string(),
         };
         // ★4판 N3′: 이번 시도 기록(S1 에 이 txn 으로 생김)에 더한다 — 통째 덮기 = 계보·스냅샷 자리 유실
@@ -1299,22 +1326,13 @@ impl Ops for RealOps {
             forbidden_jobs: self.forbidden_jobs(),
             features,
             merge_pending_new: vec![],
-            pack: self.pack_id(),
+            pack: self.pack_id().unwrap_or_default(),
             hold_last_seq: hold_now.unwrap_or(0),
             hold_delivered_seq: delivered,
             // 보류 로그 판독 불가 = 관측 실패 = 사라짐 1 이상으로 닫음 · 판독됨 = 기준선보다 줄어든 seq 수(seq 단조라 줄 소실 = 후퇴)
             hold_lost: hold_now.map(|n| b0.hold_seq.saturating_sub(n)).unwrap_or(1),
         };
-        let _ = j;
-        let checks = verify::judge(&b0, &post, &exp, rollback);
-        if verify::passed(&checks) {
-            Ok(())
-        } else {
-            let bad: Vec<String> = checks.iter().filter(|c| !c.ok).map(|c| format!("{} {}", c.id, c.detail)).collect();
-            let id = checks.iter().find(|c| !c.ok).map(|c| c.id).unwrap_or("V?");
-            let code = if id == "V1" { ErrCode::BuildInfoMismatch } else { ErrCode::VerifyFailed };
-            Err(fail(code, id, bad.join(" · ")))
-        }
+        post_verdict(&b0, &post, &exp, rollback)
     }
 
     fn commit(&mut self, j: &Journal) -> Step {
@@ -2672,6 +2690,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn write_pack_id(root: &Path, id: &PackId) {
+        let p = root.join("pack");
+        std::fs::write(p.join(crate::pack::PACK_EMBED_HASH_FILE), format!("{}\r\n", id.digest)).unwrap();
+        std::fs::write(p.join(crate::pack::PACK_VERSION_FILE), format!("{}\n", id.version)).unwrap();
+    }
+
     /// T3 장치: 윈 기판(맥 codesign 실물 회피) · 가짜 `cys` 두 벌 — 옛 판(러너 사본 자리) = 러너 사본 변조 견본(봉인 SKIP · rc 0), 표지가
     /// 있으면 번들 변조 견본(rc 1) · 새 판(설치 폴더 cys.exe) = 번들 변조 견본 + **rc 1**(FAIL 있는 실제 doctor 와 같은 종료 코드).
     #[cfg(unix)]
@@ -2733,10 +2758,101 @@ mod tests {
         let cand = Candidate { asset: a, version: "9.9.9".into(), release_seq: bi.release_seq, installed_revoked: false, notes_ko: None, feed_rev: None,
             envelope_sha256: None, envelope_signed_at: None, release_b64: None, release_sig_b64: None };
         let mut ops = RealOps::new(env, "t:1".into(), cand, "1.1.20".into());
-        // 기대 팩 = 지금 팩(V9) — 대역 교체라 팩이 그대로다
-        let pk = ops.pack_id();
+        // 대역 교체라 팩은 그대로다. 기대값은 판독기와 독립으로 둔다.
+        let pk = PackId { version: "1.1.20".into(), digest: "a".repeat(64) };
+        write_pack_id(&root, &pk);
         ops.cand.asset.bundled_pack = Some(crate::update::feed::BundledPack { version: pk.version, digest: pk.digest });
         (d, upd, marker, ops)
+    }
+
+    /// 옛 판독기는 실제 두 표지를 놓아도 기준선이 비어 새 팩을 거부하고 되돌린 팩도 구별하지 못한다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_u4_v9_two_packs_and_rollback() {
+        let (d, upd, _, mut ops) = v4_rig("u4-swap", 0);
+        let j = Journal::new("0123456789abcdef0123456789abcdef", 1);
+        let old = PackId { version: "1.1.28".into(), digest: "b".repeat(64) };
+        let new = PackId { version: "1.1.29".into(), digest: "c".repeat(64) };
+        write_pack_id(&ops.env.cys_root, &old);
+        ops.baseline(&j).unwrap();
+        // 끊긴 뒤에도 이번 시도에 저장한 옛 팩으로 되돌림을 확인한다.
+        let b0: Baseline = serde_json::from_value(attempt_for(&upd, &j.txn_id).unwrap().baseline.unwrap()).unwrap();
+        assert_eq!(b0.pack, old);
+        let exp = Expect { bundled_pack: new.clone(), ..Default::default() };
+        let check = |rollback| {
+            let post = Post {
+                ping_ok_streak: 3, cysd_procs: 1, user: b0.user.clone(), features: b0.features.clone(),
+                pack: ops.pack_id().unwrap(), ..Default::default()
+            };
+            post_verdict(&b0, &post, &exp, rollback)
+        };
+        assert_eq!(check(false).unwrap_err().step, "V9");
+        // 지문만 새것인 채 끊김 · 같은 판의 다른 지문도 거부.
+        std::fs::write(ops.env.cys_root.join("pack").join(crate::pack::PACK_EMBED_HASH_FILE), &new.digest).unwrap();
+        assert_eq!(check(false).unwrap_err().step, "V9");
+        assert_eq!(check(true).unwrap_err().step, "V9");
+        write_pack_id(&ops.env.cys_root, &new);
+        check(false).unwrap();
+        assert_eq!(check(true).unwrap_err().step, "V9");
+        write_pack_id(&ops.env.cys_root, &old);
+        check(true).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 옛 판독기는 부재·판독 실패를 빈 값으로 저장해, 빈 기대값이나 옛 빈 기준선과 같다고 통과시킨다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_u4_v9_missing_or_unreadable() {
+        let (d, _, _, mut ops) = v4_rig("u4-missing", 0);
+        let j = Journal::new("0123456789abcdef0123456789abcdef", 1);
+        let p = ops.env.cys_root.join("pack");
+        let version = p.join(crate::pack::PACK_VERSION_FILE);
+        let digest = p.join(crate::pack::PACK_EMBED_HASH_FILE);
+        for path in [&version, &digest] {
+            std::fs::remove_file(path).unwrap();
+        }
+        for bytes in [None, Some(&b"\xff"[..]), Some(&b" \r\n"[..])] {
+            if let Some(b) = bytes {
+                std::fs::write(&version, b).unwrap();
+                std::fs::write(&digest, b).unwrap();
+            }
+            assert_eq!(ops.baseline(&j).unwrap_err().step, "S5b");
+            let observed = ops.pack_id();
+            assert!(observed.is_none());
+            let post = Post { ping_ok_streak: 3, cysd_procs: 1, pack: observed.unwrap_or_default(), ..Default::default() };
+            for rollback in [false, true] {
+                let f = post_verdict(&Baseline::default(), &post, &Expect::default(), rollback).unwrap_err();
+                assert_eq!((f.code, f.step.as_str()), (ErrCode::VerifyFailed, "V9"));
+            }
+        }
+        std::fs::write(&version, "1.1.28").unwrap();
+        assert!(ops.pack_id().is_none(), "빈 지문은 부재가 아니다");
+        std::fs::write(&digest, b"\xff").unwrap();
+        assert_eq!(ops.baseline(&j).unwrap_err().step, "S5b");
+        // 사용자 글을 미룬 설치(deferred:)도 같은 팩이다 — 되돌린 뒤 옛 판이 붙여도 되돌림 검사가 붉지 않다.
+        std::fs::write(&digest, format!("deferred:{}", "d".repeat(64))).unwrap();
+        assert_eq!(ops.pack_id().unwrap().digest, "d".repeat(64));
+        std::fs::write(&digest, "deferred:").unwrap();
+        assert!(ops.pack_id().is_none(), "이름표만 남은 지문은 못 읽은 것");
+        std::fs::remove_file(&digest).unwrap();
+        ops.baseline(&j).unwrap();
+        assert_eq!(ops.b0.unwrap().pack, PackId { version: "1.1.28".into(), digest: String::new() });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 옛 판정은 판만 있고 지문이 없는 팩을 새 내장 팩의 빈 지문과 같다고 통과시킨다.
+    #[test]
+    fn cysr_1129_u4_v9_legacy_pack_only_matches_rollback() {
+        let pack = PackId { version: "1.1.28".into(), digest: String::new() };
+        let b0 = Baseline { pack: pack.clone(), ..Default::default() };
+        let exp = Expect { bundled_pack: pack.clone(), ..Default::default() };
+        let mut post = Post { ping_ok_streak: 3, cysd_procs: 1, pack, ..Default::default() };
+        post_verdict(&b0, &post, &exp, true).unwrap();
+        assert_eq!(post_verdict(&b0, &post, &exp, false).unwrap_err().step, "V9");
+        post.pack.version = "1.1.29".into();
+        assert_eq!(post_verdict(&b0, &post, &exp, true).unwrap_err().step, "V9");
+        post.forbidden_jobs.push("observe_failed".into());
+        assert_eq!(post_verdict(&b0, &post, &exp, false).unwrap_err().step, "V6");
     }
 
     fn v4_rows(upd: &Path) -> Vec<Value> {
@@ -4176,10 +4292,12 @@ mod tests {
             r.fault = Fault::parse("verify_v3,kill@RB_VERIFIED:after");
             r.soft_kill = true;
             assert!(matches!(r.run(), Outcome::Killed(..)), "{tag}");
+            let pk = PackId { version: bi.bundled_pack.version.clone(), digest: bi.bundled_pack.digest.clone() };
+            write_pack_id(&root, &pk);
             let b0 = Baseline {
                 user: verify::collect_user_tree(&root).unwrap(),
                 features: bi.features.iter().cloned().collect(),
-                pack: ops.pack_id(),
+                pack: pk,
                 platform_mark: mark.clone(),
                 ..Default::default()
             };

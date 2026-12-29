@@ -93,7 +93,7 @@ impl World for CliWorld {
             return Liveness::Undecided(format!("daemon:gen-unknown:{surface_id}"));
         };
         if g != now_gen {
-            return other_gen_seat(g, surface_id, cys::process_observation::identity);
+            return other_gen_seat(g, surface_id, sl::birth_of);
         }
         let Ok(list) = request("surface.list", json!({})) else {
             return Liveness::Undecided("daemon:unreachable".into());
@@ -212,16 +212,16 @@ pub(crate) fn list_entry_ok(e: &Value) -> bool {
 pub(crate) fn other_gen_seat(
     gen: &str,
     surface_id: u64,
-    probe: impl Fn(u32) -> Result<cys::process_observation::Identity, cys::process_observation::Failure>,
+    birth: impl Fn(u32) -> Result<(u64, u64), cys::process_observation::Failure>,
 ) -> Liveness {
     use cys::process_observation::Failure;
     let parsed = gen.split_once('-').and_then(|(p, t)| Some((p.parse::<u32>().ok()?, t.parse::<f64>().ok()?)));
     let Some((pid, started)) = parsed else {
         return Liveness::Undecided(format!("daemon:other-gen-malformed:{surface_id}"));
     };
-    match probe(pid) {
+    match birth(pid) {
         Err(Failure::Dead) => Liveness::Dead,
-        Ok(id) if (id.birth_seconds as f64) > started + 1.0 => Liveness::Dead,
+        Ok((secs, _)) if (secs as f64) > started + 1.0 => Liveness::Dead,
         Ok(_) => Liveness::Undecided(format!("daemon:other-gen-alive:{pid}:{surface_id}")),
         Err(_) => Liveness::Undecided(format!("daemon:other-gen-probe:{pid}:{surface_id}")),
     }

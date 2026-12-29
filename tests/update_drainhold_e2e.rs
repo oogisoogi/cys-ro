@@ -183,11 +183,9 @@ fn fake_bundle(f: &Fixture, rotate_rc: i32) -> (PathBuf, String) {
 
 fn real_ops(f: &Fixture, token: &str, app: PathBuf, cdhash: &str) -> RealOps {
     let bi: Value = serde_json::from_slice(&std::process::Command::new(CYS).args(["build-info", "--json"]).output().unwrap().stdout).unwrap();
-    let pack = f.root.join("h/.cys/pack");
-    let read = |n: &str| std::fs::read_to_string(pack.join(n)).map(|s| s.trim().to_string()).unwrap_or_default();
     let asset = serde_json::from_value(json!({
         "url": "", "size": 0, "sha256": "", "max_unpacked": 0, "target": bi["target"], "release_seq": bi["release_seq"], "build_id": bi["build_id"],
-        "cdhash": cdhash, "bundled_pack": {"version": read("VERSION"), "digest": read(".pack-digest")},
+        "cdhash": cdhash, "bundled_pack": bi["bundled_pack"],
     }))
     .unwrap();
     let cand = Candidate {

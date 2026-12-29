@@ -297,6 +297,53 @@ pub fn delete_cysd_task() -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
+// w20-cysr-c2-1229: 러너는 자식 stderr 를 버리고 last_defer 에는 rotate rc 만 남긴다.
+// 마지막 삭제 결과 한 건만 따로 둔다. 화면 안내 전용이며 재시도나 권한 판정에는 쓰지 않는다.
+const TASK_DELETE_FILE: &str = "cysd-task-delete.json";
+const TASK_DEFER_NOTICE: &str = "자비스를 새 판으로 바꾸지 못했어요. 관리자 권한으로 한 번 갱신해 주세요.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDelete {
+    Deleted,
+    Absent,
+    Deferred,
+}
+
+/// absent = 지우기 실패 **뒤** 파일이 확실히 없음. 있음과 모름은 모두 false.
+pub fn task_delete_outcome(deleted: bool, absent: bool) -> TaskDelete {
+    match (deleted, absent) {
+        (true, _) => TaskDelete::Deleted,
+        (false, true) => TaskDelete::Absent,
+        (false, false) => TaskDelete::Deferred,
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TaskDeleteRecord {
+    release_seq: u64,
+    outcome: TaskDelete,
+}
+
+impl TaskDelete {
+    pub fn notice(self) -> Option<&'static str> {
+        (self == Self::Deferred).then_some(TASK_DEFER_NOTICE)
+    }
+
+    pub fn record(self, dir: &Path) -> Result<(), String> {
+        let record = TaskDeleteRecord { release_seq: super::buildinfo::release_seq(), outcome: self };
+        super::quiesce::write_json(dir, TASK_DELETE_FILE, &record)
+    }
+}
+
+pub fn task_delete_notice(dir: &Path) -> Option<&'static str> {
+    let record: TaskDeleteRecord = super::quiesce::read_json(dir, TASK_DELETE_FILE)?;
+    if record.release_seq != super::buildinfo::release_seq() {
+        return None;
+    }
+    record.outcome.notice()
+}
+
 /// ★1.1.16(codex 1R blocking) 작업 파일이 **확실히 없는가**(순수 판독) — `<SystemRoot>\System32\Tasks\<작업>` 이 NotFound 일 때만 참.
 /// 뿌리 모름·있음·판독 불가(권한 등)는 거짓(= 「없다」 고 단정하지 않음).
 pub fn task_file_absent_at(system_root: Option<&Path>, task: &str) -> bool {
@@ -1240,6 +1287,7 @@ mod tests {
     struct Pc {
         kept: std::path::PathBuf,
         task: Option<String>,
+        daemon_running: bool,
         hklm: std::cell::RefCell<Option<String>>,
         admin: std::cell::Cell<bool>,
         now: u64,
@@ -1259,15 +1307,21 @@ mod tests {
     impl Pc {
         fn new(tag: &str, level: &str) -> Pc {
             let kept = d3_dir(tag).join(KEPT_RUN_LEVEL);
-            Pc { kept, task: Some(format!("<RunLevel>{level}</RunLevel>")), hklm: Default::default(), admin: true.into(), now: NOW }
+            Pc { kept, task: Some(format!("<RunLevel>{level}</RunLevel>")), daemon_running: true, hklm: Default::default(), admin: true.into(), now: NOW }
         }
         /// `rotate --stop-only` 의 윈 갈래. 관리자 작업은 관리자만 지운다.
-        fn stop(&mut self, admin: bool) {
+        fn stop(&mut self, admin: bool) -> TaskDelete {
             self.admin.set(admin);
             let _ = keep_run_level(&self.kept, self, self.now, &Ok(self.task.clone()));
-            if admin || self.level() == Some(RUN_LEVEL_LEAST) {
+            let deleted = self.task.is_some() && (admin || self.level() == Some(RUN_LEVEL_LEAST));
+            if deleted {
                 self.task = None;
             }
+            let outcome = task_delete_outcome(deleted, self.task.is_none());
+            if outcome.notice().is_none() {
+                self.daemon_running = false;
+            }
+            outcome
         }
         /// `daemon install` 의 윈 갈래. 관리자 작업은 관리자만 만든다.
         fn install(&mut self, admin: bool) -> Option<String> {
@@ -1290,6 +1344,65 @@ mod tests {
         fn level(&self) -> Option<&'static str> {
             self.task.as_deref().and_then(run_level_of)
         }
+    }
+
+    /// 앞 판은 지우기 실패 때 있음·모름까지 통과했다. 성공은 판독 불가가 계속돼도 통과한다.
+    #[test]
+    fn cysr_1129_c2_delete_table() {
+        use TaskDelete::*;
+        let root = d3_dir("c2-table");
+        let tasks = root.join("System32").join("Tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join(CYSD_TASK), b"task").unwrap();
+        for (case, absent, failed) in [
+            ("있음", task_file_absent_at(Some(&root), CYSD_TASK), Deferred),
+            ("없음", task_file_absent_at(Some(&root), "missing"), Absent),
+            ("모름", task_file_absent_at(None, CYSD_TASK), Deferred),
+        ] {
+            for (deleted, want) in [(true, Deleted), (false, failed)] {
+                let got = task_delete_outcome(deleted, absent);
+                assert_eq!(got, want, "{case} {deleted}");
+                assert_eq!(got.notice().is_some(), want == Deferred);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 앞 판은 관리자 작업만 남기고 데몬을 껐다. 안내와 데몬 생존, 관리자 재시도 뒤 원래 권한까지 함께 본다.
+    #[test]
+    fn cysr_1129_c2_admin_retry() {
+        let mut pc = Pc::new("c2-admin", RUN_LEVEL_HIGHEST);
+        let dir = pc.kept.parent().unwrap().join("update");
+        let hold = pc.stop(false);
+        hold.record(&dir).unwrap();
+        assert!(pc.daemon_running && pc.level() == Some(RUN_LEVEL_HIGHEST));
+        assert!(task_delete_notice(&dir).unwrap().contains("관리자 권한으로 한 번 갱신"));
+        pc.stop(true).record(&dir).unwrap();
+        assert!(!pc.daemon_running && pc.task.is_none());
+        assert_eq!(task_delete_notice(&dir), None);
+        assert_eq!(runner_run_level_or_kept(None, &pc.kept, sealed(&pc, NOW), Some(true)).unwrap(), RUN_LEVEL_HIGHEST);
+        assert_eq!(pc.install(true), None);
+        assert_eq!(pc.level(), Some(RUN_LEVEL_HIGHEST));
+        pc.daemon_running = true;
+        assert_eq!(pc.stop(false), TaskDelete::Deferred, "한 번 갱신해도 보통 창의 권한은 바뀌지 않는다");
+        assert!(pc.daemon_running);
+        assert_eq!(pc.stop(true), TaskDelete::Deleted, "관리자 러너는 다음에도 지울 수 있다");
+        let _ = std::fs::remove_dir_all(pc.kept.parent().unwrap());
+    }
+
+    /// 앞 판은 이번 판의 보류와 낡거나 끊긴 기록을 가릴 수 없었다.
+    #[test]
+    fn cysr_1129_c2_ignore_stale_or_broken_record() {
+        let root = d3_dir("c2-stale");
+        let dir = root.join("update");
+        TaskDelete::Deferred.record(&dir).unwrap();
+        assert_eq!(task_delete_notice(&dir), Some(TASK_DEFER_NOTICE));
+        let old = crate::update::buildinfo::release_seq().wrapping_add(1);
+        for raw in ["{".to_string(), "{}".to_string(), format!(r#"{{"release_seq":{old},"outcome":"deferred"}}"#)] {
+            std::fs::write(dir.join(TASK_DELETE_FILE), raw).unwrap();
+            assert_eq!(task_delete_notice(&dir), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 해소 판정: 관리자 작업은 업데이트와 되돌리기를 지나도 관리자 · 보통 작업은 보통(관리자 창에서 돌려도) · 기록과 표가 남지 않는다.

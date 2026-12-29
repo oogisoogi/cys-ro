@@ -60,6 +60,7 @@ import {
   BULK_CONFIRM_TITLE,
 } from "./feedclass";
 import { appVersionLabel, appVersionTitle, daemonInfoLabel, daemonInfoTitle, holdReasonText } from "./headerlabels";
+import { bundleIntegrityStep, type BundleSeen } from "./bundleintegrity";
 import { exitedSweepTargets, armSweep, sweepScopeFor, settleSweep, type SweepArm } from "./exitedsweep";
 import { eventSock } from "./evsock";
 import { writeExitedBanner, exitFromRow, EXIT_ROW_WAIT_MS, type ExitInfo } from "./exitbanner";
@@ -11207,13 +11208,32 @@ async function start() {
   // ★중복 토스트 금지: push 가 먼저(또는 나중에) 와도 토스트 id 가 "bundle-damaged" 하나라
   // stickyToast 가 같은 엘리먼트를 재사용한다(같은 id 재호출 = 갱신·TTL 리셋 — 화면엔 한 줄).
   // 둘 다 결론이 "재설치"라 어느 쪽 문구가 남아도 안내는 어긋나지 않는다.
-  try {
-    const damage = await invoke("bundle_integrity");
-    if (typeof damage === "string" && damage) {
+  let bundleSeen: BundleSeen = { shown: "", waiting: "" };
+  let checkingBundle = false;
+  async function checkBundleIntegrity(phase: "boot" | "tick") {
+    if (checkingBundle) return;
+    checkingBundle = true;
+    let damage = "";
+    try {
+      const result = await invoke("bundle_integrity");
+      if (typeof result === "string") damage = result;
+    } catch {
+      // 옛 앱·호출 실패도 연속 누락을 끊는다.
+    } finally {
+      checkingBundle = false;
+    }
+    // Mac은 봉인 파손도 합산하므로 기동 안내를 그대로 갱신한다.
+    const next = IS_WINDOWS ? bundleIntegrityStep(bundleSeen, damage, phase, stickyToasts.has("bundle-damaged")) : undefined;
+    if (damage && (!next || next.action === "show")) {
       stickyToast("bundle-damaged", "health", "설치본이 온전하지 않습니다 — 재설치 필요", damage);
     }
+    if (next) bundleSeen = next.seen;
+    if (next?.action === "dismiss") dismissToast("bundle-damaged");
+  }
+  try {
+    await checkBundleIntegrity("boot");
   } catch {
-    /* 비-macOS·번들 밖 실행은 해당 없음 */
+    /* 안내 표시 실패가 기동을 막지 않는다. */
   }
   // ★(1.1.8 U4 · 설계 §3-12 · 📌18) 자동 갱신 결과 알림 — 데몬이 쉬는 시간에 바꾼 결과를 이 창에서 토스트 1개로 알리고(결과당 1회 · 중복 ≤1),
   //   저널을 되살리지 못해 좌석이 하나도 안 뜨는 상태면 창 안에 닫히지 않는 안내 1줄을 둔다. 데몬과 무관한 파일 판정이라 daemon-ready 대기 앞이다.
@@ -11353,7 +11373,10 @@ async function start() {
   // 구 데몬(lame-duck) 스큐를 비차단 배지로 알리고, 잃을 세션 0인 노드는 무손실 자동 교대한다.
   // 상세=checkVersionSkew(감지·배지 멱등·자동 교대·1회 능동 안내). 배지는 부가 기능이라 실패해도 시작 무영향.
   void checkVersionSkew();
-  setInterval(() => void checkVersionSkew(), 5 * 60_000);
+  setInterval(() => {
+    void checkVersionSkew();
+    if (IS_WINDOWS) void checkBundleIntegrity("tick").catch(() => {});
+  }, 5 * 60_000);
 
   // (cys-117-exitedpane-b1) 본부 이벤트의 출처를 알아보려면 기본 slug 를 먼저 받아 둔다(데몬 왕복 없는 로컬 계산).
   await loadDefaultSocketSlug();
@@ -11645,12 +11668,9 @@ async function start() {
   // 읽어 그 창을 봉합한다. 같은 토스트 id("bundle-damaged")라 push/기동 pull 과 중복돼도
   // stickyToast dedupe 가 흡수한다(화면엔 한 줄). src-tauri 변경 불요 — 기존 커맨드 재사용.
   try {
-    const damage = await invoke("bundle_integrity");
-    if (typeof damage === "string" && damage) {
-      stickyToast("bundle-damaged", "health", "설치본이 온전하지 않습니다 — 재설치 필요", damage);
-    }
+    await checkBundleIntegrity("boot");
   } catch {
-    /* 비-macOS·번들 밖 실행은 해당 없음 */
+    /* 안내 표시 실패가 기동을 막지 않는다. */
   }
 
   // ★W-4-c/d(R4-M1): 온보딩 안내 — 판정 불가로 자동 복구를 멈춤(상한 · 어느 파일이 왜 문제인지) · 빠진 훅을 다시 넣음.
@@ -12224,8 +12244,16 @@ function applySeatsBlockedNote(v: unknown): void {
   const text = seatsBlockedText(v);
   el.textContent = text ?? "";
   el.hidden = text === null;
+  reserveHoldNote(el);
+}
+/// 1.1.29 부터 좌석이 살아 있을 때도 뜬다(윈 작업 삭제 보류) — 터미널 마지막 줄과 대화의 안내줄을 덮지 않게 그 높이만큼 자리를 비운다(숨으면 0).
+function reserveHoldNote(el: HTMLElement): void {
+  document.documentElement.style.setProperty("--hold-note-h", `${el.offsetHeight}px`);
 }
 const refreshSeatsBlockedNote = latestOnly(() => invoke("update_seats_blocked_notice"), applySeatsBlockedNote);
+// 떠 있는 동안 글자 크기나 창 너비가 바뀌어 줄이 늘면 다시 잰다.
+const holdNoteEl = document.getElementById("update-hold-note");
+if (holdNoteEl) new ResizeObserver(() => reserveHoldNote(holdNoteEl)).observe(holdNoteEl);
 
 // ---------- ui wiring ----------
 

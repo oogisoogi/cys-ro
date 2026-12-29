@@ -1082,6 +1082,9 @@ fn check_agent_death_with_model(
             *s.agent_dead_since.lock().unwrap() = None;
             if s.agent_exit_notified.swap(false, Ordering::Relaxed) {
                 s.bump_agent_epoch(); // ★(0.14.52 · S-a C5b) a recovered agent is a new incarnation
+                if s.resuming.lock().unwrap().take().is_some() {
+                    persist_topology(daemon); // 앞 기동이 알린 대화는 새 에이전트의 것이 아니다 — 품은 줄을 파일에서도 뗀다
+                }
                 // 재기동 성공 — 카운터 유지(수명 내 상한 3회), 복귀 이벤트
                 daemon.bus.publish(
                     "agent.recovered",
@@ -3452,12 +3455,13 @@ fn seat_profile_of(s: &crate::state::Surface) -> Option<String> {
 
 /// ★2판 ⑧: topology `config_dir_authority`(`cys::CONFIG_DIR_AUTHORITY_KEY`) — claude 좌석만 · 그 밖 = null.
 /// `"os"` = OS env 관측값 있음(seat_profile) · `"recorded"` = 관측 불가 기계(윈도우 · env 판독 안 함 → 기록값이 유일 재료) ·
-/// `"unobserved"` = 관측 가능 기계인데 아직 못 읽음(관측 전 종료 · 판독 실패) → restore 가 이어 기동을 멈춘다.
-fn config_dir_authority_of(s: &crate::state::Surface, agent: Option<&str>) -> Option<&'static str> {
+/// `"unobserved"` = 관측 가능 기계인데 아직 못 읽음(관측 전 종료 · 판독 실패) → restore 가 이어 기동을 멈춘다
+/// (저장할 때 같은 대화에서 앞서 읽은 값이 있으면 그것을 잇는다 — [`account_read_before`]).
+fn config_dir_authority_of(observed: Option<&str>, agent: Option<&str>) -> Option<&'static str> {
     if !agent.is_some_and(cys::is_claude_agent) {
         return None;
     }
-    Some(if s.os_observed_config_dir().is_some() {
+    Some(if observed.is_some() {
         "os"
     } else if cfg!(windows) {
         "recorded"
@@ -3559,7 +3563,9 @@ pub(crate) fn refresh_os_config_dir(
 
 /// 좌석의 계정 폴더를 관측하고, 바뀌었으면 곧바로 좌석 기록에 적는다.
 pub(crate) fn observe_account_dir(daemon: &Arc<Daemon>, s: &crate::state::Surface, agent_pid: Option<u32>, read: impl FnOnce(u32) -> EnvRead) {
-    if refresh_os_config_dir(s, agent_pid, read) {
+    let never_read = s.os_config_dir.lock().unwrap().is_none();
+    // 첫 판독은 실패해도 저장한다 — 그때까지 이어 쓴 앞 값이 파일에 남지 않게.
+    if refresh_os_config_dir(s, agent_pid, read) || (never_read && s.os_config_dir.lock().unwrap().is_some()) {
         note_mode_left_behind(daemon, s);
         persist_topology(daemon);
     }
@@ -3588,6 +3594,30 @@ pub const RESUMING_KEY: &str = "resuming";
 /// 이 줄로 되살릴 때 볼 줄 — 품은 앞 줄이 있으면 그것이다.
 fn row_to_resume(row: &serde_json::Value) -> &serde_json::Value {
     Some(&row[RESUMING_KEY]).filter(|r| r.is_object()).unwrap_or(row)
+}
+
+/// 좌석이 아직 계정 폴더를 못 읽었을 때(`unobserved`) 쓸, 같은 대화에서 앞서 읽은 값(TICKET=cysr1129-restore-1229). 되살린 좌석이 첫 판독
+/// 앞에 꺼지면 이 값이 「모름」 으로 덮여, 다음부터 복원도 `--resume-saved` 도 거절했다.
+/// 근거 = 지금 도는 claude 가 그 대화를 등록하며 준 기록 파일의 자리(`transcript`)가 앞서 읽은 계정의 것이다. 다른 계정으로 다시 연 대화면
+/// 자리도 다르다. 자리가 없거나 다르면 None(「모름」 그대로 — 계정을 짐작하지 않는다).
+pub(crate) fn account_read_before(rows: &[Value], agent: &str, session: &str, transcript: Option<&str>) -> Option<String> {
+    let transcript = std::path::Path::new(transcript?);
+    if transcript.file_stem()? != session {
+        return None;
+    }
+    // `<계정>/projects/<폴더>/<대화>.jsonl` 을 글자대로 가른 뒤 계정만 정규화한다 — 통째로 정규화하면 projects 를 링크로 함께 쓰는 두 계정이 같아진다.
+    let projects = transcript.parent()?.parent()?;
+    let account = projects.parent().filter(|_| projects.ends_with("projects"))?;
+    rows.iter()
+        .map(row_to_resume)
+        .filter(|r| r["agent"] == agent && r["session_id"] == session)
+        .find_map(|r| r["seat_profile"].as_str().filter(|p| same_dir(std::path::Path::new(p.trim()), account)))
+        .map(String::from)
+}
+
+/// 같은 폴더인가 — 글자가 다르면 링크를 풀어 본다(못 풀면 다른 것).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// 옛 중복 줄은 기동 전 보관과 죽은 역할 보존 모두 첫 줄을 쓴다. 번호가 비었으면
@@ -3719,10 +3749,29 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         .filter_map(|s| {
             s.role.lock().unwrap().clone().map(|role| {
                 let meta = s.agent_meta.lock().unwrap().clone();
-                let cfg_authority = config_dir_authority_of(s, meta.as_ref().map(|(n, _)| n.as_str()));
+                // 「읽어 본 적 없음」 을 값보다 먼저 본다 — 그 사이에 감시기가 읽으면 읽은 값이 이긴다.
+                let never_read = s.os_config_dir.lock().unwrap().is_none();
+                let mut seat_profile = seat_profile_of(s);
+                let mut cfg_authority = config_dir_authority_of(seat_profile.as_deref(), meta.as_ref().map(|(n, _)| n.as_str()));
                 let session = s.agent_session_id.lock().unwrap().clone();
-                let unregistered = meta.is_none() && session.is_none();
-                let before = s.launch_agent.as_deref().filter(|_| unregistered).and_then(|a| row_before_launch(&role, a));
+                let resuming = s.resuming.lock().unwrap().clone();
+                let before = match (&session, &meta, &resuming) {
+                    (Some(_), ..) => None,
+                    (None, None, _) => s.launch_agent.as_deref().and_then(|a| row_before_launch(&role, a)),
+                    // 에이전트는 떴고 대화 등록을 기다리는 동안 — 그 대화를 잇는 좌석이고, 계정은 아직 안 읽었거나 띄운 계정 그대로일 때만.
+                    (None, Some((a, _)), Some((id, dir)))
+                        if never_read || seat_profile.as_deref().zip(dir.as_deref()).is_some_and(|(p, d)| same_dir(p.as_ref(), d.as_ref())) =>
+                        row_before_launch(&role, a).filter(|r| r["session_id"] == id.as_str()),
+                    (None, Some(_), _) => None,
+                };
+                if let (true, Some(cys::CONFIG_DIR_UNOBSERVED), Some((agent, _)), Some(id), PrevTopology::Valid { entries, .. }) =
+                    (never_read, cfg_authority, &meta, &session, &prev_topology)
+                {
+                    if let Some(read) = account_read_before(entries, agent, id, s.registered_transcript.lock().unwrap().as_deref()) {
+                        seat_profile = Some(read);
+                        cfg_authority = Some("os");
+                    }
+                }
                 let mut row = json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
                        "agent_bin": meta.map(|(_, b)| b),
                        "cwd": s.cwd, "title": s.title.lock().unwrap().clone(),
@@ -3736,7 +3785,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                        // 앞부분. 좌석 안 `CLAUDE_CONFIG_DIR=…` 로 띄운 좌석은 위 기록값이 데몬 기본으로 남아,
                        // 부활이 다른 계정으로 떴다(10-08 8/8). restore 는 이 칸을 먼저 본다(`cys::restore_config_dir`).
                        // 관측 전·비 claude = null(종전 동작).
-                       "seat_profile": seat_profile_of(s),
+                       "seat_profile": seat_profile,
                        (cys::CONFIG_DIR_AUTHORITY_KEY): cfg_authority,
                        "pack_reinject": s.pack_reinject.lock().unwrap().clone(),
                        // ★(W2 · B6) 각성 래치 영속 — 데몬 재시작 생존이 **필수**다(비평2 B-1).

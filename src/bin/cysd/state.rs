@@ -2543,6 +2543,9 @@ pub struct Surface {
     /// ★1.1.24(TICKET=cysr-1124-bootcso-1224): `launch-agent` 가 이 좌석에 띄우려는 에이전트(생성 때 확정 · 그 밖의 좌석 = None) — 등록하기 전에
     /// 닫히면 그 에이전트의 앞 기록을 되살리게 한다(`governance::RESUMING_KEY`).
     pub launch_agent: Option<String>,
+    /// 에이전트를 등록하며 알린 「지금 잇는 대화」 = (대화 번호, 그 계정 폴더) · 새 대화로 띄운 좌석 = None(TICKET=cysr1129-restore-1229) —
+    /// 대화가 등록되기 전에 꺼져도 앞 기록을 지키는 근거다. **그 기동 하나의 것**이라 에이전트가 끝났다가 다시 뜨면 버린다(`check_agent_death`).
+    pub resuming: Mutex<Option<(String, Option<String>)>>,
     /// ★agy 좌석 문(TICKET=cysr-agy-door-r6 · codex 5R blocking 3): **생성 때 확정한** 좌석 종류 — 선언 agent·cmd 가 agy 를 가리키는가
     ///   (`cys::agy_door::seat_kind_is_agy` · 문 상태와 무관 · 낱말 검사). 자동 지시 대상 식별의 1순위 — 저장된 cmd 를 실행 자리 검사로
     ///   다시 읽지 않는다(치환 괄호 오인). 휘발(영속 안 함 · restore 는 surface.create 로 다시 확정).
@@ -8839,6 +8842,7 @@ impl Daemon {
             //   대상이 아니다 — 스폰한 쪽이 무엇을 띄우는지 아는 것은 추정이 아니다.
             agent_meta: Mutex::new(agent.clone().map(|a| (a.clone(), a))),
             launch_agent,
+            resuming: Mutex::new(None),
             agy_kind: cys::agy_door::seat_kind_is_agy(agent.as_deref(), cmd_for_kind.as_deref()),
             agent_seen: AtomicBool::new(false),
             agent_exit_notified: AtomicBool::new(false),

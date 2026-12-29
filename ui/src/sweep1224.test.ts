@@ -435,7 +435,7 @@ describe("F12 · 묶음 1 — 확인 띠와 같은 부류의 글이 두 테마 �
 describe("묶음 3 — 덮이고 잘리는 자리(모양은 화면 시험이 잰다 · 여기는 규칙이 남아 있는지)", () => {
   const style = read("./style.css"), views = read("./views/views.css");
   test("대화 화면의 알림은 보내기 위로 비키고, 확인 창이 떠 있을 때의 회피 규칙은 그대로 이긴다", () => {
-    expect(style).toContain("body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: 150px; max-height: calc(40vh - 138px); }");
+    expect(style).toContain("body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: calc(150px + var(--hold-note-h, 0px)); max-height: calc(40vh - 138px); }");
   });
   test("복원 카드 「닫기」 줄은 붙박이 · 띠는 제 안에서 스크롤 · 물음은 줄을 바꾼다", () => {
     expect(/#restore-brief \.rb-row \{[^}]*position: sticky;/.test(style)).toBe(true);

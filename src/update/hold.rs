@@ -1,13 +1,13 @@
 //! 영속 보류 로그 — 정비 모드 동안 들어온 입력 배달을 갈무리한다(설계 AUTO-UPDATE-118 §3-3 · 2R 신규 BLOCK 6 · 3R 신규 BLOCK 1).
 //!
 //! - 자리 = `<상태 폴더>/hold-queue.jsonl`(스냅샷 밖 원장). 한 줄 = `{hold_seq(단조), target_surface_uuid, kind, body_sha256,
-//!   body, received_at}`.
+//!   body, received_at, owner?, txn?}`. ★1.1.29: `owner` = 맡은 데몬의 소켓 자리 · `txn` = 맡을 때의 정비 번호(1.1.28 이하가 적은 줄에는 둘 다 없다).
+//!   이 폴더는 본부와 부서 데몬이 함께 보므로, 받을 곳만으로는 누구의 글인지 알 수 없다.
 //! - **ACK 는 그 줄이 fsync 된 뒤에만**: [`HoldLog::append`] 가 `Ack{hold_seq, held:true}` 를 돌려주는 순간 그 입력은 정전이
 //!   나도 남는다. 쓰다 끊긴 꼬리(개행 없는 마지막 줄)는 ACK 를 받은 적이 없으므로 다음 열기 때 잘라낸다(이어붙기 차단 —
 //!   §6-11 교훈의 파일판).
-//! - 재생 ①(로그 → 배송 큐 = **정확히 한 번**): 큐 항목 `id = "hold:<txn_id>:<hold_seq>"`([`queue_item_id`]) · 큐 쪽 원자 쓰기에
-//!   `hold_ingested.upto_hold_seq` 를 함께 커밋 → [`plan_ingest`] 는 `upto` 보다 큰 줄만 · 이미 큐에 있는 id 는 빼고 고른다
-//!   (둘 사이에서 죽어도 다시 돌리면 중복 0). 큐 파일 원자 쓰기 자체(`persist_queue_state`)와 `delivering` 표지(재생 ② ·
+//! - 재생 ①(로그 → 배송 큐 = **정확히 한 번**): 큐 항목 `id = "hold:<txn_id>:<hold_seq>"`([`queue_item_id`]) — 이미 큐나 재생 원장에 있는 id 는 넣지 않는다
+//!   (`quiesce::needs_ingest` · 둘 사이에서 죽어도 다시 돌리면 중복 0). 큐 파일 원자 쓰기 자체(`persist_queue_state`)와 `delivering` 표지(재생 ② ·
 //!   최대 한 번)는 cysd 쪽 U2.
 //! - ★폭주 방지 장치(치명 위험 4군 ①): 「정확히 한 번 · 중복 제거」 를 약화하지 않는다 — 같은 `hold_seq` 가 두 번 큐에 들어갈
 //!   길을 시험이 막는다.
@@ -26,6 +26,10 @@ pub struct HoldRecord {
     pub body_sha256: String,
     pub body: String,
     pub received_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txn: Option<String>,
 }
 
 /// 보낸 쪽에 돌려주는 접수(fsync 뒤).
@@ -87,7 +91,17 @@ impl HoldLog {
     }
 
     /// 1건 기록 → fsync → ACK. fsync 가 실패하면 ACK 없음(Err) — 보낸 쪽은 「보류 안 됨」으로 안다.
+    /// 표식 없는 줄(1.1.28 이하의 꼴) — 데몬은 [`HoldLog::append_owned`] 를 쓴다.
     pub fn append(&mut self, target_surface_uuid: &str, kind: &str, body: &str, received_at: i64) -> Result<Ack, String> {
+        self.write(target_surface_uuid, kind, body, received_at, None)
+    }
+
+    /// 맡은 데몬(`owner`)과 정비 번호(`txn`)를 함께 적는다. ACK 규칙은 [`HoldLog::append`] 와 같다.
+    pub fn append_owned(&mut self, target: &str, kind: &str, body: &str, received_at: i64, owner: &str, txn: &str) -> Result<Ack, String> {
+        self.write(target, kind, body, received_at, Some((owner, txn)))
+    }
+
+    fn write(&mut self, target_surface_uuid: &str, kind: &str, body: &str, received_at: i64, by: Option<(&str, &str)>) -> Result<Ack, String> {
         let rec = HoldRecord {
             hold_seq: self.last_seq + 1,
             target_surface_uuid: target_surface_uuid.to_string(),
@@ -95,6 +109,8 @@ impl HoldLog {
             body_sha256: sha256_hex(body),
             body: body.to_string(),
             received_at,
+            owner: by.map(|(o, _)| o.to_string()),
+            txn: by.map(|(_, t)| t.to_string()),
         };
         let mut line = serde_json::to_vec(&rec).map_err(|e| e.to_string())?;
         line.push(b'\n');
@@ -130,23 +146,29 @@ impl HoldLog {
 
 /// 읽기 전용 — 온전한 마지막 줄의 `hold_seq`(파일 없음 = 0 · 손상 = None). 꼬리 자르기 등 **쓰기 0**(`--check` 용).
 pub fn last_seq_readonly(dir: &Path) -> Option<u64> {
+    records_readonly(dir).ok().map(|v| v.last().map_or(0, |r| r.hold_seq))
+}
+
+/// 읽기 전용 — 온전한 줄 전부(파일 없음 = 빈 목록 · 손상 = Err). 재생은 이 길로 읽는다: [`HoldLog::open`] 은 개행 없는 꼬리를 잘라내므로,
+/// 같은 파일을 보는 다른 데몬이 부르면 지금 적히고 있는 줄을 자를 수 있다.
+pub fn records_readonly(dir: &Path) -> Result<Vec<HoldRecord>, String> {
     let buf = match std::fs::read(dir.join(HOLD_FILE)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
-        Err(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
     };
-    super::check_private_file(&dir.join(HOLD_FILE)).ok()?; // ★2R M3: 소유자 전용 아님 = 모름(보류)
+    super::check_private_file(&dir.join(HOLD_FILE))?; // ★2R M3: 소유자 전용 아님 = 모름(보류)
     let keep = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-    let mut last = 0;
+    let mut out: Vec<HoldRecord> = Vec::new();
     for line in buf[..keep].split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let r = serde_json::from_slice::<HoldRecord>(line).ok()?;
+        let r = serde_json::from_slice::<HoldRecord>(line).map_err(|e| e.to_string())?;
         // ★1R MAJOR(M7): 읽기 전용 경로도 본문 해시·엄격 단조를 본다 — 어긋나면 판정 불가(미배달 수 축소 차단).
-        if !super::mutant("M7") && (r.body_sha256 != sha256_hex(&r.body) || r.hold_seq <= last) {
-            return None;
+        if !super::mutant("M7") && (r.body_sha256 != sha256_hex(&r.body) || r.hold_seq <= out.last().map_or(0, |p| p.hold_seq)) {
+            return Err(format!("보류 로그 hold_seq {} 본문 해시·순서 어긋남", r.hold_seq));
         }
-        last = r.hold_seq;
+        out.push(r);
     }
-    Some(last)
+    Ok(out)
 }
 
 /// 배송 큐 항목 id(중복 제거 키).
@@ -154,28 +176,9 @@ pub fn queue_item_id(txn_id: &str, hold_seq: u64) -> String {
     format!("hold:{txn_id}:{hold_seq}")
 }
 
-/// 재생 ① 계획 — `hold_ingested_upto` 보다 크고 아직 큐에 없는 줄만(순서 유지). 결과와 「커밋할 새 upto」.
-pub fn plan_ingest<'a>(
-    txn_id: &str,
-    records: &'a [HoldRecord],
-    hold_ingested_upto: u64,
-    existing_queue_ids: &std::collections::HashSet<String>,
-) -> (Vec<&'a HoldRecord>, u64) {
-    let mut out = Vec::new();
-    let mut upto = hold_ingested_upto;
-    for r in records.iter().filter(|r| r.hold_seq > hold_ingested_upto) {
-        if !existing_queue_ids.contains(&queue_item_id(txn_id, r.hold_seq)) {
-            out.push(r);
-        }
-        upto = upto.max(r.hold_seq);
-    }
-    (out, upto)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cys-u1-hold-{tag}-{}", std::process::id()));
@@ -247,7 +250,7 @@ mod tests {
         }
         assert_eq!(last_seq_readonly(&d), Some(3));
         // 마지막 줄 뒤에 낮은 seq 의 정상 JSON 을 덧붙임(축소 시도)
-        let low = HoldRecord { hold_seq: 1, target_surface_uuid: "u".into(), kind: "send".into(), body_sha256: sha256_hex("x"), body: "x".into(), received_at: 9 };
+        let low = HoldRecord { hold_seq: 1, target_surface_uuid: "u".into(), kind: "send".into(), body_sha256: sha256_hex("x"), body: "x".into(), received_at: 9, owner: None, txn: None };
         let mut f = std::fs::OpenOptions::new().append(true).open(d.join(HOLD_FILE)).unwrap();
         f.write_all(format!("{}\n", serde_json::to_string(&low).unwrap()).as_bytes()).unwrap();
         assert_eq!(last_seq_readonly(&d), None, "단조 위반 = 판정 불가");
@@ -258,34 +261,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 재생 ① 정확히 한 번: 「큐에 넣음」 커밋 직후·`upto` 커밋 전 죽음 → 다시 계획해도 중복 0 · 재부팅 뒤 중복 0.
+    /// ★1.1.29: 새 줄 = 주인과 정비 번호를 싣는다 · 옛 판이 적은 줄(칸 없음)은 그대로 읽힌다 · 옛 판은 새 줄의 모르는 칸을 넘긴다(같은 파일을 두 판이 읽는다).
+    /// 읽기 전용 판독은 적히는 중인 꼬리를 자르지 않는다.
     #[test]
-    fn ingest_plan_is_exactly_once_under_crash_between_steps() {
-        let d = tmp("ing");
+    fn owned_and_legacy_lines_share_one_log_and_readonly_never_cuts() {
+        #[derive(Deserialize)]
+        struct Old {
+            hold_seq: u64,
+            target_surface_uuid: String,
+        }
+        let d = tmp("own");
         let mut h = HoldLog::open(&d).unwrap();
-        for i in 0..5 {
-            h.append("u", "send", &format!("m{i}"), i).unwrap();
-        }
-        let recs = h.records_after(0).unwrap();
-        let mut queue: HashSet<String> = HashSet::new();
-        // 1회차: 1~3 만 큐에 넣었고(원자 커밋에 upto=3) 그 뒤 4·5 를 넣다가 큐엔 들어갔지만 upto 는 못 올린 채 죽었다고 가정
-        let (first, _) = plan_ingest(T, &recs[..3], 0, &queue);
-        for r in first {
-            queue.insert(queue_item_id(T, r.hold_seq));
-        }
-        queue.insert(queue_item_id(T, 4)); // 커밋된 큐에는 4 가 있음
-        let upto = 3;
-        // 재기동: upto 이후만 · 이미 있는 id 제외 → 5 하나만
-        let (again, new_upto) = plan_ingest(T, &recs, upto, &queue);
-        assert_eq!(again.iter().map(|r| r.hold_seq).collect::<Vec<_>>(), vec![5]);
-        assert_eq!(new_upto, 5);
-        for r in again {
-            assert!(queue.insert(queue_item_id(T, r.hold_seq)), "중복 삽입 0");
-        }
-        // 한 번 더(멱등) = 0건
-        let (third, _) = plan_ingest(T, &recs, new_upto, &queue);
-        assert!(third.is_empty());
-        assert_eq!(queue.len(), 5);
+        h.append("role:a", "send", "옛", 1).unwrap();
+        h.append_owned("own-role:a", "send", "새", 2, "/s/cys.sock", T).unwrap();
+        let p = d.join(HOLD_FILE);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.lines().next().unwrap().contains("owner"), "표식 없는 줄은 옛 판의 꼴 그대로");
+        let old: Vec<Old> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((old[1].hold_seq, old[1].target_surface_uuid.as_str()), (2, "own-role:a"));
+        std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(br#"{"hold_seq":3,"ta"#).unwrap();
+        let r = records_readonly(&d).unwrap();
+        assert_eq!((r[0].owner.as_deref(), r[1].owner.as_deref(), r[1].txn.as_deref()), (None, Some("/s/cys.sock"), Some(T)));
+        assert_eq!((r.len(), last_seq_readonly(&d)), (2, Some(2)));
+        assert!(std::fs::read_to_string(&p).unwrap().ends_with(r#""ta"#), "꼬리를 잘랐다");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

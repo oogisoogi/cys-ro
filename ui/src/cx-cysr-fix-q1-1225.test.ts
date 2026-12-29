@@ -36,7 +36,7 @@ it("E9 시작 중에는 수동 교대를 재촉하지 않고 다음 점검에서
     ${code}
     return { tick: checkVersionSkew, busy: () => rotatingDaemon };
   `)(...Object.values(deps));
-  expect(src).toContain("setInterval(() => void checkVersionSkew(), 5 * 60_000)");
+  expect(src).toContain('setInterval(() => {\n    void checkVersionSkew();\n    if (IS_WINDOWS) void checkBundleIntegrity("tick").catch(() => {});\n  }, 5 * 60_000)');
   await app.tick();
   expect(app.busy()).toBe(false);
   expect(badge).toBe(true);

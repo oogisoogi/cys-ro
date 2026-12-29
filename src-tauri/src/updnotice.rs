@@ -344,9 +344,12 @@ pub fn done_at(dir: &Path, result_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// 📌18 집행 — 판독 불가·없음 = None.
+/// 📌18 안내가 먼저다. 윈 작업 삭제 보류도 같은 고정 안내로 읽는다(각 기록은 독립).
 pub fn seats_blocked_at(dir: &Path) -> Option<&'static str> {
-    read_state(dir).ok()?.as_ref().and_then(seats_blocked_text)
+    let seats = read_state(dir).ok().flatten().as_ref().and_then(seats_blocked_text);
+    #[cfg(any(windows, test))]
+    let seats = seats.or_else(|| cys::update::win_task::task_delete_notice(dir));
+    seats
 }
 
 /// ★(3판 · codex 2R MAJOR① → 4판 · Fable 3R MINOR-2) 시험 전용 임계 구역 탐침 — 장부를 **읽은 뒤 · 쓰기 전**(`take_at`·`done_at` 의 그 자리)에 선다.
@@ -801,6 +804,30 @@ mod tests {
         }
         assert_eq!(TEXT_OK_WITH_VERSION.replace("{v}", "1.1.9"), "자비스가 새 판(1.1.9)으로 바뀌었어요. 하던 일은 그대로 이어집니다.");
         assert_eq!(TEXT_INSTALLED_REVOKED, "안전을 위해 새 판으로 바꿔 주세요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 됩니다.");
+    }
+
+    /// 앞 판은 삭제를 보류해도 창이 읽을 안내가 없었다. 보류부터 재시도까지 실제 파일로 잇는다.
+    #[test]
+    fn cysr_1129_c2_defer_and_notice_together() {
+        use cys::update::win_task::task_delete_outcome;
+        let root = tmpdir("c2");
+        let d = root.join("update");
+        assert_eq!(seats_blocked_at(&d), None);
+        let hold = task_delete_outcome(false, false);
+        hold.record(&d).unwrap();
+        let text = hold.notice().expect("작업 삭제 보류");
+        assert!(text.contains("관리자 권한으로 한 번 갱신"));
+        assert_eq!(seats_blocked_at(&d), Some(text));
+        put_state(&d, &json!({"seats_blocked": {"reason": "journal_unrecoverable"}}));
+        assert_eq!(seats_blocked_at(&d), Some(TEXT_SEATS_BLOCKED));
+        std::fs::write(d.join(STATE_FILE), b"{").unwrap();
+        assert_eq!(seats_blocked_at(&d), Some(text));
+        for outcome in [task_delete_outcome(true, false), task_delete_outcome(false, true)] {
+            hold.record(&d).unwrap();
+            outcome.record(&d).unwrap();
+            assert_eq!(seats_blocked_at(&d), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 📌18 — 사유가 정확히 journal_unrecoverable 일 때만 · 판독 불가 = 무음(추측 금지).

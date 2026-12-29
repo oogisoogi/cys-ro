@@ -838,6 +838,7 @@ describe("TOAST 축 — R1b 구멍 넷 (자동 전환 · 푸터 · 부서 오류
 //     (근거: main.ts 에서 `"upd-pack"`·`"upd-bin"`·`UPDATE_FAILED_TOAST_ID`·「팩 업데이트 실패」·「이미 적용돼 있음」·「팩 일부 미각성」·「패치 설치」·`if (t) toast(` 0 히트 — 아래 「열거 완전성」이 그 id 들이 다시 나타나면 적색.)
 interface KeptSite {
   id: string;
+  testPrefix?: string;
   kind: "daemon-info" | "update" | "K6" | "R2";
   anchor: string;
   nth: number;
@@ -853,7 +854,12 @@ const KEPT_SITES: KeptSite[] = [
   { id: "info-pid", kind: "daemon-info", anchor: "info.textContent = daemonInfoLabel(status);", nth: 0, pin: "ee6f8acb67328e1c" }, // 우리: (D4 #5) 라벨 함수 · 전문은 툴팁(원작자 `daemon pid=…` 줄과 같은 자리)
   { id: "info-noresp", kind: "daemon-info", anchor: "info.textContent = \"엔진 응답 없음\";", nth: 0, pin: "f2e72b90d0a72b05" }, // 우리: (D-1) 짧은 라벨 · 설명은 툴팁(원작자 「데몬 응답 없음 — …」 줄과 같은 자리)
   { id: "safe-mode-start", kind: "K6", anchor: "stickyToast(\"safe-mode\", \"health\", \"안전모드 — 설치 위치를 옮겨 주세요\", guidance);", nth: 0, pin: "a408a3d221e3cde7" },
-  { id: "bundle-damaged-start", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", damage);", nth: 0, pin: "8179f4e7bca32541" },
+  // 1.1.29 G1 — 두 기동 확인과 Windows 5분 틱이 같은 토스트를 쓴다. 호출 세 곳과 표시 한 곳을 각각 고정한다.
+  { id: "bundle-damaged-start", kind: "K6", anchor: 'await checkBundleIntegrity("boot");', nth: 0, pin: "ad5d065e48faff95" },
+  // 종전에는 기동 두 곳에서 따로 표시해 공용 확인의 표시 조건이 없다.
+  { id: "bundle-damaged-show", testPrefix: "cysr_1129_g1_show_pin ", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", damage);", nth: 0, pin: "63e002d1d7f7d6b8" },
+  // 종전 5분 틱에는 설치본 확인이 없다.
+  { id: "bundle-damaged-tick", testPrefix: "cysr_1129_g1_tick_pin ", kind: "K6", anchor: 'if (IS_WINDOWS) void checkBundleIntegrity("tick").catch(() => {});', nth: 0, pin: "093f7059d8ce01ee" },
   { id: "claude-missing", kind: "K6", anchor: "stickyToast(\"claude-missing\", \"health\", \"Claude Code CLI가 없습니다\", hint);", nth: 0, pin: "cd63b1333f50d07d" },
   { id: "update-warn", kind: "update", anchor: "toast(\"health\", \"새 판 반영 경고\", msg);", nth: 0, pin: "8bedb3853e7573f9" }, // 우리: (1.1.8 U4) 「업데이트」 낱말 없음(원작자 「업데이트 경고」와 같은 update-error 듣개)
   { id: "update-result-notice", kind: "update", anchor: "stickyToast(n.toastId, \"feed\", n.title, n.body);", nth: 0, pin: "eca1ab835747002a" }, // 우리 갱신 경로(1.1.8 U4 자동 갱신 결과 알림) — 원작자 upd-bin/upd-pack 자리 대신 이 한 자리가 우리 「업데이트 경로 남김」이다
@@ -862,7 +868,7 @@ const KEPT_SITES: KeptSite[] = [
   { id: "boot-degrade", kind: "K6", anchor: "stickyToast(\"boot-degrade\", \"health\", \"팀 부트 경로 강등\", msg);", nth: 0, pin: "a0b21799994a3004" },
   { id: "safe-mode-evt", kind: "K6", anchor: "stickyToast(\"safe-mode\", \"health\", \"안전모드 — 설치 위치를 옮겨 주세요\", msg);", nth: 0, pin: "5ab03be213acbc0a" },
   { id: "bundle-damaged-evt", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", msg);", nth: 0, pin: "a2652bf6c11d9a8c" },
-  { id: "bundle-damaged-pull", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", damage);", nth: 1, pin: "5a4ac8e7839c0e6f" },
+  { id: "bundle-damaged-pull", kind: "K6", anchor: 'await checkBundleIntegrity("boot");', nth: 1, pin: "7519bde48e18c6ab" },
   { id: "onboard-capped", kind: "K6", anchor: "if (kind === \"capped\") stickyToast(\"onboard-capped\", \"health\", \"Claude 설정 파일을 고쳐 주세요\", message);", nth: 0, pin: "ccaa6290cb9cd4c4" },
   { id: "onboard-restored", kind: "K6", anchor: "else if (kind === \"restored\") stickyToast(\"onboard-restored\", \"health\", \"Claude 연결 설정을 다시 넣었습니다\", message);", nth: 0, pin: "2c57cd9493198257" },
   { id: "onboard-devtools", kind: "K6", anchor: "else if (kind === \"devtools-missing\") stickyToast(\"onboard-devtools\", \"health\", \"개발자 도구 없이 동작 중입니다\", message);", nth: 0, pin: "d7780395e2c8965d" },
@@ -881,7 +887,7 @@ const MAIN_LINES = SRC.split("\n");
 
 describe("TOAST 축 — 남긴 자리 지문 (K5·K6·daemon-info 전수 · 업데이트 고지)", () => {
   for (const site of KEPT_SITES) {
-    test(`남김 [${site.kind}] ${site.id} — 그 문장의 필터된 소스 줄(opener 사슬·제어 흐름 줄)이 핀과 같다 (표류 탐지 · 도달 가능성 증명 아님)`, () => {
+    test(`${site.testPrefix ?? ""}남김 [${site.kind}] ${site.id} — 그 문장의 필터된 소스 줄(opener 사슬·제어 흐름 줄)이 핀과 같다 (표류 탐지 · 도달 가능성 증명 아님)`, () => {
       const i = findAnchor(MAIN_LINES, site.anchor, site.nth);
       expect([site.id, "앵커 존재", i >= 0]).toEqual([site.id, "앵커 존재", true]);
       const got = fingerprint(MAIN_LINES, i);
@@ -893,8 +899,8 @@ describe("TOAST 축 — 남긴 자리 지문 (K5·K6·daemon-info 전수 · 업�
     const ids = /["'](upd-pack|upd-bin|safe-mode|bundle-damaged|claude-missing|boot-warn|boot-info|boot-degrade|onboard-capped|onboard-restored|onboard-devtools)["']|UPDATE_FAILED_TOAST_ID,/;
     const have = new Set(KEPT_SITES.map((k) => k.anchor));
     const calls = MAIN_LINES.map(normLine).filter((l) => ids.test(l) && /(^|[^A-Za-z])stickyToast\(/.test(l));
-    // ★v0.14.51 편입: 원작자 모집단 20+ 중 업데이트 자리 8(upd-pack·upd-bin·UPDATE_FAILED_TOAST_ID)은 우리 main.ts 에 없다 — 우리 모집단 = 안전모드 2 · 설치본 3 · CLI 없음 1 · 부트 3 · 온보딩 3 = 12.
-    expect(calls.length).toBeGreaterThanOrEqual(12);
+    // 1.1.29 G1 — 설치본 직접 표시는 이벤트와 공용 확인 두 곳. 기동 두 곳·틱 한 곳도 위 표로 검사한다.
+    expect(calls).toHaveLength(11); // 안전모드 2 · 설치본 2 · CLI 없음 1 · 부트 3 · 온보딩 3
     for (const l of calls) expect([l.slice(0, 80), have.has(l)]).toEqual([l.slice(0, 80), true]);
     for (const l of calls) expect(/daemonStickyToast\(/.test(l)).toBe(false);
   });

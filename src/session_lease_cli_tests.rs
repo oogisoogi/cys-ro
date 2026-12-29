@@ -360,14 +360,16 @@ fn malformed_topology_is_undecided_not_none() {
 /// codex 1R B3 — 세대가 다른 임대의 좌석: 그 데몬이 살아 있으면 판정 불가(93) · 죽음 확인·pid 재사용이면 죽음 · 판독 실패 = 판정 불가.
 #[test]
 fn other_generation_seat_is_dead_only_when_that_daemon_is() {
-    use cys::process_observation::{Failure, Identity};
+    use cys::process_observation::Failure;
     use cys::session_lease::Liveness;
-    let id = |birth: u64| Identity { pid: 4242, parent: 1, process_group: 4242, birth_seconds: birth, birth_microseconds: 0, pointer_width: 8, executable: vec![] };
+    let id = |birth: u64| (birth, 0);
     assert_eq!(other_gen_seat("4242-1000.25", 7, |_| Err(Failure::Dead)), Liveness::Dead);
     assert_eq!(other_gen_seat("4242-1000.25", 7, |_| Ok(id(999))), Liveness::Undecided("daemon:other-gen-alive:4242:7".into()));
     assert_eq!(other_gen_seat("4242-1000.25", 7, |_| Ok(id(1000))), Liveness::Undecided("daemon:other-gen-alive:4242:7".into()));
     assert_eq!(other_gen_seat("4242-1000.25", 7, |_| Ok(id(5000))), Liveness::Dead, "pid 재사용을 산 데몬으로 쳤다");
     assert!(matches!(other_gen_seat("4242-1000.25", 7, |_| Err(Failure::Unknown { stage: "x", os_error: Some(1) })), Liveness::Undecided(_)));
+    // 시계가 뒤로 가 되쓴 프로세스의 태어난 때가 그 데몬의 시작보다 앞으로 보이면 — 죽음이라 하지 않는다(판정 불가 = 띄우지 않음).
+    assert!(matches!(other_gen_seat("4242-1000.25", 7, |_| Ok(id(10))), Liveness::Undecided(_)));
     assert!(matches!(other_gen_seat("garbage", 7, |_| Err(Failure::Dead)), Liveness::Undecided(_)), "형식 이상을 죽음으로 쳤다");
     // 다음 행동 줄은 그 데몬을 가리킨다.
     let next = cys::session_lease::next_action("daemon:other-gen-alive:4242:7", "abc", std::path::Path::new("/x/y.lease"));

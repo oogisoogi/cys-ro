@@ -3767,6 +3767,17 @@ fn main() {
     //   j3 스택 넘침 — 위 갱신 3동사와 같은 이유). 철자 고정 · `rotate` 동사일 때만.
     let cli = Cli::parse_from(rotate_ext_strip(process_args()));
     if let Some(s) = &cli.socket {
+        // --socket 으로 본부를 찍어도 부서 창에서 등록을 바꿀 수 없게, 덮어쓰기 전 자리도 본다.
+        #[cfg(any(target_os = "macos", windows))]
+        if matches!(
+            &cli.command,
+            Command::Daemon { action: DaemonAction::Install { .. } | DaemonAction::Uninstall }
+        ) {
+            if let Err(e) = require_base_daemon() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         let _ = HOME_SOCKET.set(std::env::var(cys::ENV_SOCKET).unwrap_or_default());
         std::env::set_var(cys::ENV_SOCKET, s);
     }
@@ -19080,9 +19091,14 @@ fn boot_agent_on_surface(
     //   reclaim(kill)으로 번진다(격리 실측 · HANDOFF-v116-seat §6-3). 좌석 메타가 요청과 **똑같으면**
     //   재등록은 할 일이 없으므로 무해로 받는다. 데몬 권한은 넓히지 않는다(게이트는 그대로) ·
     //   사망 감지는 생존 관측 시 스스로 재무장한다(governance.rs check_agent_death 의 agent.recovered).
+    // 기동 줄에 그 번호가 실제로 든 때만(`--continue` 로 띄운 것은 어느 대화인지 모른다).
+    let resuming = session_id.filter(|id| effective_resume && cmd.contains(id));
+    // 계정 폴더는 기동 줄에 그 값을 실제로 실은 때만 알린다(옛 팩의 어댑터에는 이 칸이 없어 `apply_config_dir_override` 가 아무것도 싣지 않는다).
+    let resuming_dir = resuming.and(config_dir).filter(|dir| env_pairs.iter().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == dir));
     if let Err(e) = request(
         "surface.set_meta",
-        json!({"surface_id": sid, "agent": agent, "agent_bin": bin}),
+        json!({"surface_id": sid, "agent": agent, "agent_bin": bin,
+               "resuming_session": resuming, "resuming_config_dir": resuming_dir}),
     ) {
         let entry = surface_entry(sid).unwrap_or(Value::Null);
         if !set_meta_denied_is_same_meta(&e, &entry, agent, &bin) {
@@ -23409,6 +23425,63 @@ fn explain_state_lines(sid: u64, da: &Value, diag: &Value) -> Vec<String> {
     out
 }
 
+/// launchd·작업 스케줄러는 본부 하나만 맡는다(TICKET=w20-cysr-c1-1229 · cysr-1128-close2-1228).
+/// socket_path()와 같은 순서로 읽되 빈 값·못 읽는 값을 건너뛰어 본부로 돌아가지 않는다.
+#[cfg(any(target_os = "macos", windows))]
+fn require_base_daemon() -> Result<(), String> {
+    let socket = [cys::ENV_SOCKET, "JAVIS_SOCKET", "AITERM_SOCKET"]
+        .into_iter()
+        .find_map(std::env::var_os);
+    let in_seat = cys::env_compat(ENV_SURFACE_ID).is_some();
+    // 홈을 모를 때 default_socket_path()가 대신 쓰는 /tmp 는 본부의 근거가 아니다.
+    #[cfg(target_os = "macos")]
+    let base = dirs::home_dir().map(|_| cys::default_socket_path()).unwrap_or_default();
+    #[cfg(windows)]
+    let base = cys::default_socket_path();
+    require_base_daemon_at(&base, socket.as_deref(), in_seat)
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn require_base_daemon_at(
+    base: &std::path::Path,
+    socket: Option<&std::ffi::OsStr>,
+    in_seat: bool,
+) -> Result<(), String> {
+    let refused = "부서 창이거나 본부 창인지 확인할 수 없어 자동 시작 설정을 바꾸지 않았습니다. 본부 화면의 창에서 다시 치세요.";
+    let mine = match socket {
+        Some(s) if !s.is_empty() && s.to_str().is_some() => std::path::Path::new(s),
+        None if !in_seat => base, // 앱 밖에서 사람이 소켓을 지정하지 않은 경우
+        _ => return Err(refused.into()),
+    };
+    // 끝이 …/cys/cys.sock 인 별도 소켓도 있다. 윈도우의 기본 파이프는 파일로 열지 않는다.
+    if !base.is_absolute() {
+        return Err(refused.into());
+    }
+    // 윈도우 파이프 이름은 대소문자를 가리지 않는다(`\\.\PIPE\cys` 도 본부다). 맥은 `cys//cys.sock` 같은 표기 차이를 같은 길로 본다.
+    #[cfg(windows)]
+    let same = mine.as_os_str().eq_ignore_ascii_case(base.as_os_str());
+    #[cfg(not(windows))]
+    let same = mine == base;
+    if same {
+        #[cfg(windows)]
+        return Ok(());
+        // 첫 설치·데몬 정지 뒤 해제는 소켓이 없어도 된다. 끊긴 링크(상위 폴더 포함)는 다르다.
+        #[cfg(unix)]
+        for path in base.ancestors() {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(_) if path.canonicalize().is_ok() => return Ok(()),
+                _ => return Err(refused.into()),
+            }
+        }
+    }
+    #[cfg(unix)]
+    if matches!((mine.canonicalize(), base.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+        return Ok(());
+    }
+    Err(refused.into())
+}
+
 fn run_daemon_cmd(action: DaemonAction) -> i32 {
     // ★D5: OS 무관 읽기 전용 조회 — 아래 OS 별 등록 관리 분기 앞에서 끝낸다.
     if let DaemonAction::DeptStatus { name, json } = &action {
@@ -23457,13 +23530,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
         {
             match action {
                 DaemonAction::Install { takeover } => {
-                    // launchd 가 맡는 것은 기본 소켓의 데몬 하나다 — 경로 모양(`lane::socket_is_base`)이 아니라 이 집의 기본 소켓과 직접 견준다: 모양만 보면 따로 둔
-                    //   `…/cys/cys.sock` 이 통과하고, 홈 이름이 `cys-dept-…` 인 사람은 본부에서도 거절된다. 부서 자리에서 그대로 가면 그 부서와 본부를
-                    //   함께 내린다(TICKET=cysr-1128-close2-1228 · 실측 vr-1128-fable-1228/raw/tk-dept.txt) — 아무것도 건드리기 전에 멈춘다.
-                    let (mine, base) = (socket_path(), cys::default_socket_path());
-                    if mine != base && !matches!((mine.canonicalize(), base.canonicalize()), (Ok(a), Ok(b)) if a == b) {
-                        return Err("여기는 부서(또는 따로 띄운) 자리라 하지 않았습니다 — 이 명령은 본부 데몬을 내렸다 다시 올립니다. 바뀐 것은 없습니다. 꼭 필요하면 본부 화면의 창에서 다시 치세요.".into());
-                    }
+                    require_base_daemon()?;
                     let daemon = sibling_daemon_path()
                         .ok_or("cysd binary not found next to cys (같은 폴더에 동봉 필요)")?;
                     let running = connect_raw().is_ok();
@@ -23549,6 +23616,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     Ok(())
                 }
                 DaemonAction::Uninstall => {
+                    require_base_daemon()?;
                     cys::launchd::uninstall().map_err(|e| e.to_string())?;
                     println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
                     Ok(())
@@ -23583,6 +23651,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
             const TASK: &str = "cysd";
             match action {
                 DaemonAction::Install { takeover: _ } => {
+                    require_base_daemon()?;
                     let daemon = sibling_daemon_path()
                         .ok_or("cysd.exe not found next to cys.exe")?;
                     // ★진짜 KeepAlive 패리티(mac launchd KeepAlive 대응): schtasks 명령줄 등록(ONLOGON뿐)엔
@@ -23649,6 +23718,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     Ok(())
                 }
                 DaemonAction::Uninstall => {
+                    require_base_daemon()?;
                     // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다.
                     use cys::update::win_task as wt;
                     wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
@@ -25490,7 +25560,21 @@ fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
         if let Err(e) = wt::keep_run_level(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(wt::CYSD_TASK)) {
             eprintln!("[rotate --stop-only] ② 작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
         }
-        let _ = wt::delete_cysd_task();
+        let deleted = wt::delete_cysd_task();
+        let outcome = wt::task_delete_outcome(deleted.is_ok(), deleted.is_err() && wt::cysd_task_absent());
+        if let Err(e) = deleted {
+            eprintln!("[rotate --stop-only] ② cysd 작업 삭제 실패({outcome:?}): {e}");
+        }
+        // 「새 판으로 바꾸지 못했어요」 는 갱신 거래 안에서만 적는다(손으로 부른 정지에는 바꿀 판이 없다). 지워졌으면 언제나 걷는다.
+        if TXN_CHILD.get().is_some() || outcome.notice().is_none() {
+            if let Err(e) = cys::update::buildinfo::state_dir().and_then(|dir| outcome.record(&dir)) {
+                eprintln!("[rotate --stop-only] ② 작업 삭제 결과를 적지 못함: {e}");
+            }
+        }
+        if let Some(text) = outcome.notice() {
+            eprintln!("[rotate --stop-only] ② 갱신 보류 — {text}");
+            return ROTATE_RC_DAEMON;
+        }
     }
     // `request` 는 데몬이 없으면 스스로 띄운다 — 멈춘 뒤에는 그 소켓에 붙기만 한다.
     let pid = request_on(&cys::socket_path(), "system.identify", json!({})).ok().and_then(|v| v["daemon_pid"].as_u64());
@@ -25795,7 +25879,47 @@ fn is_cysd_exe(exe: &[u8]) -> bool {
     exe.ends_with(b"/cysd")
 }
 
+/// S7 실패 뒤 restart_old_and_defer 와 되감기 거절 뒤 refuse_rollback 은 다시 rotate 를 부른다.
+/// 작업이 남아 있고 데몬이 **살아 있을 때만** 거기서 끝낸다(강제 종료하면 스케줄러가 죽음으로 보고 다시 띄운다).
+/// 데몬이 답하지 않으면 앞 판처럼 끝까지 간다 — 여기서 거절하면 데몬이 꺼진 채 남는다.
+/// 저널을 못 읽거나 다른 거래여도 앞 판처럼 끝까지 간다 — 새 판을 복구하는 중(좌석 복원을 기다려야 함)과 가릴 수 없다.
+#[cfg(any(windows, test))]
+fn win_old_still_up(
+    journal: cys::update::journal::ReadOutcome,
+    token: &str,
+    absent: impl FnOnce() -> bool,
+    identify: impl FnMut() -> Option<u64>,
+) -> bool {
+    use cys::update::journal::{ReadOutcome, State};
+    let ReadOutcome::Ok(j) = journal else { return false };
+    let Some(txn) = cys::update::lock::Token::parse(token) else { return false };
+    if j.txn_id != txn.txn_id || j.epoch != txn.epoch || !matches!(j.state, State::Stopped | State::RbPrepared) || absent() {
+        return false;
+    }
+    // 바쁜 데몬은 한 번쯤 답을 놓친다 — 한 번 끊겼다고 산 데몬을 끄거나 「되돌리기 실패」 로 적지 않는다.
+    std::iter::repeat_with(identify).take(WIN_OLD_UP_TRIES).any(|pid| pid.is_some_and(|p| p > 0))
+}
+
+#[cfg(any(windows, test))]
+const WIN_OLD_UP_TRIES: usize = 3;
+
 fn run_rotate(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
+    let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
+    #[cfg(windows)]
+    if base && skip_drain {
+        if let Some((token, _)) = TXN_CHILD.get() {
+            let journal = cys::update::buildinfo::state_dir().map_or(cys::update::journal::ReadOutcome::Absent, |dir| cys::update::journal::read(&dir));
+            let mut first = true;
+            if win_old_still_up(journal, token, cys::update::win_task::cysd_task_absent, || {
+                if !std::mem::take(&mut first) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                request("system.identify", json!({})).ok()?["daemon_pid"].as_u64()
+            }) {
+                return 0;
+            }
+        }
+    }
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("rotate: 실행 파일 경로를 모름");
         return ROTATE_RC_DAEMON;
@@ -25860,7 +25984,6 @@ fn run_rotate(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
     }
     // ② 데몬 교체 — OS 상시 가동 등록(launchd·작업 스케줄러)이 소유하는 것은 **기본 소켓 데몬뿐**이다.
     //   부서·격리 데몬(비-기본 소켓)에 launchd 이관을 걸면 라이브 기본 데몬을 건드린다 → 정지+자동 기동 경로.
-    let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
     let mac_takeover = cfg!(target_os = "macos") && base;
     // 새 데몬의 자동 복원을 ④ 뒤로 미룬다 — 좌석이 먼저 뜨면 윈도우는 팩 교체가 막힌다(rc 24 · r8-1). launchd 갈래는 데몬이 먼저 뜨고 맥 rename 은 막히지 않아 그대로 둔다.
     let hold = if mac_takeover { None } else { cys::restore_hold::RestoreHold::arm(&cys::socket_path()) };
@@ -31065,7 +31188,8 @@ fn update_schedule_running() -> Option<(u64, String)> {
 
 fn update_pending_approvals() -> Option<u64> {
     let r = request("feed.list", json!({"status": "pending"})).ok()?;
-    Some(r["items"].as_array()?.len() as u64)
+    let relax = cys::update::buildinfo::state_dir().is_ok_and(|dir| cys::update::check::relax_flag(&dir));
+    cys::update::check::approval_count(&r, relax)
 }
 
 /// sha256 hex — 디렉티브 해시(§7-② ⓐ 선검사용). pack.rs content_hash와 동일 산식.
@@ -35423,6 +35547,121 @@ mod tests {
         assert!(!src.contains(&["fn win_run_", "cysd_task() -> bool"].concat()), "옛 단발 실행기는 없다(재시도 없는 길)");
     }
 
+    // 종전에는 부서나 소켓을 잃은 좌석도 해제했다. 본부에서는 데몬이 꺼져 있어도 해제할 수 있어야 한다.
+    #[test]
+    fn cysr_1129_c1_base_department_and_unknown() {
+        let dir = b2_tmp("cys-dept-c1");
+        let base = dir.join("cys/cys.sock");
+        let dept = dir.join("cys-dept-1/cys.sock");
+        let other = dir.join("other/cys/cys.sock");
+        let check = |path: &std::path::Path| require_base_daemon_at(&base, Some(path.as_os_str()), true);
+        assert!(require_base_daemon_at(&base, None, false).is_ok());
+        assert!(check(&base).is_ok());
+        assert!(require_base_daemon_at(&base, None, true).is_err());
+        assert!(require_base_daemon_at(std::path::Path::new(""), None, false).is_err());
+        assert!(check(std::path::Path::new("")).is_err());
+        #[cfg(windows)]
+        {
+            let pipe = cys::default_socket_path();
+            let dept_pipe = std::ffi::OsStr::new(r"\\.\pipe\cys-dept-1");
+            assert!(require_base_daemon_at(&pipe, Some(pipe.as_os_str()), true).is_ok());
+            assert!(require_base_daemon_at(&pipe, Some(dept_pipe), true).is_err());
+            // 같은 파이프의 다른 표기 — 글자 그대로 견주면 본부의 등록과 재시작이 거절된다.
+            let upper = pipe.to_string_lossy().to_ascii_uppercase();
+            assert!(require_base_daemon_at(&pipe, Some(upper.as_ref()), true).is_ok());
+            assert!(require_base_daemon_at(&pipe, Some(r"\\.\PIPE\cys-dept-1".as_ref()), true).is_err());
+        }
+        for path in [&base, &dept, &other] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        for path in [&dept, &other] {
+            let why = check(path).unwrap_err();
+            assert!(why.contains("부서") && why.contains("본부 화면의 창에서 다시"));
+        }
+        assert!(check(&base).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 종전 해제는 끊긴 링크도 통과했다. 본부로 이어진 링크만 허용하고, 고쳐 연결하면 다시 허용한다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_c1_base_link_and_broken_link() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let dir = b2_tmp("c1-link");
+        let base = dir.join("base.sock");
+        let link = dir.join("link.sock");
+        let target = dir.join("target.sock");
+        let check = |path: &std::path::Path| require_base_daemon_at(&base, Some(path.as_os_str()), true);
+        // 데몬이 꺼져 소켓이 없어도 같은 길의 다른 표기는 본부다(글자 그대로 견주면 거절된다).
+        assert!(require_base_daemon_at(&base, Some(format!("{}//base.sock", dir.display()).as_ref()), true).is_ok());
+        symlink(&base, &link).unwrap();
+        assert!(check(&link).is_err());
+        symlink(&target, &base).unwrap();
+        assert!(check(&base).is_err());
+        assert!(require_base_daemon_at(&base, None, false).is_err());
+        assert!(require_base_daemon_at(&base.join("cys.sock"), None, false).is_err());
+        assert!(check(&link).is_err());
+        std::fs::write(&target, b"").unwrap();
+        assert!(check(&link).is_ok());
+        assert!(check(&base).is_ok());
+        let unreadable = std::ffi::OsStr::from_bytes(b"\xff");
+        assert!(require_base_daemon_at(&base, Some(unreadable), false).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 종전에는 맥 설치만 검사했고 --socket 이 원래 자리를 덮었다. 권한 기록을 지우기 전부터 막아야 한다.
+    #[test]
+    fn cysr_1129_c1_registration_checks_first() {
+        let src = include_str!("cys.rs");
+        let main = item_body(src, "\nfn main()");
+        let before = main.split_once("std::env::set_var(cys::ENV_SOCKET, s)").unwrap().0;
+        assert!(before.contains("DaemonAction::Install { .. } | DaemonAction::Uninstall"));
+        assert!(before.contains("if let Err(e) = require_base_daemon()"));
+        let cmd = item_body(src, "\nfn run_daemon_cmd(");
+        let (mac, win) = cmd.split_once("#[cfg(windows)]").unwrap();
+        for (os, install, remove) in [
+            (mac, "DaemonAction::Install { takeover }", "cys::launchd::uninstall()"),
+            (win, "DaemonAction::Install { takeover: _ }", "wt::forget_run_level("),
+        ] {
+            for (arm, effect) in [(install, "let daemon = sibling_daemon_path()"), ("DaemonAction::Uninstall", remove)] {
+                let body = os.split_once(arm).unwrap().1.trim_start().strip_prefix("=> {").unwrap();
+                assert!(body.trim_start().starts_with("require_base_daemon()?;"), "{arm}");
+                assert!(body.split("DaemonAction::").next().unwrap().contains(effect), "{effect}");
+            }
+        }
+    }
+
+    /// 앞 판은 S7 실패 뒤 옛 판을 다시 띄울 때도 돌던 데몬을 강제 종료할 수 있었다. 살아 있음이 확인될 때만 그대로 두고, 나머지는 앞 판처럼 끝까지 띄운다.
+    #[test]
+    fn cysr_1129_c2_resume_old_without_kill() {
+        use cys::update::journal::{Journal, ReadOutcome, State};
+        let id = "a".repeat(32);
+        let token = format!("{id}:7");
+        let read = |state| {
+            let mut j = Journal::new(&id, 7);
+            j.state = state;
+            ReadOutcome::Ok(j)
+        };
+        for state in [State::Stopped, State::RbPrepared] {
+            assert!(win_old_still_up(read(state), &token, || false, || Some(42)));
+            let mut answers = vec![Some(42), Some(0), None];
+            assert!(win_old_still_up(read(state), &token, || false, || answers.pop().unwrap()), "한두 번 끊긴 답은 죽음이 아니다");
+            let mut asked = 0;
+            assert!(!win_old_still_up(read(state), &token, || false, || { asked += 1; None }), "답이 없으면 끝까지 띄운다(꺼진 채 두지 않는다)");
+            assert_eq!(asked, WIN_OLD_UP_TRIES);
+            assert!(!win_old_still_up(read(state), &token, || true, || panic!()), "작업 없음 = 재등록·기동");
+        }
+        for state in [State::Started, State::Committed, State::RbVerified] {
+            assert!(!win_old_still_up(read(state), &token, || panic!(), || panic!()), "교체·되감기 기동은 그대로");
+        }
+        for bad in [ReadOutcome::Absent, ReadOutcome::Corrupt("끊김".into()), ReadOutcome::Degraded(Journal::new(&id, 7), "한 장".into())] {
+            assert!(!win_old_still_up(bad, &token, || panic!(), || panic!()), "저널을 못 읽으면 앞 판처럼 끝까지(새 판 복구 중일 수 있다)");
+        }
+        assert!(!win_old_still_up(read(State::Stopped), &format!("{id}:8"), || panic!(), || panic!()));
+    }
+
     /// ★1.1.16(TICKET=cysr-1116-debt-d-1119 · [master#1a7e7b90] ①): daemon install 은 사용자가 정한 Highest 를 되돌리지 않는다.
     #[test]
     fn debt_d_daemon_install_keeps_the_owner_run_level() {
@@ -35470,7 +35709,7 @@ mod tests {
         let at = src.find("fn cysd_task_xml_at(").unwrap();
         let tpl = &src[at..at + src[at..].find("\n}\n").unwrap()];
         assert!(tpl.contains("<RunLevel>{run_level}</RunLevel>") && !tpl.contains("<RunLevel>LeastPrivilege</RunLevel>"));
-        let inst = &src[src.find("DaemonAction::Install { takeover: _ } => {\n                    let daemon = sibling_daemon_path()").unwrap()..];
+        let inst = &src[src.find("DaemonAction::Install { takeover: _ } => {\n                    require_base_daemon()?;\n                    let daemon = sibling_daemon_path()").unwrap()..];
         // ★codex 1R: 질의 = query_task_xml(실패 ≠ 없음) · RunLevel = 요소 판독(모르는 값 = 덮지 않음).
         let q = inst.find("let existing = cys::update::win_task::query_task_xml(TASK)?;").unwrap();
         assert!(inst[q..].find("cys::update::win_task::run_level_of(x).ok_or(").unwrap() < inst[q..].find("let xml = cysd_task_xml_at(").unwrap());

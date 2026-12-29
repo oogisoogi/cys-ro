@@ -1156,3 +1156,134 @@ fn a_helper_registration_inside_the_seat_never_moves_the_binding() {
     let all_h: Vec<i32> = b.fakes().into_iter().filter(|p| held_by(&b, *p).contains(&reg_h)).collect();
     assert!(all_h.is_empty(), "헬퍼 대화 H 가 누군가의 결속이 됐다: {all_h:?}");
 }
+
+// ── TICKET=cysr1129-restore-1229 — 컴퓨터를 다시 켠 뒤의 복원 ────────────────────────────────────────────────
+
+impl Box_ {
+    /// 전원이 끊긴 모양 — 상자의 데몬 · 좌석 · 가짜 claude 를 저장할 틈 없이 모두 끈다(SIGKILL).
+    fn power_off(&self) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            self.kill_box_leftovers();
+            std::thread::sleep(Duration::from_millis(200));
+            if UnixStream::connect(&self.sock).is_err() && self.fakes().is_empty() {
+                return;
+            }
+        }
+        panic!("상자가 꺼지지 않음");
+    }
+
+    fn edit_lease(&self, f: impl FnOnce(&mut Value)) {
+        let p = self.lease_file();
+        let mut l: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        f(&mut l);
+        std::fs::write(&p, format!("{l}\n")).unwrap();
+    }
+
+    /// 작성자가 적힌 임대가 생길 때까지.
+    fn wait_held(&self) {
+        let t = Instant::now();
+        loop {
+            let l: Value = std::fs::read_to_string(self.lease_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+            if l["state"] == "held" && l["writer"]["pid"].is_u64() {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "작성자가 적힌 임대가 안 생김: {l}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// 지금 파일에 적힌 이 역할의 줄.
+    fn saved_row(&self) -> Value {
+        let raw = std::fs::read_to_string(self.sock.parent().unwrap().join("topology.json")).unwrap_or_default();
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        v["entries"].as_array().into_iter().flatten().find(|e| e["role"] == json!(self.role)).cloned().unwrap_or(Value::Null)
+    }
+}
+
+/// ① 다시 켠 뒤 앞 작성자의 번호를 다른 계정(root)의 프로세스가 차지해도 좌석이 같은 대화로 돌아온다. 1 = 늘 있는 root 프로세스.
+/// 세 자리가 같은 병이다: 임대의 작성자 · 작성자를 못 적은 임대의 데몬 번호 · claude 가 남긴 `sessions/<번호>.json`.
+#[test]
+fn a_number_taken_over_by_root_after_a_reboot_does_not_block_the_restore() {
+    if std::env::var("CYS_SESSION_LEASE").is_ok_and(|v| v == "off") {
+        return; // 임대 판정 시험
+    }
+    let mut bad = Vec::new();
+    for case in ["writer", "daemon", "registry"] {
+        let b = Box_::new(&format!("rb{}", &case[..1]));
+        b.up();
+        let first = b.cys(&["restore"]);
+        assert_eq!(b.settle_writers(6).len(), 1, "전제 — 첫 복원: {}", out(&first));
+        b.wait_held();
+        b.power_off();
+        match case {
+            "writer" => b.edit_lease(|l| l["writer"]["pid"] = json!(1)),
+            "daemon" => b.edit_lease(|l| {
+                l["writer"] = Value::Null;
+                l["state"] = json!("launching");
+                l["daemon_gen"] = json!("1-1000000.5"); // 1 번의 태어난 때는 이보다 늘 뒤다
+            }),
+            _ => {
+                let d = b.base.join("home/.claude/sessions");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("1.json"), json!({"pid": 1, "sessionId": b.sid, "procStart": "Sun Nov  2 15:33:28 2025"}).to_string()).unwrap();
+            }
+        }
+        b.up();
+        let o = b.cys(&["restore"]);
+        let w = b.settle_writers(6);
+        eprintln!("RB {case}: 작성자 {} · {}", w.len(), out(&o));
+        if w.len() != 1 {
+            bad.push(format!("{case}: 작성자 {} · {}", w.len(), out(&o)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n----\n"));
+}
+
+/// ② 돌아온 직후(계정 폴더를 OS 에서 읽기 앞)에 꺼진 좌석도 다음에 같은 대화 · 같은 계정으로 돌아온다.
+#[test]
+fn a_seat_cut_off_right_after_it_came_back_returns_again() {
+    let mut bad = Vec::new();
+    for window in ["session", "agent"] {
+        let mut b = Box_::new(&format!("uo{}", &window[..1]));
+        if window == "agent" {
+            b.reg_gate = Some(b.base.join("reg-gate-never")); // 대화 번호를 등록하기 앞
+        }
+        let mut row = b.saved_row();
+        let cfg = row["claude_config_dir"].clone();
+        row["seat_profile"] = cfg.clone();
+        row["config_dir_authority"] = json!("os");
+        std::fs::write(b.base.join("run/topology.json"), json!({"schema_version": 1, "entries": [row], "tombstones": []}).to_string()).unwrap();
+        b.up();
+        let mut child = b.cmd(&["restore"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        // 그 틈이 파일에 적히는 순간 전원을 끊는다.
+        let (t, mut seen, mut blank) = (Instant::now(), Vec::<String>::new(), false);
+        loop {
+            let r = b.saved_row();
+            let brief = format!("agent={} session={} authority={} profile={} resuming={}", r["agent"], !r["session_id"].is_null(),
+                                r["config_dir_authority"], !r["seat_profile"].is_null(), r["resuming"].is_object());
+            if seen.last().is_none_or(|l| !l.ends_with(&brief)) {
+                seen.push(format!("+{}ms {brief}", t.elapsed().as_millis()));
+            }
+            blank |= r["session_id"].is_null();
+            if blank && r["agent"] == "claude" && r["session_id"].is_string() == (window == "session") {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{window}: 그 틈이 안 옴 · {}", seen.join(" | "));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.power_off();
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("UO {window}: {}", seen.join(" | "));
+        b.reg_gate = None;
+        b.up();
+        let o = b.cys(&["restore"]);
+        let w = b.settle_writers(6);
+        eprintln!("UO {window}: 작성자 {} · {}", w.len(), out(&o));
+        if w.len() != 1 {
+            bad.push(format!("{window}: 작성자 {} · {}", w.len(), out(&o)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n----\n"));
+}

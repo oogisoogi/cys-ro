@@ -484,6 +484,29 @@ pub fn fetch_and_verify_with(
     (out, dates)
 }
 
+/// 데몬 정본(`src/bin/cysd/state.rs` 의 같은 이름)과 화면(`ui/src/feedclass.ts`)의 알림 종류 — 여기 목록이 정본보다 넓으면 진짜 결정을 놓치므로 시험이 견준다.
+const NOTICE_FEED_KINDS: &[&str] = &[
+    "hook-missing",
+    "bootstrap-fail",
+    "warn",
+    "error",
+    "formation",
+    "ceo-notice",
+];
+const NOTICE_FEED_KIND_PREFIXES: &[&str] = &["formation-"];
+
+/// N5 의 응답 대기 건수(`feed.list` 응답 → 수 · 순수). 깃발이 꺼지면 앞 판과 같은 전체 건수다.
+/// ★1.1.29 U5: 깃발을 켜면 기다리는 쪽이 없는 알림(부서 편성 소식 등)은 세지 않는다. 종류·기다림을 모르는 항목(옛 데몬)은 그대로 센다.
+pub fn approval_count(feed: &Value, relax: bool) -> Option<u64> {
+    let items = feed["items"].as_array()?;
+    let notice = |item: &&Value| {
+        item["waiter"] == false
+            && item["kind"].as_str().is_some_and(|k| NOTICE_FEED_KINDS.contains(&k) || NOTICE_FEED_KIND_PREFIXES.iter().any(|p| k.starts_with(p)))
+    };
+    let skipped = if relax { items.iter().filter(notice).count() } else { 0 };
+    Some((items.len() - skipped) as u64)
+}
+
 /// 게이트 사실 모으기(읽기 전용).
 pub fn gather_facts(dir: &Path, pack_dir: &Path, outcome: Option<&FeedOutcome>, http_dates: &[Option<i64>], now: i64, hooks: &Hooks) -> Facts {
     let cfg = read_config(dir);
@@ -676,6 +699,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // 앞 판은 부서 편성 소식도 승인으로 세어, 기다리는 결정이 없어도 N5 가 잠긴다.
+    #[test]
+    fn cysr_1129_u5_notice_and_approval() {
+        let feed = |kind: &str, waiter: Value| {
+            json!({"items": [{"status": "pending", "kind": "formation-partial", "waiter": false}, {"status": "pending", "kind": kind, "waiter": waiter}]})
+        };
+        assert_eq!(approval_count(&feed("ceo-notice", json!(false)), true), Some(0));
+        assert_eq!(approval_count(&feed("ceo-notice", json!(false)), false), Some(2), "깃발 꺼짐 = 앞 판의 건수");
+        for kind in ["permission", "approval", "team-create-request", "master-window", "unknown"] {
+            assert_eq!(approval_count(&feed(kind, json!(false)), true), Some(1), "{kind}");
+        }
+        for waiter in [json!(true), Value::Null] {
+            assert_eq!(approval_count(&feed("warn", waiter), true), Some(1), "누가 기다리거나 모르면 센다");
+        }
+        assert_eq!(approval_count(&json!({"items": [{"status": "pending"}]}), true), Some(1), "옛 데몬 = 칸 없음");
+        assert_eq!(approval_count(&json!({}), true), None);
+    }
+
+    // 정본에서 승인 대상으로 되돌린 종류를 여기서만 계속 빼면 진짜 결정을 두고 갱신한다.
+    #[test]
+    fn cysr_1129_u5_notice_source_parity() {
+        let src = include_str!("../bin/cysd/state.rs");
+        let list = |name: &str| -> Vec<&str> {
+            let body = src.split_once(&format!("pub const {name}: &[&str] = &[")).unwrap().1.split_once("];").unwrap().0;
+            body.split('"').skip(1).step_by(2).collect()
+        };
+        assert_eq!(list("NOTICE_FEED_KINDS"), NOTICE_FEED_KINDS);
+        assert_eq!(list("NOTICE_FEED_KIND_PREFIXES"), NOTICE_FEED_KIND_PREFIXES);
     }
 
     #[test]

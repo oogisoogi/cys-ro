@@ -34,6 +34,7 @@ C8.4 동기화 책임자: master가 단일 sync owner다 — canonical 변경 �
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -93,8 +94,18 @@ def serialize_rule(rule):
         json.dumps(meta, ensure_ascii=False, sort_keys=True), (rule.get("body") or "").strip())
 
 
-def parse_rules(text):
-    """md 텍스트에서 vibe-rule 블록을 순서 보존해 파싱한다."""
+class InvalidRule(ValueError):
+    """규칙 번호나 기억 파일 위치를 확인할 수 없어 작업을 멈춘다."""
+
+
+def _checked_rule_id(rid):
+    if not isinstance(rid, str) or not RULE_ID_RE.fullmatch(rid):
+        raise InvalidRule("이 저장소의 규칙 번호가 이상함 — VR-001처럼 VR- 뒤에 숫자 세 자리 이상을 적고 다시 하세요.")
+    return rid
+
+
+def parse_rules(text, checked=True):
+    """md 텍스트에서 vibe-rule 블록을 순서 보존해 파싱한다. checked=False = 쓰지 않고 훑기만 하는 자리(정본 밖 문서)."""
     rules = []
     for m in BLOCK_RE.finditer(text):
         try:
@@ -102,6 +113,8 @@ def parse_rules(text):
         except ValueError:
             continue
         rec = {k: meta.get(k) for k in META_FIELDS}
+        if checked:
+            _checked_rule_id(rec["rule_id"])
         rec["body"] = m.group("body").strip()
         rules.append(rec)
     return rules
@@ -246,6 +259,17 @@ def memory_filename(rule_id):
     return "feedback_vibe-rule-%s.md" % rule_id.lower()
 
 
+def _memory_path(mdir, rule_id):
+    path = Path(mdir) / memory_filename(rule_id)
+    try:
+        # 새 파일은 허용하되 이미 있는 링크는 끝까지 풀려야 한다.
+        if Path(mdir).resolve() in path.resolve(strict=path.is_symlink()).parents:
+            return path
+    except (OSError, RuntimeError):
+        pass
+    raise InvalidRule("기억 폴더 안의 파일인지 확인할 수 없습니다. 파일 연결을 확인하고 다시 하세요: %s" % path)
+
+
 def parse_memory_mirror(text):
     """memory 미러 파일에서 (vibe_rule_id, body) 추출 — derivative index 읽기."""
     rid, body = None, ""
@@ -278,7 +302,7 @@ def memory_map(mdir):
 
 def write_memory_mirror(mdir, rule):
     """canonical(SOT)에서 memory 미러를 파생 생성/덮어쓰기 — sync owner의 파생 집행."""
-    os.makedirs(mdir, exist_ok=True)
+    path = _memory_path(mdir, rule["rule_id"])
     body = (rule.get("body") or "").strip()
     desc = body.splitlines()[0] if body else rule["rule_id"]
     content = ("---\n"
@@ -288,7 +312,7 @@ def write_memory_mirror(mdir, rule):
                "  type: feedback\n"
                "  vibe_rule_id: %s\n"
                "---\n\n%s\n" % (rule["rule_id"].lower(), desc, rule["rule_id"], body))
-    write_text_atomic(os.path.join(mdir, memory_filename(rule["rule_id"])), content)
+    write_text_atomic(path, content)
 
 
 # ── rule_id 발급 ───────────────────────────────────────────────
@@ -325,7 +349,7 @@ def cmd_propose(args):
     rules = read_canonical(args.project, cfg)
     receipts = read_receipts(args.project)
     rid = args.rule_id or next_rule_id(rules, receipts)
-    if not RULE_ID_RE.match(rid):
+    if not RULE_ID_RE.fullmatch(rid):
         return fail(2, "rule_id 형식은 VR-NNN 이어야 한다: %r" % rid)
     if find_rule(rules, rid):
         return fail(2, "rule_id 중복: %s (이미 canonical에 존재)" % rid)
@@ -367,9 +391,10 @@ def cmd_promote(args):
         return fail(2, "rule 없음: %s" % args.rule_id)
     if rule["status"] != "candidate":
         return fail(2, "candidate만 promote 가능 — 현재 status=%s" % rule["status"])
+    mdir = args.memory_dir or default_memory_dir()
+    _memory_path(mdir, rule["rule_id"])  # 미러를 거부할 때 정본만 active로 남기지 않는다.
     rule["status"] = "active"
     write_canonical(args.project, cfg, rules)
-    mdir = args.memory_dir or default_memory_dir()
     write_memory_mirror(mdir, rule)  # sync owner: canonical→memory 파생을 같은 단위에서
     append_receipt(args.project, {"event": "promote", "rule_id": args.rule_id, "status": "active",
                                   "holdout_evidence": args.holdout_evidence.strip(),
@@ -432,6 +457,11 @@ def cmd_sync_check(args):
     rules = read_canonical(args.project, cfg)
     by_id = {r["rule_id"]: r for r in rules}
     active = {rid: r for rid, r in by_id.items() if r["status"] == "active"}
+    if args.fix:
+        for rid in active:  # 끊긴 링크는 읽기 전에 말로 알린다
+            path = Path(mdir) / memory_filename(rid)
+            if path.is_symlink() and not path.exists():
+                _memory_path(mdir, rid)
     mem = memory_map(mdir)
     receipts = read_receipts(args.project)
 
@@ -452,7 +482,10 @@ def cmd_sync_check(args):
                              "fixed": False})
 
     # FX-2: receipt(trailer)엔 있으나 canonical엔 없음 → candidate 등재(자동 active 아님).
-    receipt_ids = {r.get("rule_id") for r in receipts if r.get("rule_id")}
+    # 앞 판은 끝에 줄바꿈이 붙은 번호도 받아 영수증에 적었다. 영수증은 고칠 수 없으므로, 정본에서 바로잡은 번호의 옛 줄은 같은 규칙으로 읽는다.
+    receipt_ids = {rid if isinstance(rid, str) and rid.strip() in by_id else _checked_rule_id(rid)
+                   for rid in (r["rule_id"] for r in receipts if r.get("rule_id"))}
+    receipt_ids = {rid for rid in receipt_ids if rid.strip() not in by_id}
     for rid in sorted(x for x in receipt_ids if x):
         if rid not in by_id:
             findings.append({"type": "TRAILER_ONLY", "rule_id": rid,
@@ -460,6 +493,9 @@ def cmd_sync_check(args):
                              "fixed": False})
 
     if args.fix and findings:
+        for f in findings:  # 앞 규칙만 복구하고 멈추지 않게, 쓸 자리를 먼저 모두 확인한다(고칠 것 없는 규칙의 링크는 보지 않는다).
+            if f["type"] in ("MISSING_IN_MEMORY", "MEMORY_BODY_DIVERGENT"):
+                _memory_path(mdir, f["rule_id"])
         _apply_sync_fix(args.project, cfg, rules, by_id, mdir, mem, receipts, findings)
 
     ok = not findings
@@ -542,7 +578,7 @@ def cmd_scan_dual_active(args):
         rel = os.path.normpath(os.path.relpath(path, args.project))
         if rel == locator:
             continue  # 정본 경로는 허용
-        for rule in parse_rules(open(path, encoding="utf-8", errors="replace").read()):
+        for rule in parse_rules(open(path, encoding="utf-8", errors="replace").read(), checked=False):
             if rule["status"] == "active":
                 conflicts.append({"rule_id": rule["rule_id"], "found_at": rel,
                                   "authoritative_path": locator,
@@ -694,5 +730,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except NotOurs as e:
+    except (NotOurs, InvalidRule) as e:
         sys.exit(fail(2, str(e)))

@@ -14336,6 +14336,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // F-01 (U4-4): accepted registration (identical pair included) invalidates the display
             //   record; a rejected one (above) does not. Atomics only — no lock, no wait, no PTY write.
+            // 에이전트보다 먼저 — 그 사이에 다른 좌석의 저장이 끼어들면 「띄웠는데 잇는 대화는 없음」 으로 읽혀 앞 줄이 지워진다.
+            *surface.resuming.lock().unwrap() = param_str(&params, "resuming_session").map(|id| (id, param_str(&params, "resuming_config_dir")));
             let display_write = crate::activity::IdentityWrite::begin(&surface);
             *surface.agent_meta.lock().unwrap() = Some((agent.clone(), agent_bin));
             surface.agent_seen.store(false, Ordering::Relaxed);
@@ -28605,6 +28607,109 @@ mod tests {
         assert_eq!(after(launch.clone(), None, Some(R3_B), CloseCause::Reap), (Value::Null, json!(R3_B)), "다른 대화를 등록한 좌석");
         assert_eq!(after(json!({"cmd": "sleep 30", "role": "cso"}), None, None, CloseCause::Reap), (Value::Null, Value::Null), "사람이 연 창");
         assert_eq!(after(launch, None, None, CloseCause::OwnerClose), (Value::Null, Value::Null), "사람이 닫은 좌석은 되살릴 목록에 없다");
+    }
+
+    /// TICKET=cysr1129-restore-1229 — 대화를 이어 띄운 좌석이 등록을 마치기 앞에 꺼져도(⑴ 대화 등록 앞 ⑵ 계정 폴더를 읽기 앞) 다음 복원이 쓸 값이 남는다.
+    /// 종전: ⑴ 은 대화 번호와 계정이, ⑵ 는 계정이 「모름」 으로 덮여 복원도 `--resume-saved` 도 거절했다.
+    #[test]
+    fn a_resumed_seat_cut_off_early_keeps_its_conversation_and_account() {
+        let launch = json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"});
+        let set_meta = |d: &Arc<Daemon>, sid: u64, resuming: Value, dir: Value| {
+            let req = Request { id: json!(1), method: "surface.set_meta".into(),
+                                params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude", "resuming_session": resuming, "resuming_config_dir": dir}) };
+            let Reply::Single(r) = dispatch(d, req, None) else { panic!("단일 응답") };
+            assert!(r["error"].is_null(), "{r}");
+        };
+        // 데몬이 갑자기 꺼지고 다음 데몬이 읽는 줄.
+        let next_boot = |d: &Arc<Daemon>| {
+            let next = Daemon::new(d.socket_path.clone());
+            crate::governance::settle_resuming_rows(&next);
+            bootcso_rows(&next).1
+        };
+        let brief = |r: &Value| (r["session_id"].clone(), r["seat_profile"].clone(), r["config_dir_authority"].clone());
+        // 윈도우는 OS 에서 읽지 않는다(기록값이 권위 = 거절도 없다).
+        let unread = |id: &str| (json!(id), Value::Null, json!(if cfg!(windows) { "recorded" } else { cys::CONFIG_DIR_UNOBSERVED }));
+        let kept = if cfg!(windows) { unread(R3_A) } else { (json!(R3_A), json!("/acct"), json!("os")) };
+        // claude 가 대화를 등록했다 — `account` = 그 claude 가 쓰는 계정 폴더(None = 훅이 없어 번호만 추측으로 붙음).
+        let register = |d: &Arc<Daemon>, sid: u64, id: &str, account: Option<&str>| {
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            *s.registered_transcript.lock().unwrap() = account.map(|a| format!("{a}/projects/-w/{id}.jsonl"));
+            *s.agent_session_id.lock().unwrap() = Some(id.into());
+            crate::governance::persist_topology(d);
+        };
+        let resumed = || {
+            let (d, sid, old) = bootcso_seat(json!(R3_A), launch.clone());
+            set_meta(&d, sid, json!(R3_A), json!("/acct"));
+            (d, sid, old)
+        };
+        let read = |d: &Arc<Daemon>, sid: u64, pid: u32, dir: Option<&str>| {
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            let seen = dir.map_or(crate::governance::EnvRead::ReadFailed, |p| crate::governance::EnvRead::Observed(p.into()));
+            crate::governance::observe_account_dir(d, &s, Some(pid), |_| seen);
+        };
+
+        // ⑴ 대화 등록 앞 — 앞 줄을 통째로 품는다(윗칸의 대화는 비어 있다: 아직 이어졌다는 증거가 없다).
+        let (d, sid, old) = resumed();
+        assert_eq!(bootcso_rows(&d).0["session_id"], Value::Null);
+        assert_eq!(next_boot(&d), old);
+        // ⑵ 계정 폴더를 읽기 앞 — 같은 대화에서 앞서 읽은 값을 잇고, 그 뒤의 저장에도 남는다.
+        register(&d, sid, R3_A, Some("/acct"));
+        crate::governance::persist_topology(&d);
+        assert_eq!(brief(&next_boot(&d)), kept);
+        // 읽고 나면 읽은 값이 이긴다.
+        read(&d, sid, 50, Some("/acct2"));
+        assert_eq!(brief(&next_boot(&d)), (json!(R3_A), json!("/acct2"), json!("os")));
+
+        // 앞 계정이 묻지 않는다 — 다른 계정으로 다시 연 대화 · 자리를 모르는 대화 · 다른 대화 · 자리의 꼴이 다른 것.
+        for (id, account) in [(R3_A, Some("/acct2")), (R3_A, None), (R3_B, Some("/acct"))] {
+            let (d, sid, _) = resumed();
+            register(&d, sid, id, account);
+            assert!(!bootcso_rows(&d).0["resuming"].is_object(), "새로 등록된 대화가 품은 줄에 가렸다 · {id} {account:?}");
+            assert_eq!(brief(&next_boot(&d)), unread(id), "{id} {account:?}");
+        }
+        // 첫 판독이 실패하면 앞 값을 거둔다(다른 저장을 기다리지 않는다) — 에이전트가 바뀌어 다시 읽다 실패한 때도 같다.
+        for first in [None, Some("/acct")] {
+            let (d, sid, _) = resumed();
+            register(&d, sid, R3_A, Some("/acct"));
+            if first.is_some() {
+                read(&d, sid, 50, first);
+            }
+            read(&d, sid, 51, None);
+            assert_eq!(brief(&next_boot(&d)), unread(R3_A), "{first:?}");
+        }
+        // 대화를 등록하지 않는 좌석(훅 없음) — 띄운 계정을 읽은 동안은 품고, 다른 계정을 읽거나 읽기에 실패하면 버린다.
+        let (d, sid, _) = resumed();
+        read(&d, sid, 50, Some("/acct"));
+        assert_eq!(bootcso_rows(&d).1["session_id"], json!(R3_A));
+        read(&d, sid, 51, None);
+        assert_eq!(next_boot(&d)["session_id"], Value::Null, "바뀐 에이전트의 계정을 모르는데 옛 줄을 품었다");
+        let (d, sid, _) = resumed();
+        read(&d, sid, 51, Some("/acct2"));
+        assert_eq!(brief(&next_boot(&d)), (Value::Null, json!("/acct2"), json!("os")));
+        // 새 대화로 띄운 좌석은 품지 않는다.
+        let (d, sid, _) = bootcso_seat(json!(R3_A), launch.clone());
+        set_meta(&d, sid, Value::Null, Value::Null);
+        assert_eq!(bootcso_rows(&d).1["session_id"], Value::Null, "새 대화로 띄웠는데 옛 대화를 품었다");
+    }
+
+    /// 계정 폴더의 겹이름(링크)은 같은 계정이고, projects 만 링크로 함께 쓰는 두 계정은 다른 계정이다.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_account_is_the_same_but_a_shared_projects_folder_is_not() {
+        use std::os::unix::fs::symlink;
+        let d = isolated_daemon();
+        let base = crate::state::state_dir(&d.socket_path).join("accts");
+        let at = |n: &str| base.join(n).to_string_lossy().into_owned();
+        std::fs::create_dir_all(base.join("a/projects")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        symlink(base.join("a"), base.join("alias")).unwrap();
+        symlink(base.join("a/projects"), base.join("b/projects")).unwrap();
+        let rows = [json!({"role": "cso", "agent": "claude", "session_id": R3_A, "seat_profile": at("a")})];
+        let of = |account: &str| crate::governance::account_read_before(&rows, "claude", R3_A, Some(&format!("{}/projects/-w/{R3_A}.jsonl", at(account))));
+        assert_eq!(of("a"), Some(at("a")));
+        assert_eq!(of("alias"), Some(at("a")));
+        assert_eq!(of("b"), None, "projects 를 함께 쓰는 다른 계정");
+        assert_eq!(crate::governance::account_read_before(&rows, "claude", R3_A, Some(&format!("{}/{R3_A}.jsonl", at("a")))), None, "모르는 꼴의 자리");
     }
 
     /// codex 1R(TICKET=cysr-1124-join-1224) — 앞 줄을 품는 근거는 「그 좌석이 같은 에이전트를 띄우려고 태어났다」 하나다(역할 이름의 표시가 아니다).

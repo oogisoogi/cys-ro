@@ -161,23 +161,65 @@ pub fn ledger_append(dir: &Path, id: &str, mark: Mark) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let mut f = o.open(dir.join(LEDGER_FILE)).map_err(|e| e.to_string())?;
+    let path = dir.join(LEDGER_FILE);
+    // ★1.1.29: 쓰다 끊긴 꼬리(Ok 를 돌려준 적 없는 표지)를 잘라낸다 — 이어붙으면 온전한 줄 하나가 깨져 원장 전체가 판독 불가가 되고 재생이 영영 선다.
+    // 자르는 손잡이는 따로 연다: 윈도우에서 덧붙이기로 연 파일은 길이를 바꿀 수 없다.
+    let buf = match std::fs::read(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()), // 꼬리를 못 봤으면 이어 적지 않는다
+        r => r.unwrap_or_default(),
+    };
+    if buf.last().is_some_and(|&b| b != b'\n') {
+        let keep = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1);
+        std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(keep)).map_err(|e| format!("꼬리 자르기: {e}"))?;
+    }
+    let mut f = o.open(&path).map_err(|e| e.to_string())?;
     f.write_all(&line).map_err(|e| e.to_string())?;
     f.sync_data().map_err(|e| format!("fsync: {e}"))
 }
 
-/// id → 마지막 표지. 개행 없는 꼬리(쓰다 끊김)는 무시한다(그 표지는 Ok 를 돌려준 적이 없다).
+/// 원장을 읽은 것.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    /// id → 마지막 표지.
+    pub last: HashMap<String, Mark>,
+    /// `ingested`(큐 파일에 선 것을 확인함)가 한 번이라도 적힌 id.
+    pub ingested: std::collections::HashSet<String>,
+}
+
+impl Ledger {
+    /// 재생이 더 할 일이 없는가. 마지막이 `aborted` 인데 `ingested` 가 없으면 = 큐 파일에 선 적 없이 배달이 취소된 글(한 글자도 안 씀) → 아직 할 일이 있다.
+    pub fn settled(&self, id: &str) -> bool {
+        self.last.get(id).is_some_and(|m| *m != Mark::Aborted || self.ingested.contains(id))
+    }
+    /// 다시 넣을 일이 **영영** 없는가 — `delivering` 은 쓰기 전에 취소되면 `aborted` 로 되돌아올 수 있어, 큐 파일에 선 적이 없으면 아직 끝이 아니다.
+    pub fn closed(&self, id: &str) -> bool {
+        self.ingested.contains(id) || matches!(self.last.get(id), Some(Mark::Delivered | Mark::Unconfirmed | Mark::Undeliverable))
+    }
+    pub fn note(&mut self, id: &str, mark: Mark) {
+        if mark == Mark::Ingested {
+            self.ingested.insert(id.to_string());
+        }
+        self.last.insert(id.to_string(), mark);
+    }
+}
+
+/// id → 마지막 표지.
 pub fn ledger_marks(dir: &Path) -> Result<HashMap<String, Mark>, String> {
+    ledger_read(dir).map(|l| l.last)
+}
+
+/// 개행 없는 꼬리(쓰다 끊김)는 무시한다(그 표지는 Ok 를 돌려준 적이 없다).
+pub fn ledger_read(dir: &Path) -> Result<Ledger, String> {
     let buf = match std::fs::read(dir.join(LEDGER_FILE)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
         Err(e) => return Err(e.to_string()),
     };
     let keep = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-    let mut m = HashMap::new();
+    let mut m = Ledger::default();
     for line in buf[..keep].split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let r: LedgerRow = serde_json::from_slice(line).map_err(|e| format!("재생 원장 손상: {e}"))?;
-        m.insert(r.id, r.mark);
+        m.note(&r.id, r.mark);
     }
     Ok(m)
 }
@@ -188,16 +230,18 @@ pub fn may_inject(mark: Option<Mark>) -> bool {
     matches!(mark, None | Some(Mark::Ingested) | Some(Mark::Aborted)) || super::mutant("U2-ATMOST")
 }
 
-/// 재생 ① 계획(순수): `records` 중 `upto` 보다 크고 · 큐에 없고 · 원장에 없는 줄.
-pub fn plan_replay<'a>(
-    txn_id: &str,
-    records: &'a [super::hold::HoldRecord],
-    upto: u64,
-    in_queue: &std::collections::HashSet<String>,
-    marks: &HashMap<String, Mark>,
-) -> Vec<&'a super::hold::HoldRecord> {
-    let (cands, _) = super::hold::plan_ingest(txn_id, records, upto, in_queue);
-    cands.into_iter().filter(|r| super::mutant("U2-REPLAY") || !marks.contains_key(&super::hold::queue_item_id(txn_id, r.hold_seq))).collect()
+/// 재생 ① 판정(순수): 큐에 없고 원장에서 끝나지 않은 줄만 넣는다(정확히 한 번).
+pub fn needs_ingest(id: &str, in_queue: &std::collections::HashSet<String>, ledger: &Ledger) -> bool {
+    !in_queue.contains(id) && (super::mutant("U2-REPLAY") || !ledger.settled(id))
+}
+
+/// 갱신이 끝나기를 기다렸다 재생할 것인가(순수). 갱신 도중에 큐에 넣은 글은 되돌리기가 큐 파일(`queue-state.json` = 스냅샷 안)을 정비 앞의 것으로 돌릴 때
+/// 사라지는데, 장부와 커서(스냅샷 밖)는 「넣었다」 로 남는다.
+/// - `can_roll_back` = 끝나지 않은 갱신 기록이 남아 있다(러너가 죽었어도 복구기가 되돌릴 수 있다).
+/// - `held` = 갱신 잠금이 잡혀 있음 · `seen_here` = 이 데몬이 정비를 직접 걸었거나 해제를 받음(그 잠금은 곧 풀린다).
+/// 시간으로 풀지 않는다 — 풀면 그 뒤의 되돌리기에 소리 없이 사라진다. 끝내 안 끝나면 글이 만료 시간을 넘겨 「못 전함」 으로 알려진다.
+pub fn waits_for_txn(can_roll_back: bool, held: bool, seen_here: bool) -> bool {
+    can_roll_back || (held && !seen_here)
 }
 
 /// 정비 세션 기록(보류 로그 줄이 어느 트랜잭션 것인지 — 큐 id 의 `txn` 칸).
@@ -207,6 +251,31 @@ pub struct Session {
     pub gen: u64,
     /// 이 세션이 시작될 때의 보류 로그 마지막 seq(이 세션의 줄 = 그보다 큰 것).
     pub from_hold_seq: u64,
+    /// ★1.1.29: 이 세션보다 앞선 정비에서 **1.1.28 이하가 적은**(정비 번호 칸이 없는) 줄이 아직 안 갔으면 그 정비. 새 판이 적은 줄은 제 번호를 갖는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<LegacySpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySpan {
+    pub txn_id: String,
+    pub from_hold_seq: u64,
+}
+
+impl Session {
+    /// 정비 번호 칸이 없는 줄이 어느 정비의 것인가(None = 이어받지 못한 더 옛 정비 — 옛 판이 이미 버린 줄).
+    pub fn legacy_txn(&self, hold_seq: u64) -> Option<&str> {
+        if hold_seq > self.from_hold_seq {
+            return Some(&self.txn_id);
+        }
+        self.legacy.as_ref().filter(|l| hold_seq > l.from_hold_seq).map(|l| l.txn_id.as_str())
+    }
+
+    /// 새 정비가 이 세션을 덮어쓸 때 넘겨줄 것 — 아직 안 간(`cursor` 뒤) 번호 없는 줄이 있을 때만.
+    pub fn carry(self, cursor: u64, records: &[super::hold::HoldRecord]) -> Option<LegacySpan> {
+        let span = self.legacy.unwrap_or(LegacySpan { txn_id: self.txn_id, from_hold_seq: self.from_hold_seq });
+        records.iter().any(|r| r.txn.is_none() && r.hold_seq > cursor.max(span.from_hold_seq)).then_some(span)
+    }
 }
 
 pub fn write_json(dir: &Path, name: &str, v: &impl Serialize) -> Result<(), String> {
@@ -225,6 +294,10 @@ mod tests {
     use crate::update::hold::{queue_item_id, HoldLog};
     use std::collections::HashSet;
 
+    /// `upto` 뒤의 줄 가운데 넣을 것의 id.
+    fn plan(txn: &str, recs: &[crate::update::hold::HoldRecord], upto: u64, queue: &HashSet<String>, marks: &Ledger) -> Vec<String> {
+        recs.iter().filter(|r| r.hold_seq > upto).map(|r| queue_item_id(txn, r.hold_seq)).filter(|id| needs_ingest(id, queue, marks)).collect()
+    }
     fn seat(id: u64) -> SeatTok {
         SeatTok { surface_id: id, role: Some(format!("w{id}")), output_gen: 10, human_input_mono_ms: Some(5), pending_input_bytes: 0, queue_len: 0, working: Some(false) }
     }
@@ -305,8 +378,8 @@ mod tests {
             // 「데몬」 = 큐(id 집합) + 주입 기록. 1회차.
             let mut queue: HashSet<String> = HashSet::new();
             let mut injected: Vec<String> = Vec::new();
-            let marks = ledger_marks(&d).unwrap();
-            let plan: Vec<String> = plan_replay(txn, &recs, 0, &queue, &marks).iter().map(|r| queue_item_id(txn, r.hold_seq)).collect();
+            let marks = ledger_read(&d).unwrap();
+            let plan = plan(txn, &recs, 0, &queue, &marks);
             assert_eq!(plan.len(), 3);
             if point != "a" {
                 queue.extend(plan.iter().cloned()); // 큐 원자 쓰기 성공
@@ -332,9 +405,9 @@ mod tests {
                 let _ = std::fs::remove_file(d.join(INGESTED_FILE));
             }
             // ── 죽음 → 재기동: 큐 파일(queue)은 남고, 원장·로그는 디스크에서 다시 읽는다 ──
-            let marks = ledger_marks(&d).unwrap();
+            let marks = ledger_read(&d).unwrap();
             let upto: u64 = read_cursor(&d).unwrap_or(0);
-            let again: Vec<String> = plan_replay(txn, &recs, upto, &queue, &marks).iter().map(|r| queue_item_id(txn, r.hold_seq)).collect();
+            let again = self::plan(txn, &recs, upto, &queue, &marks);
             if point == "f" {
                 assert!(!again.contains(&first), "f: 배달돼 큐에서 빠진 항목을 다시 넣지 않는다(재생 원장)");
             }
@@ -342,12 +415,12 @@ mod tests {
             // 정확히 한 번: 3줄 전부가 「큐에 있음 ∪ 원장 표지」 에 정확히 한 번
             for r in &recs {
                 let id = queue_item_id(txn, r.hold_seq);
-                let present = queue.contains(&id) || marks.contains_key(&id);
+                let present = queue.contains(&id) || marks.last.contains_key(&id);
                 assert!(present, "{point}: {id} 사라짐");
             }
             // 재기동 뒤 주입 판정: delivering 만 남은 항목은 재주입 0(최대 한 번)
             for id in queue.clone() {
-                if may_inject(marks.get(&id).copied()) {
+                if may_inject(marks.last.get(&id).copied()) {
                     injected.push(id.clone());
                 }
             }
@@ -362,6 +435,30 @@ mod tests {
                 assert_eq!(injected.len(), 2, "c: delivering 만 남은 1건은 재주입 안 함(통지 대상)");
             }
         }
+    }
+
+    /// 큐 파일에 선 적 없이 배달이 취소된 글만 다시 할 일이다 — 선 적이 있으면 그 뒤에 큐가 비운 것(사용자 비우기 · 만료)을 되살리지 않는다.
+    #[test]
+    fn an_aborted_text_is_open_only_if_it_never_reached_the_queue_file() {
+        let mut l = Ledger::default();
+        assert!(!l.settled("a"));
+        for m in [Mark::Delivering, Mark::Delivered, Mark::Unconfirmed, Mark::Undeliverable, Mark::Ingested] {
+            l.note("a", m);
+            assert!(l.settled("a"), "{m:?}");
+        }
+        l.note("b", Mark::Delivering);
+        assert!(l.settled("b") && !l.closed("b") && l.closed("a"), "쓰는 중 = 지금은 안 넣지만 취소되면 되돌아온다");
+        l.note("a", Mark::Aborted);
+        l.note("b", Mark::Aborted);
+        assert!(l.settled("a") && !l.settled("b"));
+    }
+
+    #[test]
+    fn replay_waits_while_the_update_can_still_roll_back() {
+        assert!(waits_for_txn(false, true, false));
+        assert!(!waits_for_txn(false, false, false), "잠금도 기록도 없음 = 갱신 없음");
+        assert!(!waits_for_txn(false, true, true), "해제를 받았거나 정비를 직접 건 데몬");
+        assert!(waits_for_txn(true, false, true), "러너가 죽어 잠금이 풀렸어도 복구기가 되돌릴 수 있다");
     }
 
     #[test]
@@ -390,6 +487,9 @@ mod tests {
         let mut f = std::fs::OpenOptions::new().append(true).open(d.join(LEDGER_FILE)).unwrap();
         f.write_all(br#"{"id":"hold:x:1","mark":"deliv"#).unwrap();
         assert_eq!(ledger_marks(&d).unwrap().get("hold:x:1"), Some(&Mark::Delivering));
+        ledger_append(&d, "hold:x:2", Mark::Delivered).unwrap();
+        let m = ledger_marks(&d).expect("끊긴 꼬리에 이어붙어 원장이 깨졌다");
+        assert_eq!((m.len(), m.get("hold:x:1"), m.get("hold:x:2")), (2, Some(&Mark::Delivering), Some(&Mark::Delivered)));
         assert!(!may_inject(Some(Mark::Delivering)) && may_inject(Some(Mark::Aborted)) && may_inject(None));
     }
 }

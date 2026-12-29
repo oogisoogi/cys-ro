@@ -220,6 +220,27 @@ pub fn identity(pid: u32) -> Result<Identity, Failure> {
     }
 }
 
+/// 태어난 때(초, 마이크로초)만 — 다른 계정(root 등)의 프로세스도 답한다. [`identity`] 는 실행 파일 경로까지 읽어 권한이 모자라면
+/// 답하지 못한다. 답할 때의 값은 [`identity`] 의 태어난 때와 같다. 윈도우 짝 = `session_lease::win_scan::table_birth`.
+#[cfg(not(windows))]
+pub fn birth(pid: u32) -> Result<(u64, u64), Failure> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(Failure::InvalidPid);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin::birth(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_backend::birth(pid).map(|(_, _, birth)| birth)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(Failure::UnsupportedPlatform)
+    }
+}
+
 /// Windows only: (creation FILETIME ticks, argv) through ONE LIMITED handle (see `windows_backend::argv_limited`).
 #[cfg(windows)]
 pub fn argv_limited(pid: u32) -> Result<(u64, Vec<Vec<u8>>), Failure> {
@@ -290,6 +311,40 @@ mod darwin {
             pointer_width: if info.pbi_flags & 0x10 != 0 { 8 } else { 4 }, // PROC_FLAG_LP64
             executable: path,
         })
+    }
+
+    /// `struct kinfo_proc`(LP64 · 648바이트) 의 `kp_proc.p_un.__p_starttime`(0) · `p_stat`(36) · `p_pid`(40) — libc 크레이트에 이 구조체가 없다.
+    const KINFO_PROC_LEN: usize = 648;
+
+    pub(super) fn birth(pid: u32) -> Result<(u64, u64), Failure> {
+        let mut buf = [0u8; KINFO_PROC_LEN];
+        let mut len = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as i32];
+        // SAFETY: sysctl writes at most `len` bytes into the owned buffer.
+        let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        if rc != 0 {
+            return Err(unknown("KERN_PROC_PID", std::io::Error::last_os_error().raw_os_error()));
+        }
+        parse_kinfo_birth(&buf[..len.min(KINFO_PROC_LEN)], pid)
+    }
+
+    /// 빈 답 = 그런 프로세스 없음 · 좀비(끝났으나 거두지 않은 번호)도 죽음([`identity`] 와 같다) · 길이나 번호가 다르면 배치가 바뀐 것이라 믿지 않는다.
+    pub(super) fn parse_kinfo_birth(kinfo: &[u8], pid: u32) -> Result<(u64, u64), Failure> {
+        if kinfo.is_empty() {
+            return Err(Failure::Dead);
+        }
+        const SZOMB: u8 = 5; // <sys/proc.h>
+        let i32_at = |at: usize| kinfo.get(at..at + 4).map(|b| i32::from_ne_bytes(b.try_into().unwrap()));
+        let secs = kinfo.get(..8).map(|b| i64::from_ne_bytes(b.try_into().unwrap()));
+        match (kinfo.len(), i32_at(40), secs, i32_at(8)) {
+            (KINFO_PROC_LEN, Some(p), Some(s), Some(us)) if p == pid as i32 && s > 0 && (0..1_000_000).contains(&us) => {
+                if kinfo[36] == SZOMB {
+                    return Err(Failure::Dead);
+                }
+                Ok((s as u64, us as u64))
+            }
+            _ => Err(Failure::Malformed("kinfo_proc")),
+        }
     }
 
     pub(super) fn invocation(pid: u32, width: usize) -> Result<Invocation, Failure> {
@@ -469,7 +524,8 @@ mod linux_backend {
         }
     }
 
-    pub(super) fn identity(pid: u32) -> Result<Identity, Failure> {
+    /// (부모, 묶음, 태어난 때) — `/proc/<pid>/stat` 은 누구나 읽는다. ⚠태어난 때는 **부팅 뒤 흐른 시간**이다(맥 · 윈도우 = 1970년부터).
+    pub(super) fn birth(pid: u32) -> Result<(u32, u32, (u64, u64)), Failure> {
         let stat =
             std::fs::read(format!("/proc/{pid}/stat")).map_err(|e| io_failure("/proc stat", e))?;
         let (parent, process_group, start) = parse_linux_stat(&stat)?;
@@ -482,6 +538,11 @@ mod linux_backend {
             });
         }
         let hz = hz as u64;
+        Ok((parent, process_group, (start / hz, (start % hz) * 1_000_000 / hz)))
+    }
+
+    pub(super) fn identity(pid: u32) -> Result<Identity, Failure> {
+        let (parent, process_group, (birth_seconds, birth_microseconds)) = birth(pid)?;
         let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .map_err(|e| io_failure("/proc exe", e))?;
         use std::os::unix::ffi::OsStrExt;
@@ -489,8 +550,8 @@ mod linux_backend {
             pid,
             parent,
             process_group,
-            birth_seconds: start / hz,
-            birth_microseconds: (start % hz) * 1_000_000 / hz,
+            birth_seconds,
+            birth_microseconds,
             pointer_width: std::mem::size_of::<usize>(),
             executable: exe.as_os_str().as_bytes().to_vec(),
         })
@@ -609,7 +670,7 @@ fn wide_to_bytes(w: &[u16]) -> Vec<u8> {
 
 /// FILETIME (100 ns ticks since 1601) -> (seconds, microseconds) on the Unix epoch scale.
 #[cfg(any(windows, test))]
-fn filetime_to_unix(ticks: u64) -> Option<(u64, u64)> {
+pub(crate) fn filetime_to_unix(ticks: u64) -> Option<(u64, u64)> {
     const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
     let t = ticks.checked_sub(EPOCH_DIFF_TICKS)?;
     Some((t / 10_000_000, (t % 10_000_000) / 10))
@@ -885,8 +946,74 @@ mod windows_backend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// 태어난 때를 읽을 수 있는 다른 계정의 프로세스 — 맥 = 1번 · 리눅스 = 찾아본다(1번의 태어난 때는 0 이라 「모름」 이다). 모두 내 것이면 None.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn another_accounts_process() -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no side effects.
+        let me = unsafe { libc::geteuid() };
+        if cfg!(target_os = "macos") {
+            return (me != 0).then_some(1);
+        }
+        std::fs::read_dir("/proc").unwrap().flatten().find_map(|e| {
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            (e.metadata().ok()?.uid() != me && birth(pid).is_ok()).then_some(pid)
+        })
+    }
+
+    /// 태어난 때는 두 길이 같은 값을 주고, 다른 계정의 프로세스도 답한다.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn birth_answers_for_another_accounts_process() {
+        let me = identity(std::process::id()).unwrap();
+        assert_eq!(birth(me.pid), Ok((me.birth_seconds, me.birth_microseconds)));
+        if let Some(other) = another_accounts_process() {
+            assert!(matches!(identity(other), Err(Failure::Unknown { .. })), "전제: 다 읽지는 못한다 · {other}");
+            assert!(birth(other).is_ok(), "{other}: {:?}", birth(other));
+        }
+        assert_eq!(birth(0x7fff_fff0), Err(Failure::Dead));
+    }
+
+    /// 끝났으나 아직 거두지 않은 번호(좀비)는 두 길 모두 죽음이다 — 아무것도 쓰지 못한다.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_zombie_is_dead_on_both_paths() {
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let t = std::time::Instant::now();
+        while birth(child.id()) != Err(Failure::Dead) && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // SAFETY: signal 0 only checks that the number is still taken.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, 0) }, 0, "전제: 번호가 아직 남아 있다");
+        assert_eq!((identity(child.id()).err(), birth(child.id()).err()), (Some(Failure::Dead), Some(Failure::Dead)));
+        child.wait().unwrap();
+    }
+
+    /// 커널이 준 배치가 아는 것과 다르면 「모름」 이다 — 죽음으로도 다른 태어난 때로도 읽지 않는다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unknown_kinfo_layout_is_never_read_as_death() {
+        let mut k = [0u8; 648];
+        k[..8].copy_from_slice(&1_798_432_866i64.to_ne_bytes());
+        k[8..12].copy_from_slice(&703_268i32.to_ne_bytes());
+        k[40..44].copy_from_slice(&1001i32.to_ne_bytes());
+        let read = darwin::parse_kinfo_birth;
+        assert_eq!(read(&k, 1001), Ok((1_798_432_866, 703_268)));
+        assert_eq!(read(&[], 1001), Err(Failure::Dead), "빈 답 = 그런 프로세스 없음");
+        k[36] = 5;
+        assert_eq!(read(&k, 1001), Err(Failure::Dead), "좀비");
+        k[36] = 2;
+        let bad = Err(Failure::Malformed("kinfo_proc"));
+        assert_eq!(read(&k, 1002), bad, "다른 번호");
+        assert_eq!(read(&k[..492], 1001), bad, "다른 길이");
+        k[8..12].copy_from_slice(&1_000_000i32.to_ne_bytes());
+        assert_eq!(read(&k, 1001), bad, "마이크로초 밖");
+        k[..12].fill(0);
+        assert_eq!(read(&k, 1001), bad, "태어난 때 없음");
+    }
 
     fn blob(path: &[u8], args: &[&[u8]], width: usize) -> Vec<u8> {
         let mut b = (args.len() as i32).to_ne_bytes().to_vec();

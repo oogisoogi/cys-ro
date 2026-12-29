@@ -162,12 +162,20 @@ fn writable_copy_tmp(tmp: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn tmp_name(dst: &Path, kind: Kind) -> String {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    match kind {
+        Kind::File => format!(".{name}.cys-tmp"),
+        Kind::Link => format!(".{name}.cys-tmpl"),
+    }
+}
+
 /// 원자 파일 쓰기(같은 폴더 임시 → fsync → rename → 부모 fsync). ★2판 C5: 원본 권한 비트를 옮기지 못하면 Err(보존 실패 = 실패).
 pub fn durable_copy(src: &Path, dst: &Path) -> Result<(String, u64), String> {
     let parent = dst.parent().ok_or("부모 없음")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     // 이름은 고정 — 복사 중에 꺼져 남은 반쪽을 다음 복사가 덮는다(매번 새 이름이면 쌓인다).
-    let tmp = parent.join(format!(".{}.cys-tmp", dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    let tmp = parent.join(tmp_name(dst, Kind::File));
     let r = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
     #[cfg(windows)]
     let w = match writable_copy_tmp(&tmp) {
@@ -305,7 +313,7 @@ pub fn observe(p: &Path) -> Result<Option<Entry>, String> {
 fn durable_symlink(target: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst.parent().ok_or("부모 없음")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let tmp = parent.join(format!(".{}.cys-tmpl", dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    let tmp = parent.join(tmp_name(dst, Kind::Link));
     let _ = std::fs::remove_file(&tmp);
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, &tmp).map_err(|e| format!("링크 {}: {e}", dst.display()))?;
@@ -439,6 +447,60 @@ pub fn restore(
     restore_in(live_root, snap_dir, quarantine_root, &|_| true, protected, expect)
 }
 
+/// 교체가 임시 이름을 소비하면 뒤의 격리가 「격리 대상 사라짐」으로 끝난다. 표를 뜨기 전에 그 이름만 치운다.
+fn clear_restore_tmp(live_root: &Path, snap: &Manifest, scope: &dyn Fn(&str) -> bool, protected: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for (rel, want) in snap {
+        if !scope(rel) || protected(rel) {
+            continue;
+        }
+        let dst = live_root.join(rel);
+        let name = tmp_name(&dst, want.kind);
+        let tmp = dst.with_file_name(&name);
+        let md = match tmp.symlink_metadata() {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        };
+        // 마지막 이름만 lstat 하면 중간 폴더가 링크일 때 바깥 파일을 지울 수 있다.
+        let mut dir = live_root.to_path_buf();
+        for part in rel.split('/') {
+            if Path::new(part).file_name() != Some(std::ffi::OsStr::new(part)) {
+                return Err(format!("복원 경로 확인: {rel}"));
+            }
+            let parent = dir.symlink_metadata().map_err(|e| format!("{}: {e}", dir.display()))?;
+            #[cfg(windows)]
+            let parent_is_link = {
+                use std::os::windows::fs::MetadataExt;
+                parent.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let parent_is_link = parent.file_type().is_symlink();
+            if parent_is_link || !parent.is_dir() {
+                return Err(format!("복원 폴더 확인: {}", dir.display()));
+            }
+            dir.push(part);
+        }
+        // 교체가 필요 없으면 원래 표대로 둔다. 범위 밖·보호 이름은 격리 대상이 아니므로 종전 복사에 맡긴다.
+        if observe(&dst)?.as_ref() == Some(want) {
+            continue;
+        }
+        let tmp_rel = rel.rsplit_once('/').map_or_else(|| name.clone(), |(p, _)| format!("{p}/{name}"));
+        if !scope(&tmp_rel) || protected(&tmp_rel) {
+            continue; // 격리되지 않는 이름은 뒤의 격리와 부딪히지 않는다 — 끊긴 링크 복원이 남긴 임시 링크도 종전대로 그 자리에서 다시 만든다.
+        }
+        if snap.contains_key(&tmp_rel) || !(md.is_file() || md.file_type().is_symlink()) {
+            return Err(format!("복원 임시 파일 확인: {}", tmp.display()));
+        }
+        #[cfg(windows)]
+        if md.is_file() {
+            // 읽기 전용을 풀고, 다른 이름과 이어진 파일(하드링크)이면 지우지 않고 멈춘다.
+            writable_copy_tmp(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        std::fs::remove_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    }
+    Ok(())
+}
+
 /// [`restore`] 의 범위 한정판(★4판 n3 — [`diff_in`] 과 같은 `scope`).
 pub fn restore_in(
     live_root: &Path,
@@ -455,6 +517,7 @@ pub fn restore_in(
         }
     }
     let snap = parse_manifest(&std::fs::read_to_string(snap_dir.join(MANIFEST_FILE)).map_err(|e| e.to_string())?)?;
+    clear_restore_tmp(live_root, &snap, scope, protected)?;
     let mut live = BTreeMap::new();
     for rel in list_entries(live_root, scope)? {
         if let Some(e) = observe(&live_root.join(&rel))? {
@@ -824,6 +887,119 @@ mod tests {
         let man = parse_manifest(&std::fs::read_to_string(snap.join(MANIFEST_FILE)).unwrap()).unwrap();
         assert_eq!(man.keys().cloned().collect::<Vec<_>>(), vec!["a", "b/c"], "임시본은 매니페스트 밖");
         assert!(take(&live, &snap, &|_| true).is_err(), "완성된 백업은 덮지 않음");
+    }
+
+    // 고침 전: 교체가 b/.c.cys-tmp 를 이미 써서 뒤의 격리가 「격리 대상 사라짐」으로 끝난다.
+    #[test]
+    fn cysr_1129_c3_restore_interrupted_mid_copy_resumes_cleanly() {
+        let d = tmp("c3-copy");
+        let (live, snap, q) = (d.join("live"), d.join("snap"), d.join("q"));
+        put(&live, "b/c", "C");
+        put(&live, "a", "A");
+        let pin = take(&live, &snap, &|_| true).unwrap();
+        put(&live, "b/c", "new");
+        put(&live, "b/.c.cys-tmp", "torn");
+        #[cfg(windows)]
+        {
+            let p = live.join("b/.c.cys-tmp");
+            let mut perm = p.metadata().unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(p, perm).unwrap();
+        }
+        let others = [".other.cys-tmp", ".c.cys-tmp", "b/.c.cys-tmpl", ".a.cys-tmp"];
+        for rel in others {
+            put(&live, rel, "keep");
+        }
+        let plan = restore(&live, &snap, &q, &|_| false, Some(&pin)).unwrap();
+        assert!(plan.contains(&Action::Replace("b/c".into())));
+        assert!(plan.contains(&Action::Keep("a".into())));
+        assert!(!plan.contains(&Action::Quarantine("b/.c.cys-tmp".into())));
+        assert_eq!(std::fs::read(live.join("b/c")).unwrap(), b"C");
+        assert!(!live.join("b/.c.cys-tmp").exists());
+        for rel in others {
+            assert_eq!(std::fs::read(q.join(rel)).unwrap(), b"keep");
+        }
+    }
+
+    // 고침 전: 임시 폴더에서 멈추기 전에 앞 파일을 이미 바꾸고, 폴더를 치워도 남은 반쪽 격리에서 막힌다.
+    #[test]
+    fn cysr_1129_c3_restore_leaves_tmp_directory_intact() {
+        let d = tmp("c3-dir");
+        let (live, snap, q) = (d.join("live"), d.join("snap"), d.join("q"));
+        put(&live, "a", "A");
+        put(&live, "b", "B");
+        let pin = take(&live, &snap, &|_| true).unwrap();
+        put(&live, "a", "new");
+        put(&live, "b", "new");
+        put(&live, ".b.cys-tmp/keep", "keep");
+        assert!(restore(&live, &snap, &q, &|_| false, Some(&pin)).is_err());
+        assert_eq!(std::fs::read(live.join("a")).unwrap(), b"new");
+        assert_eq!(std::fs::read(live.join(".b.cys-tmp/keep")).unwrap(), b"keep");
+        std::fs::rename(live.join(".b.cys-tmp"), d.join("saved")).unwrap();
+        put(&live, ".b.cys-tmp", "torn");
+        assert!(restore(&live, &snap, &q, &|_| false, Some("wrong")).is_err());
+        assert_eq!(std::fs::read(live.join(".b.cys-tmp")).unwrap(), b"torn");
+        restore(&live, &snap, &q, &|_| false, Some(&pin)).unwrap();
+        assert_eq!(std::fs::read(live.join("b")).unwrap(), b"B");
+    }
+
+    // 고침 전: 파일 복사가 임시 링크를 따라 바깥에 쓰고, 링크 교체도 .link.cys-tmpl 격리에서 막힌다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_c3_restore_unlinks_only_tmp_links() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("c3-links");
+        let (live, snap, q) = (d.join("live"), d.join("snap"), d.join("q"));
+        put(&d, "target", "keep");
+        put(&live, "file", "old");
+        symlink("../target", live.join("link")).unwrap();
+        take(&live, &snap, &|_| true).unwrap();
+        std::fs::remove_file(live.join("link")).unwrap();
+        put(&live, "file", "new");
+        for rel in [".file.cys-tmp", ".link.cys-tmpl"] {
+            symlink("../target", live.join(rel)).unwrap();
+        }
+        restore(&live, &snap, &q, &|_| false, None).unwrap();
+        assert_eq!(std::fs::read(d.join("target")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(live.join("file")).unwrap(), b"old");
+        assert_eq!(std::fs::read_link(live.join("link")).unwrap(), PathBuf::from("../target"));
+        assert!(live.join(".file.cys-tmp").symlink_metadata().is_err());
+        assert!(live.join(".link.cys-tmpl").symlink_metadata().is_err());
+    }
+
+    // 앞 고침은 보호 이름의 임시 링크(링크 복원이 끊긴 자리)를 거절해, 앞 판에서 되던 재개가 매번 실패했다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_c3_restore_resumes_protected_link() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("c3-protected");
+        let (live, snap, q) = (d.join("live"), d.join("snap"), d.join("q"));
+        put(&d, "target", "keep");
+        put(&live, "a", "A");
+        symlink("../target", live.join("link")).unwrap();
+        take(&live, &snap, &|_| true).unwrap();
+        std::fs::remove_file(live.join("link")).unwrap();
+        put(&live, "link", "new");
+        symlink("../target", live.join(".link.cys-tmpl")).unwrap();
+        restore(&live, &snap, &q, &|rel| rel == ".link.cys-tmpl", None).unwrap();
+        assert_eq!(std::fs::read_link(live.join("link")).unwrap(), PathBuf::from("../target"));
+        assert_eq!(std::fs::read(d.join("target")).unwrap(), b"keep");
+        assert!(live.join(".link.cys-tmpl").symlink_metadata().is_err());
+    }
+
+    // 고침 전: 상위 폴더 링크를 따라 바깥의 임시 파일을 복원에 쓴다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1129_c3_restore_stops_at_linked_parent() {
+        let d = tmp("c3-parent");
+        let (live, snap) = (d.join("live"), d.join("snap"));
+        put(&live, "b/c", "C");
+        take(&live, &snap, &|_| true).unwrap();
+        std::fs::rename(live.join("b"), d.join("outside")).unwrap();
+        put(&d, "outside/.c.cys-tmp", "keep");
+        std::os::unix::fs::symlink("../outside", live.join("b")).unwrap();
+        assert!(restore(&live, &snap, &d.join("q"), &|_| false, None).is_err());
+        assert_eq!(std::fs::read(d.join("outside/.c.cys-tmp")).unwrap(), b"keep");
     }
 
     #[test]

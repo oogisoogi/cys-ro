@@ -1246,15 +1246,42 @@ pub fn me() -> Option<Holder> {
     crate::process_observation::identity(std::process::id()).ok().map(|i| holder_of(&i))
 }
 
+/// 그 번호 프로세스의 태어난 때(초, 마이크로초) — 다른 계정의 프로세스여도 답한다(TICKET=cysr1129-restore-1229). 컴퓨터를 다시 켜면 앞
+/// 작성자의 번호를 root 프로세스가 차지하는데, [`process_observation::identity`](crate::process_observation::identity) 는 그것을 못 읽어
+/// (맥 EPERM · 윈도우 5) 죽은 작성자를 「모름」 으로 답했다. 두 길 모두 못 읽으면 앞 길의 실패 그대로다(= 판정 불가).
+/// ⛔「이번에 켠 때보다 앞에 태어났으면 죽음」 으로 가르지 않는다: 맥의 켠 때(`kern.boottime`)는 시계를 맞추면 함께 움직여 산 작성자가
+/// 죽은 것이 되고, 리눅스의 태어난 때는 켠 때부터 센 값이라 늘 앞이다.
+pub fn birth_of(pid: u32) -> Result<(u64, u64), crate::process_observation::Failure> {
+    #[cfg(windows)]
+    let any_account = win_scan::table_birth;
+    #[cfg(not(windows))]
+    let any_account = crate::process_observation::birth;
+    birth_with(crate::process_observation::identity(pid).map(|i| (i.birth_seconds, i.birth_microseconds)), || any_account(pid))
+}
+
+fn birth_with(
+    own: Result<(u64, u64), crate::process_observation::Failure>,
+    any_account: impl FnOnce() -> Result<(u64, u64), crate::process_observation::Failure>,
+) -> Result<(u64, u64), crate::process_observation::Failure> {
+    use crate::process_observation::Failure;
+    match own {
+        Err(Failure::Unknown { stage, os_error }) => match any_account() {
+            Err(e) if e != Failure::Dead => Err(Failure::Unknown { stage, os_error }),
+            answered => answered,
+        },
+        read => read,
+    }
+}
+
 /// 보유자 생존 — 같은 pid · 같은 출생 = 살아 있음 · pid 없음 / 같은 pid 다른 출생(재사용) = 죽음 · 그 밖 = 판정 불가.
 /// 판독 실패는 1초 안에서 3회까지 다시 본다(조건 ③ · 프로세스 종료와 겹친 일시 실패를 판정 불가로 치지 않게).
 pub fn probe_holder(h: &Holder) -> Liveness {
-    use crate::process_observation::{identity, Failure};
+    use crate::process_observation::Failure;
     let mut last = String::new();
     for i in 0..3 {
-        match identity(h.pid) {
-            Ok(id) => {
-                return if id.birth_seconds == h.birth_s && id.birth_microseconds == h.birth_us {
+        match birth_of(h.pid) {
+            Ok(birth) => {
+                return if birth == (h.birth_s, h.birth_us) {
                     Liveness::Alive
                 } else {
                     Liveness::Dead
@@ -1997,6 +2024,18 @@ mod win_scan {
     /// pid → (세션, 생성 시각 ticks, 이미지 이름)(SystemProcessInformation · 핸들 없음 · 같은 표). None = 표를 못 읽음 · 생성 시각 음수 = None ·
     /// 이름 = ImageName(UNICODE_STRING · Length = 바이트 · Buffer 는 같은 출력 버퍼 안을 가리킨다) — 버퍼 밖·홀수 길이·빈 값 = None(이름 모름 = 후보).
     pub(super) fn nt_sessions(_turn: SpiTurn) -> Option<Table> {
+        process_table()
+    }
+
+    /// 그 번호의 생성 시각을 표에서(핸들 없음 = 다른 계정의 프로세스도 보인다) — 표에 없는 번호 = 그런 프로세스 없음.
+    pub(super) fn table_birth(pid: u32) -> Result<(u64, u64), Failure> {
+        let unread = Failure::Unknown { stage: "SystemProcessInformation", os_error: None };
+        let table = process_table().ok_or_else(|| unread.clone())?;
+        let (_, ticks, _) = table.get(&pid).ok_or(Failure::Dead)?;
+        ticks.and_then(crate::process_observation::filetime_to_unix).ok_or(unread)
+    }
+
+    fn process_table() -> Option<Table> {
         let mut buf = vec![0u64; 1 << 16];
         for _ in 0..4 {
             let mut need = 0u32;
@@ -2145,9 +2184,51 @@ mod win_tests {
         let id = crate::process_observation::identity(me).expect("내 신원");
         let unix = f.birth.and_then(|t| t.checked_sub(116_444_736_000_000_000)).map(|t| (t / 10_000_000, (t % 10_000_000) / 10));
         assert_eq!(unix, Some((id.birth_seconds, id.birth_microseconds)), "표 CreateTime {:?} ↔ process_observation::identity", f.birth);
+        assert_eq!(super::win_scan::table_birth(me), Ok((id.birth_seconds, id.birth_microseconds)), "번호로 찾은 태어난 때");
+        assert_eq!(super::win_scan::table_birth(0x7fff_fff0), Err(Failure::Dead), "표에 없는 번호");
         let (born, argv) = self_read(me).expect("내 명령줄을 LIMITED 핸들로 못 읽었다");
         assert!(!argv.is_empty());
         assert_eq!(Some(born), f.birth, "자체 판독 핸들 출생 ≠ 표 CreateTime(100ns)");
+    }
+
+    /// 다시 켠 뒤 앞 작성자의 번호를 남의 프로세스가 차지한 꼴(12-29 실기: 7808 = svchost.exe · 「probe:OpenProcess:5:7808」 · TICKET=cysr1129-restore-1229).
+    /// 여는 것이 거절되는지는 부르는 쪽의 권한에 달려(관리자 러너에서는 다 열릴 수 있다) 그 실패는 넣어 주고, 태어난 때는 진짜 표에서 읽는다.
+    /// 정말 거절되는 번호가 있으면 그 길도 통째로 지난다.
+    #[test]
+    fn a_number_taken_over_by_a_service_is_judged_by_its_birth() {
+        use super::{birth_with, probe_holder, win_scan::table_birth, Holder, Liveness};
+        let identity = crate::process_observation::identity;
+        let refused = || Failure::Unknown { stage: "OpenProcess", os_error: Some(5) };
+        let (_, rows) = collect().expect("실제 수집");
+        let services: Vec<u32> = rows.iter().filter(|r| r.2.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("svchost.exe"))).map(|r| r.0).collect();
+        assert!(!services.is_empty(), "표에 svchost.exe 가 없다");
+        let mut judged = 0;
+        for &pid in &services {
+            // 여러 번 읽어도 같다 · 거절을 넣어 주면 그 값으로 답한다 · 열리는 것이면 핸들로 읽은 값과도 같다. (그 사이 끝난 서비스는 건너뛴다)
+            let Ok(birth) = table_birth(pid) else { continue };
+            if table_birth(pid) != Ok(birth) || birth_with(Err(refused()), || table_birth(pid)) != Ok(birth) {
+                assert_eq!(table_birth(pid), Err(Failure::Dead), "{pid}: 산 프로세스의 태어난 때가 바뀌었다");
+                continue;
+            }
+            if let Ok(id) = identity(pid) {
+                assert_eq!((id.birth_seconds, id.birth_microseconds), birth, "{pid}: 표 ≠ 핸들");
+            }
+            let judge = |birth_s: u64, birth_us: u64| probe_holder(&Holder { pid, birth_s, birth_us });
+            for (s, us) in [(birth.0 - 86_400, birth.1), (birth.0 + 86_400, birth.1), (birth.0, birth.1 ^ 1)] {
+                assert_eq!(judge(s, us), Liveness::Dead, "{pid} · {s}.{us}");
+            }
+            judged += usize::from(judge(birth.0, birth.1) == Liveness::Alive);
+        }
+        assert!(judged > 0, "태어난 때가 같은데 산 것으로 답한 서비스가 하나도 없다 · {services:?}");
+        match rows.iter().map(|r| r.0).find(|&pid| identity(pid) == Err(refused()) && table_birth(pid).is_ok()) {
+            Some(pid) => {
+                let (birth_s, birth_us) = table_birth(pid).unwrap();
+                assert_eq!(probe_holder(&Holder { pid, birth_s, birth_us }), Liveness::Alive, "거절되는 {pid}");
+                assert_eq!(probe_holder(&Holder { pid, birth_s: birth_s - 86_400, birth_us }), Liveness::Dead, "거절되는 {pid}");
+                println!("거절되는 번호 {pid} 로도 갈림 · 서비스 {judged}개");
+            }
+            None => println!("거절되는 번호 없음 · 서비스 {judged}개로만 판정"),
+        }
     }
 
     /// ⓑ pid 4(System) = 남의 것 · 세션 0.
@@ -2474,9 +2555,7 @@ pub fn scan_registry(norm: &str, home: &Path, extra: &[PathBuf]) -> Evidence {
     let (hn, cn) = names.as_ref().map(|(h, c)| (h.as_slice(), c.as_slice())).unwrap_or((&[], &[]));
     let mut cands: Vec<PathBuf> = extra.iter().map(|d| d.join("sessions")).collect();
     cands.extend(registry_dirs(home, &env_dirs, hn, cn));
-    let ev = classify_registry(norm, &[], &read_registry_dirs(cands), cfg!(windows), |pid| {
-        crate::process_observation::identity(pid).map(|i| (i.birth_seconds, i.birth_microseconds))
-    });
+    let ev = classify_registry(norm, &[], &read_registry_dirs(cands), cfg!(windows), birth_of);
     match (names, ev) {
         (_, Evidence::Seen(w)) => Evidence::Seen(w),
         (Err(e), _) => Evidence::Undecided(format!("reg:dir:enum-{e}:{}", home.display())),
@@ -3199,6 +3278,35 @@ mod tests {
         assert_eq!(probe_holder(&fake), Liveness::Dead, "같은 pid 다른 출생 = 재사용 = 죽음");
         // 없는 pid(아주 큰 값) = 죽음.
         assert_eq!(probe_holder(&Holder { pid: 0x7fff_fff0, birth_s: 1, birth_us: 0 }), Liveness::Dead);
+    }
+
+    /// 다시 켠 뒤 앞 작성자의 번호를 root 프로세스가 차지한 꼴(TICKET=cysr1129-restore-1229). 가르는 것은 (번호, 태어난 때)의 짝뿐이다 —
+    /// 시계나 켠 때를 보지 않으므로 시계가 뒤로 가 태어난 때가 앞날로 보여도 답이 같다. 리눅스의 태어난 때는 켠 뒤 흐른 시간이라 다시 켠 뒤
+    /// 같은 짝이 우연히 나올 수 있다 — 그때도 산 것이다(안 띄우는 쪽 · 아래 첫 줄).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_number_held_by_another_account_is_judged_by_its_birth() {
+        let Some(pid) = crate::process_observation::tests::another_accounts_process() else { return };
+        let (birth_s, birth_us) = birth_of(pid).expect("남의 프로세스의 태어난 때");
+        assert_eq!(probe_holder(&Holder { pid, birth_s, birth_us }), Liveness::Alive, "짝이 같으면 못 읽는 계정의 것이어도 산 것이다");
+        for (s, us) in [(birth_s.abs_diff(86_400), birth_us), (birth_s, birth_us + 1), (birth_s + 86_400, birth_us)] {
+            assert_eq!(probe_holder(&Holder { pid, birth_s: s, birth_us: us }), Liveness::Dead, "{s}.{us}");
+        }
+    }
+
+    /// 태어난 때를 두 길 모두 못 읽으면 앞 길의 실패 그대로다 — 모르는 것을 죽음으로 바꾸지 않는다.
+    #[test]
+    fn an_unreadable_birth_stays_unknown() {
+        use crate::process_observation::Failure;
+        let denied = || Failure::Unknown { stage: "proc_pidinfo", os_error: Some(1) };
+        for other in [Failure::Malformed("kinfo_proc"), Failure::UnsupportedPlatform, Failure::Unknown { stage: "KERN_PROC_PID", os_error: Some(12) }] {
+            assert_eq!(birth_with(Err(denied()), || Err(other)), Err(denied()));
+        }
+        assert_eq!(birth_with(Err(denied()), || Err(Failure::Dead)), Err(Failure::Dead));
+        assert_eq!(birth_with(Err(denied()), || Ok((7, 8))), Ok((7, 8)));
+        let unused = || panic!("앞 길이 답했는데 다른 길로 물었다");
+        assert_eq!(birth_with(Ok((1, 2)), unused), Ok((1, 2)));
+        assert_eq!(birth_with(Err(Failure::Dead), unused), Err(Failure::Dead));
     }
 
     /// TICKET=cysr-1116-win-restore-1121 — 윈 모양 열거 표(master#d6185ede 규칙 · 판정 함수 수준 · 맥·리눅스 CI 에서도 돈다).

@@ -43,6 +43,9 @@ fn v4_reads_real_cys_doctor_on_baseline_and_post() {
         format!("{:x}", Sha256::digest(&bytes))
     };
     let bi: Value = serde_json::from_slice(&std::process::Command::new(CYS).args(["build-info", "--json"]).output().unwrap().stdout).unwrap();
+    // 기준선(S5b)은 팩의 판과 지문을 읽는다 — 실제 설치가 쓰는 두 표지를 둔다.
+    std::fs::write(home.join(".cys/pack/.pack-version"), bi["bundled_pack"]["version"].as_str().unwrap()).unwrap();
+    std::fs::write(home.join(".cys/pack/.pack-embed-hash"), bi["bundled_pack"]["digest"].as_str().unwrap()).unwrap();
     let asset = serde_json::from_value(json!({
         "url": "", "size": 0, "sha256": "", "max_unpacked": 0, "target": bi["target"], "release_seq": bi["release_seq"], "build_id": bi["build_id"],
         "payload_manifest": [{"path": "cys.exe", "size": bytes.len(), "sha256": sha}],

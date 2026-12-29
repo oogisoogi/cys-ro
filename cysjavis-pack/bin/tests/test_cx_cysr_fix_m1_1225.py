@@ -100,7 +100,7 @@ class Purge(unittest.TestCase):
         self.state = Path(home, ".local/state/cys-dept-dept-2")
         self.trash = self.state.parent / "cys-trash/dept-2-222"
         lsof = Path(home, ".local/bin/lsof")
-        lsof.write_text('#!/bin/sh\n[ "$BUSY" = yes ]\n')
+        lsof.write_text('#!/bin/sh\n[ "$BUSY" != yes ] || echo 4242\nexit 1\n')
         lsof.chmod(0o755)
 
     def destroy(self, rc, name="dept-2", *extra):

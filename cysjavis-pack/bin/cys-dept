@@ -370,7 +370,7 @@ dept_purge_state(){
     [ -n "$pids" ] || break
     i=$((i+1))
     if [ "$i" -gt 10 ]; then
-      echo "[cys-dept] purge-state: 부서 엔진(pid ${pids% })이 아직 안 꺼져 대화 자료를 옮기지 않음 — 잠시 뒤 완전 삭제를 다시: $rp" >&2
+      echo "[cys-dept] purge-state: 부서 엔진(pid ${pids% })이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하고, 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요: $rp" >&2
       return 4
     fi
     sleep 0.3
@@ -759,7 +759,7 @@ PY
 )" || return $?
 }
 # $2·$3·$4(선택 · 완전 삭제만) = 팩 폴더 · 휴지통 안 자리 · 닫는 중 표식에 적은 내 pid: 번호를 푸는 **같은 잠금 안에서** 팩을 옮긴다
-#   (TICKET=dept-purge-gap-1230). exit 13 = 팩을 못 옮겨 등록도 그대로 둠.
+#   (TICKET=dept-purge-gap-1230). exit 13 = 팩을 못 옮겨 등록도 그대로 둠(down_dept 는 옛 엔진이 안 꺼진 때에도 같은 13 을 낸다).
 #   잠금이 풀린 뒤에 옮기면 그 사이 같은 번호로 등록된 새 부서가 옛 팩을 물려받거나, 새 부서의 팩이 휴지통으로 갔다.
 # $5·$6(선택 · --purge-state 만) = 상태 폴더 · 휴지통 안 자리: 팩 다음에 같은 잠금 안에서 옮긴다(TICKET=purge-state-1230). exit 3 = 번호는 풀었고 상태 폴더만 못 옮김.
 reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY' || return $?
@@ -3202,6 +3202,10 @@ down_dept(){
   # 묘비는 영구 존치(위 dept_tombstone) — purge는 재발견 경로(state dir)를 끊어 부활을 봉인한다.
   local _ps_src="" _ps_dst="" _psrc=0 _rrc=0
   if [ "$purge_state" = 1 ]; then dept_purge_state "$name" || _psrc=$?; fi
+  if [ "$_psrc" = 4 ]; then   # 옛 엔진이 살아 있다 — 번호를 풀면 새 부서가 그 엔진과 같은 소켓 · 상태 폴더를 쓴다. 팩을 못 옮긴 때(13)와 같게: 아무것도 안 옮기고 번호를 지킨다
+    [ ! -d "$_pk" ] || { : > "$_pk/.purge-pending"; } 2>/dev/null || true
+    exit 13
+  fi
   reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" || _rrc=$?
   case "$_rrc" in
     0) ;;

@@ -116,12 +116,14 @@ class Purge(unittest.TestCase):
         self.pack.mkdir()
         (self.state / "data").write_bytes(b"memo")
         self.env["BUSY"] = "yes"
-        self.assertIn(["down", 3], self.destroy(1))
-        self.assertEqual(list(json.loads(self.reg.read_bytes())["depts"]), ["other"])
-        self.assertTrue(self.state.exists())
-        self.assertTrue((self.trash / "pack").is_dir())
+        # 엔진이 안 꺼졌으면 번호도 풀지 않는다 — 풀면 새 부서가 옛 엔진과 같은 폴더를 쓴다(TICKET=purge-state-1230 · 종전 기대값 = 팩만 옮기고 번호를 풂)
+        self.assertEqual(self.destroy(1), [["down", 13]])
+        self.assertEqual(list(json.loads(self.reg.read_bytes())["depts"]), ["dept-2", "other"])
+        self.assertTrue(self.state.exists() and self.pack.exists())
+        self.assertFalse(self.trash.exists())
         self.env["BUSY"] = "no"
-        self.assertEqual(self.destroy(0), [["down", 0], ["verify", 0]])
+        self.assertEqual([a[0] for a in self.destroy(0)], ["down", "quarantine_pack", "verify"])
+        self.assertTrue((self.trash / "pack").is_dir())
         self.assertEqual((self.trash / "state/data").read_bytes(), b"memo")
         self.destroy(4)
 

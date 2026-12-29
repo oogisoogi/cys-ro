@@ -849,7 +849,7 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         sys.stderr.write("[destroy] %s: cys-dept down 이 멈춤(rc=%d) — 아무것도 옮기지 않음 · %s\n"
                          % (name, r.returncode, (r.stderr or "").strip()[:300]))
         return actions
-    if r.returncode == 13:   # 팩을 못 옮겨 번호를 풀지 않았다 — 등록이 남아 있어 같은 확인으로 다시 지울 수 있다
+    if r.returncode == 13:   # 팩을 못 옮겼거나 옛 엔진이 안 꺼져 번호를 풀지 않았다 — 등록이 남아 있어 같은 확인으로 다시 지울 수 있다
         sys.stderr.write("[destroy] %s: %s\n" % (name, ((r.stderr or "").strip().splitlines() or [""])[-1]))
         return actions
     if r.returncode in (2, 7, 12):

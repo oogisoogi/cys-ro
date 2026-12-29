@@ -125,14 +125,24 @@ class State(wp.Base):
         os.chmod(p, 0o755)
 
     def test_engine_still_running(self):
+        # 끄라 해도 안 꺼지는 엔진(identify 에 답하지 않음) — 번호를 풀면 바로 만든 부서가 옛 엔진과 같은 상태 폴더를 쓴다
+        self.never_talked()
+        write(os.path.join(self.state(self.KEY), "cysd.log"), "old log")
         self.fake_lsof('[ -e "$WP_ENGINES/gone" ] || echo 4242\nexit 1\n')
         rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
-        self.assertEqual((rc, self.acts[0], self.files(self.state(self.KEY))), (1, ["down", 3], ["transcripts.db"]), self.said)
-        self.assertIn("4242", self.said)
-        self.assertIn("[destroy] purge_remainder", self.said)
-        write(os.path.join(self.engdir, "gone"), "")
-        rc = self.destroy(CYS_DEPT_EXPECT_ABSENT="1")
-        self.assertEqual((rc, self.files(self.trashed("state"))), (0, ["transcripts.db"]), self.said)
+        os.remove(os.path.join(self.engdir, self.KEY))      # 소켓은 이미 지워져 옛 엔진에 물을 수 없다
+        said, acts, env = self.said, self.acts, dict(self.env)
+        self.env.update(self.reuse("create", {}), CYS_DEPT_NO_MASTER="1")
+        del self.env["CYS_ROLE"]
+        self.assertEqual((self.dept("allocate"), self.said.split()[-1:]), (0, ["dept-4"]), KEPT + "(옛 엔진이 산 번호를 새 부서가 받음): " + self.said)
+        self.env = env
+        self.assertEqual((rc, acts), (1, [["down", 13]]), said)
+        self.assertIn("4242", said)
+        self.assertEqual((os.path.exists(self.trashed()), self.depts()[self.KEY]["gen"]), (False, self.GEN), said)
+        self.assertEqual((self.files(self.pack(self.KEY)), self.files(self.state(self.KEY))), ([".purge-pending", self.OLD], ["cysd.log"]), said)
+        write(os.path.join(self.engdir, "gone"), "")        # 엔진이 끝난 뒤 다시 누르면 끝난다
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.assertEqual((rc, self.files(self.trashed("state")), self.KEY in self.depts()), (0, ["cysd.log"], False), self.said)
 
     def test_plain_purge_still_finishes(self):
         # 꺼지는 중인 엔진 · 못 재는 lsof · 색인이나 백업이 잠깐 연 파일은 보통 삭제를 멈추지 않는다

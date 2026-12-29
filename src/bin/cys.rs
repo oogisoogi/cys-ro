@@ -30126,6 +30126,28 @@ fn restore_exit_code(fail: usize, gated: usize, unknown: usize, refused: usize) 
     }
 }
 
+/// phoenix 는 줄머리 「재주입 보류(」 를 `held`(성공 증거 아님)로 읽는다.
+const REINJECT_NO_PROMPT_LINE: &str = "재주입 보류(입력칸이 아직 화면에 없음 · 핑 0)";
+
+/// 이 좌석 화면에 어댑터의 입력 표시(`❯` 등)로 시작하는 줄이 있는가 — `budget` 동안 다시 본다. 표시를 선언하지 않은 어댑터는 참(판정 재료가 없다).
+fn prompt_mark_on_screen(sid: u64, agent: Option<&str>, budget: std::time::Duration) -> Result<bool, String> {
+    let marks = agent.and_then(|a| load_agent_spec(a).ok()).map(|s| composer_marker_of(&s)).unwrap_or_default();
+    if marks.is_empty() {
+        return Ok(true);
+    }
+    let until = std::time::Instant::now() + budget;
+    loop {
+        let r = request("surface.read_text", json!({"surface_id": sid}))?;
+        if cys::agent_markers::pick_marker_leading_on_screen(&marks, r["text"].as_str().unwrap_or("")).is_some() {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
 /// T2-7 디렉티브 드리프트 감지·재주입: --check면 각성 핑 먼저, 무응답 시에만 재주입
 /// Tier R check-path 빈 셸 게이트(순수 함수·단위테스트 대상). surface_entry(topology) 엔트리에서
 /// live agent 부재를 판정한다: live agent = agent 등록 present ∧ !exited ∧ agent_alive(데몬이
@@ -30597,6 +30619,12 @@ fn run_reinject(
                     return Ok(());
                 }
                 println!("reinject --check skip (surface:{sid}) — {why}");
+                return Ok(());
+            }
+            // ★1.1.26 재료(TICKET=cysr-1126-order-1224): 되살린 직후의 좌석은 프로세스만 살아 있고 화면이 비어 있다. 관문은 **보이는** 창만 막으므로 이때 핑을
+            //   치면 곧 뜰 신뢰 확인 창에 글과 Return 이 들어간다 → 입력 표시가 화면에 보일 때만 친다(어댑터에 표시가 없으면 종전대로). 보류는 시도 횟수에 넣지 않는다.
+            if !prompt_mark_on_screen(sid, entry["agent"].as_str(), std::time::Duration::from_secs(3))? {
+                println!("{REINJECT_NO_PROMPT_LINE} — surface:{sid} ({role_name})");
                 return Ok(());
             }
             cys::reinject_guard::record_attempt(&mut guard, now);
@@ -56300,6 +56328,8 @@ Check the spelling of the name, or if a path was included, verify that the path 
                         "exited": false, "agent_alive": true, "awakened_at": 1.0,
                         "usage": {"source": "statusline", "session_file": session_path_str}
                     }]}),
+                    // 깨어 있는 좌석의 전제 — 입력칸이 보인다(1.1.26 재료: 안 보이면 핑을 치지 않는다).
+                    "surface.read_text" => json!({"text": "● 끝났습니다.\n❯ \n  ? for shortcuts", "latest_cursor": 0}),
                     "surface.wait_for" => json!({"matched": false}),
                     _ => json!({"ok": true}),
                 };
@@ -63296,10 +63326,27 @@ mod b360_tests {
         }
     }
 
+    /// 입력칸이 보이는 화면.
+    #[cfg(unix)]
+    const R2E_COMPOSER: &str = "● 끝났습니다.\n────────────\n❯ \n────────────\n  ? for shortcuts";
+
+    /// ★1.1.26 재료(TICKET=cysr-1126-order-1224): 살아 있지만 아직 아무것도 안 그린 좌석(되살린 직후 · 신뢰 창이 뜨기 전)에는 각성 핑을 보내지 않는다 —
+    /// 관문은 보이는 창만 막으므로 핑과 Return 이 곧 뜰 창으로 들어간다. 답은 보류(rc 0)이고 화면은 몇 번 다시 본다.
+    #[cfg(unix)]
+    #[test]
+    fn a_ping_waits_until_the_composer_is_on_screen() {
+        for blank in ["", "\n\n  \n"] {
+            let (rc, calls) = r2e_reinject_check(true, blank);
+            assert_eq!((rc, r2c_count(&calls, "surface.send_text")), (0, 0), "빈 화면에 핑을 쳤다");
+            assert!(r2c_count(&calls, "surface.read_text") > 1, "한 번만 보고 그만뒀다");
+            assert!(REINJECT_NO_PROMPT_LINE.starts_with("재주입 보류("), "phoenix 가 held 로 읽는 줄머리");
+        }
+    }
+
     /// S63 fixture: `cys reinject --role worker --check --timeout 1` in-process; the ping paste gets UNKNOWN; `ack`:
     /// whether the ACK shows on screen. Returns (exit, requests).
     #[cfg(unix)]
-    fn r2e_reinject_check(ack: bool) -> (i32, Vec<(String, Value)>) {
+    fn r2e_reinject_check(ack: bool, screen: &'static str) -> (i32, Vec<(String, Value)>) {
         let pack = R2cPack::new();
         let session = pack.dir.join("session.jsonl");
         std::fs::write(&session, "").unwrap();
@@ -63308,7 +63355,7 @@ mod b360_tests {
             "surface.list" => r2c_ok(json!({"surfaces": [{"surface_id": 7, "surface_ref": "surface:7", "role": "worker",
                 "agent": "claude", "exited": false, "agent_alive": true, "awakened_at": 1.0,
                 "usage": {"source": "transcript", "session_file": session.to_string_lossy()}}]})),
-            "surface.read_text" => r2c_ok(json!({"text": "", "latest_cursor": 40})),
+            "surface.read_text" => r2c_ok(json!({"text": screen, "latest_cursor": 40})),
             "surface.send_text" => r2c_reply(&pending_err()),
             "surface.wait_for" => r2c_ok(json!({"matched": ack})),
             _ => r2c_ok(json!({})),
@@ -63322,7 +63369,7 @@ mod b360_tests {
     #[cfg(unix)]
     #[test]
     fn b360_r2r_e7_reinject_check_ping_unknown_but_acked_is_alive() {
-        let (rc, calls) = r2e_reinject_check(true);
+        let (rc, calls) = r2e_reinject_check(true, R2E_COMPOSER);
         assert_eq!((rc, r2c_count(&calls, "surface.send_text")), (0, 1));
     }
 
@@ -63331,7 +63378,7 @@ mod b360_tests {
     #[cfg(unix)]
     #[test]
     fn b360_r2r_e8_reinject_check_ping_unknown_not_acked_is_91_after_the_wait_and_no_reinject() {
-        let (rc, calls) = r2e_reinject_check(false);
+        let (rc, calls) = r2e_reinject_check(false, R2E_COMPOSER);
         assert_eq!((rc, r2c_count(&calls, "surface.send_text")), (EXIT_WRITE_OUTCOME_UNKNOWN, 1));
         assert!(r2c_count(&calls, "surface.wait_for") > 0, "the ACK wait did not run after the UNKNOWN ping");
     }

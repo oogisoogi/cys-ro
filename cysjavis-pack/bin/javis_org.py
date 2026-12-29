@@ -873,7 +873,8 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         #   끝 코드로는 못 가른다(1 은 엔진을 끈 뒤에도 난다). 울타리는 엔진을 끄기 앞에 등록의 closing 을 새로 적으므로, 그대로면 못 지난 것이다.
         #   3 은 번호까지 푼 뒤의 실패다 — 표식이 같아 보여도 같은 이름으로 되살아난 새 등록이다(TICKET=purge-state-1230).
         now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
-        if r.returncode != 3 and now is not None and now.get("closing") == e.get("closing"):
+        closing = (now or {}).get("closing")
+        if r.returncode != 3 and now is not None and closing == e.get("closing"):
             sys.stderr.write("[destroy] %s: 닫기를 시작하지 못해 아무것도 옮기지 않음 — 잠시 뒤 다시\n" % name)
             return actions
     # ★S8 M3: 내가 옮기는 동안을 표식으로 알린다 — **옮길 것이 실제로 있을 때만** 쓴다(표식 때문에
@@ -895,9 +896,10 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
                 sys.stderr.write("[destroy] %s: 다른 부서 작업이 끝나지 않아 팩 폴더를 옮기지 못함(부서는 이미 닫힘) — 잠시 뒤 완전 삭제를 다시\n" % name)
                 return actions + [("pack_kept", 11)]
             now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
-            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get("gen") != e.get("gen")):
+            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get("gen") != e.get("gen")
+                                    or not closing or now.get("closing") != closing):   # 끝의 둘 = 그 사이 되살린 등록(세대는 같고 표식이 없다)
                 sys.stderr.write("[destroy] %s 번호가 다시 등록돼 %s — 부서 목록을 새로 확인하세요\n"
-                                 % (name, "새 부서는 그대로 둠(옛 부서는 지워짐)" if pack_moved else "팩을 옮기지 않음"))
+                                 % (name, "팩을 옮기지 않음" if not pack_moved else "새 부서는 그대로 둠(옛 부서의 %s)" % ("팩은 휴지통으로 갔고 대화 자료는 못 옮김" if r.returncode == 3 else "자료는 휴지통으로 감")))
                 return actions + [("gen_mismatch", 9)]
         _mark_srcs = [p for p in (pack, workdir if (purge_workdir and wd_eligible) else None)
                       if p and os.path.isdir(p)]

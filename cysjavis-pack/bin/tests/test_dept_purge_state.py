@@ -61,7 +61,7 @@ class State(wp.Base):
         """엔진을 끈 뒤 · 번호를 풀기 앞에 진짜 cys-dept <args> 가 같은 부서를 되살린다 — 되살아난 부서는 그대로 남는다."""
         self.never_talked()
         write(os.path.join(self.state(self.KEY), "cysd.log"), "old log")
-        gone = '  local _ps_src="" _ps_dst="" _psrc=0 _rrc=0\n'
+        gone = '  local _ps_src="" _ps_dst="" _ps_busy="" _psrc=0 _rrc=0\n'
         env = dict(self.when_freed(args))
         src = read(os.path.join(self.packbin, "cys-dept")).decode("utf-8")
         hook = src.split(self.FREED, 1)[1].split("\n", 1)[0] + "\n"
@@ -96,7 +96,7 @@ class State(wp.Base):
         rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.when_freed("launch " + self.KEY))
         self.assertEqual((rc, self.acts[0], self.files(self.trashed("pack"))), (1, ["down", 3], [self.OLD]), self.said)
         self.assertNotIn("아무것도 옮기지 않음", self.said)
-        self.assertIn("옛 부서는 지워짐", self.said)
+        self.assertIn("대화 자료는 못 옮김", self.said)
 
     def test_same_stamp_is_not_nested(self):
         # 휴지통 자리가 이미 있으면 그 안으로 넣지 않는다(팩과 같은 규칙)
@@ -138,6 +138,7 @@ class State(wp.Base):
         self.env = env
         self.assertEqual((rc, acts), (1, [["down", 13]]), said)
         self.assertIn("4242", said)
+        self.assertNotIn("closing", self.depts()[self.KEY])
         self.assertEqual((os.path.exists(self.trashed()), self.depts()[self.KEY]["gen"]), (False, self.GEN), said)
         self.assertEqual((self.files(self.pack(self.KEY)), self.files(self.state(self.KEY))), ([".purge-pending", self.OLD], ["cysd.log"]), said)
         write(os.path.join(self.engdir, "gone"), "")        # 엔진이 끝난 뒤 다시 누르면 끝난다

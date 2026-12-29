@@ -82,8 +82,8 @@ MUTS = {
     "late": [("cys-dept", MOVE_IN_LOCK, "    if False:\n")],
 }
 # 고침 앞(1.1.28)의 꼴 = 닫은 뒤에 잠금도 확인도 없이 옮김(새 부서의 팩이 휴지통으로 간다)
-MUTS["gap"] = MUTS["late"] + [("javis_org.py", "            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get(\"gen\") != e.get(\"gen\")):\n",
-                               "            if now is not None and expect_absent:\n"),
+MUTS["gap"] = MUTS["late"] + [("javis_org.py", "            if now is not None and (expect_absent or r.returncode in (0, 3) or now.get(\"gen\") != e.get(\"gen\")\n",
+                               "            if now is not None and expect_absent and (True\n"),
                               ("javis_org.py", "        _fcntl.flock(f, _fcntl.LOCK_EX)\n", ""),
                               ("javis_org.py", "            _msvcrt.locking(f.fileno(), _msvcrt.LK_LOCK, 1)\n", "")]
 
@@ -430,6 +430,7 @@ class Reused(Base):
         self.created("dept-4")
         self.assertEqual((rc, self.acts), (1, [["down", 13]]), self.said)
         self.assertIn("번호를 그대로 둠", self.said)
+        self.assertNotIn("closing", self.depts()[self.KEY])      # 끝난 닫기의 pid 를 다른 프로그램이 다시 써도 닫기 · 삭제가 막히지 않게
         self.assertEqual((self.files(self.pack(self.KEY)), self.depts()[self.KEY]["gen"], read(used)), ([".purge-pending", self.OLD], self.GEN, b"old"))
         self.assertEqual(sorted(self.depts()), sorted(list(reg) + ["dept-4"]))
         rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), CYS_TRASH_STAMP="333")
@@ -467,7 +468,7 @@ class Reused(Base):
         self.engines[self.KEY].wait(30)
         self.assertEqual((rc, self.acts, sorted(self.depts())), (1, [["down", 11]], sorted(reg)), self.said)
         self.assertNotIn("거부", self.said)
-        self.assertIn("엔진은 이미 꺼졌", self.said)
+        self.assertIn("엔진은 이미 꺼졌을 수", self.said)
         self.assertEqual((self.files(self.pack(self.KEY)), self.files(self.state(self.KEY))), ([self.OLD], ["transcripts.db"]))
 
     def test_reap_leaves_a_department_being_closed(self):
@@ -486,14 +487,15 @@ class Reused(Base):
         self.engines["dept-1"].wait()
         self.assertEqual((self.dept("reap"), self.depts()), (0, {}), self.said)
 
-    def test_stale_mark_of_a_reused_pid(self):
-        # 못 끝낸 닫기의 pid 를 다른 프로그램이 다시 쓴다 — 방금 표식이면 닫는 중으로 보고, 한 시간 넘게 묵었으면 지울 수 있다
-        for age, want in ((60, 10), (3700, 0)):
-            d = self.depts()
-            d[self.KEY]["closing"] = {"pid": self.engines["dept-1"].pid, "at": time.time() - age}
-            self.put(d)
-            self.destroy(self.GEN, token(self.GEN, self.SHOWN))
-            self.assertEqual(self.acts[0], ["down", want], self.said)
+    def test_revived_after_failed_close(self):
+        # 엔진을 끈 뒤 목록을 못 써 1 로 끝나고, 남은 팩을 치우려고 잠그기 앞에 같은 부서를 되살렸다(세대는 같다) — 되살린 부서의 팩은 그대로
+        pop = "    e=d.setdefault('depts',{}).pop(n,None)\n"
+        self.patch([("cys-dept", pop, pop + "    raise OSError(28,'No space left on device')\n"),
+                    ("javis_org.py", "    lf = open(DEPTS + \".lock\", \"w\") if purge else None\n",
+                     "    _d = load_json(DEPTS); _d[\"depts\"][name].pop(\"closing\"); open(DEPTS, \"w\", encoding=\"utf-8\").write(json.dumps(_d))\n"
+                     "    lf = open(DEPTS + \".lock\", \"w\") if purge else None\n")])
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.assertEqual((rc, self.acts, self.files(self.pack(self.KEY))), (1, [["down", 1], ["gen_mismatch", 9]], [self.OLD]), self.said)
 
     def test_another_close_owns_the_new_department(self):
         # 옛 등록이 없어진 번호로 새 부서가 생겨 다른 닫기가 표식을 남겼다 — 앞의 완전 삭제는 그 부서를 지우지 않는다

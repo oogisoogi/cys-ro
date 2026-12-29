@@ -328,7 +328,7 @@ producer_mark(){
 # ★기능2 프리미티브: 부서 state 디렉토리(대화기억 transcripts.db) 격리(mv→trash)의 **준비** — down --purge-state 에서만, 번호를 풀기 앞에 부른다.
 # 옮길 폴더와 휴지통 자리를 _ps_src · _ps_dst 에 적기만 하고, 옮기는 것은 reg_remove 가 번호를 푸는 잠금 안에서 한다(TICKET=purge-state-1230 —
 # 번호가 풀린 뒤에 옮기면 그 사이 같은 번호를 받은 새 부서의 폴더를 옮겼다). 삭제(rm) 아닌 격리라 왕복 복원 가능(mv 역방향).
-# 반환 0=준비됨 또는 대상 없음(_ps_src 빈 값), 비0=부적격명·경로 불일치·엔진이 아직 쓰는 중(강행 금지).
+# 반환 0=준비됨 또는 대상 없음(_ps_src 빈 값), 비0=부적격명·경로 불일치·4=엔진이 아직 쓰는 중(_ps_busy = 그 pid · 강행 금지).
 dept_purge_state(){
   local name="$1"
   # ★F2(reviewer1): traversal 차단 — 부서명에 / 또는 .. 가 있으면 pwd -P가 네임스페이스 밖 실경로를
@@ -370,8 +370,7 @@ dept_purge_state(){
     [ -n "$pids" ] || break
     i=$((i+1))
     if [ "$i" -gt 10 ]; then
-      echo "[cys-dept] purge-state: 부서 엔진(pid ${pids% })이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하고, 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요: $rp" >&2
-      return 4
+      _ps_busy="${pids% }"; return 4
     fi
     sleep 0.3
   done
@@ -759,10 +758,11 @@ PY
 )" || return $?
 }
 # $2·$3·$4(선택 · 완전 삭제만) = 팩 폴더 · 휴지통 안 자리 · 닫는 중 표식에 적은 내 pid: 번호를 푸는 **같은 잠금 안에서** 팩을 옮긴다
-#   (TICKET=dept-purge-gap-1230). exit 13 = 팩을 못 옮겨 등록도 그대로 둠(down_dept 는 옛 엔진이 안 꺼진 때에도 같은 13 을 낸다).
+#   (TICKET=dept-purge-gap-1230). exit 13 = 팩을 못 옮겨 등록도 그대로 둠(옛 엔진이 안 꺼진 때도 같다 — $7).
 #   잠금이 풀린 뒤에 옮기면 그 사이 같은 번호로 등록된 새 부서가 옛 팩을 물려받거나, 새 부서의 팩이 휴지통으로 갔다.
 # $5·$6(선택 · --purge-state 만) = 상태 폴더 · 휴지통 안 자리: 팩 다음에 같은 잠금 안에서 옮긴다(TICKET=purge-state-1230). exit 3 = 번호는 풀었고 상태 폴더만 못 옮김.
-reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY' || return $?
+# $7(선택) = 안 꺼진 옛 엔진의 pid: 아무것도 안 옮기고 13 으로 끝난다. 13 은 제 닫는 중 표식을 지운다(남은 pid 를 다른 프로그램이 다시 쓰면 그 부서를 닫지도 지우지도 못했다).
+reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" <<'PY' || return $?
 import json,sys,os
 try: sys.dont_write_bytecode=True; _b=os.environ["_CYS_DEPT_SELF_BIN"]; sys.path.insert(0, _b); import javis_lock as _lock; sys.path.remove(_b)   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) · 팩 bin 을 sys.path **맨 앞**에 잠깐 넣고 import 뒤 뺀다(python3 - 는 현재 폴더가 sys.path[0] — 뒤에 붙이면 그 폴더의 동명 파일이 먼저 · codex r1 BLOCK · bin 에 표준 모듈 동명 파일 0) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
 except Exception: _lock=None
@@ -777,7 +777,7 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락(파일
         except OSError:  # A1-F3(1.1.7 · master#6e5aef09): 잠금 실패를 삼키지 않는다(울타리·예약 선례) — 무잠금 판독·쓰기는 0바이트 규칙과 겹쳐 등록을 지운다
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 아무것도 바꾸지 않았습니다. 잠시 뒤 다시 시도해 주세요\n"); sys.exit(11)
     def _ulk(f): pass
-p,n,pack,dest,me,state,sdest=(sys.argv[1:8]+[""]*5)[:7]
+p,n,pack,dest,me,state,sdest,busy=(sys.argv[1:9]+[""]*6)[:8]
 def _mv(src,dst):
     import errno,shutil,time
     t=os.path.dirname(dst)
@@ -811,18 +811,30 @@ try:
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
     e=d.setdefault('depts',{}).pop(n,None)
-    if (pack or state) and e is not None and str((e.get('closing') or {}).get('pid'))!=me:   # 내가 남긴 닫는 중 표식이 아니다 = 옛 등록은 이미 없어졌고 그 번호로 새 부서가 등록됐다
+    if (pack or state or busy) and e is not None and str((e.get('closing') or {}).get('pid'))!=me:   # 내가 남긴 닫는 중 표식이 아니다 = 옛 등록은 이미 없어졌고 그 번호로 새 부서가 등록됐다
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
+    def _stay():   # 번호를 풀지 않고 끝낸다
+        try: open(os.path.join(pack,'.purge-pending'),'w').close() if pack and os.path.isdir(pack) else None   # 뒤에 보통 닫기 · 회수가 번호를 풀어도 만들기가 이 번호를 건너뛴다
+        except OSError: pass
+        try:
+            if e is not None:
+                old=json.loads(_raw.decode('utf-8-sig')); old['depts'][n].pop('closing',None)
+                t=p+'.tmp.%d'%os.getpid()
+                with open(t,'w',encoding='utf-8') as f: json.dump(old,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
+                (_lock.replace_with_retry if _lock is not None else os.replace)(t,p)
+        except OSError: pass
+        sys.exit(13)
+    if busy:   # 번호를 풀면 새 부서가 옛 엔진과 같은 소켓 · 상태 폴더를 쓴다
+        sys.stderr.write("[cys-dept] down: %s 부서 엔진(pid %s)이 안 꺼져 아무것도 옮기지 않고 번호를 그대로 둠 — 잠시 뒤 완전 삭제를 다시 시도하고, 그래도 같으면 컴퓨터를 다시 켠 뒤 시도하세요\n"%(n,busy))
+        _stay()
     if pack and os.path.isdir(pack):   # 팩을 먼저 옮기고 번호를 푼다 — 못 옮기면 번호를 풀지 않는다(풀면 새 부서가 옛 팩을 물려받는다)
         try: _mv(pack,dest)
         except OSError as _me:
             sys.stderr.write("[cys-dept] down: %s 팩 폴더를 휴지통으로 옮기지 못해 번호를 그대로 둠(%s) — 잠시 뒤 완전 삭제를 다시 시도하세요\n"%(n,_me))
             try: os.rmdir(os.path.dirname(dest))   # 빈 휴지통 항목을 남기지 않는다
             except OSError: pass
-            try: open(os.path.join(pack,'.purge-pending'),'w').close()   # 뒤에 보통 닫기 · 회수가 번호를 풀어도 만들기가 이 번호를 건너뛴다
-            except OSError: pass
-            sys.exit(13)
+            _stay()
     kept=0
     if state and os.path.isdir(state):   # 상태 폴더(대화와 소켓)도 번호를 풀기 앞에 — 못 옮겨도 번호는 푼다(종전 계약: 남은 것만 다시 지운다)
         try: _mv(state,sdest)
@@ -841,7 +853,7 @@ PY
 # ⑵다른 산 프로세스가 이미 닫는 중이 아닌지 본 뒤 ⑶`closing` 표식(pid)을 남긴다. 표식이 선 뒤에는 다른
 # down 이 같은 번호를 치우고 새 부서가 그 번호를 받는 일이 없다(번호는 reg_remove 뒤에만 풀린다) — 대조와
 # teardown 사이 번호 재사용 창을 닫는다. exit 9 = 세대 불일치/대상 부재(기대 세대가 있을 때) · 10 = 닫는 중 · 11 = 잠금 실패(윈).
-# 표식의 pid 가 죽었거나 표식이 한 시간 넘게 묵었으면 무시한다(중도 실패한 down 이 번호를 영구히 잠그지 않게 — 남은 pid 를 다른 프로그램이 다시 쓴다).
+# 표식의 pid 가 죽었으면 무시한다(중도 실패한 down 이 번호를 영구히 잠그지 않게).
 # self_os_pid: 울타리 표식에 적을 「OS 가 아는」 내 pid. MSYS/Git-Bash 의 $$ 는 MSYS pid 라 윈 OpenProcess 로 재면
 # 엉뚱한 프로세스를 가리킨다(Fable 1.1.3 [B]) — /proc/$$/winpid 가 있으면 그것 · 없으면 $$.
 self_os_pid(){
@@ -917,7 +929,7 @@ try:
         sys.stderr.write("[cys-dept] down: %s 세대 불일치(기대 %s · 현재 %s) — 같은 번호의 다른 부서라 닫지 않음\n"%(n,want,e.get('gen')))
         sys.exit(9)
     c=e.get('closing') or {}
-    if c.get('pid') and str(c.get('pid'))!=me and time.time()-float(c.get('at') or 0)<3600 and _alive(c.get('pid')):
+    if c.get('pid') and str(c.get('pid'))!=me and _alive(c.get('pid')):
         sys.stderr.write("[cys-dept] down: %s 는 이미 닫는 중(pid %s)\n"%(n,c.get('pid'))); sys.exit(10)
     e['closing']={'pid':int(me),'at':time.time()}
     tmp=p+'.tmp.%d'%os.getpid()
@@ -3200,22 +3212,18 @@ down_dept(){
   esac
   # ★기능2: --purge-state 면 상태 폴더(transcripts.db)도 같은 잠금 안에서 격리(mv→trash)한다.
   # 묘비는 영구 존치(위 dept_tombstone) — purge는 재발견 경로(state dir)를 끊어 부활을 봉인한다.
-  local _ps_src="" _ps_dst="" _psrc=0 _rrc=0
+  local _ps_src="" _ps_dst="" _ps_busy="" _psrc=0 _rrc=0
   if [ "$purge_state" = 1 ]; then dept_purge_state "$name" || _psrc=$?; fi
-  if [ "$_psrc" = 4 ]; then   # 옛 엔진이 살아 있다 — 번호를 풀면 새 부서가 그 엔진과 같은 소켓 · 상태 폴더를 쓴다. 팩을 못 옮긴 때(13)와 같게: 아무것도 안 옮기고 번호를 지킨다
-    [ ! -d "$_pk" ] || { : > "$_pk/.purge-pending"; } 2>/dev/null || true
-    exit 13
-  fi
-  reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" || _rrc=$?
+  reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}" "$(self_os_pid)" "$_ps_src" "$_ps_dst" "$_ps_busy" || _rrc=$?
   case "$_rrc" in
     0) ;;
     3) _psrc=3 ;;
-    11) echo "[cys-dept] $name 엔진은 이미 꺼졌고 부서 목록과 자료는 그대로입니다" >&2; exit 11 ;;
+    11) echo "[cys-dept] $name 닫기가 도중에 멈춤 — 엔진은 이미 꺼졌을 수 있고 부서 목록과 자료는 그대로입니다" >&2; exit 11 ;;
     *) exit "$_rrc" ;;
   esac
   [ -z "$_pt" ] || [ ! -d "$_pt/pack" ] || producer_mark "$_pt" complete
   if [ "$_rrc" = 3 ]; then producer_mark "${_ps_dst%/state}" open   # 못 끝냄 — 열어 둔 채 끝난다(판독기가 「중단」 으로 본다)
-  elif [ -n "$_ps_src" ]; then
+  elif [ -n "$_ps_dst" ] && [ -d "$_ps_dst" ]; then
     producer_mark "${_ps_dst%/state}" complete
     # ★S8 R-4·m4: 자동 소거 약속을 지웠다 — reap 은 더 이상 지우지 않고 오래됨만 알린다.
     echo "[cys-dept] purge-state: $name state 격리 완료 → $_ps_dst (복구=mv 역방향 · 그대로 보관 — 삭제는 Control Center 의 휴지통에서 오너가 명령한다)"

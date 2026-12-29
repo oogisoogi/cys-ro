@@ -437,13 +437,21 @@ fn an_uninstall_typed_in_another_seat_touches_nothing() {
 /// 대조: 좌석 안에서는 `CYS_SOCKET` 이 늘 기본 소켓을 가리킨다. 링크를 거친 이름이어도 멈추기는 전과 같다.
 #[test]
 fn the_default_socket_by_name_still_updates() {
-    let mac = Mac::with_user_values("byname");
-    let sock = PathBuf::from("/tmp").join(mac.default_sock().strip_prefix("/private/tmp").unwrap());
-    let mut old = mac.listen(&mac.default_sock(), None, true);
-    let o = mac.on(&sock, &["rotate", "--stop-only", "--skip-drain"]);
-    assert!(o.status.success() && old.ended() && !mac.loaded() && !mac.plist.exists(), "{}", String::from_utf8_lossy(&o.stderr));
-    mac.start();
-    mac.expect("업데이트 1회 뒤", USER);
+    for tag in ["byname", "bylink"] {
+        let mac = Mac::with_user_values(tag);
+        let mut old = mac.listen(&mac.default_sock(), None, true);
+        let sock = if tag == "byname" {
+            PathBuf::from("/tmp").join(mac.default_sock().strip_prefix("/private/tmp").unwrap())
+        } else {
+            let link = mac.home.join("link.sock"); // 소켓 파일 자체를 가리키는 링크
+            std::os::unix::fs::symlink(mac.default_sock(), &link).unwrap();
+            link
+        };
+        let o = mac.on(&sock, &["rotate", "--stop-only", "--skip-drain"]);
+        assert!(o.status.success() && old.ended() && !mac.loaded() && !mac.plist.exists(), "{}", String::from_utf8_lossy(&o.stderr));
+        mac.start();
+        mac.expect("업데이트 1회 뒤", USER);
+    }
 }
 
 /// 등록 없이 손으로 띄운 데몬은 해제로 멈추지 않는다 — 멈췄다고 말하지 않고 아직 돈다고 말한다. 도는 데몬이 없으면 전과 같은 말이다.

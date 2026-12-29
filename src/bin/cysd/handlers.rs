@@ -5521,6 +5521,7 @@ fn bind_held_and_write(
     caller_pid: Option<u32>,
     params: &Value,
 ) -> Value {
+    let arrived = crate::state::now_epoch();
     let sid = surface.id;
     let restore = |b: crate::submit_assoc::HeldBody| restore_held_body(daemon, surface, b);
     // ★1.1.28(TICKET=cysr-flaky-1226 · H1) 「지금은 아님」 으로 거절하며 되돌리는 길 — 꺼내 둔 사이 같은 발신자의 새 글이 와 있으면 옛 글은 자리가 없다.
@@ -5669,7 +5670,7 @@ fn bind_held_and_write(
     }
     *surface.last_cmd_ack.lock().unwrap() = Some(crate::state::now_epoch());
     let mut result = json!({"surface_id": sid, "key": key, "sent": true, "request_id": body.request_id, "bound": how});
-    let overtook = note_order_inverted(daemon, surface, verified_from, params, &body.text);
+    let overtook = note_order_inverted(daemon, surface, verified_from, params, &body.text, arrived);
     if overtook > 0 {
         result["overtook"] = json!(overtook);
     }
@@ -5680,8 +5681,9 @@ fn bind_held_and_write(
 /// ★1.1.26 재료(TICKET=cysr-1126-order-1224 · DESIGN 안 가): 확인된 발신자면 앞 글의 항목에도 적어 배달할 때 끝 줄로 알린다. **차례는 바꾸지 않는다**
 /// — 직접 보내기는 일하는 좌석에 끼어드는 길이고, 뒤 글까지 세우면 급한 글이 그 일이 끝날 때까지 선다. 종전에는 곧바로 쓰는 길에만 있어
 /// 에이전트 좌석의 글(보류 → Return)은 앞질러도 기록되지 않았다. 확인되지 않은 발신자(이름표가 모두 `cli:send`)는 남의 글일 수 있어 기록만 한다.
+/// `arrived` = 이 요청이 온 때(epoch 초) — 쓰는 사이에 뒤이어 큐에 들어온 글은 앞질린 것이 아니다.
 /// 돌려줌 = 앞지른 글의 수(확인된 발신자만). `/` 명령과 제어 글자뿐인 글은 세지 않는다.
-fn note_order_inverted(daemon: &Arc<Daemon>, surface: &crate::state::Surface, verified_from: Option<u64>, params: &Value, text: &str) -> usize {
+fn note_order_inverted(daemon: &Arc<Daemon>, surface: &crate::state::Surface, verified_from: Option<u64>, params: &Value, text: &str, arrived: f64) -> usize {
     let label = params.get("from").and_then(|v| v.as_str()).filter(|l| !l.starts_with("surface:"));
     let Some(who) = verified_from.map(cys::surface_ref).or_else(|| label.map(str::to_string)) else { return 0 };
     if text.starts_with('/') || text.chars().all(|c| c.is_control() || c.is_whitespace()) || surface.inject_reserved() {
@@ -5690,7 +5692,7 @@ fn note_order_inverted(daemon: &Arc<Daemon>, surface: &crate::state::Surface, ve
     let (pending, oldest_id, oldest_at) = {
         let mut q = surface.pending_queue.lock().unwrap();
         let mut mine: Vec<&mut crate::state::QueueEntry> =
-            q.iter_mut().filter(|e| e.from.as_deref() == Some(&who) && !e.text.is_empty()).collect();
+            q.iter_mut().filter(|e| e.from.as_deref() == Some(&who) && !e.text.is_empty() && e.enqueued_at <= arrived).collect();
         let Some((id, at)) = mine.first().map(|e| (e.id.clone(), e.enqueued_at)) else { return 0 };
         if verified_from.is_some() {
             mine.iter_mut().for_each(|e| e.overtaken = e.overtaken.saturating_add(1));
@@ -8656,6 +8658,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let Some(text) = param_str(&params, "text") else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing text"));
             };
+            let arrived = crate::state::now_epoch();
             let Some(surface) = daemon.get_surface(sid) else {
                 return Reply::Single(err_response(
                     &id,
@@ -9622,7 +9625,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   찌르는 경로(steer)다. 여기서 큐를 먼저 밀어내면 프롬프트 경계·타이핑 가드를
             //   우회한 주입이 되어 안전 게이트가 뚫린다(그 대가는 §9 의 입력 오염 사고다).
             //   대신 프롬프트 경계 배달(B1-2)이 대기 자체를 초 단위로 줄여 창을 좁힌다.
-            let overtook = note_order_inverted(daemon, &surface, verified_from, &params, &text);
+            let overtook = note_order_inverted(daemon, &surface, verified_from, &params, &text, arrived);
             // T5-2: 명령 성공 ack 시각 스탬프 — surface_crashed 술어의 "ack 후 후행 실패" 기준.
             *surface.last_cmd_ack.lock().unwrap() = Some(crate::state::now_epoch());
             let mut result = json!({"surface_id": sid, "sent": true});
@@ -19790,6 +19793,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TICKET=cysr1129-left23-1230 — 앞질린 글은 그 요청이 오기 **앞에** 큐에 있던 것뿐이다. 쓰는 사이 같은 발신자가 뒤이어 넣은 글에는 표시하지 않는다.
+    #[test]
+    fn a_message_queued_after_the_direct_one_is_not_overtaken() {
+        let d = isolated_daemon();
+        let t = d.create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80).expect("대상");
+        let who = Some(cys::surface_ref(7));
+        for (text, at) in [("앞 글", 100.0), ("뒤 글", 200.0)] {
+            let mut e = d.next_queue_entry(text.into(), who.clone(), "send");
+            e.enqueued_at = at;
+            t.pending_queue.lock().unwrap().push_back(e);
+        }
+        assert_eq!(note_order_inverted(&d, &t, Some(7), &json!({}), "직접 글", 150.0), 1);
+        assert_eq!(t.pending_queue.lock().unwrap().iter().map(|e| e.overtaken).collect::<Vec<_>>(), [1, 0]);
+    }
+
     /// ★B1(0.14.30) C4 핀: 같은 발신자의 대기 큐가 있는데 직접 send 가 앞지르면
     /// `queue.order_inverted` 를 남긴다(queue-starvation-case.md §8 실사고 — 구 회신이 신 지시보다
     /// 늦게 도착해 수신자가 집행을 정지했다). 재정렬은 하지 않는다(직접 send 는 의도된 steer).
@@ -28714,6 +28732,30 @@ mod tests {
         let (d, sid, _) = bootcso_seat(json!(R3_A), launch.clone());
         set_meta(&d, sid, Value::Null, Value::Null);
         assert_eq!(bootcso_rows(&d).1["session_id"], Value::Null, "새 대화로 띄웠는데 옛 대화를 품었다");
+    }
+
+    /// cysr-1126-read-1224 의 재현 ㄴ-1 을 지금 꼴(좌석의 칸)로 — 되살리는 중인 `worker` 가 대화를 등록하기 앞에 작업 좌석을 하나 더 띄워도
+    /// (새 좌석 = `worker-2`) `worker` 가 품은 앞 줄은 남는다.
+    #[test]
+    fn a_new_worker_does_not_erase_the_row_of_the_resuming_one() {
+        let d = isolated_daemon();
+        let old = json!({"role": "worker", "agent": "claude", "agent_bin": "claude", "cwd": "/w", "title": "t", "session_id": R3_A});
+        let file = crate::state::state_dir(&d.socket_path).join("topology.json");
+        std::fs::write(file, json!({"entries": [old], "tombstones": []}).to_string()).unwrap();
+        let make = || create_rpc(&d, json!({"cmd": "sleep 30", "role": "worker", "title_agent": "claude"}))["result"]["surface_id"].as_u64().unwrap();
+        let first = make();
+        let req = Request { id: json!(1), method: "surface.set_meta".into(),
+                            params: json!({"surface_id": first, "agent": "claude", "agent_bin": "claude", "resuming_session": R3_A}) };
+        let Reply::Single(r) = dispatch(&d, req, None) else { panic!("단일 응답") };
+        assert!(r["error"].is_null(), "{r}");
+        let second = make();
+        assert_eq!(d.surfaces.lock().unwrap()[&second].role.lock().unwrap().as_deref(), Some("worker-2"), "전제: 새 좌석은 번호가 붙는다");
+        crate::governance::persist_topology(&d);
+        let next = Daemon::new(d.socket_path.clone());
+        crate::governance::settle_resuming_rows(&next);
+        let saved = crate::governance::load_saved_topology(&next).0;
+        let row = saved.as_array().unwrap().iter().find(|e| e["role"] == json!("worker")).cloned().unwrap_or(Value::Null);
+        assert_eq!(row["session_id"], json!(R3_A), "새 좌석 하나 때문에 되살리던 좌석의 대화가 사라졌다");
     }
 
     /// 계정 폴더의 겹이름(링크)은 같은 계정이고, projects 만 링크로 함께 쓰는 두 계정은 다른 계정이다.

@@ -413,15 +413,31 @@ class Reused(Base):
         self.created("dept-4")
         self.assertEqual((rc, self.acts), (1, [["down", 13]]), self.said)
         self.assertIn("번호를 그대로 둠", self.said)
-        self.assertEqual((self.files(self.pack(self.KEY)), self.depts()[self.KEY]["gen"], read(used)), ([self.OLD], self.GEN, b"old"))
+        self.assertEqual((self.files(self.pack(self.KEY)), self.depts()[self.KEY]["gen"], read(used)), ([".purge-pending", self.OLD], self.GEN, b"old"))
         self.assertEqual(sorted(self.depts()), sorted(list(reg) + ["dept-4"]))
         rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), CYS_TRASH_STAMP="333")
         self.assertEqual((rc, [a[0] for a in self.acts], self.KEY in self.depts()), (0, ["down", "quarantine_pack", "verify"], False), self.said)
 
-    def reap(self):
-        r = subprocess.run([BASH, os.path.join(self.packbin, "cys-dept"), "reap"], stdin=subprocess.DEVNULL, capture_output=True,
+    def test_failed_purge_then_plain_close(self):
+        # 못 옮기고 끝난 뒤 보통 닫기가 번호를 풀어도, 만들기는 지우려던 팩이 남은 번호를 받지 않는다
+        self.never_talked()
+        os.makedirs(os.path.join(self.home, ".local", "state", "cys-trash", "%s-%s" % (self.KEY, STAMP), "pack"))      # 빈 자리도 이미 있는 자리다
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.assertEqual((rc, self.acts), (1, [["down", 13]]), KEPT + "(못 옮겼는데 끝남): " + self.said)
+        self.assertEqual((self.dept("down", self.KEY), self.KEY in self.depts()), (0, False), self.said)
+        os.remove(os.path.join(self.engdir, self.KEY))      # 옛 엔진은 꺼졌다(안 지우면 켜진 번호라 건너뛴다)
+        self.env.update(self.reuse("create", {}), CYS_DEPT_NO_MASTER="1")
+        del self.env["CYS_ROLE"]
+        self.assertEqual((self.dept("allocate"), self.said.split()[-1:]), (0, ["dept-4"]), self.said)
+        self.assertEqual(self.files(self.pack(self.KEY)), [".purge-pending", self.OLD])
+        self.env["CYS_ROLE"] = "cso"
+        rc = self.destroy(CYS_DEPT_EXPECT_ABSENT="1", CYS_TRASH_STAMP="333", CYS_DEPT_BIN="")
+        self.assertEqual((rc, os.path.exists(self.pack(self.KEY))), (0, False), self.said)
+
+    def dept(self, *args):
+        r = subprocess.run([BASH, os.path.join(self.packbin, "cys-dept"), *args], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=180, env=self.env)
-        self.said = (r.stdout + r.stderr).decode("utf-8", "replace")
+        self.said = (r.stderr + r.stdout).decode("utf-8", "replace")
         return r.returncode
 
     def test_reap_leaves_a_department_being_closed(self):
@@ -435,10 +451,10 @@ class Reused(Base):
         d = self.depts()
         d[self.KEY]["closing"] = {"pid": self.engines["dept-1"].pid, "at": time.time()}
         self.put(d)
-        self.assertEqual((self.reap(), self.depts()), (0, d), KEPT + "(닫는 중인 등록): " + self.said)
+        self.assertEqual((self.dept("reap"), self.depts()), (0, d), KEPT + "(닫는 중인 등록): " + self.said)
         self.engines["dept-1"].kill()
         self.engines["dept-1"].wait()
-        self.assertEqual((self.reap(), self.depts()), (0, {}), self.said)
+        self.assertEqual((self.dept("reap"), self.depts()), (0, {}), self.said)
 
     def test_another_close_owns_the_new_department(self):
         # 옛 등록이 없어진 번호로 새 부서가 생겨 다른 닫기가 표식을 남겼다 — 앞의 완전 삭제는 그 부서를 지우지 않는다

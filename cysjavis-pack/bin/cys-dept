@@ -804,14 +804,17 @@ try:
         import errno,shutil
         t=os.path.dirname(dest)
         try:
+            if os.path.exists(dest): raise FileExistsError(errno.EEXIST,"휴지통 자리가 이미 있음",dest)
             os.makedirs(t,exist_ok=True)
             try: (_lock.replace_with_retry if _lock is not None else os.replace)(pack,dest)
             except OSError as _me:
-                if _me.errno!=errno.EXDEV or os.path.exists(dest): raise
+                if _me.errno!=errno.EXDEV: raise
                 shutil.move(pack,dest)   # 휴지통이 다른 볼륨이면 복사 뒤 지운다
         except OSError as _me:
             sys.stderr.write("[cys-dept] down: %s 팩 폴더를 휴지통으로 옮기지 못해 번호를 그대로 둠(%s) — 잠시 뒤 완전 삭제를 다시 시도하세요\n"%(n,_me))
             try: os.rmdir(t)   # 빈 휴지통 항목을 남기지 않는다
+            except OSError: pass
+            try: open(os.path.join(pack,'.purge-pending'),'w').close()   # 뒤에 보통 닫기 · 회수가 번호를 풀어도 만들기가 이 번호를 건너뛴다
             except OSError: pass
             sys.exit(13)
     tmp=p+'.tmp.%d'%os.getpid()
@@ -2932,7 +2935,8 @@ try:
         nm="dept-%d"%n
         if spec: return any(os.path.exists(pf+nm) for pf in pfx)
         # 직접 입력: 옛 부서의 못 보낸 글·좌석·대화를 새 데몬이 읽게 될 번호만 피한다. 팩만 남은 번호까지 피하면 기동이 실패할 때마다 번호가 오른다.
-        return any(os.path.exists(os.path.join(pfx[1]+nm,f))
+        #   완전 삭제가 못 옮긴 팩(.purge-pending)이 남은 번호는 피한다 — 지우려던 기억을 새 부서가 물려받지 않게(TICKET=dept-purge-gap-1230).
+        return os.path.exists(os.path.join(pfx[0]+nm,".purge-pending")) or any(os.path.exists(os.path.join(pfx[1]+nm,f))
             for f in ("topology.json","transcripts.db","queue-state.json","queue-expired.json"))
     N=1
     while N in used or alive(N) or _leftover(N): N+=1

@@ -12321,7 +12321,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 &id,
                                 "approval_actuation_refused",
                                 &format!(
-                                    "승인 창 모양이 집행 조건(선택 줄 = 「1. Yes」 하나)과 달라 키를 넣지 않았다({why}) — \
+                                    "승인 창 모양이 집행 조건(선택 줄 = 「1. Yes」 하나 · 번호 없는 창이면 전체가 보이고 「Yes」 로 옮겨짐)과 달라 허용을 누르지 않았다({why}) — \
                                      좌석 화면을 직접 확인하라(cys read-screen)"
                                 ),
                             ));

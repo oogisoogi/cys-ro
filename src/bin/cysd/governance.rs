@@ -10952,8 +10952,53 @@ pub(crate) fn approval_prompt_region<'a>(rows: &'a [String], cursor_row: usize, 
     match rows.iter().rposition(|r| is_rule_row(r)) {
         Some(last_rule) => Some(&rows[last_rule + 1..]),
         None if rows.get(cursor_row).is_some_and(|r| is_numbered_choice_row(r, marker)) => Some(rows),
+        None if bare_permission_window(rows, marker).is_some() => Some(rows),
         None => None,
     }
+}
+
+/// 번호 없는 권한 창([`bare_permission_window`])의 모양.
+struct BarePermission {
+    /// 선택 표시가 `Yes` 에 있다(아니면 `No`).
+    yes: bool,
+    /// 창 전체가 보인다 — 윗 가로줄이 있고, 선택지가 위에서부터 `No`·`Yes` 둘이고, 밀려난 줄 표시(`↑ 1 more line`)가 없다.
+    whole: bool,
+}
+
+/// 자동 모드 확인 창 뒤에 뜨는 권한 창(순수 · 1.1.26 · TICKET=cysr-1126-order-1224) — 선택지에 번호가 없고 기본이 `No` 다(claude 2.1.357 실측 8·12·40행):
+/// `Do you want to proceed?` / `❯ No` / `  Yes` / `tab to amend · esc to cancel`. 낮은 좌석에서는 윗 가로줄이 밀려나고 꼬리 앞에 `↑ 1 more line` 이 붙으며,
+/// 8행이면 선택지도 고른 것 하나만 보인다. 맨 아래에서 위로 이 줄들이 **그 글자 그대로** 이어질 때만 창이다(라벨이 하나라도 다르면 `None`).
+fn bare_permission_window(rows: &[String], marker: &str) -> Option<BarePermission> {
+    if marker.is_empty() {
+        return None;
+    }
+    let mut body: Vec<&str> = rows.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    let foot = cys::first_run_gates::bottom_hint(&body.join("\n"), &["tab to amend", "esc to cancel"])?;
+    body.truncate(body.len() - foot);
+    let hidden = |r: &str| r.starts_with(['↑', '↓']) && (r.ends_with(" more line") || r.ends_with(" more lines"));
+    let cut = body.last().is_some_and(|r| hidden(r));
+    if cut {
+        body.pop();
+    }
+    // 아래에서 위로: (선택 표시, 라벨)
+    let mut choices: Vec<(bool, &str)> = Vec::new();
+    while let Some(row) = body.last() {
+        let (on, label) = row.strip_prefix(marker).map_or((false, *row), |l| (true, l.trim()));
+        if !matches!(label, "Yes" | "No") {
+            break;
+        }
+        choices.push((on, label));
+        body.pop();
+    }
+    if body.last() != Some(&"Do you want to proceed?") {
+        return None;
+    }
+    let yes = match choices.as_slice() {
+        [(false, "Yes"), (true, "No")] | [(true, "No")] => false,
+        [(true, "Yes"), (false, "No")] | [(true, "Yes")] => true,
+        _ => return None,
+    };
+    Some(BarePermission { yes, whole: !cut && choices.len() == 2 && body.iter().any(|r| is_rule_row(r)) })
 }
 
 /// 화면이 질문·선택 창(AskUserQuestion)인가(순수) — **승인 카드 내기**([`check_approvals`])와 **오퍼레이터 집행·지문**([`approval_screen_with`])이
@@ -11204,6 +11249,8 @@ fn approval_screen_with(s: &Arc<crate::state::Surface>, agent: &str, with_gates:
 /// 선택 줄 = 준비 마커로 시작하는 번호 선택지 행(`❯ 1. Yes`)이 **정확히 1개**여야 한다(둘 이상·0 = 모양 불명 → 거부).
 /// allow 는 그 줄이 정확히 `1. Yes`(뒤 낱말 없음 · 1.1.16 재검 R2) 일 때만 Return(기본 선택 그대로 누름 · 숫자 키를 쓰지 않는 이유 = 선택 줄을 이미 대조했으므로
 /// Return 이 가장 좁다) · deny 는 Esc(claude 선택 창 꼬리 「Esc to cancel」).
+/// ★1.1.26(TICKET=cysr-1126-order-1224) 번호 없는 권한 창([`bare_permission_window`])은 `Yes` 가 골라져 있을 때만 Return 이고, `No` 면 [`FOCUS_DOWN`] 을 낸다 —
+/// 그 키는 고르기만 한다. Return 은 [`press_bare_yes`] 가 `❯ Yes` 를 본 뒤에 따로 넣는다. 창이 다 안 보이면 허용은 키 0(`window_cut`).
 pub(crate) fn approval_actuation_bytes(
     rows: &[String],
     marker: &str,
@@ -11211,6 +11258,14 @@ pub(crate) fn approval_actuation_bytes(
 ) -> Result<&'static [u8], &'static str> {
     if marker.is_empty() {
         return Err("marker_unknown");
+    }
+    if let Some(w) = bare_permission_window(rows, marker) {
+        return match (allow, w.whole, w.yes) {
+            (false, ..) => Ok(b"\x1b"),
+            (true, false, _) => Err("window_cut"),
+            (true, true, true) => Ok(b"\r"),
+            (true, true, false) => Ok(FOCUS_DOWN),
+        };
     }
     let selected: Vec<&String> = rows.iter().filter(|r| is_numbered_choice_row(r, marker)).collect();
     let [row] = selected.as_slice() else {
@@ -11232,8 +11287,71 @@ pub(crate) fn approval_actuation_bytes(
     }
 }
 
+/// 선택 표시를 한 칸 내리는 키.
+const FOCUS_DOWN: &[u8] = b"\x1b[B";
+
+/// 번호 없는 권한 창에 「허용」 을 넣는다(1.1.26 · TICKET=cysr-1126-order-1224). `No` 에 있으면 한 칸 내리고, **화면에서 `❯ Yes` 를 확인한 뒤에만** Return 을 누른다.
+/// 두 키 모두 writer 가 쓰기 직전에 다시 본다: 같은 창(지문 `fp`) · 선택 표시가 기대한 자리 · 그 사이 사람이 키를 치지 않음. 하나라도 아니면 그 키를 쓰지 않는다.
+/// 못 눌렀으면 `selected_not_yes`(Return 0) — 창은 그대로 떠 있고 항목은 대기로 남는다. 선택 표시는 `Yes` 로 옮겨져 있을 수 있다.
+fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes: bool) -> Result<&'static str, &'static str> {
+    use std::time::{Duration, Instant};
+    let human = |s: &crate::state::Surface| *s.last_human_input.lock().unwrap_or_else(|e| e.into_inner());
+    let started = human(s);
+    let same_window = {
+        let (marker, fp) = (marker.to_string(), fp.to_string());
+        move |s: &Arc<crate::state::Surface>, yes: bool| {
+            let (rows, cursor_row) = surface_rows_and_cursor(s);
+            bare_permission_window(&rows, &marker).is_some_and(|w| w.whole && w.yes == yes)
+                && approval_screen_fingerprint(&rows, cursor_row, &marker).as_deref() == Some(&fp)
+                && human(s) == started
+        }
+    };
+    // 키 하나 — 참 = writer 가 확인하고 썼다. 1초 안에 차례가 안 오면 거두고(뒤늦게 써지지 않는다) 거짓.
+    let press = |bytes: &'static [u8], yes: bool| -> bool {
+        const WAITING: u8 = 0;
+        const WROTE: u8 = 1;
+        const DROPPED: u8 = 2;
+        let verdict = Arc::new(std::sync::atomic::AtomicU8::new(WAITING));
+        let decide = |v: &std::sync::atomic::AtomicU8, to: u8| v.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        let (weak, seen, same_window) = (Arc::downgrade(s), Arc::clone(&verdict), same_window.clone());
+        let refuse: crate::state::SafetyProbe = Arc::new(move || {
+            let ok = weak.upgrade().is_some_and(|s| same_window(&s, yes));
+            !(decide(&seen, if ok { WROTE } else { DROPPED }) && ok)
+        });
+        if bytes == b"\r" {
+            s.inject_track.submit_handed();
+        }
+        let req = crate::state::WriteReq::SubmitAfterGap { bytes: bytes.to_vec(), min_gap_ms: 0, withhold: None, refuse: Some(refuse) };
+        if s.write_tx.try_send(req).is_err() {
+            if bytes == b"\r" {
+                s.inject_track.submit_hand_failed();
+            }
+            return false;
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        while verdict.load(Ordering::SeqCst) == WAITING && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        decide(&verdict, DROPPED);
+        verdict.load(Ordering::SeqCst) == WROTE
+    };
+    if !at_yes {
+        if !press(FOCUS_DOWN, false) {
+            return Err("selected_not_yes");
+        }
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !same_window(s, true) {
+            if Instant::now() >= until {
+                return Err("selected_not_yes");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    if press(b"\r", true) { Ok("return") } else { Err("selected_not_yes") }
+}
+
 /// D24ⓐ 집행 — 좌석 `sid` 의 어댑터 승인 창에 오퍼레이터 결정을 넣는다. `Ok(키 이름)` = 넣음 · `Err(사유)` = 키 0.
-/// 사유: `gone`(좌석·창 없음) · `agent_unknown` · `marker_unknown` · `selected_row_ambiguous` · `selected_not_yes` ·
+/// 사유: `gone`(좌석·창 없음) · `agent_unknown` · `marker_unknown` · `selected_row_ambiguous` · `selected_not_yes` · `window_cut` ·
 /// `writer_closed`. 첫기동 관문 창은 판독에서 뺀다(관문 통과 = 부트 경로 소관).
 pub(crate) fn actuate_screen_approval(
     daemon: &Arc<Daemon>,
@@ -11350,6 +11468,10 @@ pub(crate) fn actuate_screen_approval_checked(
         }
     }
     let bytes = approval_actuation_bytes(&rows, &marker, allow)?;
+    if allow && bare_permission_window(&rows, &marker).is_some() {
+        let fp = approval_screen_fingerprint(&rows, cursor_row, &marker).ok_or("window_cut")?;
+        return press_bare_yes(&s, &marker, &fp, bytes != FOCUS_DOWN);
+    }
     let req = match want_fp {
         // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ②): 지문을 실은 허락은 writer 가 키를 쓰기 **직전**에 지금 창 지문을 한 번 더
         //   본다(SubmitAfterGap.refuse = 다르면 한 바이트도 안 씀 · 재제출 없음). 위 대조와 실제 쓰기 사이(writer 큐 대기)에 창이 바뀐 틈을 닫는다.
@@ -40258,7 +40380,7 @@ mod h_machine_hold_tests {
     /// ★(1.1.25 · TICKET=cysr-1125-merge-1223) 56 → **57**: class A +1(자동 모드 확인 창 위에서 제출 Return 을 보류하는 검체 · cysr-1125-modal-tail-1223). 새 검체라 윈도우 검증력을
     /// 줄이지 않는다(그 창의 판독과 알림 검체는 윈도우에서도 돈다). Renamed `_of_57`.
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_57() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_59() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
@@ -40329,8 +40451,10 @@ mod h_machine_hold_tests {
             ("b16_fix2_tests", "b16fix2_stale_feed_item_refuses_before_any_write", 'C'),
             // ★(1.1.25) +1: 자동 모드 확인 창 위의 제출 Return 보류 — S21 정착은 유닉스 한정.
             ("modal_tail_1125_tests", "modaltail_auto_check_window_gets_no_submit_return", 'A'),
+            ("modal_tail_1125_tests", "modaltail_bare_permission_allow_picks_yes", 'C'),
+            ("modal_tail_1125_tests", "modaltail_bare_permission_allow_never_presses_anything_else", 'C'),
         ];
-        assert_eq!(want.len(), 57, "결정한 집합은 57건(25 + 18 + 11 + 3)");
+        assert_eq!(want.len(), 59, "결정한 집합은 59건(25 + 18 + 13 + 3)");
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
         let mut got: Vec<(String, String, char)> = Vec::new();
@@ -40357,7 +40481,7 @@ mod h_machine_hold_tests {
         got.sort();
         let mut want_sorted: Vec<(String, String, char)> = want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect();
         want_sorted.sort();
-        assert_eq!(got.len(), 57, "윈도우 `ignore` 가 {}건이다(결정 57건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got.len(), 59, "윈도우 `ignore` 가 {}건이다(결정 59건) — 새로 더했거나 뺐다: {got:?}", got.len());
         assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 57건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }

@@ -212,7 +212,7 @@ mod tests {
         // (파일, 자리 수, 창을 보는 법)
         let table: [(&str, usize, &str); 8] = [
             ("handlers.rs", 2, "try_write = send_key·send_text 관문 · CEO 결재 = machine_direct_hold"),
-            ("governance.rs", 6, "빈 좌석 입구 · 보류 Return 다시 내기 · 큐 Return 재전송 · 큐 배달 둘 = 큐의 창 판독 · feed reply 집행 = 예외(화면을 읽고 누름)"),
+            ("governance.rs", 7, "빈 좌석 입구 · 보류 Return 다시 내기 · 큐 Return 재전송 · 큐 배달 둘 = 큐의 창 판독 · feed reply 집행 둘(번호 있는 창 · 번호 없는 창 press_bare_yes) = 예외(화면을 읽고 누름)"),
             ("boot_supervisor.rs", 1, "pane_notice_hold"),
             ("channels.rs", 1, "master_hold"),
             ("schedule.rs", 1, "deliver_push_with"),

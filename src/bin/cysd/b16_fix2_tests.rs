@@ -8,7 +8,7 @@ use super::*;
 const RULE: &str = "────────────────────────────────────────";
 
 /// raw `cat` 기록기 좌석(claude 어댑터 · 데몬 좌석 표에 등록) — 데몬이 PTY 에 실제로 쓴 바이트가 `out` 파일에 그대로 쌓인다.
-fn recorder_seat(fx: &Fx, out: &std::path::Path) -> Arc<Surface> {
+pub(super) fn recorder_seat(fx: &Fx, out: &std::path::Path) -> Arc<Surface> {
     let cmd = format!("stty raw -echo; exec cat > '{}'", out.display());
     let t = fx.daemon.create_surface(None, Some(cmd), None, Some("worker-1".into()), 24, 80).expect("기록기 좌석");
     fx.daemon.surfaces.lock().unwrap().insert(t.id, t.clone());

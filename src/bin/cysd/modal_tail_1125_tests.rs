@@ -40,6 +40,11 @@ const WINDOWS: &[(&str, u16, u16, &str)] = &[
     screen!("auto_check_44x12", 12, 44),
     screen!("auto_check_120x6", 6, 120),
     screen!("auto_check_then_permission_120x40", 40, 120),
+    screen!("auto_check_then_permission_yes_120x40", 40, 120),
+    screen!("auto_check_then_permission_120x12", 12, 120),
+    screen!("auto_check_then_permission_yes_120x12", 12, 120),
+    screen!("auto_check_then_permission_120x8", 8, 120),
+    screen!("auto_check_then_permission_44x12", 12, 44),
 ];
 
 /// 그 크기의 좌석에 그대로 그린다. 커서 = 마지막 선택 줄(`❯`) — 실물의 커서도 그 줄에 있다.
@@ -93,6 +98,10 @@ fn modaltail_short_ordinary_screens_are_not_windows() {
         ("shell-cat-api-key".into(), 12, "❯ cat example.txt\n  ❯ Yes\n    No (recommended)\n  enter to confirm · esc to cancel".into()),
         ("label-prefix".into(), 12, "❯ No, exit 코드는 1 이다\n  enter to confirm · esc to cancel".into()),
         ("empty-marker".into(), 12, "● 설명\n❯ \n  enter to confirm · esc to cancel".into()),
+        // 번호 없는 권한 창을 그대로 인용한 답 아래에 빈 입력창 · 질문 글이 없는 꼴 · 꼬리가 맨 아래가 아닌 꼴.
+        ("quotes-bare-permission".into(), 12, format!("● 이렇게 생겼다:\n Do you want to proceed?\n ❯ No\n   Yes\n\n tab to amend · esc to cancel\n{composer}")),
+        ("bare-without-question".into(), 12, "❯ No\n  Yes\n\n tab to amend · esc to cancel".into()),
+        ("bare-not-bottom".into(), 12, " Do you want to proceed?\n ❯ No\n   Yes\n\n tab to amend · esc to cancel\n\n  Showing detailed transcript · ctrl+o to toggle".into()),
         // 꼬리가 없으면 라벨만으로는 창이 아니다(지난 창의 확인 에코).
         ("echo".into(), 12, "❯ Yes, I accept\n● 시작합니다".into()),
         // 꼬리 아래가 `Trusting:` 이 아닌 다른 글이면 꼬리는 맨 아래가 아니다.
@@ -476,4 +485,137 @@ fn sweep1224_f4_second_approval_window_still_wakes_the_master() {
     m.pending_queue.lock().unwrap().clear(); // 배달됨
     assert_eq!(scan(&screens[1]), (1, 1), "다른 명령의 창인데 마스터를 깨우지 않았다");
     assert_eq!(scan(&screens[2]), (1, 1), "큐에 서 있는 같은 글이 겹쳤다");
+}
+
+// ── 자동 모드 확인 창 뒤의 권한 창(번호 없는 선택지 · 기본 = No) — TICKET=cysr-1126-order-1224 ──
+// 2.1.357 실측: `❯ No` 에서 Return = 거부 · Down 한 번 뒤 `❯ Yes` 에서 Return = 허락되고 명령이 돈다 · Up 은 돌지 않는다 · Esc = 취소.
+
+const BARE_NO: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_120x40.txt");
+const BARE_YES: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_yes_120x40.txt");
+const DOWN: &[u8] = b"\x1b[B";
+
+/// 카드의 결정을 넣고 좌석이 받은 바이트를 돌려준다. `on_down` = 좌석이 Down 을 받은 뒤 할 일(창이 다시 그려지는 것을 흉내 낸다).
+fn actuate(fx: &Fx, name: &str, screen: (u16, u16, &str), allow: bool, on_down: impl FnOnce(&Arc<Surface>) + Send) -> (Result<&'static str, &'static str>, Vec<u8>) {
+    let out = fx.dir.join(format!("rx-bare-{name}.bin"));
+    let t = super::b16_fix2::recorder_seat(fx, &out);
+    show_sized(&t, screen.0, screen.1, screen.2);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let got = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if std::fs::read(&out).unwrap_or_default().ends_with(DOWN) {
+                    return on_down(&t);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        done.store(true, Ordering::SeqCst);
+        got
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    let bytes = std::fs::read(&out).unwrap_or_default();
+    let _ = t.child.lock().unwrap().kill();
+    (got, bytes)
+}
+
+/// 적색→녹색: 카드의 「허용」 은 선택 표시가 `Yes` 로 옮겨 간 것을 **보고 나서만** Return 을 누른다. 「거부」 는 Esc 하나.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn modaltail_bare_permission_allow_picks_yes() {
+    let fx = fx("modaltail-bare-allow");
+    let both = [DOWN, b"\r"].concat();
+    let got = actuate(&fx, "no", (40, 120, BARE_NO), true, |t| show_sized(t, 40, 120, BARE_YES));
+    assert_eq!(got, (Ok("return"), both), "기본이 No 인 창");
+    let got = actuate(&fx, "yes", (40, 120, BARE_YES), true, |_| ());
+    assert_eq!(got, (Ok("return"), b"\r".to_vec()), "사람이 이미 Yes 로 옮겨 둔 창");
+    let got = actuate(&fx, "deny", (40, 120, BARE_NO), false, |_| ());
+    assert_eq!(got, (Ok("escape"), b"\x1b".to_vec()), "거부");
+}
+
+/// 「허용」 이 다른 선택지를 누르는 일이 없다 — `Yes` 를 확인하지 못하면 Return 은 0 이고 답은 거절이다.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn modaltail_bare_permission_allow_never_presses_anything_else() {
+    let fx = fx("modaltail-bare-never");
+    let other = BARE_YES.replace("\n curl -s http://127.0.0.1:9/x -o out.bin\n", "\n rm -rf build\n");
+    assert_ne!(other, BARE_YES);
+    let numbered = include_str!("testdata/claude_2_1_357_bash_120x40.txt");
+    let ask = include_str!("testdata/claude_2_1_357_ask_120x40.txt");
+    let show = |text: String| move |t: &Arc<Surface>| show_sized(t, 40, 120, &text);
+    let cases: Vec<(&str, Box<dyn FnOnce(&Arc<Surface>) + Send>)> = vec![
+        ("ignored", Box::new(|_| ())),                       // Down 이 먹히지 않음
+        ("other-command", Box::new(show(other.clone()))),    // 옮기는 사이 다른 명령의 창
+        ("numbered", Box::new(show(numbered.into()))),       // 번호 있는 다른 권한 창(1. Yes 가 골라져 있음)
+        ("question", Box::new(show(ask.into()))),            // 질문 창
+        ("closed", Box::new(show("● 끝났습니다.".into()))),  // 창이 닫힘
+        // 사람이 그 사이 키를 쳤다 — 화면이 Yes 여도 사람 손이 먼저다.
+        ("human", Box::new(|t: &Arc<Surface>| {
+            *t.last_human_input.lock().unwrap() = Some(Instant::now());
+            show_sized(t, 40, 120, BARE_YES);
+        })),
+        // Yes 를 본 뒤 쓰기 줄이 밀린 사이 창이 바뀌었다 — 쓰기 직전에 다시 본다.
+        ("late-swap", Box::new(move |t: &Arc<Surface>| {
+            t.write_tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 500 }).unwrap();
+            show_sized(t, 40, 120, BARE_YES);
+            std::thread::sleep(Duration::from_millis(250));
+            show_sized(t, 40, 120, &other);
+        })),
+        // 쓰기 줄이 오래 막혀 「못 눌렀다」 고 답한 뒤에는, 줄이 풀려도 누르지 않는다.
+        ("stalled", Box::new(|t: &Arc<Surface>| {
+            t.write_tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 1600 }).unwrap();
+            show_sized(t, 40, 120, BARE_YES);
+        })),
+    ];
+    let mut bad = Vec::new();
+    for (name, on_down) in cases {
+        let (got, bytes) = actuate(&fx, name, (40, 120, BARE_NO), true, on_down);
+        if got != Err("selected_not_yes") || bytes != DOWN {
+            bad.push(format!("{name}: {got:?} · {bytes:02x?}"));
+        }
+    }
+    // 창 전체가 보이지 않으면(낮은 좌석) 무엇을 허락하는지 알 수 없다 → 키 0. 거부(Esc)는 된다.
+    for (name, rows, cols, text) in WINDOWS.iter().filter(|w| w.0.contains("then_permission") && w.1 < 40) {
+        let got = actuate(&fx, &format!("cut-{name}"), (*rows, *cols, text), true, |_| ());
+        if got != (Err("window_cut"), vec![]) {
+            bad.push(format!("{name}: {got:02x?}"));
+        }
+    }
+    let low = include_str!("testdata/claude_2_1_357_auto_check_then_permission_120x12.txt");
+    let got = actuate(&fx, "cut-deny", (12, 120, low), false, |_| ());
+    if got != (Ok("escape"), b"\x1b".to_vec()) {
+        bad.push(format!("낮은 좌석의 거부: {got:02x?}"));
+    }
+    // 아는 모양이 아니면 키 0(종전대로 거부).
+    for (i, (from, to)) in [
+        ("   Yes\n", "   Yes, and don't ask again\n"),
+        ("   Yes\n", "   Maybe\n   Yes\n"),
+        (" ❯ No\n   Yes\n", "   Yes\n ❯ No\n"),
+        (" ❯ No\n   Yes\n", " ❯ No\n ❯ Yes\n"),
+        (" ❯ No\n   Yes\n", "   No\n   Yes\n"),
+    ].iter().enumerate() {
+        let text = BARE_NO.replace(from, to);
+        assert_ne!(text, BARE_NO, "{to}");
+        let (got, bytes) = actuate(&fx, &format!("shape-{i}"), (40, 120, &text), true, |_| ());
+        if got.is_ok() || !bytes.is_empty() {
+            bad.push(format!("모양 {to:?}: {got:?} · {bytes:02x?}"));
+        }
+    }
+    assert!(bad.is_empty(), "허용이 엉뚱한 것을 눌렀거나 답이 틀리다:\n{}", bad.join("\n"));
+}
+
+/// 낮은 좌석에서도 그 창에 카드가 선다(전에는 창으로 못 읽어 카드도 막기도 없었다).
+#[test]
+fn modaltail_bare_permission_raises_a_card_in_short_seats() {
+    let fx = fx("modaltail-bare-card");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+    std::fs::write(fx.dir.join("agents.json"), embed).unwrap();
+    let mut got = Vec::new();
+    for (i, (name, rows, cols, text)) in WINDOWS.iter().filter(|w| w.0.contains("then_permission")).enumerate() {
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 3530 + i as u32);
+        show_sized(&t, *rows, *cols, text);
+        crate::governance::scan_approvals_once(&fx.daemon, &mut std::collections::HashMap::new());
+        got.push((*name, fx.daemon.pending_daemon_approvals(t.id).len()));
+    }
+    assert!(got.len() == 6 && got.iter().all(|g| g.1 == 1), "{got:?}");
 }

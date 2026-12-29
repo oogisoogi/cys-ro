@@ -309,6 +309,7 @@ import { paneTitleText, renameCommitTitle, ruleTitleOf } from "./panetitle";
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
 import { parseBriefSections, recordedAt, localStamp, briefStatePaths, pickBriefText, briefNewerElsewhere, buildBriefCard, unsubmittedSurfaces, friendlyRole, briefTiming, isFirstLaunch, isMasterSeatSignal, BRIEF_RESTORE_GRACE_MS } from "./restorebrief";
 import { nextFollow, shouldShowFoldHint, FOLD_HINT_TITLE, FOLD_HINT_BODY } from "./scrollfollow";
+import { mountTermJump } from "./termjump"; // (ux-cards-1230) 작업 칸 「↓ 맨 아래로」
 import { shouldClosePlaceholder } from "./placeholderclose";
 import { placeholderScreenLines } from "./placeholderclose";
 import { TICKREC_KEY, tickRecFromSwitch, defaultTickRecSalt, type TickRecorder } from "./views/tickrec"; // (cysr-ui-slice0) 3초 고리 특성 기록기 — 기본 꺼짐
@@ -3215,9 +3216,13 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     const b = term.buffer.active;
     return b.viewportY >= b.baseY;
   };
+  // (TICKET=ux-cards-1230 · 카드 1) 「↓ 맨 아래로」 — 바닥에서 한 화면 넘게 위일 때만. 새 타이머 0: 화면을 그릴 때(휠·끌기)와 출력이 써진 뒤(snapToBottom)에 견줄 뿐.
+  const termJump = mountTermJump(termHost, term, () => void (follow = true));
   const snapToBottom = () => {
     if (follow && !atBottom()) term.scrollToBottom();
+    termJump.paint();
   };
+  term.onRender(termJump.paint);
   // ★B-230(0.14.52 · U · FT-6): 폭이 바뀌는 리플로우에서 xterm 은 화면 위치를 **절대 행 번호**(viewportY)로 남긴다 — 줄이 두 행으로 접히면
   //   같은 행 번호가 훨씬 오래된 글을 가리킨다(실측: L0646 을 읽다 분할 한 번에 L0324 · 휠 없음). 위를 읽는 중(follow=false)이면 화면 맨 위
   //   **논리 줄**(접힘을 푼 한 줄)의 첫 행에 마커를 꽂고, 리플로우 뒤 그 줄로 돌아간다 — 마커는 xterm 이 리플로우·잘림 때 함께 옮긴다(잘려

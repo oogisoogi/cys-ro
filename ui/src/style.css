@@ -974,7 +974,13 @@ body { box-sizing: border-box; padding-bottom: var(--hold-note-h, 0px); }
 body.pane-dragging { cursor: grabbing; -webkit-user-select: none; user-select: none; }
 body.pane-dragging .pane .pane-title { cursor: grabbing; }
 .pane.focused .pane-title { color: var(--accent); }
-.pane .term-host { flex: 1; min-height: 0; padding: 2px; }
+.pane .term-host { flex: 1; min-height: 0; padding: 2px; position: relative; }
+/* (ux-cards-1230 · 카드 1) 작업 칸 「↓ 맨 아래로」(termjump.ts) — 대화 화면 .cv-jump 와 같은 알약 모양을 작게 · 오른쪽 아래. 한 화면 넘게 위를 볼 때만 뜨므로
+   그때 이 자리에는 입력 줄이 없다. 좁은 칸에서는 칸 폭을 넘지 않는다. 보기 칸(.cv-peek-host)은 제 따라가기가 따로 있어 띄우지 않는다. */
+.term-jump { position: absolute; right: 12px; bottom: 10px; z-index: var(--z-pane-overlay); max-width: calc(100% - 24px); min-height: 32px; padding: 0 14px; border-radius: 16px; border: 1px solid var(--border); background: var(--bar); color: var(--text); font: inherit; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 2px 8px rgba(0, 0, 0, .35); cursor: pointer; }
+.term-jump[hidden] { display: none; }
+.term-jump:hover, .term-jump:focus-visible { border-color: var(--accent); }
+.cv-peek-host .term-jump { display: none; }
 /* (cysr-1116-s2 · codex 3R) 미룬 좌석 첫 붙기에서 이전 출력을 다 이어 붙이지 못했을 때 — 제목 줄 아래 한 줄(조용한 손실 0) · 일시 실패면 「다시 불러오기」 */
 .pane .pane-history-gap { flex: none; padding: 2px 10px; font-size: 12px; color: var(--pane-title-color, #8b949e); background: var(--bar); border-bottom: 1px solid var(--hairline); }
 .pane .pane-history-gap button { font: inherit; color: var(--accent); background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline; }

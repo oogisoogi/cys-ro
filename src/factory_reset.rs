@@ -1411,7 +1411,7 @@ pub fn stop_daemons_and_unregister(
         // (bootout 은 비동기 반영 여지가 있어 짧게 폴링한다.)
         let mut unloaded = false;
         for _ in 0..20 {
-            if !crate::launchd::is_loaded() {
+            if crate::launchd::is_unregistered().map_err(|e| e.to_string())? {
                 unloaded = true;
                 break;
             }

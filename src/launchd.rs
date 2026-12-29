@@ -650,6 +650,16 @@ fn job_or_advice(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std:
     }
 }
 
+/// 완전 초기화가 데몬을 끄기 앞에 보는 것 — launchd 에 데몬 작업이 없는가. 물어보지 못했으면 오류다(TICKET=cysr-1126-seat-keep-1224).
+/// [`is_loaded`] 는 「못 물어봄」 도 「없음」 이라 여기에 쓰지 않는다.
+pub fn is_unregistered() -> std::io::Result<bool> {
+    unregistered(Path::new("launchctl"), LAUNCHD_LABEL, &plist_path(), &log_path())
+}
+
+fn unregistered(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std::io::Result<bool> {
+    Ok(job_or_advice(launchctl, label, path, log)? == Job::Absent)
+}
+
 /// 작업을 내리고 **launchd 에서 정말 없어질 때까지** 본다(TICKET=cysr-1125-daemon-stop-1223).
 ///
 /// `unload` 는 깨진 파일이나 끊어진 링크를 받으면 아무것도 내리지 않으면서 끝 코드 0 을 낸다. 작업이 남으면 launchd 가 데몬을 되살린다.
@@ -1679,6 +1689,28 @@ mod tests {
         ] {
             let why = run(print).expect_err(print);
             assert!(why.contains(says) && why.contains("다시"), "{print}: {why}");
+        }
+        sweep(&path);
+    }
+
+    /// ★1.1.26(TICKET=cysr-1126-seat-keep-1224): 완전 초기화도 물어보지 못한 것을 「내려갔다」 로 치지 않는다.
+    #[test]
+    fn a_reset_never_takes_an_unanswered_question_for_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch_plist("resetask");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let exe = path.with_file_name("launchctl");
+        let ask = |answer: &str| {
+            std::fs::write(&exe, format!("#!/bin/sh\n{answer}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            unregistered(&exe, "x", &path, &path.with_file_name("cysd.log")).map_err(|e| e.to_string())
+        };
+        let on = |p: &Path| format!("printf 'x = {{\\n\\tpath = {}\\n}}\\n'", p.display());
+        assert_eq!(ask("exit 113"), Ok(true));
+        assert_eq!(ask(&on(&path)), Ok(false));
+        assert_eq!(ask(&on(Path::new("/elsewhere/x.plist"))), Ok(false), "다른 자리의 파일로 실린 것도 데몬을 되살린다");
+        for answer in ["exit 5", "exit 112", "kill -9 $$"] {
+            assert!(ask(answer).is_err(), "{answer}: 못 물어본 것을 내려갔다고 했다");
         }
         sweep(&path);
     }

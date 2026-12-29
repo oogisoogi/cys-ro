@@ -13355,6 +13355,19 @@ pub(crate) fn plan_queue_merge(
     picked
 }
 
+/// 배달할 항목의 글(순수) — 뒤에 보낸 글이 먼저 들어갔으면 **맨 끝에 새 줄로** 그 사실만 적는다(1.1.26 재료 · TICKET=cysr-1126-order-1224).
+/// 앞은 한 글자도 바꾸지 않는다: 받는 쪽과 발신 도구가 줄머리 표식(`[master#…]`·`[schedule …]`)으로 글을 알아보고 원장과 맞춘다.
+/// 무엇을 따르라는 말은 적지 않는다(두 글이 서로 다른 일일 수 있다). `/`·`!` 로 시작하는 글은 명령이라 붙이면 깨진다 → 그대로.
+fn text_with_order_note(e: &crate::state::QueueEntry) -> String {
+    if e.overtaken == 0 || e.text.trim().is_empty() || e.text.starts_with(['/', '!']) {
+        return e.text.clone();
+    }
+    use chrono::TimeZone;
+    let at = chrono::Local.timestamp_opt(e.enqueued_at as i64, 0).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default();
+    let nl = if e.text.ends_with('\n') { "" } else { "\n" };
+    format!("{}{nl}({at}에 보낸 글 · 뒤에 보낸 {}통이 먼저 들어감)", e.text, e.overtaken)
+}
+
 /// 다이제스트 본문 렌더(순수) — 각 항목 원문을 **그대로** 담고 번호만 덧댄다(바이트 보존 =
 /// 원장 sha 전수 대조가 성립하는 조건). 1건이면 원문 그대로 반환한다(종전 배달과 바이트 동일).
 ///
@@ -14770,14 +14783,14 @@ pub(crate) fn deliver_head_locked(
         });
         let merged: Vec<crate::state::QueueEntry> =
             picked.iter().filter_map(|&i| q.get(i).cloned()).collect();
-        let texts: Vec<String> = merged.iter().map(|e| e.text.clone()).collect();
+        let texts: Vec<String> = merged.iter().map(text_with_order_note).collect();
         // ★(0.14.42 · 설계 C D3) 원장 선기록 **앞**에서 살균 — 원장·Inject·`Delivered.body` 가 같은 값이다.
         //   머리의 발신 라벨(클라이언트 자기신고 from)까지 덮는다. 병합 판정(항목 수·글자 수)은 위에서 원문으로
         //   끝났다(무변경). `digest_parts[].sha256` 은 원문 항목 sha 그대로(유실 대조 축). O(n) — 아래 sha256 과
         //   같은 차수라 pending_queue·input_gate 락 보유 시간의 차수가 바뀌지 않는다. 표지 없는 본문은 복사 0.
         let body = cys::paste_fence::sanitize_owned(match team_bundle.as_ref().filter(|_| merge_on) {
             // (조각 6b ⑩) 【진행】 묶음 = 머리 1줄 + 항목마다 발신·원문(순서 그대로)
-            Some((team, _)) => crate::team::render_bundle(team, &merged.iter().map(|e| (e.from.clone(), e.text.clone())).collect::<Vec<_>>()),
+            Some((team, _)) => crate::team::render_bundle(team, &merged.iter().map(|e| (e.from.clone(), text_with_order_note(e))).collect::<Vec<_>>()),
             None => render_queue_digest(entry.from.as_deref(), &texts),
         });
         let merged_ids: Vec<String> = merged.iter().map(|e| e.id.clone()).collect();
@@ -21994,6 +22007,7 @@ mod tests {
             revived_at: None,
             expired_notified: false,
             expired_event_sent: false,
+            overtaken: 0,
         }
     }
 
@@ -40413,7 +40427,7 @@ mod h_machine_hold_tests {
     /// ★(1.1.25 · TICKET=cysr-1125-merge-1223) 56 → **57**: class A +1(자동 모드 확인 창 위에서 제출 Return 을 보류하는 검체 · cysr-1125-modal-tail-1223). 새 검체라 윈도우 검증력을
     /// 줄이지 않는다(그 창의 판독과 알림 검체는 윈도우에서도 돈다). Renamed `_of_57`.
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_60() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_62() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
@@ -40487,8 +40501,10 @@ mod h_machine_hold_tests {
             ("modal_tail_1125_tests", "modaltail_bare_permission_allow_picks_yes", 'C'),
             ("modal_tail_1125_tests", "modaltail_bare_permission_allow_never_presses_anything_else", 'C'),
             ("modal_tail_1125_tests", "modaltail_bare_permission_presses_when_only_the_rule_is_hidden", 'C'),
+            ("order_note_1126_tests", "order_note_goes_on_the_last_line_only", 'C'),
+            ("order_note_1126_tests", "order_note_is_absent_when_it_would_be_wrong", 'C'),
         ];
-        assert_eq!(want.len(), 60, "결정한 집합은 60건(25 + 18 + 14 + 3)");
+        assert_eq!(want.len(), 62, "결정한 집합은 62건(25 + 18 + 16 + 3)");
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
         let mut got: Vec<(String, String, char)> = Vec::new();
@@ -40515,7 +40531,7 @@ mod h_machine_hold_tests {
         got.sort();
         let mut want_sorted: Vec<(String, String, char)> = want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect();
         want_sorted.sort();
-        assert_eq!(got.len(), 60, "윈도우 `ignore` 가 {}건이다(결정 60건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got.len(), 62, "윈도우 `ignore` 가 {}건이다(결정 62건) — 새로 더했거나 뺐다: {got:?}", got.len());
         assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 57건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }

@@ -5668,10 +5668,54 @@ fn bind_held_and_write(
         }
     }
     *surface.last_cmd_ack.lock().unwrap() = Some(crate::state::now_epoch());
-    ok_response(
-        id,
-        json!({"surface_id": sid, "key": key, "sent": true, "request_id": body.request_id, "bound": how}),
-    )
+    let mut result = json!({"surface_id": sid, "key": key, "sent": true, "request_id": body.request_id, "bound": how});
+    let overtook = note_order_inverted(daemon, surface, verified_from, params, &body.text);
+    if overtook > 0 {
+        result["overtook"] = json!(overtook);
+    }
+    ok_response(id, result)
+}
+
+/// 직접 보낸 글이 이 좌석에 들어갔다 — 같은 발신자가 먼저 보낸 글이 아직 큐에 있으면 그 사실을 남긴다(이벤트 `queue.order_inverted`).
+/// ★1.1.26 재료(TICKET=cysr-1126-order-1224 · DESIGN 안 가): 확인된 발신자면 앞 글의 항목에도 적어 배달할 때 끝 줄로 알린다. **차례는 바꾸지 않는다**
+/// — 직접 보내기는 일하는 좌석에 끼어드는 길이고, 뒤 글까지 세우면 급한 글이 그 일이 끝날 때까지 선다. 종전에는 곧바로 쓰는 길에만 있어
+/// 에이전트 좌석의 글(보류 → Return)은 앞질러도 기록되지 않았다. 확인되지 않은 발신자(이름표가 모두 `cli:send`)는 남의 글일 수 있어 기록만 한다.
+/// 돌려줌 = 앞지른 글의 수(확인된 발신자만). `/` 명령과 제어 글자뿐인 글은 세지 않는다.
+fn note_order_inverted(daemon: &Arc<Daemon>, surface: &crate::state::Surface, verified_from: Option<u64>, params: &Value, text: &str) -> usize {
+    let label = params.get("from").and_then(|v| v.as_str()).filter(|l| !l.starts_with("surface:"));
+    let Some(who) = verified_from.map(cys::surface_ref).or_else(|| label.map(str::to_string)) else { return 0 };
+    if text.starts_with('/') || text.chars().all(|c| c.is_control() || c.is_whitespace()) || surface.inject_reserved() {
+        return 0; // 예약이 있으면 앞 글은 이미 writer 줄에 먼저 서 있다
+    }
+    let (pending, oldest_id, oldest_at) = {
+        let mut q = surface.pending_queue.lock().unwrap();
+        let mut mine: Vec<&mut crate::state::QueueEntry> =
+            q.iter_mut().filter(|e| e.from.as_deref() == Some(&who) && !e.text.is_empty()).collect();
+        let Some((id, at)) = mine.first().map(|e| (e.id.clone(), e.enqueued_at)) else { return 0 };
+        if verified_from.is_some() {
+            mine.iter_mut().for_each(|e| e.overtaken = e.overtaken.saturating_add(1));
+        }
+        (mine.len(), id, at)
+    };
+    if verified_from.is_some() {
+        daemon.persist_queue_state();
+    }
+    daemon.bus.publish(
+        "queue.order_inverted",
+        "queue",
+        Some(surface.id),
+        json!({
+            "surface_ref": cys::surface_ref(surface.id),
+            "from": who,
+            "from_verified": verified_from.is_some(),
+            "pending_from_same_sender": pending,
+            "oldest_queue_entry_id": oldest_id,
+            "oldest_waited_secs": (crate::state::now_epoch() - oldest_at).max(0.0) as u64,
+            "note": "같은 발신자의 대기 큐가 있는데 직접 send 가 먼저 도착했다 — \
+                     수신자가 뒤늦게 오는 구 메시지를 최신으로 오인할 수 있다(순서 역전).",
+        }),
+    );
+    if verified_from.is_some() { pending } else { 0 }
 }
 
 /// ★(B-360) What the caller of a handed-off direct agent job is told, after a bounded wait for the writer's journal
@@ -9578,35 +9622,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   찌르는 경로(steer)다. 여기서 큐를 먼저 밀어내면 프롬프트 경계·타이핑 가드를
             //   우회한 주입이 되어 안전 게이트가 뚫린다(그 대가는 §9 의 입력 오염 사고다).
             //   대신 프롬프트 경계 배달(B1-2)이 대기 자체를 초 단위로 줄여 창을 좁힌다.
-            {
-                let q = surface.pending_queue.lock().unwrap();
-                let mine: Vec<&crate::state::QueueEntry> = q
-                    .iter()
-                    .filter(|e| match (&e.from, verified_from) {
-                        (Some(f), Some(v)) => f == &cys::surface_ref(v),
-                        _ => false,
-                    })
-                    .collect();
-                if let Some(oldest) = mine.first() {
-                    let waited = (crate::state::now_epoch() - oldest.enqueued_at).max(0.0) as u64;
-                    let payload = json!({
-                        "surface_ref": cys::surface_ref(sid),
-                        "from": verified_from.map(cys::surface_ref),
-                        "pending_from_same_sender": mine.len(),
-                        "oldest_queue_entry_id": oldest.id,
-                        "oldest_waited_secs": waited,
-                        "note": "같은 발신자의 대기 큐가 있는데 직접 send 가 먼저 도착했다 — \
-                                 수신자가 뒤늦게 오는 구 메시지를 최신으로 오인할 수 있다(순서 역전).",
-                    });
-                    drop(q);
-                    daemon
-                        .bus
-                        .publish("queue.order_inverted", "queue", Some(sid), payload);
-                }
-            }
+            let overtook = note_order_inverted(daemon, &surface, verified_from, &params, &text);
             // T5-2: 명령 성공 ack 시각 스탬프 — surface_crashed 술어의 "ack 후 후행 실패" 기준.
             *surface.last_cmd_ack.lock().unwrap() = Some(crate::state::now_epoch());
             let mut result = json!({"surface_id": sid, "sent": true});
+            if overtook > 0 {
+                result["overtook"] = json!(overtook);
+            }
             if let Some(h) = &agent_handle {
                 result["request_id"] = json!(h.id);
                 // ★(1.1.16 · cysr-1116-backlog-fix-1118 · 검증 지적 5) 「창이면 쓰지 마라」 작업은 결판을 기다려 거부 사실을 싣는다 —
@@ -18458,6 +18480,7 @@ mod tests {
                 revived_at: None,
                 expired_notified: true,
                 expired_event_sent: true,
+                overtaken: 0,
             };
             dest.expired_queue.lock().unwrap().push_back(e);
         };

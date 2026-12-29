@@ -4203,6 +4203,12 @@ fn send_direct_result_line(r: &Value, sid: u64, tag: &str) -> String {
     )
 }
 
+/// 보낸 글이 큐에 있는 자기 앞 글보다 먼저 들어갔음을 알리는 한 줄(stderr · 1.1.26 재료 · TICKET=cysr-1126-order-1224). 옛 데몬은 칸이 없다 → `None`.
+fn overtook_line(r: &Value, sid: u64) -> Option<String> {
+    let n = r["overtook"].as_u64().filter(|n| *n > 0)?;
+    Some(format!("[cys] 앞서 보낸 {n}통이 아직 surface:{sid} 의 큐에 있다 — 이 글이 먼저 들어갔다(앞 글은 나중에 들어가며 끝 줄에 그 사실이 적힌다)"))
+}
+
 fn send_from_param(self_sid: Option<u64>, env_label: Option<&str>) -> serde_json::Value {
     match self_sid {
         Some(n) => json!(n),
@@ -7021,6 +7027,9 @@ fn run(command: Command) -> i32 {
                     } else {
                         // ★1.1.22 N1(TICKET=cysr-1122-v0154-deliver · 부록 A A2 ①): 잡아 둔 본문이면 `OK` 대신 한 줄 `HELD …`(rc 0 그대로).
                         println!("{}", send_direct_result_line(&r, sid, &tag));
+                        if let Some(line) = overtook_line(&r, sid) {
+                            eprintln!("{line}");
+                        }
                         // ★TICKET=cysr-1118-seat ③(master#44ce6e4c = A + 보강): 잡아 둔 본문을 조용히 잃지 않게 stderr 로 알린다(rc 무변경 · 1.1.22 N1 부터 stdout 은 위 HELD 줄).
                         if let Some(w) = held_send_warning(&r, sid, cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s)).is_some()) {
                             eprintln!("{w}");
@@ -7107,6 +7116,9 @@ fn run(command: Command) -> i32 {
                             }
                             Err(e) => return Err(e),
                         };
+                        if let Some(line) = overtook_line(&r, sid) {
+                            eprintln!("{line}");
+                        }
                         if r["absorbed"].as_bool() == Some(true) {
                             report_return_absorbed(&r, &tag);
                             sid_absorbed = true;
@@ -63274,6 +63286,14 @@ mod b360_tests {
         let cleared = calls.iter().any(|(m, p)| m == "surface.send_text" && p["clear_first"] == true);
         assert_eq!((rc, cleared), (EXIT_WRITE_OUTCOME_UNKNOWN, false), "{error}");
         assert!(polled > 0, "the receipt poll did not run after the UNKNOWN verifier paste");
+    }
+
+    #[test]
+    fn overtook_line_speaks_only_when_the_daemon_counted() {
+        assert!(overtook_line(&json!({"overtook": 2}), 7).is_some_and(|l| l.contains("2통") && l.contains("surface:7")));
+        for r in [json!({"sent": true}), json!({"overtook": 0}), json!({"overtook": null})] {
+            assert_eq!(overtook_line(&r, 7), None, "{r}");
+        }
     }
 
     /// S63 fixture: `cys reinject --role worker --check --timeout 1` in-process; the ping paste gets UNKNOWN; `ack`:

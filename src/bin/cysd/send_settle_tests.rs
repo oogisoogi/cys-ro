@@ -2222,6 +2222,9 @@ mod b16_fix2;
 mod modal_read_1124;
 
 // ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 낮은 좌석에서 윗부분이 밀려난 창 — 2.1.357 실제 화면(같은 픽스처를 쓰는 자식 모듈).
+#[path = "order_note_1126_tests.rs"]
+mod order_note_1126;
+
 #[path = "modal_tail_1125_tests.rs"]
 mod modal_tail_1125;
 

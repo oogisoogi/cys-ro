@@ -285,6 +285,10 @@ pub struct QueueEntry {
     /// 1회면 족하고, 재시도 대상은 통지뿐이다.
     #[serde(default)]
     pub expired_event_sent: bool,
+    /// ★1.1.26 재료(TICKET=cysr-1126-order-1224): 이 항목이 기다리는 동안 같은 발신자(확인된 좌석)가 뒤에 보낸 글이 먼저 들어간 횟수.
+    /// 0 이 아니면 배달할 때 글 끝에 그 사실을 적는다(`governance::text_with_order_note`). 차례는 바꾸지 않는다.
+    #[serde(default)]
+    pub overtaken: u32,
 }
 
 /// ★(0.14.31 · WP-5 M) 큐 항목 TTL 기본(초) = 6h. env `CYS_QUEUE_TTL_SECS` 가 덮는다
@@ -316,6 +320,7 @@ pub fn queue_entry_row(surface_id: u64, role: &Option<String>, e: &QueueEntry) -
         "expired_notified": e.expired_notified,
         // ★(0.14.31 · 리뷰 R1) 이벤트 래치 — 재기동이 만료 이벤트를 다시 쏘지 않게 관통한다.
         "expired_event_sent": e.expired_event_sent,
+        "overtaken": e.overtaken,
     })
 }
 
@@ -357,6 +362,7 @@ pub fn queue_entry_from_row(it: &Value) -> QueueEntry {
             .get("expired_event_sent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        overtaken: it.get("overtaken").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
     }
 }
 
@@ -7949,6 +7955,7 @@ impl Daemon {
             revived_at: None,
             expired_notified: false,
             expired_event_sent: false,
+            overtaken: 0,
         }
     }
 
@@ -15164,6 +15171,7 @@ mod tests {
             revived_at: None,
             expired_notified: false,
             expired_event_sent: false,
+            overtaken: 0,
         }
     }
 
@@ -15376,6 +15384,7 @@ mod tests {
             revived_at: None,
             expired_notified: false,
             expired_event_sent: false,
+            overtaken: 0,
         }
     }
 
@@ -15415,6 +15424,7 @@ mod tests {
                     revived_at: None,
                     expired_notified: false,
                     expired_event_sent: false,
+                    overtaken: 0,
                 })
                 .collect()
         };

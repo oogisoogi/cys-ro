@@ -16,6 +16,7 @@ const NAME: &str = "com.cysjavis.cysd.plist";
 const USER: &[(&str, &str)] = &[("ProcessType", "Standard"), ("EnvironmentVariables.CYS_MAX_ACTIVE_WORKERS", "64")];
 /// 실제 launchctl 이 답하는 대로다(2026-12-23 실측): 못 읽는 파일·끊어진 링크로는 내리지 않으면서 끝 코드 0 · 실은 작업의 경로는 링크를 푼 것 · 없는 이름표 = 113.
 const SHIM: &str = r#"#!/bin/sh
+echo "$1" >> "$KEEP_BOX/launchctl.log"
 case "$1" in
   list) [ -e "$KEEP_BOX/loaded" ] || exit 113;;
   load) /usr/bin/readlink -f "$3" > "$KEEP_BOX/loaded"; /usr/bin/plutil -extract StandardOutPath raw -o "$KEEP_BOX/out" "$3";;
@@ -282,7 +283,7 @@ fn values_behind_a_symlink_survive() {
     assert_eq!(std::fs::read(&real).unwrap(), before);
 }
 
-// ── 넘겨받을 때 끝낼 대상이 맞는가(TICKET=cysr-1126-daemonstop-1224) ──
+// ── 멈출 대상이 맞는가 · 멈췄다는 말이 맞는가(TICKET=cysr-1126-daemonstop-1224) ──
 
 /// 소켓에서 듣는 진짜 프로세스. 답하면(`answers`) 자기 pid 를 말하고, 아니면 받자마자 끊는다. 종료 신호를 받으면 소켓을 지우고 끝난다.
 const LISTENER: &str = r#"use IO::Socket::UNIX; my ($at, $answers) = @ARGV; my $l = IO::Socket::UNIX->new(Local => $at, Listen => 16) or die;
@@ -362,6 +363,10 @@ impl Mac {
     fn drop_job(&self) {
         std::fs::remove_file(self.home.join("loaded")).unwrap();
     }
+
+    fn on(&self, sock: &Path, args: &[&str]) -> Output {
+        self.command(Path::new(CYS), args).env("CYS_SOCKET", sock).output().unwrap()
+    }
 }
 
 /// 답하지 않는 데몬을 넘겨받을 때 끝내는 것은 그 소켓을 쥔 데몬 하나다 — 같은 이름의 다른 데몬(부서)은 산다.
@@ -397,6 +402,48 @@ fn a_takeover_of_an_answering_daemon_still_works() {
     mac.start();
     assert_eq!(mac.read("kill.log"), format!("-TERM {}\n", old.pid()));
     assert!(old.ended() && mac.loaded());
+}
+
+/// 다른 자리의 소켓을 멈춰도 기본 데몬의 등록과 작업은 그대로다 — 폴더와 파일 이름이 기본 소켓과 같아도.
+#[test]
+fn stopping_an_isolated_daemon_leaves_the_registration_alone() {
+    let mac = Mac::with_user_values("isolated");
+    let sock = mac.home.join("other/cys/cys.sock");
+    let mut isolated = mac.listen(&sock, None, true);
+    let (before, asked) = (std::fs::read(&mac.plist).unwrap(), mac.read("launchctl.log"));
+    let o = mac.on(&sock, &["rotate", "--stop-only", "--skip-drain"]);
+    assert!(o.status.success() && isolated.ended(), "격리 데몬이 안 멈췄다: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(mac.loaded(), "기본 데몬의 작업을 내렸다");
+    assert_eq!(std::fs::read(&mac.plist).ok(), Some(before), "기본 데몬의 등록 파일을 건드렸다");
+    assert_eq!(mac.read("launchctl.log"), asked, "launchd 에게 말을 걸었다");
+}
+
+/// 부서 좌석이나 따로 둔 소켓에서 부른 해제는 아무것도 멈추지 않는다 — 본부 데몬의 등록과 작업이 그대로다.
+#[test]
+fn an_uninstall_typed_in_another_seat_touches_nothing() {
+    for (tag, at) in [("dept", ".local/state/cys-dept-2/cys.sock"), ("own", "other/cys/cys.sock")] {
+        let mac = Mac::with_user_values(&format!("un-{tag}"));
+        let sock = mac.home.join(at);
+        let mut other = mac.listen(&sock, None, true);
+        let (before, asked) = (std::fs::read(&mac.plist).unwrap(), mac.read("launchctl.log"));
+        let o = mac.on(&sock, &["daemon", "uninstall"]);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains("본부 화면"), "{tag}: {said}");
+        assert!(other.alive() && mac.loaded(), "{tag}: 멈췄다");
+        assert_eq!((std::fs::read(&mac.plist).unwrap(), mac.read("launchctl.log")), (before, asked), "{tag}");
+    }
+}
+
+/// 대조: 좌석 안에서는 `CYS_SOCKET` 이 늘 기본 소켓을 가리킨다. 링크를 거친 이름이어도 멈추기는 전과 같다.
+#[test]
+fn the_default_socket_by_name_still_updates() {
+    let mac = Mac::with_user_values("byname");
+    let sock = PathBuf::from("/tmp").join(mac.default_sock().strip_prefix("/private/tmp").unwrap());
+    let mut old = mac.listen(&mac.default_sock(), None, true);
+    let o = mac.on(&sock, &["rotate", "--stop-only", "--skip-drain"]);
+    assert!(o.status.success() && old.ended() && !mac.loaded() && !mac.plist.exists(), "{}", String::from_utf8_lossy(&o.stderr));
+    mac.start();
+    mac.expect("업데이트 1회 뒤", USER);
 }
 
 // ── 대조군: 지금도 초록이고 고친 뒤에도 초록이어야 한다 ──

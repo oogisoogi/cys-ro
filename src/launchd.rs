@@ -32,6 +32,13 @@ pub fn plist_path() -> PathBuf {
         .join(format!("{LAUNCHD_LABEL}.plist"))
 }
 
+/// 이 소켓의 데몬이 등록 파일로 뜨는 그 데몬인가 — 등록된 데몬은 소켓 환경값 없이 떠서([`SOCKET_ENV`]) 늘 기본 자리에 선다.
+/// 경로의 모양([`crate::lane::socket_is_base`])으로 보면 안 된다: 격리 데몬 `<다른 자리>/cys/cys.sock` 을 멈추다 기본 데몬의 등록을 풀었다
+/// (codex 1.1.25 1R ①).
+pub fn serves(socket: &Path) -> bool {
+    in_real_dir(socket) == in_real_dir(&crate::default_socket_path())
+}
+
 /// 데몬 로그 경로(소켓 디렉터리 옆 cysd.log).
 pub fn log_path() -> PathBuf {
     crate::socket_path()

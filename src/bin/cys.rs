@@ -25517,6 +25517,14 @@ fn txn_participate(owner: &str, arg: Option<&str>) -> Result<Option<cys::update:
     }
 }
 
+/// 지금 향한 소켓의 데몬을 OS 의 상시 가동 등록(launchd · 작업 스케줄러)이 띄우는가 — 그럴 때만 등록을 풀거나 다시 건다.
+fn os_registration_serves_this_socket() -> bool {
+    #[cfg(target_os = "macos")]
+    return cys::launchd::serves(&cys::socket_path());
+    #[cfg(not(target_os = "macos"))]
+    cys::lane::socket_is_base(&cys::socket_path().to_string_lossy())
+}
+
 /// `rotate --stop-only`(§3 S7): ① 저장 검증(건너뛰기 가능) → ② 데몬만 내린다(OS 상시 가동 등록 해제 = launchd·작업 스케줄러가 옛
 /// 데몬을 되살리지 않게) — 새 데몬 기동·팩 반영·복원 0. 기동은 S10 의 새 바이너리 `rotate --skip-drain --txn` 이 한다.
 fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
@@ -25543,7 +25551,7 @@ fn rotate_stop_only(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
             return ROTATE_RC_DRAIN_PARTIAL;
         }
     }
-    let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
+    let base = os_registration_serves_this_socket();
     // ★1.1.25(TICKET=cysr-1125-launchd-keep-1223): 맥은 지우기 앞에 등록 파일의 사본을 뜬다 — 그냥 지우면 사용자가 넣은 등급·환경값이
     //   업데이트마다 사라졌다. 작업이 안 내려갔으면 멈춘 것이 아니다(launchd 가 되살린다 · cysr-1125-daemon-stop-1223).
     #[cfg(target_os = "macos")]
@@ -25904,7 +25912,7 @@ fn win_old_still_up(
 const WIN_OLD_UP_TRIES: usize = 3;
 
 fn run_rotate(timeout: u64, skip_drain: bool, skip_depts: bool) -> i32 {
-    let base = cys::lane::socket_is_base(&cys::socket_path().to_string_lossy());
+    let base = os_registration_serves_this_socket();
     #[cfg(windows)]
     if base && skip_drain {
         if let Some((token, _)) = TXN_CHILD.get() {

@@ -8027,6 +8027,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if let Some(reply) = lease_gate(daemon, &params, &id, "surface.create") {
                 return reply;
             }
+            // TICKET=cysr1129-left23-1230(M5) — 복원은 묘비 역할을 시작할 때 건너뛴다. 그래도 여기서 묘비가 보이면 복원하는 사이 사람이 닫은 것이다 →
+            //   만들지 않는다(만들면 아래에서 묘비까지 지워져 닫은 뜻이 두 번 사라진다). 이 검사와 좌석 등록 사이(좌석 하나를 만드는 동안)에 닫은 것은 못 막는다. 사람이 직접 띄우는 길은 이 칸을 싣지 않아 전과 같다.
+            if params["restoring"].as_bool() == Some(true) {
+                if let Some(role) = param_str(&params, "role").filter(|r| daemon.tombstones.lock().unwrap().contains(r)) {
+                    return Reply::Single(err_response(&id, "role_tombstoned", &format!("{role}: 사람이 닫은 역할이라 복원하지 않는다")));
+                }
+            }
             let rows = match param_dim(&params, "rows", DEFAULT_ROWS, MAX_ROWS) {
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "invalid_params", &e)),
@@ -28756,6 +28763,23 @@ mod tests {
         let saved = crate::governance::load_saved_topology(&next).0;
         let row = saved.as_array().unwrap().iter().find(|e| e["role"] == json!("worker")).cloned().unwrap_or(Value::Null);
         assert_eq!(row["session_id"], json!(R3_A), "새 좌석 하나 때문에 되살리던 좌석의 대화가 사라졌다");
+    }
+
+    /// TICKET=cysr1129-left23-1230(M5) — 복원하는 사이 사람이 닫은 역할은 복원이 다시 만들지 못하고 묘비도 남는다. 사람이 직접 띄우면 전처럼 뜨고 묘비가 지워진다.
+    #[test]
+    fn a_restore_cannot_remake_a_role_the_person_closed() {
+        use crate::governance::{close_surface, CloseCause};
+        let (d, sid, _) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+        close_surface(&d, sid, CloseCause::OwnerClose).unwrap();
+        let closed = || d.tombstones.lock().unwrap().contains("cso");
+        let make = |restoring: Value| create_rpc(&d, json!({"cmd": "sleep 30", "role": "cso", "restoring": restoring}));
+        let seats = || d.surfaces.lock().unwrap().len();
+        let before = seats();
+        let r = make(json!(true));
+        assert_eq!((&r["error"]["code"], closed(), seats()), (&json!("role_tombstoned"), true, before), "{r}");
+        let r = make(json!(false));
+        assert!(r["error"].is_null() && !closed(), "사람이 직접 띄우는 길이 막혔다: {r}");
+        assert!(make(json!(true))["error"]["code"] != json!("role_tombstoned"), "묘비가 없으면 복원은 전과 같다");
     }
 
     /// 계정 폴더의 겹이름(링크)은 같은 계정이고, projects 만 링크로 함께 쓰는 두 계정은 다른 계정이다.

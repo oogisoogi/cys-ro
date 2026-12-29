@@ -22861,6 +22861,11 @@ fn run_launch_agent_resume_saved(role: &str, agent: &str, cwd: Option<String>) -
     }
 }
 
+/// 이 역할을 사람이 닫았는가(순수 · 묘비). 복원은 시작할 때 묘비 역할을 건너뛰므로, 그 뒤에 보이는 묘비는 복원 도중에 닫힌 것이다(TICKET=cysr1129-left23-1230).
+fn role_closed_by_person(topo: &Value, role: &str) -> bool {
+    topo["tombstones"].as_array().is_some_and(|a| a.iter().any(|r| r.as_str() == Some(role)))
+}
+
 /// ★v115r5-t1 T1①: 이 역할이 지금 **실제로 앉은 좌석**(occupied)에 있는가(순수).
 /// `run_restore` 는 시작 때 한 번 찍은 live 로 판단하는데, 복원 경로는 설계상 겹친다(콜드부트
 /// phoenix · 사이드카 · 편성). 그 사이 다른 경로가 역할을 세우면 이 경로의 기동은 claim_denied
@@ -23075,7 +23080,9 @@ fn run_launch_agent_opts(
                    // 강제가 아니다. agent 가 붙은 정당한 보유자는 종전대로 claim_denied 로 보호된다.
                    "takeover_empty_seat": true,
                    // (W1) restore 원값 전달(부재=신규는 데몬이 자기 env로 결정론 해소·기록).
-                   "claude_config_dir": config_dir_override}),
+                   "claude_config_dir": config_dir_override,
+                   // 복원이 만드는 좌석이다 — 그사이 사람이 닫은 역할이면 데몬이 거절한다(TICKET=cysr1129-left23-1230 · 옛 데몬은 지나친다).
+                   "restoring": restore}),
         )?;
         let sid = r["surface_id"].as_u64().ok_or("create returned no id")?;
         created = Some(sid);
@@ -29521,6 +29528,10 @@ fn restore_launch_would_rename(role: &str, held_by_empty_seat: bool) -> bool {
 
 /// ★2판 ⑪(codex 1R): `run_restore` 의 기동 두 갈래 — 운영 = [`ProdRestoreLauncher`](종전 호출 그대로) ·
 /// 시험 = mock 데몬(topology) 위에서 **실제 루프**가 넘기는 인자(resume·sess·cfg)와 판정 뒤 처리를 잰다.
+fn restore_closed_line(role: &str) -> String {
+    format!("· {role}: 복원하는 사이 사람이 창을 닫음 — 부활 안 함")
+}
+
 trait RestoreLauncher {
     fn windows_shell(&self) -> bool { cfg!(windows) }
     /// in-seat 재연결. 바깥 Err = 좌석에 0바이트(agent spec 해석 실패 · 입력줄 선정리 거부 — 건너뜀 · fresh 폴백 0) · 안 = `boot_agent_on_surface` 판정.
@@ -29960,6 +29971,11 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                         println!("· {role}: 좌석 내 재연결 실패({e}) — fresh 기동으로 폴백");
                     }
                 }
+                // 그 창을 사람이 닫아서 실패했으면 새로 띄우지 않는다. 이 뒤에 닫힌 것은 데몬이 거절한다(아래 `restoring`).
+                if request("system.topology", json!({})).is_ok_and(|t| role_closed_by_person(&t, role)) {
+                    println!("{}", restore_closed_line(role));
+                    continue; // 임대·표식은 가드가 되돌린다 · 실패로 세지 않는다
+                }
             }
             // ★D-mac-2: 「worker」 슬롯을 빈 좌석이 쥔 채(in-seat 실패·불가) 새 좌석을 만들면 데몬이 빈 번호
             //   (worker-N)로 **이름을 바꿔** 띄운다(dedup_worker_role) — 남의 역할 이름으로 이 cwd·세션의 좌석이
@@ -30057,6 +30073,8 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                     "· {role}: 재기동 — a write's outcome is unknown (it may still land) — pane kept, nothing re-sent, no \
                      marker: check the seat first; only if the directive did not land, `cys reinject --role {role} --check`"
                 );
+            } else if made.is_none() && request("system.topology", json!({})).is_ok_and(|t| role_closed_by_person(&t, role)) {
+                println!("{}", restore_closed_line(role)); // 데몬이 `role_tombstoned` 로 거절했다
             } else if request("system.topology", json!({}))
                 .is_ok_and(|t| role_held_by_live_seat(&t, role))
             {
@@ -38740,6 +38758,10 @@ mod tests {
         cwds: Vec<Option<String>>,
         fail_role: Option<&'static str>,
         fail_after_launch: bool,
+        /// 이 역할의 in-seat 도중 사람이 그 창을 닫는다(가짜 데몬이 그때부터 묘비를 준다).
+        closed_during: Option<&'static str>,
+        /// 다시 띄우기가 기동 글 앞에서 실패한다(창은 그대로).
+        broken_seat: bool,
     }
     #[cfg(unix)]
     impl RestoreLauncher for RestoreOrderRec {
@@ -38747,6 +38769,13 @@ mod tests {
                    cwd: Option<&str>, _cfg: Option<&str>) -> Result<Result<BootVerdict, String>, String> {
             self.cwds.push(cwd.map(String::from));
             self.calls.push((role.into(), "in-seat", resume));
+            if self.closed_during == Some(role) {
+                let _ = request("__close", json!({"role": role}));
+                return Ok(Err(format!("not_found: surface {sid} not found")));
+            }
+            if self.broken_seat {
+                return Ok(Err("timed out".into()));
+            }
             if self.fail_after_launch {
                 lease_note_launch(sid, resume);
                 return Ok(Err("set_meta failed".into()));
@@ -38804,7 +38833,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("restore-claims")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let socket = dir.join("s.sock");
-        let topo = json!({"saved": saved, "tombstones": tombstones, "live": live});
+        let mut topo = json!({"saved": saved, "tombstones": tombstones, "live": live});
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("가짜 소켓 bind");
         let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -38816,6 +38845,11 @@ mod tests {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
                 let result = match req["method"].as_str().unwrap_or("") {
                     "__stop" => break,
+                    "__close" => {
+                        topo["tombstones"].as_array_mut().unwrap().push(req["params"]["role"].clone());
+                        topo["live"].as_array_mut().unwrap().retain(|e| e["role"] != req["params"]["role"]);
+                        json!({})
+                    }
                     "system.topology" => topo.clone(),
                     "system.identify" => json!({"daemon_pid": 77, "started_at": 1.5}),
                     "system.resolve_role" => json!({"surface_id": 99}),
@@ -38836,6 +38870,23 @@ mod tests {
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::remove_var("CYS_ACCOUNT_DIR");
         rig
+    }
+
+    /// TICKET=cysr1129-left23-1230(M5) — 좌석 안에서 다시 띄우는 도중 사람이 그 창을 닫으면 새 좌석을 만들지 않고, 나머지 역할은 이어 간다.
+    /// 대조: 닫지 않았는데 다시 띄우기만 실패했으면 전처럼 새 좌석으로 넘어간다.
+    #[cfg(unix)]
+    #[test]
+    fn a_seat_closed_during_the_restore_is_not_made_again() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |closed: Option<&'static str>, broken: bool| {
+            let live = json!([{"role": "cso", "seat": "empty", "surface_id": 4, "env_injected": true}]);
+            let _rig = restore_run_rig(b2_tmp("rcl"), vec![order_entry("cso", "s-c"), order_entry("worker-2", "s-w")], live, json!([]), false);
+            let mut rec = RestoreOrderRec { closed_during: closed, broken_seat: broken, ..Default::default() };
+            let rc = run_restore_with(None, false, false, &mut rec);
+            (rc, rec.calls.iter().map(|c| format!("{} {}", c.0, c.1)).collect::<Vec<_>>())
+        };
+        assert_eq!(run(Some("cso"), false), (0, vec!["cso in-seat".to_string(), "worker-2 fresh".into()]), "사람이 닫은 자리를 새로 띄웠다");
+        assert_eq!(run(None, true).1, ["cso in-seat", "cso fresh", "worker-2 fresh"]);
     }
 
     #[test]

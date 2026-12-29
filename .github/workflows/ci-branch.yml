@@ -203,6 +203,9 @@ jobs:
                   '"$RUNNER_TEMP/pw/bin/python" ui/e2e/chatdrop_gate.py':
                       "대화 입력칸 파일 끌어 놓기 게이트(S11 TC3) — 지워지면 끌어 놓기 판정(입력칸 · 보기 칸 제외) 회귀가 안 잡힌다.",
                   # ★TICKET=cysr-1120-integ2(1.1.20 #30): S6 마크다운 게이트 배선(토큰 = 실행 줄에만 · 위 MAJOR-1 교훈).
+                  # ★TICKET=ux-cards-1230: 작업 칸 「맨 아래로」 게이트(토큰 = 실행 줄에만 · 위 MAJOR-1 교훈).
+                  'TERMJUMP_SHOTS="$RUNNER_TEMP/termjump-shots" "$RUNNER_TEMP/pw/bin/python" ui/e2e/termjump_gate.py':
+                      "작업 칸 「맨 아래로」 단추 게이트(한 화면 넘게 위일 때만 · 쏟아지는 출력에 깜빡임 0 · 글쇠 초점 안 뺏음 · 좁은 칸) — 지워지면 단추가 입력 줄을 가리거나 초점을 뺏는 회귀가 어느 레인에서도 안 잡힌다.",
                   'MD_SHOTS="$RUNNER_TEMP/md-gate-shots" "$RUNNER_TEMP/pw/bin/python" ui/e2e/md_gate.py':
                       "대화 화면 마크다운 게이트(S6 V1 · 믿지 못할 답 20종의 HTML 주입 0 · 글자 손실 0 · 18px · 가로 넘침 0) — 지워지면 마크다운 그리기 안전·글자 회귀가 어느 레인에서도 안 잡힌다.",
                   "cargo test --bin cysd":
@@ -2479,5 +2482,7 @@ jobs:
           "$RUNNER_TEMP/pw/bin/python" ui/e2e/chatdrop_gate.py
           # ★TICKET=cysr-1120-integ2(1.1.20 #30): 대화 화면 마크다운(S6 V1) — 같은 번들·같은 venv · 그림은 러너 임시 폴더로.
           MD_SHOTS="$RUNNER_TEMP/md-gate-shots" "$RUNNER_TEMP/pw/bin/python" ui/e2e/md_gate.py
+          # ★TICKET=ux-cards-1230: 작업 칸 「맨 아래로」 — 같은 번들·같은 venv · 그림은 러너 임시 폴더로.
+          TERMJUMP_SHOTS="$RUNNER_TEMP/termjump-shots" "$RUNNER_TEMP/pw/bin/python" ui/e2e/termjump_gate.py
           # ★TICKET=cysr-1125-small3-1223(1.1.25): 대화 화면 전체 게이트 — 그동안 손으로만 돌려 낡은 기대값과 늘어난 조회가 판이 나간 뒤에야 보였다. 같은 번들·같은 venv.
           "$RUNNER_TEMP/pw/bin/python" ui/e2e/chat_gate.py

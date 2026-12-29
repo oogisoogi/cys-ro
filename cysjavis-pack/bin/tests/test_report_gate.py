@@ -842,6 +842,418 @@ class C69GateLedgerDeptPack(unittest.TestCase):
                 self.assertEqual(res["status"], "WARN", res)
 
 
+class SchedRunner(FakeRunner):
+    """예약 결과 원장(schedule.status)을 돌려주는 대역 — 꼴 = schedule.rs JobResultLedger::to_json."""
+    def __init__(self, **kw):
+        super().__init__(rep=report(), **kw)
+        self.jobs, self.results, self.sched_ok, self.sched_err, self.partial = ["weekly-report"], {}, True, None, None
+
+    def schedule_status(self):
+        if not self.sched_ok:
+            return False, None, self.sched_err
+        return True, {"jobs": [{"id": j} for j in self.jobs], "job_results": self.results}, self.partial
+
+    def set(self, fails, kind=None, at=0, ok_at=None, detail="command 비정상 종료(Some(3)): boom", job="weekly-report"):
+        self.results[job] = {"last_result": kind or ("error" if fails else "ok"), "last_result_at": at, "last_ok_at": ok_at,
+                             "last_detail": detail, "consecutive_non_ok": fails, "consecutive_failures": fails}
+
+    def told(self):
+        return [(to, reason) for to, task, reason, _i, _s in self.enqueues if task.startswith("schedule-fail")]
+
+
+class ScheduleFailureNotice(unittest.TestCase):
+    """(TICKET=ux-cards-1230 · 카드 3) 예약 일이 세 번 이어 실패 → 마스터 1줄 · 다시 성공 → 1줄 · 못 읽음 = 「확인 못 함」 기록."""
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.addCleanup(self._t.cleanup)
+        self.t, self.r, self.clk = self._t.name, SchedRunner(), Clock(1_000_000.0)
+
+    def tick(self):
+        self.clk.epoch += 300
+        self.assertEqual(gate(self.t, self.r, self.clk).run(), 0)
+        return ledger_entries(self.t)[-1]
+
+    def test_third_failure_tells_master_once_then_recovery_once(self):
+        for n in (1, 2):
+            self.r.set(n, at=n)
+            self.tick()
+        self.assertEqual(self.r.told(), [], "세 번 전에는 말하지 않는다")
+        for n in (3, 4, 9, 400):
+            self.r.set(n, at=n)
+            self.tick()
+        told = self.r.told()
+        self.assertEqual(len(told), 1, told)
+        self.assertEqual(told[0][0], "master")
+        for word in ("weekly-report", "세 번 이어 실패", "오류 코드 3", "boom"):
+            self.assertIn(word, told[0][1])
+        self.assertNotIn("\n", told[0][1])
+        self.assertIn("master", self.r.drains)
+        self.r.set(0, at=401, ok_at=401)
+        self.tick()
+        self.tick()
+        told = self.r.told()
+        self.assertEqual(len(told), 2, told)
+        self.assertIn("다시 잘 돌았어요", told[1][1])
+
+    def test_already_long_failing_on_first_look_says_real_count(self):
+        self.r.set(12, at=5)
+        self.tick()
+        self.assertIn("12번 이어 실패", self.r.told()[0][1])
+
+    def test_new_streak_after_unseen_success_is_a_new_line(self):
+        """점검 사이(5분)에 성공했다가 다시 세 번 실패 = 새 연속 실패."""
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.set(3, at=20, ok_at=15)
+        self.tick()
+        self.assertEqual(len(self.r.told()), 2)
+        self.assertNotIn("다시 잘", self.r.told()[1][1])
+
+    def test_skip_is_not_recovery_and_not_a_new_streak(self):
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.set(0, kind="skipped", at=11)
+        self.tick()
+        self.r.set(3, at=14)
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1, "성공 없이 건너뜀만 끼면 같은 연속 실패다")
+
+    def test_daemon_restart_neither_repeats_nor_claims_recovery(self):
+        """원장은 데몬 메모리 — 다시 뜨면 비고 0부터 센다."""
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.results = {}
+        self.tick()
+        self.r.set(3, at=50)
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+        self.r.set(0, at=60, ok_at=60)
+        self.tick()
+        self.assertEqual(len(self.r.told()), 2)
+
+    def test_undelivered_line_is_retried_until_delivered(self):
+        self.r.drain_delivered = 0
+        self.r.set(3, at=10)
+        self.assertIn("schedule_watch:배달 대기 1", self.tick()["reasons"])
+        self.r.drain_delivered = 1
+        self.tick()
+        n = len(self.r.told())
+        self.assertEqual(n, 2, "같은 멱등키로 한 번 더 — 큐가 하나로 접는다")
+        self.assertEqual(len({i for _a, t, _b, i, _s in self.r.enqueues if t.startswith("schedule-fail")}), 1)
+        self.tick()
+        self.assertEqual(len(self.r.told()), n)
+
+    def test_undelivered_line_survives_a_skip(self):
+        """안 닿은 채 건너뜀으로 셈이 0 이 돼도, 닿을 때까지 처음 그 글을 다시 보낸다."""
+        self.r.drain_delivered = 0
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.set(0, kind="skipped", at=11)
+        self.r.drain_delivered = 1
+        self.tick()
+        told = self.r.told()
+        self.assertEqual((len(told), told[0]), (2, told[1]))
+
+    def test_told_is_on_disk_before_the_rest_of_the_run(self):
+        """닿은 직후 게이트가 죽어도 다음 회차에 같은 줄이 다시 가지 않는다."""
+        self.r.set(3, at=10)
+        g = gate(self.t, self.r, self.clk)
+        g._write_measurement = lambda _r: (_ for _ in ()).throw(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            g.run()
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_empty_or_partial_list_is_not_a_removal(self):
+        """데몬이 schedule.json 을 못 읽으면 jobs 만 비고 결과는 남는다 · 윈도우는 일부 줄만 못 읽는다 — 둘 다 삭제가 아니다."""
+        self.r.set(3, at=10)
+        self.tick()
+        jobs, res = self.r.jobs, self.r.results
+        self.r.jobs = []
+        self.assertTrue([x for x in self.tick()["reasons"] if x.startswith("schedule_watch:확인 못 함")])
+        self.r.jobs, self.r.results, self.r.partial = ["다른 일"], {}, "못 읽은 줄 1"
+        self.tick()
+        self.r.jobs, self.r.results, self.r.partial = jobs, res, None
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_many_failures_are_spread_over_runs(self):
+        self.r.jobs = ["j%d" % i for i in range(12)]
+        for j in self.r.jobs:
+            self.r.set(3, at=10, job=j)
+        seen = []
+        for _ in range(4):
+            self.tick()
+            seen.append(len(self.r.told()))
+        self.assertEqual(seen, [5, 10, 12, 12])
+
+    def test_collect_comes_first(self):
+        order = []
+        self.r.collect_report = lambda: (order.append("collect"), (True, report(), None))[1]
+        old = self.r.schedule_status
+        self.r.schedule_status = lambda: (order.append("schedule"), old())[1]
+        self.tick()
+        self.assertEqual(order, ["collect", "schedule"], "예약 점검이 본 관측을 늦추지 않는다")
+
+    @unittest.skipIf(os.name == "nt", "sh 대역")
+    def test_real_wakeup_queue_carries_the_line(self):
+        """진짜 javis_wakeup 큐 + 가짜 cys — 마스터에게 나가는 글 한 줄 · 두 번째 회차 0."""
+        stub, calls = os.path.join(self.t, "cys"), os.path.join(self.t, "calls")
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\n[ "$1" = send ] && printf "%%s\\n" "$*" >> "%s"\nexit 0\n' % calls)
+        os.chmod(stub, 0o755)
+        keep = {k: os.environ.get(k) for k in ("CYS_BIN", "PATH", "CYS_PACK_DIR", "CYS_NO_AUTOSTART")}
+        os.environ.update(CYS_BIN=stub, PATH=self.t + os.pathsep + os.environ.get("PATH", ""), CYS_PACK_DIR=self.t, CYS_NO_AUTOSTART="1")
+        try:
+            run = G.Runner(BIN, self.t)
+            self.r.enqueue, self.r.drain = run.enqueue, run.drain
+            self.r.set(3, at=10)
+            self.tick()
+            self.tick()
+        finally:
+            for k, v in keep.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        with open(calls, encoding="utf-8") as f:
+            sent = f.read()
+        self.assertEqual(sent.count("세 번 이어 실패"), 1, sent)
+        self.assertIn("--to master", sent)
+
+    def test_removed_job_is_forgotten(self):
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.jobs, self.r.results = ["다른 일"], {}
+        self.tick()
+        with open(os.path.join(self.t, "counters.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f).get("schedule_fail"), {})
+
+    def test_two_jobs_two_lines_even_with_korean_ids(self):
+        self.r.jobs = ["주보", "헌금"]
+        for j in self.r.jobs:
+            self.r.set(3, at=10, job=j)
+        self.tick()
+        self.assertEqual(len(self.r.told()), 2)
+        self.assertEqual(len({t for _a, t, *_ in self.r.enqueues}), 2, "대기 칸 이름이 겹치면 한 줄이 사라진다")
+
+    def test_unreadable_ledger_is_recorded_not_silent(self):
+        for ok, err, results in ((False, "소켓 없음", {}), (True, None, None)):
+            self.r.sched_ok, self.r.sched_err, self.r.results = ok, err, results
+            e = self.tick()
+            self.assertTrue([x for x in e["reasons"] if x.startswith("schedule_watch:확인 못 함")], e)
+        self.assertEqual(self.r.told(), [])
+
+    def test_unreadable_does_not_lose_the_streak(self):
+        self.r.set(3, at=10)
+        self.tick()
+        self.r.sched_ok = False
+        self.tick()
+        self.r.sched_ok = True
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_shadow_sends_nothing_and_remembers_nothing(self):
+        self.r.set(3, at=10)
+        gate(self.t, self.r, self.clk).run(shadow=True)
+        self.assertEqual(self.r.told(), [])
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def test_secrets_and_url_keys_never_leave(self):
+        fake = "Zq9" + "x7Kd2" * 5                       # 진짜 값 아님 — 길이만 맞춘 가짜
+        for detail in ("GET /download?sig=%s 403" % fake[:7], "sig=%s 거절" % fake[:7], "curl: (22) https://api.example.com/v1?key=%s&x=1 404" % fake,
+                       "https://user:%s@example.com/a 거절" % fake,
+                       "POST https://hooks.example.com/services/T0/B0/%s 500" % fake,
+                       "token=%s 만료" % fake,
+                       "Authorization: Bearer %s" % fake,
+                       "apiKey: %s" % fake):
+            line = G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + detail)
+            self.assertNoPiece(fake, line)
+        # 데몬이 앞을 잘라 반 토막 난 열쇠(이름이 떨어져 나가 가리개가 못 알아봄) · 뒤가 잘린 것
+        for head in (fake, "ssword: hunterpass", "earer " + fake, "n: Basic " + fake, "Bearer " + fake[:16]):
+            cut = "command 비정상 종료(Some(1)): " + head + " 하나 둘 셋 뒤의 글 " + "가" * 300
+            line = G.schedule_fail_line("j", 3, "error", cut[:G.SCHED_DETAIL_MAX])
+            self.assertNoPiece(fake, line)
+            self.assertNotIn("hunterpass", line)
+            self.assertIn("뒤의 글", line)
+
+    def test_only_plain_words_survive(self):
+        """막을 꼴을 고르지 않고 남길 꼴을 고른다 — codex 1·2차가 낸 문자열과 그 이웃(모두 가짜)."""
+        for s, bad in (("POST https://hooks.example.test/sk-AbCdEfGh/WhisperingWillow 403", "Whisper"), ("GET /download/WhisperingWillow 403", "Whisper"),
+                       ("> Authorization: Basic dXNlcjpwYXNz", "dXNl"), ("x-key: AbCdEfGhIjKl", "AbCd"), ("id 550e8400-e29b-41d4 끝", "550e"),
+                       ("user@example.com 거절", "user@"), ("(dXNlcjpwYXNz)", "dXNl"), ("번호 123456789", "12345"),
+                       ("…/archive/Maviko123?Qazomi987", "Mavi"), ("…maviko:Zuvaki123", "Zuva")):
+            self.assertNotIn(bad, G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + s), s)
+        name = G.schedule_ok_line("/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz")
+        self.assertNotIn("AbCd", name)
+        self.assertNotIn("1234", name)
+        for keep in ("weekly-report", "주보 알림", "owner-progress-gate-5min", "scan-dispatch-0800-arm", "phoenix-snapshot-6h", "backup2"):
+            self.assertIn("「%s」" % keep, G.schedule_ok_line(keep))
+        self.assertIn("backup-…", G.schedule_ok_line("backup-20261230"))
+        for keep in ("ModuleNotFoundError: No module named 'yaml'", "Permission denied", "role 'worker' absent", "연결이 끊겼습니다 (22) 404"):
+            self.assertIn(keep, G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + keep))
+
+    def test_recovery_goes_before_new_failures(self):
+        """한 회차 상한에 걸려도 풀림이 먼저 — 안 닿은 옛 실패 줄이 풀린 뒤에 나가지 않게."""
+        self.r.jobs = ["a", "b", "c", "d", "e", "z"]
+        self.r.drain_delivered = 0
+        self.r.set(3, at=10, job="z")
+        self.tick()
+        self.r.drain_delivered = 1
+        for j in self.r.jobs[:5]:
+            self.r.set(3, at=20, job=j)
+        self.r.set(0, at=21, ok_at=21, job="z")
+        self.tick()
+        self.assertIn("「z」 — 이어 실패하다가", self.r.told()[1][1])
+
+    def test_broken_memory_is_dropped(self):
+        """기억이 깨졌으면 버리고 처음 본 것처럼 — 다른 일의 알림까지 막지 않는다."""
+        for bad in (["bad"], {"weekly-report": {"at": "bad", "told": False, "line": "x"}}, {"weekly-report": {"at": 1, "told": False}}):
+            _out, new = G.schedule_fail_plan(bad, {"jobs": [{"id": "weekly-report"}], "job_results": {
+                "weekly-report": {"last_result": "error", "last_result_at": 9, "last_ok_at": 5, "last_detail": "boom", "consecutive_failures": 3}}})
+            self.assertEqual((len(_out), new["weekly-report"]["at"]), (1, 9), bad)
+
+    def test_stuck_queue_stops_at_the_first_refusal(self):
+        self.r.jobs = ["a", "b", "c"]
+        for j in self.r.jobs:
+            self.r.set(3, at=10, job=j)
+        self.r.enqueue_rc = 1
+        self.tick()
+        self.assertEqual((len(self.r.told()), self.r.drains), (1, []), "막힌 큐를 줄마다 기다리지 않는다")
+
+    def test_empty_list_without_results_keeps_memory(self):
+        """윈도우 = 데몬이 목록을 못 읽으면 결과까지 비어 보인다."""
+        self.r.set(3, at=10)
+        self.tick()
+        jobs, res = self.r.jobs, self.r.results
+        self.r.jobs, self.r.results = [], {}
+        self.tick()
+        self.r.jobs, self.r.results = jobs, res
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
+    def assertNoPiece(self, secret, line, n=6):
+        hit = [secret[i:i + n] for i in range(len(secret) - n + 1) if secret[i:i + n] in line]
+        self.assertEqual(hit, [], line)
+
+    def test_job_name_is_cleaned_and_never_reaches_the_ledger(self):
+        fake = "Zq9x7Kd2"
+        names = ["https://hooks.example.com/services/T1/B2/" + fake, "cb?sig=" + fake, "gate_signal=state_unwritable"]
+        self.r.jobs = names
+        for i, n in enumerate(names):
+            self.r.set(3, at=10, job=n)
+        reasons = " ".join(self.tick()["reasons"])
+        self.assertNoPiece(fake, " ".join(b for _t, b in self.r.told()) + reasons)
+        self.assertNotIn("gate_signal", reasons, "대장 사유는 stdout 요약에도 실린다 — 데몬이 신호로 읽는다")
+        old, G._scrub = G._scrub, None
+        try:
+            self.assertNoPiece(fake, G.schedule_ok_line(names[0]) + G.schedule_ok_line("token " + fake))
+        finally:
+            G._scrub = old
+
+    def test_scrubber_missing_means_no_raw_error(self):
+        old, G._scrub = G._scrub, None
+        try:
+            line = G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): secret boom")
+        finally:
+            G._scrub = old
+        self.assertNotIn("boom", line)
+        self.assertIn("오류 글은", line)
+
+    def test_words_for_beginners(self):
+        line = G.schedule_fail_line("j", 3, "timeout", "command timed out (600s)")
+        self.assertIn("정해진 시간 안에 끝나지 않았어요", line)
+        self.assertNotIn("timed out", line)
+        self.assertIn("남긴 글 없음", G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(2)): "))
+        self.assertLess(len(G.schedule_fail_line("j" * 300, 3, "error", "가" * 200)), 300, "digest 한 줄 상한 안")
+
+    def test_internal_error_does_not_break_the_gate(self):
+        self.r.results = {"weekly-report": "깨진 값"}
+        e = self.tick()
+        self.assertEqual(e["verdict"], "BASELINE")
+        self.r.jobs = 7
+        self.assertTrue([x for x in self.tick()["reasons"] if x.startswith("schedule_watch:확인 못 함")])
+
+
+@unittest.skipIf(G.DEADMAN_STRUCTURALLY_NA, "unix 소켓 없음(윈도우) — 글 읽기 갈래는 ScheduleListFallback")
+class ScheduleStatusSocket(unittest.TestCase):
+    """실제 Runner 의 소켓 1왕복(가짜 데몬) — 진짜 데몬에 닿지 않게 CYS_SOCKET 을 임시 소켓으로 돌린다."""
+
+    def ask(self, reply):
+        import socket
+        import threading
+        with tempfile.TemporaryDirectory(dir="/tmp") as t:      # 짧은 자리 — unix 소켓 길이 상한
+            path, seen, old = os.path.join(t, "s"), [], os.environ.get("CYS_SOCKET")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(1)
+
+            def serve():
+                c, _ = srv.accept()
+                with c:
+                    seen.append(json.loads(c.recv(4096)))
+                    for i in range(0, len(reply), 50_000):       # 여러 조각으로 온다
+                        c.sendall(reply[i:i + 50_000])
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            os.environ["CYS_SOCKET"] = path
+            try:
+                return G.Runner(BIN, t).schedule_status(), seen
+            finally:
+                srv.close()
+                th.join(3)
+                if old is None:
+                    os.environ.pop("CYS_SOCKET", None)
+                else:
+                    os.environ["CYS_SOCKET"] = old
+
+    def test_roundtrip_large_reply(self):
+        body = {"jobs": [{"id": "가", "command": "x" * 300_000}], "job_results": {}}
+        (ok, st, err), seen = self.ask(json.dumps({"id": "r", "ok": True, "result": body}).encode() + b"\n")
+        self.assertEqual((ok, st, err), (True, body, None))
+        self.assertEqual(seen[0]["method"], "schedule.status")
+
+    def test_error_garbage_and_missing_socket(self):
+        self.assertFalse(self.ask(b'{"id":"r","ok":false,"error":{}}\n')[0][0])
+        self.assertFalse(self.ask("깨진 글".encode() + b"\n")[0][0])
+        old = os.environ.get("CYS_SOCKET")
+        os.environ["CYS_SOCKET"] = "/tmp/없는-소켓-ux-cards"
+        try:
+            self.assertFalse(G.Runner(BIN, "/tmp").schedule_status()[0])
+        finally:
+            os.environ.pop("CYS_SOCKET") if old is None else os.environ.__setitem__("CYS_SOCKET", old)
+
+
+class ScheduleListFallback(unittest.TestCase):
+    """윈도우(소켓을 파이썬으로 못 엶) = `cys schedule list` 글을 읽는다 — 줄 꼴 = cys.rs run_schedule List 팔."""
+
+    def test_parse(self):
+        text = ("a\t? daily\tcommand\tpython3 x\tlast_fired=9\tresult=error FAILING×3\n"
+                "b\t08:00 mon\tpush\t\tlast_fired=9\tresult=timeout TIMEOUT×4\n"
+                "c\t? daily\tcommand\tx\tlast_fired=9\tresult=ok\n"
+                "d\t? daily\tpush\tt\tlast_fired=-\tresult=-\n"
+                "e\t? daily\tpush\tt\tlast_fired=9\tresult=skipped non_ok×5\tnote=retired-seed-text\n"
+                "여러 줄\t? daily\tcommand\techo 1\n"
+                "echo 2\tlast_fired=9\tresult=error FAILING×7\n")
+        st, unread = G.parse_schedule_list(text)
+        self.assertEqual([j["id"] for j in st["jobs"]], ["a", "b", "c", "d", "e"])
+        self.assertEqual({k: v["consecutive_failures"] for k, v in st["job_results"].items()}, {"a": 3, "b": 4, "c": 0, "e": 0})
+        self.assertEqual(st["job_results"]["b"]["last_result"], "timeout")
+        self.assertEqual(unread, 1, "여러 줄 명령의 일은 못 읽은 것으로 센다")
+
+    def test_old_daemon_question_mark_is_unmeasured(self):
+        st, _ = G.parse_schedule_list("a\t? daily\tcommand\tx\tlast_fired=9\tresult=?\n")
+        self.assertIsNone(st["job_results"])
+
+    def test_line_shape_matches_cli_source(self):
+        src = os.path.join(os.path.dirname(os.path.dirname(BIN)), "src", "bin", "cys.rs")
+        if not os.path.isfile(src):
+            self.skipTest("팩만 있는 자리 — 원본 소스 없음")
+        with open(src, encoding="utf-8") as f:
+            s = f.read()
+        for piece in ('"{}\\t{} {}\\t{}\\t{}\\tlast_fired={}\\t{}"', '"result={kind} {label}×{fails}"', '"TIMEOUT" } else { "FAILING"'):
+            self.assertIn(piece, s)
+
+
 class PushTargetRouting(unittest.TestCase):
     """push 수신자 라우팅 회귀 핀 — 2026-08-01 실사고(surface:241) 수리분 잠금.
 

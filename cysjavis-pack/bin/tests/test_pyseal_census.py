@@ -353,9 +353,14 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   python 을 물었을 때 자식이 `__pycache__` 를 쓰지 않도록 상속시키는 것이라 봉인 방향이 옳다
     #   (빼면 검체가 팩 트리를 오염시킨다 = SEAL-1 과 같은 계급).
     "cysjavis-pack/bin/tests/test_role_authority_triage.py",
+    # ★2026-12-30 등재(1.1.29 · TICKET=dept-purge-gap-1230). **봉인 점검 결과**: 새 python 진입점도 제품 강제점도 아니다 — 부서 완전 삭제 시험이
+    #   팩 사본을 부르는 자식 env 에 봉인을 거는 한 줄이다(빼면 가짜 사용자 폴더에 __pycache__ 가 생겨 앞뒤 파일 견줌이 어긋난다).
+    "cysjavis-pack/bin/tests/test_win_dept_purge.py",
     # ★2026-12-05 등재(1.1.22 · TICKET=cysr-1122-win-firstday-fix). **봉인 점검 결과**: 새 python 진입점도 제품 강제점도 아니다 —
     #   위 javis_preflight `_probe_env` 가 봉인을 거는지 단언하는 시험(가짜 실행 파일이 받은 env 의 값 "1" 대조)이고 니들은 그 단언 줄뿐이다.
     "cysjavis-pack/bin/tests/test_win_firstday_path.py",
+    # ★2026-12-30 등재(1.1.29 · TICKET=dept-purge-gap-1230). **봉인 점검 결과**: 윈 레인의 판정 스크립트 — 위 시험을 부르는 자식 env 에 봉인을 거는 한 줄이다.
+    "cysjavis-pack/bin/tests/win_dept_purge_gate.py",
     "cysjavis-pack/hooks/_lib.sh",
     # ★2026-09-04 W-C 등재 — 사용자 대면 릴리스 노트. **봉인 점검 결과**: 진입점도 강제점도
     #   아니다. python 을 한 번도 띄우지 않으며, 니들은 W-A A6(번들 파이썬 캐시 차단의 전 지점

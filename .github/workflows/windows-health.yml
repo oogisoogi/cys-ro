@@ -813,6 +813,16 @@ jobs:
           _x="$(python -c "print('dept-1')")"
           echo "관측 \$(…) 꼴: $(printf '%s' "$_x" | od -c | head -1)"
 
+      # ★(TICKET=winpurge-1229) 부서 완전 삭제는 되돌리기 어려운 일인데 이름 · 세대 대조 시험이 맥 · 리눅스에서만 돌았다. 여기서 진짜 윈도우의
+      #   bash · 잠금 · taskkill · 한글 사용자 폴더로 돈다. 판정 스크립트가 돈 수 · 건너뜀 0 · 대조를 끈 사본 셋의 붉음까지 센다.
+      - name: 부서 완전 삭제가 확인한 그 부서만 지우는가 (Windows 실기 · 대조군 셋)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          for t in test_win_dept_purge test_win_dept_b11; do [ -f "cysjavis-pack/bin/tests/$t.py" ] || { echo "::error::$t 누락"; exit 1; }; done
+          python cysjavis-pack/bin/tests/win_dept_purge_gate.py "$RUNNER_TEMP/winpurge"
+
       # ★T3 리뷰 3R ⑧(TICKET=agora-t3-pack-collector): 상담소 수집기 팩 스위트를 **윈 실기**로 — 팩 신호 쓰기 ↔ 동봉 아고라
       #   옮기기의 교차 잠금 경합(다중 프로세스) · 0번 바이트 잠금 양방향(팩 msvcrt ↔ 아고라 _file_lock) · 원자 게시(os.rename
       #   = 있으면 실패) · 트리 지문 v2. 3완전 레인은 맥·우분투라 msvcrt 0번 바이트 잠금을 원리적으로 못 본다.

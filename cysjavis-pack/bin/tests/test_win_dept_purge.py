@@ -5,7 +5,8 @@
 팩의 bin 을 가짜 사용자 폴더의 ~/.cys/pack/bin 에 복사해 돌린다. 대역은 cys · cysd 둘뿐이고 부서 엔진은 잠자는 파이썬이다.
   ㉠ 이름이 다르면 안 지움  ㉡ 세대가 다르면 안 지움  ㉢ 맞으면 그 부서만  ㉣ 한글과 빈칸이 든 이름 · 한글 사용자 폴더
 안 지움 = 등록부 바이트 · 사용자 폴더의 모든 파일(이름 · 크기 · sha256) · 모든 엔진이 그대로.
-WINPURGE_MUT = 대조를 끈 사본(대조군): seen(이름 대조) · gen(세대 대조) · wide(옆 부서까지 옮김).
+WINPURGE_MUT = 대조를 끈 사본(대조군): seen(이름 대조) · gen(세대 대조) · wide(옆 부서까지 옮김)
+  · gap(고침 앞 꼴) · late(닫은 뒤에만 확인).
 WINPURGE_TREES = 앞뒤 파일 목록을 적을 폴더(없으면 안 적음).
 """
 import hashlib
@@ -36,25 +37,54 @@ if [ "$1" = identify ]; then
   [ -f "$WP_ENGINES/$n" ] || exit 1
   printf '{"daemon_pid": %s}\n' "$(cat "$WP_ENGINES/$n")"
 fi
+if [ "$1" = ping ]; then [ -f "$WP_ENGINES/$n" ]; exit; fi
 exit 0
+'''
+
+# 만들기가 켜는 가짜 엔진 — 자기 이름의 파일이 있는 동안 산다(시험 폴더를 치우면 끝난다)
+FAKE_CYSD = r'''#!/bin/sh
+[ -n "${WP_WHEN:-}" ] || exit 1
+n=$(printf '%s' "${CYS_SOCKET:-}" | tr '\\' '/' | sed 's#/cys\.sock$##; s#.*/cys-dept-##')
+echo $$ > "$WP_ENGINES/$n"
+i=0; while [ -f "$WP_ENGINES/$n" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
 '''
 
 # 앞선 세대 대조와 잠금 안 울타리 사이(before) · 닫힌 바로 뒤(after)에 같은 번호가 새 부서로 다시 등록되는 대역
 REUSE = r'''#!/bin/bash
+create(){ env -u CYS_ROLE -u CYS_DEPT_EXPECT_GEN -u CYS_DEPT_EXPECT_SEEN -u CYS_DEPT_EXPECT_ABSENT -u CYS_DEPT_PURGE_PACK CYS_DEPT_NO_MASTER=1 \
+  bash "$WP_DEPT" allocate >"$WP_OUT/create.log" 2>&1; echo $? >"$WP_OUT/create.rc"; }
+wait_for(){ i=0; while [ ! -e "$1" ] && [ ! -e "$WP_OUT/create.rc" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; }
 [ "$WP_WHEN" = before ] && cp "$WP_NEWREG" "$WP_REG"
+# during = 팩을 옮기는 도중에 진짜 만들기가 시작된다
+if [ "$WP_WHEN" = during ]; then { wait_for "$WP_OUT/moving"; create; } >/dev/null 2>&1 </dev/null & fi
 bash "$WP_DEPT" "$@"; rc=$?
-[ "$WP_WHEN" = after ] && cp "$WP_NEWREG" "$WP_REG"
+if [ "$WP_WHEN" = after ]; then      # 새 부서가 등록되고 자기 팩까지 만든 꼴
+  cp "$WP_NEWREG" "$WP_REG"; mkdir -p "$WP_PACK/directives"; echo new >"$WP_PACK/directives/new.md"
+fi
+if [ "$WP_WHEN" = create ]; then     # 닫힌 바로 뒤 진짜 만들기가 새 엔진을 켜는 데까지 간다
+  rm -f "$WP_ENGINES/$WP_KEY"        # 옛 엔진은 꺼졌다
+  create >/dev/null 2>&1 </dev/null &
+  wait_for "$WP_ENGINES/$WP_KEY"
+fi
 exit $rc
 '''
 
+MOVE_IN_LOCK = "    if pack and os.path.isdir(pack):   # 못 옮기면 그대로 둔다 — 부른 쪽(javis_org destroy)이 다시 등록됐는지 보고 옮긴다\n"
 MUTS = {
     "seen": [("cys-dept", "    if seen is not None:\n", "    if False:\n")],
     "gen": [("cys-dept", "    if seen is not None:\n", "    if False:\n"),
             ("cys-dept", "    if want and e.get('gen')!=want:\n", "    if False:\n"),
             ("javis_org.py", "        if cur.get(\"gen\") != expect_gen:\n", "        if False:\n")],
     "wide": [("javis_org.py", "        a = _quarantine(pack, trash_dir, \"pack\")\n",
-              "        a = _quarantine(pack, trash_dir, \"pack\"); _quarantine(pack + \"0\", trash_dir, \"pack0\")\n")],
+              "        a = _quarantine(pack, trash_dir, \"pack\"); _quarantine(f\"{HOME}/.cys/pack-dept-{name}0\", trash_dir, \"pack0\")\n")],
+    # 번호를 푸는 잠금 안에서 옮기기를 끔 = 닫은 뒤에 다시 등록됐는지만 봄(새 부서가 옛 팩을 물려받는다)
+    "late": [("cys-dept", MOVE_IN_LOCK, "    if False:\n")],
 }
+# 고침 앞(1.1.28)의 꼴 = 닫은 뒤에 잠금도 확인도 없이 옮김(새 부서의 팩이 휴지통으로 간다)
+MUTS["gap"] = MUTS["late"] + [("javis_org.py", "            if now is not None and (expect_absent or r.returncode == 0 or now.get(\"gen\") != e.get(\"gen\")):\n",
+                               "            if now is not None and expect_absent:\n"),
+                              ("javis_org.py", "        _fcntl.flock(f, _fcntl.LOCK_EX)\n", ""),
+                              ("javis_org.py", "            _msvcrt.locking(f.fileno(), _msvcrt.LK_LOCK, 1)\n", "")]
 
 
 def write(path, text):
@@ -92,14 +122,10 @@ class Base(unittest.TestCase):
         self.reg = os.path.join(self.home, ".cys", "depts.json")
         self.packbin = os.path.join(self.home, ".cys", "pack", "bin")
         shutil.copytree(BIN, self.packbin, ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
-        for name, old, new in MUTS.get(MUT, ()):
-            p = os.path.join(self.packbin, name)
-            src = read(p).decode("utf-8").replace("\r\n", "\n")
-            self.assertEqual(src.count(old), 1, "대조군 자리가 하나가 아니다: %s %r" % (name, old))
-            write(p, src.replace(old, new))
+        self.patch(MUTS.get(MUT, ()))
         fbin = os.path.join(self.out, "bin")
         write(os.path.join(fbin, "cys"), FAKE_CYS)
-        write(os.path.join(fbin, "cysd"), "#!/bin/sh\nexit 1\n")
+        write(os.path.join(fbin, "cysd"), FAKE_CYSD)
         if IS_WIN:      # 윈도우 파이썬(phoenix 묘비)은 확장자 없는 sh 글을 cys 로 못 찾는다 — 설치본의 cys.exe 자리
             write(os.path.join(fbin, "cys.cmd"), "@exit /b 0\n")
         write(os.path.join(self.out, "reuse"), REUSE)
@@ -136,6 +162,15 @@ class Base(unittest.TestCase):
                         "cwd": cwd, "reserved_at": time.time() - 9999}
         self.put(depts)
         self.GEN = "g-" + self.KEY
+
+    def patch(self, changes):
+        """가짜 사용자 폴더의 팩 사본만 고친다."""
+        for name, old, new in changes:
+            p = os.path.join(self.packbin, name)
+            src = read(p).decode("utf-8").replace("\r\n", "\n")
+            self.assertEqual(src.count(old), 1, "고칠 자리가 하나가 아니다: %s %r" % (name, old))
+            write(p, src.replace(old, new))
+            os.chmod(p, 0o755)
 
     def stop(self):
         for p in self.engines.values():
@@ -185,7 +220,8 @@ class Base(unittest.TestCase):
         p = os.path.join(self.out, "new.json")
         self.put(new, p)
         return {"CYS_DEPT_BIN": os.path.join(self.out, "reuse"), "WP_WHEN": when, "WP_NEWREG": p.replace("\\", "/"),
-                "WP_REG": self.reg.replace("\\", "/"), "WP_DEPT": os.path.join(self.packbin, "cys-dept").replace("\\", "/")}
+                "WP_REG": self.reg.replace("\\", "/"), "WP_DEPT": os.path.join(self.packbin, "cys-dept").replace("\\", "/"),
+                "WP_KEY": self.KEY, "WP_PACK": self.pack(self.KEY).replace("\\", "/"), "WP_OUT": self.out.replace("\\", "/")}
 
     def note(self, before, after):
         d = os.environ.get("WINPURGE_TREES")
@@ -302,6 +338,91 @@ class Checks:
         self.assertEqual(self.acts[-1], ["verify", 0], self.said)
 
 
+class Reused(Base):
+    """붙드는 시험(TICKET=dept-purge-gap-1230): 지우는 바로 그때 같은 번호로 새 부서가 생겨도, 새 부서의 팩은 휴지통으로 가지 않고
+    옛 부서의 팩은 새 부서에 남지 않는다."""
+    USER, SHOWN = "한글 사용자", "행정 지원부"
+    OLD = "memory/노트 1.md"
+
+    def files(self, top):
+        return sorted(os.path.relpath(os.path.join(d, f), top).replace("\\", "/") for d, _, fs in os.walk(top) for f in fs)
+
+    def parted(self):
+        trash = os.path.join(self.home, ".local", "state", "cys-trash", "%s-%s" % (self.KEY, STAMP), "pack")
+        self.assertTrue(os.path.isdir(os.path.join(self.pack(self.KEY), "directives")), KEPT + "(새 부서의 팩이 없다): " + self.said)
+        self.assertNotIn(self.OLD, self.files(self.pack(self.KEY)), KEPT + "(옛 부서의 기억이 새 부서에 남았다): " + self.said)
+        self.assertEqual(self.files(trash), [self.OLD], KEPT + "(휴지통에 옛 팩만 있어야 한다): " + self.said)
+
+    def created(self):
+        """진짜 만들기가 끝나기를 기다려 새 부서의 세대를 본다."""
+        rc, end = os.path.join(self.out, "create.rc"), time.time() + 60
+        while not os.path.exists(rc) and time.time() < end:
+            time.sleep(0.05)
+        log = read(os.path.join(self.out, "create.log")).decode("utf-8", "replace")
+        self.assertTrue(os.path.exists(rc), "만들기가 안 끝남: " + log)
+        self.assertEqual((read(rc).strip(), log.split()[-1:]), (b"0", [self.KEY]), log)
+        self.assertNotIn(self.depts()[self.KEY]["gen"], (None, self.GEN))
+
+    def never_talked(self):
+        # 대화 기록이 남은 번호는 만들기가 건너뛴다 — 기록 없는 부서라야 같은 번호를 받는다
+        shutil.rmtree(self.state(self.KEY))
+        write(os.path.join(self.packbin, "..", "agents.json"), json.dumps({"claude": {"cmd": "claude", "env": {"CLAUDE_CONFIG_DIR": os.path.join(self.home, "base")}}}))
+
+    def test_registered_right_after_close(self):
+        new = self.depts()
+        new[self.KEY] = dict(new[self.KEY], gen="g-brand-new")
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("after", new))
+        self.parted()
+        self.assertEqual((rc, [a[0] for a in self.acts], self.depts()), (1, ["down", "quarantine_pack", "gen_mismatch"], new), self.said)
+
+    def test_registered_without_generation(self):
+        # launch 로 되살린 등록은 세대가 없다 — 앞뒤 모두 세대가 없어도 새 등록을 알아본다
+        new = self.depts()
+        del new[self.KEY]["gen"]
+        self.put(new)
+        rc = self.destroy(None, token("", self.SHOWN), **self.reuse("after", new))
+        self.parted()
+        self.assertEqual((rc, self.acts[-1], self.depts()), (1, ["gen_mismatch", 9], new), self.said)
+
+    def test_real_create_right_after_close(self):
+        self.never_talked()
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("create", {}))
+        self.created()
+        self.parted()
+        self.assertEqual((rc, self.acts[-1]), (1, ["gen_mismatch", 9]), self.said)
+
+    def test_real_create_while_moving(self):
+        # 옮기기 바로 앞에서 붙들어 두고 그 사이에 만들기를 시작한다 — 새 부서가 엔진까지 켜면 바로, 아니면(잠금에 막힘) 끝까지 붙든다
+        self.never_talked()
+        hold = ("import time as _t; _g=os.environ['WP_ENGINES']+'/'+os.environ['WP_KEY']; os.remove(_g); open(os.environ['WP_OUT']+'/moving','w').close(); _e=_t.time()+%d\n"
+                "%%swhile _t.time()<_e and not os.path.exists(_g): _t.sleep(0.02)\n" % (8 if IS_WIN else 3))
+        if MUT not in ("gap", "late"):
+            self.patch([("cys-dept", MOVE_IN_LOCK, MOVE_IN_LOCK + "        " + hold % "        ")])
+        self.patch([("javis_org.py", "    shutil.move(src, dest)\n", "    " + hold % "    " + "    shutil.move(src, dest)\n")])
+        self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("during", {}))
+        self.created()
+        self.parted()
+
+    def test_lock_not_taken_then_retry(self):
+        # 윈도우에서 다른 작업이 목록 잠금을 10초 넘게 쥐면 팩을 두고 그렇게 말한다 — 앱이 다음에 부르는 「남은 것만 지우기」 로 끝난다
+        org = os.path.join(self.packbin, "javis_org.py")
+        dept = os.path.join(self.packbin, "cys-dept")
+        real = read(org), read(dept)
+        self.patch([("javis_org.py", "            if not _flock(lf) and pack", "            if pack")])
+        if MUT not in ("gap", "late"):
+            self.patch(MUTS["late"])
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.assertEqual((rc, self.acts), (1, [["down", 0], ["pack_kept", 11]]), self.said)
+        self.assertIn("[destroy] purge_remainder", self.said)
+        self.assertEqual(self.files(self.pack(self.KEY)), [self.OLD])
+        for p, b in zip((org, dept), real):
+            with open(p, "wb") as f:
+                f.write(b)
+        rc = self.destroy(CYS_DEPT_EXPECT_ABSENT="1")
+        self.assertEqual((rc, [a[0] for a in self.acts]), (0, ["down", "quarantine_pack", "verify"]), self.said)
+        self.assertFalse(os.path.exists(self.pack(self.KEY)))
+
+
 class Plain(Checks, Base):
     pass
 
@@ -319,14 +440,6 @@ class HangulKey(Checks, Base):
 class Observe(Base):
     """판정에 안 넣는 관측 — 지금 어떻게 되는지만 적는다(OBSERVE 줄)."""
     USER, SHOWN = "한글 사용자", "행정 지원부"
-
-    def test_reused_right_after_close(self):
-        # 닫힌 바로 뒤, 팩 폴더를 옮기기 전에 같은 번호가 새 부서로 다시 등록되면 그 폴더를 옮기는가
-        new = self.depts()
-        new[self.KEY] = dict(new[self.KEY], gen="g-brand-new")
-        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN), **self.reuse("after", new))
-        print("OBSERVE reused-after-close rc=%s pack_kept=%s registered=%s acts=%s" % (
-            rc, os.path.isdir(self.pack(self.KEY)), self.KEY in self.depts(), json.dumps(self.acts, ensure_ascii=True)))
 
     def test_without_cys_on_path(self):
         # 윈도우에서 cys.exe 를 PATH 로 못 찾으면 묘비가 안 적혀, 팩은 옮겨졌는데 끝 코드 1 이 되는가(맥은 설치본 cys 가 잡혀 데몬을 띄우므로 안 돌린다)

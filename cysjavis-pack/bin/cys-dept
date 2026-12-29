@@ -758,7 +758,9 @@ finally: _ulk(lf)
 PY
 )" || return $?
 }
-reg_remove(){ reg_init; python3 - "$REG" "$1" <<'PY' || return $?
+# $2·$3(선택 · 완전 삭제만) = 팩 폴더와 휴지통 안 자리: 번호를 푸는 **같은 잠금 안에서** 팩을 옮긴다(TICKET=dept-purge-gap-1230).
+#   잠금이 풀린 뒤에 옮기면 그 사이 같은 번호로 등록된 새 부서가 옛 팩을 물려받거나, 새 부서의 팩이 휴지통으로 갔다.
+reg_remove(){ reg_init; python3 - "$REG" "$1" "${2:-}" "${3:-}" <<'PY' || return $?
 import json,sys,os
 try: sys.dont_write_bytecode=True; _b=os.environ["_CYS_DEPT_SELF_BIN"]; sys.path.insert(0, _b); import javis_lock as _lock; sys.path.remove(_b)   # 1124: 윈 원자 교체 일시 거부 되풀이(공용) · 팩 bin 을 sys.path **맨 앞**에 잠깐 넣고 import 뒤 뺀다(python3 - 는 현재 폴더가 sys.path[0] — 뒤에 붙이면 그 폴더의 동명 파일이 먼저 · codex r1 BLOCK · bin 에 표준 모듈 동명 파일 0) — 못 찾으면(팩 스큐·env 없음) os.replace 그대로
 except Exception: _lock=None
@@ -773,7 +775,7 @@ except ImportError:  # RC-6 Windows: fcntl 부재 → msvcrt 바이트락(파일
         except OSError:  # A1-F3(1.1.7 · master#6e5aef09): 잠금 실패를 삼키지 않는다(울타리·예약 선례) — 무잠금 판독·쓰기는 0바이트 규칙과 겹쳐 등록을 지운다
             sys.stderr.write("[cys-dept] 다른 부서 작업이 끝나기를 기다리다 시간이 지났습니다 — 아무것도 바꾸지 않았습니다. 잠시 뒤 다시 시도해 주세요\n"); sys.exit(11)
     def _ulk(f): pass
-p,n=sys.argv[1:3]
+p,n,pack,dest=(sys.argv[1:5]+["",""])[:4]
 lf=open(p+'.lock','w'); _lk(lf)
 try:
     # ①(TICKET=cysr-117-impl-lead) 판독 실패 = 쓰기 금지(exit 12) — 빈 목록으로 접으면 다음 저장이
@@ -790,10 +792,22 @@ try:
     if os.environ.get("CYS_DEPT_EXPECT_ABSENT") == "1" and n in d.get("depts", {}):
         sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
         sys.exit(9)
-    d.setdefault('depts',{}).pop(n,None)
+    e=d.setdefault('depts',{}).pop(n,None)
+    if pack and e is not None and not e.get('closing'):   # 닫는 중 표식이 없다 = 회수(reap)가 옛 등록을 먼저 지웠고 그 번호로 새 부서가 등록됐다
+        sys.stderr.write("[cys-dept] down: %s 번호가 다시 등록돼 목록에서 지우지 않음 — 부서 목록을 새로 확인하세요\n"%n)
+        sys.exit(9)
     tmp=p+'.tmp.%d'%os.getpid()
     with open(tmp,'w',encoding='utf-8') as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
     (_lock.replace_with_retry if _lock is not None else os.replace)(tmp,p)   # 1124: 윈 일시 거부 되풀이
+    if pack and os.path.isdir(pack):   # 못 옮기면 그대로 둔다 — 부른 쪽(javis_org destroy)이 다시 등록됐는지 보고 옮긴다
+        t=os.path.dirname(dest)
+        try:
+            os.makedirs(t,exist_ok=True)
+            (_lock.replace_with_retry if _lock is not None else os.replace)(pack,dest)
+        except OSError as _me:
+            sys.stderr.write("[cys-dept] %s 팩 폴더를 바로 옮기지 못함(%s)\n"%(n,_me))
+            try: os.rmdir(t)   # 빈 휴지통 항목을 남기지 않는다
+            except OSError: pass
 finally: _ulk(lf)
 PY
 }
@@ -3152,7 +3166,14 @@ down_dept(){
   # 깨지 않는다 · 구 바이너리엔 없는 서브커맨드라 실패 허용). 제거 엔진은 hooks-prune 단일.
   env -u CYS_SOCKET "$CYS" hooks-prune --pack-dir "$(dept_pack "$name")" >/dev/null 2>&1 \
     || echo "[cys-dept] WARN: $name 훅 잔존 정리 미확정(hooks-prune 실패/구 바이너리) — cys doctor 로 확인" >&2
-  reg_remove "$name"
+  # 완전 삭제(javis_org destroy --purge)면 팩 폴더도 번호를 푸는 잠금 안에서 옮긴다. 도장이 없거나 숫자가 아니면 부른 쪽에 맡긴다.
+  local _pk="" _pt=""
+  case "${CYS_DEPT_PURGE_PACK:-}:${CYS_TRASH_STAMP:-}" in
+    1:|1:*[!0-9]*) ;;
+    1:*) _pk="$(dept_pack "$name")"; _pt="$TRASH_ROOT/$name-$CYS_TRASH_STAMP" ;;
+  esac
+  reg_remove "$name" "$_pk" "${_pt:+$_pt/pack}"
+  [ -z "$_pt" ] || [ ! -d "$_pt/pack" ] || producer_mark "$_pt" complete
   _dept_count="$(reg_count)" || exit $?
   [ "$_dept_count" = "0" ] && ceo_demote || true
   # ★기능2: --purge-state면 기본 teardown 체인 뒤 state 디렉토리(transcripts.db) 격리(mv→trash).

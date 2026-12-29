@@ -821,7 +821,10 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
         actions.append(("down", 127))
         sys.stderr.write("[destroy] %s: %s — down 불가\n" % (name, e))
         return actions  # down 실패로 cmd_destroy가 비0 판정
-    env = {**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or ""}
+    # 팩은 cys-dept 가 번호를 푸는 잠금 안에서 옮긴다(TICKET=dept-purge-gap-1230). 거기서 못 옮긴 것만 아래 3)이 옮긴다.
+    env = {**os.environ, "CYS_TRASH_STAMP": ts, "CYS_DEPT_EXPECT_GEN": expect_gen or "", "CYS_DEPT_PURGE_PACK": "1" if purge else ""}
+    pack_dest = os.path.join(trash_dir, "pack")
+    pack_dest_was = os.path.isdir(pack_dest)
     if expect_absent:
         env["CYS_DEPT_EXPECT_ABSENT"] = "1"
     r = subprocess.run(down_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, **NOWIN)
@@ -869,17 +872,32 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     #   두 창 사이의 틈(down 종료 ~ 여기)은 미리보기-digest 결박이 막는다: 그 사이에 pack 이 들어오면
     #   주문은 `entry_changed_since_preview` 로 거부되고, 삭제가 먼저면 pack 은 새 항목으로 남는다.
     pack = f"{HOME}/.cys/pack-dept-{name}" if purge else None
-    if expect_absent and purge and name in load_json(DEPTS)["depts"]:
-        sys.stderr.write("[destroy] %s 번호가 다시 등록돼 팩을 옮기지 않음 — 부서 목록을 새로 확인하세요\n" % name)
-        return actions + [("gen_mismatch", 9)]
-    _mark_srcs = [p for p in (pack, workdir if (purge_workdir and wd_eligible) else None)
-                  if p and os.path.isdir(p)]
-    if _mark_srcs:
-        _producer_mark(trash_dir, "open", "javis_org.destroy_dept", create=True)
-    # 3) pack-dept 격리(백업 없는 rmtree → mv 정합화) — forwarder는 self-reap(직접 회수 안 함)
-    if purge:
+    pack_moved = purge and not pack_dest_was and os.path.isdir(pack_dest)
+    if pack_moved:
+        actions.append(("quarantine_pack", pack_dest))
+        pack = None
+    # 다시 등록됐는지 보는 것과 (위에서 못 옮긴) 팩을 옮기는 것을 등록 목록 잠금 하나로 묶는다. down 이 0 으로 끝났으면 옛 등록은 이미
+    #   지워졌으므로 지금 있는 것은 새 부서다(launch 로 되살린 등록은 세대가 없어 세대만으로는 못 가른다).
+    lf = open(DEPTS + ".lock", "w") if purge else None
+    try:
+        if purge:
+            if not _flock(lf) and pack and os.path.isdir(pack):   # 윈도우만: 10초 안에 못 잡음
+                sys.stderr.write("[destroy] %s: 다른 부서 작업이 끝나지 않아 팩 폴더를 옮기지 못함(부서는 이미 닫힘) — 잠시 뒤 완전 삭제를 다시\n" % name)
+                return actions + [("pack_kept", 11)]
+            now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
+            if now is not None and (expect_absent or r.returncode == 0 or now.get("gen") != e.get("gen")):
+                sys.stderr.write("[destroy] %s 번호가 다시 등록돼 %s — 부서 목록을 새로 확인하세요\n"
+                                 % (name, "새 부서는 그대로 둠(옛 부서는 지워짐)" if pack_moved else "팩을 옮기지 않음"))
+                return actions + [("gen_mismatch", 9)]
+        _mark_srcs = [p for p in (pack, workdir if (purge_workdir and wd_eligible) else None)
+                      if p and os.path.isdir(p)]
+        if _mark_srcs:
+            _producer_mark(trash_dir, "open", "javis_org.destroy_dept", create=True)
+        # 3) pack-dept 격리(백업 없는 rmtree → mv 정합화) — forwarder는 self-reap(직접 회수 안 함)
         a = _quarantine(pack, trash_dir, "pack")
         if a: actions.append(a)
+    finally:
+        if lf: lf.close()
     # 4) workdir 격리(down 전 포착 경로 사용) — D1a 자격 게이트 통과 시에만(스냅샷과 대칭)
     if purge_workdir and wd_eligible:
         a = _quarantine(workdir, trash_dir, "workdir")
@@ -955,14 +973,14 @@ def cmd_destroy(args):
             allres[name] = res
             if ("gen_mismatch", 9) in res or ("down", 9) in res:
                 sys.stderr.write("[destroy] gen_mismatch — 부서 목록이 바뀌었습니다. 다시 확인해 주세요.\n")
-            elif expect_gen and (("down", 3) in res or any(a[0] == "verify" and a[1] != 0 for a in res)):
+            elif expect_gen and (("down", 3) in res or any(a[0] in ("verify", "pack_kept") and a[1] != 0 for a in res)):
                 sys.stderr.write("[destroy] purge_remainder\n")
             if any(a[0]=="abort_no_snapshot" for a in res):
                 sys.stderr.write(f"[destroy] {name}: 스냅샷 실패 → 작업물 삭제 중단(fail-closed)\n"); return 1
             # ★F1(reviewer1): down·사후검증 실패는 최종 exit 비0 — 부분 성공을 "done"·0으로 오보 금지
             #   (state 잔존→재발견→부활 차단 붕괴를 조용히 통과시키던 결함 봉인).
             if (any(a[0]=="down" and a[1]!=0 for a in res) or any(a[0]=="verify" and a[1]!=0 for a in res)
-                    or any(a[0] in ("gen_mismatch", "invalid_name", "invalid_stamp") for a in res)):
+                    or any(a[0] in ("gen_mismatch", "pack_kept", "invalid_name", "invalid_stamp") for a in res)):
                 failed = True
         print(json.dumps({"destroy": "done" if not failed else "incomplete", "targets": allres,
                           "note": "forwarder는 소켓 소멸 후 ~30s self-reap(직접 회수 안 함)"}, ensure_ascii=False))
@@ -1360,11 +1378,13 @@ def self_test():
         json.dump({"depts": {mk_name: {"cwd": mk_work, "workdir_owned": True}}}, f)
     mk_bin = os.path.join(mk_home, "cys-dept-mock")
     with open(mk_bin, "w", encoding="utf-8") as f: f.write("CYS_DEPT_BIN self-test fixture\n")
+    def mk_down(cmd, **k):   # 진짜 down 처럼 0 으로 끝나면 등록도 지워져 있다
+        with open(mk_reg, "w", encoding="utf-8") as f: json.dump({"depts": {}}, f)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
     with patch.multiple(sys.modules[__name__], HOME=mk_home, DEPTS=mk_reg, TRASH_ROOT=mk_trash_root), \
          patch.object(sys.modules[__name__], "require_cso"), \
          patch.dict(os.environ, {"CYS_DEPT_BIN": mk_bin, "CYS_TRASH_STAMP": "100"}), \
-         patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-             [mk_bin, "down", mk_name], 0, "", "")), \
+         patch.object(subprocess, "run", side_effect=mk_down), \
          redirect_stderr(StringIO()):
         mk_actions = destroy_dept(mk_name, None, purge=True, purge_workdir=True)
     mk_dir = os.path.join(mk_trash_root, mk_name + "-100")

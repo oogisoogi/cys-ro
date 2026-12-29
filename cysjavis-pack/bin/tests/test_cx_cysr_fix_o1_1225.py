@@ -57,8 +57,9 @@ if [ "$WHEN" = after ]; then reuse; fi
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(json.loads(self.reg.read_bytes())["depts"], {"dept-2": {"gen": "new"}})
-        self.assertTrue(self.pack.exists())
-        self.assertFalse(self.trash.exists())
+        # 닫은 뒤에 다시 등록됐으면 옛 팩은 이미 번호가 풀릴 때 옮겨졌다(새 부서가 물려받지 않는다) · 그 앞이면 팩은 새 부서의 것이라 그대로다
+        self.assertEqual(self.pack.exists(), when != "after")
+        self.assertEqual(self.trash.exists(), when == "after")
         return json.loads(r.stdout)["targets"]["dept-2"]
 
     def test_before(self):
@@ -172,6 +173,7 @@ class Windows(unittest.TestCase):
                 down, self.tomb = self.tomb, lambda: (tomb(), self.reg.write_text(reg))
                 Path(self.ph.dept_roster_path(None)).unlink(missing_ok=True)
                 self.reg.write_text('{"depts":{"dept-2":{}}}')
+                self.args.purge = not reg.count("dept-2")  # 팩까지 지우는 길은 검증기보다 먼저 다시 등록을 알아본다(test_win_dept_purge Reused)
                 self.assertIn("사후 검증 실패", self.destroy(1))
                 self.tomb = down
 

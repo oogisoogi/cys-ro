@@ -621,7 +621,9 @@ def _destroy_rig(name, down_rc):
     dept_bin = os.path.join(root, "cys-dept-stub")
     prime_exec(dept_bin)  # 첫 exec 검사를 데드라인 밖에서(prime_exec)
     with open(dept_bin, "w", encoding="utf-8", newline="\n") as f:
-        f.write("#!/bin/sh\necho '[stub] refused' >&2\nexit %d\n" % down_rc)
+        # 0 = 진짜 down 처럼 등록도 지운 뒤 끝난다(0 인데 등록이 남아 있으면 같은 번호의 새 부서로 본다)
+        done = """printf '{"depts":{}}' > "$CYS_DEPTS_JSON"\n""" if down_rc == 0 else ""
+        f.write("#!/bin/sh\n%secho '[stub] refused' >&2\nexit %d\n" % (done, down_rc))
     os.chmod(dept_bin, 0o755)
     env = base_env(CYS_SURFACE_ID="7", CYS_ROLE="cso", CYS_BIN=stub_dir(0, "cso\n"))
     env["HOME"] = home

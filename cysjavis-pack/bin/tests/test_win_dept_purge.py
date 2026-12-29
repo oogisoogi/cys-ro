@@ -300,6 +300,22 @@ class Checks:
             return r.returncode
         self.untouched(down)
 
+    # 닫기를 시작하지 못함(TICKET=dept-purge-gap-1230)
+    def test_b5_close_fails_before_engine_stops(self):
+        # 디스크가 꽉 차 울타리가 목록을 못 쓰면(끝 코드 1) 부서는 살아 있다 — 팩을 옮기지 않는다
+        mark = "    e['closing']={'pid':int(me),'at':time.time()}\n"
+        self.patch([("cys-dept", mark, mark + "    raise OSError(28,'No space left on device')\n")])
+        self.untouched(lambda: self.destroy(self.GEN, token(self.GEN, self.SHOWN)), [["down", 1]])
+
+    def test_b6_close_fails_after_engine_stops(self):
+        # 엔진을 끈 뒤 목록을 못 쓰면(같은 끝 코드 1) 종전처럼 남은 팩을 치운다
+        pop = "    e=d.setdefault('depts',{}).pop(n,None)\n"
+        self.patch([("cys-dept", pop, pop + "    raise OSError(28,'No space left on device')\n")])
+        rc = self.destroy(self.GEN, token(self.GEN, self.SHOWN))
+        self.engines[self.KEY].wait(30)
+        self.assertEqual((rc, [a[0] for a in self.acts], self.acts[0][1]), (1, ["down", "quarantine_pack"], 1), self.said)
+        self.assertEqual((os.path.exists(self.pack(self.KEY)), self.depts()[self.KEY]["gen"]), (False, self.GEN), self.said)
+
     # ㉢ 맞으면 그 부서만
     def test_c1_only_that_department(self):
         before, reg = self.tree(), self.depts()

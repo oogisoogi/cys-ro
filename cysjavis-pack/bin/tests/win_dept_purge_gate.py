@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """윈도우 레인 판정(TICKET=winpurge-1229): 부서 닫기 시험 둘과 대조군 다섯을 나란히 돌리고, 돈 수 · 건너뜀 0 · 대조군의 붉음을 센다.
 
-초록 = 원본 시험 15 가 영문 · 한글 사용자 폴더에서 모두 돎 + 삭제 시험 42 이 모두 돎 + 대조를 끈 사본에서 기대한 것만 붉음(FAIL · ERROR 0).
+초록 = 원본 시험 15 가 영문 · 한글 사용자 폴더에서 모두 돎 + 삭제 시험 48 이 모두 돎 + 대조를 끈 사본에서 기대한 것만 붉음(FAIL · ERROR 0).
 쓰기: python win_dept_purge_gate.py <기록 폴더>
 """
 import concurrent.futures
@@ -20,12 +20,12 @@ B = ("test_b1_number_reused_before_click", "test_b2_number_reused_after_first_ch
 RUNS = [  # 이름 · 시험 · 환경 · 돈 수 · 붉어야 하는 것
     ("b11-ascii", "test_win_dept_b11", {}, 15, set()),
     ("b11-hangul", "test_win_dept_b11", {"WINPURGE_USER": "한글 사용자"}, 15, set()),
-    ("purge", "test_win_dept_purge", {}, 42, set()),
-    ("mut-seen", "test_win_dept_purge", {"WINPURGE_MUT": "seen"}, 42, {(c, t) for c in SETS for t in A}),
-    ("mut-gen", "test_win_dept_purge", {"WINPURGE_MUT": "gen"}, 42, {(c, t) for c in SETS for t in A + B}),
-    ("mut-wide", "test_win_dept_purge", {"WINPURGE_MUT": "wide"}, 42, {(c, "test_c1_only_that_department") for c in SETS[:2]}),
-    ("mut-gap", "test_win_dept_purge", {"WINPURGE_MUT": "gap"}, 42, {("Reused", t) for t in R}),
-    ("mut-late", "test_win_dept_purge", {"WINPURGE_MUT": "late"}, 42, {("Reused", t) for t in R[:5]}),
+    ("purge", "test_win_dept_purge", {}, 48, set()),
+    ("mut-seen", "test_win_dept_purge", {"WINPURGE_MUT": "seen"}, 48, {(c, t) for c in SETS for t in A}),
+    ("mut-gen", "test_win_dept_purge", {"WINPURGE_MUT": "gen"}, 48, {(c, t) for c in SETS for t in A + B}),
+    ("mut-wide", "test_win_dept_purge", {"WINPURGE_MUT": "wide"}, 48, {(c, "test_c1_only_that_department") for c in SETS[:2]}),
+    ("mut-gap", "test_win_dept_purge", {"WINPURGE_MUT": "gap"}, 48, {("Reused", t) for t in R}),
+    ("mut-late", "test_win_dept_purge", {"WINPURGE_MUT": "late"}, 48, {("Reused", t) for t in R[:5]}),
 ]
 
 

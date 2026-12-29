@@ -869,6 +869,12 @@ def destroy_dept(name, mission_key, purge=False, purge_workdir=False, purge_stat
     if r.returncode != 0:
         sys.stderr.write("[destroy] %s: cys-dept down 실패(rc=%d) — %s\n"
                          % (name, r.returncode, (r.stderr or "").strip()[:300]))
+        # 엔진을 끄기 앞에 실패했으면(목록 파일을 못 씀 · 디스크 꽉 참) 부서가 살아 있다 — 아무것도 옮기지 않는다(TICKET=dept-purge-gap-1230).
+        #   끝 코드로는 못 가른다(1 은 엔진을 끈 뒤에도 난다). 울타리는 엔진을 끄기 앞에 등록의 closing 을 새로 적으므로, 그대로면 못 지난 것이다.
+        now = load_json(DEPTS, {"depts": {}})["depts"].get(name)
+        if now is not None and now.get("closing") == e.get("closing"):
+            sys.stderr.write("[destroy] %s: 닫기를 시작하지 못해 아무것도 옮기지 않음 — 잠시 뒤 다시\n" % name)
+            return actions
     # ★S8 M3: 내가 옮기는 동안을 표식으로 알린다 — **옮길 것이 실제로 있을 때만** 쓴다(표식 때문에
     #   빈 격리 항목이 생기면 그 자체가 새 쓰레기다). 이 창은 내 이동 둘(pack·workdir)을 덮고,
     #   위임한 `cys-dept down --purge-state` 의 state 이동은 그쪽이 자기 표식으로 덮는다.

@@ -1076,6 +1076,53 @@ class ScheduleFailureNotice(unittest.TestCase):
             self.assertNotIn("hunterpass", line)
             self.assertIn("뒤의 글", line)
 
+    def test_only_plain_words_survive(self):
+        """막을 꼴을 고르지 않고 남길 꼴을 고른다 — codex 1·2차가 낸 문자열과 그 이웃(모두 가짜)."""
+        for s, bad in (("POST https://hooks.example.test/sk-AbCdEfGh/WhisperingWillow 403", "Whisper"), ("GET /download/WhisperingWillow 403", "Whisper"),
+                       ("> Authorization: Basic dXNlcjpwYXNz", "dXNl"), ("x-key: AbCdEfGhIjKl", "AbCd"), ("id 550e8400-e29b-41d4 끝", "550e"),
+                       ("user@example.com 거절", "user@"), ("(dXNlcjpwYXNz)", "dXNl"), ("번호 123456789", "12345")):
+            self.assertNotIn(bad, G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + s), s)
+        name = G.schedule_ok_line("/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz")
+        self.assertNotIn("AbCd", name)
+        self.assertNotIn("1234", name)
+        for keep in ("weekly-report", "주보 알림", "owner-progress-gate-5min", "scan-dispatch-0800-arm", "phoenix-snapshot-6h", "backup2"):
+            self.assertIn("「%s」" % keep, G.schedule_ok_line(keep))
+        self.assertIn("backup-…", G.schedule_ok_line("backup-20261230"))
+        for keep in ("ModuleNotFoundError: No module named 'yaml'", "Permission denied", "role 'worker' absent", "연결이 끊겼습니다 (22) 404"):
+            self.assertIn(keep, G.schedule_fail_line("j", 3, "error", "command 비정상 종료(Some(1)): " + keep))
+
+    def test_recovery_goes_before_new_failures(self):
+        """한 회차 상한에 걸려도 풀림이 먼저 — 안 닿은 옛 실패 줄이 풀린 뒤에 나가지 않게."""
+        self.r.jobs = ["a", "b", "c", "d", "e", "z"]
+        self.r.drain_delivered = 0
+        self.r.set(3, at=10, job="z")
+        self.tick()
+        self.r.drain_delivered = 1
+        for j in self.r.jobs[:5]:
+            self.r.set(3, at=20, job=j)
+        self.r.set(0, at=21, ok_at=21, job="z")
+        self.tick()
+        self.assertIn("「z」 — 이어 실패하다가", self.r.told()[1][1])
+
+    def test_stuck_queue_stops_at_the_first_refusal(self):
+        self.r.jobs = ["a", "b", "c"]
+        for j in self.r.jobs:
+            self.r.set(3, at=10, job=j)
+        self.r.enqueue_rc = 1
+        self.tick()
+        self.assertEqual((len(self.r.told()), self.r.drains), (1, []), "막힌 큐를 줄마다 기다리지 않는다")
+
+    def test_empty_list_without_results_keeps_memory(self):
+        """윈도우 = 데몬이 목록을 못 읽으면 결과까지 비어 보인다."""
+        self.r.set(3, at=10)
+        self.tick()
+        jobs, res = self.r.jobs, self.r.results
+        self.r.jobs, self.r.results = [], {}
+        self.tick()
+        self.r.jobs, self.r.results = jobs, res
+        self.tick()
+        self.assertEqual(len(self.r.told()), 1)
+
     def assertNoPiece(self, secret, line, n=6):
         hit = [secret[i:i + n] for i in range(len(secret) - n + 1) if secret[i:i + n] in line]
         self.assertEqual(hit, [], line)

@@ -134,7 +134,7 @@ export interface Msg {
   /** (kfix ④) 이 말과 같은 글이 마스터 쪽 대기에 들어간 것을 봤다(queue-operation enqueue) — 단계가 바뀌어도(오래 걸려요 등) 대기에서 빠짐(remove)을 이 말에 잇는 근거. */
   queuedSeen?: boolean;
   /** (F05) 받아 둔 것을 본 세션과 읽은 자리 · 복원 확인 중에는 저장한 자리를 지킨다. */
-  queue?: { sid: string; off: number; restored?: "pending" | "checked" };
+  queue?: { sid: string; off: number; restored?: "pending" | "checked" | "failed" };
   /** (TICKET=cysr-chat-held-win · ⓑ) 상태 확인 늦음으로 연달아 붙잡힌 횟수 — 상태가 한 번 제때 확인되면 지움 */
   slowHolds?: number;
   /** (TICKET=cysr-1118-ui ①) 이 말에 이어진 마스터 과정(도구·중간 글·생각 표지) — 진행 줄·「과정 보기」 재료 · 메모리만(화면 저장소 0 = NFR-S3) */

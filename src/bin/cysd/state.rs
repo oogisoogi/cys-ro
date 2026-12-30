@@ -7123,10 +7123,15 @@ impl Daemon {
     }
 
     pub fn remove_tombstone(&self, role: &str) {
+        self.remove_tombstones(&[role.to_string()]);
+    }
+
+    /// 여러 묘비를 한 잠금 안에서 걷는다 — 그 사이에 도는 다른 저장이 일부만 걷힌 모습을 파일에 적지 못한다.
+    pub fn remove_tombstones(&self, roles: &[String]) {
         let mut tombstones = self.tombstones.lock().unwrap();
-        tombstones.remove(role);
+        tombstones.retain(|t| !roles.contains(t));
         if let Some(removed) = self.tombstones_unread.lock().unwrap().as_mut() {
-            removed.insert(role.to_string());
+            removed.extend(roles.iter().cloned());
         }
     }
 

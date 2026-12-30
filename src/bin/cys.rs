@@ -16152,10 +16152,11 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 걷은 뒤에는 묘비가 옛 대화를 가려 주지 않으므로 `start_new` 가 대신 가린다.
     //   저장 목록을 못 읽었으면(기동이 보류될 자리) 걷지 않는다 — 그때는 묘비가 가린다.
     let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok());
-    //   한 번의 부름으로 걷는다(TICKET=cysr1130-rust-1230): 모두 걷히거나 하나도 안 걷히므로 사이에 끊겨도 한 자리만 닫힌 모습이 없고, 답이 곧 확인이라 다시 읽지 않는다.
+    //   한 번의 부름으로 걷는다(TICKET=cysr1130-rust-1230): 모두 걷히거나 하나도 안 걷히므로 사이에 끊겨도 한 자리만 닫힌 모습이 없고, 답이 곧 확인이다. 답을 못 받았을 때만 목록을 읽어 본다(걷히고 답만 사라진 경우 · codex 1R).
     //   걷힌 뒤에 보이는 묘비는 「여는 사이 사용자가 닫음」 이다. 못 걷었으면(거절 · 이 부름을 모르는 앞 판 데몬) 옛 묘비이므로 건너뛰지 않는다 — 다시 연 자리는 데몬이 지운다.
     let roles: Vec<&str> = plan.iter().map(|(role, _, _)| *role).collect();
-    let cleared = start_new && request("tombstone.set", json!({"roles": roles, "remove": true})).is_ok();
+    let gone = |now: &Value| now["tombstones"].is_array() && !roles.iter().any(|role| role_closed_by_person(now, role));
+    let cleared = start_new && (request("tombstone.set", json!({"roles": roles, "remove": true})).is_ok() || gone(&topology()));
     // 새로 시작하는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
     let seat_row = |rows: &[Value], role: &str| if start_new { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
@@ -64675,12 +64676,12 @@ mod b360_tests {
 
     /// TICKET=cysr1129-join-1230 — 처음부터 여는 부트는 첫 좌석을 열기 앞에 묘비를 모두 걷고, 그 뒤로는 안 건드린다: 거기서 끊겨도 일꾼이 닫힌 자리로 남지 않고,
     /// 여는 사이 사용자가 다시 닫은 창의 묘비(여기서는 좌석을 만든 순간 다시 섬)도 남아 다음 부트가 그 창을 열지 않는다.
-    /// TICKET=cysr1130-rust-1230 — 걷기는 한 번의 부름이다(둘로 나누면 그 사이에 끊겨 한 자리만 닫힌 모습이 남는다). 걷은 바로 뒤의 조회가 한 번 실패해도
+    /// TICKET=cysr1130-rust-1230 — 걷기는 한 번의 부름이다(둘로 나누면 그 사이에 끊겨 한 자리만 닫힌 모습이 남는다). 걷은 바로 뒤의 조회가 한 번 실패하거나 걷기의 답만 사라져도
     /// 새로 닫힌 자리를 알아본다(전에는 확인 조회가 실패하면 부트가 끝날 때까지 새 묘비를 안 봤다).
     #[cfg(unix)]
     #[test]
     fn a_fresh_boot_clears_the_closings_only_before_the_first_seat() {
-        for next_read_fails in [false, true] {
+        for lost in ["없음", "바로 뒤의 조회", "걷기의 답"] {
             let pack = R2cPack::new();
             let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
             let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -64692,8 +64693,8 @@ mod b360_tests {
                 "tombstone.set" => {
                     let mut now = told.lock().unwrap();
                     now.retain(|t| !tombstone_roles(p).contains(t));
-                    fail_once = next_read_fails && now.is_empty();
-                    r2c_ok(json!({}))
+                    fail_once = lost == "바로 뒤의 조회" && now.is_empty();
+                    if lost == "걷기의 답" { r2c_reply("internal: applied, but the answer is lost") } else { r2c_ok(json!({})) }
                 }
                 "surface.list" => r2c_ok(json!({"surfaces": []})),
                 "surface.create" => {
@@ -64710,7 +64711,7 @@ mod b360_tests {
             path.push(std::env::var_os("PATH").unwrap_or_default());
             envs.push(("PATH", path));
             let (_, out, err) = r2c_child("boot", &daemon, &envs);
-            let text = format!("바로 뒤의 조회 실패 = {next_read_fails}\n{out}\n{err}");
+            let text = format!("잃은 것 = {lost}\n{out}\n{err}");
             assert_eq!(r2c_count(&daemon.calls(), "tombstone.set"), 1, "묘비를 나눠 걷었다 · {text}");
             assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다 · {text}");
             assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다 · {text}");

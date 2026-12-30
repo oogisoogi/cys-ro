@@ -11033,11 +11033,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     ));
                 }
             }
-            for role in &roles {
-                if remove {
-                    daemon.remove_tombstone(role);
-                } else {
-                    let mut tombs = daemon.tombstones.lock().unwrap();
+            if remove {
+                daemon.remove_tombstones(&roles);
+            } else {
+                let mut tombs = daemon.tombstones.lock().unwrap();
+                for role in &roles {
                     tombs.insert(role.clone());
                     // 폐역이면 role-map 에서도 제외(살아있는 surface 는 close_surface 가 별도 처리 — 여기선 선언만).
                     daemon.roles.lock().unwrap().remove(role);
@@ -13355,7 +13355,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 && crate::usage::lineage_proves_not_top_hook(lineage());
             *surface.repin_anchor.lock().unwrap() = if not_top { prev_anchor } else { Some(path.clone()) };
             // 같은 대화를 다른 계정에서 다시 열었으면 그 계정을 지금 읽어 적는다(감시 틱 앞에 꺼지면 앞 계정으로 되살아났다).
-            crate::usage::observe_reopened_account(daemon, &surface, prev_registered.as_deref(), &path);
+            if !not_top {
+                crate::usage::observe_reopened_account(daemon, &surface, prev_registered.as_deref(), &path);
+            }
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
         }
 
@@ -28971,7 +28973,8 @@ mod tests {
             // 대조: 같은 계정에서 다시 연 것 · 다른 대화의 등록은 프로세스를 찾지 않는다(찾았다면 /wrong 이 적힌다).
             assert_eq!(cut_off(read, "/acct", R3_A, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
             assert_eq!(cut_off(read, "/acct2", R3_B, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
-            // claude 가 안 보이면 적힌 값을 건드리지 않는다(감시 틱이 읽는다).
+            // claude 가 안 보이거나 보여도 못 읽으면 적힌 값을 건드리지 않는다(감시 틱이 다시 읽는다).
+            assert_eq!(cut_off(read, "/acct2", R3_A, Some((60, EnvRead::ReadFailed))), on("/acct"), "앞서 읽음 = {read}");
             assert_eq!(cut_off(read, "/acct2", R3_A, None), on("/acct"), "앞서 읽음 = {read}");
         }
         // 좌석 안에서 다른 계정으로 돌린 `claude -p` 의 등록 — 좌석의 claude 는 그대로(pid 50)라 계정도 그대로다.

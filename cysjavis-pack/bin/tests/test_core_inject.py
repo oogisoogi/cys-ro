@@ -283,7 +283,8 @@ SCEN = {"A": (t_A, {}), "B": (t_B, {"ceo": True}), "C": (t_C, {}), "D": (t_D, {}
 
 def scenario(key, mutate=None):
     fn, kw = SCEN[key]
-    tmp = tempfile.mkdtemp(prefix="core-%s-" % key)
+    # 실리는 글에는 팩 경로가 세 번쯤 들어간다. 「전형」 은 짧은 집(~/.cys/pack)이므로 긴 임시 폴더(맥 러너 49자 = 상한까지 6자 · 57자면 넘침)에서 재지 않는다.
+    tmp = tempfile.mkdtemp(prefix="core-%s-" % key, dir=None if os.name == "nt" else os.path.realpath("/tmp"))
     try:
         pack = make_pack(tmp, **kw)
         if mutate:

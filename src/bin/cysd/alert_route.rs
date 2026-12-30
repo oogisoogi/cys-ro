@@ -1893,6 +1893,8 @@ pub enum EnqueueErr {
     Frozen,
     /// ★적재 직전에 그 좌석이 더는 지목한 역할의 보유자가 아니다(인계 경쟁).
     RoleChanged,
+    /// ★1.1.30(N3) 느낌표로 시작하는 글 — 받는 좌석의 입력칸이 명령으로 실행한다(`cys::shell_sign`).
+    ShellSign,
 }
 
 impl EnqueueErr {
@@ -1903,6 +1905,7 @@ impl EnqueueErr {
             EnqueueErr::EmptySeat => "empty_seat",
             EnqueueErr::Frozen => "delivery_frozen",
             EnqueueErr::RoleChanged => "role_changed",
+            EnqueueErr::ShellSign => cys::shell_sign::CODE,
         }
     }
 }
@@ -1937,6 +1940,10 @@ pub fn enqueue_into_seat(
     freeze_guard: FreezeGuard,
     ttl_secs: Option<u64>,
 ) -> Result<(String, usize), EnqueueErr> {
+    if cys::shell_sign::runs(&text) {
+        eprintln!("[cysd] shell_sign: {origin} 의 글이 느낌표로 시작해 surface:{sid} 큐에 넣지 않음");
+        return Err(EnqueueErr::ShellSign);
+    }
     let (entry, depth) = {
         let surfaces = daemon.surfaces.lock().unwrap();
         let surface = surfaces.get(&sid).cloned().ok_or(EnqueueErr::SeatGone)?;
@@ -3201,7 +3208,8 @@ fn hold_reason_for(e: EnqueueErr) -> HoldReason {
     match e {
         EnqueueErr::SeatGone => HoldReason::NoCso,
         // 인계가 끝나 결속이 바뀐 것 — 다음 배차에서 **새 보유자**를 다시 고른다.
-        EnqueueErr::RoleChanged => HoldReason::NoCso,
+        // ShellSign = 데몬 경보는 늘 `[` 로 시작하므로 여기 오지 않는다(컴파일러가 요구하는 팔).
+        EnqueueErr::RoleChanged | EnqueueErr::ShellSign => HoldReason::NoCso,
         EnqueueErr::QueueFull => HoldReason::QueueHeadroom,
         EnqueueErr::EmptySeat => HoldReason::EmptySeat,
         EnqueueErr::Frozen => HoldReason::Paused,

@@ -326,6 +326,20 @@ pub(crate) fn agy_door_blocks_auto_send(surface: &crate::state::Surface, params:
             && cys::agy_door::launch_refusal("", Some(text)).is_some())
 }
 
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 느낌표로 시작하는 글을 이 좌석에 넣지 말아야 하는가(글 모양은 부른 쪽이 이미 봄).
+/// 대상 = 에이전트가 앉은 좌석뿐(맨 셸에서는 `!` 가 그 셸의 글자다). 사람이 친 것은 그대로 둔다 = `human` 표시 ∧ (앱의 표 ∨ 좌석 밖에서
+/// 부름 ∨ 부른 쪽을 못 가리는 OS). 좌석이 `human` 을 스스로 실어도 좌석으로 판정되면 통하지 않는다.
+fn shell_sign_refused(daemon: &Daemon, surface: &Arc<crate::state::Surface>, params: &Value, caller_pid: Option<u32>) -> bool {
+    use crate::caller_session::CallerClass;
+    if !crate::alert_route::seat_is_agent_backed(surface) {
+        return false;
+    }
+    let human = params.get("human").and_then(|v| v.as_bool()).unwrap_or(false);
+    !(human
+        && (operator_token_ok(daemon, params)
+            || matches!(crate::answer_gate::caller_class(daemon, caller_pid), CallerClass::Outside | CallerClass::Unsupported)))
+}
+
 fn reject_send(
     daemon: &Daemon,
     sid: u64,
@@ -8722,6 +8736,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     ))
                 }
             };
+            // ★1.1.30(N3) 느낌표로 시작하는 글은 전하지 않는다 — 정비 보류(재생) · 승인 창 관문 · 큐보다 **앞**이라 어느 길로도 안 들어간다(바이트 0).
+            let one_piece = ["queued", "clear_first"].iter().any(|k| params.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
+            if (if one_piece { cys::shell_sign::runs(&text) } else { cys::shell_sign::runs_typed(&text) })
+                && shell_sign_refused(daemon, &surface, &params, caller_pid)
+            {
+                return Reply::Single(reject_send(
+                    daemon, sid, "surface.send_text", cys::shell_sign::CODE, cys::shell_sign::REFUSAL, caller_pid, &id,
+                ));
+            }
             // ★1.1.8 U2(AUTO-UPDATE-118 §3-3): 자동 갱신 정비 모드 동안 사람이 아닌 입력은 배달하지 않고 영속 보류 로그에
             //   fsync 뒤 ACK(`held:true`) — 갱신 뒤 새 데몬이 정확히 한 번 재생한다(사람 키보드 = 막지 않음 · S5 재검사가 잡는다).
             //   ★(codex 1.1.25 1R 2절) 순환의 `/clear`(비우고 제출 + 창이면 거절)는 보류하지 않고 거절한다 — 늦게 들어가면 그 사이의 대화를 비운다.
@@ -9702,6 +9725,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
+            // ★1.1.30(N3) 느낌표 **키** 하나도 같다 — 입력칸을 명령 모드로 바꾼다(그 뒤의 글이 실행된다).
+            if bytes.as_slice() == b"!" && shell_sign_refused(daemon, &surface, &params, caller_pid) {
+                return Reply::Single(reject_send(
+                    daemon, sid, "surface.send_key", cys::shell_sign::CODE, cys::shell_sign::REFUSAL, caller_pid, &id,
+                ));
+            }
             // ★1.1.8 U2(§3-3): 정비 모드 동안 Return 은 보류 로그로(재생 = 빈 본문 큐 항목 = 제출) · 그 밖 키는 거절(재생 불가 · 보낸 쪽이
             //   갱신 뒤 다시 보낸다 — 조용히 삼키지 않는다).
             if crate::update_hold::quiesced() {

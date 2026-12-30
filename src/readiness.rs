@@ -1382,6 +1382,8 @@ fn is_rule_line(line: &str) -> bool {
 /// empty is typed over - F1b):
 ///  ⓐ it starts at column 0 with at least [`PROMPT_TRAILER_RULE_MIN_RUN`] box characters - a draft row never starts at
 ///    column 0: claude draws every continuation row, pasted or soft-wrapped, two columns in (measured: fixtures c6, c10);
+///    ★1.1.30(TICKET=cysr1130-vendcore-1230 N5) 제목이 윗줄을 거의 채우면 앞 선이 그보다 짧거나 하나도 없다(` 제목… ─`). 그런 줄은
+///    claude 가 그리는 꼴 그대로일 때만 테두리다: 닫는 선이 **하나** ∧ 제목 양옆 빈칸이 **하나씩**. 두 칸 들여쓴 초안 줄은 그래서 여전히 거절된다;
 ///  ⓑ then one space, a label, one space and a run of box characters to the end; the label holds no box character, no `❯`
 ///    and not the adapter's `marker`;
 ///  ⓒ its display width equals `width` - the closing bottom border's - so it spans the box as the CLI draws it. A character
@@ -1392,9 +1394,7 @@ fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
     // ★1.1.22 v0152-core r3: H-PRED-8 은 판정부 슬라이스(`judge` ~ 판정부 끝)에서 계수 어휘 자체를 금지한다(:1415 `is_numbered_item_row` 와 같은
     //   관례) — 원작자 본문의 두 계수를 같은 값의 `find`·`nth`·`rposition` 으로 다시 썼다(판정 불변 · 원작자 시험 8 그대로 초록).
     let lead_end = line.find(|c: char| !is_box(c)).unwrap_or(line.len());
-    if line[..lead_end].chars().nth(PROMPT_TRAILER_RULE_MIN_RUN - 1).is_none() {
-        return false; // ⓐ - a leading space also lands here (no leading box run)
-    }
+    let short_lead = line[..lead_end].chars().nth(PROMPT_TRAILER_RULE_MIN_RUN - 1).is_none(); // a leading space also lands here
     let rest: Vec<char> = line[lead_end..].chars().collect();
     let trail = rest.iter().rposition(|c| !is_box(*c)).map_or(rest.len(), |p| rest.len() - 1 - p);
     if trail == 0 {
@@ -1404,6 +1404,9 @@ fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
     let Some(label) = mid.strip_prefix(' ').and_then(|m| m.strip_suffix(' ')) else {
         return false; // ⓑ - the label is set off by one space on each side
     };
+    if short_lead && (trail != 1 || label.starts_with(char::is_whitespace) || label.ends_with(char::is_whitespace)) {
+        return false; // ⓐ - 앞 선이 짧으면 그려진 꼴 그대로일 때만
+    }
     if label.trim().is_empty()
         || label.chars().any(is_box)
         || label.contains('❯')
@@ -1417,11 +1420,13 @@ fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
 /// Display width of `s` in terminal cells, or `None` when a character's width is not certain here: 1 for ASCII, Latin,
 /// Greek, Cyrillic letters, general punctuation and box drawing; 2 for Hangul and CJK; anything else (emoji, combining
 /// marks, format characters) is unknown (the caller then fails toward Draft).
+/// ★1.1.30(N5) 화살표(U+2190~21FF)와 글자꼴 체크 · 가위표(U+2713~2718)는 claude 가 1칸으로 그린다(원작자 실측 표) → 셈에 넣는다. 그림 문자(🚀 · ✅)는
+/// 1.1.22 의 정함(master#c04a50e1 · 사람 초안을 빈 칸으로 읽는 쪽이 더 나쁨) 그대로 모름으로 둔다.
 fn cell_width(s: &str) -> Option<usize> {
     s.chars().try_fold(0usize, |n, c| {
         let w = match c as u32 {
             0x20..=0x7E | 0xA0..=0x24F | 0x370..=0x3FF | 0x400..=0x482 | 0x48A..=0x4FF | 0x2010..=0x2027 | 0x2030..=0x205E
-            | 0x2500..=0x259F => 1,
+            | 0x2190..=0x21FF | 0x2500..=0x259F | 0x2713..=0x2718 => 1,
             0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF
             | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => 2,
             _ => return None,
@@ -6346,6 +6351,63 @@ mod tests {
         }
         assert_eq!(cell_width("진행률"), Some(6));
         assert_eq!(cell_width("🚀"), None, "emoji width is not counted here (fails toward Draft)");
+    }
+
+    /// ★1.1.30 N5 — `lead` 개의 앞 선 + 빈칸 + 잘린 제목 + 빈칸 + 닫는 선 `tail` 개(전체 `width` 칸 · 만든 줄).
+    fn n5_top(lead: usize, width: usize, tail: usize) -> String {
+        let n = width - lead - tail - 3;
+        let title: String = "seat-title-that-fills-the-line-".chars().cycle().take(n).collect();
+        format!("{} {title}\u{2026} {}", "\u{2500}".repeat(lead), "\u{2500}".repeat(tail))
+    }
+
+    fn n5_width() -> usize {
+        MAC_C1.lines().rfind(|l| is_rule_line(l)).expect("bottom border").trim_end().chars().count()
+    }
+
+    /// N5 본론: 제목이 윗줄을 채워 앞 선이 0~7 인 빈 상자 = 빈 입력(고치기 전 = 앞 말이 메아리로 남아 있으면 「쓰다 만 글」 로 읽어 메시지가 기다림).
+    /// 화살표 · 체크가 든 제목도 같다. 견본 = 우리 맥 2.1.335 실화면(c1)의 윗선만 바꾼 것.
+    #[test]
+    fn n5_empty_box_under_a_title_that_fills_the_top_border_reads_empty() {
+        let w = n5_width();
+        let mut tops: Vec<String> = (0..PROMPT_TRAILER_RULE_MIN_RUN).map(|lead| n5_top(lead, w, 1)).collect();
+        for title in ["seat \u{2192} ready", "\u{2713} \u{ac80}\u{c0ac} \u{b05d}"] {
+            let cells = cell_width(title).unwrap_or(0);
+            tops.push(format!("{} {title} \u{2500}", "\u{2500}".repeat(w - 3 - cells)));
+        }
+        let wrong: Vec<&String> = tops
+            .iter()
+            .filter(|t| {
+                let s = mac_c1_with_top(t);
+                !composer_edit_region_empty(&s, "❯", None) || composer_layout_why(&s, "❯", None, Some(true)) != "ok"
+            })
+            .collect();
+        assert!(wrong.is_empty(), "an idle composer read as a draft under: {wrong:#?}");
+    }
+
+    /// N5 되돌이 막이(고치기 전에도 초록): 그려진 꼴이 아닌 줄은 여전히 테두리가 아니고, 진짜 초안은 여전히 초안이다.
+    #[test]
+    fn n5_look_alike_rows_and_real_drafts_stay_drafts() {
+        let w = n5_width();
+        let zero = n5_top(0, w, 1);
+        let three = n5_top(3, w, 1);
+        for (name, top) in [
+            ("two columns in, box width", format!(" {}", n5_top(0, w - 1, 1))),
+            ("two columns in, three box characters", format!("  {}", n5_top(3, w - 2, 1))),
+            ("one cell too narrow", n5_top(0, w - 1, 1)),
+            ("one cell too wide", n5_top(0, w + 1, 1)),
+            ("two closing box characters", n5_top(0, w, 2)),
+            ("short lead, two closing box characters", n5_top(3, w, 2)),
+            ("two spaces before the closing character", zero.replacen("\u{2026} ", "  ", 1)),
+            ("the prompt marker inside the title", zero.replacen("title", "ti❯le", 1)),
+            ("a box character inside the title", three.replacen("title", "ti\u{2500}le", 1)),
+        ] {
+            assert!(!is_labelled_top_border(&top, "❯", w), "{name}: {top:?}");
+            assert!(!composer_edit_region_empty(&mac_c1_with_top(&top), "❯", None), "{name}: {top:?}");
+        }
+        for top in [&zero, &three] {
+            let s = mac_c1_with_top(top).replace("❯\u{a0}", "❯\u{a0}typed but unsent");
+            assert!(!composer_edit_region_empty(&s, "❯", None), "a real draft read as empty under {top:?}");
+        }
     }
 
     /// I-3 진단 사유(우리에만 있는 `composer_layout_why`): 이름표 윗선 상자의 꼬리가 닫힌 상자 모양이 **아닐** 때(괘선 둘 = 장식 괘선을 쓰는

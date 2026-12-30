@@ -2762,8 +2762,9 @@ fn check_approvals(
                 debounce.insert(wake_key, now);
             }
         }
-        // 같은 화면에 카드가 서는 창도 맞았으면 카드가 알린다.
-        s.question_seen_at.store(if no_card_window && !any_match { now as u64 } else { 0 }, Ordering::Relaxed);
+        // 카드가 실제로 서 있으면 카드가 알린다(같은 글 억제로 카드가 안 섰으면 이 신호가 알린다 · codex 7R).
+        let carded = any_match && daemon.has_pending_daemon_approval(s.id);
+        s.question_seen_at.store(if no_card_window && !carded { now as u64 } else { 0 }, Ordering::Relaxed);
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
         // 해소돼도 feed 항목이 영구 pending으로 남아 배지를 오염시키던 생명주기 부재를

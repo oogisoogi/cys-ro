@@ -3591,6 +3591,16 @@ BD_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "
 BD_MAX_WORDS = 64                                                                  # 펼친 낱말 수 상한(넘으면 앞쪽만 본다)
 
 
+# 따옴표나 역슬래시로 막힌 `*?[{}` 는 글자 그대로다 — 펼치는 것과 섞이지 않게 표식으로 바꿔 두고, 자리를 볼 때와 안쪽 셸에 넘길 때 되돌린다.
+BD_LIT = {c: chr(0xE0B0 + i) for i, c in enumerate("*?[{}")}
+BD_UNLIT = {ord(v): k for k, v in BD_LIT.items()}
+
+
+def _bd_mark(command):
+    cleaned, mask = scan_shell(command)
+    return "".join(BD_LIT.get(c, c) if m != "u" else c for c, m in zip(cleaned, mask))
+
+
 def _bd_native(p):
     """Git Bash 표기(`/c/Users/…`)를 윈도우 표기로. 드라이브가 아닌 `/…` 는 모르는 자리(None) — 뿌리는 부르는 쪽이 먼저 본다."""
     if os.name != "nt" or not p.startswith("/"):
@@ -3641,7 +3651,7 @@ def _bd_braces(w):
 def _bd_big_delete(command, cur, env, whole=None, depth=0):
     """거절 사유(집 폴더·뿌리·공용 캐시 통째)를 (자리, 한국어, 영어)로 · 아니면 None. env: 이름 → [값] 또는 None(모름)."""
     whole = whole or command
-    prepared, err = cso_prepare(heredoc_blank(command)[0])
+    prepared, err = cso_prepare(_bd_mark(heredoc_blank(command)[0]))
     tokens = None if err else _tokenize(prepared)
     if not tokens:
         return None
@@ -3705,6 +3715,7 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
         p = _bd_native(p)
         if p is None or any(c in p for c in "*?["):
             return None
+        p = p.translate(BD_UNLIT)
         r = _bd_key(_bd_real(p))
         for g, ko, en in _bd_guarded():
             k = _bd_key(g)
@@ -3759,7 +3770,7 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
             elif head == "cd":
                 to = [a for a in args if a == "-" or not a.startswith("-")]
                 got = words(to[0]) if to else words("~")
-                new = full(got[0]) if len(got) == 1 and got[0] != "-" else None
+                new = full(got[0].translate(BD_UNLIT)) if len(got) == 1 and got[0] != "-" else None
                 new = _bd_native(new) if new else None
                 cur = new if new and os.path.isdir(new) else None
             elif head in ("pushd", "popd"):
@@ -3774,9 +3785,9 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
                             return hit
             elif depth < NESTED_SHELL_MAX_DEPTH and _shell_exec_name(seg[i]) is not None:
                 inner = _nested_shell_script(seg, i)[0]
-                hit = _bd_big_delete(inner, cur, here, whole, depth + 1) if inner else None
+                hit = _bd_big_delete(inner.translate(BD_UNLIT), cur, here, whole, depth + 1) if inner else None
             elif depth < NESTED_SHELL_MAX_DEPTH and head == "eval":
-                hit = _bd_big_delete(" ".join(w for a in args for w in words(a)[:1]), cur, here, whole, depth + 1)
+                hit = _bd_big_delete(" ".join(w for a in args for w in words(a)[:1]).translate(BD_UNLIT), cur, here, whole, depth + 1)
             if hit:
                 return hit
         for c in sep:                                       # `( … )` 안에서 옮긴 자리·정한 이름은 밖으로 나오지 않는다

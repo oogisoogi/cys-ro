@@ -161,6 +161,16 @@ def hook(top, name, source, cutter=False):
     return r.returncode, calls(env)
 
 
+def runner(top, name):
+    """제품 훅이 실제로 고른 상한 실행기(`k:<경로>` = timeout 프로그램 · `sh` = 셸 감시) — 초록이 무엇을 거친 초록인지 읽히게."""
+    st = os.path.join(top, name, "state")
+    for f in sorted(os.listdir(st)):
+        if f.startswith("timeout-kind."):
+            with io.open(os.path.join(st, f), encoding="utf-8", errors="replace") as h:
+                return h.readline().strip()
+    return "기록 없음"
+
+
 def pick(got, *head):
     return next((c for c in got if c["argv"][:len(head)] == list(head)), None)
 
@@ -210,6 +220,7 @@ def main():
             c = pick(got, *head)
             ok = rc == 0 and c is not None and c["ok"]
             say("PASS" if ok else "FAIL", name, c)
+            print("     이 줄이 쓴 실행기 = %s" % runner(top, "p-" + src))
             fails += not ok
         print("HOOK-CALLER-CHAIN-OK" if not fails else "%d 줄 끊김 — 데몬이 이 호출의 좌석을 찾지 못한다" % fails)
         return 1 if fails else 0

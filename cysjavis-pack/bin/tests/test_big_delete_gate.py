@@ -44,6 +44,8 @@ DENY = [
     ("변수에 담은 캐시", "worker", 'D=~/.cache; rm -rf "$D"'),
     ("되풀이로 캐시 둘", "worker", 'for d in ~/.cache ~/.npm; do rm -rf "$d"; done'),
     ("셸 안의 셸", "worker", "bash -c 'rm -rf ~/.cache'"),
+    ("따옴표 밖의 별표", "worker", 'rm -rf "$HOME/.cache/"*'),
+    ("셸 안의 셸 · 별표", "worker", 'bash -c "rm -rf ~/.cache/*"'),
     ("감싼 명령", "worker", "sudo rm -r --force ~/.cache"),
 ]
 # 통과해야 하는 것
@@ -63,6 +65,10 @@ PASS_ = [
     ("다른 컴퓨터의 명령", "worker", "ssh host 'rm -rf ~/.cache'"),
     ("파일만 지움(-r 없음)", "worker", "rm -f ~/.cache/list.txt"),
     ("역할 없는 창", "", "rm -rf ~/.cache"),
+    ("따옴표 안의 별표 = 이름이 * 인 것 하나", "worker", 'rm -rf "$HOME/.cache/*"'),
+    ("막아 둔 별표", "worker", "rm -rf ~/.cache/\\*"),
+    ("따옴표 안의 묶음 표기", "worker", 'rm -rf "$HOME/{.cache,.npm}"'),
+    ("셸 안의 셸에서 따옴표 안의 별표", "worker", """bash -c 'rm -rf "$HOME/.cache/*"'"""),
     ("이름이 ~ 인 폴더", "worker", "rm -rf './~'"),
 ]
 

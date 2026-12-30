@@ -2,7 +2,7 @@
 """좁은 창 접기 게이트 — TICKET=cysr1130-vendpack-1230 S1(수동 실행 — CI 미배선).
 
 실제 번들 + __TAURI__ 대역. 한 묶음(탭 없음)에 master + cso + 워커 1~8 을 두고 창 폭 1920·2560 에서 좌석마다 자리·크기·글자 칸 수를 잰다.
-결과 JSON 을 남긴다: 고치기 전 번들과 고친 번들로 각각 돌려 narrow_compare 로 견준다(44칸 이상이던 화면 = 자리까지 똑같아야 한다).
+결과 JSON 을 남긴다: 고치기 전 번들과 고친 번들로 각각 돌려 NARROW_BASE=<앞 결과> 로 견준다(44칸 이상이던 화면 = 자리까지 똑같아야 한다).
 단언: 콘솔 오류 0 · 가로 넘침 0 · 좌석 수 그대로 · 저장된 배치(cys-layout-v2)가 접힘 앞뒤 같음 · (NARROW=on) 접힌 화면의 가장 좁은 칸이 앞보다 넓다.
 실행: GATE_DIST=<번들> CHROME_PATH=<chrome-headless-shell> <playwright python3> ui/e2e/narrow_gate.py <결과.json> [캡처폴더] [워커 수들] [폭들]
 환경: NARROW_MOVE=1 = 움직임 시험을 더함(첫 폭·첫 워커 수) · NARROW_FLAG=0 = 깃발 끔(localStorage cys-narrow-fold=0).
@@ -106,6 +106,15 @@ def main() -> int:
                       f"접힌 화면에서 끈 마스터 폭이 저장되고 남음({t0['ratio']:.3f} → {t1['ratio']:.3f} · 폭 {m1}) · 오른쪽 배치는 그대로")
         br.close()
     httpd.shutdown()
+    if os.environ.get("NARROW_BASE"):                    # 고치기 전 결과와 견줌: 44칸 이상이던 화면 = 자리까지 같음 · 아래였으면 접혀서 넓어짐 · 배치 나무는 늘 같음
+        base = json.loads(Path(os.environ["NARROW_BASE"]).read_text(encoding="utf-8"))
+        cols = lambda s: min(x["cols"] for x in s["ps"] if x["sid"] != 1)
+        lines = lambda s: len({x["y"] for x in s["ps"] if x["sid"] != 1})
+        tree = lambda s: [w.get("tree") for w in json.loads(s["layout"])["workspaces"]]
+        for k, st in res.items():
+            b = base[k]
+            good = b["ps"] == st["ps"] if cols(b) >= 44 else lines(st) > 1 and cols(st) >= 44
+            sbg.check(good and tree(b) == tree(st), f"{k}: 앞 {cols(b)}칸 {lines(b)}줄 → 뒤 {cols(st)}칸 {lines(st)}줄 · 자리 {'같음' if b['ps'] == st['ps'] else '바뀜'} · 저장 배치 {'같음' if tree(b) == tree(st) else '다름'}")
     out.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     print("RESULT:", "PASS" if not sbg.failures else f"FAIL ({len(sbg.failures)})")
     return 0 if not sbg.failures else 1

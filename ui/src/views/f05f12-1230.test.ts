@@ -45,7 +45,7 @@ describe("F12", () => {
     expect(m.sentAt).toBeNull();
     expect([m.requestId, m.sentText, m.wrote, m.queuedSeen, m.unsure]).toEqual(Array(5).fill(undefined));
     expect(m.notBefore).toBe(st.now + HELD_REFUSED_BACKOFF_MS);
-    expect(m.note).toContain("작업 화면에서 답해 주세요");
+    expect(m.note).toContain("작업 화면에서 답하고 대화 화면으로 돌아오시면 보낼게요"); // (1.1.30 · 11-3) 작업 화면에 있는 동안은 저절로 안 나간다
     expect(mem.get(HOLD_KEY)).toContain("첫 말");
     await core.poll();
     st.now += HELD_REFUSED_BACKOFF_MS;

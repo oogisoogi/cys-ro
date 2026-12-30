@@ -229,7 +229,7 @@ describe("(1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 �
     const toasts: string[] = [];
     const writeText = (s: string) => (copied.push(s), clip === "됨" ? Promise.resolve() : clip === "거절" ? Promise.reject(new Error("no")) : new Promise<void>(() => {}));
     const code = new Bun.Transpiler({ loader: "ts" }).transformSync(fnText("copySeatSelection"));
-    const copySeatSelection = new Function("navigator", "toast", `${code}\nreturn copySeatSelection;`)({ clipboard: clip === "없음" ? undefined : { writeText } }, (_k: string, t: string) => void toasts.push(t));
+    const copySeatSelection = new Function("navigator", "toast", "stickyToast", "SEAT_COPIED_TOAST", `${code}\nreturn copySeatSelection;`)({ clipboard: clip === "없음" ? undefined : { writeText } }, (_k: string, t: string) => void toasts.push(t), (_id: string, _k: string, t: string) => void toasts.push(t), "seat-copied");
     const h = harness({ over: { IS_WINDOWS: win, copySeatSelection } });
     await h.makePane(5, "t");
     const t = h.terms[0] as Record<string, unknown> & { keyFn: H };
@@ -248,7 +248,7 @@ describe("(1.1.25 · sweep-cysui-1224 F31) 윈도우 Ctrl+C — 고른 글이 �
       await p.settle();
       expect(p.key()).toBe(true);
       expect(p.copied).toEqual(clip === "없음" ? [] : ["고른 글"]);
-      expect(p.toasts).toEqual(clip === "거절" || clip === "없음" ? ["복사하지 못했습니다"] : []);
+      expect(p.toasts).toEqual(clip === "거절" || clip === "없음" ? ["복사하지 못했습니다"] : clip === "됨" ? ["복사했어요"] : []); // (1.1.30 · 11-1) 된 것도 말한다 · 답이 없으면 된 척하지 않는다
     });
   it("글자 없는 곳을 끈 것 = 첫 Ctrl+C 부터 멈춤 · 클립보드에 쓰기 0", async () => {
     for (const blank of ["", "  \n "]) {

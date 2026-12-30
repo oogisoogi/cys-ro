@@ -16150,20 +16150,22 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     let fresh_start = !plan.is_empty() && plan.iter().all(|(role, _, _)| role_closed_by_person(&at_start, role));
     // 묘비는 첫 좌석을 열기 앞에 모두 걷는다(TICKET=cysr1129-join-1230): 부트가 도중에 끊겨도(부른 쪽의 시간 제한 · 앱 종료) 아직 못 연 자리가 「사용자가 닫은 자리」 로
     //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 걷은 뒤에는 묘비가 옛 대화를 가려 주지 않으므로 `start_new` 가 대신 가린다.
-    //   저장 목록을 못 읽었거나(기동이 보류될 자리) 걷기가 거절되면 묘비를 둔 채 연다 — 그때는 묘비가 가린다.
-    let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok()) && {
+    //   저장 목록을 못 읽었으면(기동이 보류될 자리) 걷지 않는다 — 그때는 묘비가 가린다.
+    let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok());
+    // 모두 걷힌 것을 본 뒤에야 다시 보이는 묘비가 「여는 사이 사용자가 닫음」 이다. 일부만 걷혔거나 다시 못 읽었으면 옛 묘비일 수 있어 건너뛰지 않는다(codex 2R).
+    let cleared = start_new && {
         for (role, _, _) in plan {
             let _ = request("tombstone.set", json!({"role": role, "remove": true}));
         }
         let now = topology();
-        !plan.iter().any(|(role, _, _)| role_closed_by_person(&now, role))
+        now["tombstones"].is_array() && !plan.iter().any(|(role, _, _)| role_closed_by_person(&now, role))
     };
     // 새로 시작하는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
     let seat_row = |rows: &[Value], role: &str| if start_new { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
     for (role, agent, mandatory) in plan {
         // 앞 좌석을 여는 사이에도 닫을 수 있어 역할마다 다시 읽는다. 좌석이 남아 있으면(죽은 `worker-2` 포함) 닫힌 것이 아니다 → 아래 되살리기로 간다.
-        if (start_new || !fresh_start) && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
+        if (cleared || !fresh_start) && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
             println!("· {agent}: 역할 '{role}' 은 사용자가 닫은 자리 — 열지 않음 · 다시 열려면 `cys launch-agent --role {role} --agent {agent}`");
             closed_by_user.push(role);
             continue;
@@ -64295,7 +64297,8 @@ mod b360_tests {
         let daemon = R2cDaemon::start(move |method, p| match method {
             "system.topology" => topology.clone(),
             "tombstone.set" => {
-                if let Some(tombs) = topology["result"]["tombstones"].as_array_mut() {
+                let refused = topology["result"]["test_refuses"] == p["role"]; // 시험만의 칸 — 이 묘비는 안 걷힌다
+                if let (false, Some(tombs)) = (refused, topology["result"]["tombstones"].as_array_mut()) {
                     tombs.retain(|t| *t != p["role"]); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
                 }
                 r2c_ok(json!({}))
@@ -64578,6 +64581,11 @@ mod b360_tests {
         let (_, report, text, calls) = p1_boot(&w, unread, None);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "resume_held", "{text}");
         assert_eq!(r2c_count(&calls, "tombstone.set"), 0, "{text}");
+        // 묘비가 일부만 걷혀도(CSO 의 것이 남음) 일꾼을 열되 닫은 옛 대화는 잇지 않는다.
+        let partly = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["cso", "worker"], "test_refuses": "cso"}));
+        let (_, report, text, calls) = p1_boot(&w, partly, None);
+        assert_eq!(r2c_role(&report, "worker")["outcome"], "launched", "{text}");
+        assert!(!p1_launch_line(&calls).contains("--resume"), "{text}");
         // 대조군: 기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것 · 다른 이름을 닫은 것은 일꾼을 닫은 것이 아니다 → 전처럼 연다.
         for tombs in [json!(["cso", "worker"]), json!(["worker-2", "reviewer-codex"]), json!([])] {
             let (rc, report, text, calls) = p1_boot(&w, topo(tombs.clone()), None);

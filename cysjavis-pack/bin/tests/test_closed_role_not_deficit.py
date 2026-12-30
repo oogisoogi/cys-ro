@@ -6,7 +6,8 @@
 
 고정하는 것
   A 편성: 닫은 일꾼은 안 세움 · 완결로 봄 · 죽은 일꾼(묘비 없음)은 전처럼 세움 · 새로 만드는 부서는 옛 묘비를 안 봄 · 못 읽으면 전처럼
-  B 부트: 닫은 일꾼만 없으면 `cys boot` 0번 · CSO 도 죽었으면 CSO 만 세움(`cys boot` 는 묘비를 안 보고 일꾼까지 연다)
+  B 부트: 닫은 일꾼만 없으면 `cys boot` 0번 · CSO 도 죽었으면 CSO 만 세움(1.1.28 까지의 `cys boot` 는 묘비를 안 보고 일꾼까지 연다)
+          · 닫은 일꾼 옆에 죽은 worker-2 가 남아 있으면 `cys boot`(되살리기) · 산 worker-2 면 0번
           · 둘 다 닫은 뒤의 선언은 처음부터 여는 것 = 전처럼 팀 전체
           · 여는 동안 `cys boot` 와 같은 잠금 · 남은 자리가 관문에 걸려 있으면 `cys boot`(채택은 그 길만 한다)
   C 점검(orchestra check): 닫은 자리를 요구하지 않고, 다시 여는 명령을 한 줄로 말함
@@ -170,6 +171,17 @@ class Bootstrap(unittest.TestCase):
         r, opened = self.run_boot([], ["master", "cso"])
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
         self.assertEqual(opened, ["boot --json"])
+
+    def test_a_dead_worker_2_next_to_a_closed_worker_is_revived_by_cys_boot(self):
+        # 러스트 `run_boot` 와 같은 뜻 — 그 자리의 좌석이 남아 있으면 닫힌 자리가 아니다(산 worker-2 면 모자란 것이 없다)
+        r, opened = self.run_boot(["worker"], ["master", "cso"], dead=["worker-2"])
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        self.assertEqual(opened, ["boot --json"], "죽은 worker-2 를 되살리지 않았다")
+
+    def test_a_live_worker_2_next_to_a_closed_worker_needs_nothing(self):
+        r, opened = self.run_boot(["worker"], ["master", "cso", "worker-2"])
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        self.assertEqual(opened, [])
 
     def test_dead_cso_opens_only_the_cso(self):
         r, opened = self.run_boot(["worker"], ["master"])

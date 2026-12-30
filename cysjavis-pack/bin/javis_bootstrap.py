@@ -2682,7 +2682,8 @@ def _boot_around_closed(py, closed, budget_s, env):
 def _open_missing_seats(py, closed, budget_s, env):
     """④ 의 다른 길 — 닫은 자리가 있을 때 모자란 자리만 하나씩 세운다 → `cys boot --json` 과 같은 꼴 (code, stdout, stderr).
 
-    `cys boot` 는 묘비를 보지 않고 기본 함대를 모두 열어, CSO 하나가 죽어도 사용자가 닫은 일꾼까지 다시 연다(579)."""
+    1.1.28 까지의 `cys boot` 는 묘비를 보지 않고 기본 함대를 모두 열어, CSO 하나가 죽어도 사용자가 닫은 일꾼까지 다시 연다(579).
+    1.1.29 부터는 `cys boot` 도 묘비를 본다(러스트 `run_boot`) → 이 길은 팩이 앱보다 새 판인 자리에만 필요하다(1.1.30 에서 뺄 수 있다)."""
     import javis_orchestra as _orch
     rows, err = [], []
     deadline = time.monotonic() + budget_s

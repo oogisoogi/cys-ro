@@ -11,7 +11,7 @@
 
 import { composeOutbound } from "./judge/outbound";
 import { approvalSeatsOf, masterRowOf, noOtherHumanInputSince, sendGate, type GateVerdict, type MasterRow } from "./judge/gate";
-import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, ACCEPTED_NOTE, QUEUE_GAP_NOTE, QUEUE_LOST, QUEUE_LOST_NOTE, QUEUE_REMOVED, QUEUE_REMOVED_NOTE, UNSURE, UNSURE_NOTE, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
+import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, ACCEPTED_NOTE, QUEUE_GAP_NOTE, QUEUE_LOST, QUEUE_LOST_NOTE, QUEUE_NORECORD_NOTE, QUEUE_REMOVED, QUEUE_REMOVED_NOTE, UNSURE, UNSURE_NOTE, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
 import { autoNext, dump, emptyBox, findTry, fromOld, gapsOf, load, masterFree, next, OUT_KEY, risky, standOf, UNKNOWN_AFTER_MS, wantsRead, type Box, type OutEvent, type OutRec } from "./judge/outbox"; // (sentmsg-1130) 보낸 말이 어디 있는지 — 여기 한 곳
 import { applyQueueEvent, autoHoldRemainingMs, queueEventOf, type AutoMsg } from "./judge/autostep";
 import { ConfirmBook } from "./confirm";
@@ -119,6 +119,7 @@ const SEEKING_NOTE = "앱을 다시 켜기 전에 보낸 말이에요 — 마스
 export const NOT_FREE_NOTICE = "마스터가 일하고 있거나 확인할 것이 떠 있어서 지금은 다시 보내지 않았어요 — 마스터가 쉬면 다시 눌러 주세요.";
 const LOOK_FAILED_NOTE = "마스터의 기록을 끝까지 읽지 못해 두 번 가지 않게 쓰지 않았어요 — 잠시 뒤 다시 눌러 주세요.";
 const UNSURE_AGAIN_NOTE = "마스터 기록에 같은 글이 있어요 — 이미 받았을 거예요. 답이 없을 때만 「다시 보내기」를 눌러 주세요(필요 없으면 「보내지 않기」).";
+const STORE_FAILED = "store_failed";
 const DISK_NOTICE = "앱 저장소에 쓸 수 없어요 — 지금 앱을 끄면 아직 안 보낸 말이 사라질 수 있어요.";
 /** 상자가 정한 까닭 코드 — 까닭이 풀리면 이 글도 거둔다. */
 const BOX_CODES: ReadonlySet<string | undefined> = new Set([RESTORED, NEWER, ORDER_WAIT, QUEUE_LOST, QUEUE_REMOVED, UNSURE, "no_answer_yet"]);
@@ -784,6 +785,10 @@ export class ChatCore {
   private disk: string | null = null;
   /** 켤 때 저장소를 못 읽었다 — 거기 남은 말을 덮어쓰지 않는다(이번 실행에서는 쓰지도 않는다). */
   private blind = false;
+  /** 저장소에 들어 있는 말(id). 여기 없는 말은 앱을 끄면 사라지지만, 다시 켤 때 「아직 안 보낸 말」 로 나오지도 않는다. */
+  private stored = new Set<string>();
+  /** 새 열쇠로 옮긴 것이 확인되기 전까지 남겨 둔 옛 열쇠. */
+  private oldKeys: string[] = [];
 
   private boxRec(id: string): OutRec | undefined {
     return this.box.recs.find((r) => r.id === id);
@@ -816,24 +821,43 @@ export class ChatCore {
       const base = this.box.last;
       const recs = old.recs.map((r) => ({ ...r, no: r.no + base, id: `r${r.no + base}` }));
       this.box = { ...this.box, last: base + old.last, recs: [...this.box.recs, ...recs] };
-      if (this.saveBox()) {
-        for (const k of [HOLD_KEY, QUEUED_KEY].filter((x) => !unread.has(x))) {
-          try {
-            this.d.store.remove(k);
-          } catch {
-            /* 못 지우면 다음에 한 번 더 옮긴다 — 어느 쪽이든 눌러야 나간다 */
-          }
-        }
-      }
+      this.oldKeys = [HOLD_KEY, QUEUED_KEY].filter((x) => !unread.has(x));
     }
+    this.stored = new Set(this.box.recs.map((r) => r.id)); // 옛 열쇠에 있는 말도 저장소에 있는 말이다
+    if (old.recs.length) this.saveBox();
     const msgs = this.box.recs.map((r) => this.project({ id: r.id, text: r.text, createdAt: r.at, sentAt: null, step: "held", thread: [], replies: [] }));
     this.s = { ...this.s, msgs: msgs.sort((a, b) => a.createdAt - b.createdAt) };
   }
 
-  /** 상자를 저장한다 — 쓰기는 이것이 참일 때만(아니면 다시 켤 때 같은 말이 또 나간다). */
-  private saveBox(): boolean {
+  /** 상자를 저장한다 — 참 = 저장소가 상자와 같다(한 번도 못 들어간 말은 빼고).
+   *  (sentfix-1230 S7) 다 안 들어가면 아직 저장소에 없는 말을 큰 것부터 빼고 나머지를 저장한다 — 큰 글 하나가 다른 말의 저장을 막지 않게.
+   *  drop = 저장소에 있는 이 말까지 뺀다(forget). */
+  private saveBox(drop?: string): boolean {
     if (this.blind) return false;
-    const s = dump(this.box);
+    const out = new Set([drop]);
+    const spare = this.box.recs.filter((r) => !this.stored.has(r.id) && r.id !== drop).sort((a, b) => b.text.length - a.text.length);
+    for (;;) {
+      const recs = this.box.recs.filter((r) => !out.has(r.id));
+      if (this.write(dump({ ...this.box, recs }))) {
+        this.stored = new Set(recs.map((r) => r.id));
+        break;
+      }
+      const big = spare.shift();
+      if (!big) return false;
+      out.add(big.id);
+    }
+    this.oldKeys = this.oldKeys.filter((k) => {
+      try {
+        this.d.store.remove(k);
+        return false;
+      } catch {
+        return true; // 못 지우면 다음에 한 번 더 옮긴다 — 어느 쪽이든 눌러야 나간다
+      }
+    });
+    return true;
+  }
+
+  private write(s: string | null): boolean {
     if (s === this.disk) return true;
     try {
       if (s === null) this.d.store.remove(OUT_KEY);
@@ -845,10 +869,18 @@ export class ChatCore {
     }
   }
 
+  /** 「보내는 중」 을 저장하지 못한 말을 써도 되는가 — 저장소에 「아직 안 보낸 말」 로 남아 있지 않을 때만(남으면 다시 켤 때 이미 간 말을 또 보내라고 권한다). 남아 있으면 먼저 뺀다. */
+  private forget(id: string): boolean {
+    return !this.stored.has(id) || (this.saveBox(id) && this.oldKeys.length === 0);
+  }
+
   /** 상자의 자리와 손을 화면의 말에 옮겨 적는다. 상자에 없는 말(읽힘 · 못 받음)은 세션 기록이 정한 단계 그대로. */
   private project(m: Msg): Msg {
     const r = this.boxRec(m.id);
-    if (!r) return m.hand === undefined && !m.tried && !m.risk ? m : { ...m, hand: undefined, tried: undefined, risk: undefined };
+    if (!r) {
+      const x: Msg = m.step === "checking" && m.note === SEEKING_NOTE ? { ...m, step: "slow", note: undefined } : m; // 볼 기록이 없어 찾기를 그만둔 말
+      return x.hand === undefined && !x.tried && !x.risk ? x : { ...x, hand: undefined, tried: undefined, risk: undefined };
+    }
     const s = standOf(this.box, r);
     const why = s.hand === "click" ? s.why : undefined;
     const t = r.tries.at(-1);
@@ -879,7 +911,7 @@ export class ChatCore {
     if (r.place === "writing") return refusedAtEnter || keep("accepted") || r.seen === "dropped" ? p : { ...p, step: "sending" };
     if (r.place === "put") return t?.result === "daemon" ? { ...p, step: "queued_hold" } : refusedAtEnter || keep("slow") ? p : { ...p, step: "injected", ...(BOX_CODES.has(m.code) ? { code: undefined, note: undefined } : {}) };
     if (r.place === "queued" || (why === undefined && r.q)) return keep("slow") ? p : { ...p, step: "accepted", code: undefined, note: p.unsure ? UNSURE_NOTE : ACCEPTED_NOTE };
-    if (why !== undefined) return { ...p, step: "checking", code: QUEUE_LOST, note: why === "gap" ? QUEUE_GAP_NOTE : QUEUE_LOST_NOTE };
+    if (why !== undefined) return { ...p, step: "checking", code: QUEUE_LOST, note: why === "norecord" || this.recordMissing ? QUEUE_NORECORD_NOTE : why === "gap" ? QUEUE_GAP_NOTE : QUEUE_LOST_NOTE };
     return keep("slow") ? p : { ...p, step: "checking", ...(BOX_CODES.has(m.code) && m.code !== "no_answer_yet" ? { code: undefined, note: SEEKING_NOTE } : m.note === undefined && r.old ? { note: SEEKING_NOTE } : {}) };
   }
 
@@ -915,7 +947,11 @@ export class ChatCore {
       kept = kept.filter((m) => !(drop > 0 && done.has(viewStep(m)) && !this.boxRec(m.id) && drop-- > 0));
     }
     const saved = this.saveBox();
-    this.set({ msgs: kept.map((m) => this.project(m)), ...(saved || this.s.notice ? {} : { notice: DISK_NOTICE }), ...extra });
+    const shown = kept.map((m) => this.project(m));
+    // 저장소에 못 들어간 말이 아직 안 나갔을 때만 알린다 — 이미 나간 말에 「안 보낸 말」 이라고 하면 같은 말을 또 치게 된다.
+    const unsafe = shown.some((m) => m.step !== "sending" && this.boxRec(m.id)?.place === "noted" && !this.stored.has(m.id));
+    const notice = unsafe ? (this.s.notice ?? DISK_NOTICE) : this.s.notice === DISK_NOTICE ? null : this.s.notice;
+    this.set({ msgs: shown, notice, ...extra });
     return saved;
   }
 
@@ -1270,6 +1306,11 @@ export class ChatCore {
     else this.agedRechecks.set(id, { since, last: now });
   }
 
+  /** (sentfix-1230 S1) 보내기 길에서 기다리는 사이 이 말이 끝났는가(읽힘 · 거둠) — 그 뒤로는 이 말에 아무것도 덧쓰지 않는다. */
+  private settled(id: string): boolean {
+    return this.boxRec(id)?.place !== "noted";
+  }
+
   /** (1.1.25 ㉯) 보내기 길에서 기다리는 사이 이 말이 저절로 갈 자격을 잃었는가(새 말을 보냄 · 3초 조회가 세션 바뀜을 봄) — 그러면 손대지 않고 물러난다. */
   private lostMeanwhile(id: string): boolean {
     const m = this.s.msgs.find((x) => x.id === id);
@@ -1281,7 +1322,8 @@ export class ChatCore {
     const msg = (r: OutRec) => this.s.msgs.find((m) => m.id === r.id);
     const r = autoNext(this.box, (x) => {
       const m = msg(x);
-      return !m || this.waitsForRest(m, master) || skip(m);
+      const stuck = m?.code === STORE_FAILED && (m.notBefore ?? 0) > this.d.now(); // 저장소를 기다리는 말은 뒤 말을 막지 않는다
+      return !m || stuck || this.waitsForRest(m, master) || skip(m);
     });
     return r && msg(r);
   }
@@ -1366,7 +1408,7 @@ export class ChatCore {
     const was = this.box;
     if (!this.tell({ t: "discard", id })) return;
     // (TICKET=cysr-1121-ui K R1) 저장소에서 지운 것이 확인돼야 화면에서도 지운다 — 못 쓰면 말을 그대로 두고 알림(다시 켤 때 되살아나던 길).
-    if (!this.saveBox()) {
+    if (!this.saveBox() && this.stored.has(id)) {
       this.box = was;
       this.set({ notice: DISCARD_FAILED_NOTE });
       return;
@@ -1482,7 +1524,7 @@ export class ChatCore {
         fresh = init === "stale" ? { master: undefined, approvals: null, obsAt: this.d.now(), timedOut: true } : await this.freshBounded();
         this.applyFresh(fresh);
       }
-      if (this.lostMeanwhile(id)) return;
+      if (this.settled(id) || this.lostMeanwhile(id)) return;
       if (fresh.timedOut) {
         // 아직 안 썼다(바이트 0) → 「확인 중」이 아니라 붙잡음 · 다시 확인되면 poll 이 문턱에 다시 건다.
         this.holdSlow(id, STATUS_TIMEOUT, "마스터 상태 확인이 늦어져서 아직 쓰지 않았어요 — 다시 확인되면 보낼게요.");
@@ -1508,7 +1550,7 @@ export class ChatCore {
       // (1.1.25 ㉯) 재조회를 기다리는 사이 기록에만 보이는 남의 입력(폰 원격 등)이 들어왔을 수 있다 → 한 번 더 끝까지 읽는다(로컬 읽기 · 첫 확인이 된 말만).
       //   읽는 시간은 관측 나이에 든다 — 오래 걸리면 아래 status_stale 이 막는다.
       const agedSettled2 = agedSettled && cur0 !== undefined && (this.d.agedAutoSend ?? AGED_AUTO_SEND) ? await this.readSettled(cur0.createdAt) : false;
-      if (this.lostMeanwhile(id)) return;
+      if (this.settled(id) || this.lostMeanwhile(id)) return;
       // (s79 · 독립 검증 V3) 재조회를 기다리는 사이 작업 화면으로 옮겼으면 쓰지 않는다 — 작업 화면에선 사람이 마스터 창에 직접 칠 수 있다(쓰기 0).
       //   대화 화면으로 돌아오면 poll 이 다시 문턱에 건다.
       if (!this.onChatScreen()) {
@@ -1543,7 +1585,7 @@ export class ChatCore {
       const rec = this.boxRec(id);
       const again = rec !== undefined && risky(rec);
       const looked = again && (await this.look());
-      if (again && this.boxRec(id)?.place !== "noted") return;
+      if (this.settled(id)) return;
       if (again && !looked) {
         this.tell({ t: "ask", id, why: "gap" });
         this.patchMsg(id, { step: "held", sentAt: null });
@@ -1557,13 +1599,14 @@ export class ChatCore {
         return;
       }
       const n = (this.boxRec(id) as OutRec).tries.length - 1;
-      // ★쓰기 전에 「보내는 중」을 먼저 영속한다 — 저장소에서 이 말이 붙잡음 목록에서 빠진 것이 확인돼야 쓴다(codex 1R blocking:
-      //   지우기 실패 + 불명 결과면 다시 켤 때 같은 말이 또 나가던 길). 저장 실패 = 쓰기 0 · 붙잡음 그대로.
-      if (!this.patchMsg(id, { step: "sending", sentAt, seat: m.surface_id, code: undefined, note: undefined, notBefore: undefined, sentText: outText })) {
-        this.tell({ t: "abort", id });
-        this.patchMsg(id, { step: "held", sentAt: null, code: "store_failed", note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
-        return;
-      }
+      // ★쓰기 전에 「보내는 중」을 먼저 영속한다 — 저장소에 이 말이 「아직 안 보낸 말」 로 남아 있지 않은 것이 확인돼야 쓴다(codex 1R blocking:
+      //   지우기 실패 + 불명 결과면 다시 켤 때 같은 말이 또 나가던 길). 남아 있는데 고칠 수도 뺄 수도 없으면 쓰기 0 · 붙잡음 그대로.
+      if (!this.patchMsg(id, { step: "sending", sentAt, seat: m.surface_id, code: undefined, note: undefined, notBefore: undefined, sentText: outText }))
+        if (!this.forget(id)) {
+          this.tell({ t: "abort", id });
+          this.patchMsg(id, { step: "held", sentAt: null, code: STORE_FAILED, note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
+          return;
+        }
       // ★쓰기 바로 앞에서 관측 나이를 다시 잰다(codex 3R blocking) — 영속·그리기가 늦어 마지막 입력줄 관측이 낡았으면 쓰지 않는다.
       if (this.d.now() - fresh.obsAt > this.obsLimit()) {
         this.tell({ t: "abort", id });
@@ -1891,6 +1934,7 @@ export class ChatCore {
       return "ok";
     }
     this.transcriptNone = { seat: m.surface_id, at: this.d.now() }; // (TICKET=cysr-chat-held-win) 보내기 길·조회 고리가 매번 다시 묻지 않게
+    this.putMsgs(this.s.msgs); // (sentfix-1230 G1) 「답이 없을 때만」 이라는 안내를 다음 조회까지 두지 않는다
     return "none";
   }
 

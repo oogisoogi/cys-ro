@@ -173,6 +173,8 @@ export function queueEnded(m: Msg): boolean {
 
 /** 못 읽은 구간이 남은 말 · 다시 보내기 단추 옆의 한마디. */
 export const QUEUE_GAP_NOTE = "마스터의 기록을 아직 다 찾지 못했어요. " + QUEUE_LOST_NOTE;
+/** (sentfix-1230 G1) 이 마스터의 대화 기록을 못 찾음 — 답이 와도 여기에는 안 보이므로 「답이 없을 때만」 이라고 하지 않는다. */
+export const QUEUE_NORECORD_NOTE = "마스터가 이 말을 받았는지 확인하지 못했어요. 이 마스터의 대화 기록을 찾지 못해 여기에는 답이 안 보여요. 먼저 작업 화면에서 이 말을 찾아보시고, 거기에도 없을 때만 「다시 보내기」를 눌러 주세요(저절로 다시 보내지는 않아요).";
 export const TWICE_NOTE = "이미 받았다면 두 번 가요";
 /** 다시 켜기 앞에 보낸 말인데 「썼다」 는 답을 못 받았고, 같은 글이 기록에 있다. */
 export const UNSURE = "unsure";

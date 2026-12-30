@@ -279,12 +279,15 @@ describe("저장소와 옛 판", () => {
     await c.readTranscript();
     expect([savedTexts(w.mem), c.state.msgs[0].step]).toEqual([[], "delivered"]);
   });
-  it("저장이 안 되면 그 사실을 화면에 말한다", async () => {
+  it("저장이 안 되면 — 아직 못 나간 말은 그 사실을 화면에 말하고, 나갈 수 있으면 앞 판처럼 바로 보낸다(sentfix-1230 S7)", async () => {
     const w = world();
     const c = await w.start();
     w.deps.store.set = () => { throw new Error("꽉 참"); };
+    w.st.approval = true;
     await c.send("말");
-    expect(w.writes).toEqual([]);
-    expect(c.state.notice).toContain("앱 저장소에 쓸 수 없어요");
+    expect([w.writes, c.state.notice?.includes("앱 저장소에 쓸 수 없어요")]).toEqual([[], true]);
+    w.st.approval = false;
+    await c.poll();
+    expect([w.writes, c.state.notice]).toEqual([["말"], null]);
   });
 });

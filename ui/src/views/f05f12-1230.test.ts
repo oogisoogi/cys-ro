@@ -404,11 +404,14 @@ describe("F05", () => {
     h.mem.set(key, JSON.stringify({ v: 1, items: [item] }));
     expect(new ChatCore(h.deps).state.msgs.map((m) => m.text)).toEqual(["말", "나중"]);
   });
-  it("저장이 안 되면 쓰지 않는다 · 되면 이어서 나간다(sentmsg-1130 · 열쇠 하나)", async () => {
+  it("저장소에 「아직 안 보냄」 으로 남은 말은 고칠 수도 뺄 수도 없으면 쓰지 않는다 · 되면 이어서 나간다(sentmsg-1130 → sentfix-1230 S7: 저장소에 없는 말은 바로 나간다)", async () => {
     const h = await queued();
     const put = h.deps.store.set;
+    Object.assign(h.row, { gate_pending: "first" });
+    await h.core.send("다음"); // 붙잡혀 저장됨
+    Object.assign(h.row, { gate_pending: null });
     h.deps.store.set = () => { throw Error(); };
-    await h.core.send("다음");
+    await h.core.poll();
     expect(h.writes).toEqual(["말"]);
     expect(h.core.state.msgs[1].code).toBe("store_failed");
     h.deps.store.set = put;
@@ -423,7 +426,7 @@ describe("F05", () => {
     h.deps.store.get = (k) => { if (k === "cys-chat-out") throw Error(); return get(k); };
     const c = await restart(h);
     await c.send("새 말");
-    expect([h.mem.get("cys-chat-out"), h.writes]).toEqual([kept, ["말"]]);
+    expect([h.mem.get("cys-chat-out"), h.writes]).toEqual([kept, ["말", "새 말"]]); // (sentfix-1230 S7) 새 말은 저장하지 못해도 앞 판처럼 나간다
   });
 });
 
@@ -494,6 +497,9 @@ describe("F05 앞 상태", () => {
     const c = await restart(h);
     expect(c.state.msgs[0].step).toBe("accepted");
     h.row.working = false;
+    await c.poll();
+    expect(c.state.msgs[0].code).toBeUndefined(); // (sentfix-1230 G1) 켠 직후 잠깐 못 읽은 것일 수 있다 — 120초를 이어서 쉰 뒤에 묻는다
+    h.st.now += SLOW_MS;
     await c.poll();
     expect(c.state.msgs[0].code).toBe("queue_lost");
     expect(h.writes).toHaveLength(1);

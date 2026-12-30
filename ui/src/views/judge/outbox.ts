@@ -110,8 +110,8 @@ export function masterFree(
 
 const seeking = (r: OutRec): boolean => r.place !== "noted" && r.place !== "writing" && r.seen !== "read";
 /** 마스터가 이만큼 쉬었는데 근거가 없으면 이 말은 「모름」 이다. */
-function waited(r: OutRec, t: Try, since: number, now: number): boolean {
-  return now - Math.max(t.at, r.old ? 0 : since) >= (r.old ? SETTLE_MS : UNKNOWN_AFTER_MS);
+function waited(r: OutRec, t: Try, since: number, now: number, full = !r.old): boolean {
+  return now - Math.max(t.at, full ? since : 0) >= (full ? UNKNOWN_AFTER_MS : SETTLE_MS);
 }
 /** 기록을 끝까지 읽어 볼 말이 있는가 — 있을 때만 부르는 쪽이 읽기를 건다. late = 그러고도 이만큼 더 지났다(읽기가 계속 실패함). */
 export function wantsRead(b: Box, at: number, late = 0): boolean {
@@ -271,13 +271,23 @@ export function next(b: Box, e: OutEvent): Box {
     case "readEnd": {
       const f = b.free;
       if (!f || f.seat !== e.seat || e.startedAt < f.since) return b;
-      return map(b, (x) => {
+      const over: OutRec[] = [];
+      const left = map(b, (x) => {
         const t = lastGone(x);
         if (!t || t.result === "daemon") return x;
-        if (!waited(x, t, f.since, e.startedAt)) return x;
+        // 보낼 때는 있던 기록을 지금 못 찾는 것은 잠깐일 수 있다 — 다시 켠 말도 120초를 다 기다린다.
+        if (!waited(x, t, f.since, e.startedAt, !x.old || (e.none === true && t.sid !== null))) return x;
         if (t.seat !== e.seat) return lose(x, "ended"); // 쓰는 사이 좌석이 바뀌어 ended 를 놓친 말
-        return lose(x, e.none || t.sid === null || t.sid !== e.sid ? "nofile" : e.failed || gapsOf(b, x).length ? "gap" : "absent");
+        if (e.none || t.sid === null) {
+          // (sentfix-1230 G1) 볼 기록이 없는 말. 데몬이 「썼다」 고 했으면 더 알아낼 것이 없다 — 다시 보내기를 권하지 않고 지킬 말에서 뺀다.
+          // 썼는지 모르는 말과 마스터 쪽 차례에 서 있던 말은 빼면 사라지므로 사람에게 묻는다.
+          if (t.result !== "written" || x.q) return lose(x, "norecord");
+          if (x.ask === undefined) over.push(x);
+          return x;
+        }
+        return lose(x, t.sid !== e.sid ? "nofile" : e.failed || gapsOf(b, x).length ? "gap" : "absent");
       });
+      return over.reduce(take, left);
     }
     case "session": {
       const other = map(b, (x) => {

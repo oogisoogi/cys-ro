@@ -161,7 +161,16 @@ describe("규칙 2 — 「쉼」 은 한 함수", () => {
     expect(at(run(put, free(1000), end(t, { seat: 6 })))).toBe("put");
     expect(at(run(put, free(1000), end(t, { sid: "s2" })))).toBe("unknown/nofile"); // 쓰는 사이 세션이 바뀌어 session 을 놓친 말
     expect(at(run(put, { t: "free", seat: 6, at: 1000 }, end(t, { seat: 6 })))).toBe("unknown/ended");
-    expect(at(run(put, free(1000), end(t, { none: true })))).toBe("unknown/nofile");
+  });
+  it("읽을 기록이 없는 좌석(sentfix-1230 G1) — 「썼다」 는 말은 더 지키지 않고, 썼는지 모르거나 차례에 서 있던 말은 묻는다", () => {
+    const t = 1000 + UNKNOWN_AFTER_MS;
+    const none = (b: Box, startedAt = t) => at(run(b, free(1000), end(startedAt, { none: true })));
+    const noSid = run(noted, write("a", { sid: null, from: null }), ans("a", "written"));
+    expect([put, noSid, seeking, queued].map((b) => none(b))).toEqual(["읽음", "읽음", "unknown/norecord", "unknown/norecord"]);
+    expect(at(run(noSid, free(1000), end(t)))).toBe("읽음"); // 기록을 나중에 찾아도 보낼 때의 자리를 모른다
+    expect(at(run(unknown, end(400_000, { none: true })))).toBe("unknown/absent"); // 이미 물은 말은 거두지 않는다
+    // 다시 켠 뒤: 보낼 때부터 기록이 없던 말은 곧, 있던 기록을 지금 못 찾는 말은 120초를 다 기다린다
+    expect([none(reopen(noSid), 1000 + SETTLE_MS), none(reopen(put), t - 1), none(reopen(put))]).toEqual(["읽음", "unknown", "읽음"]);
   });
   it("다시 켠 말은 쉼을 보고 끝까지 읽으면 바로 · 조회 한 번의 쉼만으로는 아님", () => {
     const b = next(reopen(queued), free(50_000));

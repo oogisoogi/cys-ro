@@ -6,7 +6,9 @@ A 대화 화면: 카드가 떠 있어도 예시 단추 3 · 입력칸 · 보내�
 B 작업 화면: 같은 차례 · 「정하셔야 할 일」 스크롤 없이 보임
 C 카드 「닫기」 를 같은 자리에서 두 번 누름 → 두 번째 누름이 밑의 칸 단추에 닿지 않는다(밑에 창의 × 를 둔 최악 자리) · 1초 뒤 누름은 닿는다
 D 전체 선택 → 지우기: 대화 화면 입력칸이 빈다(맥 = Meta+A · 윈 = Control+A)
-나누어 돌리기: GATE_PARTS=A|B|C|D(기본 전부)
+E 대화 화면: 켠 뒤 안내 줄 · 밖에서 들어온 말은 한 줄로(기계가 넣은 글 0) · 대화 기록을 못 찾은 마스터에게 보낸 말이 오래 걸리면 작업 화면으로 가는 단추
+F 하얀 바탕: 화면 설정의 단추 한 번 → 작업 화면·대화 화면이 함께 밝아지고(컴퓨터가 어두운 모양이어도) 상단바 안내 글이 읽힌다 · 「처음 색」 으로 되돌아온다
+나누어 돌리기: GATE_PARTS=A|B|C|D|E|F(기본 전부)
 실행: CHROME_PATH=<chrome-headless-shell> [BRIEF_SHOTS=<그림 폴더>] <playwright python3> ui/e2e/brief_card_gate.py
 """
 import http.server
@@ -56,7 +58,7 @@ EXTRA = r"""
 """
 
 failures = []
-PARTS = os.environ.get("GATE_PARTS", "ABCD")  # 나누어 동시에 돌릴 때(예: GATE_PARTS=A)
+PARTS = os.environ.get("GATE_PARTS", "ABCDEF")  # 나누어 동시에 돌릴 때(예: GATE_PARTS=A)
 
 
 def check(c, m):
@@ -102,8 +104,8 @@ def main():
         exe = os.environ.get("CHROME_PATH")
         br = getattr(p, engine).launch(**({"executable_path": exe} if exe and engine == "chromium" else {}))
 
-        def page(w, hgt, chat):
-            ctx = br.new_context(viewport={"width": w, "height": hgt})
+        def page(w, hgt, chat, init="", **opts):
+            ctx = br.new_context(viewport={"width": w, "height": hgt}, **opts)
             ctx.clock.install(time=T0)
             ctx.clock.pause_at(datetime(2026, 12, 17, 7, 31, 1, tzinfo=timezone.utc))
             pg = ctx.new_page()
@@ -112,6 +114,8 @@ def main():
             pg.add_init_script(shim)
             pg.add_init_script(CHAT_SHIM)
             pg.add_init_script(extra)
+            if init:
+                pg.add_init_script(init)
             pg.set_default_timeout(4_000)  # 못 찾으면 바로 붉게(기본 30초를 기다리지 않음)
             pg.goto(url)
             pg.evaluate(f"() => {{ window.__SEATS.push({seat(BASE, 1, 'master')}, {seat(BASE, 2, 'cso')}, {seat(BASE, 3, 'worker-1')}); }}")
@@ -184,6 +188,77 @@ def main():
             pg.press(".cv-input", f"{mod}+a")
             pg.press(".cv-input", "Backspace")
             check(pg.input_value(".cv-input") == "", f"{mod}+A → 지우기 = 빈 칸 {pg.input_value('.cv-input')!r}")
+            ctx.close()
+        if "E" in PARTS:
+            print("== E 대화 화면의 빈 줄 · 밖에서 들어온 말 · 기록 없음")
+            ctx, pg, errs = page(1280, 720, True)
+            live = pg.text_content(".cv-live")
+            check("앱을 켠 뒤" in live and "작업 화면에 있어요" in live and "아직 보낸 말 없음" not in live, f"켠 뒤 안내 {live!r}")
+            pg.click("#restore-brief .rb-close")
+            pg.click("#view-switch button[data-view=work]")  # 작업 화면에서 말하고 돌아온다
+            pg.clock.run_for(500)
+            pg.evaluate("""() => { const ts = (s) => new Date(Date.now() + s * 1000).toISOString();
+                window.__CHAT.file.push({ uuid: 'w1', parent: null, role: 'user', text: '작업 화면에서 친 말이에요', ts: ts(0) },
+                  { uuid: 'w2', parent: 'w1', role: 'assistant', text: '네, 알겠습니다.', ts: ts(1) },
+                  { uuid: 'w3', parent: 'w2', role: 'user', text: '[DRAIN] 지금 저장하세요', ts: ts(2) }); }""")
+            pg.click("#view-switch button[data-view=chat]")
+            pg.clock.run_for(7_000)
+            got = pg.evaluate("() => [...document.querySelectorAll('.cv-log > li')].map((l) => l.className.split(' ').slice(0, 2).join('.') + '|' + l.textContent.slice(0, 60))")
+            check(len(got) == 2 and "cv-outside" in got[0] and "작업 화면에서 친 말이에요" in got[0] and "알겠습니다" in got[1], f"밖에서 들어온 말 1줄 → 마스터 답 · 기계 글 0 {got}")
+            shot(pg, "chat-outside")
+            ctx.close()
+            ctx, pg, errs2 = page(1280, 720, True, init="""(() => { const o = window.__TAURI__.core.invoke; window.__TAURI__.core.invoke = (c, a) => (c.startsWith('chat_transcript') ? Promise.resolve({ status: 'unknown', why: 'no_session' }) : o(c, a)); })()""")
+            pg.click("#restore-brief .rb-close")
+            pg.fill(".cv-input", "안녕하세요")
+            pg.press(".cv-input", "Enter")
+            pg.clock.run_for(20_000)
+            early = pg.evaluate("() => document.querySelectorAll('.cv-norecord').length")
+            for _ in range(5):
+                pg.clock.run_for(25_000)
+            late = pg.evaluate("() => ({ step: document.querySelector('.cv-me .cv-step')?.textContent, note: document.querySelector('.cv-norecord')?.textContent ?? null, btn: document.querySelectorAll('.cv-me .cv-towork').length })")
+            check(early == 0 and late["note"] is not None and "작업 화면" in late["note"] and late["btn"] == 1, f"기록 없음 = 오래 걸릴 때만 안내와 단추 1 {early} {late}")
+            shot(pg, "chat-norecord")
+            pg.click(".cv-me .cv-towork")
+            pg.clock.run_for(500)
+            check(pg.evaluate("() => getComputedStyle(document.getElementById('body-row')).display") != "none", "단추 = 작업 화면으로")
+            check(errs + errs2 == [], f"오류 0 {errs + errs2}")
+            ctx.close()
+
+        if "F" in PARTS:
+            print("== F 하얀 바탕(컴퓨터는 어두운 모양)")
+            ctx, pg, errs = page(1280, 720, False, color_scheme="dark")
+            pg.click("#restore-brief .rb-close")
+            pg.clock.run_for(1_000)
+            look = """() => { const lum = (s) => { const v = s.match(/[\\d.]+/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+                const con = (a, b) => { const x = lum(a), y = lum(b); return Math.round(((Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)) * 100) / 100; };
+                const bar = getComputedStyle(document.getElementById('topbar')).backgroundColor, host = document.getElementById('view-switch');
+                const p = (cls, tag) => { const e = document.createElement(tag); e.className = cls; e.textContent = '가'; host.append(e); const c = getComputedStyle(e).color; e.remove(); return con(c, bar); };
+                const root = getComputedStyle(document.documentElement);
+                return { theme: document.documentElement.dataset.theme ?? null, bg: root.getPropertyValue('--bg').trim(), cv: root.getPropertyValue('--cv-bg').trim(), hint: p('vs-hint', 'div'), band: p('vs-band', 'div') }; }"""
+            a = pg.evaluate(look)
+            check(a["theme"] is None and a["cv"] == "#15181e" and a["hint"] >= 4.5 and a["band"] >= 4.5, f"처음 = 어두움 {a}")
+            pg.click("#btn-theme")
+            pg.clock.run_for(100)
+            shot(pg, "settings")
+            pop = pg.evaluate("() => { const r = document.getElementById('theme-pop').getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right), innerWidth]; }")
+            check(pop[0] >= 0 and pop[1] <= pop[2], f"화면 설정 창이 창 안에 다 보임 {pop}")
+            pg.click("#theme-pop button:text-is('하얀 바탕')")
+            pg.clock.run_for(200)
+            b = pg.evaluate(look)
+            check(b["theme"] == "light" and b["bg"] == "#ffffff" and b["cv"] == "#ffffff" and b["hint"] >= 4.5 and b["band"] >= 4.5, f"하얀 바탕 = 두 화면 모두 · 상단바 글 대비 4.5 이상 {b}")
+            check(pg.input_value("#theme-pop input[type=color]") == "#ffffff", "색 네모도 흰색")
+            shot(pg, "white-work")
+            pg.click("#theme-pop button:text-is('처음 색')")
+            pg.clock.run_for(100)
+            check(pg.evaluate(look) == a, "처음 색 = 처음과 같음")
+            pg.click("#theme-pop button:text-is('하얀 바탕')")
+            pg.keyboard.press("Escape")
+            pg.click("#view-switch button[data-view=chat]")
+            pg.clock.run_for(1_000)
+            c = pg.evaluate("() => [getComputedStyle(document.getElementById('view-host')).backgroundColor, getComputedStyle(document.getElementById('topbar')).backgroundColor]")
+            check(c == ["rgb(255, 255, 255)"] * 2, f"대화 화면도 흰 바탕 {c}")
+            shot(pg, "white-chat")
+            check(errs == [], f"오류 0 {errs}")
             ctx.close()
         br.close()
     httpd.shutdown()

@@ -454,7 +454,8 @@ describe("묶음 2 ㉠ — 작업 화면에서 할 일을 말하는 안내에는
   });
   test("말풍선이 그 판정으로 단추를 달고, 누르면 작업 화면", () => {
     const chat = read("./views/chat/index.ts");
-    const i = chat.indexOf("if (asksWorkView(note)) {");
+    expect(chat).toContain("if (asksWorkView(note)) li.append(toWork());");
+    const i = chat.indexOf("const toWork = ()"); // (1.1.29) 단추 만들기를 한 곳으로 — 기록을 못 찾은 말도 같은 단추를 쓴다
     expect(i).toBeGreaterThan(0);
     expect(chat.slice(i, i + 300)).toContain('b.addEventListener("click", () => act.goView("work"));');
   });

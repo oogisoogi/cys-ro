@@ -65,6 +65,27 @@ export interface Reply {
   text: string;
   /** (조각 3 고침 · 검증 지적 B) 어느 말에도 안 묶인 답의 시각(ms · 기록 시각 · 없으면 읽은 시각) — 화면이 시각순으로 끼워 그림 */
   at?: number;
+  /** (1.1.29 · UI-1126 묶음 2 ㉣) 마스터 글이 아니라 대화 화면 밖(작업 화면·휴대폰 등)에서 들어온 말 — 가운데 한 줄로만 보인다 */
+  outside?: true;
+}
+
+/** (1.1.29 · ㉣) 기계가 넣은 글의 머리 — 이런 글은 「밖에서 들어온 말」 로 보이지 않는다(대괄호 표지·꺾쇠 꼬리표·세션 중계·대화 요약). */
+const MACHINE_HEAD = /^\s*(?:\[|<|Another Claude session|This session is being continued|Caveat:|Base directory for this skill)/;
+/** (1.1.29 · ㉣) 어느 말과도 짝이 안 된 사람 차례 기록 → 한 줄. 도구 결과 바로 뒤의 글(그림 안내·스킬 본문)은 사람 말이 아니다. */
+export function outsideLine(r: Rec, afterResult: (uuid: string) => boolean, readAt: number): Reply | null {
+  if (r.role !== "user" || r.uuid === null || r.text === null || !r.text.trim() || MACHINE_HEAD.test(r.text)) return null;
+  if (r.parent !== null && afterResult(r.parent)) return null;
+  const t = r.ts === null ? NaN : Date.parse(r.ts);
+  return { uuid: r.uuid, text: r.text, at: Number.isNaN(t) ? readAt : t, outside: true };
+}
+/** (1.1.29 · ㉣) 지금 보일 줄 — 뒤늦게 이 화면 말과 짝지어졌거나, 같은 글의 말이 아직 짝을 기다리면 보이지 않는다(내 말을 남의 말이라 하지 않게). */
+export function shownOutside(msgs: readonly Msg[], outside: readonly Reply[]): Reply[] {
+  return outside.filter((o) => !msgs.some((m) => m.userUuid === o.uuid || (!m.userUuid && m.sentAt !== null && recordTextIs(o.text, wireText(m)))));
+}
+export const OUTSIDE_LABEL = "대화 화면 밖에서 들어온 말";
+export function outsideText(text: string, max = 60): string {
+  const one = [...text.replace(/\s+/g, " ").trim()];
+  return `${OUTSIDE_LABEL} · 「${one.length > max ? `${one.slice(0, max - 1).join("")}…` : one.join("")}」`;
 }
 
 export interface Msg {

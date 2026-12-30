@@ -5,7 +5,7 @@
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
 import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
-import { asksWorkView, absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
+import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
@@ -313,6 +313,12 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       }
     });
 
+    const toWork = (): HTMLButtonElement => {
+      const b = el("button", "cv-retry cv-towork", "작업 화면에서 보기");
+      b.type = "button";
+      b.addEventListener("click", () => act.goView("work"));
+      return b;
+    };
     const bubble = (m: Msg, s: ChatState, live: boolean): HTMLLIElement => {
       const li = el("li", `cv-msg cv-me step-${viewStep(m)}`); // (kfix2 ②′) 확인 못 함 = 「전달됨」 강조색 0(이름·진행 줄과 같은 값)
       li.dataset.msgId = m.id;
@@ -325,18 +331,18 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       const note = shownNote(s.msgs, m); // (kfix2 ②) 겹친 말 안내 = 지금 앞 말 상태로(확인 못 함이면 「앞 말이 끝나면」 약속 0)
       if (note) li.append(el("div", "cv-note", note));
       // (1.1.25 · ui-voice-1224 묶음 2 ㉠) 안내가 「작업 화면」 을 말하면 그리로 가는 단추를 함께 — 선택지 창 · 쓰다 만 글 · 첫 기동 확인 · 10분 지난 말
-      if (asksWorkView(note)) {
-        const b = el("button", "cv-retry cv-towork", "작업 화면에서 보기");
-        b.type = "button";
-        b.addEventListener("click", () => act.goView("work"));
-        li.append(b);
-      }
+      if (asksWorkView(note)) li.append(toWork());
       // (TICKET=cysr-1121-ui K R1) 하던 일 중간에 받아 읽힌 말 — ★(kfix ③) 그 뒤 마스터 글은 이 말에 붙이지 않고 「마스터」 줄로(U25-B·D 실측).
       //   (kfix2 ②′) 확인 못 함이면 「받아 읽었어요」 단정 없는 문구 — absorbedNote 한 곳.
       const ab = absorbedNote(m);
       if (ab) li.append(el("div", "cv-note cv-absorbed", ab));
       // (조각 3 · PRD FR-A2a) 오래 걸려요 = 마스터 상태를 함께 보인다(근거 없이 「못 보냄」으로 바꾸지 않음 · 다시 보내기 0).
       if (m.step === "slow") li.append(el("div", "cv-note cv-slow-health", `마스터 상태: ${HEALTH_LABEL[s.health]} — 다시 보내지 않고 계속 확인해요.`));
+      // (1.1.29 · UI-1126 묶음 2 ㉢) 대화 기록을 못 찾은 마스터 = 답이 와도 여기에는 안 보인다 → 볼 수 있는 자리로.
+      if (m.step === "slow" && act.recordMissing) {
+        li.append(el("div", "cv-note cv-norecord", "이 마스터의 대화 기록을 찾지 못해 여기에는 답이 안 보여요. 답은 작업 화면에서 보여요."));
+        if (!asksWorkView(note)) li.append(toWork());
+      }
       // (조각 3) 같은 말 겹침: 앞 말이 끝나기 전에는 누를 단추가 없다(불명·확인 중 = 다시 보내기 0).
       const dupBlocked = m.code === DUP && dupPending(s.msgs, m.text, m.id);
       if (canSendNow(m) && !dupBlocked) {
@@ -448,14 +454,19 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       const stuck = forceBottom || stickToBottom(log); // (V6) 48px 문턱(1.1.18 = 4px)
       forceBottom = false;
       log.replaceChildren();
-      if (s.msgs.length === 0 && s.stray.length === 0 && s.autos.length === 0) log.append(empty);
+      const outside = shownOutside(s.msgs, s.outside); // (1.1.29 · ㉣)
+      if (s.msgs.length === 0 && s.stray.length === 0 && outside.length === 0 && s.autos.length === 0) log.append(empty);
       // (조각 3 고침 · 검증 지적 B) 어느 말에도 안 묶인 마스터 글은 시각순으로 사람 말 사이에 끼운다(사람 말들 뒤에 몰리지 않게).
-      const order = logOrder(s.msgs, s.stray);
+      const order = logOrder(s.msgs, [...s.stray, ...outside]);
       const lastItem = order[order.length - 1];
       const liveM = liveMsg(s.msgs); // (TICKET=cysr-1118-ui ①) 진행 줄을 살아 있게 다는 말(가장 최근 · 답 기다림)
       for (const id of [...openProg]) if (!s.msgs.some((m) => m.id === id)) openProg.delete(id); // (codex 1R minor) 밀려난 말의 펼침 상태는 버린다(보관량 = 지금 말 수 이하)
       for (const it of order) {
         if (it.kind === "stray") {
+          if (it.r.outside) {
+            log.append(el("li", "cv-auto cv-outside", outsideText(it.r.text)));
+            continue;
+          }
           log.append(masterBubble(it.r.text, it.r.uuid, it.r.uuid ?? `s:${it.r.text}`, it === lastItem));
           continue;
         }

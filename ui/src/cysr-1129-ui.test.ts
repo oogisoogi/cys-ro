@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { blockGhostClicks, GHOST_CLICK_MS } from "./ghostclick";
 import { isLightBg, termMinContrast, WHITE_BG, DEFAULT_BG } from "./theme";
 import { NO_SENT_SINCE_OPEN } from "./views/chat/empty";
+import { outsideLine, outsideText, shownOutside, type Msg, type Rec } from "./views/judge/msgstep";
 
 type Veil = { style: { cssText: string }; on: Record<string, (e: unknown) => void> };
 
@@ -43,7 +44,27 @@ test("다시 켠 뒤의 빈 칸은 「보낸 말 없음」 이라 단정하지 �
   const src = readFileSync(new URL("./views/chat/index.ts", import.meta.url), "utf8");
   expect(src.includes("아직 보낸 말 없음")).toBe(false);
   expect(src.includes(": NO_SENT_SINCE_OPEN;")).toBe(true);
-  expect(NO_SENT_SINCE_OPEN).toBe("앱을 켠 뒤 여기서 보낸 말이 아직 없어요");
+  expect(NO_SENT_SINCE_OPEN).toBe("앱을 켠 뒤 여기서 보낸 말이 아직 없어요 · 앞서 나눈 말은 작업 화면에 있어요");
+});
+
+const rec = (o: Partial<Rec>): Rec => ({ uuid: "u1", parent: null, role: "user", text: "주보 정리해 줘", ts: "2026-12-30T04:00:00Z", ...o });
+test("㉣ 밖에서 들어온 말 = 사람 말만 한 줄(기계가 넣은 글·도구 결과 덧붙임은 0)", () => {
+  const none = () => false;
+  expect(outsideLine(rec({}), none, 0)).toEqual({ uuid: "u1", text: "주보 정리해 줘", at: Date.parse("2026-12-30T04:00:00Z"), outside: true });
+  for (const text of ["[DRAIN] 저장하세요", "<command-name>/clear</command-name>", "Another Claude session sent a message:\nx", "This session is being continued from", "Base directory for this skill: /x", "  ", null]) expect(outsideLine(rec({ text }), none, 0)).toBeNull();
+  expect(outsideLine(rec({ uuid: null }), none, 0)).toBeNull(); // 번호가 없으면 뒤에 내 말과 짝지어져도 못 거둔다
+  expect(outsideLine(rec({ parent: "tool" }), (u) => u === "tool", 0)).toBeNull();
+  expect(outsideLine(rec({ ts: null }), none, 42)?.at).toBe(42);
+  expect(outsideText("가\n나  다")).toBe("대화 화면 밖에서 들어온 말 · 「가 나 다」");
+  expect([...outsideText("가".repeat(100))].length).toBe([...outsideText("가".repeat(60))].length);
+});
+test("㉣ 이 화면에서 보낸 말은 밖에서 들어온 말로 보이지 않는다(짝지어졌거나 짝을 기다림)", () => {
+  const o = [outsideLine(rec({}), () => false, 0)!];
+  const m = (x: Partial<Msg>): Msg => ({ id: "m", text: "주보 정리해 줘", createdAt: 0, sentAt: 1, step: "checking", thread: [], replies: [], ...x });
+  expect(shownOutside([], o).length).toBe(1);
+  expect(shownOutside([m({})], o).length).toBe(0);
+  expect(shownOutside([m({ userUuid: "u1", step: "delivered" })], o).length).toBe(0);
+  expect(shownOutside([m({ userUuid: "u0", step: "replied" })], o).length).toBe(1); // 앞서 끝난 같은 글과는 다른 말
 });
 
 test("하얀 바탕: 밝은 바탕에서만 글자 대비를 올린다 — 어두운 바탕의 색은 그대로", () => {

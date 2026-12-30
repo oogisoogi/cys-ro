@@ -3112,7 +3112,7 @@ fn enqueue_master_wakeup_replacing(daemon: &Arc<Daemon>, detected_sid: u64, what
         return MasterWoken::Full;
     };
     if !replaced.is_empty() {
-        record_active_drain(daemon, master_sid, &replaced, "approval_replaced");
+        record_active_drain(daemon, master_sid, Some("master"), &replaced, "approval_replaced");
         daemon.bus.publish("queue.dropped", "queue", Some(master_sid), crate::state::queue_dropped_payload("approval_replaced", &replaced, None));
     }
     daemon.bus.publish(
@@ -7071,14 +7071,116 @@ fn sweep_parked_queues(daemon: &Arc<Daemon>) {
         crate::state::drain_expired_parked_locked(&mut map, now, &daemon.teams)
     };
     for (role, from, entries) in expired {
+        let entries = keep_late_messages(daemon, &role, from, entries, now);
+        if entries.is_empty() {
+            continue;
+        }
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기도 원장 묘비(같은 서식 · 본문 없이 sha256 · 최선 노력) — 종전엔 이벤트뿐이었다.
-        record_active_drain(daemon, from, &entries, "parked_expired");
+        record_active_drain(daemon, from, Some(&role), &entries, "parked_expired");
         daemon.bus.publish(
             "queue.dropped",
             "queue",
             Some(from),
             crate::state::queue_parked_expired_payload(&role, from, &entries),
         );
+    }
+    tell_late_messages(daemon, now);
+}
+
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 10분을 넘긴 주차 글을 지우는 대신 **디스크 보존소**(`restored_queue`)로 옮긴다. 돌려주는 것 = 그래도
+/// 지울 글. 옮긴 뒤는 이미 있는 길이 맡는다: 디스크에 남음 · 같은 역할의 다음 좌석으로 넘김(`rehome_restored_queue`) · `cys queue list` 에 보임 ·
+/// 수명(넣은 때부터 하루)이 다하면 보낸 좌석에 알림. 세 입구(15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때)가 이 함수를 지난다.
+///
+/// 지우는 것(종전 그대로 · 글은 `dropped_text` 가 남김) = 사람이 닫은 역할(묘비) · 하루가 지난 글 · 데몬이 스스로 만든 알림 · 빈 글(Return 하나)과
+/// `/` 로 시작하는 글 — 뒤의 둘은 **늦게 들어가면 해롭다**(엉뚱한 초안을 제출 · 새 좌석의 기억을 비움).
+/// 늦은 지시가 그대로 실행되지 않게 머리에 언제 온 글인지와 먼저 물어보라는 말을 붙인다(종전 규칙 「10분 전 지시가 새 좌석에서 실행되면 안 된다」 의 뜻).
+/// 락: `tombstones` → 놓음 → `restored_queue` → 놓음(주차 표를 쥐고 부르지 않는다).
+pub(crate) fn keep_late_messages(
+    daemon: &Arc<Daemon>,
+    role: &str,
+    from: u64,
+    entries: Vec<crate::state::QueueEntry>,
+    now: f64,
+) -> Vec<crate::state::QueueEntry> {
+    if daemon.tombstones.lock().unwrap().contains(role) {
+        return entries;
+    }
+    let own_notice = [QUEUE_NOTICE_ORIGIN, LATE_NOTICE_ORIGIN, crate::handlers::PARKED_EXPIRED_DIGEST_ORIGIN];
+    let (mut late, dead): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| {
+        let t = e.text.trim_start();
+        now - e.enqueued_at < crate::state::PARKED_KEEP_MAX_SECS
+            && !t.is_empty()
+            && !t.starts_with('/')
+            && !own_notice.contains(&e.origin.as_str())
+    });
+    if late.is_empty() {
+        return dead;
+    }
+    for e in late.iter_mut() {
+        e.text = format!("[늦게 전하는 글 · {} 에 온 것 · 지금도 맞는 일인지 보낸 쪽에 먼저 물어보세요]\n{}", local_hm(e.enqueued_at), e.text);
+        e.ttl_secs = Some(crate::state::PARKED_KEEP_MAX_SECS as u64);
+    }
+    {
+        let mut rq = daemon.restored_queue.lock().unwrap();
+        let role_opt = Some(role.to_string());
+        for e in &late {
+            if !rq.iter().any(|it| it["id"].as_str() == Some(e.id.as_str())) {
+                rq.push(crate::state::queue_entry_row(from, &role_opt, e));
+            }
+        }
+    }
+    daemon.late_told.lock().unwrap().entry(role.to_string()).or_insert((0.0, false)).1 = true;
+    publish_parked(daemon, from, role, "role_vacant", &late);
+    daemon.persist_queue_state();
+    dead
+}
+
+/// 이 알림의 큐 항목 표지 — 알림이 다시 기다리는 글이 되지 않게(위 `own_notice`).
+pub(crate) const LATE_NOTICE_ORIGIN: &str = "late-messages-notice";
+
+fn local_hm(ts: f64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(ts as i64, 0).single().map(|t| t.format("%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+/// ★1.1.30(N4 ㉯) 기다리는 글이 새로 생긴 역할마다 부서장에게 한 줄(역할마다 10분에 한 번 넘지 않게). 기다리는 역할이 부서장이거나 부서장 좌석이
+/// 못 받으면 아직 살아 있는 보낸 좌석에게. 아무도 못 받으면 다음 틱에 다시. 그 역할의 좌석이 다시 서면 알릴 것이 없다.
+fn tell_late_messages(daemon: &Arc<Daemon>, now: f64) {
+    let due: Vec<String> = {
+        let map = daemon.late_told.lock().unwrap();
+        map.iter().filter(|(_, (at, new))| *new && now - at >= crate::state::PARKED_QUEUE_TTL_SECS).map(|(r, _)| r.clone()).collect()
+    };
+    for role in due {
+        let rows: Vec<crate::state::QueueEntry> = {
+            let rq = daemon.restored_queue.lock().unwrap();
+            rq.iter().filter(|it| it["role"].as_str() == Some(role.as_str())).map(crate::state::queue_entry_from_row).collect()
+        };
+        let Some(oldest) = rows.iter().map(|e| e.enqueued_at).reduce(f64::min) else {
+            daemon.late_told.lock().unwrap().remove(&role); // 이미 넘어갔거나 치워졌다
+            continue;
+        };
+        let text = format!(
+            "[기다리는 글] {role} 자리가 비어 있어 글 {}건이 기다리고 있어요(가장 오래된 것 {}분 전). 지우지 않았고, 그 자리가 다시 열리면 차례대로 들어가요(하루까지). \
+             보기 = cys queue list · 그 자리 열기 = cys launch-agent --role {role} / {} message(s) are waiting for \"{role}\", which has no seat.",
+            rows.len(),
+            ((now - oldest) / 60.0).max(0.0) as u64,
+            rows.len()
+        );
+        let put = |sid: u64, guard: Option<crate::alert_route::RoleGuard<'_>>| {
+            crate::alert_route::enqueue_into_seat(
+                daemon, sid, text.clone(), None, LATE_NOTICE_ORIGIN, 100, guard, crate::alert_route::FreezeGuard::Daemon, None,
+            )
+            .is_ok()
+        };
+        let head = daemon.roles.lock().unwrap().get("master").copied().filter(|_| role != "master");
+        let told = head.is_some_and(|sid| put(sid, Some(crate::alert_route::RoleGuard::Exact("master")))) || {
+            let from: std::collections::BTreeSet<u64> =
+                rows.iter().filter_map(|e| crate::delivery::split_queue_from(e.from.as_deref()).0).collect();
+            from.into_iter().filter(|sid| put(*sid, None)).count() > 0
+        };
+        if told {
+            daemon.late_told.lock().unwrap().insert(role, (now, false));
+        }
     }
 }
 
@@ -7531,7 +7633,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
-        record_active_drain(daemon, id, &dropped, "surface_closed");
+        record_active_drain(daemon, id, surface.role.lock().unwrap().clone().as_deref(), &dropped, "surface_closed");
         let mut payload = crate::state::queue_dropped_payload("surface_closed", &dropped, None);
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 추가형 키 — 사람이 닫은 좌석(OwnerClose)인가. GUI 가 이 값이 참일 때만
         //   「대기 중이던 지시 N건을 버렸습니다」 1줄을 띄운다(Reap·역할 없는 회수는 사람의 행위가 아니다 · reason 은 무변경).
@@ -14694,7 +14796,7 @@ fn release_partial_write_hold(
         }
     }
     daemon.persist_write_holds();
-    crate::delivery::record_queue_tombstones(daemon, s.id, &removed, "partial_write_released", now_epoch());
+    crate::delivery::record_queue_tombstones_for(daemon, s.id, s.role.lock().unwrap().clone().as_deref(), &removed, "partial_write_released", now_epoch());
     daemon.persist_queue_state();
     let kind = match kind {
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
@@ -15355,9 +15457,10 @@ fn enforce_expired_cap_budgeted(
     //   — report_gate 는 그것을 만료 종결로 읽지 않아 그 사건이 TTL 마다 재enqueue 된다.
     publish_pending_expired_events(daemon, s, &candidates, now);
     // ★(리뷰 R2 · codex/claude) 묘비는 **한 번의 append + 한 번의 fsync**(배치)다.
-    let recorded = crate::delivery::record_queue_tombstones(
+    let recorded = crate::delivery::record_queue_tombstones_for(
         daemon,
         s.id,
+        s.role.lock().unwrap().clone().as_deref(),
         &candidates,
         "expired_evicted",
         now,
@@ -15778,13 +15881,14 @@ pub(crate) fn drain_active_except_inflight(
 pub(crate) fn record_active_drain(
     daemon: &Arc<Daemon>,
     surface_id: u64,
+    role: Option<&str>,
     dropped: &[crate::state::QueueEntry],
     reason: &str,
 ) -> bool {
     if dropped.is_empty() {
         return true;
     }
-    crate::delivery::record_queue_tombstones(daemon, surface_id, dropped, reason, now_epoch())
+    crate::delivery::record_queue_tombstones_for(daemon, surface_id, role, dropped, reason, now_epoch())
 }
 
 /// ★(0.14.31 · WP-5 M) 만료 큐 drain — 원장 묘비(사유 `reason`)를 남긴 항목만 폐기한다. surface
@@ -15805,7 +15909,7 @@ pub(crate) fn discard_expired_queue(
     }
     // ★(0.14.31 · 리뷰 R2) 묘비는 **한 번의 append + 한 번의 fsync**(배치 · 전부 아니면 전무).
     //   기록 실패분은 만료 큐에 남는다(삭제 없음 약속 = 원장 기록 · `delivery.record_failed` 발행).
-    if !crate::delivery::record_queue_tombstones(daemon, s.id, &all, reason, now) {
+    if !crate::delivery::record_queue_tombstones_for(daemon, s.id, s.role.lock().unwrap().clone().as_deref(), &all, reason, now) {
         return 0;
     }
     // ★(리뷰 R2 · claude minor) 락 밖 I/O 뒤 **재확인** — 그 사이 revive 가 되살린 항목은 지우지 않는다.
@@ -16556,6 +16660,7 @@ pub(crate) fn drop_queue_entry(
 ) -> Result<(crate::state::QueueEntry, bool, Option<u64>), QueueOpDenied> {
     let home = locate_queue_entry(daemon, entry_id, surface_hint).ok_or(QueueOpDenied::NotFound)?;
     if let Some(s) = &home.surface {
+        let role = s.role.lock().unwrap().clone(); // 큐 잠금보다 앞에서(1.1.30 N4 ㉮)
         let mut q = s.pending_queue.lock().unwrap();
         let mut x = s.expired_queue.lock().unwrap();
         // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중이면 먼저 취소한다 — 취소하지 못한(이미
@@ -16579,7 +16684,7 @@ pub(crate) fn drop_queue_entry(
                 return Err(QueueOpDenied::ActiveProtected);
             }
             let e = q[pos].clone();
-            if !crate::delivery::record_queue_tombstone(daemon, s.id, &e, "dropped", now) {
+            if !crate::delivery::record_queue_tombstones_for(daemon, s.id, role.as_deref(), std::slice::from_ref(&e), "dropped", now) {
                 return Err(QueueOpDenied::LedgerFailed);
             }
             q.remove(pos);
@@ -16589,7 +16694,7 @@ pub(crate) fn drop_queue_entry(
             return Err(QueueOpDenied::NotFound);
         };
         let e = x[pos].clone();
-        if !crate::delivery::record_queue_tombstone(daemon, s.id, &e, "dropped", now) {
+        if !crate::delivery::record_queue_tombstones_for(daemon, s.id, role.as_deref(), std::slice::from_ref(&e), "dropped", now) {
             return Err(QueueOpDenied::LedgerFailed);
         }
         x.remove(pos);
@@ -16606,7 +16711,8 @@ pub(crate) fn drop_queue_entry(
         if let Some(pos) = rows.iter().position(|it| row_id(it).as_deref() == Some(entry_id)) {
             let e = crate::state::queue_entry_from_row(&rows[pos]);
             let sid = home.surface_id.unwrap_or(0);
-            if !crate::delivery::record_queue_tombstone(daemon, sid, &e, "dropped", now) {
+            let role = rows[pos].get("role").and_then(|v| v.as_str());
+            if !crate::delivery::record_queue_tombstones_for(daemon, sid, role, std::slice::from_ref(&e), "dropped", now) {
                 return Err(QueueOpDenied::LedgerFailed);
             }
             rows.remove(pos);
@@ -29803,7 +29909,7 @@ mod tests {
         // 처분자: 인계를 취소하고 항목을 가져가 묘비를 남긴다(= 운영자에게 폐기를 보고했다).
         let taken = drain_active_except_inflight(&s);
         assert_eq!(taken.len(), 1, "전제: 취소 가능한 예약은 처분자가 가져간다");
-        assert!(record_active_drain(&daemon, s.id, &taken, "cleared"), "전제: 묘비 기록");
+        assert!(record_active_drain(&daemon, s.id, None, &taken, "cleared"), "전제: 묘비 기록");
         assert!(s.pending_queue.lock().unwrap().is_empty(), "전제: 폐기 후 활성 큐는 비어 있다");
         // 배달자: 결판(=ABORTED)을 수확하고 롤백한다.
         assert_eq!(guard.settle(0), crate::state::INJECT_ABORTED, "전제: 처분자가 중단시켰다");
@@ -30059,7 +30165,7 @@ mod tests {
         let id = e.id.clone();
         s.pending_queue.lock().unwrap().push_back(e);
         let dropped = drain_active_except_inflight(&s);
-        assert!(record_active_drain(&daemon, s.id, &dropped, "cleared"), "묘비 기록이 실패했다");
+        assert!(record_active_drain(&daemon, s.id, None, &dropped, "cleared"), "묘비 기록이 실패했다");
         let led = std::fs::read_to_string(crate::delivery::ledger_path(&daemon.socket_path))
             .expect("원장");
         let row: Value = led

@@ -377,6 +377,17 @@ pub fn record_queue_tombstone(
     record_queue_tombstones(daemon, surface_id, std::slice::from_ref(entry), reason, at)
 }
 
+/// 역할을 모르는 호출부용([`record_queue_tombstones_for`] 의 `role = None`).
+pub fn record_queue_tombstones(
+    daemon: &crate::state::Daemon,
+    surface_id: u64,
+    entries: &[crate::state::QueueEntry],
+    reason: &str,
+    at: f64,
+) -> bool {
+    record_queue_tombstones_for(daemon, surface_id, None, entries, reason, at)
+}
+
 /// 묘비 한 줄의 산식(단건·배치 공용 — 두 경로가 다른 줄을 쓰면 원장 소비자가 갈린다).
 fn queue_tombstone_row(
     surface_id: u64,
@@ -421,9 +432,13 @@ fn queue_tombstone_row(
 /// 【부분 실패】 append 는 한 번의 write 이므로 "일부만 기록" 이 원리상 없다(짧은 쓰기는
 /// `write_all` 이 오류로 돌려주고, 그때 반환은 false 라 아무것도 폐기하지 않는다). 즉 삭제 허가는
 /// **전부 아니면 전무**다 — 이것이 항목별 기록보다 판정이 단순하고 안전하다.
-pub fn record_queue_tombstones(
+///
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉮) 묘비보다 **먼저** 글을 남긴다([`crate::dropped_text`]). 글을 못 남기면 묘비도 적지 않고 false
+/// (= 지우지 않는 호출부는 지우지 않는다). `role` 은 부르는 쪽이 넘긴다 — 좌석 큐 잠금을 쥔 채 부르는 자리가 있어 여기서 좌석 표를 잠그면 교착이다.
+pub fn record_queue_tombstones_for(
     daemon: &crate::state::Daemon,
     surface_id: u64,
+    role: Option<&str>,
     entries: &[crate::state::QueueEntry],
     reason: &str,
     at: f64,
@@ -444,6 +459,20 @@ pub fn record_queue_tombstones(
     let p = ledger_path(&daemon.socket_path);
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d); // 실패는 아래 append 가 같은 사유로 다시 낸다
+    }
+    let text_file = crate::dropped_text::path(&daemon.socket_path, role);
+    let saved = {
+        let _lk = ledger_lock();
+        crate::dropped_text::save_locked(&text_file, surface_id, role, entries, reason, at)
+    };
+    if let Err(why) = saved {
+        daemon.bus.publish(
+            "delivery.record_failed",
+            "system",
+            Some(surface_id),
+            json!({"origin": Origin::QueueTombstone.as_str(), "path": text_file.display().to_string(), "error": why}),
+        );
+        return false;
     }
     let dir_sync_capable = p.parent().map(dir_sync_supported).unwrap_or(false);
     let recs: Vec<Value> = entries
@@ -851,7 +880,7 @@ pub fn epoch_path(socket_path: &Path) -> PathBuf {
     cys::lane::epoch_path_in(&pack_state_dir(), socket_path)
 }
 
-fn iso_utc(epoch: f64) -> String {
+pub(crate) fn iso_utc(epoch: f64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(
         epoch as i64,
         ((epoch.fract().max(0.0)) * 1e9) as u32,

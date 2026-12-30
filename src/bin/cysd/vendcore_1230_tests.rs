@@ -21,8 +21,8 @@ fn seat(d: &Arc<Daemon>, role: &str, agent: bool) -> Arc<Surface> {
     })
     .expect("create surface");
     if agent {
-        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "❯".into()));
-        s.seat_cache.store(crate::governance::SeatState::Occupied as u8, Ordering::Relaxed);
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        s.seat_cache.store(crate::governance::SeatState::Occupied.as_u8(), Ordering::Relaxed);
     }
     d.surfaces.lock().unwrap().insert(s.id, s.clone());
     s
@@ -61,8 +61,8 @@ fn vc1230_n3_a_message_that_starts_with_the_sign_is_not_delivered() {
 /// N3 대조: 앞에 말이 있는 글 · 맨 셸 창 · 사람이 앱에서 친 것은 그대로 간다.
 #[test]
 fn vc1230_n3_other_messages_and_the_persons_own_typing_are_untouched() {
-    let (mut d, dir) = daemon("n3ok");
-    Arc::get_mut(&mut d).expect("혼자 쥔 데몬").operator_token = Some("vc1230-token".into());
+    let (d, dir) = daemon("n3ok");
+    let token = d.operator_token.clone().expect("데몬 토큰");
     let s = seat(&d, "worker", true);
     let shell = seat(&d, "scratch", false);
     let code = |r: &Value| r["error"]["code"].as_str().unwrap_or("").to_string();
@@ -70,7 +70,7 @@ fn vc1230_n3_other_messages_and_the_persons_own_typing_are_untouched() {
     assert_eq!(r["ok"], json!(true), "{r}");
     let r = call(&d, "surface.send_text", json!({"surface_id": shell.id, "text": "!ls", "queued": true}));
     assert_ne!(code(&r), cys::shell_sign::CODE, "맨 셸 창까지 막았다: {r}");
-    let r = call(&d, "surface.send_text", json!({"surface_id": s.id, "text": "!ls", "human": true, "operator_token": "vc1230-token"}));
+    let r = call(&d, "surface.send_text", json!({"surface_id": s.id, "text": "!ls", "human": true, "operator_token": token}));
     assert_ne!(code(&r), cys::shell_sign::CODE, "사람이 앱에서 친 느낌표를 막았다: {r}");
     let r = call(&d, "surface.send_text", json!({"surface_id": s.id, "text": "!ls", "human": true}));
     assert_eq!(code(&r), cys::shell_sign::CODE, "부른 쪽을 못 읽었는데 사람이라는 말만 믿었다: {r}");

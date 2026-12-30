@@ -1261,9 +1261,11 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         .drain(..)
         // (조각 6b · codex 1R M5) 주차 중 팀 정지 크레딧을 뺀다(없으면 0 = 종전 식 그대로 · 스윕과 같은 함수).
         .partition(|e| crate::team::parked_alive(&daemon.teams, e, now));
+    // ★1.1.30(N4 ㉯) 치우기 틱보다 먼저 자리가 섰어도 같은 규칙 — 늦은 글은 보존소로 가고, 다음 배달 틱이 이 좌석에 넘긴다.
+    let gone = if gone.is_empty() { gone } else { governance::keep_late_messages(daemon, role, pq.from_surface, gone, now) };
     if !gone.is_empty() {
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기 원장 묘비 — 출처 좌석 번호로(같은 서식 · 최선 노력).
-        crate::governance::record_active_drain(daemon, pq.from_surface, &gone, "parked_expired");
+        crate::governance::record_active_drain(daemon, pq.from_surface, Some(role), &gone, "parked_expired");
         daemon.bus.publish(
             "queue.dropped",
             "queue",
@@ -15451,7 +15453,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if !dropped.is_empty() {
                 // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 운영자가
                 //   명시로 비운 것이라 항목을 보존하지는 않지만, 원장에 흔적 없이 사라지지도 않는다.
-                crate::governance::record_active_drain(daemon, sid, &dropped, "cleared");
+                crate::governance::record_active_drain(daemon, sid, surface.role.lock().unwrap().clone().as_deref(), &dropped, "cleared");
                 daemon.bus.publish(
                     "queue.dropped",
                     "queue",

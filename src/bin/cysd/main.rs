@@ -46,6 +46,7 @@ mod cycle_guarantor; // ★1.1.24 순환 관문 — 사람 줄 판정(TICKET=cys
 mod cycle_jobs;
 mod deadman;
 mod delivery;
+mod dropped_text;
 mod events;
 // ★E(0.14.42) fd soft 한도 자체 상향 — 모듈은 파일 단위 unix 게이트(윈도우에서는 빈 모듈).
 mod fdlimit;

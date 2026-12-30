@@ -13842,6 +13842,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         // (1.1.16 · cysr-1116-s5-1119 · 조각 5 §6-2) 등록 에이전트를 이 좌석에서 한 번이라도 봤는가 — `agent_alive` null 의
                         //   두 뜻(등록 없음 · 아직 못 봄)을 앱이 가른다(못 봄 ∧ 좌석 Empty 지속 = 「아직 시작하지 못했어요」 · 가산 키).
                         "agent_seen": s.agent_seen.load(Ordering::Relaxed),
+                        // 작업 화면에서만 답할 수 있는 선택지 창이 떠 있는가(가산 키 · 옛 데몬에는 없음 = 모름 · TICKET=chat-choice-signal-1129). 끝났거나 빈 좌석은 훑기를 기다리지 않고 거짓.
+                        "question_open": s.question_open.load(Ordering::Relaxed) && crate::answer_gate::seat_alive(&s),
                         "status": status,
                         // ★(W2 · B6/B14) 각성 래치·주입 검증 상태 — org.status(대시보드)는 팩 부트
                         // 체인이 소비하는 정본 status 채널이다(javis_boot_node.cys_status →

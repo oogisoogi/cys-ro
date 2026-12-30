@@ -2616,6 +2616,7 @@ fn check_approvals(
             );
         }
         if patterns.is_empty() && !observe_open {
+            s.question_open.store(false, Ordering::Relaxed);
             continue;
         }
         let patterns = &patterns;
@@ -2633,14 +2634,12 @@ fn check_approvals(
         //   ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창도 같다 — 답하면 바로 진짜 권한 창이 뜨므로 카드를 남기지 않는다(알림은 아래에서 1회).
         let auto_check = cys::first_run_gates::auto_check_window(&rows.join("\n"));
         let question = auto_check || merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
+        // 카드가 안 서는 창은 대화 화면만 보는 사용자가 모른다 → 좌석에 적어 화면이 알리게 한다(TICKET=chat-choice-signal-1129).
+        let mut no_card_window = question;
         for p in patterns.iter().filter(|_| !question) {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
             };
-            // ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) 막기 전용 패턴(계획 승인 창)은 승인 항목·각성을 세우지 않는다.
-            if approval_pattern_block_only(p) {
-                continue;
-            }
             // ★(1.1.16 · cysr-1116-backlog-fix-1118 · codex 1R) `scope:"prompt_tail"` 패턴은 화면 전량이 아니라 쓰기 직전 술어와 같은
             //   범위(마지막 가로줄 아래 · 가로줄이 없으면 커서가 번호 선택 행일 때만 전량 — `approval_prompt_region`)에서만 찾는다.
             //   모델 답 본문·사람 입력이 창 문장과 선택지(`❯ 1.`)까지 인용해도 그것은 입력창 가로줄 위·안이라 범위 밖이다.
@@ -2663,6 +2662,11 @@ fn check_approvals(
             let Some(m) = caches.approval_regex(pattern).and_then(|re| re.find(hay)) else {
                 continue;
             };
+            // ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) 막기 전용 패턴(계획 승인 창)은 승인 항목·각성을 세우지 않는다.
+            if approval_pattern_block_only(p) {
+                no_card_window = true;
+                continue;
+            }
             any_match = true;
             // L3 코얼레싱(2026-07-07 feed 189 폭주 재발방지): 이 surface의 감지 항목이
             // 아직 pending이면 같은 프롬프트 에피소드 — 이벤트·항목을 재발행하지 않는다.
@@ -2758,6 +2762,7 @@ fn check_approvals(
                 debounce.insert(wake_key, now);
             }
         }
+        s.question_open.store(no_card_window, Ordering::Relaxed);
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
         // 해소돼도 feed 항목이 영구 pending으로 남아 배지를 오염시키던 생명주기 부재를
@@ -20391,6 +20396,43 @@ mod tests {
         let got = scan(&plan);
         assert!(got.is_empty(), "계획 승인 창이 승인 스캔 항목이 됐다: {got:?}");
         assert!(daemon.pending_daemon_approvals(s.id).is_empty(), "계획 승인 창에 feed 승인 항목이 섰다");
+        kill_pid(s.pid);
+    }
+
+    /// TICKET=chat-choice-signal-1129 — 카드가 안 서는 선택지 창이 떠 있으면 `org.status` 의 그 좌석 줄에 `question_open` 이 참이다. 앞 판에는 칸이 없어 대화 화면만 보는 사용자가 몰랐다.
+    /// 카드가 서는 허락 창 · 창을 설명한 답 · 창이 닫힌 뒤 · 끝난 좌석은 거짓.
+    #[test]
+    fn org_status_says_when_a_choice_window_without_a_card_is_open() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("question-open");
+        let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+        std::fs::write(pack.join("agents.json"), embed).expect("팩 agents.json");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("question-open", "claude");
+        s.seat_cache.store(super::SeatState::Occupied as u8, AtomicOrdering::Relaxed);
+        let row = || {
+            let req = cys::Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+            let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&daemon, req, None) else { panic!("한 답") };
+            let rows = r["result"]["surfaces"].as_array().cloned().unwrap_or_default();
+            rows.iter().find(|x| x["surface_id"] == json!(s.id)).unwrap_or_else(|| panic!("좌석 줄 없음: {r}"))["question_open"].clone()
+        };
+        let after = |screen: &str| {
+            crate::governance::h_paint(&s, screen);
+            crate::governance::check_approvals(&daemon, &mut HashMap::new(), &mut crate::governance::ScanCaches::default());
+            row()
+        };
+        let rule = "────────────────────────────────────────";
+        let ask = format!("{rule}\n 어느 쪽으로 할까요?\n ❯ 1. 가\n   2. 나\n\n Enter to select · ↑/↓ to navigate · Esc to cancel");
+        let plan = format!("● 계획\n{rule}\n Claude has written up a plan and is ready to execute. Would you like to\n proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No");
+        let tool = format!("● 작업 로그\n{rule}\n Create file\n Do you want to create new.rs?\n ❯ 1. Yes\n   2. No\n Esc to cancel");
+        let idle = format!("● 그 창은 이렇게 생겼다:\n  Would you like to proceed?\n  ❯ 1. Yes\n    2. No\n{rule}\n❯ \n{rule}\n  ? for shortcuts");
+        assert_eq!(row(), json!(false));
+        for (what, screen, open) in [("질문", &ask, true), ("닫힘", &idle, false), ("계획 승인", &plan, true), ("카드가 서는 허락 창", &tool, false)] {
+            assert_eq!(after(screen), json!(open), "{what}");
+        }
+        assert_eq!(after(&ask), json!(true));
+        s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(false), "끝난 좌석");
         kill_pid(s.pid);
     }
 

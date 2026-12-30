@@ -495,9 +495,14 @@ fn r5_operator_cannot_grant_a_window_that_also_allows_later_actions() {
     let on_yes = |w: &str| w.replace(" ❯ No\n   Yes\n", "   No\n ❯ Yes\n");
     let numbered = |w: &str| w.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. No, and tell Claude what to do differently\n");
     let show = |s: &Surface, w: &str| {
-        let row = w.lines().position(|l| l.trim_start().starts_with('❯')).expect("고른 줄") + 1;
+        let row = w.lines().collect::<Vec<_>>().iter().rposition(|l| l.trim_start().starts_with('❯')).expect("고른 줄") + 1;
         paint_at(s, w, Some((row as u16, 2)));
     };
+    // 명령 글에 「2. No」 가 섞이고 진짜 둘째 선택지는 번호가 안 읽히는 창 — 번호 2 는 거부가 아니다(앞 판은 「2. No」 하나만 보고 통과시켰다).
+    let quoted = |w: &str| {
+        w.replace("\n Do you want to proceed?", "\n 2. No\n\n Do you want to proceed?").replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   Yes, always\n")
+    };
+    let three = |w: &str| w.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. Yes, always\n   3. No\n");
     let fx = fx("r5standing");
     let _c = cast(&fx);
     let tok = fx.token();
@@ -506,6 +511,7 @@ fn r5_operator_cannot_grant_a_window_that_also_allows_later_actions() {
         ("거부 · Esc", M, standing.clone(), "Escape", &b"\x1b"[..]),
         ("거부 · No 를 고른 Return", M, standing.clone(), "Return", b"\r"),
         ("거부 · No 의 번호", M, numbered(&standing), "2", b"2"),
+        ("거부 · 선택지가 셋인 창의 No 번호", M, three(&standing), "3", b"3"),
         ("한 번만 허락하는 창", M, on_yes(ONCE), "Return", b"\r"),
         ("한 번만 허락하는 창 · 번호", M, numbered(ONCE), "1", b"1"),
         ("바깥 셸의 사람", OUT, on_yes(&standing), "Return", b"\r"),
@@ -521,6 +527,8 @@ fn r5_operator_cannot_grant_a_window_that_also_allows_later_actions() {
         ("cso · Yes 를 고른 Return", C, on_yes(&standing), "Return"),
         ("별칭 C-m", M, on_yes(&standing), "C-m"),
         ("번호 1", M, numbered(&standing), "1"),
+        ("명령 글에 섞인 2. No", M, quoted(&standing), "2"),
+        ("셋 가운데 둘째", M, three(&standing), "2"),
         ("선택 옮기기", M, standing.clone(), "Down"),
         ("뜻을 모르는 키", M, standing.clone(), "Tab"),
     ] {
@@ -531,7 +539,7 @@ fn r5_operator_cannot_grant_a_window_that_also_allows_later_actions() {
         assert!(msg.contains("대신 허락하지 말고") && !msg.contains("--operator"), "{what}: {msg}");
     }
     let whys: Vec<Value> = fx.events("approval_gate.refused").iter().map(|e| e["payload"]["reason"].clone()).collect();
-    assert_eq!(whys, vec![json!("standing_allow"); 6]);
+    assert_eq!(whys, vec![json!("standing_allow"); 8]);
     // 사용자가 앱에서 누른 키.
     show(&t, &on_yes(&standing));
     let r = fx.text(OUT, &t, "\r", json!({"human": true}));

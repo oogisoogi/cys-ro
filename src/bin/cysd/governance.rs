@@ -11395,7 +11395,7 @@ fn key_only_denies(rows: &[String], cursor_row: usize, marker: &str, bytes: &[u8
     }
     let Some(region) = approval_prompt_region(rows, cursor_row, marker) else { return false };
     // (고른 줄인가, 번호, 라벨)
-    let choices: Vec<(bool, Option<&str>, &str)> = region
+    let lines: Vec<(bool, Option<&str>, &str)> = region
         .iter()
         .map(|r| {
             let r = r.trim().trim_matches('│').trim();
@@ -11406,6 +11406,12 @@ fn key_only_denies(rows: &[String], cursor_row: usize, marker: &str, bytes: &[u8
             }
         })
         .collect();
+    // 선택지는 맨 아래 선택 표시 줄과 그 위아래로 붙은 선택지 줄뿐이다 — 창 위쪽의 명령 글에 섞인 「2. No」 를 거부로 읽지 않는다(codex 3R).
+    let is_choice = |c: &(bool, Option<&str>, &str)| c.1.is_some() || matches!(c.2, "Yes" | "No");
+    let Some(at) = lines.iter().rposition(|c| c.0).filter(|&i| is_choice(&lines[i])) else { return false };
+    let top = at - lines[..at].iter().rev().take_while(|c| is_choice(c)).count();
+    let end = at + lines[at..].iter().take_while(|c| is_choice(c)).count();
+    let choices = &lines[top..end];
     let hit: Vec<&str> = match bytes {
         b"\r" | b"\n" => choices.iter().filter(|c| c.0).map(|c| c.2).collect(),
         [d] if d.is_ascii_digit() => choices.iter().filter(|c| c.1.is_some_and(|n| n.as_bytes() == bytes)).map(|c| c.2).collect(),

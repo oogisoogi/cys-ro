@@ -7742,12 +7742,14 @@ function setFtOpen(open: boolean) {
 // 포커스된 surface의 현재 경로를 트리 루트로 — 포커스 이동·cd 모두 추적.
 // 수동 핀(ftPinned) 중엔 정지 — 다음 틱의 live_cwd 추종이 수동 이동을 되돌리는 경합 차단(F5).
 async function updateFtRoot() {
-  if (!ftOpen || focusedSid == null || ftPinned) return;
+  // (1.1.30 · 11-7) 대화 화면에는 고른 창이 없다 → 고른 창이 없으면 마스터의 폴더
+  const noFocus = focusedSid == null;
+  if (!ftOpen || (noFocus && viewsBoot?.registry.current !== "chat") || ftPinned) return;
   try {
     const r = (await invoke("list_surfaces", { socket: current()?.socket })) as {
-      surfaces: { surface_id: number; live_cwd: string | null }[];
+      surfaces: { surface_id: number; live_cwd: string | null; role?: string | null }[];
     };
-    const cwd = r.surfaces.find((s) => s.surface_id === focusedSid)?.live_cwd ?? null;
+    const cwd = r.surfaces.find((s) => (noFocus ? s.role === "master" : s.surface_id === focusedSid))?.live_cwd ?? null;
     if (cwd && cwd !== ftRoot) {
       ftRoot = cwd;
       ftExpanded.clear();
@@ -7907,13 +7909,15 @@ function copyPath(s: string) {
 /** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사한다 — 반환 = 복사로 다뤘는가(거짓 = 고른 글 없음 → 멈춤).
  *  고른 표시는 결과를 기다리지 않고 **바로** 푼다: 클립보드가 거절하거나 답이 없어도 다음 Ctrl+C 는 멈춤이어야 한다(독립 검증 큼 1).
  *  글자 없는 곳을 끈 것은 고른 글이 아니다 — hasSelection() 은 참이지만 복사하면 클립보드의 다른 글을 빈 글로 덮는다(큼 2). */
+const SEAT_COPIED_TOAST = "seat-copied";
 function copySeatSelection(term: Terminal): boolean {
   const text = term.getSelection();
   if (text.trim() === "") return false;
   term.clearSelection();
   const fail = () => toast("watchdog", "복사하지 못했습니다", "글을 다시 골라 Ctrl+C 를 눌러 주세요. 고르지 않고 누르면 하던 일을 멈춥니다.");
   if (!navigator.clipboard?.writeText) fail();
-  else navigator.clipboard.writeText(text).catch(fail);
+  // (1.1.30 · 11-1) 된 것도 말한다 — 고른 줄을 잊고 멈추려 누른 사람에게 「한 번 더」 를 알린다. 거절·실패 = 종전 안내.
+  else navigator.clipboard.writeText(text).then(() => stickyToast(SEAT_COPIED_TOAST, "feed", "복사했어요", "고른 글을 복사했습니다. 멈추려던 것이면 한 번 더 누르면 하던 일을 멈춥니다."), fail);
   return true;
 }
 

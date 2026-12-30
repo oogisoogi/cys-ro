@@ -687,7 +687,7 @@ export class ChatCore {
   }
 
   private refusalHold(code: string | undefined): Partial<Msg> {
-    return { step: "held", sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 작업 화면에서 답해 주세요. 그 확인이 끝나면 보낼게요." };
+    return { step: "held", sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 작업 화면에서 답하고 대화 화면으로 돌아오시면 보낼게요." };
   }
 
   /**

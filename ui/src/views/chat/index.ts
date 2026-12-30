@@ -322,7 +322,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     const bubble = (m: Msg, s: ChatState, live: boolean): HTMLLIElement => {
       const li = el("li", `cv-msg cv-me step-${viewStep(m)}`); // (kfix2 ②′) 확인 못 함 = 「전달됨」 강조색 0(이름·진행 줄과 같은 값)
       li.dataset.msgId = m.id;
-      li.append(el("div", "cv-text", m.text));
+      li.append(mdKept.node(`me:${m.id}`, m.text, (t) => el("div", "cv-text", t))); // (1.1.30 · 11-6) 같은 글이면 같은 마디 = 고른 글이 안 풀림
       const meta = el("div", "cv-step", needsClick(m) ? HELD_CLICK_LABEL : stepLabel(m)); // (K-1) 눌러야 나갈 말 = 「아직 안 보냄」 · (kfix ②·④) 출처 확인 못 함 · 대기에서 빠짐
       meta.dataset.step = viewStep(m);
       li.append(meta);

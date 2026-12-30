@@ -109,7 +109,7 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 .cvb-item { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .cvb-text { font-size: 18px; overflow-wrap: anywhere; } /* (ui-voice-1224 묶음 3) 물음은 자르지 않고 줄을 바꾼다 */
 .cvb-item button, .cvb-nav button, .cv-answering button { min-height: 44px; min-width: 44px; padding: 0 16px; font-size: 18px; border-radius: 8px; border: 1px solid var(--cv-line); background: var(--cv-bg); color: var(--cv-ink); cursor: pointer; align-self: flex-start; }
-.cvb-actions { display: flex; gap: 10px; }
+.cvb-actions { display: flex; flex-wrap: wrap; gap: 10px; position: sticky; bottom: -10px; padding: 6px 0 10px; background: color-mix(in srgb, var(--cv-attn) 6%, var(--cv-bg)); } /* (1.1.30 · 11-2) 물음이 길어 띠가 스크롤되어도 단추는 띠 바닥에 남는다(바탕 = .cv-band 와 같은 값 · -10px = 띠의 아래 여백까지 덮어 글이 비치지 않게) */
 .cvb-allow { border-color: var(--cv-accent) !important; }
 .cvb-allow.cvb-dim { opacity: 0.45; cursor: not-allowed; }
 .cvb-detail { border-top: 1px solid var(--cv-line); padding-top: 8px; font-size: 18px; color: var(--cv-sub); }
@@ -497,3 +497,7 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
      (e2e seatrows_gate 「이름이 잘리면 최소 6글자 폭」 935 붉음 실측). 좁은 막대는 넘칠 때 한 번 밀리는 쪽을 택한다. */
 #wsbar:has(.ws-seats.calm) { container: wsbar / inline-size; }
 @container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }
+
+/* (1.1.30 · 11-7) 대화 화면의 파일 목록 — 작업 화면(#body-row)이 통째로 숨으므로 그 밖에 띄운다(자리 옮김 = views/index.ts placeFilePanel). 왼쪽 칸 위를 덮고 × 로 닫는다 · 층은 알림·메뉴·확인 창 아래 */
+body.view-chat #ft-panel { position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: min(320px, 100%); z-index: var(--z-restore-brief); box-shadow: 4px 0 16px rgba(0, 0, 0, 0.18); }
+body.view-chat #ft-panel[hidden] { display: none; }

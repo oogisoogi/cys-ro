@@ -85,11 +85,15 @@ const BANNER_ON_EXPIRY_PREFIXES = ["purge-fail-"] as const;
  */
 const BANNER_ON_EXPIRY_IDS = ["update-rollback-failed"] as const;
 
+/** (1.1.30 · 11-1) 같은 자리를 갱신하되 짧게 두는 알림 — 창에서 글을 복사했다는 표시(여러 번 복사해도 한 장 · 8초). */
+const SHORT_STICKY_IDS = ["seat-copied"] as const;
+
 export type ToastKind = "volatile" | "sticky";
 
 /** 종류·id별 수명. id는 sticky에만 의미가 있다(volatile은 익명). */
 export function toastTtl(kind: ToastKind, id?: string): { ttlMs: number } {
   if (kind === "volatile") return { ttlMs: VOLATILE_TTL_MS };
+  if (id && (SHORT_STICKY_IDS as readonly string[]).includes(id)) return { ttlMs: VOLATILE_TTL_MS };
   if (id && (PROGRESS_STICKY_IDS as readonly string[]).includes(id)) return { ttlMs: PROGRESS_TTL_MS };
   if (id && (GUIDE_STICKY_IDS as readonly string[]).includes(id)) return { ttlMs: GUIDE_TTL_MS };
   if (id && GUIDE_STICKY_PREFIXES.some((p) => id.startsWith(p))) return { ttlMs: GUIDE_TTL_MS };

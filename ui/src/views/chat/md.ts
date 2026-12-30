@@ -122,20 +122,36 @@ export function renderMd(text: string): HTMLDivElement {
  * 다시 붙인 마디는 가로 스크롤 자리가 0 이 되므로 비우기 전(beforeClear) 넓은 울타리·표의 scrollLeft 를 적고 다 붙인 뒤(afterFill) 되돌린다 ·
  * 이번 그리기에 안 나온 열쇠는 버린다(메모리) · 한 그리기에 같은 열쇠가 두 번(열쇠 없는 같은 글 둘) = 마디를 옮기지 않게 새로 그림.
  */
+/** (1.1.30 · 11-6) 목록을 다시 그릴 때 끌어 고른 글을 지킨다 — 떼기 전에 양 끝(같은 마디)을 적고, 그 마디가 다시 붙었으면 되돌린다. mine = 다시 붙일 마디 안인가. */
+export function keepSelection(selection: () => Selection | null) {
+  let picked: [globalThis.Node, number, globalThis.Node, number] | null = null;
+  return {
+    before(mine: (n: globalThis.Node) => boolean): void {
+      const s = selection();
+      picked = s && !s.isCollapsed && s.anchorNode && s.focusNode && mine(s.anchorNode) && mine(s.focusNode) ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] : null;
+    },
+    after(): void {
+      if (picked && picked[0].isConnected && picked[2].isConnected) selection()?.setBaseAndExtent(...picked);
+      picked = null;
+    },
+  };
+}
+
 export function mdKeeper() {
   const kept = new Map<string, { text: string; node: HTMLDivElement; sx: number[]; used: boolean }>();
   const scrollers = (n: HTMLElement): HTMLElement[] => [...n.querySelectorAll<HTMLElement>("pre, .cv-md-table")];
   // (1.1.25 · sweep-cysui-1224 F3) 끌어 고른 글 — 마디를 떼면 고름이 풀려 복사할 수 없었다. 떼기 전 양 끝(같은 마디)을 적고 다시 붙인 뒤 되돌린다.
-  let picked: [globalThis.Node, number, globalThis.Node, number] | null = null;
+  //   (1.1.30 · 11-6) 내 말풍선의 글(plain)도 같은 장부에 둔다 — 종전에는 마스터 답만 남았다.
   const selection = (): Selection | null => (typeof getSelection === "function" ? getSelection() : null);
+  const keep = keepSelection(selection);
   return {
-    node(key: string, text: string): HTMLDivElement {
+    node(key: string, text: string, render: (t: string) => HTMLDivElement = renderMd): HTMLDivElement {
       const k = kept.get(key);
       if (k && k.text === text && !k.used) {
         k.used = true;
         return k.node;
       }
-      const node = renderMd(text);
+      const node = render(text);
       if (k?.used) return node;
       kept.set(key, { text, node, sx: [], used: true });
       return node;
@@ -145,17 +161,14 @@ export function mdKeeper() {
         k.sx = scrollers(k.node).map((e) => e.scrollLeft);
         k.used = false;
       }
-      const s = selection();
-      const inKept = (n: globalThis.Node | null): boolean => n !== null && [...kept.values()].some((k) => k.node.contains(n));
-      picked = s && !s.isCollapsed && inKept(s.anchorNode) && inKept(s.focusNode) ? [s.anchorNode!, s.anchorOffset, s.focusNode!, s.focusOffset] : null;
+      keep.before((n) => [...kept.values()].some((k) => k.node.contains(n)));
     },
     afterFill(): void {
       for (const [key, k] of kept) {
         if (!k.used) kept.delete(key);
         else if (k.sx.some((x) => x > 0)) scrollers(k.node).forEach((e, n) => (e.scrollLeft = k.sx[n] ?? 0));
       }
-      if (picked && picked[0].isConnected && picked[2].isConnected) selection()?.setBaseAndExtent(...picked);
-      picked = null;
+      keep.after();
     },
     size: (): number => kept.size,
   };

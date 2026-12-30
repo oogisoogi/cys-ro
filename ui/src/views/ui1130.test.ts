@@ -1,9 +1,12 @@
 // (TICKET=cysr1130-ui-1230) 1.1.30 화면 묶음 6 · 7 · 11 — 색은 views.css 의 실제 값에서 대비를 셈하고, 글과 자리는 소스에서 본다(눈으로 보는 확인 = 헤드리스 그림).
 import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
+import { keepSelection } from "./chat/md";
+import { toastTtl, VOLATILE_TTL_MS } from "../toastttl";
 
 const at = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
 const CSS = at("./views.css");
+const STYLE = at("../style.css");
 const MAIN = at("../main.ts");
 
 type Rgb = [number, number, number];
@@ -56,5 +59,57 @@ describe("묶음 7 — 피드백 창이 누구에게 가는지", () => {
     expect(box.indexOf("만든 운영팀이 읽는 자리예요. 마스터에게 시킬 일은 이 창을 닫고 마스터에게 적어 주세요.")).toBeGreaterThan(0);
     expect(box.indexOf("만든 운영팀이 읽는 자리예요")).toBeLessThan(box.indexOf("fb-title"));
     expect(box).toMatch(/fb-contact"[^>]*placeholder="비워 두시면 답을 드릴 수 없어요"/);
+  });
+});
+
+describe("묶음 11", () => {
+  it("11-1 윈도우 Ctrl+C 복사가 되면 한 장으로 알리고 「다시 누르면 멈춤」 을 말한다 · 8초 · 여러 번 눌러도 한 장", () => {
+    const f = MAIN.slice(MAIN.indexOf("function copySeatSelection("), MAIN.indexOf("// F3: 파일 트리 컨텍스트 메뉴"));
+    expect(f).toMatch(/writeText\(text\)\.then\(\(\) => stickyToast\(SEAT_COPIED_TOAST, "feed", "복사했어요"/);
+    expect(f).toContain("한 번 더 누르면 하던 일을 멈춥니다");
+    expect(MAIN).toContain('const SEAT_COPIED_TOAST = "seat-copied";');
+    expect(toastTtl("sticky", "seat-copied").ttlMs).toBe(VOLATILE_TTL_MS);
+  });
+  it("11-2 낮은 창에서도 두 줄 알림이 잘리지 않는 높이 · 확인 띠의 단추 줄은 띠 바닥에 붙는다", () => {
+    expect(STYLE).toContain("max-height: max(96px, calc(40vh - 138px))");
+    const r = rule(".cvb-actions");
+    expect(r).toContain("position: sticky");
+    expect(r).toContain("bottom: -10px"); // 띠의 아래 여백(10px)까지
+    const band = at("./chat/band.ts");
+    const ask = band.slice(band.indexOf('if (it.kind === "ask")'), band.indexOf('if (it.kind === "master_screen")'));
+    expect(ask).toContain('el("div", "cvb-actions")');
+  });
+  it("11-3 붙잡힌 말의 안내 = 대화 화면으로 돌아와야 나간다고 말한다(두 자리 모두) · 옛 약속 0", () => {
+    for (const p of ["./judge/gate.ts", "./core.ts"]) {
+      const s = at(p);
+      expect([p, s.includes("답하고 대화 화면으로 돌아오시면 보낼게요.")]).toEqual([p, true]);
+      expect([p, s.includes("그 확인이 끝나면 보낼게요")]).toEqual([p, false]);
+    }
+  });
+  it("11-6 고른 글 되돌리기 — 다시 붙인 마디면 되살리고, 떨어진 마디 · 고른 것 없음 · 밖에서 고른 것은 건드리지 않는다", () => {
+    const calls: unknown[][] = [];
+    const n = (isConnected = true) => ({ isConnected }) as unknown as Node;
+    const [a, b] = [n(), n()];
+    let sel: Record<string, unknown> = { isCollapsed: false, anchorNode: a, anchorOffset: 1, focusNode: b, focusOffset: 4, setBaseAndExtent: (...x: unknown[]) => calls.push(x) };
+    const k = keepSelection(() => sel as unknown as Selection);
+    k.before((x) => x === a || x === b);
+    k.after();
+    expect(calls).toEqual([[a, 1, b, 4]]);
+    k.after(); // 한 번 쓰면 비운다
+    expect(calls.length).toBe(1);
+    k.before((x) => x === a); // 한쪽 끝이 밖
+    k.after();
+    sel = { ...sel, isCollapsed: true };
+    k.before(() => true);
+    k.after();
+    sel = { ...sel, isCollapsed: false, focusNode: n(false) };
+    k.before(() => true);
+    k.after();
+    expect(calls.length).toBe(1);
+  });
+  it("11-7 파일 목록 칸 = 대화 화면에서는 숨는 #body-row 밖으로 · 작업 화면으로 오면 제자리", () => {
+    const idx = at("./index.ts");
+    expect(idx).toContain("placeFilePanel(id, bodyRow, host)");
+    expect(STYLE + CSS).toMatch(/body\.view-chat #ft-panel \{[^}]*position: fixed/);
   });
 });

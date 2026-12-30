@@ -214,11 +214,14 @@ pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64,
     seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now} {REINSTALL}")))
 }
 
+fn reinstall_marked(seal: &dyn LevelSeal) -> bool {
+    seal.read().unwrap_or_default().split_whitespace().nth(2) == Some(REINSTALL)
+}
+
 /// 등록하기 앞에 부른다 — 다시 깔기가 남긴 표가 아직 듣고 기록 파일이 없으면 기록을 되살린다. 그 뒤는 업데이트와 같은 길이다(작업이 없을 때만 읽음 · 관리자 창이
 /// 아니면 낮춰 등록 · 끝나면 표와 기록을 지움). 표는 관리자만 쓰므로 보통 권한 프로세스가 이 길로 권한을 올릴 수 없다.
 pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
-    let marked = seal.read().unwrap_or_default().split_whitespace().nth(2) == Some(REINSTALL);
-    if marked && sealed(seal, now) && !kept.exists() {
+    if reinstall_marked(seal) && sealed(seal, now) && !kept.exists() {
         let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes());
     }
 }
@@ -227,6 +230,10 @@ pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
 pub fn forget_run_level(kept: &Path, seal: &dyn LevelSeal) {
     let _ = std::fs::remove_file(kept);
     let _ = seal.write(None);
+    // 다시 깔기의 표는 기록 파일 없이도 듣는다. 관리자가 아니라 표를 못 지웠으면 보통 권한이라고 적어 그 표를 막는다(codex 1R).
+    if reinstall_marked(seal) {
+        let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_LEAST.as_bytes());
+    }
 }
 
 /// 작업이 없을 때 등록할 권한 — 기록과 표가 둘 다 관리자 권한일 때만 관리자 권한. 하나라도 없거나 깨졌거나 낡았으면 기본값.
@@ -1554,6 +1561,15 @@ mod tests {
             pc.install(true);
             assert_eq!(pc.level(), Some(lo), "{name}");
         }
+        // 표가 남은 채(보통 창에서 등록) 사람이 보통 창에서 해제하면 표를 못 지운다 — 그래도 다음 관리자 창이 등급을 되살리지 않는다.
+        let mut pc = Pc::new("reinst-cancel", hi);
+        pc.wiped(true);
+        pc.install(false);
+        forget_run_level(&pc.kept, &pc);
+        assert!(pc.hklm.borrow().is_some(), "이 갈래는 표가 남은 경우를 잰다");
+        pc.task = None;
+        pc.install(true);
+        assert_eq!(pc.level(), Some(lo), "해제한 등급이 되살아났다");
         // 다시 깔기 뒤 사람이 보통으로 등록해 두었으면 그것이 이긴다.
         let mut pc = Pc::new("reinst-owner", hi);
         pc.wiped(true);

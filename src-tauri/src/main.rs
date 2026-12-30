@@ -10564,7 +10564,7 @@ mod tests {
         let n = dept_restore_lease_note("행정부", false, s(0, 0, 1, 0)).expect("92 자리를 알리지 않는다");
         assert!(n.starts_with("행정부") && n.contains("다른 곳에서 쓰고 있어"), "{n}");
         let n = dept_restore_lease_note("행정부", false, s(1, 1, 0, 2)).expect("93 자리를 알리지 않는다");
-        assert!(n.contains("2곳은 그 대화를 쓰는 프로세스가 살아 있는지") && n.contains("세우지 못했습니다"), "{n}");
+        assert!(n.contains("2곳은 같은 대화를 쓰는 곳이 있는지") && n.contains("세우지 못했습니다"), "{n}");
         assert_eq!(dept_restore_lease_note("행정부", false, s(1, 0, 0, 0)), None, "임대 자리 없는 실패 = 종전(집계 알림만)");
         assert_eq!(dept_restore_lease_note("행정부", true, s(0, 0, 1, 0)), None, "성공 = 알림 없음");
         assert_eq!(dept_restore_lease_note("행정부", false, None), None, "요약 없음 = 종전");

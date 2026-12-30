@@ -1349,7 +1349,7 @@ fn scan_cysd_pids() -> Vec<u32> {
 pub fn stop_side_effects_note() -> &'static str {
     let alive = !scan_cysd_pids().is_empty();
     #[cfg(target_os = "macos")]
-    let no_login = alive && crate::launchd::no_login_session();
+    let no_login = crate::launchd::no_login_session();
     #[cfg(not(target_os = "macos"))]
     let no_login = false;
     side_effects_note(alive, no_login)
@@ -1368,7 +1368,11 @@ fn side_effects_note(alive: bool, no_login: bool) -> &'static str {
              멈춘 뒤 되살리려면: 앱을 다시 실행하거나 `cys daemon install` \
              (Windows 에서 작업이 비활성으로 남았다면 `schtasks /Change /TN cysd /ENABLE`)"
         }
-        (false, _) => STOPPED_NOTE,
+        (false, true) => {
+            "⚠ 돌고 있는 데몬은 없고 데이터는 그대로입니다. 자동시작 등록은 풀지 못해 그대로일 수 있습니다. \
+             이 맥의 화면에 로그인한 뒤 다시 해 주세요."
+        }
+        (false, false) => STOPPED_NOTE,
     }
 }
 
@@ -1463,6 +1467,8 @@ pub fn stop_daemons_and_unregister(
             no_console_win(&mut c);
             let _ = c.output();
         }
+        // 등급 기록과 표도 지운다 — 완전 초기화 뒤의 설치는 처음 설치와 같은 보통 권한이다(TICKET=cysr1129-rust-1230 · codex 1R).
+        crate::update::win_task::forget_run_level(&crate::update::win_task::kept_run_level_path(), &crate::update::win_task::HklmSeal);
         let _ = plan; // macOS 전용 필드 사용에 대한 타깃별 unused 경고 억제(계약 아님·형태 유지).
     }
 
@@ -4196,9 +4202,11 @@ mod tests {
     /// TICKET=cysr1129-rust-1230 — 살아 있는 데몬을 「이미 정지되었고 세션도 끝났다」 고 하지 않는다. 멈춘 뒤의 말은 전과 같다.
     #[test]
     fn a_failed_stop_does_not_say_a_living_daemon_is_gone() {
+        let gone = side_effects_note(false, false);
+        assert!(gone.contains("이미 정지되었고") && gone.contains("cys daemon install"), "{gone}");
+        let never_ran = side_effects_note(false, true);
+        assert!(!never_ran.contains("정지되었고") && !never_ran.contains("비활성되었습니다") && never_ran.contains("화면에 로그인"), "{never_ran}");
         for no_login in [true, false] {
-            let gone = side_effects_note(false, no_login);
-            assert!(gone.contains("이미 정지되었고") && gone.contains("cys daemon install"), "{gone}");
             let alive = side_effects_note(true, no_login);
             assert!(!alive.contains("이미 정지되었고") && !alive.contains("세션 전부 종료") && alive.contains("데이터"), "{alive}");
             assert_eq!(alive.contains("화면에 로그인"), no_login, "{alive}");

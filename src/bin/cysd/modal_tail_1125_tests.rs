@@ -578,8 +578,8 @@ fn modaltail_a_press_is_reported_only_after_it_was_written() {
             Ok(())
         }
     }
-    let try_press = |broken: bool, stalled_ms: u64, alive: bool, same: bool| {
-        let (tx, rx) = crate::writer_gate::WriterSender::channel(16);
+    let try_press_in = |room: usize, broken: bool, stalled_ms: u64, alive: bool, same: bool| {
+        let (tx, rx) = crate::writer_gate::WriterSender::channel(room);
         let (track, stop) = (Arc::new(crate::state::InjectTrack::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let pty = Pty { broken, ..Default::default() };
         let got = Arc::clone(&pty.got);
@@ -592,6 +592,7 @@ fn modaltail_a_press_is_reported_only_after_it_was_written() {
         };
         if stalled_ms > 0 {
             tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: stalled_ms }).unwrap();
+            std::thread::sleep(Duration::from_millis(50)); // 쓰는 실이 그 채움을 집을 시간
         }
         let answer = crate::governance::press_seen(&tx, &track, b"\r", move || same);
         std::thread::sleep(Duration::from_millis(stalled_ms.saturating_sub(900)));
@@ -603,11 +604,38 @@ fn modaltail_a_press_is_reported_only_after_it_was_written() {
         let bytes = got.lock().unwrap().clone();
         (answer, bytes)
     };
+    let try_press = |broken, stalled_ms, alive, same| try_press_in(16, broken, stalled_ms, alive, same);
     assert_eq!(try_press(false, 0, true, true), (Ok(()), b"\r".to_vec()));
+    // 줄이 하나뿐이고 앞 글이 붙잡고 있어 키 뒤에 표지가 바로 못 서도, 써졌으면 썼다고 한다.
+    assert_eq!(try_press_in(1, false, 300, true, true), (Ok(()), b"\r".to_vec()), "표지를 못 세운 것을 못 썼다고 했다");
     assert_eq!(try_press(true, 0, true, true), (Err("write_unconfirmed"), vec![]), "못 쓴 키를 넣었다고 했다");
     assert_eq!(try_press(false, 0, true, false), (Err("changed"), vec![]), "바뀐 창에 썼거나 까닭이 틀리다");
     assert_eq!(try_press(false, 0, false, true), (Err("writer_closed"), vec![]));
     assert_eq!(try_press(false, 1600, true, true), (Err("writer_busy"), vec![]), "못 넣었다고 한 뒤에 뒤늦게 썼다");
+}
+
+/// TICKET=cysr1129-rust-1230(codex 1R) — 지문 없는 옛 허용(번호 있는 창)도 줄에서 기다리는 사이 다른 창으로 바뀌거나 고른 줄이 옮겨지면 안 쓴다.
+#[test]
+fn modaltail_an_old_numbered_allow_never_lands_in_another_window() {
+    let fx = fx("modaltail-old-swap");
+    let bash = include_str!("testdata/claude_2_1_357_bash_120x40.txt");
+    let moved = bash.replace("❯ 1. Yes", "  1. Yes").replacen("   2. ", " ❯ 2. ", 1);
+    assert!(moved.contains("❯ 2. ") && !moved.contains("❯ 1. "), "견본의 꼴이 바뀌었다");
+    for (i, (name, after)) in [("bare", BARE_YES), ("moved", moved.as_str())].into_iter().enumerate() {
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 3507 + i as u32);
+        show_sized(&t, 40, 120, bash);
+        t.write_tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 600 }).unwrap();
+        let w0 = t.inject_track.wrote();
+        let got = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                show_sized(&t, 40, 120, after);
+            });
+            crate::governance::actuate_screen_approval(&fx.daemon, t.id, true)
+        });
+        assert_eq!(got, Err("fingerprint_mismatch"), "{name}");
+        assert_eq!(t.inject_track.wrote() - w0, 1, "{name}: 채움 하나 말고 키를 썼다");
+    }
 }
 
 /// TICKET=cysr1129-rust-1230 — 뒤의 동작까지 허락하는 창을 글로 가른다: 접힌 줄 · 상자 테두리 · 둥근 따옴표 · 번호 있는 꼴. 실물 견본 아홉과 창 위 대화에 인용된 글은 아니다.

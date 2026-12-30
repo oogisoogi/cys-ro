@@ -16151,7 +16151,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     let mut closed_by_user: Vec<&str> = Vec::new();
     for (role, agent, mandatory) in plan {
         // 앞 좌석을 여는 사이에도 닫을 수 있어 역할마다 다시 읽는다. 좌석이 남아 있으면(죽은 `worker-2` 포함) 닫힌 것이 아니다 → 아래 되살리기로 간다.
-        if !fresh_start && role_closed_by_person(&topology(), role) && boot_seat_row(&fetch_surfaces(), role).is_none() {
+        if !fresh_start && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
             println!("· {agent}: 역할 '{role}' 은 사용자가 닫은 자리 — 열지 않음 · 다시 열려면 `cys launch-agent --role {role} --agent {agent}`");
             closed_by_user.push(role);
             continue;
@@ -16612,6 +16612,14 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
             outcomes.push(json!({"role": role, "agent": agent, "outcome": "failed",
                                  "mandatory": mandatory,
                                  "install_hint": install_hint(agent)}));
+        }
+    }
+    // 처음부터 여는 부트에서 못 연 자리는 닫힌 자리가 아니다 — 묘비를 그대로 두면 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 연다(codex 1R). 연 자리는 데몬이 이미 지웠다.
+    //   먼저 지우지 않는 까닭: 묘비가 없으면 위 기동이 사용자가 닫은 옛 대화를 이어 연다.
+    if fresh_start && !plan.is_empty() {
+        let now = topology();
+        for (role, _, _) in plan.iter().filter(|(role, _, _)| role_closed_by_person(&now, role)) {
+            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
         }
     }
     // ★(M3) 집계는 **전부 typed outcome 에서 파생**한다(손 계상 0 — 위 선언부 주석 참조).
@@ -64584,6 +64592,53 @@ mod b360_tests {
         let report = r2b_report(&out, &err);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "recovered", "{out}\n{err}");
         assert_eq!(rc, 0, "{out}\n{err}");
+    }
+
+    /// 모두 닫고 처음부터 연 부트에서 일꾼을 못 열었으면(여기서는 좌석 만들기 거절) 그 묘비를 걷는다 — 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 열지 않게. 한 자리만 닫은 부트는 묘비를 안 건드린다.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_boot_that_could_not_open_a_seat_does_not_leave_it_closed() {
+        for (tombs, want) in [(json!(["cso", "worker"]), vec!["cso", "worker"]), (json!(["worker"]), vec![])] {
+            let pack = R2cPack::new();
+            let told = tombs.clone();
+            let daemon = R2cDaemon::start(move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": told.clone()})),
+                "surface.list" => r2c_ok(json!({"surfaces": [
+                    {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
+                     "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"}]})),
+                "surface.create" => r2c_reply("b360_no_spawn: this fake daemon makes no new surface"),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            envs.push(("PATH", path));
+            let (_, out, err) = r2c_child("boot", &daemon, &envs);
+            let cleared: Vec<String> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
+                .map(|(_, p)| p["role"].as_str().unwrap_or("").to_string()).collect();
+            assert_eq!(cleared, want, "{tombs}: {out}\n{err}");
+        }
+    }
+
+    /// 좌석 목록을 못 읽은 것은 「좌석이 없다」 가 아니다 — 닫힌 자리로 적지 않는다(옆의 죽은 좌석을 못 본 채 되살리기를 건너뛰지 않게).
+    #[cfg(unix)]
+    #[test]
+    fn boot_does_not_call_a_seat_closed_when_the_list_was_not_read() {
+        let pack = R2cPack::new();
+        let daemon = R2cDaemon::start(move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": ["worker"]})),
+            "surface.list" => r2c_reply("list_failed: the fake daemon does not answer the list"),
+            "surface.create" => r2c_reply("b360_no_spawn: this fake daemon makes no new surface"),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        envs.push(("PATH", path));
+        let (_, out, err) = r2c_child("boot", &daemon, &envs);
+        assert_eq!(r2b_report(&out, &err)["summary"]["closed_by_user"], json!([]), "{out}\n{err}");
     }
 
     /// 앞 좌석을 여는 사이 닫은 창도 열지 않는다 — 묘비는 역할마다 다시 읽는다.

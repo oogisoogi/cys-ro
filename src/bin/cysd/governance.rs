@@ -11377,13 +11377,20 @@ pub(crate) fn press_seen(
         }
         return Err(if matches!(e, std::sync::mpsc::TrySendError::Disconnected(_)) { "writer_closed" } else { "writer_busy" });
     }
-    let _ = write_tx.try_send(crate::state::WriteReq::SubmitAfterGap { bytes: Vec::new(), min_gap_ms: 0, withhold: None, refuse: Some(mark) });
+    // 표지는 줄이 차 있으면 못 선다 → 설 때까지 다시 세운다(못 세운 것을 「못 썼다」 로 읽지 않게 · codex 1R).
+    let marked = std::cell::Cell::new(false);
     let wait = |cond: &dyn Fn() -> bool| {
         let until = Instant::now() + Duration::from_secs(1);
-        while !cond() && Instant::now() < until {
+        loop {
+            if !marked.get() {
+                let mark = crate::state::WriteReq::SubmitAfterGap { bytes: Vec::new(), min_gap_ms: 0, withhold: None, refuse: Some(Arc::clone(&mark)) };
+                marked.set(write_tx.try_send(mark).is_ok());
+            }
+            if cond() || Instant::now() >= until {
+                return cond();
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
-        cond()
     };
     wait(&|| verdict.load(Ordering::SeqCst) != WAITING);
     decide(&verdict, GAVE_UP);
@@ -11561,13 +11568,16 @@ pub(crate) fn actuate_screen_approval_checked(
     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ②): 지문을 실은 허락은 writer 가 키를 쓰기 **직전**에 지금 창 지문을 한 번 더
     //   본다(다르면 한 바이트도 안 씀 · 재제출 없음). 위 대조와 실제 쓰기 사이(writer 큐 대기)에 창이 바뀐 틈을 닫는다.
     // TICKET=cysr1129-rust-1230 — 넣은 것으로 치지 않고 [`press_seen`] 이 쓴 것까지 본다(전에는 창이 바뀌어 안 쓴 키도 「넣었다」 고 답했다).
-    let want = want_fp.filter(|_| !(cfg!(test) && std::env::var("CYS_U1_MUTANT").as_deref() == Ok("S44-NO-WRITER-RECHECK"))).map(str::to_string);
+    // 지문 없는 옛 호출도 **방금 읽은 창**에만 쓴다 — 줄에서 기다리는 사이 다른 창(번호 없는 창 · 뒤의 동작까지 허락하는 창)으로 바뀌면 안 쓴다(codex 1R). 고른 줄도 다시 본다(지문은 선택 표시를 뺀 값).
+    let want = want_fp.map(str::to_string).or_else(|| approval_screen_fingerprint(&rows, cursor_row, &marker))
+        .filter(|_| !(cfg!(test) && std::env::var("CYS_U1_MUTANT").as_deref() == Ok("S44-NO-WRITER-RECHECK")));
     let weak = Arc::downgrade(&s);
     press_seen(&s.write_tx, &s.inject_track, bytes, move || {
         let Some(want) = &want else { return true };
         weak.upgrade().is_some_and(|s| {
             let (rows, cursor_row) = surface_rows_and_cursor(&s);
-            let same = approval_screen_fingerprint(&rows, cursor_row, &marker).as_ref() == Some(want);
+            let same = approval_screen_fingerprint(&rows, cursor_row, &marker).as_ref() == Some(want)
+                && approval_actuation_bytes(&rows, &marker, allow) == Ok(bytes);
             if !same {
                 eprintln!("cysd: 승인 키 쓰기 직전 창 지문이 바뀌어 키를 쓰지 않았다(surface:{})", s.id);
             }

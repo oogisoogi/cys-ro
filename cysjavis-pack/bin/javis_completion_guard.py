@@ -478,13 +478,8 @@ def _pid_alive(pid):
         return True
     if override == "dead":
         return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except (ProcessLookupError, ValueError, TypeError):
-        return False
-    except PermissionError:
-        return True
+    # 윈도우에서 신호 0 은 확인이 아니라 끄기가 될 수 있다 — 판정은 공용 도우미 한 곳(없으면 살아 있다고 본다)
+    return _lock.pid_alive(pid) if _lock is not None else True
 
 
 # ── 부수 채널: emit·경보(전부 best-effort — 판정 불개입 · 조건 19①) ─────────
@@ -2642,12 +2637,10 @@ def self_test():
             child = int(f.read().strip())
         dead = False
         for _i in range(20):
-            try:
-                os.kill(child, 0)
-                time.sleep(0.1)
-            except ProcessLookupError:
-                dead = True
+            dead = not _pid_alive(child)
+            if dead:
                 break
+            time.sleep(0.1)
         chk(dead, "killpg 후 sleep 자식(pid %d) 잔존" % child)
         tam2 = [x for x in spool_lines(root) if x["type"] == "agent.error"
                 and "프로세스 그룹 잔존" in x["payload"].get("summary", "")]
@@ -2675,13 +2668,7 @@ def self_test():
         time.sleep(0.3)
         with open(childpids, encoding="utf-8") as f:
             dl_pids = [int(x) for x in f.read().split() if x.strip().isdigit()]
-        dl_alive = []
-        for pid in dl_pids:
-            try:
-                os.kill(pid, 0)
-                dl_alive.append(pid)
-            except OSError:
-                pass
+        dl_alive = [pid for pid in dl_pids if _pid_alive(pid)]
         chk(dl_pids and dl_alive == [],
             "데드라인 예산 경로 고아 프로세스 잔존(ps 실측): pids=%s alive=%s"
             % (dl_pids, dl_alive))

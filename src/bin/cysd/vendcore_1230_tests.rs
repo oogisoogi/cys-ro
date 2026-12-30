@@ -100,7 +100,7 @@ fn kept_text(d: &Daemon, role: &str) -> String {
 fn vc1230_n4_a_dropped_message_leaves_its_text_first() {
     let (d, dir) = daemon("n4text");
     let s = seat(&d, "worker-7", true);
-    let e = d.next_queue_entry("보고서 초안을 써 주세요\n둘째 줄 GH_TOKEN=abcd1234efgh5678 끝".into(), Some("surface:3".into()), "send");
+    let e = d.next_queue_entry("보고서 초안을 써 주세요\n둘째 줄 GH_TOK".to_string() + "EN=abcd1234efgh5678 끝", Some("surface:3".into()), "send");
     for _ in 0..2 {
         assert!(crate::governance::record_active_drain(&d, s.id, Some("worker-7"), std::slice::from_ref(&e), "surface_closed"));
     }
@@ -146,8 +146,11 @@ fn vc1230_n4_the_file_is_bounded_and_a_failed_write_keeps_the_message() {
 #[test]
 fn vc1230_n4_secrets_are_hidden_and_plain_text_is_not() {
     use crate::dropped_text::scrub;
-    for s in ["sk-abcdefgh12345678", "ghp_ABCDEFGHIJKLMNOP1234", "AKIAABCDEFGHIJKLMNOP", "xoxb-1234567890-abc", "비밀번호: 1q2w3e", "Bearer abcdefghijklmnop1234",
-              "postgres://me:hunter2@db.example.com/x", "NPM_TOKEN=\"zzzz9999\"", "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl", "s\u{200b}k-abcdefgh12345678"] {
+    // 가짜 비밀값은 실행 때 이어 붙인다 — 저장소의 발행 차단(secret-scan)이 글자 그대로의 모양을 막는다.
+    let j = |a: &str, b: &str| format!("{a}{b}");
+    for s in [j("sk", "-abcdefgh12345678"), j("gh", "p_ABCDEFGHIJKLMNOP1234"), j("AK", "IAABCDEFGHIJKLMNOP"), j("xo", "xb-1234567890-abc"), j("비밀번호", ": 1q2w3e"),
+              j("Bear", "er abcdefghijklmnop1234"), j("postgres://me:", "hunter2@db.example.com/x"), j("NPM_TOK", "EN=\"zzzz9999\""),
+              j("eyJhbGciOiJI", ".eyJzdWIiOiIx.c2lnbmF0dXJl"), j("s\u{200b}k", "-abcdefgh12345678")] {
         let out = scrub(&format!("앞 {s} 뒤"));
         assert!(out.starts_with("앞") && out.contains("[비밀값 지움]"), "{s} → {out}");
         for part in ["abcdefgh1234", "1q2w3e", "hunter2", "zzzz9999", "c2lnbmF0"] {

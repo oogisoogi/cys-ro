@@ -365,9 +365,12 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 좌석도 `from` 도 없어 그 함수가 곧바로 0 으로 돌아간다 → 쓰는 바이트·판정 무접촉. state.rs = 큐 항목 칸 `overtaken` 하나와 그 읽고 쓰기 · 시험 자료.
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · M5 · 의식적 재핀) handlers.rs = `"surface.create" => {` 가 복원이 만드는 좌석(`restoring`)을 묘비 역할이면 거절함과 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 글자 같음.
   //   · ★1.1.29 합침(TICKET=cysr1129-join-1230 · 의식적 재핀) handlers.rs = 카드 거절 글 하나(「답을 정하는 키는 넣지 않았고」)와 시험 — 사람 쓰기 갈래 둘은 ec7d1e6ff 와 글자 같음. state.rs 그대로.
+  //   · ★1.1.30(TICKET=cysr1130-vendcore-1230 · 의식적 재핀) handlers.rs = 느낌표로 시작하는 글의 관문(`shell_sign_refused`)이 `surface.send_text` · `surface.send_key` 갈래의
+  //     발신 확인 바로 뒤에 하나씩 · 주차 만기를 `governance::drop_parked_expired` 로 모음 · 시험. 앱의 사람 글쇠는 앱의 표(operator_token)를 실어 관문을 그대로 지나고 그 뒤의
+  //     쓰는 바이트와 판정은 글자 같음(시험 = vendcore_1230_tests n3_other_messages…). state.rs = 주차분을 디스크에 함께 적음 · 만기 정리를 위 함수로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "3ba341f6a62e69b363a77fe7b4189a41a7625cb023a49ec273f1ce879049ba59",
-    "src/bin/cysd/state.rs": "1b629a7622bd3a513e3bca67699fd70c0349a0dc9a8c88e7354bc2f70ad4aa2a",
+    "src/bin/cysd/handlers.rs": "b72fc11fcf1886b5348b82812bf6761708311314ce046753e09f9bc93875b285",
+    "src/bin/cysd/state.rs": "bf05a1c7508e191d59d0d7a967c89cf204dd871b3629d26902f00b5ef44e35d3",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

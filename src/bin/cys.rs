@@ -23735,6 +23735,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ①): 기존 작업의 RunLevel 보존(task_run_level_to_keep 머리 주석).
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
                     use cys::update::win_task as wt;
+                    let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;
                     let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
                     wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
                     let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
@@ -23783,15 +23784,21 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     require_base_daemon()?;
                     // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다. 설치기의 다시 깔기가 부른 것이면 곧 다시 등록하므로 권한을 적어 둔다.
                     use cys::update::win_task as wt;
+                    let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;
+                    let mut left = Vec::new();
                     if uninstall_is_for_reinstall(std::env::var("JARVIS_ENTRY").ok().as_deref(), std::env::var_os(ENV_SURFACE_ID).is_some()) {
                         if let Err(e) = wt::keep_run_level_for_reinstall(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(TASK)) {
                             eprintln!("작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
                         }
                     } else {
                         wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                        left = wt::run_level_records_left(&wt::kept_run_level_path());
                     }
                     wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
+                    for p in left {
+                        println!("⚠ 앞 권한의 기록을 지우지 못했다: {} — 이 파일이 남아 있으면 7일 안에 관리자 창에서 다시 등록할 때 관리자 권한으로 돌아올 수 있다. 직접 지운다.", p.display());
+                    }
                     Ok(())
                 }
                 DaemonAction::DeptStatus { .. }
@@ -35747,6 +35754,11 @@ mod tests {
         assert!(order.windows(2).all(|p| p[0] < p[1]), "적거나 지운 뒤에 작업을 지운다: {order:?}");
         let install = win.split_once("DaemonAction::Install { takeover: _ } => {").unwrap().1;
         assert!(install.find("wt::restore_after_reinstall(").unwrap() < install.find("wt::pick_run_level(").unwrap());
+        // 등록과 해제는 기록과 작업을 보기 앞에 같은 줄을 쥔다(TICKET=cysr1130-rust-1230).
+        for (name, body, first) in [("등록", install, "wt::restore_after_reinstall("), ("해제", arm, "uninstall_is_for_reinstall(")] {
+            let line = body.find("let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;").unwrap_or_else(|| panic!("{name} 이 줄을 안 쥔다"));
+            assert!(line < body.find(first).unwrap(), "{name}: 줄을 쥐기 앞에 기록을 만진다");
+        }
     }
 
     // 종전에는 맥 설치만 검사했고 --socket 이 원래 자리를 덮었다. 권한 기록을 지우기 전부터 막아야 한다.

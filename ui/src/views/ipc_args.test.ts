@@ -369,8 +369,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 확인 바로 뒤에 하나씩 · 주차 만기를 `governance::drop_parked_expired` 로 모음 · 시험. 앱의 사람 글쇠는 앱의 표(operator_token)를 실어 관문을 그대로 지나고 그 뒤의
   //     쓰는 바이트와 판정은 글자 같음(시험 = vendcore_1230_tests n3_other_messages…). state.rs = 주차분을 디스크에 함께 적음 · 만기 정리를 위 함수로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "de28a6f7852a7562824f8f0c078f594ab347a01ee75fba16b07fd34c85d68ea4",
-    "src/bin/cysd/state.rs": "de283ce4b48cc6a1eb5fd39ff4bcc0cc82a797ab3556fa1d9106f81ef0a6ea73",
+    "src/bin/cysd/handlers.rs": "c6e139386f38e3488cc1babbc7018cf485a69c84ff564504f0eb2fc45e0b7d73",
+    "src/bin/cysd/state.rs": "38aafb90e73b7e3e94d5a351ac2f823e5ca04108b876238954a182bd5e095cc8",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

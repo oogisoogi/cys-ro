@@ -7103,26 +7103,30 @@ pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
     if expired.is_empty() {
         return;
     }
-    for (role, from, entries) in expired {
-        drop_parked_expired(daemon, &role, from, from, &entries);
-    }
+    drop_parked_expired(daemon, None, &expired);
     daemon.persist_queue_state(); // 지운 글을 디스크의 주차분에서도 뺀다 — 안 빼면 다시 뜬 데몬이 같은 글을 되살려 또 알린다
 }
 
 /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯ · master#c0c8fc6d) 10분 만기로 지우는 **한 자리** — 15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때가
 /// 모두 여기를 지난다: 글을 파일에 남김 → 원장 묘비(1.1.10 Q1-A ② · 최선 노력) → `queue.dropped` → **보낸 좌석에 한 줄**.
-/// 늦은 지시를 새 좌석에 넣지 않는 규칙(10분)은 그대로다 — 다시 보낼지는 보낸 쪽이 정한다. `event_seat` = 이벤트에 싣는 좌석(종전 값 그대로).
-pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, role: &str, from: u64, event_seat: u64, entries: &[crate::state::QueueEntry]) {
-    if entries.is_empty() {
-        return;
-    }
+/// 늦은 지시를 새 좌석에 넣지 않는 규칙(10분)은 그대로다 — 다시 보낼지는 보낸 쪽이 정한다. `batches` = (역할, 온 좌석, 글들) · `event_seat` = 이벤트에 싣는
+/// 좌석(없으면 온 좌석 · 종전 값 그대로). 글을 **모두** 남긴 뒤에 알린다 — 알림은 큐를 디스크에 적으므로, 하나씩 하면 뒤 역할의 글이 남겨지기 앞에 디스크에서 빠진다.
+pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, event_seat: Option<u64>, batches: &[(String, u64, Vec<crate::state::QueueEntry>)]) {
     let now = now_epoch();
-    let saved = crate::delivery::record_queue_tombstones_for(daemon, from, Some(role), entries, "parked_expired", now);
-    if !saved {
-        crate::delivery::record_queue_tombstone_rows(daemon, from, entries, "parked_expired", now);
+    let batches: Vec<_> = batches.iter().filter(|(_, _, entries)| !entries.is_empty()).collect();
+    let saved: Vec<bool> = batches
+        .iter()
+        .map(|(role, from, entries)| {
+            crate::delivery::record_queue_tombstones_for(daemon, *from, Some(role), entries, "parked_expired", now) || {
+                crate::delivery::record_queue_tombstone_rows(daemon, *from, entries, "parked_expired", now);
+                false
+            }
+        })
+        .collect();
+    for ((role, from, entries), saved) in batches.into_iter().zip(saved) {
+        daemon.bus.publish("queue.dropped", "queue", Some(event_seat.unwrap_or(*from)), crate::state::queue_parked_expired_payload(role, *from, entries));
+        tell_undelivered(daemon, role, entries, saved);
     }
-    daemon.bus.publish("queue.dropped", "queue", Some(event_seat), crate::state::queue_parked_expired_payload(role, from, entries));
-    tell_undelivered(daemon, role, entries, saved);
 }
 
 /// 이 알림의 큐 항목 표지 — 이 알림이 다시 만기로 지워져도 또 알리지 않는다.

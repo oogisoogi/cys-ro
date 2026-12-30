@@ -1273,11 +1273,12 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     // ★(TICKET=cysr-1122-slowhooks F2) 만기 알림 1줄 — 상속 호출 1회당 **최대 1건**(만기 항목마다가 아니다).
     //   알림 항목끼리는 다시 알림을 낳지 않는다(목록에서 빠지고, 전부 알림이면 `None`) — 묘비·이벤트는 위에서 종전 그대로.
     let digest = parked_expired_digest_text(pq.from_surface, &gone);
+    let gone = [(role.to_string(), pq.from_surface, gone)];
     pq.entries = alive;
     // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수. 안에서 큐를 디스크에 적으므로 **살아 있는 글을 새 좌석에 옮긴 뒤**에
     //   부른다(앞에서 부르면 그 글이 어느 큐에도 없는 채로 적혀, 바로 뒤에 데몬이 꺼질 때 기록 없이 사라진다 · codex 1R).
     if pq.entries.is_empty() {
-        governance::drop_parked_expired(daemon, role, pq.from_surface, next.id, &gone);
+        governance::drop_parked_expired(daemon, Some(next.id), &gone);
         // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
         if let Some(text) = digest {
             push_parked_expired_digest(daemon, next, text);
@@ -1306,7 +1307,7 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     //   이고(위 루프), 알림은 이 호출에서 가장 늦게 생긴 항목이라 seq·enqueued_at 순서와도 맞는다. 앞에 끼우면
     //   상속분의 상대 순서는 그대로여도 신 좌석에 이미 있던 항목·상속분의 배달 순서가 밀린다(재정렬 0 원칙 위반).
     //   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 바이트 그대로).
-    governance::drop_parked_expired(daemon, role, pq.from_surface, next.id, &gone);
+    governance::drop_parked_expired(daemon, Some(next.id), &gone);
     if let Some(text) = digest {
         push_parked_expired_digest(daemon, next, text);
     }

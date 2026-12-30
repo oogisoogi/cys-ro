@@ -9337,16 +9337,15 @@ impl Daemon {
                             park_queue_for_role(&daemon, role, surf.id, dropped);
                         // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
                         //   조용히 지웠다 — 무음 유실). 락은 이미 해제된 뒤다.
-                        for (ex_role, ex_from, ex_entries) in &expired {
-                            crate::governance::drop_parked_expired(&daemon, ex_role, *ex_from, *ex_from, ex_entries);
+                        // 넘친 글도 알림(큐를 디스크에 적음)보다 먼저 남긴다.
+                        // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
+                        for (from, ents) in &evicted {
+                            crate::governance::record_active_drain(&daemon, *from, Some(role), ents, "parked_overflow");
                         }
+                        crate::governance::drop_parked_expired(&daemon, None, &expired);
                         if !evicted.is_empty() {
                             // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.
-                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력).
-                            // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
-                            for (from, ents) in &evicted {
-                                crate::governance::record_active_drain(&daemon, *from, Some(role), ents, "parked_overflow");
-                            }
+                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력 · 위에서 적음).
                             let evicted: Vec<QueueEntry> = evicted.into_iter().flat_map(|(_, v)| v).collect();
                             daemon.bus.publish(
                                 "queue.dropped",

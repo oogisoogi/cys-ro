@@ -162,8 +162,21 @@ fn vc1230_n4_secrets_are_hidden_and_plain_text_is_not() {
         let out = scrub(&format!("앞 {}{}correct horse battery{} 뒤", j("pass", "word: "), q.0, q.1));
         assert!(!out.contains("horse") && !out.contains("battery") && out.starts_with("앞") && out.ends_with("뒤"), "{q:?} → {out}");
     }
-    let out = scrub(&format!("{}\"correct horse battery\n다음 줄", j("비밀", "번호 = ")));
-    assert!(!out.contains("battery") && out.contains("다음 줄"), "안 닫힌 따옴표: {out}");
+    // 값 안에 또 따옴표가 있는 것 — 그대로 적은 JSON · 글 속에 옮겨 적은 JSON · 두 번 옮겨 적은 것 · 역빗금으로 끝나는 값.
+    let json = json!({(j("pass", "word")): "correct \"horse\" battery", "z": 1}).to_string();
+    let twice = json!({"body": json}).to_string();
+    let ends = json!({(j("pass", "word")): "correct horse\\", "z": 1}).to_string();
+    for t in [json.clone(), twice.clone(), json!({ "b": twice }).to_string(), ends.clone(), json!({ "b": ends }).to_string()] {
+        let out = scrub(&t);
+        assert!(!["correct", "horse", "battery"].iter().any(|w| out.contains(w)) && out.contains("1}"), "{t} → {out}");
+    }
+    // 비밀값 꼴이 아니면 문장을 지우지 않는다 — 다음 줄의 따옴표 문장 · 안 닫힌 따옴표는 첫 낱말뿐(종전과 같음).
+    let out = scrub(&format!("{}\n\"월요일까지 자료를 모아 주세요\"\n끝", j("비밀", "번호:")));
+    assert!(out.contains("자료를 모아 주세요\"\n끝"), "다음 줄의 문장을 지웠다: {out}");
+    let out = scrub(&format!("{}\"abc 는 이제 안 씁니다\n다음 줄", j("비밀", "번호 = ")));
+    assert!(!out.contains("abc") && out.contains("는 이제 안 씁니다\n다음 줄"), "{out}");
+    let bare = j("비밀", "번호:");
+    assert_eq!(scrub(&bare), bare);
     let out = scrub(&format!("{{\"{}\": \"correct horse\", \"n\": 1}}", j("pass", "word")));
     assert!(!out.contains("horse") && out.contains("\"n\": 1"), "{out}");
     let plain = "~/axdev/a.md 를 읽고 19d4fa8d8c6ea32494 를 확인하세요. https://example.com/x?y=1 · 3:00 시작";
@@ -204,7 +217,7 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
             "sweep" => { crate::governance::sweep_parked_queues(&d); None }
             "park" => {
                 let (_, _, expired) = crate::state::park_queue_for_role(&d, "worker-8", 5, vec![d.next_queue_entry("딴 자리 글".into(), None, "send")]);
-                for (r, f, e) in &expired { crate::governance::drop_parked_expired(&d, r, *f, *f, e); }
+                crate::governance::drop_parked_expired(&d, None, &expired);
                 None
             }
             _ => {
@@ -273,11 +286,15 @@ fn vc1230_n4_the_disk_is_written_only_after_every_message_has_a_place() {
     assert_eq!(calls.len(), 2);
     assert!(calls[0] > empty && inherit[empty..calls[0]].lines().count() <= 2, "산 글이 있는데 먼저 지운다");
     assert!(calls[1] > moved, "산 글을 옮기기 앞에 디스크에 적는다");
+    let drop = body(include_str!("governance.rs"), "\npub(crate) fn drop_parked_expired(");
+    assert!(drop.rfind("record_queue_tombstone").unwrap() < drop.find("tell_undelivered(").unwrap() && drop.matches("\n    for ").count() == 1
+        && drop.find("\n    for ").unwrap() > drop.rfind("record_queue_tombstone").unwrap(), "한 역할씩 남기고 알린다");
     let state = include_str!("state.rs");
     let exit = &state[state.find("            let exiting_role = surf.role.lock().unwrap().clone();").expect("좌석이 꺼진 자리")..];
     let exit = &exit[..exit.find("            crate::governance::discard_expired_queue(&daemon, &surf, \"expired\");").expect("다음 걸음")];
     let at = |n: &str| exit.find(n).expect("부르는 자리");
     assert!(at("daemon.persist_queue_state();") > at("drop_parked_expired(") && at("daemon.persist_queue_state();") > at("\"parked_overflow\");"), "글을 남기기 앞에 디스크에서 뺀다");
+    assert!(at("\"parked_overflow\");") < at("drop_parked_expired("), "넘친 글을 남기기 앞에 알린다(알림이 디스크에 적는다)");
 }
 
 /// N4: 산 글과 만기 글이 섞인 주차분을 이어받으면 산 글만 새 좌석에 서고, 디스크에도 그 글이 있다.

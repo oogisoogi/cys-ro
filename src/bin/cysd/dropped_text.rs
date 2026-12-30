@@ -33,14 +33,12 @@ pub fn path(socket_path: &Path, role: Option<&str>) -> PathBuf {
 }
 
 /// 비밀값 지우기 — 팩 `javis_scrub.py` 의 기준 여덟 + 더하기 셋(JWT · 접속 주소의 비밀번호 · `이름_TOKEN=값`)과 같은 모양.
-/// 넓게 지우는 쪽으로 틀린다. 경로와 커밋 번호는 남긴다(그것까지 지우면 남긴 글이 쓸모없다 — `channels::redact` 를 안 쓰는 까닭).
+/// 비밀값 꼴이면 끝까지 지우고, 꼴이 애매하면 첫 낱말만 지운다(멀쩡한 문장을 지키는 쪽 · master#63ee936b). 경로와 커밋 번호는 남긴다(그것까지 지우면 남긴 글이 쓸모없다 — `channels::redact` 를 안 쓰는 까닭).
 pub fn scrub(text: &str) -> String {
     static PATS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
     let pats = PATS.get_or_init(|| {
         [
             r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END[A-Z ]*PRIVATE KEY-----|$)",
-            // 값이 따옴표로 묶였으면 닫는 따옴표까지(안 닫혔으면 줄 끝까지) — 빈칸이 든 비밀번호의 뒤쪽이 남지 않게. `\"` 는 글 속에 옮겨 적은 JSON.
-            r"(?i)[a-z0-9_.-]*(api[_-]?key|secret|token|passwd|password|비밀번호|암호)[a-z0-9_]*\\?[\x22']?\s*[:=]\s*(\\\x22[^\n]*?(\\\x22|\n|$)|\x22(\\.|[^\x22\\\n])*\x22?|'(\\.|[^'\\\n])*'?|“[^”\n]*”?|‘[^’\n]*’?|`[^`\n]*`?|\S+)",
             r"\bsk-[A-Za-z0-9_-]{8,}",
             r"\bgh[pousr]_[A-Za-z0-9]{16,}",
             r"\bgithub_pat_[A-Za-z0-9_]{16,}",
@@ -58,12 +56,52 @@ pub fn scrub(text: &str) -> String {
     // 보이지 않는 글자로 쪼갠 비밀값도 잡히게 먼저 걷는다(없으면 원문 그대로).
     let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
     let mut out = if text.contains(hidden) { text.replace(hidden, "") } else { text.to_string() };
-    for re in pats {
+    for (i, re) in pats.iter().enumerate() {
+        if i == 1 {
+            out = mask_named(&out); // 열쇠 덩어리(여러 줄)를 통째로 지운 뒤 · 나머지 꼴보다 앞
+        }
         if re.is_match(&out) {
             out = re.replace_all(&out, MASK).into_owned();
         }
     }
     out
+}
+
+/// `이름: 값` 꼴(비밀번호 · token · api_key …)의 이름과 값을 함께 지운다.
+fn mask_named(text: &str) -> String {
+    static NAME: OnceLock<regex::Regex> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        regex::Regex::new(r"(?i)[a-z0-9_.-]*(?:api[_-]?key|secret|token|passwd|password|비밀번호|암호)[a-z0-9_]*\\*[\x22']?\s*[:=](\s*)").expect("고정 정규식")
+    });
+    let (mut out, mut from) = (String::with_capacity(text.len()), 0);
+    while let Some(m) = name.captures_at(text, from) {
+        let (all, gap) = (m.get(0).expect("0번"), m.get(1).expect("1번"));
+        let end = all.end() + secret_len(&text[all.end()..], !gap.as_str().contains('\n'));
+        out.push_str(&text[from..all.start()]);
+        out.push_str(if end == all.end() { all.as_str() } else { MASK });
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// 값의 길이. 이름과 **같은 줄**에서 따옴표로 묶이고 **닫힌** 값만 닫는 따옴표까지 — 빈칸이 든 비밀번호의 뒤쪽이 남지 않게. 그 밖(다음 줄 · 안 닫힘 · 맨 글)은 첫
+/// 낱말뿐이다(멀쩡한 문장까지 지우지 않게). 글 속에 옮겨 적은 JSON 은 따옴표 앞에 역빗금이 붙는다: 여는 쪽이 `k` 개면 닫는 쪽은 `k` 개이거나 거기에 값 끝의
+/// 역빗금(`2(k+1)` 개씩)이 더 붙은 것이고, 그 밖의 수는 값 안의 따옴표다.
+fn secret_len(value: &str, same_line: bool) -> usize {
+    let word = value.find(char::is_whitespace).unwrap_or(value.len());
+    let k = value.len() - value.trim_start_matches('\\').len();
+    let Some(open) = value[k..].chars().next().filter(|_| same_line) else { return word };
+    let close = match open { '"' | '\'' | '`' => open, '“' => '”', '‘' => '’', _ => return word };
+    let (start, mut run) = (k + open.len_utf8(), 0);
+    for (i, c) in value[start..].char_indices().take_while(|(_, c)| *c != '\n') {
+        match c {
+            '\\' => run += 1,
+            _ if c == close && run >= k && (run - k) % (2 * (k + 1)) == 0 => return start + i + c.len_utf8(),
+            _ => run = 0,
+        }
+    }
+    word
 }
 
 /// 남기기(원장 잠금을 쥔 호출부용). 빈 글(Return 하나)은 남길 것이 없다. 이미 적힌 글은 다시 적지 않는다 — 원장 쓰기가 실패해 같은 지우기가

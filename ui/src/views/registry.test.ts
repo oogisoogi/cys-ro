@@ -70,6 +70,25 @@ describe("registry — 수명 계약", () => {
     expect(t.intervals.size).toBe(1);
     expect(t.log.slice(-2)).toEqual(["mount:work", "unmount:chat"]);
   });
+  it("(1.1.30) 알림을 눌러 잠깐 열기 = 전환은 하되 고른 화면으로 기억하지 않는다 · 앞서 고른 것도 그대로", async () => {
+    const t = setup();
+    await t.reg.start("work");
+    await t.reg.visit("chat");
+    expect(t.reg.current).toBe("chat");
+    expect(t.mem.size).toBe(0);
+    await t.reg.choose("work"); // 사람이 단추를 누른 것만 기억
+    const kept = t.mem.get(VIEW_KEY);
+    await t.reg.visit("chat");
+    expect(t.reg.current).toBe("chat");
+    expect(t.mem.get(VIEW_KEY)).toBe(kept as string);
+  });
+  it("(1.1.30) 잠깐 열기도 쓸 수 없는 화면은 열지 않고 까닭을 남긴다", async () => {
+    const t = setup({ chatAvail: { ok: false, why: "까닭" } });
+    await t.reg.start("work");
+    await t.reg.visit("chat");
+    expect(t.reg.current).toBe("work");
+    expect(t.reg.unavailable.get("chat")).toBe("까닭");
+  });
   it("100회 왕복 뒤 누수 0(구독·타이머 = 켜진 화면 몫만)", async () => {
     const t = setup();
     await t.reg.start("work");

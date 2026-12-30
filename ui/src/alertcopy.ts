@@ -116,12 +116,13 @@ const DEADMAN_AXIS: Record<string, string> = {
 };
 /** (Fable MAJOR-1) 창 자체가 없어진 축 — 「그 창을 눌러」는 누를 곳이 없다. ↻ 재시작 = 엔진을 다시 켜고 창을 자동 복원(index.html 툴팁). */
 const DEADMAN_NO_WINDOW = new Set(["surface_gone", "surface_exited"]);
-export function deadmanCopy(no: number | null, p: Record<string, unknown>): AlertCopy {
+/** (1.1.30 · 묶음 8) hqLink = 본부 마스터의 앱 안 알림(누르면 대화 화면) — 되살리는 단추가 거기에만 있다. 맥·윈도 시스템 알림과 부서는 종전 글. */
+export function deadmanCopy(no: number | null, p: Record<string, unknown>, hqLink = false): AlertCopy {
   const role = typeof p.role === "string" && p.role ? p.role : "master";
   const axis = String(p.axis ?? "");
   // (Fable MINOR-5) 모르는 축은 사람 말로 닫고, 데몬 사유 원문은 「자세히」 안쪽으로(역할 코드 재유출 차단 · 진단 보존).
   const why = DEADMAN_AXIS[axis] ?? "응답이 없습니다";
-  const act = DEADMAN_NO_WINDOW.has(axis) ? "상단 「↻ 재시작」을 누르면 창을 다시 세웁니다." : CHECK;
+  const act = hqLink ? "이 알림을 누르면 대화 화면에서 마스터를 다시 켤 수 있어요." : DEADMAN_NO_WINDOW.has(axis) ? "상단 「↻ 재시작」을 누르면 창을 다시 세웁니다." : CHECK;
   return {
     title: `🚨 ${friendlyRole(role)} 창 응답 없음`,
     body: `${seatName(no, role, p.dept)} — ${why}. ${act}`,

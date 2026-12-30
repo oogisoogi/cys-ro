@@ -80,6 +80,17 @@ describe("D4 #8 ② 세기 머리 · ③ 사실 유지", () => {
     for (const ax of ["surface_gone", "surface_exited", "shell_proc_dead", "agent_dead", "seat_vacant_no_meta", "agent_never_started"])
       expect(deadmanCopy(1, { axis: ax, reason: "RAW" }).body.includes("RAW")).toBe(false);
   });
+  it("(1.1.30) 본부 마스터 deadman = 누르면 갈 곳을 말한다 — 축마다 같은 할 일 하나 · 제목과 사실은 종전 그대로", () => {
+    for (const ax of ["surface_gone", "surface_exited", "shell_proc_dead", "agent_dead", "seat_vacant_no_meta", "agent_never_started", "new_axis"]) {
+      const h = deadmanCopy(1, { role: "master", axis: ax, reason: "RAW" }, true);
+      const o = deadmanCopy(1, { role: "master", axis: ax, reason: "RAW" });
+      expect(h.title).toBe(o.title);
+      expect(h.raw).toBe(o.raw as string);
+      expect(h.body.split(". ")[0]).toBe(o.body.split(". ")[0]);
+      expect(h.body.endsWith("이 알림을 누르면 대화 화면에서 마스터를 다시 켤 수 있어요.")).toBe(true);
+      expect(h.body.includes("그 창을 눌러")).toBe(false);
+    }
+  });
   it("자리 이동 · 폴더 권한", () => {
     expect(all[8][1].title).toBe("ℹ 총괄 자리가 다른 창으로 옮겨졌습니다");
     expect(all[8][1].body.startsWith("7번 창이 비어")).toBe(true);

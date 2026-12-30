@@ -10756,6 +10756,14 @@ function appInFront(): boolean {
   return document.visibilityState === "visible" && document.hasFocus();
 }
 
+// (1.1.30 · 묶음 8) 「마스터 창 응답 없음」 을 누름 = 대화 화면을 잠깐 엶(visit — 고른 화면으로 저장하지 않음 · 다음에 켜면 종전 화면으로 시작). 컨트롤 센터가 열려 있으면 화면을 가리므로 닫는다.
+const MASTER_DEADMAN_TOAST = "master-deadman";
+function openChatFromAlert(): void {
+  dismissToast(MASTER_DEADMAN_TOAST);
+  if (ccOpen) setCcOpen(false);
+  void viewsBoot?.registry.visit("chat");
+}
+
 function onDaemonEvent(event: Record<string, unknown>) {
   const name = String(event.name ?? "");
   viewsIngest(event, defaultSocketSlug); // (cysr-1116-s2 · integ I3·S4-3) 화면 공통층 사건 단일 입구 — 앱의 daemon-event 구독은 이 하나(대화 화면이 꺼져 있어도 장부가 받음)
@@ -10925,7 +10933,12 @@ function onDaemonEvent(event: Record<string, unknown>) {
     // 폴백이 양 버전을 모두 흡수한다(governance.rs). reason 은 verbatim 표시라 신규값
     // ("shell process dead"/"agent process dead" 등)도 자연 수용 — 핸들러 무변경(W3-B).
     const c = deadmanCopy(no, ap); // 축(axis) → 사람 말 · 데몬 사유 원문은 「자세히」 안쪽
-    daemonToast("alert", c.title, c.body, undefined, c.raw);
+    // (1.1.30 · 묶음 8) 본부 마스터 = 60초 동안 두고(8초면 자리를 비운 사이 사라진다 · 아직 멈춰 있으면 데몬이 300초마다 다시 낸다 = 같은 장 갱신) 누르면 대화 화면.
+    //   부서 마스터의 사건도 role 이 master 다 → 본부 장부로 풀린 것만. 못 풀면 종전 8초.
+    if (evWatch === masterWatch && (payload.role === undefined || payload.role === "master")) {
+      const h = deadmanCopy(no, ap, true);
+      daemonStickyToast(MASTER_DEADMAN_TOAST, "alert", h.title, h.body, openChatFromAlert, h.raw);
+    } else daemonToast("alert", c.title, c.body, undefined, c.raw);
     daemonOsBanner(c.title, c.body); // B4 OS 배너(고우선)
     return;
   }

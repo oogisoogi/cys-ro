@@ -3578,6 +3578,232 @@ def emit_deny(reason):
     sys.exit(0)
 
 
+# ── 큰 지우기 막이(1.1.30 N8 · TICKET=cysr1130-vendpack-1230) ─────────────────────────────────────
+#   역할이 있는 좌석이 `rm -r` 로 **집 폴더 통째 · 디스크 뿌리 · 공용 캐시 통째**를 지우려 하면 묻지 않고 거절한다.
+#   그 안의 폴더 하나는 막지 않는다(`~/.cache/uv` 통과). 해석하지 못한 명령은 통과한다 — 이 층은 실수를 막는 것이지
+#   악의를 막는 벽이 아니다. 못 보는 것: 스크립트 파일 안의 명령 · `find -delete` · 다른 언어의 지우기 · 다른 컴퓨터(ssh).
+#   비용: `rm` 이라는 낱말이 없는 호출은 정규식 한 번으로 끝난다.
+BD_CACHES = (".cache", ".cargo", ".rustup", ".npm", ".codex", "Library/Caches")
+BD_WORD = re.compile(r"\brm\b")
+BD_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+BD_ALL_NAMES = ("*", ".*", "**", ".[!.]*", ".[^.]*", ".??*", "{*,.*}", "{.*,*}")   # 「안의 것 전부」 를 뜻하는 마지막 칸
+BD_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "export", "local", "readonly"}
+BD_MAX_WORDS = 64                                                                  # 펼친 낱말 수 상한(넘으면 앞쪽만 본다)
+
+
+def _bd_native(p):
+    """Git Bash 표기(`/c/Users/…`)를 윈도우 표기로. 드라이브가 아닌 `/…` 는 모르는 자리(None) — 뿌리는 부르는 쪽이 먼저 본다."""
+    if os.name != "nt" or not p.startswith("/"):
+        return p
+    m = re.match(r"/([A-Za-z])(?:/(.*))?$", p, re.S)
+    return "%s:/%s" % (m.group(1), m.group(2) or "") if m else None
+
+
+def _bd_key(p):
+    p = p.replace("\\", "/") if os.name == "nt" else p
+    p = p.rstrip("/") or "/"
+    return p.lower() if sys.platform in ("darwin", "win32") else p
+
+
+def _bd_real(p):
+    """지우기가 실제로 닿는 자리 — 길 위의 링크는 따라가고, 끝이 링크면 `/` 로 끝날 때만 따라간다(rm 과 같게)."""
+    p = re.sub(r"(?i)^/system/volumes/data(?=/|$)", "", p) or "/"
+    if p.endswith("/"):
+        return os.path.realpath(p)
+    d, b = os.path.split(p)
+    return os.path.realpath(p) if b in ("", ".", "..") else os.path.join(os.path.realpath(d), b)
+
+
+def _bd_guarded():
+    """[(자리, 한국어 이름, 영어 이름)] — 이 자리 자체나 그 윗폴더를 지우면 거절한다."""
+    homes = [os.path.expanduser("~")]
+    try:
+        import pwd
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)      # HOME 이 바뀐 좌석에서도 진짜 집을 지킨다
+    except (ImportError, KeyError, AttributeError):
+        pass
+    out = []
+    for h in dict.fromkeys(os.path.realpath(x) for x in homes if os.path.isabs(x)):
+        if _bd_key(h) == "/":
+            continue
+        out.append((h, "집 폴더 통째", "your whole home folder"))
+        out += [(os.path.join(h, *c.split("/")), "공용 캐시 통째", "a whole shared cache") for c in BD_CACHES]
+    return out
+
+
+def _bd_braces(w):
+    m = re.match(r"(.*?)\{([^{}]*,[^{}]*)\}(.*)$", w, re.S)
+    if not m or w.count("{") > 4:
+        return [w]
+    return [x for b in m.group(2).split(",") for x in _bd_braces(m.group(1) + b + m.group(3))][:BD_MAX_WORDS]
+
+
+def _bd_big_delete(command, cur, env, whole=None, depth=0):
+    """거절 사유(집 폴더·뿌리·공용 캐시 통째)를 (자리, 한국어, 영어)로 · 아니면 None. env: 이름 → [값] 또는 None(모름)."""
+    whole = whole or command
+    prepared, err = cso_prepare(heredoc_blank(command)[0])
+    tokens = None if err else _tokenize(prepared)
+    if not tokens:
+        return None
+    runs_other = re.search(r"(?:^|[\s;&|(])(?:source|\.|eval)\s", whole)
+
+    def value(name):
+        """그 이름의 값들 · 모르면 None. 명령 어디에서도 정하지 않았고 환경에도 없으면 셸은 빈 글자로 본다."""
+        if name in env:
+            return env[name]
+        if name in os.environ:
+            return [os.environ[name]]
+        if runs_other or re.search(r"(?<![\w$])(?<!\$\{)%s\b" % re.escape(name), whole):
+            return None
+        return [""]
+
+    def words(tok, assigned=None):
+        """셸이 펼친 낱말들(모르면 []) — 따옴표 안의 `$` · `~` 는 이미 표식으로 바뀌어 있어 펼치지 않는다."""
+        out = [""]
+        at = 0
+        for m in BD_VAR.finditer(tok):
+            vals = value(m.group(1) or m.group(2))
+            if vals is None:
+                return []
+            out = [o + tok[at:m.start()] + v for o in out for v in vals][:BD_MAX_WORDS]
+            at = m.end()
+        out = [o + tok[at:] for o in out]
+        res = []
+        for o in [b for o in out for b in _bd_braces(o)][:BD_MAX_WORDS]:
+            if "$" in o or "`" in o:
+                continue                                    # `$(…)` · `${X:-…}` · `$1` = 모름
+            if assigned and o.startswith(SENT_TILDE) and re.search(r"(?<!\w)%s=~" % re.escape(assigned), whole):
+                o = "~" + o[1:]                             # `D=~/x` 는 셸이 펼친다(`D="~/x"` 는 아니다)
+            if o == "~" or o.startswith("~/"):
+                home = value("HOME") if "HOME" in env else [os.path.expanduser("~")]
+                if not home:
+                    continue
+                o = home[0] + o[1:]
+            res.append(_txt(o))
+        return res
+
+    def full(p):
+        if not p:
+            return None
+        if p.startswith("/"):
+            return p
+        if os.name == "nt" and re.match(r"[A-Za-z]:[/\\]", p):
+            return p
+        return os.path.join(cur, p) if cur else None
+
+    def judge(p):
+        p = full(p)
+        if p is None:
+            return None
+        if os.name == "nt":
+            p = p.replace("\\", "/")
+        head, _, last = p.rpartition("/")
+        if last in BD_ALL_NAMES:
+            p = head + "/"
+        if not p.strip("/"):
+            return ("/", "디스크 뿌리(맨 위) 통째", "the whole disk from its root")
+        p = _bd_native(p)
+        if p is None or any(c in p for c in "*?["):
+            return None
+        r = _bd_key(_bd_real(p))
+        for g, ko, en in _bd_guarded():
+            k = _bd_key(g)
+            if r == k:
+                return (g, ko, en)
+            if k.startswith(r.rstrip("/") + "/"):
+                return (_bd_real(p), ko + "가 든 윗폴더", "a folder that holds " + en)
+        return None
+
+    segs, seg, skip = [], [], False
+    for t in tokens + [";"]:
+        if skip:
+            skip = False
+        elif _is_redirect_op(t):
+            if seg and seg[-1].isdigit():
+                seg.pop()
+            skip = True
+        elif is_separator(t):
+            segs.append((seg, t))
+            seg = []
+        else:
+            seg.append(t)
+
+    stack = []
+    for seg, sep in segs:
+        i, here = 0, dict(env)
+        while i < len(seg):
+            name, eq, v = seg[i].partition("=")
+            if eq and re.match(r"[A-Za-z_]\w*$", name):
+                here[name] = words(v, name) or None
+            elif _wrapper_name(seg[i]) is not None:         # `sudo -u x rm` · `timeout 30 rm` — 아는 명령이 나올 때까지
+                j = i + 1
+                while j < len(seg) and os.path.basename(_txt(seg[j])) != "rm" and _shell_exec_name(seg[j]) is None:
+                    j += 1
+                if j >= len(seg):
+                    break
+                i = j - 1
+            elif seg[i] not in BD_KEYWORDS:
+                break
+            i += 1
+        if i >= len(seg):
+            env = here                                      # `D=…` 만 있는 줄 · export — 뒤에서도 안다
+        else:
+            head, args, hit = os.path.basename(_txt(seg[i])), seg[i + 1:], None
+            if head.lower().endswith(".exe"):
+                head = head[:-4]
+            if head == "for" and args[1:2] == ["in"]:
+                vals = [w for a in args[2:] for w in words(a)]
+                env = dict(here)
+                env[args[0]] = vals[:BD_MAX_WORDS] or None
+            elif head == "cd":
+                to = [a for a in args if a == "-" or not a.startswith("-")]
+                got = words(to[0]) if to else words("~")
+                new = full(got[0]) if len(got) == 1 and got[0] != "-" else None
+                new = _bd_native(new) if new else None
+                cur = new if new and os.path.isdir(new) else None
+            elif head == "rm":
+                cut = args.index("--") if "--" in args else len(args)
+                opts = [_txt(a) for a in args[:cut] if a.startswith("-")]
+                if any(o == "--recursive" or re.match(r"-[A-Za-z]*[rR]", o) for o in opts):
+                    for a in [a for a in args[:cut] if not a.startswith("-")] + args[cut + 1:]:
+                        hit = next((h for h in map(judge, words(a)) if h), None)
+                        if hit:
+                            return hit
+            elif depth < NESTED_SHELL_MAX_DEPTH and _shell_exec_name(seg[i]) is not None:
+                inner = _nested_shell_script(seg, i)[0]
+                hit = _bd_big_delete(inner, cur, here, whole, depth + 1) if inner else None
+            elif depth < NESTED_SHELL_MAX_DEPTH and head == "eval":
+                hit = _bd_big_delete(" ".join(w for a in args for w in words(a)[:1]), cur, here, whole, depth + 1)
+            if hit:
+                return hit
+        for c in sep:                                       # `( … )` 안에서 옮긴 자리·정한 이름은 밖으로 나오지 않는다
+            if c == "(":
+                stack.append((cur, dict(env)))
+            elif c == ")" and stack:
+                cur, env = stack.pop()
+    return None
+
+
+def big_delete_reason(tool, tool_input, roles, cwd=None):
+    """이 호출을 거절할 글 · 아니면 None. 역할 없는 창(사람의 창)은 보지 않는다 · 판정이 실패하면 통과한다."""
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if tool != "Bash" or not any(roles or ()) or not isinstance(command, str) or not BD_WORD.search(command):
+        return None
+    try:
+        hit = _bd_big_delete(command, cwd if isinstance(cwd, str) and cwd.strip() else os.getcwd(), {})
+    except Exception as e:      # noqa: BLE001 — 해석 실패는 통과(완전 신뢰 좌석의 기존 방향)
+        print("role-capability-gate: 큰 지우기 판정 실패(%s) — 통과" % type(e).__name__, file=sys.stderr)
+        return None
+    if not hit:
+        return None
+    where, ko, en = hit
+    return ("[큰 지우기 막이] 이 명령은 %s(%s)를 지웁니다. 되돌릴 수 없어 막았습니다. 지울 폴더 하나의 이름을 끝까지 적어 "
+            "다시 하세요(예: rm -rf ~/.cache/폴더이름). 변수를 썼다면 비어 있지 않은지 먼저 확인하세요.\n"
+            "[Large delete blocked] This command would remove %s (%s), and that cannot be undone. Name the one folder to "
+            "delete in full (for example rm -rf ~/.cache/folder-name). If you used a variable, check that it is not empty."
+            % (ko, where, en, where))
+
+
 def _read_hook_input():
     """(전문, 출처) — 훅 stdin. **파일 경로 우선**(큰 Write 본문이 env 크기 상한에 걸려 판정
     코드에 도달조차 못 하는 경로를 없앤다 — codex: 64KB 검사가 큰 쓰기 때문에 시작하지 못했다).
@@ -3708,6 +3934,10 @@ def main():
         _diag = reason.split(" — ", 1)[1].strip() if " — " in reason else ""
         emit_deny("%s surface는 producer 산출물 수정 금지 (producer != evaluator)%s"
                   % (role or "reviewer", ("\n\n" + _diag) if _diag else ""))
+    big = big_delete_reason(tool, tool_input, roles, data.get("cwd"))
+    if big:
+        print("role-capability-gate DENY: 큰 지우기 [role=%s]" % role, file=sys.stderr)
+        emit_deny(big)
     sys.exit(0)
 
 

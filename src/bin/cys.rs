@@ -23718,6 +23718,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
                     use cys::update::win_task as wt;
                     let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
+                    wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
                     let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
                     let now_level = match existing.as_deref() {
@@ -23762,9 +23763,15 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                 }
                 DaemonAction::Uninstall => {
                     require_base_daemon()?;
-                    // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다.
+                    // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다. 설치기의 다시 깔기가 부른 것이면 곧 다시 등록하므로 권한을 적어 둔다.
                     use cys::update::win_task as wt;
-                    wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    if uninstall_is_for_reinstall(std::env::var("JARVIS_ENTRY").ok().as_deref(), std::env::var_os(ENV_SURFACE_ID).is_some()) {
+                        if let Err(e) = wt::keep_run_level_for_reinstall(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(TASK)) {
+                            eprintln!("작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
+                        }
+                    } else {
+                        wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    }
                     wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
                     Ok(())
@@ -23803,6 +23810,13 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
             1
         }
     }
+}
+
+/// `cys daemon uninstall` 을 설치기의 「삭제하고 재설치하기」 가 불렀는가(윈도우 · 순수 · TICKET=cysr1129-rust-1230). 설치기의 reinstall.ps1 이 `JARVIS_ENTRY=reinstall` 을
+/// 자식에게 물려준다(완전 삭제와 사람이 친 명령에는 없다). 설치기가 끝에 띄운 앱의 좌석도 그 값을 물려받을 수 있어, 좌석 안에서 부른 것은 사람이 부른 것으로 친다.
+#[cfg(any(windows, test))]
+fn uninstall_is_for_reinstall(entry: Option<&str>, in_seat: bool) -> bool {
+    entry == Some("reinstall") && !in_seat
 }
 
 fn fmt_secs(s: u64) -> String {
@@ -35699,6 +35713,22 @@ mod tests {
         let unreadable = std::ffi::OsStr::from_bytes(b"\xff");
         assert!(require_base_daemon_at(&base, Some(unreadable), false).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 윈도우 갈래는 여기서 안 돌아 배선은 글자로 잰다(권한이 남는 것 = win_task 의 `winpriv_a_reinstall_keeps_the_level`).
+    #[test]
+    fn a_reinstall_keeps_the_task_level_and_a_person_does_not() {
+        assert!(uninstall_is_for_reinstall(Some("reinstall"), false));
+        for (entry, in_seat) in [(None, false), (Some(""), false), (Some("purge"), false), (Some("reinstall"), true)] {
+            assert!(!uninstall_is_for_reinstall(entry, in_seat), "{entry:?} · 좌석 안 {in_seat}");
+        }
+        let win = item_body(include_str!("cys.rs"), "\nfn run_daemon_cmd(").split_once("#[cfg(windows)]").unwrap().1;
+        let arm = win.split_once("DaemonAction::Uninstall => {").unwrap().1.split("DaemonAction::").next().unwrap();
+        let order: Vec<usize> = ["uninstall_is_for_reinstall(", "wt::keep_run_level_for_reinstall(", "} else {", "wt::forget_run_level(", "wt::delete_cysd_task()?;"]
+            .iter().map(|w| arm.find(w).unwrap_or_else(|| panic!("{w} 없음"))).collect();
+        assert!(order.windows(2).all(|p| p[0] < p[1]), "적거나 지운 뒤에 작업을 지운다: {order:?}");
+        let install = win.split_once("DaemonAction::Install { takeover: _ } => {").unwrap().1;
+        assert!(install.find("wt::restore_after_reinstall(").unwrap() < install.find("wt::pick_run_level(").unwrap());
     }
 
     // 종전에는 맥 설치만 검사했고 --socket 이 원래 자리를 덮었다. 권한 기록을 지우기 전부터 막아야 한다.

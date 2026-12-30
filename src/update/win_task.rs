@@ -201,6 +201,28 @@ pub fn keep_run_level(kept: &Path, seal: &dyn LevelSeal, now: u64, task: &Result
     kept_now
 }
 
+/// 표에 붙는 덧말(셋째 낱말) — 설치기의 다시 깔기가 부른 해제. 이것이 있을 때만 기록 파일 없이 표만으로 권한을 되살린다.
+const REINSTALL: &str = "reinstall";
+
+/// 설치기의 「삭제하고 재설치하기」 가 부른 해제 앞에 권한을 적어 둔다(TICKET=cysr1129-rust-1230). 다시 깔기는 해제 뒤에 `~/.cys` 를 보관 폴더로 옮겨
+/// 기록 파일도 함께 사라지므로, 관리자만 쓰는 표에 「다시 깔기」 를 적어 [`restore_after_reinstall`] 이 그것만으로 되살리게 한다.
+pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64, task: &Result<Option<String>, String>) -> Result<(), String> {
+    keep_run_level(kept, seal, now, task)?;
+    if kept_run_level(kept, sealed(seal, now)) != RUN_LEVEL_HIGHEST {
+        return Ok(());
+    }
+    seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now} {REINSTALL}")))
+}
+
+/// 등록하기 앞에 부른다 — 다시 깔기가 남긴 표가 아직 듣고 기록 파일이 없으면 기록을 되살린다. 그 뒤는 업데이트와 같은 길이다(작업이 없을 때만 읽음 · 관리자 창이
+/// 아니면 낮춰 등록 · 끝나면 표와 기록을 지움). 표는 관리자만 쓰므로 보통 권한 프로세스가 이 길로 권한을 올릴 수 없다.
+pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
+    let marked = seal.read().unwrap_or_default().split_whitespace().nth(2) == Some(REINSTALL);
+    if marked && sealed(seal, now) && !kept.exists() {
+        let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes());
+    }
+}
+
 /// 기록과 표를 지운다. 보통 권한이면 표는 못 지우지만 기록이 없으면 표만으로는 아무것도 올리지 않는다.
 pub fn forget_run_level(kept: &Path, seal: &dyn LevelSeal) {
     let _ = std::fs::remove_file(kept);
@@ -1323,9 +1345,21 @@ mod tests {
             }
             outcome
         }
+        /// 설치기의 다시 깔기: `daemon uninstall`(`reinstall` = 표식을 물려받음) → `~/.cys` 를 보관 폴더로 옮김(기록 파일도 함께 사라짐).
+        fn wiped(&mut self, reinstall: bool) {
+            self.admin.set(true);
+            if reinstall {
+                keep_run_level_for_reinstall(&self.kept, self, self.now, &Ok(self.task.clone())).unwrap();
+            } else {
+                forget_run_level(&self.kept, self);
+            }
+            self.task = None;
+            let _ = std::fs::remove_dir_all(self.kept.parent().unwrap());
+        }
         /// `daemon install` 의 윈 갈래. 관리자 작업은 관리자만 만든다.
         fn install(&mut self, admin: bool) -> Option<String> {
             self.admin.set(admin);
+            restore_after_reinstall(&self.kept, self, self.now);
             let ok = sealed(self, self.now);
             let (level, from_record) = pick_run_level(self.level(), &self.kept, ok, Some(admin));
             let mut made = self.task.clone();
@@ -1486,6 +1520,46 @@ mod tests {
         forget_run_level(&pc.kept, &pc);
         pc.install(true);
         assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST));
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 다시 깔아도 데몬의 권한이 남는다. 사람이 부른 해제 · 완전 삭제 · 기간 지난 표 · 업데이트가 남긴 표(「다시 깔기」 없음)는 전처럼 보통이다.
+    #[test]
+    fn winpriv_a_reinstall_keeps_the_level() {
+        let (hi, lo) = (RUN_LEVEL_HIGHEST, RUN_LEVEL_LEAST);
+        for level in [hi, lo] {
+            let mut pc = Pc::new("reinst", level);
+            pc.wiped(true);
+            pc.wiped(true); // 지우다 멈춰 다시 부른 다시 깔기 — 작업이 이미 없다
+            assert_eq!(pc.install(true), None);
+            assert_eq!(pc.level(), Some(if level == hi { hi } else { lo }), "{level}: 다시 깔기");
+            assert!(!pc.kept.exists() && pc.hklm.borrow().is_none(), "{level}: 쓴 표가 남았다");
+        }
+        // 다시 깔기의 등록이 보통 창에서 돌면 낮춰 등록하고, 뒤이은 관리자 창이 되돌린다(업데이트와 같은 길).
+        let mut pc = Pc::new("reinst-low", hi);
+        pc.wiped(true);
+        assert!(pc.install(false).is_some());
+        assert_eq!(pc.level(), Some(lo));
+        assert_eq!(pc.install(true), None);
+        assert_eq!(pc.level(), Some(hi));
+        // 되살리면 안 되는 것
+        let mut person = Pc::new("reinst-person", hi);
+        person.wiped(false);
+        let mut late = Pc::new("reinst-late", hi);
+        late.wiped(true);
+        late.now += LEVEL_SEAL_SECS + 1;
+        let mut update = Pc::new("reinst-update", hi);
+        update.stop(true);
+        std::fs::remove_file(&update.kept).unwrap();
+        for (name, pc) in [("사람이 부른 해제", &mut person), ("기간 지남", &mut late), ("업데이트의 표만", &mut update)] {
+            pc.install(true);
+            assert_eq!(pc.level(), Some(lo), "{name}");
+        }
+        // 다시 깔기 뒤 사람이 보통으로 등록해 두었으면 그것이 이긴다.
+        let mut pc = Pc::new("reinst-owner", hi);
+        pc.wiped(true);
+        pc.task = Some(format!("<RunLevel>{lo}</RunLevel>"));
+        pc.install(true);
+        assert_eq!(pc.level(), Some(lo));
     }
 
     /// 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다. 기록이 없으면 종전대로 보통.

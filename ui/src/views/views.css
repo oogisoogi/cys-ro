@@ -59,6 +59,11 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 .cv-me.step-failed .cv-step { color: var(--cv-err); }
 .cv-me.step-delivered .cv-step, .cv-me.step-replied .cv-step { color: var(--cv-accent); }
 .cv-note { font-size: 18px; color: var(--cv-wait); margin-top: 4px; }
+.cv-twice { font-size: 18px; color: var(--cv-sub); margin: 0 8px; }
+.cv-question { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; font-size: 18px; color: var(--cv-attn); }
+.cv-question[hidden] { display: none; }
+.cv-question .cv-retry { margin-top: 0; }
+@media (max-width: 600px) { .cv-question > span { display: none; } } /* 좁은 창 = 머리의 「마스터가 고르기를 기다려요」 가 같은 말을 한다 */
 .cv-retry { min-height: 44px; min-width: 44px; margin-top: 6px; font-size: 18px; }
 
 .cv-live { font-size: 18px; color: var(--cv-sub); padding: 6px 0; }
@@ -289,7 +294,7 @@ body.view-chat #view-switch .vs-group button[aria-pressed="true"] { background: 
 .cv-health[data-health="ready"], .cv-health[data-health="busy"] { color: var(--cv-ink); }
 .cv-health[data-health="ready"]::before, .cv-health[data-health="busy"]::before { background: var(--cv-accent); }
 .cv-health[data-health="busy"]::before { animation: cv-breathe 1.6s ease-in-out infinite; }
-.cv-health[data-health="off"]::before, .cv-health[data-health="none"]::before, .cv-health[data-health="gate"]::before { background: var(--cv-wait); }
+.cv-health[data-health="off"]::before, .cv-health[data-health="none"]::before, .cv-health[data-health="gate"]::before, .cv-health[data-health="question"]::before { background: var(--cv-wait); }
 @keyframes cv-breathe { 50% { opacity: .35; } }
 .cv-guide-btn { border-color: transparent; background: transparent; color: var(--cv-sub); }
 .cv-limit-bar { display: none; }

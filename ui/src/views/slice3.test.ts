@@ -383,7 +383,7 @@ describe("같은 말 겹침 — 중복 쓰기 0", () => {
     await sim.core.confirmHeld(d.id);
     expect(sim.sends()).toBe(1);
     await sim.advance(130_000);
-    expect(sim.core.state.msgs[0].step).toBe("slow");
+    expect(sim.core.state.msgs[0].code).toBe("queue_lost"); // (sentmsg-1130) 쉬는 마스터의 기록을 끝까지 읽어도 없음 = 「모름」 과 단추. 같은 글을 새로 쳐도 여전히 막는다
     expect(sim.sends()).toBe(1);
     await sim.advance(25_000); // 150초 뒤 첫 말 기록 → (내부) 전달됨
     await sim.core.readTranscript();

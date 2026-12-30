@@ -2,6 +2,7 @@
 // 판정 단위 = 「PTY 쓰기 = chat_send 호출 수」(원자 제출 1요청 = 쓰기 1 · 데몬 거부는 바이트 0).
 import { describe, it, expect } from "bun:test";
 import { CHAT_TRANSCRIPT_CHANGED, ChatCore, HELD_MAX_AGE_MS, HELD_REFUSED_BACKOFF_MS, HOLD_KEY, HOLD_MAX, healthOf, LOG_MAX, OBS_MAX_MS, RESTORED, STALE, STALE_NOTE, type Deps } from "./core";
+import { savedTexts } from "./testkit";
 import { READ_AFTER_MS } from "./judge/msgstep";
 import { masterRowOf } from "./judge/gate";
 import { readFileSync } from "node:fs";
@@ -162,7 +163,7 @@ describe("문턱 실패 → 쓰기 0 · 붙잡음(조건 하나씩)", () => {
       expect(h.writes()).toHaveLength(0);
       expect(h.core.state.msgs[0].step).toBe("held");
       expect(h.core.state.msgs[0].code).toBe(expectCode[name]); // 견본이 이름과 같은 갈래에서 붙잡히는지(VERIFY 지적 3)
-      expect(JSON.parse(h.mem.get(HOLD_KEY) as string).items[0].text).toBe("안녕"); // 붙잡은 말만 원문 보관
+      expect(savedTexts(h.mem, "noted")).toEqual(["안녕"]);
     });
   it("붙잡은 말 = 문턱이 열리면 오래된 것부터(앞 말이 나간 뒤 다음) · 둘째 말은 첫 말 뒤에 줄 서서 문턱을 따로 안 두드림 · 보내면 저장소에서 지움", async () => {
     const h = harness({ approvals: [5] });
@@ -173,7 +174,8 @@ describe("문턱 실패 → 쓰기 0 · 붙잡음(조건 하나씩)", () => {
     h.st.approvals = [];
     await h.core.poll();
     expect(h.writes().map((c) => c.args?.text)).toEqual(["하나", "둘"]);
-    expect(h.mem.has(HOLD_KEY)).toBe(false);
+    expect(savedTexts(h.mem, "noted")).toEqual([]);
+    expect(savedTexts(h.mem)).toEqual(["하나", "둘"]); // (sentmsg-1130) 읽힌 근거가 올 때까지는 보낸 말도 저장에 남는다
   });
   it("★VERIFY 지적 1 — A 붙잡힘 → B 입력(문턱 열림) → 마스터 수신 순서 A, B", async () => {
     const h = harness({ approvals: [5] });
@@ -225,7 +227,7 @@ describe("문턱 실패 → 쓰기 0 · 붙잡음(조건 하나씩)", () => {
     await h.core.send("새 말");
     expect(h.writes().map((c) => c.args?.text)).toEqual(["새 말"]);
   });
-  it("앱을 다시 켜도 붙잡은 말이 남는다(cys-chat-hold) · ★자동 제출 0 — 사람이 「이 말 보내기」를 눌러야 다듬기부터 다시(codex 1R)", async () => {
+  it("앱을 다시 켜도 붙잡은 말이 남는다 · ★자동 제출 0 — 사람이 「이 말 보내기」를 눌러야 다듬기부터 다시(codex 1R)", async () => {
     const h = harness({ master: null });
     await h.core.send("남아라");
     h.st.master = { surface_id: 5, role: "master", agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null };
@@ -384,7 +386,7 @@ describe("데몬 응답 넷", () => {
     await h.core.send("안녕");
     expect(h.core.state.msgs[0].step).toBe("checking");
   });
-  it("확정 실패 → 「못 보냄」 · 사람 다시 보내기 1회만(새 번호)", async () => {
+  it("확정 실패 → 「못 보냄」 · 사람 다시 보내기 1회만(같은 말에 시도 하나 더)", async () => {
     let n = 0;
     const h = harness({ sendOutcome: () => (++n === 1 ? { outcome: "failed", code: "not_found" } : { outcome: "failed", code: "not_found" }) });
     await h.core.send("안녕");
@@ -392,10 +394,8 @@ describe("데몬 응답 넷", () => {
     expect(first.step).toBe("failed");
     await h.core.retry(first.id);
     await h.core.retry(first.id);
-    const second = h.core.state.msgs[1];
-    await h.core.retry(second.id);
     expect(h.writes()).toHaveLength(2);
-    expect(second.id).not.toBe(first.id);
+    expect(h.core.state.msgs.map((m) => [m.id, m.step])).toEqual([[first.id, "failed"]]); // (sentmsg-1130) 말 하나 = 기록 하나 · 새 말을 만들지 않는다
   });
   it("정비 보류 → 차례 기다림 · 다시 보내기 0", async () => {
     const h = harness({ sendOutcome: { outcome: "queued_hold", code: "update_hold" } });
@@ -513,7 +513,7 @@ describe("상태 표시", () => {
 //   셈(`held` ≥ HOLD_MAX)·저장 꼴·키·상한은 1.1.18 그대로 — 글만 바뀐다. ★(codex r1 4 · TICKET=owner-asks-2-1223) 셈에 「아직 거절돼 돌아올 수 있는 보내는 중」 을 더함.
 describe("K19 — hold_cap_notice_text(붙잡은 말 상한 안내 글)", () => {
   const CAP_TEXT = `붙잡아 둔 말이 ${HOLD_MAX}개 이상이라 이 말은 받지 않았어요 — 위의 말이 보내지면 다시 보낼 수 있어요(『이 말 보내기』가 붙은 말은 눌러야 보내져요). 입력칸 글은 그대로 있어요.`;
-  it("hold_cap_notice_text — 붙잡음 20(복원 15 + 바쁠 때 5) + 새 말 → 글자 그대로 · 입력칸 유지 · 셈·저장 꼴 = 1.1.18", async () => {
+  it("hold_cap_notice_text — 붙잡음 20(복원 15 + 바쁠 때 5) + 새 말 → 글자 그대로 · 입력칸 유지 · 셈 = 1.1.18", async () => {
     const h = harness({ busyPasteOk: false }); // (K-3) 「바쁠 때 붙잡힘 5」 = 되돌리기 판 동작으로 상한 셈을 만든다
     h.mem.set(HOLD_KEY, JSON.stringify({ v: 1, items: Array.from({ length: 15 }, (_, i) => ({ id: "x", text: `옛말${i}`, at: i })) }));
     h.st.master = { ...(h.st.master as Record<string, unknown>), working: true };
@@ -522,18 +522,16 @@ describe("K19 — hold_cap_notice_text(붙잡은 말 상한 안내 글)", () => 
     const held = () => c.state.msgs.filter((m) => m.step === "held");
     expect(held()).toHaveLength(HOLD_MAX);
     expect(held().filter((m) => m.code === RESTORED)).toHaveLength(15);
-    const saved = h.mem.get(HOLD_KEY);
+    const saved = h.mem.get("cys-chat-out");
     expect(c.submit("새 말")).toBe(false); // 입력칸 글은 그대로(화면이 비우지 않음)
     await h.flush();
     expect(c.state.notice).toBe(CAP_TEXT);
     expect(held()).toHaveLength(HOLD_MAX); // 셈 그대로 · 새 말은 목록에 들어가지 않음
     expect(c.state.msgs.some((m) => m.text === "새 말")).toBe(false);
     expect(h.writes()).toHaveLength(0);
-    expect(h.mem.get(HOLD_KEY)).toBe(saved); // 저장 바이트 그대로
-    const box = JSON.parse(saved as string) as { v: number; items: Array<{ id: string; text: string; at: number }> };
-    expect(box.v).toBe(1);
-    expect(box.items).toHaveLength(HOLD_MAX);
-    expect(Object.keys(box.items[0]).sort()).toEqual(["at", "id", "text"]);
+    expect(h.mem.get("cys-chat-out")).toBe(saved as string); // 저장 바이트 그대로
+    expect(savedTexts(h.mem, "noted")).toHaveLength(HOLD_MAX);
+    expect(h.mem.has(HOLD_KEY)).toBe(false); // (sentmsg-1130) 옛 열쇠의 말은 새 열쇠로 옮겨졌다
   });
   it("hold_cap_notice_text — 19 이면 받는다(경계 = 1.1.18 셈 그대로)", async () => {
     const h = harness();

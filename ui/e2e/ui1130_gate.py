@@ -10,6 +10,7 @@ E 대화 화면에서 파일 목록이 보이고 닫힘 · 작업 화면에서�
 F 피드백 창: 두 줄이 보이고 폭 360 에서 가로 넘침 0
 G 윈도우 Ctrl+C: 복사되면 알림 한 장(연달아 복사해도 한 장)
 H 화면 설정: 첫 줄 = 배경색 · 둘째 줄 = 터미널 글자 크기(누르면 그 자리에서 바뀌고 저장) · 컨트롤 센터 열기 = 구획 끝
+I 보낸 말이 어디 있는지: 다시 켠 뒤 못 찾은 말 = 「다시 보내기」 옆에 「이미 받았다면 두 번 가요」 · 아직 안 보낸 말 = 「이 말 보내기」 · 선택지 창 = 머리 안내 한 줄과 단추 · 눌러도 쉬지 않으면 안 나감 · 쉬면 하나만
 환경: GATE_DIST=<번들> · GATE_SHOT=<그림 폴더> · GATE_PARTS=A,B,…
 실행: CHROME_PATH=<chrome-headless-shell> <playwright python3> ui/e2e/ui1130_gate.py
 """
@@ -29,7 +30,7 @@ from confirm_gate import CONFIRM_SHIM  # noqa: E402
 UI = Path(__file__).resolve().parent.parent
 DIST = Path(os.environ["GATE_DIST"]) if os.environ.get("GATE_DIST") else UI / "dist"
 SHOT = os.environ.get("GATE_SHOT")
-PARTS = set((os.environ.get("GATE_PARTS") or "A,B,C,D,E,F,G,H").split(","))
+PARTS = set((os.environ.get("GATE_PARTS") or "A,B,C,D,E,F,G,H,I").split(","))
 WIN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 Edg/140.0"
 failures: list[str] = []
 
@@ -247,6 +248,62 @@ def main() -> int:
             pg.clock.run_for(8_500)
             check("복사했어요" not in toasts(pg), "8초 뒤 사라짐")
             ctx.close()
+        if "I" in PARTS:
+            print("== I 보낸 말이 어디 있는지")
+            for w, hgt in ((1280, 720), (360, 534)):
+                for scheme in ("light", "dark"):
+                    tag = f"{w}×{hgt} {scheme}"
+                    ctx, pg, errs = page(w, hgt, scheme, chat=False)
+                    # 앱을 다시 켠 자리: 보냈는데 못 찾은 말 하나 · 아직 안 보낸 말 하나
+                    pg.evaluate("""() => { const at = Date.now() - 60000;
+                      localStorage.setItem('cys-chat-out', JSON.stringify({ v: 2, last: 2, passed: 0, gaps: [], live: null, recs: [
+                        { id: 'x', no: 1, text: '지난주 회의 내용을 세 줄로 정리해 주세요', at, place: 'put', tries: [{ at, seat: 1, sid: null, from: null, result: 'written' }] },
+                        { id: 'y', no: 2, text: '끝나면 표로도 만들어 주세요', at: at + 1000, place: 'noted', tries: [] }] })); }""")
+                    keep = pg.evaluate("() => localStorage.getItem('cys-chat-out')")
+                    pg.add_init_script(f"localStorage.setItem('cys-chat-out', {json.dumps(keep)});")
+                    pg.reload()
+                    pg.clock.run_for(9_000)
+                    pg.evaluate(f"() => {{ window.__SEATS.push({seat(BASE, 1, 'master')}, {seat(BASE, 2, 'worker')}); }}")
+                    pg.evaluate("() => { window.__CHAT.master.question_open = true; }")
+                    pg.clock.run_for(6_000)
+                    pg.click("#view-switch button[data-view=chat]")
+                    pg.clock.run_for(6_400)
+                    if pg.locator("button:has-text('닫기'):visible").count():
+                        pg.locator("button:has-text('닫기'):visible").first.click()  # 「다시 켜졌어요」 띠
+                        pg.clock.run_for(300)
+                    hit = pg.evaluate("() => { const b = document.querySelector('.cv-question button').getBoundingClientRect(); return document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)?.textContent; }")
+                    check(hit == "작업 화면에서 보기", f"{tag} 안내의 단추를 가리는 것이 없음 「{hit}」")
+                    q = pg.evaluate("() => { const e = document.querySelector('.cv-question'); const r = e?.getBoundingClientRect(); return e && !e.hidden ? [document.querySelector('.cv-health').textContent + ' ' + e.innerText, Math.round(r.top), Math.round(r.bottom), Math.round(r.right)] : null; }")
+                    check(q is not None and "고르기를 기다려요" in q[0] and "작업 화면에서 보기" in q[0] and q[2] <= hgt and q[3] <= w, f"{tag} 선택지 창 = 머리 안내와 단추가 화면 안 {q}")
+                    check(pg.locator(".cv-msg .cv-twice").count() == 0, f"{tag} 창이 떠 있는 동안에는 「다시 보내기」 가 뜨지 않음")
+                    shot(pg, f"I-question-{w}x{hgt}-{scheme}")
+                    pg.evaluate("() => { window.__CHAT.master.question_open = false; }")
+                    pg.clock.run_for(9_600)
+                    check(pg.evaluate("() => document.querySelector('.cv-question').hidden"), f"{tag} 창이 닫히면 안내도 없음")
+                    rows = pg.evaluate("() => [...document.querySelectorAll('.cv-msg.cv-me')].map((li) => [li.querySelector('.cv-step').textContent, ...[...li.querySelectorAll('.cv-retry, .cv-twice')].map((b) => b.textContent)])")
+                    check(rows == [["전해지지 않았을 수 있어요", "다시 보내기", "이미 받았다면 두 번 가요", "보내지 않기"], ["아직 안 보냄", "이 말 보내기", "보내지 않기"]], f"{tag} 두 말의 이름과 단추 {rows}")
+                    low = [c for c in pg.evaluate(CONTRAST, ".cv-me, .cv-head") if c[1] < 4.5]
+                    check(not low, f"{tag} 글자 대비 4.5 위 {low[:4]}")
+                    over = pg.evaluate("() => document.querySelector('.cv-log').scrollWidth - document.querySelector('.cv-log').clientWidth")
+                    check(over <= 0, f"{tag} 가로 넘침 0 ({over})")
+                    pg.locator(".cv-msg .cv-twice").first.scroll_into_view_if_needed()
+                    shot(pg, f"I-buttons-{w}x{hgt}-{scheme}")
+                    sends = lambda: pg.evaluate("() => window.__CHAT.writes.length")  # noqa: E731
+                    pg.evaluate("() => { window.__CHAT.master.idle_secs = 0; }")
+                    pg.clock.run_for(3_200)
+                    n0 = sends()
+                    pg.click(".cv-msg button:has-text('다시 보내기')", timeout=4_000)
+                    pg.clock.run_for(600)
+                    check(sends() == n0 and "마스터가 쉬면" in pg.inner_text(".cv-notice"), f"{tag} 일하는 마스터 = 안 나가고 까닭을 말함 「{pg.inner_text('.cv-notice')[:30]}」")
+                    shot(pg, f"I-notfree-{w}x{hgt}-{scheme}")
+                    pg.evaluate("() => { window.__CHAT.master.idle_secs = 999; }")
+                    pg.clock.run_for(3_200)
+                    pg.click(".cv-msg button:has-text('다시 보내기')", timeout=4_000)
+                    pg.clock.run_for(3_200)
+                    check(sends() == n0 + 1, f"{tag} 쉬면 한 번만 나감 {n0} → {sends()}")
+                    check(not errs, f"{tag} 페이지 오류 0 {errs}")
+                    ctx.close()
+
         if "H" in PARTS:
             print("== H 화면 설정")
             for w, hgt, chat in ((1280, 720, False), (360, 534, True)):

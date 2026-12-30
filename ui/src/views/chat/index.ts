@@ -5,7 +5,7 @@
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
 import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
-import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, QUEUE_LOST, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
+import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, TWICE_NOTE, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
@@ -24,6 +24,8 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
   if (text !== undefined) e.textContent = text;
   return e;
 }
+
+const QUESTION_NOTE = "마스터 창에 고를 것이 떠 있어요 — 고르시면 마스터가 이어서 일해요.";
 
 export const chatView: ViewModule<ChatState, ChatCore> = {
   mount(host: HTMLElement, ctx: ViewContext<ChatState, ChatCore>): ViewInstance {
@@ -51,6 +53,10 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     limits.setAttribute("aria-label", "토큰 사용 한도");
     limits.hidden = true;
     head.append(health, confirms, errors, guideBtn);
+    // (1.1.30 · chat-choice-signal) 카드가 안 서는 선택지 창 — 대화 화면만 보는 사람은 마스터가 멈춘 까닭을 모른다. 값이 없는 옛 데몬에서는 뜨지 않는다.
+    const question = el("div", "cv-question");
+    question.setAttribute("role", "status");
+    question.hidden = true;
 
     const log = el("ol", "cv-log");
     log.setAttribute("aria-label", "대화");
@@ -141,7 +147,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
     narrowRes.type = "button";
     narrowRes.hidden = true;
     narrowRes.setAttribute("aria-expanded", "false");
-    root.append(revive.el, band.el, head, narrowRes, log, jump, live, band.hint, form, notice);
+    root.append(revive.el, band.el, head, question, narrowRes, log, jump, live, band.hint, form, notice);
     // (조각 6) 왼쪽 메뉴바(맡긴 일·팀·부서·결과 자리) + 가운데 대화 — 한 줄로(시안 rail)
     const wrap = el("div", "cv-wrap");
     // (TICKET=cysr-1119-s12 · CV-PEEK ②) 보기 칸 = 대화 칸 오른쪽(넓은 창) · 대화 칸 위 덮개(≤1300px) — 카드 누름은 rail 이 · 터미널은 main.ts(act.peek)
@@ -346,13 +352,14 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       // (조각 3) 같은 말 겹침: 앞 말이 끝나기 전에는 누를 단추가 없다(불명·확인 중 = 다시 보내기 0).
       const dupBlocked = m.code === DUP && dupPending(s.msgs, m.text, m.id);
       if (canSendNow(m) && !dupBlocked) {
-        const b = el("button", "cv-retry cv-confirm", m.code === QUEUE_LOST ? "다시 보내기" : m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
+        const b = el("button", "cv-retry cv-confirm", m.risk ? "다시 보내기" : m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
         b.type = "button";
         b.addEventListener("click", (e) => {
           if (!e.isTrusted) return; // 복원·10분 넘은 말은 사람의 신뢰 클릭으로만(자동 제출 0)
           void act.confirmHeld(m.id);
         });
         li.append(b);
+        if (m.risk) li.append(el("span", "cv-twice", TWICE_NOTE));
       }
       // (TICKET=cysr-1121-ui K-2 · master 10:2x) 붙잡은 말(자동으로 나갈 말 · 눌러야 나갈 말 모두)은 사람이 언제든 거둘 수 있다 — 10분 상한을 좁힌 짝(쓰기 0).
       const addDiscard = (d: HTMLButtonElement) => {
@@ -363,10 +370,6 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
         });
         li.append(d);
       };
-      if (m.step === "held") {
-        const d = el("button", "cv-retry cv-discard", "보내지 않기");
-        addDiscard(d);
-      } else if (m.code === QUEUE_LOST) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));
       // (조각 3 고침 · 검증 지적 H) 같은 글이 이미 전달됐으면 다시 보내기를 거두고 그 사실만 알린다.
       if (canRetry(m) && sameTextDelivered(s.msgs, m.text, m.id)) li.append(el("div", "cv-note cv-same-delivered", SAME_DELIVERED_NOTE));
       else if (canRetry(m) && !dupPending(s.msgs, m.text, m.id)) {
@@ -378,6 +381,8 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
         });
         li.append(b);
       }
+      // (sentmsg-1130) 사람 손을 기다리는 말은 저장에 남으므로 거둘 길도 늘 있다(못 보낸 말 포함).
+      if (m.step === "held" || (m.hand !== undefined && (m.step === "checking" || m.step === "failed"))) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));
       return li;
     };
     // (조각 3) 기계 문안(깨움 말·1회 안내) = 사람 말이 아니므로 말풍선이 아니라 한 줄 표지(§5-2 auto · 단계는 큐 사건으로만).
@@ -440,6 +445,10 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       lastRev = s.rev;
       health.textContent = HEALTH_LABEL[s.health];
       health.dataset.health = s.health;
+      if (question.hidden === (s.health === "question")) {
+        question.hidden = s.health !== "question";
+        question.replaceChildren(...(question.hidden ? [] : [el("span", "", QUESTION_NOTE), toWork()]));
+      }
       // (조각 4) 확인 대기 수 = 띠와 같은 값(마스터 물음 + 승인 대기 · 모르면 「살펴보는 중」)
       const sum = band.summary();
       confirms.textContent = sum.text;

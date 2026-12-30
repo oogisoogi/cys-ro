@@ -3,6 +3,7 @@
 import { describe, it, expect } from "bun:test";
 import { DUP, dupPending, logOrder, needsClick, OBS_MAX_MS, sameTextDelivered, STATUS_SLOW, STATUS_TIMEOUT } from "./core";
 import { applyRecords, canRetry, PASTE_WRAP, rematchPending, settleSteps, userRecordMatches, type Msg, type Rec } from "./judge/msgstep";
+import type { Box } from "./judge/outbox";
 import { composeOutbound } from "./judge/outbound";
 import { Sim, type SendKind } from "./testkit";
 
@@ -187,13 +188,17 @@ describe("C — 「보내는 중」도 짝 후보 · 짝 못 찾은 사람 레�
     await sim.core.send("늦게 짝");
     const id = sim.core.state.msgs[0].id;
     // 짝 후보가 아닌 단계(붙잡음)로 잠시 바꿔 둔 사이 레코드가 읽힘 — 기존이면 「본 것」으로 소비돼 영영 못 씀
-    const realStep = sim.core.state.msgs[0].step;
-    (sim.core as unknown as { s: { msgs: Msg[] } }).s.msgs = sim.core.state.msgs.map((m) => (m.id === id ? { ...m, step: "queued_hold" } : m));
+    //   (sentmsg-1130) 자리는 상자가 정하므로 상자를 잠시 「데몬이 맡아 둠」 으로 바꾼다
+    const core = sim.core as unknown as { box: Box; patchMsg(id: string, p: object): void };
+    const real = core.box;
+    core.box = { ...real, recs: real.recs.map((r) => ({ ...r, place: "put", ask: undefined, tries: r.tries.map((t) => ({ ...t, result: "daemon" })) })) };
+    core.patchMsg(id, {});
     await sim.advance(10); // 자기 레코드는 보낸 뒤에 읽힌다(같은 밀리초 = 선후 모름 · codex 2R)
     sim.file.push({ uuid: "uz", parent: "root", role: "user", text: "늦게 짝", ts: iso(sim.now + 300) });
     await sim.core.readTranscript();
     expect(sim.core.state.msgs[0].step).toBe("queued_hold");
-    (sim.core as unknown as { s: { msgs: Msg[] } }).s.msgs = sim.core.state.msgs.map((m) => (m.id === id ? { ...m, step: realStep } : m));
+    core.box = real;
+    core.patchMsg(id, {});
     await sim.advance(3_100); // 다음 조회가 말 목록을 갱신 → 다시 대어 봄
     expect(sim.core.state.msgs[0].step).toMatch(/^(delivered|replying|replied)$/);
     expect(sim.core.state.msgs[0].userUuid).toBe("uz");

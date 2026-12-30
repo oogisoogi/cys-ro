@@ -347,7 +347,8 @@ describe("㉯ 새 말을 보냈으면 앞선 옛 말은 저절로 보내지 않�
     expect(texts(h)).toEqual(["멈춰"]);
     h.st.working = false;
     for (let i = 0; i < 3; i++) await h.core.poll();
-    expect([texts(h), msg(h).note]).toEqual([["멈춰"], C.AGED_LOSS_NOTE.newer]);
+    expect(texts(h)).toEqual(["멈춰"]);
+    expect(msg(h).note).toContain("뒤에 쓰신 말이 먼저 전달됐어요"); // (sentmsg-1130) 뒤 말이 정말 먼저 나갔다
   });
   it("옛 말이 막 나가려는 사이(쓰기 직전 재조회) 새 말 → 옛 말은 안 나가고 새 말이 곧바로 나감", async () => {
     for (const fail of [false, true]) {

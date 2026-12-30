@@ -118,6 +118,15 @@ describe("규칙 1 — 말 하나 = 기록 하나", () => {
     expect(at(b)).toBe("writing");
     expect(at(next(b, ans("a", "refused", 1)))).toBe("읽음");
   });
+  it("답보다 먼저 본 「차례에 섬 → 빠짐」 은 「썼다」 는 답이 오면 이 말의 것 · 데몬이 맡아 둔 말에 먼저 보인 같은 글은 남의 것", () => {
+    const gone = run(writing, { t: "queued", id: "a" }, { t: "dropped", id: "a" });
+    expect([at(gone), at(next(gone, ans("a", "written"))), at(next(gone, ans("a", "lost"))), at(next(gone, ans("a", "refused"))), at(reopen(gone))]).toEqual(["writing", "noted/dropped", "unknown", "noted", "unknown"]);
+    expect(at(run(writing, { t: "read", id: "a" }, ans("a", "daemon")))).toBe("put");
+  });
+  it("대기에 들어간 것까지 본 말은 「모름」 이 된 뒤의 늦은 거부에도 다시 나가지 않는다", () => {
+    const b = run(queued, { t: "ended", seat: 5 });
+    expect(next(b, ans("a", "refused"))).toBe(b);
+  });
   it("거부된 시도만 있는 말은 남의 같은 글 기록에 읽음이 되지 않는다", () => {
     const b = run(put, ans("a", "refused"));
     expect(next(b, { t: "read", id: "a" })).toBe(b);
@@ -138,8 +147,8 @@ describe("규칙 1 — 말 하나 = 기록 하나", () => {
 describe("규칙 2 — 「쉼」 은 한 함수", () => {
   const m = { surface_id: 5, exited: false, agent_alive: true as boolean | null, working: false, gate_pending: null as unknown };
   it("하나라도 아니거나 모르면 쉼이 아니다 · 옛 데몬에 칸이 없으면 승인 대기까지만", () => {
-    expect([masterFree(m, []), masterFree(m, [6], false)]).toEqual([true, true]);
-    const no = [masterFree(null, []), masterFree(undefined, []), masterFree(m, null), masterFree(m, [5]), masterFree(m, [], true), masterFree({ ...m, exited: true }, []),
+    expect([masterFree(m, []), masterFree({ ...m, question_open: false }, [6])]).toEqual([true, true]);
+    const no = [masterFree(null, []), masterFree(undefined, []), masterFree(m, null), masterFree(m, [5]), masterFree({ ...m, question_open: true }, []), masterFree({ ...m, exited: true }, []),
       masterFree({ ...m, agent_alive: null }, []), masterFree({ ...m, agent_alive: false }, []), masterFree({ ...m, working: true }, []), masterFree({ ...m, gate_pending: "first" }, [])];
     expect(no).toEqual(Array(10).fill(false));
   });
@@ -186,17 +195,18 @@ describe("규칙 3 — 못 읽은 구간은 따로", () => {
     expect([b.gaps, at(b)]).toEqual([[], "unknown/absent"]);
   });
   it("앞부분을 건너뛴 읽기는 구간을 줄이지 않는다", () => {
-    const b = run(put, { t: "skipped", sid: "s1", from: 10, to: 50 });
+    const b = run(reopen(put), opened(50));
+    expect(b.gaps).toEqual([{ sid: "s1", from: 10, to: 50 }]);
     expect(next(b, { t: "gapRead", sid: "s1", from: 30, to: 50 }).gaps).toEqual(b.gaps);
   });
   it("파일이 짧아지거나 세션이 바뀌면 닫고 모름 · 볼 말이 없으면 버린다", () => {
-    const b = next(run(put, opened(50)), { t: "skipped", sid: "s1", from: 10, to: 50 });
+    const b = run(reopen(put), opened(50));
     expect(gapsOf(b, b.recs[0])).toHaveLength(1);
     const short = next(b, opened(40));
     expect([short.gaps, at(short)]).toEqual([[], "unknown/nofile"]);
     const other = next(b, { t: "session", seat: 5, sid: "s2" });
     expect([other.gaps, at(other)]).toEqual([[], "unknown/nofile"]);
-    expect(next(b, { t: "read", id: "a" }).gaps).toEqual([]);
+    expect(next(b, { t: "read", id: "r1" }).gaps).toEqual([]);
   });
 });
 

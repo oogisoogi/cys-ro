@@ -6,7 +6,8 @@
 // 대조군 = fafe3eee1(v1.1.20): U25_BUSY_PASTE_OK=false(바쁘면 붙잡음) · accepted 단계·noOtherHumanInputSince·discardHeld·agedPrefix 없음 → 아래 전부 붉음.
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
-import { agedPrefix, ChatCore, DISCARD_FAILED_NOTE, DUP, dupPending, HELD_MAX_AGE_MS, HELD_REFUSED_BACKOFF_MS, HOLD_KEY, LOG_MAX, STALE, STALE_NOTE, type Deps } from "./core";
+import { agedPrefix, ChatCore, DISCARD_FAILED_NOTE, DUP, dupPending, HELD_MAX_AGE_MS, HELD_REFUSED_BACKOFF_MS, LOG_MAX, STALE, STALE_NOTE, type Deps } from "./core";
+import { savedTexts } from "./testkit";
 import { HUMAN_GAP_MAX, noOtherHumanInputSince, sendGate, type MasterRow } from "./judge/gate";
 import { ABSORBED_NOTE, ACCEPTED_NOTE, applyRecords, canRetry, HELD_CLICK_LABEL, mergeOutcome, QUEUE_REMOVED_NOTE, rematchPending, settleSteps, SLOW_MS, STEP_LABEL, WITH_NEXT_NOTE, type Msg, type Rec } from "./judge/msgstep";
 
@@ -235,13 +236,12 @@ describe("K-2 10분 상한 좁힘 — 받아들인 뒤 같은 좌석 다른 길 
     await h.core.poll();
     await h.core.send("거둘 말");
     const id = h.core.state.msgs[0].id;
-    expect(JSON.parse(h.mem.get(HOLD_KEY) as string).items).toHaveLength(1);
+    expect(savedTexts(h.mem, "noted")).toEqual(["거둘 말"]);
     h.core.discardHeld("없는 id");
     expect(h.core.state.msgs).toHaveLength(1);
     h.core.discardHeld(id);
     expect(h.core.state.msgs).toHaveLength(0);
-    const kept = h.mem.get(HOLD_KEY); // 붙잡은 말 0 = 저장소 칸을 지우거나 빈 목록
-    expect(kept === undefined || JSON.parse(kept).items.length === 0).toBe(true);
+    expect(savedTexts(h.mem)).toEqual([]);
     h.st.approvals = [];
     await h.core.poll();
     expect(h.writes()).toHaveLength(0);
@@ -273,7 +273,7 @@ describe("K R1 ⑤ 원문 보존 — 10분 표지는 시도마다 원문에서 �
     expect(m.step).toBe("held");
     expect(m.text).toBe(ORIG);
     expect(m.sentText).toBeUndefined(); // 붙잡음으로 돌아가면 지움
-    expect(JSON.parse(h.mem.get(HOLD_KEY) as string).items.map((x: { text: string }) => x.text)).toEqual([ORIG]);
+    expect(savedTexts(h.mem, "noted")).toEqual([ORIG]);
     h.setNow(h.getNow() + HELD_REFUSED_BACKOFF_MS + 1);
     await h.core.poll();
     expect(h.writes().map((c) => c.args?.text)).toEqual([P + ORIG, P + ORIG]);
@@ -301,7 +301,7 @@ describe("K R1 ⑤ 원문 보존 — 10분 표지는 시도마다 원문에서 �
     expect(applyRecords([m0], [{ uuid: "u2", parent: null, role: "user", text: ORIG, ts: new Date(m0.sentAt as number).toISOString() }]).msgs[0].step).toBe("checking");
     expect(rematchPending([m0], [{ r: { uuid: "u3", parent: null, role: "user", text: P + ORIG, ts: null }, seenAt: (m0.sentAt as number) + 1 }]).msgs[0].step).toBe("delivered");
   });
-  it("표지 붙여 보낸 말이 확정 실패 → 다시 보내기 = 원문(새 말 · 10분 안 = 표지 없음)", async () => {
+  it("표지 붙여 보낸 말이 확정 실패 → 다시 보내기 = 원문(누른 때부터 다시 셈 · 10분 안 = 표지 없음)", async () => {
     const h = harness({ agedAutoSend: true,  approvals: [5], outcomes: ["failed"] });
     await h.core.poll();
     await h.core.send(ORIG);
@@ -325,7 +325,7 @@ describe("K R1 ⑤ 원문 보존 — 10분 표지는 시도마다 원문에서 �
     h.st.approvals = [5];
     await h.core.retry(h.core.state.msgs[0].id);
     expect(h.writes()).toHaveLength(1);
-    expect(h.core.state.msgs[1].step).toBe("held");
+    expect(h.core.state.msgs.map((m) => m.step)).toEqual(["held"]); // (sentmsg-1130) 같은 말에 시도 하나 더
     h.setNow(h.getNow() + HELD_MAX_AGE_MS + 120_001);
     h.st.approvals = [];
     await h.core.poll();
@@ -511,11 +511,11 @@ describe("K R1 minor 「보내지 않기」 저장 실패 = 말을 지우지 않
     h.core.discardHeld(id);
     expect(h.core.state.msgs.map((m) => m.id)).toEqual([id]);
     expect(h.core.state.notice).toBe(DISCARD_FAILED_NOTE);
-    expect(JSON.parse(h.mem.get(HOLD_KEY) as string).items).toHaveLength(1);
+    expect(savedTexts(h.mem, "noted")).toEqual(["거둘 말"]);
     h.failStore(false);
     h.core.discardHeld(id);
     expect(h.core.state.msgs).toHaveLength(0);
-    expect(h.mem.get(HOLD_KEY)).toBeUndefined();
+    expect(savedTexts(h.mem)).toEqual([]);
   });
 });
 

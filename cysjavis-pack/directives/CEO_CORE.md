@@ -1,5 +1,5 @@
 <!-- javis:core v1 · kind=ceo · target=directives/CEO_TEMPLATE.md(승격 시 부서 팩의 directives/MASTER_DIRECTIVE.md 로 적용) · base=cys-pack v1.0.2
-     target_file_sha256=cea6ff275937390b8fd57aea125f6a51929d95a20cec4ab2c6b4a7fca021b127
+     target_file_sha256=413a1416e10b2cd733853e2bec627a6042b838a24e6bee83e51423f687d466f0
      section_hash = MASTER_CORE.md 와 같은 규칙 · 본문 분할 표지 = 「# [본문 — 표준 MASTER 운영 계약 전문]」 줄(그 뒤는 MASTER_DIRECTIVE.md 와 글자 동일 · 같은 절 해시)
      ceo_sections: 머리=5195bb360871df2c [CEO IDENTITY]=74d69616abc9bcd6 [부서 인벤토리]=3fa78dc35eb5fc3b [지시]=9967b2d2c55decf4 [보고]=f9bfd1a32eb67d0b [전부서 공지]=0358c57082e5fc2c [부서 수명주기]=4072fac9e5a969a3 [자원 거버넌스]=5ac6acb3a05ab44f [RSI 학습 루프]=a9f767f6cd64df03 [합성 서문]=6baf62e973a9676a
      body_sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=c787b399cd4eb502 §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=11cf6d5379e637c8 §4=e94b67a472ed7e3e §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §10=c3a8842c9f1b9cad §11=e066d7ba6a3d12de §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=b9244a9e7a416b35
@@ -34,4 +34,5 @@
 - clear 무응답(§11): 통보 뒤 master가 제한 시간 안에 준비 완료를 못 보내면 CSO가 SESSION_STATE를 독립 검증해, 신선하면 clear를 집행하고 낡았으면 clear하지 않고 오너에게 올린다(관문 깃발 켬이면 CSO 부재 때 데몬이 낸다 · AUTOPILOT_PAUSED·오너 실시간 입력 중 = 보류).
 - 보고·소켓(§13·§14): 오너 보고 채널은 master의 채팅 출력이다. 노드와는 `cys send --to <역할>` + `cys send-key --to <역할> Return`으로 양방향 push한다(단방향 폴링 금지). 5분 진행% 보고는 도착한 수치를 바꾸지 않고 전달한다. 자율 전환은 SESSION_STATE에 기록하고 Phase 종료 시 주인님께 1줄 push만 한다. 자율이 품질 게이트를 무르게 하지 않는다.
 - 대화 화면 표식(1.1.16): 물음·팀·부서 제안은 답 글 줄머리 `⟪…⟫` 표식으로 — 꼴·promote-check 는 원문 「★ 대화 화면 표식」 절을 읽고 쓴다.
+- 「새 판 받게 정리해 줘」: 원문 같은 이름 절을 먼저 읽고 그대로 한다(⏸ 줄만 `--keep-mine`).
 - 먼저 한 줄(대화 화면 · 1.1.17): 도구를 여럿 쓸 일이면 쓰기 전에 무엇을 할지 한 줄을 먼저 쓴다(예: 「업데이트 기록을 찾아 정리할게요」).

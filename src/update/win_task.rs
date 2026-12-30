@@ -222,15 +222,19 @@ pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64,
 /// 등록하기 앞에 부른다 — 다시 깔기가 맡긴 기록을 제자리로 되찾는다. **한 번 쓰면 없앤다**(TICKET=cysr1129-join-1230): 표는 관리자 창만 지울 수 있어 보통 창에서
 /// 등록 · 해제 · 완전 초기화를 해도 7일 동안 남는데, 표만 보고 되살리면 사용자가 거둔 등급이 뒤의 관리자 창에서 되돌아온다. 그 뒤는 업데이트와 같은 길이다
 /// (작업이 없을 때만 읽음 · 관리자 창이 아니면 낮춰 등록). 맡긴 기록도 기록 파일과 똑같이 표가 듣는 동안만 힘이 있다 — 거짓으로 적어도 새로 얻는 것이 없다.
-pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
-    let carried = carried(kept);
-    if !kept.exists()
-        && kept_run_level(&carried, sealed(seal, now)) == RUN_LEVEL_HIGHEST
-        && crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes()).is_err()
-    {
-        return; // 제자리에 못 적었으면 맡긴 것을 남긴다 — 거두는 길(해제 · 완전 초기화)은 이것도 지운다
+///
+/// 돌려주는 값 = 이번 등록이 읽고 정리할 기록의 자리(TICKET=cysr1130-rust-1230). 제자리에 못 적으면 맡긴 자리를 그대로 쓴다 — 전에는 남겨 두고 돌아가도 같은 등록이
+/// 빈 제자리를 읽어 보통으로 등록하고, 끝에 맡긴 기록까지 지웠다. 거두는 길(해제 · 완전 초기화)은 두 자리를 모두 지운다.
+pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) -> std::path::PathBuf {
+    let (carried, ok) = (carried(kept), sealed(seal, now));
+    if !kept.exists() && kept_run_level(&carried, ok) == RUN_LEVEL_HIGHEST {
+        let record = if lowered_before(&carried, ok) { format!("{RUN_LEVEL_HIGHEST} {LOWERED}") } else { RUN_LEVEL_HIGHEST.to_string() };
+        if crate::atomic_write_bytes(kept, record.as_bytes()).is_err() {
+            return carried;
+        }
     }
     let _ = std::fs::remove_file(carried);
+    kept.to_path_buf()
 }
 
 /// 기록과 표를 지운다. 보통 권한이면 표는 못 지우지만 기록이 없으면 표만으로는 아무것도 올리지 않는다.
@@ -1400,9 +1404,9 @@ mod tests {
         /// `daemon install` 의 윈 갈래. 관리자 작업은 관리자만 만든다.
         fn install(&mut self, admin: bool) -> Option<String> {
             self.admin.set(admin);
-            restore_after_reinstall(&self.kept, self, self.now);
+            let kept = restore_after_reinstall(&self.kept, self, self.now);
             let ok = sealed(self, self.now);
-            let (level, from_record) = pick_run_level(self.level(), &self.kept, ok, Some(admin));
+            let (level, from_record) = pick_run_level(self.level(), &kept, ok, Some(admin));
             let mut made = self.task.clone();
             let lowered = register_or_lower(level, from_record, |l| {
                 if l == RUN_LEVEL_HIGHEST && !admin {
@@ -1413,7 +1417,7 @@ mod tests {
             })
             .unwrap();
             self.task = made;
-            settle_run_level(&self.kept, self, ok, level, lowered.is_some());
+            settle_run_level(&kept, self, ok, level, lowered.is_some());
             lowered
         }
         fn level(&self) -> Option<&'static str> {
@@ -1705,6 +1709,27 @@ mod tests {
         assert_eq!(run_level_records_left(&kept), vec![carried(&kept)]);
         let _ = std::fs::remove_dir_all(carried(&kept));
         let _ = std::fs::remove_dir_all(kept.parent().unwrap());
+    }
+
+    /// TICKET=cysr1130-rust-1230(vr-1129join ㉠-3) — 다시 깔기 뒤 제자리(`~/.cys`)에 기록을 못 적어도 맡긴 기록으로 등록한다. 앞 판은 보통으로 등록하고 맡긴 기록까지 지웠다.
+    #[test]
+    fn winpriv_a_reinstall_that_cannot_write_the_record_still_keeps_the_level() {
+        for plain_first in [false, true] {
+            let mut pc = Pc::new(&format!("blocked-{plain_first}"), RUN_LEVEL_HIGHEST);
+            pc.wiped(true);
+            let home = pc.kept.parent().unwrap().to_path_buf();
+            std::fs::write(&home, b"").unwrap(); // 폴더 자리에 파일이 있어 그 안에 못 적는다
+            if plain_first {
+                assert!(pc.install(false).is_some(), "보통 창은 낮춰 등록한다");
+                assert!(carried(&pc.kept).exists(), "낮춰 등록하고 맡긴 기록을 지웠다");
+                std::fs::remove_file(&home).unwrap(); // 자리가 풀린 뒤의 관리자 창
+            }
+            assert_eq!(pc.install(true), None);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_HIGHEST), "보통 창이 먼저 = {plain_first}");
+            assert!(!carried(&pc.kept).exists() && !pc.kept.exists() && pc.hklm.borrow().is_none(), "쓴 기록이 남았다");
+            let _ = std::fs::remove_file(&home);
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     /// 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다. 기록이 없으면 종전대로 보통.

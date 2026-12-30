@@ -23738,7 +23738,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     use cys::update::win_task as wt;
                     let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;
                     let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
-                    wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
+                    let kept_level = wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
                     let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
                     let now_level = match existing.as_deref() {

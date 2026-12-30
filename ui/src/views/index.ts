@@ -12,6 +12,7 @@ import { createWorkBand } from "./work/band"; // (s79 조각 9) 작업 화면 �
 import { chatAvailability, pickView, VIEW_KEY } from "./judge/viewpick";
 import { chatWorking, masterRowOf } from "./judge/gate";
 import { Registry } from "./registry";
+import { CHAT_NOTICE_ON, CHAT_NOTICE_POLL_MS, createChatNotice } from "./chatnotice"; // (1.1.29) 마스터가 말로 한 번 알리기 — 깃발 꺼짐
 
 export interface BootDeps {
   invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
@@ -194,6 +195,10 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
   for (const [ev, slug] of preBoot.splice(0)) core.ingest(ev, slug); // 시작 구간 사건(위 viewsIngest) — 한 번만
   paintSwitch(switchHost, registry);
   void registry.start(first);
+  if (CHAT_NOTICE_ON) {
+    const step = createChatNotice({ get: store.get, set: store.set, now: () => Date.now(), invoke: deps.invoke, master: async () => masterRowOf(await deps.invoke("org_status", { socket: null }).catch(() => undefined), deps.working) });
+    const t = setInterval(() => void step().then((done) => done && clearInterval(t)), CHAT_NOTICE_POLL_MS);
+  }
   return booted;
 }
 

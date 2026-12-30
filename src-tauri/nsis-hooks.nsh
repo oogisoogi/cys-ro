@@ -421,10 +421,26 @@ cys_sc_done_${TAG}:
 ;     (exit-0 분할 0건 · 상시 핀 lane:D11-ld-split-exit4)이고 설치기 재실행이 치유하며,
 ;     근본 봉합(PREINSTALL `.old` 대피)은 D9-b 로 Release B 이월. NSIS-CONTRACT §9-3.
 ;   기대값 ${EXPHIGH}/${EXPLOW} = 이 바이너리의 컴파일 상수(호출부가 CYS_V_* 를 넘긴다).
+;   ★1.1.30(TICKET=cysr1130-vendcore-1230 N1) 「열리지 않는다」 는 「없거나 잘렸다」 가 아니다. 성공 길에서는 prev 슬롯이 이미
+;     치워져 있어, 백신이 검사하느라 잠깐 쥔 정식을 여기서 지우면 남는 사본이 하나도 없다(모델 갈래 ld-open 으로 재현).
+;     파일이 있는데 안 열리면 1초 간격으로 열 번까지 다시 보고, 끝내 안 열리면 **지우지 않고** unrecoverable 로 알린다(exit 3).
+;     $9 는 CYS_RENAME_RETRY 의 카운터와 같은 스크래치다 — 이 되풀이가 끝난 뒤에만 그 매크로가 쓴다.
 !macro CYS_LASTDITCH BIN TAG EXPHIGH EXPLOW
+  StrCpy $9 0
+cys_ld_look_${TAG}:
   ClearErrors
   FileOpen $R9 "$INSTDIR\${BIN}.exe" r
-  IfErrors cys_ld_bad_${TAG}
+  IfErrors 0 cys_ld_size_${TAG}
+  IfFileExists "$INSTDIR\${BIN}.exe" 0 cys_ld_bad_${TAG}
+  IntOp $9 $9 + 1
+  IntCmp $9 10 cys_ld_shut_${TAG} 0 cys_ld_shut_${TAG}
+  Sleep 1000
+  Goto cys_ld_look_${TAG}
+cys_ld_shut_${TAG}:
+  DetailPrint "cys: FATAL - ${BIN}.exe is there but another program keeps it closed; left untouched"
+  StrCpy $R6 "$R6 ${BIN}.exe"
+  Goto cys_ld_done_${TAG}
+cys_ld_size_${TAG}:
   FileSeek $R9 0 END $R5
   FileClose $R9
   IntCmp $R5 65536 cys_ld_done_${TAG} cys_ld_bad_${TAG} cys_ld_done_${TAG}
@@ -1100,6 +1116,23 @@ cys_post_legacy_done:
   ;   **매 설치마다** 덮어쓰므로 옛 판에서 등록된 값도 이번 덮어 설치로 바뀐다. 재설치 「먼저 제거」
   ;   경로는 이 값 뒤에 /UPDATE·/P·_?= 를 덧붙여 부르므로(/P 가 두 번이어도 GetOptions 는 같다) 그대로 돈다.
   WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\" /P"
+  ClearErrors
+
+  ; ★1.1.30(TICKET=cysr1130-vendcore-1230 N1) 맨 끝에 한 번 더 본다 — 바닥 점검(CYS_LASTDITCH) 뒤의 걸음(cysr 별칭 · 새 판
+  ;   한 번 데우기 · 옛 이름 정리)이 도는 사이 cys.exe 가 사라지면 종전에는 성공(exit 0)으로 끝났다. 여기서는 **알리기만** 한다:
+  ;   지우지도 되살리지도 않고 Abort 도 하지 않는다(콜백이 돌지 않게 · 앱은 켜지고 되찾는 길을 앱이 보여 준다).
+  IfFileExists "$INSTDIR\cys.exe" cys_post_there 0
+  ClearErrors
+  FileOpen $4 "$INSTDIR\cys-install-failure.txt" w
+  IfErrors cys_post_lost
+  FileWrite $4 "cys installer: cys.exe was placed and is gone after the last step (exit 3)$\r$\nunrecoverable: cys.exe$\r$\nrolled-back-to-previous:$\r$\nnot-updated:$\r$\nplacement-refused:$\r$\n"
+  FileClose $4
+cys_post_lost:
+  DetailPrint "cys: FATAL - cys.exe is gone after the last step"
+  SetErrorLevel 3
+  IfSilent cys_post_there 0
+  MessageBox MB_ICONSTOP "One file (cys.exe) disappeared just after it was installed. A virus scanner may have moved it.$\r$\n$\r$\nWhat to do: allow cysr in the virus scanner, then run this installer again.$\r$\nYour work is safe. Do NOT uninstall."
+cys_post_there:
   ClearErrors
 !macroend
 

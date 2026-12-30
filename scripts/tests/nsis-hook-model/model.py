@@ -180,7 +180,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "9d310014c5b7dfc331e3ca70e41e90bcc80ff13d0cc58fbec54e910221ac088e"
+GUARD_PIN = "56be92676bf2877d3250632e3cf0e69dcfcd5a90d5e7c4d3e53b60abf2991f72"
 
 
 def hook_path():
@@ -349,6 +349,7 @@ class Run:
         self.undone = {b: False for b in BINS}       # UNPLACE restored old
         self.torn_tpl = set()    # canonicals torn by an interrupted template write
         self.failfile = False
+        self.taken_late = False
         self.marker = False
         self.exit = None         # 0|3|4|"cancel"|"kill"
         self.events = []
@@ -677,13 +678,18 @@ def slot_cleanup(run, b):
 
 def lastditch(run, b):
     """CYS_LASTDITCH — the final floor check (R1 enforcement, both paths).
-    anchors: cys_ld_bad_ / cys_ld_nsus_ / cys_ld_nbad_ / cys_ld_p1..p3_ /
+    anchors: cys_ld_look_ / cys_ld_shut_ / cys_ld_size_ / cys_ld_bad_ / cys_ld_nsus_ / cys_ld_nbad_ / cys_ld_p1..p3_ /
     cys_ld_mark_ / cys_ld_rolled_ / cys_ld_fatal_.
     Size-only probes on the old-build lanes; size+oracle on the .new lane
     (CONTRACT §9-3 — the honest probe-strength split)."""
     n, new = b + ".exe", b + ".new.exe"
-    if run.size_probe(n) is True:
+    sp = run.size_probe(n)
+    if sp is True and not run.fault("ld-open:" + b):
         return                                 # working floor met — done
+    if n in run.files and sp is not False:     # there but not to be opened (a scanner) — never deleted
+        run.events.append("LD-SHUT " + b)
+        run.R["unrec"].append(b)
+        return
     run.events.append("EMERGENCY " + b)
     run.op_delete(n, "ld-clear:" + b)          # may fail (locked) — flag ignored
     # `.new` promotion lane — this-build claim ⇒ size AND oracle re-check
@@ -786,6 +792,16 @@ def postinstall(run):
         return
     run.failfile = False                       # success deletes the failure file
     run.marker = True                          # version marker only after all gates
+    # 1.1.30 N1: somebody outside (a scanner) takes cys.exe behind LASTDITCH — the last look only reports
+    # (no Abort ⇒ no callback; no file touched; the marker was true when it was written)
+    if run.fault("taken-late"):
+        run.files.pop("cys.exe")
+        run.taken_late = True
+    if "cys.exe" not in run.files:             # anchors: cys_post_lost / cys_post_there
+        run.events.append("LAST-LOOK cys")
+        run.R["unrec"].append("cys")
+        run.failfile, run.exit = True, 3
+        return
     run.exit = 0
 
 
@@ -851,7 +867,8 @@ def check(run):
             if run.exit == 3 and b not in run.R["unrec"]:
                 raise Violation("I1: %s absent on exit 3 but not named in "
                                 "unrecoverable: — silent loss" % n)
-            if start[b] in OLDGEN + ("NEW",) and not working_copy_somewhere(b):
+            if start[b] in OLDGEN + ("NEW",) and not working_copy_somewhere(b) \
+                    and not (run.taken_late and b == "cys"):   # taken by somebody outside, and named above
                 raise Violation("I1: %s absent and NO working copy left in its "
                                 "family — silent total loss (started %s)"
                                 % (n, start[b]))
@@ -930,7 +947,7 @@ def check(run):
         if not run.failfile:
             raise Violation("I4: failing exit %r without the failure file"
                             % run.exit)
-        if run.marker:
+        if run.marker and not run.taken_late:
             raise Violation("I4: version marker written on failing exit %r"
                             % run.exit)
     if run.exit == 0 and (run.failfile or not run.marker):
@@ -1069,7 +1086,7 @@ def coverage_of(run):
             hit.add(key)
     for ev in run.events:
         for tag in ("UNDO-STUCK", "UNDO-KEEPNEW", "UNDO-LOST-BOTH",
-                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY",
+                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY", "LD-SHUT", "LAST-LOOK",
                     "SAMEBYTES-EQUAL", "SAMEBYTES-DIFFER"):
             if ev.startswith(tag):
                 hit.add("lane:" + tag)
@@ -1123,7 +1140,7 @@ COVERAGE_PINS = (
     + ["token:unrecoverable", "token:rolled-back", "token:not-updated",
        "token:placement-refused",
        "lane:UNDO-STUCK", "lane:UNDO-KEEPNEW", "lane:UNDO-LOST-BOTH",
-       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY",
+       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY", "lane:LD-SHUT", "lane:LAST-LOOK",
        "lane:torn-size-passing-canonical", "lane:hold-truncated-canonical",
        "lane:tick-slot", "lane:template-tear", "lane:generation-split-loud",
        "lane:D11-torn-canonical-exit4", "lane:D11-ld-split-exit4",

@@ -3803,6 +3803,9 @@ fn command_never_autostarts(command: &Command) -> bool {
             }
             // 완전 초기화는 데몬을 죽이는 명령 — 어떤 경로로도 자동 기동을 발화하면 안 된다.
             | Command::FactoryReset { .. }
+            // TICKET=cysr1129-rust-1230 — 훅과 상태줄의 사용량 보고는 버려도 되는 관측이다. 도구를 쓸 때마다 불려서, 사용자가 꺼 둔 데몬을 다음 도구 호출이 되살렸다.
+            | Command::UsageEventStdin { .. }
+            | Command::UsageReportStdin { .. }
             // ★D9(1.1.5 트랙 DAEMON) — **관측 구독은 데몬을 절대 띄우지 않는다.**
             //
             // `events` 는 다른 관측 명령과 성질이 다르다: `--reconnect` 로 **오래 사는 고리**라,
@@ -64667,6 +64670,63 @@ mod b360_tests {
         // 대조군: 일반 명령은 같은 조건에서 자동 기동을 시도한다.
         let (_, text) = run(json!(["cys", "list"]));
         assert!(text.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{text}");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 꺼 둔 데몬을 훅(도구 사용 · 끝남)과 상태줄이 되살리지 않는다: rc 0 · 화면 글 0 · 데몬 기동 0. `--surface #N` 처럼 번호를 풀러 데몬에 묻는 길도 같다.
+    /// 대조군 = 같은 조건의 `cys list` 는 자동 기동을 시도한다(감지기 확인).
+    #[cfg(unix)]
+    #[test]
+    fn usage_hooks_never_start_a_daemon_that_was_turned_off() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let w = P1World::new();
+        let dir = w.pack.dir.join("u");
+        std::fs::create_dir_all(&dir).unwrap();
+        // current_exe 는 심링크를 풀지 않으므로 「옆의 cysd」 는 이 폴더의 가짜 스크립트다(진짜 데몬은 뜰 수 없다).
+        let exe = dir.join("cys-under-test");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
+        let marker = dir.join("started");
+        let fake = dir.join("cysd");
+        std::fs::write(&fake, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = format!("/tmp/uhook-{}.s", std::process::id());
+        let run = |argv: Value, input: &str| {
+            let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut child = std::process::Command::new(&exe)
+                .args(["b360_tests::b360_r2c_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(R2C_CHILD, "cli")
+                .env(cys::ENV_SOCKET, &sock)
+                .env(ENV_SURFACE_ID, "7")
+                .env_remove("CYS_NO_AUTOSTART")
+                .env_remove("JAVIS_NO_AUTOSTART")
+                .env_remove("AITERM_NO_AUTOSTART")
+                .env_remove("CYS_HOOK_AT")
+                .envs(w.pack.envs())
+                .env("CYS_B360_CLI_ARGS", argv.to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let out = child.wait_with_output().expect("wait");
+            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let hook = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"s"}"#;
+        let line = r#"{"context_window":{"used_percentage":12.0,"context_window_size":200000}}"#;
+        for (argv, input) in [
+            (json!(["cys", "usage-event-stdin"]), hook),
+            (json!(["cys", "usage-event-stdin", "--surface", "#7"]), hook),
+            (json!(["cys", "usage-report-stdin", "--quiet"]), line),
+            (json!(["cys", "usage-report-stdin", "--quiet", "--surface", "#7"]), line),
+        ] {
+            let (rc, err) = run(argv.clone(), input);
+            assert_eq!(rc, 0, "{argv}: 훅이 실패로 끝났다\n{err}");
+            assert!(!err.contains("cysd") && !marker.exists(), "{argv}: 꺼 둔 데몬을 되살렸다\n{err}");
+        }
+        let (_, err) = run(json!(["cys", "list"]), "");
+        assert!(err.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{err}");
         let _ = std::fs::remove_file(&sock);
     }
 

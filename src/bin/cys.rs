@@ -51245,6 +51245,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
                 let resp = match method.as_str() {
                     "__stop" => return got,
                     "surface.list" => json!({"id": req["id"], "ok": true, "result": {"surfaces": [seat(7), seat(8), seat(9)]}}),
+                    "system.resolve_role" => json!({"id": req["id"], "ok": true, "result": {"surface_id": 9}}), // 이름 하나로 보내는 길이 먼저 묻는다
                     "surface.send_text" | "surface.send_key" => {
                         got.push((method.clone(), sid));
                         if sid == 9 {

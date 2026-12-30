@@ -231,35 +231,43 @@ def _boot_fleet_socket_path():
     return os.path.join(d, "cys.sock")
 
 
+def _ask_daemon(method, socket=None, limit=65536):
+    """데몬 RPC 1왕복(unix 소켓 직접 · 하위 프로세스 0 · 상한 2초) → result dict | None(데몬 없음 · 옛 데몬 · 꼴 틀림 · 자동 기동 없음)."""
+    import socket as _socket
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        deadline = time.monotonic() + 2.0
+        sock.settimeout(2.0)
+        sock.connect(socket or _boot_fleet_socket_path())
+        sock.sendall(json.dumps({"id": "orchestra", "method": method, "params": {}}).encode("utf-8") + b"\n")
+        data = bytearray()
+        while b"\n" not in data and len(data) < limit:
+            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        v = json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    res = v.get("result") if isinstance(v, dict) and v.get("ok") is True else None
+    return res if isinstance(res, dict) else None
+
+
 def _boot_fleet_query_daemon():
     """데몬 RPC `system.boot_fleet` 1왕복 → 데몬 값 문자열 | None(데몬 없음 · 옛 데몬 · 꼴 틀림 · 자동 기동 없음).
     unix = 소켓 직접(하위 프로세스 0 — session-start 훅의 `--note-team-roster` 가 이 길을 탄다 · 「훅 발화 지연 0」 유지) ·
     Windows(named pipe) = `cys daemon boot-fleet`."""
     if os.name != "nt":
-        import socket as _socket
-        sock = None
-        try:
-            sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-            sock.settimeout(2.0)
-            sock.connect(_boot_fleet_socket_path())
-            sock.sendall(b'{"id":"orchestra-boot-fleet","method":"system.boot_fleet","params":{}}\n')
-            data = b""
-            while b"\n" not in data and len(data) < 65536:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-            v = json.loads(data.split(b"\n", 1)[0].decode("utf-8", "replace"))
-        except (OSError, ValueError):
-            return None
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        res = v.get("result") if isinstance(v, dict) and v.get("ok") is True else None
-        return res.get("fleet") if isinstance(res, dict) and isinstance(res.get("fleet"), str) else None
+        res = _ask_daemon("system.boot_fleet")
+        return res["fleet"] if res and isinstance(res.get("fleet"), str) else None
     cys = shutil.which("cys")
     if not cys:
         return None
@@ -470,23 +478,32 @@ ONDEMAND_REVIEWER_HOWTO = (
 
 
 def user_closed_roles(socket=None, windows=None):
-    """사용자가 창을 닫은 기본 함대 자리(cso · worker) 집합 — 데몬이 `topology.json` 에 적는 역할 묘비를 읽는다(TICKET=cysr1129-pack-1230 · 579).
+    """사용자가 창을 닫은 기본 함대 자리(cso · worker) 집합 — 데몬이 들고 있는 역할 묘비(TICKET=cysr1129-pack-1230 · 579).
 
     닫은 자리는 모자란 좌석이 아니다 — 이것을 안 보면 새 마스터의 부트와 편성 심박이 사용자가 방금 닫은 창을 다시 연다.
     죽은 좌석에는 묘비가 없고(닫기만 묘비를 남김), 다시 연 자리는 데몬이 묘비를 지우므로 되살리기는 전과 같다.
-    이름은 글자 그대로만 본다(worker-2 를 닫은 것은 worker 를 닫은 것이 아니다). 못 읽으면 빈 집합 = 전처럼 채운다."""
+    산 데몬에게 먼저 묻는다: 다시 연 뒤 `topology.json` 저장이 실패하면 파일에는 옛 묘비가 남아, 그 좌석이 죽었을 때 되살리기가
+    막힌다(codex 1R). 데몬이 답하지 않거나 윈도우(파이프)면 그 파일을 읽는다.
+    이름은 글자 그대로만 본다(worker-2 를 닫은 것은 worker 를 닫은 것이 아니다). 못 읽거나 꼴이 다르면 빈 집합 = 전처럼 채운다."""
     if _CLOSED_ROLES_QUERY is not None:
         return set(_CLOSED_ROLES_QUERY(socket))
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        tombs = (_ask_daemon("system.topology", socket, limit=16 << 20) or {}).get("tombstones")
+        if isinstance(tombs, list):
+            return set(REQUIRED_ROLES).intersection(t for t in tombs if isinstance(t, str))
     try:
-        if (os.name == "nt") if windows is None else windows:
+        if windows:
             import javis_state_snapshot as _snap
             sock = socket or next((os.environ[k] for k in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET") if os.environ.get(k)), "")
             folder = _snap._win_state_dir_for_socket(sock)
         else:
             folder = os.path.dirname(socket or _boot_fleet_socket_path())
         with open(os.path.join(folder, "topology.json"), encoding="utf-8") as f:
-            tombs = json.load(f).get("tombstones")
-        return set(REQUIRED_ROLES).intersection(t for t in tombs or [] if isinstance(t, str))
+            tombs = json.load(f).get("tombstones", [])
+        if not isinstance(tombs, list):
+            raise ValueError("tombstones")
+        return set(REQUIRED_ROLES).intersection(t for t in tombs if isinstance(t, str))
     except FileNotFoundError:
         return set()
     except Exception as e:

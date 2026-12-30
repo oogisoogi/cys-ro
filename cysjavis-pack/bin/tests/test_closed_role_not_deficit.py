@@ -8,7 +8,9 @@
   A 편성: 닫은 일꾼은 안 세움 · 완결로 봄 · 죽은 일꾼(묘비 없음)은 전처럼 세움 · 새로 만드는 부서는 옛 묘비를 안 봄 · 못 읽으면 전처럼
   B 부트: 닫은 일꾼만 없으면 `cys boot` 0번 · CSO 도 죽었으면 CSO 만 세움(`cys boot` 는 묘비를 안 보고 일꾼까지 연다)
           · 둘 다 닫은 뒤의 선언은 처음부터 여는 것 = 전처럼 팀 전체
+          · 여는 동안 `cys boot` 와 같은 잠금 · 남은 자리가 관문에 걸려 있으면 `cys boot`(채택은 그 길만 한다)
   C 점검(orchestra check): 닫은 자리를 요구하지 않고, 다시 여는 명령을 한 줄로 말함
+  D 묘비를 읽는 자리: 산 데몬의 답이 파일보다 먼저 · 답이 없으면 파일 · 꼴이 다르면 전처럼 채움
 전부 가짜 cys 와 임시 집 폴더(산 데몬 무접촉).
 """
 import contextlib
@@ -111,7 +113,9 @@ exit 0
 BOOT_NODE = """import json, sys
 a = sys.argv
 role = a[a.index("--role") + 1]
+import os
 open(%(log)r, "a").write("boot_node %%s\\n" %% role)
+open(%(log)r + ".held", "a").write(os.environ.get("CYS_BOOT_LOCK_HELD", "-"))
 print(json.dumps({"role": role, "result": %(result)r, "reason": "stub", "surface": "surface:5"}))
 sys.exit(%(rc)d)
 """
@@ -123,7 +127,7 @@ class Bootstrap(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_boot(self, tombs, live, node=("awake", 0), dead=()):
+    def run_boot(self, tombs, live, node=("awake", 0), dead=(), gated=()):
         home = os.path.join(self.tmp, "home")
         pack = os.path.join(home, ".cys", "pack")
         stub = os.path.join(self.tmp, "stub")
@@ -142,8 +146,9 @@ class Bootstrap(unittest.TestCase):
         w(os.path.join(pack, "bin", "javis_boot_node.py"), BOOT_NODE % {"log": log, "result": node[0], "rc": node[1]})
         w(os.path.join(self.tmp, "status.json"), json.dumps({"surfaces": [
             {"surface_id": i + 1, "role": r, "exited": False, "agent": "claude",
-             "agent_alive": r not in dead, "seat": "empty" if r in dead else "occupied"}
-            for i, r in enumerate(list(live) + list(dead))]}))
+             "agent_alive": r not in dead, "seat": "empty" if r in dead else "occupied",
+             "gate_pending": {"gate": "trust", "since": 1.0} if r in gated else None}
+            for i, r in enumerate(list(live) + list(dead) + list(gated))]}))
         write_topology(os.path.join(home, ".local", "state", "cys"), tombs)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "JAVIS_", "AITERM_", "XDG_"))}
         env.update({"HOME": home, "PATH": stub + os.pathsep + env.get("PATH", ""), "CYS_PACK_DIR": pack,
@@ -152,7 +157,7 @@ class Bootstrap(unittest.TestCase):
         r = subprocess.run([PY, os.path.join(BIN, "javis_bootstrap.py")], capture_output=True, text=True,
                            encoding="utf-8", env=env, timeout=120)
         with open(log, encoding="utf-8") as f:
-            calls = [ln.strip() for ln in f]
+            calls = [ln.strip() for ln in f if ln.strip()]
         opened = [c for c in calls if c.split()[0] in ("boot", "boot_node")]
         return r, opened
 
@@ -179,6 +184,24 @@ class Bootstrap(unittest.TestCase):
     def test_a_cso_seat_that_opened_but_did_not_answer_yet_is_not_a_failure(self):
         r, _ = self.run_boot(["worker"], ["master"], node=("injected_unverified", 1))
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
+
+    def test_a_seat_held_at_a_gate_still_goes_through_cys_boot(self):
+        _r, opened = self.run_boot(["worker"], ["master"], gated=["cso"])
+        self.assertEqual(opened, ["boot --json"], "관문을 지난 좌석에 지침을 넣는 길은 `cys boot` 뿐이다")
+
+    def test_another_boot_holding_the_lock_means_no_second_opening(self):
+        import fcntl
+        folder = os.path.join(self.tmp, "home", ".local", "state", "cys")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "cys-boot.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r, opened = self.run_boot(["worker"], ["master"])
+        self.assertEqual(opened, [], "다른 부트가 도는데 같은 자리를 또 열었다")
+        self.assertIn("busy", r.stdout + r.stderr)
+        r, opened = self.run_boot(["worker"], ["master"])
+        self.assertEqual(opened, ["boot_node cso"], "잠금이 풀리면 연다")
+        with open(os.path.join(self.tmp, "calls.log.held"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "1", "자식의 launch-agent 가 우리가 쥔 잠금을 기다리게 된다")
 
     def test_everything_closed_then_declared_is_a_fresh_start(self):
         r, opened = self.run_boot(["cso", "master", "worker"], ["master"])
@@ -228,6 +251,55 @@ class Check(unittest.TestCase):
         for k in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET"):
             os.environ.pop(k, None)
         self.assertEqual(orch.user_closed_roles(windows=True), {"cso"})
+
+
+@unittest.skipIf(os.name == "nt", "unix 소켓")
+class WhereTheRecordIsRead(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.sock = os.path.join(self.tmp, "cys.sock")
+
+    def daemon(self, *replies):
+        import socket
+        import threading
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock)
+        srv.listen(len(replies))
+        self.addCleanup(srv.close)
+        self.asked = []
+
+        def serve():
+            for reply in replies:
+                c, _ = srv.accept()
+                self.asked.append(json.loads(c.makefile("rb").readline())["method"])
+                c.sendall(reply)
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+
+    def closed(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return orch.user_closed_roles(self.sock)
+
+    def test_the_live_daemon_wins_over_a_stale_file(self):
+        # 다시 연 뒤 저장이 실패해 파일에만 옛 묘비가 남은 자리 — 그 일꾼이 죽으면 되살려야 한다
+        write_topology(self.tmp, ["worker"])
+        self.daemon(b'{"id":"x","ok":true,"result":{"tombstones":[]}}\n',
+                    b'{"id":"x","ok":true,"result":{"tombstones":["cso","worker-2"],"saved":"' + b"x" * 300000 + b'"}}\n')
+        self.assertEqual(self.closed(), set())
+        self.assertEqual(self.closed(), {"cso"})
+        self.assertEqual(self.asked, ["system.topology"] * 2)
+
+    def test_an_answer_without_the_record_falls_back_to_the_file(self):
+        write_topology(self.tmp, ["worker"])
+        self.daemon(b'{"id":"x","ok":false,"error":{"code":"unknown_method"}}\n', b"")
+        self.assertEqual(self.closed(), {"worker"})
+        self.assertEqual(self.closed(), {"worker"})
+
+    def test_a_record_of_another_shape_is_not_a_closing(self):
+        for raw in ('{"tombstones":{"worker":false}}', '{"tombstones":"worker"}', '["worker"]', '{"tombstones":null}', "{}"):
+            write_topology(self.tmp, None, raw=raw)
+            self.assertEqual(self.closed(), set(), raw)
 
 
 if __name__ == "__main__":

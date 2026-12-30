@@ -2646,22 +2646,47 @@ _NODE_UNCONFIRMED = ("injected_unverified", "seat_in_grace")
 
 
 def _closed_seats():
-    """사용자가 닫아 비워 둘 자리(orchestra 판정 그대로) — 못 물으면 빈 목록 = 전처럼 `cys boot`."""
+    """사용자가 닫아 비워 둘 자리(orchestra 판정 그대로) — 못 물으면 빈 목록 = 전처럼 `cys boot`.
+
+    ★남은 자리가 첫기동 관문에 걸려 있으면 역시 빈 목록이다: 관문을 지난 좌석에 지침을 넣고 표식을 푸는 일은 `cys boot` 만 한다.
+      건너뛰면 그 좌석은 지침 없이 영영 보류로 남는다(codex 1R) — 닫은 창 하나가 다시 열리는 쪽이 덜 나쁘다."""
     try:
         import javis_orchestra as _orch
-        return list(_orch.closed_seats_respected())
+        closed = list(_orch.closed_seats_respected())
+        if closed:
+            verdicts, _roster = _orch.check_verdicts(_cys_status_json() or {})
+            if any(v.get("grade") == BOOT_GATE_PENDING_OUTCOME for r, v in verdicts.items() if r not in closed):
+                return []
+        return closed
     except Exception:
         return []
 
 
 def _boot_around_closed(py, closed, budget_s, env):
+    """`_open_missing_seats` 를 `cys boot` 와 **같은 잠금**(소켓 폴더의 cys-boot.lock) 아래에서 — 다른 부트가 쥐고 있으면 그것과 같은
+    busy 답(75 · 무스폰 · 티켓 보존). 윈도우는 `cys boot` 의 잠금 자리가 파이프 이름이라 파일로 맞출 것이 없어 잠그지 않는다."""
+    lk = None
+    if os.name != "nt" and _lock is not None:
+        import javis_orchestra as _orch
+        lk = _lock.FileLock(os.path.join(os.path.dirname(_orch._boot_fleet_socket_path()), "cys-boot.lock"), owner="bootstrap-closed")
+        if lk.acquire() == _lock.BUSY:
+            return CYS_BOOT_EXIT_BUSY, json.dumps({"roles": [], "summary": {"lock": "busy", "closed_by_user": closed}}) + "\n", ""
+    try:
+        # 자식의 `cys launch-agent` 가 우리가 쥔 잠금을 기다리지 않게(cys boot 가 자식에게 주는 표식과 같다)
+        return _open_missing_seats(py, closed, budget_s, dict(env, CYS_BOOT_LOCK_HELD="1") if lk and lk.status == _lock.ACQUIRED else env)
+    finally:
+        if lk:
+            lk.release()
+
+
+def _open_missing_seats(py, closed, budget_s, env):
     """④ 의 다른 길 — 닫은 자리가 있을 때 모자란 자리만 하나씩 세운다 → `cys boot --json` 과 같은 꼴 (code, stdout, stderr).
 
     `cys boot` 는 묘비를 보지 않고 기본 함대를 모두 열어, CSO 하나가 죽어도 사용자가 닫은 일꾼까지 다시 연다(579)."""
     import javis_orchestra as _orch
     rows, err = [], []
-    verdicts, _roster = _orch.check_verdicts(_cys_status_json() or {})
     deadline = time.monotonic() + budget_s
+    verdicts, _roster = _orch.check_verdicts(_cys_status_json() or {})
     for role, agent, policy in _orch.BOOT_PLAN:
         v = verdicts.get(role)
         if role in closed or v is None:

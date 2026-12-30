@@ -2000,7 +2000,7 @@ class TestSkillDoc(unittest.TestCase):
     마스터가 좌석에 /chrome 을 보내면 설정 창이 떠 배달이 멈출 수 있다(박사님 11-24 보고) — 크롬은 chrome-enable 도구로만."""
 
     TITLE = "## 크롬 — 마스터가 직접 켠다 · 사용자에게 /chrome 을 치게 하지 않는다 · 마스터도 좌석에 /chrome 을 보내지 않는다 — 크롬은 chrome-enable 도구로만"
-    QUOTE = "- 박사님 10-26 원문: 「/chrome 실행, 크롬 껐다켜기 같은 작업을 주인에게 시키지 말라」."
+    RULE = "- 원칙: `/chrome` 실행이나 크롬 껐다 켜기를 사용자에게 시키지 않는다."
 
     def test_computer_control_skill_no_slash_chrome_imperative(self):
         with open(os.path.join(os.path.dirname(BIN), "skills", "computer-control", "SKILL.md"), encoding="utf-8") as f:
@@ -2010,7 +2010,20 @@ class TestSkillDoc(unittest.TestCase):
             self.assertNotIn("/chrome 실행", h, "제목이 「/chrome 실행」 꼴을 담는다: %s" % h)
         self.assertIn(self.TITLE, lines, "크롬 절 새 제목이 글자 그대로가 아니다")
         i = lines.index(self.TITLE)
-        self.assertEqual(lines[i + 1], self.QUOTE, "제목 바로 아래 첫 줄 = 박사님 원문 인용(뜻 보존)")
+        self.assertEqual(lines[i + 1], self.RULE, "제목 바로 아래 첫 줄 = 사용자에게 시키지 않는다는 원칙")
+
+    def test_what_users_receive_names_no_particular_person(self):
+        """사용자가 받는 지침 · 스킬 · 기억 · 틀에는 특정인 호칭을 싣지 않는다(공개 배포 = 공식 표현 · TICKET=cysr1129-pack-1230 · 383)."""
+        pack = os.path.dirname(BIN)
+        bad = []
+        for top in ("directives", "skills", "memory", "templates", "soul.md", "CLAUDE.md.template", "README.md"):
+            root = os.path.join(pack, top)
+            for folder, _dirs, files in (os.walk(root) if os.path.isdir(root) else [(pack, [], [top])]):
+                for name in files:
+                    if name.endswith((".md", ".template")):
+                        with open(os.path.join(folder, name), encoding="utf-8") as f:
+                            bad += ["%s:%d" % (name, n) for n, line in enumerate(f, 1) if "박사님" in line]
+        self.assertEqual(bad, [])
 
 
 # ── 1124 readerr(TICKET=cysr-1124-readerr-1217): 위임 장부·결정 파일이 있는데 읽기 1회 거부 → 아무것도 안 바꿈 ──────

@@ -12821,7 +12821,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
             }
-            let state = param_str(&params, "state").unwrap_or_else(|| "working".into());
+            // TICKET=cysr1130-rust2-1230(Z7) — 요청에 없는 칸은 앞 값을 지킨다: `--context` 만 부른 보고가 상태(확인 표)와 일감 이름을 지우지 않게.
+            //   · 상태를 빼고 새 일감을 적었으면 일을 시작한 것이라 전처럼 working · 순환 표지(quiescing)는 잇지 않는다(전처럼 다음 보고가 푼다).
+            //   · 컨텍스트는 잇지 않는다: 잰 때가 따로 없어, 비운 뒤의 옛 수치가 방금 잰 값으로 읽힌다(순환 판정 재료).
+            let asked_task = param_str(&params, "task").map(|t| t.chars().take(500).collect::<String>());
+            let before = surface.agent_status.lock().unwrap().clone();
+            let state = param_str(&params, "state").unwrap_or_else(|| {
+                before.as_ref().filter(|b| asked_task.is_none() && b.state != "quiescing").map_or_else(|| "working".into(), |b| b.state.clone())
+            });
             // C0(§2.2): "quiescing" = master surface가 clear·복원·cycle-agent 진행 중이라
             // 채널 inbox 주입을 보류해야 하는 상태(자기보고). 채널 배달기가 이 값을 게이트로 읽는다.
             const STATES: [&str; 5] = ["working", "waiting", "blocked", "done", "quiescing"];
@@ -12833,7 +12840,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             let context_pct = param_u64(&params, "context").map(|v| v.min(100) as u8);
-            let task = param_str(&params, "task").map(|t| t.chars().take(500).collect::<String>());
+            let task = match asked_task {
+                Some(t) => Some(t).filter(|t| !t.trim().is_empty()), // 빈 글 = 지우기
+                None => before.and_then(|b| b.task),
+            };
             let role = surface.role.lock().unwrap().clone();
             let status = crate::state::AgentStatus {
                 state: state.clone(),
@@ -28334,6 +28344,30 @@ mod tests {
             .expect("victim status present");
         assert_eq!(st.state, "working", "거부됐는데 victim state가 위조됐다");
         assert_eq!(st.context_pct, Some(85), "거부됐는데 victim context_pct가 위조됐다");
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z7) — 빼고 부른 칸은 앞 값을 지킨다. 앞 판은 `--context` 만 부르면 상태가 working 으로, 일감이 빈칸으로 돌아갔다.
+    #[test]
+    fn status_set_keeps_what_the_report_left_out() {
+        let daemon = claim_daemon();
+        let sid = make_surface(&daemon, Some("worker-1"));
+        let set = |mut p: Value| {
+            p["surface_id"] = json!(sid);
+            let req = Request { id: json!(1), method: "status.set".into(), params: p };
+            let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("expected single reply") };
+            assert_eq!(r["ok"], json!(true), "{r}");
+            let st = daemon.surfaces.lock().unwrap()[&sid].agent_status.lock().unwrap().clone().unwrap();
+            (st.state, st.context_pct, st.task)
+        };
+        let row = |s: &str, c: Option<u8>, t: Option<&str>| (s.to_string(), c, t.map(str::to_string));
+        assert_eq!(set(json!({"context": 5})), row("working", Some(5), None), "첫 보고의 기본은 전과 같다");
+        assert_eq!(set(json!({"state": "waiting", "task": "주보 정리"})), row("waiting", None, Some("주보 정리")));
+        assert_eq!(set(json!({"state": null, "context": 40, "task": null})), row("waiting", Some(40), Some("주보 정리")), "컨텍스트만 부른 보고");
+        assert_eq!(set(json!({"state": "done"})), row("done", None, Some("주보 정리")), "컨텍스트는 잇지 않는다");
+        assert_eq!(set(json!({"task": "다음 일"})), row("working", None, Some("다음 일")), "새 일감 = 일하는 중");
+        assert_eq!(set(json!({"task": ""})), row("working", None, None), "빈 글은 지우기");
+        assert_eq!(set(json!({"state": "quiescing"})).0, "quiescing");
+        assert_eq!(set(json!({"context": 3})).0, "working", "순환 표지를 이어 붙였다");
     }
 
     /// 대조군 ①: 자기 surface 상태 보고는 통과 (cs == sid). 정상 자기보고 경로 박제.

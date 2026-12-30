@@ -131,13 +131,13 @@ enum Command {
     },
     /// T1-1 자기보고: 이 에이전트의 상태·컨텍스트%·작업을 데몬에 신고 (화면 파싱 대체)
     SetStatus {
-        /// working | waiting | blocked | done
-        #[arg(long, default_value = "working")]
-        state: String,
+        /// working | waiting | blocked | done — 빼면 앞 상태 그대로(새 --task 와 함께면 working)
+        #[arg(long)]
+        state: Option<String>,
         /// 컨텍스트 사용률 % (0-100)
         #[arg(long)]
         context: Option<u8>,
-        /// 현재 작업 한 줄
+        /// 현재 작업 한 줄 — 빼면 앞에 적은 것 그대로 · 빈 글이면 지움
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]

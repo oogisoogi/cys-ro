@@ -1811,30 +1811,35 @@ def _hook_cmd_accepts(cmd, script_name, desired):
     return cmd != _hook_old_win_bs_cmd(script_name) and _win_cmd_is_launcher_variant(cmd, script_name)
 
 
+def _statusline_unwrap(cmd):
+    """`CYS_PREV_STATUSLINE=<한 낱말> <줄>` → (감싼 사람 줄, 줄) · 안 감쌌으면 (None, cmd) · 풀 수 없으면 None."""
+    head = "CYS_PREV_STATUSLINE="
+    if not isinstance(cmd, str) or not cmd:
+        return None
+    if not cmd.startswith(head):
+        return None, cmd
+    body = cmd[len(head):]
+    for k in range(len(body)):
+        if body[k] != " ":
+            continue
+        word = body[:k]
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            continue
+        if len(parts) == 1 and shlex.quote(parts[0]) == word:
+            return parts[0], body[k + 1:]
+    return None
+
+
 def _statusline_prev_of_ours(cmd):
     """우리 statusLine 줄이면 감싼 사람 줄(없으면 None) · 우리 줄이 아니면 False(검증 r1 고침 · codex 코드 1R 4-B).
     우리 줄 = `_statusline_cmd_is_ours`(지금 꼴) · 옛 writer 정확 꼴 `sh <…/hooks/cys-statusline.sh>` · 둘 중 하나를
     `CYS_PREV_STATUSLINE=<한 낱말> ` 로 감싼 것."""
-    if not isinstance(cmd, str) or not cmd:
+    wrap = _statusline_unwrap(cmd)
+    if wrap is None:
         return False
-    head = "CYS_PREV_STATUSLINE="
-    wrapped = None
-    core = cmd
-    if cmd.startswith(head):
-        body = cmd[len(head):]
-        for k in range(len(body)):
-            if body[k] != " ":
-                continue
-            word = body[:k]
-            try:
-                parts = shlex.split(word)
-            except ValueError:
-                continue
-            if len(parts) == 1 and shlex.quote(parts[0]) == word:
-                wrapped, core = parts[0], body[k + 1:]
-                break
-        else:
-            return False
+    wrapped, core = wrap
     is_ours = _statusline_cmd_is_ours(core) or _hook_cmd_is_ours(core, "cys-statusline.sh")   # 검증 r4 B: 정확 꼴만
     #   ★1.1.24 윈: 런처 표기만 다른 우리 줄(`bash "…"` ↔ `C:/…/bash.exe "…"`)도 우리 것 — 안 그러면 우리 줄을 사람 줄로 보고 겹겹이 감싼다.
     is_ours = is_ours or _win_cmd_is_launcher_variant(core, "cys-statusline.sh")
@@ -3674,7 +3679,14 @@ class Preflight:
         sl = data.get("statusLine")
         if not isinstance(sl, dict):
             return False
-        return _statusline_cmd_is_ours(sl.get("command", ""))
+        cmd = sl.get("command", "")
+        if _statusline_cmd_is_ours(cmd):
+            return True
+        # 런처 표기만 다른 줄(`bash "…"` ↔ `C:/…/bash.exe "…"` · 데몬과 좌석 셸의 PATH 가 다르다)도 등록된 것이다(205 ②).
+        # 옛 역슬래시 꼴은 빼 둔다 — 등록기가 지금 꼴로 바꿔 끼울 줄이다(_hook_cmd_accepts 와 같은 규칙).
+        wrap = _statusline_unwrap(cmd)
+        return bool(wrap) and wrap[1] != _hook_old_win_bs_cmd("cys-statusline.sh") and \
+            _win_cmd_is_launcher_variant(wrap[1], "cys-statusline.sh")
 
     def _register_statusline(self, settings_path, writer=None):
         """statusLine 등록. 성공=None, 실패=사유 문자열. 기존 statusLine은 CYS_PREV_STATUSLINE로

@@ -5819,6 +5819,9 @@ function recheckNarrow(): void {
 // 격자 재료 — 오른쪽 영역 가로·세로(px) · 칸 최소 폭(40열)·높이(12줄) px. ★render() 는 그리기 전에 창을 모두 떼므로 여기서는 잴 수 없다 —
 //   fitPane 이 맞출 때 기억한 글자 칸(gridCell)을 쓰고, 아직 없으면 글꼴로 잰 폭 · 높이 = 글자 크기 × 1.25 · 창 테두리 근사(첫 그림 1회).
 let gridCell: { cw: number; ch: number; padW: number; padH: number } | null = null;
+// (1.1.30 S1) 칸 여백에는 그 창 폭의 자투리(글자 한 칸 미만)가 섞인다 — 좌석마다 달라서 그대로 쓰면 같은 창 폭도 거쳐 온 길에 따라 접히거나 펴진다.
+//   같은 글자 칸에서 본 가장 작은 여백을 쓴다(값이 한 방향으로만 가서 문턱이 오가지 않는다).
+let narrowPad: { cw: number; padW: number } | null = null;
 function noteGridCell(rt: PaneRuntime): void {
   const sr = (rt.termHost.querySelector(".xterm-screen") as HTMLElement | null)?.getBoundingClientRect();
   const pr = rt.el.getBoundingClientRect();
@@ -5827,6 +5830,8 @@ function noteGridCell(rt: PaneRuntime): void {
   //   다음 그림의 격자가 한 번 2열로 틀어졌다(2786 좌석 3) — 여백이 200px 이상이면 기억하지 않는다(measuredPaneMetrics 와 같은 가드).
   if (pr.width - sr.width >= 200 || pr.height - sr.height >= 200) return;
   gridCell = { cw: sr.width / rt.term.cols, ch: sr.height / rt.term.rows, padW: pr.width - sr.width, padH: pr.height - sr.height };
+  const same = narrowPad !== null && Math.abs(narrowPad.cw - gridCell.cw) < 0.05;
+  narrowPad = { cw: gridCell.cw, padW: same ? Math.min(narrowPad!.padW, gridCell.padW) : gridCell.padW };
 }
 function gridArea(vt: Node | null, fixed: number[]): { w: number; h: number; minW: number; minH: number; cw: number; padW: number } {
   const r = root.getBoundingClientRect();
@@ -5844,7 +5849,7 @@ function gridArea(vt: Node | null, fixed: number[]): { w: number; h: number; min
       c = null;
     }
   }
-  return c ? { w, h: r.height, minW: GRID_MIN_COLS * c.cw + c.padW, minH: GRID_MIN_ROWS * c.ch + c.padH, cw: c.cw, padW: c.padW } : { w, h: r.height, minW: 0, minH: 0, cw: 0, padW: 0 };
+  return c ? { w, h: r.height, minW: GRID_MIN_COLS * c.cw + c.padW, minH: GRID_MIN_ROWS * c.ch + c.padH, cw: c.cw, padW: gridCell && narrowPad ? narrowPad.padW : c.padW } : { w, h: r.height, minW: 0, minH: 0, cw: 0, padW: 0 };
 }
 // 좌석 줄을 누르면 = 그 부서로 전환 + 그 좌석 포커스(조각2 에서 「그 좌석만 넓게」로 확장).
 function pickSeat(ws: Workspace, sid: number): void {

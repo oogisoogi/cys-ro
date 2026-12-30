@@ -152,10 +152,14 @@ export function shownNote(msgs: readonly Msg[], m: Msg): string | undefined {
   if (m.code === DUP && m.step === "held") return dupByUnsure(msgs, m.text, m.id) ? DUP_UNSURE_NOTE : DUP_NOTE;
   return m.note;
 }
+/** (sentmsg-1130) 사람 손을 기다리는 말 — 「확인 못 함」 은 답이 이미 붙었으면 끝난 것으로 친다(단추 0). */
+export function waitsForHand(m: Msg): boolean {
+  return m.hand !== undefined && (m.step === "held" || m.step === "checking" || (m.hand === UNSURE && m.replies.length === 0));
+}
 /** 문턱이 열리면 자동으로 나갈 붙잡은 말. */
 /** (1.1.25 ㉯) 「이 말 보내기」 를 누를 수 있는가 — 눌러야만 나가는 말 + 마스터가 쉬기를 기다리는 말(오래 바쁜 마스터에게 지금 보내고 싶을 때) + 한 번 더 살피는 중인 말(최대 1분). */
 export function canSendNow(m: Msg): boolean {
-  return (m.hand !== undefined && (m.step === "held" || m.step === "checking")) || (m.step === "held" && (m.code === AGED_REST || m.code === AGED_RECHECK));
+  return waitsForHand(m) || (m.step === "held" && (m.code === AGED_REST || m.code === AGED_RECHECK));
 }
 function autoHeld(m: Msg): boolean {
   return m.step === "held" && !needsClick(m);
@@ -1384,7 +1388,7 @@ export class ChatCore {
     if (hits.length !== 1) return; // 같은 id 가 둘 이상이면 고르지 않는다
     const m = hits[0];
     if (!canSendNow(m)) return;
-    const lost = m.step === "checking";
+    const lost = m.step !== "held";
     // 붙잡음은 상한을 건너뛴다(상한 20 교착). 갔는지 모르는 말은 새 말처럼 상한도 본다.
     const text = this.admit(m.text, !lost);
     if (text === null) return;
@@ -1587,7 +1591,7 @@ export class ChatCore {
       const step = stepFromOutcome(r.outcome);
       // ★1.1.16(S3-1): 데몬 요청 번호를 그 말에 붙인다(쓰기 직전 거부 사건과 번호로 짝짓기) · 먼저 온 사건이면 지금 적용한다(아래 patch 뒤).
       const rid = typeof r.result?.request_id === "string" && r.result.request_id.length > 0 ? r.result.request_id : undefined;
-const was = this.s.msgs.find((x) => x.id === id);
+      const was = this.s.msgs.find((x) => x.id === id);
       const out = ({ injected: "written", held: "refused", failed: "failed", queued_hold: "daemon" } as const)[step as string as "injected"] ?? "lost";
       this.tell({ t: "answer", id, n, out, rid });
       // (조각 5 · S1-5) 데몬이 찍은 사람 입력 차례 — 다음 말의 30초 쉼을 「내 보내기」면 걸지 않는 짝짓기 열쇠

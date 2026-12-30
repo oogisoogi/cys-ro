@@ -252,7 +252,7 @@ describe("K-2 10분 상한 좁힘 — 받아들인 뒤 같은 좌석 다른 길 
   });
   it("화면 배선 — 붙잡은 말에 「보내지 않기」(신뢰 클릭만)", () => {
     const CHAT = strip(readFileSync(new URL("./chat/index.ts", import.meta.url), "utf8"));
-    expect(CHAT).toMatch(/if \(m\.step === "held"\) \{\s*const d = el\("button", "cv-retry cv-discard", "보내지 않기"\);/);
+    expect(CHAT).toMatch(/if \(m\.step === "held" \|\| [^\n]*addDiscard\(el\("button", "cv-retry cv-discard", "보내지 않기"\)\);/);
     expect(CHAT).toMatch(/if \(!e\.isTrusted\) return;[^\n]*\n\s*act\.discardHeld\(m\.id\);/);
   });
 });

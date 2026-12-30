@@ -10,7 +10,7 @@ function world() {
   const file: Rec[] = [];
   const row = { surface_id: 5, role: "master", agent_alive: true as boolean | null, exited: false, working: false,
     pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, human_idle_secs: null, question_open: undefined as boolean | undefined };
-  const st = { now: 1_000_000, approval: false, hang: false, gapFails: false, afterStatus: () => {} };
+  const st = { now: 1_000_000, outcome: "written", approval: false, hang: false, gapFails: false, afterStatus: () => {} };
   const deps: Deps = {
     invoke: async (cmd, args) => {
       if (cmd === "org_status") {
@@ -20,7 +20,7 @@ function world() {
         return seen;
       }
       if (cmd === "feed_list") return { items: st.approval ? [{ kind: "approval", status: "pending", surface_id: 5 }] : [] };
-      if (cmd === "chat_send") return { outcome: "written", result: { request_id: "rq" + writes.push(String(args?.text)) } };
+      if (cmd === "chat_send") return { outcome: st.outcome, result: { request_id: "rq" + writes.push(String(args?.text)) } };
       if (cmd === "chat_transcript") {
         const from = Number(args?.afterOffset);
         if (st.gapFails && !args?.fromEnd && from < file.length) throw new Error("읽기 오류");
@@ -171,6 +171,34 @@ describe("㉢ 붙잡힌 사이 첫 말이 읽히면 다시 보내지 않는다",
     }
     expect(w.writes).toEqual(["말"]);
     expect(c.state.msgs.map((m) => m.step)).toEqual(["delivered"]);
+  });
+});
+
+describe("「확인 못 함」 도 사람이 끝낼 수 있다(codex 2R)", () => {
+  it("쓰였는지 모르는 말과 같은 글이 읽힘 — 다시 보내거나 거둘 수 있고, 답이 붙으면 단추가 없다", async () => {
+    for (const act of ["다시", "거둠", "답"]) {
+      const w = world();
+      const c = await w.start();
+      w.st.outcome = "uncertain";
+      await c.send("말");
+      w.file.push(w.rec("user"));
+      await c.readTranscript();
+      expect([act, buttons(c), savedTexts(w.mem)]).toEqual([act, ["말"], ["말"]]);
+      const id = c.state.msgs[0].id;
+      w.st.outcome = "written";
+      if (act === "답") {
+        w.file.push({ ...w.rec("assistant", "네, 했어요"), uuid: "a1", parent: "u0" });
+        await c.readTranscript();
+        expect([buttons(c), c.state.msgs[0].replies.length]).toEqual([[], 1]);
+      } else if (act === "거둠") {
+        c.discardHeld(id);
+        expect([c.state.msgs, savedTexts(w.mem)]).toEqual([[], []]);
+      } else {
+        await c.poll();
+        await c.confirmHeld(id);
+        expect([w.writes, c.state.msgs.map((m) => [m.id, m.step])]).toEqual([["말", "말"], [[id, "injected"]]]);
+      }
+    }
   });
 });
 

@@ -4,7 +4,7 @@
 // 최소 계약 4칸 = [data-min=confirms|lastSendStep|masterHealth|errors] · 화면 바꾸기는 공통 자리(#view-switch).
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
-import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
+import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, waitsForHand, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
 import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, TWICE_NOTE, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
@@ -382,7 +382,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
         li.append(b);
       }
       // (sentmsg-1130) 사람 손을 기다리는 말은 저장에 남으므로 거둘 길도 늘 있다(못 보낸 말 포함).
-      if (m.step === "held" || (m.hand !== undefined && (m.step === "checking" || m.step === "failed"))) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));
+      if (m.step === "held" || waitsForHand(m) || (m.hand !== undefined && m.step === "failed")) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));
       return li;
     };
     // (조각 3) 기계 문안(깨움 말·1회 안내) = 사람 말이 아니므로 말풍선이 아니라 한 줄 표지(§5-2 auto · 단계는 큐 사건으로만).

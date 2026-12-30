@@ -945,10 +945,11 @@ mod tests {
             pending_notification: Some(Pending { result_id: "r".into(), shown_count: 1 }),
             last_notified_result_id: Some("q".into()),
             rollback_failed_last_shown_at: Some(5),
+            last_hold_seq: Some(7),
         };
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
-            json!({"pending_notification": {"result_id": "r", "shown_count": 1}, "last_notified_result_id": "q", "rollback_failed_last_shown_at": 5})
+            json!({"pending_notification": {"result_id": "r", "shown_count": 1}, "last_notified_result_id": "q", "rollback_failed_last_shown_at": 5, "last_hold_seq": 7})
         );
     }
 }

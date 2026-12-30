@@ -860,7 +860,10 @@ mod tests {
         assert_eq!(plan_with_hold(&win, &close(&ack, "r9"), 0, 8), Plan::Nothing, "닫은 뒤 또 말했다");
         // 다른 판(10)을 다른 까닭으로 되돌렸으면 9 의 까닭을 붙이지 않는다.
         win["last_result"] = json!({"result_id": "r10", "kind": "rollback_ok", "release_seq": 10});
-        assert!(matches!(plan_with_hold(&win, &close(&ack, "r9"), 0, 8), Plan::Show { toast, .. } if toast.body == TEXT_ROLLBACK_OK), "딴 판의 까닭을 붙였다");
+        for seen in [close(&ack, "r9"), Ack::default()] {
+            let Plan::Show { ack, toast } = plan_with_hold(&win, &seen, 0, 8) else { panic!("되돌림 알림이 없다") };
+            assert_eq!((toast.body.as_str(), ack.last_hold_seq), (TEXT_ROLLBACK_OK, seen.last_hold_seq), "딴 판의 까닭을 붙였다");
+        }
     }
 
     /// 문구 표 — 위협·공포 낱말 0 · 한 문장(줄바꿈 0) · 설계 §3-12 표와 글자 그대로.

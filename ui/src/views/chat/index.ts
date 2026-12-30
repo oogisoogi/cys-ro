@@ -380,6 +380,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
           void act.retry(m.id);
         });
         li.append(b);
+        if (m.risk) li.append(el("span", "cv-twice", TWICE_NOTE));
       }
       // (sentmsg-1130) 사람 손을 기다리는 말은 저장에 남으므로 거둘 길도 늘 있다(못 보낸 말 포함).
       if (m.step === "held" || waitsForHand(m) || (m.hand !== undefined && m.step === "failed")) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));

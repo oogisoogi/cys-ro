@@ -59,7 +59,7 @@ function world(o: { quota?: number } = {}) {
 const OVER = SLOW_MS / 3_000 + 5; // 120초를 넘기는 조회 수
 
 /** 말풍선마다 「이름 | 안내들 | 단추들」 — chat/index.ts 를 가짜 문서에 실제로 그린 결과. */
-function shown(c: ChatCore): { name: string; notes: string; buttons: string[] }[] {
+function shown(c: ChatCore): { name: string; notes: string; buttons: string[]; twice: boolean }[] {
   class El {
     className = ""; hidden = false; value = ""; scrollTop = 0; scrollHeight = 0; clientHeight = 0;
     dataset: Record<string, string> = {}; style: Record<string, unknown> = { setProperty() {} }; kids: (El | string)[] = []; own = "";
@@ -89,12 +89,12 @@ function shown(c: ChatCore): { name: string; notes: string; buttons: string[] }[
     const host = new El("div");
     chatView.mount(host as never, { act: c, subscribe: (f: (s: unknown) => void) => f(c.state), timers: { every: () => {} } } as never);
     const of = (e: El, cls: string) => e.all().filter((x) => x.className.split(" ").includes(cls)).map((x) => x.textContent);
-    return host.all().filter((x) => x.className.split(" ").includes("cv-me")).map((li) => ({ name: of(li, "cv-step").join(), notes: of(li, "cv-note").join(" / "), buttons: li.all().filter((x) => x.className.split(" ").includes("cv-retry")).map((x) => x.textContent) }));
+    return host.all().filter((x) => x.className.split(" ").includes("cv-me")).map((li) => ({ name: of(li, "cv-step").join(), notes: of(li, "cv-note").join(" / "), buttons: li.all().filter((x) => x.className.split(" ").includes("cv-retry")).map((x) => x.textContent), twice: of(li, "cv-twice").length > 0 }));
   } finally {
     Object.assign(g, was);
   }
 }
-const NO_RECORD = "대화 기록을 찾지 못해 여기에는 답이 안 보여요";
+const NO_RECORD = "대화 기록을 찾지 못해";
 
 describe("G1 대화 기록을 못 읽는 마스터 좌석", () => {
   it("「썼다」 는 말은 1.1.29 의 안내 그대로 — 다시 보내기를 권하지 않고, 저장에 쌓이지 않는다", async () => {
@@ -145,6 +145,7 @@ describe("G1 대화 기록을 못 읽는 마스터 좌석", () => {
       await w.polls(x, 3);
       const [b] = shown(x);
       expect(b.notes).toContain(NO_RECORD);
+      expect(b.notes).toContain("답이 왔어도 여기에는 안 보일 수 있어요");
       expect(b.notes).toContain("작업 화면에서 이 말을 찾아보시고");
       expect(b.notes).not.toContain("답이 없을 때만");
       expect(b.buttons).toEqual(["작업 화면에서 보기", "다시 보내기", "보내지 않기"]);
@@ -233,6 +234,35 @@ describe("S7 저장소에 들어가지 않는 글", () => {
     await w.polls(c, 3, HELD_REFUSED_BACKOFF_MS);
     expect([w.writes, c.state.msgs[0].code]).toEqual([["뒤"], "newer"]);
   });
+  it("옮기기는 됐는데 옛 열쇠를 못 지움 — 지워질 때까지 그 말은 안 나간다", async () => {
+    const w = world();
+    w.mem.set("cys-chat-hold", JSON.stringify({ v: 1, items: [{ id: "x", text: "옛 말", at: 1 }] }));
+    w.st.noRemove = true;
+    const c = await w.start();
+    await c.confirmHeld(c.state.msgs[0].id);
+    await w.polls(c, 2, HELD_REFUSED_BACKOFF_MS);
+    expect([w.writes, savedTexts(w.mem, "noted")]).toEqual([[], ["옛 말"]]);
+    c.discardHeld(c.state.msgs[0].id); // 옛 열쇠에 남으므로 거뒀다고 하지 않는다
+    expect([c.state.msgs.length, c.state.notice?.includes("거두지 못했어요")]).toEqual([1, true]);
+    for (let i = 0; i < 2; i++) expect((await w.start()).state.msgs.map((m) => m.text)).toEqual(["옛 말"]); // 켤 때마다 늘어나지 않는다
+    w.st.noRemove = false;
+    await w.polls(c, 2, HELD_REFUSED_BACKOFF_MS);
+    expect([w.writes, savedTexts(w.mem, "put"), w.mem.has("cys-chat-hold")]).toEqual([["옛 말"], ["옛 말"], false]);
+  });
+  it("이미 누른 말이 저장소를 기다리는 사이 뒤 말이 나가면, 저장소가 살아나도 저절로 뒤따르지 않는다(codex 1R)", async () => {
+    const w = world();
+    w.mem.set("cys-chat-hold", JSON.stringify({ v: 1, items: [{ id: "x", text: "앞", at: 1 }] }));
+    const c = await w.start();
+    w.st.storeDead = true;
+    await c.confirmHeld(c.state.msgs[0].id);
+    expect([w.writes, c.state.msgs[0].code]).toEqual([[], "store_failed"]);
+    await c.send("뒤");
+    w.st.storeDead = false;
+    await w.polls(c, 3, HELD_REFUSED_BACKOFF_MS);
+    expect(w.writes).toEqual(["뒤"]);
+    await c.confirmHeld(c.state.msgs.find((m) => m.text === "앞")!.id);
+    expect(w.writes).toEqual(["뒤", "앞"]);
+  });
   for (const stuck of [false, true]) it(`옛 판의 말을 새 열쇠로 못 옮겼으면, 그 말은 옛 열쇠에서 빠진 뒤에만 나간다${stuck ? "(지울 수 없으면 안 나감)" : ""}`, async () => {
     const w = world({ quota: 10 });
     w.st.noRemove = stuck;
@@ -240,6 +270,7 @@ describe("S7 저장소에 들어가지 않는 글", () => {
     const c = await w.start();
     expect(w.mem.has("cys-chat-hold")).toBe(true);
     await c.confirmHeld(c.state.msgs[0].id);
+    await w.polls(c, 3, HELD_REFUSED_BACKOFF_MS); // 저절로 다시 해 볼 때도 같다(codex 1R)
     expect([w.writes, w.mem.has("cys-chat-hold")]).toEqual(stuck ? [[], true] : [["옛 말"], false]);
     expect((await w.start()).state.msgs.map((m) => m.text)).toEqual(stuck ? ["옛 말"] : []);
   });
@@ -262,6 +293,45 @@ describe("S1 「다시 보내기」 를 누른 직후 읽힘", () => {
     expect([c.state.msgs.map((m) => m.step), w.writes, savedTexts(w.mem)]).toEqual([["delivered"], ["말"], []]);
     await c.send("말"); // 유령 줄이 같은 글을 막지 않는다
     expect(w.writes).toEqual(["말", "말"]);
+  });
+});
+
+describe("한 번 갔을 수 있는 말에 「안 보냈다」 고 하지 않는다", () => {
+  /** 갔는지 모르는 말에 「다시 보내기」 를 눌렀는데 그 순간 뜬 창이 막음 */
+  const blocked = async () => {
+    const w = world();
+    const c = await w.start();
+    await c.send("말");
+    await w.polls(c, OVER);
+    w.st.approval = true;
+    await c.confirmHeld(c.state.msgs[0].id);
+    expect([w.writes, c.state.msgs[0].step]).toEqual([["말"], "held"]);
+    return { w, c };
+  };
+  const honest = (c: ChatCore) => expect(shown(c).map((b) => [b.name, b.notes.includes("이미 받았을 수도"), /아직 (안 보|보내지 않)/.test(b.notes), b.buttons])).toEqual([["전해지지 않았을 수 있어요", true, false, ["다시 보내기", "보내지 않기"]]]);
+  it("막힌 채 껐다 켬 · 막힌 채 10분 — 「전해지지 않았을 수 있어요」 그대로 · 읽히면 「전달됨」", async () => {
+    const { w, c } = await blocked();
+    const again = await w.start();
+    honest(again);
+    w.st.approval = false;
+    w.rec("user", "말");
+    await w.polls(again, 1);
+    expect([again.state.msgs.map((m) => m.step), savedTexts(w.mem), w.writes]).toEqual([["delivered"], [], ["말"]]);
+    w.st.now += 700_000;
+    const old = await blocked();
+    old.w.st.now += 700_000;
+    await old.w.polls(old.c, 1);
+    honest(old.c);
+    expect(c.state.msgs).toHaveLength(1);
+  });
+  it("다시 보냈는데 확정 실패 — 단추 옆에 「이미 받았다면 두 번 가요」 가 있다", async () => {
+    const w = world();
+    const c = await w.start();
+    await c.send("말");
+    await w.polls(c, OVER);
+    w.st.outcome = "failed";
+    await c.confirmHeld(c.state.msgs[0].id);
+    expect(shown(c).map((b) => [b.name, b.buttons, b.twice])).toEqual([["못 보냄", ["다시 보내기", "보내지 않기"], true]]);
   });
 });
 

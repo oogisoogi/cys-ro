@@ -116,7 +116,7 @@ const REFUSED_NOTE = "마스터 창에 확인할 것이 떠 있어서 쓰지 않
 const RESTORED_NOTE = "앱을 다시 켜기 전에 아직 보내지 않은 말이에요 — 보내려면 「이 말 보내기」를 눌러 주세요.";
 const SEEKING_NOTE = "앱을 다시 켜기 전에 보낸 말이에요 — 마스터가 받았는지 기록에서 찾고 있어요.";
 /** 두 번 갈 수 있는 말은 마스터가 쉬고 기록을 다 본 때에만 다시 보낸다. */
-export const NOT_FREE_NOTICE = "마스터가 일하고 있거나 확인할 것이 떠 있어서 지금은 다시 보내지 않았어요 — 마스터가 쉬면 다시 눌러 주세요.";
+export const NOT_FREE_NOTICE = "마스터가 일하고 있거나 확인할 것이 떠 있어서 지금은 다시 보내지 않았어요 — 이 말로 일하는 중일 수도 있으니, 마스터가 쉰 뒤에도 받은 흔적이 없으면 다시 눌러 주세요.";
 const LOOK_FAILED_NOTE = "마스터의 기록을 끝까지 읽지 못해 두 번 가지 않게 쓰지 않았어요 — 잠시 뒤 다시 눌러 주세요.";
 const UNSURE_AGAIN_NOTE = "마스터 기록에 같은 글이 있어요 — 이미 받았을 거예요. 답이 없을 때만 「다시 보내기」를 눌러 주세요(필요 없으면 「보내지 않기」).";
 const STORE_FAILED = "store_failed";
@@ -787,8 +787,9 @@ export class ChatCore {
   private blind = false;
   /** 저장소에 들어 있는 말(id). 여기 없는 말은 앱을 끄면 사라지지만, 다시 켤 때 「아직 안 보낸 말」 로 나오지도 않는다. */
   private stored = new Set<string>();
-  /** 새 열쇠로 옮긴 것이 확인되기 전까지 남겨 둔 옛 열쇠. */
+  /** 새 열쇠로 옮긴 것이 확인되기 전까지 남겨 둔 옛 열쇠와, 거기 「아직 안 보낸 말」 로 적혀 있는 말(id). */
   private oldKeys: string[] = [];
+  private oldIds: ReadonlySet<string> = new Set();
 
   private boxRec(id: string): OutRec | undefined {
     return this.box.recs.find((r) => r.id === id);
@@ -819,9 +820,12 @@ export class ChatCore {
     const old = fromOld(get(HOLD_KEY), get(QUEUED_KEY)); // 옛 판의 말(되돌아갔다 온 때 포함)은 뒤에 잇는다
     if (old.recs.length) {
       const base = this.box.last;
-      const recs = old.recs.map((r) => ({ ...r, no: r.no + base, id: `r${r.no + base}` }));
+      const has = (r: OutRec) => this.box.recs.find((x) => x.text === r.text && x.at === r.at); // 지난번에 옮겼는데 옛 열쇠를 못 지웠다 — 같은 말을 두 줄로 만들지 않는다
+      const again = old.recs.flatMap((r) => has(r)?.id ?? []);
+      const recs = old.recs.filter((r) => !has(r)).map((r) => ({ ...r, no: r.no + base, id: `r${r.no + base}` }));
       this.box = { ...this.box, last: base + old.last, recs: [...this.box.recs, ...recs] };
       this.oldKeys = [HOLD_KEY, QUEUED_KEY].filter((x) => !unread.has(x));
+      this.oldIds = new Set([...again, ...recs.map((r) => r.id)]);
     }
     this.stored = new Set(this.box.recs.map((r) => r.id)); // 옛 열쇠에 있는 말도 저장소에 있는 말이다
     if (old.recs.length) this.saveBox();
@@ -854,6 +858,8 @@ export class ChatCore {
         return true; // 못 지우면 다음에 한 번 더 옮긴다 — 어느 쪽이든 눌러야 나간다
       }
     });
+    if (this.oldKeys.length === 0) this.oldIds = new Set();
+    for (const id of this.oldIds) this.stored.add(id);
     return true;
   }
 
@@ -871,7 +877,11 @@ export class ChatCore {
 
   /** 「보내는 중」 을 저장하지 못한 말을 써도 되는가 — 저장소에 「아직 안 보낸 말」 로 남아 있지 않을 때만(남으면 다시 켤 때 이미 간 말을 또 보내라고 권한다). 남아 있으면 먼저 뺀다. */
   private forget(id: string): boolean {
-    return !this.stored.has(id) || (this.saveBox(id) && this.oldKeys.length === 0);
+    return !this.stored.has(id) || (this.saveBox(id) && !this.stored.has(id));
+  }
+
+  private holdStore(id: string): void {
+    this.patchMsg(id, { step: "held", sentAt: null, code: STORE_FAILED, note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
   }
 
   /** 상자의 자리와 손을 화면의 말에 옮겨 적는다. 상자에 없는 말(읽힘 · 못 받음)은 세션 기록이 정한 단계 그대로. */
@@ -893,9 +903,10 @@ export class ChatCore {
       if (why === "failed") return { ...p, step: "failed", note: m.step === "failed" ? m.note : "보내지 못했어요." };
       if (why === "dropped") return { ...p, step: "checking", code: QUEUE_REMOVED, note: QUEUE_REMOVED_NOTE };
       if (!(m.step === "sending" && m.sentAt === null)) Object.assign(p, { step: "held", sentAt: null }); // 쓰기 직전 확인 중 = 「보내는 중」 그대로
+      if (why === "gap") return { ...p, code: QUEUE_LOST, note: LOOK_FAILED_NOTE };
+      if (why !== undefined && p.risk) return { ...p, step: "checking", code: QUEUE_LOST, note: this.lostNote(why) }; // 앞 시도가 갔을 수 있는 말에 「아직 안 보냈다」 고 하지 않는다
       if (why === "restarted") return { ...p, code: RESTORED, note: RESTORED_NOTE };
       if (why === NEWER) return { ...p, code: NEWER, note: NEWER_NOTE };
-      if (why === "gap") return { ...p, code: QUEUE_LOST, note: LOOK_FAILED_NOTE };
       if (s.hand === "none" && s.wait) return { ...p, code: ORDER_WAIT, note: ORDER_WAIT_NOTE };
       if (why !== undefined) return { ...p, code: why };
       if (!BOX_CODES.has(m.code)) return p;
@@ -906,13 +917,18 @@ export class ChatCore {
     const refusedAtEnter = m.step === "checking" && m.code === "refused_at_write";
     if (r.seen === "read") {
       if (!r.old && keep("delivered", "replying", "replied")) return p; // 답이 붙은 채 「확인 못 함」
-      return r.place === "writing" ? { ...p, step: "sending" } : { ...p, step: "checking", code: UNSURE, note: UNSURE_AGAIN_NOTE, unsure: true }; // 다시 켠 뒤에는 거둘 길을 준다
+      return r.place === "writing" ? { ...p, step: "sending" } : { ...p, step: "checking", code: UNSURE, note: this.recordMissing ? QUEUE_NORECORD_NOTE : UNSURE_AGAIN_NOTE, unsure: true }; // 다시 켠 뒤에는 거둘 길을 준다
     }
     if (r.place === "writing") return refusedAtEnter || keep("accepted") || r.seen === "dropped" ? p : { ...p, step: "sending" };
     if (r.place === "put") return t?.result === "daemon" ? { ...p, step: "queued_hold" } : refusedAtEnter || keep("slow") ? p : { ...p, step: "injected", ...(BOX_CODES.has(m.code) ? { code: undefined, note: undefined } : {}) };
     if (r.place === "queued" || (why === undefined && r.q)) return keep("slow") ? p : { ...p, step: "accepted", code: undefined, note: p.unsure ? UNSURE_NOTE : ACCEPTED_NOTE };
-    if (why !== undefined) return { ...p, step: "checking", code: QUEUE_LOST, note: why === "norecord" || this.recordMissing ? QUEUE_NORECORD_NOTE : why === "gap" ? QUEUE_GAP_NOTE : QUEUE_LOST_NOTE };
+    if (why !== undefined) return { ...p, step: "checking", code: QUEUE_LOST, note: this.lostNote(why) };
     return keep("slow") ? p : { ...p, step: "checking", ...(BOX_CODES.has(m.code) && m.code !== "no_answer_yet" ? { code: undefined, note: SEEKING_NOTE } : m.note === undefined && r.old ? { note: SEEKING_NOTE } : {}) };
+  }
+
+  /** 갔는지 모르는 말의 안내 — 여기서 답을 볼 수 없으면 「답이 없을 때만」 이라고 하지 않는다. */
+  private lostNote(why: string): string {
+    return why === "norecord" || this.recordMissing ? QUEUE_NORECORD_NOTE : why === "gap" ? QUEUE_GAP_NOTE : QUEUE_LOST_NOTE;
   }
 
   /** 기록 짝짓기가 바꾼 것 → 상자에 일어난 일. */
@@ -1408,7 +1424,8 @@ export class ChatCore {
     const was = this.box;
     if (!this.tell({ t: "discard", id })) return;
     // (TICKET=cysr-1121-ui K R1) 저장소에서 지운 것이 확인돼야 화면에서도 지운다 — 못 쓰면 말을 그대로 두고 알림(다시 켤 때 되살아나던 길).
-    if (!this.saveBox() && this.stored.has(id)) {
+    this.saveBox();
+    if (this.stored.has(id)) {
       this.box = was;
       this.set({ notice: DISCARD_FAILED_NOTE });
       return;
@@ -1592,6 +1609,10 @@ export class ChatCore {
         return;
       }
       if (!this.onChatScreen()) return void this.patchMsg(id, { step: "held", sentAt: null, code: "work_view", note: WORK_VIEW_NOTE });
+      if (this.oldIds.has(id) && !this.forget(id)) return this.holdStore(id); // 옛 열쇠에 「아직 안 보낸 말」 로 남아 있다
+      // 저장소를 기다리는 앞 말을 앞지른다 — 이미 누른 말이라도 저절로 뒤따르지 않게 다시 묻는다.
+      const no = this.boxRec(id)?.no ?? 0;
+      this.tell(...this.s.msgs.filter((x) => x.code === STORE_FAILED && (this.boxRec(x.id)?.no ?? no) < no).map((x): OutEvent => ({ t: "ask", id: x.id, why: NEWER })));
       const sentAt = this.d.now();
       const past = this.nextHeld(m)?.id === id; // 쉬기를 기다리는 10분 넘은 앞 말은 건너뛴다
       if (!this.tell({ t: "write", id, at: sentAt, seat: m.surface_id, sid: this.offset === null ? null : this.sessionId, from: this.offset, sent: outText, looked, past })) {
@@ -1604,8 +1625,7 @@ export class ChatCore {
       if (!this.patchMsg(id, { step: "sending", sentAt, seat: m.surface_id, code: undefined, note: undefined, notBefore: undefined, sentText: outText }))
         if (!this.forget(id)) {
           this.tell({ t: "abort", id });
-          this.patchMsg(id, { step: "held", sentAt: null, code: STORE_FAILED, note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
-          return;
+          return this.holdStore(id);
         }
       // ★쓰기 바로 앞에서 관측 나이를 다시 잰다(codex 3R blocking) — 영속·그리기가 늦어 마지막 입력줄 관측이 낡았으면 쓰지 않는다.
       if (this.d.now() - fresh.obsAt > this.obsLimit()) {

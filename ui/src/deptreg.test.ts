@@ -25,5 +25,6 @@ describe("readDeptRegistry", () => {
   });
   test("안내 문구에 이유가 실린다", () => {
     expect(deptRegistryUnreadableNote("X")).toContain("(X)");
+    expect(/데몬|노드|교대|점검|파일을 확인/.test(deptRegistryUnreadableNote("X"))).toBe(false);
   });
 });

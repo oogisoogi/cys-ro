@@ -156,3 +156,7 @@ export const RESTART_DEPT_WINDOWS_MISSING = "다시 시작은 됐지만 일부 �
 export function restartDeptsFailedLine(depts: readonly string[]): string {
   return `본부는 다시 시작됐지만 이 부서는 다시 시작하지 못했어요: ${depts.join(", ")}. 마스터에게 「${depts.join(", ")} 부서를 다시 켜 줘」라고 적어 주세요.`;
 }
+/** 부서 목록을 못 읽어 부서를 건드리지 않았을 때(다시 시작 알림에 이어 붙거나 낱장) — reason = 까닭 원문. */
+export function deptRegistryUnreadableNote(reason: string): string {
+  return `부서 목록을 읽지 못해 부서는 그대로 두었어요. 마스터에게 「부서 목록이 왜 안 읽히는지 봐 줘」라고 적어 주세요 (${reason}).`;
+}

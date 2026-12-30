@@ -175,20 +175,20 @@ class T4_T8_Fixed(unittest.TestCase):
         self.assertNotIn("opaque", json.dumps(o, ensure_ascii=False))
 
     def test_1129_mail_address_as_the_user(self):
-        for x, keep in (("smtp://me@example.org:Zq7pw9Xk@smtp.example.org:587", "smtp://me@example.org:"),
-                        ("보냄 smtps://no-reply@mail.example.co.kr:Zq7pw9Xk@relay:465 끝", "@relay:465 끝"),
-                        ("mongodb+srv://me@example.org:Zq7pw9Xk@db.example.net/app", "@db.example.net/app")):
+        for x, keep in (("smtp://me@example.com:Zq7pw9Xk@smtp.example.com:587", "smtp://me@example.com:"),
+                        ("보냄 smtps://no-reply@mail.example.com:Zq7pw9Xk@relay:465 끝", "@relay:465 끝"),
+                        ("mongodb+srv://me@example.com:Zq7pw9Xk@db.example.com/app", "@db.example.com/app")):
             self.assertMasked(x, "Zq7pw9Xk", keep)
         for x in ("ssh://ops@bastion.example.com:2222 admin@example.com", "ssh://ops@bastion.example.com:2222,admin@example.com",
-                  "ssh://ops@bastion.example.com:2222으로접속후admin@example.com에게보고", "smtp://me@example.org:587",
-                  "smtp://me@example.org:${PW}@relay", "smtp://me@example.org:<비밀번호>@relay"):
+                  "ssh://ops@bastion.example.com:2222으로접속후admin@example.com에게보고", "smtp://me@example.com:587",
+                  "smtp://me@example.com:${PW}@relay", "smtp://me@example.com:<비밀번호>@relay"):
             self.assertSame(x)
 
     def test_1129_password_folded_over_a_line(self):
         for nl in ("\n", "\r\n", "\n    "):
             self.assertMasked("postgres://u:pas9Zq" + nl + "sword7Xk@host/db 끝", "sword7Xk", "@host/db 끝")
             self.assertNotIn("pas9Zq", S.scrub("postgres://u:pas9Zq" + nl + "sword7Xk@host/db")[0])
-        self.assertMasked("smtp://me@example.org:pas9Zq\nsword7Xk@relay", "sword7Xk", "@relay")
+        self.assertMasked("smtp://me@example.com:pas9Zq\nsword7Xk@relay", "sword7Xk", "@relay")
         for x in ("redis://cache:6379\nadmin@example.com", "redis://cache:6379\r\n  admin@example.com",
                   "ssh://bastion:22\nssh://ops@bastion2:22", "redis://h:${PORT}\nops@example.com", "redis://h:<포트>\nops@example.com",
                   "ssh://bastion:\nadmin@example.com", "postgres://u:name\n\nops@example.com", "postgres://u:name\nto ops@example.com"):

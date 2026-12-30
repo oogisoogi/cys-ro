@@ -240,7 +240,8 @@ def _ask_daemon(method, socket=None, limit=65536):
         deadline = time.monotonic() + 2.0
         sock.settimeout(2.0)
         sock.connect(socket or _boot_fleet_socket_path())
-        sock.sendall(json.dumps({"id": "orchestra", "method": method, "params": {}}).encode("utf-8") + b"\n")
+        ask = {"id": "orchestra-" + method.split(".")[-1].replace("_", "-"), "method": method, "params": {}}
+        sock.sendall(json.dumps(ask, separators=(",", ":")).encode("utf-8") + b"\n")
         data = bytearray()
         while b"\n" not in data and len(data) < limit:
             sock.settimeout(max(0.01, deadline - time.monotonic()))

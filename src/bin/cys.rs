@@ -3273,7 +3273,7 @@ enum ChannelAction {
         #[arg(long)]
         peer: Option<String>,
         /// 메시지 본문(kind=message일 때). interaction은 생략 가능.
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         ts: Option<f64>,
@@ -3304,7 +3304,7 @@ enum ChannelAction {
         target: String,
         #[arg(long, default_value = "message")]
         kind: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         body: String,
         #[arg(long = "reply-to")]
         reply_to: Option<String>,
@@ -3354,7 +3354,7 @@ enum SkillAction {
     New {
         /// kebab-case skill name
         name: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         description: String,
         /// 팩 디렉터리(vendor 영역)에 생성 — 개발 기계에서 upstream 승격 예정인 스킬 전용
         #[arg(long)]
@@ -3369,7 +3369,7 @@ enum SkillAction {
         /// 카탈로그의 skill name
         name: String,
         /// task-prompt 티켓 본문(javis_orchestra가 생성). 빈 값이면 거부(무계약 차단)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         ticket: String,
         /// 실행 워커 에이전트(agents.json 키)
         #[arg(long, default_value = "claude")]
@@ -3404,7 +3404,7 @@ enum PersonaAction {
         role: String,
         #[arg(long)]
         param: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         persona: Option<String>,
     },
     /// 오버라이드 파일 삭제 → 정식 기본 복귀
@@ -3439,7 +3439,7 @@ enum ScheduleAction {
         #[arg(long)]
         days: Option<String>,
         /// Push this text to a role's stdin at the scheduled time
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         text: Option<String>,
         /// Target role for --text (e.g. master)
         #[arg(long)]
@@ -3466,15 +3466,24 @@ enum ScheduleAction {
     RunNow { id: String },
 }
 
+/// 자유 글 깃발의 값(TICKET=cysr1130-rust2-1230 · Z11) — 「- 지울 파일 3개」 처럼 `-` 로 시작하는 글도 글로 받는다. 전에는 문법 오류(종료 2)였고, `feed push --wait` 에서는
+/// 그 번호가 「거부」 와 같아 카드도 안 뜬 채 거부로 읽혔다. 띄어쓰기 없는 `--wait` 는 값을 빠뜨린 것이라 전처럼 오류다(글로 받으면 기다리지 않고 0 = 「허락」 으로 끝난다).
+fn free_text(raw: &str) -> Result<String, String> {
+    if raw.len() > 1 && raw.starts_with('-') && !raw.contains(char::is_whitespace) {
+        return Err("깃발로 보입니다 — 앞 깃발의 글이 빠졌는지 보세요(글이면 띄어쓰기를 넣으세요)".into());
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Subcommand)]
 enum FeedAction {
     /// Push an item. --wait blocks until a decision arrives (exit 0=allow, 2=deny, 3=timeout)
     Push {
         #[arg(long, default_value = "permission")]
         kind: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         title: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true, value_parser = free_text)]
         body: String,
         #[arg(long)]
         surface: Option<String>,
@@ -3498,7 +3507,7 @@ enum FeedAction {
         request_id: String,
         decision: String,
         /// 결재 사유(W3.3 감사 기록용). 한글·공백은 셸에서 단일 인용으로 감싼다.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         reason: Option<String>,
         /// ★0.14.42 팀 만들기 제안의 `allow` 전용 — 오너 승인 발화로 발급된 1회용 생성 토큰.
         /// 데몬이 검증한다(생성 성공 기록 뒤에만 유효 · 좌석·제안·본문 결박). 없으면 종전과 같다.
@@ -46361,6 +46370,27 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert!(src[at..].lines().take(3).any(|l| l.contains("seat_cwd_arg(cwd,")), "{arm}: 폴더를 풀지 않는다");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z11) — `-` 로 시작하는 글은 글이다. 앞 판은 모두 문법 오류(종료 2)였다. 값을 빠뜨린 깃발은 전처럼 오류다.
+    #[test]
+    fn a_text_that_starts_with_a_dash_is_text() {
+        let list = "- 지울 파일 3개\n- 옮길 파일 1개";
+        for argv in [
+            vec!["cys", "feed", "push", "--title", list, "--body", list, "--wait"],
+            vec!["cys", "feed", "reply", "r-1", "deny", "--reason", list],
+            vec!["cys", "schedule", "add", "--id", "a", "--every", "5", "--to", "master", "--text", list],
+            vec!["cys", "persona", "set", "--persona", list],
+            vec!["cys", "skill", "new", "a", "--description", list],
+            vec!["cys", "skill", "run", "a", "--ticket", list],
+        ] {
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{argv:?}: {}", Cli::try_parse_from(&argv).err().map(|e| e.to_string()).unwrap_or_default());
+        }
+        let Command::Feed { action: FeedAction::Push { body, wait, .. } } = Cli::parse_from(["cys", "feed", "push", "--title", "t", "--body", list, "--wait"]).command else { panic!("feed push") };
+        assert_eq!((body.as_str(), wait), (list, true));
+        for argv in [vec!["cys", "feed", "push", "--title", "t", "--body", "--wait"], vec!["cys", "feed", "push", "--title", "--wait"], vec!["cys", "persona", "set", "--persona", "--param"]] {
+            assert!(Cli::try_parse_from(&argv).is_err(), "깃발을 글로 삼켰다: {argv:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""1.1.29 팩의 작은 고침 묶음 (TICKET=cysr1129-pack-1230) — 자막 · 백업 열쇠."""
+"""1.1.29 팩의 작은 고침 묶음 (TICKET=cysr1129-pack-1230) — 자막 · 백업 열쇠 · 하네스의 빈 집."""
 import json
 import os
 import shutil
@@ -75,6 +75,30 @@ class BackupKey(Tmp):
         r, files = self.backup()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(json.loads(r.stdout)["encrypted"])
+
+
+class HarnessHome(Tmp):
+    """하네스를 불러오기만 한 프로세스가 빈 임시 홈을 남기지 않는다. 무엇이 든 집과 사람이 정한 집은 그대로다(장부 99)."""
+
+    def left(self, code="", **env):
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "PHOENIX_"))}
+        base.update(HOME=os.path.join(self.tmp, "h"), TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp, CYS_NO_AUTOSTART="1", **env)
+        subprocess.run([sys.executable, "-c", "import javis_phoenix_harness as h, os\n" + code],
+                       cwd=os.path.join(PACK, "bin"), env=base, check=True, timeout=60, capture_output=True)
+        return [n for n in os.listdir(self.tmp) if n.startswith("phoenix-harn-home-")]
+
+    @unittest.skipIf(os.name == "nt", "윈도우에는 종료 훅을 걸지 않는다")
+    def test_an_unused_home_is_removed(self):
+        self.assertEqual(self.left(), [])
+
+    def test_a_home_with_something_in_it_stays(self):
+        self.assertEqual(len(self.left("open(os.path.join(h.HARN_HOME, 'evidence.json'), 'w').close()")), 1)
+
+    def test_a_chosen_home_stays(self):
+        mine = os.path.join(self.tmp, "mine")
+        os.mkdir(mine)
+        self.left(PHOENIX_HARNESS_HOME=mine)
+        self.assertTrue(os.path.isdir(mine))
 
 
 if __name__ == "__main__":

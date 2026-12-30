@@ -14,7 +14,7 @@ ONE = "H-SH-PKILL-1"          # 가볍고 저장소만 읽는 검체
 
 
 def git(root, *args):
-    subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid"] + list(args),
+    subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t"] + list(args),
                    check=True, capture_output=True)
 
 

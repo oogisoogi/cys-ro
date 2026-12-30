@@ -1009,7 +1009,19 @@ def _sig_handler(signum, frame):
 
 
 import atexit
+
+
+def _drop_empty_home():
+    """불러오기만 하고 끝난 프로세스의 빈 임시 홈을 걷는다(1.1.29 · 장부 99 — 1,571개가 쌓였다). rmdir 이라 증거나 상태가 든 집은 남는다."""
+    if not os.environ.get("PHOENIX_HARNESS_HOME"):
+        try:
+            os.rmdir(HARN_HOME)
+        except OSError:
+            pass
+
+
 if os.name != "nt":
+    atexit.register(_drop_empty_home)      # 먼저 걸어야 teardown 뒤에 돈다
     atexit.register(lambda: teardown())
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)

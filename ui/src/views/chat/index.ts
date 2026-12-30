@@ -5,7 +5,7 @@
 
 import type { ViewContext, ViewInstance, ViewModule } from "../contract";
 import { DUP, dupPending, errorCount, shownNote, FAST_POLL_MS, HEALTH_LABEL, lastSendStep, logOrder, canSendNow, needsClick, SAME_DELIVERED_NOTE, sameTextDelivered, type ChatCore, type ChatState } from "../core";
-import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
+import { asksWorkView, outsideText, shownOutside, absorbedNote, canRetry, QUEUE_LOST, HELD_CLICK_LABEL, stepLabel, viewStep, type Msg } from "../judge/msgstep";
 import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
@@ -346,7 +346,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       // (조각 3) 같은 말 겹침: 앞 말이 끝나기 전에는 누를 단추가 없다(불명·확인 중 = 다시 보내기 0).
       const dupBlocked = m.code === DUP && dupPending(s.msgs, m.text, m.id);
       if (canSendNow(m) && !dupBlocked) {
-        const b = el("button", "cv-retry cv-confirm", m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
+        const b = el("button", "cv-retry cv-confirm", m.code === QUEUE_LOST ? "다시 보내기" : m.code === DUP ? "한 번 더 보내기" : "이 말 보내기");
         b.type = "button";
         b.addEventListener("click", (e) => {
           if (!e.isTrusted) return; // 복원·10분 넘은 말은 사람의 신뢰 클릭으로만(자동 제출 0)
@@ -355,15 +355,18 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
         li.append(b);
       }
       // (TICKET=cysr-1121-ui K-2 · master 10:2x) 붙잡은 말(자동으로 나갈 말 · 눌러야 나갈 말 모두)은 사람이 언제든 거둘 수 있다 — 10분 상한을 좁힌 짝(쓰기 0).
-      if (m.step === "held") {
-        const d = el("button", "cv-retry cv-discard", "보내지 않기");
+      const addDiscard = (d: HTMLButtonElement) => {
         d.type = "button";
         d.addEventListener("click", (e) => {
           if (!e.isTrusted) return; // 사람의 신뢰 클릭만
           act.discardHeld(m.id);
         });
         li.append(d);
-      }
+      };
+      if (m.step === "held") {
+        const d = el("button", "cv-retry cv-discard", "보내지 않기");
+        addDiscard(d);
+      } else if (m.code === QUEUE_LOST) addDiscard(el("button", "cv-retry cv-discard", "보내지 않기"));
       // (조각 3 고침 · 검증 지적 H) 같은 글이 이미 전달됐으면 다시 보내기를 거두고 그 사실만 알린다.
       if (canRetry(m) && sameTextDelivered(s.msgs, m.text, m.id)) li.append(el("div", "cv-note cv-same-delivered", SAME_DELIVERED_NOTE));
       else if (canRetry(m) && !dupPending(s.msgs, m.text, m.id)) {

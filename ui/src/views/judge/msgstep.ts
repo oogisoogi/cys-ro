@@ -133,6 +133,8 @@ export interface Msg {
   unsure?: boolean;
   /** (kfix ④) 이 말과 같은 글이 마스터 쪽 대기에 들어간 것을 봤다(queue-operation enqueue) — 단계가 바뀌어도(오래 걸려요 등) 대기에서 빠짐(remove)을 이 말에 잇는 근거. */
   queuedSeen?: boolean;
+  /** (F05) 받아 둔 것을 본 세션과 읽은 자리 · 복원 확인 중에는 저장한 자리를 지킨다. */
+  queue?: { sid: string; off: number; restored?: "pending" | "checked" };
   /** (TICKET=cysr-chat-held-win · ⓑ) 상태 확인 늦음으로 연달아 붙잡힌 횟수 — 상태가 한 번 제때 확인되면 지움 */
   slowHolds?: number;
   /** (TICKET=cysr-1118-ui ①) 이 말에 이어진 마스터 과정(도구·중간 글·생각 표지) — 진행 줄·「과정 보기」 재료 · 메모리만(화면 저장소 0 = NFR-S3) */
@@ -158,6 +160,21 @@ export const asksWorkView = (note: string | null | undefined): boolean => !!note
 export const QUEUE_REMOVED = "queue_removed";
 export const QUEUE_REMOVED_LABEL = "대기에서 빠짐";
 export const QUEUE_REMOVED_NOTE = "마스터 쪽 대기에서 빠졌어요 — 마스터가 이 말을 읽지 않았을 수 있어요. 필요하면 다시 보내 주세요(저절로 다시 보내지 않아요).";
+export const QUEUE_LOST = "queue_lost";
+export const QUEUE_LOST_NOTE = "마스터가 이 말을 받아 둔 채로 다시 시작해서 이 말을 읽었는지 확인하지 못했어요. 저절로 다시 보내지 않아요. 필요하면 「다시 보내기」를 눌러 주세요.";
+
+export function queueEnded(m: Msg): boolean {
+  return m.code === QUEUE_REMOVED || m.code === QUEUE_LOST;
+}
+
+export function waitingInQueue(m: Msg): boolean {
+  return m.queuedSeen === true && m.wrote === true && !m.unsure && !m.userUuid && !EVIDENCED.has(m.step) && !queueEnded(m);
+}
+
+export function queueLost(m: Msg): Msg {
+  return { ...m, step: "checking", code: QUEUE_LOST, note: QUEUE_LOST_NOTE };
+}
+
 /** (TICKET=cysr-1121-ui K R1) 하던 일 중간에 받아 읽힌 말(U25-B 실측: 앞 일의 「DONE」과 이 말 확인이 한 답에 섞임).
  *  ★(kfix ③) 그 뒤 마스터 글은 이 말의 답으로 붙이지 않는다 — 앞 일 이야기와 섞인 글이라 일반 「마스터」 줄로(답함 판정 0). */
 export const ABSORBED_NOTE = "하던 일 중간에 받아 읽었어요 — 그 뒤 마스터 글은 하던 일 이야기와 섞여 있어 아래 「마스터」 줄로 따로 보여요";
@@ -177,6 +194,7 @@ export function viewStep(m: Msg): ViewStep {
 
 /** (kfix ②·④) 말 한 건의 단계 이름 — 화면은 STEP_LABEL[m.step] 대신 이것을 쓴다. */
 export function stepLabel(m: Msg): string {
+  if (m.step === "checking" && m.code === QUEUE_LOST) return "전해지지 않았을 수 있어요";
   if (m.step === "checking" && m.code === QUEUE_REMOVED) return QUEUE_REMOVED_LABEL;
   const v = viewStep(m);
   return v === "unsure" ? UNSURE_LABEL : STEP_LABEL[v];
@@ -205,7 +223,7 @@ function sureness(m: Msg, note: string | undefined): Pick<Msg, "unsure" | "note"
 
 /** (kfix ④) 대기에서 빠진(종결) 말 — 같은 글 기록 짝 후보는 맨 뒤(새로 보낸 같은 글 말이 먼저). */
 function removedLast(a: Msg, b: Msg): number {
-  return Number(a.code === QUEUE_REMOVED) - Number(b.code === QUEUE_REMOVED) || (a.sentAt as number) - (b.sentAt as number);
+  return Number(queueEnded(a)) - Number(queueEnded(b)) || (a.sentAt as number) - (b.sentAt as number);
 }
 
 export interface Rec {
@@ -316,7 +334,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
     if (r.role === "queued") {
       // (K-3) 받아 둠 증거 — 아직 짝 없는(보낸 뒤) 같은 글 말 가장 오래된 하나를 「마스터가 받아 둠」으로. 사슬·소비·턴 닫기에 쓰지 않는다(uuid 없음).
       const q = out
-        .filter((m) => (m.step === "sending" || m.step === "injected" || m.step === "checking" || m.step === "slow") && m.code !== QUEUE_REMOVED && !m.queuedSeen && !m.userUuid && m.sentAt !== null && r.text !== null && recordAfter(r, m.sentAt))
+        .filter((m) => (m.step === "sending" || m.step === "injected" || m.step === "checking" || m.step === "slow") && !queueEnded(m) && !m.queuedSeen && !m.userUuid && m.sentAt !== null && r.text !== null && recordAfter(r, m.sentAt))
         .sort((a, b) => (a.sentAt as number) - (b.sentAt as number))
         .find((m) => recordTextIs(r.text as string, wireText(m)));
       if (q) {
@@ -333,7 +351,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
       //   다시 보내기 0(바이트는 이미 넘어갔다) · 뒤에 같은 글 user 레코드가 오면 checking 도 짝 후보라 「전달됨」으로 고쳐진다.
       //   ★(kfix ④) 「받아 둠」 단계만이 아니라 대기에 들어간 것을 본 말(queuedSeen)이면 단계 무관(오래 걸려요·확인 중 · 응답 전 포함) — 단계는 늦은 응답·시간으로 바뀌지만 대기 생명주기는 그대로다.
       const q = out
-        .filter((m) => m.queuedSeen === true && m.code !== QUEUE_REMOVED && !m.userUuid && !EVIDENCED.has(m.step) && m.step !== "held" && m.step !== "failed" && m.sentAt !== null && r.text !== null && recordAfter(r, m.sentAt))
+        .filter((m) => m.queuedSeen === true && !queueEnded(m) && !m.userUuid && !EVIDENCED.has(m.step) && m.step !== "held" && m.step !== "failed" && m.sentAt !== null && r.text !== null && recordAfter(r, m.sentAt))
         .sort((a, b) => (a.sentAt as number) - (b.sentAt as number))
         .find((m) => recordTextIs(r.text as string, wireText(m)));
       if (q) {
@@ -357,7 +375,7 @@ export function applyRecords(msgs: readonly Msg[], recs: readonly Rec[], consume
         .sort(removedLast)
         .find((m) => userRecordMatches(m, r));
       if (cand) {
-        if (cand.code === QUEUE_REMOVED || cand.wrote !== true) doubtful.push({ id: cand.id, r, removed: cand.code === QUEUE_REMOVED });
+        if (queueEnded(cand) || cand.wrote !== true) doubtful.push({ id: cand.id, r, removed: queueEnded(cand) });
         if (r.uuid !== null) {
           seen.add(r.uuid);
           used.push(r.uuid);
@@ -475,9 +493,9 @@ export function settleSteps(msgs: readonly Msg[], now: number, masterWorking: bo
     if (m.step === "replying" && m.replies.length === 0 && (masterWorking === false || m !== newest)) return { ...m, step: "delivered" as Step }; // 답 글 없이 쉼 · 더 새 말이 있음 = 「전달됨」으로(답하는 중이 굳지 않게)
     if (m.step === "delivered" && masterWorking === true && m === newest) return { ...m, step: "replying" as Step };
     if (m.step === "sending" && m.sentAt !== null && now - m.sentAt >= SENDING_SILENT_MS) return { ...m, step: "checking" as Step, code: "no_answer_yet", note: "보낸 요청의 답을 기다리는 중이에요 — 다시 보내지 않아요." };
-    if ((m.step === "injected" || m.step === "checking") && m.code !== QUEUE_REMOVED && m.sentAt !== null && now - m.sentAt >= SLOW_MS) return { ...m, step: "slow" as Step }; // (kfix ④) 대기에서 빠짐 = 종결(오래 걸려요 아님)
+    if ((m.step === "injected" || m.step === "checking") && !queueEnded(m) && m.sentAt !== null && now - m.sentAt >= SLOW_MS) return { ...m, step: "slow" as Step }; // (kfix ④) 대기에서 빠짐 = 종결(오래 걸려요 아님)
     // (K-3) 받아 둔 말 = 마스터가 일하는 동안은 오래 걸려도 정상(하던 일 경계에서 읽음) · 마스터가 쉬는데도 120초 넘게 안 읽혔을 때만 「오래 걸려요」
-    if (m.step === "accepted" && m.sentAt !== null && masterWorking === false && now - m.sentAt >= SLOW_MS) return { ...m, step: "slow" as Step };
+    if (m.step === "accepted" && m.queue?.restored !== "pending" && m.sentAt !== null && masterWorking === false && now - m.sentAt >= SLOW_MS) return { ...m, step: "slow" as Step };
     return m;
   });
 }
@@ -493,8 +511,8 @@ export function mergeOutcome(cur: Msg, outcomeStep: Step): Partial<Msg> {
   if ((cur.step === "accepted" || cur.queuedSeen === true) && !definite) return {}; // (K-3) 「받아 둠」 근거가 늦게 온 written·불명 응답보다 정확하다 · (kfix ④) 받아 둔 뒤 「오래 걸려요」가 된 말도
   if (cur.step === "accepted" && definite) return { step: outcomeStep, unsure: undefined, queuedSeen: undefined }; // (kfix) 바이트 0 확정 = 그 대기 말은 이 화면 것이 아니었다
   if (cur.step === "checking" && cur.code === "refused_at_write" && !definite) return {}; // 쓰기 직전 거부 사건이 응답보다 먼저 왔음 — 그 근거가 「썼음」보다 정확하다
-  if (cur.code === QUEUE_REMOVED && !definite) return {};
-  if (cur.code === QUEUE_REMOVED && definite) return { step: outcomeStep, unsure: undefined, queuedSeen: undefined }; // (kfix ④) 대기에서 빠짐을 본 뒤 온 늦은 written·불명 응답이 그 안내를 덮지 않는다(확정 = 바이트 0 은 그대로 이김)
+  if (queueEnded(cur) && !definite) return {};
+  if (queueEnded(cur) && definite) return { step: outcomeStep, unsure: undefined, queuedSeen: undefined }; // (kfix ④) 대기에서 빠짐을 본 뒤 온 늦은 written·불명 응답이 그 안내를 덮지 않는다(확정 = 바이트 0 은 그대로 이김)
   if (EVIDENCED.has(cur.step) && definite) return { step: outcomeStep, userUuid: null, thread: [], replies: [], steps: undefined, stepsDropped: undefined, tail: undefined, turnClosed: undefined, absorbed: undefined, withNext: undefined, unsure: undefined, queuedSeen: undefined }; // (codex 1R major) 결속을 풀면 턴 끝 표지도 푼다
   return { step: outcomeStep };
 }
@@ -505,7 +523,7 @@ export function applyRefusedAtWrite(msgs: readonly Msg[], seat: number, now: num
   let pick = -1;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
-    if (m.seat !== seat || m.sentAt === null) continue;
+    if (m.seat !== seat || m.sentAt === null || m.code === QUEUE_LOST) continue;
     if (m.step !== "sending" && m.step !== "injected" && m.step !== "checking") continue; // 전달됨 이상(근거 있음)·붙잡음은 제외
     if (now - m.sentAt < -REFUSED_AT_WRITE_SKEW_MS || now - m.sentAt > REFUSED_AT_WRITE_WINDOW_MS) continue;
     if (pick < 0 || (msgs[pick].sentAt as number) <= m.sentAt) pick = i;
@@ -525,6 +543,7 @@ export function applyRefusedById(msgs: readonly Msg[], requestId: string): [Msg[
   const i = msgs.findIndex((m) => m.requestId === requestId);
   if (i < 0) return [[...msgs], false];
   const m = msgs[i];
+  if (m.code === QUEUE_LOST) return [[...msgs], true];
   if (m.step !== "sending" && m.step !== "injected" && m.step !== "checking") return [[...msgs], true]; // 전달됨 이상(근거 있음)·붙잡음 = 그대로
   return [msgs.map((x, j) => (j === i ? { ...x, step: "checking" as Step, code: "refused_at_write", note: REFUSED_AT_WRITE_NOTE } : x)), true];
 }

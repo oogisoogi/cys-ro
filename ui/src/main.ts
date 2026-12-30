@@ -308,6 +308,7 @@ import {
 import { paneTitleText, renameCommitTitle, ruleTitleOf } from "./panetitle";
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
 import { parseBriefSections, recordedAt, localStamp, briefStatePaths, pickBriefText, briefNewerElsewhere, buildBriefCard, unsubmittedSurfaces, friendlyRole, briefTiming, isFirstLaunch, isMasterSeatSignal, BRIEF_RESTORE_GRACE_MS } from "./restorebrief";
+import { blockGhostClicks } from "./ghostclick";
 import { nextFollow, shouldShowFoldHint, FOLD_HINT_TITLE, FOLD_HINT_BODY } from "./scrollfollow";
 import { mountTermJump } from "./termjump"; // (ux-cards-1230) 작업 칸 「↓ 맨 아래로」
 import { shouldClosePlaceholder } from "./placeholderclose";
@@ -11169,7 +11170,11 @@ async function showRestoreBrief(): Promise<void> {
     const close = document.createElement("button");
     close.className = "rb-close";
     close.textContent = card.closeLabel;
-    close.addEventListener("click", () => box.remove());
+    close.addEventListener("click", () => {
+      const at = box.getBoundingClientRect();
+      box.remove();
+      blockGhostClicks(at); // (1.1.29) 두 번 눌러도 밑에 있던 창의 × 에 닿지 않게
+    });
     row.append(close);
     box.appendChild(row);
     document.body.appendChild(box);

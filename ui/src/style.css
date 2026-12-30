@@ -1497,6 +1497,8 @@ body.view-chat:has(> #restore-brief) .cv-log { padding: 4px 0; }
 body.view-chat:has(> #restore-brief) .cv-empty-title { margin-bottom: 2px; }
 body.view-chat:has(> #restore-brief) .cv-ex { margin-top: 8px; }
 body.view-chat:has(> #restore-brief) .cv-ex-btn { min-height: 44px; }
+/* (1.1.29) 카드가 사라진 자리를 잠깐 덮는 안 보이는 막(ghostclick.ts) */
+.ghost-click-veil { position: fixed; z-index: var(--z-restore-brief); }
 /* ★0.14.44 B6 오피스 탭 안내의 복구 단추 — 안내 문구 옆(.cc-acct-hide 와 같은 결). 누를 때만 보인다(hidden). */
 #cc-office-repair { margin-left: 8px; font-size: 11px; padding: 1px 10px; border-radius: 8px; border: 1px solid rgba(148,163,184,.4); background: none; color: #cbd5e1; cursor: pointer; }
 #cc-office-repair:hover { color: #f1f5f9; border-color: rgba(226,232,240,.6); }

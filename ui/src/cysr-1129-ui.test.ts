@@ -1,0 +1,38 @@
+// TICKET=cysr1129-ui-1230 — 1.1.29 화면의 작은 것(카드 막 · 보낸 말 없음). 실제 화면은 e2e/brief_card_gate.py 가 잰다.
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { blockGhostClicks, GHOST_CLICK_MS } from "./ghostclick";
+
+type Veil = { style: { cssText: string }; on: Record<string, (e: unknown) => void> };
+
+test("사라진 카드 자리에만 막이 서고, 정한 시간이 지나면 스스로 걷힌다", async () => {
+  const g = globalThis as Record<string, unknown>;
+  const saved = g.document;
+  let kids: Veil[] = [];
+  g.document = {
+    createElement: () => {
+      const el = { style: { cssText: "" }, on: {} as Veil["on"], setAttribute() {}, addEventListener(t: string, f: (e: unknown) => void) { el.on[t] = f; }, remove() { kids = kids.filter((k) => k !== el); } };
+      return el;
+    },
+    body: { appendChild: (e: Veil) => kids.push(e) },
+  };
+  try {
+    blockGhostClicks({ left: 853, top: 50, width: 411, height: 358 }, 5);
+    expect(kids.length).toBe(1);
+    expect(kids[0].style.cssText).toBe("left:853px;top:50px;width:411px;height:358px");
+    let kept = false;
+    kids[0].on.mousedown({ preventDefault: () => (kept = true) });
+    expect(kept).toBe(true); // 쓰던 입력칸의 초점 그대로
+    await new Promise((r) => setTimeout(r, 30));
+    expect(kids.length).toBe(0);
+  } finally {
+    g.document = saved;
+  }
+  expect(GHOST_CLICK_MS).toBeGreaterThan(500); // 윈도우 두 번 누름 기본 간격보다 길다
+});
+
+test("배선: 카드 「닫기」 = 자리를 잰 뒤 지우고 막을 세운다(지운 뒤에 재면 0×0)", () => {
+  const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+  const at = src.indexOf("const at = box.getBoundingClientRect();\n      box.remove();\n      blockGhostClicks(at);");
+  expect(at).toBeGreaterThan(src.indexOf('box.id = "restore-brief";'));
+});

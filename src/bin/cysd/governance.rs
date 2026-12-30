@@ -9860,7 +9860,7 @@ fn machine_hold_probe(
     }
     if axes.modal || axes.draft {
         let adapters = load_adapter_defs();
-        if let Some((markers, _)) = surface_prompt_marker(s, &adapters) {
+        if let Some((markers, placeholder)) = surface_prompt_marker(s, &adapters) {
             let obs = observe_prompt(s, &markers);
             input.modal = obs_modal_foreground(&obs);
             // ★(리뷰 F1·F2) 화면 초안이 기계 소유로 **입증**되면 초안 축의 보류 근거가 아니다([`draft_machine_owned`]).
@@ -9880,6 +9880,7 @@ fn machine_hold_probe(
                         false
                     }
                 };
+            input.draft |= axes.draft && !(axes.modal && input.modal) && cleared_draft_left(s, &obs, placeholder.as_deref());
         }
     }
     machine_hold_verdict(&input, axes)
@@ -10288,7 +10289,9 @@ pub(crate) fn draft_gate(
         return None;
     }
     let adapters = load_adapter_defs();
-    let obs = surface_prompt_marker(s, &adapters).map(|(marker, _)| observe_prompt(s, &marker));
+    let seen = surface_prompt_marker(s, &adapters).map(|(marker, placeholder)| (observe_prompt(s, &marker), placeholder));
+    let left = seen.as_ref().is_some_and(|(obs, placeholder)| cleared_draft_left(s, obs, placeholder.as_deref()));
+    let obs = seen.map(|(obs, _)| obs);
     let line = obs.as_ref().and_then(|obs| {
         obs.line.as_ref().map(|(before, after)| PromptLine {
             before_cursor: before,
@@ -10315,6 +10318,8 @@ pub(crate) fn draft_gate(
     }
     let approval_pending = approval_or_gate_pending(daemon, s.id);
     draft_gate_verdict(kind, pending, human_pending, line, selector_row, approval_pending)
+        // 승인 창에 답하는 Return 은 위와 같이 막지 않는다.
+        .or_else(|| (left && (kind == DirectSendKind::Text || !approval_pending)).then_some(DraftGateDenied::ScreenOccupied))
 }
 
 /// 미제출 입력 계수 v2 상태기계 — surface 별 상태(정의처 단일 · handlers send_text/send_key 둘 다 이것만 쓴다).
@@ -10350,6 +10355,10 @@ pub(crate) struct PendingInputState {
     /// 틱은 이 표식이 서 있는 좌석의 지금 전경 그룹이 면제 당시 그룹이 아닌 것을 커널에 물어 보면 계수를 1 로 되돌린다(감산이 아니라 가산 정정 · [`esc_recount_due`]).
     /// 원자 미러는 `Surface::esc_exempt_pgid`(unix · 진실은 이 필드).
     pub esc_exempt_pgid: i32,
+    /// TICKET=cysr1130-rust2-1230 — 사람이 글이 있는 줄에 Ctrl-U 를 눌러 계수가 0 이 됐는데, 입력칸이 정말 비었는지는 아직 못 봤다. Ctrl-U 는 커서부터 그 줄 머리까지만
+    /// 지우므로 여러 줄 글의 첫 줄이나 글 가운데에서 누르면 나머지가 남는다. 서 있는 동안은 화면 증거([`cleared_draft_left`])를 본 뒤에만 기계가 쓴다.
+    /// 서는 곳 = 사람의 0x15 · 내리는 곳 = CR · Ctrl-C · 증거를 본 때 · `Surface::clear_pending_input`(Default).
+    pub clear_unproven: bool,
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -10666,6 +10675,11 @@ pub(crate) fn pending_input_step_model(
                         && !(pos > 0 && seg[pos - 1] == 0x1b && start + pos - 1 >= carried))
             });
             if let Some(pos) = reset {
+                match seg[pos] {
+                    0x15 if is_human && (st.count > 0 || pos > 0) => st.clear_unproven = true,
+                    b'\r' | 0x03 => st.clear_unproven = false,
+                    _ => {}
+                }
                 st.count = (seg.len() - pos - 1) as u64;
                 st.human = if is_human { st.count } else { 0 };
                 // ★(R1F-IN ⓐ) 줄이 제출·취소됐다 — 면제한 Esc 는 더 되돌릴 대상이 아니다(출처 무관).
@@ -12184,6 +12198,8 @@ fn prompt_gate_input_with_approval(
             at_or_after_cursor: a,
         }),
     );
+    // 사람이 Ctrl-U 로 한 줄만 지워 남은 글(다른 줄 · 커서 뒤) 앞에 큐의 글을 붙이지 않는다.
+    let input = if input == InputLine::Empty && cleared_draft_left(s, obs, placeholder) { InputLine::Occupied } else { input };
     // ★(리뷰 R5) 화면과 **같은 관측**의 값이다(따로 읽지 않는다 — 합성 금지).
     let alt_screen = obs.alt_screen;
     let quiet = queue_quiet_secs();
@@ -12511,6 +12527,23 @@ pub(crate) fn input_line_visibility(
         }
         None => (None, None),
     }
+}
+
+/// 사람이 Ctrl-U 로 지운 줄에 글이 남아 있는가(TICKET=cysr1130-rust2-1230 · [`PendingInputState::clear_unproven`]). 표지가 없는 좌석은 늘 거짓이라, 옅은 제안 글이 배달을 막던
+/// 일(2시간 10분)은 되살아나지 않는다. 표지가 있으면 편집 영역이 비고 커서 뒤가 비었거나 전부 옅은 글일 때만 거짓이고, 그때 표지를 내린다.
+/// 입력칸이 안 보이거나 선택 창이면 이 함수가 말할 것이 없다(거짓 · 그 화면은 다른 축이 본다).
+pub(crate) fn cleared_draft_left(s: &crate::state::Surface, obs: &PromptObs, placeholder: Option<&str>) -> bool {
+    let flagged = || s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).clear_unproven;
+    let Some((_, after)) = obs.line.as_ref().filter(|_| !obs.selector_row && flagged()) else { return false };
+    let gen = s.input_gen.load(Ordering::Acquire);
+    let empty = input_line_visibility(obs, placeholder).0 == Some(false) && (after.trim().is_empty() || obs.after_cursor_dim == Some(true));
+    if empty && obs.frame_consistent() {
+        let mut st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if s.input_gen.load(Ordering::Acquire) == gen {
+            st.clear_unproven = false; // 그 사이 사람이 더 친 것이 없을 때만
+        }
+    }
+    !empty
 }
 
 /// 진단용 어댑터 정의의 **신선도 창**(초) — watchdog 주기와 같다. 진단은 사실을 알리는 일이라 이 정도 낡음은 무해하다(게이트·배달 판정에는 쓰지 않는다).
@@ -12915,7 +12948,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
             }
             .into(),
         )
-    } else if input_line && d.pending_input_bytes == 0 && d.draft_visible == Some(true) {
+    } else if input_line && d.pending_input_bytes == 0 && (d.draft_visible == Some(true) || (d.ghost_after_cursor == Some(true) && d.after_cursor_dim == Some(false))) {
+        // 뒤의 갈래 = Ctrl-U 로 앞만 지워 커서 뒤에 진한 글이 남았다(「스스로 풀린다」 가 아니다).
         ("human_draft", REMEDY_BODY_HUMAN_DRAFT.into())
     } else if input_line && d.pending_input_bytes == 0 {
         ("wait", "입력줄 계수는 이미 0 이다 — 다음 틱에 다시 판정된다(스스로 풀린다)".into())
@@ -29389,6 +29423,56 @@ mod tests {
             0,
             "정말 빈 줄에서도 리셋이 안 되면 고착 수리가 죽는다(가용성 대조군)"
         );
+    }
+
+    /// TICKET=cysr1130-rust2-1230 — 사람이 여러 줄 글의 첫 줄(또는 글 가운데)에서 Ctrl-U 를 누르면 나머지가 남는다. 앞 판은 계수 0 과 빈 커서 행만 보고 큐의 글을 그 앞에 붙여 Enter 까지 눌렀다.
+    /// 대조군 = 정말 빈 칸 · 옅은 제안 글만 있는 칸(둘 다 나간다) · Ctrl-U 를 안 누른 좌석의 커서 뒤 글(전처럼 나간다).
+    #[test]
+    fn a_line_cleared_by_ctrl_u_is_not_joined_with_what_is_left_of_the_draft() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ctrl-u-left");
+        let _env = QueueEnvGuard::set(&[
+            ("CYS_PACK_DIR", pack.to_str().unwrap()),
+            ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
+            ("CYS_QUEUE_QUIET_SECS", "1"),
+        ]);
+        let human = super::InputOrigin::Human;
+        let two = [RULE, "❯ ", "  둘째 줄에 남은 글", RULE, STATUS2];
+        let one = [RULE, "❯ 커서 뒤에 남은 글", RULE, STATUS2];
+        let faint = [RULE, "❯ \x1b[2m옅은 제안 글\x1b[0m", RULE, STATUS2];
+        let empty = [RULE, "❯ ", RULE, STATUS2];
+        for (tag, screen, keys, goes) in [
+            ("cu-two", &two[..], &b"\x15"[..], false),
+            ("cu-one", &one[..], b"\x15", false),
+            ("cu-faint", &faint[..], b"\x15", true),
+            ("cu-empty", &empty[..], b"\x15", true),
+            ("cu-none", &one[..], b"\x03", true),
+        ] {
+            let (daemon, s) = wp5_seat(tag, "claude");
+            s.apply_pending_input("첫 줄\x1b\r둘째 줄에 남은 글".as_bytes(), human);
+            s.apply_pending_input(keys, human);
+            assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 0, "{tag}: 전제 = 계수는 0");
+            let e = daemon.next_queue_entry("[보고] 큐 본문".into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(e);
+            paint_screen(&s, screen, 1, 2, false);
+            quiet_since(&s, 10);
+            tick(&daemon);
+            assert_eq!(s.pending_queue.lock().unwrap().is_empty(), goes, "{tag}: 큐의 글");
+            if goes {
+                continue;
+            }
+            assert_eq!(blocked_reason(&s), BLOCKED_INPUT_PENDING, "{tag}");
+            assert!(super::draft_gate(&daemon, &s, super::DirectSendKind::Text).is_some(), "{tag}: 다른 좌석이 바로 보낸 글");
+            assert!(super::draft_gate(&daemon, &s, super::DirectSendKind::CancelKey).is_none(), "{tag}: 지우는 키는 막지 않는다");
+            let (code, _) = super::queue_remedy(BLOCKED_INPUT_PENDING, &super::queue_block_diag(&daemon, &s));
+            assert_eq!(code, "human_draft", "{tag}: 스스로 풀린다고 하지 않는다");
+            // 남은 글까지 지우면(화면이 비면) 스스로 나간다.
+            paint_screen(&s, &empty, 1, 2, false);
+            quiet_since(&s, 10);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "{tag}: 빈 칸인데 계속 막는다");
+            assert!(!s.pending_input.lock().unwrap().clear_unproven, "{tag}: 증거를 보고도 표지가 남았다");
+        }
     }
 
     /// ★(0.14.31 · 리뷰 R2 · codex blocking) **커서행만 비어 있는 멀티라인 초안은 지우지 않는다.**

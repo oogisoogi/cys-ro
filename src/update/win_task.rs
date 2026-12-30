@@ -201,39 +201,40 @@ pub fn keep_run_level(kept: &Path, seal: &dyn LevelSeal, now: u64, task: &Result
     kept_now
 }
 
-/// 표에 붙는 덧말(셋째 낱말) — 설치기의 다시 깔기가 부른 해제. 이것이 있을 때만 기록 파일 없이 표만으로 권한을 되살린다.
-const REINSTALL: &str = "reinstall";
+/// 다시 깔기가 기록을 맡겨 두는 자리 — 기록이 든 폴더의 바로 옆(`~/.cys-cysd-task-runlevel`). 다시 깔기는 `~/.cys` 만 보관 폴더로 옮긴다.
+fn carried(kept: &Path) -> std::path::PathBuf {
+    let mut p = kept.parent().unwrap_or(kept).as_os_str().to_owned();
+    p.push(format!("-{KEPT_RUN_LEVEL}"));
+    p.into()
+}
 
 /// 설치기의 「삭제하고 재설치하기」 가 부른 해제 앞에 권한을 적어 둔다(TICKET=cysr1129-rust-1230). 다시 깔기는 해제 뒤에 `~/.cys` 를 보관 폴더로 옮겨
-/// 기록 파일도 함께 사라지므로, 관리자만 쓰는 표에 「다시 깔기」 를 적어 [`restore_after_reinstall`] 이 그것만으로 되살리게 한다.
+/// 기록 파일도 함께 사라지므로, 같은 기록을 그 옆에 맡겨 [`restore_after_reinstall`] 이 되찾게 한다.
 pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64, task: &Result<Option<String>, String>) -> Result<(), String> {
     keep_run_level(kept, seal, now, task)?;
     if kept_run_level(kept, sealed(seal, now)) != RUN_LEVEL_HIGHEST {
         return Ok(());
     }
-    seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now} {REINSTALL}")))
+    seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now}")))?;
+    crate::atomic_write_bytes(&carried(kept), RUN_LEVEL_HIGHEST.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn reinstall_marked(seal: &dyn LevelSeal) -> bool {
-    seal.read().unwrap_or_default().split_whitespace().nth(2) == Some(REINSTALL)
-}
-
-/// 등록하기 앞에 부른다 — 다시 깔기가 남긴 표가 아직 듣고 기록 파일이 없으면 기록을 되살린다. 그 뒤는 업데이트와 같은 길이다(작업이 없을 때만 읽음 · 관리자 창이
-/// 아니면 낮춰 등록 · 끝나면 표와 기록을 지움). 표는 관리자만 쓰므로 보통 권한 프로세스가 이 길로 권한을 올릴 수 없다.
+/// 등록하기 앞에 부른다 — 다시 깔기가 맡긴 기록을 제자리로 되찾는다. **한 번 쓰면 없앤다**(TICKET=cysr1129-join-1230): 표는 관리자 창만 지울 수 있어 보통 창에서
+/// 등록 · 해제 · 완전 초기화를 해도 7일 동안 남는데, 표만 보고 되살리면 사용자가 거둔 등급이 뒤의 관리자 창에서 되돌아온다. 그 뒤는 업데이트와 같은 길이다
+/// (작업이 없을 때만 읽음 · 관리자 창이 아니면 낮춰 등록). 맡긴 기록도 기록 파일과 똑같이 표가 듣는 동안만 힘이 있다 — 거짓으로 적어도 새로 얻는 것이 없다.
 pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
-    if reinstall_marked(seal) && sealed(seal, now) && !kept.exists() {
+    let carried = carried(kept);
+    if !kept.exists() && kept_run_level(&carried, sealed(seal, now)) == RUN_LEVEL_HIGHEST {
         let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes());
     }
+    let _ = std::fs::remove_file(carried);
 }
 
 /// 기록과 표를 지운다. 보통 권한이면 표는 못 지우지만 기록이 없으면 표만으로는 아무것도 올리지 않는다.
 pub fn forget_run_level(kept: &Path, seal: &dyn LevelSeal) {
     let _ = std::fs::remove_file(kept);
+    let _ = std::fs::remove_file(carried(kept));
     let _ = seal.write(None);
-    // 다시 깔기의 표는 기록 파일 없이도 듣는다. 관리자가 아니라 표를 못 지웠으면 보통 권한이라고 적어 그 표를 막는다(codex 1R).
-    if reinstall_marked(seal) {
-        let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_LEAST.as_bytes());
-    }
 }
 
 /// 작업이 없을 때 등록할 권한 — 기록과 표가 둘 다 관리자 권한일 때만 관리자 권한. 하나라도 없거나 깨졌거나 낡았으면 기본값.
@@ -1539,7 +1540,7 @@ mod tests {
             pc.wiped(true); // 지우다 멈춰 다시 부른 다시 깔기 — 작업이 이미 없다
             assert_eq!(pc.install(true), None);
             assert_eq!(pc.level(), Some(if level == hi { hi } else { lo }), "{level}: 다시 깔기");
-            assert!(!pc.kept.exists() && pc.hklm.borrow().is_none(), "{level}: 쓴 표가 남았다");
+            assert!(!pc.kept.exists() && !carried(&pc.kept).exists() && pc.hklm.borrow().is_none(), "{level}: 쓴 표나 기록이 남았다");
         }
         // 다시 깔기의 등록이 보통 창에서 돌면 낮춰 등록하고, 뒤이은 관리자 창이 되돌린다(업데이트와 같은 길).
         let mut pc = Pc::new("reinst-low", hi);
@@ -1576,6 +1577,49 @@ mod tests {
         pc.task = Some(format!("<RunLevel>{lo}</RunLevel>"));
         pc.install(true);
         assert_eq!(pc.level(), Some(lo));
+    }
+
+    /// TICKET=cysr1129-join-1230(vr-1129rust-1230 의 G1 · G2 · G3) — 다시 깔기 뒤 보통 창에서 등록하고 거둔 등급은, 표가 산 7일 안에도 뒤의 관리자 창에서 되살아나지 않는다.
+    #[test]
+    fn winpriv_a_withdrawn_level_never_comes_back() {
+        let plain_reset = |pc: &mut Pc| {
+            pc.admin.set(false);
+            forget_run_level(&pc.kept, pc);
+            pc.task = None;
+            let _ = std::fs::remove_dir_all(pc.kept.parent().unwrap()); // 완전 초기화의 격리 = `~/.cys` 가 통째로 비켜남
+        };
+        let plain_uninstall = |pc: &mut Pc| {
+            pc.admin.set(false);
+            forget_run_level(&pc.kept, pc);
+            pc.task = None;
+        };
+        type Step<'a> = &'a dyn Fn(&mut Pc);
+        let install_plain: Step = &|pc| assert!(pc.install(false).is_some());
+        let cases: [(&str, Vec<Step>); 5] = [
+            ("보통 창의 완전 초기화", vec![install_plain, &plain_reset]),
+            ("둘째 다시 깔기", vec![install_plain, &plain_uninstall, &|pc| pc.wiped(true)]),
+            ("기록 파일이 지워짐", vec![install_plain, &plain_uninstall, &|pc| { let _ = std::fs::remove_file(&pc.kept); }]),
+            ("등록하기 앞의 완전 초기화", vec![&plain_reset]),
+            ("등록하기 앞의 해제와 둘째 다시 깔기", vec![&plain_uninstall, &|pc| pc.wiped(true)]),
+        ];
+        for (i, (name, steps)) in cases.into_iter().enumerate() {
+            let mut pc = Pc::new(&format!("withdrawn-{i}"), RUN_LEVEL_HIGHEST);
+            pc.wiped(true);
+            steps.iter().for_each(|step| step(&mut pc));
+            assert!(pc.hklm.borrow().is_some(), "{name}: 이 갈래는 표가 남은 경우를 잰다");
+            assert_eq!(pc.install(true), None, "{name}");
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST), "{name}: 거둔 등급이 되살아났다");
+            assert!(!carried(&pc.kept).exists() && pc.hklm.borrow().is_none(), "{name}: 표나 맡긴 기록이 남았다");
+        }
+        // 맡긴 기록만으로는 오르지 않는다 — 표가 없거나 낡으면 보통이다(보통 권한 프로세스가 거짓으로 적은 경우).
+        for seal in [None, Some(format!("{RUN_LEVEL_HIGHEST} {}", NOW - LEVEL_SEAL_SECS - 1))] {
+            let mut pc = Pc::new("withdrawn-forged", RUN_LEVEL_LEAST);
+            pc.task = None;
+            *pc.hklm.borrow_mut() = seal.clone();
+            std::fs::write(carried(&pc.kept), RUN_LEVEL_HIGHEST).unwrap();
+            pc.install(true);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST), "{seal:?}");
+        }
     }
 
     /// 멈춘 채 죽은 동안(작업 없음) 만드는 갱신 러너도 관리자 기기의 러너다. 기록이 없으면 종전대로 보통.

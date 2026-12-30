@@ -36717,7 +36717,10 @@ mod tests {
         //   종전엔 저장 지시가 거부 없이 나가 질문 창을 1번으로 답했다(VM r1001 3-5). 옵션 없는 inject_text( 가
         //   순환 본문에 새로 생기면 적색.
         assert_eq!(body.matches("inject_text(").count(), 0, "순환에 거부 없는 주입이 있다");
-        assert_eq!(body.matches("inject_text_opts(").count(), 5, "순환 주입 지점 수가 바뀌었다");
+        // 1.1.30 N11: 저장 글이 줄어 비우지 않았다는 안내가 여섯째(같은 거부 옵션).
+        assert_eq!(body.matches("inject_text_opts(").count(), 6, "순환 주입 지점 수가 바뀌었다");
+        let short = &body[body.find("[순환 멈춤] {what} · 빠진 내용을").expect("N11 안내")..];
+        assert!(short[..short.find(");\n                tell_head(").expect("N11 안내 끝")].trim_end().ends_with("true,"), "N11 안내에 거부 옵션이 꺼져 있다");
         for call in [
             // (1.1.11 편입 · 원작자 B-360 R2 revise S48·S49) 저장 지시·검증자 글은 결과 3값 판정 match 로 감싸였다 — 거부 옵션은 그대로.
             "match inject_text_opts(sid, &cycle_save_directive(&role_name, &files), true) {",

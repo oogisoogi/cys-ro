@@ -212,7 +212,8 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
             assert!(!waiting(&n).iter().any(|t| t.contains("월요일 자료를 모아 주세요")), "늦은 지시가 새 좌석에 들어갔다");
         }
         let disk = std::fs::read_to_string(crate::state::state_dir(&d.socket_path).join("queue-state.json")).unwrap_or_default();
-        assert!(!disk.contains(&ids[0]) && !disk.contains(&ids[1]), "{way}: 지운 글이 디스크에 남아 다시 뜰 때 되살아난다");
+        // 글 번호가 아니라 글로 본다 — 알림의 「다시 꺼내기」 명령이 그 번호를 싣는다.
+        assert!(!disk.contains("월요일 자료를 모아 주세요") && !disk.contains("보낸 좌석이 없는 글"), "{way}: 지운 글이 디스크에 남아 다시 뜰 때 되살아난다");
         // 알림이 다시 만기가 돼도 또 알리지 않는다.
         park(&d, "worker-4", &[("[전하지 못한 글] …", crate::governance::UNDELIVERED_NOTICE_ORIGIN)], 700.0);
         crate::governance::sweep_parked_queues(&d);

@@ -675,8 +675,8 @@ export class ChatCore {
       const m = this.s.msgs[i];
       if (["sending", "injected", "checking", "slow"].includes(m.step) && !m.queuedSeen && !m.userUuid && !queueEnded(m)) {
         const held = { ...m, ...this.refusalHold("refused_before_paste") };
-        // 뒤 말이 이미 나갔거나 지금 나가는 중(응답 전)이면 옛 말이 그 뒤에 저절로 들어가지 않게 — 누르기.
-        const passed = this.overtaken(m) || this.s.msgs.slice(i + 1).some((x) => x.sentAt !== null || x.step === "sending");
+        // 뒤 말이 이미 나갔거나 지금 나가는 길(재조회 · 응답 전)이면 옛 말이 그 뒤에 저절로 들어가지 않게 — 누르기.
+        const passed = this.overtaken(m) || this.s.msgs.slice(i + 1).some((x) => this.writing || x.sentAt !== null || x.step === "sending");
         this.patchMsg(m.id, passed ? this.lost(held, "newer") : held);
       }
       return true;
@@ -954,7 +954,7 @@ export class ChatCore {
       if (m.surface_id !== x.seat || m.agent_alive === false || m.exited) return queueLost(x);
       if (x.queue?.sid && m.registered_session_id && m.registered_session_id !== x.queue.sid) return queueLost(x);
       const unreadable = !m.working && x.queue?.restored === "pending" && this.transcriptNone?.seat === m.surface_id; // 기록을 못 여는 좌석 = 읽혔는지 확인할 길이 없다
-      if (m.agent_alive === null) return unreadable ? { ...x, step: "slow" as Step } : x; // 생존을 모름(손으로 띄운 마스터 등) = 「오래 걸려요」 까지만(종전 그대로)
+      if (m.agent_alive === null) return unreadable && this.d.now() - (x.sentAt as number) >= SLOW_MS ? { ...x, step: "slow" as Step } : x; // 생존을 모름(손으로 띄운 마스터 등) = 「오래 걸려요」 까지만(종전 그대로)
       if (!m.working && x.queue?.restored === "checked" && x.step === "slow") return queueLost(x);
       if (unreadable) return queueLost(x);
       return x;
@@ -1711,7 +1711,7 @@ export class ChatCore {
       }
       const failed = from < end || m.queue.off > end;
       const off = failed ? m.queue.off : this.offset ?? end;
-      const next: Msg = { ...m, queue: { sid, off, restored: failed ? "failed" : "checked" } };
+      const next: Msg = { ...m, queue: { sid, off, restored: "checked" } };
       return failed || (master?.agent_alive === true && !master.working) ? queueLost(next) : next;
     }));
   }
@@ -1995,7 +1995,7 @@ export class ChatCore {
           const applied = applyRecords(this.s.msgs, recs, this.consumed);
           // enqueue 가 written 응답보다 먼저 와도 그때의 결속과 읽은 자리를 기억한다.
           for (const x of applied.msgs) {
-            if (!x.queuedSeen || x.userUuid || !sid || x.queue?.restored === "pending" || x.queue?.restored === "failed") continue; // 못 읽은 구간이 남은 말은 자리를 넘기지 않는다(다음에 켤 때 다시 찾음)
+            if (!x.queuedSeen || x.userUuid || !sid || x.queue?.restored === "pending") continue;
             if (!x.queue || x.queue.sid === sid) x.queue = { ...x.queue, sid, off: this.offset };
           }
           for (const u of applied.consumed) this.consumed.add(u);

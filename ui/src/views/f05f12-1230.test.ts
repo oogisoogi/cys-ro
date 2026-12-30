@@ -97,6 +97,27 @@ describe("F12", () => {
     await core.poll();
     expect(writes).toEqual(["앞", "뒤"]);
   });
+  it("붙잡혔던 뒤 말이 쓰기 직전 재조회 중이어도 앞 말은 저절로 뒤따르지 않는다", async () => {
+    const { core, st, writes, refuse, deps } = harness();
+    await core.send("앞");
+    st.now += SLOW_MS;
+    st.approval = true;
+    await core.send("뒤");
+    await core.poll();
+    expect(core.state.msgs.map((m) => m.step)).toEqual(["slow", "held"]);
+    st.approval = false;
+    const invoke = deps.invoke;
+    let asks = 0;
+    deps.invoke = (cmd, a) => {
+      if (cmd === "org_status" && ++asks === 2) refuse("before_paste", "rq1");
+      return invoke(cmd, a);
+    };
+    await core.poll();
+    st.now += HELD_REFUSED_BACKOFF_MS;
+    await core.poll();
+    expect(writes).toEqual(["앞", "뒤"]);
+    expect(needsClick(core.state.msgs[0])).toBe(true);
+  });
   it("「오래 걸려요」 뒤에 늦게 온 거부 사건도 붙잡음으로 · 한 번만 다시", async () => {
     const { core, st, writes, refuse } = harness();
     await core.send("말");
@@ -454,8 +475,10 @@ describe("F05 앞 상태", () => {
     const invoke = h.deps.invoke;
     h.deps.invoke = (cmd, a) => cmd === "chat_transcript" ? Promise.resolve({ status: "none" }) : invoke(cmd, a);
     h.row.agent_alive = null;
-    h.st.now += SLOW_MS;
     const c = await restart(h);
+    await c.poll();
+    expect(c.state.msgs[0].step).toBe("accepted");
+    h.st.now += SLOW_MS;
     await c.poll();
     expect(c.state.msgs[0].step).toBe("slow");
   });
@@ -476,18 +499,20 @@ describe("F05 앞 상태", () => {
     expect(c.state.msgs[0].step).toBe("delivered");
     expect(h.mem.has(key)).toBe(false);
   });
-  it("못 읽은 구간은 다음에 켤 때 다시 찾는다", async () => {
+  it("찾기에 실패한 말은 그 뒤 같은 글의 새 말이 읽혀도, 다시 켜도 「전달됨」 이 되지 않는다", async () => {
     const h = await queued();
-    h.file.push(record("user", 1));
+    h.file.push(record("link", 1));
     const invoke = h.deps.invoke;
     h.deps.invoke = (cmd, a) => cmd === "chat_transcript" && !a?.fromEnd && a?.afterOffset === 1 ? Promise.reject() : invoke(cmd, a);
     const c = await restart(h);
     expect(c.state.msgs[0].code).toBe("queue_lost");
-    h.file.push(record("link", 2));
-    await c.readTranscript();
-    expect(JSON.parse(h.mem.get(key)!).items[0].off).toBe(1);
     h.deps.invoke = invoke;
-    expect((await restart(h)).state.msgs[0].step).toBe("delivered");
+    h.st.now += 30_000;
+    await c.send("말");
+    h.file.push(record("user", 2));
+    await c.readTranscript();
+    expect(c.state.msgs.map((m) => m.step)).toEqual(["checking", "delivered"]);
+    for (let i = 0; i < 2; i++) expect((await restart(h)).state.msgs.map((m) => m.code)).toEqual(["queue_lost"]);
   });
   it("앱이 꺼진 동안 기록이 여러 토막 늘어도 끝까지 찾아 「전달됨」", async () => {
     const h = await queued();

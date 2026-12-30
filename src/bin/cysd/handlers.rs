@@ -9765,6 +9765,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if operator_key && params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Reply::Single(err_response(&id, "invalid_params", "an answering key (--operator) is never queued"));
             }
+            // 뒤의 동작까지 허락하는 창은 마스터가 대신 허락하지 않는다 — 카드 길의 `standing_allow` 와 같은 판정(TICKET=cysr1130-rust-1230 · vr-1129join ㉣-4).
+            //   사용자가 앱에서 누르는 키는 `surface.send_text`(human)라 여기를 안 지나고, 좌석과 이어지지 않은 바깥 셸에서 부른 것도 사람으로 보아 막지 않는다.
+            if let (true, true, Some(caller)) = (dialog, operator_key, gate_caller.as_ref()) {
+                if !matches!(caller.class, crate::caller_session::CallerClass::Outside) && governance::standing_allow_key_refused(&surface, &bytes) {
+                    return Reply::Single(crate::answer_gate::refuse_standing(daemon, &surface, &id, caller, &key));
+                }
+            }
             // ★(0.14.52 · S-a C5b) A Return to an agent seat first binds its caller's held body (S4-3; token, else the
             //   same caller and agent epoch inside 60,000 ms of receipt) - before the Return-absorb check, which would
             //   read the held (untyped) body's empty line as nothing to submit. No associable body = the paths below.

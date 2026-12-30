@@ -11378,6 +11378,42 @@ pub(crate) fn standing_allow_window(rows: &[String], cursor_row: usize, marker: 
     ["later actions won't need", "won't need your approval"].iter().any(|w| text.contains(w))
 }
 
+/// 그 창에서 이 키가 허락이 될 수 있는가(TICKET=cysr1130-rust-1230) — 마스터가 `send-key --operator` 로 직접 누르는 길의 거절. 카드 길과 같은 글로 창을 가른다.
+/// 거부로 확인되는 키(Esc · Ctrl-C · 「No」 줄을 고른 Return · 「No」 의 번호)만 보낸다. 선택을 옮기는 키도 막는다: 옮긴 것이 아직 안 그려진 사이의
+/// Return 이 「No」 로 읽혀 「Yes」 를 누른다. 못 읽은 창은 막지 않는다(전과 같음).
+pub(crate) fn standing_allow_key_refused(s: &Arc<crate::state::Surface>, bytes: &[u8]) -> bool {
+    let Some((agent, _)) = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+    let marker = approval_marker_for(&agent);
+    let (rows, cursor_row) = surface_rows_and_cursor(s);
+    standing_allow_window(&rows, cursor_row, &marker) && !key_only_denies(&rows, cursor_row, &marker, bytes)
+}
+
+/// 이 키가 창을 거부하는 것으로만 읽히는가(순수) — 모르면 아니다.
+fn key_only_denies(rows: &[String], cursor_row: usize, marker: &str, bytes: &[u8]) -> bool {
+    if matches!(bytes, b"\x1b" | b"\x03") {
+        return true;
+    }
+    let Some(region) = approval_prompt_region(rows, cursor_row, marker) else { return false };
+    // (고른 줄인가, 번호, 라벨)
+    let choices: Vec<(bool, Option<&str>, &str)> = region
+        .iter()
+        .map(|r| {
+            let r = r.trim().trim_matches('│').trim();
+            let (on, r) = r.strip_prefix(marker).map_or((false, r), |l| (true, l.trim()));
+            match r.split_once('.').filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+                Some((n, label)) => (on, Some(n), label.trim()),
+                None => (on, None, r),
+            }
+        })
+        .collect();
+    let hit: Vec<&str> = match bytes {
+        b"\r" | b"\n" => choices.iter().filter(|c| c.0).map(|c| c.2).collect(),
+        [d] if d.is_ascii_digit() => choices.iter().filter(|c| c.1.is_some_and(|n| n.as_bytes() == bytes)).map(|c| c.2).collect(),
+        _ => return false,
+    };
+    matches!(hit.as_slice(), [label] if *label == "No" || label.starts_with("No,"))
+}
+
 /// 그 창의 카드에 붙는 한 줄. `feed.list` 는 이 줄이 있는 항목에 창 지문을 싣지 않는다 → 화면에 「허용」 단추가 안 선다(지문 칸 없음 = 직접 허락 미지원).
 pub(crate) const STANDING_ALLOW_NOTE: &str = "이 창은 허락하면 뒤의 동작도 다시 묻지 않습니다 — 카드에서는 허용할 수 없으니 그 창에서 직접 답해 주세요";
 

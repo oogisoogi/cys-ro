@@ -369,7 +369,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 확인 바로 뒤에 하나씩 · 주차 만기를 `governance::drop_parked_expired` 로 모음 · 시험. 앱의 사람 글쇠는 앱의 표(operator_token)를 실어 관문을 그대로 지나고 그 뒤의
   //     쓰는 바이트와 판정은 글자 같음(시험 = vendcore_1230_tests n3_other_messages…). state.rs = 주차분을 디스크에 함께 적음 · 만기 정리를 위 함수로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "b72fc11fcf1886b5348b82812bf6761708311314ce046753e09f9bc93875b285",
+    "src/bin/cysd/handlers.rs": "6ea5d31b2f11cf6e8919f6129f997e6d0932c654dc396492213167cc016c170e",
     "src/bin/cysd/state.rs": "bf05a1c7508e191d59d0d7a967c89cf204dd871b3629d26902f00b5ef44e35d3",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

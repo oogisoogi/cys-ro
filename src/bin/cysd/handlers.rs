@@ -1280,8 +1280,8 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
         if let Some(text) = digest {
             push_parked_expired_digest(daemon, next, text);
-            daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약)
         }
+        daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약) · 1.1.30: 만기분을 디스크의 주차분에서도 뺀다
         return;
     }
     // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
@@ -15452,7 +15452,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if !dropped.is_empty() {
                 // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 운영자가
                 //   명시로 비운 것이라 항목을 보존하지는 않지만, 원장에 흔적 없이 사라지지도 않는다.
-                crate::governance::record_active_drain(daemon, sid, surface.role.lock().unwrap().clone().as_deref(), &dropped, "cleared");
+                crate::governance::record_active_drain(daemon, sid, crate::governance::seat_role(&surface).as_deref(), &dropped, "cleared");
                 daemon.bus.publish(
                     "queue.dropped",
                     "queue",

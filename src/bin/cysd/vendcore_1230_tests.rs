@@ -211,6 +211,8 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
         if let Some(n) = next {
             assert!(!waiting(&n).iter().any(|t| t.contains("월요일 자료를 모아 주세요")), "늦은 지시가 새 좌석에 들어갔다");
         }
+        let disk = std::fs::read_to_string(crate::state::state_dir(&d.socket_path).join("queue-state.json")).unwrap_or_default();
+        assert!(!disk.contains(&ids[0]) && !disk.contains(&ids[1]), "{way}: 지운 글이 디스크에 남아 다시 뜰 때 되살아난다");
         // 알림이 다시 만기가 돼도 또 알리지 않는다.
         park(&d, "worker-4", &[("[전하지 못한 글] …", crate::governance::UNDELIVERED_NOTICE_ORIGIN)], 700.0);
         crate::governance::sweep_parked_queues(&d);
@@ -233,5 +235,19 @@ fn vc1230_n4_a_parked_message_survives_a_restart() {
     d.rehome_restored_queue();
     assert_eq!(waiting(&s), ["방금 온 글"]);
     assert_eq!(s.pending_queue.lock().unwrap()[0].ttl_secs, Some(600), "다시 뜨면 늦은 지시가 새 좌석에서 실행될 수 있다");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N4 적색→녹색: 알릴 좌석이 하나도 없어도 만기로 지운 글은 디스크의 주차분에서도 빠진다(안 빠지면 다시 뜬 데몬이 되살려 같은 만기를 또 겪는다).
+#[test]
+fn vc1230_n4_an_expired_message_leaves_the_disk_with_nobody_to_tell() {
+    let (d, dir) = daemon("n4disk");
+    let ids = park(&d, "worker-4", &[("아무도 없는 곳의 글", "send")], 700.0);
+    d.persist_queue_state();
+    let disk = || std::fs::read_to_string(crate::state::state_dir(&d.socket_path).join("queue-state.json")).unwrap_or_default();
+    assert!(disk().contains(&ids[0]), "전제: 주차분이 디스크에 있다");
+    crate::governance::sweep_parked_queues(&d);
+    assert!(!disk().contains(&ids[0]), "지운 글이 디스크에 남았다");
+    assert!(kept_text(&d, "worker-4").contains("아무도 없는 곳의 글"));
     let _ = std::fs::remove_dir_all(&dir);
 }

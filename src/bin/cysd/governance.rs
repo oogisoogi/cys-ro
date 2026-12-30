@@ -5505,6 +5505,11 @@ pub(crate) const AGY_ORIGIN_HUMAN: &str = "send_human";
 /// 큐 항목 출처 — 좌석 기동 줄 표지(`agent_launch`)가 붙은 queued 적재(배달 때 기계 입구 낱말 재판정).
 pub(crate) const AGY_ORIGIN_LAUNCH: &str = "send_agent_launch";
 
+/// 좌석의 역할 이름(베껴서 돌려줌). 부르는 자리의 인자 안에서 `role.lock()` 을 바로 쓰면 그 잠금이 원장 fsync · 이벤트 발행이 끝날 때까지 안 풀린다.
+pub(crate) fn seat_role(s: &crate::state::Surface) -> Option<String> {
+    s.role.lock().unwrap().clone()
+}
+
 /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 배달 바로 앞의 재판정 — 관문이 없던 판에서 큐에 섰거나 정비 보류에서 되살아난 느낌표 글을 뺀다
 /// (묘비 · 글 남기기 · `queue.dropped` 까지). 사람이 친 것(`AGY_ORIGIN_HUMAN`)과 인계 중인 것은 그대로. 에이전트 없는 창은 대상이 아니다.
 fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
@@ -7095,9 +7100,13 @@ pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
         let mut map = daemon.parked_queues.lock().unwrap();
         crate::state::drain_expired_parked_locked(&mut map, now, &daemon.teams)
     };
+    if expired.is_empty() {
+        return;
+    }
     for (role, from, entries) in expired {
         drop_parked_expired(daemon, &role, from, from, &entries);
     }
+    daemon.persist_queue_state(); // 지운 글을 디스크의 주차분에서도 뺀다 — 안 빼면 다시 뜬 데몬이 같은 글을 되살려 또 알린다
 }
 
 /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯ · master#c0c8fc6d) 10분 만기로 지우는 **한 자리** — 15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때가
@@ -7602,7 +7611,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
-        record_active_drain(daemon, id, surface.role.lock().unwrap().clone().as_deref(), &dropped, "surface_closed");
+        record_active_drain(daemon, id, seat_role(&surface).as_deref(), &dropped, "surface_closed");
         let mut payload = crate::state::queue_dropped_payload("surface_closed", &dropped, None);
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 추가형 키 — 사람이 닫은 좌석(OwnerClose)인가. GUI 가 이 값이 참일 때만
         //   「대기 중이던 지시 N건을 버렸습니다」 1줄을 띄운다(Reap·역할 없는 회수는 사람의 행위가 아니다 · reason 은 무변경).
@@ -14765,7 +14774,7 @@ fn release_partial_write_hold(
         }
     }
     daemon.persist_write_holds();
-    crate::delivery::record_queue_tombstones_for(daemon, s.id, s.role.lock().unwrap().clone().as_deref(), &removed, "partial_write_released", now_epoch());
+    crate::delivery::record_queue_tombstones_for(daemon, s.id, seat_role(s).as_deref(), &removed, "partial_write_released", now_epoch());
     daemon.persist_queue_state();
     let kind = match kind {
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
@@ -15429,7 +15438,7 @@ fn enforce_expired_cap_budgeted(
     let recorded = crate::delivery::record_queue_tombstones_for(
         daemon,
         s.id,
-        s.role.lock().unwrap().clone().as_deref(),
+        seat_role(s).as_deref(),
         &candidates,
         "expired_evicted",
         now,
@@ -15881,7 +15890,7 @@ pub(crate) fn discard_expired_queue(
     }
     // ★(0.14.31 · 리뷰 R2) 묘비는 **한 번의 append + 한 번의 fsync**(배치 · 전부 아니면 전무).
     //   기록 실패분은 만료 큐에 남는다(삭제 없음 약속 = 원장 기록 · `delivery.record_failed` 발행).
-    if !crate::delivery::record_queue_tombstones_for(daemon, s.id, s.role.lock().unwrap().clone().as_deref(), &all, reason, now) {
+    if !crate::delivery::record_queue_tombstones_for(daemon, s.id, seat_role(s).as_deref(), &all, reason, now) {
         return 0;
     }
     // ★(리뷰 R2 · claude minor) 락 밖 I/O 뒤 **재확인** — 그 사이 revive 가 되살린 항목은 지우지 않는다.

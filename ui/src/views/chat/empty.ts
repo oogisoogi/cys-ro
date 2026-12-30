@@ -8,6 +8,9 @@ export const CHAT_EXAMPLES: readonly string[] = ["교회 추수감사 행사 안
 export const EMPTY_TITLE = "마스터에게 맡길 일을 적어 주세요";
 export const EMPTY_GUIDE = "이렇게 말해 보세요(누르면 입력칸에 들어가요)";
 
+/** (1.1.29 · 의견 LCYJVTEB ④) 이 화면은 이번에 앱을 켠 뒤 여기서 보낸 말만 안다 — 종전 「아직 보낸 말 없음」 은 전에 보낸 분께 사실이 아니었다. */
+export const NO_SENT_SINCE_OPEN = "앱을 켠 뒤 여기서 보낸 말이 아직 없어요";
+
 interface DraftInput {
   value: string;
   focus(): void;

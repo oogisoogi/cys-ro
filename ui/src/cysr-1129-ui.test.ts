@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { blockGhostClicks, GHOST_CLICK_MS } from "./ghostclick";
+import { NO_SENT_SINCE_OPEN } from "./views/chat/empty";
 
 type Veil = { style: { cssText: string }; on: Record<string, (e: unknown) => void> };
 
@@ -35,4 +36,11 @@ test("배선: 카드 「닫기」 = 자리를 잰 뒤 지우고 막을 세운다
   const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
   const at = src.indexOf("const at = box.getBoundingClientRect();\n      box.remove();\n      blockGhostClicks(at);");
   expect(at).toBeGreaterThan(src.indexOf('box.id = "restore-brief";'));
+});
+
+test("다시 켠 뒤의 빈 칸은 「보낸 말 없음」 이라 단정하지 않고 이번에 켠 뒤라고 말한다", () => {
+  const src = readFileSync(new URL("./views/chat/index.ts", import.meta.url), "utf8");
+  expect(src.includes("아직 보낸 말 없음")).toBe(false);
+  expect(src.includes(": NO_SENT_SINCE_OPEN;")).toBe(true);
+  expect(NO_SENT_SINCE_OPEN).toBe("앱을 켠 뒤 여기서 보낸 말이 아직 없어요");
 });

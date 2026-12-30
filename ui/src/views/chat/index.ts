@@ -10,7 +10,7 @@ import { AUTO_STEP_LABEL, type AutoMsg } from "../judge/autostep";
 import { liveMsg, progressLine, stepTime } from "../judge/progress";
 import { farFromBottom, jumpLabel, newKeys, placeAfterPaint, stickToBottom } from "../judge/scroll";
 import { createBand } from "./band";
-import { applyExample, createEmpty } from "./empty";
+import { applyExample, createEmpty, NO_SENT_SINCE_OPEN } from "./empty";
 import { createResults } from "./results"; // (s79 조각 7) 결과 받기 칸·카드
 import { createReviveBand } from "./reviveband";
 import { createRail, guideCard, isWindowsUa, quickReplies } from "./rail";
@@ -439,7 +439,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       errors.textContent = ec > 0 ? `문제 ${ec}` : "문제 없음";
       errors.dataset.count = String(ec);
       const st = lastSendStep(s);
-      live.textContent = st ? `마지막 보낸 말: ${stepLabel(s.msgs[s.msgs.length - 1])}` : "아직 보낸 말 없음"; // (kfix ②) 말 이름과 같은 판정
+      live.textContent = st ? `마지막 보낸 말: ${stepLabel(s.msgs[s.msgs.length - 1])}` : NO_SENT_SINCE_OPEN; // (kfix ②) 말 이름과 같은 판정
       live.dataset.step = st ?? "";
       notice.textContent = s.notice ?? "";
       stopBtn.hidden = !act.screenBusy;

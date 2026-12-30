@@ -365,7 +365,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 좌석도 `from` 도 없어 그 함수가 곧바로 0 으로 돌아간다 → 쓰는 바이트·판정 무접촉. state.rs = 큐 항목 칸 `overtaken` 하나와 그 읽고 쓰기 · 시험 자료.
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · M5 · 의식적 재핀) handlers.rs = `"surface.create" => {` 가 복원이 만드는 좌석(`restoring`)을 묘비 역할이면 거절함과 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 글자 같음.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "5aba6130a40eb5b307809d57a503642e05aaddf4b586584750f51e84bc8f9fa9",
+    "src/bin/cysd/handlers.rs": "c3174b1e2c414ea4b615e1642efb1baced2f23a1302742d7936ebe5da6f69b70",
     "src/bin/cysd/state.rs": "69f3cb92a9e1ce6e931a7fe5a8c2fe4c4b694672639e660b106d4322c1aec7fa",
   };
   it("k18_daemon_files_1119 — 데몬 `handlers.rs`·`state.rs` = b489e23b1 바이트(838f24421 대비 관찰 3 고침(건강 룰 판정)만 다름)", () => {

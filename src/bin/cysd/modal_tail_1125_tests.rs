@@ -558,6 +558,58 @@ fn modaltail_bare_permission_allow_needs_the_fingerprint() {
     assert_eq!(answer(include_str!("testdata/claude_2_1_357_bash_120x40.txt"), true).0, Ok("return"), "번호 있는 창의 옛 호출이 막혔다");
 }
 
+/// TICKET=cysr1129-rust-1230 — 「허용됨」 은 키가 정말 써진 뒤에만 말한다: 쓰기 실패 · 닫힌 좌석 · 막힌 줄 · 쓰기 직전에 바뀐 창은 저마다 다른 까닭으로 못 했다고 답한다.
+#[test]
+fn modaltail_a_press_is_reported_only_after_it_was_written() {
+    #[derive(Clone, Default)]
+    struct Pty {
+        got: Arc<std::sync::Mutex<Vec<u8>>>,
+        broken: bool,
+    }
+    impl std::io::Write for Pty {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("PTY 닫힘"));
+            }
+            self.got.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let try_press = |broken: bool, stalled_ms: u64, alive: bool, same: bool| {
+        let (tx, rx) = crate::writer_gate::WriterSender::channel(16);
+        let (track, stop) = (Arc::new(crate::state::InjectTrack::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let pty = Pty { broken, ..Default::default() };
+        let got = Arc::clone(&pty.got);
+        let writer = if alive {
+            let (track, stop) = (Arc::clone(&track), Arc::clone(&stop));
+            Some(std::thread::spawn(move || crate::state::run_writer_loop_tracked(pty, rx, stop, Some(track))))
+        } else {
+            drop(rx);
+            None
+        };
+        if stalled_ms > 0 {
+            tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: stalled_ms }).unwrap();
+        }
+        let answer = crate::governance::press_seen(&tx, &track, b"\r", move || same);
+        std::thread::sleep(Duration::from_millis(stalled_ms.saturating_sub(900)));
+        stop.store(true, Ordering::SeqCst);
+        drop(tx);
+        if let Some(w) = writer {
+            w.join().unwrap();
+        }
+        let bytes = got.lock().unwrap().clone();
+        (answer, bytes)
+    };
+    assert_eq!(try_press(false, 0, true, true), (Ok(()), b"\r".to_vec()));
+    assert_eq!(try_press(true, 0, true, true), (Err("write_unconfirmed"), vec![]), "못 쓴 키를 넣었다고 했다");
+    assert_eq!(try_press(false, 0, true, false), (Err("changed"), vec![]), "바뀐 창에 썼거나 까닭이 틀리다");
+    assert_eq!(try_press(false, 0, false, true), (Err("writer_closed"), vec![]));
+    assert_eq!(try_press(false, 1600, true, true), (Err("writer_busy"), vec![]), "못 넣었다고 한 뒤에 뒤늦게 썼다");
+}
+
 /// TICKET=cysr1129-rust-1230 — 뒤의 동작까지 허락하는 창을 글로 가른다: 접힌 줄 · 상자 테두리 · 둥근 따옴표 · 번호 있는 꼴. 실물 견본 아홉과 창 위 대화에 인용된 글은 아니다.
 #[test]
 fn modaltail_standing_allow_is_read_from_the_window_text() {

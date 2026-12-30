@@ -12363,6 +12363,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 ),
                             ));
                         }
+                        // TICKET=cysr1129-rust-1230 — 창은 맞는데 키가 못 들어갔거나 들어간 것을 못 봤다. 되었다고 하지 않고 카드를 남긴다(창이 닫히면 데몬이 걷는다).
+                        Err(why @ ("writer_busy" | "writer_closed" | "write_unconfirmed")) => {
+                            return Reply::Single(err_response(
+                                &id,
+                                "approval_actuation_refused",
+                                &if why == "write_unconfirmed" {
+                                    "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다 — 항목은 대기 중이다 · 좌석 화면을 보고 창이 그대로면 다시 답하라(cys read-screen)".to_string()
+                                } else {
+                                    format!("좌석에 답을 넣지 못했다({why}) — 키를 넣지 않았고 항목은 대기 중이다 · 잠시 뒤 다시 답하라")
+                                },
+                            ));
+                        }
                         Err("standing_allow") => {
                             return Reply::Single(err_response(
                                 &id,
